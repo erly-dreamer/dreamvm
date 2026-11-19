@@ -9,22 +9,12 @@ description = "Erlang Term Storage tables, match specifications, and ownership l
 
 [features]
 default = []
-# Private bounded physical-rank slot traversal; no facade forwarding.
-ordered-slot-rank = []
-# Private bounded exit-only fixation membership probe; no facade forwarding.
-fixation-exit-presence = []
 
 [dependencies]
-dreamvm-alloc = { path = "../dreamvm-alloc" }
-dreamvm-term = { path = "../dreamvm-term" }
-dreamvm-trace = { path = "../dreamvm-trace" }
-dreamvm-atom-table = { path = "../dreamvm-atom-table" }
-dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }
 dreamvm-bif-macro = { path = "../dreamvm-bif-macro" }
 dreamvm-core-word = { workspace = true }
 dreamvm-core-heap = { workspace = true }
 dreamvm-core-bif = { workspace = true }
-erly-symbols = { workspace = true }
 inventory = { workspace = true }
 
 [dev-dependencies]

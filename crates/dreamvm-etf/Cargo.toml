@@ -8,20 +8,14 @@ license.workspace = true
 description = "Erlang external term format encoding and decoding for DREAM terms"
 
 [dependencies]
-dreamvm-alloc = { path = "../dreamvm-alloc" }
 dreamvm-core-heap = { workspace = true }
 dreamvm-core-word = { workspace = true }
-dreamvm-term       = { path = "../dreamvm-term" }
-erly-etf           = { workspace = true }
-erly-symbols       = { workspace = true }
-flate2             = { workspace = true }
-num-bigint         = { workspace = true }
-smallvec          = "1.15"
-thiserror          = { workspace = true }
+erly-etf = { workspace = true }
+flate2 = { workspace = true }
+
+[dev-dependencies]
+dreamvm-test-toolchain = { path = "../dreamvm-test-toolchain" }
+erly-symbols = { workspace = true }
 
 [lints]
 workspace = true
-
-[dev-dependencies]
-dreamvm-gc = { path = "../dreamvm-gc" }
-dreamvm-test-toolchain = { path = "../dreamvm-test-toolchain" }

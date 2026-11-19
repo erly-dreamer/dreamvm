@@ -1,18 +1,46 @@
+#![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
-//! Selected ETF boundaries for DREAM terms.
+//! Erlang External Term Format (ETF, version `131`) wire encoding and decoding
+//! directly on `dreamvm-core-heap` and `dreamvm-core-word`.
 //!
-//! [`SelectedEtfEncodeStream`] reads a scoped resident term into ETF bytes.
-//! [`SelectedEtfDecodeSession`] parses bounded ETF input into a semantic
-//! recipe that the destination owner installs under its root inventory.
-//! [`owned_to_etf`] consumes an immutable detached term for distribution.
-//! The generic `erly-etf` crate remains the wire-format authority.
+//! [`term_to_binary`] and [`binary_to_term_to_heap_with_opts`] translate
+//! between live or detached `RawWord` heaps and version-131 ETF byte streams
+//! without allocating an intermediate AST. Optional zlib compression (`tag 80`),
+//! `LOCAL_EXT` (`tag 121`) lookup2 block hashing, safe atom/pid/port/reference
+//! admission, `used` byte-offset reporting, and `erts_internal:term_to_string/2`
+//! size bounds are supported directly on the wire codec.
+//!
+//! # Example
+//!
+//! ```
+//! use dreamvm_core_heap::etf_wire::{EtfContext, VmIdentity};
+//! use dreamvm_core_heap::region::RegionOwner;
+//! use dreamvm_core_word::{AtomTable, NodeIdentityTable, RawWord};
+//! use dreamvm_etf::{CoreTermToBinaryOpts, binary_to_term_to_heap, term_to_binary};
+//!
+//! let atoms = AtomTable::with_bootstrap();
+//! let nodes = NodeIdentityTable::new();
+//! let vm_id = VmIdentity::local_nonode();
+//! let ctx = EtfContext::new(&atoms, &nodes, &vm_id);
+//!
+//! let mut owner = RegionOwner::new();
+//! let bytes = {
+//!     let read = owner.turn_read();
+//!     term_to_binary(&read, RawWord::small_int(42), ctx, CoreTermToBinaryOpts::default())
+//!         .expect("encode small integer")
+//! };
+//! let decoded = owner
+//!     .with_heap_mut(|h| binary_to_term_to_heap(&bytes, h, ctx))
+//!     .expect("decode small integer");
+//! assert_eq!(decoded.root, RawWord::small_int(42));
+//! ```
 
-mod conv;
 pub mod core_wire;
-mod error;
-mod selected_decode;
-mod selected_encode;
+
+pub use core_wire::*;
+/// Re-exported from `erly-etf`: the ETF `minor_version` selector.
+pub use erly_etf::MinorVersion;
 
 struct SelectedBlockHash {
     total_len: usize,
@@ -154,57 +182,3 @@ fn selected_lookup2_mix(mut a: u32, mut b: u32, mut c: u32) -> (u32, u32, u32) {
     c ^= b >> 15;
     (a, b, c)
 }
-
-pub use conv::owned_to_etf;
-/// Bounds for one selected ETF decode.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct DecodeLimits {
-    /// Maximum container nesting depth.
-    pub max_depth: u32,
-    /// Maximum encoded or declared inflated size in bytes.
-    /// Defaults to `usize::MAX`, with no caller-selected size ceiling.
-    pub max_size_bytes: usize,
-}
-
-impl DecodeLimits {
-    /// Sentinel for no caller-selected depth ceiling.
-    pub const UNLIMITED_DEPTH: u32 = u32::MAX;
-}
-
-impl Default for DecodeLimits {
-    fn default() -> Self {
-        Self {
-            max_depth: Self::UNLIMITED_DEPTH,
-            max_size_bytes: usize::MAX,
-        }
-    }
-}
-
-/// Re-exported from `erly-etf`: the ETF `minor_version` selector.
-#[doc(hidden)]
-pub use erly_etf::EncodedEtfChunk;
-pub use erly_etf::MinorVersion;
-pub use error::EtfError;
-#[doc(hidden)]
-pub use selected_decode::{
-    SelectedEtfDecodeAdmission, SelectedEtfDecodeBudget, SelectedEtfDecodeEffect,
-    SelectedEtfDecodeEffectRequest, SelectedEtfDecodeEffectResolution, SelectedEtfDecodeFailure,
-    SelectedEtfDecodeOptions, SelectedEtfDecodeProgress, SelectedEtfDecodeProtocolFailure,
-    SelectedEtfDecodeSession, SelectedEtfDecodedTerm, SelectedEtfPlanSession,
-    SelectedEtfTermBuildLimits, SelectedEtfTermBuildOp, SelectedEtfTermBuildRecipe,
-    SelectedEtfTermBuildRecipeFailure,
-};
-pub use selected_encode::{
-    SelectedEtfCompression, SelectedEtfEncodeEvent, SelectedEtfEncodeFailure,
-    SelectedEtfEncodeFinishProgress, SelectedEtfEncodeFinishSession, SelectedEtfEncodeFinishWork,
-    SelectedEtfEncodeOptions, SelectedEtfEncodeStream, SelectedEtfEncodedBytes,
-    SelectedEtfEncodedTerm, SelectedEtfIovecSegment, SelectedEtfMagicSaveCursor,
-    SelectedEtfMagicSaveRequest, SelectedEtfMagicSaveStep, SelectedEtfMinorVersion,
-    SelectedOwnedEtfEncodeProgress, SelectedOwnedEtfEncodeSession, SelectedOwnedEtfTerm,
-    selected_encode_scalar_body,
-};
-
-#[doc(hidden)]
-pub use selected_decode::{
-    B2tBuildFailure, B2tMeasure, b2t_build_in_young_cursor, b2t_measure_uncompressed,
-};

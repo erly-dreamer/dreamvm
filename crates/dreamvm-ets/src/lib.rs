@@ -1,111 +1,59 @@
-//! Process-independent Erlang Term Storage for DREAM.
+//! Process-independent Erlang Term Storage (ETS) for DREAM.
 //!
-//! [`ResidentEtsRegistry`] owns the VM-qualified table directory. Tables keep
-//! metadata and immutable object versions separate from process heaps. The
-//! selected interpreter validates an `ets:*` call and asks the scheduler to
-//! settle it with complete process roots; this crate never receives a live
-//! process word.
+//! [`CoreEtsRegistry`] owns a VM's named and anonymous ETS tables, access
+//! policies, owner-exit heir transfers, `safe_fixtable/2` anchors, pagination
+//! continuations, and compiled match specifications. Table rows live in
+//! `SPACE_DETACHED` slabs backed by `dreamvm-core-heap::ets_full` and accounted
+//! under `OriginAlloc<Ets>`, keeping storage independent of individual process
+//! heaps.
 //!
-//! A named table is addressed by its canonical atom. An anonymous table is
-//! addressed by a payload-bearing magic reference. An internal [`TableId`]
-//! never becomes a BEAM handle. Each table retains its owner, access mode,
-//! optional heir, and independently owned object roots.
+//! # Example
 //!
-//! Mutations prepare unpublished versions. The scheduler imports any result
-//! into its process heap before a generation-checked table commit; refusal
-//! keeps the source and route for retry. Owner exit removes unheired tables or
-//! returns typed heir transfers for scheduler publication.
+//! ```
+//! use dreamvm_core_word::RawWord;
+//! use dreamvm_ets::{AccessMode, CoreEtsCreateOptions, CoreEtsRegistry, TableType};
 //!
-//! [`SelectedTraceMatchCompileWorkspace`] compiles a retained owned pattern
-//! into rootless syntax and operation metadata. The interpreter supplies
-//! resident term semantics through bounded requests. The [crate scope]
-//! documents the selected operation boundary and current limitations.
+//! let registry = CoreEtsRegistry::new();
+//! let owner = RawWord::local_pid(1, 0);
+//! let opts = CoreEtsCreateOptions {
+//!     table_type: TableType::Set,
+//!     access: AccessMode::Public,
+//!     ..CoreEtsCreateOptions::default()
+//! };
+//! let _tid = registry.create_table(owner, None, 10, opts).expect("create table");
+//! assert_eq!(registry.table_count(), 1);
+//! ```
+//!
+//! # Background: ETS for a Rust reader
+//!
+//! In BEAM applications, ETS provides concurrent in-memory key-value and bag
+//! tables (`set`, `ordered_set`, `bag`, and `duplicate_bag`) owned by a
+//! spawning process rather than stored inside a single actor's garbage-collected
+//! heap. A named table is addressed by an atom; an anonymous table is addressed
+//! by an opaque reference (`tid`). When the owning process exits, the table is
+//! either transferred to a configured `heir` process or destroyed immediately,
+//! releasing all table-owned memory.
+//!
+//! # Main entry points
+//!
+//! - [`CoreEtsRegistry`] and [`CoreEtsTable`]: VM-wide table directory, access
+//!   checks, heir handoff, `give_away/3`, and `safe_fixtable/2`.
+//! - [`CORE_ETS_BIF_TABLE`] and [`CORE_ETS_COMPAT_BIF_TABLE`]: complete OTP
+//!   `ets:*` BIF surface (`ets:new/2`, `insert/2`, `lookup/2`, `select/2`,
+//!   `match_spec_compile/1`, `info/1,2`, and internal `stdlib` helpers).
+//! - [`bind_core_ets_registry`] and [`with_active_core_ets_registry`]: bind a
+//!   VM's registry for BIF execution.
+//! - [`TableType`], [`AccessMode`], [`WriteConcurrency`], and [`TableId`]:
+//!   table configuration and identity types.
+//!
+//! The [crate scope] documents the storage invariants and BIF boundaries.
 //!
 //! [crate scope]: ../../../docs/crates/dreamvm-ets.md
 
 #![forbid(unsafe_code)]
+#![warn(missing_docs)]
 
 pub mod core_rehost;
-pub use core_rehost::core_bif_link_anchor;
+pub mod types;
 
-mod selected_ordered_store;
-#[cfg(feature = "ordered-slot-rank")]
-#[doc(hidden)]
-pub use selected_ordered_store::ResidentEtsOrderedSlotCursor;
-
-mod selected_registry;
-
-mod selected_store;
-
-mod selected_trace_match;
-
-#[doc(hidden)]
-pub mod selected_literal_build;
-mod types;
-
-pub use selected_ordered_store::{
-    ResidentEtsOrderedBorrowedLookup, ResidentEtsOrderedCandidate, ResidentEtsOrderedCommitFailure,
-    ResidentEtsOrderedCommitOutcome, ResidentEtsOrderedMissingRoute,
-    ResidentEtsOrderedMutationKind, ResidentEtsOrderedObjectCursor,
-    ResidentEtsOrderedPrepareFailure, ResidentEtsOrderedPreparedVersion,
-    ResidentEtsOrderedQueryRoute, ResidentEtsOrderedQueryStep, ResidentEtsOrderedRejection,
-    ResidentEtsOrderedRouteFailure, ResidentEtsOrderedSelectedRoute,
-    ResidentEtsOrderedSnapshotCursor, ResidentEtsOrderedStoreVersion, ResidentEtsOrderedTable,
-    ResidentEtsOrderedTableMutation, ResidentEtsOrderedTablePrepareFailure,
-    ResidentEtsOrderedTableQueryStep, ResidentEtsOrderedTableRouteFailure,
-    ResidentEtsOrderedTableSnapshot,
-};
-
-pub use selected_registry::{
-    ResidentAcTabApplicationMasters, ResidentAcTabApplicationMastersStep, ResidentAcTabHostKey,
-    ResidentAcTabHostQuery, ResidentAcTabHostQueryRejection, ResidentAcTabHostQueryStep,
-    ResidentEtsBinaryInfoCursor, ResidentEtsBinaryInfoFailure, ResidentEtsBinaryInfoProgress,
-    ResidentEtsBinaryInfoRejection, ResidentEtsClearRejection, ResidentEtsClearRetirement,
-    ResidentEtsCreateCommitFailure, ResidentEtsCreateFailure, ResidentEtsCreateOptions,
-    ResidentEtsCreatePreparationFailure, ResidentEtsCreateRequest, ResidentEtsDeleteFailure,
-    ResidentEtsDeleteReceipt, ResidentEtsDirectoryGuard, ResidentEtsDirectorySnapshot,
-    ResidentEtsDirectorySnapshotFailure, ResidentEtsFixationExitScan, ResidentEtsFixationExitStep,
-    ResidentEtsFixationObservation, ResidentEtsFixationRejection, ResidentEtsFixationSnapshot,
-    ResidentEtsFixationTime, ResidentEtsHostTableInfo, ResidentEtsInfoItem,
-    ResidentEtsInfoSnapshot, ResidentEtsInfoStatistics, ResidentEtsInfoValue,
-    ResidentEtsOwnerExitBatch, ResidentEtsOwnerTransfer, ResidentEtsOwnerTransferPublisher,
-    ResidentEtsPreparedClear, ResidentEtsPreparedCreate, ResidentEtsPreparedFixation,
-    ResidentEtsPreparedGiveAway, ResidentEtsPreparedRename, ResidentEtsPreparedSetOptions,
-    ResidentEtsPublicHandle, ResidentEtsRawKeyCursor, ResidentEtsRawKeyRejection,
-    ResidentEtsRawLookupCursor, ResidentEtsRegistry, ResidentEtsRenameRejection,
-    ResidentEtsSetOptions, ResidentEtsSetOptionsRejection, ResidentEtsSlotCursor, ResidentEtsTable,
-    ResidentEtsTableLookup, ResidentEtsTid, ResidentEtsTidClass, ResidentEtsTryHostSnapshotFailure,
-};
-
-pub use selected_store::{
-    ResidentEtsHashCommitFailure, ResidentEtsHashCommitOutcome, ResidentEtsHashMutationKind,
-    ResidentEtsHashPreparedTableMutation, ResidentEtsHashTable, ResidentEtsHashTablePrepareFailure,
-    ResidentEtsHashTableQueryRoute, ResidentEtsHashTableRemovalFailure,
-    ResidentEtsHashTableSelectedRoute, ResidentEtsHashTableSnapshot, ResidentEtsSetCommitRejection,
-};
-
-pub use selected_trace_match::{
-    MAX_SELECTED_TRACE_PATTERN_NODES, SelectedEtsCompiledMatchSpec,
-    SelectedEtsPatternMatchCapacity, SelectedEtsPatternMatchProgress,
-    SelectedEtsPatternMatchRejection, SelectedEtsPatternMatchWorkspace,
-    SelectedMatchSpecDiagnosticNodeCursor, SelectedMatchSpecDiagnosticNodeProgress,
-    SelectedMatchSpecDiagnosticNodeRejection, SelectedMatchSpecLintDiagnostic,
-    SelectedMatchSpecLintDialect, SelectedMatchSpecLintIndexedDiagnostics,
-    SelectedMatchSpecLintProgress, SelectedMatchSpecLintReport, SelectedMatchSpecLintSeverity,
-    SelectedMatchSpecLintWorkspace, SelectedMatchSpecTestFailure, SelectedMatchSpecTestProgress,
-    SelectedMatchSpecTestWorkspace, SelectedTraceBodyOutcome, SelectedTraceCallOpcode,
-    SelectedTraceInputPathId, SelectedTraceInputPathStep, SelectedTraceInputRole,
-    SelectedTraceMatchCompileCapacity, SelectedTraceMatchCompileFailure,
-    SelectedTraceMatchCompileProgress, SelectedTraceMatchCompileRejection,
-    SelectedTraceMatchCompileWorkspace, SelectedTraceMatchEvaluationCapacity,
-    SelectedTraceMatchEvaluationFailure, SelectedTraceMatchEvaluationProgress,
-    SelectedTraceMatchEvaluationRejection, SelectedTraceMatchEvaluationWorkspace,
-    SelectedTraceMatchProgram, SelectedTraceOrderedChildren, SelectedTraceOrderedClauseSource,
-    SelectedTraceProgramLiteralCapacity, SelectedTraceProgramLiteralCursor,
-    SelectedTraceProgramLiteralFailure, SelectedTraceProgramLiteralProgress,
-    SelectedTraceProgramLiteralRejection, SelectedTraceProgramNode, SelectedTraceProgramNodeShape,
-    SelectedTraceResolvedFlagAction, SelectedTraceSemanticOperation, SelectedTraceSemanticReply,
-    SelectedTraceSemanticRequest, SelectedTraceValueRecipeId, SelectedTraceValueRecipeOpcode,
-    SelectedTraceValueRecipeView, SelectedTraceValueShape,
-};
-pub use types::{AccessMode, TableId, TableType, WriteConcurrency, effective_write_concurrency};
+pub use core_rehost::*;
