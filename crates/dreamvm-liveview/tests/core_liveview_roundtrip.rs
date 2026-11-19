@@ -140,13 +140,7 @@ fn invoke_core_bif<'call>(
     bif: CoreBifFn,
     raw_args: &[RawWord],
 ) -> Result<RawWord, BifErr> {
-    let mut env = CoreBifEnv {
-        ctx,
-        self_pid,
-        atoms,
-        ets,
-        bad_culprit: RawWord::nil(),
-    };
+    let mut env = CoreBifEnv::with_defaults(ctx, self_pid, atoms, ets);
     let vals: Vec<BifVal<'call>> = raw_args
         .iter()
         .copied()

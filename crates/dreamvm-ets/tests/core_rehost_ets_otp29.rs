@@ -944,13 +944,7 @@ fn pagination_select_reverse_match_navigation_and_info_contract() {
         let (res, _) = vm
             .region
             .with_bif_ctx(|ctx| {
-                let mut cenv = CoreBifEnv {
-                    ctx,
-                    self_pid: owner,
-                    atoms,
-                    ets: &stub_ets,
-                    bad_culprit: RawWord::nil(),
-                };
+                let mut cenv = CoreBifEnv::with_defaults(ctx, owner, atoms, &stub_ets);
                 let list_w = (compat_all.func)(&mut cenv, &[])
                     .into_result()
                     .expect("compat ets:all/0")

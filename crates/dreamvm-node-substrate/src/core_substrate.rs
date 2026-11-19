@@ -404,8 +404,8 @@ impl CoreIdentityBridge {
         }
 
         let bytes = erly_etf::encode_with_prefix(term);
-        let mut scratch_owner = RegionOwner::with_capacity(32, 8);
-        let (decode_res, _) = scratch_owner
+        let mut scratch_owner = RegionOwner::with_capacity((bytes.len().div_ceil(4)).max(64), 16);
+        let (decode_res, overflow) = scratch_owner
             .with_heap_mut(|h| {
                 decode_etf_v131_to_heap(
                     &bytes,
@@ -419,7 +419,18 @@ impl CoreIdentityBridge {
             .ok_or_else(|| CoreSubstrateError::TermConversion("invalid scratch heap".to_owned()))?;
         let decoded =
             decode_res.map_err(|e| CoreSubstrateError::TermConversion(format!("{e:?}")))?;
-        Ok(DetachedTerm::from_owner(&mut scratch_owner, decoded.root))
+        let mut root = decoded.root;
+        if let Some(ref ov) = overflow {
+            let needed = scratch_owner
+                .young_top
+                .saturating_add(ov.words.len())
+                .saturating_add(16);
+            if scratch_owner.spare_young.len() < needed {
+                scratch_owner.spare_young.resize(needed, RawWord::nil());
+            }
+            let _ = scratch_owner.collect_minor(core::slice::from_mut(&mut root), Some(ov));
+        }
+        Ok(DetachedTerm::from_owner(&mut scratch_owner, root))
     }
 
     /// Materializes `word` from `owner` into a canonical [`EtfTerm`], taking a
@@ -2641,5 +2652,56 @@ fn gen_call_reply_parts(
                 reply_tag.clone(),
             )
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn etf_to_detached_roundtrips_large_list_and_1kib_overflow_charlist() {
+        let atoms = Arc::new(AtomTable::with_bootstrap());
+        let nodes = Arc::new(NodeIdentityTable::new());
+        let bridge = CoreIdentityBridge::new(atoms, nodes, "unit@127.0.0.1", 1)
+            .expect("valid CoreIdentityBridge");
+
+        let large_list = EtfTerm::List {
+            elements: (1..=400_i32)
+                .map(|i| {
+                    EtfTerm::Tuple(vec![
+                        EtfTerm::Atom(Atom::known("entry")),
+                        EtfTerm::Integer(i * 1000),
+                        EtfTerm::Binary(format!("payload-{i}").into_bytes()),
+                    ])
+                })
+                .collect(),
+            tail: Box::new(EtfTerm::Nil),
+        };
+        let det_list = bridge
+            .etf_to_detached(&large_list)
+            .expect("etf_to_detached >256 list");
+        assert_eq!(
+            bridge
+                .detached_to_etf(&det_list)
+                .expect("detached_to_etf >256 list"),
+            large_list
+        );
+
+        let charlist = EtfTerm::List {
+            elements: (0..1024_usize)
+                .map(|i| EtfTerm::SmallInteger(b'a' + ((i % 26) as u8)))
+                .collect(),
+            tail: Box::new(EtfTerm::Nil),
+        };
+        let det_chars = bridge
+            .etf_to_detached(&charlist)
+            .expect("etf_to_detached 1 KiB charlist");
+        assert_eq!(
+            bridge
+                .detached_to_etf(&det_chars)
+                .expect("detached_to_etf 1 KiB charlist"),
+            charlist
+        );
     }
 }

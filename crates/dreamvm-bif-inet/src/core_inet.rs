@@ -5167,13 +5167,7 @@ mod tests {
                         let raws = make_args(ctx);
                         let branded: Vec<BifVal<'_>> =
                             raws.into_iter().map(|r| ctx.brand_raw(r)).collect();
-                        let mut cenv = CoreBifEnv {
-                            ctx,
-                            self_pid: RawWord::NIL,
-                            atoms: &atoms,
-                            ets: &ets,
-                            bad_culprit: RawWord::NIL,
-                        };
+                        let mut cenv = CoreBifEnv::with_defaults(ctx, RawWord::NIL, &atoms, &ets);
                         let ret = CoreInetBifRegistry::call(slot, &mut cenv, &branded);
                         if ret.is_cold_outcome() {
                             (true, RawWord::NIL)

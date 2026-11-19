@@ -2077,6 +2077,7 @@ impl CoreDistPeer {
                     SignalEnvelope::Monitor {
                         observer: obs,
                         monitor_ref: mon_tag,
+                        named_target_atom: target_name.unwrap_or(0),
                     },
                 ) {
                     self.dist_monitors.push(DistInboundMonitor {

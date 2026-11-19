@@ -573,6 +573,7 @@ impl CorePgService {
                         SignalEnvelope::Monitor {
                             observer: observer_raw,
                             monitor_ref: ref_id,
+                            named_target_atom: 0,
                         },
                     );
                 }
@@ -2408,13 +2409,7 @@ mod tests {
             let (mon_res, _) = owner
                 .with_bif_ctx(|ctx| {
                     let args = [ctx.brand_raw(scope_w), ctx.brand_raw(group_w)];
-                    let mut cenv = CoreBifEnv {
-                        ctx,
-                        self_pid: pid_sub,
-                        atoms: &atoms,
-                        ets: &ets,
-                        bad_culprit: RawWord::NIL,
-                    };
+                    let mut cenv = CoreBifEnv::with_defaults(ctx, pid_sub, &atoms, &ets);
                     CorePgBifRegistry::call(mon_slot, &mut cenv, &args)
                         .into_result()
                         .unwrap()
@@ -2436,13 +2431,7 @@ mod tests {
                         ctx.brand_raw(group_w),
                         ctx.brand_raw(pid_m1),
                     ];
-                    let mut cenv = CoreBifEnv {
-                        ctx,
-                        self_pid: pid_m1,
-                        atoms: &atoms,
-                        ets: &ets,
-                        bad_culprit: RawWord::NIL,
-                    };
+                    let mut cenv = CoreBifEnv::with_defaults(ctx, pid_m1, &atoms, &ets);
                     CorePgBifRegistry::call(join_slot, &mut cenv, &args)
                         .into_result()
                         .unwrap()
@@ -2459,13 +2448,7 @@ mod tests {
                         ctx.brand_raw(group_w),
                         ctx.brand_raw(pid_m2),
                     ];
-                    let mut cenv = CoreBifEnv {
-                        ctx,
-                        self_pid: pid_m2,
-                        atoms: &atoms,
-                        ets: &ets,
-                        bad_culprit: RawWord::NIL,
-                    };
+                    let mut cenv = CoreBifEnv::with_defaults(ctx, pid_m2, &atoms, &ets);
                     CorePgBifRegistry::call(join_slot, &mut cenv, &args)
                         .into_result()
                         .unwrap()
@@ -2483,13 +2466,7 @@ mod tests {
                         ctx.brand_raw(group_w),
                         ctx.brand_raw(pid_m1),
                     ];
-                    let mut cenv = CoreBifEnv {
-                        ctx,
-                        self_pid: pid_m1,
-                        atoms: &atoms,
-                        ets: &ets,
-                        bad_culprit: RawWord::NIL,
-                    };
+                    let mut cenv = CoreBifEnv::with_defaults(ctx, pid_m1, &atoms, &ets);
                     CorePgBifRegistry::call(leave_slot, &mut cenv, &args)
                         .into_result()
                         .unwrap()
@@ -2507,13 +2484,7 @@ mod tests {
             let (members_w, _) = owner
                 .with_bif_ctx(|ctx| {
                     let args = [ctx.brand_raw(scope_w), ctx.brand_raw(group_w)];
-                    let mut cenv = CoreBifEnv {
-                        ctx,
-                        self_pid: pid_sub,
-                        atoms: &atoms,
-                        ets: &ets,
-                        bad_culprit: RawWord::NIL,
-                    };
+                    let mut cenv = CoreBifEnv::with_defaults(ctx, pid_sub, &atoms, &ets);
                     CorePgBifRegistry::call(get_slot, &mut cenv, &args)
                         .into_result()
                         .unwrap()

@@ -76,11 +76,8 @@ fn flatten_iolist(read: &TurnRead<'_, '_>, root: RawWord) -> Option<Vec<u8>> {
             }
         }
         if cur.tag() != TAG_CONS && !cur.is_nil() {
-            if let Some(bv) = read_binary(read, read.brand(cur)) {
-                out.extend_from_slice(bv.as_slice());
-            } else {
-                return None;
-            }
+            let bv = read_binary(read, read.brand(cur))?;
+            out.extend_from_slice(bv.as_slice());
         }
     }
     Some(out)
@@ -206,7 +203,8 @@ fn plan_ber_encode(read: &TurnRead<'_, '_>, root: RawWord) -> Option<(Vec<Planne
                     for c in children.into_iter().rev() {
                         stack.push(PlanStack::Visit(c));
                     }
-                } else if let Some(bv) = read_binary(read, val_bw) {
+                } else {
+                    let bv = read_binary(read, val_bw)?;
                     let bytes = bv.as_slice().to_vec();
                     let content_len = bytes.len();
                     let total = encoded_tlv_len(tag, content_len).ok()?;
@@ -216,8 +214,6 @@ fn plan_ber_encode(read: &TurnRead<'_, '_>, root: RawWord) -> Option<(Vec<Planne
                         content_len,
                     });
                     size_stack.push(total);
-                } else {
-                    return None;
                 }
             }
             PlanStack::FinishConstructed {

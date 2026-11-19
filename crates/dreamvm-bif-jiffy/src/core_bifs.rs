@@ -346,10 +346,10 @@ fn write_small_int(out: &mut Vec<u8>, val: i64) {
     out.extend_from_slice(&digits[off..]);
 }
 
-enum EncodeErr {
-    InvalidEjson(RawWord),
-    InvalidString(RawWord),
-    InvalidMemberKey(RawWord),
+enum BadJson {
+    Ejson(RawWord),
+    String(RawWord),
+    MemberKey(RawWord),
 }
 
 enum EncFrame {
@@ -379,7 +379,7 @@ fn encode_key_bytes(
     kw: RawWord,
     opts: &CoreEncodeOpts,
     out: &mut Vec<u8>,
-) -> Result<(), EncodeErr> {
+) -> Result<(), BadJson> {
     if let Some(s) = kw.as_small() {
         out.push(b'"');
         write_small_int(out, s);
@@ -387,14 +387,11 @@ fn encode_key_bytes(
         return Ok(());
     }
     if let Some(aid) = kw.as_atom() {
-        let s = env
-            .atoms
-            .resolve(aid)
-            .ok_or(EncodeErr::InvalidMemberKey(kw))?;
-        return write_json_str(out, opts, s.as_bytes()).map_err(|()| EncodeErr::InvalidString(kw));
+        let s = env.atoms.resolve(aid).ok_or(BadJson::MemberKey(kw))?;
+        return write_json_str(out, opts, s.as_bytes()).map_err(|()| BadJson::String(kw));
     }
     if let Some(bv) = read_binary(read, read.brand(kw)) {
-        return write_json_str(out, opts, bv.as_slice()).map_err(|()| EncodeErr::InvalidString(kw));
+        return write_json_str(out, opts, bv.as_slice()).map_err(|()| BadJson::String(kw));
     }
     if kw.tag() == TAG_BOXED {
         let s = read.space_slice(kw.0);
@@ -402,8 +399,8 @@ fn encode_key_bytes(
         if let Some(hdr) = s.get(idx).map(|w| w.0) {
             match hdr & HDR_SUBTAG_MASK {
                 HDR_BIG_INT => {
-                    let (neg, limbs) = read_bigint_limbs(read, read.brand(kw))
-                        .ok_or(EncodeErr::InvalidMemberKey(kw))?;
+                    let (neg, limbs) =
+                        read_bigint_limbs(read, read.brand(kw)).ok_or(BadJson::MemberKey(kw))?;
                     let sign = if neg { Sign::Minus } else { Sign::Plus };
                     let num = NumBigInt::from_slice(
                         sign,
@@ -418,10 +415,10 @@ fn encode_key_bytes(
                     return Ok(());
                 }
                 HDR_FLOAT => {
-                    let bits = s.get(idx + 1).ok_or(EncodeErr::InvalidMemberKey(kw))?.0;
+                    let bits = s.get(idx + 1).ok_or(BadJson::MemberKey(kw))?.0;
                     let f = f64::from_bits(bits);
                     if !f.is_finite() {
-                        return Err(EncodeErr::InvalidMemberKey(kw));
+                        return Err(BadJson::MemberKey(kw));
                     }
                     let v = if f == 0.0 { 0.0 } else { f };
                     out.push(b'"');
@@ -433,14 +430,14 @@ fn encode_key_bytes(
             }
         }
     }
-    Err(EncodeErr::InvalidMemberKey(kw))
+    Err(BadJson::MemberKey(kw))
 }
 
 fn run_encode_ejson(
     env: &CoreBifEnv<'_, '_, '_>,
     root: RawWord,
     opts: &CoreEncodeOpts,
-) -> Result<Vec<u8>, EncodeErr> {
+) -> Result<Vec<u8>, BadJson> {
     let read = env.turn_read();
     let mut out = Vec::with_capacity(128);
     let mut stack = vec![EncFrame::Value {
@@ -499,9 +496,7 @@ fn run_encode_ejson(
                     }
                     out.push(b']');
                 } else if tail.tag() == TAG_CONS {
-                    let (h, t) = read
-                        .as_cons(read.brand(tail))
-                        .ok_or(EncodeErr::InvalidEjson(tail))?;
+                    let (h, t) = read.as_cons(read.brand(tail)).ok_or(BadJson::Ejson(tail))?;
                     out.push(b',');
                     if opts.pretty {
                         out.push(b'\n');
@@ -516,7 +511,7 @@ fn run_encode_ejson(
                         indent: indent + 1,
                     });
                 } else {
-                    return Err(EncodeErr::InvalidEjson(tail));
+                    return Err(BadJson::Ejson(tail));
                 }
             }
             EncFrame::Value { word, indent } => {
@@ -525,22 +520,17 @@ fn run_encode_ejson(
                 } else if word.is_nil() {
                     out.extend_from_slice(b"[]");
                 } else if let Some(aid) = word.as_atom() {
-                    let s = env
-                        .atoms
-                        .resolve(aid)
-                        .ok_or(EncodeErr::InvalidEjson(word))?;
+                    let s = env.atoms.resolve(aid).ok_or(BadJson::Ejson(word))?;
                     match s.as_str() {
                         "true" | "false" | "null" => out.extend_from_slice(s.as_bytes()),
                         "nil" if opts.use_nil => out.extend_from_slice(b"null"),
                         other => {
                             write_json_str(&mut out, opts, other.as_bytes())
-                                .map_err(|()| EncodeErr::InvalidString(word))?;
+                                .map_err(|()| BadJson::String(word))?;
                         }
                     }
                 } else if word.tag() == TAG_CONS {
-                    let (h, t) = read
-                        .as_cons(read.brand(word))
-                        .ok_or(EncodeErr::InvalidEjson(word))?;
+                    let (h, t) = read.as_cons(read.brand(word)).ok_or(BadJson::Ejson(word))?;
                     out.push(b'[');
                     if opts.pretty {
                         out.push(b'\n');
@@ -558,33 +548,32 @@ fn run_encode_ejson(
                     // EJSON `{Proplist}` object representation (`{[ {K, V}, ... ]}`)
                     let bw = read.brand(word);
                     if read.tuple_arity(bw) != Some(1) {
-                        return Err(EncodeErr::InvalidEjson(word));
+                        return Err(BadJson::Ejson(word));
                     }
                     let mut cur = read
                         .tuple_element_1based(bw, 1)
-                        .ok_or(EncodeErr::InvalidEjson(word))?
+                        .ok_or(BadJson::Ejson(word))?
                         .raw();
                     let mut pairs = Vec::new();
                     while cur.tag() == TAG_CONS {
-                        let (item, next) = read
-                            .as_cons(read.brand(cur))
-                            .ok_or(EncodeErr::InvalidEjson(word))?;
+                        let (item, next) =
+                            read.as_cons(read.brand(cur)).ok_or(BadJson::Ejson(word))?;
                         if item.raw().tag() != TAG_TUPLE || read.tuple_arity(item) != Some(2) {
-                            return Err(EncodeErr::InvalidEjson(item.raw()));
+                            return Err(BadJson::Ejson(item.raw()));
                         }
                         let k = read
                             .tuple_element_1based(item, 1)
-                            .ok_or(EncodeErr::InvalidEjson(word))?
+                            .ok_or(BadJson::Ejson(word))?
                             .raw();
                         let v = read
                             .tuple_element_1based(item, 2)
-                            .ok_or(EncodeErr::InvalidEjson(word))?
+                            .ok_or(BadJson::Ejson(word))?
                             .raw();
                         pairs.push((k, v));
                         cur = next.raw();
                     }
                     if !cur.is_nil() {
-                        return Err(EncodeErr::InvalidEjson(word));
+                        return Err(BadJson::Ejson(word));
                     }
                     out.push(b'{');
                     stack.push(EncFrame::ObjMembers {
@@ -595,11 +584,11 @@ fn run_encode_ejson(
                     });
                 } else if let Some(bv) = read_binary(&read, read.brand(word)) {
                     write_json_str(&mut out, opts, bv.as_slice())
-                        .map_err(|()| EncodeErr::InvalidString(word))?;
+                        .map_err(|()| BadJson::String(word))?;
                 } else if word.tag() == TAG_BOXED {
                     let s = read.space_slice(word.0);
                     let idx = word.ptr_index();
-                    let hdr = s.get(idx).ok_or(EncodeErr::InvalidEjson(word))?.0;
+                    let hdr = s.get(idx).ok_or(BadJson::Ejson(word))?.0;
                     match hdr & HDR_SUBTAG_MASK {
                         HDR_FLATMAP | HDR_HAMT_NODE => {
                             let pairs = collect_map_pairs(&read, word);
@@ -612,17 +601,17 @@ fn run_encode_ejson(
                             });
                         }
                         HDR_FLOAT => {
-                            let bits = s.get(idx + 1).ok_or(EncodeErr::InvalidEjson(word))?.0;
+                            let bits = s.get(idx + 1).ok_or(BadJson::Ejson(word))?.0;
                             let f = f64::from_bits(bits);
                             if !f.is_finite() {
-                                return Err(EncodeErr::InvalidEjson(word));
+                                return Err(BadJson::Ejson(word));
                             }
                             let v = if f == 0.0 { 0.0 } else { f };
                             out.extend_from_slice(dreamvm_term::format_float(v).as_bytes());
                         }
                         HDR_BIG_INT => {
                             let (neg, limbs) = read_bigint_limbs(&read, read.brand(word))
-                                .ok_or(EncodeErr::InvalidEjson(word))?;
+                                .ok_or(BadJson::Ejson(word))?;
                             let sign = if neg { Sign::Minus } else { Sign::Plus };
                             let num = NumBigInt::from_slice(
                                 sign,
@@ -633,10 +622,10 @@ fn run_encode_ejson(
                             );
                             out.extend_from_slice(num.to_str_radix(10).as_bytes());
                         }
-                        _ => return Err(EncodeErr::InvalidEjson(word)),
+                        _ => return Err(BadJson::Ejson(word)),
                     }
                 } else {
-                    return Err(EncodeErr::InvalidEjson(word));
+                    return Err(BadJson::Ejson(word));
                 }
             }
         }
@@ -656,9 +645,9 @@ fn encode_impl<'call>(
         }
         Err(err) => {
             let (tag_str, offender) = match err {
-                EncodeErr::InvalidEjson(w) => ("invalid_ejson", w),
-                EncodeErr::InvalidString(w) => ("invalid_string", w),
-                EncodeErr::InvalidMemberKey(w) => ("invalid_object_member_key", w),
+                BadJson::Ejson(w) => ("invalid_ejson", w),
+                BadJson::String(w) => ("invalid_string", w),
+                BadJson::MemberKey(w) => ("invalid_object_member_key", w),
             };
             let tag = RawWord::atom(env.atoms.intern(tag_str));
             let reason = alloc_tuple(env, &[tag, offender]);

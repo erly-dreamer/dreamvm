@@ -873,6 +873,9 @@ dependencies = [
  "dreamvm-bif-inet",
  "dreamvm-bif-macro",
  "dreamvm-bif-traits",
+ "dreamvm-core-bif",
+ "dreamvm-core-heap",
+ "dreamvm-core-word",
  "dreamvm-error",
  "dreamvm-process",
  "dreamvm-resources",
@@ -896,6 +899,9 @@ dependencies = [
  "dreamvm-alloc",
  "dreamvm-bif-macro",
  "dreamvm-bif-traits",
+ "dreamvm-core-bif",
+ "dreamvm-core-heap",
+ "dreamvm-core-word",
  "dreamvm-error",
  "dreamvm-process",
  "dreamvm-resources",
@@ -1031,6 +1037,8 @@ dependencies = [
 name = "dreamvm-boot-image"
 version = "0.8.0-dev"
 dependencies = [
+ "dreamvm-core-code",
+ "dreamvm-core-word",
  "dreamvm-ir",
  "dreamvm-loader",
  "erly-symbols",
@@ -1043,6 +1051,9 @@ name = "dreamvm-build"
 version = "0.8.0-dev"
 dependencies = [
  "dreamvm-code-server",
+ "dreamvm-core-code",
+ "dreamvm-core-word",
+ "erly-app-resource",
  "sha2",
  "thiserror",
  "zip",
@@ -1097,6 +1108,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "dreamvm-core-actor"
+version = "0.8.0-dev"
+dependencies = [
+ "dreamvm-core-code",
+ "dreamvm-core-heap",
+ "dreamvm-core-word",
+]
+
+[[package]]
 name = "dreamvm-core-bif"
 version = "0.8.0-dev"
 dependencies = [
@@ -1106,6 +1126,31 @@ dependencies = [
  "flate2",
  "inventory",
  "libm",
+]
+
+[[package]]
+name = "dreamvm-core-code"
+version = "0.8.0-dev"
+dependencies = [
+ "dreamvm-core-bif",
+ "dreamvm-core-heap",
+ "dreamvm-core-word",
+ "erly-beam-disasm",
+ "erly-beam-format",
+ "erly-etf",
+ "erly-symbols",
+ "flate2",
+]
+
+[[package]]
+name = "dreamvm-core-exec"
+version = "0.8.0-dev"
+dependencies = [
+ "dreamvm-core-actor",
+ "dreamvm-core-bif",
+ "dreamvm-core-code",
+ "dreamvm-core-heap",
+ "dreamvm-core-word",
 ]
 
 [[package]]
@@ -1127,6 +1172,9 @@ name = "dreamvm-distribution"
 version = "0.8.0-dev"
 dependencies = [
  "dreamvm-atom-table",
+ "dreamvm-core-actor",
+ "dreamvm-core-heap",
+ "dreamvm-core-word",
  "dreamvm-error",
  "dreamvm-etf",
  "dreamvm-process",
@@ -1161,6 +1209,8 @@ name = "dreamvm-etf"
 version = "0.8.0-dev"
 dependencies = [
  "dreamvm-alloc",
+ "dreamvm-core-heap",
+ "dreamvm-core-word",
  "dreamvm-term",
  "erly-etf",
  "erly-symbols",
@@ -1176,10 +1226,15 @@ version = "0.8.0-dev"
 dependencies = [
  "dreamvm-alloc",
  "dreamvm-atom-table",
+ "dreamvm-bif-macro",
  "dreamvm-bif-traits",
+ "dreamvm-core-bif",
+ "dreamvm-core-heap",
+ "dreamvm-core-word",
  "dreamvm-term",
  "dreamvm-trace",
  "erly-symbols",
+ "inventory",
 ]
 
 [[package]]
@@ -1228,6 +1283,12 @@ dependencies = [
  "dreamvm-bif-os-mon",
  "dreamvm-bif-traits",
  "dreamvm-code-server",
+ "dreamvm-core-actor",
+ "dreamvm-core-bif",
+ "dreamvm-core-code",
+ "dreamvm-core-exec",
+ "dreamvm-core-heap",
+ "dreamvm-core-word",
  "dreamvm-error",
  "dreamvm-etf",
  "dreamvm-ets",
@@ -1379,6 +1440,8 @@ dependencies = [
  "dreamvm-bif-traits",
  "dreamvm-code-server",
  "dreamvm-core-bif",
+ "dreamvm-core-heap",
+ "dreamvm-core-word",
  "dreamvm-error",
  "dreamvm-fiber",
  "dreamvm-host-runtime",
@@ -1419,6 +1482,9 @@ name = "dreamvm-nif"
 version = "0.8.0-dev"
 dependencies = [
  "dreamvm-bif-traits",
+ "dreamvm-core-bif",
+ "dreamvm-core-heap",
+ "dreamvm-core-word",
  "dreamvm-error",
  "dreamvm-nif-derive",
  "dreamvm-resources",
@@ -1447,6 +1513,9 @@ dependencies = [
  "dreamvm-alloc",
  "dreamvm-atom-table",
  "dreamvm-bif-erlang",
+ "dreamvm-core-actor",
+ "dreamvm-core-heap",
+ "dreamvm-core-word",
  "dreamvm-distribution",
  "dreamvm-error",
  "dreamvm-host-runtime",
@@ -1465,8 +1534,11 @@ dependencies = [
  "erly-symbols",
  "futures-util",
  "pin-project-lite",
+ "rustls",
+ "rustls-pemfile",
  "thiserror",
  "tokio",
+ "tokio-rustls",
  "tracing",
 ]
 
@@ -1477,6 +1549,9 @@ dependencies = [
  "dreamvm-alloc",
  "dreamvm-bif-inet",
  "dreamvm-bif-traits",
+ "dreamvm-core-actor",
+ "dreamvm-core-heap",
+ "dreamvm-core-word",
  "dreamvm-etf",
  "dreamvm-messaging",
  "dreamvm-nif",
@@ -1512,6 +1587,9 @@ dependencies = [
  "dreamvm-alloc",
  "dreamvm-atom-table",
  "dreamvm-bif-inet",
+ "dreamvm-core-actor",
+ "dreamvm-core-heap",
+ "dreamvm-core-word",
  "dreamvm-error",
  "dreamvm-etf",
  "dreamvm-process",
@@ -1552,6 +1630,8 @@ version = "0.8.0-dev"
 dependencies = [
  "dreamvm-alloc",
  "dreamvm-bif-traits",
+ "dreamvm-core-heap",
+ "dreamvm-core-word",
  "dreamvm-error",
  "dreamvm-etf",
  "dreamvm-term",

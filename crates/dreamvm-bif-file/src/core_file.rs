@@ -3951,13 +3951,7 @@ mod tests {
                         let raws = make_args(ctx);
                         let branded: Vec<BifVal<'_>> =
                             raws.into_iter().map(|r| ctx.brand_raw(r)).collect();
-                        let mut cenv = CoreBifEnv {
-                            ctx,
-                            self_pid: RawWord::NIL,
-                            atoms: &atoms,
-                            ets: &ets,
-                            bad_culprit: RawWord::NIL,
-                        };
+                        let mut cenv = CoreBifEnv::with_defaults(ctx, RawWord::NIL, &atoms, &ets);
                         CoreFileBifRegistry::call(slot, &mut cenv, &branded)
                             .into_result()
                             .unwrap()
@@ -4071,13 +4065,7 @@ mod tests {
                 .with_bif_ctx(|ctx| {
                     let d = alloc_binary_raw(&mut ctx.heap, &big);
                     let args = [ctx.brand_raw(h2), ctx.brand_raw(d)];
-                    let mut cenv = CoreBifEnv {
-                        ctx,
-                        self_pid: RawWord::NIL,
-                        atoms: &atoms,
-                        ets: &ets,
-                        bad_culprit: RawWord::NIL,
-                    };
+                    let mut cenv = CoreBifEnv::with_defaults(ctx, RawWord::NIL, &atoms, &ets);
                     CoreFileBifRegistry::call(slot_wr, &mut cenv, &args).is_cold_outcome()
                 })
                 .unwrap();

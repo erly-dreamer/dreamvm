@@ -740,13 +740,9 @@ fn dual_v1_v2_rustler_macros_register_and_execute_directly_on_core_bif_env() {
             let price_val = BifVal::small(25);
 
             // Invoke the unchanged `#[rustler::nif]` function via its `CoreBifRegistration`!
-            let mut core_env = CoreBifEnv {
-                ctx,
-                self_pid: RawWord::pid(1, 0),
-                atoms: &domain.atoms,
-                ets: &ets,
-                bad_culprit: RawWord::nil(),
-            };
+            let mut core_env =
+                CoreBifEnv::with_defaults(ctx, RawWord::pid(1, 0), &domain.atoms, &ets);
+            core_env.resources = &domain.table;
             let ret = (normal_reg.func)(&mut core_env, &[order_val, price_val]);
             let tup_val = ret.into_result().expect("dual normal NIF returned ok");
 

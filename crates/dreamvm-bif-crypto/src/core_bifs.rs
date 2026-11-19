@@ -61,9 +61,7 @@ fn flatten_iodata_ref(root: CompatTermRef<'_>) -> Option<Vec<u8>> {
     if root.is_nil() {
         return Some(Vec::new());
     }
-    if root.list_head_tail().is_none() {
-        return None;
-    }
+    let _ = root.list_head_tail()?;
     let mut out = Vec::new();
     let mut stack = vec![root];
     while let Some(cur) = stack.pop() {
@@ -127,18 +125,18 @@ fn read_u64_positive(term: CompatTermRef<'_>) -> Result<u64, bool> {
     if let Some(u) = term.as_u64() {
         return if u == 0 { Err(true) } else { Ok(u) };
     }
-    if term.is_integer() {
-        if let Some((neg, limbs)) = term.as_integer_sign_magnitude() {
-            if !neg && limbs.is_empty() {
-                return Err(true);
-            }
-            if !neg && limbs.len() == 1 {
-                return if limbs[0] == 0 {
-                    Err(true)
-                } else {
-                    Ok(limbs[0])
-                };
-            }
+    if term.is_integer()
+        && let Some((neg, limbs)) = term.as_integer_sign_magnitude()
+    {
+        if !neg && limbs.is_empty() {
+            return Err(true);
+        }
+        if !neg && limbs.len() == 1 {
+            return if limbs[0] == 0 {
+                Err(true)
+            } else {
+                Ok(limbs[0])
+            };
         }
     }
     Err(false)

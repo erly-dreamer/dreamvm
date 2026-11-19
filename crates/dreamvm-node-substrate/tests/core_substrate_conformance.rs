@@ -492,3 +492,46 @@ fn queued_node_substrate_serves_off_thread_whereis_and_liveness_without_kernel_s
         ]))
     );
 }
+
+#[test]
+fn core_substrate_etf_to_detached_handles_large_lists_and_overflow_charlists() {
+    let kernel = ActorKernelHandle::new(TEST_NODE, TEST_CREATION).expect("valid kernel");
+    let mut direct = kernel.direct_substrate();
+    let (rx_pid, rx_mb) = direct
+        .spawn_local(SpawnOptions::default())
+        .expect("spawn receiver");
+
+    // 1. > 256-element heterogeneous proper list (`LIST_EXT`) round-trips losslessly.
+    let large_list = EtfTerm::List {
+        elements: (1..=400_i32)
+            .map(|i| {
+                EtfTerm::Tuple(vec![
+                    EtfTerm::Atom(Atom::known("entry")),
+                    EtfTerm::Integer(i * 1000),
+                    EtfTerm::Binary(format!("payload-{i}").into_bytes()),
+                ])
+            })
+            .collect(),
+        tail: Box::new(EtfTerm::Nil),
+    };
+
+    // 2. 1 KiB ASCII charlist (`STRING_EXT`: 1027 wire bytes -> 257 initial young words,
+    //    decoding 1024 cons cells = 2048 words and spilling into `OverflowScratch`!).
+    let charlist_etf = EtfTerm::List {
+        elements: (0..1024_usize)
+            .map(|i| EtfTerm::SmallInteger(b'a' + ((i % 26) as u8)))
+            .collect(),
+        tail: Box::new(EtfTerm::Nil),
+    };
+
+    // Deliver both through `DirectNodeSubstrate::send` -> `CoreMailbox`!
+    direct
+        .send(SendTarget::LocalPid(rx_pid.clone()), large_list.clone())
+        .expect("send large_list");
+    direct
+        .send(SendTarget::LocalPid(rx_pid), charlist_etf.clone())
+        .expect("send charlist");
+    kernel.service();
+    assert_eq!(rx_mb.try_recv(), Some(large_list));
+    assert_eq!(rx_mb.try_recv(), Some(charlist_etf));
+}

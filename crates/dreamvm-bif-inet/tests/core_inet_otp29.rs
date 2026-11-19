@@ -69,13 +69,7 @@ fn call_inet(
         .with_bif_ctx(|ctx| {
             let raws = build_args(ctx);
             let branded: Vec<BifVal<'_>> = raws.into_iter().map(|r| ctx.brand_raw(r)).collect();
-            let mut cenv = CoreBifEnv {
-                ctx,
-                self_pid: RawWord::NIL,
-                atoms,
-                ets,
-                bad_culprit: RawWord::NIL,
-            };
+            let mut cenv = CoreBifEnv::with_defaults(ctx, RawWord::NIL, atoms, ets);
             let ret = CoreInetBifRegistry::call(slot, &mut cenv, &branded);
             if ret.is_cold_outcome() {
                 (true, RawWord::NIL)
@@ -558,13 +552,7 @@ fn core_inet_otp29_select_abort_down_slab_gc_and_wrapper_fidelity() {
             .with_bif_ctx(|ctx| {
                 let raws = build_args(ctx);
                 let branded: Vec<BifVal<'_>> = raws.into_iter().map(|r| ctx.brand_raw(r)).collect();
-                let mut cenv = CoreBifEnv {
-                    ctx,
-                    self_pid,
-                    atoms: &atoms,
-                    ets: &ets,
-                    bad_culprit: RawWord::NIL,
-                };
+                let mut cenv = CoreBifEnv::with_defaults(ctx, self_pid, &atoms, &ets);
                 let ret = CoreInetBifRegistry::call(slot, &mut cenv, &branded);
                 if ret.is_cold_outcome() {
                     (true, RawWord::NIL)

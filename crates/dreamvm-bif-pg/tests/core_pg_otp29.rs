@@ -100,13 +100,7 @@ fn core_pg_otp29_delta_notifications_and_exit_cleanup() {
         let (mon_ret, _) = owner
             .with_bif_ctx(|ctx| {
                 let args = [ctx.brand_raw(scope_w), ctx.brand_raw(grp_w)];
-                let mut cenv = CoreBifEnv {
-                    ctx,
-                    self_pid: pid_sub,
-                    atoms: &atoms,
-                    ets: &ets,
-                    bad_culprit: RawWord::NIL,
-                };
+                let mut cenv = CoreBifEnv::with_defaults(ctx, pid_sub, &atoms, &ets);
                 CorePgBifRegistry::call(mon_slot, &mut cenv, &args)
                     .into_result()
                     .unwrap()
@@ -124,13 +118,7 @@ fn core_pg_otp29_delta_notifications_and_exit_cleanup() {
                     ctx.brand_raw(grp_w),
                     ctx.brand_raw(pid_worker),
                 ];
-                let mut cenv = CoreBifEnv {
-                    ctx,
-                    self_pid: pid_worker,
-                    atoms: &atoms,
-                    ets: &ets,
-                    bad_culprit: RawWord::NIL,
-                };
+                let mut cenv = CoreBifEnv::with_defaults(ctx, pid_worker, &atoms, &ets);
                 CorePgBifRegistry::call(join_slot, &mut cenv, &args)
                     .into_result()
                     .unwrap()
@@ -147,13 +135,7 @@ fn core_pg_otp29_delta_notifications_and_exit_cleanup() {
         let (ms_ret, _) = owner
             .with_bif_ctx(|ctx| {
                 let args = [ctx.brand_raw(scope_w), ctx.brand_raw(grp_w)];
-                let mut cenv = CoreBifEnv {
-                    ctx,
-                    self_pid: pid_sub,
-                    atoms: &atoms,
-                    ets: &ets,
-                    bad_culprit: RawWord::NIL,
-                };
+                let mut cenv = CoreBifEnv::with_defaults(ctx, pid_sub, &atoms, &ets);
                 CorePgBifRegistry::call(get_slot, &mut cenv, &args)
                     .into_result()
                     .unwrap()
@@ -292,13 +274,7 @@ fn core_pg_otp29_duplicate_join_demonitor_flush_and_dead_pid_parity() {
                         ctx.brand_raw(dup_g),
                         ctx.brand_raw(pid_worker),
                     ];
-                    let mut cenv = CoreBifEnv {
-                        ctx,
-                        self_pid: pid_worker,
-                        atoms: &atoms,
-                        ets: &ets,
-                        bad_culprit: RawWord::NIL,
-                    };
+                    let mut cenv = CoreBifEnv::with_defaults(ctx, pid_worker, &atoms, &ets);
                     CorePgBifRegistry::call(join_slot, &mut cenv, &args)
                         .into_result()
                         .unwrap()
@@ -311,13 +287,7 @@ fn core_pg_otp29_duplicate_join_demonitor_flush_and_dead_pid_parity() {
         let (m2, _) = owner
             .with_bif_ctx(|ctx| {
                 let args = [ctx.brand_raw(scope_w), ctx.brand_raw(dup_g)];
-                let mut cenv = CoreBifEnv {
-                    ctx,
-                    self_pid: pid_sub,
-                    atoms: &atoms,
-                    ets: &ets,
-                    bad_culprit: RawWord::NIL,
-                };
+                let mut cenv = CoreBifEnv::with_defaults(ctx, pid_sub, &atoms, &ets);
                 CorePgBifRegistry::call(get_slot, &mut cenv, &args)
                     .into_result()
                     .unwrap()
@@ -334,13 +304,7 @@ fn core_pg_otp29_duplicate_join_demonitor_flush_and_dead_pid_parity() {
                         ctx.brand_raw(dup_g),
                         ctx.brand_raw(pid_worker),
                     ];
-                    let mut cenv = CoreBifEnv {
-                        ctx,
-                        self_pid: pid_worker,
-                        atoms: &atoms,
-                        ets: &ets,
-                        bad_culprit: RawWord::NIL,
-                    };
+                    let mut cenv = CoreBifEnv::with_defaults(ctx, pid_worker, &atoms, &ets);
                     CorePgBifRegistry::call(leave_slot, &mut cenv, &args)
                         .into_result()
                         .unwrap()
@@ -352,13 +316,7 @@ fn core_pg_otp29_duplicate_join_demonitor_flush_and_dead_pid_parity() {
             let (ml, _) = owner
                 .with_bif_ctx(|ctx| {
                     let args = [ctx.brand_raw(scope_w), ctx.brand_raw(dup_g)];
-                    let mut cenv = CoreBifEnv {
-                        ctx,
-                        self_pid: pid_sub,
-                        atoms: &atoms,
-                        ets: &ets,
-                        bad_culprit: RawWord::NIL,
-                    };
+                    let mut cenv = CoreBifEnv::with_defaults(ctx, pid_sub, &atoms, &ets);
                     CorePgBifRegistry::call(get_slot, &mut cenv, &args)
                         .into_result()
                         .unwrap()
@@ -375,13 +333,7 @@ fn core_pg_otp29_duplicate_join_demonitor_flush_and_dead_pid_parity() {
                     ctx.brand_raw(dup_g),
                     ctx.brand_raw(pid_worker),
                 ];
-                let mut cenv = CoreBifEnv {
-                    ctx,
-                    self_pid: pid_worker,
-                    atoms: &atoms,
-                    ets: &ets,
-                    bad_culprit: RawWord::NIL,
-                };
+                let mut cenv = CoreBifEnv::with_defaults(ctx, pid_worker, &atoms, &ets);
                 CorePgBifRegistry::call(leave_slot, &mut cenv, &args)
                     .into_result()
                     .unwrap()
@@ -394,13 +346,7 @@ fn core_pg_otp29_duplicate_join_demonitor_flush_and_dead_pid_parity() {
         let (mon_ret, _) = owner
             .with_bif_ctx(|ctx| {
                 let args = [ctx.brand_raw(scope_w), ctx.brand_raw(mon_g)];
-                let mut cenv = CoreBifEnv {
-                    ctx,
-                    self_pid: pid_sub,
-                    atoms: &atoms,
-                    ets: &ets,
-                    bad_culprit: RawWord::NIL,
-                };
+                let mut cenv = CoreBifEnv::with_defaults(ctx, pid_sub, &atoms, &ets);
                 CorePgBifRegistry::call(mon_slot, &mut cenv, &args)
                     .into_result()
                     .unwrap()
@@ -417,13 +363,7 @@ fn core_pg_otp29_duplicate_join_demonitor_flush_and_dead_pid_parity() {
                     ctx.brand_raw(mon_g),
                     ctx.brand_raw(pid_worker),
                 ];
-                let mut cenv = CoreBifEnv {
-                    ctx,
-                    self_pid: pid_worker,
-                    atoms: &atoms,
-                    ets: &ets,
-                    bad_culprit: RawWord::NIL,
-                };
+                let mut cenv = CoreBifEnv::with_defaults(ctx, pid_worker, &atoms, &ets);
                 CorePgBifRegistry::call(join_slot, &mut cenv, &args)
                     .into_result()
                     .unwrap()
@@ -435,13 +375,7 @@ fn core_pg_otp29_duplicate_join_demonitor_flush_and_dead_pid_parity() {
             let (dr, _) = owner
                 .with_bif_ctx(|ctx| {
                     let args = [ctx.brand_raw(scope_w), ctx.brand_raw(mon_ref)];
-                    let mut cenv = CoreBifEnv {
-                        ctx,
-                        self_pid: pid_sub,
-                        atoms: &atoms,
-                        ets: &ets,
-                        bad_culprit: RawWord::NIL,
-                    };
+                    let mut cenv = CoreBifEnv::with_defaults(ctx, pid_sub, &atoms, &ets);
                     CorePgBifRegistry::call(demon_slot, &mut cenv, &args)
                         .into_result()
                         .unwrap()
@@ -469,13 +403,7 @@ fn core_pg_otp29_duplicate_join_demonitor_flush_and_dead_pid_parity() {
         let (mon_dead_ret, _) = owner
             .with_bif_ctx(|ctx| {
                 let args = [ctx.brand_raw(scope_w), ctx.brand_raw(dead_g)];
-                let mut cenv = CoreBifEnv {
-                    ctx,
-                    self_pid: pid_sub,
-                    atoms: &atoms,
-                    ets: &ets,
-                    bad_culprit: RawWord::NIL,
-                };
+                let mut cenv = CoreBifEnv::with_defaults(ctx, pid_sub, &atoms, &ets);
                 CorePgBifRegistry::call(mon_slot, &mut cenv, &args)
                     .into_result()
                     .unwrap()
@@ -492,13 +420,7 @@ fn core_pg_otp29_duplicate_join_demonitor_flush_and_dead_pid_parity() {
                     ctx.brand_raw(dead_g),
                     ctx.brand_raw(pid_dead),
                 ];
-                let mut cenv = CoreBifEnv {
-                    ctx,
-                    self_pid: pid_worker,
-                    atoms: &atoms,
-                    ets: &ets,
-                    bad_culprit: RawWord::NIL,
-                };
+                let mut cenv = CoreBifEnv::with_defaults(ctx, pid_worker, &atoms, &ets);
                 CorePgBifRegistry::call(join_slot, &mut cenv, &args)
                     .into_result()
                     .unwrap()
@@ -510,13 +432,7 @@ fn core_pg_otp29_duplicate_join_demonitor_flush_and_dead_pid_parity() {
         let (dead_ms, _) = owner
             .with_bif_ctx(|ctx| {
                 let args = [ctx.brand_raw(scope_w), ctx.brand_raw(dead_g)];
-                let mut cenv = CoreBifEnv {
-                    ctx,
-                    self_pid: pid_sub,
-                    atoms: &atoms,
-                    ets: &ets,
-                    bad_culprit: RawWord::NIL,
-                };
+                let mut cenv = CoreBifEnv::with_defaults(ctx, pid_sub, &atoms, &ets);
                 CorePgBifRegistry::call(get_slot, &mut cenv, &args)
                     .into_result()
                     .unwrap()
@@ -604,13 +520,7 @@ fn core_pg_guardrail2_overflow_group_and_guardrail7_deep_nested_term() {
                     ctx.brand_raw(map_grp),
                     ctx.brand_raw(pid_worker),
                 ];
-                let mut cenv = CoreBifEnv {
-                    ctx,
-                    self_pid: pid_worker,
-                    atoms: &atoms,
-                    ets: &ets,
-                    bad_culprit: RawWord::NIL,
-                };
+                let mut cenv = CoreBifEnv::with_defaults(ctx, pid_worker, &atoms, &ets);
                 CorePgBifRegistry::call(join_slot, &mut cenv, &args)
                     .into_result()
                     .unwrap()
@@ -633,13 +543,7 @@ fn core_pg_guardrail2_overflow_group_and_guardrail7_deep_nested_term() {
                     ctx.brand_raw(cur),
                     ctx.brand_raw(pid_worker),
                 ];
-                let mut cenv = CoreBifEnv {
-                    ctx,
-                    self_pid: pid_worker,
-                    atoms: &atoms,
-                    ets: &ets,
-                    bad_culprit: RawWord::NIL,
-                };
+                let mut cenv = CoreBifEnv::with_defaults(ctx, pid_worker, &atoms, &ets);
                 assert_eq!(
                     CorePgBifRegistry::call(join_slot, &mut cenv, &args)
                         .into_result()

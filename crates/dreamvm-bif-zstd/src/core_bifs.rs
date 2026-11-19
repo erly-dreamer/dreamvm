@@ -139,11 +139,8 @@ fn flatten_iodata(read: &TurnRead<'_, '_>, root: RawWord) -> Option<Vec<u8>> {
             }
         }
         if cur.tag() != TAG_CONS && !cur.is_nil() {
-            if let Some(bv) = read_binary(read, read.brand(cur)) {
-                out.extend_from_slice(bv.as_slice());
-            } else {
-                return None;
-            }
+            let bv = read_binary(read, read.brand(cur))?;
+            out.extend_from_slice(bv.as_slice());
         }
     }
     Some(out)

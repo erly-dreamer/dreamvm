@@ -54,9 +54,7 @@ fn flatten_iodata_ref(root: CompatTermRef<'_>) -> Option<Vec<u8>> {
     if root.is_nil() {
         return Some(Vec::new());
     }
-    if root.list_head_tail().is_none() {
-        return None;
-    }
+    let _ = root.list_head_tail()?;
     let mut out = Vec::new();
     let mut stack = vec![root];
     while let Some(cur) = stack.pop() {
@@ -399,7 +397,7 @@ fn parse_datetime_arg(term: CompatTermRef<'_>) -> Option<(i64, u32, u32, u32, u3
     let h = u32::try_from(tm.tuple_element(0)?.as_i64()?).ok()?;
     let mi = u32::try_from(tm.tuple_element(1)?.as_i64()?).ok()?;
     let s = u32::try_from(tm.tuple_element(2)?.as_i64()?).ok()?;
-    if !(1..=12).contains(&mo) || d < 1 || d > 31 || h > 23 || mi > 59 || s > 59 {
+    if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || h > 23 || mi > 59 || s > 59 {
         return None;
     }
     Some((y, mo, d, h, mi, s))
@@ -1980,9 +1978,9 @@ fn parse_re_run_options(
     Ok((cflags, ropts))
 }
 
-fn inspect_compiled_mp(
-    pat_term: CompatTermRef<'_>,
-) -> Option<Result<(Arc<CompiledRegex>, i64, bool), ()>> {
+type InspectedMp = (Arc<CompiledRegex>, i64, bool);
+
+fn inspect_compiled_mp(pat_term: CompatTermRef<'_>) -> Option<Result<InspectedMp, ()>> {
     let arity = pat_term.tuple_len()?;
     if arity != 5 {
         return Some(Err(()));
@@ -2203,7 +2201,7 @@ fn impl_re_inspect_2<'call>(
     })
 }
 
-fn build_capture_val<'borrow, 'call>(
+fn build_capture_val<'call>(
     b: &mut CompatNativeCall<'call>,
     subject: &[u8],
     unicode: bool,
