@@ -30,6 +30,18 @@ pub mod bs_create;
 #[forbid(unsafe_code)]
 pub mod bs_match;
 #[forbid(unsafe_code)]
+pub mod clock {
+    use std::sync::LazyLock;
+    use std::time::Instant;
+
+    static CORE_MONOTONIC_EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
+
+    #[inline]
+    pub fn core_monotonic_epoch() -> Instant {
+        *CORE_MONOTONIC_EPOCH
+    }
+}
+#[forbid(unsafe_code)]
 pub mod cold_resources;
 #[forbid(unsafe_code)]
 pub mod compare;

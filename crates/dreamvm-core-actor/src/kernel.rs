@@ -482,6 +482,11 @@ pub enum SpawnTarget {
         fun_atom: u32,
         args: Vec<DetachedTerm, OriginAlloc<Processes>>,
     },
+    BeamOnLoad {
+        mod_atom: u32,
+        mod_id: u32,
+        entry_pc: u32,
+    },
     BeamClosure {
         fun: DetachedTerm,
         args: Vec<DetachedTerm, OriginAlloc<Processes>>,
@@ -696,6 +701,8 @@ pub struct SchedulerShardDir {
     free_slots: Mutex<Vec<(u32, u16)>>,
     has_spawns: AtomicBool,
     spawn_inbox: Mutex<Vec<PendingSpawn, OriginAlloc<Processes>>>,
+    has_code_events: AtomicBool,
+    code_events: Mutex<Vec<(u8, u32, bool)>>,
     pub doorbell: SchedulerDoorbell,
 }
 
@@ -713,6 +720,8 @@ impl SchedulerShardDir {
             free_slots: Mutex::new(free_slots),
             has_spawns: AtomicBool::new(false),
             spawn_inbox: Mutex::new(Vec::new_in(OriginAlloc::new())),
+            has_code_events: AtomicBool::new(false),
+            code_events: Mutex::new(Vec::new()),
             doorbell: SchedulerDoorbell::new(),
         }
     }
@@ -779,6 +788,29 @@ impl SchedulerShardDir {
         self.has_spawns.store(false, Ordering::Release);
         core::mem::swap(&mut *guard, out);
     }
+
+    pub fn push_code_event(&self, kind: u8, mod_atom: u32, moved_to_on_load: bool) {
+        {
+            let mut guard = self.code_events.lock().unwrap();
+            guard.push((kind, mod_atom, moved_to_on_load));
+            self.has_code_events.store(true, Ordering::Release);
+        }
+        self.doorbell.notify();
+    }
+
+    #[inline(always)]
+    pub fn has_pending_code_events(&self) -> bool {
+        self.has_code_events.load(Ordering::Acquire)
+    }
+
+    pub fn drain_code_events(&self, out: &mut Vec<(u8, u32, bool)>) {
+        if !self.has_code_events.load(Ordering::Acquire) {
+            return;
+        }
+        let mut guard = self.code_events.lock().unwrap();
+        self.has_code_events.store(false, Ordering::Release);
+        core::mem::swap(&mut *guard, out);
+    }
 }
 
 /// Cross-scheduler OTP BIF timer entry (`erlang:start_timer/3,4`, `erlang:send_after/3,4`).
@@ -796,8 +828,11 @@ pub struct ScheduledBifTimer {
 /// [`PidSlotDirectory`] without introducing Tokio or upper-layer dependencies into `dreamvm-core-*`.
 #[allow(unused_variables, clippy::too_many_arguments)]
 pub trait CoreSubsystemHooks: Send + Sync {
-    /// Invoked once on each OS scheduler worker thread before its run loop begins.
+    /// Invoked on each OS scheduler worker thread when subsystem hooks are installed or refreshed.
     fn on_scheduler_thread_start(&self, sched_id: u16) {}
+
+    /// Invoked on each OS scheduler worker thread immediately before thread exit.
+    fn on_scheduler_thread_stop(&self, sched_id: u16) {}
 
     /// Invoked synchronously whenever an actor exits (`terminate_actor`).
     fn on_actor_exit(&self, dead_pid: RawWord, reason_atom: u32, reason: &DetachedTerm) {}
@@ -1067,6 +1102,7 @@ pub struct PidSlotDirectory {
     has_bif_timers: AtomicBool,
     bif_timers: Mutex<HashMap<u64, ScheduledBifTimer>>,
     has_subsystems: AtomicBool,
+    subsystems_epoch: AtomicU64,
     subsystems: RwLock<Option<Arc<dyn CoreSubsystemHooks>>>,
 }
 
@@ -1100,6 +1136,7 @@ impl PidSlotDirectory {
             has_bif_timers: AtomicBool::new(false),
             bif_timers: Mutex::new(HashMap::new()),
             has_subsystems: AtomicBool::new(false),
+            subsystems_epoch: AtomicU64::new(0),
             subsystems: RwLock::new(None),
         })
     }
@@ -1109,6 +1146,20 @@ impl PidSlotDirectory {
         let present = hooks.is_some();
         *self.subsystems.write().unwrap_or_else(|e| e.into_inner()) = hooks;
         self.has_subsystems.store(present, Ordering::Release);
+        self.bump_subsystems_epoch();
+    }
+
+    /// Bumps the subsystem epoch and wakes scheduler worker threads so they refresh thread-local bindings.
+    pub fn bump_subsystems_epoch(&self) {
+        self.subsystems_epoch.fetch_add(1, Ordering::AcqRel);
+        for shard in &self.shards {
+            shard.doorbell.notify();
+        }
+    }
+
+    #[inline(always)]
+    pub fn subsystems_epoch(&self) -> u64 {
+        self.subsystems_epoch.load(Ordering::Acquire)
     }
 
     /// Returns the active [`CoreSubsystemHooks`] if installed (`O(1)` atomic fast path when `None`).
@@ -1123,14 +1174,15 @@ impl PidSlotDirectory {
             .clone()
     }
 
-    /// Switches `current_clock_ms()` from deterministic virtual time to monotonic wall-clock time.
+    /// Switches `current_clock_ms()` from deterministic virtual time to monotonic wall-clock time
+    /// anchored on `dreamvm_core_heap::clock::core_monotonic_epoch()` (matching `erlang:monotonic_time`).
     pub fn enable_real_time_clock(&self) {
         let mut guard = self
             .real_time_origin
             .write()
             .unwrap_or_else(|e| e.into_inner());
         if guard.is_none() {
-            *guard = Some(Instant::now());
+            *guard = Some(dreamvm_core_heap::clock::core_monotonic_epoch());
         }
         self.use_real_time.store(true, Ordering::Release);
     }
@@ -1427,6 +1479,12 @@ impl PidSlotDirectory {
         }
         if slot.push_signal(generation, sig) {
             shard.doorbell.notify();
+            if sched != 0
+                && self.use_real_time.load(Ordering::Relaxed)
+                && let Some(first) = self.shards.first()
+            {
+                first.doorbell.notify();
+            }
             true
         } else {
             false

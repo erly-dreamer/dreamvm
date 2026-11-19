@@ -1651,6 +1651,12 @@ impl CodeModule {
         }
     }
 
+    /// Lock-free borrowed access to the published native JIT artifact keepalive (`OnceLock::get`).
+    #[inline(always)]
+    pub fn jit_keepalive_ref(&self) -> Option<&Arc<dyn core::any::Any + Send + Sync>> {
+        self.jit_keepalive.get()
+    }
+
     #[inline(always)]
     pub fn is_on_load_pending(&self) -> bool {
         (self.flags.load(Ordering::Acquire) & MODULE_FLAG_ON_LOAD_PENDING) != 0
@@ -1708,6 +1714,7 @@ pub struct TracePatternEntry {
 }
 
 /// 2-generation `(curr, old, pending)` slot for a single module atom.
+#[derive(Clone)]
 pub struct ModuleGenerationSlot {
     pub epoch: Arc<ModuleEpoch>,
     pub curr: Option<(u32, Arc<CodeModule>)>,
@@ -1741,21 +1748,12 @@ pub type NifOnLoadFn = Arc<
         + Sync,
 >;
 
-/// OTP 2-generation `(curr, old, pending)` `CodeServer` with:
-/// - `O(1)` `mod_id` indexing (`0` `Arc` clones per `ExportIC` call!),
-/// - Per-module `ModuleEpoch` (`AtomicU64`) invalidation + global `vm_epoch`,
-/// - Pre-public `on_load` isolation (`ON_LOAD_PENDING`: intra-module calls on `on_load_owner_pid`
-///   resolve `pending` while external callers continue seeing prior `curr` or park on first load),
-/// - `check_process_code` scanning `IP`, `call_frames`, and `catch_frames`,
-/// - `delete_module`, `soft_purge`, and `purge` (dropping `old` so `OriginAlloc<Code>` frees!).
-pub struct CodeServer {
-    epoch: u64,
-    slots: HashMap<u32, ModuleGenerationSlot>,
-    modules_by_id: Vec<Option<Arc<CodeModule>>>,
-    mod_gen_epochs: Vec<AtomicU64>,
-    pending_on_load_count: usize,
-    global_lit_words: Vec<RawWord>,
-    global_lit_arc: Arc<[RawWord]>,
+pub const MAX_MODULE_GENERATIONS: usize = 65_536;
+
+/// Shared VM-wide tables and atomic module-generation epochs retained across copy-on-write
+/// [`CodeServer`] snapshots (`+S 1..32` zero-lock hot turns).
+pub struct CodeServerShared {
+    pub mod_gen_epochs: Box<[AtomicU64]>,
     pub ets: dreamvm_core_heap::ets::EtsRegistry,
     pub resources: dreamvm_core_heap::cold_resources::SharedColdResourceTable,
     pub persistent_terms: dreamvm_core_heap::persistent_term::CorePersistentTermTable,
@@ -1766,10 +1764,11 @@ pub struct CodeServer {
     nif_on_load: std::sync::RwLock<Option<NifOnLoadFn>>,
     trace_patterns: std::sync::RwLock<HashMap<(u32, u32, u8), TracePatternEntry>>,
     has_trace_patterns: core::sync::atomic::AtomicBool,
-    autoloader: Option<BeamAutoloadFn>,
+    autoloader: std::sync::RwLock<Option<BeamAutoloadFn>>,
     failed_autoloads: std::sync::RwLock<std::collections::HashSet<u32>>,
     dynamic_code_paths: std::sync::RwLock<Vec<String>>,
     staged_binary_loads: std::sync::Mutex<std::collections::VecDeque<(u32, Vec<u8>)>>,
+    has_staged_loads: core::sync::atomic::AtomicBool,
     started_apps: std::sync::RwLock<std::collections::HashSet<u32>>,
     init_args: std::sync::RwLock<Vec<(String, Vec<Vec<String>>)>>,
     plain_args: std::sync::RwLock<Vec<String>>,
@@ -1777,6 +1776,33 @@ pub struct CodeServer {
     virtual_reader: std::sync::RwLock<Option<VirtualReadFn>>,
     virtual_stat: std::sync::RwLock<Option<VirtualStatFn>>,
     pub printable_range_unicode: core::sync::atomic::AtomicBool,
+}
+
+/// OTP 2-generation `(curr, old, pending)` `CodeServer` with:
+/// - `O(1)` `mod_id` indexing (`0` `Arc` clones per `ExportIC` call!),
+/// - Per-module `ModuleEpoch` (`AtomicU64`) invalidation + global `vm_epoch`,
+/// - Pre-public `on_load` isolation (`ON_LOAD_PENDING`: intra-module calls on `on_load_owner_pid`
+///   resolve `pending` while external callers continue seeing prior `curr` or park on first load),
+/// - `check_process_code` scanning `IP`, `call_frames`, and `catch_frames`,
+/// - `delete_module`, `soft_purge`, and `purge` (dropping `old` so `OriginAlloc<Code>` frees!).
+#[derive(Clone)]
+pub struct CodeServer {
+    epoch: u64,
+    slots: HashMap<u32, ModuleGenerationSlot>,
+    modules_by_id: Vec<Option<Arc<CodeModule>>>,
+    pending_on_load_count: usize,
+    global_lit_words: Vec<RawWord>,
+    global_lit_arc: Arc<[RawWord]>,
+    pub shared: Arc<CodeServerShared>,
+}
+
+impl core::ops::Deref for CodeServer {
+    type Target = CodeServerShared;
+
+    #[inline(always)]
+    fn deref(&self) -> &Self::Target {
+        &self.shared
+    }
 }
 
 impl Default for CodeServer {
@@ -1789,49 +1815,67 @@ impl CodeServer {
     pub fn new() -> Self {
         let global_lit_words = vec![RawWord::nil()];
         let global_lit_arc: Arc<[RawWord]> = Arc::from(global_lit_words.as_slice());
+        let mod_gen_epochs: Box<[AtomicU64]> = (0..MAX_MODULE_GENERATIONS)
+            .map(|_| AtomicU64::new(0))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
         Self {
             epoch: 1,
             slots: HashMap::new(),
             modules_by_id: Vec::new(),
-            mod_gen_epochs: Vec::new(),
             pending_on_load_count: 0,
             global_lit_words,
             global_lit_arc,
-            ets: dreamvm_core_heap::ets::EtsRegistry::new(),
-            resources: dreamvm_core_heap::cold_resources::SharedColdResourceTable::new(),
-            persistent_terms: dreamvm_core_heap::persistent_term::CorePersistentTermTable::new(),
-            app_env: dreamvm_core_heap::persistent_term::CorePersistentTermTable::new(),
-            nodes: Arc::new(dreamvm_core_word::NodeIdentityTable::new()),
-            local_vm_id: std::sync::RwLock::new(dreamvm_core_heap::etf_wire::VmIdentity {
-                node_atom_id: 0,
-                node_name: "nonode@nohost".to_owned(),
-                creation: 0,
+            shared: Arc::new(CodeServerShared {
+                mod_gen_epochs,
+                ets: dreamvm_core_heap::ets::EtsRegistry::new(),
+                resources: dreamvm_core_heap::cold_resources::SharedColdResourceTable::new(),
+                persistent_terms:
+                    dreamvm_core_heap::persistent_term::CorePersistentTermTable::new(),
+                app_env: dreamvm_core_heap::persistent_term::CorePersistentTermTable::new(),
+                nodes: Arc::new(dreamvm_core_word::NodeIdentityTable::new()),
+                local_vm_id: std::sync::RwLock::new(dreamvm_core_heap::etf_wire::VmIdentity {
+                    node_atom_id: 0,
+                    node_name: "nonode@nohost".to_owned(),
+                    creation: 0,
+                }),
+                real_application_controller: core::sync::atomic::AtomicBool::new(false),
+                nif_on_load: std::sync::RwLock::new(None),
+                trace_patterns: std::sync::RwLock::new(HashMap::new()),
+                has_trace_patterns: core::sync::atomic::AtomicBool::new(false),
+                autoloader: std::sync::RwLock::new(None),
+                failed_autoloads: std::sync::RwLock::new(std::collections::HashSet::new()),
+                dynamic_code_paths: std::sync::RwLock::new(Vec::new()),
+                staged_binary_loads: std::sync::Mutex::new(std::collections::VecDeque::new()),
+                has_staged_loads: core::sync::atomic::AtomicBool::new(false),
+                started_apps: std::sync::RwLock::new(std::collections::HashSet::new()),
+                init_args: std::sync::RwLock::new(Vec::new()),
+                plain_args: std::sync::RwLock::new(Vec::new()),
+                host_writer: std::sync::RwLock::new(None),
+                virtual_reader: std::sync::RwLock::new(None),
+                virtual_stat: std::sync::RwLock::new(None),
+                printable_range_unicode: core::sync::atomic::AtomicBool::new(false),
             }),
-            real_application_controller: core::sync::atomic::AtomicBool::new(false),
-            nif_on_load: std::sync::RwLock::new(None),
-            trace_patterns: std::sync::RwLock::new(HashMap::new()),
-            has_trace_patterns: core::sync::atomic::AtomicBool::new(false),
-            autoloader: None,
-            failed_autoloads: std::sync::RwLock::new(std::collections::HashSet::new()),
-            dynamic_code_paths: std::sync::RwLock::new(Vec::new()),
-            staged_binary_loads: std::sync::Mutex::new(std::collections::VecDeque::new()),
-            started_apps: std::sync::RwLock::new(std::collections::HashSet::new()),
-            init_args: std::sync::RwLock::new(Vec::new()),
-            plain_args: std::sync::RwLock::new(Vec::new()),
-            host_writer: std::sync::RwLock::new(None),
-            virtual_reader: std::sync::RwLock::new(None),
-            virtual_stat: std::sync::RwLock::new(None),
-            printable_range_unicode: core::sync::atomic::AtomicBool::new(false),
         }
     }
 
-    pub fn set_autoloader(&mut self, loader: BeamAutoloadFn) {
-        self.autoloader = Some(loader);
+    pub fn set_autoloader(&self, loader: BeamAutoloadFn) {
+        *self
+            .shared
+            .autoloader
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(loader);
     }
 
     #[inline]
     pub fn has_autoload_candidate(&self, mod_atom: u32) -> bool {
-        self.autoloader.is_some()
+        let has_loader = self
+            .shared
+            .autoloader
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some();
+        has_loader
             && !self.slots.contains_key(&mod_atom)
             && !self
                 .failed_autoloads
@@ -1841,7 +1885,12 @@ impl CodeServer {
     }
 
     pub fn fetch_autoload_bytes(&self, mod_atom: u32, mod_name: &str) -> Option<Vec<u8>> {
-        let loader = self.autoloader.as_ref()?;
+        let loader = self
+            .shared
+            .autoloader
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()?;
         let dyn_paths: Vec<String> = self
             .dynamic_code_paths
             .read()
@@ -1858,7 +1907,12 @@ impl CodeServer {
     }
 
     pub fn read_object_code_bytes(&self, mod_name: &str) -> Option<Vec<u8>> {
-        let loader = self.autoloader.as_ref()?;
+        let loader = self
+            .shared
+            .autoloader
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()?;
         let dyn_paths: Vec<String> = self
             .dynamic_code_paths
             .read()
@@ -1908,13 +1962,24 @@ impl CodeServer {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push_back((mod_atom, bytes));
+        self.has_staged_loads.store(true, Ordering::Release);
+    }
+
+    #[inline(always)]
+    pub fn has_staged_binary_loads(&self) -> bool {
+        self.has_staged_loads.load(Ordering::Acquire)
     }
 
     pub fn pop_staged_binary_load(&self) -> Option<(u32, Vec<u8>)> {
-        self.staged_binary_loads
+        let mut guard = self
+            .staged_binary_loads
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .pop_front()
+            .unwrap_or_else(|e| e.into_inner());
+        let item = guard.pop_front();
+        if guard.is_empty() {
+            self.has_staged_loads.store(false, Ordering::Release);
+        }
+        item
     }
 
     pub fn mark_app_started(&self, app_atom: u32) -> bool {
@@ -2046,7 +2111,8 @@ impl CodeServer {
 
     #[inline(always)]
     pub fn mod_gen_epochs_slice(&self) -> &[AtomicU64] {
-        &self.mod_gen_epochs
+        let len = self.modules_by_id.len().min(self.shared.mod_gen_epochs.len());
+        &self.shared.mod_gen_epochs[..len]
     }
 
     #[inline(always)]
@@ -2346,11 +2412,13 @@ impl CodeServer {
 
         let arc_mod = Arc::new(module);
         self.modules_by_id.push(Some(Arc::clone(&arc_mod)));
-        self.mod_gen_epochs.push(AtomicU64::new(0));
+        if let Some(ge) = self.shared.mod_gen_epochs.get(mod_id as usize) {
+            ge.store(0, Ordering::Release);
+        }
         slot.pending = Some((mod_id, Arc::clone(&arc_mod)));
         slot.on_load_owner_pid = Some(owner_pid);
         self.pending_on_load_count += 1;
-        Self::sync_slot_gen_epochs(slot, &self.mod_gen_epochs);
+        Self::sync_slot_gen_epochs(slot, &self.shared.mod_gen_epochs);
         Ok((mod_id, arc_mod))
     }
 
@@ -2373,14 +2441,14 @@ impl CodeServer {
             prev_arc
                 .flags
                 .fetch_or(MODULE_FLAG_OLD_GEN, Ordering::AcqRel);
-            if let Some(ge) = self.mod_gen_epochs.get(prev_id as usize) {
+            if let Some(ge) = self.shared.mod_gen_epochs.get(prev_id as usize) {
                 ge.store(0, Ordering::Release);
             }
             slot.old = Some((prev_id, prev_arc));
         }
         slot.curr = Some((pend_id, Arc::clone(&pend_arc)));
         slot.epoch.bump();
-        Self::sync_slot_gen_epochs(slot, &self.mod_gen_epochs);
+        Self::sync_slot_gen_epochs(slot, &self.shared.mod_gen_epochs);
         self.epoch = self.epoch.wrapping_add(1);
         Ok(pend_arc)
     }
@@ -2399,10 +2467,10 @@ impl CodeServer {
         if let Some(entry) = self.modules_by_id.get_mut(pend_id as usize) {
             *entry = None;
         }
-        if let Some(ge) = self.mod_gen_epochs.get(pend_id as usize) {
+        if let Some(ge) = self.shared.mod_gen_epochs.get(pend_id as usize) {
             ge.store(0, Ordering::Release);
         }
-        Self::sync_slot_gen_epochs(slot, &self.mod_gen_epochs);
+        Self::sync_slot_gen_epochs(slot, &self.shared.mod_gen_epochs);
         true
     }
 
@@ -2513,12 +2581,12 @@ impl CodeServer {
         prev_arc
             .flags
             .fetch_or(MODULE_FLAG_OLD_GEN, Ordering::AcqRel);
-        if let Some(ge) = self.mod_gen_epochs.get(prev_id as usize) {
+        if let Some(ge) = self.shared.mod_gen_epochs.get(prev_id as usize) {
             ge.store(0, Ordering::Release);
         }
         slot.old = Some((prev_id, prev_arc));
         slot.epoch.bump();
-        Self::sync_slot_gen_epochs(slot, &self.mod_gen_epochs);
+        Self::sync_slot_gen_epochs(slot, &self.shared.mod_gen_epochs);
         self.epoch = self.epoch.wrapping_add(1);
         Ok(true)
     }
@@ -2539,11 +2607,11 @@ impl CodeServer {
         if let Some(entry) = self.modules_by_id.get_mut(old_id as usize) {
             *entry = None;
         }
-        if let Some(ge) = self.mod_gen_epochs.get(old_id as usize) {
+        if let Some(ge) = self.shared.mod_gen_epochs.get(old_id as usize) {
             ge.store(0, Ordering::Release);
         }
         slot.epoch.bump();
-        Self::sync_slot_gen_epochs(slot, &self.mod_gen_epochs);
+        Self::sync_slot_gen_epochs(slot, &self.shared.mod_gen_epochs);
         true
     }
 
@@ -2561,11 +2629,11 @@ impl CodeServer {
         if let Some(entry) = self.modules_by_id.get_mut(old_id as usize) {
             *entry = None;
         }
-        if let Some(ge) = self.mod_gen_epochs.get(old_id as usize) {
+        if let Some(ge) = self.shared.mod_gen_epochs.get(old_id as usize) {
             ge.store(0, Ordering::Release);
         }
         slot.epoch.bump();
-        Self::sync_slot_gen_epochs(slot, &self.mod_gen_epochs);
+        Self::sync_slot_gen_epochs(slot, &self.shared.mod_gen_epochs);
         killed > 0
     }
 

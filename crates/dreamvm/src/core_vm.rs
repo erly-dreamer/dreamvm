@@ -15,7 +15,7 @@ use dreamvm_code_server::{CodePath, EmbeddedFileType};
 use dreamvm_core_actor::DetachedTerm;
 use dreamvm_core_code::beam_loader::load_beam_module;
 use dreamvm_core_code::{CodeServer, HostWriteFn};
-use dreamvm_core_exec::SimCluster;
+use dreamvm_core_exec::{MultiSchedulerPool, SimCluster};
 use dreamvm_core_heap::TurnRead;
 use dreamvm_core_heap::binary::{
     alloc_binary_raw, read_binary, read_bits_be_u64, sub_bitstring_slice_raw,
@@ -70,6 +70,29 @@ pub trait CoreJitBackend: Send + Sync {
         reduction_budget: u32,
         max_turns: usize,
     ) -> Result<usize, String>;
+
+    /// Parks `cluster` in single-thread daemon mode until `erlang:halt` (`Some(code)`) or `stop_flag` (`None`).
+    ///
+    /// # Errors
+    ///
+    /// Returns a diagnostic message if native compilation fails.
+    fn park_cluster_until_halt_or_stop(
+        &mut self,
+        cluster: &mut SimCluster,
+        reduction_budget: u32,
+        stop_flag: &core::sync::atomic::AtomicBool,
+    ) -> Result<Option<i32>, String> {
+        Ok(cluster.park_until_halt_or_stop(reduction_budget, stop_flag, None))
+    }
+
+    /// Returns a per-worker BEAM runner factory for `MultiSchedulerPool` (`+S > 1`), if supported.
+    fn multi_pool_beam_factory(
+        &self,
+        reduction_budget: u32,
+    ) -> Option<dreamvm_core_exec::cluster::CustomBeamFactory> {
+        let _ = reduction_budget;
+        None
+    }
 }
 
 /// Live and peak byte counts reported by `OriginAlloc` across runtime categories.
@@ -124,6 +147,8 @@ impl CoreMemorySnapshot {
 pub struct CoreVmConfig {
     /// Number of scheduler shards (`>= 1`).
     pub schedulers: usize,
+    /// When `true` and `schedulers > 1`, spawns real OS worker threads (`MultiSchedulerPool`).
+    pub multi_threaded: bool,
     /// Reduction budget per actor turn.
     pub reduction_budget: u32,
     /// Hard turn bound per top-level invocation.
@@ -139,6 +164,7 @@ impl Default for CoreVmConfig {
         let schedulers = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 8));
         Self {
             schedulers,
+            multi_threaded: false,
             reduction_budget: 2_000,
             max_turns: 2_000_000,
             unicode_io: host_locale_is_utf8(),
@@ -223,9 +249,17 @@ pub enum CoreBootAction {
     },
 }
 
+enum CoreClusterBackend {
+    Single(SimCluster),
+    Multi(MultiSchedulerPool),
+}
+
 /// Assembled virtual machine backed by `dreamvm-core-*`.
 pub struct CoreVm {
-    cluster: SimCluster,
+    cluster: CoreClusterBackend,
+    dir: Arc<dreamvm_core_actor::PidSlotDirectory>,
+    atoms: Arc<AtomTable>,
+    shared_cs: Arc<CodeServer>,
     code_path: Arc<RwLock<CodePath>>,
     ets_registry: Arc<dreamvm_ets::core_rehost::CoreEtsRegistry>,
     _ets_guard: dreamvm_ets::core_rehost::CoreEtsBindingGuard,
@@ -274,6 +308,7 @@ impl CoreVm {
         );
 
         let cs = Arc::new(cs);
+        let shared_cs = Arc::clone(&cs);
         install_rustler_on_load_hook(&cs, &atoms, &rustler_host);
         let shared_lits = Arc::clone(cs.global_literals());
         let ets_registry = Arc::new(dreamvm_ets::core_rehost::CoreEtsRegistry::with_atoms(
@@ -281,28 +316,32 @@ impl CoreVm {
         ));
         let ets_guard =
             dreamvm_ets::core_rehost::bind_core_ets_registry(&cs.ets, Arc::clone(&ets_registry));
-        let cluster = SimCluster::with_code_and_atoms(
-            config.schedulers.max(1),
-            config.seed,
-            cs,
-            Arc::clone(&atoms),
-        );
-        install_ets_host_hooks(
-            &ets_registry,
-            &cluster.dir,
-            &atoms,
-            &shared_lits,
-            config.schedulers.max(1),
-        );
+        let sched_count = config.schedulers.max(1);
+        let (cluster, dir) = if config.multi_threaded && sched_count > 1 {
+            let pool = MultiSchedulerPool::new(
+                sched_count,
+                cs,
+                Arc::clone(&atoms),
+                config.reduction_budget,
+            );
+            let d = Arc::clone(&pool.dir);
+            (CoreClusterBackend::Multi(pool), d)
+        } else {
+            let sim =
+                SimCluster::with_code_and_atoms(sched_count, config.seed, cs, Arc::clone(&atoms));
+            let d = Arc::clone(&sim.dir);
+            (CoreClusterBackend::Single(sim), d)
+        };
+        install_ets_host_hooks(&ets_registry, &dir, &atoms, &shared_lits, sched_count);
 
         let file_registry = Arc::new(dreamvm_bif_file::core_file::CoreFileRegistry::new());
         install_file_virtual_fs_hooks(&file_registry, &code_path);
 
         let socket_registry = Arc::new(dreamvm_bif_inet::core_inet::CoreSocketRegistry::new());
-        install_socket_notification_sink(&socket_registry, &cluster.dir, &atoms, &shared_lits);
+        install_socket_notification_sink(&socket_registry, &dir, &atoms, &shared_lits);
 
         let port_host = Arc::new(dreamvm_port::core_port_host::CorePortHost::new(
-            Arc::clone(&cluster.dir),
+            Arc::clone(&dir),
             &atoms,
             65_536,
             64 * 1024 * 1024,
@@ -310,7 +349,7 @@ impl CoreVm {
 
         install_rustler_vm_callbacks(
             &rustler_host,
-            &cluster.dir,
+            &dir,
             &atoms,
             &shared_resources,
             &shared_lits,
@@ -326,12 +365,15 @@ impl CoreVm {
             resources: shared_resources,
             ext_hooks: RwLock::new(None),
         });
-        cluster.dir.set_subsystems(Some(
+        dir.set_subsystems(Some(
             Arc::clone(&subsystems) as Arc<dyn dreamvm_core_actor::CoreSubsystemHooks>
         ));
 
         Self {
             cluster,
+            dir,
+            atoms,
+            shared_cs,
             code_path,
             ets_registry,
             _ets_guard: ets_guard,
@@ -350,19 +392,22 @@ impl CoreVm {
     /// Returns the shared process directory (`PidSlotDirectory`).
     #[must_use]
     pub fn dir(&self) -> &Arc<dreamvm_core_actor::PidSlotDirectory> {
-        &self.cluster.dir
+        &self.dir
     }
 
     /// Returns the shared [`AtomTable`].
     #[must_use]
     pub fn atoms(&self) -> &Arc<AtomTable> {
-        &self.cluster.atoms
+        &self.atoms
     }
 
-    /// Returns the shared [`CodeServer`].
+    /// Returns the latest [`CodeServer`] snapshot.
     #[must_use]
-    pub fn code_server(&self) -> &Arc<CodeServer> {
-        &self.cluster.code_server
+    pub fn code_server(&self) -> Arc<CodeServer> {
+        match &self.cluster {
+            CoreClusterBackend::Single(sim) => Arc::clone(&sim.code_server),
+            CoreClusterBackend::Multi(pool) => pool.latest_code_server(),
+        }
     }
 
     /// Returns the per-VM [`dreamvm_ets::core_rehost::CoreEtsRegistry`].
@@ -399,20 +444,27 @@ impl CoreVm {
             .ext_hooks
             .write()
             .unwrap_or_else(|e| e.into_inner()) = hooks;
+        self.dir.bump_subsystems_epoch();
     }
 
     /// Enables monotonic wall-clock timer evaluation and doorbell parking for live CLI/daemon runs.
     pub fn enable_real_time_clock(&self) {
-        self.cluster.dir.enable_real_time_clock();
+        self.dir.enable_real_time_clock();
     }
 
     /// Updates `erlang:system_info(schedulers_online)`.
     pub fn set_online_schedulers(&self, online: usize) {
-        self.cluster.dir.set_online_schedulers(online);
+        self.dir.set_online_schedulers(online);
     }
 
     /// Installs an optional [`CoreJitBackend`] (such as Cranelift) for native execution.
     pub fn set_jit_backend(&mut self, backend: Option<Box<dyn CoreJitBackend>>) {
+        if let CoreClusterBackend::Multi(pool) = &self.cluster {
+            let factory = backend
+                .as_ref()
+                .and_then(|b| b.multi_pool_beam_factory(self.config.reduction_budget));
+            pool.set_custom_beam_factory(factory);
+        }
         self.jit_backend = backend;
     }
 
@@ -424,12 +476,12 @@ impl CoreVm {
 
     /// Installs a custom host output sink for `user` (`stdout`) and `standard_error` (`stderr`).
     pub fn set_host_writer(&self, writer: HostWriteFn) {
-        self.cluster.code_server.set_host_writer(writer);
+        self.shared_cs.set_host_writer(writer);
     }
 
     /// Configures `init:get_argument/1`, `init:get_arguments/0`, and `init:get_plain_arguments/0`.
     pub fn set_init_args(&self, flags: Vec<(String, Vec<Vec<String>>)>, plain_args: Vec<String>) {
-        self.cluster.code_server.set_init_args(flags, plain_args);
+        self.shared_cs.set_init_args(flags, plain_args);
     }
 
     /// Replaces the [`CodePath`] used for lazy `.beam` autoloading and virtual archive reads.
@@ -441,7 +493,7 @@ impl CoreVm {
             .collect();
         *self.code_path.write().unwrap_or_else(|e| e.into_inner()) = path;
         for dir in initial_dirs {
-            self.cluster.code_server.add_dynamic_code_path(dir, false);
+            self.shared_cs.add_dynamic_code_path(dir, false);
         }
     }
 
@@ -472,13 +524,11 @@ impl CoreVm {
     ///
     /// Returns [`CoreVmError`] if bytecode validation or `-on_load` execution fails.
     pub fn load_bytes(&mut self, bytes: &[u8], label: &str) -> Result<String, CoreVmError> {
-        let code_mod =
-            load_beam_module(bytes, &self.cluster.atoms).map_err(|e| CoreVmError::BeamLoad {
-                label: label.to_owned(),
-                detail: format!("{e:?}"),
-            })?;
+        let code_mod = load_beam_module(bytes, &self.atoms).map_err(|e| CoreVmError::BeamLoad {
+            label: label.to_owned(),
+            detail: format!("{e:?}"),
+        })?;
         let mod_name = self
-            .cluster
             .atoms
             .resolve(code_mod.name_atom)
             .unwrap_or_else(|| label.to_owned());
@@ -487,18 +537,28 @@ impl CoreVm {
         let ets_reg = Arc::clone(&self.ets_registry);
         let budget = self.config.reduction_budget;
         let max_turns = self.config.max_turns;
-        dreamvm_ets::core_rehost::with_active_core_ets_registry(&ets_reg, || {
-            dreamvm_bif_file::core_file::with_core_file_registry(file_reg, || {
-                dreamvm_bif_inet::core_inet::with_core_socket_registry(sock_reg, || {
-                    self.cluster
-                        .load_beam_module(code_mod, budget, max_turns)
-                        .map_err(|e| CoreVmError::BeamLoad {
-                            label: mod_name.clone(),
-                            detail: format!("{e:?}"),
+        match &mut self.cluster {
+            CoreClusterBackend::Single(sim) => {
+                dreamvm_ets::core_rehost::with_active_core_ets_registry(&ets_reg, || {
+                    dreamvm_bif_file::core_file::with_core_file_registry(file_reg, || {
+                        dreamvm_bif_inet::core_inet::with_core_socket_registry(sock_reg, || {
+                            sim.load_beam_module(code_mod, budget, max_turns)
+                                .map_err(|e| CoreVmError::BeamLoad {
+                                    label: mod_name.clone(),
+                                    detail: format!("{e:?}"),
+                                })
                         })
-                })
-            })
-        })?;
+                    })
+                })?;
+            }
+            CoreClusterBackend::Multi(pool) => {
+                pool.load_beam_module(code_mod, std::time::Duration::from_secs(30))
+                    .map_err(|e| CoreVmError::BeamLoad {
+                        label: mod_name.clone(),
+                        detail: format!("{e:?}"),
+                    })?;
+            }
+        }
         self.drain_resource_finalizers();
         Ok(mod_name)
     }
@@ -518,7 +578,8 @@ impl CoreVm {
 
         // Seed `{dreamvm_user_io, encoding} => unicode | latin1` into `persistent_term`
         // so `dreamvm_user_io:default_opts/0` selects the configured stream encoding.
-        let atoms = &self.cluster.atoms;
+        let cs = self.code_server();
+        let atoms = &self.atoms;
         let enc_str = if self.config.unicode_io {
             "unicode"
         } else {
@@ -533,24 +594,20 @@ impl CoreVm {
         let val_etf = EtfTerm::Atom(
             Atom::from_utf8(enc_str.as_bytes()).unwrap_or_else(|_| Atom::known("unicode")),
         );
-        let mut owner = RegionOwner::with_literals(
-            128,
-            32,
-            Arc::clone(self.cluster.code_server.global_literals()),
-        );
+        let mut owner = RegionOwner::with_literals(128, 32, Arc::clone(cs.global_literals()));
         let kw = etf_to_raw_word_on_owner(&mut owner, atoms, &key_etf);
         let vw = etf_to_raw_word_on_owner(&mut owner, atoms, &val_etf);
-        let _ = owner.with_heap_mut(|h| self.cluster.code_server.persistent_terms.put(h, kw, vw));
+        let _ = owner.with_heap_mut(|h| self.shared_cs.persistent_terms.put(h, kw, vw));
 
         for app in ["kernel", "stdlib"] {
-            let a = self.cluster.atoms.intern(app);
-            let _ = self.cluster.code_server.mark_app_started(a);
+            let a = self.atoms.intern(app);
+            let _ = self.shared_cs.mark_app_started(a);
         }
 
         match self.run_scheduled_etf("dreamvm_user_io", "ensure_kernel_io", &[])? {
             CoreExecOutcome::Value(_) | CoreExecOutcome::Halted(_) => {
-                let fs2 = self.cluster.atoms.intern("file_server_2");
-                if self.cluster.dir.whereis_name(fs2).is_none()
+                let fs2 = self.atoms.intern("file_server_2");
+                if self.dir.whereis_name(fs2).is_none()
                     && self.check_module_export("file_server", "start", 0).is_ok()
                 {
                     let _ = self.run_scheduled_etf("file_server", "start", &[]);
@@ -577,32 +634,84 @@ impl CoreVm {
         function: &str,
         args: &[EtfTerm],
     ) -> Result<CoreExecOutcome, CoreVmError> {
-        self.cluster.clear_halt_status();
+        let cs = self.code_server();
         let det_args: Vec<DetachedTerm> = args
             .iter()
-            .map(|t| {
-                etf_to_detached(
-                    &self.cluster.atoms,
-                    self.cluster.code_server.global_literals(),
-                    t,
-                )
-            })
+            .map(|t| etf_to_detached(&self.atoms, cs.global_literals(), t))
             .collect();
-        let root_pid = self.cluster.spawn_beam_mfa(module, function, &det_args);
-        self.cluster.set_target_actor(Some(root_pid));
-        let turns = self.drive_cluster()?;
-        self.cluster.set_target_actor(None);
+        match &mut self.cluster {
+            CoreClusterBackend::Single(sim) => {
+                sim.clear_halt_status();
+                let root_pid = sim.spawn_beam_mfa(module, function, &det_args);
+                sim.set_target_actor(Some(root_pid));
+                let turns = self.drive_cluster()?;
+                if let CoreClusterBackend::Single(sim2) = &mut self.cluster {
+                    sim2.set_target_actor(None);
+                    if let Some(status) = sim2.halt_status() {
+                        return Ok(CoreExecOutcome::Halted(status));
+                    }
+                    if turns >= self.config.max_turns && sim2.completed_record(root_pid).is_none() {
+                        return Err(CoreVmError::TurnLimitExceeded {
+                            mfa: format!("{module}:{function}/{}", args.len()),
+                            max_turns: self.config.max_turns,
+                        });
+                    }
+                }
+                Ok(self.project_completed_actor(root_pid))
+            }
+            CoreClusterBackend::Multi(pool) => {
+                pool.clear_halt_status();
+                let root_pid = pool.spawn_beam_mfa(module, function, &det_args);
+                let finished =
+                    pool.wait_for_target_or_halt(root_pid, std::time::Duration::from_secs(300));
+                let halt_opt = pool.halt_status();
+                self.drain_resource_finalizers();
+                if let Some(status) = halt_opt {
+                    return Ok(CoreExecOutcome::Halted(status));
+                }
+                if !finished {
+                    return Err(CoreVmError::TurnLimitExceeded {
+                        mfa: format!("{module}:{function}/{}", args.len()),
+                        max_turns: self.config.max_turns,
+                    });
+                }
+                Ok(self.project_completed_actor(root_pid))
+            }
+        }
+    }
 
-        if let Some(status) = self.cluster.halt_status() {
-            return Ok(CoreExecOutcome::Halted(status));
-        }
-        if turns >= self.config.max_turns && self.cluster.completed_record(root_pid).is_none() {
-            return Err(CoreVmError::TurnLimitExceeded {
-                mfa: format!("{module}:{function}/{}", args.len()),
-                max_turns: self.config.max_turns,
-            });
-        }
-        Ok(self.project_completed_actor(root_pid))
+    /// Parks a long-lived daemon VM until `erlang:halt` (`Ok(Some(code))`) or `stop_flag` (`Ok(None)`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreVmError`] if native JIT execution faults.
+    pub fn park_daemon_until_halt_or_stop(
+        &mut self,
+        stop_flag: &core::sync::atomic::AtomicBool,
+    ) -> Result<Option<i32>, CoreVmError> {
+        let ets_reg = Arc::clone(&self.ets_registry);
+        let file_reg = Arc::clone(&self.file_registry);
+        let sock_reg = Arc::clone(&self.socket_registry);
+        let budget = self.config.reduction_budget;
+        let out = match &mut self.cluster {
+            CoreClusterBackend::Single(sim) => {
+                dreamvm_ets::core_rehost::with_active_core_ets_registry(&ets_reg, || {
+                    dreamvm_bif_file::core_file::with_core_file_registry(file_reg, || {
+                        dreamvm_bif_inet::core_inet::with_core_socket_registry(sock_reg, || {
+                            if let Some(jit) = &mut self.jit_backend {
+                                jit.park_cluster_until_halt_or_stop(sim, budget, stop_flag)
+                                    .map_err(CoreVmError::Jit)
+                            } else {
+                                Ok(sim.park_until_halt_or_stop(budget, stop_flag, None))
+                            }
+                        })
+                    })
+                })
+            }
+            CoreClusterBackend::Multi(pool) => Ok(pool.park_until_halt_or_stop(stop_flag)),
+        };
+        self.drain_resource_finalizers();
+        out
     }
 
     /// Verifies that `module` is loaded (or autoloadable on `CodePath`) and exports `function/arity`.
@@ -617,8 +726,8 @@ impl CoreVm {
         function: &str,
         arity: u8,
     ) -> Result<(), bool> {
-        let m_atom = self.cluster.atoms.intern(module);
-        if self.cluster.code_server.active_id_of(m_atom).is_none() {
+        let m_atom = self.atoms.intern(module);
+        if self.code_server().active_id_of(m_atom).is_none() {
             let bytes_opt = {
                 let cp = self.code_path.read().unwrap_or_else(|e| e.into_inner());
                 Atom::from_utf8(module.as_bytes())
@@ -630,16 +739,17 @@ impl CoreVm {
                 let _ = self.load_bytes(&bytes, module);
             }
         }
-        let Some(id) = self.cluster.code_server.active_id_of(m_atom) else {
+        let cs = self.code_server();
+        let Some(id) = cs.active_id_of(m_atom) else {
             return Err(false);
         };
-        let Some(cm) = self.cluster.code_server.get_by_id(id) else {
+        let Some(cm) = cs.get_by_id(id) else {
             return Err(false);
         };
-        let f_atom = self.cluster.atoms.intern(function);
+        let f_atom = self.atoms.intern(function);
         if cm.find_export(f_atom, arity).is_some()
             || dreamvm_core_exec::beam_ops::is_native_bif_mfa(
-                Some(&self.cluster.atoms),
+                Some(&self.atoms),
                 m_atom,
                 f_atom,
                 arity,
@@ -752,8 +862,8 @@ impl CoreVm {
         self.ensure_kernel_io()?;
 
         for app in ["compiler", "crypto", "syntax_tools", "elixir", "logger"] {
-            let a = self.cluster.atoms.intern(app);
-            let _ = self.cluster.code_server.mark_app_started(a);
+            let a = self.atoms.intern(app);
+            let _ = self.shared_cs.mark_app_started(a);
         }
 
         self.eval_erlang_expr(
@@ -780,18 +890,23 @@ impl CoreVm {
         let sock_reg = Arc::clone(&self.socket_registry);
         let budget = self.config.reduction_budget;
         let max_turns = self.config.max_turns;
-        let res = dreamvm_ets::core_rehost::with_active_core_ets_registry(&ets_reg, || {
-            dreamvm_bif_file::core_file::with_core_file_registry(file_reg, || {
-                dreamvm_bif_inet::core_inet::with_core_socket_registry(sock_reg, || {
-                    if let Some(jit) = &mut self.jit_backend {
-                        jit.run_cluster_until_quiescent(&mut self.cluster, budget, max_turns)
-                            .map_err(CoreVmError::Jit)
-                    } else {
-                        Ok(self.cluster.run_until_quiescent(budget, max_turns))
-                    }
+        let res = match &mut self.cluster {
+            CoreClusterBackend::Single(sim) => {
+                dreamvm_ets::core_rehost::with_active_core_ets_registry(&ets_reg, || {
+                    dreamvm_bif_file::core_file::with_core_file_registry(file_reg, || {
+                        dreamvm_bif_inet::core_inet::with_core_socket_registry(sock_reg, || {
+                            if let Some(jit) = &mut self.jit_backend {
+                                jit.run_cluster_until_quiescent(sim, budget, max_turns)
+                                    .map_err(CoreVmError::Jit)
+                            } else {
+                                Ok(sim.run_until_quiescent(budget, max_turns))
+                            }
+                        })
+                    })
                 })
-            })
-        });
+            }
+            CoreClusterBackend::Multi(_) => Ok(0),
+        };
         self.drain_resource_finalizers();
         res
     }
@@ -799,11 +914,11 @@ impl CoreVm {
     /// Sweeps unreferenced `HDR_COLD_HANDLE` slots and runs pending Rustler destructors/`down` callbacks.
     pub fn drain_resource_finalizers(&self) {
         let _ = dreamvm_resources::core_resource::drain_shared_cold_finalizers_caught(
-            &self.cluster.code_server.resources,
+            &self.shared_cs.resources,
         );
         if self.rustler_host.native_domain.has_pending_finalizers() {
             let mut cb_env = CoreVmRustlerEnv::new(
-                Arc::clone(&self.cluster.atoms),
+                Arc::clone(&self.atoms),
                 Arc::clone(&self.rustler_host),
                 RawWord::nil(),
             );
@@ -812,15 +927,20 @@ impl CoreVm {
     }
 
     fn project_completed_actor(&self, pid: RawWord) -> CoreExecOutcome {
-        let Some(rec) = self.cluster.completed_record(pid) else {
+        let rec_opt = match &self.cluster {
+            CoreClusterBackend::Single(sim) => sim.completed_record(pid),
+            CoreClusterBackend::Multi(pool) => pool.completed_record(pid),
+        };
+        let Some(rec) = rec_opt else {
             return CoreExecOutcome::Exception {
                 class: "exit".to_owned(),
                 reason: EtfTerm::Atom(Atom::known("noproc")),
             };
         };
-        let lits = self.cluster.code_server.global_literals();
-        let atoms = &self.cluster.atoms;
-        let cs = Some(&*self.cluster.code_server);
+        let cs_arc = self.code_server();
+        let lits = cs_arc.global_literals();
+        let atoms = &self.atoms;
+        let cs = Some(&*cs_arc);
         if let Some(ret) = &rec.normal_return {
             CoreExecOutcome::Value(detached_to_etf_with_code(ret, atoms, lits, cs))
         } else if let Some((cls_atom, rsn_det)) = &rec.uncaught_exception {
@@ -2465,6 +2585,12 @@ impl dreamvm_core_actor::CoreSubsystemHooks for CoreVmSubsystems {
         self.with_ext((), |ext| ext.on_scheduler_thread_start(sched_id));
     }
 
+    fn on_scheduler_thread_stop(&self, sched_id: u16) {
+        self.with_ext((), |ext| ext.on_scheduler_thread_stop(sched_id));
+        dreamvm_bif_file::core_file::set_thread_core_file_registry(None);
+        dreamvm_bif_inet::core_inet::set_thread_core_socket_registry(None);
+    }
+
     fn on_actor_exit(&self, dead_pid: RawWord, reason_atom: u32, reason: &DetachedTerm) {
         let _ = self.ets_registry.notify_owner_exit(dead_pid);
         let _ = self.file_registry.on_process_exit(dead_pid);
@@ -3074,5 +3200,109 @@ mod tests {
                 );
             }
         }
+    }
+
+    struct TestSharedCraneliftJit {
+        engine: dreamvm_core_jit::SharedJitEngine,
+    }
+
+    impl CoreJitBackend for TestSharedCraneliftJit {
+        fn run_cluster_until_quiescent(
+            &mut self,
+            cluster: &mut SimCluster,
+            reduction_budget: u32,
+            max_turns: usize,
+        ) -> Result<usize, String> {
+            self.engine
+                .run_sim_cluster_tiered_until_quiescent(cluster, reduction_budget, max_turns)
+                .map_err(|e| e.to_string())
+        }
+
+        fn park_cluster_until_halt_or_stop(
+            &mut self,
+            cluster: &mut SimCluster,
+            reduction_budget: u32,
+            stop_flag: &core::sync::atomic::AtomicBool,
+        ) -> Result<Option<i32>, String> {
+            Ok(self
+                .engine
+                .park_sim_cluster_until_halt_or_stop(cluster, reduction_budget, stop_flag))
+        }
+
+        fn multi_pool_beam_factory(
+            &self,
+            reduction_budget: u32,
+        ) -> Option<dreamvm_core_exec::cluster::CustomBeamFactory> {
+            Some(self.engine.custom_beam_factory(reduction_budget))
+        }
+    }
+
+    #[test]
+    fn core_vm_multi_os_thread_pool_runs_parallel_actors_and_elixir_jit() {
+        let otp = dreamvm_test_toolchain::OtpInstallation::discover()
+            .expect("pinned OTP 29.0.5 required");
+        otp.require_canonical_beam().expect("canonical C BEAM");
+        let elixir = dreamvm_test_toolchain::ElixirInstallation::discover()
+            .expect("pinned Elixir 1.20.3 required");
+        let mut dirs = elixir.ebin_dirs().expect("elixir ebin dirs");
+        for app in [
+            "erts",
+            "kernel",
+            "stdlib",
+            "compiler",
+            "crypto",
+            "syntax_tools",
+        ] {
+            if let Ok(ebin) = otp.app_ebin(app) {
+                dirs.push(ebin);
+            }
+        }
+        let ex_lib = elixir
+            .ebin_dirs()
+            .expect("elixir ebins")
+            .first()
+            .and_then(|p| p.parent())
+            .and_then(|p| p.parent())
+            .expect("elixir lib dir")
+            .to_string_lossy()
+            .into_owned();
+
+        let mut vm = CoreVm::with_config(CoreVmConfig {
+            schedulers: 4,
+            multi_threaded: true,
+            ..CoreVmConfig::default()
+        });
+        vm.configure_code_path(CodePath::from_dirs(dirs));
+        let shared_jit =
+            dreamvm_core_jit::SharedJitEngine::new(false).expect("SharedJitEngine");
+        vm.set_jit_backend(Some(Box::new(TestSharedCraneliftJit {
+            engine: shared_jit.clone(),
+        })));
+
+        let captured = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let sink = Arc::clone(&captured);
+        vm.set_host_writer(Arc::new(move |_is_stderr, bytes| {
+            sink.lock().unwrap().extend_from_slice(bytes);
+        }));
+
+        let code_expr = "defmodule MultiPar do \
+                           def fib(0), do: 0; \
+                           def fib(1), do: 1; \
+                           def fib(n), do: fib(n - 1) + fib(n - 2) \
+                         end; \
+                         tasks = for i <- 1..16, do: Task.async(fn -> MultiPar.fib(14) + i end); \
+                         total = tasks |> Enum.map(&Task.await/1) |> Enum.sum(); \
+                         scheds = :erlang.system_info(:schedulers_online); \
+                         IO.puts(\"multi=#{total}:#{scheds}\")";
+        let plain = vec!["-e".to_owned(), code_expr.to_owned()];
+        let out = vm.run_elixir_cli(&plain, Some(&ex_lib)).expect("run_elixir_cli");
+        let text = String::from_utf8_lossy(&captured.lock().unwrap()).into_owned();
+        assert_eq!(out, CoreExecOutcome::Halted(0), "output={text}");
+        // fib(14) = 377; 16 * 377 + sum(1..16) = 6032 + 136 = 6168
+        assert_eq!(text, "multi=6168:4\n");
+        assert!(
+            shared_jit.compiled_module_count() > 0,
+            "SharedJitEngine must compile hot modules across 4 OS threads"
+        );
     }
 }

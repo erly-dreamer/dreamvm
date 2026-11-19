@@ -13,7 +13,7 @@
 
 use core::mem::offset_of;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use cranelift_codegen::Context;
 use cranelift_codegen::control::ControlPlane;
@@ -4543,9 +4543,6 @@ impl JitEngine {
                     let Some(active_mod) = cs.get_by_id(active_mod_id) else {
                         return TurnOutcome::fault(FAULT_BAD_PC);
                     };
-                    if active_mod.insns.len() > 8_192 {
-                        return TurnOutcome::YIELD;
-                    }
                     if tiered_warmup
                         && active_mod.insns.len() <= max_tiered_insns
                         && active_mod
@@ -4559,7 +4556,7 @@ impl JitEngine {
                         return TurnOutcome::fault(FAULT_BAD_PC);
                     }
 
-                    let use_native = !tiered_warmup
+                    let use_native = (!tiered_warmup && active_mod.insns.len() <= 8_192)
                         || active_mod
                             .module_rx_entry_ptr
                             .load(core::sync::atomic::Ordering::Acquire)
@@ -4731,5 +4728,260 @@ impl JitEngine {
             return Err(e);
         }
         Ok(turns)
+    }
+}
+
+/// Thread-safe multi-scheduler Cranelift JIT service:
+/// - Hot turns borrow `CompiledModule` directly from `CodeModule::jit_keepalive_ref()` with **zero**
+///   locks and **zero** `Arc` reference-count operations across all `<N>` OS scheduler threads.
+/// - `Mutex<JitEngine>` is acquired **only** on the one-time cold `try_claim_warmup_compile()` CAS!
+#[derive(Clone)]
+pub struct SharedJitEngine {
+    inner: Arc<Mutex<JitEngine>>,
+}
+
+impl SharedJitEngine {
+    pub fn new(want_disasm: bool) -> Result<Self, JitCompileError> {
+        Ok(Self {
+            inner: Arc::new(Mutex::new(JitEngine::new(want_disasm)?)),
+        })
+    }
+
+    pub fn compiled_module_count(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .compiled_module_count()
+    }
+
+    pub fn run_sim_cluster_tiered_until_quiescent(
+        &self,
+        cluster: &mut SimCluster,
+        reduction_budget: u32,
+        max_turns: usize,
+    ) -> Result<usize, JitCompileError> {
+        let mut runner = (self.custom_beam_factory(reduction_budget))();
+        Ok(cluster.run_until_quiescent_with(
+            reduction_budget,
+            max_turns,
+            Some(&mut *runner as &mut dreamvm_core_exec::cluster::CustomBeamFn<'_>),
+        ))
+    }
+
+    pub fn park_sim_cluster_until_halt_or_stop(
+        &self,
+        cluster: &mut SimCluster,
+        reduction_budget: u32,
+        stop_flag: &core::sync::atomic::AtomicBool,
+    ) -> Option<i32> {
+        let mut runner = (self.custom_beam_factory(reduction_budget))();
+        cluster.park_until_halt_or_stop(
+            reduction_budget,
+            stop_flag,
+            Some(&mut *runner as &mut dreamvm_core_exec::cluster::CustomBeamFn<'_>),
+        )
+    }
+
+    pub fn custom_beam_factory(
+        &self,
+        reduction_budget: u32,
+    ) -> dreamvm_core_exec::cluster::CustomBeamFactory {
+        let shared = Arc::clone(&self.inner);
+        let max_tiered_insns = if cfg!(debug_assertions) { 3_072 } else { 8_192 };
+        Arc::new(move || {
+            let shared_c = Arc::clone(&shared);
+            Box::new(
+                move |actor: &mut Actor,
+                      cs: &CodeServer,
+                      atoms: &AtomTable,
+                      dir: &dreamvm_core_actor::PidSlotDirectory,
+                      fregs: &mut [f64; NUM_F_REGS],
+                      timer_wheel: &mut LocalTimerWheel,
+                      outbox: &mut Vec<dreamvm_core_actor::OutboundMsg>,
+                      events: &mut Vec<dreamvm_core_exec::cluster::KernelTurnEvent>,
+                      terminate_self: &mut Option<dreamvm_core_actor::DetachedTerm>,
+                      default_young_cap: usize,
+                      default_old_cap: usize|
+                      -> TurnOutcome {
+                    loop {
+                        let active_mod_id = match &actor.exec.home {
+                            ExecutionHome::Beam(b) => b.active_mod_id,
+                            _ => return TurnOutcome::fault(FAULT_BAD_PC),
+                        };
+                        let Some(active_mod) = cs.get_by_id(active_mod_id) else {
+                            return TurnOutcome::fault(FAULT_BAD_PC);
+                        };
+                        if active_mod.insns.len() <= max_tiered_insns
+                            && active_mod
+                                .module_rx_entry_ptr
+                                .load(core::sync::atomic::Ordering::Acquire)
+                                == 0
+                            && active_mod.try_claim_warmup_compile()
+                        {
+                            let mut eng = shared_c.lock().unwrap_or_else(|e| e.into_inner());
+                            let _ = eng.get_or_compile(cs, active_mod_id);
+                        }
+
+                        let compiled_opt = if active_mod
+                            .module_rx_entry_ptr
+                            .load(core::sync::atomic::Ordering::Acquire)
+                            != 0
+                        {
+                            active_mod
+                                .jit_keepalive_ref()
+                                .and_then(|any| any.downcast_ref::<CompiledModule>())
+                        } else {
+                            None
+                        };
+
+                        let Some(compiled) = compiled_opt else {
+                            let out = {
+                                let ExecutionHome::Beam(beam) = &mut actor.exec.home else {
+                                    return TurnOutcome::fault(FAULT_BAD_PC);
+                                };
+                                let mut regs = [RawWord::nil(); NUM_X_REGS];
+                                regs[..6].copy_from_slice(&actor.hot.x);
+                                regs[6..].copy_from_slice(&*actor.exec.x_ext);
+                                let mut active_id = beam.active_mod_id;
+                                let mut env = InterpTurnEnv {
+                                    self_pid: actor.hot.pid,
+                                    regs: &mut regs,
+                                    fregs,
+                                    pc: &mut actor.hot.pc,
+                                    reductions_left: &mut actor.hot.reds,
+                                    msg_head: &mut actor.hot.msg_head,
+                                    save_cursor: &mut actor.hot.save_cursor,
+                                    prio_save_cursor: &mut actor.hot.prio_save_cursor,
+                                    heap: &mut actor.exec.heap,
+                                    mailbox: &mut actor.exec.mailbox,
+                                    cold_suspended: &mut actor.exec.cold_suspended,
+                                    call_frames: &mut beam.call_frames,
+                                    catch_frames: &mut beam.catch_frames,
+                                    saved_words: &mut beam.saved_words,
+                                    ic_table: &mut beam.ic_table,
+                                    module: active_mod,
+                                    active_mod_id: &mut active_id,
+                                    code_server: Some(cs),
+                                    atoms: Some(atoms),
+                                    timer_wheel,
+                                    outbox,
+                                };
+                                let mut kctx = dreamvm_core_exec::cluster::KernelTurnCtx {
+                                    dir,
+                                    gates: &mut actor.hot.gates,
+                                    trap_exit: &mut actor.hot.trap_exit,
+                                    links: &mut actor.exec.links,
+                                    events,
+                                    terminate_self: None,
+                                    default_young_cap,
+                                    default_old_cap,
+                                    total_reds_base: actor.hot.total_reds,
+                                    turn_budget: reduction_budget,
+                                };
+                                let o = dreamvm_core_exec::interp::run_turn_with_kernel(
+                                    &mut env,
+                                    Some(&mut kctx),
+                                );
+                                *terminate_self = kctx.terminate_self;
+                                beam.active_mod_id = active_id;
+                                if let Some(cur_arc) = cs.get_arc_by_id(active_id)
+                                    && !Arc::ptr_eq(&beam.module, cur_arc)
+                                {
+                                    beam.module = Arc::clone(cur_arc);
+                                }
+                                actor.hot.x.copy_from_slice(&regs[..6]);
+                                actor.exec.x_ext.copy_from_slice(&regs[6..]);
+                                actor.hot.young_top = actor.exec.heap.young_top as u32;
+                                actor.hot.y_top = beam.saved_words.len() as u32;
+                                o
+                            };
+                            let post_id = match &actor.exec.home {
+                                ExecutionHome::Beam(b) => b.active_mod_id,
+                                _ => active_mod_id,
+                            };
+                            if let Some(post_mod) = cs.get_by_id(post_id)
+                                && post_mod.insns.len() <= max_tiered_insns
+                                && post_mod.try_claim_warmup_compile()
+                            {
+                                let mut eng = shared_c.lock().unwrap_or_else(|e| e.into_inner());
+                                let _ = eng.get_or_compile(cs, post_id);
+                            }
+                            if active_mod.insns.len() <= max_tiered_insns
+                                && active_mod.try_claim_warmup_compile()
+                            {
+                                let mut eng = shared_c.lock().unwrap_or_else(|e| e.into_inner());
+                                let _ = eng.get_or_compile(cs, active_mod_id);
+                            }
+                            return out;
+                        };
+
+                        actor.hot.young_top = actor.exec.heap.young_top as u32;
+                        actor.hot.young_limit = if actor.exec.heap.needs_gc
+                            || actor
+                                .exec
+                                .cold_suspended
+                                .as_ref()
+                                .is_some_and(|c| c.max_heap_size > 0)
+                        {
+                            0
+                        } else {
+                            actor.exec.heap.young.len() as u32
+                        };
+                        actor.hot.y_top = match &actor.exec.home {
+                            ExecutionHome::Beam(b) => b.saved_words.len() as u32,
+                            _ => 0,
+                        };
+
+                        let raw_pair = {
+                            let mut ctx = JitTurnCtx::new(JitRustEnv {
+                                exec: &mut actor.exec,
+                                module: active_mod,
+                                active_mod_id,
+                                code_server: Some(cs),
+                                atoms: Some(atoms),
+                                timer_wheel,
+                                outbox,
+                                fregs,
+                                kernel: Some(JitKernelHooks {
+                                    dir,
+                                    events,
+                                    terminate_self,
+                                    default_young_cap,
+                                    default_old_cap,
+                                    turn_budget: reduction_budget,
+                                }),
+                                callout_count: 0,
+                            });
+                            let pair = match compiled
+                                .artifact
+                                .enter_jit_module(0, &mut actor.hot, &mut ctx)
+                            {
+                                Ok(p) => p,
+                                Err(_) => return TurnOutcome::fault(FAULT_BAD_PC),
+                            };
+                            ctx.sync_native_depths_into_exec(&actor.hot);
+                            pair
+                        };
+
+                        if let ExecutionHome::Beam(beam) = &mut actor.exec.home
+                            && let Some(cur_arc) = cs.get_arc_by_id(beam.active_mod_id)
+                            && !Arc::ptr_eq(&beam.module, cur_arc)
+                        {
+                            beam.module = Arc::clone(cur_arc);
+                        }
+
+                        if raw_pair.kind == RAW_KIND_MODULE_SWITCH {
+                            if terminate_self.is_some() || actor.hot.reds == 0 {
+                                return TurnOutcome::YIELD;
+                            }
+                            continue;
+                        }
+                        return raw_pair
+                            .into_turn_outcome()
+                            .unwrap_or(TurnOutcome::fault(FAULT_BAD_PC));
+                    }
+                },
+            )
+        })
     }
 }

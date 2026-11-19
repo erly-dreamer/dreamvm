@@ -8,8 +8,8 @@ use std::collections::VecDeque;
 use std::io::Write as _;
 use std::os::raw::c_int;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use adler::{Adler32, adler32_slice};
 use chrono::{Datelike as _, Local, TimeZone as _, Timelike as _, Utc};
@@ -42,7 +42,6 @@ use crate::zlib_mod::{EosBehavior, ZlibMode};
 // Shared Helpers
 // ============================================================================
 
-static MONOTONIC_EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
 static NEXT_UNIQUE_INT: AtomicI64 = AtomicI64::new(1);
 static NEXT_MONO_UNIQUE: AtomicI64 = AtomicI64::new(1);
 static LAST_NOW_US: AtomicI64 = AtomicI64::new(0);
@@ -196,7 +195,9 @@ fn scale_ns_to_unit(ns: i128, unit_hz: i128) -> i64 {
 }
 
 fn monotonic_ns() -> i128 {
-    MONOTONIC_EPOCH.elapsed().as_nanos() as i128
+    dreamvm_bif_traits::core_heap::clock::core_monotonic_epoch()
+        .elapsed()
+        .as_nanos() as i128
 }
 
 fn system_ns() -> i128 {

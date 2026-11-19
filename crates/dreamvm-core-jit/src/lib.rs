@@ -12,5 +12,7 @@ pub mod compiler;
 pub mod helpers;
 pub mod safe_loader;
 
-pub use compiler::{CompiledModule, JitCompileError, JitCompiler, JitEngine, TieredExecStats};
+pub use compiler::{
+    CompiledModule, JitCompileError, JitCompiler, JitEngine, SharedJitEngine, TieredExecStats,
+};
 pub use safe_loader::{MAX_ARTIFACT_BYTES, SafeLoaderError, SealedNativeArtifact};
