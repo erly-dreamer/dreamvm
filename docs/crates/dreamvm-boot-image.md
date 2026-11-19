@@ -249,13 +249,15 @@ and `dreamvm-core-word` (Layer 4) without depending on `dreamvm-ir` or
   via `dreamvm_core_code::beam_loader::load_beam_module`, recording the
   module name, OTP MD5, `on_load` presence, `Insn` count, export count, and
   `compute_code_module_sha256` fingerprint.
-- `encode_core_boot_image` and `decode_core_boot_image` enforce explicit
-  `MAX_CORE_BOOT_*` caps before allocation, verify whole-body and per-payload
-  SHA-256 digests, and reject truncated, trailing, overlapping, or non-canonical
-  inputs.
-- `verify_core_boot_applicability` checks numeric schema dimensions, the
-  SHA-256 toolchain/schema identity (`compute_core_toolchain_sha256`), and the
-  OTP release string.
+- `encode_core_boot_image`, `decode_core_boot_image`, and `CoreBootImage::build`
+  enforce explicit `MAX_CORE_BOOT_*` caps before allocation, verify whole-body
+  and per-payload SHA-256 digests before materialization, and reject duplicate
+  module names, stem mismatches, truncated, trailing, overlapping, or
+  non-canonical inputs.
+- `verify_core_boot_applicability` and `CoreBootImage::select_source_module`
+  check target endianness, host pointer width, numeric schema dimensions, the
+  SHA-256 toolchain/schema identity (`compute_core_toolchain_sha256`), the OTP
+  release string, source archive digest, and raw `.beam` digest.
 - `CoreSelectedModule::materialize_code_module` loads and verifies a
   `CodeModule` directly against directory metadata.
 - `core_boot_header_probe` exports a register-returned 56-byte header probe with

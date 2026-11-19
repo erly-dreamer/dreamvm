@@ -9,6 +9,7 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{HashMap, HashSet};
+use std::mem::DropGuard;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -448,6 +449,34 @@ pub fn encode_core_reload_msg(
     .map_err(CoreReloadCodecError::EtfEncode)
 }
 
+/// Pre-interns the fixed 2PC control-protocol tag and standard rejection-reason
+/// atoms into `atoms` so [`decode_core_reload_msg_safe`] can enforce `safe: true`
+/// atom admission without rejecting protocol framing atoms.
+pub fn intern_core_reload_protocol_atoms(atoms: &AtomTable) {
+    for protocol_atom in [
+        CORE_CLUSTER_RELOAD_NAME,
+        TAG_PREPARE,
+        TAG_PREPARED,
+        TAG_COMMIT,
+        TAG_ABORT,
+        TAG_ROLLBACK_PREPARE,
+        TAG_ROLLBACK_COMMIT,
+        "ok",
+        "error",
+        "undefined",
+        "not_purged",
+        "decode_failed",
+        "no_reverse_migration",
+        "no_prior_generation",
+        "busy_with_another_update",
+        "invalid_bytecode_size",
+        "module_name_mismatch",
+        "on_load_failed",
+    ] {
+        let _ = atoms.intern(protocol_atom);
+    }
+}
+
 /// Decodes ETF v131 wire bytes into a [`CoreClusterReloadMsg`] directly via
 /// [`DetachedEtfSlab`] and `TurnRead` with zero `erly_etf::Term` ASTs.
 ///
@@ -460,6 +489,40 @@ pub fn decode_core_reload_msg(
     bytes: &[u8],
     atoms: &AtomTable,
 ) -> Result<CoreClusterReloadMsg, CoreReloadCodecError> {
+    decode_core_reload_msg_with_opts(bytes, atoms, false)
+}
+
+/// Decodes ETF v131 wire bytes into a [`CoreClusterReloadMsg`] with OTP `[safe]`
+/// atom-table admission (`EtfDecodeOpts { safe: true, .. }`), rejecting any
+/// unseen atom with `CoreReloadCodecError::EtfDecode(EtfDecodeErr::BadArg)`
+/// without interning new atoms into `atoms`.
+///
+/// Call [`intern_core_reload_protocol_atoms`] once when initializing `atoms` so
+/// the fixed `hot_reload_*` tuple tags are pre-registered.
+///
+/// # Errors
+///
+/// Returns [`CoreReloadCodecError`] on wire-size overflow, unseen atoms,
+/// malformed ETF bytes, or unrecognized control tuples.
+pub fn decode_core_reload_msg_safe(
+    bytes: &[u8],
+    atoms: &AtomTable,
+) -> Result<CoreClusterReloadMsg, CoreReloadCodecError> {
+    decode_core_reload_msg_with_opts(bytes, atoms, true)
+}
+
+/// Decodes ETF v131 wire bytes into a [`CoreClusterReloadMsg`], selecting
+/// `[safe]` atom-table lookup when `safe` is `true`.
+///
+/// # Errors
+///
+/// Returns [`CoreReloadCodecError`] on wire-size overflow, unseen atoms (when
+/// `safe` is `true`), malformed ETF bytes, or unrecognized control tuples.
+pub fn decode_core_reload_msg_with_opts(
+    bytes: &[u8],
+    atoms: &AtomTable,
+    safe: bool,
+) -> Result<CoreClusterReloadMsg, CoreReloadCodecError> {
     if bytes.len() > MAX_CORE_RELOAD_WIRE_BYTES {
         return Err(CoreReloadCodecError::WireLimit {
             actual: bytes.len(),
@@ -467,9 +530,13 @@ pub fn decode_core_reload_msg(
         });
     }
     let nodes = NodeIdentityTable::new();
-    let local_id = VmIdentity::new(atoms, "cluster_codec@localhost", 1);
+    let local_id = VmIdentity {
+        node_atom_id: ATOM_UNDEFINED,
+        node_name: String::new(),
+        creation: 1,
+    };
     let opts = EtfDecodeOpts {
-        safe: false,
+        safe,
         used: false,
         max_bytes: MAX_CORE_RELOAD_WIRE_BYTES,
         max_containers: 4096,
@@ -1606,33 +1673,61 @@ pub enum CoreCodeLoadError {
     /// Two-generation slot has both `curr` and `old` occupied; purge required first.
     #[error("module {0} has unpurged old generation")]
     NotPurged(String),
+    /// Staged `-on_load` callback rejected the candidate; `pending` was aborted
+    /// and `curr`/`old` remain untouched.
+    #[error("module {module} on_load rejected: {reason}")]
+    OnLoadRejected {
+        /// Module name.
+        module: String,
+        /// Rejection reason from the `on_load` runner.
+        reason: String,
+    },
     /// Rollback requested with no `old` generation or retained bytecode.
     #[error("module {0} has no prior generation to roll back to")]
     NoPriorGeneration(String),
-    /// Active canary pin blocks purging the `old` generation.
-    #[error("module {0} old generation is pinned by active canary")]
+    /// Active canary pin blocks purging or discarding a live generation.
+    #[error("module {0} generation is pinned by active canary")]
     PurgeBlockedByCanary(String),
     /// Canary pin cap exceeded.
     #[error("canary pin limit exceeded")]
     TooManyCanaryPins,
 }
 
+fn lookup_existing_atom(atoms: &AtomTable, name: &str) -> Option<u32> {
+    if name.is_empty() {
+        return None;
+    }
+    atoms.with_read_slice(|slice| {
+        slice
+            .iter()
+            .enumerate()
+            .skip(1)
+            .find_map(|(idx, entry)| (entry == name).then_some(idx as u32))
+    })
+}
+
 /// Checks 2-generation purge readiness on a [`CodeServer`] for forward load or
-/// rollback.
+/// rollback without interning unseen module atoms.
 #[must_use]
 pub fn probe_core_slot_status(
     server: &CodeServer,
     atoms: &AtomTable,
     module_name: &str,
     is_rollback: bool,
-    has_active_canary_pin: bool,
+    has_blocking_canary_pin: bool,
 ) -> CoreSlotStatus {
-    let mod_atom = atoms.intern(module_name);
+    let Some(mod_atom) = lookup_existing_atom(atoms, module_name) else {
+        return if is_rollback {
+            CoreSlotStatus::Blocked
+        } else {
+            CoreSlotStatus::Ready
+        };
+    };
     if server.has_pending_on_load(mod_atom) {
         return CoreSlotStatus::Blocked;
     }
     if is_rollback {
-        if server.get_old(mod_atom).is_some() && !has_active_canary_pin {
+        if server.get_old(mod_atom).is_some() && !has_blocking_canary_pin {
             CoreSlotStatus::Ready
         } else {
             CoreSlotStatus::Blocked
@@ -1658,6 +1753,27 @@ pub fn load_beam_bytes(
     atoms: &AtomTable,
     bytecode: &[u8],
 ) -> Result<Arc<CodeModule>, CoreCodeLoadError> {
+    load_beam_bytes_with_on_load(server, atoms, bytecode, |_| Ok(()))
+}
+
+/// Stages raw `.beam` bytes into [`CodeServer::stage_on_load`], invokes
+/// `on_load_runner` while the candidate is isolated in `pending`, and commits
+/// `pending -> curr` (`curr -> old`) only when `on_load_runner` returns
+/// `Ok(())`.
+///
+/// If `on_load_runner` returns `Err(reason)` or unwinds, `DropGuard` calls
+/// [`CodeServer::abort_on_load`] so `curr` and `old` remain completely untouched.
+///
+/// # Errors
+///
+/// Returns [`CoreCodeLoadError`] on invalid `.beam` bytes, an unpurged `old`
+/// slot, an already-pending `on_load`, or `on_load` rejection.
+pub fn load_beam_bytes_with_on_load(
+    server: &mut CodeServer,
+    atoms: &AtomTable,
+    bytecode: &[u8],
+    on_load_runner: impl FnOnce(&CodeModule) -> Result<(), String>,
+) -> Result<Arc<CodeModule>, CoreCodeLoadError> {
     if bytecode.is_empty() || bytecode.len() > MAX_CORE_RELOAD_BEAM_BYTES {
         return Err(CoreCodeLoadError::BeamLoad(format!(
             "invalid bytecode length {}",
@@ -1673,14 +1789,28 @@ pub fn load_beam_bytes(
     if server.get_active(name_atom).is_some() && server.get_old(name_atom).is_some() {
         return Err(CoreCodeLoadError::NotPurged(mod_name));
     }
-    server
-        .stage_on_load(module, RawWord::nil())
-        .map_err(|err| match err {
-            CodeLoadError::NotPurged => CoreCodeLoadError::NotPurged(mod_name.clone()),
-            other => CoreCodeLoadError::BeamLoad(format!("{other:?}")),
-        })?;
-    server
-        .commit_on_load(name_atom)
+    let (_, staged_arc) =
+        server
+            .stage_on_load(module, RawWord::nil())
+            .map_err(|err| match err {
+                CodeLoadError::NotPurged => CoreCodeLoadError::NotPurged(mod_name.clone()),
+                other => CoreCodeLoadError::BeamLoad(format!("{other:?}")),
+            })?;
+
+    let guard = DropGuard::new(server, move |srv| {
+        let _ = srv.abort_on_load(name_atom);
+    });
+
+    if let Err(reason) = on_load_runner(&staged_arc) {
+        drop(guard);
+        return Err(CoreCodeLoadError::OnLoadRejected {
+            module: mod_name,
+            reason,
+        });
+    }
+
+    let srv = DropGuard::dismiss(guard);
+    srv.commit_on_load(name_atom)
         .map_err(|err| CoreCodeLoadError::BeamLoad(format!("{err:?}")))
 }
 
@@ -1716,14 +1846,17 @@ pub struct CoreClusterNode {
 }
 
 impl CoreClusterNode {
-    /// Constructs a new node driver with a fresh [`CodeServer`] and [`AtomTable`].
+    /// Constructs a new node driver with a fresh [`CodeServer`] and [`AtomTable`]
+    /// pre-populated with the fixed 2PC protocol atoms.
     #[must_use]
     pub fn new(node_name: impl Into<String>, config: CoreClusterReloadConfig) -> Self {
         let node_name = node_name.into();
         let machine = CoreClusterReload::new(node_name.clone(), config);
+        let atoms = Arc::new(AtomTable::with_bootstrap());
+        intern_core_reload_protocol_atoms(&atoms);
         Self {
             node_name,
-            atoms: Arc::new(AtomTable::with_bootstrap()),
+            atoms,
             code_server: CodeServer::new(),
             machine,
             canary_pins: HashMap::new(),
@@ -1741,7 +1874,27 @@ impl CoreClusterNode {
         &mut self,
         bytecode: &[u8],
     ) -> Result<Arc<CodeModule>, CoreCodeLoadError> {
-        let loaded = load_beam_bytes(&mut self.code_server, &self.atoms, bytecode)?;
+        self.load_local_beam_with_on_load(bytecode, |_| Ok(()))
+    }
+
+    /// Loads initial or upgraded `.beam` bytes with a transactional `on_load`
+    /// hook; on `Err`, `pending` is aborted and `(curr, old)` stay untouched.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreCodeLoadError`] on `.beam` error, unpurged `old`, or
+    /// `on_load` rejection.
+    pub fn load_local_beam_with_on_load(
+        &mut self,
+        bytecode: &[u8],
+        on_load_runner: impl FnOnce(&CodeModule) -> Result<(), String>,
+    ) -> Result<Arc<CodeModule>, CoreCodeLoadError> {
+        let loaded = load_beam_bytes_with_on_load(
+            &mut self.code_server,
+            &self.atoms,
+            bytecode,
+            on_load_runner,
+        )?;
         let mod_name = self
             .atoms
             .resolve(loaded.name_atom)
@@ -1753,19 +1906,40 @@ impl CoreClusterNode {
         Ok(loaded)
     }
 
+    fn has_curr_epoch_pin(&self, module_name: &str) -> bool {
+        let Some(mod_atom) = lookup_existing_atom(&self.atoms, module_name) else {
+            return false;
+        };
+        let curr_epoch = self.code_server.module_epoch_of(mod_atom);
+        if curr_epoch == 0 {
+            return false;
+        }
+        self.canary_pins
+            .get(module_name)
+            .is_some_and(|pins| pins.values().any(|&ep| ep >= curr_epoch))
+    }
+
     /// Queries 2-generation readiness for `module_name`.
+    ///
+    /// - Forward reload (`is_rollback == false`) requires `old` to be unoccupied
+    ///   (so an unpurged `old` generation pinned by a canary blocks `v3` ->
+    ///   `VoteNo("not_purged")`).
+    /// - Reverse rollback (`is_rollback == true`) requires `old` to exist and no
+    ///   canary to be pinned to the `curr` generation that rollback discards
+    ///   (while canaries still pinned to `old` allow rolling back to `old`).
     #[must_use]
     pub fn slot_status(&self, module_name: &str, is_rollback: bool) -> CoreSlotStatus {
-        let has_pins = self
-            .canary_pins
-            .get(module_name)
-            .is_some_and(|m| !m.is_empty());
+        let blocking_pin = if is_rollback {
+            self.has_curr_epoch_pin(module_name)
+        } else {
+            false
+        };
         probe_core_slot_status(
             &self.code_server,
             &self.atoms,
             module_name,
             is_rollback,
-            has_pins,
+            blocking_pin,
         )
     }
 
@@ -1787,7 +1961,7 @@ impl CoreClusterNode {
 
     /// Pins a canary worker onto `module`'s current `ModuleEpoch`.
     pub fn pin_canary(&mut self, module: &str, canary_id: impl Into<String>) -> Option<u64> {
-        let mod_atom = self.atoms.intern(module);
+        let mod_atom = lookup_existing_atom(&self.atoms, module)?;
         let epoch = self.code_server.module_epoch_of(mod_atom);
         if epoch == 0 {
             return None;
@@ -1815,19 +1989,29 @@ impl CoreClusterNode {
     /// Returns the canary and 2-generation epoch snapshot for `module`.
     #[must_use]
     pub fn canary_epoch_snapshot(&self, module: &str) -> CoreCanaryEpochSnapshot {
-        let mod_atom = self.atoms.intern(module);
+        let (curr_epoch, curr_mod_id, old_mod_id) = match lookup_existing_atom(&self.atoms, module)
+        {
+            Some(mod_atom) => (
+                self.code_server.module_epoch_of(mod_atom),
+                self.code_server.active_id_of(mod_atom),
+                self.code_server.old_id_of(mod_atom),
+            ),
+            None => (0, None, None),
+        };
         CoreCanaryEpochSnapshot {
-            curr_epoch: self.code_server.module_epoch_of(mod_atom),
-            curr_mod_id: self.code_server.active_id_of(mod_atom),
-            old_mod_id: self.code_server.old_id_of(mod_atom),
+            curr_epoch,
+            curr_mod_id,
+            old_mod_id,
             pinned_epochs: self.canary_pins.get(module).cloned().unwrap_or_default(),
         }
     }
 
     /// Runs `soft_purge` on `module`'s `old` generation, refusing if any canary
-    /// remains pinned to an earlier epoch.
+    /// remains pinned to an earlier epoch (`ep < curr_epoch`).
     pub fn soft_purge_module(&mut self, module: &str) -> bool {
-        let mod_atom = self.atoms.intern(module);
+        let Some(mod_atom) = lookup_existing_atom(&self.atoms, module) else {
+            return true;
+        };
         let curr_epoch = self.code_server.module_epoch_of(mod_atom);
         let has_old_pin = self
             .canary_pins
@@ -1850,13 +2034,34 @@ impl CoreClusterNode {
         &mut self,
         action: &CoreClusterReloadAction,
     ) -> Result<Option<Arc<CodeModule>>, CoreCodeLoadError> {
+        self.apply_action_with_on_load(action, |_| Ok(()))
+    }
+
+    /// Executes a participant [`CoreClusterReloadAction::Commit`] or
+    /// [`CoreClusterReloadAction::RollbackCommit`] against [`CodeServer`],
+    /// running `on_load_runner` during `Commit` staging.
+    ///
+    /// On `RollbackCommit`, re-promotes `old -> curr` and discards the
+    /// rolled-back `curr` generation so `old` becomes `None` (matching
+    /// `dreamvm_code_server::CodeServer::rollback_to_old`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreCodeLoadError`] if loading, `on_load`, or rolling back fails.
+    pub fn apply_action_with_on_load(
+        &mut self,
+        action: &CoreClusterReloadAction,
+        on_load_runner: impl FnOnce(&CodeModule) -> Result<(), String>,
+    ) -> Result<Option<Arc<CodeModule>>, CoreCodeLoadError> {
         match action {
             CoreClusterReloadAction::Commit { bytecode, .. } => {
-                let loaded = self.load_local_beam(bytecode)?;
+                let loaded = self.load_local_beam_with_on_load(bytecode, on_load_runner)?;
                 Ok(Some(loaded))
             }
             CoreClusterReloadAction::RollbackCommit { module, .. } => {
-                let mod_atom = self.atoms.intern(module);
+                let Some(mod_atom) = lookup_existing_atom(&self.atoms, module) else {
+                    return Err(CoreCodeLoadError::NoPriorGeneration(module.clone()));
+                };
                 if self.code_server.get_old(mod_atom).is_none() {
                     return Err(CoreCodeLoadError::NoPriorGeneration(module.clone()));
                 }
@@ -1867,11 +2072,26 @@ impl CoreClusterNode {
                 else {
                     return Err(CoreCodeLoadError::NoPriorGeneration(module.clone()));
                 };
-                if !self.soft_purge_module(module) {
+                if self.has_curr_epoch_pin(module) {
                     return Err(CoreCodeLoadError::PurgeBlockedByCanary(module.clone()));
                 }
-                let loaded = self.load_local_beam(&old_bytes)?;
-                Ok(Some(loaded))
+                let prev_curr_epoch = self.code_server.module_epoch_of(mod_atom);
+                // Re-promote `old` (`v1`) to `curr` and retire the rolled-back `curr`
+                // (`v2`) so `old` becomes `None` (no leftover `v2` in `old`!).
+                let _ = self.code_server.purge(mod_atom, |_| 0);
+                let restored = load_beam_bytes(&mut self.code_server, &self.atoms, &old_bytes)?;
+                let _ = self.code_server.purge(mod_atom, |_| 0);
+                let restored_epoch = self.code_server.module_epoch_of(mod_atom);
+                if let Some(pins) = self.canary_pins.get_mut(module) {
+                    for ep in pins.values_mut() {
+                        if *ep < prev_curr_epoch {
+                            *ep = restored_epoch;
+                        }
+                    }
+                }
+                self.generations
+                    .insert(module.clone(), (Some(old_bytes), None));
+                Ok(Some(restored))
             }
             _ => Ok(None),
         }
@@ -2273,6 +2493,47 @@ mod tests {
         let apply_actions = node.on_message(rb_commit.clone(), "n1@host", now);
         let restored = node.apply_action(&apply_actions[0]).unwrap().unwrap();
         assert_eq!(restored.md5, m1.md5, "rollback must restore v1 into curr");
+        let mod_atom = lookup_existing_atom(&node.atoms, mod_name).unwrap();
+        assert!(
+            node.code_server.get_old(mod_atom).is_none(),
+            "rollback must discard rolled-back v2 and leave old == None"
+        );
+
+        // A second rollback with no prior generation fails loud (`ReverseMigrationFailed` + `VoteNo`).
+        let prep2 = coord
+            .submit_rollback(31, mod_name, None, vec!["n1@host".to_owned()])
+            .unwrap();
+        let CoreClusterReloadAction::Broadcast { msg: rb_prep2 } = &prep2[0] else {
+            panic!("expected RollbackPrepare");
+        };
+        let p_actions2 = node.on_message(rb_prep2.clone(), "n1@host", now);
+        assert!(matches!(
+            p_actions2.as_slice(),
+            [
+                CoreClusterReloadAction::ReverseMigrationFailed { .. },
+                CoreClusterReloadAction::ReplyToCoordinator {
+                    msg: CoreClusterReloadMsg::VoteNo { reason, .. },
+                    ..
+                }
+            ] if reason == "no_reverse_migration"
+        ));
+
+        // And an immediate forward reload `v1 -> v2` after rollback succeeds without needing purge!
+        let mut coord_fwd = CoreClusterReload::new("n1@host", CoreClusterReloadConfig::default());
+        let fwd_actions = coord_fwd
+            .submit(32, mod_name, v2, None, vec!["n1@host".to_owned()])
+            .unwrap();
+        let CoreClusterReloadAction::Broadcast { msg: fwd_prep } = &fwd_actions[0] else {
+            panic!("expected Prepare");
+        };
+        let fwd_reply = node.on_message(fwd_prep.clone(), "n1@host", now);
+        assert!(matches!(
+            fwd_reply.as_slice(),
+            [CoreClusterReloadAction::ReplyToCoordinator {
+                msg: CoreClusterReloadMsg::VoteYes { update_id: 32, .. },
+                ..
+            }]
+        ));
     }
 
     #[test]
@@ -2354,5 +2615,198 @@ mod tests {
             late,
             vec![CoreClusterReloadAction::Divergence { update_id: 41 }]
         );
+    }
+
+    #[test]
+    fn wire_codec_safe_mode_rejects_unseen_atoms_and_malformed_frames_cleanly() {
+        let writer_atoms = AtomTable::with_bootstrap();
+        let sneaky = CoreClusterReloadMsg::VoteNo {
+            update_id: 77,
+            from_node: "unseen_attacker_node_xyz@evil".to_owned(),
+            reason: "unseen_custom_reason_atom_999".to_owned(),
+        };
+        let sneaky_bytes = encode_core_reload_msg(&sneaky, &writer_atoms).unwrap();
+
+        let reader_atoms = AtomTable::with_bootstrap();
+        intern_core_reload_protocol_atoms(&reader_atoms);
+        let _ = reader_atoms.intern("delete_reload_target");
+        let _ = reader_atoms.intern("n1@host");
+        let before_len = reader_atoms.with_read_slice(<[String]>::len);
+
+        // `[safe]` decode rejects unseen atoms (`EtfDecodeErr::BadArg`) without growing `reader_atoms`!
+        let err = decode_core_reload_msg_safe(&sneaky_bytes, &reader_atoms).unwrap_err();
+        assert!(
+            matches!(err, CoreReloadCodecError::EtfDecode(EtfDecodeErr::BadArg)),
+            "expected BadArg under [safe], got {err:?}"
+        );
+        assert_eq!(
+            reader_atoms.with_read_slice(<[String]>::len),
+            before_len,
+            "[safe] decode must not intern unseen atoms"
+        );
+
+        // Known atoms roundtrip cleanly under `decode_core_reload_msg_safe` with 0 new atoms.
+        let known = CoreClusterReloadMsg::Prepare {
+            update_id: 88,
+            module: "delete_reload_target".to_owned(),
+            bytecode: v1_bytes(),
+            migration_fn: None,
+        };
+        let known_bytes = encode_core_reload_msg(&known, &writer_atoms).unwrap();
+        let decoded = decode_core_reload_msg_safe(&known_bytes, &reader_atoms).unwrap();
+        assert_eq!(decoded, known);
+        assert_eq!(reader_atoms.with_read_slice(<[String]>::len), before_len);
+
+        // Malformed ETF & non-protocol frames degrade to typed `CoreReloadCodecError` values.
+        for bad_frame in [
+            &[][..],
+            &[131][..],
+            &[131, 97, 42][..],        // SMALL_INTEGER_EXT (not a tuple)
+            &[131, 104, 0][..],        // {} empty tuple
+            &[131, 104, 1, 97, 1][..], // {1} non-atom tag
+            &[131, 104, 2, 119, 2, b'o', b'k', 97, 1][..], // {ok, 1} unknown protocol tag
+            &[
+                131, 104, 2, 119, 17, b'h', b'o', b't', b'_', b'r', b'e', b'l', b'o', b'a', b'd',
+                b'_', b'c', b'o', b'm', b'm', b'i', b't', 98, 0xFF, 0xFF, 0xFF, 0xFF,
+            ][..], // negative i32 update_id
+            &[
+                131, 104, 3, 119, 17, b'h', b'o', b't', b'_', b'r', b'e', b'l', b'o', b'a', b'd',
+                b'_', b'c', b'o', b'm', b'm', b'i', b't', 97, 1, 97, 2,
+            ][..], // wrong arity for commit
+        ] {
+            assert!(
+                decode_core_reload_msg_safe(bad_frame, &reader_atoms).is_err(),
+                "frame {bad_frame:?} must be rejected"
+            );
+        }
+        assert_eq!(reader_atoms.with_read_slice(<[String]>::len), before_len);
+    }
+
+    #[test]
+    fn on_load_rejection_canary_old_pin_vote_no_and_stale_tx_id_isolation() {
+        ensure_canonical_otp();
+        let now = Instant::now();
+        let mut node = CoreClusterNode::new("n1@host", CoreClusterReloadConfig::default());
+
+        // 1. Real `-on_load(init/0)` `.beam` fixture (`on_load_fail`) rejection leaves
+        //    `CodeServer` `curr`/`old`/`pending` untouched via `DropGuard` + `abort_on_load`!
+        let on_load_fail_bytes = dreamvm_test_fixtures::fixture_bytes("on_load_fail");
+        let on_load_ok_bytes = dreamvm_test_fixtures::fixture_bytes("on_load_ok");
+        let Err(err) = node.load_local_beam_with_on_load(on_load_fail_bytes, |staged| {
+            assert!(
+                staged.on_load_entry_pc.is_some(),
+                "on_load_fail fixture must carry on_load_entry_pc"
+            );
+            assert!(staged.is_on_load_pending());
+            Err("{error, init_failed}".to_owned())
+        }) else {
+            panic!("expected on_load rejection");
+        };
+        assert!(matches!(
+            err,
+            CoreCodeLoadError::OnLoadRejected { ref module, ref reason }
+                if module == "on_load_fail" && reason == "{error, init_failed}"
+        ));
+        let fail_atom = lookup_existing_atom(&node.atoms, "on_load_fail").unwrap();
+        assert!(node.code_server.get_active(fail_atom).is_none());
+        assert!(node.code_server.get_pending(fail_atom).is_none());
+        assert!(!node.code_server.has_any_pending_on_load());
+
+        // Successful `on_load_ok` commits cleanly!
+        let ok_mod = node
+            .load_local_beam_with_on_load(on_load_ok_bytes, |staged| {
+                assert!(staged.on_load_entry_pc.is_some());
+                Ok(())
+            })
+            .unwrap();
+        assert!(!ok_mod.is_on_load_pending());
+
+        // 2. Active old-generation canary pin refuses `soft_purge_module`, causing `Prepare`
+        //    for a third reload to reply `VoteNo("not_purged")`, while STILL allowing
+        //    reverse-2PC rollback back to `v1` (unless `curr` `v2` itself is pinned)!
+        let mod_name = "delete_reload_target";
+        let v1 = v1_bytes();
+        let v2 = v2_bytes();
+        let m1 = node.load_local_beam(&v1).unwrap();
+        assert!(node.pin_canary(mod_name, "old_gen_worker").is_some());
+        let _m2 = node.load_local_beam(&v2).unwrap();
+
+        // `soft_purge` refuses while `old_gen_worker` holds `v1` (`ep < curr_epoch`)!
+        assert!(!node.soft_purge_module(mod_name));
+        let v3_attempt = node.on_message(
+            CoreClusterReloadMsg::Prepare {
+                update_id: 50,
+                module: mod_name.to_owned(),
+                bytecode: v1.clone(),
+                migration_fn: None,
+            },
+            "coord@host",
+            now,
+        );
+        assert!(matches!(
+            v3_attempt.as_slice(),
+            [CoreClusterReloadAction::ReplyToCoordinator {
+                msg: CoreClusterReloadMsg::VoteNo { reason, .. },
+                ..
+            }] if reason == "not_purged"
+        ));
+
+        // Pinning `curr` (`v2`) blocks `RollbackPrepare`, whereas unpinning `curr` allows
+        // rolling back to `v1` even while `old_gen_worker` is pinned to `v1`!
+        assert!(node.pin_canary(mod_name, "curr_gen_worker").is_some());
+        assert_eq!(node.slot_status(mod_name, true), CoreSlotStatus::Blocked);
+        assert!(node.unpin_canary(mod_name, "curr_gen_worker"));
+        assert_eq!(node.slot_status(mod_name, true), CoreSlotStatus::Ready);
+
+        let rb_prep = node.on_message(
+            CoreClusterReloadMsg::RollbackPrepare {
+                update_id: 51,
+                module: mod_name.to_owned(),
+                migration_fn: None,
+            },
+            "coord@host",
+            now,
+        );
+        assert!(matches!(
+            rb_prep.as_slice(),
+            [CoreClusterReloadAction::ReplyToCoordinator {
+                msg: CoreClusterReloadMsg::VoteYes { update_id: 51, .. },
+                ..
+            }]
+        ));
+
+        // 3. Stale `tx_id` messages and spoofed `from_node` votes are ignored while `51` is staged.
+        assert!(
+            node.on_message(
+                CoreClusterReloadMsg::RollbackCommit { update_id: 999 },
+                "coord@host",
+                now,
+            )
+            .is_empty()
+        );
+        assert!(
+            node.on_message(
+                CoreClusterReloadMsg::Abort { update_id: 999 },
+                "coord@host",
+                now,
+            )
+            .is_empty()
+        );
+        assert!(
+            node.on_message(
+                CoreClusterReloadMsg::RollbackCommit { update_id: 51 },
+                "impostor@host",
+                now,
+            )
+            .is_empty()
+        );
+
+        let rb_commit = node.on_message(
+            CoreClusterReloadMsg::RollbackCommit { update_id: 51 },
+            "coord@host",
+            now,
+        );
+        let restored = node.apply_action(&rb_commit[0]).unwrap().unwrap();
+        assert_eq!(restored.md5, m1.md5);
     }
 }

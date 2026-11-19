@@ -81,9 +81,12 @@ packer and `.beam` validator backed directly by `dreamvm-core-code` (Layer 6),
   `MAX_CORE_BEAM_BYTES`.
 - `pack_core_archive` and `pack_core_archive_with_compression` emit
   deterministic `Stored` (default) or `Deflated` ZIP archives with `.dreamvm/index`
-  manifests, SHA-256 entry digests, `.app` identity checks, and per-module
-  `.beam` validation without depending on `dreamvm-code-server`.
-- `inspect_core_archive` and `validate_core_archive` verify bounded archive
-  limits, index ordering, digests, and `.beam` payloads.
+  manifests, SHA-256 entry digests, `.app` identity checks, per-module `.beam`
+  validation, and duplicate module-name collision rejection without depending on
+  `dreamvm-code-server`.
+- `inspect_core_archive`, `validate_core_archive`, and
+  `validate_unique_core_manifests` verify bounded archive limits, streaming entry
+  caps against lying headers, strict canonical ZIP and index entry ordering,
+  digests, `.beam` payloads, and cross-application module uniqueness.
 - `core_build_beam_header_probe` exports a register-returned header probe with
   zero `sret` spills and zero bounds panics.

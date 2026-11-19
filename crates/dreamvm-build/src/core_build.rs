@@ -44,6 +44,10 @@ pub const MAX_CORE_BEAM_BYTES: usize = 128 * 1024 * 1024;
 /// Maximum length of an application name or version segment.
 pub const MAX_CORE_IDENTITY_BYTES: usize = 255;
 
+/// Maximum eager per-entry `Vec::with_capacity` reservation before streaming reads
+/// confirm actual payload bytes (guards against lying ZIP local-file headers).
+const MAX_INITIAL_ENTRY_ALLOC_BYTES: u64 = 64 * 1024;
+
 /// 16-byte register-return pair (`(rax, rdx)`, `0` `sret` spills) for hot header probes.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -382,11 +386,23 @@ pub fn pack_core_archive_with_compression(
     validate_app_resource_bytes(name, version, app_bytes)?;
 
     let mut sorted_files: Vec<(String, Vec<u8>)> = files.into_iter().collect();
-    sorted_files.sort_by(|a, b| a.0.cmp(&b.0));
+    shell_sort_by(&mut sorted_files, |a, b| a.0.cmp(&b.0));
 
+    let mut seen_modules = HashMap::<String, String>::new();
     for (path, bytes) in &sorted_files {
         if is_beam_path(path) {
-            validate_beam_for_archive_path(path, bytes)?;
+            let validation = validate_beam_for_archive_path(path, bytes)?;
+            if let Some(existing_path) =
+                seen_modules.insert(validation.module_name.clone(), path.clone())
+            {
+                return Err(CorePackError::InvalidBeam {
+                    path: path.clone(),
+                    reason: format!(
+                        "duplicate BEAM module {:?} (already defined at {existing_path:?})",
+                        validation.module_name
+                    ),
+                });
+            }
         }
     }
 
@@ -413,7 +429,7 @@ pub fn pack_core_archive_with_compression(
         )));
     }
     sorted_files.push((".dreamvm/index".to_owned(), index_bytes));
-    sorted_files.sort_by(|a, b| a.0.cmp(&b.0));
+    shell_sort_by(&mut sorted_files, |a, b| a.0.cmp(&b.0));
 
     let mut output = Vec::new();
     {
@@ -470,6 +486,9 @@ pub fn inspect_core_archive(
     }
 
     let mut files = HashMap::<String, ArchiveFileEntry>::new();
+    let mut seen_modules = HashMap::<String, String>::new();
+    let mut ordered_paths = Vec::<String>::with_capacity(zip.len().min(MAX_CORE_APPLICATION_FILES));
+    let mut prior_zip_path: Option<String> = None;
     let mut declared_total_bytes = 0_u64;
     let mut inflated_total_bytes = 0_u64;
     let app_path = format!("ebin/{expected_name}.app");
@@ -483,6 +502,18 @@ pub fn inspect_core_archive(
         let path = entry.name().to_owned();
         validate_relative_path(&path)?;
         validate_application_payload_path(expected_name, &path)?;
+        if let Some(ref prior) = prior_zip_path {
+            if prior.as_str() == path.as_str() {
+                return Err(CorePackError::DuplicatePath(path));
+            }
+            if prior.as_str() > path.as_str() {
+                return Err(CorePackError::InvalidArchive(format!(
+                    "archive entries are not strictly sorted: {path:?} follows {prior:?}"
+                )));
+            }
+        }
+        prior_zip_path = Some(path.clone());
+        ordered_paths.push(path.clone());
         let unix_mode = entry.unix_mode().unwrap_or(0);
         if unix_mode & 0o170000 != 0o100000 {
             return Err(CorePackError::InvalidArchive(format!(
@@ -514,7 +545,9 @@ pub fn inspect_core_archive(
         } else {
             MAX_CORE_APPLICATION_FILE_BYTES
         };
-        let cap = (declared_size.min(read_limit)) as usize;
+        let cap = declared_size
+            .min(read_limit)
+            .min(MAX_INITIAL_ENTRY_ALLOC_BYTES) as usize;
         let mut payload = Vec::with_capacity(cap);
         let mut scratch = [0u8; 8192];
         loop {
@@ -552,6 +585,11 @@ pub fn inspect_core_archive(
         }
         let digest = sha256_hex(&payload);
         let entry_size = payload.len() as u64;
+        if entry_size != declared_size {
+            return Err(CorePackError::InvalidArchive(format!(
+                "entry {path:?} declared size {declared_size} != actual size {entry_size}"
+            )));
+        }
         let beam_validation = if path == ".dreamvm/index" {
             index_file = Some((payload, mode));
             None
@@ -559,7 +597,19 @@ pub fn inspect_core_archive(
             app_resource = Some(payload);
             None
         } else if is_beam_path(&path) {
-            Some(validate_beam_for_archive_path(&path, &payload)?)
+            let validation = validate_beam_for_archive_path(&path, &payload)?;
+            if let Some(existing_path) =
+                seen_modules.insert(validation.module_name.clone(), path.clone())
+            {
+                return Err(CorePackError::InvalidBeam {
+                    path,
+                    reason: format!(
+                        "duplicate BEAM module {:?} (already defined at {existing_path:?})",
+                        validation.module_name
+                    ),
+                });
+            }
+            Some(validation)
         } else {
             None
         };
@@ -590,8 +640,7 @@ pub fn inspect_core_archive(
     }
     let index_str = std::str::from_utf8(&index_bytes)
         .map_err(|err| CorePackError::InvalidIndex(err.to_string()))?;
-    let mut indexed = parse_index(expected_name, expected_version, index_str)?;
-    indexed.sort_by(|a, b| a.0.cmp(&b.0));
+    let indexed = parse_index(expected_name, expected_version, index_str)?;
 
     let mut app_resource_matched = false;
     let mut entries = Vec::with_capacity(indexed.len().min(MAX_CORE_APPLICATION_FILES));
@@ -631,11 +680,13 @@ pub fn inspect_core_archive(
             beam: actual.beam,
         });
     }
-    if let Some((path, _)) = files.into_iter().next() {
-        return Err(CorePackError::PayloadMismatch {
-            path,
-            reason: "archive file is not indexed".to_owned(),
-        });
+    for path in ordered_paths {
+        if files.contains_key(&path) {
+            return Err(CorePackError::PayloadMismatch {
+                path,
+                reason: "archive file is not indexed".to_owned(),
+            });
+        }
     }
     if !app_resource_matched {
         return Err(CorePackError::PayloadMismatch {
@@ -802,6 +853,30 @@ fn is_beam_path(path: &str) -> bool {
     path.starts_with("ebin/") && Path::new(path).extension().is_some_and(|ext| ext == "beam")
 }
 
+fn shell_sort_by<T>(items: &mut [T], mut cmp: impl FnMut(&T, &T) -> core::cmp::Ordering) {
+    let len = items.len();
+    let mut gap = len / 2;
+    while gap > 0 {
+        let mut i = gap;
+        while i < len {
+            let mut j = i;
+            while j >= gap {
+                if let Some((head, tail)) = items.split_at_mut_checked(j)
+                    && let (Some(left), Some(right)) = (head.get_mut(j - gap), tail.first_mut())
+                    && cmp(left, right).is_gt()
+                {
+                    core::mem::swap(left, right);
+                    j -= gap;
+                } else {
+                    break;
+                }
+            }
+            i += 1;
+        }
+        gap /= 2;
+    }
+}
+
 fn collect_application_tree(
     root: &Path,
     directory: &Path,
@@ -813,19 +888,20 @@ fn collect_application_tree(
     if !path_is_dir(directory)? {
         return Ok(());
     }
-    let mut entries = std::fs::read_dir(directory)
-        .map_err(|source| CorePackError::Read {
-            path: directory.to_owned(),
-            source,
-        })?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|source| CorePackError::Read {
+    let mut entries = Vec::new();
+    for entry in std::fs::read_dir(directory).map_err(|source| CorePackError::Read {
+        path: directory.to_owned(),
+        source,
+    })? {
+        let entry = entry.map_err(|source| CorePackError::Read {
             path: directory.to_owned(),
             source,
         })?;
-    entries.sort_by_cached_key(std::fs::DirEntry::file_name);
+        entries.push((entry.file_name(), entry));
+    }
+    shell_sort_by(&mut entries, |a, b| a.0.cmp(&b.0));
 
-    for entry in entries {
+    for (_, entry) in entries {
         let path = entry.path();
         let file_type = entry.file_type().map_err(|source| CorePackError::Read {
             path: path.clone(),
@@ -1131,21 +1207,35 @@ fn sha256_hex(bytes: &[u8]) -> String {
     out
 }
 
-/// Checks whether a set of application manifests has duplicate application names.
+/// Checks whether a set of application manifests has duplicate application names
+/// or colliding `.beam` module names across applications.
 ///
 /// # Errors
 ///
-/// Returns [`CorePackError::InvalidInput`] when two manifests share a name.
+/// Returns [`CorePackError::InvalidInput`] when two manifests share an
+/// application name or provide the same compiled `.beam` module.
 pub fn validate_unique_core_manifests(
     manifests: &[CoreApplicationManifest],
 ) -> Result<(), CorePackError> {
-    let mut seen = HashSet::with_capacity(manifests.len().min(MAX_CORE_APPLICATION_FILES));
+    let mut seen_apps = HashSet::with_capacity(manifests.len().min(MAX_CORE_APPLICATION_FILES));
+    let mut seen_modules = HashMap::<&str, &str>::new();
     for m in manifests {
-        if !seen.insert(m.name.as_str()) {
+        if !seen_apps.insert(m.name.as_str()) {
             return Err(CorePackError::InvalidInput(format!(
                 "duplicate application {:?}",
                 m.name
             )));
+        }
+        for entry in &m.entries {
+            if let Some(ref beam) = entry.beam
+                && let Some(prev_app) =
+                    seen_modules.insert(beam.module_name.as_str(), m.name.as_str())
+            {
+                return Err(CorePackError::InvalidInput(format!(
+                    "duplicate BEAM module {:?} in application {:?} (already provided by {:?})",
+                    beam.module_name, m.name, prev_app
+                )));
+            }
         }
     }
     Ok(())
@@ -1287,6 +1377,11 @@ mod tests {
             CoreArchiveCompression::Deflated,
         )
         .unwrap();
+        let legacy_packed = crate::pack_application("core_probe", "1.2.3", root.path()).unwrap();
+        assert_eq!(
+            deflated, legacy_packed,
+            "Deflated core archive must match pack_application byte-for-byte and SHA-256"
+        );
         validate_core_archive("core_probe", "1.2.3", &deflated).unwrap();
 
         let err = validate_core_archive("core_probe", "9.9.9", &deflated).unwrap_err();
@@ -1296,5 +1391,86 @@ mod tests {
         std::fs::write(root_native.path().join("priv/nif.so"), b"elf").unwrap();
         let err_native = pack_core_archive("core_probe", "1.2.3", root_native.path()).unwrap_err();
         assert!(matches!(err_native, CorePackError::UnsupportedAsset { .. }));
+    }
+
+    #[test]
+    fn core_build_rejects_duplicate_beam_modules_unsorted_zip_and_lying_sizes() {
+        let root = real_app_tree();
+        std::fs::create_dir_all(root.path().join("ebin/nested")).unwrap();
+        std::fs::write(
+            root.path().join("ebin/nested/factorial.beam"),
+            dreamvm_test_fixtures::fixture_bytes("factorial"),
+        )
+        .unwrap();
+        let dup_err = pack_core_archive("core_probe", "1.2.3", root.path()).unwrap_err();
+        assert!(
+            matches!(dup_err, CorePackError::InvalidBeam { ref reason, .. } if reason.contains("duplicate BEAM module")),
+            "expected duplicate BEAM module error, got {dup_err:?}"
+        );
+
+        // Cross-application BEAM module collision in `validate_unique_core_manifests`.
+        let root_a = real_app_tree();
+        let bytes_a = pack_core_archive("core_probe", "1.2.3", root_a.path()).unwrap();
+        let manifest_a = inspect_core_archive("core_probe", "1.2.3", &bytes_a).unwrap();
+
+        let root_b = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root_b.path().join("ebin")).unwrap();
+        std::fs::write(
+            root_b.path().join("ebin/other_app.app"),
+            b"{application, other_app, [{vsn, \"0.1.0\"}, {modules, [factorial]}]}.",
+        )
+        .unwrap();
+        std::fs::write(
+            root_b.path().join("ebin/factorial.beam"),
+            dreamvm_test_fixtures::fixture_bytes("factorial"),
+        )
+        .unwrap();
+        let bytes_b = pack_core_archive("other_app", "0.1.0", root_b.path()).unwrap();
+        let manifest_b = inspect_core_archive("other_app", "0.1.0", &bytes_b).unwrap();
+        let cross_err = validate_unique_core_manifests(&[manifest_a, manifest_b]).unwrap_err();
+        assert!(
+            matches!(cross_err, CorePackError::InvalidInput(ref msg) if msg.contains("duplicate BEAM module")),
+            "expected cross-app module collision, got {cross_err:?}"
+        );
+
+        // Unsorted ZIP entries are rejected even if `.dreamvm/index` is sorted.
+        let mut unsorted_zip = Vec::new();
+        {
+            let mut archive = zip::ZipWriter::new(Cursor::new(&mut unsorted_zip));
+            let options = zip::write::FileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored)
+                .last_modified_time(zip::DateTime::default())
+                .unix_permissions(CORE_APPLICATION_FILE_MODE);
+            let app_bytes = b"{application, core_probe, [{vsn, \"1.2.3\"}]}.";
+            let idx = format!(
+                "{CORE_APPLICATION_INDEX_HEADER}\nname=core_probe\nversion=1.2.3\nfile=ebin/core_probe.app\t{}\t{CORE_APPLICATION_FILE_MODE:o}\t{}\n",
+                app_bytes.len(),
+                sha256_hex(app_bytes)
+            );
+            archive.start_file("ebin/core_probe.app", options).unwrap();
+            archive.write_all(app_bytes).unwrap();
+            archive.start_file(".dreamvm/index", options).unwrap();
+            archive.write_all(idx.as_bytes()).unwrap();
+            archive.finish().unwrap();
+        }
+        let sort_err = inspect_core_archive("core_probe", "1.2.3", &unsorted_zip).unwrap_err();
+        assert!(
+            matches!(sort_err, CorePackError::InvalidArchive(ref msg) if msg.contains("not strictly sorted")),
+            "expected unsorted ZIP rejection, got {sort_err:?}"
+        );
+
+        // Crafted ZIP with tampered central-directory uncompressed size (`120 MiB` claimed on
+        // tiny `.dreamvm/index` payload) reserves at most `64 KiB` upfront and rejects cleanly!
+        let mut tampered = bytes_a;
+        let cd_pos = tampered
+            .windows(4)
+            .position(|w| w == b"PK\x01\x02")
+            .expect("central directory header must exist");
+        tampered[cd_pos + 24..cd_pos + 28].copy_from_slice(&0x0780_0000_u32.to_le_bytes());
+        let lie_err = inspect_core_archive("core_probe", "1.2.3", &tampered).unwrap_err();
+        assert!(
+            matches!(lie_err, CorePackError::InvalidArchive(_)),
+            "expected InvalidArchive on lying central-directory size, got {lie_err:?}"
+        );
     }
 }

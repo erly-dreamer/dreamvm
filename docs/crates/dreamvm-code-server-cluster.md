@@ -435,12 +435,16 @@ tracker, and `dreamvm_core_code::CodeServer` driver without depending on
   `on_nodedown` coordinator and participant rollback, and bounded-prepare
   timeout self-abort (`tick`), validating candidate `.beam` payloads with
   `dreamvm_core_code::beam_loader::load_beam_module`.
-- `encode_core_reload_msg` and `decode_core_reload_msg` serialize control
-  messages directly through `dreamvm_core_heap::etf_wire` (`DetachedEtfSlab`,
-  `encode_etf_v131`, and `decode_etf_v131_to_detached`) with zero `erly_etf::Term`
-  AST allocations and bounded `MAX_CORE_RELOAD_WIRE_BYTES` caps.
-- `load_beam_bytes`, `probe_core_slot_status`, and `CoreClusterNode` drive
-  `dreamvm_core_code::CodeServer` (`stage_on_load`, `commit_on_load`,
-  `soft_purge`, and 2-generation `curr`/`old` slots) with canary epoch pinning.
+- `encode_core_reload_msg`, `decode_core_reload_msg`, and
+  `decode_core_reload_msg_safe` (`intern_core_reload_protocol_atoms`) serialize
+  and validate control messages directly through `dreamvm_core_heap::etf_wire`
+  (`DetachedEtfSlab`, `encode_etf_v131`, and `decode_etf_v131_to_detached`) with
+  zero `erly_etf::Term` AST allocations, OTP `[safe]` atom-table protection, and
+  bounded `MAX_CORE_RELOAD_WIRE_BYTES` caps.
+- `load_beam_bytes`, `load_beam_bytes_with_on_load`, `probe_core_slot_status`,
+  and `CoreClusterNode` drive `dreamvm_core_code::CodeServer` (`stage_on_load`,
+  `commit_on_load`, `abort_on_load` via `DropGuard`, `soft_purge`, and
+  2-generation `curr`/`old` rollback discarding the retired candidate) with
+  canary epoch pinning.
 - `core_cluster_reload_wire_probe` exports a register-returned ETF v131 tuple
   header probe with zero `sret` spills and zero bounds panics.

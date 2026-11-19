@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::sync::Arc;
 
 use dreamvm_core_code::CodeModule;
@@ -94,10 +95,49 @@ pub fn core_boot_header_probe(bytes: &[u8]) -> CoreBootProbePair {
     }
 }
 
+/// Target byte-order tag recorded in a [`CoreBootImage`] applicability header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum CoreBootEndianness {
+    /// Little-endian host word layout.
+    Little = 1,
+    /// Big-endian host word layout.
+    Big = 2,
+}
+
+impl CoreBootEndianness {
+    /// Host target endianness at compile time.
+    #[must_use]
+    pub const fn current() -> Self {
+        if cfg!(target_endian = "little") {
+            Self::Little
+        } else {
+            Self::Big
+        }
+    }
+
+    pub(crate) const fn wire_tag(self) -> u8 {
+        self as u8
+    }
+
+    pub(crate) const fn from_wire_tag(tag: u8) -> Option<Self> {
+        match tag {
+            1 => Some(Self::Little),
+            2 => Some(Self::Big),
+            _ => None,
+        }
+    }
+}
+
+/// Host pointer width in bits (`64` on 64-bit targets, `32` on 32-bit targets).
+pub const CORE_HOST_POINTER_WIDTH_BITS: u8 = usize::BITS as u8;
+
 /// Computes the deterministic SHA-256 toolchain and schema identity digest.
 #[must_use]
 pub fn compute_core_toolchain_sha256(
     otp_release: &str,
+    endianness: CoreBootEndianness,
+    pointer_width_bits: u8,
     envelope: u32,
     bytecode_stream: u32,
     word_encoding: u32,
@@ -105,6 +145,7 @@ pub fn compute_core_toolchain_sha256(
 ) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(b"DREAM_CORE_TOOLCHAIN_V1\0");
+    hasher.update([endianness.wire_tag(), pointer_width_bits]);
     hasher.update(envelope.to_le_bytes());
     hasher.update(bytecode_stream.to_le_bytes());
     hasher.update(word_encoding.to_le_bytes());
@@ -131,9 +172,13 @@ pub fn compute_code_module_sha256(module_name: &str, module: &CodeModule) -> [u8
     hasher.finalize().into()
 }
 
-/// Explicit schema dimensions and SHA-256 toolchain identity for a core boot image.
+/// Explicit schema dimensions, host layout, and SHA-256 toolchain identity for a core boot image.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CoreBootSchemas {
+    /// Target byte order (`Little` or `Big`).
+    pub endianness: CoreBootEndianness,
+    /// Host pointer width in bits (`64` or `32`).
+    pub pointer_width_bits: u8,
     /// Envelope wire schema version.
     pub envelope: u32,
     /// `dreamvm-core-code` bytecode stream schema version.
@@ -142,7 +187,7 @@ pub struct CoreBootSchemas {
     pub word_encoding: u32,
     /// `dreamvm-core-bif` table schema version.
     pub bif_table: u32,
-    /// SHA-256 digest binding the OTP release and schema dimensions.
+    /// SHA-256 digest binding the OTP release, host layout, and schema dimensions.
     pub toolchain_sha256: [u8; 32],
 }
 
@@ -150,13 +195,19 @@ impl CoreBootSchemas {
     /// Constructs the current schema set for an explicit OTP release string.
     #[must_use]
     pub fn current_for_otp(otp_release: &str) -> Self {
+        let endianness = CoreBootEndianness::current();
+        let pointer_width_bits = CORE_HOST_POINTER_WIDTH_BITS;
         Self {
+            endianness,
+            pointer_width_bits,
             envelope: CORE_BOOT_IMAGE_SCHEMA_VERSION,
             bytecode_stream: CORE_BYTECODE_STREAM_SCHEMA_VERSION,
             word_encoding: CORE_WORD_ENCODING_SCHEMA_VERSION,
             bif_table: CORE_BIF_TABLE_SCHEMA_VERSION,
             toolchain_sha256: compute_core_toolchain_sha256(
                 otp_release,
+                endianness,
+                pointer_width_bits,
                 CORE_BOOT_IMAGE_SCHEMA_VERSION,
                 CORE_BYTECODE_STREAM_SCHEMA_VERSION,
                 CORE_WORD_ENCODING_SCHEMA_VERSION,
@@ -397,6 +448,22 @@ pub struct CoreBootImage {
 }
 
 impl CoreBootImage {
+    /// Canonically encodes and round-trip verifies a [`CoreBootImage`] from
+    /// `header`, `sources`, and `modules`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreBootError`] if encoding or self-verification fails.
+    pub fn build(
+        header: CoreBootHeader,
+        sources: Vec<SourceIdentity>,
+        modules: Vec<CoreBootModuleInput>,
+        limits: CoreBootLimits,
+    ) -> Result<Self, CoreBootError> {
+        let bytes = encode_core_boot_image(&header, sources, modules, limits)?;
+        decode_core_boot_image(bytes, limits)
+    }
+
     /// Envelope header.
     #[must_use]
     pub const fn header(&self) -> &CoreBootHeader {
@@ -409,6 +476,15 @@ impl CoreBootImage {
         &self.sources
     }
 
+    /// Looks up a canonical source identity by locator.
+    #[must_use]
+    pub fn source(&self, locator: &SourceLocator) -> Option<&SourceIdentity> {
+        self.sources
+            .binary_search_by(|source| source.locator().cmp(locator))
+            .ok()
+            .and_then(|idx| self.sources.get(idx))
+    }
+
     /// Canonically ordered module metadata entries.
     pub fn modules(&self) -> impl ExactSizeIterator<Item = &CoreBootModuleMetadata> {
         self.modules.iter().map(|entry| &entry.metadata)
@@ -418,6 +494,58 @@ impl CoreBootImage {
     #[must_use]
     pub fn canonical_bytes(&self) -> &[u8] {
         &self.bytes
+    }
+
+    /// Verifies image applicability, exact source archive digest, and raw `.beam`
+    /// digest before selecting one pre-lowered module entry.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreBootError`] only when the selected payload fails bounds or
+    /// per-payload SHA-256 integrity checks.
+    pub fn select_source_module(
+        &self,
+        requirements: &CoreBootRequirements,
+        expected: &CoreSourceModuleExpectation,
+    ) -> Result<CoreModuleApplicability<'_>, CoreBootError> {
+        if let CoreBootApplicability::Rejected(rejection) =
+            verify_core_boot_applicability(self, requirements)
+        {
+            return Ok(CoreModuleApplicability::Rejected(
+                CoreModuleRejection::Image(rejection),
+            ));
+        }
+        let source_locator = expected.source.locator();
+        let Some(image_source) = self.source(source_locator) else {
+            return Ok(CoreModuleApplicability::Rejected(
+                CoreModuleRejection::SourceMissing(source_locator.clone()),
+            ));
+        };
+        if image_source.archive_sha256() != expected.source.archive_sha256() {
+            return Ok(CoreModuleApplicability::Rejected(
+                CoreModuleRejection::SourceDigestMismatch {
+                    locator: source_locator.clone(),
+                    image: image_source.archive_sha256(),
+                    runtime: expected.source.archive_sha256(),
+                },
+            ));
+        }
+        let locator = expected.locator();
+        let Some(selected) = self.lookup(&locator)? else {
+            return Ok(CoreModuleApplicability::Rejected(
+                CoreModuleRejection::ModuleMissing(locator),
+            ));
+        };
+        if selected.metadata().raw_beam_sha256 != expected.raw_beam_sha256 {
+            return Ok(CoreModuleApplicability::Rejected(
+                CoreModuleRejection::RawBeamMismatch {
+                    locator,
+                    image: selected.metadata().raw_beam_sha256,
+                    runtime: expected.raw_beam_sha256,
+                },
+            ));
+        }
+        Ok(CoreModuleApplicability::Selected(selected))
     }
 
     /// Looks up one module by `locator` and verifies its per-module SHA-256 digest.
@@ -569,6 +697,24 @@ pub enum CoreBootApplicability {
 /// Specific reason a structurally valid [`CoreBootImage`] is not applicable.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum CoreApplicabilityRejection {
+    /// Target byte-order mismatch (`Little` vs `Big`).
+    #[error("core boot-image endianness {image:?} does not match live endianness {runtime:?}")]
+    EndiannessMismatch {
+        /// Endianness recorded in the image.
+        image: CoreBootEndianness,
+        /// Endianness of the live host.
+        runtime: CoreBootEndianness,
+    },
+    /// Host pointer-width mismatch (`32` vs `64` bits).
+    #[error(
+        "core boot-image pointer width {image_bits}-bit does not match live {runtime_bits}-bit host"
+    )]
+    PointerWidthMismatch {
+        /// Pointer width in bits recorded in the image.
+        image_bits: u8,
+        /// Pointer width in bits of the live host.
+        runtime_bits: u8,
+    },
     /// Numeric schema dimension mismatch.
     #[error("core boot-image {dimension:?} schema {image} does not match live schema {runtime}")]
     SchemaMismatch {
@@ -589,6 +735,78 @@ pub enum CoreApplicabilityRejection {
         image: String,
         /// Release in live VM.
         runtime: String,
+    },
+}
+
+/// Live source-module expectation checked by [`CoreBootImage::select_source_module`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoreSourceModuleExpectation {
+    /// Expected source archive identity and SHA-256 digest.
+    pub source: SourceIdentity,
+    /// Relative archive entry path.
+    pub entry: EntryPath,
+    /// Expected SHA-256 of the raw `.beam` bytes in the runtime source archive.
+    pub raw_beam_sha256: [u8; 32],
+}
+
+impl CoreSourceModuleExpectation {
+    /// Constructs a live source-module expectation.
+    #[must_use]
+    pub const fn new(source: SourceIdentity, entry: EntryPath, raw_beam_sha256: [u8; 32]) -> Self {
+        Self {
+            source,
+            entry,
+            raw_beam_sha256,
+        }
+    }
+
+    /// Returns the canonical [`ModuleLocator`] for this module.
+    #[must_use]
+    pub fn locator(&self) -> ModuleLocator {
+        ModuleLocator::new(self.source.locator().clone(), self.entry.clone())
+    }
+}
+
+/// Verdict returned by [`CoreBootImage::select_source_module`].
+#[derive(Debug, Clone)]
+pub enum CoreModuleApplicability<'a> {
+    /// Applicable and checksum-verified module entry.
+    Selected(CoreSelectedModule<'a>),
+    /// Stale, absent, or mismatched module entry; caller falls back to raw `.beam`.
+    Rejected(CoreModuleRejection),
+}
+
+/// Specific reason [`CoreBootImage::select_source_module`] declined an entry.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum CoreModuleRejection {
+    /// Whole-image applicability check rejected the envelope.
+    #[error(transparent)]
+    Image(#[from] CoreApplicabilityRejection),
+    /// Requested source archive is absent from the boot image.
+    #[error("core boot image has no source entry for {0:?}")]
+    SourceMissing(SourceLocator),
+    /// Source archive SHA-256 differs from the live runtime archive.
+    #[error("core boot-image source digest for {locator:?} does not match runtime archive")]
+    SourceDigestMismatch {
+        /// Source locator.
+        locator: SourceLocator,
+        /// Digest recorded in the boot image.
+        image: ArchiveSha256,
+        /// Digest of the live runtime archive.
+        runtime: ArchiveSha256,
+    },
+    /// Module locator is absent from the boot-image directory.
+    #[error("core boot image has no module entry for {0:?}")]
+    ModuleMissing(ModuleLocator),
+    /// Raw `.beam` SHA-256 differs from the live runtime `.beam` entry.
+    #[error("core boot-image raw .beam digest for {locator:?} does not match runtime archive")]
+    RawBeamMismatch {
+        /// Module locator.
+        locator: ModuleLocator,
+        /// Digest recorded in the boot image.
+        image: [u8; 32],
+        /// Digest of the live `.beam` bytes.
+        runtime: [u8; 32],
     },
 }
 
@@ -667,6 +885,9 @@ pub enum CoreBootError {
     /// Duplicate module locator.
     #[error("duplicate module locator {0:?}")]
     DuplicateModule(ModuleLocator),
+    /// Duplicate Erlang module name within the boot image.
+    #[error("duplicate module name {0:?}")]
+    DuplicateModuleName(String),
     /// Module source contradicts source table.
     #[error("module source identity contradicts source table for {0:?}")]
     ContradictorySource(SourceLocator),
@@ -704,7 +925,7 @@ pub fn encode_core_boot_image(
     if sources.len() > limits.max_sources {
         return Err(limit("source count", sources.len(), limits.max_sources));
     }
-    sources.sort();
+    shell_sort_by(&mut sources, Ord::cmp);
     let mut seen_sources = HashSet::with_capacity(sources.len());
     for source in &sources {
         if !seen_sources.insert(source.locator()) {
@@ -721,6 +942,8 @@ pub fn encode_core_boot_image(
         return Err(limit("module count", modules.len(), limits.max_modules));
     }
     let mut modules_with_ordinals = Vec::with_capacity(modules.len());
+    let mut seen_locators = HashSet::with_capacity(modules.len());
+    let mut seen_module_names = HashSet::with_capacity(modules.len());
     for module in modules {
         if module.module_name.is_empty() {
             return Err(CoreBootError::EmptyModuleName);
@@ -731,6 +954,9 @@ pub fn encode_core_boot_image(
                 module.module_name.len(),
                 limits.max_string_bytes,
             ));
+        }
+        if !entry_stem_matches_module_name(module.entry.as_str(), &module.module_name) {
+            return Err(CoreBootError::ContradictoryModule(module.module_name));
         }
         if module.payload.len() > limits.max_module_payload_bytes {
             return Err(limit(
@@ -751,16 +977,17 @@ pub fn encode_core_boot_image(
             ));
         }
         let locator = ModuleLocator::new(module.source.locator().clone(), module.entry.clone());
+        if !seen_locators.insert(locator.clone()) {
+            return Err(CoreBootError::DuplicateModule(locator));
+        }
+        if !seen_module_names.insert(module.module_name.clone()) {
+            return Err(CoreBootError::DuplicateModuleName(module.module_name));
+        }
         modules_with_ordinals.push((*ordinal as u64, locator, module));
     }
-    modules_with_ordinals.sort_by(|left, right| left.1.cmp(&right.1));
-    for pair in modules_with_ordinals.windows(2) {
-        if let (Some(left), Some(right)) = (pair.first(), pair.get(1))
-            && left.1 == right.1
-        {
-            return Err(CoreBootError::DuplicateModule(left.1.clone()));
-        }
-    }
+    shell_sort_by(&mut modules_with_ordinals, |left, right| {
+        left.1.cmp(&right.1)
+    });
 
     let mut enc = Encoder::default();
     enc.fixed(CORE_BOOT_IMAGE_MAGIC);
@@ -775,6 +1002,8 @@ pub fn encode_core_boot_image(
     let metadata_len_offset = enc.len();
     enc.u64(0);
     let metadata_start = enc.len();
+    enc.u8(header.schemas.endianness.wire_tag());
+    enc.u8(header.schemas.pointer_width_bits);
     enc.u32(header.schemas.envelope);
     enc.u32(header.schemas.bytecode_stream);
     enc.u32(header.schemas.word_encoding);
@@ -964,6 +1193,18 @@ pub fn verify_core_boot_applicability(
 ) -> CoreBootApplicability {
     let img = image.header().schemas;
     let req = requirements.schemas;
+    if img.endianness != req.endianness {
+        return CoreBootApplicability::Rejected(CoreApplicabilityRejection::EndiannessMismatch {
+            image: img.endianness,
+            runtime: req.endianness,
+        });
+    }
+    if img.pointer_width_bits != req.pointer_width_bits {
+        return CoreBootApplicability::Rejected(CoreApplicabilityRejection::PointerWidthMismatch {
+            image_bits: img.pointer_width_bits,
+            runtime_bits: req.pointer_width_bits,
+        });
+    }
     for (dimension, iv, rv) in [
         (CoreSchemaDimension::Envelope, img.envelope, req.envelope),
         (
@@ -1000,7 +1241,46 @@ pub fn verify_core_boot_applicability(
     CoreBootApplicability::Applicable
 }
 
+fn shell_sort_by<T>(items: &mut [T], mut cmp: impl FnMut(&T, &T) -> core::cmp::Ordering) {
+    let len = items.len();
+    let mut gap = len / 2;
+    while gap > 0 {
+        let mut i = gap;
+        while i < len {
+            let mut j = i;
+            while j >= gap {
+                if let Some((head, tail)) = items.split_at_mut_checked(j)
+                    && let (Some(left), Some(right)) = (head.get_mut(j - gap), tail.first_mut())
+                    && cmp(left, right).is_gt()
+                {
+                    core::mem::swap(left, right);
+                    j -= gap;
+                } else {
+                    break;
+                }
+            }
+            i += 1;
+        }
+        gap /= 2;
+    }
+}
+
+fn entry_stem_matches_module_name(entry_path: &str, module_name: &str) -> bool {
+    let path = Path::new(entry_path);
+    path.extension().is_some_and(|ext| ext == "beam")
+        && path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .is_some_and(|stem| stem == module_name)
+}
+
 fn validate_header(header: &CoreBootHeader, limits: CoreBootLimits) -> Result<(), CoreBootError> {
+    if !matches!(header.schemas.pointer_width_bits, 32 | 64) {
+        return Err(CoreBootError::UnknownTag {
+            kind: "pointer width bits",
+            tag: u32::from(header.schemas.pointer_width_bits),
+        });
+    }
     if header.otp_release.is_empty() {
         return Err(CoreBootError::EmptyOtpRelease);
     }
@@ -1016,7 +1296,16 @@ fn validate_header(header: &CoreBootHeader, limits: CoreBootLimits) -> Result<()
 
 fn decode_header(bytes: &[u8], limits: CoreBootLimits) -> Result<CoreBootHeader, CoreBootError> {
     let mut cursor = Cursor::new(bytes);
+    let endianness_tag = cursor.u8()?;
+    let endianness =
+        CoreBootEndianness::from_wire_tag(endianness_tag).ok_or(CoreBootError::UnknownTag {
+            kind: "endianness",
+            tag: u32::from(endianness_tag),
+        })?;
+    let pointer_width_bits = cursor.u8()?;
     let schemas = CoreBootSchemas {
+        endianness,
+        pointer_width_bits,
         envelope: cursor.u32()?,
         bytecode_stream: cursor.u32()?,
         word_encoding: cursor.u32()?,
@@ -1073,6 +1362,7 @@ fn decode_modules(
     // Minimum per-module record: 8 + 8 + 32 + 8 + 16 + 1 + 4 + 4 + 32 + 8 + 8 + 32 = 161 bytes.
     let count = cursor.count_with_min("module count", limits.max_modules, 161)?;
     let mut modules: Vec<CoreModuleEntry> = Vec::with_capacity(count);
+    let mut seen_module_names = HashSet::<String>::with_capacity(count);
     let mut expected_payload_offset = 0_u64;
     for _ in 0..count {
         let source_ordinal = cursor.u64()?;
@@ -1083,7 +1373,7 @@ fn decode_modules(
             .ok_or(CoreBootError::SourceOrdinal(source_ordinal))?
             .clone();
         let entry = EntryPath::new(cursor.text("module entry", limits.max_string_bytes)?)?;
-        let locator = ModuleLocator::new(source.locator().clone(), entry);
+        let locator = ModuleLocator::new(source.locator().clone(), entry.clone());
         if let Some(previous) = modules.last() {
             if previous.metadata.locator == locator {
                 return Err(CoreBootError::DuplicateModule(locator));
@@ -1096,6 +1386,12 @@ fn decode_modules(
         let module_name = cursor.string("module name", limits.max_string_bytes)?;
         if module_name.is_empty() {
             return Err(CoreBootError::EmptyModuleName);
+        }
+        if !entry_stem_matches_module_name(entry.as_str(), &module_name) {
+            return Err(CoreBootError::ContradictoryModule(module_name));
+        }
+        if !seen_module_names.insert(module_name.clone()) {
+            return Err(CoreBootError::DuplicateModuleName(module_name));
         }
         let md5 = cursor.fixed_array::<16>()?;
         let has_on_load_byte = cursor.u8()?;
@@ -1247,6 +1543,7 @@ impl<'a> Cursor<'a> {
         self.rest.len()
     }
 
+    #[inline]
     fn fixed(&mut self, len: usize) -> Result<&'a [u8], CoreBootError> {
         let Some((head, tail)) = self.rest.split_at_checked(len) else {
             return Err(CoreBootError::Truncated);
@@ -1255,6 +1552,7 @@ impl<'a> Cursor<'a> {
         Ok(head)
     }
 
+    #[inline]
     fn fixed_array<const N: usize>(&mut self) -> Result<[u8; N], CoreBootError> {
         let Some((head, tail)) = self.rest.split_first_chunk::<N>() else {
             return Err(CoreBootError::Truncated);
@@ -1263,6 +1561,7 @@ impl<'a> Cursor<'a> {
         Ok(*head)
     }
 
+    #[inline]
     fn u8(&mut self) -> Result<u8, CoreBootError> {
         let Some((&b, tail)) = self.rest.split_first() else {
             return Err(CoreBootError::Truncated);
@@ -1271,14 +1570,17 @@ impl<'a> Cursor<'a> {
         Ok(b)
     }
 
+    #[inline]
     fn u32(&mut self) -> Result<u32, CoreBootError> {
         Ok(u32::from_le_bytes(self.fixed_array::<4>()?))
     }
 
+    #[inline]
     fn u64(&mut self) -> Result<u64, CoreBootError> {
         Ok(u64::from_le_bytes(self.fixed_array::<8>()?))
     }
 
+    #[inline]
     fn host_size(&self, wire: u64, what: &'static str) -> Result<usize, CoreBootError> {
         usize::try_from(wire).map_err(|_| CoreBootError::HostSize(what))
     }
@@ -1305,6 +1607,7 @@ impl<'a> Cursor<'a> {
         Ok(count)
     }
 
+    #[inline]
     fn section(&mut self, what: &'static str, max: usize) -> Result<&'a [u8], CoreBootError> {
         let wire = self.u64()?;
         if wire > max as u64 {
@@ -1538,6 +1841,137 @@ mod tests {
         assert!(matches!(
             selected.materialize_code_module(&atoms),
             Err(CoreBootError::ContradictoryModule(_))
+        ));
+    }
+
+    #[test]
+    fn core_boot_image_verifies_endianness_pointer_width_select_source_module_and_duplicate_names()
+    {
+        ensure_canonical_otp();
+        let otp = sample_source(SourceRole::OtpRuntime, "/otp", 0x11);
+        let raw_factorial = dreamvm_test_fixtures::fixture_bytes("factorial");
+        let raw_sha: [u8; 32] = Sha256::digest(raw_factorial).into();
+        let entry = EntryPath::new("lib/stdlib/ebin/factorial.beam").unwrap();
+        let image = CoreBootImage::build(
+            CoreBootHeader::current("29.0.5"),
+            vec![otp.clone()],
+            vec![
+                CoreBootModuleInput::from_beam_bytes(
+                    otp.clone(),
+                    entry.clone(),
+                    raw_factorial.to_vec(),
+                )
+                .unwrap(),
+            ],
+            CoreBootLimits::default(),
+        )
+        .unwrap();
+
+        let req = CoreBootRequirements::current("29.0.5");
+
+        // EndiannessMismatch rejection.
+        let mut wrong_endian = req.clone();
+        wrong_endian.schemas.endianness = match wrong_endian.schemas.endianness {
+            CoreBootEndianness::Little => CoreBootEndianness::Big,
+            CoreBootEndianness::Big => CoreBootEndianness::Little,
+        };
+        assert!(matches!(
+            verify_core_boot_applicability(&image, &wrong_endian),
+            CoreBootApplicability::Rejected(CoreApplicabilityRejection::EndiannessMismatch { .. })
+        ));
+
+        // PointerWidthMismatch rejection.
+        let mut wrong_width = req.clone();
+        wrong_width.schemas.pointer_width_bits = if wrong_width.schemas.pointer_width_bits == 64 {
+            32
+        } else {
+            64
+        };
+        assert!(matches!(
+            verify_core_boot_applicability(&image, &wrong_width),
+            CoreBootApplicability::Rejected(
+                CoreApplicabilityRejection::PointerWidthMismatch { .. }
+            )
+        ));
+
+        // Per-module `select_source_module` happy path and all 4 fallback rejection paths.
+        let ok_exp = CoreSourceModuleExpectation::new(otp.clone(), entry.clone(), raw_sha);
+        assert!(matches!(
+            image.select_source_module(&req, &ok_exp).unwrap(),
+            CoreModuleApplicability::Selected(sel) if sel.metadata().module_name() == "factorial"
+        ));
+
+        let missing_src = sample_source(SourceRole::ElixirRuntime, "/eli", 0x22);
+        let missing_src_exp = CoreSourceModuleExpectation::new(missing_src, entry.clone(), raw_sha);
+        assert!(matches!(
+            image.select_source_module(&req, &missing_src_exp).unwrap(),
+            CoreModuleApplicability::Rejected(CoreModuleRejection::SourceMissing(_))
+        ));
+
+        let wrong_src_sha = sample_source(SourceRole::OtpRuntime, "/otp", 0x99);
+        let wrong_src_exp = CoreSourceModuleExpectation::new(wrong_src_sha, entry.clone(), raw_sha);
+        assert!(matches!(
+            image.select_source_module(&req, &wrong_src_exp).unwrap(),
+            CoreModuleApplicability::Rejected(CoreModuleRejection::SourceDigestMismatch { .. })
+        ));
+
+        let missing_mod_exp = CoreSourceModuleExpectation::new(
+            otp.clone(),
+            EntryPath::new("lib/stdlib/ebin/lists.beam").unwrap(),
+            raw_sha,
+        );
+        assert!(matches!(
+            image.select_source_module(&req, &missing_mod_exp).unwrap(),
+            CoreModuleApplicability::Rejected(CoreModuleRejection::ModuleMissing(_))
+        ));
+
+        let mut wrong_beam_sha = raw_sha;
+        wrong_beam_sha[0] ^= 0xFF;
+        let wrong_beam_exp = CoreSourceModuleExpectation::new(otp.clone(), entry, wrong_beam_sha);
+        assert!(matches!(
+            image.select_source_module(&req, &wrong_beam_exp).unwrap(),
+            CoreModuleApplicability::Rejected(CoreModuleRejection::RawBeamMismatch { .. })
+        ));
+
+        // Duplicate `module_name` under distinct entry paths (`lib/a/ebin/factorial.beam`
+        // and `lib/b/ebin/factorial.beam`) is rejected.
+        let dup_a = CoreBootModuleInput::from_beam_bytes(
+            otp.clone(),
+            EntryPath::new("lib/a/ebin/factorial.beam").unwrap(),
+            raw_factorial.to_vec(),
+        )
+        .unwrap();
+        let dup_b = CoreBootModuleInput::from_beam_bytes(
+            otp.clone(),
+            EntryPath::new("lib/b/ebin/factorial.beam").unwrap(),
+            raw_factorial.to_vec(),
+        )
+        .unwrap();
+        assert!(matches!(
+            encode_core_boot_image(
+                &CoreBootHeader::current("29.0.5"),
+                vec![otp.clone()],
+                vec![dup_a, dup_b],
+                CoreBootLimits::default(),
+            ),
+            Err(CoreBootError::DuplicateModuleName(ref name)) if name == "factorial"
+        ));
+
+        // Filename stem mismatch (`wrong_stem.beam` carrying `factorial`) is rejected.
+        let bad_stem = CoreBootModuleInput::from_beam_bytes(
+            otp.clone(),
+            EntryPath::new("lib/a/ebin/wrong_stem.beam").unwrap(),
+            raw_factorial.to_vec(),
+        )
+        .unwrap();
+        assert!(matches!(
+            encode_core_boot_image(
+                &CoreBootHeader::current("29.0.5"),
+                vec![otp],
+                vec![bad_stem],
+                CoreBootLimits::default(),
+            ),
+            Err(CoreBootError::ContradictoryModule(ref name)) if name == "factorial"
         ));
     }
 }
