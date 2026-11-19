@@ -4,10 +4,11 @@
 
 #![forbid(unsafe_code)]
 
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::io::Write as _;
 use std::os::raw::c_int;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -1507,19 +1508,246 @@ fn impl_atomics_info_1<'call>(
     })
 }
 
-struct CoreCountersRes {
-    cells: Box<[AtomicI64]>,
+const COUNTER_WC_STRIPES: usize = 16;
+
+#[repr(C, align(64))]
+struct CounterCacheBlock([AtomicI64; 8]);
+
+impl Default for CounterCacheBlock {
+    fn default() -> Self {
+        Self(core::array::from_fn(|_| AtomicI64::new(0)))
+    }
 }
 
-fn extract_counters_ref<'call>(term: CompatTermRef<'call>) -> Option<CompatTermRef<'call>> {
+struct CoreCountersRes {
+    len: usize,
+    blocks_per_stripe: usize,
+    write_concurrency: bool,
+    expected_tag_atom: AtomicU32,
+    retired: AtomicBool,
+    blocks: Box<[CounterCacheBlock]>,
+}
+
+impl CoreCountersRes {
+    fn try_new(len: usize, write_concurrency: bool) -> Option<Arc<Self>> {
+        let blocks_per_stripe = len.div_ceil(8);
+        let num_stripes = if write_concurrency {
+            COUNTER_WC_STRIPES
+        } else {
+            1
+        };
+        let total_blocks = blocks_per_stripe.checked_mul(num_stripes)?;
+        let blocks: Vec<CounterCacheBlock> = (0..total_blocks)
+            .map(|_| CounterCacheBlock::default())
+            .collect();
+        Some(Arc::new(Self {
+            len,
+            blocks_per_stripe,
+            write_concurrency,
+            expected_tag_atom: AtomicU32::new(u32::MAX),
+            retired: AtomicBool::new(false),
+            blocks: blocks.into_boxed_slice(),
+        }))
+    }
+
+    #[inline(always)]
+    fn get(&self, idx: usize) -> Option<i64> {
+        if idx >= self.len {
+            return None;
+        }
+        let blk = idx >> 3;
+        let lane = idx & 7;
+        if self.write_concurrency {
+            let mut sum = 0i64;
+            for s in 0..COUNTER_WC_STRIPES {
+                sum = sum.wrapping_add(
+                    self.blocks[s * self.blocks_per_stripe + blk].0[lane].load(Ordering::Relaxed),
+                );
+            }
+            Some(sum)
+        } else {
+            Some(self.blocks[blk].0[lane].load(Ordering::SeqCst))
+        }
+    }
+
+    #[inline(always)]
+    fn add(&self, stripe: usize, idx: usize, delta: i64) -> Option<()> {
+        if idx >= self.len {
+            return None;
+        }
+        let blk = idx >> 3;
+        let lane = idx & 7;
+        if self.write_concurrency {
+            let s = stripe & (COUNTER_WC_STRIPES - 1);
+            self.blocks[s * self.blocks_per_stripe + blk].0[lane]
+                .fetch_add(delta, Ordering::Relaxed);
+        } else {
+            self.blocks[blk].0[lane].fetch_add(delta, Ordering::SeqCst);
+        }
+        Some(())
+    }
+
+    #[inline(always)]
+    fn put(&self, stripe: usize, idx: usize, val: i64) -> Option<()> {
+        if idx >= self.len {
+            return None;
+        }
+        let blk = idx >> 3;
+        let lane = idx & 7;
+        if self.write_concurrency {
+            let my_s = stripe & (COUNTER_WC_STRIPES - 1);
+            let mut others = 0i64;
+            for s in 0..COUNTER_WC_STRIPES {
+                if s != my_s {
+                    others = others.wrapping_add(
+                        self.blocks[s * self.blocks_per_stripe + blk].0[lane]
+                            .load(Ordering::Relaxed),
+                    );
+                }
+            }
+            self.blocks[my_s * self.blocks_per_stripe + blk].0[lane]
+                .store(val.wrapping_sub(others), Ordering::Relaxed);
+        } else {
+            self.blocks[blk].0[lane].store(val, Ordering::SeqCst);
+        }
+        Some(())
+    }
+}
+
+struct CountersSlot(Arc<CoreCountersRes>);
+
+static NEXT_COUNTER_TLS_STRIPE: AtomicUsize = AtomicUsize::new(0);
+
+#[derive(Clone)]
+struct CountersTlsEntry {
+    table_id: usize,
+    slot_idx: u32,
+    generation: u32,
+    tag_atom: u32,
+    res: Arc<CoreCountersRes>,
+}
+
+struct CountersTlsCache {
+    stripe: usize,
+    entries: [Option<CountersTlsEntry>; 4],
+}
+
+impl CountersTlsCache {
+    fn new() -> Self {
+        Self {
+            stripe: NEXT_COUNTER_TLS_STRIPE.fetch_add(1, Ordering::Relaxed)
+                & (COUNTER_WC_STRIPES - 1),
+            entries: [const { None }; 4],
+        }
+    }
+}
+
+thread_local! {
+    static COUNTERS_TLS: RefCell<CountersTlsCache> = RefCell::new(CountersTlsCache::new());
+}
+
+#[inline(always)]
+fn counters_arg_i64(env: &CoreBifEnv<'_, '_, '_>, v: BifVal<'_>) -> Option<i64> {
+    let raw = v.raw();
+    if let Some(s) = raw.as_small() {
+        Some(s)
+    } else {
+        dreamvm_bif_traits::core_heap::bigint::to_i64_in_heap(&env.ctx.heap, raw)
+    }
+}
+
+#[inline]
+fn with_counters_fast<R>(
+    env: &CoreBifEnv<'_, '_, '_>,
+    ref_v: BifVal<'_>,
+    f: impl FnOnce(&CoreCountersRes, usize) -> Option<R>,
+) -> Option<R> {
+    use dreamvm_bif_traits::core_heap::cold_resources::{ColdKind, read_cold_handle};
+
+    let (tag_atom, id) = {
+        let read = env.turn_read();
+        let bw = read.brand(ref_v.raw());
+        if read.tuple_arity(bw) != Some(2) {
+            return None;
+        }
+        let tag_atom = read.tuple_element_1based(bw, 1)?.raw().as_atom()?;
+        let res_bw = read.tuple_element_1based(bw, 2)?;
+        let id = read_cold_handle(&read, res_bw)?;
+        if id.kind != ColdKind::Resource {
+            return None;
+        }
+        (tag_atom, id)
+    };
+
+    let table_id = env.resources.table_id();
+    let cache_slot = (id.slot_idx as usize ^ (id.slot_idx as usize >> 5)) & 3;
+
+    COUNTERS_TLS.with(|cell| {
+        let mut tls = cell.borrow_mut();
+        let stripe = tls.stripe;
+        if let Some(entry) = tls.entries[cache_slot].as_ref()
+            && entry.table_id == table_id
+            && entry.slot_idx == id.slot_idx
+            && entry.generation == id.generation
+        {
+            if !entry.res.retired.load(Ordering::Relaxed) {
+                if entry.tag_atom == tag_atom {
+                    return f(&entry.res, stripe);
+                }
+                return None;
+            }
+            tls.entries[cache_slot] = None;
+        }
+
+        let arc =
+            env.resources
+                .with_resource::<CountersSlot, _>(id.slot_idx, id.generation, |s| {
+                    Arc::clone(&s.0)
+                })?;
+        if arc.retired.load(Ordering::Acquire) {
+            return None;
+        }
+        let cached_tag = arc.expected_tag_atom.load(Ordering::Relaxed);
+        let tag_ok = if cached_tag == tag_atom {
+            true
+        } else {
+            let expected_str = if arc.write_concurrency {
+                "write_concurrency"
+            } else {
+                "atomics"
+            };
+            let matches = env.atoms.with_str(tag_atom, |s| s == expected_str) == Some(true);
+            if matches {
+                arc.expected_tag_atom.store(tag_atom, Ordering::Relaxed);
+            }
+            matches
+        };
+        if !tag_ok {
+            return None;
+        }
+        let out = f(&arc, stripe);
+        tls.entries[cache_slot] = Some(CountersTlsEntry {
+            table_id,
+            slot_idx: id.slot_idx,
+            generation: id.generation,
+            tag_atom,
+            res: arc,
+        });
+        out
+    })
+}
+
+fn extract_counters_ref<'call>(term: CompatTermRef<'call>) -> Option<(bool, CompatTermRef<'call>)> {
     if term.tuple_len() != Some(2) {
         return None;
     }
     let tag = term.tuple_element(0)?.as_atom_str()?;
-    if !matches!(tag.as_str(), "atomics" | "write_concurrency") {
-        return None;
-    }
-    term.tuple_element(1)
+    let wc = match tag.as_str() {
+        "atomics" => false,
+        "write_concurrency" => true,
+        _ => return None,
+    };
+    Some((wc, term.tuple_element(1)?))
 }
 
 fn impl_counters_new_2<'call>(
@@ -1529,15 +1757,15 @@ fn impl_counters_new_2<'call>(
     let Some(opts_t) = args.get(1) else {
         return call.raise(CompatExceptionSpec::Badarg);
     };
-    let mut tag = "atomics";
+    let mut write_concurrency = false;
     let opts_ok = opts_t
         .try_fold_list((), |(), elem| match elem.as_atom_str().as_deref() {
             Some("atomics") => {
-                tag = "atomics";
+                write_concurrency = false;
                 Ok(())
             }
             Some("write_concurrency") => {
-                tag = "write_concurrency";
+                write_concurrency = true;
                 Ok(())
             }
             _ => Err(()),
@@ -1557,130 +1785,130 @@ fn impl_counters_new_2<'call>(
     let Ok(len) = usize::try_from(size) else {
         return call.raise(CompatExceptionSpec::SystemLimit);
     };
-    let cells: Vec<AtomicI64> = (0..len).map(|_| AtomicI64::new(0)).collect();
+    let Some(arc) = CoreCountersRes::try_new(len, write_concurrency) else {
+        return call.raise(CompatExceptionSpec::SystemLimit);
+    };
+    let tag = if write_concurrency {
+        "write_concurrency"
+    } else {
+        "atomics"
+    };
     call.return_built(|b| {
         let tag_w = b.atom_str(tag)?;
-        let res_w = b.resource(CoreCountersRes {
-            cells: cells.into_boxed_slice(),
+        let res_w = b.resource_with_dtor(CountersSlot(arc), |any| {
+            if let Some(slot) = any.downcast_ref::<CountersSlot>() {
+                slot.0.retired.store(true, Ordering::Release);
+            }
         })?;
         b.tuple(&[tag_w, res_w])
     })
 }
 
-fn impl_counters_get_2<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    let Some(ix) = args.get(1).and_then(|t| t.as_i64()) else {
-        return call.raise(CompatExceptionSpec::Badarg);
+fn cbif_counters_get_2<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    use dreamvm_bif_traits::core_bif::BifErr;
+    use dreamvm_bif_traits::core_heap::bigint::from_i64;
+
+    let [ref_v, ix_v] = args else {
+        return BifRet::err(BifErr::BadArity);
+    };
+    let Some(ix) = counters_arg_i64(env, *ix_v) else {
+        return BifRet::err(BifErr::BadArg);
     };
     if ix < 1 {
-        return call.raise(CompatExceptionSpec::Badarg);
+        return BifRet::err(BifErr::BadArg);
     }
-    let idx = (ix as usize) - 1;
-    let Some(Some(val)) = args.get(0).and_then(extract_counters_ref).and_then(|r| {
-        r.with_resource::<CoreCountersRes, _>(|c| {
-            c.cells.get(idx).map(|a| a.load(Ordering::Relaxed))
-        })
-    }) else {
-        return call.raise(CompatExceptionSpec::Badarg);
+    let Ok(idx) = usize::try_from(ix - 1) else {
+        return BifRet::err(BifErr::BadArg);
     };
-    call.return_i64(val)
+    let Some(val) = with_counters_fast(env, *ref_v, |c, _| c.get(idx)) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    let raw = from_i64(&mut env.ctx.heap, val);
+    BifRet::ok(env.ctx.brand_raw(raw))
 }
 
-fn impl_counters_add_3<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    let (Some(ix), Some(incr)) = (
-        args.get(1).and_then(|t| t.as_i64()),
-        args.get(2).and_then(|t| t.as_i64()),
-    ) else {
-        return call.raise(CompatExceptionSpec::Badarg);
-    };
-    if ix < 1 {
-        return call.raise(CompatExceptionSpec::Badarg);
-    }
-    let idx = (ix as usize) - 1;
-    let ok = args
-        .get(0)
-        .and_then(extract_counters_ref)
-        .and_then(|r| {
-            r.with_resource::<CoreCountersRes, _>(|c| {
-                c.cells.get(idx)?.fetch_add(incr, Ordering::Relaxed);
-                Some(())
-            })
-        })
-        .flatten()
-        .is_some();
-    if ok {
-        call.return_atom_str("ok")
-    } else {
-        call.raise(CompatExceptionSpec::Badarg)
-    }
-}
+fn cbif_counters_add_3<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    use dreamvm_bif_traits::core_bif::BifErr;
+    use dreamvm_bif_traits::core_word::ATOM_OK;
 
-fn impl_counters_sub_3<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    let (Some(ix), Some(decr)) = (
-        args.get(1).and_then(|t| t.as_i64()),
-        args.get(2).and_then(|t| t.as_i64()),
-    ) else {
-        return call.raise(CompatExceptionSpec::Badarg);
+    let [ref_v, ix_v, incr_v] = args else {
+        return BifRet::err(BifErr::BadArity);
+    };
+    let (Some(ix), Some(incr)) = (counters_arg_i64(env, *ix_v), counters_arg_i64(env, *incr_v))
+    else {
+        return BifRet::err(BifErr::BadArg);
     };
     if ix < 1 {
-        return call.raise(CompatExceptionSpec::Badarg);
+        return BifRet::err(BifErr::BadArg);
     }
-    let idx = (ix as usize) - 1;
-    let ok = args
-        .get(0)
-        .and_then(extract_counters_ref)
-        .and_then(|r| {
-            r.with_resource::<CoreCountersRes, _>(|c| {
-                c.cells.get(idx)?.fetch_sub(decr, Ordering::Relaxed);
-                Some(())
-            })
-        })
-        .flatten()
-        .is_some();
-    if ok {
-        call.return_atom_str("ok")
+    let Ok(idx) = usize::try_from(ix - 1) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    if with_counters_fast(env, *ref_v, |c, stripe| c.add(stripe, idx, incr)).is_some() {
+        BifRet::ok(env.ctx.brand_raw(RawWord::atom(ATOM_OK)))
     } else {
-        call.raise(CompatExceptionSpec::Badarg)
+        BifRet::err(BifErr::BadArg)
     }
 }
 
-fn impl_counters_put_3<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    let (Some(ix), Some(val)) = (
-        args.get(1).and_then(|t| t.as_i64()),
-        args.get(2).and_then(|t| t.as_i64()),
-    ) else {
-        return call.raise(CompatExceptionSpec::Badarg);
+fn cbif_counters_sub_3<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    use dreamvm_bif_traits::core_bif::BifErr;
+    use dreamvm_bif_traits::core_word::ATOM_OK;
+
+    let [ref_v, ix_v, decr_v] = args else {
+        return BifRet::err(BifErr::BadArity);
+    };
+    let (Some(ix), Some(decr)) = (counters_arg_i64(env, *ix_v), counters_arg_i64(env, *decr_v))
+    else {
+        return BifRet::err(BifErr::BadArg);
     };
     if ix < 1 {
-        return call.raise(CompatExceptionSpec::Badarg);
+        return BifRet::err(BifErr::BadArg);
     }
-    let idx = (ix as usize) - 1;
-    let ok = args
-        .get(0)
-        .and_then(extract_counters_ref)
-        .and_then(|r| {
-            r.with_resource::<CoreCountersRes, _>(|c| {
-                c.cells.get(idx)?.store(val, Ordering::Relaxed);
-                Some(())
-            })
-        })
-        .flatten()
-        .is_some();
-    if ok {
-        call.return_atom_str("ok")
+    let Ok(idx) = usize::try_from(ix - 1) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    let delta = 0i64.wrapping_sub(decr);
+    if with_counters_fast(env, *ref_v, |c, stripe| c.add(stripe, idx, delta)).is_some() {
+        BifRet::ok(env.ctx.brand_raw(RawWord::atom(ATOM_OK)))
     } else {
-        call.raise(CompatExceptionSpec::Badarg)
+        BifRet::err(BifErr::BadArg)
+    }
+}
+
+fn cbif_counters_put_3<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    use dreamvm_bif_traits::core_bif::BifErr;
+    use dreamvm_bif_traits::core_word::ATOM_OK;
+
+    let [ref_v, ix_v, val_v] = args else {
+        return BifRet::err(BifErr::BadArity);
+    };
+    let (Some(ix), Some(val)) = (counters_arg_i64(env, *ix_v), counters_arg_i64(env, *val_v))
+    else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    if ix < 1 {
+        return BifRet::err(BifErr::BadArg);
+    }
+    let Ok(idx) = usize::try_from(ix - 1) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    if with_counters_fast(env, *ref_v, |c, stripe| c.put(stripe, idx, val)).is_some() {
+        BifRet::ok(env.ctx.brand_raw(RawWord::atom(ATOM_OK)))
+    } else {
+        BifRet::err(BifErr::BadArg)
     }
 }
 
@@ -1688,19 +1916,36 @@ fn impl_counters_info_1<'call>(
     call: &mut CompatNativeCall<'call>,
     args: CompatBifArgs<'call>,
 ) -> CompatOutcome<'call> {
-    let Some(len) = args
-        .get(0)
-        .and_then(extract_counters_ref)
-        .and_then(|r| r.with_resource::<CoreCountersRes, _>(|c| c.cells.len()))
-    else {
+    let Some((wc, r)) = args.get(0).and_then(extract_counters_ref) else {
+        return call.raise(CompatExceptionSpec::Badarg);
+    };
+    let Some(Some((len, mem_bytes))) = r.with_resource::<CountersSlot, _>(|s| {
+        if s.0.write_concurrency != wc {
+            return None;
+        }
+        let bytes = if wc {
+            s.0.blocks.len() * 64 + 24
+        } else {
+            s.0.len * 8 + 24
+        };
+        Some((s.0.len, bytes))
+    }) else {
         return call.raise(CompatExceptionSpec::Badarg);
     };
     call.return_built(|b| {
         let km = b.atom_str("memory")?;
-        let vm = b.u64((len * 8 + 24) as u64)?;
+        let vm = b.u64(mem_bytes as u64)?;
         let ks = b.atom_str("size")?;
         let vs = b.u64(len as u64)?;
-        b.map_from_pairs(&[(km, vm), (ks, vs)])
+        if wc {
+            b.map_from_pairs(&[(km, vm), (ks, vs)])
+        } else {
+            let kmax = b.atom_str("max")?;
+            let vmax = b.i64(i64::MAX)?;
+            let kmin = b.atom_str("min")?;
+            let vmin = b.i64(i64::MIN)?;
+            b.map_from_pairs(&[(kmax, vmax), (km, vm), (kmin, vmin), (ks, vs)])
+        }
     })
 }
 
@@ -4412,42 +4657,62 @@ register_erl_cbif!(
     1,
     true
 );
-register_erl_cbif!(
-    cbif_counters_get_2,
-    impl_counters_get_2,
-    "counters",
-    "get",
-    2,
-    1,
-    true
-);
-register_erl_cbif!(
-    cbif_counters_add_3,
-    impl_counters_add_3,
-    "counters",
-    "add",
-    3,
-    1,
-    true
-);
-register_erl_cbif!(
-    cbif_counters_sub_3,
-    impl_counters_sub_3,
-    "counters",
-    "sub",
-    3,
-    1,
-    true
-);
-register_erl_cbif!(
-    cbif_counters_put_3,
-    impl_counters_put_3,
-    "counters",
-    "put",
-    3,
-    1,
-    true
-);
+inventory::submit! {
+    CoreBifRegistration {
+        module: "counters",
+        function: "get",
+        arity: 2,
+        base_cost: 1,
+        capability: None,
+        is_public: true,
+        wants_process: false,
+        func: cbif_counters_get_2,
+        native_impl: env!("CARGO_PKG_NAME"),
+        origin: concat!(module_path!(), "::cbif_counters_get_2"),
+    }
+}
+inventory::submit! {
+    CoreBifRegistration {
+        module: "counters",
+        function: "add",
+        arity: 3,
+        base_cost: 1,
+        capability: None,
+        is_public: true,
+        wants_process: false,
+        func: cbif_counters_add_3,
+        native_impl: env!("CARGO_PKG_NAME"),
+        origin: concat!(module_path!(), "::cbif_counters_add_3"),
+    }
+}
+inventory::submit! {
+    CoreBifRegistration {
+        module: "counters",
+        function: "sub",
+        arity: 3,
+        base_cost: 1,
+        capability: None,
+        is_public: true,
+        wants_process: false,
+        func: cbif_counters_sub_3,
+        native_impl: env!("CARGO_PKG_NAME"),
+        origin: concat!(module_path!(), "::cbif_counters_sub_3"),
+    }
+}
+inventory::submit! {
+    CoreBifRegistration {
+        module: "counters",
+        function: "put",
+        arity: 3,
+        base_cost: 1,
+        capability: None,
+        is_public: true,
+        wants_process: false,
+        func: cbif_counters_put_3,
+        native_impl: env!("CARGO_PKG_NAME"),
+        origin: concat!(module_path!(), "::cbif_counters_put_3"),
+    }
+}
 register_erl_cbif!(
     cbif_counters_info_1,
     impl_counters_info_1,

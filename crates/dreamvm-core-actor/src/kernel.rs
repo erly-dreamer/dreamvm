@@ -1804,6 +1804,9 @@ pub fn enqueue_down_ref_tuple(
 /// Scans unread mailbox entries for `{'DOWN', Ref(mon_ref_id), :process, _, _}` and tombstones
 /// any match (`demonitor(Ref, [flush])`). Returns `true` if a `'DOWN'` message was flushed.
 pub fn flush_monitor_down_from_mailbox(actor: &mut Actor, mon_ref_id: u64) -> bool {
+    if !actor.exec.mailbox.has_unread(actor.hot.msg_head) {
+        return false;
+    }
     let mut flushed = false;
     let start = actor.hot.msg_head as usize;
     for abs_idx in start..actor.exec.mailbox.entries.len() {

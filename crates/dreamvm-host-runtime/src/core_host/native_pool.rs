@@ -975,9 +975,7 @@ fn try_match_pending_call(
             let _ = call.cell.complete_ok(det);
             if let Some(c) = cold.as_mut() {
                 c.outbound_monitors.retain(|&(r, _)| r != call.mon_ref);
-                if !c.flushed_monitors.contains(&call.mon_ref) {
-                    c.flushed_monitors.push(call.mon_ref);
-                }
+                c.flushed_monitors.insert(call.mon_ref);
             }
             events.push(LocalTurnEvent::Demonitor {
                 target: call.target_pid,

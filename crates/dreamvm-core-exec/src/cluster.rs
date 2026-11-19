@@ -1139,11 +1139,11 @@ pub fn try_eval_kernel_bif<'code>(
             }
             let mut flushed_down = false;
             if opt_flush {
-                let cold = ensure_cold_state(env.cold_suspended);
-                if !cold.flushed_monitors.contains(&mon_ref_id) {
-                    cold.flushed_monitors.push(mon_ref_id);
-                }
                 flushed_down = flush_down_in_turn_env(env, mon_ref_id);
+                if !flushed_down && removed_target.is_some() {
+                    let cold = ensure_cold_state(env.cold_suspended);
+                    cold.flushed_monitors.insert(mon_ref_id);
+                }
             }
             if opt_info && (flushed_down || removed_target.is_none()) {
                 Some(Ok(RawWord::atom(ATOM_FALSE)))
@@ -4299,6 +4299,9 @@ fn is_callable_fun(heap: &RegionOwner, w: RawWord) -> bool {
 }
 
 fn flush_down_in_turn_env(env: &mut InterpTurnEnv<'_, '_>, mon_ref_id: u64) -> bool {
+    if !env.mailbox.has_unread(*env.msg_head) {
+        return false;
+    }
     let start = *env.msg_head as usize;
     for abs_idx in start..env.mailbox.entries.len() {
         let msg = env.mailbox.entries[abs_idx];

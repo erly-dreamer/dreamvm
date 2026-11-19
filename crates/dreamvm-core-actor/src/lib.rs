@@ -343,6 +343,7 @@ pub struct MailboxQueue {
     pub entries: Vec<RawWord, OriginAlloc<Processes>>,
     pub markers: [RecvMarkerSlot; RECV_MARKER_SLOTS],
     pub seq_tokens: Option<Box<Vec<(u32, DetachedSeqTraceToken)>>>,
+    unread_count: u32,
 }
 
 impl Default for MailboxQueue {
@@ -357,18 +358,25 @@ impl MailboxQueue {
             entries: Vec::with_capacity_in(cap, OriginAlloc::new()),
             markers: [RecvMarkerSlot::default(); RECV_MARKER_SLOTS],
             seq_tokens: None,
+            unread_count: 0,
         }
     }
 
     #[inline(always)]
     pub fn push_back(&mut self, msg: RawWord) {
         self.entries.push(msg);
+        if msg != MAILBOX_TOMBSTONE {
+            self.unread_count = self.unread_count.saturating_add(1);
+        }
     }
 
     #[inline]
     pub fn push_back_with_seq(&mut self, msg: RawWord, seq_tok: Option<DetachedSeqTraceToken>) {
         let abs_idx = self.entries.len() as u32;
         self.entries.push(msg);
+        if msg != MAILBOX_TOMBSTONE {
+            self.unread_count = self.unread_count.saturating_add(1);
+        }
         if let Some(tok) = seq_tok {
             self.seq_tokens
                 .get_or_insert_with(Default::default)
@@ -405,6 +413,9 @@ impl MailboxQueue {
             ins_abs += 1;
         }
         self.entries.insert(ins_abs, msg);
+        if msg != MAILBOX_TOMBSTONE {
+            self.unread_count = self.unread_count.saturating_add(1);
+        }
         if let Some(vec) = self.seq_tokens.as_mut() {
             for (idx, _) in vec.iter_mut() {
                 if (*idx as usize) >= ins_abs {
@@ -429,23 +440,14 @@ impl MailboxQueue {
         }
     }
 
-    #[inline]
-    pub fn unread_len(&self, msg_head: u32) -> usize {
-        self.entries
-            .get(msg_head as usize..)
-            .map_or(0, |s| s.iter().filter(|&&w| w != MAILBOX_TOMBSTONE).count())
+    #[inline(always)]
+    pub fn unread_len(&self, _msg_head: u32) -> usize {
+        self.unread_count as usize
     }
 
     #[inline(always)]
-    pub fn has_unread(&self, msg_head: u32) -> bool {
-        let mut idx = msg_head as usize;
-        while let Some(&w) = self.entries.get(idx) {
-            if w != MAILBOX_TOMBSTONE {
-                return true;
-            }
-            idx += 1;
-        }
-        false
+    pub fn has_unread(&self, _msg_head: u32) -> bool {
+        self.unread_count != 0
     }
 
     #[inline(always)]
@@ -461,10 +463,17 @@ impl MailboxQueue {
         save_cursor: &mut u32,
         prio_count: &mut u16,
     ) -> Option<RawWord> {
+        if self.unread_count == 0 {
+            *prio_count = 0;
+            *msg_head = self.entries.len() as u32;
+            self.reclaim_if_drained(msg_head);
+            return None;
+        }
         let mut idx = *msg_head as usize;
         while let Some(&w) = self.entries.get(idx) {
             idx += 1;
             if w != MAILBOX_TOMBSTONE {
+                self.unread_count = self.unread_count.saturating_sub(1);
                 *prio_count = prio_count.saturating_sub(1);
                 *msg_head = idx as u32;
                 *save_cursor = 0;
@@ -472,6 +481,7 @@ impl MailboxQueue {
                 return Some(w);
             }
         }
+        self.unread_count = 0;
         *prio_count = 0;
         *msg_head = self.entries.len() as u32;
         self.reclaim_if_drained(msg_head);
@@ -601,8 +611,11 @@ impl MailboxQueue {
                 *prio_count = prio_count.saturating_sub(1);
             }
         }
-        if let Some(slot) = self.entries.get_mut(abs) {
+        if let Some(slot) = self.entries.get_mut(abs)
+            && *slot != MAILBOX_TOMBSTONE
+        {
             *slot = MAILBOX_TOMBSTONE;
+            self.unread_count = self.unread_count.saturating_sub(1);
         }
         if *save_cursor == 0 {
             let mut h = (*msg_head as usize) + 1;
@@ -610,8 +623,20 @@ impl MailboxQueue {
                 h += 1;
             }
             *msg_head = h as u32;
-            self.reclaim_if_drained(msg_head);
         }
+        let head_idx = *msg_head as usize;
+        if self.entries.last() == Some(&MAILBOX_TOMBSTONE) {
+            while self.entries.len() > head_idx && self.entries.last() == Some(&MAILBOX_TOMBSTONE) {
+                self.entries.pop();
+            }
+            let new_len = self.entries.len() as u32;
+            for m in &mut self.markers {
+                if m.active && m.abs_idx > new_len {
+                    m.abs_idx = new_len;
+                }
+            }
+        }
+        self.reclaim_if_drained(msg_head);
         *save_cursor = 0;
         arrived_seq
     }
@@ -625,10 +650,30 @@ impl MailboxQueue {
 
     #[inline(always)]
     fn reclaim_if_drained(&mut self, msg_head: &mut u32) {
-        if (*msg_head as usize) >= self.entries.len() && self.markers.iter().all(|m| !m.active) {
+        let head_usize = *msg_head as usize;
+        if (self.unread_count == 0 || head_usize >= self.entries.len())
+            && self.markers.iter().all(|m| !m.active)
+        {
             self.entries.clear();
             if let Some(vec) = self.seq_tokens.as_mut() {
                 vec.clear();
+            }
+            *msg_head = 0;
+            self.unread_count = 0;
+        } else if head_usize >= 1024 && head_usize >= self.entries.len() / 2 {
+            let drained = *msg_head;
+            let new_len = self.entries.len() - head_usize;
+            self.entries.copy_within(head_usize.., 0);
+            self.entries.truncate(new_len);
+            for m in &mut self.markers {
+                if m.active {
+                    m.abs_idx = m.abs_idx.saturating_sub(drained);
+                }
+            }
+            if let Some(vec) = self.seq_tokens.as_mut() {
+                for (idx, _) in vec.iter_mut() {
+                    *idx = idx.saturating_sub(drained);
+                }
             }
             *msg_head = 0;
         }
@@ -821,12 +866,214 @@ pub fn apply_trace_flags(
     *gates = g;
 }
 
+const FLUSHED_SMALL_CAP: usize = 16;
+const FLUSHED_RING_CAP: usize = 2048;
+const FLUSHED_RING_MASK: usize = FLUSHED_RING_CAP - 1;
+const FLUSHED_TABLE_CAP: usize = 4096;
+const FLUSHED_TABLE_MASK: usize = FLUSHED_TABLE_CAP - 1;
+const FLUSHED_EMPTY: u64 = 0;
+const FLUSHED_TOMB: u64 = u64::MAX;
+
+struct FlushedLargeTable {
+    ring: Vec<u64, OriginAlloc<Processes>>,
+    ring_head: usize,
+    ring_len: usize,
+    slots: Vec<u64, OriginAlloc<Processes>>,
+    occupied_or_tomb: usize,
+}
+
+impl FlushedLargeTable {
+    fn new_from_small(small: &[u64]) -> Box<Self, OriginAlloc<Processes>> {
+        let mut ring = Vec::with_capacity_in(FLUSHED_RING_CAP, OriginAlloc::new());
+        ring.resize(FLUSHED_RING_CAP, 0);
+        let mut slots = Vec::with_capacity_in(FLUSHED_TABLE_CAP, OriginAlloc::new());
+        slots.resize(FLUSHED_TABLE_CAP, FLUSHED_EMPTY);
+        let mut tbl = Box::new_in(
+            Self {
+                ring,
+                ring_head: 0,
+                ring_len: 0,
+                slots,
+                occupied_or_tomb: 0,
+            },
+            OriginAlloc::new(),
+        );
+        for &k in small {
+            tbl.insert(k);
+        }
+        tbl
+    }
+
+    #[inline(always)]
+    fn hash_slot(k: u64) -> usize {
+        ((k.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 52) as usize & FLUSHED_TABLE_MASK
+    }
+
+    #[inline]
+    fn contains(&self, k: u64) -> bool {
+        let mut idx = Self::hash_slot(k);
+        for _ in 0..FLUSHED_TABLE_CAP {
+            let cur = self.slots[idx];
+            if cur == k {
+                return true;
+            }
+            if cur == FLUSHED_EMPTY {
+                return false;
+            }
+            idx = (idx + 1) & FLUSHED_TABLE_MASK;
+        }
+        false
+    }
+
+    #[inline]
+    fn insert_slot_fresh(slots: &mut [u64], k: u64) {
+        let mut idx = Self::hash_slot(k);
+        for _ in 0..FLUSHED_TABLE_CAP {
+            if slots[idx] == FLUSHED_EMPTY {
+                slots[idx] = k;
+                return;
+            }
+            idx = (idx + 1) & FLUSHED_TABLE_MASK;
+        }
+    }
+
+    #[inline]
+    fn remove_from_slots(&mut self, k: u64) -> bool {
+        let mut idx = Self::hash_slot(k);
+        for _ in 0..FLUSHED_TABLE_CAP {
+            let cur = self.slots[idx];
+            if cur == k {
+                self.slots[idx] = FLUSHED_TOMB;
+                return true;
+            }
+            if cur == FLUSHED_EMPTY {
+                return false;
+            }
+            idx = (idx + 1) & FLUSHED_TABLE_MASK;
+        }
+        false
+    }
+
+    fn compact_tombstones(&mut self) {
+        let mut write = 0;
+        for i in 0..self.ring_len {
+            let k = self.ring[(self.ring_head + i) & FLUSHED_RING_MASK];
+            if self.contains(k) {
+                self.ring[write] = k;
+                write += 1;
+            }
+        }
+        self.ring_head = 0;
+        self.ring_len = write;
+        self.slots.fill(FLUSHED_EMPTY);
+        for i in 0..self.ring_len {
+            Self::insert_slot_fresh(&mut self.slots, self.ring[i]);
+        }
+        self.occupied_or_tomb = self.ring_len;
+    }
+
+    fn insert(&mut self, k: u64) {
+        if self.contains(k) {
+            return;
+        }
+        if self.ring_len == FLUSHED_RING_CAP {
+            let old = self.ring[self.ring_head];
+            self.ring_head = (self.ring_head + 1) & FLUSHED_RING_MASK;
+            self.ring_len -= 1;
+            let _ = self.remove_from_slots(old);
+        }
+        if self.occupied_or_tomb >= (FLUSHED_TABLE_CAP * 3 / 4) {
+            self.compact_tombstones();
+        }
+        let tail = (self.ring_head + self.ring_len) & FLUSHED_RING_MASK;
+        self.ring[tail] = k;
+        self.ring_len += 1;
+
+        let mut idx = Self::hash_slot(k);
+        for _ in 0..FLUSHED_TABLE_CAP {
+            let cur = self.slots[idx];
+            if cur == FLUSHED_EMPTY {
+                self.slots[idx] = k;
+                self.occupied_or_tomb += 1;
+                return;
+            }
+            if cur == FLUSHED_TOMB {
+                self.slots[idx] = k;
+                return;
+            }
+            idx = (idx + 1) & FLUSHED_TABLE_MASK;
+        }
+    }
+}
+
+/// Bounded `O(1)` set of recently `demonitor([flush])`-retired monitor/alias IDs, backed
+/// exclusively by `OriginAlloc<Processes>`. Uses an inline `<= 16`-entry `Vec` for ordinary
+/// actors and promotes to a `2048`-entry FIFO + open-addressed `u64` table under sustained churn.
+pub struct FlushedMonitorSet {
+    small: Vec<u64, OriginAlloc<Processes>>,
+    large: Option<Box<FlushedLargeTable, OriginAlloc<Processes>>>,
+}
+
+impl FlushedMonitorSet {
+    pub fn new_in_proc() -> Self {
+        Self {
+            small: Vec::new_in(OriginAlloc::new()),
+            large: None,
+        }
+    }
+
+    #[inline]
+    pub fn insert(&mut self, mon_ref: u64) {
+        if mon_ref == FLUSHED_EMPTY || mon_ref == FLUSHED_TOMB {
+            if !self.small.contains(&mon_ref) {
+                self.small.push(mon_ref);
+            }
+            return;
+        }
+        if let Some(tbl) = self.large.as_mut() {
+            tbl.insert(mon_ref);
+            return;
+        }
+        if self.small.contains(&mon_ref) {
+            return;
+        }
+        if self.small.len() < FLUSHED_SMALL_CAP {
+            self.small.push(mon_ref);
+        } else {
+            let mut tbl = FlushedLargeTable::new_from_small(&self.small);
+            self.small = Vec::new_in(OriginAlloc::new());
+            tbl.insert(mon_ref);
+            self.large = Some(tbl);
+        }
+    }
+
+    #[inline]
+    pub fn take(&mut self, mon_ref: u64) -> bool {
+        if mon_ref == FLUSHED_EMPTY || mon_ref == FLUSHED_TOMB {
+            if let Some(pos) = self.small.iter().position(|&r| r == mon_ref) {
+                self.small.swap_remove(pos);
+                return true;
+            }
+            return false;
+        }
+        if let Some(tbl) = self.large.as_mut() {
+            return tbl.remove_from_slots(mon_ref);
+        }
+        if let Some(pos) = self.small.iter().position(|&r| r == mon_ref) {
+            self.small.swap_remove(pos);
+            true
+        } else {
+            false
+        }
+    }
+}
+
 pub struct ColdSuspendedState {
     pub wait_reason: u32,
     pub last_fault_pc: u32,
     pub saved_regs: [RawWord; NUM_X_REGS],
     pub outbound_monitors: Vec<(u64, RawWord), OriginAlloc<Processes>>,
-    pub flushed_monitors: Vec<u64, OriginAlloc<Processes>>,
+    pub flushed_monitors: FlushedMonitorSet,
     pub active_aliases: Vec<u64, OriginAlloc<Processes>>,
     pub monitor_reply_demonitor: Vec<(u64, RawWord), OriginAlloc<Processes>>,
     pub process_dict: Vec<(RawWord, RawWord), OriginAlloc<Processes>>,
@@ -857,7 +1104,7 @@ impl ColdSuspendedState {
                 last_fault_pc: 0,
                 saved_regs: [RawWord::nil(); NUM_X_REGS],
                 outbound_monitors: Vec::new_in(OriginAlloc::new()),
-                flushed_monitors: Vec::new_in(OriginAlloc::new()),
+                flushed_monitors: FlushedMonitorSet::new_in_proc(),
                 active_aliases: Vec::new_in(OriginAlloc::new()),
                 monitor_reply_demonitor: Vec::new_in(OriginAlloc::new()),
                 process_dict: Vec::new_in(OriginAlloc::new()),
@@ -1291,21 +1538,14 @@ impl Actor {
     }
 
     pub fn mark_monitor_flushed(&mut self, mon_ref: u64) {
-        let cold = self.cold_mut();
-        if !cold.flushed_monitors.contains(&mon_ref) {
-            cold.flushed_monitors.push(mon_ref);
-        }
+        self.cold_mut().flushed_monitors.insert(mon_ref);
     }
 
     pub fn take_flushed_monitor(&mut self, mon_ref: u64) -> bool {
         let Some(cold) = self.exec.cold_suspended.as_mut() else {
             return false;
         };
-        let Some(pos) = cold.flushed_monitors.iter().position(|&r| r == mon_ref) else {
-            return false;
-        };
-        cold.flushed_monitors.swap_remove(pos);
-        true
+        cold.flushed_monitors.take(mon_ref)
     }
 
     pub fn register_alias(&mut self, alias_ref: u64) {
@@ -1342,9 +1582,7 @@ impl Actor {
             {
                 let (_, target) = cold.monitor_reply_demonitor.swap_remove(mpos);
                 cold.outbound_monitors.retain(|&(r, _)| r != alias_ref);
-                if !cold.flushed_monitors.contains(&alias_ref) {
-                    cold.flushed_monitors.push(alias_ref);
-                }
+                cold.flushed_monitors.insert(alias_ref);
                 auto_demon_target = Some(target);
             }
         }
