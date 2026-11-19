@@ -71,6 +71,7 @@
 //! is covered by live round trips against the repository's pinned OTP version.
 
 mod cluster;
+pub mod core_node;
 mod driver;
 mod embed;
 mod epmd;
@@ -87,6 +88,11 @@ mod worker_bridge;
 
 pub use cluster::{
     LocalCluster, LocalClusterConfig, LocalClusterMemberError, LocalClusterStartError,
+};
+pub use core_node::{
+    CoreDistributionRuntime, CoreDreamNode, CoreMonitorNodesOpts, CoreNodeDownCause, CoreNodeError,
+    CoreNodeTypeOpt, CoreNodesKind, CorePeerDirection, CorePeerHandle, CoreTlsConfig,
+    CoreTlsVerifyMode,
 };
 pub use embed::{BeamBootErrorNodeExt, NamedNodeBootError, NamedNodeConfig, VmConfigNodeExt};
 pub use epmd::{EpmdLease, EpmdOwnership, EpmdStartError, EpmdStrategy};

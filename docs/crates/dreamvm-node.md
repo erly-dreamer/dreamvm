@@ -804,8 +804,31 @@ controller, so a displaced connection cannot clear a replacement. Existing
 poll cycles retire a bounded batch of idle entries; retained external
 identities and in-flight setup keep their names known after disconnect.
 
-OTP compatibility is tested with live private-EPMD and pinned-OTP round trips.
+OTP compatibility is covered by live private-EPMD and pinned-OTP round trips.
 There is no static oracle for nonces, sockets, and assigned ports.
+
+## Zero-AST core coordinator (`core_node`)
+
+Alongside `DreamNode`, `core_node` (`CoreDreamNode` and
+`CoreDistributionRuntime`, `#![forbid(unsafe_code)]`) provides the Next-Gen
+zero-AST distribution coordinator layered over `dreamvm-core-word`,
+`dreamvm-core-heap`, `dreamvm-core-actor`, and
+`dreamvm_distribution::core_dist::CoreDistPeer`.
+
+`CoreDreamNode` owns the local `NodeName`, incarnation `creation`, default and
+per-peer cookie table, shared `AtomTable`, `NodeIdentityTable`,
+`PidSlotDirectory`, plaintext TCP or rustls TLS (`CoreTlsConfig`) listener,
+EPMD registration (`EpmdLease` and `erly-epmd-tokio`), and active peer pool.
+Each peer task drives the 5-step OTP distribution handshake via `erly-erldist`
+(`Framing::Packet2` on TCP, `Framing::Packet4` on TLS), applies
+simultaneous-connect tie-breaking, enforces `net_ticktime` keepalive ticks and
+silence timeouts, bridges `'p'` pass-through and `DIST_HEADER` (`68`) /
+`DIST_FRAG_HEADER` (`69`) / `DIST_FRAG_CONT` (`70`) frames directly into
+`CoreDistPeer` with zero `erly_etf::Term` AST allocation, routes inbound
+`SignalEnvelope`s straight into `PidSlotDirectory`, bounds per-peer outbound
+queues by `max_tx_queue_bytes`, and delivers `net_kernel:monitor_nodes/1,2` and
+`erlang:monitor_node/2,3` notifications via `DetachedTerm` (`InlineWords` or
+`ProcessSlab`).
 
 ## Current limitations
 

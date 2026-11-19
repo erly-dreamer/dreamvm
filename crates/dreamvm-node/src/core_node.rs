@@ -1,0 +1,3940 @@
+#![forbid(unsafe_code)]
+
+//! Next-Gen zero-AST Erlang distribution coordinator (`core_node`).
+//!
+//! [`CoreDreamNode`] and [`CoreDistributionRuntime`] re-host DREAM's node
+//! coordination onto:
+//! - [`CoreDistPeer`] (`OutAtomCache`,
+//!   `InAtomCache`, `64 KiB` `DFLAG_FRAGMENTS`, 3-tier `FairPeerTxQueue`, and direct
+//!   `SignalEnvelope` routing into [`PidSlotDirectory`]),
+//! - `erly_erldist`'s 5-step OTP 29 distribution handshake (`Framing::Packet2` on
+//!   TCP, `Framing::Packet4` on TLS) plus `net_ticktime` keepalive/timeout,
+//! - [`EpmdLease`] and `erly_epmd_tokio::EpmdClient` for EPMD
+//!   ownership, registration, and discovery,
+//! - `net_kernel:monitor_nodes/1,2` and `erlang:monitor_node/2,3` notifications
+//!   constructed in [`DetachedTerm`] (`InlineWords` / `ProcessSlab`).
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::io::ErrorKind;
+use std::net::{Ipv4Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
+
+use dreamvm_core_actor::kernel::{
+    DetachedTerm, PidSlotDirectory, ProcBinVec, ProcessSlab, SignalEnvelope,
+};
+use dreamvm_core_heap::etf_wire::{
+    DIST_HEADER_TAG, DetachedEtfSlab, EtfDecodeErr, EtfDecodeOpts, EtfEncodeErr, MAX_ETF_BYTES,
+    ScalarPair, VmIdentity, decode_etf_v131_to_detached,
+};
+use dreamvm_core_heap::origin_alloc::OriginAlloc;
+use dreamvm_core_heap::region::{OffHeapBinTable, TurnRead, compute_key_tuple_flags};
+use dreamvm_core_word::{
+    AtomTable, HeaderSubtag, HeaderWord, NodeIdentityTable, NodeSlot, RawWord, SPACE_DETACHED,
+    TAG_BOXED, TAG_CONS, TAG_TUPLE,
+};
+use dreamvm_distribution::core_dist::{
+    CoreDistErr, CoreDistEvent, CoreDistPeer, CoreMonitorTarget, RemoteWireRef,
+    core_dist_ctrl_opcode_probe, detached_slab_to_term,
+};
+use erly_epmd_tokio::{
+    EpmdClient, EpmdRegistration, EpmdTokioError, NodeType, OUR_DIST_HIGH, OUR_DIST_LOW,
+    PortResponse, Protocol, RegisterRequest,
+};
+use erly_erldist::{
+    AuthStage, CloseReason, DFlag, DFlags, Framing, Handshake, HandshakeEvent, HandshakeIdentity,
+    HandshakeRole, NodeDownReason, PeerInfo,
+};
+use erly_symbols::NodeName;
+use rustls::RootCertStore;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio::task::JoinHandle;
+use tokio::time;
+use tokio_rustls::{TlsAcceptor, TlsConnector, TlsStream};
+
+use crate::{EpmdLease, EpmdStartError};
+
+// ============================================================================
+// Constants & Safety Bounds
+// ============================================================================
+
+/// Default bounded per-peer outbound wire queue cap (`1 MiB`, matching `+zdbbl`).
+pub const DEFAULT_MAX_TX_QUEUE_BYTES: usize = 1024 * 1024;
+/// Default OTP `net_ticktime` duration (`60s`).
+pub const DEFAULT_NET_TICKTIME: Duration = Duration::from_secs(60);
+/// Default OTP tick intensity divisor (`4` ticks per `net_ticktime`).
+pub const DEFAULT_TICK_INTENSITY: u32 = 4;
+/// Default TCP connect + EPMD lookup timeout.
+pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Default 5-step OTP distribution handshake timeout.
+pub const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Maximum accepted distribution wire frame body (`256 MiB`).
+pub const MAX_WIRE_FRAME_BYTES: usize = MAX_ETF_BYTES;
+/// Maximum handshake frame body (`64 KiB`).
+pub const MAX_HANDSHAKE_READ_BYTES: usize = 64 * 1024;
+/// Maximum `net_kernel:monitor_nodes` subscriptions retained per node.
+pub const MAX_MONITOR_NODES_SUBS: usize = 65_536;
+/// Bounded per-peer async command channel capacity.
+pub const MAX_PEER_CMD_QUEUE: usize = 4096;
+/// Maximum `CoreNodeEvent` queue depth retained for external inspection.
+pub const MAX_RETAINED_NODE_EVENTS: usize = 4096;
+
+// ============================================================================
+// Hot Zero-`sret`, Zero-`panic_bounds_check` Wire Probes
+// ============================================================================
+
+/// Classifies the length-prefixed distribution wire frame header without panics or `sret` spills.
+///
+/// `lo` returns the declared 4-byte payload length; `hi & 1 == 1` indicates a complete frame
+/// header is present and `(hi >> 8) & 0xFF` returns the frame kind (`0` = tick, `1` = `'p'`,
+/// `2` = `'D'`, `3` = `'E'`, `4` = `'F'`, `255` = unknown/invalid).
+#[inline(never)]
+pub fn core_node_probe_wire_frame(frame_with_len: &[u8]) -> ScalarPair {
+    let Some((len_bytes, rest)) = frame_with_len.split_first_chunk::<4>() else {
+        return ScalarPair { lo: 0, hi: 0 };
+    };
+    let len = u32::from_be_bytes(*len_bytes) as u64;
+    if len == 0 {
+        return ScalarPair { lo: 0, hi: 1 };
+    }
+    let Some(&first) = rest.first() else {
+        return ScalarPair { lo: len, hi: 0 };
+    };
+    let kind: u64 = if first == b'p' {
+        1
+    } else if first == 131 {
+        match rest.get(1).copied() {
+            Some(b'D') => 2,
+            Some(b'E') => 3,
+            Some(b'F') => 4,
+            _ => 255,
+        }
+    } else {
+        255
+    };
+    let valid = u64::from(kind != 255);
+    ScalarPair {
+        lo: len,
+        hi: (kind << 8) | valid,
+    }
+}
+
+/// Returns `true` if a peer with `queued_bytes` below `max_bytes` can admit another outbound send.
+#[inline(never)]
+pub fn core_node_can_admit_tx(queued_bytes: usize, max_bytes: usize) -> bool {
+    queued_bytes < max_bytes
+}
+
+// ============================================================================
+// Configuration, Errors, & TLS Types
+// ============================================================================
+
+/// Peer certificate verification posture for TLS distribution (`inet_tls_dist`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CoreTlsVerifyMode {
+    /// Both ends present certificates verified against `ca_pem`.
+    MutualAuth,
+    /// Initiator verifies the acceptor's certificate against `ca_pem`.
+    ServerAuth,
+}
+
+/// TLS certificate, key, and trust-anchor configuration for [`CoreDreamNode`].
+#[derive(Debug, Clone)]
+pub struct CoreTlsConfig {
+    mode: CoreTlsVerifyMode,
+    cert_pem: PathBuf,
+    key_pem: PathBuf,
+    ca_pem: PathBuf,
+}
+
+impl CoreTlsConfig {
+    /// Mutual-TLS distribution configuration from PEM file paths.
+    #[must_use]
+    pub fn mutual_auth(
+        cert_pem: impl Into<PathBuf>,
+        key_pem: impl Into<PathBuf>,
+        ca_pem: impl Into<PathBuf>,
+    ) -> Self {
+        Self {
+            mode: CoreTlsVerifyMode::MutualAuth,
+            cert_pem: cert_pem.into(),
+            key_pem: key_pem.into(),
+            ca_pem: ca_pem.into(),
+        }
+    }
+
+    /// One-way server-auth TLS distribution configuration from PEM file paths.
+    #[must_use]
+    pub fn server_auth(
+        cert_pem: impl Into<PathBuf>,
+        key_pem: impl Into<PathBuf>,
+        ca_pem: impl Into<PathBuf>,
+    ) -> Self {
+        Self {
+            mode: CoreTlsVerifyMode::ServerAuth,
+            cert_pem: cert_pem.into(),
+            key_pem: key_pem.into(),
+            ca_pem: ca_pem.into(),
+        }
+    }
+
+    fn build_client_config(&self) -> Result<Arc<rustls::ClientConfig>, CoreNodeError> {
+        ensure_rustls_provider();
+        let root_store = Arc::new(load_ca_store(&self.ca_pem)?);
+        let builder = rustls::ClientConfig::builder().with_root_certificates(root_store);
+        let cfg = match self.mode {
+            CoreTlsVerifyMode::ServerAuth => builder.with_no_client_auth(),
+            CoreTlsVerifyMode::MutualAuth => builder
+                .with_client_auth_cert(
+                    load_cert_chain(&self.cert_pem)?,
+                    load_private_key(&self.key_pem)?,
+                )
+                .map_err(|e| CoreNodeError::TlsConfig {
+                    path: self.cert_pem.display().to_string(),
+                    reason: e.to_string(),
+                })?,
+        };
+        Ok(Arc::new(cfg))
+    }
+
+    fn build_server_config(&self) -> Result<Arc<rustls::ServerConfig>, CoreNodeError> {
+        ensure_rustls_provider();
+        let builder = match self.mode {
+            CoreTlsVerifyMode::ServerAuth => rustls::ServerConfig::builder().with_no_client_auth(),
+            CoreTlsVerifyMode::MutualAuth => {
+                let ca_store = Arc::new(load_ca_store(&self.ca_pem)?);
+                let verifier = rustls::server::WebPkiClientVerifier::builder(ca_store)
+                    .build()
+                    .map_err(|e| CoreNodeError::TlsConfig {
+                        path: self.ca_pem.display().to_string(),
+                        reason: e.to_string(),
+                    })?;
+                rustls::ServerConfig::builder().with_client_cert_verifier(verifier)
+            }
+        };
+        let cfg = builder
+            .with_single_cert(
+                load_cert_chain(&self.cert_pem)?,
+                load_private_key(&self.key_pem)?,
+            )
+            .map_err(|e| CoreNodeError::TlsConfig {
+                path: self.cert_pem.display().to_string(),
+                reason: e.to_string(),
+            })?;
+        Ok(Arc::new(cfg))
+    }
+}
+
+fn ensure_rustls_provider() {
+    if rustls::crypto::CryptoProvider::get_default().is_none() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    }
+}
+
+fn load_cert_chain(path: &Path) -> Result<Vec<CertificateDer<'static>>, CoreNodeError> {
+    let data = std::fs::read(path).map_err(|e| CoreNodeError::TlsConfig {
+        path: path.display().to_string(),
+        reason: e.to_string(),
+    })?;
+    let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut data.as_slice())
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| CoreNodeError::TlsConfig {
+            path: path.display().to_string(),
+            reason: e.to_string(),
+        })?;
+    if certs.is_empty() {
+        return Err(CoreNodeError::TlsConfig {
+            path: path.display().to_string(),
+            reason: "no certificate found in PEM".to_owned(),
+        });
+    }
+    Ok(certs)
+}
+
+fn load_private_key(path: &Path) -> Result<PrivateKeyDer<'static>, CoreNodeError> {
+    let data = std::fs::read(path).map_err(|e| CoreNodeError::TlsConfig {
+        path: path.display().to_string(),
+        reason: e.to_string(),
+    })?;
+    rustls_pemfile::private_key(&mut data.as_slice())
+        .map_err(|e| CoreNodeError::TlsConfig {
+            path: path.display().to_string(),
+            reason: e.to_string(),
+        })?
+        .ok_or_else(|| CoreNodeError::TlsConfig {
+            path: path.display().to_string(),
+            reason: "no private key found in PEM".to_owned(),
+        })
+}
+
+fn load_ca_store(path: &Path) -> Result<RootCertStore, CoreNodeError> {
+    let certs = load_cert_chain(path)?;
+    let mut store = RootCertStore::empty();
+    let (added, _) = store.add_parsable_certificates(certs);
+    if added == 0 {
+        return Err(CoreNodeError::TlsConfig {
+            path: path.display().to_string(),
+            reason: "no valid CA certificate found in PEM".to_owned(),
+        });
+    }
+    Ok(store)
+}
+
+/// Errors returned by [`CoreDreamNode`] and [`CoreDistributionRuntime`].
+#[derive(Debug, thiserror::Error)]
+pub enum CoreNodeError {
+    /// Invalid node name or configuration parameter.
+    #[error("invalid configuration: {0}")]
+    InvalidConfig(String),
+
+    /// Listener was not started before `accept_one` or runtime launch.
+    #[error("node is not listening")]
+    NotListening,
+
+    /// Listener was already started.
+    #[error("node is already listening")]
+    AlreadyListening,
+
+    /// Peer is not currently connected.
+    #[error("peer '{peer}' is not connected")]
+    NotConnected {
+        /// Target peer node name.
+        peer: NodeName,
+    },
+
+    /// Peer's bounded outbound queue reached `max_tx_queue_bytes`.
+    #[error("peer '{peer}' outbound queue full ({queued_bytes} >= {max_bytes} bytes)")]
+    TxQueueFull {
+        /// Target peer node name.
+        peer: NodeName,
+        /// Current queued bytes.
+        queued_bytes: usize,
+        /// Configured ceiling.
+        max_bytes: usize,
+    },
+
+    /// Peer I/O task command channel closed or full.
+    #[error("peer '{peer}' command channel unavailable")]
+    PeerChannelUnavailable {
+        /// Target peer node name.
+        peer: NodeName,
+    },
+
+    /// EPMD lookup or registration failed.
+    #[error("EPMD error: {0}")]
+    Epmd(#[from] EpmdTokioError),
+
+    /// Embedded EPMD startup failed.
+    #[error("embedded EPMD error: {0}")]
+    EpmdStart(#[from] EpmdStartError),
+
+    /// Target peer was not found in EPMD.
+    #[error("peer '{peer}' is not registered with EPMD")]
+    PeerNotRegistered {
+        /// Target peer node name.
+        peer: NodeName,
+    },
+
+    /// Host resolution failed for a peer address.
+    #[error("failed to resolve host '{host}:{port}': {reason}")]
+    ResolveFailed {
+        /// Host string.
+        host: String,
+        /// Target port.
+        port: u16,
+        /// Underlying failure reason.
+        reason: String,
+    },
+
+    /// TCP connect, accept, read, or write I/O error.
+    #[error("socket I/O error: {0}")]
+    Io(#[from] std::io::Error),
+
+    /// TLS configuration or handshake error.
+    #[error("TLS config error for '{path}': {reason}")]
+    TlsConfig {
+        /// PEM file path.
+        path: String,
+        /// Failure details.
+        reason: String,
+    },
+
+    /// Distribution handshake authentication failure.
+    #[error("handshake authentication failed at stage {stage:?}")]
+    AuthFailed {
+        /// Stage where authentication failed.
+        stage: AuthStage,
+    },
+
+    /// Distribution handshake rejected due to missing mandatory capability flags.
+    #[error("peer missing mandatory distribution flags: {missing:?}")]
+    MissingMandatoryFlags {
+        /// Missing flag bitmask.
+        missing: DFlags,
+    },
+
+    /// Distribution handshake failed or timed out.
+    #[error("distribution handshake failed: {0}")]
+    HandshakeFailed(String),
+
+    /// Distribution ETF / wire codec failure.
+    #[error("core distribution error: {0}")]
+    CoreDist(#[from] CoreDistErr),
+}
+
+/// Direction in which a peer connection was established.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CorePeerDirection {
+    /// Local node initiated the TCP/TLS connection.
+    Outbound,
+    /// Remote peer initiated the TCP/TLS connection.
+    Inbound,
+}
+
+/// Filter argument matching Erlang's `nodes/0,1` BIF.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CoreNodesKind {
+    /// Connected visible peers (`nodes()` / `nodes(visible)`).
+    Visible,
+    /// Connected hidden peers (`nodes(hidden)`).
+    Hidden,
+    /// All connected peers (`nodes(connected)`).
+    Connected,
+    /// Local node (`nodes(this)`).
+    This,
+    /// All known nodes: connected + previously seen + monitored (`nodes(known)`).
+    Known,
+}
+
+/// Why a peer connection transitioned to down.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CoreNodeDownCause {
+    /// TCP/TLS socket closed or EOF.
+    ConnectionClosed,
+    /// Peer silent for `net_ticktime`.
+    NetTickTimeout,
+    /// Writing a keepalive tick failed.
+    SendNetTickFailed,
+    /// Peer sent an invalid/undecodable distribution frame.
+    BadFrame,
+    /// Local `disconnect_node/1` closed the connection.
+    Disconnect,
+}
+
+impl CoreNodeDownCause {
+    fn to_reason_atom(self) -> &'static str {
+        match self {
+            Self::ConnectionClosed | Self::BadFrame => "connection_closed",
+            Self::NetTickTimeout => "net_tick_timeout",
+            Self::SendNetTickFailed => "send_net_tick_failed",
+            Self::Disconnect => "disconnect",
+        }
+    }
+
+    fn to_node_down_reason(self) -> Option<NodeDownReason> {
+        match self {
+            Self::ConnectionClosed | Self::Disconnect => Some(NodeDownReason::ConnectionClosed),
+            Self::NetTickTimeout => Some(NodeDownReason::NetTickTimeout),
+            Self::SendNetTickFailed => Some(NodeDownReason::ConnectionClosed),
+            Self::BadFrame => None,
+        }
+    }
+}
+
+/// `node_type` option for `net_kernel:monitor_nodes/2`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CoreNodeTypeOpt {
+    /// No `node_type` option given (admits visible peers only; omits `node_type` from info).
+    #[default]
+    None,
+    /// `node_type => visible`
+    Visible,
+    /// `node_type => hidden`
+    Hidden,
+    /// `node_type => all`
+    All,
+}
+
+impl CoreNodeTypeOpt {
+    fn admits(self, peer_visible: bool) -> bool {
+        match self {
+            Self::None | Self::Visible => peer_visible,
+            Self::Hidden => !peer_visible,
+            Self::All => true,
+        }
+    }
+
+    fn include_key(self) -> bool {
+        !matches!(self, Self::None)
+    }
+}
+
+/// Subscription options for `net_kernel:monitor_nodes/1,2`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CoreMonitorNodesOpts {
+    /// Emit `Info` as an OTP map (`#{...}`) instead of a proplist (`[{...}]`).
+    pub info_map: bool,
+    /// Include `connection_id`.
+    pub conn_id: bool,
+    /// Node visibility filter and `node_type` inclusion.
+    pub node_type: CoreNodeTypeOpt,
+    /// Include `nodedown_reason` on `nodedown` events.
+    pub reason: bool,
+}
+
+impl CoreMonitorNodesOpts {
+    /// `net_kernel:monitor_nodes(true)` (`{nodeup, Node}` / `{nodedown, Node}` for visible peers).
+    #[must_use]
+    pub const fn bare() -> Self {
+        Self {
+            info_map: false,
+            conn_id: false,
+            node_type: CoreNodeTypeOpt::None,
+            reason: false,
+        }
+    }
+
+    /// Proplist `{nodeup|nodedown, Node, InfoList}` options (`[{node_type, ...}, ...]`).
+    #[must_use]
+    pub const fn info_list(node_type: CoreNodeTypeOpt, reason: bool) -> Self {
+        Self {
+            info_map: false,
+            conn_id: false,
+            node_type,
+            reason,
+        }
+    }
+
+    /// Map `{nodeup|nodedown, Node, InfoMap}` options (`#{node_type => ..., ...}`).
+    #[must_use]
+    pub const fn info_map(node_type: CoreNodeTypeOpt, reason: bool) -> Self {
+        Self {
+            info_map: true,
+            conn_id: false,
+            node_type,
+            reason,
+        }
+    }
+
+    const fn is_bare(self) -> bool {
+        !self.info_map
+            && !self.conn_id
+            && !self.reason
+            && matches!(self.node_type, CoreNodeTypeOpt::None)
+    }
+}
+
+/// Non-delivery coordinator events surfaced by peer tasks for runtime consumers.
+#[derive(Debug)]
+pub enum CoreNodeEvent {
+    /// A peer completed handshake and entered the pool.
+    NodeUp {
+        /// Peer node name.
+        peer: NodeName,
+        /// Whether peer is visible (`DFlag::Published`).
+        visible: bool,
+        /// Assigned connection identifier.
+        connection_id: u64,
+    },
+    /// A peer disconnected or timed out.
+    NodeDown {
+        /// Peer node name.
+        peer: NodeName,
+        /// Disconnect cause.
+        cause: CoreNodeDownCause,
+    },
+    /// An inbound `DOP_SPAWN_REQUEST` arrived from `peer`.
+    SpawnRequest {
+        /// Peer node name.
+        peer: NodeName,
+        /// Request reference.
+        request_ref: RemoteWireRef,
+        /// Originating node slot.
+        from_slot: NodeSlot,
+        /// Originating packed `(serial << 32) | id`.
+        from_id_serial: u64,
+        /// Module atom ID.
+        module_atom: u32,
+        /// Function atom ID.
+        function_atom: u32,
+        /// Function arity.
+        arity: u8,
+        /// Parsed spawn options.
+        opts: dreamvm_distribution::core_dist::CoreSpawnOpts,
+        /// Decoded argument list.
+        arg_list: DetachedTerm,
+    },
+    /// An inbound `DOP_GROUP_LEADER` arrived.
+    GroupLeader {
+        /// Peer node name.
+        peer: NodeName,
+        /// Whether leader pid is local.
+        leader_is_local: bool,
+        /// Member pid word.
+        member_pid: RawWord,
+    },
+    /// An outbound `DOP_UNLINK_ID` received its `DOP_UNLINK_ID_ACK`.
+    UnlinkAck {
+        /// Peer node name.
+        peer: NodeName,
+        /// Unlink identifier.
+        unlink_id: u64,
+        /// Local pid.
+        local_pid: RawWord,
+    },
+}
+
+/// Public distribution flags advertised by [`CoreDreamNode`].
+#[must_use]
+pub fn core_default_dflags(visible: bool) -> DFlags {
+    // `DFlags::default()` includes DFLAG_DIST_DEFAULT | DFLAG_FRAGMENTS | DFLAG_V4_NC |
+    // DFLAG_SPAWN | DFLAG_ALIAS | DFLAG_UNLINK_ID | DFLAG_MANDATORY_25_DIGEST |
+    // DFLAG_DIST_HDR_ATOM_CACHE | DFLAG_ALTACT_SIG | DFLAG_EXIT_PAYLOAD | ...
+    let mut flags = DFlags::default().clear(DFlag::NativeRecords);
+    if visible {
+        flags = flags.set(DFlag::Published);
+    }
+    flags
+}
+
+// ============================================================================
+// Internal Shared Coordinator State & Handle
+// ============================================================================
+
+#[derive(Clone)]
+struct CoreMonitorNodesSub {
+    pid: RawWord,
+    opts: CoreMonitorNodesOpts,
+}
+
+#[derive(Default)]
+struct CoreSubscriberRegistry {
+    monitor_nodes: Vec<CoreMonitorNodesSub>,
+    monitor_node: BTreeMap<(u64, NodeName), usize>,
+}
+
+struct CoreCookieTable {
+    default_cookie: String,
+    per_peer: BTreeMap<NodeName, String>,
+}
+
+impl CoreCookieTable {
+    fn new(default_cookie: String) -> Self {
+        Self {
+            default_cookie,
+            per_peer: BTreeMap::new(),
+        }
+    }
+
+    fn cookie_for(&self, peer: &NodeName) -> String {
+        self.per_peer
+            .get(peer)
+            .cloned()
+            .unwrap_or_else(|| self.default_cookie.clone())
+    }
+}
+
+/// Handle to one live peer connection in [`CoreDreamNode`].
+#[derive(Clone)]
+pub struct CorePeerHandle {
+    peer_name: NodeName,
+    connection_id: u64,
+    peer_slot: NodeSlot,
+    peer_creation: u32,
+    direction: CorePeerDirection,
+    visible: bool,
+    negotiated_dflags: DFlags,
+    max_tx_queue_bytes: usize,
+    tx_queued_bytes: Arc<AtomicUsize>,
+    closed: Arc<AtomicBool>,
+    cmd_tx: mpsc::Sender<CorePeerCmd>,
+}
+
+impl CorePeerHandle {
+    /// Peer node name.
+    #[must_use]
+    pub fn peer_name(&self) -> &NodeName {
+        &self.peer_name
+    }
+
+    /// Monotonic connection identifier.
+    #[must_use]
+    pub fn connection_id(&self) -> u64 {
+        self.connection_id
+    }
+
+    /// Interned [`NodeSlot`] in [`NodeIdentityTable`].
+    #[must_use]
+    pub fn peer_slot(&self) -> NodeSlot {
+        self.peer_slot
+    }
+
+    /// Peer's creation counter from the handshake.
+    #[must_use]
+    pub fn peer_creation(&self) -> u32 {
+        self.peer_creation
+    }
+
+    /// Whether this connection was dialed outbound or accepted inbound.
+    #[must_use]
+    pub fn direction(&self) -> CorePeerDirection {
+        self.direction
+    }
+
+    /// Whether the peer negotiated `DFlag::Published`.
+    #[must_use]
+    pub fn is_visible(&self) -> bool {
+        self.visible
+    }
+
+    /// Negotiated `DFlags` bitmask.
+    #[must_use]
+    pub fn negotiated_dflags(&self) -> DFlags {
+        self.negotiated_dflags
+    }
+
+    /// Current queued outbound bytes on this peer socket.
+    #[must_use]
+    pub fn tx_queued_bytes(&self) -> usize {
+        self.tx_queued_bytes.load(Ordering::Acquire)
+    }
+
+    /// Returns `true` if the peer task has closed.
+    #[must_use]
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    fn enqueue_cmd(&self, cmd: CorePeerCmd, check_backpressure: bool) -> Result<(), CoreNodeError> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(CoreNodeError::NotConnected {
+                peer: self.peer_name.clone(),
+            });
+        }
+        if check_backpressure {
+            let queued = self.tx_queued_bytes.load(Ordering::Acquire);
+            if !core_node_can_admit_tx(queued, self.max_tx_queue_bytes) {
+                return Err(CoreNodeError::TxQueueFull {
+                    peer: self.peer_name.clone(),
+                    queued_bytes: queued,
+                    max_bytes: self.max_tx_queue_bytes,
+                });
+            }
+        }
+        self.cmd_tx
+            .try_send(cmd)
+            .map_err(|_| CoreNodeError::PeerChannelUnavailable {
+                peer: self.peer_name.clone(),
+            })
+    }
+}
+
+struct PeerPoolEntry {
+    handle: CorePeerHandle,
+    task: Option<JoinHandle<()>>,
+}
+
+enum CorePeerCmd {
+    SendPid {
+        to_slot: NodeSlot,
+        remote_id_serial: u64,
+        payload: DetachedTerm,
+        trace_token: Option<DetachedTerm>,
+    },
+    RegSend {
+        from_local_pid: RawWord,
+        to_name_atom: u32,
+        payload: DetachedTerm,
+        trace_token: Option<DetachedTerm>,
+    },
+    Link {
+        from_local_pid: RawWord,
+        to_slot: NodeSlot,
+        remote_id_serial: u64,
+    },
+    UnlinkId {
+        unlink_id: u64,
+        from_local_pid: RawWord,
+        to_slot: NodeSlot,
+        remote_id_serial: u64,
+    },
+    MonitorP {
+        watcher_local_pid: RawWord,
+        target: CoreMonitorTarget,
+        mon_ref_id: u64,
+    },
+    DemonitorP {
+        watcher_local_pid: RawWord,
+        target: CoreMonitorTarget,
+        mon_ref_id: u64,
+    },
+    Exit {
+        from_local_pid: RawWord,
+        to_slot: NodeSlot,
+        remote_id_serial: u64,
+        reason: DetachedTerm,
+    },
+    Exit2 {
+        from_local_pid: RawWord,
+        to_slot: NodeSlot,
+        remote_id_serial: u64,
+        reason: DetachedTerm,
+    },
+    AliasSend {
+        from_local_pid: RawWord,
+        remote_alias_ref: RemoteWireRef,
+        payload: DetachedTerm,
+    },
+    #[allow(clippy::too_many_arguments)]
+    SpawnRequest {
+        req_ref_id: u64,
+        from_local_pid: RawWord,
+        group_leader: RawWord,
+        mod_atom: u32,
+        fun_atom: u32,
+        arity: u8,
+        opts_list: DetachedTerm,
+        arg_list: DetachedTerm,
+    },
+    SpawnReply {
+        remote_req_ref: RemoteWireRef,
+        to_slot: NodeSlot,
+        to_id_serial: u64,
+        flags: u64,
+        result: Result<RawWord, u32>,
+    },
+    NotifyLocalProcessExit {
+        local_pid: RawWord,
+        reason: DetachedTerm,
+    },
+    UpdateTicktime {
+        net_ticktime: Duration,
+        tick_intensity: u32,
+    },
+    Shutdown {
+        cause: Option<CoreNodeDownCause>,
+        done: Option<oneshot::Sender<()>>,
+    },
+}
+
+enum CoreStream {
+    Plain(TcpStream),
+    Tls(Box<TlsStream<TcpStream>>),
+}
+
+impl CoreStream {
+    fn into_split(self) -> (CoreReadHalf, CoreWriteHalf) {
+        match self {
+            Self::Plain(tcp) => {
+                let (rd, wr) = tcp.into_split();
+                (CoreReadHalf::Plain(rd), CoreWriteHalf::Plain(wr))
+            }
+            Self::Tls(tls) => {
+                let (rd, wr) = tokio::io::split(*tls);
+                (
+                    CoreReadHalf::Tls(Box::new(rd)),
+                    CoreWriteHalf::Tls(Box::new(wr)),
+                )
+            }
+        }
+    }
+}
+
+enum CoreReadHalf {
+    Plain(tokio::net::tcp::OwnedReadHalf),
+    Tls(Box<tokio::io::ReadHalf<TlsStream<TcpStream>>>),
+}
+
+impl CoreReadHalf {
+    async fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Plain(rd) => rd.read(buf).await,
+            Self::Tls(rd) => rd.read(buf).await,
+        }
+    }
+}
+
+enum CoreWriteHalf {
+    Plain(tokio::net::tcp::OwnedWriteHalf),
+    Tls(Box<tokio::io::WriteHalf<TlsStream<TcpStream>>>),
+}
+
+impl CoreWriteHalf {
+    async fn write_some(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Plain(wr) => wr.write(buf).await,
+            Self::Tls(wr) => wr.write(buf).await,
+        }
+    }
+
+    async fn shutdown(&mut self) {
+        let _ = match self {
+            Self::Plain(wr) => time::timeout(Duration::from_millis(500), wr.shutdown()).await,
+            Self::Tls(wr) => time::timeout(Duration::from_millis(500), wr.shutdown()).await,
+        };
+    }
+}
+
+struct CoreSharedState {
+    local_name: NodeName,
+    creation: AtomicU64,
+    visible: bool,
+    atoms: Arc<AtomTable>,
+    nodes: Arc<NodeIdentityTable>,
+    dir: Arc<PidSlotDirectory>,
+    cookies: RwLock<CoreCookieTable>,
+    peers: Mutex<BTreeMap<NodeName, PeerPoolEntry>>,
+    pending_outbound_dials: Mutex<BTreeSet<NodeName>>,
+    known_nodes: Mutex<BTreeSet<NodeName>>,
+    subscribers: Mutex<CoreSubscriberRegistry>,
+    events: Mutex<VecDeque<CoreNodeEvent>>,
+    next_conn_id: AtomicU64,
+    net_ticktime: Mutex<Duration>,
+    tick_intensity: AtomicU64,
+    max_tx_queue_bytes: AtomicUsize,
+}
+
+impl CoreSharedState {
+    fn local_creation(&self) -> u32 {
+        self.creation.load(Ordering::Acquire) as u32
+    }
+
+    fn vm_identity(&self) -> VmIdentity {
+        VmIdentity::new(&self.atoms, self.local_name.as_str(), self.local_creation())
+    }
+
+    fn handshake_identity(&self, role: HandshakeRole) -> HandshakeIdentity {
+        HandshakeIdentity::new(
+            self.local_name.clone(),
+            self.local_creation(),
+            role,
+            core_default_dflags(self.visible),
+        )
+    }
+
+    fn push_node_event(&self, event: CoreNodeEvent) {
+        let mut guard = self.events.lock().unwrap();
+        if guard.len() >= MAX_RETAINED_NODE_EVENTS {
+            guard.pop_front();
+        }
+        guard.push_back(event);
+    }
+
+    fn incoming_wins_simultaneous(
+        &self,
+        peer_node: &NodeName,
+        incoming: CorePeerDirection,
+    ) -> bool {
+        let i_am_greater = self.local_name > *peer_node;
+        match incoming {
+            CorePeerDirection::Outbound => i_am_greater,
+            CorePeerDirection::Inbound => !i_am_greater,
+        }
+    }
+
+    fn notify_nodeup(&self, peer_name: &NodeName, visible: bool, connection_id: u64) {
+        let peer_atom = self.atoms.intern(peer_name.as_str());
+        let subs = {
+            let guard = self.subscribers.lock().unwrap();
+            guard.monitor_nodes.clone()
+        };
+        for sub in subs {
+            if !sub.opts.node_type.admits(visible) {
+                continue;
+            }
+            let payload = build_node_lifecycle_term(
+                &self.atoms,
+                "nodeup",
+                peer_atom,
+                visible,
+                connection_id,
+                None,
+                sub.opts,
+            );
+            let _ = self.dir.send_signal(
+                sub.pid,
+                SignalEnvelope::Message {
+                    from: RawWord::atom(peer_atom),
+                    payload,
+                },
+            );
+        }
+    }
+
+    fn notify_nodedown(
+        &self,
+        peer_name: &NodeName,
+        visible: bool,
+        connection_id: u64,
+        cause: CoreNodeDownCause,
+    ) {
+        let peer_atom = self.atoms.intern(peer_name.as_str());
+        let (subs, mon_targets) = {
+            let mut guard = self.subscribers.lock().unwrap();
+            let subs = guard.monitor_nodes.clone();
+            let mut targets = Vec::new();
+            let matching_keys: Vec<(u64, NodeName)> = guard
+                .monitor_node
+                .keys()
+                .filter(|(_, n)| n == peer_name)
+                .cloned()
+                .collect();
+            for key in matching_keys {
+                if let Some(count) = guard.monitor_node.remove(&key) {
+                    targets.push((RawWord(key.0), count));
+                }
+            }
+            (subs, targets)
+        };
+
+        let nodedown_atom = self.atoms.intern("nodedown");
+        for (pid, count) in mon_targets {
+            for _ in 0..count {
+                let payload = build_inline_two_tuple(nodedown_atom, peer_atom);
+                let _ = self.dir.send_signal(
+                    pid,
+                    SignalEnvelope::Message {
+                        from: RawWord::atom(peer_atom),
+                        payload,
+                    },
+                );
+            }
+        }
+
+        for sub in subs {
+            if !sub.opts.node_type.admits(visible) {
+                continue;
+            }
+            let payload = build_node_lifecycle_term(
+                &self.atoms,
+                "nodedown",
+                peer_atom,
+                visible,
+                connection_id,
+                Some(cause),
+                sub.opts,
+            );
+            let _ = self.dir.send_signal(
+                sub.pid,
+                SignalEnvelope::Message {
+                    from: RawWord::atom(peer_atom),
+                    payload,
+                },
+            );
+        }
+    }
+
+    fn on_peer_task_exited(
+        &self,
+        peer_name: &NodeName,
+        connection_id: u64,
+        visible: bool,
+        cause: Option<CoreNodeDownCause>,
+    ) {
+        let removed_matching = {
+            let mut peers = self.peers.lock().unwrap();
+            if peers
+                .get(peer_name)
+                .is_some_and(|e| e.handle.connection_id == connection_id)
+            {
+                peers.remove(peer_name);
+                true
+            } else {
+                false
+            }
+        };
+        if removed_matching && let Some(cause) = cause {
+            self.notify_nodedown(peer_name, visible, connection_id, cause);
+            self.push_node_event(CoreNodeEvent::NodeDown {
+                peer: peer_name.clone(),
+                cause,
+            });
+        }
+    }
+}
+
+// ============================================================================
+// CoreDreamNode
+// ============================================================================
+
+/// Next-Gen zero-AST Erlang distribution node coordinator.
+pub struct CoreDreamNode {
+    shared: Arc<CoreSharedState>,
+    epmd_addr: SocketAddr,
+    erl_dist_port: Option<u16>,
+    tls: Option<CoreTlsConfig>,
+    connect_timeout: Duration,
+    handshake_timeout: Duration,
+    listener: RwLock<Option<Arc<TcpListener>>>,
+    listen_addr: RwLock<Option<SocketAddr>>,
+    epmd_reg: Mutex<Option<EpmdRegistration>>,
+}
+
+impl CoreDreamNode {
+    /// Creates an idle [`CoreDreamNode`] bound to `atoms`, `nodes`, and `dir`.
+    ///
+    /// Performs no network I/O until [`listen`](Self::listen) or
+    /// [`connect_node`](Self::connect_node) is called.
+    ///
+    /// # Errors
+    /// Returns [`CoreNodeError::InvalidConfig`] if `default_cookie` contains NUL bytes.
+    pub fn start(
+        local_name: NodeName,
+        default_cookie: impl Into<String>,
+        atoms: Arc<AtomTable>,
+        nodes: Arc<NodeIdentityTable>,
+        dir: Arc<PidSlotDirectory>,
+    ) -> Result<Self, CoreNodeError> {
+        let cookie = default_cookie.into();
+        if cookie.as_bytes().contains(&0) {
+            return Err(CoreNodeError::InvalidConfig(
+                "cookie must not contain NUL bytes".to_owned(),
+            ));
+        }
+        let shared = Arc::new(CoreSharedState {
+            local_name,
+            creation: AtomicU64::new(1),
+            visible: true,
+            atoms,
+            nodes,
+            dir,
+            cookies: RwLock::new(CoreCookieTable::new(cookie)),
+            peers: Mutex::new(BTreeMap::new()),
+            pending_outbound_dials: Mutex::new(BTreeSet::new()),
+            known_nodes: Mutex::new(BTreeSet::new()),
+            subscribers: Mutex::new(CoreSubscriberRegistry::default()),
+            events: Mutex::new(VecDeque::new()),
+            next_conn_id: AtomicU64::new(1),
+            net_ticktime: Mutex::new(DEFAULT_NET_TICKTIME),
+            tick_intensity: AtomicU64::new(u64::from(DEFAULT_TICK_INTENSITY)),
+            max_tx_queue_bytes: AtomicUsize::new(DEFAULT_MAX_TX_QUEUE_BYTES),
+        });
+        Ok(Self {
+            shared,
+            epmd_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 4369)),
+            erl_dist_port: None,
+            tls: None,
+            connect_timeout: DEFAULT_CONNECT_TIMEOUT,
+            handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
+            listener: RwLock::new(None),
+            listen_addr: RwLock::new(None),
+            epmd_reg: Mutex::new(None),
+        })
+    }
+
+    /// Configures a non-default EPMD daemon address.
+    #[must_use]
+    pub fn with_epmd(mut self, epmd_addr: SocketAddr) -> Self {
+        self.epmd_addr = epmd_addr;
+        self
+    }
+
+    /// Configures visible (`true`) or hidden (`false`) distribution mode.
+    #[must_use]
+    pub fn with_visibility(mut self, visible: bool) -> Self {
+        if let Some(shared) = Arc::get_mut(&mut self.shared) {
+            shared.visible = visible;
+        }
+        self
+    }
+
+    /// Configures TLS distribution (`inet_tls_dist`) for both inbound and outbound links.
+    #[must_use]
+    pub fn with_tls(mut self, tls: CoreTlsConfig) -> Self {
+        self.tls = Some(tls);
+        self
+    }
+
+    /// Configures `net_ticktime` (default `60s`).
+    ///
+    /// # Panics
+    /// Panics if the internal ticktime lock is poisoned.
+    #[must_use]
+    pub fn with_net_ticktime(self, net_ticktime: Duration) -> Self {
+        *self.shared.net_ticktime.lock().unwrap() = net_ticktime;
+        self
+    }
+
+    /// Configures `tick_intensity` (default `4`).
+    #[must_use]
+    pub fn with_tick_intensity(self, tick_intensity: u32) -> Self {
+        self.shared
+            .tick_intensity
+            .store(u64::from(tick_intensity.max(1)), Ordering::Release);
+        self
+    }
+
+    /// Configures bounded per-peer outbound backpressure (`max_tx_queue_bytes`).
+    #[must_use]
+    pub fn with_max_tx_queue_bytes(self, max_bytes: usize) -> Self {
+        self.shared
+            .max_tx_queue_bytes
+            .store(max_bytes.max(1024), Ordering::Release);
+        self
+    }
+
+    /// Configures fixed-port EPMD bypass (`ERL_DIST_PORT` semantics).
+    #[must_use]
+    pub fn with_erl_dist_port(mut self, port: u16) -> Self {
+        self.erl_dist_port = Some(port);
+        self
+    }
+
+    /// Configures connect and handshake deadlines.
+    #[must_use]
+    pub fn with_timeouts(mut self, connect: Duration, handshake: Duration) -> Self {
+        self.connect_timeout = connect;
+        self.handshake_timeout = handshake;
+        self
+    }
+
+    /// Local node name.
+    #[must_use]
+    pub fn local_name(&self) -> &NodeName {
+        &self.shared.local_name
+    }
+
+    /// Current node incarnation `creation`.
+    #[must_use]
+    pub fn creation(&self) -> u32 {
+        self.shared.local_creation()
+    }
+
+    /// Current [`VmIdentity`] snapshot for zero-AST ETF encoding/decoding.
+    #[must_use]
+    pub fn vm_identity(&self) -> VmIdentity {
+        self.shared.vm_identity()
+    }
+
+    /// Shared [`AtomTable`].
+    #[must_use]
+    pub fn atoms(&self) -> &Arc<AtomTable> {
+        &self.shared.atoms
+    }
+
+    /// Shared [`NodeIdentityTable`].
+    #[must_use]
+    pub fn nodes_table(&self) -> &Arc<NodeIdentityTable> {
+        &self.shared.nodes
+    }
+
+    /// Shared [`PidSlotDirectory`].
+    #[must_use]
+    pub fn dir(&self) -> &Arc<PidSlotDirectory> {
+        &self.shared.dir
+    }
+
+    /// Updates the default cookie used for future handshakes.
+    ///
+    /// # Panics
+    /// Panics if the internal cookie table lock is poisoned.
+    pub fn set_default_cookie(&self, cookie: impl Into<String>) {
+        self.shared.cookies.write().unwrap().default_cookie = cookie.into();
+    }
+
+    /// Sets a per-peer cookie override for `peer`.
+    ///
+    /// # Panics
+    /// Panics if the internal cookie table lock is poisoned.
+    pub fn set_peer_cookie(&self, peer: &NodeName, cookie: impl Into<String>) {
+        self.shared
+            .cookies
+            .write()
+            .unwrap()
+            .per_peer
+            .insert(peer.clone(), cookie.into());
+    }
+
+    /// Resolves the cookie configured for `peer`.
+    ///
+    /// # Panics
+    /// Panics if the internal cookie table lock is poisoned.
+    #[must_use]
+    pub fn cookie_for(&self, peer: &NodeName) -> String {
+        self.shared.cookies.read().unwrap().cookie_for(peer)
+    }
+
+    /// Returns the bound listen address if [`listen`](Self::listen) succeeded.
+    ///
+    /// # Panics
+    /// Panics if the internal listener address lock is poisoned.
+    #[must_use]
+    pub fn listen_addr(&self) -> Option<SocketAddr> {
+        *self.listen_addr.read().unwrap()
+    }
+
+    /// Returns `true` if `peer` is currently connected.
+    ///
+    /// # Panics
+    /// Panics if the internal peer table lock is poisoned.
+    #[must_use]
+    pub fn is_connected(&self, peer: &NodeName) -> bool {
+        let guard = self.shared.peers.lock().unwrap();
+        guard.get(peer).is_some_and(|e| !e.handle.is_closed())
+    }
+
+    /// Number of connected peers.
+    ///
+    /// # Panics
+    /// Panics if the internal peer table lock is poisoned.
+    #[must_use]
+    pub fn connection_count(&self) -> usize {
+        self.shared.peers.lock().unwrap().len()
+    }
+
+    /// Returns a cloned [`CorePeerHandle`] for `peer` if connected.
+    ///
+    /// # Panics
+    /// Panics if the internal peer table lock is poisoned.
+    #[must_use]
+    pub fn peer_handle(&self, peer: &NodeName) -> Option<CorePeerHandle> {
+        self.shared
+            .peers
+            .lock()
+            .unwrap()
+            .get(peer)
+            .map(|e| e.handle.clone())
+    }
+
+    /// Enumerates nodes matching `kind`, mirroring OTP's `nodes/0,1`.
+    ///
+    /// # Panics
+    /// Panics if the internal peer or known-nodes lock is poisoned.
+    #[must_use]
+    pub fn nodes(&self, kind: CoreNodesKind) -> Vec<NodeName> {
+        match kind {
+            CoreNodesKind::This => vec![self.shared.local_name.clone()],
+            CoreNodesKind::Visible => {
+                let guard = self.shared.peers.lock().unwrap();
+                guard
+                    .iter()
+                    .filter(|(_, e)| e.handle.visible && !e.handle.is_closed())
+                    .map(|(n, _)| n.clone())
+                    .collect()
+            }
+            CoreNodesKind::Hidden => {
+                let guard = self.shared.peers.lock().unwrap();
+                guard
+                    .iter()
+                    .filter(|(_, e)| !e.handle.visible && !e.handle.is_closed())
+                    .map(|(n, _)| n.clone())
+                    .collect()
+            }
+            CoreNodesKind::Connected => {
+                let guard = self.shared.peers.lock().unwrap();
+                guard
+                    .iter()
+                    .filter(|(_, e)| !e.handle.is_closed())
+                    .map(|(n, _)| n.clone())
+                    .collect()
+            }
+            CoreNodesKind::Known => {
+                let mut set = self.shared.known_nodes.lock().unwrap().clone();
+                let guard = self.shared.peers.lock().unwrap();
+                for name in guard.keys() {
+                    set.insert(name.clone());
+                }
+                set.into_iter().collect()
+            }
+        }
+    }
+
+    /// Drains retained non-delivery [`CoreNodeEvent`]s.
+    ///
+    /// # Panics
+    /// Panics if the internal event queue lock is poisoned.
+    pub fn drain_events(&self) -> Vec<CoreNodeEvent> {
+        let mut guard = self.shared.events.lock().unwrap();
+        guard.drain(..).collect()
+    }
+
+    /// Updates `net_ticktime` on future and live peer connections.
+    ///
+    /// # Panics
+    /// Panics if the internal ticktime or peer table lock is poisoned.
+    pub async fn set_net_ticktime(&self, net_ticktime: Duration) {
+        let tick_intensity = self.shared.tick_intensity.load(Ordering::Acquire) as u32;
+        *self.shared.net_ticktime.lock().unwrap() = net_ticktime;
+        let txs: Vec<mpsc::Sender<CorePeerCmd>> = {
+            let guard = self.shared.peers.lock().unwrap();
+            guard.values().map(|e| e.handle.cmd_tx.clone()).collect()
+        };
+        for tx in txs {
+            let _ = tx
+                .send(CorePeerCmd::UpdateTicktime {
+                    net_ticktime,
+                    tick_intensity,
+                })
+                .await;
+        }
+    }
+
+    /// Binds the distribution TCP (or TLS) listener and registers with EPMD unless
+    /// `erl_dist_port` bypass is configured.
+    ///
+    /// # Errors
+    /// Returns [`CoreNodeError`] if already listening, TCP bind fails, or EPMD registration fails.
+    ///
+    /// # Panics
+    /// Panics if an internal listener, EPMD registration, or node creation lock is poisoned.
+    pub async fn listen(&self, bind_addr: SocketAddr) -> Result<SocketAddr, CoreNodeError> {
+        if self.listener.read().unwrap().is_some() {
+            return Err(CoreNodeError::AlreadyListening);
+        }
+        let target_addr = match self.erl_dist_port {
+            Some(port) => SocketAddr::new(bind_addr.ip(), port),
+            None => bind_addr,
+        };
+        let tcp_listener = TcpListener::bind(target_addr).await?;
+        let local_addr = tcp_listener.local_addr()?;
+
+        if self.erl_dist_port.is_none() {
+            let epmd = EpmdClient::new(self.epmd_addr);
+            let req = RegisterRequest {
+                name: self.shared.local_name.name().to_owned(),
+                port: local_addr.port(),
+                node_type: if self.shared.visible {
+                    NodeType::Normal
+                } else {
+                    NodeType::Hidden
+                },
+                protocol: Protocol::TcpIpv4,
+                highest_version: OUR_DIST_HIGH,
+                lowest_version: OUR_DIST_LOW,
+                extra: vec![],
+            };
+            let reg = epmd.register(&req).await?;
+            let assigned = reg.creation().max(1);
+            self.shared
+                .creation
+                .store(u64::from(assigned), Ordering::Release);
+            *self.epmd_reg.lock().unwrap() = Some(reg);
+        }
+
+        *self.listen_addr.write().unwrap() = Some(local_addr);
+        *self.listener.write().unwrap() = Some(Arc::new(tcp_listener));
+        Ok(local_addr)
+    }
+
+    /// Accepts and completes one inbound peer connection (`5`-step OTP 29 handshake).
+    ///
+    /// # Errors
+    /// Returns [`CoreNodeError`] if not listening, TCP accept fails, or handshake fails.
+    ///
+    /// # Panics
+    /// Panics if the internal listener lock is poisoned.
+    pub async fn accept_one(&self) -> Result<NodeName, CoreNodeError> {
+        let tcp_listener = {
+            let guard = self.listener.read().unwrap();
+            guard.as_ref().map(Arc::clone)
+        }
+        .ok_or(CoreNodeError::NotListening)?;
+
+        let (stream, _addr) = tcp_listener.accept().await?;
+        accept_socket_and_admit(
+            Arc::clone(&self.shared),
+            stream,
+            self.tls.as_ref(),
+            self.handshake_timeout,
+        )
+        .await
+    }
+
+    /// Connects to `peer` (OTP `net_kernel:connect_node/1`).
+    ///
+    /// Returns `Ok(true)` when connected (or connecting to self), or `Err` on failure.
+    ///
+    /// # Errors
+    /// Returns [`CoreNodeError`] if EPMD resolution, TCP/TLS connect, or handshake fails.
+    ///
+    /// # Panics
+    /// Panics if internal known-nodes, pending-dials, or peer locks are poisoned.
+    pub async fn connect_node(&self, peer: &NodeName) -> Result<bool, CoreNodeError> {
+        if *peer == self.shared.local_name || self.is_connected(peer) {
+            return Ok(true);
+        }
+        {
+            let mut known = self.shared.known_nodes.lock().unwrap();
+            known.insert(peer.clone());
+        }
+
+        let peer_port = if let Some(fixed_port) = self.erl_dist_port {
+            fixed_port
+        } else {
+            let epmd = EpmdClient::new(self.epmd_addr);
+            let resp = time::timeout(self.connect_timeout, epmd.port_please(peer.name()))
+                .await
+                .map_err(|_| EpmdTokioError::Timeout {
+                    stage: erly_epmd_tokio::TimeoutStage::Read,
+                })??;
+            match resp {
+                PortResponse::Found(reg) => reg.port,
+                PortResponse::NotFound { .. } => {
+                    return Err(CoreNodeError::PeerNotRegistered { peer: peer.clone() });
+                }
+            }
+        };
+
+        let peer_addr =
+            resolve_peer_socket_addr(peer.host(), peer_port, self.connect_timeout).await?;
+
+        {
+            self.shared
+                .pending_outbound_dials
+                .lock()
+                .unwrap()
+                .insert(peer.clone());
+        }
+        let dial_res = self.dial_and_handshake(peer, peer_addr).await;
+        {
+            self.shared
+                .pending_outbound_dials
+                .lock()
+                .unwrap()
+                .remove(peer);
+        }
+        let (stream, peer_info, negotiated_dflags, remainder) = dial_res?;
+
+        admit_connected_peer(
+            &self.shared,
+            stream,
+            peer_info,
+            negotiated_dflags,
+            remainder,
+            CorePeerDirection::Outbound,
+        );
+        Ok(true)
+    }
+
+    async fn dial_and_handshake(
+        &self,
+        peer: &NodeName,
+        peer_addr: SocketAddr,
+    ) -> Result<(CoreStream, PeerInfo, DFlags, Vec<u8>), CoreNodeError> {
+        let tcp = time::timeout(self.connect_timeout, TcpStream::connect(peer_addr))
+            .await
+            .map_err(|_| {
+                CoreNodeError::Io(std::io::Error::new(
+                    ErrorKind::TimedOut,
+                    "TCP connect timeout",
+                ))
+            })??;
+        let _ = tcp.set_nodelay(true);
+
+        let (stream, framing) = match &self.tls {
+            None => (CoreStream::Plain(tcp), Framing::Packet2),
+            Some(tls_cfg) => {
+                let client_cfg = tls_cfg.build_client_config()?;
+                let connector = TlsConnector::from(client_cfg);
+                let server_name =
+                    ServerName::try_from(peer.host().to_owned()).unwrap_or_else(|_| {
+                        ServerName::try_from("localhost".to_owned()).expect("valid fallback DNS")
+                    });
+                let tls_stream =
+                    time::timeout(self.handshake_timeout, connector.connect(server_name, tcp))
+                        .await
+                        .map_err(|_| {
+                            CoreNodeError::Io(std::io::Error::new(
+                                ErrorKind::TimedOut,
+                                "TLS connect handshake timeout",
+                            ))
+                        })??;
+                (
+                    CoreStream::Tls(Box::new(TlsStream::Client(tls_stream))),
+                    Framing::Packet4,
+                )
+            }
+        };
+
+        let cookie = self.cookie_for(peer);
+        let local_id = self.shared.handshake_identity(HandshakeRole::Initiator);
+        run_initiator_handshake(
+            stream,
+            local_id,
+            peer.clone(),
+            &cookie,
+            framing,
+            self.handshake_timeout,
+        )
+        .await
+    }
+
+    /// Disconnects `peer` cleanly (OTP `erlang:disconnect_node/1`).
+    ///
+    /// Returns `Ok(true)` if `peer` was connected and torn down, `Ok(false)` if not connected.
+    ///
+    /// # Errors
+    /// Returns [`CoreNodeError`] only on unexpected internal channel errors.
+    ///
+    /// # Panics
+    /// Panics if the internal peer table lock is poisoned.
+    pub async fn disconnect_node(&self, peer: &NodeName) -> Result<bool, CoreNodeError> {
+        let entry = { self.shared.peers.lock().unwrap().remove(peer) };
+        let Some(mut entry) = entry else {
+            return Ok(false);
+        };
+        let (done_tx, done_rx) = oneshot::channel();
+        let _ = entry
+            .handle
+            .cmd_tx
+            .send(CorePeerCmd::Shutdown {
+                cause: Some(CoreNodeDownCause::Disconnect),
+                done: Some(done_tx),
+            })
+            .await;
+        let _ = time::timeout(Duration::from_secs(2), done_rx).await;
+        if let Some(task) = entry.task.take() {
+            let _ = time::timeout(Duration::from_secs(2), task).await;
+        }
+        self.shared.notify_nodedown(
+            peer,
+            entry.handle.visible,
+            entry.handle.connection_id,
+            CoreNodeDownCause::Disconnect,
+        );
+        self.shared.push_node_event(CoreNodeEvent::NodeDown {
+            peer: peer.clone(),
+            cause: CoreNodeDownCause::Disconnect,
+        });
+        Ok(true)
+    }
+
+    /// Shuts down the listener, EPMD registration, and all active peer tasks.
+    ///
+    /// # Panics
+    /// Panics if internal listener, EPMD registration, or peer table locks are poisoned.
+    pub async fn shutdown(&self) {
+        *self.listener.write().unwrap() = None;
+        *self.epmd_reg.lock().unwrap() = None;
+
+        let entries: Vec<(NodeName, PeerPoolEntry)> = {
+            let mut guard = self.shared.peers.lock().unwrap();
+            core::mem::take(&mut *guard).into_iter().collect()
+        };
+        for (peer_name, mut entry) in entries {
+            let (done_tx, done_rx) = oneshot::channel();
+            let _ = entry
+                .handle
+                .cmd_tx
+                .send(CorePeerCmd::Shutdown {
+                    cause: Some(CoreNodeDownCause::Disconnect),
+                    done: Some(done_tx),
+                })
+                .await;
+            let _ = time::timeout(Duration::from_secs(2), done_rx).await;
+            if let Some(task) = entry.task.take() {
+                let _ = time::timeout(Duration::from_secs(2), task).await;
+            }
+            self.shared.notify_nodedown(
+                &peer_name,
+                entry.handle.visible,
+                entry.handle.connection_id,
+                CoreNodeDownCause::Disconnect,
+            );
+        }
+    }
+
+    // ========================================================================
+    // `net_kernel:monitor_nodes/1,2` & `erlang:monitor_node/2,3`
+    // ========================================================================
+
+    /// Subscribes or unsubscribes `subscriber_pid` for node lifecycle events
+    /// (`net_kernel:monitor_nodes/1,2`).
+    ///
+    /// # Panics
+    /// Panics if the internal subscriber lock is poisoned.
+    pub fn monitor_nodes(
+        &self,
+        subscriber_pid: RawWord,
+        flag: bool,
+        opts: CoreMonitorNodesOpts,
+    ) -> bool {
+        let mut guard = self.shared.subscribers.lock().unwrap();
+        if flag {
+            if guard.monitor_nodes.len() >= MAX_MONITOR_NODES_SUBS {
+                return false;
+            }
+            let already = guard
+                .monitor_nodes
+                .iter()
+                .any(|s| s.pid == subscriber_pid && s.opts == opts);
+            if !already {
+                guard.monitor_nodes.push(CoreMonitorNodesSub {
+                    pid: subscriber_pid,
+                    opts,
+                });
+            }
+            true
+        } else {
+            let before = guard.monitor_nodes.len();
+            guard
+                .monitor_nodes
+                .retain(|s| !(s.pid == subscriber_pid && s.opts == opts));
+            guard.monitor_nodes.len() != before
+        }
+    }
+
+    /// Subscribes or unsubscribes `subscriber_pid` for `{nodedown, Node}` notifications
+    /// (`erlang:monitor_node/2,3`).
+    ///
+    /// If `flag == true` and `node` is not connected (and `allow_passive_connect` is `false`),
+    /// immediately delivers `{nodedown, Node}` to `subscriber_pid`.
+    ///
+    /// # Panics
+    /// Panics if internal known-nodes or subscriber locks are poisoned.
+    pub fn monitor_node(&self, subscriber_pid: RawWord, node: &NodeName, flag: bool) -> bool {
+        if *node == self.shared.local_name {
+            return true;
+        }
+        {
+            self.shared.known_nodes.lock().unwrap().insert(node.clone());
+        }
+        if flag {
+            if !self.is_connected(node) {
+                let nodedown_atom = self.shared.atoms.intern("nodedown");
+                let node_atom = self.shared.atoms.intern(node.as_str());
+                let payload = build_inline_two_tuple(nodedown_atom, node_atom);
+                let _ = self.shared.dir.send_signal(
+                    subscriber_pid,
+                    SignalEnvelope::Message {
+                        from: RawWord::atom(node_atom),
+                        payload,
+                    },
+                );
+                return true;
+            }
+            let mut guard = self.shared.subscribers.lock().unwrap();
+            let count = guard
+                .monitor_node
+                .entry((subscriber_pid.0, node.clone()))
+                .or_insert(0);
+            *count = count.saturating_add(1);
+            true
+        } else {
+            let mut guard = self.shared.subscribers.lock().unwrap();
+            let key = (subscriber_pid.0, node.clone());
+            if let Some(count) = guard.monitor_node.get_mut(&key) {
+                if *count <= 1 {
+                    guard.monitor_node.remove(&key);
+                } else {
+                    *count -= 1;
+                }
+            }
+            true
+        }
+    }
+
+    /// Async `erlang:monitor_node/3` supporting `allow_passive_connect = true`.
+    ///
+    /// # Errors
+    /// Returns [`CoreNodeError`] only on unexpected transport error after `{nodedown, Node}` delivery.
+    pub async fn monitor_node_connect(
+        &self,
+        subscriber_pid: RawWord,
+        node: &NodeName,
+        flag: bool,
+        allow_passive_connect: bool,
+    ) -> bool {
+        if flag
+            && allow_passive_connect
+            && !self.is_connected(node)
+            && *node != self.shared.local_name
+        {
+            let _ = self.connect_node(node).await;
+        }
+        self.monitor_node(subscriber_pid, node, flag)
+    }
+
+    // ========================================================================
+    // Zero-AST Outbound Sends & Control Signals (`CoreDistPeer` Bridge)
+    // ========================================================================
+
+    fn get_peer_handle(&self, peer: &NodeName) -> Result<CorePeerHandle, CoreNodeError> {
+        let guard = self.shared.peers.lock().unwrap();
+        guard
+            .get(peer)
+            .map(|e| e.handle.clone())
+            .ok_or_else(|| CoreNodeError::NotConnected { peer: peer.clone() })
+    }
+
+    /// Sends a [`DetachedTerm`] to a remote PID (`DOP_SEND` / `DOP_SEND_TT`).
+    ///
+    /// # Errors
+    /// Returns [`CoreNodeError`] if peer is disconnected, backpressured, or channel closed.
+    pub fn send_detached_to_pid(
+        &self,
+        peer: &NodeName,
+        to_slot: NodeSlot,
+        remote_id_serial: u64,
+        payload: DetachedTerm,
+        trace_token: Option<DetachedTerm>,
+    ) -> Result<(), CoreNodeError> {
+        let handle = self.get_peer_handle(peer)?;
+        handle.enqueue_cmd(
+            CorePeerCmd::SendPid {
+                to_slot,
+                remote_id_serial,
+                payload,
+                trace_token,
+            },
+            true,
+        )
+    }
+
+    /// Sends a term from `src` (`TurnRead` / `&HeapMut`) to a remote PID (`DOP_SEND`).
+    ///
+    /// # Errors
+    /// Returns [`CoreNodeError`] if `to_remote_pid` is not an external pid or peer queue is full.
+    pub fn send_to_pid(
+        &self,
+        peer: &NodeName,
+        src: &impl dreamvm_core_heap::etf_wire::RawWordSource,
+        to_remote_pid: RawWord,
+        payload: RawWord,
+        trace_token: Option<RawWord>,
+    ) -> Result<(), CoreNodeError> {
+        let (to_slot, remote_id_serial) = read_external_pid_from_source(src, to_remote_pid)?;
+        let det_payload = copy_from_source_to_detached(src, payload)?;
+        let det_tok = match trace_token {
+            Some(tok) => Some(copy_from_source_to_detached(src, tok)?),
+            None => None,
+        };
+        self.send_detached_to_pid(peer, to_slot, remote_id_serial, det_payload, det_tok)
+    }
+
+    /// Sends a [`DetachedTerm`] to a registered name on `peer` (`DOP_REG_SEND` / `DOP_REG_SEND_TT`).
+    ///
+    /// # Errors
+    /// Returns [`CoreNodeError`] if peer is disconnected or backpressured.
+    pub fn reg_send_detached(
+        &self,
+        peer: &NodeName,
+        from_local_pid: RawWord,
+        to_name_atom: u32,
+        payload: DetachedTerm,
+        trace_token: Option<DetachedTerm>,
+    ) -> Result<(), CoreNodeError> {
+        let handle = self.get_peer_handle(peer)?;
+        handle.enqueue_cmd(
+            CorePeerCmd::RegSend {
+                from_local_pid,
+                to_name_atom,
+                payload,
+                trace_token,
+            },
+            true,
+        )
+    }
+
+    /// Sends a term from `src` (`TurnRead` / `&HeapMut`) to `{RegName, Peer}` (`DOP_REG_SEND`).
+    ///
+    /// # Errors
+    /// Returns [`CoreNodeError`] if term encoding fails or peer queue is full.
+    pub fn reg_send(
+        &self,
+        peer: &NodeName,
+        from_local_pid: RawWord,
+        to_name_atom: u32,
+        src: &impl dreamvm_core_heap::etf_wire::RawWordSource,
+        payload: RawWord,
+        trace_token: Option<RawWord>,
+    ) -> Result<(), CoreNodeError> {
+        let det_payload = copy_from_source_to_detached(src, payload)?;
+        let det_tok = match trace_token {
+            Some(tok) => Some(copy_from_source_to_detached(src, tok)?),
+            None => None,
+        };
+        self.reg_send_detached(peer, from_local_pid, to_name_atom, det_payload, det_tok)
+    }
+
+    /// Sends `DOP_LINK (1)` establishing a cross-node link.
+    ///
+    /// # Errors
+    /// Returns [`CoreNodeError`] if `peer` is not connected.
+    pub fn link(
+        &self,
+        peer: &NodeName,
+        from_local_pid: RawWord,
+        to_slot: NodeSlot,
+        remote_id_serial: u64,
+    ) -> Result<(), CoreNodeError> {
+        let handle = self.get_peer_handle(peer)?;
+        handle.enqueue_cmd(
+            CorePeerCmd::Link {
+                from_local_pid,
+                to_slot,
+                remote_id_serial,
+            },
+            false,
+        )
+    }
+
+    /// Sends `DOP_UNLINK_ID (35)`.
+    ///
+    /// # Errors
+    /// Returns [`CoreNodeError`] if `peer` is not connected.
+    pub fn unlink_id(
+        &self,
+        peer: &NodeName,
+        unlink_id: u64,
+        from_local_pid: RawWord,
+        to_slot: NodeSlot,
+        remote_id_serial: u64,
+    ) -> Result<(), CoreNodeError> {
+        let handle = self.get_peer_handle(peer)?;
+        handle.enqueue_cmd(
+            CorePeerCmd::UnlinkId {
+                unlink_id,
+                from_local_pid,
+                to_slot,
+                remote_id_serial,
+            },
+            false,
+        )
+    }
+
+    /// Sends `DOP_MONITOR_P (19)` targeting a remote PID or registered name.
+    ///
+    /// # Errors
+    /// Returns [`CoreNodeError`] if `peer` is not connected.
+    pub fn monitor_p(
+        &self,
+        peer: &NodeName,
+        watcher_local_pid: RawWord,
+        target: CoreMonitorTarget,
+        mon_ref_id: u64,
+    ) -> Result<(), CoreNodeError> {
+        let handle = self.get_peer_handle(peer)?;
+        handle.enqueue_cmd(
+            CorePeerCmd::MonitorP {
+                watcher_local_pid,
+                target,
+                mon_ref_id,
+            },
+            false,
+        )
+    }
+
+    /// Sends `DOP_DEMONITOR_P (20)`.
+    ///
+    /// # Errors
+    /// Returns [`CoreNodeError`] if `peer` is not connected.
+    pub fn demonitor_p(
+        &self,
+        peer: &NodeName,
+        watcher_local_pid: RawWord,
+        target: CoreMonitorTarget,
+        mon_ref_id: u64,
+    ) -> Result<(), CoreNodeError> {
+        let handle = self.get_peer_handle(peer)?;
+        handle.enqueue_cmd(
+            CorePeerCmd::DemonitorP {
+                watcher_local_pid,
+                target,
+                mon_ref_id,
+            },
+            false,
+        )
+    }
+
+    /// Sends `DOP_EXIT` / `DOP_PAYLOAD_EXIT`.
+    ///
+    /// # Errors
+    /// Returns [`CoreNodeError`] if `peer` is not connected.
+    pub fn exit(
+        &self,
+        peer: &NodeName,
+        from_local_pid: RawWord,
+        to_slot: NodeSlot,
+        remote_id_serial: u64,
+        reason: DetachedTerm,
+    ) -> Result<(), CoreNodeError> {
+        let handle = self.get_peer_handle(peer)?;
+        handle.enqueue_cmd(
+            CorePeerCmd::Exit {
+                from_local_pid,
+                to_slot,
+                remote_id_serial,
+                reason,
+            },
+            false,
+        )
+    }
+
+    /// Sends `DOP_EXIT2` / `DOP_PAYLOAD_EXIT2`.
+    ///
+    /// # Errors
+    /// Returns [`CoreNodeError`] if `peer` is not connected.
+    pub fn exit2(
+        &self,
+        peer: &NodeName,
+        from_local_pid: RawWord,
+        to_slot: NodeSlot,
+        remote_id_serial: u64,
+        reason: DetachedTerm,
+    ) -> Result<(), CoreNodeError> {
+        let handle = self.get_peer_handle(peer)?;
+        handle.enqueue_cmd(
+            CorePeerCmd::Exit2 {
+                from_local_pid,
+                to_slot,
+                remote_id_serial,
+                reason,
+            },
+            false,
+        )
+    }
+
+    /// Sends `DOP_ALIAS_SEND (33)`.
+    ///
+    /// # Errors
+    /// Returns [`CoreNodeError`] if `peer` is not connected or backpressured.
+    pub fn alias_send(
+        &self,
+        peer: &NodeName,
+        from_local_pid: RawWord,
+        remote_alias_ref: RemoteWireRef,
+        payload: DetachedTerm,
+    ) -> Result<(), CoreNodeError> {
+        let handle = self.get_peer_handle(peer)?;
+        handle.enqueue_cmd(
+            CorePeerCmd::AliasSend {
+                from_local_pid,
+                remote_alias_ref,
+                payload,
+            },
+            true,
+        )
+    }
+
+    /// Sends `DOP_SPAWN_REQUEST (29)`.
+    ///
+    /// # Errors
+    /// Returns [`CoreNodeError`] if `peer` is not connected or backpressured.
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_request(
+        &self,
+        peer: &NodeName,
+        req_ref_id: u64,
+        from_local_pid: RawWord,
+        group_leader: RawWord,
+        mod_atom: u32,
+        fun_atom: u32,
+        arity: u8,
+        opts_list: DetachedTerm,
+        arg_list: DetachedTerm,
+    ) -> Result<(), CoreNodeError> {
+        let handle = self.get_peer_handle(peer)?;
+        handle.enqueue_cmd(
+            CorePeerCmd::SpawnRequest {
+                req_ref_id,
+                from_local_pid,
+                group_leader,
+                mod_atom,
+                fun_atom,
+                arity,
+                opts_list,
+                arg_list,
+            },
+            true,
+        )
+    }
+
+    /// Sends `DOP_SPAWN_REPLY (31)`.
+    ///
+    /// # Errors
+    /// Returns [`CoreNodeError`] if `peer` is not connected.
+    pub fn spawn_reply(
+        &self,
+        peer: &NodeName,
+        remote_req_ref: RemoteWireRef,
+        to_slot: NodeSlot,
+        to_id_serial: u64,
+        flags: u64,
+        result: Result<RawWord, u32>,
+    ) -> Result<(), CoreNodeError> {
+        let handle = self.get_peer_handle(peer)?;
+        handle.enqueue_cmd(
+            CorePeerCmd::SpawnReply {
+                remote_req_ref,
+                to_slot,
+                to_id_serial,
+                flags,
+                result,
+            },
+            false,
+        )
+    }
+
+    /// Broadcasts local process termination across all connected peers so remote links and
+    /// inbound monitors receive `DOP_PAYLOAD_EXIT` / `DOP_PAYLOAD_MONITOR_P_EXIT`.
+    ///
+    /// # Panics
+    /// Panics if the internal peer table lock is poisoned.
+    pub fn notify_local_process_exit(&self, local_pid: RawWord, reason: DetachedTerm) {
+        let handles: Vec<CorePeerHandle> = {
+            let guard = self.shared.peers.lock().unwrap();
+            guard.values().map(|e| e.handle.clone()).collect()
+        };
+        for h in handles {
+            let _ = h.enqueue_cmd(
+                CorePeerCmd::NotifyLocalProcessExit {
+                    local_pid,
+                    reason: reason.clone(),
+                },
+                false,
+            );
+        }
+    }
+}
+
+// ============================================================================
+// CoreDistributionRuntime
+// ============================================================================
+
+/// Runtime ownership wrapper combining [`CoreDreamNode`], optional [`EpmdLease`], and
+/// the background inbound accept task.
+#[must_use = "keep CoreDistributionRuntime alive while serving distribution"]
+pub struct CoreDistributionRuntime {
+    node: CoreDreamNode,
+    epmd_lease: Option<EpmdLease>,
+    accept_stop: watch::Sender<bool>,
+    accept_task: Option<JoinHandle<()>>,
+}
+
+impl CoreDistributionRuntime {
+    /// Starts an inbound accept loop around `node` and optional `epmd_lease`.
+    ///
+    /// Call [`CoreDreamNode::listen`] before calling this constructor, or use
+    /// [`Self::start_with_epmd`].
+    ///
+    /// # Errors
+    /// Returns [`CoreNodeError::NotListening`] if `node` has no bound listener.
+    ///
+    /// # Panics
+    /// Panics if the internal listener lock is poisoned.
+    pub fn start(
+        node: CoreDreamNode,
+        epmd_lease: Option<EpmdLease>,
+    ) -> Result<Self, CoreNodeError> {
+        let tcp_listener = {
+            let guard = node.listener.read().unwrap();
+            guard.as_ref().map(Arc::clone)
+        }
+        .ok_or(CoreNodeError::NotListening)?;
+
+        let (accept_stop, mut stop_rx) = watch::channel(false);
+        let shared = Arc::clone(&node.shared);
+        let tls = node.tls.clone();
+        let handshake_timeout = node.handshake_timeout;
+
+        let accept_task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    changed = stop_rx.changed() => {
+                        if changed.is_err() || *stop_rx.borrow() {
+                            break;
+                        }
+                    }
+                    accepted = tcp_listener.accept() => {
+                        match accepted {
+                            Ok((stream, _)) => {
+                                let s = Arc::clone(&shared);
+                                let t = tls.clone();
+                                tokio::spawn(async move {
+                                    let _ = accept_socket_and_admit(s, stream, t.as_ref(), handshake_timeout).await;
+                                });
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                }
+            }
+        });
+
+        Ok(Self {
+            node,
+            epmd_lease,
+            accept_stop,
+            accept_task: Some(accept_task),
+        })
+    }
+
+    /// Binds `node` to `listen_addr`, registers with `epmd_lease`, and spawns the accept loop.
+    ///
+    /// # Errors
+    /// Returns [`CoreNodeError`] if listening fails.
+    pub async fn start_with_epmd(
+        node: CoreDreamNode,
+        listen_addr: SocketAddr,
+        epmd_lease: Option<EpmdLease>,
+    ) -> Result<Self, CoreNodeError> {
+        let node = if let Some(ref lease) = epmd_lease {
+            node.with_epmd(lease.address())
+        } else {
+            node
+        };
+        node.listen(listen_addr).await?;
+        Self::start(node, epmd_lease)
+    }
+
+    /// Borrows the underlying [`CoreDreamNode`].
+    #[must_use]
+    pub fn node(&self) -> &CoreDreamNode {
+        &self.node
+    }
+
+    /// Borrows the optional [`EpmdLease`].
+    #[must_use]
+    pub fn epmd_lease(&self) -> Option<&EpmdLease> {
+        self.epmd_lease.as_ref()
+    }
+
+    /// Phase 1 shutdown: stops accepting new inbound connections while keeping existing peers live.
+    pub async fn begin_shutdown(&mut self) {
+        let _ = self.accept_stop.send(true);
+        if let Some(task) = self.accept_task.take() {
+            task.abort();
+            let _ = task.await;
+        }
+    }
+
+    /// Phase 2 shutdown: disconnects all peers, unregisters EPMD, and stops any owned [`EpmdLease`].
+    pub async fn finish_shutdown(mut self) {
+        self.begin_shutdown().await;
+        self.node.shutdown().await;
+        if let Some(lease) = self.epmd_lease.take() {
+            lease.shutdown().await;
+        }
+    }
+}
+
+impl Drop for CoreDistributionRuntime {
+    fn drop(&mut self) {
+        let _ = self.accept_stop.send(true);
+        if let Some(task) = self.accept_task.take() {
+            task.abort();
+        }
+    }
+}
+
+// ============================================================================
+// Handshake Drivers & Peer Admission
+// ============================================================================
+
+async fn resolve_peer_socket_addr(
+    host: &str,
+    port: u16,
+    timeout: Duration,
+) -> Result<SocketAddr, CoreNodeError> {
+    if let Ok(addr) = format!("{host}:{port}").parse::<SocketAddr>() {
+        return Ok(addr);
+    }
+    let mut addrs = time::timeout(timeout, tokio::net::lookup_host((host, port)))
+        .await
+        .map_err(|_| CoreNodeError::ResolveFailed {
+            host: host.to_owned(),
+            port,
+            reason: "DNS resolution timeout".to_owned(),
+        })?
+        .map_err(|e| CoreNodeError::ResolveFailed {
+            host: host.to_owned(),
+            port,
+            reason: e.to_string(),
+        })?;
+    addrs
+        .find(SocketAddr::is_ipv4)
+        .ok_or_else(|| CoreNodeError::ResolveFailed {
+            host: host.to_owned(),
+            port,
+            reason: "no IPv4 address resolved".to_owned(),
+        })
+}
+
+async fn accept_socket_and_admit(
+    shared: Arc<CoreSharedState>,
+    tcp: TcpStream,
+    tls: Option<&CoreTlsConfig>,
+    handshake_timeout: Duration,
+) -> Result<NodeName, CoreNodeError> {
+    let _ = tcp.set_nodelay(true);
+    let (stream, framing) = match tls {
+        None => (CoreStream::Plain(tcp), Framing::Packet2),
+        Some(tls_cfg) => {
+            let server_cfg = tls_cfg.build_server_config()?;
+            let acceptor = TlsAcceptor::from(server_cfg);
+            let tls_stream = time::timeout(handshake_timeout, acceptor.accept(tcp))
+                .await
+                .map_err(|_| {
+                    CoreNodeError::Io(std::io::Error::new(
+                        ErrorKind::TimedOut,
+                        "TLS accept handshake timeout",
+                    ))
+                })??;
+            (
+                CoreStream::Tls(Box::new(TlsStream::Server(tls_stream))),
+                Framing::Packet4,
+            )
+        }
+    };
+
+    let local_id = shared.handshake_identity(HandshakeRole::Acceptor);
+    let (stream, peer_info, negotiated_dflags, remainder) =
+        run_acceptor_handshake(stream, local_id, &shared, framing, handshake_timeout).await?;
+
+    let peer_name = peer_info.name.clone();
+    admit_connected_peer(
+        &shared,
+        stream,
+        peer_info,
+        negotiated_dflags,
+        remainder,
+        CorePeerDirection::Inbound,
+    );
+    Ok(peer_name)
+}
+
+async fn run_initiator_handshake(
+    mut stream: CoreStream,
+    local: HandshakeIdentity,
+    peer: NodeName,
+    cookie: &str,
+    framing: Framing,
+    hs_timeout: Duration,
+) -> Result<(CoreStream, PeerInfo, DFlags, Vec<u8>), CoreNodeError> {
+    let (mut handshake, initial_bytes) = Handshake::initiate(local, peer, cookie, 0, framing);
+    write_all_stream(&mut stream, &initial_bytes, hs_timeout).await?;
+
+    let mut read_buf = [0u8; 4096];
+    let mut missing_flags = DFlags::from_bits(0);
+
+    let (peer_info, negotiated_flags) = 'hs: loop {
+        let n = read_stream(&mut stream, &mut read_buf, hs_timeout).await?;
+        if n == 0 {
+            return Err(CoreNodeError::HandshakeFailed(
+                "EOF during initiator handshake".to_owned(),
+            ));
+        }
+        let slice = read_buf.get(..n).unwrap_or(&[]);
+        let mut events: VecDeque<HandshakeEvent> = handshake.feed_bytes(slice).into();
+        while let Some(event) = events.pop_front() {
+            match event {
+                HandshakeEvent::WriteBytes(bytes) => {
+                    write_all_stream(&mut stream, &bytes, hs_timeout).await?;
+                }
+                HandshakeEvent::HandshakeComplete {
+                    peer,
+                    negotiated_flags,
+                } => break 'hs (peer, negotiated_flags),
+                HandshakeEvent::AuthFailed { stage } => {
+                    return Err(CoreNodeError::AuthFailed { stage });
+                }
+                HandshakeEvent::MissingMandatoryFlag { flag } => {
+                    missing_flags = DFlags::from_bits(missing_flags.bits() | flag.bits());
+                }
+                HandshakeEvent::FlagNegotiationFailed { .. } => {
+                    return Err(CoreNodeError::MissingMandatoryFlags {
+                        missing: missing_flags,
+                    });
+                }
+                HandshakeEvent::StatusAlive { .. } => {
+                    for rev in handshake.resolve_alive(true) {
+                        match rev {
+                            HandshakeEvent::WriteBytes(bytes) => {
+                                write_all_stream(&mut stream, &bytes, hs_timeout).await?;
+                            }
+                            HandshakeEvent::Closed { reason } => {
+                                return Err(map_hs_close_reason(reason));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                HandshakeEvent::Closed { reason } => {
+                    return Err(map_hs_close_reason(reason));
+                }
+                HandshakeEvent::UnsupportedVersion { peer_supports } => {
+                    return Err(CoreNodeError::HandshakeFailed(format!(
+                        "unsupported distribution version {peer_supports:?}"
+                    )));
+                }
+                _ => {}
+            }
+        }
+    };
+
+    let (_, remainder) = handshake
+        .into_connection_with_remainder()
+        .map_err(|_| CoreNodeError::HandshakeFailed("incomplete handshake".to_owned()))?;
+    Ok((stream, peer_info, negotiated_flags, remainder))
+}
+
+async fn run_acceptor_handshake(
+    mut stream: CoreStream,
+    local: HandshakeIdentity,
+    shared: &CoreSharedState,
+    framing: Framing,
+    hs_timeout: Duration,
+) -> Result<(CoreStream, PeerInfo, DFlags, Vec<u8>), CoreNodeError> {
+    let mut handshake = Handshake::accept(local, "", framing).with_deferred_accept_cookie();
+    let mut read_buf = [0u8; 4096];
+    let mut missing_flags = DFlags::from_bits(0);
+    let mut checked_simultaneous = false;
+
+    let (peer_info, negotiated_flags) = 'hs: loop {
+        let n = read_stream(&mut stream, &mut read_buf, hs_timeout).await?;
+        if n == 0 {
+            return Err(CoreNodeError::HandshakeFailed(
+                "EOF during acceptor handshake".to_owned(),
+            ));
+        }
+        let slice = read_buf.get(..n).unwrap_or(&[]);
+        let mut events: VecDeque<HandshakeEvent> = handshake.feed_bytes(slice).into();
+        while let Some(event) = events.pop_front() {
+            match event {
+                HandshakeEvent::WriteBytes(bytes) => {
+                    write_all_stream(&mut stream, &bytes, hs_timeout).await?;
+                }
+                HandshakeEvent::CookieSelection { peer } => {
+                    if !checked_simultaneous {
+                        checked_simultaneous = true;
+                        let pending = shared
+                            .pending_outbound_dials
+                            .lock()
+                            .unwrap()
+                            .contains(&peer);
+                        if pending {
+                            handshake.mark_allow_simultaneous();
+                        }
+                    }
+                    let cookie = shared.cookies.read().unwrap().cookie_for(&peer);
+                    events.extend(handshake.resolve_accept_cookie(Ok(Some(cookie))));
+                }
+                HandshakeEvent::HandshakeComplete {
+                    peer,
+                    negotiated_flags,
+                } => break 'hs (peer, negotiated_flags),
+                HandshakeEvent::AuthFailed { stage } => {
+                    return Err(CoreNodeError::AuthFailed { stage });
+                }
+                HandshakeEvent::MissingMandatoryFlag { flag } => {
+                    missing_flags = DFlags::from_bits(missing_flags.bits() | flag.bits());
+                }
+                HandshakeEvent::FlagNegotiationFailed { .. } => {
+                    return Err(CoreNodeError::MissingMandatoryFlags {
+                        missing: missing_flags,
+                    });
+                }
+                HandshakeEvent::Closed { reason } => {
+                    return Err(map_hs_close_reason(reason));
+                }
+                HandshakeEvent::UnsupportedVersion { peer_supports } => {
+                    return Err(CoreNodeError::HandshakeFailed(format!(
+                        "unsupported distribution version {peer_supports:?}"
+                    )));
+                }
+                _ => {}
+            }
+        }
+    };
+
+    let (_, remainder) = handshake
+        .into_connection_with_remainder()
+        .map_err(|_| CoreNodeError::HandshakeFailed("incomplete handshake".to_owned()))?;
+    Ok((stream, peer_info, negotiated_flags, remainder))
+}
+
+async fn read_stream(
+    stream: &mut CoreStream,
+    buf: &mut [u8],
+    timeout: Duration,
+) -> Result<usize, CoreNodeError> {
+    let fut = async {
+        match stream {
+            CoreStream::Plain(tcp) => tcp.read(buf).await,
+            CoreStream::Tls(tls) => tls.read(buf).await,
+        }
+    };
+    Ok(time::timeout(timeout, fut).await.map_err(|_| {
+        CoreNodeError::Io(std::io::Error::new(
+            ErrorKind::TimedOut,
+            "handshake read timeout",
+        ))
+    })??)
+}
+
+async fn write_all_stream(
+    stream: &mut CoreStream,
+    buf: &[u8],
+    timeout: Duration,
+) -> Result<(), CoreNodeError> {
+    let fut = async {
+        match stream {
+            CoreStream::Plain(tcp) => tcp.write_all(buf).await,
+            CoreStream::Tls(tls) => tls.write_all(buf).await,
+        }
+    };
+    time::timeout(timeout, fut).await.map_err(|_| {
+        CoreNodeError::Io(std::io::Error::new(
+            ErrorKind::TimedOut,
+            "handshake write timeout",
+        ))
+    })??;
+    Ok(())
+}
+
+fn map_hs_close_reason(reason: CloseReason) -> CoreNodeError {
+    CoreNodeError::HandshakeFailed(format!("closed during handshake: {reason:?}"))
+}
+
+// ============================================================================
+// Peer Task & Non-Blocking Wire Framing Bridge
+// ============================================================================
+
+fn admit_connected_peer(
+    shared: &Arc<CoreSharedState>,
+    stream: CoreStream,
+    peer_info: PeerInfo,
+    negotiated_dflags: DFlags,
+    remainder: Vec<u8>,
+    direction: CorePeerDirection,
+) -> bool {
+    let peer_name = peer_info.name.clone();
+    let peer_creation = peer_info.creation;
+    let visible = negotiated_dflags.contains(DFlag::Published);
+    let net_ticktime = *shared.net_ticktime.lock().unwrap();
+    let tick_intensity = (shared.tick_intensity.load(Ordering::Acquire) as u32).max(1);
+    let max_tx_queue_bytes = shared.max_tx_queue_bytes.load(Ordering::Acquire);
+
+    enum AdmitDecision {
+        RejectIncoming,
+        Accept {
+            displaced: Option<PeerPoolEntry>,
+            emit_nodeup: bool,
+        },
+    }
+
+    let core_peer = CoreDistPeer::new(
+        shared.vm_identity(),
+        peer_name.as_str(),
+        peer_creation,
+        negotiated_dflags,
+        &shared.atoms,
+        &shared.nodes,
+    );
+    let peer_slot = core_peer.peer_slot;
+    let conn_id = shared.next_conn_id.fetch_add(1, Ordering::AcqRel);
+    let tx_queued_bytes = Arc::new(AtomicUsize::new(0));
+    let closed = Arc::new(AtomicBool::new(false));
+    let (cmd_tx, cmd_rx) = mpsc::channel(MAX_PEER_CMD_QUEUE);
+
+    let handle = CorePeerHandle {
+        peer_name: peer_name.clone(),
+        connection_id: conn_id,
+        peer_slot,
+        peer_creation,
+        direction,
+        visible,
+        negotiated_dflags,
+        max_tx_queue_bytes,
+        tx_queued_bytes: Arc::clone(&tx_queued_bytes),
+        closed: Arc::clone(&closed),
+        cmd_tx,
+    };
+
+    let decision = {
+        let mut peers = shared.peers.lock().unwrap();
+        if let Some(existing) = peers.get(&peer_name)
+            && existing.handle.direction != direction
+            && !shared.incoming_wins_simultaneous(&peer_name, direction)
+        {
+            drop(stream);
+            AdmitDecision::RejectIncoming
+        } else {
+            let displaced = peers.remove(&peer_name);
+            let emit_nodeup = displaced.is_none();
+            let shared_task = Arc::clone(shared);
+            let peer_name_task = peer_name.clone();
+            let task = tokio::spawn(async move {
+                run_core_peer_task(
+                    shared_task,
+                    peer_name_task,
+                    conn_id,
+                    visible,
+                    stream,
+                    core_peer,
+                    remainder,
+                    cmd_rx,
+                    tx_queued_bytes,
+                    closed,
+                    net_ticktime,
+                    tick_intensity,
+                )
+                .await;
+            });
+            peers.insert(
+                peer_name.clone(),
+                PeerPoolEntry {
+                    handle,
+                    task: Some(task),
+                },
+            );
+            AdmitDecision::Accept {
+                displaced,
+                emit_nodeup,
+            }
+        }
+    };
+
+    match decision {
+        AdmitDecision::RejectIncoming => false,
+        AdmitDecision::Accept {
+            displaced,
+            emit_nodeup,
+        } => {
+            if let Some(old) = displaced {
+                let _ = old.handle.cmd_tx.try_send(CorePeerCmd::Shutdown {
+                    cause: None,
+                    done: None,
+                });
+            }
+            {
+                shared.known_nodes.lock().unwrap().insert(peer_name.clone());
+            }
+            if emit_nodeup {
+                shared.notify_nodeup(&peer_name, visible, conn_id);
+                shared.push_node_event(CoreNodeEvent::NodeUp {
+                    peer: peer_name,
+                    visible,
+                    connection_id: conn_id,
+                });
+            }
+            true
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_core_peer_task(
+    shared: Arc<CoreSharedState>,
+    peer_name: NodeName,
+    connection_id: u64,
+    visible: bool,
+    stream: CoreStream,
+    mut core_peer: CoreDistPeer,
+    remainder: Vec<u8>,
+    mut cmd_rx: mpsc::Receiver<CorePeerCmd>,
+    tx_queued_bytes: Arc<AtomicUsize>,
+    closed: Arc<AtomicBool>,
+    mut net_ticktime: Duration,
+    mut tick_intensity: u32,
+) {
+    let (mut rd, mut wr) = stream.into_split();
+    let mut rx_buf: Vec<u8> = remainder;
+    let mut read_scratch = vec![0u8; 64 * 1024];
+    let mut pending_tx: Vec<u8> = Vec::new();
+    let mut pending_tx_off: usize = 0;
+
+    let mut tick_interval = compute_tick_interval(net_ticktime, tick_intensity);
+    let mut last_write_at = Instant::now();
+    let mut next_tick_at = last_write_at + tick_interval;
+    let mut not_responding_at = Instant::now() + net_ticktime;
+    let mut bytes_received_total: u64 = 0;
+    let mut bytes_received_at_last_tick: u64 = 0;
+
+    let mut exit_cause: Option<CoreNodeDownCause> = Some(CoreNodeDownCause::ConnectionClosed);
+    let mut shutdown_done: Option<oneshot::Sender<()>> = None;
+
+    // Process any post-handshake remainder pipelined with challenge_ack.
+    if !rx_buf.is_empty()
+        && let Err(cause) = process_inbound_rx_buf(&shared, &peer_name, &mut core_peer, &mut rx_buf)
+    {
+        exit_cause = Some(cause);
+        finalize_peer_exit(
+            &shared,
+            &peer_name,
+            connection_id,
+            visible,
+            &mut core_peer,
+            exit_cause,
+            &closed,
+            &tx_queued_bytes,
+            &mut wr,
+            shutdown_done,
+        )
+        .await;
+        return;
+    }
+
+    loop {
+        if pending_tx_off >= pending_tx.len() {
+            pending_tx.clear();
+            pending_tx_off = 0;
+            if let Some(frame) = core_peer.pop_next_wire_frame() {
+                pending_tx = frame;
+            }
+        }
+        update_tx_gauge(&core_peer, &pending_tx, pending_tx_off, &tx_queued_bytes);
+
+        let has_pending_tx = pending_tx_off < pending_tx.len();
+        let next_deadline = next_tick_at.min(not_responding_at);
+
+        tokio::select! {
+            biased;
+
+            cmd_opt = cmd_rx.recv() => {
+                let Some(cmd) = cmd_opt else {
+                    exit_cause = Some(CoreNodeDownCause::ConnectionClosed);
+                    break;
+                };
+                match cmd {
+                    CorePeerCmd::Shutdown { cause, done } => {
+                        exit_cause = cause;
+                        shutdown_done = done;
+                        break;
+                    }
+                    CorePeerCmd::UpdateTicktime {
+                        net_ticktime: next_nt,
+                        tick_intensity: next_ti,
+                    } => {
+                        net_ticktime = next_nt;
+                        tick_intensity = next_ti.max(1);
+                        tick_interval = compute_tick_interval(net_ticktime, tick_intensity);
+                        let now = Instant::now();
+                        next_tick_at = now + tick_interval;
+                        not_responding_at = now + net_ticktime;
+                    }
+                    other => {
+                        let _ = apply_peer_cmd(&shared, &mut core_peer, other);
+                    }
+                }
+                while let Ok(cmd) = cmd_rx.try_recv() {
+                    match cmd {
+                        CorePeerCmd::Shutdown { cause, done } => {
+                            exit_cause = cause;
+                            shutdown_done = done;
+                            break;
+                        }
+                        CorePeerCmd::UpdateTicktime {
+                            net_ticktime: next_nt,
+                            tick_intensity: next_ti,
+                        } => {
+                            net_ticktime = next_nt;
+                            tick_intensity = next_ti.max(1);
+                            tick_interval = compute_tick_interval(net_ticktime, tick_intensity);
+                            let now = Instant::now();
+                            next_tick_at = now + tick_interval;
+                            not_responding_at = now + net_ticktime;
+                        }
+                        other => {
+                            let _ = apply_peer_cmd(&shared, &mut core_peer, other);
+                        }
+                    }
+                }
+                if shutdown_done.is_some() {
+                    break;
+                }
+            }
+
+            write_res = async {
+                let slice = pending_tx.get(pending_tx_off..).unwrap_or(&[]);
+                wr.write_some(slice).await
+            }, if has_pending_tx => {
+                match write_res {
+                    Ok(0) => {
+                        exit_cause = Some(CoreNodeDownCause::ConnectionClosed);
+                        break;
+                    }
+                    Ok(n) => {
+                        pending_tx_off += n;
+                        let now = Instant::now();
+                        last_write_at = now;
+                        next_tick_at = now + tick_interval;
+                    }
+                    Err(_) => {
+                        let only_tick = pending_tx.get(pending_tx_off..) == Some(&[0, 0, 0, 0][..]);
+                        exit_cause = Some(if only_tick {
+                            CoreNodeDownCause::SendNetTickFailed
+                        } else {
+                            CoreNodeDownCause::ConnectionClosed
+                        });
+                        break;
+                    }
+                }
+            }
+
+            read_res = rd.read(&mut read_scratch) => {
+                match read_res {
+                    Ok(0) => {
+                        exit_cause = Some(CoreNodeDownCause::ConnectionClosed);
+                        break;
+                    }
+                    Ok(n) => {
+                        let now = Instant::now();
+                        not_responding_at = now + net_ticktime;
+                        bytes_received_total = bytes_received_total.saturating_add(n as u64);
+                        if let Some(chunk) = read_scratch.get(..n) {
+                            rx_buf.extend_from_slice(chunk);
+                        }
+                        if let Err(cause) = process_inbound_rx_buf(&shared, &peer_name, &mut core_peer, &mut rx_buf) {
+                            exit_cause = Some(cause);
+                            break;
+                        }
+                    }
+                    Err(_) => {
+                        exit_cause = Some(CoreNodeDownCause::ConnectionClosed);
+                        break;
+                    }
+                }
+            }
+
+            _ = time::sleep_until(tokio::time::Instant::from_std(next_deadline)) => {
+                let now = Instant::now();
+                if now >= not_responding_at {
+                    exit_cause = Some(CoreNodeDownCause::NetTickTimeout);
+                    break;
+                }
+                if now >= next_tick_at {
+                    let should_tick = if visible {
+                        now.saturating_duration_since(last_write_at) >= tick_interval
+                            && !has_pending_tx
+                            && core_peer.tx_queue.is_empty()
+                    } else {
+                        bytes_received_total == bytes_received_at_last_tick
+                            || now.saturating_duration_since(last_write_at) >= tick_interval
+                    };
+                    if should_tick {
+                        core_peer.queue_heartbeat_tick();
+                        bytes_received_at_last_tick = bytes_received_total;
+                    }
+                    next_tick_at = now + tick_interval;
+                }
+            }
+        }
+    }
+
+    finalize_peer_exit(
+        &shared,
+        &peer_name,
+        connection_id,
+        visible,
+        &mut core_peer,
+        exit_cause,
+        &closed,
+        &tx_queued_bytes,
+        &mut wr,
+        shutdown_done,
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn finalize_peer_exit(
+    shared: &CoreSharedState,
+    peer_name: &NodeName,
+    connection_id: u64,
+    visible: bool,
+    core_peer: &mut CoreDistPeer,
+    exit_cause: Option<CoreNodeDownCause>,
+    closed: &AtomicBool,
+    tx_queued_bytes: &AtomicUsize,
+    wr: &mut CoreWriteHalf,
+    shutdown_done: Option<oneshot::Sender<()>>,
+) {
+    closed.store(true, Ordering::Release);
+    tx_queued_bytes.store(0, Ordering::Release);
+    wr.shutdown().await;
+    let nd_reason = exit_cause.and_then(CoreNodeDownCause::to_node_down_reason);
+    let _ = core_peer.on_nodedown(&shared.dir, &shared.atoms, nd_reason);
+    shared.on_peer_task_exited(peer_name, connection_id, visible, exit_cause);
+    if let Some(tx) = shutdown_done {
+        let _ = tx.send(());
+    }
+}
+
+fn compute_tick_interval(net_ticktime: Duration, tick_intensity: u32) -> Duration {
+    let div = tick_intensity.max(1);
+    (net_ticktime / div).max(Duration::from_millis(1))
+}
+
+fn update_tx_gauge(
+    core_peer: &CoreDistPeer,
+    pending_tx: &[u8],
+    pending_tx_off: usize,
+    gauge: &AtomicUsize,
+) {
+    let total = core_peer
+        .tx_queue
+        .queued_bytes()
+        .saturating_add(pending_tx.len().saturating_sub(pending_tx_off));
+    gauge.store(total, Ordering::Release);
+}
+
+fn process_inbound_rx_buf(
+    shared: &CoreSharedState,
+    peer_name: &NodeName,
+    core_peer: &mut CoreDistPeer,
+    rx_buf: &mut Vec<u8>,
+) -> Result<(), CoreNodeDownCause> {
+    let mut pos = 0usize;
+    let mut normalized_scratch: Vec<u8> = Vec::new();
+
+    while let Some(rest) = rx_buf.get(pos..) {
+        let Some((len_bytes, after_len)) = rest.split_first_chunk::<4>() else {
+            break;
+        };
+        let len = u32::from_be_bytes(*len_bytes) as usize;
+        if len > MAX_WIRE_FRAME_BYTES {
+            return Err(CoreNodeDownCause::BadFrame);
+        }
+        if after_len.len() < len {
+            break;
+        }
+        let frame_slice = rx_buf.get(pos..pos + 4 + len).unwrap_or(&[]);
+        let body = after_len.get(..len).unwrap_or(&[]);
+        let summary = if len > 0 && body.first() == Some(&b'p') {
+            normalize_passthrough_to_dist_header(
+                body,
+                &shared.atoms,
+                &shared.nodes,
+                &core_peer.local_id,
+                core_peer.safe_mode,
+                &mut normalized_scratch,
+            )
+            .map_err(|_| CoreNodeDownCause::BadFrame)?;
+            core_peer
+                .feed_wire_bytes(
+                    &normalized_scratch,
+                    &shared.atoms,
+                    &shared.nodes,
+                    &shared.dir,
+                )
+                .map_err(|_| CoreNodeDownCause::BadFrame)?
+        } else {
+            core_peer
+                .feed_wire_bytes(frame_slice, &shared.atoms, &shared.nodes, &shared.dir)
+                .map_err(|_| CoreNodeDownCause::BadFrame)?
+        };
+
+        for ev in summary.events {
+            match ev {
+                CoreDistEvent::SpawnRequest {
+                    request_ref,
+                    from_slot,
+                    from_id_serial,
+                    module_atom,
+                    function_atom,
+                    arity,
+                    opts,
+                    arg_list,
+                } => {
+                    shared.push_node_event(CoreNodeEvent::SpawnRequest {
+                        peer: peer_name.clone(),
+                        request_ref,
+                        from_slot,
+                        from_id_serial,
+                        module_atom,
+                        function_atom,
+                        arity,
+                        opts,
+                        arg_list,
+                    });
+                }
+                CoreDistEvent::GroupLeader {
+                    leader_is_local,
+                    member_pid,
+                } => {
+                    shared.push_node_event(CoreNodeEvent::GroupLeader {
+                        peer: peer_name.clone(),
+                        leader_is_local,
+                        member_pid,
+                    });
+                }
+                CoreDistEvent::UnlinkAck {
+                    unlink_id,
+                    local_pid,
+                } => {
+                    shared.push_node_event(CoreNodeEvent::UnlinkAck {
+                        peer: peer_name.clone(),
+                        unlink_id,
+                        local_pid,
+                    });
+                }
+                CoreDistEvent::Delivered { .. }
+                | CoreDistEvent::TargetNotFound { .. }
+                | CoreDistEvent::SpawnReply { .. } => {}
+            }
+        }
+        pos += 4 + len;
+    }
+
+    if pos > 0 {
+        if pos >= rx_buf.len() {
+            rx_buf.clear();
+        } else {
+            let rem = rx_buf.len() - pos;
+            rx_buf.copy_within(pos.., 0);
+            rx_buf.truncate(rem);
+        }
+    }
+    Ok(())
+}
+
+/// Bridges a legacy `'p'` (`pass_through`) frame `[b'p', 131, Ctrl..., (131, Payload...)]` into a
+/// zero-ref `DIST_HEADER` (`[len: u32 BE, 131, b'D', 0, CtrlBody..., PayloadBody...]`) so it routes
+/// directly through [`CoreDistPeer::feed_wire_bytes`] without `erly_etf::Term` AST allocation.
+fn normalize_passthrough_to_dist_header(
+    body: &[u8],
+    atoms: &AtomTable,
+    nodes: &NodeIdentityTable,
+    local_id: &VmIdentity,
+    safe: bool,
+    out: &mut Vec<u8>,
+) -> Result<(), CoreDistErr> {
+    let ctrl_and_pay = body
+        .get(1..)
+        .ok_or(CoreDistErr::Decode(EtfDecodeErr::Truncated))?;
+    if ctrl_and_pay.first() != Some(&131) {
+        return Err(CoreDistErr::Decode(EtfDecodeErr::InvalidVersion(
+            ctrl_and_pay.first().copied().unwrap_or(0),
+        )));
+    }
+    let ctrl_body = ctrl_and_pay
+        .get(1..)
+        .ok_or(CoreDistErr::Decode(EtfDecodeErr::Truncated))?;
+    let probe = core_dist_ctrl_opcode_probe(ctrl_body);
+    if (probe.hi & 1) == 0 {
+        return Err(CoreDistErr::InvalidControlTuple("pass_through opcode"));
+    }
+    let has_payload = (probe.hi & 2) != 0;
+
+    out.clear();
+    out.extend_from_slice(&[0u8; 4]);
+    out.push(131);
+    out.push(DIST_HEADER_TAG);
+    out.push(0); // NumberOfAtomCacheRefs = 0
+
+    if !has_payload {
+        out.extend_from_slice(ctrl_body);
+    } else {
+        let (_, ctrl_used) = decode_etf_v131_to_detached(
+            ctrl_and_pay,
+            atoms,
+            nodes,
+            local_id,
+            EtfDecodeOpts {
+                safe,
+                used: true,
+                ..EtfDecodeOpts::default()
+            },
+        )?;
+        let ctrl_without_magic = ctrl_and_pay
+            .get(1..ctrl_used)
+            .ok_or(CoreDistErr::Decode(EtfDecodeErr::Truncated))?;
+        let payload_with_magic = ctrl_and_pay
+            .get(ctrl_used..)
+            .ok_or(CoreDistErr::Decode(EtfDecodeErr::Truncated))?;
+        if payload_with_magic.first() != Some(&131) {
+            return Err(CoreDistErr::Decode(EtfDecodeErr::InvalidVersion(
+                payload_with_magic.first().copied().unwrap_or(0),
+            )));
+        }
+        let payload_without_magic = payload_with_magic
+            .get(1..)
+            .ok_or(CoreDistErr::Decode(EtfDecodeErr::Truncated))?;
+        out.extend_from_slice(ctrl_without_magic);
+        out.extend_from_slice(payload_without_magic);
+    }
+
+    let body_len = u32::try_from(out.len().saturating_sub(4))
+        .map_err(|_| CoreDistErr::Encode(EtfEncodeErr::SystemLimit))?;
+    if let Some(hdr) = out.get_mut(..4) {
+        hdr.copy_from_slice(&body_len.to_be_bytes());
+    }
+    Ok(())
+}
+
+fn apply_peer_cmd(
+    shared: &CoreSharedState,
+    core_peer: &mut CoreDistPeer,
+    cmd: CorePeerCmd,
+) -> Result<(), CoreDistErr> {
+    let atoms = &shared.atoms;
+    let nodes = &shared.nodes;
+    match cmd {
+        CorePeerCmd::SendPid {
+            to_slot,
+            remote_id_serial,
+            payload,
+            trace_token,
+        } => {
+            let mut ext_slab = DetachedEtfSlab::new();
+            let to_w = alloc_external_pid_into_slab(&mut ext_slab, to_slot, remote_id_serial);
+            with_merged_slab_and_detached(
+                &ext_slab,
+                to_w,
+                &payload,
+                trace_token.as_ref(),
+                |tr, to_word, pay_word, tok_word| {
+                    core_peer.send_dop_send(tr, to_word, pay_word, tok_word, atoms, nodes)
+                },
+            )
+        }
+        CorePeerCmd::RegSend {
+            from_local_pid,
+            to_name_atom,
+            payload,
+            trace_token,
+        } => with_detached_and_opt(&payload, trace_token.as_ref(), |tr, pay_word, tok_word| {
+            core_peer.send_dop_reg_send(
+                tr,
+                from_local_pid,
+                to_name_atom,
+                pay_word,
+                tok_word,
+                atoms,
+                nodes,
+            )
+        }),
+        CorePeerCmd::Link {
+            from_local_pid,
+            to_slot,
+            remote_id_serial,
+        } => core_peer.send_dop_link(from_local_pid, to_slot, remote_id_serial, atoms, nodes),
+        CorePeerCmd::UnlinkId {
+            unlink_id,
+            from_local_pid,
+            to_slot,
+            remote_id_serial,
+        } => {
+            let mut ext_slab = DetachedEtfSlab::new();
+            let to_w = alloc_external_pid_into_slab(&mut ext_slab, to_slot, remote_id_serial);
+            core_peer.send_dop_unlink_id(
+                unlink_id,
+                from_local_pid,
+                &ext_slab.as_turn_read(),
+                to_w,
+                atoms,
+                nodes,
+            )
+        }
+        CorePeerCmd::MonitorP {
+            watcher_local_pid,
+            target,
+            mon_ref_id,
+        } => core_peer.send_dop_monitor_p(watcher_local_pid, target, mon_ref_id, atoms, nodes),
+        CorePeerCmd::DemonitorP {
+            watcher_local_pid,
+            target,
+            mon_ref_id,
+        } => core_peer.send_dop_demonitor_p(watcher_local_pid, target, mon_ref_id, atoms, nodes),
+        CorePeerCmd::Exit {
+            from_local_pid,
+            to_slot,
+            remote_id_serial,
+            reason,
+        } => {
+            let mut ext_slab = DetachedEtfSlab::new();
+            let to_w = alloc_external_pid_into_slab(&mut ext_slab, to_slot, remote_id_serial);
+            with_detached_term_read(&reason, |reason_tr, reason_w| {
+                core_peer.send_dop_exit(
+                    from_local_pid,
+                    &ext_slab.as_turn_read(),
+                    to_w,
+                    reason_tr,
+                    reason_w,
+                    None,
+                    atoms,
+                    nodes,
+                )
+            })
+        }
+        CorePeerCmd::Exit2 {
+            from_local_pid,
+            to_slot,
+            remote_id_serial,
+            reason,
+        } => {
+            let mut ext_slab = DetachedEtfSlab::new();
+            let to_w = alloc_external_pid_into_slab(&mut ext_slab, to_slot, remote_id_serial);
+            with_detached_term_read(&reason, |reason_tr, reason_w| {
+                core_peer.send_dop_exit2(
+                    from_local_pid,
+                    &ext_slab.as_turn_read(),
+                    to_w,
+                    reason_tr,
+                    reason_w,
+                    atoms,
+                    nodes,
+                )
+            })
+        }
+        CorePeerCmd::AliasSend {
+            from_local_pid,
+            remote_alias_ref,
+            payload,
+        } => with_detached_term_read(&payload, |tr, pay_w| {
+            core_peer.send_dop_alias_send(
+                tr,
+                from_local_pid,
+                remote_alias_ref,
+                pay_w,
+                None,
+                atoms,
+                nodes,
+            )
+        }),
+        CorePeerCmd::SpawnRequest {
+            req_ref_id,
+            from_local_pid,
+            group_leader,
+            mod_atom,
+            fun_atom,
+            arity,
+            opts_list,
+            arg_list,
+        } => with_detached_term_read(&opts_list, |opts_tr, opts_w| {
+            with_detached_term_read(&arg_list, |args_tr, args_w| {
+                core_peer.send_dop_spawn_request(
+                    req_ref_id,
+                    from_local_pid,
+                    group_leader,
+                    mod_atom,
+                    fun_atom,
+                    arity,
+                    opts_tr,
+                    opts_w,
+                    args_tr,
+                    args_w,
+                    None,
+                    atoms,
+                    nodes,
+                )
+            })
+        }),
+        CorePeerCmd::SpawnReply {
+            remote_req_ref,
+            to_slot,
+            to_id_serial,
+            flags,
+            result,
+        } => core_peer.send_dop_spawn_reply(
+            remote_req_ref,
+            to_slot,
+            to_id_serial,
+            flags,
+            result,
+            atoms,
+            nodes,
+        ),
+        CorePeerCmd::NotifyLocalProcessExit { local_pid, reason } => {
+            with_detached_term_read(&reason, |tr, reason_w| {
+                core_peer.notify_local_process_exit(local_pid, tr, reason_w, atoms, nodes)?;
+                Ok(())
+            })
+        }
+        CorePeerCmd::UpdateTicktime { .. } | CorePeerCmd::Shutdown { .. } => Ok(()),
+    }
+}
+
+// ============================================================================
+// Zero-AST `DetachedTerm` / `ProcessSlab` / `TurnRead` Helpers
+// ============================================================================
+
+fn with_detached_term_read<R>(
+    term: &DetachedTerm,
+    f: impl FnOnce(&TurnRead<'_, '_>, RawWord) -> R,
+) -> R {
+    match term {
+        DetachedTerm::Immediate(w) => {
+            let bins = OffHeapBinTable::new();
+            let tr = TurnRead::new([&[], &[], &[], &[]], &bins);
+            f(&tr, *w)
+        }
+        DetachedTerm::InlineWords { root, len, words } => {
+            let bins = OffHeapBinTable::new();
+            let count = (*len as usize).min(words.len());
+            let slice = words.get(..count).unwrap_or(&[]);
+            let tr = TurnRead::new([&[], &[], &[], slice], &bins);
+            f(&tr, *root)
+        }
+        DetachedTerm::Slab(slab) => {
+            let mut bins = OffHeapBinTable::new();
+            for arc in &slab.shared_bins {
+                bins.alloc_shared_arc(Arc::clone(arc));
+            }
+            let tr = TurnRead::new([&[], &[], &[], &slab.words], &bins);
+            f(&tr, slab.root)
+        }
+    }
+}
+
+fn with_detached_and_opt<R>(
+    payload: &DetachedTerm,
+    opt: Option<&DetachedTerm>,
+    f: impl FnOnce(&TurnRead<'_, '_>, RawWord, Option<RawWord>) -> R,
+) -> R {
+    let Some(opt_term) = opt else {
+        return with_detached_term_read(payload, |tr, pay_w| f(tr, pay_w, None));
+    };
+    if let DetachedTerm::Immediate(tok_w) = opt_term {
+        return with_detached_term_read(payload, |tr, pay_w| f(tr, pay_w, Some(*tok_w)));
+    }
+    let mut slab = DetachedEtfSlab::new();
+    let pay_w =
+        with_detached_term_read(payload, |src, w| copy_word_into_etf_slab(src, w, &mut slab));
+    let tok_w = with_detached_term_read(opt_term, |src, w| {
+        copy_word_into_etf_slab(src, w, &mut slab)
+    });
+    f(&slab.as_turn_read(), pay_w, Some(tok_w))
+}
+
+fn with_merged_slab_and_detached<R>(
+    prefix_slab: &DetachedEtfSlab,
+    prefix_word: RawWord,
+    payload: &DetachedTerm,
+    opt: Option<&DetachedTerm>,
+    f: impl FnOnce(&TurnRead<'_, '_>, RawWord, RawWord, Option<RawWord>) -> R,
+) -> R {
+    let mut slab = DetachedEtfSlab::new();
+    let prefix_copy = copy_word_into_etf_slab(&prefix_slab.as_turn_read(), prefix_word, &mut slab);
+    let pay_copy =
+        with_detached_term_read(payload, |src, w| copy_word_into_etf_slab(src, w, &mut slab));
+    let tok_copy = opt
+        .map(|t| with_detached_term_read(t, |src, w| copy_word_into_etf_slab(src, w, &mut slab)));
+    f(&slab.as_turn_read(), prefix_copy, pay_copy, tok_copy)
+}
+
+fn copy_from_source_to_detached(
+    src: &impl dreamvm_core_heap::etf_wire::RawWordSource,
+    word: RawWord,
+) -> Result<DetachedTerm, CoreNodeError> {
+    if !word.is_direct_ptr() && (word.0 & 0b110) == 0 {
+        return Ok(DetachedTerm::Immediate(word));
+    }
+    let mut slab = DetachedEtfSlab::new();
+    let root = copy_word_into_etf_slab(src, word, &mut slab);
+    Ok(detached_slab_to_term(slab, root))
+}
+
+fn copy_word_into_etf_slab(
+    src: &impl dreamvm_core_heap::etf_wire::RawWordSource,
+    root: RawWord,
+    dst: &mut DetachedEtfSlab,
+) -> RawWord {
+    if !root.is_direct_ptr() && (root.0 & 0b110) == 0 {
+        return root;
+    }
+    enum Work {
+        Copy { word: RawWord, dst_idx: usize },
+    }
+    let root_slot = dst.words.len();
+    dst.words.push(RawWord::nil());
+    let mut stack = vec![Work::Copy {
+        word: root,
+        dst_idx: root_slot,
+    }];
+    let mut memo: BTreeMap<u64, RawWord> = BTreeMap::new();
+
+    while let Some(Work::Copy { word, dst_idx }) = stack.pop() {
+        if !word.is_direct_ptr() && (word.0 & 0b110) == 0 {
+            if let Some(slot) = dst.words.get_mut(dst_idx) {
+                *slot = word;
+            }
+            continue;
+        }
+        if let Some(&cached) = memo.get(&word.0) {
+            if let Some(slot) = dst.words.get_mut(dst_idx) {
+                *slot = cached;
+            }
+            continue;
+        }
+        if word.tag() == TAG_CONS || matches!(word.as_overflow_ref(), Some((TAG_CONS, _))) {
+            let Some(pair) = src.read_tail(word, TAG_CONS).and_then(|s| s.get(..2)) else {
+                continue;
+            };
+            let base = dst.words.len();
+            dst.words.push(RawWord::nil());
+            dst.words.push(RawWord::nil());
+            let new_w = RawWord::direct(TAG_CONS, SPACE_DETACHED, base);
+            memo.insert(word.0, new_w);
+            if let Some(slot) = dst.words.get_mut(dst_idx) {
+                *slot = new_w;
+            }
+            stack.push(Work::Copy {
+                word: pair[1],
+                dst_idx: base + 1,
+            });
+            stack.push(Work::Copy {
+                word: pair[0],
+                dst_idx: base,
+            });
+            continue;
+        }
+        if word.tag() == TAG_TUPLE || matches!(word.as_overflow_ref(), Some((TAG_TUPLE, _))) {
+            let Some(tail) = src.read_tail(word, TAG_TUPLE) else {
+                continue;
+            };
+            let Some(&hdr_w) = tail.first() else {
+                continue;
+            };
+            let arity = RawWord::header_payload(hdr_w.0);
+            let Some(elems) = tail.get(1..1 + arity) else {
+                continue;
+            };
+            let base = dst.words.len();
+            dst.words.push(hdr_w);
+            dst.words.resize(base + 1 + arity, RawWord::nil());
+            let new_w = RawWord::direct(TAG_TUPLE, SPACE_DETACHED, base);
+            memo.insert(word.0, new_w);
+            if let Some(slot) = dst.words.get_mut(dst_idx) {
+                *slot = new_w;
+            }
+            for (i, &el) in elems.iter().enumerate().rev() {
+                stack.push(Work::Copy {
+                    word: el,
+                    dst_idx: base + 1 + i,
+                });
+            }
+            continue;
+        }
+        let Some(tail) = src.read_tail(word, TAG_BOXED) else {
+            continue;
+        };
+        let Some(&hdr_w) = tail.first() else {
+            continue;
+        };
+        let Some(layout) = dreamvm_core_heap::region::decode_header_layout(hdr_w.0) else {
+            continue;
+        };
+        if layout.marks_refc_bin {
+            let byte_len = RawWord::header_payload(hdr_w.0);
+            let bin_id = tail.get(1).map_or(0, |w| w.0 as u32);
+            if let Some(bytes) = src.read_bin_slice(bin_id, byte_len) {
+                let dst_bin_id = dst.bins.alloc_shared_bytes(bytes);
+                let base = dst.words.len();
+                dst.words.push(RawWord::refc_bin_header(byte_len));
+                dst.words.push(RawWord(u64::from(dst_bin_id)));
+                let new_w = RawWord::direct(TAG_BOXED, SPACE_DETACHED, base);
+                memo.insert(word.0, new_w);
+                if let Some(slot) = dst.words.get_mut(dst_idx) {
+                    *slot = new_w;
+                }
+            }
+            continue;
+        }
+        let Some(slice) = tail.get(..layout.total_words) else {
+            continue;
+        };
+        let base = dst.words.len();
+        dst.words.extend_from_slice(slice);
+        let new_w = RawWord::direct(TAG_BOXED, SPACE_DETACHED, base);
+        memo.insert(word.0, new_w);
+        if let Some(slot) = dst.words.get_mut(dst_idx) {
+            *slot = new_w;
+        }
+        for off in (layout.traced_start..layout.traced_end).rev() {
+            if let Some(&child) = slice.get(off) {
+                stack.push(Work::Copy {
+                    word: child,
+                    dst_idx: base + off,
+                });
+            }
+        }
+    }
+    dst.words.get(root_slot).copied().unwrap_or(RawWord::nil())
+}
+
+fn read_external_pid_from_source(
+    src: &impl dreamvm_core_heap::etf_wire::RawWordSource,
+    word: RawWord,
+) -> Result<(NodeSlot, u64), CoreNodeError> {
+    let tail = src
+        .read_tail(word, TAG_BOXED)
+        .ok_or(CoreNodeError::CoreDist(CoreDistErr::InvalidControlTuple(
+            "expected external pid",
+        )))?;
+    let hdr = tail
+        .first()
+        .ok_or(CoreNodeError::CoreDist(CoreDistErr::InvalidControlTuple(
+            "missing external pid hdr",
+        )))?
+        .0;
+    let id_ser = tail
+        .get(1)
+        .ok_or(CoreNodeError::CoreDist(CoreDistErr::InvalidControlTuple(
+            "missing external pid payload",
+        )))?
+        .0;
+    let slot = NodeSlot(RawWord::header_payload(hdr) as u32);
+    Ok((slot, id_ser))
+}
+
+fn alloc_external_pid_into_slab(
+    slab: &mut DetachedEtfSlab,
+    slot: NodeSlot,
+    packed_id_serial: u64,
+) -> RawWord {
+    let idx = slab.words.len();
+    let hdr = RawWord(
+        HeaderWord::new(
+            HeaderSubtag::ExternalId,
+            dreamvm_core_heap::etf_wire::EXT_KIND_PID,
+            u64::from(slot.0),
+        )
+        .0,
+    );
+    slab.words.push(hdr);
+    slab.words.push(RawWord(packed_id_serial));
+    RawWord::direct(TAG_BOXED, SPACE_DETACHED, idx)
+}
+
+fn alloc_slab_tuple(slab: &mut DetachedEtfSlab, elems: &[RawWord]) -> RawWord {
+    if elems.is_empty() {
+        return RawWord::EMPTY_TUPLE;
+    }
+    let idx = slab.words.len();
+    slab.words.push(RawWord::tuple_header(elems.len()));
+    slab.words.extend_from_slice(elems);
+    RawWord::direct(TAG_TUPLE, SPACE_DETACHED, idx)
+}
+
+fn alloc_slab_cons(slab: &mut DetachedEtfSlab, head: RawWord, tail: RawWord) -> RawWord {
+    let idx = slab.words.len();
+    slab.words.push(head);
+    slab.words.push(tail);
+    RawWord::direct(TAG_CONS, SPACE_DETACHED, idx)
+}
+
+fn build_inline_two_tuple(elem1_atom: u32, elem2_atom: u32) -> DetachedTerm {
+    DetachedTerm::InlineWords {
+        root: RawWord::direct(TAG_TUPLE, SPACE_DETACHED, 0),
+        len: 3,
+        words: [
+            RawWord::tuple_header(2),
+            RawWord::atom(elem1_atom),
+            RawWord::atom(elem2_atom),
+            RawWord::nil(),
+        ],
+    }
+}
+
+fn build_node_lifecycle_term(
+    atoms: &AtomTable,
+    tag: &str,
+    peer_atom: u32,
+    visible: bool,
+    connection_id: u64,
+    down_cause: Option<CoreNodeDownCause>,
+    opts: CoreMonitorNodesOpts,
+) -> DetachedTerm {
+    let tag_atom = atoms.intern(tag);
+    if opts.is_bare() {
+        return build_inline_two_tuple(tag_atom, peer_atom);
+    }
+
+    let mut slab = DetachedEtfSlab::new();
+    let mut pairs: Vec<(&'static str, RawWord)> = Vec::new();
+    if opts.conn_id {
+        let id_w = RawWord::try_from_i64(i64::try_from(connection_id).unwrap_or(0))
+            .unwrap_or(RawWord::small(0));
+        pairs.push(("connection_id", id_w));
+    }
+    if opts.node_type.include_key() {
+        let vis_atom = atoms.intern(if visible { "visible" } else { "hidden" });
+        pairs.push(("node_type", RawWord::atom(vis_atom)));
+    }
+    if opts.reason
+        && let Some(cause) = down_cause
+    {
+        let reason_atom = atoms.intern(cause.to_reason_atom());
+        pairs.push(("nodedown_reason", RawWord::atom(reason_atom)));
+    }
+
+    let info_w = if opts.info_map {
+        if pairs.is_empty() {
+            let hdr = RawWord(HeaderWord::new(HeaderSubtag::FlatMap, 0, 0).0);
+            let idx = slab.words.len();
+            slab.words.push(hdr);
+            slab.words.push(RawWord::EMPTY_TUPLE);
+            RawWord::direct(TAG_BOXED, SPACE_DETACHED, idx)
+        } else {
+            pairs.sort_by(|(a, _), (b, _)| a.as_bytes().cmp(b.as_bytes()));
+            let key_words: Vec<RawWord> = pairs
+                .iter()
+                .map(|(k, _)| RawWord::atom(atoms.intern(k)))
+                .collect();
+            let kt_flags = compute_key_tuple_flags(&key_words);
+            let kt_idx = slab.words.len();
+            slab.words.push(RawWord(
+                HeaderWord::new(HeaderSubtag::KeyTuple, kt_flags, key_words.len() as u64).0,
+            ));
+            slab.words.extend_from_slice(&key_words);
+            let kt_w = RawWord::direct(TAG_BOXED, SPACE_DETACHED, kt_idx);
+
+            let fm_idx = slab.words.len();
+            slab.words.push(RawWord(
+                HeaderWord::new(HeaderSubtag::FlatMap, 0, pairs.len() as u64).0,
+            ));
+            slab.words.push(kt_w);
+            for (_, v) in pairs {
+                slab.words.push(v);
+            }
+            RawWord::direct(TAG_BOXED, SPACE_DETACHED, fm_idx)
+        }
+    } else {
+        let mut list = RawWord::NIL;
+        for (k, v) in pairs.into_iter().rev() {
+            let k_atom = RawWord::atom(atoms.intern(k));
+            let pair_tup = alloc_slab_tuple(&mut slab, &[k_atom, v]);
+            list = alloc_slab_cons(&mut slab, pair_tup, list);
+        }
+        list
+    };
+
+    let root = alloc_slab_tuple(
+        &mut slab,
+        &[RawWord::atom(tag_atom), RawWord::atom(peer_atom), info_w],
+    );
+    let mut shared_bins: ProcBinVec = Vec::new_in(OriginAlloc::new());
+    shared_bins.shrink_to_fit();
+    DetachedTerm::Slab(ProcessSlab {
+        words: slab.words,
+        shared_bins,
+        root,
+    })
+}
+
+// ============================================================================
+// Unit Tests
+// ============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wire_frame_probe_handles_all_frame_kinds_without_panics() {
+        assert_eq!(core_node_probe_wire_frame(&[]), ScalarPair { lo: 0, hi: 0 });
+        assert_eq!(
+            core_node_probe_wire_frame(&[0, 0, 0, 0]),
+            ScalarPair { lo: 0, hi: 1 }
+        );
+        let p_frame = [0, 0, 0, 2, b'p', 131];
+        let p_probe = core_node_probe_wire_frame(&p_frame);
+        assert_eq!(p_probe.lo, 2);
+        assert_eq!(p_probe.hi & 1, 1);
+        assert_eq!(p_probe.hi >> 8, 1);
+
+        let d_frame = [0, 0, 0, 3, 131, b'D', 0];
+        let d_probe = core_node_probe_wire_frame(&d_frame);
+        assert_eq!(d_probe.hi >> 8, 2);
+
+        let e_frame = [0, 0, 0, 2, 131, b'E'];
+        assert_eq!(core_node_probe_wire_frame(&e_frame).hi >> 8, 3);
+
+        let f_frame = [0, 0, 0, 2, 131, b'F'];
+        assert_eq!(core_node_probe_wire_frame(&f_frame).hi >> 8, 4);
+
+        assert!(core_node_can_admit_tx(0, 1024));
+        assert!(!core_node_can_admit_tx(1024, 1024));
+    }
+
+    #[test]
+    fn passthrough_frame_normalizes_to_dist_header() {
+        let atoms = Arc::new(AtomTable::with_bootstrap());
+        let nodes = Arc::new(NodeIdentityTable::new());
+        let local_id = VmIdentity::new(&atoms, "alpha@localhost", 1);
+
+        // `DOP_REG_SEND (6)` `{6, From, '', echo}` + payload `hello` in `'p'` format.
+        let from_pid = RawWord::pid(42, 1);
+        let empty = atoms.intern("");
+        let echo = atoms.intern("echo");
+        let hello = atoms.intern("hello");
+        let mut slab = DetachedEtfSlab::new();
+        let ctrl = alloc_slab_tuple(
+            &mut slab,
+            &[
+                RawWord::small(6),
+                from_pid,
+                RawWord::atom(empty),
+                RawWord::atom(echo),
+            ],
+        );
+        let ctx = dreamvm_core_heap::etf_wire::EtfContext {
+            atoms: &atoms,
+            nodes: &nodes,
+            local_id: &local_id,
+        };
+        let ctrl_etf = dreamvm_core_heap::etf_wire::encode_etf_v131(
+            &slab.as_turn_read(),
+            ctrl,
+            ctx.atoms,
+            ctx.nodes,
+            ctx.local_id,
+            Default::default(),
+        )
+        .unwrap();
+        let pay_etf = dreamvm_core_heap::etf_wire::encode_etf_v131(
+            &slab.as_turn_read(),
+            RawWord::atom(hello),
+            ctx.atoms,
+            ctx.nodes,
+            ctx.local_id,
+            Default::default(),
+        )
+        .unwrap();
+
+        let mut p_body = Vec::new();
+        p_body.push(b'p');
+        p_body.extend_from_slice(&ctrl_etf);
+        p_body.extend_from_slice(&pay_etf);
+
+        let mut normalized = Vec::new();
+        normalize_passthrough_to_dist_header(
+            &p_body,
+            &atoms,
+            &nodes,
+            &local_id,
+            false,
+            &mut normalized,
+        )
+        .expect("normalize pass_through");
+        assert_eq!(normalized.get(4..7), Some(&[131, b'D', 0][..]));
+    }
+
+    #[test]
+    fn core_dflags_include_mandatory_otp29_capabilities() {
+        let vis = core_default_dflags(true);
+        assert!(vis.contains(DFlag::Published));
+        assert!(vis.contains(DFlag::Fragments));
+        assert!(vis.contains(DFlag::V4Nc));
+        assert!(vis.contains(DFlag::Spawn));
+        assert!(vis.contains(DFlag::Alias));
+        assert!(vis.contains(DFlag::UnlinkId));
+        assert!(vis.contains(DFlag::Mandatory25Digest));
+        assert!(vis.contains(DFlag::DistHdrAtomCache));
+
+        let hid = core_default_dflags(false);
+        assert!(!hid.contains(DFlag::Published));
+        assert!(hid.contains(DFlag::DistHdrAtomCache));
+    }
+
+    #[test]
+    fn core_node_cookies_and_monitor_nodes_lifecycle() {
+        let atoms = Arc::new(AtomTable::with_bootstrap());
+        let nodes = Arc::new(NodeIdentityTable::new());
+        let dir = PidSlotDirectory::new(
+            1,
+            atoms.intern("kill"),
+            atoms.intern("killed"),
+            atoms.intern("noproc"),
+        );
+        let (_, pid, _) = dir.reserve_pid_on(0);
+        let local = NodeName::parse("alpha@127.0.0.1").unwrap();
+        let peer = NodeName::parse("beta@127.0.0.1").unwrap();
+
+        let node = CoreDreamNode::start(
+            local.clone(),
+            "default_cookie",
+            atoms,
+            nodes,
+            Arc::clone(&dir),
+        )
+        .expect("start CoreDreamNode");
+        assert_eq!(node.cookie_for(&peer), "default_cookie");
+        node.set_peer_cookie(&peer, "peer_secret");
+        assert_eq!(node.cookie_for(&peer), "peer_secret");
+        assert_eq!(node.nodes(CoreNodesKind::This), vec![local]);
+        assert!(node.nodes(CoreNodesKind::Connected).is_empty());
+
+        // `monitor_node` on disconnected node delivers immediate `{nodedown, Peer}`
+        assert!(node.monitor_node(pid, &peer, true));
+        let slot = dir.shards[0].slot_arc(0).unwrap();
+        let mut drained = Vec::new_in(OriginAlloc::new());
+        slot.drain_into(&mut drained);
+        assert_eq!(drained.len(), 1);
+    }
+
+    #[test]
+    fn simultaneous_tiebreak_keeps_greater_outbound_and_lesser_inbound() {
+        let atoms = Arc::new(AtomTable::with_bootstrap());
+        let nodes = Arc::new(NodeIdentityTable::new());
+        let dir = PidSlotDirectory::new(
+            1,
+            atoms.intern("kill"),
+            atoms.intern("killed"),
+            atoms.intern("noproc"),
+        );
+        let alpha = NodeName::parse("alpha@127.0.0.1").unwrap();
+        let beta = NodeName::parse("beta@127.0.0.1").unwrap();
+
+        let node_alpha = CoreDreamNode::start(
+            alpha.clone(),
+            "c",
+            Arc::clone(&atoms),
+            Arc::clone(&nodes),
+            Arc::clone(&dir),
+        )
+        .unwrap();
+        let node_beta = CoreDreamNode::start(beta.clone(), "c", atoms, nodes, dir).unwrap();
+
+        // alpha < beta: alpha keeps inbound, drops outbound; beta keeps outbound, drops inbound.
+        assert!(
+            node_alpha
+                .shared
+                .incoming_wins_simultaneous(&beta, CorePeerDirection::Inbound)
+        );
+        assert!(
+            !node_alpha
+                .shared
+                .incoming_wins_simultaneous(&beta, CorePeerDirection::Outbound)
+        );
+        assert!(
+            node_beta
+                .shared
+                .incoming_wins_simultaneous(&alpha, CorePeerDirection::Outbound)
+        );
+        assert!(
+            !node_beta
+                .shared
+                .incoming_wins_simultaneous(&alpha, CorePeerDirection::Inbound)
+        );
+    }
+
+    #[test]
+    fn monitor_nodes_info_map_and_proplist_build_valid_slabs() {
+        let atoms = AtomTable::with_bootstrap();
+        let peer_atom = atoms.intern("beta@127.0.0.1");
+        let term_map = build_node_lifecycle_term(
+            &atoms,
+            "nodedown",
+            peer_atom,
+            false,
+            7,
+            Some(CoreNodeDownCause::NetTickTimeout),
+            CoreMonitorNodesOpts::info_map(CoreNodeTypeOpt::All, true),
+        );
+        assert!(matches!(term_map, DetachedTerm::Slab(_)));
+
+        let term_list = build_node_lifecycle_term(
+            &atoms,
+            "nodeup",
+            peer_atom,
+            true,
+            7,
+            None,
+            CoreMonitorNodesOpts::info_list(CoreNodeTypeOpt::Visible, false),
+        );
+        assert!(matches!(term_list, DetachedTerm::Slab(_)));
+
+        let term_bare = build_node_lifecycle_term(
+            &atoms,
+            "nodedown",
+            peer_atom,
+            true,
+            7,
+            None,
+            CoreMonitorNodesOpts::bare(),
+        );
+        assert!(matches!(
+            term_bare,
+            DetachedTerm::InlineWords { len: 3, .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn core_node_hidden_visibility_disconnect_and_net_tick_timeout() {
+        let atoms_a = Arc::new(AtomTable::with_bootstrap());
+        let nodes_a = Arc::new(NodeIdentityTable::new());
+        let dir_a = PidSlotDirectory::new(
+            1,
+            atoms_a.intern("kill"),
+            atoms_a.intern("killed"),
+            atoms_a.intern("noproc"),
+        );
+
+        let atoms_b = Arc::new(AtomTable::with_bootstrap());
+        let nodes_b = Arc::new(NodeIdentityTable::new());
+        let dir_b = PidSlotDirectory::new(
+            1,
+            atoms_b.intern("kill"),
+            atoms_b.intern("killed"),
+            atoms_b.intern("noproc"),
+        );
+
+        let epmd = EpmdLease::start(
+            crate::EpmdStrategy::Embedded,
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        )
+        .await
+        .expect("start embedded epmd");
+
+        let name_a = NodeName::parse("vis_a@127.0.0.1").unwrap();
+        let name_b = NodeName::parse("hid_b@127.0.0.1").unwrap();
+
+        let node_a = CoreDreamNode::start(
+            name_a.clone(),
+            "tick_secret",
+            Arc::clone(&atoms_a),
+            Arc::clone(&nodes_a),
+            Arc::clone(&dir_a),
+        )
+        .unwrap()
+        .with_net_ticktime(Duration::from_millis(250))
+        .with_tick_intensity(4);
+
+        let node_b = CoreDreamNode::start(
+            name_b.clone(),
+            "tick_secret",
+            Arc::clone(&atoms_b),
+            Arc::clone(&nodes_b),
+            Arc::clone(&dir_b),
+        )
+        .unwrap()
+        .with_visibility(false)
+        .with_epmd(epmd.address())
+        .with_net_ticktime(Duration::from_millis(250))
+        .with_tick_intensity(4);
+
+        let rt_a = CoreDistributionRuntime::start_with_epmd(
+            node_a,
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            Some(epmd),
+        )
+        .await
+        .unwrap();
+        node_b
+            .listen(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .await
+            .unwrap();
+        let rt_b = CoreDistributionRuntime::start(node_b, None).unwrap();
+
+        assert!(rt_a.node().connect_node(&name_b).await.unwrap());
+        assert!(rt_a.node().nodes(CoreNodesKind::Visible).is_empty());
+        assert_eq!(
+            rt_a.node().nodes(CoreNodesKind::Hidden),
+            vec![name_b.clone()]
+        );
+        assert_eq!(
+            rt_a.node().nodes(CoreNodesKind::Connected),
+            vec![name_b.clone()]
+        );
+
+        // Keepalive ticks keep both sides alive past 2x net_ticktime.
+        tokio::time::sleep(Duration::from_millis(450)).await;
+        assert!(rt_a.node().is_connected(&name_b));
+
+        assert!(rt_a.node().disconnect_node(&name_b).await.unwrap());
+        assert!(!rt_a.node().is_connected(&name_b));
+        assert!(!rt_a.node().disconnect_node(&name_b).await.unwrap());
+
+        rt_b.finish_shutdown().await;
+        rt_a.finish_shutdown().await;
+    }
+}

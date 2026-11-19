@@ -14,6 +14,9 @@ callback-ancestry-consumer = []
 
 [dependencies]
 dreamvm-alloc = { path = "../dreamvm-alloc" }
+dreamvm-core-word = { workspace = true }
+dreamvm-core-heap = { workspace = true }
+dreamvm-core-actor = { workspace = true }
 dreamvm-port = { path = "../dreamvm-port" }
 dreamvm-term = { path = "../dreamvm-term" }
 dreamvm-error = { path = "../dreamvm-error" }
@@ -52,6 +55,9 @@ erly-symbols = { workspace = true }
 # native-callback boundary.
 erly-etf = { workspace = true }
 tokio = { workspace = true }
+rustls = { workspace = true }
+tokio-rustls = { workspace = true }
+rustls-pemfile = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 # Concurrent multi-peer driving in `poll_all` (join_all over per-peer polls).
