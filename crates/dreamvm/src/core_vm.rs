@@ -888,8 +888,9 @@ impl CoreVm {
         };
         let f_atom = self.atoms.intern(function);
         if cm.find_export(f_atom, arity).is_some()
-            || dreamvm_core_exec::beam_ops::is_native_bif_mfa(
+            || dreamvm_core_exec::beam_ops::is_native_bif_mfa_with_cs(
                 Some(&self.atoms),
+                Some(&cs),
                 m_atom,
                 f_atom,
                 arity,

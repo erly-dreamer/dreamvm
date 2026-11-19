@@ -3939,17 +3939,69 @@ fn eval_one_process_info_item(
                     .and_then(|c| c.error_handler)
                     .unwrap_or_else(|| atoms.intern("error_handler")),
             ),
-            "monitors" | "monitored_by" => RawWord::nil(),
+            "monitors" | "monitored_by" | "suspending" => RawWord::nil(),
             "status" => RawWord::atom(atoms.intern("running")),
+            "initial_call" => {
+                if let Some(f) = env.module.function_containing_pc(pc as u32) {
+                    alloc_tuple_gc(
+                        env,
+                        &[
+                            RawWord::atom(env.module.name_atom),
+                            RawWord::atom(f.fun_atom),
+                            RawWord::small(f.arity as i64),
+                        ],
+                    )
+                } else {
+                    alloc_tuple_gc(
+                        env,
+                        &[
+                            RawWord::atom(atoms.intern("erlang")),
+                            RawWord::atom(atoms.intern("apply")),
+                            RawWord::small(2),
+                        ],
+                    )
+                }
+            }
+            "backtrace" => crate::beam_ops::alloc_binary_gc(env, b"").unwrap_or(RawWord::nil()),
+            "memory" => {
+                let stack_w = env.saved_words.len() + env.call_frames.len();
+                let comb = env
+                    .heap
+                    .young
+                    .len()
+                    .max(next_otp_heap_size(env.heap.young_top + stack_w));
+                RawWord::small(((comb + env.heap.old_top) * 8) as i64)
+            }
+            "min_heap_size" => RawWord::small(
+                env.cold_suspended
+                    .as_ref()
+                    .map_or(233i64, |c| c.min_heap_size as i64),
+            ),
+            "min_bin_vheap_size" => RawWord::small(
+                env.cold_suspended
+                    .as_ref()
+                    .map_or(46_422i64, |c| c.min_bin_vheap_size as i64),
+            ),
             _ => return None,
         }
     } else {
         let slot = kctx.dir.slot_for_pid(target)?;
         match key_str {
-            "current_function" => {
+            "current_function" | "initial_call" => {
                 let packed = slot.cur_mfa_packed.load(Ordering::Acquire);
                 if packed == 0 {
-                    RawWord::atom(ATOM_UNDEFINED)
+                    if key_str == "initial_call" {
+                        alloc_tuple_gc(
+                            env,
+                            &[
+                                RawWord::atom(atoms.intern("erlang")),
+                                RawWord::atom(atoms.intern("apply")),
+                                RawWord::small(2),
+                            ],
+                        )
+                    } else {
+                        RawWord::atom(ATOM_UNDEFINED)
+                    }
                 } else {
                     let ar = ((packed >> 48) & 0xFF) as i64;
                     let m = ((packed >> 24) & 0xFF_FFFF) as u32;
@@ -3962,6 +4014,9 @@ fn eval_one_process_info_item(
             }
             "total_heap_size" | "heap_size" => {
                 RawWord::small(slot.total_heap_words.load(Ordering::Acquire) as i64)
+            }
+            "memory" => {
+                RawWord::small((slot.total_heap_words.load(Ordering::Acquire) * 8) as i64)
             }
             "garbage_collection" => {
                 let gcs = slot.minor_gc_count.load(Ordering::Acquire) as i64;
@@ -3994,10 +4049,15 @@ fn eval_one_process_info_item(
                     .and_then(|c| c.error_handler)
                     .unwrap_or_else(|| atoms.intern("error_handler")),
             ),
-            "monitors" | "monitored_by" => RawWord::nil(),
+            "monitors" | "monitored_by" | "links" | "messages" | "binary" | "suspending" => {
+                RawWord::nil()
+            }
+            "backtrace" => crate::beam_ops::alloc_binary_gc(env, b"").unwrap_or(RawWord::nil()),
             "dictionary" => RawWord::nil(),
             "current_stacktrace" => RawWord::nil(),
-            "reductions" => RawWord::small(0),
+            "reductions" | "stack_size" => RawWord::small(0),
+            "min_heap_size" => RawWord::small(233),
+            "min_bin_vheap_size" => RawWord::small(46_422),
             _ => return None,
         }
     };
@@ -4320,8 +4380,9 @@ impl SchedulerShard {
             fun_atom,
             args,
         } = &req.target
-            && !crate::beam_ops::is_native_bif_mfa(
+            && !crate::beam_ops::is_native_bif_mfa_with_cs(
                 Some(&self.atoms),
+                Some(&self.code_server),
                 *mod_atom,
                 *fun_atom,
                 args.len() as u8,
@@ -4369,8 +4430,9 @@ impl SchedulerShard {
                 fun_atom,
                 args,
             } => {
-                if crate::beam_ops::is_native_bif_mfa(
+                if crate::beam_ops::is_native_bif_mfa_with_cs(
                     Some(&self.atoms),
+                    Some(&self.code_server),
                     mod_atom,
                     fun_atom,
                     args.len() as u8,
@@ -4612,7 +4674,13 @@ impl SchedulerShard {
             let mod_atom = (packed >> 32) as u32;
             let fun_atom = packed as u32;
             let arity = args_det.len() as u8;
-            if crate::beam_ops::is_native_bif_mfa(Some(&self.atoms), mod_atom, fun_atom, arity) {
+            if crate::beam_ops::is_native_bif_mfa_with_cs(
+                Some(&self.atoms),
+                Some(&self.code_server),
+                mod_atom,
+                fun_atom,
+                arity,
+            ) {
                 let tramp = Arc::new(CodeModule::new_ext_call_trampoline(
                     mod_atom, fun_atom, arity,
                 ));

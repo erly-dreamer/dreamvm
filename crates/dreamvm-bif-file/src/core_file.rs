@@ -1630,7 +1630,33 @@ fn cbif_prim_file_open_common<'ctx, 'call, 'vm>(
             let reg = current_core_file_registry();
             let id = reg.insert_file(file, env.self_pid, modes.read, modes.write);
             let handle_w = alloc_cold_handle_in_heap(&mut env.ctx.heap, id);
-            alloc_ok_tuple(env.ctx, handle_w)
+            if native_binary_only {
+                alloc_ok_tuple(env.ctx, handle_w)
+            } else {
+                let k_handle = RawWord::atom(env.atoms.intern("handle"));
+                let k_owner = RawWord::atom(env.atoms.intern("owner"));
+                let (keys, vals) = if k_handle.immediate_key_cmp(k_owner).is_gt() {
+                    ([k_owner, k_handle], [env.self_pid, handle_w])
+                } else {
+                    ([k_handle, k_owner], [handle_w, env.self_pid])
+                };
+                let flags = dreamvm_core_heap::region::compute_key_tuple_flags(&keys);
+                let kt_word = env.ctx.heap.overflow_mut().alloc_key_tuple(flags, &keys);
+                let Ok(data_map_w) =
+                    dreamvm_core_heap::flatmap::alloc_flatmap_with_descriptor_raw(
+                        &mut env.ctx.heap,
+                        flags,
+                        kt_word,
+                        &vals,
+                    )
+                else {
+                    return BifRet::err(BifErr::SystemLimit);
+                };
+                let fd_tag = RawWord::atom(env.atoms.intern("file_descriptor"));
+                let pf_tag = RawWord::atom(env.atoms.intern("prim_file"));
+                let fd_w = alloc_tuple3_raw(env.ctx, fd_tag, pf_tag, data_map_w);
+                alloc_ok_tuple(env.ctx, fd_w)
+            }
         }
         Err(posix) => alloc_posix_error(env.ctx, env.atoms, posix),
     }

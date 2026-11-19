@@ -104,6 +104,9 @@ pub fn is_ext_call_native_bif(
         "erl_prim_loader" => a
             .resolve(ext.fun_atom)
             .is_some_and(|fname| is_host_boot_bif_name("erl_prim_loader", &fname, ext.arity)),
+        "init" => a
+            .resolve(ext.fun_atom)
+            .is_some_and(|fname| is_host_boot_bif_name("init", &fname, ext.arity)),
         "io" => ext.arity == 0 && a.resolve(ext.fun_atom).as_deref() == Some("printable_range"),
         "prim_tty" => ext.arity == 1 && a.resolve(ext.fun_atom).as_deref() == Some("isatty"),
         "net_kernel" => a.resolve(ext.fun_atom).is_some_and(|fname| {
@@ -2323,7 +2326,13 @@ fn exec_call_fun_impl<'code>(
         let fun_atom = packed as u32;
         if let Some(cs) = env.code_server
             && cs.has_autoload_candidate(mod_atom)
-            && !is_native_bif_mfa(env.atoms, mod_atom, fun_atom, call_arity)
+            && !is_native_bif_mfa_with_cs(
+                env.atoms,
+                Some(cs),
+                mod_atom,
+                fun_atom,
+                call_arity,
+            )
         {
             *env.pc = pc as u32;
             *env.reductions_left = 0;
@@ -2333,14 +2342,29 @@ fn exec_call_fun_impl<'code>(
                 payload: dreamvm_core_code::pack_autoload_trap_payload(mod_atom),
             });
         }
-        if let Some(drop_w) = tail_dealloc {
+        let saved_n = (call_arity as usize).max(4).min(NUM_X_REGS);
+        let mut prev_regs = [RawWord::nil(); NUM_X_REGS];
+        prev_regs[..saved_n].copy_from_slice(&env.regs[..saved_n]);
+        let saved_tail = tail_dealloc.map(|drop_w| {
             let keep = env.saved_words.len().saturating_sub(drop_w);
+            let tail = env.saved_words[keep..].to_vec();
             env.saved_words.truncate(keep);
             is_tail = true;
-        }
-        return dispatch_mfa_dynamic_with_kernel(
+            tail
+        });
+        let res = dispatch_mfa_dynamic_with_kernel(
             env, pc, reds, mod_atom, fun_atom, call_arity, is_tail, kctx,
         );
+        if let Err(out) = &res
+            && out.kind == dreamvm_core_actor::TurnKind::Trap
+            && dreamvm_core_code::unpack_halt_trap_payload(out.payload).is_none()
+        {
+            if let Some(tail) = saved_tail {
+                env.saved_words.extend_from_slice(&tail);
+            }
+            env.regs[..saved_n].copy_from_slice(&prev_regs[..saved_n]);
+        }
+        return res;
     }
 
     if (flags & CLOSURE_FLAG_WIRE_FUN) != 0 {
@@ -2845,10 +2869,13 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                     )
                     .map(Some);
                 }
+                let saved_n = args.len().max(2);
+                let mut prev_regs = [RawWord::nil(); NUM_X_REGS];
+                prev_regs[..saved_n].copy_from_slice(&env.regs[..saved_n]);
                 for (i, &a) in args.iter().enumerate() {
                     env.regs[i] = a;
                 }
-                return exec_call_fun_with_kernel(
+                let res = exec_call_fun_with_kernel(
                     env,
                     pc,
                     reds,
@@ -2857,6 +2884,13 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                     is_tail,
                     kctx,
                 );
+                if let Err(out) = &res
+                    && out.kind == dreamvm_core_actor::TurnKind::Trap
+                    && dreamvm_core_code::unpack_halt_trap_payload(out.payload).is_none()
+                {
+                    env.regs[..saved_n].copy_from_slice(&prev_regs[..saved_n]);
+                }
+                return res;
             }
             ("apply", 3) => {
                 let r0 = env.regs[0];
@@ -2913,7 +2947,13 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                 }
                 if let Some(cs) = env.code_server {
                     if cs.has_autoload_candidate(m_atom)
-                        && !is_native_bif_mfa(env.atoms, m_atom, f_atom, args.len() as u8)
+                        && !is_native_bif_mfa_with_cs(
+                            env.atoms,
+                            Some(cs),
+                            m_atom,
+                            f_atom,
+                            args.len() as u8,
+                        )
                     {
                         *env.pc = pc as u32;
                         *env.reductions_left = 0;
@@ -2941,10 +2981,13 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                         });
                     }
                 }
+                let saved_n = args.len().max(3);
+                let mut prev_regs = [RawWord::nil(); NUM_X_REGS];
+                prev_regs[..saved_n].copy_from_slice(&env.regs[..saved_n]);
                 for (i, &a) in args.iter().enumerate() {
                     env.regs[i] = a;
                 }
-                return dispatch_mfa_dynamic_with_kernel(
+                let res = dispatch_mfa_dynamic_with_kernel(
                     env,
                     pc,
                     reds,
@@ -2954,6 +2997,13 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                     is_tail,
                     kctx,
                 );
+                if let Err(out) = &res
+                    && out.kind == dreamvm_core_actor::TurnKind::Trap
+                    && dreamvm_core_code::unpack_halt_trap_payload(out.payload).is_none()
+                {
+                    env.regs[..saved_n].copy_from_slice(&prev_regs[..saved_n]);
+                }
+                return res;
             }
             ("error", 1) | ("nif_error", 1) => {
                 let reason =
@@ -3626,6 +3676,31 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
         && mod_atom != eh_atom
     {
         let undef_fn_atom = atoms.intern("undefined_function");
+        if let Some(cs) = env.code_server {
+            if cs.get_active(eh_atom).is_none() && cs.has_autoload_candidate(eh_atom) {
+                env.regs[..arity_u].copy_from_slice(&args_copy[..arity_u]);
+                *env.pc = pc as u32;
+                *env.reductions_left = 0;
+                *reds = 0;
+                return Err(TurnOutcome {
+                    kind: dreamvm_core_actor::TurnKind::Trap,
+                    payload: dreamvm_core_code::pack_autoload_trap_payload(eh_atom),
+                });
+            }
+            if matches!(
+                cs.resolve_export_for_caller(env.self_pid, eh_atom, undef_fn_atom, 3),
+                ExportLookup::ParkOnLoadPending
+            ) {
+                env.regs[..arity_u].copy_from_slice(&args_copy[..arity_u]);
+                *env.pc = pc as u32;
+                *env.reductions_left = 0;
+                *reds = 0;
+                return Err(TurnOutcome {
+                    kind: dreamvm_core_actor::TurnKind::Trap,
+                    payload: dreamvm_core_code::pack_on_load_trap_payload(eh_atom),
+                });
+            }
+        }
         let base = env.saved_words.len();
         env.saved_words.extend_from_slice(&args_copy[..arity_u]);
         let mut args_list = RawWord::nil();
@@ -7466,6 +7541,14 @@ fn is_host_boot_bif_name(mname: &str, fname: &str, arity: u8) -> bool {
             | ("dreamvm_user_io", "project_plain_init_arguments", 0)
             | ("dreamvm_user_io", "request_stop", 2)
             | ("dreamvm_user_io", "request_reboot", 0)
+            | ("init", "fetch_loaded", 0)
+            | ("init", "code_path_choice", 0)
+            | ("init", "ensure_loaded", 1)
+            | ("init", "script_id", 0)
+            | ("init", "script_name", 0)
+            | ("init", "get_configfd", 1)
+            | ("init", "set_configfd", 2)
+            | ("init", "make_permanent", 2)
             | ("net_kernel", "dflag_unicode_io", 1)
             | ("io", "printable_range", 0)
             | ("prim_tty", "isatty", 1)
@@ -7523,8 +7606,44 @@ fn is_host_boot_bif_name(mname: &str, fname: &str, arity: u8) -> bool {
     )
 }
 
+fn is_host_boot_bif_effective(
+    code_server: Option<&CodeServer>,
+    mod_atom: u32,
+    mname: &str,
+    fname: &str,
+    arity: u8,
+) -> bool {
+    if !is_host_boot_bif_name(mname, fname, arity) {
+        return false;
+    }
+    if let Some(cs) = code_server {
+        if mname == "application" && cs.has_real_application_controller() {
+            return false;
+        }
+        if matches!(mname, "file" | "prim_file") {
+            if CoreBifRegistry::resolve_by_names(mname, fname, arity).is_some() {
+                return false;
+            }
+            if cs.get_active(mod_atom).is_some() || cs.has_autoload_candidate(mod_atom) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 pub fn is_native_bif_mfa(
     atoms: Option<&AtomTable>,
+    mod_atom: u32,
+    fun_atom: u32,
+    arity: u8,
+) -> bool {
+    is_native_bif_mfa_with_cs(atoms, None, mod_atom, fun_atom, arity)
+}
+
+pub fn is_native_bif_mfa_with_cs(
+    atoms: Option<&AtomTable>,
+    code_server: Option<&CodeServer>,
     mod_atom: u32,
     fun_atom: u32,
     arity: u8,
@@ -7557,7 +7676,7 @@ pub fn is_native_bif_mfa(
                     | ("apply", 2 | 3)
             )))
         || CoreBifRegistry::resolve_by_names(&m, &f, arity).is_some()
-        || is_host_boot_bif_name(&m, &f, arity)
+        || is_host_boot_bif_effective(code_server, mod_atom, &m, &f, arity)
         || (m == "erts_internal"
             && matches!(
                 (f.as_str(), arity),
@@ -8201,6 +8320,97 @@ fn try_eval_host_boot_bif(
                 payload: dreamvm_core_code::pack_halt_trap_payload(0),
             })))
         }
+        ("init", "fetch_loaded", 0) => {
+            let loaded_atoms = cs.loaded_module_atoms();
+            let paths = cs.dynamic_code_paths();
+            let mut entries: Vec<(u32, String)> = Vec::new();
+            for ma in loaded_atoms {
+                let Some(name) = atoms.resolve(ma) else {
+                    continue;
+                };
+                if is_preloaded_module_name(&name) {
+                    continue;
+                }
+                let beam_rel = format!("{name}.beam");
+                let resolved_path = paths
+                    .iter()
+                    .find_map(|dir| {
+                        let cand = if dir.is_empty() || dir == "." {
+                            beam_rel.clone()
+                        } else {
+                            format!("{}/{beam_rel}", dir.trim_end_matches('/'))
+                        };
+                        if cs.stat_virtual_file(&cand).is_some()
+                            || std::path::Path::new(&cand).is_file()
+                        {
+                            Some(cand)
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or(beam_rel);
+                entries.push((ma, resolved_path));
+            }
+            let mut list = RawWord::nil();
+            for (ma, path_str) in entries.into_iter().rev() {
+                env.saved_words.push(list);
+                let path_w = alloc_charlist_gc(env, &path_str);
+                let tup = alloc_tuple_gc(env, &[RawWord::atom(ma), path_w]);
+                let prev = env.saved_words.pop().unwrap_or(RawWord::nil());
+                list = alloc_cons_gc(env, tup, prev);
+            }
+            Some(Ok(list))
+        }
+        ("init", "code_path_choice", 0) => {
+            let relaxed = cs
+                .get_init_arg("code_path_choice")
+                .is_some_and(|occ| occ.len() == 1 && occ[0].as_slice() == ["relaxed"]);
+            let a = atoms.intern(if relaxed { "relaxed" } else { "strict" });
+            Some(Ok(RawWord::atom(a)))
+        }
+        ("init", "ensure_loaded", 1) => {
+            let Some(m_atom) = env.regs[0].as_atom() else {
+                return Some(Err(raise_beam_error(
+                    env,
+                    pc,
+                    *reds,
+                    ATOM_ERROR,
+                    RawWord::atom(ATOM_BADARG),
+                )));
+            };
+            if m_atom == env.module.name_atom || cs.get_active(m_atom).is_some() {
+                let mod_tag = RawWord::atom(atoms.intern("module"));
+                return Some(Ok(alloc_tuple_gc(env, &[mod_tag, RawWord::atom(m_atom)])));
+            }
+            if cs.has_autoload_candidate(m_atom) {
+                *env.pc = pc as u32;
+                *env.reductions_left = 0;
+                *reds = 0;
+                return Some(Err(Err(TurnOutcome {
+                    kind: dreamvm_core_actor::TurnKind::Trap,
+                    payload: dreamvm_core_code::pack_autoload_trap_payload(m_atom),
+                })));
+            }
+            if atoms.resolve(m_atom).is_some_and(|s| {
+                is_preloaded_module_name(&s) || is_pure_native_bif_module(Some(cs), m_atom, &s)
+            }) {
+                let mod_tag = RawWord::atom(atoms.intern("module"));
+                return Some(Ok(alloc_tuple_gc(env, &[mod_tag, RawWord::atom(m_atom)])));
+            }
+            Some(Ok(RawWord::atom(atoms.intern("not_allowed"))))
+        }
+        ("init", "script_id", 0) => {
+            let name_w = alloc_charlist_gc(env, "dreamvm");
+            env.saved_words.push(name_w);
+            let vsn_w = alloc_charlist_gc(env, "0.8.0");
+            let nw = env.saved_words.pop().unwrap_or(name_w);
+            Some(Ok(alloc_tuple_gc(env, &[nw, vsn_w])))
+        }
+        ("init", "script_name", 0) => Some(Ok(RawWord::nil())),
+        ("init", "get_configfd", 1) => Some(Ok(RawWord::atom(atoms.intern("none")))),
+        ("init", "set_configfd", 2) | ("init", "make_permanent", 2) => {
+            Some(Ok(RawWord::atom(dreamvm_core_word::ATOM_OK)))
+        }
         ("net_kernel", "dflag_unicode_io", 1) => {
             if !eval_type_test(env.heap, TypeTestKind::Pid, env.regs[0]) {
                 return Some(Err(raise_beam_error(
@@ -8376,10 +8586,29 @@ fn try_eval_host_boot_bif(
             if is_preloaded_module_name(&name) || is_pure_native_bif_module(Some(cs), m_atom, &name)
             {
                 Some(Ok(RawWord::atom(atoms.intern("preloaded"))))
-            } else if m_atom == env.module.name_atom || cs.get_active(m_atom).is_some() {
-                Some(Ok(alloc_charlist_gc(env, &format!("{name}.beam"))))
             } else {
-                Some(Ok(RawWord::atom(atoms.intern("non_existing"))))
+                let beam_rel = format!("{name}.beam");
+                let on_path = cs.dynamic_code_paths().into_iter().find_map(|dir| {
+                    let cand = if dir.is_empty() || dir == "." {
+                        beam_rel.clone()
+                    } else {
+                        format!("{}/{beam_rel}", dir.trim_end_matches('/'))
+                    };
+                    if cs.stat_virtual_file(&cand).is_some()
+                        || std::path::Path::new(&cand).is_file()
+                    {
+                        Some(cand)
+                    } else {
+                        None
+                    }
+                });
+                if let Some(found_path) = on_path {
+                    Some(Ok(alloc_charlist_gc(env, &found_path)))
+                } else if m_atom == env.module.name_atom || cs.get_active(m_atom).is_some() {
+                    Some(Ok(alloc_charlist_gc(env, &beam_rel)))
+                } else {
+                    Some(Ok(RawWord::atom(atoms.intern("non_existing"))))
+                }
             }
         }
         ("code", "get_object_code", 1) => {
