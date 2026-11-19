@@ -8,6 +8,40 @@ per-row minima from incompatible products. The
 [historical baseline](runs/pre-c1-c3-baseline-summary.md) preserves its workloads
 and settings. Current pinned OTP separately owns semantic correctness.
 
+## Wave 5 `dreamvm-core` runtime qualification
+
+The [Wave 5 `dreamvm-core` runtime qualification](runs/wave5-core-qualification-2026-11-19.md)
+evaluates the `dreamvm-core-*` engine (`DREAMVM_ENGINE=core`) on ordinary
+`--release` binaries against the historical pre-C1/C3 baseline, the C1/C3
+structural-recovery baseline, and mise-pinned OTP 29.0.5 across all 10
+serialized benchmark suites and X-Ray binary/allocation audits (`0` skipped
+rows, `0` correctness mismatches).
+
+Actor messaging and `gen_server` surpass pre-C1/C3: `ring` reaches `1.16x` OTP
+compute wall (`30.21 ms` vs `63.13 ms` pre-C1/C3), `2.58x` OTP instructions
+(`5.388 B` vs `10.729 B` pre-C1/C3), `2.06x` cycles (`0.99x` total CPU), and
+`0.010` heap allocations (`1.68 B`) per hop; `gen_server` (`300K`) drops to
+`17.903 B` instructions (`5.55x` OTP, `4.26x` cycles vs `41.192 B` / `12.67x`
+pre-C1/C3). Daemon `+S1` `pingpong` (`23.817 B`, `5.41x` OTP) and `mixed`
+(`28.881 B`, `4.61x` OTP) beat pre-C1/C3 (`61.065 B` and `64.965 B`) by more
+than `2.2x`. Striped `[write_concurrency]` `counters:add` reaches `2.89x`/`2.96x`
+OTP instructions and `1.73x`/`2.14x` cycles at `+S1`/`+S4`. Subsystem and NIF
+highlights include `socket_recv_binary` (`0.65x` ins, `0.45x` cyc), `zlib_codec`
+(`1.44x` ins), `etf_roundtrip` (`1.84x` ins vs `4.69x` pre-C1/C3), `timer_churn`
+(`200K`: `2.52x` ins vs `3.20x` pre-C1/C3), `crypto_hash` (`1.07x` ins, `1.06x`
+cyc), `jiffy_encode` (`1.45x` ins), `jiffy_decode` (`1.58x` ins, `1.37x` cyc),
+`zstd_rt` (`0.63x` ins), small-message distribution (`1.46x` OTP, `107.6 ms`
+formation), and CLI cold start (`12.81 ms` `dreamvm run`, `92.96 ms` embedded
+`erl`, `105.80 ms` `elixir` vs `157.68 ms` OTP `elixir`). Phoenix LiveView TLS
+WebSocket throughput rises `10.7x` to `11.5x` over C1/C3 across `+S1`, `+S4`,
+and `+S32`, reaching `8,164.5 rt/s` on `+S4` `pingpong` (`p50 = 1.40 ms`,
+`p99 = 5.64 ms`, `0` errors) and `10,572.4 rt/s` on `+S32` `saturation` (`6.17x`
+OTP, `0` errors). Open Ring 0 through Ring 5 optimization targets (`BigInt`
+`factorial`, `sieve`, `HAMT` probes, `binary_parse`, `socket_recv_list`,
+`256 KiB` fragmented distribution, `7.053 KiB` `100K` idle PSS, `fanout` burst
+socket pressure, and `#[rustler::nif]` `SerdeTerm` document allocation) remain
+tracked in the dated report.
+
 ## Peripheral socket, TLS, and dispatch comparison
 
 The [peripheral socket, TLS, and dispatch comparison](runs/peripheral-socket-tls-dispatch-2026-11-18.md)
