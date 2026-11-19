@@ -3,10 +3,41 @@
 //! A prepared step owns fallible output and next-state delta only. It does
 //! not mutate the original framing state or consume the completed raw read.
 
-use crate::{PacketMode, PortMessage};
+/// Packet framing mode for a port's stdout stream (`{packet, N}` or `{line, L}`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PacketMode {
+    /// No framing; pass data through as it arrives.
+    #[default]
+    Raw,
+    /// 1-byte big-endian length prefix.
+    N1,
+    /// 2-byte big-endian length prefix.
+    N2,
+    /// 4-byte big-endian length prefix.
+    N4,
+    /// Line mode with a maximum line length (`{line, L}`; bare `line` uses 512).
+    Line(usize),
+}
 
+/// Framed data unit produced from a port byte stream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PortMessage {
+    /// Raw or length-prefixed packet payload bytes (`{Port, {data, Bytes}}`).
+    Data(Vec<u8>),
+    /// Line-mode unit carrying line bytes (newline stripped) and `eol`/`noeol`.
+    LineData {
+        /// Line bytes with trailing `\n` (and `\r\n`) stripped.
+        bytes: Vec<u8>,
+        /// `true` for a newline-terminated line (`eol`), `false` for `noeol`.
+        eol: bool,
+    },
+    /// End-of-stream marker when `eof` framing completes at terminal read.
+    Eof,
+}
+
+/// Incremental read-framing state machine for OS port byte streams.
 #[derive(Debug)]
-pub(crate) struct OsReadFraming {
+pub struct OsReadFraming {
     mode: PacketMode,
     pending: Vec<u8>,
     cr_held: bool,
@@ -41,16 +72,22 @@ impl FramingDelta {
     }
 }
 
-pub(crate) struct PreparedReadStep {
+/// One fallibly prepared framing step ready to commit onto [`OsReadFraming`].
+pub struct PreparedReadStep {
     delta: FramingDelta,
-    pub(crate) cursor: usize,
-    pub(crate) message: Option<PortMessage>,
-    pub(crate) input_bytes: usize,
-    pub(crate) complete: bool,
+    /// Updated byte cursor into the raw input slice.
+    pub cursor: usize,
+    /// Framed message produced by this step, if any.
+    pub message: Option<PortMessage>,
+    /// Number of newly consumed input bytes accounted by this step.
+    pub input_bytes: usize,
+    /// Whether the current raw slice is completely drained.
+    pub complete: bool,
 }
 
 impl PreparedReadStep {
-    pub(crate) fn commit(self, framing: &mut OsReadFraming) {
+    /// Apply the prepared state transition to `framing`.
+    pub fn commit(self, framing: &mut OsReadFraming) {
         self.delta.commit(framing);
     }
 }
@@ -69,7 +106,8 @@ enum StopReason {
 }
 
 impl OsReadFraming {
-    pub(crate) fn new(mode: PacketMode) -> Self {
+    /// Construct a fresh framing state machine in `mode`.
+    pub fn new(mode: PacketMode) -> Self {
         Self {
             mode,
             pending: Vec::new(),
@@ -77,7 +115,13 @@ impl OsReadFraming {
         }
     }
 
-    pub(crate) fn prepare(
+    /// Prepare the next framed unit from `raw[cursor..]`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err(())` on allocation refusal or integer length overflow.
+    #[allow(clippy::result_unit_err)]
+    pub fn prepare(
         &mut self,
         raw: &[u8],
         cursor: usize,

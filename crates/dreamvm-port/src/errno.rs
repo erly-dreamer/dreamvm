@@ -6,8 +6,11 @@
 //! selected caller. Other platforms explicitly take that fallback for every
 //! code; their named errno parity remains a separate host boundary.
 
+/// Map a host POSIX `errno` integer to OTP's lowercase `erl_errno_id` atom
+/// spelling (`"enoent"`, `"eacces"`, `"epipe"`, etc.), or `None` when OTP falls
+/// back to `errno_<N>`.
 #[cfg(target_os = "linux")]
-pub(crate) fn errno_name(code: i32) -> Option<&'static str> {
+pub fn errno_name(code: i32) -> Option<&'static str> {
     Some(match code {
         1 => "eperm",
         2 => "enoent",
@@ -146,7 +149,9 @@ pub(crate) fn errno_name(code: i32) -> Option<&'static str> {
     })
 }
 
+/// Map a host POSIX `errno` integer to OTP's lowercase `erl_errno_id` atom
+/// spelling, returning `None` on platforms that use the `errno_<N>` fallback.
 #[cfg(not(target_os = "linux"))]
-pub(crate) fn errno_name(_code: i32) -> Option<&'static str> {
+pub fn errno_name(_code: i32) -> Option<&'static str> {
     None
 }

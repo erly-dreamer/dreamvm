@@ -194,11 +194,11 @@ impl DistTlsConfig {
         vec![&rustls::version::TLS13, &rustls::version::TLS12]
     }
 
-    /// Build the initiator-side ([`DistClient`](crate::client::DistClient))
+    /// Build the initiator-side
     /// rustls config: verify the acceptor's cert against the CA, and (in
     /// `MutualAuth`) present this node's own cert.
     ///
-    /// When `node_name_pin` is `true`, a [`ServerSidePinVerifier`] is injected
+    /// When `node_name_pin` is `true`, a [`ServerSidePinVerifier`](crate::cn_san_verifier::ServerSidePinVerifier) is injected
     /// as `additional_verifier` so the acceptor's cert CN/SAN is checked
     /// against the expected node host. When `false`, a `tracing::warn!` flags
     /// the reduced security posture.
@@ -207,7 +207,7 @@ impl DistTlsConfig {
     ///
     /// Returns [`DistError::TlsConfig`] if the cert / key / CA PEM material
     /// cannot be loaded or parsed.
-    pub(crate) fn build_client(&self) -> Result<TlsConfig, DistError> {
+    pub fn build_client(&self) -> Result<TlsConfig, DistError> {
         use crate::cn_san_verifier::ServerSidePinVerifier;
 
         ensure_crypto_provider();
@@ -245,11 +245,11 @@ impl DistTlsConfig {
         })
     }
 
-    /// Build the acceptor-side ([`DistServer`](crate::server::DistServer))
+    /// Build the acceptor-side
     /// rustls config: always present this node's cert, and (in `MutualAuth`)
     /// require + verify the initiator's client cert against the CA.
     ///
-    /// [`ClientSidePinVerifier`] is always installed in `MutualAuth`. rustls
+    /// [`ClientSidePinVerifier`](crate::cn_san_verifier::ClientSidePinVerifier) is always installed in `MutualAuth`. rustls
     /// validates the client chain during TLS; after the distribution handshake
     /// establishes the peer name, erly invokes the verifier with the retained
     /// leaf/intermediate chain. When `node_name_pin` is `true`, CN/SAN must
@@ -260,7 +260,7 @@ impl DistTlsConfig {
     ///
     /// Returns [`DistError::TlsConfig`] if the cert / key / CA PEM material
     /// cannot be loaded or parsed.
-    pub(crate) fn build_server(&self) -> Result<TlsServerConfig, DistError> {
+    pub fn build_server(&self) -> Result<TlsServerConfig, DistError> {
         use crate::cn_san_verifier::ClientSidePinVerifier;
 
         ensure_crypto_provider();

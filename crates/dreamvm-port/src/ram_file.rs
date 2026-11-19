@@ -233,10 +233,6 @@ impl RamReply {
 /// separate allocation `size`; the `Vec` grows on demand, and `end` is the
 /// authoritative valid length.
 pub struct RamFilePort {
-    /// Shared count for selected immediate driver callbacks on this port.
-    pub(crate) profile_active_workers: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-    /// Original open command, including any arguments after the driver name.
-    pub(crate) name: String,
     /// Open-mode flags (`RAM_FILE_MODE_READ` / `RAM_FILE_MODE_WRITE`), set by
     /// the `RAM_FILE_OPEN` command. Zero until opened.
     flags: u32,
@@ -257,9 +253,10 @@ pub struct RamFilePort {
     fail_next_prepare: Option<RamFilePrepareFault>,
 }
 
-/// Predictable selected RAM-file command storage rejection.
+/// Predictable RAM-file command storage rejection.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum RamFilePrepareError {
+pub enum RamFilePrepareError {
+    /// Fallible buffer or reply-queue reservation failed.
     Storage,
 }
 
@@ -293,9 +290,9 @@ impl RamFilePrepareFaultKind {
     }
 }
 
-/// Allocation-complete selected RAM-file mutation and reply.
+/// Allocation-complete RAM-file mutation and reply.
 #[must_use = "a prepared RAM-file command must commit under its unchanged driver authority"]
-pub(crate) struct PreparedRamFileCommand<'command> {
+pub struct PreparedRamFileCommand<'command> {
     mutation: PreparedRamFileMutation<'command>,
     reply: RamReply,
 }
@@ -319,7 +316,7 @@ enum PreparedRamFileMutation<'command> {
 
 impl PreparedRamFileCommand<'_> {
     /// Commit the already-reserved state change and append its reply.
-    pub(crate) fn commit(self, file: &mut RamFilePort) {
+    pub fn commit(self, file: &mut RamFilePort) {
         let Self { mutation, reply } = self;
         match mutation {
             PreparedRamFileMutation::None => {}
@@ -359,13 +356,7 @@ impl RamFilePort {
     /// `binary_mode` reflects the `binary` open-port option. The buffer is
     /// empty until the first `RAM_FILE_OPEN` command arrives.
     pub fn new(binary_mode: bool) -> Self {
-        Self::with_name(binary_mode, "ram_file_drv".to_owned())
-    }
-
-    fn with_name(binary_mode: bool, name: String) -> Self {
         RamFilePort {
-            profile_active_workers: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            name,
             flags: 0,
             buf: Vec::new(),
             end: 0,
@@ -375,11 +366,6 @@ impl RamFilePort {
             #[cfg(test)]
             fail_next_prepare: None,
         }
-    }
-
-    /// Create a selected linked port with its exact OTP-visible open name.
-    pub(crate) fn with_open_name(binary_mode: bool, name: String) -> Self {
-        Self::with_name(binary_mode, name)
     }
 
     /// Process one binary command, queueing exactly one reply.
@@ -412,13 +398,18 @@ impl RamFilePort {
         true
     }
 
-    /// Prepare one selected command without changing semantic file state.
+    /// Prepare one command without changing semantic file state.
     ///
     /// The complete reply, pending slot, and any new file-buffer capacity are
     /// owned or reserved before this returns. Commit therefore changes flags,
     /// buffer bytes, cursor, valid length, and the pending queue without an
     /// allocation point between them.
-    pub(crate) fn prepare_command<'command>(
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RamFilePrepareError::Storage`] when reply or buffer capacity
+    /// cannot be reserved.
+    pub fn prepare_command<'command>(
         &mut self,
         cmd: &'command [u8],
     ) -> Result<Option<PreparedRamFileCommand<'command>>, RamFilePrepareError> {

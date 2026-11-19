@@ -1634,12 +1634,35 @@ impl CoreDistPeer {
         nodes: &NodeIdentityTable,
         dir: &PidSlotDirectory,
     ) -> Result<CoreDistPollSummary, CoreDistErr> {
-        let mut summary = CoreDistPollSummary::default();
-        let prev_ticks = self.reassembler.ticks_received;
+        let (frames, bytes_consumed, ticks_received) = self.extract_wire_frames(bytes, atoms)?;
+        let mut summary = CoreDistPollSummary {
+            bytes_consumed,
+            ticks_received,
+            frames_decoded: frames.len(),
+            events: Vec::new(),
+        };
 
-        let frames = if self.rx_tail.is_empty() {
+        for frame in frames {
+            if let Some(ev) = self.dispatch_wire_frame(frame, atoms, nodes, dir)? {
+                summary.events.push(ev);
+            }
+        }
+        Ok(summary)
+    }
+
+    /// Reassemble length-prefixed distribution wire bytes into [`CompletedDistFrame`]s,
+    /// updating `InAtomCache` in wire order while returning `(frames, bytes_consumed, ticks_received)`.
+    ///
+    /// # Errors
+    /// Returns [`CoreDistErr`] if framing or atom-cache headers violate protocol bounds.
+    pub fn extract_wire_frames(
+        &mut self,
+        bytes: &[u8],
+        atoms: &AtomTable,
+    ) -> Result<(Vec<CompletedDistFrame>, usize, u64), CoreDistErr> {
+        let prev_ticks = self.reassembler.ticks_received;
+        let (frames, bytes_consumed) = if self.rx_tail.is_empty() {
             let (completed, consumed) = self.feed_stream_bounded(bytes, atoms)?;
-            summary.bytes_consumed = consumed;
             if let Some(rem) = bytes.get(consumed..)
                 && !rem.is_empty()
             {
@@ -1649,7 +1672,7 @@ impl CoreDistPeer {
                 }
                 self.rx_tail.extend_from_slice(rem);
             }
-            completed
+            (completed, consumed)
         } else {
             let max_tail = self.reassembler.max_message_bytes.saturating_add(4);
             if self.rx_tail.len().saturating_add(bytes.len()) > max_tail {
@@ -1658,30 +1681,30 @@ impl CoreDistPeer {
             }
             self.rx_tail.extend_from_slice(bytes);
             let combined = core::mem::take(&mut self.rx_tail);
-            let (completed, consumed) = match self.feed_stream_bounded(&combined, atoms) {
-                Ok(pair) => pair,
-                Err(err) => {
-                    return Err(err);
-                }
-            };
-            summary.bytes_consumed = bytes.len();
+            let (completed, consumed) = self.feed_stream_bounded(&combined, atoms)?;
             if let Some(rem) = combined.get(consumed..)
                 && !rem.is_empty()
             {
                 self.rx_tail.extend_from_slice(rem);
             }
-            completed
+            (completed, bytes.len())
         };
+        let ticks_received = self.reassembler.ticks_received.saturating_sub(prev_ticks);
+        Ok((frames, bytes_consumed, ticks_received))
+    }
 
-        summary.ticks_received = self.reassembler.ticks_received.saturating_sub(prev_ticks);
-        summary.frames_decoded = frames.len();
-
-        for frame in frames {
-            if let Some(ev) = self.dispatch_completed_frame(frame, atoms, nodes, dir)? {
-                summary.events.push(ev);
-            }
-        }
-        Ok(summary)
+    /// Decode and deliver one reassembled [`CompletedDistFrame`] into `dir`.
+    ///
+    /// # Errors
+    /// Returns [`CoreDistErr`] if ETF decoding or control tuple validation fails.
+    pub fn dispatch_wire_frame(
+        &mut self,
+        frame: CompletedDistFrame,
+        atoms: &AtomTable,
+        nodes: &NodeIdentityTable,
+        dir: &PidSlotDirectory,
+    ) -> Result<Option<CoreDistEvent>, CoreDistErr> {
+        self.dispatch_completed_frame(frame, atoms, nodes, dir)
     }
 
     fn feed_stream_bounded(
