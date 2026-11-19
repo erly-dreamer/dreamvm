@@ -1,5 +1,3 @@
-#![cfg(feature = "runtime")]
-
 //! Exact scheduled replay for every higher-order entry in `lists_oracle.toml`.
 //!
 //! The layer-6 direct runner cannot invoke a real BEAM closure, so it keeps
@@ -7,6 +5,8 @@
 //! closure fixture compiled with the pinned OTP, enters each export through the
 //! scheduler, and compares the complete return or exception through the shared
 //! oracle assertion.
+
+#![cfg(feature = "runtime")]
 
 use dreamvm_test_harness::{OracleEntry, OracleProvenance, assert_matches_oracle, init_tracing};
 

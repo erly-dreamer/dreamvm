@@ -1,23 +1,16 @@
-//! The error type for resource operations.
+//! Error types for resource handles and owner-tracking registries.
 
 use std::fmt;
 
-/// Errors produced by `Resource<T>` and `ResourceRef` operations.
+/// Errors produced by [`crate::Resource`] and [`dreamvm_core_heap::cold_resources::ColdHandleId`] operations.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResourceError {
     /// The resource was already closed (via an explicit-close call on any
-    /// clone). Subsequent operations on any surviving clone observe this error.
-    ///
-    /// Corresponds to OTP's behaviour when calling a BIF on an already-released
-    /// `enif_make_resource` handle.
+    /// clone) or its cold-table slot was retired.
     AlreadyClosed,
 
-    /// The caller attempted to downcast a `ResourceRef` to a concrete type
-    /// that does not match the type that was wrapped at construction time.
-    ///
-    /// The `expected` field names the type the caller requested; `actual` names
-    /// the type stored in the resource (as returned by
-    /// `std::any::type_name::<T>()`).
+    /// The caller attempted to downcast a cold resource slot to a concrete type
+    /// that does not match the type wrapped at construction time.
     TypeMismatch {
         /// The Rust type name the caller requested.
         expected: &'static str,
@@ -25,12 +18,8 @@ pub enum ResourceError {
         actual: &'static str,
     },
 
-    /// The resource is **poisoned**: a thread panicked while holding the
-    /// internal lock, so the wrapped value may be in a torn / half-updated
-    /// state. Access is refused rather than handing back possibly-corrupt data.
-    ///
-    /// A poisoned resource is also observably closed (`is_closed()` is `true`),
-    /// so callers that only branch on closed-ness need no new arm.
+    /// The resource is poisoned: a thread panicked while holding the internal
+    /// lock, so the wrapped value may be in a torn state.
     Poisoned,
 }
 
@@ -50,3 +39,29 @@ impl fmt::Display for ResourceError {
 }
 
 impl std::error::Error for ResourceError {}
+
+/// Why a resource owner capability could not be captured or used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResourceOwnerError {
+    /// No BEAM process is running in the current scheduler slot.
+    NoProcessContext,
+    /// The VM captured by this owner capability has stopped.
+    VmStopped,
+    /// The owning process exited before the resource could be registered.
+    OwnerExited,
+    /// The supplied pid was not minted by this registry's VM.
+    ForeignOwner,
+}
+
+impl fmt::Display for ResourceOwnerError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoProcessContext => write!(f, "no BEAM process is running in this context"),
+            Self::VmStopped => write!(f, "the resource owner's VM has stopped"),
+            Self::OwnerExited => write!(f, "the resource owner process has exited"),
+            Self::ForeignOwner => write!(f, "the resource owner belongs to another VM"),
+        }
+    }
+}
+
+impl std::error::Error for ResourceOwnerError {}

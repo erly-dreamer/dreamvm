@@ -19,9 +19,37 @@ use core::marker::PhantomData;
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
 
-use dreamvm_resources::cross_sched::{Channel, Receiver, Sender};
 use loom::sync::atomic::AtomicUsize;
 use loom::sync::{Arc, Mutex};
+
+struct Channel<T>(std::marker::PhantomData<T>);
+struct Sender<T>(Arc<Mutex<Vec<T>>>);
+struct Receiver<T>(Arc<Mutex<Vec<T>>>);
+
+impl<T> Clone for Sender<T> {
+    fn clone(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+}
+
+impl<T> Channel<T> {
+    fn new() -> (Sender<T>, Receiver<T>) {
+        let q = Arc::new(Mutex::new(Vec::new()));
+        (Sender(Arc::clone(&q)), Receiver(q))
+    }
+}
+
+impl<T> Sender<T> {
+    fn send(&self, value: T) {
+        self.0.lock().unwrap().push(value);
+    }
+}
+
+impl<T> Receiver<T> {
+    fn drain(&self) -> Vec<T> {
+        std::mem::take(&mut *self.0.lock().unwrap())
+    }
+}
 
 const VM_DOMAIN: usize = 3;
 const PID_ID: usize = 17;

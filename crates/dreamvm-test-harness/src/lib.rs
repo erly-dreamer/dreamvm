@@ -60,14 +60,16 @@
 //! API. A leaf oracle test may disable default features to use only the term
 //! parser and oracle schema without pulling the VM and interpreter graph.
 
+#[cfg(feature = "runtime")]
+use std::cell::RefCell;
 use std::path::Path;
 #[cfg(feature = "runtime")]
 use std::sync::OnceLock;
 
 #[cfg(feature = "runtime")]
-pub use dreamvm::VmRunValue;
+pub use dreamvm::core_vm::{CoreExecOutcome, CoreVmError};
 #[cfg(feature = "runtime")]
-use dreamvm::{Vm, VmError};
+use dreamvm::core_vm::{CoreVm, CoreVmConfig};
 pub use erly_etf::Term;
 /// Structured TOML error returned when an oracle file cannot be decoded.
 pub use toml::de::Error as OracleParseError;
@@ -131,7 +133,7 @@ pub enum HarnessError {
     /// The VM rejected a load or call.
     #[cfg(feature = "runtime")]
     #[error("VM error: {0}")]
-    VmError(#[from] VmError),
+    VmError(#[from] CoreVmError),
 
     /// Filesystem error reading an oracle file.
     #[error("oracle IO error: {0}")]
@@ -146,81 +148,48 @@ pub enum HarnessError {
 // Harness
 // ---------------------------------------------------------------------------
 
-/// The test harness: wraps a [`Vm`] and the loaded fixture state.
-///
-/// Construct with [`Harness::new`], load fixtures with [`Harness::load_fixture`],
-/// then drive calls via [`Harness::call`] or the BDD-shaped fluent helpers
-/// starting with [`Harness::given_module`].
+/// The test harness: wraps a [`CoreVm`] and loaded fixture state.
 #[cfg(feature = "runtime")]
 pub struct Harness {
-    vm: Vm,
+    vm: RefCell<CoreVm>,
 }
 
 #[cfg(feature = "runtime")]
 impl Harness {
-    /// Enable or disable Erlang debugger support for subsequent calls.
-    ///
-    /// Debugger support is disabled by default, matching OTP without `+D`.
-    /// Configure it before building schedulers or running BEAM calls. Existing
-    /// schedulers retain their own configured registry setting.
-    ///
-    pub fn configure_debugger(&mut self, enabled: bool) {
-        self.vm.configure_debugger(enabled);
-    }
-
-    /// Enable or disable Erlang debugger line breakpoint instrumentation for subsequent module loads.
-    pub fn configure_debugger_line_breakpoints(&mut self, enabled: bool) {
-        self.vm.configure_debugger_line_breakpoints(enabled);
-    }
-
-    /// Construct a new harness with a fresh [`Vm`].
-    ///
-    /// Delegates to [`Vm::new`] then preloads OTP runtime wrappers and iterators.
-    ///
-    /// The preloads are a baseline for fixtures that call any of the
-    /// iterator-shaped HO BIFs (`lists:*` map/fold/foreach/etc.; `maps:*`
-    /// map/fold/foreach/etc.). These functions run from the `.beam` module
-    /// body, so a harness without a code path needs the modules loaded before
-    /// a fixture can call them.
-    ///
-    /// Also calls [`init_tracing`] so that `DREAM_LOG=...` surfaces trace
-    /// events in any test that uses a [`Harness`] without requiring explicit
-    /// per-test setup.
+    /// Construct a new harness with a fresh [`CoreVm`].
     ///
     /// # Panics
     ///
     /// Panics if a baseline OTP fixture fails to load.
-    /// These fixtures are committed and ship with the workspace, so a failure
-    /// here is an invariant break rather than a test-input error.
     pub fn new() -> Self {
         init_tracing();
-        let mut vm = Vm::new();
-        let module = "otp/erlang";
-        vm.load_bytes(dreamvm_test_fixtures::fixture_bytes(module))
-            .unwrap_or_else(|error| panic!("{module}.beam must load: {error}"));
-        vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("otp/lists"))
-            .expect("otp/lists.beam must load (test-harness baseline preload)");
-        vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("otp/maps"))
-            .expect("otp/maps.beam must load (test-harness baseline preload)");
-        Self { vm }
+        let mut vm = CoreVm::new(CoreVmConfig::default());
+        vm.load_bytes(
+            dreamvm_test_fixtures::fixture_bytes("otp/erlang"),
+            "otp/erlang.beam",
+        )
+        .unwrap_or_else(|error| panic!("otp/erlang.beam must load: {error}"));
+        vm.load_bytes(
+            dreamvm_test_fixtures::fixture_bytes("otp/lists"),
+            "otp/lists.beam",
+        )
+        .expect("otp/lists.beam must load (test-harness baseline preload)");
+        vm.load_bytes(
+            dreamvm_test_fixtures::fixture_bytes("otp/maps"),
+            "otp/maps.beam",
+        )
+        .expect("otp/maps.beam must load (test-harness baseline preload)");
+        Self {
+            vm: RefCell::new(vm),
+        }
     }
 
-    /// Load a fixture by name into the owned [`Vm`].
-    ///
-    /// `name` is the bare fixture name (e.g. `"factorial"`).  For user-written
-    /// fixtures the harness resolves the path via
-    /// `dreamvm_test_fixtures::fixture_path`. For OTP fixtures (`otp/*` names)
-    /// the bytes are loaded directly via `Vm::load_bytes` (the path layout
-    /// `fixtures/otp/<name>.beam` is not produced by `fixture_path`, which
-    /// only handles flat names).
+    /// Load a fixture by name into the owned [`CoreVm`].
     ///
     /// # Errors
     ///
-    /// - [`HarnessError::FixtureNotFound`]: `name` is not in the fixture
-    ///   registry. Call `dreamvm_test_fixtures::list_fixtures()` to see
-    ///   valid names.
-    /// - [`HarnessError::VmError`]: [`Vm::load`] failed, for example because
-    ///   the fixture bytes were invalid or lowering failed.
+    /// - [`HarnessError::FixtureNotFound`]: `name` is not in the fixture registry.
+    /// - [`HarnessError::VmError`]: loading or validating the `.beam` module failed.
     pub fn load_fixture(&mut self, name: &str) -> Result<(), HarnessError> {
         let known = dreamvm_test_fixtures::list_fixtures();
         if !known.contains(&name) {
@@ -228,38 +197,25 @@ impl Harness {
         }
         if name.starts_with("otp/") {
             let bytes = dreamvm_test_fixtures::fixture_bytes(name);
-            self.vm.load_bytes(bytes)?;
+            self.vm.get_mut().load_bytes(bytes, name)?;
         } else {
             let path = dreamvm_test_fixtures::fixture_path(name);
-            self.vm.load(&path)?;
+            self.vm.get_mut().load_file(&path)?;
         }
         Ok(())
     }
 
-    /// Call a function on a loaded module; returns a rich [`CallResult`].
-    ///
-    /// The module must already be loaded via [`Harness::load_fixture`].
-    /// Portable ETF arguments enter the selected scheduler directly.
+    /// Call a function on a loaded module; returns a [`CallResult`].
     pub fn call(&self, module: &str, function: &str, args: &[Term]) -> CallResult {
         self.run_scheduled_etf(module, function, args)
     }
 
-    /// Call a function with exact owned arguments; returns a rich [`CallResult`].
-    ///
-    /// The module must already be loaded via [`Harness::load_fixture`].
-    /// Run a selected scheduler entry from heap-independent owner arguments.
-    pub fn run_scheduled(
-        &self,
-        module: &str,
-        function: &str,
-        args: &[dreamvm::OwnedTerm],
-    ) -> CallResult {
-        CallResult {
-            result: self.vm.run_scheduled(module, function, args),
-        }
+    /// Run a scheduled entry from portable ETF arguments.
+    pub fn run_scheduled(&self, module: &str, function: &str, args: &[Term]) -> CallResult {
+        self.run_scheduled_etf(module, function, args)
     }
 
-    /// Run a selected scheduler entry from portable ETF arguments.
+    /// Run a scheduled entry from portable ETF arguments.
     pub fn run_scheduled_etf(
         &self,
         module: &str,
@@ -267,24 +223,19 @@ impl Harness {
         args: &[erly_etf::Term],
     ) -> CallResult {
         CallResult {
-            result: self.vm.run_scheduled_etf(module, function, args),
+            result: self.vm.borrow_mut().run_scheduled_etf(module, function, args),
         }
     }
 
-    /// Snapshot the recent rendered log events owned by this harness's VM.
-    ///
-    /// The snapshot contains owned values and exposes no logging-backend
-    /// configuration or mutation authority.
+    /// Snapshot the recent rendered log events recorded in the logging ring buffer.
     #[doc(hidden)]
     #[must_use]
-    pub fn recent_log_events(&self) -> Vec<dreamvm::LogEvent> {
-        self.vm.recent_log_events()
+    pub fn recent_log_events(&self) -> Vec<dreamvm_logging::event::LogEvent> {
+        dreamvm_logging::backend::recent_events()
     }
 
     /// Fluent entry point: bind `name` and return a [`ModuleContext`] for a
     /// call assertion.
-    ///
-    /// The module must already have been loaded with [`Harness::load_fixture`].
     pub fn given_module(&mut self, name: &str) -> ModuleContext<'_> {
         ModuleContext {
             harness: self,
@@ -305,72 +256,40 @@ impl Default for Harness {
 // ---------------------------------------------------------------------------
 
 /// The result of a [`Harness::call`], wrapped for assertion ergonomics.
-///
-/// Consuming assertion methods (`expect_ok`, `expect_exception`,
-/// `expect_value`) take `self` and panic with a descriptive message on
-/// mismatch, which is the intended use inside `#[test]` functions.
 #[derive(Debug)]
 #[cfg(feature = "runtime")]
 pub struct CallResult {
-    /// The selected VM result or failure.
-    pub result: Result<VmRunValue, VmError>,
+    /// The VM execution outcome or runtime error.
+    pub result: Result<CoreExecOutcome, CoreVmError>,
 }
 
 #[cfg(feature = "runtime")]
 impl CallResult {
-    /// Assert the call succeeded and return the value.
+    /// Assert the call succeeded and return its portable ETF [`Term`].
     ///
     /// # Panics
     ///
-    /// Panics with a descriptive message if the call returned an error.
-    /// Assert the selected call succeeded and return its heap-independent
-    /// owner.
-    ///
-    /// # Panics
-    ///
-    /// Panics with a descriptive message if the call returned an error.
-    pub fn expect_ok(self) -> VmRunValue {
+    /// Panics if the call raised an exception, halted, or returned a VM error.
+    pub fn expect_ok(self) -> Term {
         match self.result {
-            Ok(value) => value,
+            Ok(CoreExecOutcome::Value(value)) => value,
+            Ok(CoreExecOutcome::Exception { class, reason }) => {
+                panic!("expected Ok result, got uncaught exception {class}:{reason:?}")
+            }
+            Ok(CoreExecOutcome::Halted(status)) => {
+                panic!("expected Ok result, got VM halt({status})")
+            }
             Err(error) => panic!("expected Ok result, got Err: {error}"),
         }
     }
 
-    /// Assert the selected call raised an exception and return its exact
-    /// heap-independent terminal.
+    /// Assert that the call returned a value equal to `expected`.
     ///
     /// # Panics
     ///
-    /// Panics if the call returned `Ok` or if it returned a non-exception VM
-    /// error.
-    pub fn expect_exception(self) -> dreamvm_interp::OwnedUncaughtException {
-        match self.result {
-            Err(VmError::CallError(interp_err)) => match *interp_err {
-                dreamvm_interp::InterpError::OwnedUncaughtException(exception) => exception,
-                other => panic!(
-                    "expected exception (InterpError::OwnedUncaughtException), \
-                     got interpreter fault: {other}"
-                ),
-            },
-            Err(other) => panic!("expected exception (CallError), got: {other}"),
-            Ok(value) => panic!("expected exception, got Ok({value:?})"),
-        }
-    }
-
-    /// Assert that the selected call returned a value equal to `expected`.
-    ///
-    /// The selected result remains a [`VmRunValue`] owner and is projected
-    /// directly to ETF for the assertion.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the result is `Err`, either value cannot be represented as
-    /// ETF, or the projected values differ.
+    /// Panics if the call failed or returned a different value.
     pub fn expect_value(self, expected: Term) {
         let got = self.expect_ok();
-        let got = dreamvm_etf::owned_to_etf(got).unwrap_or_else(|error| {
-            panic!("CallResult: selected result projection failed: {error}")
-        });
         assert_eq!(
             got, expected,
             "CallResult: expected {expected:?}, got {got:?}"
@@ -383,9 +302,6 @@ impl CallResult {
 // ---------------------------------------------------------------------------
 
 /// Builder returned by [`Harness::given_module`].
-///
-/// Carries a reference to the harness and the module name.  Call
-/// [`ModuleContext::when_called`] to record the function and arguments.
 #[cfg(feature = "runtime")]
 pub struct ModuleContext<'a> {
     harness: &'a Harness,
@@ -406,9 +322,6 @@ impl<'a> ModuleContext<'a> {
 }
 
 /// Builder returned by [`ModuleContext::when_called`].
-///
-/// Call [`CallBuilder::then_returns`] or [`CallBuilder::then_exception`] to
-/// drive the call and assert the outcome.
 #[cfg(feature = "runtime")]
 pub struct CallBuilder<'a> {
     harness: &'a Harness,
@@ -427,23 +340,6 @@ impl<'a> CallBuilder<'a> {
     pub fn then_returns(self, expected: Term) {
         let result = self.harness.call(&self.module, &self.function, &self.args);
         result.expect_value(expected);
-    }
-
-    /// Assert the call raises an exception of the given [`dreamvm_error::Class`].
-    ///
-    /// # Panics
-    ///
-    /// Panics if the call succeeds, if the call returns a non-exception
-    /// interpreter fault, or if the exception class does not match `class`.
-    pub fn then_exception(self, class: dreamvm_error::Class) {
-        let result = self.harness.call(&self.module, &self.function, &self.args);
-        let exc = result.expect_exception();
-        let observed = exc.class();
-        assert_eq!(
-            observed, class,
-            "then_exception: expected class {class:?}, got {:?}",
-            observed
-        );
     }
 }
 
@@ -550,16 +446,10 @@ pub fn assert_matches_oracle(call_result: CallResult, entry: &OracleEntry) {
         &entry.expected_value,
         &entry.expected_exception,
     ) {
-        (Ok(got), Some(expected_str), None) => {
+        (Ok(CoreExecOutcome::Value(got)), Some(expected_str), None) => {
             let expected = parse_term_notation(expected_str).unwrap_or_else(|error| {
                 panic!(
                     "oracle entry {:?}: cannot parse expected_value {expected_str:?}: {error}",
-                    entry.name
-                )
-            });
-            let got = dreamvm_etf::owned_to_etf(got).unwrap_or_else(|error| {
-                panic!(
-                    "oracle entry {:?}: cannot project selected result: {error}",
                     entry.name
                 )
             });
@@ -569,16 +459,7 @@ pub fn assert_matches_oracle(call_result: CallResult, entry: &OracleEntry) {
                 entry.name
             );
         }
-        (Err(VmError::CallError(interp_err)), None, Some(expected_class)) => {
-            let exc = match *interp_err {
-                dreamvm_interp::InterpError::OwnedUncaughtException(exception) => exception,
-                other => panic!(
-                    "oracle entry {:?}: expected BEAM exception of class \
-                     {expected_class:?}, got interpreter fault: {other}",
-                    entry.name
-                ),
-            };
-            let (class, _flags, reason, _stacktrace) = exc.into_parts();
+        (Ok(CoreExecOutcome::Exception { class, reason }), None, Some(expected_class)) => {
             assert_eq!(
                 class.as_str(),
                 expected_class.as_str(),
@@ -594,18 +475,25 @@ pub fn assert_matches_oracle(call_result: CallResult, entry: &OracleEntry) {
                         entry.name
                     )
                 });
-                let got = dreamvm_etf::owned_to_etf(reason).unwrap_or_else(|error| {
-                    panic!(
-                        "oracle entry {:?}: cannot project selected exception reason: {error}",
-                        entry.name
-                    )
-                });
                 assert_eq!(
-                    got, expected,
-                    "oracle entry {:?}: expected exception reason {reason_str:?}, got {got:?}",
+                    reason, expected,
+                    "oracle entry {:?}: expected exception reason {reason_str:?}, got {reason:?}",
                     entry.name
                 );
             }
+        }
+        (Ok(other), None, Some(expected_class)) => {
+            panic!(
+                "oracle entry {:?}: expected BEAM exception of class \
+                 {expected_class:?}, got {other:?}",
+                entry.name
+            );
+        }
+        (Ok(other), Some(expected_str), None) => {
+            panic!(
+                "oracle entry {:?}: expected value {expected_str:?} but got {other:?}",
+                entry.name
+            );
         }
         (Err(error), None, Some(expected_class)) => {
             panic!(
@@ -617,12 +505,6 @@ pub fn assert_matches_oracle(call_result: CallResult, entry: &OracleEntry) {
         (Err(error), Some(expected_str), None) => {
             panic!(
                 "oracle entry {:?}: expected value {expected_str:?} but got error: {error}",
-                entry.name
-            );
-        }
-        (Ok(value), None, Some(class_str)) => {
-            panic!(
-                "oracle entry {:?}: expected exception class {class_str:?} but got Ok({value:?})",
                 entry.name
             );
         }
@@ -674,9 +556,9 @@ impl std::error::Error for ParseError {}
 #[derive(Debug, Clone, Default)]
 pub struct TermBindings {
     /// Pid values indexed by `Pid(N)` in oracle notation.
-    pub pids: Vec<dreamvm_term::Pid>,
+    pub pids: Vec<erly_symbols::Pid>,
     /// Ref values indexed by `Ref(N)` in oracle notation.
-    pub refs: Vec<dreamvm_term::Ref>,
+    pub refs: Vec<erly_symbols::Ref>,
 }
 
 impl TermBindings {
@@ -1207,7 +1089,7 @@ impl<'a> Parser<'a> {
                         self.bindings.pids.len()
                     ))
                 })?;
-                Ok(Term::Pid(pid.clone().to_erly()))
+                Ok(Term::Pid(pid.clone()))
             }
             "Ref" => {
                 let r = self.bindings.refs.get(idx).ok_or_else(|| {
@@ -1216,7 +1098,7 @@ impl<'a> Parser<'a> {
                         self.bindings.refs.len()
                     ))
                 })?;
-                Ok(Term::Reference(r.clone().to_erly()))
+                Ok(Term::Reference(r.clone()))
             }
             other => Err(ParseError(format!(
                 "unknown placeholder type {other:?} at column {start}"
@@ -1666,13 +1548,7 @@ mod tests {
 
     #[cfg(feature = "runtime")]
     #[test]
-    fn selected_exception_oracle_projects_reason() {
-        let exception = dreamvm_interp::OwnedUncaughtException::new(
-            dreamvm_error::Class::Error,
-            dreamvm_error::ExceptionFlags::new(),
-            dreamvm_term::OwnedTerm::portable_atom(erly_symbols::Atom::known("badarg")),
-            dreamvm_term::OwnedTerm::portable_nil(),
-        );
+    fn exception_oracle_projects_reason() {
         let entry = OracleEntry {
             name: "badarg".to_string(),
             args: Vec::new(),
@@ -1682,9 +1558,10 @@ mod tests {
         };
         assert_matches_oracle(
             CallResult {
-                result: Err(VmError::from(
-                    dreamvm_interp::InterpError::OwnedUncaughtException(exception),
-                )),
+                result: Ok(CoreExecOutcome::Exception {
+                    class: "error".to_string(),
+                    reason: Term::Atom(erly_symbols::Atom::known("badarg")),
+                }),
             },
             &entry,
         );

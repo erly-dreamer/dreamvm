@@ -8,16 +8,10 @@ license.workspace = true
 description = "Differential testing, fixture loading, and assertions for DREAM"
 
 [features]
-# Exercise the ordinary selected runtime when the harness owns a VM.
 default = ["runtime"]
-# VM-driving fixture and assertion support. Leaf crates that need only the
-# term-notation parser and oracle schema disable default features so their
-# selected feature graph does not pull the default runtime back in.
 runtime = [
     "dep:dreamvm",
-    "dep:dreamvm-error",
-    "dep:dreamvm-etf",
-    "dep:dreamvm-interp",
+    "dep:dreamvm-logging",
     "dep:dreamvm-test-fixtures",
     "dep:tracing",
     "dep:tracing-subscriber",
@@ -25,10 +19,7 @@ runtime = [
 
 [dependencies]
 dreamvm = { path = "../dreamvm", default-features = false, optional = true }
-dreamvm-error = { path = "../dreamvm-error", optional = true }
-dreamvm-etf = { path = "../dreamvm-etf", optional = true }
-dreamvm-interp = { path = "../dreamvm-interp", optional = true }
-dreamvm-term = { path = "../dreamvm-term" }
+dreamvm-logging = { path = "../dreamvm-logging", optional = true }
 dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures", optional = true }
 erly-symbols = { workspace = true }
 erly-etf = { workspace = true }

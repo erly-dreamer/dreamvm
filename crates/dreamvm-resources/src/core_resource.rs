@@ -35,7 +35,7 @@ use dreamvm_core_word::erly_bridge::{LocalPidParts, raw_word_to_local_pid};
 use dreamvm_core_word::{BrandWord, RawWord};
 use erly_symbols::{NodeName, Pid as ErlyPid};
 
-pub use crate::error::ResourceError;
+pub use crate::error::{ResourceError, ResourceOwnerError};
 pub use crate::native_panic::{
     CaughtDispatch, MAX_PANIC_MSG_BYTES, RustPanicMessage, RustPanicMessageSnapshotError,
     in_caught_dispatch, truncate_panic_message,
@@ -43,8 +43,11 @@ pub use crate::native_panic::{
 pub use crate::nif_resource::{
     NifResource, ResourceTypeInfo, load_count, resource_info_all, resource_info_one,
 };
-pub use crate::resource::ResourceState;
-pub use crate::resource_registry::ResourceOwnerError;
+
+/// Marker trait for types that may be wrapped in a [`CoreResource<T>`].
+pub trait ResourceState: Send + Sync + 'static {}
+
+impl<T: Send + Sync + 'static> ResourceState for T {}
 
 // ---------------------------------------------------------------------------
 // ResourceTypeId & CoreResourceTypeRegistry

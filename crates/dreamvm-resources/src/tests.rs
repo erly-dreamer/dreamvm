@@ -214,85 +214,75 @@ fn with_value_after_close_returns_already_closed() {
 }
 
 // ---------------------------------------------------------------------------
-// ResourceRef -- type-erased handle
+// ColdResourceTable -- type-erased handle round-trip
 // ---------------------------------------------------------------------------
 
 #[test]
-fn as_resource_ref_increments_strong_count() {
+fn alloc_in_cold_table_increments_strong_count() {
+    let mut table = dreamvm_core_heap::cold_resources::ColdResourceTable::new();
     let r = Resource::new_unregistered(PlainValue(3));
     assert_eq!(r.strong_count(), 1);
-    let rref = r.as_resource_ref();
+    let id = r.alloc_in_cold_table(&mut table);
     assert_eq!(r.strong_count(), 2);
-    assert_eq!(rref.strong_count(), 2);
+    let recovered = Resource::<PlainValue>::from_cold_table(&table, id).unwrap();
+    assert_eq!(recovered.strong_count(), 3);
 }
 
 #[test]
-fn resource_ref_is_closed_reflects_resource_state() {
+fn cold_handle_reflects_resource_state() {
+    let mut table = dreamvm_core_heap::cold_resources::ColdResourceTable::new();
     let r = Resource::new_unregistered(PlainValue(0));
-    let rref = r.as_resource_ref();
+    let id = r.alloc_in_cold_table(&mut table);
+    let rref = Resource::<PlainValue>::from_cold_table(&table, id).unwrap();
     assert!(!rref.is_closed());
     r.close();
     assert!(rref.is_closed());
 }
 
 #[test]
-fn resource_ref_close_marks_resource_closed() {
+fn cold_handle_close_marks_resource_closed() {
+    let mut table = dreamvm_core_heap::cold_resources::ColdResourceTable::new();
     let r = Resource::new_unregistered(PlainValue(0));
-    let rref = r.as_resource_ref();
+    let id = r.alloc_in_cold_table(&mut table);
+    let rref = Resource::<PlainValue>::from_cold_table(&table, id).unwrap();
     rref.close();
-    assert!(
-        r.is_closed(),
-        "ResourceRef::close marks the Resource closed"
-    );
+    assert!(r.is_closed());
 }
 
 #[test]
-fn resource_ref_close_runs_drop_immediately() {
+fn cold_handle_close_runs_drop_immediately() {
+    let mut table = dreamvm_core_heap::cold_resources::ColdResourceTable::new();
     let (r, counter) = make_droppable();
-    let rref = r.as_resource_ref();
-    // Hold r alive so Arc refcount stays > 0 after rref.close().
+    let id = r.alloc_in_cold_table(&mut table);
+    let rref = Resource::<Droppable>::from_cold_table(&table, id).unwrap();
     assert_eq!(drop_count(&counter), 0);
     rref.close();
-    assert_eq!(
-        drop_count(&counter),
-        1,
-        "ResourceRef::close runs T::drop immediately"
-    );
-    drop(r); // decrement Arc; count stays 1 (value already gone)
-    assert_eq!(
-        drop_count(&counter),
-        1,
-        "T::drop must not run a second time"
-    );
+    assert_eq!(drop_count(&counter), 1);
+    drop(r);
+    assert_eq!(drop_count(&counter), 1);
 }
 
 #[test]
-fn resource_ref_close_is_idempotent() {
+fn cold_handle_close_is_idempotent() {
+    let mut table = dreamvm_core_heap::cold_resources::ColdResourceTable::new();
     let (r, counter) = make_droppable();
-    let rref1 = r.as_resource_ref();
+    let id = r.alloc_in_cold_table(&mut table);
+    let rref1 = Resource::<Droppable>::from_cold_table(&table, id).unwrap();
     let rref2 = rref1.clone();
     rref1.close();
     assert_eq!(drop_count(&counter), 1);
-    rref2.close(); // second close
-    assert_eq!(
-        drop_count(&counter),
-        1,
-        "second close must not re-run T::drop"
-    );
+    rref2.close();
+    assert_eq!(drop_count(&counter), 1);
     drop(r);
-    assert_eq!(
-        drop_count(&counter),
-        1,
-        "drop of Resource after close is also a no-op"
-    );
+    assert_eq!(drop_count(&counter), 1);
 }
 
 #[test]
-fn resource_ref_type_name_round_trips() {
+fn cold_handle_type_name_round_trips() {
+    let mut table = dreamvm_core_heap::cold_resources::ColdResourceTable::new();
     let r = Resource::new_unregistered(PlainValue(0));
-    let rref = r.as_resource_ref();
-    // type_name() returns the std::any::type_name of PlainValue.
-    // We only care it's non-empty and matches the resource's own type_name.
+    let id = r.alloc_in_cold_table(&mut table);
+    let rref = Resource::<PlainValue>::from_cold_table(&table, id).unwrap();
     assert_eq!(rref.type_name(), r.type_name());
     assert!(!rref.type_name().is_empty());
 }

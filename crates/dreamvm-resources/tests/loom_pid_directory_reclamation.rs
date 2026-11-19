@@ -17,8 +17,36 @@
 
 #![cfg(loom)]
 
-use dreamvm_resources::cross_sched::{Channel, Sender};
 use loom::sync::{Arc, Mutex};
+
+struct Channel<T>(std::marker::PhantomData<T>);
+struct Sender<T>(Arc<Mutex<Vec<T>>>);
+struct Receiver<T>(Arc<Mutex<Vec<T>>>);
+
+impl<T> Clone for Sender<T> {
+    fn clone(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+}
+
+impl<T> Channel<T> {
+    fn new() -> (Sender<T>, Receiver<T>) {
+        let q = Arc::new(Mutex::new(Vec::new()));
+        (Sender(Arc::clone(&q)), Receiver(q))
+    }
+}
+
+impl<T> Sender<T> {
+    fn send(&self, value: T) {
+        self.0.lock().unwrap().push(value);
+    }
+}
+
+impl<T> Receiver<T> {
+    fn drain(&self) -> Vec<T> {
+        std::mem::take(&mut *self.0.lock().unwrap())
+    }
+}
 
 const PID_ID: u32 = 17;
 const PAYLOAD: u8 = 29;

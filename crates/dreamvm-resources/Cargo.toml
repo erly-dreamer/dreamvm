@@ -7,65 +7,23 @@ publish.workspace = true
 license.workspace = true
 description = "Native resource lifecycles and VM-owned coordination for DREAM"
 
-# `ErasedResource` and `ResourceRef` live in dreamvm-term so
-# resource-bearing semantic documents do not invert the layer graph. This crate
-# implements the erased contract for `ResourceInner<T>` and re-exports the
-# handle as part of its public resource API.
 [features]
 default = []
-# Test-only race-window fault injection. Off by default so the module and its
-# call sites are absent from production builds. Used by the real-thread
-# scheduler stress tests.
 fault-inject = []
-# Maintainer-only counters for the shared migration-override authority. Runtime
-# owners read or take them only after every scheduler using the directory stops.
 test-observability = []
 
 [dependencies]
-dreamvm-alloc = { path = "../dreamvm-alloc" }
 dreamvm-core-word = { workspace = true }
 dreamvm-core-heap = { workspace = true }
-# Same-layer DAG: trace owns source-neutral timestamps and does not depend on resources.
-dreamvm-trace = { path = "../dreamvm-trace" }
-dreamvm-term = { path = "../dreamvm-term" }
-# Same-layer DAG: original home controls move timer-owned pause receipts.
-dreamvm-timer = { path = "../dreamvm-timer" }
-# Same-layer DAG: dreamvm-error depends only on dreamvm-term and external
-# crates. native_trap owns the shared NativeOutcome/Exception boundary so
-# layer-6 BIF crates do not own one another's scheduling substrate.
-dreamvm-error = { path = "../dreamvm-error" }
-dreamvm-etf = { path = "../dreamvm-etf" }
-# Narrow process-independent environment consumed by Rustler resource
-# destructor jobs. Same-layer DAG: bif-traits does not depend on resources.
-dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }
-# Canonical identity types live once in erly-symbols (ADR 0004).
 erly-symbols = { workspace = true }
-# `#[resource]` and hand-written implementations submit `ResourceTypeInfo`
-# registrations for `dreamvm:resource_info`.
 inventory = { workspace = true }
 num-bigint = { workspace = true }
-smallvec = { version = "1", features = ["union"] }
-tokio = { workspace = true }
-tracing = { workspace = true }
-# Loom: model-checking concurrency harness for the tests/loom_*.rs suite.
-# Activated by `RUSTFLAGS="--cfg loom" cargo test --test loom_socket_delivery`.
-# Not compiled into normal builds; the cfg(loom) gate ensures zero production
-# overhead. See docs/stewardship/resilience.md for the model-checking discipline.
+
 [target.'cfg(loom)'.dependencies]
 loom = { workspace = true }
 
-[target.'cfg(unix)'.dependencies]
-libc = "0.2.186"
-
-[target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_System_Kernel"] }
-
 [dev-dependencies]
-# Safe affinity for the owning fixed-work concurrency drivers.
-rustix = { workspace = true }
-# Diagnostic resource-contention benchmark; not a pass/fail gate.
 criterion = { workspace = true }
-dreamvm-gc = { path = "../dreamvm-gc" }
 
 [[bench]]
 name = "b6_resource_contention"

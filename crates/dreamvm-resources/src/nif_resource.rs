@@ -1,23 +1,7 @@
 //! NIF resource lifecycle traits and the `dreamvm:resource_info` type registry.
-//!
-//! Two traits sit on top of the generic [`Resource<T>`](crate::Resource)
-//! substrate:
-//!
-//! - [`NifResource`]: the mechanical marker a resource type opts into to be
-//!   *counted* by `dreamvm:resource_info`. It carries the reported name and the
-//!   per-type live-instance counter. Generate it with `#[resource]`
-//!   (`dreamvm-nif-derive`) or hand-write it.
-//! - [`OnOwnerDown`]: an *opt-in* behavioural trait (`: NifResource`) that a
-//!   resource implements when it must run cleanup as its owning process exits.
-//!   Only `OnOwnerDown` resources are tracked by the owner-down registry.
-//!
-//! Keeping the traits separate lets the derive handle type registration while
-//! owner cleanup remains an explicit, reviewable choice.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
-
-use dreamvm_term::Pid;
 
 /// A resource type that participates in `dreamvm:resource_info` live counts.
 ///
@@ -25,11 +9,6 @@ use dreamvm_term::Pid;
 /// supply a private `static AtomicUsize` from [`live_count`](Self::live_count)
 /// and an `inventory::submit!` of a [`ResourceTypeInfo`] so the type appears in
 /// `dreamvm:resource_info/0` even with zero live instances.
-///
-/// The counter is bumped by [`Resource::new`](crate::Resource::new) or
-/// [`Resource::new_owned`](crate::Resource::new_owned) at construction and
-/// decremented when the last handle drops, so it reads as *live allocations of
-/// this type*.
 pub trait NifResource: Send + Sync + 'static {
     /// The label `dreamvm:resource_info` reports this type under (an Erlang
     /// atom). More than one linked Rust type may use a label; their counts are
@@ -37,52 +16,17 @@ pub trait NifResource: Send + Sync + 'static {
     const RESOURCE_NAME: &'static str;
 
     /// The host-process-wide live-instance counter for this Rust type.
-    ///
-    /// Must return the same `&'static AtomicUsize` on every call (a private
-    /// module static). `#[resource]` generates a correct implementation.
     fn live_count() -> &'static AtomicUsize;
 }
 
-/// Opt-in owner-exit cleanup for a NIF resource.
-///
-/// Create an owner-tracked resource with
-/// [`Resource::new_owned`](crate::Resource::new_owned) and a captured
-/// [`ResourceOwner`](crate::ResourceOwner). When the owning process exits,
-/// [`on_owner_down`](Self::on_owner_down) fires once on the scheduler thread
-/// during the exit sweep, before the GC-driven force-close.
-///
-/// ## Contract
-///
-/// - **Threading**: `on_owner_down` runs on a scheduler thread (it has table
-///   access). By contrast `T::drop` may run on *any* thread (a message send can
-///   move the last handle across processes / pools), so a `Drop` impl must not
-///   touch `Env` / scheduler state. Put owner-visible teardown here, not in
-///   `Drop`.
-/// - **Idempotency**: `on_owner_down` fires at most once (the registry entry is
-///   drained), then force-close and eventually `Drop` run. Make the effects
-///   idempotent so an owner-down followed by GC-close does not double-fire
-///   (aborting an already-aborted task, flushing an already-flushed buffer,
-///   and so on).
-/// - **Panics** are caught: a panicking hook is contained and does not
-///   unwind into the exit sweep; the resource proceeds to normal teardown.
-/// - **Locking**: the resource stays locked while the hook runs. Do not reenter
-///   the same resource, perform blocking work, or acquire locks in an order
-///   that can cycle with another resource callback.
-pub trait OnOwnerDown: NifResource {
-    /// Release owner-visible state as `owner` exits. See the trait contract.
-    fn on_owner_down(&self, owner: &Pid);
-}
-
 /// A registered NIF resource type, collected via `inventory` so
-/// `dreamvm:resource_info/0` can enumerate every type -- including those with
+/// `dreamvm:resource_info/0` can enumerate every type, including those with
 /// zero live instances right now. Submitted by `#[resource]` (one per type).
 #[derive(Clone, Copy)]
 pub struct ResourceTypeInfo {
     /// The reported type label (matches `NifResource::RESOURCE_NAME`).
-    /// Registrations with the same label are summed by the readers.
     pub name: &'static str,
-    /// Reads the type's current live-instance count. A `fn` (not a closure
-    /// capture) so it is `const`-constructible in `inventory::submit!`.
+    /// Reads the type's current live-instance count.
     pub live: fn() -> usize,
 }
 
@@ -90,9 +34,7 @@ inventory::collect!(ResourceTypeInfo);
 
 /// Read a host-process-wide snapshot of every registered resource label and its
 /// combined live count, sorted by name. Backs `dreamvm:resource_info/0`.
-///
-/// Independent DREAM VMs in the same host process observe the same counts.
-/// Resource allocations are not bound to a VM by construction.
+#[must_use]
 pub fn resource_info_all() -> Vec<(&'static str, usize)> {
     let mut counts = BTreeMap::new();
     for resource_type in inventory::iter::<ResourceTypeInfo>() {
@@ -104,6 +46,7 @@ pub fn resource_info_all() -> Vec<(&'static str, usize)> {
 
 /// Read the host-process-wide live count for one registered label, or `None` if
 /// no type is registered under `name`. Backs `dreamvm:resource_info/1`.
+#[must_use]
 pub fn resource_info_one(name: &str) -> Option<usize> {
     let mut found = false;
     let mut count = 0usize;
@@ -116,9 +59,8 @@ pub fn resource_info_one(name: &str) -> Option<usize> {
     found.then_some(count)
 }
 
-/// Helper for `#[resource]`-generated and hand-written `live_count` impls: the
-/// relaxed load of a counter. Relaxed is sufficient -- `resource_info` is a
-/// diagnostic snapshot, not a synchronization point.
+/// Helper for `#[resource]`-generated and hand-written `live_count` impls:
+/// relaxed load of a counter.
 #[doc(hidden)]
 #[inline]
 pub fn load_count(c: &AtomicUsize) -> usize {

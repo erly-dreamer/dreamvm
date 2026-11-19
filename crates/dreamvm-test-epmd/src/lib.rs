@@ -150,9 +150,9 @@ impl Drop for EpmdGuard {
 /// node must publish so that a `net_kernel:monitor_nodes(true)` subscriber,
 /// which OTP filters to visible peers only, receives this peer's
 /// nodeup/nodedown. Omitting the flag makes a "normal" test node negotiate as
-/// hidden, which the `monitor_nodes` `node_type` filter then correctly drops
-/// (see `dreamvm_process::NodeTypeOpt::admits`). Tests that model a hidden node
-/// should construct their own flags without this bit.
+/// hidden, which the `monitor_nodes` `node_type` filter then correctly drops.
+/// Tests that model a hidden node should construct their own flags without
+/// this bit.
 pub fn initiator_dflags() -> DFlags {
     DFlags::default().set(DFlag::Published)
 }
