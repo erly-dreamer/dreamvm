@@ -8,6 +8,7 @@ pub mod homes;
 pub mod native_pool;
 pub mod otp_hosts;
 
+pub use dreamvm_core_actor::GenCallFrom;
 pub use gen_server::{
     CoreCallReply, CoreCastAction, CoreDeferredReply, CoreRawGenServerDriver, CoreServiceCtx,
     CoreServiceInitCtx, CoreTypedService, classify_mailbox_etf_event,
@@ -108,8 +109,7 @@ pub fn core_host_decode_gen_reply_probe<'a, 'call>(
     else {
         return BifRet::err(BifErr::BadArg);
     };
-    if (ref_words[0].0 & HDR_SUBTAG_MASK) != HDR_LOCAL_REF || ref_words[1].0 != expected_alias_ref
-    {
+    if (ref_words[0].0 & HDR_SUBTAG_MASK) != HDR_LOCAL_REF || ref_words[1].0 != expected_alias_ref {
         return BifRet::err(BifErr::BadKey);
     }
     BifRet::ok(BifVal::from_raw_unchecked_call(tup[2]))

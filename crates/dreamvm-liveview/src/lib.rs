@@ -183,7 +183,10 @@ impl Field for i64 {
         i64::decode_beam(&dec, word).map_err(|_| ViewError::InvalidField)
     }
 
-    fn encode_core<'call>(&self, env: &mut CoreBifEnv<'_, 'call, '_>) -> Result<RawWord, ViewError> {
+    fn encode_core<'call>(
+        &self,
+        env: &mut CoreBifEnv<'_, 'call, '_>,
+    ) -> Result<RawWord, ViewError> {
         let mut sink = BifCtxSink::new(env.ctx, env.atoms);
         self.encode_beam(&mut sink)
             .map_err(|_| ViewError::ProjectionRefused)
@@ -213,7 +216,10 @@ impl Field for String {
             .map_err(|_| ViewError::InvalidField)
     }
 
-    fn encode_core<'call>(&self, env: &mut CoreBifEnv<'_, 'call, '_>) -> Result<RawWord, ViewError> {
+    fn encode_core<'call>(
+        &self,
+        env: &mut CoreBifEnv<'_, 'call, '_>,
+    ) -> Result<RawWord, ViewError> {
         Ok(alloc_binary_raw(&mut env.ctx.heap, self.as_bytes()))
     }
 }
@@ -244,7 +250,10 @@ impl Field for bool {
         }
     }
 
-    fn encode_core<'call>(&self, _env: &mut CoreBifEnv<'_, 'call, '_>) -> Result<RawWord, ViewError> {
+    fn encode_core<'call>(
+        &self,
+        _env: &mut CoreBifEnv<'_, 'call, '_>,
+    ) -> Result<RawWord, ViewError> {
         Ok(RawWord::atom(if *self { ATOM_TRUE } else { ATOM_FALSE }))
     }
 }
@@ -395,8 +404,7 @@ impl<'a> CorePayload<'a> {
             }
             found.ok_or(ViewError::InvalidField)?
         } else {
-            hamt_lookup_binary_bounded(&read, self.root, needle)?
-                .ok_or(ViewError::InvalidField)?
+            hamt_lookup_binary_bounded(&read, self.root, needle)?.ok_or(ViewError::InvalidField)?
         };
         T::read_core(
             &read,
@@ -852,7 +860,9 @@ pub mod __private {
         }
         if len <= super::MAX_FLATMAP_ARITY {
             let flags = super::compute_key_tuple_flags(keys);
-            let any_key_ov = keys.iter().any(|w| (w.0 & super::TAG_MASK) == super::TAG_OVERFLOW);
+            let any_key_ov = keys
+                .iter()
+                .any(|w| (w.0 & super::TAG_MASK) == super::TAG_OVERFLOW);
             let kt_total = 1 + len;
             let top = env.ctx.heap.young_top;
             let keys_tuple = if !any_key_ov

@@ -36,9 +36,7 @@ use dreamvm_core_word::{
 use dreamvm_nif::core_codec::{
     BeamDecode as NifBeamDecode, BeamEncode as NifBeamEncode, CoreDecodeError, CoreEncodeError,
 };
-use dreamvm_resources::core_resource::{
-    CorePid, CoreResourceOwner, CoreResourceOwnerRegistry,
-};
+use dreamvm_resources::core_resource::{CorePid, CoreResourceOwner, CoreResourceOwnerRegistry};
 use erly_symbols::{Atom, NodeName, Pid as ErlPid};
 
 use crate::core_host::gen_server::{
@@ -347,7 +345,11 @@ impl CoreProcessHandle {
     }
 
     /// Performs a synchronous host-thread OTP `$gen_call` against this process.
-    pub fn call_blocking<Req, Resp>(&self, req: &Req, timeout: Duration) -> Result<Resp, CoreCallError>
+    pub fn call_blocking<Req, Resp>(
+        &self,
+        req: &Req,
+        timeout: Duration,
+    ) -> Result<Resp, CoreCallError>
     where
         Req: NifBeamEncode,
         Resp: for<'turn> NifBeamDecode<'turn>,
@@ -548,7 +550,11 @@ impl CoreAsyncCtx {
             return Err(CoreRegisterError::InvalidName);
         }
         let atom_id = self.inner.atoms.intern(name);
-        if self.inner.dir.register_name(atom_id, self.handle.self_pid()) {
+        if self
+            .inner
+            .dir
+            .register_name(atom_id, self.handle.self_pid())
+        {
             Ok(())
         } else {
             Err(CoreRegisterError::Conflict(name.to_owned()))
@@ -573,9 +579,8 @@ impl CoreAsyncCtx {
         let Some(target_raw) = self.inner.resolve_dest(&dst) else {
             return Err(CoreSendError::NoProc);
         };
-        let payload =
-            encode_to_detached(msg, &self.inner.atoms, Some(&self.inner.resources))
-                .map_err(CoreSendError::Encode)?;
+        let payload = encode_to_detached(msg, &self.inner.atoms, Some(&self.inner.resources))
+            .map_err(CoreSendError::Encode)?;
         self.handle.send(target_raw, payload);
         Ok(())
     }
@@ -750,9 +755,7 @@ impl CoreAsyncCtx {
                         .as_atom()
                         .and_then(|id| self.inner.atom_name(id))
                         .unwrap_or_else(|| "error".to_owned());
-                    let reason_atom = reason_det
-                        .as_atom()
-                        .and_then(|id| self.inner.atom_name(id));
+                    let reason_atom = reason_det.as_atom().and_then(|id| self.inner.atom_name(id));
                     Err(CoreApplyError::Caught {
                         class,
                         reason_atom,
@@ -805,7 +808,11 @@ impl CoreThreadCtx<'_> {
             return Err(CoreRegisterError::InvalidName);
         }
         let atom_id = self.inner.atoms.intern(name);
-        if self.inner.dir.register_name(atom_id, self.raw_ctx.self_pid()) {
+        if self
+            .inner
+            .dir
+            .register_name(atom_id, self.raw_ctx.self_pid())
+        {
             Ok(())
         } else {
             Err(CoreRegisterError::Conflict(name.to_owned()))
@@ -931,12 +938,8 @@ impl CoreThreadCtx<'_> {
             let Some(msg_det) = self.raw_ctx.recv_timeout(rem) else {
                 return Err(CoreCallError::Timeout);
             };
-            let matched = match_sync_call_msg(
-                &mut self.raw_ctx.local_heap,
-                &msg_det,
-                tag_ref_id,
-                mon_ref,
-            );
+            let matched =
+                match_sync_call_msg(&mut self.raw_ctx.local_heap, &msg_det, tag_ref_id, mon_ref);
             match matched {
                 Some(SyncCallMatch::Reply(reply_det)) => {
                     return decode_from_detached(
@@ -947,9 +950,7 @@ impl CoreThreadCtx<'_> {
                     .map_err(CoreCallError::Decode);
                 }
                 Some(SyncCallMatch::Down(reason_det)) => {
-                    let reason_atom = reason_det
-                        .as_atom()
-                        .and_then(|id| self.inner.atom_name(id));
+                    let reason_atom = reason_det.as_atom().and_then(|id| self.inner.atom_name(id));
                     if reason_atom.as_deref() == Some("noproc") {
                         return Err(CoreCallError::NoProc);
                     }
@@ -1058,9 +1059,7 @@ fn match_sync_call_msg(
 // Home 3: `CoreFiberCtx` & `CoreFiberCoroutine` (`FiberHome` + GC Roots)
 // ============================================================================
 
-pub use dreamvm_core_actor::{
-    BoundaryOutcome as CoreBoundaryOutcome, FiberStep as CoreFiberStep,
-};
+pub use dreamvm_core_actor::{BoundaryOutcome as CoreBoundaryOutcome, FiberStep as CoreFiberStep};
 
 /// Turn context lent to scheduler-pinned [`CoreFiberCoroutine`] actors.
 pub struct CoreFiberCtx<'ctx, 'heap> {
@@ -1118,7 +1117,10 @@ impl CoreFiberCtx<'_, '_> {
     }
 
     /// Encodes a `BeamEncode` value directly onto this fiber's `RegionOwner` heap.
-    pub fn encode_on_heap<T: NifBeamEncode>(&mut self, val: &T) -> Result<RawWord, CoreEncodeError> {
+    pub fn encode_on_heap<T: NifBeamEncode>(
+        &mut self,
+        val: &T,
+    ) -> Result<RawWord, CoreEncodeError> {
         encode_nif_on_owner(val, self.raw_ctx.heap, self.atoms, Some(self.resources))
     }
 
@@ -1159,15 +1161,21 @@ pub trait CoreFiberCoroutine: Send + 'static {
 }
 
 struct CoreFiberAdapter<C: CoreFiberCoroutine> {
+    // `_cached_guard` MUST precede `coro` so `OwnerDownOnDrop` fires BEFORE `coro`
+    // drops any `CoreResource` handles held inside its struct!
+    cached_owner: Option<(CoreResourceOwner, OwnerDownOnDrop)>,
     coro: C,
     atoms: Arc<AtomTable>,
     resources: Arc<SharedColdResourceTable>,
     owners: Arc<CoreResourceOwnerRegistry>,
-    cached_owner: Option<(CoreResourceOwner, OwnerDownOnDrop)>,
+    finished: Option<RawWord>,
 }
 
 impl<C: CoreFiberCoroutine> FiberCoroutine for CoreFiberAdapter<C> {
     fn resume(&mut self, raw_ctx: &mut FiberCtx<'_>) -> FiberStep {
+        if let Some(done_val) = self.finished {
+            return FiberStep::Done(done_val);
+        }
         if self.cached_owner.is_none() {
             let cpid = CorePid::from_raw(raw_ctx.self_pid).unwrap_or_else(|| CorePid::new(0, 1));
             let owner = self.owners.owner_for(cpid);
@@ -1184,7 +1192,11 @@ impl<C: CoreFiberCoroutine> FiberCoroutine for CoreFiberAdapter<C> {
             resources: &self.resources,
             owner: owner_ref,
         };
-        self.coro.resume(&mut ctx)
+        let step = self.coro.resume(&mut ctx);
+        if let FiberStep::Done(done_val) = step {
+            self.finished = Some(done_val);
+        }
+        step
     }
 
     fn pinned_roots_mut(&mut self) -> &mut [RawWord] {
@@ -1235,11 +1247,7 @@ impl<'scope, 'ctx> CoreScopedCtx<'scope, 'ctx> {
 
     /// Stores a typed value in this scoped process's process dictionary, returning
     /// the previous value if present.
-    pub fn pdict_put<V, Prev>(
-        &mut self,
-        key: &str,
-        val: &V,
-    ) -> Result<Option<Prev>, CoreCallError>
+    pub fn pdict_put<V, Prev>(&mut self, key: &str, val: &V) -> Result<Option<Prev>, CoreCallError>
     where
         V: NifBeamEncode,
         Prev: for<'turn> NifBeamDecode<'turn>,
@@ -1379,9 +1387,7 @@ impl<'scope, 'ctx> CoreScopedCtx<'scope, 'ctx> {
                     .map_err(CoreCallError::Decode);
                 }
                 Some(SyncCallMatch::Down(reason_det)) => {
-                    let reason_atom = reason_det
-                        .as_atom()
-                        .and_then(|id| self.inner.atom_name(id));
+                    let reason_atom = reason_det.as_atom().and_then(|id| self.inner.atom_name(id));
                     if reason_atom.as_deref() == Some("noproc") {
                         return Err(CoreCallError::NoProc);
                     }
@@ -1405,9 +1411,8 @@ type AsyncFactoryFn = Box<
         + Send
         + 'static,
 >;
-type ThreadBodyFn = Box<
-    dyn FnOnce(&mut CoreThreadCtx<'_>) -> Result<DetachedTerm, DetachedTerm> + Send + 'static,
->;
+type ThreadBodyFn =
+    Box<dyn FnOnce(&mut CoreThreadCtx<'_>) -> Result<DetachedTerm, DetachedTerm> + Send + 'static>;
 type ThreadFinalizerFn = Box<dyn FnOnce() + Send + 'static>;
 
 enum CoreProcessSpecKind {
@@ -1489,11 +1494,12 @@ impl CoreProcessSpec {
             registered_name: None,
             kind: CoreProcessSpecKind::Fiber(Box::new(move |inner| {
                 Box::new(CoreFiberAdapter {
+                    cached_owner: None,
                     coro,
                     atoms: Arc::clone(&inner.atoms),
                     resources: Arc::clone(&inner.resources),
                     owners: Arc::clone(&inner.owners),
-                    cached_owner: None,
+                    finished: None,
                 })
             })),
         }
@@ -1620,9 +1626,8 @@ impl CoreNode {
         let Some(target_raw) = self.inner.resolve_dest(&dst) else {
             return Err(CoreSendError::NoProc);
         };
-        let payload =
-            encode_to_detached(msg, &self.inner.atoms, Some(&self.inner.resources))
-                .map_err(CoreSendError::Encode)?;
+        let payload = encode_to_detached(msg, &self.inner.atoms, Some(&self.inner.resources))
+            .map_err(CoreSendError::Encode)?;
         self.inner.send_detached(target_raw, payload)
     }
 
@@ -1694,10 +1699,7 @@ impl CoreNode {
         if let Some(ref_id) = deferred.from.tag_ref_id
             && (ref_id & ALIAS_REF_FLAG) != 0
         {
-            let _ = self
-                .inner
-                .dir
-                .send_alias_reply(RawWord::nil(), ref_id, det);
+            let _ = self.inner.dir.send_alias_reply(RawWord::nil(), ref_id, det);
             Ok(())
         } else {
             self.inner.send_detached(deferred.from.client_pid, det)
@@ -1721,7 +1723,10 @@ impl CoreNode {
     }
 
     /// Spawns any [`CoreProcessSpec`] (`async_fn`, `thread`, or `fiber`) on this VM.
-    pub fn spawn_process(&self, spec: CoreProcessSpec) -> Result<CoreProcessHandle, CoreSpawnError> {
+    pub fn spawn_process(
+        &self,
+        spec: CoreProcessSpec,
+    ) -> Result<CoreProcessHandle, CoreSpawnError> {
         if self.inner.stopped.load(Ordering::Acquire) {
             return Err(CoreSpawnError::VmStopped);
         }
@@ -1742,7 +1747,9 @@ impl CoreNode {
                 match &self.inner.backend {
                     #[cfg(feature = "beam")]
                     CorePoolBackend::Beam(mtx) => {
-                        let guard = mtx.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let guard = mtx
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
                         let Some(pool) = guard.as_ref() else {
                             return Err(CoreSpawnError::VmStopped);
                         };
@@ -1766,7 +1773,9 @@ impl CoreNode {
                         })
                     }
                     CorePoolBackend::Native(mtx) => {
-                        let guard = mtx.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let guard = mtx
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
                         let Some(pool) = guard.as_ref() else {
                             return Err(CoreSpawnError::VmStopped);
                         };
@@ -1797,14 +1806,14 @@ impl CoreNode {
                 match &self.inner.backend {
                     #[cfg(feature = "beam")]
                     CorePoolBackend::Beam(mtx) => {
-                        let guard = mtx.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let guard = mtx
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
                         let Some(pool) = guard.as_ref() else {
                             return Err(CoreSpawnError::VmStopped);
                         };
-                        let spawned = pool.spawn_thread(
-                            &self.inner.thread_pool,
-                            timeout,
-                            move |tctx| {
+                        let spawned =
+                            pool.spawn_thread(&self.inner.thread_pool, timeout, move |tctx| {
                                 let cpid = CorePid::from_raw(tctx.self_pid())
                                     .unwrap_or_else(|| CorePid::new(0, 1));
                                 let owner = inner_c.owners.owner_for(cpid);
@@ -1826,10 +1835,11 @@ impl CoreNode {
                                 }
                                 match res {
                                     Ok(r) => r,
-                                    Err(_) => Err(DetachedTerm::immediate(RawWord::atom(panic_atom))),
+                                    Err(_) => {
+                                        Err(DetachedTerm::immediate(RawWord::atom(panic_atom)))
+                                    }
                                 }
-                            },
-                        );
+                            });
                         let Some((pid, join, _)) = spawned else {
                             return Err(CoreSpawnError::ThreadPoolExhausted);
                         };
@@ -1841,7 +1851,9 @@ impl CoreNode {
                         pid
                     }
                     CorePoolBackend::Native(mtx) => {
-                        let guard = mtx.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let guard = mtx
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
                         let Some(pool) = guard.as_ref() else {
                             return Err(CoreSpawnError::VmStopped);
                         };
@@ -1892,14 +1904,18 @@ impl CoreNode {
                 match &self.inner.backend {
                     #[cfg(feature = "beam")]
                     CorePoolBackend::Beam(mtx) => {
-                        let guard = mtx.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let guard = mtx
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
                         let Some(pool) = guard.as_ref() else {
                             return Err(CoreSpawnError::VmStopped);
                         };
                         pool.spawn_fiber(BoxedCoro(coro))
                     }
                     CorePoolBackend::Native(mtx) => {
-                        let guard = mtx.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let guard = mtx
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
                         let Some(pool) = guard.as_ref() else {
                             return Err(CoreSpawnError::VmStopped);
                         };
@@ -1967,8 +1983,10 @@ impl CoreNode {
 
         let cpid = CorePid::from_raw(raw_pid).unwrap_or_else(|| CorePid::new(0, 1));
         struct GuardedSvc {
-            inner: Box<dyn ServiceHomeObj>,
+            // `_guard` MUST precede `inner` so `OwnerDownOnDrop` fires while `inner`'s
+            // `CoreResource` handles are still alive!
             _guard: OwnerDownOnDrop,
+            inner: Box<dyn ServiceHomeObj>,
         }
         impl ServiceHomeObj for GuardedSvc {
             fn step_message(
@@ -2065,7 +2083,9 @@ impl CoreNode {
         let unwind_res = match &self.inner.backend {
             #[cfg(feature = "beam")]
             CorePoolBackend::Beam(mtx) => {
-                let pool_guard = mtx.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let pool_guard = mtx
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let Some(pool) = pool_guard.as_ref() else {
                     return Err(CoreSpawnError::VmStopped);
                 };
@@ -2075,16 +2095,18 @@ impl CoreNode {
                 let wake_fn: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
                     let _ = dir_wake.send_signal(pid, dreamvm_core_actor::SignalEnvelope::PollHome);
                 });
-                pool.dir.shards[sched_id as usize].enqueue_spawn(dreamvm_core_actor::PendingSpawn {
-                    pid,
-                    slot_idx,
-                    target: dreamvm_core_actor::SpawnTarget::RustScoped(Arc::clone(&bridge)),
-                    initial_link: None,
-                    initial_monitor: None,
-                    young_cap: 128,
-                    old_cap: 128,
-                    mem_opts: dreamvm_core_actor::SpawnMemOpts::default(),
-                });
+                pool.dir.shards[sched_id as usize].enqueue_spawn(
+                    dreamvm_core_actor::PendingSpawn {
+                        pid,
+                        slot_idx,
+                        target: dreamvm_core_actor::SpawnTarget::RustScoped(Arc::clone(&bridge)),
+                        initial_link: None,
+                        initial_monitor: None,
+                        young_cap: 128,
+                        old_cap: 128,
+                        mem_opts: dreamvm_core_actor::SpawnMemOpts::default(),
+                    },
+                );
                 drop(pool_guard);
                 let mut raw_ctx = ScopedProcessCtx::new(pid, bridge, wake_fn);
                 let res = catch_unwind(AssertUnwindSafe(|| run_scoped(&mut raw_ctx)));
@@ -2094,7 +2116,9 @@ impl CoreNode {
                 res
             }
             CorePoolBackend::Native(mtx) => {
-                let pool_guard = mtx.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let pool_guard = mtx
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let Some(pool) = pool_guard.as_ref() else {
                     return Err(CoreSpawnError::VmStopped);
                 };
@@ -2104,16 +2128,18 @@ impl CoreNode {
                 let wake_fn: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
                     let _ = dir_wake.send_signal(pid, dreamvm_core_actor::SignalEnvelope::PollHome);
                 });
-                pool.dir.shards[sched_id as usize].enqueue_spawn(dreamvm_core_actor::PendingSpawn {
-                    pid,
-                    slot_idx,
-                    target: dreamvm_core_actor::SpawnTarget::RustScoped(Arc::clone(&bridge)),
-                    initial_link: None,
-                    initial_monitor: None,
-                    young_cap: 128,
-                    old_cap: 128,
-                    mem_opts: dreamvm_core_actor::SpawnMemOpts::default(),
-                });
+                pool.dir.shards[sched_id as usize].enqueue_spawn(
+                    dreamvm_core_actor::PendingSpawn {
+                        pid,
+                        slot_idx,
+                        target: dreamvm_core_actor::SpawnTarget::RustScoped(Arc::clone(&bridge)),
+                        initial_link: None,
+                        initial_monitor: None,
+                        young_cap: 128,
+                        old_cap: 128,
+                        mem_opts: dreamvm_core_actor::SpawnMemOpts::default(),
+                    },
+                );
                 drop(pool_guard);
                 let mut raw_ctx = ScopedProcessCtx::new(pid, bridge, wake_fn);
                 let res = catch_unwind(AssertUnwindSafe(|| run_scoped(&mut raw_ctx)));
@@ -2171,7 +2197,9 @@ impl CoreNode {
         }
         let runner_pid = match &self.inner.backend {
             CorePoolBackend::Beam(mtx) => {
-                let guard = mtx.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let guard = mtx
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let Some(pool) = guard.as_ref() else {
                     return Err(CoreApplyError::VmStopped);
                 };
@@ -2184,7 +2212,9 @@ impl CoreNode {
         loop {
             let rec = match &self.inner.backend {
                 CorePoolBackend::Beam(mtx) => {
-                    let guard = mtx.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let guard = mtx
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     guard.as_ref().and_then(|p| p.completed_record(runner_pid))
                 }
                 CorePoolBackend::Native(_) => None,
@@ -2202,9 +2232,7 @@ impl CoreNode {
                     .uncaught_exception
                     .map(|(_, det)| det)
                     .unwrap_or(done.exit_reason);
-                let reason_atom = reason_det
-                    .as_atom()
-                    .and_then(|id| self.inner.atom_name(id));
+                let reason_atom = reason_det.as_atom().and_then(|id| self.inner.atom_name(id));
                 return Err(CoreApplyError::Caught {
                     class: "error".to_owned(),
                     reason_atom,
@@ -2358,6 +2386,13 @@ impl CoreVmBuilder {
     #[must_use]
     pub fn thread_acquire_timeout(mut self, timeout: Duration) -> Self {
         self.config = self.config.thread_acquire_timeout(timeout);
+        self
+    }
+
+    /// Sets the graceful `CoreVm::stop` drain timeout.
+    #[must_use]
+    pub fn drain_timeout(mut self, timeout: Duration) -> Self {
+        self.config = self.config.drain_timeout(timeout);
         self
     }
 

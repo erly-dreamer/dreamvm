@@ -983,7 +983,7 @@ pub mod core_sdk {
             CoreFiberCtx, CoreFiberStep, CoreNode, CoreProcessHandle, CoreProcessSpec,
             CoreRawGenServerDriver, CoreRecvTimeoutError, CoreRegisterError, CoreScopedCtx,
             CoreSendError, CoreServiceCtx, CoreServiceInitCtx, CoreSpawnError, CoreThreadCtx,
-            CoreTypedService,
+            CoreTypedService, GenCallFrom,
         };
     }
 

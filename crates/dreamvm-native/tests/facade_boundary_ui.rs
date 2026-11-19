@@ -1,4 +1,5 @@
 //! Compile-time contracts for implementation seams hidden by the SDK facade.
+#![cfg(feature = "beam")]
 
 mod trybuild_support;
 

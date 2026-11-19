@@ -4,17 +4,17 @@
 //! 1. [`CoreSupervisorHost`] (`erly-supervisor-host-core`, available in both
 //!    `native-processes` and `beam`): `one_for_one`, `one_for_all`, `rest_for_one`,
 //!    restart intensity, `auto_shutdown`, and dynamic child management.
-//! 2. [`CorePgHost`] (`erly-pg-host-core`, `beam`): per-scope process-group
+//! 2. `CorePgHost` (`erly-pg-host-core`, `beam`): per-scope process-group
 //!    registries with automatic member and subscriber cleanup on `DOWN`.
-//! 3. [`CoreGlobalHost`] (`erly-global-host-core`, `beam`): `global_name_server`
+//! 3. `CoreGlobalHost` (`erly-global-host-core`, `beam`): `global_name_server`
 //!    with lock-free `is_process_alive` dead-holder release.
-//! 4. [`CoreCodeHost`] (`erly-code-host-core`, `beam`): `code_server` serving
+//! 4. `CoreCodeHost` (`erly-code-host-core`, `beam`): `code_server` serving
 //!    `get_object_code` and `all_loaded` over `$gen_call` and `{code_call, ...}`.
-//! 5. [`CoreIoHost`] (`erly-io-host-core`, `beam`): `group_leader`
+//! 5. `CoreIoHost` (`erly-io-host-core`, `beam`): `group_leader`
 //!    `{io_request, From, ReplyAs, Req} -> {io_reply, ReplyAs, Reply}`.
-//! 6. [`CoreFileHost`] (`erly-file-host-core`, `beam`): sandboxed `file_server_2`
+//! 6. `CoreFileHost` (`erly-file-host-core`, `beam`): sandboxed `file_server_2`
 //!    and streaming file device PIDs driven over `QueuedNodeSubstrate`.
-//! 7. [`CoreErpcHost`] (`erly-erpc-host-tokio`, `beam`): async `SpawnRequest`
+//! 7. `CoreErpcHost` (`erly-erpc-host-tokio`, `beam`): async `SpawnRequest`
 //!    `erpc:execute_call/4` execution + `SpawnReply` + monitor-down result delivery
 //!    over `QueuedNodeSubstrate`.
 
@@ -40,11 +40,11 @@ use erly_file_host_core::{FileHost, FileHostConfig, FileHostError, FileRoot};
 use erly_global_host_core::GlobalHost;
 #[cfg(feature = "beam")]
 use erly_io_host_core::{IoHost, IoHostError, IoRequest, IoSink};
-use erly_node_substrate::{NodeSubstrate, SpawnOptions, SubstrateEvent};
 #[cfg(feature = "beam")]
 use erly_node_substrate::{
     GenCallEnvelope, LinkTarget, SendTarget, SpawnRequest, SpawnResponse, TimerError,
 };
+use erly_node_substrate::{NodeSubstrate, SpawnOptions, SubstrateEvent};
 #[cfg(feature = "beam")]
 use erly_pg_host_core::{PgHost, PgHostError};
 use erly_supervisor_host_core::{
@@ -229,7 +229,11 @@ impl CoreSupervisorHost {
         &mut self,
         mut child: CoreSupervisedChild,
     ) -> Result<ErlPid, SupervisorHostError<CoreSubstrateError>> {
-        self.sup.validate_for_dynamic_start(&child.spec)?;
+        if self.sup.strategy() == RestartStrategy::SimpleOneForOne {
+            self.sup.validate_for_dynamic_start(&child.spec)?;
+        } else {
+            self.sup.validate_for_start(&child.spec)?;
+        }
         let pid = (child.starter)(&mut self.substrate).map_err(|msg| {
             SupervisorHostError::ChildStartFailed {
                 id: child.spec.id.clone(),
@@ -240,11 +244,10 @@ impl CoreSupervisorHost {
         let placeholder: CoreChildStarter = Box::new(|_| Err("placeholder".to_owned()));
         let real_starter = core::mem::replace(&mut child.starter, placeholder);
         self.starters.insert(id.clone(), real_starter);
-        if let Err(e) = self.sup.register_dynamic_started_child(
-            &mut self.substrate,
-            child.spec,
-            pid.clone(),
-        ) {
+        if let Err(e) =
+            self.sup
+                .register_dynamic_started_child(&mut self.substrate, child.spec, pid.clone())
+        {
             self.starters.remove(&id);
             self.substrate.terminate_local(&pid);
             return Err(e);
@@ -457,8 +460,9 @@ impl CorePgHost {
         kernel: &ActorKernelHandle,
         scope_name: &str,
     ) -> Result<Self, PgHostError<CoreSubstrateError>> {
-        let scope = Atom::from_utf8(scope_name.as_bytes())
-            .map_err(|e| PgHostError::Substrate(CoreSubstrateError::TermConversion(e.to_string())))?;
+        let scope = Atom::from_utf8(scope_name.as_bytes()).map_err(|e| {
+            PgHostError::Substrate(CoreSubstrateError::TermConversion(e.to_string()))
+        })?;
         let mut substrate = kernel.direct_substrate();
         let mut pg = PgHost::with_substrate(&mut substrate, scope)?;
         pg.enable_peer_broadcast(&mut substrate, &[])?;
@@ -482,7 +486,8 @@ impl CorePgHost {
         group: EtfTerm,
         pids: &[ErlPid],
     ) -> Result<(), PgHostError<CoreSubstrateError>> {
-        self.pg.join_many(&mut self.substrate, group, pids.to_vec())?;
+        self.pg
+            .join_many(&mut self.substrate, group, pids.to_vec())?;
         self.kernel.service();
         Ok(())
     }
@@ -600,7 +605,10 @@ impl CoreGlobalHost {
 
     /// Registers `name -> pid` (`yes` on success, `no` on conflict).
     pub fn register_name(&mut self, name: EtfTerm, pid: ErlPid) -> bool {
-        let ok = self.host.register_name(&mut self.substrate, name, pid).is_ok();
+        let ok = self
+            .host
+            .register_name(&mut self.substrate, name, pid)
+            .is_ok();
         self.kernel.service();
         ok
     }
@@ -882,7 +890,10 @@ impl NodeSubstrate for DeviceTrackingQueued<'_> {
         self.inner.local_ref()
     }
 
-    fn spawn_local(&mut self, options: SpawnOptions) -> Result<(ErlPid, Self::Mailbox), Self::Error> {
+    fn spawn_local(
+        &mut self,
+        options: SpawnOptions,
+    ) -> Result<(ErlPid, Self::Mailbox), Self::Error> {
         let (pid, mb) = self.inner.spawn_local(options)?;
         self.devices.insert(pid.clone(), mb.clone());
         Ok((pid, mb))
@@ -1006,17 +1017,30 @@ pub struct CoreFileHost {
 
 #[cfg(feature = "beam")]
 impl CoreFileHost {
-    /// Spawns `file_server_2` over `queued` rooted at `sandbox_root` (caller runs
-    /// `kernel.service()` once to publish the actor slot).
+    /// Spawns a read-only `file_server_2` over `queued` rooted at `sandbox_root`
+    /// (caller runs `kernel.service()` once to publish the actor slot).
     pub fn new(
-        mut queued: QueuedNodeSubstrate,
+        queued: QueuedNodeSubstrate,
         sandbox_root: PathBuf,
     ) -> Result<Self, FileHostError<CoreSubstrateError>> {
-        let host = FileHost::with_substrate(
-            &mut queued,
-            FileRoot::new(sandbox_root),
-            FileHostConfig::default(),
-        )?;
+        Self::with_config(queued, sandbox_root, FileHostConfig::default())
+    }
+
+    /// Spawns a read-write `file_server_2` over `queued` rooted at `sandbox_root`.
+    pub fn new_read_write(
+        queued: QueuedNodeSubstrate,
+        sandbox_root: PathBuf,
+    ) -> Result<Self, FileHostError<CoreSubstrateError>> {
+        Self::with_config(queued, sandbox_root, FileHostConfig { read_only: false })
+    }
+
+    /// Spawns `file_server_2` over `queued` rooted at `sandbox_root` with explicit `config`.
+    pub fn with_config(
+        mut queued: QueuedNodeSubstrate,
+        sandbox_root: PathBuf,
+        config: FileHostConfig,
+    ) -> Result<Self, FileHostError<CoreSubstrateError>> {
+        let host = FileHost::with_substrate(&mut queued, FileRoot::new(sandbox_root), config)?;
         Ok(Self {
             substrate: queued,
             host,
@@ -1084,6 +1108,140 @@ impl CoreFileHost {
 // 7. `CoreErpcHost` (`erly-erpc-host-tokio` over `QueuedNodeSubstrate` — `beam`)
 // ============================================================================
 
+#[cfg(feature = "beam")]
+struct ErpcWorkSlotQueued<'a> {
+    inner: &'a mut QueuedNodeSubstrate,
+}
+
+#[cfg(feature = "beam")]
+impl NodeSubstrate for ErpcWorkSlotQueued<'_> {
+    type Mailbox = CoreMailbox;
+    type Error = CoreSubstrateError;
+
+    fn local_pid(&mut self) -> ErlPid {
+        self.inner
+            .spawn_local(SpawnOptions { trap_exit: false })
+            .map(|(pid, _)| pid)
+            .unwrap_or_else(|_| self.inner.local_pid())
+    }
+
+    fn local_ref(&mut self) -> ErlRef {
+        self.inner.local_ref()
+    }
+
+    fn spawn_local(
+        &mut self,
+        options: SpawnOptions,
+    ) -> Result<(ErlPid, Self::Mailbox), Self::Error> {
+        self.inner.spawn_local(options)
+    }
+
+    fn spawn_local_named(
+        &mut self,
+        name: Atom,
+        options: SpawnOptions,
+    ) -> Result<(ErlPid, Self::Mailbox), Self::Error> {
+        self.inner.spawn_local_named(name, options)
+    }
+
+    fn terminate_local(&mut self, pid: &ErlPid) {
+        self.inner.terminate_local(pid);
+    }
+
+    fn send(&mut self, target: SendTarget, message: EtfTerm) -> Result<(), Self::Error> {
+        self.inner.send(target, message)
+    }
+
+    fn monitor(&mut self, from: ErlPid, target: MonitorTarget) -> Result<ErlRef, Self::Error> {
+        self.inner.monitor(from, target)
+    }
+
+    fn demonitor(&mut self, from: ErlPid, ref_: ErlRef) -> Result<(), Self::Error> {
+        self.inner.demonitor(from, ref_)
+    }
+
+    fn link(&mut self, from: ErlPid, to: LinkTarget) -> Result<(), Self::Error> {
+        self.inner.link(from, to)
+    }
+
+    fn unlink(&mut self, from: ErlPid, to: LinkTarget) -> Result<(), Self::Error> {
+        self.inner.unlink(from, to)
+    }
+
+    fn exit(&mut self, to: ErlPid, reason: EtfTerm) -> Result<(), Self::Error> {
+        self.inner.exit(to, reason)
+    }
+
+    fn register(&mut self, name: Atom, pid: ErlPid) -> Result<(), Self::Error> {
+        self.inner.register(name, pid)
+    }
+
+    fn unregister(&mut self, name: Atom) -> Result<(), Self::Error> {
+        self.inner.unregister(name)
+    }
+
+    fn whereis(&self, name: &Atom) -> Option<ErlPid> {
+        self.inner.whereis(name)
+    }
+
+    fn is_process_alive(&self, pid: &ErlPid) -> bool {
+        self.inner.is_process_alive(pid)
+    }
+
+    fn is_local_pid(&self, pid: &ErlPid) -> bool {
+        self.inner.is_local_pid(pid)
+    }
+
+    fn reply_gen_call(
+        &mut self,
+        envelope: &GenCallEnvelope,
+        reply: EtfTerm,
+    ) -> Result<(), Self::Error> {
+        self.inner.reply_gen_call(envelope, reply)
+    }
+
+    fn reply_spawn_request(
+        &mut self,
+        request_ref: &ErlRef,
+        requester: &ErlPid,
+        response: SpawnResponse,
+    ) -> Result<(), Self::Error> {
+        self.inner
+            .reply_spawn_request(request_ref, requester, response)
+    }
+
+    fn request_apply(
+        &mut self,
+        device: ErlPid,
+        token: u64,
+        module: Atom,
+        function: Atom,
+        args: Vec<EtfTerm>,
+    ) -> Result<(), Self::Error> {
+        self.inner
+            .request_apply(device, token, module, function, args)
+    }
+
+    fn start_timer(
+        &mut self,
+        owner: ErlPid,
+        dest: ErlPid,
+        after_ms: u64,
+        msg: EtfTerm,
+        wrapped: bool,
+    ) -> Result<ErlRef, TimerError<Self::Error>> {
+        self.inner.start_timer(owner, dest, after_ms, msg, wrapped)
+    }
+
+    fn cancel_timer(
+        &mut self,
+        owner: ErlPid,
+        ref_: &ErlRef,
+    ) -> Result<Option<u64>, TimerError<Self::Error>> {
+        self.inner.cancel_timer(owner, ref_)
+    }
+}
+
 /// Distributed `erpc:execute_call/4` `SpawnRequest` host driven over
 /// [`QueuedNodeSubstrate`].
 #[cfg(feature = "beam")]
@@ -1117,8 +1275,11 @@ impl CoreErpcHost {
         let req_ref = request.ref_.clone();
         self.substrate
             .remember_spawn_request_peer(req_ref.clone(), peer_node);
+        let mut tracking = ErpcWorkSlotQueued {
+            inner: &mut self.substrate,
+        };
         let res = self.host.handle_event(
-            &mut self.substrate,
+            &mut tracking,
             SubstrateEvent::SpawnRequest {
                 request: Box::new(request),
             },
@@ -1134,8 +1295,11 @@ impl CoreErpcHost {
         &mut self,
         kernel: &ActorKernelHandle,
     ) -> Result<Vec<CoreOutboundEffect>, CoreSubstrateError> {
+        let mut tracking = ErpcWorkSlotQueued {
+            inner: &mut self.substrate,
+        };
         self.host
-            .drain_results(&mut self.substrate)
+            .drain_results(&mut tracking)
             .map_err(|e| CoreSubstrateError::TermConversion(format!("{e:?}")))?;
         kernel.service();
         Ok(kernel.with_kernel_mut(|k| k.drain_outbound_effects()))

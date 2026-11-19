@@ -69,7 +69,7 @@ use crate::hibernate::Hibernate;
 /// this execution context. All effect methods refuse a closed process.
 ///
 /// Applying BEAM code follows the same code-loading and cancellation contracts
-/// as [`crate::AsyncCtx::apply`]. Dropping an active apply, including on an init
+/// as [`crate::AsyncCtx`]'s `apply` method. Dropping an active apply, including on an init
 /// timeout, cancels the original process. Receiving uses its ordinary mailbox.
 pub struct ServiceInitContext {
     router: TypedReplyRouter,

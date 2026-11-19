@@ -123,7 +123,10 @@ impl Registration {
                 let (event, assigns) = {
                     let payload = make_core_payload(env, payload_w);
                     let source = make_core_payload(env, source_w);
-                    (V::Event::decode(name, payload)?, V::Assigns::decode(source)?)
+                    (
+                        V::Event::decode(name, payload)?,
+                        V::Assigns::decode(source)?,
+                    )
                 };
                 let (outcome, diff_w) =
                     V::Assigns::__handle_event_core::<V>(event, assigns, ctx, env)?;
@@ -202,9 +205,12 @@ fn core_pid_to_legacy(raw_pid: RawWord) -> Pid {
         ),
         None => (0, 0),
     };
-    dreamvm_native::__private::term::Pid::external(
-        dreamvm_native::__private::symbols::Pid::new(atom("nonode@nohost"), id, serial, 0),
-    )
+    dreamvm_native::__private::term::Pid::external(dreamvm_native::__private::symbols::Pid::new(
+        atom("nonode@nohost"),
+        id,
+        serial,
+        0,
+    ))
 }
 
 fn read_utf8_core(env: &CoreBifEnv<'_, '_, '_>, word: RawWord) -> Result<String, ViewError> {
@@ -221,7 +227,10 @@ fn read_utf8_core(env: &CoreBifEnv<'_, '_, '_>, word: RawWord) -> Result<String,
         .map_err(|_| ViewError::InvalidField)
 }
 
-fn find_core(env: &CoreBifEnv<'_, '_, '_>, key_word: RawWord) -> Result<&'static Registration, ViewError> {
+fn find_core(
+    env: &CoreBifEnv<'_, '_, '_>,
+    key_word: RawWord,
+) -> Result<&'static Registration, ViewError> {
     let name = read_utf8_core(env, key_word)?;
     inventory::iter::<Registration>
         .into_iter()
@@ -378,9 +387,10 @@ fn cbif_liveview_handle_event<'ctx, 'call, 'vm>(
     let Some(&[key_v, event_v, payload_v, assigns_v]) = args.first_chunk::<4>() else {
         return BifRet::err(BifErr::BadArity);
     };
-    let (Ok(view), Ok(event_name)) =
-        (find_core(env, key_v.raw()), read_utf8_core(env, event_v.raw()))
-    else {
+    let (Ok(view), Ok(event_name)) = (
+        find_core(env, key_v.raw()),
+        read_utf8_core(env, event_v.raw()),
+    ) else {
         return BifRet::err(BifErr::BadArg);
     };
     let legacy_pid = core_pid_to_legacy(env.self_pid);
@@ -389,13 +399,9 @@ fn cbif_liveview_handle_event<'ctx, 'call, 'vm>(
         connected: true,
         pushes: Vec::new(),
     };
-    let Ok((reply, updates_w)) = (view.event_core)(
-        &event_name,
-        payload_v.raw(),
-        assigns_v.raw(),
-        &mut ctx,
-        env,
-    ) else {
+    let Ok((reply, updates_w)) =
+        (view.event_core)(&event_name, payload_v.raw(), assigns_v.raw(), &mut ctx, env)
+    else {
         return BifRet::err(BifErr::BadArg);
     };
     let reply_w = match reply {
@@ -430,10 +436,10 @@ fn cbif_liveview_handle_info<'ctx, 'call, 'vm>(
         connected: true,
         pushes: Vec::new(),
     };
-    let atom_name = msg_v.raw().as_atom().and_then(|id| {
-        env.atoms
-            .with_read_slice(|s| s.get(id as usize).cloned())
-    });
+    let atom_name = msg_v
+        .raw()
+        .as_atom()
+        .and_then(|id| env.atoms.with_read_slice(|s| s.get(id as usize).cloned()));
     let updates_w = match atom_name {
         Some(name) => match (view.info_core)(&name, msg_v.raw(), assigns_v.raw(), &mut ctx, env) {
             Ok(w) => w,
@@ -498,7 +504,9 @@ pub fn core_liveview_handle_event_probe<'ctx, 'call, 'vm>(
 pub fn lookup_core_liveview_bif(function: &str, arity: u32) -> Option<CoreBifFn> {
     inventory::iter::<CoreBifRegistration>
         .into_iter()
-        .find(|reg| reg.module == "dreamvm_liveview" && reg.function == function && reg.arity == arity)
+        .find(|reg| {
+            reg.module == "dreamvm_liveview" && reg.function == function && reg.arity == arity
+        })
         .map(|reg| reg.func)
 }
 

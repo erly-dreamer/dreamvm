@@ -19,12 +19,11 @@ use std::time::{Duration, Instant};
 use dreamvm_core_actor::{
     ALIAS_REF_FLAG, ActivePendingCall, Actor, ActorStatus, AsyncDriverCommand, AsyncFutureHome,
     AsyncHandle, ColdSuspendedState, DetachedTerm, ExecutionHome, FiberCoroutine, FiberCtx,
-    FiberStep, HomeTag, LocalTimerWheel, MigrationError, PendingSpawn,
-    PidSlotDirectory, ScopedBridge, ScopedOutbound, ScopedProcessCtx, ServiceHome, ServiceHomeObj,
-    ServiceTurnStep, SignalEnvelope, SignalFoldResult, SpawnMemOpts, SpawnTarget, ThreadBridge,
-    ThreadCtx, ThreadOutboundEffect, ThreadTierPool, TimerToken, TurnKind, TurnOutcome,
-    TypedGenServer, alloc_local_ref_on_owner, flush_monitor_down_from_mailbox,
-    fold_signal_into_actor,
+    FiberStep, HomeTag, LocalTimerWheel, MigrationError, PendingSpawn, PidSlotDirectory,
+    ScopedBridge, ScopedOutbound, ScopedProcessCtx, ServiceHome, ServiceHomeObj, ServiceTurnStep,
+    SignalEnvelope, SignalFoldResult, SpawnMemOpts, SpawnTarget, ThreadBridge, ThreadCtx,
+    ThreadOutboundEffect, ThreadTierPool, TimerToken, TurnKind, TurnOutcome, TypedGenServer,
+    alloc_local_ref_on_owner, flush_monitor_down_from_mailbox, fold_signal_into_actor,
 };
 use dreamvm_core_heap::region::ensure_proc_vec_space;
 use dreamvm_core_heap::{OriginAlloc, Processes};
@@ -282,8 +281,8 @@ impl NativeShardState {
                 req.young_cap,
                 req.old_cap,
             ),
-            #[cfg(feature = "beam")]
-            SpawnTarget::BeamMfa { .. } | SpawnTarget::BeamClosure { .. } => {
+            #[allow(unreachable_patterns)]
+            _ => {
                 self.dir.release_pid(req.pid);
                 return;
             }
@@ -425,8 +424,9 @@ impl NativeShardState {
                 self.terminate_slot(slot_idx, actor_pid, true, det);
             }
             TurnKind::Fault => {
-                let reason = self_term_out
-                    .unwrap_or_else(|| DetachedTerm::immediate(RawWord::atom(self.dir.atom_killed)));
+                let reason = self_term_out.unwrap_or_else(|| {
+                    DetachedTerm::immediate(RawWord::atom(self.dir.atom_killed))
+                });
                 self.terminate_slot(slot_idx, actor_pid, false, reason);
             }
             TurnKind::Yield | TurnKind::Trap => {
@@ -490,9 +490,7 @@ impl NativeShardState {
             .exec
             .cold_suspended
             .as_mut()
-            .map(|c| {
-                core::mem::replace(&mut c.outbound_monitors, Vec::new_in(OriginAlloc::new()))
-            })
+            .map(|c| core::mem::replace(&mut c.outbound_monitors, Vec::new_in(OriginAlloc::new())))
             .unwrap_or_else(|| Vec::new_in(OriginAlloc::new()));
 
         for (mon_ref, target_pid) in outbound_monitors {
@@ -893,8 +891,8 @@ fn poll_native_home_turn(
                 dreamvm_core_actor::AsyncPoll::Fault(code) => TurnOutcome::fault(code),
             }
         }
-        #[cfg(feature = "beam")]
-        ExecutionHome::Beam(_) => TurnOutcome::fault(FAULT_EXIT),
+        #[allow(unreachable_patterns)]
+        _ => TurnOutcome::fault(FAULT_EXIT),
     };
 
     drain_retired_requests(actor, events);
@@ -1114,8 +1112,13 @@ impl NativeActorPool {
             let handle = thread::Builder::new()
                 .name(format!("dream-native-sched-{i}"))
                 .spawn(move || {
-                    let mut shard =
-                        NativeShardState::new(i as u16, Arc::clone(&dir_c), atoms_c, owners_c, results_c);
+                    let mut shard = NativeShardState::new(
+                        i as u16,
+                        Arc::clone(&dir_c),
+                        atoms_c,
+                        owners_c,
+                        results_c,
+                    );
                     while !shutdown_c.load(Ordering::Acquire) {
                         let now_ms = boot.elapsed().as_millis() as u64;
                         shard.advance_timers_to(now_ms);

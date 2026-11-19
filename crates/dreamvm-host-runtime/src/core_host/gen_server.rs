@@ -41,6 +41,10 @@ pub(crate) fn encode_nif_on_owner<T: NifBeamEncode>(
     atoms: &AtomTable,
     resources: Option<&SharedColdResourceTable>,
 ) -> Result<RawWord, CoreEncodeError> {
+    let saved_young_top = owner.young_top;
+    let saved_bin_vheap = owner.bin_vheap_young;
+    let saved_needs_gc = owner.needs_gc;
+
     let mut err: Option<CoreEncodeError> = None;
     let out = owner.with_heap_mut(|h: &mut HeapMut<'_>| {
         let mut sink = HeapMutSink::new(h, atoms);
@@ -60,9 +64,37 @@ pub(crate) fn encode_nif_on_owner<T: NifBeamEncode>(
     }
     let (word, overflow) = out.ok_or(CoreEncodeError::SystemLimit)?;
     if let Some(ov) = overflow {
-        let mut roots = [word];
-        owner.collect_minor(&mut roots, Some(&ov));
-        Ok(roots[0])
+        // Rewind the partial attempt and grow `owner.young` in place instead of running
+        // an unrequested `collect_minor` that could invalidate caller-held `RawWord`s!
+        owner.young_top = saved_young_top;
+        owner.bin_vheap_young = saved_bin_vheap;
+        owner.needs_gc = saved_needs_gc;
+        let needed = (owner.young.len().saturating_sub(saved_young_top))
+            .saturating_add(ov.words.len())
+            .saturating_add(64);
+        ensure_proc_vec_space(&mut owner.young, saved_young_top, needed);
+        let mut retry_err: Option<CoreEncodeError> = None;
+        let retry_out = owner.with_heap_mut(|h: &mut HeapMut<'_>| {
+            let mut sink = HeapMutSink::new(h, atoms);
+            if let Some(res) = resources {
+                sink = sink.with_shared_cold_table(res);
+            }
+            match val.encode_beam(&mut sink) {
+                Ok(w) => w,
+                Err(e) => {
+                    retry_err = Some(e);
+                    RawWord::nil()
+                }
+            }
+        });
+        if let Some(e) = retry_err {
+            return Err(e);
+        }
+        let (retry_word, retry_ov) = retry_out.ok_or(CoreEncodeError::SystemLimit)?;
+        if retry_ov.is_some() {
+            return Err(CoreEncodeError::SystemLimit);
+        }
+        Ok(retry_word)
     } else {
         Ok(word)
     }
@@ -460,8 +492,8 @@ impl<S: CoreTypedService> ServiceHomeObj for CoreTypedServiceAdapter<S> {
                 let arity = RawWord::header_payload(hdr);
                 let tag_atom = s.get(idx + 1).and_then(|w| w.as_atom());
                 let scratch = TurnByteScratch::new();
-                let dec = TurnDecoder::new(read, &atoms, &scratch)
-                    .with_shared_cold_table(&resources);
+                let dec =
+                    TurnDecoder::new(read, &atoms, &scratch).with_shared_cold_table(&resources);
                 if arity == 3
                     && tag_atom == Some(atom_gen_call)
                     && let Some(from_bw) = read.tuple_element_1based(bw, 2)
@@ -505,7 +537,10 @@ impl<S: CoreTypedService> ServiceHomeObj for CoreTypedServiceAdapter<S> {
             .unwrap_or(Parsed::Info);
 
         let _ = self.owner_for(self_pid);
-        let owner_ref = self.cached_owner.as_ref().expect("cached_owner initialized");
+        let owner_ref = self
+            .cached_owner
+            .as_ref()
+            .expect("cached_owner initialized");
         let mut pending_apply = None;
         let mut ctx = CoreServiceCtx {
             self_pid,
@@ -591,7 +626,10 @@ impl<S: CoreTypedService> ServiceHomeObj for CoreTypedServiceAdapter<S> {
         alias_outbound: &mut Vec<(u64, DetachedTerm)>,
     ) -> Option<(String, String, Vec<RawWord>, bool)> {
         let _ = self.owner_for(self_pid);
-        let owner_ref = self.cached_owner.as_ref().expect("cached_owner initialized");
+        let owner_ref = self
+            .cached_owner
+            .as_ref()
+            .expect("cached_owner initialized");
         let mut pending_apply = None;
         let mut ctx = CoreServiceCtx {
             self_pid,
@@ -660,8 +698,8 @@ pub fn classify_mailbox_etf_event(etf: EtfTerm, trap_exit: bool) -> SubstrateEve
 }
 
 /// Stateful driver running any [`erly_genserver_core::GenServer`] directly over
-/// [`DirectNodeSubstrate`](dreamvm_node_substrate::core_substrate::DirectNodeSubstrate)
-/// or [`QueuedNodeSubstrate`](dreamvm_node_substrate::core_substrate::QueuedNodeSubstrate).
+/// [`DirectNodeSubstrate`](dreamvm_node_substrate::DirectNodeSubstrate)
+/// or [`QueuedNodeSubstrate`](dreamvm_node_substrate::QueuedNodeSubstrate).
 pub struct CoreRawGenServerDriver<G: GenServer> {
     pid: ErlPid,
     mailbox: CoreMailbox,
