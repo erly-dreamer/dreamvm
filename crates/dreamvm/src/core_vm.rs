@@ -59,6 +59,7 @@ pub fn retain_core_bif_registrations() -> usize {
         + dreamvm_ets::core_bif_link_anchor()
         + dreamvm_bif_file::core_bif_link_anchor()
         + dreamvm_bif_inet::core_bif_link_anchor()
+        + core_spawn_native_bif_link_anchor()
 }
 
 /// Optional native execution backend injected by upper-layer consumers (such as `dreamvm-cli`).
@@ -354,6 +355,7 @@ impl CoreVm {
         install_rustler_vm_callbacks(&rustler_host, &dir, &atoms, &shared_resources, &shared_lits);
 
         let subsystems = Arc::new(CoreVmSubsystems {
+            dir: Arc::downgrade(&dir),
             ets_registry: Arc::clone(&ets_registry),
             file_registry: Arc::clone(&file_registry),
             socket_registry: Arc::clone(&socket_registry),
@@ -542,18 +544,22 @@ impl CoreVm {
         let file_reg = Arc::clone(&self.file_registry);
         let sock_reg = Arc::clone(&self.socket_registry);
         let ets_reg = Arc::clone(&self.ets_registry);
+        let dir_ref = Arc::clone(&self.dir);
+        let atoms_ref = Arc::clone(&self.atoms);
         let budget = self.config.reduction_budget;
         let max_turns = self.config.max_turns;
         match &mut self.cluster {
             CoreClusterBackend::Single(sim) => {
-                dreamvm_ets::core_rehost::with_active_core_ets_registry(&ets_reg, || {
-                    dreamvm_bif_file::core_file::with_core_file_registry(file_reg, || {
-                        dreamvm_bif_inet::core_inet::with_core_socket_registry(sock_reg, || {
-                            sim.load_beam_module(code_mod, budget, max_turns)
-                                .map_err(|e| CoreVmError::BeamLoad {
-                                    label: mod_name.clone(),
-                                    detail: format!("{e:?}"),
-                                })
+                with_core_spawn_host(&dir_ref, &atoms_ref, || {
+                    dreamvm_ets::core_rehost::with_active_core_ets_registry(&ets_reg, || {
+                        dreamvm_bif_file::core_file::with_core_file_registry(file_reg, || {
+                            dreamvm_bif_inet::core_inet::with_core_socket_registry(sock_reg, || {
+                                sim.load_beam_module(code_mod, budget, max_turns)
+                                    .map_err(|e| CoreVmError::BeamLoad {
+                                        label: mod_name.clone(),
+                                        detail: format!("{e:?}"),
+                                    })
+                            })
                         })
                     })
                 })?;
@@ -832,9 +838,11 @@ impl CoreVm {
         let ets_reg = Arc::clone(&self.ets_registry);
         let file_reg = Arc::clone(&self.file_registry);
         let sock_reg = Arc::clone(&self.socket_registry);
+        let dir_ref = Arc::clone(&self.dir);
+        let atoms_ref = Arc::clone(&self.atoms);
         let budget = self.config.reduction_budget;
         let out = match &mut self.cluster {
-            CoreClusterBackend::Single(sim) => {
+            CoreClusterBackend::Single(sim) => with_core_spawn_host(&dir_ref, &atoms_ref, || {
                 dreamvm_ets::core_rehost::with_active_core_ets_registry(&ets_reg, || {
                     dreamvm_bif_file::core_file::with_core_file_registry(file_reg, || {
                         dreamvm_bif_inet::core_inet::with_core_socket_registry(sock_reg, || {
@@ -847,7 +855,7 @@ impl CoreVm {
                         })
                     })
                 })
-            }
+            }),
             CoreClusterBackend::Multi(pool) => Ok(pool.park_until_halt_or_stop(stop_flag)),
         };
         self.drain_resource_finalizers();
@@ -1035,10 +1043,12 @@ impl CoreVm {
         let ets_reg = Arc::clone(&self.ets_registry);
         let file_reg = Arc::clone(&self.file_registry);
         let sock_reg = Arc::clone(&self.socket_registry);
+        let dir_ref = Arc::clone(&self.dir);
+        let atoms_ref = Arc::clone(&self.atoms);
         let budget = self.config.reduction_budget;
         let max_turns = self.config.max_turns;
         let res = match &mut self.cluster {
-            CoreClusterBackend::Single(sim) => {
+            CoreClusterBackend::Single(sim) => with_core_spawn_host(&dir_ref, &atoms_ref, || {
                 dreamvm_ets::core_rehost::with_active_core_ets_registry(&ets_reg, || {
                     dreamvm_bif_file::core_file::with_core_file_registry(file_reg, || {
                         dreamvm_bif_inet::core_inet::with_core_socket_registry(sock_reg, || {
@@ -1051,7 +1061,7 @@ impl CoreVm {
                         })
                     })
                 })
-            }
+            }),
             CoreClusterBackend::Multi(_) => Ok(0),
         };
         self.drain_resource_finalizers();
@@ -2684,6 +2694,7 @@ fn term_doc_node_to_heap(
 }
 
 struct CoreVmSubsystems {
+    dir: std::sync::Weak<dreamvm_core_actor::PidSlotDirectory>,
     ets_registry: Arc<dreamvm_ets::core_rehost::CoreEtsRegistry>,
     file_registry: Arc<dreamvm_bif_file::core_file::CoreFileRegistry>,
     socket_registry: Arc<dreamvm_bif_inet::core_inet::CoreSocketRegistry>,
@@ -2730,6 +2741,10 @@ impl CoreVmSubsystems {
 
 impl dreamvm_core_actor::CoreSubsystemHooks for CoreVmSubsystems {
     fn on_scheduler_thread_start(&self, sched_id: u16) {
+        set_thread_core_spawn_host(Some((
+            std::sync::Weak::clone(&self.dir),
+            Arc::clone(&self.atoms),
+        )));
         dreamvm_bif_file::core_file::set_thread_core_file_registry(Some(Arc::clone(
             &self.file_registry,
         )));
@@ -2743,6 +2758,7 @@ impl dreamvm_core_actor::CoreSubsystemHooks for CoreVmSubsystems {
         self.with_ext((), |ext| ext.on_scheduler_thread_stop(sched_id));
         dreamvm_bif_file::core_file::set_thread_core_file_registry(None);
         dreamvm_bif_inet::core_inet::set_thread_core_socket_registry(None);
+        set_thread_core_spawn_host(None);
     }
 
     fn on_actor_exit(&self, dead_pid: RawWord, reason_atom: u32, reason: &DetachedTerm) {
@@ -3281,6 +3297,656 @@ impl dreamvm_core_actor::CoreSubsystemHooks for CoreVmSubsystems {
             None => Err(dreamvm_core_word::ATOM_BADARG),
         }
     }
+}
+
+// ============================================================================
+// `dreamvm:spawn_native/2,3` & Native `os_mon` (`cpu_sup`, `memsup`, `disksup`)
+// ============================================================================
+
+thread_local! {
+    static THREAD_CORE_SPAWN_HOST: core::cell::RefCell<
+        Option<(std::sync::Weak<dreamvm_core_actor::PidSlotDirectory>, Arc<AtomTable>)>,
+    > = const { core::cell::RefCell::new(None) };
+}
+
+fn set_thread_core_spawn_host(
+    host: Option<(
+        std::sync::Weak<dreamvm_core_actor::PidSlotDirectory>,
+        Arc<AtomTable>,
+    )>,
+) {
+    THREAD_CORE_SPAWN_HOST.with(|cell| {
+        *cell.borrow_mut() = host;
+    });
+}
+
+fn with_core_spawn_host<R>(
+    dir: &Arc<dreamvm_core_actor::PidSlotDirectory>,
+    atoms: &Arc<AtomTable>,
+    f: impl FnOnce() -> R,
+) -> R {
+    struct RestoreGuard(
+        Option<(
+            std::sync::Weak<dreamvm_core_actor::PidSlotDirectory>,
+            Arc<AtomTable>,
+        )>,
+    );
+    impl Drop for RestoreGuard {
+        fn drop(&mut self) {
+            set_thread_core_spawn_host(self.0.take());
+        }
+    }
+    let prev = THREAD_CORE_SPAWN_HOST.with(|cell| {
+        cell.borrow_mut()
+            .replace((Arc::downgrade(dir), Arc::clone(atoms)))
+    });
+    let _guard = RestoreGuard(prev);
+    f()
+}
+
+fn current_core_spawn_host() -> Option<(Arc<dreamvm_core_actor::PidSlotDirectory>, Arc<AtomTable>)>
+{
+    THREAD_CORE_SPAWN_HOST.with(|cell| {
+        let borrow = cell.borrow();
+        let (weak, atoms) = borrow.as_ref()?;
+        Some((weak.upgrade()?, Arc::clone(atoms)))
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CoreOsMonKind {
+    Cpu,
+    Mem,
+    Disk,
+}
+
+struct CoreOsMonService {
+    kind: CoreOsMonKind,
+    atoms: Arc<AtomTable>,
+    cpu_clients: std::collections::HashMap<u64, Arc<[dreamvm_bif_os_mon::CpuStat]>>,
+}
+
+impl CoreOsMonService {
+    fn new(kind: CoreOsMonKind, atoms: Arc<AtomTable>) -> Self {
+        Self {
+            kind,
+            atoms,
+            cpu_clients: std::collections::HashMap::new(),
+        }
+    }
+
+    fn atom_etf(name: &str) -> EtfTerm {
+        EtfTerm::Atom(Atom::from_utf8(name.as_bytes()).unwrap_or_else(|_| Atom::known("undefined")))
+    }
+
+    fn uint_etf(value: u64) -> EtfTerm {
+        if let Ok(v) = u8::try_from(value) {
+            EtfTerm::SmallInteger(v)
+        } else if let Ok(v) = i32::try_from(value) {
+            EtfTerm::Integer(v)
+        } else {
+            let bytes = value.to_le_bytes();
+            let used = bytes.iter().rposition(|&b| b != 0).map_or(0, |idx| idx + 1);
+            EtfTerm::BigInt(BigInt {
+                sign: Sign::Positive,
+                digits: bytes[..used].to_vec(),
+            })
+        }
+    }
+
+    fn sint_etf(value: i64) -> EtfTerm {
+        if value >= 0 {
+            Self::uint_etf(value as u64)
+        } else if let Ok(v) = i32::try_from(value) {
+            EtfTerm::Integer(v)
+        } else {
+            let mag = value.unsigned_abs();
+            let bytes = mag.to_le_bytes();
+            let used = bytes.iter().rposition(|&b| b != 0).map_or(0, |idx| idx + 1);
+            EtfTerm::BigInt(BigInt {
+                sign: Sign::Negative,
+                digits: bytes[..used].to_vec(),
+            })
+        }
+    }
+
+    fn as_f64(term: &EtfTerm) -> Option<f64> {
+        match term {
+            EtfTerm::SmallInteger(v) => Some(f64::from(*v)),
+            EtfTerm::Integer(v) => Some(f64::from(*v)),
+            EtfTerm::Float(v) => Some(v.value()),
+            _ => None,
+        }
+    }
+
+    fn disk_interval_ms(term: &EtfTerm) -> Option<u64> {
+        if let Some(minutes) = erly_etf::term_to_u64(term) {
+            return minutes.checked_mul(60_000).filter(|&v| v > 0);
+        }
+        let EtfTerm::Tuple(parts) = term else {
+            return None;
+        };
+        let [unit, time] = parts.as_slice() else {
+            return None;
+        };
+        let t = erly_etf::term_to_u64(time)?;
+        let per_sec = match unit {
+            EtfTerm::Atom(u) => match u.as_str() {
+                "native" | "perf_counter" | "nanosecond" | "nano_seconds" => 1_000_000_000,
+                "second" | "seconds" => 1,
+                "millisecond" | "milli_seconds" => 1_000,
+                "microsecond" | "micro_seconds" => 1_000_000,
+                _ => return None,
+            },
+            _ => erly_etf::term_to_u64(unit).filter(|&v| v > 0)?,
+        };
+        t.checked_mul(1_000)?
+            .checked_div(per_sec)
+            .filter(|&v| v > 0)
+    }
+
+    fn handle_call(&mut self, client_pid: RawWord, request: EtfTerm) -> (EtfTerm, Option<u32>) {
+        match self.kind {
+            CoreOsMonKind::Cpu => {
+                if let Ok(cmd) = erly_etf::decode_string(&request) {
+                    let load = || dreamvm_bif_os_mon::read_loadavg().ok();
+                    return match cmd.as_str() {
+                        "n" => (Self::uint_etf(load().map_or(0, |s| s.total)), None),
+                        "1" => (
+                            Self::sint_etf(
+                                load().map_or(0, |s| dreamvm_bif_os_mon::sunify(s.load1)),
+                            ),
+                            None,
+                        ),
+                        "5" => (
+                            Self::sint_etf(
+                                load().map_or(0, |s| dreamvm_bif_os_mon::sunify(s.load5)),
+                            ),
+                            None,
+                        ),
+                        "f" => (
+                            Self::sint_etf(
+                                load().map_or(0, |s| dreamvm_bif_os_mon::sunify(s.load15)),
+                            ),
+                            None,
+                        ),
+                        "p" => (Self::sint_etf(4711), None),
+                        "q" => (Self::atom_etf("ok"), Some(self.atoms.intern("normal"))),
+                        _ => (Self::atom_etf("ok"), Some(self.atoms.intern("badarg"))),
+                    };
+                }
+                if let EtfTerm::Tuple(parts) = &request
+                    && let [cmd, det_w, per_w] = parts.as_slice()
+                    && erly_etf::decode_string(cmd).as_deref() == Ok("u")
+                {
+                    let detailed = matches!(det_w, EtfTerm::Atom(a) if a.as_str() == "true");
+                    let per_cpu = matches!(per_w, EtfTerm::Atom(a) if a.as_str() == "true");
+                    let mut opts_vec = Vec::new();
+                    if detailed {
+                        opts_vec.push(Self::atom_etf("detailed"));
+                    }
+                    if per_cpu {
+                        opts_vec.push(Self::atom_etf("per_cpu"));
+                    }
+                    let opts_etf = if opts_vec.is_empty() {
+                        EtfTerm::Nil
+                    } else {
+                        EtfTerm::List {
+                            elements: opts_vec,
+                            tail: Box::new(EtfTerm::Nil),
+                        }
+                    };
+                    let prev = self
+                        .cpu_clients
+                        .entry(client_pid.0)
+                        .or_insert_with(|| Arc::from([]));
+                    let reply = dreamvm_bif_os_mon::cpu_sup_util_for_process(Some(&opts_etf), prev)
+                        .unwrap_or_else(|_| {
+                            EtfTerm::Tuple(vec![
+                                Self::atom_etf("all"),
+                                EtfTerm::SmallInteger(0),
+                                EtfTerm::SmallInteger(0),
+                                EtfTerm::Nil,
+                            ])
+                        });
+                    return (reply, None);
+                }
+                (Self::atom_etf("ok"), Some(self.atoms.intern("badarg")))
+            }
+            CoreOsMonKind::Disk => match &request {
+                EtfTerm::Atom(a) if a.as_str() == "get_disk_data" => {
+                    (dreamvm_bif_os_mon::disksup_disk_data(), None)
+                }
+                EtfTerm::Atom(a) if a.as_str() == "get_disk_info" => {
+                    (dreamvm_bif_os_mon::disksup_disk_info(), None)
+                }
+                EtfTerm::Atom(a) if a.as_str() == "get_check_interval" => {
+                    let ms = dreamvm_resources::vm_settings::with_current_os_monitor(|s| {
+                        u64::try_from(&s.disksup_check_interval_ms()).unwrap_or(1_800_000)
+                    });
+                    (Self::uint_etf(ms), None)
+                }
+                EtfTerm::Atom(a) if a.as_str() == "get_almost_full_threshold" => {
+                    let pct = dreamvm_resources::vm_settings::with_current_os_monitor(|s| {
+                        s.disksup_almost_full_percent()
+                    });
+                    (Self::sint_etf(pct), None)
+                }
+                EtfTerm::Tuple(parts)
+                    if parts.len() == 2
+                        && matches!(&parts[0], EtfTerm::Atom(a) if a.as_str() == "get_disk_info") =>
+                {
+                    let Ok(path) = erly_etf::decode_string(&parts[1]) else {
+                        return (Self::atom_etf("ok"), Some(self.atoms.intern("badarg")));
+                    };
+                    (dreamvm_bif_os_mon::disksup_disk_info_path(&path), None)
+                }
+                EtfTerm::Tuple(parts)
+                    if parts.len() == 2
+                        && matches!(&parts[0], EtfTerm::Atom(a) if a.as_str() == "set_check_interval") =>
+                {
+                    let Some(ms) = Self::disk_interval_ms(&parts[1]) else {
+                        return (Self::atom_etf("ok"), Some(self.atoms.intern("badarg")));
+                    };
+                    dreamvm_resources::vm_settings::with_current_os_monitor(|s| {
+                        s.set_disksup_check_interval_ms(ms.into());
+                    });
+                    (Self::atom_etf("ok"), None)
+                }
+                EtfTerm::Tuple(parts)
+                    if parts.len() == 2
+                        && matches!(&parts[0], EtfTerm::Atom(a) if a.as_str() == "set_almost_full_threshold") =>
+                {
+                    let Some(v) = Self::as_f64(&parts[1]).filter(|v| (0.0..=1.0).contains(v))
+                    else {
+                        return (Self::atom_etf("ok"), Some(self.atoms.intern("badarg")));
+                    };
+                    let pct = (v * 100.0).round() as i64;
+                    dreamvm_resources::vm_settings::with_current_os_monitor(|s| {
+                        s.set_disksup_almost_full_percent(pct);
+                    });
+                    (Self::atom_etf("ok"), None)
+                }
+                EtfTerm::Tuple(parts)
+                    if parts.len() == 2
+                        && matches!(&parts[0], EtfTerm::Atom(a) if a.as_str() == "set_threshold") =>
+                {
+                    let Some(pct) =
+                        erly_etf::term_to_u64(&parts[1]).and_then(|v| i64::try_from(v).ok())
+                    else {
+                        return (Self::atom_etf("ok"), Some(self.atoms.intern("badarg")));
+                    };
+                    dreamvm_resources::vm_settings::with_current_os_monitor(|s| {
+                        s.set_disksup_almost_full_percent(pct);
+                    });
+                    (Self::atom_etf("ok"), None)
+                }
+                _ => (Self::atom_etf("ok"), Some(self.atoms.intern("badarg"))),
+            },
+            CoreOsMonKind::Mem => match &request {
+                EtfTerm::Atom(a) if a.as_str() == "get_system_memory_data" => {
+                    (dreamvm_bif_os_mon::memsup_system_memory_data(), None)
+                }
+                EtfTerm::Atom(a) if a.as_str() == "get_memory_data" => {
+                    let sys_only = dreamvm_resources::vm_settings::with_current_os_monitor(|s| {
+                        s.memsup_system_only()
+                    });
+                    let worst = if sys_only {
+                        Self::atom_etf("undefined")
+                    } else {
+                        EtfTerm::Tuple(vec![
+                            EtfTerm::Pid(EtfPid::new(Atom::known("nonode@nohost"), 0, 0, 0)),
+                            Self::uint_etf(Processes::live_bytes() as u64),
+                        ])
+                    };
+                    (dreamvm_bif_os_mon::memsup_memory_data_tuple(worst), None)
+                }
+                EtfTerm::Atom(a) if a.as_str() == "get_os_wordsize" => {
+                    (Self::uint_etf(u64::from(usize::BITS)), None)
+                }
+                EtfTerm::Atom(a) if a.as_str() == "get_check_interval" => {
+                    let ms = dreamvm_resources::vm_settings::with_current_os_monitor(|s| {
+                        u64::try_from(&s.memsup_check_interval_ms()).unwrap_or(60_000)
+                    });
+                    (Self::uint_etf(ms), None)
+                }
+                EtfTerm::Atom(a) if a.as_str() == "get_helper_timeout" => {
+                    let sec = dreamvm_resources::vm_settings::with_current_os_monitor(|s| {
+                        u64::try_from(&s.memsup_helper_timeout_seconds()).unwrap_or(30)
+                    });
+                    (Self::uint_etf(sec), None)
+                }
+                EtfTerm::Atom(a) if a.as_str() == "get_sysmem_high_watermark" => {
+                    let pct = dreamvm_resources::vm_settings::with_current_os_monitor(|s| {
+                        s.sysmem_high_watermark_percent()
+                    });
+                    (Self::sint_etf(pct), None)
+                }
+                EtfTerm::Atom(a) if a.as_str() == "get_procmem_high_watermark" => {
+                    let pct = dreamvm_resources::vm_settings::with_current_os_monitor(|s| {
+                        s.procmem_high_watermark_percent()
+                    });
+                    (Self::sint_etf(pct), None)
+                }
+                EtfTerm::Tuple(parts)
+                    if parts.len() == 2
+                        && matches!(&parts[0], EtfTerm::Atom(a) if a.as_str() == "set_check_interval") =>
+                {
+                    let Some(ms) = erly_etf::term_to_u64(&parts[1]).filter(|&v| v > 0) else {
+                        return (Self::atom_etf("ok"), Some(self.atoms.intern("badarg")));
+                    };
+                    dreamvm_resources::vm_settings::with_current_os_monitor(|s| {
+                        s.set_memsup_check_interval_ms(ms.into());
+                    });
+                    (Self::atom_etf("ok"), None)
+                }
+                EtfTerm::Tuple(parts)
+                    if parts.len() == 2
+                        && matches!(&parts[0], EtfTerm::Atom(a) if a.as_str() == "set_helper_timeout") =>
+                {
+                    let Some(sec) = erly_etf::term_to_u64(&parts[1]).filter(|&v| v > 0) else {
+                        return (Self::atom_etf("ok"), Some(self.atoms.intern("badarg")));
+                    };
+                    dreamvm_resources::vm_settings::with_current_os_monitor(|s| {
+                        s.set_memsup_helper_timeout_seconds(sec.into());
+                    });
+                    (Self::atom_etf("ok"), None)
+                }
+                EtfTerm::Tuple(parts)
+                    if parts.len() == 2
+                        && matches!(&parts[0], EtfTerm::Atom(a) if a.as_str() == "set_sysmem_high_watermark" || a.as_str() == "set_sys_hw") =>
+                {
+                    let Some(v) = Self::as_f64(&parts[1]).filter(|v| (0.0..=1.0).contains(v))
+                    else {
+                        return (Self::atom_etf("ok"), Some(self.atoms.intern("badarg")));
+                    };
+                    dreamvm_resources::vm_settings::with_current_os_monitor(|s| {
+                        s.set_sysmem_high_watermark(v);
+                    });
+                    (Self::atom_etf("ok"), None)
+                }
+                EtfTerm::Tuple(parts)
+                    if parts.len() == 2
+                        && matches!(&parts[0], EtfTerm::Atom(a) if a.as_str() == "set_procmem_high_watermark" || a.as_str() == "set_pid_hw") =>
+                {
+                    let Some(v) = Self::as_f64(&parts[1]).filter(|v| (0.0..=1.0).contains(v))
+                    else {
+                        return (Self::atom_etf("ok"), Some(self.atoms.intern("badarg")));
+                    };
+                    dreamvm_resources::vm_settings::with_current_os_monitor(|s| {
+                        s.set_procmem_high_watermark(v);
+                    });
+                    (Self::atom_etf("ok"), None)
+                }
+                _ => (Self::atom_etf("ok"), Some(self.atoms.intern("badarg"))),
+            },
+        }
+    }
+}
+
+fn extract_gen_reply_alias_ref(read: &TurnRead<'_, '_>, raw_tag: RawWord) -> Option<u64> {
+    let read_ref = |w: RawWord| -> Option<u64> {
+        if w.tag() != TAG_BOXED {
+            return None;
+        }
+        let s = read.space_slice(w.0);
+        let i = w.ptr_index();
+        if (s.get(i)?.0 & dreamvm_core_word::HDR_SUBTAG_MASK) == HDR_LOCAL_REF {
+            s.get(i + 1).map(|v| v.0)
+        } else {
+            None
+        }
+    };
+    if let Some(id) = read_ref(raw_tag) {
+        return Some(id);
+    }
+    if raw_tag.tag() == TAG_CONS {
+        let s = read.space_slice(raw_tag.0);
+        let i = raw_tag.ptr_index();
+        let head = *s.get(i)?;
+        let tail = *s.get(i + 1)?;
+        if let Some(id) = read_ref(tail) {
+            return Some(id);
+        }
+        if head.tag() == TAG_CONS {
+            let hs = read.space_slice(head.0);
+            let hi = head.ptr_index();
+            let inner_tail = *hs.get(hi + 1)?;
+            if let Some(id) = read_ref(inner_tail) {
+                return Some(id);
+            }
+        }
+    }
+    None
+}
+
+impl dreamvm_core_actor::homes::ServiceHomeObj for CoreOsMonService {
+    fn step_message(
+        &mut self,
+        _self_pid: RawWord,
+        msg: RawWord,
+        atom_gen_call: u32,
+        _atom_gen_cast: u32,
+        heap: &mut RegionOwner,
+        outbound: &mut Vec<(RawWord, DetachedTerm)>,
+        alias_outbound: &mut Vec<(u64, DetachedTerm)>,
+    ) -> dreamvm_core_actor::homes::ServiceTurnStep {
+        use dreamvm_core_actor::homes::ServiceTurnStep;
+
+        let atom_system = self.atoms.intern("system");
+        let parsed = heap.with_turn_read(msg, |read, bw| {
+            if msg.tag() != TAG_TUPLE {
+                return None;
+            }
+            let s = read.space_slice(msg.0);
+            let idx = msg.ptr_index();
+            let hdr = s.get(idx)?.0;
+            if RawWord::header_payload(hdr) != 3 {
+                return None;
+            }
+            let tag_atom = s.get(idx + 1)?.as_atom()?;
+            if tag_atom != atom_gen_call && tag_atom != atom_system {
+                return None;
+            }
+            let from_bw = read.tuple_element_1based(bw, 2)?;
+            let client_bw = read.tuple_element_1based(from_bw, 1)?;
+            let tag_bw = read.tuple_element_1based(from_bw, 2)?;
+            let req_bw = read.tuple_element_1based(bw, 3)?;
+            let alias_ref = extract_gen_reply_alias_ref(read, tag_bw.raw());
+            let req_etf = raw_word_to_etf_with_code(read, &self.atoms, None, req_bw.raw());
+            Some((
+                tag_atom == atom_system,
+                client_bw.raw(),
+                tag_bw.raw(),
+                alias_ref,
+                req_etf,
+            ))
+        });
+
+        let Some(Some((is_system, client_pid, raw_tag_w, alias_ref, req_etf))) = parsed else {
+            heap.young_top = 0;
+            return ServiceTurnStep::YieldMore;
+        };
+
+        let raw_tag_det = DetachedTerm::from_owner(heap, raw_tag_w);
+        let (reply_etf, stop_reason) = if is_system {
+            (EtfTerm::Nil, None)
+        } else {
+            self.handle_call(client_pid, req_etf)
+        };
+
+        let mut reply_w = etf_to_raw_word_on_owner(heap, &self.atoms, &reply_etf);
+        let tag_w = raw_tag_det.materialize_into(heap);
+        let (mut tup, ov) = heap
+            .with_heap_mut(|h| h.overflow_mut().alloc_tuple(&[tag_w, reply_w]))
+            .expect("valid RegionOwner");
+        if ov.is_some() {
+            let mut roots = [tup, reply_w];
+            heap.collect_minor(&mut roots, ov.as_ref());
+            tup = roots[0];
+            let _ = &mut reply_w;
+        }
+        let det = DetachedTerm::from_owner(heap, tup);
+        heap.young_top = 0;
+
+        if let Some(ref_id) = alias_ref
+            && (ref_id & dreamvm_core_actor::ALIAS_REF_FLAG) != 0
+        {
+            alias_outbound.push((ref_id, det));
+        } else {
+            outbound.push((client_pid, det));
+        }
+
+        if let Some(reason_atom) = stop_reason {
+            ServiceTurnStep::Stop { reason_atom }
+        } else {
+            ServiceTurnStep::YieldMore
+        }
+    }
+
+    fn resume_after_apply(
+        &mut self,
+        _self_pid: RawWord,
+        _outcome: dreamvm_core_actor::BoundaryOutcome,
+        _heap: &mut RegionOwner,
+        _outbound: &mut Vec<(RawWord, DetachedTerm)>,
+        _alias_outbound: &mut Vec<(u64, DetachedTerm)>,
+    ) -> Option<(String, String, Vec<RawWord>, bool)> {
+        None
+    }
+}
+
+fn spawn_core_native_child<'call>(
+    env: &mut dreamvm_core_bif::registry::CoreBifEnv<'_, 'call, '_>,
+    type_raw: RawWord,
+    _args_raw: RawWord,
+    name_raw: RawWord,
+) -> dreamvm_core_bif::BifRet<'call> {
+    use dreamvm_core_bif::{BifErr, BifRet};
+    let (Some(type_atom), Some(name_atom)) = (type_raw.as_atom(), name_raw.as_atom()) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    let Some(type_name) = env.atoms.resolve(type_atom) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    let kind = match type_name.as_str() {
+        "dreamvm_os_mon_cpu_sup" => CoreOsMonKind::Cpu,
+        "dreamvm_os_mon_memsup" => CoreOsMonKind::Mem,
+        "dreamvm_os_mon_disksup" => CoreOsMonKind::Disk,
+        _ => {
+            let unk = env
+                .ctx
+                .brand_raw(RawWord::atom(env.atoms.intern("unknown_native_child")));
+            let inner = env.ctx.tuple2(unk, env.ctx.brand_raw(type_raw));
+            let err_a = env.ctx.brand_raw(RawWord::atom(ATOM_ERROR));
+            return BifRet::ok(env.ctx.tuple2(err_a, inner));
+        }
+    };
+    let Some((dir, atoms)) = current_core_spawn_host() else {
+        return BifRet::err(BifErr::SystemLimit);
+    };
+    if let Some(existing_pid) = dir.whereis_name(name_atom) {
+        let alr = env
+            .ctx
+            .brand_raw(RawWord::atom(env.atoms.intern("already_started")));
+        let inner = env.ctx.tuple2(alr, env.ctx.brand_raw(existing_pid));
+        let err_a = env.ctx.brand_raw(RawWord::atom(ATOM_ERROR));
+        return BifRet::ok(env.ctx.tuple2(err_a, inner));
+    }
+    let (sched_id, child_pid, slot_idx) = dir.reserve_pid_round_robin();
+    if !dir.register_name(name_atom, child_pid) {
+        dir.release_pid(child_pid);
+        if let Some(existing_pid) = dir.whereis_name(name_atom) {
+            let alr = env
+                .ctx
+                .brand_raw(RawWord::atom(env.atoms.intern("already_started")));
+            let inner = env.ctx.tuple2(alr, env.ctx.brand_raw(existing_pid));
+            let err_a = env.ctx.brand_raw(RawWord::atom(ATOM_ERROR));
+            return BifRet::ok(env.ctx.tuple2(err_a, inner));
+        }
+        return BifRet::err(BifErr::BadArg);
+    }
+    let initial_link = if env.self_pid.as_pid().is_some() {
+        let _ = dir.send_signal(
+            env.self_pid,
+            dreamvm_core_actor::SignalEnvelope::Link { from: child_pid },
+        );
+        Some(env.self_pid)
+    } else {
+        None
+    };
+    dir.shards[sched_id as usize].enqueue_spawn(dreamvm_core_actor::PendingSpawn {
+        pid: child_pid,
+        slot_idx,
+        target: dreamvm_core_actor::SpawnTarget::RustService(Box::new(CoreOsMonService::new(
+            kind, atoms,
+        ))),
+        initial_link,
+        initial_monitor: None,
+        young_cap: 256,
+        old_cap: 256,
+        mem_opts: dreamvm_core_actor::SpawnMemOpts::default(),
+    });
+    let ok_a = env.ctx.brand_raw(RawWord::atom(dreamvm_core_word::ATOM_OK));
+    BifRet::ok(env.ctx.tuple2(ok_a, env.ctx.brand_raw(child_pid)))
+}
+
+fn cbif_dreamvm_spawn_native_2<'call>(
+    env: &mut dreamvm_core_bif::registry::CoreBifEnv<'_, 'call, '_>,
+    args: &[dreamvm_core_bif::BifVal<'call>],
+) -> dreamvm_core_bif::BifRet<'call> {
+    let [type_v, args_v] = args else {
+        return dreamvm_core_bif::BifRet::err(dreamvm_core_bif::BifErr::BadArity);
+    };
+    spawn_core_native_child(env, type_v.raw(), args_v.raw(), type_v.raw())
+}
+
+fn cbif_dreamvm_spawn_native_3<'call>(
+    env: &mut dreamvm_core_bif::registry::CoreBifEnv<'_, 'call, '_>,
+    args: &[dreamvm_core_bif::BifVal<'call>],
+) -> dreamvm_core_bif::BifRet<'call> {
+    let [type_v, args_v, name_v] = args else {
+        return dreamvm_core_bif::BifRet::err(dreamvm_core_bif::BifErr::BadArity);
+    };
+    spawn_core_native_child(env, type_v.raw(), args_v.raw(), name_v.raw())
+}
+
+inventory::submit! {
+    dreamvm_core_bif::registry::CoreBifRegistration {
+        module: "dreamvm",
+        function: "spawn_native",
+        arity: 2,
+        base_cost: 5,
+        capability: None,
+        is_public: true,
+        wants_process: true,
+        func: cbif_dreamvm_spawn_native_2,
+        native_impl: env!("CARGO_PKG_NAME"),
+        origin: concat!(module_path!(), "::cbif_dreamvm_spawn_native_2"),
+    }
+}
+
+inventory::submit! {
+    dreamvm_core_bif::registry::CoreBifRegistration {
+        module: "dreamvm",
+        function: "spawn_native",
+        arity: 3,
+        base_cost: 5,
+        capability: None,
+        is_public: true,
+        wants_process: true,
+        func: cbif_dreamvm_spawn_native_3,
+        native_impl: env!("CARGO_PKG_NAME"),
+        origin: concat!(module_path!(), "::cbif_dreamvm_spawn_native_3"),
+    }
+}
+
+fn core_spawn_native_bif_link_anchor() -> usize {
+    let fns = [
+        cbif_dreamvm_spawn_native_2 as *const (),
+        cbif_dreamvm_spawn_native_3 as *const (),
+    ];
+    core::hint::black_box(fns).len()
 }
 
 fn build_core_boot_script_etf(
