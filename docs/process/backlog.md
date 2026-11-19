@@ -1,129 +1,55 @@
 # DREAM backlog
 
-This is the durable queue for unfinished DREAM work. [plan.md](plan.md) names
-the current direction, and the [roadmap](../design/roadmap.md) describes the
-milestone outcomes. Remove an entry when it is complete; Git history and the
-owning design or scope document preserve the result.
+This is the durable queue for unfinished DREAM engineering work.
+[plan.md](plan.md) names the current direction, and the
+[roadmap](../design/roadmap.md) describes milestone outcomes. Remove an entry
+when it is complete; Git history and the owning design or scope document
+preserve the result.
 
-The current focused programs have bounded sequencing and completion gates
-under [`docs/plans/`](../plans/). Keep this backlog for work outside those
-plans, and link rather than copy a focused plan when the same item appears in a
-milestone queue.
+Focused programs with bounded sequencing and completion gates live under
+[`docs/plans/`](../plans/). Keep this backlog for concrete cross-cutting work
+outside those plans, and link rather than copy a focused plan when the same
+item appears in a milestone queue.
 
 Use the narrowest owner for new work:
 
 - Put crate-local work in the crate's `docs/crates/<name>.md` deferred section.
 - Put cross-cutting bugs and decided features here.
-- Put unresolved design questions in `plan.md` until they are decided.
+- Put unresolved current-milestone design questions in `plan.md` until decided.
 - Put durable architecture decisions in an ADR.
 
 A new difference from the pinned OTP behavior is a bug to fix immediately, not
 ordinary backlog work. Run `cargo xtask bif-gap-sweep` after an OTP bump and
-keep the standard-OTP-success/DREAM-failure count at zero. Coverage includes
-runtime behavior and the per-surface keys listed in
+keep the standard-OTP-success versus DREAM-failure count at zero. Coverage
+includes runtime behavior and the per-surface keys listed in
 [the OTP bump procedure](otp-bump-procedure.md), not only exported BIF names.
 
 ## Current v0.8 priorities
 
 v0.8 finishes Rust and BEAM interoperability, correctness at runtime
-boundaries, the performance-parity program, and the test infrastructure needed
-to maintain both. Public API contracts, correctness, and performance take
-priority over broad packaging matrices. The release bar is the
+boundaries, performance parity on the Next-Gen Micro-Core (`dreamvm-core-*`),
+and the test infrastructure needed to maintain them. Public API contracts,
+correctness, and performance take priority over broad packaging matrices. The
+release bar is the
 [Rust interop release scenario](../reference/rust-sdk/acceptance.md#rust-boundary-evidence).
 
-### Term preparation scaling and ownership cleanup
-
-The [term preparation and ownership follow-ups](../plans/term-preparation-and-ownership.md)
-own the verified per-message, instruction and BIF preparation costs and unused
-ownership protocols. They name concrete source mechanisms, implementation
-seams, workload controls and acceptance gates. Prioritize multiplicative
-graph work through the existing
-[OTP performance gap plan](../plans/otp-performance-gap-closure.md). No timing gain is claimed before a matched measurement.
-
 Current-runtime corpus qualification and remaining coverage are owned by the
-[conformance plan](../plans/conformance-corpus-breadth.md). The earlier
-Elixir external-fun/autoload repair is complete, and its named suites have
-completed, classified records. The outstanding recording details below remain
-inputs to that plan.
-
-### `dreamvm-term` dead evidence and twin algorithms
-
-Remaining structure work in `dreamvm-term` after the dead-code and
-duplicate-helper cleanup:
-
-- **Unread evidence fields.** The resumable progress enums and snapshot
-  selections in `persistent_map_store.rs` (`OwnedSemantic*Progress`
-  `work_charged`, the map-sort and nested-store-sort `request`,
-  `PersistentMapSnapshotSelection` `end`/`has_more`, and the persistent
-  mutation, discovery, and projection-rejection payloads) are produced on
-  every yield but read by no production caller. Each carries a scoped
-  `allow(dead_code)` naming this entry. Delete the fields with their
-  constructors, or wire a real consumer.
-- **Eager and resumable twins.** `TermBuilder::canonical_map` and
-  `SelectedTermBuildMapSort`, and the matching census pair, implement one
-  merge-sort-and-dedup and one reachability walk twice (an inline loop over
-  `PreparedSemanticOperation`, and an explicit phase machine over
-  `OwnedSemanticPairCursor`). Driving the machine to completion inside the
-  eager path changes the comparison engine and its work accounting, so
-  measure canonical-map term builds (`maps:from_list`-shaped encodes) before
-  and after. `run_prepared_hash`/`run_prepared_compare` in the persistent map
-  store re-walk the borrowed hash/compare engines the same way and can be
-  parameterized over scratch buffers.
-- **Equality and ordering header walks.** `resume_exact_header_pair` and
-  `resume_ordered_header_pair` share a field schedule but differ in early-out
-  and metadata rules; merge only with a differential test over every header
-  shape.
-- **Persistent-map decomposition.** The production monolith still combines
-  semantic hash/equality, schedules and literal lineage, resumable forest and
-  owned-map machines, Store mutation, and snapshot/cursor observation. Existing
-  `semantic_kernel`, `lexical`, `owned_comparison` and `shared_copy_size` child
-  modules do not finish that separation. Extract coherent ownership seams under
-  `execution_word/persistent_map_store/` while coordinating with the dead-field
-  and twin-algorithm cleanup. Avoid stale line-range extraction schedules.
-- **Build/projection layout twins.** `array_layout`, `extend`, and
-  `packed_start_bytes` each have a projection edition that differs only in the
-  error constructor; a small `LayoutRejection` trait would remove them but
-  touches every call site.
-- **Smaller `storage.rs` and fragment-lifecycle twins.** Left after the
-  helper extractions: the detached-term and prepared-owned-term install
-  arms share an inline commit assembly; the two nested `fail` plus
-  `map_fragment_rejection` pairs in the map snapshot and `get_map_elements`
-  installs; the non-moving map-update point prologue that repeats its
-  `_with_faults` sibling; the flat and HAMT `map_update_*_descriptor_with_open_source`
-  pair; the word-validation closure written three times in the map-update
-  workspace; the scheduler/lexical refresh and fulfillment twins; the
-  `LiveB5Source::open` and `open_region_set_detach` constructors with the
-  lazy-open block hand-rolled in three wrappers; the four
-  `exact_equal`/`equivalent_equal` forwarders over one flag; the
-  `catch_unwind` retirement wrappers in `fragment_lifecycle.rs`; the
-  `FragmentGenerationCursor` and manifest `GenerationCursor` mint counters;
-  the `refc_info` triple in `binary_storage.rs`; the
-  `prepare_point_remove_probe` and `prepare_selected_point_remove` plan maps in
-  `otp_hamt.rs`; and the `TrapTuple2Build*`/`RustPanicReasonBuild*` builder
-  pair. `ResidentEtsSetStoreVersion` is a forwarding wrapper over
-  `ResidentPersistentTermStoreVersion` with one consumer
-  (`dreamvm-ets/src/selected_store.rs`); keep only the ETS error mapping.
-- **Fault seams on production signatures.** `FragmentHeapCopyFaultPoint`
-  arguments, `otp_hamt` `fail_reserve` controls, and the `drop_probe` fields
-  are threaded through production types. Move them behind test-only types,
-  keeping the twelve `#[cfg(test)]` `_with_fault` wrappers in `storage.rs` as
-  the model.
+[conformance plan](../plans/conformance-corpus-breadth.md).
 
 ### Re-record the two corpus throughput benchmarks on an idle host
 
-socket_ttest_SUITE and socket_traffic_SUITE still lack recorded DREAM failure
-reasons. Re-record them on an idle host and confirm stable reference verdicts
-before interpreting timetrap-dependent failures. Existing case verdicts alone
-cannot detect a changed failure reason.
+`socket_ttest_SUITE` and `socket_traffic_SUITE` still lack recorded DREAM
+failure reasons. Re-record them on an idle host and confirm stable reference
+verdicts before interpreting timetrap-dependent failures. Existing case
+verdicts alone cannot detect a changed failure reason.
 
 ### Three corpus suites stopped finishing
 
-efile_SUITE, socket_SUITE, and shell_SUITE retain incomplete records classified
-ADDRESS. Their notes identify the recorded aborts and investigation steps; the
-classification is not a fix. Re-record on the current runtime, preserve the
-actual waiter or timeout reason, and resolve the reproduced cause. Historical
-retired-collector observations do not identify the current mechanism. A partial
-record must not contribute agreement claims.
+`efile_SUITE`, `socket_SUITE`, and `shell_SUITE` retain incomplete records
+classified `ADDRESS`. Their notes identify the recorded aborts and
+investigation steps; the classification is not a fix. Re-record on the current
+runtime, preserve the actual waiter or timeout reason, and resolve any
+reproduced cause. A partial record must not contribute agreement claims.
 
 <a id="1-the-interop-buildout"></a>
 
@@ -131,893 +57,233 @@ record must not contribute agreement claims.
 
 `crates/dreamvm-cli/tests/dream_effect_script_diff.rs` settles every step, so
 it compares delivered effects. Its historical unsettled self-alias divergence
-needs a current reproduction: an alias send followed by `unalias/1` without a
-receive between let DREAM deliver a message that OTP discarded. The current
-receiver checks alias lifetime at fold time, so the historical failure alone
-does not establish a remaining defect. Compare that unsettled shape against
-the pinned OTP before changing its owner or lifting the generator's pause.
+needs a current reproduction on `dreamvm-core-actor`: an alias send followed by
+`unalias/1` without an intervening receive previously delivered a message that
+OTP discarded. Compare that unsettled shape directly against pinned OTP before
+lifting the generator's pause.
 
 ### The interop buildout
 
 ADR 0029 owns the architecture. Task guides live in
-[`docs/reference/rust-sdk/`](../reference/rust-sdk/README.md), and detailed known limitations live in
-[`known-issues.md`](../process/rust-interop-known-issues.md).
+[`docs/reference/rust-sdk/`](../reference/rust-sdk/README.md), and detailed
+known limitations live in
+[`rust-interop-known-issues.md`](rust-interop-known-issues.md).
 
-- **Joint runtime delivery.** Same-pid calls, one mailbox, application Rust and
-  the intended Rustler profile, and performance recovery are covered
-  in the [runtime delivery plan](../plans/runtime-architecture-ceiling-removal.md)
-  and [process contract](../design/process/rust-beam-process-convergence.md). Keep their
-  current contracts and completion criteria there rather than duplicating
-  the implementation queue here.
-
-- **Network compatibility.** Close the standard-OTP successes recorded in the
+- **Joint runtime delivery.** Same-pid calls, unified actor mailboxes, linked
+  application Rust, Rustler 0.37.4 compatibility, and performance qualification
+  are tracked in the
+  [runtime delivery plan](../plans/runtime-architecture-ceiling-removal.md) and
+  [process contract](../design/process/rust-beam-process-convergence.md).
+- **Pre-1.0 public SDK hygiene.** Keep `dreamvm-native` free of leaked internal
+  heap or shim plumbing types, with zero legacy compatibility aliases.
+- **Network compatibility.** Close the standard-OTP gaps recorded in the
   `dreamvm-bif-inet` scope: classic socket metadata, `prim_inet:open`, modern
   `socket` registry and global-control behavior, open options, and options that
-  currently report success without taking effect. Keep the differential gap
-  list current.
-- **Bulk-BIF continuations.** Audit operations whose pinned OTP implementation
-  traps and move those with an unacceptably large single-turn bound onto the
-  process-owned CPU continuation seam. Jiffy encode/decode already use that
-  seam; their remaining indivisible operations and bounds are documented in
-  the jiffy crate scope.
+  currently report success without taking effect.
+- **Bulk-BIF continuations and direct `BifCtx` migration.** Migrate remaining
+  peripheral BIFs (`crypto`, `zstd`, `jiffy`, `asn1`, `zlib`, `re`) from the
+  transitional `CompatCallFrame` adapter to direct `BifCtx` kernels, and ensure
+  long single-turn operations trap cooperatively with bounded per-turn budgets.
 - **Runtime-boundary audit.** Keep process-home lifecycle, node monitoring,
-  timers, calls, replies, and eval behind scheduler-owned effects. Audit new
-  native APIs for scheduler state leaking into host tasks. In-process shutdown
-  deadlines remain cooperative; hard preemption requires a process boundary.
-
-- **Resource budgets.** Design Rust-owned memory and scheduling limits only
-  after process homes have real attribution and preemption semantics. BEAM heap
-  size and reductions do not account for Tokio tasks or OS threads, and an
-  in-process VM is not a hostile-tenant sandbox. Additive limits belong at the
-  Rust spawn boundary, not under invented OTP `process_flag` names.
-- **Distribution policy.** Multi-worker named distribution is migration-stable
-  and covered by real two-worker connection, relationship, lifecycle,
-  migration, and shutdown tests. The policy layer should own seeds, reconnect
-  backoff, membership
-  changes, rolling replacement, and application-aware migration; do not bake
-  one deployment topology into the VM-local runtime. Fixed local clusters
-  remain the narrow in-process composition.
-- **Mixed-language assembly blockers.** Keep the checked Rust, Mix, rebar3,
-  and Gleam development and embedding paths working. Defer broad production
-  packaging until the VM, SDK, and performance work is settled. Later work
-  includes Rust toolchain acquisition, offline Hex/package-cache policy,
-  producer overrides, pinned OTP/Elixir source acquisition, and a deliberate
-  runtime-content manifest. Drive virtual-resource additions from real
-  application behavior.
-- **Self-hosted parallel Elixir compilation.** The retained ported-NIF
-  application's ordinary default Mix producer can terminate with the boot
-  driver's drained-queue sibling-wait diagnostic. Pinned OTP completes
-  `Kernel.ParallelCompiler.compile(["lib/ported_nif/native.ex",
-  "lib/ported_nif.ex"], return_diagnostics: true)` from
-  `examples/ported-nif`; the current DREAM control produces no result within
-  its bounded diagnostic run. Compiling `native.ex` alone completes on both,
-  and a small failed-on-load module with a consumer also completes on both.
-  Finite all-home queue and original-worker reduction snapshots show active
-  compilation during the diagnostic window. They do not establish the cause
-  of the later producer failure or prove deadlock. Resolve the original
-  compiler completion and boot-driver liveness boundary without raising its
-  budget or treating static sibling capability as progress. The Rustler
-  assembly uses the existing explicit host compiler tool while its executable
-  and complete profile probes run on current DREAM.
-- **Embedded SDK compiler deadline failure.** The external
-  `embedded-child-tools` consumer's
-  `mix_can_reenter_the_embedding_binary_without_host_tools` control fails at
-  the first VM's `compile:forms/2` stage under the original shared ten-second
-  `compile_and_load_blocking` deadline. The integrated gate and two unchanged
-  prebuilt-test retries reproduce it. A prior integrated run passes the same
-  control, so the failure remains unresolved rather than diagnosed as runtime
-  liveness, compiler cost, or host contention. Attribute the original compiler
-  completion and cancellation boundary without widening the deadline; preserve
-  the empty host PATH, two independent VMs, and child-command assertions.
-- **Application-scale compilation.** Keep `Node::compile_and_load` small and
-  ergonomic for generated Erlang modules. A real application compiler should
-  consume bundle or development-overlay files, preserve source identity,
-  resolve includes through the VM resource view, and load a coherent module
-  set. Elixir and Gleam front ends should meet the same abstraction; do not
-  grow epp, include, and dependency-graph concerns one option at a time on the
-  helper.
-- **Child-command policy.** Replace temporary PATH links with a per-VM resolver
-  at the port-spawn boundary. Preserve ordinary OS child behavior by default;
-  let embedders allow, deny, redirect, package, delegate, or clearly reject
-  named commands. DREAM language entry points should resolve to the supplied
-  runtime. Platforms without processes need explicit in-process providers.
-- **Remaining testing capabilities.** Cluster wrappers, connection fault
-  injection, and virtual time have landed their foundations. The
-  [testing design](../design/testing/testing-experience.md) owns the remaining
-  determinism/replay, failure forensics, invariant monitors, per-VM overlays,
-  snapshot-fixture research, cross-boundary hooks, property/differential tools,
-  and performance assertions. Build the next capability for a real testing
-  consumer, reuse current TestCluster and clock seams, and add the BEAM veneer
-  with that capability. Do not restart the completed first increments.
-
-- **Test-helper ergonomics.** Add helpers only when an external checked
-  workflow demonstrates the need; these candidates fold into the testing
-  experience program's forensics pillar when it starts. Candidates are:
-
-  - a `#[dreamvm_test::differential]` attribute;
-  - codec property strategies;
-  - readable state snapshots and delivery assertions;
-  - trace-sequence assertions after native-pid tracing stabilizes;
-  - truncation-aware differential errors that retain stderr and bounded
-    wait-until-dead sampling;
-  - incident bundles after stitched trace enrichment is available.
-
-  Consider a file fixture helper only if real large fixtures make `Vm::load_erl`
-  and `load_ex` awkward. Prefer committed fixtures or in-VM compilation when
-  exact `erlc` output is not under test.
+  timers, calls, replies, and eval behind scheduler-owned effects. In-process
+  shutdown deadlines remain cooperative; hard preemption requires an OS process
+  boundary.
+- **Distribution policy.** Keep seed discovery, reconnect backoff, membership
+  changes, rolling replacement, and application-aware migration in the policy
+  layer rather than baking one deployment topology into the VM-local runtime.
+- **Application-scale compilation and mixed-language assembly.** Keep
+  `Node::compile_and_load` small and ergonomic for generated Erlang modules,
+  while verifying self-hosted `Kernel.ParallelCompiler` and embedded
+  `compile:forms/2` deadlines on the `dreamvm-core-*` runtime without widening
+  test timeouts. Later packaging polish covers offline Hex/package-cache policy
+  and explicit runtime-content manifests.
+- **Child-command policy.** Replace temporary `PATH` links with a per-VM
+  resolver at the port-spawn boundary so embedders can allow, deny, redirect,
+  or delegate named commands while preserving ordinary OS child behavior by
+  default.
+- **Testing capabilities.** Cluster wrappers, connection fault injection, and
+  virtual time (`SimDriver`) have landed their foundations; the
+  [testing design](../design/testing/testing-experience.md) owns remaining
+  replay forensics, invariant monitors, cross-boundary hooks, and property or
+  differential assertions as real consumers need them.
 
 ### Performance parity
 
-ADR 0023 keeps the ring, gen_server, sieve, Mix compile, binary parsing,
-counters, ETF, socket-list, and timer residual rows active through v0.8. The
-measured state of record is [`docs/perf/status.md`](../perf/status.md).
-Re-measure and profile before selecting an optimization; old ratios and
-proposed levers are not a current verdict. Use compiled fixtures for
-micro-probes; raw `-eval` expressions mostly measure `erl_eval` overhead. Use
-instructions, CPU, elapsed time, contention, and memory according to the
-question. Flat instructions do not exclude a cache-coherence or synchronization
-win. The [performance plan](../plans/otp-performance-gap-closure.md) governs
-current retention and checks. The historical observations below identify
-questions to remeasure, not current-tip shares or fixed gain thresholds.
-
-- **Generation-scoped native invalidation.** The old VM-global sync_epoch
-  clearing implementation has been removed. Retain its
-  [measured lesson](../perf/runs/jit-admission-and-invalidation-2026-08-19.md)
-  when extending the current native binding service: unrelated module loads
-  must not discard reusable text or admission history unnecessarily, while
-  exact generation, dependency, purge, and continuation leases remain valid.
-  Measure the current product; rebuilding the removed cache is not a task.
-
-- **Compiler-proven bit-syntax resume.** Compare current non-Resume match-context
-  construction with a compiler-proven Resume path on the real parser workload.
-  Preserve BsStartMode and cursor/GC semantics instead of guessing the mode
-  from a runtime register. The
-  [historical bisect](../perf/runs/binparse-regression-bisect-2026-08-19.md)
-  supplies a hypothesis, not current instruction counts or a promised gain.
-
-- **Real dependency-tree compiler throughput.** Measure current independent
-  Mix build roots with Phoenix and its Erlang dependencies. Attribute cowlib,
-  ranch, rebar3, and compiler execution separately. The earlier 53x observation
-  predates C1/C3 and is not current standing. The
-  [performance plan](../plans/otp-performance-gap-closure.md) owns recovery;
-  the [conformance plan](../plans/conformance-corpus-breadth.md) owns the
-  compile/run identity and crossed artifact checks.
-
-#### Structural programs
-
-- **Native call coverage.** General tail calls, cross-module recursion,
-  non-member call-outs, and deoptimization with preserved inputs remain useful
-  coverage work. Implement them through the current
-  [statepoint contract](../design/native/native-statepoint-kernel.md) and
-  [delivery plan](../plans/runtime-architecture-ceiling-removal.md), ordered by
-  actual native opportunity. The archived
-  [Gate-2 program](../design/archive/gate2-jit-program.md) and
-  [BeamAsm study](../design/jit/beamasm-architecture-study.md) preserve research,
-  not an instruction to restore the removed executor or old dispatch authority.
-- **Full-corpus object-emission fallbacks.** The representative pinned-OTP
-  native-text corpus leaves `beam_ssa_bool`, `cerl`, `dialyzer_utils`,
-  `pubkey_cert`, `ssh_options`, and `erl_lint` at the stable
-  `leaf-y-depth-join` rejection, while `leex` and `snmp_misc` reach a Cranelift
-  verifier rejection. Preserve typed interpreter fallback and the raw-BEAM
-  identities recorded in the
-  [production-envelope evidence](../perf/runs/native-text-production-envelope-2026-08-09.md).
-  Resolve each family through the ordinary compiler admission and verification
-  contract. Do not make the corpus tool reinterpret a missing object as a
-  physical artifact actual or weaken fail-closed object emission.
-- **Message-operation owner cost.** C3's joined boxed resident and RunLease are
-  current; old by-value checkout measurements do not reject that current
-  implementation. Attribute lookup, lease, alias, wake, fold, and snapshot work
-  across a complete message transaction. Prefer scope reuse and fewer wrappers
-  under the [operation-cost design](../design/runtime-operation-costs.md),
-  preserving mailbox order and exact monitor identity. Same-pid apply and
-  external-home receive share the [process contract](../design/process/rust-beam-process-convergence.md).
-- **Construction and native-boundary copying.** Use the current explicit
-  heap and canonical Fragment owners. Attribute direct, cold-slot, record-byte,
-  and shape misses before changing growth or backing. The
-  [operation-cost design](../design/runtime-operation-costs.md) and
-  [delivery plan](../plans/runtime-architecture-ceiling-removal.md) own the work;
-  the former owning-term arena is not the current architecture. Public owned
-  and lexical Rust values retain their existing boundary rules.
-- **Remaining identity terminal evidence.** Qualify connection-scoped retained
-  state, disconnect/restart terminals, and multi-VM behavior through current
-  VM identity domains and canonical Fragment/word owners. Cover identity keys
-  in maps, ETS, registries, and Mnesia before changing collection policy.
-  ADR 0040's wrapper foundation already exists; its removed owning-Term
-  representation is not a second implementation to restore.
+ADR 0023 and [`docs/perf/status.md`](../perf/status.md) track the qualified
+benchmark rows across ring, `gen_server`, sieve, Mix compile, binary parsing,
+counters, ETF, socket-list, NIFs, daemon scaling, distribution, and Phoenix
+LiveView. Re-measure and profile on `dreamvm-core-*` before selecting an
+optimization; post-cutover subsystem passes are tracked in the performance
+map under `docs/perf/`.
 
 #### Measured lanes
 
-- Reopen the bounded CRIU/Firecracker checkpoint experiment only under the
-  [checkpoint and restore research contract](../design/future/checkpoint-restore.md).
-  It requires a checkpoint-aware application, lifecycle-hook ownership, stable
-  artifact provenance, and an agreed host environment. Do not build a
-  test-only or VM-native snapshot mechanism from an OS-image spike.
-- Attribute current reduction-accounting work with matched diagnostic controls.
-  A counting-off experiment cannot qualify scheduler semantics or become a
-  shipped policy merely because it is faster. Widen the per-VM policy API only
-  for a real embedder; preserve default BEAM accounting and preemption.
-
+- Attribute reduction-accounting and wakeup hints with matched diagnostic
+  controls; preserve default BEAM accounting and preemption.
 - Extend [`subsystem-measurements.md`](../perf/subsystem-measurements.md) with
   distribution round trips, process-exit fanout, active tracing, cold
-  file/code paths, and QLC before optimizing those areas. Recheck
-  [`investigate-later.md`](../perf/investigate-later.md) against current code
-  and a measured row.
-- Inline JIT bit-syntax field decoding; add `bs_get_tail` and
-  `bs_get_binary2` admission; cover never-returning call-outs and the remaining
-  `is_tuple`/`test_arity` Y-source cases. Use the current admission design and
-  corpus evidence rather than old task numbers.
-- Re-profile socket-list delivery through current B5 construction, collection,
-  and trap resumption. The
-  [July regression](../perf/runs/subsystem-rebaseline-2026-07-17.md) profiled the
-  retired arena/collector; it supplies a workload to recover, not the current
-  evacuation cause. Remove duplicate charlist construction only with the
-  ownership proof for the actual resumed result.
-
-- Elide the redundant second charlist build when socket-list trap results resume,
-  but only with a proof that the cross-process copy can be skipped safely.
-- Reduce large jiffy-decode term-construction and ownership cost. The ordered
-  EJSON row does not cover final `return_maps` construction; keep tiny-call
-  dispatch overhead separate from parser work. See
-  [`jiffy-split-2026-07-15.md`](../perf/runs/jiffy-split-2026-07-15.md).
-- Reduce native-boundary payload copying: borrow contiguous iodata and adopt
-  owned binary buffers where ownership permits. Sequence this with the term
-  model rather than creating competing representations.
-- Reduce the `$gen_call` monitor/reference lifecycle overhead, using OTP's
-  `gen.erl` path as the reference. The process-row design owns the structural
-  end state.
-- Revisit `pending_wakeups` wake hints only after a fresh profile shows value;
-  classify plain user sends separately from timers, signals, and monitors.
-- Establish report-first throughput and conversion floors for the Rust crypto,
-  jiffy, and zstd NIF replacements. Compare crypto to OTP's C NIFs, jiffy to
-  OTP jiffy, and zstd to its C reference; assert zero allocations for borrowed
-  conversion paths, and retain a boot-scan check. Promote gross regressions to
-  gates.
-- Reopen type-chunk consumers only with fresh evidence. Existing guard-elision
-  work produced identical CLIF because erlc and the lattice already supplied
-  the facts. See the [guard-elision result](../perf/rejected/dreamvm-jit-cranelift.md#broader-compiler-type-fact-guard-elision)
-  and the [IR contract](../crates/dreamvm-ir.md).
-- Move performance attribution sampling into the live node and add an
-  acceptance-tier N>1 WebSocket test that asserts zero errors at `+S32`. See
-  [`meter-fix.md`](../perf/experiments/meter-fix.md).
-- Revisit non-serving-port migration only when a workload triggers it. The
-  serving-socket case is already covered.
-- Attribute current resident-owner synchronization and deep-prefix selective
-  receive with real traffic. Compare cheap short FIFO receives with long scans
-  and message removal. Add a signal index only if current profiling identifies
-  repeated message-dominated scans; preserve shared message/signal fold order.
-
-- Narrow conservative X-register roots only when an exact independent
-  liveness source exists. A prior resume-instruction approximation omitted
-  roots and caused a use-after-free. The contract is in the
-  [`dreamvm-gc` scope](../crates/dreamvm-gc.md).
-- Benchmark `binary:part`, `split_binary`, and repeated parsing over the landed
-  checked shared-window substrate. Measure both avoided copies and the
-  retained-parent memory tradeoff while keeping OTP's through-512-bit copy
-  threshold and `binary:copy/1` escape exact.
-- Qualify the current inbox hot path with real arrival, receive, cancellation,
-  and signal workloads. Reuse the
-  [one-mailbox contract](../design/process/process-home-mailbox.md) and existing
-  ordering fixtures. The removed inbox_recv benchmark is not an entry point.
-
-- Re-measure newly spawned process latency on a quiet host before changing the
-  current fixed-owner bounded park and arrival-notice or owner-local `Action`
-  design. A future consuming owner-granted transfer needs its own handoff
-  measurement.
-- Treat system_information:load_report/0, compat-tool startup, and short-lived
-  Gleam discovery as current compiler/interpreter and cold-start workloads.
-  Attribute scanner/parser work before inventing separate subsystem fixes.
-
-- Move file I/O off scheduler threads if profiling shows scheduler blocking.
-  Long-running host-task I/O already uses the Tokio blocking pool.
-- Replace the dual `file_server_2` path only if a measurement shows a
-  meaningful cost. Retire the OTP boot child and whole-file intercept together;
-  see `ka3-ka4-native-file-front-door.md`.
+  file/code paths, and QLC before optimizing those areas, and recheck
+  [`investigate-later.md`](../perf/investigate-later.md) against current code.
+- Establish report-first throughput and zero-allocation borrowed-conversion
+  floors for the Rust `crypto`, `jiffy`, and `zstd` replacements against their
+  C references.
+- Run `scripts/perf-dist-throughput.sh` against live C BEAM with
+  `PAYLOAD_LARGE >= 65536` to validate large-payload fragmentation, and run the
+  Phoenix ping-pong, fanout, presence, and HAMT rigs described in
+  [`remaining-perf-rigs.md`](../design/testing/remaining-perf-rigs.md) on a
+  quiet, memory-bounded host.
 - Finish trace-tool compatibility:
   - maintain smoke tests for `observer_cli` and `etop`;
   - qualify the optional custom meta callback ABI against pinned OTP before
-    extending the current mandatory `enabled/3` and `trace/5` contract;
-  - implement concrete port trace targets and event behavior for the accepted
+    extending the mandatory `enabled/3` and `trace/5` contract;
+  - implement concrete port trace targets and event behavior for accepted
     `ports`, `running_procs`, `running_ports`, and `scheduler_id` flags;
-  - extend `trace_delivered/1` only when another complete producer and consumer
-    is selected. The current selected barrier covers owner-local process-tracer
-    call and send events across every physical scheduler. Module and IP tracer
-    drains, sequence tracing, profiling, and the default composition remain
-    outside that cutoff and must not inherit its completion claim;
-  - join process trace state under one ordered authority before optimizing
-    trace-session teardown. `SessionMap` contributions, collapsed PCB flags
-    and tracer identity, match-spec `silent` and enable or disable actions,
-    module-tracer removal, inheritance, and cross-scheduler publication must
-    not overwrite one another. Carry stable contribution order through
-    explicit, `new`, spawn, and link inheritance rather than map traversal;
-    publish revisioned effective state without unordered raw PCB writers; and
-    retire only the destroyed contribution. Prove both update and destroy
-    orders, reversed sibling delivery, distinct-tracer fallback, match-spec
-    and module-removal interleavings, exit and respawn, and a pinned OTP
-    lifecycle differential. Keep the remaining non-call per-session fan-out
-    gap explicit. The broader match-spec and multi-session edge semantics are
-    described in
-    [`beam-observability-surface.md`](../design/observability/beam-observability-surface.md).
-  `lcnt` remains out because DREAM has no OTP-shaped locks to count.
-- Measure the implemented `compile_pattern/1` Aho-Corasick path against the
-  current bar.
-- Run `scripts/perf-dist-throughput.sh` against live C BEAM with
-  `PAYLOAD_LARGE >= 65536` to validate the large leg across fragmentation.
-- On a quiet, memory-bounded host, run the Phoenix ping-pong, fanout, presence,
-  HAMT, and X-register-scale measurements described in
-  [`remaining-perf-rigs.md`](../design/testing/remaining-perf-rigs.md). Use
-  `systemd-run MemoryMax` and bounded counts. Add a `--payload-size` option to
-  `ws-load-client` for large-payload fanout; add cross-node and browser-render
-  coverage separately.
-- Re-test the N>1 trailing `io:format` loss under migration. Determine whether
-  directory-authoritative monitor routing fixed it or whether IO replies have a
-  distinct strand bug. See
-  [`serving-multisched-stall.md`](../perf/experiments/serving-multisched-stall.md).
+  - keep process trace-session state ordered across explicit, `new`, spawn, and
+    link inheritance, match-spec `silent` updates, and session destruction per
+    [`beam-observability-surface.md`](../design/observability/beam-observability-surface.md)
+    (`lcnt` remains out because DREAM has no OTP-shaped locks to count).
 
 ### Erly consumption
 
-Fix erly-owned behavior at that owner and validate its affected DREAM consumer.
-Coordinate cross-repository changes without duplicating identity or wire logic.
+Fix `erly`-owned behavior at that owner and validate its affected DREAM
+consumer without duplicating canonical identity types (`ADR 0004`).
 
-- Consume erly crates as their DREAM consumers become real:
+- Consume `erly` crates as their DREAM consumers become active:
   `erly-trace-events`, `erly-tracer-client`, `erly-dist-pool-tokio`,
   `erly-process-info-tokio`, `erly-system-info-tokio`,
-  `erly-persistent-term-tokio`, `erly-global-tokio`, `erly-anchor-tokio`,
-  `erly-net-kernel-tokio`. Crash-dump output and the optional code-host service
-  already consume their erly owners; do not track adding those dependencies as
-  new work. Their current contracts live in the logging and host-runtime scopes.
-- Treat `erly-etf` as the leading 1.0 candidate and clean DREAM's thin
-  wrappers first. Finish the `erly-sys` ADR 0008 oracle. Consume
-  `erly-code-blocking` and `erly-port-info-blocking` codecs when erly ships
-  them rather than duplicating them.
-- Do not use `erly-*-blocking` in DREAM's Tokio runtime. Keep BEAM
-  `gen_server` and supervisor behavior in OTP bytecode; the erly cores are only
-  for native Rust processes on `DreamSubstrateTx`. Static-analysis crates need
-  a JIT consumer. Full `erly-cluster*` control-plane and offline mnesia/DETS/
-  disk-log/ETS readers remain outside DREAM's participant role.
-- Route OTP features to their erly owner: RPC to `erly-rpc-tokio`; distribution
-  RTT to `erly-rpc-tokio`/`erly-erldist-tokio`; profiler formats to their
-  profiler crates; crash dumps to `erly-crashdump`; cluster operations to
-  `erly-cluster*`; cross-node info, `sys`, `net_kernel`, `global`, and
-  `persistent_term` to their matching crates; NodeSubstrate convergence to the
-  substrate/service-host crates; pid atomicity to `erly-symbols`.
-- Route `net_kernel:dflag_unicode_io/1` to `erly-net-kernel-tokio` if a
-  distribution consumer needs it.
-- Keep the small-message distribution throughput investigation in erly's async
-  RTT path. Earlier DREAM-side encoding and copying did not move that row;
-  measure the current transport rather than treating an old experiment branch
-  as queued implementation. See [performance status](../perf/status.md).
+  `erly-persistent-term-tokio`, `erly-global-tokio`, `erly-anchor-tokio`, and
+  `erly-net-kernel-tokio` (including `net_kernel:dflag_unicode_io/1` if needed).
+- Finish the `erly-sys` ADR 0008 oracle, and consume `erly-code-blocking` and
+  `erly-port-info-blocking` codecs when `erly` ships them.
+- Do not call `erly-*-blocking` inside DREAM's async/scheduler paths. Keep BEAM
+  `gen_server` and supervisor execution in OTP bytecode; `erly-*-host-core`
+  crates serve native Rust processes over `DirectNodeSubstrate` and
+  `QueuedNodeSubstrate`.
 
 ### Correctness and parity work
 
-- **Bounded diagnostic rendering.** Large failing ETF values can amplify into
-  enormous stderr and expensive Common Test failure processing. Qualify current
-  diagnostic output separately from decode/collection, and bound rendering
-  without truncating the actual Erlang exception value or changing behavior.
-  The historical dump and retired collector profile do not establish today's
-  owner or cost.
-
-- **Remaining modern SCTP helper boundaries.** Complete modern socket
-  address-list connect behavior against a provider-enabled OTP build and live
-  peers. Classic `gen_sctp:connectx_init/3,4,5` and peeloff already have kernel
-  consumers. The modern list-connect branch still raises `notsup` after valid
-  address decoding. Keep that implementation boundary separate from the
-  validation-host prerequisites below.
-
-- **Distributed application partition heal.** Qualify DREAM's nodeup
-  hand-back against OTP, which deliberately leaves both halves running after
-  a partition heals. First make the harness sever and restore a link without
-  the seed dialer immediately redialing. Cross-node lock serialization already
-  has coverage; it does not decide partition recovery.
-
-- **Launcher flag semantics.** Qualify remaining +B break modes, +K, and +M
-  behavior against the declared launcher contract. Use live PTY controls for
-  SIGINT/break handling. Distinguish documented backend-specific limits from
-  accepted flags whose promised observable effects are absent.
-
-- **Native Windows clock replay.** Run the paired VmClock correction and
-  single-mode finalization laws on native Windows, preserving virtual-clock
-  behavior. The current real-BEAM time-offset monitor differential already
-  covers two tagged monitors on one observer; its existence is not unfinished
-  infrastructure. Requalify affected clock behavior when its contract changes.
-- **Crypto `notsup` audit.** Check every intentional absence against the
-  pinned OTP build. X448 is now in the safe-Rust default build (the `x448`
-  crate). The optional OpenSSL backend covers SRP, RSA X9.31, DSS, Ed448, and
-  brainpool/binary curves. SRP remains out of the default build until a mature
-  runtime-sized constant-time Rust modular-exponentiation backend exists. Ed448
-  stays on the OpenSSL backend until a stable (non-pre-release) safe RFC8032
-  Ed448 signing crate exists (`ed448-goldilocks` 0.14.x is still pre-release).
-  Keep SLH-DSA under its separate dependency trigger and the optional-backend
-  boundary established by ADRs 0026 and 0027.
-- **Argon2 direct-MFA version edge.** The reference C NIF accepts any `u32`
-  version and includes it in the Argon2 initial hash. RustCrypto 0.5 models
-  only versions 16 and 19. DREAM is exact for those versions (the package
-  wrapper normalizes to 19) and temporarily returns `-26` for other version
-  integers. Revisit when the backend can represent a raw reference version;
-  do not fork or locally reimplement Argon2 solely for this uncommon direct
-  NIF-stub call.
-- **Portable spawn options.** Implement non-Unix `arg0`, stdio, and child-handle
-  behavior with target-local differentials. Unix already matches the pinned
-  OTP and Elixir behavior.
+- **Bounded diagnostic rendering.** Bound formatting of huge failing ETF terms
+  in Common Test / CLI stderr without truncating the underlying Erlang
+  exception value.
+- **Remaining modern SCTP helper boundaries.** Complete modern `socket`
+  address-list connect behavior (`notsup` today after address decoding) against
+  a provider-enabled OTP build and live peers.
+- **Distributed application partition heal.** Qualify DREAM's `nodeup`
+  hand-back against OTP (which leaves both halves running after a partition
+  heals) using a harness that severs and restores links without immediate seed
+  redialing.
+- **Launcher flag semantics.** Qualify remaining `+B` break modes, `+K`, and
+  `+M` behavior against the declared launcher contract using live PTY controls.
+- **Native Windows and non-Unix portability.** Run paired `VmClock` laws and
+  implement non-Unix `arg0`, stdio, and child-handle port spawn differentials
+  on native Windows targets.
+- **Crypto `notsup` audit.** Keep intentional absences aligned with pinned OTP
+  under ADRs 0026 and 0027 (SRP and Ed448 remain behind the optional OpenSSL
+  backend until mature constant-time / stable safe-Rust crates ship).
+- **Argon2 direct-MFA version edge.** RustCrypto 0.5 models Argon2 versions 16
+  and 19 (exact in DREAM) and returns `-26` for uncommon raw version integers;
+  revisit when the upstream crate exposes arbitrary version numbers.
+- **Trace-session handle parity.** Validate `trace_session_create/3` name,
+  tracer, and options, use monotonic weak identity and true Erlang reference
+  semantics for strong handles, and scope handles explicitly per VM.
 
 ### Acceptance and test infrastructure
 
-- **Durable worktree build isolation.** The local tracked Cargo-config override
-  can be lost on checkout, rebase, or stash. Existing guard/init scripts detect
-  and repair it; direct Cargo still depends on that repair. Decide whether a
-  stable environment or untracked config can preserve target and scratch paths
-  through Git operations without weakening per-worktree isolation.
-
-- **Measure and simplify the current validation tiers.** Capture stage costs
-  from the current integrated sweep before claiming a speedup; the historical
-  2,153-second run is not today's baseline. Reuse the next required acceptance
-  run rather than adding a full sweep to a local spike. Give feature resolutions
-  separate on-disk targets only if measured locking or rebuild churn pays for
-  the extra cache and orchestration. Consolidate CLI/workspace test support only
-  when a real shared consumer needs it; both already use the toolchain resolver.
-- **Reduce repeated stock-Rustler oracle build cost when it dominates.** Compare
-  a source-backed recorded oracle or reusable artifact with the current
-  differential. Key any reuse to source, dependency, toolchain, target, feature,
-  and fixture identity; changed inputs must invalidate it. A cached result
-  cannot replace qualification of a changed callback boundary.
-- **Many-VM test harness, conditional on measured spawn cost.** Start with the
-  existing TestCluster/LocalCluster boundary. Prove order independence and
-  cleanup despite process-global canonical packed atom indices and VM-local
-  admission. Preserve crash containment and identity/resource isolation.
-  Smaller test-process overhead alone does not justify a new shared framework.
-  The [conformance harness](../design/testing/conformance-harness.md) owns the
-  current engine, acquisition, and recording contracts.
-
-- **Large source-escript compiler throughput.** The process-edge behavior
-  differential reaches no authored row before its existing execution cap when
-  DREAM compiles its large `main/1`. Original dispatch attribution reaches
-  `compile:forms/2`, Core folding, and SSA normalization and evaluation.
-  A bounded caller capture qualifies `maps:from_list` / `maps:from_keys`
-  total-order sorting through the retained semantic-pair service. Its binary
-  insertion sort can require quadratic row shifts, but the observed key
-  cardinality and order do not establish that as the dominant cost or a replay
-  defect. Keep the process behavior probe on pinned committed bytecode and
-  retain the separate erlc/escript compiler differentials. Resolve this
-  compiler execution cost without changing their deadlines or oracle.
-
-`just preflight` uses cargo-nextest for workspace tests. The remaining
-developer-velocity problem is the serial `just acceptance` suite. Parallelize
-it by isolating EPMD ports, node names, TCP ports, temporary directories, and
-OTP-oracle processes. Then audit ignored oracle tests for safe parallelism. A
-flake means the isolation is incomplete.
-
-The historical compiler attribution in
-`docs/perf/runs/erlang-compile-forms-attribution-2026-08-19.md` compares the
-retired arena and snapshot collectors. It does not describe current test
-features or justify budgets for the sole B5 collector. Current measurements
-must identify the actual build profile and workload.
-
-- **Attribute external process-scope terminal resumption.** An affected
-  native-boundary sweep observes
-  `external_scope_distinguishes_caught_exception_from_original_terminal`
-  resuming the external body after an intended uncaught `erlang:error/1`;
-  its unchanged exact isolated test passes twenty repetitions. Keep the
-  no-resumption assertion. Capture the returned apply error and mailbox-close,
-  apply-ack and body-poll ordering on recurrence; failure-time causality and
-  baseline status remain unproved. The close-first outer select cannot
-  preempt an already running body poll, so the native apply completion and
-  external-scope lifecycle owners need a deterministic interleaving control.
-  Do not suspend every closed apply indefinitely: ordinary Async and Thread
-  homes still need to retire their body, original thread and pool permit.
-  This is not attributed to incoming term construction. The
-  [native boundary report](../perf/runs/native-binary-and-sibling-send-2026-11-12.md)
-  preserves the distinct broad and focused validation results.
-
-- **Attribute unresolved HTTP and escript startup failures in the mixed
-  workspace sweep.** The integrated borrowed-process-scope and keyed-host-store
-  sweep reports `HTTPD_EMPTY_RECV` in
-  `httpd_serves_files_matching_c_beam` (HEAD) and
-  `httpd_mod_chain_matches_c_beam` (range and authentication responses).
-  `framed_tcp_packet_size_matches_otp` separately exits before its packet probe
-  with `system_limit` at `epp:epp_request/1` during escript source parsing.
-  The same frozen workspace test binaries pass their exact focused filters
-  with the sweep's scratch directory and Rust stack setting. Separate
-  package-focused HTTP controls also pass. These controls do not establish
-  host load as the cause or resolve the original failures. The finite active
-  credit debit still precedes HTTP frame publication, and the rearm wait arms
-  notifications before checking durable state; no missing credit publication
-  is demonstrated. OTP `epp.erl` monitors the preprocessor at the reported
-  line; its reply wait can also propagate that process exit. The startup
-  failure does not establish a packet-size divergence. Retain both the failed
-  sweep and the focused executable identities, output, and environment under
-  the on-disk `http-scope-keyed-triage` scratch directory. Reproduce and
-  attribute these boundaries before changing runtime behavior, deadlines, or
-  oracle results.
-
-  The process-placement milestone sweep also reports zero of nine result rows
-  in `controlling_process_edge_semantics_pin_otp` after EPP startup raises
-  `system_limit`. The exact same compiled test passes with matched
-  `RUST_MIN_STACK`. Its failure-time cause remains unknown; the later resource
-  snapshot does not explain it. On recurrence, distinguish monitor-setup
-  refusal from the EPP worker's propagated DOWN reason through existing
-  diagnostics before changing runtime behavior, deadlines, or the oracle.
-
-- **Restore SCTP coverage on the validation host.** The current host lacks
-  both a usable kernel SCTP provider and SCTP support in the pinned OTP build.
-  Its running kernel selects SCTP as a module, but matching module files are
-  absent and this process cannot load modules. Raw protocol-132 sockets fail
-  with `EPROTONOSUPPORT` or `ESOCKTNOSUPPORT`. The pinned OTP reports
-  `sctp => false` and `gen_sctp:open()` returns `eprotonosupport`;
-  `netinet/sctp.h` and `libsctp` are absent too. OTP's configure-time
-  `HAVE_SCTP` guard lives in `erts/emulator/nifs/common/prim_socket_nif.c`
-  at tag `OTP-29.0.5`.
-
-  Live-SCTP behavior differentials explicitly skip when the pinned OTP
-  reports no SCTP build support or an actual open reports
-  `eprotonosupport`, `esocktnosupport`, or `enotsup`. Other probe failures,
-  including permissions, resource exhaustion and missing pinned tools, remain
-  failures. The skip notice is visible in preflight and means SCTP behavior
-  is unvalidated on that host. These tests are
-  `dream_gen_sctp_diff::dream_gen_sctp_matches_otp`,
-  `dream_socket_modern_ops_diff::dream_socket_modern_sctp_multihoming_matches_otp`
-  and `dream_socket_modern_ops_diff::dream_socket_modern_sctp_options_match_otp`.
-  The tested modern-oracle configuration cannot produce their required rows.
-  Supported hosts retain the complete behavior assertions.
-
-  `dream_socket_modern_ops_diff::dream_socket_modern_sctp_helpers_on_tcp_match_otp`
-  separately compares SCTP helper bodies on TCP and closed descriptors.
-  OTP compiles these bodies into `notsup` stubs without `HAVE_SCTP`, so this
-  differential visibly skips only when `socket:is_supported(sctp)` is false.
-  Its qualification does not open SCTP and still runs with a compiled provider
-  when the kernel cannot open SCTP. The independent
-  `dream_socket_modern_native_ops_match_otp` keeps native options and malformed
-  arguments rejected before those helper bodies running on all hosts;
-  capability coherence tests keep running too.
-
-  Existing capability-dependent tests also provide reduced coverage here:
-  `dream_socket_sctp_caps_diff` compares capability coherence and the protocol
-  table, while `dream_inet_close_recv_diff` omits its SCTP receive shapes when
-  the oracle cannot run them. Passing those tests does not qualify SCTP.
-
-  The host administrator must provide a matching, loaded kernel module and
-  rebuild the pinned OTP with SCTP headers and libraries. Either repair alone
-  is insufficient. Earlier evidence from a host with a loaded module does not
-  describe this validation environment.
-
-- **Remaining nested-Cargo test isolation.** Nextest already serializes
-  generated static-catalog probes and copied generated-project builds. Audit
-  remaining nested builds when touching them, including the threaded cargo test
-  library path which does not use nextest groups. Apply one lock or isolated
-  target only where the actual shared build state needs it; syntax and manifest
-  tests do not need blanket serialization.
-
-- **The five Phoenix probes are effectively uncovered across the agent pool.**
-  `crates/dreamvm/tests/phase5_phoenix_boot.rs`, `phase6_3_liveview_mount.rs`,
-  `session_cookie_round_trip.rs`, `phase6_endpoint_bind.rs` and
-  `phase6_endpoint_bind_https.rs` need
-  `acceptance/phoenix_app/_build/prod/lib/dream_acceptance/ebin/dream_acceptance.app`,
-  which `just acceptance-fixtures` builds and which is gitignored and
-  per-worktree. They now SKIP with a greppable notice when it is absent instead
-  of passing vacuously, but that makes the gap visible rather than closing it:
-  on a host with five worktrees only one had a `_build` tree at all, so a
-  14 356-pass workspace sweep reported all five green while they asserted
-  nothing. If these are meant to gate anything, the fixture needs a
-  preflight-side prerequisite check like the pinned Erlang and Elixir ones,
-  rather than existing by per-slot accident.
-- Isolate or serialize embedded-runtime and live-OTP subprocess differentials
-  under heavy parallel load. This includes the ignored `ct_run` oracles and the
-  `dream_profiler_trace_diff` exit-flush race. Observed tripping at load average
-  20 to 60 with several agent slots building: `dream_elixir_concurrency_diff`
-  (a `Task.await` timeout arm; 108s under load against 70s alone),
-  `check-sdk-consumer`'s `runtime_modes` and `elixir_reload_calls_rust_*`
-  (5s call and 10s compile deadlines, both wall-clock), `dream_inet_recv_list_leak`
-  (an RSS-growth assertion), the `calling-beam` example, and
-  `dreamvm-sched`'s `fiber_treats_its_embedded_wire_pid_as_local`
-  (`NodeIdentityCollision` from shared global state under `cargo test`, which
-  nextest's process-per-test avoids). Each passes in isolation. Run them with
-  `cargo test -- --ignored` or `just acceptance`, and periodically prove each
-  ignore still masks contention rather than a product bug.
-- Add a property differential xtask and expand proptest coverage for
-  interpreter load/call soundness, ETS match-spec purity, GC reachability, and
-  distribution ETF round trips. Add maintained `proper_statem`/`proper_fsm`
-  package-level state-machine coverage.
-- Run erlfuzz as a bounded background differential soak. Triage crashes and
-  divergences as immediate bugs.
-- Finish trace-session construction and identity parity: validate the name,
-  tracer, and options accepted by `trace_session_create/3`; replace rank-based
-  weak references with OTP's monotonic weak identity; make the strong slot
-  behave as an Erlang reference; and include VM ownership explicitly rather
-  than relying on process-wide unique IDs to keep handles from crossing VMs.
-- Migrate remaining local CLI test helpers when touching their callers. Shared
-  tests/support already supplies self-cleaning TempDir and TempFile guards;
-  the guard implementation itself is complete. Avoid a bulk mechanical rewrite.
-- Periodically run key suites with `+S {8,16,32}`; ordinary tests use
-  `DEBUG_TEST_PIN=2`.
-- Audit hard-coded subprocess timeouts and sleep-based races across CLI
-  differentials. Extract a shared contention-aware helper if that removes the
-  duplicated wall-cap logic.
-
-### Remaining distribution spawn boundaries
-
-The option-list receiver obligation below is independent of distributed spawn
-trace-token propagation.
-
-- **A wire-level improper spawn `Opts` is unreachable from a conforming
-  sender.** `dream_dist_spawn_opts_diff.rs` now drives the improper-tail and
-  non-list shapes end to end and pins that both raise `badarg` in the CALLER
-  and leave the peer in `nodes()`, matching OTP. That is as far as a released
-  VM can go: OTP's sender walks the option list and ends with
-  `if (!is_nil(list)) goto badarg;` (`dist.c:5971`), so no
-  `DOP_SPAWN_REQUEST` carrying an improper `Opts` is ever built. The
-  receiver's `badopt` arm therefore only defends against a non-conforming
-  peer and stays unit-tested. Reaching it end to end needs a hand-built
-  distribution controller (`erlang:setnode/2` plus `dist_ctrl_put_data`)
-  emitting a frame no released VM produces -- worth building only alongside
-  other malformed-frame receiver coverage, not for this arm alone.
+- **Parallelize `just acceptance`.** Isolate EPMD ports, node names, TCP ports,
+  temporary directories, and OTP-oracle processes so serial acceptance and
+  ignored oracle suites can run safely in parallel without contention flakes
+  (waived slow tests are guarded by `cargo xtask check-test-deadlines`).
+- **Phoenix `_build` preflight prerequisite.** Ensure `just preflight` seeds or
+  verifies `acceptance/phoenix_app/_build/prod/lib/dream_acceptance/ebin/dream_acceptance.app`
+  so the five Phoenix probes in `crates/dreamvm/tests/` never skip silently on
+  fresh worktrees.
+- **Durable worktree build isolation.** Evaluate an untracked include or
+  environment guard so `git rebase` or `checkout` cannot drop a linked
+  worktree's isolated `target-dir`.
+- **Property and fuzzing differentials.** Add a property differential `xtask`
+  (`proptest` over bytecode load/call, ETS match-specs, GC reachability, and
+  ETF round trips), `proper_statem` coverage, and bounded `erlfuzz` soak runs.
+- **Restore SCTP coverage on the validation host.** Live SCTP differentials
+  (`dream_gen_sctp_diff`, `dream_socket_modern_ops_diff`) visibly skip when the
+  host kernel lacks loaded `sctp` modules or pinned OTP lacks `HAVE_SCTP`
+  (`libsctp` / `netinet/sctp.h`); full SCTP qualification requires both host
+  kernel module support and an SCTP-enabled OTP build.
+- **Wire-level improper distributed spawn `Opts`.** Conforming OTP senders
+  reject improper `Opts` lists in the caller (`badarg`), so the receiver's
+  `badopt` defense against non-conforming peers stays unit-tested unless a
+  malformed-frame wire harness is built.
 
 ## v0.9 and pre-1.0 work
 
-- **Path-qualified compiler terminals.** The IR analyzer intentionally rejects
-  the real `native_spawn_contract:native_graph_contract/1` shared literal
-  failure terminal reached with different trimmed Y-frame extents. Ordinary
-  C1 bytecode and native graph execution do not consume compiler analysis.
-  Extend the IR/C5 continuation only when its consumer can retain each incoming
-  frame, collector roots, and exception transfer without publishing partial
-  facts. The existing real fixture test pins the typed rejection until that
-  contract is complete; see the [IR scope](../crates/dreamvm-ir.md).
-
-- **Boot startup follow-through.** The quiet-host comparison supports the exact
-  202-entry Stored archive default and rejects BootImage activation. Production
-  now leaves the image detached. Remove dormant production producer/carriage
-  when its diagnostic consumers are understood, or redesign only with new
-  evidence. Check ordinary build-script and generated-project artifact absence,
-  bundle/OUT_DIR size, and build cost; retain raw-BEAM fallback and any useful
-  diagnostic contract. [Boot archives and startup](../design/boot-startup.md),
-  ADR 0039, and the crate scopes own the artifact and admission contract.
-- **Public AOT workflow, conditional.** Activate only for a concrete runtime or
-  packaging need with a supported target, exact generation and lifecycle,
-  observability, fallback, and measured user benefit. Private object emission
-  and inspection already exist. The [AOT design](../design/native/aot-compilation.md)
-  and [conditional portfolio](../plans/runtime-architecture-continuation.md#public-aot-and-boot-work)
-  own the contract; do not treat the completed private compiler as a new program.
-- **Deployment targets.** Design WASM, embedded, and unikernel targets when the
-  beyond-BEAM program starts. They are parked, not declined.
-- **Distribution serve loop.** Extract the duplicated daemon
-  `serve_on_demand_dist_step` only with LiveView and multi-node Phoenix
-  acceptance coverage for ordering and lifecycle.
-- **Crate organization.** Finish the physical `dreamvm-sched` split after the
-  native-process boundary establishes process-kernel and BEAM-engine
-  ownership. Audit `dreamvm-etf` versus `erly-etf` per export when distribution
-  work next touches it.
-- **Dependency planning.** Build a dependency DAG before another large
-  substrate program if sequencing becomes the bottleneck.
-- **Outcome and dispatch cleanup.** Split `ProcessBifCtx` field ownership and
-  simplify interception through actual lexical calls and runtime effects.
-  Keep resumable state with its process owner. Introduce declarative tables
-  only when they make the current dispatch easier to read or cheaper; the
-  retired owning Env interface is not the target.
-- **Interpreter decomposition.** Extract only coherent ownership seams such as
-  a process-execution kernel. Moving match arms between files is not a useful
-  split.
-- **Binary accumulators that stay reachable.** Re-profile append while older
-  prefixes remain live in the same process. The historical shape recopied the
-  buffer and diverged in referenced-byte-size behavior. Investigate current
-  BinaryLease ownership, writable capacity, and pinning at the copy boundary;
-  C1 is already production and no longer blocks this work. Preserve immutable
-  visible prefixes, cross-process ownership, referenced-size semantics, and
-  final release. Compare with the existing safe common-accumulator path before
-  adding a new representation or unsafe scope. The
-  [term scope](../crates/dreamvm-term.md) and
-  [operation-cost design](../design/runtime-operation-costs.md) own the boundary.
+- **Executable wrappers.** Add a small wrapper fallback to `dreamvm link` on
+  filesystems without symlink support.
+- **Common Test distributed breadth.** Expand `event_handler`, shell/vts, and
+  soak differentials beyond the already covered `?CT_PEER()` and
+  `ct_master:run/1` suites.
+- **Mnesia loopback heal.** Investigate EPMD-pinned rejoin timing on the
+  ignored `two_node_mnesia_add_table_copy_set_master_partition_matching_otp`
+  test (see [`mnesia.md`](../design/otp-surface/mnesia.md)).
+- **wxErlang (`wx`).** Design a feature-gated runtime integration for the
+  generated `wxe` surface and display dependencies (`observer_backend`,
+  `et_collector`, `reltool_server`, and `erl_debugger` cores already work).
 
 ## Triggered work
 
-These items have an explicit dependency, workload, or measurement trigger.
-They are not permission to leave an observable pinned-OTP success unimplemented.
+A dependency, workload, or measurement trigger is legitimate **only for
+performance or optional-ecosystem work**, never to defer pinned-OTP parity
+(which belongs in [`otp-parity-gaps.md`](../reference/otp-parity-gaps.md)).
 
-A dependency/workload/measurement trigger is legitimate **only for performance
-work**; it is never a valid deferral for OTP-parity surface. ADR 0005 bans
-consumer-gating: "No internal consumer yet" and "we'll get to it later" are not
-valid deferral reasons. Parity gaps against the pinned OTP belong in
-`docs/reference/otp-parity-gaps.md` (as ADDRESS or VERIFY), not here -- do not file a
-missing OTP behaviour under this section behind a "when a workload needs it"
-trigger.
-
-- **SLH-DSA.** Add the 12 FIPS 205 families when a stable safe Rust backend is
-  available. Do not add raw `openssl-sys` FFI solely for this surface.
-- **Native authoring diagnostics and advisory costs.** Preserve application
-  callbacks under the [process contract](../design/process/rust-beam-process-convergence.md).
-  Improve the smallest public examples and argument/result diagnostics when
-  that consumer exposes actual friction.
-  The lexical macro performs no automatic typed conversion, and selected
-  Encode is fallible; do not carry the retired infallible-encoder assumption.
-  Preserve public MFA, argument position, Rust type, and codec-path detail where
-  useful, without changing OTP or Rustler error semantics.
-  Declaration census inspection remains available; a renewed advisory
-  measurement subject needs real process context rather than the deleted raw
-  callback engine. Bind observations to exact executable/inventory identity,
-  checked samples, and an input axis; never infer reductions from instructions.
-  The [BIF authoring design](../design/native/bif-authoring-ergonomics.md)
-  owns that authoring boundary; a future measurement consumer uses the current
-  [performance discipline](../stewardship/performance.md).
-- **Reviewed cost artifacts, paused.** Reopen for one concrete BIF family with
-  source-backed scheduler semantics and an artifact/review owner. Review the
-  CRC32 descriptor baseline separately from continuation byte-work, then audit
-  list, map, ETS, or other variable families before choosing a replacement.
-  An affine model must define its observable size and trap/continuation bounds
-  without double charging. Type/sample descriptors, explicit sidecar cases,
-  controlled size sweeps, and deterministic generation may serve that family;
-  they are not a universal automation prerequisite.
-  Before a nonempty overlay, settle identity/schema/checksums, exact executable
-  and semantic matching, per-entry provenance, explicit-source precedence,
-  review/distribution/override policy, and stale/ineligible/failure behavior.
-  Reports distinguish evidence from resolved policy and its charge owner.
-  Keep reviewed rows stable and migrate one family with focused fairness,
-  preemption, reduction-growth, trap, continuation, and pinned-OTP proof.
-  Dirty, Rustler, indeterminate, and body/intercept-owned work remain outside
-  default-descriptor replacement. Physical evidence does not prescribe policy.
-- **Dispatch and trace instrumentation.** Use current generation-bound
-  dispatch and observability owners. Measure trace-gate cost before adding slot
-  swapping or trampolines for counting or tiering; the retired Gate-2 sequence
-  is not a prerequisite.
-- **Region type summaries.** During the term-model message-copy work, measure
-  pure-data traffic before adding `has_pids`/`has_refs`/`pure_data` region bits.
-- **Hot-path locks.** Audit remaining `RwLock` reads when a profile identifies
-  them; compare with the append-only atom store, export-cache seqlock, and
-  `arc_swap` module snapshots.
-- **IR specialization.** Count type tests which verified compiler facts can
-  remove in a real workload. Keep a simple justified improvement even when its
-  gain is small; a larger specialization system needs measured value that pays
-  for its complexity. Observed types still require guards and exact fallback.
-- **Boot snapshots.** Reopen only through the
-  [checkpoint and restore research contract](../design/future/checkpoint-restore.md),
-  after the OS-image ladder proves a concrete workload and lifecycle. Tooling,
-  serverless/unikernel, and fork-per-test consumers must share that contract;
-  do not create a separate test-only format.
-- **Compiled eval cache.** When short-lived tooling work resumes, evaluate an
-  on-disk `erl -eval` cache keyed by expression and DREAM version.
-- **Sandboxed WASM NIFs.** Share the v0.9 WASM deployment design if either
-  deployment or untrusted native extension work activates.
-- **Older-toolchain support, conditional.** Canonical stamps and coordinated
-  regeneration already exist. A real older-version requirement needs an
-  independently resolved peer toolchain, its own corpus, a live differential
-  matrix, and explicit known differences. Keep opcode support additive,
-  version-sensitive trust gates and sidecar metadata explicit, and the pin
-  injectable. Swapping an N-1 stdlib archive alone does not establish
-  compatibility; select the actual supported composition before building it.
-
-- **Compact scalar families.** Measure current float/bignum descriptor and
-  projection cost before comparing inline storage. The
-  [remaining-family portfolio](../plans/runtime-architecture-continuation.md#remaining-term-family-representation-work)
-  owns this work under inert C1 values; the retired owning-Term boxing model
-  is not the implementation target.
-- **Debug heap estimates.** Revisit large atom-keyed-map
-  `erts_debug:flat_size/1` only for a real consumer. OTP's internal atom-index
-  HAMT geometry is not portable; DREAM currently returns a documented
-  flatmap-shaped lower bound.
-- **Distribution link-insert race.** Revisit if DREAM's infallible
-  `dist_links.insert` changes; OTP can send `link_exit_noconnection` when its
-  insertion fails during disconnect.
-- **Per-BIF allocation budgets.** Add only for a concrete single-tenant
-  resilience need. OTP also allows a large BIF allocation to run until its own
-  allocation point. See `reduction-cost-model.md`.
-- **JSON map ordering.** Revisit atom-keyed map encoding only for a consumer;
-  DREAM's term order differs from OTP's non-portable atom-table order. Binary
-  and integer keys already match.
-- **Native maps fast paths.** Restore native higher-order map iterators only if
-  a measurement shows a need; `maps.beam` works today.
-- **Native pg acceptor oracle.** Revive the formal wire oracle only if the
-  deliberately unwired native `PgHostBifDispatch` returns. Working `pg.beam`
-  behavior already has cross-node coverage.
-- **Mnesia loopback heal.** Investigate EPMD-pinned rejoin timing or tighten the
-  self-skip if the ignored
-  `two_node_mnesia_add_table_copy_set_master_partition_matching_otp` test must
-  run with an equivalent oracle. The non-heal two-node and fragmented-table path
-  `two_node_mnesia_frag_distributes_matching_otp` are covered; see
-  [`mnesia.md`](../design/otp-surface/mnesia.md).
-- **Common Test distributed/event breadth.** Core and deep/discovery suites,
-  hooks, nested parallel groups, `save_config`, skip behavior, cover, the
-  `event_handler` stream, `?CT_PEER()`, and `ct_master:run/1` are
-  differential-tested. Add broader event-handler, shell/vts, and soak
-  coverage.
-- **OOM hook.** Enable the existing infrastructure when Rust's
-  `alloc_error_hook` is stable.
-- **Oracle-format crate.** Split the committed-TOML parser/assert core from
-  `dreamvm-test` when an out-of-tree consumer would otherwise pull fixtures.
-- **JIT Y-stack.** Port the model only if the JIT grows cross-catch unwinding.
-- **IR move elimination.** Reopen only if
-  `safe_move_elimination_opportunities_are_zero_on_the_real_corpus` becomes
-  nonzero. ADR 0018 records why current erlc output has no safe opportunity.
-- **Dispatch encoding.** Do not retry superinstructions or threaded dispatch
-  without new evidence; both regressed under the experiments recorded in the
-  interpreter scope and
-  [`threaded-dispatch-feasibility.md`](../design/jit/threaded-dispatch-feasibility.md).
-- **X-register extent cost.** Measure current spawn latency, parked-state
-  density, and actual register extents before changing bank or spill storage.
-  Earlier memory-trigger verdicts came from a retired representation. The
-  [conditional portfolio](../plans/runtime-architecture-continuation.md#running-bank-and-compact-spill-policy)
-  owns physical alternatives and their root/lifetime contracts.
-
-- **ETS backends.** Consider CATree only under measured concurrent ETS
-  contention, and decentralized counters only under measured counter
-  contention.
-- **Atom table reads.** Consider a lock-free read path only when atom-intern
-  throughput appears in profiles.
-- **VM-created atom accounting.** Route fixed atoms through VM admission when a
-  higher-layer construction API can carry the VM handle without a global
-  current-VM fallback.
-- **Repeated-VM atom growth.** Before advertising indefinite creation of VMs
-  with disjoint atom sets, define a host admission policy and observable
-  aggregate usage. Process-wide canonical indices cannot be recycled safely.
-- **TLS resumption.** Add it for a high-connection-rate deployment.
-- **Scheduler scaling.** Revisit the acceptor-pool mutex after load
-  characterization and per-scheduler GC after scheduler policies genuinely
-  differ.
-- **Load representation.** Add streaming/mmap BEAM loading only when load time
-  appears in benchmarks; change `SelectVal` storage only with Criterion data.
-- **Executable wrappers.** Add a tiny wrapper fallback to `dreamvm link` when a
-  target filesystem cannot use symlinks.
-- **Dialyzer PLT time.** Attribute full-PLT work through current compiler,
-  interpreter, and native products. It is a complete-workload performance row,
-  not a reason to restore the retired Gate-2 executor.
-
-- **Multi-tenant primitives.** Design atom partitions, ETS quotas, reduction
-  budgets, sandboxing, and audit logs only for a concrete multi-tenant target.
-  Current in-process DREAM is single-tenant.
-- **Adversarial bytecode.** Harden for hostile input when production accepts
-  untrusted BEAM files. Accidental malformed-input resilience remains required
-  now; hostile-tenant isolation needs a separate process boundary.
-- **wxErlang.** Design a deliberate feature-gated runtime integration for the
-  generated `wxe` surface and its wxWidgets/display dependencies. This remains
-  large host-gated work; it is not deferred until a product consumer appears.
+- **SLH-DSA.** Add the 12 FIPS 205 families when a stable safe-Rust backend is
+  available without introducing raw `openssl-sys` FFI.
+- **Native authoring diagnostics and reviewed BIF cost overlays.** Improve
+  macro diagnostics when public examples expose friction (see
+  [`bif-authoring-ergonomics.md`](../design/native/bif-authoring-ergonomics.md)),
+  and reopen reviewed reduction-cost overlays only for concrete BIF families
+  with source-backed scheduler semantics.
+- **Concurrent ETS and atom-read scaling.** Add sharded / lock-free ETS
+  `read_concurrency` and `write_concurrency` backends or lock-free atom-table
+  readers when multi-scheduler contention profiles select them, and define host
+  atom-admission policy before supporting unbounded creation and teardown of
+  VMs with disjoint atom sets.
+- **TLS session resumption.** Add session resumption for high-connection-rate
+  distribution or listener deployments.
+- **Older-toolchain (`N-1`) OTP support, conditional.** Support an older OTP
+  stdlib/bytecode target only with an independently resolved peer toolchain,
+  dedicated corpus, and live differential matrix.
+- **Stable OOM hook.** Enable the allocator OOM hook once Rust's
+  `alloc_error_hook` stabilizes.
 
 ## North star: erly NodeSubstrate convergence
 
-- Converge DREAM's VM substrate with erly's OTP service hosts on the
-  `NodeSubstrate` seam after 1.0. ADR 0011,
-  [`erly-boundary.md`](../stewardship/erly-boundary.md), and the
-  [`dreamvm-node-substrate` scope](../crates/dreamvm-node-substrate.md) own the
-  boundary.
-- Wire the existing `dreamvm-code-server-cluster` two-phase state machine to a
-  real three-node driver: register `CODE_SERVER_CLUSTER_NAME`, preload the
-  candidate, route matching inbound `REG_SEND` events to `ClusterReload`,
-  execute broadcast/commit/rollback actions, and expose a version query. The
-  ignored `rolling_upgrade_live_cluster` test and the crate scope name the
-  acceptance shape. This is an additive cluster-wide atomic reload; OTP parity
-  remains per-node load plus `sync_nodes`.
+- Converge DREAM's VM substrate and `erly`'s OTP service hosts cleanly on the
+  `NodeSubstrate` seam per ADR 0011 and
+  [`erly-boundary.md`](../stewardship/erly-boundary.md).
+- **`[Cluster-2PC]` Live three-node `dreamvm-code-server-cluster` driver.**
+  Wire the two-phase cluster reload state machine to register
+  `CODE_SERVER_CLUSTER_NAME`, preload candidate modules, route inbound
+  `REG_SEND` frames to `ClusterReload`, execute broadcast/commit/rollback
+  actions, and pass the `rolling_upgrade_live_cluster` scenario.
 
 ## Permanent non-goals
 
-Changing these boundaries requires a fresh ADR and a real trigger.
+Changing these boundaries requires a fresh ADR and a concrete trigger.
 
-- Reproducing OTP's undefined map or ETS iteration order. Normalize those
-  results in differential tests; DREAM's stable order is acceptable.
-- A DREAM-specific OpenTelemetry surface. Standard BEAM handlers still fire.
-- C NIF ABI compatibility. Curated Rust implementations are the strategy under
-  ADR 0025.
-- Reimplementing every OTP module. Load OTP BEAM code and add native paths only
-  where measured.
+- Reproducing OTP's undefined map or ETS iteration order (normalize unordered
+  outputs in differential tests).
+- A DREAM-specific OpenTelemetry surface (standard BEAM telemetry handlers run
+  unchanged).
+- C NIF ABI compatibility (curated safe Rust implementations and the Rustler
+  source shim are the strategy under ADR 0025).
+- Reimplementing pure-Erlang OTP modules unnecessarily in Rust when `.beam`
+  execution meets performance targets.
 - Proprietary `mFn:M:F/A` VM extension hooks.
 
 ## Recurring maintenance and research
 
-- Re-baseline compiler throughput against the current pinned Elixir and matched
-  inputs. Attribute type inference with per-module profile output where useful.
-  Evaluate interpreted module compilation only for a concrete fixture or
-  assembly cost, including stacktrace and fun-arity tradeoffs. Do not retain
-  the old Elixir 1.20.2 upgrade as an unfinished version change.
-
-- On every OTP bump, run `cargo xtask bif-gap-sweep`, update
-  `INTERP_DISPATCH_BIFS` if intercepts changed, and recheck
-  `process_info`, `statistics`, `port_info`, and `system_info` keys.
-- Watch `../erly` for drift. Make minimal DREAM-side accommodations and route
-  erly defects to the erly workspace.
-- When the current plan and concrete queue are thin, investigate one of:
-
-  - stdlib coverage against pinned `erts/preloaded`, `stdlib`, and `kernel`;
-  - first-day Mix flows: `mix new`, `deps.get`, IEx, tests, and releases;
-  - `observer_cli`, `dbg`, `recon`, and `fprof` smoke tests;
-  - Phoenix Channels, Postgres/Ecto, Presence churn, and file reload;
-  - an OTP-version-bump dry run;
-  - a measured workload under `docs/perf/`;
-  - rolling release, partition/heal, application drain, and dynamic membership;
-  - direct rebar3 `new`, Common Test, release, shell, and dependency tests;
-  - representative Dialyzer and Typer PLTs;
-  - distributed and hooked Common Test suites;
-  - bounded Phoenix soak and structured reporting;
-  - a pre-1.0 migration-documentation smoke test.
-
+- On every OTP bump, run `cargo xtask bif-gap-sweep`, update BIF dispatch
+  tables if intercepts changed, and recheck `process_info`, `statistics`,
+  `port_info`, and `system_info` keys.
+- Watch `../erly` for drift and fix `erly`-owned issues in `erly`.
+- Periodically exercise first-day Mix (`mix new`, `deps.get`, IEx, releases),
+  `rebar3`, `observer_cli`/`dbg`/`recon`/`fprof`, Phoenix Channels/Ecto/Presence,
+  Dialyzer PLTs, and `+S {8,16,32}` stress runs.

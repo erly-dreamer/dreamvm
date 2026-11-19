@@ -157,12 +157,6 @@ How DREAM proves itself.
 - [Boot archives and startup](boot-startup.md): current packaging choice and
   measurement contract.
 
-## [`future/`](future/)
-
-Researched, not committed.
-
-- [Checkpoint and restore](future/checkpoint-restore.md)
-
 ## [`archive/`](archive/)
 
 Closed programs and superseded designs, kept because ADRs and later work cite

@@ -9,5 +9,3 @@
 # comma, a colon, a period, or parentheses. A mechanical `--` to `-` pass
 # produces worse prose than it started with, which is why the rule asks for
 # rewording and why this ledger exists rather than a one-line sed.
-
-docs/process/backlog.md # owned by the integrator; not editable from an agent worktree
