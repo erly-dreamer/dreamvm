@@ -193,7 +193,7 @@ impl<'call> BifRet<'call> {
     }
 
     /// Returns the raw 8-bit error subcode when `self.is_err()`, preserving extended codes
-    /// such as `compat_v1_shim::COLD_ERR_CODE` (`6`) without collapsing them to `BifErr::BadArg`.
+    /// such as `compat_v1_shim::COLD_ERR_CODE` (`7`) without collapsing them to `BifErr::BadArg`.
     #[inline(always)]
     pub const fn err_code(self) -> Option<u8> {
         if (self.raw & 0xFF) == ERR_SENTINEL_TAG {

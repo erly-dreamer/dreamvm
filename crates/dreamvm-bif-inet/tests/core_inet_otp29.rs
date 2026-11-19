@@ -508,6 +508,7 @@ fn core_inet_otp29_select_abort_down_slab_gc_and_wrapper_fidelity() {
     let reg = Arc::new(CoreSocketRegistry::new());
 
     let (_, pid_owner, _) = dir.reserve_pid_on(0);
+    let (_, pid_client, _) = dir.reserve_pid_on(0);
     let (_, pid_dying, _) = dir.reserve_pid_on(0);
     let mut actor = Actor::new_rust_async(pid_owner, Box::new(DummyAsyncBody), 2048, 256);
     let mut wheel = LocalTimerWheel::new(0);
@@ -764,7 +765,7 @@ fn core_inet_otp29_select_abort_down_slab_gc_and_wrapper_fidelity() {
         // Canonical OTP 29 `nif_connect(SockRef, ConnectRef, SockAddr)` argument order!
         let (_, c_open) = call_with_pid(
             &mut owner,
-            pid_owner,
+            pid_client,
             ("prim_socket", "nif_open", 4),
             &|_| {
                 vec![
@@ -778,7 +779,7 @@ fn core_inet_otp29_select_abort_down_slab_gc_and_wrapper_fidelity() {
         let c_sock = owner.young[c_open.ptr_index() + 2];
         let (_, c_res) = call_with_pid(
             &mut owner,
-            pid_owner,
+            pid_client,
             ("prim_socket", "nif_connect", 3),
             &|ctx| {
                 let conn_ref = alloc_test_local_ref(ctx, 0xC044_0002);

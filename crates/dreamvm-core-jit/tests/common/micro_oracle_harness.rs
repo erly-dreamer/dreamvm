@@ -163,7 +163,7 @@ impl MicroCoreHarness {
             let _ = std::io::stderr().flush();
         }
         let jit_out = if scheduled {
-            self.run_scheduled_jit(mod_name, fun_name, args)
+            self.run_scheduled_jit(mod_id, mod_name, fun_name, args)
         } else {
             self.run_direct_jit(mod_id, mod_name, fun_name, args)
         };
@@ -249,7 +249,7 @@ impl MicroCoreHarness {
                 .unwrap_or_else(|| panic!("missing export {mod_name}:{fun_name}/{}", args.len()));
             self.project_beam_exec_result(res)
         } else {
-            self.run_scheduled_jit(mod_name, fun_name, args)
+            self.run_scheduled_jit(mod_id, mod_name, fun_name, args)
         }
     }
 
@@ -282,6 +282,7 @@ impl MicroCoreHarness {
 
     fn run_scheduled_jit(
         &mut self,
+        mod_id: u32,
         mod_name: &str,
         fun_name: &str,
         args: &[Term],
@@ -307,6 +308,20 @@ impl MicroCoreHarness {
             "exceeded max_turns ({max_turns}) on {mod_name}:{fun_name}/{} (Cranelift JIT)",
             args.len()
         );
+        if self.jit.compiled_module(mod_id).is_none()
+            && dreamvm_core_exec::beam_ops::is_native_bif_mfa_with_cs(
+                Some(&self.atoms),
+                Some(&self.code_server),
+                self.atoms.intern(mod_name),
+                self.atoms.intern(fun_name),
+                args.len() as u8,
+            )
+        {
+            let _ = self
+                .jit
+                .get_or_compile(&self.code_server, mod_id)
+                .unwrap_or_else(|e| panic!("Cranelift compile error on {mod_name}: {e}"));
+        }
         self.project_cluster_record(&cluster, pid, mod_name, fun_name)
     }
 

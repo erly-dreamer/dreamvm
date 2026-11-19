@@ -4,6 +4,7 @@
 
 use core::sync::atomic::{AtomicU64, Ordering};
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::sync::{Arc, LazyLock, OnceLock};
 
@@ -620,6 +621,12 @@ pub static CORE_BIF_TABLE: &[CoreBifEntry] = &[
         arity: 2,
         func: cbif_ets_prev_lookup,
     },
+    CoreBifEntry {
+        module: "erlang",
+        name: "++",
+        arity: 2,
+        func: cbif_erlang_plusplus,
+    },
 ];
 
 pub const EXT_PROVIDER_BASE: usize = 0x4000_0000;
@@ -644,6 +651,50 @@ static INVENTORY_CORE_BIFS: LazyLock<Vec<&'static CoreBifRegistration>> = LazyLo
     list
 });
 
+fn build_core_bif_index(include_private: bool) -> HashMap<(&'static str, &'static str, u8), usize> {
+    let base1 = CORE_BIF_TABLE.len();
+    let base2 = base1 + EXT_STDLIB_BIF_TABLE.len();
+    let base3 = base2 + crate::oracle_bifs::ORACLE_STDLIB_BIF_TABLE.len();
+    let total = base3 + INVENTORY_CORE_BIFS.len();
+    let mut map = HashMap::with_capacity(total);
+    for (pos, e) in INVENTORY_CORE_BIFS.iter().enumerate() {
+        if (include_private || e.is_public)
+            && e.module == "ets"
+            && let Ok(ar) = u8::try_from(e.arity)
+        {
+            map.entry((e.module, e.function, ar)).or_insert(base3 + pos);
+        }
+    }
+    for (pos, e) in CORE_BIF_TABLE.iter().enumerate() {
+        map.entry((e.module, e.name, e.arity)).or_insert(pos);
+    }
+    for (pos, e) in EXT_STDLIB_BIF_TABLE.iter().enumerate() {
+        map.entry((e.module, e.name, e.arity))
+            .or_insert(base1 + pos);
+    }
+    for (pos, e) in crate::oracle_bifs::ORACLE_STDLIB_BIF_TABLE
+        .iter()
+        .enumerate()
+    {
+        map.entry((e.module, e.name, e.arity))
+            .or_insert(base2 + pos);
+    }
+    for (pos, e) in INVENTORY_CORE_BIFS.iter().enumerate() {
+        if (include_private || e.is_public)
+            && let Ok(ar) = u8::try_from(e.arity)
+        {
+            map.entry((e.module, e.function, ar)).or_insert(base3 + pos);
+        }
+    }
+    map
+}
+
+static PUBLIC_CORE_BIF_INDEX: LazyLock<HashMap<(&'static str, &'static str, u8), usize>> =
+    LazyLock::new(|| build_core_bif_index(false));
+
+static ALL_CORE_BIF_INDEX: LazyLock<HashMap<(&'static str, &'static str, u8), usize>> =
+    LazyLock::new(|| build_core_bif_index(true));
+
 static EXTERNAL_BIF_PROVIDER: OnceLock<ExternalBifProvider> = OnceLock::new();
 
 pub struct CoreBifRegistry;
@@ -661,44 +712,13 @@ impl CoreBifRegistry {
         arity: u8,
         include_private: bool,
     ) -> Option<usize> {
-        let base1 = CORE_BIF_TABLE.len();
-        let base2 = base1 + EXT_STDLIB_BIF_TABLE.len();
-        let base3 = base2 + crate::oracle_bifs::ORACLE_STDLIB_BIF_TABLE.len();
-        if module == "ets"
-            && let Some(pos) = INVENTORY_CORE_BIFS.iter().position(|e| {
-                (include_private || e.is_public)
-                    && e.arity == u32::from(arity)
-                    && e.module == "ets"
-                    && e.function == name
-            })
-        {
-            return Some(base3 + pos);
-        }
-        if let Some(pos) = CORE_BIF_TABLE
-            .iter()
-            .position(|e| e.arity == arity && e.module == module && e.name == name)
-        {
-            return Some(pos);
-        }
-        if let Some(pos) = EXT_STDLIB_BIF_TABLE
-            .iter()
-            .position(|e| e.arity == arity && e.module == module && e.name == name)
-        {
-            return Some(base1 + pos);
-        }
-        if let Some(pos) = crate::oracle_bifs::ORACLE_STDLIB_BIF_TABLE
-            .iter()
-            .position(|e| e.arity == arity && e.module == module && e.name == name)
-        {
-            return Some(base2 + pos);
-        }
-        if let Some(pos) = INVENTORY_CORE_BIFS.iter().position(|e| {
-            (include_private || e.is_public)
-                && e.arity == u32::from(arity)
-                && e.module == module
-                && e.function == name
-        }) {
-            return Some(base3 + pos);
+        let idx_map = if include_private {
+            &*ALL_CORE_BIF_INDEX
+        } else {
+            &*PUBLIC_CORE_BIF_INDEX
+        };
+        if let Some(&slot) = idx_map.get(&(module, name, arity)) {
+            return Some(slot);
         }
         if let Some(ext) = EXTERNAL_BIF_PROVIDER.get()
             && let Some(ext_idx) = (ext.resolve)(module, name, arity, include_private)
@@ -724,11 +744,11 @@ impl CoreBifRegistry {
         fun_atom: u32,
         arity: u8,
     ) -> Option<usize> {
-        atoms.with_read_slice(|slice| {
-            let m = slice.get(mod_atom as usize)?.as_str();
-            let f = slice.get(fun_atom as usize)?.as_str();
-            Self::resolve_by_names(m, f, arity)
-        })
+        atoms
+            .with_pair_str(mod_atom, fun_atom, |m, f| {
+                Self::resolve_by_names(m, f, arity)
+            })
+            .flatten()
     }
 
     pub fn resolve_nif_stub_atoms(
@@ -737,11 +757,11 @@ impl CoreBifRegistry {
         fun_atom: u32,
         arity: u8,
     ) -> Option<usize> {
-        atoms.with_read_slice(|slice| {
-            let m = slice.get(mod_atom as usize)?.as_str();
-            let f = slice.get(fun_atom as usize)?.as_str();
-            Self::resolve_nif_stub_by_names(m, f, arity)
-        })
+        atoms
+            .with_pair_str(mod_atom, fun_atom, |m, f| {
+                Self::resolve_nif_stub_by_names(m, f, arity)
+            })
+            .flatten()
     }
 
     /// Collects all unique public `(function, arity)` entries registered for `module`.
@@ -1121,6 +1141,76 @@ fn flatten_iolist(read: &TurnRead<'_, '_>, root: RawWord) -> Option<Vec<u8>> {
 // ============================================================================
 // `lists:*` Implementations
 // ============================================================================
+
+fn cbif_erlang_plusplus<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let lhs = args[0].raw();
+    let rhs = args[1].raw();
+    if lhs.is_nil() {
+        return BifRet::ok(BifVal::from_raw_unchecked_call(rhs));
+    }
+    if rhs.is_nil() {
+        let mut cur = lhs;
+        while cur.tag() == TAG_CONS {
+            let Some(pair) = env
+                .ctx
+                .heap
+                .object_tail(cur, TAG_CONS)
+                .and_then(|s| s.get(..2))
+            else {
+                return BifRet::err(BifErr::BadArg);
+            };
+            cur = pair[1];
+        }
+        return if cur.is_nil() {
+            BifRet::ok(BifVal::from_raw_unchecked_call(lhs))
+        } else {
+            BifRet::err(BifErr::BadArg)
+        };
+    }
+    let mut inline_heads = [RawWord::nil(); 64];
+    let mut inline_len = 0usize;
+    let mut spill_heads: Option<Vec<RawWord>> = None;
+    let mut cur = lhs;
+    while cur.tag() == TAG_CONS {
+        let Some(pair) = env
+            .ctx
+            .heap
+            .object_tail(cur, TAG_CONS)
+            .and_then(|s| s.get(..2))
+        else {
+            return BifRet::err(BifErr::BadArg);
+        };
+        if let Some(ref mut v) = spill_heads {
+            v.push(pair[0]);
+        } else if inline_len < inline_heads.len() {
+            inline_heads[inline_len] = pair[0];
+            inline_len += 1;
+        } else {
+            let mut v = Vec::with_capacity(128);
+            v.extend_from_slice(&inline_heads);
+            v.push(pair[0]);
+            spill_heads = Some(v);
+        }
+        cur = pair[1];
+    }
+    if !cur.is_nil() {
+        return BifRet::err(BifErr::BadArg);
+    }
+    let mut acc = rhs;
+    if let Some(v) = spill_heads {
+        for h in v.into_iter().rev() {
+            acc = env.ctx.heap.alloc_cons(h, acc);
+        }
+    } else {
+        for &h in inline_heads[..inline_len].iter().rev() {
+            acc = env.ctx.heap.alloc_cons(h, acc);
+        }
+    }
+    BifRet::ok(BifVal::from_raw_unchecked_call(acc))
+}
 
 fn cbif_lists_reverse_1<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,

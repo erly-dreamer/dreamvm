@@ -3328,7 +3328,7 @@ pub fn cbif_prim_socket_getopt_native_3<'ctx, 'call, 'vm>(
     execute_getopt_target(env, &res, target, Some(spec_v.raw()))
 }
 
-/// `prim_socket:nif_info/0` & `prim_socket:nif_info/1`
+/// `prim_socket:nif_info/0` & `prim_socket:info/0`
 pub fn cbif_prim_socket_nif_info_0<'ctx, 'call, 'vm>(
     env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
     args: &[BifVal<'call>],
@@ -3337,15 +3337,134 @@ pub fn cbif_prim_socket_nif_info_0<'ctx, 'call, 'vm>(
         return BifRet::err(BifErr::BadArity);
     }
     let reg = current_core_socket_registry();
-    let pairs = [
+    let live_ids: Vec<ColdHandleId> = {
+        let guard = reg
+            .live_ids
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.values().map(|&(id, _)| id).collect()
+    };
+    let mut num_sockets = 0u64;
+    let mut num_dinet = 0u64;
+    let mut num_dinet6 = 0u64;
+    let mut num_dlocal = 0u64;
+    let mut num_tstreams = 0u64;
+    let mut num_tdgrams = 0u64;
+    let mut num_tseqpkgs = 0u64;
+    let mut num_ptcp = 0u64;
+    let mut num_pudp = 0u64;
+    let mut num_psctp = 0u64;
+    let mut num_pip = 0u64;
+    for id in live_ids {
+        if let Some(res) = reg.get_socket(id)
+            && !res.is_closed()
+        {
+            num_sockets += 1;
+            match res.domain {
+                libc::AF_INET => num_dinet += 1,
+                libc::AF_INET6 => num_dinet6 += 1,
+                libc::AF_UNIX => num_dlocal += 1,
+                _ => {}
+            }
+            match res.socktype {
+                libc::SOCK_STREAM => num_tstreams += 1,
+                libc::SOCK_DGRAM => num_tdgrams += 1,
+                libc::SOCK_SEQPACKET => num_tseqpkgs += 1,
+                _ => {}
+            }
+            match res.protocol {
+                libc::IPPROTO_TCP => num_ptcp += 1,
+                libc::IPPROTO_UDP => num_pudp += 1,
+                crate::sctp_sys::IPPROTO_SCTP => num_psctp += 1,
+                libc::IPPROTO_IP if res.domain != libc::AF_UNIX => num_pip += 1,
+                _ => {}
+            }
+        }
+    }
+    if num_sockets == 0 {
+        num_sockets = reg.open_socket_count();
+    }
+    let counter_pairs = [
+        (
+            RawWord::atom(env.atoms.intern("num_cnt_bits")),
+            RawWord::small(64),
+        ),
+        (
+            RawWord::atom(env.atoms.intern("num_dinet")),
+            alloc_u64_word(&mut env.ctx.heap, num_dinet),
+        ),
+        (
+            RawWord::atom(env.atoms.intern("num_dinet6")),
+            alloc_u64_word(&mut env.ctx.heap, num_dinet6),
+        ),
+        (
+            RawWord::atom(env.atoms.intern("num_dlocal")),
+            alloc_u64_word(&mut env.ctx.heap, num_dlocal),
+        ),
+        (
+            RawWord::atom(env.atoms.intern("num_pip")),
+            alloc_u64_word(&mut env.ctx.heap, num_pip),
+        ),
+        (
+            RawWord::atom(env.atoms.intern("num_psctp")),
+            alloc_u64_word(&mut env.ctx.heap, num_psctp),
+        ),
+        (
+            RawWord::atom(env.atoms.intern("num_ptcp")),
+            alloc_u64_word(&mut env.ctx.heap, num_ptcp),
+        ),
+        (
+            RawWord::atom(env.atoms.intern("num_pudp")),
+            alloc_u64_word(&mut env.ctx.heap, num_pudp),
+        ),
         (
             RawWord::atom(env.atoms.intern("num_sockets")),
-            alloc_u64_word(&mut env.ctx.heap, reg.open_socket_count()),
+            alloc_u64_word(&mut env.ctx.heap, num_sockets),
         ),
         (
-            RawWord::atom(env.atoms.intern("num_sockets_opened")),
-            alloc_u64_word(&mut env.ctx.heap, reg.total_opened_count()),
+            RawWord::atom(env.atoms.intern("num_tdgrams")),
+            alloc_u64_word(&mut env.ctx.heap, num_tdgrams),
         ),
+        (
+            RawWord::atom(env.atoms.intern("num_tseqpkgs")),
+            alloc_u64_word(&mut env.ctx.heap, num_tseqpkgs),
+        ),
+        (
+            RawWord::atom(env.atoms.intern("num_tstreams")),
+            alloc_u64_word(&mut env.ctx.heap, num_tstreams),
+        ),
+    ];
+    let counters_w = alloc_map_from_raw_pairs(env.ctx, &counter_pairs);
+    let io_backend_pairs = [
+        (
+            RawWord::atom(env.atoms.intern("name")),
+            RawWord::atom(env.atoms.intern("tokio")),
+        ),
+        (
+            RawWord::atom(env.atoms.intern("sctp")),
+            RawWord::atom(env.atoms.intern("undefined")),
+        ),
+    ];
+    let io_backend_w = alloc_map_from_raw_pairs(env.ctx, &io_backend_pairs);
+    let iov_max = nix::unistd::sysconf(nix::unistd::SysconfVar::IOV_MAX)
+        .ok()
+        .flatten()
+        .filter(|limit| *limit > 0)
+        .unwrap_or(1024);
+    let false_w = RawWord::atom(env.atoms.intern("false"));
+    let true_w = RawWord::atom(env.atoms.intern("true"));
+    let pairs = [
+        (RawWord::atom(env.atoms.intern("counters")), counters_w),
+        (RawWord::atom(env.atoms.intern("debug")), false_w),
+        (RawWord::atom(env.atoms.intern("eei")), false_w),
+        (RawWord::atom(env.atoms.intern("io_backend")), io_backend_w),
+        (
+            RawWord::atom(env.atoms.intern("iov_max")),
+            RawWord::small(iov_max),
+        ),
+        (RawWord::atom(env.atoms.intern("iow")), false_w),
+        (RawWord::atom(env.atoms.intern("socket_debug")), false_w),
+        (RawWord::atom(env.atoms.intern("use_registry")), true_w),
     ];
     let map_w = alloc_map_from_raw_pairs(env.ctx, &pairs);
     BifRet::ok(env.ctx.brand_raw(map_w))

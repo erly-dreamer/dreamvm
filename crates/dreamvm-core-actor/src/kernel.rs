@@ -548,6 +548,7 @@ const SLOT_KILLED_BIT: u32 = 1 << 17;
 pub struct PidSlot {
     state: AtomicU32,
     has_signals: AtomicBool,
+    dirty_queued: AtomicBool,
     inbox: Mutex<Vec<SignalEnvelope, OriginAlloc<Processes>>>,
     pub cur_mfa_packed: AtomicU64,
     pub total_heap_words: AtomicU64,
@@ -561,6 +562,7 @@ impl PidSlot {
         Self {
             state: AtomicU32::new(0),
             has_signals: AtomicBool::new(false),
+            dirty_queued: AtomicBool::new(false),
             inbox: Mutex::new(Vec::new_in(OriginAlloc::new())),
             cur_mfa_packed: AtomicU64::new(0),
             total_heap_words: AtomicU64::new(0),
@@ -582,6 +584,7 @@ impl PidSlot {
         self.msg_queue_len.store(0, Ordering::Relaxed);
         self.proc_flags_bits.store(0, Ordering::Relaxed);
         self.has_signals.store(false, Ordering::Release);
+        self.dirty_queued.store(false, Ordering::Release);
         self.state.store(
             ((generation as u32) & SLOT_GEN_MASK) | SLOT_ALIVE_BIT,
             Ordering::Release,
@@ -597,6 +600,12 @@ impl PidSlot {
         q.clear();
         q.shrink_to_fit();
         self.has_signals.store(false, Ordering::Release);
+        self.dirty_queued.store(false, Ordering::Release);
+    }
+
+    #[inline(always)]
+    pub fn clear_dirty_queued(&self) {
+        self.dirty_queued.store(false, Ordering::Release);
     }
 
     #[inline(always)]
@@ -732,6 +741,8 @@ pub struct SchedulerShardDir {
     free_slots: Mutex<Vec<(u32, u16)>>,
     has_spawns: AtomicBool,
     spawn_inbox: Mutex<Vec<PendingSpawn, OriginAlloc<Processes>>>,
+    has_dirty_signals: AtomicBool,
+    dirty_slots: Mutex<Vec<u32, OriginAlloc<Processes>>>,
     has_code_events: AtomicBool,
     code_events: Mutex<Vec<(u8, u32, bool)>>,
     pub doorbell: SchedulerDoorbell,
@@ -751,10 +762,36 @@ impl SchedulerShardDir {
             free_slots: Mutex::new(free_slots),
             has_spawns: AtomicBool::new(false),
             spawn_inbox: Mutex::new(Vec::new_in(OriginAlloc::new())),
+            has_dirty_signals: AtomicBool::new(false),
+            dirty_slots: Mutex::new(Vec::new_in(OriginAlloc::new())),
             has_code_events: AtomicBool::new(false),
             code_events: Mutex::new(Vec::new()),
             doorbell: SchedulerDoorbell::new(),
         }
+    }
+
+    #[inline]
+    pub fn notify_slot_dirty(&self, slot: &PidSlot, slot_idx: u32) {
+        if !slot.dirty_queued.swap(true, Ordering::AcqRel) {
+            let mut guard = self.dirty_slots.lock().unwrap();
+            guard.push(slot_idx);
+            self.has_dirty_signals.store(true, Ordering::Release);
+        }
+    }
+
+    #[inline(always)]
+    pub fn has_pending_dirty_signals(&self) -> bool {
+        self.has_dirty_signals.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn drain_dirty_slots(&self, out: &mut Vec<u32, OriginAlloc<Processes>>) {
+        if !self.has_dirty_signals.load(Ordering::Acquire) {
+            return;
+        }
+        let mut guard = self.dirty_slots.lock().unwrap();
+        self.has_dirty_signals.store(false, Ordering::Release);
+        core::mem::swap(&mut *guard, out);
     }
 
     pub fn reserve_slot(&self) -> (RawWord, u32, Arc<PidSlot>) {
@@ -1604,13 +1641,15 @@ impl PidSlotDirectory {
         let Some(slot) = shard.slot_arc(slot_idx) else {
             return false;
         };
+        let mut killed = false;
         if let SignalEnvelope::Exit {
             direct_kill: true, ..
         } = &sig
         {
-            let _ = slot.mark_direct_kill(generation);
+            killed = slot.mark_direct_kill(generation);
         }
-        if slot.push_signal(generation, sig) {
+        if slot.push_signal(generation, sig) || killed {
+            shard.notify_slot_dirty(&slot, slot_idx);
             shard.doorbell.notify();
             if sched != 0
                 && self.use_real_time.load(Ordering::Relaxed)
@@ -1664,7 +1703,14 @@ impl PidSlotDirectory {
             priority_send,
             seq_token,
         }) {
+            shard.notify_slot_dirty(&slot, slot_idx);
             shard.doorbell.notify();
+            if sched != 0
+                && self.use_real_time.load(Ordering::Relaxed)
+                && let Some(first) = self.shards.first()
+            {
+                first.doorbell.notify();
+            }
             true
         } else {
             false

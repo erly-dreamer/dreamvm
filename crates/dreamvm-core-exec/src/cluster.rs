@@ -1564,11 +1564,7 @@ fn eval_dist_nodes_bif<'code>(
     let mut want_node_type = false;
     if arity == 2 {
         let map_w = env.regs[1];
-        if !crate::beam_ops::eval_type_test(
-            env.heap,
-            dreamvm_core_code::TypeTestKind::Map,
-            map_w,
-        ) {
+        if !crate::beam_ops::eval_type_test(env.heap, dreamvm_core_code::TypeTestKind::Map, map_w) {
             return Err(raise_beam_error(
                 env,
                 pc,
@@ -4162,9 +4158,7 @@ fn eval_one_process_info_item(
             "total_heap_size" | "heap_size" => {
                 RawWord::small(slot.total_heap_words.load(Ordering::Acquire) as i64)
             }
-            "memory" => {
-                RawWord::small((slot.total_heap_words.load(Ordering::Acquire) * 8) as i64)
-            }
+            "memory" => RawWord::small((slot.total_heap_words.load(Ordering::Acquire) * 8) as i64),
             "garbage_collection" => {
                 let gcs = slot.minor_gc_count.load(Ordering::Acquire) as i64;
                 let t = alloc_tuple_gc(
@@ -4392,6 +4386,8 @@ pub struct SchedulerShard {
     pub flight_ring: Arc<FlightRing>,
     pub default_gates: Arc<AtomicU32>,
     pub slots: Vec<Option<Actor>>,
+    slot_arcs: Vec<Option<Arc<dreamvm_core_actor::kernel::PidSlot>>>,
+    slot_active_pos: Vec<u32>,
     pub active_slot_indices: Vec<u32>,
     pub run_queue: VecDeque<u32>,
     pub timer_wheel: LocalTimerWheel,
@@ -4409,6 +4405,7 @@ pub struct SchedulerShard {
     pub terminated_count: u64,
     drain_signals: Vec<SignalEnvelope, OriginAlloc<Processes>>,
     drain_spawns: Vec<PendingSpawn, OriginAlloc<Processes>>,
+    drain_dirty: Vec<u32, OriginAlloc<Processes>>,
     results: Option<Arc<Mutex<HashMap<u64, CompletedActorRecord>>>>,
 }
 
@@ -4446,6 +4443,9 @@ impl SchedulerShard {
     ) -> Self {
         let mut slots = Vec::with_capacity(64);
         slots.resize_with(64, || None);
+        let mut slot_arcs = Vec::with_capacity(64);
+        slot_arcs.resize_with(64, || None);
+        let slot_active_pos = vec![u32::MAX; 64];
         Self {
             sched_id,
             dir,
@@ -4454,6 +4454,8 @@ impl SchedulerShard {
             flight_ring,
             default_gates,
             slots,
+            slot_arcs,
+            slot_active_pos,
             active_slot_indices: Vec::with_capacity(64),
             run_queue: VecDeque::with_capacity(64),
             timer_wheel: LocalTimerWheel::new(now_ms),
@@ -4471,24 +4473,15 @@ impl SchedulerShard {
             terminated_count: 0,
             drain_signals: Vec::new_in(OriginAlloc::new()),
             drain_spawns: Vec::new_in(OriginAlloc::new()),
+            drain_dirty: Vec::new_in(OriginAlloc::new()),
             results,
         }
     }
 
     #[inline]
     pub fn has_pending_inbox_work(&self) -> bool {
-        if self.dir.shards[self.sched_id as usize].has_pending_spawns() {
-            return true;
-        }
         let shard_dir = &self.dir.shards[self.sched_id as usize];
-        for &slot_idx in &self.active_slot_indices {
-            if let Some(ps) = shard_dir.slot_arc(slot_idx)
-                && (ps.has_pending_signals() || ps.is_killed())
-            {
-                return true;
-            }
-        }
-        false
+        shard_dir.has_pending_spawns() || shard_dir.has_pending_dirty_signals()
     }
 
     #[inline]
@@ -4504,7 +4497,41 @@ impl SchedulerShard {
     fn ensure_slot_len(&mut self, slot_idx: u32) {
         let need = (slot_idx as usize) + 1;
         if self.slots.len() < need {
-            self.slots.resize_with(need.next_power_of_two(), || None);
+            let cap = need.next_power_of_two();
+            self.slots.resize_with(cap, || None);
+            self.slot_arcs.resize_with(cap, || None);
+            self.slot_active_pos.resize(cap, u32::MAX);
+        }
+    }
+
+    #[inline]
+    fn register_active_slot(&mut self, slot_idx: u32) {
+        self.ensure_slot_len(slot_idx);
+        let idx = slot_idx as usize;
+        if self.slot_arcs[idx].is_none() {
+            self.slot_arcs[idx] = self.dir.shards[self.sched_id as usize].slot_arc(slot_idx);
+        }
+        if self.slot_active_pos[idx] == u32::MAX {
+            let pos = self.active_slot_indices.len() as u32;
+            self.active_slot_indices.push(slot_idx);
+            self.slot_active_pos[idx] = pos;
+        }
+    }
+
+    #[inline]
+    fn unregister_active_slot(&mut self, slot_idx: u32) {
+        let idx = slot_idx as usize;
+        if let Some(arc_slot) = self.slot_arcs.get_mut(idx) {
+            *arc_slot = None;
+        }
+        if let Some(&pos) = self.slot_active_pos.get(idx)
+            && pos != u32::MAX
+        {
+            self.slot_active_pos[idx] = u32::MAX;
+            self.active_slot_indices.swap_remove(pos as usize);
+            if let Some(&moved_slot) = self.active_slot_indices.get(pos as usize) {
+                self.slot_active_pos[moved_slot as usize] = pos;
+            }
         }
     }
 
@@ -4514,10 +4541,13 @@ impl SchedulerShard {
         if self.drain_spawns.is_empty() {
             return;
         }
-        let mut batch: Vec<PendingSpawn, OriginAlloc<Processes>> = Vec::new_in(OriginAlloc::new());
-        core::mem::swap(&mut self.drain_spawns, &mut batch);
-        for req in batch {
+        let mut batch = core::mem::replace(&mut self.drain_spawns, Vec::new_in(OriginAlloc::new()));
+        batch.reverse();
+        while let Some(req) = batch.pop() {
             self.instantiate_spawn(req);
+        }
+        if self.drain_spawns.capacity() < batch.capacity() {
+            self.drain_spawns = batch;
         }
     }
 
@@ -4735,11 +4765,9 @@ impl SchedulerShard {
                 if let Some(mon) = req.initial_monitor {
                     actor.exec.monitors.push(mon);
                 }
+                self.register_active_slot(slot_idx);
                 self.sync_pid_slot_telemetry(&actor, slot_idx);
                 self.slots[slot_idx as usize] = Some(actor);
-                if !self.active_slot_indices.contains(&slot_idx) {
-                    self.active_slot_indices.push(slot_idx);
-                }
                 self.run_queue.push_back(slot_idx);
                 self.drain_signals_for_slot(slot_idx);
             }
@@ -4916,9 +4944,16 @@ impl SchedulerShard {
     }
 
     fn sync_pid_slot_telemetry(&self, actor: &Actor, slot_idx: u32) {
-        let Some(ps) = self.dir.shards[self.sched_id as usize].slot_arc(slot_idx) else {
-            return;
-        };
+        let fallback_arc;
+        let ps: &dreamvm_core_actor::kernel::PidSlot =
+            if let Some(Some(arc)) = self.slot_arcs.get(slot_idx as usize) {
+                arc.as_ref()
+            } else if let Some(arc) = self.dir.shards[self.sched_id as usize].slot_arc(slot_idx) {
+                fallback_arc = arc;
+                fallback_arc.as_ref()
+            } else {
+                return;
+            };
         let is_hib = actor
             .exec
             .cold_suspended
@@ -4978,32 +5013,58 @@ impl SchedulerShard {
     }
 
     fn drain_all_signals(&mut self) {
-        let snapshot = self.active_slot_indices.clone();
-        for slot_idx in snapshot {
+        self.drain_dirty.clear();
+        self.dir.shards[self.sched_id as usize].drain_dirty_slots(&mut self.drain_dirty);
+        if self.drain_dirty.is_empty() {
+            return;
+        }
+        let mut dirty_batch =
+            core::mem::replace(&mut self.drain_dirty, Vec::new_in(OriginAlloc::new()));
+        for &slot_idx in &dirty_batch {
             self.drain_signals_for_slot(slot_idx);
+        }
+        dirty_batch.clear();
+        if self.drain_dirty.capacity() < dirty_batch.capacity() {
+            self.drain_dirty = dirty_batch;
         }
     }
 
     fn drain_signals_for_slot(&mut self, slot_idx: u32) {
-        let Some(ps) = self.dir.shards[self.sched_id as usize].slot_arc(slot_idx) else {
-            return;
-        };
-        let has_sigs = ps.has_pending_signals();
-        let killed_flag = ps.is_killed();
-        if !has_sigs && !killed_flag {
+        let idx = slot_idx as usize;
+        if self.slots.get(idx).and_then(Option::as_ref).is_none() {
+            if let Some(ps) = self.dir.shards[self.sched_id as usize].slot_arc(slot_idx) {
+                ps.clear_dirty_queued();
+            }
             return;
         }
+        if self.slot_arcs.get(idx).and_then(Option::as_ref).is_none() {
+            self.ensure_slot_len(slot_idx);
+            self.slot_arcs[idx] = self.dir.shards[self.sched_id as usize].slot_arc(slot_idx);
+        }
+        let (has_sigs, killed_flag) = {
+            let Some(Some(ps)) = self.slot_arcs.get(idx) else {
+                return;
+            };
+            ps.clear_dirty_queued();
+            let s = ps.has_pending_signals();
+            let k = ps.is_killed();
+            if !s && !k {
+                return;
+            }
+            if s {
+                self.drain_signals.clear();
+                ps.drain_into(&mut self.drain_signals);
+            }
+            (s, k)
+        };
         let mut term_reason: Option<DetachedTerm> = None;
         let mut any_woke = false;
         if has_sigs {
-            self.drain_signals.clear();
-            ps.drain_into(&mut self.drain_signals);
-            let mut batch: Vec<SignalEnvelope, OriginAlloc<Processes>> =
-                Vec::new_in(OriginAlloc::new());
-            core::mem::swap(&mut self.drain_signals, &mut batch);
-
-            if let Some(Some(actor)) = self.slots.get_mut(slot_idx as usize) {
-                for sig in batch {
+            let mut batch =
+                core::mem::replace(&mut self.drain_signals, Vec::new_in(OriginAlloc::new()));
+            batch.reverse();
+            if let Some(Some(actor)) = self.slots.get_mut(idx) {
+                while let Some(sig) = batch.pop() {
                     match fold_signal_into_actor(actor, sig, &self.dir, &mut self.timer_wheel) {
                         SignalFoldResult::KeepRunning { woke } => {
                             any_woke |= woke;
@@ -5015,14 +5076,23 @@ impl SchedulerShard {
                     }
                 }
             }
+            batch.clear();
+            if self.drain_signals.capacity() < batch.capacity() {
+                self.drain_signals = batch;
+            }
         }
-        if term_reason.is_none() && (killed_flag || ps.is_killed()) {
+        let post_killed = self
+            .slot_arcs
+            .get(idx)
+            .and_then(Option::as_ref)
+            .is_some_and(|ps| ps.is_killed());
+        if term_reason.is_none() && (killed_flag || post_killed) {
             term_reason = Some(DetachedTerm::immediate(RawWord::atom(self.dir.atom_killed)));
         }
         if let Some(reason) = term_reason {
             self.terminate_actor(slot_idx, None, None, reason);
         } else {
-            if let Some(Some(actor)) = self.slots.get(slot_idx as usize) {
+            if let Some(Some(actor)) = self.slots.get(idx) {
                 self.sync_pid_slot_telemetry(actor, slot_idx);
             }
             if any_woke {
@@ -5761,9 +5831,7 @@ impl SchedulerShard {
             return;
         };
         self.terminated_count = self.terminated_count.wrapping_add(1);
-        if let Some(pos) = self.active_slot_indices.iter().position(|&i| i == slot_idx) {
-            self.active_slot_indices.swap_remove(pos);
-        }
+        self.unregister_active_slot(slot_idx);
         self.on_load_waiters.retain(|&(_, s)| s != slot_idx);
         self.autoload_waiters.retain(|&(_, s)| s != slot_idx);
         self.load_binary_waiters.retain(|&(_, s)| s != slot_idx);
@@ -6662,7 +6730,7 @@ impl SimCluster {
         };
 
         let shard = &mut self.shards[sched_id as usize];
-        shard.ensure_slot_len(slot_idx);
+        shard.register_active_slot(slot_idx);
         let mut actor = Actor::new_beam(
             owner_pid,
             pend_arc,
@@ -6676,9 +6744,6 @@ impl SimCluster {
         actor.hot.pc = epc;
         actor.hot.gates |= self.default_gates.load(Ordering::Relaxed);
         shard.slots[slot_idx as usize] = Some(actor);
-        if !shard.active_slot_indices.contains(&slot_idx) {
-            shard.active_slot_indices.push(slot_idx);
-        }
         shard.run_queue.push_back(slot_idx);
         Ok(Some(owner_pid))
     }

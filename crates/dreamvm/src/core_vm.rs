@@ -3625,7 +3625,9 @@ mod tests {
         vm.enable_real_time_clock();
         vm.configure_code_path(otp_code_path());
         let shared_jit = dreamvm_core_jit::SharedJitEngine::new(false).expect("SharedJitEngine");
-        vm.set_jit_backend(Some(Box::new(TestSharedCraneliftJit { engine: shared_jit })));
+        vm.set_jit_backend(Some(Box::new(TestSharedCraneliftJit {
+            engine: shared_jit,
+        })));
 
         let captured = Arc::new(Mutex::new(Vec::<u8>::new()));
         let sink = Arc::clone(&captured);
@@ -3635,7 +3637,10 @@ mod tests {
 
         vm.set_init_args(
             vec![
-                ("root".into(), vec![vec![otp_root.to_string_lossy().into_owned()]]),
+                (
+                    "root".into(),
+                    vec![vec![otp_root.to_string_lossy().into_owned()]],
+                ),
                 ("progname".into(), vec![vec!["dreamvm".into()]]),
                 ("noshell".into(), vec![vec![]]),
             ],
@@ -3651,7 +3656,10 @@ mod tests {
                 Some(false),
             )
             .expect("run_boot_script");
-        assert!(matches!(boot_out, CoreExecOutcome::Value(_)), "boot_out={boot_out:?}");
+        assert!(
+            matches!(boot_out, CoreExecOutcome::Value(_)),
+            "boot_out={boot_out:?}"
+        );
 
         let eval_out = vm
             .eval_erlang_expr(

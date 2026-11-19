@@ -611,9 +611,9 @@ impl CorePgService {
     }
 
     fn flush_pending_pg_signals_for_pid(&self, caller_pid: RawWord, mon_ref_id: u64) {
-        let Some((_sched, generation, _slot_idx)) = caller_pid.as_pid() else {
+        if caller_pid.as_pid().is_none() {
             return;
-        };
+        }
         let Some(slot) = self.directory.slot_for_pid(caller_pid) else {
             return;
         };
@@ -630,7 +630,7 @@ impl CorePgService {
             {
                 continue;
             }
-            let _ = slot.push_signal(generation, sig);
+            let _ = self.directory.send_signal(caller_pid, sig);
         }
     }
 

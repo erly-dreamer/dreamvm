@@ -1642,14 +1642,12 @@ fn cbif_prim_file_open_common<'ctx, 'call, 'vm>(
                 };
                 let flags = dreamvm_core_heap::region::compute_key_tuple_flags(&keys);
                 let kt_word = env.ctx.heap.overflow_mut().alloc_key_tuple(flags, &keys);
-                let Ok(data_map_w) =
-                    dreamvm_core_heap::flatmap::alloc_flatmap_with_descriptor_raw(
-                        &mut env.ctx.heap,
-                        flags,
-                        kt_word,
-                        &vals,
-                    )
-                else {
+                let Ok(data_map_w) = dreamvm_core_heap::flatmap::alloc_flatmap_with_descriptor_raw(
+                    &mut env.ctx.heap,
+                    flags,
+                    kt_word,
+                    &vals,
+                ) else {
                     return BifRet::err(BifErr::SystemLimit);
                 };
                 let fd_tag = RawWord::atom(env.atoms.intern("file_descriptor"));

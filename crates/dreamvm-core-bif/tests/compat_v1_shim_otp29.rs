@@ -89,7 +89,7 @@ fn abi_sizes_cold_sentinel_and_zero_alloc_fast_paths() {
     let cold_ret = CompatOutcome::cold();
     assert!(cold_ret.is_err());
     assert!(cold_ret.is_cold());
-    assert_eq!(COLD_ERR_CODE, 6);
+    assert_eq!(COLD_ERR_CODE, 7);
 
     let atoms = AtomTable::with_bootstrap();
     let mut owner = RegionOwner::with_capacity(64, 64);

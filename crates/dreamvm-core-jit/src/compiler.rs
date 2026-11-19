@@ -177,6 +177,8 @@ impl JitCompiler {
         let mut flag_builder = settings::builder();
         let _ = flag_builder.set("opt_level", "speed");
         let _ = flag_builder.set("preserve_frame_pointers", "true");
+        #[cfg(not(debug_assertions))]
+        let _ = flag_builder.set("enable_verifier", "false");
         let isa_builder =
             cranelift_native::builder().map_err(JitCompileError::HostIsaUnavailable)?;
         let isa = isa_builder
@@ -4517,7 +4519,6 @@ impl JitEngine {
         max_turns: usize,
         tiered_warmup: bool,
     ) -> Result<usize, JitCompileError> {
-        let max_tiered_insns = if cfg!(debug_assertions) { 3_072 } else { 8_192 };
         let mut compile_err: Option<JitCompileError> = None;
         let turns = {
             let mut runner = |actor: &mut Actor,
@@ -4544,19 +4545,14 @@ impl JitEngine {
                         return TurnOutcome::fault(FAULT_BAD_PC);
                     };
                     if tiered_warmup
-                        && active_mod.insns.len() <= max_tiered_insns
-                        && active_mod
-                            .module_rx_entry_ptr
-                            .load(core::sync::atomic::Ordering::Acquire)
-                            == 0
-                        && active_mod.try_claim_warmup_compile()
+                        && active_mod.try_claim_cluster_tierup()
                         && let Err(e) = self.get_or_compile(cs, active_mod_id)
                     {
                         compile_err = Some(e);
                         return TurnOutcome::fault(FAULT_BAD_PC);
                     }
 
-                    let use_native = (!tiered_warmup && active_mod.insns.len() <= 8_192)
+                    let use_native = !tiered_warmup
                         || active_mod
                             .module_rx_entry_ptr
                             .load(core::sync::atomic::Ordering::Acquire)
@@ -4628,15 +4624,13 @@ impl JitEngine {
                             _ => active_mod_id,
                         };
                         if let Some(post_mod) = cs.get_by_id(post_id)
-                            && post_mod.insns.len() <= max_tiered_insns
-                            && post_mod.try_claim_warmup_compile()
+                            && post_mod.try_claim_cluster_tierup()
                             && let Err(e) = self.get_or_compile(cs, post_id)
                         {
                             compile_err = Some(e);
                             return TurnOutcome::fault(FAULT_BAD_PC);
                         }
-                        if active_mod.insns.len() <= max_tiered_insns
-                            && active_mod.try_claim_warmup_compile()
+                        if active_mod.try_claim_cluster_tierup()
                             && let Err(e) = self.get_or_compile(cs, active_mod_id)
                         {
                             compile_err = Some(e);
@@ -4787,7 +4781,6 @@ impl SharedJitEngine {
         reduction_budget: u32,
     ) -> dreamvm_core_exec::cluster::CustomBeamFactory {
         let shared = Arc::clone(&self.inner);
-        let max_tiered_insns = if cfg!(debug_assertions) { 3_072 } else { 8_192 };
         Arc::new(move || {
             let shared_c = Arc::clone(&shared);
             Box::new(
@@ -4811,13 +4804,7 @@ impl SharedJitEngine {
                         let Some(active_mod) = cs.get_by_id(active_mod_id) else {
                             return TurnOutcome::fault(FAULT_BAD_PC);
                         };
-                        if active_mod.insns.len() <= max_tiered_insns
-                            && active_mod
-                                .module_rx_entry_ptr
-                                .load(core::sync::atomic::Ordering::Acquire)
-                                == 0
-                            && active_mod.try_claim_warmup_compile()
-                        {
+                        if active_mod.try_claim_cluster_tierup() {
                             let mut eng = shared_c.lock().unwrap_or_else(|e| e.into_inner());
                             let _ = eng.get_or_compile(cs, active_mod_id);
                         }
@@ -4900,15 +4887,12 @@ impl SharedJitEngine {
                                 _ => active_mod_id,
                             };
                             if let Some(post_mod) = cs.get_by_id(post_id)
-                                && post_mod.insns.len() <= max_tiered_insns
-                                && post_mod.try_claim_warmup_compile()
+                                && post_mod.try_claim_cluster_tierup()
                             {
                                 let mut eng = shared_c.lock().unwrap_or_else(|e| e.into_inner());
                                 let _ = eng.get_or_compile(cs, post_id);
                             }
-                            if active_mod.insns.len() <= max_tiered_insns
-                                && active_mod.try_claim_warmup_compile()
-                            {
+                            if active_mod.try_claim_cluster_tierup() {
                                 let mut eng = shared_c.lock().unwrap_or_else(|e| e.into_inner());
                                 let _ = eng.get_or_compile(cs, active_mod_id);
                             }

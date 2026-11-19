@@ -1112,10 +1112,7 @@ fn impl_erlang_system_flag_2<'call>(
                 return call.raise(CompatExceptionSpec::Badarg);
             };
             let valid = arg1.is_pid()
-                || matches!(
-                    arg1.as_atom_str().as_deref(),
-                    Some("logger" | "undefined")
-                );
+                || matches!(arg1.as_atom_str().as_deref(), Some("logger" | "undefined"));
             if !valid {
                 return call.raise(CompatExceptionSpec::Badarg);
             }
@@ -1139,14 +1136,12 @@ fn impl_erlang_system_flag_2<'call>(
             }
             call.return_atom_str("false")
         }
-        "multi_scheduling" => {
-            match args.get(1).and_then(|t| t.as_atom_str()).as_deref() {
-                Some("block") => call.return_atom_str("blocked"),
-                Some("block_normal") => call.return_atom_str("blocked_normal"),
-                Some("unblock" | "unblock_normal") => call.return_atom_str("enabled"),
-                _ => call.raise(CompatExceptionSpec::Badarg),
-            }
-        }
+        "multi_scheduling" => match args.get(1).and_then(|t| t.as_atom_str()).as_deref() {
+            Some("block") => call.return_atom_str("blocked"),
+            Some("block_normal") => call.return_atom_str("blocked_normal"),
+            Some("unblock" | "unblock_normal") => call.return_atom_str("enabled"),
+            _ => call.raise(CompatExceptionSpec::Badarg),
+        },
         "dirty_cpu_schedulers_online" => {
             let Some(n) = args.get(1).and_then(|t| t.as_i64()).filter(|&n| n >= 1) else {
                 return call.raise(CompatExceptionSpec::Badarg);

@@ -517,7 +517,7 @@ impl fmt::Debug for CompatTrapApply {
 }
 
 /// Cold control-transfer payload stored in `CompatCallFrame::cold_outcome` only when
-/// `%rax` returns the `((COLD_ERR_CODE as u64) << 8) | 0x7D` (`0x67D`) sentinel.
+/// `%rax` returns the `((COLD_ERR_CODE as u64) << 8) | 0x7D` (`0x77D`) sentinel.
 pub enum BifColdOutcome {
     Exception {
         class: ExcClass,

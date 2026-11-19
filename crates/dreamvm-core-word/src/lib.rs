@@ -680,41 +680,42 @@ impl Default for AtomTable {
     }
 }
 
+const BOOTSTRAP_ATOMS: [&str; 28] = [
+    "", // index 0 reserved for BEAM nil-atom sentinel
+    "ok",
+    "error",
+    "true",
+    "false",
+    "DOWN",
+    "process",
+    "normal",
+    "timeout",
+    "throw",
+    "exit",
+    "EXIT",
+    "badarg",
+    "badarith",
+    "badmatch",
+    "function_clause",
+    "case_clause",
+    "if_clause",
+    "try_clause",
+    "undef",
+    "badfun",
+    "badarity",
+    "infinity",
+    "badmap",
+    "badkey",
+    "erlang",
+    "badrecord",
+    "undefined",
+];
+
 impl AtomTable {
     pub fn with_bootstrap() -> Self {
-        let bootstrap = [
-            "", // index 0 reserved for BEAM nil-atom sentinel
-            "ok",
-            "error",
-            "true",
-            "false",
-            "DOWN",
-            "process",
-            "normal",
-            "timeout",
-            "throw",
-            "exit",
-            "EXIT",
-            "badarg",
-            "badarith",
-            "badmatch",
-            "function_clause",
-            "case_clause",
-            "if_clause",
-            "try_clause",
-            "undef",
-            "badfun",
-            "badarity",
-            "infinity",
-            "badmap",
-            "badkey",
-            "erlang",
-            "badrecord",
-            "undefined",
-        ];
-        let mut by_id = Vec::with_capacity(bootstrap.len() + 64);
-        let mut by_str = HashMap::with_capacity(bootstrap.len() + 64);
-        for (idx, &name) in bootstrap.iter().enumerate() {
+        let mut by_id = Vec::with_capacity(BOOTSTRAP_ATOMS.len() + 64);
+        let mut by_str = HashMap::with_capacity(BOOTSTRAP_ATOMS.len() + 64);
+        for (idx, &name) in BOOTSTRAP_ATOMS.iter().enumerate() {
             by_id.push(name.to_owned());
             if idx > 0 {
                 by_str.insert(name.to_owned(), idx as u32);
@@ -744,7 +745,49 @@ impl AtomTable {
         if id == 0 {
             return None;
         }
+        if let Some(&s) = BOOTSTRAP_ATOMS.get(id as usize) {
+            return Some(s.to_owned());
+        }
         self.inner.read().unwrap().by_id.get(id as usize).cloned()
+    }
+
+    #[inline]
+    pub fn with_str<R>(&self, id: u32, f: impl FnOnce(&str) -> R) -> Option<R> {
+        if id == 0 {
+            return None;
+        }
+        if let Some(&s) = BOOTSTRAP_ATOMS.get(id as usize) {
+            return Some(f(s));
+        }
+        let guard = self.inner.read().unwrap();
+        guard.by_id.get(id as usize).map(|s| f(s.as_str()))
+    }
+
+    #[inline]
+    pub fn with_pair_str<R>(
+        &self,
+        id1: u32,
+        id2: u32,
+        f: impl FnOnce(&str, &str) -> R,
+    ) -> Option<R> {
+        if id1 == 0 || id2 == 0 {
+            return None;
+        }
+        if let (Some(&s1), Some(&s2)) = (
+            BOOTSTRAP_ATOMS.get(id1 as usize),
+            BOOTSTRAP_ATOMS.get(id2 as usize),
+        ) {
+            return Some(f(s1, s2));
+        }
+        let guard = self.inner.read().unwrap();
+        let s1 = guard.by_id.get(id1 as usize)?.as_str();
+        let s2 = guard.by_id.get(id2 as usize)?.as_str();
+        Some(f(s1, s2))
+    }
+
+    #[inline]
+    pub fn eq_str(&self, id: u32, target: &str) -> bool {
+        self.with_str(id, |s| s == target).unwrap_or(false)
     }
 
     #[inline]

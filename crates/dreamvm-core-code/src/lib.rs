@@ -12,7 +12,7 @@
 
 pub mod beam_loader;
 
-use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::collections::HashMap;
 use std::mem::DropGuard;
 use std::sync::Arc;
@@ -741,6 +741,8 @@ impl MapKeyIC {
 /// 16-byte direct BIF inline cache (`arity_and_name_hash`, `resolved_bif_table_slot`).
 pub const BIF_IC_UNRESOLVED: u64 = u64::MAX;
 pub const BIF_IC_NOT_FOUND: u64 = u64::MAX - 1;
+pub const BIF_IC_HOST_INTERCEPT: u64 = u64::MAX - 2;
+pub const BIF_IC_PURE_BEAM: u64 = u64::MAX - 3;
 
 #[repr(C)]
 pub struct BifIC {
@@ -760,15 +762,25 @@ impl BifIC {
 
     /// Probes the cached `CoreBifRegistry` slot:
     /// - `None` -> cold unresolved (`BIF_IC_UNRESOLVED`)
-    /// - `Some(None)` -> cached negative hit (`BIF_IC_NOT_FOUND`, not in `CoreBifRegistry`)
+    /// - `Some(None)` -> cached negative hit (`>= BIF_IC_PURE_BEAM`, not in `CoreBifRegistry`)
     /// - `Some(Some(slot))` -> `O(1)` static function pointer slot in `CORE_BIF_TABLE`!
     #[inline(always)]
     pub fn probe_slot(&self) -> Option<Option<usize>> {
         match self.resolved_slot.load(Ordering::Acquire) {
             BIF_IC_UNRESOLVED => None,
-            BIF_IC_NOT_FOUND => Some(None),
+            BIF_IC_NOT_FOUND | BIF_IC_HOST_INTERCEPT | BIF_IC_PURE_BEAM => Some(None),
             slot => Some(Some(slot as usize)),
         }
+    }
+
+    #[inline(always)]
+    pub fn raw_state(&self) -> u64 {
+        self.resolved_slot.load(Ordering::Acquire)
+    }
+
+    #[inline(always)]
+    pub fn store_raw_state(&self, state: u64) {
+        self.resolved_slot.store(state, Ordering::Release);
     }
 
     #[inline(always)]
@@ -1223,7 +1235,11 @@ pub const JIT_STATE_REFUSED: u8 = 0xFF;
 pub struct FuncJitSlot {
     /// `0..=7`: interpreter call count; `8`: warmup threshold reached; `9`: compiling; `10`: RX ready.
     pub state: AtomicU8,
-    pub _pad: [u8; 7],
+    /// Cached `functions` sort order on slot 0 (`0`: unchecked, `1`: sorted, `2`: unsorted).
+    pub sorted_cache: AtomicU8,
+    pub _pad: [u8; 2],
+    /// Module-level call counter stored on slot 0 for size-proportional cluster tier-up.
+    pub calls: AtomicU32,
     /// Non-zero native RX entry address once `state == JIT_STATE_READY` (`10`).
     pub rx_entry_ptr: AtomicU64,
 }
@@ -1240,7 +1256,9 @@ impl FuncJitSlot {
     pub const fn new() -> Self {
         Self {
             state: AtomicU8::new(0),
-            _pad: [0; 7],
+            sorted_cache: AtomicU8::new(0),
+            _pad: [0; 2],
+            calls: AtomicU32::new(0),
             rx_entry_ptr: AtomicU64::new(0),
         }
     }
@@ -1584,6 +1602,12 @@ impl CodeModule {
         if self.functions.is_empty() {
             return (!self.func_jit_slots.is_empty()).then_some(0);
         }
+        if let Ok(idx) = self
+            .functions
+            .binary_search_by_key(&entry_pc, |f| f.entry_pc)
+        {
+            return Some(idx);
+        }
         self.functions.iter().position(|f| f.entry_pc == entry_pc)
     }
 
@@ -1591,6 +1615,15 @@ impl CodeModule {
     /// and returns the updated state (`JIT_WARMUP_THRESHOLD == 8` when ready to claim compilation!).
     #[inline]
     pub fn note_warmup_call(&self, entry_pc: u32) -> u8 {
+        if self.module_rx_entry_ptr.load(Ordering::Relaxed) != 0 {
+            return JIT_STATE_READY;
+        }
+        if let Some(first) = self.func_jit_slots.first() {
+            let c = first.calls.load(Ordering::Relaxed);
+            if c < 32_768 {
+                first.calls.fetch_add(1, Ordering::Relaxed);
+            }
+        }
         let Some(idx) = self.func_slot_index_for_pc(entry_pc) else {
             return 0;
         };
@@ -1638,6 +1671,29 @@ impl CodeModule {
             }
         }
         false
+    }
+
+    /// Module-size-proportional cluster tier-up: avoids compiling multi-thousand-instruction
+    /// cold boot/stdlib modules after only 8 calls while keeping <= 192-insn modules at 8 calls.
+    #[inline]
+    pub fn try_claim_cluster_tierup(&self) -> bool {
+        if self.module_rx_entry_ptr.load(Ordering::Acquire) != 0 {
+            return false;
+        }
+        let n = self.insns.len();
+        if n == 0 || n > 2_048 {
+            return false;
+        }
+        if n > 192 {
+            let Some(first) = self.func_jit_slots.first() else {
+                return false;
+            };
+            let min_calls = (n as u32).saturating_mul(4);
+            if first.calls.load(Ordering::Relaxed) < min_calls {
+                return false;
+            }
+        }
+        self.try_claim_warmup_compile()
     }
 
     /// Publishes the sealed native RX entry pointer (`rx_ptr`) and pins `keepalive` inside `CodeModule`
@@ -1691,7 +1747,30 @@ impl CodeModule {
             .find(|r| r.name_atom == rec_name_atom)
     }
 
+    #[inline]
+    fn functions_are_sorted(&self) -> bool {
+        let Some(first) = self.func_jit_slots.first() else {
+            return false;
+        };
+        match first.sorted_cache.load(Ordering::Relaxed) {
+            1 => true,
+            2 => false,
+            _ => {
+                let sorted = self.functions.is_sorted_by_key(|f| f.func_info_pc)
+                    && self.functions.is_sorted_by_key(|f| f.entry_pc);
+                first
+                    .sorted_cache
+                    .store(if sorted { 1 } else { 2 }, Ordering::Relaxed);
+                sorted
+            }
+        }
+    }
+
     pub fn function_containing_pc(&self, pc: u32) -> Option<&FunctionDesc> {
+        if self.functions_are_sorted() {
+            let idx = self.functions.partition_point(|f| f.func_info_pc <= pc);
+            return (idx > 0).then(|| &self.functions[idx - 1]);
+        }
         let mut best: Option<&FunctionDesc> = None;
         for f in &*self.functions {
             if f.func_info_pc <= pc {

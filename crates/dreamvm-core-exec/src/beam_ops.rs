@@ -11,6 +11,7 @@ use dreamvm_core_actor::{
 };
 use dreamvm_core_bif::{BifErr, CoreBifEnv, CoreBifRegistry, RegionOwnerBifExt};
 use dreamvm_core_code::{
+    BIF_IC_HOST_INTERCEPT, BIF_IC_NOT_FOUND, BIF_IC_PURE_BEAM, BIF_IC_UNRESOLVED,
     BS_START_PC24_NO_FAIL, BS_START_PC24_RESUME, BifIC, BifSiteDesc, BsCreateSegOp, BsGeneralOp,
     CALL_FRAME_BEAM_MARKER, CLOSURE_FLAG_HAS_MOD_ID, CallFrame, CodeModule, CodeServer,
     ExportLookup, FAULT_BAD_BS_MATCH, FAULT_BAD_INSN, FAULT_MAX_HEAP_KILLED,
@@ -40,18 +41,91 @@ use dreamvm_core_heap::term_cmp::{collect_map_pairs, map_get_general, map_key_cm
 use dreamvm_core_heap::{OriginAlloc, Processes, RegionOwner};
 use dreamvm_core_word::{
     ATOM_BADARG, ATOM_BADARITH, ATOM_BADARITY, ATOM_BADFUN, ATOM_BADKEY, ATOM_BADMAP,
-    ATOM_BADRECORD, ATOM_ERROR, ATOM_EXIT, ATOM_EXIT_UPPER, ATOM_FALSE, ATOM_THROW, ATOM_TRUE,
-    ATOM_UNDEF, ATOM_UNDEFINED, AtomTable, BrandWord, CLOSURE_FLAG_EXT_FUN, CLOSURE_FLAG_WIRE_FUN,
-    EMPTY_TUPLE_RAW, HDR_BIG_INT, HDR_CLOSURE, HDR_FLATMAP, HDR_FLOAT, HDR_HAMT_NODE, HDR_HEAP_BIN,
-    HDR_KEY_TUPLE, HDR_LOCAL_REF, HDR_NATIVE_REC, HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK,
-    HDR_TUPLE, RawWord, SMALL_MAX, SMALL_MIN, SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_MASK,
-    TAG_SMALL, TAG_TUPLE,
+    ATOM_BADRECORD, ATOM_ERLANG, ATOM_ERROR, ATOM_EXIT, ATOM_EXIT_UPPER, ATOM_FALSE, ATOM_THROW,
+    ATOM_TRUE, ATOM_UNDEF, ATOM_UNDEFINED, AtomTable, BrandWord, CLOSURE_FLAG_EXT_FUN,
+    CLOSURE_FLAG_WIRE_FUN, EMPTY_TUPLE_RAW, HDR_BIG_INT, HDR_CLOSURE, HDR_FLATMAP, HDR_FLOAT,
+    HDR_HAMT_NODE, HDR_HEAP_BIN, HDR_KEY_TUPLE, HDR_LOCAL_REF, HDR_NATIVE_REC, HDR_REFC_BIN,
+    HDR_SUB_BIN, HDR_SUBTAG_MASK, HDR_TUPLE, RawWord, SMALL_MAX, SMALL_MIN, SPACE_YOUNG, TAG_BOXED,
+    TAG_CONS, TAG_MASK, TAG_SMALL, TAG_TUPLE,
 };
 
 use crate::cluster::{KernelTurnCtx, try_eval_kernel_bif};
 use crate::interp::{
     InterpTurnEnv, exceeds_max_heap_kill, gc_turn_roots, gc_turn_roots_full, run_turn,
 };
+
+const BIF_SLOT_ERL_T2B: usize = 0x7FFF_0001;
+const BIF_SLOT_ERL_B2T: usize = 0x7FFF_0002;
+const BIF_SLOT_ERL_BIN2ATOM: usize = 0x7FFF_0003;
+
+#[inline(always)]
+fn is_erlang_atom(atoms: &AtomTable, atom_id: u32) -> bool {
+    atom_id == ATOM_ERLANG || atoms.eq_str(atom_id, "erlang")
+}
+
+#[inline]
+fn resolve_special_bif_slot(
+    atoms: &AtomTable,
+    mod_atom: u32,
+    fun_atom: u32,
+    arity: u8,
+) -> Option<usize> {
+    if is_erlang_atom(atoms, mod_atom)
+        && (arity == 1 || arity == 2)
+        && let Some(Some(special)) = atoms.with_str(fun_atom, |fname| match (fname, arity) {
+            ("term_to_binary", 1 | 2) => Some(BIF_SLOT_ERL_T2B),
+            ("binary_to_term", 1 | 2) => Some(BIF_SLOT_ERL_B2T),
+            ("binary_to_atom" | "binary_to_existing_atom", 1) => Some(BIF_SLOT_ERL_BIN2ATOM),
+            _ => None,
+        })
+    {
+        return Some(special);
+    }
+    CoreBifRegistry::resolve_atoms(atoms, mod_atom, fun_atom, arity)
+}
+
+#[inline]
+fn classify_host_intercept(
+    atoms: &AtomTable,
+    mod_atom: u32,
+    fun_atom: u32,
+    arity: u8,
+) -> Option<bool> {
+    if is_erlang_atom(atoms, mod_atom) {
+        return Some(true);
+    }
+    atoms
+        .with_pair_str(mod_atom, fun_atom, |mname, fname| match mname {
+            "erlang" | "erts_internal" | "records" | "dreamvm_user_io" | "erts_code_purger"
+            | "dreamvm_internal" => Some(true),
+            "application" => None,
+            "auth" => Some(matches!(
+                (fname, arity),
+                ("get_cookie", 0 | 1) | ("set_cookie", 1 | 2)
+            )),
+            "code" => Some(
+                matches!(
+                    (fname, arity),
+                    ("soft_purge" | "purge" | "is_module_native", 1)
+                ) || is_host_boot_bif_name("code", fname, arity),
+            ),
+            "erl_prim_loader" => Some(is_host_boot_bif_name("erl_prim_loader", fname, arity)),
+            "init" => Some(is_host_boot_bif_name("init", fname, arity)),
+            "io" => Some(arity == 0 && fname == "printable_range"),
+            "prim_tty" => Some(is_host_boot_bif_name("prim_tty", fname, arity)),
+            "net_kernel" => Some(matches!(
+                (fname, arity),
+                ("dflag_unicode_io", 1)
+                    | ("connect_node", 1)
+                    | ("monitor_nodes", 1 | 2)
+                    | ("longnames", 0)
+                    | ("get_net_ticktime", 0)
+                    | ("set_net_ticktime", 1 | 2)
+            )),
+            _ => Some(false),
+        })
+        .unwrap_or(Some(false))
+}
 
 #[inline]
 pub fn is_ext_call_native_bif(
@@ -60,69 +134,64 @@ pub fn is_ext_call_native_bif(
     atoms: Option<&AtomTable>,
     code_server: Option<&CodeServer>,
 ) -> bool {
-    let in_table = match module.bif_ics.get(ext.bif_ic_idx as usize) {
-        Some(bic) => match bic.probe_slot() {
-            Some(opt) => opt.is_some(),
-            None => {
-                if let Some(a) = atoms {
-                    let r =
-                        CoreBifRegistry::resolve_atoms(a, ext.mod_atom, ext.fun_atom, ext.arity);
-                    bic.populate_slot(r);
-                    r.is_some()
-                } else {
-                    false
-                }
+    if let Some(bic) = module.bif_ics.get(ext.bif_ic_idx as usize) {
+        match bic.raw_state() {
+            s if s < BIF_IC_PURE_BEAM => return true,
+            BIF_IC_HOST_INTERCEPT => return true,
+            BIF_IC_PURE_BEAM => return false,
+            BIF_IC_NOT_FOUND => {
+                let Some(a) = atoms else {
+                    return false;
+                };
+                return match classify_host_intercept(a, ext.mod_atom, ext.fun_atom, ext.arity) {
+                    Some(true) => {
+                        bic.store_raw_state(BIF_IC_HOST_INTERCEPT);
+                        true
+                    }
+                    Some(false) => {
+                        bic.store_raw_state(BIF_IC_PURE_BEAM);
+                        false
+                    }
+                    None => !code_server.is_some_and(|cs| cs.has_real_application_controller()),
+                };
             }
-        },
-        None => false,
-    };
-    if in_table {
-        return true;
+            _ => {
+                let _ = BIF_IC_UNRESOLVED;
+                let Some(a) = atoms else {
+                    return false;
+                };
+                if let Some(slot) =
+                    resolve_special_bif_slot(a, ext.mod_atom, ext.fun_atom, ext.arity)
+                {
+                    bic.store_raw_state(slot as u64);
+                    return true;
+                }
+                return match classify_host_intercept(a, ext.mod_atom, ext.fun_atom, ext.arity) {
+                    Some(true) => {
+                        bic.store_raw_state(BIF_IC_HOST_INTERCEPT);
+                        true
+                    }
+                    Some(false) => {
+                        bic.store_raw_state(BIF_IC_PURE_BEAM);
+                        false
+                    }
+                    None => {
+                        bic.store_raw_state(BIF_IC_NOT_FOUND);
+                        !code_server.is_some_and(|cs| cs.has_real_application_controller())
+                    }
+                };
+            }
+        }
     }
     let Some(a) = atoms else {
         return false;
     };
-    let Some(mname) = a.resolve(ext.mod_atom) else {
-        return false;
-    };
-    match mname.as_str() {
-        "erlang" | "erts_internal" | "records" | "dreamvm_user_io" | "erts_code_purger"
-        | "dreamvm_internal" => true,
-        "auth" => a.resolve(ext.fun_atom).is_some_and(|fname| {
-            matches!(
-                (fname.as_str(), ext.arity),
-                ("get_cookie", 0 | 1) | ("set_cookie", 1 | 2)
-            )
-        }),
-        "application" => !code_server.is_some_and(|cs| cs.has_real_application_controller()),
-        "code" => a.resolve(ext.fun_atom).is_some_and(|fname| {
-            matches!(
-                (fname.as_str(), ext.arity),
-                ("soft_purge" | "purge" | "is_module_native", 1)
-            ) || is_host_boot_bif_name("code", &fname, ext.arity)
-        }),
-        "erl_prim_loader" => a
-            .resolve(ext.fun_atom)
-            .is_some_and(|fname| is_host_boot_bif_name("erl_prim_loader", &fname, ext.arity)),
-        "init" => a
-            .resolve(ext.fun_atom)
-            .is_some_and(|fname| is_host_boot_bif_name("init", &fname, ext.arity)),
-        "io" => ext.arity == 0 && a.resolve(ext.fun_atom).as_deref() == Some("printable_range"),
-        "prim_tty" => a
-            .resolve(ext.fun_atom)
-            .is_some_and(|fname| is_host_boot_bif_name("prim_tty", &fname, ext.arity)),
-        "net_kernel" => a.resolve(ext.fun_atom).is_some_and(|fname| {
-            matches!(
-                (fname.as_str(), ext.arity),
-                ("dflag_unicode_io", 1)
-                    | ("connect_node", 1)
-                    | ("monitor_nodes", 1 | 2)
-                    | ("longnames", 0)
-                    | ("get_net_ticktime", 0)
-                    | ("set_net_ticktime", 1 | 2)
-            )
-        }),
-        _ => false,
+    if resolve_special_bif_slot(a, ext.mod_atom, ext.fun_atom, ext.arity).is_some() {
+        return true;
+    }
+    match classify_host_intercept(a, ext.mod_atom, ext.fun_atom, ext.arity) {
+        Some(flag) => flag,
+        None => !code_server.is_some_and(|cs| cs.has_real_application_controller()),
     }
 }
 
@@ -941,64 +1010,59 @@ pub fn try_eval_core_bif_ic(
     if arity == 1
         && let Some(&arg0) = args_raw.first()
         && let Some((_, bit_off, bit_lim)) = read_mctx_fields(env.heap, arg0)
-        && atoms.resolve(mod_atom).as_deref() == Some("erlang")
-        && let Some(fname) = atoms.resolve(fun_atom)
+        && is_erlang_atom(atoms, mod_atom)
     {
         let rem_bits = bit_lim.saturating_sub(bit_off);
-        match fname.as_str() {
-            "byte_size" => return Some(Ok(RawWord::small(((rem_bits + 7) >> 3) as i64))),
-            "bit_size" => return Some(Ok(RawWord::small(rem_bits as i64))),
-            "is_bitstring" => return Some(Ok(RawWord::atom(ATOM_TRUE))),
-            "is_binary" => {
-                let b = if (rem_bits & 7) == 0 {
-                    ATOM_TRUE
-                } else {
-                    ATOM_FALSE
-                };
-                return Some(Ok(RawWord::atom(b)));
-            }
-            _ => {}
-        }
-    }
-    if atoms.resolve(mod_atom).as_deref() == Some("erlang")
-        && let Some(fname) = atoms.resolve(fun_atom)
-    {
-        if arity == 1
-            && matches!(fname.as_str(), "binary_to_atom" | "binary_to_existing_atom")
-            && env
-                .code_server
-                .and_then(|cs| cs.get_active(mod_atom))
-                .is_some()
+        if let Some(mctx_ans) = atoms.with_str(fun_atom, |fname| match fname {
+            "byte_size" => Some(RawWord::small(((rem_bits + 7) >> 3) as i64)),
+            "bit_size" => Some(RawWord::small(rem_bits as i64)),
+            "is_bitstring" => Some(RawWord::atom(ATOM_TRUE)),
+            "is_binary" => Some(RawWord::atom(if (rem_bits & 7) == 0 {
+                ATOM_TRUE
+            } else {
+                ATOM_FALSE
+            })),
+            _ => None,
+        }) && let Some(val) = mctx_ans
         {
-            return None;
-        }
-        if fname == "term_to_binary" && (arity == 1 || arity == 2) {
-            return Some(
-                eval_term_to_binary_with_funs(env, atoms, arity, args_raw)
-                    .map_err(|(e, c)| CoreBifFailure::Fast(e, c)),
-            );
-        }
-        if fname == "binary_to_term" && (arity == 1 || arity == 2) {
-            return Some(
-                eval_binary_to_term_core(env, atoms, arity, args_raw)
-                    .map_err(|(e, c)| CoreBifFailure::Fast(e, c)),
-            );
+            return Some(Ok(val));
         }
     }
     let slot = if let Some(ic) = bif_ic {
         match ic.probe_slot() {
             Some(cached) => cached?,
             None => {
-                let resolved = CoreBifRegistry::resolve_atoms(atoms, mod_atom, fun_atom, arity);
+                let resolved = resolve_special_bif_slot(atoms, mod_atom, fun_atom, arity);
                 ic.populate_slot(resolved);
                 resolved?
             }
         }
     } else {
-        CoreBifRegistry::resolve_atoms(atoms, mod_atom, fun_atom, arity)?
+        resolve_special_bif_slot(atoms, mod_atom, fun_atom, arity)?
     };
 
-    eval_core_bif_slot(env, atoms, slot, args_raw)
+    match slot {
+        BIF_SLOT_ERL_T2B => Some(
+            eval_term_to_binary_with_funs(env, atoms, arity, args_raw)
+                .map_err(|(e, c)| CoreBifFailure::Fast(e, c)),
+        ),
+        BIF_SLOT_ERL_B2T => Some(
+            eval_binary_to_term_core(env, atoms, arity, args_raw)
+                .map_err(|(e, c)| CoreBifFailure::Fast(e, c)),
+        ),
+        BIF_SLOT_ERL_BIN2ATOM => {
+            if env
+                .code_server
+                .and_then(|cs| cs.get_active(mod_atom))
+                .is_some()
+            {
+                return None;
+            }
+            let raw_slot = CoreBifRegistry::resolve_atoms(atoms, mod_atom, fun_atom, arity)?;
+            eval_core_bif_slot(env, atoms, raw_slot, args_raw)
+        }
+        _ => eval_core_bif_slot(env, atoms, slot, args_raw),
+    }
 }
 
 pub fn bif_err_to_reason_word(
@@ -1068,14 +1132,34 @@ pub fn eval_bif_site_with_kernel(
         };
     }
 
-    let mod_str = env.atoms.and_then(|t| t.resolve(site.mod_atom));
-    let fun_str = env.atoms.and_then(|t| t.resolve(site.fun_atom));
-    let (Some(m_name), Some(f_name)) = (mod_str.as_deref(), fun_str.as_deref()) else {
+    let Some(atoms) = env.atoms else {
         return Err(RawWord::atom(ATOM_BADARG));
     };
-    if m_name != "erlang" {
-        return Err(RawWord::atom(ATOM_UNDEF));
+    if !is_erlang_atom(atoms, site.mod_atom) {
+        return if site.mod_atom == 0 || atoms.with_str(site.mod_atom, |_| ()).is_none() {
+            Err(RawWord::atom(ATOM_BADARG))
+        } else {
+            Err(RawWord::atom(ATOM_UNDEF))
+        };
     }
+    let mut inline_fun = [0u8; 64];
+    let mut inline_len = 0usize;
+    let mut heap_fun: Option<String> = None;
+    let found_fun = atoms.with_str(site.fun_atom, |s| {
+        if s.len() <= inline_fun.len() {
+            inline_fun[..s.len()].copy_from_slice(s.as_bytes());
+            inline_len = s.len();
+        } else {
+            heap_fun = Some(s.to_owned());
+        }
+    });
+    if found_fun.is_none() {
+        return Err(RawWord::atom(ATOM_BADARG));
+    }
+    let f_name: &str = match &heap_fun {
+        Some(s) => s.as_str(),
+        None => core::str::from_utf8(&inline_fun[..inline_len]).unwrap_or(""),
+    };
 
     if f_name == "is_process_alive"
         && site.arity == 1
@@ -2328,13 +2412,7 @@ fn exec_call_fun_impl<'code>(
         let fun_atom = packed as u32;
         if let Some(cs) = env.code_server
             && cs.has_autoload_candidate(mod_atom)
-            && !is_native_bif_mfa_with_cs(
-                env.atoms,
-                Some(cs),
-                mod_atom,
-                fun_atom,
-                call_arity,
-            )
+            && !is_native_bif_mfa_with_cs(env.atoms, Some(cs), mod_atom, fun_atom, call_arity)
         {
             *env.pc = pc as u32;
             *env.reductions_left = 0;
@@ -2344,7 +2422,7 @@ fn exec_call_fun_impl<'code>(
                 payload: dreamvm_core_code::pack_autoload_trap_payload(mod_atom),
             });
         }
-        let saved_n = (call_arity as usize).max(4).min(NUM_X_REGS);
+        let saved_n = (call_arity as usize).clamp(4, NUM_X_REGS);
         let mut prev_regs = [RawWord::nil(); NUM_X_REGS];
         prev_regs[..saved_n].copy_from_slice(&env.regs[..saved_n]);
         let saved_tail = tail_dealloc.map(|drop_w| {
@@ -2848,9 +2926,30 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
 
     // Intercept special control & process-kernel BIFs (`erlang:apply/2,3`, `error/1,2,3`, `throw/1`,
     // `exit/1,2`, `spawn*`, `monitor/2,3`, `demonitor/1,2`, `link/1`, `unlink/1`, `process_flag/2`).
-    let is_erlang = env.atoms.and_then(|t| t.resolve(mod_atom)).as_deref() == Some("erlang");
-    if is_erlang && let Some(fname) = env.atoms.and_then(|t| t.resolve(fun_atom)) {
-        match (fname.as_str(), arity) {
+    let is_erlang = env.atoms.is_some_and(|t| is_erlang_atom(t, mod_atom));
+    let mut inline_fname = [0u8; 64];
+    let mut inline_fname_len = 0usize;
+    let mut heap_fname: Option<String> = None;
+    let has_fname = is_erlang
+        && env
+            .atoms
+            .and_then(|t| {
+                t.with_str(fun_atom, |s| {
+                    if s.len() <= inline_fname.len() {
+                        inline_fname[..s.len()].copy_from_slice(s.as_bytes());
+                        inline_fname_len = s.len();
+                    } else {
+                        heap_fname = Some(s.to_owned());
+                    }
+                })
+            })
+            .is_some();
+    if has_fname {
+        let fname: &str = match &heap_fname {
+            Some(s) => s.as_str(),
+            None => core::str::from_utf8(&inline_fname[..inline_fname_len]).unwrap_or(""),
+        };
+        match (fname, arity) {
             ("apply", 2) => {
                 let fun_w = env.regs[0];
                 let list_w = env.regs[1];
@@ -3158,7 +3257,7 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
             }
             ("fun_info", 1 | 2) | ("fun_to_list" | "fun_info_mfa", 1) => {
                 *reds = reds.saturating_sub(1);
-                return match eval_fun_info_or_to_list(env, pc, *reds, fname.as_str(), arity) {
+                return match eval_fun_info_or_to_list(env, pc, *reds, fname, arity) {
                     Ok(val) => finish_bif_call_return(env, pc, *reds, val, is_tail, kctx),
                     Err(handler_or_out) => handler_or_out.map(Some),
                 };
@@ -3344,8 +3443,7 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
             }
             _ => {
                 if let Some(kc) = kctx.as_deref_mut()
-                    && let Some(kres) =
-                        try_eval_kernel_bif(env, kc, pc, reds, fname.as_str(), arity)
+                    && let Some(kres) = try_eval_kernel_bif(env, kc, pc, reds, fname, arity)
                 {
                     *reds = reds.saturating_sub(1);
                     return match kres {
@@ -7561,12 +7659,28 @@ fn is_host_boot_bif_name(mname: &str, fname: &str, arity: u8) -> bool {
             | ("io", "printable_range", 0)
             | ("prim_tty", "isatty", 1)
             | ("prim_tty", "tty_create", 1)
-            | ("prim_tty", "tty_init" | "tty_select" | "tty_is_open" | "write_nif", 2)
-            | ("prim_tty", "setlocale" | "tty_encoding" | "tty_window_size", 1)
+            | (
+                "prim_tty",
+                "tty_init" | "tty_select" | "tty_is_open" | "write_nif",
+                2
+            )
+            | (
+                "prim_tty",
+                "setlocale" | "tty_encoding" | "tty_window_size",
+                1
+            )
             | ("prim_tty", "read_nif", 3)
             | ("prim_tty", "isprint" | "wcwidth" | "wcswidth", 1)
-            | ("prim_tty", "sizeof_wchar" | "setupterm_nif" | "tinfo_nif", 0)
-            | ("prim_tty", "tigetnum_nif" | "tigetflag_nif" | "tigetstr_nif", 1)
+            | (
+                "prim_tty",
+                "sizeof_wchar" | "setupterm_nif" | "tinfo_nif",
+                0
+            )
+            | (
+                "prim_tty",
+                "tigetnum_nif" | "tigetflag_nif" | "tigetstr_nif",
+                1
+            )
             | ("prim_tty", "tputs_nif", 2)
             | ("code", "ensure_loaded", 1)
             | ("code", "ensure_modules_loaded", 1)
@@ -8085,13 +8199,14 @@ fn eval_finish_loading_bif(
         return Ok(RawWord::atom(dreamvm_core_word::ATOM_OK));
     }
 
-    let mut entries: Vec<(
+    type PreparedEntry = (
         dreamvm_core_heap::cold_resources::ColdHandleId,
         u32,
         [u8; 16],
         bool,
         Option<Vec<u8>>,
-    )> = Vec::with_capacity(ids.len());
+    );
+    let mut entries: Vec<PreparedEntry> = Vec::with_capacity(ids.len());
     for id in ids {
         let Some(info) =
             cs.resources
@@ -8470,7 +8585,11 @@ fn try_eval_host_boot_bif(
             Some(Ok(RawWord::atom(ATOM_FALSE)))
         }
         ("prim_tty", "tty_create", 1) => {
-            let is_stderr = match env.regs[0].as_atom().and_then(|a| atoms.resolve(a)).as_deref() {
+            let is_stderr = match env.regs[0]
+                .as_atom()
+                .and_then(|a| atoms.resolve(a))
+                .as_deref()
+            {
                 Some("stderr") => true,
                 Some("stdout") => false,
                 _ => {
@@ -8509,7 +8628,10 @@ fn try_eval_host_boot_bif(
         ("prim_tty", "tty_is_open", 2) => Some(Ok(RawWord::atom(ATOM_TRUE))),
         ("prim_tty", "tty_window_size", 1) => {
             let enotsup = RawWord::atom(atoms.intern("enotsup"));
-            Some(Ok(alloc_tuple_gc(env, &[RawWord::atom(ATOM_ERROR), enotsup])))
+            Some(Ok(alloc_tuple_gc(
+                env,
+                &[RawWord::atom(ATOM_ERROR), enotsup],
+            )))
         }
         ("prim_tty", "tty_select", 2) => {
             let tty_w = env.regs[0];
@@ -8552,8 +8674,7 @@ fn try_eval_host_boot_bif(
         }
         ("prim_tty", "read_nif", 3) => {
             use std::io::Read;
-            let max_n = env
-                .regs[2]
+            let max_n = env.regs[2]
                 .as_small()
                 .map(|n| n.clamp(1, 1024) as usize)
                 .unwrap_or(1024);
@@ -8561,7 +8682,10 @@ fn try_eval_host_boot_bif(
             match std::io::stdin().read(&mut buf) {
                 Ok(0) | Err(_) => {
                     let closed = RawWord::atom(atoms.intern("closed"));
-                    Some(Ok(alloc_tuple_gc(env, &[RawWord::atom(ATOM_ERROR), closed])))
+                    Some(Ok(alloc_tuple_gc(
+                        env,
+                        &[RawWord::atom(ATOM_ERROR), closed],
+                    )))
                 }
                 Ok(n) => {
                     let tty_w = env.regs[0];
@@ -8651,14 +8775,20 @@ fn try_eval_host_boot_bif(
             let cols = (bytes.len() / 4) as i64;
             Some(Ok(alloc_tuple_gc(
                 env,
-                &[RawWord::atom(dreamvm_core_word::ATOM_OK), RawWord::small(cols)],
+                &[
+                    RawWord::atom(dreamvm_core_word::ATOM_OK),
+                    RawWord::small(cols),
+                ],
             )))
         }
         ("prim_tty", "setupterm_nif" | "tinfo_nif", 0)
         | ("prim_tty", "tigetnum_nif" | "tigetstr_nif", 1)
         | ("prim_tty", "tputs_nif", 2) => {
             let enotsup = RawWord::atom(atoms.intern("enotsup"));
-            Some(Ok(alloc_tuple_gc(env, &[RawWord::atom(ATOM_ERROR), enotsup])))
+            Some(Ok(alloc_tuple_gc(
+                env,
+                &[RawWord::atom(ATOM_ERROR), enotsup],
+            )))
         }
         ("prim_tty", "tigetflag_nif", 1) => Some(Ok(RawWord::atom(ATOM_FALSE))),
         ("code", "ensure_loaded", 1) => {

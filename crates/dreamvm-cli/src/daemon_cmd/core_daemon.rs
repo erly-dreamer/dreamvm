@@ -248,19 +248,21 @@ fn run_core_node_inner(
         }
         node.enable_auto_beam_spawn();
 
+        let epmd_is_embedded = epmd_lease
+            .as_ref()
+            .is_some_and(|lease| lease.ownership() == EpmdOwnership::Embedded);
         let node_arc = Arc::new(node);
-        runtime.block_on(async {
+        let bound = runtime.block_on(async {
             if let Some(port) = config.dist.erl_dist_port.or(args.listen_port) {
                 node_arc
                     .listen(SocketAddr::from(([0, 0, 0, 0], port)))
                     .await
-                    .map(|_| ())
                     .map_err(|e| DaemonError::load(format!("dist listen failed: {e}")))
             } else if let Some((lo, hi)) = config.dist.port_range {
                 let mut last_err = None;
                 for p in lo..=hi {
                     match node_arc.listen(SocketAddr::from(([0, 0, 0, 0], p))).await {
-                        Ok(_) => return Ok(()),
+                        Ok(addr) => return Ok(addr),
                         Err(e) => last_err = Some(e),
                     }
                 }
@@ -274,7 +276,6 @@ fn run_core_node_inner(
                 node_arc
                     .listen(SocketAddr::from(([0, 0, 0, 0], 0)))
                     .await
-                    .map(|_| ())
                     .map_err(|e| DaemonError::load(format!("dist listen failed: {e}")))
             }
         })?;
@@ -284,6 +285,22 @@ fn run_core_node_inner(
                 CoreDistributionRuntime::start_arc(Arc::clone(&node_arc), epmd_lease)
             })
             .map_err(|e| DaemonError::load(format!("dist runtime startup failed: {e}")))?;
+        if let Some(fixed_port) = config.dist.erl_dist_port {
+            daemon_note!(
+                "dreamvm daemon: {qualified_name} listening on dist port {bound} \
+                 (ERL_DIST_PORT={fixed_port}; EPMD bypassed -- peers connect directly)"
+            );
+        } else {
+            let epmd_kind = if epmd_is_embedded {
+                "embedded EPMD"
+            } else {
+                "external EPMD"
+            };
+            daemon_note!(
+                "dreamvm daemon: {qualified_name} listening on dist port {bound}, \
+                 registered with {epmd_kind} at {epmd_addr}"
+            );
+        }
         vm.set_local_node_identity(qualified_name, node_arc.creation());
         let _pg = install_core_vm_subsystems(
             &vm,
@@ -1039,10 +1056,15 @@ fn run_core_start_apps(
     }
 
     let mut instructions: Vec<BootInstruction> = Vec::new();
+    let mut started_synthetic_ac = false;
 
     if !boot_script_ran {
         let tmp_atoms = Arc::new(dreamvm_atom_table::AtomTable::new(4096));
         if let Ok(keys) = kernel_app_keys_from_code_path(code_path, &tmp_atoms) {
+            started_synthetic_ac = true;
+            if !apps.iter().any(|a| a == "kernel") {
+                apps.insert(0, "kernel".to_owned());
+            }
             let packed = pack_app_descriptor_etf("kernel", &keys, &tmp_atoms)
                 .map_err(|e| DaemonError::load(e.to_string()))?;
             instructions.push(BootInstruction::KernelProcess(KernelProcessEntry {
@@ -1086,6 +1108,31 @@ fn run_core_start_apps(
             function: Atom::from_utf8(b"ensure_application_started").expect("static atom"),
             args: vec![EtfTerm::Atom(app_atom)],
         }));
+        if started_synthetic_ac && app == "kernel" {
+            let dir_terms: Vec<EtfTerm> = code_path
+                .get_path()
+                .iter()
+                .map(|dir| {
+                    let bytes: Vec<EtfTerm> = dir
+                        .to_string_lossy()
+                        .bytes()
+                        .map(EtfTerm::SmallInteger)
+                        .collect();
+                    EtfTerm::List {
+                        elements: bytes,
+                        tail: Box::new(EtfTerm::Nil),
+                    }
+                })
+                .collect();
+            instructions.push(BootInstruction::Apply(ApplyEntry {
+                module: Atom::from_utf8(b"code").expect("static atom"),
+                function: Atom::from_utf8(b"add_pathsz").expect("static atom"),
+                args: vec![EtfTerm::List {
+                    elements: dir_terms,
+                    tail: Box::new(EtfTerm::Nil),
+                }],
+            }));
+        }
     }
 
     if has_distributed {
