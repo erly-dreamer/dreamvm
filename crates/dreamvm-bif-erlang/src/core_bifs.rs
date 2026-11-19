@@ -1107,6 +1107,115 @@ fn impl_erlang_system_flag_2<'call>(
             }
             call.return_i64(233)
         }
+        "system_logger" => {
+            let Some(arg1) = args.get(1) else {
+                return call.raise(CompatExceptionSpec::Badarg);
+            };
+            let valid = arg1.is_pid()
+                || matches!(
+                    arg1.as_atom_str().as_deref(),
+                    Some("logger" | "undefined")
+                );
+            if !valid {
+                return call.raise(CompatExceptionSpec::Badarg);
+            }
+            call.return_atom_str("logger")
+        }
+        "scheduler_wall_time" => {
+            let Some(b) = args.get(1).and_then(|t| t.as_atom_str()) else {
+                return call.raise(CompatExceptionSpec::Badarg);
+            };
+            if !matches!(b.as_str(), "true" | "false") {
+                return call.raise(CompatExceptionSpec::Badarg);
+            }
+            call.return_atom_str("false")
+        }
+        "microstate_accounting" => {
+            let Some(b) = args.get(1).and_then(|t| t.as_atom_str()) else {
+                return call.raise(CompatExceptionSpec::Badarg);
+            };
+            if !matches!(b.as_str(), "true" | "false" | "reset") {
+                return call.raise(CompatExceptionSpec::Badarg);
+            }
+            call.return_atom_str("false")
+        }
+        "multi_scheduling" => {
+            match args.get(1).and_then(|t| t.as_atom_str()).as_deref() {
+                Some("block") => call.return_atom_str("blocked"),
+                Some("block_normal") => call.return_atom_str("blocked_normal"),
+                Some("unblock" | "unblock_normal") => call.return_atom_str("enabled"),
+                _ => call.raise(CompatExceptionSpec::Badarg),
+            }
+        }
+        "dirty_cpu_schedulers_online" => {
+            let Some(n) = args.get(1).and_then(|t| t.as_i64()).filter(|&n| n >= 1) else {
+                return call.raise(CompatExceptionSpec::Badarg);
+            };
+            let _ = n;
+            call.return_i64(2)
+        }
+        "outstanding_system_requests_limit" => {
+            let Some(n) = args
+                .get(1)
+                .and_then(|t| t.as_i64())
+                .filter(|&n| (1..=((1 << 27) - 1)).contains(&n))
+            else {
+                return call.raise(CompatExceptionSpec::Badarg);
+            };
+            let _ = n;
+            call.return_i64(16_384)
+        }
+        "max_heap_size" => {
+            let Some(arg1) = args.get(1) else {
+                return call.raise(CompatExceptionSpec::Badarg);
+            };
+            let valid = arg1.is_map() || arg1.as_i64().is_some_and(|n| n >= 0);
+            if !valid {
+                return call.raise(CompatExceptionSpec::Badarg);
+            }
+            call.return_built(|b| {
+                let pairs = [
+                    (b.atom_str("error_logger")?, b.atom_str("true")?),
+                    (b.atom_str("include_shared_binaries")?, b.atom_str("false")?),
+                    (b.atom_str("kill")?, b.atom_str("true")?),
+                    (b.atom_str("size")?, b.i64(0)?),
+                ];
+                b.map(&pairs)
+            })
+        }
+        "sequential_tracer" => {
+            let Some(arg1) = args.get(1) else {
+                return call.raise(CompatExceptionSpec::Badarg);
+            };
+            if !arg1.is_pid() && arg1.as_atom_str().as_deref() != Some("false") {
+                return call.raise(CompatExceptionSpec::Badarg);
+            }
+            call.return_atom_str("false")
+        }
+        "reset_seq_trace" => {
+            if args.get(1).and_then(|t| t.as_atom_str()).as_deref() != Some("true") {
+                return call.raise(CompatExceptionSpec::Badarg);
+            }
+            call.return_atom_str("true")
+        }
+        "trace_control_word" => {
+            let Some(n) = args
+                .get(1)
+                .and_then(|t| t.as_i64())
+                .filter(|&n| (0..=i64::from(u32::MAX)).contains(&n))
+            else {
+                return call.raise(CompatExceptionSpec::Badarg);
+            };
+            let _ = n;
+            call.return_i64(0)
+        }
+        "scheduler_bind_type" => {
+            if args.get(1).and_then(|t| t.as_atom_str()).is_none() {
+                return call.raise(CompatExceptionSpec::Badarg);
+            }
+            call.return_atom_str("unbound")
+        }
+        "cpu_topology" => call.return_atom_str("undefined"),
         "time_offset" => call.return_atom_str("final"),
         _ => call.raise(CompatExceptionSpec::Badarg),
     }

@@ -1688,29 +1688,25 @@ fn eval_dist_nodes_bif<'code>(
                 kv_pairs.push((RawWord::atom(atoms.intern("node_type")), nt_val));
             }
             kv_pairs.sort_by(|(ka, _), (kb, _)| ka.immediate_key_cmp(*kb));
-            let info_map_w = env
-                .heap
-                .with_heap_mut(|h| {
-                    let keys: Vec<RawWord> = kv_pairs.iter().map(|(k, _)| *k).collect();
-                    let vals: Vec<RawWord> = kv_pairs.iter().map(|(_, v)| *v).collect();
-                    let flags = dreamvm_core_heap::region::compute_key_tuple_flags(&keys);
-                    let kt = if keys.is_empty() {
-                        RawWord::EMPTY_TUPLE
-                    } else {
-                        h.overflow_mut().alloc_key_tuple(flags, &keys)
-                    };
-                    dreamvm_core_heap::flatmap::alloc_flatmap_with_descriptor_raw(
-                        h, flags, kt, &vals,
-                    )
+            let mut map_reloc = RawWord::atom(ATOM_UNDEFINED);
+            if let Some((Some(mw), ov)) = env.heap.with_heap_mut(|h| {
+                let keys: Vec<RawWord> = kv_pairs.iter().map(|(k, _)| *k).collect();
+                let vals: Vec<RawWord> = kv_pairs.iter().map(|(_, v)| *v).collect();
+                let flags = dreamvm_core_heap::region::compute_key_tuple_flags(&keys);
+                let kt = if keys.is_empty() {
+                    RawWord::EMPTY_TUPLE
+                } else {
+                    h.overflow_mut().alloc_key_tuple(flags, &keys)
+                };
+                dreamvm_core_heap::flatmap::alloc_flatmap_with_descriptor_raw(h, flags, kt, &vals)
                     .ok()
-                })
-                .flatten()
-                .unwrap_or_else(|| RawWord::atom(ATOM_UNDEFINED));
-            let mut map_reloc = info_map_w;
-            if env.heap.has_overflow() {
-                env.saved_words.push(map_reloc);
-                crate::interp::gc_turn_roots(env, None, 4);
-                map_reloc = env.saved_words.pop().unwrap_or(map_reloc);
+            }) {
+                map_reloc = mw;
+                if ov.is_some() {
+                    env.saved_words.push(map_reloc);
+                    crate::interp::gc_turn_roots(env, ov.as_ref(), 4);
+                    map_reloc = env.saved_words.pop().unwrap_or(map_reloc);
+                }
             }
             alloc_tuple_gc(env, &[RawWord::atom(a), map_reloc])
         } else {

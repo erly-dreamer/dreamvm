@@ -2712,26 +2712,32 @@ pub fn eval_nif_start_with_kernel(
     let fun_atom = fdesc.fun_atom;
     let arity = fdesc.arity;
     let bif_ic = env.module.bif_ics.get(bif_ic_idx);
-    let slot = if let Some(ic) = bif_ic {
+    let slot_opt = if let Some(ic) = bif_ic {
         match ic.probe_slot() {
-            Some(Some(s)) => s,
-            Some(None) => return Ok(Some(pc + 1)),
+            Some(resolved) => resolved,
             None => {
                 let resolved =
                     CoreBifRegistry::resolve_nif_stub_atoms(atoms, mod_atom, fun_atom, arity);
                 ic.populate_slot(resolved);
-                let Some(s) = resolved else {
-                    return Ok(Some(pc + 1));
-                };
-                s
+                resolved
             }
         }
     } else {
-        let Some(s) = CoreBifRegistry::resolve_nif_stub_atoms(atoms, mod_atom, fun_atom, arity)
-        else {
-            return Ok(Some(pc + 1));
-        };
-        s
+        CoreBifRegistry::resolve_nif_stub_atoms(atoms, mod_atom, fun_atom, arity)
+    };
+    let Some(slot) = slot_opt else {
+        if let (Some(mname), Some(fname)) = (atoms.resolve(mod_atom), atoms.resolve(fun_atom))
+            && mname == "prim_tty"
+            && let Some(hres) = try_eval_host_boot_bif(env, pc, reds, &mname, &fname, arity)
+        {
+            *reds = reds.saturating_sub(1);
+            return match hres {
+                Ok(val) => finish_bif_call_return(env, pc, *reds, val, true, kctx),
+                Err(Ok(handler_pc)) => Ok(Some(handler_pc)),
+                Err(Err(turn_out)) => Err(turn_out),
+            };
+        }
+        return Ok(Some(pc + 1));
     };
 
     let arity_u = (arity as usize).min(NUM_X_REGS);
