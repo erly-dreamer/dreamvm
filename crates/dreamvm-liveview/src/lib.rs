@@ -43,17 +43,18 @@ dreamvm_native::bif::bif_module!("dreamvm_liveview");
 pub mod html;
 
 use dreamvm_native::__private::core_bif::CoreBifEnv;
-use dreamvm_native::__private::core_heap::binary::{alloc_binary_raw, read_binary};
-use dreamvm_native::__private::core_heap::flatmap::{
-    MAX_FLATMAP_ARITY, alloc_flatmap_pairs_raw, alloc_flatmap_with_descriptor_raw,
+use dreamvm_native::__private::core_heap::binary::{
+    BinView, ON_HEAP_BIN_LIMIT, alloc_binary_raw, read_binary,
 };
+use dreamvm_native::__private::core_heap::flatmap::{MAX_FLATMAP_ARITY, find_atom_key_fast};
 use dreamvm_native::__private::core_heap::hamt::{alloc_empty_hamt_raw, hamt_get, hamt_insert_raw};
 use dreamvm_native::__private::core_heap::region::{
     OffHeapBinTable, TurnRead, compute_key_tuple_flags,
 };
 use dreamvm_native::__private::core_word::{
-    ATOM_FALSE, ATOM_TRUE, AtomTable, BrandWord, HDR_FLATMAP, HDR_HAMT_NODE, HDR_KEY_TUPLE,
-    HDR_SUBTAG_MASK, RawWord, SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_MASK, TAG_OVERFLOW,
+    ATOM_FALSE, ATOM_TRUE, AtomTable, BrandWord, HDR_BIG_INT, HDR_FLATMAP, HDR_HAMT_NODE,
+    HDR_HEAP_BIN, HDR_KEY_TUPLE, HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK, RawWord, SPACE_YOUNG,
+    TAG_BOXED, TAG_CONS, TAG_MASK, TAG_OVERFLOW,
 };
 use dreamvm_native::__private::nif::core_codec::{
     BeamDecode as CoreBeamDecode, BeamEncode as CoreBeamEncode, BifCtxSink, FlatMapFieldCache,
@@ -152,6 +153,17 @@ pub trait Field: Sized {
         Err(ViewError::InvalidField)
     }
 
+    /// Read a declared field directly from `TurnRead` with `TAG_OVERFLOW` spill support.
+    #[doc(hidden)]
+    fn read_core_ov<'a, 'turn>(
+        read: &'a TurnRead<'a, 'turn>,
+        _overflow: &'a [RawWord],
+        word: BrandWord<'turn>,
+        atoms: &'a AtomTable,
+    ) -> Result<Self, ViewError> {
+        Self::read_core(read, word, atoms)
+    }
+
     /// Encode a scalar assign field directly onto `CoreBifEnv` (`BifCtx`).
     #[doc(hidden)]
     fn encode_core<'call>(
@@ -183,6 +195,22 @@ impl Field for i64 {
         i64::decode_beam(&dec, word).map_err(|_| ViewError::InvalidField)
     }
 
+    fn read_core_ov<'a, 'turn>(
+        read: &'a TurnRead<'a, 'turn>,
+        overflow: &'a [RawWord],
+        word: BrandWord<'turn>,
+        atoms: &'a AtomTable,
+    ) -> Result<Self, ViewError> {
+        if let Some(small) = word.as_small() {
+            return Ok(small);
+        }
+        let raw = word.raw();
+        if (raw.0 & TAG_MASK) == TAG_BOXED {
+            return Self::read_core(read, word, atoms);
+        }
+        read_overflow_i64(overflow, raw).ok_or(ViewError::InvalidField)
+    }
+
     fn encode_core<'call>(
         &self,
         env: &mut CoreBifEnv<'_, 'call, '_>,
@@ -211,6 +239,18 @@ impl Field for String {
         _atoms: &'a AtomTable,
     ) -> Result<Self, ViewError> {
         let view = read_binary(read, word).ok_or(ViewError::InvalidField)?;
+        std::str::from_utf8(view.as_slice())
+            .map(str::to_owned)
+            .map_err(|_| ViewError::InvalidField)
+    }
+
+    fn read_core_ov<'a, 'turn>(
+        read: &'a TurnRead<'a, 'turn>,
+        overflow: &'a [RawWord],
+        word: BrandWord<'turn>,
+        _atoms: &'a AtomTable,
+    ) -> Result<Self, ViewError> {
+        let view = read_binary_ov(read, overflow, word.raw()).ok_or(ViewError::InvalidField)?;
         std::str::from_utf8(view.as_slice())
             .map(str::to_owned)
             .map_err(|_| ViewError::InvalidField)
@@ -274,10 +314,252 @@ fn lookup_atom_existing(atoms: &AtomTable, name: &str) -> Option<u32> {
     })
 }
 
-/// Direct zero-closure borrowed map reader over `TurnRead` (`HDR_FLATMAP` + `HDR_HAMT_NODE`).
+#[inline(always)]
+pub(crate) fn object_tail_ov<'a, 'turn>(
+    read: &TurnRead<'a, 'turn>,
+    overflow: &'a [RawWord],
+    raw: RawWord,
+    expected_ptr_tag: u64,
+) -> Option<&'a [RawWord]> {
+    let tag = raw.0 & TAG_MASK;
+    if tag == expected_ptr_tag {
+        read.space_slice(raw.0).get((raw.0 >> 5) as usize..)
+    } else if let Some((orig_tag, idx)) = raw.as_overflow_ref() {
+        core::hint::cold_path();
+        if orig_tag == expected_ptr_tag {
+            overflow.get(idx..)
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn read_overflow_i64(overflow: &[RawWord], raw: RawWord) -> Option<i64> {
+    let (orig_tag, idx) = raw.as_overflow_ref()?;
+    if orig_tag != TAG_BOXED {
+        return None;
+    }
+    let tail = overflow.get(idx..)?;
+    let hdr = tail.first()?.0;
+    if (hdr & HDR_SUBTAG_MASK) != HDR_BIG_INT {
+        return None;
+    }
+    let neg = RawWord::big_int_is_negative(hdr);
+    let n = RawWord::header_payload(hdr);
+    if n == 0 {
+        return Some(0);
+    }
+    if n > 1 {
+        return None;
+    }
+    let limb = tail.get(1)?.0;
+    if !neg {
+        i64::try_from(limb).ok()
+    } else if limb == (1u64 << 63) {
+        Some(i64::MIN)
+    } else {
+        i64::try_from(limb).ok().map(|v| -v)
+    }
+}
+
+#[inline(always)]
+pub(crate) fn read_binary_ov<'a, 'turn>(
+    read: &'a TurnRead<'a, 'turn>,
+    overflow: &'a [RawWord],
+    raw: RawWord,
+) -> Option<BinView<'a>> {
+    if (raw.0 & TAG_MASK) == TAG_BOXED {
+        return read_binary(read, BrandWord::from_raw_unchecked_brand(raw));
+    }
+    read_binary_ov_slow(read, overflow, raw)
+}
+
+#[cold]
+#[inline(never)]
+fn read_binary_ov_slow<'a, 'turn>(
+    read: &'a TurnRead<'a, 'turn>,
+    overflow: &'a [RawWord],
+    raw: RawWord,
+) -> Option<BinView<'a>> {
+    let tail = object_tail_ov(read, overflow, raw, TAG_BOXED)?;
+    let hdr = tail.first()?.0;
+    let (orig_tail, byte_off, byte_len) = match hdr & HDR_SUBTAG_MASK {
+        HDR_HEAP_BIN | HDR_REFC_BIN => (tail, 0usize, RawWord::header_payload(hdr)),
+        HDR_SUB_BIN => {
+            let sub = tail.get(..4)?;
+            let (bit_len_rem, bit_off_rem) = RawWord::sub_bin_rem_bits(hdr);
+            if bit_len_rem != 0 || bit_off_rem != 0 {
+                return None;
+            }
+            let orig = *sub.get(1)?;
+            let off = sub.get(2)?.0 as usize;
+            let len = sub.get(3)?.0 as usize;
+            (object_tail_ov(read, overflow, orig, TAG_BOXED)?, off, len)
+        }
+        _ => return None,
+    };
+    let orig_hdr = orig_tail.first()?.0;
+    let end = byte_off.checked_add(byte_len)?;
+    match orig_hdr & HDR_SUBTAG_MASK {
+        HDR_HEAP_BIN => {
+            let total = RawWord::header_payload(orig_hdr);
+            if end > total {
+                return None;
+            }
+            let data_words = total.div_ceil(8);
+            let words = orig_tail.get(1..1 + data_words)?;
+            if total <= ON_HEAP_BIN_LIMIT {
+                let mut full = [0u8; ON_HEAP_BIN_LIMIT];
+                for (dst_chunk, w) in full.as_chunks_mut::<8>().0.iter_mut().zip(words.iter()) {
+                    *dst_chunk = w.0.to_le_bytes();
+                }
+                let window = full.get(byte_off..end)?;
+                let mut out = [0u8; ON_HEAP_BIN_LIMIT];
+                for (d, &s) in out.iter_mut().zip(window.iter()) {
+                    *d = s;
+                }
+                Some(BinView::Inline {
+                    buf: out,
+                    len: byte_len as u8,
+                })
+            } else {
+                let mut full = Vec::with_capacity(data_words.saturating_mul(8));
+                for w in words {
+                    full.extend_from_slice(&w.0.to_le_bytes());
+                }
+                full.truncate(total);
+                Some(BinView::Owned(full.get(byte_off..end)?.to_vec()))
+            }
+        }
+        HDR_REFC_BIN => {
+            let total = RawWord::header_payload(orig_hdr);
+            if end > total {
+                return None;
+            }
+            let bin_id = orig_tail.get(1)?.0 as u32;
+            let full = read.bins().get_slice(bin_id, total)?;
+            Some(BinView::Borrowed(full.get(byte_off..end)?))
+        }
+        _ => None,
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn lookup_atom_in_overflow_map<'a>(
+    read: &TurnRead<'a, 'a>,
+    overflow: &'a [RawWord],
+    map: RawWord,
+    sub: u64,
+    atom_id: u32,
+) -> Result<Option<RawWord>, ViewError> {
+    let target = RawWord::atom(atom_id);
+    if sub == HDR_FLATMAP {
+        let tail = object_tail_ov(read, overflow, map, TAG_BOXED).ok_or(ViewError::InvalidField)?;
+        let hdr = tail.first().ok_or(ViewError::InvalidField)?.0;
+        let arity = RawWord::header_payload(hdr);
+        if arity == 0 {
+            return Ok(None);
+        }
+        if arity > MAX_FLATMAP_ARITY {
+            return Err(ViewError::InvalidField);
+        }
+        let kt = *tail.get(1).ok_or(ViewError::InvalidField)?;
+        let ks_tail =
+            object_tail_ov(read, overflow, kt, TAG_BOXED).ok_or(ViewError::InvalidField)?;
+        let kt_hdr = ks_tail.first().ok_or(ViewError::InvalidField)?.0;
+        if (kt_hdr & HDR_SUBTAG_MASK) != HDR_KEY_TUPLE || RawWord::header_payload(kt_hdr) != arity {
+            return Err(ViewError::InvalidField);
+        }
+        let keys = ks_tail.get(1..1 + arity).ok_or(ViewError::InvalidField)?;
+        let vals = tail.get(2..2 + arity).ok_or(ViewError::InvalidField)?;
+        let Some(val_idx) = find_atom_key_fast(keys, target) else {
+            return Ok(None);
+        };
+        Ok(vals.get(val_idx).copied())
+    } else {
+        hamt_lookup_atom_ov(read, overflow, map, target)
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn hamt_lookup_atom_ov<'a>(
+    read: &TurnRead<'a, 'a>,
+    overflow: &'a [RawWord],
+    mut node: RawWord,
+    target_key: RawWord,
+) -> Result<Option<RawWord>, ViewError> {
+    let hash = target_key.phash2_mix32();
+    let mut shift = 0u32;
+    let mut examined = 0usize;
+    loop {
+        let Some(tail) = object_tail_ov(read, overflow, node, TAG_BOXED) else {
+            return Err(ViewError::InvalidField);
+        };
+        let Some(&hdr_w) = tail.first() else {
+            return Err(ViewError::InvalidField);
+        };
+        let hdr = hdr_w.0;
+        if (hdr & HDR_SUBTAG_MASK) != HDR_HAMT_NODE {
+            return Err(ViewError::InvalidField);
+        }
+        if RawWord::is_hamt_collision(hdr) {
+            let len = RawWord::hamt_child_len(hdr);
+            let Some(pairs) = tail.get(1..1 + len) else {
+                return Err(ViewError::InvalidField);
+            };
+            for &leaf in pairs {
+                examined += 1;
+                if examined > MAX_MAP_PAIRS {
+                    return Err(ViewError::ProjectionRefused);
+                }
+                let Some([k_w, v_w]) = object_tail_ov(read, overflow, leaf, TAG_CONS)
+                    .and_then(|s| s.first_chunk::<2>())
+                else {
+                    continue;
+                };
+                if *k_w == target_key {
+                    return Ok(Some(*v_w));
+                }
+            }
+            return Ok(None);
+        }
+        let bit = 1u32 << (hash.unbounded_shr(shift) & 0x1F);
+        let bitmap = RawWord::hamt_bitmap(hdr);
+        if (bitmap & bit) == 0 {
+            return Ok(None);
+        }
+        let slot = (bitmap & (bit - 1)).count_ones() as usize;
+        let Some(&entry) = tail.get(1 + slot) else {
+            return Err(ViewError::InvalidField);
+        };
+        if let Some([k_w, v_w]) =
+            object_tail_ov(read, overflow, entry, TAG_CONS).and_then(|s| s.first_chunk::<2>())
+        {
+            examined += 1;
+            if examined > MAX_MAP_PAIRS {
+                return Err(ViewError::ProjectionRefused);
+            }
+            return Ok((*k_w == target_key).then_some(*v_w));
+        }
+        node = entry;
+        shift += 5;
+        if shift > 35 {
+            return Ok(None);
+        }
+    }
+}
+
+/// Direct zero-closure borrowed map reader over `TurnRead` (`HDR_FLATMAP` + `HDR_HAMT_NODE` + `TAG_OVERFLOW`).
 #[derive(Clone, Copy)]
 pub struct CorePayload<'a> {
     spaces: [&'a [RawWord]; 4],
+    overflow: &'a [RawWord],
     bins: &'a OffHeapBinTable,
     atoms: &'a AtomTable,
     root: RawWord,
@@ -295,6 +577,27 @@ impl<'a> CorePayload<'a> {
     ) -> Self {
         Self {
             spaces,
+            overflow: &[],
+            bins,
+            atoms,
+            root,
+        }
+    }
+
+    /// Constructs a [`CorePayload`] including the active `OverflowScratch` slice for
+    /// seamless `TAG_OVERFLOW`-spilled input decoding.
+    #[inline(always)]
+    #[must_use]
+    pub const fn with_overflow(
+        spaces: [&'a [RawWord]; 4],
+        overflow: &'a [RawWord],
+        bins: &'a OffHeapBinTable,
+        atoms: &'a AtomTable,
+        root: RawWord,
+    ) -> Self {
+        Self {
+            spaces,
+            overflow,
             bins,
             atoms,
             root,
@@ -306,23 +609,24 @@ impl<'a> CorePayload<'a> {
         TurnRead::new(self.spaces, self.bins)
     }
 
-    fn map_header_subtag(&self, read: &TurnRead<'a, 'a>, word: RawWord) -> Option<(u64, usize)> {
-        if word.tag() != TAG_BOXED {
-            return None;
-        }
-        let s = read.space_slice(word.0);
-        let idx = word.ptr_index();
-        let hdr = s.get(idx)?.0;
+    fn map_header_tail(
+        &self,
+        read: &TurnRead<'a, 'a>,
+        word: RawWord,
+    ) -> Option<(u64, &'a [RawWord])> {
+        let tail = object_tail_ov(read, self.overflow, word, TAG_BOXED)?;
+        let hdr = tail.first()?.0;
         let sub = hdr & HDR_SUBTAG_MASK;
         if sub == HDR_FLATMAP || sub == HDR_HAMT_NODE {
-            Some((sub, idx))
+            Some((sub, tail))
         } else {
             None
         }
     }
 
     /// Decodes an atom-keyed assign using a 1-slot `FlatMapFieldCache` (`HDR_KEY_TUPLE` IC),
-    /// falling back to `O(1)` `hamt_get` when the socket map exceeds 32 keys.
+    /// falling back to `O(1)` `hamt_get` when the socket map exceeds 32 keys (and supporting
+    /// `TAG_OVERFLOW`-spilled maps transparently).
     ///
     /// # Errors
     ///
@@ -335,25 +639,32 @@ impl<'a> CorePayload<'a> {
         cache: &FlatMapFieldCache,
     ) -> Result<T, ViewError> {
         let read = self.turn_read();
-        let Some((sub, _)) = self.map_header_subtag(&read, self.root) else {
+        let Some((sub, _)) = self.map_header_tail(&read, self.root) else {
             return Err(ViewError::InvalidField);
         };
         let atom_id = lookup_atom_existing(self.atoms, key).ok_or(ViewError::InvalidField)?;
-        let map_bw = BrandWord::from_raw_unchecked_brand(self.root);
-        let val_bw = if sub == HDR_FLATMAP {
-            cache
-                .get_atom_field(&read, map_bw, atom_id)
-                .map_err(|_| ViewError::InvalidField)?
+        let val_bw = if (self.root.0 & TAG_MASK) == TAG_BOXED {
+            let map_bw = BrandWord::from_raw_unchecked_brand(self.root);
+            if sub == HDR_FLATMAP {
+                cache
+                    .get_atom_field(&read, map_bw, atom_id)
+                    .map_err(|_| ViewError::InvalidField)?
+                    .ok_or(ViewError::InvalidField)?
+            } else {
+                hamt_get(
+                    &read,
+                    map_bw,
+                    BrandWord::from_raw_unchecked_brand(RawWord::atom(atom_id)),
+                )
                 .ok_or(ViewError::InvalidField)?
+            }
         } else {
-            hamt_get(
-                &read,
-                map_bw,
-                BrandWord::from_raw_unchecked_brand(RawWord::atom(atom_id)),
-            )
-            .ok_or(ViewError::InvalidField)?
+            let val_raw =
+                lookup_atom_in_overflow_map(&read, self.overflow, self.root, sub, atom_id)?
+                    .ok_or(ViewError::InvalidField)?;
+            BrandWord::from_raw_unchecked_brand(val_raw)
         };
-        T::read_core(&read, val_bw, self.atoms)
+        T::read_core_ov(&read, self.overflow, val_bw, self.atoms)
     }
 
     /// Decodes a string-keyed client event, `params`, or `session` field without allocating.
@@ -365,13 +676,12 @@ impl<'a> CorePayload<'a> {
     /// `MAX_MAP_PAIRS` is exceeded.
     pub fn get<T: Field>(self, key: &str) -> Result<T, ViewError> {
         let read = self.turn_read();
-        let Some((sub, idx)) = self.map_header_subtag(&read, self.root) else {
+        let Some((sub, tail)) = self.map_header_tail(&read, self.root) else {
             return Err(ViewError::InvalidField);
         };
         let needle = key.as_bytes();
         let val_raw = if sub == HDR_FLATMAP {
-            let s = read.space_slice(self.root.0);
-            let hdr = s.get(idx).ok_or(ViewError::InvalidField)?.0;
+            let hdr = tail.first().ok_or(ViewError::InvalidField)?.0;
             let arity = RawWord::header_payload(hdr);
             if arity > MAX_MAP_PAIRS {
                 return Err(ViewError::ProjectionRefused);
@@ -379,23 +689,17 @@ impl<'a> CorePayload<'a> {
             if arity == 0 {
                 return Err(ViewError::InvalidField);
             }
-            let kt = *s.get(idx + 1).ok_or(ViewError::InvalidField)?;
-            let ks = read.space_slice(kt.0);
-            let kt_idx = kt.ptr_index();
-            if (ks.get(kt_idx).ok_or(ViewError::InvalidField)?.0 & HDR_SUBTAG_MASK) != HDR_KEY_TUPLE
-            {
+            let kt = *tail.get(1).ok_or(ViewError::InvalidField)?;
+            let ks = object_tail_ov(&read, self.overflow, kt, TAG_BOXED)
+                .ok_or(ViewError::InvalidField)?;
+            if (ks.first().ok_or(ViewError::InvalidField)?.0 & HDR_SUBTAG_MASK) != HDR_KEY_TUPLE {
                 return Err(ViewError::InvalidField);
             }
-            let keys = ks
-                .get(kt_idx + 1..kt_idx + 1 + arity)
-                .ok_or(ViewError::InvalidField)?;
-            let vals = s
-                .get(idx + 2..idx + 2 + arity)
-                .ok_or(ViewError::InvalidField)?;
+            let keys = ks.get(1..1 + arity).ok_or(ViewError::InvalidField)?;
+            let vals = tail.get(2..2 + arity).ok_or(ViewError::InvalidField)?;
             let mut found = None;
             for (&k_raw, &v_raw) in keys.iter().zip(vals.iter()) {
-                let k_bw = BrandWord::from_raw_unchecked_brand(k_raw);
-                if let Some(bin) = read_binary(&read, k_bw)
+                if let Some(bin) = read_binary_ov(&read, self.overflow, k_raw)
                     && bin.as_slice() == needle
                 {
                     found = Some(v_raw);
@@ -404,10 +708,12 @@ impl<'a> CorePayload<'a> {
             }
             found.ok_or(ViewError::InvalidField)?
         } else {
-            hamt_lookup_binary_bounded(&read, self.root, needle)?.ok_or(ViewError::InvalidField)?
+            hamt_lookup_binary_bounded(&read, self.overflow, self.root, needle)?
+                .ok_or(ViewError::InvalidField)?
         };
-        T::read_core(
+        T::read_core_ov(
             &read,
+            self.overflow,
             BrandWord::from_raw_unchecked_brand(val_raw),
             self.atoms,
         )
@@ -415,52 +721,64 @@ impl<'a> CorePayload<'a> {
 
     pub(crate) fn changed(self, key: &'static str) -> Result<bool, ViewError> {
         let read = self.turn_read();
-        let Some((sub, _)) = self.map_header_subtag(&read, self.root) else {
+        let Some((sub, _)) = self.map_header_tail(&read, self.root) else {
             return Err(ViewError::InvalidField);
         };
         let Some(changed_atom) = lookup_atom_existing(self.atoms, "__changed__") else {
             return Ok(true);
         };
-        let map_bw = BrandWord::from_raw_unchecked_brand(self.root);
-        let changes_opt = if sub == HDR_FLATMAP {
-            let cache = FlatMapFieldCache::new();
-            cache
-                .get_atom_field(&read, map_bw, changed_atom)
-                .map_err(|_| ViewError::InvalidField)?
+        let changes_opt = if (self.root.0 & TAG_MASK) == TAG_BOXED {
+            let map_bw = BrandWord::from_raw_unchecked_brand(self.root);
+            if sub == HDR_FLATMAP {
+                let cache = FlatMapFieldCache::new();
+                cache
+                    .get_atom_field(&read, map_bw, changed_atom)
+                    .map_err(|_| ViewError::InvalidField)?
+                    .map(BrandWord::raw)
+            } else {
+                hamt_get(
+                    &read,
+                    map_bw,
+                    BrandWord::from_raw_unchecked_brand(RawWord::atom(changed_atom)),
+                )
+                .map(BrandWord::raw)
+            }
         } else {
-            hamt_get(
-                &read,
-                map_bw,
-                BrandWord::from_raw_unchecked_brand(RawWord::atom(changed_atom)),
-            )
+            lookup_atom_in_overflow_map(&read, self.overflow, self.root, sub, changed_atom)?
         };
-        let Some(changes_bw) = changes_opt else {
+        let Some(changes_raw) = changes_opt else {
             return Ok(true);
         };
-        if let Some(a_id) = changes_bw.as_atom()
+        if let Some(a_id) = changes_raw.as_atom()
             && lookup_atom_existing(self.atoms, "nil") == Some(a_id)
         {
             return Ok(true);
         }
-        let Some((c_sub, _)) = self.map_header_subtag(&read, changes_bw.raw()) else {
+        let Some((c_sub, _)) = self.map_header_tail(&read, changes_raw) else {
             return Err(ViewError::InvalidField);
         };
         let Some(field_atom) = lookup_atom_existing(self.atoms, key) else {
             return Ok(false);
         };
-        let present = if c_sub == HDR_FLATMAP {
-            let cache = FlatMapFieldCache::new();
-            cache
-                .get_atom_field(&read, changes_bw, field_atom)
-                .map_err(|_| ViewError::InvalidField)?
+        let present = if (changes_raw.0 & TAG_MASK) == TAG_BOXED {
+            let changes_bw = BrandWord::from_raw_unchecked_brand(changes_raw);
+            if c_sub == HDR_FLATMAP {
+                let cache = FlatMapFieldCache::new();
+                cache
+                    .get_atom_field(&read, changes_bw, field_atom)
+                    .map_err(|_| ViewError::InvalidField)?
+                    .is_some()
+            } else {
+                hamt_get(
+                    &read,
+                    changes_bw,
+                    BrandWord::from_raw_unchecked_brand(RawWord::atom(field_atom)),
+                )
                 .is_some()
+            }
         } else {
-            hamt_get(
-                &read,
-                changes_bw,
-                BrandWord::from_raw_unchecked_brand(RawWord::atom(field_atom)),
-            )
-            .is_some()
+            lookup_atom_in_overflow_map(&read, self.overflow, changes_raw, c_sub, field_atom)?
+                .is_some()
         };
         Ok(present)
     }
@@ -484,7 +802,8 @@ fn binary_hamt_hash32(bytes: &[u8]) -> u32 {
 }
 
 fn hamt_lookup_binary_bounded<'a>(
-    read: &TurnRead<'a, 'a>,
+    read: &'a TurnRead<'a, 'a>,
+    overflow: &'a [RawWord],
     mut node: RawWord,
     needle: &[u8],
 ) -> Result<Option<RawWord>, ViewError> {
@@ -492,10 +811,7 @@ fn hamt_lookup_binary_bounded<'a>(
     let mut shift = 0u32;
     let mut examined = 0usize;
     loop {
-        if (node.0 & TAG_MASK) != TAG_BOXED {
-            return Ok(None);
-        }
-        let Some(tail) = read.space_slice(node.0).get((node.0 >> 5) as usize..) else {
+        let Some(tail) = object_tail_ov(read, overflow, node, TAG_BOXED) else {
             return Err(ViewError::InvalidField);
         };
         let Some(&hdr_w) = tail.first() else {
@@ -515,20 +831,15 @@ fn hamt_lookup_binary_bounded<'a>(
                 if examined > MAX_MAP_PAIRS {
                     return Err(ViewError::ProjectionRefused);
                 }
-                if (leaf.0 & TAG_MASK) != TAG_CONS {
-                    continue;
-                }
-                let Some(kv) = read
-                    .space_slice(leaf.0)
-                    .get((leaf.0 >> 5) as usize..)
-                    .and_then(|s| s.get(..2))
+                let Some([k_w, v_w]) = object_tail_ov(read, overflow, leaf, TAG_CONS)
+                    .and_then(|s| s.first_chunk::<2>())
                 else {
                     continue;
                 };
-                if let Some(bin) = read_binary(read, BrandWord::from_raw_unchecked_brand(kv[0]))
+                if let Some(bin) = read_binary_ov(read, overflow, *k_w)
                     && bin.as_slice() == needle
                 {
-                    return Ok(Some(kv[1]));
+                    return Ok(Some(*v_w));
                 }
             }
             return Ok(None);
@@ -542,22 +853,17 @@ fn hamt_lookup_binary_bounded<'a>(
         let Some(&entry) = tail.get(1 + slot) else {
             return Err(ViewError::InvalidField);
         };
-        if (entry.0 & TAG_MASK) == TAG_CONS {
+        if let Some([k_w, v_w]) =
+            object_tail_ov(read, overflow, entry, TAG_CONS).and_then(|s| s.first_chunk::<2>())
+        {
             examined += 1;
             if examined > MAX_MAP_PAIRS {
                 return Err(ViewError::ProjectionRefused);
             }
-            let Some(kv) = read
-                .space_slice(entry.0)
-                .get((entry.0 >> 5) as usize..)
-                .and_then(|s| s.get(..2))
-            else {
-                return Err(ViewError::InvalidField);
-            };
-            return if let Some(bin) = read_binary(read, BrandWord::from_raw_unchecked_brand(kv[0]))
+            return if let Some(bin) = read_binary_ov(read, overflow, *k_w)
                 && bin.as_slice() == needle
             {
-                Ok(Some(kv[1]))
+                Ok(Some(*v_w))
             } else {
                 Ok(None)
             };
@@ -859,25 +1165,45 @@ pub mod __private {
             return Err(crate::ViewError::ProjectionRefused);
         }
         if len <= super::MAX_FLATMAP_ARITY {
-            let flags = super::compute_key_tuple_flags(keys);
-            let any_key_ov = keys
-                .iter()
-                .any(|w| (w.0 & super::TAG_MASK) == super::TAG_OVERFLOW);
-            let kt_total = 1 + len;
-            let top = env.ctx.heap.young_top;
-            let keys_tuple = if !any_key_ov
-                && let Some(end) = top.checked_add(kt_total)
-                && let Some(dst) = env.ctx.heap.young.get_mut(top..end)
-            {
-                dst[0] = RawWord::key_tuple_header(len, flags);
-                dst[1..].copy_from_slice(keys);
-                env.ctx.heap.young_top = end;
-                RawWord::direct(super::TAG_BOXED, super::SPACE_YOUNG, top)
-            } else {
-                env.ctx.heap.overflow_mut().alloc_key_tuple(flags, keys)
+            let mut ks = [RawWord::nil(); super::MAX_FLATMAP_ARITY];
+            let mut vs = [RawWord::nil(); super::MAX_FLATMAP_ARITY];
+            let (Some(k_sub), Some(v_sub)) = (ks.get_mut(..len), vs.get_mut(..len)) else {
+                return Err(crate::ViewError::ProjectionRefused);
             };
-            super::alloc_flatmap_with_descriptor_raw(&mut env.ctx.heap, flags, keys_tuple, vals)
-                .map_err(|_| crate::ViewError::ProjectionRefused)
+            for ((dk, dv), (&sk, &sv)) in k_sub
+                .iter_mut()
+                .zip(v_sub.iter_mut())
+                .zip(keys.iter().zip(vals.iter()))
+            {
+                *dk = sk;
+                *dv = sv;
+            }
+            sort_atom_kv_in_place(k_sub, v_sub);
+            if k_sub.array_windows::<2>().any(|[a, b]| a == b) {
+                let mut dedup_k = [RawWord::nil(); super::MAX_FLATMAP_ARITY];
+                let mut dedup_v = [RawWord::nil(); super::MAX_FLATMAP_ARITY];
+                let mut uniq = 0usize;
+                for (&k, &v) in k_sub.iter().zip(v_sub.iter()) {
+                    if uniq > 0
+                        && let (Some(pk), Some(pv)) =
+                            (dedup_k.get(uniq - 1), dedup_v.get_mut(uniq - 1))
+                        && *pk == k
+                    {
+                        *pv = v;
+                        continue;
+                    }
+                    if let (Some(sk), Some(sv)) = (dedup_k.get_mut(uniq), dedup_v.get_mut(uniq)) {
+                        *sk = k;
+                        *sv = v;
+                        uniq += 1;
+                    }
+                }
+                let (Some(uk), Some(uv)) = (dedup_k.get(..uniq), dedup_v.get(..uniq)) else {
+                    return Err(crate::ViewError::ProjectionRefused);
+                };
+                return emit_sorted_atom_flatmap(env, uk, uv);
+            }
+            emit_sorted_atom_flatmap(env, k_sub, v_sub)
         } else {
             let mut root = super::alloc_empty_hamt_raw(&mut env.ctx.heap);
             for (&k, &v) in keys.iter().zip(vals.iter()) {
@@ -888,13 +1214,108 @@ pub mod __private {
         }
     }
 
+    #[inline]
+    fn sort_atom_kv_in_place(k_sub: &mut [RawWord], v_sub: &mut [RawWord]) {
+        let mut i = 1usize;
+        while i < k_sub.len() {
+            let mut j = i;
+            while j > 0 {
+                if let (Some((k_left, k_right)), Some((v_left, v_right))) =
+                    (k_sub.split_at_mut_checked(j), v_sub.split_at_mut_checked(j))
+                    && let (Some(ka), Some(kb), Some(va), Some(vb)) = (
+                        k_left.last_mut(),
+                        k_right.first_mut(),
+                        v_left.last_mut(),
+                        v_right.first_mut(),
+                    )
+                    && (*kb).immediate_key_cmp(*ka).is_lt()
+                {
+                    core::mem::swap(ka, kb);
+                    core::mem::swap(va, vb);
+                    j -= 1;
+                    continue;
+                }
+                break;
+            }
+            i += 1;
+        }
+    }
+
+    #[inline]
+    fn emit_sorted_atom_flatmap<'call>(
+        env: &mut CoreBifEnv<'_, 'call, '_>,
+        k_sub: &[RawWord],
+        v_sub: &[RawWord],
+    ) -> Result<RawWord, crate::ViewError> {
+        let len = k_sub.len();
+        let flags = super::compute_key_tuple_flags(k_sub);
+        let any_key_ov = k_sub
+            .iter()
+            .any(|w| (w.0 & super::TAG_MASK) == super::TAG_OVERFLOW);
+        let kt_total = 1 + len;
+        let top = env.ctx.heap.young_top;
+        let keys_tuple = if !any_key_ov
+            && let Some(end) = top.checked_add(kt_total)
+            && let Some(dst) = env.ctx.heap.young.get_mut(top..end)
+            && let Some((hdr_slot, key_slots)) = dst.split_first_mut()
+        {
+            *hdr_slot = RawWord::key_tuple_header(len, flags);
+            for (slot, &k) in key_slots.iter_mut().zip(k_sub.iter()) {
+                *slot = k;
+            }
+            env.ctx.heap.young_top = end;
+            RawWord::direct(super::TAG_BOXED, super::SPACE_YOUNG, top)
+        } else {
+            env.ctx.heap.overflow_mut().alloc_key_tuple(flags, k_sub)
+        };
+
+        let any_fm_ov = (keys_tuple.0 & super::TAG_MASK) == super::TAG_OVERFLOW
+            || v_sub
+                .iter()
+                .any(|w| (w.0 & super::TAG_MASK) == super::TAG_OVERFLOW);
+        let fm_total = 2 + len;
+        let fm_top = env.ctx.heap.young_top;
+        if !any_fm_ov
+            && let Some(end) = fm_top.checked_add(fm_total)
+            && let Some(dst) = env.ctx.heap.young.get_mut(fm_top..end)
+            && let Some(([hdr_slot, kt_slot], val_slots)) = dst.split_first_chunk_mut::<2>()
+        {
+            *hdr_slot = RawWord::flatmap_header(len, flags);
+            *kt_slot = keys_tuple;
+            for (slot, &v) in val_slots.iter_mut().zip(v_sub.iter()) {
+                *slot = v;
+            }
+            env.ctx.heap.young_top = end;
+            Ok(RawWord::direct(
+                super::TAG_BOXED,
+                super::SPACE_YOUNG,
+                fm_top,
+            ))
+        } else {
+            Ok(env
+                .ctx
+                .heap
+                .overflow_mut()
+                .alloc_flatmap(flags, keys_tuple, v_sub))
+        }
+    }
+
     pub(crate) fn encode_unsorted_atom_pairs<'call>(
         env: &mut CoreBifEnv<'_, 'call, '_>,
         pairs: &[(RawWord, RawWord)],
     ) -> Result<RawWord, crate::ViewError> {
-        if pairs.len() <= super::MAX_FLATMAP_ARITY {
-            super::alloc_flatmap_pairs_raw(&mut env.ctx.heap, pairs)
-                .map_err(|_| crate::ViewError::ProjectionRefused)
+        let len = pairs.len();
+        if len <= super::MAX_FLATMAP_ARITY {
+            let mut ks = [RawWord::nil(); super::MAX_FLATMAP_ARITY];
+            let mut vs = [RawWord::nil(); super::MAX_FLATMAP_ARITY];
+            let (Some(k_sub), Some(v_sub)) = (ks.get_mut(..len), vs.get_mut(..len)) else {
+                return Err(crate::ViewError::ProjectionRefused);
+            };
+            for ((dk, dv), &(sk, sv)) in k_sub.iter_mut().zip(v_sub.iter_mut()).zip(pairs.iter()) {
+                *dk = sk;
+                *dv = sv;
+            }
+            alloc_presorted_atom_map(env, k_sub, v_sub)
         } else {
             let mut root = super::alloc_empty_hamt_raw(&mut env.ctx.heap);
             for &(k, v) in pairs {

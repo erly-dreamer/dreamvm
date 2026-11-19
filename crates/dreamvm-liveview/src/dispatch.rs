@@ -8,11 +8,10 @@ use crate::{
 use dreamvm_native::__private::core_bif::{
     BifErr, BifRet, BifVal, CoreBifEnv, CoreBifFn, CoreBifRegistration,
 };
-use dreamvm_native::__private::core_heap::binary::{alloc_binary_raw, read_binary};
+use dreamvm_native::__private::core_heap::binary::alloc_binary_raw;
 use dreamvm_native::__private::core_heap::region::TurnRead;
 use dreamvm_native::__private::core_word::{
-    ATOM_FALSE, ATOM_TRUE, BrandWord, RawWord, SPACE_YOUNG, TAG_CONS, TAG_MASK, TAG_OVERFLOW,
-    TAG_TUPLE,
+    ATOM_FALSE, ATOM_TRUE, RawWord, SPACE_YOUNG, TAG_CONS, TAG_MASK, TAG_OVERFLOW, TAG_TUPLE,
 };
 use dreamvm_native::bif::{
     BifArgs, ExceptionSpec, NativeBuild, NativeBuilt, NativeCall, NativeOutcome, ProcessBifContext,
@@ -186,11 +185,18 @@ pub(crate) fn encode_fields_fallback_core<'call>(
 #[inline(always)]
 fn make_core_payload<'a>(env: &'a CoreBifEnv<'_, '_, '_>, root: RawWord) -> Payload<'a> {
     let young_limit = env.ctx.heap.young_top.min(env.ctx.heap.young.len());
-    let young_ro = &env.ctx.heap.young[..young_limit];
+    let young_ro = env.ctx.heap.young.get(..young_limit).unwrap_or(&[]);
     let old_ro = &*env.ctx.heap.old;
     let lit_ro = env.ctx.heap.lit;
-    Payload::from_core(CorePayload::new(
+    let ovf_ro = env
+        .ctx
+        .heap
+        .overflow
+        .as_ref()
+        .map_or(&[][..], |ov| ov.words.as_slice());
+    Payload::from_core(CorePayload::with_overflow(
         [young_ro, old_ro, lit_ro, &[]],
+        ovf_ro,
         env.ctx.heap.bins,
         env.atoms,
         root,
@@ -215,13 +221,18 @@ fn core_pid_to_legacy(raw_pid: RawWord) -> Pid {
 
 fn read_utf8_core(env: &CoreBifEnv<'_, '_, '_>, word: RawWord) -> Result<String, ViewError> {
     let young_limit = env.ctx.heap.young_top.min(env.ctx.heap.young.len());
-    let young_ro = &env.ctx.heap.young[..young_limit];
+    let young_ro = env.ctx.heap.young.get(..young_limit).unwrap_or(&[]);
+    let ovf_ro = env
+        .ctx
+        .heap
+        .overflow
+        .as_ref()
+        .map_or(&[][..], |ov| ov.words.as_slice());
     let read = TurnRead::new(
         [young_ro, &*env.ctx.heap.old, env.ctx.heap.lit, &[]],
         env.ctx.heap.bins,
     );
-    let view = read_binary(&read, BrandWord::from_raw_unchecked_brand(word))
-        .ok_or(ViewError::InvalidField)?;
+    let view = crate::read_binary_ov(&read, ovf_ro, word).ok_or(ViewError::InvalidField)?;
     std::str::from_utf8(view.as_slice())
         .map(str::to_owned)
         .map_err(|_| ViewError::InvalidField)
@@ -262,10 +273,15 @@ fn alloc_cons_core(env: &mut CoreBifEnv<'_, '_, '_>, head: RawWord, tail: RawWor
     let top = env.ctx.heap.young_top;
     if !any_ov
         && let Some(end) = top.checked_add(2)
-        && let Some(dst) = env.ctx.heap.young.get_mut(top..end)
+        && let Some([d0, d1]) = env
+            .ctx
+            .heap
+            .young
+            .get_mut(top..end)
+            .and_then(|s| s.first_chunk_mut::<2>())
     {
-        dst[0] = head;
-        dst[1] = tail;
+        *d0 = head;
+        *d1 = tail;
         env.ctx.heap.young_top = end;
         return RawWord::direct(TAG_CONS, SPACE_YOUNG, top);
     }
@@ -279,9 +295,12 @@ fn alloc_tuple_core(env: &mut CoreBifEnv<'_, '_, '_>, elems: &[RawWord]) -> RawW
     if !any_ov
         && let Some(end) = top.checked_add(total)
         && let Some(dst) = env.ctx.heap.young.get_mut(top..end)
+        && let Some((hdr_slot, elem_slots)) = dst.split_first_mut()
     {
-        dst[0] = RawWord::tuple_header(elems.len());
-        dst[1..].copy_from_slice(elems);
+        *hdr_slot = RawWord::tuple_header(elems.len());
+        for (slot, &e) in elem_slots.iter_mut().zip(elems.iter()) {
+            *slot = e;
+        }
         env.ctx.heap.young_top = end;
         return RawWord::direct(TAG_TUPLE, SPACE_YOUNG, top);
     }

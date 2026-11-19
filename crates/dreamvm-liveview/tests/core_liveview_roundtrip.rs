@@ -679,3 +679,357 @@ fn core_liveview_changed_tracking_and_large_hamt_socket_maps() {
     let hamt_diff = read_flatmap_atom_keys_and_vals(&owner, &atoms, hamt_tup[1]);
     assert_eq!(hamt_diff, vec![("zebra".to_owned(), RawWord::small(555))]);
 }
+
+#[derive(Assigns, Clone, Debug, PartialEq, Eq)]
+struct ZetaAlphaAssigns {
+    alpha: String,
+    zeta: i64,
+}
+
+#[derive(LiveEvent)]
+enum ZetaAlphaEvent {
+    AddZeta { delta: i64 },
+}
+
+struct ZetaAlphaView;
+
+impl LiveView for ZetaAlphaView {
+    const NAME: &'static str = "core_zeta_alpha_order_v2";
+    type Assigns = ZetaAlphaAssigns;
+    type Event = ZetaAlphaEvent;
+    type Info = ZetaAlphaEvent;
+
+    fn template() -> &'static Template<ZetaAlphaAssigns> {
+        heex!(ZetaAlphaAssigns, "<div>{@alpha}:{@zeta}</div>")
+    }
+
+    fn mount(
+        params: Payload<'_>,
+        _session: Payload<'_>,
+        _ctx: &mut ViewCtx<'_>,
+    ) -> Result<ZetaAlphaAssigns, ViewError> {
+        Ok(ZetaAlphaAssigns {
+            alpha: params.get::<String>("alpha")?,
+            zeta: params.get::<i64>("zeta")?,
+        })
+    }
+
+    fn handle_event(
+        event: ZetaAlphaEvent,
+        assigns: &mut ZetaAlphaAssigns,
+        _ctx: &mut ViewCtx<'_>,
+    ) -> Result<EventOutcome, ViewError> {
+        match event {
+            ZetaAlphaEvent::AddZeta { delta } => {
+                assigns.zeta += delta;
+                assigns.alpha = format!("{}+{}", assigns.alpha, assigns.zeta);
+                Ok(EventOutcome::NoReply)
+            }
+        }
+    }
+}
+
+register_live_view!(ZetaAlphaView);
+
+#[test]
+fn core_liveview_guardrail15_runtime_atom_index_order_differs_from_utf8_order() {
+    use dreamvm_native::__private::core_heap::flatmap::flatmap_or_hamt_get_in_heap;
+    use dreamvm_native::__private::core_heap::region::compute_key_tuple_flags;
+    use dreamvm_native::__private::core_heap::term_cmp::map_get_general;
+    use dreamvm_native::__private::core_word::{
+        KEY_TUPLE_FLAG_ALL_ATOMS, KEY_TUPLE_FLAG_SORTED_CANON,
+    };
+    use dreamvm_native::core_sdk::codec::FlatMapFieldCache;
+
+    // Intern `"zeta"` BEFORE `"alpha"` so `AtomIndex("zeta") < AtomIndex("alpha")`,
+    // directly opposite to compile-time UTF-8 order (`"alpha" < "zeta"`).
+    let atoms = AtomTable::with_bootstrap();
+    let zeta_id = atoms.intern("zeta");
+    let alpha_id = atoms.intern("alpha");
+    assert!(
+        zeta_id < alpha_id,
+        "test precondition: runtime AtomIndex(zeta) < AtomIndex(alpha)"
+    );
+
+    let ets = EtsRegistry::new();
+    let self_pid = RawWord::local_pid(0, 1, 11);
+    let mount_bif = lookup_core_liveview_bif("mount", 4).expect("mount/4 registered");
+    let event_bif = lookup_core_liveview_bif("handle_event", 4).expect("handle_event/4 registered");
+
+    let mut owner = RegionOwner::with_capacity(2048, 64);
+    let mounted = owner
+        .with_bif_ctx(|ctx| {
+            let key_w = alloc_binary_raw(&mut ctx.heap, b"core_zeta_alpha_order_v2");
+            let k_alpha = alloc_binary_raw(&mut ctx.heap, b"alpha");
+            let v_alpha = alloc_binary_raw(&mut ctx.heap, b"hello");
+            let k_zeta = alloc_binary_raw(&mut ctx.heap, b"zeta");
+            let params_w = alloc_flatmap_pairs_raw(
+                &mut ctx.heap,
+                &[(k_alpha, v_alpha), (k_zeta, RawWord::small(55))],
+            )
+            .expect("params");
+            let session_w = alloc_flatmap_pairs_raw(&mut ctx.heap, &[]).expect("session");
+            let res = invoke_core_bif(
+                ctx,
+                &atoms,
+                &ets,
+                self_pid,
+                mount_bif,
+                &[key_w, params_w, session_w, RawWord::atom(ATOM_FALSE)],
+            )
+            .expect("mount ok");
+
+            // Also verify `flatmap_or_hamt_get_in_heap` (`erlang:map_get/2`) directly inside `HeapMut`!
+            let tup_tail = ctx
+                .heap
+                .object_tail(res, TAG_TUPLE)
+                .expect("mount tuple tail");
+            let assigns_map = tup_tail[1];
+            assert_eq!(
+                flatmap_or_hamt_get_in_heap(&ctx.heap, assigns_map, RawWord::atom(zeta_id)),
+                Ok(RawWord::small(55))
+            );
+            let alpha_found =
+                flatmap_or_hamt_get_in_heap(&ctx.heap, assigns_map, RawWord::atom(alpha_id))
+                    .expect("alpha found in flatmap");
+            assert_ne!(alpha_found, RawWord::small(55));
+            res
+        })
+        .expect("bif ctx")
+        .0;
+
+    let mount_elems = read_tuple_elems(&owner, mounted);
+    let assigns_map = mount_elems[0];
+
+    // Inspect raw `HDR_KEY_TUPLE` words & flags and verify `map_get_general` + `FlatMapFieldCache`!
+    {
+        let read = TurnRead::new(
+            [
+                &owner.young[..owner.young_top],
+                &owner.old[..owner.old_top],
+                &owner.lit,
+                &[],
+            ],
+            &owner.bins,
+        );
+        let s = read.space_slice(assigns_map.0);
+        let idx = assigns_map.ptr_index();
+        let arity = RawWord::header_payload(s[idx].0);
+        assert_eq!(arity, 2);
+        let kt = s[idx + 1];
+        let ks = read.space_slice(kt.0);
+        let kt_idx = kt.ptr_index();
+        let kt_hdr = ks[kt_idx].0;
+        let kt_flags = ((kt_hdr >> 7) & 0xFF) as u8;
+        let keys = &ks[kt_idx + 1..kt_idx + 1 + arity];
+        assert_eq!(
+            kt_flags,
+            KEY_TUPLE_FLAG_ALL_ATOMS | KEY_TUPLE_FLAG_SORTED_CANON
+        );
+        assert_eq!(compute_key_tuple_flags(keys), kt_flags);
+        assert_eq!(keys, &[RawWord::atom(zeta_id), RawWord::atom(alpha_id)]);
+
+        let mut ic_zeta = 0u32;
+        let mut ic_alpha = 0u32;
+        assert_eq!(
+            map_get_general(
+                &read,
+                assigns_map,
+                RawWord::atom(zeta_id),
+                Some(&mut ic_zeta)
+            ),
+            Ok(Some(RawWord::small(55)))
+        );
+        let alpha_w = map_get_general(
+            &read,
+            assigns_map,
+            RawWord::atom(alpha_id),
+            Some(&mut ic_alpha),
+        )
+        .expect("map_get_general ok")
+        .expect("alpha present");
+        let view = read_binary(&read, BrandWord::from_raw_unchecked_brand(alpha_w)).expect("bin");
+        assert_eq!(view.as_slice(), b"hello");
+
+        let cache_z = FlatMapFieldCache::new();
+        let cache_a = FlatMapFieldCache::new();
+        let bw_map = BrandWord::from_raw_unchecked_brand(assigns_map);
+        assert_eq!(
+            cache_z
+                .get_atom_field(&read, bw_map, zeta_id)
+                .expect("ic ok")
+                .map(BrandWord::raw),
+            Some(RawWord::small(55))
+        );
+        assert_eq!(
+            cache_a
+                .get_atom_field(&read, bw_map, alpha_id)
+                .expect("ic ok")
+                .map(BrandWord::raw),
+            Some(alpha_w)
+        );
+    }
+
+    // Also run `handle_event` updating both `"zeta"` and `"alpha"` and verify its diff map is canonical!
+    let ev_res = owner
+        .with_bif_ctx(|ctx| {
+            let key_w = alloc_binary_raw(&mut ctx.heap, b"core_zeta_alpha_order_v2");
+            let ev_w = alloc_binary_raw(&mut ctx.heap, b"add_zeta");
+            let k_delta = alloc_binary_raw(&mut ctx.heap, b"delta");
+            let payload_w =
+                alloc_flatmap_pairs_raw(&mut ctx.heap, &[(k_delta, RawWord::small(5))]).unwrap();
+            invoke_core_bif(
+                ctx,
+                &atoms,
+                &ets,
+                self_pid,
+                event_bif,
+                &[key_w, ev_w, payload_w, assigns_map],
+            )
+            .expect("handle_event ok")
+        })
+        .expect("bif ctx")
+        .0;
+    let ev_elems = read_tuple_elems(&owner, ev_res);
+    let diff_pairs = read_flatmap_atom_keys_and_vals(&owner, &atoms, ev_elems[1]);
+    assert_eq!(diff_pairs.len(), 2);
+    assert_eq!(diff_pairs[0], ("zeta".to_owned(), RawWord::small(60)));
+    assert_eq!(diff_pairs[1].0, "alpha");
+    assert_eq!(decode_utf8_from_owner(&owner, diff_pairs[1].1), "hello+60");
+}
+
+#[test]
+fn core_liveview_guardrail2_tag_overflow_spilled_inputs_roundtrip() {
+    use dreamvm_native::core_sdk::codec::{BeamEncode, BifCtxSink};
+
+    let atoms = AtomTable::with_bootstrap();
+    let ets = EtsRegistry::new();
+    let self_pid = RawWord::local_pid(0, 1, 12);
+    let mount_bif = lookup_core_liveview_bif("mount", 4).expect("mount/4 registered");
+    let event_bif = lookup_core_liveview_bif("handle_event", 4).expect("handle_event/4 registered");
+    let render_bif =
+        lookup_core_liveview_bif("render_dynamics", 3).expect("render_dynamics/3 registered");
+
+    // Start with a tiny young slab and saturate `young_top = young.len()` inside `with_bif_ctx`
+    // so EVERY input binary, bignum, key-tuple, flatmap, and HAMT spills to `TAG_OVERFLOW`!
+    let mut owner = RegionOwner::with_capacity(2, 2048);
+    let long_title = "overflow-refc-title-".repeat(5); // 100 bytes -> off-heap RefcBin header in overflow!
+    let big_init = i64::MIN; // 1-limb negative HDR_BIG_INT in overflow!
+
+    let (mut roots, ov) = owner
+        .with_bif_ctx(|ctx| {
+            ctx.heap.young_top = ctx.heap.young.len();
+
+            let key_w = alloc_binary_raw(&mut ctx.heap, b"core_dashboard_v2");
+            assert!(key_w.as_overflow_ref().is_some(), "view key in overflow");
+
+            let k_init = alloc_binary_raw(&mut ctx.heap, b"initial");
+            let k_flag = alloc_binary_raw(&mut ctx.heap, b"flag");
+            let v_init = {
+                let mut sink = BifCtxSink::new(ctx, &atoms);
+                big_init.encode_beam(&mut sink).expect("encode i64::MIN")
+            };
+            assert!(v_init.as_overflow_ref().is_some(), "bignum in overflow");
+            let params_w = alloc_flatmap_pairs_raw(
+                &mut ctx.heap,
+                &[(k_flag, RawWord::atom(ATOM_TRUE)), (k_init, v_init)],
+            )
+            .expect("overflow params");
+            assert!(params_w.as_overflow_ref().is_some(), "params in overflow");
+
+            let k_title = alloc_binary_raw(&mut ctx.heap, b"title");
+            let v_title = alloc_binary_raw(&mut ctx.heap, long_title.as_bytes());
+            assert!(v_title.as_overflow_ref().is_some(), "refc bin in overflow");
+            let session_w =
+                alloc_flatmap_pairs_raw(&mut ctx.heap, &[(k_title, v_title)]).expect("session");
+            assert!(session_w.as_overflow_ref().is_some(), "session in overflow");
+
+            let mount_res = invoke_core_bif(
+                ctx,
+                &atoms,
+                &ets,
+                self_pid,
+                mount_bif,
+                &[key_w, params_w, session_w, RawWord::atom(ATOM_FALSE)],
+            )
+            .expect("mount from TAG_OVERFLOW inputs");
+
+            let mount_tail = ctx
+                .heap
+                .object_tail(mount_res, TAG_TUPLE)
+                .expect("mount tuple in overflow");
+            let ov_assigns = mount_tail[1];
+            assert!(
+                ov_assigns.as_overflow_ref().is_some(),
+                "mounted assigns also spilled into TAG_OVERFLOW"
+            );
+
+            // Feed the `TAG_OVERFLOW` assigns map + `TAG_OVERFLOW` event payload into `handle_event`!
+            let ev_w = alloc_binary_raw(&mut ctx.heap, b"rename_and_reply");
+            let k_label = alloc_binary_raw(&mut ctx.heap, b"label");
+            let v_label = alloc_binary_raw(&mut ctx.heap, b"updated <overflow>");
+            let k_code = alloc_binary_raw(&mut ctx.heap, b"code");
+            let payload_w = alloc_flatmap_pairs_raw(
+                &mut ctx.heap,
+                &[(k_code, RawWord::small(202)), (k_label, v_label)],
+            )
+            .expect("overflow event payload");
+            assert!(payload_w.as_overflow_ref().is_some());
+
+            let ev_res = invoke_core_bif(
+                ctx,
+                &atoms,
+                &ets,
+                self_pid,
+                event_bif,
+                &[key_w, ev_w, payload_w, ov_assigns],
+            )
+            .expect("handle_event from TAG_OVERFLOW inputs");
+
+            // Also render dynamics directly from the `TAG_OVERFLOW` assigns map!
+            let render_res = invoke_core_bif(
+                ctx,
+                &atoms,
+                &ets,
+                self_pid,
+                render_bif,
+                &[key_w, ov_assigns, RawWord::atom(ATOM_FALSE)],
+            )
+            .expect("render_dynamics from TAG_OVERFLOW assigns");
+
+            [mount_res, ev_res, render_res]
+        })
+        .expect("bif ctx");
+
+    // Promote `OverflowScratch` into `owner` via Minor GC so standard `TurnRead` helpers inspect results!
+    owner.young.resize(4096, RawWord::nil());
+    let _ = owner.collect_minor(&mut roots, ov.as_ref());
+
+    let mount_elems = read_tuple_elems(&owner, roots[0]);
+    let mounted_kv = read_flatmap_atom_keys_and_vals(&owner, &atoms, mount_elems[0]);
+    assert_eq!(mounted_kv.len(), 3);
+    assert_eq!(decode_utf8_from_owner(&owner, mounted_kv[0].1), long_title);
+    assert_eq!(mounted_kv[1].1, RawWord::atom(ATOM_TRUE));
+    assert_eq!(
+        decode_i64_from_owner(&owner, &atoms, mounted_kv[2].1),
+        big_init
+    );
+
+    let ev_elems = read_tuple_elems(&owner, roots[1]);
+    let diff_kv = read_flatmap_atom_keys_and_vals(&owner, &atoms, ev_elems[1]);
+    assert_eq!(diff_kv.len(), 1);
+    assert_eq!(diff_kv[0].0, "alpha");
+    assert_eq!(
+        decode_utf8_from_owner(&owner, diff_kv[0].1),
+        "updated <overflow>"
+    );
+
+    let rendered: Vec<String> = read_list_elems(&owner, roots[2])
+        .into_iter()
+        .map(|w| decode_utf8_from_owner(&owner, w))
+        .collect();
+    assert_eq!(
+        rendered,
+        vec!["true".to_owned(), long_title, big_init.to_string()]
+    );
+}

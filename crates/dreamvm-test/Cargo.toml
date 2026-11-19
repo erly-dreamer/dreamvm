@@ -10,9 +10,16 @@ description = "Test BEAM modules and native services inside an embedded DREAM VM
 [dependencies]
 dreamvm = { path = "../dreamvm", default-features = false }
 dreamvm-code-server = { path = "../dreamvm-code-server" }
+dreamvm-core-word = { workspace = true }
+dreamvm-core-heap = { workspace = true }
+dreamvm-core-bif = { workspace = true }
+dreamvm-core-actor = { workspace = true }
+dreamvm-core-code = { workspace = true }
+dreamvm-core-exec = { workspace = true }
 # The production codec. Re-exporting its traits lets a test use the same term
 # boundary without adding the component crate separately.
 dreamvm-nif = { path = "../dreamvm-nif" }
+dreamvm-resources = { path = "../dreamvm-resources" }
 # The request/reply association used by `stub_server::<R>`.
 dreamvm-messaging = { path = "../dreamvm-messaging" }
 # The `#[dreamvm_test::test]` attribute (re-exported as `dreamvm_test::test`).
@@ -55,10 +62,6 @@ dreamvm-atom-table = { path = "../dreamvm-atom-table" }
 dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang" }
 # Committed .beam bytes (factorial) for the crate's own integration test.
 dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
-# `#[resource]` emits `::dreamvm_resources::` paths, so the resource integration
-# test needs the defining crate in scope even though it imports the macro from
-# the `dreamvm-nif` prelude.
-dreamvm-resources = { path = "../dreamvm-resources" }
 # The LiveVm integration test drives async `Node::send` calls.
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 # The TestCluster dogfood stages the committed cluster probe fixture under a

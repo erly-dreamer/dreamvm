@@ -144,6 +144,7 @@ use std::path::{Path, PathBuf};
 use dreamvm_code_server::{CodePath, CodePathSources};
 
 mod cluster;
+pub mod core_test;
 mod live;
 
 #[path = "source_selected.rs"]
