@@ -1472,7 +1472,7 @@ pub fn try_eval_kernel_bif<'code>(
             let alive = kctx.dir.subsystems().is_some_and(|s| s.dist_is_alive());
             Some(Ok(bool_word(alive)))
         }
-        ("nodes", 0 | 1) => Some(eval_dist_nodes_bif(env, kctx, pc, *reds, arity)),
+        ("nodes", 0..=2) => Some(eval_dist_nodes_bif(env, kctx, pc, *reds, arity)),
         ("disconnect_node", 1) => Some(eval_disconnect_node_bif(env, kctx, pc, *reds)),
         ("monitor_node", 2 | 3) => Some(eval_monitor_node_bif(env, kctx, pc, *reds, arity)),
         ("get_cookie", 0 | 1) => Some(eval_get_cookie_bif(env, kctx, pc, *reds, arity)),
@@ -1512,7 +1512,7 @@ fn eval_dist_nodes_bif<'code>(
     let Some(atoms) = env.atoms else {
         return Ok(RawWord::nil());
     };
-    let filter_vec = if arity == 1 {
+    let filter_vec = if arity >= 1 {
         if let Some(a) = env.regs[0].as_atom() {
             let valid = matches!(
                 atoms.resolve(a).as_deref(),
@@ -1560,6 +1560,68 @@ fn eval_dist_nodes_bif<'code>(
         None
     };
 
+    let mut want_conn_id = false;
+    let mut want_node_type = false;
+    if arity == 2 {
+        let map_w = env.regs[1];
+        if !crate::beam_ops::eval_type_test(
+            env.heap,
+            dreamvm_core_code::TypeTestKind::Map,
+            map_w,
+        ) {
+            return Err(raise_beam_error(
+                env,
+                pc,
+                reds,
+                ATOM_ERROR,
+                RawWord::atom(ATOM_BADARG),
+            ));
+        }
+        let pairs = env
+            .heap
+            .with_turn_read(map_w, |read, _| {
+                dreamvm_core_heap::term_cmp::collect_map_pairs(read, map_w)
+            })
+            .unwrap_or_default();
+        for (kw, vw) in pairs {
+            let (Some(ka), Some(va)) = (kw.as_atom(), vw.as_atom()) else {
+                return Err(raise_beam_error(
+                    env,
+                    pc,
+                    reds,
+                    ATOM_ERROR,
+                    RawWord::atom(ATOM_BADARG),
+                ));
+            };
+            let b = match atoms.resolve(va).as_deref() {
+                Some("true") => true,
+                Some("false") => false,
+                _ => {
+                    return Err(raise_beam_error(
+                        env,
+                        pc,
+                        reds,
+                        ATOM_ERROR,
+                        RawWord::atom(ATOM_BADARG),
+                    ));
+                }
+            };
+            match atoms.resolve(ka).as_deref() {
+                Some("connection_id") => want_conn_id = b,
+                Some("node_type") => want_node_type = b,
+                _ => {
+                    return Err(raise_beam_error(
+                        env,
+                        pc,
+                        reds,
+                        ATOM_ERROR,
+                        RawWord::atom(ATOM_BADARG),
+                    ));
+                }
+            }
+        }
+    }
+
     let node_atoms = if let Some(subs) = kctx.dir.subsystems() {
         match subs.dist_nodes(filter_vec.as_deref(), atoms) {
             Ok(v) => v,
@@ -1596,11 +1658,66 @@ fn eval_dist_nodes_bif<'code>(
         }
         out
     };
+    let local_node_a = {
+        let cur = kctx.dir.local_node_atom();
+        if cur != 0 {
+            cur
+        } else {
+            atoms.intern("nonode@nohost")
+        }
+    };
     let mut list = RawWord::nil();
     for a in node_atoms.into_iter().rev() {
         env.saved_words.push(list);
+        let item_w = if arity == 2 {
+            let mut kv_pairs: Vec<(RawWord, RawWord)> = Vec::with_capacity(2);
+            if want_conn_id {
+                let cid_val = if a == local_node_a {
+                    RawWord::atom(ATOM_UNDEFINED)
+                } else {
+                    RawWord::small(1)
+                };
+                kv_pairs.push((RawWord::atom(atoms.intern("connection_id")), cid_val));
+            }
+            if want_node_type {
+                let nt_val = if a == local_node_a {
+                    RawWord::atom(atoms.intern("this"))
+                } else {
+                    RawWord::atom(atoms.intern("visible"))
+                };
+                kv_pairs.push((RawWord::atom(atoms.intern("node_type")), nt_val));
+            }
+            kv_pairs.sort_by(|(ka, _), (kb, _)| ka.immediate_key_cmp(*kb));
+            let info_map_w = env
+                .heap
+                .with_heap_mut(|h| {
+                    let keys: Vec<RawWord> = kv_pairs.iter().map(|(k, _)| *k).collect();
+                    let vals: Vec<RawWord> = kv_pairs.iter().map(|(_, v)| *v).collect();
+                    let flags = dreamvm_core_heap::region::compute_key_tuple_flags(&keys);
+                    let kt = if keys.is_empty() {
+                        RawWord::EMPTY_TUPLE
+                    } else {
+                        h.overflow_mut().alloc_key_tuple(flags, &keys)
+                    };
+                    dreamvm_core_heap::flatmap::alloc_flatmap_with_descriptor_raw(
+                        h, flags, kt, &vals,
+                    )
+                    .ok()
+                })
+                .flatten()
+                .unwrap_or_else(|| RawWord::atom(ATOM_UNDEFINED));
+            let mut map_reloc = info_map_w;
+            if env.heap.has_overflow() {
+                env.saved_words.push(map_reloc);
+                crate::interp::gc_turn_roots(env, None, 4);
+                map_reloc = env.saved_words.pop().unwrap_or(map_reloc);
+            }
+            alloc_tuple_gc(env, &[RawWord::atom(a), map_reloc])
+        } else {
+            RawWord::atom(a)
+        };
         let prev = env.saved_words.pop().unwrap_or(RawWord::nil());
-        list = alloc_cons_gc(env, RawWord::atom(a), prev);
+        list = alloc_cons_gc(env, item_w, prev);
     }
     Ok(list)
 }
@@ -2567,10 +2684,44 @@ pub fn try_eval_net_kernel_bif<'code>(
                 return Some(Ok(RawWord::atom(ATOM_ERROR)));
             };
             let opts = if arity == 2 {
-                let Some(list) = unpack_proper_list(env.heap, env.regs[1]) else {
+                if let Some(list) = unpack_proper_list(env.heap, env.regs[1]) {
+                    list
+                } else if crate::beam_ops::eval_type_test(
+                    env.heap,
+                    dreamvm_core_code::TypeTestKind::Map,
+                    env.regs[1],
+                ) {
+                    let map_w = env.regs[1];
+                    let pairs = env
+                        .heap
+                        .with_turn_read(map_w, |read, _| {
+                            dreamvm_core_heap::term_cmp::collect_map_pairs(read, map_w)
+                        })
+                        .unwrap_or_default();
+                    let list_atom = RawWord::atom(atoms.intern("list"));
+                    if pairs.iter().any(|(k, _)| *k == list_atom) {
+                        return Some(Ok(RawWord::atom(ATOM_ERROR)));
+                    }
+                    let base = env.saved_words.len();
+                    for &(k, v) in &pairs {
+                        env.saved_words.push(k);
+                        env.saved_words.push(v);
+                    }
+                    let mut out = Vec::with_capacity(pairs.len());
+                    for i in 0..pairs.len() {
+                        let k = env.saved_words[base + i * 2];
+                        let v = env.saved_words[base + i * 2 + 1];
+                        let tup = alloc_tuple_gc(env, &[k, v]);
+                        env.saved_words.push(tup);
+                    }
+                    for i in 0..pairs.len() {
+                        out.push(env.saved_words[base + pairs.len() * 2 + i]);
+                    }
+                    env.saved_words.truncate(base);
+                    out
+                } else {
                     return Some(Ok(RawWord::atom(ATOM_ERROR)));
-                };
-                list
+                }
             } else {
                 Vec::new()
             };

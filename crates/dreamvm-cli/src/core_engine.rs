@@ -513,6 +513,7 @@ impl CoreSubsystemHooks for CoreNodeSubsystemHooks {
             if let Some(a_id) = opt.as_atom() {
                 match atoms.resolve(a_id).as_deref() {
                     Some("nodedown_reason") => parsed.reason = true,
+                    Some("connection_id") => parsed.conn_id = true,
                     _ => return Err(ATOM_BADARG),
                 }
                 continue;
@@ -538,13 +539,14 @@ impl CoreSubsystemHooks for CoreNodeSubsystemHooks {
                 (Some("node_type"), Some("all")) => parsed.node_type = CoreNodeTypeOpt::All,
                 (Some("connection_id"), Some("true")) => parsed.conn_id = true,
                 (Some("connection_id"), Some("false")) => parsed.conn_id = false,
+                (Some("nodedown_reason"), Some("true")) => parsed.reason = true,
+                (Some("nodedown_reason"), Some("false")) => parsed.reason = false,
                 _ => return Err(ATOM_BADARG),
             }
         }
-        let Some(ref node) = self.node else {
-            return Err(atoms.intern("notalive"));
-        };
-        let _ = node.monitor_nodes(caller_pid, flag, parsed);
+        if let Some(ref node) = self.node {
+            let _ = node.monitor_nodes(caller_pid, flag, parsed);
+        }
         Ok(())
     }
 
