@@ -1,10 +1,27 @@
 //! Compile direct v2 and compat-v1 `CoreBifRegistration` callbacks via `dreamvm-core-bif`.
-use dreamvm_bif_macro::bif;
+use dreamvm_bif_macro::{bif, bif_module};
 use dreamvm_core_bif::compat_v1_shim::{
     CompatBifArgs, CompatNativeCall, CompatOutcome, CompatProcessCtx,
 };
-use dreamvm_core_bif::{BifCtx, BifRet, BifVal, CoreBifEnv, CoreBifFn};
+use dreamvm_core_bif::{BifCtx, BifDeclaration, BifRet, BifVal, CoreBifEnv, CoreBifFn};
 use dreamvm_core_word::RawWord;
+
+bif_module!("default_mod");
+
+#[bif(name = "stmt_default", arity = 1, cost = "len(arg1)")]
+fn stmt_default<'call>(_ctx: &mut BifCtx<'call>, args: &[BifVal<'call>]) -> BifRet<'call> {
+    BifRet::ok(args[0])
+}
+
+bif_module! {
+    module: "grouped_mod",
+    capability: "demo_cap",
+
+    #[bif(arity = 1)]
+    fn grouped_id<'call>(_ctx: &mut BifCtx<'call>, args: &[BifVal<'call>]) -> BifRet<'call> {
+        BifRet::ok(args[0])
+    }
+}
 
 #[bif(module = "erlang", name = "v2_id", arity = 1, cost = 1)]
 fn v2_id<'call>(_ctx: &mut BifCtx<'call>, args: &[BifVal<'call>]) -> BifRet<'call> {
@@ -39,10 +56,15 @@ fn compat_node<'call>(
 }
 
 fn main() {
+    let _: CoreBifFn = stmt_default_shim;
+    let _: CoreBifFn = grouped_id_shim;
     let _: CoreBifFn = v2_id_shim;
     let _: CoreBifFn = v2_self_shim;
     let _: CoreBifFn = compat_id_shim;
     let _: CoreBifFn = compat_node_shim;
+    let _: BifDeclaration = V2_ID_BIF;
+    assert_eq!(STMT_DEFAULT_MODULE, "default_mod");
+    assert_eq!(GROUPED_ID_MODULE, "grouped_mod");
     assert_eq!(V2_ID_ARITY, 1);
     assert_eq!(V2_SELF_ARITY, 0);
     assert_eq!(COMPAT_ID_ARITY, 1);

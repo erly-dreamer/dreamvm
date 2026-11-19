@@ -77,7 +77,6 @@
 //! [`ring::RingBuffer`]: crate::ring::RingBuffer
 
 pub mod backend;
-pub mod bifs;
 pub mod boot_preamble;
 #[doc(hidden)]
 pub mod core_bifs;
@@ -91,29 +90,25 @@ pub mod ring;
 pub mod rolling;
 
 pub use backend::{Backend, configure, recent_events, set_primary_level};
-pub use bifs::{WarningMapMode, set_warning_map};
 pub use boot_preamble::make_logger_preamble;
 #[doc(hidden)]
-pub use core_bifs::core_bif_link_anchor;
+pub use core_bifs::*;
 pub use crashdump::{
     CrashDump, CrashDumpError, crashdump_to_json, crashdump_to_text, emit_text, read_crashdump,
     write_crashdump,
 };
+pub use dreamvm_resources::vm_settings::WarningMapMode;
 pub use event::LogEvent;
 pub use handler::{LogHandler, add_handler, remove_handler};
 pub use level::{Level, Threshold};
 pub use log_bridge::{ContextFn, DreamLogBridge, VmLogContext, install as install_log_bridge};
 pub use native_panic::capture_crash_backtrace;
 
-/// Retain the selected logging BIF providers in the final binary.
-#[doc(hidden)]
-#[must_use]
-pub fn selected_stateless_bif_link_anchor() -> usize {
-    let providers = [
-        bifs::bif_dreamvm_internal_emit_log_event_1_shim as *const (),
-        bifs::bif_error_logger_warning_map_0_shim as *const (),
-    ];
-    core::hint::black_box(providers).len()
+/// Set the `+W` warning-map mode on the VM active on this thread.
+pub fn set_warning_map(mode: WarningMapMode) {
+    dreamvm_resources::vm_settings::with_current_or_fallback(|settings| {
+        settings.set_warning_map(mode);
+    });
 }
 
 pub mod subscriber;

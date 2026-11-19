@@ -1,5 +1,0 @@
-error: #[bif] requires a lexical NativeCall/BifArgs callback returning NativeOutcome
- --> tests/compile_fail/owning_signature.rs:4:1
-  |
-4 | fn owning(value: u32) -> u32 { value }
-  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^

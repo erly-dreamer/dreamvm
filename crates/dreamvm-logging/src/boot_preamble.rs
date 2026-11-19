@@ -19,7 +19,7 @@
 //!    `[default, dream_ring_buffer]`. Differential tests pin this behavior
 //!    against OTP.
 
-use dreamvm_code_server::{ApplyEntry, BootInstruction, KernelProcessEntry};
+use dreamvm_core_code::{ApplyEntry, BootInstruction, KernelProcessEntry};
 use erly_etf::Term as EtfTerm;
 use erly_symbols::Atom;
 

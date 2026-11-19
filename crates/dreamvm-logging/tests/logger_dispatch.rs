@@ -1,7 +1,7 @@
 //! End-to-end: a real `.beam` fixture calls `dreamvm_internal:emit_log_event/1`
 //! with an ETF binary, and the event reaches the `dreamvm-logging` ring with
-//! the right level -- proving the BIF is wired into the merged dispatch table
-//! (`dreamvm::build_bif_table`) and that the ring-buffer bridge works.
+//! the right level, proving the BIF is wired into `CoreBifRegistration` and
+//! that the ring-buffer bridge works.
 //!
 //! This test does NOT require `logger_server` or `persistent_term`
 //! initialisation: `emit_log_event/1` bridges directly to `backend::emit`,
@@ -11,28 +11,45 @@
 //! The fixture (`crates/dreamvm-test-fixtures/sources/logger_calls.erl`)
 //! is compiled against the `mise.toml`-pinned OTP.
 
+use std::sync::Arc;
+
+use dreamvm_core_actor::DetachedTerm;
+use dreamvm_core_code::CodeServer;
+use dreamvm_core_code::beam_loader::load_beam_module;
+use dreamvm_core_exec::SimCluster;
+use dreamvm_core_word::{ATOM_OK, AtomTable, RawWord};
 use dreamvm_logging::level::Level;
-use dreamvm_test_harness::Harness;
 
 #[test]
 fn emit_log_event_bif_reaches_ring_buffer() {
-    // A serialized OTP log-event map must reach the ring with its level.
-    let mut h = Harness::new();
-    h.load_fixture("logger_calls")
-        .expect("logger_calls fixture loads");
+    let _ = dreamvm_logging::core_bif_link_anchor();
 
-    // Unique marker so we can find OUR event in this VM's ring.
-    let before = h
-        .recent_log_events()
+    let atoms = Arc::new(AtomTable::with_bootstrap());
+    let mut cs = CodeServer::new();
+    let erlang_bytes = dreamvm_test_fixtures::fixture_bytes("otp/erlang");
+    cs.register_module(load_beam_module(erlang_bytes, &atoms).expect("otp/erlang loads"));
+    let fixture_bytes = dreamvm_test_fixtures::fixture_bytes("logger_calls");
+    cs.register_module(load_beam_module(fixture_bytes, &atoms).expect("logger_calls loads"));
+
+    let before = dreamvm_logging::recent_events()
         .iter()
         .filter(|e| e.message.contains("ring buffer test via emit_log_event"))
         .count();
 
-    let res = h.call("logger_calls", "call_emit_log_event", &[]);
-    let _ = res.expect_ok(); // dreamvm_internal:emit_log_event/1 returns ok
+    let mut cluster = SimCluster::with_code_and_atoms(1, 0x1099_0001, Arc::new(cs), atoms);
+    let pid = cluster.spawn_beam_mfa("logger_calls", "call_emit_log_event", &[]);
+    let turns = cluster.run_until_quiescent(1_000, 1_000);
+    assert!(turns < 1_000, "logger_calls must terminate promptly");
+    let rec = cluster
+        .completed_record(pid)
+        .expect("logger_calls completed");
+    assert_eq!(
+        rec.normal_return,
+        Some(DetachedTerm::Immediate(RawWord::atom(ATOM_OK))),
+        "dreamvm_internal:emit_log_event/1 must return ok"
+    );
 
-    let after = h
-        .recent_log_events()
+    let after = dreamvm_logging::recent_events()
         .iter()
         .filter(|e| e.message.contains("ring buffer test via emit_log_event"))
         .count();
@@ -43,8 +60,7 @@ fn emit_log_event_bif_reaches_ring_buffer() {
         "dreamvm_internal:emit_log_event/1 must push the event into the ring buffer"
     );
 
-    let event = h
-        .recent_log_events()
+    let event = dreamvm_logging::recent_events()
         .into_iter()
         .rfind(|e| e.message.contains("ring buffer test via emit_log_event"))
         .expect("event must be in the ring buffer");

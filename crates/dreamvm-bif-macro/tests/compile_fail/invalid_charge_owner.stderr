@@ -1,5 +1,0 @@
-error: charge_owner must be "descriptor", "body", "continuation", or "intercept", got "callback"
- --> tests/compile_fail/invalid_charge_owner.rs:3:39
-  |
-3 | #[bif(module = "test", charge_owner = "callback")]
-  |                                       ^^^^^^^^^^

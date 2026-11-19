@@ -235,7 +235,7 @@ fn default_filter_directive(directive: &str) -> String {
 /// default boot dropped every tracing event including `warn!` / `error!`.
 /// The mapping mirrors the OTP-logger bridge in `backend.rs`
 /// (emergency/alert/critical -> error, notice -> info). `None` passes a
-/// genuine tracing directive (e.g. `"dreamvm_interp=trace"`, `"warn"`)
+/// genuine tracing directive (e.g. `"dreamvm_core_exec=trace"`, `"warn"`)
 /// through untouched.
 fn otp_level_directive(level: &str) -> Option<&'static str> {
     Some(match level.to_ascii_lowercase().as_str() {
@@ -333,7 +333,7 @@ mod tests {
         );
         // Real tracing directives pass through untouched.
         assert_eq!(
-            build_filter("dreamvm_interp=trace").max_level_hint(),
+            build_filter("dreamvm_core_exec=trace").max_level_hint(),
             Some(LevelFilter::TRACE)
         );
     }

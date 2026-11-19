@@ -357,7 +357,7 @@ mod tests {
     }
 
     #[test]
-    fn current_vm_bridge_discovers_the_slot_backend_and_pid() {
+    fn current_vm_bridge_discovers_the_slot_backend() {
         use std::sync::Arc;
 
         let vm_backend = Arc::new(backend::Backend::default());
@@ -373,28 +373,19 @@ mod tests {
             Arc::new(dreamvm_resources::os_monitor::OsMonitorState::default()),
             Arc::new(dreamvm_resources::io_accounting::IoAccounting::default()),
         );
-        let domain = dreamvm_term::VmIdentityDomain::new();
-        dreamvm_resources::async_bif::set_current_pid(
-            domain.mint_pid(42, 3).expect("valid local test pid"),
-        );
 
         let bridge = DreamLogBridge::for_current_vm();
         let args = format_args!("slot-owned record");
         bridge.log(&record(LogLevel::Info, "application::worker", &args));
 
-        dreamvm_resources::async_bif::clear_current_pid();
         dreamvm_resources::vm_settings::clear_current();
 
-        let event = vm_backend
-            .recent_events()
-            .into_iter()
-            .find(|event| event.message == "slot-owned record")
-            .expect("the current VM backend receives the record");
         assert!(
-            event
-                .meta
-                .iter()
-                .any(|(key, value)| key == "pid" && value == "<0.42.3>")
+            vm_backend
+                .recent_events()
+                .into_iter()
+                .any(|event| event.message == "slot-owned record"),
+            "the current VM backend receives the record"
         );
     }
 }

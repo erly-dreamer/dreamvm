@@ -17,11 +17,10 @@
 //! rather than a panic).
 //!
 //! A `cost = "..."` expression is *dynamic* unless it is a bare literal or
-//! const path: the `#[bif]` macro emits a `BifCostFn` (`fn(BifArgs) -> u32`)
-//! registered alongside the BIF so the dispatch path evaluates the expression,
-//! charging reductions proportional to the live input size when it references
-//! `len(argN)`. A bare literal or const path stays a compile-time `cost`
-//! constant with no cost function.
+//! const path: `#[bif]` validates that every `len(argN)` reference lies within
+//! `1..=arity` at compile time and records a baseline static cost in
+//! `CoreBifRegistration`, while a bare literal or const path lowers directly
+//! to that compile-time `u32` constant.
 
 use proc_macro2::{Literal, Span, TokenStream as TokenStream2};
 use quote::quote;
@@ -69,22 +68,11 @@ impl CostExpr {
         Ok(expr)
     }
 
-    /// Lower against the selected lexical argument facade.
-    ///
-    /// The callback receives one `BifArgs` cohort of call-scoped argument
-    /// views. The dynamic length leaf reads those views; arithmetic and
-    /// constant paths retain their authored meaning.
-    pub(crate) fn to_selected_token_stream(&self, arity: usize) -> syn::Result<TokenStream2> {
-        self.lower_selected(arity)
-    }
-
-    /// Return a constant token for a registration's `BifCostModel::Constant`.
+    /// Return a constant token for `CoreBifRegistration::base_cost`.
     ///
     /// For `Literal(n)` returns the integer literal; for `Path(p)` returns the
     /// path (must resolve to a `u32` const in the consumer crate's scope).
-    /// Any other expression is dynamic and returns the `0u32` placeholder; the
-    /// registration pairs it with the generated runtime callback, and dispatch
-    /// uses the callback rather than the placeholder.
+    /// Any other expression is dynamic and returns `1u32` as its baseline cost.
     pub(crate) fn to_static_cost_token(&self) -> TokenStream2 {
         match self {
             CostExpr::Literal(n) => {
@@ -92,15 +80,11 @@ impl CostExpr {
                 quote! { #lit }
             }
             CostExpr::Path(path) => quote! { #path },
-            _ => quote! { 0u32 },
+            _ => quote! { 1u32 },
         }
     }
 
-    /// Whether this expression needs the generated `BifCostFn` callback.
-    ///
-    /// Only a bare literal or const path is a compile-time constant. Every
-    /// other expression (including arithmetic over constants) is lowered
-    /// through the callback, which evaluates it with saturating arithmetic.
+    /// Whether this expression uses dynamic operators or `len(argN)` leaves.
     pub(crate) fn is_dynamic(&self) -> bool {
         !matches!(self, CostExpr::Literal(_) | CostExpr::Path(_))
     }
@@ -128,50 +112,6 @@ impl CostExpr {
                 l.validate_arity_bounds(arity)?;
                 r.validate_arity_bounds(arity)
             }
-        }
-    }
-
-    fn lower_selected(&self, arity: usize) -> syn::Result<TokenStream2> {
-        match self {
-            CostExpr::Literal(n) => {
-                let lit = Literal::u32_suffixed(*n);
-                Ok(quote! { #lit })
-            }
-            CostExpr::Len(idx) => {
-                if *idx == 0 || *idx > arity {
-                    return Err(syn::Error::new(
-                        Span::call_site(),
-                        format!(
-                            "cost DSL `len(arg{idx})` is out of range: the BIF has {arity} parameter(s) (1-indexed)",
-                        ),
-                    ));
-                }
-                let ordinal = Literal::usize_unsuffixed(*idx - 1);
-                Ok(quote! {
-                    ::dreamvm_bif_traits::bif_cost_arg_len(args, #ordinal)
-                })
-            }
-            CostExpr::Add(left, right) => {
-                let left = left.lower_selected(arity)?;
-                let right = right.lower_selected(arity)?;
-                Ok(quote! { (#left).saturating_add(#right) })
-            }
-            CostExpr::Sub(left, right) => {
-                let left = left.lower_selected(arity)?;
-                let right = right.lower_selected(arity)?;
-                Ok(quote! { (#left).saturating_sub(#right) })
-            }
-            CostExpr::Mul(left, right) => {
-                let left = left.lower_selected(arity)?;
-                let right = right.lower_selected(arity)?;
-                Ok(quote! { (#left).saturating_mul(#right) })
-            }
-            CostExpr::Div(left, right) => {
-                let left = left.lower_selected(arity)?;
-                let right = right.lower_selected(arity)?;
-                Ok(quote! { (#left).checked_div(#right).unwrap_or(0u32) })
-            }
-            CostExpr::Path(path) => Ok(quote! { #path }),
         }
     }
 }

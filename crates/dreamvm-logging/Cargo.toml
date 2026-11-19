@@ -9,14 +9,11 @@ description = "Erlang logger, error_logger, and SASL integration for Rust tracin
 
 [dependencies]
 arc-swap = { workspace = true }
-dreamvm-bif-macro = { path = "../dreamvm-bif-macro" }
-dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }
 dreamvm-core-bif = { workspace = true }
+dreamvm-core-code = { workspace = true }
 dreamvm-core-heap = { workspace = true }
 dreamvm-core-word = { workspace = true }
-dreamvm-code-server = { path = "../dreamvm-code-server" }
 dreamvm-resources = { path = "../dreamvm-resources" }
-dreamvm-term = { path = "../dreamvm-term" }
 erly-etf = { workspace = true }
 erly-io-lib = { workspace = true }
 erly-symbols = { workspace = true }
@@ -31,7 +28,11 @@ erly-crashdump = { workspace = true }
 erly-crashdump-encode = { workspace = true }
 
 [dev-dependencies]
-dreamvm-test-harness = { path = "../dreamvm-test-harness" }
+dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang" }
+dreamvm-core-actor = { workspace = true }
+dreamvm-core-exec = { workspace = true }
+dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
+dreamvm-test-harness = { path = "../dreamvm-test-harness", default-features = false }
 toml = { workspace = true }
 
 [lints]

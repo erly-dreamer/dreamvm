@@ -18,16 +18,9 @@ proc-macro-crate = { workspace = true }
 
 [dev-dependencies]
 trybuild = { workspace = true }
-dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }
 dreamvm-core-bif = { workspace = true }
 dreamvm-core-word = { workspace = true }
-dreamvm-term = { path = "../dreamvm-term" }
-# Required because the default (non-process) `#[bif]` expansion emits
-# `::inventory::submit!`; the non_process.rs compile-pass test depends on it
-# the same way a component consumer that bypasses `dreamvm-native` must.
 inventory = { workspace = true }
-# Resident callback compile fixtures use the canonical process inventory.
-dreamvm-process = { path = "../dreamvm-process" }
 
 [lints]
 workspace = true
