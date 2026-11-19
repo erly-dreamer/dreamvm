@@ -2,11 +2,12 @@
 //! built directly on `dreamvm-core-heap::ets_full` and `dreamvm-core-bif`.
 //!
 //! Zero `OwnedTerm` or `TermDocument` intermediate staging is used: table objects,
-//! heir/gift terms, and continuations live in `SPACE_DETACHED` `DetachedRow` slabs
-//! accounted under `OriginAlloc<Ets>`.
+//! heir/gift terms, compiled match specifications, and continuations live in
+//! `SPACE_DETACHED` `DetachedRow` slabs accounted under `OriginAlloc<Ets>`.
 
+use core::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, LazyLock, Mutex, RwLock, Weak};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -32,10 +33,24 @@ pub use crate::types::{
 /// Reserved `HDR_LOCAL_REF` bit marking an ETS pagination continuation handle.
 pub const ETS_CONT_REF_FLAG: u64 = 1_u64 << 61;
 
-const ETS_REF_ID_MASK: u64 = (1_u64 << 60) - 1;
+/// Reserved `HDR_LOCAL_REF` bit marking a compiled match-specification handle (`ets:match_spec_compile/1`).
+pub const ETS_CMS_REF_FLAG: u64 = 1_u64 << 60;
+
+/// Reserved `HDR_LOCAL_REF` bit marking an `ets:internal_request_all/0` reply tag reference.
+pub const ETS_REQ_REF_FLAG: u64 = 1_u64 << 59;
+
+const ETS_REF_KIND_MASK: u64 =
+    ETS_TID_REF_FLAG | ETS_CONT_REF_FLAG | ETS_CMS_REF_FLAG | ETS_REQ_REF_FLAG;
+const ETS_REF_ID_MASK: u64 = (1_u64 << 59) - 1;
 
 /// OTP default `+e` maximum table floor.
 pub const DEFAULT_MAX_TABLES: u32 = 8_192;
+
+/// Maximum retained pagination continuation entries per registry before oldest eviction.
+const MAX_LIVE_CONTINUATIONS: usize = 16_384;
+
+/// Maximum explicit lock count accepted by `{write_concurrency, {debug_hash_fixed_number_of_locks, N}}`.
+const MAX_EXPLICIT_LOCKS: i64 = 32_768;
 
 // ============================================================================
 // Options & Type Conversions
@@ -56,11 +71,7 @@ const fn reduce_explicit_locks(requested: i64) -> u32 {
     if requested <= 64 {
         return 64;
     }
-    let capped = if requested > (u32::MAX as i64) {
-        u32::MAX
-    } else {
-        requested as u32
-    };
+    let capped = requested as u32;
     let pow2 = 1_u32 << (31 - capped.leading_zeros());
     if pow2 < 64 { 64 } else { pow2 }
 }
@@ -84,8 +95,10 @@ pub struct CoreEtsCreateOptions {
     pub compressed: bool,
     /// Requested `decentralized_counters` flag.
     pub decentralized_counters: bool,
-    /// Optional heir `(heir_pid, detached_heir_data)`.
+    /// Optional 3-tuple heir `(heir_pid, detached_heir_data)` delivering `'ETS-TRANSFER'`.
     pub heir: Option<(RawWord, DetachedRow)>,
+    /// Optional 2-tuple silent heir `heir_pid` (`{heir, Pid}`) transferring without a message.
+    pub silent_heir: Option<RawWord>,
 }
 
 impl Default for CoreEtsCreateOptions {
@@ -100,12 +113,13 @@ impl Default for CoreEtsCreateOptions {
             compressed: false,
             decentralized_counters: false,
             heir: None,
+            silent_heir: None,
         }
     }
 }
 
 /// Typed `{'ETS-TRANSFER', Tab, FromPid, Data}` event produced by `give_away/3`
-/// or owner process exit with a live heir.
+/// or owner process exit with a live 3-tuple heir.
 #[derive(Clone)]
 pub struct CoreEtsOwnerTransfer {
     /// Recipient process pid.
@@ -124,6 +138,7 @@ pub struct CoreEtsOwnerTransfer {
 
 impl CoreEtsOwnerTransfer {
     /// Allocates or returns the BEAM table handle (`Name` for `named_table`, `TidRef` otherwise).
+    #[inline]
     pub fn table_handle_in_heap(&self, heap: &mut HeapMut<'_>) -> RawWord {
         if self.named_table {
             RawWord::atom(self.name_atom)
@@ -161,7 +176,7 @@ struct CoreEtsTableMetadata {
     name_atom: u32,
     owner_pid: RawWord,
     access: AccessMode,
-    heir: Option<(RawWord, DetachedRow)>,
+    heir: Option<(RawWord, Option<DetachedRow>)>,
 }
 
 #[derive(Default)]
@@ -173,7 +188,7 @@ struct CoreEtsFixationState {
 }
 
 /// Re-hosted ETS table wrapping `dreamvm_core_heap::ets_full::EtsTable` with
-/// access control, owner/heir metadata, fixation tracking, and `OriginAlloc<Ets>` memory reporting.
+/// access control, owner/heir metadata, fixation tracking, and per-table `OriginAlloc<Ets>` memory reporting.
 pub struct CoreEtsTable {
     id: TableId,
     tid_ref_id: u64,
@@ -186,6 +201,8 @@ pub struct CoreEtsTable {
     decentralized_counters: bool,
     node_atom: u32,
     boot_instant: Instant,
+    base_ets_bytes: usize,
+    tracked_ets_bytes: AtomicUsize,
     metadata: RwLock<CoreEtsTableMetadata>,
     fixation: Mutex<CoreEtsFixationState>,
     mutation_lock: Mutex<()>,
@@ -193,61 +210,85 @@ pub struct CoreEtsTable {
 }
 
 impl CoreEtsTable {
+    #[inline(always)]
+    fn record_ets_delta<R>(&self, f: impl FnOnce() -> R) -> R {
+        let before = Ets::live_bytes();
+        let out = f();
+        let after = Ets::live_bytes();
+        let delta = (after as isize).wrapping_sub(before as isize);
+        let _ = self.tracked_ets_bytes.try_update(
+            AtomicOrdering::Relaxed,
+            AtomicOrdering::Relaxed,
+            |cur| Some(cur.saturating_add_signed(delta).max(self.base_ets_bytes)),
+        );
+        out
+    }
+
     /// Internal table identifier.
+    #[inline(always)]
     #[must_use]
     pub const fn id(&self) -> TableId {
         self.id
     }
 
     /// Reference ID encoded into anonymous `HDR_LOCAL_REF` handles (`ETS_TID_REF_FLAG | id`).
+    #[inline(always)]
     #[must_use]
     pub const fn tid_ref_id(&self) -> u64 {
         self.tid_ref_id
     }
 
     /// Logical ETS table type (`Set`, `OrderedSet`, `Bag`, `DuplicateBag`).
+    #[inline(always)]
     #[must_use]
     pub const fn table_type(&self) -> TableType {
         self.table_type
     }
 
     /// Whether the table is registered by name (`named_table`).
+    #[inline(always)]
     #[must_use]
     pub const fn named_table(&self) -> bool {
         self.named_table
     }
 
     /// One-based tuple key field position.
+    #[inline(always)]
     #[must_use]
     pub const fn keypos_1based(&self) -> usize {
         self.keypos_1based
     }
 
     /// Effective `read_concurrency` status flag.
+    #[inline(always)]
     #[must_use]
     pub const fn read_concurrency(&self) -> bool {
         self.read_concurrency
     }
 
     /// Effective `write_concurrency` status flag.
+    #[inline(always)]
     #[must_use]
     pub const fn write_concurrency(&self) -> WriteConcurrency {
         self.write_concurrency
     }
 
     /// Effective `compressed` status flag.
+    #[inline(always)]
     #[must_use]
     pub const fn compressed(&self) -> bool {
         self.compressed
     }
 
     /// Effective `decentralized_counters` status flag.
+    #[inline(always)]
     #[must_use]
     pub const fn decentralized_counters(&self) -> bool {
         self.decentralized_counters
     }
 
     /// Current table name atom index.
+    #[inline]
     #[must_use]
     pub fn name_atom(&self) -> u32 {
         self.metadata
@@ -257,6 +298,7 @@ impl CoreEtsTable {
     }
 
     /// Current owner process pid word.
+    #[inline]
     #[must_use]
     pub fn owner_pid(&self) -> RawWord {
         self.metadata
@@ -266,6 +308,7 @@ impl CoreEtsTable {
     }
 
     /// Current access mode (`Public`, `Protected`, `Private`).
+    #[inline]
     #[must_use]
     pub fn access(&self) -> AccessMode {
         self.metadata
@@ -275,6 +318,7 @@ impl CoreEtsTable {
     }
 
     /// Current heir pid, if configured.
+    #[inline]
     #[must_use]
     pub fn heir_pid(&self) -> Option<RawWord> {
         self.metadata
@@ -286,6 +330,7 @@ impl CoreEtsTable {
     }
 
     /// Checks whether `caller` is permitted to read this table.
+    #[inline(always)]
     #[must_use]
     pub fn can_read(&self, caller: RawWord) -> bool {
         let meta = self
@@ -296,6 +341,7 @@ impl CoreEtsTable {
     }
 
     /// Checks whether `caller` is permitted to write to this table.
+    #[inline(always)]
     #[must_use]
     pub fn can_write(&self, caller: RawWord) -> bool {
         let meta = self
@@ -306,38 +352,56 @@ impl CoreEtsTable {
     }
 
     /// Returns the number of objects stored in this table.
+    #[inline]
     #[must_use]
     pub fn len(&self) -> usize {
         self.table.len()
     }
 
     /// Returns `true` if the table has zero stored objects.
+    #[inline]
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.table.is_empty()
     }
 
     /// Returns `true` if any process holds a `safe_fixtable` lock on this table.
+    #[inline]
     #[must_use]
     pub fn is_fixed(&self) -> bool {
         self.table.is_fixed()
     }
 
-    /// Returns memory footprint in 64-bit BEAM words tracked via `OriginAlloc<Ets>`.
+    /// Returns per-table memory footprint in 64-bit BEAM words tracked via `OriginAlloc<Ets>`.
     #[must_use]
     pub fn memory_words(&self) -> u64 {
-        let origin_words = (Ets::live_bytes() / core::mem::size_of::<RawWord>()) as u64;
+        let heir_words = self
+            .metadata
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .heir
+            .as_ref()
+            .and_then(|(_, d)| d.as_ref())
+            .map_or(0_u64, |r| r.words.len() as u64);
+        let tracked_words = (self.tracked_ets_bytes.load(AtomicOrdering::Relaxed)
+            / core::mem::size_of::<RawWord>()) as u64;
+        let vm_live_words = (Ets::live_bytes() / core::mem::size_of::<RawWord>()) as u64;
         let floor = 32_u64.saturating_add((self.table.len() as u64).saturating_mul(6));
-        origin_words.max(floor)
+        tracked_words
+            .saturating_add(heir_words)
+            .min(vm_live_words.max(floor))
+            .max(floor)
     }
 
     /// Returns the underlying `dreamvm_core_heap::ets_full::EtsTable`.
+    #[inline(always)]
     #[must_use]
     pub const fn inner(&self) -> &Arc<EtsTable> {
         &self.table
     }
 
     /// Public handle term (`Name` atom for `named_table`, `HDR_LOCAL_REF` otherwise).
+    #[inline]
     pub fn public_handle_in_heap(&self, heap: &mut HeapMut<'_>) -> RawWord {
         if self.named_table {
             RawWord::atom(self.name_atom())
@@ -425,6 +489,7 @@ impl CoreEtsTable {
     /// # Errors
     /// Returns `HeapErr::BadArg` on denied write access, non-tuple input, improper list,
     /// or any tuple whose arity is less than `keypos_1based`.
+    #[inline]
     pub fn insert_in_heap(
         &self,
         heap: &mut HeapMut<'_>,
@@ -439,7 +504,7 @@ impl CoreEtsTable {
         }
         if heap.object_tail(obj_or_list, TAG_TUPLE).is_some() {
             validate_tuple_arity(heap, obj_or_list, self.keypos_1based)?;
-            return self.table.insert_in_heap(heap, obj_or_list);
+            return self.record_ets_delta(|| self.table.insert_in_heap(heap, obj_or_list));
         }
         if heap.object_tail(obj_or_list, TAG_CONS).is_some() {
             let rows = collect_validated_tuple_list(heap, obj_or_list, self.keypos_1based)?;
@@ -447,10 +512,12 @@ impl CoreEtsTable {
                 .mutation_lock
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            for row in rows {
-                self.table.insert_in_heap(heap, row)?;
-            }
-            return Ok(());
+            return self.record_ets_delta(|| {
+                for row in rows {
+                    self.table.insert_in_heap(heap, row)?;
+                }
+                Ok(())
+            });
         }
         Err(HeapErr::BadArg)
     }
@@ -459,6 +526,7 @@ impl CoreEtsTable {
     ///
     /// # Errors
     /// Returns `HeapErr::BadArg` on denied write access, malformed input, or short tuples.
+    #[inline]
     pub fn insert_new_in_heap(
         &self,
         heap: &mut HeapMut<'_>,
@@ -477,7 +545,7 @@ impl CoreEtsTable {
                 .mutation_lock
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            return self.table.insert_new_in_heap(heap, obj_or_list);
+            return self.record_ets_delta(|| self.table.insert_new_in_heap(heap, obj_or_list));
         }
         if heap.object_tail(obj_or_list, TAG_CONS).is_some() {
             let rows = collect_validated_tuple_list(heap, obj_or_list, self.keypos_1based)?;
@@ -491,9 +559,12 @@ impl CoreEtsTable {
                     return Ok(false);
                 }
             }
-            for row in rows {
-                self.table.insert_in_heap(heap, row)?;
-            }
+            self.record_ets_delta(|| -> Result<(), HeapErr> {
+                for row in rows {
+                    self.table.insert_in_heap(heap, row)?;
+                }
+                Ok(())
+            })?;
             return Ok(true);
         }
         Err(HeapErr::BadArg)
@@ -503,6 +574,7 @@ impl CoreEtsTable {
     ///
     /// # Errors
     /// Returns `HeapErr::BadArg` when `caller` lacks read access.
+    #[inline]
     pub fn lookup_in_heap(
         &self,
         heap: &mut HeapMut<'_>,
@@ -519,6 +591,7 @@ impl CoreEtsTable {
     ///
     /// # Errors
     /// Returns `HeapErr::BadArg` on denied read access, missing key, or invalid `pos_1based`.
+    #[inline]
     pub fn lookup_element_in_heap(
         &self,
         heap: &mut HeapMut<'_>,
@@ -537,6 +610,7 @@ impl CoreEtsTable {
     /// # Errors
     /// Returns `HeapErr::BadArg` on denied read access, `pos_1based == 0`, or `pos_1based` out
     /// of bounds for a present key.
+    #[inline]
     pub fn lookup_element_default_in_heap(
         &self,
         heap: &mut HeapMut<'_>,
@@ -558,6 +632,7 @@ impl CoreEtsTable {
     ///
     /// # Errors
     /// Returns `HeapErr::BadArg` on denied read access.
+    #[inline]
     pub fn member_in_heap(
         &self,
         heap: &HeapMut<'_>,
@@ -574,6 +649,7 @@ impl CoreEtsTable {
     ///
     /// # Errors
     /// Returns `HeapErr::BadArg` on denied write access.
+    #[inline]
     pub fn take_in_heap(
         &self,
         heap: &mut HeapMut<'_>,
@@ -583,13 +659,14 @@ impl CoreEtsTable {
         if !self.can_write(caller) {
             return Err(HeapErr::BadArg);
         }
-        Ok(self.table.take_in_heap(heap, key))
+        Ok(self.record_ets_delta(|| self.table.take_in_heap(heap, key)))
     }
 
     /// `ets:delete/2`.
     ///
     /// # Errors
     /// Returns `HeapErr::BadArg` on denied write access.
+    #[inline]
     pub fn delete_key_in_heap(
         &self,
         heap: &HeapMut<'_>,
@@ -599,7 +676,7 @@ impl CoreEtsTable {
         if !self.can_write(caller) {
             return Err(HeapErr::BadArg);
         }
-        let _ = self.table.delete_key_in_heap(heap, key);
+        let _ = self.record_ets_delta(|| self.table.delete_key_in_heap(heap, key));
         Ok(())
     }
 
@@ -607,6 +684,7 @@ impl CoreEtsTable {
     ///
     /// # Errors
     /// Returns `HeapErr::BadArg` on denied write access or malformed object tuple.
+    #[inline]
     pub fn delete_object_in_heap(
         &self,
         heap: &HeapMut<'_>,
@@ -616,7 +694,7 @@ impl CoreEtsTable {
         if !self.can_write(caller) {
             return Err(HeapErr::BadArg);
         }
-        let _ = self.table.delete_object_in_heap(heap, obj)?;
+        let _ = self.record_ets_delta(|| self.table.delete_object_in_heap(heap, obj))?;
         Ok(())
     }
 
@@ -624,7 +702,18 @@ impl CoreEtsTable {
     ///
     /// # Errors
     /// Returns `HeapErr::BadArg` on denied write access.
+    #[inline]
     pub fn delete_all_objects(&self, caller: RawWord) -> Result<(), HeapErr> {
+        let _ = self.delete_all_objects_counted(caller)?;
+        Ok(())
+    }
+
+    /// Atomically clears all objects and returns the removed object count (`ets:internal_delete_all/2`).
+    ///
+    /// # Errors
+    /// Returns `HeapErr::BadArg` on denied write access.
+    #[inline]
+    pub fn delete_all_objects_counted(&self, caller: RawWord) -> Result<usize, HeapErr> {
         if !self.can_write(caller) {
             return Err(HeapErr::BadArg);
         }
@@ -632,14 +721,26 @@ impl CoreEtsTable {
             .mutation_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let count = self.table.len();
+        let before = Ets::live_bytes();
         self.table.delete_all_objects();
-        Ok(())
+        let after = Ets::live_bytes();
+        let delta = (after as isize).wrapping_sub(before as isize);
+        let _ = self.tracked_ets_bytes.try_update(
+            AtomicOrdering::Relaxed,
+            AtomicOrdering::Relaxed,
+            |cur| Some(cur.saturating_add_signed(delta).max(self.base_ets_bytes)),
+        );
+        self.tracked_ets_bytes
+            .store(self.base_ets_bytes, AtomicOrdering::Relaxed);
+        Ok(count)
     }
 
     /// `ets:update_element/3,4`.
     ///
     /// # Errors
     /// Returns `HeapErr::BadArg` on denied write access, `bag`/`duplicate_bag`, or invalid update spec/default.
+    #[inline]
     pub fn update_element_in_heap(
         &self,
         heap: &mut HeapMut<'_>,
@@ -651,33 +752,44 @@ impl CoreEtsTable {
         if !self.can_write(caller) || self.table_type.is_bag() {
             return Err(HeapErr::BadArg);
         }
+        if let Some(def_row) = default_tuple {
+            validate_tuple_arity(heap, def_row, self.keypos_1based)?;
+            let updates = parse_element_updates(heap, spec)?;
+            for &(pos, _) in &updates {
+                if pos == 0 || pos == self.keypos_1based {
+                    return Err(HeapErr::BadArg);
+                }
+            }
+            let _lock = self
+                .mutation_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            return self.record_ets_delta(|| {
+                if !self.table.member_in_heap(heap, key) {
+                    let patched = patch_default_tuple_key(heap, def_row, self.keypos_1based, key)?;
+                    let arity = tuple_arity_in_heap(heap, patched)?;
+                    for &(pos, _) in &updates {
+                        if pos > arity {
+                            return Err(HeapErr::BadArg);
+                        }
+                    }
+                    self.table.insert_in_heap(heap, patched)?;
+                }
+                self.table.update_element_in_heap(heap, key, &updates)
+            });
+        }
+
+        // OTP `ets:update_element/3` returns `false` immediately if `key` is absent.
+        if !self.table.member_in_heap(heap, key) {
+            return Ok(false);
+        }
         let updates = parse_element_updates(heap, spec)?;
         for &(pos, _) in &updates {
             if pos == 0 || pos == self.keypos_1based {
                 return Err(HeapErr::BadArg);
             }
         }
-        if let Some(def_row) = default_tuple {
-            if !is_any_tuple(heap, def_row) {
-                return Err(HeapErr::BadArg);
-            }
-            let _lock = self
-                .mutation_lock
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if !self.table.member_in_heap(heap, key) {
-                let patched = patch_default_tuple_key(heap, def_row, self.keypos_1based, key)?;
-                let arity = tuple_arity_in_heap(heap, patched)?;
-                for &(pos, _) in &updates {
-                    if pos > arity {
-                        return Err(HeapErr::BadArg);
-                    }
-                }
-                self.table.insert_in_heap(heap, patched)?;
-            }
-            return self.table.update_element_in_heap(heap, key, &updates);
-        }
-        self.table.update_element_in_heap(heap, key, &updates)
+        self.record_ets_delta(|| self.table.update_element_in_heap(heap, key, &updates))
     }
 
     /// `ets:update_counter/3,4`.
@@ -685,6 +797,7 @@ impl CoreEtsTable {
     /// # Errors
     /// Returns `HeapErr::BadArg` on denied write access, `bag`/`duplicate_bag`, missing key (without valid default),
     /// non-integer target field, or invalid counter op.
+    #[inline]
     pub fn update_counter_in_heap(
         &self,
         heap: &mut HeapMut<'_>,
@@ -704,21 +817,21 @@ impl CoreEtsTable {
             }
         }
         if let Some(def_row) = default_tuple {
-            if !is_any_tuple(heap, def_row) {
-                return Err(HeapErr::BadArg);
-            }
+            validate_tuple_arity(heap, def_row, self.keypos_1based)?;
             let _lock = self
                 .mutation_lock
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if !self.table.member_in_heap(heap, key) {
-                let patched = patch_default_tuple_key(heap, def_row, self.keypos_1based, key)?;
-                validate_counter_ops_on_tuple(heap, patched, &ops)?;
-                self.table.insert_in_heap(heap, patched)?;
-            }
-            return self.apply_parsed_counter_ops(heap, key, &ops, is_list);
+            return self.record_ets_delta(|| {
+                if !self.table.member_in_heap(heap, key) {
+                    let patched = patch_default_tuple_key(heap, def_row, self.keypos_1based, key)?;
+                    validate_counter_ops_on_tuple(heap, patched, &ops)?;
+                    self.table.insert_in_heap(heap, patched)?;
+                }
+                self.apply_parsed_counter_ops(heap, key, &ops, is_list)
+            });
         }
-        self.apply_parsed_counter_ops(heap, key, &ops, is_list)
+        self.record_ets_delta(|| self.apply_parsed_counter_ops(heap, key, &ops, is_list))
     }
 
     fn apply_parsed_counter_ops(
@@ -729,6 +842,13 @@ impl CoreEtsTable {
         is_list: bool,
     ) -> Result<RawWord, HeapErr> {
         if is_list {
+            if ops.is_empty() {
+                return if self.table.member_in_heap(heap, key) {
+                    Ok(RawWord::nil())
+                } else {
+                    Err(HeapErr::BadArg)
+                };
+            }
             let vals = self.table.update_counter_many_in_heap(heap, key, ops)?;
             let mut acc = RawWord::nil();
             for v in vals.into_iter().rev() {
@@ -745,6 +865,7 @@ impl CoreEtsTable {
     ///
     /// # Errors
     /// Returns `HeapErr::BadArg` on denied read access or invalid match specification.
+    #[inline]
     pub fn select_in_heap(
         &self,
         heap: &mut HeapMut<'_>,
@@ -763,6 +884,7 @@ impl CoreEtsTable {
     ///
     /// # Errors
     /// Returns `HeapErr::BadArg` on denied read access or invalid match specification.
+    #[inline]
     pub fn select_reverse_in_heap(
         &self,
         heap: &mut HeapMut<'_>,
@@ -786,6 +908,7 @@ impl CoreEtsTable {
     ///
     /// # Errors
     /// Returns `HeapErr::BadArg` on denied read access or invalid match specification.
+    #[inline]
     pub fn select_count_in_heap(
         &self,
         heap: &mut HeapMut<'_>,
@@ -800,10 +923,11 @@ impl CoreEtsTable {
         Ok(self.table.select_count(&ms))
     }
 
-    /// `ets:select_delete/2`.
+    /// `ets:select_delete/2` and `ets:internal_select_delete/2`.
     ///
     /// # Errors
     /// Returns `HeapErr::BadArg` on denied write access or invalid match specification.
+    #[inline]
     pub fn select_delete_in_heap(
         &self,
         heap: &mut HeapMut<'_>,
@@ -815,7 +939,7 @@ impl CoreEtsTable {
             return Err(HeapErr::BadArg);
         }
         let ms = CompiledMatchSpec::compile_from_heap(heap, atoms, ms_word)?;
-        Ok(self.table.select_delete(&ms))
+        Ok(self.record_ets_delta(|| self.table.select_delete(&ms)))
     }
 
     /// `ets:select_replace/2` — atomic match-and-replace preserving the key at `keypos_1based`.
@@ -823,6 +947,7 @@ impl CoreEtsTable {
     /// # Errors
     /// Returns `HeapErr::BadArg` on denied write access, `bag` table type, invalid match spec,
     /// static key-change violation, or non-tuple / short replacement body result.
+    #[inline]
     pub fn select_replace_in_heap(
         &self,
         heap: &mut HeapMut<'_>,
@@ -848,14 +973,15 @@ impl CoreEtsTable {
             let new_list = self.table.select_in_heap(heap, &ms);
             let new_rows = collect_validated_tuple_list(heap, new_list, self.keypos_1based)?;
             let count = new_rows.len();
-            for row in new_rows {
-                self.table.insert_in_heap(heap, row)?;
-            }
+            self.record_ets_delta(|| -> Result<(), HeapErr> {
+                for row in new_rows {
+                    self.table.insert_in_heap(heap, row)?;
+                }
+                Ok(())
+            })?;
             return Ok(count);
         }
 
-        // DuplicateBag: build a wrapper spec emitting `{OrigRow, NewRow}` per matched row
-        // so unmatched duplicate-key rows remain intact in exact order.
         let pair_ms_word = build_select_replace_pair_ms(heap, atoms, ms_word)?;
         let pair_ms = CompiledMatchSpec::compile_from_heap(heap, atoms, pair_ms_word)?;
         let matched_pairs_list = self.table.select_in_heap(heap, &pair_ms);
@@ -881,21 +1007,24 @@ impl CoreEtsTable {
             matched.push((orig_row, new_row, false));
         }
 
-        for key in unique_keys {
-            let all_list = self.table.take_in_heap(heap, key);
-            let all_rows = collect_proper_list(heap, all_list)?;
-            for orig in all_rows {
-                let mut replacement = orig;
-                for (m_orig, m_new, used) in &mut matched {
-                    if !*used && beam_eq_exact_in_heap(heap, orig, *m_orig) {
-                        *used = true;
-                        replacement = *m_new;
-                        break;
+        self.record_ets_delta(|| -> Result<(), HeapErr> {
+            for key in unique_keys {
+                let all_list = self.table.take_in_heap(heap, key);
+                let all_rows = collect_proper_list(heap, all_list)?;
+                for orig in all_rows {
+                    let mut replacement = orig;
+                    for (m_orig, m_new, used) in &mut matched {
+                        if !*used && beam_eq_exact_in_heap(heap, orig, *m_orig) {
+                            *used = true;
+                            replacement = *m_new;
+                            break;
+                        }
                     }
+                    self.table.insert_in_heap(heap, replacement)?;
                 }
-                self.table.insert_in_heap(heap, replacement)?;
             }
-        }
+            Ok(())
+        })?;
         Ok(matched.len())
     }
 
@@ -903,6 +1032,7 @@ impl CoreEtsTable {
     ///
     /// # Errors
     /// Returns `HeapErr::BadArg` on denied read access or invalid pattern.
+    #[inline]
     pub fn match_in_heap(
         &self,
         heap: &mut HeapMut<'_>,
@@ -921,6 +1051,7 @@ impl CoreEtsTable {
     ///
     /// # Errors
     /// Returns `HeapErr::BadArg` on denied read access or invalid pattern.
+    #[inline]
     pub fn match_object_in_heap(
         &self,
         heap: &mut HeapMut<'_>,
@@ -938,6 +1069,7 @@ impl CoreEtsTable {
     ///
     /// # Errors
     /// Returns `HeapErr::BadArg` on denied write access or invalid pattern.
+    #[inline]
     pub fn match_delete_in_heap(
         &self,
         heap: &mut HeapMut<'_>,
@@ -955,7 +1087,7 @@ impl CoreEtsTable {
             heap.alloc_cons(clause, RawWord::nil())
         };
         let ms = CompiledMatchSpec::compile_from_heap(heap, atoms, ms_word)?;
-        let _ = self.table.select_delete(&ms);
+        let _ = self.record_ets_delta(|| self.table.select_delete(&ms));
         Ok(())
     }
 
@@ -963,6 +1095,7 @@ impl CoreEtsTable {
     ///
     /// # Errors
     /// Returns `HeapErr::BadArg` on denied read access.
+    #[inline]
     pub fn first_in_heap(
         &self,
         heap: &mut HeapMut<'_>,
@@ -982,6 +1115,7 @@ impl CoreEtsTable {
     ///
     /// # Errors
     /// Returns `HeapErr::BadArg` on denied read access.
+    #[inline]
     pub fn last_in_heap(
         &self,
         heap: &mut HeapMut<'_>,
@@ -1001,6 +1135,7 @@ impl CoreEtsTable {
     ///
     /// # Errors
     /// Returns `HeapErr::BadArg` on denied read access or missing hash key.
+    #[inline]
     pub fn next_in_heap(
         &self,
         heap: &mut HeapMut<'_>,
@@ -1021,6 +1156,7 @@ impl CoreEtsTable {
     ///
     /// # Errors
     /// Returns `HeapErr::BadArg` on denied read access or missing hash key.
+    #[inline]
     pub fn prev_in_heap(
         &self,
         heap: &mut HeapMut<'_>,
@@ -1041,6 +1177,7 @@ impl CoreEtsTable {
     ///
     /// # Errors
     /// Returns `HeapErr::BadArg` on denied read access.
+    #[inline]
     pub fn first_lookup_in_heap(
         &self,
         heap: &mut HeapMut<'_>,
@@ -1061,6 +1198,7 @@ impl CoreEtsTable {
     ///
     /// # Errors
     /// Returns `HeapErr::BadArg` on denied read access.
+    #[inline]
     pub fn last_lookup_in_heap(
         &self,
         heap: &mut HeapMut<'_>,
@@ -1081,6 +1219,7 @@ impl CoreEtsTable {
     ///
     /// # Errors
     /// Returns `HeapErr::BadArg` on denied read access or missing hash key.
+    #[inline]
     pub fn next_lookup_in_heap(
         &self,
         heap: &mut HeapMut<'_>,
@@ -1104,6 +1243,7 @@ impl CoreEtsTable {
     ///
     /// # Errors
     /// Returns `HeapErr::BadArg` on denied read access or missing hash key.
+    #[inline]
     pub fn prev_lookup_in_heap(
         &self,
         heap: &mut HeapMut<'_>,
@@ -1123,10 +1263,12 @@ impl CoreEtsTable {
         }
     }
 
-    /// `ets:slot/2`.
+    /// `ets:slot/2` — returns bucket/rank rows, `'$end_of_table'` at the exact terminal
+    /// coordinate, and `HeapErr::BadArg` past the terminal coordinate.
     ///
     /// # Errors
-    /// Returns `HeapErr::BadArg` on denied read access.
+    /// Returns `HeapErr::BadArg` on denied read access or `pos_0based` past the terminal slot.
+    #[inline]
     pub fn slot_in_heap(
         &self,
         heap: &mut HeapMut<'_>,
@@ -1137,16 +1279,37 @@ impl CoreEtsTable {
         if !self.can_read(caller) {
             return Err(HeapErr::BadArg);
         }
-        Ok(self
-            .table
-            .slot_in_heap(heap, pos_0based)
-            .unwrap_or_else(|| end_of_table_word(atoms)))
+        if let Some(rows) = self.table.slot_in_heap(heap, pos_0based) {
+            return Ok(rows);
+        }
+        if pos_0based == 0 {
+            return Ok(end_of_table_word(atoms));
+        }
+        if !self.table_type.is_bag() {
+            return if pos_0based == self.table.len() {
+                Ok(end_of_table_word(atoms))
+            } else {
+                Err(HeapErr::BadArg)
+            };
+        }
+        if pos_0based > self.table.len() {
+            return Err(HeapErr::BadArg);
+        }
+        let saved_top = heap.young_top;
+        let prev_exists = self.table.slot_in_heap(heap, pos_0based - 1).is_some();
+        heap.young_top = saved_top;
+        if prev_exists {
+            Ok(end_of_table_word(atoms))
+        } else {
+            Err(HeapErr::BadArg)
+        }
     }
 
     /// `ets:tab2list/1`.
     ///
     /// # Errors
     /// Returns `HeapErr::BadArg` on denied read access.
+    #[inline]
     pub fn tab2list_in_heap(
         &self,
         heap: &mut HeapMut<'_>,
@@ -1160,9 +1323,6 @@ impl CoreEtsTable {
 
     /// Materializes `ets:info(T)` 15-field property list in exact OTP 29.0.5 order.
     pub fn info_all_in_heap(&self, heap: &mut HeapMut<'_>, atoms: &AtomTable) -> RawWord {
-        // Matches OTP 29.0.5 `ets:info/1` order:
-        // [id, decentralized_counters, read_concurrency, write_concurrency, compressed,
-        //  memory, owner, heir, name, size, node, named_table, type, keypos, protection]
         const ITEMS: [&str; 15] = [
             "id",
             "decentralized_counters",
@@ -1337,8 +1497,10 @@ enum StoredContKind {
         limit: usize,
     },
     OrderedReverse {
-        remaining_rev: Vec<DetachedRow>,
+        ms: Arc<CompiledMatchSpec>,
+        last_key: Option<DetachedRow>,
         limit: usize,
+        exhausted: bool,
     },
 }
 
@@ -1352,13 +1514,17 @@ struct CoreEtsRegistryInner {
     named: HashMap<u32, u64>,
     order: Vec<u64>,
     continuations: HashMap<u64, Arc<StoredContinuation>>,
+    cont_ring: VecDeque<u64>,
+    compiled_specs: HashMap<u64, Arc<CompiledMatchSpec>>,
     next_id: u64,
     next_cont_id: u64,
+    next_cms_id: u64,
+    next_req_id: u64,
     max_tables: u32,
 }
 
 /// VM-wide re-hosted ETS registry owning named/anonymous table indices,
-/// access modes, owner/heir transfer lifecycle, and pagination continuations.
+/// access modes, owner/heir transfer lifecycle, compiled match specs, and pagination continuations.
 pub struct CoreEtsRegistry {
     inner: RwLock<CoreEtsRegistryInner>,
     atoms: Arc<AtomTable>,
@@ -1387,8 +1553,12 @@ impl CoreEtsRegistry {
                 named: HashMap::new(),
                 order: Vec::new(),
                 continuations: HashMap::new(),
+                cont_ring: VecDeque::new(),
+                compiled_specs: HashMap::new(),
                 next_id: 1,
                 next_cont_id: 1,
+                next_cms_id: 1,
+                next_req_id: 1,
                 max_tables: DEFAULT_MAX_TABLES,
             }),
             atoms,
@@ -1397,28 +1567,40 @@ impl CoreEtsRegistry {
     }
 
     /// Synchronizes any newly interned atoms from an external `AtomTable` into
-    /// this registry's shared table so `ordered_set` atom ordering stays current.
+    /// this registry's shared table without holding nested `AtomTable` locks.
+    #[inline]
     pub fn sync_atoms(&self, external: &AtomTable) {
         if core::ptr::eq(Arc::as_ptr(&self.atoms), external) {
             return;
         }
+        self.sync_atoms_slow(external);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn sync_atoms_slow(&self, external: &AtomTable) {
         let cur_len = self.atoms.with_read_slice(|s| s.len());
-        external.with_read_slice(|slice| {
+        let missing: Vec<String> = external.with_read_slice(|slice| {
             if slice.len() > cur_len {
-                for name in slice.iter().skip(cur_len) {
-                    let _ = self.atoms.intern(name);
-                }
+                slice.iter().skip(cur_len).cloned().collect()
+            } else {
+                Vec::new()
             }
         });
+        for name in missing {
+            let _ = self.atoms.intern(&name);
+        }
     }
 
     /// Returns the total live bytes currently tracked by `OriginAlloc<Ets>`.
+    #[inline]
     #[must_use]
     pub fn ets_live_bytes() -> usize {
         Ets::live_bytes()
     }
 
     /// Returns the total live 64-bit words currently tracked by `OriginAlloc<Ets>`.
+    #[inline]
     #[must_use]
     pub fn ets_live_words() -> u64 {
         (Ets::live_bytes() / core::mem::size_of::<RawWord>()) as u64
@@ -1464,7 +1646,7 @@ impl CoreEtsRegistry {
         atoms: &AtomTable,
         owner_pid: RawWord,
         name_atom: u32,
-        mut opts: CoreEtsCreateOptions,
+        opts: CoreEtsCreateOptions,
         is_process_alive: Option<&dyn Fn(RawWord) -> bool>,
     ) -> Result<(Arc<CoreEtsTable>, RawWord), HeapErr> {
         if opts.keypos_1based == 0
@@ -1475,22 +1657,35 @@ impl CoreEtsRegistry {
         }
         self.sync_atoms(atoms);
 
-        if let Some((heir_pid, _)) = &opts.heir
-            && is_process_alive.is_some_and(|alive| !alive(*heir_pid))
-        {
-            opts.heir = None;
-        }
+        let resolved_heir: Option<(RawWord, Option<DetachedRow>)> =
+            if let Some((heir_pid, data)) = opts.heir {
+                if is_process_alive.is_some_and(|alive| !alive(heir_pid)) {
+                    None
+                } else {
+                    Some((heir_pid, Some(data)))
+                }
+            } else if let Some(heir_pid) = opts.silent_heir {
+                if is_process_alive.is_some_and(|alive| !alive(heir_pid)) {
+                    None
+                } else {
+                    Some((heir_pid, None))
+                }
+            } else {
+                None
+            };
 
         let effective_wc =
             effective_write_concurrency(opts.table_type, opts.access, opts.write_concurrency);
         let effective_rc = opts.read_concurrency && opts.access != AccessMode::Private;
         let effective_dc = effective_wc != WriteConcurrency::Off && opts.decentralized_counters;
 
+        let b_before = Ets::live_bytes();
         let inner_table = Arc::new(EtsTable::with_atoms(
             to_heap_table_type(opts.table_type),
             opts.keypos_1based,
             Arc::clone(&self.atoms),
         )?);
+        let base_ets_bytes = Ets::live_bytes().saturating_sub(b_before).max(256);
         let node_atom = atoms.intern("nonode@nohost");
 
         let mut guard = self
@@ -1523,11 +1718,13 @@ impl CoreEtsRegistry {
             decentralized_counters: effective_dc,
             node_atom,
             boot_instant: self.boot_instant,
+            base_ets_bytes,
+            tracked_ets_bytes: AtomicUsize::new(base_ets_bytes),
             metadata: RwLock::new(CoreEtsTableMetadata {
                 name_atom,
                 owner_pid,
                 access: opts.access,
-                heir: opts.heir,
+                heir: resolved_heir,
             }),
             fixation: Mutex::new(CoreEtsFixationState::default()),
             mutation_lock: Mutex::new(()),
@@ -1550,29 +1747,27 @@ impl CoreEtsRegistry {
     }
 
     /// Resolves a table handle (`Atom` for `named_table`, or `HDR_LOCAL_REF` tid).
+    #[inline]
     #[must_use]
     pub fn resolve_table(&self, heap: &HeapMut<'_>, tab: RawWord) -> Option<Arc<CoreEtsTable>> {
-        let id = if let Some(atom_id) = tab.as_atom() {
-            let guard = self
-                .inner
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            *guard.named.get(&atom_id)?
-        } else {
-            let ref_id = read_local_ref_id(heap, tab)?;
-            if (ref_id & ETS_TID_REF_FLAG) == 0 {
-                return None;
-            }
-            ref_id & ETS_REF_ID_MASK
-        };
         let guard = self
             .inner
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let id = if let Some(atom_id) = tab.as_atom() {
+            *guard.named.get(&atom_id)?
+        } else {
+            let ref_id = read_local_ref_id(heap, tab)?;
+            if (ref_id & ETS_REF_KIND_MASK) != ETS_TID_REF_FLAG {
+                return None;
+            }
+            ref_id & ETS_REF_ID_MASK
+        };
         guard.tables.get(&id).cloned()
     }
 
     /// Resolves a table by its internal [`TableId`].
+    #[inline]
     #[must_use]
     pub fn resolve_by_id(&self, id: TableId) -> Option<Arc<CoreEtsTable>> {
         self.inner
@@ -1584,6 +1779,7 @@ impl CoreEtsRegistry {
     }
 
     /// Resolves a named table's `tid_ref_id` for `ets:whereis/1`.
+    #[inline]
     #[must_use]
     pub fn whereis_ref_id(&self, name_atom: u32) -> Option<u64> {
         let guard = self
@@ -1592,6 +1788,18 @@ impl CoreEtsRegistry {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let &id = guard.named.get(&name_atom)?;
         guard.tables.get(&id).map(|t| t.tid_ref_id)
+    }
+
+    /// Mints a unique `HDR_LOCAL_REF` payload ID for `ets:internal_request_all/0`.
+    #[must_use]
+    pub fn mint_request_ref_id(&self) -> u64 {
+        let mut guard = self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let rid = guard.next_req_id;
+        guard.next_req_id = rid.wrapping_add(1).max(1);
+        ETS_REQ_REF_FLAG | (rid & ETS_REF_ID_MASK)
     }
 
     /// Materializes `ets:all/0` as a list of live public handles in creation order.
@@ -1665,10 +1873,14 @@ impl CoreEtsRegistry {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let table = guard.tables.get(&id).cloned().ok_or(HeapErr::BadArg)?;
-        if !table.can_write(caller) {
+        let mut meta = table
+            .metadata
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if meta.access != AccessMode::Public && meta.owner_pid != caller {
             return Err(HeapErr::BadArg);
         }
-        let old_name = table.name_atom();
+        let old_name = meta.name_atom;
         if table.named_table {
             if guard.named.contains_key(&new_name_atom) {
                 return Err(HeapErr::BadArg);
@@ -1676,11 +1888,8 @@ impl CoreEtsRegistry {
             guard.named.remove(&old_name);
             guard.named.insert(new_name_atom, id);
         }
-        table
-            .metadata
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .name_atom = new_name_atom;
+        meta.name_atom = new_name_atom;
+        drop(meta);
         drop(guard);
 
         if table.named_table {
@@ -1690,11 +1899,12 @@ impl CoreEtsRegistry {
         }
     }
 
-    /// Transfers table ownership (`ets:give_away/3`), validating owner and recipient liveness.
+    /// Transfers table ownership (`ets:give_away/3`), validating owner and recipient liveness
+    /// outside internal locks.
     ///
     /// # Errors
     /// Returns `HeapErr::BadArg` if the table is missing, `caller` is not the owner,
-    /// `recipient` is not a valid pid, `recipient == caller`, or `recipient` is not alive.
+    /// `recipient` is not a valid local pid, `recipient == caller`, or `recipient` is not alive.
     pub fn give_away_in_heap(
         &self,
         heap: &mut HeapMut<'_>,
@@ -1723,7 +1933,12 @@ impl CoreEtsRegistry {
         }
         let gift = DetachedRow::from_heap_mut(heap, gift_word)?;
 
-        // Re-check under directory + metadata write lock so recipient liveness & ownership stay atomic.
+        // Re-check recipient liveness BEFORE acquiring registry/metadata locks so external
+        // callbacks never execute under internal ETS locks.
+        if is_process_alive.is_some_and(|alive| !alive(recipient)) {
+            return Err(HeapErr::BadArg);
+        }
+
         let guard = self
             .inner
             .read()
@@ -1736,7 +1951,7 @@ impl CoreEtsRegistry {
             .metadata
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if meta.owner_pid != caller || is_process_alive.is_some_and(|alive| !alive(recipient)) {
+        if meta.owner_pid != caller {
             return Err(HeapErr::BadArg);
         }
         meta.owner_pid = recipient;
@@ -1781,7 +1996,7 @@ impl CoreEtsRegistry {
         };
 
         let mut new_access: Option<AccessMode> = None;
-        let mut new_heir: Option<Option<(RawWord, DetachedRow)>> = None;
+        let mut new_heir: Option<Option<(RawWord, Option<DetachedRow>)>> = None;
 
         for opt in opt_list {
             let tail = heap.object_tail(opt, TAG_TUPLE).ok_or(HeapErr::BadArg)?;
@@ -1816,14 +2031,21 @@ impl CoreEtsRegistry {
                     if new_heir.is_some() {
                         return Err(HeapErr::BadArg);
                     }
-                    let val_atom = tail
-                        .get(2)
-                        .and_then(|w| w.as_atom())
-                        .ok_or(HeapErr::BadArg)?;
-                    if atoms.resolve(val_atom).as_deref() != Some("none") {
+                    let val = *tail.get(2).ok_or(HeapErr::BadArg)?;
+                    if let Some(val_atom) = val.as_atom() {
+                        if atoms.resolve(val_atom).as_deref() != Some("none") {
+                            return Err(HeapErr::BadArg);
+                        }
+                        new_heir = Some(None);
+                    } else if val.as_pid().is_some() {
+                        if is_process_alive.is_some_and(|alive| !alive(val)) {
+                            new_heir = Some(None);
+                        } else {
+                            new_heir = Some(Some((val, None)));
+                        }
+                    } else {
                         return Err(HeapErr::BadArg);
                     }
-                    new_heir = Some(None);
                 }
                 ("heir", 3) => {
                     if new_heir.is_some() {
@@ -1838,7 +2060,7 @@ impl CoreEtsRegistry {
                         new_heir = Some(None);
                     } else {
                         let detached = DetachedRow::from_heap_mut(heap, heir_data)?;
-                        new_heir = Some(Some((heir_pid, detached)));
+                        new_heir = Some(Some((heir_pid, Some(detached))));
                     }
                 }
                 _ => return Err(HeapErr::BadArg),
@@ -1861,73 +2083,139 @@ impl CoreEtsRegistry {
         Ok(())
     }
 
-    /// Settles all tables owned by (or fixed by) an exiting process.
-    ///
-    /// Tables with a live heir (`heir_pid != exiting_pid && heir_is_live(heir_pid)`)
-    /// transfer ownership and emit a [`CoreEtsOwnerTransfer`]. Tables without a live heir
-    /// are removed from the registry and dropped so their `OriginAlloc<Ets>` allocations
-    /// are immediately reclaimed.
+    /// Settles all tables owned by (or fixed by) an exiting process without invoking
+    /// external liveness callbacks or dropping table slabs under internal registry locks.
     pub fn handle_owner_exit(
         &self,
         exiting_pid: RawWord,
         mut heir_is_live: impl FnMut(RawWord) -> bool,
     ) -> CoreEtsOwnerExitBatch {
-        let mut guard = self
-            .inner
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-
-        let all_tables: Vec<Arc<CoreEtsTable>> = guard.tables.values().cloned().collect();
+        let all_tables: Vec<Arc<CoreEtsTable>> = {
+            let guard = self
+                .inner
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.tables.values().cloned().collect()
+        };
         for t in &all_tables {
             t.release_fixations_for_pid(exiting_pid);
         }
 
-        let mut owned: Vec<(u64, Arc<CoreEtsTable>)> = guard
-            .order
-            .iter()
-            .filter_map(|id| guard.tables.get(id).map(|t| (*id, Arc::clone(t))))
-            .filter(|(_, t)| t.owner_pid() == exiting_pid)
-            .collect();
-        owned.sort_unstable_by_key(|(id, _)| *id);
+        let mut liveness_cache: HashMap<u64, bool> = HashMap::new();
+        loop {
+            let unqueried_heirs: Vec<RawWord> = {
+                let guard = self
+                    .inner
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard
+                    .order
+                    .iter()
+                    .filter_map(|id| guard.tables.get(id))
+                    .filter_map(|t| {
+                        let meta = t
+                            .metadata
+                            .read()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if meta.owner_pid != exiting_pid {
+                            return None;
+                        }
+                        meta.heir
+                            .as_ref()
+                            .map(|(hp, _)| *hp)
+                            .filter(|hp| *hp != exiting_pid && !liveness_cache.contains_key(&hp.0))
+                    })
+                    .collect()
+            };
+            if unqueried_heirs.is_empty() {
+                break;
+            }
+            for hp in unqueried_heirs {
+                liveness_cache
+                    .entry(hp.0)
+                    .or_insert_with(|| heir_is_live(hp));
+            }
+
+            let guard = self
+                .inner
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let need_reprobe = guard.order.iter().any(|id| {
+                guard.tables.get(id).is_some_and(|t| {
+                    let meta = t
+                        .metadata
+                        .read()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    meta.owner_pid == exiting_pid
+                        && meta.heir.as_ref().is_some_and(|(hp, _)| {
+                            *hp != exiting_pid && !liveness_cache.contains_key(&hp.0)
+                        })
+                })
+            });
+            if !need_reprobe {
+                break;
+            }
+        }
 
         let mut transfers = Vec::new();
         let mut destroyed_tables = Vec::new();
+        let mut retired_slabs: Vec<Arc<CoreEtsTable>> = Vec::new();
 
-        for (id, table) in owned {
-            let mut meta = table
-                .metadata
+        {
+            let mut guard = self
+                .inner
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if meta.owner_pid != exiting_pid {
-                continue;
-            }
-            let live_heir = meta
-                .heir
-                .as_ref()
-                .filter(|(heir_pid, _)| *heir_pid != exiting_pid && heir_is_live(*heir_pid))
-                .map(|(heir_pid, data)| (*heir_pid, data.clone()));
+            let mut owned: Vec<(u64, Arc<CoreEtsTable>)> = guard
+                .order
+                .iter()
+                .filter_map(|id| guard.tables.get(id).map(|t| (*id, Arc::clone(t))))
+                .collect();
+            owned.sort_unstable_by_key(|(id, _)| *id);
 
-            if let Some((heir_pid, data)) = live_heir {
-                meta.owner_pid = heir_pid;
-                let name_atom = meta.name_atom;
-                drop(meta);
-                transfers.push(CoreEtsOwnerTransfer {
-                    recipient: heir_pid,
-                    named_table: table.named_table,
-                    name_atom,
-                    tid_ref_id: table.tid_ref_id,
-                    previous_owner: exiting_pid,
-                    data,
-                });
-            } else {
-                drop(meta);
-                if let Some(removed) = guard.tables.remove(&id) {
-                    remove_table_indexes_locked(&mut guard, &removed);
-                    destroyed_tables.push(TableId(id));
-                    drop(removed);
+            for (id, table) in owned {
+                let mut meta = table
+                    .metadata
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if meta.owner_pid != exiting_pid {
+                    continue;
+                }
+                let live_heir = meta
+                    .heir
+                    .as_ref()
+                    .filter(|(hp, _)| {
+                        *hp != exiting_pid && liveness_cache.get(&hp.0).copied().unwrap_or(false)
+                    })
+                    .map(|(hp, data)| (*hp, data.clone()));
+
+                if let Some((heir_pid, maybe_data)) = live_heir {
+                    meta.owner_pid = heir_pid;
+                    let name_atom = meta.name_atom;
+                    drop(meta);
+                    if let Some(data) = maybe_data {
+                        transfers.push(CoreEtsOwnerTransfer {
+                            recipient: heir_pid,
+                            named_table: table.named_table,
+                            name_atom,
+                            tid_ref_id: table.tid_ref_id,
+                            previous_owner: exiting_pid,
+                            data,
+                        });
+                    }
+                } else {
+                    drop(meta);
+                    drop(table);
+                    if let Some(removed) = guard.tables.remove(&id) {
+                        remove_table_indexes_locked(&mut guard, &removed);
+                        destroyed_tables.push(TableId(id));
+                        retired_slabs.push(removed);
+                    }
                 }
             }
         }
+        drop(all_tables);
+        drop(retired_slabs);
 
         CoreEtsOwnerExitBatch {
             transfers,
@@ -1935,28 +2223,34 @@ impl CoreEtsRegistry {
         }
     }
 
-    /// Destroys all tables owned by `exiting_pid` without heir transfer (whole-VM shutdown).
+    /// Destroys all tables owned by `exiting_pid` without heir transfer (whole-VM shutdown),
+    /// releasing table slabs after dropping the directory lock.
     pub fn shutdown_owner_without_heir(&self, exiting_pid: RawWord) -> usize {
-        let mut guard = self
-            .inner
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let owned_ids: Vec<u64> = guard
-            .tables
-            .iter()
-            .filter(|(_, t)| t.owner_pid() == exiting_pid)
-            .map(|(id, _)| *id)
-            .collect();
-        let count = owned_ids.len();
-        for id in owned_ids {
-            if let Some(removed) = guard.tables.remove(&id) {
-                remove_table_indexes_locked(&mut guard, &removed);
-                drop(removed);
+        let mut retired: Vec<Arc<CoreEtsTable>> = Vec::new();
+        {
+            let mut guard = self
+                .inner
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let owned_ids: Vec<u64> = guard
+                .tables
+                .iter()
+                .filter(|(_, t)| t.owner_pid() == exiting_pid)
+                .map(|(id, _)| *id)
+                .collect();
+            for id in owned_ids {
+                if let Some(removed) = guard.tables.remove(&id) {
+                    remove_table_indexes_locked(&mut guard, &removed);
+                    retired.push(removed);
+                }
             }
         }
+        let count = retired.len();
+        drop(retired);
         count
     }
 
+    #[inline]
     fn resolve_table_id(&self, heap: &HeapMut<'_>, tab: RawWord) -> Option<u64> {
         if let Some(atom_id) = tab.as_atom() {
             let guard = self
@@ -1966,7 +2260,7 @@ impl CoreEtsRegistry {
             return guard.named.get(&atom_id).copied();
         }
         let ref_id = read_local_ref_id(heap, tab)?;
-        if (ref_id & ETS_TID_REF_FLAG) == 0 {
+        if (ref_id & ETS_REF_KIND_MASK) != ETS_TID_REF_FLAG {
             return None;
         }
         Some(ref_id & ETS_REF_ID_MASK)
@@ -1979,6 +2273,12 @@ impl CoreEtsRegistry {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let cid = guard.next_cont_id;
         guard.next_cont_id = cid.wrapping_add(1).max(1);
+        while guard.cont_ring.len() >= MAX_LIVE_CONTINUATIONS {
+            if let Some(oldest) = guard.cont_ring.pop_front() {
+                guard.continuations.remove(&oldest);
+            }
+        }
+        guard.cont_ring.push_back(cid);
         guard
             .continuations
             .insert(cid, Arc::new(StoredContinuation { table_id, kind }));
@@ -1986,7 +2286,7 @@ impl CoreEtsRegistry {
     }
 
     fn get_continuation(&self, cont_ref_id: u64) -> Option<Arc<StoredContinuation>> {
-        if (cont_ref_id & (ETS_TID_REF_FLAG | ETS_CONT_REF_FLAG)) != ETS_CONT_REF_FLAG {
+        if (cont_ref_id & ETS_REF_KIND_MASK) != ETS_CONT_REF_FLAG {
             return None;
         }
         let cid = cont_ref_id & ETS_REF_ID_MASK;
@@ -1996,6 +2296,105 @@ impl CoreEtsRegistry {
             .continuations
             .get(&cid)
             .cloned()
+    }
+
+    /// Compiles a standalone match specification (`ets:match_spec_compile/1`) and returns
+    /// its `HDR_LOCAL_REF` handle.
+    ///
+    /// # Errors
+    /// Returns `HeapErr::BadArg` if `ms_word` is not a valid table match specification.
+    pub fn compile_match_spec_in_heap(
+        &self,
+        heap: &mut HeapMut<'_>,
+        atoms: &AtomTable,
+        ms_word: RawWord,
+    ) -> Result<RawWord, HeapErr> {
+        self.sync_atoms(atoms);
+        let _validated = CompiledMatchSpec::compile_from_heap(heap, atoms, ms_word)?;
+        let wrapped_ms_word = rewrite_ms_for_tuple1_eval(heap, atoms, ms_word)?;
+        let runner_ms = Arc::new(CompiledMatchSpec::compile_from_heap(
+            heap,
+            atoms,
+            wrapped_ms_word,
+        )?);
+
+        let cms_ref_id = {
+            let mut guard = self
+                .inner
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let id = guard.next_cms_id;
+            guard.next_cms_id = id.wrapping_add(1).max(1);
+            guard.compiled_specs.insert(id, runner_ms);
+            ETS_CMS_REF_FLAG | (id & ETS_REF_ID_MASK)
+        };
+        Ok(heap.alloc_local_ref(cms_ref_id))
+    }
+
+    /// Checks whether `term` is a compiled match specification created in this registry (`ets:is_compiled_ms/1`).
+    #[inline]
+    #[must_use]
+    pub fn is_compiled_ms_in_heap(&self, heap: &HeapMut<'_>, term: RawWord) -> bool {
+        let Some(ref_id) = read_local_ref_id(heap, term) else {
+            return false;
+        };
+        if (ref_id & ETS_REF_KIND_MASK) != ETS_CMS_REF_FLAG {
+            return false;
+        }
+        let cid = ref_id & ETS_REF_ID_MASK;
+        self.inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .compiled_specs
+            .contains_key(&cid)
+    }
+
+    /// Evaluates a compiled match specification across `list_word`, prepending matched results
+    /// onto `acc_word` (`ets:match_spec_run_r/3`).
+    ///
+    /// # Errors
+    /// Returns `HeapErr::BadArg` if `cms_word` is not a valid compiled match specification or
+    /// `list_word` is not a proper list.
+    pub fn match_spec_run_r_in_heap(
+        &self,
+        heap: &mut HeapMut<'_>,
+        atoms: &AtomTable,
+        list_word: RawWord,
+        cms_word: RawWord,
+        mut acc_word: RawWord,
+    ) -> Result<RawWord, HeapErr> {
+        let ref_id = read_local_ref_id(heap, cms_word).ok_or(HeapErr::BadArg)?;
+        if (ref_id & ETS_REF_KIND_MASK) != ETS_CMS_REF_FLAG {
+            return Err(HeapErr::BadArg);
+        }
+        let cid = ref_id & ETS_REF_ID_MASK;
+        let runner_ms = self
+            .inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .compiled_specs
+            .get(&cid)
+            .cloned()
+            .ok_or(HeapErr::BadArg)?;
+
+        if list_word.is_nil() {
+            return Ok(acc_word);
+        }
+        self.sync_atoms(atoms);
+        let items = collect_proper_list(heap, list_word)?;
+        let eval_tab = EtsTable::with_atoms(EtsTableType::OrderedSet, 1, Arc::clone(&self.atoms))?;
+        for item in items {
+            let wrapped = heap.alloc_tuple(&[item]);
+            eval_tab.delete_all_objects();
+            eval_tab.insert_in_heap(heap, wrapped)?;
+            let res_list = eval_tab.select_in_heap(heap, &runner_ms);
+            if let Some(pair) = heap.object_tail(res_list, TAG_CONS)
+                && let Some(&val) = pair.first()
+            {
+                acc_word = heap.alloc_cons(val, acc_word);
+            }
+        }
+        Ok(acc_word)
     }
 
     /// Begins paginated `ets:select/3`, `ets:match/3`, or `ets:match_object/3`.
@@ -2018,6 +2417,7 @@ impl CoreEtsRegistry {
         if !table.can_read(caller) {
             return Err(HeapErr::BadArg);
         }
+        self.sync_atoms(atoms);
 
         match table.table.select_limit_in_heap(heap, ms, limit)? {
             SelectStep::EndOfTable => Ok(end_of_table_word(atoms)),
@@ -2027,7 +2427,8 @@ impl CoreEtsRegistry {
         }
     }
 
-    /// Begins reverse paginated `ets:select_reverse/3`.
+    /// Begins reverse paginated `ets:select_reverse/3` using a live key-bound descending
+    /// cursor on `OrderedSet`.
     ///
     /// # Errors
     /// Returns `HeapErr::BadArg` on denied read access or `limit == 0`.
@@ -2047,12 +2448,10 @@ impl CoreEtsRegistry {
         if !table.can_read(caller) {
             return Err(HeapErr::BadArg);
         }
+        self.sync_atoms(atoms);
 
         if table.table_type == TableType::OrderedSet {
-            let asc_list = table.table.select_in_heap(heap, &ms);
-            let mut items = collect_proper_list(heap, asc_list)?;
-            items.reverse();
-            return self.emit_ordered_reverse_page(heap, atoms, &table, items, limit);
+            return self.step_ordered_reverse_in_heap(heap, atoms, &table, ms, None, limit);
         }
 
         match table.table.select_limit_in_heap(heap, ms, limit)? {
@@ -2074,12 +2473,18 @@ impl CoreEtsRegistry {
         caller: RawWord,
         cont_term: RawWord,
     ) -> Result<RawWord, HeapErr> {
+        if let Some(a_id) = cont_term.as_atom()
+            && atoms.resolve(a_id).as_deref() == Some("$end_of_table")
+        {
+            return Ok(cont_term);
+        }
         let cont_ref_id = parse_cont_tuple_ref_id(heap, cont_term).ok_or(HeapErr::BadArg)?;
         let stored = self.get_continuation(cont_ref_id).ok_or(HeapErr::BadArg)?;
         let table = self.resolve_by_id(stored.table_id).ok_or(HeapErr::BadArg)?;
         if !table.can_read(caller) {
             return Err(HeapErr::BadArg);
         }
+        self.sync_atoms(atoms);
 
         match &stored.kind {
             StoredContKind::Forward { cont, limit } => {
@@ -2110,33 +2515,22 @@ impl CoreEtsRegistry {
                 }
             }
             StoredContKind::OrderedReverse {
-                remaining_rev,
+                ms,
+                last_key,
                 limit,
+                exhausted,
             } => {
-                if remaining_rev.is_empty() {
+                if *exhausted {
                     return Ok(end_of_table_word(atoms));
                 }
-                let take_n = (*limit).min(remaining_rev.len());
-                let (page_rows, rest_rows) = remaining_rev.split_at(take_n);
-                let mut acc = RawWord::nil();
-                for r in page_rows.iter().rev() {
-                    let w = r.copy_to_heap(heap, r.root);
-                    acc = heap.alloc_cons(w, acc);
-                }
-                if take_n < *limit {
-                    let eot = end_of_table_word(atoms);
-                    Ok(heap.alloc_tuple2(acc, eot))
-                } else {
-                    let new_cid = self.alloc_continuation(
-                        table.id,
-                        StoredContKind::OrderedReverse {
-                            remaining_rev: rest_rows.to_vec(),
-                            limit: *limit,
-                        },
-                    );
-                    let cont_out = alloc_cont_tuple(heap, table.tid_ref_id, new_cid);
-                    Ok(heap.alloc_tuple2(acc, cont_out))
-                }
+                self.step_ordered_reverse_in_heap(
+                    heap,
+                    atoms,
+                    &table,
+                    Arc::clone(ms),
+                    last_key.as_ref(),
+                    *limit,
+                )
             }
         }
     }
@@ -2160,36 +2554,83 @@ impl CoreEtsRegistry {
         Ok(heap.alloc_tuple2(list_w, cont_out))
     }
 
-    fn emit_ordered_reverse_page(
+    fn step_ordered_reverse_in_heap(
         &self,
         heap: &mut HeapMut<'_>,
         atoms: &AtomTable,
         table: &CoreEtsTable,
-        items: Vec<RawWord>,
+        ms: Arc<CompiledMatchSpec>,
+        anchor: Option<&DetachedRow>,
         limit: usize,
     ) -> Result<RawWord, HeapErr> {
-        if items.is_empty() {
+        let mut cur_key = match anchor {
+            None => table.table.last_in_heap(heap),
+            Some(prev_row) => {
+                let prev_w = prev_row.copy_to_heap(heap, prev_row.root);
+                table.table.prev_in_heap(heap, prev_w)?
+            }
+        };
+        let Some(first_k) = cur_key else {
+            return Ok(end_of_table_word(atoms));
+        };
+        cur_key = Some(first_k);
+
+        let eval_tab = EtsTable::with_atoms(
+            EtsTableType::OrderedSet,
+            table.keypos_1based,
+            Arc::clone(&self.atoms),
+        )?;
+        let mut collected: Vec<RawWord> = Vec::with_capacity(limit.min(64));
+        let mut last_visited_key: Option<RawWord> = None;
+
+        while let Some(k) = cur_key {
+            if collected.len() >= limit {
+                break;
+            }
+            last_visited_key = Some(k);
+            let rows_list = table.table.lookup_in_heap(heap, k);
+            if let Some(pair) = heap.object_tail(rows_list, TAG_CONS)
+                && let Some(&row_w) = pair.first()
+            {
+                eval_tab.delete_all_objects();
+                eval_tab.insert_in_heap(heap, row_w)?;
+                let res_list = eval_tab.select_in_heap(heap, &ms);
+                if let Some(res_pair) = heap.object_tail(res_list, TAG_CONS)
+                    && let Some(&val_w) = res_pair.first()
+                {
+                    collected.push(val_w);
+                }
+            }
+            cur_key = table.table.prev_in_heap(heap, k)?;
+        }
+
+        if collected.is_empty() {
             return Ok(end_of_table_word(atoms));
         }
-        let take_n = limit.min(items.len());
-        let (page_words, rest_words) = items.split_at(take_n);
         let mut page_acc = RawWord::nil();
-        for &w in page_words.iter().rev() {
+        for &w in collected.iter().rev() {
             page_acc = heap.alloc_cons(w, page_acc);
         }
-        if take_n < limit {
+        if collected.len() < limit {
             let eot = end_of_table_word(atoms);
             return Ok(heap.alloc_tuple2(page_acc, eot));
         }
-        let mut remaining_rev = Vec::with_capacity(rest_words.len());
-        for &w in rest_words {
-            remaining_rev.push(DetachedRow::from_heap_mut(heap, w)?);
-        }
+
+        let exhausted = cur_key.is_none();
+        let next_anchor = if exhausted {
+            None
+        } else if let Some(lk) = last_visited_key {
+            Some(DetachedRow::from_heap_mut(heap, lk)?)
+        } else {
+            None
+        };
         let cid = self.alloc_continuation(
             table.id,
             StoredContKind::OrderedReverse {
-                remaining_rev,
+                ms,
+                last_key: next_anchor,
                 limit,
+                exhausted,
             },
         );
         let cont_out = alloc_cont_tuple(heap, table.tid_ref_id, cid);
@@ -2206,6 +2647,9 @@ fn remove_table_indexes_locked(guard: &mut CoreEtsRegistryInner, removed: &CoreE
     }
     guard.order.retain(|&oid| oid != removed.id.0);
     guard.continuations.retain(|_, c| c.table_id != removed.id);
+    guard
+        .cont_ring
+        .retain(|cid| guard.continuations.contains_key(cid));
 }
 
 fn alloc_cont_tuple(heap: &mut HeapMut<'_>, tid_ref_id: u64, cont_ref_id: u64) -> RawWord {
@@ -2225,7 +2669,7 @@ fn parse_cont_tuple_ref_id(heap: &HeapMut<'_>, cont_term: RawWord) -> Option<u64
 }
 
 // ============================================================================
-// Pure Heap Term Decoding & Match-Spec Static Helpers (Zero Bounds Panics)
+// Pure Heap Term Decoding & Match-Spec Static Helpers (Zero Bounds Panics, Zero Recursion)
 // ============================================================================
 
 #[inline(always)]
@@ -2253,13 +2697,10 @@ fn read_local_ref_id(heap: &HeapMut<'_>, w: RawWord) -> Option<u64> {
 }
 
 #[inline(always)]
-fn is_potential_ets_tab_ref(heap: &HeapMut<'_>, tab: RawWord) -> bool {
-    tab.is_atom() || read_local_ref_id(heap, tab).is_some()
-}
-
-#[inline(always)]
-fn is_any_tuple(heap: &HeapMut<'_>, w: RawWord) -> bool {
-    w.0 == EMPTY_TUPLE_RAW || heap.object_tail(w, TAG_TUPLE).is_some()
+fn is_ets_tab_handle(heap: &HeapMut<'_>, tab: RawWord) -> bool {
+    tab.is_atom()
+        || read_local_ref_id(heap, tab)
+            .is_some_and(|id| (id & ETS_REF_KIND_MASK) == ETS_TID_REF_FLAG)
 }
 
 fn tuple_arity_in_heap(heap: &HeapMut<'_>, w: RawWord) -> Result<usize, HeapErr> {
@@ -2393,18 +2834,23 @@ fn parse_ets_new_options(
     opts_word: RawWord,
 ) -> Result<CoreEtsCreateOptions, HeapErr> {
     let mut opts = CoreEtsCreateOptions::default();
+    let mut implicit_dc = false;
+    let mut explicit_dc: Option<bool> = None;
     let list = collect_proper_list(heap, opts_word)?;
     for opt in list {
         if let Some(a_id) = opt.as_atom() {
             let name = atoms.resolve(a_id).ok_or(HeapErr::BadArg)?;
             match name.as_str() {
-                "set" => opts.table_type = TableType::Set,
-                "ordered_set" => opts.table_type = TableType::OrderedSet,
+                // OTP `erl_db.c::ets_new_2` treats default `set` and `protected` atoms as no-ops.
+                "set" | "protected" => {}
+                "ordered_set" => {
+                    implicit_dc = true;
+                    opts.table_type = TableType::OrderedSet;
+                }
                 "bag" => opts.table_type = TableType::Bag,
                 "duplicate_bag" => opts.table_type = TableType::DuplicateBag,
                 "named_table" => opts.named_table = true,
                 "public" => opts.access = AccessMode::Public,
-                "protected" => opts.access = AccessMode::Protected,
                 "private" => opts.access = AccessMode::Private,
                 "compressed" => opts.compressed = true,
                 _ => return Err(HeapErr::BadArg),
@@ -2437,21 +2883,38 @@ fn parse_ets_new_options(
             }
             ("decentralized_counters", 2) => {
                 let val = *tail.get(2).ok_or(HeapErr::BadArg)?;
-                opts.decentralized_counters = parse_bool_atom(val)?;
+                explicit_dc = Some(parse_bool_atom(val)?);
             }
             ("write_concurrency", 2) => {
                 let val = *tail.get(2).ok_or(HeapErr::BadArg)?;
-                opts.write_concurrency = parse_write_concurrency(heap, atoms, val)?;
+                let wc = parse_write_concurrency(heap, atoms, val)?;
+                match wc {
+                    WriteConcurrency::Auto | WriteConcurrency::ExplicitLocks(_) => {
+                        implicit_dc = true;
+                    }
+                    WriteConcurrency::On => {
+                        if opts.table_type != TableType::OrderedSet {
+                            implicit_dc = false;
+                        }
+                    }
+                    WriteConcurrency::Off => {}
+                }
+                opts.write_concurrency = wc;
             }
             ("heir", 2) => {
-                let val_atom = tail
-                    .get(2)
-                    .and_then(|w| w.as_atom())
-                    .ok_or(HeapErr::BadArg)?;
-                if atoms.resolve(val_atom).as_deref() != Some("none") {
+                let val = *tail.get(2).ok_or(HeapErr::BadArg)?;
+                if let Some(val_atom) = val.as_atom() {
+                    if atoms.resolve(val_atom).as_deref() != Some("none") {
+                        return Err(HeapErr::BadArg);
+                    }
+                    opts.heir = None;
+                    opts.silent_heir = None;
+                } else if val.as_pid().is_some() {
+                    opts.heir = None;
+                    opts.silent_heir = Some(val);
+                } else {
                     return Err(HeapErr::BadArg);
                 }
-                opts.heir = None;
             }
             ("heir", 3) => {
                 let heir_pid = *tail.get(2).ok_or(HeapErr::BadArg)?;
@@ -2460,11 +2923,13 @@ fn parse_ets_new_options(
                 }
                 let heir_data = *tail.get(3).ok_or(HeapErr::BadArg)?;
                 let detached = DetachedRow::from_heap_mut(heap, heir_data)?;
+                opts.silent_heir = None;
                 opts.heir = Some((heir_pid, detached));
             }
             _ => return Err(HeapErr::BadArg),
         }
     }
+    opts.decentralized_counters = explicit_dc.unwrap_or(implicit_dc);
     Ok(opts)
 }
 
@@ -2507,7 +2972,7 @@ fn parse_write_concurrency(
     let n = tail
         .get(2)
         .and_then(|x| x.as_small())
-        .filter(|&v| v >= 1)
+        .filter(|&v| (1..=MAX_EXPLICIT_LOCKS).contains(&v))
         .ok_or(HeapErr::BadArg)?;
     Ok(WriteConcurrency::ExplicitLocks(reduce_explicit_locks(n)))
 }
@@ -2550,11 +3015,11 @@ fn parse_counter_ops(
     op_arg: RawWord,
     default_pos: usize,
 ) -> Result<(Vec<CounterOp>, bool), HeapErr> {
+    if op_arg.is_nil() {
+        return Ok((Vec::new(), true));
+    }
     if heap.object_tail(op_arg, TAG_CONS).is_some() {
         let items = collect_proper_list(heap, op_arg)?;
-        if items.is_empty() {
-            return Err(HeapErr::BadArg);
-        }
         let mut ops = Vec::with_capacity(items.len());
         for item in items {
             ops.push(parse_one_counter_op(heap, item, default_pos)?);
@@ -2754,6 +3219,116 @@ fn expr_is_const_literal(heap: &HeapMut<'_>, atoms: &AtomTable, expr: RawWord) -
     Some(expr)
 }
 
+/// Iteratively verifies (`0` recursion) that `body_expr` constructs a key value
+/// structurally identical (`=:=`) to `head_pat`, supporting nested tuples/lists
+/// containing bound match variables (`$1..$99`) as well as `{const, ...}` literals.
+fn head_pat_matches_body_expr_exact(
+    heap: &HeapMut<'_>,
+    atoms: &AtomTable,
+    head_pat: RawWord,
+    body_expr: RawWord,
+) -> bool {
+    let mut stack: Vec<(RawWord, RawWord)> = vec![(head_pat, body_expr)];
+    while let Some((hp, be)) = stack.pop() {
+        if let Some(a_id) = hp.as_atom()
+            && let Some(name) = atoms.resolve(a_id)
+        {
+            if name == "_" {
+                return false;
+            }
+            if parse_match_var_name(&name).is_some() {
+                if hp == be {
+                    continue;
+                }
+                return false;
+            }
+        }
+        if let Some(const_lit) = expr_is_const_literal(heap, atoms, be) {
+            if pattern_has_no_match_vars(heap, atoms, hp)
+                && beam_eq_exact_in_heap(heap, hp, const_lit)
+            {
+                continue;
+            }
+            return false;
+        }
+        if hp.0 == EMPTY_TUPLE_RAW {
+            let Some(b_tail) = heap.object_tail(be, TAG_TUPLE) else {
+                return false;
+            };
+            let Some(&b_hdr) = b_tail.first() else {
+                return false;
+            };
+            if (b_hdr.0 & HDR_SUBTAG_MASK) == HDR_TUPLE
+                && RawWord::header_payload(b_hdr.0) == 1
+                && b_tail.get(1).is_some_and(|w| w.0 == EMPTY_TUPLE_RAW)
+            {
+                continue;
+            }
+            return false;
+        }
+        if let Some(h_pair) = heap.object_tail(hp, TAG_CONS) {
+            let Some(b_pair) = heap.object_tail(be, TAG_CONS) else {
+                return false;
+            };
+            let (Some(&hh), Some(&ht), Some(&bh), Some(&bt)) =
+                (h_pair.first(), h_pair.get(1), b_pair.first(), b_pair.get(1))
+            else {
+                return false;
+            };
+            stack.push((ht, bt));
+            stack.push((hh, bh));
+            continue;
+        }
+        if let Some(h_tail) = heap.object_tail(hp, TAG_TUPLE) {
+            let Some(&h_hdr) = h_tail.first() else {
+                return false;
+            };
+            if (h_hdr.0 & HDR_SUBTAG_MASK) != HDR_TUPLE {
+                return false;
+            }
+            let arity = RawWord::header_payload(h_hdr.0);
+            let Some(h_elems) = h_tail.get(1..1 + arity) else {
+                return false;
+            };
+
+            let Some(b_outer) = heap.object_tail(be, TAG_TUPLE) else {
+                return false;
+            };
+            let Some(&b_outer_hdr) = b_outer.first() else {
+                return false;
+            };
+            if (b_outer_hdr.0 & HDR_SUBTAG_MASK) != HDR_TUPLE
+                || RawWord::header_payload(b_outer_hdr.0) != 1
+            {
+                return false;
+            }
+            let Some(&b_inner_w) = b_outer.get(1) else {
+                return false;
+            };
+            let Some(b_inner) = heap.object_tail(b_inner_w, TAG_TUPLE) else {
+                return false;
+            };
+            let Some(&b_inner_hdr) = b_inner.first() else {
+                return false;
+            };
+            if (b_inner_hdr.0 & HDR_SUBTAG_MASK) != HDR_TUPLE
+                || RawWord::header_payload(b_inner_hdr.0) != arity
+            {
+                return false;
+            }
+            let Some(b_elems) = b_inner.get(1..1 + arity) else {
+                return false;
+            };
+            for (&he, &be_i) in h_elems.iter().zip(b_elems.iter()).rev() {
+                stack.push((he, be_i));
+            }
+            continue;
+        }
+        return false;
+    }
+    true
+}
+
 fn validate_select_replace_keeps_key(
     heap: &HeapMut<'_>,
     atoms: &AtomTable,
@@ -2787,7 +3362,6 @@ fn validate_select_replace_keeps_key(
 
         let head_key_opt = tuple_element_1based(heap, head_w, keypos_1based).ok();
 
-        // `{const, ConstTuple}` body form.
         if let Some(const_val) = expr_is_const_literal(heap, atoms, last_body)
             && heap.object_tail(const_val, TAG_TUPLE).is_some()
         {
@@ -2803,7 +3377,6 @@ fn validate_select_replace_keeps_key(
             continue;
         }
 
-        // Escaped tuple constructor `{{ E1, E2, ... }}` body form.
         let b_tail = heap
             .object_tail(last_body, TAG_TUPLE)
             .ok_or(HeapErr::BadArg)?;
@@ -2821,19 +3394,7 @@ fn validate_select_replace_keeps_key(
         let Some(head_key) = head_key_opt else {
             return Err(HeapErr::BadArg);
         };
-        if let Some(b_atom) = body_key_expr.as_atom()
-            && let Some(b_name) = atoms.resolve(b_atom)
-            && parse_match_var_name(&b_name).is_some()
-        {
-            if head_key == body_key_expr {
-                continue;
-            }
-            return Err(HeapErr::BadArg);
-        }
-        if let Some(body_lit) = expr_is_const_literal(heap, atoms, body_key_expr)
-            && pattern_has_no_match_vars(heap, atoms, head_key)
-            && beam_eq_exact_in_heap(heap, head_key, body_lit)
-        {
+        if head_pat_matches_body_expr_exact(heap, atoms, head_key, body_key_expr) {
             continue;
         }
         return Err(HeapErr::BadArg);
@@ -2874,8 +3435,168 @@ fn build_select_replace_pair_ms(
     Ok(out)
 }
 
+/// Iteratively (`0` recursion) rewrites a validated standalone MatchSpec `[{Head, Guards, Body}]`
+/// into `[{ {Head}, Guards', Body' }]` where `'$_'` outside `{const, ...}` becomes
+/// `{element, 1, '$_'}`, enabling `ets:match_spec_run_r/3` over arbitrary non-tuple terms.
+fn rewrite_ms_for_tuple1_eval(
+    heap: &mut HeapMut<'_>,
+    atoms: &AtomTable,
+    ms_word: RawWord,
+) -> Result<RawWord, HeapErr> {
+    let clauses = collect_proper_list(heap, ms_word)?;
+    let elem_atom = RawWord::atom(atoms.intern("element"));
+    let whole_atom = RawWord::atom(atoms.intern("$_"));
+    let repl_whole = heap.alloc_tuple(&[elem_atom, RawWord::small(1), whole_atom]);
+
+    let mut out_clauses = Vec::with_capacity(clauses.len());
+    for clause_w in clauses {
+        let (head_w, guards_w, body_w) = {
+            let tail = heap
+                .object_tail(clause_w, TAG_TUPLE)
+                .ok_or(HeapErr::BadArg)?;
+            (
+                *tail.get(1).ok_or(HeapErr::BadArg)?,
+                *tail.get(2).ok_or(HeapErr::BadArg)?,
+                *tail.get(3).ok_or(HeapErr::BadArg)?,
+            )
+        };
+        let wrapped_head = heap.alloc_tuple(&[head_w]);
+        let guards = collect_proper_list(heap, guards_w)?;
+        let body = collect_proper_list(heap, body_w)?;
+
+        let mut new_guards = Vec::with_capacity(guards.len());
+        for g in guards {
+            new_guards.push(rewrite_expr_whole_row_iter(heap, atoms, g, repl_whole)?);
+        }
+        let mut new_body = Vec::with_capacity(body.len());
+        for b in body {
+            new_body.push(rewrite_expr_whole_row_iter(heap, atoms, b, repl_whole)?);
+        }
+
+        let mut g_list = RawWord::nil();
+        for g in new_guards.into_iter().rev() {
+            g_list = heap.alloc_cons(g, g_list);
+        }
+        let mut b_list = RawWord::nil();
+        for b in new_body.into_iter().rev() {
+            b_list = heap.alloc_cons(b, b_list);
+        }
+        out_clauses.push(heap.alloc_tuple(&[wrapped_head, g_list, b_list]));
+    }
+
+    let mut out = RawWord::nil();
+    for c in out_clauses.into_iter().rev() {
+        out = heap.alloc_cons(c, out);
+    }
+    Ok(out)
+}
+
+fn rewrite_expr_whole_row_iter(
+    heap: &mut HeapMut<'_>,
+    atoms: &AtomTable,
+    root: RawWord,
+    repl_whole: RawWord,
+) -> Result<RawWord, HeapErr> {
+    enum Step {
+        Visit(RawWord),
+        MakeCons,
+        MakeEscapedTuple(usize),
+        MakeOpTuple(RawWord, usize),
+    }
+
+    let mut stack = vec![Step::Visit(root)];
+    let mut vals: Vec<RawWord> = Vec::new();
+
+    while let Some(step) = stack.pop() {
+        match step {
+            Step::Visit(w) => {
+                if let Some(a_id) = w.as_atom()
+                    && atoms.resolve(a_id).as_deref() == Some("$_")
+                {
+                    vals.push(repl_whole);
+                    continue;
+                }
+                if let Some(pair) = heap.object_tail(w, TAG_CONS) {
+                    let h = *pair.first().ok_or(HeapErr::BadArg)?;
+                    let t = *pair.get(1).ok_or(HeapErr::BadArg)?;
+                    stack.push(Step::MakeCons);
+                    stack.push(Step::Visit(t));
+                    stack.push(Step::Visit(h));
+                    continue;
+                }
+                if let Some(tail) = heap.object_tail(w, TAG_TUPLE) {
+                    let hdr = tail.first().ok_or(HeapErr::BadArg)?.0;
+                    if (hdr & HDR_SUBTAG_MASK) != HDR_TUPLE {
+                        vals.push(w);
+                        continue;
+                    }
+                    let arity = RawWord::header_payload(hdr);
+                    let elems = tail.get(1..1 + arity).ok_or(HeapErr::BadArg)?.to_vec();
+                    if let [only_inner] = elems.as_slice() {
+                        let inner = *only_inner;
+                        if inner.0 == EMPTY_TUPLE_RAW {
+                            vals.push(w);
+                            continue;
+                        }
+                        let inner_elems = {
+                            let i_tail =
+                                heap.object_tail(inner, TAG_TUPLE).ok_or(HeapErr::BadArg)?;
+                            let i_hdr = i_tail.first().ok_or(HeapErr::BadArg)?.0;
+                            let i_arity = RawWord::header_payload(i_hdr);
+                            i_tail.get(1..1 + i_arity).ok_or(HeapErr::BadArg)?.to_vec()
+                        };
+                        stack.push(Step::MakeEscapedTuple(inner_elems.len()));
+                        for &e in inner_elems.iter().rev() {
+                            stack.push(Step::Visit(e));
+                        }
+                        continue;
+                    }
+                    if let [first_el, _] = elems.as_slice()
+                        && let Some(op_id) = first_el.as_atom()
+                        && atoms.resolve(op_id).as_deref() == Some("const")
+                    {
+                        vals.push(w);
+                        continue;
+                    }
+                    if let Some((&op_w, arg_elems)) = elems.split_first() {
+                        stack.push(Step::MakeOpTuple(op_w, arg_elems.len()));
+                        for &arg_w in arg_elems.iter().rev() {
+                            stack.push(Step::Visit(arg_w));
+                        }
+                        continue;
+                    }
+                }
+                vals.push(w);
+            }
+            Step::MakeCons => {
+                let t = vals.pop().ok_or(HeapErr::BadArg)?;
+                let h = vals.pop().ok_or(HeapErr::BadArg)?;
+                vals.push(heap.alloc_cons(h, t));
+            }
+            Step::MakeEscapedTuple(n) => {
+                let base = vals.len().checked_sub(n).ok_or(HeapErr::BadArg)?;
+                let slice = vals.get(base..).ok_or(HeapErr::BadArg)?;
+                let inner = heap.alloc_tuple(slice);
+                vals.truncate(base);
+                vals.push(heap.alloc_tuple(&[inner]));
+            }
+            Step::MakeOpTuple(op_w, n) => {
+                let base = vals.len().checked_sub(n).ok_or(HeapErr::BadArg)?;
+                let slice = vals.get(base..).ok_or(HeapErr::BadArg)?;
+                let mut tup_elems = Vec::with_capacity(1 + n);
+                tup_elems.push(op_w);
+                tup_elems.extend_from_slice(slice);
+                vals.truncate(base);
+                vals.push(heap.alloc_tuple(&tup_elems));
+            }
+        }
+    }
+
+    vals.pop().ok_or(HeapErr::BadArg)
+}
+
 // ============================================================================
-// Direct v2 `CoreEtsBifEnv` Dispatch Table (`dreamvm-core-exec` / `dreamvm-cli`)
+// Direct v2 `CoreEtsBifEnv` & Entrypoints (`0` bounds-check panics, `0` sret)
 // ============================================================================
 
 /// Execution environment passed to direct [`CoreEtsBifFn`] entrypoints.
@@ -2892,6 +3613,10 @@ pub struct CoreEtsBifEnv<'ctx, 'call, 'vm> {
     pub is_process_alive: Option<&'vm dyn Fn(RawWord) -> bool>,
     /// Optional `'ETS-TRANSFER'` delivery hook for `give_away/3`.
     pub on_transfer: Option<&'vm mut dyn FnMut(CoreEtsOwnerTransfer)>,
+    /// Optional self-mailbox reply hook for `ets:internal_request_all/0`.
+    pub on_self_message: Option<&'vm mut dyn FnMut(DetachedRow)>,
+    /// Configured VM scheduler count for `ets:internal_request_all/0` (`0` defaults to `1`).
+    pub scheduler_count: usize,
     /// Stashed offending term when returning an error.
     pub bad_culprit: RawWord,
 }
@@ -2914,310 +3639,6 @@ pub struct CoreEtsBifEntry {
     /// Direct v2 function pointer.
     pub func: CoreEtsBifFn,
 }
-
-/// Complete direct `ets:*` BIF table for `dreamvm-core-exec` and `dreamvm-cli`.
-pub static CORE_ETS_BIF_TABLE: &[CoreEtsBifEntry] = &[
-    CoreEtsBifEntry {
-        module: "ets",
-        name: "new",
-        arity: 2,
-        func: ets_bif_new,
-    },
-    CoreEtsBifEntry {
-        module: "ets",
-        name: "insert",
-        arity: 2,
-        func: ets_bif_insert,
-    },
-    CoreEtsBifEntry {
-        module: "ets",
-        name: "insert_new",
-        arity: 2,
-        func: ets_bif_insert_new,
-    },
-    CoreEtsBifEntry {
-        module: "ets",
-        name: "lookup",
-        arity: 2,
-        func: ets_bif_lookup,
-    },
-    CoreEtsBifEntry {
-        module: "ets",
-        name: "lookup_element",
-        arity: 3,
-        func: ets_bif_lookup_element_3,
-    },
-    CoreEtsBifEntry {
-        module: "ets",
-        name: "lookup_element",
-        arity: 4,
-        func: ets_bif_lookup_element_4,
-    },
-    CoreEtsBifEntry {
-        module: "ets",
-        name: "member",
-        arity: 2,
-        func: ets_bif_member,
-    },
-    CoreEtsBifEntry {
-        module: "ets",
-        name: "delete",
-        arity: 1,
-        func: ets_bif_delete_1,
-    },
-    CoreEtsBifEntry {
-        module: "ets",
-        name: "delete",
-        arity: 2,
-        func: ets_bif_delete_2,
-    },
-    CoreEtsBifEntry {
-        module: "ets",
-        name: "delete_object",
-        arity: 2,
-        func: ets_bif_delete_object,
-    },
-    CoreEtsBifEntry {
-        module: "ets",
-        name: "delete_all_objects",
-        arity: 1,
-        func: ets_bif_delete_all_objects,
-    },
-    CoreEtsBifEntry {
-        module: "ets",
-        name: "take",
-        arity: 2,
-        func: ets_bif_take,
-    },
-    CoreEtsBifEntry {
-        module: "ets",
-        name: "update_counter",
-        arity: 3,
-        func: ets_bif_update_counter_3,
-    },
-    CoreEtsBifEntry {
-        module: "ets",
-        name: "update_counter",
-        arity: 4,
-        func: ets_bif_update_counter_4,
-    },
-    CoreEtsBifEntry {
-        module: "ets",
-        name: "update_element",
-        arity: 3,
-        func: ets_bif_update_element_3,
-    },
-    CoreEtsBifEntry {
-        module: "ets",
-        name: "update_element",
-        arity: 4,
-        func: ets_bif_update_element_4,
-    },
-    CoreEtsBifEntry {
-        module: "ets",
-        name: "select",
-        arity: 1,
-        func: ets_bif_select_1,
-    },
-    CoreEtsBifEntry {
-        module: "ets",
-        name: "select",
-        arity: 2,
-        func: ets_bif_select_2,
-    },
-    CoreEtsBifEntry {
-        module: "ets",
-        name: "select",
-        arity: 3,
-        func: ets_bif_select_3,
-    },
-    CoreEtsBifEntry {
-        module: "ets",
-        name: "select_count",
-        arity: 2,
-        func: ets_bif_select_count,
-    },
-    CoreEtsBifEntry {
-        module: "ets",
-        name: "select_delete",
-        arity: 2,
-        func: ets_bif_select_delete,
-    },
-    CoreEtsBifEntry {
-        module: "ets",
-        name: "select_replace",
-        arity: 2,
-        func: ets_bif_select_replace,
-    },
-    CoreEtsBifEntry {
-        module: "ets",
-        name: "select_reverse",
-        arity: 1,
-        func: ets_bif_select_reverse_1,
-    },
-    CoreEtsBifEntry {
-        module: "ets",
-        name: "select_reverse",
-        arity: 2,
-        func: ets_bif_select_reverse_2,
-    },
-    CoreEtsBifEntry {
-        module: "ets",
-        name: "select_reverse",
-        arity: 3,
-        func: ets_bif_select_reverse_3,
-    },
-    CoreEtsBifEntry {
-        module: "ets",
-        name: "match",
-        arity: 1,
-        func: ets_bif_match_1,
-    },
-    CoreEtsBifEntry {
-        module: "ets",
-        name: "match",
-        arity: 2,
-        func: ets_bif_match_2,
-    },
-    CoreEtsBifEntry {
-        module: "ets",
-        name: "match",
-        arity: 3,
-        func: ets_bif_match_3,
-    },
-    CoreEtsBifEntry {
-        module: "ets",
-        name: "match_object",
-        arity: 1,
-        func: ets_bif_match_object_1,
-    },
-    CoreEtsBifEntry {
-        module: "ets",
-        name: "match_object",
-        arity: 2,
-        func: ets_bif_match_object_2,
-    },
-    CoreEtsBifEntry {
-        module: "ets",
-        name: "match_object",
-        arity: 3,
-        func: ets_bif_match_object_3,
-    },
-    CoreEtsBifEntry {
-        module: "ets",
-        name: "match_delete",
-        arity: 2,
-        func: ets_bif_match_delete,
-    },
-    CoreEtsBifEntry {
-        module: "ets",
-        name: "first",
-        arity: 1,
-        func: ets_bif_first,
-    },
-    CoreEtsBifEntry {
-        module: "ets",
-        name: "last",
-        arity: 1,
-        func: ets_bif_last,
-    },
-    CoreEtsBifEntry {
-        module: "ets",
-        name: "next",
-        arity: 2,
-        func: ets_bif_next,
-    },
-    CoreEtsBifEntry {
-        module: "ets",
-        name: "prev",
-        arity: 2,
-        func: ets_bif_prev,
-    },
-    CoreEtsBifEntry {
-        module: "ets",
-        name: "first_lookup",
-        arity: 1,
-        func: ets_bif_first_lookup,
-    },
-    CoreEtsBifEntry {
-        module: "ets",
-        name: "last_lookup",
-        arity: 1,
-        func: ets_bif_last_lookup,
-    },
-    CoreEtsBifEntry {
-        module: "ets",
-        name: "next_lookup",
-        arity: 2,
-        func: ets_bif_next_lookup,
-    },
-    CoreEtsBifEntry {
-        module: "ets",
-        name: "prev_lookup",
-        arity: 2,
-        func: ets_bif_prev_lookup,
-    },
-    CoreEtsBifEntry {
-        module: "ets",
-        name: "slot",
-        arity: 2,
-        func: ets_bif_slot,
-    },
-    CoreEtsBifEntry {
-        module: "ets",
-        name: "info",
-        arity: 1,
-        func: ets_bif_info_1,
-    },
-    CoreEtsBifEntry {
-        module: "ets",
-        name: "info",
-        arity: 2,
-        func: ets_bif_info_2,
-    },
-    CoreEtsBifEntry {
-        module: "ets",
-        name: "safe_fixtable",
-        arity: 2,
-        func: ets_bif_safe_fixtable,
-    },
-    CoreEtsBifEntry {
-        module: "ets",
-        name: "give_away",
-        arity: 3,
-        func: ets_bif_give_away,
-    },
-    CoreEtsBifEntry {
-        module: "ets",
-        name: "rename",
-        arity: 2,
-        func: ets_bif_rename,
-    },
-    CoreEtsBifEntry {
-        module: "ets",
-        name: "setopts",
-        arity: 2,
-        func: ets_bif_setopts,
-    },
-    CoreEtsBifEntry {
-        module: "ets",
-        name: "tab2list",
-        arity: 1,
-        func: ets_bif_tab2list,
-    },
-    CoreEtsBifEntry {
-        module: "ets",
-        name: "whereis",
-        arity: 1,
-        func: ets_bif_whereis,
-    },
-    CoreEtsBifEntry {
-        module: "ets",
-        name: "all",
-        arity: 0,
-        func: ets_bif_all,
-    },
-];
 
 /// Lookup and dispatch facade over [`CORE_ETS_BIF_TABLE`].
 pub struct CoreEtsBifRegistry;
@@ -3261,10 +3682,6 @@ impl CoreEtsBifRegistry {
     }
 }
 
-// ============================================================================
-// Direct `CoreEtsBifFn` Implementations (`0` bounds-check panics, `0` sret)
-// ============================================================================
-
 /// BIF entrypoint for `ets:new/2`.
 pub fn ets_bif_new<'call>(
     env: &mut CoreEtsBifEnv<'_, 'call, '_>,
@@ -3304,6 +3721,9 @@ pub fn ets_bif_insert<'call>(
     let Some(table) = env.ets.resolve_table(&env.ctx.heap, tab_arg.raw()) else {
         return BifRet::err(BifErr::BadArg);
     };
+    if table.table_type == TableType::OrderedSet {
+        env.ets.sync_atoms(env.atoms);
+    }
     match table.insert_in_heap(&mut env.ctx.heap, env.self_pid, obj_arg.raw()) {
         Ok(()) => BifRet::ok(BifVal::atom(ATOM_TRUE)),
         Err(e) => BifRet::err(BifErr::from_heap_err(e)),
@@ -3321,6 +3741,9 @@ pub fn ets_bif_insert_new<'call>(
     let Some(table) = env.ets.resolve_table(&env.ctx.heap, tab_arg.raw()) else {
         return BifRet::err(BifErr::BadArg);
     };
+    if table.table_type == TableType::OrderedSet {
+        env.ets.sync_atoms(env.atoms);
+    }
     match table.insert_new_in_heap(&mut env.ctx.heap, env.self_pid, obj_arg.raw()) {
         Ok(ok) => BifRet::ok(BifVal::atom(if ok { ATOM_TRUE } else { ATOM_FALSE })),
         Err(e) => BifRet::err(BifErr::from_heap_err(e)),
@@ -3338,6 +3761,9 @@ pub fn ets_bif_lookup<'call>(
     let Some(table) = env.ets.resolve_table(&env.ctx.heap, tab_arg.raw()) else {
         return BifRet::err(BifErr::BadArg);
     };
+    if table.table_type == TableType::OrderedSet {
+        env.ets.sync_atoms(env.atoms);
+    }
     BifRet::from_heap_result(table.lookup_in_heap(&mut env.ctx.heap, env.self_pid, key_arg.raw()))
 }
 
@@ -3358,6 +3784,9 @@ pub fn ets_bif_lookup_element_3<'call>(
     let pos = pos_i64 as usize;
     if let Some(imm) = table.lookup_immediate_element(env.self_pid, key_arg.raw(), pos) {
         return BifRet::ok(BifVal::from_raw_unchecked_call(imm));
+    }
+    if table.table_type == TableType::OrderedSet {
+        env.ets.sync_atoms(env.atoms);
     }
     BifRet::from_heap_result(table.lookup_element_in_heap(
         &mut env.ctx.heap,
@@ -3381,6 +3810,9 @@ pub fn ets_bif_lookup_element_4<'call>(
     let Some(table) = env.ets.resolve_table(&env.ctx.heap, tab_arg.raw()) else {
         return BifRet::err(BifErr::BadArg);
     };
+    if table.table_type == TableType::OrderedSet {
+        env.ets.sync_atoms(env.atoms);
+    }
     BifRet::from_heap_result(table.lookup_element_default_in_heap(
         &mut env.ctx.heap,
         env.self_pid,
@@ -3401,6 +3833,9 @@ pub fn ets_bif_member<'call>(
     let Some(table) = env.ets.resolve_table(&env.ctx.heap, tab_arg.raw()) else {
         return BifRet::err(BifErr::BadArg);
     };
+    if table.table_type == TableType::OrderedSet {
+        env.ets.sync_atoms(env.atoms);
+    }
     match table.member_in_heap(&env.ctx.heap, env.self_pid, key_arg.raw()) {
         Ok(present) => BifRet::ok(BifVal::atom(if present { ATOM_TRUE } else { ATOM_FALSE })),
         Err(e) => BifRet::err(BifErr::from_heap_err(e)),
@@ -3435,6 +3870,9 @@ pub fn ets_bif_delete_2<'call>(
     let Some(table) = env.ets.resolve_table(&env.ctx.heap, tab_arg.raw()) else {
         return BifRet::err(BifErr::BadArg);
     };
+    if table.table_type == TableType::OrderedSet {
+        env.ets.sync_atoms(env.atoms);
+    }
     match table.delete_key_in_heap(&env.ctx.heap, env.self_pid, key_arg.raw()) {
         Ok(()) => BifRet::ok(BifVal::atom(ATOM_TRUE)),
         Err(e) => BifRet::err(BifErr::from_heap_err(e)),
@@ -3452,6 +3890,9 @@ pub fn ets_bif_delete_object<'call>(
     let Some(table) = env.ets.resolve_table(&env.ctx.heap, tab_arg.raw()) else {
         return BifRet::err(BifErr::BadArg);
     };
+    if table.table_type == TableType::OrderedSet {
+        env.ets.sync_atoms(env.atoms);
+    }
     match table.delete_object_in_heap(&env.ctx.heap, env.self_pid, obj_arg.raw()) {
         Ok(()) => BifRet::ok(BifVal::atom(ATOM_TRUE)),
         Err(e) => BifRet::err(BifErr::from_heap_err(e)),
@@ -3475,6 +3916,115 @@ pub fn ets_bif_delete_all_objects<'call>(
     }
 }
 
+/// BIF entrypoint for `ets:internal_delete_all/2`.
+pub fn ets_bif_internal_delete_all<'call>(
+    env: &mut CoreEtsBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let [tab_arg, cont_arg] = args else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    let Some(table) = env.ets.resolve_table(&env.ctx.heap, tab_arg.raw()) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    if !table.can_write(env.self_pid) {
+        return BifRet::err(BifErr::BadArg);
+    }
+    if cont_arg.raw() != RawWord::atom(ATOM_UNDEFINED) {
+        return BifRet::ok(*cont_arg);
+    }
+    match table.delete_all_objects_counted(env.self_pid) {
+        Ok(n) => BifRet::ok(BifVal::from_raw_unchecked_call(from_u64(
+            &mut env.ctx.heap,
+            n as u64,
+        ))),
+        Err(e) => BifRet::err(BifErr::from_heap_err(e)),
+    }
+}
+
+/// BIF entrypoint for `ets:internal_select_delete/2`.
+pub fn ets_bif_internal_select_delete<'call>(
+    env: &mut CoreEtsBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    ets_bif_select_delete(env, args)
+}
+
+/// BIF entrypoint for `ets:internal_request_all/0`.
+pub fn ets_bif_internal_request_all<'call>(
+    env: &mut CoreEtsBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    if !args.is_empty() {
+        return BifRet::err(BifErr::BadArg);
+    }
+    let ref_id = env.ets.mint_request_ref_id();
+    let req_ref = env.ctx.heap.alloc_local_ref(ref_id);
+    if let Some(send_self) = &mut env.on_self_message {
+        let scheds = env.scheduler_count.max(1);
+        let all_list = env.ets.all_handles_in_heap(&mut env.ctx.heap);
+        let first_msg = env.ctx.heap.alloc_tuple2(req_ref, all_list);
+        match DetachedRow::from_heap_mut(&mut env.ctx.heap, first_msg) {
+            Ok(d) => send_self(d),
+            Err(e) => return BifRet::err(BifErr::from_heap_err(e)),
+        }
+        for _ in 1..scheds {
+            let empty_msg = env.ctx.heap.alloc_tuple2(req_ref, RawWord::nil());
+            match DetachedRow::from_heap_mut(&mut env.ctx.heap, empty_msg) {
+                Ok(d) => send_self(d),
+                Err(e) => return BifRet::err(BifErr::from_heap_err(e)),
+            }
+        }
+    }
+    BifRet::ok(BifVal::from_raw_unchecked_call(req_ref))
+}
+
+/// BIF entrypoint for `ets:match_spec_compile/1`.
+pub fn ets_bif_match_spec_compile<'call>(
+    env: &mut CoreEtsBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let [ms_arg] = args else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    BifRet::from_heap_result(env.ets.compile_match_spec_in_heap(
+        &mut env.ctx.heap,
+        env.atoms,
+        ms_arg.raw(),
+    ))
+}
+
+/// BIF entrypoint for `ets:is_compiled_ms/1`.
+pub fn ets_bif_is_compiled_ms<'call>(
+    env: &mut CoreEtsBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let [term_arg] = args else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    let ok = env
+        .ets
+        .is_compiled_ms_in_heap(&env.ctx.heap, term_arg.raw());
+    BifRet::ok(BifVal::atom(if ok { ATOM_TRUE } else { ATOM_FALSE }))
+}
+
+/// BIF entrypoint for `ets:match_spec_run_r/3`.
+pub fn ets_bif_match_spec_run_r<'call>(
+    env: &mut CoreEtsBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let [list_arg, cms_arg, acc_arg] = args else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    BifRet::from_heap_result(env.ets.match_spec_run_r_in_heap(
+        &mut env.ctx.heap,
+        env.atoms,
+        list_arg.raw(),
+        cms_arg.raw(),
+        acc_arg.raw(),
+    ))
+}
+
 /// BIF entrypoint for `ets:take/2`.
 pub fn ets_bif_take<'call>(
     env: &mut CoreEtsBifEnv<'_, 'call, '_>,
@@ -3486,6 +4036,9 @@ pub fn ets_bif_take<'call>(
     let Some(table) = env.ets.resolve_table(&env.ctx.heap, tab_arg.raw()) else {
         return BifRet::err(BifErr::BadArg);
     };
+    if table.table_type == TableType::OrderedSet {
+        env.ets.sync_atoms(env.atoms);
+    }
     BifRet::from_heap_result(table.take_in_heap(&mut env.ctx.heap, env.self_pid, key_arg.raw()))
 }
 
@@ -3500,6 +4053,9 @@ pub fn ets_bif_update_counter_3<'call>(
     let Some(table) = env.ets.resolve_table(&env.ctx.heap, tab_arg.raw()) else {
         return BifRet::err(BifErr::BadArg);
     };
+    if table.table_type == TableType::OrderedSet {
+        env.ets.sync_atoms(env.atoms);
+    }
     BifRet::from_heap_result(table.update_counter_in_heap(
         &mut env.ctx.heap,
         env.self_pid,
@@ -3520,6 +4076,9 @@ pub fn ets_bif_update_counter_4<'call>(
     let Some(table) = env.ets.resolve_table(&env.ctx.heap, tab_arg.raw()) else {
         return BifRet::err(BifErr::BadArg);
     };
+    if table.table_type == TableType::OrderedSet {
+        env.ets.sync_atoms(env.atoms);
+    }
     BifRet::from_heap_result(table.update_counter_in_heap(
         &mut env.ctx.heap,
         env.self_pid,
@@ -3540,6 +4099,9 @@ pub fn ets_bif_update_element_3<'call>(
     let Some(table) = env.ets.resolve_table(&env.ctx.heap, tab_arg.raw()) else {
         return BifRet::err(BifErr::BadArg);
     };
+    if table.table_type == TableType::OrderedSet {
+        env.ets.sync_atoms(env.atoms);
+    }
     match table.update_element_in_heap(
         &mut env.ctx.heap,
         env.self_pid,
@@ -3563,6 +4125,9 @@ pub fn ets_bif_update_element_4<'call>(
     let Some(table) = env.ets.resolve_table(&env.ctx.heap, tab_arg.raw()) else {
         return BifRet::err(BifErr::BadArg);
     };
+    if table.table_type == TableType::OrderedSet {
+        env.ets.sync_atoms(env.atoms);
+    }
     match table.update_element_in_heap(
         &mut env.ctx.heap,
         env.self_pid,
@@ -3602,6 +4167,7 @@ pub fn ets_bif_select_2<'call>(
     let Some(table) = env.ets.resolve_table(&env.ctx.heap, tab_arg.raw()) else {
         return BifRet::err(BifErr::BadArg);
     };
+    env.ets.sync_atoms(env.atoms);
     BifRet::from_heap_result(table.select_in_heap(
         &mut env.ctx.heap,
         env.atoms,
@@ -3621,6 +4187,7 @@ pub fn ets_bif_select_3<'call>(
     let Some(limit_i64) = limit_arg.as_small().filter(|&l| l >= 1) else {
         return BifRet::err(BifErr::BadArg);
     };
+    env.ets.sync_atoms(env.atoms);
     let ms = match CompiledMatchSpec::compile_from_heap(&mut env.ctx.heap, env.atoms, ms_arg.raw())
     {
         Ok(m) => Arc::new(m),
@@ -3647,6 +4214,7 @@ pub fn ets_bif_select_count<'call>(
     let Some(table) = env.ets.resolve_table(&env.ctx.heap, tab_arg.raw()) else {
         return BifRet::err(BifErr::BadArg);
     };
+    env.ets.sync_atoms(env.atoms);
     match table.select_count_in_heap(&mut env.ctx.heap, env.atoms, env.self_pid, ms_arg.raw()) {
         Ok(n) => BifRet::ok(BifVal::from_raw_unchecked_call(from_u64(
             &mut env.ctx.heap,
@@ -3667,6 +4235,7 @@ pub fn ets_bif_select_delete<'call>(
     let Some(table) = env.ets.resolve_table(&env.ctx.heap, tab_arg.raw()) else {
         return BifRet::err(BifErr::BadArg);
     };
+    env.ets.sync_atoms(env.atoms);
     match table.select_delete_in_heap(&mut env.ctx.heap, env.atoms, env.self_pid, ms_arg.raw()) {
         Ok(n) => BifRet::ok(BifVal::from_raw_unchecked_call(from_u64(
             &mut env.ctx.heap,
@@ -3687,6 +4256,7 @@ pub fn ets_bif_select_replace<'call>(
     let Some(table) = env.ets.resolve_table(&env.ctx.heap, tab_arg.raw()) else {
         return BifRet::err(BifErr::BadArg);
     };
+    env.ets.sync_atoms(env.atoms);
     match table.select_replace_in_heap(&mut env.ctx.heap, env.atoms, env.self_pid, ms_arg.raw()) {
         Ok(n) => BifRet::ok(BifVal::from_raw_unchecked_call(from_u64(
             &mut env.ctx.heap,
@@ -3715,6 +4285,7 @@ pub fn ets_bif_select_reverse_2<'call>(
     let Some(table) = env.ets.resolve_table(&env.ctx.heap, tab_arg.raw()) else {
         return BifRet::err(BifErr::BadArg);
     };
+    env.ets.sync_atoms(env.atoms);
     BifRet::from_heap_result(table.select_reverse_in_heap(
         &mut env.ctx.heap,
         env.atoms,
@@ -3734,6 +4305,7 @@ pub fn ets_bif_select_reverse_3<'call>(
     let Some(limit_i64) = limit_arg.as_small().filter(|&l| l >= 1) else {
         return BifRet::err(BifErr::BadArg);
     };
+    env.ets.sync_atoms(env.atoms);
     let ms = match CompiledMatchSpec::compile_from_heap(&mut env.ctx.heap, env.atoms, ms_arg.raw())
     {
         Ok(m) => Arc::new(m),
@@ -3768,6 +4340,7 @@ pub fn ets_bif_match_2<'call>(
     let Some(table) = env.ets.resolve_table(&env.ctx.heap, tab_arg.raw()) else {
         return BifRet::err(BifErr::BadArg);
     };
+    env.ets.sync_atoms(env.atoms);
     BifRet::from_heap_result(table.match_in_heap(
         &mut env.ctx.heap,
         env.atoms,
@@ -3787,6 +4360,7 @@ pub fn ets_bif_match_3<'call>(
     let Some(limit_i64) = limit_arg.as_small().filter(|&l| l >= 1) else {
         return BifRet::err(BifErr::BadArg);
     };
+    env.ets.sync_atoms(env.atoms);
     let ms = match compile_pattern_ms(&mut env.ctx.heap, env.atoms, pat_arg.raw(), "$$") {
         Ok(m) => Arc::new(m),
         Err(e) => return BifRet::err(BifErr::from_heap_err(e)),
@@ -3820,6 +4394,7 @@ pub fn ets_bif_match_object_2<'call>(
     let Some(table) = env.ets.resolve_table(&env.ctx.heap, tab_arg.raw()) else {
         return BifRet::err(BifErr::BadArg);
     };
+    env.ets.sync_atoms(env.atoms);
     BifRet::from_heap_result(table.match_object_in_heap(
         &mut env.ctx.heap,
         env.atoms,
@@ -3839,6 +4414,7 @@ pub fn ets_bif_match_object_3<'call>(
     let Some(limit_i64) = limit_arg.as_small().filter(|&l| l >= 1) else {
         return BifRet::err(BifErr::BadArg);
     };
+    env.ets.sync_atoms(env.atoms);
     let ms = match CompiledMatchSpec::compile_match_object_from_heap(
         &mut env.ctx.heap,
         env.atoms,
@@ -3868,6 +4444,7 @@ pub fn ets_bif_match_delete<'call>(
     let Some(table) = env.ets.resolve_table(&env.ctx.heap, tab_arg.raw()) else {
         return BifRet::err(BifErr::BadArg);
     };
+    env.ets.sync_atoms(env.atoms);
     match table.match_delete_in_heap(&mut env.ctx.heap, env.atoms, env.self_pid, pat_arg.raw()) {
         Ok(()) => BifRet::ok(BifVal::atom(ATOM_TRUE)),
         Err(e) => BifRet::err(BifErr::from_heap_err(e)),
@@ -3913,6 +4490,9 @@ pub fn ets_bif_next<'call>(
     let Some(table) = env.ets.resolve_table(&env.ctx.heap, tab_arg.raw()) else {
         return BifRet::err(BifErr::BadArg);
     };
+    if table.table_type == TableType::OrderedSet {
+        env.ets.sync_atoms(env.atoms);
+    }
     BifRet::from_heap_result(table.next_in_heap(
         &mut env.ctx.heap,
         env.atoms,
@@ -3932,6 +4512,9 @@ pub fn ets_bif_prev<'call>(
     let Some(table) = env.ets.resolve_table(&env.ctx.heap, tab_arg.raw()) else {
         return BifRet::err(BifErr::BadArg);
     };
+    if table.table_type == TableType::OrderedSet {
+        env.ets.sync_atoms(env.atoms);
+    }
     BifRet::from_heap_result(table.prev_in_heap(
         &mut env.ctx.heap,
         env.atoms,
@@ -3979,6 +4562,9 @@ pub fn ets_bif_next_lookup<'call>(
     let Some(table) = env.ets.resolve_table(&env.ctx.heap, tab_arg.raw()) else {
         return BifRet::err(BifErr::BadArg);
     };
+    if table.table_type == TableType::OrderedSet {
+        env.ets.sync_atoms(env.atoms);
+    }
     BifRet::from_heap_result(table.next_lookup_in_heap(
         &mut env.ctx.heap,
         env.atoms,
@@ -3998,6 +4584,9 @@ pub fn ets_bif_prev_lookup<'call>(
     let Some(table) = env.ets.resolve_table(&env.ctx.heap, tab_arg.raw()) else {
         return BifRet::err(BifErr::BadArg);
     };
+    if table.table_type == TableType::OrderedSet {
+        env.ets.sync_atoms(env.atoms);
+    }
     BifRet::from_heap_result(table.prev_lookup_in_heap(
         &mut env.ctx.heap,
         env.atoms,
@@ -4037,7 +4626,7 @@ pub fn ets_bif_info_1<'call>(
         return BifRet::err(BifErr::BadArg);
     };
     let tab = tab_arg.raw();
-    if !is_potential_ets_tab_ref(&env.ctx.heap, tab) {
+    if !is_ets_tab_handle(&env.ctx.heap, tab) {
         return BifRet::err(BifErr::BadArg);
     }
     let Some(table) = env.ets.resolve_table(&env.ctx.heap, tab) else {
@@ -4056,39 +4645,17 @@ pub fn ets_bif_info_2<'call>(
         return BifRet::err(BifErr::BadArg);
     };
     let tab = tab_arg.raw();
+    if !is_ets_tab_handle(&env.ctx.heap, tab) {
+        return BifRet::err(BifErr::BadArg);
+    }
+    let Some(table) = env.ets.resolve_table(&env.ctx.heap, tab) else {
+        return BifRet::ok(BifVal::atom(ATOM_UNDEFINED));
+    };
     let Some(item_atom) = item_arg.as_atom() else {
         return BifRet::err(BifErr::BadArg);
     };
     let Some(item_name) = env.atoms.resolve(item_atom) else {
         return BifRet::err(BifErr::BadArg);
-    };
-    const VALID_ITEMS: &[&str] = &[
-        "id",
-        "name",
-        "named_table",
-        "type",
-        "keypos",
-        "protection",
-        "owner",
-        "heir",
-        "node",
-        "size",
-        "memory",
-        "compressed",
-        "read_concurrency",
-        "write_concurrency",
-        "decentralized_counters",
-        "fixed",
-        "safe_fixed",
-        "safe_fixed_monotonic_time",
-        "binary",
-        "stats",
-    ];
-    if !VALID_ITEMS.contains(&item_name.as_str()) || !is_potential_ets_tab_ref(&env.ctx.heap, tab) {
-        return BifRet::err(BifErr::BadArg);
-    }
-    let Some(table) = env.ets.resolve_table(&env.ctx.heap, tab) else {
-        return BifRet::ok(BifVal::atom(ATOM_UNDEFINED));
     };
     match table.info_item_in_heap(&mut env.ctx.heap, env.atoms, &item_name) {
         Some(w) => BifRet::ok(BifVal::from_raw_unchecked_call(w)),
@@ -4230,7 +4797,7 @@ pub fn ets_bif_all<'call>(
 }
 
 // ============================================================================
-// `#[bif]` / `CoreBifFn` Compat Bridge (`CoreBifEnv` -> `CoreEtsBifEnv`)
+// Unified Direct & `#[bif]` / `CoreBifFn` Compat Dispatch Tables
 // ============================================================================
 
 thread_local! {
@@ -4328,6 +4895,8 @@ fn dispatch_via_core_bif_env<'call>(
         ets: &core_ets,
         is_process_alive: None,
         on_transfer: None,
+        on_self_message: None,
+        scheduler_count: 1,
         bad_culprit: env.bad_culprit,
     };
     let ret = f(&mut ets_env, args);
@@ -4335,657 +4904,99 @@ fn dispatch_via_core_bif_env<'call>(
     ret
 }
 
-#[dreamvm_bif_macro::bif(module = "ets", name = "new", arity = 2)]
-fn cbif_rehost_ets_new_2<'ctx, 'call, 'vm>(
-    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
-    args: &[BifVal<'call>],
-) -> BifRet<'call> {
-    dispatch_via_core_bif_env(env, args, ets_bif_new)
-}
-#[dreamvm_bif_macro::bif(module = "ets", name = "insert", arity = 2)]
-fn cbif_rehost_ets_insert_2<'ctx, 'call, 'vm>(
-    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
-    args: &[BifVal<'call>],
-) -> BifRet<'call> {
-    dispatch_via_core_bif_env(env, args, ets_bif_insert)
-}
-#[dreamvm_bif_macro::bif(module = "ets", name = "insert_new", arity = 2)]
-fn cbif_rehost_ets_insert_new_2<'ctx, 'call, 'vm>(
-    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
-    args: &[BifVal<'call>],
-) -> BifRet<'call> {
-    dispatch_via_core_bif_env(env, args, ets_bif_insert_new)
-}
-#[dreamvm_bif_macro::bif(module = "ets", name = "lookup", arity = 2)]
-fn cbif_rehost_ets_lookup_2<'ctx, 'call, 'vm>(
-    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
-    args: &[BifVal<'call>],
-) -> BifRet<'call> {
-    dispatch_via_core_bif_env(env, args, ets_bif_lookup)
-}
-#[dreamvm_bif_macro::bif(module = "ets", name = "lookup_element", arity = 3)]
-fn cbif_rehost_ets_lookup_element_3<'ctx, 'call, 'vm>(
-    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
-    args: &[BifVal<'call>],
-) -> BifRet<'call> {
-    dispatch_via_core_bif_env(env, args, ets_bif_lookup_element_3)
-}
-#[dreamvm_bif_macro::bif(module = "ets", name = "lookup_element", arity = 4)]
-fn cbif_rehost_ets_lookup_element_4<'ctx, 'call, 'vm>(
-    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
-    args: &[BifVal<'call>],
-) -> BifRet<'call> {
-    dispatch_via_core_bif_env(env, args, ets_bif_lookup_element_4)
-}
-#[dreamvm_bif_macro::bif(module = "ets", name = "member", arity = 2)]
-fn cbif_rehost_ets_member_2<'ctx, 'call, 'vm>(
-    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
-    args: &[BifVal<'call>],
-) -> BifRet<'call> {
-    dispatch_via_core_bif_env(env, args, ets_bif_member)
-}
-#[dreamvm_bif_macro::bif(module = "ets", name = "delete", arity = 1)]
-fn cbif_rehost_ets_delete_1<'ctx, 'call, 'vm>(
-    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
-    args: &[BifVal<'call>],
-) -> BifRet<'call> {
-    dispatch_via_core_bif_env(env, args, ets_bif_delete_1)
-}
-#[dreamvm_bif_macro::bif(module = "ets", name = "delete", arity = 2)]
-fn cbif_rehost_ets_delete_2<'ctx, 'call, 'vm>(
-    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
-    args: &[BifVal<'call>],
-) -> BifRet<'call> {
-    dispatch_via_core_bif_env(env, args, ets_bif_delete_2)
-}
-#[dreamvm_bif_macro::bif(module = "ets", name = "delete_object", arity = 2)]
-fn cbif_rehost_ets_delete_object_2<'ctx, 'call, 'vm>(
-    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
-    args: &[BifVal<'call>],
-) -> BifRet<'call> {
-    dispatch_via_core_bif_env(env, args, ets_bif_delete_object)
-}
-#[dreamvm_bif_macro::bif(module = "ets", name = "delete_all_objects", arity = 1)]
-fn cbif_rehost_ets_delete_all_objects_1<'ctx, 'call, 'vm>(
-    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
-    args: &[BifVal<'call>],
-) -> BifRet<'call> {
-    dispatch_via_core_bif_env(env, args, ets_bif_delete_all_objects)
-}
-#[dreamvm_bif_macro::bif(module = "ets", name = "take", arity = 2)]
-fn cbif_rehost_ets_take_2<'ctx, 'call, 'vm>(
-    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
-    args: &[BifVal<'call>],
-) -> BifRet<'call> {
-    dispatch_via_core_bif_env(env, args, ets_bif_take)
-}
-#[dreamvm_bif_macro::bif(module = "ets", name = "update_counter", arity = 3)]
-fn cbif_rehost_ets_update_counter_3<'ctx, 'call, 'vm>(
-    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
-    args: &[BifVal<'call>],
-) -> BifRet<'call> {
-    dispatch_via_core_bif_env(env, args, ets_bif_update_counter_3)
-}
-#[dreamvm_bif_macro::bif(module = "ets", name = "update_counter", arity = 4)]
-fn cbif_rehost_ets_update_counter_4<'ctx, 'call, 'vm>(
-    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
-    args: &[BifVal<'call>],
-) -> BifRet<'call> {
-    dispatch_via_core_bif_env(env, args, ets_bif_update_counter_4)
-}
-#[dreamvm_bif_macro::bif(module = "ets", name = "update_element", arity = 3)]
-fn cbif_rehost_ets_update_element_3<'ctx, 'call, 'vm>(
-    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
-    args: &[BifVal<'call>],
-) -> BifRet<'call> {
-    dispatch_via_core_bif_env(env, args, ets_bif_update_element_3)
-}
-#[dreamvm_bif_macro::bif(module = "ets", name = "update_element", arity = 4)]
-fn cbif_rehost_ets_update_element_4<'ctx, 'call, 'vm>(
-    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
-    args: &[BifVal<'call>],
-) -> BifRet<'call> {
-    dispatch_via_core_bif_env(env, args, ets_bif_update_element_4)
-}
-#[dreamvm_bif_macro::bif(module = "ets", name = "select", arity = 1)]
-fn cbif_rehost_ets_select_1<'ctx, 'call, 'vm>(
-    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
-    args: &[BifVal<'call>],
-) -> BifRet<'call> {
-    dispatch_via_core_bif_env(env, args, ets_bif_select_1)
-}
-#[dreamvm_bif_macro::bif(module = "ets", name = "select", arity = 2)]
-fn cbif_rehost_ets_select_2<'ctx, 'call, 'vm>(
-    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
-    args: &[BifVal<'call>],
-) -> BifRet<'call> {
-    dispatch_via_core_bif_env(env, args, ets_bif_select_2)
-}
-#[dreamvm_bif_macro::bif(module = "ets", name = "select", arity = 3)]
-fn cbif_rehost_ets_select_3<'ctx, 'call, 'vm>(
-    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
-    args: &[BifVal<'call>],
-) -> BifRet<'call> {
-    dispatch_via_core_bif_env(env, args, ets_bif_select_3)
-}
-#[dreamvm_bif_macro::bif(module = "ets", name = "select_count", arity = 2)]
-fn cbif_rehost_ets_select_count_2<'ctx, 'call, 'vm>(
-    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
-    args: &[BifVal<'call>],
-) -> BifRet<'call> {
-    dispatch_via_core_bif_env(env, args, ets_bif_select_count)
-}
-#[dreamvm_bif_macro::bif(module = "ets", name = "select_delete", arity = 2)]
-fn cbif_rehost_ets_select_delete_2<'ctx, 'call, 'vm>(
-    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
-    args: &[BifVal<'call>],
-) -> BifRet<'call> {
-    dispatch_via_core_bif_env(env, args, ets_bif_select_delete)
-}
-#[dreamvm_bif_macro::bif(module = "ets", name = "select_replace", arity = 2)]
-fn cbif_rehost_ets_select_replace_2<'ctx, 'call, 'vm>(
-    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
-    args: &[BifVal<'call>],
-) -> BifRet<'call> {
-    dispatch_via_core_bif_env(env, args, ets_bif_select_replace)
-}
-#[dreamvm_bif_macro::bif(module = "ets", name = "select_reverse", arity = 1)]
-fn cbif_rehost_ets_select_reverse_1<'ctx, 'call, 'vm>(
-    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
-    args: &[BifVal<'call>],
-) -> BifRet<'call> {
-    dispatch_via_core_bif_env(env, args, ets_bif_select_reverse_1)
-}
-#[dreamvm_bif_macro::bif(module = "ets", name = "select_reverse", arity = 2)]
-fn cbif_rehost_ets_select_reverse_2<'ctx, 'call, 'vm>(
-    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
-    args: &[BifVal<'call>],
-) -> BifRet<'call> {
-    dispatch_via_core_bif_env(env, args, ets_bif_select_reverse_2)
-}
-#[dreamvm_bif_macro::bif(module = "ets", name = "select_reverse", arity = 3)]
-fn cbif_rehost_ets_select_reverse_3<'ctx, 'call, 'vm>(
-    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
-    args: &[BifVal<'call>],
-) -> BifRet<'call> {
-    dispatch_via_core_bif_env(env, args, ets_bif_select_reverse_3)
-}
-#[dreamvm_bif_macro::bif(module = "ets", name = "match", arity = 1)]
-fn cbif_rehost_ets_match_1<'ctx, 'call, 'vm>(
-    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
-    args: &[BifVal<'call>],
-) -> BifRet<'call> {
-    dispatch_via_core_bif_env(env, args, ets_bif_match_1)
-}
-#[dreamvm_bif_macro::bif(module = "ets", name = "match", arity = 2)]
-fn cbif_rehost_ets_match_2<'ctx, 'call, 'vm>(
-    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
-    args: &[BifVal<'call>],
-) -> BifRet<'call> {
-    dispatch_via_core_bif_env(env, args, ets_bif_match_2)
-}
-#[dreamvm_bif_macro::bif(module = "ets", name = "match", arity = 3)]
-fn cbif_rehost_ets_match_3<'ctx, 'call, 'vm>(
-    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
-    args: &[BifVal<'call>],
-) -> BifRet<'call> {
-    dispatch_via_core_bif_env(env, args, ets_bif_match_3)
-}
-#[dreamvm_bif_macro::bif(module = "ets", name = "match_object", arity = 1)]
-fn cbif_rehost_ets_match_object_1<'ctx, 'call, 'vm>(
-    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
-    args: &[BifVal<'call>],
-) -> BifRet<'call> {
-    dispatch_via_core_bif_env(env, args, ets_bif_match_object_1)
-}
-#[dreamvm_bif_macro::bif(module = "ets", name = "match_object", arity = 2)]
-fn cbif_rehost_ets_match_object_2<'ctx, 'call, 'vm>(
-    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
-    args: &[BifVal<'call>],
-) -> BifRet<'call> {
-    dispatch_via_core_bif_env(env, args, ets_bif_match_object_2)
-}
-#[dreamvm_bif_macro::bif(module = "ets", name = "match_object", arity = 3)]
-fn cbif_rehost_ets_match_object_3<'ctx, 'call, 'vm>(
-    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
-    args: &[BifVal<'call>],
-) -> BifRet<'call> {
-    dispatch_via_core_bif_env(env, args, ets_bif_match_object_3)
-}
-#[dreamvm_bif_macro::bif(module = "ets", name = "match_delete", arity = 2)]
-fn cbif_rehost_ets_match_delete_2<'ctx, 'call, 'vm>(
-    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
-    args: &[BifVal<'call>],
-) -> BifRet<'call> {
-    dispatch_via_core_bif_env(env, args, ets_bif_match_delete)
-}
-#[dreamvm_bif_macro::bif(module = "ets", name = "first", arity = 1)]
-fn cbif_rehost_ets_first_1<'ctx, 'call, 'vm>(
-    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
-    args: &[BifVal<'call>],
-) -> BifRet<'call> {
-    dispatch_via_core_bif_env(env, args, ets_bif_first)
-}
-#[dreamvm_bif_macro::bif(module = "ets", name = "last", arity = 1)]
-fn cbif_rehost_ets_last_1<'ctx, 'call, 'vm>(
-    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
-    args: &[BifVal<'call>],
-) -> BifRet<'call> {
-    dispatch_via_core_bif_env(env, args, ets_bif_last)
-}
-#[dreamvm_bif_macro::bif(module = "ets", name = "next", arity = 2)]
-fn cbif_rehost_ets_next_2<'ctx, 'call, 'vm>(
-    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
-    args: &[BifVal<'call>],
-) -> BifRet<'call> {
-    dispatch_via_core_bif_env(env, args, ets_bif_next)
-}
-#[dreamvm_bif_macro::bif(module = "ets", name = "prev", arity = 2)]
-fn cbif_rehost_ets_prev_2<'ctx, 'call, 'vm>(
-    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
-    args: &[BifVal<'call>],
-) -> BifRet<'call> {
-    dispatch_via_core_bif_env(env, args, ets_bif_prev)
-}
-#[dreamvm_bif_macro::bif(module = "ets", name = "first_lookup", arity = 1)]
-fn cbif_rehost_ets_first_lookup_1<'ctx, 'call, 'vm>(
-    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
-    args: &[BifVal<'call>],
-) -> BifRet<'call> {
-    dispatch_via_core_bif_env(env, args, ets_bif_first_lookup)
-}
-#[dreamvm_bif_macro::bif(module = "ets", name = "last_lookup", arity = 1)]
-fn cbif_rehost_ets_last_lookup_1<'ctx, 'call, 'vm>(
-    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
-    args: &[BifVal<'call>],
-) -> BifRet<'call> {
-    dispatch_via_core_bif_env(env, args, ets_bif_last_lookup)
-}
-#[dreamvm_bif_macro::bif(module = "ets", name = "next_lookup", arity = 2)]
-fn cbif_rehost_ets_next_lookup_2<'ctx, 'call, 'vm>(
-    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
-    args: &[BifVal<'call>],
-) -> BifRet<'call> {
-    dispatch_via_core_bif_env(env, args, ets_bif_next_lookup)
-}
-#[dreamvm_bif_macro::bif(module = "ets", name = "prev_lookup", arity = 2)]
-fn cbif_rehost_ets_prev_lookup_2<'ctx, 'call, 'vm>(
-    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
-    args: &[BifVal<'call>],
-) -> BifRet<'call> {
-    dispatch_via_core_bif_env(env, args, ets_bif_prev_lookup)
-}
-#[dreamvm_bif_macro::bif(module = "ets", name = "slot", arity = 2)]
-fn cbif_rehost_ets_slot_2<'ctx, 'call, 'vm>(
-    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
-    args: &[BifVal<'call>],
-) -> BifRet<'call> {
-    dispatch_via_core_bif_env(env, args, ets_bif_slot)
-}
-#[dreamvm_bif_macro::bif(module = "ets", name = "info", arity = 1)]
-fn cbif_rehost_ets_info_1<'ctx, 'call, 'vm>(
-    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
-    args: &[BifVal<'call>],
-) -> BifRet<'call> {
-    dispatch_via_core_bif_env(env, args, ets_bif_info_1)
-}
-#[dreamvm_bif_macro::bif(module = "ets", name = "info", arity = 2)]
-fn cbif_rehost_ets_info_2<'ctx, 'call, 'vm>(
-    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
-    args: &[BifVal<'call>],
-) -> BifRet<'call> {
-    dispatch_via_core_bif_env(env, args, ets_bif_info_2)
-}
-#[dreamvm_bif_macro::bif(module = "ets", name = "safe_fixtable", arity = 2)]
-fn cbif_rehost_ets_safe_fixtable_2<'ctx, 'call, 'vm>(
-    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
-    args: &[BifVal<'call>],
-) -> BifRet<'call> {
-    dispatch_via_core_bif_env(env, args, ets_bif_safe_fixtable)
-}
-#[dreamvm_bif_macro::bif(module = "ets", name = "give_away", arity = 3)]
-fn cbif_rehost_ets_give_away_3<'ctx, 'call, 'vm>(
-    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
-    args: &[BifVal<'call>],
-) -> BifRet<'call> {
-    dispatch_via_core_bif_env(env, args, ets_bif_give_away)
-}
-#[dreamvm_bif_macro::bif(module = "ets", name = "rename", arity = 2)]
-fn cbif_rehost_ets_rename_2<'ctx, 'call, 'vm>(
-    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
-    args: &[BifVal<'call>],
-) -> BifRet<'call> {
-    dispatch_via_core_bif_env(env, args, ets_bif_rename)
-}
-#[dreamvm_bif_macro::bif(module = "ets", name = "setopts", arity = 2)]
-fn cbif_rehost_ets_setopts_2<'ctx, 'call, 'vm>(
-    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
-    args: &[BifVal<'call>],
-) -> BifRet<'call> {
-    dispatch_via_core_bif_env(env, args, ets_bif_setopts)
-}
-#[dreamvm_bif_macro::bif(module = "ets", name = "tab2list", arity = 1)]
-fn cbif_rehost_ets_tab2list_1<'ctx, 'call, 'vm>(
-    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
-    args: &[BifVal<'call>],
-) -> BifRet<'call> {
-    dispatch_via_core_bif_env(env, args, ets_bif_tab2list)
-}
-#[dreamvm_bif_macro::bif(module = "ets", name = "whereis", arity = 1)]
-fn cbif_rehost_ets_whereis_1<'ctx, 'call, 'vm>(
-    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
-    args: &[BifVal<'call>],
-) -> BifRet<'call> {
-    dispatch_via_core_bif_env(env, args, ets_bif_whereis)
-}
-#[dreamvm_bif_macro::bif(module = "ets", name = "all", arity = 0)]
-fn cbif_rehost_ets_all_0<'ctx, 'call, 'vm>(
-    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
-    args: &[BifVal<'call>],
-) -> BifRet<'call> {
-    dispatch_via_core_bif_env(env, args, ets_bif_all)
+macro_rules! declare_core_ets_bifs {
+    ($(($bif_name:tt, $arity:tt, $direct_fn:ident, $compat_fn:ident, $shim_fn:ident)),* $(,)?) => {
+        /// Complete direct `ets:*` BIF table for `dreamvm-core-exec` and `dreamvm-cli`.
+        pub static CORE_ETS_BIF_TABLE: &[CoreEtsBifEntry] = &[
+            $(
+                CoreEtsBifEntry {
+                    module: "ets",
+                    name: $bif_name,
+                    arity: $arity,
+                    func: $direct_fn,
+                },
+            )*
+        ];
+
+        $(
+            #[dreamvm_bif_macro::bif(module = "ets", name = $bif_name, arity = $arity)]
+            fn $compat_fn<'ctx, 'call, 'vm>(
+                env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
+                args: &[BifVal<'call>],
+            ) -> BifRet<'call> {
+                dispatch_via_core_bif_env(env, args, $direct_fn)
+            }
+        )*
+
+        /// Static `CoreBifEntry` table exposing all re-hosted `ets:*` BIFs via [`CoreBifEnv`].
+        pub static CORE_ETS_COMPAT_BIF_TABLE: &[CoreBifEntry] = &[
+            $(
+                CoreBifEntry {
+                    module: "ets",
+                    name: $bif_name,
+                    arity: $arity,
+                    func: $shim_fn,
+                },
+            )*
+        ];
+    };
 }
 
-/// Static `CoreBifEntry` table exposing all re-hosted `ets:*` BIFs via [`CoreBifEnv`].
-pub static CORE_ETS_COMPAT_BIF_TABLE: &[CoreBifEntry] = &[
-    CoreBifEntry {
-        module: "ets",
-        name: "new",
-        arity: 2,
-        func: cbif_rehost_ets_new_2_shim,
-    },
-    CoreBifEntry {
-        module: "ets",
-        name: "insert",
-        arity: 2,
-        func: cbif_rehost_ets_insert_2_shim,
-    },
-    CoreBifEntry {
-        module: "ets",
-        name: "insert_new",
-        arity: 2,
-        func: cbif_rehost_ets_insert_new_2_shim,
-    },
-    CoreBifEntry {
-        module: "ets",
-        name: "lookup",
-        arity: 2,
-        func: cbif_rehost_ets_lookup_2_shim,
-    },
-    CoreBifEntry {
-        module: "ets",
-        name: "lookup_element",
-        arity: 3,
-        func: cbif_rehost_ets_lookup_element_3_shim,
-    },
-    CoreBifEntry {
-        module: "ets",
-        name: "lookup_element",
-        arity: 4,
-        func: cbif_rehost_ets_lookup_element_4_shim,
-    },
-    CoreBifEntry {
-        module: "ets",
-        name: "member",
-        arity: 2,
-        func: cbif_rehost_ets_member_2_shim,
-    },
-    CoreBifEntry {
-        module: "ets",
-        name: "delete",
-        arity: 1,
-        func: cbif_rehost_ets_delete_1_shim,
-    },
-    CoreBifEntry {
-        module: "ets",
-        name: "delete",
-        arity: 2,
-        func: cbif_rehost_ets_delete_2_shim,
-    },
-    CoreBifEntry {
-        module: "ets",
-        name: "delete_object",
-        arity: 2,
-        func: cbif_rehost_ets_delete_object_2_shim,
-    },
-    CoreBifEntry {
-        module: "ets",
-        name: "delete_all_objects",
-        arity: 1,
-        func: cbif_rehost_ets_delete_all_objects_1_shim,
-    },
-    CoreBifEntry {
-        module: "ets",
-        name: "take",
-        arity: 2,
-        func: cbif_rehost_ets_take_2_shim,
-    },
-    CoreBifEntry {
-        module: "ets",
-        name: "update_counter",
-        arity: 3,
-        func: cbif_rehost_ets_update_counter_3_shim,
-    },
-    CoreBifEntry {
-        module: "ets",
-        name: "update_counter",
-        arity: 4,
-        func: cbif_rehost_ets_update_counter_4_shim,
-    },
-    CoreBifEntry {
-        module: "ets",
-        name: "update_element",
-        arity: 3,
-        func: cbif_rehost_ets_update_element_3_shim,
-    },
-    CoreBifEntry {
-        module: "ets",
-        name: "update_element",
-        arity: 4,
-        func: cbif_rehost_ets_update_element_4_shim,
-    },
-    CoreBifEntry {
-        module: "ets",
-        name: "select",
-        arity: 1,
-        func: cbif_rehost_ets_select_1_shim,
-    },
-    CoreBifEntry {
-        module: "ets",
-        name: "select",
-        arity: 2,
-        func: cbif_rehost_ets_select_2_shim,
-    },
-    CoreBifEntry {
-        module: "ets",
-        name: "select",
-        arity: 3,
-        func: cbif_rehost_ets_select_3_shim,
-    },
-    CoreBifEntry {
-        module: "ets",
-        name: "select_count",
-        arity: 2,
-        func: cbif_rehost_ets_select_count_2_shim,
-    },
-    CoreBifEntry {
-        module: "ets",
-        name: "select_delete",
-        arity: 2,
-        func: cbif_rehost_ets_select_delete_2_shim,
-    },
-    CoreBifEntry {
-        module: "ets",
-        name: "select_replace",
-        arity: 2,
-        func: cbif_rehost_ets_select_replace_2_shim,
-    },
-    CoreBifEntry {
-        module: "ets",
-        name: "select_reverse",
-        arity: 1,
-        func: cbif_rehost_ets_select_reverse_1_shim,
-    },
-    CoreBifEntry {
-        module: "ets",
-        name: "select_reverse",
-        arity: 2,
-        func: cbif_rehost_ets_select_reverse_2_shim,
-    },
-    CoreBifEntry {
-        module: "ets",
-        name: "select_reverse",
-        arity: 3,
-        func: cbif_rehost_ets_select_reverse_3_shim,
-    },
-    CoreBifEntry {
-        module: "ets",
-        name: "match",
-        arity: 1,
-        func: cbif_rehost_ets_match_1_shim,
-    },
-    CoreBifEntry {
-        module: "ets",
-        name: "match",
-        arity: 2,
-        func: cbif_rehost_ets_match_2_shim,
-    },
-    CoreBifEntry {
-        module: "ets",
-        name: "match",
-        arity: 3,
-        func: cbif_rehost_ets_match_3_shim,
-    },
-    CoreBifEntry {
-        module: "ets",
-        name: "match_object",
-        arity: 1,
-        func: cbif_rehost_ets_match_object_1_shim,
-    },
-    CoreBifEntry {
-        module: "ets",
-        name: "match_object",
-        arity: 2,
-        func: cbif_rehost_ets_match_object_2_shim,
-    },
-    CoreBifEntry {
-        module: "ets",
-        name: "match_object",
-        arity: 3,
-        func: cbif_rehost_ets_match_object_3_shim,
-    },
-    CoreBifEntry {
-        module: "ets",
-        name: "match_delete",
-        arity: 2,
-        func: cbif_rehost_ets_match_delete_2_shim,
-    },
-    CoreBifEntry {
-        module: "ets",
-        name: "first",
-        arity: 1,
-        func: cbif_rehost_ets_first_1_shim,
-    },
-    CoreBifEntry {
-        module: "ets",
-        name: "last",
-        arity: 1,
-        func: cbif_rehost_ets_last_1_shim,
-    },
-    CoreBifEntry {
-        module: "ets",
-        name: "next",
-        arity: 2,
-        func: cbif_rehost_ets_next_2_shim,
-    },
-    CoreBifEntry {
-        module: "ets",
-        name: "prev",
-        arity: 2,
-        func: cbif_rehost_ets_prev_2_shim,
-    },
-    CoreBifEntry {
-        module: "ets",
-        name: "first_lookup",
-        arity: 1,
-        func: cbif_rehost_ets_first_lookup_1_shim,
-    },
-    CoreBifEntry {
-        module: "ets",
-        name: "last_lookup",
-        arity: 1,
-        func: cbif_rehost_ets_last_lookup_1_shim,
-    },
-    CoreBifEntry {
-        module: "ets",
-        name: "next_lookup",
-        arity: 2,
-        func: cbif_rehost_ets_next_lookup_2_shim,
-    },
-    CoreBifEntry {
-        module: "ets",
-        name: "prev_lookup",
-        arity: 2,
-        func: cbif_rehost_ets_prev_lookup_2_shim,
-    },
-    CoreBifEntry {
-        module: "ets",
-        name: "slot",
-        arity: 2,
-        func: cbif_rehost_ets_slot_2_shim,
-    },
-    CoreBifEntry {
-        module: "ets",
-        name: "info",
-        arity: 1,
-        func: cbif_rehost_ets_info_1_shim,
-    },
-    CoreBifEntry {
-        module: "ets",
-        name: "info",
-        arity: 2,
-        func: cbif_rehost_ets_info_2_shim,
-    },
-    CoreBifEntry {
-        module: "ets",
-        name: "safe_fixtable",
-        arity: 2,
-        func: cbif_rehost_ets_safe_fixtable_2_shim,
-    },
-    CoreBifEntry {
-        module: "ets",
-        name: "give_away",
-        arity: 3,
-        func: cbif_rehost_ets_give_away_3_shim,
-    },
-    CoreBifEntry {
-        module: "ets",
-        name: "rename",
-        arity: 2,
-        func: cbif_rehost_ets_rename_2_shim,
-    },
-    CoreBifEntry {
-        module: "ets",
-        name: "setopts",
-        arity: 2,
-        func: cbif_rehost_ets_setopts_2_shim,
-    },
-    CoreBifEntry {
-        module: "ets",
-        name: "tab2list",
-        arity: 1,
-        func: cbif_rehost_ets_tab2list_1_shim,
-    },
-    CoreBifEntry {
-        module: "ets",
-        name: "whereis",
-        arity: 1,
-        func: cbif_rehost_ets_whereis_1_shim,
-    },
-    CoreBifEntry {
-        module: "ets",
-        name: "all",
-        arity: 0,
-        func: cbif_rehost_ets_all_0_shim,
-    },
-];
+declare_core_ets_bifs! {
+    ("new", 2, ets_bif_new, cbif_rehost_ets_new_2, cbif_rehost_ets_new_2_shim),
+    ("insert", 2, ets_bif_insert, cbif_rehost_ets_insert_2, cbif_rehost_ets_insert_2_shim),
+    ("insert_new", 2, ets_bif_insert_new, cbif_rehost_ets_insert_new_2, cbif_rehost_ets_insert_new_2_shim),
+    ("lookup", 2, ets_bif_lookup, cbif_rehost_ets_lookup_2, cbif_rehost_ets_lookup_2_shim),
+    ("lookup_element", 3, ets_bif_lookup_element_3, cbif_rehost_ets_lookup_element_3, cbif_rehost_ets_lookup_element_3_shim),
+    ("lookup_element", 4, ets_bif_lookup_element_4, cbif_rehost_ets_lookup_element_4, cbif_rehost_ets_lookup_element_4_shim),
+    ("member", 2, ets_bif_member, cbif_rehost_ets_member_2, cbif_rehost_ets_member_2_shim),
+    ("delete", 1, ets_bif_delete_1, cbif_rehost_ets_delete_1, cbif_rehost_ets_delete_1_shim),
+    ("delete", 2, ets_bif_delete_2, cbif_rehost_ets_delete_2, cbif_rehost_ets_delete_2_shim),
+    ("delete_object", 2, ets_bif_delete_object, cbif_rehost_ets_delete_object_2, cbif_rehost_ets_delete_object_2_shim),
+    ("delete_all_objects", 1, ets_bif_delete_all_objects, cbif_rehost_ets_delete_all_objects_1, cbif_rehost_ets_delete_all_objects_1_shim),
+    ("internal_delete_all", 2, ets_bif_internal_delete_all, cbif_rehost_ets_internal_delete_all_2, cbif_rehost_ets_internal_delete_all_2_shim),
+    ("internal_select_delete", 2, ets_bif_internal_select_delete, cbif_rehost_ets_internal_select_delete_2, cbif_rehost_ets_internal_select_delete_2_shim),
+    ("internal_request_all", 0, ets_bif_internal_request_all, cbif_rehost_ets_internal_request_all_0, cbif_rehost_ets_internal_request_all_0_shim),
+    ("match_spec_compile", 1, ets_bif_match_spec_compile, cbif_rehost_ets_match_spec_compile_1, cbif_rehost_ets_match_spec_compile_1_shim),
+    ("is_compiled_ms", 1, ets_bif_is_compiled_ms, cbif_rehost_ets_is_compiled_ms_1, cbif_rehost_ets_is_compiled_ms_1_shim),
+    ("match_spec_run_r", 3, ets_bif_match_spec_run_r, cbif_rehost_ets_match_spec_run_r_3, cbif_rehost_ets_match_spec_run_r_3_shim),
+    ("take", 2, ets_bif_take, cbif_rehost_ets_take_2, cbif_rehost_ets_take_2_shim),
+    ("update_counter", 3, ets_bif_update_counter_3, cbif_rehost_ets_update_counter_3, cbif_rehost_ets_update_counter_3_shim),
+    ("update_counter", 4, ets_bif_update_counter_4, cbif_rehost_ets_update_counter_4, cbif_rehost_ets_update_counter_4_shim),
+    ("update_element", 3, ets_bif_update_element_3, cbif_rehost_ets_update_element_3, cbif_rehost_ets_update_element_3_shim),
+    ("update_element", 4, ets_bif_update_element_4, cbif_rehost_ets_update_element_4, cbif_rehost_ets_update_element_4_shim),
+    ("select", 1, ets_bif_select_1, cbif_rehost_ets_select_1, cbif_rehost_ets_select_1_shim),
+    ("select", 2, ets_bif_select_2, cbif_rehost_ets_select_2, cbif_rehost_ets_select_2_shim),
+    ("select", 3, ets_bif_select_3, cbif_rehost_ets_select_3, cbif_rehost_ets_select_3_shim),
+    ("select_count", 2, ets_bif_select_count, cbif_rehost_ets_select_count_2, cbif_rehost_ets_select_count_2_shim),
+    ("select_delete", 2, ets_bif_select_delete, cbif_rehost_ets_select_delete_2, cbif_rehost_ets_select_delete_2_shim),
+    ("select_replace", 2, ets_bif_select_replace, cbif_rehost_ets_select_replace_2, cbif_rehost_ets_select_replace_2_shim),
+    ("select_reverse", 1, ets_bif_select_reverse_1, cbif_rehost_ets_select_reverse_1, cbif_rehost_ets_select_reverse_1_shim),
+    ("select_reverse", 2, ets_bif_select_reverse_2, cbif_rehost_ets_select_reverse_2, cbif_rehost_ets_select_reverse_2_shim),
+    ("select_reverse", 3, ets_bif_select_reverse_3, cbif_rehost_ets_select_reverse_3, cbif_rehost_ets_select_reverse_3_shim),
+    ("match", 1, ets_bif_match_1, cbif_rehost_ets_match_1, cbif_rehost_ets_match_1_shim),
+    ("match", 2, ets_bif_match_2, cbif_rehost_ets_match_2, cbif_rehost_ets_match_2_shim),
+    ("match", 3, ets_bif_match_3, cbif_rehost_ets_match_3, cbif_rehost_ets_match_3_shim),
+    ("match_object", 1, ets_bif_match_object_1, cbif_rehost_ets_match_object_1, cbif_rehost_ets_match_object_1_shim),
+    ("match_object", 2, ets_bif_match_object_2, cbif_rehost_ets_match_object_2, cbif_rehost_ets_match_object_2_shim),
+    ("match_object", 3, ets_bif_match_object_3, cbif_rehost_ets_match_object_3, cbif_rehost_ets_match_object_3_shim),
+    ("match_delete", 2, ets_bif_match_delete, cbif_rehost_ets_match_delete_2, cbif_rehost_ets_match_delete_2_shim),
+    ("first", 1, ets_bif_first, cbif_rehost_ets_first_1, cbif_rehost_ets_first_1_shim),
+    ("last", 1, ets_bif_last, cbif_rehost_ets_last_1, cbif_rehost_ets_last_1_shim),
+    ("next", 2, ets_bif_next, cbif_rehost_ets_next_2, cbif_rehost_ets_next_2_shim),
+    ("prev", 2, ets_bif_prev, cbif_rehost_ets_prev_2, cbif_rehost_ets_prev_2_shim),
+    ("first_lookup", 1, ets_bif_first_lookup, cbif_rehost_ets_first_lookup_1, cbif_rehost_ets_first_lookup_1_shim),
+    ("last_lookup", 1, ets_bif_last_lookup, cbif_rehost_ets_last_lookup_1, cbif_rehost_ets_last_lookup_1_shim),
+    ("next_lookup", 2, ets_bif_next_lookup, cbif_rehost_ets_next_lookup_2, cbif_rehost_ets_next_lookup_2_shim),
+    ("prev_lookup", 2, ets_bif_prev_lookup, cbif_rehost_ets_prev_lookup_2, cbif_rehost_ets_prev_lookup_2_shim),
+    ("slot", 2, ets_bif_slot, cbif_rehost_ets_slot_2, cbif_rehost_ets_slot_2_shim),
+    ("info", 1, ets_bif_info_1, cbif_rehost_ets_info_1, cbif_rehost_ets_info_1_shim),
+    ("info", 2, ets_bif_info_2, cbif_rehost_ets_info_2, cbif_rehost_ets_info_2_shim),
+    ("safe_fixtable", 2, ets_bif_safe_fixtable, cbif_rehost_ets_safe_fixtable_2, cbif_rehost_ets_safe_fixtable_2_shim),
+    ("give_away", 3, ets_bif_give_away, cbif_rehost_ets_give_away_3, cbif_rehost_ets_give_away_3_shim),
+    ("rename", 2, ets_bif_rename, cbif_rehost_ets_rename_2, cbif_rehost_ets_rename_2_shim),
+    ("setopts", 2, ets_bif_setopts, cbif_rehost_ets_setopts_2, cbif_rehost_ets_setopts_2_shim),
+    ("tab2list", 1, ets_bif_tab2list, cbif_rehost_ets_tab2list_1, cbif_rehost_ets_tab2list_1_shim),
+    ("whereis", 1, ets_bif_whereis, cbif_rehost_ets_whereis_1, cbif_rehost_ets_whereis_1_shim),
+    ("all", 0, ets_bif_all, cbif_rehost_ets_all_0, cbif_rehost_ets_all_0_shim),
+}

@@ -153,6 +153,8 @@ struct TestVm {
     region: RegionOwner,
     dead_pids: BTreeSet<u64>,
     transfers: Vec<CoreEtsOwnerTransfer>,
+    self_messages: Vec<dreamvm_core_heap::ets_full::DetachedRow>,
+    scheduler_count: usize,
     _mem_read_guard: Option<RwLockReadGuard<'static, ()>>,
 }
 
@@ -177,6 +179,8 @@ impl TestVm {
             region: RegionOwner::with_capacity(65_536, 4_096),
             dead_pids: BTreeSet::new(),
             transfers: Vec::new(),
+            self_messages: Vec::new(),
+            scheduler_count: 4,
             _mem_read_guard: guard,
         }
     }
@@ -193,6 +197,8 @@ impl TestVm {
         let ets = &self.ets;
         let dead = &self.dead_pids;
         let transfers = &mut self.transfers;
+        let self_msgs = &mut self.self_messages;
+        let sched_cnt = self.scheduler_count;
         let (res, overflow) = self
             .region
             .with_bif_ctx(|ctx: &mut BifCtx<'_>| {
@@ -205,6 +211,9 @@ impl TestVm {
                 let mut transfer_cb = |tr: CoreEtsOwnerTransfer| {
                     transfers.push(tr);
                 };
+                let mut self_msg_cb = |row: dreamvm_core_heap::ets_full::DetachedRow| {
+                    self_msgs.push(row);
+                };
                 let mut env = CoreEtsBifEnv {
                     ctx,
                     self_pid: caller,
@@ -212,6 +221,8 @@ impl TestVm {
                     ets,
                     is_process_alive: Some(&alive_oracle),
                     on_transfer: Some(&mut transfer_cb),
+                    on_self_message: Some(&mut self_msg_cb),
+                    scheduler_count: sched_cnt,
                     bad_culprit: RawWord::nil(),
                 };
                 func(&mut env, &val_args).into_result().map(BifVal::raw)
@@ -1266,4 +1277,669 @@ fn otp29_differential_oracle_matches_core_rehost() {
         vm.call(p, "info", 2, |_, a| vec![where_named, atom(a, "name")]),
         Ok(t_named)
     );
+}
+
+#[test]
+fn carbon_remediation_otp29_edge_cases_and_stdlib_internal_bifs() {
+    let otp = OtpInstallation::discover().expect("discover pinned OTP 29.0.5 toolchain");
+    otp.require_canonical_beam()
+        .expect("OTP toolchain meets canonical BEAM requirement");
+    let erl = otp.executable("erl").expect("locate erl executable");
+
+    let erl_script = r#"
+        M = binary_to_atom(<<"ets">>),
+        Call = fun(F, A) -> try {ok, apply(M, F, A)} catch C:R -> {C, R} end end,
+        V1 = '$1',
+        V2 = '$2',
+        W = '_',
+
+        %% 1. ets:info/1,2 on make_ref() vs deleted Tid vs missing atom with invalid item
+        TLive = apply(M, new, [c_live, [set]]),
+        TDel = apply(M, new, [c_del, [set]]),
+        apply(M, delete, [TDel]),
+        OrdRef = make_ref(),
+        io:format("info1_ordref=~p~n", [Call(info, [OrdRef])]),
+        io:format("info2_ordref_size=~p~n", [Call(info, [OrdRef, size])]),
+        io:format("info2_del_baditem=~p~n", [Call(info, [TDel, bad_item])]),
+        io:format("info2_noatom_nonatom=~p~n", [Call(info, [no_such_tab, 123])]),
+        io:format("info2_live_baditem=~p~n", [Call(info, [TLive, bad_item])]),
+
+        %% 2. select_reverse/3 + 1 under concurrent delete/insert + select('$end_of_table')
+        TO = apply(M, new, [c_ord, [ordered_set]]),
+        apply(M, insert, [TO, [{1, a}, {2, b}, {3, c}, {4, d}, {5, e}]]),
+        {B1, C1} = apply(M, select_reverse, [TO, [{{V1, W}, [], [V1]}], 2]),
+        apply(M, delete, [TO, 2]),
+        apply(M, delete, [TO, 5]),
+        apply(M, insert, [TO, [{0, z}, {3.5, mid}, {6, hi}]]),
+        {B2, C2} = apply(M, select_reverse, [C1]),
+        {B3, C3} = apply(M, select_reverse, [C2]),
+        EndR = apply(M, select_reverse, [C3]),
+        EotStep = apply(M, select, ['$end_of_table']),
+        io:format("ord_rev_b1=~p~n", [B1]),
+        io:format("ord_rev_b2=~p~n", [B2]),
+        io:format("ord_rev_b3=~p~n", [B3]),
+        io:format("ord_rev_end=~p~n", [EndR]),
+        io:format("eot_step=~p~n", [EotStep]),
+
+        %% 3. slot/2 terminal vs past-end
+        TSlot = apply(M, new, [c_slot, [ordered_set]]),
+        apply(M, insert, [TSlot, [{1, a}, {2, b}]]),
+        io:format("slot_term=~p~n", [Call(slot, [TSlot, 2])]),
+        io:format("slot_past=~p~n", [Call(slot, [TSlot, 3])]),
+
+        %% 4. update_counter/3,4 [] + short default, update_element/3,4 missing + short default
+        TE = apply(M, new, [c_ue, [set, {keypos, 2}]]),
+        apply(M, insert, [TE, {val, k1, 10}]),
+        io:format("uc_nil_pres=~p~n", [Call(update_counter, [TE, k1, []])]),
+        io:format("uc_nil_miss=~p~n", [Call(update_counter, [TE, no_k, []])]),
+        io:format("uc_nil_def=~p~n", [Call(update_counter, [TE, def_k, [], {tag, ignored, 99}])]),
+        io:format("uc4_short_def=~p~n", [Call(update_counter, [TE, k1, {3, 5}, {short}])]),
+        io:format("ue3_miss_badspec=~p~n", [Call(update_element, [TE, no_k, not_spec])]),
+        io:format("ue4_short_def=~p~n", [Call(update_element, [TE, k1, {3, 5}, {short}])]),
+
+        %% 5. ets:new option precedence, decentralized_counters, silent 2-tuple {heir, Pid}
+        TOpt1 = apply(M, new, [o1, [ordered_set, set, public, protected, {write_concurrency, true}]]),
+        io:format("opt1=~p~n", [{apply(M, info, [TOpt1, type]), apply(M, info, [TOpt1, protection]), apply(M, info, [TOpt1, decentralized_counters])}]),
+        TOpt2 = apply(M, new, [o2, [set, {write_concurrency, auto}]]),
+        io:format("opt2_dc=~p~n", [apply(M, info, [TOpt2, decentralized_counters])]),
+
+        %% 6. select_replace compound key + match_spec_compile / is_compiled_ms / match_spec_run_r / internal_*
+        TSR = apply(M, new, [c_sr, [set]]),
+        apply(M, insert, [TSR, {{a, 1}, old_v}]),
+        SRRes = Call(select_replace, [TSR, [{{{V1, 1}, V2}, [], [{{{{V1, 1}}, new_v}}]}]]),
+        io:format("sr_comp=~p~n", [{SRRes, apply(M, lookup, [TSR, {a, 1}])}]),
+
+        CMS = apply(M, match_spec_compile, [[{V1, [{is_integer, V1}], [{'+', V1, 10}]}, {W, [], ['$_']}]]),
+        io:format("is_cms=~p~n", [{apply(M, is_compiled_ms, [CMS]), apply(M, is_compiled_ms, [OrdRef])}]),
+        io:format("ms_run_r=~p~n", [apply(M, match_spec_run_r, [[1, atom_x, 5], CMS, tail_acc])]),
+        DelAllCnt = apply(M, internal_delete_all, [TO, undefined]),
+        DelAllCont = apply(M, internal_delete_all, [TO, keep_tok]),
+        io:format("int_del_all=~p~n", [{DelAllCnt, DelAllCont, apply(M, info, [TO, size])}]),
+        halt(0).
+    "#;
+
+    let out = Command::new(&erl)
+        .args([
+            "-noshell",
+            "-env",
+            "ERL_CRASH_DUMP",
+            "/dev/null",
+            "-eval",
+            erl_script,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("run erl");
+    assert!(
+        out.status.success(),
+        "erl failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let otp_vals: std::collections::BTreeMap<&str, &str> =
+        stdout.lines().filter_map(|l| l.split_once('=')).collect();
+
+    let mut vm = TestVm::new();
+    let p = pid(1);
+
+    // 1. ets:info/1,2 on ordinary #Ref vs deleted Tid vs missing atom
+    let t_live = vm
+        .call(p, "new", 2, |h, a| {
+            vec![atom(a, "c_live"), list(h, &[atom(a, "set")])]
+        })
+        .unwrap();
+    let t_del = vm
+        .call(p, "new", 2, |h, a| {
+            vec![atom(a, "c_del"), list(h, &[atom(a, "set")])]
+        })
+        .unwrap();
+    vm.call(p, "delete", 1, |_, _| vec![t_del]).unwrap();
+    let ord_ref = vm.inspect(|h, _| h.alloc_local_ref(42));
+    assert_eq!(
+        vm.call(p, "info", 1, |_, _| vec![ord_ref]),
+        Err(BifErr::BadArg)
+    );
+    assert_eq!(otp_vals["info1_ordref"], "{error,badarg}");
+    assert_eq!(
+        vm.call(p, "info", 2, |_, a| vec![ord_ref, atom(a, "size")]),
+        Err(BifErr::BadArg)
+    );
+    assert_eq!(otp_vals["info2_ordref_size"], "{error,badarg}");
+    assert_eq!(
+        vm.call(p, "info", 2, |_, a| vec![t_del, atom(a, "bad_item")]),
+        Ok(RawWord::atom(ATOM_UNDEFINED))
+    );
+    assert_eq!(otp_vals["info2_del_baditem"], "{ok,undefined}");
+    assert_eq!(
+        vm.call(p, "info", 2, |_, a| {
+            vec![atom(a, "no_such_tab"), RawWord::small(123)]
+        }),
+        Ok(RawWord::atom(ATOM_UNDEFINED))
+    );
+    assert_eq!(otp_vals["info2_noatom_nonatom"], "{ok,undefined}");
+    assert_eq!(
+        vm.call(p, "info", 2, |_, a| vec![t_live, atom(a, "bad_item")]),
+        Err(BifErr::BadArg)
+    );
+    assert_eq!(otp_vals["info2_live_baditem"], "{error,badarg}");
+
+    // 2. Live key-bound OrderedReverse cursor across concurrent delete/insert + '$end_of_table'
+    let t_ord = vm
+        .call(p, "new", 2, |h, a| {
+            vec![atom(a, "c_ord"), list(h, &[atom(a, "ordered_set")])]
+        })
+        .unwrap();
+    vm.call(p, "insert", 2, |h, a| {
+        let rows = [
+            h.alloc_tuple2(RawWord::small(1), atom(a, "a")),
+            h.alloc_tuple2(RawWord::small(2), atom(a, "b")),
+            h.alloc_tuple2(RawWord::small(3), atom(a, "c")),
+            h.alloc_tuple2(RawWord::small(4), atom(a, "d")),
+            h.alloc_tuple2(RawWord::small(5), atom(a, "e")),
+        ];
+        vec![t_ord, list(h, &rows)]
+    })
+    .unwrap();
+    let p1 = vm
+        .call(p, "select_reverse", 3, |h, a| {
+            let head = h.alloc_tuple2(atom(a, "$1"), atom(a, "_"));
+            let bl = list(h, &[atom(a, "$1")]);
+            let clause = h.alloc_tuple(&[head, RawWord::nil(), bl]);
+            vec![t_ord, list(h, &[clause]), RawWord::small(2)]
+        })
+        .unwrap();
+    let (b1, c1) = vm.inspect(|h, _| {
+        let e = tuple_elems(h, p1);
+        (e[0], e[1])
+    });
+    vm.call(p, "delete", 2, |_, _| vec![t_ord, RawWord::small(2)])
+        .unwrap();
+    vm.call(p, "delete", 2, |_, _| vec![t_ord, RawWord::small(5)])
+        .unwrap();
+    vm.call(p, "insert", 2, |h, a| {
+        let f35 = h.alloc_float(3.5);
+        let rows = [
+            h.alloc_tuple2(RawWord::small(0), atom(a, "z")),
+            h.alloc_tuple2(f35, atom(a, "mid")),
+            h.alloc_tuple2(RawWord::small(6), atom(a, "hi")),
+        ];
+        vec![t_ord, list(h, &rows)]
+    })
+    .unwrap();
+    let p2 = vm.call(p, "select_reverse", 1, |_, _| vec![c1]).unwrap();
+    let (b2, c2) = vm.inspect(|h, _| {
+        let e = tuple_elems(h, p2);
+        (e[0], e[1])
+    });
+    let p3 = vm.call(p, "select_reverse", 1, |_, _| vec![c2]).unwrap();
+    let (b3, c3) = vm.inspect(|h, _| {
+        let e = tuple_elems(h, p3);
+        (e[0], e[1])
+    });
+    let end_r = vm.call(p, "select_reverse", 1, |_, _| vec![c3]).unwrap();
+    let eot_step = vm
+        .call(p, "select", 1, |_, a| vec![atom(a, "$end_of_table")])
+        .unwrap();
+    assert_eq!(vm.decode(b1), otp_vals["ord_rev_b1"]);
+    assert_eq!(vm.decode(b2), otp_vals["ord_rev_b2"]);
+    assert_eq!(vm.decode(b3), otp_vals["ord_rev_b3"]);
+    assert_eq!(vm.decode(end_r), otp_vals["ord_rev_end"]);
+    assert_eq!(vm.decode(eot_step), otp_vals["eot_step"]);
+
+    // 3. slot/2 terminal vs past-end
+    let t_slot = vm
+        .call(p, "new", 2, |h, a| {
+            vec![atom(a, "c_slot"), list(h, &[atom(a, "ordered_set")])]
+        })
+        .unwrap();
+    vm.call(p, "insert", 2, |h, a| {
+        let r1 = h.alloc_tuple2(RawWord::small(1), atom(a, "a"));
+        let r2 = h.alloc_tuple2(RawWord::small(2), atom(a, "b"));
+        vec![t_slot, list(h, &[r1, r2])]
+    })
+    .unwrap();
+    let slot_term = vm
+        .call(p, "slot", 2, |_, _| vec![t_slot, RawWord::small(2)])
+        .unwrap();
+    assert_eq!(vm.decode(slot_term), "'$end_of_table'");
+    assert_eq!(otp_vals["slot_term"], "{ok,'$end_of_table'}");
+    assert_eq!(
+        vm.call(p, "slot", 2, |_, _| vec![t_slot, RawWord::small(3)]),
+        Err(BifErr::BadArg)
+    );
+    assert_eq!(otp_vals["slot_past"], "{error,badarg}");
+
+    // 4. update_counter/3,4 [] + short default, update_element/3,4 missing + short default
+    let t_ue = vm
+        .call(p, "new", 2, |h, a| {
+            let kp = h.alloc_tuple2(atom(a, "keypos"), RawWord::small(2));
+            vec![atom(a, "c_ue"), list(h, &[atom(a, "set"), kp])]
+        })
+        .unwrap();
+    vm.call(p, "insert", 2, |h, a| {
+        let row = h.alloc_tuple(&[atom(a, "val"), atom(a, "k1"), RawWord::small(10)]);
+        vec![t_ue, row]
+    })
+    .unwrap();
+    assert_eq!(
+        vm.call(p, "update_counter", 3, |_, a| {
+            vec![t_ue, atom(a, "k1"), RawWord::nil()]
+        }),
+        Ok(RawWord::nil())
+    );
+    assert_eq!(otp_vals["uc_nil_pres"], "{ok,[]}");
+    assert_eq!(
+        vm.call(p, "update_counter", 3, |_, a| {
+            vec![t_ue, atom(a, "no_k"), RawWord::nil()]
+        }),
+        Err(BifErr::BadArg)
+    );
+    assert_eq!(otp_vals["uc_nil_miss"], "{error,badarg}");
+    assert_eq!(
+        vm.call(p, "update_counter", 4, |h, a| {
+            let def = h.alloc_tuple(&[atom(a, "tag"), atom(a, "ignored"), RawWord::small(99)]);
+            vec![t_ue, atom(a, "def_k"), RawWord::nil(), def]
+        }),
+        Ok(RawWord::nil())
+    );
+    assert_eq!(otp_vals["uc_nil_def"], "{ok,[]}");
+    assert_eq!(
+        vm.call(p, "update_counter", 4, |h, a| {
+            let op = h.alloc_tuple2(RawWord::small(3), RawWord::small(5));
+            let short = h.alloc_tuple(&[atom(a, "short")]);
+            vec![t_ue, atom(a, "k1"), op, short]
+        }),
+        Err(BifErr::BadArg)
+    );
+    assert_eq!(otp_vals["uc4_short_def"], "{error,badarg}");
+    assert_eq!(
+        vm.call(p, "update_element", 3, |_, a| {
+            vec![t_ue, atom(a, "no_k"), atom(a, "not_spec")]
+        }),
+        Ok(RawWord::atom(ATOM_FALSE))
+    );
+    assert_eq!(otp_vals["ue3_miss_badspec"], "{ok,false}");
+    assert_eq!(
+        vm.call(p, "update_element", 4, |h, a| {
+            let spec = h.alloc_tuple2(RawWord::small(3), RawWord::small(5));
+            let short = h.alloc_tuple(&[atom(a, "short")]);
+            vec![t_ue, atom(a, "k1"), spec, short]
+        }),
+        Err(BifErr::BadArg)
+    );
+    assert_eq!(otp_vals["ue4_short_def"], "{error,badarg}");
+
+    // 5. ets:new option precedence, decentralized_counters, silent 2-tuple {heir, Pid}
+    let t_opt1 = vm
+        .call(p, "new", 2, |h, a| {
+            let wc = h.alloc_tuple2(atom(a, "write_concurrency"), RawWord::atom(ATOM_TRUE));
+            let opts = list(
+                h,
+                &[
+                    atom(a, "ordered_set"),
+                    atom(a, "set"),
+                    atom(a, "public"),
+                    atom(a, "protected"),
+                    wc,
+                ],
+            );
+            vec![atom(a, "o1"), opts]
+        })
+        .unwrap();
+    let ets_arc = Arc::clone(&vm.ets);
+    let opt1_tuple = vm.inspect(|h, a| {
+        let t = ets_arc.resolve_table(h, t_opt1).expect("resolve t_opt1");
+        let ty = t.info_item_in_heap(h, a, "type").unwrap();
+        let pr = t.info_item_in_heap(h, a, "protection").unwrap();
+        let dc = t.info_item_in_heap(h, a, "decentralized_counters").unwrap();
+        let tup = h.alloc_tuple(&[ty, pr, dc]);
+        decode_term(h, a, tup)
+    });
+    assert_eq!(opt1_tuple, otp_vals["opt1"]);
+
+    let t_opt2 = vm
+        .call(p, "new", 2, |h, a| {
+            let wc = h.alloc_tuple2(atom(a, "write_concurrency"), atom(a, "auto"));
+            vec![atom(a, "o2"), list(h, &[atom(a, "set"), wc])]
+        })
+        .unwrap();
+    let opt2_dc = vm
+        .call(p, "info", 2, |_, a| {
+            vec![t_opt2, atom(a, "decentralized_counters")]
+        })
+        .unwrap();
+    assert_eq!(vm.decode(opt2_dc), otp_vals["opt2_dc"]);
+
+    // Silent 2-tuple {heir, Pid} transfer without 'ETS-TRANSFER' message
+    let p_child = pid(77);
+    let p_heir = pid(78);
+    let t_silent = vm
+        .call(p_child, "new", 2, |h, a| {
+            let h_opt = h.alloc_tuple2(atom(a, "heir"), p_heir);
+            vec![atom(a, "sh"), list(h, &[h_opt])]
+        })
+        .unwrap();
+    // Reentrant callback check: query registry inside heir_is_live without deadlocking!
+    let ets_ref = Arc::clone(&vm.ets);
+    let silent_batch = vm.ets.handle_owner_exit(p_child, |hp| {
+        let _ = ets_ref.table_count();
+        hp == p_heir
+    });
+    assert_eq!(
+        silent_batch.transfers.len(),
+        0,
+        "2-tuple heir must transfer silently"
+    );
+    assert_eq!(silent_batch.destroyed_tables.len(), 0);
+    assert_eq!(
+        vm.call(p_heir, "info", 2, |_, a| vec![t_silent, atom(a, "owner")]),
+        Ok(p_heir)
+    );
+
+    // 6. Compound select_replace key + match_spec_compile / is_compiled_ms / match_spec_run_r / internal_*
+    let t_sr = vm
+        .call(p, "new", 2, |h, a| {
+            vec![atom(a, "c_sr"), list(h, &[atom(a, "set")])]
+        })
+        .unwrap();
+    vm.call(p, "insert", 2, |h, a| {
+        let k = h.alloc_tuple2(atom(a, "a"), RawWord::small(1));
+        let row = h.alloc_tuple2(k, atom(a, "old_v"));
+        vec![t_sr, row]
+    })
+    .unwrap();
+    let sr_cnt = vm
+        .call(p, "select_replace", 2, |h, a| {
+            let hk = h.alloc_tuple2(atom(a, "$1"), RawWord::small(1));
+            let head = h.alloc_tuple2(hk, atom(a, "$2"));
+            let bk_inner = h.alloc_tuple2(atom(a, "$1"), RawWord::small(1));
+            let bk_esc = h.alloc_tuple(&[bk_inner]);
+            let body_inner = h.alloc_tuple2(bk_esc, atom(a, "new_v"));
+            let body_esc = h.alloc_tuple(&[body_inner]);
+            let bl = list(h, &[body_esc]);
+            let clause = h.alloc_tuple(&[head, RawWord::nil(), bl]);
+            vec![t_sr, list(h, &[clause])]
+        })
+        .unwrap();
+    let sr_lookup = vm
+        .call(p, "lookup", 2, |h, a| {
+            let k = h.alloc_tuple2(atom(a, "a"), RawWord::small(1));
+            vec![t_sr, k]
+        })
+        .unwrap();
+    assert_eq!(
+        format!("{{{{ok,{}}},{}}}", vm.decode(sr_cnt), vm.decode(sr_lookup)),
+        otp_vals["sr_comp"]
+    );
+
+    let cms = vm
+        .call(p, "match_spec_compile", 1, |h, a| {
+            let g1 = h.alloc_tuple2(atom(a, "is_integer"), atom(a, "$1"));
+            let b1 = h.alloc_tuple(&[atom(a, "+"), atom(a, "$1"), RawWord::small(10)]);
+            let gl1 = list(h, &[g1]);
+            let bl1 = list(h, &[b1]);
+            let c1 = h.alloc_tuple(&[atom(a, "$1"), gl1, bl1]);
+            let bl2 = list(h, &[atom(a, "$_")]);
+            let c2 = h.alloc_tuple(&[atom(a, "_"), RawWord::nil(), bl2]);
+            vec![list(h, &[c1, c2])]
+        })
+        .unwrap();
+    let is_c1 = vm.call(p, "is_compiled_ms", 1, |_, _| vec![cms]).unwrap();
+    let is_c2 = vm
+        .call(p, "is_compiled_ms", 1, |_, _| vec![ord_ref])
+        .unwrap();
+    assert_eq!(
+        format!("{{{},{}}}", vm.decode(is_c1), vm.decode(is_c2)),
+        otp_vals["is_cms"]
+    );
+    let run_r = vm
+        .call(p, "match_spec_run_r", 3, |h, a| {
+            let inp = list(
+                h,
+                &[RawWord::small(1), atom(a, "atom_x"), RawWord::small(5)],
+            );
+            vec![inp, cms, atom(a, "tail_acc")]
+        })
+        .unwrap();
+    // run_r is improper list `[15, atom_x, 11 | tail_acc]`!
+    let (r_h1, r_h2, r_h3, r_tail) = vm.inspect(|h, _| {
+        let p1 = h.object_tail(run_r, TAG_CONS).unwrap();
+        let p2 = h.object_tail(p1[1], TAG_CONS).unwrap();
+        let p3 = h.object_tail(p2[1], TAG_CONS).unwrap();
+        (p1[0], p2[0], p3[0], p3[1])
+    });
+    assert_eq!(
+        format!(
+            "[{},{},{}|{}]",
+            vm.decode(r_h1),
+            vm.decode(r_h2),
+            vm.decode(r_h3),
+            vm.decode(r_tail)
+        ),
+        otp_vals["ms_run_r"]
+    );
+
+    let del_cnt = vm
+        .call(p, "internal_delete_all", 2, |_, _| {
+            vec![t_ord, RawWord::atom(ATOM_UNDEFINED)]
+        })
+        .unwrap();
+    let del_cont = vm
+        .call(p, "internal_delete_all", 2, |_, a| {
+            vec![t_ord, atom(a, "keep_tok")]
+        })
+        .unwrap();
+    let ord_sz_after = vm
+        .call(p, "info", 2, |_, a| vec![t_ord, atom(a, "size")])
+        .unwrap();
+    assert_eq!(
+        format!(
+            "{{{},{},{}}}",
+            vm.decode(del_cnt),
+            vm.decode(del_cont),
+            vm.decode(ord_sz_after)
+        ),
+        otp_vals["int_del_all"]
+    );
+
+    // internal_request_all/0 delivers `scheduler_count` reply tuples `{Ref, Handles}`
+    vm.self_messages.clear();
+    let req_ref = vm
+        .call(p, "internal_request_all", 0, |_, _| vec![])
+        .unwrap();
+    assert!(vm.inspect(|h, _| is_ets_ref(h, req_ref)));
+    assert_eq!(vm.self_messages.len(), vm.scheduler_count);
+}
+
+#[test]
+fn guardrails_overflow_deep_terms_and_per_table_memory_isolation() {
+    let mut vm = TestVm::new();
+    let p = pid(9);
+
+    // 1. Per-table memory_words() isolation: large table must NOT inflate empty sibling's memory!
+    let t_big = vm
+        .call(p, "new", 2, |h, a| {
+            vec![atom(a, "t_big"), list(h, &[atom(a, "set")])]
+        })
+        .unwrap();
+    let t_small = vm
+        .call(p, "new", 2, |h, a| {
+            vec![atom(a, "t_small"), list(h, &[atom(a, "set")])]
+        })
+        .unwrap();
+    let small_before = vm
+        .call(p, "info", 2, |_, a| vec![t_small, atom(a, "memory")])
+        .unwrap()
+        .as_small()
+        .unwrap();
+    for i in 0..200_i64 {
+        vm.call(p, "insert", 2, |h, _| {
+            let payload = list(h, &[RawWord::small(i); 32]);
+            let row = h.alloc_tuple2(RawWord::small(i), payload);
+            vec![t_big, row]
+        })
+        .unwrap();
+    }
+    let big_mem = vm
+        .call(p, "info", 2, |_, a| vec![t_big, atom(a, "memory")])
+        .unwrap()
+        .as_small()
+        .unwrap();
+    let small_after = vm
+        .call(p, "info", 2, |_, a| vec![t_small, atom(a, "memory")])
+        .unwrap()
+        .as_small()
+        .unwrap();
+    assert_eq!(
+        small_before, small_after,
+        "inserting into t_big must not inflate t_small info(memory)"
+    );
+    assert!(
+        big_mem > small_after * 4,
+        "t_big ({big_mem}) must report substantially more words than empty t_small ({small_after})"
+    );
+
+    // 2. Guardrail #2: TAG_OVERFLOW (0b111) mid-BIF inputs when young heap fills!
+    let ets_arc = Arc::clone(&vm.ets);
+    let t_small_tid_ref_id = vm.inspect(|h, _| {
+        ets_arc
+            .resolve_table(h, t_small)
+            .expect("resolve t_small")
+            .tid_ref_id()
+    });
+    let mut tiny_region = RegionOwner::with_capacity(16, 256);
+    let insert_fn = lookup_direct_bif("insert", 2);
+    let lookup_fn = lookup_direct_bif("lookup", 2);
+    let (ov_res, ov_scratch) = tiny_region
+        .with_bif_ctx(|ctx| {
+            // Exhaust all 16 young words so handle, key, and row all spill to OverflowScratch (`TAG_OVERFLOW`)!
+            for i in 0..16_i64 {
+                let _ = ctx.heap.alloc_cons(RawWord::small(i), RawWord::nil());
+            }
+            let spilled_tab = ctx.heap.alloc_local_ref(t_small_tid_ref_id);
+            assert_eq!(spilled_tab.tag(), dreamvm_core_word::TAG_OVERFLOW);
+            let spilled_key = ctx
+                .heap
+                .alloc_tuple2(RawWord::small(777), RawWord::small(888));
+            assert_eq!(spilled_key.tag(), dreamvm_core_word::TAG_OVERFLOW);
+            let spilled_row = ctx.heap.alloc_tuple2(spilled_key, RawWord::small(999));
+            assert_eq!(spilled_row.tag(), dreamvm_core_word::TAG_OVERFLOW);
+
+            let mut env = CoreEtsBifEnv {
+                ctx,
+                self_pid: p,
+                atoms: &vm.atoms,
+                ets: &vm.ets,
+                is_process_alive: None,
+                on_transfer: None,
+                on_self_message: None,
+                scheduler_count: 1,
+                bad_culprit: RawWord::nil(),
+            };
+            insert_fn(
+                &mut env,
+                &[
+                    BifVal::from_raw_unchecked_call(spilled_tab),
+                    BifVal::from_raw_unchecked_call(spilled_row),
+                ],
+            )
+            .into_result()
+            .expect("insert TAG_OVERFLOW row");
+
+            let found = lookup_fn(
+                &mut env,
+                &[
+                    BifVal::from_raw_unchecked_call(spilled_tab),
+                    BifVal::from_raw_unchecked_call(spilled_key),
+                ],
+            )
+            .into_result()
+            .expect("lookup TAG_OVERFLOW key")
+            .raw();
+            !found.is_nil()
+        })
+        .expect("tiny bif ctx");
+    assert!(ov_scratch.is_some(), "expected OverflowScratch spill");
+    assert!(
+        ov_res,
+        "TAG_OVERFLOW key must match inserted TAG_OVERFLOW row"
+    );
+
+    // 3. Guardrail #7: 5,000-deep nested tuple/cons term inserted, hashed, compared, and looked up with 0 Rust stack overflow!
+    let mut deep_region = RegionOwner::with_capacity(32_768, 4_096);
+    let deep_ok = deep_region
+        .with_bif_ctx(|ctx| {
+            let tbl_ref = ctx.heap.alloc_local_ref(t_small_tid_ref_id);
+            let mut deep = RawWord::small(42);
+            for _ in 0..5_000 {
+                deep = ctx.heap.alloc_tuple(&[deep]);
+            }
+            let row = ctx.heap.alloc_tuple2(deep, RawWord::small(1));
+            let tbl = vm.ets.resolve_table(&ctx.heap, tbl_ref).unwrap();
+            tbl.insert_in_heap(&mut ctx.heap, p, row).unwrap();
+            tbl.member_in_heap(&ctx.heap, p, deep).unwrap()
+        })
+        .unwrap()
+        .0;
+    assert!(deep_ok);
+
+    // 4. Guardrail #1 & #9: Boxed Ref / BigInt / Closure keys across minor GC SPACE_OLD promotion + OrderedSet 11-rank ordering!
+    let t_ranks = vm
+        .call(p, "new", 2, |h, a| {
+            vec![atom(a, "t_ranks"), list(h, &[atom(a, "ordered_set")])]
+        })
+        .unwrap();
+    vm.call(p, "insert", 2, |h, a| {
+        let k_num = RawWord::small(-5);
+        let k_big = from_i128(h, 1_i128 << 70);
+        let k_atom = atom(a, "rank_atom");
+        let k_ref = h.alloc_local_ref(777);
+        let k_fun = h.alloc_closure(0, 1234, &[RawWord::small(1)]);
+        let k_port = RawWord::port(3, 1);
+        let k_pid = pid(55);
+        let k_tup = h.alloc_tuple(&[]);
+        let k_nil = RawWord::nil();
+        let k_cons = h.alloc_cons(RawWord::small(1), RawWord::nil());
+        let rows: Vec<RawWord> = [
+            k_cons, k_nil, k_tup, k_pid, k_port, k_fun, k_ref, k_atom, k_big, k_num,
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, k)| h.alloc_tuple2(k, RawWord::small(i as i64)))
+        .collect();
+        vec![t_ranks, list(h, &rows)]
+    })
+    .unwrap();
+    // Promote a boxed ref + closure key across two minor GCs into SPACE_OLD and verify exact lookup!
+    let mut gc_reg = RegionOwner::with_capacity(1024, 1024);
+    let mut roots = gc_reg
+        .with_bif_ctx(|ctx| {
+            let r = ctx.heap.alloc_local_ref(777);
+            let f = ctx.heap.alloc_closure(0, 1234, &[RawWord::small(1)]);
+            vec![r, f]
+        })
+        .unwrap()
+        .0;
+    let _ = gc_reg.collect_minor(&mut roots, None);
+    let _ = gc_reg.collect_minor(&mut roots, None);
+    assert_eq!(roots[0].ptr_space(), dreamvm_core_word::SPACE_OLD);
+    assert_eq!(roots[1].ptr_space(), dreamvm_core_word::SPACE_OLD);
+    let ranks_tbl = vm.inspect(|h, _| ets_arc.resolve_table(h, t_ranks).unwrap());
+    let old_lookup_ok = gc_reg
+        .with_bif_ctx(|ctx| {
+            ranks_tbl.member_in_heap(&ctx.heap, p, roots[0]).unwrap()
+                && ranks_tbl.member_in_heap(&ctx.heap, p, roots[1]).unwrap()
+        })
+        .unwrap()
+        .0;
+    assert!(
+        old_lookup_ok,
+        "SPACE_OLD promoted Ref and Closure keys must match by value"
+    );
+    let first_k = vm.call(p, "first", 1, |_, _| vec![t_ranks]).unwrap();
+    let last_k = vm.call(p, "last", 1, |_, _| vec![t_ranks]).unwrap();
+    assert_eq!(first_k, RawWord::small(-5));
+    assert_eq!(vm.decode(last_k), "[1]");
 }

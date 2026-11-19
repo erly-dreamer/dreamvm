@@ -523,17 +523,22 @@ and `CoreEtsTable` directly over `dreamvm-core-heap::ets_full` (`EtsTable`,
 `DetachedRow`, `CompiledMatchSpec`, `SelectContinuation`) and `dreamvm-core-bif`
 (`BifCtx`, `CoreBifEnv`, `CoreBifEntry`):
 
-- **Zero-staging storage**: table objects, heir/gift payloads, and reverse
-  ordered-set continuation slices live directly in `SPACE_DETACHED` slabs
-  accounted under `OriginAlloc<Ets>`, returning to zero live bytes when
-  destroyed.
+- **Zero-staging storage**: table objects, heir/gift payloads, compiled match
+  specifications, and key-bound `ordered_set` continuation anchors live directly
+  in `SPACE_DETACHED` slabs accounted per table under `OriginAlloc<Ets>`,
+  returning to zero live bytes when destroyed.
 - **VM-wide table directory**: named atom-keyed tables (`ets:whereis/1` returns
   a `#Ref` handle; `ets:all/0`, `ets:rename/2`, `ets:setopts/2`), `Public` /
-  `Protected` / `Private` access checks, `{heir, Pid, Data}` owner-exit
-  transfer or destruction, `give_away/3` `'ETS-TRANSFER'` production, nested
-  per-process `safe_fixtable/2`, and 15-field `ets:info/1,2` metadata.
-- **Direct and compat BIF tables**: `CORE_ETS_BIF_TABLE` exposes `CoreEtsBifFn`
-  entrypoints (`ets_bif_*`) over `CoreEtsBifEnv`, while `CORE_ETS_COMPAT_BIF_TABLE`
-  provides `#[bif]`-backed `CoreBifEntry` wrappers usable via
-  `with_active_core_ets_registry` or `bind_core_ets_registry`.
+  `Protected` / `Private` access checks, `{heir, Pid}` silent transfer and
+  `{heir, Pid, Data}` `'ETS-TRANSFER'` owner-exit handoff without holding
+  internal locks across liveness callbacks, `give_away/3` transfer production,
+  nested per-process `safe_fixtable/2`, and 15-field `ets:info/1,2` metadata.
+- **Complete OTP 29 BIF surface**: `CORE_ETS_BIF_TABLE` exposes 43 `CoreEtsBifFn`
+  entrypoints (`ets_bif_*`), including `internal_delete_all/2`,
+  `internal_select_delete/2`, `internal_request_all/0`, `match_spec_compile/1`,
+  `is_compiled_ms/1`, and `match_spec_run_r/3` used by `stdlib`'s `ets` module,
+  while `CORE_ETS_COMPAT_BIF_TABLE` provides matching `#[bif]`-backed
+  `CoreBifEntry` wrappers via `with_active_core_ets_registry` or
+  `bind_core_ets_registry`.
+
 
