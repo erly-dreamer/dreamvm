@@ -17,7 +17,7 @@ use num_bigint::BigUint;
 use num_traits::ToPrimitive;
 
 #[derive(Clone, Copy, Debug)]
-enum KeyFailure {
+pub(crate) enum KeyFailure {
     Badarg,
     Notsup,
     Error,
@@ -202,18 +202,18 @@ fn return_binary_pair<'call>(
 }
 
 #[derive(Debug)]
-struct RsaRequest {
-    modulus_bits: usize,
-    exponent: rsa::BigUint,
+pub(crate) struct RsaRequest {
+    pub(crate) modulus_bits: usize,
+    pub(crate) exponent: rsa::BigUint,
 }
 
 #[derive(Debug)]
-struct RsaKeyBytes {
-    components: Vec<Vec<u8>>,
+pub(crate) struct RsaKeyBytes {
+    pub(crate) components: Vec<Vec<u8>>,
 }
 
 #[derive(Clone, Copy, Debug)]
-enum RsaWorkError {
+pub(crate) enum RsaWorkError {
     LowLevel,
     Cancelled,
 }
@@ -242,7 +242,7 @@ fn rsa_resume_recipe(result: RsaWorkResult) -> Box<dyn ResumeRecipe + Send> {
     )
 }
 
-fn rsa_generate_work(request: RsaRequest, cancel: CancelToken) -> RsaWorkResult {
+pub(crate) fn rsa_generate_work(request: RsaRequest, cancel: CancelToken) -> RsaWorkResult {
     if cancel.is_cancelled() {
         return Err(RsaWorkError::Cancelled);
     }
@@ -417,7 +417,7 @@ fn pad_scalar_be(bytes: &[u8], width: usize) -> Result<Vec<u8>, KeyFailure> {
     Ok(padded)
 }
 
-fn generate_ec_named(
+pub(crate) fn generate_ec_named(
     curve: &str,
     private: Option<&[u8]>,
 ) -> Result<(Vec<u8>, Vec<u8>), KeyFailure> {
@@ -450,7 +450,11 @@ fn generate_ec_named(
     }
 }
 
-fn compute_ec_named(curve: &str, other: &[u8], private: &[u8]) -> Result<Vec<u8>, KeyFailure> {
+pub(crate) fn compute_ec_named(
+    curve: &str,
+    other: &[u8],
+    private: &[u8],
+) -> Result<Vec<u8>, KeyFailure> {
     macro_rules! named_curve {
         ($secret:ty, $public:ty, $ecdh:path, $width:expr) => {{
             let secret = <$secret>::from_slice(&pad_scalar_be(private, $width)?)
@@ -555,7 +559,10 @@ pub fn bif_ecdh_compute_key_nif_3_selected<'call>(
     }
 }
 
-fn generate_evp_key(curve: &str, private: Option<&[u8]>) -> Result<(Vec<u8>, Vec<u8>), KeyFailure> {
+pub(crate) fn generate_evp_key(
+    curve: &str,
+    private: Option<&[u8]>,
+) -> Result<(Vec<u8>, Vec<u8>), KeyFailure> {
     match curve {
         "x25519" => {
             use x25519_dalek::{PublicKey, StaticSecret};
@@ -638,7 +645,11 @@ fn generate_evp_key(curve: &str, private: Option<&[u8]>) -> Result<(Vec<u8>, Vec
     }
 }
 
-fn compute_evp_key(curve: &str, other: &[u8], private: &[u8]) -> Result<Vec<u8>, KeyFailure> {
+pub(crate) fn compute_evp_key(
+    curve: &str,
+    other: &[u8],
+    private: &[u8],
+) -> Result<Vec<u8>, KeyFailure> {
     match curve {
         "x25519" => {
             use x25519_dalek::{PublicKey, StaticSecret};

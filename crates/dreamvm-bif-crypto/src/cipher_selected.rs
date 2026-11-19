@@ -34,7 +34,11 @@ pub(crate) enum CipherFailure {
     },
 }
 
-fn crypto_api_error(kind: &'static str, line: i64, message: &'static str) -> CipherFailure {
+pub(crate) fn crypto_api_error(
+    kind: &'static str,
+    line: i64,
+    message: &'static str,
+) -> CipherFailure {
     CipherFailure::Api {
         file: "api_ng.c",
         kind,
@@ -44,7 +48,7 @@ fn crypto_api_error(kind: &'static str, line: i64, message: &'static str) -> Cip
     }
 }
 
-fn api_badarg(line: i64, argument: i64, message: &'static str) -> CipherFailure {
+pub(crate) fn api_badarg(line: i64, argument: i64, message: &'static str) -> CipherFailure {
     CipherFailure::Api {
         file: "api_ng.c",
         kind: "badarg",
@@ -54,7 +58,7 @@ fn api_badarg(line: i64, argument: i64, message: &'static str) -> CipherFailure 
     }
 }
 
-fn aead_badarg(line: i64, argument: i64, message: &'static str) -> CipherFailure {
+pub(crate) fn aead_badarg(line: i64, argument: i64, message: &'static str) -> CipherFailure {
     CipherFailure::Api {
         file: "aead.c",
         kind: "badarg",
@@ -64,7 +68,7 @@ fn aead_badarg(line: i64, argument: i64, message: &'static str) -> CipherFailure
     }
 }
 
-fn aead_error(line: i64, message: &'static str) -> CipherFailure {
+pub(crate) fn aead_error(line: i64, message: &'static str) -> CipherFailure {
     CipherFailure::Api {
         file: "aead.c",
         kind: "error",
@@ -133,7 +137,7 @@ struct CbcState {
 }
 
 impl CbcState {
-    fn update(&mut self, data: &[u8]) -> Result<Vec<u8>, CipherFailure> {
+    pub(crate) fn update(&mut self, data: &[u8]) -> Result<Vec<u8>, CipherFailure> {
         // Whole blocks only; a trailing partial block is dropped (OTP's
         // no-padding EVP semantics: `crypto_one_time(aes_128_cbc, K, IV, D, _)`
         // returns the block-aligned prefix -- `<<>>` for a sub-block input --
@@ -175,7 +179,7 @@ struct EcbState {
 }
 
 impl EcbState {
-    fn update(&mut self, data: &[u8]) -> Result<Vec<u8>, CipherFailure> {
+    pub(crate) fn update(&mut self, data: &[u8]) -> Result<Vec<u8>, CipherFailure> {
         // Whole blocks only; a trailing partial block is dropped (OTP no-padding
         // EVP prefix, `<<>>` for a sub-block input). Probed live vs OTP 29.0.5.
         if self.encrypt {
@@ -319,7 +323,7 @@ struct Cfb8State {
 }
 
 impl Cfb8State {
-    fn update(&mut self, data: &[u8]) -> Result<Vec<u8>, CipherFailure> {
+    pub(crate) fn update(&mut self, data: &[u8]) -> Result<Vec<u8>, CipherFailure> {
         let mut out = Vec::with_capacity(data.len());
         for &b in data {
             let mut enc = self.sr;
@@ -356,7 +360,7 @@ struct Cfb128State {
 }
 
 impl Cfb128State {
-    fn update(&mut self, data: &[u8]) -> Result<Vec<u8>, CipherFailure> {
+    pub(crate) fn update(&mut self, data: &[u8]) -> Result<Vec<u8>, CipherFailure> {
         let mut out = Vec::with_capacity(data.len());
         for &inb in data {
             if self.num == 0 {
@@ -390,7 +394,7 @@ struct OfbState {
 }
 
 impl OfbState {
-    fn update(&mut self, data: &[u8]) -> Result<Vec<u8>, CipherFailure> {
+    pub(crate) fn update(&mut self, data: &[u8]) -> Result<Vec<u8>, CipherFailure> {
         let mut out = Vec::with_capacity(data.len());
         for &inb in data {
             if self.num == 0 {
@@ -548,7 +552,7 @@ struct LegacyCipherState {
 }
 
 impl LegacyCipherState {
-    fn update(&mut self, data: &[u8]) -> Result<Vec<u8>, CipherFailure> {
+    pub(crate) fn update(&mut self, data: &[u8]) -> Result<Vec<u8>, CipherFailure> {
         let block = self.block;
         match block {
             LegacyBlockKind::Des => {
@@ -745,7 +749,7 @@ enum CipherStateInner {
 }
 
 impl CipherStateInner {
-    fn update(&mut self, data: &[u8]) -> Result<Vec<u8>, CipherFailure> {
+    pub(crate) fn update(&mut self, data: &[u8]) -> Result<Vec<u8>, CipherFailure> {
         match self {
             Self::Cbc(s) => s.update(data),
             Self::Ctr(s) => Ok(s.update(data)),
@@ -862,7 +866,7 @@ impl KeyLenRule {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum AeadAlgorithm {
+pub(crate) enum AeadAlgorithm {
     AesGcm,
     AesCcm,
     Sm4Gcm,
@@ -1621,7 +1625,7 @@ fn ecb_dec_with<C: BlockDecrypt + KeyInit>(
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum CipherPadding {
+pub(crate) enum CipherPadding {
     Undefined,
     None,
     Pkcs,
@@ -1630,13 +1634,13 @@ enum CipherPadding {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct CipherOptions {
-    encrypt: bool,
-    padding: CipherPadding,
+pub(crate) struct CipherOptions {
+    pub(crate) encrypt: bool,
+    pub(crate) padding: CipherPadding,
 }
 
 #[derive(Clone)]
-struct StreamState {
+pub(crate) struct StreamState {
     inner: CipherStateInner,
     residual: Vec<u8>,
     rejected_pkcs_plaintext: Vec<u8>,
@@ -1659,7 +1663,7 @@ impl StreamState {
         }
     }
 
-    fn update(&mut self, data: &[u8]) -> Result<Vec<u8>, CipherFailure> {
+    pub(crate) fn update(&mut self, data: &[u8]) -> Result<Vec<u8>, CipherFailure> {
         self.size = self.size.wrapping_add(data.len() as u32);
         match self.inner.residual_block_size() {
             None => self.inner.update(data),
@@ -1693,7 +1697,7 @@ impl StreamState {
         }
     }
 
-    fn finalize(&mut self) -> Result<Vec<u8>, CipherFailure> {
+    pub(crate) fn finalize(&mut self) -> Result<Vec<u8>, CipherFailure> {
         let Some(block_size) = self.inner.residual_block_size() else {
             self.padded_size = 0;
             return Ok(Vec::new());
@@ -1775,7 +1779,7 @@ impl StreamState {
         }
     }
 
-    fn data(&self) -> CipherData {
+    pub(crate) fn data(&self) -> CipherData {
         CipherData {
             size: (self.size as i32) as i64,
             padding_size: self.padded_size,
@@ -1784,7 +1788,7 @@ impl StreamState {
         }
     }
 
-    fn reset_direction(&mut self, encrypt: bool) {
+    pub(crate) fn reset_direction(&mut self, encrypt: bool) {
         self.options.encrypt = encrypt;
         match &mut self.inner {
             CipherStateInner::Cbc(state) => state.encrypt = encrypt,
@@ -1806,11 +1810,11 @@ impl StreamState {
 }
 
 #[derive(Clone, Copy)]
-struct CipherData {
-    size: i64,
-    padding_size: i64,
-    padding: CipherPadding,
-    encrypt: bool,
+pub(crate) struct CipherData {
+    pub(crate) size: i64,
+    pub(crate) padding_size: i64,
+    pub(crate) padding: CipherPadding,
+    pub(crate) encrypt: bool,
 }
 
 /// Opaque streaming state. The private NIFs mutate it in place only after
@@ -2283,7 +2287,60 @@ fn init_stream_state_from_args(
     Ok(StreamState::new(inner, options))
 }
 
-fn run_one_time_cipher(mut state: StreamState, data: &[u8]) -> Result<Vec<u8>, CipherFailure> {
+pub(crate) fn init_stream_state_raw(
+    cipher_name: &str,
+    key: &[u8],
+    iv_bytes: Option<&[u8]>,
+    iv_is_undefined: bool,
+    options: CipherOptions,
+) -> Result<StreamState, CipherFailure> {
+    let desc = match lookup_cipher_descriptor(cipher_name) {
+        Some(desc) => desc,
+        None => return Err(api_badarg(244, 0, "Unknown cipher")),
+    };
+    if !desc.key_rule.is_valid(key.len()) {
+        return Err(api_badarg(246, 1, "Bad key size"));
+    }
+    let kind = desc.family.resolve(key.len())?;
+    if matches!(kind, CipherKind::Aead) {
+        return Err(api_badarg(252, 0, "Missing arguments for this cipher"));
+    }
+    if iv_is_undefined {
+        return Err(CipherFailure::Api {
+            file: "api_ng.c",
+            kind: "notsup",
+            line: 295,
+            argument: -1,
+            message: "Dynamic IV is not supported since OTP 27.0",
+        });
+    }
+    let expected_iv_len = desc.iv_len;
+    let iv_slice: &[u8] = if expected_iv_len == 0 {
+        &[]
+    } else {
+        match iv_bytes {
+            Some(iv) if iv.len() == expected_iv_len => iv,
+            Some(_) => return Err(api_badarg(309, 2, "Bad iv size")),
+            None => return Err(api_badarg(303, 2, "Bad iv type")),
+        }
+    };
+    let inner = match build_cipher_state(kind, key, iv_slice, options.encrypt) {
+        Ok(inner) => inner,
+        Err(_) => {
+            return Err(crypto_api_error(
+                "error",
+                356,
+                "Can't initialize context, step 1",
+            ));
+        }
+    };
+    Ok(StreamState::new(inner, options))
+}
+
+pub(crate) fn run_one_time_cipher(
+    mut state: StreamState,
+    data: &[u8],
+) -> Result<Vec<u8>, CipherFailure> {
     let mut output = state.update(data)?;
     let final_output = state.finalize()?;
     output
@@ -2591,12 +2648,12 @@ pub fn bif_ng_crypto_one_time_nif_5_selected<'call>(
     return_binary(call, args, output)
 }
 
-enum AeadTag<'a> {
+pub(crate) enum AeadTag<'a> {
     Length(usize),
     Bytes(&'a [u8]),
 }
 
-enum AeadOutput {
+pub(crate) enum AeadOutput {
     Encrypted { ciphertext: Vec<u8>, tag: Vec<u8> },
     Plain(Vec<u8>),
     AuthenticationFailed,
@@ -3208,7 +3265,7 @@ fn aead_run(
     aead_run_resolved(algo, key, iv, data, aad, tag)
 }
 
-fn aead_run_resolved(
+pub(crate) fn aead_run_resolved(
     algo: AeadAlgorithm,
     key: &[u8],
     iv: &[u8],
@@ -3241,7 +3298,7 @@ fn aead_run_resolved(
     }
 }
 
-fn aead_cipher_valid(
+pub(crate) fn aead_cipher_valid(
     name: &str,
     key_len: usize,
     init: bool,
@@ -3305,21 +3362,21 @@ fn return_aead<'call>(
     }
 }
 
-enum AeadAppendedOutput {
+pub(crate) enum AeadAppendedOutput {
     Bytes(Vec<u8>),
     AuthenticationFailed,
 }
 
-struct AeadState {
-    algo: AeadAlgorithm,
+pub(crate) struct AeadState {
+    pub(crate) algo: AeadAlgorithm,
     key: Vec<u8>,
     ring_key: Option<ring::aead::LessSafeKey>,
-    tag_len: usize,
-    encrypt: bool,
+    pub(crate) tag_len: usize,
+    pub(crate) encrypt: bool,
 }
 
 impl AeadState {
-    fn new(algo: AeadAlgorithm, key: Vec<u8>, tag_len: usize, encrypt: bool) -> Self {
+    pub(crate) fn new(algo: AeadAlgorithm, key: Vec<u8>, tag_len: usize, encrypt: bool) -> Self {
         let ring_key = if tag_len == 16 {
             let ring_algo = match (algo, key.len()) {
                 (AeadAlgorithm::AesGcm, 16) => Some(&ring::aead::AES_128_GCM),
@@ -3356,7 +3413,7 @@ impl AeadState {
         }
     }
 
-    fn run_appended(
+    pub(crate) fn run_appended(
         &self,
         iv: &[u8],
         data_bytes: &[u8],

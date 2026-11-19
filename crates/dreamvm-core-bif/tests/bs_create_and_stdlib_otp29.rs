@@ -1333,13 +1333,7 @@ fn stdlib_ext_conversions_lists_maps_and_map_next_match_otp29() {
     let slot_seq = ExtStdlibBifRegistry::resolve_by_names("lists", "seq", 2).unwrap();
     let seq_res = owner
         .with_bif_ctx(|ctx| {
-            let mut env = CoreBifEnv {
-                ctx,
-                self_pid: RawWord::pid(1, 0),
-                atoms: &atoms,
-                ets: &ets,
-                bad_culprit: RawWord::nil(),
-            };
+            let mut env = CoreBifEnv::with_defaults(ctx, RawWord::pid(1, 0), &atoms, &ets);
             ExtStdlibBifRegistry::call(slot_seq, &mut env, &[BifVal::small(1), BifVal::small(3)])
                 .into_result()
                 .unwrap()
@@ -1995,13 +1989,7 @@ fn remediation_h2_d4_erts_internal_map_next_list_accumulator_and_badarg_otp29() 
             )
             .into_result()
             .map(BifVal::raw);
-            let mut env = CoreBifEnv {
-                ctx,
-                self_pid: RawWord::pid(1, 0),
-                atoms: &atoms,
-                ets: &ets,
-                bad_culprit: RawWord::nil(),
-            };
+            let mut env = CoreBifEnv::with_defaults(ctx, RawWord::pid(1, 0), &atoms, &ets);
             let e2 = ExtStdlibBifRegistry::call(
                 slot_mn,
                 &mut env,
@@ -2136,13 +2124,7 @@ fn remediation_h2_d5_d6_malformed_subbin_empty_args_and_deep_10k_traversal() {
     // 1. All 22 `EXT_STDLIB_BIF_TABLE` entries return `BadArity` (`0` panics!) on empty `&[]` args.
     owner
         .with_bif_ctx(|ctx| {
-            let mut env = CoreBifEnv {
-                ctx,
-                self_pid: RawWord::pid(1, 0),
-                atoms: &atoms,
-                ets: &ets,
-                bad_culprit: RawWord::nil(),
-            };
+            let mut env = CoreBifEnv::with_defaults(ctx, RawWord::pid(1, 0), &atoms, &ets);
             for slot in 0..EXT_STDLIB_BIF_TABLE.len() {
                 assert_eq!(
                     ExtStdlibBifRegistry::call(slot, &mut env, &[]).into_result(),

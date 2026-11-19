@@ -446,7 +446,7 @@ pub fn encode_ber_tlv_selected<'call>(
 }
 
 /// Total encoded size for one already-sized TLV.
-fn encoded_tlv_len(tag: u32, content_len: usize) -> Result<usize, ()> {
+pub(crate) fn encoded_tlv_len(tag: u32, content_len: usize) -> Result<usize, ()> {
     encoded_tag_len(tag)
         .checked_add(encoded_length_len(content_len))
         .and_then(|header_len| header_len.checked_add(content_len))
@@ -471,7 +471,7 @@ fn encoded_length_len(len: usize) -> usize {
 }
 
 /// Encode a BER tag without a temporary segment vector.
-fn encode_tag(tag_uint: u32, form: u8, out: &mut Vec<u8>) {
+pub(crate) fn encode_tag(tag_uint: u32, form: u8, out: &mut Vec<u8>) {
     // Encode tag. OTP source: `ber_encode_tag`, lines 1102-1135.
     //   head_tag = form | ((class_tag_no & 0x30000) >> 10)
     //   tag_num  = class_tag_no & 0xFFFF
@@ -494,7 +494,7 @@ fn encode_tag(tag_uint: u32, form: u8, out: &mut Vec<u8>) {
 }
 
 /// Encode a BER length field without a temporary byte vector.
-fn encode_length(len: usize, out: &mut Vec<u8>) {
+pub(crate) fn encode_length(len: usize, out: &mut Vec<u8>) {
     if len < 128 {
         out.push(len as u8);
     } else {

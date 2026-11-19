@@ -44,6 +44,8 @@ pub mod flatmap;
 #[forbid(unsafe_code)]
 pub mod hamt;
 #[forbid(unsafe_code)]
+pub mod persistent_term;
+#[forbid(unsafe_code)]
 pub mod region;
 #[forbid(unsafe_code)]
 pub mod term_cmp;

@@ -1633,7 +1633,22 @@ pub fn run_turn_with_kernel(
                 pc += 1;
             }
             x if x == Opcode::BNop as u8 => {
-                pc += 1;
+                if insn.flags_u8() == 1 {
+                    match crate::beam_ops::eval_nif_start_with_kernel(
+                        env,
+                        pc,
+                        &mut reds,
+                        insn.a16() as usize,
+                        insn.imm_u32() as usize,
+                        kctx.as_deref_mut(),
+                    ) {
+                        Ok(Some(next_pc)) => pc = next_pc,
+                        Ok(None) => pc += 1,
+                        Err(out) => return out,
+                    }
+                } else {
+                    pc += 1;
+                }
             }
             x if x == Opcode::BBsStartMatch4 as u8 => {
                 match exec_beam_bs_start_match(

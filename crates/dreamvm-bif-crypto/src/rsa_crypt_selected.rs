@@ -12,7 +12,7 @@ use dreamvm_bif_traits::{
 use dreamvm_term::RegionSetTermProjectionRejection;
 
 #[derive(Clone, Copy, Debug)]
-enum CryptFailure {
+pub(crate) enum CryptFailure {
     Nif {
         kind: &'static str,
         line: i64,
@@ -51,7 +51,7 @@ impl From<NativeCallInstallRejection> for CryptFailure {
     }
 }
 
-fn nif_badarg(line: i64, argument: i64, message: &'static str) -> CryptFailure {
+pub(crate) fn nif_badarg(line: i64, argument: i64, message: &'static str) -> CryptFailure {
     CryptFailure::Nif {
         kind: "badarg",
         line,
@@ -265,7 +265,7 @@ fn private_key(parts: &[Vec<u8>]) -> Result<PrivateKey, CryptFailure> {
 }
 
 #[derive(Clone, Debug)]
-enum Padding {
+pub(crate) enum Padding {
     Pkcs1,
     Oaep(OaepOptions),
     X931,
@@ -273,16 +273,16 @@ enum Padding {
 }
 
 #[derive(Clone, Debug)]
-struct CryptOptions {
-    padding: Padding,
-    signature_md: Option<String>,
+pub(crate) struct CryptOptions {
+    pub(crate) padding: Padding,
+    pub(crate) signature_md: Option<String>,
 }
 
 #[derive(Clone, Debug)]
-struct OaepOptions {
-    digest: String,
-    mgf_digest: String,
-    label: Vec<u8>,
+pub(crate) struct OaepOptions {
+    pub(crate) digest: String,
+    pub(crate) mgf_digest: String,
+    pub(crate) label: Vec<u8>,
 }
 
 fn read_options(args: BifArgs<'_>) -> Result<CryptOptions, CryptFailure> {
@@ -417,7 +417,7 @@ fn read_options(args: BifArgs<'_>) -> Result<CryptOptions, CryptFailure> {
     result.map_err(CryptFailure::from)?
 }
 
-fn supported_digest(name: &str) -> bool {
+pub(crate) fn supported_digest(name: &str) -> bool {
     matches!(
         name,
         "sha"
@@ -747,7 +747,7 @@ fn public_x931_decrypt(
     Ok(encoded[separator + 1..k - 2].to_vec())
 }
 
-fn crypt(
+pub(crate) fn crypt(
     input: &[u8],
     parts: &[Vec<u8>],
     padding: &Padding,

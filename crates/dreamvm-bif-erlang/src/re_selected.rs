@@ -671,7 +671,7 @@ fn apply_atom_option(options: &mut Options, name: &str, operation: Operation) ->
 }
 
 #[derive(Debug, Clone, Copy)]
-pub(super) enum WorkerFailure {
+pub(crate) enum WorkerFailure {
     Badarg,
     Badopt,
     SystemLimit,
@@ -1159,18 +1159,18 @@ impl dreamvm_error::ResumeRecipe for RegexResumeRecipe {
     }
 }
 
-pub(super) struct Capture {
-    pub(super) span: Option<(usize, usize)>,
-    pub(super) ty: CaptureType,
-    pub(super) list_failure: Option<ListFailure>,
+pub(crate) struct Capture {
+    pub(crate) span: Option<(usize, usize)>,
+    pub(crate) ty: CaptureType,
+    pub(crate) list_failure: Option<ListFailure>,
 }
 #[derive(Clone, Copy)]
-pub(super) struct ListFailure {
-    valid_end: usize,
-    incomplete: bool,
+pub(crate) struct ListFailure {
+    pub(crate) valid_end: usize,
+    pub(crate) incomplete: bool,
 }
 
-pub(super) enum RunResult {
+pub(crate) enum RunResult {
     Nomatch,
     Match,
     Captures {
@@ -1487,7 +1487,7 @@ impl RegexJob {
 /// OTP's Unicode list conversion reports a valid prefix and the unconverted
 /// binary suffix for captures ending inside a scalar. Matching still uses the
 /// program's mode, independently of the editable MP conversion metadata.
-fn annotate_list_conversion(result: &mut RunResult, subject: &[u8], unicode: bool) {
+pub(crate) fn annotate_list_conversion(result: &mut RunResult, subject: &[u8], unicode: bool) {
     if !unicode {
         return;
     }
@@ -1509,7 +1509,7 @@ fn annotate_list_conversion(result: &mut RunResult, subject: &[u8], unicode: boo
     }
 }
 
-fn decode_pattern(bytes: &[u8], unicode: bool) -> Result<String, WorkerFailure> {
+pub(crate) fn decode_pattern(bytes: &[u8], unicode: bool) -> Result<String, WorkerFailure> {
     let mut text = String::new();
     text.try_reserve(
         bytes
@@ -1525,7 +1525,7 @@ fn decode_pattern(bytes: &[u8], unicode: bool) -> Result<String, WorkerFailure> 
     }
     Ok(text)
 }
-fn error_message(error: &RegexError) -> (String, i64) {
+pub(crate) fn error_message(error: &RegexError) -> (String, i64) {
     match error {
         #[cfg(feature = "c-pcre2")]
         RegexError::Allocation => {
@@ -1548,7 +1548,7 @@ pub(super) fn capture_capacity(count: Option<i64>) -> Option<usize> {
     count.map(|count| (count as u32).wrapping_add(1).clamp(1, u32::from(u16::MAX)) as usize)
 }
 
-fn run_engine(
+pub(crate) fn run_engine(
     engine: &Engine,
     nonempty: Option<&Engine>,
     subject: &[u8],

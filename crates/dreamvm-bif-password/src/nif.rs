@@ -539,7 +539,7 @@ pub fn bif_bcrypt_checkpass_nif_2<'call>(
 
 /// Parse a 29-byte bcrypt salt string `$2{minor}${NN}${22-char-b64}` into
 /// `(minor_char, cost, raw_16_byte_salt)`.
-fn parse_bcrypt_salt(salt: &str) -> Option<(u8, u32, [u8; 16])> {
+pub(crate) fn parse_bcrypt_salt(salt: &str) -> Option<(u8, u32, [u8; 16])> {
     let b = salt.as_bytes();
     // "$2x$NN$" prefix is 7 bytes, then 22 base64 chars = 29 total.
     if b.len() != BCRYPT_SALTSPACE || b[0] != b'$' || b[1] != b'2' || b[3] != b'$' || b[6] != b'$' {
@@ -835,7 +835,7 @@ const ARGON2_DECODING_FAIL: i64 = -32;
 /// `ARGON2_VERIFY_MISMATCH` error code from the argon2 reference enum.
 const ARGON2_VERIFY_MISMATCH: i64 = -35;
 
-fn validate_argon2_hash(
+pub(crate) fn validate_argon2_hash(
     t_cost: u32,
     m_cost: u32,
     parallelism: u32,
@@ -867,16 +867,16 @@ fn validate_argon2_hash(
     None
 }
 
-struct ParsedArgon2Phc {
-    version: u32,
-    m_cost: u32,
-    t_cost: u32,
-    parallelism: u32,
-    salt: Vec<u8>,
-    expected: Vec<u8>,
+pub(crate) struct ParsedArgon2Phc {
+    pub(crate) version: u32,
+    pub(crate) m_cost: u32,
+    pub(crate) t_cost: u32,
+    pub(crate) parallelism: u32,
+    pub(crate) salt: Vec<u8>,
+    pub(crate) expected: Vec<u8>,
 }
 
-fn parse_argon2_phc(
+pub(crate) fn parse_argon2_phc(
     encoded: &str,
     algorithm: Algorithm,
     password_len: usize,
@@ -967,7 +967,7 @@ fn decode_argon2_base64(value: &str) -> Result<Vec<u8>, i64> {
     Ok(decoded)
 }
 
-fn encode_argon2_base64(value: &[u8]) -> Result<Vec<u8>, i64> {
+pub(crate) fn encode_argon2_base64(value: &[u8]) -> Result<Vec<u8>, i64> {
     let capacity = value
         .len()
         .checked_add(2)
@@ -982,7 +982,7 @@ fn encode_argon2_base64(value: &[u8]) -> Result<Vec<u8>, i64> {
     Ok(encoded)
 }
 
-fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+pub(crate) fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
     if left.len() != right.len() {
         return false;
     }
@@ -994,7 +994,7 @@ fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
         == 0
 }
 
-fn argon2_compute_error(error: argon2::Error) -> i64 {
+pub(crate) fn argon2_compute_error(error: argon2::Error) -> i64 {
     match error {
         argon2::Error::MemoryTooLittle => ARGON2_MEMORY_TOO_LITTLE,
         argon2::Error::MemoryTooMuch => -15,
@@ -1079,7 +1079,7 @@ pub fn bif_argon2_encodedlen_nif_6<'call>(
 // argon2 helpers
 // ---------------------------------------------------------------------------
 
-fn argon2_algo(type_int: u32) -> Option<Algorithm> {
+pub(crate) fn argon2_algo(type_int: u32) -> Option<Algorithm> {
     match type_int {
         0 => Some(Algorithm::Argon2d),
         1 => Some(Algorithm::Argon2i),
@@ -1088,7 +1088,7 @@ fn argon2_algo(type_int: u32) -> Option<Algorithm> {
     }
 }
 
-fn hex_lower(bytes: &[u8]) -> Result<Vec<u8>, ()> {
+pub(crate) fn hex_lower(bytes: &[u8]) -> Result<Vec<u8>, ()> {
     use std::fmt::Write;
 
     let capacity = bytes.len().checked_mul(2).ok_or(())?;
@@ -1105,7 +1105,7 @@ fn hex_lower(bytes: &[u8]) -> Result<Vec<u8>, ()> {
 ///
 /// The reference sums in `size_t` and the NIF returns it through `int`, so the
 /// sum cannot overflow and the result is truncated to its low 32 bits.
-fn argon2_encodedlen(
+pub(crate) fn argon2_encodedlen(
     t_cost: u32,
     m_cost: u32,
     parallelism: u32,
@@ -1160,7 +1160,7 @@ fn argon2_encodedlen(
 }
 
 /// Complete argon2 reference error-message table (`argon2_error_message`).
-fn argon2_error_message(code: i64) -> &'static str {
+pub(crate) fn argon2_error_message(code: i64) -> &'static str {
     match code {
         0 => "OK",
         -1 => "Output pointer is NULL",

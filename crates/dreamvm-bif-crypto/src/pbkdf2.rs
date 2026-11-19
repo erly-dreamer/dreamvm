@@ -209,7 +209,7 @@ fn needs_blocking_worker(iterations: u64, out_len: u64) -> bool {
 
 /// The SHA-1 + SHA-2 digests OTP marks as PBKDF2-eligible.
 #[derive(Clone, Copy, Debug)]
-enum Digest {
+pub(crate) enum Digest {
     Sha1,
     Sha224,
     Sha256,
@@ -221,7 +221,7 @@ enum Digest {
 
 impl Digest {
     /// Parse the public OTP digest atom. `sha1` is deliberately not an alias.
-    fn public(name: &str) -> Option<Self> {
+    pub(crate) fn public(name: &str) -> Option<Self> {
         match name {
             "sha" => Some(Self::Sha1),
             "sha224" => Some(Self::Sha224),
@@ -235,7 +235,7 @@ impl Digest {
     }
 
     /// Registered by `digest.c`, but excluded by its PBKDF2 eligibility flag.
-    fn registered_but_ineligible(name: &str) -> bool {
+    pub(crate) fn registered_but_ineligible(name: &str) -> bool {
         matches!(
             name,
             "md4"
@@ -255,7 +255,7 @@ impl Digest {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum WorkError {
+pub(crate) enum WorkError {
     /// OpenSSL reports a low-level failure when its signed iteration parameter
     /// cannot represent the validated `uint64`.
     LowLevel,
@@ -281,7 +281,7 @@ fn work_error_to_spec(err: WorkError) -> ExceptionSpec {
 /// itself is not interruptible, so cancellation is checked immediately before
 /// and after it, matching the crate's other wrapped cryptographic library
 /// calls.
-fn derive_key(
+pub(crate) fn derive_key(
     digest: Digest,
     password: &[u8],
     salt: &[u8],

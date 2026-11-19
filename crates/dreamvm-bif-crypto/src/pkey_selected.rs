@@ -11,7 +11,7 @@ use dreamvm_bif_traits::{
 use dreamvm_term::RegionSetTermProjectionRejection;
 
 #[derive(Clone, Copy, Debug)]
-enum PkeyFailure {
+pub(crate) enum PkeyFailure {
     Badarg,
     BadDigestType(i64),
     BadDigestList,
@@ -109,7 +109,7 @@ fn raise<'call>(call: &mut NativeCall<'call>, failure: PkeyFailure) -> NativeOut
         .expect("rejected private pkey NIF retains its exception terminal")
 }
 
-fn backend_failure(error: crate::backend::BackendFailure) -> PkeyFailure {
+pub(crate) fn backend_failure(error: crate::backend::BackendFailure) -> PkeyFailure {
     match error {
         #[cfg(feature = "c-openssl")]
         crate::backend::BackendFailure::Badarg => PkeyFailure::Badarg,
@@ -141,9 +141,9 @@ impl crate::iodata::IodataFailure for PkeyFailure {
 }
 
 #[derive(Clone, Debug)]
-struct SignInput {
-    bytes: Vec<u8>,
-    prehashed: bool,
+pub(crate) struct SignInput {
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) prehashed: bool,
 }
 
 fn read_input(args: BifArgs<'_>, index: usize) -> Result<SignInput, PkeyFailure> {
@@ -248,7 +248,7 @@ fn read_mldsa_private(
     result.map_err(PkeyFailure::from)?
 }
 
-fn digest_len(name: &str) -> Option<usize> {
+pub(crate) fn digest_len(name: &str) -> Option<usize> {
     match name {
         "md4" | "md5" => Some(16),
         "ripemd160" | "sha" => Some(20),
@@ -260,7 +260,7 @@ fn digest_len(name: &str) -> Option<usize> {
     }
 }
 
-fn check_digest(algorithm: &str, digest: &str) -> Result<(), PkeyFailure> {
+pub(crate) fn check_digest(algorithm: &str, digest: &str) -> Result<(), PkeyFailure> {
     if algorithm == "eddsa"
         || (digest == "none"
             && (algorithm == "rsa" || crate::mldsa::Variant::from_atom(algorithm).is_some()))
@@ -272,7 +272,7 @@ fn check_digest(algorithm: &str, digest: &str) -> Result<(), PkeyFailure> {
     }
 }
 
-fn check_prehashed_size(digest: &str, input: &SignInput) -> Result<(), PkeyFailure> {
+pub(crate) fn check_prehashed_size(digest: &str, input: &SignInput) -> Result<(), PkeyFailure> {
     if input.prehashed && digest != "none" {
         let expected = digest_len(digest).ok_or(PkeyFailure::BadDigestType(1))?;
         if input.bytes.len() != expected {
@@ -282,7 +282,11 @@ fn check_prehashed_size(digest: &str, input: &SignInput) -> Result<(), PkeyFailu
     Ok(())
 }
 
-fn resolve_input(algorithm: &str, digest: &str, input: SignInput) -> Result<Vec<u8>, PkeyFailure> {
+pub(crate) fn resolve_input(
+    algorithm: &str,
+    digest: &str,
+    input: SignInput,
+) -> Result<Vec<u8>, PkeyFailure> {
     if algorithm == "eddsa" {
         return Ok(input.bytes);
     }
@@ -397,7 +401,7 @@ fn read_rsa_private(args: BifArgs<'_>, index: usize) -> Result<rsa::RsaPrivateKe
 /// recovers them with big-integer arithmetic that panics on a zero `N` or `D`,
 /// so those are rejected here with the errors OpenSSL raises (a zero `D` is
 /// checked first, as `crypto:sign(rsa, _, _, [65537, 0, 0])` shows).
-fn rsa_private_from_parts(parts: &[Vec<u8>]) -> Result<rsa::RsaPrivateKey, PkeyFailure> {
+pub(crate) fn rsa_private_from_parts(parts: &[Vec<u8>]) -> Result<rsa::RsaPrivateKey, PkeyFailure> {
     if parts.len() < 3 {
         return Err(PkeyFailure::Badarg);
     }
@@ -431,7 +435,7 @@ fn read_rsa_public(args: BifArgs<'_>, index: usize) -> Result<rsa::RsaPublicKey,
     rsa::RsaPublicKey::new(n, e).map_err(|_| PkeyFailure::Badarg)
 }
 
-fn rsa_sign_pkcs1(
+pub(crate) fn rsa_sign_pkcs1(
     digest: &str,
     hashed: &[u8],
     key: rsa::RsaPrivateKey,
@@ -458,7 +462,7 @@ fn rsa_sign_pkcs1(
     }
 }
 
-fn rsa_verify_pkcs1(
+pub(crate) fn rsa_verify_pkcs1(
     digest: &str,
     hashed: &[u8],
     signature: &[u8],
@@ -490,7 +494,11 @@ fn rsa_verify_pkcs1(
     }
 }
 
-fn eddsa_sign(message: &[u8], curve: &str, private: &[u8]) -> Result<Vec<u8>, PkeyFailure> {
+pub(crate) fn eddsa_sign(
+    message: &[u8],
+    curve: &str,
+    private: &[u8],
+) -> Result<Vec<u8>, PkeyFailure> {
     match curve {
         "ed25519" => {
             use ed25519_dalek::{Signer, SigningKey};
@@ -505,7 +513,7 @@ fn eddsa_sign(message: &[u8], curve: &str, private: &[u8]) -> Result<Vec<u8>, Pk
     }
 }
 
-fn eddsa_verify(
+pub(crate) fn eddsa_verify(
     message: &[u8],
     signature: &[u8],
     curve: &str,
@@ -550,7 +558,11 @@ fn ecdsa_prehash(hashed: &[u8], width: usize) -> Vec<u8> {
     padded
 }
 
-fn ecdsa_sign(curve: &str, hashed: &[u8], private: &[u8]) -> Result<Vec<u8>, PkeyFailure> {
+pub(crate) fn ecdsa_sign(
+    curve: &str,
+    hashed: &[u8],
+    private: &[u8],
+) -> Result<Vec<u8>, PkeyFailure> {
     macro_rules! sign {
         ($module:ident, $width:expr) => {{
             use $module::ecdsa::signature::hazmat::PrehashSigner;
@@ -575,7 +587,7 @@ fn ecdsa_sign(curve: &str, hashed: &[u8], private: &[u8]) -> Result<Vec<u8>, Pke
     }
 }
 
-fn ecdsa_verify(
+pub(crate) fn ecdsa_verify(
     curve: &str,
     hashed: &[u8],
     signature: &[u8],
@@ -605,7 +617,7 @@ fn ecdsa_verify(
 }
 
 #[derive(Clone, Debug)]
-enum RsaPadding {
+pub(crate) enum RsaPadding {
     Pkcs1,
     Pss {
         salt_len: Option<usize>,
@@ -615,8 +627,8 @@ enum RsaPadding {
 }
 
 #[derive(Clone, Debug)]
-struct RsaOptions {
-    padding: RsaPadding,
+pub(crate) struct RsaOptions {
+    pub(crate) padding: RsaPadding,
 }
 
 fn read_options(
@@ -739,7 +751,7 @@ fn read_options(
     result.map_err(PkeyFailure::from)?
 }
 
-fn rsa_sign_pss(
+pub(crate) fn rsa_sign_pss(
     digest: &str,
     hashed: &[u8],
     key: rsa::RsaPrivateKey,
@@ -764,7 +776,7 @@ fn rsa_sign_pss(
     }
 }
 
-fn rsa_verify_pss(
+pub(crate) fn rsa_verify_pss(
     digest: &str,
     hashed: &[u8],
     signature: &[u8],
@@ -819,7 +831,7 @@ fn mgf1(name: &str, seed: &[u8], wanted: usize) -> Result<Vec<u8>, PkeyFailure> 
     Ok(output)
 }
 
-fn rsa_sign_pss_custom(
+pub(crate) fn rsa_sign_pss_custom(
     digest: &str,
     mgf_digest: &str,
     hashed: &[u8],
@@ -876,7 +888,7 @@ fn rsa_sign_pss_custom(
     Ok(output)
 }
 
-fn rsa_verify_pss_custom(
+pub(crate) fn rsa_verify_pss_custom(
     digest: &str,
     mgf_digest: &str,
     hashed: &[u8],
@@ -933,14 +945,14 @@ fn rsa_verify_pss_custom(
     Ok(hash_digest(digest, &m_prime)? == h)
 }
 
-fn mldsa_failure(failure: crate::mldsa::MldsaFailure) -> PkeyFailure {
+pub(crate) fn mldsa_failure(failure: crate::mldsa::MldsaFailure) -> PkeyFailure {
     match failure {
         crate::mldsa::MldsaFailure::InvalidKey => PkeyFailure::Badarg,
         crate::mldsa::MldsaFailure::Sign => PkeyFailure::Provider,
     }
 }
 
-fn check_algorithm(algorithm: &str) -> Result<(), PkeyFailure> {
+pub(crate) fn check_algorithm(algorithm: &str) -> Result<(), PkeyFailure> {
     if matches!(algorithm, "rsa" | "ecdsa" | "dss" | "eddsa")
         || crate::mldsa::Variant::from_atom(algorithm).is_some()
     {

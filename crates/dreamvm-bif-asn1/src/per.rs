@@ -376,7 +376,7 @@ impl PerWriter {
 /// sequence and emits the packed, byte-aligned output binary.
 ///
 /// C source: `per_complete`.
-fn per_complete(input: &[u8]) -> Result<Vec<u8>, ()> {
+pub(crate) fn per_complete(input: &[u8]) -> Result<Vec<u8>, ()> {
     let mut w = PerWriter::new(input.len());
     let mut i = 0usize;
 

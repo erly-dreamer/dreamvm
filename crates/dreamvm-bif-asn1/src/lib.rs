@@ -75,8 +75,13 @@
 
 mod ber;
 mod ber_document;
+#[doc(hidden)]
+pub mod core_bifs;
 mod iolist;
 mod per;
+
+#[doc(hidden)]
+pub use core_bifs::core_bif_link_anchor;
 
 use crate::iolist::SelectedIolistFailure;
 use dreamvm_bif_traits::{

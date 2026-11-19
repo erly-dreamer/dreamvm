@@ -81,6 +81,8 @@ mod backend;
 mod certificate_result;
 
 mod cipher_selected;
+#[doc(hidden)]
+pub mod core_bifs;
 mod der;
 #[cfg(all(test, feature = "borrow-direct-binary-data"))]
 mod direct_data_test_source;
@@ -123,6 +125,7 @@ mod supports;
 
 mod trap_resume;
 
+pub use core_bifs::core_bif_link_anchor;
 pub use pki_selected::decode_otp_certificate_deep_etf;
 
 /// Retain the selected lexical streaming-hash NIF provider in the final binary.

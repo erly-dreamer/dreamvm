@@ -26,6 +26,10 @@ pub mod v2_bridge;
 /// depend on `dreamvm-bif-traits` without naming `dreamvm-core-bif` directly.
 #[doc(hidden)]
 pub use dreamvm_core_bif as core_bif;
+#[doc(hidden)]
+pub use dreamvm_core_heap as core_heap;
+#[doc(hidden)]
+pub use dreamvm_core_word as core_word;
 
 /// Hidden lexical v1-over-`BifCtx` compatibility shim re-exports for BIF re-hosting.
 #[doc(hidden)]

@@ -40,16 +40,16 @@ use erly_symbols::Atom;
 // ---------------------------------------------------------------------------
 
 /// OTP cipher_info table entry.
-struct CipherInfoEntry {
+pub(crate) struct CipherInfoEntry {
     /// OpenSSL EVP NID, or `undefined` if not exposed by OTP.
-    nid: Option<i64>,
+    pub(crate) nid: Option<i64>,
     /// Mode atom string.
-    mode: &'static str,
+    pub(crate) mode: &'static str,
     /// Whether this is an AEAD cipher.
-    prop_aead: bool,
-    key_length: u32,
-    iv_length: u32,
-    block_size: u32,
+    pub(crate) prop_aead: bool,
+    pub(crate) key_length: u32,
+    pub(crate) iv_length: u32,
+    pub(crate) block_size: u32,
 }
 
 impl CipherInfoEntry {
@@ -72,7 +72,7 @@ impl CipherInfoEntry {
     }
 }
 
-fn lookup_cipher_info(name: &str) -> Option<CipherInfoEntry> {
+pub(crate) fn lookup_cipher_info(name: &str) -> Option<CipherInfoEntry> {
     // Data captured from OTP 29.0.5 via escript:
     // `crypto:cipher_info(Cipher)` for each atom.
     // NID values are the OpenSSL EVP_CIPHER type integers; `undefined` for
@@ -381,13 +381,13 @@ pub fn bif_cipher_info_nif_1_selected<'call>(
 // hash_info table
 // ---------------------------------------------------------------------------
 
-struct HashInfoEntry {
+pub(crate) struct HashInfoEntry {
     /// Output digest size in bytes.
-    size: u32,
+    pub(crate) size: u32,
     /// OpenSSL EVP_MD NID (integer or `undefined`).
-    nid: Option<i64>,
+    pub(crate) nid: Option<i64>,
     /// Input block size in bytes.
-    block_size: u32,
+    pub(crate) block_size: u32,
 }
 
 impl HashInfoEntry {
@@ -400,7 +400,7 @@ impl HashInfoEntry {
     }
 }
 
-fn lookup_hash_info(name: &str) -> Option<HashInfoEntry> {
+pub(crate) fn lookup_hash_info(name: &str) -> Option<HashInfoEntry> {
     // Data captured from OTP 29.0.5 via `crypto:hash_info(Algo)`.
     // NID `type` field: the OpenSSL EVP_MD NID.
     // For SHA-1: OTP returns `#{size => 20, type => 64, block_size => 64}`.

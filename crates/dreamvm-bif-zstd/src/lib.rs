@@ -15,8 +15,12 @@
 //! to frame-header decoding, which the safe wrapper does not expose.
 
 mod backend;
+#[doc(hidden)]
+pub mod core_bifs;
 mod selected;
 
+#[doc(hidden)]
+pub use core_bifs::core_bif_link_anchor;
 #[doc(hidden)]
 pub use selected::ZSTD_LEAF_COUNT;
 

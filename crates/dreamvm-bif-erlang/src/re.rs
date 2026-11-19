@@ -218,7 +218,7 @@ use fancy_regex::{Captures, Regex};
 mod re_pcre2;
 
 #[path = "re_selected.rs"]
-mod selected;
+pub(crate) mod selected;
 
 /// The compiled engine backing an `re` MP.
 ///
@@ -228,7 +228,7 @@ mod selected;
 /// OTP's `re` is built on, so those patterns match OTP byte-for-byte. Everything
 /// `fancy-regex` accepts (already oracle-verified identical to OTP) keeps the
 /// fast pure-Rust path.
-enum Engine {
+pub(crate) enum Engine {
     Fancy(Regex),
     #[cfg(feature = "c-pcre2")]
     Pcre2(re_pcre2::Pcre2Program),
@@ -236,7 +236,7 @@ enum Engine {
 
 impl Engine {
     /// The `mp()` `NumSubpatterns` field: capture-group count excluding group 0.
-    fn nsub(&self) -> i64 {
+    pub(crate) fn nsub(&self) -> i64 {
         match self {
             Engine::Fancy(r) => r.captures_len().saturating_sub(1) as i64,
             #[cfg(feature = "c-pcre2")]
@@ -244,7 +244,7 @@ impl Engine {
         }
     }
 
-    fn unicode(&self, fallback: bool) -> bool {
+    pub(crate) fn unicode(&self, fallback: bool) -> bool {
         match self {
             Self::Fancy(_) => fallback,
             #[cfg(feature = "c-pcre2")]
@@ -252,7 +252,7 @@ impl Engine {
         }
     }
 
-    fn newline(&self, fallback: NewlineConvention) -> Option<NewlineConvention> {
+    pub(crate) fn newline(&self, fallback: NewlineConvention) -> Option<NewlineConvention> {
         match self {
             Self::Fancy(_) => Some(fallback),
             #[cfg(feature = "c-pcre2")]
@@ -260,11 +260,19 @@ impl Engine {
         }
     }
 
-    fn crlf(&self, fallback: NewlineConvention) -> bool {
+    pub(crate) fn crlf(&self, fallback: NewlineConvention) -> bool {
         matches!(
             self.newline(fallback),
             Some(NewlineConvention::CrLf | NewlineConvention::AnyCrLf | NewlineConvention::Any)
         )
+    }
+
+    pub(crate) fn sorted_names(&self) -> Vec<String> {
+        match self {
+            Self::Fancy(regex) => sorted_group_names(regex),
+            #[cfg(feature = "c-pcre2")]
+            Self::Pcre2(program) => program.sorted_names().to_vec(),
+        }
     }
 }
 
@@ -277,7 +285,10 @@ impl Engine {
 /// `fancy-regex` REJECTS (`\X`, `(?R)`/`(?0)`, subroutine/DEFINE calls, and the
 /// honest `Unsupported` rejections) falls back to PCRE2. Everything else keeps
 /// the fast pure-Rust path unchanged.
-fn compile_engine(pattern_str: &str, flags: &CompileFlags) -> Result<Engine, RegexError> {
+pub(crate) fn compile_engine(
+    pattern_str: &str,
+    flags: &CompileFlags,
+) -> Result<Engine, RegexError> {
     #[cfg(feature = "c-pcre2")]
     {
         if re_pcre2::flags_need_pcre2(flags) {
@@ -304,7 +315,7 @@ type VariantProgram = Result<Option<Arc<Engine>>, ()>;
 /// Compiled-regex program carried by the MAGIC reference at `element(5, MP)` of
 /// `re:compile/2`'s `{re_pattern, ...}` output.
 pub(crate) struct CompiledRegex {
-    engine: Engine,
+    pub(crate) engine: Engine,
     /// The pattern source and the options it was compiled under.
     ///
     /// `re:run/3` may carry match-time options the pattern was not compiled
@@ -315,8 +326,8 @@ pub(crate) struct CompiledRegex {
     /// ([`CompiledRegex::with_variant`]). The compile-time `newline` / `bsr`
     /// conventions are read back from `flags` to reproduce OTP's refusal when
     /// `re:run/3` is handed one that contradicts them.
-    source: String,
-    flags: CompileFlags,
+    pub(crate) source: String,
+    pub(crate) flags: CompileFlags,
     /// Programs derived from `source` for match-time flags, built once and
     /// reused. Flags matching the original engine reuse it directly.
     /// `Err` records a variant that would not compile, so a pattern
@@ -325,7 +336,7 @@ pub(crate) struct CompiledRegex {
 }
 
 impl CompiledRegex {
-    fn new(engine: Engine, source: String, flags: CompileFlags) -> Arc<Self> {
+    pub(crate) fn new(engine: Engine, source: String, flags: CompileFlags) -> Arc<Self> {
         Arc::new(Self {
             engine,
             source,
@@ -337,7 +348,7 @@ impl CompiledRegex {
     /// Run `f` against the program for these match flags, building and caching
     /// it on first use. `None` means a nonempty match is impossible. Capacity
     /// rejection is a resource failure; an unsupported variant raises `badarg`.
-    fn with_variant<R>(
+    pub(crate) fn with_variant<R>(
         &self,
         notbol: bool,
         noteol: bool,
@@ -410,7 +421,7 @@ impl<'a> Subject<'a> {
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-enum NewlineConvention {
+pub(crate) enum NewlineConvention {
     /// `\n` is the line terminator. Default OTP behaviour. No engine change
     /// needed (the `regex`/`fancy-regex` default already uses `\n`).
     #[default]
@@ -437,7 +448,7 @@ impl NewlineConvention {
     /// Parse an atom value (the second element of `{newline, Atom}`) into the
     /// convention. Returns `None` for an unrecognised atom (caller raises
     /// `badarg`).
-    fn from_atom(s: &str) -> Option<Self> {
+    pub(crate) fn from_atom(s: &str) -> Option<Self> {
         match s {
             "lf" => Some(Self::Lf),
             "cr" => Some(Self::Cr),
@@ -467,7 +478,7 @@ impl NewlineConvention {
 /// PCRE2 controls this independently of the `{newline, Type}` convention, via
 /// the `bsr_anycrlf` / `bsr_unicode` compile options (`erl_bif_re.c`).
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
-enum BsrMode {
+pub(crate) enum BsrMode {
     /// PCRE2 default (`BSR_UNICODE`): `\R` matches CR, LF, the CRLF pair, plus
     /// VT, FF, NEL, and (in Unicode mode) LS/PS. This is exactly what
     /// `fancy-regex`'s native `\R` (`Expr::GeneralNewline`) matches, so no
@@ -486,32 +497,32 @@ enum BsrMode {
 /// directly onto `RegexBuilder` setters; pattern-prefix flags require a
 /// source rewrite before building.
 #[derive(Debug, Default, Clone)]
-struct CompileFlags {
+pub(crate) struct CompileFlags {
     // RegexBuilder setters
-    case_insensitive: bool,
-    multi_line: bool,
-    dot_matches_new_line: bool,
-    ignore_whitespace: bool,
+    pub(crate) case_insensitive: bool,
+    pub(crate) multi_line: bool,
+    pub(crate) dot_matches_new_line: bool,
+    pub(crate) ignore_whitespace: bool,
     /// Accepted but a no-op: `fancy-regex` is Unicode-by-default and cannot
     /// disable Unicode mode. See the builder note in `the selected compiler`.
-    unicode: bool,
+    pub(crate) unicode: bool,
     /// `ucp` -- make `\w` / `\d` / `\s` (and `\b`) Unicode-property-aware.
     /// PCRE2 keeps these classes ASCII-only by DEFAULT (even under `unicode`);
     /// only `ucp` widens them. `fancy-regex`/`regex` are the opposite (Unicode
     /// by default), so DREAM ASCII-fies the classes unless `ucp` is set. See
     /// [`translate_ascii_classes`].
-    ucp: bool,
-    swap_greed: bool,
+    pub(crate) ucp: bool,
+    pub(crate) swap_greed: bool,
     // Retained compile-time match policy, applied at each search offset.
-    anchored: bool,
+    pub(crate) anchored: bool,
     // Pattern rewrites (applied before handing the string to RegexBuilder)
-    no_auto_capture: bool, // rewrite unnamed `(` to `(?:`
-    firstline: bool,       // prepend `(?<![\s\S]*\n)` (start before first \n)
+    pub(crate) no_auto_capture: bool, // rewrite unnamed `(` to `(?:`
+    pub(crate) firstline: bool,       // prepend `(?<![\s\S]*\n)` (start before first \n)
     /// `{newline, Type}` convention. Default is `Lf` (the OTP default).
-    newline: NewlineConvention,
+    pub(crate) newline: NewlineConvention,
     /// `\R` (`BSR`) convention. Default is `Unicode` (the OTP default); set to
     /// `AnyCrLf` by the `bsr_anycrlf` option.
-    bsr: BsrMode,
+    pub(crate) bsr: BsrMode,
     /// `dupnames` -- allow duplicate named groups. Honoured on the default
     /// path: `fancy-regex` compiles both groups correctly but drops the name
     /// from all but the last, so capture resolution consults DREAM's own
@@ -519,34 +530,34 @@ struct CompileFlags {
     /// which participated in the match, matching
     /// `pcre2_substring_get_byname`. Under `c-pcre2` the pattern routes to
     /// libpcre2 ([`compile_engine`]) and the engine answers directly.
-    dupnames: bool,
+    pub(crate) dupnames: bool,
     /// `dollar_endonly` -- restrict bare `$` to the absolute end of the subject
     /// (no match before a trailing newline). Ignored under `multiline`, exactly
     /// like PCRE2. DREAM's engine already anchors non-multiline `$` at the
     /// absolute end (`\z`), so this flag is honoured by SUPPRESSING the default
     /// `$` -> "end or before a final newline" rewrite (see
     /// [`translate_dollar_anchors`]).
-    dollar_endonly: bool,
+    pub(crate) dollar_endonly: bool,
     /// `export` -- return an exportable `{re_exported_pattern, ...}` tuple
     /// instead of a plain `mp()` resource. Elixir's `Regex.__escape__/1`
     /// (`lib/elixir/lib/regex.ex`) calls `:re.compile(source, [:export | opts])`
     /// at AST-escape time on OTP 28.1+, then re-materialises the pattern via
     /// `:re.import/1` at run time. See [`selected::start`] for the export path.
-    export: bool,
+    pub(crate) export: bool,
     /// `notbol` -- the subject's first character does not begin a line, so `^`
     /// must not match there. PCRE2 applies this at MATCH time
     /// (`PCRE2_NOTBOL`); DREAM's backend has no per-match flag, so it is a
     /// pattern rewrite ([`translate_bol_eol`]) and the compiled-pattern run
     /// path derives a variant program for it ([`CompiledRegex::with_variant`]).
     /// PCRE2 documents that it affects `^` only, never `\A`.
-    notbol: bool,
+    pub(crate) notbol: bool,
     /// `noteol` -- the subject's end is not the end of a line, so `$` must not
     /// match there. Without `multiline` PCRE2 makes `$` never match at all;
     /// with it, `$` still matches before every newline (including a final
     /// one), just not at the very end. Affects `$` only, never `\Z` / `\z`.
-    noteol: bool,
+    pub(crate) noteol: bool,
     /// Internal engine variant selected by either nonempty run option.
-    notempty: bool,
+    pub(crate) notempty: bool,
 }
 
 /// Parse `re:compile/2` options into [`CompileFlags`].
@@ -1115,7 +1126,7 @@ fn ascii_class_for(esc: u8, in_class: bool) -> &'static str {
 /// support and would otherwise SILENTLY MISMATCH (the worst case -- a wrong
 /// regex answer). The selected result continuation renders both as OTP's
 /// `{MessageCharlist, Position}` shape.
-enum RegexError {
+pub(crate) enum RegexError {
     #[cfg(feature = "c-pcre2")]
     Allocation,
     Fancy(fancy_regex::Error),
@@ -1130,7 +1141,7 @@ enum RegexError {
 }
 
 impl RegexError {
-    fn never_matches(&self) -> bool {
+    pub(crate) fn never_matches(&self) -> bool {
         matches!(
             self,
             Self::Fancy(fancy_regex::Error::CompileError(error))
@@ -1687,26 +1698,26 @@ fn find_match<'t>(
 }
 
 #[derive(Debug, Default, Clone)]
-struct RunOptions {
-    capture_spec: CaptureSpec,
-    capture_type: CaptureType,
-    global: bool,
+pub(crate) struct RunOptions {
+    pub(crate) capture_spec: CaptureSpec,
+    pub(crate) capture_type: CaptureType,
+    pub(crate) global: bool,
     /// `{offset, N}` -- start the search N bytes into the (flattened) subject.
     /// Reported match offsets stay ABSOLUTE byte offsets into the original
     /// subject (OTP `erl_bif_re.c` `startoffset`; the `re.erl` `grun2` global
     /// loop drives continuations by passing `[{offset,X}|Opts]` to
     /// `internal_run/4`). Both the single-match and `global` paths honour it.
-    offset: usize,
+    pub(crate) offset: usize,
     /// `notempty` -- a match whose whole-match (group 0) span is EMPTY is
     /// rejected; the engine keeps scanning forward for the first NON-empty
     /// match (OTP `erl_bif_re.c` maps it to `PCRE2_NOTEMPTY`). Probed against
     /// OTP 29.0.5: `re:run("baa","a*",[notempty])` -> `{match,[{1,2}]}` (skips
     /// the empty match at offset 0), `re:run("abc","x*",[notempty])` ->
     /// `nomatch` (no non-empty match exists).
-    notempty: bool,
+    pub(crate) notempty: bool,
     /// Reject an empty match only at the original search offset. A nonempty
     /// alternative there is still tried before accepting a later match.
-    notempty_atstart: bool,
+    pub(crate) notempty_atstart: bool,
     /// `anchored` -- the match must begin exactly where the search starts.
     ///
     /// OTP sets both the compile-time and the match-time PCRE2 bit
@@ -1716,37 +1727,37 @@ struct RunOptions {
     /// not make `re:run/3` refuse a compiled pattern. A native \G assertion
     /// checks the candidate start before \K can reset the reported capture
     /// start, including each iteration of the loaded global helper.
-    anchored: bool,
+    pub(crate) anchored: bool,
     /// `notbol` / `noteol` -- match-time line-anchor suppression. Threaded to
     /// [`CompiledRegex::with_variant`] on the compiled-pattern path and folded
     /// into the compile flags on the inline-pattern path.
-    notbol: bool,
-    noteol: bool,
+    pub(crate) notbol: bool,
+    pub(crate) noteol: bool,
     /// A `{newline, Type}` or `bsr_*` option in the run list.
     ///
     /// PCRE2 supports both only at compile time, so OTP compares them against
     /// the compiled pattern's settings and raises `badarg` when they differ,
     /// accepting an unchanged one (`erl_bif_re.c`, the `opts.newline |
     /// opts.bsr` block of the precompiled branch).
-    newline: Option<NewlineConvention>,
-    bsr: Option<BsrMode>,
+    pub(crate) newline: Option<NewlineConvention>,
+    pub(crate) bsr: Option<BsrMode>,
     /// A run option that PCRE2 can only honour at COMPILE time was present.
     ///
     /// OTP's `PARSE_FLAG_UNIQUE_COMPILE_OPT`. On a precompiled pattern the
     /// option cannot be applied, and OTP refuses with `badarg` rather than
     /// ignoring it (`erl_bif_re.c`, first test of the precompiled branch).
-    compile_only_opt: bool,
+    pub(crate) compile_only_opt: bool,
     /// `report_errors` -- answer with an `{error, _}` TERM where the run would
     /// otherwise raise or degrade to `nomatch`. OTP returns
     /// `{error, {compile, {Message, Position}}}` for a pattern that does not
     /// compile, instead of the `badarg` the same call raises without the
     /// option (`erl_bif_re.c`, `PARSE_FLAG_REPORT_ERRORS` in the inline-pattern
     /// branch).
-    report_errors: bool,
+    pub(crate) report_errors: bool,
 }
 
 #[derive(Debug, Default, Clone)]
-enum CaptureSpec {
+pub(crate) enum CaptureSpec {
     #[default]
     All,
     First,
@@ -1763,13 +1774,13 @@ enum CaptureSpec {
 }
 
 #[derive(Debug, Clone)]
-enum CaptureKey {
+pub(crate) enum CaptureKey {
     Name(String),
     Index(usize),
 }
 
 #[derive(Debug, Default, Clone, Copy)]
-enum CaptureType {
+pub(crate) enum CaptureType {
     #[default]
     Index,
     Binary,

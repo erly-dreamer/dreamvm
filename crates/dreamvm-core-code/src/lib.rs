@@ -1652,6 +1652,8 @@ pub struct CodeServer {
     global_lit_words: Vec<RawWord>,
     global_lit_arc: Arc<[RawWord]>,
     pub ets: dreamvm_core_heap::ets::EtsRegistry,
+    pub resources: dreamvm_core_heap::cold_resources::SharedColdResourceTable,
+    pub persistent_terms: dreamvm_core_heap::persistent_term::CorePersistentTermTable,
     trace_patterns: std::sync::RwLock<HashMap<(u32, u32, u8), TracePatternEntry>>,
     has_trace_patterns: core::sync::atomic::AtomicBool,
 }
@@ -1675,6 +1677,8 @@ impl CodeServer {
             global_lit_words,
             global_lit_arc,
             ets: dreamvm_core_heap::ets::EtsRegistry::new(),
+            resources: dreamvm_core_heap::cold_resources::SharedColdResourceTable::new(),
+            persistent_terms: dreamvm_core_heap::persistent_term::CorePersistentTermTable::new(),
             trace_patterns: std::sync::RwLock::new(HashMap::new()),
             has_trace_patterns: core::sync::atomic::AtomicBool::new(false),
         }
@@ -1847,6 +1851,17 @@ impl CodeServer {
         self.slots
             .get(&name_atom)
             .and_then(|s| s.curr.as_ref().map(|(_, m)| m))
+    }
+
+    /// Returns all currently active (`curr`) module atoms in deterministic sorted order.
+    pub fn loaded_module_atoms(&self) -> Vec<u32> {
+        let mut out: Vec<u32> = self
+            .slots
+            .iter()
+            .filter_map(|(&atom, slot)| slot.curr.as_ref().map(|_| atom))
+            .collect();
+        out.sort_unstable();
+        out
     }
 
     pub fn get_old(&self, name_atom: u32) -> Option<&Arc<CodeModule>> {
@@ -2259,7 +2274,10 @@ impl CodeServer {
                     HDR_FLATMAP => (2 + payload, 1, 2 + payload),
                     HDR_HEAP_BIN => (1 + payload.div_ceil(8), 0, 0),
                     HDR_BIG_INT => (1 + payload, 0, 0),
-                    HDR_REFC_BIN | HDR_FLOAT | HDR_LOCAL_REF => (2, 0, 0),
+                    HDR_REFC_BIN
+                    | HDR_FLOAT
+                    | HDR_LOCAL_REF
+                    | dreamvm_core_word::HDR_COLD_HANDLE => (2, 0, 0),
                     HDR_SUB_BIN => (4, 1, 2),
                     HDR_HAMT_NODE => {
                         let c = RawWord::hamt_child_len(w0.0);

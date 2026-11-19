@@ -79,6 +79,8 @@
 pub mod backend;
 pub mod bifs;
 pub mod boot_preamble;
+#[doc(hidden)]
+pub mod core_bifs;
 pub mod crashdump;
 pub mod event;
 pub mod handler;
@@ -91,6 +93,8 @@ pub mod rolling;
 pub use backend::{Backend, configure, recent_events, set_primary_level};
 pub use bifs::{WarningMapMode, set_warning_map};
 pub use boot_preamble::make_logger_preamble;
+#[doc(hidden)]
+pub use core_bifs::core_bif_link_anchor;
 pub use crashdump::{
     CrashDump, CrashDumpError, crashdump_to_json, crashdump_to_text, emit_text, read_crashdump,
     write_crashdump,

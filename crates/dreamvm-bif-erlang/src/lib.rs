@@ -109,6 +109,9 @@ pub use canonical_bifs::CANONICAL_BIFS;
 pub use canonical_bifs::is_canonical_bif;
 mod checksum;
 mod cmp;
+#[doc(hidden)]
+pub mod core_bifs;
+pub use core_bifs::core_bif_link_anchor;
 mod counters;
 #[doc(hidden)]
 pub use counters::{

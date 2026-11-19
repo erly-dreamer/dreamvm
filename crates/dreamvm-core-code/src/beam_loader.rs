@@ -1515,7 +1515,18 @@ impl<'a> LowerCtx<'a> {
                     .push(Insn::pack_rrr(Opcode::BTimeout, 0, 0, 0, 0));
             }
 
-            "on_load" | "nif_start" | "fclearerror" | "fcheckerror" => {
+            "nif_start" => {
+                let bif_ic_idx = self.bif_ic_keys.len() as u32;
+                self.bif_ic_keys.push((self.mod_atom as u64) << 32);
+                self.insns.push(Insn::pack_ri32(
+                    Opcode::BNop,
+                    1,
+                    func_idx as u16,
+                    bif_ic_idx,
+                ));
+            }
+
+            "on_load" | "fclearerror" | "fcheckerror" => {
                 self.insns.push(Insn::pack_rrr(Opcode::BNop, 0, 0, 0, 0));
             }
 

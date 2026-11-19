@@ -29,6 +29,18 @@ dreamvm-core-actor = { workspace = true, features = ["beam"] }
 dreamvm-core-exec = { workspace = true }
 
 [dev-dependencies]
+dreamvm-bif-asn1 = { path = "../dreamvm-bif-asn1" }
+dreamvm-bif-crypto = { path = "../dreamvm-bif-crypto" }
+dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang" }
+dreamvm-bif-jiffy = { path = "../dreamvm-bif-jiffy" }
+dreamvm-bif-lists = { path = "../dreamvm-bif-lists" }
+dreamvm-bif-maps = { path = "../dreamvm-bif-maps" }
+dreamvm-bif-os-mon = { path = "../dreamvm-bif-os-mon" }
+dreamvm-bif-password = { path = "../dreamvm-bif-password" }
+dreamvm-bif-zstd = { path = "../dreamvm-bif-zstd" }
+dreamvm-core-bif = { workspace = true }
+dreamvm-logging = { path = "../dreamvm-logging" }
+dreamvm-persistent-term = { path = "../dreamvm-persistent-term" }
 dreamvm-test-toolchain = { path = "../dreamvm-test-toolchain" }
 erly-etf = { workspace = true }
 erly-symbols = { workspace = true }

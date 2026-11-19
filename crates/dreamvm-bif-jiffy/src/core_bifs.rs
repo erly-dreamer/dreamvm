@@ -1,0 +1,894 @@
+//! Zero-AST Micro-Core `CoreBifRegistration` entries for `jiffy:encode/1,2` and `jiffy:decode/1,2`,
+//! streaming JSON directly between `BifCtx` (`FlatMap` / `HAMT` / `Cons` / `Tuple` / `HeapBin` /
+//! `Small` / `BigInt` / `Float` / `Atom`) and UTF-8 bytes without constructing intermediate AST trees.
+
+use std::io::Write as _;
+
+use dreamvm_bif_traits::compat_v1::{ExcClass, raise_cold_raw};
+use dreamvm_bif_traits::core_bif::registry::{CoreBifEnv, CoreBifRegistration};
+use dreamvm_bif_traits::core_bif::{BifErr, BifRet, BifVal};
+use dreamvm_bif_traits::core_heap::bigint::{from_i64, from_sign_and_limbs, read_bigint_limbs};
+use dreamvm_bif_traits::core_heap::binary::{alloc_binary_raw, read_binary};
+use dreamvm_bif_traits::core_heap::flatmap::{
+    MAX_FLATMAP_ARITY, alloc_flatmap_with_descriptor_raw,
+};
+use dreamvm_bif_traits::core_heap::hamt::{alloc_empty_hamt_raw, hamt_insert_raw};
+use dreamvm_bif_traits::core_heap::region::{TurnRead, compute_key_tuple_flags};
+use dreamvm_bif_traits::core_heap::term_cmp::{collect_map_pairs, map_key_cmp, term_eq_exact};
+use dreamvm_bif_traits::core_word::{
+    ATOM_FALSE, ATOM_TRUE, HDR_BIG_INT, HDR_FLATMAP, HDR_FLOAT, HDR_HAMT_NODE, HDR_SUBTAG_MASK,
+    RawWord, SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_TUPLE,
+};
+use num_bigint::{BigInt as NumBigInt, Sign};
+
+use crate::parser::{ArenaEvent, ArenaScalar, ArenaStep, Failure, Parser};
+
+#[derive(Default)]
+struct CoreEncodeOpts {
+    uescape: bool,
+    pretty: bool,
+    force_utf8: bool,
+    use_nil: bool,
+    escape_forward_slashes: bool,
+}
+
+struct CoreDecodeOpts {
+    return_maps: bool,
+    return_trailer: bool,
+    dedupe_keys: bool,
+    null_atom: u32,
+}
+
+fn alloc_tuple(env: &mut CoreBifEnv<'_, '_, '_>, elems: &[RawWord]) -> RawWord {
+    if elems.is_empty() {
+        return RawWord::EMPTY_TUPLE;
+    }
+    let need = 1 + elems.len();
+    let top = env.ctx.heap.young_top;
+    if let Some(dst) = env.ctx.heap.young.get_mut(top..top + need) {
+        dst[0] = RawWord::tuple_header(elems.len());
+        dst[1..].copy_from_slice(elems);
+        env.ctx.heap.young_top = top + need;
+        RawWord::direct(TAG_TUPLE, SPACE_YOUNG, top)
+    } else {
+        env.ctx.heap.overflow_mut().alloc_tuple(elems)
+    }
+}
+
+fn alloc_cons(env: &mut CoreBifEnv<'_, '_, '_>, head: RawWord, tail: RawWord) -> RawWord {
+    let top = env.ctx.heap.young_top;
+    if let Some(dst) = env.ctx.heap.young.get_mut(top..top + 2) {
+        dst[0] = head;
+        dst[1] = tail;
+        env.ctx.heap.young_top = top + 2;
+        RawWord::direct(TAG_CONS, SPACE_YOUNG, top)
+    } else {
+        env.ctx.heap.overflow_mut().alloc_cons(head, tail)
+    }
+}
+
+fn alloc_float(env: &mut CoreBifEnv<'_, '_, '_>, val: f64) -> RawWord {
+    let hdr = RawWord::float_header();
+    let bits = RawWord(val.to_bits());
+    let top = env.ctx.heap.young_top;
+    if let Some(dst) = env.ctx.heap.young.get_mut(top..top + 2) {
+        dst[0] = hdr;
+        dst[1] = bits;
+        env.ctx.heap.young_top = top + 2;
+        RawWord::direct(TAG_BOXED, SPACE_YOUNG, top)
+    } else {
+        let ov = env.ctx.heap.overflow_mut();
+        let idx = ov.words.len();
+        ov.words.push(hdr);
+        ov.words.push(bits);
+        RawWord::overflow_ref(TAG_BOXED, idx)
+    }
+}
+
+fn alloc_bigint_decimal(env: &mut CoreBifEnv<'_, '_, '_>, text: &[u8]) -> Option<RawWord> {
+    let parsed = NumBigInt::parse_bytes(text, 10)?;
+    let (sign, limbs) = parsed.to_u64_digits();
+    Some(from_sign_and_limbs(
+        &mut env.ctx.heap,
+        sign == Sign::Minus,
+        &limbs,
+    ))
+}
+
+fn build_map_from_pairs(
+    env: &mut CoreBifEnv<'_, '_, '_>,
+    mut pairs: Vec<(RawWord, RawWord)>,
+) -> Option<RawWord> {
+    {
+        let read = env.turn_read();
+        pairs.sort_by(|(ka, _), (kb, _)| map_key_cmp(&read, Some(env.atoms), *ka, *kb));
+        let mut dedup: Vec<(RawWord, RawWord)> = Vec::with_capacity(pairs.len());
+        for (k, v) in pairs {
+            if let Some(last) = dedup.last_mut()
+                && term_eq_exact(&read, last.0, k)
+            {
+                last.1 = v;
+            } else {
+                dedup.push((k, v));
+            }
+        }
+        pairs = dedup;
+    }
+    let heap = &mut env.ctx.heap;
+    if pairs.len() <= MAX_FLATMAP_ARITY {
+        let keys: Vec<RawWord> = pairs.iter().map(|(k, _)| *k).collect();
+        let vals: Vec<RawWord> = pairs.iter().map(|(_, v)| *v).collect();
+        let flags = compute_key_tuple_flags(&keys);
+        let kt_w = if keys.is_empty() {
+            RawWord::EMPTY_TUPLE
+        } else {
+            let top = heap.young_top;
+            let need = 1 + keys.len();
+            if let Some(dst) = heap.young.get_mut(top..top + need) {
+                dst[0] = RawWord::key_tuple_header(keys.len(), flags);
+                dst[1..].copy_from_slice(&keys);
+                heap.young_top = top + need;
+                RawWord::direct(TAG_BOXED, SPACE_YOUNG, top)
+            } else {
+                heap.overflow_mut().alloc_key_tuple(flags, &keys)
+            }
+        };
+        alloc_flatmap_with_descriptor_raw(heap, flags, kt_w, &vals).ok()
+    } else {
+        let mut acc = alloc_empty_hamt_raw(heap);
+        for (k, v) in pairs {
+            acc = hamt_insert_raw(heap, acc, k, v).ok()?;
+        }
+        Some(acc)
+    }
+}
+
+fn parse_encode_opts(env: &CoreBifEnv<'_, '_, '_>, mut cur: RawWord) -> Option<CoreEncodeOpts> {
+    let read = env.turn_read();
+    let mut opts = CoreEncodeOpts::default();
+    while cur.tag() == TAG_CONS {
+        let (h, t) = read.as_cons(read.brand(cur))?;
+        let hw = h.raw();
+        if let Some(aid) = hw.as_atom() {
+            match env.atoms.resolve(aid)?.as_str() {
+                "uescape" => opts.uescape = true,
+                "pretty" => opts.pretty = true,
+                "force_utf8" => opts.force_utf8 = true,
+                "use_nil" => opts.use_nil = true,
+                "escape_forward_slashes" => opts.escape_forward_slashes = true,
+                _ => return None,
+            }
+        } else if hw.tag() == TAG_TUPLE && read.tuple_arity(h)? == 2 {
+            let k_aid = read.tuple_element_1based(h, 1)?.as_atom()?;
+            let k_str = env.atoms.resolve(k_aid)?;
+            if !matches!(k_str.as_str(), "bytes_per_red" | "bytes_per_iter") {
+                return None;
+            }
+            let n = read.tuple_element_1based(h, 2)?.as_small()?;
+            u32::try_from(n).ok()?;
+        } else {
+            return None;
+        }
+        cur = t.raw();
+    }
+    cur.is_nil().then_some(opts)
+}
+
+enum DecodeOptParseErr {
+    NotAList,
+    BadArg,
+}
+
+fn parse_decode_opts(
+    env: &CoreBifEnv<'_, '_, '_>,
+    mut cur: RawWord,
+) -> Result<CoreDecodeOpts, DecodeOptParseErr> {
+    if !cur.is_nil() && cur.tag() != TAG_CONS {
+        return Err(DecodeOptParseErr::NotAList);
+    }
+    let read = env.turn_read();
+    let mut opts = CoreDecodeOpts {
+        return_maps: false,
+        return_trailer: false,
+        dedupe_keys: false,
+        null_atom: env.atoms.intern("null"),
+    };
+    while cur.tag() == TAG_CONS {
+        let (h, t) = read
+            .as_cons(read.brand(cur))
+            .ok_or(DecodeOptParseErr::BadArg)?;
+        let hw = h.raw();
+        if let Some(aid) = hw.as_atom() {
+            let name = env.atoms.resolve(aid).ok_or(DecodeOptParseErr::BadArg)?;
+            match name.as_str() {
+                "return_maps" => opts.return_maps = true,
+                "use_nil" => opts.null_atom = env.atoms.intern("nil"),
+                "return_trailer" => opts.return_trailer = true,
+                "dedupe_keys" => opts.dedupe_keys = true,
+                "copy_strings" => {}
+                _ => return Err(DecodeOptParseErr::BadArg),
+            }
+        } else if hw.tag() == TAG_TUPLE && read.tuple_arity(h) == Some(2) {
+            let k_aid = read
+                .tuple_element_1based(h, 1)
+                .and_then(|w| w.as_atom())
+                .ok_or(DecodeOptParseErr::BadArg)?;
+            let k_str = env.atoms.resolve(k_aid).ok_or(DecodeOptParseErr::BadArg)?;
+            let val_bw = read
+                .tuple_element_1based(h, 2)
+                .ok_or(DecodeOptParseErr::BadArg)?;
+            match k_str.as_str() {
+                "bytes_per_red" | "bytes_per_iter" => {
+                    let n = val_bw.as_small().ok_or(DecodeOptParseErr::BadArg)?;
+                    u32::try_from(n).map_err(|_| DecodeOptParseErr::BadArg)?;
+                }
+                "null_term" => {
+                    opts.null_atom = val_bw.as_atom().ok_or(DecodeOptParseErr::BadArg)?;
+                }
+                _ => return Err(DecodeOptParseErr::BadArg),
+            }
+        } else {
+            return Err(DecodeOptParseErr::BadArg);
+        }
+        cur = t.raw();
+    }
+    if !cur.is_nil() {
+        return Err(DecodeOptParseErr::BadArg);
+    }
+    Ok(opts)
+}
+
+fn flatten_iodata_jiffy(read: &TurnRead<'_, '_>, root: RawWord) -> Result<Vec<u8>, bool> {
+    if let Some(bv) = read_binary(read, read.brand(root)) {
+        return Ok(bv.as_slice().to_vec());
+    }
+    if root.is_nil() {
+        return Ok(Vec::new());
+    }
+    if root.tag() != TAG_CONS {
+        return Err(false); // top-level non-list/non-binary -> function_clause in jiffy
+    }
+    let mut out = Vec::new();
+    let mut stack = vec![root];
+    while let Some(mut cur) = stack.pop() {
+        while cur.tag() == TAG_CONS {
+            let (h, t) = read.as_cons(read.brand(cur)).ok_or(true)?;
+            let hw = h.raw();
+            let tw = t.raw();
+            if !tw.is_nil() {
+                stack.push(tw);
+            }
+            if let Some(b) = hw.as_small() {
+                let byte = u8::try_from(b).map_err(|_| true)?;
+                out.push(byte);
+                break;
+            } else if let Some(bv) = read_binary(read, h) {
+                out.extend_from_slice(bv.as_slice());
+                break;
+            } else if hw.is_nil() {
+                break;
+            } else if hw.tag() == TAG_CONS {
+                cur = hw;
+            } else {
+                return Err(true);
+            }
+        }
+        if cur.tag() != TAG_CONS && !cur.is_nil() {
+            if let Some(bv) = read_binary(read, read.brand(cur)) {
+                out.extend_from_slice(bv.as_slice());
+            } else {
+                return Err(true);
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn write_json_str(out: &mut Vec<u8>, opts: &CoreEncodeOpts, bytes: &[u8]) -> Result<(), ()> {
+    if bytes.iter().all(|b| {
+        (0x20..=0x7e).contains(b)
+            && *b != b'"'
+            && *b != b'\\'
+            && (!opts.escape_forward_slashes || *b != b'/')
+    }) {
+        out.push(b'"');
+        out.extend_from_slice(bytes);
+        out.push(b'"');
+        return Ok(());
+    }
+    let text = if opts.force_utf8 {
+        String::from_utf8_lossy(bytes)
+    } else {
+        std::borrow::Cow::Borrowed(std::str::from_utf8(bytes).map_err(|_| ())?)
+    };
+    out.push(b'"');
+    for ch in text.chars() {
+        match ch {
+            '"' => out.extend_from_slice(br#"\""#),
+            '\\' => out.extend_from_slice(br#"\\"#),
+            '/' if opts.escape_forward_slashes => out.extend_from_slice(br#"\/"#),
+            '\u{08}' => out.extend_from_slice(br#"\b"#),
+            '\u{0c}' => out.extend_from_slice(br#"\f"#),
+            '\n' => out.extend_from_slice(br#"\n"#),
+            '\r' => out.extend_from_slice(br#"\r"#),
+            '\t' => out.extend_from_slice(br#"\t"#),
+            v if v < '\u{20}' || (opts.uescape && !v.is_ascii()) => {
+                for unit in v.encode_utf16(&mut [0; 2]) {
+                    write!(out, "\\u{unit:04x}").expect("write Vec");
+                }
+            }
+            v => {
+                let mut buf = [0u8; 4];
+                out.extend_from_slice(v.encode_utf8(&mut buf).as_bytes());
+            }
+        }
+    }
+    out.push(b'"');
+    Ok(())
+}
+
+fn write_small_int(out: &mut Vec<u8>, val: i64) {
+    let mut digits = [0u8; 20];
+    let mut off = digits.len();
+    let mut mag = val.unsigned_abs();
+    loop {
+        off -= 1;
+        digits[off] = b'0' + (mag % 10) as u8;
+        mag /= 10;
+        if mag == 0 {
+            break;
+        }
+    }
+    if val < 0 {
+        off -= 1;
+        digits[off] = b'-';
+    }
+    out.extend_from_slice(&digits[off..]);
+}
+
+enum EncodeErr {
+    InvalidEjson(RawWord),
+    InvalidString(RawWord),
+    InvalidMemberKey(RawWord),
+}
+
+enum EncFrame {
+    Value {
+        word: RawWord,
+        indent: usize,
+    },
+    ArrayRest {
+        tail: RawWord,
+        indent: usize,
+    },
+    ObjMembers {
+        pairs: std::vec::IntoIter<(RawWord, RawWord)>,
+        first: bool,
+        indent: usize,
+        parent: RawWord,
+    },
+    AfterKey {
+        indent: usize,
+        val: RawWord,
+    },
+}
+
+fn encode_key_bytes(
+    env: &CoreBifEnv<'_, '_, '_>,
+    read: &TurnRead<'_, '_>,
+    kw: RawWord,
+    opts: &CoreEncodeOpts,
+    out: &mut Vec<u8>,
+) -> Result<(), EncodeErr> {
+    if let Some(s) = kw.as_small() {
+        out.push(b'"');
+        write_small_int(out, s);
+        out.push(b'"');
+        return Ok(());
+    }
+    if let Some(aid) = kw.as_atom() {
+        let s = env
+            .atoms
+            .resolve(aid)
+            .ok_or(EncodeErr::InvalidMemberKey(kw))?;
+        return write_json_str(out, opts, s.as_bytes()).map_err(|()| EncodeErr::InvalidString(kw));
+    }
+    if let Some(bv) = read_binary(read, read.brand(kw)) {
+        return write_json_str(out, opts, bv.as_slice()).map_err(|()| EncodeErr::InvalidString(kw));
+    }
+    if kw.tag() == TAG_BOXED {
+        let s = read.space_slice(kw.0);
+        let idx = kw.ptr_index();
+        if let Some(hdr) = s.get(idx).map(|w| w.0) {
+            match hdr & HDR_SUBTAG_MASK {
+                HDR_BIG_INT => {
+                    let (neg, limbs) = read_bigint_limbs(read, read.brand(kw))
+                        .ok_or(EncodeErr::InvalidMemberKey(kw))?;
+                    let sign = if neg { Sign::Minus } else { Sign::Plus };
+                    let num = NumBigInt::from_slice(
+                        sign,
+                        &limbs
+                            .iter()
+                            .flat_map(|&l| [l as u32, (l >> 32) as u32])
+                            .collect::<Vec<u32>>(),
+                    );
+                    out.push(b'"');
+                    out.extend_from_slice(num.to_str_radix(10).as_bytes());
+                    out.push(b'"');
+                    return Ok(());
+                }
+                HDR_FLOAT => {
+                    let bits = s.get(idx + 1).ok_or(EncodeErr::InvalidMemberKey(kw))?.0;
+                    let f = f64::from_bits(bits);
+                    if !f.is_finite() {
+                        return Err(EncodeErr::InvalidMemberKey(kw));
+                    }
+                    let v = if f == 0.0 { 0.0 } else { f };
+                    out.push(b'"');
+                    out.extend_from_slice(dreamvm_term::format_float(v).as_bytes());
+                    out.push(b'"');
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
+    }
+    Err(EncodeErr::InvalidMemberKey(kw))
+}
+
+fn run_encode_ejson(
+    env: &CoreBifEnv<'_, '_, '_>,
+    root: RawWord,
+    opts: &CoreEncodeOpts,
+) -> Result<Vec<u8>, EncodeErr> {
+    let read = env.turn_read();
+    let mut out = Vec::with_capacity(128);
+    let mut stack = vec![EncFrame::Value {
+        word: root,
+        indent: 0,
+    }];
+
+    while let Some(frame) = stack.pop() {
+        match frame {
+            EncFrame::AfterKey { indent, val } => {
+                if opts.pretty {
+                    out.extend_from_slice(b" : ");
+                } else {
+                    out.push(b':');
+                }
+                stack.push(EncFrame::Value { word: val, indent });
+            }
+            EncFrame::ObjMembers {
+                mut pairs,
+                first,
+                indent,
+                parent,
+            } => {
+                if let Some((kw, vw)) = pairs.next() {
+                    if !first {
+                        out.push(b',');
+                    }
+                    if opts.pretty {
+                        out.push(b'\n');
+                        out.resize(out.len() + (indent + 1) * 2, b' ');
+                    }
+                    stack.push(EncFrame::ObjMembers {
+                        pairs,
+                        first: false,
+                        indent,
+                        parent,
+                    });
+                    stack.push(EncFrame::AfterKey {
+                        indent: indent + 1,
+                        val: vw,
+                    });
+                    encode_key_bytes(env, &read, kw, opts, &mut out)?;
+                } else {
+                    if !first && opts.pretty {
+                        out.push(b'\n');
+                        out.resize(out.len() + indent * 2, b' ');
+                    }
+                    out.push(b'}');
+                }
+            }
+            EncFrame::ArrayRest { tail, indent } => {
+                if tail.is_nil() {
+                    if opts.pretty {
+                        out.push(b'\n');
+                        out.resize(out.len() + indent * 2, b' ');
+                    }
+                    out.push(b']');
+                } else if tail.tag() == TAG_CONS {
+                    let (h, t) = read
+                        .as_cons(read.brand(tail))
+                        .ok_or(EncodeErr::InvalidEjson(tail))?;
+                    out.push(b',');
+                    if opts.pretty {
+                        out.push(b'\n');
+                        out.resize(out.len() + (indent + 1) * 2, b' ');
+                    }
+                    stack.push(EncFrame::ArrayRest {
+                        tail: t.raw(),
+                        indent,
+                    });
+                    stack.push(EncFrame::Value {
+                        word: h.raw(),
+                        indent: indent + 1,
+                    });
+                } else {
+                    return Err(EncodeErr::InvalidEjson(tail));
+                }
+            }
+            EncFrame::Value { word, indent } => {
+                if let Some(s) = word.as_small() {
+                    write_small_int(&mut out, s);
+                } else if word.is_nil() {
+                    out.extend_from_slice(b"[]");
+                } else if let Some(aid) = word.as_atom() {
+                    let s = env
+                        .atoms
+                        .resolve(aid)
+                        .ok_or(EncodeErr::InvalidEjson(word))?;
+                    match s.as_str() {
+                        "true" | "false" | "null" => out.extend_from_slice(s.as_bytes()),
+                        "nil" if opts.use_nil => out.extend_from_slice(b"null"),
+                        other => {
+                            write_json_str(&mut out, opts, other.as_bytes())
+                                .map_err(|()| EncodeErr::InvalidString(word))?;
+                        }
+                    }
+                } else if word.tag() == TAG_CONS {
+                    let (h, t) = read
+                        .as_cons(read.brand(word))
+                        .ok_or(EncodeErr::InvalidEjson(word))?;
+                    out.push(b'[');
+                    if opts.pretty {
+                        out.push(b'\n');
+                        out.resize(out.len() + (indent + 1) * 2, b' ');
+                    }
+                    stack.push(EncFrame::ArrayRest {
+                        tail: t.raw(),
+                        indent,
+                    });
+                    stack.push(EncFrame::Value {
+                        word: h.raw(),
+                        indent: indent + 1,
+                    });
+                } else if word.tag() == TAG_TUPLE {
+                    // EJSON `{Proplist}` object representation (`{[ {K, V}, ... ]}`)
+                    let bw = read.brand(word);
+                    if read.tuple_arity(bw) != Some(1) {
+                        return Err(EncodeErr::InvalidEjson(word));
+                    }
+                    let mut cur = read
+                        .tuple_element_1based(bw, 1)
+                        .ok_or(EncodeErr::InvalidEjson(word))?
+                        .raw();
+                    let mut pairs = Vec::new();
+                    while cur.tag() == TAG_CONS {
+                        let (item, next) = read
+                            .as_cons(read.brand(cur))
+                            .ok_or(EncodeErr::InvalidEjson(word))?;
+                        if item.raw().tag() != TAG_TUPLE || read.tuple_arity(item) != Some(2) {
+                            return Err(EncodeErr::InvalidEjson(item.raw()));
+                        }
+                        let k = read
+                            .tuple_element_1based(item, 1)
+                            .ok_or(EncodeErr::InvalidEjson(word))?
+                            .raw();
+                        let v = read
+                            .tuple_element_1based(item, 2)
+                            .ok_or(EncodeErr::InvalidEjson(word))?
+                            .raw();
+                        pairs.push((k, v));
+                        cur = next.raw();
+                    }
+                    if !cur.is_nil() {
+                        return Err(EncodeErr::InvalidEjson(word));
+                    }
+                    out.push(b'{');
+                    stack.push(EncFrame::ObjMembers {
+                        pairs: pairs.into_iter(),
+                        first: true,
+                        indent,
+                        parent: word,
+                    });
+                } else if let Some(bv) = read_binary(&read, read.brand(word)) {
+                    write_json_str(&mut out, opts, bv.as_slice())
+                        .map_err(|()| EncodeErr::InvalidString(word))?;
+                } else if word.tag() == TAG_BOXED {
+                    let s = read.space_slice(word.0);
+                    let idx = word.ptr_index();
+                    let hdr = s.get(idx).ok_or(EncodeErr::InvalidEjson(word))?.0;
+                    match hdr & HDR_SUBTAG_MASK {
+                        HDR_FLATMAP | HDR_HAMT_NODE => {
+                            let pairs = collect_map_pairs(&read, word);
+                            out.push(b'{');
+                            stack.push(EncFrame::ObjMembers {
+                                pairs: pairs.into_iter(),
+                                first: true,
+                                indent,
+                                parent: word,
+                            });
+                        }
+                        HDR_FLOAT => {
+                            let bits = s.get(idx + 1).ok_or(EncodeErr::InvalidEjson(word))?.0;
+                            let f = f64::from_bits(bits);
+                            if !f.is_finite() {
+                                return Err(EncodeErr::InvalidEjson(word));
+                            }
+                            let v = if f == 0.0 { 0.0 } else { f };
+                            out.extend_from_slice(dreamvm_term::format_float(v).as_bytes());
+                        }
+                        HDR_BIG_INT => {
+                            let (neg, limbs) = read_bigint_limbs(&read, read.brand(word))
+                                .ok_or(EncodeErr::InvalidEjson(word))?;
+                            let sign = if neg { Sign::Minus } else { Sign::Plus };
+                            let num = NumBigInt::from_slice(
+                                sign,
+                                &limbs
+                                    .iter()
+                                    .flat_map(|&l| [l as u32, (l >> 32) as u32])
+                                    .collect::<Vec<u32>>(),
+                            );
+                            out.extend_from_slice(num.to_str_radix(10).as_bytes());
+                        }
+                        _ => return Err(EncodeErr::InvalidEjson(word)),
+                    }
+                } else {
+                    return Err(EncodeErr::InvalidEjson(word));
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn encode_impl<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    doc_w: RawWord,
+    opts: CoreEncodeOpts,
+) -> BifRet<'call> {
+    match run_encode_ejson(env, doc_w, &opts) {
+        Ok(bytes) => {
+            let bin_w = alloc_binary_raw(&mut env.ctx.heap, &bytes);
+            BifRet::ok(BifVal::from_raw_unchecked_call(bin_w))
+        }
+        Err(err) => {
+            let (tag_str, offender) = match err {
+                EncodeErr::InvalidEjson(w) => ("invalid_ejson", w),
+                EncodeErr::InvalidString(w) => ("invalid_string", w),
+                EncodeErr::InvalidMemberKey(w) => ("invalid_object_member_key", w),
+            };
+            let tag = RawWord::atom(env.atoms.intern(tag_str));
+            let reason = alloc_tuple(env, &[tag, offender]);
+            raise_cold_raw(ExcClass::Error, reason)
+        }
+    }
+}
+
+fn decode_impl<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    input_w: RawWord,
+    opts: CoreDecodeOpts,
+) -> BifRet<'call> {
+    let bytes = {
+        let read = env.turn_read();
+        match flatten_iodata_jiffy(&read, input_w) {
+            Ok(b) => b,
+            Err(false) => {
+                let fc = RawWord::atom(env.atoms.intern("function_clause"));
+                return raise_cold_raw(ExcClass::Error, fc);
+            }
+            Err(true) => return BifRet::err(BifErr::BadArg),
+        }
+    };
+
+    let mut parser = Parser::new_arena(opts.dedupe_keys);
+    let mut arena = Vec::new();
+    let mut stack: Vec<RawWord> = Vec::new();
+
+    loop {
+        match parser.step_arena(&bytes, &mut arena) {
+            Ok(ArenaStep::Finished) => break,
+            Ok(ArenaStep::Event(ev)) => match ev {
+                ArenaEvent::Scalar(sc) => {
+                    let w = match sc {
+                        ArenaScalar::Null => RawWord::atom(opts.null_atom),
+                        ArenaScalar::True => RawWord::atom(ATOM_TRUE),
+                        ArenaScalar::False => RawWord::atom(ATOM_FALSE),
+                        ArenaScalar::Int(n) => from_i64(&mut env.ctx.heap, n),
+                        ArenaScalar::Float(f) => alloc_float(env, f),
+                        ArenaScalar::String(sl) => {
+                            alloc_binary_raw(&mut env.ctx.heap, sl.as_bytes(&arena))
+                        }
+                        ArenaScalar::BigInt(sl) => {
+                            let Some(bw) = alloc_bigint_decimal(env, sl.as_bytes(&arena)) else {
+                                return BifRet::err(BifErr::SystemLimit);
+                            };
+                            bw
+                        }
+                        ArenaScalar::OutOfRange(sl) => {
+                            let tag = RawWord::atom(env.atoms.intern("range"));
+                            let txt = alloc_binary_raw(&mut env.ctx.heap, sl.as_bytes(&arena));
+                            let reason = alloc_tuple(env, &[tag, txt]);
+                            return raise_cold_raw(ExcClass::Error, reason);
+                        }
+                    };
+                    stack.push(w);
+                }
+                ArenaEvent::Key(sl) => {
+                    let kw = alloc_binary_raw(&mut env.ctx.heap, sl.as_bytes(&arena));
+                    stack.push(kw);
+                }
+                ArenaEvent::CloseArray { len } => {
+                    let Some(start) = stack.len().checked_sub(len) else {
+                        return BifRet::err(BifErr::BadArg);
+                    };
+                    let mut list = RawWord::nil();
+                    for &item in stack[start..].iter().rev() {
+                        list = alloc_cons(env, item, list);
+                    }
+                    stack.truncate(start);
+                    stack.push(list);
+                }
+                ArenaEvent::CloseObject { pairs, keep } => {
+                    let count = pairs * 2;
+                    let Some(start) = stack.len().checked_sub(count) else {
+                        return BifRet::err(BifErr::BadArg);
+                    };
+                    let mut kv = Vec::with_capacity(pairs);
+                    for i in 0..pairs {
+                        let kept = keep
+                            .as_ref()
+                            .is_none_or(|flags| flags.get(i).copied().unwrap_or(true));
+                        if kept {
+                            let k = stack[start + i * 2];
+                            let v = stack[start + i * 2 + 1];
+                            kv.push((k, v));
+                        }
+                    }
+                    stack.truncate(start);
+                    let obj_w = if opts.return_maps {
+                        let Some(mw) = build_map_from_pairs(env, kv) else {
+                            return BifRet::err(BifErr::SystemLimit);
+                        };
+                        mw
+                    } else {
+                        let mut prop = RawWord::nil();
+                        for (k, v) in kv.into_iter().rev() {
+                            let pair = alloc_tuple(env, &[k, v]);
+                            prop = alloc_cons(env, pair, prop);
+                        }
+                        alloc_tuple(env, &[prop])
+                    };
+                    stack.push(obj_w);
+                }
+            },
+            Err(Failure::Syntax { position, kind }) => {
+                let pos_w = from_i64(&mut env.ctx.heap, position as i64);
+                let kind_w = RawWord::atom(env.atoms.intern(kind));
+                let reason = alloc_tuple(env, &[pos_w, kind_w]);
+                return raise_cold_raw(ExcClass::Error, reason);
+            }
+            Err(Failure::Allocation) => return BifRet::err(BifErr::SystemLimit),
+        }
+    }
+
+    let trailer_pos = match parser.finish(&bytes, opts.return_trailer) {
+        Ok(tp) => tp,
+        Err(Failure::Syntax { position, kind }) => {
+            let pos_w = from_i64(&mut env.ctx.heap, position as i64);
+            let kind_w = RawWord::atom(env.atoms.intern(kind));
+            let reason = alloc_tuple(env, &[pos_w, kind_w]);
+            return raise_cold_raw(ExcClass::Error, reason);
+        }
+        Err(Failure::Allocation) => return BifRet::err(BifErr::SystemLimit),
+    };
+
+    let Some(res_w) = stack.pop() else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    if let Some(pos) = trailer_pos {
+        let tag = RawWord::atom(env.atoms.intern("has_trailer"));
+        let tr = alloc_binary_raw(&mut env.ctx.heap, &bytes[pos..]);
+        let tup = alloc_tuple(env, &[tag, res_w, tr]);
+        BifRet::ok(BifVal::from_raw_unchecked_call(tup))
+    } else {
+        BifRet::ok(BifVal::from_raw_unchecked_call(res_w))
+    }
+}
+
+fn cbif_jiffy_encode_1<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let [doc] = args else {
+        return BifRet::err(BifErr::BadArity);
+    };
+    encode_impl(env, doc.raw(), CoreEncodeOpts::default())
+}
+
+fn cbif_jiffy_encode_2<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let [doc, opts_v] = args else {
+        return BifRet::err(BifErr::BadArity);
+    };
+    let Some(opts) = parse_encode_opts(env, opts_v.raw()) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    encode_impl(env, doc.raw(), opts)
+}
+
+fn cbif_jiffy_decode_1<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let [input] = args else {
+        return BifRet::err(BifErr::BadArity);
+    };
+    let opts = CoreDecodeOpts {
+        return_maps: false,
+        return_trailer: false,
+        dedupe_keys: false,
+        null_atom: env.atoms.intern("null"),
+    };
+    decode_impl(env, input.raw(), opts)
+}
+
+fn cbif_jiffy_decode_2<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let [input, opts_v] = args else {
+        return BifRet::err(BifErr::BadArity);
+    };
+    let opts = match parse_decode_opts(env, opts_v.raw()) {
+        Ok(o) => o,
+        Err(DecodeOptParseErr::NotAList) => {
+            let fc = RawWord::atom(env.atoms.intern("function_clause"));
+            return raise_cold_raw(ExcClass::Error, fc);
+        }
+        Err(DecodeOptParseErr::BadArg) => return BifRet::err(BifErr::BadArg),
+    };
+    decode_impl(env, input.raw(), opts)
+}
+
+macro_rules! submit_jiffy {
+    ($name:literal, $arity:literal, $func:ident) => {
+        inventory::submit! {
+            CoreBifRegistration {
+                module: "jiffy",
+                function: $name,
+                arity: $arity,
+                base_cost: 10,
+                capability: None,
+                is_public: true,
+                wants_process: false,
+                func: $func,
+                native_impl: env!("CARGO_PKG_NAME"),
+                origin: concat!(module_path!(), "::", stringify!($func)),
+            }
+        }
+    };
+}
+
+submit_jiffy!("encode", 1, cbif_jiffy_encode_1);
+submit_jiffy!("encode", 2, cbif_jiffy_encode_2);
+submit_jiffy!("decode", 1, cbif_jiffy_decode_1);
+submit_jiffy!("decode", 2, cbif_jiffy_decode_2);
+
+/// Link anchor retaining all 4 `jiffy` `CoreBifRegistration`s in the assembled VM.
+#[doc(hidden)]
+#[must_use]
+pub fn core_bif_link_anchor() -> usize {
+    let fns = [
+        cbif_jiffy_encode_1 as *const (),
+        cbif_jiffy_encode_2 as *const (),
+        cbif_jiffy_decode_1 as *const (),
+        cbif_jiffy_decode_2 as *const (),
+    ];
+    core::hint::black_box(fns).len()
+}

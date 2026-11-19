@@ -4127,6 +4127,20 @@ pub fn dispatch_process_v1<'call>(
     ret
 }
 
+/// Raises an arbitrary `RawWord` exception reason (already allocated in `ctx.heap`) via the
+/// `%rax == 0x67D` cold-outcome side-slot (`0 B` overhead on normal value/fast-error paths).
+#[cold]
+#[inline(never)]
+pub fn raise_cold_raw<'call>(class: ExcClass, reason_raw: RawWord) -> BifRet<'call> {
+    stash_pending_cold_outcome(Box::new(BifColdOutcome::Exception {
+        class,
+        reason_detached_or_raw: CompatExceptionReason::Raw(reason_raw),
+        culprit_idx: None,
+        spec: None,
+    }));
+    CompatOutcome::cold_bif_ret()
+}
+
 /// Uniform `CoreBifFn` adapter dispatching a [`CompatV1BifKind`] over [`CoreBifEnv`].
 #[inline(always)]
 pub fn dispatch_v1_as_core_bif<'ctx, 'call, 'vm>(
@@ -4135,15 +4149,16 @@ pub fn dispatch_v1_as_core_bif<'ctx, 'call, 'vm>(
     kind: CompatV1BifKind,
     host: Option<&mut dyn CompatProcessBifHost>,
 ) -> BifRet<'call> {
+    let res_ref = ResourceTableRef::Shared(env.resources);
     match kind {
         CompatV1BifKind::Stateless(func) => {
-            dispatch_stateless_v1(env.ctx, env.atoms, ResourceTableRef::None, args, None, func)
+            dispatch_stateless_v1(env.ctx, env.atoms, res_ref, args, None, func)
         }
         CompatV1BifKind::Process(func) => match host {
             Some(h) => dispatch_process_v1(
                 env.ctx,
                 env.atoms,
-                ResourceTableRef::None,
+                res_ref,
                 env.self_pid,
                 h,
                 args,
@@ -4155,7 +4170,7 @@ pub fn dispatch_v1_as_core_bif<'ctx, 'call, 'vm>(
                 dispatch_process_v1(
                     env.ctx,
                     env.atoms,
-                    ResourceTableRef::None,
+                    res_ref,
                     env.self_pid,
                     &mut standalone,
                     args,

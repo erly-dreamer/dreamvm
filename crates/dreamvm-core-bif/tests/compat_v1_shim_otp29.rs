@@ -396,13 +396,7 @@ fn cold_outcome_variants_exception_yield_trap_mailbox_exit_apply() {
                 })
             }
             let ets = EtsRegistry::new();
-            let mut env = CoreBifEnv {
-                ctx,
-                self_pid: RawWord::local_pid(0, 1, 1),
-                atoms: &atoms,
-                ets: &ets,
-                bad_culprit: RawWord::NIL,
-            };
+            let mut env = CoreBifEnv::with_defaults(ctx, RawWord::local_pid(0, 1, 1), &atoms, &ets);
             let ret = dispatch_v1_as_core_bif(
                 &mut env,
                 &[],
@@ -1164,13 +1158,7 @@ fn process_bif_host_and_uniform_core_bif_dispatch() {
     owner
         .with_bif_ctx(|ctx| {
             let ets = EtsRegistry::new();
-            let mut env = CoreBifEnv {
-                ctx,
-                atoms: &atoms,
-                self_pid: pid,
-                ets: &ets,
-                bad_culprit: RawWord::nil(),
-            };
+            let mut env = CoreBifEnv::with_defaults(ctx, pid, &atoms, &ets);
 
             let ret_proc = dispatch_v1_as_core_bif(
                 &mut env,

@@ -49,7 +49,7 @@ pub fn bif_hash_equals_nif_2_selected<'call>(
     }
 }
 
-fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+pub(crate) fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
     debug_assert_eq!(left.len(), right.len());
     let mut difference = 0_u8;
     for (a, b) in left.iter().zip(right) {

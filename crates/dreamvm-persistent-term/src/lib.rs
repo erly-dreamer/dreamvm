@@ -33,8 +33,12 @@
 //! before publication. The final version assignment performs no semantic
 //! work and cannot fail.
 
+#[doc(hidden)]
+pub mod core_bifs;
 pub mod dispatch;
 mod store;
 
+#[doc(hidden)]
+pub use core_bifs::core_bif_link_anchor;
 pub use dispatch::{BIF_REGISTRY, BifFn};
 pub use store::{PersistentTermTable, ResidentPutNewOutcome};

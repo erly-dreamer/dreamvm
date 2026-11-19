@@ -61,8 +61,13 @@
 
 pub mod argon2id;
 pub mod bcrypt;
+#[doc(hidden)]
+pub mod core_bifs;
 pub mod nif;
 pub mod scrypt;
+
+#[doc(hidden)]
+pub use core_bifs::core_bif_link_anchor;
 
 pub use argon2id::{Argon2idParams, hash_argon2id, verify_argon2id};
 pub use bcrypt::{hash_bcrypt, verify_bcrypt};

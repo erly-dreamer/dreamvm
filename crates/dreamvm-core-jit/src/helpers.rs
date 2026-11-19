@@ -1424,7 +1424,23 @@ pub extern "C" fn rt_exec_complex(
                 *env.save_cursor = 0;
                 Ok(pc + 1)
             }
-            x if x == Opcode::BNop as u8 => Ok(pc + 1),
+            x if x == Opcode::BNop as u8 => {
+                if insn.flags_u8() == 1 {
+                    let mut r_left = reds;
+                    let res = dreamvm_core_exec::beam_ops::eval_nif_start_with_kernel(
+                        env,
+                        pc,
+                        &mut r_left,
+                        insn.a16() as usize,
+                        insn.imm_u32() as usize,
+                        kctx,
+                    );
+                    *env.reductions_left = r_left;
+                    res.map(|opt| opt.unwrap_or(pc + 1))
+                } else {
+                    Ok(pc + 1)
+                }
+            }
             x if x == Opcode::TrapYield as u8 => {
                 *env.pc = (pc + 1) as u32;
                 Err(TurnOutcome::TRAP)

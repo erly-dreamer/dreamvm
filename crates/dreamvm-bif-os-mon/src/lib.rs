@@ -80,8 +80,13 @@
 //! they fall through to OTP bytecode and reach the native workers through
 //! the ordinary client/server path.
 
+#[doc(hidden)]
+pub mod core_bifs;
 pub mod disksup;
 pub mod dispatch;
+
+#[doc(hidden)]
+pub use core_bifs::core_bif_link_anchor;
 pub mod nif;
 pub mod proc;
 pub mod util;

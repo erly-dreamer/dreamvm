@@ -12,7 +12,12 @@
 //! runtime integration seam and owns no scheduler, loader, or I/O.
 
 mod access;
+#[doc(hidden)]
+pub mod core_bifs;
 mod from_list;
+
+#[doc(hidden)]
+pub use core_bifs::core_bif_link_anchor;
 mod iteration;
 mod next;
 

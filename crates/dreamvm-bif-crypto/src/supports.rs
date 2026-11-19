@@ -63,7 +63,7 @@ fn cached_atom(slot: &'static OnceLock<Atom>, s: &'static str) -> Atom {
         .clone()
 }
 
-fn hash_atoms() -> Vec<Atom> {
+pub(crate) fn hash_atoms() -> Vec<Atom> {
     // Mirrors the algorithms wired in the selected hash NIFs.
     // v0.6: blake2b, blake2s, md4, shake128, shake256 added.
     //
@@ -120,7 +120,7 @@ fn hash_atoms() -> Vec<Atom> {
         .collect()
 }
 
-fn cipher_atoms() -> Vec<Atom> {
+pub(crate) fn cipher_atoms() -> Vec<Atom> {
     // Every atom here is backed by a real `crypto_one_time` /
     // `crypto_one_time_aead` path in cipher.rs -- no phantom capabilities.
     //   aes_{128,192,256}_{cbc,ctr,ecb,cfb8,cfb128,ofb}: block + stream modes
@@ -205,7 +205,7 @@ fn cipher_atoms() -> Vec<Atom> {
     atoms
 }
 
-fn mac_atoms() -> Vec<Atom> {
+pub(crate) fn mac_atoms() -> Vec<Atom> {
     // v0.6: cmac and poly1305 added.
     static A: OnceLock<Atom> = OnceLock::new();
     static B: OnceLock<Atom> = OnceLock::new();
@@ -217,7 +217,7 @@ fn mac_atoms() -> Vec<Atom> {
     ]
 }
 
-fn public_key_atoms() -> Vec<Atom> {
+pub(crate) fn public_key_atoms() -> Vec<Atom> {
     // `ecdsa` and `rsa`: backed directly by `crypto:sign/{4,5}` +
     // `crypto:verify/{5,6}`, the encryption pair `crypto:public_encrypt/4` +
     // `crypto:private_decrypt/4`, and the legacy pair `crypto:private_encrypt/4`
@@ -289,7 +289,7 @@ fn public_key_atoms() -> Vec<Atom> {
     v
 }
 
-fn curve_atoms() -> Vec<Atom> {
+pub(crate) fn curve_atoms() -> Vec<Atom> {
     // P-256 is the TLS-1.3 gate atom (`secp256r1` is its NIST/SEC name).
     // secp256r1 + secp384r1 + secp521r1 (p256/p384/p521) and secp256k1 (k256,
     // Koblitz) are crate-backed for both ECDH (`crypto:generate_key`/`compute_key`)
@@ -323,7 +323,7 @@ fn curve_atoms() -> Vec<Atom> {
     v
 }
 
-fn rsa_opt_atoms() -> Vec<Atom> {
+pub(crate) fn rsa_opt_atoms() -> Vec<Atom> {
     // OTP 29.0.5 (probed live, mise-pinned) returns:
     //   [rsa_pkcs1_pss_padding, rsa_pss_saltlen, rsa_mgf1_md,
     //    rsa_pkcs1_oaep_padding, rsa_oaep_label, rsa_oaep_md,
@@ -379,7 +379,7 @@ fn rsa_opt_atoms() -> Vec<Atom> {
     options
 }
 
-fn kem_atoms() -> Vec<Atom> {
+pub(crate) fn kem_atoms() -> Vec<Atom> {
     // ML-KEM (FIPS 203 post-quantum KEM), backed by `crypto:generate_key(mlkem*,
     // [])` + `crypto:encapsulate_key/2` + `crypto:decapsulate_key/3` in
     // `mlkem.rs` (RustCrypto `ml-kem`, byte-exact with OTP 29.0.5 -- see the

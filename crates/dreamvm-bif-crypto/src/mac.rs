@@ -28,7 +28,7 @@ use sm3::Sm3;
 const DIRECT_TEXT_MAX: usize = 20_000;
 
 #[derive(Clone, Copy, Debug)]
-enum MacFailure {
+pub(crate) enum MacFailure {
     Badarg,
     Error,
     Allocation,
@@ -239,7 +239,7 @@ pub fn bif_mac_nif_4_selected<'call>(
     }
 }
 
-fn compute_mac(
+pub(crate) fn compute_mac(
     mac_type: &str,
     subtype: &str,
     key: &[u8],

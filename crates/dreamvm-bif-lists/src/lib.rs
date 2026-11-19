@@ -10,8 +10,13 @@
 //! integration seam with no scheduler, loader, or I/O.
 
 mod construction;
+#[doc(hidden)]
+pub mod core_bifs;
 mod search;
 mod sequence;
+
+#[doc(hidden)]
+pub use core_bifs::core_bif_link_anchor;
 
 use dreamvm_bif_traits::{ExceptionSpec, NativeCall, NativeOutcome};
 

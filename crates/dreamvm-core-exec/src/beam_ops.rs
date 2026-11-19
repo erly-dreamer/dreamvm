@@ -182,7 +182,13 @@ pub fn eval_type_test(heap: &RegionOwner, kind: TypeTestKind, val: RawWord) -> b
                     TypeTestKind::Integer => sub == HDR_BIG_INT,
                     TypeTestKind::Float => sub == HDR_FLOAT,
                     TypeTestKind::Number => sub == HDR_FLOAT || sub == HDR_BIG_INT,
-                    TypeTestKind::Reference => sub == HDR_LOCAL_REF,
+                    TypeTestKind::Reference => {
+                        sub == HDR_LOCAL_REF
+                            || sub == dreamvm_core_word::HDR_COLD_HANDLE
+                            || (sub == dreamvm_core_word::HDR_EXTERNAL_ID
+                                && dreamvm_core_word::HeaderWord(hdr_w.0).flags()
+                                    == dreamvm_core_word::erly_bridge::EXT_ID_KIND_REF)
+                    }
                     TypeTestKind::Map => sub == HDR_FLATMAP || sub == HDR_HAMT_NODE,
                     TypeTestKind::Function => sub == HDR_CLOSURE,
                     TypeTestKind::Bitstr => {
@@ -605,6 +611,278 @@ pub fn eval_body_unop(
     }
 }
 
+/// Failure returned when invoking a `CoreBifRegistry` slot.
+#[derive(Clone, Copy, Debug)]
+pub enum CoreBifFailure {
+    Fast(BifErr, RawWord),
+    Cold {
+        class_atom: u32,
+        reason: RawWord,
+        is_nif_error: bool,
+    },
+}
+
+fn alloc_ascii_charlist_in_heap(heap: &mut dreamvm_core_heap::HeapMut<'_>, s: &str) -> RawWord {
+    let mut list = RawWord::nil();
+    for b in s.bytes().rev() {
+        let head = RawWord::small(i64::from(b));
+        let top = heap.young_top;
+        if let Some(dst) = heap.young.get_mut(top..top + 2) {
+            dst[0] = head;
+            dst[1] = list;
+            heap.young_top = top + 2;
+            list = RawWord::direct(TAG_CONS, SPACE_YOUNG, top);
+        } else {
+            list = heap.overflow_mut().alloc_cons(head, list);
+        }
+    }
+    list
+}
+
+fn alloc_tuple_in_heap(heap: &mut dreamvm_core_heap::HeapMut<'_>, elems: &[RawWord]) -> RawWord {
+    if elems.is_empty() {
+        return RawWord::EMPTY_TUPLE;
+    }
+    let need = 1 + elems.len();
+    let top = heap.young_top;
+    if let Some(dst) = heap.young.get_mut(top..top + need) {
+        dst[0] = RawWord::tuple_header(elems.len());
+        dst[1..].copy_from_slice(elems);
+        heap.young_top = top + need;
+        RawWord::direct(TAG_TUPLE, SPACE_YOUNG, top)
+    } else {
+        heap.overflow_mut().alloc_tuple(elems)
+    }
+}
+
+fn materialize_cold_exception_in_heap(
+    ctx: &mut dreamvm_core_bif::BifCtx<'_>,
+    atoms: &AtomTable,
+    args_raw: &[RawWord],
+    class: dreamvm_core_bif::compat_v1_shim::ExcClass,
+    reason: dreamvm_core_bif::compat_v1_shim::CompatExceptionReason,
+    culprit_idx: Option<u16>,
+    spec: Option<dreamvm_core_bif::compat_v1_shim::CompatExceptionSpec>,
+) -> CoreBifFailure {
+    use dreamvm_core_bif::compat_v1_shim::{CompatExceptionReason, CompatExceptionSpec, ExcClass};
+    let mut class_atom = match class {
+        ExcClass::Error => ATOM_ERROR,
+        ExcClass::Exit => ATOM_EXIT,
+        ExcClass::Throw => ATOM_THROW,
+    };
+    let is_nif_error = matches!(
+        spec,
+        Some(CompatExceptionSpec::NifError | CompatExceptionSpec::CryptoNifError { .. })
+    );
+    let culprit = culprit_idx
+        .and_then(|i| args_raw.get(i as usize).copied())
+        .unwrap_or(RawWord::nil());
+
+    let reason_word = match reason {
+        CompatExceptionReason::Raw(w) => w,
+        CompatExceptionReason::Detached(slab) => slab
+            .copy_into_heap(&mut ctx.heap)
+            .unwrap_or(RawWord::atom(ATOM_BADARG)),
+        CompatExceptionReason::Badfield {
+            module_atom,
+            record_atom,
+            field_raw,
+        } => {
+            let badfield = atoms.intern("badfield");
+            let mn = alloc_tuple_in_heap(
+                &mut ctx.heap,
+                &[RawWord::atom(module_atom), RawWord::atom(record_atom)],
+            );
+            let inner = alloc_tuple_in_heap(&mut ctx.heap, &[mn, field_raw]);
+            alloc_tuple_in_heap(&mut ctx.heap, &[RawWord::atom(badfield), inner])
+        }
+        CompatExceptionReason::UserRaise { reason_arg, .. } => args_raw
+            .get(reason_arg)
+            .copied()
+            .unwrap_or(RawWord::atom(ATOM_BADARG)),
+        CompatExceptionReason::None => match spec {
+            Some(CompatExceptionSpec::Badarith) => RawWord::atom(ATOM_BADARITH),
+            Some(CompatExceptionSpec::FunctionClause) => {
+                RawWord::atom(atoms.intern("function_clause"))
+            }
+            Some(CompatExceptionSpec::SystemLimit) => RawWord::atom(atoms.intern("system_limit")),
+            Some(CompatExceptionSpec::ErrorName(name)) => RawWord::atom(atoms.intern(name)),
+            Some(CompatExceptionSpec::ExitBadarg) => {
+                class_atom = ATOM_EXIT;
+                RawWord::atom(ATOM_BADARG)
+            }
+            Some(CompatExceptionSpec::Badmap) => {
+                alloc_tuple_in_heap(&mut ctx.heap, &[RawWord::atom(ATOM_BADMAP), culprit])
+            }
+            Some(CompatExceptionSpec::Badrecord) => {
+                alloc_tuple_in_heap(&mut ctx.heap, &[RawWord::atom(ATOM_BADRECORD), culprit])
+            }
+            Some(CompatExceptionSpec::CryptoNifError {
+                file,
+                kind,
+                line,
+                message,
+                ..
+            }) => {
+                let kind_atom = RawWord::atom(atoms.intern(kind));
+                let file_list = alloc_ascii_charlist_in_heap(&mut ctx.heap, file);
+                let loc = alloc_tuple_in_heap(&mut ctx.heap, &[file_list, RawWord::small(line)]);
+                let msg_list = alloc_ascii_charlist_in_heap(&mut ctx.heap, message);
+                alloc_tuple_in_heap(&mut ctx.heap, &[kind_atom, loc, msg_list])
+            }
+            _ => RawWord::atom(ATOM_BADARG),
+        },
+    };
+
+    CoreBifFailure::Cold {
+        class_atom,
+        reason: reason_word,
+        is_nif_error,
+    }
+}
+
+fn eval_core_bif_slot(
+    env: &mut InterpTurnEnv<'_, '_>,
+    atoms: &AtomTable,
+    slot: usize,
+    args_raw: &[RawWord],
+) -> Option<Result<RawWord, CoreBifFailure>> {
+    use dreamvm_core_bif::compat_v1_shim::{
+        BifColdOutcome, CompatOutcome, CoreYieldStep, take_pending_cold_outcome,
+    };
+    use dreamvm_core_bif::registry::{
+        fallback_ets_registry, fallback_persistent_term_table, fallback_resource_table,
+    };
+
+    let (ets_ref, res_ref, pt_ref) = match env.code_server {
+        Some(cs) => (&cs.ets, &cs.resources, &cs.persistent_terms),
+        None => (
+            fallback_ets_registry(),
+            fallback_resource_table(),
+            fallback_persistent_term_table(),
+        ),
+    };
+    let self_pid = env.self_pid;
+    let (res, overflow) =
+        env.heap
+            .with_bif_ctx(|ctx| -> Option<Result<RawWord, CoreBifFailure>> {
+                let mut bif_args = [dreamvm_core_bif::BifVal::nil(); NUM_X_REGS];
+                let n = args_raw.len().min(NUM_X_REGS);
+                for i in 0..n {
+                    bif_args[i] = ctx.brand_raw(args_raw[i]);
+                }
+                let mut cenv = CoreBifEnv {
+                    ctx,
+                    self_pid,
+                    atoms,
+                    ets: ets_ref,
+                    resources: res_ref,
+                    persistent_terms: pt_ref,
+                    bad_culprit: RawWord::nil(),
+                };
+                let ret = CoreBifRegistry::call(slot, &mut cenv, &bif_args[..n]);
+                if ret == CompatOutcome::cold_bif_ret() {
+                    let Some(cold) = take_pending_cold_outcome() else {
+                        return Some(Err(CoreBifFailure::Fast(BifErr::BadArg, RawWord::nil())));
+                    };
+                    match *cold {
+                        BifColdOutcome::NotHandled => return None,
+                        BifColdOutcome::Exception {
+                            class,
+                            reason_detached_or_raw,
+                            culprit_idx,
+                            spec,
+                        } => {
+                            return Some(Err(materialize_cold_exception_in_heap(
+                                cenv.ctx,
+                                atoms,
+                                args_raw,
+                                class,
+                                reason_detached_or_raw,
+                                culprit_idx,
+                                spec,
+                            )));
+                        }
+                        BifColdOutcome::Yield(mut cont) => {
+                            let mut tmp_res =
+                                dreamvm_core_heap::cold_resources::ColdResourceTable::new();
+                            for _ in 0..100_000 {
+                                match cont.step(cenv.ctx, atoms, &mut tmp_res, 4_000) {
+                                    CoreYieldStep::Yielded { .. }
+                                    | CoreYieldStep::BudgetExhausted { .. } => continue,
+                                    CoreYieldStep::Complete { result, .. } => {
+                                        return Some(Ok(result));
+                                    }
+                                    CoreYieldStep::Exception {
+                                        class,
+                                        reason,
+                                        spec,
+                                        ..
+                                    } => {
+                                        return Some(Err(materialize_cold_exception_in_heap(
+                                            cenv.ctx, atoms, args_raw, class, reason, None, spec,
+                                        )));
+                                    }
+                                    CoreYieldStep::TrapFuture { .. } => {
+                                        return Some(Err(CoreBifFailure::Fast(
+                                            BifErr::BadArg,
+                                            RawWord::nil(),
+                                        )));
+                                    }
+                                }
+                            }
+                            return Some(Err(CoreBifFailure::Fast(
+                                BifErr::SystemLimit,
+                                RawWord::nil(),
+                            )));
+                        }
+                        _ => {
+                            return Some(Err(CoreBifFailure::Fast(BifErr::BadArg, RawWord::nil())));
+                        }
+                    }
+                }
+                match ret.into_result() {
+                    Ok(v) => Some(Ok(v.raw())),
+                    Err(e) => Some(Err(CoreBifFailure::Fast(e, cenv.bad_culprit))),
+                }
+            })?;
+
+    match res? {
+        Ok(mut val) => {
+            if let Some(ov) = overflow {
+                env.saved_words.push(val);
+                gc_turn_roots(env, Some(&ov), 0);
+                val = env.saved_words.pop().unwrap_or(val);
+            }
+            Some(Ok(val))
+        }
+        Err(CoreBifFailure::Fast(err, mut culprit)) => {
+            if let Some(ov) = overflow {
+                env.saved_words.push(culprit);
+                gc_turn_roots(env, Some(&ov), 0);
+                culprit = env.saved_words.pop().unwrap_or(culprit);
+            }
+            Some(Err(CoreBifFailure::Fast(err, culprit)))
+        }
+        Err(CoreBifFailure::Cold {
+            class_atom,
+            mut reason,
+            is_nif_error,
+        }) => {
+            if let Some(ov) = overflow {
+                env.saved_words.push(reason);
+                gc_turn_roots(env, Some(&ov), 0);
+                reason = env.saved_words.pop().unwrap_or(reason);
+            }
+            Some(Err(CoreBifFailure::Cold {
+                class_atom,
+                reason,
+                is_nif_error,
+            }))
+        }
+    }
+}
+
 /// Resolves `(mod_atom, fun_atom, arity)` through `16 B` `BifIC` (`O(1)` atomic load on hit)
 /// into `CoreBifRegistry`'s zero-`dyn` static function pointer table (`CORE_BIF_TABLE`).
 pub fn try_eval_core_bif_ic(
@@ -614,7 +892,7 @@ pub fn try_eval_core_bif_ic(
     arity: u8,
     args_raw: &[RawWord],
     bif_ic: Option<&BifIC>,
-) -> Option<Result<RawWord, (BifErr, RawWord)>> {
+) -> Option<Result<RawWord, CoreBifFailure>> {
     let atoms = env.atoms?;
     // OTP 29 `beam_ssa_bsm` passes live `HDR_MATCH_CTX` (`t_bs_matchable`) directly to
     // `byte_size/1`, `bit_size/1`, `is_binary/1`, and `is_bitstring/1` without `bs_get_tail`!
@@ -653,7 +931,10 @@ pub fn try_eval_core_bif_ic(
             return None;
         }
         if fname == "term_to_binary" && (arity == 1 || arity == 2) {
-            return Some(eval_term_to_binary_with_funs(env, atoms, arity, args_raw));
+            return Some(
+                eval_term_to_binary_with_funs(env, atoms, arity, args_raw)
+                    .map_err(|(e, c)| CoreBifFailure::Fast(e, c)),
+            );
         }
     }
     let slot = if let Some(ic) = bif_ic {
@@ -669,53 +950,7 @@ pub fn try_eval_core_bif_ic(
         CoreBifRegistry::resolve_atoms(atoms, mod_atom, fun_atom, arity)?
     };
 
-    let empty_ets;
-    let ets_ref: &dreamvm_core_heap::ets::EtsRegistry = match env.code_server {
-        Some(cs) => &cs.ets,
-        None => {
-            empty_ets = dreamvm_core_heap::ets::EtsRegistry::new();
-            &empty_ets
-        }
-    };
-    let self_pid = env.self_pid;
-    let (res, overflow) = env.heap.with_bif_ctx(|ctx| {
-        let mut bif_args = [dreamvm_core_bif::BifVal::nil(); NUM_X_REGS];
-        let n = args_raw.len().min(NUM_X_REGS);
-        for i in 0..n {
-            bif_args[i] = ctx.brand_raw(args_raw[i]);
-        }
-        let mut cenv = CoreBifEnv {
-            ctx,
-            self_pid,
-            atoms,
-            ets: ets_ref,
-            bad_culprit: RawWord::nil(),
-        };
-        let ret = CoreBifRegistry::call(slot, &mut cenv, &bif_args[..n]);
-        match ret.into_result() {
-            Ok(v) => Ok(v.raw()),
-            Err(e) => Err((e, cenv.bad_culprit)),
-        }
-    })?;
-
-    match res {
-        Ok(mut val) => {
-            if let Some(ov) = overflow {
-                env.saved_words.push(val);
-                gc_turn_roots(env, Some(&ov), 0);
-                val = env.saved_words.pop().unwrap_or(val);
-            }
-            Some(Ok(val))
-        }
-        Err((err, mut culprit)) => {
-            if let Some(ov) = overflow {
-                env.saved_words.push(culprit);
-                gc_turn_roots(env, Some(&ov), 0);
-                culprit = env.saved_words.pop().unwrap_or(culprit);
-            }
-            Some(Err((err, culprit)))
-        }
-    }
+    eval_core_bif_slot(env, atoms, slot, args_raw)
 }
 
 pub fn bif_err_to_reason_word(
@@ -768,11 +1003,18 @@ pub fn eval_bif_site_with_kernel(
     ) {
         return match core_res {
             Ok(val) => Ok(val),
-            Err((err, culprit)) => {
+            Err(CoreBifFailure::Fast(err, culprit)) => {
                 if site.fail_pc != NO_FAIL_PC {
                     Err(RawWord::atom(ATOM_BADARG))
                 } else {
                     Err(bif_err_to_reason_word(env, err, culprit))
+                }
+            }
+            Err(CoreBifFailure::Cold { reason, .. }) => {
+                if site.fail_pc != NO_FAIL_PC {
+                    Err(RawWord::atom(ATOM_BADARG))
+                } else {
+                    Err(reason)
                 }
             }
         };
@@ -808,6 +1050,11 @@ pub fn eval_bif_site_with_kernel(
         ("is_record", 2) => eval_is_record2(env, args_buf[0], args_buf[1]).map_err(RawWord::atom),
         ("is_record", 3) => {
             eval_is_record3(env, args_buf[0], args_buf[1], args_buf[2]).map_err(RawWord::atom)
+        }
+        ("module_loaded", 1) => eval_module_loaded(env, args_buf[0]).map_err(RawWord::atom),
+        ("function_exported", 3) => {
+            eval_function_exported(env, args_buf[0], args_buf[1], args_buf[2])
+                .map_err(RawWord::atom)
         }
         _ => eval_erlang_op_bif(env, f_name, site.arity, args_buf[0], args_buf[1])
             .map_err(RawWord::atom),
@@ -1391,8 +1638,11 @@ pub fn error_info_module_for(
         return None;
     }
     match atoms.and_then(|a| a.resolve(mod_atom)).as_deref()? {
-        "erlang" | "erts_internal" => Some("erl_erts_errors"),
-        "binary" | "ets" | "lists" | "maps" | "math" | "unicode" => Some("erl_stdlib_errors"),
+        "erlang" | "erts_internal" | "persistent_term" => Some("erl_erts_errors"),
+        "os" => Some("erl_kernel_errors"),
+        "binary" | "ets" | "lists" | "maps" | "math" | "re" | "unicode" => {
+            Some("erl_stdlib_errors")
+        }
         _ => None,
     }
 }
@@ -2278,6 +2528,165 @@ pub fn dispatch_mfa_with_ic<'code>(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn raise_core_bif_failure(
+    env: &mut InterpTurnEnv<'_, '_>,
+    pc: usize,
+    reds: u32,
+    failure: CoreBifFailure,
+    mod_atom: u32,
+    fun_atom: u32,
+    args_copy: &mut [RawWord],
+    arity_u: usize,
+) -> Result<Option<usize>, TurnOutcome> {
+    match failure {
+        CoreBifFailure::Fast(err, culprit) => {
+            let base = env.saved_words.len();
+            env.saved_words.extend_from_slice(&args_copy[..arity_u]);
+            let reason = bif_err_to_reason_word(env, err, culprit);
+            args_copy[..arity_u].copy_from_slice(&env.saved_words[base..]);
+            env.saved_words.truncate(base);
+            let em = error_info_module_for(env.atoms, mod_atom, reason);
+            raise_bif_error_with_frame(
+                env,
+                pc,
+                reds,
+                reason,
+                mod_atom,
+                fun_atom,
+                &args_copy[..arity_u],
+                em,
+            )
+            .map(Some)
+        }
+        CoreBifFailure::Cold {
+            class_atom,
+            reason,
+            is_nif_error,
+        } => {
+            if class_atom == ATOM_ERROR {
+                let em = if is_nif_error {
+                    None
+                } else {
+                    error_info_module_for(env.atoms, mod_atom, reason)
+                };
+                raise_bif_error_with_frame(
+                    env,
+                    pc,
+                    reds,
+                    reason,
+                    mod_atom,
+                    fun_atom,
+                    &args_copy[..arity_u],
+                    em,
+                )
+                .map(Some)
+            } else {
+                raise_beam_error(env, pc, reds, class_atom, reason).map(Some)
+            }
+        }
+    }
+}
+
+/// Evaluates `nif_start` (`Opcode::BNop` with `flags == 1`) at the entry of a `.beam` NIF stub.
+/// If a public or `PrivateNif` `CoreBifRegistry` entry exists for `(module.name_atom, fun_atom, arity)`,
+/// executes it natively (with `O(1)` `BifIC` slot caching) and returns immediately (`is_tail = true`);
+/// otherwise falls through (`pc + 1`) to the compiler-emitted `erlang:nif_error(undef)` stub.
+pub fn eval_nif_start_with_kernel(
+    env: &mut InterpTurnEnv<'_, '_>,
+    pc: usize,
+    reds: &mut u32,
+    func_idx: usize,
+    bif_ic_idx: usize,
+    kctx: Option<&mut KernelTurnCtx<'_>>,
+) -> Result<Option<usize>, TurnOutcome> {
+    let Some(atoms) = env.atoms else {
+        return Ok(Some(pc + 1));
+    };
+    let Some(fdesc) = env.module.functions.get(func_idx) else {
+        return Ok(Some(pc + 1));
+    };
+    let mod_atom = env.module.name_atom;
+    let fun_atom = fdesc.fun_atom;
+    let arity = fdesc.arity;
+    let bif_ic = env.module.bif_ics.get(bif_ic_idx);
+    let slot = if let Some(ic) = bif_ic {
+        match ic.probe_slot() {
+            Some(Some(s)) => s,
+            Some(None) => return Ok(Some(pc + 1)),
+            None => {
+                let resolved =
+                    CoreBifRegistry::resolve_nif_stub_atoms(atoms, mod_atom, fun_atom, arity);
+                ic.populate_slot(resolved);
+                let Some(s) = resolved else {
+                    return Ok(Some(pc + 1));
+                };
+                s
+            }
+        }
+    } else {
+        let Some(s) = CoreBifRegistry::resolve_nif_stub_atoms(atoms, mod_atom, fun_atom, arity)
+        else {
+            return Ok(Some(pc + 1));
+        };
+        s
+    };
+
+    let arity_u = (arity as usize).min(NUM_X_REGS);
+    let mut args_copy = [RawWord::nil(); NUM_X_REGS];
+    args_copy[..arity_u].copy_from_slice(&env.regs[..arity_u]);
+
+    let Some(core_res) = eval_core_bif_slot(env, atoms, slot, &args_copy[..arity_u]) else {
+        return Ok(Some(pc + 1));
+    };
+
+    *reds = reds.saturating_sub(1);
+    match core_res {
+        Ok(val) => {
+            if exceeds_max_heap_kill(env) {
+                *env.pc = pc as u32;
+                *env.reductions_left = *reds;
+                return Err(TurnOutcome::fault(FAULT_MAX_HEAP_KILLED));
+            }
+            finish_bif_call_return(env, pc, *reds, val, true, kctx)
+        }
+        Err(CoreBifFailure::Fast(err, culprit)) => {
+            let base = env.saved_words.len();
+            env.saved_words.extend_from_slice(&args_copy[..arity_u]);
+            let reason = bif_err_to_reason_word(env, err, culprit);
+            env.saved_words.push(reason);
+            let mut args_list = RawWord::nil();
+            for i in (0..arity_u).rev() {
+                let item = env.saved_words[base + i];
+                args_list = alloc_cons_gc(env, item, args_list);
+            }
+            let reason_reloc = env.saved_words[base + arity_u];
+            env.saved_words.truncate(base);
+            raise_caller_error_with_args(env, pc, *reds, reason_reloc, args_list, None).map(Some)
+        }
+        Err(CoreBifFailure::Cold {
+            class_atom, reason, ..
+        }) => {
+            if class_atom == ATOM_ERROR {
+                let base = env.saved_words.len();
+                env.saved_words.extend_from_slice(&args_copy[..arity_u]);
+                env.saved_words.push(reason);
+                let mut args_list = RawWord::nil();
+                for i in (0..arity_u).rev() {
+                    let item = env.saved_words[base + i];
+                    args_list = alloc_cons_gc(env, item, args_list);
+                }
+                let reason_reloc = env.saved_words[base + arity_u];
+                env.saved_words.truncate(base);
+                raise_caller_error_with_args(env, pc, *reds, reason_reloc, args_list, None)
+                    .map(Some)
+            } else {
+                raise_beam_error(env, pc, *reds, class_atom, reason).map(Some)
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn dispatch_mfa_with_ic_kernel<'code>(
     env: &mut InterpTurnEnv<'_, 'code>,
     pc: usize,
@@ -2314,25 +2723,16 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                     }
                     finish_bif_call_return(env, pc, *reds, val, is_tail, kctx)
                 }
-                Err((err, culprit)) => {
-                    let base = env.saved_words.len();
-                    env.saved_words.extend_from_slice(&args_copy[..arity_u]);
-                    let reason = bif_err_to_reason_word(env, err, culprit);
-                    args_copy[..arity_u].copy_from_slice(&env.saved_words[base..]);
-                    env.saved_words.truncate(base);
-                    let em = error_info_module_for(env.atoms, mod_atom, reason);
-                    raise_bif_error_with_frame(
-                        env,
-                        pc,
-                        *reds,
-                        reason,
-                        mod_atom,
-                        fun_atom,
-                        &args_copy[..arity_u],
-                        em,
-                    )
-                    .map(Some)
-                }
+                Err(failure) => raise_core_bif_failure(
+                    env,
+                    pc,
+                    *reds,
+                    failure,
+                    mod_atom,
+                    fun_atom,
+                    &mut args_copy,
+                    arity_u,
+                ),
             };
         }
     }
@@ -2609,6 +3009,18 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                     Err(handler_or_out) => handler_or_out.map(Some),
                 };
             }
+            ("loaded", 0) => {
+                *reds = reds.saturating_sub(1);
+                let val = eval_erlang_loaded(env);
+                return finish_bif_call_return(env, pc, *reds, val, is_tail, kctx);
+            }
+            ("get_module_info", 1) | ("get_module_info", 2) => {
+                *reds = reds.saturating_sub(1);
+                return match eval_get_module_info(env, pc, *reds, mod_atom, fun_atom, arity) {
+                    Ok(val) => finish_bif_call_return(env, pc, *reds, val, is_tail, kctx),
+                    Err(handler_or_out) => handler_or_out.map(Some),
+                };
+            }
             _ => {
                 if let Some(kc) = kctx.as_deref_mut()
                     && let Some(kres) =
@@ -2635,6 +3047,23 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                 Err(handler_or_out) => handler_or_out.map(Some),
             };
         }
+        if mname == "code" && fname == "is_module_native" && arity == 1 {
+            *reds = reds.saturating_sub(1);
+            if env.regs[0].as_atom().is_none() {
+                return raise_bif_error_with_frame(
+                    env,
+                    pc,
+                    *reds,
+                    RawWord::atom(ATOM_BADARG),
+                    mod_atom,
+                    fun_atom,
+                    &[env.regs[0]],
+                    None,
+                )
+                .map(Some);
+            }
+            return finish_bif_call_return(env, pc, *reds, bool_word(false), is_tail, kctx);
+        }
         if mname == "records"
             && let Some(rres) = eval_records_bif(env, pc, *reds, fname.as_str(), arity)
         {
@@ -2648,23 +3077,41 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
 
     if env.atoms.and_then(|t| t.resolve(mod_atom)).as_deref() == Some("erts_internal")
         && let Some(fname) = env.atoms.and_then(|t| t.resolve(fun_atom))
-        && let Some(kc) = kctx.as_deref_mut()
-        && let Some(kres) = crate::trace_ops::try_eval_trace_or_reg_bif(
-            env,
-            kc,
-            pc,
-            reds,
-            "erts_internal",
-            fname.as_str(),
-            arity,
-        )
     {
-        *reds = reds.saturating_sub(1);
-        return match kres {
-            Ok(val) => finish_bif_call_return(env, pc, *reds, val, is_tail, kctx),
-            Err(Ok(handler_pc)) => Ok(Some(handler_pc)),
-            Err(Err(turn_out)) => Err(turn_out),
-        };
+        if fname == "erase_persistent_terms" && arity == 0 {
+            *reds = reds.saturating_sub(1);
+            if let Some(cs) = env.code_server {
+                cs.persistent_terms.erase_all();
+            } else {
+                dreamvm_core_bif::registry::fallback_persistent_term_table().erase_all();
+            }
+            return finish_bif_call_return(
+                env,
+                pc,
+                *reds,
+                RawWord::atom(dreamvm_core_word::ATOM_OK),
+                is_tail,
+                kctx,
+            );
+        }
+        if let Some(kc) = kctx.as_deref_mut()
+            && let Some(kres) = crate::trace_ops::try_eval_trace_or_reg_bif(
+                env,
+                kc,
+                pc,
+                reds,
+                "erts_internal",
+                fname.as_str(),
+                arity,
+            )
+        {
+            *reds = reds.saturating_sub(1);
+            return match kres {
+                Ok(val) => finish_bif_call_return(env, pc, *reds, val, is_tail, kctx),
+                Err(Ok(handler_pc)) => Ok(Some(handler_pc)),
+                Err(Err(turn_out)) => Err(turn_out),
+            };
+        }
     }
 
     // Check `CoreBifRegistry` (populates `bif_ic` on first resolution for `O(1)` future hits!).
@@ -2689,25 +3136,16 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                     }
                     finish_bif_call_return(env, pc, *reds, val, is_tail, kctx)
                 }
-                Err((err, culprit)) => {
-                    let base = env.saved_words.len();
-                    env.saved_words.extend_from_slice(&args_copy[..arity_u]);
-                    let reason = bif_err_to_reason_word(env, err, culprit);
-                    args_copy[..arity_u].copy_from_slice(&env.saved_words[base..]);
-                    env.saved_words.truncate(base);
-                    let em = error_info_module_for(env.atoms, mod_atom, reason);
-                    raise_bif_error_with_frame(
-                        env,
-                        pc,
-                        *reds,
-                        reason,
-                        mod_atom,
-                        fun_atom,
-                        &args_copy[..arity_u],
-                        em,
-                    )
-                    .map(Some)
-                }
+                Err(failure) => raise_core_bif_failure(
+                    env,
+                    pc,
+                    *reds,
+                    failure,
+                    mod_atom,
+                    fun_atom,
+                    &mut args_copy,
+                    arity_u,
+                ),
             };
         }
     }
@@ -4705,13 +5143,13 @@ fn eval_term_to_binary_with_funs(
     arity: u8,
     args_raw: &[RawWord],
 ) -> Result<RawWord, (BifErr, RawWord)> {
-    let empty_ets;
-    let ets_ref: &dreamvm_core_heap::ets::EtsRegistry = match env.code_server {
-        Some(cs) => &cs.ets,
-        None => {
-            empty_ets = dreamvm_core_heap::ets::EtsRegistry::new();
-            &empty_ets
-        }
+    let (ets_ref, res_ref, pt_ref) = match env.code_server {
+        Some(cs) => (&cs.ets, &cs.resources, &cs.persistent_terms),
+        None => (
+            dreamvm_core_bif::registry::fallback_ets_registry(),
+            dreamvm_core_bif::registry::fallback_resource_table(),
+            dreamvm_core_bif::registry::fallback_persistent_term_table(),
+        ),
     };
     let self_pid = env.self_pid;
     let cur_mod = env.module;
@@ -4756,6 +5194,8 @@ fn eval_term_to_binary_with_funs(
                 self_pid,
                 atoms,
                 ets: ets_ref,
+                resources: res_ref,
+                persistent_terms: pt_ref,
                 bad_culprit: RawWord::nil(),
             };
             let ret = term_to_binary_with_fun_resolver(&mut cenv, term, opts, Some(&resolver));
@@ -4793,13 +5233,23 @@ fn alloc_ascii_charlist_gc(env: &mut InterpTurnEnv<'_, '_>, s: &str) -> RawWord 
     list
 }
 
-fn is_valid_nif_path_list(heap: &RegionOwner, w: RawWord) -> bool {
-    let Some(items) = unpack_proper_list(heap, w) else {
-        return false;
-    };
-    items
-        .iter()
-        .all(|x| x.as_small().is_some_and(|v| (0..=0x10FFFF).contains(&v)))
+fn decode_nif_path_list(heap: &RegionOwner, w: RawWord) -> Option<String> {
+    let items = unpack_proper_list(heap, w)?;
+    let mut out = String::with_capacity(items.len());
+    for x in items {
+        let cp = x.as_small()?;
+        let ch = u32::try_from(cp).ok().and_then(char::from_u32)?;
+        out.push(ch);
+    }
+    Some(out)
+}
+
+fn nif_path_basename(path: &str) -> &str {
+    let file = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    file.strip_suffix(".so")
+        .or_else(|| file.strip_suffix(".dll"))
+        .or_else(|| file.strip_suffix(".dylib"))
+        .unwrap_or(file)
 }
 
 fn eval_load_nif(
@@ -4827,7 +5277,7 @@ fn eval_load_nif(
         return Ok(alloc_tuple_gc(env, &[RawWord::atom(ATOM_ERROR), inner]));
     }
     let path_w = env.regs[0];
-    if !is_valid_nif_path_list(env.heap, path_w) {
+    let Some(path_str) = decode_nif_path_list(env.heap, path_w) else {
         return Err(raise_beam_error(
             env,
             pc,
@@ -4835,11 +5285,549 @@ fn eval_load_nif(
             ATOM_ERROR,
             RawWord::atom(ATOM_BADARG),
         ));
+    };
+    let basename = nif_path_basename(&path_str);
+    if basename == "prim_tty" {
+        let reload = RawWord::atom(atoms.intern("reload"));
+        let ptty = RawWord::atom(atoms.intern("prim_tty"));
+        let inner = alloc_tuple_gc(env, &[reload, ptty]);
+        return Ok(alloc_tuple_gc(env, &[RawWord::atom(ATOM_ERROR), inner]));
+    }
+    let cur_mod_name = atoms.resolve(env.module.name_atom);
+    let intercepted = matches!(
+        basename,
+        "crypto"
+            | "zstd"
+            | "zlib"
+            | "asn1rt_nif"
+            | "bcrypt_nif"
+            | "argon2_nif"
+            | "jiffy"
+            | "os_mon"
+            | "net"
+            | "prim_socket"
+    ) || cur_mod_name
+        .as_deref()
+        .is_some_and(CoreBifRegistry::has_module_nifs);
+    if intercepted {
+        return Ok(RawWord::atom(dreamvm_core_word::ATOM_OK));
     }
     let detail = alloc_ascii_charlist_gc(env, "Failed to load NIF library: file not found");
     let load_failed = RawWord::atom(atoms.intern("load_failed"));
     let inner = alloc_tuple_gc(env, &[load_failed, detail]);
     Ok(alloc_tuple_gc(env, &[RawWord::atom(ATOM_ERROR), inner]))
+}
+
+const OTP29_PRELOADED_MODULES: &[&str] = &[
+    "persistent_term",
+    "counters",
+    "atomics",
+    "erts_dirty_process_signal_handler",
+    "erts_trace_cleaner",
+    "erts_literal_area_collector",
+    "erl_tracer",
+    "erts_internal",
+    "erlang",
+    "erl_prim_loader",
+    "prim_zip",
+    "prim_net",
+    "prim_socket",
+    "socket_registry",
+    "zlib",
+    "prim_file",
+    "prim_inet",
+    "prim_eval",
+    "prim_buffer",
+    "init",
+    "erl_init",
+    "erts_code_purger",
+];
+
+#[inline]
+fn is_preloaded_module_name(name: &str) -> bool {
+    OTP29_PRELOADED_MODULES.contains(&name)
+}
+
+fn is_erlang_runtime_builtin_export(fname: &str, arity: u8) -> bool {
+    matches!(
+        (fname, arity),
+        ("apply", 2 | 3)
+            | ("error", 1..=3)
+            | ("nif_error", 1 | 2)
+            | ("raise", 3)
+            | ("throw", 1)
+            | ("exit", 1 | 2)
+            | ("put", 2)
+            | ("get", 0 | 1)
+            | ("erase", 0 | 1)
+            | ("garbage_collect", 0 | 1)
+            | ("load_nif", 2)
+            | ("system_info", 1)
+            | ("statistics", 1)
+            | ("fun_info", 1 | 2)
+            | ("fun_to_list", 1)
+            | ("loaded", 0)
+            | ("pre_loaded", 0)
+            | ("module_loaded", 1)
+            | ("function_exported", 3)
+            | ("get_module_info", 1 | 2)
+            | ("self", 0)
+            | ("node", 0 | 1)
+            | ("nodes", 0 | 1)
+            | ("spawn", 1 | 3)
+            | ("spawn_link", 1 | 3)
+            | ("spawn_monitor", 1 | 3)
+            | ("spawn_opt", 2 | 4)
+            | ("link", 1)
+            | ("unlink", 1)
+            | ("monitor", 2 | 3)
+            | ("demonitor", 1 | 2)
+            | ("alias", 0 | 1)
+            | ("unalias", 1)
+            | ("register", 2)
+            | ("unregister", 1)
+            | ("whereis", 1)
+            | ("registered", 0)
+            | ("processes", 0)
+            | ("is_process_alive", 1)
+            | ("process_info", 1 | 2)
+            | ("process_flag", 2 | 3)
+            | ("group_leader", 0 | 2)
+            | ("send", 2 | 3)
+            | ("send_after", 3 | 4)
+            | ("start_timer", 3 | 4)
+            | ("cancel_timer", 1 | 2)
+            | ("read_timer", 1 | 2)
+            | ("make_ref", 0)
+            | ("yield", 0)
+            | ("hibernate", 3)
+            | ("halt", 0..=2)
+            | ("is_integer", 1 | 3)
+            | ("is_float", 1)
+            | ("is_number", 1)
+            | ("is_atom", 1)
+            | ("is_boolean", 1)
+            | ("is_binary", 1)
+            | ("is_bitstring", 1)
+            | ("is_list", 1)
+            | ("is_tuple", 1)
+            | ("is_map", 1)
+            | ("is_pid", 1)
+            | ("is_port", 1)
+            | ("is_reference", 1)
+            | ("is_function", 1 | 2)
+            | ("is_record", 1..=3)
+            | ("abs", 1)
+            | ("trunc", 1)
+            | ("round", 1)
+            | ("floor", 1)
+            | ("ceil", 1)
+            | ("float", 1)
+            | ("hd", 1)
+            | ("tl", 1)
+            | ("length", 1)
+            | ("size", 1)
+            | ("tuple_size", 1)
+            | ("byte_size", 1)
+            | ("bit_size", 1)
+            | ("map_size", 1)
+            | ("map_get", 2)
+            | ("is_map_key", 2)
+            | ("element", 2)
+            | ("setelement", 3)
+            | ("make_tuple", 2 | 3)
+            | ("append_element", 2)
+            | ("insert_element", 3)
+            | ("delete_element", 2)
+            | ("tuple_to_list", 1)
+            | ("list_to_tuple", 1)
+            | ("max", 2)
+            | ("min", 2)
+            | ("not", 1)
+            | ("and", 2)
+            | ("or", 2)
+            | ("xor", 2)
+            | ("+", 1 | 2)
+            | ("-", 1 | 2)
+            | ("*", 2)
+            | ("/", 2)
+            | ("div", 2)
+            | ("rem", 2)
+            | ("band", 2)
+            | ("bor", 2)
+            | ("bxor", 2)
+            | ("bsl", 2)
+            | ("bsr", 2)
+            | ("bnot", 1)
+            | ("==", 2)
+            | ("/=", 2)
+            | ("=:=", 2)
+            | ("=/=", 2)
+            | ("<", 2)
+            | ("=<", 2)
+            | (">", 2)
+            | (">=", 2)
+            | ("++", 2)
+            | ("--", 2)
+            | ("!", 2)
+    )
+}
+
+fn eval_module_loaded(env: &InterpTurnEnv<'_, '_>, mod_w: RawWord) -> Result<RawWord, u32> {
+    let Some(m_atom) = mod_w.as_atom() else {
+        return Err(ATOM_BADARG);
+    };
+    let loaded = m_atom == env.module.name_atom
+        || env
+            .code_server
+            .is_some_and(|cs| cs.get_active(m_atom).is_some())
+        || env
+            .atoms
+            .and_then(|a| a.resolve(m_atom))
+            .is_some_and(|s| is_preloaded_module_name(&s));
+    Ok(bool_word(loaded))
+}
+
+fn eval_function_exported(
+    env: &InterpTurnEnv<'_, '_>,
+    mod_w: RawWord,
+    fun_w: RawWord,
+    arity_w: RawWord,
+) -> Result<RawWord, u32> {
+    let (Some(m_atom), Some(f_atom), Some(ar_i)) =
+        (mod_w.as_atom(), fun_w.as_atom(), arity_w.as_small())
+    else {
+        return Err(ATOM_BADARG);
+    };
+    if !(0..=255).contains(&ar_i) {
+        return Ok(bool_word(false));
+    }
+    let ar = ar_i as u8;
+    let Some(atoms) = env.atoms else {
+        return Ok(bool_word(false));
+    };
+    let Some(m_str) = atoms.resolve(m_atom) else {
+        return Ok(bool_word(false));
+    };
+    let Some(f_str) = atoms.resolve(f_atom) else {
+        return Ok(bool_word(false));
+    };
+    let yes = CoreBifRegistry::resolve_by_names(&m_str, &f_str, ar).is_some()
+        || (m_str == "erlang" && is_erlang_runtime_builtin_export(&f_str, ar))
+        || (m_atom == env.module.name_atom && env.module.find_export(f_atom, ar).is_some())
+        || env
+            .code_server
+            .is_some_and(|cs| cs.resolve_export(m_atom, f_atom, ar).is_some());
+    Ok(bool_word(yes))
+}
+
+fn eval_erlang_loaded(env: &mut InterpTurnEnv<'_, '_>) -> RawWord {
+    let Some(atoms) = env.atoms else {
+        return RawWord::nil();
+    };
+    let mut mod_atoms: Vec<u32> = env
+        .code_server
+        .map_or_else(|| vec![env.module.name_atom], |cs| cs.loaded_module_atoms());
+    for &pre in OTP29_PRELOADED_MODULES {
+        let a = atoms.intern(pre);
+        if !mod_atoms.contains(&a) {
+            mod_atoms.push(a);
+        }
+    }
+    let mut list = RawWord::nil();
+    for ma in mod_atoms.into_iter().rev() {
+        list = alloc_cons_gc(env, RawWord::atom(ma), list);
+    }
+    list
+}
+
+fn alloc_bytes_bin_gc(env: &mut InterpTurnEnv<'_, '_>, bytes: &[u8]) -> RawWord {
+    let Some((mut bw, ov)) = env
+        .heap
+        .with_heap_mut(|h| dreamvm_core_heap::binary::alloc_binary_raw(h, bytes))
+    else {
+        return RawWord::nil();
+    };
+    if let Some(ov_ref) = ov {
+        env.saved_words.push(bw);
+        gc_turn_roots(env, Some(&ov_ref), 0);
+        bw = env.saved_words.pop().unwrap_or(bw);
+    }
+    bw
+}
+
+fn eval_get_module_info(
+    env: &mut InterpTurnEnv<'_, '_>,
+    pc: usize,
+    reds: u32,
+    mod_atom_bif: u32,
+    fun_atom_bif: u32,
+    arity: u8,
+) -> Result<RawWord, Result<usize, TurnOutcome>> {
+    let r0 = env.regs[0];
+    let r1 = env.regs[1];
+    let badarg_args: &[RawWord] = if arity == 1 { &[r0] } else { &[r0, r1] };
+    let Some(atoms) = env.atoms else {
+        return Err(raise_bif_error_with_frame(
+            env,
+            pc,
+            reds,
+            RawWord::atom(ATOM_BADARG),
+            mod_atom_bif,
+            fun_atom_bif,
+            badarg_args,
+            Some("erl_erts_errors"),
+        ));
+    };
+    let Some(target_m_atom) = r0.as_atom() else {
+        return Err(raise_bif_error_with_frame(
+            env,
+            pc,
+            reds,
+            RawWord::atom(ATOM_BADARG),
+            mod_atom_bif,
+            fun_atom_bif,
+            badarg_args,
+            Some("erl_erts_errors"),
+        ));
+    };
+    let Some(target_m_str) = atoms.resolve(target_m_atom) else {
+        return Err(raise_bif_error_with_frame(
+            env,
+            pc,
+            reds,
+            RawWord::atom(ATOM_BADARG),
+            mod_atom_bif,
+            fun_atom_bif,
+            badarg_args,
+            Some("erl_erts_errors"),
+        ));
+    };
+    let is_preloaded = is_preloaded_module_name(&target_m_str);
+    let loaded_mod_opt = if target_m_atom == env.module.name_atom {
+        Some((
+            env.module.md5,
+            env.module.attributes_lit,
+            env.module.compile_info_lit,
+            env.module
+                .exports_table
+                .iter()
+                .map(|e| (e.fun_atom, e.arity))
+                .collect::<Vec<_>>(),
+            env.module
+                .functions
+                .iter()
+                .map(|f| (f.fun_atom, u32::from(f.arity)))
+                .collect::<Vec<_>>(),
+        ))
+    } else {
+        env.code_server
+            .and_then(|cs| cs.get_active(target_m_atom))
+            .map(|m| {
+                (
+                    m.md5,
+                    m.attributes_lit,
+                    m.compile_info_lit,
+                    m.exports_table
+                        .iter()
+                        .map(|e| (e.fun_atom, e.arity))
+                        .collect::<Vec<_>>(),
+                    m.functions
+                        .iter()
+                        .map(|f| (f.fun_atom, u32::from(f.arity)))
+                        .collect::<Vec<_>>(),
+                )
+            })
+    };
+
+    if loaded_mod_opt.is_none() && !is_preloaded {
+        return Err(raise_bif_error_with_frame(
+            env,
+            pc,
+            reds,
+            RawWord::atom(ATOM_BADARG),
+            mod_atom_bif,
+            fun_atom_bif,
+            badarg_args,
+            Some("erl_erts_errors"),
+        ));
+    }
+
+    let keys: Vec<(u32, String)> = if arity == 1 {
+        ["module", "exports", "attributes", "compile", "md5"]
+            .into_iter()
+            .map(|k| (atoms.intern(k), k.to_owned()))
+            .collect()
+    } else {
+        let Some(ka) = r1.as_atom() else {
+            return Err(raise_bif_error_with_frame(
+                env,
+                pc,
+                reds,
+                RawWord::atom(ATOM_BADARG),
+                mod_atom_bif,
+                fun_atom_bif,
+                badarg_args,
+                Some("erl_erts_errors"),
+            ));
+        };
+        let Some(ks) = atoms.resolve(ka) else {
+            return Err(raise_bif_error_with_frame(
+                env,
+                pc,
+                reds,
+                RawWord::atom(ATOM_BADARG),
+                mod_atom_bif,
+                fun_atom_bif,
+                badarg_args,
+                Some("erl_erts_errors"),
+            ));
+        };
+        if !matches!(
+            ks.as_str(),
+            "module"
+                | "exports"
+                | "attributes"
+                | "compile"
+                | "md5"
+                | "functions"
+                | "nifs"
+                | "native"
+        ) {
+            return Err(raise_bif_error_with_frame(
+                env,
+                pc,
+                reds,
+                RawWord::atom(ATOM_BADARG),
+                mod_atom_bif,
+                fun_atom_bif,
+                badarg_args,
+                Some("erl_erts_errors"),
+            ));
+        }
+        vec![(ka, ks)]
+    };
+
+    let build_fa_list = |env: &mut InterpTurnEnv<'_, '_>,
+                         saved_prefix: &[RawWord],
+                         items: &[(u32, u32)]|
+     -> (RawWord, Vec<RawWord>) {
+        let base = env.saved_words.len();
+        env.saved_words.extend_from_slice(saved_prefix);
+        let mut list = RawWord::nil();
+        for &(fa, ar) in items.iter().rev() {
+            env.saved_words.push(list);
+            let tup = alloc_tuple_gc(env, &[RawWord::atom(fa), RawWord::small(i64::from(ar))]);
+            let tail = env.saved_words.pop().unwrap_or(RawWord::nil());
+            env.saved_words.push(tail);
+            env.saved_words.push(tup);
+            let t2 = env.saved_words.pop().unwrap_or(tup);
+            let tl2 = env.saved_words.pop().unwrap_or(tail);
+            list = alloc_cons_gc(env, t2, tl2);
+        }
+        let restored = env.saved_words[base..].to_vec();
+        env.saved_words.truncate(base);
+        (list, restored)
+    };
+
+    let preloaded_exports: Vec<(u32, u32)> = if loaded_mod_opt.is_none() {
+        let mut v: Vec<(u32, u32)> = CoreBifRegistry::public_exports_for_module(&target_m_str)
+            .into_iter()
+            .map(|(fn_name, ar)| (atoms.intern(fn_name), u32::from(ar)))
+            .collect();
+        if target_m_str == "erlang" {
+            for &(fn_name, ar) in &[
+                ("apply", 2u8),
+                ("apply", 3),
+                ("get_module_info", 1),
+                ("get_module_info", 2),
+                ("module_loaded", 1),
+                ("function_exported", 3),
+                ("loaded", 0),
+                ("system_info", 1),
+                ("statistics", 1),
+                ("self", 0),
+            ] {
+                let pair = (atoms.intern(fn_name), u32::from(ar));
+                if !v.contains(&pair) {
+                    v.push(pair);
+                }
+            }
+        }
+        v
+    } else {
+        Vec::new()
+    };
+
+    let mut built_pairs: Vec<RawWord> = Vec::with_capacity(keys.len());
+    for (ka, ks) in &keys {
+        let val = match ks.as_str() {
+            "module" => RawWord::atom(target_m_atom),
+            "native" => bool_word(false),
+            "nifs" => RawWord::nil(),
+            "attributes" => {
+                if is_preloaded {
+                    RawWord::nil()
+                } else {
+                    loaded_mod_opt.as_ref().map_or(RawWord::nil(), |m| m.1)
+                }
+            }
+            "compile" => {
+                if is_preloaded {
+                    RawWord::nil()
+                } else {
+                    loaded_mod_opt.as_ref().map_or(RawWord::nil(), |m| m.2)
+                }
+            }
+            "md5" => {
+                let md5 = loaded_mod_opt.as_ref().map_or([0u8; 16], |m| m.0);
+                let base = env.saved_words.len();
+                env.saved_words.extend_from_slice(&built_pairs);
+                let bw = alloc_bytes_bin_gc(env, &md5);
+                built_pairs.copy_from_slice(&env.saved_words[base..]);
+                env.saved_words.truncate(base);
+                bw
+            }
+            "exports" => {
+                let items = loaded_mod_opt
+                    .as_ref()
+                    .map_or(preloaded_exports.as_slice(), |m| m.3.as_slice());
+                let (lw, restored) = build_fa_list(env, &built_pairs, items);
+                built_pairs = restored;
+                lw
+            }
+            "functions" => {
+                let items = loaded_mod_opt
+                    .as_ref()
+                    .map_or(preloaded_exports.as_slice(), |m| m.4.as_slice());
+                let (lw, restored) = build_fa_list(env, &built_pairs, items);
+                built_pairs = restored;
+                lw
+            }
+            _ => RawWord::nil(),
+        };
+        if arity == 2 {
+            return Ok(val);
+        }
+        let base = env.saved_words.len();
+        env.saved_words.extend_from_slice(&built_pairs);
+        let pair = alloc_tuple_gc(env, &[RawWord::atom(*ka), val]);
+        built_pairs.copy_from_slice(&env.saved_words[base..]);
+        env.saved_words.truncate(base);
+        built_pairs.push(pair);
+    }
+
+    let base = env.saved_words.len();
+    env.saved_words.extend_from_slice(&built_pairs);
+    let mut out = RawWord::nil();
+    for i in (0..built_pairs.len()).rev() {
+        env.saved_words.push(out);
+        let p = env.saved_words[base + i];
+        let tail = env.saved_words.pop().unwrap_or(RawWord::nil());
+        out = alloc_cons_gc(env, p, tail);
+    }
+    env.saved_words.truncate(base);
+    Ok(out)
 }
 
 fn eval_system_info(
@@ -4856,7 +5844,44 @@ fn eval_system_info(
             RawWord::atom(ATOM_BADARG),
         ));
     };
-    let Some(key_str) = env.regs[0].as_atom().and_then(|a| atoms.resolve(a)) else {
+    let arg0 = env.regs[0];
+    if tuple_arity_of(env.heap, arg0) == Some(2) {
+        let tup_pair = env
+            .heap
+            .with_turn_read(arg0, |read, bw| {
+                Some((
+                    read.tuple_element_1based(bw, 1)?.raw(),
+                    read.tuple_element_1based(bw, 2)?.raw(),
+                ))
+            })
+            .flatten();
+        if let Some((k0, k1)) = tup_pair
+            && let (Some(s0), Some(s1)) = (
+                k0.as_atom().and_then(|a| atoms.resolve(a)),
+                k1.as_atom().and_then(|a| atoms.resolve(a)),
+            )
+        {
+            match (s0.as_str(), s1.as_str()) {
+                ("wordsize", "internal" | "external") => return Ok(RawWord::small(8)),
+                ("cpu_topology" | "internal_cpu_topology", "defined" | "detected" | "used") => {
+                    return Ok(RawWord::atom(ATOM_UNDEFINED));
+                }
+                ("memory_checker", "test_leak") => {
+                    return Ok(RawWord::atom(dreamvm_core_word::ATOM_OK));
+                }
+                ("memory_checker", "test_overflow") => return Ok(RawWord::small(0)),
+                _ => {}
+            }
+        }
+        return Err(raise_beam_error(
+            env,
+            pc,
+            reds,
+            ATOM_ERROR,
+            RawWord::atom(ATOM_BADARG),
+        ));
+    }
+    let Some(key_str) = arg0.as_atom().and_then(|a| atoms.resolve(a)) else {
         return Err(raise_beam_error(
             env,
             pc,
@@ -4869,11 +5894,144 @@ fn eval_system_info(
         "context_reductions" => RawWord::small(4000),
         "wordsize" => RawWord::small(8),
         "otp_release" => alloc_ascii_charlist_gc(env, "29"),
+        "version" => alloc_ascii_charlist_gc(env, "17.0.5"),
+        "system_version" => {
+            alloc_ascii_charlist_gc(env, "Erlang/OTP 29 [erts-17.0.5] [64-bit] [smp:2:2]\n")
+        }
+        "machine" => alloc_ascii_charlist_gc(env, "BEAM"),
+        "nif_version" => alloc_ascii_charlist_gc(env, "2.18"),
+        "driver_version" => alloc_ascii_charlist_gc(env, "3.3"),
+        "system_architecture" => alloc_ascii_charlist_gc(env, "x86_64-pc-linux-gnu"),
+        "compat_rel" => RawWord::small(29),
+        "emu_flavor" => RawWord::atom(atoms.intern("jit")),
+        "emu_type" | "build_type" => RawWord::atom(atoms.intern("opt")),
         "endian" => RawWord::atom(atoms.intern("little")),
-        "schedulers" | "schedulers_online" | "logical_processors" => RawWord::small(2),
+        "os_type" => {
+            let u = RawWord::atom(atoms.intern("unix"));
+            let l = RawWord::atom(atoms.intern("linux"));
+            alloc_tuple_gc(env, &[u, l])
+        }
+        "os_version" => alloc_tuple_gc(
+            env,
+            &[RawWord::small(6), RawWord::small(0), RawWord::small(0)],
+        ),
+        "c_compiler_used" => {
+            let gnuc = RawWord::atom(atoms.intern("gnuc"));
+            let ver = alloc_tuple_gc(
+                env,
+                &[RawWord::small(13), RawWord::small(0), RawWord::small(0)],
+            );
+            alloc_tuple_gc(env, &[gnuc, ver])
+        }
+        "schedulers"
+        | "schedulers_total"
+        | "run_queues"
+        | "schedulers_online"
+        | "schedulers_active"
+        | "logical_processors"
+        | "logical_processors_available"
+        | "logical_processors_online"
+        | "dirty_cpu_schedulers"
+        | "dirty_cpu_schedulers_online"
+        | "dirty_io_schedulers" => RawWord::small(2),
+        "scheduler_id" | "thread_pool_size" => RawWord::small(1),
+        "creation" | "port_count" | "ethread_used_tse" => RawWord::small(0),
+        "port_limit" | "ets_limit" => RawWord::small(65_536),
+        "ets_count" => RawWord::small(0),
         "process_count" => RawWord::small(1),
-        "process_limit" => RawWord::small(1_048_576),
-        "atom_limit" => RawWord::small(1_048_576),
+        "process_limit" | "atom_limit" | "outstanding_system_requests_limit" => {
+            RawWord::small(1_048_576)
+        }
+        "atom_count" => RawWord::small(atoms.with_read_slice(|s| s.len().saturating_sub(1)) as i64),
+        "dist_buf_busy_limit" => RawWord::small(1_048_576),
+        "backtrace_depth" => RawWord::small(8),
+        "delayed_node_table_gc" => RawWord::small(60),
+        "smp_support"
+        | "threads"
+        | "kernel_poll"
+        | "constant_pool_support"
+        | "beam_jump_table"
+        | "literal_test"
+        | "port_parallelism"
+        | "port_tasks"
+        | "thread_progress"
+        | "time_correction"
+        | "tolerant_timeofday" => bool_word(true),
+        "debug_compiled"
+        | "lock_checking"
+        | "lock_counting"
+        | "hipe_architecture"
+        | "modified_timing_level"
+        | "break_ignored"
+        | "eager_check_io"
+        | "ets_always_compress"
+        | "io_thread"
+        | "dynamic_trace"
+        | "dynamic_trace_probes"
+        | "sequential_tracer" => bool_word(false),
+        "time_warp_mode" => RawWord::atom(atoms.intern("no_time_warp")),
+        "time_offset" => RawWord::atom(atoms.intern("final")),
+        "heap_type" => RawWord::atom(atoms.intern("private")),
+        "message_queue_data" => RawWord::atom(atoms.intern("off_heap")),
+        "multi_scheduling" => RawWord::atom(atoms.intern("enabled")),
+        "scheduler_bind_type" => RawWord::atom(atoms.intern("unbound")),
+        "system_logger" => RawWord::atom(atoms.intern("logger")),
+        "cpu_topology" => RawWord::atom(ATOM_UNDEFINED),
+        "min_heap_size" => alloc_tuple_gc(
+            env,
+            &[
+                RawWord::atom(atoms.intern("min_heap_size")),
+                RawWord::small(233),
+            ],
+        ),
+        "min_bin_vheap_size" => alloc_tuple_gc(
+            env,
+            &[
+                RawWord::atom(atoms.intern("min_bin_vheap_size")),
+                RawWord::small(46_422),
+            ],
+        ),
+        "fullsweep_after" => alloc_tuple_gc(
+            env,
+            &[
+                RawWord::atom(atoms.intern("fullsweep_after")),
+                RawWord::small(65_535),
+            ],
+        ),
+        "max_heap_size" => {
+            let pairs = [
+                (RawWord::atom(atoms.intern("error_logger")), bool_word(true)),
+                (
+                    RawWord::atom(atoms.intern("include_shared_binaries")),
+                    bool_word(false),
+                ),
+                (RawWord::atom(atoms.intern("kill")), bool_word(true)),
+                (RawWord::atom(atoms.intern("size")), RawWord::small(0)),
+            ];
+            let res = env
+                .heap
+                .with_heap_mut(|h| dreamvm_core_heap::flatmap::alloc_flatmap_pairs_raw(h, &pairs));
+            match res {
+                Some((Ok(mut mw), ov)) => {
+                    if let Some(ov_ref) = ov {
+                        env.saved_words.push(mw);
+                        gc_turn_roots(env, Some(&ov_ref), 0);
+                        mw = env.saved_words.pop().unwrap_or(mw);
+                    }
+                    mw
+                }
+                _ => RawWord::nil(),
+            }
+        }
+        "multi_scheduling_blockers"
+        | "normal_multi_scheduling_blockers"
+        | "taints"
+        | "emu_args"
+        | "dist_ctrl"
+        | "check_io"
+        | "allocated_areas"
+        | "procs"
+        | "dist" => RawWord::nil(),
         _ => {
             return Err(raise_beam_error(
                 env,

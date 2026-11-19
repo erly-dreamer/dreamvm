@@ -5,13 +5,14 @@
 use core::sync::atomic::{AtomicU64, Ordering};
 use std::borrow::Cow;
 use std::io::{Read, Write};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, OnceLock};
 
 use dreamvm_core_heap::bigint::from_u64;
 use dreamvm_core_heap::binary::{
     BinView, alloc_binary_raw, binary_byte_size_raw, binary_part_signed_raw, read_binary,
     read_bits_be_u64,
 };
+use dreamvm_core_heap::cold_resources::SharedColdResourceTable;
 use dreamvm_core_heap::etf_wire::{
     ETF_VERSION_MAGIC, EtfDecodeErr, EtfDecodeOpts, EtfEncodeErr, EtfEncodeOpts, ResolveLocalFunFn,
     VmIdentity, decode_etf_v131_to_heap, encode_etf_v131_with_funs,
@@ -20,6 +21,7 @@ use dreamvm_core_heap::ets::{ETS_TID_REF_FLAG, EtsRegistry};
 use dreamvm_core_heap::ets_full::{CompiledMatchSpec, CounterOp, EtsTableType};
 use dreamvm_core_heap::flatmap::alloc_flatmap_with_descriptor_raw;
 use dreamvm_core_heap::hamt::{alloc_empty_hamt_raw, hamt_insert_raw, map_put_raw};
+use dreamvm_core_heap::persistent_term::CorePersistentTermTable;
 use dreamvm_core_heap::region::{HeapErr, TurnRead, compute_key_tuple_flags};
 use dreamvm_core_heap::term_cmp::{
     collect_map_pairs, map_get_general, map_key_cmp, term_eq_arith, term_eq_exact,
@@ -38,6 +40,29 @@ use crate::stdlib_ext::EXT_STDLIB_BIF_TABLE;
 use crate::{BifCtx, BifErr, BifRet, BifVal, bif_element, bif_hd, bif_tl};
 
 static NEXT_REF_COUNTER: AtomicU64 = AtomicU64::new(10_000);
+static FALLBACK_ETS: LazyLock<EtsRegistry> = LazyLock::new(EtsRegistry::new);
+static FALLBACK_RESOURCES: LazyLock<SharedColdResourceTable> =
+    LazyLock::new(SharedColdResourceTable::new);
+static FALLBACK_PERSISTENT_TERMS: LazyLock<CorePersistentTermTable> =
+    LazyLock::new(CorePersistentTermTable::new);
+
+#[inline]
+#[must_use]
+pub fn fallback_ets_registry() -> &'static EtsRegistry {
+    &FALLBACK_ETS
+}
+
+#[inline]
+#[must_use]
+pub fn fallback_resource_table() -> &'static SharedColdResourceTable {
+    &FALLBACK_RESOURCES
+}
+
+#[inline]
+#[must_use]
+pub fn fallback_persistent_term_table() -> &'static CorePersistentTermTable {
+    &FALLBACK_PERSISTENT_TERMS
+}
 
 /// Execution environment passed to every static `CoreBifFn` entry in `CoreBifRegistry`.
 pub struct CoreBifEnv<'ctx, 'call, 'vm> {
@@ -45,13 +70,33 @@ pub struct CoreBifEnv<'ctx, 'call, 'vm> {
     pub self_pid: RawWord,
     pub atoms: &'vm AtomTable,
     pub ets: &'vm EtsRegistry,
+    pub resources: &'vm SharedColdResourceTable,
+    pub persistent_terms: &'vm CorePersistentTermTable,
     /// Stashes the offending `Map` or `Key` word when returning `BifErr::BadMap` / `BifErr::BadKey`.
     pub bad_culprit: RawWord,
 }
 
 impl<'ctx, 'call, 'vm> CoreBifEnv<'ctx, 'call, 'vm> {
+    #[inline]
+    pub fn with_defaults(
+        ctx: &'ctx mut BifCtx<'call>,
+        self_pid: RawWord,
+        atoms: &'vm AtomTable,
+        ets: &'vm EtsRegistry,
+    ) -> Self {
+        Self {
+            ctx,
+            self_pid,
+            atoms,
+            ets,
+            resources: fallback_resource_table(),
+            persistent_terms: fallback_persistent_term_table(),
+            bad_culprit: RawWord::nil(),
+        }
+    }
+
     #[inline(always)]
-    fn turn_read<'a>(&'a self) -> TurnRead<'a, 'call> {
+    pub fn turn_read<'a>(&'a self) -> TurnRead<'a, 'call> {
         let young_ro = &self.ctx.heap.young[..self.ctx.heap.young_top];
         let old_ro = &*self.ctx.heap.old;
         let lit_ro = self.ctx.heap.lit;
@@ -523,27 +568,90 @@ pub static CORE_BIF_TABLE: &[CoreBifEntry] = &[
     },
 ];
 
+pub const EXT_PROVIDER_BASE: usize = 0x4000_0000;
+
+/// Optional external BIF provider hook (used by `dreamvm-bif-traits::v2_bridge` for long-tail
+/// stateless/yielding/sync-trap v1 `BifRegistration`s).
+#[derive(Clone, Copy)]
+pub struct ExternalBifProvider {
+    pub resolve: fn(module: &str, name: &str, arity: u8, include_private: bool) -> Option<u32>,
+    pub call: for<'ctx, 'call, 'vm> fn(
+        ext_idx: u32,
+        env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
+        args: &[BifVal<'call>],
+    ) -> BifRet<'call>,
+    pub has_module: fn(module: &str) -> bool,
+}
+
+static INVENTORY_CORE_BIFS: LazyLock<Vec<&'static CoreBifRegistration>> = LazyLock::new(|| {
+    let mut list: Vec<&'static CoreBifRegistration> =
+        inventory::iter::<CoreBifRegistration>.into_iter().collect();
+    list.sort_by_key(|e| (e.module, e.function, e.arity, !e.is_public));
+    list
+});
+
+static EXTERNAL_BIF_PROVIDER: OnceLock<ExternalBifProvider> = OnceLock::new();
+
 pub struct CoreBifRegistry;
 
 impl CoreBifRegistry {
+    /// Installs an optional fallback BIF provider (idempotent after first installation).
+    pub fn register_external_provider(provider: ExternalBifProvider) {
+        let _ = EXTERNAL_BIF_PROVIDER.set(provider);
+    }
+
     #[inline]
-    pub fn resolve_by_names(module: &str, name: &str, arity: u8) -> Option<usize> {
+    fn resolve_internal(
+        module: &str,
+        name: &str,
+        arity: u8,
+        include_private: bool,
+    ) -> Option<usize> {
         if let Some(pos) = CORE_BIF_TABLE
             .iter()
             .position(|e| e.arity == arity && e.module == module && e.name == name)
         {
             return Some(pos);
         }
+        let base1 = CORE_BIF_TABLE.len();
         if let Some(pos) = EXT_STDLIB_BIF_TABLE
             .iter()
             .position(|e| e.arity == arity && e.module == module && e.name == name)
         {
-            return Some(CORE_BIF_TABLE.len() + pos);
+            return Some(base1 + pos);
         }
-        crate::oracle_bifs::ORACLE_STDLIB_BIF_TABLE
+        let base2 = base1 + EXT_STDLIB_BIF_TABLE.len();
+        if let Some(pos) = crate::oracle_bifs::ORACLE_STDLIB_BIF_TABLE
             .iter()
             .position(|e| e.arity == arity && e.module == module && e.name == name)
-            .map(|pos| CORE_BIF_TABLE.len() + EXT_STDLIB_BIF_TABLE.len() + pos)
+        {
+            return Some(base2 + pos);
+        }
+        let base3 = base2 + crate::oracle_bifs::ORACLE_STDLIB_BIF_TABLE.len();
+        if let Some(pos) = INVENTORY_CORE_BIFS.iter().position(|e| {
+            (include_private || e.is_public)
+                && e.arity == u32::from(arity)
+                && e.module == module
+                && e.function == name
+        }) {
+            return Some(base3 + pos);
+        }
+        if let Some(ext) = EXTERNAL_BIF_PROVIDER.get()
+            && let Some(ext_idx) = (ext.resolve)(module, name, arity, include_private)
+        {
+            return Some(EXT_PROVIDER_BASE + ext_idx as usize);
+        }
+        None
+    }
+
+    #[inline]
+    pub fn resolve_by_names(module: &str, name: &str, arity: u8) -> Option<usize> {
+        Self::resolve_internal(module, name, arity, false)
+    }
+
+    #[inline]
+    pub fn resolve_nif_stub_by_names(module: &str, name: &str, arity: u8) -> Option<usize> {
+        Self::resolve_internal(module, name, arity, true)
     }
 
     pub fn resolve_atoms(
@@ -559,12 +667,63 @@ impl CoreBifRegistry {
         })
     }
 
+    pub fn resolve_nif_stub_atoms(
+        atoms: &AtomTable,
+        mod_atom: u32,
+        fun_atom: u32,
+        arity: u8,
+    ) -> Option<usize> {
+        atoms.with_read_slice(|slice| {
+            let m = slice.get(mod_atom as usize)?.as_str();
+            let f = slice.get(fun_atom as usize)?.as_str();
+            Self::resolve_nif_stub_by_names(m, f, arity)
+        })
+    }
+
+    /// Collects all unique public `(function, arity)` entries registered for `module`.
+    pub fn public_exports_for_module(module: &str) -> Vec<(&'static str, u8)> {
+        let mut out = Vec::new();
+        for e in CORE_BIF_TABLE
+            .iter()
+            .chain(EXT_STDLIB_BIF_TABLE.iter())
+            .chain(crate::oracle_bifs::ORACLE_STDLIB_BIF_TABLE.iter())
+        {
+            if e.module == module && !out.contains(&(e.name, e.arity)) {
+                out.push((e.name, e.arity));
+            }
+        }
+        for e in INVENTORY_CORE_BIFS.iter() {
+            if e.is_public
+                && e.module == module
+                && let Ok(ar) = u8::try_from(e.arity)
+                && !out.contains(&(e.function, ar))
+            {
+                out.push((e.function, ar));
+            }
+        }
+        out
+    }
+
+    #[must_use]
+    pub fn has_module_nifs(module: &str) -> bool {
+        INVENTORY_CORE_BIFS.iter().any(|e| e.module == module)
+            || EXTERNAL_BIF_PROVIDER
+                .get()
+                .is_some_and(|ext| (ext.has_module)(module))
+    }
+
     #[inline(always)]
     pub fn call<'ctx, 'call, 'vm>(
         slot: usize,
         env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
         args: &[BifVal<'call>],
     ) -> BifRet<'call> {
+        if slot >= EXT_PROVIDER_BASE {
+            let Some(ext) = EXTERNAL_BIF_PROVIDER.get() else {
+                return BifRet::err(BifErr::BadArg);
+            };
+            return (ext.call)((slot - EXT_PROVIDER_BASE) as u32, env, args);
+        }
         if let Some(entry) = CORE_BIF_TABLE.get(slot) {
             return (entry.func)(env, args);
         }
@@ -573,10 +732,14 @@ impl CoreBifRegistry {
             return (ext_entry.func)(env, args);
         }
         let ora_idx = ext_idx - EXT_STDLIB_BIF_TABLE.len();
-        let Some(ora_entry) = crate::oracle_bifs::ORACLE_STDLIB_BIF_TABLE.get(ora_idx) else {
+        if let Some(ora_entry) = crate::oracle_bifs::ORACLE_STDLIB_BIF_TABLE.get(ora_idx) {
+            return (ora_entry.func)(env, args);
+        }
+        let inv_idx = ora_idx - crate::oracle_bifs::ORACLE_STDLIB_BIF_TABLE.len();
+        let Some(inv_entry) = INVENTORY_CORE_BIFS.get(inv_idx) else {
             return BifRet::err(BifErr::BadArg);
         };
-        (ora_entry.func)(env, args)
+        (inv_entry.func)(env, args)
     }
 }
 

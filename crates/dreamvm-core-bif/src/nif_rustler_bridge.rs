@@ -2488,6 +2488,19 @@ pub struct DetachedTermSlab {
 }
 
 impl DetachedTermSlab {
+    /// Copies `raw` out of a turn/BIF `HeapMut` into a self-contained `SPACE_DETACHED` slab.
+    pub fn from_heap(src: &HeapMut<'_>, raw: RawWord) -> NifResult<Self> {
+        let mut slab = Self {
+            words: Vec::new_in(OriginAlloc::new()),
+            bins: OffHeapBinTable::new(),
+            root: RawWord::nil(),
+            kept_handles: None,
+        };
+        let root = copy_dag_iterative(CopySrc::State(src, None), raw, CopyDst::Slab(&mut slab))?;
+        slab.root = root;
+        Ok(slab)
+    }
+
     pub fn with_turn_read<R>(
         &self,
         lit: &[RawWord],

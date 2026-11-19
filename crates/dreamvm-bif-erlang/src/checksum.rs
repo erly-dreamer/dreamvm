@@ -42,7 +42,7 @@ const MD5_CTX_LEN: usize = 16 + 2 * std::mem::size_of::<usize>() + 64;
 
 /// A safe representation of OTP's native MD5 state binary.
 #[derive(Clone)]
-struct Md5Context {
+pub(crate) struct Md5Context {
     /// Number of bytes processed so far.
     count: u64,
     /// Current intermediate hash state (4 native-endian u32 words).
@@ -59,7 +59,7 @@ impl Md5Context {
     /// OTP: `erts_md5_init` sets the initial state.
     /// Matches the MD5 spec initial values (RFC 1321 §3.3):
     ///   a=0x67452301, b=0xefcdab89, c=0x98badcfe, d=0x10325476.
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             count: 0,
             state: [0x6745_2301, 0xEFCD_AB89, 0x98BA_DCFE, 0x1032_5476],
@@ -68,7 +68,7 @@ impl Md5Context {
         }
     }
 
-    fn to_bytes(&self) -> Vec<u8> {
+    pub(crate) fn to_bytes(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(MD5_CTX_LEN);
         for &s in &self.state {
             out.extend_from_slice(&s.to_ne_bytes());
@@ -79,7 +79,7 @@ impl Md5Context {
         out
     }
 
-    fn from_bytes(b: &[u8]) -> Option<Self> {
+    pub(crate) fn from_bytes(b: &[u8]) -> Option<Self> {
         if b.len() != MD5_CTX_LEN {
             return None;
         }
@@ -108,7 +108,7 @@ impl Md5Context {
     }
 
     /// Feed data into the MD5 state using our own block processing.
-    fn feed(&mut self, data: &[u8]) {
+    pub(crate) fn feed(&mut self, data: &[u8]) {
         let mut offset = 0;
 
         // OTP retains a 64-byte partial buffer when an update fills it
@@ -146,7 +146,7 @@ impl Md5Context {
     }
 
     /// Finalize the MD5 and return the 16-byte digest.
-    fn finalize(&self) -> [u8; 16] {
+    pub(crate) fn finalize(&self) -> [u8; 16] {
         // Clone to avoid mutating self (matching OTP semantics: non-destructive).
         let mut ctx = self.clone();
 
@@ -456,7 +456,7 @@ fn selected_md5_return_binary<'call>(
 /// `erlang:crc32/1,2` and `erlang:adler32/1,2`.
 const FAST_CHECKSUM_BINARY_MAX_BYTES: usize = 32_768;
 
-fn crc32_bytes(initial: u32, bytes: &[u8]) -> u32 {
+pub(crate) fn crc32_bytes(initial: u32, bytes: &[u8]) -> u32 {
     let mut hasher = crc32fast::Hasher::new_with_initial(initial);
     hasher.update(bytes);
     hasher.finalize()
@@ -1023,7 +1023,7 @@ fn crc32_x2nmodp(n: u64, k: u32) -> u32 {
 /// `len2 < 0` is impossible here (`u64`); `op == 0` cannot occur because
 /// `x2nmodp` always returns a non-zero polynomial. The `len2 == 0` case
 /// degenerates to `crc1 ^ crc2`, matching OTP.
-fn crc32_combine(crc1: u32, crc2: u32, len2: u64) -> u32 {
+pub(crate) fn crc32_combine(crc1: u32, crc2: u32, len2: u64) -> u32 {
     let op = crc32_x2nmodp(len2, 3);
     // `op` is never 0 (x2nmodp seeds p = 1<<31 and only ever XORs/shifts it),
     // so the zlib `if (op == 0) return 0;` guard cannot fire.
@@ -1177,7 +1177,7 @@ const ADLER32_NMAX: usize = 5552;
 ///
 /// Matches the zlib `adler32` algorithm exactly:
 /// s1 = low 16 bits, s2 = high 16 bits of the accumulator.
-fn adler32_update(adler: u32, data: &[u8]) -> u32 {
+pub(crate) fn adler32_update(adler: u32, data: &[u8]) -> u32 {
     let mut s1 = (adler & 0xffff) as u64;
     let mut s2 = ((adler >> 16) & 0xffff) as u64;
 
@@ -1219,7 +1219,7 @@ fn adler32_update(adler: u32, data: &[u8]) -> u32 {
 ///
 /// We use `u64` throughout so the intermediate `rem * sum1` (up to
 /// 65520 * 65520 ~= 4.29e9) cannot overflow, matching zlib's `unsigned long`.
-fn adler32_combine(adler1: u32, adler2: u32, len2: u64) -> u32 {
+pub(crate) fn adler32_combine(adler1: u32, adler2: u32, len2: u64) -> u32 {
     let rem = len2 % ADLER32_BASE;
 
     let mut sum1 = (adler1 & 0xffff) as u64;

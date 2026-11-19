@@ -2642,7 +2642,13 @@ impl<'m> LowerState<'m> {
                         } else if kind == TypeTestKind::Float {
                             bx.ins().icmp_imm(IntCC::Equal, sub, HDR_FLOAT as i64)
                         } else {
-                            bx.ins().icmp_imm(IntCC::Equal, sub, HDR_LOCAL_REF as i64)
+                            let r1 = bx.ins().icmp_imm(IntCC::Equal, sub, HDR_LOCAL_REF as i64);
+                            let r2 = bx.ins().icmp_imm(
+                                IntCC::Equal,
+                                sub,
+                                dreamvm_core_word::HDR_COLD_HANDLE as i64,
+                            );
+                            bx.ins().bor(r1, r2)
                         };
                         bx.ins().brif(ok, pass_blk, &[], fail_blk, &[]);
                     }
@@ -4084,7 +4090,7 @@ impl<'m> LowerState<'m> {
                 bx.ins().jump(pass_blk, &[]);
                 true
             }
-            x if x == Opcode::BNop as u8 => {
+            x if x == Opcode::BNop as u8 && insn.flags_u8() == 0 => {
                 self.inline_fast_ops += 1;
                 false
             }

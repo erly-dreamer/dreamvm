@@ -11,7 +11,7 @@ use num_bigint::BigUint;
 use num_traits::Zero;
 use ring::rand::{SecureRandom, SystemRandom};
 
-fn system_random() -> &'static SystemRandom {
+pub(crate) fn system_random() -> &'static SystemRandom {
     static RNG: OnceLock<SystemRandom> = OnceLock::new();
     RNG.get_or_init(SystemRandom::new)
 }
@@ -44,7 +44,7 @@ fn read_binary_arg(args: BifArgs<'_>, index: usize) -> Result<Option<Vec<u8>>, E
 
 /// Sample an integer below a positive bound. The callers select the
 /// OTP-specific terminal on allocation or entropy failure.
-fn rand_below(bound: &BigUint) -> Option<BigUint> {
+pub(crate) fn rand_below(bound: &BigUint) -> Option<BigUint> {
     if bound.is_zero() {
         return None;
     }
@@ -66,7 +66,7 @@ fn rand_below(bound: &BigUint) -> Option<BigUint> {
     }
 }
 
-fn bn_bytes(value: &BigUint) -> Vec<u8> {
+pub(crate) fn bn_bytes(value: &BigUint) -> Vec<u8> {
     if value.is_zero() {
         Vec::new()
     } else {
@@ -140,7 +140,7 @@ pub fn bif_strong_rand_range_nif_1_selected<'call>(
 
 /// OTP `bn.c:get_bn_from_mpint` checks a signed 32-bit length but imports
 /// the payload with `BN_bin2bn`, without a sign interpretation.
-fn unsigned_mpint(bytes: &[u8]) -> Option<BigUint> {
+pub(crate) fn unsigned_mpint(bytes: &[u8]) -> Option<BigUint> {
     if bytes.len() < 4 || bytes.len() > i32::MAX as usize - 4 {
         return None;
     }

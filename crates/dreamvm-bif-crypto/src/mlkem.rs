@@ -16,14 +16,14 @@ use ml_kem::array::Array;
 use ml_kem::kem::{Decapsulate, Encapsulate};
 
 #[derive(Clone, Copy, Debug)]
-enum Variant {
+pub(crate) enum Variant {
     MlKem512,
     MlKem768,
     MlKem1024,
 }
 
 impl Variant {
-    fn from_atom(name: &str) -> Option<Self> {
+    pub(crate) fn from_atom(name: &str) -> Option<Self> {
         match name {
             "mlkem512" => Some(Self::MlKem512),
             "mlkem768" => Some(Self::MlKem768),
@@ -34,7 +34,7 @@ impl Variant {
 }
 
 #[derive(Clone, Copy, Debug)]
-enum KemFailure {
+pub(crate) enum KemFailure {
     Provider,
     Allocation,
     Cancelled,
@@ -136,11 +136,18 @@ fn ops_for(variant: Variant) -> Ops {
     }
 }
 
-fn encapsulate(variant: Variant, public: &[u8]) -> Result<(Vec<u8>, Vec<u8>), KemFailure> {
+pub(crate) fn encapsulate(
+    variant: Variant,
+    public: &[u8],
+) -> Result<(Vec<u8>, Vec<u8>), KemFailure> {
     (ops_for(variant).0)(public)
 }
 
-fn decapsulate(variant: Variant, private: &[u8], ciphertext: &[u8]) -> Result<Vec<u8>, KemFailure> {
+pub(crate) fn decapsulate(
+    variant: Variant,
+    private: &[u8],
+    ciphertext: &[u8],
+) -> Result<Vec<u8>, KemFailure> {
     (ops_for(variant).1)(private, ciphertext)
 }
 

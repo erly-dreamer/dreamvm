@@ -13,8 +13,13 @@
 //! raises jiffy's position and fault-atom reason. Floats are written in jiffy's
 //! shortest round-trip layout.
 
+#[doc(hidden)]
+pub mod core_bifs;
 mod parser;
 mod selected;
+
+#[doc(hidden)]
+pub use core_bifs::core_bif_link_anchor;
 
 /// Retain the selected Jiffy lexical provider in the final binary.
 ///
