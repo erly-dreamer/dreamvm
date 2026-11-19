@@ -15,6 +15,10 @@ selected-pg-fiber-tail-consumer = []
 # (layer 5) for canonical detached-source and result conversion. See docs/crates/dreamvm-bif-pg.md.
 
 [dependencies]
+dreamvm-core-word = { workspace = true }
+dreamvm-core-heap = { workspace = true }
+dreamvm-core-bif = { workspace = true }
+dreamvm-core-actor = { workspace = true }
 dreamvm-bif-macro = { path = "../dreamvm-bif-macro" }
 dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }
 dreamvm-term = { path = "../dreamvm-term" }
@@ -28,11 +32,14 @@ dreamvm-resources = { path = "../dreamvm-resources" }
 # Same layer (8); the same-layer DAG is allowed per ADR 0001.
 dreamvm-host-runtime = { path = "../dreamvm-host-runtime" }
 dreamvm-process = { path = "../dreamvm-process" }
+erly-pg-host-core = { workspace = true }
+erly-node-substrate = { workspace = true }
 erly-symbols = { workspace = true }
 erly-etf = { workspace = true }
 inventory = { workspace = true }
 
 [dev-dependencies]
+dreamvm-test-toolchain = { path = "../dreamvm-test-toolchain" }
 # The maintained tail-cursor consumer drives the actual selected PG host
 # through the scheduler and a Fiber receive. These stay test/bench-only, so
 # this high-layer crate adds no runtime dependency edge back to the scheduler.

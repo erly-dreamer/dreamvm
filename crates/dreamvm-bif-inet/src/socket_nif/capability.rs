@@ -68,7 +68,7 @@ fn protocol_table(
 }
 
 /// Every protocol name the host database or the defaults provide.
-pub(super) fn supported_protocols() -> Vec<String> {
+pub(crate) fn supported_protocols() -> Vec<String> {
     let mut names: Vec<_> = host_protocols()
         .iter()
         .flat_map(|(names, _)| names.iter().cloned())

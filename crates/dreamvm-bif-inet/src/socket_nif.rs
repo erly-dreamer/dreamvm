@@ -75,12 +75,12 @@ pub(crate) mod socket_exit_perf;
 
 use crate::socket_descriptor;
 
-mod capability;
+pub(crate) mod capability;
 mod endpoint;
-mod errno;
+pub(crate) mod errno;
 mod ioctl;
 mod lifecycle;
-mod option_tables;
+pub(crate) mod option_tables;
 mod options;
 mod registry;
 mod select;

@@ -15,7 +15,7 @@
 /// and `esock_getopt_*` for `bool_opt`, `int_opt`, `uint_opt`, and `str_opt`.
 /// Anything with more structure than these keeps a handler of its own.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum OptShape {
+pub(crate) enum OptShape {
     /// `esock_decode_bool` and `esock_encode_bool` over a `c_int` 0/1. Only
     /// the atoms `true` and `false`; an integer is `{invalid, value}`.
     Bool,
@@ -37,7 +37,7 @@ pub(super) enum OptShape {
 /// from `esock_setopt` / `esock_getopt`, distinct from the option being
 /// unknown, and distinct again from the kernel refusing the call.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum OptAccess {
+pub(crate) enum OptAccess {
     ReadWrite,
     ReadOnly,
     WriteOnly,
@@ -50,20 +50,20 @@ pub(super) enum OptAccess {
 /// and `is_supported/2` read it, so an option cannot be hosted without being
 /// advertised or advertised without being hosted. The per-option `match` arm
 /// this replaces let that pair drift.
-pub(super) struct PlainOpt {
-    pub(super) name: &'static str,
-    pub(super) sys_level: libc::c_int,
-    pub(super) sys_opt: libc::c_int,
-    pub(super) shape: OptShape,
-    pub(super) access: OptAccess,
+pub(crate) struct PlainOpt {
+    pub(crate) name: &'static str,
+    pub(crate) sys_level: libc::c_int,
+    pub(crate) sys_opt: libc::c_int,
+    pub(crate) shape: OptShape,
+    pub(crate) access: OptAccess,
     /// Whether this target has the option at all. A `false` row is invisible
     /// to both the lookup and the capability answer, which is how OTP's own
     /// `#ifdef`-guarded entries behave.
-    pub(super) hosted: bool,
+    pub(crate) hosted: bool,
     /// Whether the capability queries name it. `prim_socket.erl` serves
     /// `{socket, peek_off}` and reports it *unsupported* on every host, so
     /// hosting and advertising are separate facts.
-    pub(super) advertised: bool,
+    pub(crate) advertised: bool,
 }
 
 /// Build one `PlainOpt` row.
@@ -653,7 +653,7 @@ pub(super) const STRUCTURED_OPTIONS: &[(&str, &[&str])] = &[
 ];
 
 /// Look up a plain kernel option by its public level and name.
-pub(super) fn find_plain_option(level: &str, name: &str) -> Option<&'static PlainOpt> {
+pub(crate) fn find_plain_option(level: &str, name: &str) -> Option<&'static PlainOpt> {
     OPTION_LEVELS
         .iter()
         .find(|(candidate, _)| *candidate == level)
@@ -665,7 +665,7 @@ pub(super) fn find_plain_option(level: &str, name: &str) -> Option<&'static Plai
 }
 
 /// Every option name this host serves at `level`, in `socket:supports/2` order.
-pub(super) fn supported_option_names(level: &str) -> Vec<&'static str> {
+pub(crate) fn supported_option_names(level: &str) -> Vec<&'static str> {
     let mut names: Vec<&'static str> = OPTION_LEVELS
         .iter()
         .find(|(candidate, _)| *candidate == level)

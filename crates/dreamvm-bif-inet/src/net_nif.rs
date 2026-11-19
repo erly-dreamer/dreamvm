@@ -281,15 +281,15 @@ fn selected_hostname_raise<'call>(
 
 /// One resolved `addrinfo` node, copied out of the C list so no raw pointer
 /// crosses an `await`.
-struct AddrInfoOwned {
-    family: i32,
-    socktype: i32,
-    protocol: i32,
-    addr: SockAddrOwned,
+pub(crate) struct AddrInfoOwned {
+    pub(crate) family: i32,
+    pub(crate) socktype: i32,
+    pub(crate) protocol: i32,
+    pub(crate) addr: SockAddrOwned,
 }
 
 /// A copied-out socket address. `getaddrinfo` only ever yields inet / inet6.
-enum SockAddrOwned {
+pub(crate) enum SockAddrOwned {
     V4 {
         port: u16,
         octets: [u8; 4],
@@ -391,7 +391,7 @@ impl ResumeRecipe for SelectedGetaddrinfoResume {
 
 /// Drive `getaddrinfo(3)` and copy every node out into owned Rust values.
 /// Returns the raw `EAI_*` code on failure (mapped to an atom by the caller).
-fn getaddrinfo_blocking(
+pub(crate) fn getaddrinfo_blocking(
     host: Option<CString>,
     service: Option<CString>,
 ) -> Result<Vec<AddrInfoOwned>, i32> {
@@ -730,7 +730,7 @@ fn build_sockaddr<'build>(
 
 /// Map an `EAI_*` return code to the atom `prim_net_nif.c enet_getaddrinfo`
 /// produces (`esock_make_error`).
-fn eai_reason(code: i32) -> &'static str {
+pub(crate) fn eai_reason(code: i32) -> &'static str {
     // glibc exposes EAI_ADDRFAMILY under GNU feature flags, while the Rust
     // libc crate deliberately omits that non-POSIX constant on Linux. OTP's
     // configure sees it and maps it separately from EAI_FAMILY.
@@ -1216,6 +1216,31 @@ pub fn bif_pn_if_names_0_selected<'call>(
     }
 }
 
+pub(crate) fn host_if_name2index(name: &std::ffi::CStr) -> Result<u32, &'static str> {
+    // SAFETY: `name` is a valid NUL-terminated C string.
+    let idx = unsafe { libc::if_nametoindex(name.as_ptr()) };
+    if idx == 0 {
+        // SAFETY: reading thread-local errno immediately after failure.
+        Err(errno_name(unsafe { *libc::__errno_location() }))
+    } else {
+        Ok(idx)
+    }
+}
+
+pub(crate) fn host_if_index2name(
+    idx: u32,
+) -> Result<([u8; libc::IF_NAMESIZE + 1], usize), &'static str> {
+    let mut buf = [0u8; libc::IF_NAMESIZE + 1];
+    // SAFETY: `if_indextoname` writes at most IF_NAMESIZE bytes plus NUL into `buf`.
+    let ret = unsafe { libc::if_indextoname(idx, buf.as_mut_ptr().cast()) };
+    if ret.is_null() {
+        Err("enxio")
+    } else {
+        let nul = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        Ok((buf, nul))
+    }
+}
+
 /// The host allocation is released on every successful, rejected, or panicking
 /// path. Only copied index and name bytes reach the selected result builder.
 struct IfNameIndexArray(*mut libc::if_nameindex);
@@ -1228,14 +1253,14 @@ impl Drop for IfNameIndexArray {
     }
 }
 
-enum SelectedIfNamesHost {
+pub(crate) enum SelectedIfNamesHost {
     Names(Vec<(u32, Vec<u8>)>),
     Error(&'static str),
     SystemLimit,
     Corrupt,
 }
 
-fn selected_if_names_host() -> SelectedIfNamesHost {
+pub(crate) fn selected_if_names_host() -> SelectedIfNamesHost {
     // SAFETY: `if_nameindex` allocates a NUL-sentinel-terminated array which we
     // retain in `IfNameIndexArray` until all host fields have been copied.
     let head = unsafe { libc::if_nameindex() };
@@ -1279,15 +1304,15 @@ fn selected_if_names_host() -> SelectedIfNamesHost {
 
 /// One copied libc interface node. The selected terminal owns these host
 /// fields; no sockaddr pointer or process-local term crosses the build seam.
-struct SelectedIfaddrEntry {
-    name: Vec<u8>,
-    flags: libc::c_uint,
-    addr: Option<SelectedIfaddr>,
-    netmask: Option<SelectedIfaddr>,
-    peer: Option<(&'static str, SelectedIfaddr)>,
+pub(crate) struct SelectedIfaddrEntry {
+    pub(crate) name: Vec<u8>,
+    pub(crate) flags: libc::c_uint,
+    pub(crate) addr: Option<SelectedIfaddr>,
+    pub(crate) netmask: Option<SelectedIfaddr>,
+    pub(crate) peer: Option<(&'static str, SelectedIfaddr)>,
 }
 
-enum SelectedIfaddr {
+pub(crate) enum SelectedIfaddr {
     Inet(SockAddrOwned),
     Packet {
         protocol: u16,
@@ -1298,7 +1323,7 @@ enum SelectedIfaddr {
     },
 }
 
-enum SelectedIfaddrsHost {
+pub(crate) enum SelectedIfaddrsHost {
     Entries(Vec<SelectedIfaddrEntry>),
     Error(&'static str),
     SystemLimit,
@@ -1356,7 +1381,7 @@ unsafe fn selected_copy_if_sockaddr(
 }
 
 /// The libc list is fully retired before a selected result plan is installed.
-fn selected_getifaddrs_host() -> SelectedIfaddrsHost {
+pub(crate) fn selected_getifaddrs_host() -> SelectedIfaddrsHost {
     let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
     // SAFETY: getifaddrs fills one owned list, guarded by SelectedIfaddrsList.
     if unsafe { libc::getifaddrs(&mut head) } != 0 {

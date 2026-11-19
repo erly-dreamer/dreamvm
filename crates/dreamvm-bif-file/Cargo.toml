@@ -12,6 +12,9 @@ dreamvm-atom-table = { path = "../dreamvm-atom-table" }
 dreamvm-bif-macro = { path = "../dreamvm-bif-macro" }
 dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }
 dreamvm-bif-inet = { path = "../dreamvm-bif-inet" }
+dreamvm-core-word = { workspace = true }
+dreamvm-core-heap = { workspace = true }
+dreamvm-core-bif = { workspace = true }
 dreamvm-error = { path = "../dreamvm-error" }
 dreamvm-process = { path = "../dreamvm-process" }
 dreamvm-resources = { path = "../dreamvm-resources" }
@@ -32,6 +35,7 @@ nix = { version = "=0.31.3", default-features = false, features = ["fs"] }
 
 [dev-dependencies]
 criterion = { workspace = true }
+dreamvm-test-toolchain = { path = "../dreamvm-test-toolchain" }
 tempfile = { workspace = true }
 tokio = { workspace = true }
 

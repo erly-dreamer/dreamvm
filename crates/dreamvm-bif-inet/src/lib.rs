@@ -147,6 +147,7 @@ mod monitor;
 // `net:getaddrinfo/gethostname/getifaddrs/if_*/getservby*` work natively over
 // POSIX syscalls, without the C `erl_nif` ABI. Module-scoped
 // `#[allow(unsafe_code)]` for the required FFI (ADR 0021).
+pub mod core_inet;
 mod net_nif;
 // `{raw, Protocol, OptNum, ValBin}` setsockopt/getsockopt pass-through. One of
 // six module-scoped unsafe seams; see the scope doc and Cargo.toml.

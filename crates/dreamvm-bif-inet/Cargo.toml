@@ -17,6 +17,9 @@ getopts-requested-kernel = []
 
 [dependencies]
 dreamvm-alloc = { path = "../dreamvm-alloc" }
+dreamvm-core-word = { workspace = true }
+dreamvm-core-heap = { workspace = true }
+dreamvm-core-bif = { workspace = true }
 dreamvm-term = { path = "../dreamvm-term" }
 dreamvm-error = { path = "../dreamvm-error" }
 dreamvm-bif-macro = { path = "../dreamvm-bif-macro" }
@@ -46,6 +49,7 @@ nix = { version = "0.31", features = ["feature", "net", "uio"] }
 [dev-dependencies]
 dreamvm-etf = { path = "../dreamvm-etf" }
 dreamvm-gc = { path = "../dreamvm-gc" }
+dreamvm-test-toolchain = { path = "../dreamvm-test-toolchain" }
 tokio = { workspace = true }
 
 [[bench]]

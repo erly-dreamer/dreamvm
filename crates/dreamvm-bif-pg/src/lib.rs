@@ -17,6 +17,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod core_pg;
 mod selected;
 
 #[doc(hidden)]
