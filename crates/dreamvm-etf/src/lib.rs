@@ -9,7 +9,6 @@
 //! The generic `erly-etf` crate remains the wire-format authority.
 
 mod conv;
-#[forbid(unsafe_code)]
 pub mod core_wire;
 mod error;
 mod selected_decode;

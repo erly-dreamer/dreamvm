@@ -81,7 +81,6 @@
 
 pub mod client;
 pub mod cn_san_verifier;
-#[forbid(unsafe_code)]
 pub mod core_dist;
 pub mod dist_link_table;
 pub mod dist_out_queue;

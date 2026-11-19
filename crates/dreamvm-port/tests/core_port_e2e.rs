@@ -2,7 +2,7 @@
 //! `nouse_stdio`, `stderr_to_stdout`, `line`, `eof`, `closed`, and OTP 29.0.5 differential suite
 //! for `dreamvm_port::core_port_host`.
 
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -15,7 +15,7 @@ use dreamvm_core_heap::etf_wire::DetachedEtfSlab;
 use dreamvm_core_heap::origin_alloc::OriginAlloc;
 use dreamvm_core_word::{AtomTable, RawWord, SPACE_DETACHED, TAG_BOXED, TAG_CONS, TAG_TUPLE};
 use dreamvm_port::core_port_host::{
-    CORE_PORT_CTRL_CLOSE_STDIN, CORE_PORT_CTRL_OS_PID, CorePortFraming, CorePortHost,
+    CORE_PORT_CTRL_CLOSE_STDIN, CORE_PORT_CTRL_OS_PID, CorePortErr, CorePortFraming, CorePortHost,
     CorePortOpenName, CorePortOpenOpts, core_port_packet_header_probe,
 };
 use dreamvm_test_toolchain::OtpInstallation;
@@ -455,6 +455,8 @@ fn parse_open_port_raw_terms_and_otp_differential() {
     if let Some(otp) = discover_otp() {
         let erl = otp.executable("erl").unwrap();
         let out = Command::new(erl)
+            .stdin(Stdio::null())
+            .env("ERL_CRASH_DUMP", "/dev/null")
             .args([
                 "-noshell",
                 "-eval",
@@ -471,4 +473,334 @@ fn parse_open_port_raw_terms_and_otp_differential() {
         assert!(stdout.contains("exit=0"));
     }
     let _ = port;
+}
+
+#[test]
+fn otp_differential_line_bare_cr_crlf_eof_and_list_vs_binary_and_env_false() {
+    let atoms = AtomTable::with_bootstrap();
+    let dir = PidSlotDirectory::new(
+        2,
+        atoms.intern("kill"),
+        atoms.intern("killed"),
+        atoms.intern("noproc"),
+    );
+    let host = CorePortHost::new(Arc::clone(&dir), &atoms, 64, 65536);
+    let (_, owner_pid, _) = dir.reserve_pid_on(0);
+    let mut owner = make_actor(owner_pid);
+    let mut wheel = LocalTimerWheel::new(1);
+
+    // 1. `{line, 5}` + `binary` + `eof` on `"ab\rcd\nef\r\ngh\r"`:
+    // Bare `\r` is content (`<<"ab\rcd">>` fits `cap = 5` and terminates at `\n`),
+    // `\r\n` strips `\r\n` (`<<"ef">>`), and trailing `\r` at EOF flushes as `{noeol, <<"gh\r">>}`!
+    let line_port = host
+        .open_port(
+            0,
+            owner_pid,
+            CorePortOpenName::Spawn("printf 'ab\\rcd\\nef\\r\\ngh\\r'".to_owned()),
+            CorePortOpenOpts {
+                framing: CorePortFraming::Line(5),
+                binary_mode: true,
+                eof: true,
+                ..Default::default()
+            },
+        )
+        .expect("spawn line:5 port");
+
+    let msgs = wait_for_msgs(&mut owner, &dir, &mut wheel, 4, Duration::from_secs(3));
+    assert_eq!(msgs.len(), 4);
+
+    let decode_line_msg = |actor: &Actor, msg: RawWord| -> (u32, Vec<u8>) {
+        actor
+            .exec
+            .heap
+            .with_turn_read(msg, |read, bw| {
+                let data_tup = read.tuple_element_1based(bw, 2).unwrap();
+                let line_tup = read.tuple_element_1based(data_tup, 2).unwrap();
+                let tag = read
+                    .tuple_element_1based(line_tup, 1)
+                    .unwrap()
+                    .raw()
+                    .as_atom()
+                    .unwrap();
+                let bin_w = read.tuple_element_1based(line_tup, 2).unwrap().raw();
+                let slice = read.space_slice(bin_w.0);
+                let idx = bin_w.ptr_index();
+                let len = RawWord::header_payload(slice[idx].0);
+                let mut out = Vec::with_capacity(len);
+                let mut rem = len;
+                for w in &slice[idx + 1..idx + 1 + len.div_ceil(8)] {
+                    let take = rem.min(8);
+                    out.extend_from_slice(&w.0.to_le_bytes()[..take]);
+                    rem -= take;
+                }
+                (tag, out)
+            })
+            .unwrap()
+    };
+
+    assert_eq!(
+        decode_line_msg(&owner, msgs[0]),
+        (host.atoms.eol, b"ab\rcd".to_vec())
+    );
+    assert_eq!(
+        decode_line_msg(&owner, msgs[1]),
+        (host.atoms.eol, b"ef".to_vec())
+    );
+    assert_eq!(
+        decode_line_msg(&owner, msgs[2]),
+        (host.atoms.noeol, b"gh\r".to_vec())
+    );
+
+    // Verify `port_info` tracks `input_bytes` and `input_msgs` in `line` mode too!
+    let info = host.port_info(line_port).expect("line port_info");
+    assert_eq!(info.input_msgs, 3);
+    assert_eq!(info.input_bytes, 10);
+    host.close_port(line_port, host.atoms.normal).unwrap();
+
+    // Verify directly against live OTP 29.0.5 `erl`!
+    if let Some(otp) = discover_otp() {
+        let erl = otp.executable("erl").unwrap();
+        let out = Command::new(erl)
+            .stdin(Stdio::null())
+            .env("ERL_CRASH_DUMP", "/dev/null")
+            .args([
+                "-noshell",
+                "-eval",
+                "P = open_port({spawn, \"printf 'ab\\\\rcd\\\\nef\\\\r\\\\ngh\\\\r'\"}, [{line, 5}, binary, eof]), \
+                 Collect = fun F(Acc) -> receive {P, {data, X}} -> F([X | Acc]); {P, eof} -> lists:reverse([eof | Acc]) end end, \
+                 [{eol, <<\"ab\\rcd\">>}, {eol, <<\"ef\">>}, {noeol, <<\"gh\\r\">>}, eof] = Collect([]), \
+                 io:format(\"line_oracle_ok~n\"), halt().",
+            ])
+            .output()
+            .expect("run erl line oracle");
+        assert!(out.status.success());
+        assert!(String::from_utf8_lossy(&out.stdout).contains("line_oracle_ok"));
+    }
+
+    // 2. `list` mode (`binary_mode: false`) + `env` `{Key, false}` removing inherited `HOME`!
+    let list_port = host
+        .open_port(
+            0,
+            owner_pid,
+            CorePortOpenName::Spawn("printf '%s' \"${HOME:-UNSET_OK}\"".to_owned()),
+            CorePortOpenOpts {
+                binary_mode: false,
+                eof: true,
+                // Remove inherited `HOME` using `None` (`{Key, false}` in OTP `open_port/2`)!
+                env: vec![("HOME".to_owned(), None)],
+                ..Default::default()
+            },
+        )
+        .expect("spawn list + env remove port");
+
+    let list_msgs = wait_for_msgs(&mut owner, &dir, &mut wheel, 2, Duration::from_secs(3));
+    assert_eq!(list_msgs.len(), 2);
+    let chars: Vec<u8> = owner
+        .exec
+        .heap
+        .with_turn_read(list_msgs[0], |read, bw| {
+            let data_tup = read.tuple_element_1based(bw, 2).unwrap();
+            let mut cur = read.tuple_element_1based(data_tup, 2).unwrap();
+            let mut bytes = Vec::new();
+            while let Some((h, t)) = read.as_cons(cur) {
+                bytes.push(h.raw().as_small().unwrap() as u8);
+                cur = t;
+            }
+            bytes
+        })
+        .unwrap();
+    assert_eq!(chars, b"UNSET_OK");
+    let list_info = host.port_info(list_port).expect("list port_info");
+    assert_eq!(list_info.input_bytes, 8);
+    assert_eq!(list_info.input_msgs, 1);
+    host.close_port(list_port, host.atoms.normal).unwrap();
+}
+
+#[test]
+fn packet_4_split_coalesced_reads_and_oversize_packet_cap() {
+    let atoms = AtomTable::with_bootstrap();
+    let dir = PidSlotDirectory::new(
+        2,
+        atoms.intern("kill"),
+        atoms.intern("killed"),
+        atoms.intern("noproc"),
+    );
+    // Small `max_buffer_bytes = 4096` so any `{packet, 4}` header > 4096 bytes trips immediately!
+    let host = CorePortHost::new(Arc::clone(&dir), &atoms, 64, 4096);
+    let (_, owner_pid, _) = dir.reserve_pid_on(0);
+    let mut owner = make_actor(owner_pid);
+    owner.hot.trap_exit = true;
+    let mut wheel = LocalTimerWheel::new(1);
+
+    // 1. Split + coalesced `{packet, 4}` reads across multiple pipe writes!
+    let pkt_port = host
+        .open_port(
+            0,
+            owner_pid,
+            CorePortOpenName::Spawn(
+                "printf '\\000\\000\\000\\005hel'; sleep 0.02; printf 'lo\\000\\000\\000\\003abc'"
+                    .to_owned(),
+            ),
+            CorePortOpenOpts {
+                framing: CorePortFraming::Packet(4),
+                binary_mode: true,
+                ..Default::default()
+            },
+        )
+        .expect("spawn packet:4 split/coalesced port");
+    let msgs = wait_for_msgs(&mut owner, &dir, &mut wheel, 3, Duration::from_secs(3));
+    assert_eq!(msgs.len(), 3); // 2 data frames + {'EXIT', Port, normal}
+
+    // 2. Malicious `{packet, 4}` header declaring `0x1000_0000` (`256 MiB` > `4096` cap)
+    // must immediately abort, kill the child, and close the port with `{'EXIT', Port, ebadf}`!
+    let bomb_port = host
+        .open_port(
+            0,
+            owner_pid,
+            CorePortOpenName::Spawn("printf '\\020\\000\\000\\000'; sleep 30".to_owned()),
+            CorePortOpenOpts {
+                framing: CorePortFraming::Packet(4),
+                binary_mode: true,
+                ..Default::default()
+            },
+        )
+        .expect("spawn oversize packet:4 port");
+    let bomb_msgs = wait_for_msgs(&mut owner, &dir, &mut wheel, 1, Duration::from_secs(3));
+    assert_eq!(bomb_msgs.len(), 1);
+    owner
+        .exec
+        .heap
+        .with_turn_read(bomb_msgs[0], |read, bw| {
+            assert_eq!(read.tuple_arity(bw), Some(3));
+            assert_eq!(read.tuple_element_1based(bw, 2).unwrap().raw(), bomb_port);
+            assert_eq!(
+                read.tuple_element_1based(bw, 3).unwrap().raw().as_atom(),
+                Some(host.atoms.ebadf)
+            );
+        })
+        .unwrap();
+    assert!(!host.lookup_probe(pkt_port).is_alive());
+    assert!(!host.lookup_probe(bomb_port).is_alive());
+}
+
+#[test]
+fn in_only_ebadf_out_only_stay_open_and_kill_wait_zero_zombies() {
+    let atoms = AtomTable::with_bootstrap();
+    let dir = PidSlotDirectory::new(
+        2,
+        atoms.intern("kill"),
+        atoms.intern("killed"),
+        atoms.intern("noproc"),
+    );
+    let host = CorePortHost::new(Arc::clone(&dir), &atoms, 64, 65536);
+    let (_, owner_pid, _) = dir.reserve_pid_on(0);
+    let mut owner = make_actor(owner_pid);
+    owner.hot.trap_exit = true;
+    let mut wheel = LocalTimerWheel::new(1);
+
+    // 1. `[in]`-only port (`write: false`): `port_command` closes port with `{'EXIT', Port, ebadf}`!
+    let in_port = host
+        .open_port(
+            0,
+            owner_pid,
+            CorePortOpenName::Spawn("sleep 30".to_owned()),
+            CorePortOpenOpts {
+                read: true,
+                write: false,
+                ..Default::default()
+            },
+        )
+        .expect("open [in]-only port");
+    assert!(matches!(
+        host.port_command(in_port, owner_pid, b"disallowed", 0),
+        Err(CorePortErr::Closed)
+    ));
+    let in_msgs = wait_for_msgs(&mut owner, &dir, &mut wheel, 1, Duration::from_secs(2));
+    assert_eq!(in_msgs.len(), 1);
+    owner
+        .exec
+        .heap
+        .with_turn_read(in_msgs[0], |read, bw| {
+            assert_eq!(read.tuple_arity(bw), Some(3));
+            assert_eq!(read.tuple_element_1based(bw, 2).unwrap().raw(), in_port);
+            assert_eq!(
+                read.tuple_element_1based(bw, 3).unwrap().raw().as_atom(),
+                Some(host.atoms.ebadf)
+            );
+        })
+        .unwrap();
+
+    // 2. `[out]`-only port (`read: false, write: true`): stays alive on spawn, accepts `port_command`,
+    // and delivers `{Port, {exit_status, 0}}` after stdin EOF!
+    let out_port = host
+        .open_port(
+            0,
+            owner_pid,
+            CorePortOpenName::Spawn("cat >/dev/null".to_owned()),
+            CorePortOpenOpts {
+                read: false,
+                write: true,
+                exit_status: true,
+                ..Default::default()
+            },
+        )
+        .expect("open [out]-only port");
+    assert!(
+        host.lookup_probe(out_port).is_alive(),
+        "[out]-only port must stay open while child runs"
+    );
+    assert_eq!(
+        host.port_command(out_port, owner_pid, b"sink_payload", 0)
+            .unwrap(),
+        PortCmdResult::SyncOk
+    );
+    host.port_control(out_port, CORE_PORT_CTRL_CLOSE_STDIN, &[])
+        .unwrap();
+    let out_msgs = wait_for_msgs(&mut owner, &dir, &mut wheel, 2, Duration::from_secs(2));
+    assert_eq!(out_msgs.len(), 2); // {Port, {exit_status, 0}} + {'EXIT', Port, normal}
+
+    // 3. `close_port` AND `on_linked_process_exit` MUST `kill` + `wait` long-lived children (`sleep 60`)
+    // leaving ZERO running or zombie `/proc/<os_pid>` entries!
+    for via_owner_exit in [false, true] {
+        let sleep_port = host
+            .open_port(
+                0,
+                owner_pid,
+                CorePortOpenName::SpawnExecutable("/bin/sleep".to_owned()),
+                CorePortOpenOpts {
+                    args: vec!["60".to_owned()],
+                    ..Default::default()
+                },
+            )
+            .expect("spawn /bin/sleep 60");
+        let pid_bytes = host
+            .port_control(sleep_port, CORE_PORT_CTRL_OS_PID, &[])
+            .unwrap();
+        let os_pid = u32::from_be_bytes(pid_bytes.try_into().unwrap());
+        #[cfg(target_os = "linux")]
+        assert!(
+            std::path::Path::new(&format!("/proc/{os_pid}")).exists(),
+            "child /bin/sleep must be running before close"
+        );
+
+        if via_owner_exit {
+            assert_eq!(host.on_linked_process_exit(owner_pid, host.atoms.normal), 1);
+        } else {
+            host.close_port(sleep_port, host.atoms.normal).unwrap();
+            let _ = drain_mailbox_msgs(&mut owner, &dir, &mut wheel);
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            let proc_path = format!("/proc/{os_pid}");
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while std::path::Path::new(&proc_path).exists() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(
+                !std::path::Path::new(&proc_path).exists(),
+                "child pid {os_pid} must be killed and reaped (zero zombies!)"
+            );
+        }
+    }
 }

@@ -30,8 +30,9 @@ use dreamvm_core_heap::etf_wire::{RawWordSource, ScalarPair};
 use dreamvm_core_heap::origin_alloc::{OriginAlloc, Processes};
 use dreamvm_core_heap::region::{alloc_tracked_bin_box, pack_bytes_le_into_proc_vec};
 use dreamvm_core_word::{
-    ATOM_FALSE, ATOM_NORMAL, AtomTable, HDR_BIG_INT, HDR_HEAP_BIN, HDR_REFC_BIN, HDR_SUBTAG_MASK,
-    HDR_TUPLE, RawWord, SPACE_DETACHED, TAG_BOXED, TAG_CONS, TAG_TUPLE,
+    ATOM_FALSE, ATOM_NORMAL, ATOM_TRUE, AtomTable, HDR_BIG_INT, HDR_HEAP_BIN, HDR_REFC_BIN,
+    HDR_SUB_BIN, HDR_SUBTAG_MASK, HDR_TUPLE, RawWord, SPACE_DETACHED, TAG_BOXED, TAG_CONS,
+    TAG_TUPLE,
 };
 
 // ============================================================================
@@ -106,8 +107,18 @@ pub struct CorePortAtoms {
     pub spawn_driver: u32,
     /// `"busy_limits_port"`
     pub busy_limits_port: u32,
+    /// `"busy_limits_msgq"`
+    pub busy_limits_msgq: u32,
     /// `"disabled"`
     pub disabled: u32,
+    /// `"ebadf"`
+    pub ebadf: u32,
+    /// `"hide"`
+    pub hide: u32,
+    /// `"overlapped_io"`
+    pub overlapped_io: u32,
+    /// `"parallelism"`
+    pub parallelism: u32,
 }
 
 impl CorePortAtoms {
@@ -146,7 +157,12 @@ impl CorePortAtoms {
             spawn_executable: atoms.intern("spawn_executable"),
             spawn_driver: atoms.intern("spawn_driver"),
             busy_limits_port: atoms.intern("busy_limits_port"),
+            busy_limits_msgq: atoms.intern("busy_limits_msgq"),
             disabled: atoms.intern("disabled"),
+            ebadf: atoms.intern("ebadf"),
+            hide: atoms.intern("hide"),
+            overlapped_io: atoms.intern("overlapped_io"),
+            parallelism: atoms.intern("parallelism"),
         }
     }
 
@@ -378,16 +394,35 @@ enum FramedInboundItem {
     Line { eol: bool, bytes: Vec<u8> },
 }
 
+/// Hard cap on inbound `{packet, 1 | 2 | 4}` payload size (`64 MiB`).
+pub const MAX_PORT_PACKET_BYTES: usize = 64 * 1024 * 1024;
+
 struct CorePortFramer {
     mode: CorePortFraming,
+    max_packet_bytes: usize,
     pending: Vec<u8>,
     cr_held: bool,
 }
 
+#[inline]
+fn push_line_content_byte(
+    pending: &mut Vec<u8>,
+    cap: usize,
+    b: u8,
+    out: &mut Vec<FramedInboundItem>,
+) {
+    if pending.len() >= cap {
+        let bytes = core::mem::take(pending);
+        out.push(FramedInboundItem::Line { eol: false, bytes });
+    }
+    pending.push(b);
+}
+
 impl CorePortFramer {
-    fn new(mode: CorePortFraming) -> Self {
+    fn with_max_packet_bytes(mode: CorePortFraming, max_packet_bytes: usize) -> Self {
         Self {
             mode,
+            max_packet_bytes: max_packet_bytes.clamp(1, MAX_PORT_PACKET_BYTES),
             pending: Vec::new(),
             cr_held: false,
         }
@@ -402,14 +437,43 @@ impl CorePortFramer {
                 }
             }
             CorePortFraming::Packet(width) => {
+                let hdr_len = usize::from(width);
+                if self
+                    .pending
+                    .len()
+                    .saturating_add(chunk.len())
+                    .saturating_sub(hdr_len)
+                    > self.max_packet_bytes
+                {
+                    self.pending = Vec::new();
+                    return Err(CorePortErr::SystemLimit);
+                }
                 self.pending.extend_from_slice(chunk);
                 let mut pos = 0usize;
                 while let Some(slice) = self.pending.get(pos..) {
+                    // Reject oversize packet headers immediately before buffering unbounded bytes!
+                    let declared_opt = match width {
+                        1 => slice.first().map(|&n| usize::from(n)),
+                        2 => slice
+                            .split_first_chunk::<2>()
+                            .map(|(h, _)| usize::from(u16::from_be_bytes(*h))),
+                        4 => slice
+                            .split_first_chunk::<4>()
+                            .map(|(h, _)| u32::from_be_bytes(*h) as usize),
+                        _ => return Err(CorePortErr::BadArg),
+                    };
+                    let Some(declared_len) = declared_opt else {
+                        break;
+                    };
+                    if declared_len > self.max_packet_bytes {
+                        self.pending = Vec::new();
+                        return Err(CorePortErr::SystemLimit);
+                    }
+
                     let probe = core_port_packet_header_probe(slice, width);
                     if probe.hi == 0 {
                         break;
                     }
-                    let hdr_len = probe.hi as usize;
                     let pay_len = probe.lo as usize;
                     let total = hdr_len.saturating_add(pay_len);
                     let Some(payload) = slice.get(hdr_len..total) else {
@@ -436,8 +500,8 @@ impl CorePortFramer {
                             out.push(FramedInboundItem::Line { eol: true, bytes });
                             continue;
                         }
-                        let bytes = core::mem::take(&mut self.pending);
-                        out.push(FramedInboundItem::Line { eol: true, bytes });
+                        // Bare `\r` not followed by `\n` is ordinary line content in OTP!
+                        push_line_content_byte(&mut self.pending, cap, b'\r', &mut out);
                     }
                     if b == b'\n' {
                         let bytes = core::mem::take(&mut self.pending);
@@ -445,11 +509,7 @@ impl CorePortFramer {
                     } else if b == b'\r' {
                         self.cr_held = true;
                     } else {
-                        self.pending.push(b);
-                        if self.pending.len() >= cap {
-                            let bytes = core::mem::take(&mut self.pending);
-                            out.push(FramedInboundItem::Line { eol: false, bytes });
-                        }
+                        push_line_content_byte(&mut self.pending, cap, b, &mut out);
                     }
                 }
             }
@@ -459,12 +519,13 @@ impl CorePortFramer {
 
     fn flush_eof(&mut self) -> Vec<FramedInboundItem> {
         let mut out = Vec::new();
-        if let CorePortFraming::Line(_) = self.mode {
+        if let CorePortFraming::Line(max_len) = self.mode {
+            let cap = max_len.max(1);
             if self.cr_held {
                 self.cr_held = false;
-                let bytes = core::mem::take(&mut self.pending);
-                out.push(FramedInboundItem::Line { eol: true, bytes });
-            } else if !self.pending.is_empty() {
+                push_line_content_byte(&mut self.pending, cap, b'\r', &mut out);
+            }
+            if !self.pending.is_empty() {
                 let bytes = core::mem::take(&mut self.pending);
                 out.push(FramedInboundItem::Line { eol: false, bytes });
             }
@@ -487,22 +548,80 @@ pub struct OsSpawnPortDriver {
     driver_name: &'static str,
     os_pid: AtomicU32,
     closed: AtomicBool,
+    writable: bool,
+    ebadf_atom: u32,
     stdin: Mutex<Option<std::fs::File>>,
+    child: Mutex<Option<Child>>,
 }
 
 impl OsSpawnPortDriver {
-    fn new(driver_name: &'static str, os_pid: u32, stdin: Option<std::fs::File>) -> Self {
+    fn new(
+        driver_name: &'static str,
+        os_pid: u32,
+        writable: bool,
+        ebadf_atom: u32,
+        stdin: Option<std::fs::File>,
+        child: Child,
+    ) -> Self {
         Self {
             driver_name,
             os_pid: AtomicU32::new(os_pid),
             closed: AtomicBool::new(false),
+            writable,
+            ebadf_atom,
             stdin: Mutex::new(stdin),
+            child: Mutex::new(Some(child)),
         }
     }
 
     /// Returns the OS process identifier of the spawned child.
     pub fn os_pid(&self) -> u32 {
         self.os_pid.load(Ordering::Acquire)
+    }
+
+    fn take_child(&self) -> Option<Child> {
+        match self.child.lock() {
+            Ok(mut g) => g.take(),
+            Err(p) => p.into_inner().take(),
+        }
+    }
+
+    fn kill_and_reap(&self) -> Option<ExitStatus> {
+        let mut child = self.take_child()?;
+        let _ = child.kill();
+        child.wait().ok()
+    }
+
+    fn wait_for_natural_exit(&self) -> Option<ExitStatus> {
+        let mut backoff_ms = 1u64;
+        loop {
+            if self.closed.load(Ordering::Acquire) {
+                return self.kill_and_reap();
+            }
+            let polled = {
+                let mut guard = match self.child.lock() {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+                let child_ref = guard.as_mut()?;
+                match child_ref.try_wait() {
+                    Ok(Some(status)) => {
+                        *guard = None;
+                        Some(Some(status))
+                    }
+                    Ok(None) => None,
+                    Err(_) => {
+                        *guard = None;
+                        Some(None)
+                    }
+                }
+            };
+            if let Some(done) = polled {
+                return done;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(backoff_ms));
+            backoff_ms = (backoff_ms + 1).min(10);
+        }
     }
 }
 
@@ -514,6 +633,9 @@ impl PortDriver for OsSpawnPortDriver {
     fn try_write_now(&self, data: &[u8]) -> SyncWriteOutcome {
         if self.closed.load(Ordering::Acquire) {
             return SyncWriteOutcome::Closed(0);
+        }
+        if !self.writable {
+            return SyncWriteOutcome::Closed(self.ebadf_atom);
         }
         let mut guard = match self.stdin.lock() {
             Ok(g) => g,
@@ -555,11 +677,15 @@ impl PortDriver for OsSpawnPortDriver {
 
     fn close(&self) {
         self.closed.store(true, Ordering::Release);
-        let mut guard = match self.stdin.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
-        *guard = None;
+        {
+            let mut guard = match self.stdin.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            *guard = None;
+        }
+        // Kill and reap child process outside `stdin` / `child` locks so zero zombies remain!
+        let _ = self.kill_and_reap();
     }
 }
 
@@ -573,6 +699,8 @@ struct PortRuntimeMeta {
     binary_mode: bool,
     exit_status: bool,
     eof: bool,
+    extra_input_bytes: u64,
+    extra_input_msgs: u64,
 }
 
 /// High-level port host bridging OS subprocesses and built-in drivers directly onto
@@ -584,6 +712,8 @@ pub struct CorePortHost {
     pub trap_host: Arc<DirectoryIoTrapHost>,
     /// Pre-interned port atoms.
     pub atoms: CorePortAtoms,
+    /// Configured inbound/outbound buffer cap (`max_buffer_bytes`).
+    max_buffer_bytes: usize,
     /// Per-live-port framing & delivery metadata keyed by `port_word.0`.
     metas: Arc<Mutex<HashMap<u64, PortRuntimeMeta>>>,
 }
@@ -608,6 +738,7 @@ impl CorePortHost {
             table,
             trap_host,
             atoms: port_atoms,
+            max_buffer_bytes: max_buffer_bytes.max(1),
             metas: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -736,6 +867,8 @@ impl CorePortHost {
                 binary_mode: opts.binary_mode,
                 exit_status: opts.exit_status,
                 eof: opts.eof,
+                extra_input_bytes: 0,
+                extra_input_msgs: 0,
             },
         );
     }
@@ -770,7 +903,7 @@ impl CorePortHost {
             if opts.write {
                 cmd.stdin(Stdio::piped());
             } else {
-                cmd.stdin(Stdio::inherit());
+                cmd.stdin(Stdio::null());
             }
             if opts.read {
                 if opts.stderr_to_stdout {
@@ -780,7 +913,7 @@ impl CorePortHost {
                             rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC)
                                 .map_err(std::io::Error::from)?;
                         let child_err = child_out.as_fd().try_clone_to_owned()?;
-                        cmd.stdout(Stdio::inherit()).stderr(Stdio::inherit());
+                        cmd.stdout(Stdio::null()).stderr(Stdio::null());
                         cmd.fd_mappings(vec![
                             FdMapping {
                                 parent_fd: child_out,
@@ -807,13 +940,13 @@ impl CorePortHost {
                     cmd.stdout(Stdio::piped()).stderr(Stdio::inherit());
                 }
             } else {
-                cmd.stdout(Stdio::inherit()).stderr(Stdio::inherit());
+                cmd.stdout(Stdio::null()).stderr(Stdio::inherit());
             }
         } else {
             #[cfg(unix)]
             {
-                cmd.stdin(Stdio::inherit())
-                    .stdout(Stdio::inherit())
+                cmd.stdin(Stdio::null())
+                    .stdout(Stdio::null())
                     .stderr(Stdio::inherit());
                 let mut mappings = Vec::with_capacity(2);
                 if opts.write {
@@ -872,45 +1005,58 @@ impl CorePortHost {
                 .map(|s| std::fs::File::from(std::os::fd::OwnedFd::from(s)))
         };
 
-        let drv = Arc::new(OsSpawnPortDriver::new(driver_name, os_pid, stdin_file));
+        let drv = Arc::new(OsSpawnPortDriver::new(
+            driver_name,
+            os_pid,
+            opts.write,
+            self.atoms.ebadf,
+            stdin_file,
+            child,
+        ));
         let drv_handle = Arc::clone(&drv);
-        let port = self.table.open_port(
+        let port = match self.table.open_port(
             sched_home,
             owner_pid,
             PortDriverKind::Custom(Box::new(OsSpawnDriverRef(drv))),
             table_cfg,
             self.trap_host.as_ref(),
-        )?;
+        ) {
+            Ok(p) => p,
+            Err(err) => {
+                drv_handle.close();
+                return Err(err.into());
+            }
+        };
         self.record_meta(port, opts);
 
         let table = Arc::clone(&self.table);
         let trap_host = Arc::clone(&self.trap_host);
         let metas = Arc::clone(&self.metas);
         let atoms = self.atoms;
+        let max_pkt_bytes = self.max_buffer_bytes;
         let meta = PortRuntimeMeta {
             framing: opts.framing,
             binary_mode: opts.binary_mode,
             exit_status: opts.exit_status,
             eof: opts.eof,
+            extra_input_bytes: 0,
+            extra_input_msgs: 0,
         };
 
-        std::thread::Builder::new()
-            .name(format!("dream-port-{os_pid}"))
-            .spawn(move || {
-                run_os_port_reader_loop(
-                    port,
-                    owner_pid,
-                    child,
-                    stdout_file,
-                    drv_handle,
-                    table,
-                    trap_host,
-                    metas,
-                    atoms,
-                    meta,
-                );
-            })
-            .map_err(CorePortErr::Io)?;
+        std::thread::spawn(move || {
+            run_os_port_reader_loop(
+                port,
+                owner_pid,
+                stdout_file,
+                drv_handle,
+                table,
+                trap_host,
+                metas,
+                atoms,
+                meta,
+                max_pkt_bytes,
+            );
+        });
 
         Ok(port)
     }
@@ -1038,7 +1184,14 @@ impl CorePortHost {
 
     /// Returns `erlang:port_info/1` snapshot for `port`.
     pub fn port_info(&self, port: RawWord) -> Option<PortInfo> {
-        self.table.port_info(port)
+        let mut info = self.table.port_info(port)?;
+        if let Ok(g) = self.metas.lock()
+            && let Some(m) = g.get(&port.0)
+        {
+            info.input_bytes = info.input_bytes.saturating_add(m.extra_input_bytes);
+            info.input_msgs = info.input_msgs.saturating_add(m.extra_input_msgs);
+        }
+        Some(info)
     }
 
     /// Transfers port ownership (`erlang:port_connect/2`).
@@ -1085,8 +1238,15 @@ impl CorePortHost {
 
     /// Propagates a linked process termination across open ports.
     pub fn on_linked_process_exit(&self, dead_pid: RawWord, reason_atom: u32) -> usize {
-        self.table
-            .on_linked_process_exit(dead_pid, reason_atom, self.trap_host.as_ref())
+        let closed_count =
+            self.table
+                .on_linked_process_exit(dead_pid, reason_atom, self.trap_host.as_ref());
+        if closed_count > 0
+            && let Ok(mut g) = self.metas.lock()
+        {
+            g.retain(|&raw, _| self.table.lookup_probe(RawWord(raw)).is_alive());
+        }
+        closed_count
     }
 }
 
@@ -1139,7 +1299,6 @@ fn exit_status_code(status: ExitStatus) -> i32 {
 fn run_os_port_reader_loop(
     port: RawWord,
     initial_owner: RawWord,
-    mut child: Child,
     stdout_opt: Option<std::fs::File>,
     driver: Arc<OsSpawnPortDriver>,
     table: Arc<PortTable>,
@@ -1147,26 +1306,53 @@ fn run_os_port_reader_loop(
     metas: Arc<Mutex<HashMap<u64, PortRuntimeMeta>>>,
     atoms: CorePortAtoms,
     meta: PortRuntimeMeta,
+    max_packet_bytes: usize,
 ) {
-    let mut framer = CorePortFramer::new(meta.framing);
-    let mut buf = [0u8; 8192];
+    let Some(mut stdout) = stdout_opt else {
+        // `[out]`-only port (`opts.read == false`): keep port alive while child runs!
+        let exit_opt = driver.wait_for_natural_exit();
+        if driver.closed.load(Ordering::Acquire) || !table.lookup_probe(port).is_alive() {
+            if let Ok(mut g) = metas.lock() {
+                g.remove(&port.0);
+            }
+            return;
+        }
+        if meta.exit_status {
+            let code = exit_opt.map(exit_status_code).unwrap_or(-1);
+            let owner = current_port_owner(&table, port, initial_owner);
+            deliver_exit_status(&trap_host, owner, port, code, atoms.exit_status);
+        }
+        if table.lookup_probe(port).is_alive() && !meta.eof {
+            let _ = table.close_port(port, atoms.normal, trap_host.as_ref());
+            if let Ok(mut g) = metas.lock() {
+                g.remove(&port.0);
+            }
+        }
+        return;
+    };
 
-    if let Some(mut stdout) = stdout_opt {
-        loop {
-            match stdout.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => {
-                    if driver.closed.load(Ordering::Acquire) {
-                        break;
-                    }
-                    if let Some(chunk) = buf.get(..n)
-                        && let Ok(items) = framer.push_bytes(chunk)
-                    {
+    let mut framer = CorePortFramer::with_max_packet_bytes(meta.framing, max_packet_bytes);
+    let mut buf = [0u8; 8192];
+    let mut framing_err = false;
+
+    loop {
+        match stdout.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if driver.closed.load(Ordering::Acquire) {
+                    break;
+                }
+                let Some(chunk) = buf.get(..n) else {
+                    break;
+                };
+                match framer.push_bytes(chunk) {
+                    Ok(items) => {
                         for item in items {
                             let owner = current_port_owner(&table, port, initial_owner);
                             deliver_framed_item(
                                 &table,
                                 &trap_host,
+                                &metas,
                                 owner,
                                 port,
                                 item,
@@ -1175,30 +1361,32 @@ fn run_os_port_reader_loop(
                             );
                         }
                     }
+                    Err(_) => {
+                        framing_err = true;
+                        break;
+                    }
                 }
-                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                Err(_) => break,
             }
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => break,
         }
     }
 
-    if driver.closed.load(Ordering::Acquire) || !table.lookup_probe(port).is_alive() {
-        let _ = child.wait();
+    if framing_err {
+        let _ = driver.kill_and_reap();
+        let _ = table.close_port(port, atoms.ebadf, trap_host.as_ref());
         if let Ok(mut g) = metas.lock() {
             g.remove(&port.0);
         }
         return;
     }
 
-    if meta.exit_status {
-        let code = match child.wait() {
-            Ok(status) => exit_status_code(status),
-            Err(_) => -1,
-        };
-        if table.lookup_probe(port).is_alive() {
-            let owner = current_port_owner(&table, port, initial_owner);
-            deliver_exit_status(&trap_host, owner, port, code, atoms.exit_status);
+    if driver.closed.load(Ordering::Acquire) || !table.lookup_probe(port).is_alive() {
+        let _ = driver.kill_and_reap();
+        if let Ok(mut g) = metas.lock() {
+            g.remove(&port.0);
         }
+        return;
     }
 
     for item in framer.flush_eof() {
@@ -1209,6 +1397,7 @@ fn run_os_port_reader_loop(
         deliver_framed_item(
             &table,
             &trap_host,
+            &metas,
             owner,
             port,
             item,
@@ -1217,20 +1406,31 @@ fn run_os_port_reader_loop(
         );
     }
 
-    if table.lookup_probe(port).is_alive() {
+    if meta.exit_status {
+        let code = driver
+            .wait_for_natural_exit()
+            .map(exit_status_code)
+            .unwrap_or(-1);
+        if !driver.closed.load(Ordering::Acquire) && table.lookup_probe(port).is_alive() {
+            let owner = current_port_owner(&table, port, initial_owner);
+            deliver_exit_status(&trap_host, owner, port, code, atoms.exit_status);
+        }
+    }
+
+    if !driver.closed.load(Ordering::Acquire) && table.lookup_probe(port).is_alive() {
         if meta.eof {
             let owner = current_port_owner(&table, port, initial_owner);
             trap_host.deliver_port_status(owner, port, atoms.eof);
+            if !meta.exit_status {
+                let _ = driver.wait_for_natural_exit();
+            }
         } else {
+            let _ = driver.wait_for_natural_exit();
             let _ = table.close_port(port, atoms.normal, trap_host.as_ref());
             if let Ok(mut g) = metas.lock() {
                 g.remove(&port.0);
             }
         }
-    }
-
-    if !meta.exit_status {
-        let _ = child.wait();
     }
 }
 
@@ -1244,9 +1444,24 @@ fn current_port_owner(table: &PortTable, port: RawWord, fallback: RawWord) -> Ra
     }
 }
 
+fn record_extra_input(
+    metas: &Mutex<HashMap<u64, PortRuntimeMeta>>,
+    port: RawWord,
+    byte_len: usize,
+) {
+    if let Ok(mut g) = metas.lock()
+        && let Some(m) = g.get_mut(&port.0)
+    {
+        m.extra_input_bytes = m.extra_input_bytes.saturating_add(byte_len as u64);
+        m.extra_input_msgs = m.extra_input_msgs.saturating_add(1);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn deliver_framed_item(
     table: &PortTable,
     trap_host: &DirectoryIoTrapHost,
+    metas: &Mutex<HashMap<u64, PortRuntimeMeta>>,
     owner: RawWord,
     port: RawWord,
     item: FramedInboundItem,
@@ -1258,10 +1473,12 @@ fn deliver_framed_item(
             if binary_mode {
                 let _ = table.push_inbound_packet(port, &bytes, trap_host);
             } else {
+                record_extra_input(metas, port, bytes.len());
                 deliver_port_data_list(&trap_host.dir, owner, port, &bytes, atoms.data);
             }
         }
         FramedInboundItem::Line { eol, bytes } => {
+            record_extra_input(metas, port, bytes.len());
             deliver_port_line_data(&trap_host.dir, owner, port, eol, &bytes, binary_mode, atoms);
         }
     }
@@ -1274,17 +1491,6 @@ fn deliver_exit_status(
     code: i32,
     exit_status_atom: u32,
 ) {
-    let payload = DetachedTerm::InlineWords {
-        root: RawWord::direct(TAG_TUPLE, SPACE_DETACHED, 3),
-        len: 4,
-        words: [
-            RawWord::tuple_header(2),
-            RawWord::atom(exit_status_atom),
-            RawWord::small(i64::from(code)),
-            RawWord::nil(),
-        ],
-    };
-    let _ = payload;
     let mut words = Vec::with_capacity_in(6, OriginAlloc::new());
     words.push(RawWord::tuple_header(2));
     words.push(RawWord::atom(exit_status_atom));
@@ -1423,6 +1629,16 @@ fn build_byte_list_in_slab(
 // Zero-AST `RawWordSource` Parser for `open_port({spawn | spawn_executable, ...}, Opts)`
 // ============================================================================
 
+#[inline]
+fn is_cons_word(w: RawWord) -> bool {
+    w.tag() == TAG_CONS || matches!(w.as_overflow_ref(), Some((TAG_CONS, _)))
+}
+
+#[inline]
+fn is_boxed_word(w: RawWord) -> bool {
+    w.tag() == TAG_BOXED || matches!(w.as_overflow_ref(), Some((TAG_BOXED, _)))
+}
+
 /// Parses `open_port(PortName, PortSettings)` directly from `RawWordSource` (`0` AST).
 ///
 /// # Errors
@@ -1442,7 +1658,7 @@ pub fn parse_core_open_port_args(
     let mut saw_argv = false;
 
     let mut cur = opts_word;
-    while cur.tag() == TAG_CONS {
+    while is_cons_word(cur) {
         let pair = src
             .read_tail(cur, TAG_CONS)
             .and_then(|s| s.get(..2))
@@ -1473,6 +1689,8 @@ pub fn parse_core_open_port_args(
                 opts.use_stdio = true;
             } else if a == port_atoms.nouse_stdio {
                 opts.use_stdio = false;
+            } else if a == port_atoms.hide || a == port_atoms.overlapped_io {
+                // Accepted no-op compatibility flags in OTP `open_port/2`.
             } else {
                 return Err(CorePortErr::BadOpt);
             }
@@ -1519,12 +1737,31 @@ pub fn parse_core_open_port_args(
                 {
                     let lo = read_raw_usize(src, pair_lims[0]).ok_or(CorePortErr::BadOpt)?;
                     let hi = read_raw_usize(src, pair_lims[1]).ok_or(CorePortErr::BadOpt)?;
-                    if lo > hi {
+                    if lo == 0 || hi == 0 {
                         return Err(CorePortErr::BadOpt);
                     }
-                    opts.low_watermark = lo;
-                    opts.high_watermark = hi.max(1);
+                    // OTP 29.0.5 clamps `Low` to `High` when `Low > High`.
+                    opts.high_watermark = hi;
+                    opts.low_watermark = lo.min(hi);
                 } else {
+                    return Err(CorePortErr::BadOpt);
+                }
+            } else if key == port_atoms.busy_limits_msgq {
+                if val.as_atom() != Some(port_atoms.disabled) {
+                    let Some(pair_lims) = read_tuple_elems(src, val) else {
+                        return Err(CorePortErr::BadOpt);
+                    };
+                    if pair_lims.len() != 2 {
+                        return Err(CorePortErr::BadOpt);
+                    }
+                    let lo = read_raw_usize(src, pair_lims[0]).ok_or(CorePortErr::BadOpt)?;
+                    let hi = read_raw_usize(src, pair_lims[1]).ok_or(CorePortErr::BadOpt)?;
+                    if lo == 0 || hi == 0 {
+                        return Err(CorePortErr::BadOpt);
+                    }
+                }
+            } else if key == port_atoms.parallelism {
+                if val.as_atom() != Some(ATOM_TRUE) && val.as_atom() != Some(ATOM_FALSE) {
                     return Err(CorePortErr::BadOpt);
                 }
             } else {
@@ -1597,25 +1834,30 @@ fn read_tuple_elems(src: &impl RawWordSource, w: RawWord) -> Option<&[RawWord]> 
     tail.get(1..1 + arity)
 }
 
+fn unpack_heap_bin_bytes(tail: &[RawWord], len: usize) -> Option<Vec<u8>> {
+    let data_words = len.div_ceil(8);
+    let words = tail.get(1..1 + data_words)?;
+    let mut bytes = Vec::with_capacity(len);
+    let mut rem = len;
+    for w in words {
+        let take = rem.min(8);
+        let le = w.0.to_le_bytes();
+        if let Some(s) = le.get(..take) {
+            bytes.extend_from_slice(s);
+        }
+        rem -= take;
+    }
+    Some(bytes)
+}
+
 fn read_raw_string(src: &impl RawWordSource, mut cur: RawWord) -> Option<String> {
-    if cur.tag() == TAG_BOXED {
+    if is_boxed_word(cur) {
         let tail = src.read_tail(cur, TAG_BOXED)?;
         let hdr = tail.first()?.0;
         match hdr & HDR_SUBTAG_MASK {
             HDR_HEAP_BIN => {
                 let len = RawWord::header_payload(hdr);
-                let data_words = len.div_ceil(8);
-                let words = tail.get(1..1 + data_words)?;
-                let mut bytes = Vec::with_capacity(len);
-                let mut rem = len;
-                for w in words {
-                    let take = rem.min(8);
-                    let le = w.0.to_le_bytes();
-                    if let Some(s) = le.get(..take) {
-                        bytes.extend_from_slice(s);
-                    }
-                    rem -= take;
-                }
+                let bytes = unpack_heap_bin_bytes(tail, len)?;
                 return String::from_utf8(bytes).ok();
             }
             HDR_REFC_BIN => {
@@ -1624,11 +1866,42 @@ fn read_raw_string(src: &impl RawWordSource, mut cur: RawWord) -> Option<String>
                 let s = src.read_bin_slice(bin_id, len)?;
                 return core::str::from_utf8(s).ok().map(str::to_owned);
             }
+            HDR_SUB_BIN => {
+                let sub = tail.first_chunk::<4>()?;
+                let (bit_len_rem, bit_off_rem) = RawWord::sub_bin_rem_bits(hdr);
+                if bit_len_rem != 0 || bit_off_rem != 0 {
+                    return None;
+                }
+                let orig = sub[1];
+                let byte_off = sub[2].0 as usize;
+                let byte_len = sub[3].0 as usize;
+                let end = byte_off.checked_add(byte_len)?;
+                let orig_tail = src.read_tail(orig, TAG_BOXED)?;
+                let orig_hdr = orig_tail.first()?.0;
+                return match orig_hdr & HDR_SUBTAG_MASK {
+                    HDR_HEAP_BIN => {
+                        let total = RawWord::header_payload(orig_hdr);
+                        let bytes = unpack_heap_bin_bytes(orig_tail, total)?;
+                        core::str::from_utf8(bytes.get(byte_off..end)?)
+                            .ok()
+                            .map(str::to_owned)
+                    }
+                    HDR_REFC_BIN => {
+                        let total = RawWord::header_payload(orig_hdr);
+                        let bin_id = orig_tail.get(1)?.0 as u32;
+                        let slice = src.read_bin_slice(bin_id, total)?;
+                        core::str::from_utf8(slice.get(byte_off..end)?)
+                            .ok()
+                            .map(str::to_owned)
+                    }
+                    _ => None,
+                };
+            }
             _ => return None,
         }
     }
     let mut out = String::new();
-    while cur.tag() == TAG_CONS {
+    while is_cons_word(cur) {
         let pair = src.read_tail(cur, TAG_CONS)?.get(..2)?;
         let ch_i = pair[0].as_small()?;
         let ch_u = u32::try_from(ch_i).ok()?;
@@ -1640,7 +1913,7 @@ fn read_raw_string(src: &impl RawWordSource, mut cur: RawWord) -> Option<String>
 
 fn read_raw_string_list(src: &impl RawWordSource, mut cur: RawWord) -> Option<Vec<String>> {
     let mut out = Vec::new();
-    while cur.tag() == TAG_CONS {
+    while is_cons_word(cur) {
         let pair = src.read_tail(cur, TAG_CONS)?.get(..2)?;
         out.push(read_raw_string(src, pair[0])?);
         cur = pair[1];
@@ -1654,7 +1927,7 @@ fn read_raw_env_list(
     _atoms: &CorePortAtoms,
 ) -> Option<Vec<(String, Option<String>)>> {
     let mut out = Vec::new();
-    while cur.tag() == TAG_CONS {
+    while is_cons_word(cur) {
         let pair = src.read_tail(cur, TAG_CONS)?.get(..2)?;
         let elems = read_tuple_elems(src, pair[0])?;
         if elems.len() != 2 {

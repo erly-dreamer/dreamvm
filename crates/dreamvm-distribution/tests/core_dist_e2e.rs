@@ -1,21 +1,22 @@
 //! End-to-end 2-node `CoreDistPeer` <-> `CoreDistPeer` + OTP 29.0.5 differential suite.
 
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use dreamvm_core_actor::kernel::{
     PidSlotDirectory, SignalFoldResult, fold_signal_into_actor, pack_alias_ref_id,
 };
 use dreamvm_core_actor::{Actor, AsyncActorBody, AsyncPoll, AsyncTurnCtx, LocalTimerWheel};
 use dreamvm_core_heap::etf_wire::{
-    DetachedEtfSlab, EtfContext, VmIdentity, decode_etf_v131_to_detached, encode_etf_v131,
+    DetachedEtfSlab, EtfContext, EtfDecodeErr, VmIdentity, decode_etf_v131_to_detached,
+    encode_etf_v131,
 };
 use dreamvm_core_heap::origin_alloc::{AllocCategory, Binary, OriginAlloc, Processes};
 use dreamvm_core_heap::region::RegionOwner;
-use dreamvm_core_word::{AtomTable, NodeIdentityTable, RawWord};
+use dreamvm_core_word::{AtomTable, HDR_EXTERNAL_ID, HDR_SUBTAG_MASK, NodeIdentityTable, RawWord};
 use dreamvm_distribution::core_dist::{
-    CoreDistEvent, CoreDistPeer, CoreMonitorTarget, DOP_ALIAS_SEND, DOP_LINK, DOP_MONITOR_P,
-    DOP_PAYLOAD_EXIT, DOP_REG_SEND, DOP_SEND, DOP_SPAWN_REPLY, DOP_SPAWN_REQUEST, DOP_UNLINK_ID,
-    RemoteWireRef, core_dist_ctrl_opcode_probe,
+    CoreDistErr, CoreDistEvent, CoreDistPeer, CoreMonitorTarget, DOP_ALIAS_SEND, DOP_EXIT_TT,
+    DOP_EXIT2_TT, DOP_LINK, DOP_MONITOR_P, DOP_PAYLOAD_EXIT, DOP_REG_SEND, DOP_SEND,
+    DOP_SPAWN_REPLY, DOP_SPAWN_REQUEST, DOP_UNLINK_ID, RemoteWireRef, core_dist_ctrl_opcode_probe,
 };
 use dreamvm_test_toolchain::OtpInstallation;
 use erly_erldist::{DFlag, DFlags, NodeDownReason};
@@ -602,7 +603,8 @@ fn all_dop_control_opcodes_and_alias_spawn_unlink_roundtrip() {
         .exec
         .heap
         .with_turn_read(spawn_reply_msg, |read, bw| {
-            assert_eq!(read.tuple_arity(bw), Some(3));
+            // OTP 29.0.5 delivers a 4-tuple `{spawn_reply, ReqRef, ok, Pid}`.
+            assert_eq!(read.tuple_arity(bw), Some(4));
             assert_eq!(
                 atoms_a
                     .resolve(
@@ -615,8 +617,28 @@ fn all_dop_control_opcodes_and_alias_spawn_unlink_roundtrip() {
                     .as_deref(),
                 Some("spawn_reply")
             );
+            assert_eq!(
+                atoms_a
+                    .resolve(
+                        read.tuple_element_1based(bw, 3)
+                            .unwrap()
+                            .raw()
+                            .as_atom()
+                            .unwrap()
+                    )
+                    .as_deref(),
+                Some("ok")
+            );
+            let spawned_pid_w = read.tuple_element_1based(bw, 4).unwrap().raw();
+            let tail = read.space_slice(spawned_pid_w.0);
+            assert_eq!(
+                tail[spawned_pid_w.ptr_index()].0 & HDR_SUBTAG_MASK,
+                HDR_EXTERNAL_ID
+            );
         })
         .unwrap();
+    // Verify `flags = 1` (`link`) established the link in `peer_a`!
+    assert_eq!(peer_a.active_link_count(), 1);
     let alias_delivered = actor_a
         .exec
         .mailbox
@@ -693,6 +715,8 @@ fn otp_etf_wire_payload_decodes_zero_ast_in_core_dist() {
     };
     let erl = otp.executable("erl").expect("erl");
     let out = Command::new(erl)
+        .stdin(Stdio::null())
+        .env("ERL_CRASH_DUMP", "/dev/null")
         .args([
             "-noshell",
             "-eval",
@@ -782,4 +806,512 @@ fn detached_slab_origin_alloc_zero_byte_leak_check() {
         "0 Processes OriginAlloc leak"
     );
     assert_eq!(Binary::live_bytes(), base_bin, "0 Binary OriginAlloc leak");
+}
+
+#[test]
+fn dop_exit_tt_13_18_remote_down_object_fidelity_and_demonitor_gate() {
+    let atoms_a = AtomTable::with_bootstrap();
+    let nodes_a = NodeIdentityTable::new();
+    let dir_a = PidSlotDirectory::new(
+        2,
+        atoms_a.intern("kill"),
+        atoms_a.intern("killed"),
+        atoms_a.intern("noproc"),
+    );
+
+    let atoms_b = AtomTable::with_bootstrap();
+    let nodes_b = NodeIdentityTable::new();
+    let dir_b = PidSlotDirectory::new(
+        2,
+        atoms_b.intern("kill"),
+        atoms_b.intern("killed"),
+        atoms_b.intern("noproc"),
+    );
+
+    let id_a = VmIdentity::new(&atoms_a, "tt_a@localhost", 1);
+    let id_b = VmIdentity::new(&atoms_b, "tt_b@localhost", 1);
+    // Clear `ExitPayload` so `send_dop_exit` / `send_dop_exit2_traced` emit legacy `DOP_EXIT_TT (13)`
+    // and `DOP_EXIT2_TT (18)` `{Op, From, To, TraceToken, Reason}`!
+    let no_payload_dflags = DFlags::default().clear(DFlag::ExitPayload);
+
+    let mut peer_a = CoreDistPeer::new(
+        id_a,
+        "tt_b@localhost",
+        1,
+        no_payload_dflags,
+        &atoms_a,
+        &nodes_a,
+    );
+    let mut peer_b = CoreDistPeer::new(
+        id_b,
+        "tt_a@localhost",
+        1,
+        no_payload_dflags,
+        &atoms_b,
+        &nodes_b,
+    );
+
+    let (_, pid_a, _) = dir_a.reserve_pid_on(0);
+    let (_, pid_b, _) = dir_b.reserve_pid_on(0);
+    let mut actor_a = make_actor(pid_a);
+    let mut actor_b = make_actor(pid_b);
+    actor_b.hot.trap_exit = true;
+    let mut wheel_a = LocalTimerWheel::new(1);
+    let mut wheel_b = LocalTimerWheel::new(1);
+
+    let (_, gen_b, lid_b) = pid_b.as_pid().unwrap();
+    let id_ser_b = (u64::from(gen_b) << 32) | u64::from(lid_b);
+
+    let mut slab = DetachedEtfSlab::new();
+    let ext_b_idx = slab.words.len();
+    slab.words.push(RawWord(
+        dreamvm_core_word::HeaderWord::new(
+            dreamvm_core_word::HeaderSubtag::ExternalId,
+            dreamvm_core_heap::etf_wire::EXT_KIND_PID,
+            u64::from(peer_a.peer_slot.0),
+        )
+        .0,
+    ));
+    slab.words.push(RawWord(id_ser_b));
+    let ext_b_w = RawWord::direct(
+        dreamvm_core_word::TAG_BOXED,
+        dreamvm_core_word::SPACE_DETACHED,
+        ext_b_idx,
+    );
+    let tok_w = RawWord::atom(atoms_a.intern("seq_token_marker"));
+
+    // 1. `DOP_EXIT_TT (13)` `{13, From, To, TraceToken, Reason}` must deliver `Reason`, NOT `TraceToken`!
+    peer_a
+        .send_dop_link(pid_a, peer_a.peer_slot, id_ser_b, &atoms_a, &nodes_a)
+        .unwrap();
+    let _ = peer_b
+        .feed_wire_bytes(&peer_a.drain_wire_bytes(), &atoms_b, &nodes_b, &dir_b)
+        .unwrap();
+    drain_actor_signals(&mut actor_b, &dir_b, &mut wheel_b);
+
+    let reason13 = RawWord::atom(atoms_a.intern("exact_reason_13"));
+    peer_a
+        .send_dop_exit(
+            pid_a,
+            &slab.as_turn_read(),
+            ext_b_w,
+            &slab.as_turn_read(),
+            reason13,
+            Some(tok_w),
+            &atoms_a,
+            &nodes_a,
+        )
+        .unwrap();
+    let p13 = peer_b
+        .feed_wire_bytes(&peer_a.drain_wire_bytes(), &atoms_b, &nodes_b, &dir_b)
+        .unwrap();
+    assert!(matches!(
+        p13.events.as_slice(),
+        [CoreDistEvent::Delivered {
+            opcode: DOP_EXIT_TT,
+            ..
+        }]
+    ));
+
+    // 2. `DOP_EXIT2_TT (18)` `{18, From, To, TraceToken, Reason}` must also deliver `Reason`!
+    let reason18 = RawWord::atom(atoms_a.intern("exact_reason_18"));
+    peer_a
+        .send_dop_exit2_traced(
+            pid_a,
+            &slab.as_turn_read(),
+            ext_b_w,
+            &slab.as_turn_read(),
+            reason18,
+            Some(tok_w),
+            &atoms_a,
+            &nodes_a,
+        )
+        .unwrap();
+    let p18 = peer_b
+        .feed_wire_bytes(&peer_a.drain_wire_bytes(), &atoms_b, &nodes_b, &dir_b)
+        .unwrap();
+    assert!(matches!(
+        p18.events.as_slice(),
+        [CoreDistEvent::Delivered {
+            opcode: DOP_EXIT2_TT,
+            ..
+        }]
+    ));
+
+    drain_actor_signals(&mut actor_b, &dir_b, &mut wheel_b);
+    let mut mh_b = actor_b.hot.msg_head;
+    let mut sc_b = actor_b.hot.save_cursor;
+    for expected_reason in ["exact_reason_13", "exact_reason_18"] {
+        let msg = actor_b
+            .exec
+            .mailbox
+            .pop_front(&mut mh_b, &mut sc_b)
+            .unwrap();
+        actor_b
+            .exec
+            .heap
+            .with_turn_read(msg, |read, bw| {
+                assert_eq!(read.tuple_arity(bw), Some(3));
+                let r_atom = read
+                    .tuple_element_1based(bw, 3)
+                    .unwrap()
+                    .raw()
+                    .as_atom()
+                    .unwrap();
+                assert_eq!(atoms_b.resolve(r_atom).as_deref(), Some(expected_reason));
+            })
+            .unwrap();
+    }
+    actor_b.hot.msg_head = mh_b;
+    actor_b.hot.save_cursor = sc_b;
+
+    // 3. Remote `{RegName, PeerNode}` monitor -> unregistered target synthesizes `DOP_MONITOR_P_EXIT`
+    // and delivers `{'DOWN', Ref, process, {RegName, 'tt_b@localhost'}, noproc}` (matching OTP 29.0.5)!
+    let reg_mon_ref = CoreDistPeer::alloc_monitor_ref_id();
+    let missing_name = atoms_a.intern("missing_remote_srv");
+    peer_a
+        .send_dop_monitor_p(
+            pid_a,
+            CoreMonitorTarget::RegisteredName {
+                name_atom: missing_name,
+            },
+            reg_mon_ref,
+            &atoms_a,
+            &nodes_a,
+        )
+        .unwrap();
+    let _ = peer_b
+        .feed_wire_bytes(&peer_a.drain_wire_bytes(), &atoms_b, &nodes_b, &dir_b)
+        .unwrap();
+    let _ = peer_a
+        .feed_wire_bytes(&peer_b.drain_wire_bytes(), &atoms_a, &nodes_a, &dir_a)
+        .unwrap();
+    drain_actor_signals(&mut actor_a, &dir_a, &mut wheel_a);
+    let mut mh_a = actor_a.hot.msg_head;
+    let mut sc_a = actor_a.hot.save_cursor;
+    let down_reg = actor_a
+        .exec
+        .mailbox
+        .pop_front(&mut mh_a, &mut sc_a)
+        .unwrap();
+    actor_a
+        .exec
+        .heap
+        .with_turn_read(down_reg, |read, bw| {
+            assert_eq!(read.tuple_arity(bw), Some(5));
+            let obj = read.tuple_element_1based(bw, 4).unwrap();
+            assert_eq!(read.tuple_arity(obj), Some(2));
+            let n_atom = read
+                .tuple_element_1based(obj, 1)
+                .unwrap()
+                .raw()
+                .as_atom()
+                .unwrap();
+            let node_atom = read
+                .tuple_element_1based(obj, 2)
+                .unwrap()
+                .raw()
+                .as_atom()
+                .unwrap();
+            assert_eq!(
+                atoms_a.resolve(n_atom).as_deref(),
+                Some("missing_remote_srv")
+            );
+            assert_eq!(
+                atoms_a.resolve(node_atom).as_deref(),
+                Some("tt_b@localhost")
+            );
+        })
+        .unwrap();
+    actor_a.hot.msg_head = mh_a;
+    actor_a.hot.save_cursor = sc_a;
+
+    // 4. `send_dop_demonitor_p` before inbound `DOP_MONITOR_P_EXIT` suppresses late `'DOWN'`!
+    let demon_ref = CoreDistPeer::alloc_monitor_ref_id();
+    peer_a
+        .send_dop_monitor_p(
+            pid_a,
+            CoreMonitorTarget::RegisteredName {
+                name_atom: missing_name,
+            },
+            demon_ref,
+            &atoms_a,
+            &nodes_a,
+        )
+        .unwrap();
+    let mon_bytes = peer_a.drain_wire_bytes();
+    peer_a
+        .send_dop_demonitor_p(
+            pid_a,
+            CoreMonitorTarget::RegisteredName {
+                name_atom: missing_name,
+            },
+            demon_ref,
+            &atoms_a,
+            &nodes_a,
+        )
+        .unwrap();
+    let _ = peer_a.drain_wire_bytes(); // demonitor sent locally before peer's noproc exit arrives
+    let _ = peer_b
+        .feed_wire_bytes(&mon_bytes, &atoms_b, &nodes_b, &dir_b)
+        .unwrap();
+    let late_exit_bytes = peer_b.drain_wire_bytes();
+    let late_poll = peer_a
+        .feed_wire_bytes(&late_exit_bytes, &atoms_a, &nodes_a, &dir_a)
+        .unwrap();
+    assert!(matches!(
+        late_poll.events.as_slice(),
+        [CoreDistEvent::TargetNotFound { .. }]
+    ));
+    drain_actor_signals(&mut actor_a, &dir_a, &mut wheel_a);
+    let mut mh_a2 = actor_a.hot.msg_head;
+    let mut sc_a2 = actor_a.hot.save_cursor;
+    assert!(
+        actor_a
+            .exec
+            .mailbox
+            .pop_front(&mut mh_a2, &mut sc_a2)
+            .is_none()
+    );
+}
+
+#[test]
+fn guardrail_10_remote_external_pid_port_ref_survive_minor_gc_and_promotion() {
+    let Some(otp) = discover_otp() else {
+        return;
+    };
+    let erl = otp.executable("erl").expect("erl");
+    let out = Command::new(erl)
+        .stdin(Stdio::null())
+        .env("ERL_CRASH_DUMP", "/dev/null")
+        .args([
+            "-noshell",
+            "-eval",
+            "ExtPid = erlang:binary_to_term(<<131, 88, 119, 16, \"remote@127.0.0.1\", 77:32, 3:32, 5:32>>), \
+             ExtPort = erlang:binary_to_term(<<131, 120, 119, 16, \"remote@127.0.0.1\", 99:64, 5:32>>), \
+             ExtRef = erlang:binary_to_term(<<131, 90, 3:16, 119, 16, \"remote@127.0.0.1\", 5:32, 11:32, 22:32, 33:32>>), \
+             B = erlang:term_to_binary({ExtPid, ExtPort, ExtRef}), \
+             io:format(\"~s~n\", [binary:encode_hex(B)]), halt().",
+        ])
+        .output()
+        .expect("run erl");
+    assert!(out.status.success());
+    let hex = String::from_utf8(out.stdout).unwrap();
+    let hex = hex.trim();
+    let otp_wire: Vec<u8> = (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+        .collect();
+
+    let atoms_a = AtomTable::with_bootstrap();
+    let nodes_a = NodeIdentityTable::new();
+    let id_a = VmIdentity::new(&atoms_a, "sender@127.0.0.1", 1);
+
+    let atoms_b = AtomTable::with_bootstrap();
+    let nodes_b = NodeIdentityTable::new();
+    let dir_b = PidSlotDirectory::new(
+        2,
+        atoms_b.intern("kill"),
+        atoms_b.intern("killed"),
+        atoms_b.intern("noproc"),
+    );
+    let id_b = VmIdentity::new(&atoms_b, "receiver@127.0.0.1", 2);
+
+    let mut peer_a = CoreDistPeer::new(
+        id_a.clone(),
+        "receiver@127.0.0.1",
+        2,
+        DFlags::default(),
+        &atoms_a,
+        &nodes_a,
+    );
+    let mut peer_b = CoreDistPeer::new(
+        id_b.clone(),
+        "sender@127.0.0.1",
+        1,
+        DFlags::default(),
+        &atoms_b,
+        &nodes_b,
+    );
+
+    let (_, pid_b, _) = dir_b.reserve_pid_on(0);
+    let mut actor_b = make_actor(pid_b);
+    let mut wheel_b = LocalTimerWheel::new(1);
+
+    let (src_slab, _) =
+        decode_etf_v131_to_detached(&otp_wire, &atoms_a, &nodes_a, &id_a, Default::default())
+            .expect("decode external pid/port/ref");
+    let (_, gen_b, lid_b) = pid_b.as_pid().unwrap();
+    let mut to_slab = src_slab;
+    let to_idx = to_slab.words.len();
+    to_slab.words.push(RawWord(
+        dreamvm_core_word::HeaderWord::new(
+            dreamvm_core_word::HeaderSubtag::ExternalId,
+            dreamvm_core_heap::etf_wire::EXT_KIND_PID,
+            u64::from(peer_a.peer_slot.0),
+        )
+        .0,
+    ));
+    to_slab
+        .words
+        .push(RawWord((u64::from(gen_b) << 32) | u64::from(lid_b)));
+    let to_remote_w = RawWord::direct(
+        dreamvm_core_word::TAG_BOXED,
+        dreamvm_core_word::SPACE_DETACHED,
+        to_idx,
+    );
+    let pay_root = to_slab.root;
+    peer_a
+        .send_dop_send(
+            &to_slab.as_turn_read(),
+            to_remote_w,
+            pay_root,
+            None,
+            &atoms_a,
+            &nodes_a,
+        )
+        .unwrap();
+
+    let _ = peer_b
+        .feed_wire_bytes(&peer_a.drain_wire_bytes(), &atoms_b, &nodes_b, &dir_b)
+        .unwrap();
+    // Fold SignalEnvelope::Message into `actor_b` (`Young` materialization)!
+    drain_actor_signals(&mut actor_b, &dir_b, &mut wheel_b);
+
+    let mut mh = actor_b.hot.msg_head;
+    let mut sc = actor_b.hot.save_cursor;
+    let mut root = actor_b
+        .exec
+        .mailbox
+        .pop_front(&mut mh, &mut sc)
+        .expect("materialized message on Young heap");
+    actor_b.hot.msg_head = mh;
+    actor_b.hot.save_cursor = sc;
+
+    // Minor GC #1: survives Young -> Young Cheney copy (`mature_limit` advances)!
+    let _ = actor_b
+        .exec
+        .heap
+        .collect_minor(core::slice::from_mut(&mut root), None);
+    // Minor GC #2: promotes `HDR_EXTERNAL_ID` (`EXT_PID`, `EXT_PORT`, `EXT_REF`) to `Old` (`SPACE_OLD`)!
+    let stats2 = actor_b
+        .exec
+        .heap
+        .collect_minor(core::slice::from_mut(&mut root), None);
+    assert!(
+        stats2.promoted_old_words > 0,
+        "expected promotion of remote identities to Old generation"
+    );
+
+    let reencoded = actor_b
+        .exec
+        .heap
+        .with_turn_read(root, |read, bw| {
+            encode_etf_v131(
+                read,
+                bw.raw(),
+                &atoms_b,
+                &nodes_b,
+                &id_b,
+                Default::default(),
+            )
+        })
+        .unwrap()
+        .expect("re-encode after 2 Minor GCs");
+    assert_eq!(
+        reencoded, otp_wire,
+        "remote HDR_EXTERNAL_ID Pid/Port/Ref must survive Young materialization + Minor GC byte-for-byte"
+    );
+}
+
+#[test]
+fn peer_fragment_aggregate_cap_and_nodedown_eviction() {
+    let atoms_a = AtomTable::with_bootstrap();
+    let nodes_a = NodeIdentityTable::new();
+    let id_a = VmIdentity::new(&atoms_a, "frag_a@localhost", 1);
+
+    let atoms_b = AtomTable::with_bootstrap();
+    let nodes_b = NodeIdentityTable::new();
+    let dir_b = PidSlotDirectory::new(
+        2,
+        atoms_b.intern("kill"),
+        atoms_b.intern("killed"),
+        atoms_b.intern("noproc"),
+    );
+    let id_b = VmIdentity::new(&atoms_b, "frag_b@localhost", 2);
+
+    let mut peer_a = CoreDistPeer::with_fragment_size(
+        id_a,
+        "frag_b@localhost",
+        2,
+        DFlags::default(),
+        1024,
+        &atoms_a,
+        &nodes_a,
+    );
+    let mut peer_b = CoreDistPeer::with_fragment_size(
+        id_b,
+        "frag_a@localhost",
+        1,
+        DFlags::default(),
+        1024,
+        &atoms_b,
+        &nodes_b,
+    );
+    peer_b.max_peer_frag_bytes = 2048;
+
+    let (_, pid_b, _) = dir_b.reserve_pid_on(0);
+    let (_, gen_b, lid_b) = pid_b.as_pid().unwrap();
+    let payload_bytes = vec![0x5Au8; 4096];
+    let mut owner_a = RegionOwner::with_capacity(256, 64);
+    let bin_w = owner_a.try_alloc_refc_bin(&payload_bytes).unwrap();
+    let idx = owner_a.young_top;
+    owner_a.young[idx] = RawWord(
+        dreamvm_core_word::HeaderWord::new(
+            dreamvm_core_word::HeaderSubtag::ExternalId,
+            dreamvm_core_heap::etf_wire::EXT_KIND_PID,
+            u64::from(peer_a.peer_slot.0),
+        )
+        .0,
+    );
+    owner_a.young[idx + 1] = RawWord((u64::from(gen_b) << 32) | u64::from(lid_b));
+    owner_a.young_top = idx + 2;
+    let ext_b_w = RawWord::direct(
+        dreamvm_core_word::TAG_BOXED,
+        dreamvm_core_word::SPACE_YOUNG,
+        idx,
+    );
+
+    // Queue 3 concurrent 4 KiB fragmented streams (`seq = 1, 2, 3`) and pop ONLY the first
+    // fragment (`DIST_FRAG_HEADER`) of each stream!
+    let mut first_frags = Vec::new();
+    for _ in 0..3 {
+        owner_a.with_turn_read(bin_w, |read, pay| {
+            peer_a
+                .send_dop_send_turn_read(read, ext_b_w, pay.raw(), None, &atoms_a, &nodes_a)
+                .unwrap();
+        });
+        first_frags.push(peer_a.pop_next_wire_frame().unwrap());
+        let _ = peer_a.drain_wire_bytes();
+    }
+
+    // Stream 1 & Stream 2 fit inside `max_peer_frag_bytes = 2048`, while Stream 3 exceeds it!
+    peer_b
+        .feed_wire_bytes(&first_frags[0], &atoms_b, &nodes_b, &dir_b)
+        .expect("frag header 1 fits cap");
+    assert!(peer_b.inflight_fragment_bytes() > 0);
+    peer_b
+        .feed_wire_bytes(&first_frags[1], &atoms_b, &nodes_b, &dir_b)
+        .expect("frag header 2 fits cap");
+    let third = peer_b.feed_wire_bytes(&first_frags[2], &atoms_b, &nodes_b, &dir_b);
+    assert_eq!(
+        third.err(),
+        Some(CoreDistErr::Decode(EtfDecodeErr::SystemLimit))
+    );
+
+    // `on_nodedown` must evict all abandoned in-flight fragment buffers cleanly (`0` bytes retained)!
+    assert_eq!(peer_b.reassembler.inflight_count(), 2);
+    let _ = peer_b.on_nodedown(&dir_b, &atoms_b, Some(NodeDownReason::ConnectionClosed));
+    assert_eq!(peer_b.reassembler.inflight_count(), 0);
+    assert_eq!(peer_b.inflight_fragment_bytes(), 0);
 }

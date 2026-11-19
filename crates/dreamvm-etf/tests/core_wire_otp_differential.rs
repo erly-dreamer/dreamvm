@@ -1,10 +1,11 @@
 //! OTP 29.0.5 differential & zip-bomb test suite for `dreamvm_etf::core_wire`.
 
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use dreamvm_core_heap::etf_wire::{EtfContext, VmIdentity, etf_term_eq_exact};
 use dreamvm_core_heap::region::RegionOwner;
-use dreamvm_core_word::{AtomTable, NodeIdentityTable, RawWord};
+use dreamvm_core_word::erly_bridge::erly_ref_to_external_identity;
+use dreamvm_core_word::{AtomTable, NodeIdentityTable, RawWord, SPACE_DETACHED, TAG_BOXED};
 use dreamvm_etf::core_wire::{
     CoreBinaryToTermOpts, CoreEtfErr, CoreMinorVersion, CoreTermToBinaryOpts,
     MAX_DECOMPRESSED_ETF_BYTES, TAG_COMPRESSED, TAG_LOCAL_EXT, alloc_detached_binary,
@@ -13,6 +14,7 @@ use dreamvm_etf::core_wire::{
     core_term_to_binary_fast_probe, term_to_binary, term_to_binary_with_opts,
 };
 use dreamvm_test_toolchain::OtpInstallation;
+use erly_symbols::{Atom, Ref as ErlyRef};
 use flate2::{Compression, write::ZlibEncoder};
 use std::io::Write;
 
@@ -33,6 +35,7 @@ fn eval_erl_hex(otp: &OtpInstallation, expr: &str) -> Vec<u8> {
     let script =
         format!("Bin = begin {expr} end, io:format(\"~s~n\", [binary:encode_hex(Bin)]), halt().");
     let out = Command::new(erl)
+        .stdin(Stdio::null())
         .env("ERL_CRASH_DUMP", "/dev/null")
         .args(["-noshell", "-eval", &script])
         .output()
@@ -419,4 +422,380 @@ fn local_used_safe_and_zip_bomb_protection() {
     let dec_p = core_binary_to_term_fast_probe(&buf[..enc_p.lo as usize]);
     assert_eq!(dec_p.lo, RawWord::small(12345).0);
     assert_eq!(dec_p.hi, enc_p.lo);
+}
+
+#[test]
+fn otp_differential_compressed_levels_used_tail_and_lying_declared_len() {
+    let Some(otp) = discover_otp() else {
+        return;
+    };
+
+    let atoms = AtomTable::with_bootstrap();
+    let nodes = NodeIdentityTable::new();
+    let local_id = VmIdentity::new(&atoms, "dream_comp@localhost", 1);
+    let ctx = EtfContext {
+        atoms: &atoms,
+        nodes: &nodes,
+        local_id: &local_id,
+    };
+
+    let mut owner = RegionOwner::with_capacity(4096, 1024);
+    let tag_atom = RawWord::atom(atoms.intern("chunk"));
+    let (term_root, _) = owner
+        .with_heap_mut(|h| {
+            let bin = dreamvm_core_heap::binary::alloc_binary_raw(
+                h,
+                b"0123456789abcdef".repeat(16).as_slice(),
+            );
+            h.alloc_tuple2(tag_atom, bin)
+        })
+        .unwrap();
+
+    // 1. `{compressed, 0}` MUST omit tag `80`, while `{compressed, 1..=9}` emit tag `80`.
+    let level0 = owner
+        .with_turn_read(term_root, |read, root| {
+            term_to_binary_with_opts(
+                read,
+                root.raw(),
+                ctx,
+                CoreTermToBinaryOpts {
+                    compressed: Some(0),
+                    ..Default::default()
+                },
+            )
+        })
+        .unwrap()
+        .expect("compressed=0");
+    assert_ne!(level0.get(1).copied(), Some(TAG_COMPRESSED));
+
+    for lvl in [1u8, 6u8, 9u8] {
+        let comp = owner
+            .with_turn_read(term_root, |read, root| {
+                term_to_binary_with_opts(
+                    read,
+                    root.raw(),
+                    ctx,
+                    CoreTermToBinaryOpts {
+                        compressed: Some(lvl),
+                        ..Default::default()
+                    },
+                )
+            })
+            .unwrap()
+            .expect("compressed 1..=9");
+        assert_eq!(comp.get(1).copied(), Some(TAG_COMPRESSED));
+
+        // 2. `[used]` with compressed tag `80` + trailing bytes (`<<Comp/binary, "tail">>`):
+        // verify exact `bytes_consumed` matches live OTP 29.0.5 `binary_to_term(..., [used])`!
+        let mut with_tail = comp.clone();
+        with_tail.extend_from_slice(b"tail_unused_bytes");
+        let hex_with_tail = encode_hex(&with_tail);
+        let otp_used_bin = eval_erl_hex(
+            &otp,
+            &format!(
+                "{{_T, Used}} = erlang:binary_to_term(binary:decode_hex(<<\"{hex_with_tail}\">>), [used]), \
+                 <<Used:32/big>>"
+            ),
+        );
+        let otp_used =
+            u32::from_be_bytes(otp_used_bin.as_slice().try_into().expect("4-byte used")) as usize;
+        assert_eq!(otp_used, comp.len());
+
+        let (dec_heap, _) = owner
+            .with_heap_mut(|h| {
+                binary_to_term_to_heap_with_opts(
+                    &with_tail,
+                    h,
+                    ctx,
+                    CoreBinaryToTermOpts {
+                        used: true,
+                        ..Default::default()
+                    },
+                )
+                .expect("compressed + [used] on heap")
+            })
+            .unwrap();
+        assert_eq!(dec_heap.bytes_consumed, otp_used);
+        owner.with_turn_read(dec_heap.root, |read, tup| {
+            assert_eq!(read.tuple_arity(tup), Some(2));
+            let used_elem = read.tuple_element_1based(tup, 2).unwrap().raw().as_small();
+            assert_eq!(used_elem, Some(otp_used as i64));
+        });
+
+        let (dec_slab, slab_used) = binary_to_term_to_detached_with_opts(
+            &with_tail,
+            ctx,
+            CoreBinaryToTermOpts {
+                used: true,
+                ..Default::default()
+            },
+        )
+        .expect("compressed + [used] on detached");
+        assert_eq!(slab_used, otp_used);
+        let sr = dec_slab.as_turn_read();
+        let sb = sr.brand(dec_slab.root);
+        assert_eq!(
+            sr.tuple_element_1based(sb, 2).unwrap().raw().as_small(),
+            Some(otp_used as i64)
+        );
+
+        // 3. Lying `declared_len = 4` (when actual inflated <= max_decompressed_bytes) -> `BadArg`,
+        // matching OTP 29.0.5 `badarg`, and `declared_len == 0` -> `BadArg`.
+        let mut lying_small = comp.clone();
+        lying_small[2..6].copy_from_slice(&4u32.to_be_bytes());
+        assert_eq!(
+            binary_to_term_to_detached(&lying_small, ctx).err(),
+            Some(CoreEtfErr::BadArg)
+        );
+        let mut zero_declared = comp.clone();
+        zero_declared[2..6].copy_from_slice(&0u32.to_be_bytes());
+        assert_eq!(core_compressed_header_probe(&zero_declared, 1024).hi, 0);
+        assert_eq!(
+            binary_to_term_to_detached(&zero_declared, ctx).err(),
+            Some(CoreEtfErr::BadArg)
+        );
+    }
+}
+
+#[test]
+fn otp_differential_safe_all_atom_positions_and_known_node_unseen_creation() {
+    let Some(otp) = discover_otp() else {
+        return;
+    };
+
+    let atoms = AtomTable::with_bootstrap();
+    let _known_peer = atoms.intern("known_peer@localhost");
+    let _known_mod = atoms.intern("lists");
+    let _known_fun = atoms.intern("reverse");
+    let nodes = NodeIdentityTable::new();
+    let local_id = VmIdentity::new(&atoms, "dream_safe@localhost", 1);
+    let ctx = EtfContext {
+        atoms: &atoms,
+        nodes: &nodes,
+        local_id: &local_id,
+    };
+    let safe_opts = CoreBinaryToTermOpts {
+        safe: true,
+        ..Default::default()
+    };
+
+    // 1. Known node atom `"known_peer@localhost"` with UNSEEN `creation = 7` MUST SUCCEED
+    // under `[safe]` for `NEW_PID_EXT`, `V4_PORT_EXT`, and `NEWER_REFERENCE_EXT`, matching OTP 29.0.5!
+    let known_ext_cases = [
+        // NEW_PID_EXT (88)
+        "erlang:term_to_binary(erlang:binary_to_term(<<131, 88, 119, 20, \"known_peer@localhost\", 1:32, 0:32, 7:32>>, [safe]))",
+        // V4_PORT_EXT (120)
+        "erlang:term_to_binary(erlang:binary_to_term(<<131, 120, 119, 20, \"known_peer@localhost\", 9:64, 7:32>>, [safe]))",
+        // NEWER_REFERENCE_EXT (90)
+        "erlang:term_to_binary(erlang:binary_to_term(<<131, 90, 3:16, 119, 20, \"known_peer@localhost\", 7:32, 11:32, 22:32, 33:32>>, [safe]))",
+    ];
+    let _ = eval_erl_hex(
+        &otp,
+        "known_peer@localhost, <<1>>", // sanity check OTP alive
+    );
+    for expr in known_ext_cases {
+        let wire = eval_erl_hex(&otp, &format!("known_peer@localhost, {expr}"));
+        let (slab, used) = binary_to_term_to_detached_with_opts(&wire, ctx, safe_opts)
+            .expect("known node atom with unseen creation must succeed in [safe] mode");
+        assert_eq!(used, wire.len());
+        let re_enc = term_to_binary(&slab.as_turn_read(), slab.root, ctx).expect("re-encode");
+        assert_eq!(re_enc, wire);
+    }
+
+    // 2. Unknown atoms MUST be rejected (`BadArg`) in ALL wire positions without polluting `AtomTable`!
+    let atom_len_before = atoms.with_read_slice(|s| s.len());
+
+    // (a) SMALL_ATOM_UTF8_EXT (119)
+    let unk_small_utf8 = b"\x83\x77\x10unk_small_utf8_x";
+    // (b) ATOM_UTF8_EXT (118)
+    let unk_atom_utf8 = b"\x83\x76\x00\x0Funk_atom_utf8_x";
+    // (c) ATOM_EXT (100, v1 latin1)
+    let unk_atom_v1 = b"\x83\x64\x00\x0Dunk_latin1_xx";
+    // (d) EXPORT_EXT (113): known module `lists`, unknown function `unk_exp_fn_x`
+    let unk_export = b"\x83\x71\x77\x05lists\x77\x0Cunk_exp_fn_x\x61\x01";
+    // (e) NEW_PID_EXT (88) with unknown node atom `unk_node_pid@localhost`
+    let unk_pid_node =
+        b"\x83\x58\x77\x16unk_node_pid@localhost\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x03";
+    // (f) V4_PORT_EXT (120) with unknown node atom `unk_node_prt@localhost`
+    let unk_port_node =
+        b"\x83\x78\x77\x16unk_node_prt@localhost\x00\x00\x00\x00\x00\x00\x00\x05\x00\x00\x00\x03";
+    // (g) NEWER_REFERENCE_EXT (90) with unknown node atom `unk_node_ref@localhost`
+    let unk_ref_node =
+        b"\x83\x5A\x00\x01\x77\x16unk_node_ref@localhost\x00\x00\x00\x03\x00\x00\x00\x2A";
+    // (h) NEW_FUN_EXT (112) with unknown module atom `unk_fun_mod_x`
+    let mut unk_new_fun = vec![131, 112];
+    let body_start = unk_new_fun.len();
+    unk_new_fun.extend_from_slice(&[0, 0, 0, 0]); // size placeholder
+    unk_new_fun.push(0); // arity
+    unk_new_fun.extend_from_slice(&[0xAA; 16]); // uniq
+    unk_new_fun.extend_from_slice(&0u32.to_be_bytes()); // index
+    unk_new_fun.extend_from_slice(&0u32.to_be_bytes()); // num_free
+    unk_new_fun.extend_from_slice(b"\x77\x0Dunk_fun_mod_x"); // module
+    unk_new_fun.extend_from_slice(&[97, 0, 97, 1]); // old_index, old_uniq
+    unk_new_fun.extend_from_slice(
+        b"\x58\x77\x14known_peer@localhost\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x01",
+    );
+    let fun_sz = (unk_new_fun.len() - body_start) as u32;
+    unk_new_fun[body_start..body_start + 4].copy_from_slice(&fun_sz.to_be_bytes());
+    // (i) DIST_HEADER (68) must be rejected by `binary_to_term` (both safe and unsafe) per OTP 29.0.5!
+    let dist_hdr_frame = b"\x83\x44\x00\x77\x02ok";
+
+    let reject_slices: &[&[u8]] = &[
+        unk_small_utf8,
+        unk_atom_utf8,
+        unk_atom_v1,
+        unk_export,
+        unk_pid_node,
+        unk_port_node,
+        unk_ref_node,
+        &unk_new_fun,
+        dist_hdr_frame,
+    ];
+    for bad in reject_slices {
+        assert_eq!(
+            binary_to_term_to_detached_with_opts(bad, ctx, safe_opts).err(),
+            Some(CoreEtfErr::BadArg)
+        );
+    }
+    assert_eq!(
+        binary_to_term_to_detached(dist_hdr_frame, ctx).err(),
+        Some(CoreEtfErr::BadArg)
+    );
+    assert_eq!(
+        atoms.with_read_slice(|s| s.len()),
+        atom_len_before,
+        "[safe] rejections must never intern atoms into AtomTable"
+    );
+}
+
+#[test]
+fn otp_differential_overflow_ptr_bigints_and_local_vs_wide_ext_refs() {
+    let Some(otp) = discover_otp() else {
+        return;
+    };
+
+    let atoms = AtomTable::with_bootstrap();
+    let nodes = NodeIdentityTable::new();
+    let local_id = VmIdentity::new(&atoms, "dream_ref@localhost", 3);
+    let ctx = EtfContext {
+        atoms: &atoms,
+        nodes: &nodes,
+        local_id: &local_id,
+    };
+
+    // 1. Build an OTP wire payload with a 96-bit local reference (`id2 = 16#000399AA != 0`),
+    // a negative `SMALL_BIG_EXT` (`HDR_BIG_INT`), and a >255-byte `LARGE_BIG_EXT` (`HDR_BIG_INT`),
+    // decode into a tiny 4-word `young` `HeapMut` so allocations spill into `TAG_OVERFLOW` (`0b111`),
+    // and encode directly from `&HeapMut` while `TAG_OVERFLOW` pointers are live!
+    let seed_wire = eval_erl_hex(
+        &otp,
+        "LocalRef = erlang:binary_to_term(<<131, 90, 3:16, 119, 19, \"dream_ref@localhost\", 3:32, 16#00012233:32, 16#55667788:32, 16#000399AA:32>>), \
+         NegBig = -(1 bsl 100) - 123456789, \
+         LargeBig = (1 bsl 2200) + 987654321, \
+         erlang:term_to_binary({LocalRef, [NegBig], LargeBig})",
+    );
+
+    let mut owner = RegionOwner::with_capacity(4, 16);
+    let ((v2_from_overflow, v1_from_overflow), _) = owner
+        .with_heap_mut(|h| {
+            let dec =
+                binary_to_term_to_heap(&seed_wire, h, ctx).expect("decode into overflow heap");
+            assert!(
+                dec.root.as_overflow_ref().is_some(),
+                "expected TAG_OVERFLOW root on 4-word young heap"
+            );
+            let v2 = term_to_binary_with_opts(
+                h,
+                dec.root,
+                ctx,
+                CoreTermToBinaryOpts {
+                    minor_version: CoreMinorVersion::V2,
+                    ..Default::default()
+                },
+            )
+            .expect("encode V2 over TAG_OVERFLOW");
+            let v1 = term_to_binary_with_opts(
+                h,
+                dec.root,
+                ctx,
+                CoreTermToBinaryOpts {
+                    minor_version: CoreMinorVersion::V1,
+                    ..Default::default()
+                },
+            )
+            .expect("encode V1 over TAG_OVERFLOW");
+            (v2, v1)
+        })
+        .unwrap();
+
+    assert_eq!(
+        v2_from_overflow, seed_wire,
+        "V2 encode over TAG_OVERFLOW + BigInt + 2-word HDR_LOCAL_REF (id2 != 0) must match OTP byte-for-byte"
+    );
+    let hex_v1 = encode_hex(&v1_from_overflow);
+    let otp_v1_reencoded = eval_erl_hex(
+        &otp,
+        &format!(
+            "T = erlang:binary_to_term(binary:decode_hex(<<\"{hex_v1}\">>)), \
+             {{Ref, [NegBig], LargeBig}} = T, \
+             true = is_reference(Ref), \
+             true = (NegBig < 0), \
+             true = (byte_size(binary:encode_unsigned(LargeBig)) > 255), \
+             erlang:term_to_binary(T)"
+        ),
+    );
+    assert_eq!(otp_v1_reencoded, seed_wire);
+
+    // 2. Wide 4-word `HDR_EXTERNAL_ID` reference (`5` `u32` IDs via `erly_bridge`) encodes all 5 words
+    // cleanly in both V1 and V2 and decodes in OTP 29.0.5!
+    let peer_atom: Atom = "peer_v4nc@localhost".parse().expect("valid atom");
+    let wide_ref =
+        ErlyRef::new(peer_atom, 9, &[0x11, 0x22, 0x33, 0x44, 0x55]).expect("5-word erly Ref");
+    let enc_id = erly_ref_to_external_identity(&nodes, &wide_ref).expect("encode wide ext ref");
+    assert_eq!(enc_id.as_words().len(), 4);
+    let mut wide_slab = dreamvm_core_heap::etf_wire::DetachedEtfSlab::new();
+    let wide_idx = wide_slab.words.len();
+    wide_slab.words.extend_from_slice(enc_id.as_words());
+    wide_slab.root = RawWord::direct(TAG_BOXED, SPACE_DETACHED, wide_idx);
+
+    for mv in [CoreMinorVersion::V2, CoreMinorVersion::V1] {
+        let wide_wire = term_to_binary_with_opts(
+            &wide_slab.as_turn_read(),
+            wide_slab.root,
+            ctx,
+            CoreTermToBinaryOpts {
+                minor_version: mv,
+                ..Default::default()
+            },
+        )
+        .expect("encode 5-word wide external ref");
+        let wide_hex = encode_hex(&wide_wire);
+        let otp_check = eval_erl_hex(
+            &otp,
+            &format!(
+                "R = erlang:binary_to_term(binary:decode_hex(<<\"{wide_hex}\">>)), \
+                 true = is_reference(R), \
+                 erlang:term_to_binary(R)"
+            ),
+        );
+        assert_eq!(
+            otp_check,
+            term_to_binary(&wide_slab.as_turn_read(), wide_slab.root, ctx).unwrap()
+        );
+    }
+
+    // 3. `{minor_version, 1}` rejects >255-character atoms (`BadArg`).
+    let overlong_atom = RawWord::atom(atoms.intern(&"a".repeat(256)));
+    assert_eq!(
+        term_to_binary_with_opts(
+            &wide_slab.as_turn_read(),
+            overlong_atom,
+            ctx,
+            CoreTermToBinaryOpts {
+                minor_version: CoreMinorVersion::V1,
+                ..Default::default()
+            },
+        ),
+        Err(CoreEtfErr::BadArg)
+    );
 }
