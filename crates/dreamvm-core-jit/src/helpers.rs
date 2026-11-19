@@ -223,32 +223,82 @@ pub struct JitTurnCtx<'turn, 'code> {
     pub cached_refc_ptr: *const u8,
     pub cached_refc_len: usize,
     pub native_ext_calls: u64,
+    cache_view_stamp: u64,
     max_ic_count: usize,
     mod_views_storage: Vec<JitModView>,
     pub rust_env: JitRustEnv<'turn, 'code>,
 }
 
+/// Per-scheduler-thread reusable cache of `JitModView` pointers across quantum turns,
+/// avoiding heap `Vec<JitModView>` allocation and `0..module_count` scans every 2,000 reductions.
+#[derive(Default)]
+struct JitModViewCache {
+    view_stamp: u64,
+    max_ic_count: usize,
+    views: Vec<JitModView>,
+}
+
+std::thread_local! {
+    static THREAD_JIT_VIEW_CACHE: core::cell::Cell<JitModViewCache> =
+        const { core::cell::Cell::new(JitModViewCache {
+            view_stamp: 0,
+            max_ic_count: 1,
+            views: Vec::new(),
+        }) };
+}
+
+impl Drop for JitTurnCtx<'_, '_> {
+    #[inline]
+    fn drop(&mut self) {
+        if self.mod_views_storage.capacity() > 0 {
+            let views = core::mem::take(&mut self.mod_views_storage);
+            let view_stamp = self.cache_view_stamp;
+            let max_ic_count = self.max_ic_count;
+            THREAD_JIT_VIEW_CACHE.with(|slot| {
+                slot.set(JitModViewCache {
+                    view_stamp,
+                    max_ic_count,
+                    views,
+                });
+            });
+        }
+    }
+}
+
 impl<'turn, 'code> JitTurnCtx<'turn, 'code> {
     pub fn new(rust_env: JitRustEnv<'turn, 'code>) -> Self {
-        let mut mod_views_storage = Vec::new();
+        let mut cached = THREAD_JIT_VIEW_CACHE.with(core::cell::Cell::take);
+        let mut mod_views_storage = core::mem::take(&mut cached.views);
         let mut max_ic_count = rust_env.module.ic_count.max(1);
+        let mut cache_view_stamp = 0u64;
         if let Some(cs) = rust_env.code_server {
+            let stamp = cs.view_stamp();
             let count = cs.module_count_by_id();
-            mod_views_storage.reserve(count);
-            for id in 0..count {
-                if let Some(m) = cs.get_by_id(id as u32) {
-                    max_ic_count = max_ic_count.max(m.ic_count);
-                    mod_views_storage.push(JitModView {
-                        root_lits_ptr: m.root_literals.as_ptr(),
-                        export_ics_ptr: m.export_ics.as_ptr(),
-                    });
-                } else {
-                    mod_views_storage.push(JitModView {
-                        root_lits_ptr: core::ptr::null(),
-                        export_ics_ptr: core::ptr::null(),
-                    });
+            cache_view_stamp = stamp;
+            if stamp != 0 && stamp == cached.view_stamp && mod_views_storage.len() == count {
+                max_ic_count = max_ic_count.max(cached.max_ic_count);
+            } else {
+                mod_views_storage.clear();
+                mod_views_storage.reserve(count);
+                let mut scanned_max = 1usize;
+                for id in 0..count {
+                    if let Some(m) = cs.get_by_id(id as u32) {
+                        scanned_max = scanned_max.max(m.ic_count);
+                        mod_views_storage.push(JitModView {
+                            root_lits_ptr: m.root_literals.as_ptr(),
+                            export_ics_ptr: m.export_ics.as_ptr(),
+                        });
+                    } else {
+                        mod_views_storage.push(JitModView {
+                            root_lits_ptr: core::ptr::null(),
+                            export_ics_ptr: core::ptr::null(),
+                        });
+                    }
                 }
+                max_ic_count = max_ic_count.max(scanned_max);
             }
+        } else {
+            mod_views_storage.clear();
         }
         let init_mod_id = rust_env.active_mod_id;
         let has_cs = u32::from(rust_env.code_server.is_some());
@@ -282,6 +332,7 @@ impl<'turn, 'code> JitTurnCtx<'turn, 'code> {
             cached_refc_ptr: core::ptr::null(),
             cached_refc_len: 0,
             native_ext_calls: 0,
+            cache_view_stamp,
             max_ic_count,
             mod_views_storage,
             rust_env,
@@ -675,6 +726,101 @@ pub extern "C" fn rt_call_ext(
     let is_tail = (packed_ext_and_tail >> 32) != 0;
     let pc = current_pc as usize;
     let entry_mod_id = ctx.active_mod_id;
+
+    if entry_mod_id != ctx.rust_env.active_mod_id {
+        ctx.rust_env.active_mod_id = entry_mod_id;
+        if let Some(cs) = ctx.rust_env.code_server
+            && let Some(m) = cs.get_by_id(entry_mod_id)
+        {
+            ctx.rust_env.module = m;
+        }
+    }
+
+    // Fast path for non-tail `BCallExt` hitting a cached `CoreBifRegistry` slot (`arity <= 6`,
+    // no trace/max-heap gates): executes directly over `actor.x[..arity]` without copying
+    // `x_ext` (`928 B`) or resizing `call_frames`/`catch_frames`/`saved_words`!
+    if !is_tail
+        && actor.gates == 0
+        && ctx
+            .rust_env
+            .exec
+            .cold_suspended
+            .as_ref()
+            .is_none_or(|c| c.max_heap_size == 0)
+        && let Some(&ext) = ctx.rust_env.module.ext_calls.get(ext_idx)
+        && ext.arity <= 6
+        && let Some(bic) = ctx.rust_env.module.bif_ics.get(ext.bif_ic_idx as usize)
+    {
+        let raw_ic = bic.raw_state();
+        if raw_ic < dreamvm_core_exec::beam_ops::BIF_SLOT_ERL_SPECIAL_MIN
+            && let Some(atoms) = ctx.rust_env.atoms
+        {
+            ctx.rust_env.exec.heap.young_top = actor.young_top as usize;
+            let arity_u = ext.arity as usize;
+            match dreamvm_core_exec::beam_ops::try_eval_jit_core_bif_fast(
+                &mut ctx.rust_env.exec.heap,
+                actor.pid,
+                atoms,
+                ctx.rust_env.code_server,
+                raw_ic as usize,
+                &actor.x[..arity_u],
+            ) {
+                dreamvm_core_exec::beam_ops::FastJitBifOutcome::Ok(val) => {
+                    actor.x[0] = val;
+                    actor.young_top = ctx.rust_env.exec.heap.young_top as u32;
+                    actor.young_limit = if ctx.rust_env.exec.heap.needs_gc {
+                        0
+                    } else {
+                        ctx.rust_env.exec.heap.young.len() as u32
+                    };
+                    let young_ptr = ctx.rust_env.exec.heap.young.as_mut_ptr().cast_const();
+                    let old_ptr = ctx.rust_env.exec.heap.old.as_ptr();
+                    let lit_ptr = ctx.rust_env.exec.heap.lit.as_ptr();
+                    ctx.space_ptrs = [young_ptr, old_ptr, lit_ptr, young_ptr];
+                    ctx.cached_refc_bin_id = u64::MAX;
+                    actor.reds = actor.reds.saturating_sub(1);
+                    if actor.reds == 0 {
+                        actor.pc = (pc + 1) as u32;
+                        return ctx.set_exit_outcome(TurnOutcome::YIELD);
+                    }
+                    return 0;
+                }
+                dreamvm_core_exec::beam_ops::FastJitBifOutcome::Overflow(val, ov) => {
+                    actor.young_top = ctx.rust_env.exec.heap.young_top as u32;
+                    let relocated = with_synced_env(actor, ctx, |env, _| {
+                        let mut w = val;
+                        env.saved_words.push(w);
+                        dreamvm_core_exec::interp::gc_turn_roots(env, Some(&ov), 0);
+                        w = env.saved_words.pop().unwrap_or(w);
+                        *env.reductions_left = env.reductions_left.saturating_sub(1);
+                        w
+                    });
+                    actor.x[0] = relocated;
+                    if actor.reds == 0 {
+                        actor.pc = (pc + 1) as u32;
+                        return ctx.set_exit_outcome(TurnOutcome::YIELD);
+                    }
+                    return 0;
+                }
+                dreamvm_core_exec::beam_ops::FastJitBifOutcome::Failed(fail, ov) => {
+                    actor.young_top = ctx.rust_env.exec.heap.young_top as u32;
+                    let unwind_res = with_synced_env(actor, ctx, |env, _| {
+                        dreamvm_core_exec::beam_ops::finish_jit_core_bif_failure(
+                            env,
+                            pc,
+                            ext.mod_atom,
+                            ext.fun_atom,
+                            ext.arity,
+                            fail,
+                            ov,
+                        )
+                    });
+                    return finish_unwind_result(actor, ctx, entry_mod_id, unwind_res);
+                }
+                dreamvm_core_exec::beam_ops::FastJitBifOutcome::Skip => {}
+            }
+        }
+    }
 
     let res = with_synced_env(
         actor,

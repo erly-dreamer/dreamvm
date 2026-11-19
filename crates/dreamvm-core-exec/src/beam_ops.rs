@@ -54,6 +54,7 @@ use crate::interp::{
     InterpTurnEnv, exceeds_max_heap_kill, gc_turn_roots, gc_turn_roots_full, run_turn,
 };
 
+pub const BIF_SLOT_ERL_SPECIAL_MIN: u64 = 0x7FFF_0000;
 const BIF_SLOT_ERL_T2B: usize = 0x7FFF_0001;
 const BIF_SLOT_ERL_B2T: usize = 0x7FFF_0002;
 const BIF_SLOT_ERL_BIN2ATOM: usize = 0x7FFF_0003;
@@ -877,11 +878,21 @@ fn eval_core_bif_slot(
     let (res, overflow) =
         env.heap
             .with_bif_ctx(|ctx| -> Option<Result<RawWord, CoreBifFailure>> {
-                let mut bif_args = [dreamvm_core_bif::BifVal::nil(); NUM_X_REGS];
                 let n = args_raw.len().min(NUM_X_REGS);
-                for i in 0..n {
-                    bif_args[i] = ctx.brand_raw(args_raw[i]);
-                }
+                let mut small_args = [dreamvm_core_bif::BifVal::nil(); 6];
+                let mut wide_args;
+                let arg_slice: &[dreamvm_core_bif::BifVal<'_>] = if n <= 6 {
+                    for i in 0..n {
+                        small_args[i] = ctx.brand_raw(args_raw[i]);
+                    }
+                    &small_args[..n]
+                } else {
+                    wide_args = [dreamvm_core_bif::BifVal::nil(); NUM_X_REGS];
+                    for i in 0..n {
+                        wide_args[i] = ctx.brand_raw(args_raw[i]);
+                    }
+                    &wide_args[..n]
+                };
                 let mut cenv = CoreBifEnv {
                     ctx,
                     self_pid,
@@ -891,7 +902,7 @@ fn eval_core_bif_slot(
                     persistent_terms: pt_ref,
                     bad_culprit: RawWord::nil(),
                 };
-                let ret = CoreBifRegistry::call(slot, &mut cenv, &bif_args[..n]);
+                let ret = CoreBifRegistry::call(slot, &mut cenv, arg_slice);
                 if ret == CompatOutcome::cold_bif_ret() {
                     let Some(cold) = take_pending_cold_outcome() else {
                         return Some(Err(CoreBifFailure::Fast(BifErr::BadArg, RawWord::nil())));
@@ -991,6 +1002,181 @@ fn eval_core_bif_slot(
                 is_nif_error,
             }))
         }
+    }
+}
+
+pub enum FastJitBifOutcome {
+    Ok(RawWord),
+    Overflow(RawWord, dreamvm_core_heap::OverflowScratch),
+    Failed(CoreBifFailure, Option<dreamvm_core_heap::OverflowScratch>),
+    Skip,
+}
+
+#[inline]
+pub fn try_eval_jit_core_bif_fast(
+    heap: &mut RegionOwner,
+    self_pid: RawWord,
+    atoms: &AtomTable,
+    code_server: Option<&CodeServer>,
+    slot: usize,
+    args_raw: &[RawWord],
+) -> FastJitBifOutcome {
+    use dreamvm_core_bif::compat_v1_shim::{
+        BifColdOutcome, CompatOutcome, CoreYieldStep, take_pending_cold_outcome,
+    };
+    use dreamvm_core_bif::registry::{
+        fallback_ets_registry, fallback_persistent_term_table, fallback_resource_table,
+    };
+
+    if args_raw.len() > 6 {
+        return FastJitBifOutcome::Skip;
+    }
+    if args_raw.len() == 1 && read_mctx_fields(heap, args_raw[0]).is_some() {
+        return FastJitBifOutcome::Skip;
+    }
+    let (ets_ref, res_ref, pt_ref) = match code_server {
+        Some(cs) => (&cs.ets, &cs.resources, &cs.persistent_terms),
+        None => (
+            fallback_ets_registry(),
+            fallback_resource_table(),
+            fallback_persistent_term_table(),
+        ),
+    };
+    let Some((res, overflow)) =
+        heap.with_bif_ctx(|ctx| -> Option<Result<RawWord, CoreBifFailure>> {
+            let n = args_raw.len();
+            let mut small_args = [dreamvm_core_bif::BifVal::nil(); 6];
+            for i in 0..n {
+                small_args[i] = ctx.brand_raw(args_raw[i]);
+            }
+            let mut cenv = CoreBifEnv {
+                ctx,
+                self_pid,
+                atoms,
+                ets: ets_ref,
+                resources: res_ref,
+                persistent_terms: pt_ref,
+                bad_culprit: RawWord::nil(),
+            };
+            let ret = CoreBifRegistry::call(slot, &mut cenv, &small_args[..n]);
+            if ret == CompatOutcome::cold_bif_ret() {
+                let Some(cold) = take_pending_cold_outcome() else {
+                    return Some(Err(CoreBifFailure::Fast(BifErr::BadArg, RawWord::nil())));
+                };
+                match *cold {
+                    BifColdOutcome::NotHandled => return None,
+                    BifColdOutcome::Exception {
+                        class,
+                        reason_detached_or_raw,
+                        culprit_idx,
+                        spec,
+                    } => {
+                        return Some(Err(materialize_cold_exception_in_heap(
+                            cenv.ctx,
+                            atoms,
+                            args_raw,
+                            class,
+                            reason_detached_or_raw,
+                            culprit_idx,
+                            spec,
+                        )));
+                    }
+                    BifColdOutcome::Yield(mut cont) => {
+                        let mut tmp_res =
+                            dreamvm_core_heap::cold_resources::ColdResourceTable::new();
+                        for _ in 0..100_000 {
+                            match cont.step(cenv.ctx, atoms, &mut tmp_res, 4_000) {
+                                CoreYieldStep::Yielded { .. }
+                                | CoreYieldStep::BudgetExhausted { .. } => continue,
+                                CoreYieldStep::Complete { result, .. } => {
+                                    return Some(Ok(result));
+                                }
+                                CoreYieldStep::Exception {
+                                    class,
+                                    reason,
+                                    spec,
+                                    ..
+                                } => {
+                                    return Some(Err(materialize_cold_exception_in_heap(
+                                        cenv.ctx, atoms, args_raw, class, reason, None, spec,
+                                    )));
+                                }
+                                CoreYieldStep::TrapFuture { .. } => {
+                                    return Some(Err(CoreBifFailure::Fast(
+                                        BifErr::BadArg,
+                                        RawWord::nil(),
+                                    )));
+                                }
+                            }
+                        }
+                        return Some(Err(CoreBifFailure::Fast(
+                            BifErr::SystemLimit,
+                            RawWord::nil(),
+                        )));
+                    }
+                    _ => {
+                        return Some(Err(CoreBifFailure::Fast(BifErr::BadArg, RawWord::nil())));
+                    }
+                }
+            }
+            match ret.into_result() {
+                Ok(v) => Some(Ok(v.raw())),
+                Err(e) => Some(Err(CoreBifFailure::Fast(e, cenv.bad_culprit))),
+            }
+        })
+    else {
+        return FastJitBifOutcome::Skip;
+    };
+    let Some(outcome) = res else {
+        return FastJitBifOutcome::Skip;
+    };
+    match (outcome, overflow) {
+        (Ok(val), None) => FastJitBifOutcome::Ok(val),
+        (Ok(val), Some(ov)) => FastJitBifOutcome::Overflow(val, ov),
+        (Err(fail), ov) => FastJitBifOutcome::Failed(fail, ov),
+    }
+}
+
+pub fn finish_jit_core_bif_failure(
+    env: &mut InterpTurnEnv<'_, '_>,
+    pc: usize,
+    mod_atom: u32,
+    fun_atom: u32,
+    arity: u8,
+    mut failure: CoreBifFailure,
+    overflow: Option<dreamvm_core_heap::OverflowScratch>,
+) -> Result<usize, TurnOutcome> {
+    if let Some(ov) = overflow {
+        match &mut failure {
+            CoreBifFailure::Fast(_, culprit) => {
+                env.saved_words.push(*culprit);
+                gc_turn_roots(env, Some(&ov), 0);
+                *culprit = env.saved_words.pop().unwrap_or(*culprit);
+            }
+            CoreBifFailure::Cold { reason, .. } => {
+                env.saved_words.push(*reason);
+                gc_turn_roots(env, Some(&ov), 0);
+                *reason = env.saved_words.pop().unwrap_or(*reason);
+            }
+        }
+    }
+    *env.reductions_left = env.reductions_left.saturating_sub(1);
+    let arity_u = (arity as usize).min(6);
+    let mut args_copy = [RawWord::nil(); 6];
+    args_copy[..arity_u].copy_from_slice(&env.regs[..arity_u]);
+    match raise_core_bif_failure(
+        env,
+        pc,
+        *env.reductions_left,
+        failure,
+        mod_atom,
+        fun_atom,
+        &mut args_copy[..arity_u],
+        arity_u,
+    ) {
+        Ok(Some(handler_pc)) => Ok(handler_pc),
+        Ok(None) => Err(TurnOutcome::fault(FAULT_UNCAUGHT_EXCEPTION)),
+        Err(out) => Err(out),
     }
 }
 
@@ -2890,16 +3076,19 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
     // Fast path: `16 B` `BifIC` already resolved to a `CoreBifRegistry` slot (`O(1)` atomic load,
     // zero string/HashMap lookups!).
     if bif_ic.and_then(|ic| ic.probe_slot()).flatten().is_some() {
-        let mut args_copy = [RawWord::nil(); NUM_X_REGS];
-        args_copy[..arity_u].copy_from_slice(&env.regs[..arity_u]);
-        if let Some(core_res) = try_eval_core_bif_ic(
-            env,
-            mod_atom,
-            fun_atom,
-            arity,
-            &args_copy[..arity_u],
-            bif_ic,
-        ) {
+        let mut small_copy = [RawWord::nil(); 6];
+        let mut wide_copy;
+        let args_slice: &mut [RawWord] = if arity_u <= 6 {
+            small_copy[..arity_u].copy_from_slice(&env.regs[..arity_u]);
+            &mut small_copy[..arity_u]
+        } else {
+            wide_copy = [RawWord::nil(); NUM_X_REGS];
+            wide_copy[..arity_u].copy_from_slice(&env.regs[..arity_u]);
+            &mut wide_copy[..arity_u]
+        };
+        if let Some(core_res) =
+            try_eval_core_bif_ic(env, mod_atom, fun_atom, arity, args_slice, bif_ic)
+        {
             *reds = reds.saturating_sub(1);
             return match core_res {
                 Ok(val) => {
@@ -2911,14 +3100,7 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                     finish_bif_call_return(env, pc, *reds, val, is_tail, kctx)
                 }
                 Err(failure) => raise_core_bif_failure(
-                    env,
-                    pc,
-                    *reds,
-                    failure,
-                    mod_atom,
-                    fun_atom,
-                    &mut args_copy,
-                    arity_u,
+                    env, pc, *reds, failure, mod_atom, fun_atom, args_slice, arity_u,
                 ),
             };
         }

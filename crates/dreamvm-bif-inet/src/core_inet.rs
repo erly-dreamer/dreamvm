@@ -355,7 +355,7 @@ struct CorePendingSelect {
     select_ref: u64,
 }
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 struct CoreSocketOtpOpts {
     debug: bool,
     iow: bool,
@@ -364,6 +364,7 @@ struct CoreSocketOtpOpts {
     sndctrlbuf: i64,
     use_registry: bool,
     select_read: bool,
+    meta: Option<dreamvm_core_heap::ets_full::DetachedRow>,
 }
 
 /// Safe nonblocking `socket2::Socket` wrapper stored in [`SharedColdResourceTable`].
@@ -415,6 +416,7 @@ impl CoreSocketResource {
                 sndctrlbuf: 1024,
                 use_registry: true,
                 select_read: false,
+                meta: None,
             }),
             counters: CoreSocketCounters::default(),
         }
@@ -2949,7 +2951,18 @@ fn execute_setopt_target<'call>(
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .select_read = b;
                 }
-                1009 => {}
+                1009 => {
+                    let Ok(row) = dreamvm_core_heap::ets_full::DetachedRow::from_heap_mut(
+                        &mut env.ctx.heap,
+                        val_w,
+                    ) else {
+                        return alloc_error_atom(env.ctx, env.atoms, "einval");
+                    };
+                    res.otp_opts
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .meta = Some(row);
+                }
                 _ => return alloc_error_atom(env.ctx, env.atoms, "einval"),
             }
             BifRet::ok(env.ctx.brand_raw(RawWord::atom(ATOM_OK)))
@@ -3140,7 +3153,10 @@ fn execute_getopt_target<'call>(
                 1006 => alloc_i64_word(&mut env.ctx.heap, opts.rcvctrlbuf),
                 1007 => alloc_i64_word(&mut env.ctx.heap, opts.sndctrlbuf),
                 1008 => RawWord::small(i64::from(res.raw_fd)),
-                1009 => RawWord::atom(env.atoms.intern("undefined")),
+                1009 => match &opts.meta {
+                    Some(row) => row.copy_to_heap(&mut env.ctx.heap, row.root),
+                    None => RawWord::atom(env.atoms.intern("undefined")),
+                },
                 1010 => RawWord::atom(if opts.use_registry {
                     ATOM_TRUE
                 } else {

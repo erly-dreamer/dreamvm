@@ -1864,9 +1864,12 @@ pub struct CodeServerShared {
 ///   resolve `pending` while external callers continue seeing prior `curr` or park on first load),
 /// - `check_process_code` scanning `IP`, `call_frames`, and `catch_frames`,
 /// - `delete_module`, `soft_purge`, and `purge` (dropping `old` so `OriginAlloc<Code>` frees!).
+static NEXT_CS_VIEW_STAMP: AtomicU64 = AtomicU64::new(1);
+
 #[derive(Clone)]
 pub struct CodeServer {
     epoch: u64,
+    view_stamp: u64,
     slots: HashMap<u32, ModuleGenerationSlot>,
     modules_by_id: Vec<Option<Arc<CodeModule>>>,
     pending_on_load_count: usize,
@@ -1900,6 +1903,7 @@ impl CodeServer {
             .into_boxed_slice();
         Self {
             epoch: 1,
+            view_stamp: NEXT_CS_VIEW_STAMP.fetch_add(1, Ordering::Relaxed),
             slots: HashMap::new(),
             modules_by_id: Vec::new(),
             pending_on_load_count: 0,
@@ -2207,6 +2211,11 @@ impl CodeServer {
         self.epoch
     }
 
+    #[inline(always)]
+    pub fn view_stamp(&self) -> u64 {
+        self.view_stamp
+    }
+
     /// Global trace-pattern barrier (`TraceCodeBarrier`): increments the VM-global callable epoch
     /// and every allocated per-module `ModuleEpoch` + `mod_gen_epochs` slot, invalidating all warm
     /// `ExportIC`s across both Interpreter and Cranelift JIT without disturbing `curr`/`old` slots.
@@ -2494,6 +2503,7 @@ impl CodeServer {
 
         let arc_mod = Arc::new(module);
         self.modules_by_id.push(Some(Arc::clone(&arc_mod)));
+        self.view_stamp = NEXT_CS_VIEW_STAMP.fetch_add(1, Ordering::Relaxed);
         if let Some(ge) = self.shared.mod_gen_epochs.get(mod_id as usize) {
             ge.store(0, Ordering::Release);
         }
@@ -2549,6 +2559,7 @@ impl CodeServer {
         if let Some(entry) = self.modules_by_id.get_mut(pend_id as usize) {
             *entry = None;
         }
+        self.view_stamp = NEXT_CS_VIEW_STAMP.fetch_add(1, Ordering::Relaxed);
         if let Some(ge) = self.shared.mod_gen_epochs.get(pend_id as usize) {
             ge.store(0, Ordering::Release);
         }
@@ -2689,6 +2700,7 @@ impl CodeServer {
         if let Some(entry) = self.modules_by_id.get_mut(old_id as usize) {
             *entry = None;
         }
+        self.view_stamp = NEXT_CS_VIEW_STAMP.fetch_add(1, Ordering::Relaxed);
         if let Some(ge) = self.shared.mod_gen_epochs.get(old_id as usize) {
             ge.store(0, Ordering::Release);
         }
@@ -2711,6 +2723,7 @@ impl CodeServer {
         if let Some(entry) = self.modules_by_id.get_mut(old_id as usize) {
             *entry = None;
         }
+        self.view_stamp = NEXT_CS_VIEW_STAMP.fetch_add(1, Ordering::Relaxed);
         if let Some(ge) = self.shared.mod_gen_epochs.get(old_id as usize) {
             ge.store(0, Ordering::Release);
         }
