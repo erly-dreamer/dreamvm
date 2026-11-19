@@ -3603,4 +3603,63 @@ mod tests {
             "SharedJitEngine must compile hot modules across 4 OS threads"
         );
     }
+
+    #[test]
+    fn core_vm_boot_noshell_io_format_jit() {
+        let otp = dreamvm_test_toolchain::OtpInstallation::discover()
+            .expect("pinned OTP 29.0.5 required");
+        otp.require_canonical_beam().expect("canonical C BEAM");
+        let otp_root = otp.root().to_path_buf();
+        let boot_path = otp_root.join("bin").join("start_clean.boot");
+        let boot_bytes = std::fs::read(&boot_path).expect("read start_clean.boot");
+        let script = dreamvm_code_server::parse_boot_script(&boot_bytes).expect("parse .boot");
+
+        let mut vm = CoreVm::with_config(CoreVmConfig {
+            schedulers: 1,
+            multi_threaded: false,
+            reduction_budget: 2_000,
+            max_turns: 20_000,
+            unicode_io: true,
+            seed: 0xC0DE_2905_2026,
+        });
+        vm.enable_real_time_clock();
+        vm.configure_code_path(otp_code_path());
+        let shared_jit = dreamvm_core_jit::SharedJitEngine::new(false).expect("SharedJitEngine");
+        vm.set_jit_backend(Some(Box::new(TestSharedCraneliftJit { engine: shared_jit })));
+
+        let captured = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let sink = Arc::clone(&captured);
+        vm.set_host_writer(Arc::new(move |_is_stderr, bytes| {
+            sink.lock().unwrap().extend_from_slice(bytes);
+        }));
+
+        vm.set_init_args(
+            vec![
+                ("root".into(), vec![vec![otp_root.to_string_lossy().into_owned()]]),
+                ("progname".into(), vec![vec!["dreamvm".into()]]),
+                ("noshell".into(), vec![vec![]]),
+            ],
+            Vec::new(),
+        );
+        vm.ensure_init_relay_before_boot().expect("init relay");
+        let boot_out = vm
+            .run_boot_script(
+                &script,
+                Some(&otp_root),
+                &std::collections::HashMap::new(),
+                false,
+                Some(false),
+            )
+            .expect("run_boot_script");
+        assert!(matches!(boot_out, CoreExecOutcome::Value(_)), "boot_out={boot_out:?}");
+
+        let eval_out = vm
+            .eval_erlang_expr(
+                "io:format(\"apps=~p~n\", [[A || {A,_,_} <- application:which_applications()]]), halt(0).",
+            )
+            .expect("eval_erlang_expr");
+        let text = String::from_utf8_lossy(&captured.lock().unwrap()).into_owned();
+        assert_eq!(eval_out, CoreExecOutcome::Halted(0), "output={text}");
+        assert_eq!(text, "apps=[stdlib,kernel]\n");
+    }
 }
