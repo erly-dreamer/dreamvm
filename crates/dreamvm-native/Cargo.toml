@@ -21,7 +21,9 @@ beam = [
 ]
 
 [dependencies]
-# Micro-Core v2 BIF ABI re-exported through hidden macro glue.
+# Micro-Core v2 word, heap, and BIF ABI re-exported through hidden macro glue.
+dreamvm-core-word = { workspace = true }
+dreamvm-core-heap = { workspace = true }
 dreamvm-core-bif = { workspace = true }
 # Canonical owned conversion, typed Encode/Decode derives, and resource APIs.
 dreamvm-nif = { path = "../dreamvm-nif" }

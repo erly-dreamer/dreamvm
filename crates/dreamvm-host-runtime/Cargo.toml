@@ -17,6 +17,8 @@ beam = [
     "native-processes",
     "dep:dreamvm",
     "dep:dreamvm-code-server",
+    "dep:dreamvm-core-code",
+    "dep:dreamvm-core-exec",
     "dep:dreamvm-ets",
     "dep:dreamvm-interp",
     "dep:dreamvm-logging",
@@ -30,6 +32,7 @@ beam = [
     "dep:erly-pg-host-core",
     "dep:inventory",
     "dep:tempfile",
+    "dreamvm-core-actor/beam",
     "dreamvm-rust-process/beam",
     "dreamvm-sched/beam",
 ]
@@ -39,6 +42,12 @@ test-observability = ["beam", "dreamvm/test-observability"]
 
 [dependencies]
 dreamvm-alloc = { path = "../dreamvm-alloc" }
+dreamvm-core-word = { workspace = true }
+dreamvm-core-heap = { workspace = true }
+dreamvm-core-bif = { workspace = true }
+dreamvm-core-actor = { workspace = true, default-features = false, features = ["native-processes"] }
+dreamvm-core-code = { workspace = true, optional = true }
+dreamvm-core-exec = { workspace = true, optional = true }
 # The VM crate builds a seeded Scheduler. This layer pairs it with a Node and a
 # SchedulerRuntime, which is the machinery behind `Vm::start`. The production
 # edge is downward (layer 8 -> 7); dreamvm's reciprocal dependency is test-only.

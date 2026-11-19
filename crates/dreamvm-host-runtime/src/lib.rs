@@ -110,6 +110,8 @@ pub use inventory;
 
 #[doc(hidden)]
 pub mod blocking;
+#[doc(hidden)]
+pub mod core_host;
 mod boot_error;
 #[cfg(feature = "beam")]
 mod child_commands;

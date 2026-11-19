@@ -193,6 +193,8 @@ extern crate self as dreamvm_native;
 pub mod __private {
     pub use dreamvm_bif_traits as bif_traits;
     pub use dreamvm_core_bif as core_bif;
+    pub use dreamvm_core_heap as core_heap;
+    pub use dreamvm_core_word as core_word;
     pub use dreamvm_error as error;
     pub use dreamvm_host_runtime as host_runtime;
     pub use dreamvm_messaging as messaging;
@@ -934,4 +936,67 @@ pub mod prelude {
         ProcessLimit, ProcessSpec, ServiceContext, ServiceInitContext, ServiceSpec, TypedAction,
         TypedActionApply, TypedCallReply, TypedGenServer, atom, calls,
     };
+}
+
+/// Next-generation zero-AST Rust SDK surface backed directly by
+/// `dreamvm-core-{word,heap,bif,actor}` and `dreamvm-host-runtime::core_host`.
+#[doc(hidden)]
+pub mod core_sdk {
+    /// Zero-AST `BeamEncode` and zero-allocation `BeamDecode` codecs + inline caches.
+    pub mod codec {
+        pub use dreamvm_host_runtime::core_host::{decode_from_detached, encode_to_detached};
+        pub use dreamvm_nif::core_codec::{
+            BeamDecode, BeamEncode, BifCtxSink, CachedAtomKey, CoreDecodeError, CoreEncodeError,
+            EncodedPayload, FlatMapFieldCache, HeapMutSink, InlineWords, InlineWordsSink, TermSink,
+            TurnByteScratch, TurnDecoder, encode_inline_or_slab, encode_to_bif_ctx,
+            encode_to_detached_slab, encode_to_inline_words,
+        };
+        pub use dreamvm_nif_derive::{
+            NativeBeamDecode as BeamDecode, NativeBeamEncode as BeamEncode,
+        };
+    }
+
+    /// Cold-table resource handles (`HDR_COLD_HANDLE`) and owner-down capabilities.
+    pub mod resources {
+        pub use dreamvm_resources::core_resource::{
+            ColdResourceArc, CoreOnOwnerDown, CorePid, CoreResource, CoreResourceOwner,
+            CoreResourceOwnerRegistry, CoreResourceTypeRegistry, ResourceError, ResourceOwnerError,
+            WeakCoreResource,
+        };
+    }
+
+    /// Embedded VM ownership (`CoreVm`, `CoreVmConfig`, `CoreVmBuilder`).
+    pub mod embed {
+        #[cfg(feature = "beam")]
+        pub use dreamvm_host_runtime::core_host::CoreSimVm;
+        pub use dreamvm_host_runtime::core_host::{
+            CoreBootError, CoreShutdownOutcome, CoreVm, CoreVmBuilder, CoreVmConfig,
+        };
+    }
+
+    /// Polyglot Rust process homes (`CoreAsyncCtx`, `CoreThreadCtx`, `CoreFiberCtx`,
+    /// `CoreTypedService`, `CoreRawGenServerDriver`, and `CoreNode::with_process`).
+    pub mod process {
+        pub use dreamvm_host_runtime::core_host::{
+            CoreApplyError, CoreAsyncCtx, CoreBoundaryOutcome, CoreCallError, CoreCallFuture,
+            CoreCallReply, CoreCastAction, CoreDeferredReply, CoreDest, CoreFiberCoroutine,
+            CoreFiberCtx, CoreFiberStep, CoreNode, CoreProcessHandle, CoreProcessSpec,
+            CoreRawGenServerDriver, CoreRecvTimeoutError, CoreRegisterError, CoreScopedCtx,
+            CoreSendError, CoreServiceCtx, CoreServiceInitCtx, CoreSpawnError, CoreThreadCtx,
+            CoreTypedService,
+        };
+    }
+
+    /// OTP supervision and `erly-*-host-core` runtime hosts over `DirectNodeSubstrate`
+    /// and `QueuedNodeSubstrate`.
+    pub mod hosts {
+        #[cfg(feature = "beam")]
+        pub use dreamvm_host_runtime::core_host::{
+            CoreCapturingIoSink, CoreCodeHost, CoreErpcHost, CoreFileHost, CoreGlobalHost,
+            CoreIoHost, CorePgHost, CorePgScopeSnapshot,
+        };
+        pub use dreamvm_host_runtime::core_host::{
+            CoreChildStarter, CoreSupervisedChild, CoreSupervisorHost,
+        };
+    }
 }
