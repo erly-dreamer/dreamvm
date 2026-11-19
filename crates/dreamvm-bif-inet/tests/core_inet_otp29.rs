@@ -524,6 +524,7 @@ fn core_inet_otp29_select_abort_down_slab_gc_and_wrapper_fidelity() {
                 CoreSocketNotification::Select { target_pid, .. }
                 | CoreSocketNotification::Abort { target_pid, .. }
                 | CoreSocketNotification::Down { target_pid, .. } => target_pid,
+                CoreSocketNotification::Registry { .. } => return,
             };
             let mut scratch = RegionOwner::with_capacity(128, 32);
             let root = build_socket_notification_on_owner(&mut scratch, &sink_atoms, note);
@@ -1014,5 +1015,59 @@ fn core_inet_otp29_select_abort_down_slab_gc_and_wrapper_fidelity() {
             &|_| vec![l_sock],
         );
         assert_eq!(reg.open_socket_count(), 0);
+
+        // Closed socket `getopt({otp, meta})` returns `{error, closed}` (not `badarg`),
+        // `getopt({otp, use_registry})` returns `{ok, true}`, and `nif_info/1` succeeds.
+        let (_, closed_meta) = call_with_pid(
+            &mut owner,
+            pid_owner,
+            ("prim_socket", "getopt", 2),
+            &|ctx| {
+                let spec = ctx
+                    .tuple2(
+                        ctx.brand_raw(RawWord::atom(atoms.intern("otp"))),
+                        ctx.brand_raw(RawWord::atom(atoms.intern("meta"))),
+                    )
+                    .raw();
+                vec![l_sock, spec]
+            },
+        );
+        assert_eq!(
+            owner.young[closed_meta.ptr_index() + 1],
+            RawWord::atom(atoms.intern("error"))
+        );
+        assert_eq!(
+            owner.young[closed_meta.ptr_index() + 2],
+            RawWord::atom(atoms.intern("closed"))
+        );
+        let (_, closed_ur) = call_with_pid(
+            &mut owner,
+            pid_owner,
+            ("prim_socket", "getopt", 2),
+            &|ctx| {
+                let spec = ctx
+                    .tuple2(
+                        ctx.brand_raw(RawWord::atom(atoms.intern("otp"))),
+                        ctx.brand_raw(RawWord::atom(atoms.intern("use_registry"))),
+                    )
+                    .raw();
+                vec![l_sock, spec]
+            },
+        );
+        assert_eq!(
+            owner.young[closed_ur.ptr_index() + 1],
+            RawWord::atom(ATOM_OK)
+        );
+        assert_eq!(
+            owner.young[closed_ur.ptr_index() + 2],
+            RawWord::atom(ATOM_TRUE)
+        );
+        let (_, closed_info) = call_with_pid(
+            &mut owner,
+            pid_owner,
+            ("prim_socket", "nif_info", 1),
+            &|_| vec![l_sock],
+        );
+        assert_eq!(closed_info.tag(), TAG_BOXED);
     });
 }

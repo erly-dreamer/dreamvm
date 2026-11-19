@@ -53,7 +53,7 @@ use dreamvm_bif_traits::{
 use dreamvm_term::{RegionSetTermBuildRejection, RegionSetTermProjectionRejection};
 
 /// Parse bytes into source-free packet roles before either terminal builds.
-fn parse_packet(ptype: PacketType, bytes: &[u8], opts: &Options) -> PacketValue {
+pub(crate) fn parse_packet(ptype: PacketType, bytes: &[u8], opts: &Options) -> PacketValue {
     match ptype {
         PacketType::Raw => parse_raw(bytes),
         PacketType::Sized1 => parse_sized(bytes, 1, opts),
@@ -266,20 +266,20 @@ fn build_packet_value<'build>(
 /// OTP source: `erl_bif_port.c:1517-1547`. `packet_size` caps body length
 /// (`max_plen`), `line_length` truncates over-long lines (`trunc_len`), and
 /// `line_delimiter` overrides the `\n` line terminator (only valid for `line`).
-struct Options {
+pub(crate) struct Options {
     /// `max_plen`: packet body length cap. `None` = no limit (OTP `0`).
-    packet_size: Option<usize>,
+    pub(crate) packet_size: Option<usize>,
     /// `trunc_len`: line truncation length. `None` = no limit (OTP `0`).
-    line_length: Option<usize>,
+    pub(crate) line_length: Option<usize>,
     /// `delimiter`: line terminator byte. Defaults to `\n`.
-    delimiter: u8,
+    pub(crate) delimiter: u8,
 }
 
 /// Detached packet-result tree shared by the raw and resident terminals.
 ///
 /// HTTP byte strings use a flat byte-list role, so a long valid header does
 /// not create a recursive owning cons chain before destination admission.
-enum PacketValue {
+pub(crate) enum PacketValue {
     Atom(erly_symbols::Atom),
     Integer(i64),
     Binary(Vec<u8>),
@@ -339,7 +339,7 @@ impl PacketValue {
 /// The SSL/TLS packet form uses the same OTP packet callback as HTTP and is
 /// exercised directly by `decode_packet_SUITE`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PacketType {
+pub(crate) enum PacketType {
     Raw,      // 0 or `raw`
     Sized1,   // 1
     Sized2,   // 2
@@ -358,7 +358,7 @@ enum PacketType {
 }
 
 impl PacketType {
-    fn from_atom(s: &str) -> Option<Self> {
+    pub(crate) fn from_atom(s: &str) -> Option<Self> {
         match s {
             "raw" => Some(Self::Raw),
             "line" => Some(Self::Line),
@@ -376,7 +376,7 @@ impl PacketType {
         }
     }
 
-    fn from_int(i: i64) -> Option<Self> {
+    pub(crate) fn from_int(i: i64) -> Option<Self> {
         match i {
             0 => Some(Self::Raw),
             1 => Some(Self::Sized1),

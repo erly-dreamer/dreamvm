@@ -269,6 +269,15 @@ pub enum CoreSocketNotification {
         /// Exit/close reason atom name (`"normal"`, `"noproc"`, `"closed"`).
         reason: &'static str,
     },
+    /// `{'$socket', add | del, {'$socket', SockHandle}}` sent to registered `socket_registry`.
+    Registry {
+        /// Whether adding (`true` -> `add`) or deleting (`false` -> `del`) in `socket_registry`.
+        add: bool,
+        /// Socket `HDR_COLD_HANDLE` identity.
+        sock: ColdHandleId,
+        /// Originating process PID (`RawWord::NIL` during owner-exit cleanup).
+        from_pid: RawWord,
+    },
 }
 
 /// Callback invoked outside all [`CoreSocketRegistry`] / [`CoreSocketResource`] locks
@@ -303,7 +312,8 @@ pub fn build_socket_notification_on_owner(
         let sock_id = match note {
             CoreSocketNotification::Select { sock, .. }
             | CoreSocketNotification::Abort { sock, .. }
-            | CoreSocketNotification::Down { sock, .. } => sock,
+            | CoreSocketNotification::Down { sock, .. }
+            | CoreSocketNotification::Registry { sock, .. } => sock,
         };
         let handle_w = alloc_cold_handle_in_heap(&mut ctx.heap, sock_id);
         let sock_tup = alloc_tuple2_raw(ctx, dollar_socket, handle_w);
@@ -335,6 +345,15 @@ pub fn build_socket_notification_on_owner(
                     ctx.brand_raw(socket_atom),
                     ctx.brand_raw(sock_tup),
                     ctx.brand_raw(reason_w),
+                ];
+                ctx.tuple(&elems).raw()
+            }
+            CoreSocketNotification::Registry { add, .. } => {
+                let action_atom = RawWord::atom(atoms.intern(if add { "add" } else { "del" }));
+                let elems = [
+                    ctx.brand_raw(dollar_socket),
+                    ctx.brand_raw(action_atom),
+                    ctx.brand_raw(sock_tup),
                 ];
                 ctx.tuple(&elems).raw()
             }
@@ -521,12 +540,23 @@ impl Drop for CoreSocketResource {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct ClosedCoreSocketInfo {
+    domain: i32,
+    socktype: i32,
+    protocol: i32,
+    use_registry: bool,
+    counters: CoreSocketCountersSnapshot,
+}
+
 /// Next-Gen socket handle registry backed by [`SharedColdResourceTable`].
 pub struct CoreSocketRegistry {
     table: SharedColdResourceTable,
     open_count: Arc<AtomicU64>,
     total_opened: AtomicU64,
+    default_use_registry: AtomicBool,
     live_ids: Mutex<HashMap<(u32, u32), (ColdHandleId, RawWord)>>,
+    closed_info: Mutex<HashMap<(u32, u32), ClosedCoreSocketInfo>>,
     sink: RwLock<Option<CoreSocketSignalSink>>,
     reactor_started: AtomicBool,
     reactor_stop: Arc<AtomicBool>,
@@ -542,7 +572,9 @@ impl CoreSocketRegistry {
             table: SharedColdResourceTable::new(),
             open_count: Arc::new(AtomicU64::new(0)),
             total_opened: AtomicU64::new(0),
+            default_use_registry: AtomicBool::new(true),
             live_ids: Mutex::new(HashMap::new()),
+            closed_info: Mutex::new(HashMap::new()),
             sink: RwLock::new(None),
             reactor_started: AtomicBool::new(false),
             reactor_stop: Arc::new(AtomicBool::new(false)),
@@ -628,6 +660,7 @@ impl CoreSocketRegistry {
                     CoreSocketNotification::Select { target_pid, .. }
                     | CoreSocketNotification::Abort { target_pid, .. }
                     | CoreSocketNotification::Down { target_pid, .. } => target_pid != RawWord::NIL,
+                    CoreSocketNotification::Registry { .. } => true,
                 } {
                     sink(note);
                 }
@@ -686,6 +719,14 @@ impl CoreSocketRegistry {
             .map(|r| Arc::clone(r.as_arc()))
     }
 
+    fn get_closed_info(&self, id: ColdHandleId) -> Option<ClosedCoreSocketInfo> {
+        self.closed_info
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&(id.slot_idx, id.generation))
+            .copied()
+    }
+
     fn update_owner(&self, id: ColdHandleId, new_owner: RawWord) {
         if let Some(arc) = self.get_socket(id) {
             arc.owner_pid.store(new_owner.0, Ordering::Release);
@@ -709,7 +750,30 @@ impl CoreSocketRegistry {
         }
         let mut notes = Vec::new();
         if let Some(arc) = self.get_socket(id) {
-            let (_was_open, selects, monitors) = arc.close_and_take_waiters();
+            let use_reg = arc
+                .otp_opts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .use_registry;
+            let (was_open, selects, monitors) = arc.close_and_take_waiters();
+            let info = ClosedCoreSocketInfo {
+                domain: arc.domain,
+                socktype: arc.socktype,
+                protocol: arc.protocol,
+                use_registry: use_reg,
+                counters: arc.snapshot_counters(),
+            };
+            self.closed_info
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert((id.slot_idx, id.generation), info);
+            if was_open && use_reg {
+                notes.push(CoreSocketNotification::Registry {
+                    add: false,
+                    sock: id,
+                    from_pid: RawWord::NIL,
+                });
+            }
             for s in selects {
                 notes.push(CoreSocketNotification::Abort {
                     target_pid: s.caller_pid,
@@ -893,7 +957,19 @@ impl CoreSocketRegistry {
         let mut closed_count = 0usize;
         for id in owned_ids {
             if let Some(arc) = self.get_socket(id) {
-                let (_was_open, selects, monitors) = arc.close_and_take_waiters();
+                let use_reg = arc
+                    .otp_opts
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .use_registry;
+                let (was_open, selects, monitors) = arc.close_and_take_waiters();
+                if was_open && use_reg {
+                    notes.push(CoreSocketNotification::Registry {
+                        add: false,
+                        sock: id,
+                        from_pid: RawWord::NIL,
+                    });
+                }
                 for s in selects {
                     if s.caller_pid != dead_pid {
                         notes.push(CoreSocketNotification::Abort {
@@ -1359,7 +1435,7 @@ fn extract_socket_handle(
     if let Some(id) = read_cold_handle_in_heap(&ctx.heap, w) {
         return Ok(id);
     }
-    // Also accept `{socket, SRef}` or `$socket` / `{inet, Port}` wrapped tuples if passed.
+    // Also accept `{'$socket', SRef}` or `{'$inet', Mod, {_Server, {'$socket', SRef}}}` tuples.
     if let Some(tup) = read_tuple(&ctx.heap, w) {
         if let [tag, inner] = tup
             && atom_eq(atoms, *tag, "$socket")
@@ -1372,19 +1448,48 @@ fn extract_socket_handle(
         {
             return Ok(id);
         }
+        if let [tag, _mod, pair] = tup
+            && atom_eq(atoms, *tag, "$inet")
+        {
+            if let Some(id) = read_cold_handle_in_heap(&ctx.heap, *pair) {
+                return Ok(id);
+            }
+            if let Some([_srv, esock]) = read_tuple(&ctx.heap, *pair) {
+                if let Some(id) = read_cold_handle_in_heap(&ctx.heap, *esock) {
+                    return Ok(id);
+                }
+                if let Some([stag, inner]) = read_tuple(&ctx.heap, *esock)
+                    && atom_eq(atoms, *stag, "$socket")
+                    && let Some(id) = read_cold_handle_in_heap(&ctx.heap, *inner)
+                {
+                    return Ok(id);
+                }
+            }
+        }
     }
     Err(BifErr::BadArg)
 }
 
-fn resolve_socket_resource(
-    ctx: &BifCtx<'_>,
+fn resolve_socket_resource<'call>(
+    ctx: &mut BifCtx<'call>,
     atoms: &AtomTable,
     w: RawWord,
-) -> Result<(ColdHandleId, Arc<CoreSocketResource>), BifErr> {
-    let id = extract_socket_handle(ctx, atoms, w)?;
+) -> Result<(ColdHandleId, Arc<CoreSocketResource>), BifRet<'call>> {
+    let id = match extract_socket_handle(ctx, atoms, w) {
+        Ok(id) => id,
+        Err(e) => return Err(BifRet::err(e)),
+    };
     let reg = current_core_socket_registry();
-    let res = reg.get_socket(id).ok_or(BifErr::BadArg)?;
-    Ok((id, res))
+    if let Some(res) = reg.get_socket(id) {
+        if res.is_closed() {
+            return Err(alloc_error_atom(ctx, atoms, "closed"));
+        }
+        return Ok((id, res));
+    }
+    if reg.get_closed_info(id).is_some() {
+        return Err(alloc_error_atom(ctx, atoms, "closed"));
+    }
+    Err(BifRet::err(BifErr::BadArg))
 }
 
 fn alloc_socket_handle_word(ctx: &mut BifCtx<'_>, id: ColdHandleId) -> RawWord {
@@ -1683,9 +1788,27 @@ pub fn cbif_prim_socket_nif_command_1<'ctx, 'call, 'vm>(
     env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let [_cmd] = args else {
+    let [cmd] = args else {
         return BifRet::err(BifErr::BadArity);
     };
+    let read = turn_read_for(&env.ctx.heap);
+    let pairs = collect_map_pairs(&read, cmd.raw());
+    let k_cmd = RawWord::atom(env.atoms.intern("command"));
+    let k_data = RawWord::atom(env.atoms.intern("data"));
+    let mut is_use_reg = false;
+    let mut data_bool = None;
+    for (k, v) in pairs {
+        if k.0 == k_cmd.0 && atom_eq(env.atoms, v, "use_registry") {
+            is_use_reg = true;
+        } else if k.0 == k_data.0 {
+            data_bool = read_bool(v);
+        }
+    }
+    if is_use_reg && let Some(b) = data_bool {
+        current_core_socket_registry()
+            .default_use_registry
+            .store(b, Ordering::Release);
+    }
     BifRet::ok(env.ctx.brand_raw(RawWord::atom(ATOM_OK)))
 }
 
@@ -1727,7 +1850,7 @@ pub fn cbif_prim_socket_nif_open_4<'ctx, 'call, 'vm>(
     env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let [dom_v, typ_v, proto_v, _opts_v] = args else {
+    let [dom_v, typ_v, proto_v, opts_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
     let Some((domain, dom_raw)) = parse_domain(env.atoms, dom_v.raw()) else {
@@ -1750,7 +1873,33 @@ pub fn cbif_prim_socket_nif_open_4<'ctx, 'call, 'vm>(
     match Socket::new(domain, socktype, proto) {
         Ok(sock) => {
             let reg = current_core_socket_registry();
+            let mut use_reg = reg.default_use_registry.load(Ordering::Acquire);
+            {
+                let read = turn_read_for(&env.ctx.heap);
+                let k_ur = RawWord::atom(env.atoms.intern("use_registry"));
+                for (k, v) in collect_map_pairs(&read, opts_v.raw()) {
+                    if k.0 == k_ur.0
+                        && let Some(b) = read_bool(v)
+                    {
+                        use_reg = b;
+                    }
+                }
+            }
             let id = reg.insert_socket(sock, dom_raw, typ_raw, proto_raw, env.self_pid);
+            if let Some(created) = reg.get_socket(id) {
+                created
+                    .otp_opts
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .use_registry = use_reg;
+            }
+            if use_reg {
+                reg.emit_notifications(&[CoreSocketNotification::Registry {
+                    add: true,
+                    sock: id,
+                    from_pid: env.self_pid,
+                }]);
+            }
             let h = alloc_socket_handle_word(env.ctx, id);
             alloc_ok_tuple(env.ctx, h)
         }
@@ -1780,7 +1929,7 @@ pub fn cbif_prim_socket_nif_bind_2<'ctx, 'call, 'vm>(
     };
     let (_id, res) = match resolve_socket_resource(env.ctx, env.atoms, sock_v.raw()) {
         Ok(p) => p,
-        Err(e) => return BifRet::err(e),
+        Err(ret) => return ret,
     };
     let sa = match decode_sockaddr(env.ctx, env.atoms, addr_v.raw()) {
         Ok(s) => s,
@@ -1825,7 +1974,7 @@ pub fn cbif_prim_socket_nif_listen_2<'ctx, 'call, 'vm>(
     };
     let (_id, res) = match resolve_socket_resource(env.ctx, env.atoms, sock_v.raw()) {
         Ok(p) => p,
-        Err(e) => return BifRet::err(e),
+        Err(ret) => return ret,
     };
     let Some(backlog_i) = read_int_i64(&env.ctx.heap, backlog_v.raw()) else {
         return BifRet::err(BifErr::BadArg);
@@ -1895,7 +2044,7 @@ pub fn cbif_prim_socket_nif_accept_2<'ctx, 'call, 'vm>(
     };
     let (id, res) = match resolve_socket_resource(env.ctx, env.atoms, sock_v.raw()) {
         Ok(p) => p,
-        Err(e) => return BifRet::err(e),
+        Err(ret) => return ret,
     };
     let select_ref = parse_select_ref_id(&env.ctx.heap, ref_v.raw());
     let accepted = {
@@ -1911,6 +2060,11 @@ pub fn cbif_prim_socket_nif_accept_2<'ctx, 'call, 'vm>(
     match accepted {
         Ok((conn_sock, _peer_addr)) => {
             res.counters.accept_count.fetch_add(1, Ordering::Relaxed);
+            let use_reg = res
+                .otp_opts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .use_registry;
             let reg = current_core_socket_registry();
             let child_id = reg.insert_socket(
                 conn_sock,
@@ -1919,6 +2073,20 @@ pub fn cbif_prim_socket_nif_accept_2<'ctx, 'call, 'vm>(
                 res.protocol,
                 env.self_pid,
             );
+            if let Some(child_res) = reg.get_socket(child_id) {
+                child_res
+                    .otp_opts
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .use_registry = use_reg;
+            }
+            if use_reg {
+                reg.emit_notifications(&[CoreSocketNotification::Registry {
+                    add: true,
+                    sock: child_id,
+                    from_pid: env.self_pid,
+                }]);
+            }
             let h = alloc_socket_handle_word(env.ctx, child_id);
             alloc_ok_tuple(env.ctx, h)
         }
@@ -1945,7 +2113,7 @@ pub fn cbif_prim_socket_nif_connect_3<'ctx, 'call, 'vm>(
     };
     let (id, res) = match resolve_socket_resource(env.ctx, env.atoms, sock_v.raw()) {
         Ok(p) => p,
-        Err(e) => return BifRet::err(e),
+        Err(ret) => return ret,
     };
     // Canonical OTP 29 `prim_socket:nif_connect(SockRef, ConnectRef, SockAddr)` passes `SockAddr`
     // in `args[2]`; also accept `(SockRef, SockAddr, nowait)` for direct micro-core callers.
@@ -2004,7 +2172,7 @@ pub fn cbif_prim_socket_nif_connect_1<'ctx, 'call, 'vm>(
     };
     let (_id, res) = match resolve_socket_resource(env.ctx, env.atoms, sock_v.raw()) {
         Ok(p) => p,
-        Err(e) => return BifRet::err(e),
+        Err(ret) => return ret,
     };
     let guard = res
         .inner
@@ -2030,7 +2198,7 @@ fn cbif_socket_send_common<'ctx, 'call, 'vm>(
     };
     let (id, res) = match resolve_socket_resource(env.ctx, env.atoms, sock_v.raw()) {
         Ok(p) => p,
-        Err(e) => return BifRet::err(e),
+        Err(ret) => return ret,
     };
     let data = match read_iodata(env.ctx, data_v.raw(), MAX_INET_IO_BYTES) {
         Ok(d) => d,
@@ -2060,13 +2228,45 @@ fn cbif_socket_send_common<'ctx, 'call, 'vm>(
             res.counters
                 .write_bytes
                 .fetch_add(n as u64, Ordering::Relaxed);
-            res.counters.write_packets.fetch_add(1, Ordering::Relaxed);
-            if public_wrapper {
+            if let Some(ref_id) = select_ref {
+                res.register_select(CorePendingSelect {
+                    caller_pid: env.self_pid,
+                    interest: CoreIoInterest::Write,
+                    select_ref: ref_id,
+                });
+                let reg = current_core_socket_registry();
+                reg.ensure_reactor();
+                reg.wake_reactor();
+                if public_wrapper {
+                    let rest = data.get(n..).unwrap_or(&[]);
+                    let rest_bin = alloc_binary_raw(&mut env.ctx.heap, rest);
+                    let eflags = if read_int_i64(&env.ctx.heap, flags_v.raw()).is_some() {
+                        flags_v.raw()
+                    } else {
+                        RawWord::small(0)
+                    };
+                    let sel = RawWord::atom(env.atoms.intern("select"));
+                    let elems = [
+                        env.ctx.brand_raw(sel),
+                        env.ctx.brand_raw(rest_bin),
+                        env.ctx.brand_raw(eflags),
+                    ];
+                    BifRet::ok(env.ctx.tuple(&elems))
+                } else {
+                    // OTP 29 `prim_socket:nif_send/4` and `nif_sendv/3` arm write select and
+                    // return `{select, Written :: integer()}` on partial nonblocking write!
+                    let written_w = alloc_u64_word(&mut env.ctx.heap, n as u64);
+                    let sel = RawWord::atom(env.atoms.intern("select"));
+                    let tup = alloc_tuple2_raw(env.ctx, sel, written_w);
+                    BifRet::ok(env.ctx.brand_raw(tup))
+                }
+            } else if public_wrapper {
+                res.counters.write_packets.fetch_add(1, Ordering::Relaxed);
                 let rest = data.get(n..).unwrap_or(&[]);
                 let rest_bin = alloc_binary_raw(&mut env.ctx.heap, rest);
                 alloc_ok_tuple(env.ctx, rest_bin)
             } else {
-                // OTP 29 `prim_socket:nif_send/4` (`prim_socket.erl:554`) returns `{ok, Written :: integer()}`!
+                res.counters.write_packets.fetch_add(1, Ordering::Relaxed);
                 let written_w = alloc_u64_word(&mut env.ctx.heap, n as u64);
                 alloc_ok_tuple(env.ctx, written_w)
             }
@@ -2135,7 +2335,7 @@ fn cbif_socket_sendto_common<'ctx, 'call, 'vm>(
     };
     let (id, res) = match resolve_socket_resource(env.ctx, env.atoms, sock_v.raw()) {
         Ok(p) => p,
-        Err(e) => return BifRet::err(e),
+        Err(ret) => return ret,
     };
     let data = match read_iodata(env.ctx, data_v.raw(), MAX_INET_IO_BYTES) {
         Ok(d) => d,
@@ -2279,7 +2479,7 @@ pub fn cbif_prim_socket_nif_recv_4<'ctx, 'call, 'vm>(
     };
     let (id, res) = match resolve_socket_resource(env.ctx, env.atoms, sock_v.raw()) {
         Ok(p) => p,
-        Err(e) => return BifRet::err(e),
+        Err(ret) => return ret,
     };
     let req_len = match read_int_usize_nonneg(&env.ctx.heap, len_v.raw(), MAX_INET_IO_BYTES) {
         Ok(l) => l,
@@ -2340,7 +2540,7 @@ pub fn cbif_prim_socket_nif_recvfrom_safe_4<'ctx, 'call, 'vm>(
     };
     let (id, res) = match resolve_socket_resource(env.ctx, env.atoms, sock_v.raw()) {
         Ok(p) => p,
-        Err(e) => return BifRet::err(e),
+        Err(ret) => return ret,
     };
     let req_len = match read_int_usize_nonneg(&env.ctx.heap, len_v.raw(), MAX_INET_IO_BYTES) {
         Ok(l) => l,
@@ -2489,18 +2689,33 @@ pub fn cbif_prim_socket_nif_shutdown_2<'ctx, 'call, 'vm>(
     let [sock_v, how_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let (_id, res) = match resolve_socket_resource(env.ctx, env.atoms, sock_v.raw()) {
-        Ok(p) => p,
+    let id = match extract_socket_handle(env.ctx, env.atoms, sock_v.raw()) {
+        Ok(id) => id,
         Err(e) => return BifRet::err(e),
     };
-    let Some(how_name) = atom_name_owned(env.atoms, how_v.raw()) else {
+    let how = if let Some(how_name) = atom_name_owned(env.atoms, how_v.raw()) {
+        match how_name.as_str() {
+            "read" => Shutdown::Read,
+            "write" => Shutdown::Write,
+            "read_write" => Shutdown::Both,
+            _ => return BifRet::err(BifErr::BadArg),
+        }
+    } else if let Some(code) = read_int_i64(&env.ctx.heap, how_v.raw()) {
+        match code {
+            0 => Shutdown::Read,
+            1 => Shutdown::Write,
+            2 => Shutdown::Both,
+            _ => return BifRet::err(BifErr::BadArg),
+        }
+    } else {
         return BifRet::err(BifErr::BadArg);
     };
-    let how = match how_name.as_str() {
-        "read" => Shutdown::Read,
-        "write" => Shutdown::Write,
-        "read_write" => Shutdown::Both,
-        _ => return BifRet::err(BifErr::BadArg),
+    let reg = current_core_socket_registry();
+    let Some(res) = reg.get_socket(id) else {
+        if reg.get_closed_info(id).is_some() {
+            return alloc_error_atom(env.ctx, env.atoms, "closed");
+        }
+        return BifRet::err(BifErr::BadArg);
     };
     let guard = res
         .inner
@@ -2525,7 +2740,7 @@ pub fn cbif_prim_socket_nif_sockname_1<'ctx, 'call, 'vm>(
     };
     let (_id, res) = match resolve_socket_resource(env.ctx, env.atoms, sock_v.raw()) {
         Ok(p) => p,
-        Err(e) => return BifRet::err(e),
+        Err(ret) => return ret,
     };
     let addr_res = {
         let guard = res
@@ -2578,7 +2793,7 @@ pub fn cbif_prim_socket_nif_peername_1<'ctx, 'call, 'vm>(
     };
     let (_id, res) = match resolve_socket_resource(env.ctx, env.atoms, sock_v.raw()) {
         Ok(p) => p,
-        Err(e) => return BifRet::err(e),
+        Err(ret) => return ret,
     };
     let addr_res = {
         let guard = res
@@ -2937,10 +3152,24 @@ fn execute_setopt_target<'call>(
                     let Some(b) = read_bool(val_w) else {
                         return alloc_error_atom(env.ctx, env.atoms, "einval");
                     };
-                    res.otp_opts
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .use_registry = b;
+                    let notify_add = {
+                        let mut guard = res
+                            .otp_opts
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let prev = guard.use_registry;
+                        guard.use_registry = prev || b;
+                        b && !prev
+                    };
+                    if notify_add {
+                        current_core_socket_registry().emit_notifications(&[
+                            CoreSocketNotification::Registry {
+                                add: true,
+                                sock: id,
+                                from_pid: env.self_pid,
+                            },
+                        ]);
+                    }
                 }
                 1011 => {
                     let Some(b) = read_bool(val_w) else {
@@ -3194,7 +3423,7 @@ pub fn cbif_prim_socket_nif_setopt_5<'ctx, 'call, 'vm>(
     };
     let (id, res) = match resolve_socket_resource(env.ctx, env.atoms, sock_v.raw()) {
         Ok(p) => p,
-        Err(e) => return BifRet::err(e),
+        Err(ret) => return ret,
     };
     // Support both canonical OTP 29 `(SRef, NumLevel, NumOpt, Value, NativeValue)` AND
     // direct `(SRef, 0, 0, {Level, Opt}, Value)` callers!
@@ -3233,7 +3462,7 @@ pub fn cbif_prim_socket_setopt_3<'ctx, 'call, 'vm>(
     };
     let (id, res) = match resolve_socket_resource(env.ctx, env.atoms, sock_v.raw()) {
         Ok(p) => p,
-        Err(e) => return BifRet::err(e),
+        Err(ret) => return ret,
     };
     let Some(target) = resolve_opt_spec_tuple(&env.ctx.heap, env.atoms, opt_v.raw(), false) else {
         return alloc_error_atom(env.ctx, env.atoms, "enoprotoopt");
@@ -3251,7 +3480,7 @@ pub fn cbif_prim_socket_setopt_native_3<'ctx, 'call, 'vm>(
     };
     let (id, res) = match resolve_socket_resource(env.ctx, env.atoms, sock_v.raw()) {
         Ok(p) => p,
-        Err(e) => return BifRet::err(e),
+        Err(ret) => return ret,
     };
     let Some(target) = resolve_opt_spec_tuple(&env.ctx.heap, env.atoms, opt_v.raw(), true) else {
         return alloc_error_atom(env.ctx, env.atoms, "enoprotoopt");
@@ -3269,7 +3498,7 @@ pub fn cbif_prim_socket_nif_getopt_5<'ctx, 'call, 'vm>(
     };
     let (_id, res) = match resolve_socket_resource(env.ctx, env.atoms, sock_v.raw()) {
         Ok(p) => p,
-        Err(e) => return BifRet::err(e),
+        Err(ret) => return ret,
     };
     let is_native = atom_eq(env.atoms, a3_v.raw(), "native");
     if let Some(target) =
@@ -3292,16 +3521,29 @@ pub fn cbif_prim_socket_nif_getopt_3<'ctx, 'call, 'vm>(
     let [sock_v, a1_v, a2_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
+    let target_opt =
+        resolve_nif_num_level_opt(&env.ctx.heap, env.atoms, a1_v.raw(), a2_v.raw(), false)
+            .or_else(|| resolve_opt_spec_tuple(&env.ctx.heap, env.atoms, a1_v.raw(), false));
+    if matches!(target_opt, Some(ResolvedOptTarget::Otp(1010)))
+        && let Ok(id) = extract_socket_handle(env.ctx, env.atoms, sock_v.raw())
+    {
+        let reg = current_core_socket_registry();
+        if reg.get_socket(id).is_none()
+            && let Some(closed) = reg.get_closed_info(id)
+        {
+            let w = RawWord::atom(if closed.use_registry {
+                ATOM_TRUE
+            } else {
+                ATOM_FALSE
+            });
+            return alloc_ok_tuple(env.ctx, w);
+        }
+    }
     let (_id, res) = match resolve_socket_resource(env.ctx, env.atoms, sock_v.raw()) {
         Ok(p) => p,
-        Err(e) => return BifRet::err(e),
+        Err(ret) => return ret,
     };
-    if let Some(target) =
-        resolve_nif_num_level_opt(&env.ctx.heap, env.atoms, a1_v.raw(), a2_v.raw(), false)
-    {
-        return execute_getopt_target(env, &res, target, None);
-    }
-    if let Some(target) = resolve_opt_spec_tuple(&env.ctx.heap, env.atoms, a1_v.raw(), false) {
+    if let Some(target) = target_opt {
         return execute_getopt_target(env, &res, target, None);
     }
     alloc_error_atom(env.ctx, env.atoms, "enoprotoopt")
@@ -3316,11 +3558,27 @@ pub fn cbif_prim_socket_getopt<'ctx, 'call, 'vm>(
         [s, o] | [s, o, _] => (*s, *o),
         _ => return BifRet::err(BifErr::BadArity),
     };
+    let target_opt = resolve_opt_spec_tuple(&env.ctx.heap, env.atoms, opt_v.raw(), false);
+    if matches!(target_opt, Some(ResolvedOptTarget::Otp(1010)))
+        && let Ok(id) = extract_socket_handle(env.ctx, env.atoms, sock_v.raw())
+    {
+        let reg = current_core_socket_registry();
+        if reg.get_socket(id).is_none()
+            && let Some(closed) = reg.get_closed_info(id)
+        {
+            let w = RawWord::atom(if closed.use_registry {
+                ATOM_TRUE
+            } else {
+                ATOM_FALSE
+            });
+            return alloc_ok_tuple(env.ctx, w);
+        }
+    }
     let (_id, res) = match resolve_socket_resource(env.ctx, env.atoms, sock_v.raw()) {
         Ok(p) => p,
-        Err(e) => return BifRet::err(e),
+        Err(ret) => return ret,
     };
-    let Some(target) = resolve_opt_spec_tuple(&env.ctx.heap, env.atoms, opt_v.raw(), false) else {
+    let Some(target) = target_opt else {
         return alloc_error_atom(env.ctx, env.atoms, "enoprotoopt");
     };
     execute_getopt_target(env, &res, target, None)
@@ -3336,7 +3594,7 @@ pub fn cbif_prim_socket_getopt_native_3<'ctx, 'call, 'vm>(
     };
     let (_id, res) = match resolve_socket_resource(env.ctx, env.atoms, sock_v.raw()) {
         Ok(p) => p,
-        Err(e) => return BifRet::err(e),
+        Err(ret) => return ret,
     };
     let Some(target) = resolve_opt_spec_tuple(&env.ctx.heap, env.atoms, opt_v.raw(), true) else {
         return alloc_error_atom(env.ctx, env.atoms, "enoprotoopt");
@@ -3494,33 +3752,67 @@ fn cbif_socket_info_common<'ctx, 'call, 'vm>(
     let [sock_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let (_id, res) = match resolve_socket_resource(env.ctx, env.atoms, sock_v.raw()) {
-        Ok(p) => p,
-        Err(e) => return BifRet::err(e),
+    let Ok(id) = extract_socket_handle(env.ctx, env.atoms, sock_v.raw()) else {
+        return BifRet::err(BifErr::BadArg);
     };
-    let snap = res.snapshot_counters();
-    let (readers, writers, acceptors) = {
-        let s_guard = res
-            .selects
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let is_listening = res.listening.load(Ordering::Acquire);
-        let mut r = 0_u64;
-        let mut w = 0_u64;
-        let mut a = 0_u64;
-        for sel in s_guard.iter() {
-            match sel.interest {
-                CoreIoInterest::Read if is_listening => a += 1,
-                CoreIoInterest::Read => r += 1,
-                CoreIoInterest::Write => w += 1,
-                CoreIoInterest::ReadWrite => {
-                    r += 1;
-                    w += 1;
+    let reg = current_core_socket_registry();
+    let (domain, socktype, protocol, owner_p, snap, readers, writers, acceptors, is_closed) =
+        if let Some(res) = reg.get_socket(id) {
+            let snap = res.snapshot_counters();
+            let (readers, writers, acceptors) = {
+                let s_guard = res
+                    .selects
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let is_listening = res.listening.load(Ordering::Acquire);
+                let mut r = 0_u64;
+                let mut w = 0_u64;
+                let mut a = 0_u64;
+                for sel in s_guard.iter() {
+                    match sel.interest {
+                        CoreIoInterest::Read if is_listening => a += 1,
+                        CoreIoInterest::Read => r += 1,
+                        CoreIoInterest::Write => w += 1,
+                        CoreIoInterest::ReadWrite => {
+                            r += 1;
+                            w += 1;
+                        }
+                    }
                 }
-            }
-        }
-        (r, w, a)
-    };
+                (r, w, a)
+            };
+            let closed = res.is_closed();
+            let owner = if closed {
+                RawWord::NIL
+            } else {
+                res.owner_pid()
+            };
+            (
+                res.domain,
+                res.socktype,
+                res.protocol,
+                owner,
+                snap,
+                readers,
+                writers,
+                acceptors,
+                closed,
+            )
+        } else if let Some(closed) = reg.get_closed_info(id) {
+            (
+                closed.domain,
+                closed.socktype,
+                closed.protocol,
+                RawWord::NIL,
+                closed.counters,
+                0,
+                0,
+                0,
+                true,
+            )
+        } else {
+            return BifRet::err(BifErr::BadArg);
+        };
     let ctr_pairs = [
         (
             RawWord::atom(env.atoms.intern("acc_fails")),
@@ -3595,13 +3887,13 @@ fn cbif_socket_info_common<'ctx, 'call, 'vm>(
         ),
     ];
     let ctrs_w = alloc_map_from_raw_pairs(env.ctx, &ctr_pairs);
-    let domain_str = match res.domain {
+    let domain_str = match domain {
         libc::AF_INET => "inet",
         libc::AF_INET6 => "inet6",
         libc::AF_UNIX => "local",
         _ => "unspec",
     };
-    let type_str = match res.socktype {
+    let type_str = match socktype {
         libc::SOCK_STREAM => "stream",
         libc::SOCK_DGRAM => "dgram",
         libc::SOCK_RAW => "raw",
@@ -3609,10 +3901,10 @@ fn cbif_socket_info_common<'ctx, 'call, 'vm>(
         _ => "stream",
     };
     let proto_w = if public_wrapper {
-        let pname = match res.protocol {
+        let pname = match protocol {
             libc::IPPROTO_TCP => Some("tcp"),
             libc::IPPROTO_UDP => Some("udp"),
-            libc::IPPROTO_IP => Some(if res.domain == libc::AF_UNIX {
+            libc::IPPROTO_IP => Some(if domain == libc::AF_UNIX {
                 "default"
             } else {
                 "ip"
@@ -3626,17 +3918,21 @@ fn cbif_socket_info_common<'ctx, 'call, 'vm>(
         };
         match pname {
             Some(s) => RawWord::atom(env.atoms.intern(s)),
-            None => RawWord::small(i64::from(res.protocol)),
+            None => RawWord::small(i64::from(protocol)),
         }
     } else {
         // OTP 29 `prim_socket.erl:266`: `#{protocol := NumProtocol} = nif_info(SockRef)`
-        RawWord::small(i64::from(res.protocol))
+        RawWord::small(i64::from(protocol))
     };
-    let owner_p = res.owner_pid();
     let owner_w = if owner_p == RawWord::NIL {
         RawWord::atom(env.atoms.intern("undefined"))
     } else {
         owner_p
+    };
+    let state_w = if is_closed {
+        alloc_list_words(env.ctx, &[RawWord::atom(env.atoms.intern("closed"))])
+    } else {
+        RawWord::NIL
     };
     let pairs = [
         (RawWord::atom(env.atoms.intern("counters")), ctrs_w),
@@ -3662,12 +3958,12 @@ fn cbif_socket_info_common<'ctx, 'call, 'vm>(
         ),
         (RawWord::atom(env.atoms.intern("owner")), owner_w),
         (RawWord::atom(env.atoms.intern("protocol")), proto_w),
-        (RawWord::atom(env.atoms.intern("rstates")), RawWord::NIL),
+        (RawWord::atom(env.atoms.intern("rstates")), state_w),
         (
             RawWord::atom(env.atoms.intern("type")),
             RawWord::atom(env.atoms.intern(type_str)),
         ),
-        (RawWord::atom(env.atoms.intern("wstates")), RawWord::NIL),
+        (RawWord::atom(env.atoms.intern("wstates")), state_w),
     ];
     let info_w = alloc_map_from_raw_pairs(env.ctx, &pairs);
     BifRet::ok(env.ctx.brand_raw(info_w))
@@ -3700,7 +3996,7 @@ pub fn cbif_prim_socket_nif_cancel_3<'ctx, 'call, 'vm>(
     };
     let (id, _res) = match resolve_socket_resource(env.ctx, env.atoms, sock_v.raw()) {
         Ok(p) => p,
-        Err(e) => return BifRet::err(e),
+        Err(ret) => return ret,
     };
     if let Some(ref_id) = parse_select_ref_id(&env.ctx.heap, ref_v.raw()) {
         let reg = current_core_socket_registry();
@@ -4422,7 +4718,7 @@ pub fn cbif_inet_getstat<'ctx, 'call, 'vm>(
     };
     let (_id, res) = match resolve_socket_resource(env.ctx, env.atoms, sock_v.raw()) {
         Ok(p) => p,
-        Err(e) => return BifRet::err(e),
+        Err(ret) => return ret,
     };
     let snap = res.snapshot_counters();
     let ro = alloc_u64_word(&mut env.ctx.heap, snap.read_bytes);

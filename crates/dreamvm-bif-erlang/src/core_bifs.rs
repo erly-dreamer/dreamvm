@@ -3704,6 +3704,132 @@ fn impl_erlang_ports_0<'call>(
     call.return_built(|b| b.nil())
 }
 
+fn build_core_packet_value<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    val: crate::decode_packet::PacketValue,
+    bin_raw: RawWord,
+) -> Result<RawWord, dreamvm_bif_traits::core_bif::BifErr> {
+    use crate::decode_packet::PacketValue;
+    use dreamvm_bif_traits::core_bif::BifErr;
+    use dreamvm_bif_traits::core_heap::bigint::from_i64;
+    use dreamvm_bif_traits::core_heap::binary::{alloc_binary_raw, binary_part_signed_raw};
+
+    match val {
+        PacketValue::Atom(atom) => Ok(RawWord::atom(env.atoms.intern(atom.as_str()))),
+        PacketValue::Integer(integer) => Ok(from_i64(&mut env.ctx.heap, integer)),
+        PacketValue::Binary(bytes) => Ok(alloc_binary_raw(&mut env.ctx.heap, &bytes)),
+        PacketValue::InputRange { start, len } => {
+            let s = i64::try_from(start).map_err(|_| BifErr::BadArg)?;
+            let l = i64::try_from(len).map_err(|_| BifErr::BadArg)?;
+            binary_part_signed_raw(&mut env.ctx.heap, bin_raw, s, l).map_err(|_| BifErr::BadArg)
+        }
+        PacketValue::ByteList(bytes) => {
+            let mut tail = env.ctx.brand_raw(RawWord::nil());
+            for byte in bytes.into_iter().rev() {
+                let head = env.ctx.brand_raw(RawWord::small(i64::from(byte)));
+                tail = env.ctx.cons(head, tail);
+            }
+            Ok(tail.raw())
+        }
+        PacketValue::Tuple(fields) => {
+            let mut built = Vec::with_capacity(fields.len());
+            for field in fields {
+                let w = build_core_packet_value(env, field, bin_raw)?;
+                built.push(env.ctx.brand_raw(w));
+            }
+            Ok(env.ctx.tuple(&built).raw())
+        }
+        PacketValue::Nil => Ok(RawWord::nil()),
+    }
+}
+
+fn impl_erlang_decode_packet_3<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    use crate::decode_packet::{Options, PacketType, parse_packet};
+    use dreamvm_bif_traits::core_bif::BifErr;
+    use dreamvm_bif_traits::core_heap::bigint::to_i64_in_heap;
+    use dreamvm_bif_traits::core_heap::binary::read_binary;
+
+    let [type_v, bin_v, opts_v] = args else {
+        return BifRet::err(BifErr::BadArity);
+    };
+    let ptype = if let Some(a_idx) = type_v.raw().as_atom() {
+        env.atoms.with_str(a_idx, PacketType::from_atom).flatten()
+    } else {
+        to_i64_in_heap(&env.ctx.heap, type_v.raw()).and_then(PacketType::from_int)
+    };
+    let Some(ptype) = ptype else {
+        return BifRet::err(BifErr::BadArg);
+    };
+
+    let bin_raw = bin_v.raw();
+    let parsed_opt = {
+        let read = env.turn_read();
+        let mut opts = Options {
+            packet_size: None,
+            line_length: None,
+            delimiter: b'\n',
+        };
+        let mut cur = opts_v.raw();
+        while !cur.is_nil() {
+            let Some((hd, tl)) = read.as_cons(read.brand(cur)) else {
+                return BifRet::err(BifErr::BadArg);
+            };
+            cur = tl.raw();
+            if read.tuple_arity(hd) != Some(2) {
+                return BifRet::err(BifErr::BadArg);
+            }
+            let (Some(k_w), Some(v_w)) = (
+                read.tuple_element_1based(hd, 1),
+                read.tuple_element_1based(hd, 2),
+            ) else {
+                return BifRet::err(BifErr::BadArg);
+            };
+            let Some(k_atom) = k_w.raw().as_atom() else {
+                return BifRet::err(BifErr::BadArg);
+            };
+            let Some(iv) = to_i64_in_heap(&env.ctx.heap, v_w.raw()) else {
+                return BifRet::err(BifErr::BadArg);
+            };
+            let Ok(uv) = u32::try_from(iv) else {
+                return BifRet::err(BifErr::BadArg);
+            };
+            let ok_opt = env
+                .atoms
+                .with_str(k_atom, |k| match k {
+                    "packet_size" => {
+                        opts.packet_size = (uv != 0).then_some(uv as usize);
+                        true
+                    }
+                    "line_length" => {
+                        opts.line_length = (uv != 0).then_some(uv as usize);
+                        true
+                    }
+                    "line_delimiter" if ptype == PacketType::Line && uv <= 255 => {
+                        opts.delimiter = uv as u8;
+                        true
+                    }
+                    _ => false,
+                })
+                .unwrap_or(false);
+            if !ok_opt {
+                return BifRet::err(BifErr::BadArg);
+            }
+        }
+        let bview = read_binary(&read, read.brand(bin_raw));
+        bview.map(|bv| parse_packet(ptype, bv.as_slice(), &opts))
+    };
+    let Some(pval) = parsed_opt else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    match build_core_packet_value(env, pval, bin_raw) {
+        Ok(w) => BifRet::ok(env.ctx.brand_raw(w)),
+        Err(e) => BifRet::err(e),
+    }
+}
+
 // ============================================================================
 // Inventory Registration & Link Anchor
 // ============================================================================
@@ -4697,6 +4823,21 @@ register_erl_cbif!(
     true
 );
 
+inventory::submit! {
+    CoreBifRegistration {
+        module: "erlang",
+        function: "decode_packet",
+        arity: 3,
+        base_cost: 5,
+        capability: None,
+        is_public: true,
+        wants_process: false,
+        func: impl_erlang_decode_packet_3,
+        native_impl: env!("CARGO_PKG_NAME"),
+        origin: concat!(module_path!(), "::impl_erlang_decode_packet_3"),
+    }
+}
+
 /// Link anchor retaining all `dreamvm-bif-erlang` `CoreBifRegistration`s in the assembled VM.
 #[doc(hidden)]
 #[must_use]
@@ -4812,6 +4953,7 @@ pub fn core_bif_link_anchor() -> usize {
         cbif_erts_get_creation_0 as *const (),
         cbif_erlang_pre_loaded_0 as *const (),
         cbif_erlang_ports_0 as *const (),
+        impl_erlang_decode_packet_3 as *const (),
     ];
     core::hint::black_box(fns).len()
 }

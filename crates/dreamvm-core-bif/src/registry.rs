@@ -3160,16 +3160,32 @@ fn cbif_erlang_ref_to_list_1<'call>(
     let Some(tail) = env.ctx.heap.object_tail(w, TAG_BOXED) else {
         return BifRet::err(BifErr::BadArg);
     };
-    if tail.len() < 2 || (tail[0].0 & HDR_SUBTAG_MASK) != HDR_LOCAL_REF {
+    if tail.len() < 2 {
         return BifRet::err(BifErr::BadArg);
     }
-    let ref_id = tail[1].0;
-    let formatted = format!(
-        "#Ref<0.{}.{}.{}>",
-        (ref_id >> 36) & 0x3FFFF,
-        (ref_id >> 18) & 0x3FFFF,
-        ref_id & 0x3FFFF
-    );
+    let sub = tail[0].0 & HDR_SUBTAG_MASK;
+    let formatted = if sub == HDR_LOCAL_REF || sub == dreamvm_core_word::HDR_COLD_HANDLE {
+        let ref_id = tail[1].0;
+        format!(
+            "#Ref<0.{}.{}.{}>",
+            (ref_id >> 36) & 0x3FFFF,
+            (ref_id >> 18) & 0x3FFFF,
+            ref_id & 0x3FFFF
+        )
+    } else if sub == dreamvm_core_word::HDR_EXTERNAL_ID
+        && dreamvm_core_word::HeaderWord(tail[0].0).flags()
+            == dreamvm_core_word::erly_bridge::EXT_ID_KIND_REF
+    {
+        let ref_id = tail.get(2).map_or(tail[1].0, |x| x.0);
+        format!(
+            "#Ref<0.{}.{}.{}>",
+            (ref_id >> 36) & 0x3FFFF,
+            (ref_id >> 18) & 0x3FFFF,
+            ref_id & 0x3FFFF
+        )
+    } else {
+        return BifRet::err(BifErr::BadArg);
+    };
     let list = alloc_ascii_charlist(&mut env.ctx.heap, &formatted);
     BifRet::ok(BifVal::from_raw_unchecked_call(list))
 }

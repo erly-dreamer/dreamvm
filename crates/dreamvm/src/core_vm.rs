@@ -1858,11 +1858,18 @@ fn install_socket_notification_sink(
     let atoms_sink = Arc::clone(atoms);
     let lits_sink = Arc::clone(shared_lits);
     socket_registry.set_notification_sink(Some(Arc::new(move |note| {
-        let target_pid = match note {
+        let (target_pid, from_pid) = match note {
             dreamvm_bif_inet::core_inet::CoreSocketNotification::Select { target_pid, .. }
             | dreamvm_bif_inet::core_inet::CoreSocketNotification::Abort { target_pid, .. }
             | dreamvm_bif_inet::core_inet::CoreSocketNotification::Down { target_pid, .. } => {
-                target_pid
+                (target_pid, RawWord::nil())
+            }
+            dreamvm_bif_inet::core_inet::CoreSocketNotification::Registry { from_pid, .. } => {
+                let reg_atom = atoms_sink.intern("socket_registry");
+                let Some(reg_pid) = dir_sink.whereis_name(reg_atom) else {
+                    return;
+                };
+                (reg_pid, from_pid)
             }
         };
         let mut owner = RegionOwner::with_literals(128, 32, Arc::clone(&lits_sink));
@@ -1876,7 +1883,7 @@ fn install_socket_notification_sink(
             let _ = dir_sink.send_signal(
                 target_pid,
                 dreamvm_core_actor::SignalEnvelope::Message {
-                    from: RawWord::nil(),
+                    from: from_pid,
                     payload,
                 },
             );
