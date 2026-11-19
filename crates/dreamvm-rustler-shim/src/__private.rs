@@ -583,8 +583,17 @@ pub use dreamvm_code_server::nif_interception::{
     bind_core_rustler_vm_host, lookup_core_rustler_vm_host,
 };
 
-struct CoreSelectedProcessEnv {
-    atoms: std::sync::Arc<dreamvm_core_word::AtomTable>,
+struct NoopTimeslice;
+
+impl dreamvm_resources::NativeLoadTimeslice for NoopTimeslice {
+    #[inline(always)]
+    fn consume_timeslice(&mut self, _percent: i32) -> bool {
+        false
+    }
+}
+
+struct CoreSelectedProcessEnv<'vm> {
+    atoms: &'vm dreamvm_core_word::AtomTable,
     identity_domain: dreamvm_term::VmIdentityDomain,
     pid_domain: dreamvm_bif_traits::LocalPidDomain,
     caller_pid: Option<dreamvm_term::Pid>,
@@ -592,13 +601,15 @@ struct CoreSelectedProcessEnv {
     ref_seq: u32,
 }
 
-impl CoreSelectedProcessEnv {
-    fn new(atoms: &dreamvm_core_word::AtomTable, self_pid: dreamvm_core_word::RawWord) -> Self {
+impl<'vm> CoreSelectedProcessEnv<'vm> {
+    #[inline]
+    fn new(atoms: &'vm dreamvm_core_word::AtomTable, self_pid: dreamvm_core_word::RawWord) -> Self {
         Self::with_host(atoms, self_pid, None)
     }
 
+    #[inline]
     fn with_host(
-        atoms: &dreamvm_core_word::AtomTable,
+        atoms: &'vm dreamvm_core_word::AtomTable,
         self_pid: dreamvm_core_word::RawWord,
         host: Option<std::sync::Arc<CoreRustlerVmHost>>,
     ) -> Self {
@@ -607,12 +618,6 @@ impl CoreSelectedProcessEnv {
             .map_or_else(dreamvm_term::VmIdentityDomain::new, |h| {
                 h.identity_domain.clone()
             });
-        let shared_atoms = std::sync::Arc::new(dreamvm_core_word::AtomTable::with_bootstrap());
-        atoms.with_read_slice(|slice| {
-            for s in slice.iter().skip(1) {
-                let _ = shared_atoms.intern(s);
-            }
-        });
         let pid_domain =
             dreamvm_bif_traits::LocalPidDomain::from_vm_domain(identity_domain.clone());
         let caller_pid = self_pid.as_pid().and_then(|(_, generation, local_id)| {
@@ -621,7 +626,7 @@ impl CoreSelectedProcessEnv {
                 .ok()
         });
         Self {
-            atoms: shared_atoms,
+            atoms,
             identity_domain,
             pid_domain,
             caller_pid,
@@ -630,22 +635,24 @@ impl CoreSelectedProcessEnv {
         }
     }
 
-    fn sync_atoms_back(&self, dst: &dreamvm_core_word::AtomTable) {
+    fn snapshot_shared_atoms(&self) -> std::sync::Arc<dreamvm_core_word::AtomTable> {
+        let shared = std::sync::Arc::new(dreamvm_core_word::AtomTable::with_bootstrap());
         self.atoms.with_read_slice(|slice| {
             for s in slice.iter().skip(1) {
-                let _ = dst.intern(s);
+                let _ = shared.intern(s);
             }
         });
+        shared
     }
 }
 
-impl dreamvm_resources::NativeLoadTimeslice for CoreSelectedProcessEnv {
+impl dreamvm_resources::NativeLoadTimeslice for CoreSelectedProcessEnv<'_> {
     fn consume_timeslice(&mut self, _percent: i32) -> bool {
         false
     }
 }
 
-impl dreamvm_bif_traits::NifCallProcessEnv for CoreSelectedProcessEnv {
+impl dreamvm_bif_traits::NifCallProcessEnv for CoreSelectedProcessEnv<'_> {
     fn make_ref(&mut self) -> dreamvm_term::Ref {
         let id = self.ref_seq;
         self.ref_seq = self.ref_seq.wrapping_add(1);
@@ -666,28 +673,24 @@ impl dreamvm_bif_traits::NifCallProcessEnv for CoreSelectedProcessEnv {
             return None;
         }
         let nodes = dreamvm_core_word::NodeIdentityTable::new();
-        let vm_id = dreamvm_core_heap::etf_wire::VmIdentity::new(&self.atoms, "nonode@nohost", 0);
+        let vm_id = dreamvm_core_heap::etf_wire::VmIdentity::new(self.atoms, "nonode@nohost", 0);
         let opts = dreamvm_core_heap::etf_wire::EtfDecodeOpts {
             safe,
             used: true,
             ..Default::default()
         };
         let (slab, consumed) = dreamvm_core_heap::etf_wire::decode_etf_v131_to_detached(
-            data,
-            &self.atoms,
-            &nodes,
-            &vm_id,
-            opts,
+            data, self.atoms, &nodes, &vm_id, opts,
         )
         .ok()?;
+        let shared_atoms = self.snapshot_shared_atoms();
         let mut arena = dreamvm_core_bif::nif_rustler_bridge::DetachedArena::with_atoms(
-            std::sync::Arc::clone(&self.atoms),
+            std::sync::Arc::clone(&shared_atoms),
         );
         let doc = arena.run(|bridge_env| {
             let mut conv = {
-                let mut tmp = dreamvm_core_bif::nif_rustler_bridge::DetachedArena::with_atoms(
-                    std::sync::Arc::clone(&self.atoms),
-                );
+                let mut tmp =
+                    dreamvm_core_bif::nif_rustler_bridge::DetachedArena::with_atoms(shared_atoms);
                 let s = tmp
                     .run(|b| {
                         b.save(dreamvm_core_bif::nif_rustler_bridge::NifTerm::list_new_empty(b))
@@ -784,7 +787,7 @@ impl dreamvm_bif_traits::NifCallProcessEnv for CoreSelectedProcessEnv {
     }
 }
 
-impl dreamvm_bif_traits::NifResourceCallbackEnv for CoreSelectedProcessEnv {
+impl dreamvm_bif_traits::NifResourceCallbackEnv for CoreSelectedProcessEnv<'_> {
     fn make_ref(&mut self) -> dreamvm_term::Ref {
         dreamvm_bif_traits::NifCallProcessEnv::make_ref(self)
     }
@@ -918,13 +921,18 @@ fn nif_term_to_selected_doc(
                 BT::Ref => {
                     if let Some(table) = resources
                         && let Some(id) = t.cold_handle_id()
-                        && let Some(arc) = table
-                            .get_resource_arc::<RetainedMagicRefCold>(id.slot_idx, id.generation)
+                        && let Some(doc) = table.with_resource::<RetainedMagicRefCold, _>(
+                            id.slot_idx,
+                            id.generation,
+                            |r| {
+                                std::sync::Arc::new(Doc::MagicReference {
+                                    identity: r.identity.clone(),
+                                    payload: r.payload.clone(),
+                                })
+                            },
+                        )
                     {
-                        stack.push(std::sync::Arc::new(Doc::MagicReference {
-                            identity: arc.identity.clone(),
-                            payload: arc.payload.clone(),
-                        }));
+                        stack.push(doc);
                     } else {
                         let r = identity_domain
                             .mint_ref([t.hash_phash2().unwrap_or(1), 0, 0])
@@ -1004,6 +1012,7 @@ pub fn invoke_selected_nif_on_core_env<'ctx, 'call, 'vm>(
     module: &'static str,
     native_impl: &'static str,
 ) -> dreamvm_core_bif::BifRet<'call> {
+    use dreamvm_bif_traits::NifCallTermDocument as Doc;
     use dreamvm_core_bif::compat_v1_shim::{ExcClass, raise_cold_raw};
     use dreamvm_core_bif::nif_rustler_bridge::{ResourceTableRef, with_nif_env};
     use dreamvm_core_bif::{BifErr, BifRet, BifVal};
@@ -1018,8 +1027,20 @@ pub fn invoke_selected_nif_on_core_env<'ctx, 'call, 'vm>(
         ),
         None => CoreSelectedProcessEnv::new(env.atoms, env.self_pid),
     };
-    let res_table = env.resources;
-    let projected_args: Option<Vec<std::sync::Arc<dreamvm_bif_traits::NifCallTermDocument>>> =
+
+    let projected_args: Option<Vec<std::sync::Arc<Doc>>> = if args.is_empty() {
+        Some(Vec::new())
+    } else if args.iter().all(|a| a.raw().as_small().is_some()) {
+        Some(
+            args.iter()
+                .map(|a| {
+                    let s = a.raw().as_small().unwrap_or(0);
+                    std::sync::Arc::new(Doc::Integer(dreamvm_nif::BigInt::from(s)))
+                })
+                .collect(),
+        )
+    } else {
+        let res_table = env.resources;
         with_nif_env(
             env.ctx,
             env.atoms,
@@ -1036,7 +1057,8 @@ pub fn invoke_selected_nif_on_core_env<'ctx, 'call, 'vm>(
                 }
                 Some(out)
             },
-        );
+        )
+    };
 
     let Some(doc_args) = projected_args else {
         return BifRet::err(BifErr::BadArg);
@@ -1049,38 +1071,29 @@ pub fn invoke_selected_nif_on_core_env<'ctx, 'call, 'vm>(
         dreamvm_bif_traits::BifSchedule::Normal => {
             dreamvm_resources::with_loaded_resource_call(call_cap, || {
                 dreamvm_bif_traits::scheduler_thread::with_scheduler_thread(|| {
-                    let mut ts = CoreSelectedProcessEnv::with_host(
-                        env.atoms,
-                        env.self_pid,
-                        host_opt.clone(),
-                    );
+                    let mut ts = NoopTimeslice;
                     callback(&mut proc_env, &mut ts, &doc_args)
                 })
             })
         }
         dreamvm_bif_traits::BifSchedule::DirtyCpu | dreamvm_bif_traits::BifSchedule::DirtyIo => {
-            let thread_res = std::thread::spawn(move || {
-                let _caught = dreamvm_resources::CaughtDispatch::new();
-                dreamvm_resources::with_loaded_resource_call(call_cap, || {
-                    dreamvm_bif_traits::scheduler_thread::with_scheduler_thread(|| {
-                        let mut ts = CoreSelectedProcessEnv {
-                            atoms: std::sync::Arc::clone(&proc_env.atoms),
-                            identity_domain: proc_env.identity_domain.clone(),
-                            pid_domain: proc_env.pid_domain.clone(),
-                            caller_pid: proc_env.caller_pid.clone(),
-                            host: proc_env.host.clone(),
-                            ref_seq: 1,
-                        };
-                        let out = callback(&mut proc_env, &mut ts, &doc_args);
-                        (out, proc_env)
+            let doc_args_ref = &doc_args;
+            let proc_ref = &mut proc_env;
+            let thread_res = std::thread::scope(|s| {
+                s.spawn(move || {
+                    let _caught = dreamvm_resources::CaughtDispatch::new();
+                    dreamvm_resources::with_loaded_resource_call(call_cap, || {
+                        dreamvm_bif_traits::scheduler_thread::with_scheduler_thread(|| {
+                            let mut ts = NoopTimeslice;
+                            callback(proc_ref, &mut ts, doc_args_ref)
+                        })
                     })
                 })
-            })
-            .join();
-            let Ok((out, returned_proc)) = thread_res else {
+                .join()
+            });
+            let Ok(out) = thread_res else {
                 return BifRet::err(BifErr::BadArg);
             };
-            proc_env = returned_proc;
             out
         }
     };
@@ -1088,7 +1101,6 @@ pub fn invoke_selected_nif_on_core_env<'ctx, 'call, 'vm>(
     if let Some(h) = &host_opt {
         let _ = h.drain_finalizers(&mut proc_env, 256);
     }
-    proc_env.sync_atoms_back(env.atoms);
 
     match outcome {
         SelectedNifCallOutcome::Return(doc) => match install_selected_doc_on_core_env(env, &doc) {
@@ -1118,67 +1130,59 @@ pub fn invoke_selected_nif_on_core_env<'ctx, 'call, 'vm>(
     }
 }
 
-fn doc_contains_magic_ref(doc: &dreamvm_bif_traits::NifCallTermDocument) -> bool {
-    use dreamvm_bif_traits::NifCallTermDocument as Doc;
-    let mut stack = vec![doc];
-    while let Some(cur) = stack.pop() {
-        match cur {
-            Doc::MagicReference { .. } => return true,
-            Doc::Tuple(fields) => {
-                for f in fields {
-                    stack.push(f.as_ref());
-                }
-            }
-            Doc::Cons(h, t) => {
-                stack.push(h.as_ref());
-                stack.push(t.as_ref());
-            }
-            Doc::FlatList(list) => {
-                for h in list.remaining_heads() {
-                    stack.push(h.as_ref());
-                }
-                stack.push(list.final_tail());
-            }
-            Doc::Map(pairs) => {
-                for (k, v) in pairs {
-                    stack.push(k.as_ref());
-                    stack.push(v.as_ref());
-                }
-            }
-            _ => {}
-        }
-    }
-    false
-}
-
 fn install_selected_doc_on_core_env(
     env: &mut dreamvm_core_bif::CoreBifEnv<'_, '_, '_>,
     doc: &std::sync::Arc<dreamvm_bif_traits::NifCallTermDocument>,
 ) -> Option<dreamvm_core_word::RawWord> {
     use dreamvm_bif_traits::NifCallTermDocument as Doc;
+    use dreamvm_core_heap::bigint::{from_i64, from_u64};
+    use dreamvm_core_heap::binary::alloc_binary_raw;
     use dreamvm_core_heap::cold_resources::alloc_cold_handle_in_heap;
+    use dreamvm_core_heap::compare::beam_cmp_in_heap;
     use dreamvm_core_heap::etf_wire::{EtfDecodeOpts, VmIdentity, decode_etf_v131_to_heap};
-    use dreamvm_core_heap::flatmap::alloc_flatmap_pairs_raw;
+    use dreamvm_core_heap::flatmap::{MAX_FLATMAP_ARITY, alloc_flatmap_pairs_raw};
     use dreamvm_core_heap::hamt::map_put_raw;
-    use dreamvm_core_word::{NodeIdentityTable, RawWord, SPACE_YOUNG, TAG_CONS, TAG_TUPLE};
-
-    if !doc_contains_magic_ref(doc) {
-        let wire = super::document_codec::encode_document(doc).ok()?;
-        let nodes = NodeIdentityTable::new();
-        let vm_id = VmIdentity::new(env.atoms, "nonode@nohost", 0);
-        let decoded = decode_etf_v131_to_heap(
-            &wire,
-            &mut env.ctx.heap,
-            env.atoms,
-            &nodes,
-            &vm_id,
-            EtfDecodeOpts::default(),
-        )
-        .ok()?;
-        return Some(decoded.root);
-    }
+    use dreamvm_core_word::{
+        ATOM_ERROR, ATOM_FALSE, ATOM_OK, ATOM_TRUE, ATOM_UNDEFINED, NodeIdentityTable, RawWord,
+        SPACE_YOUNG, TAG_CONS, TAG_TUPLE,
+    };
 
     match doc.as_ref() {
+        Doc::Nil => Some(RawWord::nil()),
+        Doc::Atom(a) => {
+            let id = match a.as_str() {
+                "ok" => ATOM_OK,
+                "true" => ATOM_TRUE,
+                "false" => ATOM_FALSE,
+                "error" => ATOM_ERROR,
+                "undefined" => ATOM_UNDEFINED,
+                s => env.atoms.intern(s),
+            };
+            Some(RawWord::atom(id))
+        }
+        Doc::Integer(bi) => {
+            if let Ok(v) = i64::try_from(bi) {
+                Some(from_i64(&mut env.ctx.heap, v))
+            } else if let Ok(u) = u64::try_from(bi) {
+                Some(from_u64(&mut env.ctx.heap, u))
+            } else {
+                let wire = super::document_codec::encode_document(doc).ok()?;
+                let nodes = NodeIdentityTable::new();
+                let vm_id = VmIdentity::new(env.atoms, "nonode@nohost", 0);
+                decode_etf_v131_to_heap(
+                    &wire,
+                    &mut env.ctx.heap,
+                    env.atoms,
+                    &nodes,
+                    &vm_id,
+                    EtfDecodeOpts::default(),
+                )
+                .ok()
+                .map(|d| d.root)
+            }
+        }
+        Doc::Float(bits) => Some(env.ctx.heap.alloc_float(f64::from_bits(*bits))),
+        Doc::Binary(bytes) => Some(alloc_binary_raw(&mut env.ctx.heap, bytes)),
         Doc::MagicReference { identity, payload } => {
             let _ = payload.save_reference(identity);
             let (id, _arc) = env.resources.alloc_resource_arc(
@@ -1253,16 +1257,54 @@ fn install_selected_doc_on_core_env(
             Some(cur)
         }
         Doc::Map(pairs) => {
-            let mut acc = alloc_flatmap_pairs_raw(&mut env.ctx.heap, &[]).unwrap_or(RawWord::nil());
-            for (k, v) in pairs {
-                let kw = install_selected_doc_on_core_env(env, k)?;
-                let vw = install_selected_doc_on_core_env(env, v)?;
-                if let Ok(next) = map_put_raw(&mut env.ctx.heap, acc, kw, vw) {
-                    acc = next;
+            if pairs.len() <= MAX_FLATMAP_ARITY {
+                let mut indexed = Vec::with_capacity(pairs.len());
+                for (idx, (k, v)) in pairs.iter().enumerate() {
+                    let kw = install_selected_doc_on_core_env(env, k)?;
+                    let vw = install_selected_doc_on_core_env(env, v)?;
+                    indexed.push((idx, kw, vw));
                 }
+                indexed.sort_by(|a, b| {
+                    beam_cmp_in_heap(&env.ctx.heap, a.1, b.1, true).then_with(|| a.0.cmp(&b.0))
+                });
+                let mut dedup: Vec<(RawWord, RawWord)> = Vec::with_capacity(indexed.len());
+                for (_, kw, vw) in indexed {
+                    if let Some(last) = dedup.last_mut()
+                        && beam_cmp_in_heap(&env.ctx.heap, last.0, kw, true).is_eq()
+                    {
+                        last.1 = vw;
+                    } else {
+                        dedup.push((kw, vw));
+                    }
+                }
+                alloc_flatmap_pairs_raw(&mut env.ctx.heap, &dedup).ok()
+            } else {
+                let mut acc =
+                    alloc_flatmap_pairs_raw(&mut env.ctx.heap, &[]).unwrap_or(RawWord::nil());
+                for (k, v) in pairs {
+                    let kw = install_selected_doc_on_core_env(env, k)?;
+                    let vw = install_selected_doc_on_core_env(env, v)?;
+                    if let Ok(next) = map_put_raw(&mut env.ctx.heap, acc, kw, vw) {
+                        acc = next;
+                    }
+                }
+                Some(acc)
             }
-            Some(acc)
         }
-        _ => None,
+        _ => {
+            let wire = super::document_codec::encode_document(doc).ok()?;
+            let nodes = NodeIdentityTable::new();
+            let vm_id = VmIdentity::new(env.atoms, "nonode@nohost", 0);
+            let decoded = decode_etf_v131_to_heap(
+                &wire,
+                &mut env.ctx.heap,
+                env.atoms,
+                &nodes,
+                &vm_id,
+                EtfDecodeOpts::default(),
+            )
+            .ok()?;
+            Some(decoded.root)
+        }
     }
 }
