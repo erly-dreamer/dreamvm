@@ -10,14 +10,14 @@ use std::sync::OnceLock;
 
 /// One protocol-database entry: the name followed by its aliases, and the
 /// protocol number.
-pub(super) type ProtocolEntry = (Vec<String>, i32);
+pub(crate) type ProtocolEntry = (Vec<String>, i32);
 
 /// Protocols the host knows, as OTP's `esock_supports_protocols` reports them:
 /// built-in defaults followed by the reverse host enumeration. Duplicate
 /// numeric entries retain their name lists for prim_socket's merge. The sctp
 /// default exists only when the host can open an SCTP socket, as OTP's exists
 /// only in an SCTP build.
-pub(super) fn host_protocols() -> &'static [ProtocolEntry] {
+pub(crate) fn host_protocols() -> &'static [ProtocolEntry] {
     static TABLE: OnceLock<Vec<ProtocolEntry>> = OnceLock::new();
     TABLE.get_or_init(|| {
         let text = std::fs::read_to_string("/etc/protocols").unwrap_or_default();
@@ -262,7 +262,11 @@ pub(super) fn selected_nif_support_pair<'build>(
     builder.cons(pair, tail)
 }
 
-pub(super) fn selected_nif_option_number(level: &str, name: &str) -> Option<i32> {
+pub(crate) fn host_supports_sctp_for_core() -> bool {
+    host_supports_sctp()
+}
+
+pub(crate) fn selected_nif_option_number(level: &str, name: &str) -> Option<i32> {
     if let Some(option) = find_plain_option(level, name) {
         return Some(option.sys_opt);
     }

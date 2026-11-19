@@ -14,6 +14,7 @@
 //! - Explicit `TAG_OVERFLOW`, `HDR_BIG_INT`, and `MAX_*` `SystemLimit` guards before `Vec` allocs.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -38,8 +39,7 @@ use dreamvm_core_heap::cold_resources::{
 use dreamvm_core_heap::region::HeapMut;
 use dreamvm_core_word::{
     ATOM_FALSE, ATOM_OK, ATOM_TRUE, AtomTable, HDR_BIG_INT, HDR_SUBTAG_MASK, HDR_TUPLE, NIL_RAW,
-    RawWord, SMALL_MAX, SMALL_MIN, TAG_BOXED, TAG_CONS, TAG_MASK, TAG_OVERFLOW, TAG_SMALL,
-    TAG_TUPLE,
+    RawWord, SMALL_MAX, SMALL_MIN, TAG_BOXED, TAG_MASK, TAG_OVERFLOW, TAG_SMALL, TAG_TUPLE,
 };
 use erly_file::{Access, FileInfo, FileTime, FileTimeFormat, FileType, PosixError};
 use erly_file_host_core::fs_ops;
@@ -208,12 +208,15 @@ struct CoreOpenModes {
     sync: bool,
     directory: bool,
     binary: bool,
+    skip_type_check: bool,
 }
 
 /// Safe open-file handle stored in [`SharedColdResourceTable`].
 pub struct CoreFileResource {
     inner: Mutex<Option<File>>,
     closed: AtomicBool,
+    owner_pid: RawWord,
+    open_count: Arc<AtomicU64>,
     read_access: bool,
     write_access: bool,
     /// Per-instance I/O statistics.
@@ -221,14 +224,28 @@ pub struct CoreFileResource {
 }
 
 impl CoreFileResource {
-    fn new(file: File, read_access: bool, write_access: bool) -> Self {
+    fn new(
+        file: File,
+        owner_pid: RawWord,
+        open_count: Arc<AtomicU64>,
+        read_access: bool,
+        write_access: bool,
+    ) -> Self {
         Self {
             inner: Mutex::new(Some(file)),
             closed: AtomicBool::new(false),
+            owner_pid,
+            open_count,
             read_access,
             write_access,
             counters: CoreFileCounters::default(),
         }
+    }
+
+    /// Returns the owning process PID recorded when the file was opened.
+    #[must_use]
+    pub const fn owner_pid(&self) -> RawWord {
+        self.owner_pid
     }
 
     /// Returns a consistent snapshot of this handle's counters.
@@ -242,6 +259,16 @@ impl CoreFileResource {
         }
     }
 
+    fn decrement_open_once(&self) {
+        if !self.closed.swap(true, Ordering::AcqRel) {
+            let _ = self
+                .open_count
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+                    Some(v.saturating_sub(1))
+                });
+        }
+    }
+
     /// Closes the underlying OS `File` outside the mutex guard (Guardrail #11).
     pub fn close_file(&self) -> bool {
         let taken = {
@@ -249,10 +276,10 @@ impl CoreFileResource {
                 .inner
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            self.closed.store(true, Ordering::Release);
             guard.take()
         };
         let was_open = taken.is_some();
+        self.decrement_open_once();
         drop(taken);
         was_open
     }
@@ -260,6 +287,7 @@ impl CoreFileResource {
 
 impl Drop for CoreFileResource {
     fn drop(&mut self) {
+        self.decrement_open_once();
         let taken = self
             .inner
             .get_mut()
@@ -272,10 +300,11 @@ impl Drop for CoreFileResource {
 /// Next-Gen file handle registry backed by [`SharedColdResourceTable`].
 pub struct CoreFileRegistry {
     table: SharedColdResourceTable,
-    open_count: AtomicU64,
+    open_count: Arc<AtomicU64>,
     total_opened: AtomicU64,
-    /// Serializes `set_cwd`/`get_cwd` coherence if needed.
-    _cwd_lock: Mutex<()>,
+    owners: Mutex<HashMap<u64, Vec<ColdHandleId>>>,
+    /// Serializes `set_cwd`/`get_cwd` coherence across concurrent scheduler threads.
+    cwd_lock: Mutex<()>,
 }
 
 impl CoreFileRegistry {
@@ -284,9 +313,10 @@ impl CoreFileRegistry {
     pub fn new() -> Self {
         Self {
             table: SharedColdResourceTable::new(),
-            open_count: AtomicU64::new(0),
+            open_count: Arc::new(AtomicU64::new(0)),
             total_opened: AtomicU64::new(0),
-            _cwd_lock: Mutex::new(()),
+            owners: Mutex::new(HashMap::new()),
+            cwd_lock: Mutex::new(()),
         }
     }
 
@@ -308,11 +338,30 @@ impl CoreFileRegistry {
         self.total_opened.load(Ordering::Relaxed)
     }
 
-    fn insert_file(&self, file: File, read_access: bool, write_access: bool) -> ColdHandleId {
-        let res = Arc::new(CoreFileResource::new(file, read_access, write_access));
-        let (id, _arc) = self.table.alloc_resource_arc(res, None);
+    fn insert_file(
+        &self,
+        file: File,
+        owner_pid: RawWord,
+        read_access: bool,
+        write_access: bool,
+    ) -> ColdHandleId {
         self.open_count.fetch_add(1, Ordering::Relaxed);
         self.total_opened.fetch_add(1, Ordering::Relaxed);
+        let res = Arc::new(CoreFileResource::new(
+            file,
+            owner_pid,
+            Arc::clone(&self.open_count),
+            read_access,
+            write_access,
+        ));
+        let (id, _arc) = self.table.alloc_resource_arc(res, None);
+        if owner_pid != RawWord::NIL {
+            let mut owners = self
+                .owners
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            owners.entry(owner_pid.0).or_default().push(id);
+        }
         id
     }
 
@@ -323,19 +372,56 @@ impl CoreFileRegistry {
     }
 
     fn retire_file(&self, id: ColdHandleId) -> bool {
+        let mut owner_pid = RawWord::NIL;
         if let Some(arc) = self.get_file(id) {
+            owner_pid = arc.owner_pid;
             arc.close_file();
         }
-        let retired = self.table.retire_handle(id);
-        if retired {
-            let _ = self
-                .open_count
-                .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
-                    Some(v.saturating_sub(1))
-                });
+        if owner_pid != RawWord::NIL {
+            let mut owners = self
+                .owners
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(list) = owners.get_mut(&owner_pid.0) {
+                list.retain(|&h| h != id);
+                if list.is_empty() {
+                    owners.remove(&owner_pid.0);
+                }
+            }
         }
+        let retired = self.table.retire_handle(id);
         self.table.drain_finalizers();
         retired
+    }
+
+    /// Closes and retires all open file handles owned by `dead_pid` on process exit.
+    ///
+    /// Releases `self.owners` before closing OS file descriptors (`Guardrail #11`).
+    pub fn on_process_exit(&self, dead_pid: RawWord) -> usize {
+        if dead_pid == RawWord::NIL {
+            return 0;
+        }
+        let ids = {
+            let mut owners = self
+                .owners
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            owners.remove(&dead_pid.0).unwrap_or_default()
+        };
+        if ids.is_empty() {
+            return 0;
+        }
+        let mut closed_count = 0usize;
+        for id in ids {
+            if let Some(arc) = self.get_file(id) {
+                arc.close_file();
+            }
+            if self.table.retire_handle(id) {
+                closed_count += 1;
+            }
+        }
+        self.table.drain_finalizers();
+        closed_count
     }
 }
 
@@ -581,12 +667,27 @@ impl HeapAsTurnRead for HeapMut<'_> {
 /// Decodes iodata (`binary | iolist`) up to `max_bytes` into a flat `Vec<u8>`.
 fn read_iodata(ctx: &BifCtx<'_>, root: RawWord, max_bytes: usize) -> Result<Vec<u8>, BifErr> {
     let read = ctx.heap.as_turn_read();
+    if root.0 == NIL_RAW {
+        return Ok(Vec::new());
+    }
+    if let Some(view) = read_binary(&read, read.brand(root)) {
+        let slice = bin_view_slice(&view);
+        if slice.len() > max_bytes {
+            return Err(BifErr::SystemLimit);
+        }
+        return Ok(slice.to_vec());
+    }
+    if ctx.as_cons(ctx.brand_raw(root)).is_none() {
+        return Err(BifErr::BadArg);
+    }
+
     let mut out = Vec::new();
-    let mut stack: Vec<(RawWord, usize)> = Vec::with_capacity(16);
-    stack.push((root, 0));
+    // `(word, depth, is_tail)`: improper list tails may be `[]`, cons, or binary, NEVER an integer!
+    let mut stack: Vec<(RawWord, usize, bool)> = Vec::with_capacity(16);
+    stack.push((root, 0, true));
     let mut visited_elems = 0usize;
 
-    while let Some((w, depth)) = stack.pop() {
+    while let Some((w, depth, is_tail)) = stack.pop() {
         if depth > MAX_FILE_TERM_DEPTH || visited_elems > MAX_FILE_LIST_ELEMS {
             return Err(BifErr::SystemLimit);
         }
@@ -596,7 +697,8 @@ fn read_iodata(ctx: &BifCtx<'_>, root: RawWord, max_bytes: usize) -> Result<Vec<
             continue;
         }
         if is_immediate_word(w) {
-            if let Some(n) = w.as_small()
+            if !is_tail
+                && let Some(n) = w.as_small()
                 && (0..=255).contains(&n)
             {
                 if out.len() >= max_bytes {
@@ -607,10 +709,9 @@ fn read_iodata(ctx: &BifCtx<'_>, root: RawWord, max_bytes: usize) -> Result<Vec<
             }
             return Err(BifErr::BadArg);
         }
-        if (w.0 & TAG_MASK) == TAG_CONS {
-            let (hd, tl) = ctx.as_cons(ctx.brand_raw(w)).ok_or(BifErr::BadArg)?;
-            stack.push((tl.raw(), depth + 1));
-            stack.push((hd.raw(), depth + 1));
+        if let Some((hd, tl)) = ctx.as_cons(ctx.brand_raw(w)) {
+            stack.push((tl.raw(), depth + 1, true));
+            stack.push((hd.raw(), depth + 1, false));
             continue;
         }
         if let Some(view) = read_binary(&read, read.brand(w)) {
@@ -626,13 +727,15 @@ fn read_iodata(ctx: &BifCtx<'_>, root: RawWord, max_bytes: usize) -> Result<Vec<
     Ok(out)
 }
 
-/// Decodes an Erlang filename (`native binary | charlist | deep charlist | atom`) into OS path bytes.
+/// Decodes an Erlang `file:name_all()` (`native binary | charlist | deep charlist`) into OS path bytes.
 ///
-/// Mirrors OTP `prim_file` (`internal_name2native` / direct binary paths) and checks `+fn{u,l,a}` rules.
+/// Mirrors OTP 29 `prim_file:encode_path/1` (`internal_name2native/1`): bare atoms, integers,
+/// tuples, interior NUL bytes, and untranslatable codepoints surface `DecodedPath::BadPath`
+/// (which public `prim_file:*` wrappers translate to `{error, badarg}`).
 #[derive(Debug)]
 enum DecodedPath {
     Path(PathBuf),
-    InvalidEncoding,
+    BadPath,
 }
 
 fn decode_codepoint_list(
@@ -653,10 +756,13 @@ fn decode_codepoint_list(
     if root.0 == NIL_RAW {
         return Ok((Vec::new(), None));
     }
+    if ctx.as_cons(ctx.brand_raw(root)).is_none() {
+        return Err(BifErr::BadArg);
+    }
     let mut cps = Vec::new();
     let mut stack = Vec::with_capacity(16);
-    stack.push((root, 0usize));
-    while let Some((w, depth)) = stack.pop() {
+    stack.push((root, 0usize, true));
+    while let Some((w, depth, is_tail)) = stack.pop() {
         if depth > MAX_FILE_TERM_DEPTH || cps.len() >= MAX_FILE_PATH_BYTES {
             return Err(if depth > MAX_FILE_TERM_DEPTH {
                 BifErr::BadArg
@@ -668,7 +774,8 @@ fn decode_codepoint_list(
             continue;
         }
         if is_immediate_word(w) {
-            if let Some(n) = w.as_small()
+            if !is_tail
+                && let Some(n) = w.as_small()
                 && (0..=0x10_FFFF).contains(&n)
                 && !(0xD800..=0xDFFF).contains(&n)
             {
@@ -677,10 +784,9 @@ fn decode_codepoint_list(
             }
             return Err(BifErr::BadArg);
         }
-        if (w.0 & TAG_MASK) == TAG_CONS {
-            let (hd, tl) = ctx.as_cons(ctx.brand_raw(w)).ok_or(BifErr::BadArg)?;
-            stack.push((tl.raw(), depth + 1));
-            stack.push((hd.raw(), depth + 1));
+        if let Some((hd, tl)) = ctx.as_cons(ctx.brand_raw(w)) {
+            stack.push((tl.raw(), depth + 1, true));
+            stack.push((hd.raw(), depth + 1, false));
             continue;
         }
         let read = ctx.heap.as_turn_read();
@@ -725,7 +831,7 @@ fn codepoints_to_native_bytes(cps: &[u32], enc: crate::NativeNameEncoding) -> Op
 }
 
 fn bytes_to_pathbuf(bytes: Vec<u8>) -> Option<PathBuf> {
-    if bytes.is_empty() || bytes.contains(&0) {
+    if bytes.contains(&0) {
         return None;
     }
     #[cfg(unix)]
@@ -738,40 +844,47 @@ fn bytes_to_pathbuf(bytes: Vec<u8>) -> Option<PathBuf> {
     }
 }
 
-fn decode_path_arg(ctx: &BifCtx<'_>, atoms: &AtomTable, w: RawWord) -> Result<DecodedPath, BifErr> {
-    if is_immediate_word(w) {
-        if let Some(name) = atom_name_owned(atoms, w) {
-            if name.as_bytes().contains(&0) {
-                return Ok(DecodedPath::InvalidEncoding);
-            }
-            return Ok(DecodedPath::Path(PathBuf::from(name)));
-        }
-        return Err(BifErr::BadArg);
+fn decode_path_arg(
+    ctx: &BifCtx<'_>,
+    _atoms: &AtomTable,
+    w: RawWord,
+) -> Result<DecodedPath, BifErr> {
+    if w.0 == NIL_RAW {
+        return Ok(DecodedPath::Path(PathBuf::new()));
     }
-    let (cps, raw_bin) = decode_codepoint_list(ctx, w, true)?;
+    if is_immediate_word(w) {
+        return Ok(DecodedPath::BadPath);
+    }
+    let (cps, raw_bin) = match decode_codepoint_list(ctx, w, true) {
+        Ok(pair) => pair,
+        Err(BifErr::BadArg) => return Ok(DecodedPath::BadPath),
+        Err(e) => return Err(e),
+    };
     if let Some(bin) = raw_bin {
-        if bin.contains(&0) {
-            return Ok(DecodedPath::InvalidEncoding);
-        }
         return match bytes_to_pathbuf(bin) {
             Some(p) => Ok(DecodedPath::Path(p)),
-            None => Ok(DecodedPath::InvalidEncoding),
+            None => Ok(DecodedPath::BadPath),
         };
     }
     let enc = crate::encoding::resolve_native_name_encoding();
     let Some(bytes) = codepoints_to_native_bytes(&cps, enc) else {
-        return Ok(DecodedPath::InvalidEncoding);
+        return Ok(DecodedPath::BadPath);
     };
     match bytes_to_pathbuf(bytes) {
         Some(p) => Ok(DecodedPath::Path(p)),
-        None => Ok(DecodedPath::InvalidEncoding),
+        None => Ok(DecodedPath::BadPath),
     }
 }
 
 fn decode_native_binary_path(ctx: &BifCtx<'_>, w: RawWord) -> Result<PathBuf, BifErr> {
-    let Some(bytes) = read_bin_bytes(&ctx.heap, w) else {
+    let Some(mut bytes) = read_bin_bytes(&ctx.heap, w) else {
         return Err(BifErr::BadArg);
     };
+    // `prim_file:internal_name2native/1` produces NUL-terminated binaries (`<<..., 0>>`);
+    // also accept raw un-terminated path binaries from direct callers while rejecting interior NULs.
+    if bytes.last() == Some(&0) {
+        bytes.pop();
+    }
     bytes_to_pathbuf(bytes).ok_or(BifErr::BadArg)
 }
 
@@ -849,23 +962,10 @@ fn parse_open_modes(
                 "sync" => modes.sync = true,
                 "directory" => modes.directory = true,
                 "binary" => modes.binary = true,
-                "raw" | "compressed" | "compressed_one" | "ram" | "delayed_write"
-                | "read_ahead" => {}
-                _ => return Err(BifErr::BadArg),
+                "skip_type_check" => modes.skip_type_check = true,
+                // OTP `efile_translate_modelist` ignores unknown items inside a proper mode list.
+                _ => {}
             }
-        } else if let Some(tup) = read_tuple(&ctx.heap, item) {
-            if let Some(&tag) = tup.first()
-                && let Some(name) = atom_name_owned(atoms, tag)
-            {
-                match name.as_str() {
-                    "delayed_write" | "read_ahead" | "encoding" => {}
-                    _ => return Err(BifErr::BadArg),
-                }
-            } else {
-                return Err(BifErr::BadArg);
-            }
-        } else {
-            return Err(BifErr::BadArg);
         }
         cur = tl.raw();
     }
@@ -876,6 +976,9 @@ fn parse_open_modes(
 }
 
 fn open_os_file(path: &Path, modes: CoreOpenModes) -> Result<File, PosixError> {
+    if path.as_os_str().is_empty() {
+        return Err(PosixError::Enoent);
+    }
     if modes.directory {
         #[cfg(unix)]
         {
@@ -901,7 +1004,16 @@ fn open_os_file(path: &Path, modes: CoreOpenModes) -> Result<File, PosixError> {
     if modes.sync {
         opts.custom_flags(rustix::fs::OFlags::SYNC.bits() as i32);
     }
-    opts.open(path).map_err(|e| io_error_to_posix(&e))
+    let file = opts.open(path).map_err(|e| io_error_to_posix(&e))?;
+    if !modes.directory
+        && !modes.skip_type_check
+        && let Ok(meta) = file.metadata()
+        && meta.is_dir()
+    {
+        drop(file);
+        return Err(PosixError::Eisdir);
+    }
+    Ok(file)
 }
 
 // ---------------------------------------------------------------------------
@@ -1279,20 +1391,21 @@ fn cbif_prim_file_open_common<'ctx, 'call, 'vm>(
     } else {
         match decode_path_arg(env.ctx, env.atoms, path_v.raw()) {
             Ok(DecodedPath::Path(p)) => p,
-            Ok(DecodedPath::InvalidEncoding) => {
-                return alloc_error_atom(env.ctx, env.atoms, "einval");
-            }
+            Ok(DecodedPath::BadPath) => return alloc_error_atom(env.ctx, env.atoms, "badarg"),
             Err(e) => return BifRet::err(e),
         }
     };
     let modes = match parse_open_modes(env.ctx, env.atoms, modes_v.raw()) {
         Ok(m) => m,
+        Err(BifErr::BadArg) if !native_binary_only => {
+            return alloc_error_atom(env.ctx, env.atoms, "badarg");
+        }
         Err(e) => return BifRet::err(e),
     };
     match open_os_file(&path, modes) {
         Ok(file) => {
             let reg = current_core_file_registry();
-            let id = reg.insert_file(file, modes.read, modes.write);
+            let id = reg.insert_file(file, env.self_pid, modes.read, modes.write);
             let handle_w = alloc_cold_handle_in_heap(&mut env.ctx.heap, id);
             alloc_ok_tuple(env.ctx, handle_w)
         }
@@ -2049,7 +2162,7 @@ pub fn cbif_prim_file_ipread_s32bu_p32bu_nif_3<'ctx, 'call, 'vm>(
 // Path-based NIFs & wrappers
 // ---------------------------------------------------------------------------
 
-/// `prim_file:read_info_nif/2` (`(NativeName, FollowLinks :: boolean()) -> #file_info{} | {error, Posix}`)
+/// `prim_file:read_info_nif/2` (`(NativeName, FollowLinks :: 0 | 1 | boolean()) -> #file_info{} | {error, Posix}`)
 pub fn cbif_prim_file_read_info_nif_2<'ctx, 'call, 'vm>(
     env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
     args: &[BifVal<'call>],
@@ -2061,7 +2174,11 @@ pub fn cbif_prim_file_read_info_nif_2<'ctx, 'call, 'vm>(
         Ok(p) => p,
         Err(e) => return BifRet::err(e),
     };
-    let Some(follow) = read_bool(follow_v.raw()) else {
+    let follow = if let Some(b) = read_bool(follow_v.raw()) {
+        b
+    } else if let Some(n) = read_int_i64(&env.ctx.heap, follow_v.raw()) {
+        n != 0
+    } else {
         return BifRet::err(BifErr::BadArg);
     };
     let res = if follow {
@@ -2084,22 +2201,38 @@ fn cbif_read_file_info_common<'ctx, 'call, 'vm>(
     opts_w: RawWord,
     follow: bool,
 ) -> BifRet<'call> {
-    let fmt = match parse_time_format_opts(env.ctx, env.atoms, opts_w) {
-        Ok(f) => f,
-        Err(e) => return BifRet::err(e),
-    };
+    // Validate `Opts` list structure (`proplist_get_value/3` runs before `try` in `prim_file.erl`),
+    // while deferring unknown `{time, T}` validation until AFTER `stat`/`lstat` (`adjust_times/2`)
+    // so missing paths return `{error, enoent}` and existing paths return `{error, badarg}`.
+    let mut cur = opts_w;
+    let mut count = 0usize;
+    while cur.0 != NIL_RAW {
+        if count >= MAX_FILE_LIST_ELEMS {
+            return BifRet::err(BifErr::SystemLimit);
+        }
+        count += 1;
+        let Some((_hd, tl)) = env.ctx.as_cons(env.ctx.brand_raw(cur)) else {
+            return BifRet::err(BifErr::BadArg);
+        };
+        cur = tl.raw();
+    }
+    let fmt_res = parse_time_format_opts(env.ctx, env.atoms, opts_w);
     let path = match decode_path_arg(env.ctx, env.atoms, path_w) {
         Ok(DecodedPath::Path(p)) => p,
-        Ok(DecodedPath::InvalidEncoding) => return alloc_error_atom(env.ctx, env.atoms, "einval"),
+        Ok(DecodedPath::BadPath) => return alloc_error_atom(env.ctx, env.atoms, "badarg"),
         Err(e) => return BifRet::err(e),
     };
+    let probe_fmt = fmt_res.unwrap_or(FileTimeFormat::Posix);
     let res = if follow {
-        fs_ops::read_file_info(&path, fmt)
+        fs_ops::read_file_info(&path, probe_fmt)
     } else {
-        fs_ops::read_link_info(&path, fmt)
+        fs_ops::read_link_info(&path, probe_fmt)
     };
     match res {
         Ok(info) => {
+            if fmt_res.is_err() {
+                return alloc_error_atom(env.ctx, env.atoms, "badarg");
+            }
             let rec = alloc_file_info_record(env.ctx, env.atoms, &info);
             alloc_ok_tuple(env.ctx, rec)
         }
@@ -2331,7 +2464,7 @@ fn cbif_list_dir_common<'ctx, 'call, 'vm>(
 ) -> BifRet<'call> {
     let path = match decode_path_arg(env.ctx, env.atoms, path_w) {
         Ok(DecodedPath::Path(p)) => p,
-        Ok(DecodedPath::InvalidEncoding) => return alloc_error_atom(env.ctx, env.atoms, "einval"),
+        Ok(DecodedPath::BadPath) => return alloc_error_atom(env.ctx, env.atoms, "badarg"),
         Err(e) => return BifRet::err(e),
     };
     match fs_ops::list_dir(&path) {
@@ -2418,7 +2551,7 @@ pub fn cbif_prim_file_read_link_1<'ctx, 'call, 'vm>(
     };
     let path = match decode_path_arg(env.ctx, env.atoms, path_v.raw()) {
         Ok(DecodedPath::Path(p)) => p,
-        Ok(DecodedPath::InvalidEncoding) => return alloc_error_atom(env.ctx, env.atoms, "einval"),
+        Ok(DecodedPath::BadPath) => return alloc_error_atom(env.ctx, env.atoms, "badarg"),
         Err(e) => return BifRet::err(e),
     };
     match fs_ops::read_link(&path) {
@@ -2478,8 +2611,8 @@ pub fn cbif_prim_file_make_dir_common<'ctx, 'call, 'vm>(
     } else {
         match decode_path_arg(env.ctx, env.atoms, path_v.raw()) {
             Ok(DecodedPath::Path(p)) => p,
-            Ok(DecodedPath::InvalidEncoding) => {
-                return alloc_error_atom(env.ctx, env.atoms, "einval");
+            Ok(DecodedPath::BadPath) => {
+                return alloc_error_atom(env.ctx, env.atoms, "badarg");
             }
             Err(e) => return BifRet::err(e),
         }
@@ -2523,8 +2656,8 @@ pub fn cbif_prim_file_del_dir_common<'ctx, 'call, 'vm>(
     } else {
         match decode_path_arg(env.ctx, env.atoms, path_v.raw()) {
             Ok(DecodedPath::Path(p)) => p,
-            Ok(DecodedPath::InvalidEncoding) => {
-                return alloc_error_atom(env.ctx, env.atoms, "einval");
+            Ok(DecodedPath::BadPath) => {
+                return alloc_error_atom(env.ctx, env.atoms, "badarg");
             }
             Err(e) => return BifRet::err(e),
         }
@@ -2568,8 +2701,8 @@ pub fn cbif_prim_file_del_file_common<'ctx, 'call, 'vm>(
     } else {
         match decode_path_arg(env.ctx, env.atoms, path_v.raw()) {
             Ok(DecodedPath::Path(p)) => p,
-            Ok(DecodedPath::InvalidEncoding) => {
-                return alloc_error_atom(env.ctx, env.atoms, "einval");
+            Ok(DecodedPath::BadPath) => {
+                return alloc_error_atom(env.ctx, env.atoms, "badarg");
             }
             Err(e) => return BifRet::err(e),
         }
@@ -2624,15 +2757,15 @@ fn cbif_path_pair_common<'ctx, 'call, 'vm>(
     } else {
         let a = match decode_path_arg(env.ctx, env.atoms, a_v.raw()) {
             Ok(DecodedPath::Path(p)) => p,
-            Ok(DecodedPath::InvalidEncoding) => {
-                return alloc_error_atom(env.ctx, env.atoms, "einval");
+            Ok(DecodedPath::BadPath) => {
+                return alloc_error_atom(env.ctx, env.atoms, "badarg");
             }
             Err(e) => return BifRet::err(e),
         };
         let b = match decode_path_arg(env.ctx, env.atoms, b_v.raw()) {
             Ok(DecodedPath::Path(p)) => p,
-            Ok(DecodedPath::InvalidEncoding) => {
-                return alloc_error_atom(env.ctx, env.atoms, "einval");
+            Ok(DecodedPath::BadPath) => {
+                return alloc_error_atom(env.ctx, env.atoms, "badarg");
             }
             Err(e) => return BifRet::err(e),
         };
@@ -2721,7 +2854,7 @@ pub fn cbif_prim_file_altname_1<'ctx, 'call, 'vm>(
     };
     match decode_path_arg(env.ctx, env.atoms, path_v.raw()) {
         Ok(DecodedPath::Path(_)) => alloc_error_atom(env.ctx, env.atoms, "enotsup"),
-        Ok(DecodedPath::InvalidEncoding) => alloc_error_atom(env.ctx, env.atoms, "einval"),
+        Ok(DecodedPath::BadPath) => alloc_error_atom(env.ctx, env.atoms, "badarg"),
         Err(e) => BifRet::err(e),
     }
 }
@@ -2734,7 +2867,15 @@ pub fn cbif_prim_file_get_cwd_nif_0<'ctx, 'call, 'vm>(
     if !args.is_empty() {
         return BifRet::err(BifErr::BadArity);
     }
-    match fs_ops::cwd_raw() {
+    let reg = current_core_file_registry();
+    let dir_res = {
+        let _guard = reg
+            .cwd_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        fs_ops::cwd_raw()
+    };
+    match dir_res {
         Ok(dir) => {
             #[cfg(unix)]
             let bytes = dir.as_os_str().as_bytes().to_vec();
@@ -2747,7 +2888,7 @@ pub fn cbif_prim_file_get_cwd_nif_0<'ctx, 'call, 'vm>(
     }
 }
 
-/// `prim_file:get_cwd/0` and `erl_prim_loader:get_cwd/0`
+/// `prim_file:get_cwd/0`
 pub fn cbif_prim_file_get_cwd_0<'ctx, 'call, 'vm>(
     env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
     args: &[BifVal<'call>],
@@ -2755,7 +2896,15 @@ pub fn cbif_prim_file_get_cwd_0<'ctx, 'call, 'vm>(
     if !args.is_empty() {
         return BifRet::err(BifErr::BadArity);
     }
-    match fs_ops::cwd_raw() {
+    let reg = current_core_file_registry();
+    let dir_res = {
+        let _guard = reg
+            .cwd_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        fs_ops::cwd_raw()
+    };
+    match dir_res {
         Ok(dir) => {
             let s = dir.to_string_lossy();
             let cl = match alloc_utf8_charlist(env.ctx, &s) {
@@ -2765,6 +2914,35 @@ pub fn cbif_prim_file_get_cwd_0<'ctx, 'call, 'vm>(
             alloc_ok_tuple(env.ctx, cl)
         }
         Err(e) => alloc_posix_error(env.ctx, env.atoms, io_error_to_posix(&e)),
+    }
+}
+
+/// `erl_prim_loader:get_cwd/0` -> `{ok, Dir} | error`
+pub fn cbif_erl_prim_loader_get_cwd_0<'ctx, 'call, 'vm>(
+    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    if !args.is_empty() {
+        return BifRet::err(BifErr::BadArity);
+    }
+    let reg = current_core_file_registry();
+    let dir_res = {
+        let _guard = reg
+            .cwd_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        fs_ops::cwd_raw()
+    };
+    match dir_res {
+        Ok(dir) => {
+            let s = dir.to_string_lossy();
+            let cl = match alloc_utf8_charlist(env.ctx, &s) {
+                Ok(w) => w,
+                Err(e) => return BifRet::err(e),
+            };
+            alloc_ok_tuple(env.ctx, cl)
+        }
+        Err(_) => BifRet::ok(env.ctx.brand_raw(RawWord::atom(env.atoms.intern("error")))),
     }
 }
 
@@ -2794,7 +2972,15 @@ pub fn cbif_prim_file_set_cwd_nif_1<'ctx, 'call, 'vm>(
         Ok(p) => p,
         Err(e) => return BifRet::err(e),
     };
-    match std::env::set_current_dir(&path) {
+    let reg = current_core_file_registry();
+    let set_res = {
+        let _guard = reg
+            .cwd_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::env::set_current_dir(&path)
+    };
+    match set_res {
         Ok(()) => BifRet::ok(env.ctx.brand_raw(RawWord::atom(ATOM_OK))),
         Err(e) => alloc_posix_error(env.ctx, env.atoms, io_error_to_posix(&e)),
     }
@@ -2810,13 +2996,41 @@ pub fn cbif_prim_file_set_cwd_1<'ctx, 'call, 'vm>(
     };
     let path = match decode_path_arg(env.ctx, env.atoms, path_v.raw()) {
         Ok(DecodedPath::Path(p)) => p,
-        Ok(DecodedPath::InvalidEncoding) => return alloc_error_atom(env.ctx, env.atoms, "einval"),
+        Ok(DecodedPath::BadPath) => return alloc_error_atom(env.ctx, env.atoms, "badarg"),
         Err(e) => return BifRet::err(e),
     };
-    match std::env::set_current_dir(&path) {
+    let reg = current_core_file_registry();
+    let set_res = {
+        let _guard = reg
+            .cwd_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::env::set_current_dir(&path)
+    };
+    match set_res {
         Ok(()) => BifRet::ok(env.ctx.brand_raw(RawWord::atom(ATOM_OK))),
         Err(e) => alloc_posix_error(env.ctx, env.atoms, io_error_to_posix(&e)),
     }
+}
+
+fn check_read_file_dirty_offload(path: &Path) -> Option<BifRet<'static>> {
+    let threshold = current_dirty_offload_threshold()?;
+    let meta = std::fs::metadata(path).ok()?;
+    if meta.is_file() && meta.len() > threshold as u64 {
+        #[cfg(unix)]
+        let raw_p = path.as_os_str().as_bytes().to_vec();
+        #[cfg(not(unix))]
+        let raw_p = path.to_string_lossy().into_owned().into_bytes();
+        stash_pending_dirty_io(CoreDirtyIoDescriptor {
+            op: CoreDirtyIoOp::ReadFile,
+            handle: None,
+            offset: 0,
+            byte_len: usize::try_from(meta.len()).unwrap_or(usize::MAX),
+            path: Some(raw_p),
+        });
+        return Some(CompatOutcome::cold_bif_ret());
+    }
+    None
 }
 
 /// `prim_file:read_file_nif/1`
@@ -2831,24 +3045,11 @@ pub fn cbif_prim_file_read_file_nif_1<'ctx, 'call, 'vm>(
         Ok(p) => p,
         Err(e) => return BifRet::err(e),
     };
+    if check_read_file_dirty_offload(&path).is_some() {
+        return CompatOutcome::cold_bif_ret();
+    }
     match fs_ops::read_file(&path) {
         Ok(bytes) => {
-            if let Some(threshold) = current_dirty_offload_threshold()
-                && bytes.len() > threshold
-            {
-                #[cfg(unix)]
-                let raw_p = path.as_os_str().as_bytes().to_vec();
-                #[cfg(not(unix))]
-                let raw_p = path.to_string_lossy().into_owned().into_bytes();
-                stash_pending_dirty_io(CoreDirtyIoDescriptor {
-                    op: CoreDirtyIoOp::ReadFile,
-                    handle: None,
-                    offset: 0,
-                    byte_len: bytes.len(),
-                    path: Some(raw_p),
-                });
-                return CompatOutcome::cold_bif_ret();
-            }
             let bin = alloc_binary_raw(&mut env.ctx.heap, &bytes);
             alloc_ok_tuple(env.ctx, bin)
         }
@@ -2856,7 +3057,7 @@ pub fn cbif_prim_file_read_file_nif_1<'ctx, 'call, 'vm>(
     }
 }
 
-/// `prim_file:read_file/1` and `erl_prim_loader:read_file/1`
+/// `prim_file:read_file/1`
 pub fn cbif_prim_file_read_file_1<'ctx, 'call, 'vm>(
     env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
     args: &[BifVal<'call>],
@@ -2866,31 +3067,47 @@ pub fn cbif_prim_file_read_file_1<'ctx, 'call, 'vm>(
     };
     let path = match decode_path_arg(env.ctx, env.atoms, path_v.raw()) {
         Ok(DecodedPath::Path(p)) => p,
-        Ok(DecodedPath::InvalidEncoding) => return alloc_error_atom(env.ctx, env.atoms, "einval"),
+        Ok(DecodedPath::BadPath) => return alloc_error_atom(env.ctx, env.atoms, "badarg"),
         Err(e) => return BifRet::err(e),
     };
+    if check_read_file_dirty_offload(&path).is_some() {
+        return CompatOutcome::cold_bif_ret();
+    }
     match fs_ops::read_file(&path) {
         Ok(bytes) => {
-            if let Some(threshold) = current_dirty_offload_threshold()
-                && bytes.len() > threshold
-            {
-                #[cfg(unix)]
-                let raw_p = path.as_os_str().as_bytes().to_vec();
-                #[cfg(not(unix))]
-                let raw_p = path.to_string_lossy().into_owned().into_bytes();
-                stash_pending_dirty_io(CoreDirtyIoDescriptor {
-                    op: CoreDirtyIoOp::ReadFile,
-                    handle: None,
-                    offset: 0,
-                    byte_len: bytes.len(),
-                    path: Some(raw_p),
-                });
-                return CompatOutcome::cold_bif_ret();
-            }
             let bin = alloc_binary_raw(&mut env.ctx.heap, &bytes);
             alloc_ok_tuple(env.ctx, bin)
         }
         Err(posix) => alloc_posix_error(env.ctx, env.atoms, posix),
+    }
+}
+
+/// `erl_prim_loader:read_file/1` -> `{ok, Bin} | error`
+pub fn cbif_erl_prim_loader_read_file_1<'ctx, 'call, 'vm>(
+    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let [path_v] = args else {
+        return BifRet::err(BifErr::BadArity);
+    };
+    if path_v.raw().0 != NIL_RAW && is_immediate_word(path_v.raw()) {
+        return BifRet::err(BifErr::BadArg);
+    }
+    let err_w = RawWord::atom(env.atoms.intern("error"));
+    let path = match decode_path_arg(env.ctx, env.atoms, path_v.raw()) {
+        Ok(DecodedPath::Path(p)) => p,
+        Ok(DecodedPath::BadPath) => return BifRet::ok(env.ctx.brand_raw(err_w)),
+        Err(e) => return BifRet::err(e),
+    };
+    if check_read_file_dirty_offload(&path).is_some() {
+        return CompatOutcome::cold_bif_ret();
+    }
+    match fs_ops::read_file(&path) {
+        Ok(bytes) => {
+            let bin = alloc_binary_raw(&mut env.ctx.heap, &bytes);
+            alloc_ok_tuple(env.ctx, bin)
+        }
+        Err(_) => BifRet::ok(env.ctx.brand_raw(err_w)),
     }
 }
 
@@ -2905,7 +3122,7 @@ pub fn cbif_erl_prim_loader_get_file_1<'ctx, 'call, 'vm>(
     let err_w = RawWord::atom(env.atoms.intern("error"));
     let path = match decode_path_arg(env.ctx, env.atoms, path_v.raw()) {
         Ok(DecodedPath::Path(p)) => p,
-        Ok(DecodedPath::InvalidEncoding) | Err(BifErr::BadArg) => {
+        Ok(DecodedPath::BadPath) => {
             return BifRet::ok(env.ctx.brand_raw(err_w));
         }
         Err(e) => return BifRet::err(e),
@@ -2979,24 +3196,28 @@ pub fn cbif_prim_file_internal_name2native_1<'ctx, 'call, 'vm>(
     let [name_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let enc = crate::encoding::resolve_native_name_encoding();
+    if name_v.raw().0 == NIL_RAW {
+        return alloc_binary_term(env.ctx, &[0]);
+    }
     if is_immediate_word(name_v.raw()) {
-        if let Some(s) = atom_name_owned(env.atoms, name_v.raw()) {
-            let bytes = s.into_bytes();
-            return alloc_binary_term(env.ctx, &bytes);
-        }
         return BifRet::err(BifErr::BadArg);
     }
+    let enc = crate::encoding::resolve_native_name_encoding();
     let (cps, raw_bin) = match decode_codepoint_list(env.ctx, name_v.raw(), true) {
         Ok(v) => v,
         Err(e) => return BifRet::err(e),
     };
-    if let Some(bin) = raw_bin {
+    if let Some(mut bin) = raw_bin {
+        if bin.contains(&0) {
+            return BifRet::err(BifErr::BadArg);
+        }
+        bin.push(0);
         return alloc_binary_term(env.ctx, &bin);
     }
-    let Some(bytes) = codepoints_to_native_bytes(&cps, enc) else {
+    let Some(mut bytes) = codepoints_to_native_bytes(&cps, enc) else {
         return BifRet::err(BifErr::BadArg);
     };
+    bytes.push(0);
     alloc_binary_term(env.ctx, &bytes)
 }
 
@@ -3110,492 +3331,23 @@ pub fn cbif_file_sendfile_8<'ctx, 'call, 'vm>(
 }
 
 // ---------------------------------------------------------------------------
-// Static CoreBifEntry table, CoreFileBifRegistry & CoreBifRegistration
+// Single-Source CoreBifEntry table, CoreFileBifRegistry & CoreBifRegistration
 // ---------------------------------------------------------------------------
 
-/// Static zero-`dyn` table of Next-Gen `prim_file`, `erl_prim_loader`, and `file` BIF entrypoints.
-pub static CORE_FILE_BIF_TABLE: &[CoreBifEntry] = &[
-    // Private OTP 29 prim_file NIFs
-    CoreBifEntry {
-        module: "prim_file",
-        name: "open_nif",
-        arity: 2,
-        func: cbif_prim_file_open_nif_2,
-    },
-    CoreBifEntry {
-        module: "prim_file",
-        name: "close_nif",
-        arity: 1,
-        func: cbif_prim_file_close_1,
-    },
-    CoreBifEntry {
-        module: "prim_file",
-        name: "delayed_close_nif",
-        arity: 1,
-        func: cbif_prim_file_delayed_close_nif_1,
-    },
-    CoreBifEntry {
-        module: "prim_file",
-        name: "read_nif",
-        arity: 2,
-        func: cbif_prim_file_read_2,
-    },
-    CoreBifEntry {
-        module: "prim_file",
-        name: "write_nif",
-        arity: 2,
-        func: cbif_prim_file_write_2,
-    },
-    CoreBifEntry {
-        module: "prim_file",
-        name: "pread_nif",
-        arity: 3,
-        func: cbif_prim_file_pread_3,
-    },
-    CoreBifEntry {
-        module: "prim_file",
-        name: "pwrite_nif",
-        arity: 3,
-        func: cbif_prim_file_pwrite_3,
-    },
-    CoreBifEntry {
-        module: "prim_file",
-        name: "seek_nif",
-        arity: 3,
-        func: cbif_prim_file_seek_nif_3,
-    },
-    CoreBifEntry {
-        module: "prim_file",
-        name: "sync_nif",
-        arity: 2,
-        func: cbif_prim_file_sync_nif_2,
-    },
-    CoreBifEntry {
-        module: "prim_file",
-        name: "truncate_nif",
-        arity: 1,
-        func: cbif_prim_file_truncate_1,
-    },
-    CoreBifEntry {
-        module: "prim_file",
-        name: "allocate_nif",
-        arity: 3,
-        func: cbif_prim_file_allocate_3,
-    },
-    CoreBifEntry {
-        module: "prim_file",
-        name: "advise_nif",
-        arity: 4,
-        func: cbif_prim_file_advise_4,
-    },
-    CoreBifEntry {
-        module: "prim_file",
-        name: "read_info_nif",
-        arity: 2,
-        func: cbif_prim_file_read_info_nif_2,
-    },
-    CoreBifEntry {
-        module: "prim_file",
-        name: "read_handle_info_nif",
-        arity: 1,
-        func: cbif_prim_file_read_handle_info_nif_1,
-    },
-    CoreBifEntry {
-        module: "prim_file",
-        name: "set_permissions_nif",
-        arity: 2,
-        func: cbif_prim_file_set_permissions_nif_2,
-    },
-    CoreBifEntry {
-        module: "prim_file",
-        name: "set_owner_nif",
-        arity: 3,
-        func: cbif_prim_file_set_owner_nif_3,
-    },
-    CoreBifEntry {
-        module: "prim_file",
-        name: "set_time_nif",
-        arity: 4,
-        func: cbif_prim_file_set_time_nif_4,
-    },
-    CoreBifEntry {
-        module: "prim_file",
-        name: "read_link_nif",
-        arity: 1,
-        func: cbif_prim_file_read_link_nif_1,
-    },
-    CoreBifEntry {
-        module: "prim_file",
-        name: "list_dir_nif",
-        arity: 1,
-        func: cbif_prim_file_list_dir_nif_1,
-    },
-    CoreBifEntry {
-        module: "prim_file",
-        name: "make_dir_nif",
-        arity: 1,
-        func: cbif_prim_file_make_dir_nif_1,
-    },
-    CoreBifEntry {
-        module: "prim_file",
-        name: "del_dir_nif",
-        arity: 1,
-        func: cbif_prim_file_del_dir_nif_1,
-    },
-    CoreBifEntry {
-        module: "prim_file",
-        name: "del_file_nif",
-        arity: 1,
-        func: cbif_prim_file_del_file_nif_1,
-    },
-    CoreBifEntry {
-        module: "prim_file",
-        name: "rename_nif",
-        arity: 2,
-        func: cbif_prim_file_rename_nif_2,
-    },
-    CoreBifEntry {
-        module: "prim_file",
-        name: "make_hard_link_nif",
-        arity: 2,
-        func: cbif_prim_file_make_hard_link_nif_2,
-    },
-    CoreBifEntry {
-        module: "prim_file",
-        name: "make_soft_link_nif",
-        arity: 2,
-        func: cbif_prim_file_make_soft_link_nif_2,
-    },
-    CoreBifEntry {
-        module: "prim_file",
-        name: "altname_nif",
-        arity: 1,
-        func: cbif_prim_file_altname_nif_1,
-    },
-    CoreBifEntry {
-        module: "prim_file",
-        name: "get_cwd_nif",
-        arity: 0,
-        func: cbif_prim_file_get_cwd_nif_0,
-    },
-    CoreBifEntry {
-        module: "prim_file",
-        name: "get_device_cwd_nif",
-        arity: 1,
-        func: cbif_prim_file_get_device_cwd_nif_1,
-    },
-    CoreBifEntry {
-        module: "prim_file",
-        name: "set_cwd_nif",
-        arity: 1,
-        func: cbif_prim_file_set_cwd_nif_1,
-    },
-    CoreBifEntry {
-        module: "prim_file",
-        name: "get_handle_nif",
-        arity: 1,
-        func: cbif_prim_file_get_handle_1,
-    },
-    CoreBifEntry {
-        module: "prim_file",
-        name: "file_desc_to_ref_nif",
-        arity: 1,
-        func: cbif_prim_file_file_desc_to_ref_nif_1,
-    },
-    CoreBifEntry {
-        module: "prim_file",
-        name: "read_file_nif",
-        arity: 1,
-        func: cbif_prim_file_read_file_nif_1,
-    },
-    CoreBifEntry {
-        module: "prim_file",
-        name: "ipread_s32bu_p32bu_nif",
-        arity: 3,
-        func: cbif_prim_file_ipread_s32bu_p32bu_nif_3,
-    },
-    CoreBifEntry {
-        module: "prim_file",
-        name: "internal_name2native",
-        arity: 1,
-        func: cbif_prim_file_internal_name2native_1,
-    },
-    CoreBifEntry {
-        module: "prim_file",
-        name: "internal_native2name",
-        arity: 1,
-        func: cbif_prim_file_internal_native2name_1,
-    },
-    CoreBifEntry {
-        module: "prim_file",
-        name: "internal_normalize_utf8",
-        arity: 1,
-        func: cbif_prim_file_internal_normalize_utf8_1,
-    },
-    CoreBifEntry {
-        module: "prim_file",
-        name: "is_translatable",
-        arity: 1,
-        func: cbif_prim_file_is_translatable_1,
-    },
-    // Public prim_file wrappers
-    CoreBifEntry {
-        module: "prim_file",
-        name: "open",
-        arity: 2,
-        func: cbif_prim_file_open_2,
-    },
-    CoreBifEntry {
-        module: "prim_file",
-        name: "close",
-        arity: 1,
-        func: cbif_prim_file_close_1,
-    },
-    CoreBifEntry {
-        module: "prim_file",
-        name: "read",
-        arity: 2,
-        func: cbif_prim_file_read_2,
-    },
-    CoreBifEntry {
-        module: "prim_file",
-        name: "read_line",
-        arity: 1,
-        func: cbif_prim_file_read_line_1,
-    },
-    CoreBifEntry {
-        module: "prim_file",
-        name: "write",
-        arity: 2,
-        func: cbif_prim_file_write_2,
-    },
-    CoreBifEntry {
-        module: "prim_file",
-        name: "pread",
-        arity: 2,
-        func: cbif_prim_file_pread_2,
-    },
-    CoreBifEntry {
-        module: "prim_file",
-        name: "pread",
-        arity: 3,
-        func: cbif_prim_file_pread_3,
-    },
-    CoreBifEntry {
-        module: "prim_file",
-        name: "pwrite",
-        arity: 2,
-        func: cbif_prim_file_pwrite_2,
-    },
-    CoreBifEntry {
-        module: "prim_file",
-        name: "pwrite",
-        arity: 3,
-        func: cbif_prim_file_pwrite_3,
-    },
-    CoreBifEntry {
-        module: "prim_file",
-        name: "position",
-        arity: 2,
-        func: cbif_prim_file_position_2,
-    },
-    CoreBifEntry {
-        module: "prim_file",
-        name: "truncate",
-        arity: 1,
-        func: cbif_prim_file_truncate_1,
-    },
-    CoreBifEntry {
-        module: "prim_file",
-        name: "sync",
-        arity: 1,
-        func: cbif_prim_file_sync_1,
-    },
-    CoreBifEntry {
-        module: "prim_file",
-        name: "datasync",
-        arity: 1,
-        func: cbif_prim_file_datasync_1,
-    },
-    CoreBifEntry {
-        module: "prim_file",
-        name: "get_handle",
-        arity: 1,
-        func: cbif_prim_file_get_handle_1,
-    },
-    CoreBifEntry {
-        module: "prim_file",
-        name: "advise",
-        arity: 4,
-        func: cbif_prim_file_advise_4,
-    },
-    CoreBifEntry {
-        module: "prim_file",
-        name: "allocate",
-        arity: 3,
-        func: cbif_prim_file_allocate_3,
-    },
-    CoreBifEntry {
-        module: "prim_file",
-        name: "list_dir",
-        arity: 1,
-        func: cbif_prim_file_list_dir_1,
-    },
-    CoreBifEntry {
-        module: "prim_file",
-        name: "list_dir_all",
-        arity: 1,
-        func: cbif_prim_file_list_dir_all_1,
-    },
-    CoreBifEntry {
-        module: "prim_file",
-        name: "get_cwd",
-        arity: 0,
-        func: cbif_prim_file_get_cwd_0,
-    },
-    CoreBifEntry {
-        module: "prim_file",
-        name: "set_cwd",
-        arity: 1,
-        func: cbif_prim_file_set_cwd_1,
-    },
-    CoreBifEntry {
-        module: "prim_file",
-        name: "delete",
-        arity: 1,
-        func: cbif_prim_file_delete_1,
-    },
-    CoreBifEntry {
-        module: "prim_file",
-        name: "make_dir",
-        arity: 1,
-        func: cbif_prim_file_make_dir_1,
-    },
-    CoreBifEntry {
-        module: "prim_file",
-        name: "del_dir",
-        arity: 1,
-        func: cbif_prim_file_del_dir_1,
-    },
-    CoreBifEntry {
-        module: "prim_file",
-        name: "altname",
-        arity: 1,
-        func: cbif_prim_file_altname_1,
-    },
-    CoreBifEntry {
-        module: "prim_file",
-        name: "read_link",
-        arity: 1,
-        func: cbif_prim_file_read_link_public_1,
-    },
-    CoreBifEntry {
-        module: "prim_file",
-        name: "read_link_all",
-        arity: 1,
-        func: cbif_prim_file_read_link_all_1,
-    },
-    CoreBifEntry {
-        module: "prim_file",
-        name: "read_file",
-        arity: 1,
-        func: cbif_prim_file_read_file_1,
-    },
-    CoreBifEntry {
-        module: "prim_file",
-        name: "read_file_info",
-        arity: 1,
-        func: cbif_prim_file_read_file_info_1,
-    },
-    CoreBifEntry {
-        module: "prim_file",
-        name: "read_file_info",
-        arity: 2,
-        func: cbif_prim_file_read_file_info_2,
-    },
-    CoreBifEntry {
-        module: "prim_file",
-        name: "read_link_info",
-        arity: 1,
-        func: cbif_prim_file_read_link_info_1,
-    },
-    CoreBifEntry {
-        module: "prim_file",
-        name: "read_link_info",
-        arity: 2,
-        func: cbif_prim_file_read_link_info_2,
-    },
-    CoreBifEntry {
-        module: "prim_file",
-        name: "rename",
-        arity: 2,
-        func: cbif_prim_file_rename_2,
-    },
-    CoreBifEntry {
-        module: "prim_file",
-        name: "make_link",
-        arity: 2,
-        func: cbif_prim_file_make_link_2,
-    },
-    CoreBifEntry {
-        module: "prim_file",
-        name: "make_symlink",
-        arity: 2,
-        func: cbif_prim_file_make_symlink_2,
-    },
-    CoreBifEntry {
-        module: "prim_file",
-        name: "sendfile_nif",
-        arity: 8,
-        func: cbif_file_sendfile_8,
-    },
-    // erl_prim_loader & file
-    CoreBifEntry {
-        module: "erl_prim_loader",
-        name: "read_file",
-        arity: 1,
-        func: cbif_prim_file_read_file_1,
-    },
-    CoreBifEntry {
-        module: "erl_prim_loader",
-        name: "get_file",
-        arity: 1,
-        func: cbif_erl_prim_loader_get_file_1,
-    },
-    CoreBifEntry {
-        module: "erl_prim_loader",
-        name: "list_dir",
-        arity: 1,
-        func: cbif_erl_prim_loader_list_dir_1,
-    },
-    CoreBifEntry {
-        module: "erl_prim_loader",
-        name: "read_file_info",
-        arity: 1,
-        func: cbif_erl_prim_loader_read_file_info_1,
-    },
-    CoreBifEntry {
-        module: "erl_prim_loader",
-        name: "get_cwd",
-        arity: 0,
-        func: cbif_prim_file_get_cwd_0,
-    },
-    CoreBifEntry {
-        module: "file",
-        name: "native_name_encoding",
-        arity: 0,
-        func: cbif_file_native_name_encoding_0,
-    },
-    CoreBifEntry {
-        module: "file",
-        name: "sendfile",
-        arity: 8,
-        func: cbif_file_sendfile_8,
-    },
-];
-
-macro_rules! submit_core_file_bifs {
+macro_rules! declare_core_file_bifs {
     ($(($mod:expr, $name:expr, $arity:expr, $cost:expr, $pub:expr, $func:ident)),* $(,)?) => {
+        /// Static zero-`dyn` table of Next-Gen `prim_file`, `erl_prim_loader`, and `file` BIF entrypoints.
+        pub static CORE_FILE_BIF_TABLE: &[CoreBifEntry] = &[
+            $(
+                CoreBifEntry {
+                    module: $mod,
+                    name: $name,
+                    arity: $arity,
+                    func: $func,
+                },
+            )*
+        ];
+
         $(
             inventory::submit! {
                 CoreBifRegistration {
@@ -3615,7 +3367,8 @@ macro_rules! submit_core_file_bifs {
     };
 }
 
-submit_core_file_bifs!(
+declare_core_file_bifs!(
+    // Private OTP 29 prim_file NIFs
     (
         "prim_file",
         "open_nif",
@@ -3905,6 +3658,7 @@ submit_core_file_bifs!(
         true,
         cbif_prim_file_is_translatable_1
     ),
+    // Public prim_file wrappers
     ("prim_file", "open", 2, 5, true, cbif_prim_file_open_2),
     ("prim_file", "close", 1, 2, true, cbif_prim_file_close_1),
     ("prim_file", "read", 2, 5, true, cbif_prim_file_read_2),
@@ -4066,12 +3820,21 @@ submit_core_file_bifs!(
         cbif_prim_file_make_symlink_2
     ),
     (
+        "prim_file",
+        "sendfile_nif",
+        8,
+        5,
+        false,
+        cbif_file_sendfile_8
+    ),
+    // erl_prim_loader & file
+    (
         "erl_prim_loader",
         "read_file",
         1,
         5,
         true,
-        cbif_prim_file_read_file_1
+        cbif_erl_prim_loader_read_file_1
     ),
     (
         "erl_prim_loader",
@@ -4103,7 +3866,7 @@ submit_core_file_bifs!(
         0,
         2,
         true,
-        cbif_prim_file_get_cwd_0
+        cbif_erl_prim_loader_get_cwd_0
     ),
     (
         "file",

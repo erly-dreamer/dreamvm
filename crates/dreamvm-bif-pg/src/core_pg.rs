@@ -17,18 +17,19 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use dreamvm_core_actor::{
-    DetachedTerm, PidSlotDirectory, SignalEnvelope, alloc_kernel_ref_id,
+    Actor, DetachedTerm, PidSlotDirectory, SignalEnvelope, alloc_kernel_ref_id,
     flush_monitor_down_from_mailbox,
 };
 use dreamvm_core_bif::{
     BifCtx, BifErr, BifRet, BifVal, CoreBifEntry, CoreBifEnv, CoreBifRegistration,
     RegionOwnerBifExt,
 };
+use dreamvm_core_heap::OriginAlloc;
 use dreamvm_core_heap::bigint::from_sign_and_limbs;
 use dreamvm_core_heap::binary::{alloc_binary_raw, read_binary};
 use dreamvm_core_heap::flatmap::alloc_flatmap_pairs_raw;
 use dreamvm_core_heap::hamt::{alloc_empty_hamt_raw, map_put_raw};
-use dreamvm_core_heap::region::{HeapMut, RegionOwner, TurnRead};
+use dreamvm_core_heap::region::{HeapMut, OffHeapBinTable, RegionOwner, TurnRead};
 use dreamvm_core_heap::term_cmp::collect_map_pairs;
 use dreamvm_core_word::erly_bridge::{
     EncodedIdentity, erly_pid_to_identity, erly_port_to_identity, erly_ref_to_identity,
@@ -36,11 +37,11 @@ use dreamvm_core_word::erly_bridge::{
     resolve_erly_atom,
 };
 use dreamvm_core_word::{
-    ATOM_FALSE, ATOM_OK, AtomTable, EMPTY_TUPLE_RAW, HDR_BIG_INT, HDR_EXTERNAL_ID, HDR_FLATMAP,
-    HDR_FLOAT, HDR_HAMT_NODE, HDR_HEAP_BIN, HDR_LOCAL_REF, HDR_REFC_BIN, HDR_SUB_BIN,
-    HDR_SUBTAG_MASK, HDR_TUPLE, IMM_ATOM_TAG, IMM_BYTE_MASK, IMM_PID_TAG, IMM_PORT_TAG, NIL_RAW,
-    NodeIdentityTable, RawWord, SMALL_MAX, SMALL_MIN, TAG_BOXED, TAG_CONS, TAG_MASK, TAG_OVERFLOW,
-    TAG_SMALL, TAG_TUPLE,
+    ATOM_OK, AtomTable, EMPTY_TUPLE_RAW, HDR_BIG_INT, HDR_EXTERNAL_ID, HDR_FLATMAP, HDR_FLOAT,
+    HDR_HAMT_NODE, HDR_HEAP_BIN, HDR_LOCAL_REF, HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK,
+    HDR_TUPLE, IMM_ATOM_TAG, IMM_BYTE_MASK, IMM_PID_TAG, IMM_PORT_TAG, NIL_RAW, NodeIdentityTable,
+    RawWord, SMALL_MAX, SMALL_MIN, TAG_BOXED, TAG_CONS, TAG_MASK, TAG_OVERFLOW, TAG_SMALL,
+    TAG_TUPLE,
 };
 use erly_etf::{BigInt, BitBinary, EtfFloat, Sign, Term as EtfTerm};
 use erly_node_substrate::{
@@ -53,7 +54,7 @@ use erly_symbols::{Atom, MonitorTarget, NodeName, Pid as ErlPid, Ref as ErlRef};
 /// Hard cap on container elements (`list`, `tuple`, `map`) during direct `core_pg` term conversion.
 pub const MAX_PG_CONTAINER_LEN: usize = 16 * 1024 * 1024;
 /// Hard cap on nesting depth during iterative `core_pg` term conversion.
-pub const MAX_PG_TERM_DEPTH: usize = 1024;
+pub const MAX_PG_TERM_DEPTH: usize = 65_536;
 /// Hard cap on `HDR_BIG_INT` magnitude limbs (`1 << 20` limbs).
 pub const MAX_PG_BIGINT_LIMBS: usize = 1 << 20;
 
@@ -192,11 +193,15 @@ impl<'a> CorePgSubstrate<'a> {
     }
 
     fn alloc_ref(&self) -> ErlRef {
-        let seq = self.next_ref_seq.fetch_add(1, Ordering::Relaxed);
-        let id0 = seq as u32;
-        let id1 = (seq >> 32) as u32;
-        ErlRef::new(self.local_node.clone(), self.local_creation, &[id0, id1, 0])
-            .expect("valid 3-word ref")
+        loop {
+            let seq = self.next_ref_seq.fetch_add(1, Ordering::Relaxed);
+            let id0 = seq as u32;
+            let id1 = (seq >> 32) as u32;
+            if let Ok(r) = ErlRef::new(self.local_node.clone(), self.local_creation, &[id0, id1, 0])
+            {
+                return r;
+            }
+        }
     }
 }
 
@@ -408,10 +413,6 @@ pub struct CorePgService {
 
 impl CorePgService {
     /// Creates a new [`CorePgService`] bound to `directory`, `atoms`, `nodes`, and local node identity.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `node_name` exceeds OTP's 255-character atom limit.
     #[must_use]
     pub fn new(
         node_name: &str,
@@ -420,11 +421,13 @@ impl CorePgService {
         atoms: Arc<AtomTable>,
         nodes: Arc<NodeIdentityTable>,
     ) -> Self {
-        let local_node = Atom::from_utf8(node_name.as_bytes()).expect("valid local node atom");
-        let _ = nodes.intern(node_name, creation);
+        let local_node =
+            Atom::from_utf8(node_name.as_bytes()).unwrap_or_else(|_| Atom::known("nonode@nohost"));
+        let canonical_name = local_node.as_str().to_owned();
+        let _ = nodes.intern(&canonical_name, creation);
         Self {
             local_node,
-            local_node_str: node_name.to_owned(),
+            local_node_str: canonical_name,
             local_creation: creation,
             directory,
             atoms,
@@ -515,7 +518,8 @@ impl CorePgService {
                     .unwrap_or(RawWord::NIL);
                     owner.young_top = 0;
                     owner.old_top = 0;
-                    let Some((root_res, _overflow)) = owner.with_bif_ctx(|ctx| {
+                    owner.bins = OffHeapBinTable::default();
+                    let Some((root_res, overflow)) = owner.with_bif_ctx(|ctx| {
                         etf_to_raw_word(
                             &mut ctx.heap,
                             &self.atoms,
@@ -528,9 +532,12 @@ impl CorePgService {
                     }) else {
                         continue;
                     };
-                    let Ok(root) = root_res else {
+                    let Ok(mut root) = root_res else {
                         continue;
                     };
+                    if let Some(ov) = overflow.as_ref() {
+                        owner.collect_full(core::slice::from_mut(&mut root), Some(ov), false);
+                    }
                     let payload = DetachedTerm::from_owner(&mut owner, root);
                     let _ = self.directory.send_signal(
                         target_raw,
@@ -602,6 +609,30 @@ impl CorePgService {
         }
     }
 
+    fn flush_pending_pg_signals_for_pid(&self, caller_pid: RawWord, mon_ref_id: u64) {
+        let Some((_sched, generation, _slot_idx)) = caller_pid.as_pid() else {
+            return;
+        };
+        let Some(slot) = self.directory.slot_for_pid(caller_pid) else {
+            return;
+        };
+        if !slot.has_pending_signals() {
+            return;
+        }
+        let join_atom = RawWord::atom(self.atoms.intern("join"));
+        let leave_atom = RawWord::atom(self.atoms.intern("leave"));
+        let mut drained = Vec::new_in(OriginAlloc::new());
+        slot.drain_into(&mut drained);
+        for sig in drained {
+            if let SignalEnvelope::Message { payload, .. } = &sig
+                && is_matching_pg_delta_in_detached(payload, join_atom, leave_atom, mon_ref_id)
+            {
+                continue;
+            }
+            let _ = slot.push_signal(generation, sig);
+        }
+    }
+
     /// Cleans up all group memberships and subscriptions owned by an exiting process.
     ///
     /// Removes `dead_pid` from every scope, emits `{Ref, leave, Group, Pids}` notifications to
@@ -610,6 +641,10 @@ impl CorePgService {
         let Some(dead_pid) = self.pid_raw_to_erly(dead_pid_raw) else {
             return;
         };
+        self.on_process_exit_erly(&dead_pid);
+    }
+
+    fn on_process_exit_erly(&self, dead_pid: &ErlPid) {
         let mut all_ops = Vec::new();
         {
             let empty_alive = HashSet::new();
@@ -618,7 +653,7 @@ impl CorePgService {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             for entry in scopes.values_mut() {
-                let Some(refs) = entry.pid_to_refs.remove(&dead_pid) else {
+                let Some(refs) = entry.pid_to_refs.remove(dead_pid) else {
                     continue;
                 };
                 for r in &refs {
@@ -651,7 +686,7 @@ impl CorePgService {
     ///
     /// # Errors
     ///
-    /// Returns a [`PgHostError`] string if `PgHost::handle_peer_message` fails.
+    /// Returns an error description if `PgHost::handle_peer_message` fails.
     pub fn handle_peer_message(&self, scope_name: &str, msg: &EtfTerm) -> Result<bool, String> {
         let Ok(scope_atom) = Atom::from_utf8(scope_name.as_bytes()) else {
             return Err("invalid scope atom".to_owned());
@@ -676,7 +711,7 @@ impl CorePgService {
             let res = entry
                 .host
                 .handle_peer_message(&mut sub, msg)
-                .map_err(|e: PgHostError<CorePgSubstrateError>| e.to_string());
+                .map_err(|e| pg_host_err_label(&e).to_owned());
             entry.record_substrate_monitors(&mut sub);
             (res?, sub.queued_ops)
         };
@@ -717,7 +752,7 @@ impl CorePgService {
             entry
                 .host
                 .enable_peer_broadcast(&mut sub, initial_peers)
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| pg_host_err_label(&e).to_owned())?;
             entry.record_substrate_monitors(&mut sub);
             sub.queued_ops
         };
@@ -752,7 +787,7 @@ impl CorePgService {
             entry
                 .host
                 .handle_peer_disconnected(&mut sub, node)
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| pg_host_err_label(&e).to_owned())?;
             entry.record_substrate_monitors(&mut sub);
             sub.queued_ops
         };
@@ -771,13 +806,11 @@ impl CorePgService {
         };
         let mut alive_set = HashSet::with_capacity(pids.len());
         for p in &pids {
-            if !self.erly_pid_is_alive_outside_lock(p) {
-                // OTP pg ignores or drops dead local pids or rejects non-local;
-                // dead local pids don't get added if not alive.
-                continue;
+            if self.erly_pid_is_alive_outside_lock(p) {
+                alive_set.insert(p.clone());
             }
-            alive_set.insert(p.clone());
         }
+        let check_pids = pids.clone();
         let ops = {
             let mut scopes = self
                 .scopes
@@ -802,6 +835,13 @@ impl CorePgService {
             sub.queued_ops
         };
         self.flush_queued_ops(ops);
+        // Reconcile any local PID that was already dead or exited concurrently before its
+        // monitor registered, matching OTP `pg` immediate `'DOWN'` `noproc` cleanup.
+        for pid in &check_pids {
+            if !self.erly_pid_is_alive_outside_lock(pid) {
+                self.on_process_exit_erly(pid);
+            }
+        }
         Ok(())
     }
 
@@ -860,6 +900,7 @@ impl CorePgService {
         if self.erly_pid_is_alive_outside_lock(&subscriber) {
             alive_set.insert(subscriber.clone());
         }
+        let check_sub = subscriber.clone();
         let (out, ops) = {
             let mut scopes = self
                 .scopes
@@ -884,6 +925,9 @@ impl CorePgService {
             (res, sub.queued_ops)
         };
         self.flush_queued_ops(ops);
+        if !self.erly_pid_is_alive_outside_lock(&check_sub) {
+            self.on_process_exit_erly(&check_sub);
+        }
         Ok(out)
     }
 
@@ -900,6 +944,7 @@ impl CorePgService {
         if self.erly_pid_is_alive_outside_lock(&subscriber) {
             alive_set.insert(subscriber.clone());
         }
+        let check_sub = subscriber.clone();
         let (out, ops) = {
             let mut scopes = self
                 .scopes
@@ -924,13 +969,22 @@ impl CorePgService {
             (res, sub.queued_ops)
         };
         self.flush_queued_ops(ops);
+        if !self.erly_pid_is_alive_outside_lock(&check_sub) {
+            self.on_process_exit_erly(&check_sub);
+        }
         Ok(out)
     }
 
-    fn execute_demonitor(&self, scope_name: &str, ref_: ErlRef) -> Result<bool, BifErr> {
+    fn execute_demonitor(
+        &self,
+        scope_name: &str,
+        caller_pid: RawWord,
+        ref_: ErlRef,
+    ) -> Result<bool, BifErr> {
         let Ok(scope_atom) = Atom::from_utf8(scope_name.as_bytes()) else {
             return Err(BifErr::BadArg);
         };
+        let mon_ref_id = ref_to_u64(&ref_);
         let empty_alive = HashSet::new();
         let (removed, ops) = {
             let mut scopes = self
@@ -953,6 +1007,7 @@ impl CorePgService {
             (res, sub.queued_ops)
         };
         self.flush_queued_ops(ops);
+        self.flush_pending_pg_signals_for_pid(caller_pid, mon_ref_id);
         Ok(removed)
     }
 
@@ -997,6 +1052,55 @@ impl CorePgService {
 }
 
 #[inline]
+fn pg_host_err_label(err: &PgHostError<CorePgSubstrateError>) -> &'static str {
+    match err {
+        PgHostError::Substrate(s) => s.0,
+        PgHostError::PidNotLocal => "pid is not local to this node",
+        PgHostError::NotJoined { .. } => "pid is not a member of group",
+        PgHostError::PeerPidNotRemote { .. } => "peer scope pid carries an invalid node name",
+    }
+}
+
+#[inline]
+fn is_matching_pg_delta_in_detached(
+    payload: &DetachedTerm,
+    join_atom: RawWord,
+    leave_atom: RawWord,
+    mon_ref_id: u64,
+) -> bool {
+    let DetachedTerm::Slab(slab) = payload else {
+        return false;
+    };
+    if slab.root.tag() != TAG_TUPLE {
+        return false;
+    }
+    let t_idx = slab.root.ptr_index();
+    let Some(hdr_w) = slab.words.get(t_idx) else {
+        return false;
+    };
+    if (hdr_w.0 & HDR_SUBTAG_MASK) != HDR_TUPLE || RawWord::header_payload(hdr_w.0) != 4 {
+        return false;
+    }
+    let Some(&kind_w) = slab.words.get(t_idx + 2) else {
+        return false;
+    };
+    if kind_w != join_atom && kind_w != leave_atom {
+        return false;
+    }
+    let Some(&ref_w) = slab.words.get(t_idx + 1) else {
+        return false;
+    };
+    if ref_w.tag() != TAG_BOXED {
+        return false;
+    }
+    let r_idx = ref_w.ptr_index();
+    let (Some(r_hdr), Some(r_id)) = (slab.words.get(r_idx), slab.words.get(r_idx + 1)) else {
+        return false;
+    };
+    (r_hdr.0 & HDR_SUBTAG_MASK) == HDR_LOCAL_REF && r_id.0 == mon_ref_id
+}
+
+#[inline]
 fn ref_to_u64(r: &ErlRef) -> u64 {
     let ids = r.ids();
     let id0 = u64::from(ids.first().copied().unwrap_or(0));
@@ -1035,7 +1139,11 @@ fn turn_read_for<'a, 'call>(heap: &'a HeapMut<'call>) -> Option<TurnRead<'a, 'ca
     let young_ro = heap.young.get(..heap.young_top)?;
     let old_ro = &*heap.old;
     let lit_ro = heap.lit;
-    Some(TurnRead::new([young_ro, old_ro, lit_ro, &[]], heap.bins))
+    let ovf_ro = heap
+        .overflow
+        .as_ref()
+        .map_or(&[][..], |ov| ov.words.as_slice());
+    Some(TurnRead::new([young_ro, old_ro, lit_ro, ovf_ro], heap.bins))
 }
 
 fn raw_word_to_etf(
@@ -1320,157 +1428,186 @@ fn etf_to_raw_word(
     nodes: &NodeIdentityTable,
     local_node: &str,
     local_creation: u32,
-    term: &EtfTerm,
-    depth: usize,
+    root_term: &EtfTerm,
+    initial_depth: usize,
 ) -> Result<RawWord, BifErr> {
-    if depth > MAX_PG_TERM_DEPTH {
-        return Err(BifErr::SystemLimit);
+    enum EtfWork<'a> {
+        Term(&'a EtfTerm, usize),
+        BuildTuple(usize),
+        BuildList(usize),
+        BuildMap(usize),
     }
-    match term {
-        EtfTerm::Nil => Ok(RawWord::NIL),
-        EtfTerm::SmallInteger(v) => Ok(RawWord::small(i64::from(*v))),
-        EtfTerm::Integer(v) => Ok(RawWord::small(i64::from(*v))),
-        EtfTerm::BigInt(bi) => {
-            let max_bytes = MAX_PG_BIGINT_LIMBS.saturating_mul(8);
-            if bi.digits.len() > max_bytes {
-                return Err(BifErr::SystemLimit);
+
+    let mut stack = Vec::with_capacity(16);
+    let mut results: Vec<RawWord> = Vec::with_capacity(16);
+    stack.push(EtfWork::Term(root_term, initial_depth));
+
+    while let Some(step) = stack.pop() {
+        match step {
+            EtfWork::BuildTuple(arity) => {
+                let start = results.len().checked_sub(arity).ok_or(BifErr::BadArg)?;
+                let elems = results.get(start..).ok_or(BifErr::BadArg)?;
+                let tup = heap.alloc_tuple(elems);
+                results.truncate(start);
+                results.push(tup);
             }
-            if bi.digits.len() <= 8 {
-                let mut buf = [0u8; 8];
-                buf[..bi.digits.len()].copy_from_slice(&bi.digits);
-                let mag = u64::from_le_bytes(buf);
-                let signed = if bi.sign == Sign::Negative {
-                    -i128::from(mag)
+            EtfWork::BuildList(count) => {
+                let mut acc = results.pop().ok_or(BifErr::BadArg)?;
+                let start = results.len().checked_sub(count).ok_or(BifErr::BadArg)?;
+                let elems = results.get(start..).ok_or(BifErr::BadArg)?;
+                for &elem in elems.iter().rev() {
+                    acc = heap.alloc_cons(elem, acc);
+                }
+                results.truncate(start);
+                results.push(acc);
+            }
+            EtfWork::BuildMap(pair_count) => {
+                let need = pair_count.checked_mul(2).ok_or(BifErr::SystemLimit)?;
+                let start = results.len().checked_sub(need).ok_or(BifErr::BadArg)?;
+                let mut raw_pairs = Vec::with_capacity(pair_count);
+                {
+                    let mut it = results.drain(start..);
+                    while let (Some(k), Some(v)) = (it.next(), it.next()) {
+                        raw_pairs.push((k, v));
+                    }
+                }
+                let map_w = if raw_pairs.len() <= 32 {
+                    alloc_flatmap_pairs_raw(heap, &raw_pairs).map_err(BifErr::from_heap_err)?
                 } else {
-                    i128::from(mag)
+                    let mut m = alloc_empty_hamt_raw(heap);
+                    for (k, v) in raw_pairs {
+                        m = map_put_raw(heap, m, k, v).map_err(BifErr::from_heap_err)?;
+                    }
+                    m
                 };
-                if (i128::from(SMALL_MIN)..=i128::from(SMALL_MAX)).contains(&signed) {
-                    return Ok(RawWord::small(signed as i64));
+                results.push(map_w);
+            }
+            EtfWork::Term(term, depth) => {
+                if depth > MAX_PG_TERM_DEPTH {
+                    return Err(BifErr::SystemLimit);
+                }
+                match term {
+                    EtfTerm::Nil => results.push(RawWord::NIL),
+                    EtfTerm::SmallInteger(v) => results.push(RawWord::small(i64::from(*v))),
+                    EtfTerm::Integer(v) => results.push(RawWord::small(i64::from(*v))),
+                    EtfTerm::BigInt(bi) => {
+                        let max_bytes = MAX_PG_BIGINT_LIMBS.saturating_mul(8);
+                        if bi.digits.len() > max_bytes {
+                            return Err(BifErr::SystemLimit);
+                        }
+                        if bi.digits.len() <= 8 {
+                            let mut buf = [0u8; 8];
+                            if let Some(dst) = buf.get_mut(..bi.digits.len()) {
+                                dst.copy_from_slice(&bi.digits);
+                            }
+                            let mag = u64::from_le_bytes(buf);
+                            let signed = if bi.sign == Sign::Negative {
+                                -i128::from(mag)
+                            } else {
+                                i128::from(mag)
+                            };
+                            if (i128::from(SMALL_MIN)..=i128::from(SMALL_MAX)).contains(&signed) {
+                                results.push(RawWord::small(signed as i64));
+                                continue;
+                            }
+                        }
+                        let limb_cap = bi.digits.len().div_ceil(8).max(1);
+                        let mut limbs = Vec::with_capacity(limb_cap);
+                        for chunk in bi.digits.chunks(8) {
+                            let mut buf = [0u8; 8];
+                            if let Some(dst) = buf.get_mut(..chunk.len()) {
+                                dst.copy_from_slice(chunk);
+                            }
+                            limbs.push(u64::from_le_bytes(buf));
+                        }
+                        while limbs.last() == Some(&0) && limbs.len() > 1 {
+                            limbs.pop();
+                        }
+                        results.push(from_sign_and_limbs(heap, bi.sign == Sign::Negative, &limbs));
+                    }
+                    EtfTerm::Float(f) => results.push(heap.alloc_float(f.value())),
+                    EtfTerm::Atom(a) => {
+                        let w = intern_erly_atom(atoms, a).map_err(|_| BifErr::SystemLimit)?;
+                        results.push(w);
+                    }
+                    EtfTerm::Binary(bytes) => {
+                        if bytes.len() > MAX_PG_CONTAINER_LEN * 16 {
+                            return Err(BifErr::SystemLimit);
+                        }
+                        results.push(alloc_binary_raw(heap, bytes));
+                    }
+                    EtfTerm::BitBinary(bb) => {
+                        let bytes = bb.bytes();
+                        let bin = alloc_binary_raw(heap, bytes);
+                        let bits = bb.bits_in_last_byte();
+                        if bits == 8 || bytes.is_empty() {
+                            results.push(bin);
+                        } else {
+                            let byte_len = bytes.len() - 1;
+                            let sb = dreamvm_core_heap::binary::alloc_sub_bin_raw(
+                                heap, bits, 0, bin, 0, byte_len,
+                            )
+                            .map_err(|_| BifErr::SystemLimit)?;
+                            results.push(sb);
+                        }
+                    }
+                    EtfTerm::Pid(pid) => {
+                        let id = erly_pid_to_identity(nodes, local_node, local_creation, pid);
+                        results.push(alloc_encoded_identity(heap, id));
+                    }
+                    EtfTerm::Port(port) => {
+                        let id = erly_port_to_identity(nodes, local_node, local_creation, port);
+                        results.push(alloc_encoded_identity(heap, id));
+                    }
+                    EtfTerm::Reference(r) => {
+                        let id = erly_ref_to_identity(nodes, local_node, local_creation, r)
+                            .map_err(|_| BifErr::BadArg)?;
+                        results.push(alloc_encoded_identity(heap, id));
+                    }
+                    EtfTerm::Tuple(elems) => {
+                        if elems.is_empty() {
+                            results.push(RawWord::EMPTY_TUPLE);
+                            continue;
+                        }
+                        if elems.len() > MAX_PG_CONTAINER_LEN {
+                            return Err(BifErr::SystemLimit);
+                        }
+                        stack.push(EtfWork::BuildTuple(elems.len()));
+                        for elem in elems.iter().rev() {
+                            stack.push(EtfWork::Term(elem, depth + 1));
+                        }
+                    }
+                    EtfTerm::List { elements, tail } => {
+                        if elements.len() > MAX_PG_CONTAINER_LEN {
+                            return Err(BifErr::SystemLimit);
+                        }
+                        stack.push(EtfWork::BuildList(elements.len()));
+                        stack.push(EtfWork::Term(tail, depth + 1));
+                        for elem in elements.iter().rev() {
+                            stack.push(EtfWork::Term(elem, depth + 1));
+                        }
+                    }
+                    EtfTerm::Map(pairs) => {
+                        if pairs.is_empty() {
+                            results.push(alloc_empty_hamt_raw(heap));
+                            continue;
+                        }
+                        if pairs.len() > MAX_PG_CONTAINER_LEN {
+                            return Err(BifErr::SystemLimit);
+                        }
+                        stack.push(EtfWork::BuildMap(pairs.len()));
+                        for (k, v) in pairs.iter().rev() {
+                            stack.push(EtfWork::Term(v, depth + 1));
+                            stack.push(EtfWork::Term(k, depth + 1));
+                        }
+                    }
+                    _ => return Err(BifErr::BadArg),
                 }
             }
-            let limb_cap = bi.digits.len().div_ceil(8).max(1);
-            let mut limbs = Vec::with_capacity(limb_cap);
-            for chunk in bi.digits.chunks(8) {
-                let mut buf = [0u8; 8];
-                buf[..chunk.len()].copy_from_slice(chunk);
-                limbs.push(u64::from_le_bytes(buf));
-            }
-            while limbs.last() == Some(&0) && limbs.len() > 1 {
-                limbs.pop();
-            }
-            Ok(from_sign_and_limbs(heap, bi.sign == Sign::Negative, &limbs))
         }
-        EtfTerm::Float(f) => Ok(heap.alloc_float(f.value())),
-        EtfTerm::Atom(a) => intern_erly_atom(atoms, a).map_err(|_| BifErr::SystemLimit),
-        EtfTerm::Binary(bytes) => {
-            if bytes.len() > MAX_PG_CONTAINER_LEN * 16 {
-                return Err(BifErr::SystemLimit);
-            }
-            Ok(alloc_binary_raw(heap, bytes))
-        }
-        EtfTerm::BitBinary(bb) => {
-            let bytes = bb.bytes();
-            let bin = alloc_binary_raw(heap, bytes);
-            let bits = bb.bits_in_last_byte();
-            if bits == 8 || bytes.is_empty() {
-                Ok(bin)
-            } else {
-                let byte_len = bytes.len() - 1;
-                dreamvm_core_heap::binary::alloc_sub_bin_raw(heap, bits, 0, bin, 0, byte_len)
-                    .map_err(|_| BifErr::SystemLimit)
-            }
-        }
-        EtfTerm::Pid(pid) => {
-            let id = erly_pid_to_identity(nodes, local_node, local_creation, pid);
-            Ok(alloc_encoded_identity(heap, id))
-        }
-        EtfTerm::Port(port) => {
-            let id = erly_port_to_identity(nodes, local_node, local_creation, port);
-            Ok(alloc_encoded_identity(heap, id))
-        }
-        EtfTerm::Reference(r) => {
-            let id = erly_ref_to_identity(nodes, local_node, local_creation, r)
-                .map_err(|_| BifErr::BadArg)?;
-            Ok(alloc_encoded_identity(heap, id))
-        }
-        EtfTerm::Tuple(elems) => {
-            if elems.is_empty() {
-                return Ok(RawWord::EMPTY_TUPLE);
-            }
-            if elems.len() > MAX_PG_CONTAINER_LEN {
-                return Err(BifErr::SystemLimit);
-            }
-            let mut raw_elems = Vec::with_capacity(elems.len());
-            for elem in elems {
-                raw_elems.push(etf_to_raw_word(
-                    heap,
-                    atoms,
-                    nodes,
-                    local_node,
-                    local_creation,
-                    elem,
-                    depth + 1,
-                )?);
-            }
-            Ok(heap.alloc_tuple(&raw_elems))
-        }
-        EtfTerm::List { elements, tail } => {
-            if elements.len() > MAX_PG_CONTAINER_LEN {
-                return Err(BifErr::SystemLimit);
-            }
-            let mut raw_elems = Vec::with_capacity(elements.len());
-            for elem in elements {
-                raw_elems.push(etf_to_raw_word(
-                    heap,
-                    atoms,
-                    nodes,
-                    local_node,
-                    local_creation,
-                    elem,
-                    depth + 1,
-                )?);
-            }
-            let mut acc = etf_to_raw_word(
-                heap,
-                atoms,
-                nodes,
-                local_node,
-                local_creation,
-                tail,
-                depth + 1,
-            )?;
-            for elem in raw_elems.into_iter().rev() {
-                acc = heap.alloc_cons(elem, acc);
-            }
-            Ok(acc)
-        }
-        EtfTerm::Map(pairs) => {
-            if pairs.is_empty() {
-                return Ok(alloc_empty_hamt_raw(heap));
-            }
-            if pairs.len() > MAX_PG_CONTAINER_LEN {
-                return Err(BifErr::SystemLimit);
-            }
-            let mut raw_pairs = Vec::with_capacity(pairs.len());
-            for (k, v) in pairs {
-                let rk =
-                    etf_to_raw_word(heap, atoms, nodes, local_node, local_creation, k, depth + 1)?;
-                let rv =
-                    etf_to_raw_word(heap, atoms, nodes, local_node, local_creation, v, depth + 1)?;
-                raw_pairs.push((rk, rv));
-            }
-            if raw_pairs.len() <= 32 {
-                alloc_flatmap_pairs_raw(heap, &raw_pairs).map_err(BifErr::from_heap_err)
-            } else {
-                let mut m = alloc_empty_hamt_raw(heap);
-                for (k, v) in raw_pairs {
-                    m = map_put_raw(heap, m, k, v).map_err(BifErr::from_heap_err)?;
-                }
-                Ok(m)
-            }
-        }
-        _ => Err(BifErr::BadArg),
     }
+
+    results.pop().ok_or(BifErr::BadArg)
 }
 
 /// Writes a slice of [`ErlPid`] directly into `BifCtx<'call>` young space (automatic `OverflowScratch` spill)
@@ -1842,7 +1979,7 @@ fn pg_monitor_impl<'call>(
     BifRet::ok(env.ctx.brand_raw(tup))
 }
 
-/// `pg:demonitor/2` -> `ok | false`
+/// `pg:demonitor/2` -> `ok`
 pub fn cbif_pg_demonitor_2<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
@@ -1853,7 +1990,7 @@ pub fn cbif_pg_demonitor_2<'call>(
     pg_demonitor_impl(env, arg0.raw(), arg1.raw())
 }
 
-/// `pg:demonitor/1` -> `ok | false`
+/// `pg:demonitor/1` -> `ok`
 pub fn cbif_pg_demonitor_1<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
@@ -1880,9 +2017,11 @@ fn pg_demonitor_impl<'call>(
         Ok(r) => r,
         Err(e) => return BifRet::err(e),
     };
-    match service.execute_demonitor(&scope, ref_) {
-        Ok(true) => BifRet::ok(BifVal::atom(ATOM_OK)),
-        Ok(false) => BifRet::ok(BifVal::atom(ATOM_FALSE)),
+    // OTP 29 `pg:demonitor/1,2` (`pg.erl:350` + `data_publisher:flush_join_leave_messages`)
+    // always returns `ok` (even if already demonitored or unknown `Ref`) and flushes any
+    // pending `{Ref, join | leave, Group, Pids}` messages from the caller's inbox.
+    match service.execute_demonitor(&scope, env.self_pid, ref_) {
+        Ok(_) => BifRet::ok(BifVal::atom(ATOM_OK)),
         Err(e) => BifRet::err(e),
     }
 }
@@ -2042,133 +2181,91 @@ fn pg_which_groups_impl<'call>(
     BifRet::ok(env.ctx.brand_raw(acc))
 }
 
+/// Flushes unread `{Ref(mon_ref_id), join | leave, Group, Pids}` notifications already folded
+/// into `actor`'s mailbox (`pg:demonitor/1,2` `flush_join_leave_messages` semantics).
+pub fn flush_pg_notifications_in_actor(
+    actor: &mut Actor,
+    atoms: &AtomTable,
+    mon_ref_id: u64,
+) -> usize {
+    let join_atom = RawWord::atom(atoms.intern("join"));
+    let leave_atom = RawWord::atom(atoms.intern("leave"));
+    let mut removed = 0usize;
+    let mut abs_idx = actor.hot.msg_head as usize;
+    while let Some(&msg) = actor.exec.mailbox.entries.get(abs_idx) {
+        let cur_head = actor.hot.msg_head as usize;
+        if abs_idx < cur_head {
+            abs_idx = cur_head;
+            continue;
+        }
+        let is_match = if msg.tag() == TAG_TUPLE {
+            actor
+                .exec
+                .heap
+                .with_turn_read(msg, |read, _| {
+                    let s = read.space_slice(msg.0);
+                    let idx = msg.ptr_index();
+                    let hdr = s.get(idx)?.0;
+                    if (hdr & HDR_SUBTAG_MASK) != HDR_TUPLE || RawWord::header_payload(hdr) != 4 {
+                        return Some(false);
+                    }
+                    let kind_w = *s.get(idx + 2)?;
+                    if kind_w != join_atom && kind_w != leave_atom {
+                        return Some(false);
+                    }
+                    let ref_w = *s.get(idx + 1)?;
+                    if ref_w.tag() != TAG_BOXED {
+                        return Some(false);
+                    }
+                    let rs = read.space_slice(ref_w.0);
+                    let r_idx = ref_w.ptr_index();
+                    if (rs.get(r_idx)?.0 & HDR_SUBTAG_MASK) != HDR_LOCAL_REF {
+                        return Some(false);
+                    }
+                    Some(rs.get(r_idx + 1)?.0 == mon_ref_id)
+                })
+                .flatten()
+                .unwrap_or(false)
+        } else {
+            false
+        };
+        if is_match {
+            let mut cur = (abs_idx - cur_head) as u32;
+            actor
+                .exec
+                .mailbox
+                .remove_at_cursor(&mut actor.hot.msg_head, &mut cur);
+            removed += 1;
+        }
+        abs_idx += 1;
+    }
+    removed
+}
+
 /// Suppresses unused import warnings for `flush_monitor_down_from_mailbox` while keeping the hook available.
 #[doc(hidden)]
-pub fn flush_pg_monitor_down_in_actor(
-    actor: &mut dreamvm_core_actor::Actor,
-    mon_ref_id: u64,
-) -> bool {
+pub fn flush_pg_monitor_down_in_actor(actor: &mut Actor, mon_ref_id: u64) -> bool {
     flush_monitor_down_from_mailbox(actor, mon_ref_id)
 }
 
 // ============================================================================
-// Static `CORE_PG_BIF_TABLE` + `CorePgBifRegistry` + `CoreBifRegistration`
+// Single-Source `CORE_PG_BIF_TABLE` + `CorePgBifRegistry` + `CoreBifRegistration`
 // ============================================================================
 
-/// Static zero-`dyn` table of Next-Gen `pg:*` BIF entrypoints.
-pub static CORE_PG_BIF_TABLE: &[CoreBifEntry] = &[
-    CoreBifEntry {
-        module: "pg",
-        name: "join",
-        arity: 2,
-        func: cbif_pg_join_2,
-    },
-    CoreBifEntry {
-        module: "pg",
-        name: "join",
-        arity: 3,
-        func: cbif_pg_join_3,
-    },
-    CoreBifEntry {
-        module: "pg",
-        name: "leave",
-        arity: 2,
-        func: cbif_pg_leave_2,
-    },
-    CoreBifEntry {
-        module: "pg",
-        name: "leave",
-        arity: 3,
-        func: cbif_pg_leave_3,
-    },
-    CoreBifEntry {
-        module: "pg",
-        name: "monitor_scope",
-        arity: 0,
-        func: cbif_pg_monitor_scope_0,
-    },
-    CoreBifEntry {
-        module: "pg",
-        name: "monitor_scope",
-        arity: 1,
-        func: cbif_pg_monitor_scope_1,
-    },
-    CoreBifEntry {
-        module: "pg",
-        name: "monitor",
-        arity: 1,
-        func: cbif_pg_monitor_1,
-    },
-    CoreBifEntry {
-        module: "pg",
-        name: "monitor",
-        arity: 2,
-        func: cbif_pg_monitor_2,
-    },
-    CoreBifEntry {
-        module: "pg",
-        name: "demonitor",
-        arity: 1,
-        func: cbif_pg_demonitor_1,
-    },
-    CoreBifEntry {
-        module: "pg",
-        name: "demonitor",
-        arity: 2,
-        func: cbif_pg_demonitor_2,
-    },
-    CoreBifEntry {
-        module: "pg",
-        name: "get_members",
-        arity: 1,
-        func: cbif_pg_get_members_1,
-    },
-    CoreBifEntry {
-        module: "pg",
-        name: "get_members",
-        arity: 2,
-        func: cbif_pg_get_members_2,
-    },
-    CoreBifEntry {
-        module: "pg",
-        name: "get_local_members",
-        arity: 1,
-        func: cbif_pg_get_local_members_1,
-    },
-    CoreBifEntry {
-        module: "pg",
-        name: "get_local_members",
-        arity: 2,
-        func: cbif_pg_get_local_members_2,
-    },
-    CoreBifEntry {
-        module: "pg",
-        name: "which_groups",
-        arity: 0,
-        func: cbif_pg_which_groups_0,
-    },
-    CoreBifEntry {
-        module: "pg",
-        name: "which_groups",
-        arity: 1,
-        func: cbif_pg_which_groups_1,
-    },
-    CoreBifEntry {
-        module: "pg",
-        name: "which_local_groups",
-        arity: 0,
-        func: cbif_pg_which_local_groups_0,
-    },
-    CoreBifEntry {
-        module: "pg",
-        name: "which_local_groups",
-        arity: 1,
-        func: cbif_pg_which_local_groups_1,
-    },
-];
-
-macro_rules! submit_core_pg_bifs {
+macro_rules! declare_core_pg_bifs {
     ($(($name:expr, $arity:expr, $cost:expr, $func:ident)),* $(,)?) => {
+        /// Static zero-`dyn` table of Next-Gen `pg:*` BIF entrypoints.
+        pub static CORE_PG_BIF_TABLE: &[CoreBifEntry] = &[
+            $(
+                CoreBifEntry {
+                    module: "pg",
+                    name: $name,
+                    arity: $arity,
+                    func: $func,
+                },
+            )*
+        ];
+
         $(
             inventory::submit! {
                 CoreBifRegistration {
@@ -2188,7 +2285,7 @@ macro_rules! submit_core_pg_bifs {
     };
 }
 
-submit_core_pg_bifs!(
+declare_core_pg_bifs!(
     ("join", 2, 3, cbif_pg_join_2),
     ("join", 3, 3, cbif_pg_join_3),
     ("leave", 2, 3, cbif_pg_leave_2),

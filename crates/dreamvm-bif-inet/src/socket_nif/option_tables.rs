@@ -533,7 +533,7 @@ pub(super) const PLAIN_SCTP_OPTIONS: &[PlainOpt] = &[
 ];
 
 /// Options under `IPPROTO_SCTP` defined in OTP's table without NIF getters/setters (opt=0).
-pub(super) const UNIMPLEMENTED_SCTP_OPTIONS: &[&str] = &[
+pub(crate) const UNIMPLEMENTED_SCTP_OPTIONS: &[&str] = &[
     "auth_active_key",
     "auth_chunk",
     "auth_delete_key",
@@ -562,7 +562,7 @@ pub(super) const TCP_CONGESTION_NAME_MAX: usize = 16;
 ///
 /// The order is the one `socket:supports(options)` reports, and the same list
 /// drives `supports/2` and `is_supported/2`.
-pub(super) const OPTION_LEVELS: &[(&str, &[PlainOpt])] = &[
+pub(crate) const OPTION_LEVELS: &[(&str, &[PlainOpt])] = &[
     ("socket", PLAIN_SOCKET_OPTIONS),
     ("ip", PLAIN_IP_OPTIONS),
     ("ipv6", PLAIN_IPV6_OPTIONS),
@@ -635,7 +635,7 @@ pub(super) const STRUCTURED_SCTP_OPTIONS: &[&str] = &[
     "status",
 ];
 
-pub(super) const STRUCTURED_OPTIONS: &[(&str, &[&str])] = &[
+pub(crate) const STRUCTURED_OPTIONS: &[(&str, &[&str])] = &[
     ("socket", &["domain", "linger", "protocol", "type"]),
     ("ip", STRUCTURED_IP_OPTIONS),
     (
@@ -662,6 +662,17 @@ pub(crate) fn find_plain_option(level: &str, name: &str) -> Option<&'static Plai
                 .iter()
                 .find(|option| option.hosted && option.name == name)
         })
+}
+
+/// Look up a plain kernel option by its numeric `(sys_level, sys_opt)` pair.
+pub(crate) fn find_plain_option_by_numbers(
+    sys_level: libc::c_int,
+    sys_opt: libc::c_int,
+) -> Option<&'static PlainOpt> {
+    OPTION_LEVELS
+        .iter()
+        .flat_map(|(_, options)| options.iter())
+        .find(|option| option.hosted && option.sys_level == sys_level && option.sys_opt == sys_opt)
 }
 
 /// Every option name this host serves at `level`, in `socket:supports/2` order.

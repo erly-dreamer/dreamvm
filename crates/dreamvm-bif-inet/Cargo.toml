@@ -47,6 +47,7 @@ libc = "0.2"
 nix = { version = "0.31", features = ["feature", "net", "uio"] }
 
 [dev-dependencies]
+dreamvm-core-actor = { workspace = true }
 dreamvm-etf = { path = "../dreamvm-etf" }
 dreamvm-gc = { path = "../dreamvm-gc" }
 dreamvm-test-toolchain = { path = "../dreamvm-test-toolchain" }

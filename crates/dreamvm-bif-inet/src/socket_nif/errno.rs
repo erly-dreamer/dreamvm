@@ -205,7 +205,7 @@ pub(crate) fn io_reason(e: &io::Error) -> &'static str {
 }
 
 #[cfg(target_os = "linux")]
-pub(super) const MSG_FLAG_TABLE: &[(&str, i32)] = &[
+pub(crate) const MSG_FLAG_TABLE: &[(&str, i32)] = &[
     ("cmsg_cloexec", libc::MSG_CMSG_CLOEXEC),
     ("confirm", libc::MSG_CONFIRM),
     ("ctrunc", libc::MSG_CTRUNC),
@@ -226,7 +226,7 @@ pub(super) const MSG_FLAG_TABLE: &[(&str, i32)] = &[
 ];
 
 #[cfg(not(target_os = "linux"))]
-const MSG_FLAG_TABLE: &[(&str, i32)] = &[
+pub(crate) const MSG_FLAG_TABLE: &[(&str, i32)] = &[
     ("cmsg_cloexec", 0),
     ("confirm", 0),
     ("ctrunc", 0),

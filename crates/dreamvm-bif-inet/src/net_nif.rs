@@ -1477,7 +1477,7 @@ fn selected_build_ifaddr_flags<'build>(
     Ok(list)
 }
 
-fn selected_hatype_name(value: u16) -> Option<&'static str> {
+pub(crate) fn selected_hatype_name(value: u16) -> Option<&'static str> {
     match value {
         libc::ARPHRD_NETROM => Some("netrom"),
         libc::ARPHRD_ETHER => Some("ether"),
@@ -1504,7 +1504,7 @@ fn selected_hatype_name(value: u16) -> Option<&'static str> {
     }
 }
 
-fn selected_pkttype_name(value: u8) -> Option<&'static str> {
+pub(crate) fn selected_pkttype_name(value: u8) -> Option<&'static str> {
     match value {
         libc::PACKET_HOST => Some("host"),
         libc::PACKET_BROADCAST => Some("broadcast"),
