@@ -668,3 +668,14 @@ therefore preserves VM capabilities without marking a tracee as the caller.
 Canonical Port callback-document scalars use the same identity projection and
 portable hash law as bounded Port nodes. Semantic comparison uses the shared
 qualified document view; wire export uses the original Port identity.
+
+`core_rustler` provides a direct zero-staging Rustler execution, resource, and
+`serde` bridge backed by `dreamvm-core-bif` and `ColdResourceTable`: an
+eight-byte `Copy` `CoreEnv`, sixteen-byte `Copy` `CoreTerm`, call-pinned binary
+slices, zero-copy `OwnedBinary::release` handoff for off-heap binaries,
+`KeepGuard`-backed `CoreResourceArc` destructors and process monitors, staged
+`on_load` resource transactions with allocation-veto rollback, detached
+`DirtyCpu`/`DirtyIo` worker slabs with dead-caller discard, and direct
+`Serializer`/`Deserializer` traversal. `#[nif]` and `init!` emit companion
+`CoreBifRegistration` and `CoreRustlerModuleInit` descriptors so unchanged
+Rustler crates register into both runtime dispatch tables without source edits.

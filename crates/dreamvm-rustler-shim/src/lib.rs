@@ -456,5 +456,8 @@ impl std::fmt::Debug for Error {
 #[doc(hidden)]
 pub mod __private;
 
+#[doc(hidden)]
+pub mod core_rustler;
+
 #[cfg(test)]
 mod tests;

@@ -1210,3 +1210,11 @@ the timer crate owns the detached receipt and does not depend on resources.
 The scheduler applies the request only on its stamped wheel home; the
 recipient fold retains the answer until original suspension completion.
 A closed answer channel is not proof that the original wheel has retired.
+
+`core_resource` bridges typed `CoreResource<T>`, `NifResource` registry
+queries, owner-down callbacks, and `CaughtDispatch` panic containment directly
+onto `dreamvm-core-heap`'s generational `ColdResourceTable` and two-word
+`HDR_COLD_HANDLE` boxed slots without importing `dreamvm-term`. Active Rust
+`KeepGuard` leases defer finalizer execution past GC retirement until the last
+Rust handle drops, and queued destructors and owner-down callbacks drain
+outside table locks under `catch_unwind`.

@@ -53,8 +53,8 @@ pub mod __private {
     pub use erly_symbols::Atom;
 
     pub use crate::core_codec::{
-        BeamDecode, BeamEncode, CachedAtomKey, CoreDecodeError, CoreEncodeError,
-        FlatMapFieldCache, TermSink, TurnDecoder,
+        BeamDecode, BeamEncode, CachedAtomKey, CoreDecodeError, CoreEncodeError, FlatMapFieldCache,
+        TermSink, TurnDecoder,
     };
     pub use dreamvm_core_word::{BrandWord, RawWord};
 

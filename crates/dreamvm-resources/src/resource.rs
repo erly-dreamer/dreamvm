@@ -489,7 +489,9 @@ impl<T: ResourceState> Resource<T> {
         if id.kind != dreamvm_core_heap::cold_resources::ColdKind::Resource {
             return Err(ResourceError::AlreadyClosed);
         }
-        if let Some(keep_arc) = table.get_resource_arc::<ResourceInner<T>>(id.slot_idx, id.generation) {
+        if let Some(keep_arc) =
+            table.get_resource_arc::<ResourceInner<T>>(id.slot_idx, id.generation)
+        {
             return Ok(Self {
                 inner: Arc::clone(keep_arc.as_arc()),
             });

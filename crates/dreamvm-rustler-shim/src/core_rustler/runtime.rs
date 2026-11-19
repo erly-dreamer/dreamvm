@@ -1,0 +1,1367 @@
+//! Execution, resource-lifecycle, module-load staging, and dirty-worker runtime
+//! for [`crate::core_rustler`].
+
+use core::any::{Any, TypeId};
+use core::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrd};
+use std::sync::{Arc, LazyLock, Mutex, RwLock, Weak};
+use std::thread::JoinHandle;
+
+use dreamvm_core_bif::nif_rustler_bridge::{
+    DetachedArena, DetachedTermSlab, ResourceTableRef, with_nif_env,
+};
+use dreamvm_core_bif::{BifCtx, BifErr, BifRet, BifVal, CoreBifRegistration};
+use dreamvm_core_heap::cold_resources::{
+    ResourceArc as ColdResourceArc, ResourceMonitor, SharedColdResourceTable,
+};
+use dreamvm_core_word::{ATOM_BADARG, ATOM_ERROR, AtomTable, RawWord};
+use dreamvm_resources::CaughtDispatch;
+
+use super::{
+    BridgeHolder, CoreArcPinArena, CoreEnvFrame, Decoder, Encoder, Env, ErasedBridge, Error,
+    LocalPid, Monitor, NifResult, Resource, ResourceArc, ResourceInitError, SchedulerFlags, Term,
+};
+
+static NEXT_CORE_DOMAIN_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_CORE_MONITOR_ID: AtomicU64 = AtomicU64::new(1);
+static PROBE_DOMAIN: LazyLock<Arc<CoreResourceDomain>> =
+    LazyLock::new(CoreResourceDomain::with_bootstrap_atoms);
+
+std::thread_local! {
+    static ACTIVE_RESOURCE_DOMAIN: RefCell<Option<Arc<CoreResourceDomain>>> = const { RefCell::new(None) };
+    static RESOURCE_CALLBACK_DEPTH: Cell<usize> = const { Cell::new(0) };
+}
+
+pub(crate) fn current_core_resource_domain() -> Option<Arc<CoreResourceDomain>> {
+    ACTIVE_RESOURCE_DOMAIN.with(|slot| slot.borrow().clone())
+}
+
+pub(crate) fn in_core_resource_callback() -> bool {
+    RESOURCE_CALLBACK_DEPTH.with(|d| d.get() != 0)
+}
+
+struct DomainScopeGuard(Option<Arc<CoreResourceDomain>>);
+
+impl Drop for DomainScopeGuard {
+    fn drop(&mut self) {
+        let prev = self.0.take();
+        ACTIVE_RESOURCE_DOMAIN.with(|slot| {
+            *slot.borrow_mut() = prev;
+        });
+    }
+}
+
+/// Install `domain` as the active [`CoreResourceDomain`] on the current thread for `body`.
+pub fn with_core_resource_domain<R>(
+    domain: &Arc<CoreResourceDomain>,
+    body: impl FnOnce() -> R,
+) -> R {
+    let prev = ACTIVE_RESOURCE_DOMAIN.with(|slot| slot.borrow_mut().replace(Arc::clone(domain)));
+    let _guard = DomainScopeGuard(prev);
+    body()
+}
+
+struct CallbackDepthGuard;
+
+impl Drop for CallbackDepthGuard {
+    fn drop(&mut self) {
+        RESOURCE_CALLBACK_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+    }
+}
+
+fn with_core_resource_callback<R>(body: impl FnOnce() -> R) -> R {
+    RESOURCE_CALLBACK_DEPTH.with(|d| d.set(d.get().saturating_add(1)));
+    let _guard = CallbackDepthGuard;
+    body()
+}
+
+// ============================================================================
+// Erased & Typed Resource Holders (`0` locks on `Deref`, `destructor(self, env)` on final drop)
+// ============================================================================
+
+/// Type-erased cold resource wrapper stored inside `SharedColdResourceTable`.
+pub struct CoreErasedResource {
+    pub(crate) domain_id: u64,
+    pub(crate) type_id: TypeId,
+    pub(crate) holder: Arc<dyn Any + Send + Sync>,
+}
+
+pub(crate) struct CoreResHolder<T: Resource> {
+    value: Option<T>,
+    pub(crate) domain: Weak<CoreResourceDomain>,
+}
+
+impl<T: Resource> CoreResHolder<T> {
+    #[inline(always)]
+    pub(crate) fn get(&self) -> Option<&T> {
+        self.value.as_ref()
+    }
+}
+
+impl<T: Resource> Drop for CoreResHolder<T> {
+    fn drop(&mut self) {
+        if !T::IMPLEMENTS_DESTRUCTOR {
+            return;
+        }
+        let Some(val) = self.value.take() else {
+            return;
+        };
+        if let Some(domain) = self.domain.upgrade() {
+            domain.enqueue_destructor(Box::new(move |env| {
+                val.destructor(env);
+            }));
+        }
+    }
+}
+
+type DownRunnerFn =
+    for<'a> fn(holder: &'a (dyn Any + Send + Sync), env: Env<'a>, pid: LocalPid, monitor: Monitor);
+
+fn run_typed_down<'a, T: Resource>(
+    holder: &'a (dyn Any + Send + Sync),
+    env: Env<'a>,
+    pid: LocalPid,
+    monitor: Monitor,
+) {
+    if let Some(typed) = holder.downcast_ref::<CoreResHolder<T>>()
+        && let Some(val) = typed.get()
+    {
+        val.down(env, pid, monitor);
+    }
+}
+
+#[derive(Clone, Copy)]
+struct RegisteredTypeMeta {
+    type_id: TypeId,
+}
+
+impl RegisteredTypeMeta {
+    fn of<T: Resource>() -> Self {
+        Self {
+            type_id: TypeId::of::<T>(),
+        }
+    }
+}
+
+struct ActiveProcessMonitor {
+    monitor: Monitor,
+    target_pid: RawWord,
+    weak_holder: Weak<dyn Any + Send + Sync>,
+    down_runner: DownRunnerFn,
+}
+
+enum PendingCoreResourceCallback {
+    Down {
+        holder: Arc<dyn Any + Send + Sync>,
+        down_runner: DownRunnerFn,
+        pid: LocalPid,
+        monitor: Monitor,
+    },
+    Destructor(Box<dyn FnOnce(Env<'_>) + Send>),
+}
+
+/// Summary returned by [`CoreResourceDomain::drain_callbacks`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CoreCallbackDrainReport {
+    /// Number of `Resource::down` callbacks executed without panicking.
+    pub down_callbacks_ran: usize,
+    /// Number of `Resource::destructor` callbacks executed without panicking.
+    pub destructors_ran: usize,
+    /// Number of callbacks isolated by `catch_unwind`.
+    pub panicked_callbacks: usize,
+}
+
+type CallbackSendHook = Box<dyn FnMut(RawWord, DetachedTermSlab) -> bool + Send>;
+
+/// Per-VM cold-resource, process-liveness, and callback-drain domain backed by
+/// [`SharedColdResourceTable`].
+pub struct CoreResourceDomain {
+    domain_id: u64,
+    /// Canonical `AtomTable` for this VM domain.
+    pub atoms: Arc<AtomTable>,
+    /// Underlying generational `SharedColdResourceTable` (`HDR_COLD_HANDLE`).
+    pub table: Arc<SharedColdResourceTable>,
+    registered_types: RwLock<HashMap<TypeId, RegisteredTypeMeta>>,
+    activated_modules: RwLock<HashMap<String, u64>>,
+    live_pids: RwLock<HashSet<RawWord>>,
+    registered_names: RwLock<HashMap<String, RawWord>>,
+    monitors: Mutex<HashMap<u64, ActiveProcessMonitor>>,
+    pending_callbacks: Mutex<VecDeque<PendingCoreResourceCallback>>,
+    callback_outbox: Mutex<Vec<(RawWord, DetachedTermSlab)>>,
+    callback_send_hook: Mutex<Option<CallbackSendHook>>,
+}
+
+impl CoreResourceDomain {
+    /// Create a fresh `CoreResourceDomain` sharing `atoms` and `table`.
+    pub fn new(atoms: Arc<AtomTable>, table: Arc<SharedColdResourceTable>) -> Arc<Self> {
+        Arc::new(Self {
+            domain_id: NEXT_CORE_DOMAIN_ID.fetch_add(1, AtomicOrd::Relaxed),
+            atoms,
+            table,
+            registered_types: RwLock::new(HashMap::new()),
+            activated_modules: RwLock::new(HashMap::new()),
+            live_pids: RwLock::new(HashSet::new()),
+            registered_names: RwLock::new(HashMap::new()),
+            monitors: Mutex::new(HashMap::new()),
+            pending_callbacks: Mutex::new(VecDeque::new()),
+            callback_outbox: Mutex::new(Vec::new()),
+            callback_send_hook: Mutex::new(None),
+        })
+    }
+
+    /// Create a standalone `CoreResourceDomain` with bootstrap atoms and a fresh `SharedColdResourceTable`.
+    pub fn with_bootstrap_atoms() -> Arc<Self> {
+        Self::new(
+            Arc::new(AtomTable::with_bootstrap()),
+            Arc::new(SharedColdResourceTable::new()),
+        )
+    }
+
+    /// Unique domain identifier for VM-membership checks.
+    #[inline(always)]
+    pub const fn domain_id(&self) -> u64 {
+        self.domain_id
+    }
+
+    /// Directly commit resource type `T` (convenience helper for tests without `init!`).
+    pub fn register_resource_type<T: Resource>(&self) {
+        let meta = RegisteredTypeMeta::of::<T>();
+        self.registered_types
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(meta.type_id, meta);
+    }
+
+    /// Return `true` when resource type `T` has been committed in this domain.
+    pub fn is_resource_type_registered<T: Resource>(&self) -> bool {
+        self.registered_types
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&TypeId::of::<T>())
+    }
+
+    /// Return the committed module load generation for `module`, if activated.
+    pub fn committed_module_generation(&self, module: &str) -> Option<u64> {
+        self.activated_modules
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(module)
+            .copied()
+    }
+
+    /// Mark `pid_raw` as a live process in this domain and return its [`LocalPid`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if `pid_raw` is not an immediate local pid word.
+    pub fn register_live_pid(&self, pid_raw: RawWord) -> LocalPid {
+        let pid = LocalPid::from_raw_in_domain(pid_raw, self.domain_id);
+        self.live_pids
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(pid_raw);
+        pid
+    }
+
+    /// Bind `name` to a live `pid_raw` for `Env::whereis_pid`.
+    pub fn register_process_name(&self, name: impl Into<String>, pid_raw: RawWord) {
+        let _ = self.register_live_pid(pid_raw);
+        self.registered_names
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(name.into(), pid_raw);
+    }
+
+    /// Install an optional custom delivery sink for `Env::send` inside resource callbacks.
+    pub fn set_callback_send_hook(&self, hook: Option<CallbackSendHook>) {
+        *self
+            .callback_send_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = hook;
+    }
+
+    /// Take all messages sent from resource callbacks when using the default outbox.
+    pub fn take_callback_outbox(&self) -> Vec<(RawWord, DetachedTermSlab)> {
+        core::mem::take(
+            &mut *self
+                .callback_outbox
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        )
+    }
+
+    /// Check whether `pid_raw` is currently registered as alive in this domain.
+    pub fn is_pid_alive(&self, pid_raw: RawWord) -> bool {
+        self.live_pids
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&pid_raw)
+    }
+
+    pub(crate) fn whereis_name(&self, name: &str) -> Option<RawWord> {
+        self.registered_names
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(name)
+            .copied()
+    }
+
+    pub(crate) fn send_from_callback(&self, target_pid: RawWord, slab: DetachedTermSlab) -> bool {
+        if !self.is_pid_alive(target_pid) {
+            return false;
+        }
+        if let Some(hook) = self
+            .callback_send_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+        {
+            return hook(target_pid, slab);
+        }
+        self.callback_outbox
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((target_pid, slab));
+        true
+    }
+
+    /// Notify this domain that `pid_raw` has exited, queueing `Resource::down` callbacks
+    /// for all still-live resources monitoring `pid_raw`.
+    pub fn notify_process_exit(&self, pid_raw: RawWord) {
+        self.live_pids
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&pid_raw);
+        self.registered_names
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|_, v| *v != pid_raw);
+
+        let fired: Vec<ActiveProcessMonitor> = {
+            let mut map = self.monitors.lock().unwrap_or_else(|e| e.into_inner());
+            let ids: Vec<u64> = map
+                .iter()
+                .filter_map(|(&id, m)| (m.target_pid == pid_raw).then_some(id))
+                .collect();
+            ids.into_iter().filter_map(|id| map.remove(&id)).collect()
+        };
+
+        let dead_pid = LocalPid {
+            raw: pid_raw,
+            domain_id: self.domain_id,
+        };
+        let mut queue = self
+            .pending_callbacks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for entry in fired {
+            if let Some(holder) = entry.weak_holder.upgrade() {
+                queue.push_back(PendingCoreResourceCallback::Down {
+                    holder,
+                    down_runner: entry.down_runner,
+                    pid: dead_pid,
+                    monitor: entry.monitor,
+                });
+            }
+        }
+    }
+
+    pub(crate) fn alloc_resource_arc<T: Resource>(self: &Arc<Self>, data: T) -> ResourceArc<T> {
+        let is_registered = self.is_resource_type_registered::<T>();
+        assert!(
+            is_registered,
+            "ResourceArc::new requires `{}` to be registered in CoreResourceDomain",
+            core::any::type_name::<T>()
+        );
+        let typed = Arc::new(CoreResHolder {
+            value: Some(data),
+            domain: Arc::downgrade(self),
+        });
+        let dyn_holder: Arc<dyn Any + Send + Sync> = Arc::clone(&typed) as _;
+        let erased = Arc::new(CoreErasedResource {
+            domain_id: self.domain_id,
+            type_id: TypeId::of::<T>(),
+            holder: dyn_holder,
+        });
+        let (_id, cold) = self.table.alloc_resource_arc(erased, None);
+        ResourceArc { cold, typed }
+    }
+
+    pub(crate) fn monitor_process<T: Resource>(
+        &self,
+        cold: &ColdResourceArc<CoreErasedResource>,
+        typed: &Arc<CoreResHolder<T>>,
+        pid: &LocalPid,
+    ) -> Option<Monitor> {
+        if !T::IMPLEMENTS_DOWN || pid.domain_id != self.domain_id || !self.is_pid_alive(pid.raw) {
+            return None;
+        }
+        self.monitor_process_checked::<T>(cold, typed, pid)
+    }
+
+    pub(crate) fn monitor_process_checked<T: Resource>(
+        &self,
+        cold: &ColdResourceArc<CoreErasedResource>,
+        typed: &Arc<CoreResHolder<T>>,
+        pid: &LocalPid,
+    ) -> Option<Monitor> {
+        let handle = cold.handle()?;
+        let mon_id = NEXT_CORE_MONITOR_ID.fetch_add(1, AtomicOrd::Relaxed);
+        let ref_raw = RawWord::small(mon_id as i64);
+        if !self.table.add_monitor(
+            handle.slot_idx,
+            handle.generation,
+            ResourceMonitor {
+                pid_raw: pid.raw,
+                ref_raw,
+            },
+        ) {
+            return None;
+        }
+        let monitor = Monitor { id: mon_id, handle };
+        let weak_any: Weak<dyn Any + Send + Sync> = Arc::downgrade(typed) as _;
+        self.monitors
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                mon_id,
+                ActiveProcessMonitor {
+                    monitor,
+                    target_pid: pid.raw,
+                    weak_holder: weak_any,
+                    down_runner: run_typed_down::<T>,
+                },
+            );
+        // Re-check liveness after insertion so concurrent exit cannot miss `down`.
+        if !self.is_pid_alive(pid.raw) {
+            self.notify_process_exit(pid.raw);
+        }
+        Some(monitor)
+    }
+
+    pub(crate) fn demonitor_process(
+        &self,
+        cold: &ColdResourceArc<CoreErasedResource>,
+        monitor: &Monitor,
+    ) -> bool {
+        let Some(handle) = cold.handle() else {
+            return false;
+        };
+        if handle != monitor.handle {
+            return false;
+        }
+        self.monitors
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&monitor.id)
+            .is_some()
+    }
+
+    fn enqueue_destructor(&self, dtor: Box<dyn FnOnce(Env<'_>) + Send>) {
+        self.pending_callbacks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push_back(PendingCoreResourceCallback::Destructor(dtor));
+    }
+
+    fn pop_pending_callback(&self) -> Option<PendingCoreResourceCallback> {
+        self.pending_callbacks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop_front()
+    }
+
+    /// Iteratively drain all retired resources in `SharedColdResourceTable` and execute
+    /// queued `Resource::down` and `Resource::destructor` callbacks inside `CaughtDispatch`,
+    /// `with_scheduler_thread`, and `catch_unwind` using a fresh process-independent `Env<'_>`.
+    pub fn drain_callbacks(self: &Arc<Self>) -> CoreCallbackDrainReport {
+        let mut report = CoreCallbackDrainReport::default();
+        let _caught = CaughtDispatch::new();
+
+        loop {
+            let table_stats = self.table.drain_finalizers();
+            report.panicked_callbacks += table_stats.panicked_destructors;
+            if !table_stats.monitors_fired.is_empty() {
+                let mut map = self.monitors.lock().unwrap_or_else(|e| e.into_inner());
+                for fired in &table_stats.monitors_fired {
+                    if let Some(id) = fired.ref_raw.as_small() {
+                        map.remove(&(id as u64));
+                    }
+                }
+            }
+
+            let Some(cb) = self.pop_pending_callback() else {
+                if self.table.pending_count() == 0 {
+                    break;
+                }
+                continue;
+            };
+
+            let res = with_core_resource_domain(self, || {
+                dreamvm_bif_traits::scheduler_thread::with_scheduler_thread(|| {
+                    with_core_resource_callback(|| {
+                        let mut arena = DetachedArena::with_atoms_and_resources(
+                            Arc::clone(&self.atoms),
+                            Arc::clone(&self.table),
+                        );
+                        catch_unwind(AssertUnwindSafe(|| {
+                            arena.run(|bridge_env| {
+                                let holder = BridgeHolder { bridge: bridge_env };
+                                let frame = CoreEnvFrame {
+                                    bridge: &holder,
+                                    atoms: &self.atoms,
+                                    arc_pins: CoreArcPinArena::new(),
+                                    ctx: RefCell::new(CoreCallContext {
+                                        domain_id: self.domain_id,
+                                        caller_pid: None,
+                                        is_dirty: false,
+                                        domain: Some(self.as_ref()),
+                                        host: None,
+                                        staging: None,
+                                    }),
+                                };
+                                let env = Env(&frame);
+                                match cb {
+                                    PendingCoreResourceCallback::Down {
+                                        holder,
+                                        down_runner,
+                                        pid,
+                                        monitor,
+                                    } => {
+                                        let pinned = frame.arc_pins.pin_any(holder);
+                                        down_runner(pinned, env, pid, monitor);
+                                        true
+                                    }
+                                    PendingCoreResourceCallback::Destructor(dtor) => {
+                                        dtor(env);
+                                        false
+                                    }
+                                }
+                            })
+                        }))
+                    })
+                })
+            });
+
+            match res {
+                Ok(true) => report.down_callbacks_ran += 1,
+                Ok(false) => report.destructors_ran += 1,
+                Err(_) => report.panicked_callbacks += 1,
+            }
+        }
+
+        report
+    }
+}
+
+// ============================================================================
+// Process Host Capability & `CoreCallContext<'a>`
+// ============================================================================
+
+/// Process-bound runtime operations exposed to `Env<'a>` during normal, dirty, or load calls.
+pub trait CoreProcessHost {
+    /// Return the calling process's immediate `RawWord` pid, if any.
+    fn self_pid(&self) -> Option<RawWord>;
+    /// Return `true` when `pid` is currently alive in this VM.
+    fn is_process_alive(&self, pid: RawWord) -> bool;
+    /// Resolve a registered process name to its `RawWord` pid.
+    fn whereis_name(&self, name: &str) -> Option<RawWord>;
+    /// Deliver `slab` (`SPACE_DETACHED`) to `target_pid`, returning `false` if dead/rejected.
+    fn send_slab(&mut self, target_pid: RawWord, slab: DetachedTermSlab) -> bool;
+    /// Charge `percent_1_to_100` (`40` reductions per percent) and report budget exhaustion.
+    fn consume_timeslice_percent(&mut self, percent_1_to_100: u32) -> bool;
+}
+
+pub(crate) trait CoreHostOps {
+    fn is_process_alive(&self, pid: RawWord) -> bool;
+    fn whereis_name(&self, name: &str) -> Option<RawWord>;
+    fn send_slab(&self, target_pid: RawWord, slab: DetachedTermSlab) -> bool;
+    fn consume_timeslice_percent(&self, percent_1_to_100: u32) -> bool;
+}
+
+struct HostRefAdapter<'h>(RefCell<&'h mut dyn CoreProcessHost>);
+
+impl CoreHostOps for HostRefAdapter<'_> {
+    #[inline]
+    fn is_process_alive(&self, pid: RawWord) -> bool {
+        self.0.borrow().is_process_alive(pid)
+    }
+
+    #[inline]
+    fn whereis_name(&self, name: &str) -> Option<RawWord> {
+        self.0.borrow().whereis_name(name)
+    }
+
+    #[inline]
+    fn send_slab(&self, target_pid: RawWord, slab: DetachedTermSlab) -> bool {
+        self.0.borrow_mut().send_slab(target_pid, slab)
+    }
+
+    #[inline]
+    fn consume_timeslice_percent(&self, percent_1_to_100: u32) -> bool {
+        self.0
+            .borrow_mut()
+            .consume_timeslice_percent(percent_1_to_100)
+    }
+}
+
+/// Standalone [`CoreProcessHost`] backed by a [`CoreResourceDomain`] for direct tests and actors.
+pub struct SimpleCoreProcessHost {
+    domain: Arc<CoreResourceDomain>,
+    caller_pid: Option<RawWord>,
+    reductions_remaining: u32,
+    delivered: Vec<(RawWord, DetachedTermSlab)>,
+}
+
+impl SimpleCoreProcessHost {
+    /// Construct a host for `caller_pid` with `reductions_budget` (`4_000` = 100% timeslice).
+    pub fn new(
+        domain: Arc<CoreResourceDomain>,
+        caller_pid: Option<RawWord>,
+        reductions_budget: u32,
+    ) -> Self {
+        if let Some(pid) = caller_pid {
+            let _ = domain.register_live_pid(pid);
+        }
+        Self {
+            domain,
+            caller_pid,
+            reductions_remaining: reductions_budget,
+            delivered: Vec::new(),
+        }
+    }
+
+    /// Remaining reduction budget after NIF execution.
+    #[inline(always)]
+    pub const fn reductions_remaining(&self) -> u32 {
+        self.reductions_remaining
+    }
+
+    /// Take all messages delivered via `Env::send` during the call.
+    pub fn take_delivered(&mut self) -> Vec<(RawWord, DetachedTermSlab)> {
+        core::mem::take(&mut self.delivered)
+    }
+}
+
+impl CoreProcessHost for SimpleCoreProcessHost {
+    #[inline]
+    fn self_pid(&self) -> Option<RawWord> {
+        self.caller_pid
+    }
+
+    #[inline]
+    fn is_process_alive(&self, pid: RawWord) -> bool {
+        self.domain.is_pid_alive(pid)
+    }
+
+    #[inline]
+    fn whereis_name(&self, name: &str) -> Option<RawWord> {
+        self.domain.whereis_name(name)
+    }
+
+    fn send_slab(&mut self, target_pid: RawWord, slab: DetachedTermSlab) -> bool {
+        if let Some(caller) = self.caller_pid
+            && !self.domain.is_pid_alive(caller)
+        {
+            return false;
+        }
+        if !self.domain.is_pid_alive(target_pid) {
+            return false;
+        }
+        self.delivered.push((target_pid, slab));
+        true
+    }
+
+    fn consume_timeslice_percent(&mut self, percent_1_to_100: u32) -> bool {
+        let charge = percent_1_to_100.saturating_mul(40);
+        self.reductions_remaining = self.reductions_remaining.saturating_sub(charge);
+        self.reductions_remaining == 0
+    }
+}
+
+pub(crate) struct CoreResourceStagingTx {
+    staged: HashMap<TypeId, RegisteredTypeMeta>,
+}
+
+impl CoreResourceStagingTx {
+    fn new() -> Self {
+        Self {
+            staged: HashMap::new(),
+        }
+    }
+
+    pub(crate) fn register_type<T: Resource>(&mut self) -> Result<(), ResourceInitError> {
+        let meta = RegisteredTypeMeta::of::<T>();
+        if self.staged.contains_key(&meta.type_id) {
+            return Err(ResourceInitError);
+        }
+        self.staged.insert(meta.type_id, meta);
+        Ok(())
+    }
+}
+
+pub(crate) struct CoreCallContext<'a> {
+    pub(crate) domain_id: u64,
+    pub(crate) caller_pid: Option<RawWord>,
+    pub(crate) is_dirty: bool,
+    pub(crate) domain: Option<&'a CoreResourceDomain>,
+    pub(crate) host: Option<&'a dyn CoreHostOps>,
+    pub(crate) staging: Option<CoreResourceStagingTx>,
+}
+
+// ============================================================================
+// `init!` `on_load` Staging & Rollback (`CoreModuleNifLoader`)
+// ============================================================================
+
+/// Reason why a module's `init!` `on_load` transaction rolled back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CoreOnLoadRejection {
+    /// The `load` callback returned `false`.
+    ReturnedFalse,
+    /// The `load` callback panicked.
+    Panicked,
+    /// `ResourceArc::new` was attempted inside `load` (even if caught!).
+    ResourceAllocationVetoed,
+    /// Duplicate pre-staged resource type registration failed.
+    DuplicateResourceRegistration,
+}
+
+/// Transactional `init!` `on_load` runner staging resource registrations and rolling
+/// back cleanly on `false`, panic, or `ResourceArc::new` allocation veto.
+pub struct CoreModuleNifLoader {
+    module: String,
+    prestaged: Vec<RegisteredTypeMeta>,
+}
+
+impl CoreModuleNifLoader {
+    /// Begin configuring an `on_load` transaction for `module`.
+    pub fn new(module: impl Into<String>) -> Self {
+        Self {
+            module: module.into(),
+            prestaged: Vec::new(),
+        }
+    }
+
+    /// Pre-stage an automatic `#[resource_impl]` type `T` into this module's load transaction.
+    #[must_use]
+    pub fn with_resource_type<T: Resource>(mut self) -> Self {
+        self.prestaged.push(RegisteredTypeMeta::of::<T>());
+        self
+    }
+
+    /// Execute `load(env, load_info)` against `domain` and `host`.
+    ///
+    /// On `Ok(generation)`, all pre-staged and `env.register::<T>()` resource types
+    /// are committed atomically to `domain`. On `Err(reason)`, all staged resource
+    /// types are discarded while messages already sent via `env.send` remain intact.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreOnLoadRejection`] when `load` returns `false`, panics,
+    /// attempts `ResourceArc::new`, or registers a duplicate resource type.
+    pub fn run_on_load(
+        self,
+        domain: &Arc<CoreResourceDomain>,
+        host: &mut dyn CoreProcessHost,
+        load_info_builder: impl for<'a> FnOnce(Env<'a>) -> Term<'a>,
+        load: impl for<'a> FnOnce(Env<'a>, Term<'a>) -> bool,
+    ) -> Result<u64, CoreOnLoadRejection> {
+        let mut tx = CoreResourceStagingTx::new();
+        for meta in self.prestaged {
+            if tx.staged.insert(meta.type_id, meta).is_some() {
+                return Err(CoreOnLoadRejection::DuplicateResourceRegistration);
+            }
+        }
+
+        let caller_pid = host.self_pid();
+        let host_adapter = HostRefAdapter(RefCell::new(host));
+        let host_ops: &dyn CoreHostOps = &host_adapter;
+        let mut arena = DetachedArena::with_atoms_and_resources(
+            Arc::clone(&domain.atoms),
+            Arc::clone(&domain.table),
+        );
+
+        let mut committed_tx: Option<CoreResourceStagingTx> = None;
+        let outcome = catch_unwind(AssertUnwindSafe(|| {
+            crate::init_resource_allocation::with_scope(|| {
+                dreamvm_bif_traits::scheduler_thread::with_scheduler_thread(|| {
+                    arena.run(|bridge_env| {
+                        let holder = BridgeHolder { bridge: bridge_env };
+                        let frame = CoreEnvFrame {
+                            bridge: &holder,
+                            atoms: &domain.atoms,
+                            arc_pins: CoreArcPinArena::new(),
+                            ctx: RefCell::new(CoreCallContext {
+                                domain_id: domain.domain_id,
+                                caller_pid,
+                                is_dirty: false,
+                                domain: Some(domain.as_ref()),
+                                host: Some(host_ops),
+                                staging: Some(tx),
+                            }),
+                        };
+                        let env = Env(&frame);
+                        let info = load_info_builder(env);
+                        let accepted = load(env, info);
+                        committed_tx = frame.ctx.borrow_mut().staging.take();
+                        accepted
+                    })
+                })
+            })
+        }));
+
+        let Ok((accepted, allocation_violated)) = outcome else {
+            return Err(CoreOnLoadRejection::Panicked);
+        };
+        if allocation_violated {
+            return Err(CoreOnLoadRejection::ResourceAllocationVetoed);
+        }
+        if !accepted {
+            return Err(CoreOnLoadRejection::ReturnedFalse);
+        }
+
+        if let Some(final_tx) = committed_tx {
+            let mut reg = domain
+                .registered_types
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            for (tid, meta) in final_tx.staged {
+                reg.insert(tid, meta);
+            }
+        }
+        let mut mods = domain
+            .activated_modules
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let next_gen = mods.get(&self.module).copied().unwrap_or(0) + 1;
+        mods.insert(self.module, next_gen);
+        Ok(next_gen)
+    }
+}
+
+// ============================================================================
+// Normal Synchronous NIF Execution (`BifCtx<'call>` -> `BifRet<'call>` in `%rax`)
+// ============================================================================
+
+#[inline]
+const fn map_raise_atom_to_bif_err(name: &str) -> BifErr {
+    match name.as_bytes() {
+        b"badarg" => BifErr::BadArg,
+        b"badarity" => BifErr::BadArity,
+        b"badmap" => BifErr::BadMap,
+        b"badkey" => BifErr::BadKey,
+        b"system_limit" => BifErr::SystemLimit,
+        b"badarith" => BifErr::BadArith,
+        _ => BifErr::BadArg,
+    }
+}
+
+/// Run a synchronous `core_rustler` NIF directly on `BifCtx<'call>`, returning
+/// single-register `BifRet<'call>` in `%rax` (`0` `sret` spills, `0` `TermDocument`s).
+pub fn run_core_nif<'call>(
+    ctx: &mut BifCtx<'call>,
+    domain: &Arc<CoreResourceDomain>,
+    host: Option<&mut dyn CoreProcessHost>,
+    args: &[BifVal<'call>],
+    nif_fn: impl for<'a> FnOnce(Env<'a>, &[Term<'a>]) -> NifResult<Term<'a>>,
+) -> BifRet<'call> {
+    let mut unused_exc = None;
+    run_core_nif_with_exception(ctx, domain, host, args, &mut unused_exc, nif_fn)
+}
+
+/// Extended synchronous `core_rustler` NIF runner also recording custom raised
+/// atoms/terms (`RaiseAtom`, `RaiseTerm`, or `nif_panicked`) in `raised_out`.
+pub fn run_core_nif_with_exception<'call>(
+    ctx: &mut BifCtx<'call>,
+    domain: &Arc<CoreResourceDomain>,
+    host: Option<&mut dyn CoreProcessHost>,
+    args: &[BifVal<'call>],
+    raised_out: &mut Option<RawWord>,
+    nif_fn: impl for<'a> FnOnce(Env<'a>, &[Term<'a>]) -> NifResult<Term<'a>>,
+) -> BifRet<'call> {
+    *raised_out = None;
+    let caller_pid = host.as_ref().and_then(|h| h.self_pid());
+    let host_adapter = host.map(|h| HostRefAdapter(RefCell::new(h)));
+    let host_ops: Option<&dyn CoreHostOps> = host_adapter
+        .as_ref()
+        .map(|adapter| adapter as &dyn CoreHostOps);
+
+    with_core_resource_domain(domain, || {
+        dreamvm_bif_traits::scheduler_thread::with_scheduler_thread(|| {
+            with_nif_env(
+                ctx,
+                &domain.atoms,
+                ResourceTableRef::Shared(&domain.table),
+                caller_pid,
+                |bridge_env| {
+                    let holder = BridgeHolder { bridge: bridge_env };
+                    let frame = CoreEnvFrame {
+                        bridge: &holder,
+                        atoms: &domain.atoms,
+                        arc_pins: CoreArcPinArena::new(),
+                        ctx: RefCell::new(CoreCallContext {
+                            domain_id: domain.domain_id,
+                            caller_pid,
+                            is_dirty: false,
+                            domain: Some(domain.as_ref()),
+                            host: host_ops,
+                            staging: None,
+                        }),
+                    };
+                    let env = Env(&frame);
+                    let res = catch_unwind(AssertUnwindSafe(|| {
+                        if args.len() <= 8 {
+                            let mut stack = [Term {
+                                env,
+                                raw: RawWord::nil(),
+                            }; 8];
+                            for (dst, src) in stack.iter_mut().zip(args.iter()) {
+                                dst.raw = src.raw();
+                            }
+                            let slice = stack.get(..args.len()).unwrap_or(&[]);
+                            nif_fn(env, slice)
+                        } else {
+                            let vec_args: Vec<Term<'_>> =
+                                args.iter().map(|a| Term { env, raw: a.raw() }).collect();
+                            nif_fn(env, &vec_args)
+                        }
+                    }));
+
+                    match res {
+                        Ok(Ok(term)) => {
+                            if holder.bridge.is_badarg_marked() {
+                                BifRet::err(BifErr::BadArg)
+                            } else {
+                                BifRet::ok(BifVal::from_raw_unchecked_call(term.raw))
+                            }
+                        }
+                        Ok(Err(Error::BadArg)) => BifRet::err(BifErr::BadArg),
+                        Ok(Err(err)) => lower_core_nif_err(env, &holder, raised_out, err),
+                        Err(_) => lower_core_nif_panic(&domain.atoms, raised_out),
+                    }
+                },
+            )
+        })
+    })
+}
+
+#[cold]
+#[inline(never)]
+fn lower_core_nif_err<'call>(
+    env: Env<'_>,
+    holder: &BridgeHolder<'_>,
+    raised_out: &mut Option<RawWord>,
+    err: Error,
+) -> BifRet<'call> {
+    match err {
+        Error::BadArg => BifRet::err(BifErr::BadArg),
+        Error::Atom(name) => {
+            if holder.bridge.is_badarg_marked() {
+                BifRet::err(BifErr::BadArg)
+            } else {
+                match holder.bridge.intern_atom(name) {
+                    Ok(a) => BifRet::ok(BifVal::atom(a.as_u32())),
+                    Err(_) => BifRet::err(BifErr::BadArg),
+                }
+            }
+        }
+        Error::Term(enc) => {
+            let payload = enc.encode(env);
+            if holder.bridge.is_badarg_marked() {
+                BifRet::err(BifErr::BadArg)
+            } else {
+                let tup = holder.tuple2_raw(RawWord::atom(ATOM_ERROR), payload.raw);
+                BifRet::ok(BifVal::from_raw_unchecked_call(tup))
+            }
+        }
+        Error::RaiseAtom(name) => match holder.bridge.intern_atom(name) {
+            Ok(a) => {
+                *raised_out = Some(RawWord::atom(a.as_u32()));
+                BifRet::err(map_raise_atom_to_bif_err(name))
+            }
+            Err(_) => {
+                *raised_out = Some(RawWord::atom(ATOM_BADARG));
+                BifRet::err(BifErr::BadArg)
+            }
+        },
+        Error::RaiseTerm(enc) => {
+            let payload = enc.encode(env);
+            if holder.bridge.is_badarg_marked() {
+                *raised_out = Some(RawWord::atom(ATOM_BADARG));
+            } else {
+                *raised_out = Some(payload.raw);
+            }
+            BifRet::err(BifErr::BadArg)
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn lower_core_nif_panic<'call>(
+    atoms: &AtomTable,
+    raised_out: &mut Option<RawWord>,
+) -> BifRet<'call> {
+    let id = atoms.intern("nif_panicked");
+    *raised_out = Some(RawWord::atom(id));
+    BifRet::err(BifErr::BadArg)
+}
+
+// ============================================================================
+// `DirtyCpu` / `DirtyIo` Off-Scheduler Execution & Caller-Death Safety
+// ============================================================================
+
+/// Detached completion value produced on an off-scheduler dirty worker thread.
+pub enum DirtyCoreNifOutcome {
+    /// Normal value returned in a self-contained `SPACE_DETACHED` slab.
+    Return(DetachedTermSlab),
+    /// Explicit `Error::BadArg`.
+    BadArg,
+    /// Explicit `Error::RaiseAtom(name)` interned in `AtomTable`.
+    RaiseAtom {
+        /// Interned atom index.
+        atom_id: u32,
+        /// Mapped fast `BifErr` code.
+        err: BifErr,
+    },
+    /// Explicit `Error::RaiseTerm` frozen into a `SPACE_DETACHED` slab.
+    RaiseTerm(DetachedTermSlab),
+    /// Caught Rust panic (`error:nif_panicked`).
+    Panicked,
+}
+
+/// Result of resuming a completed [`DirtyCoreNifOutcome`] on the caller scheduler.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DirtyResumeStatus<'call> {
+    /// Caller was alive and received the `BifRet<'call>` outcome on its heap.
+    Delivered(BifRet<'call>),
+    /// Caller died (`exit(Pid, kill)` / exited before completion); detached slab
+    /// and any retained `RefcBin` / `ResourceArc` handles were dropped safely inside
+    /// [`CaughtDispatch`].
+    CallerDeadDiscarded,
+}
+
+/// Detach `args` from `ctx` on the scheduler thread and spawn a `DirtyCpu` or `DirtyIo`
+/// worker thread executing `nif_fn` over a worker-local `DetachedArena`.
+///
+/// # Panics
+///
+/// Panics if `flags` is `SchedulerFlags::Normal` or if OS thread creation fails.
+pub fn spawn_dirty_core_nif<'call, F>(
+    flags: SchedulerFlags,
+    ctx: &mut BifCtx<'call>,
+    domain: &Arc<CoreResourceDomain>,
+    caller_pid: Option<RawWord>,
+    args: &[BifVal<'call>],
+    nif_fn: F,
+) -> JoinHandle<DirtyCoreNifOutcome>
+where
+    F: for<'a> FnOnce(Env<'a>, &[Term<'a>]) -> NifResult<Term<'a>> + Send + 'static,
+{
+    let thread_tag = match flags {
+        SchedulerFlags::DirtyCpu => "dream-dirty-cpu",
+        SchedulerFlags::DirtyIo => "dream-dirty-io",
+        SchedulerFlags::Normal => panic!("spawn_dirty_core_nif requires DirtyCpu or DirtyIo"),
+    };
+
+    let detached_args: Result<Vec<DetachedTermSlab>, ()> = with_nif_env(
+        ctx,
+        &domain.atoms,
+        ResourceTableRef::Shared(&domain.table),
+        caller_pid,
+        |bridge_env| {
+            let mut slabs = Vec::with_capacity(args.len());
+            for arg in args {
+                let mut staging = DetachedArena::with_atoms_and_resources(
+                    Arc::clone(&domain.atoms),
+                    Arc::clone(&domain.table),
+                );
+                let saved = staging
+                    .save(bridge_env.brand_raw(arg.raw()))
+                    .map_err(|_| ())?;
+                let slab = staging.extract_detached(&saved).map_err(|_| ())?;
+                slabs.push(slab);
+            }
+            Ok(slabs)
+        },
+    );
+
+    let domain = Arc::clone(domain);
+    std::thread::Builder::new()
+        .name(thread_tag.to_owned())
+        .spawn(move || {
+            let _caught = CaughtDispatch::new();
+            let Ok(arg_slabs) = detached_args else {
+                return DirtyCoreNifOutcome::BadArg;
+            };
+            with_core_resource_domain(&domain, || {
+                dreamvm_bif_traits::scheduler_thread::with_scheduler_thread(|| {
+                    let mut worker_arena = DetachedArena::with_atoms_and_resources(
+                        Arc::clone(&domain.atoms),
+                        Arc::clone(&domain.table),
+                    );
+                    enum StagedDirtyResult {
+                        Return(dreamvm_core_bif::nif_rustler_bridge::SavedTerm),
+                        BadArg,
+                        RaiseAtom(u32, BifErr),
+                        RaiseTerm(dreamvm_core_bif::nif_rustler_bridge::SavedTerm),
+                        Panicked,
+                    }
+                    let staged = worker_arena.run(|bridge_env| {
+                        let holder = BridgeHolder { bridge: bridge_env };
+                        let frame = CoreEnvFrame {
+                            bridge: &holder,
+                            atoms: &domain.atoms,
+                            arc_pins: CoreArcPinArena::new(),
+                            ctx: RefCell::new(CoreCallContext {
+                                domain_id: domain.domain_id,
+                                caller_pid,
+                                is_dirty: true,
+                                domain: Some(domain.as_ref()),
+                                host: None,
+                                staging: None,
+                            }),
+                        };
+                        let env = Env(&frame);
+                        let mut terms = Vec::with_capacity(arg_slabs.len());
+                        for slab in &arg_slabs {
+                            let Ok(nif_t) = slab.copy_into_env(bridge_env) else {
+                                return StagedDirtyResult::BadArg;
+                            };
+                            terms.push(Term {
+                                env,
+                                raw: nif_t.raw(),
+                            });
+                        }
+                        let res = catch_unwind(AssertUnwindSafe(|| nif_fn(env, &terms)));
+                        match res {
+                            Ok(Ok(term)) => {
+                                if bridge_env.is_badarg_marked() {
+                                    StagedDirtyResult::BadArg
+                                } else {
+                                    match bridge_env.save(bridge_env.brand_raw(term.raw)) {
+                                        Ok(s) => StagedDirtyResult::Return(s),
+                                        Err(_) => StagedDirtyResult::BadArg,
+                                    }
+                                }
+                            }
+                            Ok(Err(Error::BadArg)) => StagedDirtyResult::BadArg,
+                            Ok(Err(Error::Atom(name))) => {
+                                if bridge_env.is_badarg_marked() {
+                                    StagedDirtyResult::BadArg
+                                } else {
+                                    match bridge_env.intern_atom(name) {
+                                        Ok(a) => match bridge_env.save(a.to_term(bridge_env)) {
+                                            Ok(s) => StagedDirtyResult::Return(s),
+                                            Err(_) => StagedDirtyResult::BadArg,
+                                        },
+                                        Err(_) => StagedDirtyResult::BadArg,
+                                    }
+                                }
+                            }
+                            Ok(Err(Error::Term(enc))) => {
+                                let payload = enc.encode(env);
+                                if bridge_env.is_badarg_marked() {
+                                    StagedDirtyResult::BadArg
+                                } else {
+                                    let tup =
+                                        holder.tuple2_raw(RawWord::atom(ATOM_ERROR), payload.raw);
+                                    match bridge_env.save(bridge_env.brand_raw(tup)) {
+                                        Ok(s) => StagedDirtyResult::Return(s),
+                                        Err(_) => StagedDirtyResult::BadArg,
+                                    }
+                                }
+                            }
+                            Ok(Err(Error::RaiseAtom(name))) => match bridge_env.intern_atom(name) {
+                                Ok(a) => StagedDirtyResult::RaiseAtom(
+                                    a.as_u32(),
+                                    map_raise_atom_to_bif_err(name),
+                                ),
+                                Err(_) => StagedDirtyResult::BadArg,
+                            },
+                            Ok(Err(Error::RaiseTerm(enc))) => {
+                                let payload = enc.encode(env);
+                                if bridge_env.is_badarg_marked() {
+                                    StagedDirtyResult::BadArg
+                                } else {
+                                    match bridge_env.save(bridge_env.brand_raw(payload.raw)) {
+                                        Ok(s) => StagedDirtyResult::RaiseTerm(s),
+                                        Err(_) => StagedDirtyResult::BadArg,
+                                    }
+                                }
+                            }
+                            Err(_) => StagedDirtyResult::Panicked,
+                        }
+                    });
+                    drop(arg_slabs);
+                    let out = match staged {
+                        StagedDirtyResult::Return(s) => match worker_arena.extract_detached(&s) {
+                            Ok(slab) => DirtyCoreNifOutcome::Return(slab),
+                            Err(_) => DirtyCoreNifOutcome::BadArg,
+                        },
+                        StagedDirtyResult::BadArg => DirtyCoreNifOutcome::BadArg,
+                        StagedDirtyResult::RaiseAtom(atom_id, err) => {
+                            DirtyCoreNifOutcome::RaiseAtom { atom_id, err }
+                        }
+                        StagedDirtyResult::RaiseTerm(s) => {
+                            match worker_arena.extract_detached(&s) {
+                                Ok(slab) => DirtyCoreNifOutcome::RaiseTerm(slab),
+                                Err(_) => DirtyCoreNifOutcome::BadArg,
+                            }
+                        }
+                        StagedDirtyResult::Panicked => DirtyCoreNifOutcome::Panicked,
+                    };
+                    worker_arena.clear();
+                    out
+                })
+            })
+        })
+        .expect("spawning dirty NIF worker thread succeeded")
+}
+
+/// Resume a completed [`DirtyCoreNifOutcome`] onto `ctx` if `caller_alive` is `true`,
+/// or safely discard the detached slab inside [`CaughtDispatch`] if the caller died.
+pub fn resume_dirty_core_nif_on_caller<'call>(
+    ctx: &mut BifCtx<'call>,
+    domain: &Arc<CoreResourceDomain>,
+    caller_alive: bool,
+    outcome: DirtyCoreNifOutcome,
+    raised_out: &mut Option<RawWord>,
+) -> DirtyResumeStatus<'call> {
+    *raised_out = None;
+    if !caller_alive {
+        {
+            let _caught = CaughtDispatch::new();
+            drop(outcome);
+        }
+        let _ = domain.drain_callbacks();
+        return DirtyResumeStatus::CallerDeadDiscarded;
+    }
+
+    let ret = match outcome {
+        DirtyCoreNifOutcome::Return(slab) => with_nif_env(
+            ctx,
+            &domain.atoms,
+            ResourceTableRef::Shared(&domain.table),
+            None,
+            |bridge_env| match slab.copy_into_env(bridge_env) {
+                Ok(term) => BifRet::ok(BifVal::from_raw_unchecked_call(term.raw())),
+                Err(_) => BifRet::err(BifErr::BadArg),
+            },
+        ),
+        DirtyCoreNifOutcome::BadArg => BifRet::err(BifErr::BadArg),
+        DirtyCoreNifOutcome::RaiseAtom { atom_id, err } => {
+            *raised_out = Some(RawWord::atom(atom_id));
+            BifRet::err(err)
+        }
+        DirtyCoreNifOutcome::RaiseTerm(slab) => with_nif_env(
+            ctx,
+            &domain.atoms,
+            ResourceTableRef::Shared(&domain.table),
+            None,
+            |bridge_env| {
+                if let Ok(term) = slab.copy_into_env(bridge_env) {
+                    *raised_out = Some(term.raw());
+                } else {
+                    *raised_out = Some(RawWord::atom(ATOM_BADARG));
+                }
+                BifRet::err(BifErr::BadArg)
+            },
+        ),
+        DirtyCoreNifOutcome::Panicked => {
+            let id = domain.atoms.intern("nif_panicked");
+            *raised_out = Some(RawWord::atom(id));
+            BifRet::err(BifErr::BadArg)
+        }
+    };
+    DirtyResumeStatus::Delivered(ret)
+}
+
+/// Scheduling and caller-liveness options for [`run_dirty_core_nif`].
+#[derive(Clone, Copy, Debug)]
+pub struct DirtyCallOpts {
+    /// `DirtyCpu` or `DirtyIo` scheduling class.
+    pub flags: SchedulerFlags,
+    /// Optional calling process pid word.
+    pub caller_pid: Option<RawWord>,
+    /// Whether the calling process is still alive when the worker completes.
+    pub caller_alive_on_resume: bool,
+}
+
+/// Convenience end-to-end helper running a dirty NIF on a worker thread and resuming on `ctx`.
+pub fn run_dirty_core_nif<'call, F>(
+    opts: DirtyCallOpts,
+    ctx: &mut BifCtx<'call>,
+    domain: &Arc<CoreResourceDomain>,
+    args: &[BifVal<'call>],
+    raised_out: &mut Option<RawWord>,
+    nif_fn: F,
+) -> DirtyResumeStatus<'call>
+where
+    F: for<'a> FnOnce(Env<'a>, &[Term<'a>]) -> NifResult<Term<'a>> + Send + 'static,
+{
+    let handle = spawn_dirty_core_nif(opts.flags, ctx, domain, opts.caller_pid, args, nif_fn);
+    let outcome = handle.join().unwrap_or(DirtyCoreNifOutcome::Panicked);
+    resume_dirty_core_nif_on_caller(
+        ctx,
+        domain,
+        opts.caller_alive_on_resume,
+        outcome,
+        raised_out,
+    )
+}
+
+// ============================================================================
+// Dual-Registered `CoreBifRegistration` & `CoreRustlerModuleInit` Lookup
+// ============================================================================
+
+/// Look up a `CoreBifRegistration` emitted by `#[rustler::nif]` or `#[bif]` by `(module, function, arity)`.
+pub fn lookup_registered_core_bif(
+    module: &str,
+    function: &str,
+    arity: u32,
+) -> Option<&'static CoreBifRegistration> {
+    inventory::iter::<CoreBifRegistration>
+        .into_iter()
+        .find(|reg| reg.module == module && reg.function == function && reg.arity == arity)
+}
+
+/// Look up a `CoreRustlerModuleInit` emitted by `rustler::init!` by `module`.
+pub fn lookup_registered_core_rustler_init(
+    module: &str,
+) -> Option<&'static crate::__private::CoreRustlerModuleInit> {
+    inventory::iter::<crate::__private::CoreRustlerModuleInit>
+        .into_iter()
+        .find(|entry| entry.module == module)
+}
+
+// ============================================================================
+// Non-Generic `--emit=asm` Verification Probe (`0` `sret`, `0` `panic_bounds_check`)
+// ============================================================================
+
+/// Non-generic `--emit=asm` probe decoding two `i64` terms through `core_rustler::Decoder`,
+/// computing `x.checked_add(y)`, encoding through `core_rustler::Encoder`, and returning
+/// single-register `BifRet<'call>` in `%rax` (`0` `sret` spills, `0` `panic_bounds_check`).
+#[inline(never)]
+pub fn core_rustler_add_i64_probe<'call>(
+    ctx: &mut BifCtx<'call>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let Some(&[a0, a1]) = args.first_chunk::<2>() else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    if args.len() != 2 {
+        return BifRet::err(BifErr::BadArg);
+    }
+    run_core_nif(ctx, &PROBE_DOMAIN, None, &[a0, a1], |env, nif_args| {
+        let Some(&[t0, t1]) = nif_args.first_chunk::<2>() else {
+            return Err(Error::BadArg);
+        };
+        let x = i64::decode(t0)?;
+        let y = i64::decode(t1)?;
+        let sum = x.checked_add(y).ok_or(Error::BadArg)?;
+        Ok(sum.encode(env))
+    })
+}

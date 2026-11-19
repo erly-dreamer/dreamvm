@@ -170,9 +170,9 @@ fn beam_encode_enum_body(data: &syn::DataEnum) -> syn::Result<TokenStream2> {
                 let bindings: Vec<Ident> = (0..unnamed.unnamed.len())
                     .map(|i| format_ident!("__field_{i}"))
                     .collect();
-                let vals = bindings.iter().map(|b| {
-                    quote!(dreamvm_nif::__private::BeamEncode::encode_beam(#b, __sink)?)
-                });
+                let vals = bindings
+                    .iter()
+                    .map(|b| quote!(dreamvm_nif::__private::BeamEncode::encode_beam(#b, __sink)?));
                 arms.push(quote! {
                     Self::#v_ident(#(#bindings),*) => {
                         static __TAG: dreamvm_nif::__private::CachedAtomKey =
@@ -191,9 +191,9 @@ fn beam_encode_enum_body(data: &syn::DataEnum) -> syn::Result<TokenStream2> {
                     .map(|f| f.ident.clone().expect("named field"))
                     .collect();
                 if attrs.tuple {
-                    let vals = bindings.iter().map(|b| {
-                        quote!(dreamvm_nif::__private::BeamEncode::encode_beam(#b, __sink)?)
-                    });
+                    let vals = bindings.iter().map(
+                        |b| quote!(dreamvm_nif::__private::BeamEncode::encode_beam(#b, __sink)?),
+                    );
                     arms.push(quote! {
                         Self::#v_ident { #(#bindings),* } => {
                             static __TAG: dreamvm_nif::__private::CachedAtomKey =
@@ -273,9 +273,10 @@ pub(crate) fn expand_beam_decode(
         &quote!(dreamvm_nif::__private::BeamDecode<'__beam_dec>),
         true,
     )?;
-    generics
-        .params
-        .insert(0, syn::GenericParam::Lifetime(LifetimeParam::new(dec_lt.clone())));
+    generics.params.insert(
+        0,
+        syn::GenericParam::Lifetime(LifetimeParam::new(dec_lt.clone())),
+    );
     if !orig_lifetimes.is_empty() {
         let where_clause = generics.make_where_clause();
         for lt in &orig_lifetimes {
@@ -475,10 +476,7 @@ fn beam_decode_named_map_fields(
     Ok((quote!(#(#stmts)*), field_inits))
 }
 
-fn beam_decode_enum_body(
-    data: &syn::DataEnum,
-    turn_lt: &Lifetime,
-) -> syn::Result<TokenStream2> {
+fn beam_decode_enum_body(data: &syn::DataEnum, turn_lt: &Lifetime) -> syn::Result<TokenStream2> {
     validate_unique_variant_tags(&data.variants)?;
     let mut unit_checks = Vec::new();
     let mut tuple_checks = Vec::new();

@@ -7,9 +7,12 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use dreamvm_core_heap::cold_resources::{ColdResourceTable, ResourceMonitor, SharedColdResourceTable};
+use dreamvm_core_heap::cold_resources::{
+    ColdResourceTable, ResourceMonitor, SharedColdResourceTable,
+};
 use dreamvm_core_heap::region::RegionOwner;
 use dreamvm_core_word::RawWord;
+use dreamvm_resources::Resource;
 use dreamvm_resources::core_resource::{
     CoreOnOwnerDown, CorePid, CoreResource, CoreResourceOwner, CoreResourceOwnerRegistry,
     CoreResourceTypeRegistry, NifResource, ResourceError, ResourceOwnerError, ResourceTypeInfo,
@@ -17,7 +20,6 @@ use dreamvm_resources::core_resource::{
     drain_shared_cold_finalizers_caught, in_caught_dispatch, resource_info_one,
     with_core_resource_owner,
 };
-use dreamvm_resources::Resource;
 
 struct CountedCursor {
     offset: usize,
@@ -71,7 +73,10 @@ impl NifResource for OwnedSocket {
 
 impl CoreOnOwnerDown for OwnedSocket {
     fn on_owner_down(&self, owner: CorePid) {
-        assert!(in_caught_dispatch(), "on_owner_down must run inside CaughtDispatch");
+        assert!(
+            in_caught_dispatch(),
+            "on_owner_down must run inside CaughtDispatch"
+        );
         self.owner_down_pid
             .store(owner.local_id() as usize, Ordering::SeqCst);
         assert!(
@@ -143,7 +148,10 @@ fn cold_handle_boxing_turn_read_and_keep_guard_defer_finalizer_and_monitors() {
     assert_eq!(stats_final.drained_resources, 1);
     assert_eq!(stats_final.monitors_fired, vec![mon]);
     assert!(dropped_in_caught.load(Ordering::SeqCst));
-    assert_eq!(resource_info_one(CountedCursor::RESOURCE_NAME), Some(baseline));
+    assert_eq!(
+        resource_info_one(CountedCursor::RESOURCE_NAME),
+        Some(baseline)
+    );
 }
 
 #[test]

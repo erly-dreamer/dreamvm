@@ -1,0 +1,3283 @@
+//! Zero-staging Rustler `0.37.4` compatibility surface backed directly by
+//! `BifCtx`, `ColdResourceTable`, and `OriginAlloc`.
+//!
+//! `Env<'a>` (`8 B` `Copy`) and `Term<'a>` (`16 B` `Copy`) encode and decode
+//! directly against young/detached word buffers without intermediate semantic
+//! AST documents.
+
+use core::any::{Any, TypeId};
+use core::cell::{Cell, RefCell};
+use core::cmp::Ordering;
+use core::fmt;
+use core::hash::{Hash, Hasher};
+use core::ops::{Deref, DerefMut};
+use std::collections::HashMap;
+use std::panic::RefUnwindSafe;
+use std::sync::{Arc, OnceLock};
+
+use dreamvm_core_bif::nif_rustler_bridge::{
+    DetachedArena, DetachedTermSlab, Env as BridgeEnv, MapIterator as BridgeMapIterator,
+    NewBinary as BridgeNewBinary, NifAtom, NifBinary, NifBitstring, NifError as BridgeError,
+    NifTerm, OwnedNifBinary, TermType as BridgeTermType, is_immediate_word,
+};
+use dreamvm_core_heap::cold_resources::{ColdHandleId, ColdKind, ResourceArc as ColdResourceArc};
+use dreamvm_core_heap::etf_wire::{
+    EtfDecodeOpts, EtfEncodeOpts, VmIdentity, decode_etf_v131_to_detached, encode_etf_v131,
+};
+use dreamvm_core_heap::origin_alloc::{Binary as BinaryOrigin, OriginAlloc};
+use dreamvm_core_word::{
+    ATOM_ERROR, ATOM_FALSE, ATOM_OK, ATOM_TRUE, ATOM_UNDEFINED, AtomTable, EMPTY_TUPLE_RAW,
+    IMM_ATOM_TAG, IMM_BYTE_MASK, IMM_EMPTY_TUPLE_TAG, IMM_NIL_TAG, IMM_PID_TAG, IMM_PORT_TAG,
+    NodeIdentityTable, RawWord, SMALL_MAX, SMALL_MIN, TAG_CONS, TAG_MASK, TAG_OVERFLOW, TAG_TUPLE,
+};
+
+pub mod runtime;
+
+#[cfg(feature = "serde")]
+#[path = "serde_impl.rs"]
+pub mod serde;
+
+#[cfg(feature = "serde")]
+pub use serde::SerdeTerm;
+
+pub use dreamvm_rustler_macros::{
+    CoreNifException as NifException, CoreNifMap as NifMap, CoreNifRecord as NifRecord,
+    CoreNifStruct as NifStruct, CoreNifTaggedEnum as NifTaggedEnum, CoreNifTuple as NifTuple,
+    CoreNifUnitEnum as NifUnitEnum, CoreNifUntaggedEnum as NifUntaggedEnum,
+};
+
+const ARC_PIN_PAGE_SLOTS: usize = 16;
+const TAG_IMM_BITS: u64 = 0b001;
+
+#[inline(always)]
+const fn is_cons_word(w: RawWord) -> bool {
+    let t = w.0 & TAG_MASK;
+    t == TAG_CONS || (t == TAG_OVERFLOW && ((w.0 >> 3) & TAG_MASK) == TAG_CONS)
+}
+
+#[inline(always)]
+const fn is_tuple_word(w: RawWord) -> bool {
+    let t = w.0 & TAG_MASK;
+    t == TAG_TUPLE || (t == TAG_OVERFLOW && ((w.0 >> 3) & TAG_MASK) == TAG_TUPLE)
+}
+
+#[inline(always)]
+const fn map_bridge_type(t: BridgeTermType) -> TermType {
+    match t {
+        BridgeTermType::Atom => TermType::Atom,
+        BridgeTermType::Binary => TermType::Binary,
+        BridgeTermType::Bitstring => TermType::Bitstring,
+        BridgeTermType::Float => TermType::Float,
+        BridgeTermType::Fun => TermType::Fun,
+        BridgeTermType::Integer => TermType::Integer,
+        BridgeTermType::List => TermType::List,
+        BridgeTermType::Map => TermType::Map,
+        BridgeTermType::Pid => TermType::Pid,
+        BridgeTermType::Port => TermType::Port,
+        BridgeTermType::Ref => TermType::Ref,
+        BridgeTermType::Tuple => TermType::Tuple,
+        BridgeTermType::EmptyList => TermType::EmptyList,
+        BridgeTermType::Unknown => TermType::Unknown,
+    }
+}
+
+#[inline]
+fn map_bridge_err(err: BridgeError) -> Error {
+    match err {
+        BridgeError::BadArg => Error::BadArg,
+        BridgeError::Atom(s) => Error::Atom(s),
+        BridgeError::RaiseAtom(s) => Error::RaiseAtom(s),
+        BridgeError::RaiseTerm(_) | BridgeError::Term(_) => Error::BadArg,
+    }
+}
+
+// ============================================================================
+// Call-Scoped Type-Erased `Arc` Pinning Arena (`try_get_resource -> &'a T`)
+// ============================================================================
+
+struct ArcPinPage {
+    slots: [OnceLock<Arc<dyn Any + Send + Sync>>; ARC_PIN_PAGE_SLOTS],
+    next: OnceLock<Box<ArcPinPage, OriginAlloc<BinaryOrigin>>>,
+}
+
+impl ArcPinPage {
+    fn new() -> Box<Self, OriginAlloc<BinaryOrigin>> {
+        Box::new_in(
+            Self {
+                slots: core::array::from_fn(|_| OnceLock::new()),
+                next: OnceLock::new(),
+            },
+            OriginAlloc::new(),
+        )
+    }
+}
+
+pub(crate) struct CoreArcPinArena {
+    head: OnceLock<Box<ArcPinPage, OriginAlloc<BinaryOrigin>>>,
+    count: Cell<usize>,
+}
+
+impl CoreArcPinArena {
+    #[inline(always)]
+    pub(crate) const fn new() -> Self {
+        Self {
+            head: OnceLock::new(),
+            count: Cell::new(0),
+        }
+    }
+
+    pub(crate) fn pin_any(&self, item: Arc<dyn Any + Send + Sync>) -> &(dyn Any + Send + Sync) {
+        let idx = self.count.get();
+        self.count.set(idx + 1);
+        let page_idx = idx / ARC_PIN_PAGE_SLOTS;
+        let slot_idx = idx % ARC_PIN_PAGE_SLOTS;
+
+        let mut page = self.head.get_or_init(ArcPinPage::new).as_ref();
+        for _ in 0..page_idx {
+            page = page.next.get_or_init(ArcPinPage::new).as_ref();
+        }
+        let slot = page.slots.get(slot_idx).unwrap_or(&page.slots[0]);
+        slot.get_or_init(|| item).as_ref()
+    }
+}
+
+// ============================================================================
+// Bridge Trait & `8 B Copy` `Env<'a>` + `16 B Copy` `Term<'a>`
+// ============================================================================
+
+pub(crate) trait ErasedBridge {
+    fn pid_raw(&self) -> Option<RawWord>;
+    fn make_ref_raw(&self) -> RawWord;
+    fn intern_atom(&self, name: &str) -> Result<u32, Error>;
+    fn intern_atom_latin1(&self, bytes: &[u8]) -> Result<u32, Error>;
+    fn existing_atom(&self, name: &str) -> Option<u32>;
+    fn make_badarg_raw(&self) -> RawWord;
+    fn tuple2_raw(&self, a: RawWord, b: RawWord) -> RawWord;
+    fn make_tuple_raw(&self, elems: &[RawWord]) -> RawWord;
+    fn get_tuple_raw(&self, raw: RawWord) -> Result<Vec<RawWord>, Error>;
+    fn tuple_arity(&self, raw: RawWord) -> Result<usize, Error>;
+    fn tuple_element_raw(&self, raw: RawWord, idx0: usize) -> Result<RawWord, Error>;
+    fn boxed_term_type(&self, raw: RawWord) -> TermType;
+    fn eq_exact(&self, a: RawWord, b: RawWord) -> bool;
+    fn cmp_exact(&self, a: RawWord, b: RawWord) -> Ordering;
+    fn atom_to_string(&self, raw: RawWord) -> Result<String, Error>;
+    fn list_length(&self, raw: RawWord) -> Result<usize, Error>;
+    fn list_get_cell(&self, raw: RawWord) -> Result<(RawWord, RawWord), Error>;
+    fn list_reverse(&self, raw: RawWord) -> Result<RawWord, Error>;
+    fn encode_list_raw(&self, elems: &[RawWord]) -> RawWord;
+    fn map_new_raw(&self) -> RawWord;
+    fn map_from_arrays_raw(&self, keys: &[RawWord], vals: &[RawWord]) -> Result<RawWord, Error>;
+    fn map_size(&self, raw: RawWord) -> Result<usize, Error>;
+    fn map_get_raw(&self, map: RawWord, key: RawWord) -> Result<RawWord, Error>;
+    fn map_put_raw(&self, map: RawWord, key: RawWord, val: RawWord) -> Result<RawWord, Error>;
+    fn map_remove_raw(&self, map: RawWord, key: RawWord) -> Result<RawWord, Error>;
+    fn map_update_raw(&self, map: RawWord, key: RawWord, val: RawWord) -> Result<RawWord, Error>;
+    fn map_pairs_raw(&self, map: RawWord) -> Result<Vec<(RawWord, RawWord)>, Error>;
+    fn pin_binary(&self, raw: RawWord) -> Result<(&[u8], RawWord), Error>;
+    fn pin_iolist(&self, raw: RawWord) -> Result<(&[u8], RawWord), Error>;
+    fn make_subbinary(
+        &self,
+        bin_raw: RawWord,
+        offset: usize,
+        length: usize,
+    ) -> Result<(&[u8], RawWord), Error>;
+    fn bitstring_meta(&self, raw: RawWord) -> Result<(usize, usize, bool), Error>;
+    fn bitstring_bit_at(&self, raw: RawWord, rel_bit: usize) -> Option<u8>;
+    fn bitstring_read_u64(&self, raw: RawWord, rel_bit: usize, count: usize) -> Option<u64>;
+    fn release_owned_binary(&self, owned: OwnedNifBinary) -> (&[u8], RawWord);
+    fn alloc_bytes_raw(&self, bytes: &[u8]) -> RawWord;
+    fn encode_i64_slow(&self, v: i64) -> RawWord;
+    fn decode_i64_slow(&self, raw: RawWord) -> Result<i64, Error>;
+    fn encode_u64_slow(&self, v: u64) -> RawWord;
+    fn decode_u64_slow(&self, raw: RawWord) -> Result<u64, Error>;
+    fn encode_i128(&self, v: i128) -> RawWord;
+    fn decode_i128(&self, raw: RawWord) -> Result<i128, Error>;
+    fn encode_u128(&self, v: u128) -> RawWord;
+    fn decode_u128(&self, raw: RawWord) -> Result<u128, Error>;
+    fn encode_f64(&self, v: f64) -> RawWord;
+    fn decode_f64(&self, raw: RawWord) -> Result<f64, Error>;
+    fn hash_phash2(&self, raw: RawWord) -> Result<u32, Error>;
+    fn hash_internal(&self, raw: RawWord, salt: u32) -> u32;
+    fn detach_to_slab(
+        &self,
+        raw: RawWord,
+        atoms: &Arc<AtomTable>,
+    ) -> Result<DetachedTermSlab, Error>;
+    fn import_slab(&self, slab: &DetachedTermSlab) -> Result<RawWord, Error>;
+    fn encode_cold_resource(&self, arc: &ColdResourceArc<runtime::CoreErasedResource>) -> RawWord;
+    fn decode_cold_resource(
+        &self,
+        raw: RawWord,
+    ) -> Result<ColdResourceArc<runtime::CoreErasedResource>, Error>;
+}
+
+pub(crate) struct BridgeHolder<'env> {
+    pub(crate) bridge: BridgeEnv<'env>,
+}
+
+#[derive(Clone, Copy)]
+struct RawPassthrough(RawWord);
+
+impl dreamvm_core_bif::nif_rustler_bridge::Encoder for RawPassthrough {
+    #[inline(always)]
+    fn encode<'a>(&self, env: BridgeEnv<'a>) -> NifTerm<'a> {
+        env.brand_raw(self.0)
+    }
+}
+
+impl<'env> ErasedBridge for BridgeHolder<'env> {
+    #[inline]
+    fn pid_raw(&self) -> Option<RawWord> {
+        self.bridge.pid().map(NifTerm::raw)
+    }
+
+    #[inline]
+    fn make_ref_raw(&self) -> RawWord {
+        self.bridge.make_ref().raw()
+    }
+
+    #[inline]
+    fn intern_atom(&self, name: &str) -> Result<u32, Error> {
+        self.bridge
+            .intern_atom(name)
+            .map(NifAtom::as_u32)
+            .map_err(map_bridge_err)
+    }
+
+    #[inline]
+    fn intern_atom_latin1(&self, bytes: &[u8]) -> Result<u32, Error> {
+        self.bridge
+            .intern_atom_latin1(bytes)
+            .map(NifAtom::as_u32)
+            .map_err(map_bridge_err)
+    }
+
+    #[inline]
+    fn existing_atom(&self, name: &str) -> Option<u32> {
+        self.bridge.existing_atom(name).map(NifAtom::as_u32)
+    }
+
+    #[inline]
+    fn make_badarg_raw(&self) -> RawWord {
+        self.bridge.make_badarg_term().raw()
+    }
+
+    #[inline]
+    fn tuple2_raw(&self, a: RawWord, b: RawWord) -> RawWord {
+        let terms = [self.bridge.brand_raw(a), self.bridge.brand_raw(b)];
+        NifTerm::make_tuple(self.bridge, &terms).raw()
+    }
+
+    fn make_tuple_raw(&self, elems: &[RawWord]) -> RawWord {
+        let mut terms = Vec::with_capacity(elems.len());
+        for &w in elems {
+            terms.push(self.bridge.brand_raw(w));
+        }
+        NifTerm::make_tuple(self.bridge, &terms).raw()
+    }
+
+    fn get_tuple_raw(&self, raw: RawWord) -> Result<Vec<RawWord>, Error> {
+        let v = self
+            .bridge
+            .brand_raw(raw)
+            .get_tuple()
+            .map_err(map_bridge_err)?;
+        Ok(v.into_iter().map(NifTerm::raw).collect())
+    }
+
+    #[inline]
+    fn tuple_arity(&self, raw: RawWord) -> Result<usize, Error> {
+        self.bridge
+            .brand_raw(raw)
+            .tuple_arity()
+            .map_err(map_bridge_err)
+    }
+
+    #[inline]
+    fn tuple_element_raw(&self, raw: RawWord, idx0: usize) -> Result<RawWord, Error> {
+        self.bridge
+            .brand_raw(raw)
+            .tuple_element(idx0)
+            .map(NifTerm::raw)
+            .map_err(map_bridge_err)
+    }
+
+    #[inline]
+    fn boxed_term_type(&self, raw: RawWord) -> TermType {
+        map_bridge_type(self.bridge.brand_raw(raw).get_type())
+    }
+
+    #[inline]
+    fn eq_exact(&self, a: RawWord, b: RawWord) -> bool {
+        self.bridge.brand_raw(a).eq_exact(self.bridge.brand_raw(b))
+    }
+
+    #[inline]
+    fn cmp_exact(&self, a: RawWord, b: RawWord) -> Ordering {
+        self.bridge.brand_raw(a).cmp_exact(self.bridge.brand_raw(b))
+    }
+
+    #[inline]
+    fn atom_to_string(&self, raw: RawWord) -> Result<String, Error> {
+        self.bridge
+            .brand_raw(raw)
+            .atom_to_string()
+            .map_err(map_bridge_err)
+    }
+
+    #[inline]
+    fn list_length(&self, raw: RawWord) -> Result<usize, Error> {
+        self.bridge
+            .brand_raw(raw)
+            .list_length()
+            .map_err(map_bridge_err)
+    }
+
+    #[inline]
+    fn list_get_cell(&self, raw: RawWord) -> Result<(RawWord, RawWord), Error> {
+        self.bridge
+            .brand_raw(raw)
+            .list_get_cell()
+            .map(|(h, t)| (h.raw(), t.raw()))
+            .map_err(map_bridge_err)
+    }
+
+    #[inline]
+    fn list_reverse(&self, raw: RawWord) -> Result<RawWord, Error> {
+        self.bridge
+            .brand_raw(raw)
+            .list_reverse()
+            .map(NifTerm::raw)
+            .map_err(map_bridge_err)
+    }
+
+    fn encode_list_raw(&self, elems: &[RawWord]) -> RawWord {
+        let passthrough: Vec<RawPassthrough> = elems.iter().copied().map(RawPassthrough).collect();
+        dreamvm_core_bif::nif_rustler_bridge::Encoder::encode(passthrough.as_slice(), self.bridge)
+            .raw()
+    }
+
+    #[inline]
+    fn map_new_raw(&self) -> RawWord {
+        NifTerm::map_new(self.bridge).raw()
+    }
+
+    fn map_from_arrays_raw(&self, keys: &[RawWord], vals: &[RawWord]) -> Result<RawWord, Error> {
+        let kt: Vec<NifTerm<'env>> = keys.iter().map(|&w| self.bridge.brand_raw(w)).collect();
+        let vt: Vec<NifTerm<'env>> = vals.iter().map(|&w| self.bridge.brand_raw(w)).collect();
+        NifTerm::map_from_arrays(self.bridge, &kt, &vt)
+            .map(NifTerm::raw)
+            .map_err(map_bridge_err)
+    }
+
+    #[inline]
+    fn map_size(&self, raw: RawWord) -> Result<usize, Error> {
+        self.bridge
+            .brand_raw(raw)
+            .map_size()
+            .map_err(map_bridge_err)
+    }
+
+    #[inline]
+    fn map_get_raw(&self, map: RawWord, key: RawWord) -> Result<RawWord, Error> {
+        self.bridge
+            .brand_raw(map)
+            .map_get(RawPassthrough(key))
+            .map(NifTerm::raw)
+            .map_err(map_bridge_err)
+    }
+
+    #[inline]
+    fn map_put_raw(&self, map: RawWord, key: RawWord, val: RawWord) -> Result<RawWord, Error> {
+        self.bridge
+            .brand_raw(map)
+            .map_put(RawPassthrough(key), RawPassthrough(val))
+            .map(NifTerm::raw)
+            .map_err(map_bridge_err)
+    }
+
+    #[inline]
+    fn map_remove_raw(&self, map: RawWord, key: RawWord) -> Result<RawWord, Error> {
+        self.bridge
+            .brand_raw(map)
+            .map_remove(RawPassthrough(key))
+            .map(NifTerm::raw)
+            .map_err(map_bridge_err)
+    }
+
+    #[inline]
+    fn map_update_raw(&self, map: RawWord, key: RawWord, val: RawWord) -> Result<RawWord, Error> {
+        self.bridge
+            .brand_raw(map)
+            .map_update(RawPassthrough(key), RawPassthrough(val))
+            .map(NifTerm::raw)
+            .map_err(map_bridge_err)
+    }
+
+    fn map_pairs_raw(&self, map: RawWord) -> Result<Vec<(RawWord, RawWord)>, Error> {
+        let iter = BridgeMapIterator::new(self.bridge.brand_raw(map)).ok_or(Error::BadArg)?;
+        Ok(iter.map(|(k, v)| (k.raw(), v.raw())).collect())
+    }
+
+    fn pin_binary(&self, raw: RawWord) -> Result<(&[u8], RawWord), Error> {
+        let b = NifBinary::from_term(self.bridge.brand_raw(raw)).map_err(map_bridge_err)?;
+        Ok((b.as_slice(), b.to_term(self.bridge).raw()))
+    }
+
+    fn pin_iolist(&self, raw: RawWord) -> Result<(&[u8], RawWord), Error> {
+        let b = NifBinary::from_iolist(self.bridge.brand_raw(raw)).map_err(map_bridge_err)?;
+        Ok((b.as_slice(), b.to_term(self.bridge).raw()))
+    }
+
+    fn make_subbinary(
+        &self,
+        bin_raw: RawWord,
+        offset: usize,
+        length: usize,
+    ) -> Result<(&[u8], RawWord), Error> {
+        let parent =
+            NifBinary::from_term(self.bridge.brand_raw(bin_raw)).map_err(map_bridge_err)?;
+        let sub = parent
+            .make_subbinary(offset, length)
+            .map_err(map_bridge_err)?;
+        Ok((sub.as_slice(), sub.to_term(self.bridge).raw()))
+    }
+
+    fn bitstring_meta(&self, raw: RawWord) -> Result<(usize, usize, bool), Error> {
+        let bs = NifBitstring::from_term(self.bridge.brand_raw(raw)).map_err(map_bridge_err)?;
+        Ok((bs.bit_len(), bs.byte_len(), bs.is_byte_aligned()))
+    }
+
+    fn bitstring_bit_at(&self, raw: RawWord, rel_bit: usize) -> Option<u8> {
+        let bs = NifBitstring::from_term(self.bridge.brand_raw(raw)).ok()?;
+        bs.bit_at(rel_bit)
+    }
+
+    fn bitstring_read_u64(&self, raw: RawWord, rel_bit: usize, count: usize) -> Option<u64> {
+        let bs = NifBitstring::from_term(self.bridge.brand_raw(raw)).ok()?;
+        bs.read_bits_u64(rel_bit, count)
+    }
+
+    fn release_owned_binary(&self, owned: OwnedNifBinary) -> (&[u8], RawWord) {
+        let b = NifBinary::from_owned(owned, self.bridge);
+        (b.as_slice(), b.to_term(self.bridge).raw())
+    }
+
+    fn alloc_bytes_raw(&self, bytes: &[u8]) -> RawWord {
+        let mut nb = BridgeNewBinary::new(self.bridge, bytes.len())
+            .expect("NewBinary size within MAX_NIF_BINARY_BYTES");
+        nb.as_mut_slice().copy_from_slice(bytes);
+        NifTerm::from(nb).raw()
+    }
+
+    fn encode_i64_slow(&self, v: i64) -> RawWord {
+        dreamvm_core_bif::nif_rustler_bridge::Encoder::encode(&v, self.bridge).raw()
+    }
+
+    fn decode_i64_slow(&self, raw: RawWord) -> Result<i64, Error> {
+        self.bridge
+            .brand_raw(raw)
+            .decode::<i64>()
+            .map_err(map_bridge_err)
+    }
+
+    fn encode_u64_slow(&self, v: u64) -> RawWord {
+        dreamvm_core_bif::nif_rustler_bridge::Encoder::encode(&v, self.bridge).raw()
+    }
+
+    fn decode_u64_slow(&self, raw: RawWord) -> Result<u64, Error> {
+        self.bridge
+            .brand_raw(raw)
+            .decode::<u64>()
+            .map_err(map_bridge_err)
+    }
+
+    fn encode_i128(&self, v: i128) -> RawWord {
+        dreamvm_core_bif::nif_rustler_bridge::Encoder::encode(&v, self.bridge).raw()
+    }
+
+    fn decode_i128(&self, raw: RawWord) -> Result<i128, Error> {
+        self.bridge
+            .brand_raw(raw)
+            .decode::<i128>()
+            .map_err(map_bridge_err)
+    }
+
+    fn encode_u128(&self, v: u128) -> RawWord {
+        dreamvm_core_bif::nif_rustler_bridge::Encoder::encode(&v, self.bridge).raw()
+    }
+
+    fn decode_u128(&self, raw: RawWord) -> Result<u128, Error> {
+        self.bridge
+            .brand_raw(raw)
+            .decode::<u128>()
+            .map_err(map_bridge_err)
+    }
+
+    fn encode_f64(&self, v: f64) -> RawWord {
+        dreamvm_core_bif::nif_rustler_bridge::Encoder::encode(&v, self.bridge).raw()
+    }
+
+    fn decode_f64(&self, raw: RawWord) -> Result<f64, Error> {
+        self.bridge
+            .brand_raw(raw)
+            .decode::<f64>()
+            .map_err(map_bridge_err)
+    }
+
+    fn hash_phash2(&self, raw: RawWord) -> Result<u32, Error> {
+        self.bridge
+            .brand_raw(raw)
+            .hash_phash2()
+            .map_err(map_bridge_err)
+    }
+
+    fn hash_internal(&self, raw: RawWord, salt: u32) -> u32 {
+        self.bridge.brand_raw(raw).hash_internal(salt)
+    }
+
+    fn detach_to_slab(
+        &self,
+        raw: RawWord,
+        atoms: &Arc<AtomTable>,
+    ) -> Result<DetachedTermSlab, Error> {
+        let mut arena = DetachedArena::with_atoms(Arc::clone(atoms));
+        let saved = arena
+            .save(self.bridge.brand_raw(raw))
+            .map_err(map_bridge_err)?;
+        arena.extract_detached(&saved).map_err(map_bridge_err)
+    }
+
+    fn import_slab(&self, slab: &DetachedTermSlab) -> Result<RawWord, Error> {
+        slab.copy_into_env(self.bridge)
+            .map(NifTerm::raw)
+            .map_err(map_bridge_err)
+    }
+
+    fn encode_cold_resource(&self, arc: &ColdResourceArc<runtime::CoreErasedResource>) -> RawWord {
+        dreamvm_core_bif::nif_rustler_bridge::Encoder::encode(arc, self.bridge).raw()
+    }
+
+    fn decode_cold_resource(
+        &self,
+        raw: RawWord,
+    ) -> Result<ColdResourceArc<runtime::CoreErasedResource>, Error> {
+        self.bridge
+            .brand_raw(raw)
+            .decode::<ColdResourceArc<runtime::CoreErasedResource>>()
+            .map_err(map_bridge_err)
+    }
+}
+
+pub(crate) struct CoreEnvFrame<'a> {
+    pub(crate) bridge: &'a dyn ErasedBridge,
+    pub(crate) atoms: &'a Arc<AtomTable>,
+    pub(crate) arc_pins: CoreArcPinArena,
+    pub(crate) ctx: RefCell<runtime::CoreCallContext<'a>>,
+}
+
+/// Zero-staging `8 B` `Copy` Rustler call environment.
+#[repr(transparent)]
+#[derive(Clone, Copy)]
+pub struct CoreEnv<'a>(pub(crate) &'a CoreEnvFrame<'a>);
+pub use self::CoreEnv as Env;
+
+const _: () = assert!(core::mem::size_of::<Env<'static>>() == 8);
+
+impl<'other> PartialEq<Env<'other>> for Env<'_> {
+    #[inline]
+    fn eq(&self, other: &Env<'other>) -> bool {
+        core::ptr::eq(
+            self.0 as *const CoreEnvFrame<'_> as *const (),
+            other.0 as *const CoreEnvFrame<'_> as *const (),
+        )
+    }
+}
+
+impl Eq for Env<'_> {}
+
+impl fmt::Debug for Env<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("Env").field(&(self.0 as *const _)).finish()
+    }
+}
+
+/// Failure returned by [`Env::send`] when the destination process is dead or foreign.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CoreSendError;
+pub use self::CoreSendError as SendError;
+
+/// Failure returned by [`Env::register`] when resource registration fails.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CoreResourceInitError;
+pub use self::CoreResourceInitError as ResourceInitError;
+
+impl<'a> Env<'a> {
+    /// Return the pid of the process executing this NIF call.
+    ///
+    /// # Panics
+    ///
+    /// Panics when this environment has no calling process (for example inside
+    /// a process-independent resource destructor or monitor callback).
+    #[inline]
+    pub fn pid(self) -> LocalPid {
+        let domain_id = self.0.ctx.borrow().domain_id;
+        let raw = self
+            .0
+            .ctx
+            .borrow()
+            .caller_pid
+            .or_else(|| self.0.bridge.pid_raw())
+            .expect("Rustler Env::pid requires a process-bound NIF call");
+        LocalPid { raw, domain_id }
+    }
+
+    /// Check whether `pid` names a live local process in this VM.
+    #[inline]
+    pub fn is_process_alive(self, pid: LocalPid) -> bool {
+        let ctx = self.0.ctx.borrow();
+        if pid.domain_id != ctx.domain_id {
+            return false;
+        }
+        if let Some(host) = ctx.host {
+            return host.is_process_alive(pid.raw);
+        }
+        if let Some(domain) = ctx.domain {
+            return domain.is_pid_alive(pid.raw);
+        }
+        false
+    }
+
+    /// Mint a fresh VM-local reference in this environment.
+    #[inline]
+    pub fn make_ref(self) -> Reference<'a> {
+        let raw = self.0.bridge.make_ref_raw();
+        Reference(Term { env: self, raw })
+    }
+
+    /// Resolve a local pid or a registered process name.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `name_or_pid` encodes a remote pid, matching Rustler `0.37.4`.
+    pub fn whereis_pid(self, name_or_pid: impl Encoder) -> Option<LocalPid> {
+        let term = name_or_pid.encode(self);
+        if term.is_pid() {
+            return Some(
+                term.decode::<LocalPid>()
+                    .expect("whereis_pid encountered a non-local pid"),
+            );
+        }
+        let atom = term.decode::<Atom>().ok()?;
+        let ctx = self.0.ctx.borrow();
+        let pid_raw = if let Some(host) = ctx.host {
+            let p = host.whereis_name(atom.as_str())?;
+            if !host.is_process_alive(p) {
+                return None;
+            }
+            p
+        } else {
+            let domain = ctx.domain?;
+            let p = domain.whereis_name(atom.as_str())?;
+            if !domain.is_pid_alive(p) {
+                return None;
+            }
+            p
+        };
+        Some(LocalPid {
+            raw: pid_raw,
+            domain_id: ctx.domain_id,
+        })
+    }
+
+    /// Send an encoded message to a live local process in this VM.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SendError`] when `pid` belongs to another VM, when the target
+    /// process is no longer alive, or when delivery is rejected.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `self` has no send capability attached.
+    pub fn send(self, pid: &LocalPid, message: impl Encoder) -> Result<(), SendError> {
+        let (domain_id, has_sender) = {
+            let ctx = self.0.ctx.borrow();
+            (ctx.domain_id, ctx.host.is_some() || ctx.domain.is_some())
+        };
+        assert!(
+            has_sender,
+            "Rustler Env::send requires an admitted NIF, load, or resource-callback environment"
+        );
+        if pid.domain_id != domain_id {
+            return Err(SendError);
+        }
+        let term = message.encode(self);
+        let slab = self
+            .0
+            .bridge
+            .detach_to_slab(term.raw, self.0.atoms)
+            .map_err(|_| SendError)?;
+        let ctx = self.0.ctx.borrow();
+        if let Some(host) = ctx.host {
+            if host.send_slab(pid.raw, slab) {
+                return Ok(());
+            }
+            return Err(SendError);
+        }
+        if let Some(domain) = ctx.domain
+            && domain.send_from_callback(pid.raw, slab)
+        {
+            return Ok(());
+        }
+        Err(SendError)
+    }
+
+    /// Decode the first ETF v131 term in `data` without admitting new atoms (`safe = true`).
+    pub fn binary_to_term(self, data: &[u8]) -> Option<(Term<'a>, usize)> {
+        self.decode_etf_impl(data, true)
+    }
+
+    /// Decode the first ETF v131 term in `data`, admitting new atoms (`safe = false`).
+    ///
+    /// # Safety
+    ///
+    /// The caller must trust the atom vocabulary carried by `data`. Newly
+    /// interned atoms remain in the VM's atom table for the lifetime of the VM.
+    #[allow(unsafe_code)]
+    pub unsafe fn binary_to_term_trusted(self, data: &[u8]) -> Option<(Term<'a>, usize)> {
+        self.decode_etf_impl(data, false)
+    }
+
+    fn decode_etf_impl(self, data: &[u8], safe: bool) -> Option<(Term<'a>, usize)> {
+        // Reject compressed ETF (`131, 80`) to match Rustler 0.37.4 `enif_binary_to_term`.
+        if data.len() >= 2 && data[0] == 131 && data[1] == 80 {
+            return None;
+        }
+        let nodes = NodeIdentityTable::new();
+        let vm_id = VmIdentity::new(self.0.atoms, "nonode@nohost", 0);
+        let opts = EtfDecodeOpts {
+            safe,
+            used: true,
+            ..EtfDecodeOpts::default()
+        };
+        let (etf_slab, consumed) =
+            decode_etf_v131_to_detached(data, self.0.atoms, &nodes, &vm_id, opts).ok()?;
+        let mut converted = Self::empty_detached_slab(self.0.atoms);
+        converted.words = etf_slab.words;
+        converted.bins = etf_slab.bins;
+        converted.root = etf_slab.root;
+        let raw = self.0.bridge.import_slab(&converted).ok()?;
+        Some((Term { env: self, raw }, consumed))
+    }
+
+    fn empty_detached_slab(atoms: &Arc<AtomTable>) -> DetachedTermSlab {
+        let mut arena = DetachedArena::with_atoms(Arc::clone(atoms));
+        let saved = arena
+            .run(|b| b.save(NifTerm::list_new_empty(b)))
+            .expect("empty nil save succeeds");
+        arena
+            .extract_detached(&saved)
+            .expect("empty nil extract succeeds")
+    }
+
+    /// Register resource type `T` during an `init!` module-load transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ResourceInitError`] when called outside a module-load callback
+    /// or when `T` has already been registered in the same transaction.
+    pub fn register<T: Resource>(self) -> Result<(), ResourceInitError> {
+        let mut ctx = self.0.ctx.borrow_mut();
+        let staging = ctx.staging.as_mut().ok_or(ResourceInitError)?;
+        staging.register_type::<T>()
+    }
+
+    /// Monitor a live local process on behalf of `resource`.
+    pub fn monitor<T: Resource>(
+        self,
+        resource: &ResourceArc<T>,
+        pid: &LocalPid,
+    ) -> Option<Monitor> {
+        resource.monitor_in_env(self, pid)
+    }
+
+    /// Remove an active process monitor created by `resource`.
+    pub fn demonitor<T: Resource>(self, resource: &ResourceArc<T>, monitor: Monitor) -> bool {
+        resource.demonitor_in_env(self, &monitor)
+    }
+
+    /// Build `{error, reason}` in `self`.
+    #[inline]
+    pub fn error_tuple(self, reason: impl Encoder) -> Term<'a> {
+        let r = reason.encode(self);
+        let raw = self.0.bridge.tuple2_raw(RawWord::atom(ATOM_ERROR), r.raw);
+        Term { env: self, raw }
+    }
+
+    /// Build `{ok, value}` in `self`.
+    #[inline]
+    pub fn ok_tuple(self, value: impl Encoder) -> Term<'a> {
+        let v = value.encode(self);
+        let raw = self.0.bridge.tuple2_raw(RawWord::atom(ATOM_OK), v.raw);
+        Term { env: self, raw }
+    }
+
+    #[inline]
+    pub(crate) fn consume_timeslice(self, percent: i32) -> bool {
+        let ctx = self.0.ctx.borrow();
+        if ctx.is_dirty {
+            return false;
+        }
+        let clamped = percent.clamp(1, 100) as u32;
+        if let Some(host) = ctx.host {
+            host.consume_timeslice_percent(clamped)
+        } else {
+            false
+        }
+    }
+
+    #[inline]
+    pub(crate) fn make_badarg_term(self) -> Term<'a> {
+        let raw = self.0.bridge.make_badarg_raw();
+        Term { env: self, raw }
+    }
+}
+
+// ============================================================================
+// `16 B Copy` `Term<'a>`
+// ============================================================================
+
+/// Zero-staging `16 B` `Copy` Rustler term handle `(Env<'a>, RawWord)`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CoreTerm<'a> {
+    pub(crate) env: Env<'a>,
+    pub(crate) raw: RawWord,
+}
+pub use self::CoreTerm as Term;
+
+const _: () = assert!(core::mem::size_of::<Term<'static>>() == 16);
+
+impl RefUnwindSafe for Term<'_> {}
+
+impl fmt::Debug for Term<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Term({:?}, 0x{:016x})", self.get_type(), self.raw.0)
+    }
+}
+
+impl PartialEq for Term<'_> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        if self.env != other.env {
+            return false;
+        }
+        if is_immediate_word(self.raw) && is_immediate_word(other.raw) {
+            return self.raw == other.raw;
+        }
+        self.env.0.bridge.eq_exact(self.raw, other.raw)
+    }
+}
+
+impl Eq for Term<'_> {}
+
+impl PartialOrd for Term<'_> {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Term<'_> {
+    #[inline]
+    fn cmp(&self, other: &Self) -> Ordering {
+        assert!(
+            self.env == other.env,
+            "cannot compare Terms from distinct Envs"
+        );
+        self.env.0.bridge.cmp_exact(self.raw, other.raw)
+    }
+}
+
+impl Hash for Term<'_> {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        state.write_u32(self.hash_internal(0));
+    }
+}
+
+impl<'a> Term<'a> {
+    /// Return the call environment owning this term handle.
+    #[inline(always)]
+    pub const fn get_env(self) -> Env<'a> {
+        self.env
+    }
+
+    /// Return the underlying `RawWord` carried by this term handle.
+    #[inline(always)]
+    pub const fn raw(self) -> RawWord {
+        self.raw
+    }
+
+    /// Rebrand this term handle to `env` when both refer to the same call frame.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `env` belongs to a different NIF call frame.
+    #[inline]
+    pub fn in_env<'to>(&self, env: Env<'to>) -> Term<'to> {
+        assert!(
+            self.env == env,
+            "rustler::core_rustler::Term::in_env requires the term's own call environment"
+        );
+        Term { env, raw: self.raw }
+    }
+
+    /// Decode this term via [`Decoder`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the [`Error`] produced by `T::decode`.
+    #[inline]
+    pub fn decode<T: Decoder<'a>>(self) -> NifResult<T> {
+        T::decode(self)
+    }
+
+    /// Classify this term's dynamic BEAM shape without borrowing heap state for immediates.
+    #[inline]
+    pub fn get_type(self) -> TermType {
+        let w = self.raw.0;
+        let tag = w & TAG_MASK;
+        if tag == 0 {
+            return TermType::Integer;
+        }
+        if tag == TAG_IMM_BITS {
+            return match w & IMM_BYTE_MASK {
+                IMM_NIL_TAG => TermType::EmptyList,
+                IMM_EMPTY_TUPLE_TAG => TermType::Tuple,
+                IMM_ATOM_TAG => TermType::Atom,
+                IMM_PID_TAG => TermType::Pid,
+                IMM_PORT_TAG => TermType::Port,
+                _ => TermType::Unknown,
+            };
+        }
+        if is_cons_word(self.raw) {
+            return TermType::List;
+        }
+        if is_tuple_word(self.raw) {
+            return TermType::Tuple;
+        }
+        self.env.0.bridge.boxed_term_type(self.raw)
+    }
+
+    /// Return `true` when `self` is an atom.
+    #[inline(always)]
+    pub fn is_atom(self) -> bool {
+        self.get_type() == TermType::Atom
+    }
+
+    /// Return `true` when `self` is a byte-aligned binary.
+    #[inline(always)]
+    pub fn is_binary(self) -> bool {
+        self.get_type() == TermType::Binary
+    }
+
+    /// Return `true` when `self` is a binary or bitstring.
+    #[inline(always)]
+    pub fn is_bitstring(self) -> bool {
+        matches!(self.get_type(), TermType::Binary | TermType::Bitstring)
+    }
+
+    /// Return `true` when `self` is `[]`.
+    #[inline(always)]
+    pub fn is_empty_list(self) -> bool {
+        self.get_type() == TermType::EmptyList
+    }
+
+    /// Return `true` when `self` is a fun.
+    #[inline(always)]
+    pub fn is_fun(self) -> bool {
+        self.get_type() == TermType::Fun
+    }
+
+    /// Return `true` when `self` is a list cell or `[]`.
+    #[inline(always)]
+    pub fn is_list(self) -> bool {
+        matches!(self.get_type(), TermType::List | TermType::EmptyList)
+    }
+
+    /// Return `true` when `self` is a map.
+    #[inline(always)]
+    pub fn is_map(self) -> bool {
+        self.get_type() == TermType::Map
+    }
+
+    /// Return `true` when `self` is an integer or float.
+    #[inline(always)]
+    pub fn is_number(self) -> bool {
+        matches!(self.get_type(), TermType::Integer | TermType::Float)
+    }
+
+    /// Return `true` when `self` is a pid.
+    #[inline(always)]
+    pub fn is_pid(self) -> bool {
+        self.get_type() == TermType::Pid
+    }
+
+    /// Return `true` when `self` is a port.
+    #[inline(always)]
+    pub fn is_port(self) -> bool {
+        self.get_type() == TermType::Port
+    }
+
+    /// Return `true` when `self` is a reference.
+    #[inline(always)]
+    pub fn is_ref(self) -> bool {
+        self.get_type() == TermType::Ref
+    }
+
+    /// Return `true` when `self` is a tuple.
+    #[inline(always)]
+    pub fn is_tuple(self) -> bool {
+        self.get_type() == TermType::Tuple
+    }
+
+    /// Return `true` when `self` is a float.
+    #[inline(always)]
+    pub fn is_float(self) -> bool {
+        self.get_type() == TermType::Float
+    }
+
+    /// Return `true` when `self` is an integer.
+    #[inline(always)]
+    pub fn is_integer(self) -> bool {
+        self.get_type() == TermType::Integer
+    }
+
+    /// Decode an atom term's UTF-8 string name.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::BadArg`] when `self` is not a valid atom.
+    #[inline]
+    pub fn atom_to_string(self) -> NifResult<String> {
+        self.env.0.bridge.atom_to_string(self.raw)
+    }
+
+    /// Borrow a registered Rustler resource of type `T` for the duration of `'a`.
+    pub fn try_get_resource<T: Resource>(&self) -> Option<&'a T> {
+        let cold = self.env.0.bridge.decode_cold_resource(self.raw).ok()?;
+        let expected_domain = self.env.0.ctx.borrow().domain_id;
+        if cold.domain_id != expected_domain || cold.type_id != TypeId::of::<T>() {
+            return None;
+        }
+        let pinned = self.env.0.arc_pins.pin_any(Arc::clone(&cold.holder));
+        pinned
+            .downcast_ref::<runtime::CoreResHolder<T>>()
+            .and_then(runtime::CoreResHolder::get)
+    }
+
+    /// Serialize `self` into an ETF v131 [`OwnedBinary`] with zero `erly_etf::Term` AST staging.
+    ///
+    /// # Panics
+    ///
+    /// Panics if ETF serialization or buffer allocation fails.
+    pub fn to_binary(self) -> OwnedBinary {
+        let slab = self
+            .env
+            .0
+            .bridge
+            .detach_to_slab(self.raw, self.env.0.atoms)
+            .expect("Term::to_binary detach succeeded");
+        let nodes = NodeIdentityTable::new();
+        let vm_id = VmIdentity::new(self.env.0.atoms, "nonode@nohost", 0);
+        let bytes = slab
+            .with_turn_read(&[], |read, root| {
+                encode_etf_v131(
+                    read,
+                    root.raw(),
+                    self.env.0.atoms,
+                    &nodes,
+                    &vm_id,
+                    EtfEncodeOpts::default(),
+                )
+            })
+            .expect("Term::to_binary ETF v131 encode succeeded");
+        OwnedBinary::from_slice(&bytes).expect("OwnedBinary within MAX_NIF_BINARY_BYTES")
+    }
+
+    /// Compute portable 27-bit `erlang:phash2/1` directly over heap words.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the term contains an invalid heap reference.
+    #[inline]
+    pub fn hash_phash2(&self) -> u32 {
+        self.env
+            .0
+            .bridge
+            .hash_phash2(self.raw)
+            .expect("Term::hash_phash2 succeeded")
+    }
+
+    /// Compute VM-local salted hash.
+    #[inline]
+    pub fn hash_internal(&self, salt: u32) -> u32 {
+        self.env.0.bridge.hash_internal(self.raw, salt)
+    }
+
+    /// Construct an empty list `[]` in `env`.
+    #[inline(always)]
+    pub const fn list_new_empty(env: Env<'a>) -> Self {
+        Self {
+            env,
+            raw: RawWord::nil(),
+        }
+    }
+
+    /// Return the length of a proper list.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::BadArg`] when `self` is not a proper list.
+    #[inline]
+    pub fn list_length(self) -> NifResult<usize> {
+        self.env.0.bridge.list_length(self.raw)
+    }
+
+    /// Split a non-empty list cell into `(head, tail)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::BadArg`] when `self` is not a cons cell.
+    #[inline]
+    pub fn list_get_cell(self) -> NifResult<(Self, Self)> {
+        let (h, t) = self.env.0.bridge.list_get_cell(self.raw)?;
+        Ok((
+            Self {
+                env: self.env,
+                raw: h,
+            },
+            Self {
+                env: self.env,
+                raw: t,
+            },
+        ))
+    }
+
+    /// Reverse a proper list in `self`'s environment.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::BadArg`] when `self` is not a proper list.
+    #[inline]
+    pub fn list_reverse(self) -> NifResult<Self> {
+        let raw = self.env.0.bridge.list_reverse(self.raw)?;
+        Ok(Self { env: self.env, raw })
+    }
+
+    /// Convert `self` into a [`ListIterator`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::BadArg`] when `self` is neither a list cell nor `[]`.
+    #[inline]
+    pub fn into_list_iterator(self) -> NifResult<ListIterator<'a>> {
+        ListIterator::new(self).ok_or(Error::BadArg)
+    }
+
+    /// Construct an empty map `%{}` in `env`.
+    #[inline]
+    pub fn map_new(env: Env<'a>) -> Self {
+        Self {
+            env,
+            raw: env.0.bridge.map_new_raw(),
+        }
+    }
+
+    /// Construct a map from parallel key and value slices, rejecting duplicate keys.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::BadArg`] if lengths differ or duplicate keys exist.
+    pub fn map_from_arrays(
+        env: Env<'a>,
+        keys: &[impl Encoder],
+        vals: &[impl Encoder],
+    ) -> NifResult<Self> {
+        if keys.len() != vals.len() {
+            return Err(Error::BadArg);
+        }
+        let mut kr = Vec::with_capacity(keys.len());
+        let mut vr = Vec::with_capacity(vals.len());
+        for (k, v) in keys.iter().zip(vals.iter()) {
+            kr.push(k.encode(env).raw);
+            vr.push(v.encode(env).raw);
+        }
+        let raw = env.0.bridge.map_from_arrays_raw(&kr, &vr)?;
+        Ok(Self { env, raw })
+    }
+
+    /// Construct a map from parallel [`Term`] slices, rejecting duplicate keys.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::BadArg`] if lengths differ or duplicate keys exist.
+    pub fn map_from_term_arrays(
+        env: Env<'a>,
+        keys: &[Term<'a>],
+        vals: &[Term<'a>],
+    ) -> NifResult<Self> {
+        Self::map_from_arrays(env, keys, vals)
+    }
+
+    /// Return the number of entries in a map.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::BadArg`] when `self` is not a map.
+    #[inline]
+    pub fn map_size(self) -> NifResult<usize> {
+        self.env.0.bridge.map_size(self.raw)
+    }
+
+    /// Look up `key` in a map by exact equality (`=:=`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::BadArg`] when `self` is not a map or `key` is absent.
+    #[inline]
+    pub fn map_get(self, key: impl Encoder) -> NifResult<Self> {
+        let k = key.encode(self.env);
+        let raw = self.env.0.bridge.map_get_raw(self.raw, k.raw)?;
+        Ok(Self { env: self.env, raw })
+    }
+
+    /// Insert or overwrite `key => value` in a map.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::BadArg`] when `self` is not a map.
+    #[inline]
+    pub fn map_put(self, key: impl Encoder, value: impl Encoder) -> NifResult<Self> {
+        let k = key.encode(self.env);
+        let v = value.encode(self.env);
+        let raw = self.env.0.bridge.map_put_raw(self.raw, k.raw, v.raw)?;
+        Ok(Self { env: self.env, raw })
+    }
+
+    /// Remove `key` from a map if present.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::BadArg`] when `self` is not a map.
+    #[inline]
+    pub fn map_remove(self, key: impl Encoder) -> NifResult<Self> {
+        let k = key.encode(self.env);
+        let raw = self.env.0.bridge.map_remove_raw(self.raw, k.raw)?;
+        Ok(Self { env: self.env, raw })
+    }
+
+    /// Update an existing `key` in a map.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::BadArg`] when `self` is not a map or `key` is absent.
+    #[inline]
+    pub fn map_update(self, key: impl Encoder, new_value: impl Encoder) -> NifResult<Self> {
+        let k = key.encode(self.env);
+        let v = new_value.encode(self.env);
+        let raw = self.env.0.bridge.map_update_raw(self.raw, k.raw, v.raw)?;
+        Ok(Self { env: self.env, raw })
+    }
+
+    /// Convert `self` into a [`MapIterator`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::BadArg`] when `self` is not a map.
+    #[inline]
+    pub fn into_map_iterator(self) -> NifResult<MapIterator<'a>> {
+        MapIterator::new(self).ok_or(Error::BadArg)
+    }
+
+    /// Inspect `self` as a borrowed [`Binary`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::BadArg`] when `self` is not a byte-aligned binary.
+    #[inline]
+    pub fn into_binary(self) -> NifResult<Binary<'a>> {
+        Binary::from_term(self)
+    }
+
+    /// Inspect `self` as a binary or flatten byte iodata into a [`Binary`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::BadArg`] when `self` is neither a binary nor valid iodata.
+    #[inline]
+    pub fn decode_as_binary(self) -> NifResult<Binary<'a>> {
+        if self.is_binary() {
+            Binary::from_term(self)
+        } else {
+            Binary::from_iolist(self)
+        }
+    }
+
+    /// Inspect `self` as a bit-level [`Bitstring`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::BadArg`] when `self` is not a binary or bitstring.
+    #[inline]
+    pub fn into_bitstring(self) -> NifResult<Bitstring<'a>> {
+        Bitstring::from_term(self)
+    }
+}
+
+// ============================================================================
+// `TermType`, `Error`, `NifResult`, `Return`, `ErlOption`, `Truthy`
+// ============================================================================
+
+/// Rustler `0.37.4` dynamic term classification.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CoreTermType {
+    /// Atom term.
+    Atom,
+    /// Byte-aligned binary (`bit_size % 8 == 0`).
+    Binary,
+    /// Non-byte-aligned bitstring (`bit_size % 8 != 0`).
+    Bitstring,
+    /// IEEE-754 finite float.
+    Float,
+    /// Local or external fun.
+    Fun,
+    /// Small or arbitrary-precision integer.
+    Integer,
+    /// Non-empty cons list cell.
+    List,
+    /// FlatMap (`<= 32`) or HAMT (`> 32`) map.
+    Map,
+    /// Local or external pid.
+    Pid,
+    /// Local or external port.
+    Port,
+    /// Ordinary or cold-handle reference.
+    Ref,
+    /// Tuple (including `{}`).
+    Tuple,
+    /// Empty list `[]`.
+    EmptyList,
+    /// Unclassified internal header.
+    Unknown,
+}
+pub use self::CoreTermType as TermType;
+
+/// Rustler `0.37.4` NIF error signaling return vs raise outcomes.
+pub enum CoreError {
+    /// Raise `error:badarg`.
+    BadArg,
+    /// Return the bare atom `name` as a normal value.
+    Atom(&'static str),
+    /// Raise `error:<name>`.
+    RaiseAtom(&'static str),
+    /// Raise `error:<encoded term>`.
+    RaiseTerm(Box<dyn Encoder>),
+    /// Return `{error, <encoded term>}` as a normal value.
+    Term(Box<dyn Encoder>),
+}
+pub use self::CoreError as Error;
+
+impl fmt::Debug for Error {
+    fn fmt(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::BadArg => write!(fmt, "{{error, badarg}}"),
+            Self::Atom(v) => write!(fmt, "{{error, {v}}}"),
+            Self::RaiseAtom(v) => write!(fmt, "throw({v})"),
+            Self::RaiseTerm(_) => write!(fmt, "throw(<term>)"),
+            Self::Term(_) => write!(fmt, "{{error, {{:error, <term>}}}}"),
+        }
+    }
+}
+
+/// Standard Rustler NIF result alias.
+pub type NifResult<T> = Result<T, Error>;
+
+/// Pre-encoded NIF return or semantic [`Error`].
+pub enum CoreReturn<'a> {
+    /// Return `Term<'a>` directly.
+    Term(Term<'a>),
+    /// Apply semantic [`Error`] handling in the active call `Env`.
+    Error(Error),
+}
+pub use self::CoreReturn as Return;
+
+/// Erlang option wrapper encoding `None` as `:undefined`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct CoreErlOption<T>(
+    /// Wrapped optional value.
+    pub Option<T>,
+);
+pub use self::CoreErlOption as ErlOption;
+
+impl<T> ErlOption<T> {
+    /// Wrap `Some(value)`.
+    #[inline(always)]
+    pub const fn some(value: T) -> Self {
+        Self(Some(value))
+    }
+
+    /// Construct `ErlOption(None)` (`:undefined`).
+    #[inline(always)]
+    pub const fn none() -> Self {
+        Self(None)
+    }
+}
+
+impl<T> From<Option<T>> for ErlOption<T> {
+    #[inline(always)]
+    fn from(value: Option<T>) -> Self {
+        Self(value)
+    }
+}
+
+impl<T> From<ErlOption<T>> for Option<T> {
+    #[inline(always)]
+    fn from(value: ErlOption<T>) -> Self {
+        value.0
+    }
+}
+
+/// Elixir truthiness wrapper (`false` and `nil` decode to `false`, everything else to `true`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct CoreTruthy(
+    /// Decoded Elixir truthiness boolean.
+    pub bool,
+);
+pub use self::CoreTruthy as Truthy;
+
+// ============================================================================
+// `ListIterator<'a>` & `MapIterator<'a>`
+// ============================================================================
+
+/// Zero-staging iterator over a BEAM list's cons spine.
+pub struct CoreListIterator<'a> {
+    env: Env<'a>,
+    cursor: RawWord,
+}
+pub use self::CoreListIterator as ListIterator;
+
+impl<'a> ListIterator<'a> {
+    /// Create a list iterator if `term` is a list cell or `[]`.
+    #[inline]
+    pub fn new(term: Term<'a>) -> Option<Self> {
+        term.is_list().then_some(Self {
+            env: term.env,
+            cursor: term.raw,
+        })
+    }
+
+    /// Step the list without panicking on an improper tail.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::BadArg`] if an improper tail is encountered.
+    pub fn next_checked(&mut self) -> NifResult<Option<Term<'a>>> {
+        if self.cursor.is_nil() {
+            return Ok(None);
+        }
+        let (head, tail) = self.env.0.bridge.list_get_cell(self.cursor)?;
+        self.cursor = tail;
+        Ok(Some(Term {
+            env: self.env,
+            raw: head,
+        }))
+    }
+}
+
+impl<'a> Iterator for ListIterator<'a> {
+    type Item = Term<'a>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self.next_checked() {
+            Ok(item) => item,
+            Err(_) => panic!("list iterator found improper list"),
+        }
+    }
+}
+
+/// Double-ended iterator over a `FlatMap` or `HAMT` map.
+pub struct CoreMapIterator<'a> {
+    env: Env<'a>,
+    pairs: std::collections::VecDeque<(RawWord, RawWord)>,
+}
+pub use self::CoreMapIterator as MapIterator;
+
+impl<'a> MapIterator<'a> {
+    /// Create a map iterator if `map` is a BEAM map.
+    pub fn new(map: Term<'a>) -> Option<Self> {
+        let pairs = map.env.0.bridge.map_pairs_raw(map.raw).ok()?;
+        Some(Self {
+            env: map.env,
+            pairs: pairs.into(),
+        })
+    }
+}
+
+impl<'a> Iterator for MapIterator<'a> {
+    type Item = (Term<'a>, Term<'a>);
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        self.pairs.pop_front().map(|(k, v)| {
+            (
+                Term {
+                    env: self.env,
+                    raw: k,
+                },
+                Term {
+                    env: self.env,
+                    raw: v,
+                },
+            )
+        })
+    }
+}
+
+impl DoubleEndedIterator for MapIterator<'_> {
+    #[inline]
+    fn next_back(&mut self) -> Option<Self::Item> {
+        self.pairs.pop_back().map(|(k, v)| {
+            (
+                Term {
+                    env: self.env,
+                    raw: k,
+                },
+                Term {
+                    env: self.env,
+                    raw: v,
+                },
+            )
+        })
+    }
+}
+
+// ============================================================================
+// Zero-Copy `Binary<'a>`, `Bitstring<'a>`, `OwnedBinary`, & `NewBinary<'a>`
+// ============================================================================
+
+/// Borrowed BEAM binary (`RefcBin` borrowed zero-copy; `HeapBin` pinned in `CallPinArena`).
+#[derive(Clone, Copy)]
+pub struct CoreBinary<'a> {
+    bytes: &'a [u8],
+    term: Term<'a>,
+}
+pub use self::CoreBinary as Binary;
+
+impl<'a> Binary<'a> {
+    /// Inspect `term` as a byte-aligned binary (`0` byte copies for `RefcBin`s).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::BadArg`] when `term` is not a byte-aligned binary.
+    #[inline]
+    pub fn from_term(term: Term<'a>) -> NifResult<Self> {
+        let (bytes, raw) = term.env.0.bridge.pin_binary(term.raw)?;
+        Ok(Self {
+            bytes,
+            term: Term { env: term.env, raw },
+        })
+    }
+
+    /// Flatten byte iodata into a call-scoped [`Binary`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::BadArg`] for invalid iodata or raises `system_limit` on overflow.
+    #[inline]
+    pub fn from_iolist(term: Term<'a>) -> NifResult<Self> {
+        let (bytes, raw) = term.env.0.bridge.pin_iolist(term.raw)?;
+        Ok(Self {
+            bytes,
+            term: Term { env: term.env, raw },
+        })
+    }
+
+    /// Transfer an [`OwnedBinary`] into `env` without copying `> 64 B` buffers.
+    #[inline]
+    pub fn from_owned(owned: OwnedBinary, env: Env<'a>) -> Self {
+        let (bytes, raw) = env.0.bridge.release_owned_binary(owned.0);
+        Self {
+            bytes,
+            term: Term { env, raw },
+        }
+    }
+
+    /// Copy this borrowed binary into a mutable [`OwnedBinary`].
+    #[inline]
+    pub fn to_owned(&self) -> Option<OwnedBinary> {
+        OwnedBinary::from_slice(self.bytes)
+    }
+
+    /// Return this binary as a [`Term`] in `env`.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `env` belongs to a different call frame.
+    #[inline]
+    pub fn to_term<'other>(&self, env: Env<'other>) -> Term<'other> {
+        self.term.in_env(env)
+    }
+
+    /// Return the borrowed byte slice tied to `'a`.
+    #[inline(always)]
+    pub const fn as_slice(&self) -> &'a [u8] {
+        self.bytes
+    }
+
+    /// Create a zero-copy 4-word `HDR_SUB_BIN` slice over `offset..offset + length`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::BadArg`] when `offset + length` exceeds `self.len()`.
+    #[inline]
+    pub fn make_subbinary(&self, offset: usize, length: usize) -> NifResult<Self> {
+        let (bytes, raw) = self
+            .term
+            .env
+            .0
+            .bridge
+            .make_subbinary(self.term.raw, offset, length)?;
+        Ok(Self {
+            bytes,
+            term: Term {
+                env: self.term.env,
+                raw,
+            },
+        })
+    }
+}
+
+impl<'a> From<Binary<'a>> for Term<'a> {
+    #[inline(always)]
+    fn from(b: Binary<'a>) -> Self {
+        b.term
+    }
+}
+
+impl Deref for Binary<'_> {
+    type Target = [u8];
+
+    #[inline(always)]
+    fn deref(&self) -> &[u8] {
+        self.bytes
+    }
+}
+
+impl std::borrow::Borrow<[u8]> for Binary<'_> {
+    #[inline(always)]
+    fn borrow(&self) -> &[u8] {
+        self.bytes
+    }
+}
+
+impl PartialEq for Binary<'_> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.bytes == other.bytes
+    }
+}
+
+impl Eq for Binary<'_> {}
+
+impl Hash for Binary<'_> {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.bytes.hash(state);
+    }
+}
+
+impl fmt::Debug for Binary<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Binary")
+            .field("len", &self.bytes.len())
+            .finish()
+    }
+}
+
+/// Bit-level BEAM bitstring view supporting arbitrary `bit_len % 8 != 0`.
+#[derive(Clone, Copy)]
+pub struct CoreBitstring<'a> {
+    term: Term<'a>,
+    bit_len: usize,
+    byte_len: usize,
+    byte_aligned: bool,
+}
+pub use self::CoreBitstring as Bitstring;
+
+impl<'a> Bitstring<'a> {
+    /// Inspect `term` as a [`Bitstring`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::BadArg`] when `term` is neither a binary nor a bitstring.
+    pub fn from_term(term: Term<'a>) -> NifResult<Self> {
+        let (bit_len, byte_len, byte_aligned) = term.env.0.bridge.bitstring_meta(term.raw)?;
+        Ok(Self {
+            term,
+            bit_len,
+            byte_len,
+            byte_aligned,
+        })
+    }
+
+    /// Total bit length.
+    #[inline(always)]
+    pub const fn bit_len(&self) -> usize {
+        self.bit_len
+    }
+
+    /// Rounded-up byte length (`bit_len.div_ceil(8)`).
+    #[inline(always)]
+    pub const fn byte_len(&self) -> usize {
+        self.byte_len
+    }
+
+    /// Return `true` when `bit_len % 8 == 0`.
+    #[inline(always)]
+    pub const fn is_byte_aligned(&self) -> bool {
+        self.byte_aligned
+    }
+
+    /// Read single bit (`0` or `1`) at `rel_bit`.
+    #[inline]
+    pub fn bit_at(&self, rel_bit: usize) -> Option<u8> {
+        self.term
+            .env
+            .0
+            .bridge
+            .bitstring_bit_at(self.term.raw, rel_bit)
+    }
+
+    /// Read `count <= 64` big-endian bits starting at `rel_bit`.
+    #[inline]
+    pub fn read_bits_u64(&self, rel_bit: usize, count: usize) -> Option<u64> {
+        self.term
+            .env
+            .0
+            .bridge
+            .bitstring_read_u64(self.term.raw, rel_bit, count)
+    }
+
+    /// Convert to [`Binary`] if byte-aligned.
+    #[inline]
+    pub fn as_binary(&self) -> Option<Binary<'a>> {
+        Binary::from_term(self.term).ok()
+    }
+
+    /// Rebrand as [`Term`] in `env`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `env` is a different call frame.
+    #[inline]
+    pub fn to_term<'b>(&self, env: Env<'b>) -> Term<'b> {
+        self.term.in_env(env)
+    }
+}
+
+/// Independently owned mutable binary tracked under `OriginAlloc<Binary>`.
+///
+/// Calling [`OwnedBinary::release`] transfers `> 64 B` buffers directly into
+/// `OffHeapBinTable` (`HDR_REFC_BIN`) with **zero `.to_vec()` byte copies**.
+pub struct CoreOwnedBinary(pub(crate) OwnedNifBinary);
+pub(crate) use self::CoreOwnedBinary as OwnedBinary;
+
+impl OwnedBinary {
+    /// Allocate a zero-initialized `OwnedBinary` of `size` bytes.
+    #[inline]
+    pub fn new(size: usize) -> Option<Self> {
+        OwnedNifBinary::new(size).map(Self)
+    }
+
+    /// Copy `src` into a fresh `OwnedBinary`.
+    #[inline]
+    pub fn from_unowned(src: &Binary<'_>) -> Option<Self> {
+        OwnedNifBinary::from_slice(src.as_slice()).map(Self)
+    }
+
+    pub(crate) fn from_slice(bytes: &[u8]) -> Option<Self> {
+        OwnedNifBinary::from_slice(bytes).map(Self)
+    }
+
+    /// Borrow immutable slice.
+    #[inline(always)]
+    pub fn as_slice(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+
+    /// Borrow mutable slice.
+    #[inline(always)]
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        self.0.as_mut_slice()
+    }
+
+    /// Resize in place (`new` bytes zero-filled), returning `false` on limit/allocation failure.
+    #[inline]
+    pub fn realloc(&mut self, size: usize) -> bool {
+        self.0.realloc(size)
+    }
+
+    /// Resize, panicking only if `MAX_NIF_BINARY_BYTES` is exceeded.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `size` exceeds the `256 MiB` NIF binary ceiling.
+    #[inline]
+    pub fn realloc_or_copy(&mut self, size: usize) {
+        assert!(
+            self.0.realloc(size),
+            "OwnedBinary::realloc_or_copy exceeded limit"
+        );
+    }
+
+    /// Release ownership directly into `env` (`0` byte copies for `> 64 B` `RefcBin`s).
+    #[inline]
+    pub fn release<'a>(self, env: Env<'a>) -> Binary<'a> {
+        Binary::from_owned(self, env)
+    }
+}
+
+impl Deref for OwnedBinary {
+    type Target = [u8];
+
+    #[inline(always)]
+    fn deref(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+}
+
+impl DerefMut for OwnedBinary {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut [u8] {
+        self.0.as_mut_slice()
+    }
+}
+
+impl std::borrow::Borrow<[u8]> for OwnedBinary {
+    #[inline(always)]
+    fn borrow(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl std::borrow::BorrowMut<[u8]> for OwnedBinary {
+    #[inline(always)]
+    fn borrow_mut(&mut self) -> &mut [u8] {
+        self.as_mut_slice()
+    }
+}
+
+impl PartialEq for OwnedBinary {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl Eq for OwnedBinary {}
+
+impl PartialEq<Binary<'_>> for OwnedBinary {
+    #[inline]
+    fn eq(&self, other: &Binary<'_>) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl PartialEq<OwnedBinary> for Binary<'_> {
+    #[inline]
+    fn eq(&self, other: &OwnedBinary) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl Hash for OwnedBinary {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_slice().hash(state);
+    }
+}
+
+impl fmt::Debug for OwnedBinary {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OwnedBinary")
+            .field("len", &self.len())
+            .finish()
+    }
+}
+
+/// Call-scoped mutable binary builder (`<= 64 B` stack inline, `> 64 B` zero-copy `OwnedNifBinary`).
+pub struct CoreNewBinary<'a> {
+    env: Env<'a>,
+    owned: OwnedNifBinary,
+}
+pub(crate) use self::CoreNewBinary as NewBinary;
+
+impl<'a> NewBinary<'a> {
+    /// Allocate a zero-filled mutable binary builder in `env`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `size` exceeds `MAX_NIF_BINARY_BYTES` (`256 MiB`).
+    #[inline]
+    pub fn new(env: Env<'a>, size: usize) -> Self {
+        let owned =
+            OwnedNifBinary::new(size).expect("NewBinary::new exceeded MAX_NIF_BINARY_BYTES");
+        Self { env, owned }
+    }
+
+    /// Borrow immutable slice.
+    #[inline(always)]
+    pub fn as_slice(&self) -> &[u8] {
+        self.owned.as_slice()
+    }
+
+    /// Borrow mutable slice.
+    #[inline(always)]
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        self.owned.as_mut_slice()
+    }
+}
+
+impl Deref for NewBinary<'_> {
+    type Target = [u8];
+
+    #[inline(always)]
+    fn deref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl DerefMut for NewBinary<'_> {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut [u8] {
+        self.as_mut_slice()
+    }
+}
+
+impl<'a> From<NewBinary<'a>> for Binary<'a> {
+    #[inline]
+    fn from(nb: NewBinary<'a>) -> Self {
+        let (bytes, raw) = nb.env.0.bridge.release_owned_binary(nb.owned);
+        Binary {
+            bytes,
+            term: Term { env: nb.env, raw },
+        }
+    }
+}
+
+impl<'a> From<NewBinary<'a>> for Term<'a> {
+    #[inline]
+    fn from(nb: NewBinary<'a>) -> Self {
+        Binary::from(nb).term
+    }
+}
+
+// ============================================================================
+// `Atom`, `LocalPid`, `Reference<'a>`, `Monitor`, & `ResourceArc<T>`
+// ============================================================================
+
+/// Canonical Rustler atom wrapping [`erly_symbols::Atom`].
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct CoreAtom(pub(crate) erly_symbols::Atom);
+pub use self::CoreAtom as Atom;
+
+impl Atom {
+    #[doc(hidden)]
+    pub fn __from_macro_name(name: &str) -> Self {
+        let mut codepoints = 0usize;
+        for ch in name.chars() {
+            codepoints += 1;
+            if codepoints > 255 || u32::from(ch) > u32::from(u8::MAX) {
+                panic!("rustler::core_rustler::atoms!: bad atom string");
+            }
+        }
+        erly_symbols::Atom::from_utf8(name.as_bytes())
+            .map(Self)
+            .expect("rustler::core_rustler::atoms!: bad atom string")
+    }
+
+    /// Return the atom's UTF-8 string slice.
+    #[inline(always)]
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+
+    /// Decode `term` as an [`Atom`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::BadArg`] when `term` is not an atom.
+    #[inline]
+    pub fn from_term(term: Term<'_>) -> NifResult<Self> {
+        let s = term.atom_to_string()?;
+        erly_symbols::Atom::from_utf8(s.as_bytes())
+            .map(Self)
+            .map_err(|_| Error::BadArg)
+    }
+
+    /// Encode this atom into `env`.
+    #[inline]
+    pub fn to_term<'a>(self, env: Env<'a>) -> Term<'a> {
+        self.encode(env)
+    }
+
+    /// Intern a Latin-1 atom (`<= 255` bytes) in `env`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::BadArg`] if `bytes.len() > 255`.
+    pub fn from_bytes(env: Env<'_>, bytes: &[u8]) -> NifResult<Self> {
+        let id = env.0.bridge.intern_atom_latin1(bytes)?;
+        let name = env.0.atoms.resolve(id).ok_or(Error::BadArg)?;
+        erly_symbols::Atom::from_utf8(name.as_bytes())
+            .map(Self)
+            .map_err(|_| Error::BadArg)
+    }
+
+    /// Probe an existing Latin-1 atom (`<= 255` bytes) without interning it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::BadArg`] if `bytes.len() > 255`.
+    pub fn try_from_bytes(env: Env<'_>, bytes: &[u8]) -> NifResult<Option<Self>> {
+        if bytes.len() > 255 {
+            return Err(Error::BadArg);
+        }
+        let mut s = String::with_capacity(bytes.len());
+        for &b in bytes {
+            s.push(b as char);
+        }
+        let Some(id) = env.0.bridge.existing_atom(&s) else {
+            return Ok(None);
+        };
+        let resolved = env.0.atoms.resolve(id).ok_or(Error::BadArg)?;
+        let atom = erly_symbols::Atom::from_utf8(resolved.as_bytes()).map_err(|_| Error::BadArg)?;
+        Ok(Some(Self(atom)))
+    }
+
+    /// Intern a Latin-1 string (`<= 255` codepoints, each `<= U+00FF`) in `env`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::BadArg`] if `name` exceeds 255 codepoints or contains non-Latin-1 chars.
+    pub fn from_str(env: Env<'_>, name: &str) -> NifResult<Self> {
+        if name.is_ascii() {
+            return Self::from_bytes(env, name.as_bytes());
+        }
+        let mut latin1 = Vec::with_capacity(name.len().min(255));
+        for ch in name.chars() {
+            if latin1.len() == 255 || u32::from(ch) > u32::from(u8::MAX) {
+                return Err(Error::BadArg);
+            }
+            latin1.push(ch as u8);
+        }
+        Self::from_bytes(env, &latin1)
+    }
+}
+
+impl fmt::Debug for Atom {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut rendered = String::new();
+        erly_symbols::push_atom_name(&mut rendered, self.as_str());
+        f.write_str(&rendered)
+    }
+}
+
+impl PartialEq<Term<'_>> for Atom {
+    #[inline]
+    fn eq(&self, other: &Term<'_>) -> bool {
+        other.atom_to_string().is_ok_and(|s| s == self.0.as_str())
+    }
+}
+
+/// Generate cached [`Atom`] accessors for `core_rustler` derives and NIFs.
+#[macro_export]
+macro_rules! core_atoms {
+    {
+        $(
+            $( #[$attr:meta] )*
+            $name:ident $( = $str:expr )?
+        ),* $(,)?
+    } => {
+        #[allow(non_snake_case, dead_code)]
+        struct CoreRustlerAtoms {
+            $( $name: $crate::core_rustler::Atom ),*
+        }
+        impl CoreRustlerAtoms {
+            fn get() -> &'static Self {
+                use ::std::sync::OnceLock;
+                static ATOMS: OnceLock<CoreRustlerAtoms> = OnceLock::new();
+                ATOMS.get_or_init(|| CoreRustlerAtoms {
+                    $( $name: $crate::core_atoms!(@make $name $( = $str )?) ),*
+                })
+            }
+        }
+        $(
+            $( #[$attr] )*
+            pub fn $name() -> $crate::core_rustler::Atom {
+                CoreRustlerAtoms::get().$name.clone()
+            }
+        )*
+    };
+    (@make $name:ident) => { $crate::core_atoms!(@make $name = ::core::stringify!($name)) };
+    (@make $name:ident = $str:expr) => {{
+        let name: &str = $str;
+        $crate::core_rustler::Atom::__from_macro_name(name)
+    }};
+}
+
+pub use crate::core_atoms as atoms;
+
+/// VM-scoped local process identifier (`RawWord` immediate pid + VM `domain_id`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct CoreLocalPid {
+    pub(crate) raw: RawWord,
+    pub(crate) domain_id: u64,
+}
+pub(crate) use self::CoreLocalPid as LocalPid;
+
+impl LocalPid {
+    /// Construct a `LocalPid` bound to `domain_id`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `raw` is not an immediate local pid word.
+    #[inline]
+    pub fn from_raw_in_domain(raw: RawWord, domain_id: u64) -> Self {
+        assert!(
+            raw.as_pid().is_some(),
+            "LocalPid requires an immediate local pid RawWord"
+        );
+        Self { raw, domain_id }
+    }
+
+    /// Return the underlying immediate `RawWord`.
+    #[inline(always)]
+    pub const fn raw(self) -> RawWord {
+        self.raw
+    }
+
+    /// Return the owning VM domain identifier.
+    #[inline(always)]
+    pub const fn domain_id(self) -> u64 {
+        self.domain_id
+    }
+
+    /// Check whether this local process is currently alive in `env`.
+    #[inline]
+    pub fn is_alive(self, env: Env<'_>) -> bool {
+        env.is_process_alive(self)
+    }
+}
+
+/// Call-scoped BEAM reference handle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CoreReference<'a>(pub(crate) Term<'a>);
+pub use self::CoreReference as Reference;
+
+impl<'a> Reference<'a> {
+    /// Rebrand this reference into `env`.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `env` belongs to a different call frame.
+    #[inline]
+    pub fn in_env<'b>(&self, env: Env<'b>) -> Reference<'b> {
+        Reference(self.0.in_env(env))
+    }
+
+    /// Convert to [`Term`].
+    #[inline(always)]
+    pub const fn as_term(self) -> Term<'a> {
+        self.0
+    }
+}
+
+impl<'a> Deref for Reference<'a> {
+    type Target = Term<'a>;
+
+    #[inline(always)]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<'a> From<Reference<'a>> for Term<'a> {
+    #[inline(always)]
+    fn from(r: Reference<'a>) -> Self {
+        r.0
+    }
+}
+
+/// Opaque resource process-monitor handle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct CoreMonitor {
+    pub(crate) id: u64,
+    pub(crate) handle: ColdHandleId,
+}
+pub use self::CoreMonitor as Monitor;
+
+/// Rustler resource trait backed by `ColdResourceTable` (`HDR_COLD_HANDLE`).
+pub trait CoreResource: Sized + Send + Sync + 'static {
+    /// Set to `true` when [`Self::destructor`] is implemented.
+    const IMPLEMENTS_DESTRUCTOR: bool = false;
+    /// Set to `true` when [`Self::down`] is implemented.
+    const IMPLEMENTS_DOWN: bool = false;
+
+    /// Run immediately before `self` is dropped when all BEAM and Rust handles have released it.
+    #[allow(unused_variables)]
+    fn destructor(self, env: Env<'_>) {}
+
+    /// Run when a process monitored via [`ResourceArc::monitor`] exits.
+    #[allow(unused_variables)]
+    fn down<'a>(&'a self, env: Env<'a>, pid: LocalPid, monitor: Monitor) {}
+}
+pub use self::CoreResource as Resource;
+
+/// Shared Rustler resource handle backed by `ColdResourceTable` `KeepGuard`s.
+pub struct CoreResourceArc<T: Resource> {
+    pub(crate) cold: ColdResourceArc<runtime::CoreErasedResource>,
+    pub(crate) typed: Arc<runtime::CoreResHolder<T>>,
+}
+pub use self::CoreResourceArc as ResourceArc;
+
+impl<T: Resource> RefUnwindSafe for ResourceArc<T> {}
+
+impl<T: Resource + fmt::Debug> fmt::Debug for ResourceArc<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ResourceArc")
+            .field("value", &**self)
+            .field("handle", &self.cold.handle())
+            .finish()
+    }
+}
+
+impl<T: Resource> Clone for ResourceArc<T> {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self {
+            cold: self.cold.clone(),
+            typed: Arc::clone(&self.typed),
+        }
+    }
+}
+
+impl<T: Resource> Deref for ResourceArc<T> {
+    type Target = T;
+
+    #[inline(always)]
+    fn deref(&self) -> &T {
+        self.typed
+            .get()
+            .expect("ResourceArc dereferenced while alive")
+    }
+}
+
+impl<T: Resource> From<T> for ResourceArc<T> {
+    #[inline]
+    fn from(value: T) -> Self {
+        Self::new(value)
+    }
+}
+
+impl<T: Resource> ResourceArc<T> {
+    /// Allocate `data` inside the active [`runtime::CoreResourceDomain`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if called during an `init!` `load` callback (recording an
+    /// allocation-veto violation even if caught!), if no `CoreResourceDomain`
+    /// scope is active, or if `T` has not been committed in that domain.
+    pub fn new(data: T) -> Self {
+        if crate::init_resource_allocation::mark_attempt() {
+            panic!("rustler::ResourceArc::new is not allowed during a NIF load callback");
+        }
+        let domain = runtime::current_core_resource_domain().unwrap_or_else(|| {
+            panic!("rustler::core_rustler::ResourceArc::new requires an active CoreResourceDomain")
+        });
+        domain.alloc_resource_arc(data)
+    }
+
+    /// Allocate `data` explicitly in `domain` (outside `init!` load callbacks).
+    ///
+    /// # Panics
+    ///
+    /// Panics if called during an `init!` `load` callback or if `T` is not
+    /// registered in `domain`.
+    pub fn new_in_domain(domain: &Arc<runtime::CoreResourceDomain>, data: T) -> Self {
+        if crate::init_resource_allocation::mark_attempt() {
+            panic!("rustler::ResourceArc::new is not allowed during a NIF load callback");
+        }
+        domain.alloc_resource_arc(data)
+    }
+
+    /// Return the underlying `ColdHandleId` in `SharedColdResourceTable`.
+    #[inline]
+    pub fn handle(&self) -> Option<ColdHandleId> {
+        self.cold.handle()
+    }
+
+    ///Monitor `pid` on behalf of this resource, firing [`Resource::down`] if `pid` exits.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `caller_env` is `None` on a process NIF scheduler thread outside
+    /// a resource callback, or `Some(_)` off scheduler threads.
+    pub fn monitor(&self, caller_env: Option<Env<'_>>, pid: &LocalPid) -> Option<Monitor> {
+        if let Some(env) = caller_env {
+            return self.monitor_in_env(env, pid);
+        }
+        if crate::thread::is_scheduler_thread() {
+            assert!(
+                runtime::in_core_resource_callback(),
+                "ResourceArc::monitor requires Some(env) in a process NIF call"
+            );
+        }
+        let domain = self.typed.domain.upgrade()?;
+        domain.monitor_process::<T>(&self.cold, &self.typed, pid)
+    }
+
+    /// Remove an active process monitor created by this resource.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `caller_env` is `None` on a process NIF scheduler thread outside
+    /// a resource callback, or `Some(_)` off scheduler threads.
+    pub fn demonitor(&self, caller_env: Option<Env<'_>>, monitor: &Monitor) -> bool {
+        if let Some(env) = caller_env {
+            return self.demonitor_in_env(env, monitor);
+        }
+        if crate::thread::is_scheduler_thread() {
+            assert!(
+                runtime::in_core_resource_callback(),
+                "ResourceArc::demonitor requires Some(env) in a process NIF call"
+            );
+        }
+        let Some(domain) = self.typed.domain.upgrade() else {
+            return false;
+        };
+        domain.demonitor_process(&self.cold, monitor)
+    }
+
+    fn monitor_in_env(&self, env: Env<'_>, pid: &LocalPid) -> Option<Monitor> {
+        if !T::IMPLEMENTS_DOWN {
+            return None;
+        }
+        let env_domain_id = env.0.ctx.borrow().domain_id;
+        if self.cold.domain_id != env_domain_id || pid.domain_id != env_domain_id {
+            return None;
+        }
+        if !env.is_process_alive(*pid) {
+            return None;
+        }
+        let domain = self.typed.domain.upgrade()?;
+        domain.monitor_process_checked::<T>(&self.cold, &self.typed, pid)
+    }
+
+    fn demonitor_in_env(&self, env: Env<'_>, monitor: &Monitor) -> bool {
+        if !T::IMPLEMENTS_DOWN {
+            return false;
+        }
+        let env_domain_id = env.0.ctx.borrow().domain_id;
+        if self.cold.domain_id != env_domain_id {
+            return false;
+        }
+        let Some(domain) = self.typed.domain.upgrade() else {
+            return false;
+        };
+        domain.demonitor_process(&self.cold, monitor)
+    }
+}
+
+// ============================================================================
+// `Encoder` & `Decoder<'a>` Traits and Built-in Implementations
+// ============================================================================
+
+/// Zero-staging Rustler value encoder writing directly to `Env<'a>`.
+pub trait CoreEncoder {
+    /// Encode `self` into `env`.
+    fn encode<'a>(&self, env: Env<'a>) -> Term<'a>;
+}
+pub use self::CoreEncoder as Encoder;
+
+/// Zero-staging Rustler value decoder reading directly from `Term<'a>`.
+pub trait CoreDecoder<'a>: Sized + 'a {
+    /// Decode `term` into `Self`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error`] when `term` does not match `Self`.
+    fn decode(term: Term<'a>) -> NifResult<Self>;
+}
+pub use self::CoreDecoder as Decoder;
+
+impl Encoder for Term<'_> {
+    #[inline(always)]
+    fn encode<'a>(&self, env: Env<'a>) -> Term<'a> {
+        self.in_env(env)
+    }
+}
+
+impl<'a> Decoder<'a> for Term<'a> {
+    #[inline(always)]
+    fn decode(term: Term<'a>) -> NifResult<Self> {
+        Ok(term)
+    }
+}
+
+impl<T: Encoder + ?Sized> Encoder for &T {
+    #[inline(always)]
+    fn encode<'a>(&self, env: Env<'a>) -> Term<'a> {
+        (*self).encode(env)
+    }
+}
+
+impl<T: Encoder + ?Sized> Encoder for Box<T> {
+    #[inline(always)]
+    fn encode<'a>(&self, env: Env<'a>) -> Term<'a> {
+        self.as_ref().encode(env)
+    }
+}
+
+impl<'a, T: Decoder<'a>> Decoder<'a> for Box<T> {
+    #[inline]
+    fn decode(term: Term<'a>) -> NifResult<Self> {
+        T::decode(term).map(Box::new)
+    }
+}
+
+impl Encoder for () {
+    #[inline(always)]
+    fn encode<'a>(&self, env: Env<'a>) -> Term<'a> {
+        Term {
+            env,
+            raw: RawWord::EMPTY_TUPLE,
+        }
+    }
+}
+
+impl<'a> Decoder<'a> for () {
+    #[inline(always)]
+    fn decode(term: Term<'a>) -> NifResult<Self> {
+        if term.raw.0 == EMPTY_TUPLE_RAW {
+            Ok(())
+        } else {
+            Err(Error::BadArg)
+        }
+    }
+}
+
+impl Encoder for bool {
+    #[inline(always)]
+    fn encode<'a>(&self, env: Env<'a>) -> Term<'a> {
+        Term {
+            env,
+            raw: RawWord::atom(if *self { ATOM_TRUE } else { ATOM_FALSE }),
+        }
+    }
+}
+
+impl<'a> Decoder<'a> for bool {
+    #[inline(always)]
+    fn decode(term: Term<'a>) -> NifResult<Self> {
+        match term.raw.as_atom() {
+            Some(ATOM_TRUE) => Ok(true),
+            Some(ATOM_FALSE) => Ok(false),
+            _ => Err(Error::BadArg),
+        }
+    }
+}
+
+impl Encoder for Atom {
+    #[inline]
+    fn encode<'a>(&self, env: Env<'a>) -> Term<'a> {
+        match env.0.bridge.intern_atom(self.as_str()) {
+            Ok(id) => Term {
+                env,
+                raw: RawWord::atom(id),
+            },
+            Err(_) => env.make_badarg_term(),
+        }
+    }
+}
+
+impl<'a> Decoder<'a> for Atom {
+    #[inline]
+    fn decode(term: Term<'a>) -> NifResult<Self> {
+        Self::from_term(term)
+    }
+}
+
+macro_rules! impl_fast_small_signed {
+    ($($ty:ty),+ $(,)?) => {
+        $(
+            impl Encoder for $ty {
+                #[inline(always)]
+                fn encode<'a>(&self, env: Env<'a>) -> Term<'a> {
+                    Term {
+                        env,
+                        raw: RawWord::small(i64::from(*self)),
+                    }
+                }
+            }
+
+            impl<'a> Decoder<'a> for $ty {
+                #[inline(always)]
+                fn decode(term: Term<'a>) -> NifResult<Self> {
+                    if let Some(s) = term.raw.as_small() {
+                        return <$ty>::try_from(s).map_err(|_| Error::BadArg);
+                    }
+                    let v = term.env.0.bridge.decode_i64_slow(term.raw)?;
+                    <$ty>::try_from(v).map_err(|_| Error::BadArg)
+                }
+            }
+        )+
+    };
+}
+
+impl_fast_small_signed!(i8, i16, i32);
+
+macro_rules! impl_fast_small_unsigned {
+    ($($ty:ty),+ $(,)?) => {
+        $(
+            impl Encoder for $ty {
+                #[inline(always)]
+                fn encode<'a>(&self, env: Env<'a>) -> Term<'a> {
+                    Term {
+                        env,
+                        raw: RawWord::small(i64::from(*self)),
+                    }
+                }
+            }
+
+            impl<'a> Decoder<'a> for $ty {
+                #[inline(always)]
+                fn decode(term: Term<'a>) -> NifResult<Self> {
+                    if let Some(s) = term.raw.as_small() {
+                        return <$ty>::try_from(s).map_err(|_| Error::BadArg);
+                    }
+                    let v = term.env.0.bridge.decode_u64_slow(term.raw)?;
+                    <$ty>::try_from(v).map_err(|_| Error::BadArg)
+                }
+            }
+        )+
+    };
+}
+
+impl_fast_small_unsigned!(u8, u16, u32);
+
+impl Encoder for i64 {
+    #[inline(always)]
+    fn encode<'a>(&self, env: Env<'a>) -> Term<'a> {
+        let v = *self;
+        if (SMALL_MIN..=SMALL_MAX).contains(&v) {
+            return Term {
+                env,
+                raw: RawWord::small(v),
+            };
+        }
+        Term {
+            env,
+            raw: env.0.bridge.encode_i64_slow(v),
+        }
+    }
+}
+
+impl<'a> Decoder<'a> for i64 {
+    #[inline(always)]
+    fn decode(term: Term<'a>) -> NifResult<Self> {
+        if let Some(s) = term.raw.as_small() {
+            return Ok(s);
+        }
+        term.env.0.bridge.decode_i64_slow(term.raw)
+    }
+}
+
+impl Encoder for isize {
+    #[inline(always)]
+    fn encode<'a>(&self, env: Env<'a>) -> Term<'a> {
+        (*self as i64).encode(env)
+    }
+}
+
+impl<'a> Decoder<'a> for isize {
+    #[inline(always)]
+    fn decode(term: Term<'a>) -> NifResult<Self> {
+        i64::decode(term).and_then(|v| isize::try_from(v).map_err(|_| Error::BadArg))
+    }
+}
+
+impl Encoder for u64 {
+    #[inline(always)]
+    fn encode<'a>(&self, env: Env<'a>) -> Term<'a> {
+        let v = *self;
+        if v <= SMALL_MAX as u64 {
+            return Term {
+                env,
+                raw: RawWord::small(v as i64),
+            };
+        }
+        Term {
+            env,
+            raw: env.0.bridge.encode_u64_slow(v),
+        }
+    }
+}
+
+impl<'a> Decoder<'a> for u64 {
+    #[inline(always)]
+    fn decode(term: Term<'a>) -> NifResult<Self> {
+        if let Some(s) = term.raw.as_small() {
+            return u64::try_from(s).map_err(|_| Error::BadArg);
+        }
+        term.env.0.bridge.decode_u64_slow(term.raw)
+    }
+}
+
+impl Encoder for usize {
+    #[inline(always)]
+    fn encode<'a>(&self, env: Env<'a>) -> Term<'a> {
+        (*self as u64).encode(env)
+    }
+}
+
+impl<'a> Decoder<'a> for usize {
+    #[inline(always)]
+    fn decode(term: Term<'a>) -> NifResult<Self> {
+        u64::decode(term).and_then(|v| usize::try_from(v).map_err(|_| Error::BadArg))
+    }
+}
+
+impl Encoder for i128 {
+    #[inline]
+    fn encode<'a>(&self, env: Env<'a>) -> Term<'a> {
+        let v = *self;
+        if let Ok(v64) = i64::try_from(v)
+            && (SMALL_MIN..=SMALL_MAX).contains(&v64)
+        {
+            return Term {
+                env,
+                raw: RawWord::small(v64),
+            };
+        }
+        Term {
+            env,
+            raw: env.0.bridge.encode_i128(v),
+        }
+    }
+}
+
+impl<'a> Decoder<'a> for i128 {
+    #[inline]
+    fn decode(term: Term<'a>) -> NifResult<Self> {
+        if let Some(s) = term.raw.as_small() {
+            return Ok(i128::from(s));
+        }
+        term.env.0.bridge.decode_i128(term.raw)
+    }
+}
+
+impl Encoder for u128 {
+    #[inline]
+    fn encode<'a>(&self, env: Env<'a>) -> Term<'a> {
+        let v = *self;
+        if v <= SMALL_MAX as u128 {
+            return Term {
+                env,
+                raw: RawWord::small(v as i64),
+            };
+        }
+        Term {
+            env,
+            raw: env.0.bridge.encode_u128(v),
+        }
+    }
+}
+
+impl<'a> Decoder<'a> for u128 {
+    #[inline]
+    fn decode(term: Term<'a>) -> NifResult<Self> {
+        if let Some(s) = term.raw.as_small() {
+            return u128::try_from(s).map_err(|_| Error::BadArg);
+        }
+        term.env.0.bridge.decode_u128(term.raw)
+    }
+}
+
+impl Encoder for f64 {
+    #[inline]
+    fn encode<'a>(&self, env: Env<'a>) -> Term<'a> {
+        Term {
+            env,
+            raw: env.0.bridge.encode_f64(*self),
+        }
+    }
+}
+
+impl<'a> Decoder<'a> for f64 {
+    #[inline]
+    fn decode(term: Term<'a>) -> NifResult<Self> {
+        if let Some(s) = term.raw.as_small() {
+            return Ok(s as f64);
+        }
+        term.env.0.bridge.decode_f64(term.raw)
+    }
+}
+
+impl Encoder for f32 {
+    #[inline]
+    fn encode<'a>(&self, env: Env<'a>) -> Term<'a> {
+        f64::from(*self).encode(env)
+    }
+}
+
+impl<'a> Decoder<'a> for f32 {
+    #[inline]
+    fn decode(term: Term<'a>) -> NifResult<Self> {
+        let v = f64::decode(term)? as f32;
+        if v.is_finite() {
+            Ok(v)
+        } else {
+            Err(Error::BadArg)
+        }
+    }
+}
+
+impl Encoder for str {
+    #[inline]
+    fn encode<'a>(&self, env: Env<'a>) -> Term<'a> {
+        Term {
+            env,
+            raw: env.0.bridge.alloc_bytes_raw(self.as_bytes()),
+        }
+    }
+}
+
+impl Encoder for String {
+    #[inline(always)]
+    fn encode<'a>(&self, env: Env<'a>) -> Term<'a> {
+        self.as_str().encode(env)
+    }
+}
+
+impl<'a> Decoder<'a> for &'a str {
+    #[inline]
+    fn decode(term: Term<'a>) -> NifResult<Self> {
+        let b = Binary::from_term(term)?;
+        core::str::from_utf8(b.as_slice()).map_err(|_| Error::BadArg)
+    }
+}
+
+impl<'a> Decoder<'a> for String {
+    #[inline]
+    fn decode(term: Term<'a>) -> NifResult<Self> {
+        <&str>::decode(term).map(ToOwned::to_owned)
+    }
+}
+
+impl<'a> Decoder<'a> for &'a [u8] {
+    #[inline]
+    fn decode(term: Term<'a>) -> NifResult<Self> {
+        Binary::from_term(term).map(|b| b.as_slice())
+    }
+}
+
+impl Encoder for Binary<'_> {
+    #[inline(always)]
+    fn encode<'a>(&self, env: Env<'a>) -> Term<'a> {
+        self.to_term(env)
+    }
+}
+
+impl<'a> Decoder<'a> for Binary<'a> {
+    #[inline(always)]
+    fn decode(term: Term<'a>) -> NifResult<Self> {
+        Binary::from_term(term)
+    }
+}
+
+impl Encoder for Bitstring<'_> {
+    #[inline(always)]
+    fn encode<'a>(&self, env: Env<'a>) -> Term<'a> {
+        self.to_term(env)
+    }
+}
+
+impl<'a> Decoder<'a> for Bitstring<'a> {
+    #[inline(always)]
+    fn decode(term: Term<'a>) -> NifResult<Self> {
+        Bitstring::from_term(term)
+    }
+}
+
+impl Encoder for LocalPid {
+    #[inline]
+    fn encode<'a>(&self, env: Env<'a>) -> Term<'a> {
+        let env_domain = env.0.ctx.borrow().domain_id;
+        assert_eq!(
+            self.domain_id, env_domain,
+            "LocalPid cannot be encoded into another VM's Env"
+        );
+        Term { env, raw: self.raw }
+    }
+}
+
+impl<'a> Decoder<'a> for LocalPid {
+    #[inline]
+    fn decode(term: Term<'a>) -> NifResult<Self> {
+        if term.raw.as_pid().is_some() {
+            let domain_id = term.env.0.ctx.borrow().domain_id;
+            Ok(Self {
+                raw: term.raw,
+                domain_id,
+            })
+        } else {
+            Err(Error::BadArg)
+        }
+    }
+}
+
+impl Encoder for Reference<'_> {
+    #[inline]
+    fn encode<'a>(&self, env: Env<'a>) -> Term<'a> {
+        self.0.in_env(env)
+    }
+}
+
+impl<'a> Decoder<'a> for Reference<'a> {
+    #[inline]
+    fn decode(term: Term<'a>) -> NifResult<Self> {
+        if term.is_ref() {
+            Ok(Reference(term))
+        } else {
+            Err(Error::BadArg)
+        }
+    }
+}
+
+impl<'a> Decoder<'a> for ListIterator<'a> {
+    #[inline]
+    fn decode(term: Term<'a>) -> NifResult<Self> {
+        Self::new(term).ok_or(Error::BadArg)
+    }
+}
+
+impl<'a> Decoder<'a> for MapIterator<'a> {
+    #[inline]
+    fn decode(term: Term<'a>) -> NifResult<Self> {
+        Self::new(term).ok_or(Error::BadArg)
+    }
+}
+
+impl<T: Encoder> Encoder for [T] {
+    fn encode<'a>(&self, env: Env<'a>) -> Term<'a> {
+        let mut raws = Vec::with_capacity(self.len());
+        for item in self {
+            raws.push(item.encode(env).raw);
+        }
+        Term {
+            env,
+            raw: env.0.bridge.encode_list_raw(&raws),
+        }
+    }
+}
+
+impl<T: Encoder> Encoder for Vec<T> {
+    #[inline(always)]
+    fn encode<'a>(&self, env: Env<'a>) -> Term<'a> {
+        self.as_slice().encode(env)
+    }
+}
+
+impl<'a, T: Decoder<'a>> Decoder<'a> for Vec<T> {
+    fn decode(term: Term<'a>) -> NifResult<Self> {
+        let mut iter = term.into_list_iterator()?;
+        let mut out = Vec::new();
+        while let Some(elem) = iter.next_checked()? {
+            out.push(T::decode(elem)?);
+        }
+        Ok(out)
+    }
+}
+
+impl<T: Encoder> Encoder for Option<T> {
+    #[inline]
+    fn encode<'a>(&self, env: Env<'a>) -> Term<'a> {
+        match self {
+            Some(v) => v.encode(env),
+            None => match env.0.bridge.intern_atom("nil") {
+                Ok(id) => Term {
+                    env,
+                    raw: RawWord::atom(id),
+                },
+                Err(_) => Term {
+                    env,
+                    raw: RawWord::atom(ATOM_UNDEFINED),
+                },
+            },
+        }
+    }
+}
+
+impl<'a, T: Decoder<'a>> Decoder<'a> for Option<T> {
+    #[inline]
+    fn decode(term: Term<'a>) -> NifResult<Self> {
+        if let Ok(v) = T::decode(term) {
+            return Ok(Some(v));
+        }
+        if term.atom_to_string().is_ok_and(|s| s == "nil") {
+            return Ok(None);
+        }
+        Err(Error::BadArg)
+    }
+}
+
+impl<T: Encoder> Encoder for ErlOption<T> {
+    #[inline]
+    fn encode<'a>(&self, env: Env<'a>) -> Term<'a> {
+        match &self.0 {
+            Some(v) => v.encode(env),
+            None => Term {
+                env,
+                raw: RawWord::atom(ATOM_UNDEFINED),
+            },
+        }
+    }
+}
+
+impl<'a, T: Decoder<'a>> Decoder<'a> for ErlOption<T> {
+    #[inline]
+    fn decode(term: Term<'a>) -> NifResult<Self> {
+        if let Ok(v) = T::decode(term) {
+            return Ok(ErlOption(Some(v)));
+        }
+        if term.raw.as_atom() == Some(ATOM_UNDEFINED) {
+            return Ok(ErlOption(None));
+        }
+        Err(Error::BadArg)
+    }
+}
+
+impl<T: Encoder, E: Encoder> Encoder for Result<T, E> {
+    #[inline]
+    fn encode<'a>(&self, env: Env<'a>) -> Term<'a> {
+        match self {
+            Ok(v) => env.ok_tuple(v),
+            Err(e) => env.error_tuple(e),
+        }
+    }
+}
+
+impl<'a, T: Decoder<'a>, E: Decoder<'a>> Decoder<'a> for Result<T, E> {
+    fn decode(term: Term<'a>) -> NifResult<Self> {
+        if term.env.0.bridge.tuple_arity(term.raw)? != 2 {
+            return Err(Error::BadArg);
+        }
+        let tag = term.env.0.bridge.tuple_element_raw(term.raw, 0)?;
+        let payload = Term {
+            env: term.env,
+            raw: term.env.0.bridge.tuple_element_raw(term.raw, 1)?,
+        };
+        match tag.as_atom() {
+            Some(ATOM_OK) => Ok(Ok(T::decode(payload)?)),
+            Some(ATOM_ERROR) => Ok(Err(E::decode(payload)?)),
+            _ => Err(Error::BadArg),
+        }
+    }
+}
+
+impl<K, V, S> Encoder for HashMap<K, V, S>
+where
+    K: Encoder + Eq + Hash,
+    V: Encoder,
+    S: core::hash::BuildHasher,
+{
+    fn encode<'a>(&self, env: Env<'a>) -> Term<'a> {
+        let mut m = Term::map_new(env);
+        for (k, v) in self {
+            match m.map_put(k, v) {
+                Ok(next) => m = next,
+                Err(_) => return env.make_badarg_term(),
+            }
+        }
+        m
+    }
+}
+
+impl<'a, K, V, S> Decoder<'a> for HashMap<K, V, S>
+where
+    K: Decoder<'a> + Eq + Hash,
+    V: Decoder<'a>,
+    S: core::hash::BuildHasher + Default + 'a,
+{
+    fn decode(term: Term<'a>) -> NifResult<Self> {
+        let size = term.map_size()?;
+        let iter = MapIterator::new(term).ok_or(Error::BadArg)?;
+        let mut out = HashMap::with_capacity_and_hasher(size, S::default());
+        for (k, v) in iter {
+            out.insert(K::decode(k)?, V::decode(v)?);
+        }
+        Ok(out)
+    }
+}
+
+macro_rules! impl_core_tuple {
+    ($len:literal; $($ty:ident $idx:tt),+) => {
+        impl<$($ty: Encoder),+> Encoder for ($($ty,)+) {
+            fn encode<'a>(&self, env: Env<'a>) -> Term<'a> {
+                let words = [$(self.$idx.encode(env).raw),+];
+                Term {
+                    env,
+                    raw: env.0.bridge.make_tuple_raw(&words),
+                }
+            }
+        }
+
+        impl<'a, $($ty: Decoder<'a>),+> Decoder<'a> for ($($ty,)+) {
+            fn decode(term: Term<'a>) -> NifResult<Self> {
+                let elems = term.env.0.bridge.get_tuple_raw(term.raw)?;
+                if elems.len() != $len {
+                    return Err(Error::BadArg);
+                }
+                Ok(($($ty::decode(Term {
+                    env: term.env,
+                    raw: *elems.get($idx).ok_or(Error::BadArg)?,
+                })?,)+))
+            }
+        }
+    };
+}
+
+impl_core_tuple!(1; A 0);
+impl_core_tuple!(2; A 0, B 1);
+impl_core_tuple!(3; A 0, B 1, C 2);
+impl_core_tuple!(4; A 0, B 1, C 2, D 3);
+impl_core_tuple!(5; A 0, B 1, C 2, D 3, E 4);
+impl_core_tuple!(6; A 0, B 1, C 2, D 3, E 4, F 5);
+
+impl Encoder for Truthy {
+    #[inline(always)]
+    fn encode<'a>(&self, env: Env<'a>) -> Term<'a> {
+        self.0.encode(env)
+    }
+}
+
+impl<'a> Decoder<'a> for Truthy {
+    #[inline]
+    fn decode(term: Term<'a>) -> NifResult<Self> {
+        let is_falsey = term
+            .atom_to_string()
+            .is_ok_and(|s| matches!(s.as_str(), "false" | "nil"));
+        Ok(Self(!is_falsey))
+    }
+}
+
+impl<T: Resource> Encoder for ResourceArc<T> {
+    fn encode<'a>(&self, env: Env<'a>) -> Term<'a> {
+        let env_domain = env.0.ctx.borrow().domain_id;
+        assert_eq!(
+            self.cold.domain_id, env_domain,
+            "ResourceArc cannot be encoded into another VM's Env"
+        );
+        let raw = env.0.bridge.encode_cold_resource(&self.cold);
+        Term { env, raw }
+    }
+}
+
+impl<'a, T: Resource + 'a> Decoder<'a> for ResourceArc<T> {
+    fn decode(term: Term<'a>) -> NifResult<Self> {
+        let cold = term.env.0.bridge.decode_cold_resource(term.raw)?;
+        let expected_domain = term.env.0.ctx.borrow().domain_id;
+        if cold.domain_id != expected_domain || cold.type_id != TypeId::of::<T>() {
+            return Err(Error::BadArg);
+        }
+        if cold.handle().map(|h| h.kind) != Some(ColdKind::Resource) {
+            return Err(Error::BadArg);
+        }
+        let typed = Arc::clone(&cold.holder)
+            .downcast::<runtime::CoreResHolder<T>>()
+            .map_err(|_| Error::BadArg)?;
+        Ok(Self { cold, typed })
+    }
+}
+
+impl<'a, T: Resource + 'a> Decoder<'a> for &'a T {
+    #[inline]
+    fn decode(term: Term<'a>) -> NifResult<Self> {
+        term.try_get_resource::<T>().ok_or(Error::BadArg)
+    }
+}
+
+// ============================================================================
+// Rustler `0.37.4` Submodule Paths (`schedule`, `thread`, `error`, `return`, `types`)
+// ============================================================================
+
+pub use schedule::SchedulerFlags;
+
+/// Scheduling class and cooperative timeslice helpers.
+pub mod schedule {
+    use super::Env;
+
+    /// Scheduler class selected for a Rustler NIF.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum CoreSchedulerFlags {
+        /// Normal BEAM scheduler thread.
+        Normal = 0,
+        /// Dirty CPU worker thread.
+        DirtyCpu = 1,
+        /// Dirty I/O worker thread.
+        DirtyIo = 2,
+    }
+    pub use self::CoreSchedulerFlags as SchedulerFlags;
+
+    /// Charge `percent` (`1..=100`, `40` reductions per percent) to the caller's budget.
+    #[inline]
+    pub fn consume_timeslice(env: Env<'_>, percent: i32) -> bool {
+        env.consume_timeslice(percent)
+    }
+}
+
+/// Scheduler-context query matching `rustler::thread`.
+pub mod thread {
+    /// Return `true` while executing an admitted normal/dirty NIF, load, or resource callback.
+    #[inline]
+    pub fn is_scheduler_thread() -> bool {
+        crate::thread::is_scheduler_thread()
+    }
+}
+
+/// Error module alias matching `rustler::error`.
+pub mod error {
+    pub use super::Error;
+}
+
+/// Return module alias matching `rustler::return`.
+pub mod r#return {
+    pub use super::Return;
+}
+
+/// Type helpers matching `rustler::types` (used by `CoreNif*` derives and user NIFs).
+pub mod types {
+    pub use super::{
+        Atom, Binary, Bitstring, CoreLocalPid, CoreNewBinary, CoreOwnedBinary, Decoder, Encoder,
+        ErlOption, ListIterator, MapIterator, Reference, Truthy,
+    };
+
+    /// Atom helpers and standard constants.
+    pub mod atom {
+        pub use super::super::Atom;
+
+        super::super::atoms! {
+            /// Standard `:ok` atom.
+            ok,
+            /// Standard `:error` atom.
+            error,
+            /// Standard `:true` atom.
+            true_ = "true",
+            /// Standard `:false` atom.
+            false_ = "false",
+            /// Standard `:undefined` atom.
+            undefined,
+            /// Elixir `:nil` atom.
+            nil,
+            /// Standard `:badarg` atom.
+            badarg,
+        }
+    }
+
+    /// Binary types module.
+    pub mod binary {
+        pub use super::super::{Binary, Bitstring, CoreNewBinary, CoreOwnedBinary};
+    }
+
+    /// List iterator module.
+    pub mod list {
+        pub use super::super::ListIterator;
+    }
+
+    /// Map iterator and constructor helpers.
+    pub mod map {
+        pub use super::super::MapIterator;
+        use super::super::{Env, NifResult, Term};
+
+        /// Construct `{}` empty map in `env`.
+        #[inline]
+        pub fn map_new(env: Env<'_>) -> Term<'_> {
+            Term::map_new(env)
+        }
+
+        /// Construct a map from parallel [`Term`] arrays.
+        ///
+        /// # Errors
+        ///
+        /// Returns `BadArg` if lengths differ or duplicate keys exist.
+        #[inline]
+        pub fn map_from_arrays<'a>(
+            env: Env<'a>,
+            keys: &[Term<'a>],
+            vals: &[Term<'a>],
+        ) -> NifResult<Term<'a>> {
+            Term::map_from_term_arrays(env, keys, vals)
+        }
+    }
+
+    /// LocalPid module.
+    pub mod pid {
+        pub use super::super::CoreLocalPid;
+    }
+
+    /// Tuple construction and unpacking helpers used by `CoreNifTuple`, `CoreNifRecord`, and `CoreNifTaggedEnum`.
+    pub mod tuple {
+        use super::super::{Env, Error, NifResult, Term};
+
+        /// Construct a tuple from `terms` in `env`.
+        #[inline]
+        pub fn make_tuple<'a>(env: Env<'a>, terms: &[Term<'a>]) -> Term<'a> {
+            let mut raws = Vec::with_capacity(terms.len());
+            for t in terms {
+                raws.push(t.in_env(env).raw);
+            }
+            Term {
+                env,
+                raw: env.0.bridge.make_tuple_raw(&raws),
+            }
+        }
+
+        /// Unpack `term` into a `Vec<Term<'a>>` if `term` is a tuple.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`Error::BadArg`] when `term` is not a tuple.
+        #[inline]
+        pub fn get_tuple(term: Term<'_>) -> NifResult<Vec<Term<'_>>> {
+            let raws = term
+                .env
+                .0
+                .bridge
+                .get_tuple_raw(term.raw)
+                .map_err(|_| Error::BadArg)?;
+            Ok(raws
+                .into_iter()
+                .map(|raw| Term { env: term.env, raw })
+                .collect())
+        }
+    }
+
+    /// Elixir truthiness module.
+    pub mod truthy {
+        pub use super::super::Truthy;
+    }
+}

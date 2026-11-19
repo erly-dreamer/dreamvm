@@ -24,11 +24,10 @@ pub mod types;
 mod tests;
 
 pub use core_codec::{
-    BeamDecode, BeamEncode, BifCtxSink, CachedAtomKey, ColdTableMut, ColdTableRef,
-    CoreDecodeError, CoreEncodeError, EncodedPayload, FlatMapFieldCache, HeapMutSink, InlineWords,
-    InlineWordsSink, TermSink, TurnByteScratch, TurnDecoder, beam_decode_struct_ic_probe,
-    beam_encode_tuple_probe, encode_inline_or_slab, encode_to_bif_ctx, encode_to_detached_slab,
-    encode_to_inline_words,
+    BeamDecode, BeamEncode, BifCtxSink, CachedAtomKey, ColdTableMut, ColdTableRef, CoreDecodeError,
+    CoreEncodeError, EncodedPayload, FlatMapFieldCache, HeapMutSink, InlineWords, InlineWordsSink,
+    TermSink, TurnByteScratch, TurnDecoder, beam_decode_struct_ic_probe, beam_encode_tuple_probe,
+    encode_inline_or_slab, encode_to_bif_ctx, encode_to_detached_slab, encode_to_inline_words,
 };
 pub use decode::*;
 pub use encode::*;

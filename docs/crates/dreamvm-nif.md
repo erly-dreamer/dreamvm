@@ -163,3 +163,13 @@ layout. Portable callback documents may use lexical atom-name order; diagnostic
 map child ordinals after materialization follow the receiving registry. Tests
 check exact key/value association and receiving ranks rather than assuming those
 two orders coincide.
+
+`core_codec` and `#[derive(BeamEncode, BeamDecode)]` (also emitted alongside
+`#[derive(Encode, Decode)]` when `#[term(core_codec)]` is present) provide
+direct zero-staging `BeamEncode` and `BeamDecode<'a>` paths over
+`dreamvm-core-heap` and `dreamvm-core-bif`. `TermSink` writes directly into
+caller `BifCtx` young words, inline four-word packets, or `SPACE_DETACHED`
+slabs without intermediate build plans, while `TurnDecoder` reads `'turn`-branded
+words directly with a one-slot `HDR_KEY_TUPLE` inline cache for flat-map
+structs, zero-copy `&'a [u8]` and `&'a str` slices over reference-counted
+binaries, and stack scratch buffers for small heap binaries.

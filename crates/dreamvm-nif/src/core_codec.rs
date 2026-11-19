@@ -39,9 +39,7 @@ use dreamvm_core_bif::{BifCtx, BifVal, RegionOwnerBifExt};
 use dreamvm_core_heap::bigint::{
     from_i64, from_i128, from_sign_and_limbs, from_u64, from_u128, read_bigint_view,
 };
-use dreamvm_core_heap::binary::{
-    BinView, ON_HEAP_BIN_LIMIT, alloc_binary_raw, read_binary,
-};
+use dreamvm_core_heap::binary::{BinView, ON_HEAP_BIN_LIMIT, alloc_binary_raw, read_binary};
 use dreamvm_core_heap::cold_resources::{
     ColdHandleId, ColdResourceTable, SharedColdResourceTable, alloc_cold_handle_in_heap,
 };
@@ -673,10 +671,7 @@ impl<'a, 'turn> TurnDecoder<'a, 'turn> {
     ///
     /// Returns [`CoreDecodeError`] when `word` cannot be decoded into `T`.
     #[inline(always)]
-    pub fn decode<T: BeamDecode<'a>>(
-        &self,
-        word: BrandWord<'turn>,
-    ) -> Result<T, CoreDecodeError> {
+    pub fn decode<T: BeamDecode<'a>>(&self, word: BrandWord<'turn>) -> Result<T, CoreDecodeError> {
         T::decode_beam(self, word)
     }
 
@@ -911,10 +906,8 @@ pub trait TermSink {
     ///
     /// Returns [`CoreEncodeError::MapDuplicateKey`] on duplicate keys or
     /// [`CoreEncodeError`] if sink capacity is exceeded.
-    fn write_map_pairs(
-        &mut self,
-        pairs: &[(RawWord, RawWord)],
-    ) -> Result<RawWord, CoreEncodeError>;
+    fn write_map_pairs(&mut self, pairs: &[(RawWord, RawWord)])
+    -> Result<RawWord, CoreEncodeError>;
 
     /// Register a cold resource handle and write its 2-word `HDR_COLD_HANDLE` box.
     ///
@@ -1139,7 +1132,10 @@ impl<'a, 'call> BifCtxSink<'a, 'call> {
     ///
     /// Returns [`CoreEncodeError`] if encoding `value` fails.
     #[inline]
-    pub fn encode_val<T: BeamEncode>(&mut self, value: &T) -> Result<BifVal<'call>, CoreEncodeError> {
+    pub fn encode_val<T: BeamEncode>(
+        &mut self,
+        value: &T,
+    ) -> Result<BifVal<'call>, CoreEncodeError> {
         let raw = value.encode_beam(self)?;
         Ok(BifVal::from_raw_unchecked_call(raw))
     }
@@ -2217,11 +2213,12 @@ impl<'a, T: ResourceState> BeamDecode<'a> for CoreResource<T> {
         dec: &TurnDecoder<'a, 'turn>,
         word: BrandWord<'turn>,
     ) -> Result<Self, CoreDecodeError> {
-        let id = dreamvm_core_heap::cold_resources::read_cold_handle(dec.read, word)
-            .ok_or_else(|| CoreDecodeError::WrongType {
+        let id = dreamvm_core_heap::cold_resources::read_cold_handle(dec.read, word).ok_or_else(
+            || CoreDecodeError::WrongType {
                 expected: "resource",
                 actual: describe_word_kind(dec.read, word),
-            })?;
+            },
+        )?;
         match dec.resources {
             ColdTableRef::Borrowed(tbl) => Ok(CoreResource::<T>::from_cold_table(tbl, id)?),
             ColdTableRef::Shared(tbl) => Ok(CoreResource::<T>::from_shared_cold_table(tbl, id)?),
@@ -2244,11 +2241,12 @@ impl<'a, T: ResourceState> BeamDecode<'a> for Resource<T> {
         dec: &TurnDecoder<'a, 'turn>,
         word: BrandWord<'turn>,
     ) -> Result<Self, CoreDecodeError> {
-        let id = dreamvm_core_heap::cold_resources::read_cold_handle(dec.read, word)
-            .ok_or_else(|| CoreDecodeError::WrongType {
+        let id = dreamvm_core_heap::cold_resources::read_cold_handle(dec.read, word).ok_or_else(
+            || CoreDecodeError::WrongType {
                 expected: "resource",
                 actual: describe_word_kind(dec.read, word),
-            })?;
+            },
+        )?;
         match dec.resources {
             ColdTableRef::Borrowed(tbl) => Ok(Resource::<T>::from_cold_table(tbl, id)?),
             ColdTableRef::Shared(tbl) => Ok(Resource::<T>::from_shared_cold_table(tbl, id)?),

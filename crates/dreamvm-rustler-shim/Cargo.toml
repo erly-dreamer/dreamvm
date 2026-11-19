@@ -19,6 +19,8 @@ dreamvm-term = { path = "../dreamvm-term" }
 dreamvm-etf = { path = "../dreamvm-etf" }
 dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang" }
 dreamvm-error = { path = "../dreamvm-error" }
+dreamvm-core-word = { workspace = true }
+dreamvm-core-heap = { workspace = true }
 dreamvm-core-bif = { workspace = true }
 dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }
 dreamvm-bif-macro = { path = "../dreamvm-bif-macro" }
@@ -51,7 +53,13 @@ dreamvm-atom-table = { path = "../dreamvm-atom-table" }
 dreamvm-term = { path = "../dreamvm-term" }
 dreamvm-error = { path = "../dreamvm-error" }
 dreamvm-nif = { path = "../dreamvm-nif" }
+dreamvm-core-word = { workspace = true }
+dreamvm-core-heap = { workspace = true }
+dreamvm-core-actor = { workspace = true }
+dreamvm-core-exec = { workspace = true }
 dreamvm-core-bif = { workspace = true }
+dreamvm-test-toolchain = { path = "../dreamvm-test-toolchain" }
+serde = { workspace = true, features = ["derive"] }
 dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }
 dreamvm-resources = { path = "../dreamvm-resources" }
 dreamvm-sched = { path = "../dreamvm-sched" }

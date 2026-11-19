@@ -662,20 +662,15 @@ impl<'a> Decoder<'a> for Reference<'a> {
 impl Encoder for BigInt {
     #[inline]
     fn encode<'a>(&self, env: Env<'a>) -> Term<'a> {
-        root_selected(
-            env,
-            crate::SelectedCallTerm::Integer(TermBigInt::from(self.clone())),
-        )
+        root_selected(env, crate::SelectedCallTerm::Integer(self.clone()))
     }
 }
 
 #[cfg(feature = "big_integer")]
 impl<'a> Decoder<'a> for BigInt {
     fn decode(term: Term<'a>) -> NifResult<Self> {
-        {
-            let selected = term.selected();
-            return selected.integer_value().ok_or(Error::BadArg);
-        }
+        let selected = term.selected();
+        selected.integer_value().ok_or(Error::BadArg)
     }
 }
 

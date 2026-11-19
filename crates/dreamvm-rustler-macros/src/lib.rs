@@ -74,7 +74,7 @@ mod unit_enum;
 mod untagged_enum;
 
 use proc_macro::TokenStream;
-use proc_macro2::{Span, TokenStream as TokenStream2};
+use proc_macro2::{Group, Span, TokenStream as TokenStream2, TokenTree};
 use quote::{quote, quote_spanned};
 use std::collections::HashSet;
 use syn::parse::{Parse, ParseStream, Parser};
@@ -277,6 +277,128 @@ pub fn nif_untagged_enum(input: TokenStream) -> TokenStream {
         .into()
 }
 
+fn rewrite_rustler_root_to_core_rustler(stream: TokenStream2) -> TokenStream2 {
+    let tokens: Vec<TokenTree> = stream.into_iter().collect();
+    let mut out = TokenStream2::new();
+    let mut i = 0;
+    while i < tokens.len() {
+        let is_double_colon = matches!(tokens.get(i), Some(TokenTree::Punct(p)) if p.as_char() == ':')
+            && matches!(tokens.get(i + 1), Some(TokenTree::Punct(p)) if p.as_char() == ':');
+        if is_double_colon
+            && let Some(TokenTree::Ident(root)) = tokens.get(i + 2)
+            && root == "rustler"
+        {
+            let span = root.span();
+            let rustler_id = Ident::new("rustler", span);
+            let core_id = Ident::new("core_rustler", span);
+            out.extend(quote! { ::#rustler_id::#core_id });
+            i += 3;
+            continue;
+        }
+        match &tokens[i] {
+            TokenTree::Group(group) => {
+                let mut replaced = Group::new(
+                    group.delimiter(),
+                    rewrite_rustler_root_to_core_rustler(group.stream()),
+                );
+                replaced.set_span(group.span());
+                out.extend([TokenTree::Group(replaced)]);
+            }
+            token => out.extend([token.clone()]),
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Derive `core_rustler`'s atom-keyed map codec for a named or unit struct.
+#[doc(hidden)]
+#[proc_macro_derive(CoreNifMap, attributes(rustler))]
+pub fn core_nif_map(input: TokenStream) -> TokenStream {
+    let ast = parse_macro_input!(input as syn::DeriveInput);
+    map::transcoder_decorator(&ast)
+        .map(rewrite_rustler_root_to_core_rustler)
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
+
+/// Derive `core_rustler`'s fixed-arity tuple codec for a struct.
+#[doc(hidden)]
+#[proc_macro_derive(CoreNifTuple, attributes(rustler))]
+pub fn core_nif_tuple(input: TokenStream) -> TokenStream {
+    let ast = parse_macro_input!(input as syn::DeriveInput);
+    tuple::transcoder_decorator(&ast)
+        .map(rewrite_rustler_root_to_core_rustler)
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
+
+/// Derive `core_rustler`'s tagged record codec for a struct.
+#[doc(hidden)]
+#[proc_macro_derive(CoreNifRecord, attributes(tag, rustler))]
+pub fn core_nif_record(input: TokenStream) -> TokenStream {
+    let ast = parse_macro_input!(input as syn::DeriveInput);
+    record::transcoder_decorator(&ast)
+        .map(rewrite_rustler_root_to_core_rustler)
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
+
+/// Derive `core_rustler`'s Elixir struct codec for a named or unit struct.
+#[doc(hidden)]
+#[proc_macro_derive(CoreNifStruct, attributes(module, rustler))]
+pub fn core_nif_struct(input: TokenStream) -> TokenStream {
+    let ast = parse_macro_input!(input as syn::DeriveInput);
+    ex_struct::transcoder_decorator(&ast, false)
+        .map(rewrite_rustler_root_to_core_rustler)
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
+
+/// Derive `core_rustler`'s Elixir exception-struct codec for a named or unit struct.
+#[doc(hidden)]
+#[proc_macro_derive(CoreNifException, attributes(module, rustler))]
+pub fn core_nif_exception(input: TokenStream) -> TokenStream {
+    let ast = parse_macro_input!(input as syn::DeriveInput);
+    ex_struct::transcoder_decorator(&ast, true)
+        .map(rewrite_rustler_root_to_core_rustler)
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
+
+/// Derive `core_rustler`'s atom-union codec for an enum containing only unit variants.
+#[doc(hidden)]
+#[proc_macro_derive(CoreNifUnitEnum, attributes(rustler))]
+pub fn core_nif_unit_enum(input: TokenStream) -> TokenStream {
+    let ast = parse_macro_input!(input as syn::DeriveInput);
+    unit_enum::transcoder_decorator(&ast)
+        .map(rewrite_rustler_root_to_core_rustler)
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
+
+/// Derive `core_rustler`'s atom/tuple codec for a mixed-shape enum.
+#[doc(hidden)]
+#[proc_macro_derive(CoreNifTaggedEnum, attributes(rustler))]
+pub fn core_nif_tagged_enum(input: TokenStream) -> TokenStream {
+    let ast = parse_macro_input!(input as syn::DeriveInput);
+    tagged_enum::transcoder_decorator(&ast)
+        .map(rewrite_rustler_root_to_core_rustler)
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
+
+/// Derive `core_rustler`'s first-matching codec for a newtype-only enum.
+#[doc(hidden)]
+#[proc_macro_derive(CoreNifUntaggedEnum, attributes(rustler))]
+pub fn core_nif_untagged_enum(input: TokenStream) -> TokenStream {
+    let ast = parse_macro_input!(input as syn::DeriveInput);
+    untagged_enum::transcoder_decorator(&ast)
+        .map(rewrite_rustler_root_to_core_rustler)
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
+
 fn lower_nif(attr: TokenStream2, mut user_fn: ItemFn) -> syn::Result<TokenStream2> {
     let mut custom_name: Option<LitStr> = None;
     let mut schedule = RustlerSchedule::Normal;
@@ -379,7 +501,13 @@ fn lower_nif(attr: TokenStream2, mut user_fn: ItemFn) -> syn::Result<TokenStream
     // in a crate that only `use rustler::...`.
     let module_const = syn::Ident::new(MODULE_CONST, proc_macro2::Span::call_site());
     let options = quote! { module = crate::#module_const #(, #extra)* };
-    lower_selected_semantic_call(&mut user_fn, env_param.as_ref(), &schedule, options)
+    lower_selected_semantic_call(
+        &mut user_fn,
+        env_param.as_ref(),
+        &schedule,
+        &exported_name,
+        options,
+    )
 }
 
 /// Return the first Rustler `Env` parameter, rejecting every placement Rustler
@@ -414,6 +542,7 @@ fn lower_selected_semantic_call(
     user_fn: &mut ItemFn,
     env_param: Option<&(Pat, Type)>,
     schedule: &RustlerSchedule,
+    exported_name: &str,
     bif_options: TokenStream2,
 ) -> syn::Result<TokenStream2> {
     rebind_call_lifetimes(user_fn);
@@ -449,6 +578,8 @@ fn lower_selected_semantic_call(
     let env = env_param.map(|(pattern, _)| quote! { let #pattern = __rustler_env; });
     let name = &user_fn.sig.ident;
     let callback = Ident::new(&format!("__dream_rustler_{name}_call"), name.span());
+    let core_shim = Ident::new(&format!("__dream_rustler_{name}_core_bif"), name.span());
+    let module_const = Ident::new(MODULE_CONST, Span::call_site());
     let attrs = &user_fn.attrs;
     // Conditional compilation governs both generated halves. Declaration
     // attributes stay on the canonical provider rather than registering the
@@ -479,6 +610,36 @@ fn lower_selected_semantic_call(
                     let value: #output = (move || -> #output #original_body)();
                     ::rustler::__private::NifReturnable::into_returned(value, __rustler_env)
                 })
+        }
+        #(#callback_attrs)*
+        #[doc(hidden)]
+        fn #core_shim<'ctx, 'call, 'vm>(
+            env: &mut ::rustler::__private::core_bif::CoreBifEnv<'ctx, 'call, 'vm>,
+            args: &[::rustler::__private::core_bif::BifVal<'call>],
+        ) -> ::rustler::__private::core_bif::BifRet<'call> {
+            ::rustler::__private::invoke_selected_nif_on_core_env(
+                env,
+                args,
+                #callback,
+                ::rustler::__private::error::BifSchedule::#scheduler,
+                crate::#module_const,
+                env!("CARGO_PKG_NAME"),
+            )
+        }
+        #(#callback_attrs)*
+        ::rustler::__private::inventory::submit! {
+            ::rustler::__private::core_bif::CoreBifRegistration {
+                module: crate::#module_const,
+                function: #exported_name,
+                arity: #arity as u32,
+                base_cost: 1,
+                capability: ::core::option::Option::None,
+                is_public: true,
+                wants_process: true,
+                func: #core_shim,
+                native_impl: env!("CARGO_PKG_NAME"),
+                origin: ::core::module_path!(),
+            }
         }
         #(#attrs)*
         #[::rustler::__private::bif(#bif_options, arity = #arity, wants_process = true,
@@ -762,7 +923,7 @@ pub fn init(input: TokenStream) -> TokenStream {
         load,
     } = parse_macro_input!(input as InitArgs);
     let module_const = syn::Ident::new(MODULE_CONST, proc_macro2::Span::call_site());
-    let (load_thunk, selected_load_registration) = match load {
+    let (load_thunk, selected_load_registration, core_load_opt) = match load {
         Some(load) => (
             quote! {
                 #[doc(hidden)]
@@ -795,8 +956,9 @@ pub fn init(input: TokenStream) -> TokenStream {
                     }
                 }
             },
+            quote! { ::core::option::Option::Some(__dream_rustler_selected_load) },
         ),
-        None => (quote!(), quote!()),
+        None => (quote!(), quote!(), quote! { ::core::option::Option::None }),
     };
     quote! {
         #deprecated_function_list_warning
@@ -808,6 +970,14 @@ pub fn init(input: TokenStream) -> TokenStream {
 
         #load_thunk
         #selected_load_registration
+
+        ::rustler::__private::inventory::submit! {
+            ::rustler::__private::CoreRustlerModuleInit {
+                module: #module,
+                native_impl: env!("CARGO_PKG_NAME"),
+                load: #core_load_opt,
+            }
+        }
 
         // Register the module-keyed load_nif interception (commit 3). The
         // provenance/version are the consuming crate's own -- advisory only for
