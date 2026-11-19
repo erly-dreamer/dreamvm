@@ -1180,7 +1180,7 @@ fn impl_erlang_system_flag_2<'call>(
                     (b.atom_str("kill")?, b.atom_str("true")?),
                     (b.atom_str("size")?, b.i64(0)?),
                 ];
-                b.map(&pairs)
+                b.map_from_pairs(&pairs)
             })
         }
         "sequential_tracer" => {

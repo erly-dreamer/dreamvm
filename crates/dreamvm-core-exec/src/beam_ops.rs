@@ -8279,10 +8279,9 @@ fn try_eval_host_boot_bif(
             let all = cs.all_init_args();
             let mut list = RawWord::nil();
             for (flag, groups) in all.iter().rev() {
-                env.saved_words.push(list);
-                let mut outer = RawWord::nil();
+                let flag_w = RawWord::atom(atoms.intern(flag));
                 for group in groups.iter().rev() {
-                    env.saved_words.push(outer);
+                    env.saved_words.push(list);
                     let mut inner = RawWord::nil();
                     for val in group.iter().rev() {
                         env.saved_words.push(inner);
@@ -8290,13 +8289,10 @@ fn try_eval_host_boot_bif(
                         let prev_in = env.saved_words.pop().unwrap_or(RawWord::nil());
                         inner = alloc_cons_gc(env, s_w, prev_in);
                     }
-                    let prev_out = env.saved_words.pop().unwrap_or(RawWord::nil());
-                    outer = alloc_cons_gc(env, inner, prev_out);
+                    let pair = alloc_tuple_gc(env, &[flag_w, inner]);
+                    let prev = env.saved_words.pop().unwrap_or(RawWord::nil());
+                    list = alloc_cons_gc(env, pair, prev);
                 }
-                let flag_w = RawWord::atom(atoms.intern(flag));
-                let pair = alloc_tuple_gc(env, &[flag_w, outer]);
-                let prev = env.saved_words.pop().unwrap_or(RawWord::nil());
-                list = alloc_cons_gc(env, pair, prev);
             }
             Some(Ok(list))
         }
