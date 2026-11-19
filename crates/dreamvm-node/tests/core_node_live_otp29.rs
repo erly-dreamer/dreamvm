@@ -553,7 +553,7 @@ async fn core_node_live_otp29_erl_bidirectional_echo_and_monitor_down() {
 
     let otp_node_str = tokio::task::spawn_blocking(move || {
         ready_rx
-            .recv_timeout(Duration::from_secs(8))
+            .recv_timeout(Duration::from_secs(5))
             .expect("OTP 29.0.5 erl node did not become ready")
     })
     .await
@@ -599,14 +599,23 @@ async fn core_node_live_otp29_erl_bidirectional_echo_and_monitor_down() {
             .nodes(CoreNodesKind::Visible)
             .contains(&otp_node_name)
     );
+    assert_eq!(
+        rt.node().nodes_list(&[
+            CoreNodesKind::This,
+            CoreNodesKind::Visible,
+            CoreNodesKind::This
+        ]),
+        vec![otp_node_name.clone(), dream_name.clone()]
+    );
+    assert!(rt.node().nodes(CoreNodesKind::Known).contains(&dream_name));
 
     let (_, pid_a, _) = dir.reserve_pid_on(0);
     let (_, pid_a2, _) = dir.reserve_pid_on(1);
     let mut actor_a = make_actor(pid_a);
     let mut wheel_a = LocalTimerWheel::new(1);
 
-    // 1. Bidirectional `{echo, SelfPid, Term}` roundtrip with map, tuple, binary, BigInt, Pid, Ref!
-    let mut owner = RegionOwner::with_capacity(2048, 512);
+    // 1A. Bidirectional `{echo, SelfPid, Term}` roundtrip with map, tuple, binary, BigInt, Pid, Ref!
+    let mut owner = RegionOwner::with_capacity(4096, 512);
     let big_val: u128 = 123_456_789_012_345_678_901_234_567_890;
     let bigint_w = alloc_u128_bigint(&mut owner, big_val);
     let bin_bytes =
@@ -626,7 +635,7 @@ async fn core_node_live_otp29_erl_bidirectional_echo_and_monitor_down() {
         (atoms.intern("ref"), local_ref_w),
         (atoms.intern("sub"), pair_tup),
     ];
-    pairs.sort_by_key(|(a, _)| atoms.resolve(*a).unwrap());
+    pairs.sort_by(|(a, _), (b, _)| RawWord::atom(*a).immediate_key_cmp(RawWord::atom(*b)));
     let key_words: Vec<RawWord> = pairs.iter().map(|(k, _)| RawWord::atom(*k)).collect();
     let kt_flags = dreamvm_core_heap::region::compute_key_tuple_flags(&key_words);
     let kt_idx = owner.young_top;
@@ -645,14 +654,7 @@ async fn core_node_live_otp29_erl_bidirectional_echo_and_monitor_down() {
     let kt_w = RawWord::direct(TAG_BOXED, SPACE_YOUNG, kt_idx);
 
     let fm_idx = owner.young_top;
-    owner.young[fm_idx] = RawWord(
-        HeaderWord::new(
-            dreamvm_core_word::HeaderSubtag::FlatMap,
-            0,
-            pairs.len() as u64,
-        )
-        .0,
-    );
+    owner.young[fm_idx] = RawWord::flatmap_header(pairs.len(), kt_flags);
     owner.young[fm_idx + 1] = kt_w;
     for (i, (_, vw)) in pairs.iter().enumerate() {
         owner.young[fm_idx + 2 + i] = *vw;
@@ -676,7 +678,13 @@ async fn core_node_live_otp29_erl_bidirectional_echo_and_monitor_down() {
             .expect("send {echo, SelfPid, Map} to erl");
     });
 
-    let echo_reply = recv_next_msg(&mut actor_a, &dir, &mut wheel_a, Duration::from_secs(2)).await;
+    let echo_reply = recv_next_msg(
+        &mut actor_a,
+        &dir,
+        &mut wheel_a,
+        Duration::from_millis(1200),
+    )
+    .await;
     actor_a
         .exec
         .heap
@@ -754,6 +762,120 @@ async fn core_node_live_otp29_erl_bidirectional_echo_and_monitor_down() {
         })
         .unwrap();
 
+    // 1B. Multi-message `DIST_HEADER (68)` atom-cache hits (`OutAtomCache` -> C-BEAM & C-BEAM -> `InAtomCache`)!
+    let cached_atoms = [
+        atoms.intern("dist_cache_alpha_key"),
+        atoms.intern("dist_cache_beta_key"),
+        atoms.intern("dist_cache_gamma_key"),
+        atoms.intern("dist_cache_delta_key"),
+    ];
+    for seq in 1..=3_i64 {
+        let tup_idx = owner.young_top;
+        owner.young[tup_idx] = RawWord::tuple_header(5);
+        owner.young[tup_idx + 1] = RawWord::atom(cached_atoms[0]);
+        owner.young[tup_idx + 2] = RawWord::atom(cached_atoms[1]);
+        owner.young[tup_idx + 3] = RawWord::atom(cached_atoms[2]);
+        owner.young[tup_idx + 4] = RawWord::atom(cached_atoms[3]);
+        owner.young[tup_idx + 5] = RawWord::small(seq);
+        let probe_tup = RawWord::direct(TAG_TUPLE, SPACE_YOUNG, tup_idx);
+        owner.young[tup_idx + 6] = RawWord::tuple_header(3);
+        owner.young[tup_idx + 7] = RawWord::atom(echo_atom);
+        owner.young[tup_idx + 8] = pid_a;
+        owner.young[tup_idx + 9] = probe_tup;
+        owner.young_top = tup_idx + 10;
+        let req_w = RawWord::direct(TAG_TUPLE, SPACE_YOUNG, tup_idx + 6);
+
+        owner.with_turn_read(req_w, |read, w| {
+            rt.node()
+                .reg_send(&otp_node_name, pid_a, echo_atom, read, w.raw(), None)
+                .expect("send repeated atom-cache message");
+        });
+        let cache_reply = recv_next_msg(
+            &mut actor_a,
+            &dir,
+            &mut wheel_a,
+            Duration::from_millis(1200),
+        )
+        .await;
+        actor_a
+            .exec
+            .heap
+            .with_turn_read(cache_reply, |read, w| {
+                assert_eq!(read.tuple_arity(w), Some(5));
+                let echoed = read.tuple_element_1based(w, 5).unwrap();
+                assert_eq!(read.tuple_arity(echoed), Some(5));
+                assert_eq!(
+                    read_atom_str(&atoms, read_tuple_elem(read, echoed, 1)),
+                    "dist_cache_alpha_key"
+                );
+                assert_eq!(
+                    read_atom_str(&atoms, read_tuple_elem(read, echoed, 2)),
+                    "dist_cache_beta_key"
+                );
+                assert_eq!(
+                    read_atom_str(&atoms, read_tuple_elem(read, echoed, 3)),
+                    "dist_cache_gamma_key"
+                );
+                assert_eq!(
+                    read_atom_str(&atoms, read_tuple_elem(read, echoed, 4)),
+                    "dist_cache_delta_key"
+                );
+                assert_eq!(read_tuple_elem(read, echoed, 5).as_small(), Some(seq));
+            })
+            .unwrap();
+    }
+
+    // 1C. `> 64 KiB` (`256 KiB` = `4+` fragments) `DFLAG_FRAGMENTS` bidirectional roundtrip with C-BEAM `erl`!
+    let frag_payload: Vec<u8> = (0usize..(256 * 1024))
+        .map(|i| ((i.wrapping_mul(37).wrapping_add(11)) & 0xFF) as u8)
+        .collect();
+    let frag_bin_w = owner.try_alloc_refc_bin(&frag_payload).unwrap();
+    let frag_req_idx = owner.young_top;
+    owner.young[frag_req_idx] = RawWord::tuple_header(3);
+    owner.young[frag_req_idx + 1] = RawWord::atom(echo_atom);
+    owner.young[frag_req_idx + 2] = pid_a;
+    owner.young[frag_req_idx + 3] = frag_bin_w;
+    owner.young_top = frag_req_idx + 4;
+    let frag_req_w = RawWord::direct(TAG_TUPLE, SPACE_YOUNG, frag_req_idx);
+    owner.with_turn_read(frag_req_w, |read, w| {
+        rt.node()
+            .reg_send(&otp_node_name, pid_a, echo_atom, read, w.raw(), None)
+            .expect("send 256 KiB fragmented binary to erl");
+    });
+
+    let mut frag_reply = recv_next_msg(
+        &mut actor_a,
+        &dir,
+        &mut wheel_a,
+        Duration::from_millis(2500),
+    )
+    .await;
+    // Survive a real Minor GC on `actor_a` before verifying the reassembled 256 KiB binary & remote IDs!
+    let _ = actor_a
+        .exec
+        .heap
+        .collect_minor(core::slice::from_mut(&mut frag_reply), None);
+    actor_a
+        .exec
+        .heap
+        .with_turn_read(frag_reply, |read, w| {
+            assert_eq!(read.tuple_arity(w), Some(5));
+            assert_eq!(
+                read_atom_str(&atoms, read_tuple_elem(read, w, 1)),
+                "echo_reply"
+            );
+            let ret_bin = read_tuple_elem(read, w, 5);
+            let btail = read.space_slice(ret_bin.0);
+            let bidx = ret_bin.ptr_index();
+            let bhdr = btail.get(bidx).unwrap().0;
+            assert_eq!(bhdr & HDR_SUBTAG_MASK, HDR_REFC_BIN);
+            let blen = RawWord::header_payload(bhdr);
+            assert_eq!(blen, 256 * 1024);
+            let bid = btail.get(bidx + 1).unwrap().0 as u32;
+            assert_eq!(read.bins().get_slice(bid, blen).unwrap(), &frag_payload[..]);
+        })
+        .unwrap();
+
     // 2A. Cross-node `monitor(process, ErlTarget)` -> `erl` exits -> DREAM receives `'DOWN'`.
     let spawn_req = owner
         .try_alloc_tuple2(RawWord::atom(atoms.intern("spawn_target")), pid_a)
@@ -764,7 +886,13 @@ async fn core_node_live_otp29_erl_bidirectional_echo_and_monitor_down() {
             .expect("send spawn_target");
     });
 
-    let spawned_msg = recv_next_msg(&mut actor_a, &dir, &mut wheel_a, Duration::from_secs(2)).await;
+    let spawned_msg = recv_next_msg(
+        &mut actor_a,
+        &dir,
+        &mut wheel_a,
+        Duration::from_millis(1200),
+    )
+    .await;
     let (erl_slot, erl_id_serial) = actor_a
         .exec
         .heap
@@ -833,8 +961,13 @@ async fn core_node_live_otp29_erl_bidirectional_echo_and_monitor_down() {
         )
         .expect("send kill_target");
 
-    let erl_down_msg =
-        recv_next_msg(&mut actor_a, &dir, &mut wheel_a, Duration::from_secs(2)).await;
+    let erl_down_msg = recv_next_msg(
+        &mut actor_a,
+        &dir,
+        &mut wheel_a,
+        Duration::from_millis(1200),
+    )
+    .await;
     actor_a
         .exec
         .heap
@@ -869,7 +1002,13 @@ async fn core_node_live_otp29_erl_bidirectional_echo_and_monitor_down() {
             .reg_send(&otp_node_name, pid_a, echo_atom, read, w.raw(), None)
             .expect("send monitor_dream");
     });
-    let mon_started = recv_next_msg(&mut actor_a, &dir, &mut wheel_a, Duration::from_secs(2)).await;
+    let mon_started = recv_next_msg(
+        &mut actor_a,
+        &dir,
+        &mut wheel_a,
+        Duration::from_millis(1200),
+    )
+    .await;
     actor_a
         .exec
         .heap
@@ -889,8 +1028,13 @@ async fn core_node_live_otp29_erl_bidirectional_echo_and_monitor_down() {
         )),
     );
 
-    let erl_observed =
-        recv_next_msg(&mut actor_a, &dir, &mut wheel_a, Duration::from_secs(2)).await;
+    let erl_observed = recv_next_msg(
+        &mut actor_a,
+        &dir,
+        &mut wheel_a,
+        Duration::from_millis(1200),
+    )
+    .await;
     actor_a
         .exec
         .heap
@@ -918,5 +1062,523 @@ async fn core_node_live_otp29_erl_bidirectional_echo_and_monitor_down() {
     drop(actor_a);
     drop(owner);
     rt.finish_shutdown().await;
+    epmd.shutdown().await;
+}
+
+const TEST_TLS_CA_PEM: &str = "\
+-----BEGIN CERTIFICATE-----
+MIIBkzCCATmgAwIBAgIUVm8CIjjRZENYlk/1cirwb2v4JT0wCgYIKoZIzj0EAwIw
+FjEUMBIGA1UEAwwLRHJlYW1UZXN0Q0EwIBcNMjYxMTE5MDIwMjE2WhgPMjA1MTA3
+MTEwMjAyMTZaMBYxFDASBgNVBAMMC0RyZWFtVGVzdENBMFkwEwYHKoZIzj0CAQYI
+KoZIzj0DAQcDQgAEINHfbeD6B/ueBkbztD8tEZYWbfDuqrKaSvVZeMNrIC5IWpjl
+/DRtvLxO4a01ssR3jREt7/pbFG2mwY6G+Zw5XqNjMGEwHQYDVR0OBBYEFPmzPV+O
+8wYDzojTLWVqZqgvh8L7MB8GA1UdIwQYMBaAFPmzPV+O8wYDzojTLWVqZqgvh8L7
+MA8GA1UdEwEB/wQFMAMBAf8wDgYDVR0PAQH/BAQDAgEGMAoGCCqGSM49BAMCA0gA
+MEUCIQDFmehISq4LzlmTiSLJSX1cG+WqBu/L8rm5mDC7EmkvOQIgTUapIUi3ePvO
+vQ6zqLk1h2qbW2uiqMhzXNwUJsHG6yY=
+-----END CERTIFICATE-----
+";
+
+const TEST_TLS_CERT_PEM: &str = "\
+-----BEGIN CERTIFICATE-----
+MIIByjCCAXGgAwIBAgIUA97UHK0gQ0+qLcj9dXJvXBJlCSowCgYIKoZIzj0EAwIw
+FjEUMBIGA1UEAwwLRHJlYW1UZXN0Q0EwIBcNMjYxMTE5MDIwMjE2WhgPMjA1MTA3
+MTEwMjAyMTZaMBQxEjAQBgNVBAMMCWxvY2FsaG9zdDBZMBMGByqGSM49AgEGCCqG
+SM49AwEHA0IABKuh1MbHFhmnaHXID6be/87XiC6chGphnB/GijNmCP6yHiJ5Kkm4
+CnF4JbOo4TnqvWMsgUIJ/oX3XgrIoivn1DKjgZwwgZkwDAYDVR0TAQH/BAIwADAO
+BgNVHQ8BAf8EBAMCBaAwHQYDVR0lBBYwFAYIKwYBBQUHAwEGCCsGAQUFBwMCMBoG
+A1UdEQQTMBGCCWxvY2FsaG9zdIcEfwAAATAdBgNVHQ4EFgQU04wR6X35IvsNtdyR
+jF5jcDZU3KIwHwYDVR0jBBgwFoAU+bM9X47zBgPOiNMtZWpmqC+HwvswCgYIKoZI
+zj0EAwIDRwAwRAIgMXPIoLWcHck1Elzp80KnPBiwQj6ZLp0mIGQAWS3JUvQCICng
+034A3Opg9ygV+Th7MhBEtOplhzPgPHD8sTFzROgW
+-----END CERTIFICATE-----
+";
+
+const TEST_TLS_KEY_PEM: &str = "\
+-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg1eNTiZNnJt+k7ias
+8GW66mDgslYJWnlmNKipo6QXgPGhRANCAASrodTGxxYZp2h1yA+m3v/O14gunIRq
+YZwfxoozZgj+sh4ieSpJuApxeCWzqOE56r1jLIFCCf6F914KyKIr59Qy
+-----END PRIVATE KEY-----
+";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn core_node_simultaneous_connect_duplicate_monitor_nodes_and_backpressure() {
+    use dreamvm_core_heap::term_cmp::map_get_general;
+    use dreamvm_node::{CoreNodeError, CorePeerDirection};
+
+    let epmd = EpmdLease::start(
+        EpmdStrategy::Embedded,
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+    )
+    .await
+    .expect("start embedded EPMD");
+
+    let atoms_a = Arc::new(AtomTable::with_bootstrap());
+    let nodes_a = Arc::new(NodeIdentityTable::new());
+    let dir_a = PidSlotDirectory::new(
+        1,
+        atoms_a.intern("kill"),
+        atoms_a.intern("killed"),
+        atoms_a.intern("noproc"),
+    );
+
+    let atoms_b = Arc::new(AtomTable::with_bootstrap());
+    let nodes_b = Arc::new(NodeIdentityTable::new());
+    let dir_b = PidSlotDirectory::new(
+        1,
+        atoms_b.intern("kill"),
+        atoms_b.intern("killed"),
+        atoms_b.intern("noproc"),
+    );
+
+    let name_a = NodeName::parse("sim_alpha@127.0.0.1").unwrap();
+    let name_b = NodeName::parse("sim_beta@127.0.0.1").unwrap();
+
+    let node_a = CoreDreamNode::start(
+        name_a.clone(),
+        "sim_cookie",
+        Arc::clone(&atoms_a),
+        Arc::clone(&nodes_a),
+        Arc::clone(&dir_a),
+    )
+    .unwrap()
+    .with_max_tx_queue_bytes(4096)
+    .with_epmd(epmd.address());
+    // Before EPMD registration, static creation defaults to `>= 4`.
+    assert!(node_a.creation() >= 4);
+
+    let node_b = CoreDreamNode::start(
+        name_b.clone(),
+        "sim_cookie",
+        Arc::clone(&atoms_b),
+        Arc::clone(&nodes_b),
+        Arc::clone(&dir_b),
+    )
+    .unwrap()
+    .with_epmd(epmd.address());
+
+    node_a
+        .listen(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        .await
+        .unwrap();
+    node_b
+        .listen(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        .await
+        .unwrap();
+    let rt_a = CoreDistributionRuntime::start(node_a, None).unwrap();
+    let rt_b = CoreDistributionRuntime::start(node_b, None).unwrap();
+
+    let (_, pid_a, _) = dir_a.reserve_pid_on(0);
+    let mut actor_a = make_actor(pid_a);
+    let mut wheel_a = LocalTimerWheel::new(1);
+
+    // Subscribe TWICE with bare() and TWICE with info_map() (`net_kernel:monitor_nodes` semantics).
+    let map_opts = CoreMonitorNodesOpts {
+        node_type: CoreNodeTypeOpt::All,
+        reason: true,
+        conn_id: true,
+        info_map: true,
+    };
+    assert!(
+        rt_a.node()
+            .monitor_nodes(pid_a, true, CoreMonitorNodesOpts::bare())
+    );
+    assert!(
+        rt_a.node()
+            .monitor_nodes(pid_a, true, CoreMonitorNodesOpts::bare())
+    );
+    assert!(rt_a.node().monitor_nodes(pid_a, true, map_opts));
+    assert!(rt_a.node().monitor_nodes(pid_a, true, map_opts));
+    // Unsubscribing an absent option set still returns `true` (`ok` in OTP).
+    assert!(rt_a.node().monitor_nodes(
+        pid_a,
+        false,
+        CoreMonitorNodesOpts::info_list(CoreNodeTypeOpt::Hidden, false)
+    ));
+
+    // Simultaneous connect: `sim_alpha < sim_beta`, so `sim_beta`'s Outbound (= `sim_alpha`'s Inbound) wins!
+    let (res_a, res_b) = tokio::join!(
+        rt_a.node().connect_node(&name_b),
+        rt_b.node().connect_node(&name_a),
+    );
+    assert!(res_a.expect("alpha connect_node"));
+    assert!(res_b.expect("beta connect_node"));
+
+    assert_eq!(
+        rt_a.node().peer_handle(&name_b).unwrap().direction(),
+        CorePeerDirection::Inbound
+    );
+    assert_eq!(
+        rt_b.node().peer_handle(&name_a).unwrap().direction(),
+        CorePeerDirection::Outbound
+    );
+
+    // Verify exact 4 `nodeup` notifications (2 bare + 2 info_map) and canonical `FlatMap` lookup!
+    let mut bare_ups = 0usize;
+    let mut map_ups = 0usize;
+    let nt_key = RawWord::atom(atoms_a.intern("node_type"));
+    let cid_key = RawWord::atom(atoms_a.intern("connection_id"));
+    for _ in 0..4 {
+        let msg = recv_next_msg(
+            &mut actor_a,
+            &dir_a,
+            &mut wheel_a,
+            Duration::from_millis(800),
+        )
+        .await;
+        actor_a
+            .exec
+            .heap
+            .with_turn_read(msg, |read, w| match read.tuple_arity(w) {
+                Some(2) => {
+                    assert_eq!(
+                        read_atom_str(&atoms_a, read_tuple_elem(read, w, 1)),
+                        "nodeup"
+                    );
+                    bare_ups += 1;
+                }
+                Some(3) => {
+                    assert_eq!(
+                        read_atom_str(&atoms_a, read_tuple_elem(read, w, 1)),
+                        "nodeup"
+                    );
+                    let info_map = read.tuple_element_1based(w, 3).unwrap().raw();
+                    let nt_val = map_get_general(read, info_map, nt_key, None)
+                        .unwrap()
+                        .expect("node_type in FlatMap");
+                    assert_eq!(read_atom_str(&atoms_a, nt_val), "visible");
+                    let cid_val = map_get_general(read, info_map, cid_key, None)
+                        .unwrap()
+                        .expect("connection_id in FlatMap");
+                    assert!(cid_val.as_small().unwrap() >= 1);
+                    map_ups += 1;
+                }
+                other => panic!("unexpected nodeup arity {other:?}"),
+            })
+            .unwrap();
+    }
+    assert_eq!(bare_ups, 2);
+    assert_eq!(map_ups, 2);
+
+    // `send_to_pid` must reject a non-ExternalPid boxed term (e.g., `LocalRef`).
+    let mut tmp_owner = RegionOwner::with_capacity(512, 64);
+    let bogus_ref = alloc_local_ref_on_owner(&mut tmp_owner, 42);
+    tmp_owner.with_turn_read(bogus_ref, |read, w| {
+        let err = rt_a
+            .node()
+            .send_to_pid(&name_b, read, w.raw(), RawWord::small(1), None)
+            .expect_err("LocalRef must not be accepted as ExternalPid");
+        assert!(matches!(err, CoreNodeError::CoreDist(_)));
+    });
+
+    // Synchronous `TxQueueFull` backpressure (`max_tx_queue_bytes = 4096`): burst pre-detached
+    // `64 KiB` slabs synchronously so `pending_cmd_bytes` + `wire_tx_bytes` catch overflow!
+    let big_64k = vec![0xABu8; 64 * 1024];
+    let bin_64k = tmp_owner.try_alloc_refc_bin(&big_64k).unwrap();
+    let echo_atom = atoms_a.intern("echo");
+    let detached_64k = tmp_owner
+        .with_turn_read(bin_64k, |read, w| {
+            let mut bins = dreamvm_core_actor::kernel::ProcBinVec::new_in(OriginAlloc::new());
+            let tail = read.space_slice(w.raw().0);
+            let idx = w.raw().ptr_index();
+            let hdr = tail.get(idx).unwrap().0;
+            let bid = tail.get(idx + 1).unwrap().0 as u32;
+            let slice = read
+                .bins()
+                .get_slice(bid, RawWord::header_payload(hdr))
+                .unwrap();
+            bins.push(Arc::new(dreamvm_core_heap::region::alloc_tracked_bin_box(
+                slice,
+            )));
+            let mut words = dreamvm_core_heap::ProcWordVec::new_in(OriginAlloc::new());
+            words.push(RawWord(hdr));
+            words.push(RawWord(0));
+            dreamvm_core_actor::kernel::DetachedTerm::Slab(
+                dreamvm_core_actor::kernel::ProcessSlab {
+                    words,
+                    shared_bins: bins,
+                    root: RawWord::direct(TAG_BOXED, dreamvm_core_word::SPACE_DETACHED, 0),
+                },
+            )
+        })
+        .unwrap();
+    let mut saw_tx_full = false;
+    for _ in 0..128 {
+        match rt_a
+            .node()
+            .reg_send_detached(&name_b, pid_a, echo_atom, detached_64k.clone(), None)
+        {
+            Ok(()) => {}
+            Err(CoreNodeError::TxQueueFull { .. }) => {
+                saw_tx_full = true;
+                break;
+            }
+            Err(other) => panic!("unexpected send error: {other:?}"),
+        }
+    }
+    assert!(
+        saw_tx_full,
+        "expected synchronous TxQueueFull under 64 KiB burst"
+    );
+
+    // Unsubscribing `map_opts` ONCE removes BOTH `map_opts` subscriptions, leaving only the 2 bare ones!
+    assert!(rt_a.node().monitor_nodes(pid_a, false, map_opts));
+    assert!(rt_a.node().disconnect_node(&name_b).await.unwrap());
+
+    for _ in 0..2 {
+        let msg = recv_next_msg(
+            &mut actor_a,
+            &dir_a,
+            &mut wheel_a,
+            Duration::from_millis(800),
+        )
+        .await;
+        actor_a
+            .exec
+            .heap
+            .with_turn_read(msg, |read, w| {
+                assert_eq!(read.tuple_arity(w), Some(2));
+                assert_eq!(
+                    read_atom_str(&atoms_a, read_tuple_elem(read, w, 1)),
+                    "nodedown"
+                );
+            })
+            .unwrap();
+    }
+    assert_eq!(drain_actor_signals(&mut actor_a, &dir_a, &mut wheel_a), 0);
+
+    rt_b.finish_shutdown().await;
+    rt_a.finish_shutdown().await;
+    epmd.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn core_node_mutual_tls_and_four_tick_silence_timeout() {
+    use dreamvm_core_heap::term_cmp::map_get_general;
+    use dreamvm_node::CoreTlsConfig;
+    use erly_erldist::{
+        DFlag, Framing, Handshake, HandshakeEvent, HandshakeIdentity, HandshakeRole,
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    // Part 1: Mutual-TLS (`Framing::Packet4`) two-node roundtrip!
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ca_path = tmp.path().join("ca.pem");
+    let cert_path = tmp.path().join("cert.pem");
+    let key_path = tmp.path().join("key.pem");
+    std::fs::write(&ca_path, TEST_TLS_CA_PEM).unwrap();
+    std::fs::write(&cert_path, TEST_TLS_CERT_PEM).unwrap();
+    std::fs::write(&key_path, TEST_TLS_KEY_PEM).unwrap();
+    let tls_cfg = CoreTlsConfig::mutual_auth(&cert_path, &key_path, &ca_path);
+
+    let epmd = EpmdLease::start(
+        EpmdStrategy::Embedded,
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+    )
+    .await
+    .unwrap();
+
+    let atoms_a = Arc::new(AtomTable::with_bootstrap());
+    let nodes_a = Arc::new(NodeIdentityTable::new());
+    let dir_a = PidSlotDirectory::new(
+        1,
+        atoms_a.intern("kill"),
+        atoms_a.intern("killed"),
+        atoms_a.intern("noproc"),
+    );
+    let atoms_b = Arc::new(AtomTable::with_bootstrap());
+    let nodes_b = Arc::new(NodeIdentityTable::new());
+    let dir_b = PidSlotDirectory::new(
+        1,
+        atoms_b.intern("kill"),
+        atoms_b.intern("killed"),
+        atoms_b.intern("noproc"),
+    );
+
+    let tls_a = NodeName::parse("tls_alpha@localhost").unwrap();
+    let tls_b = NodeName::parse("tls_beta@localhost").unwrap();
+
+    let node_a = CoreDreamNode::start(
+        tls_a.clone(),
+        "tls_secret",
+        Arc::clone(&atoms_a),
+        Arc::clone(&nodes_a),
+        Arc::clone(&dir_a),
+    )
+    .unwrap()
+    .with_tls(tls_cfg.clone())
+    .with_epmd(epmd.address());
+    let node_b = CoreDreamNode::start(
+        tls_b.clone(),
+        "tls_secret",
+        Arc::clone(&atoms_b),
+        Arc::clone(&nodes_b),
+        Arc::clone(&dir_b),
+    )
+    .unwrap()
+    .with_tls(tls_cfg)
+    .with_epmd(epmd.address());
+
+    node_a
+        .listen(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        .await
+        .unwrap();
+    node_b
+        .listen(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        .await
+        .unwrap();
+    let rt_a = CoreDistributionRuntime::start(node_a, None).unwrap();
+    let rt_b = CoreDistributionRuntime::start(node_b, None).unwrap();
+
+    assert!(rt_a.node().connect_node(&tls_b).await.unwrap());
+    let (_, pid_a, _) = dir_a.reserve_pid_on(0);
+    let (_, pid_b, _) = dir_b.reserve_pid_on(0);
+    assert!(dir_b.register_name(atoms_b.intern("tls_echo"), pid_b));
+    let mut actor_b = make_actor(pid_b);
+    let mut wheel_b = LocalTimerWheel::new(1);
+
+    rt_a.node()
+        .reg_send_detached(
+            &tls_b,
+            pid_a,
+            atoms_a.intern("tls_echo"),
+            dreamvm_core_actor::kernel::DetachedTerm::immediate(RawWord::atom(
+                atoms_a.intern("tls_ok"),
+            )),
+            None,
+        )
+        .unwrap();
+    let got_tls = recv_next_msg(
+        &mut actor_b,
+        &dir_b,
+        &mut wheel_b,
+        Duration::from_millis(800),
+    )
+    .await;
+    assert_eq!(read_atom_str(&atoms_b, got_tls), "tls_ok");
+
+    rt_b.finish_shutdown().await;
+    rt_a.finish_shutdown().await;
+
+    // Part 2: Real 4-tick silence `NetTickTimeout` (`nodedown_reason => net_tick_timeout`)!
+    let silent_listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        .await
+        .unwrap();
+    let silent_port = silent_listener.local_addr().unwrap().port();
+    let silent_name = NodeName::parse("silent_peer@127.0.0.1").unwrap();
+
+    let silent_task = tokio::spawn(async move {
+        let (mut sock, _) = silent_listener.accept().await.unwrap();
+        let dflags = erly_erldist::DFlags::default()
+            .set(DFlag::Published)
+            .set(DFlag::DistHdrAtomCache)
+            .set(DFlag::Fragments);
+        let id = HandshakeIdentity::new(
+            NodeName::parse("silent_peer@127.0.0.1").unwrap(),
+            4,
+            HandshakeRole::Acceptor,
+            dflags,
+        );
+        let mut hs = Handshake::accept(id, "tick_ck", Framing::Packet2);
+        let mut buf = [0u8; 1024];
+        'hs: loop {
+            let n = sock.read(&mut buf).await.unwrap();
+            assert!(n > 0);
+            for ev in hs.feed_bytes(&buf[..n]) {
+                match ev {
+                    HandshakeEvent::WriteBytes(bytes) => sock.write_all(&bytes).await.unwrap(),
+                    HandshakeEvent::HandshakeComplete { .. } => break 'hs,
+                    _ => {}
+                }
+            }
+        }
+        // Read heartbeat ticks (`[0, 0, 0, 0]`) from `CoreDreamNode` while sending ZERO bytes back!
+        let mut saw_zero_tick = false;
+        let mut rx = Vec::new();
+        while let Ok(n) = sock.read(&mut buf).await {
+            if n == 0 {
+                break;
+            }
+            rx.extend_from_slice(&buf[..n]);
+            if rx.windows(4).any(|w| w == [0, 0, 0, 0]) {
+                saw_zero_tick = true;
+            }
+        }
+        saw_zero_tick
+    });
+
+    let tick_node = CoreDreamNode::start(
+        NodeName::parse("tick_watcher@127.0.0.1").unwrap(),
+        "tick_ck",
+        Arc::clone(&atoms_a),
+        Arc::clone(&nodes_a),
+        Arc::clone(&dir_a),
+    )
+    .unwrap()
+    .with_erl_dist_port(silent_port)
+    .with_net_ticktime(Duration::from_millis(160))
+    .with_tick_intensity(4);
+
+    let (_, watcher_pid, _) = dir_a.reserve_pid_on(0);
+    let mut watcher_actor = make_actor(watcher_pid);
+    let mut watcher_wheel = LocalTimerWheel::new(1);
+    assert!(tick_node.monitor_nodes(
+        watcher_pid,
+        true,
+        CoreMonitorNodesOpts::info_map(CoreNodeTypeOpt::All, true)
+    ));
+
+    assert!(tick_node.connect_node(&silent_name).await.unwrap());
+    let up_msg = recv_next_msg(
+        &mut watcher_actor,
+        &dir_a,
+        &mut watcher_wheel,
+        Duration::from_millis(800),
+    )
+    .await;
+    watcher_actor
+        .exec
+        .heap
+        .with_turn_read(up_msg, |read, w| {
+            assert_eq!(
+                read_atom_str(&atoms_a, read_tuple_elem(read, w, 1)),
+                "nodeup"
+            );
+        })
+        .unwrap();
+
+    // Without any reply ticks from `silent_peer`, `tick_node` must fire `NetTickTimeout`!
+    let down_msg = recv_next_msg(
+        &mut watcher_actor,
+        &dir_a,
+        &mut watcher_wheel,
+        Duration::from_millis(1000),
+    )
+    .await;
+    let reason_key = RawWord::atom(atoms_a.intern("nodedown_reason"));
+    watcher_actor
+        .exec
+        .heap
+        .with_turn_read(down_msg, |read, w| {
+            assert_eq!(read.tuple_arity(w), Some(3));
+            assert_eq!(
+                read_atom_str(&atoms_a, read_tuple_elem(read, w, 1)),
+                "nodedown"
+            );
+            let info_map = read.tuple_element_1based(w, 3).unwrap().raw();
+            let reason_val = map_get_general(read, info_map, reason_key, None)
+                .unwrap()
+                .expect("nodedown_reason in FlatMap");
+            assert_eq!(read_atom_str(&atoms_a, reason_val), "net_tick_timeout");
+        })
+        .unwrap();
+
+    assert!(
+        silent_task.await.unwrap(),
+        "expected [0,0,0,0] heartbeat tick before timeout"
+    );
+    tick_node.shutdown().await;
     epmd.shutdown().await;
 }

@@ -815,20 +815,24 @@ zero-AST distribution coordinator layered over `dreamvm-core-word`,
 `dreamvm-core-heap`, `dreamvm-core-actor`, and
 `dreamvm_distribution::core_dist::CoreDistPeer`.
 
-`CoreDreamNode` owns the local `NodeName`, incarnation `creation`, default and
-per-peer cookie table, shared `AtomTable`, `NodeIdentityTable`,
-`PidSlotDirectory`, plaintext TCP or rustls TLS (`CoreTlsConfig`) listener,
-EPMD registration (`EpmdLease` and `erly-epmd-tokio`), and active peer pool.
-Each peer task drives the 5-step OTP distribution handshake via `erly-erldist`
-(`Framing::Packet2` on TCP, `Framing::Packet4` on TLS), applies
-simultaneous-connect tie-breaking, enforces `net_ticktime` keepalive ticks and
-silence timeouts, bridges `'p'` pass-through and `DIST_HEADER` (`68`) /
+`CoreDreamNode` owns the local `NodeName`, incarnation `creation` (defaulting
+to `4` for static fixed-port mode and adopting EPMD's assigned creation when
+registered), default and per-peer cookie table, shared `AtomTable`,
+`NodeIdentityTable`, `PidSlotDirectory`, plaintext TCP or rustls TLS
+(`CoreTlsConfig`) listener, EPMD registration (`EpmdLease` and
+`erly-epmd-tokio`), and active peer pool (`nodes` and category-ordered
+`nodes_list`). Each peer task drives the 5-step OTP distribution handshake via
+`erly-erldist` (`Framing::Packet2` on TCP, `Framing::Packet4` on TLS), applies
+OTP `net_kernel` simultaneous-connect arbitration (`nok`, `ok_simultaneous`,
+and `alive` / `wait_pending`), joins in-flight inbound handshakes on shutdown,
+enforces `net_ticktime` keepalive ticks, silence timeouts, and write-stall
+disconnects, bridges `'p'` pass-through and `DIST_HEADER` (`68`) /
 `DIST_FRAG_HEADER` (`69`) / `DIST_FRAG_CONT` (`70`) frames directly into
 `CoreDistPeer` with zero `erly_etf::Term` AST allocation, routes inbound
-`SignalEnvelope`s straight into `PidSlotDirectory`, bounds per-peer outbound
-queues by `max_tx_queue_bytes`, and delivers `net_kernel:monitor_nodes/1,2` and
-`erlang:monitor_node/2,3` notifications via `DetachedTerm` (`InlineWords` or
-`ProcessSlab`).
+`SignalEnvelope`s straight into `PidSlotDirectory`, enforces synchronous
+per-peer `max_tx_queue_bytes` backpressure at enqueue time, and delivers
+multi-subscription `net_kernel:monitor_nodes/1,2` and `erlang:monitor_node/2,3`
+notifications via `DetachedTerm` (`InlineWords` or `ProcessSlab`).
 
 ## Current limitations
 

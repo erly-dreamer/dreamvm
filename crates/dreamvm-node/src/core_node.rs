@@ -26,14 +26,15 @@ use dreamvm_core_actor::kernel::{
     DetachedTerm, PidSlotDirectory, ProcBinVec, ProcessSlab, SignalEnvelope,
 };
 use dreamvm_core_heap::etf_wire::{
-    DIST_HEADER_TAG, DetachedEtfSlab, EtfDecodeErr, EtfDecodeOpts, EtfEncodeErr, MAX_ETF_BYTES,
-    ScalarPair, VmIdentity, decode_etf_v131_to_detached,
+    DIST_HEADER_TAG, DetachedEtfSlab, EXT_KIND_PID, EtfDecodeErr, EtfDecodeOpts, EtfEncodeErr,
+    MAX_ETF_BYTES, ScalarPair, VmIdentity, decode_etf_v131_to_detached,
 };
 use dreamvm_core_heap::origin_alloc::OriginAlloc;
 use dreamvm_core_heap::region::{OffHeapBinTable, TurnRead, compute_key_tuple_flags};
 use dreamvm_core_word::{
-    AtomTable, HeaderSubtag, HeaderWord, NodeIdentityTable, NodeSlot, RawWord, SPACE_DETACHED,
-    TAG_BOXED, TAG_CONS, TAG_TUPLE,
+    AtomTable, HDR_EXTERNAL_ID, HDR_SUBTAG_MASK, HeaderSubtag, HeaderWord,
+    KEY_TUPLE_FLAG_ALL_ATOMS, KEY_TUPLE_FLAG_SORTED_CANON, NodeIdentityTable, NodeSlot, RawWord,
+    SPACE_DETACHED, TAG_BOXED, TAG_CONS, TAG_TUPLE,
 };
 use dreamvm_distribution::core_dist::{
     CoreDistErr, CoreDistEvent, CoreDistPeer, CoreMonitorTarget, RemoteWireRef,
@@ -44,16 +45,16 @@ use erly_epmd_tokio::{
     PortResponse, Protocol, RegisterRequest,
 };
 use erly_erldist::{
-    AuthStage, CloseReason, DFlag, DFlags, Framing, Handshake, HandshakeEvent, HandshakeIdentity,
-    HandshakeRole, NodeDownReason, PeerInfo,
+    AuthStage, CloseReason, DFlag, DFlags, DistError, Framing, Handshake, HandshakeEvent,
+    HandshakeIdentity, HandshakeRole, MAX_HANDSHAKE_FRAME_LEN, NodeDownReason, PeerInfo,
 };
 use erly_symbols::NodeName;
 use rustls::RootCertStore;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, oneshot, watch};
-use tokio::task::JoinHandle;
+use tokio::sync::{Notify, mpsc, oneshot, watch};
+use tokio::task::{JoinHandle, JoinSet};
 use tokio::time;
 use tokio_rustls::{TlsAcceptor, TlsConnector, TlsStream};
 
@@ -69,14 +70,16 @@ pub const DEFAULT_MAX_TX_QUEUE_BYTES: usize = 1024 * 1024;
 pub const DEFAULT_NET_TICKTIME: Duration = Duration::from_secs(60);
 /// Default OTP tick intensity divisor (`4` ticks per `net_ticktime`).
 pub const DEFAULT_TICK_INTENSITY: u32 = 4;
+/// Default static non-EPMD node creation (`>= 4` per OTP 23+ static creation rules).
+pub const DEFAULT_STATIC_CREATION: u32 = 4;
 /// Default TCP connect + EPMD lookup timeout.
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Default 5-step OTP distribution handshake timeout.
 pub const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
-/// Maximum accepted distribution wire frame body (`256 MiB`).
+/// Maximum accepted distribution wire frame body (`64 MiB`, matching `MAX_ETF_BYTES`).
 pub const MAX_WIRE_FRAME_BYTES: usize = MAX_ETF_BYTES;
-/// Maximum handshake frame body (`64 KiB`).
-pub const MAX_HANDSHAKE_READ_BYTES: usize = 64 * 1024;
+/// Maximum concurrent in-flight inbound handshakes accepted per listener.
+pub const MAX_CONCURRENT_HANDSHAKES: usize = 128;
 /// Maximum `net_kernel:monitor_nodes` subscriptions retained per node.
 pub const MAX_MONITOR_NODES_SUBS: usize = 65_536;
 /// Bounded per-peer async command channel capacity.
@@ -650,9 +653,10 @@ pub struct CorePeerHandle {
     visible: bool,
     negotiated_dflags: DFlags,
     max_tx_queue_bytes: usize,
-    tx_queued_bytes: Arc<AtomicUsize>,
+    wire_tx_bytes: Arc<AtomicUsize>,
+    pending_cmd_bytes: Arc<AtomicUsize>,
     closed: Arc<AtomicBool>,
-    cmd_tx: mpsc::Sender<CorePeerCmd>,
+    cmd_tx: mpsc::Sender<QueuedPeerCmd>,
 }
 
 impl CorePeerHandle {
@@ -698,10 +702,12 @@ impl CorePeerHandle {
         self.negotiated_dflags
     }
 
-    /// Current queued outbound bytes on this peer socket.
+    /// Current queued outbound bytes on this peer (both framed wire bytes and queued commands).
     #[must_use]
     pub fn tx_queued_bytes(&self) -> usize {
-        self.tx_queued_bytes.load(Ordering::Acquire)
+        self.wire_tx_bytes
+            .load(Ordering::Acquire)
+            .saturating_add(self.pending_cmd_bytes.load(Ordering::Acquire))
     }
 
     /// Returns `true` if the peer task has closed.
@@ -716,27 +722,136 @@ impl CorePeerHandle {
                 peer: self.peer_name.clone(),
             });
         }
-        if check_backpressure {
-            let queued = self.tx_queued_bytes.load(Ordering::Acquire);
-            if !core_node_can_admit_tx(queued, self.max_tx_queue_bytes) {
-                return Err(CoreNodeError::TxQueueFull {
+        let est_bytes = if check_backpressure {
+            estimate_cmd_bytes(&cmd)
+        } else {
+            0
+        };
+        let prev_pending = if est_bytes > 0 {
+            self.pending_cmd_bytes
+                .fetch_add(est_bytes, Ordering::AcqRel)
+        } else {
+            self.pending_cmd_bytes.load(Ordering::Acquire)
+        };
+        let queued = prev_pending.saturating_add(self.wire_tx_bytes.load(Ordering::Acquire));
+        if check_backpressure && !core_node_can_admit_tx(queued, self.max_tx_queue_bytes) {
+            if est_bytes > 0 {
+                self.pending_cmd_bytes
+                    .fetch_sub(est_bytes, Ordering::AcqRel);
+            }
+            return Err(CoreNodeError::TxQueueFull {
+                peer: self.peer_name.clone(),
+                queued_bytes: queued,
+                max_bytes: self.max_tx_queue_bytes,
+            });
+        }
+        match self.cmd_tx.try_send(QueuedPeerCmd { est_bytes, cmd }) {
+            Ok(()) => Ok(()),
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                if est_bytes > 0 {
+                    self.pending_cmd_bytes
+                        .fetch_sub(est_bytes, Ordering::AcqRel);
+                }
+                if check_backpressure {
+                    Err(CoreNodeError::TxQueueFull {
+                        peer: self.peer_name.clone(),
+                        queued_bytes: queued.max(self.max_tx_queue_bytes),
+                        max_bytes: self.max_tx_queue_bytes,
+                    })
+                } else {
+                    Err(CoreNodeError::PeerChannelUnavailable {
+                        peer: self.peer_name.clone(),
+                    })
+                }
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                if est_bytes > 0 {
+                    self.pending_cmd_bytes
+                        .fetch_sub(est_bytes, Ordering::AcqRel);
+                }
+                Err(CoreNodeError::NotConnected {
                     peer: self.peer_name.clone(),
-                    queued_bytes: queued,
-                    max_bytes: self.max_tx_queue_bytes,
-                });
+                })
             }
         }
-        self.cmd_tx
-            .try_send(cmd)
-            .map_err(|_| CoreNodeError::PeerChannelUnavailable {
-                peer: self.peer_name.clone(),
-            })
     }
+}
+
+struct PeerShutdownReq {
+    cause: Option<CoreNodeDownCause>,
+    done: Option<oneshot::Sender<()>>,
 }
 
 struct PeerPoolEntry {
     handle: CorePeerHandle,
+    shutdown_tx: Option<oneshot::Sender<PeerShutdownReq>>,
     task: Option<JoinHandle<()>>,
+}
+
+struct QueuedPeerCmd {
+    est_bytes: usize,
+    cmd: CorePeerCmd,
+}
+
+fn estimate_detached_term_bytes(term: &DetachedTerm) -> usize {
+    match term {
+        DetachedTerm::Immediate(_) => 16,
+        DetachedTerm::InlineWords { len, .. } => {
+            usize::from(*len).saturating_mul(8).saturating_add(16)
+        }
+        DetachedTerm::Slab(slab) => {
+            let bin_bytes = slab
+                .shared_bins
+                .iter()
+                .fold(0usize, |acc, b| acc.saturating_add(b.len()));
+            slab.words
+                .len()
+                .saturating_mul(8)
+                .saturating_add(bin_bytes)
+                .saturating_add(32)
+        }
+    }
+}
+
+fn estimate_cmd_bytes(cmd: &CorePeerCmd) -> usize {
+    match cmd {
+        CorePeerCmd::SendPid {
+            payload,
+            trace_token,
+            ..
+        }
+        | CorePeerCmd::RegSend {
+            payload,
+            trace_token,
+            ..
+        } => {
+            let tok_bytes = trace_token.as_ref().map_or(0, estimate_detached_term_bytes);
+            estimate_detached_term_bytes(payload)
+                .saturating_add(tok_bytes)
+                .saturating_add(32)
+        }
+        CorePeerCmd::AliasSend { payload, .. } => {
+            estimate_detached_term_bytes(payload).saturating_add(48)
+        }
+        CorePeerCmd::SpawnRequest {
+            opts_list,
+            arg_list,
+            ..
+        } => estimate_detached_term_bytes(opts_list)
+            .saturating_add(estimate_detached_term_bytes(arg_list))
+            .saturating_add(64),
+        CorePeerCmd::Exit { reason, .. }
+        | CorePeerCmd::Exit2 { reason, .. }
+        | CorePeerCmd::NotifyLocalProcessExit { reason, .. } => {
+            estimate_detached_term_bytes(reason).saturating_add(32)
+        }
+        CorePeerCmd::Link { .. }
+        | CorePeerCmd::UnlinkId { .. }
+        | CorePeerCmd::MonitorP { .. }
+        | CorePeerCmd::DemonitorP { .. }
+        | CorePeerCmd::SpawnReply { .. }
+        | CorePeerCmd::UpdateTicktime { .. } => 32,
+    }
 }
 
 enum CorePeerCmd {
@@ -816,10 +931,6 @@ enum CorePeerCmd {
         net_ticktime: Duration,
         tick_intensity: u32,
     },
-    Shutdown {
-        cause: Option<CoreNodeDownCause>,
-        done: Option<oneshot::Sender<()>>,
-    },
 }
 
 enum CoreStream {
@@ -883,13 +994,16 @@ impl CoreWriteHalf {
 struct CoreSharedState {
     local_name: NodeName,
     creation: AtomicU64,
-    visible: bool,
+    visible: AtomicBool,
+    shutting_down: AtomicBool,
     atoms: Arc<AtomTable>,
     nodes: Arc<NodeIdentityTable>,
     dir: Arc<PidSlotDirectory>,
     cookies: RwLock<CoreCookieTable>,
     peers: Mutex<BTreeMap<NodeName, PeerPoolEntry>>,
-    pending_outbound_dials: Mutex<BTreeSet<NodeName>>,
+    pending_outbound_dials: Mutex<BTreeMap<NodeName, u64>>,
+    next_dial_id: AtomicU64,
+    peer_admitted_notify: Notify,
     known_nodes: Mutex<BTreeSet<NodeName>>,
     subscribers: Mutex<CoreSubscriberRegistry>,
     events: Mutex<VecDeque<CoreNodeEvent>>,
@@ -904,6 +1018,10 @@ impl CoreSharedState {
         self.creation.load(Ordering::Acquire) as u32
     }
 
+    fn is_visible(&self) -> bool {
+        self.visible.load(Ordering::Acquire)
+    }
+
     fn vm_identity(&self) -> VmIdentity {
         VmIdentity::new(&self.atoms, self.local_name.as_str(), self.local_creation())
     }
@@ -913,12 +1031,12 @@ impl CoreSharedState {
             self.local_name.clone(),
             self.local_creation(),
             role,
-            core_default_dflags(self.visible),
+            core_default_dflags(self.is_visible()),
         )
     }
 
     fn push_node_event(&self, event: CoreNodeEvent) {
-        let mut guard = self.events.lock().unwrap();
+        let mut guard = self.events.lock().unwrap_or_else(|e| e.into_inner());
         if guard.len() >= MAX_RETAINED_NODE_EVENTS {
             guard.pop_front();
         }
@@ -940,7 +1058,7 @@ impl CoreSharedState {
     fn notify_nodeup(&self, peer_name: &NodeName, visible: bool, connection_id: u64) {
         let peer_atom = self.atoms.intern(peer_name.as_str());
         let subs = {
-            let guard = self.subscribers.lock().unwrap();
+            let guard = self.subscribers.lock().unwrap_or_else(|e| e.into_inner());
             guard.monitor_nodes.clone()
         };
         for sub in subs {
@@ -975,7 +1093,7 @@ impl CoreSharedState {
     ) {
         let peer_atom = self.atoms.intern(peer_name.as_str());
         let (subs, mon_targets) = {
-            let mut guard = self.subscribers.lock().unwrap();
+            let mut guard = self.subscribers.lock().unwrap_or_else(|e| e.into_inner());
             let subs = guard.monitor_nodes.clone();
             let mut targets = Vec::new();
             let matching_keys: Vec<(u64, NodeName)> = guard
@@ -1037,7 +1155,7 @@ impl CoreSharedState {
         cause: Option<CoreNodeDownCause>,
     ) {
         let removed_matching = {
-            let mut peers = self.peers.lock().unwrap();
+            let mut peers = self.peers.lock().unwrap_or_else(|e| e.into_inner());
             if peers
                 .get(peer_name)
                 .is_some_and(|e| e.handle.connection_id == connection_id)
@@ -1098,14 +1216,17 @@ impl CoreDreamNode {
         }
         let shared = Arc::new(CoreSharedState {
             local_name,
-            creation: AtomicU64::new(1),
-            visible: true,
+            creation: AtomicU64::new(u64::from(DEFAULT_STATIC_CREATION)),
+            visible: AtomicBool::new(true),
+            shutting_down: AtomicBool::new(false),
             atoms,
             nodes,
             dir,
             cookies: RwLock::new(CoreCookieTable::new(cookie)),
             peers: Mutex::new(BTreeMap::new()),
-            pending_outbound_dials: Mutex::new(BTreeSet::new()),
+            pending_outbound_dials: Mutex::new(BTreeMap::new()),
+            next_dial_id: AtomicU64::new(1),
+            peer_admitted_notify: Notify::new(),
             known_nodes: Mutex::new(BTreeSet::new()),
             subscribers: Mutex::new(CoreSubscriberRegistry::default()),
             events: Mutex::new(VecDeque::new()),
@@ -1136,11 +1257,15 @@ impl CoreDreamNode {
 
     /// Configures visible (`true`) or hidden (`false`) distribution mode.
     #[must_use]
-    pub fn with_visibility(mut self, visible: bool) -> Self {
-        if let Some(shared) = Arc::get_mut(&mut self.shared) {
-            shared.visible = visible;
-        }
+    pub fn with_visibility(self, visible: bool) -> Self {
+        self.shared.visible.store(visible, Ordering::Release);
         self
+    }
+
+    /// Returns whether this node advertises `DFlag::Published` (`visible`).
+    #[must_use]
+    pub fn is_visible(&self) -> bool {
+        self.shared.is_visible()
     }
 
     /// Configures TLS distribution (`inet_tls_dist`) for both inbound and outbound links.
@@ -1151,12 +1276,13 @@ impl CoreDreamNode {
     }
 
     /// Configures `net_ticktime` (default `60s`).
-    ///
-    /// # Panics
-    /// Panics if the internal ticktime lock is poisoned.
     #[must_use]
     pub fn with_net_ticktime(self, net_ticktime: Duration) -> Self {
-        *self.shared.net_ticktime.lock().unwrap() = net_ticktime;
+        *self
+            .shared
+            .net_ticktime
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = net_ticktime;
         self
     }
 
@@ -1230,147 +1356,188 @@ impl CoreDreamNode {
     }
 
     /// Updates the default cookie used for future handshakes.
-    ///
-    /// # Panics
-    /// Panics if the internal cookie table lock is poisoned.
     pub fn set_default_cookie(&self, cookie: impl Into<String>) {
-        self.shared.cookies.write().unwrap().default_cookie = cookie.into();
+        self.shared
+            .cookies
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .default_cookie = cookie.into();
     }
 
     /// Sets a per-peer cookie override for `peer`.
-    ///
-    /// # Panics
-    /// Panics if the internal cookie table lock is poisoned.
     pub fn set_peer_cookie(&self, peer: &NodeName, cookie: impl Into<String>) {
         self.shared
             .cookies
             .write()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .per_peer
             .insert(peer.clone(), cookie.into());
     }
 
     /// Resolves the cookie configured for `peer`.
-    ///
-    /// # Panics
-    /// Panics if the internal cookie table lock is poisoned.
     #[must_use]
     pub fn cookie_for(&self, peer: &NodeName) -> String {
-        self.shared.cookies.read().unwrap().cookie_for(peer)
+        self.shared
+            .cookies
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .cookie_for(peer)
     }
 
     /// Returns the bound listen address if [`listen`](Self::listen) succeeded.
-    ///
-    /// # Panics
-    /// Panics if the internal listener address lock is poisoned.
     #[must_use]
     pub fn listen_addr(&self) -> Option<SocketAddr> {
-        *self.listen_addr.read().unwrap()
+        *self.listen_addr.read().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Returns `true` if `peer` is currently connected.
-    ///
-    /// # Panics
-    /// Panics if the internal peer table lock is poisoned.
     #[must_use]
     pub fn is_connected(&self, peer: &NodeName) -> bool {
-        let guard = self.shared.peers.lock().unwrap();
+        let guard = self.shared.peers.lock().unwrap_or_else(|e| e.into_inner());
         guard.get(peer).is_some_and(|e| !e.handle.is_closed())
     }
 
     /// Number of connected peers.
-    ///
-    /// # Panics
-    /// Panics if the internal peer table lock is poisoned.
     #[must_use]
     pub fn connection_count(&self) -> usize {
-        self.shared.peers.lock().unwrap().len()
+        self.shared
+            .peers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .filter(|e| !e.handle.is_closed())
+            .count()
     }
 
     /// Returns a cloned [`CorePeerHandle`] for `peer` if connected.
-    ///
-    /// # Panics
-    /// Panics if the internal peer table lock is poisoned.
     #[must_use]
     pub fn peer_handle(&self, peer: &NodeName) -> Option<CorePeerHandle> {
         self.shared
             .peers
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .get(peer)
+            .filter(|e| !e.handle.is_closed())
             .map(|e| e.handle.clone())
     }
 
-    /// Enumerates nodes matching `kind`, mirroring OTP's `nodes/0,1`.
-    ///
-    /// # Panics
-    /// Panics if the internal peer or known-nodes lock is poisoned.
+    /// Enumerates nodes matching `kind`, mirroring OTP `erlang:nodes/0,1`.
     #[must_use]
     pub fn nodes(&self, kind: CoreNodesKind) -> Vec<NodeName> {
-        match kind {
-            CoreNodesKind::This => vec![self.shared.local_name.clone()],
-            CoreNodesKind::Visible => {
-                let guard = self.shared.peers.lock().unwrap();
-                guard
-                    .iter()
-                    .filter(|(_, e)| e.handle.visible && !e.handle.is_closed())
-                    .map(|(n, _)| n.clone())
-                    .collect()
-            }
-            CoreNodesKind::Hidden => {
-                let guard = self.shared.peers.lock().unwrap();
-                guard
-                    .iter()
-                    .filter(|(_, e)| !e.handle.visible && !e.handle.is_closed())
-                    .map(|(n, _)| n.clone())
-                    .collect()
-            }
-            CoreNodesKind::Connected => {
-                let guard = self.shared.peers.lock().unwrap();
-                guard
-                    .iter()
-                    .filter(|(_, e)| !e.handle.is_closed())
-                    .map(|(n, _)| n.clone())
-                    .collect()
-            }
-            CoreNodesKind::Known => {
-                let mut set = self.shared.known_nodes.lock().unwrap().clone();
-                let guard = self.shared.peers.lock().unwrap();
-                for name in guard.keys() {
-                    set.insert(name.clone());
+        self.nodes_list(&[kind])
+    }
+
+    /// Enumerates the deduplicated union of `kinds` in OTP `erlang:nodes/1` category order
+    /// (`disconnected_known -> hidden -> visible -> this`).
+    #[must_use]
+    pub fn nodes_list(&self, kinds: &[CoreNodesKind]) -> Vec<NodeName> {
+        if kinds.is_empty() {
+            return Vec::new();
+        }
+        let mut want_visible = false;
+        let mut want_hidden = false;
+        let mut want_this = false;
+        let mut want_known = false;
+        for kind in kinds {
+            match kind {
+                CoreNodesKind::Visible => want_visible = true,
+                CoreNodesKind::Hidden => want_hidden = true,
+                CoreNodesKind::Connected => {
+                    want_visible = true;
+                    want_hidden = true;
                 }
-                set.into_iter().collect()
+                CoreNodesKind::This => want_this = true,
+                CoreNodesKind::Known => {
+                    want_known = true;
+                    want_hidden = true;
+                    want_visible = true;
+                    want_this = true;
+                }
             }
         }
+
+        let (connected_hidden, connected_visible): (Vec<NodeName>, Vec<NodeName>) = {
+            let guard = self.shared.peers.lock().unwrap_or_else(|e| e.into_inner());
+            let mut hid = Vec::new();
+            let mut vis = Vec::new();
+            for (name, entry) in guard.iter() {
+                if entry.handle.is_closed() {
+                    continue;
+                }
+                if entry.handle.visible {
+                    vis.push(name.clone());
+                } else {
+                    hid.push(name.clone());
+                }
+            }
+            (hid, vis)
+        };
+
+        let mut out = Vec::new();
+        if want_known {
+            let mut known_set = self
+                .shared
+                .known_nodes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            {
+                let subs = self
+                    .shared
+                    .subscribers
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                for (_, monitored_node) in subs.monitor_node.keys() {
+                    known_set.insert(monitored_node.clone());
+                }
+            }
+            for n in &connected_hidden {
+                known_set.remove(n);
+            }
+            for n in &connected_visible {
+                known_set.remove(n);
+            }
+            known_set.remove(&self.shared.local_name);
+            out.extend(known_set);
+        }
+        if want_hidden {
+            out.extend(connected_hidden);
+        }
+        if want_visible {
+            out.extend(connected_visible);
+        }
+        if want_this {
+            out.push(self.shared.local_name.clone());
+        }
+        out
     }
 
     /// Drains retained non-delivery [`CoreNodeEvent`]s.
-    ///
-    /// # Panics
-    /// Panics if the internal event queue lock is poisoned.
     pub fn drain_events(&self) -> Vec<CoreNodeEvent> {
-        let mut guard = self.shared.events.lock().unwrap();
+        let mut guard = self.shared.events.lock().unwrap_or_else(|e| e.into_inner());
         guard.drain(..).collect()
     }
 
     /// Updates `net_ticktime` on future and live peer connections.
-    ///
-    /// # Panics
-    /// Panics if the internal ticktime or peer table lock is poisoned.
     pub async fn set_net_ticktime(&self, net_ticktime: Duration) {
         let tick_intensity = self.shared.tick_intensity.load(Ordering::Acquire) as u32;
-        *self.shared.net_ticktime.lock().unwrap() = net_ticktime;
-        let txs: Vec<mpsc::Sender<CorePeerCmd>> = {
-            let guard = self.shared.peers.lock().unwrap();
+        *self
+            .shared
+            .net_ticktime
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = net_ticktime;
+        let txs: Vec<mpsc::Sender<QueuedPeerCmd>> = {
+            let guard = self.shared.peers.lock().unwrap_or_else(|e| e.into_inner());
             guard.values().map(|e| e.handle.cmd_tx.clone()).collect()
         };
         for tx in txs {
-            let _ = tx
-                .send(CorePeerCmd::UpdateTicktime {
+            let _ = tx.try_send(QueuedPeerCmd {
+                est_bytes: 0,
+                cmd: CorePeerCmd::UpdateTicktime {
                     net_ticktime,
                     tick_intensity,
-                })
-                .await;
+                },
+            });
         }
     }
 
@@ -1379,13 +1546,16 @@ impl CoreDreamNode {
     ///
     /// # Errors
     /// Returns [`CoreNodeError`] if already listening, TCP bind fails, or EPMD registration fails.
-    ///
-    /// # Panics
-    /// Panics if an internal listener, EPMD registration, or node creation lock is poisoned.
     pub async fn listen(&self, bind_addr: SocketAddr) -> Result<SocketAddr, CoreNodeError> {
-        if self.listener.read().unwrap().is_some() {
+        if self
+            .listener
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+        {
             return Err(CoreNodeError::AlreadyListening);
         }
+        self.shared.shutting_down.store(false, Ordering::Release);
         let target_addr = match self.erl_dist_port {
             Some(port) => SocketAddr::new(bind_addr.ip(), port),
             None => bind_addr,
@@ -1398,7 +1568,7 @@ impl CoreDreamNode {
             let req = RegisterRequest {
                 name: self.shared.local_name.name().to_owned(),
                 port: local_addr.port(),
-                node_type: if self.shared.visible {
+                node_type: if self.shared.is_visible() {
                     NodeType::Normal
                 } else {
                     NodeType::Hidden
@@ -1413,11 +1583,11 @@ impl CoreDreamNode {
             self.shared
                 .creation
                 .store(u64::from(assigned), Ordering::Release);
-            *self.epmd_reg.lock().unwrap() = Some(reg);
+            *self.epmd_reg.lock().unwrap_or_else(|e| e.into_inner()) = Some(reg);
         }
 
-        *self.listen_addr.write().unwrap() = Some(local_addr);
-        *self.listener.write().unwrap() = Some(Arc::new(tcp_listener));
+        *self.listen_addr.write().unwrap_or_else(|e| e.into_inner()) = Some(local_addr);
+        *self.listener.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(tcp_listener));
         Ok(local_addr)
     }
 
@@ -1425,12 +1595,9 @@ impl CoreDreamNode {
     ///
     /// # Errors
     /// Returns [`CoreNodeError`] if not listening, TCP accept fails, or handshake fails.
-    ///
-    /// # Panics
-    /// Panics if the internal listener lock is poisoned.
     pub async fn accept_one(&self) -> Result<NodeName, CoreNodeError> {
         let tcp_listener = {
-            let guard = self.listener.read().unwrap();
+            let guard = self.listener.read().unwrap_or_else(|e| e.into_inner());
             guard.as_ref().map(Arc::clone)
         }
         .ok_or(CoreNodeError::NotListening)?;
@@ -1451,15 +1618,16 @@ impl CoreDreamNode {
     ///
     /// # Errors
     /// Returns [`CoreNodeError`] if EPMD resolution, TCP/TLS connect, or handshake fails.
-    ///
-    /// # Panics
-    /// Panics if internal known-nodes, pending-dials, or peer locks are poisoned.
     pub async fn connect_node(&self, peer: &NodeName) -> Result<bool, CoreNodeError> {
         if *peer == self.shared.local_name || self.is_connected(peer) {
             return Ok(true);
         }
         {
-            let mut known = self.shared.known_nodes.lock().unwrap();
+            let mut known = self
+                .shared
+                .known_nodes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             known.insert(peer.clone());
         }
 
@@ -1483,39 +1651,76 @@ impl CoreDreamNode {
         let peer_addr =
             resolve_peer_socket_addr(peer.host(), peer_port, self.connect_timeout).await?;
 
+        let dial_token = self.shared.next_dial_id.fetch_add(1, Ordering::Relaxed);
         {
             self.shared
                 .pending_outbound_dials
                 .lock()
-                .unwrap()
-                .insert(peer.clone());
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(peer.clone(), dial_token);
         }
-        let dial_res = self.dial_and_handshake(peer, peer_addr).await;
+        let dial_res = self.dial_and_handshake(peer, peer_addr, dial_token).await;
         {
-            self.shared
+            let mut pending = self
+                .shared
                 .pending_outbound_dials
                 .lock()
-                .unwrap()
-                .remove(peer);
+                .unwrap_or_else(|e| e.into_inner());
+            if pending.get(peer) == Some(&dial_token) {
+                pending.remove(peer);
+            }
         }
-        let (stream, peer_info, negotiated_dflags, remainder) = dial_res?;
 
-        admit_connected_peer(
-            &self.shared,
-            stream,
-            peer_info,
-            negotiated_dflags,
-            remainder,
-            CorePeerDirection::Outbound,
-        );
-        Ok(true)
+        match dial_res? {
+            InitiatorDialOutcome::Connected {
+                stream,
+                peer_info,
+                negotiated_dflags,
+                remainder,
+            } => {
+                admit_connected_peer(
+                    &self.shared,
+                    stream,
+                    peer_info,
+                    negotiated_dflags,
+                    remainder,
+                    CorePeerDirection::Outbound,
+                );
+                Ok(true)
+            }
+            InitiatorDialOutcome::SimultaneousHandover => {
+                // Our outbound dial yielded to the greater-named peer's simultaneous inbound
+                // connection (`nok` or remarked `alive`). Wait boundedly for that inbound
+                // handshake to complete and admit the peer, mirroring `net_kernel:reply_waiting`.
+                let deadline = tokio::time::Instant::now() + self.handshake_timeout;
+                loop {
+                    let notified = self.shared.peer_admitted_notify.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if self.is_connected(peer) {
+                        return Ok(true);
+                    }
+                    if time::timeout_at(deadline, notified).await.is_err() {
+                        return if self.is_connected(peer) {
+                            Ok(true)
+                        } else {
+                            Err(CoreNodeError::HandshakeFailed(
+                                "simultaneous inbound connection did not complete before timeout"
+                                    .to_owned(),
+                            ))
+                        };
+                    }
+                }
+            }
+        }
     }
 
     async fn dial_and_handshake(
         &self,
         peer: &NodeName,
         peer_addr: SocketAddr,
-    ) -> Result<(CoreStream, PeerInfo, DFlags, Vec<u8>), CoreNodeError> {
+        dial_token: u64,
+    ) -> Result<InitiatorDialOutcome, CoreNodeError> {
         let tcp = time::timeout(self.connect_timeout, TcpStream::connect(peer_addr))
             .await
             .map_err(|_| {
@@ -1560,6 +1765,8 @@ impl CoreDreamNode {
             &cookie,
             framing,
             self.handshake_timeout,
+            &self.shared,
+            dial_token,
         )
         .await
     }
@@ -1570,33 +1777,22 @@ impl CoreDreamNode {
     ///
     /// # Errors
     /// Returns [`CoreNodeError`] only on unexpected internal channel errors.
-    ///
-    /// # Panics
-    /// Panics if the internal peer table lock is poisoned.
     pub async fn disconnect_node(&self, peer: &NodeName) -> Result<bool, CoreNodeError> {
-        let entry = { self.shared.peers.lock().unwrap().remove(peer) };
-        let Some(mut entry) = entry else {
+        let entry = {
+            self.shared
+                .peers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(peer)
+        };
+        let Some(entry) = entry else {
             return Ok(false);
         };
-        let (done_tx, done_rx) = oneshot::channel();
-        let _ = entry
-            .handle
-            .cmd_tx
-            .send(CorePeerCmd::Shutdown {
-                cause: Some(CoreNodeDownCause::Disconnect),
-                done: Some(done_tx),
-            })
-            .await;
-        let _ = time::timeout(Duration::from_secs(2), done_rx).await;
-        if let Some(task) = entry.task.take() {
-            let _ = time::timeout(Duration::from_secs(2), task).await;
-        }
-        self.shared.notify_nodedown(
-            peer,
-            entry.handle.visible,
-            entry.handle.connection_id,
-            CoreNodeDownCause::Disconnect,
-        );
+        let visible = entry.handle.visible;
+        let conn_id = entry.handle.connection_id;
+        shutdown_peer_entry(entry, Some(CoreNodeDownCause::Disconnect)).await;
+        self.shared
+            .notify_nodedown(peer, visible, conn_id, CoreNodeDownCause::Disconnect);
         self.shared.push_node_event(CoreNodeEvent::NodeDown {
             peer: peer.clone(),
             cause: CoreNodeDownCause::Disconnect,
@@ -1605,37 +1801,29 @@ impl CoreDreamNode {
     }
 
     /// Shuts down the listener, EPMD registration, and all active peer tasks.
-    ///
-    /// # Panics
-    /// Panics if internal listener, EPMD registration, or peer table locks are poisoned.
     pub async fn shutdown(&self) {
-        *self.listener.write().unwrap() = None;
-        *self.epmd_reg.lock().unwrap() = None;
+        self.shared.shutting_down.store(true, Ordering::Release);
+        *self.listener.write().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.epmd_reg.lock().unwrap_or_else(|e| e.into_inner()) = None;
 
         let entries: Vec<(NodeName, PeerPoolEntry)> = {
-            let mut guard = self.shared.peers.lock().unwrap();
+            let mut guard = self.shared.peers.lock().unwrap_or_else(|e| e.into_inner());
             core::mem::take(&mut *guard).into_iter().collect()
         };
-        for (peer_name, mut entry) in entries {
-            let (done_tx, done_rx) = oneshot::channel();
-            let _ = entry
-                .handle
-                .cmd_tx
-                .send(CorePeerCmd::Shutdown {
-                    cause: Some(CoreNodeDownCause::Disconnect),
-                    done: Some(done_tx),
-                })
-                .await;
-            let _ = time::timeout(Duration::from_secs(2), done_rx).await;
-            if let Some(task) = entry.task.take() {
-                let _ = time::timeout(Duration::from_secs(2), task).await;
-            }
+        for (peer_name, entry) in entries {
+            let visible = entry.handle.visible;
+            let conn_id = entry.handle.connection_id;
+            shutdown_peer_entry(entry, Some(CoreNodeDownCause::Disconnect)).await;
             self.shared.notify_nodedown(
                 &peer_name,
-                entry.handle.visible,
-                entry.handle.connection_id,
+                visible,
+                conn_id,
                 CoreNodeDownCause::Disconnect,
             );
+            self.shared.push_node_event(CoreNodeEvent::NodeDown {
+                peer: peer_name,
+                cause: CoreNodeDownCause::Disconnect,
+            });
         }
     }
 
@@ -1646,36 +1834,34 @@ impl CoreDreamNode {
     /// Subscribes or unsubscribes `subscriber_pid` for node lifecycle events
     /// (`net_kernel:monitor_nodes/1,2`).
     ///
-    /// # Panics
-    /// Panics if the internal subscriber lock is poisoned.
+    /// Matches OTP `net_kernel`: calling `monitor_nodes(pid, true, opts)` `N` times registers `N`
+    /// subscriptions (delivering `N` messages per transition), whereas `monitor_nodes(pid, false, opts)`
+    /// removes all matching `(pid, opts)` subscriptions for `subscriber_pid` and returns `true`.
     pub fn monitor_nodes(
         &self,
         subscriber_pid: RawWord,
         flag: bool,
         opts: CoreMonitorNodesOpts,
     ) -> bool {
-        let mut guard = self.shared.subscribers.lock().unwrap();
+        let mut guard = self
+            .shared
+            .subscribers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if flag {
             if guard.monitor_nodes.len() >= MAX_MONITOR_NODES_SUBS {
                 return false;
             }
-            let already = guard
-                .monitor_nodes
-                .iter()
-                .any(|s| s.pid == subscriber_pid && s.opts == opts);
-            if !already {
-                guard.monitor_nodes.push(CoreMonitorNodesSub {
-                    pid: subscriber_pid,
-                    opts,
-                });
-            }
+            guard.monitor_nodes.push(CoreMonitorNodesSub {
+                pid: subscriber_pid,
+                opts,
+            });
             true
         } else {
-            let before = guard.monitor_nodes.len();
             guard
                 .monitor_nodes
                 .retain(|s| !(s.pid == subscriber_pid && s.opts == opts));
-            guard.monitor_nodes.len() != before
+            true
         }
     }
 
@@ -1684,15 +1870,16 @@ impl CoreDreamNode {
     ///
     /// If `flag == true` and `node` is not connected (and `allow_passive_connect` is `false`),
     /// immediately delivers `{nodedown, Node}` to `subscriber_pid`.
-    ///
-    /// # Panics
-    /// Panics if internal known-nodes or subscriber locks are poisoned.
     pub fn monitor_node(&self, subscriber_pid: RawWord, node: &NodeName, flag: bool) -> bool {
         if *node == self.shared.local_name {
             return true;
         }
         {
-            self.shared.known_nodes.lock().unwrap().insert(node.clone());
+            self.shared
+                .known_nodes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(node.clone());
         }
         if flag {
             if !self.is_connected(node) {
@@ -1708,7 +1895,11 @@ impl CoreDreamNode {
                 );
                 return true;
             }
-            let mut guard = self.shared.subscribers.lock().unwrap();
+            let mut guard = self
+                .shared
+                .subscribers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let count = guard
                 .monitor_node
                 .entry((subscriber_pid.0, node.clone()))
@@ -1716,7 +1907,11 @@ impl CoreDreamNode {
             *count = count.saturating_add(1);
             true
         } else {
-            let mut guard = self.shared.subscribers.lock().unwrap();
+            let mut guard = self
+                .shared
+                .subscribers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let key = (subscriber_pid.0, node.clone());
             if let Some(count) = guard.monitor_node.get_mut(&key) {
                 if *count <= 1 {
@@ -1755,9 +1950,10 @@ impl CoreDreamNode {
     // ========================================================================
 
     fn get_peer_handle(&self, peer: &NodeName) -> Result<CorePeerHandle, CoreNodeError> {
-        let guard = self.shared.peers.lock().unwrap();
+        let guard = self.shared.peers.lock().unwrap_or_else(|e| e.into_inner());
         guard
             .get(peer)
+            .filter(|e| !e.handle.is_closed())
             .map(|e| e.handle.clone())
             .ok_or_else(|| CoreNodeError::NotConnected { peer: peer.clone() })
     }
@@ -2073,12 +2269,9 @@ impl CoreDreamNode {
 
     /// Broadcasts local process termination across all connected peers so remote links and
     /// inbound monitors receive `DOP_PAYLOAD_EXIT` / `DOP_PAYLOAD_MONITOR_P_EXIT`.
-    ///
-    /// # Panics
-    /// Panics if the internal peer table lock is poisoned.
     pub fn notify_local_process_exit(&self, local_pid: RawWord, reason: DetachedTerm) {
         let handles: Vec<CorePeerHandle> = {
-            let guard = self.shared.peers.lock().unwrap();
+            let guard = self.shared.peers.lock().unwrap_or_else(|e| e.into_inner());
             guard.values().map(|e| e.handle.clone()).collect()
         };
         for h in handles {
@@ -2115,15 +2308,12 @@ impl CoreDistributionRuntime {
     ///
     /// # Errors
     /// Returns [`CoreNodeError::NotListening`] if `node` has no bound listener.
-    ///
-    /// # Panics
-    /// Panics if the internal listener lock is poisoned.
     pub fn start(
         node: CoreDreamNode,
         epmd_lease: Option<EpmdLease>,
     ) -> Result<Self, CoreNodeError> {
         let tcp_listener = {
-            let guard = node.listener.read().unwrap();
+            let guard = node.listener.read().unwrap_or_else(|e| e.into_inner());
             guard.as_ref().map(Arc::clone)
         }
         .ok_or(CoreNodeError::NotListening)?;
@@ -2134,6 +2324,7 @@ impl CoreDistributionRuntime {
         let handshake_timeout = node.handshake_timeout;
 
         let accept_task = tokio::spawn(async move {
+            let mut handshakes = JoinSet::new();
             loop {
                 tokio::select! {
                     changed = stop_rx.changed() => {
@@ -2141,12 +2332,16 @@ impl CoreDistributionRuntime {
                             break;
                         }
                     }
-                    accepted = tcp_listener.accept() => {
+                    Some(_) = handshakes.join_next(), if !handshakes.is_empty() => {}
+                    accepted = tcp_listener.accept(), if handshakes.len() < MAX_CONCURRENT_HANDSHAKES => {
                         match accepted {
                             Ok((stream, _)) => {
+                                if shared.shutting_down.load(Ordering::Acquire) {
+                                    break;
+                                }
                                 let s = Arc::clone(&shared);
                                 let t = tls.clone();
-                                tokio::spawn(async move {
+                                handshakes.spawn(async move {
                                     let _ = accept_socket_and_admit(s, stream, t.as_ref(), handshake_timeout).await;
                                 });
                             }
@@ -2155,6 +2350,8 @@ impl CoreDistributionRuntime {
                     }
                 }
             }
+            handshakes.abort_all();
+            while handshakes.join_next().await.is_some() {}
         });
 
         Ok(Self {
@@ -2195,17 +2392,21 @@ impl CoreDistributionRuntime {
         self.epmd_lease.as_ref()
     }
 
-    /// Phase 1 shutdown: stops accepting new inbound connections while keeping existing peers live.
+    /// Phase 1 shutdown: stops accepting new inbound connections and aborts in-flight handshakes
+    /// while keeping existing peers live.
     pub async fn begin_shutdown(&mut self) {
         let _ = self.accept_stop.send(true);
         if let Some(task) = self.accept_task.take() {
-            task.abort();
-            let _ = task.await;
+            let _ = time::timeout(Duration::from_secs(2), task).await;
         }
     }
 
     /// Phase 2 shutdown: disconnects all peers, unregisters EPMD, and stops any owned [`EpmdLease`].
     pub async fn finish_shutdown(mut self) {
+        self.node
+            .shared
+            .shutting_down
+            .store(true, Ordering::Release);
         self.begin_shutdown().await;
         self.node.shutdown().await;
         if let Some(lease) = self.epmd_lease.take() {
@@ -2226,6 +2427,48 @@ impl Drop for CoreDistributionRuntime {
 // ============================================================================
 // Handshake Drivers & Peer Admission
 // ============================================================================
+
+enum InitiatorDialOutcome {
+    Connected {
+        stream: CoreStream,
+        peer_info: PeerInfo,
+        negotiated_dflags: DFlags,
+        remainder: Vec<u8>,
+    },
+    SimultaneousHandover,
+}
+
+async fn shutdown_peer_entry(mut entry: PeerPoolEntry, cause: Option<CoreNodeDownCause>) {
+    entry.handle.closed.store(true, Ordering::Release);
+    let (done_tx, done_rx) = oneshot::channel();
+    if let Some(tx) = entry.shutdown_tx.take() {
+        let _ = tx.send(PeerShutdownReq {
+            cause,
+            done: Some(done_tx),
+        });
+        if time::timeout(Duration::from_secs(2), done_rx)
+            .await
+            .is_err()
+            && let Some(ref task) = entry.task
+        {
+            task.abort();
+        }
+    } else if let Some(ref task) = entry.task {
+        task.abort();
+    }
+    if let Some(task) = entry.task.take() {
+        let _ = time::timeout(Duration::from_secs(1), task).await;
+    }
+}
+
+fn abort_peer_entry_silent(mut entry: PeerPoolEntry, cause: Option<CoreNodeDownCause>) {
+    entry.handle.closed.store(true, Ordering::Release);
+    if let Some(tx) = entry.shutdown_tx.take() {
+        let _ = tx.send(PeerShutdownReq { cause, done: None });
+    } else if let Some(task) = entry.task.take() {
+        task.abort();
+    }
+}
 
 async fn resolve_peer_socket_addr(
     host: &str,
@@ -2262,6 +2505,11 @@ async fn accept_socket_and_admit(
     tls: Option<&CoreTlsConfig>,
     handshake_timeout: Duration,
 ) -> Result<NodeName, CoreNodeError> {
+    if shared.shutting_down.load(Ordering::Acquire) {
+        return Err(CoreNodeError::HandshakeFailed(
+            "node is shutting down".to_owned(),
+        ));
+    }
     let _ = tcp.set_nodelay(true);
     let (stream, framing) = match tls {
         None => (CoreStream::Plain(tcp), Framing::Packet2),
@@ -2288,17 +2536,22 @@ async fn accept_socket_and_admit(
         run_acceptor_handshake(stream, local_id, &shared, framing, handshake_timeout).await?;
 
     let peer_name = peer_info.name.clone();
-    admit_connected_peer(
+    if !admit_connected_peer(
         &shared,
         stream,
         peer_info,
         negotiated_dflags,
         remainder,
         CorePeerDirection::Inbound,
-    );
+    ) {
+        return Err(CoreNodeError::HandshakeFailed(
+            "inbound peer rejected at admission".to_owned(),
+        ));
+    }
     Ok(peer_name)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_initiator_handshake(
     mut stream: CoreStream,
     local: HandshakeIdentity,
@@ -2306,8 +2559,11 @@ async fn run_initiator_handshake(
     cookie: &str,
     framing: Framing,
     hs_timeout: Duration,
-) -> Result<(CoreStream, PeerInfo, DFlags, Vec<u8>), CoreNodeError> {
-    let (mut handshake, initial_bytes) = Handshake::initiate(local, peer, cookie, 0, framing);
+    shared: &CoreSharedState,
+    dial_token: u64,
+) -> Result<InitiatorDialOutcome, CoreNodeError> {
+    let (mut handshake, initial_bytes) =
+        Handshake::initiate(local, peer.clone(), cookie, 0, framing);
     write_all_stream(&mut stream, &initial_bytes, hs_timeout).await?;
 
     let mut read_buf = [0u8; 4096];
@@ -2342,8 +2598,26 @@ async fn run_initiator_handshake(
                         missing: missing_flags,
                     });
                 }
-                HandshakeEvent::StatusAlive { .. } => {
-                    for rev in handshake.resolve_alive(true) {
+                HandshakeEvent::StatusAlive { ref peer } => {
+                    let dial_still_pending = shared
+                        .pending_outbound_dials
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(peer)
+                        == Some(&dial_token);
+                    let inbound_already_won = shared
+                        .peers
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(peer)
+                        .is_some_and(|e| {
+                            !e.handle.is_closed()
+                                && e.handle.direction == CorePeerDirection::Inbound
+                                && shared
+                                    .incoming_wins_simultaneous(peer, CorePeerDirection::Inbound)
+                        });
+                    let accept = dial_still_pending && !inbound_already_won;
+                    for rev in handshake.resolve_alive(accept) {
                         match rev {
                             HandshakeEvent::WriteBytes(bytes) => {
                                 write_all_stream(&mut stream, &bytes, hs_timeout).await?;
@@ -2354,8 +2628,17 @@ async fn run_initiator_handshake(
                             _ => {}
                         }
                     }
+                    if !accept {
+                        return Ok(InitiatorDialOutcome::SimultaneousHandover);
+                    }
                 }
                 HandshakeEvent::Closed { reason } => {
+                    if let CloseReason::ProtocolError(ref err) = reason
+                        && matches!(**err, DistError::PeerStatusNok)
+                        && shared.local_name < peer
+                    {
+                        return Ok(InitiatorDialOutcome::SimultaneousHandover);
+                    }
                     return Err(map_hs_close_reason(reason));
                 }
                 HandshakeEvent::UnsupportedVersion { peer_supports } => {
@@ -2371,7 +2654,29 @@ async fn run_initiator_handshake(
     let (_, remainder) = handshake
         .into_connection_with_remainder()
         .map_err(|_| CoreNodeError::HandshakeFailed("incomplete handshake".to_owned()))?;
-    Ok((stream, peer_info, negotiated_flags, remainder))
+    Ok(InitiatorDialOutcome::Connected {
+        stream,
+        peer_info,
+        negotiated_dflags: negotiated_flags,
+        remainder,
+    })
+}
+
+async fn read_exact_stream(
+    stream: &mut CoreStream,
+    mut buf: &mut [u8],
+    timeout: Duration,
+) -> Result<(), CoreNodeError> {
+    while !buf.is_empty() {
+        let n = read_stream(stream, buf, timeout).await?;
+        if n == 0 {
+            return Err(CoreNodeError::HandshakeFailed(
+                "EOF during handshake frame read".to_owned(),
+            ));
+        }
+        buf = buf.get_mut(n..).unwrap_or(&mut []);
+    }
+    Ok(())
 }
 
 async fn run_acceptor_handshake(
@@ -2381,39 +2686,119 @@ async fn run_acceptor_handshake(
     framing: Framing,
     hs_timeout: Duration,
 ) -> Result<(CoreStream, PeerInfo, DFlags, Vec<u8>), CoreNodeError> {
+    let prefix_len = framing.prefix_len();
+    let mut prefix_buf = [0u8; 4];
+    let prefix_slice = prefix_buf.get_mut(..prefix_len).unwrap_or(&mut []);
+    read_exact_stream(&mut stream, prefix_slice, hs_timeout).await?;
+    let frame_len = framing.decode_len(prefix_slice).unwrap_or(0);
+    if frame_len == 0 || frame_len > MAX_HANDSHAKE_FRAME_LEN {
+        return Err(CoreNodeError::HandshakeFailed(format!(
+            "invalid initial send_name frame length {frame_len}"
+        )));
+    }
+    let mut initial_frame = vec![0u8; prefix_len + frame_len];
+    if let Some(dst_prefix) = initial_frame.get_mut(..prefix_len) {
+        dst_prefix.copy_from_slice(prefix_slice);
+    }
+    if let Some(dst_body) = initial_frame.get_mut(prefix_len..) {
+        read_exact_stream(&mut stream, dst_body, hs_timeout).await?;
+    }
+
+    let parsed_static_peer = initial_frame.get(prefix_len..).and_then(|body| {
+        if body.len() < 15 || body.first().copied() != Some(b'N') {
+            return None;
+        }
+        let flags_bytes: [u8; 8] = body.get(1..9)?.try_into().ok()?;
+        let flags = u64::from_be_bytes(flags_bytes);
+        if DFlags::from_bits(flags).contains(DFlag::NameMe) {
+            return None;
+        }
+        let len_bytes: [u8; 2] = body.get(13..15)?.try_into().ok()?;
+        let name_len = u16::from_be_bytes(len_bytes) as usize;
+        let name_bytes = body.get(15..15usize.checked_add(name_len)?)?;
+        std::str::from_utf8(name_bytes)
+            .ok()
+            .and_then(|s| NodeName::parse(s).ok())
+    });
+
     let mut handshake = Handshake::accept(local, "", framing).with_deferred_accept_cookie();
+    if let Some(ref peer) = parsed_static_peer {
+        let has_active = shared
+            .peers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(peer)
+            .is_some_and(|e| !e.handle.is_closed());
+        if has_active {
+            handshake.mark_up_pending();
+        } else {
+            let reject_nok = {
+                let mut pending_dials = shared
+                    .pending_outbound_dials
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if pending_dials.contains_key(peer) {
+                    if shared.local_name > *peer {
+                        true
+                    } else {
+                        pending_dials.remove(peer);
+                        handshake.mark_allow_simultaneous();
+                        false
+                    }
+                } else {
+                    false
+                }
+            };
+            if reject_nok {
+                let nok_frame = framing.frame(b"snok");
+                let _ = write_all_stream(&mut stream, &nok_frame, hs_timeout).await;
+                return Err(CoreNodeError::HandshakeFailed(format!(
+                    "simultaneous connect from '{peer}' rejected (nok_pending)"
+                )));
+            }
+        }
+    }
+
     let mut read_buf = [0u8; 4096];
     let mut missing_flags = DFlags::from_bits(0);
-    let mut checked_simultaneous = false;
+    let mut events: VecDeque<HandshakeEvent> = handshake.feed_bytes(&initial_frame).into();
 
     let (peer_info, negotiated_flags) = 'hs: loop {
-        let n = read_stream(&mut stream, &mut read_buf, hs_timeout).await?;
-        if n == 0 {
-            return Err(CoreNodeError::HandshakeFailed(
-                "EOF during acceptor handshake".to_owned(),
-            ));
-        }
-        let slice = read_buf.get(..n).unwrap_or(&[]);
-        let mut events: VecDeque<HandshakeEvent> = handshake.feed_bytes(slice).into();
         while let Some(event) = events.pop_front() {
             match event {
                 HandshakeEvent::WriteBytes(bytes) => {
                     write_all_stream(&mut stream, &bytes, hs_timeout).await?;
                 }
                 HandshakeEvent::CookieSelection { peer } => {
-                    if !checked_simultaneous {
-                        checked_simultaneous = true;
-                        let pending = shared
-                            .pending_outbound_dials
-                            .lock()
-                            .unwrap()
-                            .contains(&peer);
-                        if pending {
-                            handshake.mark_allow_simultaneous();
-                        }
-                    }
-                    let cookie = shared.cookies.read().unwrap().cookie_for(&peer);
+                    let cookie = shared
+                        .cookies
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .cookie_for(&peer);
                     events.extend(handshake.resolve_accept_cookie(Ok(Some(cookie))));
+                }
+                HandshakeEvent::WaitPending { peer_name } => {
+                    let old_entry = shared
+                        .peers
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&peer_name);
+                    if let Some(old) = old_entry {
+                        let old_vis = old.handle.visible;
+                        let old_cid = old.handle.connection_id;
+                        shutdown_peer_entry(old, Some(CoreNodeDownCause::ConnectionClosed)).await;
+                        shared.notify_nodedown(
+                            &peer_name,
+                            old_vis,
+                            old_cid,
+                            CoreNodeDownCause::ConnectionClosed,
+                        );
+                        shared.push_node_event(CoreNodeEvent::NodeDown {
+                            peer: peer_name,
+                            cause: CoreNodeDownCause::ConnectionClosed,
+                        });
+                    }
+                    events.extend(handshake.resolve_pending());
                 }
                 HandshakeEvent::HandshakeComplete {
                     peer,
@@ -2441,6 +2826,15 @@ async fn run_acceptor_handshake(
                 _ => {}
             }
         }
+
+        let n = read_stream(&mut stream, &mut read_buf, hs_timeout).await?;
+        if n == 0 {
+            return Err(CoreNodeError::HandshakeFailed(
+                "EOF during acceptor handshake".to_owned(),
+            ));
+        }
+        let slice = read_buf.get(..n).unwrap_or(&[]);
+        events.extend(handshake.feed_bytes(slice));
     };
 
     let (_, remainder) = handshake
@@ -2504,17 +2898,23 @@ fn admit_connected_peer(
     remainder: Vec<u8>,
     direction: CorePeerDirection,
 ) -> bool {
+    if shared.shutting_down.load(Ordering::Acquire) {
+        return false;
+    }
     let peer_name = peer_info.name.clone();
     let peer_creation = peer_info.creation;
     let visible = negotiated_dflags.contains(DFlag::Published);
-    let net_ticktime = *shared.net_ticktime.lock().unwrap();
+    let net_ticktime = *shared
+        .net_ticktime
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let tick_intensity = (shared.tick_intensity.load(Ordering::Acquire) as u32).max(1);
     let max_tx_queue_bytes = shared.max_tx_queue_bytes.load(Ordering::Acquire);
 
     enum AdmitDecision {
         RejectIncoming,
         Accept {
-            displaced: Option<PeerPoolEntry>,
+            displaced: Option<(PeerPoolEntry, bool)>,
             emit_nodeup: bool,
         },
     }
@@ -2529,9 +2929,11 @@ fn admit_connected_peer(
     );
     let peer_slot = core_peer.peer_slot;
     let conn_id = shared.next_conn_id.fetch_add(1, Ordering::AcqRel);
-    let tx_queued_bytes = Arc::new(AtomicUsize::new(0));
+    let wire_tx_bytes = Arc::new(AtomicUsize::new(0));
+    let pending_cmd_bytes = Arc::new(AtomicUsize::new(0));
     let closed = Arc::new(AtomicBool::new(false));
     let (cmd_tx, cmd_rx) = mpsc::channel(MAX_PEER_CMD_QUEUE);
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
 
     let handle = CorePeerHandle {
         peer_name: peer_name.clone(),
@@ -2542,22 +2944,34 @@ fn admit_connected_peer(
         visible,
         negotiated_dflags,
         max_tx_queue_bytes,
-        tx_queued_bytes: Arc::clone(&tx_queued_bytes),
+        wire_tx_bytes: Arc::clone(&wire_tx_bytes),
+        pending_cmd_bytes: Arc::clone(&pending_cmd_bytes),
         closed: Arc::clone(&closed),
         cmd_tx,
     };
 
     let decision = {
-        let mut peers = shared.peers.lock().unwrap();
-        if let Some(existing) = peers.get(&peer_name)
+        let mut peers = shared.peers.lock().unwrap_or_else(|e| e.into_inner());
+        if shared.shutting_down.load(Ordering::Acquire) {
+            drop(stream);
+            AdmitDecision::RejectIncoming
+        } else if let Some(existing) = peers.get(&peer_name)
+            && !existing.handle.is_closed()
             && existing.handle.direction != direction
+            && existing.handle.peer_creation == peer_creation
             && !shared.incoming_wins_simultaneous(&peer_name, direction)
         {
             drop(stream);
             AdmitDecision::RejectIncoming
         } else {
-            let displaced = peers.remove(&peer_name);
-            let emit_nodeup = displaced.is_none();
+            let displaced_entry = peers.remove(&peer_name);
+            let silent_handover = displaced_entry.as_ref().is_some_and(|old| {
+                !old.handle.is_closed()
+                    && old.handle.direction != direction
+                    && old.handle.peer_creation == peer_creation
+            });
+            let emit_nodeup = !silent_handover;
+            let displaced = displaced_entry.map(|old| (old, !silent_handover));
             let shared_task = Arc::clone(shared);
             let peer_name_task = peer_name.clone();
             let task = tokio::spawn(async move {
@@ -2570,7 +2984,9 @@ fn admit_connected_peer(
                     core_peer,
                     remainder,
                     cmd_rx,
-                    tx_queued_bytes,
+                    shutdown_rx,
+                    wire_tx_bytes,
+                    pending_cmd_bytes,
                     closed,
                     net_ticktime,
                     tick_intensity,
@@ -2581,6 +2997,7 @@ fn admit_connected_peer(
                 peer_name.clone(),
                 PeerPoolEntry {
                     handle,
+                    shutdown_tx: Some(shutdown_tx),
                     task: Some(task),
                 },
             );
@@ -2597,14 +3014,31 @@ fn admit_connected_peer(
             displaced,
             emit_nodeup,
         } => {
-            if let Some(old) = displaced {
-                let _ = old.handle.cmd_tx.try_send(CorePeerCmd::Shutdown {
-                    cause: None,
-                    done: None,
-                });
+            if let Some((old, announce_down)) = displaced {
+                let old_vis = old.handle.visible;
+                let old_cid = old.handle.connection_id;
+                if announce_down {
+                    abort_peer_entry_silent(old, Some(CoreNodeDownCause::ConnectionClosed));
+                    shared.notify_nodedown(
+                        &peer_name,
+                        old_vis,
+                        old_cid,
+                        CoreNodeDownCause::ConnectionClosed,
+                    );
+                    shared.push_node_event(CoreNodeEvent::NodeDown {
+                        peer: peer_name.clone(),
+                        cause: CoreNodeDownCause::ConnectionClosed,
+                    });
+                } else {
+                    abort_peer_entry_silent(old, None);
+                }
             }
             {
-                shared.known_nodes.lock().unwrap().insert(peer_name.clone());
+                shared
+                    .known_nodes
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(peer_name.clone());
             }
             if emit_nodeup {
                 shared.notify_nodeup(&peer_name, visible, conn_id);
@@ -2614,6 +3048,7 @@ fn admit_connected_peer(
                     connection_id: conn_id,
                 });
             }
+            shared.peer_admitted_notify.notify_waiters();
             true
         }
     }
@@ -2628,8 +3063,10 @@ async fn run_core_peer_task(
     stream: CoreStream,
     mut core_peer: CoreDistPeer,
     remainder: Vec<u8>,
-    mut cmd_rx: mpsc::Receiver<CorePeerCmd>,
-    tx_queued_bytes: Arc<AtomicUsize>,
+    mut cmd_rx: mpsc::Receiver<QueuedPeerCmd>,
+    mut shutdown_rx: oneshot::Receiver<PeerShutdownReq>,
+    wire_tx_bytes: Arc<AtomicUsize>,
+    pending_cmd_bytes: Arc<AtomicUsize>,
     closed: Arc<AtomicBool>,
     mut net_ticktime: Duration,
     mut tick_intensity: u32,
@@ -2644,32 +3081,35 @@ async fn run_core_peer_task(
     let mut last_write_at = Instant::now();
     let mut next_tick_at = last_write_at + tick_interval;
     let mut not_responding_at = Instant::now() + net_ticktime;
+    let mut write_stall_deadline: Option<Instant> = None;
     let mut bytes_received_total: u64 = 0;
     let mut bytes_received_at_last_tick: u64 = 0;
 
-    let mut exit_cause: Option<CoreNodeDownCause> = Some(CoreNodeDownCause::ConnectionClosed);
     let mut shutdown_done: Option<oneshot::Sender<()>> = None;
+    let mut shutdown_rx_open = true;
 
     // Process any post-handshake remainder pipelined with challenge_ack.
     if !rx_buf.is_empty()
         && let Err(cause) = process_inbound_rx_buf(&shared, &peer_name, &mut core_peer, &mut rx_buf)
     {
-        exit_cause = Some(cause);
         finalize_peer_exit(
             &shared,
             &peer_name,
             connection_id,
             visible,
             &mut core_peer,
-            exit_cause,
+            Some(cause),
             &closed,
-            &tx_queued_bytes,
+            &wire_tx_bytes,
+            &pending_cmd_bytes,
             &mut wr,
             shutdown_done,
         )
         .await;
         return;
     }
+
+    let exit_cause: Option<CoreNodeDownCause>;
 
     loop {
         if pending_tx_off >= pending_tx.len() {
@@ -2679,25 +3119,79 @@ async fn run_core_peer_task(
                 pending_tx = frame;
             }
         }
-        update_tx_gauge(&core_peer, &pending_tx, pending_tx_off, &tx_queued_bytes);
+        update_tx_gauge(&core_peer, &pending_tx, pending_tx_off, &wire_tx_bytes);
 
-        let has_pending_tx = pending_tx_off < pending_tx.len();
-        let next_deadline = next_tick_at.min(not_responding_at);
+        // Enforce tick emission, silence timeout, and write-stall timeout at the top of every
+        // iteration so continuous read or command traffic cannot starve timer enforcement.
+        let now = Instant::now();
+        if now >= not_responding_at {
+            exit_cause = Some(CoreNodeDownCause::NetTickTimeout);
+            break;
+        }
+        if let Some(stall_at) = write_stall_deadline
+            && now >= stall_at
+        {
+            exit_cause = Some(CoreNodeDownCause::SendNetTickFailed);
+            break;
+        }
+        let mut has_pending_tx = pending_tx_off < pending_tx.len();
+        if now >= next_tick_at {
+            let should_tick = if visible {
+                now.saturating_duration_since(last_write_at) >= tick_interval
+                    && !has_pending_tx
+                    && core_peer.tx_queue.is_empty()
+            } else {
+                bytes_received_total == bytes_received_at_last_tick
+                    || now.saturating_duration_since(last_write_at) >= tick_interval
+            };
+            if should_tick {
+                core_peer.queue_heartbeat_tick();
+                bytes_received_at_last_tick = bytes_received_total;
+                if !has_pending_tx && let Some(frame) = core_peer.pop_next_wire_frame() {
+                    pending_tx = frame;
+                    pending_tx_off = 0;
+                    has_pending_tx = !pending_tx.is_empty();
+                    update_tx_gauge(&core_peer, &pending_tx, pending_tx_off, &wire_tx_bytes);
+                }
+            }
+            next_tick_at = now + tick_interval;
+        }
+        if has_pending_tx {
+            if write_stall_deadline.is_none() {
+                write_stall_deadline = Some(now + net_ticktime);
+            }
+        } else {
+            write_stall_deadline = None;
+        }
+
+        let mut next_deadline = next_tick_at.min(not_responding_at);
+        if let Some(stall_at) = write_stall_deadline
+            && stall_at < next_deadline
+        {
+            next_deadline = stall_at;
+        }
 
         tokio::select! {
-            biased;
+            shutdown_res = &mut shutdown_rx, if shutdown_rx_open => {
+                match shutdown_res {
+                    Ok(req) => {
+                        exit_cause = req.cause;
+                        shutdown_done = req.done;
+                        break;
+                    }
+                    Err(_) => {
+                        shutdown_rx_open = false;
+                    }
+                }
+            }
 
             cmd_opt = cmd_rx.recv() => {
-                let Some(cmd) = cmd_opt else {
+                let Some(queued_cmd) = cmd_opt else {
                     exit_cause = Some(CoreNodeDownCause::ConnectionClosed);
                     break;
                 };
-                match cmd {
-                    CorePeerCmd::Shutdown { cause, done } => {
-                        exit_cause = cause;
-                        shutdown_done = done;
-                        break;
-                    }
+                let mut released_est = queued_cmd.est_bytes;
+                match queued_cmd.cmd {
                     CorePeerCmd::UpdateTicktime {
                         net_ticktime: next_nt,
                         tick_intensity: next_ti,
@@ -2705,21 +3199,20 @@ async fn run_core_peer_task(
                         net_ticktime = next_nt;
                         tick_intensity = next_ti.max(1);
                         tick_interval = compute_tick_interval(net_ticktime, tick_intensity);
-                        let now = Instant::now();
-                        next_tick_at = now + tick_interval;
-                        not_responding_at = now + net_ticktime;
+                        let t_now = Instant::now();
+                        next_tick_at = t_now + tick_interval;
+                        not_responding_at = t_now + net_ticktime;
+                        if write_stall_deadline.is_some() {
+                            write_stall_deadline = Some(t_now + net_ticktime);
+                        }
                     }
                     other => {
                         let _ = apply_peer_cmd(&shared, &mut core_peer, other);
                     }
                 }
-                while let Ok(cmd) = cmd_rx.try_recv() {
-                    match cmd {
-                        CorePeerCmd::Shutdown { cause, done } => {
-                            exit_cause = cause;
-                            shutdown_done = done;
-                            break;
-                        }
+                while let Ok(next_q) = cmd_rx.try_recv() {
+                    released_est = released_est.saturating_add(next_q.est_bytes);
+                    match next_q.cmd {
                         CorePeerCmd::UpdateTicktime {
                             net_ticktime: next_nt,
                             tick_intensity: next_ti,
@@ -2727,17 +3220,23 @@ async fn run_core_peer_task(
                             net_ticktime = next_nt;
                             tick_intensity = next_ti.max(1);
                             tick_interval = compute_tick_interval(net_ticktime, tick_intensity);
-                            let now = Instant::now();
-                            next_tick_at = now + tick_interval;
-                            not_responding_at = now + net_ticktime;
+                            let t_now = Instant::now();
+                            next_tick_at = t_now + tick_interval;
+                            not_responding_at = t_now + net_ticktime;
+                            if write_stall_deadline.is_some() {
+                                write_stall_deadline = Some(t_now + net_ticktime);
+                            }
                         }
                         other => {
                             let _ = apply_peer_cmd(&shared, &mut core_peer, other);
                         }
                     }
                 }
-                if shutdown_done.is_some() {
-                    break;
+                // Publish framed `wire_tx_bytes` BEFORE releasing `pending_cmd_bytes` so
+                // concurrent `enqueue_cmd` callers never observe an artificial zero-byte dip.
+                update_tx_gauge(&core_peer, &pending_tx, pending_tx_off, &wire_tx_bytes);
+                if released_est > 0 {
+                    pending_cmd_bytes.fetch_sub(released_est, Ordering::AcqRel);
                 }
             }
 
@@ -2752,9 +3251,14 @@ async fn run_core_peer_task(
                     }
                     Ok(n) => {
                         pending_tx_off += n;
-                        let now = Instant::now();
-                        last_write_at = now;
-                        next_tick_at = now + tick_interval;
+                        let t_now = Instant::now();
+                        last_write_at = t_now;
+                        next_tick_at = t_now + tick_interval;
+                        if pending_tx_off < pending_tx.len() || !core_peer.tx_queue.is_empty() {
+                            write_stall_deadline = Some(t_now + net_ticktime);
+                        } else {
+                            write_stall_deadline = None;
+                        }
                     }
                     Err(_) => {
                         let only_tick = pending_tx.get(pending_tx_off..) == Some(&[0, 0, 0, 0][..]);
@@ -2775,8 +3279,8 @@ async fn run_core_peer_task(
                         break;
                     }
                     Ok(n) => {
-                        let now = Instant::now();
-                        not_responding_at = now + net_ticktime;
+                        let t_now = Instant::now();
+                        not_responding_at = t_now + net_ticktime;
                         bytes_received_total = bytes_received_total.saturating_add(n as u64);
                         if let Some(chunk) = read_scratch.get(..n) {
                             rx_buf.extend_from_slice(chunk);
@@ -2793,28 +3297,7 @@ async fn run_core_peer_task(
                 }
             }
 
-            _ = time::sleep_until(tokio::time::Instant::from_std(next_deadline)) => {
-                let now = Instant::now();
-                if now >= not_responding_at {
-                    exit_cause = Some(CoreNodeDownCause::NetTickTimeout);
-                    break;
-                }
-                if now >= next_tick_at {
-                    let should_tick = if visible {
-                        now.saturating_duration_since(last_write_at) >= tick_interval
-                            && !has_pending_tx
-                            && core_peer.tx_queue.is_empty()
-                    } else {
-                        bytes_received_total == bytes_received_at_last_tick
-                            || now.saturating_duration_since(last_write_at) >= tick_interval
-                    };
-                    if should_tick {
-                        core_peer.queue_heartbeat_tick();
-                        bytes_received_at_last_tick = bytes_received_total;
-                    }
-                    next_tick_at = now + tick_interval;
-                }
-            }
+            _ = time::sleep_until(tokio::time::Instant::from_std(next_deadline)) => {}
         }
     }
 
@@ -2826,7 +3309,8 @@ async fn run_core_peer_task(
         &mut core_peer,
         exit_cause,
         &closed,
-        &tx_queued_bytes,
+        &wire_tx_bytes,
+        &pending_cmd_bytes,
         &mut wr,
         shutdown_done,
     )
@@ -2842,12 +3326,14 @@ async fn finalize_peer_exit(
     core_peer: &mut CoreDistPeer,
     exit_cause: Option<CoreNodeDownCause>,
     closed: &AtomicBool,
-    tx_queued_bytes: &AtomicUsize,
+    wire_tx_bytes: &AtomicUsize,
+    pending_cmd_bytes: &AtomicUsize,
     wr: &mut CoreWriteHalf,
     shutdown_done: Option<oneshot::Sender<()>>,
 ) {
     closed.store(true, Ordering::Release);
-    tx_queued_bytes.store(0, Ordering::Release);
+    wire_tx_bytes.store(0, Ordering::Release);
+    pending_cmd_bytes.store(0, Ordering::Release);
     wr.shutdown().await;
     let nd_reason = exit_cause.and_then(CoreNodeDownCause::to_node_down_reason);
     let _ = core_peer.on_nodedown(&shared.dir, &shared.atoms, nd_reason);
@@ -3238,7 +3724,7 @@ fn apply_peer_cmd(
                 Ok(())
             })
         }
-        CorePeerCmd::UpdateTicktime { .. } | CorePeerCmd::Shutdown { .. } => Ok(()),
+        CorePeerCmd::UpdateTicktime { .. } => Ok(()),
     }
 }
 
@@ -3465,6 +3951,13 @@ fn read_external_pid_from_source(
             "missing external pid hdr",
         )))?
         .0;
+    if (hdr & HDR_SUBTAG_MASK) != HDR_EXTERNAL_ID
+        || (HeaderWord(hdr).flags() & 0b11) != EXT_KIND_PID
+    {
+        return Err(CoreNodeError::CoreDist(CoreDistErr::InvalidControlTuple(
+            "boxed term is not an external pid",
+        )));
+    }
     let id_ser = tail
         .get(1)
         .ok_or(CoreNodeError::CoreDist(CoreDistErr::InvalidControlTuple(
@@ -3481,14 +3974,7 @@ fn alloc_external_pid_into_slab(
     packed_id_serial: u64,
 ) -> RawWord {
     let idx = slab.words.len();
-    let hdr = RawWord(
-        HeaderWord::new(
-            HeaderSubtag::ExternalId,
-            dreamvm_core_heap::etf_wire::EXT_KIND_PID,
-            u64::from(slot.0),
-        )
-        .0,
-    );
+    let hdr = RawWord(HeaderWord::new(HeaderSubtag::ExternalId, EXT_KIND_PID, u64::from(slot.0)).0);
     slab.words.push(hdr);
     slab.words.push(RawWord(packed_id_serial));
     RawWord::direct(TAG_BOXED, SPACE_DETACHED, idx)
@@ -3539,58 +4025,90 @@ fn build_node_lifecycle_term(
     }
 
     let mut slab = DetachedEtfSlab::new();
-    let mut pairs: Vec<(&'static str, RawWord)> = Vec::new();
-    if opts.conn_id {
+    // Up to 3 `(key_atom_word, val_word)` entries stored inline on the stack (0 Vec allocs,
+    // 0 `quicksort` / `slice_index_fail` calls).
+    let mut raw_pairs = [(RawWord::NIL, RawWord::NIL); 3];
+    let mut count = 0usize;
+    if opts.conn_id
+        && let Some(slot) = raw_pairs.get_mut(count)
+    {
         let id_w = RawWord::try_from_i64(i64::try_from(connection_id).unwrap_or(0))
             .unwrap_or(RawWord::small(0));
-        pairs.push(("connection_id", id_w));
+        *slot = (RawWord::atom(atoms.intern("connection_id")), id_w);
+        count += 1;
     }
-    if opts.node_type.include_key() {
+    if opts.node_type.include_key()
+        && let Some(slot) = raw_pairs.get_mut(count)
+    {
         let vis_atom = atoms.intern(if visible { "visible" } else { "hidden" });
-        pairs.push(("node_type", RawWord::atom(vis_atom)));
+        *slot = (
+            RawWord::atom(atoms.intern("node_type")),
+            RawWord::atom(vis_atom),
+        );
+        count += 1;
     }
     if opts.reason
         && let Some(cause) = down_cause
+        && let Some(slot) = raw_pairs.get_mut(count)
     {
         let reason_atom = atoms.intern(cause.to_reason_atom());
-        pairs.push(("nodedown_reason", RawWord::atom(reason_atom)));
+        *slot = (
+            RawWord::atom(atoms.intern("nodedown_reason")),
+            RawWord::atom(reason_atom),
+        );
+        count += 1;
     }
 
     let info_w = if opts.info_map {
-        if pairs.is_empty() {
-            let hdr = RawWord(HeaderWord::new(HeaderSubtag::FlatMap, 0, 0).0);
+        if count == 0 {
+            let empty_flags = KEY_TUPLE_FLAG_ALL_ATOMS | KEY_TUPLE_FLAG_SORTED_CANON;
+            let hdr = RawWord::flatmap_header(0, empty_flags);
             let idx = slab.words.len();
             slab.words.push(hdr);
             slab.words.push(RawWord::EMPTY_TUPLE);
             RawWord::direct(TAG_BOXED, SPACE_DETACHED, idx)
         } else {
-            pairs.sort_by(|(a, _), (b, _)| a.as_bytes().cmp(b.as_bytes()));
-            let key_words: Vec<RawWord> = pairs
-                .iter()
-                .map(|(k, _)| RawWord::atom(atoms.intern(k)))
-                .collect();
-            let kt_flags = compute_key_tuple_flags(&key_words);
+            // Co-sort `(key_word, val_word)` by `RawWord::immediate_key_cmp` using a 3-element
+            // sorting network so `KeyTuple` and `FlatMap` value slots satisfy `SORTED_CANON`.
+            let [mut p0, mut p1, mut p2] = raw_pairs;
+            if count >= 2 && p0.0.immediate_key_cmp(p1.0).is_gt() {
+                core::mem::swap(&mut p0, &mut p1);
+            }
+            if count == 3 {
+                if p1.0.immediate_key_cmp(p2.0).is_gt() {
+                    core::mem::swap(&mut p1, &mut p2);
+                }
+                if p0.0.immediate_key_cmp(p1.0).is_gt() {
+                    core::mem::swap(&mut p0, &mut p1);
+                }
+            }
+            raw_pairs = [p0, p1, p2];
+            let active = raw_pairs.get(..count).unwrap_or(&[]);
+            let mut key_buf = [RawWord::NIL; 3];
+            for (dst, &(k, _)) in key_buf.iter_mut().zip(active.iter()) {
+                *dst = k;
+            }
+            let key_slice = key_buf.get(..count).unwrap_or(&[]);
+            let kt_flags = compute_key_tuple_flags(key_slice);
             let kt_idx = slab.words.len();
             slab.words.push(RawWord(
-                HeaderWord::new(HeaderSubtag::KeyTuple, kt_flags, key_words.len() as u64).0,
+                HeaderWord::new(HeaderSubtag::KeyTuple, kt_flags, count as u64).0,
             ));
-            slab.words.extend_from_slice(&key_words);
+            slab.words.extend_from_slice(key_slice);
             let kt_w = RawWord::direct(TAG_BOXED, SPACE_DETACHED, kt_idx);
 
             let fm_idx = slab.words.len();
-            slab.words.push(RawWord(
-                HeaderWord::new(HeaderSubtag::FlatMap, 0, pairs.len() as u64).0,
-            ));
+            slab.words.push(RawWord::flatmap_header(count, kt_flags));
             slab.words.push(kt_w);
-            for (_, v) in pairs {
+            for &(_, v) in active {
                 slab.words.push(v);
             }
             RawWord::direct(TAG_BOXED, SPACE_DETACHED, fm_idx)
         }
     } else {
+        let active = raw_pairs.get(..count).unwrap_or(&[]);
         let mut list = RawWord::NIL;
-        for (k, v) in pairs.into_iter().rev() {
-            let k_atom = RawWord::atom(atoms.intern(k));
+        for &(k_atom, v) in active.iter().rev() {
             let pair_tup = alloc_slab_tuple(&mut slab, &[k_atom, v]);
             list = alloc_slab_cons(&mut slab, pair_tup, list);
         }
