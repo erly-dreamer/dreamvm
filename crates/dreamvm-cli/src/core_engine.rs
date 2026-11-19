@@ -1124,6 +1124,40 @@ pub(crate) fn run_cmd_on_core_vm(
     function: &str,
     arity: u32,
     args: &[erly_etf::Term],
+    code_path: CodePath,
+    bundle: &RuntimeBundle,
+    mode: CoreEngineMode,
+) -> ExitCode {
+    std::thread::scope(|s| {
+        match std::thread::Builder::new()
+            .name("dreamvm-core-run".into())
+            .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
+            .spawn_scoped(s, || {
+                dreamvm_alloc::use_thread_caches();
+                run_cmd_on_core_vm_inner(
+                    run_target, resolved, module, function, arity, args, code_path, bundle, mode,
+                )
+            }) {
+            Ok(h) => match h.join() {
+                Ok(code) => code,
+                Err(payload) => std::panic::resume_unwind(payload),
+            },
+            Err(err) => {
+                eprintln!("error: failed to spawn scheduler thread: {err}");
+                ExitCode::from(EXIT_INTERNAL)
+            }
+        }
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_cmd_on_core_vm_inner(
+    run_target: &RunTarget,
+    resolved: &Path,
+    module: &str,
+    function: &str,
+    arity: u32,
+    args: &[erly_etf::Term],
     mut code_path: CodePath,
     bundle: &RuntimeBundle,
     mode: CoreEngineMode,

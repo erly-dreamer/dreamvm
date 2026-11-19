@@ -503,7 +503,16 @@ pub fn try_eval_kernel_bif<'code>(
             Some(eval_process_info(env, kctx, pc, *reds, arity))
         }
         ("hibernate", 3) => Some(eval_hibernate(env, pc, *reds)),
-        ("processes", 0) => Some(Ok(alloc_cons_gc(env, env.self_pid, RawWord::nil()))),
+        ("processes", 0) => {
+            let pids = kctx.dir.all_live_pids();
+            let mut list = RawWord::nil();
+            for p in pids.into_iter().rev() {
+                env.saved_words.push(list);
+                let prev = env.saved_words.pop().unwrap_or(RawWord::nil());
+                list = alloc_cons_gc(env, p, prev);
+            }
+            Some(Ok(list))
+        }
         ("is_process_alive", 1) => {
             let p = env.regs[0];
             if p.as_pid().is_none() {
@@ -1385,8 +1394,10 @@ pub fn try_eval_kernel_bif<'code>(
                 .as_ref()
                 .and_then(|c| c.group_leader)
                 .or_else(|| {
-                    let user_atom = env.atoms?.intern("user");
-                    kctx.dir.whereis_name(user_atom)
+                    let atoms = env.atoms?;
+                    kctx.dir
+                        .whereis_name(atoms.intern("user"))
+                        .or_else(|| kctx.dir.whereis_name(atoms.intern("init")))
                 })
                 .unwrap_or(env.self_pid);
             Some(Ok(gl))
@@ -1394,7 +1405,8 @@ pub fn try_eval_kernel_bif<'code>(
         ("group_leader", 2) => {
             let gl_pid = env.regs[0];
             let target_pid = env.regs[1];
-            if gl_pid.as_pid().is_none() || target_pid.as_pid().is_none() {
+            let gl_ok = gl_pid.as_pid().is_some() || is_ext_pid(env.heap, gl_pid);
+            if !gl_ok || target_pid.as_pid().is_none() {
                 return Some(Err(raise_beam_error(
                     env,
                     pc,
@@ -1405,6 +1417,11 @@ pub fn try_eval_kernel_bif<'code>(
             }
             if target_pid == env.self_pid {
                 ensure_cold_state(env.cold_suspended).group_leader = Some(gl_pid);
+            } else {
+                let det = DetachedTerm::from_owner(env.heap, gl_pid);
+                let _ = kctx
+                    .dir
+                    .send_signal(target_pid, SignalEnvelope::SetGroupLeader { leader: det });
             }
             Some(Ok(RawWord::atom(ATOM_TRUE)))
         }
@@ -1906,14 +1923,392 @@ pub fn try_eval_auth_or_dreamvm_internal_bif<'code>(
     }
 }
 
+#[inline]
+fn is_ext_pid(heap: &RegionOwner, w: RawWord) -> bool {
+    external_id_kind_of(heap, w) == Some(dreamvm_core_heap::etf_wire::EXT_KIND_PID)
+}
+
 pub fn try_eval_erts_internal_spawn_bif<'code>(
     env: &mut InterpTurnEnv<'_, 'code>,
     kctx: &mut KernelTurnCtx<'_>,
+    pc: usize,
+    reds: u32,
     fname: &str,
     arity: u8,
 ) -> Option<Result<RawWord, Result<usize, TurnOutcome>>> {
     let atoms = env.atoms?;
     match (fname, arity) {
+        ("spawn_system_process", 3) => {
+            let (Some(m_atom), Some(f_atom), Some(raw_args)) = (
+                env.regs[0].as_atom(),
+                env.regs[1].as_atom(),
+                unpack_proper_list(env.heap, env.regs[2]),
+            ) else {
+                return Some(Err(raise_beam_error(
+                    env,
+                    pc,
+                    reds,
+                    ATOM_ERROR,
+                    RawWord::atom(ATOM_BADARG),
+                )));
+            };
+            if raw_args.len() > NUM_X_REGS {
+                return Some(Err(raise_beam_error(
+                    env,
+                    pc,
+                    reds,
+                    ATOM_ERROR,
+                    RawWord::atom(ATOM_BADARG),
+                )));
+            }
+            let (target_sched, child_pid, slot_idx) = kctx.dir.reserve_pid_round_robin();
+            let mut det_args: Vec<DetachedTerm, OriginAlloc<Processes>> =
+                Vec::with_capacity_in(raw_args.len(), OriginAlloc::new());
+            for a in raw_args {
+                det_args.push(DetachedTerm::from_owner(env.heap, a));
+            }
+            kctx.dir.shards[target_sched as usize].enqueue_spawn(PendingSpawn {
+                pid: child_pid,
+                slot_idx,
+                target: SpawnTarget::BeamMfa {
+                    mod_atom: m_atom,
+                    fun_atom: f_atom,
+                    args: det_args,
+                },
+                initial_link: None,
+                initial_monitor: None,
+                young_cap: kctx.default_young_cap,
+                old_cap: kctx.default_old_cap,
+                mem_opts: SpawnMemOpts::default(),
+            });
+            Some(Ok(child_pid))
+        }
+        ("is_system_process", 1) => {
+            let p = env.regs[0];
+            if p.as_pid().is_none() && !is_ext_pid(env.heap, p) {
+                return Some(Err(raise_beam_error(
+                    env,
+                    pc,
+                    reds,
+                    ATOM_ERROR,
+                    RawWord::atom(ATOM_BADARG),
+                )));
+            }
+            Some(Ok(RawWord::atom(ATOM_FALSE)))
+        }
+        ("group_leader", 2) => {
+            let gl_pid = env.regs[0];
+            let target_pid = env.regs[1];
+            let gl_ok = gl_pid.as_pid().is_some() || is_ext_pid(env.heap, gl_pid);
+            let target_ok = target_pid.as_pid().is_some() || is_ext_pid(env.heap, target_pid);
+            if !gl_ok || !target_ok {
+                return Some(Ok(RawWord::atom(ATOM_BADARG)));
+            }
+            if target_pid == env.self_pid {
+                ensure_cold_state(env.cold_suspended).group_leader = Some(gl_pid);
+                return Some(Ok(RawWord::atom(ATOM_TRUE)));
+            }
+            if target_pid.as_pid().is_some() {
+                let det = DetachedTerm::from_owner(env.heap, gl_pid);
+                let _ = kctx
+                    .dir
+                    .send_signal(target_pid, SignalEnvelope::SetGroupLeader { leader: det });
+                return Some(Ok(RawWord::atom(ATOM_TRUE)));
+            }
+            Some(Ok(RawWord::atom(ATOM_TRUE)))
+        }
+        ("group_leader", 3) => {
+            let gl_pid = env.regs[0];
+            let target_pid = env.regs[1];
+            let ref_w = env.regs[2];
+            let gl_ok = gl_pid.as_pid().is_some() || is_ext_pid(env.heap, gl_pid);
+            let target_ok = target_pid.as_pid().is_some() || is_ext_pid(env.heap, target_pid);
+            if !gl_ok || !target_ok {
+                return Some(Err(raise_beam_error(
+                    env,
+                    pc,
+                    reds,
+                    ATOM_ERROR,
+                    RawWord::atom(ATOM_BADARG),
+                )));
+            }
+            if target_pid == env.self_pid {
+                ensure_cold_state(env.cold_suspended).group_leader = Some(gl_pid);
+            } else if target_pid.as_pid().is_some() {
+                let det = DetachedTerm::from_owner(env.heap, gl_pid);
+                let _ = kctx
+                    .dir
+                    .send_signal(target_pid, SignalEnvelope::SetGroupLeader { leader: det });
+            }
+            let reply = alloc_tuple_gc(env, &[ref_w, RawWord::atom(ATOM_TRUE)]);
+            env.mailbox.push_back(reply);
+            Some(Ok(RawWord::atom(ATOM_OK)))
+        }
+        ("processes_next", 1) => {
+            let pids = kctx.dir.all_live_pids();
+            let limit = pids.len() as i64;
+            let Some(cursor) = env.regs[0].as_small().filter(|&v| v >= 0 && v <= limit) else {
+                return Some(Err(raise_beam_error(
+                    env,
+                    pc,
+                    reds,
+                    ATOM_ERROR,
+                    RawWord::atom(ATOM_BADARG),
+                )));
+            };
+            if cursor > 0 || pids.is_empty() {
+                return Some(Ok(RawWord::atom(atoms.intern("none"))));
+            }
+            let mut list = RawWord::nil();
+            for p in pids.into_iter().rev() {
+                env.saved_words.push(list);
+                let prev = env.saved_words.pop().unwrap_or(RawWord::nil());
+                list = alloc_cons_gc(env, p, prev);
+            }
+            env.saved_words.push(list);
+            let list_restored = env.saved_words.pop().unwrap_or(RawWord::nil());
+            Some(Ok(alloc_tuple_gc(
+                env,
+                &[RawWord::small(limit.max(1)), list_restored],
+            )))
+        }
+        ("check_process_code", 1) => {
+            if env.regs[0].as_atom().is_none() {
+                return Some(Err(raise_beam_error(
+                    env,
+                    pc,
+                    reds,
+                    ATOM_ERROR,
+                    RawWord::atom(ATOM_BADARG),
+                )));
+            }
+            Some(Ok(RawWord::atom(ATOM_FALSE)))
+        }
+        ("request_system_task", 3 | 4) => {
+            let (requester, target, prio_w, req_w) = if arity == 3 {
+                (env.self_pid, env.regs[0], env.regs[1], env.regs[2])
+            } else {
+                (env.regs[0], env.regs[1], env.regs[2], env.regs[3])
+            };
+            if requester.as_pid().is_none() || target.as_pid().is_none() {
+                return Some(Err(raise_beam_error(
+                    env,
+                    pc,
+                    reds,
+                    ATOM_ERROR,
+                    RawWord::atom(ATOM_BADARG),
+                )));
+            }
+            let prio_ok = prio_w
+                .as_atom()
+                .and_then(|a| atoms.resolve(a))
+                .is_some_and(|s| {
+                    matches!(s.as_str(), "max" | "high" | "normal" | "low" | "inherit")
+                });
+            if !prio_ok {
+                return Some(Err(raise_beam_error(
+                    env,
+                    pc,
+                    reds,
+                    ATOM_ERROR,
+                    RawWord::atom(ATOM_BADARG),
+                )));
+            }
+            let parsed_req = env
+                .heap
+                .with_turn_read(req_w, |read, bw| {
+                    if read.tuple_arity(bw)? != 3 {
+                        return None;
+                    }
+                    let kind_a = read.tuple_element_1based(bw, 1)?.as_atom()?;
+                    let req_id = read.tuple_element_1based(bw, 2)?.raw();
+                    let arg_a = read.tuple_element_1based(bw, 3)?.as_atom()?;
+                    Some((kind_a, req_id, arg_a))
+                })
+                .flatten();
+            let Some((kind_a, req_id, arg_a)) = parsed_req else {
+                return Some(Err(raise_beam_error(
+                    env,
+                    pc,
+                    reds,
+                    ATOM_ERROR,
+                    RawWord::atom(ATOM_BADARG),
+                )));
+            };
+            let res_bool = match atoms.resolve(kind_a).as_deref() {
+                Some("garbage_collect") => {
+                    if !atoms
+                        .resolve(arg_a)
+                        .is_some_and(|s| matches!(s.as_str(), "minor" | "major"))
+                    {
+                        return Some(Err(raise_beam_error(
+                            env,
+                            pc,
+                            reds,
+                            ATOM_ERROR,
+                            RawWord::atom(ATOM_BADARG),
+                        )));
+                    }
+                    true
+                }
+                Some("check_process_code") => false,
+                _ => {
+                    return Some(Err(raise_beam_error(
+                        env,
+                        pc,
+                        reds,
+                        ATOM_ERROR,
+                        RawWord::atom(ATOM_BADARG),
+                    )));
+                }
+            };
+            env.saved_words.push(req_id);
+            let id_restored = env.saved_words.pop().unwrap_or(req_id);
+            let reply = alloc_tuple_gc(
+                env,
+                &[RawWord::atom(kind_a), id_restored, bool_word(res_bool)],
+            );
+            if requester == env.self_pid {
+                env.mailbox.push_back(reply);
+            } else {
+                let det = DetachedTerm::from_owner(env.heap, reply);
+                let _ = kctx.dir.send_signal(
+                    requester,
+                    SignalEnvelope::Message {
+                        from: target,
+                        payload: det,
+                    },
+                );
+            }
+            Some(Ok(RawWord::atom(ATOM_OK)))
+        }
+        ("process_flag", 3) => {
+            let target = env.regs[0];
+            let flag_a = env.regs[1].as_atom();
+            if target.as_pid().is_none() || flag_a.is_none() {
+                return Some(Err(raise_beam_error(
+                    env,
+                    pc,
+                    reds,
+                    ATOM_ERROR,
+                    RawWord::atom(ATOM_BADARG),
+                )));
+            }
+            Some(Ok(RawWord::small(0)))
+        }
+        ("is_process_alive", 1) => {
+            let p = env.regs[0];
+            if p.as_pid().is_none() {
+                return Some(Err(raise_beam_error(
+                    env,
+                    pc,
+                    reds,
+                    ATOM_ERROR,
+                    RawWord::atom(ATOM_BADARG),
+                )));
+            }
+            Some(Ok(bool_word(kctx.dir.is_alive(p))))
+        }
+        ("is_process_alive", 2) => {
+            let p = env.regs[0];
+            let ref_w = env.regs[1];
+            let alive = p.as_pid().is_some_and(|_| kctx.dir.is_alive(p));
+            let reply = alloc_tuple_gc(env, &[ref_w, bool_word(alive)]);
+            env.mailbox.push_back(reply);
+            Some(Ok(RawWord::atom(ATOM_OK)))
+        }
+        ("time_unit" | "perf_counter_unit", 0) => Some(Ok(RawWord::small(1_000_000_000))),
+        ("wait_release_literal_area_switch" | "system_check", 1) => {
+            Some(Ok(RawWord::atom(ATOM_OK)))
+        }
+        ("set_code_and_literal_cleaner_prio", 1) => Some(Ok(RawWord::nil())),
+        ("no_aux_work_threads", 0) => Some(Ok(RawWord::small(1))),
+        ("gather_alloc_histograms" | "gather_carrier_info", 1) => Some(Ok(RawWord::small(0))),
+        ("scheduler_wall_time", 1) => Some(Ok(RawWord::atom(ATOM_FALSE))),
+        ("get_dflags", 0) => {
+            let tag = RawWord::atom(atoms.intern("erts_dflags"));
+            Some(Ok(alloc_tuple_gc(
+                env,
+                &[
+                    tag,
+                    RawWord::small(468_283_523_004),
+                    RawWord::small(17_230_663_572),
+                    RawWord::small(468_283_523_004),
+                    RawWord::small(8_396_866),
+                    RawWord::small(8_192),
+                ],
+            )))
+        }
+        ("get_creation", 0) => {
+            let creation = env
+                .code_server
+                .map_or(0, |cs| cs.local_vm_identity().creation);
+            if creation == 0 {
+                Some(Ok(RawWord::atom(ATOM_UNDEFINED)))
+            } else {
+                Some(Ok(RawWord::small(i64::from(creation))))
+            }
+        }
+        ("new_connection", 1) => {
+            let Some(na) = env.regs[0].as_atom() else {
+                return Some(Err(raise_beam_error(
+                    env,
+                    pc,
+                    reds,
+                    ATOM_ERROR,
+                    RawWord::atom(ATOM_BADARG),
+                )));
+            };
+            let cur = kctx.dir.local_node_atom();
+            let local = if cur != 0 {
+                cur
+            } else {
+                atoms.intern("nonode@nohost")
+            };
+            if na == local {
+                return Some(Err(raise_beam_error(
+                    env,
+                    pc,
+                    reds,
+                    ATOM_ERROR,
+                    RawWord::atom(ATOM_BADARG),
+                )));
+            }
+            let handle = RawWord::atom(atoms.intern("dist_handle_placeholder"));
+            Some(Ok(alloc_tuple_gc(env, &[RawWord::small(1), handle])))
+        }
+        ("abort_pending_connection", 2) => Some(Ok(RawWord::atom(ATOM_TRUE))),
+        ("create_dist_channel", 3) => {
+            let handle = RawWord::atom(atoms.intern("dist_channel_placeholder"));
+            Some(Ok(alloc_tuple_gc(env, &[RawWord::atom(ATOM_OK), handle])))
+        }
+        ("purge_module", 2) => {
+            let (Some(mod_a), Some(op_a)) = (env.regs[0].as_atom(), env.regs[1].as_atom()) else {
+                return Some(Err(raise_beam_error(
+                    env,
+                    pc,
+                    reds,
+                    ATOM_ERROR,
+                    RawWord::atom(ATOM_BADARG),
+                )));
+            };
+            match atoms.resolve(op_a).as_deref() {
+                Some("prepare" | "prepare_on_load") => {
+                    let has_old = env
+                        .code_server
+                        .is_some_and(|cs| cs.old_id_of(mod_a).is_some());
+                    Some(Ok(bool_word(has_old)))
+                }
+                Some("abort" | "complete") => Some(Ok(RawWord::atom(ATOM_TRUE))),
+                _ => Some(Err(raise_beam_error(
+                    env,
+                    pc,
+                    reds,
+                    ATOM_ERROR,
+                    RawWord::atom(ATOM_BADARG),
+                ))),
+            }
+        }
         ("spawn_request", 4) => {
             let (Some(m_atom), Some(f_atom), Some(raw_args), Some(opts)) = (
                 env.regs[0].as_atom(),
@@ -3535,6 +3930,7 @@ fn eval_one_process_info_item(
                 .as_ref()
                 .and_then(|c| c.group_leader)
                 .or_else(|| kctx.dir.whereis_name(atoms.intern("user")))
+                .or_else(|| kctx.dir.whereis_name(atoms.intern("init")))
                 .unwrap_or(env.self_pid),
             "priority" => RawWord::atom(atoms.intern("normal")),
             "error_handler" => RawWord::atom(
@@ -3589,6 +3985,7 @@ fn eval_one_process_info_item(
             "group_leader" => kctx
                 .dir
                 .whereis_name(atoms.intern("user"))
+                .or_else(|| kctx.dir.whereis_name(atoms.intern("init")))
                 .unwrap_or(target),
             "priority" => RawWord::atom(atoms.intern("normal")),
             "error_handler" => RawWord::atom(

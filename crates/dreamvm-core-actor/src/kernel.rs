@@ -299,16 +299,24 @@ fn copy_owner_to_slab_rec(
     }
     let ptr_tag = word.tag();
     if ptr_tag == TAG_CONS {
-        let h = read_owner_word(src, word, 0);
-        let t = read_owner_word(src, word, 1);
-        let h2 = copy_owner_to_slab_rec(src, h, words, shared_bins, memo);
-        let t2 = copy_owner_to_slab_rec(src, t, words, shared_bins, memo);
-        let dst_idx = words.len();
-        words.push(h2);
-        words.push(t2);
-        let out = RawWord::direct(TAG_CONS, SPACE_DETACHED, dst_idx);
-        memo.insert(word.0, out);
-        return out;
+        let mut spine: Vec<(RawWord, RawWord)> = Vec::new();
+        let mut cur = word;
+        while cur.is_direct_ptr() && cur.tag() == TAG_CONS && !memo.contains_key(&cur.0) {
+            let h = read_owner_word(src, cur, 0);
+            let t = read_owner_word(src, cur, 1);
+            let h2 = copy_owner_to_slab_rec(src, h, words, shared_bins, memo);
+            spine.push((cur, h2));
+            cur = t;
+        }
+        let mut acc = copy_owner_to_slab_rec(src, cur, words, shared_bins, memo);
+        for (orig_w, h2) in spine.into_iter().rev() {
+            let dst_idx = words.len();
+            words.push(h2);
+            words.push(acc);
+            acc = RawWord::direct(TAG_CONS, SPACE_DETACHED, dst_idx);
+            memo.insert(orig_w.0, acc);
+        }
+        return acc;
     }
 
     let hdr = read_owner_word(src, word, 0);
@@ -362,16 +370,26 @@ fn copy_slab_to_owner_rec(
     let src_idx = word.ptr_index();
 
     if ptr_tag == TAG_CONS {
-        let h = copy_slab_to_owner_rec(dst, slab, slab.words[src_idx], memo);
-        let t = copy_slab_to_owner_rec(dst, slab, slab.words[src_idx + 1], memo);
-        ensure_proc_vec_space(&mut dst.young, dst.young_top, 2);
-        let base = dst.young_top;
-        dst.young[base] = h;
-        dst.young[base + 1] = t;
-        dst.young_top = base + 2;
-        let out = RawWord::direct(TAG_CONS, SPACE_YOUNG, base);
-        memo.insert(word.0, out);
-        return out;
+        let mut spine: Vec<(RawWord, RawWord)> = Vec::new();
+        let mut cur = word;
+        while cur.is_direct_ptr() && cur.tag() == TAG_CONS && !memo.contains_key(&cur.0) {
+            let c_idx = cur.ptr_index();
+            let h = copy_slab_to_owner_rec(dst, slab, slab.words[c_idx], memo);
+            spine.push((cur, h));
+            cur = slab.words[c_idx + 1];
+        }
+        let mut acc = copy_slab_to_owner_rec(dst, slab, cur, memo);
+        ensure_proc_vec_space(&mut dst.young, dst.young_top, spine.len().saturating_mul(2));
+        for (orig_w, h) in spine.into_iter().rev() {
+            ensure_proc_vec_space(&mut dst.young, dst.young_top, 2);
+            let base = dst.young_top;
+            dst.young[base] = h;
+            dst.young[base + 1] = acc;
+            dst.young_top = base + 2;
+            acc = RawWord::direct(TAG_CONS, SPACE_YOUNG, base);
+            memo.insert(orig_w.0, acc);
+        }
+        return acc;
     }
 
     let hdr = slab.words[src_idx];
@@ -471,6 +489,9 @@ pub enum SignalEnvelope {
         reason: DetachedTerm,
         linked: bool,
         direct_kill: bool,
+    },
+    SetGroupLeader {
+        leader: DetachedTerm,
     },
     PollHome,
 }
@@ -582,6 +603,16 @@ impl PidSlot {
     pub fn matches_live(&self, generation: u16) -> bool {
         let s = self.state.load(Ordering::Acquire);
         (s & SLOT_ALIVE_BIT) != 0 && ((s & SLOT_GEN_MASK) as u16) == (generation & 0x3FFF)
+    }
+
+    #[inline(always)]
+    pub fn live_generation(&self) -> Option<u16> {
+        let s = self.state.load(Ordering::Acquire);
+        if (s & SLOT_ALIVE_BIT) != 0 {
+            Some((s & SLOT_GEN_MASK) as u16)
+        } else {
+            None
+        }
     }
 
     #[inline(always)]
@@ -1543,6 +1574,24 @@ impl PidSlotDirectory {
         slot.matches_live(generation)
     }
 
+    /// Returns a snapshot of all currently live local PIDs across all scheduler shards.
+    pub fn all_live_pids(&self) -> Vec<RawWord> {
+        let mut out = Vec::new();
+        for shard in &self.shards {
+            let guard = shard.slots.read().unwrap_or_else(|e| e.into_inner());
+            for (slot_idx, slot) in guard.iter().enumerate() {
+                if let Some(generation) = slot.live_generation() {
+                    out.push(RawWord::local_pid(
+                        shard.sched_id,
+                        generation,
+                        slot_idx as u32,
+                    ));
+                }
+            }
+        }
+        out
+    }
+
     /// Enqueues a causal `SignalEnvelope` onto `target_pid`'s `PidSlot` and rings its
     /// home scheduler's `SchedulerDoorbell`. Returns `false` if `target_pid` is dead or stale.
     pub fn send_signal(&self, target_pid: RawWord, sig: SignalEnvelope) -> bool {
@@ -1973,6 +2022,17 @@ pub fn fold_signal_into_actor(
             } else {
                 SignalFoldResult::Terminate { reason }
             }
+        }
+        SignalEnvelope::SetGroupLeader { leader } => {
+            let leader_w = leader.materialize_into(&mut actor.exec.heap);
+            actor.hot.young_top = actor.exec.heap.young_used() as u32;
+            actor.hot.young_limit = actor.exec.heap.young_capacity() as u32;
+            actor
+                .exec
+                .cold_suspended
+                .get_or_insert_with(crate::ColdSuspendedState::new_empty)
+                .group_leader = Some(leader_w);
+            SignalFoldResult::KeepRunning { woke: false }
         }
         SignalEnvelope::PollHome => {
             let woke = actor.wake_on_message(wheel);

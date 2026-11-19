@@ -638,28 +638,19 @@ impl CoreVm {
         Ok(())
     }
 
-    /// Starts the primordial `init` relay and `standard_error` / preloaded sinks without claiming
-    /// `user`, so a subsequent OTP `.boot` script or `kernel` application startup can start
-    /// `user_sup` cleanly while recording `init` as every `application_master`'s group leader.
+    /// Starts the primordial `init` relay and preloaded sinks (`erl_prim_loader`,
+    /// `erts_code_purger`, `inet_gethost_native`) without claiming `user`, `standard_error`, or
+    /// `user_drv`, which OTP's `.boot` script (`kernel_sup`) owns.
     ///
     /// # Errors
     ///
-    /// Returns [`CoreVmError`] if starting `dreamvm_user_io` fails.
+    /// Returns [`CoreVmError`] if starting `dreamvm_user_io:ensure_init_relay/0` fails.
     pub fn ensure_init_relay_before_boot(&mut self) -> Result<(), CoreVmError> {
         self.preload_boot_support_modules()?;
         match self.run_scheduled_etf("dreamvm_user_io", "ensure_init_relay", &[])? {
-            CoreExecOutcome::Value(_) | CoreExecOutcome::Halted(_) => {}
-            CoreExecOutcome::Exception { class, reason } => {
-                return Err(CoreVmError::BeamLoad {
-                    label: "dreamvm_user_io:ensure_init_relay/0".to_owned(),
-                    detail: format!("{class}:{reason:?}"),
-                });
-            }
-        }
-        match self.run_scheduled_etf("dreamvm_user_io", "ensure_kernel_io_no_user", &[])? {
             CoreExecOutcome::Value(_) | CoreExecOutcome::Halted(_) => Ok(()),
             CoreExecOutcome::Exception { class, reason } => Err(CoreVmError::BeamLoad {
-                label: "dreamvm_user_io:ensure_kernel_io_no_user/0".to_owned(),
+                label: "dreamvm_user_io:ensure_init_relay/0".to_owned(),
                 detail: format!("{class}:{reason:?}"),
             }),
         }
@@ -917,6 +908,12 @@ impl CoreVm {
     ///
     /// Returns [`CoreVmError`] if cluster execution faults.
     pub fn format_term_pretty(&mut self, term: &EtfTerm) -> Result<Option<String>, CoreVmError> {
+        if matches!(
+            term,
+            EtfTerm::SmallInteger(_) | EtfTerm::Integer(_) | EtfTerm::BigInt(_) | EtfTerm::Nil
+        ) {
+            return Ok(None);
+        }
         if self.check_module_export("io_lib", "format", 2).is_err() {
             return Ok(None);
         }
