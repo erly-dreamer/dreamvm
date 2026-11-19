@@ -579,11 +579,33 @@ impl FairPeerTxQueue {
 // Per-Peer Relationship Bookkeeping & `CoreDistPeer` Engine
 // ============================================================================
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct LocalRemoteMonitor {
     watcher_pid: RawWord,
     mon_ref_id2: u32,
     target: CoreMonitorTarget,
+    custom_tag: Option<DetachedTerm>,
+}
+
+/// Caller-side reply delivery mode for an outbound `DOP_SPAWN_REQUEST`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutboundSpawnReplyMode {
+    /// `{reply, yes}` (default): deliver both `ok` and `error` spawn replies.
+    Yes,
+    /// `{reply, no}`: suppress all `{spawn_reply, ...}` messages.
+    No,
+    /// `{reply, error_only}`: deliver `{spawn_reply, ..., error, Reason}` only (`erpc:call`).
+    ErrorOnly,
+    /// `{reply, success_only}`: deliver `{spawn_reply, ..., ok, Pid}` only.
+    SuccessOnly,
+}
+
+#[derive(Clone, Debug)]
+struct PendingOutboundSpawnReq {
+    watcher_pid: RawWord,
+    reply_mode: OutboundSpawnReplyMode,
+    reply_tag: Option<DetachedTerm>,
+    monitor_tag: Option<DetachedTerm>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -632,6 +654,8 @@ pub struct CoreDistPeer {
     pending_unlinks: HashMap<(u64, u64), u64>,
     /// Active outbound monitors created locally targeting `peer_node`: `mon_ref_id -> entry`.
     local_monitors: HashMap<u64, LocalRemoteMonitor>,
+    /// Pending outbound `DOP_SPAWN_REQUEST` caller policies: `req_ref_id -> entry`.
+    pending_spawn_reqs: HashMap<u64, PendingOutboundSpawnReq>,
     /// Active inbound monitors created by `peer_node` targeting local processes.
     dist_monitors: Vec<DistInboundMonitor>,
     /// Counter for internal `SignalEnvelope::Monitor` tags assigned to inbound remote monitors.
@@ -688,6 +712,7 @@ impl CoreDistPeer {
             dist_links: Vec::new(),
             pending_unlinks: HashMap::new(),
             local_monitors: HashMap::new(),
+            pending_spawn_reqs: HashMap::new(),
             dist_monitors: Vec::new(),
             next_inbound_mon_tag: 1,
         }
@@ -1172,6 +1197,7 @@ impl CoreDistPeer {
                 watcher_pid: watcher_local_pid,
                 mon_ref_id2: 0,
                 target,
+                custom_tag: None,
             },
         );
         Ok(())
@@ -1317,6 +1343,63 @@ impl CoreDistPeer {
             )
         };
         self.encode_ctrl_and_payload(&ctrl_slab, ctrl, args_src, arg_list, atoms, nodes)
+    }
+
+    /// Registers caller-local `{reply, ...}`, `{reply_tag, ...}`, and `{monitor, [{tag, ...}]}`
+    /// policies for an outbound `DOP_SPAWN_REQUEST`.
+    pub fn register_outbound_spawn_policy(
+        &mut self,
+        req_ref_id: u64,
+        watcher_pid: RawWord,
+        reply_mode: OutboundSpawnReplyMode,
+        reply_tag: Option<DetachedTerm>,
+        monitor_tag: Option<DetachedTerm>,
+    ) {
+        self.pending_spawn_reqs.insert(
+            req_ref_id,
+            PendingOutboundSpawnReq {
+                watcher_pid,
+                reply_mode,
+                reply_tag,
+                monitor_tag,
+            },
+        );
+    }
+
+    /// Allocates an internal inbound monitor tag and records cross-node `link` (`flags & 1 != 0`)
+    /// and `monitor` (`flags & 2 != 0`) entries on this peer for a newly spawned local process.
+    ///
+    /// Returns `Some(local_mon_tag)` when `flags & 2 != 0` so the caller can pass it in
+    /// `PendingSpawn::initial_monitor`.
+    pub fn register_inbound_spawn_relations(
+        &mut self,
+        remote_req_ref: RemoteWireRef,
+        watcher_slot: NodeSlot,
+        watcher_id_serial: u64,
+        flags: u64,
+        local_pid: RawWord,
+    ) -> Option<u64> {
+        if (flags & 1) != 0 {
+            let key = (local_pid.0, watcher_id_serial);
+            if !self.dist_links.contains(&key) {
+                self.dist_links.push(key);
+            }
+        }
+        if (flags & 2) != 0 {
+            let mon_tag = self.next_inbound_mon_tag;
+            self.next_inbound_mon_tag = self.next_inbound_mon_tag.wrapping_add(1).max(1);
+            self.dist_monitors.push(DistInboundMonitor {
+                remote_ref: remote_req_ref,
+                watcher_id_serial,
+                watcher_slot,
+                target_pid: local_pid,
+                target_name: None,
+                local_mon_tag: mon_tag,
+            });
+            Some(mon_tag)
+        } else {
+            None
+        }
     }
 
     /// Queues `DOP_SPAWN_REPLY (31)` or `DOP_SPAWN_REPLY_TT (32)` (`DFLAG_SPAWN`).
@@ -2181,10 +2264,24 @@ impl CoreDistPeer {
                 };
                 let local_ref_w =
                     alloc_local_ref_parts_into_slab(&mut down_slab, mon_ref_id, mon_ref_id2);
+                let tag_w = match entry.custom_tag {
+                    Some(ref det_tag) => {
+                        let mut owner =
+                            dreamvm_core_heap::region::RegionOwner::with_capacity(64, 16);
+                        let tw = det_tag.materialize_into(&mut owner);
+                        owner
+                            .with_turn_read(tw, |read, bw| {
+                                copy_word_into_slab(read, bw.raw(), &mut down_slab).ok()
+                            })
+                            .flatten()
+                            .unwrap_or_else(|| RawWord::atom(self.atoms_id.down))
+                    }
+                    None => RawWord::atom(self.atoms_id.down),
+                };
                 let down_tup = alloc_slab_tuple(
                     &mut down_slab,
                     &[
-                        RawWord::atom(self.atoms_id.down),
+                        tag_w,
                         local_ref_w,
                         RawWord::atom(self.atoms_id.process),
                         obj_w,
@@ -2265,6 +2362,7 @@ impl CoreDistPeer {
                 let flags = read_slab_u64(&slab, flags_w)
                     .ok_or(CoreDistErr::InvalidControlTuple("spawn reply flags"))?;
 
+                let policy = self.pending_spawn_reqs.remove(&req_ref_id);
                 let (spawned_ok, status_atom) = if let Ok((spawn_slot, spawn_id_serial)) =
                     self.validate_peer_bound_pid(&slab, result_w, nodes)
                 {
@@ -2286,6 +2384,7 @@ impl CoreDistPeer {
                                     node_slot: spawn_slot,
                                     packed_id_serial: spawn_id_serial,
                                 },
+                                custom_tag: policy.as_ref().and_then(|p| p.monitor_tag.clone()),
                             },
                         );
                     }
@@ -2298,27 +2397,49 @@ impl CoreDistPeer {
                     ));
                 };
 
-                // Build OTP 29.0.5 4-tuple `{spawn_reply, ReqRef, ok | error, Result}` inside `slab`!
-                let mut reply_slab = slab;
-                let local_ref_w =
-                    alloc_local_ref_parts_into_slab(&mut reply_slab, req_ref_id, req_ref_id2);
-                let reply_tup = alloc_slab_tuple(
-                    &mut reply_slab,
-                    &[
-                        RawWord::atom(self.atoms_id.spawn_reply),
-                        local_ref_w,
-                        RawWord::atom(status_atom),
-                        result_w,
-                    ],
-                );
-                let payload = detached_slab_to_term(reply_slab, reply_tup);
-                let _ = dir.send_signal(
-                    to_pid,
-                    SignalEnvelope::Message {
-                        from: RawWord::nil(),
-                        payload,
-                    },
-                );
+                let should_deliver = match policy.as_ref().map(|p| p.reply_mode) {
+                    None | Some(OutboundSpawnReplyMode::Yes) => true,
+                    Some(OutboundSpawnReplyMode::No) => false,
+                    Some(OutboundSpawnReplyMode::ErrorOnly) => !spawned_ok,
+                    Some(OutboundSpawnReplyMode::SuccessOnly) => spawned_ok,
+                };
+                if should_deliver {
+                    // Build OTP 29.0.5 4-tuple `{ReplyTag, ReqRef, ok | error, Result}` inside `slab`!
+                    let mut reply_slab = slab;
+                    let reply_tag_w = match policy.as_ref().and_then(|p| p.reply_tag.as_ref()) {
+                        Some(det_tag) => {
+                            let mut owner =
+                                dreamvm_core_heap::region::RegionOwner::with_capacity(64, 16);
+                            let tw = det_tag.materialize_into(&mut owner);
+                            owner
+                                .with_turn_read(tw, |read, bw| {
+                                    copy_word_into_slab(read, bw.raw(), &mut reply_slab).ok()
+                                })
+                                .flatten()
+                                .unwrap_or_else(|| RawWord::atom(self.atoms_id.spawn_reply))
+                        }
+                        None => RawWord::atom(self.atoms_id.spawn_reply),
+                    };
+                    let local_ref_w =
+                        alloc_local_ref_parts_into_slab(&mut reply_slab, req_ref_id, req_ref_id2);
+                    let reply_tup = alloc_slab_tuple(
+                        &mut reply_slab,
+                        &[
+                            reply_tag_w,
+                            local_ref_w,
+                            RawWord::atom(status_atom),
+                            result_w,
+                        ],
+                    );
+                    let payload = detached_slab_to_term(reply_slab, reply_tup);
+                    let _ = dir.send_signal(
+                        to_pid,
+                        SignalEnvelope::Message {
+                            from: RawWord::nil(),
+                            payload,
+                        },
+                    );
+                }
                 Ok(Some(CoreDistEvent::SpawnReply {
                     req_ref_id,
                     to_pid,
@@ -2649,10 +2770,23 @@ impl CoreDistPeer {
                     alloc_slab_tuple(&mut down_slab, &[RawWord::atom(name_atom), peer_atom])
                 }
             };
+            let tag_w = match entry.custom_tag {
+                Some(ref det_tag) => {
+                    let mut owner = dreamvm_core_heap::region::RegionOwner::with_capacity(64, 16);
+                    let tw = det_tag.materialize_into(&mut owner);
+                    owner
+                        .with_turn_read(tw, |read, bw| {
+                            copy_word_into_slab(read, bw.raw(), &mut down_slab).ok()
+                        })
+                        .flatten()
+                        .unwrap_or_else(|| RawWord::atom(self.atoms_id.down))
+                }
+                None => RawWord::atom(self.atoms_id.down),
+            };
             let down_tup = alloc_slab_tuple(
                 &mut down_slab,
                 &[
-                    RawWord::atom(self.atoms_id.down),
+                    tag_w,
                     ref_w,
                     RawWord::atom(self.atoms_id.process),
                     obj_w,
@@ -2669,6 +2803,48 @@ impl CoreDistPeer {
             ) {
                 monitors_notified += 1;
             }
+        }
+
+        let pending_spawns = core::mem::take(&mut self.pending_spawn_reqs);
+        for (req_ref_id, policy) in pending_spawns {
+            if !matches!(
+                policy.reply_mode,
+                OutboundSpawnReplyMode::Yes | OutboundSpawnReplyMode::ErrorOnly
+            ) {
+                continue;
+            }
+            let mut reply_slab = DetachedEtfSlab::new();
+            let reply_tag_w = match policy.reply_tag {
+                Some(ref det_tag) => {
+                    let mut owner = dreamvm_core_heap::region::RegionOwner::with_capacity(64, 16);
+                    let tw = det_tag.materialize_into(&mut owner);
+                    owner
+                        .with_turn_read(tw, |read, bw| {
+                            copy_word_into_slab(read, bw.raw(), &mut reply_slab).ok()
+                        })
+                        .flatten()
+                        .unwrap_or_else(|| RawWord::atom(self.atoms_id.spawn_reply))
+                }
+                None => RawWord::atom(self.atoms_id.spawn_reply),
+            };
+            let ref_w = alloc_local_ref_parts_into_slab(&mut reply_slab, req_ref_id, 0);
+            let tup = alloc_slab_tuple(
+                &mut reply_slab,
+                &[
+                    reply_tag_w,
+                    ref_w,
+                    RawWord::atom(self.atoms_id.error),
+                    RawWord::atom(noconn_atom),
+                ],
+            );
+            let payload = detached_slab_to_term(reply_slab, tup);
+            let _ = dir.send_signal(
+                policy.watcher_pid,
+                SignalEnvelope::Message {
+                    from: peer_atom,
+                    payload,
+                },
+            );
         }
 
         CoreNodeDownReport {

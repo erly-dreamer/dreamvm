@@ -305,21 +305,32 @@ impl Drop for CoreFileResource {
     }
 }
 
+/// Callback deciding whether `path` lives inside an embedded virtual archive root.
+pub type CoreVirtualFsOwnsFn = Arc<dyn Fn(&Path) -> bool + Send + Sync>;
+/// Callback reading file bytes from an embedded, primary, or `.ez` virtual archive.
+pub type CoreVirtualFsReadFn = Arc<dyn Fn(&Path) -> Option<Vec<u8>> + Send + Sync>;
+/// Callback returning `(size, is_dir, mode)` for an embedded virtual entry.
+pub type CoreVirtualFsStatFn = Arc<dyn Fn(&Path) -> Option<(u64, bool, u32)> + Send + Sync>;
+/// Callback listing virtual directory entries.
+pub type CoreVirtualFsListDirFn = Arc<dyn Fn(&Path) -> Option<Option<Vec<String>>> + Send + Sync>;
+/// Callback materializing a virtual file to a read-only on-disk path for `open/2`.
+pub type CoreVirtualFsMaterializeFn =
+    Arc<dyn Fn(&Path) -> std::io::Result<Option<PathBuf>> + Send + Sync>;
+
 /// Virtual archive filesystem hooks bound onto [`CoreFileRegistry`] so `prim_file` and
 /// `erl_prim_loader` transparently read embedded OTP, Elixir, `.ez`, and application archives.
 #[derive(Clone, Default)]
 pub struct CoreVirtualFsHooks {
     /// Returns `true` when `path` lives inside an embedded virtual archive root.
-    pub owns: Option<Arc<dyn Fn(&Path) -> bool + Send + Sync>>,
+    pub owns: Option<CoreVirtualFsOwnsFn>,
     /// Reads file bytes from an embedded, primary, or `.ez` virtual archive.
-    pub read_file: Option<Arc<dyn Fn(&Path) -> Option<Vec<u8>> + Send + Sync>>,
+    pub read_file: Option<CoreVirtualFsReadFn>,
     /// Returns `(size, is_dir, mode)` for an embedded virtual entry.
-    pub stat_file: Option<Arc<dyn Fn(&Path) -> Option<(u64, bool, u32)> + Send + Sync>>,
+    pub stat_file: Option<CoreVirtualFsStatFn>,
     /// Lists directory entries (`Some(Some(entries))` for virtual dir, `Some(None)` for missing virtual path, `None` for host path).
-    pub list_dir: Option<Arc<dyn Fn(&Path) -> Option<Option<Vec<String>>> + Send + Sync>>,
+    pub list_dir: Option<CoreVirtualFsListDirFn>,
     /// Materializes a virtual file to a read-only on-disk path for `open/2`.
-    pub materialize_file:
-        Option<Arc<dyn Fn(&Path) -> std::io::Result<Option<PathBuf>> + Send + Sync>>,
+    pub materialize_file: Option<CoreVirtualFsMaterializeFn>,
 }
 
 /// Next-Gen file handle registry backed by [`SharedColdResourceTable`].

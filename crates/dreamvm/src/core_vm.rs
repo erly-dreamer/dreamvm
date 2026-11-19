@@ -38,6 +38,10 @@ const DREAMVM_USER_IO_BEAM: &[u8] =
     include_bytes!("../../dreamvm-sched/fixtures/dreamvm_user_io.beam");
 const DREAMVM_BOOT_DRIVER_BEAM: &[u8] =
     include_bytes!("../../dreamvm-sched/fixtures/dreamvm_boot_driver.beam");
+const DREAMVM_DIST_AC_BEAM: &[u8] =
+    include_bytes!("../../dreamvm-sched/fixtures/dreamvm_dist_ac.beam");
+const DREAMVM_NET_KERNEL_BEAM: &[u8] =
+    include_bytes!("../../dreamvm-sched/fixtures/dreamvm_net_kernel.beam");
 
 /// Retains all linked `CoreBifRegistration` slices across peripheral BIF crates.
 pub fn retain_core_bif_registrations() -> usize {
@@ -347,13 +351,7 @@ impl CoreVm {
             64 * 1024 * 1024,
         ));
 
-        install_rustler_vm_callbacks(
-            &rustler_host,
-            &dir,
-            &atoms,
-            &shared_resources,
-            &shared_lits,
-        );
+        install_rustler_vm_callbacks(&rustler_host, &dir, &atoms, &shared_resources, &shared_lits);
 
         let subsystems = Arc::new(CoreVmSubsystems {
             ets_registry: Arc::clone(&ets_registry),
@@ -455,6 +453,15 @@ impl CoreVm {
     /// Updates `erlang:system_info(schedulers_online)`.
     pub fn set_online_schedulers(&self, online: usize) {
         self.dir.set_online_schedulers(online);
+    }
+
+    /// Publishes the VM's local node name and creation across `PidSlotDirectory`, `CodeServer`,
+    /// and the NIF `local_node` callback (`erlang:node/0` and ETF wire encoding).
+    pub fn set_local_node_identity(&self, node_name: &str, creation: u32) {
+        let node_atom = self.atoms.intern(node_name);
+        self.dir.set_local_node_atom(node_atom);
+        let vm_id = dreamvm_core_heap::etf_wire::VmIdentity::new(&self.atoms, node_name, creation);
+        self.shared_cs.set_local_vm_identity(vm_id);
     }
 
     /// Installs an optional [`CoreJitBackend`] (such as Cranelift) for native execution.
@@ -563,18 +570,48 @@ impl CoreVm {
         Ok(mod_name)
     }
 
-    /// Ensures the headless OTP kernel I/O and boot servers (`user`, `standard_error`,
-    /// `init`, `user_drv`, `erl_prim_loader`, `erts_code_purger`) are running in this VM.
+    /// Preloads DREAM's embedded boot/kernel support `.beam` modules (`dreamvm_user_io`,
+    /// `dreamvm_boot_driver`, `dreamvm_log_handler`, `dreamvm_dist_ac`, `dreamvm_net_kernel`)
+    /// and seeds `{dreamvm_user_io, encoding}` in `persistent_term`.
     ///
     /// # Errors
     ///
-    /// Returns [`CoreVmError`] if loading or starting `dreamvm_user_io` fails.
-    pub fn ensure_kernel_io(&mut self) -> Result<(), CoreVmError> {
-        if self.kernel_io_ready {
-            return Ok(());
+    /// Returns [`CoreVmError`] if any embedded `.beam` fails validation.
+    pub fn preload_boot_support_modules(&mut self) -> Result<(), CoreVmError> {
+        let needed = [
+            (
+                "dreamvm_user_io",
+                DREAMVM_USER_IO_BEAM,
+                "dreamvm_user_io.beam",
+            ),
+            (
+                "dreamvm_boot_driver",
+                DREAMVM_BOOT_DRIVER_BEAM,
+                "dreamvm_boot_driver.beam",
+            ),
+            (
+                "dreamvm_log_handler",
+                dreamvm_logging::DREAMVM_LOG_HANDLER_BEAM,
+                "dreamvm_log_handler.beam",
+            ),
+            (
+                "dreamvm_dist_ac",
+                DREAMVM_DIST_AC_BEAM,
+                "dreamvm_dist_ac.beam",
+            ),
+            (
+                "dreamvm_net_kernel",
+                DREAMVM_NET_KERNEL_BEAM,
+                "dreamvm_net_kernel.beam",
+            ),
+        ];
+        let cs_now = self.code_server();
+        for (mod_name, bytes, label) in needed {
+            let ma = self.atoms.intern(mod_name);
+            if cs_now.active_id_of(ma).is_none() {
+                self.load_bytes(bytes, label)?;
+            }
         }
-        self.load_bytes(DREAMVM_USER_IO_BEAM, "dreamvm_user_io.beam")?;
-        self.load_bytes(DREAMVM_BOOT_DRIVER_BEAM, "dreamvm_boot_driver.beam")?;
 
         // Seed `{dreamvm_user_io, encoding} => unicode | latin1` into `persistent_term`
         // so `dreamvm_user_io:default_opts/0` selects the configured stream encoding.
@@ -598,6 +635,47 @@ impl CoreVm {
         let kw = etf_to_raw_word_on_owner(&mut owner, atoms, &key_etf);
         let vw = etf_to_raw_word_on_owner(&mut owner, atoms, &val_etf);
         let _ = owner.with_heap_mut(|h| self.shared_cs.persistent_terms.put(h, kw, vw));
+        Ok(())
+    }
+
+    /// Starts the primordial `init` relay and `standard_error` / preloaded sinks without claiming
+    /// `user`, so a subsequent OTP `.boot` script or `kernel` application startup can start
+    /// `user_sup` cleanly while recording `init` as every `application_master`'s group leader.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreVmError`] if starting `dreamvm_user_io` fails.
+    pub fn ensure_init_relay_before_boot(&mut self) -> Result<(), CoreVmError> {
+        self.preload_boot_support_modules()?;
+        match self.run_scheduled_etf("dreamvm_user_io", "ensure_init_relay", &[])? {
+            CoreExecOutcome::Value(_) | CoreExecOutcome::Halted(_) => {}
+            CoreExecOutcome::Exception { class, reason } => {
+                return Err(CoreVmError::BeamLoad {
+                    label: "dreamvm_user_io:ensure_init_relay/0".to_owned(),
+                    detail: format!("{class}:{reason:?}"),
+                });
+            }
+        }
+        match self.run_scheduled_etf("dreamvm_user_io", "ensure_kernel_io_no_user", &[])? {
+            CoreExecOutcome::Value(_) | CoreExecOutcome::Halted(_) => Ok(()),
+            CoreExecOutcome::Exception { class, reason } => Err(CoreVmError::BeamLoad {
+                label: "dreamvm_user_io:ensure_kernel_io_no_user/0".to_owned(),
+                detail: format!("{class}:{reason:?}"),
+            }),
+        }
+    }
+
+    /// Ensures the headless OTP kernel I/O and boot servers (`user`, `standard_error`,
+    /// `init`, `user_drv`, `erl_prim_loader`, `erts_code_purger`) are running in this VM.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreVmError`] if loading or starting `dreamvm_user_io` fails.
+    pub fn ensure_kernel_io(&mut self) -> Result<(), CoreVmError> {
+        if self.kernel_io_ready {
+            return Ok(());
+        }
+        self.preload_boot_support_modules()?;
 
         for app in ["kernel", "stdlib"] {
             let a = self.atoms.intern(app);
@@ -619,6 +697,68 @@ impl CoreVm {
                 label: "dreamvm_user_io:ensure_kernel_io/0".to_owned(),
                 detail: format!("{class}:{reason:?}"),
             }),
+        }
+    }
+
+    /// Executes a parsed OTP [`dreamvm_code_server::BootScript`] on `dreamvm_boot_driver:run/1`,
+    /// applying `{path, [Dir]}` directives (`$ROOT` and `-boot_var` expansion) beforehand.
+    ///
+    /// `publish_init_status`:
+    /// - `None`: leave `init:get_status/0` untouched.
+    /// - `Some(false)`: deferred (`boot_status_begin_deferred` — startup stays `starting`).
+    /// - `Some(true)`: completing (`boot_status_begin` — startup transitions to `started`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreVmError`] if `dreamvm_boot_driver` cannot load or execution exceeds `max_turns`.
+    pub fn run_boot_script(
+        &mut self,
+        script: &dreamvm_code_server::BootScript,
+        root_dir: Option<&Path>,
+        boot_vars: &std::collections::HashMap<String, std::path::PathBuf>,
+        embedded_mode: bool,
+        publish_init_status: Option<bool>,
+    ) -> Result<CoreExecOutcome, CoreVmError> {
+        self.preload_boot_support_modules()?;
+
+        let mut vars: std::collections::HashMap<&str, std::borrow::Cow<'_, str>> =
+            std::collections::HashMap::new();
+        if let Some(root) = root_dir {
+            vars.insert("ROOT", root.to_string_lossy());
+        }
+        for (name, dir) in boot_vars {
+            vars.insert(name.as_str(), dir.to_string_lossy());
+        }
+        if let Ok(dirs) = script.resolved_path_dirs(|v| vars.get(v).map(|s| s.as_ref()))
+            && !dirs.is_empty()
+        {
+            let mut cp = self.code_path.write().unwrap_or_else(|e| e.into_inner());
+            for dir in dirs {
+                let dir_str = dir.to_string_lossy().into_owned();
+                cp.add_pathz(dir);
+                self.shared_cs.add_dynamic_code_path(dir_str, false);
+            }
+        }
+
+        let script_etf = build_core_boot_script_etf(script, embedded_mode, publish_init_status);
+        self.run_scheduled_etf("dreamvm_boot_driver", "run", &[script_etf])
+    }
+
+    /// Spawns `module:function(args...)` asynchronously onto the cluster without waiting for exit.
+    pub fn spawn_background_beam_mfa(
+        &mut self,
+        module: &str,
+        function: &str,
+        args: &[EtfTerm],
+    ) -> RawWord {
+        let cs = self.code_server();
+        let det_args: Vec<DetachedTerm> = args
+            .iter()
+            .map(|t| etf_to_detached(&self.atoms, cs.global_literals(), t))
+            .collect();
+        match &mut self.cluster {
+            CoreClusterBackend::Single(sim) => sim.spawn_beam_mfa(module, function, &det_args),
+            CoreClusterBackend::Multi(pool) => pool.spawn_beam_mfa(module, function, &det_args),
         }
     }
 
@@ -662,8 +802,17 @@ impl CoreVm {
             CoreClusterBackend::Multi(pool) => {
                 pool.clear_halt_status();
                 let root_pid = pool.spawn_beam_mfa(module, function, &det_args);
-                let finished =
-                    pool.wait_for_target_or_halt(root_pid, std::time::Duration::from_secs(300));
+                let finished = if self.config.max_turns == usize::MAX {
+                    loop {
+                        if pool.wait_for_target_or_halt(root_pid, std::time::Duration::from_secs(5))
+                            || pool.halt_status().is_some()
+                        {
+                            break true;
+                        }
+                    }
+                } else {
+                    pool.wait_for_target_or_halt(root_pid, std::time::Duration::from_secs(300))
+                };
                 let halt_opt = pool.halt_status();
                 self.drain_resource_finalizers();
                 if let Some(status) = halt_opt {
@@ -2516,9 +2665,9 @@ fn term_doc_node_to_heap(
             let mut children = Vec::with_capacity(*pair_count * 2);
             doc.for_each_child(node, |child| children.push(child));
             let mut acc = alloc_flatmap_pairs_raw(heap, &[]).unwrap_or(RawWord::nil());
-            for pair in children.chunks_exact(2) {
-                let kw = term_doc_node_to_heap(heap, atoms, doc, pair[0])?;
-                let vw = term_doc_node_to_heap(heap, atoms, doc, pair[1])?;
+            for [k_node, v_node] in children.as_chunks::<2>().0 {
+                let kw = term_doc_node_to_heap(heap, atoms, doc, *k_node)?;
+                let vw = term_doc_node_to_heap(heap, atoms, doc, *v_node)?;
                 if let Ok(next) = map_put_raw(heap, acc, kw, vw) {
                     acc = next;
                 }
@@ -2929,8 +3078,21 @@ impl dreamvm_core_actor::CoreSubsystemHooks for CoreVmSubsystems {
         flag: bool,
         atoms: &AtomTable,
     ) -> Result<(), u32> {
-        self.with_ext(Err(dreamvm_core_word::ATOM_BADARG), |ext| {
+        self.with_ext(Err(atoms.intern("notalive")), |ext| {
             ext.dist_monitor_node(caller_pid, node_atom, flag, atoms)
+        })
+    }
+
+    fn dist_monitor_node_opts(
+        &self,
+        caller_pid: RawWord,
+        node_atom: u32,
+        flag: bool,
+        allow_passive_connect: bool,
+        atoms: &AtomTable,
+    ) -> Result<(), u32> {
+        self.with_ext(Err(atoms.intern("notalive")), |ext| {
+            ext.dist_monitor_node_opts(caller_pid, node_atom, flag, allow_passive_connect, atoms)
         })
     }
 
@@ -2949,6 +3111,31 @@ impl dreamvm_core_actor::CoreSubsystemHooks for CoreVmSubsystems {
             Some(ext) => ext.dist_send_remote_pid(
                 caller_pid,
                 remote_pid_word,
+                msg_word,
+                noconnect,
+                nosuspend,
+                heap,
+                atoms,
+            ),
+            None => Ok("ok"),
+        }
+    }
+
+    fn dist_send_remote_alias(
+        &self,
+        caller_pid: RawWord,
+        remote_alias_ref_word: RawWord,
+        msg_word: RawWord,
+        noconnect: bool,
+        nosuspend: bool,
+        heap: &mut RegionOwner,
+        atoms: &AtomTable,
+    ) -> Result<&'static str, u32> {
+        let guard = self.ext_hooks.read().unwrap_or_else(|e| e.into_inner());
+        match guard.as_deref() {
+            Some(ext) => ext.dist_send_remote_alias(
+                caller_pid,
+                remote_alias_ref_word,
                 msg_word,
                 noconnect,
                 nosuspend,
@@ -3041,6 +3228,116 @@ impl dreamvm_core_actor::CoreSubsystemHooks for CoreVmSubsystems {
             None => Ok(()),
         }
     }
+
+    fn dist_get_cookie(&self, peer_node_atom: Option<u32>, atoms: &AtomTable) -> Result<u32, u32> {
+        self.with_ext(Ok(atoms.intern("nocookie")), |ext| {
+            ext.dist_get_cookie(peer_node_atom, atoms)
+        })
+    }
+
+    fn dist_set_cookie(
+        &self,
+        peer_node_atom: Option<u32>,
+        cookie_atom: u32,
+        atoms: &AtomTable,
+    ) -> Result<(), u32> {
+        self.with_ext(Err(atoms.intern("distribution_not_started")), |ext| {
+            ext.dist_set_cookie(peer_node_atom, cookie_atom, atoms)
+        })
+    }
+
+    fn dist_spawn_request(
+        &self,
+        caller_pid: RawWord,
+        group_leader: RawWord,
+        node_atom: u32,
+        mod_atom: u32,
+        fun_atom: u32,
+        arg_list_word: RawWord,
+        opts_list_word: RawWord,
+        is_spawn_opt: bool,
+        heap: &mut RegionOwner,
+        atoms: &AtomTable,
+    ) -> Result<(u64, bool), u32> {
+        let guard = self.ext_hooks.read().unwrap_or_else(|e| e.into_inner());
+        match guard.as_deref() {
+            Some(ext) => ext.dist_spawn_request(
+                caller_pid,
+                group_leader,
+                node_atom,
+                mod_atom,
+                fun_atom,
+                arg_list_word,
+                opts_list_word,
+                is_spawn_opt,
+                heap,
+                atoms,
+            ),
+            None => Err(dreamvm_core_word::ATOM_BADARG),
+        }
+    }
+}
+
+fn build_core_boot_script_etf(
+    script: &dreamvm_code_server::BootScript,
+    embedded_mode: bool,
+    publish_init_status: Option<bool>,
+) -> EtfTerm {
+    use dreamvm_code_server::BootInstruction;
+    let atom = |name: &str| {
+        EtfTerm::Atom(Atom::from_utf8(name.as_bytes()).unwrap_or_else(|_| Atom::known("undefined")))
+    };
+    let list = |elements: Vec<EtfTerm>| EtfTerm::List {
+        elements,
+        tail: Box::new(EtfTerm::Nil),
+    };
+    let build_mfa = |m: &Atom, f: &Atom, args: &[EtfTerm]| {
+        EtfTerm::Tuple(vec![
+            EtfTerm::Atom(m.clone()),
+            EtfTerm::Atom(f.clone()),
+            list(args.to_vec()),
+        ])
+    };
+    let mut items = Vec::with_capacity(script.instructions.len() + 1);
+    match publish_init_status {
+        None => {}
+        Some(true) => items.push(atom("boot_status_begin")),
+        Some(false) => items.push(atom("boot_status_begin_deferred")),
+    }
+    let mut prim_load = true;
+    for instruction in &script.instructions {
+        match instruction {
+            BootInstruction::PrimLoad(modules) => {
+                if prim_load {
+                    items.push(EtfTerm::Tuple(vec![
+                        atom("prim_load"),
+                        list(modules.iter().cloned().map(EtfTerm::Atom).collect()),
+                    ]));
+                }
+            }
+            BootInstruction::KernelLoadCompleted => prim_load = embedded_mode,
+            BootInstruction::KernelProcess(entry) => {
+                items.push(EtfTerm::Tuple(vec![
+                    atom("kernel_process"),
+                    EtfTerm::Atom(entry.name.clone()),
+                    build_mfa(&entry.module, &entry.function, &entry.args),
+                ]));
+            }
+            BootInstruction::Apply(entry) => {
+                items.push(EtfTerm::Tuple(vec![
+                    atom("apply"),
+                    build_mfa(&entry.module, &entry.function, &entry.args),
+                ]));
+            }
+            BootInstruction::Progress(info) => {
+                if publish_init_status.is_some() {
+                    items.push(EtfTerm::Tuple(vec![atom("progress"), info.clone()]));
+                }
+            }
+            BootInstruction::PreLoaded(_) | BootInstruction::Path(_) => {}
+        }
+    }
+    list(items)
 }
 
 #[cfg(test)]
@@ -3224,9 +3521,11 @@ mod tests {
             reduction_budget: u32,
             stop_flag: &core::sync::atomic::AtomicBool,
         ) -> Result<Option<i32>, String> {
-            Ok(self
-                .engine
-                .park_sim_cluster_until_halt_or_stop(cluster, reduction_budget, stop_flag))
+            Ok(self.engine.park_sim_cluster_until_halt_or_stop(
+                cluster,
+                reduction_budget,
+                stop_flag,
+            ))
         }
 
         fn multi_pool_beam_factory(
@@ -3273,8 +3572,7 @@ mod tests {
             ..CoreVmConfig::default()
         });
         vm.configure_code_path(CodePath::from_dirs(dirs));
-        let shared_jit =
-            dreamvm_core_jit::SharedJitEngine::new(false).expect("SharedJitEngine");
+        let shared_jit = dreamvm_core_jit::SharedJitEngine::new(false).expect("SharedJitEngine");
         vm.set_jit_backend(Some(Box::new(TestSharedCraneliftJit {
             engine: shared_jit.clone(),
         })));
@@ -3295,7 +3593,9 @@ mod tests {
                          scheds = :erlang.system_info(:schedulers_online); \
                          IO.puts(\"multi=#{total}:#{scheds}\")";
         let plain = vec!["-e".to_owned(), code_expr.to_owned()];
-        let out = vm.run_elixir_cli(&plain, Some(&ex_lib)).expect("run_elixir_cli");
+        let out = vm
+            .run_elixir_cli(&plain, Some(&ex_lib))
+            .expect("run_elixir_cli");
         let text = String::from_utf8_lossy(&captured.lock().unwrap()).into_owned();
         assert_eq!(out, CoreExecOutcome::Halted(0), "output={text}");
         // fib(14) = 377; 16 * 377 + sum(1..16) = 6032 + 136 = 6168

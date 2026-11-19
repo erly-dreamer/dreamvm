@@ -821,22 +821,27 @@ pub struct RetainedMagicRefCold {
     pub payload: dreamvm_term::MagicPayload,
 }
 
+type CoreRustlerIsAliveFn = std::sync::Arc<dyn Fn(&dreamvm_term::Pid) -> bool + Send + Sync>;
+type CoreRustlerWhereisFn =
+    std::sync::Arc<dyn Fn(&erly_symbols::Atom) -> Option<dreamvm_term::Pid> + Send + Sync>;
+type CoreRustlerSendSelectedFn = std::sync::Arc<
+    dyn Fn(&dreamvm_term::Pid, std::sync::Arc<dreamvm_bif_traits::NifCallTermDocument>) -> bool
+        + Send
+        + Sync,
+>;
+type CoreRustlerLocalNodeFn = std::sync::Arc<dyn Fn() -> erly_symbols::Atom + Send + Sync>;
+
 /// Process-table and mailbox hooks supplied by `CoreVm` for Rustler NIF and resource callbacks.
 #[doc(hidden)]
 pub struct CoreRustlerVmCallbacks {
     /// Returns `true` when `pid` still names a live local actor.
-    pub is_alive: std::sync::Arc<dyn Fn(&dreamvm_term::Pid) -> bool + Send + Sync>,
+    pub is_alive: CoreRustlerIsAliveFn,
     /// Resolves a registered process name to a local [`dreamvm_term::Pid`].
-    pub whereis:
-        std::sync::Arc<dyn Fn(&erly_symbols::Atom) -> Option<dreamvm_term::Pid> + Send + Sync>,
+    pub whereis: CoreRustlerWhereisFn,
     /// Delivers a detached NIF message document to a local target process.
-    pub send_selected: std::sync::Arc<
-        dyn Fn(&dreamvm_term::Pid, std::sync::Arc<dreamvm_bif_traits::NifCallTermDocument>) -> bool
-            + Send
-            + Sync,
-    >,
+    pub send_selected: CoreRustlerSendSelectedFn,
     /// Returns the VM's current local node atom (`nonode@nohost` or distributed node name).
-    pub local_node: std::sync::Arc<dyn Fn() -> erly_symbols::Atom + Send + Sync>,
+    pub local_node: CoreRustlerLocalNodeFn,
 }
 
 /// Per-VM Rustler NIF module-load and resource capability host bound to `CodeServer.resources`.

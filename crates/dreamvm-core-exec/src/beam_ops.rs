@@ -86,7 +86,14 @@ pub fn is_ext_call_native_bif(
         return false;
     };
     match mname.as_str() {
-        "erlang" | "erts_internal" | "records" | "dreamvm_user_io" | "erts_code_purger" => true,
+        "erlang" | "erts_internal" | "records" | "dreamvm_user_io" | "erts_code_purger"
+        | "dreamvm_internal" => true,
+        "auth" => a.resolve(ext.fun_atom).is_some_and(|fname| {
+            matches!(
+                (fname.as_str(), ext.arity),
+                ("get_cookie", 0 | 1) | ("set_cookie", 1 | 2)
+            )
+        }),
         "application" => !code_server.is_some_and(|cs| cs.has_real_application_controller()),
         "code" => a.resolve(ext.fun_atom).is_some_and(|fname| {
             matches!(
@@ -3263,6 +3270,24 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                 Err(handler_or_out) => handler_or_out.map(Some),
             };
         }
+        if matches!(mname.as_str(), "auth" | "dreamvm_internal")
+            && let Some(kc) = kctx.as_deref_mut()
+            && let Some(ad_res) = crate::cluster::try_eval_auth_or_dreamvm_internal_bif(
+                env,
+                kc,
+                pc,
+                *reds,
+                mname.as_str(),
+                fname.as_str(),
+                arity,
+            )
+        {
+            *reds = reds.saturating_sub(1);
+            return match ad_res {
+                Ok(val) => finish_bif_call_return(env, pc, *reds, val, is_tail, kctx),
+                Err(handler_or_out) => handler_or_out.map(Some),
+            };
+        }
         if let Some(boot_res) =
             try_eval_host_boot_bif(env, pc, reds, mname.as_str(), fname.as_str(), arity)
         {
@@ -3309,6 +3334,16 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                 is_tail,
                 kctx,
             );
+        }
+        if let Some(kc) = kctx.as_deref_mut()
+            && let Some(sres) =
+                crate::cluster::try_eval_erts_internal_spawn_bif(env, kc, fname.as_str(), arity)
+        {
+            *reds = reds.saturating_sub(1);
+            return match sres {
+                Ok(val) => finish_bif_call_return(env, pc, *reds, val, is_tail, kctx),
+                Err(handler_or_out) => handler_or_out.map(Some),
+            };
         }
         if let Some(kc) = kctx.as_deref_mut()
             && let Some(pres) =
@@ -5933,6 +5968,11 @@ fn is_erlang_runtime_builtin_export(fname: &str, arity: u8) -> bool {
     )
 }
 
+fn is_pure_native_bif_module(cs: Option<&CodeServer>, m_atom: u32, m_name: &str) -> bool {
+    !cs.is_some_and(|c| c.get_active(m_atom).is_some() || c.has_autoload_candidate(m_atom))
+        && !CoreBifRegistry::public_exports_for_module(m_name).is_empty()
+}
+
 fn eval_module_loaded(env: &InterpTurnEnv<'_, '_>, mod_w: RawWord) -> Result<RawWord, u32> {
     let Some(m_atom) = mod_w.as_atom() else {
         return Err(ATOM_BADARG);
@@ -5941,10 +5981,9 @@ fn eval_module_loaded(env: &InterpTurnEnv<'_, '_>, mod_w: RawWord) -> Result<Raw
         || env
             .code_server
             .is_some_and(|cs| cs.get_active(m_atom).is_some())
-        || env
-            .atoms
-            .and_then(|a| a.resolve(m_atom))
-            .is_some_and(|s| is_preloaded_module_name(&s));
+        || env.atoms.and_then(|a| a.resolve(m_atom)).is_some_and(|s| {
+            is_preloaded_module_name(&s) || is_pure_native_bif_module(env.code_server, m_atom, &s)
+        });
     Ok(bool_word(loaded))
 }
 
@@ -6063,7 +6102,8 @@ fn eval_get_module_info(
             Some("erl_erts_errors"),
         ));
     };
-    let is_preloaded = is_preloaded_module_name(&target_m_str);
+    let is_preloaded = is_preloaded_module_name(&target_m_str)
+        || is_pure_native_bif_module(env.code_server, target_m_atom, &target_m_str);
     let loaded_mod_opt = if target_m_atom == env.module.name_atom {
         Some((
             env.module.md5,
@@ -7418,7 +7458,21 @@ pub fn is_native_bif_mfa(
         || (m == "erts_internal"
             && matches!(
                 (f.as_str(), arity),
-                ("cmp_term", 2) | ("erase_persistent_terms", 0)
+                ("cmp_term", 2)
+                    | ("erase_persistent_terms", 0)
+                    | ("spawn_request", 4)
+                    | ("dist_spawn_request", 4)
+                    | ("dynamic_node_name", 0)
+            ))
+        || (m == "dreamvm_internal"
+            && matches!(
+                (f.as_str(), arity),
+                ("connect_node", 1) | ("get_net_ticktime", 0) | ("set_net_ticktime", 2)
+            ))
+        || (m == "auth"
+            && matches!(
+                (f.as_str(), arity),
+                ("get_cookie", 0 | 1) | ("set_cookie", 1 | 2)
             ))
         || (m == "records"
             && matches!(
@@ -7834,10 +7888,9 @@ fn try_eval_host_boot_bif(
                     payload: dreamvm_core_code::pack_autoload_trap_payload(m_atom),
                 })));
             }
-            if atoms
-                .resolve(m_atom)
-                .is_some_and(|s| is_preloaded_module_name(&s))
-            {
+            if atoms.resolve(m_atom).is_some_and(|s| {
+                is_preloaded_module_name(&s) || is_pure_native_bif_module(Some(cs), m_atom, &s)
+            }) {
                 let mod_tag = RawWord::atom(atoms.intern("module"));
                 return Some(Ok(alloc_tuple_gc(env, &[mod_tag, RawWord::atom(m_atom)])));
             }
@@ -7886,9 +7939,9 @@ fn try_eval_host_boot_bif(
             }
             let mut missing = Vec::new();
             for ma in mod_atoms {
-                let is_pre = atoms
-                    .resolve(ma)
-                    .is_some_and(|s| is_preloaded_module_name(&s));
+                let is_pre = atoms.resolve(ma).is_some_and(|s| {
+                    is_preloaded_module_name(&s) || is_pure_native_bif_module(Some(cs), ma, &s)
+                });
                 if ma != env.module.name_atom && cs.get_active(ma).is_none() && !is_pre {
                     missing.push(ma);
                 }
@@ -7919,9 +7972,9 @@ fn try_eval_host_boot_bif(
                     RawWord::atom(ATOM_BADARG),
                 )));
             };
-            let is_pre = atoms
-                .resolve(m_atom)
-                .is_some_and(|s| is_preloaded_module_name(&s));
+            let is_pre = atoms.resolve(m_atom).is_some_and(|s| {
+                is_preloaded_module_name(&s) || is_pure_native_bif_module(Some(cs), m_atom, &s)
+            });
             if m_atom == env.module.name_atom || cs.get_active(m_atom).is_some() || is_pre {
                 let file_tag = RawWord::atom(atoms.intern("file"));
                 let preloaded = RawWord::atom(atoms.intern("preloaded"));
@@ -7941,7 +7994,8 @@ fn try_eval_host_boot_bif(
                 )));
             };
             let name = atoms.resolve(m_atom).unwrap_or_default();
-            if is_preloaded_module_name(&name) {
+            if is_preloaded_module_name(&name) || is_pure_native_bif_module(Some(cs), m_atom, &name)
+            {
                 Some(Ok(RawWord::atom(atoms.intern("preloaded"))))
             } else if m_atom == env.module.name_atom || cs.get_active(m_atom).is_some() {
                 Some(Ok(alloc_charlist_gc(env, &format!("{name}.beam"))))

@@ -22,23 +22,25 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
+use dreamvm_core_actor::MonitorEntry;
 use dreamvm_core_actor::kernel::{
-    DetachedTerm, PidSlotDirectory, ProcBinVec, ProcessSlab, SignalEnvelope,
+    DetachedTerm, PendingSpawn, PidSlotDirectory, ProcBinVec, ProcessSlab, SignalEnvelope,
+    SpawnMemOpts, SpawnTarget,
 };
 use dreamvm_core_heap::etf_wire::{
     DIST_HEADER_TAG, DetachedEtfSlab, EXT_KIND_PID, EtfDecodeErr, EtfDecodeOpts, EtfEncodeErr,
     MAX_ETF_BYTES, ScalarPair, VmIdentity, decode_etf_v131_to_detached,
 };
-use dreamvm_core_heap::origin_alloc::OriginAlloc;
+use dreamvm_core_heap::origin_alloc::{OriginAlloc, Processes};
 use dreamvm_core_heap::region::{OffHeapBinTable, TurnRead, compute_key_tuple_flags};
 use dreamvm_core_word::{
-    AtomTable, HDR_EXTERNAL_ID, HDR_SUBTAG_MASK, HeaderSubtag, HeaderWord,
+    ATOM_BADARG, AtomTable, HDR_EXTERNAL_ID, HDR_SUBTAG_MASK, HeaderSubtag, HeaderWord,
     KEY_TUPLE_FLAG_ALL_ATOMS, KEY_TUPLE_FLAG_SORTED_CANON, NodeIdentityTable, NodeSlot, RawWord,
     SPACE_DETACHED, TAG_BOXED, TAG_CONS, TAG_TUPLE,
 };
 use dreamvm_distribution::core_dist::{
-    CoreDistErr, CoreDistEvent, CoreDistPeer, CoreMonitorTarget, RemoteWireRef,
-    core_dist_ctrl_opcode_probe, detached_slab_to_term,
+    CoreDistErr, CoreDistEvent, CoreDistPeer, CoreMonitorTarget, OutboundSpawnReplyMode,
+    RemoteWireRef, core_dist_ctrl_opcode_probe, detached_slab_to_term,
 };
 use erly_epmd_tokio::{
     EpmdClient, EpmdRegistration, EpmdTokioError, NodeType, OUR_DIST_HIGH, OUR_DIST_LOW,
@@ -915,6 +917,9 @@ enum CorePeerCmd {
         arity: u8,
         opts_list: DetachedTerm,
         arg_list: DetachedTerm,
+        reply_mode: OutboundSpawnReplyMode,
+        reply_tag: Option<DetachedTerm>,
+        monitor_tag: Option<DetachedTerm>,
     },
     SpawnReply {
         remote_req_ref: RemoteWireRef,
@@ -1011,6 +1016,7 @@ struct CoreSharedState {
     net_ticktime: Mutex<Duration>,
     tick_intensity: AtomicU64,
     max_tx_queue_bytes: AtomicUsize,
+    auto_spawn_beam_actors: AtomicBool,
 }
 
 impl CoreSharedState {
@@ -1234,6 +1240,7 @@ impl CoreDreamNode {
             net_ticktime: Mutex::new(DEFAULT_NET_TICKTIME),
             tick_intensity: AtomicU64::new(u64::from(DEFAULT_TICK_INTENSITY)),
             max_tx_queue_bytes: AtomicUsize::new(DEFAULT_MAX_TX_QUEUE_BYTES),
+            auto_spawn_beam_actors: AtomicBool::new(false),
         });
         Ok(Self {
             shared,
@@ -1382,6 +1389,35 @@ impl CoreDreamNode {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .cookie_for(peer)
+    }
+
+    /// Returns the local node's default cookie.
+    #[must_use]
+    pub fn default_cookie(&self) -> String {
+        self.shared
+            .cookies
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .default_cookie
+            .clone()
+    }
+
+    /// Returns the currently configured `net_ticktime`.
+    #[must_use]
+    pub fn net_ticktime(&self) -> Duration {
+        *self
+            .shared
+            .net_ticktime
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Enables automatic execution of inbound `DOP_SPAWN_REQUEST` packets (`erpc:call`, `rpc:call`,
+    /// `erlang:spawn_request`) directly on [`PidSlotDirectory`].
+    pub fn enable_auto_beam_spawn(&self) {
+        self.shared
+            .auto_spawn_beam_actors
+            .store(true, Ordering::Release);
     }
 
     /// Returns the bound listen address if [`listen`](Self::listen) succeeded.
@@ -2225,6 +2261,43 @@ impl CoreDreamNode {
         opts_list: DetachedTerm,
         arg_list: DetachedTerm,
     ) -> Result<(), CoreNodeError> {
+        self.spawn_request_with_policy(
+            peer,
+            req_ref_id,
+            from_local_pid,
+            group_leader,
+            mod_atom,
+            fun_atom,
+            arity,
+            opts_list,
+            arg_list,
+            OutboundSpawnReplyMode::Yes,
+            None,
+            None,
+        )
+    }
+
+    /// Sends `DOP_SPAWN_REQUEST (29)` while recording caller-local `{reply, ...}`,
+    /// `{reply_tag, ...}`, and `{monitor, [{tag, ...}]}` delivery policies.
+    ///
+    /// # Errors
+    /// Returns [`CoreNodeError`] if `peer` is not connected or backpressured.
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_request_with_policy(
+        &self,
+        peer: &NodeName,
+        req_ref_id: u64,
+        from_local_pid: RawWord,
+        group_leader: RawWord,
+        mod_atom: u32,
+        fun_atom: u32,
+        arity: u8,
+        opts_list: DetachedTerm,
+        arg_list: DetachedTerm,
+        reply_mode: OutboundSpawnReplyMode,
+        reply_tag: Option<DetachedTerm>,
+        monitor_tag: Option<DetachedTerm>,
+    ) -> Result<(), CoreNodeError> {
         let handle = self.get_peer_handle(peer)?;
         handle.enqueue_cmd(
             CorePeerCmd::SpawnRequest {
@@ -2236,6 +2309,9 @@ impl CoreDreamNode {
                 arity,
                 opts_list,
                 arg_list,
+                reply_mode,
+                reply_tag,
+                monitor_tag,
             },
             true,
         )
@@ -2294,7 +2370,7 @@ impl CoreDreamNode {
 /// the background inbound accept task.
 #[must_use = "keep CoreDistributionRuntime alive while serving distribution"]
 pub struct CoreDistributionRuntime {
-    node: CoreDreamNode,
+    node: Arc<CoreDreamNode>,
     epmd_lease: Option<EpmdLease>,
     accept_stop: watch::Sender<bool>,
     accept_task: Option<JoinHandle<()>>,
@@ -2310,6 +2386,17 @@ impl CoreDistributionRuntime {
     /// Returns [`CoreNodeError::NotListening`] if `node` has no bound listener.
     pub fn start(
         node: CoreDreamNode,
+        epmd_lease: Option<EpmdLease>,
+    ) -> Result<Self, CoreNodeError> {
+        Self::start_arc(Arc::new(node), epmd_lease)
+    }
+
+    /// Starts an inbound accept loop around a shared `Arc<CoreDreamNode>`.
+    ///
+    /// # Errors
+    /// Returns [`CoreNodeError::NotListening`] if `node` has no bound listener.
+    pub fn start_arc(
+        node: Arc<CoreDreamNode>,
         epmd_lease: Option<EpmdLease>,
     ) -> Result<Self, CoreNodeError> {
         let tcp_listener = {
@@ -2384,6 +2471,12 @@ impl CoreDistributionRuntime {
     #[must_use]
     pub fn node(&self) -> &CoreDreamNode {
         &self.node
+    }
+
+    /// Returns a cloned `Arc<CoreDreamNode>` handle.
+    #[must_use]
+    pub fn node_arc(&self) -> Arc<CoreDreamNode> {
+        Arc::clone(&self.node)
     }
 
     /// Borrows the optional [`EpmdLease`].
@@ -3419,17 +3512,32 @@ fn process_inbound_rx_buf(
                     opts,
                     arg_list,
                 } => {
-                    shared.push_node_event(CoreNodeEvent::SpawnRequest {
-                        peer: peer_name.clone(),
-                        request_ref,
-                        from_slot,
-                        from_id_serial,
-                        module_atom,
-                        function_atom,
-                        arity,
-                        opts,
-                        arg_list,
-                    });
+                    if shared.auto_spawn_beam_actors.load(Ordering::Acquire) {
+                        handle_inbound_beam_spawn_request(
+                            shared,
+                            core_peer,
+                            request_ref,
+                            from_slot,
+                            from_id_serial,
+                            module_atom,
+                            function_atom,
+                            arity,
+                            opts,
+                            &arg_list,
+                        );
+                    } else {
+                        shared.push_node_event(CoreNodeEvent::SpawnRequest {
+                            peer: peer_name.clone(),
+                            request_ref,
+                            from_slot,
+                            from_id_serial,
+                            module_atom,
+                            function_atom,
+                            arity,
+                            opts,
+                            arg_list,
+                        });
+                    }
                 }
                 CoreDistEvent::GroupLeader {
                     leader_is_local,
@@ -3469,6 +3577,92 @@ fn process_inbound_rx_buf(
         }
     }
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_inbound_beam_spawn_request(
+    shared: &CoreSharedState,
+    core_peer: &mut CoreDistPeer,
+    request_ref: RemoteWireRef,
+    from_slot: NodeSlot,
+    from_id_serial: u64,
+    module_atom: u32,
+    function_atom: u32,
+    arity: u8,
+    opts: dreamvm_distribution::core_dist::CoreSpawnOpts,
+    arg_list: &DetachedTerm,
+) {
+    let mut owner = dreamvm_core_heap::region::RegionOwner::with_capacity(256, 64);
+    let list_w = arg_list.materialize_into(&mut owner);
+    let raw_elems: Option<Vec<RawWord>> = owner
+        .with_turn_read(list_w, |read, bw| {
+            let mut cur = bw;
+            let mut out = Vec::with_capacity(usize::from(arity));
+            let mut steps = 0usize;
+            while !cur.raw().is_nil() {
+                if steps > 256 || cur.raw().tag() != TAG_CONS {
+                    return None;
+                }
+                let (h, t) = read.as_cons(cur)?;
+                out.push(h.raw());
+                cur = t;
+                steps += 1;
+            }
+            (out.len() == usize::from(arity)).then_some(out)
+        })
+        .flatten();
+    let Some(elems) = raw_elems else {
+        let _ = core_peer.send_dop_spawn_reply(
+            request_ref,
+            from_slot,
+            from_id_serial,
+            0,
+            Err(ATOM_BADARG),
+            &shared.atoms,
+            &shared.nodes,
+        );
+        return;
+    };
+    let mut det_args: Vec<DetachedTerm, OriginAlloc<Processes>> =
+        Vec::with_capacity_in(elems.len(), OriginAlloc::new());
+    for w in elems {
+        det_args.push(DetachedTerm::from_owner(&mut owner, w));
+    }
+    let (sched_id, child_pid, slot_idx) = shared.dir.reserve_pid_round_robin();
+    let flags: u64 = u64::from(opts.link) | (u64::from(opts.monitor) << 1);
+    let mon_tag = core_peer.register_inbound_spawn_relations(
+        request_ref,
+        from_slot,
+        from_id_serial,
+        flags,
+        child_pid,
+    );
+    let _ = core_peer.send_dop_spawn_reply(
+        request_ref,
+        from_slot,
+        from_id_serial,
+        flags,
+        Ok(child_pid),
+        &shared.atoms,
+        &shared.nodes,
+    );
+    let peer_word = core_peer.peer_link_word(&shared.atoms);
+    let initial_link = opts.link.then_some(peer_word);
+    let initial_monitor = mon_tag.map(|tag| MonitorEntry::pid(tag, peer_word));
+    shared.dir.shards[sched_id as usize].enqueue_spawn(PendingSpawn {
+        pid: child_pid,
+        slot_idx,
+        target: SpawnTarget::BeamMfa {
+            mod_atom: module_atom,
+            fun_atom: function_atom,
+            args: det_args,
+        },
+        initial_link,
+        initial_monitor,
+        young_cap: 233,
+        old_cap: 0,
+        mem_opts: SpawnMemOpts::default(),
+    });
 }
 
 /// Bridges a legacy `'p'` (`pass_through`) frame `[b'p', 131, Ctrl..., (131, Payload...)]` into a
@@ -3684,25 +3878,37 @@ fn apply_peer_cmd(
             arity,
             opts_list,
             arg_list,
-        } => with_detached_term_read(&opts_list, |opts_tr, opts_w| {
-            with_detached_term_read(&arg_list, |args_tr, args_w| {
-                core_peer.send_dop_spawn_request(
-                    req_ref_id,
-                    from_local_pid,
-                    group_leader,
-                    mod_atom,
-                    fun_atom,
-                    arity,
-                    opts_tr,
-                    opts_w,
-                    args_tr,
-                    args_w,
-                    None,
-                    atoms,
-                    nodes,
-                )
+            reply_mode,
+            reply_tag,
+            monitor_tag,
+        } => {
+            core_peer.register_outbound_spawn_policy(
+                req_ref_id,
+                from_local_pid,
+                reply_mode,
+                reply_tag,
+                monitor_tag,
+            );
+            with_detached_term_read(&opts_list, |opts_tr, opts_w| {
+                with_detached_term_read(&arg_list, |args_tr, args_w| {
+                    core_peer.send_dop_spawn_request(
+                        req_ref_id,
+                        from_local_pid,
+                        group_leader,
+                        mod_atom,
+                        fun_atom,
+                        arity,
+                        opts_tr,
+                        opts_w,
+                        args_tr,
+                        args_w,
+                        None,
+                        atoms,
+                        nodes,
+                    )
+                })
             })
-        }),
+        }
         CorePeerCmd::SpawnReply {
             remote_req_ref,
             to_slot,

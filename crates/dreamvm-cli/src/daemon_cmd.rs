@@ -76,8 +76,9 @@ use boot::{
     run_deferred_distributed_apps, run_start_apps,
 };
 use code_path::{
-    OtpSource, configure_code_path, erl_flags_has_eval_or_run, erl_flags_have_custom_user,
-    erl_flags_have_peer_user, extract_root_from_args, resolve_otp_source,
+    OtpSource, append_embedded_elixir_paths, configure_code_path, erl_flags_has_eval_or_run,
+    erl_flags_have_custom_user, erl_flags_have_peer_user, extract_root_from_args, is_app_ebin,
+    otp_lib_ebins_on_disk, resolve_otp_source,
 };
 pub(crate) use code_path::{augment_run_code_path_with_otp_libs, path_candidates};
 use config::{
@@ -90,7 +91,8 @@ use config::{
 use cookie::start_custom_epmd;
 use cookie::{
     BootDistribution, acquire_epmd, prepare_static_configured_distribution, print_banner,
-    start_dynamic_remsh_distribution, start_static_configured_distribution,
+    resolve_configured_cookie, start_dynamic_remsh_distribution,
+    start_static_configured_distribution,
 };
 use erlexec::{
     check_elixir_cli_flag_support, compat_flag_support, dispatch_erlexec_man,
@@ -282,6 +284,7 @@ mod boot;
 mod code_path;
 mod config;
 mod cookie;
+mod core_daemon;
 mod erlexec;
 mod hosts;
 mod init_args;
@@ -569,14 +572,6 @@ pub(crate) fn run_with_bundle_and_launch_state_and_native_text_plan(
     bundle: dreamvm_code_server::RuntimeBundle,
     native_text_plan_input: Option<dreamvm_native_code::VmNativeTextPlanInput>,
 ) -> std::process::ExitCode {
-    if let Some(mode) = crate::core_engine::selected_mode()
-        && let Some(plan_res) = try_build_core_erl_launch_plan(&args, &bundle)
-    {
-        return match plan_res {
-            Ok(plan) => crate::core_engine::run_erl_plan_on_core_vm(plan, mode),
-            Err(code) => code,
-        };
-    }
     let result = run_inner(args, launch_state, bundle, native_text_plan_input);
     // The VM is done. Restore cooked tty unconditionally before returning the
     // ExitCode -- the interactive `halt`/`init:stop` and post-boot SIGTERM
@@ -782,14 +777,6 @@ pub(crate) fn run_as_erl_tool_with_bundle_and_native_text_plan(
     )
 }
 
-/// Prepared headless `erl` / `erlc` / `escript` launch specification for [`dreamvm::CoreVm`].
-pub(crate) struct CoreErlLaunchPlan {
-    pub(crate) code_path: dreamvm_code_server::CodePath,
-    pub(crate) init_flags: Vec<(String, Vec<Vec<String>>)>,
-    pub(crate) plain_args: Vec<String>,
-    pub(crate) actions: Vec<dreamvm::CoreBootAction>,
-}
-
 /// Discover OTP `ebin` directories (including `erts-*/ebin` when on disk) and optional
 /// embedded OTP archive for [`dreamvm::CoreVm`].
 pub(crate) fn discover_otp_ebins_for_core_vm(
@@ -831,165 +818,6 @@ pub(crate) fn discover_otp_ebins_for_core_vm(
         }
         None => (Vec::new(), None, None),
     }
-}
-
-/// Build a [`CoreErlLaunchPlan`] when `args` represents a non-distributed, headless scripted
-/// `erl` invocation (`-eval`, `-s`, `-run`, `-S`). Returns `None` for interactive shells,
-/// distributed nodes, or long-lived daemons without scripted boot actions.
-pub(crate) fn try_build_core_erl_launch_plan(
-    args: &DaemonArgs,
-    bundle: &dreamvm_code_server::RuntimeBundle,
-) -> Option<Result<CoreErlLaunchPlan, std::process::ExitCode>> {
-    use dreamvm_code_server::{CodePath, CodePathSources, vm_args_code_dirs};
-
-    if args.check
-        || args.shell
-        || args.name.is_some()
-        || std::env::var_os("DREAM_NODE").is_some()
-        || erl_flags_have_custom_user(&args.erl_flags)
-    {
-        return None;
-    }
-    if args
-        .erl_flags
-        .iter()
-        .take_while(|t| t.as_str() != "-extra")
-        .any(|t| matches!(t.as_str(), "-name" | "-sname" | "-remsh"))
-    {
-        return None;
-    }
-    if let Some(boot) = args
-        .boot
-        .as_ref()
-        .and_then(|p| p.to_str().map(str::to_owned))
-        .or_else(|| extract_boot_flag(&args.erl_flags))
-    {
-        let stem = Path::new(&boot)
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or(boot.as_str());
-        if !matches!(stem, "start" | "start_clean" | "no_dot_erlang") {
-            return None;
-        }
-    }
-
-    let entries = match shim::collect_shim_entries(args, args.vm_args.as_deref()) {
-        Ok(e) => e,
-        Err(DaemonError { code, message, .. }) => {
-            eprintln!("error: {message}");
-            return Some(Err(std::process::ExitCode::from(code)));
-        }
-    };
-    let mfas = match shim::shim_entries_to_mfas(&entries) {
-        Ok(m) => m,
-        Err(DaemonError { code, message, .. }) => {
-            eprintln!("error: {message}");
-            return Some(Err(std::process::ExitCode::from(code)));
-        }
-    };
-    if mfas.is_empty() {
-        return None;
-    }
-
-    let flags = match args.effective_flags(args.vm_args.as_deref()) {
-        Ok(f) => f,
-        Err(DaemonError { code, message, .. }) => {
-            eprintln!("error: {message}");
-            return Some(Err(std::process::ExitCode::from(code)));
-        }
-    };
-    let mut pa = Vec::new();
-    let mut pz = Vec::new();
-    if let Some(parsed) = &flags.vm_args {
-        let dirs = vm_args_code_dirs(parsed);
-        pa.extend(dirs.pa);
-        pz.extend(dirs.pz);
-    }
-    if !flags.inline.flags.is_empty() {
-        let mut dirs = vm_args_code_dirs(&flags.inline);
-        dirs.pa.append(&mut pa);
-        pa = dirs.pa;
-        pz.extend(dirs.pz);
-    }
-
-    let sources = CodePathSources {
-        pa,
-        erl_libs: std::env::var_os("ERL_LIBS"),
-        ..Default::default()
-    };
-    let mut path = CodePath::from_sources(&sources);
-    bundle.applications().append_code_paths(&mut path);
-    let mut path_entries: Vec<PathBuf> = path.get_path().to_vec();
-
-    let explicit_root = extract_root_from_args(args).ok().flatten();
-    let otp_root_opt = args.otp_root.as_deref().or(explicit_root.as_deref());
-    let (otp_ebins, embedded_otp, on_disk_root) =
-        discover_otp_ebins_for_core_vm(otp_root_opt, bundle);
-    for ebin in otp_ebins {
-        if !path_entries.contains(&ebin) {
-            path_entries.push(ebin);
-        }
-    }
-    code_path::append_embedded_elixir_paths(&mut path_entries, bundle);
-    if !path_entries.iter().any(|p| p.as_os_str() == ".") {
-        path_entries.push(PathBuf::from("."));
-    }
-    for dir in pz {
-        if !path_entries.contains(&dir) {
-            path_entries.push(dir);
-        }
-    }
-    path.set_path(path_entries);
-    if let Some(arch) = embedded_otp {
-        path.add_embedded_archive(arch);
-    }
-    bundle.register_archives(&mut path);
-
-    let root_str = on_disk_root
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|| dreamvm_code_server::EMBEDDED_OTP_ROOT.to_owned());
-    let mut init_flags: Vec<(String, Vec<Vec<String>>)> = vec![
-        ("root".to_owned(), vec![vec![root_str]]),
-        ("progname".to_owned(), vec![vec![invoked_program_name()]]),
-    ];
-    if let Some(home) = std::env::var_os("HOME") {
-        init_flags.push((
-            "home".to_owned(),
-            vec![vec![home.to_string_lossy().into_owned()]],
-        ));
-    }
-    let combined = flags.combined_runtime_vm_args();
-    for f in &combined.flags {
-        let key = f.name.trim_start_matches(['-', '+']).to_owned();
-        if key.is_empty() {
-            continue;
-        }
-        if let Some((_, groups)) = init_flags.iter_mut().find(|(k, _)| *k == key) {
-            groups.push(f.args.clone());
-        } else {
-            init_flags.push((key, vec![f.args.clone()]));
-        }
-    }
-    let plain_args: Vec<String> = match args.erl_flags.iter().position(|t| t == "-extra") {
-        Some(pos) => args.erl_flags[pos + 1..].to_vec(),
-        None => Vec::new(),
-    };
-
-    let actions = mfas
-        .into_iter()
-        .map(|(m, f, a)| dreamvm::CoreBootAction::Apply {
-            module: m.as_str().to_owned(),
-            function: f.as_str().to_owned(),
-            args: a,
-        })
-        .collect();
-
-    Some(Ok(CoreErlLaunchPlan {
-        code_path: path,
-        init_flags,
-        plain_args,
-        actions,
-    }))
 }
 
 /// A daemon-startup failure: an exit code + a human-readable diagnostic.
@@ -1470,6 +1298,21 @@ fn run_inner(
     let runtime = rt_builder
         .build()
         .map_err(|e| DaemonError::load(format!("failed to build tokio runtime: {e}")))?;
+
+    if let Some(mode) = crate::core_engine::selected_mode()
+        && !args.shell
+        && !has_erl_remsh_arg(&args, pre_effective_vm_args)?
+    {
+        return core_daemon::run_node_on_core_vm(
+            runtime,
+            args,
+            launch_state,
+            config,
+            release_layout,
+            bundle,
+            mode,
+        );
+    }
 
     run_node_on_scheduler_thread(
         runtime,

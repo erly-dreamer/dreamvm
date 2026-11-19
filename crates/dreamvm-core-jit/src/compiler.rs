@@ -4952,10 +4952,11 @@ impl SharedJitEngine {
                                 }),
                                 callout_count: 0,
                             });
-                            let pair = match compiled
-                                .artifact
-                                .enter_jit_module(0, &mut actor.hot, &mut ctx)
-                            {
+                            let pair = match compiled.artifact.enter_jit_module(
+                                0,
+                                &mut actor.hot,
+                                &mut ctx,
+                            ) {
                                 Ok(p) => p,
                                 Err(_) => return TurnOutcome::fault(FAULT_BAD_PC),
                             };

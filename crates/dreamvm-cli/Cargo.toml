@@ -47,8 +47,11 @@ dreamvm-logging = { path = "../dreamvm-logging" }
 # hook reads `dreamvm_resources::in_caught_dispatch()` to stay quiet when a panic
 # is about to be caught + isolated by a synchronous native dispatch catch_unwind.
 dreamvm-resources = { path = "../dreamvm-resources" }
+dreamvm-core-actor = { path = "../dreamvm-core-actor", features = ["beam"] }
 dreamvm-core-exec = { path = "../dreamvm-core-exec" }
+dreamvm-core-heap = { path = "../dreamvm-core-heap" }
 dreamvm-core-jit = { path = "../dreamvm-core-jit" }
+dreamvm-core-word = { path = "../dreamvm-core-word" }
 dreamvm-interp = { path = "../dreamvm-interp" }
 # Safe object emission serves generated-project assembly. The composition root
 # also installs the selected runtime native service when the owning crate's

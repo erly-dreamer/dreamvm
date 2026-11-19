@@ -1000,6 +1000,19 @@ pub trait CoreSubsystemHooks: Send + Sync {
         Err(ATOM_BADARG)
     }
 
+    /// `erlang:monitor_node/3` with `allow_passive_connect`.
+    fn dist_monitor_node_opts(
+        &self,
+        caller_pid: RawWord,
+        node_atom: u32,
+        flag: bool,
+        allow_passive_connect: bool,
+        atoms: &AtomTable,
+    ) -> Result<(), u32> {
+        let _ = allow_passive_connect;
+        self.dist_monitor_node(caller_pid, node_atom, flag, atoms)
+    }
+
     /// Outbound send to an external remote `Pid` (`HDR_EXTERNAL_ID`).
     /// Returns `"ok"`, `"noconnect"`, or `"nosuspend"` for `erlang:send/3`.
     fn dist_send_remote_pid(
@@ -1012,6 +1025,30 @@ pub trait CoreSubsystemHooks: Send + Sync {
         heap: &mut RegionOwner,
         atoms: &AtomTable,
     ) -> Result<&'static str, u32> {
+        Ok("ok")
+    }
+
+    /// Outbound send to an external remote alias `Ref` (`HDR_EXTERNAL_ID` / `EXT_KIND_REF`).
+    /// Returns `"ok"`, `"noconnect"`, or `"nosuspend"` for `erlang:send/3`.
+    fn dist_send_remote_alias(
+        &self,
+        caller_pid: RawWord,
+        remote_alias_ref_word: RawWord,
+        msg_word: RawWord,
+        noconnect: bool,
+        nosuspend: bool,
+        heap: &mut RegionOwner,
+        atoms: &AtomTable,
+    ) -> Result<&'static str, u32> {
+        let _ = (
+            caller_pid,
+            remote_alias_ref_word,
+            msg_word,
+            noconnect,
+            nosuspend,
+            heap,
+            atoms,
+        );
         Ok("ok")
     }
 
@@ -1079,6 +1116,53 @@ pub trait CoreSubsystemHooks: Send + Sync {
         atoms: &AtomTable,
     ) -> Result<(), u32> {
         Ok(())
+    }
+
+    /// `erlang:get_cookie/0,1` (`None` => local default cookie, `Some(node)` => cookie for `node`).
+    fn dist_get_cookie(&self, peer_node_atom: Option<u32>, atoms: &AtomTable) -> Result<u32, u32> {
+        let _ = peer_node_atom;
+        Ok(atoms.intern("nocookie"))
+    }
+
+    /// `erlang:set_cookie/1,2` (`None` => local default cookie, `Some(node)` => cookie for `node`).
+    fn dist_set_cookie(
+        &self,
+        peer_node_atom: Option<u32>,
+        cookie_atom: u32,
+        atoms: &AtomTable,
+    ) -> Result<(), u32> {
+        let _ = (peer_node_atom, cookie_atom);
+        Err(atoms.intern("distribution_not_started"))
+    }
+
+    /// `erts_internal:dist_spawn_request(Node, {M, F, A}, Opts, Type)`.
+    #[allow(clippy::too_many_arguments)]
+    fn dist_spawn_request(
+        &self,
+        caller_pid: RawWord,
+        group_leader: RawWord,
+        node_atom: u32,
+        mod_atom: u32,
+        fun_atom: u32,
+        arg_list_word: RawWord,
+        opts_list_word: RawWord,
+        is_spawn_opt: bool,
+        heap: &mut RegionOwner,
+        atoms: &AtomTable,
+    ) -> Result<(u64, bool), u32> {
+        let _ = (
+            caller_pid,
+            group_leader,
+            node_atom,
+            mod_atom,
+            fun_atom,
+            arg_list_word,
+            opts_list_word,
+            is_spawn_opt,
+            heap,
+            atoms,
+        );
+        Err(ATOM_BADARG)
     }
 }
 

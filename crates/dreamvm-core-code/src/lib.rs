@@ -1830,8 +1830,8 @@ impl CodeServer {
                 mod_gen_epochs,
                 ets: dreamvm_core_heap::ets::EtsRegistry::new(),
                 resources: dreamvm_core_heap::cold_resources::SharedColdResourceTable::new(),
-                persistent_terms:
-                    dreamvm_core_heap::persistent_term::CorePersistentTermTable::new(),
+                persistent_terms: dreamvm_core_heap::persistent_term::CorePersistentTermTable::new(
+                ),
                 app_env: dreamvm_core_heap::persistent_term::CorePersistentTermTable::new(),
                 nodes: Arc::new(dreamvm_core_word::NodeIdentityTable::new()),
                 local_vm_id: std::sync::RwLock::new(dreamvm_core_heap::etf_wire::VmIdentity {
@@ -2111,7 +2111,10 @@ impl CodeServer {
 
     #[inline(always)]
     pub fn mod_gen_epochs_slice(&self) -> &[AtomicU64] {
-        let len = self.modules_by_id.len().min(self.shared.mod_gen_epochs.len());
+        let len = self
+            .modules_by_id
+            .len()
+            .min(self.shared.mod_gen_epochs.len());
         &self.shared.mod_gen_epochs[..len]
     }
 

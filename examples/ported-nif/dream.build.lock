@@ -988,6 +988,12 @@ dependencies = [
  "dreamvm-bif-traits",
  "dreamvm-bif-zstd",
  "dreamvm-code-server",
+ "dreamvm-core-actor",
+ "dreamvm-core-bif",
+ "dreamvm-core-code",
+ "dreamvm-core-exec",
+ "dreamvm-core-heap",
+ "dreamvm-core-word",
  "dreamvm-error",
  "dreamvm-etf",
  "dreamvm-ets",
@@ -997,6 +1003,7 @@ dependencies = [
  "dreamvm-logging",
  "dreamvm-native-code",
  "dreamvm-persistent-term",
+ "dreamvm-port",
  "dreamvm-resources",
  "dreamvm-sched",
  "dreamvm-term",
@@ -1383,6 +1390,11 @@ dependencies = [
  "dreamvm-build",
  "dreamvm-code-server",
  "dreamvm-config",
+ "dreamvm-core-actor",
+ "dreamvm-core-exec",
+ "dreamvm-core-heap",
+ "dreamvm-core-jit",
+ "dreamvm-core-word",
  "dreamvm-distribution",
  "dreamvm-etf",
  "dreamvm-host-runtime",
@@ -1526,6 +1538,7 @@ dependencies = [
  "dreamvm-core-code",
  "dreamvm-core-heap",
  "dreamvm-core-word",
+ "dreamvm-etf",
 ]
 
 [[package]]
@@ -1533,6 +1546,21 @@ name = "dreamvm-core-heap"
 version = "0.8.0-dev"
 dependencies = [
  "dreamvm-core-word",
+]
+
+[[package]]
+name = "dreamvm-core-jit"
+version = "0.8.0-dev"
+dependencies = [
+ "cranelift-codegen",
+ "cranelift-frontend",
+ "cranelift-native",
+ "dreamvm-core-actor",
+ "dreamvm-core-code",
+ "dreamvm-core-exec",
+ "dreamvm-core-heap",
+ "dreamvm-core-word",
+ "memmap2",
 ]
 
 [[package]]

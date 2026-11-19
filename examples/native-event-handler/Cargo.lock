@@ -715,6 +715,12 @@ dependencies = [
  "dreamvm-bif-traits",
  "dreamvm-bif-zstd",
  "dreamvm-code-server",
+ "dreamvm-core-actor",
+ "dreamvm-core-bif",
+ "dreamvm-core-code",
+ "dreamvm-core-exec",
+ "dreamvm-core-heap",
+ "dreamvm-core-word",
  "dreamvm-error",
  "dreamvm-etf",
  "dreamvm-ets",
@@ -724,6 +730,7 @@ dependencies = [
  "dreamvm-logging",
  "dreamvm-native-code",
  "dreamvm-persistent-term",
+ "dreamvm-port",
  "dreamvm-resources",
  "dreamvm-sched",
  "dreamvm-term",
@@ -1138,6 +1145,7 @@ dependencies = [
  "dreamvm-core-code",
  "dreamvm-core-heap",
  "dreamvm-core-word",
+ "dreamvm-etf",
 ]
 
 [[package]]
