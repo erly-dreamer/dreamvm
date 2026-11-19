@@ -1,0 +1,2358 @@
+//! Zero-legacy-spine 2PC hot-code-reload state machine, zero-AST `etf_wire`
+//! control codec, canary/epoch tracker, and [`dreamvm_core_code::CodeServer`]
+//! driver.
+//!
+//! Operates directly over `dreamvm-core-word`, `dreamvm-core-heap::etf_wire`,
+//! and `dreamvm-core-code` (`beam_loader` + 2-generation `CodeServer`) without
+//! depending on `dreamvm-loader` or `dreamvm-code-server`.
+
+#![forbid(unsafe_code)]
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use dreamvm_core_code::beam_loader::load_beam_module;
+use dreamvm_core_code::{CodeLoadError, CodeModule, CodeServer};
+use dreamvm_core_heap::etf_wire::{
+    DetachedEtfSlab, ETF_VERSION_MAGIC, EtfDecodeErr, EtfDecodeOpts, EtfEncodeErr, EtfEncodeOpts,
+    RawWordSource, TAG_ATOM_EXT, TAG_ATOM_UTF8_EXT, TAG_LARGE_TUPLE_EXT, TAG_SMALL_ATOM_EXT,
+    TAG_SMALL_ATOM_UTF8_EXT, TAG_SMALL_TUPLE_EXT, VmIdentity, decode_etf_v131_to_detached,
+    encode_etf_v131,
+};
+use dreamvm_core_heap::region::pack_bytes_le_into_proc_vec;
+use dreamvm_core_word::{
+    ATOM_ERROR, ATOM_OK, ATOM_UNDEFINED, AtomTable, HDR_BIG_INT, HDR_HEAP_BIN, HDR_REFC_BIN,
+    HDR_SUBTAG_MASK, NodeIdentityTable, RawWord, SPACE_DETACHED, TAG_BOXED, TAG_TUPLE,
+};
+
+/// Well-known registered process name for cluster code-reload gossip.
+pub const CORE_CLUSTER_RELOAD_NAME: &str = "dreamvm_code_server_cluster";
+
+/// Maximum candidate `.beam` payload size (`64 MiB`).
+pub const MAX_CORE_RELOAD_BEAM_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum encoded ETF v131 wire message size (`64 MiB + 4 KiB` header/tags).
+pub const MAX_CORE_RELOAD_WIRE_BYTES: usize = MAX_CORE_RELOAD_BEAM_BYTES + 4096;
+/// Maximum expected participant count in a single 2PC transaction.
+pub const MAX_CORE_RELOAD_EXPECTED_NODES: usize = 4096;
+/// Maximum bounded history of locally self-aborted updates retained for divergence detection.
+pub const MAX_CORE_RELOAD_ABORTED_HISTORY: usize = 64;
+/// Maximum concurrent canary pins tracked per node.
+pub const MAX_CORE_RELOAD_CANARY_PINS: usize = 4096;
+/// Maximum atom characters per OTP specification.
+pub const MAX_CORE_RELOAD_ATOM_CHARS: usize = 255;
+
+const TAG_PREPARE: &str = "hot_reload_prepare";
+const TAG_PREPARED: &str = "hot_reload_prepared";
+const TAG_COMMIT: &str = "hot_reload_commit";
+const TAG_ABORT: &str = "hot_reload_abort";
+const TAG_ROLLBACK_PREPARE: &str = "hot_reload_rollback_prepare";
+const TAG_ROLLBACK_COMMIT: &str = "hot_reload_rollback_commit";
+
+/// 16-byte register-return pair (`(rax, rdx)`, `0` `sret` spills) for hot wire probes.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CoreReloadProbePair {
+    /// Decoded tuple arity (`0` on invalid/truncated input).
+    pub lo: u64,
+    /// Bit `0`: valid ETF v131 tagged tuple (`1`), bits `8..16`: first-atom ETF tag.
+    pub hi: u64,
+}
+
+/// Zero-`sret`, zero-`panic_bounds_check` probe checking whether `bytes` begins
+/// with an ETF v131 tagged-tuple control message header (`{AtomTag, ...}`).
+#[inline(never)]
+pub fn core_cluster_reload_wire_probe(bytes: &[u8]) -> CoreReloadProbePair {
+    let Some((&ver, rest)) = bytes.split_first() else {
+        return CoreReloadProbePair { lo: 0, hi: 0 };
+    };
+    if ver != ETF_VERSION_MAGIC {
+        return CoreReloadProbePair { lo: 0, hi: 0 };
+    }
+    let Some((&tuple_tag, after_tag)) = rest.split_first() else {
+        return CoreReloadProbePair { lo: 0, hi: 0 };
+    };
+    let (arity, elem_bytes) = match tuple_tag {
+        TAG_SMALL_TUPLE_EXT => {
+            let Some((&a, tail)) = after_tag.split_first() else {
+                return CoreReloadProbePair { lo: 0, hi: 0 };
+            };
+            (u64::from(a), tail)
+        }
+        TAG_LARGE_TUPLE_EXT => {
+            let Some((a_bytes, tail)) = after_tag.split_first_chunk::<4>() else {
+                return CoreReloadProbePair { lo: 0, hi: 0 };
+            };
+            (u64::from(u32::from_be_bytes(*a_bytes)), tail)
+        }
+        _ => return CoreReloadProbePair { lo: 0, hi: 0 },
+    };
+    if arity == 0 {
+        return CoreReloadProbePair { lo: 0, hi: 0 };
+    }
+    let Some((&first_tag, _)) = elem_bytes.split_first() else {
+        return CoreReloadProbePair { lo: 0, hi: 0 };
+    };
+    let is_atom = matches!(
+        first_tag,
+        TAG_ATOM_UTF8_EXT | TAG_SMALL_ATOM_UTF8_EXT | TAG_ATOM_EXT | TAG_SMALL_ATOM_EXT
+    );
+    if !is_atom {
+        return CoreReloadProbePair { lo: 0, hi: 0 };
+    }
+    CoreReloadProbePair {
+        lo: arity,
+        hi: 1 | (u64::from(first_tag) << 8),
+    }
+}
+
+/// Per-update correlation id allocated by the coordinator.
+pub type CoreUpdateId = u64;
+
+/// Active role played by a [`CoreClusterReload`] instance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CoreReloadRole {
+    /// Initiated the update and is tallying participant votes.
+    Coordinator,
+    /// Validated/staged a candidate and is awaiting commit or abort.
+    Participant,
+}
+
+/// Direction of `code_change/3` migration emitted on commit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CoreCodeChangeDirection {
+    /// Forward upgrade.
+    Up,
+    /// Reverse downgrade (`{down, Vsn}`).
+    Down,
+}
+
+/// Per-node code-slot readiness supplied at prepare time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CoreSlotStatus {
+    /// Target module slot can accept the operation (`old` free for forward; `old` present and unpinned for rollback).
+    Ready,
+    /// Target module slot is blocked (`curr`+`old` occupied for forward; missing `old` or pinned canary for rollback).
+    Blocked,
+}
+
+/// Tunable configuration for [`CoreClusterReload`].
+#[derive(Debug, Clone)]
+pub struct CoreClusterReloadConfig {
+    /// Bounded-prepare self-abort timeout for `Prepared` participants.
+    pub prepare_timeout: Duration,
+}
+
+impl Default for CoreClusterReloadConfig {
+    fn default() -> Self {
+        Self {
+            prepare_timeout: Duration::from_secs(60),
+        }
+    }
+}
+
+/// 2PC control messages exchanged between nodes over zero-AST `etf_wire`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CoreClusterReloadMsg {
+    /// Coordinator -> participants: validate and stage `.beam` bytes.
+    Prepare {
+        /// Correlation id.
+        update_id: CoreUpdateId,
+        /// Target module name.
+        module: String,
+        /// Candidate `.beam` bytes.
+        bytecode: Vec<u8>,
+        /// Optional `code_change` migration tag.
+        migration_fn: Option<String>,
+    },
+    /// Participant -> coordinator: positive prepare vote (`ok`).
+    VoteYes {
+        /// Correlation id.
+        update_id: CoreUpdateId,
+        /// Participant node name.
+        from_node: String,
+    },
+    /// Participant -> coordinator: negative prepare vote (`{error, Reason}`).
+    VoteNo {
+        /// Correlation id.
+        update_id: CoreUpdateId,
+        /// Participant node name.
+        from_node: String,
+        /// Atom-friendly failure reason.
+        reason: String,
+    },
+    /// Coordinator -> participants: all participants voted yes; commit.
+    Commit {
+        /// Correlation id.
+        update_id: CoreUpdateId,
+    },
+    /// Coordinator -> participants: abort and roll back staged candidate.
+    Abort {
+        /// Correlation id.
+        update_id: CoreUpdateId,
+    },
+    /// Coordinator -> participants: prepare reverse rollback to `old` generation.
+    RollbackPrepare {
+        /// Correlation id.
+        update_id: CoreUpdateId,
+        /// Module to revert.
+        module: String,
+        /// Optional down-migration tag.
+        migration_fn: Option<String>,
+    },
+    /// Coordinator -> participants: commit reverse rollback.
+    RollbackCommit {
+        /// Correlation id.
+        update_id: CoreUpdateId,
+    },
+}
+
+/// Driver instructions emitted by [`CoreClusterReload`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CoreClusterReloadAction {
+    /// Broadcast a control message to all cluster peers.
+    Broadcast {
+        /// Control message to encode and send.
+        msg: CoreClusterReloadMsg,
+    },
+    /// Reply directly to the coordinator's registered cluster-reload process.
+    ReplyToCoordinator {
+        /// Coordinator node name.
+        coordinator_node: String,
+        /// `VoteYes` or `VoteNo`.
+        msg: CoreClusterReloadMsg,
+    },
+    /// Atomically commit the validated `.beam` module into `dreamvm_core_code::CodeServer`.
+    Commit {
+        /// Target module name.
+        module: String,
+        /// Validated `.beam` bytes.
+        bytecode: Vec<u8>,
+        /// OTP `beam_lib:md5/1` digest verified during prepare.
+        md5: [u8; 16],
+        /// Lowered `Insn` count verified during prepare.
+        insn_count: u32,
+        /// Optional migration tag.
+        migration_fn: Option<String>,
+    },
+    /// Drive `code_change/3` on affected processes after commit/rollback.
+    DriveCodeChange {
+        /// Target module name.
+        module: String,
+        /// Optional migration tag.
+        migration_fn: Option<String>,
+        /// Upgrade or downgrade direction.
+        direction: CoreCodeChangeDirection,
+    },
+    /// Re-promote the prior generation (`old -> curr`) on rollback commit.
+    RollbackCommit {
+        /// Module to revert.
+        module: String,
+        /// Optional down-migration tag.
+        migration_fn: Option<String>,
+    },
+    /// Drop any staged candidate and release the slot.
+    Rollback {
+        /// Aborted update id.
+        update_id: CoreUpdateId,
+    },
+    /// Loud failure when a rollback prepare finds no `old` generation or is pinned.
+    ReverseMigrationFailed {
+        /// Update id.
+        update_id: CoreUpdateId,
+        /// Module name.
+        module: String,
+        /// Failure reason.
+        reason: String,
+    },
+    /// Loud divergence notice when a late commit arrives after a local self-abort.
+    Divergence {
+        /// Update id.
+        update_id: CoreUpdateId,
+    },
+}
+
+/// Errors returned by [`CoreClusterReload`] submission.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum CoreClusterReloadError {
+    /// Another 2PC transaction is already active.
+    #[error("a core cluster reload is already in flight (update {0})")]
+    AlreadyInFlight(CoreUpdateId),
+    /// Expected participant list exceeds [`MAX_CORE_RELOAD_EXPECTED_NODES`].
+    #[error("expected node count {actual} exceeds limit {limit}")]
+    TooManyExpectedNodes {
+        /// Supplied count.
+        actual: usize,
+        /// Configured cap.
+        limit: usize,
+    },
+    /// Bytecode exceeds [`MAX_CORE_RELOAD_BEAM_BYTES`].
+    #[error("candidate bytecode length {actual} exceeds limit {limit}")]
+    PayloadTooLarge {
+        /// Supplied byte length.
+        actual: usize,
+        /// Configured cap.
+        limit: usize,
+    },
+}
+
+/// Errors encoding or decoding [`CoreClusterReloadMsg`] over `etf_wire`.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum CoreReloadCodecError {
+    /// Atom string exceeds the 255-character OTP limit.
+    #[error("atom name {name:?} exceeds {MAX_CORE_RELOAD_ATOM_CHARS} characters")]
+    AtomTooLong {
+        /// Offending atom string.
+        name: String,
+    },
+    /// Wire payload exceeds [`MAX_CORE_RELOAD_WIRE_BYTES`].
+    #[error("wire payload {actual} bytes exceeds limit {limit}")]
+    WireLimit {
+        /// Actual byte count.
+        actual: usize,
+        /// Limit.
+        limit: usize,
+    },
+    /// Zero-AST `etf_wire` encoding failed.
+    #[error("etf_wire encode failed: {0:?}")]
+    EtfEncode(EtfEncodeErr),
+    /// Zero-AST `etf_wire` decoding failed.
+    #[error("etf_wire decode failed: {0:?}")]
+    EtfDecode(EtfDecodeErr),
+    /// Term is not a recognized 2PC control tuple.
+    #[error("not a core cluster reload message")]
+    NotAClusterReloadMessage,
+    /// Recognized tag with invalid arity or element types.
+    #[error("malformed {tag} message: {detail}")]
+    Malformed {
+        /// Message tag.
+        tag: &'static str,
+        /// Diagnostic detail.
+        detail: &'static str,
+    },
+}
+
+// ============================================================================
+// Zero-AST `etf_wire` Control Message Codec
+// ============================================================================
+
+/// Encodes a [`CoreClusterReloadMsg`] into ETF v131 bytes using
+/// [`DetachedEtfSlab`] and [`dreamvm_core_heap::etf_wire::encode_etf_v131`]
+/// with zero `erly_etf::Term` AST allocation.
+///
+/// # Errors
+///
+/// Returns [`CoreReloadCodecError`] if an atom name exceeds 255 characters,
+/// bytecode exceeds [`MAX_CORE_RELOAD_BEAM_BYTES`], or `etf_wire` encoding fails.
+pub fn encode_core_reload_msg(
+    msg: &CoreClusterReloadMsg,
+    atoms: &AtomTable,
+) -> Result<Vec<u8>, CoreReloadCodecError> {
+    let mut slab = DetachedEtfSlab::new();
+    let intern_checked = |name: &str| -> Result<RawWord, CoreReloadCodecError> {
+        if name.chars().count() > MAX_CORE_RELOAD_ATOM_CHARS {
+            return Err(CoreReloadCodecError::AtomTooLong {
+                name: name.to_owned(),
+            });
+        }
+        Ok(RawWord::atom(atoms.intern(name)))
+    };
+
+    let root = match msg {
+        CoreClusterReloadMsg::Prepare {
+            update_id,
+            module,
+            bytecode,
+            migration_fn,
+        } => {
+            if bytecode.len() > MAX_CORE_RELOAD_BEAM_BYTES {
+                return Err(CoreReloadCodecError::WireLimit {
+                    actual: bytecode.len(),
+                    limit: MAX_CORE_RELOAD_BEAM_BYTES,
+                });
+            }
+            let tag = intern_checked(TAG_PREPARE)?;
+            let id_w = alloc_slab_u64(&mut slab, *update_id);
+            let mod_w = intern_checked(module)?;
+            let bin_w = alloc_slab_binary(&mut slab, bytecode);
+            let mig_w = match migration_fn.as_deref() {
+                Some(name) => intern_checked(name)?,
+                None => RawWord::atom(ATOM_UNDEFINED),
+            };
+            alloc_slab_tuple(&mut slab, &[tag, id_w, mod_w, bin_w, mig_w])
+        }
+        CoreClusterReloadMsg::VoteYes {
+            update_id,
+            from_node,
+        } => {
+            let tag = intern_checked(TAG_PREPARED)?;
+            let id_w = alloc_slab_u64(&mut slab, *update_id);
+            let node_w = intern_checked(from_node)?;
+            let ok_w = RawWord::atom(ATOM_OK);
+            alloc_slab_tuple(&mut slab, &[tag, id_w, node_w, ok_w])
+        }
+        CoreClusterReloadMsg::VoteNo {
+            update_id,
+            from_node,
+            reason,
+        } => {
+            let tag = intern_checked(TAG_PREPARED)?;
+            let id_w = alloc_slab_u64(&mut slab, *update_id);
+            let node_w = intern_checked(from_node)?;
+            let reason_w = intern_checked(reason)?;
+            let err_tuple = alloc_slab_tuple(&mut slab, &[RawWord::atom(ATOM_ERROR), reason_w]);
+            alloc_slab_tuple(&mut slab, &[tag, id_w, node_w, err_tuple])
+        }
+        CoreClusterReloadMsg::Commit { update_id } => {
+            let tag = intern_checked(TAG_COMMIT)?;
+            let id_w = alloc_slab_u64(&mut slab, *update_id);
+            alloc_slab_tuple(&mut slab, &[tag, id_w])
+        }
+        CoreClusterReloadMsg::Abort { update_id } => {
+            let tag = intern_checked(TAG_ABORT)?;
+            let id_w = alloc_slab_u64(&mut slab, *update_id);
+            alloc_slab_tuple(&mut slab, &[tag, id_w])
+        }
+        CoreClusterReloadMsg::RollbackPrepare {
+            update_id,
+            module,
+            migration_fn,
+        } => {
+            let tag = intern_checked(TAG_ROLLBACK_PREPARE)?;
+            let id_w = alloc_slab_u64(&mut slab, *update_id);
+            let mod_w = intern_checked(module)?;
+            let mig_w = match migration_fn.as_deref() {
+                Some(name) => intern_checked(name)?,
+                None => RawWord::atom(ATOM_UNDEFINED),
+            };
+            alloc_slab_tuple(&mut slab, &[tag, id_w, mod_w, mig_w])
+        }
+        CoreClusterReloadMsg::RollbackCommit { update_id } => {
+            let tag = intern_checked(TAG_ROLLBACK_COMMIT)?;
+            let id_w = alloc_slab_u64(&mut slab, *update_id);
+            alloc_slab_tuple(&mut slab, &[tag, id_w])
+        }
+    };
+
+    let nodes = NodeIdentityTable::new();
+    let local_id = VmIdentity::new(atoms, "cluster_codec@localhost", 1);
+    let tr = slab.as_turn_read();
+    encode_etf_v131(
+        &tr,
+        root,
+        atoms,
+        &nodes,
+        &local_id,
+        EtfEncodeOpts::default(),
+    )
+    .map_err(CoreReloadCodecError::EtfEncode)
+}
+
+/// Decodes ETF v131 wire bytes into a [`CoreClusterReloadMsg`] directly via
+/// [`DetachedEtfSlab`] and `TurnRead` with zero `erly_etf::Term` ASTs.
+///
+/// # Errors
+///
+/// Returns [`CoreReloadCodecError`] if `bytes` exceeds
+/// [`MAX_CORE_RELOAD_WIRE_BYTES`], fails `etf_wire` decoding, or does not match
+/// a recognized control tuple shape.
+pub fn decode_core_reload_msg(
+    bytes: &[u8],
+    atoms: &AtomTable,
+) -> Result<CoreClusterReloadMsg, CoreReloadCodecError> {
+    if bytes.len() > MAX_CORE_RELOAD_WIRE_BYTES {
+        return Err(CoreReloadCodecError::WireLimit {
+            actual: bytes.len(),
+            limit: MAX_CORE_RELOAD_WIRE_BYTES,
+        });
+    }
+    let nodes = NodeIdentityTable::new();
+    let local_id = VmIdentity::new(atoms, "cluster_codec@localhost", 1);
+    let opts = EtfDecodeOpts {
+        safe: false,
+        used: false,
+        max_bytes: MAX_CORE_RELOAD_WIRE_BYTES,
+        max_containers: 4096,
+    };
+    let (slab, _) = decode_etf_v131_to_detached(bytes, atoms, &nodes, &local_id, opts)
+        .map_err(CoreReloadCodecError::EtfDecode)?;
+    let tr = slab.as_turn_read();
+    let elems =
+        read_tuple_elems(&tr, slab.root).ok_or(CoreReloadCodecError::NotAClusterReloadMessage)?;
+    let first = elems
+        .first()
+        .copied()
+        .ok_or(CoreReloadCodecError::NotAClusterReloadMessage)?;
+    let tag_id = first
+        .as_atom()
+        .ok_or(CoreReloadCodecError::NotAClusterReloadMessage)?;
+    let tag = atoms
+        .resolve(tag_id)
+        .ok_or(CoreReloadCodecError::NotAClusterReloadMessage)?;
+
+    match tag.as_str() {
+        TAG_PREPARE => {
+            if elems.len() != 5 {
+                return Err(CoreReloadCodecError::Malformed {
+                    tag: TAG_PREPARE,
+                    detail: "expected 5-tuple {tag, id, module, bytecode, migration}",
+                });
+            }
+            let e1 = elems
+                .get(1)
+                .copied()
+                .ok_or(CoreReloadCodecError::Malformed {
+                    tag: TAG_PREPARE,
+                    detail: "missing update_id",
+                })?;
+            let e2 = elems
+                .get(2)
+                .copied()
+                .ok_or(CoreReloadCodecError::Malformed {
+                    tag: TAG_PREPARE,
+                    detail: "missing module",
+                })?;
+            let e3 = elems
+                .get(3)
+                .copied()
+                .ok_or(CoreReloadCodecError::Malformed {
+                    tag: TAG_PREPARE,
+                    detail: "missing bytecode",
+                })?;
+            let e4 = elems
+                .get(4)
+                .copied()
+                .ok_or(CoreReloadCodecError::Malformed {
+                    tag: TAG_PREPARE,
+                    detail: "missing migration_fn",
+                })?;
+            let update_id = decode_word_u64(&tr, e1, TAG_PREPARE)?;
+            let module = decode_word_atom(&tr, atoms, e2, TAG_PREPARE, "module")?;
+            let bytecode = decode_word_binary(&tr, e3, TAG_PREPARE)?;
+            let mig_atom = decode_word_atom(&tr, atoms, e4, TAG_PREPARE, "migration_fn")?;
+            let migration_fn = if mig_atom == "undefined" {
+                None
+            } else {
+                Some(mig_atom)
+            };
+            Ok(CoreClusterReloadMsg::Prepare {
+                update_id,
+                module,
+                bytecode,
+                migration_fn,
+            })
+        }
+        TAG_PREPARED => {
+            if elems.len() != 4 {
+                return Err(CoreReloadCodecError::Malformed {
+                    tag: TAG_PREPARED,
+                    detail: "expected 4-tuple {tag, id, from_node, result}",
+                });
+            }
+            let e1 = elems
+                .get(1)
+                .copied()
+                .ok_or(CoreReloadCodecError::Malformed {
+                    tag: TAG_PREPARED,
+                    detail: "missing update_id",
+                })?;
+            let e2 = elems
+                .get(2)
+                .copied()
+                .ok_or(CoreReloadCodecError::Malformed {
+                    tag: TAG_PREPARED,
+                    detail: "missing from_node",
+                })?;
+            let e3 = elems
+                .get(3)
+                .copied()
+                .ok_or(CoreReloadCodecError::Malformed {
+                    tag: TAG_PREPARED,
+                    detail: "missing result",
+                })?;
+            let update_id = decode_word_u64(&tr, e1, TAG_PREPARED)?;
+            let from_node = decode_word_atom(&tr, atoms, e2, TAG_PREPARED, "from_node")?;
+            if let Some(atom_id) = e3.as_atom() {
+                let s = atoms
+                    .resolve(atom_id)
+                    .ok_or(CoreReloadCodecError::Malformed {
+                        tag: TAG_PREPARED,
+                        detail: "unresolvable result atom",
+                    })?;
+                if s == "ok" {
+                    return Ok(CoreClusterReloadMsg::VoteYes {
+                        update_id,
+                        from_node,
+                    });
+                }
+                return Err(CoreReloadCodecError::Malformed {
+                    tag: TAG_PREPARED,
+                    detail: "result atom must be `ok`",
+                });
+            }
+            let Some(res_elems) = read_tuple_elems(&tr, e3) else {
+                return Err(CoreReloadCodecError::Malformed {
+                    tag: TAG_PREPARED,
+                    detail: "result must be `ok` or `{error, Reason}`",
+                });
+            };
+            if res_elems.len() != 2 {
+                return Err(CoreReloadCodecError::Malformed {
+                    tag: TAG_PREPARED,
+                    detail: "error result must be 2-tuple {error, Reason}",
+                });
+            }
+            let tag_ok = res_elems
+                .first()
+                .and_then(|w| w.as_atom())
+                .and_then(|id| atoms.resolve(id))
+                .is_some_and(|s| s == "error");
+            if !tag_ok {
+                return Err(CoreReloadCodecError::Malformed {
+                    tag: TAG_PREPARED,
+                    detail: "result tuple must be tagged `error`",
+                });
+            }
+            let reason = res_elems
+                .get(1)
+                .and_then(|w| w.as_atom())
+                .and_then(|id| atoms.resolve(id))
+                .unwrap_or_else(|| "remote_error".to_owned());
+            Ok(CoreClusterReloadMsg::VoteNo {
+                update_id,
+                from_node,
+                reason,
+            })
+        }
+        TAG_COMMIT => {
+            let update_id = decode_unary_u64(&tr, elems, TAG_COMMIT)?;
+            Ok(CoreClusterReloadMsg::Commit { update_id })
+        }
+        TAG_ABORT => {
+            let update_id = decode_unary_u64(&tr, elems, TAG_ABORT)?;
+            Ok(CoreClusterReloadMsg::Abort { update_id })
+        }
+        TAG_ROLLBACK_PREPARE => {
+            if elems.len() != 4 {
+                return Err(CoreReloadCodecError::Malformed {
+                    tag: TAG_ROLLBACK_PREPARE,
+                    detail: "expected 4-tuple {tag, id, module, migration}",
+                });
+            }
+            let e1 = elems
+                .get(1)
+                .copied()
+                .ok_or(CoreReloadCodecError::Malformed {
+                    tag: TAG_ROLLBACK_PREPARE,
+                    detail: "missing update_id",
+                })?;
+            let e2 = elems
+                .get(2)
+                .copied()
+                .ok_or(CoreReloadCodecError::Malformed {
+                    tag: TAG_ROLLBACK_PREPARE,
+                    detail: "missing module",
+                })?;
+            let e3 = elems
+                .get(3)
+                .copied()
+                .ok_or(CoreReloadCodecError::Malformed {
+                    tag: TAG_ROLLBACK_PREPARE,
+                    detail: "missing migration_fn",
+                })?;
+            let update_id = decode_word_u64(&tr, e1, TAG_ROLLBACK_PREPARE)?;
+            let module = decode_word_atom(&tr, atoms, e2, TAG_ROLLBACK_PREPARE, "module")?;
+            let mig_atom = decode_word_atom(&tr, atoms, e3, TAG_ROLLBACK_PREPARE, "migration_fn")?;
+            let migration_fn = if mig_atom == "undefined" {
+                None
+            } else {
+                Some(mig_atom)
+            };
+            Ok(CoreClusterReloadMsg::RollbackPrepare {
+                update_id,
+                module,
+                migration_fn,
+            })
+        }
+        TAG_ROLLBACK_COMMIT => {
+            let update_id = decode_unary_u64(&tr, elems, TAG_ROLLBACK_COMMIT)?;
+            Ok(CoreClusterReloadMsg::RollbackCommit { update_id })
+        }
+        _ => Err(CoreReloadCodecError::NotAClusterReloadMessage),
+    }
+}
+
+fn alloc_slab_u64(slab: &mut DetachedEtfSlab, value: u64) -> RawWord {
+    if let Ok(signed) = i64::try_from(value)
+        && let Some(sm) = RawWord::try_from_i64(signed)
+    {
+        return sm;
+    }
+    let idx = slab.words.len();
+    slab.words.push(RawWord::big_int_header(false, 1));
+    slab.words.push(RawWord(value));
+    RawWord::direct(TAG_BOXED, SPACE_DETACHED, idx)
+}
+
+fn alloc_slab_binary(slab: &mut DetachedEtfSlab, bytes: &[u8]) -> RawWord {
+    if bytes.len() <= 64 {
+        let idx = slab.words.len();
+        slab.words.push(RawWord::heap_bin_header(bytes.len()));
+        pack_bytes_le_into_proc_vec(&mut slab.words, bytes);
+        RawWord::direct(TAG_BOXED, SPACE_DETACHED, idx)
+    } else {
+        let bin_id = slab.bins.alloc_shared_bytes(bytes);
+        let idx = slab.words.len();
+        slab.words.push(RawWord::refc_bin_header(bytes.len()));
+        slab.words.push(RawWord(bin_id as u64));
+        RawWord::direct(TAG_BOXED, SPACE_DETACHED, idx)
+    }
+}
+
+fn alloc_slab_tuple(slab: &mut DetachedEtfSlab, elems: &[RawWord]) -> RawWord {
+    if elems.is_empty() {
+        return RawWord::EMPTY_TUPLE;
+    }
+    let idx = slab.words.len();
+    slab.words.push(RawWord::tuple_header(elems.len()));
+    slab.words.extend_from_slice(elems);
+    RawWord::direct(TAG_TUPLE, SPACE_DETACHED, idx)
+}
+
+fn read_tuple_elems(src: &impl RawWordSource, word: RawWord) -> Option<&[RawWord]> {
+    if word == RawWord::EMPTY_TUPLE {
+        return Some(&[]);
+    }
+    let tail = src.read_tail(word, TAG_TUPLE)?;
+    let hdr = tail.first()?.0;
+    let arity = RawWord::header_payload(hdr);
+    tail.get(1..1 + arity)
+}
+
+fn decode_unary_u64(
+    src: &impl RawWordSource,
+    elems: &[RawWord],
+    tag: &'static str,
+) -> Result<u64, CoreReloadCodecError> {
+    if elems.len() != 2 {
+        return Err(CoreReloadCodecError::Malformed {
+            tag,
+            detail: "expected 2-tuple {tag, id}",
+        });
+    }
+    let id_w = elems
+        .get(1)
+        .copied()
+        .ok_or(CoreReloadCodecError::Malformed {
+            tag,
+            detail: "missing update_id",
+        })?;
+    decode_word_u64(src, id_w, tag)
+}
+
+fn decode_word_u64(
+    src: &impl RawWordSource,
+    word: RawWord,
+    tag: &'static str,
+) -> Result<u64, CoreReloadCodecError> {
+    if let Some(v) = word.as_small() {
+        return u64::try_from(v).map_err(|_| CoreReloadCodecError::Malformed {
+            tag,
+            detail: "update id must be non-negative",
+        });
+    }
+    let Some(tail) = src.read_tail(word, TAG_BOXED) else {
+        return Err(CoreReloadCodecError::Malformed {
+            tag,
+            detail: "update id must be an integer",
+        });
+    };
+    let Some(&hdr_w) = tail.first() else {
+        return Err(CoreReloadCodecError::Malformed {
+            tag,
+            detail: "truncated bigint",
+        });
+    };
+    let hdr = hdr_w.0;
+    if (hdr & HDR_SUBTAG_MASK) != HDR_BIG_INT {
+        return Err(CoreReloadCodecError::Malformed {
+            tag,
+            detail: "update id must be an integer",
+        });
+    }
+    let is_neg = ((hdr >> 7) & 1) != 0;
+    let limb_count = RawWord::header_payload(hdr);
+    if is_neg || limb_count != 1 {
+        return Err(CoreReloadCodecError::Malformed {
+            tag,
+            detail: "update id out of u64 range",
+        });
+    }
+    let limb = tail.get(1).ok_or(CoreReloadCodecError::Malformed {
+        tag,
+        detail: "missing bigint limb",
+    })?;
+    Ok(limb.0)
+}
+
+fn decode_word_atom(
+    _src: &impl RawWordSource,
+    atoms: &AtomTable,
+    word: RawWord,
+    tag: &'static str,
+    field: &'static str,
+) -> Result<String, CoreReloadCodecError> {
+    let Some(id) = word.as_atom() else {
+        return Err(CoreReloadCodecError::Malformed { tag, detail: field });
+    };
+    atoms
+        .resolve(id)
+        .ok_or(CoreReloadCodecError::Malformed { tag, detail: field })
+}
+
+fn decode_word_binary(
+    src: &impl RawWordSource,
+    word: RawWord,
+    tag: &'static str,
+) -> Result<Vec<u8>, CoreReloadCodecError> {
+    let Some(tail) = src.read_tail(word, TAG_BOXED) else {
+        return Err(CoreReloadCodecError::Malformed {
+            tag,
+            detail: "bytecode element must be a binary",
+        });
+    };
+    let Some(&hdr_w) = tail.first() else {
+        return Err(CoreReloadCodecError::Malformed {
+            tag,
+            detail: "truncated binary header",
+        });
+    };
+    let hdr = hdr_w.0;
+    match hdr & HDR_SUBTAG_MASK {
+        HDR_HEAP_BIN => {
+            let byte_len = RawWord::header_payload(hdr);
+            if byte_len > MAX_CORE_RELOAD_BEAM_BYTES {
+                return Err(CoreReloadCodecError::WireLimit {
+                    actual: byte_len,
+                    limit: MAX_CORE_RELOAD_BEAM_BYTES,
+                });
+            }
+            let data_words = byte_len.div_ceil(8);
+            let words = tail
+                .get(1..1 + data_words)
+                .ok_or(CoreReloadCodecError::Malformed {
+                    tag,
+                    detail: "truncated heap binary",
+                })?;
+            let mut out = Vec::with_capacity(byte_len);
+            let mut remaining = byte_len;
+            for w in words {
+                let take = remaining.min(8);
+                let le = w.0.to_le_bytes();
+                if let Some(slice) = le.get(..take) {
+                    out.extend_from_slice(slice);
+                }
+                remaining -= take;
+            }
+            Ok(out)
+        }
+        HDR_REFC_BIN => {
+            let byte_len = RawWord::header_payload(hdr);
+            if byte_len > MAX_CORE_RELOAD_BEAM_BYTES {
+                return Err(CoreReloadCodecError::WireLimit {
+                    actual: byte_len,
+                    limit: MAX_CORE_RELOAD_BEAM_BYTES,
+                });
+            }
+            let bin_id = tail
+                .get(1)
+                .ok_or(CoreReloadCodecError::Malformed {
+                    tag,
+                    detail: "missing refc bin id",
+                })?
+                .0 as u32;
+            let slice =
+                src.read_bin_slice(bin_id, byte_len)
+                    .ok_or(CoreReloadCodecError::Malformed {
+                        tag,
+                        detail: "missing refc bin payload",
+                    })?;
+            Ok(slice.to_vec())
+        }
+        _ => Err(CoreReloadCodecError::Malformed {
+            tag,
+            detail: "bytecode element must be a binary",
+        }),
+    }
+}
+
+// ============================================================================
+// Pure Sans-IO 2PC State Machine (`CoreClusterReload`)
+// ============================================================================
+
+#[derive(Debug, Clone)]
+enum StagedKind {
+    Forward {
+        bytecode: Vec<u8>,
+        md5: [u8; 16],
+        insn_count: u32,
+    },
+    Rollback,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StagedKindTag {
+    Forward,
+    Rollback,
+}
+
+#[derive(Debug, Clone)]
+struct Staged {
+    module: String,
+    migration_fn: Option<String>,
+    kind: StagedKind,
+    coordinator: String,
+}
+
+impl Staged {
+    const fn kind_tag(&self) -> StagedKindTag {
+        match self.kind {
+            StagedKind::Forward { .. } => StagedKindTag::Forward,
+            StagedKind::Rollback => StagedKindTag::Rollback,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CoordKind {
+    Forward,
+    Rollback,
+}
+
+#[derive(Debug)]
+enum Phase {
+    Idle,
+    Coordinating {
+        update_id: CoreUpdateId,
+        kind: CoordKind,
+        expected: HashSet<String>,
+        votes_yes: HashSet<String>,
+    },
+    Prepared {
+        update_id: CoreUpdateId,
+        staged: Staged,
+        deadline: Option<Instant>,
+    },
+}
+
+/// Pure sans-IO 2PC cluster reload state machine backed by
+/// [`dreamvm_core_code::beam_loader::load_beam_module`] for prepare-time validation.
+pub struct CoreClusterReload {
+    local_node: String,
+    config: CoreClusterReloadConfig,
+    phase: Phase,
+    aborted_locally: Vec<(CoreUpdateId, String)>,
+}
+
+impl CoreClusterReload {
+    /// Creates an idle [`CoreClusterReload`] state machine for `local_node`.
+    #[must_use]
+    pub fn new(local_node: impl Into<String>, config: CoreClusterReloadConfig) -> Self {
+        Self {
+            local_node: local_node.into(),
+            config,
+            phase: Phase::Idle,
+            aborted_locally: Vec::new(),
+        }
+    }
+
+    /// Returns `true` when no 2PC update is currently active.
+    #[must_use]
+    pub const fn is_idle(&self) -> bool {
+        matches!(self.phase, Phase::Idle)
+    }
+
+    /// Returns the active role, or `None` when idle.
+    #[must_use]
+    pub const fn role(&self) -> Option<CoreReloadRole> {
+        match self.phase {
+            Phase::Idle => None,
+            Phase::Coordinating { .. } => Some(CoreReloadRole::Coordinator),
+            Phase::Prepared { .. } => Some(CoreReloadRole::Participant),
+        }
+    }
+
+    /// Initiates a forward cluster-wide hot reload as coordinator.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreClusterReloadError`] when another update is in flight,
+    /// `expected` exceeds [`MAX_CORE_RELOAD_EXPECTED_NODES`], or `bytecode`
+    /// exceeds [`MAX_CORE_RELOAD_BEAM_BYTES`].
+    pub fn submit(
+        &mut self,
+        update_id: CoreUpdateId,
+        module: impl Into<String>,
+        bytecode: Vec<u8>,
+        migration_fn: Option<String>,
+        expected: Vec<String>,
+    ) -> Result<Vec<CoreClusterReloadAction>, CoreClusterReloadError> {
+        if let Some(in_flight) = self.in_flight_id() {
+            return Err(CoreClusterReloadError::AlreadyInFlight(in_flight));
+        }
+        if expected.len() > MAX_CORE_RELOAD_EXPECTED_NODES {
+            return Err(CoreClusterReloadError::TooManyExpectedNodes {
+                actual: expected.len(),
+                limit: MAX_CORE_RELOAD_EXPECTED_NODES,
+            });
+        }
+        if bytecode.len() > MAX_CORE_RELOAD_BEAM_BYTES {
+            return Err(CoreClusterReloadError::PayloadTooLarge {
+                actual: bytecode.len(),
+                limit: MAX_CORE_RELOAD_BEAM_BYTES,
+            });
+        }
+        let prepare = CoreClusterReloadAction::Broadcast {
+            msg: CoreClusterReloadMsg::Prepare {
+                update_id,
+                module: module.into(),
+                bytecode,
+                migration_fn,
+            },
+        };
+        Ok(self.begin_coordinating(update_id, CoordKind::Forward, expected, prepare))
+    }
+
+    /// Initiates a reverse-2PC rollback across the cluster as coordinator.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreClusterReloadError`] when another update is in flight or
+    /// `expected` exceeds [`MAX_CORE_RELOAD_EXPECTED_NODES`].
+    pub fn submit_rollback(
+        &mut self,
+        update_id: CoreUpdateId,
+        module: impl Into<String>,
+        migration_fn: Option<String>,
+        expected: Vec<String>,
+    ) -> Result<Vec<CoreClusterReloadAction>, CoreClusterReloadError> {
+        if let Some(in_flight) = self.in_flight_id() {
+            return Err(CoreClusterReloadError::AlreadyInFlight(in_flight));
+        }
+        if expected.len() > MAX_CORE_RELOAD_EXPECTED_NODES {
+            return Err(CoreClusterReloadError::TooManyExpectedNodes {
+                actual: expected.len(),
+                limit: MAX_CORE_RELOAD_EXPECTED_NODES,
+            });
+        }
+        let prepare = CoreClusterReloadAction::Broadcast {
+            msg: CoreClusterReloadMsg::RollbackPrepare {
+                update_id,
+                module: module.into(),
+                migration_fn,
+            },
+        };
+        Ok(self.begin_coordinating(update_id, CoordKind::Rollback, expected, prepare))
+    }
+
+    /// Processes an inbound [`CoreClusterReloadMsg`] authenticated as sent by `from_node`.
+    pub fn on_message(
+        &mut self,
+        msg: CoreClusterReloadMsg,
+        from_node: &str,
+        now: Instant,
+        slot: CoreSlotStatus,
+    ) -> Vec<CoreClusterReloadAction> {
+        match msg {
+            CoreClusterReloadMsg::Prepare {
+                update_id,
+                module,
+                bytecode,
+                migration_fn,
+            } => self.on_prepare(
+                update_id,
+                module,
+                bytecode,
+                migration_fn,
+                from_node,
+                now,
+                slot,
+            ),
+            CoreClusterReloadMsg::VoteYes {
+                update_id,
+                from_node: replier,
+            } => {
+                if replier != from_node {
+                    Vec::new()
+                } else {
+                    self.on_vote(update_id, from_node, None)
+                }
+            }
+            CoreClusterReloadMsg::VoteNo {
+                update_id,
+                from_node: replier,
+                reason,
+            } => {
+                if replier != from_node {
+                    Vec::new()
+                } else {
+                    self.on_vote(update_id, from_node, Some(reason))
+                }
+            }
+            CoreClusterReloadMsg::Commit { update_id } => self.on_commit(update_id, from_node),
+            CoreClusterReloadMsg::Abort { update_id } => self.on_abort(update_id, from_node),
+            CoreClusterReloadMsg::RollbackPrepare {
+                update_id,
+                module,
+                migration_fn,
+            } => self.on_rollback_prepare(update_id, module, migration_fn, from_node, now, slot),
+            CoreClusterReloadMsg::RollbackCommit { update_id } => {
+                self.on_rollback_commit(update_id, from_node)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn on_prepare(
+        &mut self,
+        update_id: CoreUpdateId,
+        module: String,
+        bytecode: Vec<u8>,
+        migration_fn: Option<String>,
+        coordinator_node: &str,
+        now: Instant,
+        slot: CoreSlotStatus,
+    ) -> Vec<CoreClusterReloadAction> {
+        if let Some(in_flight) = self.in_flight_id() {
+            if in_flight != update_id {
+                return vec![self.reply_no(
+                    update_id,
+                    coordinator_node,
+                    "busy_with_another_update",
+                )];
+            }
+            return if self.is_exact_forward_replay(
+                update_id,
+                &module,
+                &bytecode,
+                migration_fn.as_deref(),
+                coordinator_node,
+            ) {
+                vec![self.reply_yes(update_id, coordinator_node)]
+            } else {
+                Vec::new()
+            };
+        }
+
+        if slot == CoreSlotStatus::Blocked {
+            return vec![self.reply_no(update_id, coordinator_node, "not_purged")];
+        }
+        if bytecode.is_empty() || bytecode.len() > MAX_CORE_RELOAD_BEAM_BYTES {
+            return vec![self.reply_no(update_id, coordinator_node, "invalid_bytecode_size")];
+        }
+
+        let validation_atoms = AtomTable::with_bootstrap();
+        match load_beam_module(&bytecode, &validation_atoms) {
+            Ok(code_mod) => {
+                let Some(decoded_name) = validation_atoms.resolve(code_mod.name_atom) else {
+                    return vec![self.reply_no(update_id, coordinator_node, "decode_failed")];
+                };
+                if decoded_name != module {
+                    return vec![self.reply_no(
+                        update_id,
+                        coordinator_node,
+                        "module_name_mismatch",
+                    )];
+                }
+                let md5 = code_mod.md5;
+                let insn_count = u32::try_from(code_mod.insns.len()).unwrap_or(u32::MAX);
+                let staged = Staged {
+                    module,
+                    migration_fn,
+                    kind: StagedKind::Forward {
+                        bytecode,
+                        md5,
+                        insn_count,
+                    },
+                    coordinator: coordinator_node.to_owned(),
+                };
+                self.phase = Phase::Prepared {
+                    update_id,
+                    staged,
+                    deadline: now.checked_add(self.config.prepare_timeout),
+                };
+                vec![self.reply_yes(update_id, coordinator_node)]
+            }
+            Err(_) => vec![self.reply_no(update_id, coordinator_node, "decode_failed")],
+        }
+    }
+
+    fn on_rollback_prepare(
+        &mut self,
+        update_id: CoreUpdateId,
+        module: String,
+        migration_fn: Option<String>,
+        coordinator_node: &str,
+        now: Instant,
+        slot: CoreSlotStatus,
+    ) -> Vec<CoreClusterReloadAction> {
+        if let Some(in_flight) = self.in_flight_id() {
+            if in_flight != update_id {
+                return vec![self.reply_no(
+                    update_id,
+                    coordinator_node,
+                    "busy_with_another_update",
+                )];
+            }
+            return if self.is_exact_rollback_replay(
+                update_id,
+                &module,
+                migration_fn.as_deref(),
+                coordinator_node,
+            ) {
+                vec![self.reply_yes(update_id, coordinator_node)]
+            } else {
+                Vec::new()
+            };
+        }
+
+        if slot == CoreSlotStatus::Blocked {
+            return vec![
+                CoreClusterReloadAction::ReverseMigrationFailed {
+                    update_id,
+                    module,
+                    reason: "no_reverse_migration".to_owned(),
+                },
+                self.reply_no(update_id, coordinator_node, "no_reverse_migration"),
+            ];
+        }
+
+        let staged = Staged {
+            module,
+            migration_fn,
+            kind: StagedKind::Rollback,
+            coordinator: coordinator_node.to_owned(),
+        };
+        self.phase = Phase::Prepared {
+            update_id,
+            staged,
+            deadline: now.checked_add(self.config.prepare_timeout),
+        };
+        vec![self.reply_yes(update_id, coordinator_node)]
+    }
+
+    fn on_vote(
+        &mut self,
+        update_id: CoreUpdateId,
+        replier: &str,
+        no_reason: Option<String>,
+    ) -> Vec<CoreClusterReloadAction> {
+        let Phase::Coordinating {
+            update_id: coord_id,
+            kind,
+            expected,
+            votes_yes,
+        } = &mut self.phase
+        else {
+            return Vec::new();
+        };
+        if *coord_id != update_id || !expected.contains(replier) {
+            return Vec::new();
+        }
+        let kind = *kind;
+        if let Some(_reason) = no_reason {
+            self.phase = Phase::Idle;
+            return vec![
+                CoreClusterReloadAction::Broadcast {
+                    msg: CoreClusterReloadMsg::Abort { update_id },
+                },
+                CoreClusterReloadAction::Rollback { update_id },
+            ];
+        }
+
+        votes_yes.insert(replier.to_owned());
+        if votes_yes.len() == expected.len() {
+            self.phase = Phase::Idle;
+            let msg = match kind {
+                CoordKind::Forward => CoreClusterReloadMsg::Commit { update_id },
+                CoordKind::Rollback => CoreClusterReloadMsg::RollbackCommit { update_id },
+            };
+            vec![CoreClusterReloadAction::Broadcast { msg }]
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn on_commit(
+        &mut self,
+        update_id: CoreUpdateId,
+        coordinator_node: &str,
+    ) -> Vec<CoreClusterReloadAction> {
+        let Some(staged) =
+            self.take_prepared_for(update_id, StagedKindTag::Forward, coordinator_node)
+        else {
+            if let Some(pos) = self
+                .aborted_locally
+                .iter()
+                .position(|(id, coord)| *id == update_id && coord == coordinator_node)
+            {
+                self.aborted_locally.remove(pos);
+                return vec![CoreClusterReloadAction::Divergence { update_id }];
+            }
+            return Vec::new();
+        };
+        let StagedKind::Forward {
+            bytecode,
+            md5,
+            insn_count,
+        } = staged.kind
+        else {
+            return Vec::new();
+        };
+        vec![
+            CoreClusterReloadAction::Commit {
+                module: staged.module.clone(),
+                bytecode,
+                md5,
+                insn_count,
+                migration_fn: staged.migration_fn.clone(),
+            },
+            CoreClusterReloadAction::DriveCodeChange {
+                module: staged.module,
+                migration_fn: staged.migration_fn,
+                direction: CoreCodeChangeDirection::Up,
+            },
+        ]
+    }
+
+    fn on_rollback_commit(
+        &mut self,
+        update_id: CoreUpdateId,
+        coordinator_node: &str,
+    ) -> Vec<CoreClusterReloadAction> {
+        let Some(staged) =
+            self.take_prepared_for(update_id, StagedKindTag::Rollback, coordinator_node)
+        else {
+            if let Some(pos) = self
+                .aborted_locally
+                .iter()
+                .position(|(id, coord)| *id == update_id && coord == coordinator_node)
+            {
+                self.aborted_locally.remove(pos);
+                return vec![CoreClusterReloadAction::Divergence { update_id }];
+            }
+            return Vec::new();
+        };
+        vec![
+            CoreClusterReloadAction::RollbackCommit {
+                module: staged.module.clone(),
+                migration_fn: staged.migration_fn.clone(),
+            },
+            CoreClusterReloadAction::DriveCodeChange {
+                module: staged.module,
+                migration_fn: staged.migration_fn,
+                direction: CoreCodeChangeDirection::Down,
+            },
+        ]
+    }
+
+    fn take_prepared_for(
+        &mut self,
+        update_id: CoreUpdateId,
+        want: StagedKindTag,
+        coordinator_node: &str,
+    ) -> Option<Staged> {
+        let matches = matches!(
+            &self.phase,
+            Phase::Prepared { update_id: id, staged, .. }
+                if *id == update_id
+                    && staged.kind_tag() == want
+                    && staged.coordinator == coordinator_node
+        );
+        if !matches {
+            return None;
+        }
+        match std::mem::replace(&mut self.phase, Phase::Idle) {
+            Phase::Prepared { staged, .. } => Some(staged),
+            _ => None,
+        }
+    }
+
+    fn on_abort(
+        &mut self,
+        update_id: CoreUpdateId,
+        coordinator_node: &str,
+    ) -> Vec<CoreClusterReloadAction> {
+        if let Some(pos) = self
+            .aborted_locally
+            .iter()
+            .position(|(id, coord)| *id == update_id && coord == coordinator_node)
+        {
+            self.aborted_locally.remove(pos);
+        }
+        match &self.phase {
+            Phase::Prepared {
+                update_id: id,
+                staged,
+                ..
+            } if *id == update_id && staged.coordinator == coordinator_node => {
+                self.phase = Phase::Idle;
+                vec![CoreClusterReloadAction::Rollback { update_id }]
+            }
+            Phase::Coordinating { update_id: id, .. }
+                if *id == update_id && self.local_node == coordinator_node =>
+            {
+                self.phase = Phase::Idle;
+                vec![CoreClusterReloadAction::Rollback { update_id }]
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// Reacts to a peer node disconnect (`nodedown`), aborting coordinator
+    /// tallies or self-aborting participants whose coordinator went down.
+    pub fn on_nodedown(&mut self, down_node: &str) -> Vec<CoreClusterReloadAction> {
+        match &self.phase {
+            Phase::Coordinating {
+                update_id,
+                expected,
+                ..
+            } => {
+                let update_id = *update_id;
+                if expected.contains(down_node) {
+                    self.phase = Phase::Idle;
+                    vec![
+                        CoreClusterReloadAction::Broadcast {
+                            msg: CoreClusterReloadMsg::Abort { update_id },
+                        },
+                        CoreClusterReloadAction::Rollback { update_id },
+                    ]
+                } else {
+                    Vec::new()
+                }
+            }
+            Phase::Prepared {
+                update_id, staged, ..
+            } => {
+                if staged.coordinator == down_node {
+                    let update_id = *update_id;
+                    let coordinator = staged.coordinator.clone();
+                    self.record_aborted_locally(update_id, coordinator);
+                    self.phase = Phase::Idle;
+                    vec![CoreClusterReloadAction::Rollback { update_id }]
+                } else {
+                    Vec::new()
+                }
+            }
+            Phase::Idle => Vec::new(),
+        }
+    }
+
+    /// Advances monotonic time and fires bounded-prepare self-abort if expired.
+    pub fn tick(&mut self, now: Instant) -> Vec<CoreClusterReloadAction> {
+        if let Phase::Prepared {
+            update_id,
+            staged,
+            deadline,
+        } = &self.phase
+            && deadline.is_some_and(|dl| now >= dl)
+        {
+            let update_id = *update_id;
+            let coordinator = staged.coordinator.clone();
+            self.record_aborted_locally(update_id, coordinator);
+            self.phase = Phase::Idle;
+            return vec![CoreClusterReloadAction::Rollback { update_id }];
+        }
+        Vec::new()
+    }
+
+    fn record_aborted_locally(&mut self, update_id: CoreUpdateId, coordinator: String) {
+        if self.aborted_locally.len() >= MAX_CORE_RELOAD_ABORTED_HISTORY {
+            let _ = self.aborted_locally.remove(0);
+        }
+        self.aborted_locally.push((update_id, coordinator));
+    }
+
+    fn begin_coordinating(
+        &mut self,
+        update_id: CoreUpdateId,
+        kind: CoordKind,
+        expected: Vec<String>,
+        prepare: CoreClusterReloadAction,
+    ) -> Vec<CoreClusterReloadAction> {
+        let expected: HashSet<String> = expected.into_iter().collect();
+        if expected.is_empty() {
+            self.phase = Phase::Idle;
+            let commit = match kind {
+                CoordKind::Forward => CoreClusterReloadMsg::Commit { update_id },
+                CoordKind::Rollback => CoreClusterReloadMsg::RollbackCommit { update_id },
+            };
+            return vec![prepare, CoreClusterReloadAction::Broadcast { msg: commit }];
+        }
+        self.phase = Phase::Coordinating {
+            update_id,
+            kind,
+            expected,
+            votes_yes: HashSet::new(),
+        };
+        vec![prepare]
+    }
+
+    const fn in_flight_id(&self) -> Option<CoreUpdateId> {
+        match &self.phase {
+            Phase::Idle => None,
+            Phase::Coordinating { update_id, .. } | Phase::Prepared { update_id, .. } => {
+                Some(*update_id)
+            }
+        }
+    }
+
+    fn is_exact_forward_replay(
+        &self,
+        update_id: CoreUpdateId,
+        module: &str,
+        bytecode: &[u8],
+        migration_fn: Option<&str>,
+        coordinator_node: &str,
+    ) -> bool {
+        matches!(
+            &self.phase,
+            Phase::Prepared {
+                update_id: id,
+                staged: Staged {
+                    module: staged_module,
+                    migration_fn: staged_migration,
+                    kind: StagedKind::Forward { bytecode: staged_bytecode, .. },
+                    coordinator,
+                },
+                ..
+            } if *id == update_id
+                && staged_module == module
+                && staged_migration.as_deref() == migration_fn
+                && staged_bytecode == bytecode
+                && coordinator == coordinator_node
+        )
+    }
+
+    fn is_exact_rollback_replay(
+        &self,
+        update_id: CoreUpdateId,
+        module: &str,
+        migration_fn: Option<&str>,
+        coordinator_node: &str,
+    ) -> bool {
+        matches!(
+            &self.phase,
+            Phase::Prepared {
+                update_id: id,
+                staged: Staged {
+                    module: staged_module,
+                    migration_fn: staged_migration,
+                    kind: StagedKind::Rollback,
+                    coordinator,
+                },
+                ..
+            } if *id == update_id
+                && staged_module == module
+                && staged_migration.as_deref() == migration_fn
+                && coordinator == coordinator_node
+        )
+    }
+
+    fn reply_yes(
+        &self,
+        update_id: CoreUpdateId,
+        coordinator_node: &str,
+    ) -> CoreClusterReloadAction {
+        CoreClusterReloadAction::ReplyToCoordinator {
+            coordinator_node: coordinator_node.to_owned(),
+            msg: CoreClusterReloadMsg::VoteYes {
+                update_id,
+                from_node: self.local_node.clone(),
+            },
+        }
+    }
+
+    fn reply_no(
+        &self,
+        update_id: CoreUpdateId,
+        coordinator_node: &str,
+        reason: &str,
+    ) -> CoreClusterReloadAction {
+        CoreClusterReloadAction::ReplyToCoordinator {
+            coordinator_node: coordinator_node.to_owned(),
+            msg: CoreClusterReloadMsg::VoteNo {
+                update_id,
+                from_node: self.local_node.clone(),
+                reason: reason.to_owned(),
+            },
+        }
+    }
+}
+
+// ============================================================================
+// `dreamvm_core_code::CodeServer` Driver, Purge Gate, & Canary/Epoch Tracking
+// ============================================================================
+
+/// Failures applying a 2PC reload action to [`dreamvm_core_code::CodeServer`].
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum CoreCodeLoadError {
+    /// Bytecode failed `dreamvm-core-code` parsing or exceeds caps.
+    #[error("beam load failed: {0}")]
+    BeamLoad(String),
+    /// Decoded module atom could not be resolved.
+    #[error("missing decoded module atom")]
+    MissingModuleAtom,
+    /// Two-generation slot has both `curr` and `old` occupied; purge required first.
+    #[error("module {0} has unpurged old generation")]
+    NotPurged(String),
+    /// Rollback requested with no `old` generation or retained bytecode.
+    #[error("module {0} has no prior generation to roll back to")]
+    NoPriorGeneration(String),
+    /// Active canary pin blocks purging the `old` generation.
+    #[error("module {0} old generation is pinned by active canary")]
+    PurgeBlockedByCanary(String),
+    /// Canary pin cap exceeded.
+    #[error("canary pin limit exceeded")]
+    TooManyCanaryPins,
+}
+
+/// Checks 2-generation purge readiness on a [`CodeServer`] for forward load or
+/// rollback.
+#[must_use]
+pub fn probe_core_slot_status(
+    server: &CodeServer,
+    atoms: &AtomTable,
+    module_name: &str,
+    is_rollback: bool,
+    has_active_canary_pin: bool,
+) -> CoreSlotStatus {
+    let mod_atom = atoms.intern(module_name);
+    if server.has_pending_on_load(mod_atom) {
+        return CoreSlotStatus::Blocked;
+    }
+    if is_rollback {
+        if server.get_old(mod_atom).is_some() && !has_active_canary_pin {
+            CoreSlotStatus::Ready
+        } else {
+            CoreSlotStatus::Blocked
+        }
+    } else if server.get_active(mod_atom).is_some() && server.get_old(mod_atom).is_some() {
+        CoreSlotStatus::Blocked
+    } else {
+        CoreSlotStatus::Ready
+    }
+}
+
+/// Loads raw `.beam` bytes directly into [`dreamvm_core_code::CodeServer`],
+/// enforcing the 2-generation `(curr, old)` purge gate (`NotPurged` if both
+/// `curr` and `old` are occupied) and atomically promoting `curr -> old` and
+/// `new -> curr`.
+///
+/// # Errors
+///
+/// Returns [`CoreCodeLoadError`] on invalid `.beam` bytes, oversized payload,
+/// or an unpurged `old` generation.
+pub fn load_beam_bytes(
+    server: &mut CodeServer,
+    atoms: &AtomTable,
+    bytecode: &[u8],
+) -> Result<Arc<CodeModule>, CoreCodeLoadError> {
+    if bytecode.is_empty() || bytecode.len() > MAX_CORE_RELOAD_BEAM_BYTES {
+        return Err(CoreCodeLoadError::BeamLoad(format!(
+            "invalid bytecode length {}",
+            bytecode.len()
+        )));
+    }
+    let module = load_beam_module(bytecode, atoms)
+        .map_err(|err| CoreCodeLoadError::BeamLoad(format!("{err:?}")))?;
+    let name_atom = module.name_atom;
+    let mod_name = atoms
+        .resolve(name_atom)
+        .ok_or(CoreCodeLoadError::MissingModuleAtom)?;
+    if server.get_active(name_atom).is_some() && server.get_old(name_atom).is_some() {
+        return Err(CoreCodeLoadError::NotPurged(mod_name));
+    }
+    server
+        .stage_on_load(module, RawWord::nil())
+        .map_err(|err| match err {
+            CodeLoadError::NotPurged => CoreCodeLoadError::NotPurged(mod_name.clone()),
+            other => CoreCodeLoadError::BeamLoad(format!("{other:?}")),
+        })?;
+    server
+        .commit_on_load(name_atom)
+        .map_err(|err| CoreCodeLoadError::BeamLoad(format!("{err:?}")))
+}
+
+/// Per-module canary and epoch tracking snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoreCanaryEpochSnapshot {
+    /// Current live `ModuleEpoch` (`0` if unloaded).
+    pub curr_epoch: u64,
+    /// Current `mod_id` in `CodeServer`.
+    pub curr_mod_id: Option<u32>,
+    /// Prior `mod_id` in `CodeServer` `old` slot.
+    pub old_mod_id: Option<u32>,
+    /// Epoch pinned by active canary processes on this module.
+    pub pinned_epochs: HashMap<String, u64>,
+}
+
+type GenerationPair = (Option<Vec<u8>>, Option<Vec<u8>>);
+
+/// Integrated single-node cluster-reload participant/coordinator driver pairing
+/// [`CoreClusterReload`] with [`dreamvm_core_code::CodeServer`] and canary/epoch
+/// tracking.
+pub struct CoreClusterNode {
+    /// Node name.
+    pub node_name: String,
+    /// VM atom table shared with `CodeServer`.
+    pub atoms: Arc<AtomTable>,
+    /// Live 2-generation `CodeServer`.
+    pub code_server: CodeServer,
+    /// Pure 2PC state machine.
+    pub machine: CoreClusterReload,
+    canary_pins: HashMap<String, HashMap<String, u64>>,
+    generations: HashMap<String, GenerationPair>,
+}
+
+impl CoreClusterNode {
+    /// Constructs a new node driver with a fresh [`CodeServer`] and [`AtomTable`].
+    #[must_use]
+    pub fn new(node_name: impl Into<String>, config: CoreClusterReloadConfig) -> Self {
+        let node_name = node_name.into();
+        let machine = CoreClusterReload::new(node_name.clone(), config);
+        Self {
+            node_name,
+            atoms: Arc::new(AtomTable::with_bootstrap()),
+            code_server: CodeServer::new(),
+            machine,
+            canary_pins: HashMap::new(),
+            generations: HashMap::new(),
+        }
+    }
+
+    /// Loads initial or upgraded `.beam` bytes directly into this node's
+    /// [`CodeServer`], tracking `(curr, old)` generation bytes for rollback.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreCodeLoadError`] if `.beam` parsing fails or `old` is unpurged.
+    pub fn load_local_beam(
+        &mut self,
+        bytecode: &[u8],
+    ) -> Result<Arc<CodeModule>, CoreCodeLoadError> {
+        let loaded = load_beam_bytes(&mut self.code_server, &self.atoms, bytecode)?;
+        let mod_name = self
+            .atoms
+            .resolve(loaded.name_atom)
+            .ok_or(CoreCodeLoadError::MissingModuleAtom)?;
+        let entry = self.generations.entry(mod_name).or_insert((None, None));
+        let prev_curr = entry.0.take();
+        entry.1 = prev_curr;
+        entry.0 = Some(bytecode.to_vec());
+        Ok(loaded)
+    }
+
+    /// Queries 2-generation readiness for `module_name`.
+    #[must_use]
+    pub fn slot_status(&self, module_name: &str, is_rollback: bool) -> CoreSlotStatus {
+        let has_pins = self
+            .canary_pins
+            .get(module_name)
+            .is_some_and(|m| !m.is_empty());
+        probe_core_slot_status(
+            &self.code_server,
+            &self.atoms,
+            module_name,
+            is_rollback,
+            has_pins,
+        )
+    }
+
+    /// Feeds an inbound 2PC message into the node's state machine using the
+    /// live [`CodeServer`] slot status.
+    pub fn on_message(
+        &mut self,
+        msg: CoreClusterReloadMsg,
+        from_node: &str,
+        now: Instant,
+    ) -> Vec<CoreClusterReloadAction> {
+        let slot = match &msg {
+            CoreClusterReloadMsg::Prepare { module, .. } => self.slot_status(module, false),
+            CoreClusterReloadMsg::RollbackPrepare { module, .. } => self.slot_status(module, true),
+            _ => CoreSlotStatus::Ready,
+        };
+        self.machine.on_message(msg, from_node, now, slot)
+    }
+
+    /// Pins a canary worker onto `module`'s current `ModuleEpoch`.
+    pub fn pin_canary(&mut self, module: &str, canary_id: impl Into<String>) -> Option<u64> {
+        let mod_atom = self.atoms.intern(module);
+        let epoch = self.code_server.module_epoch_of(mod_atom);
+        if epoch == 0 {
+            return None;
+        }
+        let pins = self.canary_pins.entry(module.to_owned()).or_default();
+        if pins.len() >= MAX_CORE_RELOAD_CANARY_PINS {
+            return None;
+        }
+        pins.insert(canary_id.into(), epoch);
+        Some(epoch)
+    }
+
+    /// Releases a canary worker pin on `module`.
+    pub fn unpin_canary(&mut self, module: &str, canary_id: &str) -> bool {
+        let Some(pins) = self.canary_pins.get_mut(module) else {
+            return false;
+        };
+        let removed = pins.remove(canary_id).is_some();
+        if pins.is_empty() {
+            self.canary_pins.remove(module);
+        }
+        removed
+    }
+
+    /// Returns the canary and 2-generation epoch snapshot for `module`.
+    #[must_use]
+    pub fn canary_epoch_snapshot(&self, module: &str) -> CoreCanaryEpochSnapshot {
+        let mod_atom = self.atoms.intern(module);
+        CoreCanaryEpochSnapshot {
+            curr_epoch: self.code_server.module_epoch_of(mod_atom),
+            curr_mod_id: self.code_server.active_id_of(mod_atom),
+            old_mod_id: self.code_server.old_id_of(mod_atom),
+            pinned_epochs: self.canary_pins.get(module).cloned().unwrap_or_default(),
+        }
+    }
+
+    /// Runs `soft_purge` on `module`'s `old` generation, refusing if any canary
+    /// remains pinned to an earlier epoch.
+    pub fn soft_purge_module(&mut self, module: &str) -> bool {
+        let mod_atom = self.atoms.intern(module);
+        let curr_epoch = self.code_server.module_epoch_of(mod_atom);
+        let has_old_pin = self
+            .canary_pins
+            .get(module)
+            .is_some_and(|pins| pins.values().any(|&ep| ep < curr_epoch));
+        let purged = self.code_server.soft_purge(mod_atom, |_| has_old_pin);
+        if purged && let Some(entry) = self.generations.get_mut(module) {
+            entry.1 = None;
+        }
+        purged
+    }
+
+    /// Executes a participant [`CoreClusterReloadAction::Commit`] or
+    /// [`CoreClusterReloadAction::RollbackCommit`] against [`CodeServer`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreCodeLoadError`] if loading or rolling back fails.
+    pub fn apply_action(
+        &mut self,
+        action: &CoreClusterReloadAction,
+    ) -> Result<Option<Arc<CodeModule>>, CoreCodeLoadError> {
+        match action {
+            CoreClusterReloadAction::Commit { bytecode, .. } => {
+                let loaded = self.load_local_beam(bytecode)?;
+                Ok(Some(loaded))
+            }
+            CoreClusterReloadAction::RollbackCommit { module, .. } => {
+                let mod_atom = self.atoms.intern(module);
+                if self.code_server.get_old(mod_atom).is_none() {
+                    return Err(CoreCodeLoadError::NoPriorGeneration(module.clone()));
+                }
+                let Some(old_bytes) = self
+                    .generations
+                    .get(module)
+                    .and_then(|(_, old)| old.clone())
+                else {
+                    return Err(CoreCodeLoadError::NoPriorGeneration(module.clone()));
+                };
+                if !self.soft_purge_module(module) {
+                    return Err(CoreCodeLoadError::PurgeBlockedByCanary(module.clone()));
+                }
+                let loaded = self.load_local_beam(&old_bytes)?;
+                Ok(Some(loaded))
+            }
+            _ => Ok(None),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dreamvm_test_toolchain::OtpInstallation;
+
+    fn ensure_canonical_otp() {
+        if let Ok(otp) = OtpInstallation::discover() {
+            otp.require_canonical_beam()
+                .expect("discovered OTP installation must be canonical BEAM");
+        }
+    }
+
+    fn v1_bytes() -> Vec<u8> {
+        ensure_canonical_otp();
+        dreamvm_test_fixtures::fixture_bytes("delete_reload_target").to_vec()
+    }
+
+    fn v2_bytes() -> Vec<u8> {
+        ensure_canonical_otp();
+        dreamvm_test_fixtures::fixture_bytes("delete_reload_target_v2").to_vec()
+    }
+
+    fn wire_roundtrip(msg: &CoreClusterReloadMsg, atoms: &AtomTable) -> CoreClusterReloadMsg {
+        let bytes = encode_core_reload_msg(msg, atoms).expect("encode_core_reload_msg");
+        let probe = core_cluster_reload_wire_probe(&bytes);
+        assert_eq!(probe.hi & 1, 1, "valid ETF v131 tagged tuple header");
+        decode_core_reload_msg(&bytes, atoms).expect("decode_core_reload_msg")
+    }
+
+    #[test]
+    fn wire_codec_roundtrips_all_variants_and_rejects_oversized_atom() {
+        let atoms = AtomTable::with_bootstrap();
+        for msg in [
+            CoreClusterReloadMsg::Prepare {
+                update_id: u64::MAX,
+                module: "delete_reload_target".to_owned(),
+                bytecode: v1_bytes(),
+                migration_fn: Some("code_change".to_owned()),
+            },
+            CoreClusterReloadMsg::VoteYes {
+                update_id: 42,
+                from_node: "n1@host".to_owned(),
+            },
+            CoreClusterReloadMsg::VoteNo {
+                update_id: 42,
+                from_node: "n2@host".to_owned(),
+                reason: "not_purged".to_owned(),
+            },
+            CoreClusterReloadMsg::Commit { update_id: 42 },
+            CoreClusterReloadMsg::Abort { update_id: 42 },
+            CoreClusterReloadMsg::RollbackPrepare {
+                update_id: 43,
+                module: "delete_reload_target".to_owned(),
+                migration_fn: None,
+            },
+            CoreClusterReloadMsg::RollbackCommit { update_id: 43 },
+        ] {
+            let decoded = wire_roundtrip(&msg, &atoms);
+            assert_eq!(decoded, msg);
+        }
+
+        let too_long = CoreClusterReloadMsg::VoteYes {
+            update_id: 1,
+            from_node: "a".repeat(256),
+        };
+        assert!(matches!(
+            encode_core_reload_msg(&too_long, &atoms),
+            Err(CoreReloadCodecError::AtomTooLong { .. })
+        ));
+    }
+
+    #[test]
+    fn multi_node_2pc_prepare_commit_atomic_flip_across_3_code_server_nodes() {
+        let now = Instant::now();
+        let atoms = AtomTable::with_bootstrap();
+        let v1 = v1_bytes();
+        let v2 = v2_bytes();
+        let mod_name = "delete_reload_target";
+
+        let mut coord = CoreClusterReload::new("n1@host", CoreClusterReloadConfig::default());
+        let mut nodes = [
+            CoreClusterNode::new("n1@host", CoreClusterReloadConfig::default()),
+            CoreClusterNode::new("n2@host", CoreClusterReloadConfig::default()),
+            CoreClusterNode::new("n3@host", CoreClusterReloadConfig::default()),
+        ];
+
+        let mut v1_epochs = Vec::new();
+        for node in &mut nodes {
+            let loaded = node.load_local_beam(&v1).expect("load v1");
+            v1_epochs.push(node.canary_epoch_snapshot(mod_name).curr_epoch);
+            assert_ne!(loaded.md5, [0; 16]);
+            assert!(node.pin_canary(mod_name, "canary_session_1").is_some());
+        }
+
+        let expected = vec![
+            "n1@host".to_owned(),
+            "n2@host".to_owned(),
+            "n3@host".to_owned(),
+        ];
+        let coord_actions = coord
+            .submit(
+                1,
+                mod_name,
+                v2.clone(),
+                Some("code_change".to_owned()),
+                expected,
+            )
+            .expect("submit");
+        let CoreClusterReloadAction::Broadcast { msg: prepare_msg } = &coord_actions[0] else {
+            panic!("expected Broadcast Prepare");
+        };
+        let prepare_msg = wire_roundtrip(prepare_msg, &atoms);
+
+        let mut replies = Vec::new();
+        for node in &mut nodes {
+            let actions = node.on_message(prepare_msg.clone(), "n1@host", now);
+            let [CoreClusterReloadAction::ReplyToCoordinator { msg, .. }] = actions.as_slice()
+            else {
+                panic!("expected VoteYes reply, got {actions:?}");
+            };
+            assert!(matches!(
+                msg,
+                CoreClusterReloadMsg::VoteYes { update_id: 1, .. }
+            ));
+            replies.push((node.node_name.clone(), wire_roundtrip(msg, &atoms)));
+        }
+
+        assert!(
+            coord
+                .on_message(
+                    replies[0].1.clone(),
+                    &replies[0].0,
+                    now,
+                    CoreSlotStatus::Ready
+                )
+                .is_empty()
+        );
+        assert!(
+            coord
+                .on_message(
+                    replies[1].1.clone(),
+                    &replies[1].0,
+                    now,
+                    CoreSlotStatus::Ready
+                )
+                .is_empty()
+        );
+        let commit_actions = coord.on_message(
+            replies[2].1.clone(),
+            &replies[2].0,
+            now,
+            CoreSlotStatus::Ready,
+        );
+        let [CoreClusterReloadAction::Broadcast { msg: commit_msg }] = commit_actions.as_slice()
+        else {
+            panic!("expected Broadcast Commit, got {commit_actions:?}");
+        };
+        let commit_msg = wire_roundtrip(commit_msg, &atoms);
+        assert!(coord.is_idle());
+
+        for (idx, node) in nodes.iter_mut().enumerate() {
+            let actions = node.on_message(commit_msg.clone(), "n1@host", now);
+            assert!(matches!(
+                actions.as_slice(),
+                [
+                    CoreClusterReloadAction::Commit { .. },
+                    CoreClusterReloadAction::DriveCodeChange {
+                        direction: CoreCodeChangeDirection::Up,
+                        ..
+                    }
+                ]
+            ));
+            let v2_mod = node.apply_action(&actions[0]).unwrap().unwrap();
+            let mod_atom = node.atoms.intern(mod_name);
+            let snap = node.canary_epoch_snapshot(mod_name);
+            assert!(snap.curr_epoch > v1_epochs[idx], "epoch must advance");
+            assert!(snap.curr_mod_id.is_some());
+            assert!(snap.old_mod_id.is_some(), "v1 retained in old slot");
+            assert_eq!(
+                node.code_server.get_active(mod_atom).unwrap().md5,
+                v2_mod.md5
+            );
+            assert_ne!(
+                node.code_server.get_old(mod_atom).unwrap().md5,
+                v2_mod.md5,
+                "old slot must still hold v1"
+            );
+            // Canary pinned on v1 epoch blocks soft_purge until unpinned!
+            assert!(!node.soft_purge_module(mod_name));
+            assert!(node.unpin_canary(mod_name, "canary_session_1"));
+            assert!(node.soft_purge_module(mod_name));
+            assert!(node.canary_epoch_snapshot(mod_name).old_mod_id.is_none());
+        }
+    }
+
+    #[test]
+    fn participant_vote_no_aborts_and_rolls_back_all_nodes() {
+        let now = Instant::now();
+        let mod_name = "delete_reload_target";
+        let v1 = v1_bytes();
+        let v2 = v2_bytes();
+
+        let mut coord = CoreClusterReload::new("n1@host", CoreClusterReloadConfig::default());
+        let mut n1 = CoreClusterNode::new("n1@host", CoreClusterReloadConfig::default());
+        let mut n2 = CoreClusterNode::new("n2@host", CoreClusterReloadConfig::default());
+        let mut n3 = CoreClusterNode::new("n3@host", CoreClusterReloadConfig::default());
+
+        for n in [&mut n1, &mut n2, &mut n3] {
+            n.load_local_beam(&v1).unwrap();
+        }
+        // Occupy n3's `old` slot so n3 is `Blocked` (`not_purged`) and votes VoteNo!
+        n3.load_local_beam(&v2).unwrap();
+        let n1_before = n1.canary_epoch_snapshot(mod_name);
+        let n2_before = n2.canary_epoch_snapshot(mod_name);
+
+        let coord_actions = coord
+            .submit(
+                10,
+                mod_name,
+                v2,
+                None,
+                vec![
+                    "n1@host".to_owned(),
+                    "n2@host".to_owned(),
+                    "n3@host".to_owned(),
+                ],
+            )
+            .unwrap();
+        let CoreClusterReloadAction::Broadcast { msg: prepare } = &coord_actions[0] else {
+            panic!("expected prepare");
+        };
+
+        let r1 = n1.on_message(prepare.clone(), "n1@host", now);
+        let r2 = n2.on_message(prepare.clone(), "n1@host", now);
+        let r3 = n3.on_message(prepare.clone(), "n1@host", now);
+
+        let [CoreClusterReloadAction::ReplyToCoordinator { msg: v1_msg, .. }] = r1.as_slice()
+        else {
+            panic!("expected reply");
+        };
+        let [CoreClusterReloadAction::ReplyToCoordinator { msg: v2_msg, .. }] = r2.as_slice()
+        else {
+            panic!("expected reply");
+        };
+        let [CoreClusterReloadAction::ReplyToCoordinator { msg: v3_msg, .. }] = r3.as_slice()
+        else {
+            panic!("expected reply");
+        };
+        assert!(matches!(
+            v3_msg,
+            CoreClusterReloadMsg::VoteNo { reason, .. } if reason == "not_purged"
+        ));
+        assert!(n3.machine.is_idle());
+
+        assert!(
+            coord
+                .on_message(v1_msg.clone(), "n1@host", now, CoreSlotStatus::Ready)
+                .is_empty()
+        );
+        assert!(
+            coord
+                .on_message(v2_msg.clone(), "n2@host", now, CoreSlotStatus::Ready)
+                .is_empty()
+        );
+        let abort_actions = coord.on_message(v3_msg.clone(), "n3@host", now, CoreSlotStatus::Ready);
+        assert!(matches!(
+            abort_actions.as_slice(),
+            [
+                CoreClusterReloadAction::Broadcast {
+                    msg: CoreClusterReloadMsg::Abort { update_id: 10 }
+                },
+                CoreClusterReloadAction::Rollback { update_id: 10 }
+            ]
+        ));
+        assert!(coord.is_idle());
+
+        let abort_msg = CoreClusterReloadMsg::Abort { update_id: 10 };
+        for node in [&mut n1, &mut n2] {
+            let rb = node.on_message(abort_msg.clone(), "n1@host", now);
+            assert_eq!(
+                rb,
+                vec![CoreClusterReloadAction::Rollback { update_id: 10 }]
+            );
+            assert!(node.machine.is_idle());
+        }
+        assert_eq!(n1.canary_epoch_snapshot(mod_name), n1_before);
+        assert_eq!(n2.canary_epoch_snapshot(mod_name), n2_before);
+    }
+
+    #[test]
+    fn mid_prepare_nodedown_aborts_coordinator_and_self_aborts_participants() {
+        let now = Instant::now();
+        let mod_name = "delete_reload_target";
+        let v1 = v1_bytes();
+        let v2 = v2_bytes();
+
+        let mut coord = CoreClusterReload::new("n1@host", CoreClusterReloadConfig::default());
+        let mut n2 = CoreClusterNode::new("n2@host", CoreClusterReloadConfig::default());
+        n2.load_local_beam(&v1).unwrap();
+        let n2_before = n2.canary_epoch_snapshot(mod_name);
+
+        let coord_actions = coord
+            .submit(
+                20,
+                mod_name,
+                v2,
+                None,
+                vec!["n2@host".to_owned(), "n3@host".to_owned()],
+            )
+            .unwrap();
+        let CoreClusterReloadAction::Broadcast { msg: prepare } = &coord_actions[0] else {
+            panic!("expected prepare");
+        };
+
+        let r2 = n2.on_message(prepare.clone(), "n1@host", now);
+        let [CoreClusterReloadAction::ReplyToCoordinator { msg: vote_n2, .. }] = r2.as_slice()
+        else {
+            panic!("expected n2 VoteYes");
+        };
+        assert!(
+            coord
+                .on_message(vote_n2.clone(), "n2@host", now, CoreSlotStatus::Ready)
+                .is_empty()
+        );
+
+        // n3@host drops mid-prepare before voting -> coordinator broadcasts Abort!
+        let down_actions = coord.on_nodedown("n3@host");
+        assert!(matches!(
+            down_actions.as_slice(),
+            [
+                CoreClusterReloadAction::Broadcast {
+                    msg: CoreClusterReloadMsg::Abort { update_id: 20 }
+                },
+                CoreClusterReloadAction::Rollback { update_id: 20 }
+            ]
+        ));
+        assert!(coord.is_idle());
+
+        // Participant n2 sees coordinator n1@host go down before Abort arrives -> self-aborts!
+        let p_down = n2.machine.on_nodedown("n1@host");
+        assert_eq!(
+            p_down,
+            vec![CoreClusterReloadAction::Rollback { update_id: 20 }]
+        );
+        assert!(n2.machine.is_idle());
+        assert_eq!(n2.canary_epoch_snapshot(mod_name), n2_before);
+
+        // Late Commit after self-abort surfaces Divergence loudly.
+        let late = n2.on_message(
+            CoreClusterReloadMsg::Commit { update_id: 20 },
+            "n1@host",
+            now,
+        );
+        assert_eq!(
+            late,
+            vec![CoreClusterReloadAction::Divergence { update_id: 20 }]
+        );
+    }
+
+    #[test]
+    fn reverse_2pc_rollback_re_promotes_v1_into_curr() {
+        let now = Instant::now();
+        let mod_name = "delete_reload_target";
+        let v1 = v1_bytes();
+        let v2 = v2_bytes();
+
+        let mut node = CoreClusterNode::new("n1@host", CoreClusterReloadConfig::default());
+        let m1 = node.load_local_beam(&v1).unwrap();
+        let m2 = node.load_local_beam(&v2).unwrap();
+        assert_ne!(m1.md5, m2.md5);
+
+        let mut coord = CoreClusterReload::new("n1@host", CoreClusterReloadConfig::default());
+        let prep_actions = coord
+            .submit_rollback(
+                30,
+                mod_name,
+                Some("code_change".to_owned()),
+                vec!["n1@host".to_owned()],
+            )
+            .unwrap();
+        let CoreClusterReloadAction::Broadcast { msg: rb_prep } = &prep_actions[0] else {
+            panic!("expected RollbackPrepare");
+        };
+        let p_actions = node.on_message(rb_prep.clone(), "n1@host", now);
+        let [CoreClusterReloadAction::ReplyToCoordinator { msg: vote, .. }] = p_actions.as_slice()
+        else {
+            panic!("expected VoteYes");
+        };
+        let c_actions = coord.on_message(vote.clone(), "n1@host", now, CoreSlotStatus::Ready);
+        let [CoreClusterReloadAction::Broadcast { msg: rb_commit }] = c_actions.as_slice() else {
+            panic!("expected RollbackCommit");
+        };
+        let apply_actions = node.on_message(rb_commit.clone(), "n1@host", now);
+        let restored = node.apply_action(&apply_actions[0]).unwrap().unwrap();
+        assert_eq!(restored.md5, m1.md5, "rollback must restore v1 into curr");
+    }
+
+    #[test]
+    fn corrupt_beam_vote_no_and_bounded_prepare_timeout_self_abort() {
+        let now = Instant::now();
+        let mut coord = CoreClusterReload::new("n1@host", CoreClusterReloadConfig::default());
+        let mut part = CoreClusterNode::new(
+            "n2@host",
+            CoreClusterReloadConfig {
+                prepare_timeout: Duration::from_secs(5),
+            },
+        );
+
+        // Corrupt bytecode -> participant votes VoteNo("decode_failed") and stays Idle.
+        let bad = CoreClusterReloadMsg::Prepare {
+            update_id: 40,
+            module: "delete_reload_target".to_owned(),
+            bytecode: vec![0xDE, 0xAD, 0xBE, 0xEF],
+            migration_fn: None,
+        };
+        let replies = part.on_message(bad, "n1@host", now);
+        assert!(matches!(
+            replies.as_slice(),
+            [CoreClusterReloadAction::ReplyToCoordinator {
+                msg: CoreClusterReloadMsg::VoteNo { reason, .. },
+                ..
+            }] if reason == "decode_failed"
+        ));
+        assert!(part.machine.is_idle());
+
+        // Valid prepare followed by timeout -> self-abort, then late Commit -> Divergence.
+        let v1 = v1_bytes();
+        coord
+            .submit(
+                41,
+                "delete_reload_target",
+                v1.clone(),
+                None,
+                vec!["n2@host".to_owned()],
+            )
+            .unwrap();
+        let good = CoreClusterReloadMsg::Prepare {
+            update_id: 41,
+            module: "delete_reload_target".to_owned(),
+            bytecode: v1,
+            migration_fn: None,
+        };
+        let ok_reply = part.on_message(good.clone(), "n1@host", now);
+        assert!(matches!(
+            ok_reply.as_slice(),
+            [CoreClusterReloadAction::ReplyToCoordinator {
+                msg: CoreClusterReloadMsg::VoteYes { update_id: 41, .. },
+                ..
+            }]
+        ));
+        // Exact replay re-ACKs without altering deadline.
+        let replay_reply = part.on_message(good, "n1@host", now + Duration::from_secs(2));
+        assert!(matches!(
+            replay_reply.as_slice(),
+            [CoreClusterReloadAction::ReplyToCoordinator {
+                msg: CoreClusterReloadMsg::VoteYes { update_id: 41, .. },
+                ..
+            }]
+        ));
+        assert!(part.machine.tick(now + Duration::from_secs(4)).is_empty());
+        let expired = part.machine.tick(now + Duration::from_secs(5));
+        assert_eq!(
+            expired,
+            vec![CoreClusterReloadAction::Rollback { update_id: 41 }]
+        );
+        assert!(part.machine.is_idle());
+
+        let late = part.on_message(
+            CoreClusterReloadMsg::Commit { update_id: 41 },
+            "n1@host",
+            now + Duration::from_secs(6),
+        );
+        assert_eq!(
+            late,
+            vec![CoreClusterReloadAction::Divergence { update_id: 41 }]
+        );
+    }
+}

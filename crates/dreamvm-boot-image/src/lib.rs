@@ -101,6 +101,7 @@
 #![forbid(unsafe_code)]
 
 mod applicability;
+pub mod core_boot_image;
 mod format;
 mod identity;
 

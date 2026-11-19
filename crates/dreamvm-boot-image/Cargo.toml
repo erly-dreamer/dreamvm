@@ -8,6 +8,8 @@ license.workspace = true
 description = "Deterministic pre-lowered boot-image envelope for DREAM"
 
 [dependencies]
+dreamvm-core-code = { workspace = true }
+dreamvm-core-word = { workspace = true }
 dreamvm-ir = { path = "../dreamvm-ir" }
 dreamvm-loader = { path = "../dreamvm-loader" }
 erly-symbols = { workspace = true }
@@ -16,6 +18,7 @@ thiserror = { workspace = true }
 
 [dev-dependencies]
 dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
+dreamvm-test-toolchain = { path = "../dreamvm-test-toolchain" }
 
 [lints]
 workspace = true

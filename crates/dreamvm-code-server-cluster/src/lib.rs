@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Coordinate cluster-wide hot code reloads as a two-phase commit (2PC).
 //!
 //! DREAM's single-node hot reload swaps a new module version into the
@@ -119,6 +121,7 @@
 //! the whole rollback instead of leaving the cluster half-rolled-back.
 
 pub mod codec;
+pub mod core_cluster_reload;
 pub mod machine;
 
 pub use codec::{

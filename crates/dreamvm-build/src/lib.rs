@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Package a compiled BEAM application directory for embedding in a Rust
 //! executable.
 //!
@@ -95,6 +97,8 @@
 //! immutable archive cannot make them runnable on the target host. See the
 //! repository's `examples/embedded-rules` project for a checked build script
 //! and clean-copy runtime test.
+
+pub mod core_build;
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;

@@ -8,6 +8,9 @@ license.workspace = true
 description = "State machine for coordinating atomic cross-node code reloads"
 
 [dependencies]
+dreamvm-core-code = { workspace = true }
+dreamvm-core-heap = { workspace = true }
+dreamvm-core-word = { workspace = true }
 # The sans-I/O codec carries source-erased ETF values for REG_SEND payloads.
 erly-etf = { workspace = true }
 # Intern the well-known registered name + message-tag atoms.
@@ -23,6 +26,7 @@ num-traits = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
+dreamvm-test-toolchain = { path = "../dreamvm-test-toolchain" }
 # Real code publication fixtures retain the exact VM literal activation lease.
 dreamvm-term = { path = "../dreamvm-term" }
 # A real `.beam` candidate to stage/commit, plus the IR lowerer and BIF resolver

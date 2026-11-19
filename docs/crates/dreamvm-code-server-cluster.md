@@ -422,3 +422,25 @@ Pure sans-io state machine: no async, no I/O, no sockets. The driver (which owns
   distinct partition-tolerance feature with its own divergence hazards; it remains
   deferred (no forcing consumer on the v0.5 acceptance path, which reloads a fully
   connected 3-node cluster).
+
+## Core-code re-hosted surface (`core_cluster_reload`)
+
+`dreamvm_code_server_cluster::core_cluster_reload` provides the zero-legacy-spine
+2PC hot-code-reload state machine, zero-AST `etf_wire` codec, canary/epoch
+tracker, and `dreamvm_core_code::CodeServer` driver without depending on
+`dreamvm-loader` or `dreamvm-code-server`:
+
+- `CoreClusterReload` implements `Prepare` -> `VoteYes`/`VoteNo` ->
+  `Commit`/`Abort`, reverse-2PC `RollbackPrepare`/`RollbackCommit`,
+  `on_nodedown` coordinator and participant rollback, and bounded-prepare
+  timeout self-abort (`tick`), validating candidate `.beam` payloads with
+  `dreamvm_core_code::beam_loader::load_beam_module`.
+- `encode_core_reload_msg` and `decode_core_reload_msg` serialize control
+  messages directly through `dreamvm_core_heap::etf_wire` (`DetachedEtfSlab`,
+  `encode_etf_v131`, and `decode_etf_v131_to_detached`) with zero `erly_etf::Term`
+  AST allocations and bounded `MAX_CORE_RELOAD_WIRE_BYTES` caps.
+- `load_beam_bytes`, `probe_core_slot_status`, and `CoreClusterNode` drive
+  `dreamvm_core_code::CodeServer` (`stage_on_load`, `commit_on_load`,
+  `soft_purge`, and 2-generation `curr`/`old` slots) with canary epoch pinning.
+- `core_cluster_reload_wire_probe` exports a register-returned ETF v131 tuple
+  header probe with zero `sret` spills and zero bounds panics.

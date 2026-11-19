@@ -237,3 +237,26 @@ Synchronous, deterministic, bounded, and sans-I/O. The crate parses and
 constructs value-owned artifact metadata only. It performs no filesystem or
 archive reads, atom admission, BIF lookup, code publication, process work,
 native invocation, or async scheduling.
+
+## Core-code re-hosted surface (`core_boot_image`)
+
+`dreamvm_boot_image::core_boot_image` provides the zero-legacy-spine boot-image
+envelope (`MAGIC = DREAMCBI`) backed directly by `dreamvm-core-code` (Layer 6)
+and `dreamvm-core-word` (Layer 4) without depending on `dreamvm-ir` or
+`dreamvm-loader`:
+
+- `CoreBootModuleInput::from_beam_bytes` validates and lowers `.beam` payloads
+  via `dreamvm_core_code::beam_loader::load_beam_module`, recording the
+  module name, OTP MD5, `on_load` presence, `Insn` count, export count, and
+  `compute_code_module_sha256` fingerprint.
+- `encode_core_boot_image` and `decode_core_boot_image` enforce explicit
+  `MAX_CORE_BOOT_*` caps before allocation, verify whole-body and per-payload
+  SHA-256 digests, and reject truncated, trailing, overlapping, or non-canonical
+  inputs.
+- `verify_core_boot_applicability` checks numeric schema dimensions, the
+  SHA-256 toolchain/schema identity (`compute_core_toolchain_sha256`), and the
+  OTP release string.
+- `CoreSelectedModule::materialize_code_module` loads and verifies a
+  `CodeModule` directly against directory metadata.
+- `core_boot_header_probe` exports a register-returned 56-byte header probe with
+  zero `sret` spills and zero bounds panics.

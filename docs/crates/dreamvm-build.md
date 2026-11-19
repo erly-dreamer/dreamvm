@@ -69,3 +69,21 @@ just gate
 The checked [embedded rules example](../../examples/embedded-rules/) compiles
 an Erlang module in `build.rs`, embeds the archive, and runs a clean-copy smoke
 test with no runtime language installation.
+
+## Core-code re-hosted surface (`core_build`)
+
+`dreamvm_build::core_build` provides the zero-legacy-spine application archive
+packer and `.beam` validator backed directly by `dreamvm-core-code` (Layer 6),
+`dreamvm-core-word` (Layer 4), and `erly-app-resource`:
+
+- `validate_core_beam_bytes` validates raw or gzip `.beam` containers through
+  `dreamvm_core_code::beam_loader::load_beam_module` and enforces
+  `MAX_CORE_BEAM_BYTES`.
+- `pack_core_archive` and `pack_core_archive_with_compression` emit
+  deterministic `Stored` (default) or `Deflated` ZIP archives with `.dreamvm/index`
+  manifests, SHA-256 entry digests, `.app` identity checks, and per-module
+  `.beam` validation without depending on `dreamvm-code-server`.
+- `inspect_core_archive` and `validate_core_archive` verify bounded archive
+  limits, index ordering, digests, and `.beam` payloads.
+- `core_build_beam_header_probe` exports a register-returned header probe with
+  zero `sret` spills and zero bounds panics.
