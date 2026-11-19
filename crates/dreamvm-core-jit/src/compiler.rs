@@ -329,12 +329,14 @@ fn discover_cfg(module: &CodeModule) -> (Vec<bool>, Vec<bool>) {
                 || x == Opcode::BCallFun as u8
                 || x == Opcode::BApply as u8 =>
             {
+                mark_disp(pc, &mut is_leader, &mut is_dispatch);
                 mark_disp(pc + 1, &mut is_leader, &mut is_dispatch);
             }
-            x if x == Opcode::BCallExtOnly as u8
-                || x == Opcode::Return as u8
-                || x == Opcode::BReturn as u8 =>
-            {
+            x if x == Opcode::BCallExtOnly as u8 => {
+                mark_disp(pc, &mut is_leader, &mut is_dispatch);
+                mark_leader(pc + 1, &mut is_leader);
+            }
+            x if x == Opcode::Return as u8 || x == Opcode::BReturn as u8 => {
                 mark_leader(pc + 1, &mut is_leader);
             }
             x if x == Opcode::BIsType as u8 => {
@@ -3232,13 +3234,25 @@ impl<'m> LowerState<'m> {
                 let ic_masked = bx.ins().band_imm(ic_shr, !7i64);
                 let expected_kt = bx.ins().bxor_imm(ic_masked, 0x1C);
                 let actual_kt = bx.ins().load(types::I64, MemFlags::trusted(), obj_ptr, 8);
-                let hit = bx.ins().icmp(IntCC::Equal, actual_kt, expected_kt);
+                let nz_ic = bx.ins().icmp_imm(IntCC::NotEqual, ic32, 0);
+                let kt_eq = bx.ins().icmp(IntCC::Equal, actual_kt, expected_kt);
+                let hit = bx.ins().band(nz_ic, kt_eq);
                 let hit_blk = bx.create_block();
                 bx.ins().brif(hit, hit_blk, &[], slow_blk, &[]);
 
                 bx.switch_to_block(hit_blk);
                 let val_idx = bx.ins().band_imm(ic32, 0x1F);
                 let val_off = bx.ins().ishl_imm(val_idx, 3);
+                let kt_ptr = self.resolve_direct_ptr(bx, actual_kt);
+                let key_ptr = bx.ins().iadd(kt_ptr, val_off);
+                let actual_key = bx.ins().load(types::I64, MemFlags::trusted(), key_ptr, 8);
+                let key_ok =
+                    bx.ins()
+                        .icmp_imm(IntCC::Equal, actual_key, RawWord::atom(atom_idx).0 as i64);
+                let store_blk = bx.create_block();
+                bx.ins().brif(key_ok, store_blk, &[], slow_blk, &[]);
+
+                bx.switch_to_block(store_blk);
                 let val_ptr = bx.ins().iadd(obj_ptr, val_off);
                 let hit_val = bx.ins().load(types::I64, MemFlags::trusted(), val_ptr, 16);
                 self.write_x(bx, dst, hit_val);
@@ -3261,20 +3275,18 @@ impl<'m> LowerState<'m> {
                 let single_atom_ic = desc_opt.and_then(|d| {
                     if d.entries.len() == 1 {
                         let (k_op, dst_u16, ic_idx) = d.entries[0];
-                        let is_static_atom = k_op.kind() == Op16::KIND_LIT14
-                            && self
-                                .module
-                                .root_literals
-                                .get(k_op.payload_u16() as usize)
-                                .is_some_and(|w| w.is_atom());
-                        if is_static_atom {
-                            return Some((Reg16(dst_u16), ic_idx as usize));
+                        if k_op.kind() == Op16::KIND_LIT14
+                            && let Some(&kw) =
+                                self.module.root_literals.get(k_op.payload_u16() as usize)
+                            && kw.is_atom()
+                        {
+                            return Some((Reg16(dst_u16), ic_idx as usize, kw));
                         }
                     }
                     None
                 });
 
-                if let Some((dst_reg, ic_idx)) = single_atom_ic {
+                if let Some((dst_reg, ic_idx, expected_kw)) = single_atom_ic {
                     self.inline_fast_ops += 1;
                     let map_w = self.read_op16(bx, insn.op_a16());
                     let tag = bx.ins().band_imm(map_w, TAG_MASK as i64);
@@ -3306,13 +3318,25 @@ impl<'m> LowerState<'m> {
                     let ic_masked = bx.ins().band_imm(ic_shr, !7i64);
                     let expected_kt = bx.ins().bxor_imm(ic_masked, 0x1C);
                     let actual_kt = bx.ins().load(types::I64, MemFlags::trusted(), obj_ptr, 8);
-                    let hit = bx.ins().icmp(IntCC::Equal, actual_kt, expected_kt);
+                    let nz_ic = bx.ins().icmp_imm(IntCC::NotEqual, ic32, 0);
+                    let kt_eq = bx.ins().icmp(IntCC::Equal, actual_kt, expected_kt);
+                    let hit = bx.ins().band(nz_ic, kt_eq);
                     let hit_blk = bx.create_block();
                     bx.ins().brif(hit, hit_blk, &[], slow_blk, &[]);
 
                     bx.switch_to_block(hit_blk);
                     let val_idx = bx.ins().band_imm(ic32, 0x1F);
                     let val_off = bx.ins().ishl_imm(val_idx, 3);
+                    let kt_ptr = self.resolve_direct_ptr(bx, actual_kt);
+                    let key_ptr = bx.ins().iadd(kt_ptr, val_off);
+                    let actual_key = bx.ins().load(types::I64, MemFlags::trusted(), key_ptr, 8);
+                    let key_ok = bx
+                        .ins()
+                        .icmp_imm(IntCC::Equal, actual_key, expected_kw.0 as i64);
+                    let store_blk = bx.create_block();
+                    bx.ins().brif(key_ok, store_blk, &[], slow_blk, &[]);
+
+                    bx.switch_to_block(store_blk);
                     let val_ptr = bx.ins().iadd(obj_ptr, val_off);
                     let hit_val = bx.ins().load(types::I64, MemFlags::trusted(), val_ptr, 16);
                     self.write_reg16(bx, dst_reg, hit_val);
@@ -4166,6 +4190,10 @@ impl JitEngine {
         self.compiled_by_id.get(&mod_id)
     }
 
+    pub fn compiled_module_count(&self) -> usize {
+        self.compiled_by_id.len()
+    }
+
     /// Executes `mod_name:fun_name(args...)` 100% through Cranelift-compiled native RX machine code
     /// across preemptive reduction slices (`reds = 128` per turn), multi-module `ExportIC` switches,
     /// and tight `Young` heap capacities.
@@ -4466,6 +4494,30 @@ impl JitEngine {
         reduction_budget: u32,
         max_turns: usize,
     ) -> Result<usize, JitCompileError> {
+        self.run_sim_cluster_driver(cluster, reduction_budget, max_turns, false)
+    }
+
+    /// Runs a multi-actor `SimCluster` with lock-free `FuncJitSlot` warmup tier-up
+    /// (`JIT_WARMUP_THRESHOLD = 8`): cold one-shot compiler/boot modules execute in the
+    /// interpreter while hot application and stdlib modules automatically compile to sealed
+    /// W^X RX native machine code and execute natively.
+    pub fn run_sim_cluster_tiered_until_quiescent(
+        &mut self,
+        cluster: &mut SimCluster,
+        reduction_budget: u32,
+        max_turns: usize,
+    ) -> Result<usize, JitCompileError> {
+        self.run_sim_cluster_driver(cluster, reduction_budget, max_turns, true)
+    }
+
+    fn run_sim_cluster_driver(
+        &mut self,
+        cluster: &mut SimCluster,
+        reduction_budget: u32,
+        max_turns: usize,
+        tiered_warmup: bool,
+    ) -> Result<usize, JitCompileError> {
+        let max_tiered_insns = if cfg!(debug_assertions) { 3_072 } else { 8_192 };
         let mut compile_err: Option<JitCompileError> = None;
         let turns = {
             let mut runner = |actor: &mut Actor,
@@ -4491,6 +4543,111 @@ impl JitEngine {
                     let Some(active_mod) = cs.get_by_id(active_mod_id) else {
                         return TurnOutcome::fault(FAULT_BAD_PC);
                     };
+                    if active_mod.insns.len() > 8_192 {
+                        return TurnOutcome::YIELD;
+                    }
+                    if tiered_warmup
+                        && active_mod.insns.len() <= max_tiered_insns
+                        && active_mod
+                            .module_rx_entry_ptr
+                            .load(core::sync::atomic::Ordering::Acquire)
+                            == 0
+                        && active_mod.try_claim_warmup_compile()
+                        && let Err(e) = self.get_or_compile(cs, active_mod_id)
+                    {
+                        compile_err = Some(e);
+                        return TurnOutcome::fault(FAULT_BAD_PC);
+                    }
+
+                    let use_native = !tiered_warmup
+                        || active_mod
+                            .module_rx_entry_ptr
+                            .load(core::sync::atomic::Ordering::Acquire)
+                            != 0;
+
+                    if !use_native {
+                        let out = {
+                            let ExecutionHome::Beam(beam) = &mut actor.exec.home else {
+                                return TurnOutcome::fault(FAULT_BAD_PC);
+                            };
+                            let mut regs = [RawWord::nil(); NUM_X_REGS];
+                            regs[..6].copy_from_slice(&actor.hot.x);
+                            regs[6..].copy_from_slice(&*actor.exec.x_ext);
+                            let mut active_id = beam.active_mod_id;
+                            let mut env = InterpTurnEnv {
+                                self_pid: actor.hot.pid,
+                                regs: &mut regs,
+                                fregs,
+                                pc: &mut actor.hot.pc,
+                                reductions_left: &mut actor.hot.reds,
+                                msg_head: &mut actor.hot.msg_head,
+                                save_cursor: &mut actor.hot.save_cursor,
+                                prio_save_cursor: &mut actor.hot.prio_save_cursor,
+                                heap: &mut actor.exec.heap,
+                                mailbox: &mut actor.exec.mailbox,
+                                cold_suspended: &mut actor.exec.cold_suspended,
+                                call_frames: &mut beam.call_frames,
+                                catch_frames: &mut beam.catch_frames,
+                                saved_words: &mut beam.saved_words,
+                                ic_table: &mut beam.ic_table,
+                                module: active_mod,
+                                active_mod_id: &mut active_id,
+                                code_server: Some(cs),
+                                atoms: Some(atoms),
+                                timer_wheel,
+                                outbox,
+                            };
+                            let mut kctx = dreamvm_core_exec::cluster::KernelTurnCtx {
+                                dir,
+                                gates: &mut actor.hot.gates,
+                                trap_exit: &mut actor.hot.trap_exit,
+                                links: &mut actor.exec.links,
+                                events,
+                                terminate_self: None,
+                                default_young_cap,
+                                default_old_cap,
+                                total_reds_base: actor.hot.total_reds,
+                                turn_budget: reduction_budget,
+                            };
+                            let o = dreamvm_core_exec::interp::run_turn_with_kernel(
+                                &mut env,
+                                Some(&mut kctx),
+                            );
+                            *terminate_self = kctx.terminate_self;
+                            beam.active_mod_id = active_id;
+                            if let Some(cur_arc) = cs.get_arc_by_id(active_id)
+                                && !Arc::ptr_eq(&beam.module, cur_arc)
+                            {
+                                beam.module = Arc::clone(cur_arc);
+                            }
+                            actor.hot.x.copy_from_slice(&regs[..6]);
+                            actor.exec.x_ext.copy_from_slice(&regs[6..]);
+                            actor.hot.young_top = actor.exec.heap.young_top as u32;
+                            actor.hot.y_top = beam.saved_words.len() as u32;
+                            o
+                        };
+                        let post_id = match &actor.exec.home {
+                            ExecutionHome::Beam(b) => b.active_mod_id,
+                            _ => active_mod_id,
+                        };
+                        if let Some(post_mod) = cs.get_by_id(post_id)
+                            && post_mod.insns.len() <= max_tiered_insns
+                            && post_mod.try_claim_warmup_compile()
+                            && let Err(e) = self.get_or_compile(cs, post_id)
+                        {
+                            compile_err = Some(e);
+                            return TurnOutcome::fault(FAULT_BAD_PC);
+                        }
+                        if active_mod.insns.len() <= max_tiered_insns
+                            && active_mod.try_claim_warmup_compile()
+                            && let Err(e) = self.get_or_compile(cs, active_mod_id)
+                        {
+                            compile_err = Some(e);
+                            return TurnOutcome::fault(FAULT_BAD_PC);
+                        }
+                        return out;
+                    }
+
                     let compiled = match self.get_or_compile(cs, active_mod_id) {
                         Ok(c) => c,
                         Err(e) => {

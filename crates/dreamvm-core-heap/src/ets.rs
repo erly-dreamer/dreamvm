@@ -668,6 +668,18 @@ impl EtsRegistry {
         guard.tables.get(idx)?.clone()
     }
 
+    pub fn all_table_identifiers(&self) -> Vec<(u32, bool, u32)> {
+        let guard = self.inner.read().unwrap();
+        guard
+            .tables
+            .iter()
+            .filter_map(|opt| {
+                let e = opt.as_ref()?;
+                Some((e.id, e.named_table, e.name_atom))
+            })
+            .collect()
+    }
+
     pub fn lookup_table(
         &self,
         heap: &HeapMut<'_>,

@@ -1259,7 +1259,8 @@ pub extern "C" fn rt_exec_complex(
                     .as_atom()
                     .filter(|&a| matches!(a, ATOM_ERROR | ATOM_THROW | ATOM_EXIT));
                 if let Some(class_atom) = valid_class
-                    && eval_type_test(env.heap, TypeTestKind::List, stack)
+                    && (extract_trace_class(env.heap, stack).is_some()
+                        || eval_type_test(env.heap, TypeTestKind::List, stack))
                 {
                     raise_or_unwind(env, pc, reds, class_atom, reason, Some(stack))
                 } else {

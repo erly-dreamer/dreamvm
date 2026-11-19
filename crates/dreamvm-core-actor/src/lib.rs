@@ -844,6 +844,8 @@ pub struct ColdSuspendedState {
     pub seq_trace_lastcnt: u64,
     pub seq_reset_epoch: u64,
     pub seq_token: Option<ActorSeqToken>,
+    pub group_leader: Option<RawWord>,
+    pub error_handler: Option<u32>,
 }
 
 impl ColdSuspendedState {
@@ -873,6 +875,8 @@ impl ColdSuspendedState {
                 seq_trace_lastcnt: 0,
                 seq_reset_epoch: 0,
                 seq_token: None,
+                group_leader: None,
+                error_handler: None,
             },
             OriginAlloc::new(),
         )

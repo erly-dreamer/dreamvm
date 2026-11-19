@@ -1319,6 +1319,14 @@ pub const CLOSURE_FLAG_HAS_MOD_ID: u8 = 0x02;
 /// High-32-bit tag in `TurnOutcome::TRAP` `payload` indicating an external caller parked
 /// awaiting initial `on_load` completion for `mod_atom` (`payload as u32`).
 pub const TRAP_ON_LOAD_MAGIC: u32 = 0x4F4E_4C44;
+/// High-32-bit tag in `TurnOutcome::TRAP` `payload` requesting lazy `.beam` autoloading
+/// for `mod_atom` (`payload as u32`).
+pub const TRAP_AUTOLOAD_MAGIC: u32 = 0x4155_544F;
+/// High-32-bit tag in `TurnOutcome::TRAP` `payload` requesting VM halt (`(payload as u32) as i32`).
+pub const TRAP_HALT_MAGIC: u32 = 0x4841_4C54;
+/// High-32-bit tag in `TurnOutcome::TRAP` `payload` committing a staged `code:load_binary/3`
+/// or `erlang:load_module/2` `.beam` payload for `mod_atom` (`payload as u32`).
+pub const TRAP_LOAD_BINARY_MAGIC: u32 = 0x4C42_494E;
 
 #[inline(always)]
 pub const fn pack_on_load_trap_payload(mod_atom: u32) -> u64 {
@@ -1333,6 +1341,62 @@ pub const fn unpack_on_load_trap_payload(payload: u64) -> Option<u32> {
         None
     }
 }
+
+#[inline(always)]
+pub const fn pack_autoload_trap_payload(mod_atom: u32) -> u64 {
+    ((TRAP_AUTOLOAD_MAGIC as u64) << 32) | (mod_atom as u64)
+}
+
+#[inline(always)]
+pub const fn unpack_autoload_trap_payload(payload: u64) -> Option<u32> {
+    if (payload >> 32) as u32 == TRAP_AUTOLOAD_MAGIC {
+        Some(payload as u32)
+    } else {
+        None
+    }
+}
+
+#[inline(always)]
+pub const fn pack_halt_trap_payload(status: i32) -> u64 {
+    ((TRAP_HALT_MAGIC as u64) << 32) | ((status as u32) as u64)
+}
+
+#[inline(always)]
+pub const fn unpack_halt_trap_payload(payload: u64) -> Option<i32> {
+    if (payload >> 32) as u32 == TRAP_HALT_MAGIC {
+        Some((payload as u32) as i32)
+    } else {
+        None
+    }
+}
+
+#[inline(always)]
+pub const fn pack_load_binary_trap_payload(mod_atom: u32) -> u64 {
+    ((TRAP_LOAD_BINARY_MAGIC as u64) << 32) | (mod_atom as u64)
+}
+
+#[inline(always)]
+pub const fn unpack_load_binary_trap_payload(payload: u64) -> Option<u32> {
+    if (payload >> 32) as u32 == TRAP_LOAD_BINARY_MAGIC {
+        Some(payload as u32)
+    } else {
+        None
+    }
+}
+
+/// Callback invoked between scheduler turns to resolve raw `.beam` bytes for `mod_name`,
+/// consulting any runtime-added `dynamic_paths` first, then the VM's configured `CodePath`
+/// (including Stored/Deflated embedded OTP & Elixir ZIP archives).
+pub type BeamAutoloadFn = Arc<dyn Fn(&str, &[String]) -> Option<Vec<u8>> + Send + Sync>;
+
+/// Callback invoked by `dreamvm_user_io:host_write/2` (`is_stderr: bool`, `bytes: &[u8]`).
+pub type HostWriteFn = Arc<dyn Fn(bool, &[u8]) + Send + Sync>;
+
+/// Optional virtual-filesystem reader for embedded OTP/Elixir archives (`/__dream_embedded_*__`).
+pub type VirtualReadFn = Arc<dyn Fn(&str) -> Option<Vec<u8>> + Send + Sync>;
+
+/// Optional virtual-filesystem metadata lookup returning `(size_bytes, is_dir, unix_mode)`.
+pub type VirtualStatFn = Arc<dyn Fn(&str) -> Option<(u64, bool, u32)> + Send + Sync>;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum CodeGen {
@@ -1485,6 +1549,34 @@ impl CodeModule {
             jit_keepalive: std::sync::OnceLock::new(),
             ic_count,
         }
+    }
+
+    /// Builds a 1-instruction `BCallExtOnly` trampoline module so `spawn(M, F, A)` targeting a
+    /// native BIF (`erlang:apply/2,3`, `erlang:hibernate/3`, `ets:*`, etc.) dispatches through
+    /// the unified native BIF & `.beam` fallback pipeline instead of entering `erlang.beam` stubs.
+    pub fn new_ext_call_trampoline(mod_atom: u32, fun_atom: u32, arity: u8) -> Self {
+        let mut m = Self::new(
+            mod_atom,
+            &[Insn::pack_ri32(
+                Opcode::BCallExtOnly,
+                0,
+                u16::from(arity),
+                0,
+            )],
+            Arc::from([RawWord::nil()]),
+            &[],
+            0,
+        );
+        m.export_ics = alloc_code_vec_with(1, |_| ExportIC::new(0));
+        m.bif_ics = alloc_code_vec_with(1, |_| BifIC::new(0));
+        m.ext_calls = alloc_code_slice(&[ExtCallDesc {
+            mod_atom,
+            fun_atom,
+            arity,
+            export_ic_idx: 0,
+            bif_ic_idx: 0,
+        }]);
+        m
     }
 
     #[inline]
@@ -1654,8 +1746,20 @@ pub struct CodeServer {
     pub ets: dreamvm_core_heap::ets::EtsRegistry,
     pub resources: dreamvm_core_heap::cold_resources::SharedColdResourceTable,
     pub persistent_terms: dreamvm_core_heap::persistent_term::CorePersistentTermTable,
+    pub app_env: dreamvm_core_heap::persistent_term::CorePersistentTermTable,
     trace_patterns: std::sync::RwLock<HashMap<(u32, u32, u8), TracePatternEntry>>,
     has_trace_patterns: core::sync::atomic::AtomicBool,
+    autoloader: Option<BeamAutoloadFn>,
+    failed_autoloads: std::sync::RwLock<std::collections::HashSet<u32>>,
+    dynamic_code_paths: std::sync::RwLock<Vec<String>>,
+    staged_binary_loads: std::sync::Mutex<std::collections::VecDeque<(u32, Vec<u8>)>>,
+    started_apps: std::sync::RwLock<std::collections::HashSet<u32>>,
+    init_args: std::sync::RwLock<Vec<(String, Vec<Vec<String>>)>>,
+    plain_args: std::sync::RwLock<Vec<String>>,
+    host_writer: std::sync::RwLock<Option<HostWriteFn>>,
+    virtual_reader: std::sync::RwLock<Option<VirtualReadFn>>,
+    virtual_stat: std::sync::RwLock<Option<VirtualStatFn>>,
+    pub printable_range_unicode: core::sync::atomic::AtomicBool,
 }
 
 impl Default for CodeServer {
@@ -1679,8 +1783,204 @@ impl CodeServer {
             ets: dreamvm_core_heap::ets::EtsRegistry::new(),
             resources: dreamvm_core_heap::cold_resources::SharedColdResourceTable::new(),
             persistent_terms: dreamvm_core_heap::persistent_term::CorePersistentTermTable::new(),
+            app_env: dreamvm_core_heap::persistent_term::CorePersistentTermTable::new(),
             trace_patterns: std::sync::RwLock::new(HashMap::new()),
             has_trace_patterns: core::sync::atomic::AtomicBool::new(false),
+            autoloader: None,
+            failed_autoloads: std::sync::RwLock::new(std::collections::HashSet::new()),
+            dynamic_code_paths: std::sync::RwLock::new(Vec::new()),
+            staged_binary_loads: std::sync::Mutex::new(std::collections::VecDeque::new()),
+            started_apps: std::sync::RwLock::new(std::collections::HashSet::new()),
+            init_args: std::sync::RwLock::new(Vec::new()),
+            plain_args: std::sync::RwLock::new(Vec::new()),
+            host_writer: std::sync::RwLock::new(None),
+            virtual_reader: std::sync::RwLock::new(None),
+            virtual_stat: std::sync::RwLock::new(None),
+            printable_range_unicode: core::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    pub fn set_autoloader(&mut self, loader: BeamAutoloadFn) {
+        self.autoloader = Some(loader);
+    }
+
+    #[inline]
+    pub fn has_autoload_candidate(&self, mod_atom: u32) -> bool {
+        self.autoloader.is_some()
+            && !self.slots.contains_key(&mod_atom)
+            && !self
+                .failed_autoloads
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&mod_atom)
+    }
+
+    pub fn fetch_autoload_bytes(&self, mod_atom: u32, mod_name: &str) -> Option<Vec<u8>> {
+        let loader = self.autoloader.as_ref()?;
+        let dyn_paths: Vec<String> = self
+            .dynamic_code_paths
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let res = loader(mod_name, &dyn_paths);
+        if res.is_none() {
+            self.failed_autoloads
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(mod_atom);
+        }
+        res
+    }
+
+    pub fn read_object_code_bytes(&self, mod_name: &str) -> Option<Vec<u8>> {
+        let loader = self.autoloader.as_ref()?;
+        let dyn_paths: Vec<String> = self
+            .dynamic_code_paths
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        loader(mod_name, &dyn_paths)
+    }
+
+    pub fn mark_autoload_failed(&self, mod_atom: u32) {
+        self.failed_autoloads
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(mod_atom);
+    }
+
+    pub fn add_dynamic_code_path(&self, dir: String, prepend: bool) {
+        let mut guard = self
+            .dynamic_code_paths
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.retain(|p| p != &dir);
+        if prepend {
+            guard.insert(0, dir);
+        } else {
+            guard.push(dir);
+        }
+        // Adding a code path allows previously missing modules to resolve on subsequent attempts.
+        self.failed_autoloads
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+
+    pub fn dynamic_code_paths(&self) -> Vec<String> {
+        self.dynamic_code_paths
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn enqueue_binary_load(&self, mod_atom: u32, bytes: Vec<u8>) {
+        self.failed_autoloads
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&mod_atom);
+        self.staged_binary_loads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push_back((mod_atom, bytes));
+    }
+
+    pub fn pop_staged_binary_load(&self) -> Option<(u32, Vec<u8>)> {
+        self.staged_binary_loads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop_front()
+    }
+
+    pub fn mark_app_started(&self, app_atom: u32) -> bool {
+        self.started_apps
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(app_atom)
+    }
+
+    pub fn is_app_started(&self, app_atom: u32) -> bool {
+        self.started_apps
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&app_atom)
+    }
+
+    pub fn set_init_args(&self, args: Vec<(String, Vec<Vec<String>>)>, plain: Vec<String>) {
+        *self.init_args.write().unwrap_or_else(|e| e.into_inner()) = args;
+        *self.plain_args.write().unwrap_or_else(|e| e.into_inner()) = plain;
+    }
+
+    pub fn get_init_arg(&self, key: &str) -> Option<Vec<Vec<String>>> {
+        let guard = self.init_args.read().unwrap_or_else(|e| e.into_inner());
+        let mut combined = Vec::new();
+        for (k, vals) in guard.iter() {
+            if k == key {
+                combined.extend(vals.iter().cloned());
+            }
+        }
+        (!combined.is_empty()).then_some(combined)
+    }
+
+    pub fn all_init_args(&self) -> Vec<(String, Vec<Vec<String>>)> {
+        self.init_args
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn plain_init_args(&self) -> Vec<String> {
+        self.plain_args
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn set_host_writer(&self, writer: HostWriteFn) {
+        *self.host_writer.write().unwrap_or_else(|e| e.into_inner()) = Some(writer);
+    }
+
+    pub fn set_virtual_fs(&self, reader: VirtualReadFn, stat: VirtualStatFn) {
+        *self
+            .virtual_reader
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(reader);
+        *self.virtual_stat.write().unwrap_or_else(|e| e.into_inner()) = Some(stat);
+    }
+
+    pub fn read_virtual_file(&self, path: &str) -> Option<Vec<u8>> {
+        self.virtual_reader
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(|f| f(path))
+    }
+
+    pub fn stat_virtual_file(&self, path: &str) -> Option<(u64, bool, u32)> {
+        self.virtual_stat
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(|f| f(path))
+    }
+
+    pub fn write_host_output(&self, is_stderr: bool, bytes: &[u8]) {
+        if let Some(w) = self
+            .host_writer
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            w(is_stderr, bytes);
+        } else {
+            use std::io::Write as _;
+            if is_stderr {
+                let _ = std::io::stderr().write_all(bytes);
+                let _ = std::io::stderr().flush();
+            } else {
+                let _ = std::io::stdout().write_all(bytes);
+                let _ = std::io::stdout().flush();
+            }
         }
     }
 

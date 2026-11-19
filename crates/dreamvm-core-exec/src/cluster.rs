@@ -16,9 +16,9 @@ use dreamvm_core_actor::{
     PidSlotDirectory, ScopedBridge, ScopedHomeHandle, ScopedProcessCtx, ServiceHome,
     ServiceHomeObj, SignalEnvelope, SignalFoldResult, SpawnMemOpts, SpawnTarget, ThreadBridge,
     ThreadCtx, ThreadHomeHandle, ThreadOutboundEffect, ThreadTierPool, TimerToken, TurnOutcome,
-    TurnOutcomeView, TypedGenServer, alloc_kernel_ref_id, alloc_local_ref_on_owner,
-    enqueue_down_object_tuple, enqueue_exit_tuple, fold_signal_into_actor, gate_bits,
-    pack_alias_ref_id_ext, read_local_ref_id,
+    TurnOutcomeView, TypedGenServer, alloc_kernel_ref_id, enqueue_down_object_tuple,
+    enqueue_exit_tuple, fold_signal_into_actor, gate_bits, pack_alias_ref_id_ext,
+    read_local_ref_id,
 };
 use dreamvm_core_code::{
     CLOSURE_FLAG_HAS_MOD_ID, CodeGen, CodeLoadError, CodeModule, CodeServer, FAULT_MAX_HEAP_KILLED,
@@ -662,21 +662,26 @@ pub fn try_eval_kernel_bif<'code>(
                     &[RawWord::atom(named_target_atom), RawWord::atom(node_atom)],
                 );
                 env.saved_words.push(name_obj);
-                let ref_for_down = alloc_local_ref_on_owner(env.heap, mon_ref_id);
+                if env.heap.young_top + 8 > env.heap.young.len() {
+                    gc_turn_roots(env, None, 8);
+                }
                 let popped_obj = env.saved_words.pop().unwrap_or(name_obj);
-                let down_t = alloc_tuple_gc(
-                    env,
-                    &[
-                        RawWord::atom(dreamvm_core_word::ATOM_DOWN),
-                        ref_for_down,
-                        RawWord::atom(ATOM_PROCESS),
-                        popped_obj,
-                        RawWord::atom(kctx.dir.atom_noproc),
-                    ],
-                );
+                let top = env.heap.young_top;
+                env.heap.young[top] = RawWord::local_ref_header();
+                env.heap.young[top + 1] = RawWord(mon_ref_id);
+                let ref_w = RawWord::direct(TAG_BOXED, SPACE_YOUNG, top);
+                env.heap.young[top + 2] = RawWord::tuple_header(5);
+                env.heap.young[top + 3] = RawWord::atom(dreamvm_core_word::ATOM_DOWN);
+                env.heap.young[top + 4] = ref_w;
+                env.heap.young[top + 5] = RawWord::atom(ATOM_PROCESS);
+                env.heap.young[top + 6] = popped_obj;
+                env.heap.young[top + 7] = RawWord::atom(kctx.dir.atom_noproc);
+                let down_t = RawWord::direct(TAG_TUPLE, SPACE_YOUNG, top + 2);
+                env.heap.young_top = top + 8;
                 env.mailbox.push_back(down_t);
+                return Some(Ok(ref_w));
             }
-            let ref_w = alloc_local_ref_on_owner(env.heap, mon_ref_id);
+            let ref_w = alloc_local_ref_gc(env, mon_ref_id);
             Some(Ok(ref_w))
         }
         ("demonitor", 1) | ("demonitor", 2) => {
@@ -787,7 +792,7 @@ pub fn try_eval_kernel_bif<'code>(
             ensure_cold_state(env.cold_suspended)
                 .active_aliases
                 .push(alias_id);
-            let ref_w = alloc_local_ref_on_owner(env.heap, alias_id);
+            let ref_w = alloc_local_ref_gc(env, alias_id);
             Some(Ok(ref_w))
         }
         ("unalias", 1) => {
@@ -812,7 +817,7 @@ pub fn try_eval_kernel_bif<'code>(
                 .unwrap_or(false);
             Some(Ok(bool_word(was_active)))
         }
-        ("send", 2) | ("send", 3) => {
+        ("send" | "!", 2) | ("send", 3) => {
             let dst = env.regs[0];
             let msg = env.regs[1];
             let mut prio = false;
@@ -966,10 +971,387 @@ pub fn try_eval_kernel_bif<'code>(
             }
             Some(Ok(bool_word(false)))
         }
+        ("group_leader", 0) => {
+            let gl = env
+                .cold_suspended
+                .as_ref()
+                .and_then(|c| c.group_leader)
+                .or_else(|| {
+                    let user_atom = env.atoms?.intern("user");
+                    kctx.dir.whereis_name(user_atom)
+                })
+                .unwrap_or(env.self_pid);
+            Some(Ok(gl))
+        }
+        ("group_leader", 2) => {
+            let gl_pid = env.regs[0];
+            let target_pid = env.regs[1];
+            if gl_pid.as_pid().is_none() || target_pid.as_pid().is_none() {
+                return Some(Err(raise_beam_error(
+                    env,
+                    pc,
+                    *reds,
+                    ATOM_ERROR,
+                    RawWord::atom(ATOM_BADARG),
+                )));
+            }
+            if target_pid == env.self_pid {
+                ensure_cold_state(env.cold_suspended).group_leader = Some(gl_pid);
+            }
+            Some(Ok(RawWord::atom(ATOM_TRUE)))
+        }
+        ("halt", 0) | ("halt", 1) | ("halt", 2) => {
+            let status = if arity == 0 {
+                0
+            } else if let Some(n) = env.regs[0].as_small() {
+                if !(0..=255).contains(&n) {
+                    return Some(Err(raise_beam_error(
+                        env,
+                        pc,
+                        *reds,
+                        ATOM_ERROR,
+                        RawWord::atom(ATOM_BADARG),
+                    )));
+                }
+                n as i32
+            } else if env.regs[0] == RawWord::atom(env.atoms.map_or(0, |a| a.intern("abort"))) {
+                134
+            } else {
+                1
+            };
+            *env.pc = pc as u32;
+            *env.reductions_left = 0;
+            *reds = 0;
+            Some(Err(Err(TurnOutcome {
+                kind: dreamvm_core_actor::TurnKind::Trap,
+                payload: dreamvm_core_code::pack_halt_trap_payload(status),
+            })))
+        }
+        ("start_timer", 3 | 4) | ("send_after", 3 | 4) => Some(eval_start_or_send_timer_bif(
+            env,
+            kctx,
+            pc,
+            *reds,
+            fname == "start_timer",
+            arity,
+        )),
+        ("cancel_timer", 1 | 2) | ("read_timer", 1 | 2) => Some(eval_cancel_or_read_timer_bif(
+            env,
+            kctx,
+            pc,
+            *reds,
+            fname == "cancel_timer",
+            arity,
+        )),
         _ => {
             crate::trace_ops::try_eval_trace_or_reg_bif(env, kctx, pc, reds, "erlang", fname, arity)
         }
     }
+}
+
+static NEXT_BIF_TIMER_REF: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(1 << 32);
+
+fn extract_local_ref_id(heap: &RegionOwner, w: RawWord) -> Option<u64> {
+    if w.tag() != TAG_BOXED {
+        return None;
+    }
+    heap.with_turn_read(w, |read, _| {
+        let s = read.space_slice(w.0);
+        let idx = w.ptr_index();
+        let hdr = s.get(idx)?.0;
+        if (hdr & HDR_SUBTAG_MASK) != dreamvm_core_word::HDR_LOCAL_REF {
+            return None;
+        }
+        Some(s.get(idx + 1)?.0)
+    })
+    .flatten()
+}
+
+fn eval_start_or_send_timer_bif<'code>(
+    env: &mut InterpTurnEnv<'_, 'code>,
+    kctx: &mut KernelTurnCtx<'_>,
+    pc: usize,
+    reds: u32,
+    wrap_timeout_tuple: bool,
+    arity: u8,
+) -> Result<RawWord, Result<usize, TurnOutcome>> {
+    let time_w = env.regs[0];
+    let dest_w = env.regs[1];
+    let msg_w = env.regs[2];
+    let mut abs = false;
+    if arity == 4 {
+        let Some(opts) = crate::beam_ops::unpack_proper_list(env.heap, env.regs[3]) else {
+            return Err(raise_beam_error(
+                env,
+                pc,
+                reds,
+                ATOM_ERROR,
+                RawWord::atom(ATOM_BADARG),
+            ));
+        };
+        let Some(atoms) = env.atoms else {
+            return Err(raise_beam_error(
+                env,
+                pc,
+                reds,
+                ATOM_ERROR,
+                RawWord::atom(ATOM_BADARG),
+            ));
+        };
+        for opt in opts {
+            let kv = env
+                .heap
+                .with_turn_read(opt, |r, bw| {
+                    if r.tuple_arity(bw)? != 2 {
+                        return None;
+                    }
+                    Some((
+                        r.tuple_element_1based(bw, 1)?.raw(),
+                        r.tuple_element_1based(bw, 2)?.raw(),
+                    ))
+                })
+                .flatten();
+            let Some((kw, vw)) = kv else {
+                return Err(raise_beam_error(
+                    env,
+                    pc,
+                    reds,
+                    ATOM_ERROR,
+                    RawWord::atom(ATOM_BADARG),
+                ));
+            };
+            let Some(ka) = kw.as_atom().and_then(|a| atoms.resolve(a)) else {
+                return Err(raise_beam_error(
+                    env,
+                    pc,
+                    reds,
+                    ATOM_ERROR,
+                    RawWord::atom(ATOM_BADARG),
+                ));
+            };
+            match ka.as_str() {
+                "abs" => {
+                    if vw == RawWord::atom(ATOM_TRUE) {
+                        abs = true;
+                    } else if vw == RawWord::atom(ATOM_FALSE) {
+                        abs = false;
+                    } else {
+                        return Err(raise_beam_error(
+                            env,
+                            pc,
+                            reds,
+                            ATOM_ERROR,
+                            RawWord::atom(ATOM_BADARG),
+                        ));
+                    }
+                }
+                _ => {
+                    return Err(raise_beam_error(
+                        env,
+                        pc,
+                        reds,
+                        ATOM_ERROR,
+                        RawWord::atom(ATOM_BADARG),
+                    ));
+                }
+            }
+        }
+    }
+
+    let Some(raw_time) = time_w.as_small() else {
+        return Err(raise_beam_error(
+            env,
+            pc,
+            reds,
+            ATOM_ERROR,
+            RawWord::atom(ATOM_BADARG),
+        ));
+    };
+    if (!abs && !(0..=4_294_967_295).contains(&raw_time))
+        || (dest_w.as_pid().is_none() && dest_w.as_atom().is_none())
+    {
+        return Err(raise_beam_error(
+            env,
+            pc,
+            reds,
+            ATOM_ERROR,
+            RawWord::atom(ATOM_BADARG),
+        ));
+    }
+    let delay_ms = raw_time.max(0) as u64;
+    let ref_id = NEXT_BIF_TIMER_REF.fetch_add(1, Ordering::Relaxed);
+
+    env.saved_words.push(dest_w);
+    env.saved_words.push(msg_w);
+    if env.heap.young_top + 2 > env.heap.young.len() {
+        gc_turn_roots(env, None, 2);
+    }
+    let top = env.heap.young_top;
+    env.heap.young[top] = RawWord::local_ref_header();
+    env.heap.young[top + 1] = RawWord(ref_id);
+    env.heap.young_top = top + 2;
+    let tref = RawWord::direct(TAG_BOXED, SPACE_YOUNG, top);
+
+    let msg_reloc = env.saved_words.pop().unwrap_or(msg_w);
+    let dest_reloc = env.saved_words.pop().unwrap_or(dest_w);
+
+    env.saved_words.push(tref);
+    env.saved_words.push(dest_reloc);
+    let payload_w = if wrap_timeout_tuple {
+        alloc_tuple_gc(env, &[RawWord::atom(ATOM_TIMEOUT), tref, msg_reloc])
+    } else {
+        msg_reloc
+    };
+    let dest_final = env.saved_words.pop().unwrap_or(dest_reloc);
+    let tref_final = env.saved_words.pop().unwrap_or(tref);
+    let payload_det = DetachedTerm::from_owner(env.heap, payload_w);
+
+    kctx.dir
+        .schedule_bif_timer(ref_id, delay_ms, abs, dest_final, payload_det);
+    if delay_ms == 0 {
+        let _ = kctx.dir.advance_bif_timers_to(kctx.dir.current_clock_ms());
+    }
+    Ok(tref_final)
+}
+
+fn eval_cancel_or_read_timer_bif<'code>(
+    env: &mut InterpTurnEnv<'_, 'code>,
+    kctx: &mut KernelTurnCtx<'_>,
+    pc: usize,
+    reds: u32,
+    is_cancel: bool,
+    arity: u8,
+) -> Result<RawWord, Result<usize, TurnOutcome>> {
+    let tref = env.regs[0];
+    if !crate::beam_ops::eval_type_test(env.heap, dreamvm_core_code::TypeTestKind::Reference, tref)
+    {
+        return Err(raise_beam_error(
+            env,
+            pc,
+            reds,
+            ATOM_ERROR,
+            RawWord::atom(ATOM_BADARG),
+        ));
+    }
+    let mut is_async = false;
+    let mut want_info = true;
+    if arity == 2 {
+        let Some(opts) = crate::beam_ops::unpack_proper_list(env.heap, env.regs[1]) else {
+            return Err(raise_beam_error(
+                env,
+                pc,
+                reds,
+                ATOM_ERROR,
+                RawWord::atom(ATOM_BADARG),
+            ));
+        };
+        let Some(atoms) = env.atoms else {
+            return Err(raise_beam_error(
+                env,
+                pc,
+                reds,
+                ATOM_ERROR,
+                RawWord::atom(ATOM_BADARG),
+            ));
+        };
+        for opt in opts {
+            let kv = env
+                .heap
+                .with_turn_read(opt, |r, bw| {
+                    if r.tuple_arity(bw)? != 2 {
+                        return None;
+                    }
+                    Some((
+                        r.tuple_element_1based(bw, 1)?.raw(),
+                        r.tuple_element_1based(bw, 2)?.raw(),
+                    ))
+                })
+                .flatten();
+            let Some((kw, vw)) = kv else {
+                return Err(raise_beam_error(
+                    env,
+                    pc,
+                    reds,
+                    ATOM_ERROR,
+                    RawWord::atom(ATOM_BADARG),
+                ));
+            };
+            let Some(ka) = kw.as_atom().and_then(|a| atoms.resolve(a)) else {
+                return Err(raise_beam_error(
+                    env,
+                    pc,
+                    reds,
+                    ATOM_ERROR,
+                    RawWord::atom(ATOM_BADARG),
+                ));
+            };
+            let b = if vw == RawWord::atom(ATOM_TRUE) {
+                true
+            } else if vw == RawWord::atom(ATOM_FALSE) {
+                false
+            } else {
+                return Err(raise_beam_error(
+                    env,
+                    pc,
+                    reds,
+                    ATOM_ERROR,
+                    RawWord::atom(ATOM_BADARG),
+                ));
+            };
+            match ka.as_str() {
+                "async" => is_async = b,
+                "info" if is_cancel => want_info = b,
+                _ => {
+                    return Err(raise_beam_error(
+                        env,
+                        pc,
+                        reds,
+                        ATOM_ERROR,
+                        RawWord::atom(ATOM_BADARG),
+                    ));
+                }
+            }
+        }
+    }
+
+    let rem_opt = extract_local_ref_id(env.heap, tref).and_then(|id| {
+        if is_cancel {
+            kctx.dir.cancel_bif_timer(id)
+        } else {
+            kctx.dir.read_bif_timer(id)
+        }
+    });
+    let res_w = match rem_opt {
+        Some(rem) => RawWord::small(i64::try_from(rem).unwrap_or(i64::MAX >> 4)),
+        None => RawWord::atom(ATOM_FALSE),
+    };
+
+    if arity == 2 {
+        if !want_info {
+            return Ok(RawWord::atom(ATOM_OK));
+        }
+        if is_async {
+            if let Some(atoms) = env.atoms {
+                let tag = RawWord::atom(atoms.intern(if is_cancel {
+                    "cancel_timer"
+                } else {
+                    "read_timer"
+                }));
+                let msg = alloc_tuple_gc(env, &[tag, tref, res_w]);
+                let det = DetachedTerm::from_owner(env.heap, msg);
+                let _ = kctx.dir.send_signal(
+                    env.self_pid,
+                    SignalEnvelope::Message {
+                        from: RawWord::nil(),
+                        payload: det,
+                    },
+                );
+            }
+            return Ok(RawWord::atom(ATOM_OK));
+        }
+    }
+    Ok(res_w)
 }
 
 fn parse_max_heap_opt(env: &InterpTurnEnv<'_, '_>, val_w: RawWord) -> Option<(u64, bool, bool)> {
@@ -1097,13 +1479,15 @@ fn spawn_closure_with_opts(
     } else {
         None
     };
+    let mut fun_reloc = fun_w;
     let (initial_monitor, ret_word) = if do_mon {
         let mon_ref_id = alloc_kernel_ref_id();
         ensure_cold_state(env.cold_suspended)
             .outbound_monitors
             .push((mon_ref_id, child_pid));
-        let ref_w = alloc_local_ref_on_owner(env.heap, mon_ref_id);
-        let pair = alloc_tuple_gc(env, &[child_pid, ref_w]);
+        env.saved_words.push(fun_w);
+        let pair = alloc_pid_ref_pair_gc(env, child_pid, mon_ref_id);
+        fun_reloc = env.saved_words.pop().unwrap_or(fun_w);
         (Some(MonitorEntry::pid(mon_ref_id, env.self_pid)), pair)
     } else {
         (None, child_pid)
@@ -1131,10 +1515,14 @@ fn spawn_closure_with_opts(
         let erl_a = atoms.intern("erlang");
         let app_a = atoms.intern("apply");
         env.saved_words.push(ret_word);
+        env.saved_words.push(fun_reloc);
         let nil_cons = alloc_cons_gc(env, RawWord::nil(), RawWord::nil());
+        let fw_r = env.saved_words.pop().unwrap_or(fun_reloc);
         env.saved_words.push(nil_cons);
+        env.saved_words.push(fw_r);
+        let fw_r2 = env.saved_words.pop().unwrap_or(fw_r);
         let nc = env.saved_words.pop().unwrap_or(RawWord::nil());
-        let args_list = alloc_cons_gc(env, fun_w, nc);
+        let args_list = alloc_cons_gc(env, fw_r2, nc);
         let rw = env.saved_words.pop().unwrap_or(ret_word);
         env.saved_words.push(rw);
         crate::trace_ops::emit_spawn_seq_trace(
@@ -1151,6 +1539,36 @@ fn spawn_closure_with_opts(
         return Ok(rw_final);
     }
     Ok(ret_word)
+}
+
+fn alloc_local_ref_gc(env: &mut InterpTurnEnv<'_, '_>, ref_id: u64) -> RawWord {
+    if env.heap.young_top + 2 > env.heap.young.len() {
+        gc_turn_roots(env, None, 2);
+    }
+    let top = env.heap.young_top;
+    env.heap.young[top] = RawWord::local_ref_header();
+    env.heap.young[top + 1] = RawWord(ref_id);
+    env.heap.young_top = top + 2;
+    RawWord::direct(TAG_BOXED, SPACE_YOUNG, top)
+}
+
+fn alloc_pid_ref_pair_gc(
+    env: &mut InterpTurnEnv<'_, '_>,
+    child_pid: RawWord,
+    mon_ref_id: u64,
+) -> RawWord {
+    if env.heap.young_top + 5 > env.heap.young.len() {
+        gc_turn_roots(env, None, 5);
+    }
+    let top = env.heap.young_top;
+    env.heap.young[top] = RawWord::local_ref_header();
+    env.heap.young[top + 1] = RawWord(mon_ref_id);
+    let ref_w = RawWord::direct(TAG_BOXED, SPACE_YOUNG, top);
+    env.heap.young[top + 2] = RawWord::tuple_header(2);
+    env.heap.young[top + 3] = child_pid;
+    env.heap.young[top + 4] = ref_w;
+    env.heap.young_top = top + 5;
+    RawWord::direct(TAG_TUPLE, SPACE_YOUNG, top + 2)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1204,15 +1622,15 @@ fn spawn_mfa_with_opts(
     for a in raw_args {
         det_args.push(DetachedTerm::from_owner(env.heap, a));
     }
+    let mut args_reloc = args_w;
     let (initial_monitor, ret_word) = if do_mon {
         let mon_ref_id = alloc_kernel_ref_id();
         ensure_cold_state(env.cold_suspended)
             .outbound_monitors
             .push((mon_ref_id, child_pid));
         env.saved_words.push(args_w);
-        let ref_w = alloc_local_ref_on_owner(env.heap, mon_ref_id);
-        let pair = alloc_tuple_gc(env, &[child_pid, ref_w]);
-        let _ = env.saved_words.pop();
+        let pair = alloc_pid_ref_pair_gc(env, child_pid, mon_ref_id);
+        args_reloc = env.saved_words.pop().unwrap_or(args_w);
         (Some(MonitorEntry::pid(mon_ref_id, env.self_pid)), pair)
     } else {
         (None, child_pid)
@@ -1246,7 +1664,7 @@ fn spawn_mfa_with_opts(
             f_atom,
             arity_u8,
             RawWord::nil(),
-            args_w,
+            args_reloc,
         );
         let rw_final = env.saved_words.pop().unwrap_or(ret_word);
         return Ok(rw_final);
@@ -1372,6 +1790,91 @@ fn eval_process_flag(
             let prev = cold.min_heap_size;
             cold.min_heap_size = words as u64;
             Ok(RawWord::small(prev as i64))
+        }
+        "error_handler" => {
+            let Some(new_mod) = val_w.as_atom() else {
+                return Err(raise_beam_error(
+                    env,
+                    pc,
+                    reds,
+                    ATOM_ERROR,
+                    RawWord::atom(ATOM_BADARG),
+                ));
+            };
+            let default_eh = atoms.intern("error_handler");
+            let cold = ensure_cold_state(env.cold_suspended);
+            let prev = cold.error_handler.unwrap_or(default_eh);
+            cold.error_handler = Some(new_mod);
+            Ok(RawWord::atom(prev))
+        }
+        "priority" => {
+            let Some(pa) = val_w.as_atom() else {
+                return Err(raise_beam_error(
+                    env,
+                    pc,
+                    reds,
+                    ATOM_ERROR,
+                    RawWord::atom(ATOM_BADARG),
+                ));
+            };
+            if !matches!(
+                atoms.resolve(pa).as_deref(),
+                Some("low" | "normal" | "high" | "max")
+            ) {
+                return Err(raise_beam_error(
+                    env,
+                    pc,
+                    reds,
+                    ATOM_ERROR,
+                    RawWord::atom(ATOM_BADARG),
+                ));
+            }
+            Ok(RawWord::atom(atoms.intern("normal")))
+        }
+        "message_queue_data" => {
+            let Some(ma) = val_w.as_atom() else {
+                return Err(raise_beam_error(
+                    env,
+                    pc,
+                    reds,
+                    ATOM_ERROR,
+                    RawWord::atom(ATOM_BADARG),
+                ));
+            };
+            if !matches!(atoms.resolve(ma).as_deref(), Some("off_heap" | "on_heap")) {
+                return Err(raise_beam_error(
+                    env,
+                    pc,
+                    reds,
+                    ATOM_ERROR,
+                    RawWord::atom(ATOM_BADARG),
+                ));
+            }
+            Ok(RawWord::atom(atoms.intern("on_heap")))
+        }
+        "sensitive" | "async_dist" => {
+            if val_w != RawWord::atom(ATOM_TRUE) && val_w != RawWord::atom(ATOM_FALSE) {
+                return Err(raise_beam_error(
+                    env,
+                    pc,
+                    reds,
+                    ATOM_ERROR,
+                    RawWord::atom(ATOM_BADARG),
+                ));
+            }
+            Ok(RawWord::atom(ATOM_FALSE))
+        }
+        "fullsweep_after" => {
+            if val_w.as_small().filter(|&n| n >= 0).is_none() {
+                return Err(raise_beam_error(
+                    env,
+                    pc,
+                    reds,
+                    ATOM_ERROR,
+                    RawWord::atom(ATOM_BADARG),
+                ));
+            }
+            Ok(RawWord::small(65_535))
         }
         _ => Err(raise_beam_error(
             env,
@@ -1679,6 +2182,20 @@ fn eval_one_process_info_item(
                 list
             }
             "current_stacktrace" => crate::beam_ops::build_current_stacktrace(env, pc),
+            "group_leader" => env
+                .cold_suspended
+                .as_ref()
+                .and_then(|c| c.group_leader)
+                .or_else(|| kctx.dir.whereis_name(atoms.intern("user")))
+                .unwrap_or(env.self_pid),
+            "priority" => RawWord::atom(atoms.intern("normal")),
+            "error_handler" => RawWord::atom(
+                env.cold_suspended
+                    .as_ref()
+                    .and_then(|c| c.error_handler)
+                    .unwrap_or_else(|| atoms.intern("error_handler")),
+            ),
+            "monitors" | "monitored_by" => RawWord::nil(),
             "status" => RawWord::atom(atoms.intern("running")),
             _ => return None,
         }
@@ -1721,6 +2238,18 @@ fn eval_one_process_info_item(
                 let waiting = (slot.proc_flags_bits.load(Ordering::Acquire) & 2) != 0;
                 RawWord::atom(atoms.intern(if waiting { "waiting" } else { "runnable" }))
             }
+            "group_leader" => kctx
+                .dir
+                .whereis_name(atoms.intern("user"))
+                .unwrap_or(target),
+            "priority" => RawWord::atom(atoms.intern("normal")),
+            "error_handler" => RawWord::atom(
+                env.cold_suspended
+                    .as_ref()
+                    .and_then(|c| c.error_handler)
+                    .unwrap_or_else(|| atoms.intern("error_handler")),
+            ),
+            "monitors" | "monitored_by" => RawWord::nil(),
             "dictionary" => RawWord::nil(),
             "current_stacktrace" => RawWord::nil(),
             "reductions" => RawWord::small(0),
@@ -1768,6 +2297,16 @@ fn eval_hibernate<'code>(
         None
     };
     let Some((target_mod_id, target_mod, entry_pc)) = resolved else {
+        if let Some(cs) = env.code_server
+            && cs.has_autoload_candidate(m_atom)
+        {
+            *env.pc = pc as u32;
+            *env.reductions_left = 0;
+            return Err(Err(TurnOutcome {
+                kind: dreamvm_core_actor::TurnKind::Trap,
+                payload: dreamvm_core_code::pack_autoload_trap_payload(m_atom),
+            }));
+        }
         return Err(raise_beam_error(
             env,
             pc,
@@ -1892,6 +2431,10 @@ pub struct SchedulerShard {
     turn_events: Vec<KernelTurnEvent>,
     expired_pids: Vec<RawWord>,
     on_load_waiters: Vec<(u32, u32)>,
+    autoload_waiters: Vec<(u32, u32)>,
+    load_binary_waiters: Vec<(u32, u32)>,
+    deferred_spawns: Vec<(u32, PendingSpawn)>,
+    pub halt_status: Option<i32>,
     drain_signals: Vec<SignalEnvelope, OriginAlloc<Processes>>,
     drain_spawns: Vec<PendingSpawn, OriginAlloc<Processes>>,
     results: Option<Arc<Mutex<HashMap<u64, CompletedActorRecord>>>>,
@@ -1949,6 +2492,10 @@ impl SchedulerShard {
             turn_events: Vec::new(),
             expired_pids: Vec::new(),
             on_load_waiters: Vec::new(),
+            autoload_waiters: Vec::new(),
+            load_binary_waiters: Vec::new(),
+            deferred_spawns: Vec::new(),
+            halt_status: None,
             drain_signals: Vec::new_in(OriginAlloc::new()),
             drain_spawns: Vec::new_in(OriginAlloc::new()),
             results,
@@ -2002,6 +2549,51 @@ impl SchedulerShard {
     }
 
     fn instantiate_spawn(&mut self, req: PendingSpawn) {
+        if let SpawnTarget::BeamMfa {
+            mod_atom,
+            fun_atom,
+            args,
+        } = &req.target
+            && !crate::beam_ops::is_native_bif_mfa(
+                Some(&self.atoms),
+                *mod_atom,
+                *fun_atom,
+                args.len() as u8,
+            )
+            && (self.code_server.has_autoload_candidate(*mod_atom)
+                || (self.code_server.get_active(*mod_atom).is_none()
+                    && self.code_server.has_pending_on_load(*mod_atom)))
+        {
+            let m = *mod_atom;
+            self.deferred_spawns.push((m, req));
+            return;
+        }
+        if let SpawnTarget::BeamClosure { fun, .. } = &req.target {
+            let mut probe =
+                RegionOwner::with_literals(32, 8, self.code_server.global_literals().clone());
+            let fw = fun.materialize_into(&mut probe);
+            let ext_mod = probe
+                .with_turn_read(fw, |read, _| {
+                    let s = read.space_slice(fw.0);
+                    let idx = fw.ptr_index();
+                    let hdr = s.get(idx)?.0;
+                    if (hdr & HDR_SUBTAG_MASK) != HDR_CLOSURE {
+                        return None;
+                    }
+                    let flags = ((hdr >> 7) & 0xFF) as u8;
+                    let w1 = s.get(idx + 1)?.0;
+                    ((flags & CLOSURE_FLAG_EXT_FUN) != 0).then_some((w1 >> 32) as u32)
+                })
+                .flatten();
+            if let Some(m) = ext_mod
+                && (self.code_server.has_autoload_candidate(m)
+                    || (self.code_server.get_active(m).is_none()
+                        && self.code_server.has_pending_on_load(m)))
+            {
+                self.deferred_spawns.push((m, req));
+                return;
+            }
+        }
         let slot_idx = req.slot_idx;
         self.ensure_slot_len(slot_idx);
 
@@ -2011,7 +2603,31 @@ impl SchedulerShard {
                 fun_atom,
                 args,
             } => {
-                if let Some((mod_id, entry_pc)) =
+                if crate::beam_ops::is_native_bif_mfa(
+                    Some(&self.atoms),
+                    mod_atom,
+                    fun_atom,
+                    args.len() as u8,
+                ) {
+                    let tramp = Arc::new(CodeModule::new_ext_call_trampoline(
+                        mod_atom,
+                        fun_atom,
+                        args.len() as u8,
+                    ));
+                    let mut actor = Actor::new_beam(req.pid, tramp, req.young_cap, req.old_cap);
+                    actor.exec.heap.lit = self.code_server.global_literals().clone();
+                    if let ExecutionHome::Beam(beam) = &mut actor.exec.home {
+                        beam.active_mod_id = u32::MAX;
+                    }
+                    actor.hot.pc = 0;
+                    for (i, det) in args.iter().enumerate().take(NUM_X_REGS) {
+                        let w = det.materialize_into(&mut actor.exec.heap);
+                        actor.set_reg(i, w);
+                    }
+                    actor.hot.young_top = actor.exec.heap.young_used() as u32;
+                    actor.hot.young_limit = actor.exec.heap.young_capacity() as u32;
+                    Ok(actor)
+                } else if let Some((mod_id, entry_pc)) =
                     self.code_server
                         .resolve_export(mod_atom, fun_atom, args.len() as u8)
                     && let Some(mod_arc) = self.code_server.get_arc_by_id(mod_id)
@@ -2192,6 +2808,24 @@ impl SchedulerShard {
             let mod_atom = (packed >> 32) as u32;
             let fun_atom = packed as u32;
             let arity = args_det.len() as u8;
+            if crate::beam_ops::is_native_bif_mfa(Some(&self.atoms), mod_atom, fun_atom, arity) {
+                let tramp = Arc::new(CodeModule::new_ext_call_trampoline(
+                    mod_atom, fun_atom, arity,
+                ));
+                let mut actor = Actor::new_beam(pid, tramp, young_cap, old_cap);
+                actor.exec.heap = temp_heap;
+                if let ExecutionHome::Beam(beam) = &mut actor.exec.home {
+                    beam.active_mod_id = u32::MAX;
+                }
+                actor.hot.pc = 0;
+                for (i, d) in args_det.iter().enumerate().take(NUM_X_REGS) {
+                    let w = d.materialize_into(&mut actor.exec.heap);
+                    actor.set_reg(i, w);
+                }
+                actor.hot.young_top = actor.exec.heap.young_used() as u32;
+                actor.hot.young_limit = actor.exec.heap.young_capacity() as u32;
+                return Ok(actor);
+            }
             let Some((mod_id, entry_pc)) =
                 self.code_server.resolve_export(mod_atom, fun_atom, arity)
             else {
@@ -2426,8 +3060,16 @@ impl SchedulerShard {
                 actor.exec.heap.lit = Arc::clone(global_lits);
             }
 
+            let active_beam_oversized = match &actor.exec.home {
+                ExecutionHome::Beam(beam) => match self.code_server.get_by_id(beam.active_mod_id) {
+                    Some(m) => m.insns.len() > 8_192,
+                    None => true,
+                },
+                _ => false,
+            };
             let outcome = if matches!(actor.exec.home, ExecutionHome::Beam(_))
                 && (actor.hot.gates & gate_bits::JIT_EXCLUDE) == 0
+                && !active_beam_oversized
                 && let Some(runner) = custom_beam
             {
                 runner(
@@ -2696,7 +3338,34 @@ impl SchedulerShard {
                 self.run_queue.push_back(slot_idx);
             }
             TurnOutcomeView::Trap => {
-                if let Some(wait_mod) =
+                if let Some(halt_code) =
+                    dreamvm_core_code::unpack_halt_trap_payload(outcome.payload)
+                {
+                    self.halt_status = Some(halt_code);
+                    if let Some(Some(actor)) = self.slots.get_mut(slot_idx as usize) {
+                        actor.hot.status = ActorStatus::WaitingRecv;
+                    }
+                } else if let Some(autoload_mod) =
+                    dreamvm_core_code::unpack_autoload_trap_payload(outcome.payload)
+                {
+                    if let Some(Some(actor)) = self.slots.get_mut(slot_idx as usize) {
+                        actor.hot.status = ActorStatus::WaitingRecv;
+                    }
+                    if let Some(Some(actor)) = self.slots.get(slot_idx as usize) {
+                        self.sync_pid_slot_telemetry(actor, slot_idx);
+                    }
+                    self.autoload_waiters.push((autoload_mod, slot_idx));
+                } else if let Some(lbin_mod) =
+                    dreamvm_core_code::unpack_load_binary_trap_payload(outcome.payload)
+                {
+                    if let Some(Some(actor)) = self.slots.get_mut(slot_idx as usize) {
+                        actor.hot.status = ActorStatus::WaitingRecv;
+                    }
+                    if let Some(Some(actor)) = self.slots.get(slot_idx as usize) {
+                        self.sync_pid_slot_telemetry(actor, slot_idx);
+                    }
+                    self.load_binary_waiters.push((lbin_mod, slot_idx));
+                } else if let Some(wait_mod) =
                     dreamvm_core_code::unpack_on_load_trap_payload(outcome.payload)
                     && self.code_server.has_pending_on_load(wait_mod)
                 {
@@ -3000,6 +3669,66 @@ impl SchedulerShard {
                 idx += 1;
             }
         }
+        let mut ready_spawns = Vec::new();
+        let mut s_idx = 0usize;
+        while s_idx < self.deferred_spawns.len() {
+            if self.deferred_spawns[s_idx].0 == mod_atom {
+                ready_spawns.push(self.deferred_spawns.swap_remove(s_idx).1);
+            } else {
+                s_idx += 1;
+            }
+        }
+        for req in ready_spawns {
+            self.instantiate_spawn(req);
+        }
+    }
+
+    pub fn wake_load_binary_waiters(&mut self, mod_atom: u32, move_to_on_load: bool) {
+        let mut idx = 0usize;
+        while idx < self.load_binary_waiters.len() {
+            if self.load_binary_waiters[idx].0 == mod_atom {
+                let (_, slot_idx) = self.load_binary_waiters.swap_remove(idx);
+                if move_to_on_load {
+                    self.on_load_waiters.push((mod_atom, slot_idx));
+                } else if let Some(Some(actor)) = self.slots.get_mut(slot_idx as usize) {
+                    actor.hot.status = ActorStatus::Runnable;
+                    self.run_queue.push_back(slot_idx);
+                }
+            } else {
+                idx += 1;
+            }
+        }
+    }
+
+    pub fn wake_autoload_waiters(&mut self, mod_atom: u32, move_to_on_load: bool) {
+        let mut idx = 0usize;
+        while idx < self.autoload_waiters.len() {
+            if self.autoload_waiters[idx].0 == mod_atom {
+                let (_, slot_idx) = self.autoload_waiters.swap_remove(idx);
+                if move_to_on_load {
+                    self.on_load_waiters.push((mod_atom, slot_idx));
+                } else if let Some(Some(actor)) = self.slots.get_mut(slot_idx as usize) {
+                    actor.hot.status = ActorStatus::Runnable;
+                    self.run_queue.push_back(slot_idx);
+                }
+            } else {
+                idx += 1;
+            }
+        }
+        if !move_to_on_load {
+            let mut ready_spawns = Vec::new();
+            let mut s_idx = 0usize;
+            while s_idx < self.deferred_spawns.len() {
+                if self.deferred_spawns[s_idx].0 == mod_atom {
+                    ready_spawns.push(self.deferred_spawns.swap_remove(s_idx).1);
+                } else {
+                    s_idx += 1;
+                }
+            }
+            for req in ready_spawns {
+                self.instantiate_spawn(req);
+            }
+        }
     }
 
     fn terminate_actor(
@@ -3016,6 +3745,8 @@ impl SchedulerShard {
             self.active_slot_indices.swap_remove(pos);
         }
         self.on_load_waiters.retain(|&(_, s)| s != slot_idx);
+        self.autoload_waiters.retain(|&(_, s)| s != slot_idx);
+        self.load_binary_waiters.retain(|&(_, s)| s != slot_idx);
         self.run_queue.retain(|&s| s != slot_idx);
         if actor.hot.active_timer.is_some() {
             let _ = self.timer_wheel.cancel(actor.hot.active_timer);
@@ -3211,6 +3942,9 @@ pub struct SimCluster {
     pub wake_epochs_ms: Vec<u64>,
     rng_state: u64,
     results: Arc<Mutex<HashMap<u64, CompletedActorRecord>>>,
+    active_on_loads: Vec<(u32, RawWord)>,
+    halt_status: Option<i32>,
+    target_actor: Option<RawWord>,
 }
 
 impl SimCluster {
@@ -3264,6 +3998,28 @@ impl SimCluster {
             wake_epochs_ms: Vec::new(),
             rng_state: seed ^ 0x9E37_79B9_7F4A_7C15,
             results,
+            active_on_loads: Vec::new(),
+            halt_status: None,
+            target_actor: None,
+        }
+    }
+
+    /// Sets an optional root actor PID; when set, `run_until_quiescent_with` returns as soon
+    /// as `pid` records a completion outcome, keeping background servers (`user`, `init`,
+    /// supervisors) alive for subsequent steps in the same `SimCluster`.
+    pub fn set_target_actor(&mut self, pid: Option<RawWord>) {
+        self.target_actor = pid;
+    }
+
+    #[inline]
+    pub const fn halt_status(&self) -> Option<i32> {
+        self.halt_status
+    }
+
+    pub fn clear_halt_status(&mut self) {
+        self.halt_status = None;
+        for shard in &mut self.shards {
+            shard.halt_status = None;
         }
     }
 
@@ -3432,8 +4188,141 @@ impl SimCluster {
         self.results.lock().unwrap().get(&pid.0).cloned()
     }
 
+    pub fn all_completed_records(&self) -> Vec<(u64, CompletedActorRecord)> {
+        self.results
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(&k, v)| (k, v.clone()))
+            .collect()
+    }
+
     pub fn clear_completed_records(&self) {
         self.results.lock().unwrap().clear();
+    }
+
+    /// Processes completed `-on_load` hooks, staged `code:load_binary/3` payloads, and lazy
+    /// `.beam` autoload requests between turns (`0` locks on the hot turn path).
+    pub fn service_code_traps(&mut self) -> bool {
+        if self.halt_status.is_some() {
+            return false;
+        }
+        for shard in &self.shards {
+            if let Some(code) = shard.halt_status {
+                self.halt_status = Some(code);
+                return false;
+            }
+        }
+
+        let mut progressed = false;
+
+        // 1. Finalize any completed `-on_load` owner processes.
+        let mut idx = 0usize;
+        while idx < self.active_on_loads.len() {
+            let (mod_atom, owner_pid) = self.active_on_loads[idx];
+            if self.completed_record(owner_pid).is_some() {
+                self.active_on_loads.swap_remove(idx);
+                let _ = self.finish_staged_on_load(mod_atom, owner_pid);
+                progressed = true;
+            } else {
+                idx += 1;
+            }
+        }
+
+        // 2. Commit any staged `code:load_binary/3` / `erlang:load_module/2` payloads.
+        while let Some((mod_atom, bytes)) = self.code_server.pop_staged_binary_load() {
+            progressed = true;
+            let mut moved_to_on_load = false;
+            if let Ok(code_mod) =
+                dreamvm_core_code::beam_loader::load_beam_module(&bytes, &self.atoms)
+            {
+                if self.code_server.old_id_of(mod_atom).is_some() {
+                    let _ = self.soft_purge(&self.atoms.resolve(mod_atom).unwrap_or_default());
+                }
+                if let Ok(Some(owner_pid)) = self.stage_beam_on_load(code_mod) {
+                    self.active_on_loads.push((mod_atom, owner_pid));
+                    moved_to_on_load = true;
+                }
+            }
+            for shard in &mut self.shards {
+                shard.wake_load_binary_waiters(mod_atom, moved_to_on_load);
+            }
+        }
+
+        // 3. Resolve any lazy `.beam` autoload traps and deferred spawns.
+        let mut requested_mods: Vec<u32> = Vec::new();
+        for shard in &self.shards {
+            for &(m, _) in &shard.autoload_waiters {
+                if !requested_mods.contains(&m) {
+                    requested_mods.push(m);
+                }
+            }
+            for &(m, _) in &shard.deferred_spawns {
+                let waiting_on_load = self.code_server.get_active(m).is_none()
+                    && self.code_server.has_pending_on_load(m);
+                if !waiting_on_load && !requested_mods.contains(&m) {
+                    requested_mods.push(m);
+                }
+            }
+        }
+
+        for mod_atom in requested_mods {
+            if self.code_server.get_active(mod_atom).is_none()
+                && self.code_server.has_pending_on_load(mod_atom)
+            {
+                for shard in &mut self.shards {
+                    if shard.autoload_waiters.iter().any(|&(m, _)| m == mod_atom) {
+                        progressed = true;
+                        shard.wake_autoload_waiters(mod_atom, true);
+                    }
+                }
+                continue;
+            }
+            progressed = true;
+            if self.code_server.get_active(mod_atom).is_some()
+                || !self.code_server.has_autoload_candidate(mod_atom)
+            {
+                for shard in &mut self.shards {
+                    shard.wake_autoload_waiters(mod_atom, false);
+                }
+                continue;
+            }
+            let Some(mod_name) = self.atoms.resolve(mod_atom) else {
+                self.code_server.mark_autoload_failed(mod_atom);
+                for shard in &mut self.shards {
+                    shard.wake_autoload_waiters(mod_atom, false);
+                }
+                continue;
+            };
+            let mut moved_to_on_load = false;
+            if let Some(bytes) = self.code_server.fetch_autoload_bytes(mod_atom, &mod_name) {
+                match dreamvm_core_code::beam_loader::load_beam_module(&bytes, &self.atoms) {
+                    Ok(code_mod) => {
+                        if code_mod.name_atom != mod_atom {
+                            self.code_server.mark_autoload_failed(mod_atom);
+                        }
+                        match self.stage_beam_on_load(code_mod) {
+                            Ok(Some(owner_pid)) => {
+                                self.active_on_loads.push((mod_atom, owner_pid));
+                                moved_to_on_load = true;
+                            }
+                            Ok(None) => {}
+                            Err(_) => {
+                                self.code_server.mark_autoload_failed(mod_atom);
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        self.code_server.mark_autoload_failed(mod_atom);
+                    }
+                }
+            }
+            for shard in &mut self.shards {
+                shard.wake_autoload_waiters(mod_atom, moved_to_on_load);
+            }
+        }
+
+        progressed
     }
 
     /// Runs the simulated multi-scheduler cluster until quiescence (or `max_turns`).
@@ -3448,17 +4337,29 @@ impl SimCluster {
         mut custom_beam: Option<&mut CustomBeamFn<'a>>,
     ) -> usize {
         let mut turns = 0;
+        let mut timer_advances = 0usize;
         let mut ready_scheds: Vec<usize> = Vec::with_capacity(self.shards.len());
 
         while turns < max_turns {
-            loop {
+            for _ in 0..64 {
                 for shard in &mut self.shards {
                     shard.drain_spawns_and_signals();
                 }
-                if !self
-                    .shards
-                    .iter()
-                    .any(SchedulerShard::has_pending_inbox_work)
+                let code_progressed = self.service_code_traps();
+                if self.halt_status.is_some() {
+                    return turns;
+                }
+                if self
+                    .target_actor
+                    .is_some_and(|pid| self.completed_record(pid).is_some())
+                {
+                    return turns;
+                }
+                if !code_progressed
+                    && !self
+                        .shards
+                        .iter()
+                        .any(SchedulerShard::has_pending_inbox_work)
                 {
                     break;
                 }
@@ -3472,21 +4373,32 @@ impl SimCluster {
             }
 
             if ready_scheds.is_empty() {
-                let earliest = self
+                if timer_advances >= max_turns {
+                    break;
+                }
+                let shard_min = self
                     .shards
                     .iter()
                     .filter_map(|s| s.timer_wheel.earliest_active_deadline())
                     .min();
+                let earliest = match (shard_min, self.dir.earliest_bif_timer_deadline()) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (Some(a), None) => Some(a),
+                    (None, Some(b)) => Some(b),
+                    (None, None) => None,
+                };
                 let Some(next_ms) = earliest else {
                     break;
                 };
+                timer_advances += 1;
                 let target_ms = next_ms.max(self.virtual_ms);
                 self.virtual_ms = target_ms;
                 self.wake_epochs_ms.push(target_ms);
+                let fired_bif = self.dir.advance_bif_timers_to(target_ms);
                 for shard in &mut self.shards {
                     shard.advance_timers_to(target_ms);
                 }
-                if self.shards.iter().all(|s| !s.has_work()) {
+                if fired_bif == 0 && self.shards.iter().all(|s| !s.has_work()) {
                     break;
                 }
                 continue;
@@ -3498,6 +4410,10 @@ impl SimCluster {
                 .step_one_turn_with(reduction_budget, custom_beam.as_deref_mut())
             {
                 turns += 1;
+                if let Some(code) = self.shards[sched_idx].halt_status {
+                    self.halt_status = Some(code);
+                    break;
+                }
             }
         }
         turns
@@ -3904,6 +4820,7 @@ impl MultiSchedulerPool {
                     );
                     while !shutdown_c.load(Ordering::Acquire) {
                         let now_ms = boot.elapsed().as_millis() as u64;
+                        let _ = dir_c.advance_bif_timers_to(now_ms);
                         shard.advance_timers_to(now_ms);
                         if shard.step_one_turn(reduction_budget) {
                             continue;
@@ -4149,6 +5066,15 @@ impl MultiSchedulerPool {
 
     pub fn completed_record(&self, pid: RawWord) -> Option<CompletedActorRecord> {
         self.results.lock().unwrap().get(&pid.0).cloned()
+    }
+
+    pub fn all_completed_records(&self) -> Vec<(u64, CompletedActorRecord)> {
+        self.results
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(&k, v)| (k, v.clone()))
+            .collect()
     }
 
     pub fn clear_completed_records(&self) {

@@ -1302,6 +1302,7 @@ mod compat_help;
 // The `heart` watchdog OTP's `heart.erl` starts as a port program.
 mod heart_cmd;
 // `erl_call`: run code on a running node over distribution and print the reply.
+pub(crate) mod core_engine;
 mod erl_call_cmd;
 #[cfg(unix)]
 mod pipe_to;
@@ -1649,6 +1650,12 @@ fn dispatch_named_erl_tool(
             elixir_cli_startup,
         ),
         "elixir" => {
+            if let Some(mode) = core_engine::selected_mode()
+                && let Some(exit) =
+                    core_engine::try_run_elixir_on_core_vm("elixir", &user_args, bundle, mode)
+            {
+                return exit;
+            }
             let flags = elixir_erl_flags_for_bundle(user_args, bundle);
             daemon_cmd::run_as_erl_tool_with_bundle_and_native_text_plan(
                 "elixir",
@@ -1659,6 +1666,12 @@ fn dispatch_named_erl_tool(
             )
         }
         "elixirc" => {
+            if let Some(mode) = core_engine::selected_mode()
+                && let Some(exit) =
+                    core_engine::try_run_elixir_on_core_vm("elixirc", &user_args, bundle, mode)
+            {
+                return exit;
+            }
             let flags = elixirc_erl_flags_for_bundle(user_args, bundle);
             daemon_cmd::run_as_erl_tool_with_bundle_and_native_text_plan(
                 "elixirc",
@@ -1679,6 +1692,12 @@ fn dispatch_named_erl_tool(
             )
         }
         "mix" => {
+            if let Some(mode) = core_engine::selected_mode()
+                && let Some(exit) =
+                    core_engine::try_run_elixir_on_core_vm("mix", &user_args, bundle, mode)
+            {
+                return exit;
+            }
             let flags = mix_erl_flags_for_bundle(user_args, bundle);
             daemon_cmd::run_as_erl_tool_with_bundle_and_native_text_plan(
                 "mix",
@@ -2501,6 +2520,19 @@ fn cmd_run(
     };
 
     // 5. Load and run.
+    if let Some(mode) = core_engine::selected_mode() {
+        return core_engine::run_cmd_on_core_vm(
+            &run_target,
+            &resolved,
+            &module,
+            &function,
+            arity,
+            &args,
+            code_path,
+            &code_sources.bundle,
+            mode,
+        );
+    }
     // Observed first, so a jemalloc provider has set up its arenas before the
     // VM leases its origins.
     let observation = match GLOBAL.observe_global() {

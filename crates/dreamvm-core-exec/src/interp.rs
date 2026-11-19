@@ -1437,7 +1437,8 @@ pub fn run_turn_with_kernel(
                     .as_atom()
                     .filter(|&a| matches!(a, ATOM_ERROR | ATOM_THROW | ATOM_EXIT));
                 if let Some(class_atom) = valid_class
-                    && eval_type_test(env.heap, TypeTestKind::List, stack)
+                    && (extract_trace_class(env.heap, stack).is_some()
+                        || eval_type_test(env.heap, TypeTestKind::List, stack))
                 {
                     match raise_or_unwind(env, pc, reds, class_atom, reason, Some(stack)) {
                         Ok(next_pc) => pc = next_pc,
@@ -1844,6 +1845,7 @@ fn gc_turn_roots_impl(
 
     if full_gc {
         env.heap.collect_full(&mut roots, overflow, shrink_to_live);
+        env.ic_table.fill(0);
     } else {
         env.heap.collect_minor(&mut roots, overflow);
     }

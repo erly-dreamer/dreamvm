@@ -111,6 +111,25 @@ fn decode_gzip_form(bytes: &[u8]) -> Result<Vec<u8>, BeamLoadError> {
     Ok(form)
 }
 
+/// Probes the declared module name and MD5 digest of a `.beam` binary (plain or gzipped)
+/// without lowering its bytecode stream.
+pub fn probe_beam_module_meta(bytes: &[u8]) -> Result<(String, [u8; 16]), BeamLoadError> {
+    let decoded;
+    let container = if bytes.starts_with(b"\x1f\x8b") {
+        decoded = decode_gzip_form(bytes)?;
+        decoded.as_slice()
+    } else {
+        bytes
+    };
+    let parsed = ParsedBeam::parse(container)?;
+    let mod_name = parsed
+        .atoms()
+        .first()
+        .map(|a| a.as_str().to_owned())
+        .unwrap_or_default();
+    Ok((mod_name, parsed.module_md5()))
+}
+
 /// Parses and lowers a compiled OTP 29 `.beam` binary into an immutable `CodeModule`
 /// accounted under `OriginAlloc<Code>` with `LitT` materialized in `SPACE_LITERAL`.
 pub fn load_beam_module(bytes: &[u8], atoms: &AtomTable) -> Result<CodeModule, BeamLoadError> {
@@ -428,13 +447,37 @@ impl<'a> LowerCtx<'a> {
     }
 
     fn finish(
-        self,
+        mut self,
         functions: Vec<FunctionDesc>,
         exports: HashMap<(u32, u8), u32>,
         lambdas: Vec<LambdaDesc>,
         on_load_entry_pc: Option<u32>,
         meta: BeamLoadedMeta,
     ) -> CodeModule {
+        // Patch NIF stub entries (`crypto:hash_nif/2`, `zstd:*_nif`, `zlib:*_nif`, `re:*`, etc.)
+        // to `BCallExtOnly` so intra-module local calls (`BCall`/`BCallOnly`) and local funs
+        // (`fun compress_stream_nif/3`) dispatch directly to `CoreBifRegistry` in both Interp & JIT.
+        if self.atoms.resolve(self.mod_atom).as_deref() != Some("erlang") {
+            let mod_atom = self.mod_atom;
+            for fd in &functions {
+                if on_load_entry_pc != Some(fd.entry_pc)
+                    && dreamvm_core_bif::CoreBifRegistry::resolve_atoms(
+                        self.atoms,
+                        mod_atom,
+                        fd.fun_atom,
+                        fd.arity,
+                    )
+                    .is_some()
+                {
+                    let ext_idx = self.intern_ext_call(mod_atom, fd.fun_atom, fd.arity);
+                    if let Some(slot) = self.insns.get_mut(fd.entry_pc as usize) {
+                        *slot =
+                            Insn::pack_ri32(Opcode::BCallExtOnly, 0, u16::from(fd.arity), ext_idx);
+                    }
+                }
+            }
+        }
+
         let mut jt = Vec::with_capacity_in(self.jump_tables.len(), OriginAlloc::new());
         jt.extend(self.jump_tables);
 

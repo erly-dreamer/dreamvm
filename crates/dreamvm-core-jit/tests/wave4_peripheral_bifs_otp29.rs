@@ -276,9 +276,7 @@ fn wave4_peripheral_bifs_match_otp29_across_interp_and_cranelift_jit() {
     ] {
         h.load_otp_stdlib_module(stdlib_mod);
     }
-    for kernel_mod in ["os"] {
-        load_otp_app_beam(&mut h, "kernel", kernel_mod);
-    }
+    load_otp_app_beam(&mut h, "kernel", "os");
     for erts_mod in [
         "zlib",
         "counters",

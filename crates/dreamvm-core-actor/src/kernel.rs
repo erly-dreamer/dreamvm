@@ -781,6 +781,16 @@ impl SchedulerShardDir {
     }
 }
 
+/// Cross-scheduler OTP BIF timer entry (`erlang:start_timer/3,4`, `erlang:send_after/3,4`).
+pub struct ScheduledBifTimer {
+    /// Local `Pid` or registered `Atom` destination.
+    pub dest: RawWord,
+    /// Virtual or monotonic expiration timestamp in milliseconds.
+    pub deadline_ms: u64,
+    /// Detached message (`{timeout, TimerRef, Msg}` or `Msg`).
+    pub payload: DetachedTerm,
+}
+
 /// Shared multi-scheduler generational `PidSlot` directory.
 pub struct PidSlotDirectory {
     pub shards: Vec<SchedulerShardDir>,
@@ -794,6 +804,9 @@ pub struct PidSlotDirectory {
     system_seq_tracer: RwLock<Option<RawWord>>,
     seq_reset_epoch: AtomicU64,
     trace_ts_counter: AtomicU64,
+    virtual_clock_ms: AtomicU64,
+    has_bif_timers: AtomicBool,
+    bif_timers: Mutex<HashMap<u64, ScheduledBifTimer>>,
 }
 
 impl PidSlotDirectory {
@@ -819,7 +832,110 @@ impl PidSlotDirectory {
             system_seq_tracer: RwLock::new(None),
             seq_reset_epoch: AtomicU64::new(1),
             trace_ts_counter: AtomicU64::new(1),
+            virtual_clock_ms: AtomicU64::new(0),
+            has_bif_timers: AtomicBool::new(false),
+            bif_timers: Mutex::new(HashMap::new()),
         })
+    }
+
+    #[inline(always)]
+    pub fn current_clock_ms(&self) -> u64 {
+        self.virtual_clock_ms.load(Ordering::Acquire)
+    }
+
+    pub fn schedule_bif_timer(
+        &self,
+        ref_id: u64,
+        delay_ms: u64,
+        abs: bool,
+        dest: RawWord,
+        payload: DetachedTerm,
+    ) {
+        let now = self.current_clock_ms();
+        let deadline_ms = if abs {
+            delay_ms
+        } else {
+            now.saturating_add(delay_ms)
+        };
+        let mut guard = self.bif_timers.lock().unwrap_or_else(|e| e.into_inner());
+        guard.insert(
+            ref_id,
+            ScheduledBifTimer {
+                dest,
+                deadline_ms,
+                payload,
+            },
+        );
+        self.has_bif_timers.store(true, Ordering::Release);
+    }
+
+    pub fn cancel_bif_timer(&self, ref_id: u64) -> Option<u64> {
+        let now = self.current_clock_ms();
+        let mut guard = self.bif_timers.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = guard.remove(&ref_id)?;
+        if guard.is_empty() {
+            self.has_bif_timers.store(false, Ordering::Release);
+        }
+        Some(entry.deadline_ms.saturating_sub(now))
+    }
+
+    pub fn read_bif_timer(&self, ref_id: u64) -> Option<u64> {
+        let now = self.current_clock_ms();
+        let guard = self.bif_timers.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = guard.get(&ref_id)?;
+        Some(entry.deadline_ms.saturating_sub(now))
+    }
+
+    pub fn earliest_bif_timer_deadline(&self) -> Option<u64> {
+        if !self.has_bif_timers.load(Ordering::Acquire) {
+            return None;
+        }
+        let guard = self.bif_timers.lock().unwrap_or_else(|e| e.into_inner());
+        guard.values().map(|t| t.deadline_ms).min()
+    }
+
+    pub fn advance_bif_timers_to(&self, target_ms: u64) -> usize {
+        self.virtual_clock_ms.fetch_max(target_ms, Ordering::AcqRel);
+        if !self.has_bif_timers.load(Ordering::Acquire) {
+            return 0;
+        }
+        let expired: Vec<ScheduledBifTimer> = {
+            let mut guard = self.bif_timers.lock().unwrap_or_else(|e| e.into_inner());
+            let due_ids: Vec<u64> = guard
+                .iter()
+                .filter_map(|(&id, t)| (t.deadline_ms <= target_ms).then_some(id))
+                .collect();
+            let mut out = Vec::with_capacity(due_ids.len());
+            for id in due_ids {
+                if let Some(t) = guard.remove(&id) {
+                    out.push(t);
+                }
+            }
+            if guard.is_empty() {
+                self.has_bif_timers.store(false, Ordering::Release);
+            }
+            out
+        };
+        let count = expired.len();
+        for t in expired {
+            let resolved_pid = if t.dest.as_pid().is_some() {
+                Some(t.dest)
+            } else if let Some(name_atom) = t.dest.as_atom() {
+                self.whereis_name(name_atom)
+            } else {
+                None
+            };
+            if let Some(pid) = resolved_pid {
+                let _ = self.send_signal(
+                    pid,
+                    SignalEnvelope::Message {
+                        from: RawWord::nil(),
+                        payload: t.payload,
+                    },
+                );
+            }
+        }
+        count
     }
 
     #[inline(always)]

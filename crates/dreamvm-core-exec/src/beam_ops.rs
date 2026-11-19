@@ -80,7 +80,20 @@ pub fn is_ext_call_native_bif(
     in_table
         || matches!(
             atoms.and_then(|a| a.resolve(ext.mod_atom)).as_deref(),
-            Some("erlang" | "erts_internal" | "code" | "records")
+            Some(
+                "erlang"
+                    | "erts_internal"
+                    | "code"
+                    | "records"
+                    | "dreamvm_user_io"
+                    | "io"
+                    | "prim_tty"
+                    | "application"
+                    | "file"
+                    | "prim_file"
+                    | "erts_code_purger"
+                    | "net_kernel"
+            )
         )
 }
 
@@ -1038,6 +1051,25 @@ pub fn eval_bif_site_with_kernel(
         } else {
             Err(RawWord::atom(ATOM_BADARG))
         };
+    }
+
+    if f_name == "node" && (site.arity == 0 || site.arity == 1) {
+        let local_node = kctx
+            .map(|kc| kc.dir.local_node_atom())
+            .filter(|&a| a != 0)
+            .or_else(|| env.atoms.map(|a| a.intern("nonode@nohost")))
+            .unwrap_or(0);
+        if site.arity == 0 {
+            return Ok(RawWord::atom(local_node));
+        }
+        let x = args_buf[0];
+        if eval_type_test(env.heap, TypeTestKind::Pid, x)
+            || eval_type_test(env.heap, TypeTestKind::Port, x)
+            || eval_type_test(env.heap, TypeTestKind::Reference, x)
+        {
+            return Ok(RawWord::atom(local_node));
+        }
+        return Err(RawWord::atom(ATOM_BADARG));
     }
 
     match (f_name, site.arity) {
@@ -2254,13 +2286,25 @@ fn exec_call_fun_impl<'code>(
             let reason = alloc_tuple_gc(env, &[RawWord::atom(ATOM_BADARITY), inner]);
             return raise_beam_error(env, pc, *reds, ATOM_ERROR, reason).map(Some);
         }
+        let mod_atom = (packed >> 32) as u32;
+        let fun_atom = packed as u32;
+        if let Some(cs) = env.code_server
+            && cs.has_autoload_candidate(mod_atom)
+            && !is_native_bif_mfa(env.atoms, mod_atom, fun_atom, call_arity)
+        {
+            *env.pc = pc as u32;
+            *env.reductions_left = 0;
+            *reds = 0;
+            return Err(TurnOutcome {
+                kind: dreamvm_core_actor::TurnKind::Trap,
+                payload: dreamvm_core_code::pack_autoload_trap_payload(mod_atom),
+            });
+        }
         if let Some(drop_w) = tail_dealloc {
             let keep = env.saved_words.len().saturating_sub(drop_w);
             env.saved_words.truncate(keep);
             is_tail = true;
         }
-        let mod_atom = (packed >> 32) as u32;
-        let fun_atom = packed as u32;
         return dispatch_mfa_dynamic_with_kernel(
             env, pc, reds, mod_atom, fun_atom, call_arity, is_tail, kctx,
         );
@@ -2834,8 +2878,19 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                     )
                     .map(Some);
                 }
-                if let Some(cs) = env.code_server
-                    && matches!(
+                if let Some(cs) = env.code_server {
+                    if cs.has_autoload_candidate(m_atom)
+                        && !is_native_bif_mfa(env.atoms, m_atom, f_atom, args.len() as u8)
+                    {
+                        *env.pc = pc as u32;
+                        *env.reductions_left = 0;
+                        *reds = 0;
+                        return Err(TurnOutcome {
+                            kind: dreamvm_core_actor::TurnKind::Trap,
+                            payload: dreamvm_core_code::pack_autoload_trap_payload(m_atom),
+                        });
+                    }
+                    if matches!(
                         cs.resolve_export_for_caller(
                             env.self_pid,
                             m_atom,
@@ -2843,14 +2898,15 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                             args.len() as u8
                         ),
                         ExportLookup::ParkOnLoadPending
-                    )
-                {
-                    *env.pc = pc as u32;
-                    *env.reductions_left = 0;
-                    return Err(TurnOutcome {
-                        kind: dreamvm_core_actor::TurnKind::Trap,
-                        payload: dreamvm_core_code::pack_on_load_trap_payload(m_atom),
-                    });
+                    ) {
+                        *env.pc = pc as u32;
+                        *env.reductions_left = 0;
+                        *reds = 0;
+                        return Err(TurnOutcome {
+                            kind: dreamvm_core_actor::TurnKind::Trap,
+                            payload: dreamvm_core_code::pack_on_load_trap_payload(m_atom),
+                        });
+                    }
                 }
                 for (i, &a) in args.iter().enumerate() {
                     env.regs[i] = a;
@@ -2906,9 +2962,16 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                 let valid_class = class_w
                     .as_atom()
                     .filter(|&a| matches!(a, ATOM_ERROR | ATOM_THROW | ATOM_EXIT));
+                let is_raw_trace = env
+                    .heap
+                    .with_turn_read(stack, |read, bw| {
+                        read.tuple_element_1based(bw, 1)
+                            .is_some_and(|w| w.raw() == RawWord::CATCH_VAL)
+                    })
+                    .unwrap_or(false);
                 *reds = reds.saturating_sub(1);
                 return if let Some(class_atom) = valid_class
-                    && eval_type_test(env.heap, TypeTestKind::List, stack)
+                    && (is_raw_trace || eval_type_test(env.heap, TypeTestKind::List, stack))
                 {
                     env.saved_words.push(stack);
                     reason =
@@ -3002,7 +3065,7 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                     Err(handler_or_out) => handler_or_out.map(Some),
                 };
             }
-            ("fun_info", 1) | ("fun_info", 2) | ("fun_to_list", 1) => {
+            ("fun_info", 1 | 2) | ("fun_to_list" | "fun_info_mfa", 1) => {
                 *reds = reds.saturating_sub(1);
                 return match eval_fun_info_or_to_list(env, pc, *reds, fname.as_str(), arity) {
                     Ok(val) => finish_bif_call_return(env, pc, *reds, val, is_tail, kctx),
@@ -3014,12 +3077,105 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                 let val = eval_erlang_loaded(env);
                 return finish_bif_call_return(env, pc, *reds, val, is_tail, kctx);
             }
+            ("dt_spread_tag" | "dt_restore_tag", 1) => {
+                *reds = reds.saturating_sub(1);
+                return finish_bif_call_return(
+                    env,
+                    pc,
+                    *reds,
+                    RawWord::atom(ATOM_TRUE),
+                    is_tail,
+                    kctx,
+                );
+            }
+            ("dt_get_tag" | "dt_get_tag_data", 0) | ("dt_put_tag", 1) => {
+                *reds = reds.saturating_sub(1);
+                return finish_bif_call_return(
+                    env,
+                    pc,
+                    *reds,
+                    RawWord::atom(ATOM_UNDEFINED),
+                    is_tail,
+                    kctx,
+                );
+            }
+            ("dt_prepend_vm_tag_data" | "dt_append_vm_tag_data", 1) => {
+                *reds = reds.saturating_sub(1);
+                return finish_bif_call_return(env, pc, *reds, env.regs[0], is_tail, kctx);
+            }
+            ("bump_reductions", 1) => {
+                let Some(n) = env.regs[0].as_small().filter(|&v| v >= 0) else {
+                    return raise_bif_error_with_frame(
+                        env,
+                        pc,
+                        *reds,
+                        RawWord::atom(ATOM_BADARG),
+                        mod_atom,
+                        fun_atom,
+                        &[env.regs[0]],
+                        None,
+                    )
+                    .map(Some);
+                };
+                let bump = u32::try_from(n).unwrap_or(u32::MAX);
+                *reds = reds.saturating_sub(bump.max(1));
+                return finish_bif_call_return(
+                    env,
+                    pc,
+                    *reds,
+                    RawWord::atom(ATOM_TRUE),
+                    is_tail,
+                    kctx,
+                );
+            }
             ("get_module_info", 1) | ("get_module_info", 2) => {
                 *reds = reds.saturating_sub(1);
                 return match eval_get_module_info(env, pc, *reds, mod_atom, fun_atom, arity) {
                     Ok(val) => finish_bif_call_return(env, pc, *reds, val, is_tail, kctx),
                     Err(handler_or_out) => handler_or_out.map(Some),
                 };
+            }
+            ("load_module", 2) => {
+                return match eval_load_binary_bif(env, pc, reds, false) {
+                    Ok(val) => {
+                        *reds = reds.saturating_sub(1);
+                        finish_bif_call_return(env, pc, *reds, val, is_tail, kctx)
+                    }
+                    Err(handler_or_out) => handler_or_out.map(Some),
+                };
+            }
+            ("finish_after_on_load", 2) => {
+                *reds = reds.saturating_sub(1);
+                return finish_bif_call_return(
+                    env,
+                    pc,
+                    *reds,
+                    RawWord::atom(dreamvm_core_word::ATOM_OK),
+                    is_tail,
+                    kctx,
+                );
+            }
+            ("hibernate", 0) => {
+                *reds = reds.saturating_sub(1);
+                env.regs.fill(RawWord::nil());
+                *env.save_cursor = 0;
+                gc_turn_roots_full(env, 0, true);
+                if exceeds_max_heap_kill(env) {
+                    *env.pc = pc as u32;
+                    *env.reductions_left = *reds;
+                    return Err(TurnOutcome::fault(FAULT_MAX_HEAP_KILLED));
+                }
+                ensure_cold_state(env.cold_suspended).hibernated = true;
+                let ok_val = RawWord::atom(dreamvm_core_word::ATOM_OK);
+                let resume_pc = match finish_bif_call_return(env, pc, *reds, ok_val, is_tail, kctx)
+                {
+                    Ok(Some(npc)) => npc as u32,
+                    Ok(None) => (pc + 1) as u32,
+                    Err(done) => return Err(done),
+                };
+                *env.pc = resume_pc;
+                *env.reductions_left = *reds;
+                return Err(TurnOutcome::WAITING_RECV);
             }
             _ => {
                 if let Some(kc) = kctx.as_deref_mut()
@@ -3073,11 +3229,37 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                 Err(handler_or_out) => handler_or_out.map(Some),
             };
         }
+        if let Some(boot_res) =
+            try_eval_host_boot_bif(env, pc, reds, mname.as_str(), fname.as_str(), arity)
+        {
+            return match boot_res {
+                Ok(val) => {
+                    *reds = reds.saturating_sub(1);
+                    finish_bif_call_return(env, pc, *reds, val, is_tail, kctx)
+                }
+                Err(handler_or_out) => handler_or_out.map(Some),
+            };
+        }
     }
 
     if env.atoms.and_then(|t| t.resolve(mod_atom)).as_deref() == Some("erts_internal")
         && let Some(fname) = env.atoms.and_then(|t| t.resolve(fun_atom))
     {
+        if fname == "cmp_term" && arity == 2 {
+            *reds = reds.saturating_sub(1);
+            let ord = env
+                .heap
+                .with_turn_read(RawWord::nil(), |read, _| {
+                    beam_cmp_with_atom_table(*read, env.atoms, env.regs[0], env.regs[1], true)
+                })
+                .unwrap_or(Ordering::Equal);
+            let v = match ord {
+                Ordering::Less => -1,
+                Ordering::Equal => 0,
+                Ordering::Greater => 1,
+            };
+            return finish_bif_call_return(env, pc, *reds, RawWord::small(v), is_tail, kctx);
+        }
         if fname == "erase_persistent_terms" && arity == 0 {
             *reds = reds.saturating_sub(1);
             if let Some(cs) = env.code_server {
@@ -3198,9 +3380,16 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
 
     let resolved = if let Some(cs) = env.code_server {
         match cs.resolve_export_for_caller(env.self_pid, mod_atom, fun_atom, arity) {
-            ExportLookup::Resolved { mod_id, entry_pc } => {
-                cs.get_by_id(mod_id).map(|m| (mod_id, m, entry_pc))
-            }
+            ExportLookup::Resolved { mod_id, entry_pc } => cs
+                .get_by_id(mod_id)
+                .filter(|m| {
+                    // Reject `erts/preloaded` self-recursive BIF stubs (`f(X) -> erlang:f(X)`),
+                    // which compile to `BCallOnly(entry_pc)` and would otherwise loop forever!
+                    !m.insns.get(entry_pc as usize).is_some_and(|i| {
+                        i.op_byte() == Opcode::BCallOnly as u8 && i.imm_u32() == entry_pc
+                    })
+                })
+                .map(|m| (mod_id, m, entry_pc)),
             ExportLookup::ParkOnLoadPending => {
                 *env.pc = pc as u32;
                 *env.reductions_left = 0;
@@ -3241,6 +3430,52 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
         }
         *reds = reds.saturating_sub(1);
         return Ok(Some(entry_pc as usize));
+    }
+
+    if let Some(cs) = env.code_server
+        && cs.has_autoload_candidate(mod_atom)
+    {
+        env.regs[..arity_u].copy_from_slice(&args_copy[..arity_u]);
+        *env.pc = pc as u32;
+        *env.reductions_left = 0;
+        *reds = 0;
+        return Err(TurnOutcome {
+            kind: dreamvm_core_actor::TurnKind::Trap,
+            payload: dreamvm_core_code::pack_autoload_trap_payload(mod_atom),
+        });
+    }
+
+    // Custom `process_flag(error_handler, CustomMod)` (e.g. `Kernel.ErrorHandler` during Elixir
+    // compilation): rewrite undefined non-`erlang` external calls to
+    // `CustomMod:undefined_function(Mod, Fun, ArgsList)`.
+    if !is_erlang
+        && let Some(atoms) = env.atoms
+        && let Some(eh_atom) = env.cold_suspended.as_ref().and_then(|c| c.error_handler)
+        && atoms.resolve(eh_atom).as_deref() != Some("error_handler")
+        && mod_atom != eh_atom
+    {
+        let undef_fn_atom = atoms.intern("undefined_function");
+        let base = env.saved_words.len();
+        env.saved_words.extend_from_slice(&args_copy[..arity_u]);
+        let mut args_list = RawWord::nil();
+        for i in (0..arity_u).rev() {
+            let item = env.saved_words[base + i];
+            args_list = alloc_cons_gc(env, item, args_list);
+        }
+        env.saved_words.truncate(base);
+        env.regs[0] = RawWord::atom(mod_atom);
+        env.regs[1] = RawWord::atom(fun_atom);
+        env.regs[2] = args_list;
+        return dispatch_mfa_dynamic_with_kernel(
+            env,
+            pc,
+            reds,
+            eh_atom,
+            undef_fn_atom,
+            3,
+            is_tail,
+            kctx,
+        );
     }
 
     *reds = reds.saturating_sub(1);
@@ -5365,7 +5600,17 @@ fn is_erlang_runtime_builtin_export(fname: &str, arity: u8) -> bool {
             | ("system_info", 1)
             | ("statistics", 1)
             | ("fun_info", 1 | 2)
-            | ("fun_to_list", 1)
+            | ("fun_to_list" | "fun_info_mfa", 1)
+            | (
+                "dt_spread_tag"
+                    | "dt_restore_tag"
+                    | "dt_put_tag"
+                    | "dt_prepend_vm_tag_data"
+                    | "dt_append_vm_tag_data",
+                1
+            )
+            | ("dt_get_tag" | "dt_get_tag_data", 0)
+            | ("bump_reductions", 1)
             | ("loaded", 0)
             | ("pre_loaded", 0)
             | ("module_loaded", 1)
@@ -6214,6 +6459,79 @@ fn eval_fun_info_or_to_list(
         return Ok(alloc_ascii_charlist_gc(env, &text));
     }
 
+    if fname == "fun_info_mfa" {
+        let (m_val, f_val, a_val) = if (flags & CLOSURE_FLAG_EXT_FUN) != 0 {
+            let m_atom = (packed >> 32) as u32;
+            let f_atom = packed as u32;
+            let ar = words.first().and_then(|w| w.as_small()).unwrap_or(0);
+            (
+                RawWord::atom(m_atom),
+                RawWord::atom(f_atom),
+                RawWord::small(ar),
+            )
+        } else if (flags & CLOSURE_FLAG_WIRE_FUN) != 0 {
+            let new_idx = (packed >> 32) as u32;
+            let m_atom = packed as u32;
+            let meta0 = words.first().and_then(|w| w.as_small()).unwrap_or(0);
+            let ar = (meta0 >> 32) & 0xFF;
+            let resolved_name = env
+                .code_server
+                .and_then(|cs| cs.active_id_of(m_atom))
+                .and_then(|id| env.code_server?.get_by_id(id))
+                .and_then(|m| {
+                    m.lambdas
+                        .iter()
+                        .rev()
+                        .find(|l| l.index == new_idx && i64::from(l.arity) == ar)
+                        .map(|l| l.fun_atom)
+                })
+                .unwrap_or_else(|| atoms.intern("-fun-"));
+            (
+                RawWord::atom(m_atom),
+                RawWord::atom(resolved_name),
+                RawWord::small(ar),
+            )
+        } else {
+            let lam_idx = (packed >> 32) as usize;
+            let tmod = if (flags & CLOSURE_FLAG_HAS_MOD_ID) != 0 {
+                env.code_server.and_then(|cs| cs.get_by_id(packed as u32))
+            } else {
+                let ma = packed as u32;
+                if ma == env.module.name_atom {
+                    Some(env.module)
+                } else {
+                    env.code_server
+                        .and_then(|cs| cs.active_id_of(ma))
+                        .and_then(|id| env.code_server?.get_by_id(id))
+                }
+            };
+            let Some(tm) = tmod else {
+                return Err(raise_beam_error(
+                    env,
+                    pc,
+                    reds,
+                    ATOM_ERROR,
+                    RawWord::atom(ATOM_BADARG),
+                ));
+            };
+            let Some(&lam) = tm.lambdas.get(lam_idx) else {
+                return Err(raise_beam_error(
+                    env,
+                    pc,
+                    reds,
+                    ATOM_ERROR,
+                    RawWord::atom(ATOM_BADARG),
+                ));
+            };
+            (
+                RawWord::atom(tm.name_atom),
+                RawWord::atom(lam.fun_atom),
+                RawWord::small(i64::from(lam.arity)),
+            )
+        };
+        return Ok(alloc_tuple_gc(env, &[m_val, f_val, a_val]));
+    }
+
     let keys: Vec<(u32, String)> = if arity == 1 {
         let names: &[&str] = if (flags & CLOSURE_FLAG_EXT_FUN) != 0 {
             &["module", "name", "arity", "env", "type"]
@@ -6766,6 +7084,1294 @@ fn eval_records_bif(
             }
             let updated_w = alloc_native_rec_gc(env, rec_m, rec_n, is_exp, keys_w, &vals);
             Some(Ok(updated_w))
+        }
+        _ => None,
+    }
+}
+
+fn is_host_boot_bif_name(mname: &str, fname: &str, arity: u8) -> bool {
+    matches!(
+        (mname, fname, arity),
+        ("dreamvm_user_io", "host_write", 2)
+            | ("dreamvm_user_io", "project_init_argument", 1)
+            | ("dreamvm_user_io", "project_init_arguments", 0)
+            | ("dreamvm_user_io", "project_plain_init_arguments", 0)
+            | ("dreamvm_user_io", "request_stop", 2)
+            | ("dreamvm_user_io", "request_reboot", 0)
+            | ("net_kernel", "dflag_unicode_io", 1)
+            | ("io", "printable_range", 0)
+            | ("prim_tty", "isatty", 1)
+            | ("code", "ensure_loaded", 1)
+            | ("code", "ensure_modules_loaded", 1)
+            | ("code", "is_loaded", 1)
+            | ("code", "which" | "get_object_code", 1)
+            | ("code", "load_binary", 3)
+            | (
+                "code",
+                "add_patha" | "add_path" | "add_pathz" | "prepend_path" | "append_path",
+                1 | 2
+            )
+            | (
+                "code",
+                "add_paths" | "add_pathsa" | "add_pathsz" | "prepend_paths" | "append_paths",
+                1 | 2
+            )
+            | ("code", "get_path" | "get_mode", 0)
+            | ("code", "root_dir" | "lib_dir", 0)
+            | ("code", "lib_dir" | "priv_dir", 1)
+            | ("erts_code_purger", "soft_purge" | "purge", 1)
+            | ("application", "load", 1 | 2)
+            | ("application", "get_env", 2 | 3)
+            | ("application", "set_env", 3 | 4)
+            | ("application", "unset_env", 2 | 3)
+            | ("application", "get_all_env", 1)
+            | ("application", "start" | "ensure_started", 1 | 2)
+            | ("application", "ensure_all_started", 1 | 2)
+            | ("application", "get_key", 1 | 2)
+            | ("application", "loaded_applications", 0)
+            | ("application", "which_applications", 0 | 1)
+            | ("file", "native_name_encoding", 0)
+            | ("file", "get_cwd", 0)
+            | ("file" | "prim_file", "read_file", 1 | 2)
+            | ("file" | "prim_file", "write_file", 2 | 3)
+            | (
+                "file" | "prim_file",
+                "read_file_info" | "read_link_info",
+                1 | 2
+            )
+            | ("file" | "prim_file", "open", 2)
+            | ("file" | "prim_file", "list_dir" | "list_dir_all", 1)
+            | ("file" | "prim_file", "delete" | "make_dir" | "del_dir", 1)
+            | (
+                "prim_file",
+                "internal_name2native" | "internal_native2name",
+                1
+            )
+    )
+}
+
+pub fn is_native_bif_mfa(
+    atoms: Option<&AtomTable>,
+    mod_atom: u32,
+    fun_atom: u32,
+    arity: u8,
+) -> bool {
+    let Some(a) = atoms else {
+        return false;
+    };
+    let (Some(m), Some(f)) = (a.resolve(mod_atom), a.resolve(fun_atom)) else {
+        return false;
+    };
+    (m == "erlang"
+        && (is_erlang_runtime_builtin_export(&f, arity)
+            || matches!(
+                (f.as_str(), arity),
+                ("load_module", 2)
+                    | ("finish_after_on_load", 2)
+                    | ("hibernate", 0 | 3)
+                    | ("halt", 0..=2)
+                    | ("start_timer", 3 | 4)
+                    | ("send_after", 3 | 4)
+                    | ("cancel_timer", 1 | 2)
+                    | ("read_timer", 1 | 2)
+                    | ("group_leader", 0 | 2)
+                    | ("apply", 2 | 3)
+            )))
+        || CoreBifRegistry::resolve_by_names(&m, &f, arity).is_some()
+        || is_host_boot_bif_name(&m, &f, arity)
+        || (m == "erts_internal"
+            && matches!(
+                (f.as_str(), arity),
+                ("cmp_term", 2) | ("erase_persistent_terms", 0)
+            ))
+        || (m == "records"
+            && matches!(
+                (f.as_str(), arity),
+                ("get_definition", 2)
+                    | ("is_exported", 1)
+                    | ("get", 2)
+                    | ("create", 4)
+                    | ("update", 4)
+            ))
+}
+
+fn read_binary_bytes_turn(heap: &RegionOwner, w: RawWord) -> Option<Vec<u8>> {
+    heap.with_turn_read(w, |read, bw| {
+        dreamvm_core_heap::binary::read_binary(read, bw).map(|v| v.as_slice().to_vec())
+    })
+    .flatten()
+}
+
+fn alloc_charlist_gc(env: &mut InterpTurnEnv<'_, '_>, s: &str) -> RawWord {
+    let mut acc = RawWord::nil();
+    for ch in s.chars().rev() {
+        acc = alloc_cons_gc(env, RawWord::small(i64::from(u32::from(ch))), acc);
+    }
+    acc
+}
+
+fn alloc_binary_gc(env: &mut InterpTurnEnv<'_, '_>, bytes: &[u8]) -> Result<RawWord, TurnOutcome> {
+    let Some((bw, ov)) = env
+        .heap
+        .with_heap_mut(|h| dreamvm_core_heap::binary::alloc_binary_raw(h, bytes))
+    else {
+        return Err(TurnOutcome::fault(FAULT_BAD_INSN));
+    };
+    let mut bin_w = bw;
+    if let Some(ov_ref) = ov {
+        env.saved_words.push(bin_w);
+        gc_turn_roots(env, Some(&ov_ref), 0);
+        bin_w = env.saved_words.pop().unwrap_or(bin_w);
+    }
+    Ok(bin_w)
+}
+
+fn decode_filename_string(
+    heap: &RegionOwner,
+    atoms: Option<&AtomTable>,
+    w: RawWord,
+) -> Option<String> {
+    if let Some(a) = w.as_atom() {
+        return atoms?.resolve(a);
+    }
+    if let Some(bytes) = read_binary_bytes_turn(heap, w) {
+        return String::from_utf8(bytes).ok();
+    }
+    let mut out = String::new();
+    fn walk_chars(heap: &RegionOwner, cur: RawWord, out: &mut String, depth: usize) -> bool {
+        if depth > 4096 {
+            return false;
+        }
+        if cur.is_nil() {
+            return true;
+        }
+        if let Some(bytes) = read_binary_bytes_turn(heap, cur) {
+            let Ok(s) = core::str::from_utf8(&bytes) else {
+                return false;
+            };
+            out.push_str(s);
+            return true;
+        }
+        let Some((h, t)) = heap
+            .with_turn_read(cur, |r, bw| {
+                let (hd, tl) = r.as_cons(bw)?;
+                Some((hd.raw(), tl.raw()))
+            })
+            .flatten()
+        else {
+            return false;
+        };
+        if let Some(cp) = h.as_small() {
+            let Ok(u) = u32::try_from(cp) else {
+                return false;
+            };
+            let Some(ch) = char::from_u32(u) else {
+                return false;
+            };
+            out.push(ch);
+        } else if !walk_chars(heap, h, out, depth + 1) {
+            return false;
+        }
+        walk_chars(heap, t, out, depth + 1)
+    }
+    walk_chars(heap, w, &mut out, 0).then_some(out)
+}
+
+fn collect_iodata_turn(heap: &RegionOwner, w: RawWord) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    fn walk(heap: &RegionOwner, cur: RawWord, out: &mut Vec<u8>, depth: usize) -> bool {
+        if depth > 8192 {
+            return false;
+        }
+        if cur.is_nil() {
+            return true;
+        }
+        if let Some(bytes) = read_binary_bytes_turn(heap, cur) {
+            out.extend_from_slice(&bytes);
+            return true;
+        }
+        let Some((h, t)) = heap
+            .with_turn_read(cur, |r, bw| {
+                let (hd, tl) = r.as_cons(bw)?;
+                Some((hd.raw(), tl.raw()))
+            })
+            .flatten()
+        else {
+            return false;
+        };
+        if let Some(b) = h.as_small() {
+            if !(0..=255).contains(&b) {
+                return false;
+            }
+            out.push(b as u8);
+        } else if !walk(heap, h, out, depth + 1) {
+            return false;
+        }
+        walk(heap, t, out, depth + 1)
+    }
+    if let Some(bytes) = read_binary_bytes_turn(heap, w) {
+        return Some(bytes);
+    }
+    walk(heap, w, &mut out, 0).then_some(out)
+}
+
+fn eval_load_binary_bif(
+    env: &mut InterpTurnEnv<'_, '_>,
+    pc: usize,
+    reds: &mut u32,
+    is_code_load_binary_3: bool,
+) -> Result<RawWord, Result<usize, TurnOutcome>> {
+    let mod_w = env.regs[0];
+    let bin_w = if is_code_load_binary_3 {
+        env.regs[2]
+    } else {
+        env.regs[1]
+    };
+    let (Some(mod_atom), Some(bytes), Some(atoms), Some(cs)) = (
+        mod_w.as_atom(),
+        read_binary_bytes_turn(env.heap, bin_w),
+        env.atoms,
+        env.code_server,
+    ) else {
+        return Err(raise_beam_error(
+            env,
+            pc,
+            *reds,
+            ATOM_ERROR,
+            RawWord::atom(ATOM_BADARG),
+        ));
+    };
+    let Some(mod_name) = atoms.resolve(mod_atom) else {
+        return Err(raise_beam_error(
+            env,
+            pc,
+            *reds,
+            ATOM_ERROR,
+            RawWord::atom(ATOM_BADARG),
+        ));
+    };
+    let Ok((parsed_mod_name, md5)) = dreamvm_core_code::beam_loader::probe_beam_module_meta(&bytes)
+    else {
+        let badfile = RawWord::atom(atoms.intern("badfile"));
+        return Ok(alloc_tuple_gc(env, &[RawWord::atom(ATOM_ERROR), badfile]));
+    };
+    if !parsed_mod_name.is_empty() && parsed_mod_name != mod_name {
+        let badfile = RawWord::atom(atoms.intern("badfile"));
+        return Ok(alloc_tuple_gc(env, &[RawWord::atom(ATOM_ERROR), badfile]));
+    }
+
+    if cs.get_active(mod_atom).is_some_and(|m| m.md5 == md5) {
+        let module_tag = RawWord::atom(atoms.intern("module"));
+        return Ok(alloc_tuple_gc(env, &[module_tag, RawWord::atom(mod_atom)]));
+    }
+
+    cs.enqueue_binary_load(mod_atom, bytes);
+    *env.pc = pc as u32;
+    *env.reductions_left = 0;
+    *reds = 0;
+    Err(Err(TurnOutcome {
+        kind: dreamvm_core_actor::TurnKind::Trap,
+        payload: dreamvm_core_code::pack_load_binary_trap_payload(mod_atom),
+    }))
+}
+
+fn try_eval_host_boot_bif(
+    env: &mut InterpTurnEnv<'_, '_>,
+    pc: usize,
+    reds: &mut u32,
+    mname: &str,
+    fname: &str,
+    arity: u8,
+) -> Option<Result<RawWord, Result<usize, TurnOutcome>>> {
+    if !is_host_boot_bif_name(mname, fname, arity) {
+        return None;
+    }
+    let atoms = env.atoms?;
+    let cs = env.code_server?;
+
+    match (mname, fname, arity) {
+        ("dreamvm_user_io", "host_write", 2) => {
+            let Some(dev_atom) = env.regs[0].as_atom() else {
+                return Some(Err(raise_beam_error(
+                    env,
+                    pc,
+                    *reds,
+                    ATOM_ERROR,
+                    RawWord::atom(ATOM_BADARG),
+                )));
+            };
+            let is_stderr = match atoms.resolve(dev_atom).as_deref() {
+                Some("dreamvm_host_stdout") => false,
+                Some("dreamvm_host_stderr") => true,
+                _ => {
+                    return Some(Err(raise_beam_error(
+                        env,
+                        pc,
+                        *reds,
+                        ATOM_ERROR,
+                        RawWord::atom(ATOM_BADARG),
+                    )));
+                }
+            };
+            let Some(bytes) = collect_iodata_turn(env.heap, env.regs[1]) else {
+                return Some(Err(raise_beam_error(
+                    env,
+                    pc,
+                    *reds,
+                    ATOM_ERROR,
+                    RawWord::atom(ATOM_BADARG),
+                )));
+            };
+            cs.write_host_output(is_stderr, &bytes);
+            Some(Ok(RawWord::atom(dreamvm_core_word::ATOM_OK)))
+        }
+        ("dreamvm_user_io", "project_init_argument", 1) => {
+            let Some(flag_atom) = env.regs[0].as_atom() else {
+                return Some(Err(raise_beam_error(
+                    env,
+                    pc,
+                    *reds,
+                    ATOM_ERROR,
+                    RawWord::atom(ATOM_BADARG),
+                )));
+            };
+            let Some(flag_name) = atoms.resolve(flag_atom) else {
+                return Some(Ok(RawWord::atom(ATOM_ERROR)));
+            };
+            let Some(occurrences) = cs.get_init_arg(&flag_name) else {
+                return Some(Ok(RawWord::atom(ATOM_ERROR)));
+            };
+            let mut outer = RawWord::nil();
+            for group in occurrences.iter().rev() {
+                env.saved_words.push(outer);
+                let mut inner = RawWord::nil();
+                for val in group.iter().rev() {
+                    env.saved_words.push(inner);
+                    let s_w = alloc_charlist_gc(env, val);
+                    let prev_in = env.saved_words.pop().unwrap_or(RawWord::nil());
+                    inner = alloc_cons_gc(env, s_w, prev_in);
+                }
+                let prev_out = env.saved_words.pop().unwrap_or(RawWord::nil());
+                outer = alloc_cons_gc(env, inner, prev_out);
+            }
+            Some(Ok(alloc_tuple_gc(
+                env,
+                &[RawWord::atom(dreamvm_core_word::ATOM_OK), outer],
+            )))
+        }
+        ("dreamvm_user_io", "project_init_arguments", 0) => {
+            let all = cs.all_init_args();
+            let mut list = RawWord::nil();
+            for (flag, groups) in all.iter().rev() {
+                env.saved_words.push(list);
+                let mut outer = RawWord::nil();
+                for group in groups.iter().rev() {
+                    env.saved_words.push(outer);
+                    let mut inner = RawWord::nil();
+                    for val in group.iter().rev() {
+                        env.saved_words.push(inner);
+                        let s_w = alloc_charlist_gc(env, val);
+                        let prev_in = env.saved_words.pop().unwrap_or(RawWord::nil());
+                        inner = alloc_cons_gc(env, s_w, prev_in);
+                    }
+                    let prev_out = env.saved_words.pop().unwrap_or(RawWord::nil());
+                    outer = alloc_cons_gc(env, inner, prev_out);
+                }
+                let flag_w = RawWord::atom(atoms.intern(flag));
+                let pair = alloc_tuple_gc(env, &[flag_w, outer]);
+                let prev = env.saved_words.pop().unwrap_or(RawWord::nil());
+                list = alloc_cons_gc(env, pair, prev);
+            }
+            Some(Ok(list))
+        }
+        ("dreamvm_user_io", "project_plain_init_arguments", 0) => {
+            let plain = cs.plain_init_args();
+            let mut list = RawWord::nil();
+            for arg in plain.iter().rev() {
+                env.saved_words.push(list);
+                let s_w = alloc_charlist_gc(env, arg);
+                let prev = env.saved_words.pop().unwrap_or(RawWord::nil());
+                list = alloc_cons_gc(env, s_w, prev);
+            }
+            Some(Ok(list))
+        }
+        ("dreamvm_user_io", "request_stop", 2) => {
+            let status = if let Some(n) = env.regs[0].as_small() {
+                n.clamp(0, 255) as i32
+            } else if let Some(s) = decode_filename_string(env.heap, Some(atoms), env.regs[0]) {
+                s.trim().parse::<i32>().unwrap_or(0).clamp(0, 255)
+            } else {
+                0
+            };
+            *env.pc = pc as u32;
+            *env.reductions_left = 0;
+            *reds = 0;
+            Some(Err(Err(TurnOutcome {
+                kind: dreamvm_core_actor::TurnKind::Trap,
+                payload: dreamvm_core_code::pack_halt_trap_payload(status),
+            })))
+        }
+        ("dreamvm_user_io", "request_reboot", 0) => {
+            *env.pc = pc as u32;
+            *env.reductions_left = 0;
+            *reds = 0;
+            Some(Err(Err(TurnOutcome {
+                kind: dreamvm_core_actor::TurnKind::Trap,
+                payload: dreamvm_core_code::pack_halt_trap_payload(0),
+            })))
+        }
+        ("net_kernel", "dflag_unicode_io", 1) => {
+            if !eval_type_test(env.heap, TypeTestKind::Pid, env.regs[0]) {
+                return Some(Err(raise_beam_error(
+                    env,
+                    pc,
+                    *reds,
+                    ATOM_ERROR,
+                    RawWord::atom(ATOM_BADARG),
+                )));
+            }
+            Some(Ok(RawWord::atom(ATOM_TRUE)))
+        }
+        ("io", "printable_range", 0) => {
+            let use_unicode = cs
+                .printable_range_unicode
+                .load(core::sync::atomic::Ordering::Acquire);
+            let a = atoms.intern(if use_unicode { "unicode" } else { "latin1" });
+            Some(Ok(RawWord::atom(a)))
+        }
+        ("prim_tty", "isatty", 1) => {
+            let Some(fd_atom) = env.regs[0].as_atom() else {
+                return Some(Err(raise_beam_error(
+                    env,
+                    pc,
+                    *reds,
+                    ATOM_ERROR,
+                    RawWord::atom(ATOM_BADARG),
+                )));
+            };
+            if !matches!(
+                atoms.resolve(fd_atom).as_deref(),
+                Some("stdin" | "stdout" | "stderr")
+            ) {
+                return Some(Err(raise_beam_error(
+                    env,
+                    pc,
+                    *reds,
+                    ATOM_ERROR,
+                    RawWord::atom(ATOM_BADARG),
+                )));
+            }
+            Some(Ok(RawWord::atom(ATOM_FALSE)))
+        }
+        ("code", "ensure_loaded", 1) => {
+            let Some(m_atom) = env.regs[0].as_atom() else {
+                return Some(Err(raise_beam_error(
+                    env,
+                    pc,
+                    *reds,
+                    ATOM_ERROR,
+                    RawWord::atom(ATOM_BADARG),
+                )));
+            };
+            if m_atom == env.module.name_atom || cs.get_active(m_atom).is_some() {
+                let mod_tag = RawWord::atom(atoms.intern("module"));
+                return Some(Ok(alloc_tuple_gc(env, &[mod_tag, RawWord::atom(m_atom)])));
+            }
+            if cs.has_autoload_candidate(m_atom) {
+                *env.pc = pc as u32;
+                *env.reductions_left = 0;
+                *reds = 0;
+                return Some(Err(Err(TurnOutcome {
+                    kind: dreamvm_core_actor::TurnKind::Trap,
+                    payload: dreamvm_core_code::pack_autoload_trap_payload(m_atom),
+                })));
+            }
+            if atoms
+                .resolve(m_atom)
+                .is_some_and(|s| is_preloaded_module_name(&s))
+            {
+                let mod_tag = RawWord::atom(atoms.intern("module"));
+                return Some(Ok(alloc_tuple_gc(env, &[mod_tag, RawWord::atom(m_atom)])));
+            }
+            let nofile = RawWord::atom(atoms.intern("nofile"));
+            Some(Ok(alloc_tuple_gc(
+                env,
+                &[RawWord::atom(ATOM_ERROR), nofile],
+            )))
+        }
+        ("code", "ensure_modules_loaded", 1) => {
+            let Some(items) = unpack_proper_list(env.heap, env.regs[0]) else {
+                return Some(Err(raise_beam_error(
+                    env,
+                    pc,
+                    *reds,
+                    ATOM_ERROR,
+                    RawWord::atom(ATOM_BADARG),
+                )));
+            };
+            let mut mod_atoms = Vec::with_capacity(items.len());
+            for it in items {
+                let Some(ma) = it.as_atom() else {
+                    return Some(Err(raise_beam_error(
+                        env,
+                        pc,
+                        *reds,
+                        ATOM_ERROR,
+                        RawWord::atom(ATOM_BADARG),
+                    )));
+                };
+                mod_atoms.push(ma);
+            }
+            for &ma in &mod_atoms {
+                if ma != env.module.name_atom
+                    && cs.get_active(ma).is_none()
+                    && cs.has_autoload_candidate(ma)
+                {
+                    *env.pc = pc as u32;
+                    *env.reductions_left = 0;
+                    *reds = 0;
+                    return Some(Err(Err(TurnOutcome {
+                        kind: dreamvm_core_actor::TurnKind::Trap,
+                        payload: dreamvm_core_code::pack_autoload_trap_payload(ma),
+                    })));
+                }
+            }
+            let mut missing = Vec::new();
+            for ma in mod_atoms {
+                let is_pre = atoms
+                    .resolve(ma)
+                    .is_some_and(|s| is_preloaded_module_name(&s));
+                if ma != env.module.name_atom && cs.get_active(ma).is_none() && !is_pre {
+                    missing.push(ma);
+                }
+            }
+            if missing.is_empty() {
+                return Some(Ok(RawWord::atom(dreamvm_core_word::ATOM_OK)));
+            }
+            let nofile = RawWord::atom(atoms.intern("nofile"));
+            let mut err_list = RawWord::nil();
+            for ma in missing.into_iter().rev() {
+                env.saved_words.push(err_list);
+                let tup = alloc_tuple_gc(env, &[RawWord::atom(ma), nofile]);
+                let prev = env.saved_words.pop().unwrap_or(RawWord::nil());
+                err_list = alloc_cons_gc(env, tup, prev);
+            }
+            Some(Ok(alloc_tuple_gc(
+                env,
+                &[RawWord::atom(ATOM_ERROR), err_list],
+            )))
+        }
+        ("code", "is_loaded", 1) => {
+            let Some(m_atom) = env.regs[0].as_atom() else {
+                return Some(Err(raise_beam_error(
+                    env,
+                    pc,
+                    *reds,
+                    ATOM_ERROR,
+                    RawWord::atom(ATOM_BADARG),
+                )));
+            };
+            let is_pre = atoms
+                .resolve(m_atom)
+                .is_some_and(|s| is_preloaded_module_name(&s));
+            if m_atom == env.module.name_atom || cs.get_active(m_atom).is_some() || is_pre {
+                let file_tag = RawWord::atom(atoms.intern("file"));
+                let preloaded = RawWord::atom(atoms.intern("preloaded"));
+                Some(Ok(alloc_tuple_gc(env, &[file_tag, preloaded])))
+            } else {
+                Some(Ok(RawWord::atom(ATOM_FALSE)))
+            }
+        }
+        ("code", "which", 1) => {
+            let Some(m_atom) = env.regs[0].as_atom() else {
+                return Some(Err(raise_beam_error(
+                    env,
+                    pc,
+                    *reds,
+                    ATOM_ERROR,
+                    RawWord::atom(ATOM_BADARG),
+                )));
+            };
+            let name = atoms.resolve(m_atom).unwrap_or_default();
+            if is_preloaded_module_name(&name) {
+                Some(Ok(RawWord::atom(atoms.intern("preloaded"))))
+            } else if m_atom == env.module.name_atom || cs.get_active(m_atom).is_some() {
+                Some(Ok(alloc_charlist_gc(env, &format!("{name}.beam"))))
+            } else {
+                Some(Ok(RawWord::atom(atoms.intern("non_existing"))))
+            }
+        }
+        ("code", "get_object_code", 1) => {
+            let Some(m_atom) = env.regs[0].as_atom() else {
+                return Some(Err(raise_beam_error(
+                    env,
+                    pc,
+                    *reds,
+                    ATOM_ERROR,
+                    RawWord::atom(ATOM_BADARG),
+                )));
+            };
+            let name = atoms.resolve(m_atom).unwrap_or_default();
+            match cs.read_object_code_bytes(&name) {
+                Some(bytes) => {
+                    let bin_w = match alloc_binary_gc(env, &bytes) {
+                        Ok(w) => w,
+                        Err(out) => return Some(Err(Err(out))),
+                    };
+                    env.saved_words.push(bin_w);
+                    let fname_w = alloc_charlist_gc(env, &format!("{name}.beam"));
+                    let bin_restored = env.saved_words.pop().unwrap_or(bin_w);
+                    Some(Ok(alloc_tuple_gc(
+                        env,
+                        &[RawWord::atom(m_atom), bin_restored, fname_w],
+                    )))
+                }
+                None => Some(Ok(RawWord::atom(ATOM_ERROR))),
+            }
+        }
+        ("code", "load_binary", 3) => Some(eval_load_binary_bif(env, pc, reds, true)),
+        (
+            "code",
+            "add_patha" | "add_path" | "add_pathz" | "prepend_path" | "append_path",
+            1 | 2,
+        ) => {
+            let prepend = !matches!(fname, "add_pathz" | "append_path");
+            let Some(dir) = decode_filename_string(env.heap, Some(atoms), env.regs[0]) else {
+                let bad_dir = RawWord::atom(atoms.intern("bad_directory"));
+                return Some(Ok(alloc_tuple_gc(
+                    env,
+                    &[RawWord::atom(ATOM_ERROR), bad_dir],
+                )));
+            };
+            cs.add_dynamic_code_path(dir, prepend);
+            Some(Ok(RawWord::atom(ATOM_TRUE)))
+        }
+        (
+            "code",
+            "add_paths" | "add_pathsa" | "add_pathsz" | "prepend_paths" | "append_paths",
+            1 | 2,
+        ) => {
+            let prepend = matches!(fname, "add_pathsa" | "prepend_paths");
+            if let Some(items) = unpack_proper_list(env.heap, env.regs[0]) {
+                let mut dirs: Vec<String> = items
+                    .into_iter()
+                    .filter_map(|w| decode_filename_string(env.heap, Some(atoms), w))
+                    .collect();
+                if prepend {
+                    dirs.reverse();
+                }
+                for d in dirs {
+                    cs.add_dynamic_code_path(d, prepend);
+                }
+            }
+            Some(Ok(RawWord::atom(dreamvm_core_word::ATOM_OK)))
+        }
+        ("code", "get_path", 0) => {
+            let paths = cs.dynamic_code_paths();
+            let mut list = RawWord::nil();
+            for p in paths.iter().rev() {
+                env.saved_words.push(list);
+                let s_w = alloc_charlist_gc(env, p);
+                let prev = env.saved_words.pop().unwrap_or(RawWord::nil());
+                list = alloc_cons_gc(env, s_w, prev);
+            }
+            Some(Ok(list))
+        }
+        ("code", "get_mode", 0) => Some(Ok(RawWord::atom(atoms.intern("interactive")))),
+        ("code", "root_dir" | "lib_dir", 0) => {
+            let root = cs
+                .get_init_arg("root")
+                .and_then(|v| v.into_iter().next())
+                .and_then(|g| g.into_iter().next())
+                .unwrap_or_else(|| "/".to_owned());
+            let dir = if fname == "lib_dir" {
+                format!("{}/lib", root.trim_end_matches('/'))
+            } else {
+                root
+            };
+            Some(Ok(alloc_charlist_gc(env, &dir)))
+        }
+        ("code", "lib_dir" | "priv_dir", 1) => {
+            let Some(app_atom) = env.regs[0].as_atom() else {
+                return Some(Err(raise_beam_error(
+                    env,
+                    pc,
+                    *reds,
+                    ATOM_ERROR,
+                    RawWord::atom(ATOM_BADARG),
+                )));
+            };
+            let app_name = atoms.resolve(app_atom).unwrap_or_default();
+            let versioned_prefix = format!("{app_name}-");
+            let found = cs.dynamic_code_paths().into_iter().find_map(|p| {
+                let norm = p.trim_end_matches('/');
+                let parent = norm.strip_suffix("/ebin")?;
+                let (_, dir_name) = parent.rsplit_once('/')?;
+                if dir_name == app_name || dir_name.starts_with(&versioned_prefix) {
+                    Some(parent.to_owned())
+                } else {
+                    None
+                }
+            });
+            let base = found.or_else(|| {
+                if app_name == "elixir" {
+                    cs.get_init_arg("elixir_root")
+                        .and_then(|v| v.into_iter().next())
+                        .and_then(|g| g.into_iter().next())
+                        .map(|r| format!("{}/elixir", r.trim_end_matches('/')))
+                } else {
+                    None
+                }
+            });
+            if let Some(dir) = base {
+                let out = if fname == "priv_dir" {
+                    format!("{dir}/priv")
+                } else {
+                    dir
+                };
+                Some(Ok(alloc_charlist_gc(env, &out)))
+            } else {
+                let bad_name = RawWord::atom(atoms.intern("bad_name"));
+                Some(Ok(alloc_tuple_gc(
+                    env,
+                    &[RawWord::atom(ATOM_ERROR), bad_name],
+                )))
+            }
+        }
+        ("erts_code_purger", "soft_purge", 1) => Some(Ok(RawWord::atom(ATOM_TRUE))),
+        ("erts_code_purger", "purge", 1) => Some(Ok(alloc_tuple_gc(
+            env,
+            &[RawWord::atom(ATOM_TRUE), RawWord::atom(ATOM_FALSE)],
+        ))),
+        ("application", "load", 1 | 2) => {
+            if let Some(app_a) = env.regs[0].as_atom() {
+                let _ = cs.mark_app_started(app_a);
+            }
+            Some(Ok(RawWord::atom(dreamvm_core_word::ATOM_OK)))
+        }
+        ("application", "get_env", 2 | 3) => {
+            let (Some(app_a), Some(key_a)) = (env.regs[0].as_atom(), env.regs[1].as_atom()) else {
+                return Some(Err(raise_beam_error(
+                    env,
+                    pc,
+                    *reds,
+                    ATOM_ERROR,
+                    RawWord::atom(ATOM_BADARG),
+                )));
+            };
+            let default_w = if arity == 3 {
+                env.regs[2]
+            } else {
+                RawWord::atom(ATOM_UNDEFINED)
+            };
+            env.saved_words.push(default_w);
+            let lookup_key = alloc_tuple_gc(env, &[RawWord::atom(app_a), RawWord::atom(key_a)]);
+            let got = env.heap.with_heap_mut(|h| cs.app_env.get(h, lookup_key));
+            let def_restored = env.saved_words.pop().unwrap_or(default_w);
+            match got {
+                Some((Some(mut val_w), ov)) => {
+                    if let Some(ov_ref) = ov {
+                        env.saved_words.push(val_w);
+                        gc_turn_roots(env, Some(&ov_ref), 0);
+                        val_w = env.saved_words.pop().unwrap_or(val_w);
+                    }
+                    if arity == 2 {
+                        Some(Ok(alloc_tuple_gc(
+                            env,
+                            &[RawWord::atom(dreamvm_core_word::ATOM_OK), val_w],
+                        )))
+                    } else {
+                        Some(Ok(val_w))
+                    }
+                }
+                _ => {
+                    if atoms.resolve(app_a).as_deref() == Some("crypto")
+                        && atoms.resolve(key_a).as_deref() == Some("fips_mode")
+                    {
+                        let f_val = RawWord::atom(ATOM_FALSE);
+                        if arity == 2 {
+                            return Some(Ok(alloc_tuple_gc(
+                                env,
+                                &[RawWord::atom(dreamvm_core_word::ATOM_OK), f_val],
+                            )));
+                        }
+                        return Some(Ok(f_val));
+                    }
+                    if arity == 2 {
+                        Some(Ok(RawWord::atom(ATOM_UNDEFINED)))
+                    } else {
+                        Some(Ok(def_restored))
+                    }
+                }
+            }
+        }
+        ("application", "set_env", 3 | 4) => {
+            let (Some(app_a), Some(key_a)) = (env.regs[0].as_atom(), env.regs[1].as_atom()) else {
+                return Some(Err(raise_beam_error(
+                    env,
+                    pc,
+                    *reds,
+                    ATOM_ERROR,
+                    RawWord::atom(ATOM_BADARG),
+                )));
+            };
+            let val_w = env.regs[2];
+            env.saved_words.push(val_w);
+            let lookup_key = alloc_tuple_gc(env, &[RawWord::atom(app_a), RawWord::atom(key_a)]);
+            let val_restored = env.saved_words.pop().unwrap_or(val_w);
+            let res = env
+                .heap
+                .with_heap_mut(|h| cs.app_env.put(h, lookup_key, val_restored));
+            if let Some((_, Some(ov_ref))) = res {
+                gc_turn_roots(env, Some(&ov_ref), 0);
+            }
+            Some(Ok(RawWord::atom(dreamvm_core_word::ATOM_OK)))
+        }
+        ("application", "unset_env", 2 | 3) => {
+            let (Some(app_a), Some(key_a)) = (env.regs[0].as_atom(), env.regs[1].as_atom()) else {
+                return Some(Err(raise_beam_error(
+                    env,
+                    pc,
+                    *reds,
+                    ATOM_ERROR,
+                    RawWord::atom(ATOM_BADARG),
+                )));
+            };
+            let lookup_key = alloc_tuple_gc(env, &[RawWord::atom(app_a), RawWord::atom(key_a)]);
+            let res = env.heap.with_heap_mut(|h| cs.app_env.erase(h, lookup_key));
+            if let Some((_, Some(ov_ref))) = res {
+                gc_turn_roots(env, Some(&ov_ref), 0);
+            }
+            Some(Ok(RawWord::atom(dreamvm_core_word::ATOM_OK)))
+        }
+        ("application", "get_all_env", 1) => {
+            let Some(app_a) = env.regs[0].as_atom() else {
+                return Some(Err(raise_beam_error(
+                    env,
+                    pc,
+                    *reds,
+                    ATOM_ERROR,
+                    RawWord::atom(ATOM_BADARG),
+                )));
+            };
+            let Some((mut all_list, ov)) = env.heap.with_heap_mut(|h| cs.app_env.get_all(h)) else {
+                return Some(Ok(RawWord::nil()));
+            };
+            if let Some(ov_ref) = ov {
+                env.saved_words.push(all_list);
+                gc_turn_roots(env, Some(&ov_ref), 0);
+                all_list = env.saved_words.pop().unwrap_or(all_list);
+            }
+            let items = unpack_proper_list(env.heap, all_list).unwrap_or_default();
+            let mut filtered: Vec<(RawWord, RawWord)> = Vec::new();
+            for pair_w in items {
+                let kv = env
+                    .heap
+                    .with_turn_read(pair_w, |r, bw| {
+                        if r.tuple_arity(bw)? != 2 {
+                            return None;
+                        }
+                        let outer_k = r.tuple_element_1based(bw, 1)?;
+                        let v = r.tuple_element_1based(bw, 2)?.raw();
+                        if r.tuple_arity(outer_k)? != 2 {
+                            return None;
+                        }
+                        let k_app = r.tuple_element_1based(outer_k, 1)?.raw().as_atom()?;
+                        let k_name = r.tuple_element_1based(outer_k, 2)?.raw();
+                        (k_app == app_a).then_some((k_name, v))
+                    })
+                    .flatten();
+                if let Some(pair) = kv {
+                    filtered.push(pair);
+                }
+            }
+            let base = env.saved_words.len();
+            for &(k, v) in &filtered {
+                env.saved_words.push(k);
+                env.saved_words.push(v);
+            }
+            let mut out = RawWord::nil();
+            for i in (0..filtered.len()).rev() {
+                env.saved_words.push(out);
+                let k = env.saved_words[base + i * 2];
+                let v = env.saved_words[base + i * 2 + 1];
+                let tup = alloc_tuple_gc(env, &[k, v]);
+                let prev = env.saved_words.pop().unwrap_or(RawWord::nil());
+                out = alloc_cons_gc(env, tup, prev);
+            }
+            env.saved_words.truncate(base);
+            Some(Ok(out))
+        }
+        ("application", "start" | "ensure_started", 1 | 2) => {
+            if let Some(app_a) = env.regs[0].as_atom() {
+                let _ = cs.mark_app_started(app_a);
+            }
+            Some(Ok(RawWord::atom(dreamvm_core_word::ATOM_OK)))
+        }
+        ("application", "ensure_all_started", 1 | 2) => {
+            if let Some(app_a) = env.regs[0].as_atom() {
+                let _ = cs.mark_app_started(app_a);
+            } else if let Some(items) = unpack_proper_list(env.heap, env.regs[0]) {
+                for w in items {
+                    if let Some(app_a) = w.as_atom() {
+                        let _ = cs.mark_app_started(app_a);
+                    }
+                }
+            }
+            Some(Ok(alloc_tuple_gc(
+                env,
+                &[RawWord::atom(dreamvm_core_word::ATOM_OK), RawWord::nil()],
+            )))
+        }
+        ("application", "get_key", 1 | 2) => {
+            let key_w = env.regs[usize::from(arity - 1)];
+            if key_w.as_atom().and_then(|a| atoms.resolve(a)).as_deref() == Some("modules") {
+                return Some(Ok(alloc_tuple_gc(
+                    env,
+                    &[RawWord::atom(dreamvm_core_word::ATOM_OK), RawWord::nil()],
+                )));
+            }
+            Some(Ok(RawWord::atom(ATOM_UNDEFINED)))
+        }
+        ("application", "loaded_applications" | "which_applications", 0 | 1) => {
+            Some(Ok(RawWord::nil()))
+        }
+        ("file", "native_name_encoding", 0) => Some(Ok(RawWord::atom(atoms.intern("utf8")))),
+        ("file", "get_cwd", 0) => match std::env::current_dir() {
+            Ok(p) => {
+                let s_w = alloc_charlist_gc(env, &p.to_string_lossy());
+                Some(Ok(alloc_tuple_gc(
+                    env,
+                    &[RawWord::atom(dreamvm_core_word::ATOM_OK), s_w],
+                )))
+            }
+            Err(_) => {
+                let enoent = RawWord::atom(atoms.intern("enoent"));
+                Some(Ok(alloc_tuple_gc(
+                    env,
+                    &[RawWord::atom(ATOM_ERROR), enoent],
+                )))
+            }
+        },
+        ("file" | "prim_file", "read_file", 1 | 2) => {
+            let Some(path) = decode_filename_string(env.heap, Some(atoms), env.regs[0]) else {
+                return Some(Err(raise_beam_error(
+                    env,
+                    pc,
+                    *reds,
+                    ATOM_ERROR,
+                    RawWord::atom(ATOM_BADARG),
+                )));
+            };
+            if let Some(vbytes) = cs.read_virtual_file(&path) {
+                return match alloc_binary_gc(env, &vbytes) {
+                    Ok(bin_w) => Some(Ok(alloc_tuple_gc(
+                        env,
+                        &[RawWord::atom(dreamvm_core_word::ATOM_OK), bin_w],
+                    ))),
+                    Err(out) => Some(Err(Err(out))),
+                };
+            }
+            match std::fs::read(&path) {
+                Ok(bytes) => match alloc_binary_gc(env, &bytes) {
+                    Ok(bin_w) => Some(Ok(alloc_tuple_gc(
+                        env,
+                        &[RawWord::atom(dreamvm_core_word::ATOM_OK), bin_w],
+                    ))),
+                    Err(out) => Some(Err(Err(out))),
+                },
+                Err(err) => {
+                    let code = match err.kind() {
+                        std::io::ErrorKind::NotFound => "enoent",
+                        std::io::ErrorKind::PermissionDenied => "eacces",
+                        std::io::ErrorKind::IsADirectory => "eisdir",
+                        _ => "eio",
+                    };
+                    let err_atom = RawWord::atom(atoms.intern(code));
+                    Some(Ok(alloc_tuple_gc(
+                        env,
+                        &[RawWord::atom(ATOM_ERROR), err_atom],
+                    )))
+                }
+            }
+        }
+        ("file" | "prim_file", "write_file", 2 | 3) => {
+            let (Some(path), Some(bytes)) = (
+                decode_filename_string(env.heap, Some(atoms), env.regs[0]),
+                collect_iodata_turn(env.heap, env.regs[1]),
+            ) else {
+                return Some(Err(raise_beam_error(
+                    env,
+                    pc,
+                    *reds,
+                    ATOM_ERROR,
+                    RawWord::atom(ATOM_BADARG),
+                )));
+            };
+            match std::fs::write(&path, &bytes) {
+                Ok(()) => Some(Ok(RawWord::atom(dreamvm_core_word::ATOM_OK))),
+                Err(err) => {
+                    let code = match err.kind() {
+                        std::io::ErrorKind::NotFound => "enoent",
+                        std::io::ErrorKind::PermissionDenied => "eacces",
+                        std::io::ErrorKind::IsADirectory => "eisdir",
+                        _ => "eio",
+                    };
+                    let err_atom = RawWord::atom(atoms.intern(code));
+                    Some(Ok(alloc_tuple_gc(
+                        env,
+                        &[RawWord::atom(ATOM_ERROR), err_atom],
+                    )))
+                }
+            }
+        }
+        ("file" | "prim_file", "read_file_info" | "read_link_info", 1 | 2) => {
+            let Some(path) = decode_filename_string(env.heap, Some(atoms), env.regs[0]) else {
+                return Some(Err(raise_beam_error(
+                    env,
+                    pc,
+                    *reds,
+                    ATOM_ERROR,
+                    RawWord::atom(ATOM_BADARG),
+                )));
+            };
+            if let Some((vsize, is_dir, vmode)) = cs.stat_virtual_file(&path) {
+                let ftype = if is_dir { "directory" } else { "regular" };
+                let info_tup = alloc_tuple_gc(
+                    env,
+                    &[
+                        RawWord::atom(atoms.intern("file_info")),
+                        RawWord::small(i64::try_from(vsize).unwrap_or(i64::MAX >> 4)),
+                        RawWord::atom(atoms.intern(ftype)),
+                        RawWord::atom(atoms.intern("read")),
+                        RawWord::small(0),
+                        RawWord::small(0),
+                        RawWord::small(0),
+                        RawWord::small(i64::from(vmode)),
+                        RawWord::small(1),
+                        RawWord::small(0),
+                        RawWord::small(0),
+                        RawWord::small(0),
+                        RawWord::small(0),
+                        RawWord::small(0),
+                    ],
+                );
+                return Some(Ok(alloc_tuple_gc(
+                    env,
+                    &[RawWord::atom(dreamvm_core_word::ATOM_OK), info_tup],
+                )));
+            }
+            let meta_res = if fname == "read_link_info" {
+                std::fs::symlink_metadata(&path)
+            } else {
+                std::fs::metadata(&path)
+            };
+            match meta_res {
+                Ok(meta) => {
+                    let size = i64::try_from(meta.len()).unwrap_or(i64::MAX >> 4);
+                    let ftype = if meta.file_type().is_symlink() {
+                        "symlink"
+                    } else if meta.is_dir() {
+                        "directory"
+                    } else if meta.is_file() {
+                        "regular"
+                    } else {
+                        "other"
+                    };
+                    let access = if meta.permissions().readonly() {
+                        "read"
+                    } else {
+                        "read_write"
+                    };
+                    let mtime_secs = meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map_or(0i64, |d| i64::try_from(d.as_secs()).unwrap_or(0));
+                    let mode: i64 = {
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::PermissionsExt as _;
+                            i64::from(meta.permissions().mode())
+                        }
+                        #[cfg(not(unix))]
+                        {
+                            0o644
+                        }
+                    };
+                    let info_tup = alloc_tuple_gc(
+                        env,
+                        &[
+                            RawWord::atom(atoms.intern("file_info")),
+                            RawWord::small(size),
+                            RawWord::atom(atoms.intern(ftype)),
+                            RawWord::atom(atoms.intern(access)),
+                            RawWord::small(mtime_secs),
+                            RawWord::small(mtime_secs),
+                            RawWord::small(mtime_secs),
+                            RawWord::small(mode),
+                            RawWord::small(1),
+                            RawWord::small(0),
+                            RawWord::small(0),
+                            RawWord::small(0),
+                            RawWord::small(0),
+                            RawWord::small(0),
+                        ],
+                    );
+                    Some(Ok(alloc_tuple_gc(
+                        env,
+                        &[RawWord::atom(dreamvm_core_word::ATOM_OK), info_tup],
+                    )))
+                }
+                Err(err) => {
+                    let code = match err.kind() {
+                        std::io::ErrorKind::NotFound => "enoent",
+                        std::io::ErrorKind::PermissionDenied => "eacces",
+                        _ => "eio",
+                    };
+                    let err_atom = RawWord::atom(atoms.intern(code));
+                    Some(Ok(alloc_tuple_gc(
+                        env,
+                        &[RawWord::atom(ATOM_ERROR), err_atom],
+                    )))
+                }
+            }
+        }
+        ("prim_file", "internal_name2native", 1) => {
+            let Some(path) = decode_filename_string(env.heap, Some(atoms), env.regs[0]) else {
+                return Some(Err(raise_beam_error(
+                    env,
+                    pc,
+                    *reds,
+                    ATOM_ERROR,
+                    RawWord::atom(ATOM_BADARG),
+                )));
+            };
+            let mut nul_bytes = path.into_bytes();
+            nul_bytes.push(0);
+            match alloc_binary_gc(env, &nul_bytes) {
+                Ok(bin_w) => Some(Ok(bin_w)),
+                Err(out) => Some(Err(Err(out))),
+            }
+        }
+        ("prim_file", "internal_native2name", 1) => {
+            let Some(mut bytes) = read_binary_bytes_turn(env.heap, env.regs[0]) else {
+                return Some(Err(raise_beam_error(
+                    env,
+                    pc,
+                    *reds,
+                    ATOM_ERROR,
+                    RawWord::atom(ATOM_BADARG),
+                )));
+            };
+            if bytes.last() == Some(&0) {
+                bytes.pop();
+            }
+            let s = String::from_utf8_lossy(&bytes);
+            Some(Ok(alloc_charlist_gc(env, &s)))
+        }
+        ("file" | "prim_file", "open", 2) => {
+            let Some(path) = decode_filename_string(env.heap, Some(atoms), env.regs[0]) else {
+                return Some(Err(raise_beam_error(
+                    env,
+                    pc,
+                    *reds,
+                    ATOM_ERROR,
+                    RawWord::atom(ATOM_BADARG),
+                )));
+            };
+            if cs.read_virtual_file(&path).is_none() && !std::path::Path::new(&path).exists() {
+                let enoent = RawWord::atom(atoms.intern("enoent"));
+                return Some(Ok(alloc_tuple_gc(
+                    env,
+                    &[RawWord::atom(ATOM_ERROR), enoent],
+                )));
+            }
+            let enotsup = RawWord::atom(atoms.intern("enotsup"));
+            Some(Ok(alloc_tuple_gc(
+                env,
+                &[RawWord::atom(ATOM_ERROR), enotsup],
+            )))
+        }
+        ("file" | "prim_file", "list_dir" | "list_dir_all", 1) => {
+            let Some(path) = decode_filename_string(env.heap, Some(atoms), env.regs[0]) else {
+                return Some(Err(raise_beam_error(
+                    env,
+                    pc,
+                    *reds,
+                    ATOM_ERROR,
+                    RawWord::atom(ATOM_BADARG),
+                )));
+            };
+            if let Some((_, true, _)) = cs.stat_virtual_file(&path) {
+                return Some(Ok(alloc_tuple_gc(
+                    env,
+                    &[RawWord::atom(dreamvm_core_word::ATOM_OK), RawWord::nil()],
+                )));
+            }
+            match std::fs::read_dir(&path) {
+                Ok(rd) => {
+                    let mut names = Vec::new();
+                    for entry in rd.flatten() {
+                        names.push(entry.file_name().to_string_lossy().into_owned());
+                    }
+                    let mut list = RawWord::nil();
+                    for name in names.iter().rev() {
+                        env.saved_words.push(list);
+                        let s_w = alloc_charlist_gc(env, name);
+                        let prev = env.saved_words.pop().unwrap_or(RawWord::nil());
+                        list = alloc_cons_gc(env, s_w, prev);
+                    }
+                    Some(Ok(alloc_tuple_gc(
+                        env,
+                        &[RawWord::atom(dreamvm_core_word::ATOM_OK), list],
+                    )))
+                }
+                Err(err) => {
+                    let code = match err.kind() {
+                        std::io::ErrorKind::NotFound => "enoent",
+                        std::io::ErrorKind::PermissionDenied => "eacces",
+                        _ => "eio",
+                    };
+                    let err_atom = RawWord::atom(atoms.intern(code));
+                    Some(Ok(alloc_tuple_gc(
+                        env,
+                        &[RawWord::atom(ATOM_ERROR), err_atom],
+                    )))
+                }
+            }
+        }
+        ("file" | "prim_file", "delete" | "make_dir" | "del_dir", 1) => {
+            let Some(path) = decode_filename_string(env.heap, Some(atoms), env.regs[0]) else {
+                return Some(Err(raise_beam_error(
+                    env,
+                    pc,
+                    *reds,
+                    ATOM_ERROR,
+                    RawWord::atom(ATOM_BADARG),
+                )));
+            };
+            let res = match fname {
+                "delete" => std::fs::remove_file(&path),
+                "make_dir" => std::fs::create_dir(&path),
+                _ => std::fs::remove_dir(&path),
+            };
+            match res {
+                Ok(()) => Some(Ok(RawWord::atom(dreamvm_core_word::ATOM_OK))),
+                Err(err) => {
+                    let code = match err.kind() {
+                        std::io::ErrorKind::NotFound => "enoent",
+                        std::io::ErrorKind::AlreadyExists => "eexist",
+                        std::io::ErrorKind::PermissionDenied => "eacces",
+                        _ => "eio",
+                    };
+                    let err_atom = RawWord::atom(atoms.intern(code));
+                    Some(Ok(alloc_tuple_gc(
+                        env,
+                        &[RawWord::atom(ATOM_ERROR), err_atom],
+                    )))
+                }
+            }
         }
         _ => None,
     }

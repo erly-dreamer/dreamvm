@@ -57,6 +57,12 @@ dreamvm-native-code = { path = "../dreamvm-native-code" }
 dreamvm-persistent-term = { path = "../dreamvm-persistent-term" }
 dreamvm-resources = { path = "../dreamvm-resources" }
 dreamvm-sched = { path = "../dreamvm-sched" }
+dreamvm-core-actor = { path = "../dreamvm-core-actor", features = ["beam"] }
+dreamvm-core-bif = { path = "../dreamvm-core-bif" }
+dreamvm-core-code = { path = "../dreamvm-core-code" }
+dreamvm-core-exec = { path = "../dreamvm-core-exec" }
+dreamvm-core-heap = { path = "../dreamvm-core-heap" }
+dreamvm-core-word = { path = "../dreamvm-core-word" }
 dreamvm-term = { path = "../dreamvm-term" }
 erly-etf = { workspace = true }
 erly-symbols = { workspace = true }
@@ -72,6 +78,7 @@ dreamvm-test-toolchain = { path = "../dreamvm-test-toolchain" }
 # Test-only object inspection backend. This dev dependency supplies no
 # production runtime edge from the VM facade to Cranelift.
 dreamvm-jit-cranelift = { path = "../dreamvm-jit-cranelift" }
+dreamvm-core-jit = { path = "../dreamvm-core-jit" }
 # Typed gen_server consumer in the maintained gen_server ping-pong benchmark.
 dreamvm-messaging = { path = "../dreamvm-messaging" }
 dreamvm-nif = { path = "../dreamvm-nif" }

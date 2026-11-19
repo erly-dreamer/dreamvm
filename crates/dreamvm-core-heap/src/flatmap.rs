@@ -130,6 +130,10 @@ pub fn map_get_atom<'a, 'turn>(
     }
     let (expected_keys, val_idx) = decode_ic(*ic_slot);
     if keys.0 == expected_keys
+        && read
+            .space_slice(keys.0)
+            .get(((keys.0 >> 5) as usize) + 1 + val_idx)
+            == Some(&RawWord::atom(key_atom_idx))
         && let Some(&val) = vals.get(val_idx)
     {
         return Some(BrandWord::from_raw_unchecked_brand(val));
@@ -209,10 +213,17 @@ pub fn update_map_exact_raw(
         {
             let hdr = hdr_pair[0].0;
             let arity = RawWord::header_payload(hdr);
+            let ks_slice: &[RawWord] = match ((hdr_pair[1].0 >> 3) as usize) & 0b11 {
+                SPACE_OLD => &*heap.old,
+                SPACE_LITERAL => heap.lit,
+                _ => &[],
+            };
             if hdr_pair[1].0 == expected_keys
                 && (hdr & HDR_SUBTAG_MASK) == HDR_FLATMAP
                 && val_idx < arity
                 && arity <= 6
+                && ks_slice.get(((hdr_pair[1].0 >> 5) as usize) + 1 + val_idx)
+                    == Some(&RawWord::atom(key_atom_idx))
             {
                 let total = 2 + arity;
                 if let (Some(src_obj), Some(dst_obj)) =

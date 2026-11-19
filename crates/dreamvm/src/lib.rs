@@ -85,6 +85,13 @@ pub use dreamvm_error::Class;
 pub use dreamvm_term::AtomIndex;
 pub use dreamvm_term::OwnedTerm;
 
+pub mod core_vm;
+
+pub use core_vm::{
+    CoreBootAction, CoreExecOutcome, CoreJitBackend, CoreMemorySnapshot, CoreVm, CoreVmConfig,
+    CoreVmError, retain_core_bif_registrations,
+};
+
 pub use erly_etf::Term as EtfTerm;
 
 /// An owned event returned by the VM-local logging observation seam.
