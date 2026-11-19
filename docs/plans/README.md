@@ -13,7 +13,6 @@ its evidence limits.
 | --- | --- |
 | [Runtime delivery](runtime-architecture-ceiling-removal.md) | Supported same-pid homes and callbacks are implemented; broader native execution, mixed-language costs, resource/scaling evidence and release acceptance remain |
 | [Performance recovery](otp-performance-gap-closure.md) | Active; slot/call overhead, occupancy and collection, footprint, effects, native coverage, literals and startup need implementation and historical recovery evidence |
-| [Term preparation](term-preparation-and-ownership.md) | Leaf candidates for measured preparation, copying and scratch improvements; independent of further interop implementation |
 | [Conformance coverage](conformance-corpus-breadth.md) | Harness and recording mechanisms exist; refresh current-runtime evidence, resolve partial runs, review classifications and expand useful upstream coverage |
 
 Plans track unfinished outcomes and acceptance, not completed implementation
