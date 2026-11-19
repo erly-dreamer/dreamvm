@@ -148,6 +148,7 @@ mod monitor;
 // POSIX syscalls, without the C `erl_nif` ABI. Module-scoped
 // `#[allow(unsafe_code)]` for the required FFI (ADR 0021).
 pub mod core_inet;
+pub use core_inet::core_bif_link_anchor;
 mod net_nif;
 // `{raw, Protocol, OptNum, ValBin}` setsockopt/getsockopt pass-through. One of
 // six module-scoped unsafe seams; see the scope doc and Cargo.toml.

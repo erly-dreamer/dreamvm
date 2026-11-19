@@ -131,17 +131,66 @@ pub fn emit_beam_send_ext(
     msg: RawWord,
     priority: bool,
 ) -> Result<(), u32> {
+    emit_beam_send_with_opts(env, kctx, dst, msg, priority, false, false).map(|_| ())
+}
+
+const SOCKET_MON_SENTINEL_TAG: u64 = 0xFB;
+
+#[inline]
+fn pack_socket_mon_sentinel(slot_idx: u32, generation: u32) -> RawWord {
+    RawWord(
+        ((u64::from(slot_idx)) << 40)
+            | ((u64::from(generation) & 0xFFFF_FFFF) << 8)
+            | SOCKET_MON_SENTINEL_TAG,
+    )
+}
+
+#[inline]
+fn unpack_socket_mon_sentinel(w: RawWord) -> Option<(u32, u32)> {
+    if w != RawWord::NIL && (w.0 & 0xFF) == SOCKET_MON_SENTINEL_TAG {
+        let slot_idx = (w.0 >> 40) as u32;
+        let generation = ((w.0 >> 8) & 0xFFFF_FFFF) as u32;
+        Some((slot_idx, generation))
+    } else {
+        None
+    }
+}
+
+fn external_id_kind_of(heap: &RegionOwner, w: RawWord) -> Option<u8> {
+    if w.tag() != TAG_BOXED {
+        return None;
+    }
+    heap.with_turn_read(w, |read, _| {
+        let s = read.space_slice(w.0);
+        let hdr = s.get(w.ptr_index())?.0;
+        if (hdr & HDR_SUBTAG_MASK) != dreamvm_core_word::HDR_EXTERNAL_ID {
+            return None;
+        }
+        Some(dreamvm_core_word::HeaderWord(hdr).flags() & 0b11)
+    })
+    .flatten()
+}
+
+pub fn emit_beam_send_with_opts(
+    env: &mut InterpTurnEnv<'_, '_>,
+    kctx: Option<&mut KernelTurnCtx<'_>>,
+    dst: RawWord,
+    msg: RawWord,
+    priority: bool,
+    noconnect: bool,
+    nosuspend: bool,
+) -> Result<&'static str, u32> {
     let Some(kctx) = kctx else {
         if dst == env.self_pid {
             env.mailbox.push_back(msg);
-            return Ok(());
+            return Ok("ok");
         }
         env.outbox.push(OutboundMsg {
             from_pid: env.self_pid,
             target_pid: dst,
             payload: msg,
         });
-        return Ok(());
+        return Ok("ok");
     };
 
     if dst.as_pid().is_some() {
@@ -158,7 +207,7 @@ pub fn emit_beam_send_ext(
                 payload: det,
             },
         });
-        return Ok(());
+        return Ok("ok");
     }
     if let Some(a_id) = dst.as_atom() {
         let Some(reg_pid) = kctx.dir.whereis_name(a_id) else {
@@ -177,7 +226,7 @@ pub fn emit_beam_send_ext(
                 payload: det,
             },
         });
-        return Ok(());
+        return Ok("ok");
     }
     if let Some(ref_id) = read_local_ref_id(env.heap, dst) {
         if (ref_id & ALIAS_REF_FLAG) != 0 {
@@ -198,10 +247,129 @@ pub fn emit_beam_send_ext(
                 },
             });
         }
-        return Ok(());
+        return Ok("ok");
     }
     if dst.as_port().is_some() {
-        return Ok(());
+        if let Some(subs) = kctx.dir.subsystems()
+            && let Some(atoms) = env.atoms
+        {
+            let decoded = env
+                .heap
+                .with_turn_read(msg, |read, bw| {
+                    if read.tuple_arity(bw)? != 2 {
+                        return None;
+                    }
+                    let owner = read.tuple_element_1based(bw, 1)?.raw();
+                    let cmd = read.tuple_element_1based(bw, 2)?.raw();
+                    Some((owner, cmd))
+                })
+                .flatten();
+            if let Some((owner, cmd_w)) = decoded
+                && owner == env.self_pid
+            {
+                if cmd_w.as_atom().and_then(|a| atoms.resolve(a)).as_deref() == Some("close") {
+                    let _ = subs.port_close(dst, env.self_pid, true);
+                } else if let Some((tag_a, arg_w)) = env
+                    .heap
+                    .with_turn_read(cmd_w, |read, bw| {
+                        if read.tuple_arity(bw)? != 2 {
+                            return None;
+                        }
+                        Some((
+                            read.tuple_element_1based(bw, 1)?.raw().as_atom()?,
+                            read.tuple_element_1based(bw, 2)?.raw(),
+                        ))
+                    })
+                    .flatten()
+                {
+                    match atoms.resolve(tag_a).as_deref() {
+                        Some("command") => {
+                            if let Some(bytes) =
+                                crate::beam_ops::collect_iodata_turn(env.heap, arg_w)
+                            {
+                                let _ = subs.port_command(dst, env.self_pid, &bytes, 0);
+                            }
+                        }
+                        Some("connect") => {
+                            let _ = subs.port_connect(dst, env.self_pid, arg_w, true);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        return Ok("ok");
+    }
+    if let Some((reg_atom, node_atom)) = env
+        .heap
+        .with_turn_read(dst, |read, bw| {
+            if read.tuple_arity(bw)? != 2 {
+                return None;
+            }
+            let r = read.tuple_element_1based(bw, 1)?.as_atom()?;
+            let n = read.tuple_element_1based(bw, 2)?.as_atom()?;
+            Some((r, n))
+        })
+        .flatten()
+    {
+        let local_node = {
+            let cur = kctx.dir.local_node_atom();
+            if cur != 0 {
+                cur
+            } else {
+                env.atoms.map_or(0, |a| a.intern("nonode@nohost"))
+            }
+        };
+        if node_atom == local_node {
+            if let Some(reg_pid) = kctx.dir.whereis_name(reg_atom) {
+                let seq_token = crate::trace_ops::prepare_seq_send(env, kctx, reg_pid, msg);
+                let det = DetachedTerm::from_owner(env.heap, msg);
+                kctx.events.push(match seq_token {
+                    Some(tok) => KernelTurnEvent::TracedSend {
+                        target: reg_pid,
+                        payload: det,
+                        seq_token: tok,
+                    },
+                    None => KernelTurnEvent::Send {
+                        target: reg_pid,
+                        payload: det,
+                    },
+                });
+            }
+            return Ok("ok");
+        }
+        if let (Some(subs), Some(atoms)) = (kctx.dir.subsystems(), env.atoms) {
+            return subs.dist_send_remote_reg(
+                env.self_pid,
+                reg_atom,
+                node_atom,
+                msg,
+                noconnect,
+                nosuspend,
+                env.heap,
+                atoms,
+            );
+        }
+        return Ok("ok");
+    }
+    if let Some(ext_kind) = external_id_kind_of(env.heap, dst) {
+        if ext_kind == dreamvm_core_heap::etf_wire::EXT_KIND_PID {
+            if let (Some(subs), Some(atoms)) = (kctx.dir.subsystems(), env.atoms) {
+                return subs.dist_send_remote_pid(
+                    env.self_pid,
+                    dst,
+                    msg,
+                    noconnect,
+                    nosuspend,
+                    env.heap,
+                    atoms,
+                );
+            }
+            return Ok("ok");
+        }
+        if ext_kind == dreamvm_core_heap::etf_wire::EXT_KIND_REF {
+            return Ok("ok");
+        }
     }
     Err(ATOM_BADARG)
 }
@@ -416,6 +584,51 @@ pub fn try_eval_kernel_bif<'code>(
         }
         ("link", 1) => {
             let target = env.regs[0];
+            if target.as_port().is_some() {
+                let res = kctx
+                    .dir
+                    .subsystems()
+                    .map_or(Err(ATOM_BADARG), |s| s.link_port(target, env.self_pid));
+                return match res {
+                    Ok(()) => Some(Ok(RawWord::atom(ATOM_TRUE))),
+                    Err(err_a) => {
+                        let erl_a = env.atoms.map_or(0, |a| a.intern("erlang"));
+                        let lnk_a = env.atoms.map_or(0, |a| a.intern("link"));
+                        Some(Err(raise_bif_error_with_frame(
+                            env,
+                            pc,
+                            *reds,
+                            RawWord::atom(err_a),
+                            erl_a,
+                            lnk_a,
+                            &[target],
+                            Some("erl_erts_errors"),
+                        )))
+                    }
+                };
+            }
+            if external_id_kind_of(env.heap, target)
+                == Some(dreamvm_core_heap::etf_wire::EXT_KIND_PID)
+            {
+                if let (Some(subs), Some(atoms)) = (kctx.dir.subsystems(), env.atoms) {
+                    if let Err(err_a) = subs.dist_link_remote(
+                        env.self_pid,
+                        target,
+                        *kctx.trap_exit,
+                        env.heap,
+                        atoms,
+                    ) {
+                        return Some(Err(raise_beam_error(
+                            env,
+                            pc,
+                            *reds,
+                            ATOM_ERROR,
+                            RawWord::atom(err_a),
+                        )));
+                    }
+                }
+                return Some(Ok(RawWord::atom(ATOM_TRUE)));
+            }
             if target.as_pid().is_none() {
                 let erl_a = env.atoms.map_or(0, |a| a.intern("erlang"));
                 let lnk_a = env.atoms.map_or(0, |a| a.intern("link"));
@@ -455,6 +668,20 @@ pub fn try_eval_kernel_bif<'code>(
         }
         ("unlink", 1) => {
             let target = env.regs[0];
+            if target.as_port().is_some() {
+                if let Some(subs) = kctx.dir.subsystems() {
+                    let _ = subs.unlink_port(target, env.self_pid);
+                }
+                return Some(Ok(RawWord::atom(ATOM_TRUE)));
+            }
+            if external_id_kind_of(env.heap, target)
+                == Some(dreamvm_core_heap::etf_wire::EXT_KIND_PID)
+            {
+                if let (Some(subs), Some(atoms)) = (kctx.dir.subsystems(), env.atoms) {
+                    let _ = subs.dist_unlink_remote(env.self_pid, target, env.heap, atoms);
+                }
+                return Some(Ok(RawWord::atom(ATOM_TRUE)));
+            }
             if target.as_pid().is_none() {
                 return Some(Err(raise_beam_error(
                     env,
@@ -474,6 +701,61 @@ pub fn try_eval_kernel_bif<'code>(
         ("monitor", 2) | ("monitor", 3) => {
             let kind = env.regs[0];
             let raw_target = env.regs[1];
+            let kind_str = env
+                .atoms
+                .and_then(|a| kind.as_atom().and_then(|id| a.resolve(id)));
+            if kind_str.as_deref() == Some("port") {
+                if raw_target.as_port().is_none() {
+                    return Some(Err(raise_beam_error(
+                        env,
+                        pc,
+                        *reds,
+                        ATOM_ERROR,
+                        RawWord::atom(ATOM_BADARG),
+                    )));
+                }
+                let mon_ref_id = alloc_kernel_ref_id();
+                if let Some(subs) = kctx.dir.subsystems() {
+                    let alive = subs.monitor_port(raw_target, env.self_pid, mon_ref_id);
+                    if alive {
+                        ensure_cold_state(env.cold_suspended)
+                            .outbound_monitors
+                            .push((mon_ref_id, raw_target));
+                    }
+                }
+                let ref_w = alloc_local_ref_gc(env, mon_ref_id);
+                return Some(Ok(ref_w));
+            }
+            if kind_str.as_deref() == Some("socket") {
+                let mon_ref_id = alloc_kernel_ref_id();
+                let (Some(subs), Some(atoms)) = (kctx.dir.subsystems(), env.atoms) else {
+                    return Some(Err(raise_beam_error(
+                        env,
+                        pc,
+                        *reds,
+                        ATOM_ERROR,
+                        RawWord::atom(ATOM_BADARG),
+                    )));
+                };
+                match subs.monitor_socket(raw_target, env.self_pid, mon_ref_id, env.heap, atoms) {
+                    Ok((slot_idx, generation)) => {
+                        ensure_cold_state(env.cold_suspended)
+                            .outbound_monitors
+                            .push((mon_ref_id, pack_socket_mon_sentinel(slot_idx, generation)));
+                        let ref_w = alloc_local_ref_gc(env, mon_ref_id);
+                        return Some(Ok(ref_w));
+                    }
+                    Err(err_a) => {
+                        return Some(Err(raise_beam_error(
+                            env,
+                            pc,
+                            *reds,
+                            ATOM_ERROR,
+                            RawWord::atom(err_a),
+                        )));
+                    }
+                }
+            }
             if kind != RawWord::atom(ATOM_PROCESS) {
                 return Some(Err(raise_beam_error(
                     env,
@@ -482,6 +764,33 @@ pub fn try_eval_kernel_bif<'code>(
                     ATOM_ERROR,
                     RawWord::atom(ATOM_BADARG),
                 )));
+            }
+            let is_ext_pid = external_id_kind_of(env.heap, raw_target)
+                == Some(dreamvm_core_heap::etf_wire::EXT_KIND_PID);
+            if is_ext_pid {
+                let mon_ref_id = alloc_kernel_ref_id();
+                if let (Some(subs), Some(atoms)) = (kctx.dir.subsystems(), env.atoms) {
+                    if let Err(err_a) = subs.dist_monitor_remote(
+                        env.self_pid,
+                        raw_target,
+                        mon_ref_id,
+                        env.heap,
+                        atoms,
+                    ) {
+                        return Some(Err(raise_beam_error(
+                            env,
+                            pc,
+                            *reds,
+                            ATOM_ERROR,
+                            RawWord::atom(err_a),
+                        )));
+                    }
+                    ensure_cold_state(env.cold_suspended)
+                        .outbound_monitors
+                        .push((mon_ref_id, RawWord::NIL));
+                }
+                let ref_w = alloc_local_ref_gc(env, mon_ref_id);
+                return Some(Ok(ref_w));
             }
             let (resolved_pid, named_target_atom): (Option<RawWord>, u32) =
                 if raw_target.as_pid().is_some() {
@@ -518,13 +827,43 @@ pub fn try_eval_kernel_bif<'code>(
                             RawWord::atom(ATOM_BADARG),
                         )));
                     }
-                    let local_node = kctx.dir.local_node_atom();
-                    let target_pid = if local_node == 0 || node_atom == local_node {
-                        kctx.dir.whereis_name(name_atom)
-                    } else {
-                        None
+                    let local_node = {
+                        let cur = kctx.dir.local_node_atom();
+                        if cur != 0 {
+                            cur
+                        } else {
+                            env.atoms.map_or(0, |a| a.intern("nonode@nohost"))
+                        }
                     };
-                    (target_pid, name_atom)
+                    if local_node == 0 || node_atom == local_node {
+                        (kctx.dir.whereis_name(name_atom), name_atom)
+                    } else if let (Some(subs), Some(atoms)) = (kctx.dir.subsystems(), env.atoms)
+                        && subs.dist_is_alive()
+                    {
+                        let mon_ref_id = alloc_kernel_ref_id();
+                        if let Err(err_a) = subs.dist_monitor_remote(
+                            env.self_pid,
+                            raw_target,
+                            mon_ref_id,
+                            env.heap,
+                            atoms,
+                        ) {
+                            return Some(Err(raise_beam_error(
+                                env,
+                                pc,
+                                *reds,
+                                ATOM_ERROR,
+                                RawWord::atom(err_a),
+                            )));
+                        }
+                        ensure_cold_state(env.cold_suspended)
+                            .outbound_monitors
+                            .push((mon_ref_id, RawWord::NIL));
+                        let ref_w = alloc_local_ref_gc(env, mon_ref_id);
+                        return Some(Ok(ref_w));
+                    } else {
+                        (None, name_atom)
+                    }
                 } else {
                     return Some(Err(raise_beam_error(
                         env,
@@ -735,10 +1074,24 @@ pub fn try_eval_kernel_bif<'code>(
                 Some(c.outbound_monitors.swap_remove(pos).1)
             });
             if let Some(target) = removed_target {
-                kctx.events.push(KernelTurnEvent::Demonitor {
-                    target,
-                    monitor_ref: mon_ref_id,
-                });
+                if target.as_pid().is_some() {
+                    kctx.events.push(KernelTurnEvent::Demonitor {
+                        target,
+                        monitor_ref: mon_ref_id,
+                    });
+                } else if target.as_port().is_some() {
+                    if let Some(subs) = kctx.dir.subsystems() {
+                        let _ = subs.demonitor_port(target, env.self_pid, mon_ref_id);
+                    }
+                } else if let Some(sock_h) = unpack_socket_mon_sentinel(target) {
+                    if let Some(subs) = kctx.dir.subsystems() {
+                        subs.demonitor_socket(sock_h, mon_ref_id);
+                    }
+                } else if target == RawWord::NIL
+                    && let Some(subs) = kctx.dir.subsystems()
+                {
+                    subs.dist_demonitor_remote(env.self_pid, mon_ref_id);
+                }
             }
             let mut flushed_down = false;
             if opt_flush {
@@ -821,6 +1174,8 @@ pub fn try_eval_kernel_bif<'code>(
             let dst = env.regs[0];
             let msg = env.regs[1];
             let mut prio = false;
+            let mut noconnect = false;
+            let mut nosuspend = false;
             if arity == 3 {
                 let Some(opts) = unpack_proper_list(env.heap, env.regs[2]) else {
                     return Some(Err(raise_beam_error(
@@ -837,7 +1192,8 @@ pub fn try_eval_kernel_bif<'code>(
                         .and_then(|a| opt.as_atom().and_then(|id| a.resolve(id)));
                     match opt_name.as_deref() {
                         Some("priority") => prio = true,
-                        Some("noconnect") | Some("nosuspend") => {}
+                        Some("noconnect") => noconnect = true,
+                        Some("nosuspend") => nosuspend = true,
                         _ => {
                             return Some(Err(raise_beam_error(
                                 env,
@@ -850,9 +1206,10 @@ pub fn try_eval_kernel_bif<'code>(
                     }
                 }
             }
-            match emit_beam_send_ext(env, Some(kctx), dst, msg, prio) {
-                Ok(()) => Some(Ok(if arity == 3 {
-                    RawWord::atom(ATOM_OK)
+            match emit_beam_send_with_opts(env, Some(kctx), dst, msg, prio, noconnect, nosuspend) {
+                Ok(status_str) => Some(Ok(if arity == 3 {
+                    let a_id = env.atoms.map_or(ATOM_OK, |a| a.intern(status_str));
+                    RawWord::atom(a_id)
                 } else {
                     msg
                 })),
@@ -868,6 +1225,22 @@ pub fn try_eval_kernel_bif<'code>(
         ("exit", 2) => {
             let target = env.regs[0];
             let reason = env.regs[1];
+            if target.as_port().is_some() {
+                if let Some(subs) = kctx.dir.subsystems()
+                    && reason != RawWord::atom(ATOM_NORMAL)
+                {
+                    let _ = subs.port_close(target, env.self_pid, false);
+                }
+                return Some(Ok(RawWord::atom(ATOM_TRUE)));
+            }
+            if external_id_kind_of(env.heap, target)
+                == Some(dreamvm_core_heap::etf_wire::EXT_KIND_PID)
+            {
+                if let (Some(subs), Some(atoms)) = (kctx.dir.subsystems(), env.atoms) {
+                    let _ = subs.dist_exit_remote(env.self_pid, target, reason, env.heap, atoms);
+                }
+                return Some(Ok(RawWord::atom(ATOM_TRUE)));
+            }
             if target.as_pid().is_none() {
                 return Some(Err(raise_beam_error(
                     env,
@@ -1043,9 +1416,483 @@ pub fn try_eval_kernel_bif<'code>(
             fname == "cancel_timer",
             arity,
         )),
+        ("is_alive", 0) => {
+            let alive = kctx.dir.subsystems().is_some_and(|s| s.dist_is_alive());
+            Some(Ok(bool_word(alive)))
+        }
+        ("nodes", 0 | 1) => Some(eval_dist_nodes_bif(env, kctx, pc, *reds, arity)),
+        ("disconnect_node", 1) => Some(eval_disconnect_node_bif(env, kctx, pc, *reds)),
+        ("monitor_node", 2 | 3) => Some(eval_monitor_node_bif(env, kctx, pc, *reds, arity)),
         _ => {
+            if let Some(pres) = try_eval_port_bif(env, kctx, pc, *reds, fname, arity, false) {
+                return Some(pres);
+            }
             crate::trace_ops::try_eval_trace_or_reg_bif(env, kctx, pc, reds, "erlang", fname, arity)
         }
+    }
+}
+
+fn eval_dist_nodes_bif<'code>(
+    env: &mut InterpTurnEnv<'_, 'code>,
+    kctx: &mut KernelTurnCtx<'_>,
+    pc: usize,
+    reds: u32,
+    arity: u8,
+) -> Result<RawWord, Result<usize, TurnOutcome>> {
+    let Some(atoms) = env.atoms else {
+        return Ok(RawWord::nil());
+    };
+    let filter_vec = if arity == 1 {
+        if let Some(a) = env.regs[0].as_atom() {
+            let valid = matches!(
+                atoms.resolve(a).as_deref(),
+                Some("visible" | "hidden" | "connected" | "this" | "known")
+            );
+            if !valid {
+                return Err(raise_beam_error(
+                    env,
+                    pc,
+                    reds,
+                    ATOM_ERROR,
+                    RawWord::atom(ATOM_BADARG),
+                ));
+            }
+            Some(vec![env.regs[0]])
+        } else if let Some(items) = unpack_proper_list(env.heap, env.regs[0]) {
+            for &it in &items {
+                let valid = it.as_atom().is_some_and(|a| {
+                    matches!(
+                        atoms.resolve(a).as_deref(),
+                        Some("visible" | "hidden" | "connected" | "this" | "known")
+                    )
+                });
+                if !valid {
+                    return Err(raise_beam_error(
+                        env,
+                        pc,
+                        reds,
+                        ATOM_ERROR,
+                        RawWord::atom(ATOM_BADARG),
+                    ));
+                }
+            }
+            Some(items)
+        } else {
+            return Err(raise_beam_error(
+                env,
+                pc,
+                reds,
+                ATOM_ERROR,
+                RawWord::atom(ATOM_BADARG),
+            ));
+        }
+    } else {
+        None
+    };
+
+    let node_atoms = if let Some(subs) = kctx.dir.subsystems() {
+        match subs.dist_nodes(filter_vec.as_deref(), atoms) {
+            Ok(v) => v,
+            Err(err_a) => {
+                return Err(raise_beam_error(
+                    env,
+                    pc,
+                    reds,
+                    ATOM_ERROR,
+                    RawWord::atom(err_a),
+                ));
+            }
+        }
+    } else {
+        let mut out = Vec::new();
+        if let Some(ref flt) = filter_vec {
+            let wants_this = flt
+                .iter()
+                .any(|w| w.as_atom().and_then(|a| atoms.resolve(a)).as_deref() == Some("this"));
+            let wants_known = flt
+                .iter()
+                .any(|w| w.as_atom().and_then(|a| atoms.resolve(a)).as_deref() == Some("known"));
+            if wants_this || wants_known {
+                let local = {
+                    let cur = kctx.dir.local_node_atom();
+                    if cur != 0 {
+                        cur
+                    } else {
+                        atoms.intern("nonode@nohost")
+                    }
+                };
+                out.push(local);
+            }
+        }
+        out
+    };
+    let mut list = RawWord::nil();
+    for a in node_atoms.into_iter().rev() {
+        env.saved_words.push(list);
+        let prev = env.saved_words.pop().unwrap_or(RawWord::nil());
+        list = alloc_cons_gc(env, RawWord::atom(a), prev);
+    }
+    Ok(list)
+}
+
+fn eval_disconnect_node_bif<'code>(
+    env: &mut InterpTurnEnv<'_, 'code>,
+    kctx: &mut KernelTurnCtx<'_>,
+    pc: usize,
+    reds: u32,
+) -> Result<RawWord, Result<usize, TurnOutcome>> {
+    let Some(node_atom) = env.regs[0].as_atom() else {
+        return Err(raise_beam_error(
+            env,
+            pc,
+            reds,
+            ATOM_ERROR,
+            RawWord::atom(ATOM_BADARG),
+        ));
+    };
+    let Some(atoms) = env.atoms else {
+        return Ok(RawWord::atom(ATOM_FALSE));
+    };
+    if let Some(subs) = kctx.dir.subsystems() {
+        match subs.dist_disconnect_node(node_atom, atoms) {
+            Ok(res_a) => Ok(RawWord::atom(res_a)),
+            Err(err_a) => Err(raise_beam_error(
+                env,
+                pc,
+                reds,
+                ATOM_ERROR,
+                RawWord::atom(err_a),
+            )),
+        }
+    } else {
+        Ok(RawWord::atom(atoms.intern("ignored")))
+    }
+}
+
+fn eval_monitor_node_bif<'code>(
+    env: &mut InterpTurnEnv<'_, 'code>,
+    kctx: &mut KernelTurnCtx<'_>,
+    pc: usize,
+    reds: u32,
+    arity: u8,
+) -> Result<RawWord, Result<usize, TurnOutcome>> {
+    let Some(node_atom) = env.regs[0].as_atom() else {
+        return Err(raise_beam_error(
+            env,
+            pc,
+            reds,
+            ATOM_ERROR,
+            RawWord::atom(ATOM_BADARG),
+        ));
+    };
+    let flag = if env.regs[1] == RawWord::atom(ATOM_TRUE) {
+        true
+    } else if env.regs[1] == RawWord::atom(ATOM_FALSE) {
+        false
+    } else {
+        return Err(raise_beam_error(
+            env,
+            pc,
+            reds,
+            ATOM_ERROR,
+            RawWord::atom(ATOM_BADARG),
+        ));
+    };
+    if arity == 3 && unpack_proper_list(env.heap, env.regs[2]).is_none() {
+        return Err(raise_beam_error(
+            env,
+            pc,
+            reds,
+            ATOM_ERROR,
+            RawWord::atom(ATOM_BADARG),
+        ));
+    }
+    let Some(atoms) = env.atoms else {
+        return Ok(RawWord::atom(ATOM_TRUE));
+    };
+    if let Some(subs) = kctx.dir.subsystems() {
+        if let Err(err_a) = subs.dist_monitor_node(env.self_pid, node_atom, flag, atoms) {
+            return Err(raise_beam_error(
+                env,
+                pc,
+                reds,
+                ATOM_ERROR,
+                RawWord::atom(err_a),
+            ));
+        }
+    }
+    Ok(RawWord::atom(ATOM_TRUE))
+}
+
+pub fn try_eval_net_kernel_bif<'code>(
+    env: &mut InterpTurnEnv<'_, 'code>,
+    kctx: &mut KernelTurnCtx<'_>,
+    pc: usize,
+    reds: u32,
+    fname: &str,
+    arity: u8,
+) -> Option<Result<RawWord, Result<usize, TurnOutcome>>> {
+    let atoms = env.atoms?;
+    match (fname, arity) {
+        ("connect_node", 1) => {
+            let Some(node_atom) = env.regs[0].as_atom() else {
+                return Some(Err(raise_beam_error(
+                    env,
+                    pc,
+                    reds,
+                    ATOM_ERROR,
+                    RawWord::atom(ATOM_BADARG),
+                )));
+            };
+            let res_a = if let Some(subs) = kctx.dir.subsystems() {
+                match subs.dist_connect_node(node_atom, atoms) {
+                    Ok(a) => a,
+                    Err(err_a) => {
+                        return Some(Err(raise_beam_error(
+                            env,
+                            pc,
+                            reds,
+                            ATOM_ERROR,
+                            RawWord::atom(err_a),
+                        )));
+                    }
+                }
+            } else {
+                atoms.intern("ignored")
+            };
+            Some(Ok(RawWord::atom(res_a)))
+        }
+        ("monitor_nodes", 1 | 2) => {
+            let flag = if env.regs[0] == RawWord::atom(ATOM_TRUE) {
+                true
+            } else if env.regs[0] == RawWord::atom(ATOM_FALSE) {
+                false
+            } else {
+                return Some(Ok(RawWord::atom(ATOM_ERROR)));
+            };
+            let opts = if arity == 2 {
+                let Some(list) = unpack_proper_list(env.heap, env.regs[1]) else {
+                    return Some(Ok(RawWord::atom(ATOM_ERROR)));
+                };
+                list
+            } else {
+                Vec::new()
+            };
+            if let Some(subs) = kctx.dir.subsystems() {
+                match subs.dist_monitor_nodes(env.self_pid, flag, &opts, env.heap, atoms) {
+                    Ok(()) => Some(Ok(RawWord::atom(ATOM_OK))),
+                    Err(err_a) => {
+                        let tup =
+                            alloc_tuple_gc(env, &[RawWord::atom(ATOM_ERROR), RawWord::atom(err_a)]);
+                        Some(Ok(tup))
+                    }
+                }
+            } else {
+                Some(Ok(RawWord::atom(ATOM_OK)))
+            }
+        }
+        ("longnames", 0) => {
+            let res = match kctx.dir.subsystems().and_then(|s| s.dist_longnames()) {
+                Some(b) => bool_word(b),
+                None => RawWord::atom(atoms.intern("ignored")),
+            };
+            Some(Ok(res))
+        }
+        ("get_net_ticktime", 0) => {
+            let secs = kctx
+                .dir
+                .subsystems()
+                .map_or(60, |s| s.dist_get_net_ticktime());
+            Some(Ok(RawWord::small(secs as i64)))
+        }
+        ("set_net_ticktime", 1 | 2) => {
+            let Some(secs) = env.regs[0].as_small().filter(|&v| v > 0) else {
+                return Some(Err(raise_beam_error(
+                    env,
+                    pc,
+                    reds,
+                    ATOM_ERROR,
+                    RawWord::atom(ATOM_BADARG),
+                )));
+            };
+            let status = kctx
+                .dir
+                .subsystems()
+                .map_or("ignored", |s| s.dist_set_net_ticktime(secs as u64));
+            Some(Ok(RawWord::atom(atoms.intern(status))))
+        }
+        _ => None,
+    }
+}
+
+pub fn try_eval_port_bif<'code>(
+    env: &mut InterpTurnEnv<'_, 'code>,
+    kctx: &mut KernelTurnCtx<'_>,
+    pc: usize,
+    reds: u32,
+    fname: &str,
+    arity: u8,
+    is_erts_internal: bool,
+) -> Option<Result<RawWord, Result<usize, TurnOutcome>>> {
+    let port_err = |env: &mut InterpTurnEnv<'_, 'code>, err_atom: u32| {
+        if is_erts_internal {
+            Ok(RawWord::atom(err_atom))
+        } else {
+            Err(raise_beam_error(
+                env,
+                pc,
+                reds,
+                ATOM_ERROR,
+                RawWord::atom(err_atom),
+            ))
+        }
+    };
+
+    match (fname, arity) {
+        ("ports", 0) => {
+            let ports = kctx
+                .dir
+                .subsystems()
+                .map_or_else(Vec::new, |s| s.live_ports());
+            let mut list = RawWord::nil();
+            for p in ports.into_iter().rev() {
+                env.saved_words.push(list);
+                let prev = env.saved_words.pop().unwrap_or(RawWord::nil());
+                list = alloc_cons_gc(env, p, prev);
+            }
+            Some(Ok(list))
+        }
+        ("open_port", 2) => {
+            let (Some(subs), Some(atoms)) = (kctx.dir.subsystems(), env.atoms) else {
+                return Some(port_err(env, ATOM_BADARG));
+            };
+            let sched_home = env.self_pid.as_pid().map_or(0, |(s, _, _)| s);
+            let name_w = env.regs[0];
+            let opts_w = env.regs[1];
+            match subs.open_port(sched_home, env.self_pid, env.heap, atoms, name_w, opts_w) {
+                Ok(port_w) => {
+                    if !kctx.links.contains(&port_w) {
+                        kctx.links.push(port_w);
+                    }
+                    Some(Ok(port_w))
+                }
+                Err(err_a) => Some(port_err(env, err_a)),
+            }
+        }
+        ("port_command", 2 | 3) => {
+            let (Some(subs), Some(atoms)) = (kctx.dir.subsystems(), env.atoms) else {
+                return Some(port_err(env, ATOM_BADARG));
+            };
+            let port_w = env.regs[0];
+            let mut flags: u32 = 0;
+            if arity == 3 {
+                let Some(opts) = unpack_proper_list(env.heap, env.regs[2]) else {
+                    return Some(port_err(env, ATOM_BADARG));
+                };
+                for opt in opts {
+                    match opt.as_atom().and_then(|a| atoms.resolve(a)).as_deref() {
+                        Some("force") => {
+                            flags |= dreamvm_core_actor::io_port_driver::PORT_CMD_FLAG_FORCE;
+                        }
+                        Some("nosuspend") => {
+                            flags |= dreamvm_core_actor::io_port_driver::PORT_CMD_FLAG_NOSUSPEND;
+                        }
+                        _ => return Some(port_err(env, ATOM_BADARG)),
+                    }
+                }
+            }
+            let Some(bytes) = crate::beam_ops::collect_iodata_turn(env.heap, env.regs[1]) else {
+                return Some(port_err(env, ATOM_BADARG));
+            };
+            match subs.port_command(port_w, env.self_pid, &bytes, flags) {
+                Ok(ok_b) => Some(Ok(bool_word(ok_b))),
+                Err(err_a) => Some(port_err(env, err_a)),
+            }
+        }
+        ("port_close", 1) => {
+            let Some(subs) = kctx.dir.subsystems() else {
+                return Some(port_err(env, ATOM_BADARG));
+            };
+            let port_w = env.regs[0];
+            kctx.links.retain(|&w| w != port_w);
+            match subs.port_close(port_w, env.self_pid, false) {
+                Ok(()) => Some(Ok(RawWord::atom(ATOM_TRUE))),
+                Err(err_a) => Some(port_err(env, err_a)),
+            }
+        }
+        ("port_connect", 2) => {
+            let Some(subs) = kctx.dir.subsystems() else {
+                return Some(port_err(env, ATOM_BADARG));
+            };
+            match subs.port_connect(env.regs[0], env.self_pid, env.regs[1], false) {
+                Ok(()) => Some(Ok(RawWord::atom(ATOM_TRUE))),
+                Err(err_a) => Some(port_err(env, err_a)),
+            }
+        }
+        ("port_control", 3) => {
+            let Some(subs) = kctx.dir.subsystems() else {
+                return Some(port_err(env, ATOM_BADARG));
+            };
+            let Some(cmd_i) = env.regs[1].as_small() else {
+                return Some(port_err(env, ATOM_BADARG));
+            };
+            let Ok(cmd) = u32::try_from(cmd_i) else {
+                return Some(port_err(env, ATOM_BADARG));
+            };
+            let Some(bytes) = crate::beam_ops::collect_iodata_turn(env.heap, env.regs[2]) else {
+                return Some(port_err(env, ATOM_BADARG));
+            };
+            match subs.port_control(env.regs[0], cmd, &bytes) {
+                Ok(out_bytes) => {
+                    let mut list = RawWord::nil();
+                    for &b in out_bytes.iter().rev() {
+                        env.saved_words.push(list);
+                        let prev = env.saved_words.pop().unwrap_or(RawWord::nil());
+                        list = alloc_cons_gc(env, RawWord::small(i64::from(b)), prev);
+                    }
+                    Some(Ok(list))
+                }
+                Err(err_a) => Some(port_err(env, err_a)),
+            }
+        }
+        ("port_call", 3) => {
+            let Some(subs) = kctx.dir.subsystems() else {
+                return Some(port_err(env, ATOM_BADARG));
+            };
+            let Some(cmd_i) = env.regs[1].as_small() else {
+                return Some(port_err(env, ATOM_BADARG));
+            };
+            let Ok(cmd) = u32::try_from(cmd_i) else {
+                return Some(port_err(env, ATOM_BADARG));
+            };
+            let bytes =
+                crate::beam_ops::collect_iodata_turn(env.heap, env.regs[2]).unwrap_or_default();
+            match subs.port_call(env.regs[0], cmd, &bytes) {
+                Ok(out_bytes) => match crate::beam_ops::alloc_binary_gc(env, &out_bytes) {
+                    Ok(bin_w) => Some(Ok(bin_w)),
+                    Err(out) => Some(Err(Err(out))),
+                },
+                Err(err_a) => Some(port_err(env, err_a)),
+            }
+        }
+        ("port_info", 1 | 2) => {
+            let (Some(subs), Some(atoms)) = (kctx.dir.subsystems(), env.atoms) else {
+                return Some(port_err(env, ATOM_BADARG));
+            };
+            let item_opt = if arity == 2 {
+                let Some(a) = env.regs[1].as_atom() else {
+                    return Some(port_err(env, ATOM_BADARG));
+                };
+                Some(a)
+            } else {
+                None
+            };
+            match subs.port_info(env.regs[0], item_opt, env.heap, atoms) {
+                Ok(val) => Some(Ok(val)),
+                Err(err_a) => Some(port_err(env, err_a)),
+            }
+        }
+        _ => None,
     }
 }
 
@@ -3835,7 +4682,18 @@ impl SchedulerShard {
         }
 
         drop(actor);
+        let ac_atom = self.atoms.intern("application_controller");
+        let was_ac = self.dir.whereis_name(ac_atom) == Some(pid);
         self.dir.release_pid(pid);
+        if was_ac {
+            self.code_server
+                .real_application_controller
+                .store(false, Ordering::Release);
+        }
+        if let Some(subs) = self.dir.subsystems() {
+            let reason_atom = reason.as_atom().unwrap_or(ATOM_NORMAL);
+            subs.on_actor_exit(pid, reason_atom, &reason);
+        }
     }
 
     pub fn advance_timers_to(&mut self, target_ms: u64) {

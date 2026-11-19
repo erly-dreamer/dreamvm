@@ -1226,6 +1226,35 @@ impl PortTable {
         dir.slots.len().saturating_sub(dir.free_slots.len())
     }
 
+    pub fn live_ports(&self) -> Vec<RawWord> {
+        let slots: Vec<Arc<PortSlot>> = {
+            let dir = read_rw(&self.dir);
+            dir.slots.clone()
+        };
+        let mut out = Vec::new();
+        for slot in slots {
+            let inner = lock_mutex(&slot.inner);
+            if inner.alive {
+                out.push(pack_local_port(
+                    inner.sched_home,
+                    inner.generation,
+                    inner.local_id,
+                ));
+            }
+        }
+        out
+    }
+
+    pub fn port_driver_name(&self, port: RawWord) -> Option<&'static str> {
+        let (sched_home, generation, local_id) = unpack_local_port(port)?;
+        let slot = self.slot_arc(local_id)?;
+        let inner = lock_mutex(&slot.inner);
+        if !inner.alive || inner.sched_home != sched_home || inner.generation != generation {
+            return None;
+        }
+        inner.driver.as_ref().map(|d| d.driver_name())
+    }
+
     fn slot_arc(&self, local_id: u32) -> Option<Arc<PortSlot>> {
         let dir = read_rw(&self.dir);
         dir.slots.get(local_id as usize).map(Arc::clone)

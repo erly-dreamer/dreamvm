@@ -785,16 +785,21 @@ impl Drop for ColdResourceTable {
 /// Thread-safe shared wrapper around `ColdResourceTable` whose `drain_finalizers` releases the
 /// table lock before running each destructor, allowing destructors to retire linked resources
 /// iteratively in `O(1)` stack space without deadlocking.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct SharedColdResourceTable {
-    inner: Mutex<ColdResourceTable>,
+    inner: Arc<Mutex<ColdResourceTable>>,
 }
 
 impl SharedColdResourceTable {
     pub fn new() -> Self {
         Self {
-            inner: Mutex::new(ColdResourceTable::new()),
+            inner: Arc::new(Mutex::new(ColdResourceTable::new())),
         }
+    }
+
+    #[inline(always)]
+    pub fn table_id(&self) -> usize {
+        Arc::as_ptr(&self.inner) as usize
     }
 
     pub fn live_count(&self) -> usize {

@@ -1728,6 +1728,19 @@ impl ModuleGenerationSlot {
     }
 }
 
+/// Optional NIF `on_load` callback invoked during `erlang:load_nif/2`:
+/// `(module_name, caller_pid, caller_heap, load_info_word) -> Option<Result<(), RawWord>>`.
+pub type NifOnLoadFn = Arc<
+    dyn Fn(
+            &str,
+            RawWord,
+            &mut dreamvm_core_heap::region::RegionOwner,
+            RawWord,
+        ) -> Option<Result<(), RawWord>>
+        + Send
+        + Sync,
+>;
+
 /// OTP 2-generation `(curr, old, pending)` `CodeServer` with:
 /// - `O(1)` `mod_id` indexing (`0` `Arc` clones per `ExportIC` call!),
 /// - Per-module `ModuleEpoch` (`AtomicU64`) invalidation + global `vm_epoch`,
@@ -1747,6 +1760,10 @@ pub struct CodeServer {
     pub resources: dreamvm_core_heap::cold_resources::SharedColdResourceTable,
     pub persistent_terms: dreamvm_core_heap::persistent_term::CorePersistentTermTable,
     pub app_env: dreamvm_core_heap::persistent_term::CorePersistentTermTable,
+    pub nodes: Arc<dreamvm_core_word::NodeIdentityTable>,
+    pub local_vm_id: std::sync::RwLock<dreamvm_core_heap::etf_wire::VmIdentity>,
+    pub real_application_controller: core::sync::atomic::AtomicBool,
+    nif_on_load: std::sync::RwLock<Option<NifOnLoadFn>>,
     trace_patterns: std::sync::RwLock<HashMap<(u32, u32, u8), TracePatternEntry>>,
     has_trace_patterns: core::sync::atomic::AtomicBool,
     autoloader: Option<BeamAutoloadFn>,
@@ -1784,6 +1801,14 @@ impl CodeServer {
             resources: dreamvm_core_heap::cold_resources::SharedColdResourceTable::new(),
             persistent_terms: dreamvm_core_heap::persistent_term::CorePersistentTermTable::new(),
             app_env: dreamvm_core_heap::persistent_term::CorePersistentTermTable::new(),
+            nodes: Arc::new(dreamvm_core_word::NodeIdentityTable::new()),
+            local_vm_id: std::sync::RwLock::new(dreamvm_core_heap::etf_wire::VmIdentity {
+                node_atom_id: 0,
+                node_name: "nonode@nohost".to_owned(),
+                creation: 0,
+            }),
+            real_application_controller: core::sync::atomic::AtomicBool::new(false),
+            nif_on_load: std::sync::RwLock::new(None),
             trace_patterns: std::sync::RwLock::new(HashMap::new()),
             has_trace_patterns: core::sync::atomic::AtomicBool::new(false),
             autoloader: None,
@@ -1938,6 +1963,41 @@ impl CodeServer {
 
     pub fn set_host_writer(&self, writer: HostWriteFn) {
         *self.host_writer.write().unwrap_or_else(|e| e.into_inner()) = Some(writer);
+    }
+
+    #[inline(always)]
+    pub fn has_real_application_controller(&self) -> bool {
+        self.real_application_controller.load(Ordering::Acquire)
+    }
+
+    pub fn set_local_vm_identity(&self, vm_id: dreamvm_core_heap::etf_wire::VmIdentity) {
+        *self.local_vm_id.write().unwrap_or_else(|e| e.into_inner()) = vm_id;
+    }
+
+    pub fn local_vm_identity(&self) -> dreamvm_core_heap::etf_wire::VmIdentity {
+        self.local_vm_id
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn set_nif_on_load(&self, hook: NifOnLoadFn) {
+        *self.nif_on_load.write().unwrap_or_else(|e| e.into_inner()) = Some(hook);
+    }
+
+    pub fn run_nif_on_load(
+        &self,
+        module_name: &str,
+        caller_pid: RawWord,
+        heap: &mut dreamvm_core_heap::region::RegionOwner,
+        load_info: RawWord,
+    ) -> Option<Result<(), RawWord>> {
+        let hook = self
+            .nif_on_load
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()?;
+        hook(module_name, caller_pid, heap, load_info)
     }
 
     pub fn set_virtual_fs(&self, reader: VirtualReadFn, stat: VirtualStatFn) {

@@ -13,16 +13,16 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use dreamvm_core_heap::region::ensure_proc_vec_space;
 use dreamvm_core_heap::{
     OriginAlloc, ProcWordVec, Processes, RegionOwner, TrackedBinBox, decode_header_layout,
 };
 use dreamvm_core_word::{
-    ATOM_DOWN, ATOM_EXIT_UPPER, ATOM_NORMAL, ATOM_PROCESS, HDR_LOCAL_REF, HDR_SUBTAG_MASK,
-    HDR_TUPLE, RawWord, SPACE_DETACHED, SPACE_LITERAL, SPACE_OLD, SPACE_YOUNG, TAG_BOXED, TAG_CONS,
-    TAG_OVERFLOW, TAG_TUPLE,
+    ATOM_BADARG, ATOM_DOWN, ATOM_EXIT_UPPER, ATOM_NORMAL, ATOM_PROCESS, AtomTable, HDR_LOCAL_REF,
+    HDR_SUBTAG_MASK, HDR_TUPLE, RawWord, SPACE_DETACHED, SPACE_LITERAL, SPACE_OLD, SPACE_YOUNG,
+    TAG_BOXED, TAG_CONS, TAG_OVERFLOW, TAG_TUPLE,
 };
 
 use crate::{
@@ -791,9 +791,266 @@ pub struct ScheduledBifTimer {
     pub payload: DetachedTerm,
 }
 
+/// Pluggable VM-wide runtime subsystem hooks (ports, socket monitors, distribution,
+/// OS-scheduler thread TLS bindings, and actor-exit resource cleanup) installed on
+/// [`PidSlotDirectory`] without introducing Tokio or upper-layer dependencies into `dreamvm-core-*`.
+#[allow(unused_variables, clippy::too_many_arguments)]
+pub trait CoreSubsystemHooks: Send + Sync {
+    /// Invoked once on each OS scheduler worker thread before its run loop begins.
+    fn on_scheduler_thread_start(&self, sched_id: u16) {}
+
+    /// Invoked synchronously whenever an actor exits (`terminate_actor`).
+    fn on_actor_exit(&self, dead_pid: RawWord, reason_atom: u32, reason: &DetachedTerm) {}
+
+    /// `erlang:open_port/2` / `erts_internal:open_port/2`.
+    fn open_port(
+        &self,
+        sched_home: u16,
+        caller_pid: RawWord,
+        heap: &mut RegionOwner,
+        atoms: &AtomTable,
+        name_w: RawWord,
+        opts_w: RawWord,
+    ) -> Result<RawWord, u32> {
+        Err(ATOM_BADARG)
+    }
+
+    /// `erlang:port_command/2,3` / `erts_internal:port_command/2,3`.
+    fn port_command(
+        &self,
+        port: RawWord,
+        caller_pid: RawWord,
+        data: &[u8],
+        flags: u32,
+    ) -> Result<bool, u32> {
+        Err(ATOM_BADARG)
+    }
+
+    /// `erlang:port_close/1` (`via_msg = false`) or `Port ! {Owner, close}` (`via_msg = true`).
+    fn port_close(&self, port: RawWord, caller_pid: RawWord, via_msg: bool) -> Result<(), u32> {
+        Err(ATOM_BADARG)
+    }
+
+    /// `erlang:port_connect/2` or `Port ! {Owner, {connect, Pid}}`.
+    fn port_connect(
+        &self,
+        port: RawWord,
+        caller_pid: RawWord,
+        new_owner: RawWord,
+        via_msg: bool,
+    ) -> Result<(), u32> {
+        Err(ATOM_BADARG)
+    }
+
+    /// `erlang:port_control/3` / `erts_internal:port_control/3`.
+    fn port_control(&self, port: RawWord, cmd: u32, data: &[u8]) -> Result<Vec<u8>, u32> {
+        Err(ATOM_BADARG)
+    }
+
+    /// `erlang:port_call/3` / `erts_internal:port_call/3`.
+    fn port_call(&self, port: RawWord, cmd: u32, data: &[u8]) -> Result<Vec<u8>, u32> {
+        Err(ATOM_BADARG)
+    }
+
+    /// `erlang:port_info/1,2` / `erts_internal:port_info/1,2`.
+    fn port_info(
+        &self,
+        port: RawWord,
+        item_atom: Option<u32>,
+        heap: &mut RegionOwner,
+        atoms: &AtomTable,
+    ) -> Result<RawWord, u32> {
+        Err(ATOM_BADARG)
+    }
+
+    /// `erlang:ports/0`.
+    fn live_ports(&self) -> Vec<RawWord> {
+        Vec::new()
+    }
+
+    /// `erlang:link(Port)`.
+    fn link_port(&self, port: RawWord, pid: RawWord) -> Result<(), u32> {
+        Err(ATOM_BADARG)
+    }
+
+    /// `erlang:unlink(Port)`.
+    fn unlink_port(&self, port: RawWord, pid: RawWord) -> Result<(), u32> {
+        Err(ATOM_BADARG)
+    }
+
+    /// `erlang:monitor(port, Port)`.
+    fn monitor_port(&self, port: RawWord, watcher_pid: RawWord, mon_ref_id: u64) -> bool {
+        false
+    }
+
+    /// `erlang:demonitor(Ref)` for a port monitor.
+    fn demonitor_port(&self, port: RawWord, watcher_pid: RawWord, mon_ref_id: u64) -> bool {
+        false
+    }
+
+    /// `erlang:monitor(socket, {'$socket', Handle})`, returning `(slot_idx, generation)` on success.
+    fn monitor_socket(
+        &self,
+        sock_word: RawWord,
+        watcher_pid: RawWord,
+        mon_ref_id: u64,
+        heap: &mut RegionOwner,
+        atoms: &AtomTable,
+    ) -> Result<(u32, u32), u32> {
+        Err(ATOM_BADARG)
+    }
+
+    /// `erlang:demonitor(Ref)` for a socket monitor.
+    fn demonitor_socket(&self, sock_handle: (u32, u32), mon_ref_id: u64) {}
+
+    /// `erlang:is_alive/0`.
+    fn dist_is_alive(&self) -> bool {
+        false
+    }
+
+    /// `net_kernel:longnames/0` (`None` => `ignored`, `Some(b)` => `true | false`).
+    fn dist_longnames(&self) -> Option<bool> {
+        None
+    }
+
+    /// `net_kernel:get_net_ticktime/0`.
+    fn dist_get_net_ticktime(&self) -> u64 {
+        60
+    }
+
+    /// `net_kernel:set_net_ticktime/1,2` (`"unchanged"`, `"change_initiated"`, or `"ignored"`).
+    fn dist_set_net_ticktime(&self, secs: u64) -> &'static str {
+        "ignored"
+    }
+
+    /// `erlang:nodes/0,1`.
+    fn dist_nodes(
+        &self,
+        filter_words: Option<&[RawWord]>,
+        atoms: &AtomTable,
+    ) -> Result<Vec<u32>, u32> {
+        Ok(Vec::new())
+    }
+
+    /// `net_kernel:connect_node/1` (`true`, `false`, or `ignored` atom id).
+    fn dist_connect_node(&self, node_atom: u32, atoms: &AtomTable) -> Result<u32, u32> {
+        Ok(atoms.intern("ignored"))
+    }
+
+    /// `erlang:disconnect_node/1` (`true`, `false`, or `ignored` atom id).
+    fn dist_disconnect_node(&self, node_atom: u32, atoms: &AtomTable) -> Result<u32, u32> {
+        Ok(atoms.intern("ignored"))
+    }
+
+    /// `net_kernel:monitor_nodes/1,2`.
+    fn dist_monitor_nodes(
+        &self,
+        caller_pid: RawWord,
+        flag: bool,
+        opts: &[RawWord],
+        heap: &RegionOwner,
+        atoms: &AtomTable,
+    ) -> Result<(), u32> {
+        Ok(())
+    }
+
+    /// `erlang:monitor_node/2,3`.
+    fn dist_monitor_node(
+        &self,
+        caller_pid: RawWord,
+        node_atom: u32,
+        flag: bool,
+        atoms: &AtomTable,
+    ) -> Result<(), u32> {
+        Err(ATOM_BADARG)
+    }
+
+    /// Outbound send to an external remote `Pid` (`HDR_EXTERNAL_ID`).
+    /// Returns `"ok"`, `"noconnect"`, or `"nosuspend"` for `erlang:send/3`.
+    fn dist_send_remote_pid(
+        &self,
+        caller_pid: RawWord,
+        remote_pid_word: RawWord,
+        msg_word: RawWord,
+        noconnect: bool,
+        nosuspend: bool,
+        heap: &mut RegionOwner,
+        atoms: &AtomTable,
+    ) -> Result<&'static str, u32> {
+        Ok("ok")
+    }
+
+    /// Outbound send to `{RegName, RemoteNode}`.
+    /// Returns `"ok"`, `"noconnect"`, or `"nosuspend"` for `erlang:send/3`.
+    fn dist_send_remote_reg(
+        &self,
+        caller_pid: RawWord,
+        reg_atom: u32,
+        node_atom: u32,
+        msg_word: RawWord,
+        noconnect: bool,
+        nosuspend: bool,
+        heap: &mut RegionOwner,
+        atoms: &AtomTable,
+    ) -> Result<&'static str, u32> {
+        Ok("ok")
+    }
+
+    /// Outbound `erlang:link(RemotePid)`.
+    fn dist_link_remote(
+        &self,
+        caller_pid: RawWord,
+        remote_pid_word: RawWord,
+        trap_exit: bool,
+        heap: &mut RegionOwner,
+        atoms: &AtomTable,
+    ) -> Result<(), u32> {
+        Ok(())
+    }
+
+    /// Outbound `erlang:unlink(RemotePid)`.
+    fn dist_unlink_remote(
+        &self,
+        caller_pid: RawWord,
+        remote_pid_word: RawWord,
+        heap: &RegionOwner,
+        atoms: &AtomTable,
+    ) -> Result<(), u32> {
+        Ok(())
+    }
+
+    /// Outbound `erlang:monitor(process, RemotePid | {RegName, RemoteNode})`.
+    fn dist_monitor_remote(
+        &self,
+        caller_pid: RawWord,
+        target_word: RawWord,
+        mon_ref_id: u64,
+        heap: &mut RegionOwner,
+        atoms: &AtomTable,
+    ) -> Result<(), u32> {
+        Ok(())
+    }
+
+    /// Outbound `erlang:demonitor(Ref)` for a remote monitor.
+    fn dist_demonitor_remote(&self, caller_pid: RawWord, mon_ref_id: u64) {}
+
+    /// Outbound `erlang:exit(RemotePid, Reason)`.
+    fn dist_exit_remote(
+        &self,
+        caller_pid: RawWord,
+        remote_pid_word: RawWord,
+        reason_word: RawWord,
+        heap: &mut RegionOwner,
+        atoms: &AtomTable,
+    ) -> Result<(), u32> {
+        Ok(())
+    }
+}
+
 /// Shared multi-scheduler generational `PidSlot` directory.
 pub struct PidSlotDirectory {
     pub shards: Vec<SchedulerShardDir>,
+    online_schedulers: AtomicUsize,
     rr_cursor: AtomicUsize,
     pub live_actors: AtomicUsize,
     pub atom_kill: u32,
@@ -805,8 +1062,12 @@ pub struct PidSlotDirectory {
     seq_reset_epoch: AtomicU64,
     trace_ts_counter: AtomicU64,
     virtual_clock_ms: AtomicU64,
+    use_real_time: AtomicBool,
+    real_time_origin: RwLock<Option<Instant>>,
     has_bif_timers: AtomicBool,
     bif_timers: Mutex<HashMap<u64, ScheduledBifTimer>>,
+    has_subsystems: AtomicBool,
+    subsystems: RwLock<Option<Arc<dyn CoreSubsystemHooks>>>,
 }
 
 impl PidSlotDirectory {
@@ -822,6 +1083,7 @@ impl PidSlotDirectory {
             .collect();
         Arc::new(Self {
             shards,
+            online_schedulers: AtomicUsize::new(count),
             rr_cursor: AtomicUsize::new(0),
             live_actors: AtomicUsize::new(0),
             atom_kill,
@@ -833,13 +1095,61 @@ impl PidSlotDirectory {
             seq_reset_epoch: AtomicU64::new(1),
             trace_ts_counter: AtomicU64::new(1),
             virtual_clock_ms: AtomicU64::new(0),
+            use_real_time: AtomicBool::new(false),
+            real_time_origin: RwLock::new(None),
             has_bif_timers: AtomicBool::new(false),
             bif_timers: Mutex::new(HashMap::new()),
+            has_subsystems: AtomicBool::new(false),
+            subsystems: RwLock::new(None),
         })
     }
 
+    /// Installs or replaces the VM-wide [`CoreSubsystemHooks`] implementation.
+    pub fn set_subsystems(&self, hooks: Option<Arc<dyn CoreSubsystemHooks>>) {
+        let present = hooks.is_some();
+        *self.subsystems.write().unwrap_or_else(|e| e.into_inner()) = hooks;
+        self.has_subsystems.store(present, Ordering::Release);
+    }
+
+    /// Returns the active [`CoreSubsystemHooks`] if installed (`O(1)` atomic fast path when `None`).
+    #[inline]
+    pub fn subsystems(&self) -> Option<Arc<dyn CoreSubsystemHooks>> {
+        if !self.has_subsystems.load(Ordering::Acquire) {
+            return None;
+        }
+        self.subsystems
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Switches `current_clock_ms()` from deterministic virtual time to monotonic wall-clock time.
+    pub fn enable_real_time_clock(&self) {
+        let mut guard = self
+            .real_time_origin
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            *guard = Some(Instant::now());
+        }
+        self.use_real_time.store(true, Ordering::Release);
+    }
+
     #[inline(always)]
+    pub fn is_real_time_clock(&self) -> bool {
+        self.use_real_time.load(Ordering::Acquire)
+    }
+
+    #[inline]
     pub fn current_clock_ms(&self) -> u64 {
+        if self.use_real_time.load(Ordering::Acquire)
+            && let Some(origin) = *self
+                .real_time_origin
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+        {
+            return u64::try_from(origin.elapsed().as_millis()).unwrap_or(u64::MAX);
+        }
         self.virtual_clock_ms.load(Ordering::Acquire)
     }
 
@@ -867,6 +1177,12 @@ impl PidSlotDirectory {
             },
         );
         self.has_bif_timers.store(true, Ordering::Release);
+        drop(guard);
+        if self.use_real_time.load(Ordering::Acquire)
+            && let Some(first_shard) = self.shards.first()
+        {
+            first_shard.doorbell.notify();
+        }
     }
 
     pub fn cancel_bif_timer(&self, ref_id: u64) -> Option<u64> {
@@ -953,8 +1269,23 @@ impl PidSlotDirectory {
         self.shards.len()
     }
 
+    #[inline(always)]
+    pub fn online_schedulers(&self) -> usize {
+        self.online_schedulers
+            .load(Ordering::Acquire)
+            .clamp(1, self.shards.len())
+    }
+
+    pub fn set_online_schedulers(&self, online: usize) -> usize {
+        let prev = self.online_schedulers();
+        let clamped = online.clamp(1, self.shards.len());
+        self.online_schedulers.store(clamped, Ordering::Release);
+        prev
+    }
+
     pub fn reserve_pid_round_robin(&self) -> (u16, RawWord, u32) {
-        let sched_idx = self.rr_cursor.fetch_add(1, Ordering::Relaxed) % self.shards.len();
+        let online = self.online_schedulers();
+        let sched_idx = self.rr_cursor.fetch_add(1, Ordering::Relaxed) % online;
         self.reserve_pid_on(sched_idx as u16)
     }
 

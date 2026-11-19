@@ -17,10 +17,12 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::CString;
 use std::io::{self, Read};
-use std::net::{Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, SocketAddrV4, SocketAddrV6};
+use std::net::{
+    IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, SocketAddrV4, SocketAddrV6, ToSocketAddrs,
+};
 use std::os::fd::{AsFd, AsRawFd};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, RwLock};
+use std::sync::{Arc, LazyLock, Mutex, RwLock, Weak};
 
 use dreamvm_core_bif::compat_v1_shim::CompatOutcome;
 use dreamvm_core_bif::{
@@ -149,6 +151,14 @@ pub fn set_current_core_socket_registry(
         core::mem::replace(&mut *guard, registry)
     };
     prev_tls.or(prev_global)
+}
+
+/// Installs or clears the thread-local [`CoreSocketRegistry`] on a scheduler worker thread
+/// without mutating the process-wide fallback slot.
+pub fn set_thread_core_socket_registry(registry: Option<Arc<CoreSocketRegistry>>) {
+    THREAD_SOCKET_REGISTRY.with(|cell| {
+        *cell.borrow_mut() = registry;
+    });
 }
 
 /// Temporarily binds `registry` on the current thread for the duration of `f`.
@@ -516,6 +526,10 @@ pub struct CoreSocketRegistry {
     total_opened: AtomicU64,
     live_ids: Mutex<HashMap<(u32, u32), (ColdHandleId, RawWord)>>,
     sink: RwLock<Option<CoreSocketSignalSink>>,
+    reactor_started: AtomicBool,
+    reactor_stop: Arc<AtomicBool>,
+    #[cfg(unix)]
+    reactor_wake_tx: Mutex<Option<std::os::fd::OwnedFd>>,
 }
 
 impl CoreSocketRegistry {
@@ -528,6 +542,60 @@ impl CoreSocketRegistry {
             total_opened: AtomicU64::new(0),
             live_ids: Mutex::new(HashMap::new()),
             sink: RwLock::new(None),
+            reactor_started: AtomicBool::new(false),
+            reactor_stop: Arc::new(AtomicBool::new(false)),
+            #[cfg(unix)]
+            reactor_wake_tx: Mutex::new(None),
+        }
+    }
+
+    /// Ensures the event-driven nonblocking socket `SelectRef` readiness reactor thread is running.
+    ///
+    /// The reactor blocks inside `poll(2)` at 0% CPU when idle and wakes only on socket fd
+    /// readiness or explicit select registration / cancellation / registry drop.
+    pub fn ensure_reactor(self: &Arc<Self>) {
+        #[cfg(unix)]
+        {
+            if self.reactor_started.load(Ordering::Acquire) {
+                return;
+            }
+            let mut guard = self
+                .reactor_wake_tx
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if self.reactor_started.load(Ordering::Acquire) {
+                return;
+            }
+            let Ok((rx_fd, tx_fd)) = rustix::pipe::pipe_with(
+                rustix::pipe::PipeFlags::CLOEXEC | rustix::pipe::PipeFlags::NONBLOCK,
+            ) else {
+                return;
+            };
+            *guard = Some(tx_fd);
+            self.reactor_started.store(true, Ordering::Release);
+            drop(guard);
+
+            let weak_reg = Arc::downgrade(self);
+            let stop = Arc::clone(&self.reactor_stop);
+            let _ = std::thread::Builder::new()
+                .name("dreamvm-core-sock-poll".to_owned())
+                .spawn(move || run_core_socket_reactor(weak_reg, rx_fd, stop));
+        }
+    }
+
+    fn wake_reactor(&self) {
+        #[cfg(unix)]
+        {
+            if !self.reactor_started.load(Ordering::Acquire) {
+                return;
+            }
+            let guard = self
+                .reactor_wake_tx
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(ref tx) = *guard {
+                let _ = rustix::io::write(tx, &[1u8]);
+            }
         }
     }
 
@@ -659,6 +727,7 @@ impl CoreSocketRegistry {
         }
         let retired = self.table.retire_handle(id);
         self.table.drain_finalizers();
+        self.wake_reactor();
         self.emit_notifications(&notes);
         retired
     }
@@ -765,7 +834,12 @@ impl CoreSocketRegistry {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let before = s_guard.len();
         s_guard.retain(|w| w.select_ref != select_ref);
-        s_guard.len() != before
+        let changed = s_guard.len() != before;
+        drop(s_guard);
+        if changed {
+            self.wake_reactor();
+        }
+        changed
     }
 
     /// Closes all sockets owned by `dead_pid` and scrubs dead select/monitor registrations,
@@ -844,8 +918,134 @@ impl CoreSocketRegistry {
             }
         }
         self.table.drain_finalizers();
+        self.wake_reactor();
         self.emit_notifications(&notes);
         closed_count
+    }
+}
+
+impl Drop for CoreSocketRegistry {
+    fn drop(&mut self) {
+        self.reactor_stop.store(true, Ordering::Release);
+        self.wake_reactor();
+        #[cfg(unix)]
+        {
+            if let Ok(mut guard) = self.reactor_wake_tx.lock() {
+                *guard = None;
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn run_core_socket_reactor(
+    weak_reg: Weak<CoreSocketRegistry>,
+    rx_fd: std::os::fd::OwnedFd,
+    stop: Arc<AtomicBool>,
+) {
+    use rustix::event::{PollFd, PollFlags, poll};
+
+    let mut drain_buf = [0u8; 64];
+    loop {
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
+        while matches!(rustix::io::read(&rx_fd, &mut drain_buf), Ok(n) if n > 0) {}
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
+
+        let watched: Vec<(ColdHandleId, std::os::fd::OwnedFd, PollFlags)> = {
+            let Some(reg) = weak_reg.upgrade() else {
+                break;
+            };
+            let ids: Vec<ColdHandleId> = {
+                let guard = reg
+                    .live_ids
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.values().map(|&(id, _)| id).collect()
+            };
+            let mut list = Vec::new();
+            for id in ids {
+                let Some(arc) = reg.get_socket(id) else {
+                    continue;
+                };
+                let flags = {
+                    let s_guard = arc
+                        .selects
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let mut f = PollFlags::empty();
+                    for w in s_guard.iter() {
+                        match w.interest {
+                            CoreIoInterest::Read => f |= PollFlags::IN,
+                            CoreIoInterest::Write => f |= PollFlags::OUT,
+                            CoreIoInterest::ReadWrite => f |= PollFlags::IN | PollFlags::OUT,
+                        }
+                    }
+                    f
+                };
+                if flags.is_empty() {
+                    continue;
+                }
+                let cloned = {
+                    let inner_guard = arc
+                        .inner
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    inner_guard
+                        .as_ref()
+                        .and_then(|sock| sock.try_clone().ok())
+                        .map(std::os::fd::OwnedFd::from)
+                };
+                if let Some(fd) = cloned {
+                    list.push((id, fd, flags));
+                }
+            }
+            list
+        };
+
+        let ready_events: Vec<(ColdHandleId, PollFlags)> = {
+            let mut poll_fds = Vec::with_capacity(1 + watched.len());
+            poll_fds.push(PollFd::new(&rx_fd, PollFlags::IN));
+            for (_, fd, flags) in &watched {
+                poll_fds.push(PollFd::new(fd, *flags));
+            }
+            let _ = poll(&mut poll_fds, None);
+            let mut ready = Vec::new();
+            for (idx, (id, _, _)) in watched.iter().enumerate() {
+                if let Some(pfd) = poll_fds.get(idx + 1) {
+                    let rev = pfd.revents();
+                    if !rev.is_empty() {
+                        ready.push((*id, rev));
+                    }
+                }
+            }
+            ready
+        };
+        drop(watched);
+
+        if ready_events.is_empty() || stop.load(Ordering::Acquire) {
+            continue;
+        }
+        let Some(reg) = weak_reg.upgrade() else {
+            break;
+        };
+        for (id, rev) in ready_events {
+            let err_or_hup = rev.intersects(PollFlags::ERR | PollFlags::HUP | PollFlags::NVAL);
+            let rd = err_or_hup || rev.contains(PollFlags::IN);
+            let wr = err_or_hup || rev.contains(PollFlags::OUT);
+            let interest = match (rd, wr) {
+                (true, true) => Some(CoreIoInterest::ReadWrite),
+                (true, false) => Some(CoreIoInterest::Read),
+                (false, true) => Some(CoreIoInterest::Write),
+                (false, false) => None,
+            };
+            if let Some(i) = interest {
+                let _ = reg.notify_select_ready(id, i);
+            }
+        }
     }
 }
 
@@ -1674,6 +1874,9 @@ fn handle_socket_would_block<'call>(
             interest,
             select_ref: ref_id,
         });
+        let reg = current_core_socket_registry();
+        reg.ensure_reactor();
+        reg.wake_reactor();
         BifRet::ok(env.ctx.brand_raw(RawWord::atom(env.atoms.intern("select"))))
     } else {
         CompatOutcome::cold_bif_ret()
@@ -4282,8 +4485,237 @@ pub fn cbif_inet_getifaddrs_0<'ctx, 'call, 'vm>(
     }
 }
 
+enum CoreForwardHost {
+    Direct(IpAddr),
+    Name(String),
+    Invalid,
+}
+
+fn parse_core_ip_tuple(ctx: &BifCtx<'_>, w: RawWord) -> Option<IpAddr> {
+    let elems = read_tuple(&ctx.heap, w)?;
+    match elems.len() {
+        4 => {
+            let mut octets = [0u8; 4];
+            for (dst, &ew) in octets.iter_mut().zip(elems.iter()) {
+                let n = read_int_i64(&ctx.heap, ew)?;
+                *dst = u8::try_from(n).ok()?;
+            }
+            Some(IpAddr::V4(Ipv4Addr::from(octets)))
+        }
+        8 => {
+            let mut segs = [0u16; 8];
+            for (dst, &ew) in segs.iter_mut().zip(elems.iter()) {
+                let n = read_int_i64(&ctx.heap, ew)?;
+                *dst = u16::try_from(n).ok()?;
+            }
+            Some(IpAddr::V6(Ipv6Addr::from(segs)))
+        }
+        _ => None,
+    }
+}
+
+fn decode_core_forward_host(
+    ctx: &BifCtx<'_>,
+    atoms: &AtomTable,
+    host_w: RawWord,
+) -> Result<CoreForwardHost, BifErr> {
+    if read_tuple(&ctx.heap, host_w).is_some() {
+        return Ok(parse_core_ip_tuple(ctx, host_w)
+            .map_or(CoreForwardHost::Invalid, CoreForwardHost::Direct));
+    }
+    if let Some(name) = atom_name_owned(atoms, host_w) {
+        if !name.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
+            return Ok(CoreForwardHost::Invalid);
+        }
+        return Ok(CoreForwardHost::Name(name));
+    }
+    if host_w.0 == NIL_RAW {
+        return Ok(CoreForwardHost::Name(String::new()));
+    }
+    if ctx.as_cons(ctx.brand_raw(host_w)).is_none() {
+        return Ok(CoreForwardHost::Invalid);
+    }
+    let mut bytes = Vec::new();
+    let mut cur = host_w;
+    let mut steps = 0usize;
+    while cur.0 != NIL_RAW {
+        if steps > MAX_INET_LIST_ELEMS {
+            return Err(BifErr::SystemLimit);
+        }
+        steps += 1;
+        let Some((hd, tl)) = ctx.as_cons(ctx.brand_raw(cur)) else {
+            return Ok(CoreForwardHost::Invalid);
+        };
+        let Some(b) = hd.raw().as_small() else {
+            return Ok(CoreForwardHost::Invalid);
+        };
+        if !(0x21..=0x7e).contains(&b) {
+            return Ok(CoreForwardHost::Invalid);
+        }
+        bytes.push(b as u8);
+        cur = tl.raw();
+    }
+    Ok(CoreForwardHost::Name(
+        String::from_utf8(bytes).unwrap_or_default(),
+    ))
+}
+
+fn encode_ip_addr_tuple_raw(ctx: &mut BifCtx<'_>, ip: IpAddr) -> RawWord {
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            ctx.tuple(&[
+                ctx.brand_raw(RawWord::small(i64::from(o[0]))),
+                ctx.brand_raw(RawWord::small(i64::from(o[1]))),
+                ctx.brand_raw(RawWord::small(i64::from(o[2]))),
+                ctx.brand_raw(RawWord::small(i64::from(o[3]))),
+            ])
+            .raw()
+        }
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            ctx.tuple(&[
+                ctx.brand_raw(RawWord::small(i64::from(s[0]))),
+                ctx.brand_raw(RawWord::small(i64::from(s[1]))),
+                ctx.brand_raw(RawWord::small(i64::from(s[2]))),
+                ctx.brand_raw(RawWord::small(i64::from(s[3]))),
+                ctx.brand_raw(RawWord::small(i64::from(s[4]))),
+                ctx.brand_raw(RawWord::small(i64::from(s[5]))),
+                ctx.brand_raw(RawWord::small(i64::from(s[6]))),
+                ctx.brand_raw(RawWord::small(i64::from(s[7]))),
+            ])
+            .raw()
+        }
+    }
+}
+
+fn cbif_inet_getaddrs_common<'ctx, 'call, 'vm>(
+    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
+    host_w: RawWord,
+    family_w: RawWord,
+    first_only: bool,
+) -> BifRet<'call> {
+    let host = match decode_core_forward_host(env.ctx, env.atoms, host_w) {
+        Ok(h) => h,
+        Err(e) => return BifRet::err(e),
+    };
+    let want_v6 = match atom_name_owned(env.atoms, family_w).as_deref() {
+        Some("inet") => Some(false),
+        Some("inet6") => Some(true),
+        _ => None,
+    };
+    match host {
+        CoreForwardHost::Invalid => alloc_error_atom(env.ctx, env.atoms, "einval"),
+        CoreForwardHost::Direct(ip) => {
+            if want_v6 != Some(ip.is_ipv6()) {
+                return alloc_error_atom(env.ctx, env.atoms, "eafnosupport");
+            }
+            let tup = encode_ip_addr_tuple_raw(env.ctx, ip);
+            let val = if first_only {
+                tup
+            } else {
+                alloc_list_words(env.ctx, &[tup])
+            };
+            alloc_ok_tuple(env.ctx, val)
+        }
+        CoreForwardHost::Name(name) => {
+            let Some(want_v6) = want_v6 else {
+                return alloc_error_atom(env.ctx, env.atoms, "einval");
+            };
+            let literal = if want_v6 {
+                name.parse::<Ipv6Addr>().ok().map(IpAddr::V6)
+            } else {
+                crate::address::parse_ipv4_relaxed(&name).map(IpAddr::V4)
+            };
+            if let Some(ip) = literal {
+                let tup = encode_ip_addr_tuple_raw(env.ctx, ip);
+                let val = if first_only {
+                    tup
+                } else {
+                    alloc_list_words(env.ctx, &[tup])
+                };
+                return alloc_ok_tuple(env.ctx, val);
+            }
+            let Ok(iter) = (name.as_str(), 0u16).to_socket_addrs() else {
+                return alloc_error_atom(env.ctx, env.atoms, "nxdomain");
+            };
+            let addrs: Vec<IpAddr> = iter
+                .map(|sa| sa.ip())
+                .filter(|ip| ip.is_ipv6() == want_v6)
+                .collect();
+            let Some(&first) = addrs.first() else {
+                return alloc_error_atom(env.ctx, env.atoms, "nxdomain");
+            };
+            let val = if first_only {
+                encode_ip_addr_tuple_raw(env.ctx, first)
+            } else {
+                let words: Vec<RawWord> = addrs
+                    .into_iter()
+                    .map(|ip| encode_ip_addr_tuple_raw(env.ctx, ip))
+                    .collect();
+                alloc_list_words(env.ctx, &words)
+            };
+            alloc_ok_tuple(env.ctx, val)
+        }
+    }
+}
+
+/// `inet:getaddr/2`
+pub fn cbif_inet_getaddr_2<'ctx, 'call, 'vm>(
+    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let [host_v, fam_v] = args else {
+        return BifRet::err(BifErr::BadArity);
+    };
+    cbif_inet_getaddrs_common(env, host_v.raw(), fam_v.raw(), true)
+}
+
+/// `inet:getaddrs/2`
+pub fn cbif_inet_getaddrs_2<'ctx, 'call, 'vm>(
+    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let [host_v, fam_v] = args else {
+        return BifRet::err(BifErr::BadArity);
+    };
+    cbif_inet_getaddrs_common(env, host_v.raw(), fam_v.raw(), false)
+}
+
+/// `inet:getaddr_tm/3`
+pub fn cbif_inet_getaddr_tm_3<'ctx, 'call, 'vm>(
+    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let [host_v, fam_v, _tm_v] = args else {
+        return BifRet::err(BifErr::BadArity);
+    };
+    cbif_inet_getaddrs_common(env, host_v.raw(), fam_v.raw(), true)
+}
+
+/// `inet:getaddrs_tm/3`
+pub fn cbif_inet_getaddrs_tm_3<'ctx, 'call, 'vm>(
+    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let [host_v, fam_v, _tm_v] = args else {
+        return BifRet::err(BifErr::BadArity);
+    };
+    cbif_inet_getaddrs_common(env, host_v.raw(), fam_v.raw(), false)
+}
+
+/// Retains `dreamvm-bif-inet`'s `CoreBifRegistration` inventory slice across static linking.
+#[doc(hidden)]
+#[must_use]
+pub const fn core_bif_link_anchor() -> usize {
+    CORE_INET_BIF_TABLE.len()
+}
+
 macro_rules! declare_core_inet_bifs {
-    ($(($mod:expr, $name:expr, $arity:expr, $cost:expr, $pub:expr, $func:ident)),* $(,)?) => {
+    (
+        inventory: [$(($mod:expr, $name:expr, $arity:expr, $cost:expr, $pub:expr, $func:ident)),* $(,)?],
+        table_only: [$(($tmod:expr, $tname:expr, $tarity:expr, $tcost:expr, $tpub:expr, $tfunc:ident)),* $(,)?]
+    ) => {
         /// Static zero-`dyn` table of Next-Gen `prim_socket`, `prim_net`, `inet`, `gen_tcp`, and `gen_udp` entrypoints.
         pub static CORE_INET_BIF_TABLE: &[CoreBifEntry] = &[
             $(
@@ -4292,6 +4724,14 @@ macro_rules! declare_core_inet_bifs {
                     name: $name,
                     arity: $arity,
                     func: $func,
+                },
+            )*
+            $(
+                CoreBifEntry {
+                    module: $tmod,
+                    name: $tname,
+                    arity: $tarity,
+                    func: $tfunc,
                 },
             )*
         ];
@@ -4316,6 +4756,7 @@ macro_rules! declare_core_inet_bifs {
 }
 
 declare_core_inet_bifs!(
+    inventory: [
     ("prim_socket", "on_load", 0, 1, false, cbif_prim_on_load),
     ("prim_socket", "on_load", 1, 1, false, cbif_prim_on_load),
     (
@@ -5063,6 +5504,12 @@ declare_core_inet_bifs!(
         true,
         cbif_prim_net_getservbyport_2
     ),
+    ("inet", "getaddr", 2, 10, true, cbif_inet_getaddr_2),
+    ("inet", "getaddrs", 2, 10, true, cbif_inet_getaddrs_2),
+    ("inet", "getaddr_tm", 3, 10, true, cbif_inet_getaddr_tm_3),
+    ("inet", "getaddrs_tm", 3, 10, true, cbif_inet_getaddrs_tm_3),
+    ],
+    table_only: [
     ("inet", "getstat", 1, 2, true, cbif_inet_getstat),
     ("inet", "getstat", 2, 2, true, cbif_inet_getstat),
     (
@@ -5095,6 +5542,7 @@ declare_core_inet_bifs!(
         cbif_prim_socket_nif_shutdown_2
     ),
     ("gen_udp", "close", 1, 2, true, cbif_prim_socket_nif_close_1),
+    ]
 );
 
 /// Static zero-`dyn` lookup & dispatch facade over [`CORE_INET_BIF_TABLE`].

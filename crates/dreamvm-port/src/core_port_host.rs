@@ -693,8 +693,10 @@ impl PortDriver for OsSpawnPortDriver {
 // `CorePortHost` Bridging `PortTable` + `DirectoryIoTrapHost` + OS Children
 // ============================================================================
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct PortRuntimeMeta {
+    name_label: String,
+    os_pid: Option<u32>,
     framing: CorePortFraming,
     binary_mode: bool,
     exit_status: bool,
@@ -813,7 +815,7 @@ impl CorePortHost {
                     table_cfg,
                     self.trap_host.as_ref(),
                 )?;
-                self.record_meta(port, &opts);
+                self.record_meta(port, "pipe_drv".to_owned(), None, &opts);
                 Ok(port)
             }
             CorePortOpenName::TcpSim(drv) => {
@@ -824,13 +826,15 @@ impl CorePortHost {
                     table_cfg,
                     self.trap_host.as_ref(),
                 )?;
-                self.record_meta(port, &opts);
+                self.record_meta(port, "tcp_inet".to_owned(), None, &opts);
                 Ok(port)
             }
             CorePortOpenName::Spawn(cmd_str) => {
                 let mut cmd = Command::new("/bin/sh");
                 cmd.arg("-c").arg(&cmd_str);
-                self.spawn_command_port("spawn", cmd, sched_home, owner_pid, table_cfg, &opts)
+                self.spawn_command_port(
+                    "spawn", cmd_str, cmd, sched_home, owner_pid, table_cfg, &opts,
+                )
             }
             CorePortOpenName::SpawnExecutable(path) => {
                 if path.is_empty() {
@@ -845,6 +849,7 @@ impl CorePortHost {
                 }
                 self.spawn_command_port(
                     "spawn_executable",
+                    path,
                     cmd,
                     sched_home,
                     owner_pid,
@@ -855,7 +860,13 @@ impl CorePortHost {
         }
     }
 
-    fn record_meta(&self, port: RawWord, opts: &CorePortOpenOpts) {
+    fn record_meta(
+        &self,
+        port: RawWord,
+        name_label: String,
+        os_pid: Option<u32>,
+        opts: &CorePortOpenOpts,
+    ) {
         let mut g = match self.metas.lock() {
             Ok(g) => g,
             Err(p) => p.into_inner(),
@@ -863,6 +874,8 @@ impl CorePortHost {
         g.insert(
             port.0,
             PortRuntimeMeta {
+                name_label,
+                os_pid,
                 framing: opts.framing,
                 binary_mode: opts.binary_mode,
                 exit_status: opts.exit_status,
@@ -873,9 +886,11 @@ impl CorePortHost {
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn spawn_command_port(
         &self,
         driver_name: &'static str,
+        name_label: String,
         mut cmd: Command,
         sched_home: u16,
         owner_pid: RawWord,
@@ -1027,7 +1042,7 @@ impl CorePortHost {
                 return Err(err.into());
             }
         };
-        self.record_meta(port, opts);
+        self.record_meta(port, name_label.clone(), Some(os_pid), opts);
 
         let table = Arc::clone(&self.table);
         let trap_host = Arc::clone(&self.trap_host);
@@ -1035,6 +1050,8 @@ impl CorePortHost {
         let atoms = self.atoms;
         let max_pkt_bytes = self.max_buffer_bytes;
         let meta = PortRuntimeMeta {
+            name_label,
+            os_pid: Some(os_pid),
             framing: opts.framing,
             binary_mode: opts.binary_mode,
             exit_status: opts.exit_status,
@@ -1180,6 +1197,25 @@ impl CorePortHost {
         data: &[u8],
     ) -> Result<Vec<u8>, CorePortErr> {
         Ok(self.table.port_call(port, command, data)?)
+    }
+
+    /// Returns all currently open local port handles (`erlang:ports/0`).
+    pub fn live_ports(&self) -> Vec<RawWord> {
+        self.table.live_ports()
+    }
+
+    /// Returns `(name_label, os_pid)` metadata for a live port (`port_info(Port, name | os_pid)`).
+    pub fn port_name_and_os_pid(&self, port: RawWord) -> Option<(String, Option<u32>)> {
+        if !self.table.lookup_probe(port).is_alive() {
+            return None;
+        }
+        if let Ok(g) = self.metas.lock()
+            && let Some(m) = g.get(&port.0)
+        {
+            return Some((m.name_label.clone(), m.os_pid));
+        }
+        let drv_name = self.table.port_driver_name(port).unwrap_or("port");
+        Some((drv_name.to_owned(), None))
     }
 
     /// Returns `erlang:port_info/1` snapshot for `port`.

@@ -79,6 +79,7 @@
 
 mod classic_sendfile_selected;
 pub mod core_file;
+pub use core_file::core_bif_link_anchor;
 mod encoding;
 mod errno;
 mod handle_info_selected;

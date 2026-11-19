@@ -824,6 +824,12 @@ impl<'a> NifTerm<'a> {
     }
 
     #[inline(always)]
+    pub fn cold_handle_id(self) -> Option<dreamvm_core_heap::cold_resources::ColdHandleId> {
+        let st = self.env.0.state.borrow();
+        read_cold_handle_in_heap(&st.heap, self.raw)
+    }
+
+    #[inline(always)]
     pub fn is_binary(self) -> bool {
         self.get_type() == TermType::Binary
     }

@@ -796,8 +796,12 @@ pub fn run_turn_with_kernel(
                     return TurnOutcome::fault(FAULT_BAD_INSN);
                 };
                 // Native BIFs (`CoreBifRegistry` + `erlang:*`) always take precedence over `.beam` NIF stubs!
-                let is_native_bif =
-                    crate::beam_ops::is_ext_call_native_bif(env.module, &ext, env.atoms);
+                let is_native_bif = crate::beam_ops::is_ext_call_native_bif(
+                    env.module,
+                    &ext,
+                    env.atoms,
+                    env.code_server,
+                );
                 let resolved_target = if is_native_bif {
                     None
                 } else if let Some(cs) = env.code_server {

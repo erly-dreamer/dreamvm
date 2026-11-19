@@ -26,6 +26,7 @@
 #![forbid(unsafe_code)]
 
 pub mod core_rehost;
+pub use core_rehost::core_bif_link_anchor;
 
 mod selected_ordered_store;
 #[cfg(feature = "ordered-slot-rank")]

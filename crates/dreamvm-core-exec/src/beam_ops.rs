@@ -9,9 +9,7 @@ static NEXT_LOCAL_REF_ID: AtomicU64 = AtomicU64::new(1);
 use dreamvm_core_actor::{
     Actor, ColdSuspendedState, LocalTimerWheel, TurnOutcome, TurnOutcomeView,
 };
-use dreamvm_core_bif::{
-    BifErr, CoreBifEnv, CoreBifRegistry, RegionOwnerBifExt, term_to_binary_with_fun_resolver,
-};
+use dreamvm_core_bif::{BifErr, CoreBifEnv, CoreBifRegistry, RegionOwnerBifExt};
 use dreamvm_core_code::{
     BS_START_PC24_NO_FAIL, BS_START_PC24_RESUME, BifIC, BifSiteDesc, BsCreateSegOp, BsGeneralOp,
     CALL_FRAME_BEAM_MARKER, CLOSURE_FLAG_HAS_MOD_ID, CallFrame, CodeModule, CodeServer,
@@ -60,6 +58,7 @@ pub fn is_ext_call_native_bif(
     module: &CodeModule,
     ext: &dreamvm_core_code::ExtCallDesc,
     atoms: Option<&AtomTable>,
+    code_server: Option<&CodeServer>,
 ) -> bool {
     let in_table = match module.bif_ics.get(ext.bif_ic_idx as usize) {
         Some(bic) => match bic.probe_slot() {
@@ -77,24 +76,39 @@ pub fn is_ext_call_native_bif(
         },
         None => false,
     };
-    in_table
-        || matches!(
-            atoms.and_then(|a| a.resolve(ext.mod_atom)).as_deref(),
-            Some(
-                "erlang"
-                    | "erts_internal"
-                    | "code"
-                    | "records"
-                    | "dreamvm_user_io"
-                    | "io"
-                    | "prim_tty"
-                    | "application"
-                    | "file"
-                    | "prim_file"
-                    | "erts_code_purger"
-                    | "net_kernel"
+    if in_table {
+        return true;
+    }
+    let Some(a) = atoms else {
+        return false;
+    };
+    let Some(mname) = a.resolve(ext.mod_atom) else {
+        return false;
+    };
+    match mname.as_str() {
+        "erlang" | "erts_internal" | "records" | "dreamvm_user_io" | "erts_code_purger" => true,
+        "application" => !code_server.is_some_and(|cs| cs.has_real_application_controller()),
+        "code" => a.resolve(ext.fun_atom).is_some_and(|fname| {
+            matches!(
+                (fname.as_str(), ext.arity),
+                ("soft_purge" | "purge" | "is_module_native", 1)
+            ) || is_host_boot_bif_name("code", &fname, ext.arity)
+        }),
+        "io" => ext.arity == 0 && a.resolve(ext.fun_atom).as_deref() == Some("printable_range"),
+        "prim_tty" => ext.arity == 1 && a.resolve(ext.fun_atom).as_deref() == Some("isatty"),
+        "net_kernel" => a.resolve(ext.fun_atom).is_some_and(|fname| {
+            matches!(
+                (fname.as_str(), ext.arity),
+                ("dflag_unicode_io", 1)
+                    | ("connect_node", 1)
+                    | ("monitor_nodes", 1 | 2)
+                    | ("longnames", 0)
+                    | ("get_net_ticktime", 0)
+                    | ("set_net_ticktime", 1 | 2)
             )
-        )
+        }),
+        _ => false,
+    }
 }
 
 #[inline(always)]
@@ -949,6 +963,12 @@ pub fn try_eval_core_bif_ic(
                     .map_err(|(e, c)| CoreBifFailure::Fast(e, c)),
             );
         }
+        if fname == "binary_to_term" && (arity == 1 || arity == 2) {
+            return Some(
+                eval_binary_to_term_core(env, atoms, arity, args_raw)
+                    .map_err(|(e, c)| CoreBifFailure::Fast(e, c)),
+            );
+        }
     }
     let slot = if let Some(ic) = bif_ic {
         match ic.probe_slot() {
@@ -1063,6 +1083,9 @@ pub fn eval_bif_site_with_kernel(
             return Ok(RawWord::atom(local_node));
         }
         let x = args_buf[0];
+        if let Some(ext_node_atom) = resolve_external_id_node_atom(env, x) {
+            return Ok(RawWord::atom(ext_node_atom));
+        }
         if eval_type_test(env.heap, TypeTestKind::Pid, x)
             || eval_type_test(env.heap, TypeTestKind::Port, x)
             || eval_type_test(env.heap, TypeTestKind::Reference, x)
@@ -3053,7 +3076,7 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
             }
             ("system_info", 1) => {
                 *reds = reds.saturating_sub(1);
-                return match eval_system_info(env, pc, *reds) {
+                return match eval_system_info(env, kctx.as_deref(), pc, *reds) {
                     Ok(val) => finish_bif_call_return(env, pc, *reds, val, is_tail, kctx),
                     Err(handler_or_out) => handler_or_out.map(Some),
                 };
@@ -3229,6 +3252,17 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                 Err(handler_or_out) => handler_or_out.map(Some),
             };
         }
+        if mname == "net_kernel"
+            && let Some(kc) = kctx.as_deref_mut()
+            && let Some(nk_res) =
+                crate::cluster::try_eval_net_kernel_bif(env, kc, pc, *reds, fname.as_str(), arity)
+        {
+            *reds = reds.saturating_sub(1);
+            return match nk_res {
+                Ok(val) => finish_bif_call_return(env, pc, *reds, val, is_tail, kctx),
+                Err(handler_or_out) => handler_or_out.map(Some),
+            };
+        }
         if let Some(boot_res) =
             try_eval_host_boot_bif(env, pc, reds, mname.as_str(), fname.as_str(), arity)
         {
@@ -3275,6 +3309,16 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                 is_tail,
                 kctx,
             );
+        }
+        if let Some(kc) = kctx.as_deref_mut()
+            && let Some(pres) =
+                crate::cluster::try_eval_port_bif(env, kc, pc, *reds, fname.as_str(), arity, true)
+        {
+            *reds = reds.saturating_sub(1);
+            return match pres {
+                Ok(val) => finish_bif_call_return(env, pc, *reds, val, is_tail, kctx),
+                Err(handler_or_out) => handler_or_out.map(Some),
+            };
         }
         if let Some(kc) = kctx.as_deref_mut()
             && let Some(kres) = crate::trace_ops::try_eval_trace_or_reg_bif(
@@ -5372,23 +5416,125 @@ fn read_heap_bin_16(heap: &RegionOwner, w: RawWord) -> Option<[u8; 16]> {
     .flatten()
 }
 
+fn resolve_external_id_node_atom(env: &InterpTurnEnv<'_, '_>, w: RawWord) -> Option<u32> {
+    if w.tag() != TAG_BOXED {
+        return None;
+    }
+    let (cs, atoms) = (env.code_server?, env.atoms?);
+    let slot = env
+        .heap
+        .with_turn_read(w, |read, _| {
+            let s = read.space_slice(w.0);
+            let hdr = s.get(w.ptr_index())?.0;
+            if (hdr & HDR_SUBTAG_MASK) != dreamvm_core_word::HDR_EXTERNAL_ID {
+                return None;
+            }
+            let ext_kind = dreamvm_core_word::HeaderWord(hdr).flags() & 0b11;
+            let payload = RawWord::header_payload(hdr) as u64;
+            let slot_idx = if ext_kind == dreamvm_core_heap::etf_wire::EXT_KIND_REF {
+                (payload & dreamvm_core_heap::etf_wire::EXT_REF_NODE_SLOT_MASK) as u32
+            } else {
+                payload as u32
+            };
+            Some(dreamvm_core_word::NodeSlot(slot_idx))
+        })
+        .flatten()?;
+    let (node_name, _) = cs.nodes.resolve(slot)?;
+    Some(atoms.intern(&node_name))
+}
+
+fn parse_core_term_to_binary_opts(
+    heap: &RegionOwner,
+    atoms: &AtomTable,
+    opts_w: RawWord,
+    local_hash_seed: u32,
+) -> Option<dreamvm_etf::core_wire::CoreTermToBinaryOpts> {
+    use dreamvm_etf::core_wire::{CoreMinorVersion, CoreTermToBinaryOpts};
+    let items = unpack_proper_list(heap, opts_w)?;
+    let mut opts = CoreTermToBinaryOpts {
+        local_hash_seed,
+        ..CoreTermToBinaryOpts::default()
+    };
+    for item in items {
+        if let Some(a_name) = item.as_atom().and_then(|id| atoms.resolve(id)) {
+            match a_name.as_str() {
+                "compressed" => opts.compressed = Some(6),
+                "deterministic" => opts.deterministic = true,
+                "local" => opts.local = true,
+                _ => return None,
+            }
+            continue;
+        }
+        let kv = heap
+            .with_turn_read(item, |read, bw| {
+                if read.tuple_arity(bw)? != 2 {
+                    return None;
+                }
+                Some((
+                    read.tuple_element_1based(bw, 1)?.raw(),
+                    read.tuple_element_1based(bw, 2)?.raw(),
+                ))
+            })
+            .flatten()?;
+        let k_name = kv.0.as_atom().and_then(|id| atoms.resolve(id))?;
+        match k_name.as_str() {
+            "compressed" => {
+                let lvl = kv.1.as_small()?;
+                if !(0..=9).contains(&lvl) {
+                    return None;
+                }
+                opts.compressed = Some(lvl as u8);
+            }
+            "minor_version" => match kv.1.as_small()? {
+                1 => opts.minor_version = CoreMinorVersion::V1,
+                2 => opts.minor_version = CoreMinorVersion::V2,
+                _ => return None,
+            },
+            _ => return None,
+        }
+    }
+    if opts.deterministic && opts.local {
+        return None;
+    }
+    Some(opts)
+}
+
 fn eval_term_to_binary_with_funs(
     env: &mut InterpTurnEnv<'_, '_>,
     atoms: &AtomTable,
     arity: u8,
     args_raw: &[RawWord],
 ) -> Result<RawWord, (BifErr, RawWord)> {
-    let (ets_ref, res_ref, pt_ref) = match env.code_server {
-        Some(cs) => (&cs.ets, &cs.resources, &cs.persistent_terms),
-        None => (
-            dreamvm_core_bif::registry::fallback_ets_registry(),
-            dreamvm_core_bif::registry::fallback_resource_table(),
-            dreamvm_core_bif::registry::fallback_persistent_term_table(),
-        ),
-    };
     let self_pid = env.self_pid;
     let cur_mod = env.module;
     let cs_opt = env.code_server;
+    let fallback_nodes = dreamvm_core_word::NodeIdentityTable::new();
+    let (nodes_ref, mut local_vm_id) = match cs_opt {
+        Some(cs) => (cs.nodes.as_ref(), cs.local_vm_identity()),
+        None => (
+            &fallback_nodes,
+            dreamvm_core_heap::etf_wire::VmIdentity::new(atoms, "nonode@nohost", 0),
+        ),
+    };
+    if local_vm_id.node_atom_id == 0 {
+        local_vm_id.node_atom_id = atoms.intern(&local_vm_id.node_name);
+    }
+    let local_seed = local_vm_id.creation ^ 0x2905_D2EA;
+    let term = args_raw.first().copied().unwrap_or(RawWord::nil());
+    let opts = if arity == 2 {
+        let opts_w = args_raw.get(1).copied().unwrap_or(RawWord::nil());
+        let Some(parsed) = parse_core_term_to_binary_opts(env.heap, atoms, opts_w, local_seed)
+        else {
+            return Err((BifErr::BadArg, RawWord::nil()));
+        };
+        parsed
+    } else {
+        dreamvm_etf::core_wire::CoreTermToBinaryOpts {
+            local_hash_seed: local_seed,
+            ..dreamvm_etf::core_wire::CoreTermToBinaryOpts::default()
+        }
+    };
+
     let resolver = |flags: u8, packed: u64| -> Option<LocalFunWireMeta> {
         let lam_idx = (packed >> 32) as usize;
         let target_mod = if (flags & CLOSURE_FLAG_HAS_MOD_ID) != 0 {
@@ -5415,47 +5561,107 @@ fn eval_term_to_binary_with_funs(
             creator_pid: self_pid,
         })
     };
-    let term = args_raw.first().copied().unwrap_or(RawWord::nil());
-    let opts = if arity == 2 {
-        args_raw.get(1).copied()
-    } else {
-        None
-    };
-    let (res, overflow) = env
-        .heap
-        .with_bif_ctx(|ctx| {
-            let mut cenv = CoreBifEnv {
-                ctx,
-                self_pid,
-                atoms,
-                ets: ets_ref,
-                resources: res_ref,
-                persistent_terms: pt_ref,
-                bad_culprit: RawWord::nil(),
-            };
-            let ret = term_to_binary_with_fun_resolver(&mut cenv, term, opts, Some(&resolver));
-            match ret.into_result() {
-                Ok(v) => Ok(v.raw()),
-                Err(e) => Err((e, cenv.bad_culprit)),
-            }
-        })
-        .unwrap_or((Err((BifErr::BadArg, RawWord::nil())), None));
-    match res {
-        Ok(mut val) => {
-            if let Some(ov) = overflow {
-                env.saved_words.push(val);
-                gc_turn_roots(env, Some(&ov), 0);
-                val = env.saved_words.pop().unwrap_or(val);
-            }
-            Ok(val)
+
+    let encoded_res = env.heap.with_turn_read(term, |read, _| {
+        let etf_ctx = dreamvm_core_heap::etf_wire::EtfContext {
+            atoms,
+            nodes: nodes_ref,
+            local_id: &local_vm_id,
+        };
+        dreamvm_etf::core_wire::term_to_binary_with_funs(read, term, etf_ctx, opts, Some(&resolver))
+    });
+    let bytes = match encoded_res {
+        Some(Ok(b)) => b,
+        Some(Err(dreamvm_etf::core_wire::CoreEtfErr::SystemLimit)) => {
+            return Err((BifErr::SystemLimit, RawWord::nil()));
         }
-        Err((err, mut culprit)) => {
-            if let Some(ov) = overflow {
-                env.saved_words.push(culprit);
-                gc_turn_roots(env, Some(&ov), 0);
-                culprit = env.saved_words.pop().unwrap_or(culprit);
+        _ => return Err((BifErr::BadArg, RawWord::nil())),
+    };
+    let (mut val, overflow) = env
+        .heap
+        .with_heap_mut(|h| dreamvm_core_heap::binary::alloc_binary_raw(h, &bytes))
+        .ok_or((BifErr::BadArg, RawWord::nil()))?;
+    if let Some(ov) = overflow {
+        env.saved_words.push(val);
+        gc_turn_roots(env, Some(&ov), 0);
+        val = env.saved_words.pop().unwrap_or(val);
+    }
+    Ok(val)
+}
+
+fn eval_binary_to_term_core(
+    env: &mut InterpTurnEnv<'_, '_>,
+    atoms: &AtomTable,
+    arity: u8,
+    args_raw: &[RawWord],
+) -> Result<RawWord, (BifErr, RawWord)> {
+    let bin_w = args_raw.first().copied().unwrap_or(RawWord::nil());
+    let fallback_nodes = dreamvm_core_word::NodeIdentityTable::new();
+    let (nodes_ref, mut local_vm_id) = match env.code_server {
+        Some(cs) => (cs.nodes.as_ref(), cs.local_vm_identity()),
+        None => (
+            &fallback_nodes,
+            dreamvm_core_heap::etf_wire::VmIdentity::new(atoms, "nonode@nohost", 0),
+        ),
+    };
+    if local_vm_id.node_atom_id == 0 {
+        local_vm_id.node_atom_id = atoms.intern(&local_vm_id.node_name);
+    }
+    let local_seed = local_vm_id.creation ^ 0x2905_D2EA;
+    let mut opts = dreamvm_etf::core_wire::CoreBinaryToTermOpts {
+        local_hash_seed: Some(local_seed),
+        ..dreamvm_etf::core_wire::CoreBinaryToTermOpts::default()
+    };
+    if arity == 2 {
+        let opts_w = args_raw.get(1).copied().unwrap_or(RawWord::nil());
+        let Some(items) = unpack_proper_list(env.heap, opts_w) else {
+            return Err((BifErr::BadArg, RawWord::nil()));
+        };
+        for item in items {
+            let Some(a_name) = item.as_atom().and_then(|id| atoms.resolve(id)) else {
+                return Err((BifErr::BadArg, RawWord::nil()));
+            };
+            match a_name.as_str() {
+                "safe" => opts.safe = true,
+                "used" => opts.used = true,
+                _ => return Err((BifErr::BadArg, RawWord::nil())),
             }
-            Err((err, culprit))
+        }
+    }
+    let Some(bytes) = read_binary_bytes_turn(env.heap, bin_w) else {
+        return Err((BifErr::BadArg, RawWord::nil()));
+    };
+    let (decoded_res, overflow) = env
+        .heap
+        .with_heap_mut(|h| {
+            let etf_ctx = dreamvm_core_heap::etf_wire::EtfContext {
+                atoms,
+                nodes: nodes_ref,
+                local_id: &local_vm_id,
+            };
+            dreamvm_etf::core_wire::binary_to_term_to_heap_with_opts(&bytes, h, etf_ctx, opts)
+        })
+        .ok_or((BifErr::BadArg, RawWord::nil()))?;
+    match decoded_res {
+        Ok(dec) => {
+            let mut root = dec.root;
+            if let Some(ov) = overflow {
+                env.saved_words.push(root);
+                gc_turn_roots(env, Some(&ov), 0);
+                root = env.saved_words.pop().unwrap_or(root);
+            }
+            Ok(root)
+        }
+        Err(err) => {
+            if let Some(ov) = overflow {
+                gc_turn_roots(env, Some(&ov), 0);
+            }
+            match err {
+                dreamvm_etf::core_wire::CoreEtfErr::SystemLimit => {
+                    Err((BifErr::SystemLimit, RawWord::nil()))
+                }
+                _ => Err((BifErr::BadArg, RawWord::nil())),
+            }
         }
     }
 }
@@ -5529,6 +5735,15 @@ fn eval_load_nif(
         return Ok(alloc_tuple_gc(env, &[RawWord::atom(ATOM_ERROR), inner]));
     }
     let cur_mod_name = atoms.resolve(env.module.name_atom);
+    if let (Some(cs), Some(mname)) = (env.code_server, cur_mod_name.as_deref()) {
+        let load_info = env.regs[1];
+        if let Some(hook_res) = cs.run_nif_on_load(mname, env.self_pid, env.heap, load_info) {
+            return match hook_res {
+                Ok(()) => Ok(RawWord::atom(dreamvm_core_word::ATOM_OK)),
+                Err(err_tuple) => Ok(err_tuple),
+            };
+        }
+    }
     let intercepted = matches!(
         basename,
         "crypto"
@@ -6077,6 +6292,7 @@ fn eval_get_module_info(
 
 fn eval_system_info(
     env: &mut InterpTurnEnv<'_, '_>,
+    kctx: Option<&KernelTurnCtx<'_>>,
     pc: usize,
     reds: u32,
 ) -> Result<RawWord, Result<usize, TurnOutcome>> {
@@ -6168,22 +6384,42 @@ fn eval_system_info(
             );
             alloc_tuple_gc(env, &[gnuc, ver])
         }
-        "schedulers"
-        | "schedulers_total"
-        | "run_queues"
-        | "schedulers_online"
-        | "schedulers_active"
-        | "logical_processors"
-        | "logical_processors_available"
-        | "logical_processors_online"
-        | "dirty_cpu_schedulers"
-        | "dirty_cpu_schedulers_online"
-        | "dirty_io_schedulers" => RawWord::small(2),
-        "scheduler_id" | "thread_pool_size" => RawWord::small(1),
-        "creation" | "port_count" | "ethread_used_tse" => RawWord::small(0),
+        "schedulers" | "schedulers_total" | "run_queues" => {
+            RawWord::small(kctx.map_or(2, |k| k.dir.num_schedulers() as i64))
+        }
+        "schedulers_online" | "schedulers_active" => {
+            RawWord::small(kctx.map_or(2, |k| k.dir.online_schedulers() as i64))
+        }
+        "logical_processors" | "logical_processors_available" | "logical_processors_online" => {
+            RawWord::small(std::thread::available_parallelism().map_or(2, |n| n.get() as i64))
+        }
+        "dirty_cpu_schedulers" | "dirty_cpu_schedulers_online" => {
+            RawWord::small(kctx.map_or(2, |k| k.dir.online_schedulers() as i64))
+        }
+        "dirty_io_schedulers" => RawWord::small(10),
+        "scheduler_id" => RawWord::small(
+            env.self_pid
+                .as_pid()
+                .map_or(1, |(sched, _, _)| i64::from(sched) + 1),
+        ),
+        "thread_pool_size" => RawWord::small(1),
+        "creation" => RawWord::small(
+            env.code_server
+                .map_or(0, |cs| i64::from(cs.local_vm_identity().creation)),
+        ),
+        "port_count" => RawWord::small(
+            kctx.and_then(|k| k.dir.subsystems())
+                .map_or(0, |s| s.live_ports().len() as i64),
+        ),
+        "ethread_used_tse" => RawWord::small(0),
         "port_limit" | "ets_limit" => RawWord::small(65_536),
         "ets_count" => RawWord::small(0),
-        "process_count" => RawWord::small(1),
+        "process_count" => RawWord::small(kctx.map_or(1, |k| {
+            k.dir
+                .live_actors
+                .load(core::sync::atomic::Ordering::Acquire)
+                .max(1) as i64
+        })),
         "process_limit" | "atom_limit" | "outstanding_system_requests_limit" => {
             RawWord::small(1_048_576)
         }
@@ -7210,7 +7446,10 @@ fn alloc_charlist_gc(env: &mut InterpTurnEnv<'_, '_>, s: &str) -> RawWord {
     acc
 }
 
-fn alloc_binary_gc(env: &mut InterpTurnEnv<'_, '_>, bytes: &[u8]) -> Result<RawWord, TurnOutcome> {
+pub(crate) fn alloc_binary_gc(
+    env: &mut InterpTurnEnv<'_, '_>,
+    bytes: &[u8],
+) -> Result<RawWord, TurnOutcome> {
     let Some((bw, ov)) = env
         .heap
         .with_heap_mut(|h| dreamvm_core_heap::binary::alloc_binary_raw(h, bytes))
@@ -7277,7 +7516,7 @@ fn decode_filename_string(
     walk_chars(heap, w, &mut out, 0).then_some(out)
 }
 
-fn collect_iodata_turn(heap: &RegionOwner, w: RawWord) -> Option<Vec<u8>> {
+pub(crate) fn collect_iodata_turn(heap: &RegionOwner, w: RawWord) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     fn walk(heap: &RegionOwner, cur: RawWord, out: &mut Vec<u8>, depth: usize) -> bool {
         if depth > 8192 {
@@ -7388,6 +7627,15 @@ fn try_eval_host_boot_bif(
     }
     let atoms = env.atoms?;
     let cs = env.code_server?;
+    if mname == "application" && cs.has_real_application_controller() {
+        return None;
+    }
+    if matches!(mname, "file" | "prim_file") {
+        let m_atom = atoms.intern(mname);
+        if cs.get_active(m_atom).is_some() || cs.has_autoload_candidate(m_atom) {
+            return None;
+        }
+    }
 
     match (mname, fname, arity) {
         ("dreamvm_user_io", "host_write", 2) => {

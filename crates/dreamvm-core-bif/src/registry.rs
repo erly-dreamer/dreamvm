@@ -661,27 +661,37 @@ impl CoreBifRegistry {
         arity: u8,
         include_private: bool,
     ) -> Option<usize> {
+        let base1 = CORE_BIF_TABLE.len();
+        let base2 = base1 + EXT_STDLIB_BIF_TABLE.len();
+        let base3 = base2 + crate::oracle_bifs::ORACLE_STDLIB_BIF_TABLE.len();
+        if module == "ets"
+            && let Some(pos) = INVENTORY_CORE_BIFS.iter().position(|e| {
+                (include_private || e.is_public)
+                    && e.arity == u32::from(arity)
+                    && e.module == "ets"
+                    && e.function == name
+            })
+        {
+            return Some(base3 + pos);
+        }
         if let Some(pos) = CORE_BIF_TABLE
             .iter()
             .position(|e| e.arity == arity && e.module == module && e.name == name)
         {
             return Some(pos);
         }
-        let base1 = CORE_BIF_TABLE.len();
         if let Some(pos) = EXT_STDLIB_BIF_TABLE
             .iter()
             .position(|e| e.arity == arity && e.module == module && e.name == name)
         {
             return Some(base1 + pos);
         }
-        let base2 = base1 + EXT_STDLIB_BIF_TABLE.len();
         if let Some(pos) = crate::oracle_bifs::ORACLE_STDLIB_BIF_TABLE
             .iter()
             .position(|e| e.arity == arity && e.module == module && e.name == name)
         {
             return Some(base2 + pos);
         }
-        let base3 = base2 + crate::oracle_bifs::ORACLE_STDLIB_BIF_TABLE.len();
         if let Some(pos) = INVENTORY_CORE_BIFS.iter().position(|e| {
             (include_private || e.is_public)
                 && e.arity == u32::from(arity)

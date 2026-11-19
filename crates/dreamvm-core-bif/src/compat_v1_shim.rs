@@ -71,9 +71,9 @@ use crate::{BifCtx, BifErr, BifRet, BifVal};
 // Constants, Limits, & Sentinel Codes
 // ============================================================================
 
-/// Sentinel error subcode packed into `((COLD_ERR_CODE as u64) << 8) | ERR_SENTINEL_TAG` (`0x67D`)
+/// Sentinel error subcode packed into `((COLD_ERR_CODE as u64) << 8) | ERR_SENTINEL_TAG` (`0x77D`)
 /// whenever a v1 `#[bif]` transfers control via [`BifColdOutcome`].
-pub const COLD_ERR_CODE: u8 = 6;
+pub const COLD_ERR_CODE: u8 = 7;
 
 const COLD_SENTINEL_RAW: u64 = ((COLD_ERR_CODE as u64) << 8) | ERR_SENTINEL_TAG;
 

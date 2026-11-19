@@ -1523,12 +1523,26 @@ struct CoreEtsRegistryInner {
     max_tables: u32,
 }
 
+/// Host process-table callbacks bound onto [`CoreEtsRegistry`] by a multi-scheduler VM.
+#[derive(Clone, Default)]
+pub struct CoreEtsHostHooks {
+    /// Process-liveness oracle (`dir.is_alive(pid)`).
+    pub is_alive: Option<Arc<dyn Fn(RawWord) -> bool + Send + Sync>>,
+    /// Mailbox delivery sink for `'ETS-TRANSFER'` messages (`give_away/3` & heir transfer).
+    pub on_transfer: Option<Arc<dyn Fn(CoreEtsOwnerTransfer) + Send + Sync>>,
+    /// Self-mailbox delivery sink for `ets:internal_request_all/0`.
+    pub on_self_message: Option<Arc<dyn Fn(RawWord, DetachedRow) + Send + Sync>>,
+    /// Configured scheduler count (`0` defaults to `1`).
+    pub scheduler_count: usize,
+}
+
 /// VM-wide re-hosted ETS registry owning named/anonymous table indices,
 /// access modes, owner/heir transfer lifecycle, compiled match specs, and pagination continuations.
 pub struct CoreEtsRegistry {
     inner: RwLock<CoreEtsRegistryInner>,
     atoms: Arc<AtomTable>,
     boot_instant: Instant,
+    host_hooks: RwLock<CoreEtsHostHooks>,
 }
 
 impl Default for CoreEtsRegistry {
@@ -1563,7 +1577,35 @@ impl CoreEtsRegistry {
             }),
             atoms,
             boot_instant: Instant::now(),
+            host_hooks: RwLock::new(CoreEtsHostHooks::default()),
         }
+    }
+
+    /// Installs VM process-liveness and `'ETS-TRANSFER'` delivery hooks.
+    pub fn set_host_hooks(&self, hooks: CoreEtsHostHooks) {
+        *self
+            .host_hooks
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = hooks;
+    }
+
+    /// Settles all tables owned or fixed by `exiting_pid` and delivers `'ETS-TRANSFER'`
+    /// messages to live heirs via the configured [`CoreEtsHostHooks`].
+    pub fn notify_owner_exit(&self, exiting_pid: RawWord) -> CoreEtsOwnerExitBatch {
+        let hooks = self
+            .host_hooks
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let batch = self.handle_owner_exit(exiting_pid, |pid| {
+            hooks.is_alive.as_ref().is_none_or(|f| f(pid))
+        });
+        if let Some(sink) = &hooks.on_transfer {
+            for tr in &batch.transfers {
+                sink(tr.clone());
+            }
+        }
+        batch
     }
 
     /// Synchronizes any newly interned atoms from an external `AtomTable` into
@@ -4839,9 +4881,16 @@ pub struct CoreEtsBindingGuard {
     _keep: Arc<CoreEtsRegistry>,
 }
 
+static FALLBACK_CORE_ETS: LazyLock<RwLock<HashMap<usize, Arc<CoreEtsRegistry>>>> =
+    LazyLock::new(|| RwLock::new(HashMap::new()));
+
 impl Drop for CoreEtsBindingGuard {
     fn drop(&mut self) {
         BOUND_CORE_ETS
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.key);
+        FALLBACK_CORE_ETS
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&self.key);
@@ -4867,16 +4916,35 @@ pub fn bind_core_ets_registry(
 
 fn resolve_core_ets_for_env(
     heap_ets: &dreamvm_core_heap::ets::EtsRegistry,
-) -> Option<Arc<CoreEtsRegistry>> {
+) -> Arc<CoreEtsRegistry> {
     if let Some(arc) = ACTIVE_CORE_ETS.with(|cell| cell.borrow().clone()) {
-        return Some(arc);
+        return arc;
     }
     let key = core::ptr::from_ref(heap_ets) as usize;
-    BOUND_CORE_ETS
+    if let Some(arc) = BOUND_CORE_ETS
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .get(&key)
         .and_then(Weak::upgrade)
+    {
+        return arc;
+    }
+    if let Some(arc) = FALLBACK_CORE_ETS
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&key)
+        .cloned()
+    {
+        return arc;
+    }
+    let mut guard = FALLBACK_CORE_ETS
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    Arc::clone(
+        guard
+            .entry(key)
+            .or_insert_with(|| Arc::new(CoreEtsRegistry::new())),
+    )
 }
 
 #[inline]
@@ -4885,23 +4953,51 @@ fn dispatch_via_core_bif_env<'call>(
     args: &[BifVal<'call>],
     f: CoreEtsBifFn,
 ) -> BifRet<'call> {
-    let Some(core_ets) = resolve_core_ets_for_env(env.ets) else {
-        return BifRet::err(BifErr::BadArg);
+    let core_ets = resolve_core_ets_for_env(env.ets);
+    let hooks = core_ets
+        .host_hooks
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    let self_pid = env.self_pid;
+    let mut transfer_cb = |tr: CoreEtsOwnerTransfer| {
+        if let Some(sink) = &hooks.on_transfer {
+            sink(tr);
+        }
     };
+    let mut self_msg_cb = |row: DetachedRow| {
+        if let Some(sink) = &hooks.on_self_message {
+            sink(self_pid, row);
+        }
+    };
+    let alive_cb = |pid: RawWord| hooks.is_alive.as_ref().is_none_or(|f| f(pid));
     let mut ets_env = CoreEtsBifEnv {
         ctx: env.ctx,
-        self_pid: env.self_pid,
+        self_pid,
         atoms: env.atoms,
         ets: &core_ets,
-        is_process_alive: None,
-        on_transfer: None,
-        on_self_message: None,
-        scheduler_count: 1,
+        is_process_alive: hooks
+            .is_alive
+            .as_ref()
+            .map(|_| &alive_cb as &dyn Fn(RawWord) -> bool),
+        on_transfer: hooks.on_transfer.as_ref().map(|_| &mut transfer_cb as _),
+        on_self_message: hooks
+            .on_self_message
+            .as_ref()
+            .map(|_| &mut self_msg_cb as _),
+        scheduler_count: hooks.scheduler_count.max(1),
         bad_culprit: env.bad_culprit,
     };
     let ret = f(&mut ets_env, args);
     env.bad_culprit = ets_env.bad_culprit;
     ret
+}
+
+/// Retains `dreamvm-ets`'s `CoreBifRegistration` inventory slice across static linking.
+#[doc(hidden)]
+#[must_use]
+pub const fn core_bif_link_anchor() -> usize {
+    CORE_ETS_COMPAT_BIF_TABLE.len()
 }
 
 macro_rules! declare_core_ets_bifs {

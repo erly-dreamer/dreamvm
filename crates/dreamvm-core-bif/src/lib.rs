@@ -203,10 +203,10 @@ impl<'call> BifRet<'call> {
         }
     }
 
-    /// Returns `true` when `self` carries the `compat_v1_shim` cold-outcome sentinel (`0x67D`).
+    /// Returns `true` when `self` carries the `compat_v1_shim` cold-outcome sentinel (`0x77D`).
     #[inline(always)]
     pub const fn is_cold_outcome(self) -> bool {
-        self.raw == ((6_u64 << 8) | ERR_SENTINEL_TAG)
+        self.raw == ((7_u64 << 8) | ERR_SENTINEL_TAG)
     }
 
     #[inline(always)]

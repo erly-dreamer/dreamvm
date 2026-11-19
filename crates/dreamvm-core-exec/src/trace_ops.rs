@@ -951,6 +951,12 @@ fn eval_register(
     if pid_w.as_pid().is_none() || !kctx.dir.register_name(name_atom, pid_w) {
         return raise_reg_badarg(env, pc, reds, "register", &[name_w, pid_w]);
     }
+    if let Some(cs) = env.code_server
+        && env.atoms.and_then(|a| a.resolve(name_atom)).as_deref() == Some("application_controller")
+    {
+        cs.real_application_controller
+            .store(true, core::sync::atomic::Ordering::Release);
+    }
     emit_proc_trace_event(env, kctx, "register", name_w);
     Ok(RawWord::atom(ATOM_TRUE))
 }
@@ -967,6 +973,12 @@ fn eval_unregister(
     };
     if !kctx.dir.unregister_name(name_atom) {
         return raise_reg_badarg(env, pc, reds, "unregister", &[name_w]);
+    }
+    if let Some(cs) = env.code_server
+        && env.atoms.and_then(|a| a.resolve(name_atom)).as_deref() == Some("application_controller")
+    {
+        cs.real_application_controller
+            .store(false, core::sync::atomic::Ordering::Release);
     }
     emit_proc_trace_event(env, kctx, "unregister", name_w);
     Ok(RawWord::atom(ATOM_TRUE))

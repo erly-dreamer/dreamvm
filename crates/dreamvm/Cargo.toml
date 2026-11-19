@@ -55,6 +55,7 @@ dreamvm-loader = { path = "../dreamvm-loader" }
 dreamvm-logging = { path = "../dreamvm-logging" }
 dreamvm-native-code = { path = "../dreamvm-native-code" }
 dreamvm-persistent-term = { path = "../dreamvm-persistent-term" }
+dreamvm-port = { path = "../dreamvm-port" }
 dreamvm-resources = { path = "../dreamvm-resources" }
 dreamvm-sched = { path = "../dreamvm-sched" }
 dreamvm-core-actor = { path = "../dreamvm-core-actor", features = ["beam"] }

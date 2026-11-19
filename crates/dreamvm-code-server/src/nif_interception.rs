@@ -811,6 +811,271 @@ fn parse_dotted(v: &str) -> Option<Vec<u64>> {
     v.split('.').map(|p| p.parse::<u64>().ok()).collect()
 }
 
+/// Retained magic-reference payload stored in `SharedColdResourceTable` (`HDR_COLD_HANDLE`)
+/// so Rustler `ResourceArc<T>` allocations preserve exact identity and GC lifetime on `CoreVm`.
+#[doc(hidden)]
+pub struct RetainedMagicRefCold {
+    /// Exact local reference identity minted in the owning VM's [`dreamvm_term::VmIdentityDomain`].
+    pub identity: dreamvm_term::Ref,
+    /// Erased native resource lease backing the magic reference.
+    pub payload: dreamvm_term::MagicPayload,
+}
+
+/// Process-table and mailbox hooks supplied by `CoreVm` for Rustler NIF and resource callbacks.
+#[doc(hidden)]
+pub struct CoreRustlerVmCallbacks {
+    /// Returns `true` when `pid` still names a live local actor.
+    pub is_alive: std::sync::Arc<dyn Fn(&dreamvm_term::Pid) -> bool + Send + Sync>,
+    /// Resolves a registered process name to a local [`dreamvm_term::Pid`].
+    pub whereis:
+        std::sync::Arc<dyn Fn(&erly_symbols::Atom) -> Option<dreamvm_term::Pid> + Send + Sync>,
+    /// Delivers a detached NIF message document to a local target process.
+    pub send_selected: std::sync::Arc<
+        dyn Fn(&dreamvm_term::Pid, std::sync::Arc<dreamvm_bif_traits::NifCallTermDocument>) -> bool
+            + Send
+            + Sync,
+    >,
+    /// Returns the VM's current local node atom (`nonode@nohost` or distributed node name).
+    pub local_node: std::sync::Arc<dyn Fn() -> erly_symbols::Atom + Send + Sync>,
+}
+
+/// Per-VM Rustler NIF module-load and resource capability host bound to `CodeServer.resources`.
+#[doc(hidden)]
+pub struct CoreRustlerVmHost {
+    /// VM-local identity domain shared across all NIF and resource callbacks in this VM.
+    pub identity_domain: dreamvm_term::VmIdentityDomain,
+    /// VM-local native resource domain owning magic references, monitors, and finalizers.
+    pub native_domain: std::sync::Arc<dreamvm_resources::NativeResourceDomain>,
+    _scheduler_lease: dreamvm_resources::NativeResourceSchedulerLease,
+    loaded_sets: std::sync::RwLock<
+        std::collections::HashMap<
+            (&'static str, &'static str),
+            std::sync::Arc<dreamvm_resources::NativeResourceSet>,
+        >,
+    >,
+    callbacks: std::sync::RwLock<Option<CoreRustlerVmCallbacks>>,
+}
+
+impl dreamvm_resources::NativeResourceProcessLiveness for CoreRustlerVmHost {
+    fn is_process_alive(&self, pid: &dreamvm_term::Pid) -> bool {
+        let guard = self
+            .callbacks
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.as_ref().is_some_and(|cb| (cb.is_alive)(pid))
+    }
+
+    fn bind_native_resource_domain(
+        &self,
+        _domain: std::sync::Weak<dreamvm_resources::NativeResourceDomain>,
+    ) {
+    }
+}
+
+static BOUND_CORE_RUSTLER_HOSTS: std::sync::LazyLock<
+    std::sync::RwLock<std::collections::HashMap<usize, std::sync::Weak<CoreRustlerVmHost>>>,
+> = std::sync::LazyLock::new(|| std::sync::RwLock::new(std::collections::HashMap::new()));
+
+/// RAII guard unregistering a [`CoreRustlerVmHost`] when its owning `CoreVm` drops.
+#[doc(hidden)]
+pub struct CoreRustlerHostGuard {
+    key: usize,
+    host: std::sync::Arc<CoreRustlerVmHost>,
+}
+
+impl Drop for CoreRustlerHostGuard {
+    fn drop(&mut self) {
+        self.host.native_domain.begin_stopping();
+        BOUND_CORE_RUSTLER_HOSTS
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.key);
+    }
+}
+
+/// Bind `host` to the `SharedColdResourceTable` address `resources_key` for the lifetime of the guard.
+#[doc(hidden)]
+pub fn bind_core_rustler_vm_host(
+    resources_key: usize,
+    host: &std::sync::Arc<CoreRustlerVmHost>,
+) -> CoreRustlerHostGuard {
+    BOUND_CORE_RUSTLER_HOSTS
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(resources_key, std::sync::Arc::downgrade(host));
+    CoreRustlerHostGuard {
+        key: resources_key,
+        host: std::sync::Arc::clone(host),
+    }
+}
+
+/// Look up the [`CoreRustlerVmHost`] bound to `resources_key`, if any.
+#[doc(hidden)]
+pub fn lookup_core_rustler_vm_host(
+    resources_key: usize,
+) -> Option<std::sync::Arc<CoreRustlerVmHost>> {
+    BOUND_CORE_RUSTLER_HOSTS
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&resources_key)
+        .and_then(std::sync::Weak::upgrade)
+}
+
+impl CoreRustlerVmHost {
+    /// Construct a fresh per-VM Rustler host with an active primary scheduler lease.
+    #[must_use]
+    pub fn new_arc() -> std::sync::Arc<Self> {
+        let identity_domain = dreamvm_term::VmIdentityDomain::new();
+        let native_domain = std::sync::Arc::new(dreamvm_resources::NativeResourceDomain::new());
+        native_domain.bind_identity_domain(&identity_domain);
+        let notify = std::sync::Arc::new(tokio::sync::Notify::new());
+        let lease = native_domain.attach_scheduler(true, notify);
+        let host = std::sync::Arc::new(Self {
+            identity_domain: identity_domain.clone(),
+            native_domain: std::sync::Arc::clone(&native_domain),
+            _scheduler_lease: lease,
+            loaded_sets: std::sync::RwLock::new(std::collections::HashMap::new()),
+            callbacks: std::sync::RwLock::new(None),
+        });
+        let pid_domain = dreamvm_bif_traits::LocalPidDomain::from_vm_domain(identity_domain);
+        native_domain.bind_process_liveness(pid_domain, std::sync::Arc::clone(&host));
+        host
+    }
+
+    /// Install live process/mailbox hooks for `Env::send`, `Env::whereis_pid`, and resource monitors.
+    pub fn set_callbacks(&self, callbacks: CoreRustlerVmCallbacks) {
+        *self
+            .callbacks
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(callbacks);
+    }
+
+    /// Query whether `pid` is alive via the bound VM callbacks.
+    #[must_use]
+    pub fn is_pid_alive(&self, pid: &dreamvm_term::Pid) -> bool {
+        use dreamvm_resources::NativeResourceProcessLiveness;
+        self.is_process_alive(pid)
+    }
+
+    /// Resolve a registered process name via the bound VM callbacks.
+    #[must_use]
+    pub fn whereis_pid(&self, name: &erly_symbols::Atom) -> Option<dreamvm_term::Pid> {
+        let guard = self
+            .callbacks
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.as_ref().and_then(|cb| (cb.whereis)(name))
+    }
+
+    /// Send a detached NIF call document to `target` via the bound VM callbacks.
+    #[must_use]
+    pub fn send_selected(
+        &self,
+        target: &dreamvm_term::Pid,
+        msg: std::sync::Arc<dreamvm_bif_traits::NifCallTermDocument>,
+    ) -> bool {
+        let guard = self
+            .callbacks
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .as_ref()
+            .is_some_and(|cb| (cb.send_selected)(target, msg))
+    }
+
+    /// Return the bound VM's local node atom, or `nonode@nohost` when unbound.
+    #[must_use]
+    pub fn local_node(&self) -> erly_symbols::Atom {
+        let guard = self
+            .callbacks
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.as_ref().map_or_else(
+            || erly_symbols::Atom::known("nonode@nohost"),
+            |cb| (cb.local_node)(),
+        )
+    }
+
+    /// Look up the loaded resource call capability for `(module, native_impl)`.
+    #[must_use]
+    pub fn capability_for(
+        &self,
+        module: &'static str,
+        native_impl: &'static str,
+    ) -> Option<dreamvm_resources::LoadedResourceCallCapability> {
+        let set = self
+            .loaded_sets
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&(module, native_impl))
+            .cloned()?;
+        Some(dreamvm_resources::LoadedResourceCallCapability::new(
+            module,
+            set,
+            self.identity_domain.clone(),
+        ))
+    }
+
+    /// Execute `rustler::init!(module, load = ...)` if registered in `inventory`, committing staged
+    /// resource types on `true` and rolling back cleanly on `false`, panic, or resource-alloc veto.
+    /// Returns `None` if no [`ModuleNifInterception`] is registered for `module`.
+    pub fn activate_module_on_load(
+        &self,
+        module: &str,
+        timeslice: &mut dyn dreamvm_resources::NativeLoadTimeslice,
+        process: &mut dyn dreamvm_bif_traits::NifCallProcessEnv,
+        build_load_doc: impl FnOnce() -> Option<dreamvm_bif_traits::TermDocument>,
+    ) -> Option<bool> {
+        let interception = module_interception(module)?;
+        let mut tx = dreamvm_resources::NativeResourceTransaction::new(
+            interception.module,
+            interception.native_impl,
+        );
+        if tx.register_collected().is_err() {
+            return Some(false);
+        }
+        if let Some(load_fn) = selected_module_load_callback(interception) {
+            let Some(load_doc) = build_load_doc() else {
+                return Some(false);
+            };
+            if !load_fn(&mut tx, &self.native_domain, timeslice, process, load_doc) {
+                return Some(false);
+            }
+        }
+        let bound_set = std::sync::Arc::new(tx.finish().bind_to_domain(
+            std::sync::Arc::clone(&self.native_domain),
+            interception.module,
+        ));
+        self.loaded_sets
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert((interception.module, interception.native_impl), bound_set);
+        Some(true)
+    }
+
+    /// Notify active resource process monitors that local actor `(local_id, generation)` exited.
+    pub fn notify_process_exited(&self, local_id: u32, generation: u16) {
+        if let Ok(pid) = self
+            .identity_domain
+            .mint_pid(local_id, u32::from(generation))
+        {
+            self.native_domain.process_exited(&pid);
+        }
+    }
+
+    /// Drain pending native resource destructors and `down` callbacks.
+    pub fn drain_finalizers(
+        &self,
+        env: &mut dyn dreamvm_bif_traits::NifResourceCallbackEnv,
+        limit: usize,
+    ) -> usize {
+        if !self.native_domain.has_pending_finalizers() {
+            return 0;
+        }
+        self.native_domain.drain_finalizers(env, limit)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

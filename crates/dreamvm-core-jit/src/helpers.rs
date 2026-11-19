@@ -683,8 +683,12 @@ pub extern "C" fn rt_call_ext(
             let Some(&ext) = env.module.ext_calls.get(ext_idx) else {
                 return Err(TurnOutcome::fault(FAULT_BAD_INSN));
             };
-            let is_native_bif =
-                dreamvm_core_exec::beam_ops::is_ext_call_native_bif(env.module, &ext, env.atoms);
+            let is_native_bif = dreamvm_core_exec::beam_ops::is_ext_call_native_bif(
+                env.module,
+                &ext,
+                env.atoms,
+                env.code_server,
+            );
 
             let resolved_target = if is_native_bif {
                 None

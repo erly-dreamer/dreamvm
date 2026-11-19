@@ -141,6 +141,14 @@ pub fn set_current_core_file_registry(
     prev_tls.or(prev_global)
 }
 
+/// Installs or clears the thread-local [`CoreFileRegistry`] on a scheduler worker thread
+/// without mutating the process-wide fallback slot.
+pub fn set_thread_core_file_registry(registry: Option<Arc<CoreFileRegistry>>) {
+    THREAD_FILE_REGISTRY.with(|cell| {
+        *cell.borrow_mut() = registry;
+    });
+}
+
 /// Temporarily binds `registry` on the current thread for the duration of `f`.
 pub fn with_core_file_registry<R>(registry: Arc<CoreFileRegistry>, f: impl FnOnce() -> R) -> R {
     let prev = THREAD_FILE_REGISTRY.with(|cell| cell.borrow_mut().replace(registry));
@@ -297,6 +305,23 @@ impl Drop for CoreFileResource {
     }
 }
 
+/// Virtual archive filesystem hooks bound onto [`CoreFileRegistry`] so `prim_file` and
+/// `erl_prim_loader` transparently read embedded OTP, Elixir, `.ez`, and application archives.
+#[derive(Clone, Default)]
+pub struct CoreVirtualFsHooks {
+    /// Returns `true` when `path` lives inside an embedded virtual archive root.
+    pub owns: Option<Arc<dyn Fn(&Path) -> bool + Send + Sync>>,
+    /// Reads file bytes from an embedded, primary, or `.ez` virtual archive.
+    pub read_file: Option<Arc<dyn Fn(&Path) -> Option<Vec<u8>> + Send + Sync>>,
+    /// Returns `(size, is_dir, mode)` for an embedded virtual entry.
+    pub stat_file: Option<Arc<dyn Fn(&Path) -> Option<(u64, bool, u32)> + Send + Sync>>,
+    /// Lists directory entries (`Some(Some(entries))` for virtual dir, `Some(None)` for missing virtual path, `None` for host path).
+    pub list_dir: Option<Arc<dyn Fn(&Path) -> Option<Option<Vec<String>>> + Send + Sync>>,
+    /// Materializes a virtual file to a read-only on-disk path for `open/2`.
+    pub materialize_file:
+        Option<Arc<dyn Fn(&Path) -> std::io::Result<Option<PathBuf>> + Send + Sync>>,
+}
+
 /// Next-Gen file handle registry backed by [`SharedColdResourceTable`].
 pub struct CoreFileRegistry {
     table: SharedColdResourceTable,
@@ -305,6 +330,7 @@ pub struct CoreFileRegistry {
     owners: Mutex<HashMap<u64, Vec<ColdHandleId>>>,
     /// Serializes `set_cwd`/`get_cwd` coherence across concurrent scheduler threads.
     cwd_lock: Mutex<()>,
+    virtual_fs: RwLock<CoreVirtualFsHooks>,
 }
 
 impl CoreFileRegistry {
@@ -317,7 +343,23 @@ impl CoreFileRegistry {
             total_opened: AtomicU64::new(0),
             owners: Mutex::new(HashMap::new()),
             cwd_lock: Mutex::new(()),
+            virtual_fs: RwLock::new(CoreVirtualFsHooks::default()),
         }
+    }
+
+    /// Installs virtual archive hooks for embedded OTP/Elixir/application archives.
+    pub fn set_virtual_fs(&self, hooks: CoreVirtualFsHooks) {
+        *self
+            .virtual_fs
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = hooks;
+    }
+
+    fn virtual_hooks(&self) -> CoreVirtualFsHooks {
+        self.virtual_fs
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// Returns the backing [`SharedColdResourceTable`].
@@ -975,7 +1017,177 @@ fn parse_open_modes(
     Ok(modes)
 }
 
+fn virtual_file_info(size: u64, is_dir: bool, mode: u32, fmt: FileTimeFormat) -> FileInfo {
+    let ts = match fmt {
+        FileTimeFormat::Posix => FileTime::Posix { seconds: 0 },
+        FileTimeFormat::Local | FileTimeFormat::Universal => FileTime::Calendar {
+            year: 1970,
+            month: 1,
+            day: 1,
+            hour: 0,
+            minute: 0,
+            second: 0,
+        },
+    };
+    FileInfo {
+        size: Some(size),
+        file_type: Some(if is_dir {
+            FileType::Directory
+        } else {
+            FileType::Regular
+        }),
+        access: Some(Access::Read),
+        atime: Some(ts.clone()),
+        mtime: Some(ts.clone()),
+        ctime: Some(ts),
+        mode: Some(mode),
+        links: Some(1),
+        major_device: Some(0),
+        minor_device: Some(0),
+        inode: Some(0),
+        uid: Some(0),
+        gid: Some(0),
+    }
+}
+
+fn read_file_with_virtual(path: &Path) -> Result<Vec<u8>, PosixError> {
+    let hooks = current_core_file_registry().virtual_hooks();
+    if let Some(rf) = &hooks.read_file
+        && let Some(bytes) = rf(path)
+    {
+        return Ok(bytes);
+    }
+    if hooks.owns.as_ref().is_some_and(|owns| owns(path)) {
+        if hooks
+            .stat_file
+            .as_ref()
+            .and_then(|sf| sf(path))
+            .is_some_and(|(_, is_dir, _)| is_dir)
+        {
+            return Err(PosixError::Eisdir);
+        }
+        return Err(PosixError::Enoent);
+    }
+    fs_ops::read_file(path)
+}
+
+fn read_info_with_virtual(
+    path: &Path,
+    fmt: FileTimeFormat,
+    follow: bool,
+) -> Result<FileInfo, PosixError> {
+    let hooks = current_core_file_registry().virtual_hooks();
+    if let Some(sf) = &hooks.stat_file
+        && let Some((size, is_dir, mode)) = sf(path)
+    {
+        return Ok(virtual_file_info(size, is_dir, mode, fmt));
+    }
+    if let Some(rf) = &hooks.read_file
+        && let Some(bytes) = rf(path)
+    {
+        return Ok(virtual_file_info(bytes.len() as u64, false, 0o100444, fmt));
+    }
+    if let Some(ld) = &hooks.list_dir
+        && let Some(Some(_)) = ld(path)
+    {
+        return Ok(virtual_file_info(0, true, 0o040555, fmt));
+    }
+    if hooks.owns.as_ref().is_some_and(|owns| owns(path)) {
+        return Err(PosixError::Enoent);
+    }
+    if follow {
+        fs_ops::read_file_info(path, fmt)
+    } else {
+        fs_ops::read_link_info(path, fmt)
+    }
+}
+
+fn list_dir_with_virtual(path: &Path) -> Result<Vec<Vec<u8>>, PosixError> {
+    let hooks = current_core_file_registry().virtual_hooks();
+    if let Some(ld) = &hooks.list_dir
+        && let Some(res) = ld(path)
+    {
+        return match res {
+            Some(names) => Ok(names.into_iter().map(String::into_bytes).collect()),
+            None => {
+                if hooks
+                    .stat_file
+                    .as_ref()
+                    .and_then(|sf| sf(path))
+                    .is_some_and(|(_, is_dir, _)| !is_dir)
+                {
+                    Err(PosixError::Enotdir)
+                } else {
+                    Err(PosixError::Enoent)
+                }
+            }
+        };
+    }
+    if hooks.owns.as_ref().is_some_and(|owns| owns(path)) {
+        return Err(PosixError::Enoent);
+    }
+    fs_ops::list_dir(path)
+}
+
 fn open_os_file(path: &Path, modes: CoreOpenModes) -> Result<File, PosixError> {
+    if path.as_os_str().is_empty() {
+        return Err(PosixError::Enoent);
+    }
+    let hooks = current_core_file_registry().virtual_hooks();
+    if hooks.owns.as_ref().is_some_and(|owns| owns(path)) {
+        if modes.write || modes.append || modes.exclusive {
+            return Err(PosixError::Erofs);
+        }
+        if hooks
+            .stat_file
+            .as_ref()
+            .and_then(|sf| sf(path))
+            .is_some_and(|(_, is_dir, _)| is_dir)
+        {
+            return Err(PosixError::Eisdir);
+        }
+        if let Some(mf) = &hooks.materialize_file {
+            match mf(path) {
+                Ok(Some(mat_path)) => return open_os_file_direct(&mat_path, modes),
+                Ok(None) => return Err(PosixError::Enoent),
+                Err(e) => return Err(io_error_to_posix(&e)),
+            }
+        }
+        return Err(PosixError::Enoent);
+    }
+    if let Ok(file) = open_os_file_direct(path, modes) {
+        return Ok(file);
+    }
+    if !modes.write
+        && !modes.append
+        && !modes.exclusive
+        && !modes.directory
+        && let Some(rf) = &hooks.read_file
+        && let Some(bytes) = rf(path)
+        && let Some(file) = materialize_bytes_temp_file(&bytes)
+    {
+        return Ok(file);
+    }
+    open_os_file_direct(path, modes)
+}
+
+fn materialize_bytes_temp_file(bytes: &[u8]) -> Option<File> {
+    #[cfg(target_os = "linux")]
+    {
+        let fd = rustix::fs::memfd_create(c"dream-vfile", rustix::fs::MemfdFlags::CLOEXEC).ok()?;
+        let mut f = File::from(fd);
+        f.write_all(bytes).ok()?;
+        f.seek(SeekFrom::Start(0)).ok()?;
+        Some(f)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = bytes;
+        None
+    }
+}
+
+fn open_os_file_direct(path: &Path, modes: CoreOpenModes) -> Result<File, PosixError> {
     if path.as_os_str().is_empty() {
         return Err(PosixError::Enoent);
     }
@@ -2181,11 +2393,7 @@ pub fn cbif_prim_file_read_info_nif_2<'ctx, 'call, 'vm>(
     } else {
         return BifRet::err(BifErr::BadArg);
     };
-    let res = if follow {
-        fs_ops::read_file_info(&path, FileTimeFormat::Posix)
-    } else {
-        fs_ops::read_link_info(&path, FileTimeFormat::Posix)
-    };
+    let res = read_info_with_virtual(&path, FileTimeFormat::Posix, follow);
     match res {
         Ok(info) => {
             let w = alloc_file_info_record(env.ctx, env.atoms, &info);
@@ -2223,11 +2431,7 @@ fn cbif_read_file_info_common<'ctx, 'call, 'vm>(
         Err(e) => return BifRet::err(e),
     };
     let probe_fmt = fmt_res.unwrap_or(FileTimeFormat::Posix);
-    let res = if follow {
-        fs_ops::read_file_info(&path, probe_fmt)
-    } else {
-        fs_ops::read_link_info(&path, probe_fmt)
-    };
+    let res = read_info_with_virtual(&path, probe_fmt, follow);
     match res {
         Ok(info) => {
             if fmt_res.is_err() {
@@ -2439,7 +2643,7 @@ pub fn cbif_prim_file_list_dir_nif_1<'ctx, 'call, 'vm>(
         Ok(p) => p,
         Err(e) => return BifRet::err(e),
     };
-    match fs_ops::list_dir(&path) {
+    match list_dir_with_virtual(&path) {
         Ok(entries) => {
             if entries.len() > MAX_FILE_LIST_ELEMS {
                 return BifRet::err(BifErr::SystemLimit);
@@ -2467,7 +2671,7 @@ fn cbif_list_dir_common<'ctx, 'call, 'vm>(
         Ok(DecodedPath::BadPath) => return alloc_error_atom(env.ctx, env.atoms, "badarg"),
         Err(e) => return BifRet::err(e),
     };
-    match fs_ops::list_dir(&path) {
+    match list_dir_with_virtual(&path) {
         Ok(entries) => {
             if entries.len() > MAX_FILE_LIST_ELEMS {
                 return BifRet::err(BifErr::SystemLimit);
@@ -3048,7 +3252,7 @@ pub fn cbif_prim_file_read_file_nif_1<'ctx, 'call, 'vm>(
     if check_read_file_dirty_offload(&path).is_some() {
         return CompatOutcome::cold_bif_ret();
     }
-    match fs_ops::read_file(&path) {
+    match read_file_with_virtual(&path) {
         Ok(bytes) => {
             let bin = alloc_binary_raw(&mut env.ctx.heap, &bytes);
             alloc_ok_tuple(env.ctx, bin)
@@ -3073,7 +3277,7 @@ pub fn cbif_prim_file_read_file_1<'ctx, 'call, 'vm>(
     if check_read_file_dirty_offload(&path).is_some() {
         return CompatOutcome::cold_bif_ret();
     }
-    match fs_ops::read_file(&path) {
+    match read_file_with_virtual(&path) {
         Ok(bytes) => {
             let bin = alloc_binary_raw(&mut env.ctx.heap, &bytes);
             alloc_ok_tuple(env.ctx, bin)
@@ -3102,7 +3306,7 @@ pub fn cbif_erl_prim_loader_read_file_1<'ctx, 'call, 'vm>(
     if check_read_file_dirty_offload(&path).is_some() {
         return CompatOutcome::cold_bif_ret();
     }
-    match fs_ops::read_file(&path) {
+    match read_file_with_virtual(&path) {
         Ok(bytes) => {
             let bin = alloc_binary_raw(&mut env.ctx.heap, &bytes);
             alloc_ok_tuple(env.ctx, bin)
@@ -3127,7 +3331,7 @@ pub fn cbif_erl_prim_loader_get_file_1<'ctx, 'call, 'vm>(
         }
         Err(e) => return BifRet::err(e),
     };
-    match fs_ops::read_file(&path) {
+    match read_file_with_virtual(&path) {
         Ok(bytes) => {
             let bin = alloc_binary_raw(&mut env.ctx.heap, &bytes);
             let name_s = path.to_string_lossy();
@@ -3179,7 +3383,7 @@ pub fn cbif_erl_prim_loader_read_file_info_1<'ctx, 'call, 'vm>(
         Ok(DecodedPath::Path(pb)) => pb,
         _ => return BifRet::ok(env.ctx.brand_raw(err_w)),
     };
-    match fs_ops::read_file_info(&path, FileTimeFormat::Local) {
+    match read_info_with_virtual(&path, FileTimeFormat::Local, true) {
         Ok(info) => {
             let rec = alloc_file_info_record(env.ctx, env.atoms, &info);
             alloc_ok_tuple(env.ctx, rec)
@@ -3878,6 +4082,13 @@ declare_core_file_bifs!(
     ),
     ("file", "sendfile", 8, 5, true, cbif_file_sendfile_8),
 );
+
+/// Retains `dreamvm-bif-file`'s `CoreBifRegistration` inventory slice across static linking.
+#[doc(hidden)]
+#[must_use]
+pub const fn core_bif_link_anchor() -> usize {
+    CORE_FILE_BIF_TABLE.len()
+}
 
 /// Static zero-`dyn` lookup & dispatch facade over [`CORE_FILE_BIF_TABLE`].
 pub struct CoreFileBifRegistry;
