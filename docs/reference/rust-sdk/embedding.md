@@ -598,6 +598,34 @@ admission count. Co-resident VMs still share DREAM's process-wide packed atom
 identity registry, so an atom limit is a resilience bound rather than a
 security boundary.
 
+## Give BEAM code command-line arguments
+
+An embedded VM does not boot OTP's own `init`, so it starts a small `init`
+that answers OTP's init requests from `VmConfig`. Library code that reads
+arguments or waits for startup, such as the compiler and the scanner, then
+works as on a node started by `erl`:
+
+```rust
+use dreamvm_native::prelude::*;
+
+let vm = Vm::start_blocking(
+    VmConfig::new()
+        .argument(atom("sname"), ["alpha"])
+        .plain_arguments(["--verbose"]),
+)?;
+// init:get_argument(sname) -> {ok, [["alpha"]]}
+// init:get_plain_arguments() -> ["--verbose"]
+# assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+`argument` adds one `-flag value...` occurrence; repeated flags keep their
+order, as `erl` does. `plain_arguments` sets what follows `-extra`. Both
+default to empty. No boot script runs, so `init:get_status()` reports
+`{started, started}` from the start. `init:stop/0,1`, `reboot/0`, and
+`restart/0,1` stop the VM at once with the halt status; `Vm::stop` then
+returns `ShutdownOutcome::Halted { status }`. There is no in-place restart.
+
 ## Shut down explicitly
 
 `Vm::stop` and `Vm::stop_blocking` wait for bounded scheduler work and join the

@@ -140,6 +140,12 @@ pub enum CoreShutdownOutcome {
     Drained,
     /// Drain deadline elapsed before all actors exited; workers were joined cleanly.
     TimedOut,
+    /// BEAM code stopped the VM with `init:stop/1` (or `halt/1` through it);
+    /// processes stopped at once, as OTP's halt does.
+    Halted {
+        /// The halt status.
+        status: i32,
+    },
 }
 
 /// Errors produced by [`CoreAsyncCtx::recv_timeout`] and [`CoreThreadCtx::recv`].
@@ -754,6 +760,8 @@ pub(crate) struct CoreNodeInner {
     pub(crate) stopped: AtomicBool,
     pub(crate) wake_queue: Arc<FiberWakeQueue>,
     pub(crate) timers: Arc<HostTimerService>,
+    /// `i64::MIN` until the VM halts itself.
+    pub(crate) halt_status: std::sync::atomic::AtomicI64,
     #[cfg(feature = "beam")]
     pub(crate) code_server: Option<Arc<CodeServer>>,
     #[cfg(feature = "beam")]
@@ -844,6 +852,100 @@ impl CoreNodeInner {
                 .is_some_and(|pool| pool.code_server.resolve_export(m, f, arity).is_some());
         }
         false
+    }
+
+    /// Stops the VM: waits up to `drain` for processes to finish, then joins
+    /// every scheduler and host thread. Only the first call does the work.
+    pub(crate) fn shutdown(&self, drain: Option<Duration>) -> CoreShutdownOutcome {
+        if self.stopped.swap(true, Ordering::AcqRel) {
+            return CoreShutdownOutcome::Drained;
+        }
+        let drained = match &self.backend {
+            #[cfg(feature = "beam")]
+            CorePoolBackend::Beam(mtx) => {
+                let mut pool_opt = mtx
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take();
+                if let Some(ref mut pool) = pool_opt {
+                    let idle = drain.is_some_and(|timeout| pool.wait_until_idle(timeout));
+                    pool.shutdown_and_join();
+                    idle
+                } else {
+                    true
+                }
+            }
+            CorePoolBackend::Native(mtx) => {
+                let mut pool_opt = mtx
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take();
+                if let Some(ref mut pool) = pool_opt {
+                    let idle = drain.is_some_and(|timeout| pool.wait_until_idle(timeout));
+                    pool.shutdown_and_join();
+                    idle
+                } else {
+                    true
+                }
+            }
+        };
+        // Only a VM that installed its BEAM subsystems clears them; an attached
+        // host leaves the owning runtime's subsystems in place.
+        #[cfg(feature = "beam")]
+        if let Some(ref subs) = self.subsystems {
+            subs.close_all_on_vm_stop(&self.dir);
+            self.dir.set_subsystems(None);
+        }
+        self.wake_queue.shutdown_and_join();
+        self.timers.shutdown_and_join();
+        self.owners.stop_vm();
+        let joins: Vec<JoinHandle<()>> = core::mem::take(
+            &mut *self
+                .thread_joins
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        for j in joins {
+            let _ = j.join();
+        }
+        #[cfg(feature = "beam")]
+        {
+            if let Some(lease) = self
+                .rustler_lease
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+            {
+                lease.drain_finalizers(usize::MAX);
+                drop(lease);
+            }
+        }
+        let _ = self.resources.drain_finalizers();
+        if drained {
+            CoreShutdownOutcome::Drained
+        } else {
+            CoreShutdownOutcome::TimedOut
+        }
+    }
+
+    /// `halt(Status)` for an embedded VM: stops every process at once, as OTP's
+    /// halt does, and records `status` for the owner's stop result. Runs on a
+    /// host thread, never a scheduler.
+    #[cfg(feature = "beam")]
+    pub(crate) fn halt(&self, status: i32) {
+        let _ = self.halt_status.compare_exchange(
+            i64::MIN,
+            i64::from(status),
+            Ordering::AcqRel,
+            Ordering::Relaxed,
+        );
+        let _ = self.shutdown(None);
+    }
+
+    /// The status `init:stop/1` or `halt/1` stopped the VM with, if it did.
+    pub(crate) fn halted(&self) -> Option<i32> {
+        let status = self.halt_status.load(Ordering::Acquire);
+        (status != i64::MIN).then(|| i32::try_from(status).unwrap_or(i32::MAX))
     }
 
     /// `term` as an [`OwnedTerm`] bound to this VM's tables.
@@ -3778,6 +3880,9 @@ impl CoreNode {
                 }
                 return Err(self.inner.raised(class, &reason));
             }
+            if self.inner.stopped.load(Ordering::Acquire) {
+                return Err(EvalError::VmStopped);
+            }
             if Instant::now() >= deadline {
                 let _ = self.exit_raw(runner_pid, "kill");
                 return Err(EvalError::Timeout);
@@ -4533,11 +4638,13 @@ impl CoreVm {
 
             for support_beam in [
                 HOST_SYS_BEAM,
-                crate::native_children::DREAMVM_MODULE_BEAM,
                 DREAMVM_USER_IO_BEAM,
                 DREAMVM_BOOT_DRIVER_BEAM,
                 dreamvm_logging::DREAMVM_LOG_HANDLER_BEAM,
-            ] {
+            ]
+            .into_iter()
+            .chain(crate::support_modules::SUPPORT_MODULES.iter().copied())
+            {
                 if let Ok(m) = load_beam_module(support_beam, &atoms) {
                     let _ = cs.register_module(m);
                 }
@@ -4831,6 +4938,7 @@ impl CoreVm {
             stopped: AtomicBool::new(false),
             wake_queue,
             timers,
+            halt_status: std::sync::atomic::AtomicI64::new(i64::MIN),
             #[cfg(feature = "beam")]
             code_server: cs_arc,
             #[cfg(feature = "beam")]
@@ -4894,6 +5002,7 @@ impl CoreVm {
             stopped: AtomicBool::new(false),
             wake_queue,
             timers,
+            halt_status: std::sync::atomic::AtomicI64::new(i64::MIN),
             #[cfg(feature = "beam")]
             code_server: None,
             #[cfg(feature = "beam")]
@@ -4948,6 +5057,7 @@ impl CoreVm {
             stopped: AtomicBool::new(false),
             wake_queue: FiberWakeQueue::new(),
             timers,
+            halt_status: std::sync::atomic::AtomicI64::new(i64::MIN),
             code_server: None,
             code_path: None,
             rustler_lease: Mutex::new(None),
@@ -4975,87 +5085,8 @@ impl CoreVm {
     }
 
     fn shutdown_inner(&mut self, wait_idle: bool) -> CoreShutdownOutcome {
-        if self.node.inner.stopped.swap(true, Ordering::AcqRel) {
-            return CoreShutdownOutcome::Drained;
-        }
-        let drained = match &self.node.inner.backend {
-            #[cfg(feature = "beam")]
-            CorePoolBackend::Beam(mtx) => {
-                let mut pool_opt = mtx
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .take();
-                if let Some(ref mut pool) = pool_opt {
-                    let idle = if wait_idle {
-                        pool.wait_until_idle(self.drain_timeout)
-                    } else {
-                        false
-                    };
-                    pool.shutdown_and_join();
-                    idle
-                } else {
-                    true
-                }
-            }
-            CorePoolBackend::Native(mtx) => {
-                let mut pool_opt = mtx
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .take();
-                if let Some(ref mut pool) = pool_opt {
-                    let idle = if wait_idle {
-                        pool.wait_until_idle(self.drain_timeout)
-                    } else {
-                        false
-                    };
-                    pool.shutdown_and_join();
-                    idle
-                } else {
-                    true
-                }
-            }
-        };
-        // Only a VM that installed its BEAM subsystems clears them; an attached
-        // host leaves the owning runtime's subsystems in place.
-        #[cfg(feature = "beam")]
-        if let Some(ref subs) = self.node.inner.subsystems {
-            subs.close_all_on_vm_stop(&self.node.inner.dir);
-            self.node.inner.dir.set_subsystems(None);
-        }
-        self.node.inner.wake_queue.shutdown_and_join();
-        self.node.inner.timers.shutdown_and_join();
-        self.node.inner.owners.stop_vm();
-        let joins: Vec<JoinHandle<()>> = core::mem::take(
-            &mut *self
-                .node
-                .inner
-                .thread_joins
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        );
-        for j in joins {
-            let _ = j.join();
-        }
-        #[cfg(feature = "beam")]
-        {
-            if let Some(lease) = self
-                .node
-                .inner
-                .rustler_lease
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .take()
-            {
-                lease.drain_finalizers(usize::MAX);
-                drop(lease);
-            }
-        }
-        let _ = self.node.inner.resources.drain_finalizers();
-        if drained {
-            CoreShutdownOutcome::Drained
-        } else {
-            CoreShutdownOutcome::TimedOut
-        }
+        let drain = wait_idle.then_some(self.drain_timeout);
+        self.node.inner.shutdown(drain)
     }
 }
 

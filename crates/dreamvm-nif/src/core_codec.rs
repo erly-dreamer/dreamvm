@@ -2830,9 +2830,13 @@ impl OwnedTerm {
         let nodes = self.inner.nodes.as_ref().or(fallback_nodes);
         let scratch = TurnByteScratch::new();
         self.inner.slab.with_turn_read(&[], |read, root| {
-            let mut dec = TurnDecoder::new(read, atoms, &scratch)
-                .with_local_node(local_node, creation)
-                .with_vm_arcs(atoms, resources, nodes);
+            let mut dec =
+                TurnDecoder::new(read, atoms, &scratch).with_local_node(local_node, creation);
+            // A term with its own atom table must not lend it as a VM table:
+            // child `OwnedTerm`s would then write its ids into a VM unmapped.
+            if !self.inner.off_vm_atoms {
+                dec = dec.with_vm_arcs(atoms, resources, nodes);
+            }
             if let Some(res) = resources {
                 dec = dec.with_shared_cold_table(res.as_ref());
             }

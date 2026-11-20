@@ -7,7 +7,7 @@
 //! [`NativeChildHost`], keyed by its atom table, so the BIF reaches the `Node`
 //! of the VM that is executing it.
 //!
-//! `dreamvm:spawn_native/2,3` is Erlang code in the [`DREAMVM_MODULE_BEAM`]
+//! `dreamvm:spawn_native/2,3` is Erlang code in the [`DREAMVM_MODULE_BEAM`](crate::DREAMVM_MODULE_BEAM)
 //! support module (`sources/dreamvm.erl`). It calls the internal
 //! `'__dreamvm_host':start_native_child/4` BIF, which answers at once when no
 //! Rust code has to run. Otherwise the BIF hands the registration's `prepare`
@@ -497,12 +497,6 @@ fn cbif_start_native_child_4<'call>(
     start_native_child(env, ref_v.raw(), type_v.raw(), args_v.raw(), name_v.raw())
 }
 
-/// The Erlang `dreamvm` support module that defines `dreamvm:spawn_native/2,3`.
-///
-/// Every VM that runs BEAM code loads it; a VM attached through
-/// [`NativeChildAttachment`] loads it through its owning runtime.
-pub const DREAMVM_MODULE_BEAM: &[u8] = include_bytes!("../fixtures/dreamvm.beam");
-
 inventory::submit! {
     CoreBifRegistration {
         module: "__dreamvm_host",
@@ -518,8 +512,54 @@ inventory::submit! {
     }
 }
 
-/// Keeps the `'__dreamvm_host':start_native_child/4` registration linked into every VM that uses this crate.
+/// `'__dreamvm_host':halt_vm(Status)`: the embedded `init` surrogate's
+/// `halt(Status)`. A host thread stops the VM, since a scheduler cannot join
+/// itself; the caller is stopped with every other process.
+fn cbif_halt_vm_1<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let [status] = args else {
+        return BifRet::err(BifErr::BadArity);
+    };
+    let Some(status) = status.raw().as_small().and_then(|s| i32::try_from(s).ok()) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    let Some(host) = NativeChildHost::for_vm(env.atoms) else {
+        return error_atom(env, "notsup");
+    };
+    let inner = Arc::clone(&host.node.core().inner);
+    if std::thread::Builder::new()
+        .name("dream-halt".to_owned())
+        .spawn(move || inner.halt(status))
+        .is_err()
+    {
+        return error_atom(env, "system_limit");
+    }
+    BifRet::ok(env.ctx.brand_raw(RawWord::atom(env.atoms.intern("ok"))))
+}
+
+inventory::submit! {
+    CoreBifRegistration {
+        module: "__dreamvm_host",
+        function: "halt_vm",
+        arity: 1,
+        base_cost: 5,
+        capability: None,
+        is_public: true,
+        wants_process: true,
+        func: cbif_halt_vm_1,
+        native_impl: env!("CARGO_PKG_NAME"),
+        origin: concat!(module_path!(), "::cbif_halt_vm_1"),
+    }
+}
+
+/// Keeps the `'__dreamvm_host'` registrations linked into every VM that uses this crate.
 pub(crate) fn native_child_bif_link_anchor() -> usize {
-    core::hint::black_box([cbif_start_native_child_4 as *const ()]).len()
+    core::hint::black_box([
+        cbif_start_native_child_4 as *const (),
+        cbif_halt_vm_1 as *const (),
+    ])
+    .len()
         + crate::blocking_pool_info::link_anchor()
 }

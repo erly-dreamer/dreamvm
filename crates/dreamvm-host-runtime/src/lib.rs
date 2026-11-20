@@ -16,6 +16,8 @@ pub mod errors;
 mod native_children;
 mod node_dest;
 mod process_effects;
+mod support_modules;
+pub use support_modules::DREAMVM_MODULE_BEAM;
 #[cfg(feature = "beam")]
 pub mod raw_gen_server;
 pub mod scheduler_topology;
@@ -35,8 +37,8 @@ pub use dreamvm_core_code::{
 };
 #[cfg(feature = "beam")]
 pub use native_children::{
-    CompiledNativeChildRegistration, DREAMVM_MODULE_BEAM, NativeChildAttachment,
-    PrepareRegisteredServiceFn, VmNativeChildStart, VmNativeChildren, prepare_registered_service,
+    CompiledNativeChildRegistration, NativeChildAttachment, PrepareRegisteredServiceFn,
+    VmNativeChildStart, VmNativeChildren, prepare_registered_service,
 };
 pub use scheduler_topology::{MAX_SCHEDULERS, SchedulerTopology, SchedulerTopologyError};
 pub use sdk::{

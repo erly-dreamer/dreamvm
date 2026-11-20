@@ -94,72 +94,74 @@ impl Node {
             self.eval_blocking::<OwnedTerm, OwnedTerm>(module, function, args, left)
                 .map_err(|source| CompileError::Eval { stage, source })
         };
-        let protocol = |stage, reply| CompileError::Protocol { stage, reply };
-        let encode = |stage, term: Result<OwnedTerm, _>| {
-            term.map_err(|e| CompileError::Eval {
-                stage,
-                source: EvalError::Encode(e),
-            })
+        let run_lists = |stage, module: &str, function: &str, args: &[Vec<OwnedTerm>]| {
+            let left = deadline.saturating_duration_since(Instant::now());
+            self.eval_blocking::<Vec<OwnedTerm>, OwnedTerm>(module, function, args, left)
+                .map_err(|source| CompileError::Eval { stage, source })
         };
+        let protocol = |stage, reply| CompileError::Protocol { stage, reply };
 
         let chars: Vec<i64> = source.chars().map(|c| i64::from(u32::from(c))).collect();
-        let text = encode(CompileStage::Scan, OwnedTerm::encode(&chars))?;
-        let scanned = run(CompileStage::Scan, "erl_scan", "string", &[text])?;
-        let tokens = match scanned.decode::<(Atom, Vec<OwnedTerm>, OwnedTerm)>() {
-            Ok((tag, tokens, _)) if tag.as_str() == "ok" => tokens,
-            Ok((tag, ..)) if tag.as_str() == "error" => {
-                return Err(CompileError::Scan { reply: scanned });
-            }
+        let left = deadline.saturating_duration_since(Instant::now());
+        let scanned: OwnedTerm = self
+            .eval_blocking("erl_scan", "string", &[chars], left)
+            .map_err(|source| CompileError::Eval {
+                stage: CompileStage::Scan,
+                source,
+            })?;
+        let tokens = match tag_of(&scanned).as_deref() {
+            Some("ok") => match scanned.decode::<(Atom, Vec<OwnedTerm>, OwnedTerm)>() {
+                Ok((_, tokens, _)) => tokens,
+                Err(_) => return Err(protocol(CompileStage::Scan, scanned)),
+            },
+            Some("error") => return Err(CompileError::Scan { reply: scanned }),
             _ => return Err(protocol(CompileStage::Scan, scanned)),
         };
 
         let mut forms = Vec::new();
         for form_tokens in split_forms(tokens) {
-            let form_tokens = encode(CompileStage::Parse, OwnedTerm::encode(&form_tokens))?;
-            let parsed = run(
+            let parsed = run_lists(
                 CompileStage::Parse,
                 "erl_parse",
                 "parse_form",
                 &[form_tokens],
             )?;
-            match parsed.decode::<(Atom, OwnedTerm)>() {
-                Ok((tag, form)) if tag.as_str() == "ok" => forms.push(form),
-                Ok((tag, _)) if tag.as_str() == "error" => {
-                    return Err(CompileError::Parse { reply: parsed });
-                }
+            match (
+                tag_of(&parsed).as_deref(),
+                parsed.decode::<(Atom, OwnedTerm)>(),
+            ) {
+                (Some("ok"), Ok((_, form))) => forms.push(form),
+                (Some("error"), _) => return Err(CompileError::Parse { reply: parsed }),
                 _ => return Err(protocol(CompileStage::Parse, parsed)),
             }
         }
 
-        let options = [
-            Atom::known("binary"),
-            Atom::known("return_errors"),
-            Atom::known("return_warnings"),
-        ];
-        let compile_args = [
-            encode(CompileStage::Compile, OwnedTerm::encode(&forms))?,
-            encode(CompileStage::Compile, OwnedTerm::encode(&options.to_vec()))?,
-        ];
-        let compiled = run(CompileStage::Compile, "compile", "forms", &compile_args)?;
-        let (module, binary) = match compiled.decode::<(Atom, Atom, OwnedTerm, OwnedTerm)>() {
-            Ok((tag, module, binary, _warnings)) if tag.as_str() == "ok" => (module, binary),
-            _ => match compiled.decode::<(Atom, OwnedTerm, OwnedTerm)>() {
-                Ok((tag, errors, warnings)) if tag.as_str() == "error" => {
+        let options = ["binary", "return_errors", "return_warnings"]
+            .map(|option| OwnedTerm::from_atom(Atom::known(option)))
+            .to_vec();
+        let compiled = run_lists(CompileStage::Compile, "compile", "forms", &[forms, options])?;
+        let (module, binary) = match tag_of(&compiled).as_deref() {
+            Some("ok") => match compiled.decode::<(Atom, Atom, OwnedTerm, OwnedTerm)>() {
+                Ok((_, module, binary, _warnings)) => (module, binary),
+                Err(_) => return Err(protocol(CompileStage::Compile, compiled)),
+            },
+            Some("error") => match compiled.decode::<(Atom, OwnedTerm, OwnedTerm)>() {
+                Ok((_, errors, warnings)) => {
                     return Err(CompileError::Compiler { errors, warnings });
                 }
-                _ => return Err(protocol(CompileStage::Compile, compiled)),
+                Err(_) => return Err(protocol(CompileStage::Compile, compiled)),
             },
+            _ => return Err(protocol(CompileStage::Compile, compiled)),
         };
 
         let load_args = [OwnedTerm::from_atom(module.clone()), binary];
         let loaded = run(CompileStage::Load, "erlang", "load_module", &load_args)?;
-        match loaded.decode::<(Atom, OwnedTerm)>() {
-            Ok((tag, name))
-                if tag.as_str() == "module" && name.as_atom() == Some(module.clone()) =>
-            {
-                Ok(module)
-            }
-            Ok((tag, _)) if tag.as_str() == "error" => Err(CompileError::Load { reply: loaded }),
+        match (
+            tag_of(&loaded).as_deref(),
+            loaded.decode::<(Atom, OwnedTerm)>(),
+        ) {
+            (Some("module"), Ok((_, name))) if name.as_atom() == Some(module.clone()) => Ok(module),
+            (Some("error"), _) => Err(CompileError::Load { reply: loaded }),
             _ => Err(protocol(CompileStage::Load, loaded)),
         }
     }
@@ -183,6 +185,23 @@ impl Node {
                 source: EvalError::VmStopped,
             })?
     }
+}
+
+/// The first element of a tagged tuple reply, such as `ok` or `error`.
+fn tag_of(reply: &OwnedTerm) -> Option<String> {
+    for arity in 2..=4 {
+        let tag = match arity {
+            2 => reply.decode::<(Atom, OwnedTerm)>().map(|t| t.0),
+            3 => reply.decode::<(Atom, OwnedTerm, OwnedTerm)>().map(|t| t.0),
+            _ => reply
+                .decode::<(Atom, OwnedTerm, OwnedTerm, OwnedTerm)>()
+                .map(|t| t.0),
+        };
+        if let Ok(tag) = tag {
+            return Some(tag.as_str().to_owned());
+        }
+    }
+    None
 }
 
 /// Splits scanned tokens into forms, each ending with its `{dot, Anno}` token.

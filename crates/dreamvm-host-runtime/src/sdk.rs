@@ -5230,6 +5230,10 @@ pub struct VmConfig {
     #[cfg(feature = "beam")]
     library_dirs: Vec<std::path::PathBuf>,
     #[cfg(feature = "beam")]
+    init_flags: Vec<(Atom, Vec<String>)>,
+    #[cfg(feature = "beam")]
+    plain_arguments: Vec<String>,
+    #[cfg(feature = "beam")]
     runtime_bundle: Option<RuntimeBundle>,
     #[cfg(feature = "beam")]
     app_bundle: Option<ApplicationBundle>,
@@ -5251,6 +5255,10 @@ impl VmConfig {
             child_commands: None,
             #[cfg(feature = "beam")]
             library_dirs: Vec::new(),
+            #[cfg(feature = "beam")]
+            init_flags: Vec::new(),
+            #[cfg(feature = "beam")]
+            plain_arguments: Vec::new(),
             #[cfg(feature = "beam")]
             runtime_bundle: None,
             #[cfg(feature = "beam")]
@@ -5362,6 +5370,33 @@ impl VmConfig {
         self
     }
 
+    /// Adds a user flag, like `-flag value...` on the `erl` command line, which
+    /// `init:get_argument(flag)` returns. Repeated flags keep their order.
+    #[cfg(feature = "beam")]
+    #[must_use]
+    pub fn argument<I, V>(mut self, flag: Atom, values: I) -> Self
+    where
+        I: IntoIterator<Item = V>,
+        V: Into<String>,
+    {
+        self.init_flags
+            .push((flag, values.into_iter().map(Into::into).collect()));
+        self
+    }
+
+    /// Sets the plain arguments, like those after `-extra` on the `erl` command
+    /// line, which `init:get_plain_arguments()` returns.
+    #[cfg(feature = "beam")]
+    #[must_use]
+    pub fn plain_arguments<I, V>(mut self, arguments: I) -> Self
+    where
+        I: IntoIterator<Item = V>,
+        V: Into<String>,
+    {
+        self.plain_arguments = arguments.into_iter().map(Into::into).collect();
+        self
+    }
+
     /// Attaches a packed [`RuntimeBundle`] (`feature = "beam"`).
     #[cfg(feature = "beam")]
     #[must_use]
@@ -5452,12 +5487,54 @@ pub struct LimitError {
     pub max: u64,
 }
 
+/// Starts and registers the embedded `init` surrogate before any user code
+/// runs; an embedded VM does not boot OTP's own `init`.
+#[cfg(feature = "beam")]
+fn start_host_init(
+    node: &Node,
+    (flags, plain): (Vec<(Atom, Vec<String>)>, Vec<String>),
+) -> Result<ProcessHandle, BootError> {
+    let charlist = |s: &String| {
+        s.chars()
+            .map(|c| i64::from(u32::from(c)))
+            .collect::<Vec<i64>>()
+    };
+    let flags: Vec<(Atom, Vec<Vec<i64>>)> = flags
+        .iter()
+        .map(|(flag, values)| (flag.clone(), values.iter().map(charlist).collect()))
+        .collect();
+    let plain: Vec<Vec<i64>> = plain.iter().map(charlist).collect();
+    let failed = |detail: String| {
+        BootError::Beam(Box::new(BeamBootError::new(
+            BeamBootStage::RuntimeService,
+            detail,
+        )))
+    };
+    let args = [
+        OwnedTerm::encode(&flags).map_err(|e| failed(format!("init arguments: {e}")))?,
+        OwnedTerm::encode(&plain).map_err(|e| failed(format!("init plain arguments: {e}")))?,
+    ];
+    let (_, pid): (Atom, Pid) = node
+        .eval_blocking::<OwnedTerm, (Atom, Pid)>(
+            "dreamvm_host_init",
+            "start",
+            &args,
+            Duration::from_secs(5),
+        )
+        .map_err(|e| failed(format!("init surrogate did not start: {e}")))?;
+    node.try_assume_pid_scope(&pid)
+        .map_err(|e| failed(format!("init surrogate pid: {e}")))
+}
+
 /// Owned embedded DREAM virtual machine.
 pub struct Vm {
     core: Option<CoreVm>,
     node: Node,
     #[cfg(feature = "beam")]
     _native_children: Option<Arc<crate::native_children::NativeChildHost>>,
+    /// The embedded `init` surrogate, which outlives every other process.
+    #[cfg(feature = "beam")]
+    host_init: Option<ProcessHandle>,
     _child_cleanup: Option<ChildCommandGuard>,
 }
 
@@ -5508,6 +5585,11 @@ impl Vm {
 
         #[cfg(feature = "beam")]
         let runs_beam = !config.force_native_only;
+        #[cfg(feature = "beam")]
+        let init_arguments = (
+            std::mem::take(&mut config.init_flags),
+            std::mem::take(&mut config.plain_arguments),
+        );
         let core_vm = if config.force_native_only {
             CoreVm::start_native(config.core)?
         } else {
@@ -5519,7 +5601,15 @@ impl Vm {
             max_threads,
             shutdown_track: Arc::new(VmShutdownTrack::new(drain_timeout)),
         };
+        #[cfg(feature = "beam")]
+        let host_init = if runs_beam {
+            Some(start_host_init(&node, init_arguments)?)
+        } else {
+            None
+        };
         Ok(Self {
+            #[cfg(feature = "beam")]
+            host_init,
             core: Some(core_vm),
             #[cfg(feature = "beam")]
             _native_children: runs_beam
@@ -5639,7 +5729,16 @@ impl Vm {
             }
         }
 
+        // OTP's init stops last; it traps exits, so it is killed.
+        #[cfg(feature = "beam")]
+        if let Some(init) = self.host_init.take() {
+            let _ = init.exit("kill");
+        }
         self._child_cleanup.take();
+        if let Some(status) = self.node.core.inner.halted() {
+            drop(self.core.take());
+            return ShutdownOutcome::Halted { status };
+        }
         if let Some(core) = self.core.take() {
             if graceful {
                 let out = core.stop();

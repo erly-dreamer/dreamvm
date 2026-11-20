@@ -654,6 +654,17 @@ the VM. Startup does not construct a temporary low-level `dreamvm::Vm`, create
 a disposable current-thread runtime, or require a helper thread merely to drop
 one.
 
+A BEAM-capable embedded VM starts the `dreamvm_host_init` support module
+(`sources/dreamvm_host_init.erl`) as `init` before any user code, because it
+does not boot OTP's `init`. It answers the arguments, status, and
+`notify_when_started` requests of OTP's init protocol from
+`VmConfig::argument` and `plain_arguments`; core-exec already answers
+`script_id`, `fetch_loaded`, `ensure_loaded`, and the config-fd calls
+natively. A stop request calls `'__dreamvm_host':halt_vm/1`, whose host thread
+stops the VM at once and records the status that `Vm::stop` reports as
+`ShutdownOutcome::Halted`. The CLI boots OTP's real `init` and never loads
+this module. Support modules are listed once in `support_modules.rs`.
+
 `VmConfig::process_limit` sets one checked live-process ceiling for the VM.
 BEAM processes, async/thread/fiber process homes, and scheduler-owned helpers
 all consume that shared budget; sibling scheduler tables do not receive
