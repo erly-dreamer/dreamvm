@@ -25,7 +25,9 @@ The process-owned service call uses the caller's pid and mailbox with a
 monitor-alias request. The retained service forwards the same request without
 blocking its mailbox: it takes the caller's reply handle, returns
 `TypedCallReply::NoReply`, and answers through `Node::reply` once the counter
-has replied. Both operations use the same request contract. Their timeouts
+has replied. This is OTP's `gen_server` idiom of returning `{noreply, State}`
+and answering later with `gen_server:reply/2`. Both operations use the same
+request contract. Their timeouts
 start after registry resolution and cover admission, send, and reply waiting.
 Timeout or dropping an admitted wait cleans up the request while keeping the
 caller alive; the target service continues accepted work. Thread bodies use

@@ -375,8 +375,9 @@ impl TypedGenServer for RetainingService {
 impl HandleCall<GetCount> for RetainingService {
     /// Forward the request to the counter without blocking this service: take
     /// the caller's reply handle, return `NoReply`, and answer from a helper
-    /// thread once the counter replies. The service keeps handling its
-    /// mailbox meanwhile.
+    /// thread once the counter replies. This is OTP's `{noreply, State}` plus
+    /// `gen_server:reply/2` idiom; the service keeps handling its mailbox
+    /// meanwhile.
     fn handle_call(
         &mut self,
         request: GetCount,
