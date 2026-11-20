@@ -277,6 +277,18 @@ pub static ORACLE_STDLIB_BIF_TABLE: &[CoreBifEntry] = &[
     },
     CoreBifEntry {
         module: "binary",
+        name: "longest_common_prefix",
+        arity: 1,
+        func: cbif_binary_longest_common_prefix_1,
+    },
+    CoreBifEntry {
+        module: "binary",
+        name: "longest_common_suffix",
+        arity: 1,
+        func: cbif_binary_longest_common_suffix_1,
+    },
+    CoreBifEntry {
+        module: "binary",
         name: "split",
         arity: 2,
         func: cbif_binary_split_2,
@@ -1521,6 +1533,56 @@ fn cbif_binary_last_1<'call>(
         return BifRet::err(BifErr::BadArg);
     };
     BifRet::ok(BifVal::small(b as i64))
+}
+
+fn cbif_binary_longest_common_prefix_1<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    longest_common_impl(env, args[0].raw(), false)
+}
+
+fn cbif_binary_longest_common_suffix_1<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    longest_common_impl(env, args[0].raw(), true)
+}
+
+/// The byte length shared at the start (or, for `suffix`, the end) of every binary
+/// in a non-empty proper list (`start_longest_common` in erl_bif_binary.c).
+fn longest_common_impl<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    list: RawWord,
+    suffix: bool,
+) -> BifRet<'call> {
+    let Some(items) = read_proper_list_words(&env.ctx.heap, list) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    let mut bins = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(bytes) = read_whole_binary_bytes(&env.ctx.heap, item) else {
+            return BifRet::err(BifErr::BadArg);
+        };
+        bins.push(bytes);
+    }
+    let Some((first, rest)) = bins.split_first() else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    let common = rest.iter().fold(first.len(), |len, other| {
+        let shared = if suffix {
+            first
+                .iter()
+                .rev()
+                .zip(other.iter().rev())
+                .take_while(|(a, b)| a == b)
+                .count()
+        } else {
+            first.iter().zip(other).take_while(|(a, b)| a == b).count()
+        };
+        len.min(shared)
+    });
+    BifRet::ok(BifVal::small(common as i64))
 }
 
 fn cbif_binary_at_2<'call>(

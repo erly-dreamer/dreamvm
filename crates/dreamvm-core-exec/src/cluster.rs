@@ -1723,10 +1723,11 @@ pub fn try_eval_kernel_bif<'code>(
                     let opt_name = env
                         .atoms
                         .and_then(|a| opt.as_atom().and_then(|id| a.resolve(id)));
+                    // The last of `reply` and `explicit_unalias` wins (`alias_1` in bif.c).
                     match opt_name.as_deref() {
                         Some("reply") => reply_only = true,
                         Some("priority") => priority = true,
-                        Some("explicit_unalias") => {}
+                        Some("explicit_unalias") => reply_only = false,
                         _ => {
                             return Some(Err(raise_beam_error(
                                 env,
