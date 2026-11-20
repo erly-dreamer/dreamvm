@@ -91,11 +91,19 @@ impl CoreJitBackend for CraneliftCoreJitBackend {
     }
 }
 
+/// Capacity limits selected by `erl +P` and `+t`.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct CoreVmLimits {
+    pub process: dreamvm_core_actor::ProcessLimit,
+    pub atom: dreamvm_core_word::AtomLimit,
+}
+
 pub(crate) fn build_core_vm_configured(
     mode: CoreEngineMode,
     schedulers_total: usize,
     schedulers_online: usize,
     unicode_io: bool,
+    limits: CoreVmLimits,
 ) -> Result<CoreVm, String> {
     let total = schedulers_total.clamp(1, 1024);
     let online = schedulers_online.clamp(1, total);
@@ -106,6 +114,8 @@ pub(crate) fn build_core_vm_configured(
         max_turns: usize::MAX,
         unicode_io,
         seed: 0xC0DE_2905_2026,
+        process_limit: limits.process,
+        atom_limit: limits.atom,
     };
     let mut vm = CoreVm::with_config(cfg);
     // `dreamvm:spawn_native/2,3`; `install_core_vm_subsystems` attaches its Rust host.
@@ -1190,7 +1200,13 @@ fn run_cmd_on_core_vm_inner(
 
     let (sched_total, sched_online) = parse_schedulers_from_tokens_and_env(&[], true);
     let mut vm =
-        match build_core_vm_configured(mode, sched_total, sched_online, default_unicode_io()) {
+        match build_core_vm_configured(
+            mode,
+            sched_total,
+            sched_online,
+            default_unicode_io(),
+            CoreVmLimits::default(),
+        ) {
             Ok(v) => v,
             Err(err) => {
                 eprintln!("error: {err}");

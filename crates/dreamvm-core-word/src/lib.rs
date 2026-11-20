@@ -667,14 +667,100 @@ impl NodeIdentityTable {
     }
 }
 
+/// Atom-table capacity selected by `erl +t`.
+///
+/// OTP validates the request in `erl_init.c` against `MIN_ATOM_TABLE_SIZE` and
+/// `MAX_ATOM_TABLE_SIZE` (`atom.h`) and reports it unchanged as
+/// `erlang:system_info(atom_limit)`. The index table behind it (`index_put_entry` in
+/// `index.c`) grows in pages of `INDEX_PAGE_SIZE` entries and checks the limit only when
+/// it needs a new page, so the table actually holds the limit rounded up to a whole page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AtomLimit(u32);
+
+impl AtomLimit {
+    /// `MIN_ATOM_TABLE_SIZE`.
+    pub const MIN_REQUEST: u64 = 8_192;
+    /// `MAX_ATOM_TABLE_SIZE` on 64-bit targets.
+    pub const MAX_REQUEST: u64 = (1 << 31) - 1;
+    /// `ATOM_LIMIT`.
+    pub const DEFAULT: Self = Self(1 << 20);
+    /// `INDEX_PAGE_SIZE`.
+    const PAGE: u64 = 1 << 10;
+
+    /// Returns the limit for a `+t` request, or `None` when `erl` would reject it with
+    /// `bad atom table size`.
+    #[must_use]
+    pub const fn from_request(requested: u64) -> Option<Self> {
+        if requested < Self::MIN_REQUEST || requested > Self::MAX_REQUEST {
+            return None;
+        }
+        Some(Self(requested as u32))
+    }
+
+    /// `erlang:system_info(atom_limit)`.
+    #[must_use]
+    pub const fn reported(self) -> u32 {
+        self.0
+    }
+
+    /// The number of atoms the table can hold.
+    #[must_use]
+    pub const fn capacity(self) -> u64 {
+        (self.0 as u64).div_ceil(Self::PAGE) * Self::PAGE
+    }
+}
+
+impl Default for AtomLimit {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+/// A new atom did not fit in the atom table.
+///
+/// OTP has no exception for this: `index_put_entry` calls `erts_exit`, which prints
+/// [`Self::erts_exit_message`] and stops the VM with exit status 1.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AtomTableFull {
+    pub limit: u32,
+}
+
+impl AtomTableFull {
+    /// The exact stderr bytes OTP writes; Unix `erts_printf` adds the carriage return.
+    #[must_use]
+    pub fn erts_exit_message(self) -> String {
+        format!("no more index entries in atom_tab (max={})\r\n", self.limit)
+    }
+}
+
 /// Append-only VM-global atom interner pre-populated with bootstrap atoms `1..=27`.
+///
+/// [`Self::try_intern`] creates atoms named by BEAM code or external input and enforces
+/// the [`AtomLimit`]. [`Self::intern`] is for names the VM itself defines; OTP creates
+/// those at boot, so they never exhaust the table, and DREAM admits them past the limit.
 pub struct AtomTable {
     inner: RwLock<AtomTableInner>,
+    limit: AtomLimit,
 }
 
 struct AtomTableInner {
     by_id: Vec<String>,
     by_str: HashMap<String, u32>,
+}
+
+impl AtomTableInner {
+    /// Atoms excluding the reserved index `0`.
+    fn count(&self) -> usize {
+        self.by_id.len() - 1
+    }
+
+    fn insert(&mut self, name: &str) -> u32 {
+        let id = self.by_id.len() as u32;
+        let owned = name.to_owned();
+        self.by_id.push(owned.clone());
+        self.by_str.insert(owned, id);
+        id
+    }
 }
 
 impl Default for AtomTable {
@@ -716,6 +802,10 @@ const BOOTSTRAP_ATOMS: [&str; 28] = [
 
 impl AtomTable {
     pub fn with_bootstrap() -> Self {
+        Self::with_limit(AtomLimit::DEFAULT)
+    }
+
+    pub fn with_limit(limit: AtomLimit) -> Self {
         let mut by_id = Vec::with_capacity(BOOTSTRAP_ATOMS.len() + 64);
         let mut by_str = HashMap::with_capacity(BOOTSTRAP_ATOMS.len() + 64);
         for (idx, &name) in BOOTSTRAP_ATOMS.iter().enumerate() {
@@ -726,9 +816,11 @@ impl AtomTable {
         }
         Self {
             inner: RwLock::new(AtomTableInner { by_id, by_str }),
+            limit,
         }
     }
 
+    /// Interns a VM-defined name without consulting the [`AtomLimit`].
     pub fn intern(&self, name: &str) -> u32 {
         if let Some(&id) = self.inner.read().unwrap().by_str.get(name) {
             return id;
@@ -737,11 +829,42 @@ impl AtomTable {
         if let Some(&id) = guard.by_str.get(name) {
             return id;
         }
-        let id = guard.by_id.len() as u32;
-        let owned = name.to_owned();
-        guard.by_id.push(owned.clone());
-        guard.by_str.insert(owned, id);
-        id
+        guard.insert(name)
+    }
+
+    /// Interns a name chosen by BEAM code or external input, failing when a new atom
+    /// would exceed the table's capacity.
+    #[inline]
+    pub fn try_intern(&self, name: &str) -> Result<u32, AtomTableFull> {
+        if let Some(&id) = self.inner.read().unwrap().by_str.get(name) {
+            return Ok(id);
+        }
+        self.try_insert(name)
+    }
+
+    #[cold]
+    fn try_insert(&self, name: &str) -> Result<u32, AtomTableFull> {
+        let mut guard = self.inner.write().unwrap();
+        if let Some(&id) = guard.by_str.get(name) {
+            return Ok(id);
+        }
+        if guard.count() as u64 >= self.limit.capacity() {
+            return Err(AtomTableFull {
+                limit: self.limit.reported(),
+            });
+        }
+        Ok(guard.insert(name))
+    }
+
+    #[must_use]
+    pub fn limit(&self) -> AtomLimit {
+        self.limit
+    }
+
+    /// `erlang:system_info(atom_count)`.
+    #[must_use]
+    pub fn count(&self) -> usize {
+        self.inner.read().unwrap().count()
     }
 
     pub fn resolve(&self, id: u32) -> Option<String> {

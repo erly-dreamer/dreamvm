@@ -83,22 +83,18 @@
 //!
 //! Synchronous and almost entirely sans-I/O. [`DreamToml::parse`] and the
 //! `collect_*` helpers perform no file I/O; callers read the bytes and pass
-//! them in. [`Releases::read`] and [`read_memory_limit`] provide synchronous filesystem
+//! them in. [`Releases::read`] provides synchronous filesystem
 //! discovery. The CLI owns configuration file
 //! and descriptor loading. No async runtime is used: parsing and resolution
 //! happen once during VM startup.
 
 #![forbid(unsafe_code)]
 
-mod cgroup;
 mod releases;
 mod seed;
 mod vm_args;
 mod vm_config;
 
-pub use cgroup::{
-    MemoryLimit, advisory_atom_table_size, advisory_max_processes, read_memory_limit,
-};
 pub use releases::{AppEntry, ReleaseEntry, ReleaseStatus, Releases, ReleasesError};
 pub use seed::{
     EnvTuple, collect_env_tuples_from_app, collect_env_tuples_from_sys_config, kernel_env_value,

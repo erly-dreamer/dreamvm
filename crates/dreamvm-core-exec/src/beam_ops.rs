@@ -1256,6 +1256,24 @@ pub fn try_eval_core_bif_ic(
     }
 }
 
+/// OTP's `index_put_entry` (`index.c`) calls `erts_exit` when a new atom does not fit:
+/// it prints `no more index entries in atom_tab (max=Limit)` and stops the VM with
+/// status 1. The calling process does not run again.
+pub(crate) fn halt_atom_table_full(env: &mut InterpTurnEnv<'_, '_>, pc: usize) -> TurnOutcome {
+    if let (Some(atoms), Some(cs)) = (env.atoms, env.code_server) {
+        let full = dreamvm_core_word::AtomTableFull {
+            limit: atoms.limit().reported(),
+        };
+        cs.write_host_output(true, full.erts_exit_message().as_bytes());
+    }
+    *env.pc = pc as u32;
+    *env.reductions_left = 0;
+    TurnOutcome {
+        kind: dreamvm_core_actor::TurnKind::Trap,
+        payload: dreamvm_core_code::pack_halt_trap_payload(1),
+    }
+}
+
 pub fn bif_err_to_reason_word(
     env: &mut InterpTurnEnv<'_, '_>,
     err: BifErr,
@@ -1266,7 +1284,9 @@ pub fn bif_err_to_reason_word(
         BifErr::BadKey => alloc_tuple_gc(env, &[RawWord::atom(ATOM_BADKEY), culprit]),
         BifErr::BadArity => RawWord::atom(ATOM_BADARITY),
         BifErr::BadArith => RawWord::atom(ATOM_BADARITH),
-        BifErr::SystemLimit => {
+        // Atom-creating BIFs are never guards, and their call sites halt the VM on
+        // `AtomTableFull` before building a reason.
+        BifErr::SystemLimit | BifErr::AtomTableFull => {
             let sys_atom = env
                 .atoms
                 .map(|a| a.intern("system_limit"))
@@ -3034,6 +3054,7 @@ fn raise_core_bif_failure(
     arity_u: usize,
 ) -> Result<Option<usize>, TurnOutcome> {
     match failure {
+        CoreBifFailure::Fast(BifErr::AtomTableFull, _) => Err(halt_atom_table_full(env, pc)),
         CoreBifFailure::Fast(err, culprit) => {
             let base = env.saved_words.len();
             env.saved_words.extend_from_slice(&args_copy[..arity_u]);
@@ -3150,6 +3171,10 @@ pub fn eval_nif_start_with_kernel(
                 return Err(TurnOutcome::fault(FAULT_MAX_HEAP_KILLED));
             }
             finish_bif_call_return(env, pc, *reds, val, true, kctx)
+        }
+        Err(CoreBifFailure::Fast(BifErr::AtomTableFull, _)) => {
+            *reds = 0;
+            Err(halt_atom_table_full(env, pc))
         }
         Err(CoreBifFailure::Fast(err, culprit)) => {
             let base = env.saved_words.len();
@@ -6286,6 +6311,9 @@ fn eval_binary_to_term_core(
                 dreamvm_etf::core_wire::CoreEtfErr::SystemLimit => {
                     Err((BifErr::SystemLimit, RawWord::nil()))
                 }
+                dreamvm_etf::core_wire::CoreEtfErr::AtomTableFull => {
+                    Err((BifErr::AtomTableFull, RawWord::nil()))
+                }
                 _ => Err((BifErr::BadArg, RawWord::nil())),
             }
         }
@@ -7147,16 +7175,14 @@ fn eval_system_info(
         "ethread_used_tse" => RawWord::small(0),
         "port_limit" | "ets_limit" => RawWord::small(65_536),
         "ets_count" => RawWord::small(0),
-        "process_count" => RawWord::small(kctx.map_or(1, |k| {
-            k.dir
-                .live_actors
-                .load(core::sync::atomic::Ordering::Acquire)
-                .max(1) as i64
-        })),
-        "process_limit" | "atom_limit" | "outstanding_system_requests_limit" => {
-            RawWord::small(1_048_576)
-        }
-        "atom_count" => RawWord::small(atoms.with_read_slice(|s| s.len().saturating_sub(1)) as i64),
+        "process_count" => RawWord::small(kctx.map_or(1, |k| k.dir.process_count().max(1) as i64)),
+        "process_limit" => RawWord::small(i64::from(kctx.map_or(
+            dreamvm_core_actor::ProcessLimit::DEFAULT.reported(),
+            |k| k.dir.process_limit().reported(),
+        ))),
+        "atom_limit" => RawWord::small(i64::from(atoms.limit().reported())),
+        "outstanding_system_requests_limit" => RawWord::small(1_048_576),
+        "atom_count" => RawWord::small(atoms.count() as i64),
         "dist_buf_busy_limit" => RawWord::small(1_048_576),
         "backtrace_depth" => RawWord::small(env.code_server.map_or(8, |cs| {
             i64::from(
@@ -8484,9 +8510,16 @@ fn eval_load_binary_bif(
             RawWord::atom(ATOM_BADARG),
         ));
     };
-    let Ok(loaded) = dreamvm_core_code::beam_loader::load_beam_module(&bytes, atoms) else {
-        let badfile = RawWord::atom(atoms.intern("badfile"));
-        return Ok(alloc_tuple_gc(env, &[RawWord::atom(ATOM_ERROR), badfile]));
+    let loaded = match dreamvm_core_code::beam_loader::load_beam_module(&bytes, atoms) {
+        Ok(loaded) => loaded,
+        Err(dreamvm_core_code::beam_loader::BeamLoadError::AtomTableFull(_)) => {
+            *reds = 0;
+            return Err(Err(halt_atom_table_full(env, pc)));
+        }
+        Err(_) => {
+            let badfile = RawWord::atom(atoms.intern("badfile"));
+            return Ok(alloc_tuple_gc(env, &[RawWord::atom(ATOM_ERROR), badfile]));
+        }
     };
     if loaded.name_atom != mod_atom {
         let badfile = RawWord::atom(atoms.intern("badfile"));
@@ -8549,9 +8582,15 @@ fn eval_prepare_loading_bif(
             RawWord::atom(ATOM_BADARG),
         ));
     };
-    let Ok(loaded) = dreamvm_core_code::beam_loader::load_beam_module(&bytes, atoms) else {
-        let badfile = RawWord::atom(atoms.intern("badfile"));
-        return Ok(alloc_tuple_gc(env, &[RawWord::atom(ATOM_ERROR), badfile]));
+    let loaded = match dreamvm_core_code::beam_loader::load_beam_module(&bytes, atoms) {
+        Ok(loaded) => loaded,
+        Err(dreamvm_core_code::beam_loader::BeamLoadError::AtomTableFull(_)) => {
+            return Err(Err(halt_atom_table_full(env, pc)));
+        }
+        Err(_) => {
+            let badfile = RawWord::atom(atoms.intern("badfile"));
+            return Ok(alloc_tuple_gc(env, &[RawWord::atom(ATOM_ERROR), badfile]));
+        }
     };
     if loaded.name_atom != mod_atom {
         let badfile = RawWord::atom(atoms.intern("badfile"));
@@ -9004,6 +9043,106 @@ fn report_loader_file_error(
     );
     let _ = crate::cluster::emit_beam_send_with_opts(
         env, kctx, target_w, event_tup, false, false, false,
+    );
+}
+
+/// Sends an emulator error event to the system logger, like OTP's
+/// `erts_send_error_to_logger_str` (`utils.c`):
+/// `{log, error, "~s~n", [Text], #{error_logger => #{emulator => true, tag => error},
+/// gl => GL, pid => Self, time => SystemTimeUs}}`.
+pub(crate) fn report_emulator_error(
+    env: &mut InterpTurnEnv<'_, '_>,
+    kctx: &mut KernelTurnCtx<'_>,
+    text: &str,
+) {
+    let Some(atoms) = env.atoms else {
+        return;
+    };
+    let configured = env.code_server.map_or(0, |cs| {
+        cs.system_logger.load(core::sync::atomic::Ordering::Acquire)
+    });
+    let logger_atom = atoms.intern("logger");
+    let target = match RawWord(configured) {
+        _ if configured == 0 => kctx.dir.whereis_name(logger_atom),
+        w if w.as_pid().is_some() => Some(w),
+        w => w.as_atom().and_then(|name| kctx.dir.whereis_name(name)),
+    };
+    let Some(target) = target else {
+        return;
+    };
+    let gl = env
+        .cold_suspended
+        .as_ref()
+        .and_then(|c| c.group_leader)
+        .or_else(|| {
+            kctx.dir
+                .whereis_name(atoms.intern("user"))
+                .or_else(|| kctx.dir.whereis_name(atoms.intern("init")))
+        })
+        .unwrap_or(env.self_pid);
+    let time_us = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_micros()).unwrap_or(i64::MAX));
+
+    // Every boxed intermediate stays in `saved_words` until the last allocation that
+    // could collect it; the `alloc_*_gc` helpers root only their own arguments.
+    let base = env.saved_words.len();
+    env.saved_words.push(gl);
+    let error_logger = alloc_flatmap_gc(
+        env,
+        &[
+            (
+                RawWord::atom(atoms.intern("emulator")),
+                RawWord::atom(ATOM_TRUE),
+            ),
+            (RawWord::atom(atoms.intern("tag")), RawWord::atom(ATOM_ERROR)),
+        ],
+    );
+    env.saved_words.push(error_logger);
+    let time_w = alloc_i64_gc(env, time_us);
+    env.saved_words.push(time_w);
+    let format = alloc_charlist_gc(env, "~s~n");
+    env.saved_words.push(format);
+    let text_w = alloc_charlist_gc(env, text);
+    let args = alloc_cons_gc(env, text_w, RawWord::nil());
+    env.saved_words.push(args);
+    let rooted = |env: &InterpTurnEnv<'_, '_>, i: usize| {
+        env.saved_words
+            .get(base + i)
+            .copied()
+            .unwrap_or(RawWord::nil())
+    };
+    let meta_pairs = [
+        (
+            RawWord::atom(atoms.intern("error_logger")),
+            rooted(env, 1),
+        ),
+        (RawWord::atom(atoms.intern("gl")), rooted(env, 0)),
+        (RawWord::atom(atoms.intern("pid")), env.self_pid),
+        (RawWord::atom(atoms.intern("time")), rooted(env, 2)),
+    ];
+    let meta = alloc_flatmap_gc(env, &meta_pairs);
+    let format = rooted(env, 3);
+    let args = rooted(env, 4);
+    env.saved_words.truncate(base);
+    let event = alloc_tuple_gc(
+        env,
+        &[
+            RawWord::atom(atoms.intern("log")),
+            RawWord::atom(ATOM_ERROR),
+            format,
+            args,
+            meta,
+        ],
+    );
+    let _ = crate::cluster::emit_beam_send_with_opts(
+        env,
+        Some(kctx),
+        target,
+        event,
+        false,
+        false,
+        false,
     );
 }
 

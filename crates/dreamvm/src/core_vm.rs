@@ -156,6 +156,10 @@ pub struct CoreVmConfig {
     pub unicode_io: bool,
     /// Deterministic scheduler PRNG seed.
     pub seed: u64,
+    /// Process-table capacity (`erl +P`). Spawning past it raises `system_limit`.
+    pub process_limit: dreamvm_core_actor::ProcessLimit,
+    /// Atom-table capacity (`erl +t`). A new atom past it stops the VM with status 1.
+    pub atom_limit: dreamvm_core_word::AtomLimit,
 }
 
 impl Default for CoreVmConfig {
@@ -168,6 +172,8 @@ impl Default for CoreVmConfig {
             max_turns: 2_000_000,
             unicode_io: host_locale_is_utf8(),
             seed: 0xC0DE_2905_2026,
+            process_limit: dreamvm_core_actor::ProcessLimit::DEFAULT,
+            atom_limit: dreamvm_core_word::AtomLimit::DEFAULT,
         }
     }
 }
@@ -289,7 +295,7 @@ impl CoreVm {
     #[must_use]
     pub fn with_config(config: CoreVmConfig) -> Self {
         let _ = retain_core_bif_registrations();
-        let atoms = Arc::new(AtomTable::with_bootstrap());
+        let atoms = Arc::new(AtomTable::with_limit(config.atom_limit));
         let code_path = Arc::new(RwLock::new(CodePath::new()));
         let mut cs = CodeServer::new();
         cs.printable_range_unicode
@@ -324,6 +330,7 @@ impl CoreVm {
             let d = Arc::clone(&sim.dir);
             (CoreClusterBackend::Single(sim), d)
         };
+        dir.set_process_limit(config.process_limit);
         install_ets_host_hooks(&ets_registry, &dir, &atoms, &shared_lits, sched_count);
 
         let file_registry = Arc::new(dreamvm_bif_file::core_file::CoreFileRegistry::new());
@@ -3489,6 +3496,7 @@ mod tests {
             max_turns: 20_000,
             unicode_io: true,
             seed: 0xC0DE_2905_2026,
+            ..CoreVmConfig::default()
         });
         vm.enable_real_time_clock();
         vm.configure_code_path(otp_code_path());

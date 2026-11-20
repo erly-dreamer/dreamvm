@@ -64,6 +64,8 @@ pub enum BeamLoadError {
     RecordChunk(&'static str),
     MissingLocalRecordDefinition(String),
     DebugInfoChunk(crate::debug_info::DebugInfoChunkError),
+    /// The module named a new atom and the atom table is full. OTP stops the VM here.
+    AtomTableFull(dreamvm_core_word::AtomTableFull),
 }
 
 impl From<BeamError> for BeamLoadError {
@@ -189,6 +191,13 @@ pub fn load_beam_module(bytes: &[u8], atoms: &AtomTable) -> Result<CodeModule, B
         },
     )?;
 
+    // OTP's `beam_file.c` puts every atom-chunk entry into the atom table before the
+    // code is lowered, so later lookups by name only find existing atoms.
+    for atom in parsed.atoms() {
+        atoms
+            .try_intern(atom.as_str())
+            .map_err(BeamLoadError::AtomTableFull)?;
+    }
     let mod_atom = atoms.intern(disasm.module.as_str());
 
     // Pass 1: Compute exact 1-word-per-PC addresses for every `label` in the module.
@@ -960,7 +969,12 @@ impl<'a> LowerCtx<'a> {
             Term::Integer(i) => Ok(self.alloc_lit_i64(*i as i64)),
             Term::BigInt(b) => Ok(self.alloc_lit_bigint(b.sign == Sign::Negative, &b.digits)),
             Term::Float(ef) => Ok(self.alloc_lit_float(ef.value())),
-            Term::Atom(a) => Ok(RawWord::atom(self.atoms.intern(a.as_str()))),
+            // Literal-chunk atoms need not appear in the atom chunk.
+            Term::Atom(a) => self
+                .atoms
+                .try_intern(a.as_str())
+                .map(RawWord::atom)
+                .map_err(BeamLoadError::AtomTableFull),
             Term::Nil => Ok(RawWord::nil()),
             Term::Tuple(elems) => {
                 if elems.is_empty() {
@@ -3034,7 +3048,11 @@ impl<'a> LowerCtx<'a> {
                 Term::SmallInteger(u) => Ok(RawWord::small(*u as i64)),
                 Term::Integer(i) => Ok(RawWord::small(*i as i64)),
                 Term::BigInt(b) => Ok(RawWord::small(try_bigint_to_i61(b)?)),
-                Term::Atom(a) => Ok(RawWord::atom(self.atoms.intern(a.as_str()))),
+                Term::Atom(a) => self
+                    .atoms
+                    .try_intern(a.as_str())
+                    .map(RawWord::atom)
+                    .map_err(BeamLoadError::AtomTableFull),
                 Term::Nil => Ok(RawWord::nil()),
                 Term::Tuple(e) if e.is_empty() => Ok(RawWord::EMPTY_TUPLE),
                 _ => Err(BeamLoadError::MalformedOperand {

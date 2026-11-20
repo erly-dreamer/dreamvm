@@ -189,6 +189,8 @@ pub enum EtfDecodeErr {
     UnsupportedTag(u8),
     UnknownCacheSlot(u16),
     BadFraming,
+    /// Decoding needed a new atom and the atom table is full. OTP stops the VM here.
+    AtomTableFull,
 }
 
 // ============================================================================
@@ -3250,7 +3252,9 @@ fn resolve_wire_atom(
             let atom_id = if safe {
                 lookup_atom_readonly(atoms, s).ok_or(EtfDecodeErr::BadArg)?
             } else {
-                atoms.intern(s)
+                atoms
+                    .try_intern(s)
+                    .map_err(|_| EtfDecodeErr::AtomTableFull)?
             };
             Ok((atom_id, s.to_owned()))
         }
@@ -3271,7 +3275,9 @@ fn resolve_wire_atom(
             let atom_id = if safe {
                 lookup_atom_readonly(atoms, &s).ok_or(EtfDecodeErr::BadArg)?
             } else {
-                atoms.intern(&s)
+                atoms
+                    .try_intern(&s)
+                    .map_err(|_| EtfDecodeErr::AtomTableFull)?
             };
             Ok((atom_id, s))
         }
@@ -3392,7 +3398,9 @@ fn decode_term_body_with_arena(
                 let atom_id = if opts.safe {
                     lookup_atom_readonly(atoms, s).ok_or(EtfDecodeErr::BadArg)?
                 } else {
-                    atoms.intern(s)
+                    atoms
+                    .try_intern(s)
+                    .map_err(|_| EtfDecodeErr::AtomTableFull)?
                 };
                 Some(RawWord::atom(atom_id))
             }
@@ -3416,7 +3424,9 @@ fn decode_term_body_with_arena(
                 let atom_id = if opts.safe {
                     lookup_atom_readonly(atoms, &s).ok_or(EtfDecodeErr::BadArg)?
                 } else {
-                    atoms.intern(&s)
+                    atoms
+                    .try_intern(&s)
+                    .map_err(|_| EtfDecodeErr::AtomTableFull)?
                 };
                 Some(RawWord::atom(atom_id))
             }
@@ -4439,7 +4449,9 @@ pub fn decode_dist_atom_cache_section(
             let atom_id = if safe {
                 lookup_atom_readonly(atoms, s).ok_or(EtfDecodeErr::BadArg)?
             } else {
-                atoms.intern(s)
+                atoms
+                    .try_intern(s)
+                    .map_err(|_| EtfDecodeErr::AtomTableFull)?
             };
             if let Some(slot) = in_cache.slots.get_mut(cix as usize) {
                 *slot = atom_id;

@@ -1262,12 +1262,73 @@ pub trait CoreSubsystemHooks: Send + Sync {
     }
 }
 
+/// Process-table capacity selected by `erl +P`.
+///
+/// OTP validates the request in `erl_init.c` (`+P` accepts
+/// `ERTS_MIN_PROCESSES..=ERTS_MAX_PROCESSES`), rounds it up to a power of two in
+/// `erts_ptab_init_table`, and reports it through `erts_ptab_max`, which hides the one
+/// reserved entry of a maximum-size table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProcessLimit {
+    table_size: u32,
+}
+
+impl ProcessLimit {
+    /// `ERTS_MIN_PROCESSES`: `ERTS_NO_OF_PIX_LOCKS` (`1 << 10`).
+    pub const MIN_REQUEST: u64 = 1 << 10;
+    /// `ERTS_MAX_PROCESSES`: `ERTS_PTAB_MAX_SIZE - 1`.
+    pub const MAX_REQUEST: u64 = (1 << 27) - 1;
+    const MAX_TABLE_SIZE: u32 = 1 << 27;
+    /// `ERTS_DEFAULT_MAX_PROCESSES` (`1 << 20`).
+    pub const DEFAULT: Self = Self { table_size: 1 << 20 };
+
+    /// Returns the limit for a `+P` request, or `None` when `erl` would reject it with
+    /// `bad number of processes`.
+    #[must_use]
+    pub const fn from_request(requested: u64) -> Option<Self> {
+        if requested < Self::MIN_REQUEST || requested > Self::MAX_REQUEST {
+            return None;
+        }
+        let rounded = requested.next_power_of_two();
+        let table_size = if rounded > Self::MAX_TABLE_SIZE as u64 {
+            Self::MAX_TABLE_SIZE
+        } else {
+            rounded as u32
+        };
+        Some(Self { table_size })
+    }
+
+    /// The number of processes that may exist at once.
+    #[must_use]
+    pub const fn table_size(self) -> u32 {
+        self.table_size
+    }
+
+    /// `erlang:system_info(process_limit)`.
+    #[must_use]
+    pub const fn reported(self) -> u32 {
+        if self.table_size == Self::MAX_TABLE_SIZE {
+            self.table_size - 1
+        } else {
+            self.table_size
+        }
+    }
+}
+
+impl Default for ProcessLimit {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
 /// Shared multi-scheduler generational `PidSlot` directory.
 pub struct PidSlotDirectory {
     pub shards: Vec<SchedulerShardDir>,
     online_schedulers: AtomicUsize,
     rr_cursor: AtomicUsize,
+    /// Reserved local process ids, including native Rust processes.
     pub live_actors: AtomicUsize,
+    process_limit: AtomicU32,
     pub atom_kill: u32,
     pub atom_killed: u32,
     pub atom_noproc: u32,
@@ -1302,6 +1363,7 @@ impl PidSlotDirectory {
             online_schedulers: AtomicUsize::new(count),
             rr_cursor: AtomicUsize::new(0),
             live_actors: AtomicUsize::new(0),
+            process_limit: AtomicU32::new(ProcessLimit::DEFAULT.table_size()),
             atom_kill,
             atom_killed,
             atom_noproc,
@@ -1515,16 +1577,72 @@ impl PidSlotDirectory {
         prev
     }
 
-    pub fn reserve_pid_round_robin(&self) -> (u16, RawWord, u32) {
-        let online = self.online_schedulers();
-        let sched_idx = self.rr_cursor.fetch_add(1, Ordering::Relaxed) % online;
-        self.reserve_pid_on(sched_idx as u16)
+    /// Selects the process-table capacity. Call it before the first spawn; lowering it
+    /// below [`Self::process_count`] only blocks further spawns.
+    pub fn set_process_limit(&self, limit: ProcessLimit) {
+        self.process_limit
+            .store(limit.table_size(), Ordering::Relaxed);
     }
 
+    /// The configured process-table capacity.
+    #[must_use]
+    pub fn process_limit(&self) -> ProcessLimit {
+        ProcessLimit {
+            table_size: self.process_limit.load(Ordering::Relaxed),
+        }
+    }
+
+    /// `erlang:system_info(process_count)`, clamped like `erts_ptab_count`.
+    #[must_use]
+    pub fn process_count(&self) -> usize {
+        let limit = self.process_limit();
+        let mut live = self.live_actors.load(Ordering::Acquire);
+        let mut max = limit.table_size() as usize;
+        if limit.reported() != limit.table_size() {
+            max -= 1;
+            live = live.saturating_sub(1);
+        }
+        live.min(max)
+    }
+
+    /// Reserves a pid for a new BEAM-visible or native process, or returns `None` when the
+    /// process table is full. OTP's `erts_ptab_new_element` admits the same way: increment
+    /// the count, then undo the increment when it exceeds the table size.
+    #[inline]
+    pub fn try_reserve_pid_round_robin(&self) -> Option<(u16, RawWord, u32)> {
+        let limit = self.process_limit.load(Ordering::Relaxed) as usize;
+        if self.live_actors.fetch_add(1, Ordering::AcqRel) >= limit {
+            self.live_actors.fetch_sub(1, Ordering::AcqRel);
+            return None;
+        }
+        Some(self.reserve_admitted_pid_on(self.next_round_robin_scheduler()))
+    }
+
+    /// Reserves a pid without consulting the process limit.
+    ///
+    /// Only VM-owned processes that OTP does not create through `erl_create_process`
+    /// with a caller to fail (boot roots, `-on_load` owners, test fixtures) use this.
+    /// The native Rust process homes in `dreamvm-host-runtime` still call it until they
+    /// report [`Self::try_reserve_pid_round_robin`] failures through their SDK error.
+    pub fn reserve_pid_round_robin(&self) -> (u16, RawWord, u32) {
+        self.reserve_pid_on(self.next_round_robin_scheduler())
+    }
+
+    /// Reserves a pid on `sched_id` without consulting the process limit.
     pub fn reserve_pid_on(&self, sched_id: u16) -> (u16, RawWord, u32) {
+        self.live_actors.fetch_add(1, Ordering::AcqRel);
+        self.reserve_admitted_pid_on(sched_id)
+    }
+
+    #[inline]
+    fn next_round_robin_scheduler(&self) -> u16 {
+        let online = self.online_schedulers();
+        (self.rr_cursor.fetch_add(1, Ordering::Relaxed) % online) as u16
+    }
+
+    fn reserve_admitted_pid_on(&self, sched_id: u16) -> (u16, RawWord, u32) {
         let shard = &self.shards[(sched_id as usize) % self.shards.len()];
         let (pid, slot_idx, _) = shard.reserve_slot();
-        self.live_actors.fetch_add(1, Ordering::AcqRel);
         (shard.sched_id, pid, slot_idx)
     }
 

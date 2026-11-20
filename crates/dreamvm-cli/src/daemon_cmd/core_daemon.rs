@@ -20,7 +20,9 @@ use erly_etf::Term as EtfTerm;
 use erly_symbols::{Atom, NodeName};
 
 use super::*;
-use crate::core_engine::{CoreEngineMode, build_core_vm_configured, install_core_vm_subsystems};
+use crate::core_engine::{
+    CoreEngineMode, CoreVmLimits, build_core_vm_configured, install_core_vm_subsystems,
+};
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run_node_on_core_vm(
@@ -165,8 +167,18 @@ fn run_core_node_inner(
     }
 
     let unicode_io = resolve_core_unicode_io(&args, effective_vm_args);
-    let mut vm = build_core_vm_configured(mode, scheduler_total, scheduler_online, unicode_io)
-        .map_err(DaemonError::load)?;
+    let limits = CoreVmLimits {
+        process: resolve_process_limit(config.scheduler.max_processes)?,
+        atom: resolve_atom_limit(&args, effective_vm_args)?,
+    };
+    let mut vm = build_core_vm_configured(
+        mode,
+        scheduler_total,
+        scheduler_online,
+        unicode_io,
+        limits,
+    )
+    .map_err(DaemonError::load)?;
     vm.configure_code_path(code_path.clone());
 
     let (boot_init_flags, final_init_flags, plain_args, peer_cookies, is_hidden, custom_user_mod) =
@@ -1811,27 +1823,59 @@ pub(super) fn validate_preboot_vm_flags(
     args: &DaemonArgs,
     effective_vm_args: Option<&Path>,
 ) -> Result<(), DaemonError> {
-    use dreamvm_config::{parse_vm_flags_checked, report_unrecognized_vm_flags};
+    use dreamvm_config::report_unrecognized_vm_flags;
 
-    const MIN_ATOM_TABLE_SIZE: u64 = 8_192;
-    const MAX_ATOM_TABLE_SIZE: u64 = 16_777_216;
+    let (_, unknown) = parse_effective_vm_flags(args, effective_vm_args)?;
+    report_unrecognized_vm_flags(&unknown).map_err(|e| DaemonError::usage(e.to_string()))?;
+    resolve_atom_limit(args, effective_vm_args).map(|_| ())
+}
 
+fn parse_effective_vm_flags(
+    args: &DaemonArgs,
+    effective_vm_args: Option<&Path>,
+) -> Result<(dreamvm_config::VmFlags, Vec<String>), DaemonError> {
     let flags = args.effective_flags(effective_vm_args)?;
     let synthetic = flags.combined_runtime_vm_args();
-    let (vm_flags, unknown) = parse_vm_flags_checked(&synthetic)
-        .map_err(|error| DaemonError::usage(error.to_string()))?;
-    report_unrecognized_vm_flags(&unknown).map_err(|e| DaemonError::usage(e.to_string()))?;
+    dreamvm_config::parse_vm_flags_checked(&synthetic)
+        .map_err(|error| DaemonError::usage(error.to_string()))
+}
 
-    let memory_limit = dreamvm_config::read_memory_limit();
-    let requested = vm_flags
-        .atom_table_size
-        .unwrap_or_else(|| dreamvm_config::advisory_atom_table_size(memory_limit));
-    if !(MIN_ATOM_TABLE_SIZE..=MAX_ATOM_TABLE_SIZE).contains(&requested) {
-        return Err(DaemonError::usage(format!(
-            "bad atom table size {requested}; expected {MIN_ATOM_TABLE_SIZE}..={MAX_ATOM_TABLE_SIZE}"
-        )));
+/// `+t`, validated like `erl_init.c` (`bad atom table size`).
+fn resolve_atom_limit(
+    args: &DaemonArgs,
+    effective_vm_args: Option<&Path>,
+) -> Result<dreamvm_core_word::AtomLimit, DaemonError> {
+    use dreamvm_core_word::AtomLimit;
+
+    let (vm_flags, _) = parse_effective_vm_flags(args, effective_vm_args)?;
+    match vm_flags.atom_table_size {
+        None => Ok(AtomLimit::DEFAULT),
+        Some(requested) => AtomLimit::from_request(requested).ok_or_else(|| {
+            DaemonError::usage(format!(
+                "bad atom table size {requested}; expected {}..={}",
+                AtomLimit::MIN_REQUEST,
+                AtomLimit::MAX_REQUEST
+            ))
+        }),
     }
-    Ok(())
+}
+
+/// `+P` or `[scheduler] max_processes`, already range-checked by `dreamvm-config`.
+fn resolve_process_limit(
+    requested: Option<u64>,
+) -> Result<dreamvm_core_actor::ProcessLimit, DaemonError> {
+    use dreamvm_core_actor::ProcessLimit;
+
+    match requested {
+        None => Ok(ProcessLimit::DEFAULT),
+        Some(requested) => ProcessLimit::from_request(requested).ok_or_else(|| {
+            DaemonError::usage(format!(
+                "bad number of processes {requested}; expected {}..={}",
+                ProcessLimit::MIN_REQUEST,
+                ProcessLimit::MAX_REQUEST
+            ))
+        }),
+    }
 }
 
 type ShimMfa = (Atom, Atom, Vec<EtfTerm>);
