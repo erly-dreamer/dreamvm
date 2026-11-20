@@ -16,9 +16,10 @@ use std::time::{Duration, Instant};
 
 use dreamvm_core_actor::{
     ALIAS_REF_FLAG, AsyncFutureHome, AsyncHandle, DetachedTerm, FiberCoroutine, FiberCtx,
-    FiberStep, MigrationError, PendingRequest, PendingSpawn, PidSlotDirectory, ProcessEffect,
-    ServiceHomeObj, SpawnMemOpts, SpawnTarget, ThreadBridge, ThreadCtx, ThreadOutboundEffect,
-    ThreadTierPool, alloc_kernel_ref_id, alloc_local_ref_on_owner, rust_panic_exit_reason,
+    FiberStep, GenReplyRoute, MigrationError, PendingRequest, PendingSpawn, PidSlotDirectory,
+    ProcessEffect, ServiceHomeObj, SpawnMemOpts, SpawnTarget, ThreadBridge, ThreadCtx,
+    ThreadOutboundEffect, ThreadTierPool, alloc_kernel_ref_id, alloc_local_ref_on_owner,
+    rust_panic_exit_reason,
 };
 use dreamvm_core_bif::nif_rustler_bridge::DetachedTermSlab;
 #[cfg(feature = "beam")]
@@ -87,7 +88,7 @@ where
 {
     let mut temp = RegionOwner::with_capacity(16, 8);
     let root = det.materialize_into(&mut temp);
-    decode_nif_on_owner(&temp, root, atoms, resources)
+    decode_nif_on_owner(&temp, root, atoms, resources, None)
 }
 
 #[inline]
@@ -795,13 +796,19 @@ pub(crate) struct CoreNodeInner {
 }
 
 impl CoreNodeInner {
+    /// The local node's incarnation number.
+    #[inline]
+    pub(crate) fn creation(&self) -> u32 {
+        self.creation_cell.load(Ordering::Acquire)
+    }
+
     /// This VM's identity for the codec, so its own pids, ports and references
     /// encode as local terms.
     pub(crate) fn local_node(&self) -> LocalNode<'_> {
         LocalNode {
             nodes: &self.nodes,
-            name: self.node_atom.as_str(),
-            creation: self.creation,
+            name: &self.node_atom,
+            creation: self.creation(),
         }
     }
 
@@ -818,6 +825,34 @@ impl CoreNodeInner {
             Some(&self.resources),
             Some(self.local_node()),
         )
+    }
+
+    /// Decodes `word` on `owner` as this VM reads terms.
+    pub(crate) fn decode_on<T>(
+        &self,
+        owner: &RegionOwner,
+        word: RawWord,
+    ) -> Result<T, CoreDecodeError>
+    where
+        T: for<'turn> NifBeamDecode<'turn>,
+    {
+        decode_nif_on_owner(
+            owner,
+            word,
+            &self.atoms,
+            Some(&self.resources),
+            Some(self.local_node()),
+        )
+    }
+
+    /// Decodes an owned term as this VM reads terms.
+    pub(crate) fn decode_detached<T>(&self, det: &DetachedTerm) -> Result<T, CoreDecodeError>
+    where
+        T: for<'turn> NifBeamDecode<'turn>,
+    {
+        let mut temp = RegionOwner::with_capacity(16, 8);
+        let root = det.materialize_into(&mut temp);
+        self.decode_on(&temp, root)
     }
 
     /// Encodes `val` into an owned term as this VM writes terms.
@@ -862,12 +897,11 @@ impl CoreNodeInner {
     where
         Resp: for<'turn> NifBeamDecode<'turn>,
     {
-        decode_from_detached(reply, &self.atoms, Some(&self.resources)).map_err(|error| {
-            EvalError::Decode {
+        self.decode_detached(reply)
+            .map_err(|error| EvalError::Decode {
                 source: self.owned_term(reply),
                 error,
-            }
-        })
+            })
     }
 
     /// A raised BEAM exception of `class` (an atom id) with `reason`.
@@ -1136,9 +1170,17 @@ enum CallFutureState<'a> {
     ImmediateErr(Option<CallError>),
     InFlight {
         pending: PendingRequest,
-        sleep_fut: Pin<Box<dyn Future<Output = ()> + Send + 'a>>,
+        timeout: CallTimeout<'a>,
     },
     Done,
+}
+
+/// What ends a call that has no reply yet.
+enum CallTimeout<'a> {
+    /// A timer on this process's scheduler, as `gen:call`'s `receive ... after`.
+    Timer(Pin<Box<dyn Future<Output = ()> + Send + 'a>>),
+    /// A host thread's own clock; its executor polls again at the deadline.
+    Deadline(Instant),
 }
 
 impl<Resp> Future for CoreCallFuture<'_, Resp>
@@ -1155,24 +1197,26 @@ where
                 this.state = CallFutureState::Done;
                 Poll::Ready(Err(out))
             }
-            CallFutureState::InFlight { pending, sleep_fut } => {
+            CallFutureState::InFlight { pending, timeout } => {
                 if let Poll::Ready(res) = Pin::new(pending).poll(cx) {
                     this.state = CallFutureState::Done;
                     return match res {
                         Ok(det) => Poll::Ready(
-                            decode_from_detached(
-                                &det,
-                                &this.ctx.inner.atoms,
-                                Some(&this.ctx.inner.resources),
-                            )
-                            .map_err(|e| CallError::decode(this.ctx.inner.owned_term(&det), e)),
+                            this.ctx
+                                .inner
+                                .decode_detached(&det)
+                                .map_err(|e| CallError::decode(this.ctx.inner.owned_term(&det), e)),
                         ),
                         Err(down_reason) => Poll::Ready(Err(CallError::ServerDown(
                             this.ctx.inner.owned_term(&down_reason),
                         ))),
                     };
                 }
-                if sleep_fut.as_mut().poll(cx).is_ready() {
+                let timed_out = match timeout {
+                    CallTimeout::Timer(sleep) => sleep.as_mut().poll(cx).is_ready(),
+                    CallTimeout::Deadline(deadline) => Instant::now() >= *deadline,
+                };
+                if timed_out {
                     // Dropping `InFlight` drops `PendingRequest`, queueing `RetiredRequest`!
                     this.state = CallFutureState::Done;
                     return Poll::Ready(Err(CallError::Timeout));
@@ -1231,11 +1275,12 @@ impl CoreAsyncCtx {
         V: NifBeamEncode,
         Prev: for<'turn> NifBeamDecode<'turn>,
     {
-        let value = encode_to_detached(val, &self.inner.atoms, Some(&self.inner.resources))
-            .map_err(CallError::Encode)?;
+        let value = self.inner.encode_detached(val).map_err(CallError::Encode)?;
         let key = RawWord::atom(self.inner.atoms.intern(key));
         match self.handle.pdict(key, Some(value)).await {
-            Some(old) => decode_from_detached(&old, &self.inner.atoms, Some(&self.inner.resources))
+            Some(old) => self
+                .inner
+                .decode_detached(&old)
                 .map(Some)
                 .map_err(|e| CallError::decode(self.inner.owned_term(&old), e)),
             None => Ok(None),
@@ -1254,7 +1299,7 @@ impl CoreAsyncCtx {
         let Some(det) = self.handle.pdict(RawWord::atom(atom), None).await else {
             return Ok(None);
         };
-        decode_from_detached(&det, &self.inner.atoms, Some(&self.inner.resources)).map(Some)
+        self.inner.decode_detached(&det).map(Some)
     }
 
     /// Registers `name` for this actor in `PidSlotDirectory`.
@@ -1313,7 +1358,7 @@ impl CoreAsyncCtx {
         M: for<'turn> NifBeamDecode<'turn>,
     {
         let det = self.handle.recv().await;
-        decode_from_detached(&det, &self.inner.atoms, Some(&self.inner.resources))
+        self.inner.decode_detached(&det)
     }
 
     /// Awaits the next message up to `timeout` and decodes it.
@@ -1325,7 +1370,8 @@ impl CoreAsyncCtx {
             .recv_raw_timeout(timeout)
             .await
             .ok_or(CoreRecvTimeoutError::Timeout)?;
-        decode_from_detached(&det, &self.inner.atoms, Some(&self.inner.resources))
+        self.inner
+            .decode_detached(&det)
             .map_err(CoreRecvTimeoutError::Decode)
     }
 
@@ -1365,6 +1411,36 @@ impl CoreAsyncCtx {
         Req: NifBeamEncode,
         Resp: for<'turn> NifBeamDecode<'turn>,
     {
+        let timer =
+            || CallTimeout::Timer(Box::pin(self.handle.sleep_ms(duration_to_ms_ceil(timeout))));
+        self.start_call(target.into(), req, timer)
+    }
+
+    /// [`Self::call`] bounded by a host thread's `deadline` instead of a
+    /// scheduler timer, for a body its host thread polls until then.
+    fn call_until<'a, Req, Resp>(
+        &'a self,
+        target: CoreDest,
+        req: &Req,
+        deadline: Instant,
+    ) -> CoreCallFuture<'a, Resp>
+    where
+        Req: NifBeamEncode,
+        Resp: for<'turn> NifBeamDecode<'turn>,
+    {
+        self.start_call(target, req, || CallTimeout::Deadline(deadline))
+    }
+
+    fn start_call<'a, Req, Resp>(
+        &'a self,
+        dst: CoreDest,
+        req: &Req,
+        timeout: impl FnOnce() -> CallTimeout<'a>,
+    ) -> CoreCallFuture<'a, Resp>
+    where
+        Req: NifBeamEncode,
+        Resp: for<'turn> NifBeamDecode<'turn>,
+    {
         if self.inner.stopped.load(Ordering::Acquire) {
             return CoreCallFuture {
                 ctx: self,
@@ -1372,7 +1448,6 @@ impl CoreAsyncCtx {
                 _marker: core::marker::PhantomData,
             };
         }
-        let dst = target.into();
         let Some(target_raw) = self.inner.resolve_dest(&dst) else {
             return CoreCallFuture {
                 ctx: self,
@@ -1398,10 +1473,12 @@ impl CoreAsyncCtx {
             }
         };
         let pending = self.handle.call_gen_server(target_raw, req_payload);
-        let sleep_fut = Box::pin(self.handle.sleep_ms(duration_to_ms_ceil(timeout)));
         CoreCallFuture {
             ctx: self,
-            state: CallFutureState::InFlight { pending, sleep_fut },
+            state: CallFutureState::InFlight {
+                pending,
+                timeout: timeout(),
+            },
             _marker: core::marker::PhantomData,
         }
     }
@@ -1566,7 +1643,8 @@ impl CoreThreadCtx<'_> {
         let Some(det) = self.recv_raw(timeout) else {
             return Err(CoreRecvTimeoutError::Timeout);
         };
-        decode_from_detached(&det, &self.inner.atoms, Some(&self.inner.resources))
+        self.inner
+            .decode_detached(&det)
             .map_err(CoreRecvTimeoutError::Decode)
     }
 
@@ -1639,12 +1717,10 @@ impl CoreThreadCtx<'_> {
                 match_sync_call_msg(&mut self.raw_ctx.local_heap, &msg_det, tag_ref_id, mon_ref);
             match matched {
                 Some(SyncCallMatch::Reply(reply_det)) => {
-                    return decode_from_detached(
-                        &reply_det,
-                        &self.inner.atoms,
-                        Some(&self.inner.resources),
-                    )
-                    .map_err(|e| CallError::decode(self.inner.owned_term(&reply_det), e));
+                    return self
+                        .inner
+                        .decode_detached(&reply_det)
+                        .map_err(|e| CallError::decode(self.inner.owned_term(&reply_det), e));
                 }
                 Some(SyncCallMatch::Down(reason_det)) => {
                     return Err(CallError::ServerDown(self.inner.owned_term(&reason_det)));
@@ -1849,12 +1925,7 @@ impl CoreFiberCtx<'_, '_> {
         M: for<'turn> NifBeamDecode<'turn>,
     {
         let raw = self.raw_ctx.next_message.take()?;
-        Some(decode_nif_on_owner(
-            self.raw_ctx.heap,
-            raw,
-            &self.inner.atoms,
-            Some(&self.inner.resources),
-        ))
+        Some(self.inner.decode_on(self.raw_ctx.heap, raw))
     }
 
     /// Takes the outcome of a same-pid `.beam` `ApplyBeam` step when resuming.
@@ -1876,12 +1947,7 @@ impl CoreFiberCtx<'_, '_> {
     where
         T: for<'turn> NifBeamDecode<'turn>,
     {
-        decode_nif_on_owner(
-            self.raw_ctx.heap,
-            word,
-            &self.inner.atoms,
-            Some(&self.inner.resources),
-        )
+        self.inner.decode_on(self.raw_ctx.heap, word)
     }
 
     /// Sends a `BeamEncode` message to `target_pid`.
@@ -2150,13 +2216,12 @@ impl FiberCoroutine for StackfulFiberDriver {
             self.inner.timers.ensure_worker();
             self.coro.set_host_context(FiberHostContext {
                 raw_pid: raw_ctx.self_pid,
-                self_pid: self.inner.raw_to_erly_pid(raw_ctx.self_pid),
                 resource_owner: owner.clone(),
                 atoms: Arc::clone(&self.inner.atoms),
                 resources: Arc::clone(&self.inner.resources),
                 nodes: Arc::clone(&self.inner.nodes),
                 local_node: self.inner.node_atom.clone(),
-                creation: self.inner.creation(),
+                creation: Arc::clone(&self.inner.creation_cell),
                 beam_enabled,
                 timers: Some(Arc::clone(&self.inner.timers) as Arc<dyn FiberTimerProvider>),
             });
@@ -2710,7 +2775,7 @@ impl FiberCoroutine for StackfulFiberDriver {
                         let local = erly_pid_to_local_raw_word(
                             &target,
                             self.inner.node_atom.as_str(),
-                            self.inner.creation,
+                            self.inner.creation(),
                         );
                         let res = match (local, slab_to_detached_term(&reason)) {
                             (None, _) => {
@@ -2857,6 +2922,31 @@ impl FiberCoroutine for StackfulFiberDriver {
 // ============================================================================
 // Home 5: an external `CoreAsyncCtx` (`with_process`)
 // ============================================================================
+
+/// Polls `fut` on this host thread, parking between wakes, and once more when
+/// `deadline` passes so a body bounded by the same deadline can return.
+fn block_on_host_thread<F: Future>(fut: F, deadline: Option<Instant>) -> F::Output {
+    struct Unpark(std::thread::Thread);
+    impl std::task::Wake for Unpark {
+        fn wake(self: Arc<Self>) {
+            self.0.unpark();
+        }
+    }
+    let waker = core::task::Waker::from(Arc::new(Unpark(std::thread::current())));
+    let mut cx = Context::from_waker(&waker);
+    let mut fut = core::pin::pin!(fut);
+    loop {
+        if let Poll::Ready(out) = fut.as_mut().poll(&mut cx) {
+            return out;
+        }
+        match deadline {
+            Some(deadline) => {
+                std::thread::park_timeout(deadline.saturating_duration_since(Instant::now()));
+            }
+            None => std::thread::park(),
+        }
+    }
+}
 
 /// Why [`CoreNode::with_process`] returned no value from its body.
 #[derive(Debug, thiserror::Error)]
@@ -3260,26 +3350,14 @@ impl CoreNode {
             .inner
             .encode_on(reply, &mut temp)
             .map_err(SendError::Encode)?;
-        let tag_w = if let Some(ref_id) = deferred.from.tag_ref_id {
-            alloc_local_ref_on_owner(&mut temp, ref_id)
-        } else {
-            deferred.from.raw_tag
-        };
-        ensure_proc_vec_space(&mut temp.young, temp.young_top, 3);
-        let idx = temp.young_top;
-        temp.young[idx] = RawWord::tuple_header(2);
-        temp.young[idx + 1] = tag_w;
-        temp.young[idx + 2] = reply_w;
-        temp.young_top = idx + 3;
-        let tup = RawWord::direct(TAG_TUPLE, SPACE_YOUNG, idx);
-        let det = DetachedTerm::from_owner(&mut temp, tup);
-        if let Some(ref_id) = deferred.from.tag_ref_id
-            && (ref_id & ALIAS_REF_FLAG) != 0
-        {
-            let _ = self.inner.dir.send_alias_reply(RawWord::nil(), ref_id, det);
-            Ok(())
-        } else {
-            self.inner.send_detached(deferred.from.client_pid, det)
+        let det = deferred.from.reply_term(&mut temp, reply_w);
+        match deferred.from.reply_route() {
+            Some(GenReplyRoute::Alias(ref_id)) => {
+                let _ = self.inner.dir.send_alias_reply(RawWord::nil(), ref_id, det);
+                Ok(())
+            }
+            Some(GenReplyRoute::Pid(pid)) => self.inner.send_detached(pid, det),
+            None => Ok(()),
         }
     }
 
@@ -3683,7 +3761,8 @@ impl CoreNode {
 
     /// Synchronous host-thread OTP `$gen_call` from a process lent to this call.
     ///
-    /// Host threads only: it blocks on the VM's Tokio handle.
+    /// Host threads only: the calling thread polls the process until the reply
+    /// or `timeout`, which its own clock measures.
     pub fn call_blocking<Req, Resp>(
         &self,
         target: impl Into<CoreDest>,
@@ -3695,8 +3774,9 @@ impl CoreNode {
         Resp: for<'turn> NifBeamDecode<'turn>,
     {
         let dst = target.into();
-        let call = self.with_process(async move |ctx| ctx.call(dst, req, timeout).await);
-        match self.inner.tokio.block_on(call) {
+        let deadline = Instant::now() + timeout;
+        let call = self.with_process(async move |ctx| ctx.call_until(dst, req, deadline).await);
+        match block_on_host_thread(call, Some(deadline)) {
             Ok(result) => result,
             Err(CoreScopeError::Panicked(payload)) => resume_unwind(payload),
             Err(CoreScopeError::Spawn(_) | CoreScopeError::Closed) => Err(CallError::VmStopped),
@@ -3706,33 +3786,31 @@ impl CoreNode {
     /// Waits for `raw_pid` to exit, up to `timeout` when one is given, and
     /// returns its exit reason; `noproc` when it is already gone.
     ///
-    /// Host threads only: it blocks on the VM's Tokio handle.
+    /// Host threads only: the calling thread polls the waiting process.
     pub fn wait_raw_blocking(
         &self,
         raw_pid: RawWord,
         timeout: Option<Duration>,
     ) -> Result<OwnedTerm, WaitError> {
+        let deadline = timeout.map(|timeout| Instant::now() + timeout);
         let wait = self.with_process(async move |ctx| {
             let mon_ref = alloc_kernel_ref_id();
             ctx.effect(ProcessEffect::Monitor {
                 target: raw_pid,
                 monitor_ref: mon_ref,
             });
-            let deadline = timeout.map(|timeout| Instant::now() + timeout);
             let mut heap = RegionOwner::with_capacity(64, 64);
             loop {
-                let msg_det = match deadline {
-                    Some(deadline) => {
-                        let left = deadline.saturating_duration_since(Instant::now());
-                        if left.is_zero() {
-                            return Err(WaitError::Timeout);
-                        }
-                        let Some(msg_det) = ctx.recv_raw_timeout(left).await else {
-                            return Err(WaitError::Timeout);
-                        };
-                        msg_det
+                let mut recv = core::pin::pin!(ctx.recv_raw());
+                let next = core::future::poll_fn(|cx| match recv.as_mut().poll(cx) {
+                    Poll::Ready(msg_det) => Poll::Ready(Some(msg_det)),
+                    Poll::Pending if deadline.is_some_and(|d| Instant::now() >= d) => {
+                        Poll::Ready(None)
                     }
-                    None => ctx.recv_raw().await,
+                    Poll::Pending => Poll::Pending,
+                });
+                let Some(msg_det) = next.await else {
+                    return Err(WaitError::Timeout);
                 };
                 if let Some(SyncCallMatch::Down(reason)) =
                     match_sync_call_msg(&mut heap, &msg_det, u64::MAX, mon_ref)
@@ -3741,7 +3819,7 @@ impl CoreNode {
                 }
             }
         });
-        match self.inner.tokio.block_on(wait) {
+        match block_on_host_thread(wait, deadline) {
             Ok(result) => result,
             Err(CoreScopeError::Panicked(payload)) => resume_unwind(payload),
             Err(CoreScopeError::Spawn(_) | CoreScopeError::Closed) => Err(WaitError::VmStopped),
@@ -3920,7 +3998,9 @@ impl CoreVmConfig {
     pub fn new() -> Self {
         Self {
             node_name: "nonode@nohost".to_owned(),
-            creation: 1,
+            // A node that is not alive has creation 0, as in OTP; EPMD
+            // registration assigns the real one.
+            creation: 0,
             num_schedulers: 2,
             max_threads: 16,
             thread_acquire_timeout: Duration::from_millis(200),
