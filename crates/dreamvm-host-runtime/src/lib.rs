@@ -9,6 +9,7 @@ pub mod blocking;
 mod blocking_pool_info;
 pub mod boot_error;
 pub mod child_commands;
+pub mod compile;
 pub mod core_host;
 pub mod errors;
 #[cfg(feature = "beam")]
@@ -25,6 +26,7 @@ pub use child_commands::{
     ChildCommandGuard, ChildCommandInstallError, ChildCommandPolicy, ChildCommandPolicyError,
     DREAM_COMPAT_COMMANDS, install_child_commands,
 };
+pub use compile::{CompileError, CompileStage};
 pub use core_host::*;
 #[cfg(feature = "beam")]
 pub use dreamvm_core_code::{
