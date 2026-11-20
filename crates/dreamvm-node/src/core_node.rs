@@ -1501,6 +1501,16 @@ impl CoreDreamNode {
         guard.get(peer).is_some_and(|e| !e.handle.is_closed())
     }
 
+    /// The connection id of a live connection to `peer` (`nodes/2`'s `connection_id`).
+    #[must_use]
+    pub fn peer_connection_id(&self, peer: &NodeName) -> Option<u64> {
+        let guard = self.shared.peers.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .get(peer)
+            .filter(|e| !e.handle.is_closed())
+            .map(|e| e.handle.connection_id)
+    }
+
     /// Number of connected peers.
     #[must_use]
     pub fn connection_count(&self) -> usize {

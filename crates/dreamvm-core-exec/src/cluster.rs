@@ -2323,26 +2323,46 @@ fn eval_dist_nodes_bif<'code>(
             atoms.intern("nonode@nohost")
         }
     };
+    // `nodes/2` info (`dist.c` `nodes`): `this` for the local node, `visible` or
+    // `hidden` with the live connection's id, and `known` with no connection for a
+    // node that is only remembered.
+    let subs = kctx.dir.subsystems();
+    let members = |kind: &str| -> Vec<u32> {
+        let kind_w = [RawWord::atom(atoms.intern(kind))];
+        subs.as_ref()
+            .and_then(|s| s.dist_nodes(Some(&kind_w), atoms).ok())
+            .unwrap_or_default()
+    };
+    let (visible, hidden) = if arity == 2 && (want_conn_id || want_node_type) {
+        (members("visible"), members("hidden"))
+    } else {
+        (Vec::new(), Vec::new())
+    };
     let mut list = RawWord::nil();
     for a in node_atoms.into_iter().rev() {
         env.saved_words.push(list);
         let item_w = if arity == 2 {
             let mut kv_pairs: Vec<(RawWord, RawWord)> = Vec::with_capacity(2);
+            let connected = a != local_node_a && (visible.contains(&a) || hidden.contains(&a));
             if want_conn_id {
-                let cid_val = if a == local_node_a {
-                    RawWord::atom(ATOM_UNDEFINED)
-                } else {
-                    RawWord::small(1)
-                };
+                let cid_val = connected
+                    .then(|| subs.as_ref().and_then(|s| s.dist_connection_id(a, atoms)))
+                    .flatten()
+                    .and_then(|id| i64::try_from(id).ok())
+                    .map_or(RawWord::atom(ATOM_UNDEFINED), RawWord::small);
                 kv_pairs.push((RawWord::atom(atoms.intern("connection_id")), cid_val));
             }
             if want_node_type {
-                let nt_val = if a == local_node_a {
-                    RawWord::atom(atoms.intern("this"))
+                let nt = if a == local_node_a {
+                    "this"
+                } else if visible.contains(&a) {
+                    "visible"
+                } else if hidden.contains(&a) {
+                    "hidden"
                 } else {
-                    RawWord::atom(atoms.intern("visible"))
+                    "known"
                 };
-                kv_pairs.push((RawWord::atom(atoms.intern("node_type")), nt_val));
+                kv_pairs.push((RawWord::atom(atoms.intern("node_type")), RawWord::atom(atoms.intern(nt))));
             }
             kv_pairs.sort_by(|(ka, _), (kb, _)| ka.immediate_key_cmp(*kb));
             let mut map_reloc = RawWord::atom(ATOM_UNDEFINED);

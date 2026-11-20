@@ -1950,6 +1950,13 @@ pub trait CoreSubsystemHooks: Send + Sync {
         Err(atoms.intern("not_supported"))
     }
 
+    /// The connection id of the live connection to `node_atom`, if any
+    /// (`erlang:nodes/2`'s `connection_id`).
+    fn dist_connection_id(&self, node_atom: u32, atoms: &AtomTable) -> Option<u64> {
+        self.dist_delegate()
+            .and_then(|delegate| delegate.dist_connection_id(node_atom, atoms))
+    }
+
     /// Tears down distribution that [`Self::dist_start`] brought up and restores the
     /// `nonode@nohost` identity. Returns `false` when no such distribution is running.
     fn dist_stop(&self) -> bool {

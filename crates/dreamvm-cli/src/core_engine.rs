@@ -322,6 +322,10 @@ struct DistState {
     starting: bool,
     /// The identity an on-demand node replaced, restored when it stops.
     replaced_identity: Option<(u32, VmIdentity)>,
+    /// Nodes this VM has known under earlier identities and connections, which
+    /// `nodes(known)` keeps after the node that knew them is gone (OTP retains a
+    /// node entry while anything refers to it).
+    known_before: std::collections::BTreeSet<String>,
     /// `net_kernel:monitor_nodes/1,2` subscriptions. OTP keeps them per process,
     /// independent of distribution, so they reach every node this VM later runs as.
     node_monitors: Vec<(RawWord, CoreMonitorNodesOpts)>,
@@ -421,6 +425,11 @@ impl DistSlot {
             }
         };
         let name = started.node.local_name().as_str().to_owned();
+        if let Some(previous) = self.atoms.resolve(self.dir.local_node_atom()) {
+            state.known_before.insert(previous);
+        } else {
+            state.known_before.insert("nonode@nohost".to_owned());
+        }
         state.replaced_identity = Some((
             self.dir.local_node_atom(),
             self.code_server.local_vm_identity(),
@@ -684,28 +693,34 @@ impl CoreSubsystemHooks for CoreNodeSubsystemHooks {
                 v
             }
         };
-        if let Some(node) = self.node() {
-            Ok(node
-                .nodes_list(&kinds)
+        let mut out: Vec<u32> = if let Some(node) = self.node() {
+            node.nodes_list(&kinds)
                 .into_iter()
                 .map(|n| atoms.intern(n.as_str()))
-                .collect())
-        } else {
-            if kinds
-                .iter()
-                .any(|k| matches!(k, CoreNodesKind::This | CoreNodesKind::Known))
-            {
-                let cur = self.dir.local_node_atom();
-                let local = if cur != 0 {
-                    cur
-                } else {
-                    atoms.intern("nonode@nohost")
-                };
-                Ok(vec![local])
+                .collect()
+        } else if kinds
+            .iter()
+            .any(|k| matches!(k, CoreNodesKind::This | CoreNodesKind::Known))
+        {
+            let cur = self.dir.local_node_atom();
+            vec![if cur != 0 {
+                cur
             } else {
-                Ok(Vec::new())
+                atoms.intern("nonode@nohost")
+            }]
+        } else {
+            Vec::new()
+        };
+        if kinds.contains(&CoreNodesKind::Known) {
+            let before = lock_dist(&self.dist.state).known_before.clone();
+            for name in before {
+                let atom = atoms.intern(&name);
+                if !out.contains(&atom) {
+                    out.push(atom);
+                }
             }
         }
+        Ok(out)
     }
 
     fn dist_connect_node(&self, node_atom: u32, atoms: &AtomTable) -> Result<u32, u32> {
@@ -1264,6 +1279,12 @@ impl CoreSubsystemHooks for CoreNodeSubsystemHooks {
         Ok(())
     }
 
+    fn dist_connection_id(&self, node_atom: u32, atoms: &AtomTable) -> Option<u64> {
+        let node = self.node()?;
+        let peer = NodeName::parse(&atoms.resolve(node_atom)?).ok()?;
+        node.peer_connection_id(&peer)
+    }
+
     fn dist_stop(&self) -> bool {
         let Some(rt) = &self.tokio_handle else {
             return false;
@@ -1274,6 +1295,12 @@ impl CoreSubsystemHooks for CoreNodeSubsystemHooks {
                 return false;
             };
             state.longnames = None;
+            if let Some(node) = &state.node {
+                let known = node.nodes_list(&[CoreNodesKind::Known]);
+                state
+                    .known_before
+                    .extend(known.into_iter().map(|n| n.as_str().to_owned()));
+            }
             (state.node.take(), runtime, state.replaced_identity.take())
         };
         if let Some((node_atom, identity)) = replaced {
