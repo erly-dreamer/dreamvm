@@ -1,4 +1,5 @@
 //! An `OwnedTerm` returned from `.beam` evaluation decodes its atoms later.
+#![cfg(feature = "beam")]
 
 use std::time::Duration;
 
