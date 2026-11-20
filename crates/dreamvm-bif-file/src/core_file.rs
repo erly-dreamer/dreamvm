@@ -3256,35 +3256,6 @@ pub fn cbif_prim_file_get_cwd_0<'ctx, 'call, 'vm>(
     }
 }
 
-/// `erl_prim_loader:get_cwd/0` -> `{ok, Dir} | error`
-pub fn cbif_erl_prim_loader_get_cwd_0<'ctx, 'call, 'vm>(
-    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
-    args: &[BifVal<'call>],
-) -> BifRet<'call> {
-    if !args.is_empty() {
-        return BifRet::err(BifErr::BadArity);
-    }
-    let reg = current_core_file_registry();
-    let dir_res = {
-        let _guard = reg
-            .cwd_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        fs_ops::cwd_raw()
-    };
-    match dir_res {
-        Ok(dir) => {
-            let s = dir.to_string_lossy();
-            let cl = match alloc_utf8_charlist(env.ctx, &s) {
-                Ok(w) => w,
-                Err(e) => return BifRet::err(e),
-            };
-            alloc_ok_tuple(env.ctx, cl)
-        }
-        Err(_) => BifRet::ok(env.ctx.brand_raw(RawWord::atom(env.atoms.intern("error")))),
-    }
-}
-
 /// `prim_file:get_device_cwd_nif/1` -> `{error, enotsup}` on Unix
 pub fn cbif_prim_file_get_device_cwd_nif_1<'ctx, 'call, 'vm>(
     env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
@@ -3418,112 +3389,6 @@ pub fn cbif_prim_file_read_file_1<'ctx, 'call, 'vm>(
             alloc_ok_tuple(env.ctx, bin)
         }
         Err(posix) => alloc_posix_error(env.ctx, env.atoms, posix),
-    }
-}
-
-/// `erl_prim_loader:read_file/1` -> `{ok, Bin} | error`
-pub fn cbif_erl_prim_loader_read_file_1<'ctx, 'call, 'vm>(
-    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
-    args: &[BifVal<'call>],
-) -> BifRet<'call> {
-    let [path_v] = args else {
-        return BifRet::err(BifErr::BadArity);
-    };
-    if path_v.raw().0 != NIL_RAW && is_immediate_word(path_v.raw()) {
-        return BifRet::err(BifErr::BadArg);
-    }
-    let err_w = RawWord::atom(env.atoms.intern("error"));
-    let path = match decode_path_arg(env.ctx, env.atoms, path_v.raw()) {
-        Ok(DecodedPath::Path(p)) => p,
-        Ok(DecodedPath::BadPath) => return BifRet::ok(env.ctx.brand_raw(err_w)),
-        Err(e) => return BifRet::err(e),
-    };
-    if check_read_file_dirty_offload(&path).is_some() {
-        return CompatOutcome::cold_bif_ret();
-    }
-    match read_file_with_virtual(&path) {
-        Ok(bytes) => {
-            let bin = alloc_binary_raw(&mut env.ctx.heap, &bytes);
-            alloc_ok_tuple(env.ctx, bin)
-        }
-        Err(_) => BifRet::ok(env.ctx.brand_raw(err_w)),
-    }
-}
-
-/// `erl_prim_loader:get_file/1` -> `{ok, Bin, FullName} | error`
-pub fn cbif_erl_prim_loader_get_file_1<'ctx, 'call, 'vm>(
-    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
-    args: &[BifVal<'call>],
-) -> BifRet<'call> {
-    let [path_v] = args else {
-        return BifRet::err(BifErr::BadArity);
-    };
-    let err_w = RawWord::atom(env.atoms.intern("error"));
-    let path = match decode_path_arg(env.ctx, env.atoms, path_v.raw()) {
-        Ok(DecodedPath::Path(p)) => p,
-        Ok(DecodedPath::BadPath) => {
-            return BifRet::ok(env.ctx.brand_raw(err_w));
-        }
-        Err(e) => return BifRet::err(e),
-    };
-    match read_file_with_virtual(&path) {
-        Ok(bytes) => {
-            let bin = alloc_binary_raw(&mut env.ctx.heap, &bytes);
-            let name_s = path.to_string_lossy();
-            let name_w = match alloc_utf8_charlist(env.ctx, &name_s) {
-                Ok(w) => w,
-                Err(e) => return BifRet::err(e),
-            };
-            let ok_w = RawWord::atom(ATOM_OK);
-            let tup = alloc_tuple3_raw(env.ctx, ok_w, bin, name_w);
-            BifRet::ok(env.ctx.brand_raw(tup))
-        }
-        Err(_) => BifRet::ok(env.ctx.brand_raw(err_w)),
-    }
-}
-
-/// `erl_prim_loader:list_dir/1`
-pub fn cbif_erl_prim_loader_list_dir_1<'ctx, 'call, 'vm>(
-    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
-    args: &[BifVal<'call>],
-) -> BifRet<'call> {
-    let [p] = args else {
-        return BifRet::err(BifErr::BadArity);
-    };
-    let err_w = RawWord::atom(env.atoms.intern("error"));
-    let ret = cbif_list_dir_common(env, p.raw(), true);
-    match ret.into_result() {
-        Ok(v) => {
-            if let Some(tup) = read_tuple(&env.ctx.heap, v.raw())
-                && tup.first().is_some_and(|w| w.0 == RawWord::atom(ATOM_OK).0)
-            {
-                return BifRet::ok(v);
-            }
-            BifRet::ok(env.ctx.brand_raw(err_w))
-        }
-        Err(e) => BifRet::err(e),
-    }
-}
-
-/// `erl_prim_loader:read_file_info/1` -> `{ok, #file_info{}} | error`
-pub fn cbif_erl_prim_loader_read_file_info_1<'ctx, 'call, 'vm>(
-    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
-    args: &[BifVal<'call>],
-) -> BifRet<'call> {
-    let [p] = args else {
-        return BifRet::err(BifErr::BadArity);
-    };
-    let err_w = RawWord::atom(env.atoms.intern("error"));
-    let path = match decode_path_arg(env.ctx, env.atoms, p.raw()) {
-        Ok(DecodedPath::Path(pb)) => pb,
-        _ => return BifRet::ok(env.ctx.brand_raw(err_w)),
-    };
-    match read_info_with_virtual(&path, FileTimeFormat::Local, true) {
-        Ok(info) => {
-            let rec = alloc_file_info_record(env.ctx, env.atoms, &info);
-            alloc_ok_tuple(env.ctx, rec)
-        }
-        Err(_) => BifRet::ok(env.ctx.brand_raw(err_w)),
     }
 }
 
@@ -4137,47 +4002,15 @@ declare_core_file_bifs!(
         true,
         cbif_prim_file_make_symlink_2
     ),
-    // erl_prim_loader & file
     (
-        "erl_prim_loader",
-        "read_file",
-        1,
+        "prim_file",
+        "sendfile_nif",
+        8,
         5,
-        true,
-        cbif_erl_prim_loader_read_file_1
+        false,
+        cbif_file_sendfile_8
     ),
-    (
-        "erl_prim_loader",
-        "get_file",
-        1,
-        5,
-        true,
-        cbif_erl_prim_loader_get_file_1
-    ),
-    (
-        "erl_prim_loader",
-        "list_dir",
-        1,
-        5,
-        true,
-        cbif_erl_prim_loader_list_dir_1
-    ),
-    (
-        "erl_prim_loader",
-        "read_file_info",
-        1,
-        4,
-        true,
-        cbif_erl_prim_loader_read_file_info_1
-    ),
-    (
-        "erl_prim_loader",
-        "get_cwd",
-        0,
-        2,
-        true,
-        cbif_erl_prim_loader_get_cwd_0
-    ),
+    // file
     (
         "file",
         "native_name_encoding",

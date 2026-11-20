@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
-use dreamvm::{CoreBootAction, CoreExecOutcome, CoreVm};
+use dreamvm::{CoreExecOutcome, CoreVm};
 use dreamvm_config::{BootMode, VmConfig};
 use dreamvm_core_code::{
     ApplyEntry, BootInstruction, BootScript, CodePath, CodePathSources, EMBEDDED_OTP_ROOT,
@@ -191,14 +191,16 @@ fn run_core_node_inner(
     }
     vm.configure_code_path(code_path.clone());
 
-    let daemon = !launch_state.erlexec_prepared;
-    let (boot_init_flags, final_init_flags, plain_args, peer_cookies, is_hidden, custom_user_mod) =
-        assemble_core_init_args(
-            &args,
-            effective_vm_args,
-            &otp_root_str,
-            daemon && !args.shell,
-        )?;
+    let CoreInitArgs {
+        mut boot_args,
+        peer_cookies,
+        is_hidden,
+    } = assemble_core_init_args(
+        &args,
+        effective_vm_args,
+        &otp_root_str,
+        release_layout.as_ref(),
+    )?;
 
     let tokio_handle = runtime.handle().clone();
     let break_mode = vm_flags.break_mode;
@@ -279,62 +281,9 @@ fn run_core_node_inner(
         )
     };
 
-    let mut boot_flags = boot_init_flags;
-    let mut post_boot_flags = final_init_flags;
-    // OTP's `erl_epmd` finds EPMD through the `-epmd_port` init flag
-    // (`erl_epmd:get_epmd_port/0`), which erlexec adds from `ERL_EPMD_PORT`
-    // (`erts/etc/common/erlexec.c`, `add_epmd_port/0`). It takes a fixed listen
-    // port without EPMD from `-erl_epmd_port` (`erl_epmd_node_listen_port/0`),
-    // which is how DREAM's `ERL_DIST_PORT` extension (no erlexec counterpart)
-    // reaches it.
-    let epmd_port = epmd_port_override.or(config.dist.epmd.map(|addr| addr.port()));
-    let derived = [
-        ("epmd_port", epmd_port),
-        ("erl_epmd_port", config.dist.erl_dist_port),
-    ];
-    for (key, port) in derived {
-        if let Some(port) = port
-            && !boot_flags.iter().any(|(k, _)| k == key)
-        {
-            let p_str = port.to_string();
-            append_init_flag_group(&mut boot_flags, key, vec![p_str.clone()]);
-            append_init_flag_group(&mut post_boot_flags, key, vec![p_str]);
-        }
+    if let Some(port) = epmd_port_override {
+        insert_before_start_flags(&mut boot_args, &["-epmd_port".to_owned(), port.to_string()]);
     }
-    // OTP's `auth` reads the cookie from `-setcookie` (`auth:init_cookie/0`), so a
-    // cookie configured another way (`DREAM_COOKIE`, `ERL_COOKIE`, `dream.toml`)
-    // reaches it as that flag.
-    if let Some(cookie) = &config.cookie
-        && !boot_flags.iter().any(|(key, _)| key == "setcookie")
-    {
-        append_init_flag_group(&mut boot_flags, "setcookie", vec![cookie.clone()]);
-        append_init_flag_group(&mut post_boot_flags, "setcookie", vec![cookie.clone()]);
-    }
-    // Kernel starts `net_sup` only from the `-name` / `-sname` init flag
-    // (`erl_distribution:start_link/0`), so a name configured another way
-    // (`--name`, `DREAM_NODE`, `dream.toml`) reaches it as that flag. Its
-    // `net_kernel` then exists while `kernel_config` waits for `sync_nodes_*`.
-    if let Some(node) = &config.node
-        && !boot_flags
-            .iter()
-            .any(|(key, _)| key == "name" || key == "sname")
-    {
-        let key = if config.node_name_mode.is_long() {
-            "name"
-        } else {
-            "sname"
-        };
-        append_init_flag_group(&mut boot_flags, key, vec![node.clone()]);
-        append_init_flag_group(&mut post_boot_flags, key, vec![node.clone()]);
-    }
-    vm.set_init_args(boot_flags, plain_args.clone());
-    vm.set_config_descriptors(
-        launch_state
-            .loaded_sys_config
-            .iter()
-            .flatten()
-            .filter_map(|loaded| loaded.configfd.clone()),
-    );
 
     let health_ready = ReadyFlag::new();
     if config.health.enabled
@@ -355,59 +304,40 @@ fn run_core_node_inner(
 
     set_undelivered_sigterm(UndeliveredSigterm::CancelBoot);
 
-    // 1. Primordial `init` relay & preloaded process sinks.
-    vm.ensure_init_relay_before_boot()
-        .map_err(|e| DaemonError::load(format!("init relay bring-up: {e}")))?;
-
-    let boot_script_ran = args.boot.is_some();
-    let startup_flags_follow = startup_flags_follow(&args, effective_vm_args)?;
-
-    // 2. `.boot` script execution (when configured).
-    if let Some(early_exit) = run_core_boot_script(
-        &mut vm,
-        &args,
-        &config,
-        &env_tuples,
-        &bundle,
-        startup_flags_follow,
-    )? {
-        shutdown_dist(runtime, &hooks.node);
-        return Ok(early_exit);
-    }
-
-    // 3. Auto-start applications (`dream.toml [boot] start_apps` + `--start`).
-    let (deferred_distributed_apps, start_apps_exit) = run_core_start_apps(
-        &mut vm,
-        &code_path,
-        &args,
-        &config,
-        boot_script_ran,
-        &env_tuples,
-        startup_flags_follow,
-    )?;
-    if let Some(early_exit) = start_apps_exit {
-        shutdown_dist(runtime, &hooks.node);
-        return Ok(early_exit);
-    }
-
-    // Drop the boot-only `-nouser` from `init` flags now that `kernel_sup` has started.
-    vm.set_init_args(post_boot_flags, plain_args);
-
-    // 4. Start `dreamvm_net_kernel` surrogate + dial cluster seeds + deferred distributed apps.
-    let mut seed_task: Option<tokio::task::JoinHandle<()>> = None;
-    if config.node.is_some() && hooks.node.node().is_none() {
-        // A boot whose kernel started no `net_sup`, so no `net_kernel` child named
-        // the node: register the surrogate and bring the node up natively, so it
-        // is reachable at all.
-        let nk_atom = vm.atoms().intern("net_kernel");
-        if vm.dir().whereis_name(nk_atom).is_none() {
-            let _ = vm.run_scheduled_etf("dreamvm_net_kernel", "start_link", &[]);
-        }
+    // If `-master Node` was supplied, connect before booting.
+    if let Some(master) = boot_args
+        .iter()
+        .position(|arg| arg == "-master")
+        .and_then(|at| boot_args.get(at + 1))
+        .cloned()
+    {
+        let Some(node_ref) = hooks.node.node() else {
+            return Err(DaemonError::usage(format!(
+                "erl -master {master} requires -name or -sname"
+            )));
+        };
+        let master_name = NodeName::parse(&master)
+            .map_err(|e| DaemonError::usage(format!("invalid -master node {master:?}: {e}")))?;
         runtime
-            .block_on(hooks.node.start_unattached_boot_node())
-            .map_err(DaemonError::load)?;
+            .block_on(node_ref.connect_node(&master_name))
+            .map_err(|e| DaemonError::load(format!("cannot connect -master to {master}: {e}")))?;
     }
+
+    let (init_flags, plain_args) = init_flag_groups(&boot_args);
+    vm.set_init_args(init_flags, plain_args);
+    vm.boot_through_init(&boot_args)
+        .map_err(|e| DaemonError::load(format!("boot: {e}")))?;
+
+    let mut seed_task: Option<tokio::task::JoinHandle<()>> = None;
     if let Some(node) = hooks.node.node() {
+        {
+            let _enter = tokio_handle.enter();
+            hooks
+                .node
+                .ensure_boot_accepting()
+                .map_err(|e| DaemonError::load(accept_failure(e)))?;
+        }
+
         let seeds: Vec<NodeName> = config
             .cluster
             .seed_nodes
@@ -447,81 +377,6 @@ fn run_core_node_inner(
         daemon_enote!("note: RELEASE_DISTRIBUTION=none -- running non-distributed");
     } else {
         daemon_enote!("note: no node name configured; running non-distributed");
-    }
-
-    if !deferred_distributed_apps.is_empty()
-        && let Some(early_exit) =
-            run_core_deferred_distributed_apps(&mut vm, &deferred_distributed_apps, &config)?
-    {
-        if let Some(t) = seed_task.take() {
-            t.abort();
-        }
-        shutdown_dist(runtime, &hooks.node);
-        return Ok(early_exit);
-    }
-
-    // 5. Custom `-user <Mod>` (such as OTP `peer` child nodes). OTP's `user_sup:init/1` applies
-    //    `Mod:start()` during kernel start, before `.erlang` and `-eval`; it runs here because the
-    //    boot withholds it until the node name and distribution are in place.
-    if let Some(user_mod) = custom_user_mod
-        && let Ok(CoreExecOutcome::Halted(code)) = vm.run_scheduled_etf(&user_mod, "start", &[])
-    {
-        if let Some(t) = seed_task.take() {
-            t.abort();
-        }
-        shutdown_dist(runtime, &hooks.node);
-        return Ok(halt_code_for_exit(&vm, code));
-    }
-
-    // 6. Ensure headless `user` / `standard_error` / `file_server_2` are registered if no boot claimed them.
-    vm.ensure_kernel_io()
-        .map_err(|e| DaemonError::load(format!("kernel I/O initialization: {e}")))?;
-
-    // 7. `.erlang` startup file (`dreamvm erl` default boot).
-    if launch_state.eval_erlangrc && vm.check_module_export("c", "erlangrc", 0).is_ok() {
-        let _ = vm.run_scheduled_etf("c", "erlangrc", &[]);
-    }
-
-    // 8. `-eval` / `-s` / `-run` / `-S` command-line boot actions.
-    let shim_entries = collect_shim_entries(&args, effective_vm_args)?;
-    let shim_mfas = shim_entries_to_mfas(&shim_entries)?;
-    if !shim_mfas.is_empty() {
-        let actions: Vec<CoreBootAction> = shim_mfas
-            .into_iter()
-            .map(|(m, f, a)| CoreBootAction::Apply {
-                module: m.as_str().to_owned(),
-                function: f.as_str().to_owned(),
-                args: a,
-            })
-            .collect();
-        match vm.run_erl_boot_actions(&actions) {
-            Ok(CoreExecOutcome::Halted(code)) => {
-                if let Some(t) = seed_task.take() {
-                    t.abort();
-                }
-                shutdown_dist(runtime, &hooks.node);
-                return Ok(halt_code_for_exit(&vm, code));
-            }
-            Ok(CoreExecOutcome::Value(_)) => {}
-            Ok(CoreExecOutcome::Exception { class, reason }) => {
-                eprintln!(
-                    "init terminating in do_boot ({{{class},{}}})",
-                    erly_dialect::Dialect::Erlang.term(&reason),
-                );
-                if let Some(t) = seed_task.take() {
-                    t.abort();
-                }
-                shutdown_dist(runtime, &hooks.node);
-                return Ok(EXIT_EXCEPTION);
-            }
-            Err(err) => {
-                if let Some(t) = seed_task.take() {
-                    t.abort();
-                }
-                shutdown_dist(runtime, &hooks.node);
-                return Err(DaemonError::load(err.to_string()));
-            }
-        }
     }
 
     // 9. Steady-state serve loop until `erlang:halt` / `init:stop` or `SIGTERM` / `SIGINT`.
@@ -786,21 +641,20 @@ fn seed_vm_settings(
     }
 }
 
-type CoreInitArgsParts = (
-    Vec<(String, Vec<Vec<String>>)>,
-    Vec<(String, Vec<Vec<String>>)>,
-    Vec<String>,
-    Vec<(String, String)>,
-    bool,
-    Option<String>,
-);
+/// The launcher's init flags in OTP's `BootArgs` shape (`erl_init:start/2`): each flag
+/// followed by its values, in command-line order, then `-extra` and the plain arguments.
+struct CoreInitArgs {
+    boot_args: Vec<String>,
+    peer_cookies: Vec<(String, String)>,
+    is_hidden: bool,
+}
 
 fn assemble_core_init_args(
     args: &DaemonArgs,
     effective_vm_args: Option<&Path>,
     otp_root_str: &str,
-    no_input: bool,
-) -> Result<CoreInitArgsParts, DaemonError> {
+    release_layout: Option<&crate::release_layout::ReleaseLayout>,
+) -> Result<CoreInitArgs, DaemonError> {
     let mut pairs: Vec<(String, Vec<String>)> = Vec::new();
     let mut plain_args: Vec<String> = Vec::new();
 
@@ -827,6 +681,47 @@ fn assemble_core_init_args(
         }
     }
 
+    let has_flag = |pairs: &[(String, Vec<String>)], key: &str| {
+        pairs
+            .iter()
+            .any(|(name, _)| name.trim_start_matches(['-', '+']) == key)
+    };
+    // DREAM's own launch options name the boot script, its variables and the
+    // configuration files that OTP's `erl` takes as `-boot`, `-boot_var` and `-config`.
+    if !has_flag(&pairs, "boot")
+        && let Some(boot) = &args.boot
+    {
+        let boot = boot.to_string_lossy();
+        let name = boot.strip_suffix(".boot").unwrap_or(&boot);
+        pairs.push(("-boot".to_owned(), vec![name.to_owned()]));
+    }
+    let given_boot_vars = extract_boot_var_flags(
+        &pairs
+            .iter()
+            .flat_map(|(name, values)| std::iter::once(name).chain(values))
+            .cloned()
+            .collect::<Vec<_>>(),
+    );
+    for pair in args.boot_var.as_chunks::<2>().0 {
+        if !given_boot_vars.as_chunks::<2>().0.iter().any(|given| given[0] == pair[0]) {
+            pairs.push(("-boot_var".to_owned(), pair.to_vec()));
+        }
+    }
+    let mut config_files: Vec<String> = args
+        .sys_config
+        .iter()
+        .map(|path| path.to_string_lossy().into_owned())
+        .collect();
+    if config_files.is_empty()
+        && !has_flag(&pairs, "config")
+        && let Some(layout) = release_layout
+    {
+        config_files.push(layout.sys_config.to_string_lossy().into_owned());
+    }
+    if !config_files.is_empty() {
+        pairs.push(("-config".to_owned(), config_files));
+    }
+
     let release_vars: &[(&str, &str)] = &[
         ("RELEASE_VSN", "-release_vsn"),
         ("RELEASE_ROOT", "-release_root"),
@@ -844,65 +739,35 @@ fn assemble_core_init_args(
         }
     }
 
-    let root_already_set = pairs
-        .iter()
-        .any(|(name, _)| name.trim_start_matches(['-', '+']) == "root");
-    if !root_already_set {
-        pairs.insert(0, ("-root".to_owned(), vec![otp_root_str.to_owned()]));
+    // OTP's `erl` script leads with `-root`, `-bindir` (`init:boot/1` requires exactly one),
+    // `-progname` and `-home`.
+    let mut leading: Vec<(String, Vec<String>)> = Vec::new();
+    if !has_flag(&pairs, "root") {
+        leading.push(("-root".to_owned(), vec![otp_root_str.to_owned()]));
     }
-    // `erl` passes `-bindir` after `-root`; `CoreVm::set_init_args` adds it there.
-    let progname_already_set = pairs
-        .iter()
-        .any(|(name, _)| name.trim_start_matches(['-', '+']) == "progname");
-    if !progname_already_set {
-        let after_bindir = pairs
-            .iter()
-            .position(|(name, _)| name.trim_start_matches(['-', '+']) == "bindir")
-            .map_or(1, |at| at + 1);
-        pairs.insert(
-            after_bindir,
-            ("-progname".to_owned(), vec![invoked_program_name()]),
-        );
+    if !has_flag(&pairs, "bindir") {
+        let bindir = Path::new(otp_root_str)
+            .join(format!("erts-{}", dreamvm_config::PINNED_ERTS_VERSION))
+            .join("bin");
+        leading.push((
+            "-bindir".to_owned(),
+            vec![bindir.to_string_lossy().into_owned()],
+        ));
     }
-    let home_already_set = pairs
-        .iter()
-        .any(|(name, _)| name.trim_start_matches(['-', '+']) == "home");
-    if !home_already_set && let Some(home) = std::env::var_os("HOME") {
-        let after_progname = pairs
-            .iter()
-            .position(|(name, _)| name.trim_start_matches(['-', '+']) == "progname")
-            .map_or(2, |at| at + 1);
-        pairs.insert(
-            after_progname,
-            (
-                "-home".to_owned(),
-                vec![home.to_string_lossy().into_owned()],
-            ),
-        );
+    if !has_flag(&pairs, "progname") {
+        leading.push(("-progname".to_owned(), vec![invoked_program_name()]));
     }
+    if !has_flag(&pairs, "home")
+        && let Some(home) = std::env::var_os("HOME")
+    {
+        leading.push((
+            "-home".to_owned(),
+            vec![home.to_string_lossy().into_owned()],
+        ));
+    }
+    pairs.splice(0..0, leading);
 
-    // A daemon without `--shell` never reads its standard input: it boots as
-    // `erl -noinput` does (erlexec records `-noshell -noinput`), so kernel's
-    // `user_sup` starts `user_drv` without an Eshell that would halt the node
-    // on end of input. An explicit user-control flag keeps its own selection.
-    let explicit_user_mode = pairs.iter().any(|(name, _)| {
-        matches!(
-            name.trim_start_matches(['-', '+']),
-            "user" | "nouser" | "noshell" | "noinput" | "oldshell" | "master"
-        )
-    });
-    if no_input && !explicit_user_mode {
-        let after_home = pairs
-            .iter()
-            .position(|(name, _)| name.trim_start_matches(['-', '+']) == "home")
-            .map_or(0, |at| at + 1);
-        pairs.insert(after_home, ("-noinput".to_owned(), Vec::new()));
-        pairs.insert(after_home, ("-noshell".to_owned(), Vec::new()));
-    }
-
-    let is_hidden = pairs
-        .iter()
-        .any(|(name, _)| matches!(name.trim_start_matches(['-', '+']), "hidden"));
+    let is_hidden = has_flag(&pairs, "hidden");
 
     let mut peer_cookies_map: std::collections::BTreeMap<String, Option<String>> =
         std::collections::BTreeMap::new();
@@ -921,41 +786,57 @@ fn assemble_core_init_args(
         .filter_map(|(n, c)| c.map(|cookie| (n, cookie)))
         .collect();
 
-    let custom_user_opt = selected_custom_user(
-        pairs
-            .iter()
-            .map(|(name, values)| (name.trim_start_matches(['-', '+']), values.as_slice())),
-    )
-    .map(str::to_owned);
-
-    let mut final_flags: Vec<(String, Vec<Vec<String>>)> = Vec::new();
-    let mut boot_flags: Vec<(String, Vec<Vec<String>>)> = Vec::new();
-    for (raw_name, vals) in pairs {
-        if raw_name.starts_with('+') {
-            continue;
+    let mut boot_args = Vec::new();
+    for (name, values) in pairs {
+        if name.starts_with('-') && name.len() > 1 {
+            boot_args.push(name);
+            boot_args.extend(values);
         }
-        let key = raw_name.trim_start_matches('-').to_owned();
-        if key.is_empty() {
-            continue;
-        }
-        append_init_flag_group(&mut final_flags, &key, vals.clone());
-        // `-sname` / `-name` stay visible to `kernel_sup`: `erl_distribution:start_link/0`
-        // builds OTP's `net_sup`, and its `net_kernel` child is the native surrogate that
-        // attaches to the already-running `CoreDreamNode`.
-        append_init_flag_group(&mut boot_flags, &key, vals);
     }
-    if custom_user_opt.is_some() {
-        append_init_flag_group(&mut boot_flags, "nouser", Vec::new());
+    if !plain_args.is_empty() {
+        boot_args.push("-extra".to_owned());
+        boot_args.extend(plain_args);
     }
 
-    Ok((
-        boot_flags,
-        final_flags,
-        plain_args,
+    Ok(CoreInitArgs {
+        boot_args,
         peer_cookies,
         is_hidden,
-        custom_user_opt,
-    ))
+    })
+}
+
+/// Inserts `flag` before the first `-s`, `-run`, `-eval` or `-S` start instruction (or before
+/// `-extra`), so `init` sees it among the flags and runs it after the boot script.
+fn insert_before_start_flags(boot_args: &mut Vec<String>, flag: &[String]) {
+    let at = boot_args
+        .iter()
+        .position(|arg| matches!(arg.as_str(), "-s" | "-run" | "-eval" | "-S" | "-extra"))
+        .unwrap_or(boot_args.len());
+    boot_args.splice(at..at, flag.iter().cloned());
+}
+
+/// The flag groups and plain arguments `init:parse_boot_args/1` derives from `boot_args`, for
+/// the Rust `code` intercepts that read `-root` and `-elixir_root`.
+fn init_flag_groups(boot_args: &[String]) -> (Vec<(String, Vec<Vec<String>>)>, Vec<String>) {
+    let mut groups: Vec<(String, Vec<Vec<String>>)> = Vec::new();
+    let mut at = 0;
+    while at < boot_args.len() {
+        let arg = boot_args[at].as_str();
+        if arg == "-extra" {
+            return (groups, boot_args[at + 1..].to_vec());
+        }
+        let values_end = boot_args[at + 1..]
+            .iter()
+            .position(|value| value.starts_with('-'))
+            .map_or(boot_args.len(), |offset| at + 1 + offset);
+        if let Some(flag) = arg.strip_prefix('-')
+            && !matches!(flag, "s" | "run" | "eval" | "S" | "-" | "")
+        {
+            append_init_flag_group(&mut groups, flag, boot_args[at + 1..values_end].to_vec());
+        }
+        at = values_end;
+    }
+    (groups, Vec::new())
 }
 
 fn append_init_flag_group(
