@@ -347,9 +347,12 @@ pub mod embed {
     //! the ranges `erl +P` and `erl +t` accept; a value outside them is a
     //! [`LimitError`].
     //! BEAM-capable builds also accept runtime and application bundles,
-    //! library directories, and raw `.beam` bytes. [`Vm::node`] returns its
-    //! [`Node`](crate::process::Node) handle, and [`Vm::stop`] runs the bounded
-    //! drain and reports a [`ShutdownOutcome`].
+    //! library directories, raw `.beam` bytes, and the `erl`-style command line
+    //! that `init:get_argument/1` and `init:get_plain_arguments/0` report.
+    //! [`Vm::node`] returns its [`Node`](crate::process::Node) handle, and
+    //! [`Vm::stop`] runs the bounded drain and reports a [`ShutdownOutcome`],
+    //! which is `Halted { status }` when BEAM code stopped the VM with
+    //! `init:stop/1` or `halt/1`.
     //!
     //! # Examples
     //!

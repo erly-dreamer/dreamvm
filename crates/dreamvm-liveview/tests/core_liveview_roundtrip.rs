@@ -25,7 +25,10 @@ use dreamvm_native::__private::core_word::{
     ATOM_FALSE, ATOM_TRUE, AtomTable, BrandWord, HDR_FLATMAP, HDR_KEY_TUPLE, HDR_SUBTAG_MASK,
     RawWord, TAG_BOXED, TAG_CONS, TAG_TUPLE,
 };
-use dreamvm_native::codec::{Decode, TurnByteScratch, TurnDecoder};
+// The decoder is built over a raw test heap, so its scratch comes from the
+// same implementation paths as `TurnRead` and `AtomTable`.
+use dreamvm_native::__private::nif::core_codec::TurnByteScratch;
+use dreamvm_native::codec::{Decode, TurnDecoder};
 
 // Deliberately declared out of lexical order (`zebra`, `alpha`, `flag`) to prove
 // `#[derive(Assigns)]` pre-sorts keys to `["alpha", "flag", "zebra"]` at compile time!

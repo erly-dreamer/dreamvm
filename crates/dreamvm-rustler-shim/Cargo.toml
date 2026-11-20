@@ -14,7 +14,7 @@ description = "Supported Rustler 0.37 source-compatibility subset for linked DRE
 
 [dependencies]
 dreamvm-rustler-macros = { path = "../dreamvm-rustler-macros" }
-dreamvm-nif = { path = "../dreamvm-nif", optional = true }
+dreamvm-nif = { path = "../dreamvm-nif" }
 dreamvm-core-word = { workspace = true }
 dreamvm-core-heap = { workspace = true }
 dreamvm-core-bif = { workspace = true }
@@ -40,7 +40,7 @@ dreamvm-resources = { path = "../dreamvm-resources" }
 inventory = { workspace = true }
 
 [features]
-big_integer = ["dep:num-bigint", "dep:dreamvm-nif"]
+big_integer = ["dep:num-bigint"]
 default = ["nif_version_2_15"]
 derive = []
 nif_version_2_14 = []

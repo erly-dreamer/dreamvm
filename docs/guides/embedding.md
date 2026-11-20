@@ -60,14 +60,26 @@ right choice when the host is not already async.
 
 In a full-BEAM build, `VmConfig::new()` starts with an empty code path — the VM
 has no opinion about where your modules live. Point it at the libraries you
-need and name any application it should start:
+need:
 
 ```rust
 let config = VmConfig::new()
     .tokio_handle(tokio::runtime::Handle::current())
-    .library_dirs([otp_root.join("lib"), elixir_root.join("lib")])
-    .start_application("elixir");
+    .library_dir(otp_root.join("lib"))
+    .library_dir(elixir_root.join("lib"));
 ```
+
+BEAM code that reads its command line sees the arguments you configure, as if
+the VM had been started with `erl -mode embedded -extra input.csv`:
+
+```rust
+let config = VmConfig::new()
+    .argument(atom("mode"), ["embedded"])
+    .plain_arguments(["input.csv"]);
+```
+
+`init:get_argument(mode)` returns `{ok, [["embedded"]]}`; a repeated flag keeps
+each occurrence in order. `init:get_plain_arguments()` returns `["input.csv"]`.
 
 Native-only applications skip this entirely.
 
@@ -120,7 +132,9 @@ if shutdown != ShutdownOutcome::Drained {
 children, then remaining hosted services are cancelled without orderly
 terminate callbacks. `Drained` confirms their state and captures have retired.
 If retirement cannot finish within the shutdown deadline, the outcome is
-`TimedOut`. See [Errors and process lifecycle](errors-and-lifecycle.md) for
+`TimedOut`. When BEAM code calls `init:stop/1` or `halt/1`, the VM stops at
+once, as OTP halts, and `stop` reports `Halted { status }` with the requested
+exit status. See [Errors and process lifecycle](errors-and-lifecycle.md) for
 shutdown outcomes.
 
 Finish application-level protocol shutdown while the VM is running. For OTP
