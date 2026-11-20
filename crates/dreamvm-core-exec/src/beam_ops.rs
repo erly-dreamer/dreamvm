@@ -10323,28 +10323,12 @@ fn try_eval_host_boot_bif(
             )))
         }
         ("code", "ensure_modules_loaded", 1) => {
-            let Some(items) = unpack_proper_list(env.heap, env.regs[0]) else {
-                return Some(Err(raise_beam_error(
-                    env,
-                    pc,
-                    *reds,
-                    ATOM_ERROR,
-                    RawWord::atom(ATOM_BADARG),
-                )));
-            };
-            let mut mod_atoms = Vec::with_capacity(items.len());
-            for it in items {
-                let Some(ma) = it.as_atom() else {
-                    return Some(Err(raise_beam_error(
-                        env,
-                        pc,
-                        *reds,
-                        ATOM_ERROR,
-                        RawWord::atom(ATOM_BADARG),
-                    )));
-                };
-                mod_atoms.push(ma);
-            }
+            // Anything but a proper list of atoms is left to `code.erl`, which owns the
+            // resulting error.
+            let mod_atoms: Vec<u32> = unpack_proper_list(env.heap, env.regs[0])?
+                .into_iter()
+                .map(|it| it.as_atom())
+                .collect::<Option<_>>()?;
             for &ma in &mod_atoms {
                 if ma != env.module.name_atom
                     && cs.get_active(ma).is_none()
@@ -10385,15 +10369,8 @@ fn try_eval_host_boot_bif(
             )))
         }
         ("code", "is_loaded", 1) => {
-            let Some(m_atom) = env.regs[0].as_atom() else {
-                return Some(Err(raise_beam_error(
-                    env,
-                    pc,
-                    *reds,
-                    ATOM_ERROR,
-                    RawWord::atom(ATOM_BADARG),
-                )));
-            };
+            // `code.erl` guards with `is_atom/1` and owns the `function_clause`.
+            let m_atom = env.regs[0].as_atom()?;
             let is_pre = atoms.resolve(m_atom).is_some_and(|s| {
                 is_preloaded_module_name(&s) || is_pure_native_bif_module(Some(cs), m_atom, &s)
             });
@@ -10437,15 +10414,8 @@ fn try_eval_host_boot_bif(
             }
         }
         ("code", "which", 1) => {
-            let Some(m_atom) = env.regs[0].as_atom() else {
-                return Some(Err(raise_beam_error(
-                    env,
-                    pc,
-                    *reds,
-                    ATOM_ERROR,
-                    RawWord::atom(ATOM_BADARG),
-                )));
-            };
+            // `code.erl` guards with `is_atom/1` and owns the `function_clause`.
+            let m_atom = env.regs[0].as_atom()?;
             let name = atoms.resolve(m_atom).unwrap_or_default();
             let loaded_file = cs
                 .get_active(m_atom)
@@ -10488,15 +10458,8 @@ fn try_eval_host_boot_bif(
             }
         }
         ("code", "get_object_code", 1) => {
-            let Some(m_atom) = env.regs[0].as_atom() else {
-                return Some(Err(raise_beam_error(
-                    env,
-                    pc,
-                    *reds,
-                    ATOM_ERROR,
-                    RawWord::atom(ATOM_BADARG),
-                )));
-            };
+            // `code.erl` guards with `is_atom/1` and owns the `function_clause`.
+            let m_atom = env.regs[0].as_atom()?;
             let name = atoms.resolve(m_atom).unwrap_or_default();
             match cs.read_object_code_bytes(&name) {
                 Some(bytes) => {
