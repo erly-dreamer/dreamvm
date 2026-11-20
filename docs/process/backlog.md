@@ -75,6 +75,23 @@ instrumentation in the executors. The ignored `planned_*` tests in
 `process_info(Pid, message_queue_data)` raises `badarg`
 (`off_heap_mailbox_matches_pinned_otp`, ignored as known-red).
 
+### Close the remaining port link, monitor and backend gaps
+
+`dream_port_lifecycle_diff` still fails five probes. Three wait on the
+priority-signal BIFs (`link/2`, `exit/3`, `exit_signal/2`, `process_info`
+`priority_messages`); one is the busy-port sender suspension for `Port ! Msg`;
+the link-cohort probe also needs port `trace` events and `trace_delivered/1`,
+and a stale-creation local port must answer `link/1` with `noproc` (an external
+port whose node is this node with another creation is treated as a closed one;
+a port of another node stays `badarg`). `dream_port_monitor_diff` needs
+`monitor(port, RegisteredName)` (the `DOWN` object is `{Name, Node}`) and
+`process_info(Pid, monitors | monitored_by)` for port monitors. The
+`dream_inet_deliver_port_diff`, `dream_inet_reuseport_diff` and
+`dream_inet_controlling_process_flush_diff` probes open sockets through
+`gen_udp_socket` because DREAM seeds `inet_backend = socket`, where OTP
+defaults to the inet driver; their `{deliver, port}` at open, raw `getopts`
+shape and forwarded-message cases follow from that backend choice.
+
 ### Fix port tracing and spawn driver names
 
 `dream_port_trace_lifecycle_diff` compares port tracing against the pinned OTP

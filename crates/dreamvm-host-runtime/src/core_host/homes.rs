@@ -4612,9 +4612,9 @@ impl dreamvm_core_actor::CoreSubsystemHooks for HostBeamSubsystems {
                 })
                 .unwrap_or(RawWord::nil())
         };
-        let build_links = |h: &mut RegionOwner| -> RawWord {
+        let build_pid_list = |h: &mut RegionOwner, pids: &[RawWord]| -> RawWord {
             let mut cur = RawWord::nil();
-            for &p in info.links.iter().rev() {
+            for &p in pids.iter().rev() {
                 cur = h
                     .with_heap_mut(|hm| hm.overflow_mut().alloc_cons(p, cur))
                     .map(|(mut w, ov)| {
@@ -4627,6 +4627,7 @@ impl dreamvm_core_actor::CoreSubsystemHooks for HostBeamSubsystems {
             }
             cur
         };
+        let build_links = |h: &mut RegionOwner| build_pid_list(h, &info.links);
         if let Some(ia) = item_atom {
             let item_str = atoms.resolve(ia).ok_or(dreamvm_core_word::ATOM_BADARG)?;
             return match item_str.as_str() {
@@ -4661,6 +4662,15 @@ impl dreamvm_core_actor::CoreSubsystemHooks for HostBeamSubsystems {
                 }
                 "memory" => Ok(tup2(heap, "memory", RawWord::small(64))),
                 "monitors" => Ok(tup2(heap, "monitors", RawWord::nil())),
+                "monitored_by" => {
+                    let v = build_pid_list(heap, &info.monitored_by);
+                    Ok(tup2(heap, "monitored_by", v))
+                }
+                "parallelism" => Ok(tup2(
+                    heap,
+                    "parallelism",
+                    RawWord::atom(dreamvm_core_word::ATOM_FALSE),
+                )),
                 "locking" => Ok(tup2(heap, "locking", RawWord::atom(ATOM_FALSE))),
                 _ => Err(dreamvm_core_word::ATOM_BADARG),
             };

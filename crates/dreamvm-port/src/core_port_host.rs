@@ -1004,8 +1004,10 @@ impl CorePortHost {
         } else {
             #[cfg(unix)]
             {
-                cmd.stdin(Stdio::null())
-                    .stdout(Stdio::null())
+                // `nouse_stdio`: the child keeps the VM's own standard streams; the port's
+                // pipes are fds 3 and 4.
+                cmd.stdin(Stdio::inherit())
+                    .stdout(Stdio::inherit())
                     .stderr(Stdio::inherit());
                 let mut mappings = Vec::with_capacity(2);
                 if opts.write {

@@ -254,6 +254,8 @@ pub struct PortInfo {
     pub connected_owner: RawWord,
     pub links: Vec<RawWord>,
     pub monitor_count: usize,
+    /// Watchers of this port, one entry per monitor (`port_info(Port, monitored_by)`).
+    pub monitored_by: Vec<RawWord>,
     pub input_bytes: u64,
     pub output_bytes: u64,
     pub input_msgs: u64,
@@ -2527,6 +2529,11 @@ impl PortTable {
             connected_owner: RawWord(inner.connected_owner),
             links: inner.links.iter().copied().map(RawWord).collect(),
             monitor_count: inner.monitors.len(),
+            monitored_by: inner
+                .monitors
+                .iter()
+                .map(|&(watcher, _)| RawWord(watcher))
+                .collect(),
             input_bytes: inner.input_bytes,
             output_bytes: inner.output_bytes,
             input_msgs: inner.input_msgs,

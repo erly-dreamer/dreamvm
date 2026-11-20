@@ -2522,6 +2522,11 @@ impl dreamvm_core_actor::CoreSubsystemHooks for CoreVmSubsystems {
             )))
         };
         let links_etf: Vec<EtfTerm> = info.links.iter().filter_map(|&p| pid_etf(p)).collect();
+        let monitored_by_etf: Vec<EtfTerm> = info
+            .monitored_by
+            .iter()
+            .filter_map(|&p| pid_etf(p))
+            .collect();
         let owner_etf = pid_etf(info.connected_owner)
             .unwrap_or_else(|| EtfTerm::Atom(Atom::known("undefined")));
         let tup2 = |k: &str, v: EtfTerm| -> EtfTerm {
@@ -2571,6 +2576,14 @@ impl dreamvm_core_actor::CoreSubsystemHooks for CoreVmSubsystems {
                 ),
                 "memory" => tup2("memory", EtfTerm::SmallInteger(64)),
                 "monitors" => tup2("monitors", EtfTerm::Nil),
+                "monitored_by" => tup2(
+                    "monitored_by",
+                    EtfTerm::List {
+                        elements: monitored_by_etf,
+                        tail: Box::new(EtfTerm::Nil),
+                    },
+                ),
+                "parallelism" => tup2("parallelism", EtfTerm::Atom(Atom::known("false"))),
                 "locking" => tup2("locking", EtfTerm::Atom(Atom::known("false"))),
                 _ => return Err(dreamvm_core_word::ATOM_BADARG),
             };
