@@ -34,8 +34,8 @@ use dreamvm_core_actor::{
 };
 use dreamvm_core_heap::OriginAlloc;
 use dreamvm_core_word::{
-    ATOM_DOWN, ATOM_EXIT_UPPER, ATOM_NORMAL, ATOM_OK, HDR_SUBTAG_MASK, HDR_TUPLE, RawWord,
-    TAG_TUPLE,
+    ATOM_DOWN, ATOM_EXIT_UPPER, ATOM_NORMAL, ATOM_OK, ATOM_PORT, HDR_SUBTAG_MASK, HDR_TUPLE,
+    RawWord, TAG_TUPLE,
 };
 
 fn make_port_atoms() -> PortAtomIds {
@@ -43,7 +43,6 @@ fn make_port_atoms() -> PortAtomIds {
         inet_reply: 100,
         tcp: 101,
         data: 102,
-        port: 103,
         down: ATOM_DOWN,
         noproc: 104,
         normal: ATOM_NORMAL,
@@ -965,7 +964,7 @@ fn io_port_driver_end_to_end_actor_signal_fold_down_ref_flush_links_and_exit_otp
         read_local_ref_id(&watcher_actor.exec.heap, down_elems[1]),
         Some(mon_id_1)
     );
-    assert_eq!(down_elems[2], RawWord::atom(atoms.port));
+    assert_eq!(down_elems[2], RawWord::atom(ATOM_PORT));
     assert_eq!(down_elems[3], p1);
     assert_eq!(down_elems[4], RawWord::atom(atom_boom));
 

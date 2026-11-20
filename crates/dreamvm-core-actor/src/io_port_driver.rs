@@ -560,14 +560,15 @@ pub trait IoTrapHost: Send + Sync {
         data: &[u8],
     );
     /// Delivers `{'DOWN', Ref, port, Object, Reason}`. `Object` is `port_word`, or
-    /// `{Name, Node}` when `name` is the registered name the monitor was created with.
+    /// `{Name, Node}` when `name` is the registered name the monitor was created with
+    /// (`0` for a monitor by port).
     fn deliver_port_down(
         &self,
         watcher_pid: RawWord,
         mon_ref_id: u64,
         port_word: RawWord,
         name: u32,
-        reason_atom: u32,
+        reason: &DetachedTerm,
     );
     fn deliver_port_exit(&self, linked_pid: RawWord, port_word: RawWord, reason_atom: u32);
     /// `deliver_port_exit` for an arbitrary exit reason (`exit(Port, Reason)`). The default
@@ -581,31 +582,6 @@ pub trait IoTrapHost: Send + Sync {
         if let Some(reason_atom) = reason.as_atom() {
             self.deliver_port_exit(linked_pid, port_word, reason_atom);
         }
-    }
-    /// `deliver_port_down` for an arbitrary exit reason.
-    fn deliver_port_down_term(
-        &self,
-        watcher_pid: RawWord,
-        mon_ref_id: u64,
-        port_word: RawWord,
-        reason: &DetachedTerm,
-    ) {
-        if let Some(reason_atom) = reason.as_atom() {
-            self.deliver_port_down(watcher_pid, mon_ref_id, port_word, reason_atom);
-        }
-    }
-    /// `deliver_port_down_term` for a monitor created by registered name
-    /// (`monitor(port, Name)`): the `'DOWN'` object is `{Name, Node}` while `named_atom` is
-    /// non-zero. Hosts that only record events ignore the name.
-    fn deliver_port_down_named(
-        &self,
-        watcher_pid: RawWord,
-        mon_ref_id: u64,
-        port_word: RawWord,
-        _named_atom: u32,
-        reason: &DetachedTerm,
-    ) {
-        self.deliver_port_down_term(watcher_pid, mon_ref_id, port_word, reason);
     }
     fn deliver_port_link(&self, linked_pid: RawWord, port_word: RawWord);
     fn deliver_port_unlink(&self, linked_pid: RawWord, port_word: RawWord);
@@ -650,7 +626,6 @@ pub struct PortAtomIds {
     pub inet_reply: u32,
     pub tcp: u32,
     pub data: u32,
-    pub port: u32,
     pub down: u32,
     pub noproc: u32,
     pub normal: u32,
@@ -832,7 +807,7 @@ impl IoTrapHost for DirectoryIoTrapHost {
         mon_ref_id: u64,
         port_word: RawWord,
         name: u32,
-        reason_atom: u32,
+        reason: &DetachedTerm,
     ) {
         // The watcher's fold builds the DOWN, so a demonitored or flushed monitor
         // drops it just as it drops a process DOWN.
@@ -842,7 +817,7 @@ impl IoTrapHost for DirectoryIoTrapHost {
                 monitor_ref: mon_ref_id,
                 dead_pid: port_word,
                 named_target_atom: name,
-                reason: DetachedTerm::immediate(RawWord::atom(reason_atom)),
+                reason: reason.clone(),
             },
         );
     }
@@ -872,36 +847,6 @@ impl IoTrapHost for DirectoryIoTrapHost {
                 reason: reason.clone(),
                 linked: true,
                 direct_kill: false,
-            },
-        );
-    }
-
-    fn deliver_port_down_term(
-        &self,
-        watcher_pid: RawWord,
-        mon_ref_id: u64,
-        port_word: RawWord,
-        reason: &DetachedTerm,
-    ) {
-        self.deliver_port_down_named(watcher_pid, mon_ref_id, port_word, 0, reason);
-    }
-
-    fn deliver_port_down_named(
-        &self,
-        watcher_pid: RawWord,
-        mon_ref_id: u64,
-        port_word: RawWord,
-        named_atom: u32,
-        reason: &DetachedTerm,
-    ) {
-        let _ = self.send_signal_counted(
-            watcher_pid,
-            SignalEnvelope::PortDown {
-                monitor_ref: mon_ref_id,
-                port: port_word,
-                kind_atom: self.atoms.port,
-                named_target_atom: named_atom,
-                reason: reason.clone(),
             },
         );
     }
@@ -959,7 +904,7 @@ pub enum PortNotice {
         watcher_pid: RawWord,
         mon_ref_id: u64,
         port_word: RawWord,
-        named_atom: u32,
+        name: u32,
         reason: DetachedTerm,
     },
     ResumeWaiter {
@@ -1006,15 +951,9 @@ pub fn deliver_port_notices(host: &dyn IoTrapHost, notices: Vec<PortNotice>) {
                 watcher_pid,
                 mon_ref_id,
                 port_word,
-                named_atom,
+                name,
                 reason,
-            } => host.deliver_port_down_named(
-                watcher_pid,
-                mon_ref_id,
-                port_word,
-                named_atom,
-                &reason,
-            ),
+            } => host.deliver_port_down(watcher_pid, mon_ref_id, port_word, name, &reason),
             PortNotice::ResumeWaiter {
                 waiter_pid,
                 port_word,
@@ -1065,15 +1004,16 @@ impl IoTrapHost for DeferredIoTrapHost<'_> {
         watcher_pid: RawWord,
         mon_ref_id: u64,
         port_word: RawWord,
-        reason_atom: u32,
+        name: u32,
+        reason: &DetachedTerm,
     ) {
-        self.deliver_port_down_named(
+        lock_mutex(&self.notices).push(PortNotice::Down {
             watcher_pid,
             mon_ref_id,
             port_word,
-            0,
-            &DetachedTerm::immediate(RawWord::atom(reason_atom)),
-        );
+            name,
+            reason: reason.clone(),
+        });
     }
     fn deliver_port_exit(&self, linked_pid: RawWord, port_word: RawWord, reason_atom: u32) {
         self.deliver_port_exit_term(
@@ -1091,22 +1031,6 @@ impl IoTrapHost for DeferredIoTrapHost<'_> {
         lock_mutex(&self.notices).push(PortNotice::Exit {
             linked_pid,
             port_word,
-            reason: reason.clone(),
-        });
-    }
-    fn deliver_port_down_named(
-        &self,
-        watcher_pid: RawWord,
-        mon_ref_id: u64,
-        port_word: RawWord,
-        named_atom: u32,
-        reason: &DetachedTerm,
-    ) {
-        lock_mutex(&self.notices).push(PortNotice::Down {
-            watcher_pid,
-            mon_ref_id,
-            port_word,
-            named_atom,
             reason: reason.clone(),
         });
     }
@@ -1279,8 +1203,12 @@ impl IoTrapHost for LocalIoTrapHost {
         mon_ref_id: u64,
         port_word: RawWord,
         name: u32,
-        reason_atom: u32,
+        reason: &DetachedTerm,
     ) {
+        // The recorder keeps atom reasons only, as it does for `'EXIT'`.
+        let Some(reason_atom) = reason.as_atom() else {
+            return;
+        };
         lock_mutex(&self.events).push(LocalPortEvent::PortDown {
             watcher_pid,
             mon_ref_id,
@@ -1800,7 +1728,7 @@ impl PortTable {
             host.deliver_port_exit_term(RawWord(linked_raw), port, reason);
         }
         for m in monitors {
-            host.deliver_port_down(RawWord(m.watcher), m.monitor_ref, port, m.name, reason_atom);
+            host.deliver_port_down(RawWord(m.watcher), m.monitor_ref, port, m.name, reason);
         }
         for waiter_raw in waiters {
             host.resume_busy_waiter(RawWord(waiter_raw), port);
@@ -1866,8 +1794,9 @@ impl PortTable {
         for linked_raw in links {
             host.deliver_port_exit(RawWord(linked_raw), port, atom_normal);
         }
+        let normal = DetachedTerm::immediate(RawWord::atom(atom_normal));
         for m in monitors {
-            host.deliver_port_down(RawWord(m.watcher), m.monitor_ref, port, m.name, atom_normal);
+            host.deliver_port_down(RawWord(m.watcher), m.monitor_ref, port, m.name, &normal);
         }
         for waiter_raw in waiters {
             host.resume_busy_waiter(RawWord(waiter_raw), port);
@@ -1911,26 +1840,6 @@ impl PortTable {
             if self.close_port_with_reason(port, reason, host).is_ok() {
                 closed_count = closed_count.saturating_add(1);
             }
-            if let Some(tid) = ticket {
-                let owner_home = owner_pid.as_pid().map(|(h, _, _)| h).unwrap_or(sched_home);
-                host.complete_io_trap(tid, port, owner_pid, owner_home);
-            }
-            for linked_raw in links {
-                host.deliver_port_exit(RawWord(linked_raw), port, reason_atom);
-            }
-            for m in monitors {
-                host.deliver_port_down(
-                    RawWord(m.watcher),
-                    m.monitor_ref,
-                    port,
-                    m.name,
-                    reason_atom,
-                );
-            }
-            for waiter_raw in waiters {
-                host.resume_busy_waiter(RawWord(waiter_raw), port);
-            }
-            closed_count = closed_count.saturating_add(1);
         }
         closed_count
     }
@@ -2646,7 +2555,8 @@ impl PortTable {
                 return true;
             }
         }
-        host.deliver_port_down(watcher_pid, mon_ref_id, port, name, self.atom_noproc);
+        let noproc = DetachedTerm::immediate(RawWord::atom(self.atom_noproc));
+        host.deliver_port_down(watcher_pid, mon_ref_id, port, name, &noproc);
         false
     }
 

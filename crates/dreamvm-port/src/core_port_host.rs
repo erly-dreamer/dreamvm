@@ -172,7 +172,6 @@ impl CorePortAtoms {
             inet_reply: self.inet_reply,
             tcp: self.tcp,
             data: self.data,
-            port: self.port,
             down: self.down,
             noproc: self.noproc,
             normal: self.normal,
@@ -1419,23 +1418,6 @@ impl CorePortHost {
     ) -> bool {
         self.table
             .monitor_port(port, watcher_pid, mon_ref_id, name, self.trap_host.as_ref())
-    }
-
-    /// Monitors the port registered as `named_atom` (`erlang:monitor(port, Name)`).
-    pub fn monitor_named_port(
-        &self,
-        port: RawWord,
-        watcher_pid: RawWord,
-        mon_ref_id: u64,
-        named_atom: u32,
-    ) -> bool {
-        self.table.monitor_named_port(
-            port,
-            watcher_pid,
-            mon_ref_id,
-            named_atom,
-            self.trap_host.as_ref(),
-        )
     }
 
     /// Demonitors `port`.
