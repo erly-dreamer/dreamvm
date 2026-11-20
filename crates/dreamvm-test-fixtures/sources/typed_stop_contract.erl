@@ -4,7 +4,7 @@
 %% observes it only through stock OTP `gen_server` calls and monitors.
 -module(typed_stop_contract).
 -behaviour(gen_server).
--export([unknown_call/1, stop_reason/2, stop_order/1, start_reference/1]).
+-export([unknown_call/1, stop_reason/2, stop_order/1, call_crash/2, start_reference/1]).
 -export([init/1, handle_call/3, handle_cast/2, terminate/2]).
 
 %% An unhandled request stops the server with {bad_call, Request}, the reason
@@ -49,6 +49,14 @@ arrivals(Tag, Acc) ->
     after 0 -> lists:reverse(Acc)
     end.
 
+%% A server that crashes inside handle_call fails the caller with
+%% {Reason, {gen_server, call, _}} and its monitors see Reason.
+call_crash(Name, Request) ->
+    Ref = erlang:monitor(process, Name),
+    {'EXIT', {CallReason, {gen_server, call, _}}} =
+        (catch gen_server:call(Name, Request)),
+    {CallReason, down(Ref)}.
+
 %% The stock OTP server the Rust service is compared against.
 start_reference(Name) ->
     {ok, _} = gen_server:start({local, Name}, ?MODULE, [], []),
@@ -56,7 +64,8 @@ start_reference(Name) ->
 
 init([]) -> {ok, no_observer}.
 
-handle_call({finish, Observer}, _From, _State) -> {stop, normal, stopped, Observer}.
+handle_call({finish, Observer}, _From, _State) -> {stop, normal, stopped, Observer};
+handle_call(explode, _From, _State) -> exit({rust_panic, <<"call callback panicked">>}).
 
 handle_cast(_Msg, State) -> {noreply, State}.
 

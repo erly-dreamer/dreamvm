@@ -168,11 +168,9 @@ impl HandleCall<FinishFor> for ReportingFinisher {
     }
 }
 
-/// What the OTP reference server shows the contract: terminate, reply, exit.
-const OTP_STOP_ORDER: &str = "{normal,[terminated,{reply,stopped}]}";
-
-#[test]
-fn typed_stop_with_reply_terminates_before_replying_like_otp() {
+/// Runs `contract` against the OTP reference server `reference` under pinned
+/// `erl` and returns what it printed with `~0p`.
+fn otp_reference(contract: &str) -> String {
     let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP");
     // Only this module joins OTP's code path; the fixture directory shadows OTP.
     let code_dir = tempfile::tempdir().expect("scratch code directory");
@@ -186,13 +184,25 @@ fn typed_stop_with_reply_terminates_before_replying_like_otp() {
         .arg("-pa")
         .arg(code_dir.path())
         .arg("-eval")
-        .arg(
-            "ok = typed_stop_contract:start_reference(reference), \
-             io:format(\"~0p\", [typed_stop_contract:stop_order(reference)]), halt().",
-        )
+        .arg(format!(
+            "logger:set_primary_config(level, none), \
+             ok = typed_stop_contract:start_reference(reference), \
+             io:format(\"~0p\", [{contract}]), halt()."
+        ))
         .output()
         .expect("run the OTP reference");
-    assert_eq!(String::from_utf8_lossy(&oracle.stdout), OTP_STOP_ORDER);
+    String::from_utf8(oracle.stdout).expect("UTF-8 output")
+}
+
+/// What the OTP reference server shows the contract: terminate, reply, exit.
+const OTP_STOP_ORDER: &str = "{normal,[terminated,{reply,stopped}]}";
+
+#[test]
+fn typed_stop_with_reply_terminates_before_replying_like_otp() {
+    assert_eq!(
+        otp_reference("typed_stop_contract:stop_order(reference)"),
+        OTP_STOP_ORDER
+    );
 
     let vm = boot();
     let node = vm.node();
@@ -220,6 +230,85 @@ fn typed_stop_with_reply_terminates_before_replying_like_otp() {
             (atom("terminated"), (atom("reply"), atom("stopped")))
         ),
         "DREAM matches {OTP_STOP_ORDER}"
+    );
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+}
+
+/// Panics in its call handler.
+struct Exploding;
+
+impl TypedGenServer for Exploding {
+    type Calls = Explode;
+    type Cast = NoMessage;
+    type Info = NoMessage;
+}
+
+/// The request `explode`.
+struct Explode;
+
+impl BeamEncode for Explode {
+    fn encode_beam<S: TermSink>(&self, sink: &mut S) -> Result<RawWord, CoreEncodeError> {
+        atom("explode").encode_beam(sink)
+    }
+}
+
+impl<'a> BeamDecode<'a> for Explode {
+    fn decode_beam<'turn>(
+        dec: &TurnDecoder<'a, 'turn>,
+        word: dreamvm_core_word::BrandWord<'turn>,
+    ) -> Result<Self, CoreDecodeError> {
+        match Atom::decode_beam(dec, word)? {
+            name if name.as_str() == "explode" => Ok(Self),
+            _ => Err(CoreDecodeError::WrongType {
+                expected: "explode",
+                actual: "atom",
+            }),
+        }
+    }
+}
+
+impl Request for Explode {
+    type Reply = Atom;
+}
+
+impl HandleCall<Explode> for Exploding {
+    fn handle_call(
+        &mut self,
+        _: Explode,
+        _: &mut ServiceContext<'_>,
+    ) -> TypedCallReply<Atom, Self> {
+        panic!("call callback panicked");
+    }
+}
+
+/// An OTP server that exits with the same reason inside `handle_call`.
+const OTP_CALL_CRASH: &str =
+    "{{rust_panic,<<\"call callback panicked\">>},{rust_panic,<<\"call callback panicked\">>}}";
+
+#[test]
+fn a_panicking_typed_call_fails_a_stock_gen_server_call_like_an_otp_crash() {
+    assert_eq!(
+        otp_reference("typed_stop_contract:call_crash(reference, explode)"),
+        OTP_CALL_CRASH
+    );
+
+    let vm = boot();
+    let node = vm.node();
+    node.spawn_service_blocking(ServiceSpec::typed(|| Exploding).named("exploding"))
+        .expect("typed service starts");
+    let (call_reason, down): ((Atom, String), (Atom, String)) = node
+        .eval_blocking(
+            "typed_stop_contract",
+            "call_crash",
+            &[atom("exploding"), atom("explode")],
+            Duration::from_secs(10),
+        )
+        .expect("contract runs");
+    let panic = (atom("rust_panic"), "call callback panicked".to_owned());
+    assert_eq!(
+        (call_reason, down),
+        (panic.clone(), panic),
+        "DREAM matches {OTP_CALL_CRASH}"
     );
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
