@@ -1992,6 +1992,15 @@ pub enum LoadedFile {
 
 /// Shared VM-wide tables and atomic module-generation epochs retained across copy-on-write
 /// [`CodeServer`] snapshots (`+S 1..32` zero-lock hot turns).
+/// `Module:Function/Arity`, resolved as the same export of `target_module`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExportRedirect {
+    pub module: u32,
+    pub function: u32,
+    pub arity: u8,
+    pub target_module: u32,
+}
+
 pub struct CodeServerShared {
     pub mod_gen_epochs: Box<[AtomicU64]>,
     pub ets: dreamvm_core_heap::ets::EtsRegistry,
@@ -2001,6 +2010,9 @@ pub struct CodeServerShared {
     pub nodes: Arc<dreamvm_core_word::NodeIdentityTable>,
     pub local_vm_id: std::sync::RwLock<dreamvm_core_heap::etf_wire::VmIdentity>,
     pub real_application_controller: core::sync::atomic::AtomicBool,
+    /// One export answered by another module, set once per VM (see
+    /// [`CodeServer::set_export_redirect`]).
+    export_redirect: std::sync::OnceLock<ExportRedirect>,
     nif_on_load: std::sync::RwLock<Option<NifOnLoadFn>>,
     trace_patterns: std::sync::RwLock<HashMap<(u32, u32, u8), TracePatternEntry>>,
     has_trace_patterns: core::sync::atomic::AtomicBool,
@@ -2150,6 +2162,7 @@ impl CodeServer {
                     creation: 0,
                 }),
                 real_application_controller: core::sync::atomic::AtomicBool::new(false),
+                export_redirect: std::sync::OnceLock::new(),
                 nif_on_load: std::sync::RwLock::new(None),
                 trace_patterns: std::sync::RwLock::new(HashMap::new()),
                 has_trace_patterns: core::sync::atomic::AtomicBool::new(false),
@@ -2779,8 +2792,26 @@ impl CodeServer {
             .and_then(|s| s.old.as_ref().map(|&(id, _)| id))
     }
 
+    /// Makes `redirect.module:function/arity` resolve to the same export of
+    /// `redirect.target_module`. The VM uses this for the one OTP export whose body it
+    /// replaces natively; the first registration wins.
+    pub fn set_export_redirect(&self, redirect: ExportRedirect) {
+        let _ = self.shared.export_redirect.set(redirect);
+    }
+
+    #[inline]
+    fn redirected_module(&self, mod_atom: u32, fun_atom: u32, arity: u8) -> u32 {
+        match self.shared.export_redirect.get() {
+            Some(r) if r.module == mod_atom && r.function == fun_atom && r.arity == arity => {
+                r.target_module
+            }
+            _ => mod_atom,
+        }
+    }
+
     /// Resolves `(mod_atom, fun_atom, arity)` to `(mod_id, entry_pc)` for public `curr` callers.
     pub fn resolve_export(&self, mod_atom: u32, fun_atom: u32, arity: u8) -> Option<(u32, u32)> {
+        let mod_atom = self.redirected_module(mod_atom, fun_atom, arity);
         let slot = self.slots.get(&mod_atom)?;
         let (mod_id, module) = slot.curr.as_ref()?;
         let entry_pc = module.find_export(fun_atom, arity)?;
@@ -2800,6 +2831,7 @@ impl CodeServer {
         fun_atom: u32,
         arity: u8,
     ) -> ExportLookup {
+        let mod_atom = self.redirected_module(mod_atom, fun_atom, arity);
         let Some(slot) = self.slots.get(&mod_atom) else {
             return ExportLookup::Undef;
         };
