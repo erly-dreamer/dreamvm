@@ -3502,12 +3502,31 @@ pub fn try_eval_port_bif<'code>(
         if is_erts_internal {
             Ok(RawWord::atom(err_atom))
         } else {
-            Err(raise_beam_error(
+            // An `erlang:` port BIF fails with its own frame and `erl_erts_errors`
+            // `error_info`, which `erl_erts_errors:format_error/2` turns into the
+            // "argument N: not a port" message.
+            let args: Vec<RawWord> = env.regs[..usize::from(arity)].to_vec();
+            let (Some(erlang_atom), Some(fun_atom)) = (
+                env.atoms.map(|atoms| atoms.intern("erlang")),
+                env.atoms.map(|atoms| atoms.intern(fname)),
+            ) else {
+                return Err(raise_beam_error(
+                    env,
+                    pc,
+                    reds,
+                    ATOM_ERROR,
+                    RawWord::atom(err_atom),
+                ));
+            };
+            Err(raise_bif_error_with_frame(
                 env,
                 pc,
                 reds,
-                ATOM_ERROR,
                 RawWord::atom(err_atom),
+                erlang_atom,
+                fun_atom,
+                &args,
+                Some("erl_erts_errors"),
             ))
         }
     };
@@ -3539,6 +3558,11 @@ pub fn try_eval_port_bif<'code>(
                         kctx.links.push(port_w);
                     }
                     Some(Ok(port_w))
+                }
+                // `erts_internal:open_port/2` answers `badopt`; the public wrapper turns it
+                // into `badarg`.
+                Err(err_a) if !is_erts_internal && err_a == atoms.intern("badopt") => {
+                    Some(port_err(env, ATOM_BADARG))
                 }
                 Err(err_a) => Some(port_err(env, err_a)),
             }
@@ -3710,6 +3734,25 @@ pub fn try_eval_port_bif<'code>(
             let (Some(subs), Some(atoms)) = (kctx.dir.subsystems(), env.atoms) else {
                 return Some(port_err(env, ATOM_BADARG));
             };
+            // `erts_internal_port_info_1/2` (erl_bif_port.c): the target is classified before
+            // the item. A registered name or port that no longer exists is `undefined`; any
+            // other term is `badtype` for the two-argument form and `badarg` for the
+            // one-argument form.
+            let port_w = if let Some(a) = env.regs[0].as_atom() {
+                match kctx.dir.whereis_name(a).filter(|w| w.as_port().is_some()) {
+                    Some(p) => p,
+                    None => return Some(Ok(RawWord::atom(ATOM_UNDEFINED))),
+                }
+            } else if env.regs[0].as_port().is_some() {
+                if !kctx.dir.is_alive_or_open(env.regs[0]) {
+                    return Some(Ok(RawWord::atom(ATOM_UNDEFINED)));
+                }
+                env.regs[0]
+            } else if arity == 2 && is_erts_internal {
+                return Some(port_err(env, atoms.intern("badtype")));
+            } else {
+                return Some(port_err(env, ATOM_BADARG));
+            };
             let item_opt = if arity == 2 {
                 let Some(a) = env.regs[1].as_atom() else {
                     return Some(port_err(env, ATOM_BADARG));
@@ -3717,16 +3760,6 @@ pub fn try_eval_port_bif<'code>(
                 Some(a)
             } else {
                 None
-            };
-            let port_w = if let Some(a) = env.regs[0].as_atom() {
-                match kctx.dir.whereis_name(a).filter(|w| w.as_port().is_some()) {
-                    Some(p) => p,
-                    None => return Some(Ok(RawWord::atom(ATOM_UNDEFINED))),
-                }
-            } else if env.regs[0].as_port().is_some() {
-                env.regs[0]
-            } else {
-                return Some(port_err(env, ATOM_BADARG));
             };
             match subs.port_info(port_w, item_opt, env.heap, atoms) {
                 Ok(val) => Some(Ok(val)),

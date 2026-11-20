@@ -2002,7 +2002,9 @@ pub fn parse_core_open_port_args(
                 {
                     let lo = read_raw_usize(src, pair_lims[0]).ok_or(CorePortErr::BadOpt)?;
                     let hi = read_raw_usize(src, pair_lims[1]).ok_or(CorePortErr::BadOpt)?;
-                    if lo == 0 || hi == 0 {
+                    // `ERL_DRV_BUSY_MSGQ_LIM_MAX` is one below the all-ones `disabled`
+                    // sentinel, so the sentinel itself is out of range.
+                    if lo == 0 || hi == 0 || lo == usize::MAX || hi == usize::MAX {
                         return Err(CorePortErr::BadOpt);
                     }
                     // OTP 29.0.5 clamps `Low` to `High` when `Low > High`.
@@ -2021,7 +2023,9 @@ pub fn parse_core_open_port_args(
                     }
                     let lo = read_raw_usize(src, pair_lims[0]).ok_or(CorePortErr::BadOpt)?;
                     let hi = read_raw_usize(src, pair_lims[1]).ok_or(CorePortErr::BadOpt)?;
-                    if lo == 0 || hi == 0 {
+                    // `ERL_DRV_BUSY_MSGQ_LIM_MAX` is one below the all-ones `disabled`
+                    // sentinel, so the sentinel itself is out of range.
+                    if lo == 0 || hi == 0 || lo == usize::MAX || hi == usize::MAX {
                         return Err(CorePortErr::BadOpt);
                     }
                 }
