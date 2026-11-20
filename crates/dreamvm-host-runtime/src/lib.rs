@@ -56,6 +56,6 @@ pub use sdk::{
     Shutdown, ShutdownError, ShutdownOutcome, SignalStream, SignalTrap, SpawnError, SpecError,
     SupervisorChild, SupervisorChildCounts, SupervisorChildStartError, SupervisorChildStatus,
     SupervisorHandle, SupervisorOperationError, SupervisorSpec, SupervisorStrategy, ThreadCtx,
-    TrapSignalError, TryRecvError, TypedAction, TypedCallReply, TypedGenServer, TypedHibernate, Vm,
-    VmConfig, WaitError, atom, classify_delivery_slab, home,
+    TrapSignalError, TryRecvError, TypedAction, TypedCallReply, TypedGenServer, TypedHibernate,
+    TypedImport, Vm, VmConfig, WaitError, atom, classify_delivery_slab, home,
 };
