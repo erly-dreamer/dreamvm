@@ -186,7 +186,9 @@ that fails or panics returns `SpawnError::InitFailed` or
 Use the raw `gen_server` API in `dreamvm_native::process::raw` instead when
 callbacks should see arbitrary Erlang terms rather than typed values. It
 implements OTP's callback, timeout, `{continue, Term}`, and `sys` message
-contract and starts through `ServiceSpec::gen_server`.
+contract and starts through `ServiceSpec::gen_server`. Raw services also run
+in a Rust-only `native-processes` VM; there, preparing a `#[import(process)]`
+call returns `ImportError::Unavailable`.
 
 ## Use an async process for async Rust
 

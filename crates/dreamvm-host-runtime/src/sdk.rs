@@ -3152,7 +3152,6 @@ impl ServiceSpec {
     }
 
     /// A raw OTP `gen_server` started with `init_args`; see [`crate::raw_gen_server`].
-    #[cfg(feature = "beam")]
     pub fn gen_server<G: crate::raw_gen_server::GenServer>(
         init_args: crate::raw_gen_server::EtfTerm,
     ) -> Self {
@@ -3162,7 +3161,6 @@ impl ServiceSpec {
     /// A raw `gen_server` that compacts its state through
     /// [`Hibernate`](crate::raw_gen_server::Hibernate) on a hibernate action or
     /// after `hibernate_after` without messages.
-    #[cfg(feature = "beam")]
     pub fn hibernating_gen_server<G: crate::raw_gen_server::Hibernate>(
         init_args: crate::raw_gen_server::EtfTerm,
         hibernate_after: HibernateAfter,
@@ -3170,7 +3168,6 @@ impl ServiceSpec {
         Self::raw::<G, crate::raw_gen_server::WithHibernation<G>>(init_args, hibernate_after)
     }
 
-    #[cfg(feature = "beam")]
     fn raw<G, H>(init_args: crate::raw_gen_server::EtfTerm, hibernate_after: HibernateAfter) -> Self
     where
         G: crate::raw_gen_server::GenServer,

@@ -611,7 +611,6 @@ pub mod process {
     /// A specification for a stackless state-machine fiber.
     pub type CoroutineProcessSpec = ProcessSpec<dreamvm_host_runtime::home::RawFiber>;
 
-    #[cfg(feature = "beam")]
     pub mod raw {
         //! OTP `gen_server` callbacks over raw Erlang terms.
         //!

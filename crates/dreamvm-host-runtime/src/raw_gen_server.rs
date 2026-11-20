@@ -595,13 +595,21 @@ impl ImportArgumentEncoder for Context<'_> {
     }
 }
 
+/// A BEAM import needs the BEAM engine; a Rust-only VM refuses it before any
+/// call is prepared.
 impl PrepareProcessImportHost for Context<'_> {
+    #[cfg(feature = "beam")]
     fn check_process_import_available(&self) -> Result<(), ImportError> {
         if self.node.core.inner.code_server.is_some() {
             Ok(())
         } else {
             Err(ImportError::Unavailable)
         }
+    }
+
+    #[cfg(not(feature = "beam"))]
+    fn check_process_import_available(&self) -> Result<(), ImportError> {
+        Err(ImportError::Unavailable)
     }
 }
 

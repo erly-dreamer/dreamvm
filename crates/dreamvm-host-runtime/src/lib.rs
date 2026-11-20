@@ -20,7 +20,6 @@ mod node_dest;
 mod process_effects;
 mod support_modules;
 pub use support_modules::{DREAMVM_MODULE_BEAM, DREAMVM_NATIVE_MODULE_BEAM};
-#[cfg(feature = "beam")]
 pub mod raw_gen_server;
 pub mod scheduler_topology;
 pub mod sdk;
