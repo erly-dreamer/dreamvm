@@ -291,6 +291,11 @@ pub type CoreSocketSignalSink = Arc<dyn Fn(CoreSocketNotification) + Send + Sync
 /// Reports whether a local process identifier names a live process.
 pub type CoreProcessLiveness = Arc<dyn Fn(RawWord) -> bool + Send + Sync>;
 
+/// Duplicates the descriptor of an open raw file named by its handle, for
+/// `socket:sendfile`. OTP: the `prim_file` dynamic `dup` resource call.
+pub type CoreFileDescriptorSource =
+    Arc<dyn Fn(ColdHandleId) -> Option<std::os::fd::OwnedFd> + Send + Sync>;
+
 fn alloc_local_ref_in_heap(heap: &mut HeapMut<'_>, ref_id: u64) -> RawWord {
     let words = [RawWord::local_ref_header(), RawWord(ref_id)];
     let top = heap.young_top;
@@ -437,6 +442,8 @@ pub struct CoreSocketResource {
     selects: Mutex<Vec<CorePendingSelect>>,
     monitors: Mutex<Vec<(RawWord, u64)>>,
     otp_opts: Mutex<CoreSocketOtpOpts>,
+    /// The duplicated file of an ongoing `sendfile`, kept across selects.
+    sendfile_source: Mutex<Option<std::os::fd::OwnedFd>>,
     /// Per-socket counters.
     pub counters: CoreSocketCounters,
 }
@@ -475,6 +482,7 @@ impl CoreSocketResource {
                 select_read: false,
                 meta: None,
             }),
+            sendfile_source: Mutex::new(None),
             counters: CoreSocketCounters::default(),
         }
     }
@@ -618,6 +626,7 @@ pub struct CoreSocketRegistry {
     closed_info: Mutex<HashMap<(u32, u32), ClosedCoreSocketInfo>>,
     sink: RwLock<Option<CoreSocketSignalSink>>,
     liveness: RwLock<Option<CoreProcessLiveness>>,
+    file_descriptors: RwLock<Option<CoreFileDescriptorSource>>,
     reactor_started: AtomicBool,
     reactor_stop: Arc<AtomicBool>,
     #[cfg(unix)]
@@ -637,6 +646,7 @@ impl CoreSocketRegistry {
             closed_info: Mutex::new(HashMap::new()),
             sink: RwLock::new(None),
             liveness: RwLock::new(None),
+            file_descriptors: RwLock::new(None),
             reactor_started: AtomicBool::new(false),
             reactor_stop: Arc::new(AtomicBool::new(false)),
             #[cfg(unix)]
@@ -713,6 +723,22 @@ impl CoreSocketRegistry {
             .liveness
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = liveness;
+    }
+
+    /// Installs the raw-file descriptor source used by `socket:sendfile`.
+    pub fn set_file_descriptor_source(&self, source: Option<CoreFileDescriptorSource>) {
+        *self
+            .file_descriptors
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = source;
+    }
+
+    fn duplicate_file_descriptor(&self, file: ColdHandleId) -> Option<std::os::fd::OwnedFd> {
+        self.file_descriptors
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .and_then(|source| source(file))
     }
 
     fn is_process_alive(&self, pid: RawWord) -> bool {
@@ -4144,7 +4170,9 @@ fn execute_getopt_target<'call>(
             alloc_ok_tuple(env.ctx, RawWord::atom(env.atoms.intern(t)))
         }
         ResolvedOptTarget::SocketProtocol => {
+            // OTP: `esock_getopt_sock_protocol` names AF_LOCAL's zero `default`.
             let p = match res.protocol {
+                0 if res.domain == libc::AF_UNIX => "default",
                 libc::IPPROTO_TCP => "tcp",
                 libc::IPPROTO_UDP => "udp",
                 libc::IPPROTO_ICMP => "icmp",
@@ -4594,7 +4622,7 @@ pub fn cbif_prim_socket_nif_info_0<'ctx, 'call, 'vm>(
     let mut num_sockets = 0u64;
     let mut num_dinet = 0u64;
     let mut num_dinet6 = 0u64;
-    let mut num_dlocal = 0u64;
+    let num_dlocal = 0u64;
     let mut num_tstreams = 0u64;
     let mut num_tdgrams = 0u64;
     let mut num_tseqpkgs = 0u64;
@@ -4609,8 +4637,9 @@ pub fn cbif_prim_socket_nif_info_0<'ctx, 'call, 'vm>(
             num_sockets += 1;
             match res.domain {
                 libc::AF_INET => num_dinet += 1,
-                libc::AF_INET6 => num_dinet6 += 1,
-                libc::AF_UNIX => num_dlocal += 1,
+                // OTP's `esock_inc_socket` counts AF_LOCAL under numDomainInet6,
+                // so `num_dlocal` stays zero (docs/process/upstream-issues.md).
+                libc::AF_INET6 | libc::AF_UNIX => num_dinet6 += 1,
                 _ => {}
             }
             match res.socktype {
@@ -5304,7 +5333,236 @@ pub fn cbif_prim_socket_supports_2<'ctx, 'call, 'vm>(
     BifRet::ok(env.ctx.brand_raw(RawWord::NIL))
 }
 
-/// `prim_socket:nif_peeloff/2` & `nif_ioctl/2,3,4` & `nif_sendfile/1,4,5`
+/// `prim_socket:nif_sendfile/5` (`(SRef, SendRef, Offset, Count, FileRef)`):
+/// start a transfer from a raw file. OTP: `essio_sendfile_start`.
+pub fn cbif_prim_socket_nif_sendfile_5<'ctx, 'call, 'vm>(
+    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let [sock_v, ref_v, offset_v, count_v, file_v] = args else {
+        return BifRet::err(BifErr::BadArity);
+    };
+    let (id, res) = match resolve_socket_resource(env.ctx, env.atoms, sock_v.raw()) {
+        Ok(p) => p,
+        Err(ret) => return ret,
+    };
+    let Some((offset, count)) = sendfile_range(env, *offset_v, *count_v) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    if res.is_closed() {
+        return alloc_error_atom(env.ctx, env.atoms, "closed");
+    }
+    let busy = res.write_state.load(Ordering::Acquire) & ESOCK_STATE_CONNECTING != 0
+        || res
+            .sendfile_source
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some();
+    if busy {
+        return alloc_error_invalid(env, "state");
+    }
+    let source = read_cold_handle_in_heap(&env.ctx.heap, file_v.raw())
+        .and_then(|file| current_core_socket_registry().duplicate_file_descriptor(file));
+    let Some(source) = source else {
+        return alloc_error_invalid(env, "efile");
+    };
+    *res.sendfile_source
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(source);
+    send_file_now(env, id, &res, *ref_v, offset, count)
+}
+
+/// `prim_socket:nif_sendfile/4` (`(SRef, SendRef, Offset, Count)`): continue
+/// after a select. OTP: `essio_sendfile_cont`.
+pub fn cbif_prim_socket_nif_sendfile_4<'ctx, 'call, 'vm>(
+    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let [sock_v, ref_v, offset_v, count_v] = args else {
+        return BifRet::err(BifErr::BadArity);
+    };
+    let (id, res) = match resolve_socket_resource(env.ctx, env.atoms, sock_v.raw()) {
+        Ok(p) => p,
+        Err(ret) => return ret,
+    };
+    let Some((offset, count)) = sendfile_range(env, *offset_v, *count_v) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    if res.is_closed() {
+        return alloc_error_atom(env.ctx, env.atoms, "closed");
+    }
+    let active = res
+        .sendfile_source
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .is_some();
+    if !active {
+        let inv = RawWord::atom(env.atoms.intern("invalid"));
+        let state = RawWord::atom(env.atoms.intern("state"));
+        return raise_cold_raw(ExcClass::Error, alloc_tuple2_raw(env.ctx, inv, state));
+    }
+    send_file_now(env, id, &res, *ref_v, offset, count)
+}
+
+/// `prim_socket:nif_sendfile/1`: close the duplicated file after an
+/// abandoned transfer. OTP: `essio_sendfile_deferred_close`.
+pub fn cbif_prim_socket_nif_sendfile_1<'ctx, 'call, 'vm>(
+    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let [sock_v] = args else {
+        return BifRet::err(BifErr::BadArity);
+    };
+    let (_id, res) = match resolve_socket_resource(env.ctx, env.atoms, sock_v.raw()) {
+        Ok(p) => p,
+        Err(ret) => return ret,
+    };
+    let source = res
+        .sendfile_source
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    match source {
+        Some(source) => {
+            drop(source);
+            BifRet::ok(env.ctx.brand_raw(RawWord::atom(ATOM_OK)))
+        }
+        None => alloc_error_invalid(env, "state"),
+    }
+}
+
+fn sendfile_range(
+    env: &CoreBifEnv<'_, '_, '_>,
+    offset_v: BifVal<'_>,
+    count_v: BifVal<'_>,
+) -> Option<(u64, usize)> {
+    let offset = read_int_i64(&env.ctx.heap, offset_v.raw()).and_then(|v| u64::try_from(v).ok())?;
+    let count = read_int_i64(&env.ctx.heap, count_v.raw()).and_then(|v| usize::try_from(v).ok())?;
+    Some((offset, count))
+}
+
+/// `{error, {invalid, What}}`.
+fn alloc_error_invalid<'call>(env: &mut CoreBifEnv<'_, 'call, '_>, what: &str) -> BifRet<'call> {
+    let inv = RawWord::atom(env.atoms.intern("invalid"));
+    let what = RawWord::atom(env.atoms.intern(what));
+    let detail = alloc_tuple2_raw(env.ctx, inv, what);
+    let err = RawWord::atom(env.atoms.intern("error"));
+    let tup = alloc_tuple2_raw(env.ctx, err, detail);
+    BifRet::ok(env.ctx.brand_raw(tup))
+}
+
+/// Transfer until `count` bytes (or end of file when `count` is 0), stopping
+/// with `{select, Sent}` when the socket would block. A finished or failed
+/// transfer closes the duplicated file. OTP: `essio_sendfile`.
+fn send_file_now<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    id: ColdHandleId,
+    res: &CoreSocketResource,
+    ref_v: BifVal<'call>,
+    mut offset: u64,
+    mut remaining: usize,
+) -> BifRet<'call> {
+    const CHUNK: usize = 0x2000_0000;
+    let whole_file = remaining == 0;
+    let mut sent = 0usize;
+    let outcome = {
+        let guard = res
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(sock) = guard.as_ref() else {
+            return alloc_error_atom(env.ctx, env.atoms, "closed");
+        };
+        let source = res
+            .sendfile_source
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(input) = source.as_ref() else {
+            return alloc_error_atom(env.ctx, env.atoms, "closed");
+        };
+        loop {
+            let chunk = if whole_file {
+                CHUNK
+            } else {
+                remaining.min(CHUNK)
+            };
+            match sendfile_chunk(sock.as_fd(), input.as_fd(), &mut offset, chunk) {
+                Ok(0) => break Ok(()),
+                Ok(n) => {
+                    sent += n;
+                    res.counters
+                        .write_bytes
+                        .fetch_add(n as u64, Ordering::Relaxed);
+                    if !whole_file {
+                        remaining -= n;
+                        if remaining == 0 {
+                            break Ok(());
+                        }
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => break Err(e),
+            }
+        }
+    };
+    match outcome {
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+            let select_ref = parse_select_ref_id(&env.ctx.heap, ref_v.raw());
+            let ret = handle_socket_would_block(
+                env,
+                res,
+                id,
+                CoreIoOp::Send,
+                CoreIoInterest::Write,
+                remaining,
+                select_ref,
+            );
+            if ret.is_cold_outcome() {
+                return ret;
+            }
+            let sel = RawWord::atom(env.atoms.intern("select"));
+            let sent_w = alloc_u64_word(&mut env.ctx.heap, sent as u64);
+            let tup = alloc_tuple2_raw(env.ctx, sel, sent_w);
+            BifRet::ok(env.ctx.brand_raw(tup))
+        }
+        result => {
+            res.sendfile_source
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            match result {
+                Ok(()) => {
+                    res.counters.write_packets.fetch_add(1, Ordering::Relaxed);
+                    let sent_w = alloc_u64_word(&mut env.ctx.heap, sent as u64);
+                    alloc_ok_tuple(env.ctx, sent_w)
+                }
+                Err(e) => alloc_io_error(env.ctx, env.atoms, &e),
+            }
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn sendfile_chunk(
+    output: std::os::fd::BorrowedFd<'_>,
+    input: std::os::fd::BorrowedFd<'_>,
+    offset: &mut u64,
+    count: usize,
+) -> io::Result<usize> {
+    rustix::fs::sendfile(output, input, Some(offset), count).map_err(io::Error::from)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn sendfile_chunk(
+    _output: std::os::fd::BorrowedFd<'_>,
+    _input: std::os::fd::BorrowedFd<'_>,
+    _offset: &mut u64,
+    _count: usize,
+) -> io::Result<usize> {
+    Err(io::Error::from(io::ErrorKind::Unsupported))
+}
+
+/// `prim_socket:nif_peeloff/2` & `nif_ioctl/2,3,4`
 pub fn cbif_prim_socket_enotsup<'ctx, 'call, 'vm>(
     env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
     _args: &[BifVal<'call>],
@@ -6319,7 +6577,7 @@ declare_core_inet_bifs!(
         1,
         4,
         false,
-        cbif_prim_socket_enotsup
+        cbif_prim_socket_nif_sendfile_1
     ),
     (
         "prim_socket",
@@ -6327,7 +6585,7 @@ declare_core_inet_bifs!(
         4,
         4,
         false,
-        cbif_prim_socket_enotsup
+        cbif_prim_socket_nif_sendfile_4
     ),
     (
         "prim_socket",
@@ -6335,7 +6593,7 @@ declare_core_inet_bifs!(
         5,
         4,
         false,
-        cbif_prim_socket_enotsup
+        cbif_prim_socket_nif_sendfile_5
     ),
     (
         "prim_socket",

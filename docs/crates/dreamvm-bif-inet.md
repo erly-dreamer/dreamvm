@@ -23,7 +23,10 @@ Layer: 6 (see `crates/xtask/src/check_layers.rs`)
 TLS runs as OTP's `ssl.beam` bytecode over this crate's sockets and
 [`dreamvm-bif-crypto`](dreamvm-bif-crypto.md). Erlang distribution wire framing
 lives in `dreamvm-distribution`. VM composition roots install a per-VM
-`CoreSocketRegistry` into `CoreBifEnv`, query host resolver configuration via
+`CoreSocketRegistry` into `CoreBifEnv`, give it a process liveness query
+(`set_process_liveness`, so control passed to a dead process closes the socket
+as in OTP) and a raw-file descriptor source (`set_file_descriptor_source`, for
+`socket:sendfile`), query host resolver configuration via
 `resolver_identity()` (`ResolverIdentity`), and retain static BIF registrations
 via `dreamvm_bif_inet::core_bif_link_anchor()`.
 
@@ -36,6 +39,9 @@ via `dreamvm_bif_inet::core_bif_link_anchor()`.
   (`false`, `true`, `once`, `N`) and passive delivery, controlling-process
   transfer and owner-exit cleanup, and all `prim_socket:*`, `prim_net:*`, and
   `inet:*` `CoreBifRegistration` entries.
+- **`src/core_inet/ancillary.rs`**: encodes received control messages and
+  message flags as OTP's `msg_recv()` `ctrl` and `flags` terms, and encodes
+  `sendmsg`/`sendmmsg` `ctrl` lists as host control bytes.
 - **`src/address.rs`**: implements `inet_parse`'s relaxed IPv4 parser
   (`parse_ipv4_relaxed` supporting 1-, 2-, 3-, and 4-part decimal/octal/hex
   forms).
@@ -47,7 +53,8 @@ via `dreamvm_bif_inet::core_bif_link_anchor()`.
 - **`src/socket_ioctl.rs` and `src/sctp_sys.rs`**: pure safe constant and flag
   tables (`IOCTL_REQUESTS`, `IOCTL_FLAGS`, and `IPPROTO_SCTP` option numbers).
 - **`src/raw_sockopt.rs` and `src/net_nif.rs`**: narrow ADR 0021 FFI seams for
-  raw `setsockopt`/`getsockopt` byte buffers and POSIX `getnameinfo`,
+  raw `setsockopt`/`getsockopt` byte buffers, `recvmsg`/`recvmmsg`/`sendmsg`/
+  `sendmmsg` with control-message headers, and POSIX `getnameinfo`,
   `getservbyname`, `getservbyport`, and `getifaddrs` queries.
 
 ## Compatibility notes
@@ -75,7 +82,10 @@ semantics:
 only in two necessary-FFI modules (ADR 0021):
 
 - `src/raw_sockopt.rs`: arbitrary-payload `setsockopt(2)` and `getsockopt(2)`
-  calls using `BorrowedFd` ordinals and bounded byte slices;
+  calls using `BorrowedFd` ordinals and bounded byte slices, and the
+  `recvmsg(2)`, `recvmmsg(2)`, `sendmsg(2)`, and `sendmmsg(2)` calls with their
+  `cmsghdr` layout. Descriptors received with `SCM_RIGHTS` stay open and appear
+  only as integers in `ctrl` data, as in OTP;
 - `src/net_nif.rs`: POSIX `getnameinfo(3)`, `getservbyname(3)`,
   `getservbyport(3)`, `if_nameindex(3)`, and `getifaddrs(3)` calls behind safe
   owned Rust return values.

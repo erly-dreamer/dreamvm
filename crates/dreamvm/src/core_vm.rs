@@ -361,6 +361,12 @@ impl CoreVm {
 
         let socket_registry = Arc::new(dreamvm_bif_inet::core_inet::CoreSocketRegistry::new());
         install_socket_notification_sink(&socket_registry, &dir, &atoms, &shared_lits);
+        {
+            let files = Arc::clone(&file_registry);
+            socket_registry.set_file_descriptor_source(Some(Arc::new(move |file| {
+                files.duplicate_descriptor(file)
+            })));
+        }
         install_tty_select_sink(&dir, &atoms);
 
         let vm_context =

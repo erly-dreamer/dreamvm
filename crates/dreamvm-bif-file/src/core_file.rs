@@ -418,6 +418,22 @@ impl CoreFileRegistry {
         id
     }
 
+    /// Duplicates the descriptor of the open file `id` names, for a socket
+    /// `sendfile`. The duplicate stays valid after the file itself closes.
+    #[must_use]
+    pub fn duplicate_descriptor(&self, id: ColdHandleId) -> Option<std::os::fd::OwnedFd> {
+        let file = self.get_file(id)?;
+        let guard = file
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .as_ref()?
+            .try_clone()
+            .ok()
+            .map(std::os::fd::OwnedFd::from)
+    }
+
     fn get_file(&self, id: ColdHandleId) -> Option<Arc<CoreFileResource>> {
         self.table
             .get_resource_arc::<CoreFileResource>(id.slot_idx, id.generation)

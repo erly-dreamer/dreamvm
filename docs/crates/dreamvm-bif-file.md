@@ -19,7 +19,10 @@ retain static BIF registrations via `dreamvm_bif_file::core_bif_link_anchor()`.
   virtual archive readers for embedded `.beam`/application bundles, controlling
   process checks (`error:not_on_controlling_process`), owner-exit handle
   cleanup, and all registered `prim_file:*`, `erl_prim_loader:*`, and
-  `file:native_name_encoding/0` `CoreBifRegistration` leaves.
+  `file:native_name_encoding/0` `CoreBifRegistration` leaves. Its
+  `duplicate_descriptor` hands the socket host a duplicate of an open raw
+  file's descriptor for `socket:sendfile`, as OTP's `prim_file` `dup` call
+  does.
 - **`src/encoding.rs`**: implements per-VM `+fnu` / `+fnl` / `+fna` filename
   encoding (`NativeNameEncoding`) and `+fn{u,l}{w,i,e}` undecodable-filename
   warning modes (`FilenameWarningMode`), plus `prim_file:internal_name2native/1`
