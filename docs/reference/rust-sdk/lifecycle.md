@@ -243,12 +243,19 @@ message with `TypedAction`:
 | --- | --- |
 | `TypedCallReply::Reply(value)` | `{reply, Reply, State}` |
 | `TypedCallReply::ReplyHibernate(value)` | `{reply, Reply, State, hibernate}` |
+| `TypedCallReply::ReplyTimeout { reply, after }` | `{reply, Reply, State, Timeout}` |
 | `TypedCallReply::NoReply` | `{noreply, State}`; reply later through the `ReplyTo` |
+| `TypedCallReply::NoReplyTimeout { after }` | `{noreply, State, Timeout}` |
 | `TypedCallReply::stop(reply, reason)` | `{stop, Reason, Reply, State}` |
 | `TypedCallReply::stop_noreply(reason)` | `{stop, Reason, State}` |
 | `TypedAction::Continue` | `{noreply, State}` |
 | `TypedAction::Hibernate` | `{noreply, State, hibernate}` |
+| `TypedAction::Timeout { after }` | `{noreply, State, Timeout}` |
 | `TypedAction::stop(reason)` | `{stop, Reason, State}` |
+
+A receive timeout calls `TypedGenServer::handle_timeout`, the typed form of
+`handle_info(timeout, State)`, when no message arrives within `after`. Any
+message cancels it, and `Duration::ZERO` fires only if the mailbox is empty.
 
 A stop reason is an `OwnedTerm`, an `Atom`, or text naming an atom. It is passed
 to `terminate` and becomes the process exit reason. A stop with a reply runs

@@ -798,3 +798,116 @@ fn typed_services_monitor_and_demonitor() {
         "no DOWN for a demonitor"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Typed receive timeouts, as gen_server's `{reply, Reply, State, Timeout}`
+// ---------------------------------------------------------------------------
+
+/// Reply `armed`, then time out after this many milliseconds.
+struct ArmFor(i64);
+
+impl BeamEncode for ArmFor {
+    fn encode_beam<S: TermSink>(
+        &self,
+        sink: &mut S,
+    ) -> Result<dreamvm_core_word::RawWord, CoreEncodeError> {
+        self.0.encode_beam(sink)
+    }
+}
+
+impl<'a> BeamDecode<'a> for ArmFor {
+    fn decode_beam<'turn>(
+        dec: &TurnDecoder<'a, 'turn>,
+        word: dreamvm_core_word::BrandWord<'turn>,
+    ) -> Result<Self, CoreDecodeError> {
+        i64::decode_beam(dec, word).map(Self)
+    }
+}
+
+impl Request for ArmFor {
+    type Reply = Atom;
+}
+
+/// Reports `timeout` and each cast over a channel; a cast re-arms a 20 ms
+/// timeout when it is `rearm`.
+struct Patient {
+    events: mpsc::Sender<Atom>,
+}
+
+impl TypedGenServer for Patient {
+    type Calls = ArmFor;
+    type Cast = Atom;
+    type Info = NoMessage;
+
+    fn handle_cast(
+        &mut self,
+        cast: Atom,
+        _context: &mut ServiceContext<'_>,
+    ) -> dreamvm_host_runtime::TypedAction<Self> {
+        let rearm = cast.as_str() == "rearm";
+        let _ = self.events.send(cast);
+        if rearm {
+            dreamvm_host_runtime::TypedAction::Timeout {
+                after: Duration::from_millis(20),
+            }
+        } else {
+            dreamvm_host_runtime::TypedAction::Continue
+        }
+    }
+
+    fn handle_timeout(
+        &mut self,
+        _context: &mut ServiceContext<'_>,
+    ) -> dreamvm_host_runtime::TypedAction<Self> {
+        let _ = self.events.send(atom("timeout"));
+        dreamvm_host_runtime::TypedAction::Continue
+    }
+}
+
+impl HandleCall<ArmFor> for Patient {
+    fn handle_call(
+        &mut self,
+        arm: ArmFor,
+        _: &mut ServiceContext<'_>,
+    ) -> TypedCallReply<Atom, Self> {
+        TypedCallReply::ReplyTimeout {
+            reply: atom("armed"),
+            after: Duration::from_millis(u64::try_from(arm.0).expect("positive")),
+        }
+    }
+}
+
+#[test]
+fn typed_receive_timeouts_fire_unless_a_message_arrives() {
+    let vm = boot();
+    let node = vm.node();
+    let (tx, rx) = mpsc::channel();
+    let service = node
+        .spawn_service_blocking(ServiceSpec::typed(move || Patient { events: tx.clone() }))
+        .expect("service starts");
+    let next = || rx.recv_timeout(TIMEOUT).expect("event").as_str().to_owned();
+
+    // No message within 20 ms: the timeout fires once.
+    assert_eq!(
+        service.call_blocking(ArmFor(20), TIMEOUT).expect("call"),
+        atom("armed")
+    );
+    assert_eq!(next(), "timeout");
+
+    // A message within the window cancels it.
+    assert_eq!(
+        service.call_blocking(ArmFor(300), TIMEOUT).expect("call"),
+        atom("armed")
+    );
+    service.cast_blocking(atom("poke")).expect("cast");
+    assert_eq!(next(), "poke");
+    assert!(
+        rx.recv_timeout(Duration::from_millis(500)).is_err(),
+        "a message cancels the timeout"
+    );
+
+    // A cast can arm one too.
+    service.cast_blocking(atom("rearm")).expect("cast");
+    assert_eq!(next(), "rearm");
+    assert_eq!(next(), "timeout");
+}

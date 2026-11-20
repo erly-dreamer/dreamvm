@@ -1632,8 +1632,22 @@ pub enum TypedCallReply<R, S: ?Sized> {
     Reply(R),
     /// Send `R` to the caller, then hibernate (`{reply, Reply, State, hibernate}`).
     ReplyHibernate(R),
+    /// `{reply, Reply, State, Timeout}`: send `R`, then call
+    /// [`TypedGenServer::handle_timeout`] unless a message arrives within `after`.
+    ReplyTimeout {
+        /// Reply value.
+        reply: R,
+        /// How long to wait for the next message.
+        after: Duration,
+    },
     /// Defer replying (use [`ServiceContext::take_reply_to`] + [`Node::reply`]).
     NoReply,
+    /// `{noreply, State, Timeout}`: defer replying, with a receive timeout as
+    /// in [`Self::ReplyTimeout`].
+    NoReplyTimeout {
+        /// How long to wait for the next message.
+        after: Duration,
+    },
     /// `{stop, Reason, Reply, State}`: `terminate` runs, then `reply` is sent.
     StopWithReply {
         /// Reply value.
@@ -1717,6 +1731,12 @@ pub enum TypedAction<S: ?Sized> {
     Continue,
     /// Keep running, hibernating first (`{noreply, State, hibernate}`).
     Hibernate,
+    /// `{noreply, State, Timeout}`: call [`TypedGenServer::handle_timeout`]
+    /// unless a message arrives within `after`.
+    Timeout {
+        /// How long to wait for the next message.
+        after: Duration,
+    },
     /// `{stop, Reason, State}`.
     Stop {
         /// Exit reason.
@@ -1777,6 +1797,7 @@ pub struct CallDispatch {
     reply: Option<DetachedTermSlab>,
     stop: Option<OwnedTerm>,
     hibernate: bool,
+    timeout: Option<Duration>,
 }
 
 impl<S, R> DispatchTypedCalls<S> for R
@@ -1807,6 +1828,7 @@ where
                     reply: Some(slab),
                     stop: None,
                     hibernate: false,
+                    timeout: None,
                 })
             }
             TypedCallReply::ReplyHibernate(rep) => {
@@ -1823,12 +1845,37 @@ where
                     reply: Some(slab),
                     stop: None,
                     hibernate: true,
+                    timeout: None,
                 })
             }
+            TypedCallReply::ReplyTimeout { reply, after } => {
+                let slab = encode_to_detached_slab_with_node(
+                    &reply,
+                    Arc::clone(&n.atoms),
+                    Some(Arc::clone(&n.resources)),
+                    Some(&n.nodes),
+                    &n.node_atom,
+                    n.creation,
+                )
+                .ok()?;
+                Some(CallDispatch {
+                    reply: Some(slab),
+                    stop: None,
+                    hibernate: false,
+                    timeout: Some(after),
+                })
+            }
+            TypedCallReply::NoReplyTimeout { after } => Some(CallDispatch {
+                reply: None,
+                stop: None,
+                hibernate: false,
+                timeout: Some(after),
+            }),
             TypedCallReply::NoReply => Some(CallDispatch {
                 reply: None,
                 stop: None,
                 hibernate: false,
+                timeout: None,
             }),
             TypedCallReply::StopWithReply { reply, reason } => {
                 let slab = encode_to_detached_slab_with_node(
@@ -1844,12 +1891,14 @@ where
                     reply: Some(slab),
                     stop: Some(reason),
                     hibernate: false,
+                    timeout: None,
                 })
             }
             TypedCallReply::Stop { reason, .. } => Some(CallDispatch {
                 reply: None,
                 stop: Some(reason),
                 hibernate: false,
+                timeout: None,
             }),
         }
     }
@@ -1911,6 +1960,13 @@ pub trait TypedGenServer: Send + Sized + 'static {
         TypedAction::Continue
     }
 
+    /// The receive timeout from [`TypedCallReply::ReplyTimeout`],
+    /// [`TypedCallReply::NoReplyTimeout`], or [`TypedAction::Timeout`] elapsed
+    /// with no message (`handle_info(timeout, State)` in OTP).
+    fn handle_timeout(&mut self, _context: &mut ServiceContext<'_>) -> TypedAction<Self> {
+        TypedAction::Continue
+    }
+
     /// Optional teardown hook invoked when the service stops cleanly.
     fn terminate(self, _reason: OwnedTerm, _context: &mut ServiceContext<'_>) {}
 }
@@ -1938,6 +1994,7 @@ pub trait TypedHibernate: TypedGenServer {
 
 /// Internal message that re-checks an idle typed service for hibernation.
 const TYPED_HIBERNATE_TICK: &str = "$dreamvm_typed_hibernate";
+const TYPED_TIMEOUT_TICK: &str = "$dreamvm_typed_timeout";
 
 type DormantState = Box<dyn std::any::Any + Send>;
 
@@ -1987,9 +2044,60 @@ struct TypedGenServerHome<S: TypedGenServer> {
     raw_pid: RawWord,
     node: Node,
     monitors: crate::process_effects::ServiceMonitors,
+    /// The armed receive timeout's tick generation; `0` when none is armed.
+    timeout_generation: i64,
 }
 
 impl<S: TypedGenServer> TypedGenServerHome<S> {
+    /// Arms the receive timeout: its tick arrives after `after` unless a
+    /// message comes first and cancels it.
+    fn arm_timeout(&mut self, after: Duration) {
+        self.timeout_generation = self.timeout_generation.wrapping_add(1).max(1);
+        let inner = &self.node.core.inner;
+        if let Ok(tick) = dreamvm_nif::core_codec::encode_to_detached_slab(
+            &(Atom::known(TYPED_TIMEOUT_TICK), self.timeout_generation),
+            Arc::clone(&inner.atoms),
+            None,
+        ) {
+            let _ = inner.timers.arm_for_host(
+                dreamvm_fiber::FiberDest::RawPid(self.raw_pid),
+                after,
+                tick,
+                false,
+            );
+        }
+    }
+
+    /// `Some(true)` for the armed timeout's tick, `Some(false)` for a stale
+    /// one, `None` for any other message, which cancels the timeout.
+    fn timeout_tick(&mut self, heap: &RegionOwner, msg: RawWord) -> Option<bool> {
+        let inner = &self.node.core.inner;
+        let tick = (msg.tag() == TAG_TUPLE)
+            .then(|| {
+                heap.with_turn_read(msg, |read, word| {
+                    let tag = read.tuple_element_1based(word, 1)?.raw();
+                    let generation = read.tuple_element_1based(word, 2)?.raw().as_small()?;
+                    let name = tag.as_atom().and_then(|id| inner.atoms.resolve(id))?;
+                    (name.as_str() == TYPED_TIMEOUT_TICK).then_some(generation)
+                })
+            })
+            .flatten()
+            .flatten();
+        match tick {
+            Some(generation) => {
+                let fired = generation == self.timeout_generation && generation != 0;
+                if fired {
+                    self.timeout_generation = 0;
+                }
+                Some(fired)
+            }
+            None => {
+                self.timeout_generation = 0;
+                None
+            }
+        }
+    }
+
     fn arm_hibernate_check(&self) {
         let Some(TypedHibernation {
             after: HibernateAfter::After(idle),
@@ -2118,6 +2226,11 @@ impl<S: TypedGenServer> ServiceHomeObj for TypedGenServerHome<S> {
         if self.idle_tick(msg) {
             return ServiceTurnStep::YieldMore;
         }
+        let timed_out = match self.timeout_tick(heap, msg) {
+            Some(false) => return ServiceTurnStep::YieldMore,
+            Some(true) => true,
+            None => false,
+        };
         let mut service = match self.take_service() {
             Ok(Some(service)) => service,
             Ok(None) => return ServiceTurnStep::stop_atom(ATOM_NORMAL),
@@ -2149,11 +2262,15 @@ impl<S: TypedGenServer> ServiceHomeObj for TypedGenServerHome<S> {
             Info(I),
             /// A call no request type accepts; carries its request term.
             UnknownCall(RawWord),
+            /// The receive timeout elapsed.
+            Timeout,
             Unhandled,
         }
 
-        let turn_ev: TurnEvent<S::Cast, S::Info> = heap
-            .with_turn_read(msg, |read, bw| {
+        let turn_ev: TurnEvent<S::Cast, S::Info> = if timed_out {
+            TurnEvent::Timeout
+        } else {
+            heap.with_turn_read(msg, |read, bw| {
                 let scratch = TurnByteScratch::new();
                 let dec = TurnDecoder::new(read, &n.atoms, &scratch)
                     .with_local_node(&n.node_atom, n.creation())
@@ -2242,10 +2359,12 @@ impl<S: TypedGenServer> ServiceHomeObj for TypedGenServerHome<S> {
                     TurnEvent::Unhandled
                 }
             })
-            .unwrap_or(TurnEvent::Unhandled);
+            .unwrap_or(TurnEvent::Unhandled)
+        };
 
         let mut stop_reason_opt: Option<OwnedTerm> = None;
         let mut hibernate = false;
+        let mut arm_timeout: Option<Duration> = None;
         let mut reply_out: Option<(Option<u64>, RawWord, DetachedTerm)> = None;
         match turn_ev {
             TurnEvent::DispatchedCall {
@@ -2255,6 +2374,7 @@ impl<S: TypedGenServer> ServiceHomeObj for TypedGenServerHome<S> {
                 dispatched,
             } => {
                 hibernate = dispatched.hibernate;
+                arm_timeout = dispatched.timeout;
                 let stop_reason = dispatched.stop;
                 if let Some(slab) = dispatched.reply
                     && let Some(reply_w) = copy_slab_onto_owner(heap, &slab)
@@ -2285,6 +2405,7 @@ impl<S: TypedGenServer> ServiceHomeObj for TypedGenServerHome<S> {
                 match service.handle_cast(cmsg, &mut ctx) {
                     TypedAction::Continue => {}
                     TypedAction::Hibernate => hibernate = true,
+                    TypedAction::Timeout { after } => arm_timeout = Some(after),
                     TypedAction::Stop { reason, .. } => stop_reason_opt = Some(reason),
                 }
             }
@@ -2300,6 +2421,23 @@ impl<S: TypedGenServer> ServiceHomeObj for TypedGenServerHome<S> {
                 match service.handle_info(imsg, &mut ctx) {
                     TypedAction::Continue => {}
                     TypedAction::Hibernate => hibernate = true,
+                    TypedAction::Timeout { after } => arm_timeout = Some(after),
+                    TypedAction::Stop { reason, .. } => stop_reason_opt = Some(reason),
+                }
+            }
+            TurnEvent::Timeout => {
+                let mut ctx = ServiceContext {
+                    self_pid: self.self_pid.clone(),
+                    raw_pid: self_pid,
+                    owner: &self.owner,
+                    node: &self.node,
+                    monitors: &self.monitors,
+                    current_from: None,
+                };
+                match service.handle_timeout(&mut ctx) {
+                    TypedAction::Continue => {}
+                    TypedAction::Hibernate => hibernate = true,
+                    TypedAction::Timeout { after } => arm_timeout = Some(after),
                     TypedAction::Stop { reason, .. } => stop_reason_opt = Some(reason),
                 }
             }
@@ -2370,6 +2508,9 @@ impl<S: TypedGenServer> ServiceHomeObj for TypedGenServerHome<S> {
         } else {
             send_reply(reply_out);
             self.park(service, hibernate);
+            if let Some(after) = arm_timeout {
+                self.arm_timeout(after);
+            }
             ServiceTurnStep::YieldMore
         }
     }
@@ -2797,6 +2938,7 @@ where
             raw_pid: seat.raw_pid,
             node: node.clone(),
             monitors: crate::process_effects::ServiceMonitors::default(),
+            timeout_generation: 0,
         };
         home.arm_hibernate_check();
         Ok(Box::new(home))
