@@ -440,6 +440,15 @@ fn drive_home_turn(
         outcome = TurnOutcome::waiting_timer(actor.hot.active_timer.0);
     }
 
+    if apply_req.is_none()
+        && matches!(
+            outcome.kind,
+            dreamvm_core_actor::TurnKind::Yield | dreamvm_core_actor::TurnKind::WaitingRecv
+        )
+    {
+        collect_native_home_young(actor);
+    }
+
     if let Some((mod_name, fun_name, args, catch_exceptions)) = apply_req {
         return enter_same_pid_beam_apply(
             sched_id,
@@ -457,6 +466,35 @@ fn drive_home_turn(
 
     outcome
 }
+
+/// Runs a minor collection on a service, thread, or scoped home once its young
+/// generation has grown to twice what the previous collection left, and at
+/// least to the process's `min_heap_size`.
+///
+/// These homes keep no heap words between turns (see `ServiceHomeObj`), so the
+/// unread mailbox and the process dictionary are their only heap roots. A
+/// pending same-pid apply still holds raw argument words, so it defers the
+/// collection to a later turn.
+fn collect_native_home_young(actor: &mut Actor) {
+    if !matches!(
+        actor.exec.home,
+        ExecutionHome::RustService(_) | ExecutionHome::RustThread(_) | ExecutionHome::RustScoped(_)
+    ) {
+        return;
+    }
+    let min_heap_words = match actor.exec.cold_suspended.as_deref() {
+        Some(cold) if cold.pending_service_step.is_some() => return,
+        Some(cold) => cold.min_heap_size as usize,
+        None => DEFAULT_MIN_HEAP_WORDS,
+    };
+    let heap = &actor.exec.heap;
+    if heap.young_used() > (2 * heap.young_mature_limit).max(min_heap_words) {
+        let _ = actor.collect_minor_all(None);
+    }
+}
+
+/// OTP's default `min_heap_size` in words (`H_DEFAULT_SIZE`, `erl_vm.h`).
+const DEFAULT_MIN_HEAP_WORDS: usize = 233;
 
 /// Records a Rust home's `effect` on `actor` and queues its signal.
 fn push_process_effect(

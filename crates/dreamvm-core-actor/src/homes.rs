@@ -979,6 +979,7 @@ pub trait TypedGenServer: Send + 'static {
         CastAction::Continue
     }
 
+    /// Handles any other message. `msg` is valid only during this call.
     fn handle_info(&mut self, msg: RawWord, ctx: &mut ServiceCtx<'_>) -> CastAction {
         let _ = (msg, ctx);
         CastAction::Continue
@@ -1044,6 +1045,14 @@ pub fn rust_panic_exit_reason(
     DetachedTerm::from_owner(heap, RawWord::direct(TAG_TUPLE, SPACE_YOUNG, idx))
 }
 
+/// Turn interface of a Rust service home.
+///
+/// Heap words a step receives (`msg`, an apply outcome) or writes on `heap`
+/// are valid only until the step returns: between steps the runtime may
+/// collect the heap, rooted only by the unread mailbox and the process
+/// dictionary. Keep owned values such as [`DetachedTerm`] or [`GenCallFrom`]
+/// across steps, never raw heap words. The argument words of a returned
+/// [`ServiceTurnStep::ApplyBeam`] stay valid until the runtime starts the apply.
 pub trait ServiceHomeObj: Send {
     #[allow(clippy::too_many_arguments)]
     fn step_message(
