@@ -23,9 +23,9 @@ use crate::ram_file::{RamFilePort, RamReply};
 use crate::trace_ip::TraceIpDriver;
 use dreamvm_core_actor::io_port_driver::{
     ActiveMode, DEFAULT_HIGH_WATERMARK, DEFAULT_LOW_WATERMARK, DirectoryIoTrapHost, IoTrapHost,
-    PipeDriver, PortAtomIds, PortCmdResult, PortConfig as CoreActorPortConfig, PortDriver,
-    PortDriverKind, PortError, PortInfo, PortPacketFormat, PortProbeResult, PortSyncProbeResult,
-    PortTable, SyncWriteOutcome, TcpSocketSimDriver,
+    PortAtomIds, PortCmdResult, PortConfig as CoreActorPortConfig, PortDriver, PortDriverKind,
+    PortError, PortInfo, PortPacketFormat, PortProbeResult, PortSyncProbeResult, PortTable,
+    SyncWriteOutcome,
 };
 use dreamvm_core_actor::kernel::{DetachedTerm, PidSlotDirectory, ProcessSlab, SignalEnvelope};
 use dreamvm_core_heap::etf_wire::{RawWordSource, ScalarPair};
@@ -262,10 +262,6 @@ pub enum CorePortOpenName {
     Spawn(String),
     /// `{spawn_executable, Path}` executed directly without shell interpolation.
     SpawnExecutable(String),
-    /// In-memory nonblocking [`PipeDriver`] (`pipe_drv`).
-    Pipe,
-    /// Nonblocking simulated TCP socket driver (`tcp_inet`).
-    TcpSim(Arc<TcpSocketSimDriver>),
     /// Linked-in in-memory file driver (`ram_file_drv`), backing `file:open(Data, [ram, ...])`.
     /// Carries the full open command, which is also the port's `name`.
     RamFile(String),
@@ -835,29 +831,6 @@ impl CorePortHost {
         };
 
         match name {
-            CorePortOpenName::Pipe => {
-                let drv = Arc::new(PipeDriver::new());
-                let port = self.table.open_port(
-                    sched_home,
-                    owner_pid,
-                    PortDriverKind::Pipe(drv),
-                    table_cfg,
-                    self.trap_host.as_ref(),
-                )?;
-                self.record_meta(port, "pipe_drv".to_owned(), None, &opts);
-                Ok(port)
-            }
-            CorePortOpenName::TcpSim(drv) => {
-                let port = self.table.open_port(
-                    sched_home,
-                    owner_pid,
-                    PortDriverKind::TcpSocketSim(drv),
-                    table_cfg,
-                    self.trap_host.as_ref(),
-                )?;
-                self.record_meta(port, "tcp_inet".to_owned(), None, &opts);
-                Ok(port)
-            }
             CorePortOpenName::RamFile(command) => {
                 let state = Arc::new(Mutex::new(RamFilePort::new(opts.binary_mode)));
                 let port = self.table.open_port(
@@ -2102,14 +2075,10 @@ pub fn parse_core_open_port_args(
         if saw_argv {
             return Err(CorePortErr::BadArg);
         }
-        match resolve_linked_in_driver(&cmd_str) {
-            Some(driver) => driver,
-            None => match cmd_str.as_str() {
-                "pipe_drv" => CorePortOpenName::Pipe,
-                "tcp_inet" => CorePortOpenName::TcpSim(Arc::new(TcpSocketSimDriver::new())),
-                _ => return Err(CorePortErr::BadArg),
-            },
-        }
+        // `{spawn_driver, Name}` opens only a loaded driver; with none of that name
+        // `erts_open_driver` fails with `BADARG` (`erts/emulator/beam/io.c:580-627`).
+        // The VM's loaded drivers are its linked-in ones.
+        resolve_linked_in_driver(&cmd_str).ok_or(CorePortErr::BadArg)?
     } else {
         let _ = atoms;
         return Err(CorePortErr::BadArg);

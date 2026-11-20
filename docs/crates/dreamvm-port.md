@@ -25,6 +25,12 @@ execution and in-VM linked-in drivers over
     `ram_file_drv` and `trace_ip_drv` by `{spawn, Command}` or
     `{spawn_driver, Name}`. A `{spawn, Command}` whose first word names a
     linked-in driver opens that driver; the port's `name` is the whole command.
+    No classic driver (`tcp_inet`, `udp_inet`, ...) is loaded, so `{spawn_driver, Name}`
+    for any other name raises `badarg` as `erts_open_driver` does for an unloaded name
+    (`erts/emulator/beam/io.c`), and `{spawn, Name}` falls back to running `Name` as a
+    command, as OTP does when no loaded driver matches. The in-memory port drivers in
+    `dreamvm-core-actor` are test fixtures for the port table and are not reachable from
+    `open_port/2`.
   - Runs non-blocking OS pipe readers and writers that frame output (`stream`,
     `{packet, 1 | 2 | 4}`, and `line` / `{line, Max}`) and deliver `{Port, {data, ...}}`,
     `{Port, eof}`, `{Port, {exit_status, N}}`, `{Port, closed}`, and port exit
