@@ -83,7 +83,6 @@ mod cipher_selected;
 #[doc(hidden)]
 pub mod core_bifs;
 mod der;
-mod extensions;
 mod generate_key;
 mod hash_equals;
 mod info;

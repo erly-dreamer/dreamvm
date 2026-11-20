@@ -6,7 +6,7 @@
 //! process-wide host services.
 
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use crate::vm_services::VmServices;
@@ -72,15 +72,6 @@ pub struct VmSettings {
     stdio_encoding: AtomicU8,
     printable_range: AtomicU8,
     warning_map: AtomicU8,
-    /// Whether this VM was constructed with the `dream_extensions` capability.
-    ///
-    /// Default `false`, so a default VM matches the pinned OTP: every
-    /// BEAM-visible surface that diverges from or exceeds OTP stays off. Set
-    /// once at construction (never inferred from live state) and read on the
-    /// cold BIF paths that expose an extension. It is the effect gate for the
-    /// `dream_extensions` tag, the analogue of the `clock` tag that installs the
-    /// virtual clock.
-    dream_extensions: AtomicBool,
 }
 
 impl Default for VmSettings {
@@ -101,8 +92,6 @@ impl VmSettings {
             stdio_encoding: AtomicU8::new(StdioEncoding::Latin1 as u8),
             printable_range: AtomicU8::new(PrintableRange::Latin1 as u8),
             warning_map: AtomicU8::new(WarningMapMode::Warning as u8),
-            // OTP-faithful default: DREAM extensions off (ADR 0037).
-            dream_extensions: AtomicBool::new(false),
         }
     }
 
@@ -181,21 +170,6 @@ impl VmSettings {
             2 => WarningMapMode::Error,
             _ => WarningMapMode::Warning,
         }
-    }
-
-    /// Enable or disable the `dream_extensions` capability for this VM. Set
-    /// once at VM construction; a default VM leaves it `false` so its
-    /// observable behaviour on pure-BEAM input matches OTP.
-    pub fn set_dream_extensions(&self, enabled: bool) {
-        self.dream_extensions.store(enabled, Ordering::Relaxed);
-    }
-
-    #[must_use]
-    /// Whether the `dream_extensions` capability is enabled on this VM. Read by
-    /// the BIF paths that expose a BEAM-visible DREAM extension (for example the
-    /// generic `aes_ofb` cipher alias) to gate it off by default.
-    pub fn dream_extensions_enabled(&self) -> bool {
-        self.dream_extensions.load(Ordering::Relaxed)
     }
 }
 

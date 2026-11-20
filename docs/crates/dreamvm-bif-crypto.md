@@ -36,9 +36,9 @@ byte-slice cryptographic backends:
   streaming contexts (in-place resource mutation for block and stream modes,
   `crypto_get_data/1` with initial `-1` padding size) and one-shot block,
   stream, and AEAD (`AES-GCM`, `AES-CCM`, `SM4-GCM`, `SM4-CCM`,
-  `ChaCha20-Poly1305`) operations. `aes_ofb` is gated behind the per-VM
-  `dream_extensions` capability (`extensions.rs`, ADR 0037) so default VMs match
-  OTP 29.0.5's cipher table exactly.
+  `ChaCha20-Poly1305`) operations. The cipher table matches OTP 29.0.5's
+  exactly: there is no generic `aes_ofb` alias, and naming it takes OTP's
+  `Unknown cipher` rejection.
 - **Public-key and modular arithmetic (`pkey_selected.rs`,
   `rsa_crypt_selected.rs`, `generate_key.rs`, `der.rs`)**: `mod_exp_nif/4`,
   `pkey_sign_nif/5`, `pkey_verify_nif/6`, `pkey_crypt_nif/6` (PKCS#1 v1.5, OAEP
@@ -73,7 +73,7 @@ Remaining parity items tracked in [`docs/process/backlog.md`](../process/backlog
 - `dreamvm-core-word` (layer 4), `dreamvm-core-heap` (layer 5), and
   `dreamvm-core-bif` (layer 5): term words, region builders, cold handles, and
   `CoreBifRegistration`.
-- `dreamvm-resources` (layer 5): per-VM `dream_extensions` capability settings.
+- `dreamvm-resources` (layer 5): cancellation tokens for long-running operations.
 - `erly-etf` and `erly-symbols`: portable ETF terms and canonical atoms.
 - `ring`, RustCrypto crates (`aes`, `cbc`, `cfb-mode`, `ctr`, `ofb`, `ecb`,
   `ccm`, `gcm`, `sm4`, `chacha20poly1305`, `des`, `blowfish`, `rc2`, `cmac`,

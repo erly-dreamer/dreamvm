@@ -1038,17 +1038,8 @@ fn lookup_cipher_descriptor(name: &str) -> Option<CipherDescriptor> {
             iv_len: 16,
             family: Fixed(CipherKind::Aes256Ofb),
         }),
-        "aes_ofb" if crate::extensions::dream_extensions_enabled() => Some(CipherDescriptor {
-            key_rule: AesAny,
-            iv_len: 16,
-            family: AesMode {
-                k128: CipherKind::Aes128Ofb,
-                k192: CipherKind::Aes192Ofb,
-                k256: CipherKind::Aes256Ofb,
-            },
-        }),
-        "aes_ofb" => None,
-
+        // OTP 29.0.5 has no generic `aes_ofb` alias; it falls through to the
+        // unknown-cipher rejection below, exactly as OTP's provider lookup does.
         "chacha20" => Some(CipherDescriptor {
             key_rule: Exact(32),
             iv_len: 16,

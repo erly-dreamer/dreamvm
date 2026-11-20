@@ -1,13 +1,11 @@
 # 0037: The `dream_extensions` capability (default-off, OTP-faithful default VM)
 
-Status: Accepted; implementation partly retired. The default-off invariant and
-the argument-level effect gate still hold: `VmSettings::dream_extensions`
-defaults off and crypto's `aes_ofb` alias takes the OTP rejection path unless
-it is set. The construction-time enable (`Vm::enable_dream_extensions`) and
-the whole-BIF `capability = "dream_extensions"` shape rode ADR 0036's BifTable
-axis and were deleted with the former scheduler, so no current VM can enable
-the capability. Reviving the enable path needs a construction-time setting in
-the current runtime; whole-BIF extensions also need ADR 0036's axis.
+Status: Accepted; implementation retired. No current VM could enable the
+capability, so the `VmSettings` flag, its crypto reads, and the generic
+`aes_ofb` alias were deleted; a default VM matches pinned OTP by having no
+extension surface at all. If a concrete consumer needs a BEAM-visible DREAM
+extension, revive the decision as a construction-time opt-in on `VmConfig`
+(and, for whole-BIF extensions, ADR 0036's capability axis).
 Date: 2026-07-18
 
 > **Note on the first consumer (`aes_ofb`).** `aes_ofb` is a *provisional,
