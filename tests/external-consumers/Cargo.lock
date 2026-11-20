@@ -1187,10 +1187,12 @@ dependencies = [
  "dreamvm-core-jit",
  "dreamvm-core-word",
  "dreamvm-distribution",
+ "dreamvm-ets",
  "dreamvm-host-runtime",
  "dreamvm-logging",
  "dreamvm-node",
  "dreamvm-os-signal",
+ "dreamvm-port",
  "dreamvm-resources",
  "erly-app-resource",
  "erly-beam-format",
@@ -1380,6 +1382,7 @@ name = "dreamvm-fiber"
 version = "0.8.0-dev"
 dependencies = [
  "corosensei",
+ "dreamvm-core-actor",
  "dreamvm-core-bif",
  "dreamvm-core-heap",
  "dreamvm-core-word",

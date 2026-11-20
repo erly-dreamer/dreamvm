@@ -1,6 +1,7 @@
 //! A same-pid apply resolves `M:F(Args)` as `erlang:apply/3` does: loaded
 //! exports, BIF exports, `error_handler` autoload of an unloaded module, and
 //! `undef` with OTP's stack shape otherwise.
+#![cfg(feature = "beam")]
 
 use std::sync::mpsc;
 use std::time::Duration;
