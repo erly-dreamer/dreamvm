@@ -75,13 +75,12 @@ instrumentation in the executors. The ignored `planned_*` tests in
 `process_info(Pid, message_queue_data)` raises `badarg`
 (`off_heap_mailbox_matches_pinned_otp`, ignored as known-red).
 
-### Close the remaining port link, monitor and backend gaps
+### Close the remaining port link and backend gaps
 
 `dream_port_lifecycle_diff` still fails the `traces` probe of the link cohort:
 `erlang:trace(Port, true, [ports, ..])` and `trace_delivered/1` belong to the
-trace re-port. `dream_port_monitor_diff` needs `monitor(port, RegisteredName)`
-(the `DOWN` object is `{Name, Node}`) and `process_info(Pid, monitors |
-monitored_by)` for port monitors. The `dream_inet_deliver_port_diff`,
+trace re-port. `process_info(Pid, monitored_by)` and `monitors` for another
+process are still empty lists. The `dream_inet_deliver_port_diff`,
 `dream_inet_reuseport_diff` and `dream_inet_controlling_process_flush_diff`
 probes open sockets through `gen_udp_socket` because DREAM seeds
 `inet_backend = socket`, where OTP defaults to the inet driver; their

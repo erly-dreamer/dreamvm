@@ -4466,11 +4466,23 @@ impl dreamvm_core_actor::CoreSubsystemHooks for HostBeamSubsystems {
         dreamvm_bif_erlang::prim_tty_nif::bind_thread_output(None);
     }
 
-    fn on_exit_close_ports(&self, dead_pid: RawWord, reason: &DetachedTerm) {
-        let _ = self.port_host.on_linked_process_exit(dead_pid, reason);
+    fn on_exit_close_ports(
+        &self,
+        dead_pid: RawWord,
+        reason: &DetachedTerm,
+    ) -> Vec<dreamvm_core_actor::io_port_driver::PortNotice> {
+        self.port_host.close_ports_of_exited(dead_pid, reason)
     }
 
-    fn on_actor_exit(&self, dead_pid: RawWord, _reason_atom: u32, _reason: &DetachedTerm) {
+    fn deliver_port_notices(&self, notices: Vec<dreamvm_core_actor::io_port_driver::PortNotice>) {
+        self.port_host.deliver_port_notices(notices);
+    }
+
+    fn on_actor_exit(&self, dead_pid: RawWord, reason_atom: u32, reason: &DetachedTerm) {
+        self.signal_traps
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|(pid, _, _)| *pid != dead_pid);
         let _ = self.ets_registry.notify_owner_exit(dead_pid);
         let _ = self.file_registry.on_process_exit(dead_pid);
         let _ = self.socket_registry.on_process_exit(dead_pid);
@@ -4716,6 +4728,17 @@ impl dreamvm_core_actor::CoreSubsystemHooks for HostBeamSubsystems {
 
     fn monitor_port(&self, port: RawWord, watcher_pid: RawWord, mon_ref_id: u64) -> bool {
         self.port_host.monitor_port(port, watcher_pid, mon_ref_id)
+    }
+
+    fn monitor_named_port(
+        &self,
+        port: RawWord,
+        watcher_pid: RawWord,
+        mon_ref_id: u64,
+        named_atom: u32,
+    ) -> bool {
+        self.port_host
+            .monitor_named_port(port, watcher_pid, mon_ref_id, named_atom)
     }
 
     fn demonitor_port(&self, port: RawWord, watcher_pid: RawWord, mon_ref_id: u64) -> bool {

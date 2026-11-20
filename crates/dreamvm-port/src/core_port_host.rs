@@ -22,10 +22,10 @@ use std::os::unix::process::ExitStatusExt;
 use crate::ram_file::{RamFilePort, RamReply};
 use crate::trace_ip::TraceIpDriver;
 use dreamvm_core_actor::io_port_driver::{
-    ActiveMode, DEFAULT_HIGH_WATERMARK, DEFAULT_LOW_WATERMARK, DirectoryIoTrapHost, IoTrapHost,
-    PortAtomIds, PortCmdResult, PortConfig as CoreActorPortConfig, PortDriver, PortDriverKind,
-    PortError, PortInfo, PortPacketFormat, PortProbeResult, PortSyncProbeResult, PortTable,
-    SyncWriteOutcome,
+    ActiveMode, DEFAULT_HIGH_WATERMARK, DEFAULT_LOW_WATERMARK, DeferredIoTrapHost,
+    DirectoryIoTrapHost, IoTrapHost, PortAtomIds, PortCmdResult, PortConfig as CoreActorPortConfig,
+    PortDriver, PortDriverKind, PortError, PortInfo, PortNotice, PortPacketFormat, PortProbeResult,
+    PortSyncProbeResult, PortTable, SyncWriteOutcome, deliver_port_notices,
 };
 use dreamvm_core_actor::kernel::{DetachedTerm, PidSlotDirectory, ProcessSlab, SignalEnvelope};
 use dreamvm_core_heap::etf_wire::{RawWordSource, ScalarPair};
@@ -1414,12 +1414,48 @@ impl CorePortHost {
             .monitor_port(port, watcher_pid, mon_ref_id, self.trap_host.as_ref())
     }
 
+    /// Monitors the port registered as `named_atom` (`erlang:monitor(port, Name)`).
+    pub fn monitor_named_port(
+        &self,
+        port: RawWord,
+        watcher_pid: RawWord,
+        mon_ref_id: u64,
+        named_atom: u32,
+    ) -> bool {
+        self.table.monitor_named_port(
+            port,
+            watcher_pid,
+            mon_ref_id,
+            named_atom,
+            self.trap_host.as_ref(),
+        )
+    }
+
     /// Demonitors `port`.
     pub fn demonitor_port(&self, port: RawWord, watcher_pid: RawWord, mon_ref_id: u64) -> bool {
         self.table.demonitor_port(port, watcher_pid, mon_ref_id)
     }
 
-    /// Propagates a linked process termination across open ports.
+    /// Closes the ports linked to the exited `dead_pid` and returns the notices they owe their
+    /// links, monitors and busy waiters, for [`Self::deliver_port_notices`].
+    pub fn close_ports_of_exited(
+        &self,
+        dead_pid: RawWord,
+        reason: &DetachedTerm,
+    ) -> Vec<PortNotice> {
+        let deferred = DeferredIoTrapHost::new(self.trap_host.as_ref());
+        let closed_count = self
+            .table
+            .on_linked_process_exit(dead_pid, reason, &deferred);
+        if closed_count > 0
+            && let Ok(mut g) = self.metas.lock()
+        {
+            g.retain(|&raw, _| self.table.lookup_probe(RawWord(raw)).is_alive());
+        }
+        deferred.into_notices()
+    }
+
+    /// Propagates a linked process termination across open ports and sends their notices.
     pub fn on_linked_process_exit(&self, dead_pid: RawWord, reason: &DetachedTerm) -> usize {
         let closed_count =
             self.table
@@ -1430,6 +1466,11 @@ impl CorePortHost {
             g.retain(|&raw, _| self.table.lookup_probe(RawWord(raw)).is_alive());
         }
         closed_count
+    }
+
+    /// Sends notices held by [`Self::close_ports_of_exited`].
+    pub fn deliver_port_notices(&self, notices: Vec<PortNotice>) {
+        deliver_port_notices(self.trap_host.as_ref(), notices);
     }
 }
 

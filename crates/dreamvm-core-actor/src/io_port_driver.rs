@@ -26,8 +26,7 @@ use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuar
 use dreamvm_core_heap::region::alloc_tracked_bin_box;
 use dreamvm_core_heap::{OriginAlloc, Processes, RegionOwner};
 use dreamvm_core_word::{
-    ATOM_ERROR, ATOM_NORMAL, ATOM_OK, IMM_BYTE_MASK, IMM_PORT_TAG, RawWord, SPACE_DETACHED,
-    SPACE_YOUNG, TAG_BOXED, TAG_TUPLE,
+    ATOM_ERROR, ATOM_NORMAL, ATOM_OK, RawWord, SPACE_DETACHED, TAG_BOXED, TAG_TUPLE,
 };
 
 use crate::Actor;
@@ -593,6 +592,19 @@ pub trait IoTrapHost: Send + Sync {
             self.deliver_port_down(watcher_pid, mon_ref_id, port_word, reason_atom);
         }
     }
+    /// `deliver_port_down_term` for a monitor created by registered name
+    /// (`monitor(port, Name)`): the `'DOWN'` object is `{Name, Node}` while `named_atom` is
+    /// non-zero. Hosts that only record events ignore the name.
+    fn deliver_port_down_named(
+        &self,
+        watcher_pid: RawWord,
+        mon_ref_id: u64,
+        port_word: RawWord,
+        _named_atom: u32,
+        reason: &DetachedTerm,
+    ) {
+        self.deliver_port_down_term(watcher_pid, mon_ref_id, port_word, reason);
+    }
     fn deliver_port_link(&self, linked_pid: RawWord, port_word: RawWord);
     fn deliver_port_unlink(&self, linked_pid: RawWord, port_word: RawWord);
     fn deliver_port_status(&self, target_pid: RawWord, port_word: RawWord, status_atom: u32);
@@ -819,27 +831,12 @@ impl IoTrapHost for DirectoryIoTrapHost {
         port_word: RawWord,
         reason_atom: u32,
     ) {
-        let mut words = Vec::with_capacity_in(8, OriginAlloc::new());
-        words.push(RawWord::local_ref_header());
-        words.push(RawWord(mon_ref_id));
-        let ref_detached = RawWord::direct(TAG_BOXED, SPACE_DETACHED, 0);
-        words.push(RawWord::tuple_header(5));
-        words.push(RawWord::atom(self.atoms.down));
-        words.push(ref_detached);
-        words.push(RawWord::atom(self.atoms.port));
-        words.push(port_word);
-        words.push(RawWord::atom(reason_atom));
-        let payload = DetachedTerm::Slab(ProcessSlab {
-            words,
-            shared_bins: Vec::new_in(OriginAlloc::new()),
-            root: RawWord::direct(TAG_TUPLE, SPACE_DETACHED, 2),
-        });
-        let _ = self.send_signal_counted(
+        self.deliver_port_down_named(
             watcher_pid,
-            SignalEnvelope::Message {
-                from: port_word,
-                payload,
-            },
+            mon_ref_id,
+            port_word,
+            0,
+            &DetachedTerm::immediate(RawWord::atom(reason_atom)),
         );
     }
 
@@ -879,36 +876,25 @@ impl IoTrapHost for DirectoryIoTrapHost {
         port_word: RawWord,
         reason: &DetachedTerm,
     ) {
-        if let Some(reason_atom) = reason.as_atom() {
-            self.deliver_port_down(watcher_pid, mon_ref_id, port_word, reason_atom);
-            return;
-        }
-        // `{'DOWN', Ref, port, Port, Reason}` around a reason with its own heap data.
-        let mut owner = RegionOwner::with_capacity(128, 32);
-        let reason_w = reason.materialize_into(&mut owner);
-        let top = owner.young_top;
-        if top + 8 > owner.young.len() {
-            owner
-                .young
-                .resize((top + 8).next_power_of_two().max(64), RawWord(0));
-        }
-        owner.young[top] = RawWord::local_ref_header();
-        owner.young[top + 1] = RawWord(mon_ref_id);
-        let ref_w = RawWord::direct(TAG_BOXED, SPACE_YOUNG, top);
-        owner.young[top + 2] = RawWord::tuple_header(5);
-        owner.young[top + 3] = RawWord::atom(self.atoms.down);
-        owner.young[top + 4] = ref_w;
-        owner.young[top + 5] = RawWord::atom(self.atoms.port);
-        owner.young[top + 6] = port_word;
-        owner.young[top + 7] = reason_w;
-        owner.young_top = top + 8;
-        let tuple_w = RawWord::direct(TAG_TUPLE, SPACE_YOUNG, top + 2);
-        let payload = DetachedTerm::from_owner(&mut owner, tuple_w);
+        self.deliver_port_down_named(watcher_pid, mon_ref_id, port_word, 0, reason);
+    }
+
+    fn deliver_port_down_named(
+        &self,
+        watcher_pid: RawWord,
+        mon_ref_id: u64,
+        port_word: RawWord,
+        named_atom: u32,
+        reason: &DetachedTerm,
+    ) {
         let _ = self.send_signal_counted(
             watcher_pid,
-            SignalEnvelope::Message {
-                from: port_word,
-                payload,
+            SignalEnvelope::PortDown {
+                monitor_ref: mon_ref_id,
+                port: port_word,
+                kind_atom: self.atoms.port,
+                named_target_atom: named_atom,
+                reason: reason.clone(),
             },
         );
     }
@@ -952,6 +938,186 @@ impl IoTrapHost for DirectoryIoTrapHost {
         if !sent && let Some((sched_home, _, _)) = waiter_pid.as_pid() {
             self.wake_home(sched_home);
         }
+    }
+}
+
+/// One notification a closing port owes a process.
+pub enum PortNotice {
+    Exit {
+        linked_pid: RawWord,
+        port_word: RawWord,
+        reason: DetachedTerm,
+    },
+    Down {
+        watcher_pid: RawWord,
+        mon_ref_id: u64,
+        port_word: RawWord,
+        named_atom: u32,
+        reason: DetachedTerm,
+    },
+    ResumeWaiter {
+        waiter_pid: RawWord,
+        port_word: RawWord,
+    },
+}
+
+/// An [`IoTrapHost`] that holds back the notices a closing port sends its links, monitors
+/// and busy waiters, so the closer can deliver them after other signals. A dying process
+/// closes its ports first, but OTP schedules the ports' exit signals (`FORCE_SCHED`), so the
+/// process's own monitors hear of its death before its ports' monitors do.
+pub struct DeferredIoTrapHost<'a> {
+    inner: &'a dyn IoTrapHost,
+    notices: Mutex<Vec<PortNotice>>,
+}
+
+impl<'a> DeferredIoTrapHost<'a> {
+    pub fn new(inner: &'a dyn IoTrapHost) -> Self {
+        Self {
+            inner,
+            notices: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// The notices held so far.
+    pub fn into_notices(self) -> Vec<PortNotice> {
+        self.notices
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// Sends held notices through `host`.
+pub fn deliver_port_notices(host: &dyn IoTrapHost, notices: Vec<PortNotice>) {
+    for notice in notices {
+        match notice {
+            PortNotice::Exit {
+                linked_pid,
+                port_word,
+                reason,
+            } => host.deliver_port_exit_term(linked_pid, port_word, &reason),
+            PortNotice::Down {
+                watcher_pid,
+                mon_ref_id,
+                port_word,
+                named_atom,
+                reason,
+            } => host.deliver_port_down_named(
+                watcher_pid,
+                mon_ref_id,
+                port_word,
+                named_atom,
+                &reason,
+            ),
+            PortNotice::ResumeWaiter {
+                waiter_pid,
+                port_word,
+            } => host.resume_busy_waiter(waiter_pid, port_word),
+        }
+    }
+}
+
+impl IoTrapHost for DeferredIoTrapHost<'_> {
+    fn register_io_trap(&self, ticket: IoTrapTicket) {
+        self.inner.register_io_trap(ticket);
+    }
+    fn complete_io_trap(
+        &self,
+        ticket_id: u64,
+        port_word: RawWord,
+        owner_pid: RawWord,
+        sched_home: u16,
+    ) {
+        self.inner
+            .complete_io_trap(ticket_id, port_word, owner_pid, sched_home);
+    }
+    fn wake_home(&self, sched_home: u16) {
+        self.inner.wake_home(sched_home);
+    }
+    fn deliver_inet_reply(
+        &self,
+        target_pid: RawWord,
+        port_word: RawWord,
+        ok: bool,
+        err_atom: Option<u32>,
+    ) {
+        self.inner
+            .deliver_inet_reply(target_pid, port_word, ok, err_atom);
+    }
+    fn deliver_port_data(
+        &self,
+        target_pid: RawWord,
+        port_word: RawWord,
+        format: PortPacketFormat,
+        data: &[u8],
+    ) {
+        self.inner
+            .deliver_port_data(target_pid, port_word, format, data);
+    }
+    fn deliver_port_down(
+        &self,
+        watcher_pid: RawWord,
+        mon_ref_id: u64,
+        port_word: RawWord,
+        reason_atom: u32,
+    ) {
+        self.deliver_port_down_named(
+            watcher_pid,
+            mon_ref_id,
+            port_word,
+            0,
+            &DetachedTerm::immediate(RawWord::atom(reason_atom)),
+        );
+    }
+    fn deliver_port_exit(&self, linked_pid: RawWord, port_word: RawWord, reason_atom: u32) {
+        self.deliver_port_exit_term(
+            linked_pid,
+            port_word,
+            &DetachedTerm::immediate(RawWord::atom(reason_atom)),
+        );
+    }
+    fn deliver_port_exit_term(
+        &self,
+        linked_pid: RawWord,
+        port_word: RawWord,
+        reason: &DetachedTerm,
+    ) {
+        lock_mutex(&self.notices).push(PortNotice::Exit {
+            linked_pid,
+            port_word,
+            reason: reason.clone(),
+        });
+    }
+    fn deliver_port_down_named(
+        &self,
+        watcher_pid: RawWord,
+        mon_ref_id: u64,
+        port_word: RawWord,
+        named_atom: u32,
+        reason: &DetachedTerm,
+    ) {
+        lock_mutex(&self.notices).push(PortNotice::Down {
+            watcher_pid,
+            mon_ref_id,
+            port_word,
+            named_atom,
+            reason: reason.clone(),
+        });
+    }
+    fn deliver_port_link(&self, linked_pid: RawWord, port_word: RawWord) {
+        self.inner.deliver_port_link(linked_pid, port_word);
+    }
+    fn deliver_port_unlink(&self, linked_pid: RawWord, port_word: RawWord) {
+        self.inner.deliver_port_unlink(linked_pid, port_word);
+    }
+    fn deliver_port_status(&self, target_pid: RawWord, port_word: RawWord, status_atom: u32) {
+        self.inner
+            .deliver_port_status(target_pid, port_word, status_atom);
+    }
+    fn resume_busy_waiter(&self, waiter_pid: RawWord, port_word: RawWord) {
+        lock_mutex(&self.notices).push(PortNotice::ResumeWaiter {
+            waiter_pid,
+            port_word,
+        });
     }
 }
 
@@ -1195,7 +1361,8 @@ struct PortSlotInner {
     local_id: u32,
     connected_owner: u64,
     links: Vec<u64>,
-    monitors: Vec<(u64, u64)>,
+    /// `(watcher, monitor ref, registered name atom or 0)`.
+    monitors: Vec<(u64, u64, u32)>,
     input_bytes: u64,
     output_bytes: u64,
     input_msgs: u64,
@@ -1569,7 +1736,7 @@ impl PortTable {
         reason: &DetachedTerm,
         host: &dyn IoTrapHost,
     ) -> Result<(), PortError> {
-        let Some((sched_home, generation, local_id)) = unpack_local_port(port) else {
+        let Some((generation, local_id)) = unpack_local_port(port) else {
             return Err(PortError::BadArg);
         };
         let Some(slot) = self.slot_arc(local_id) else {
@@ -1614,8 +1781,8 @@ impl PortTable {
         for linked_raw in links {
             host.deliver_port_exit_term(RawWord(linked_raw), port, reason);
         }
-        for (watcher_raw, mon_ref_id) in monitors {
-            host.deliver_port_down_term(RawWord(watcher_raw), mon_ref_id, port, reason);
+        for (watcher_raw, mon_ref_id, named) in monitors {
+            host.deliver_port_down_named(RawWord(watcher_raw), mon_ref_id, port, named, reason);
         }
         for waiter_raw in waiters {
             host.resume_busy_waiter(RawWord(waiter_raw), port);
@@ -1681,8 +1848,9 @@ impl PortTable {
         for linked_raw in links {
             host.deliver_port_exit(RawWord(linked_raw), port, atom_normal);
         }
-        for (watcher_raw, mon_ref_id) in monitors {
-            host.deliver_port_down(RawWord(watcher_raw), mon_ref_id, port, atom_normal);
+        let normal = DetachedTerm::immediate(RawWord::atom(atom_normal));
+        for (watcher_raw, mon_ref_id, named) in monitors {
+            host.deliver_port_down_named(RawWord(watcher_raw), mon_ref_id, port, named, &normal);
         }
         for waiter_raw in waiters {
             host.resume_busy_waiter(RawWord(waiter_raw), port);
@@ -1721,7 +1889,7 @@ impl PortTable {
                 if inner.connected_owner != dead_pid.0 && reason_is_normal {
                     continue;
                 }
-                pack_local_port(inner.sched_home, inner.generation, inner.local_id)
+                pack_local_port(inner.generation, inner.local_id)
             };
             if self.close_port_with_reason(port, reason, host).is_ok() {
                 closed_count = closed_count.saturating_add(1);
@@ -2382,7 +2550,7 @@ impl PortTable {
         };
         {
             let mut inner = lock_mutex(&slot.inner);
-            if !inner.alive || inner.sched_home != sched_home || inner.generation != generation {
+            if !inner.alive || inner.generation != generation {
                 return Err(PortError::NoProc);
             }
             if !inner.links.contains(&pid.0) {
@@ -2425,22 +2593,37 @@ impl PortTable {
         mon_ref_id: u64,
         host: &dyn IoTrapHost,
     ) -> bool {
+        self.monitor_named_port(port, watcher_pid, mon_ref_id, 0, host)
+    }
+
+    /// [`Self::monitor_port`] for `erlang:monitor(port, Name)`: `named_atom` is the registered
+    /// name the monitor was made by (`0` for a monitor by port), which the `'DOWN'` object
+    /// reports as `{Name, Node}`.
+    pub fn monitor_named_port(
+        &self,
+        port: RawWord,
+        watcher_pid: RawWord,
+        mon_ref_id: u64,
+        named_atom: u32,
+        host: &dyn IoTrapHost,
+    ) -> bool {
+        let noproc = DetachedTerm::immediate(RawWord::atom(self.atom_noproc));
         let Some((generation, local_id)) = unpack_local_port(port) else {
-            host.deliver_port_down(watcher_pid, mon_ref_id, port, self.atom_noproc);
+            host.deliver_port_down_named(watcher_pid, mon_ref_id, port, named_atom, &noproc);
             return false;
         };
         let Some(slot) = self.slot_arc(local_id) else {
-            host.deliver_port_down(watcher_pid, mon_ref_id, port, self.atom_noproc);
+            host.deliver_port_down_named(watcher_pid, mon_ref_id, port, named_atom, &noproc);
             return false;
         };
         {
             let mut inner = lock_mutex(&slot.inner);
             if !inner.alive || inner.generation != generation {
                 drop(inner);
-                host.deliver_port_down(watcher_pid, mon_ref_id, port, self.atom_noproc);
+                host.deliver_port_down_named(watcher_pid, mon_ref_id, port, named_atom, &noproc);
                 return false;
             }
-            inner.monitors.push((watcher_pid.0, mon_ref_id));
+            inner.monitors.push((watcher_pid.0, mon_ref_id, named_atom));
         }
         true
     }
@@ -2474,7 +2657,7 @@ impl PortTable {
         let before = inner.monitors.len();
         inner
             .monitors
-            .retain(|&(w, r)| !(w == watcher_pid.0 && r == mon_ref_id));
+            .retain(|&(w, r, _)| !(w == watcher_pid.0 && r == mon_ref_id));
         inner.monitors.len() < before
     }
 
@@ -2517,7 +2700,7 @@ impl PortTable {
             monitored_by: inner
                 .monitors
                 .iter()
-                .map(|&(watcher, _)| RawWord(watcher))
+                .map(|&(watcher, _, _)| RawWord(watcher))
                 .collect(),
             input_bytes: inner.input_bytes,
             output_bytes: inner.output_bytes,
@@ -2554,7 +2737,7 @@ impl PortTable {
 
     /// Whether `port`'s driver accepts `port_command(Port, Data, [force])`.
     pub fn port_supports_force(&self, port: RawWord) -> bool {
-        let Some((sched_home, generation, local_id)) = unpack_local_port(port) else {
+        let Some((generation, local_id)) = unpack_local_port(port) else {
             return false;
         };
         let Some(slot) = self.slot_arc(local_id) else {
@@ -2562,7 +2745,6 @@ impl PortTable {
         };
         let inner = lock_mutex(&slot.inner);
         inner.alive
-            && inner.sched_home == sched_home
             && inner.generation == generation
             && inner
                 .driver

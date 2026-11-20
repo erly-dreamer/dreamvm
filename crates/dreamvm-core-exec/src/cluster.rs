@@ -10,6 +10,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use dreamvm_core_actor::io_port_driver::PortCmdResult;
+use dreamvm_core_actor::trace_registry::{ProfileTimestamp, ShardControl};
 use dreamvm_core_actor::{
     ALIAS_PRIORITY_FLAG, ALIAS_REF_FLAG, Actor, ActorStatus, AsyncActorBody, AsyncFutureHome,
     AsyncHandle, AsyncPoll, AsyncTurnCtx, DetachedTerm, ExecutionHome, FiberCoroutine, FlightKind,
@@ -115,11 +116,6 @@ pub enum KernelTurnEvent {
         target: RawWord,
         port: RawWord,
         reason: DetachedTerm,
-    },
-    AliasExit {
-        alias_ref: u64,
-        reason: DetachedTerm,
-        priority: bool,
     },
 }
 
@@ -737,6 +733,30 @@ fn parse_priority_opts(env: &InterpTurnEnv<'_, '_>, opts: RawWord) -> Option<boo
     Some(priority)
 }
 
+/// Queues the caller's own `{'EXIT', Target, noproc}` for a link to a closed port, ahead of
+/// ordinary mail when the link asked for `priority`.
+fn push_link_exit_noproc(
+    env: &mut InterpTurnEnv<'_, '_>,
+    target: RawWord,
+    noproc: u32,
+    priority: bool,
+) {
+    let tup = alloc_tuple_gc(
+        env,
+        &[
+            RawWord::atom(dreamvm_core_word::ATOM_EXIT_UPPER),
+            target,
+            RawWord::atom(noproc),
+        ],
+    );
+    if priority {
+        env.mailbox
+            .push_priority(*env.msg_head, env.prio_save_cursor, env.save_cursor, tup);
+    } else {
+        env.mailbox.push_back(tup);
+    }
+}
+
 /// `erlang:link/1,2` (`link_opt`, `erts/emulator/beam/bif.c`).
 fn eval_link_bif(
     env: &mut InterpTurnEnv<'_, '_>,
@@ -787,7 +807,18 @@ fn eval_link_bif(
             .map_or(Err(ATOM_BADARG), |s| s.link_port(target, env.self_pid));
         return match res {
             Ok(()) => {
+                // The caller's side of the link is recorded at once; the `Link` signal the
+                // port host sends is idempotent.
+                if !kctx.links.contains(&target) {
+                    kctx.links.push(target);
+                }
                 set_prio(env);
+                Ok(RawWord::atom(ATOM_TRUE))
+            }
+            // A closed port: a trapping caller gets its own `{'EXIT', Port, noproc}`, a
+            // priority message when the call asked for one, and no link remains.
+            Err(err_a) if err_a == kctx.dir.atom_noproc && *kctx.trap_exit => {
+                push_link_exit_noproc(env, target, kctx.dir.atom_noproc, priority);
                 Ok(RawWord::atom(ATOM_TRUE))
             }
             Err(err_a) => Err(raise_bif_error_with_frame(
@@ -801,6 +832,23 @@ fn eval_link_bif(
                 Some("erl_erts_errors"),
             )),
         };
+    }
+    if external_port_names_this_node(env, kctx, target) {
+        // Another incarnation of this node's port: answered like a closed one.
+        if !*kctx.trap_exit {
+            return Err(raise_bif_error_with_frame(
+                env,
+                pc,
+                reds,
+                RawWord::atom(kctx.dir.atom_noproc),
+                erl_a,
+                lnk_a,
+                args,
+                Some("erl_erts_errors"),
+            ));
+        }
+        push_link_exit_noproc(env, target, kctx.dir.atom_noproc, priority);
+        return Ok(RawWord::atom(ATOM_TRUE));
     }
     if external_id_kind_of(env.heap, target) == Some(dreamvm_core_heap::etf_wire::EXT_KIND_PID) {
         if let (Some(subs), Some(atoms)) = (kctx.dir.subsystems(), env.atoms)
@@ -921,10 +969,15 @@ fn eval_send_exit_signal_bif(
         return Ok(RawWord::atom(ATOM_TRUE));
     }
     if target.as_port().is_some() {
-        if let Some(subs) = kctx.dir.subsystems()
-            && reason != RawWord::atom(ATOM_NORMAL)
-        {
-            let _ = subs.port_close(target, env.self_pid, false);
+        // `erts_deliver_port_exit` (io.c): the port terminates with `Reason` (`kill` becomes
+        // `killed`), `normal` included, and its links and monitors see that reason.
+        if let Some(subs) = kctx.dir.subsystems() {
+            let reason = if is_kill {
+                DetachedTerm::immediate(RawWord::atom(kctx.dir.atom_killed))
+            } else {
+                DetachedTerm::from_owner(env.heap, reason)
+            };
+            let _ = subs.port_exit(target, &reason);
         }
         return Ok(RawWord::atom(ATOM_TRUE));
     }
@@ -1143,119 +1196,8 @@ pub fn try_eval_kernel_bif<'code>(
                 y_cap,
             ))
         }
-        ("link", 1 | 2) => {
-            let target = env.regs[0];
-            // `link_opt` (bif.c) traces the call, then validates the options, then
-            // classifies the target.
-            crate::trace_ops::emit_proc_trace_event(env, kctx, "link", target);
-            let priority = if arity == 2 {
-                match parse_priority_option_list(env, env.regs[1]) {
-                    Some(p) => p,
-                    None => return Some(Err(raise_badopt(env, pc, *reds, fname, arity))),
-                }
-            } else {
-                false
-            };
-            let link_error = |env: &mut InterpTurnEnv<'_, '_>, reds: u32, err: u32| {
-                let args: Vec<RawWord> = env.regs[..usize::from(arity)].to_vec();
-                let erl_a = env.atoms.map_or(0, |a| a.intern("erlang"));
-                let lnk_a = env.atoms.map_or(0, |a| a.intern("link"));
-                raise_bif_error_with_frame(
-                    env,
-                    pc,
-                    reds,
-                    RawWord::atom(err),
-                    erl_a,
-                    lnk_a,
-                    &args,
-                    Some("erl_erts_errors"),
-                )
-            };
-            if target.as_port().is_some() {
-                let res = kctx
-                    .dir
-                    .subsystems()
-                    .map_or(Err(ATOM_BADARG), |s| s.link_port(target, env.self_pid));
-                return match res {
-                    Ok(()) => {
-                        // `link` records the port on the caller's side immediately; the
-                        // `Link` signal the port host sends is idempotent.
-                        if !kctx.links.contains(&target) {
-                            kctx.links.push(target);
-                        }
-                        set_link_priority(env, target, priority);
-                        Some(Ok(RawWord::atom(ATOM_TRUE)))
-                    }
-                    // A closed port: a trapping caller gets its own `{'EXIT', Port, noproc}`,
-                    // a priority message when the call asked for one, and no link remains.
-                    Err(err_a) if err_a == kctx.dir.atom_noproc && *kctx.trap_exit => {
-                        let tup = alloc_tuple_gc(
-                            env,
-                            &[
-                                RawWord::atom(dreamvm_core_word::ATOM_EXIT_UPPER),
-                                target,
-                                RawWord::atom(err_a),
-                            ],
-                        );
-                        push_exit_message(env, tup, priority);
-                        Some(Ok(RawWord::atom(ATOM_TRUE)))
-                    }
-                    Err(err_a) => Some(Err(link_error(env, *reds, err_a))),
-                };
-            }
-            if external_port_names_this_node(env, kctx, target) {
-                if !*kctx.trap_exit {
-                    return Some(Err(link_error(env, *reds, kctx.dir.atom_noproc)));
-                }
-                let tup = alloc_tuple_gc(
-                    env,
-                    &[
-                        RawWord::atom(dreamvm_core_word::ATOM_EXIT_UPPER),
-                        target,
-                        RawWord::atom(kctx.dir.atom_noproc),
-                    ],
-                );
-                push_exit_message(env, tup, priority);
-                return Some(Ok(RawWord::atom(ATOM_TRUE)));
-            }
-            if external_id_kind_of(env.heap, target)
-                == Some(dreamvm_core_heap::etf_wire::EXT_KIND_PID)
-            {
-                if let (Some(subs), Some(atoms)) = (kctx.dir.subsystems(), env.atoms)
-                    && let Err(err_a) = subs.dist_link_remote(
-                        env.self_pid,
-                        target,
-                        *kctx.trap_exit,
-                        env.heap,
-                        atoms,
-                    )
-                {
-                    return Some(Err(raise_beam_error(
-                        env,
-                        pc,
-                        *reds,
-                        ATOM_ERROR,
-                        RawWord::atom(err_a),
-                    )));
-                }
-                set_link_priority(env, target, priority);
-                return Some(Ok(RawWord::atom(ATOM_TRUE)));
-            }
-            if target.as_pid().is_none() {
-                return Some(Err(link_error(env, *reds, ATOM_BADARG)));
-            }
-            if target != env.self_pid {
-                if !kctx.dir.is_alive(target) && !*kctx.trap_exit {
-                    return Some(Err(link_error(env, *reds, kctx.dir.atom_noproc)));
-                }
-                if !kctx.links.contains(&target) {
-                    kctx.links.push(target);
-                }
-                set_link_priority(env, target, priority);
-                kctx.events.push(KernelTurnEvent::Link { target });
-            }
-            Some(Ok(RawWord::atom(ATOM_TRUE)))
-        }
+        ("link", 1 | 2) => Some(eval_link_bif(env, kctx, pc, *reds, arity)),
+        ("resume_process", 1) => Some(eval_resume_process_bif(env, kctx, pc, *reds)),
         ("unlink", 1) => {
             let target = env.regs[0];
             if let Some(cold) = env.cold_suspended.as_mut() {
@@ -1300,6 +1242,32 @@ pub fn try_eval_kernel_bif<'code>(
                 .atoms
                 .and_then(|a| kind.as_atom().and_then(|id| a.resolve(id)));
             if kind_str.as_deref() == Some("port") {
+                // By registered name the `DOWN` object is `{Name, Node}`; an unregistered
+                // name answers `noproc` at once.
+                if let Some(name_atom) = raw_target.as_atom()
+                    && name_atom != ATOM_UNDEFINED
+                {
+                    let mon_ref_id = alloc_kernel_ref_id();
+                    let port = kctx
+                        .dir
+                        .whereis_name(name_atom)
+                        .filter(|w| w.as_port().is_some());
+                    if let Some(subs) = kctx.dir.subsystems() {
+                        let alive = subs.monitor_named_port(
+                            port.unwrap_or(RawWord::NIL),
+                            env.self_pid,
+                            mon_ref_id,
+                            name_atom,
+                        );
+                        if let (true, Some(port)) = (alive, port) {
+                            ensure_cold_state(env.cold_suspended)
+                                .outbound_monitors
+                                .push((mon_ref_id, port));
+                        }
+                    }
+                    let ref_w = alloc_local_ref_gc(env, mon_ref_id);
+                    return Some(Ok(ref_w));
+                }
                 if raw_target.as_port().is_none() {
                     return Some(Err(raise_beam_error(
                         env,
@@ -1867,113 +1835,14 @@ pub fn try_eval_kernel_bif<'code>(
                 ))),
             }
         }
-        ("exit", 2 | 3) | ("exit_signal", 2 | 3) => {
-            let target = env.regs[0];
-            let reason = env.regs[1];
-            // `exit/2,3` keeps the old self-exit quirk; `exit_signal/2,3` does not.
-            let exit2 = fname == "exit";
-            // Options are validated before the destination is classified.
-            let priority = if arity == 3 {
-                match parse_priority_option_list(env, env.regs[2]) {
-                    Some(p) => p,
-                    None => return Some(Err(raise_badopt(env, pc, *reds, fname, arity))),
-                }
-            } else {
-                false
-            };
-            if target.as_port().is_some() {
-                // `erts_deliver_port_exit` (io.c): the port terminates with `Reason`
-                // (`kill` becomes `killed`), `normal` included, and its links and monitors
-                // see that reason.
-                if let Some(subs) = kctx.dir.subsystems() {
-                    let reason = if reason == RawWord::atom(kctx.dir.atom_kill) {
-                        DetachedTerm::immediate(RawWord::atom(kctx.dir.atom_killed))
-                    } else {
-                        DetachedTerm::from_owner(env.heap, reason)
-                    };
-                    let _ = subs.port_exit(target, &reason);
-                }
-                return Some(Ok(RawWord::atom(ATOM_TRUE)));
-            }
-            if external_id_kind_of(env.heap, target)
-                == Some(dreamvm_core_heap::etf_wire::EXT_KIND_PID)
-            {
-                if let (Some(subs), Some(atoms)) = (kctx.dir.subsystems(), env.atoms) {
-                    let _ = subs.dist_exit_remote(env.self_pid, target, reason, env.heap, atoms);
-                }
-                return Some(Ok(RawWord::atom(ATOM_TRUE)));
-            }
-            if let Some(ref_id) = read_local_ref_id(env.heap, target) {
-                // An exit signal sent to an alias reaches its owner while the alias is
-                // active; any other reference is dropped.
-                if (ref_id & ALIAS_REF_FLAG) != 0 {
-                    kctx.events.push(KernelTurnEvent::AliasExit {
-                        alias_ref: ref_id,
-                        reason: DetachedTerm::from_owner(env.heap, reason),
-                        priority,
-                    });
-                }
-                return Some(Ok(RawWord::atom(ATOM_TRUE)));
-            }
-            if target.as_pid().is_none() {
-                let args: Vec<RawWord> = env.regs[..usize::from(arity)].to_vec();
-                let erl_a = env.atoms.map_or(0, |a| a.intern("erlang"));
-                let fun_a = env.atoms.map_or(0, |a| a.intern(fname));
-                return Some(Err(raise_bif_error_with_frame(
-                    env,
-                    pc,
-                    *reds,
-                    RawWord::atom(ATOM_BADARG),
-                    erl_a,
-                    fun_a,
-                    &args,
-                    Some("erl_erts_errors"),
-                )));
-            }
-            let is_kill = reason == RawWord::atom(kctx.dir.atom_kill);
-            if target == env.self_pid {
-                if is_kill {
-                    kctx.terminate_self =
-                        Some(DetachedTerm::immediate(RawWord::atom(kctx.dir.atom_killed)));
-                    *env.pc = pc as u32;
-                    *env.reductions_left = *reds;
-                    return Some(Err(Err(TurnOutcome::fault(FAULT_UNCAUGHT_EXCEPTION))));
-                }
-                if *kctx.trap_exit {
-                    // Through the signal queue, so it follows the messages the process
-                    // already sent itself.
-                    kctx.events.push(KernelTurnEvent::Exit {
-                        target,
-                        reason: DetachedTerm::from_owner(env.heap, reason),
-                        direct_kill: false,
-                    });
-                    return Some(Ok(RawWord::atom(ATOM_TRUE)));
-                }
-                if !exit2 && reason == RawWord::atom(ATOM_NORMAL) {
-                    return Some(Ok(RawWord::atom(ATOM_TRUE)));
-                }
-                kctx.terminate_self = Some(DetachedTerm::from_owner(env.heap, reason));
-                *env.pc = pc as u32;
-                *env.reductions_left = *reds;
-                return Some(Err(Err(TurnOutcome::fault(FAULT_UNCAUGHT_EXCEPTION))));
-            }
-
-            if is_kill {
-                kctx.events.push(KernelTurnEvent::Exit {
-                    target,
-                    reason: DetachedTerm::immediate(reason),
-                    direct_kill: true,
-                });
-            } else {
-                let det = DetachedTerm::from_owner(env.heap, reason);
-                kctx.events.push(KernelTurnEvent::Exit {
-                    target,
-                    reason: det,
-                    direct_kill: false,
-                });
-            }
-            Some(Ok(RawWord::atom(ATOM_TRUE)))
-        }
+        ("exit", 2 | 3) | ("exit_signal", 2 | 3) => Some(eval_send_exit_signal_bif(
+            env,
+            kctx,
+            pc,
+            *reds,
+            fname == "exit",
+            arity,
+        )),
         ("check_process_code", 2) => {
             let target_pid = env.regs[0];
             let Some(mod_atom) = env.regs[1].as_atom() else {
@@ -3770,42 +3639,6 @@ pub fn try_eval_net_kernel_bif<'code>(
     }
 }
 
-/// Parses a `[priority]` option list as `erts_link_opts` and `send_exit_signal_bif` do:
-/// `Some(true)` when `priority` is listed, `None` for any other element or an improper list.
-fn parse_priority_option_list(env: &InterpTurnEnv<'_, '_>, list: RawWord) -> Option<bool> {
-    let priority = RawWord::atom(env.atoms?.intern("priority"));
-    let items = unpack_proper_list(env.heap, list)?;
-    items
-        .iter()
-        .all(|&item| item == priority)
-        .then_some(!items.is_empty())
-}
-
-/// Raises `badarg` with `cause => badopt` for a BIF whose option list was rejected, as
-/// ERTS does when it sets `fvalue` to `badopt`.
-fn raise_badopt(
-    env: &mut InterpTurnEnv<'_, '_>,
-    pc: usize,
-    reds: u32,
-    fname: &str,
-    arity: u8,
-) -> Result<usize, TurnOutcome> {
-    let args: Vec<RawWord> = env.regs[..usize::from(arity)].to_vec();
-    let erl_a = env.atoms.map_or(0, |a| a.intern("erlang"));
-    let fun_a = env.atoms.map_or(0, |a| a.intern(fname));
-    raise_bif_error_with_info(
-        env,
-        pc,
-        reds,
-        RawWord::atom(ATOM_BADARG),
-        erl_a,
-        fun_a,
-        &args,
-        Some("erl_erts_errors"),
-        Some("badopt"),
-    )
-}
-
 /// Whether `w` is an external port that names this node, an earlier or later creation of
 /// it. `link/1,2` answers such a port as it answers a closed one; ports of other nodes stay
 /// `badarg`.
@@ -3834,33 +3667,6 @@ fn external_port_names_this_node(
         return false;
     };
     atoms.resolve(kctx.dir.local_node_atom()).as_deref() == Some(node.as_str())
-}
-
-/// Queues a message the caller built for itself, ahead of ordinary mail when `priority`.
-fn push_exit_message(env: &mut InterpTurnEnv<'_, '_>, msg: RawWord, priority: bool) {
-    if priority {
-        env.mailbox
-            .push_priority(*env.msg_head, env.prio_save_cursor, env.save_cursor, msg);
-    } else {
-        env.mailbox.push_back(msg);
-    }
-}
-
-/// Marks or clears the priority of the caller's half of its link to `target`.
-fn set_link_priority(env: &mut InterpTurnEnv<'_, '_>, target: RawWord, priority: bool) {
-    let marked = env
-        .cold_suspended
-        .as_ref()
-        .is_some_and(|c| c.prio_links.contains(&target));
-    if priority && !marked {
-        ensure_cold_state(env.cold_suspended)
-            .prio_links
-            .push(target);
-    } else if !priority && marked {
-        ensure_cold_state(env.cold_suspended)
-            .prio_links
-            .retain(|&p| p != target);
-    }
 }
 
 pub fn try_eval_port_bif<'code>(
@@ -5470,7 +5276,38 @@ fn eval_one_process_info_item(
                     .and_then(|c| c.error_handler)
                     .unwrap_or_else(|| atoms.intern("error_handler")),
             ),
-            "monitors" | "monitored_by" | "suspending" => RawWord::nil(),
+            "monitors" => {
+                // `{process, Pid}` and `{port, Port}` for the monitors this process holds.
+                let held: Vec<(u32, RawWord)> = env
+                    .cold_suspended
+                    .as_ref()
+                    .map(|c| {
+                        c.outbound_monitors
+                            .iter()
+                            .filter_map(|&(_, target)| {
+                                if target.as_pid().is_some() {
+                                    Some((ATOM_PROCESS, target))
+                                } else if target.as_port().is_some() {
+                                    Some((atoms.intern("port"), target))
+                                } else {
+                                    None
+                                }
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let base = env.saved_words.len();
+                let mut list = RawWord::nil();
+                for &(kind, target) in held.iter().rev() {
+                    env.saved_words.push(list);
+                    let item = alloc_tuple_gc(env, &[RawWord::atom(kind), target]);
+                    list = env.saved_words.pop().unwrap_or(RawWord::nil());
+                    list = alloc_cons_gc(env, item, list);
+                }
+                env.saved_words.truncate(base);
+                list
+            }
+            "monitored_by" | "suspending" => RawWord::nil(),
             "status" => RawWord::atom(atoms.intern("running")),
             "initial_call" => {
                 if let Some(f) = env.module.function_containing_pc(pc as u32) {
@@ -5578,9 +5415,9 @@ fn eval_one_process_info_item(
             ),
             "status" => {
                 let bits = slot.proc_flags_bits.load(Ordering::Acquire);
-                let status = if bits & dreamvm_core_actor::PROC_FLAG_SUSPENDED != 0 {
+                let status = if (bits & dreamvm_core_actor::PROC_FLAG_SUSPENDED) != 0 {
                     "suspended"
-                } else if bits & dreamvm_core_actor::PROC_FLAG_WAITING != 0 {
+                } else if (bits & 2) != 0 {
                     "waiting"
                 } else {
                     "runnable"
@@ -6551,22 +6388,21 @@ impl SchedulerShard {
             actor.hot.status,
             ActorStatus::WaitingRecv | ActorStatus::WaitingTimer
         );
-        let suspended_bit = if actor.hot.status == ActorStatus::Suspended {
+        let parked_on_port = actor
+            .exec
+            .cold_suspended
+            .as_ref()
+            .is_some_and(|c| c.parked_on_busy_port);
+        let suspended_bit = if actor.hot.status == ActorStatus::Suspended || parked_on_port {
             dreamvm_core_actor::PROC_FLAG_SUSPENDED
         } else {
             0
         };
         ps.proc_flags_bits.store(
             dreamvm_core_actor::pack_proc_flags(actor.hot.trap_exit, waiting, actor.native_state())
+                | suspended_bit
                 | (u32::from(actor.priority_messages())
-                    * dreamvm_core_actor::PROC_FLAG_PRIORITY_MESSAGES)
-                | (u32::from(
-                    actor
-                        .exec
-                        .cold_suspended
-                        .as_ref()
-                        .is_some_and(|c| c.parked_on_busy_port),
-                ) * dreamvm_core_actor::PROC_FLAG_SUSPENDED),
+                    * dreamvm_core_actor::PROC_FLAG_PRIORITY_MESSAGES),
             Ordering::Release,
         );
         let cold = actor.exec.cold_suspended.as_deref();
@@ -7436,15 +7272,6 @@ impl SchedulerShard {
                     },
                 );
             }
-            KernelTurnEvent::AliasExit {
-                alias_ref,
-                reason,
-                priority,
-            } => {
-                let _ = self
-                    .dir
-                    .send_alias_exit(from_pid, alias_ref, reason, priority);
-            }
             KernelTurnEvent::Exit {
                 target,
                 reason,
@@ -7794,9 +7621,11 @@ impl SchedulerShard {
 
         // Ports close first: OTP handles links, which close linked ports, before monitors, so
         // no `DOWN` is observable while a port the process owned is still open.
-        if let Some(subs) = self.dir.subsystems() {
-            subs.on_exit_close_ports(pid, &reason);
-        }
+        let port_notices = self
+            .dir
+            .subsystems()
+            .map(|subs| subs.on_exit_close_ports(pid, &reason))
+            .unwrap_or_default();
 
         // Propagate linked exits & `DOWN` signals BEFORE releasing `live_actors` so quiescence
         // observers never see `live_actors == 0` while downstream exit/down signals are in flight!
@@ -7835,6 +7664,13 @@ impl SchedulerShard {
                     },
                 );
             }
+        }
+
+        // The ports' own notices follow the process's monitors (see `on_exit_close_ports`).
+        if !port_notices.is_empty()
+            && let Some(subs) = self.dir.subsystems()
+        {
+            subs.deliver_port_notices(port_notices);
         }
 
         drop(actor);
