@@ -4201,6 +4201,10 @@ fn run_supervisor_fiber(
                         );
                     }
                 }
+                // supervisor.erl's terminate_children/2 removes terminated
+                // temporary children, so a group restart never restarts them.
+                entries
+                    .retain(|e| e.running.is_some() || e.child.restart != RestartType::Temporary);
                 0..entries.len()
             }
             SupervisorStrategy::RestForOne => {
@@ -4213,6 +4217,14 @@ fn run_supervisor_fiber(
                         &mut stashed_exits,
                     );
                 }
+                // Only entries after the crashed child were terminated.
+                let mut position = 0;
+                entries.retain(|e| {
+                    position += 1;
+                    position <= crashed_idx + 1
+                        || e.running.is_some()
+                        || e.child.restart != RestartType::Temporary
+                });
                 crashed_idx..entries.len()
             }
         };
