@@ -275,6 +275,35 @@ const PROBE_BODY: &str = r##"
     Pr("system_flag_unknown", Try(fun() -> erlang:system_flag(no_such_flag, 1) end)),
     Pr("system_flag_not_atom", Try(fun() -> erlang:system_flag("backtrace_depth", 1) end)),
     Pr("system_flag_bad_value", Try(fun() -> erlang:system_flag(backtrace_depth, {}) end)),
+    %% debug_flags answers true for any value; scheduling_statistics takes three atoms
+    Pr("system_flag_debug_flags", [Try(fun() -> erlang:system_flag(debug_flags, V) end) || V <- [0, foo, {}, "x", 1.5]]),
+    Pr("system_flag_sched_stats",
+       [Try(fun() -> erlang:system_flag(scheduling_statistics, V) end)
+        || V <- [disable, enable, clear, disable, other, 0, "enable", {enable}]]),
+    %% internal_cpu_topology: the flat {cpu, ...} form; the answer is the previous
+    %% topology, so set one, then read it back by replacing it with `undefined`
+    Pr("system_flag_internal_cpu_topology",
+       Try(fun() ->
+           Topo = [{cpu,-1,1,-1,2,0,2}, {cpu,-1,0,-1,0,1,0}, {cpu,-1,0,-1,0,0,1}],
+           _ = erlang:system_flag(internal_cpu_topology, Topo),
+           Read = erlang:system_flag(internal_cpu_topology, Topo),
+           Back = erlang:system_flag(internal_cpu_topology, undefined),
+           {Read, Back}
+       end)),
+    Pr("system_flag_internal_cpu_topology_nodes",
+       Try(fun() ->
+           Topo = [{cpu,0,0,-1,0,0,0}, {cpu,1,1,-1,0,0,1}],
+           _ = erlang:system_flag(internal_cpu_topology, Topo),
+           erlang:system_flag(internal_cpu_topology, undefined)
+       end)),
+    Pr("system_flag_internal_cpu_topology_bad",
+       [Try(fun() -> erlang:system_flag(internal_cpu_topology, V) end)
+        || V <- [[], a, 1, {cpu}, [a], [{cpu,-1,0,-1,0,0}], [{foo,-1,0,-1,0,0,0}],
+                 [{cpu,-2,0,-1,0,0,0}], [{cpu,-1,65536,-1,0,0,0}],
+                 [{cpu,-1,0,-1,0,0,1}, {cpu,-1,0,-1,0,1,1}],
+                 [{cpu,-1,0,-1,0,0,1}, {cpu,-1,0,-1,0,0,2}],
+                 [{cpu,0,0,0,0,0,0}], [{cpu,-1,0,-1,0,0,0}, {cpu,0,0,-1,0,1,1}],
+                 [{cpu,-1,0,-1,0,0,0} | tail]]]),
     Pr("system_flag_negative", Try(fun() -> erlang:system_flag(backtrace_depth, -1) end)),
     %% call_on_load_function/1: a direct call is badarg on a JIT emulator
     Pr("call_on_load_loaded", Try(fun() -> erlang:call_on_load_function(lists) end)),

@@ -5,7 +5,7 @@ use std::cmp::Ordering;
 use std::sync::OnceLock;
 
 use dreamvm_core_heap::TurnRead;
-use dreamvm_core_word::{AtomTable, BrandWord, TAG_CONS, TAG_TUPLE};
+use dreamvm_core_word::{ATOM_UNDEFINED, AtomTable, BrandWord, RawWord, TAG_CONS, TAG_TUPLE};
 
 /// One logical CPU's coordinates (`erts_cpu_topology_t`). `-1` marks an undefined level.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -619,6 +619,12 @@ pub fn validate_cpu_topology_turn<'turn>(
             return Err(InvalidCpuTopology);
         }
     }
+    verified(coords).map(Some)
+}
+
+/// OTP's `verify_topology`: unique logical ids and entities, and a consistent node
+/// layout. Sorts `coords` in the order OTP stores a user-defined topology.
+fn verified(mut coords: Vec<CpuCoord>) -> Result<CpuTopology, InvalidCpuTopology> {
     let mut logical: Vec<i32> = coords.iter().map(|c| c.logical).collect();
     logical.sort_unstable();
     if logical.windows(2).any(|pair| pair[0] == pair[1]) {
@@ -660,5 +666,59 @@ pub fn validate_cpu_topology_turn<'turn>(
             }
         }
     }
-    Ok(Some(CpuTopology { coords }))
+    Ok(CpuTopology { coords })
+}
+
+/// Validates an `erlang:system_flag(internal_cpu_topology, Term)` value as
+/// `erts_set_cpu_topology` does: `undefined`, or a non-empty list of
+/// `{cpu, Node, Processor, ProcessorNode, Core, Thread, Logical}` tuples whose ids are
+/// integers from `-1` through `65535`, forming a topology `verify_topology` accepts.
+///
+/// Returns `Ok(None)` for `undefined`.
+pub fn validate_internal_cpu_topology_turn<'turn>(
+    read: &TurnRead<'_, 'turn>,
+    root: BrandWord<'turn>,
+    atoms: &AtomTable,
+) -> Result<Option<CpuTopology>, InvalidCpuTopology> {
+    if root.raw() == RawWord::atom(ATOM_UNDEFINED) {
+        return Ok(None);
+    }
+    let cpu_atom = RawWord::atom(atoms.intern("cpu"));
+    let mut coords = Vec::new();
+    let mut list = root;
+    while list.raw().tag() == TAG_CONS {
+        let (head, tail) = read.as_cons(list).ok_or(InvalidCpuTopology)?;
+        if head.raw().tag() != TAG_TUPLE || read.tuple_arity(head) != Some(7) {
+            return Err(InvalidCpuTopology);
+        }
+        let field = |index: usize| {
+            read.tuple_element_1based(head, index)
+                .ok_or(InvalidCpuTopology)
+        };
+        if field(1)?.raw() != cpu_atom {
+            return Err(InvalidCpuTopology);
+        }
+        let mut ids = [0_i32; 6];
+        for (slot, index) in ids.iter_mut().zip(2..=7) {
+            *slot = field(index)?
+                .raw()
+                .as_small()
+                .and_then(|id| i32::try_from(id).ok())
+                .filter(|id| (-1..=65535).contains(id))
+                .ok_or(InvalidCpuTopology)?;
+        }
+        coords.push(CpuCoord {
+            node: ids[0],
+            processor: ids[1],
+            processor_node: ids[2],
+            core: ids[3],
+            thread: ids[4],
+            logical: ids[5],
+        });
+        list = tail;
+    }
+    if coords.is_empty() || !list.raw().is_nil() {
+        return Err(InvalidCpuTopology);
+    }
+    verified(coords).map(Some)
 }

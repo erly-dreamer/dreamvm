@@ -7,6 +7,9 @@
 /// `dreamvm:spawn_native/2,3` (`sources/dreamvm.erl`).
 pub const DREAMVM_MODULE_BEAM: &[u8] = include_bytes!("../fixtures/dreamvm.beam");
 
+/// `dreamvm_native:get_state/1,2` (`sources/dreamvm_native.erl`).
+pub const DREAMVM_NATIVE_MODULE_BEAM: &[u8] = include_bytes!("../fixtures/dreamvm_native.beam");
+
 /// The embedded `init` surrogate (`sources/dreamvm_host_init.erl`).
 #[cfg(feature = "beam")]
 pub(crate) const DREAMVM_HOST_INIT_BEAM: &[u8] =
@@ -14,4 +17,8 @@ pub(crate) const DREAMVM_HOST_INIT_BEAM: &[u8] =
 
 /// Support modules loaded into each embedded VM, after the core host modules.
 #[cfg(feature = "beam")]
-pub(crate) const SUPPORT_MODULES: &[&[u8]] = &[DREAMVM_MODULE_BEAM, DREAMVM_HOST_INIT_BEAM];
+pub(crate) const SUPPORT_MODULES: &[&[u8]] = &[
+    DREAMVM_MODULE_BEAM,
+    DREAMVM_NATIVE_MODULE_BEAM,
+    DREAMVM_HOST_INIT_BEAM,
+];

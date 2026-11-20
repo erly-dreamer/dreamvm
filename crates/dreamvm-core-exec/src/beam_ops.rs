@@ -7253,7 +7253,7 @@ pub(crate) fn materialize_cpu_shape(
     }
 }
 
-fn materialize_internal_cpu_topology(
+pub(crate) fn materialize_internal_cpu_topology(
     env: &mut InterpTurnEnv<'_, '_>,
     topo: &dreamvm_core_code::cpu_topology::CpuTopology,
 ) -> RawWord {

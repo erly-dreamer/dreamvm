@@ -2124,6 +2124,63 @@ fn eval_system_flag(
             };
             Some(Ok(prev_word))
         }
+        // `bif.c` answers `true` for `debug_flags` whatever the value (a debug-build hook).
+        "debug_flags" => Some(Ok(RawWord::atom(ATOM_TRUE))),
+        // DREAM keeps no scheduler statistics counters, so the three requests the
+        // flag accepts change nothing; any other value is `badarg`.
+        "scheduling_statistics" => {
+            let accepted = val_w
+                .as_atom()
+                .and_then(|a| atoms.resolve(a))
+                .is_some_and(|name| matches!(name.as_str(), "disable" | "enable" | "clear"));
+            if accepted {
+                Some(Ok(RawWord::atom(ATOM_TRUE)))
+            } else {
+                Some(Err(raise_beam_error(
+                    env,
+                    pc,
+                    reds,
+                    ATOM_ERROR,
+                    RawWord::atom(ATOM_BADARG),
+                )))
+            }
+        }
+        // The flat `{cpu, ...}` form `erlang:set_cpu_topology/1` hands the emulator;
+        // the answer is the previous used topology in the same form.
+        "internal_cpu_topology" => {
+            let parsed = env
+                .heap
+                .with_turn_read(val_w, |read, bw| {
+                    dreamvm_core_code::cpu_topology::validate_internal_cpu_topology_turn(
+                        read, bw, atoms,
+                    )
+                })
+                .ok_or(dreamvm_core_code::cpu_topology::InvalidCpuTopology)
+                .and_then(|r| r);
+            let Ok(next_opt) = parsed else {
+                return Some(Err(raise_beam_error(
+                    env,
+                    pc,
+                    reds,
+                    ATOM_ERROR,
+                    RawWord::atom(ATOM_BADARG),
+                )));
+            };
+            let prev_defined = env.code_server.and_then(|cs| {
+                let mut guard = cs
+                    .defined_cpu_topology
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner());
+                core::mem::replace(&mut *guard, next_opt)
+            });
+            let prev_used = prev_defined
+                .or_else(|| dreamvm_core_code::cpu_topology::detected_cpu_topology().cloned());
+            let prev_word = match prev_used {
+                Some(topo) => crate::beam_ops::materialize_internal_cpu_topology(env, &topo),
+                None => RawWord::atom(dreamvm_core_word::ATOM_UNDEFINED),
+            };
+            Some(Ok(prev_word))
+        }
         // Flags OTP's `system_flag_2` accepts that DREAM has not implemented fall
         // through to the stub, which is a gap. Any other flag is `badarg`.
         flag if OTP_SYSTEM_FLAGS.contains(&flag) => None,
