@@ -17,6 +17,7 @@ mod checksum;
 #[doc(hidden)]
 pub mod core_bifs;
 mod decode_packet;
+mod dist_ctrl;
 mod os_info;
 pub mod prim_tty;
 mod re;

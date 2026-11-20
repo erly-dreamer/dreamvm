@@ -140,6 +140,17 @@ const PROBE_BODY: &str = r#"
     Pr("dist_get_opt", Iso(fun() -> erlang:dist_ctrl_get_opt(0, 0) end)),
     Pr("dist_set_opt", Iso(fun() -> erlang:dist_ctrl_set_opt(0, 0, 0) end)),
     Pr("dist_get_stat", Iso(fun() -> erlang:dist_get_stat(0) end)),
+    %% A reference is the shape of a real dist handle, and iolists take the
+    %% `erts_internal:dist_ctrl_put_data/2` trap; neither changes the reason.
+    Pr("dist_put_data_list", Iso(fun() -> erlang:dist_ctrl_put_data(make_ref(), [1, <<2>>]) end)),
+    Pr("dist_put_data_badlist", Iso(fun() -> erlang:dist_ctrl_put_data(make_ref(), [foo]) end)),
+    Pr("dist_put_data_ref", Iso(fun() -> erlang:dist_ctrl_put_data(make_ref(), <<1>>) end)),
+    Pr("dist_get_stat_ref", Iso(fun() -> erlang:dist_get_stat(make_ref()) end)),
+    Pr("dist_input_handler_ref",
+       Iso(fun() -> erlang:dist_ctrl_input_handler(make_ref(), self()) end)),
+    Pr("dist_get_opt_ref", Iso(fun() -> erlang:dist_ctrl_get_opt(make_ref(), get_size) end)),
+    Pr("dist_set_opt_ref",
+       Iso(fun() -> erlang:dist_ctrl_set_opt(make_ref(), get_size, true) end)),
     halt(0).
 "#;
 

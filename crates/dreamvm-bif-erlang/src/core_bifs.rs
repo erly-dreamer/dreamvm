@@ -5476,5 +5476,5 @@ pub fn core_bif_link_anchor() -> usize {
         impl_erlang_list_to_bitstring_1 as *const (),
         impl_erlang_decode_packet_3 as *const (),
     ];
-    core::hint::black_box(fns).len()
+    core::hint::black_box(fns).len() + crate::dist_ctrl::link_anchor()
 }
