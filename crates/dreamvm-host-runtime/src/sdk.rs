@@ -39,7 +39,7 @@ use dreamvm_nif::core_codec::{
 use dreamvm_nif::imports::{
     AsyncImportHost, AsyncProcessImportHost, BeamImportRegistration, BlockingImportHost,
     BlockingProcessImportHost, ImportArgumentEncoder, ImportError, ImportReply,
-    PrepareProcessImportHost, encode_arg_with_vm_tables,
+    PrepareProcessImportHost, ProcessImport, decode_import_reply, encode_arg_with_vm_tables,
 };
 use dreamvm_resources::core_resource::{CorePid, CoreResourceOwner};
 use dreamvm_resources::env_store::EnvStore;
@@ -1768,6 +1768,70 @@ pub enum TypedCallReply<R, S: ?Sized> {
         #[doc(hidden)]
         _marker: PhantomData<fn() -> S>,
     },
+    /// Call `.beam` code in this process, then decide the reply in a resume
+    /// callback. Built by [`Self::import`].
+    Import(TypedImport<S, Self>),
+}
+
+/// A same-pid `#[import(process)]` call from a typed callback, with the
+/// callback that continues once the BEAM function returns.
+///
+/// Built by [`TypedCallReply::import`] and [`TypedAction::import`].
+pub struct TypedImport<S: ?Sized, Next> {
+    registration: &'static BeamImportRegistration,
+    arguments: Vec<DetachedTermSlab>,
+    resume: TypedResume<S, Next>,
+}
+
+type TypedResume<S, Next> = Box<
+    dyn FnOnce(&mut S, Result<ImportReply, ImportError>, &mut ServiceContext<'_>) -> Next + Send,
+>;
+
+impl<S: ?Sized + 'static, Next: 'static> TypedImport<S, Next> {
+    fn new<T, F>(import: ProcessImport<T>, resume: F) -> Self
+    where
+        T: for<'a> BeamDecode<'a> + 'static,
+        F: FnOnce(&mut S, Result<T, ImportError>, &mut ServiceContext<'_>) -> Next + Send + 'static,
+    {
+        let (registration, arguments) = import.into_parts();
+        Self {
+            registration,
+            arguments,
+            resume: Box::new(move |service, reply, ctx| {
+                resume(service, reply.and_then(|r| decode_import_reply(&r)), ctx)
+            }),
+        }
+    }
+
+    /// The same import continuing into `map(next)` instead.
+    fn map<Mapped>(
+        self,
+        map: impl FnOnce(Next, &mut ServiceContext<'_>) -> Mapped + Send + 'static,
+    ) -> TypedImport<S, Mapped> {
+        let resume = self.resume;
+        TypedImport {
+            registration: self.registration,
+            arguments: self.arguments,
+            resume: Box::new(move |service, reply, ctx| {
+                let next = resume(service, reply, ctx);
+                map(next, ctx)
+            }),
+        }
+    }
+}
+
+impl<R: 'static, S: ?Sized + 'static> TypedCallReply<R, S> {
+    /// Runs `import` in this process, then continues with `resume`, which
+    /// returns the call's reply. The caller keeps waiting meanwhile, and
+    /// [`ServiceContext::take_reply_to`] in `resume` still defers the reply.
+    #[must_use]
+    pub fn import<T, F>(import: ProcessImport<T>, resume: F) -> Self
+    where
+        T: for<'a> BeamDecode<'a> + 'static,
+        F: FnOnce(&mut S, Result<T, ImportError>, &mut ServiceContext<'_>) -> Self + Send + 'static,
+    {
+        Self::Import(TypedImport::new(import, resume))
+    }
 }
 
 impl<R, S: ?Sized> TypedCallReply<R, S> {
@@ -1809,6 +1873,21 @@ pub enum TypedAction<S: ?Sized> {
         #[doc(hidden)]
         _marker: PhantomData<fn() -> S>,
     },
+    /// Call `.beam` code in this process, then continue in a resume callback.
+    /// Built by [`Self::import`].
+    Import(TypedImport<S, Self>),
+}
+
+impl<S: ?Sized + 'static> TypedAction<S> {
+    /// Runs `import` in this process, then continues with `resume`.
+    #[must_use]
+    pub fn import<T, F>(import: ProcessImport<T>, resume: F) -> Self
+    where
+        T: for<'a> BeamDecode<'a> + 'static,
+        F: FnOnce(&mut S, Result<T, ImportError>, &mut ServiceContext<'_>) -> Self + Send + 'static,
+    {
+        Self::Import(TypedImport::new(import, resume))
+    }
 }
 
 impl<S: ?Sized> TypedAction<S> {
@@ -1854,118 +1933,85 @@ pub trait DispatchTypedCalls<S: TypedGenServer> {
         dec: &TurnDecoder<'a, 'turn>,
         req_bw: dreamvm_core_word::BrandWord<'turn>,
         ctx: &mut ServiceContext<'_>,
-    ) -> Option<CallDispatch>;
+    ) -> Option<CallDispatch<S>>;
 }
 
 /// What one dispatched typed call produced.
-pub struct CallDispatch {
+pub struct CallDispatch<S: ?Sized> {
     reply: Option<DetachedTermSlab>,
     stop: Option<OwnedTerm>,
     hibernate: bool,
     timeout: Option<Duration>,
+    /// A same-pid import whose resume yields the call's next dispatch.
+    import: Option<TypedImport<S, Option<CallDispatch<S>>>>,
+}
+
+impl<S: ?Sized + 'static> CallDispatch<S> {
+    /// Encodes `reply`'s reply value; `None` when it does not encode.
+    fn from_reply<R: BeamEncode + 'static>(
+        reply: TypedCallReply<R, S>,
+        n: &crate::homes::CoreNodeInner,
+    ) -> Option<Self> {
+        let encode = |value: &R| {
+            encode_to_detached_slab_with_node(
+                value,
+                Arc::clone(&n.atoms),
+                Some(Arc::clone(&n.resources)),
+                Some(&n.nodes),
+                &n.node_atom,
+                n.creation(),
+            )
+            .ok()
+        };
+        let mut dispatch = Self {
+            reply: None,
+            stop: None,
+            hibernate: false,
+            timeout: None,
+            import: None,
+        };
+        match reply {
+            TypedCallReply::Reply(rep) => dispatch.reply = Some(encode(&rep)?),
+            TypedCallReply::ReplyHibernate(rep) => {
+                dispatch.reply = Some(encode(&rep)?);
+                dispatch.hibernate = true;
+            }
+            TypedCallReply::ReplyTimeout { reply, after } => {
+                dispatch.reply = Some(encode(&reply)?);
+                dispatch.timeout = Some(after);
+            }
+            TypedCallReply::NoReplyTimeout { after } => dispatch.timeout = Some(after),
+            TypedCallReply::NoReply => {}
+            TypedCallReply::StopWithReply { reply, reason } => {
+                dispatch.reply = Some(encode(&reply)?);
+                dispatch.stop = Some(reason);
+            }
+            TypedCallReply::Stop { reason, .. } => dispatch.stop = Some(reason),
+            TypedCallReply::Import(import) => {
+                dispatch.import = Some(import.map(|next, ctx: &mut ServiceContext<'_>| {
+                    Self::from_reply(next, &ctx.node.core.inner)
+                }));
+            }
+        }
+        Some(dispatch)
+    }
 }
 
 impl<S, R> DispatchTypedCalls<S> for R
 where
     S: HandleCall<R>,
     R: Request + for<'a> BeamDecode<'a>,
+    R::Reply: 'static,
 {
     fn try_dispatch<'a, 'turn>(
         service: &mut S,
         dec: &TurnDecoder<'a, 'turn>,
         req_bw: dreamvm_core_word::BrandWord<'turn>,
         ctx: &mut ServiceContext<'_>,
-    ) -> Option<CallDispatch> {
+    ) -> Option<CallDispatch<S>> {
         let req = R::decode_beam(dec, req_bw).ok()?;
-        let n = &ctx.node.core.inner;
-        match <S as HandleCall<R>>::handle_call(service, req, ctx) {
-            TypedCallReply::Reply(rep) => {
-                let slab = encode_to_detached_slab_with_node(
-                    &rep,
-                    Arc::clone(&n.atoms),
-                    Some(Arc::clone(&n.resources)),
-                    Some(&n.nodes),
-                    &n.node_atom,
-                    n.creation(),
-                )
-                .ok()?;
-                Some(CallDispatch {
-                    reply: Some(slab),
-                    stop: None,
-                    hibernate: false,
-                    timeout: None,
-                })
-            }
-            TypedCallReply::ReplyHibernate(rep) => {
-                let slab = encode_to_detached_slab_with_node(
-                    &rep,
-                    Arc::clone(&n.atoms),
-                    Some(Arc::clone(&n.resources)),
-                    Some(&n.nodes),
-                    &n.node_atom,
-                    n.creation(),
-                )
-                .ok()?;
-                Some(CallDispatch {
-                    reply: Some(slab),
-                    stop: None,
-                    hibernate: true,
-                    timeout: None,
-                })
-            }
-            TypedCallReply::ReplyTimeout { reply, after } => {
-                let slab = encode_to_detached_slab_with_node(
-                    &reply,
-                    Arc::clone(&n.atoms),
-                    Some(Arc::clone(&n.resources)),
-                    Some(&n.nodes),
-                    &n.node_atom,
-                    n.creation(),
-                )
-                .ok()?;
-                Some(CallDispatch {
-                    reply: Some(slab),
-                    stop: None,
-                    hibernate: false,
-                    timeout: Some(after),
-                })
-            }
-            TypedCallReply::NoReplyTimeout { after } => Some(CallDispatch {
-                reply: None,
-                stop: None,
-                hibernate: false,
-                timeout: Some(after),
-            }),
-            TypedCallReply::NoReply => Some(CallDispatch {
-                reply: None,
-                stop: None,
-                hibernate: false,
-                timeout: None,
-            }),
-            TypedCallReply::StopWithReply { reply, reason } => {
-                let slab = encode_to_detached_slab_with_node(
-                    &reply,
-                    Arc::clone(&n.atoms),
-                    Some(Arc::clone(&n.resources)),
-                    Some(&n.nodes),
-                    &n.node_atom,
-                    n.creation(),
-                )
-                .ok()?;
-                Some(CallDispatch {
-                    reply: Some(slab),
-                    stop: Some(reason),
-                    hibernate: false,
-                    timeout: None,
-                })
-            }
-            TypedCallReply::Stop { reason, .. } => Some(CallDispatch {
-                reply: None,
-                stop: Some(reason),
-                hibernate: false,
-                timeout: None,
-            }),
-        }
+        let reply = <S as HandleCall<R>>::handle_call(service, req, ctx);
+        CallDispatch::from_reply(reply, &ctx.node.core.inner)
     }
 }
 
@@ -1976,7 +2022,7 @@ impl<S: TypedGenServer> DispatchTypedCalls<S> for NoMessage {
         _dec: &TurnDecoder<'a, 'turn>,
         _req_bw: dreamvm_core_word::BrandWord<'turn>,
         _ctx: &mut ServiceContext<'_>,
-    ) -> Option<CallDispatch> {
+    ) -> Option<CallDispatch<S>> {
         None
     }
 }
@@ -1992,7 +2038,7 @@ where
         dec: &TurnDecoder<'a, 'turn>,
         req_bw: dreamvm_core_word::BrandWord<'turn>,
         ctx: &mut ServiceContext<'_>,
-    ) -> Option<CallDispatch> {
+    ) -> Option<CallDispatch<S>> {
         Head::try_dispatch(service, dec, req_bw, ctx)
             .or_else(|| Tail::try_dispatch(service, dec, req_bw, ctx))
     }
@@ -2111,6 +2157,111 @@ struct TypedGenServerHome<S: TypedGenServer> {
     monitors: crate::process_effects::ServiceMonitors,
     /// The armed receive timeout's tick generation; `0` when none is armed.
     timeout_generation: i64,
+    /// The callback continuation waiting on a same-pid import.
+    pending_import: Option<PendingTypedImport<S>>,
+}
+
+/// A typed callback's same-pid import in flight.
+struct PendingTypedImport<S> {
+    registration: &'static BeamImportRegistration,
+    resume: PendingResume<S>,
+}
+
+enum PendingResume<S> {
+    /// A call's continuation, with the reply route it still holds.
+    Call {
+        reply_to: Option<ReplyTo>,
+        resume: TypedResume<S, Option<CallDispatch<S>>>,
+    },
+    Action(TypedResume<S, TypedAction<S>>),
+}
+
+/// What one callback asked the service to do next.
+struct TurnResult<S> {
+    stop: Option<OwnedTerm>,
+    hibernate: bool,
+    timeout: Option<Duration>,
+    /// `(tag ref id, client, {Tag, Reply})` for a call reply.
+    reply: Option<(Option<u64>, RawWord, DetachedTerm)>,
+    /// An import to run first, with its arguments.
+    import: Option<(PendingTypedImport<S>, Vec<DetachedTermSlab>)>,
+}
+
+impl<S> TurnResult<S> {
+    const fn new() -> Self {
+        Self {
+            stop: None,
+            hibernate: false,
+            timeout: None,
+            reply: None,
+            import: None,
+        }
+    }
+
+    /// Records a cast, info, timeout, or resumed callback's action.
+    fn absorb(&mut self, action: TypedAction<S>) {
+        match action {
+            TypedAction::Continue => {}
+            TypedAction::Hibernate => self.hibernate = true,
+            TypedAction::Timeout { after } => self.timeout = Some(after),
+            TypedAction::Stop { reason, .. } => self.stop = Some(reason),
+            TypedAction::Import(import) => {
+                self.import = Some((
+                    PendingTypedImport {
+                        registration: import.registration,
+                        resume: PendingResume::Action(import.resume),
+                    },
+                    import.arguments,
+                ));
+            }
+        }
+    }
+
+    /// Records a dispatched call; `reply` builds its `{Tag, Reply}` message.
+    fn absorb_call(
+        &mut self,
+        dispatched: CallDispatch<S>,
+        reply_to: Option<ReplyTo>,
+        reply: impl FnOnce(DetachedTermSlab) -> Option<(Option<u64>, RawWord, DetachedTerm)>,
+    ) {
+        self.hibernate = dispatched.hibernate;
+        self.timeout = dispatched.timeout;
+        self.stop = dispatched.stop;
+        self.reply = dispatched.reply.and_then(reply);
+        if let Some(import) = dispatched.import {
+            self.import = Some((
+                PendingTypedImport {
+                    registration: import.registration,
+                    resume: PendingResume::Call {
+                        reply_to,
+                        resume: import.resume,
+                    },
+                },
+                import.arguments,
+            ));
+        }
+    }
+}
+
+/// The local pid word a deferred reply to `to` goes to; `None` off-node.
+fn reply_client(inner: &crate::homes::CoreNodeInner, to: &ReplyTo) -> Option<RawWord> {
+    if to.raw_client.as_pid().is_some() {
+        Some(to.raw_client)
+    } else {
+        erly_pid_to_local_raw_word(&to.client_pid, inner.node_atom.as_str(), inner.creation())
+    }
+}
+
+/// `{Tag, Reply}` on `heap`, detached for sending.
+fn reply_message(heap: &mut RegionOwner, tag: RawWord, reply: RawWord) -> DetachedTerm {
+    ensure_proc_vec_space(&mut heap.young, heap.young_top, 3);
+    let idx = heap.young_top;
+    heap.young[idx] = RawWord::tuple_header(2);
+    heap.young[idx + 1] = tag;
+    heap.young[idx + 2] = reply;
+    heap.young_top = idx + 3;
+    let tup = RawWord::direct(TAG_TUPLE, SPACE_YOUNG, idx);
+    DetachedTerm::from_owner(heap, tup)
 }
 
 impl<S: TypedGenServer> TypedGenServerHome<S> {
@@ -2316,12 +2467,14 @@ impl<S: TypedGenServer> ServiceHomeObj for TypedGenServerHome<S> {
                 .find_map(|(i, v)| (v == "alias").then_some(i as u32))
         });
 
-        enum TurnEvent<C, I> {
+        enum TurnEvent<S: ?Sized, C, I> {
             DispatchedCall {
                 client_raw: RawWord,
                 tag_ref_id: Option<u64>,
                 raw_tag: RawWord,
-                dispatched: CallDispatch,
+                dispatched: CallDispatch<S>,
+                /// The reply route the callback did not take.
+                reply_to: Option<ReplyTo>,
             },
             Cast(C),
             Info(I),
@@ -2332,22 +2485,7 @@ impl<S: TypedGenServer> ServiceHomeObj for TypedGenServerHome<S> {
             Unhandled,
         }
 
-        // A deferred reply must echo the caller's exact tag, a boxed reference
-        // or `[alias | Ref]`, after this turn; copy it off the heap first.
-        let mut call_tag_slab = heap
-            .with_turn_read(msg, |read, bw| {
-                (read.tuple_arity(bw)? == 3
-                    && read.tuple_element_1based(bw, 1)?.as_atom() == Some(atom_gen_call))
-                .then_some(())?;
-                let from_bw = read.tuple_element_1based(bw, 2)?;
-                Some(read.tuple_element_1based(from_bw, 2)?.raw())
-            })
-            .flatten()
-            .and_then(|tag| {
-                heap.with_heap_mut(|h| DetachedTermSlab::from_heap(h, tag).ok())
-                    .and_then(|(slab, _)| slab)
-            });
-        let turn_ev: TurnEvent<S::Cast, S::Info> = if timed_out {
+        let turn_ev: TurnEvent<S, S::Cast, S::Info> = if timed_out {
             TurnEvent::Timeout
         } else {
             heap.with_turn_read(msg, |read, bw| {
@@ -2375,9 +2513,29 @@ impl<S: TypedGenServer> ServiceHomeObj for TypedGenServerHome<S> {
                             && let Ok(client_pid) = Pid::decode_beam(&dec, client_bw)
                         {
                             let tag_ref_id = extract_ref_or_alias(read, tag_bw, atom_alias);
-                            let Some(tag_slab) = call_tag_slab.take() else {
-                                return TurnEvent::Unhandled;
-                            };
+                            // A reference or `[alias | Ref]` tag is boxed: copy the
+                            // term itself so the route outlives this turn.
+                            let tag_slab = OwnedTerm::decode_beam(&dec, tag_bw)
+                                .ok()
+                                .and_then(|tag| {
+                                    encode_to_detached_slab_with_node(
+                                        &tag,
+                                        Arc::clone(&n.atoms),
+                                        Some(Arc::clone(&n.resources)),
+                                        Some(&n.nodes),
+                                        &n.node_atom,
+                                        n.creation(),
+                                    )
+                                    .ok()
+                                })
+                                .unwrap_or_else(|| {
+                                    dreamvm_nif::core_codec::encode_to_detached_slab(
+                                        &(),
+                                        Arc::clone(&n.atoms),
+                                        None,
+                                    )
+                                    .expect("unit slab")
+                                });
                             let reply_to = ReplyTo {
                                 client_pid,
                                 raw_client: client_bw.raw(),
@@ -2405,6 +2563,7 @@ impl<S: TypedGenServer> ServiceHomeObj for TypedGenServerHome<S> {
                                     tag_ref_id,
                                     raw_tag: tag_bw.raw(),
                                     dispatched,
+                                    reply_to: ctx.current_from.take(),
                                 };
                             }
                             return TurnEvent::UnknownCall(req_bw.raw());
@@ -2429,91 +2588,41 @@ impl<S: TypedGenServer> ServiceHomeObj for TypedGenServerHome<S> {
             .unwrap_or(TurnEvent::Unhandled)
         };
 
-        let mut stop_reason_opt: Option<OwnedTerm> = None;
-        let mut hibernate = false;
-        let mut arm_timeout: Option<Duration> = None;
-        let mut reply_out: Option<(Option<u64>, RawWord, DetachedTerm)> = None;
+        let mut result = TurnResult::new();
+        let mut ctx = ServiceContext {
+            self_pid: self.self_pid.clone(),
+            raw_pid: self_pid,
+            owner: &self.owner,
+            node: &self.node,
+            monitors: &self.monitors,
+            current_from: None,
+        };
         match turn_ev {
             TurnEvent::DispatchedCall {
                 client_raw,
                 tag_ref_id,
                 raw_tag,
                 dispatched,
-            } => {
-                hibernate = dispatched.hibernate;
-                arm_timeout = dispatched.timeout;
-                let stop_reason = dispatched.stop;
-                if let Some(slab) = dispatched.reply
-                    && let Some(reply_w) = copy_slab_onto_owner(heap, &slab)
-                {
-                    // The reply echoes the caller's exact tag; OTP's
-                    // `gen:call` matches `{[alias | Mref], Reply}`, not `Mref`.
-                    let tag_w = raw_tag;
-                    ensure_proc_vec_space(&mut heap.young, heap.young_top, 3);
-                    let idx = heap.young_top;
-                    heap.young[idx] = RawWord::tuple_header(2);
-                    heap.young[idx + 1] = tag_w;
-                    heap.young[idx + 2] = reply_w;
-                    heap.young_top = idx + 3;
-                    let tup = RawWord::direct(TAG_TUPLE, SPACE_YOUNG, idx);
-                    reply_out = Some((tag_ref_id, client_raw, DetachedTerm::from_owner(heap, tup)));
-                }
-                stop_reason_opt = stop_reason;
-            }
-            TurnEvent::Cast(cmsg) => {
-                let mut ctx = ServiceContext {
-                    self_pid: self.self_pid.clone(),
-                    raw_pid: self_pid,
-                    owner: &self.owner,
-                    node: &self.node,
-                    monitors: &self.monitors,
-                    current_from: None,
-                };
-                match service.handle_cast(cmsg, &mut ctx) {
-                    TypedAction::Continue => {}
-                    TypedAction::Hibernate => hibernate = true,
-                    TypedAction::Timeout { after } => arm_timeout = Some(after),
-                    TypedAction::Stop { reason, .. } => stop_reason_opt = Some(reason),
-                }
-            }
-            TurnEvent::Info(imsg) => {
-                let mut ctx = ServiceContext {
-                    self_pid: self.self_pid.clone(),
-                    raw_pid: self_pid,
-                    owner: &self.owner,
-                    node: &self.node,
-                    monitors: &self.monitors,
-                    current_from: None,
-                };
-                match service.handle_info(imsg, &mut ctx) {
-                    TypedAction::Continue => {}
-                    TypedAction::Hibernate => hibernate = true,
-                    TypedAction::Timeout { after } => arm_timeout = Some(after),
-                    TypedAction::Stop { reason, .. } => stop_reason_opt = Some(reason),
-                }
-            }
-            TurnEvent::Timeout => {
-                let mut ctx = ServiceContext {
-                    self_pid: self.self_pid.clone(),
-                    raw_pid: self_pid,
-                    owner: &self.owner,
-                    node: &self.node,
-                    monitors: &self.monitors,
-                    current_from: None,
-                };
-                match service.handle_timeout(&mut ctx) {
-                    TypedAction::Continue => {}
-                    TypedAction::Hibernate => hibernate = true,
-                    TypedAction::Timeout { after } => arm_timeout = Some(after),
-                    TypedAction::Stop { reason, .. } => stop_reason_opt = Some(reason),
-                }
-            }
+                reply_to,
+            } => result.absorb_call(dispatched, reply_to, |slab| {
+                // The reply echoes the caller's exact tag; OTP's
+                // `gen:call` matches `{[alias | Mref], Reply}`, not `Mref`.
+                let reply_w = copy_slab_onto_owner(heap, &slab)?;
+                Some((
+                    tag_ref_id,
+                    client_raw,
+                    reply_message(heap, raw_tag, reply_w),
+                ))
+            }),
+            TurnEvent::Cast(cmsg) => result.absorb(service.handle_cast(cmsg, &mut ctx)),
+            TurnEvent::Info(imsg) => result.absorb(service.handle_info(imsg, &mut ctx)),
+            TurnEvent::Timeout => result.absorb(service.handle_timeout(&mut ctx)),
             // OTP crashes a server whose handle_call has no clause for a
             // request; a typed service stops with `{bad_call, Request}`.
             TurnEvent::UnknownCall(request) => {
                 let bad_call = RawWord::atom(n.atoms.intern("bad_call"));
                 let reason = alloc_tuple_on_owner(heap, &[bad_call, request]);
-                stop_reason_opt = heap
+                result.stop = heap
                     .with_heap_mut(|h| DetachedTermSlab::from_heap(h, reason).ok())
                     .and_then(|(slab, _)| slab)
                     .map(|slab| {
@@ -2530,7 +2639,121 @@ impl<S: TypedGenServer> ServiceHomeObj for TypedGenServerHome<S> {
             }
             TurnEvent::Unhandled => {}
         }
+        self.finish_turn(service, result, heap, self_pid)
+    }
 
+    /// Continues the callback waiting on a same-pid import with its result.
+    fn resume_after_apply(
+        &mut self,
+        self_pid: RawWord,
+        outcome: dreamvm_core_actor::BoundaryOutcome,
+        heap: &mut RegionOwner,
+        _outbound: &mut Vec<(RawWord, DetachedTerm)>,
+        _alias_outbound: &mut Vec<(u64, DetachedTerm)>,
+    ) -> ServiceTurnStep {
+        let Some(pending) = self.pending_import.take() else {
+            return ServiceTurnStep::YieldMore;
+        };
+        let mut service = match self.take_service() {
+            Ok(Some(service)) => service,
+            Ok(None) => return ServiceTurnStep::stop_atom(ATOM_NORMAL),
+            Err(reason) => return self.stop_step(&reason),
+        };
+        let inner = Arc::clone(&self.node.core.inner);
+        let reply =
+            crate::raw_gen_server::import_reply(heap, &inner, pending.registration, outcome);
+        let mut result = TurnResult::new();
+        match pending.resume {
+            PendingResume::Call { reply_to, resume } => {
+                let mut ctx = ServiceContext {
+                    self_pid: self.self_pid.clone(),
+                    raw_pid: self_pid,
+                    owner: &self.owner,
+                    node: &self.node,
+                    monitors: &self.monitors,
+                    current_from: reply_to,
+                };
+                let dispatched = resume(&mut service, reply, &mut ctx);
+                let reply_to = ctx.current_from.take();
+                match dispatched {
+                    Some(dispatched) => {
+                        // The resumed reply echoes the tag the call arrived with.
+                        let route = reply_to.as_ref().and_then(|to| {
+                            let tag_w = copy_slab_onto_owner(heap, &to.tag_slab)?;
+                            Some((to.tag_ref_id, tag_w, reply_client(&inner, to)))
+                        });
+                        result.absorb_call(dispatched, reply_to, |slab| {
+                            let (tag_ref_id, tag_w, client) = route?;
+                            let reply_w = copy_slab_onto_owner(heap, &slab)?;
+                            let client_raw = client.unwrap_or(RawWord::nil());
+                            Some((tag_ref_id, client_raw, reply_message(heap, tag_w, reply_w)))
+                        });
+                    }
+                    // The resumed reply did not encode, as an unknown call stops.
+                    None => result.stop = Some(OwnedTerm::from_atom(Atom::known("bad_call"))),
+                }
+            }
+            PendingResume::Action(resume) => {
+                let mut ctx = ServiceContext {
+                    self_pid: self.self_pid.clone(),
+                    raw_pid: self_pid,
+                    owner: &self.owner,
+                    node: &self.node,
+                    monitors: &self.monitors,
+                    current_from: None,
+                };
+                result.absorb(resume(&mut service, reply, &mut ctx));
+            }
+        }
+        self.finish_turn(service, result, heap, self_pid)
+    }
+}
+
+impl<S: TypedGenServer> TypedGenServerHome<S> {
+    /// The exit step for `reason`.
+    fn stop_step(&self, reason: &OwnedTerm) -> ServiceTurnStep {
+        let n = &self.node.core.inner;
+        match n.encode_detached(reason) {
+            Ok(reason) => ServiceTurnStep::Stop { reason },
+            Err(_) => ServiceTurnStep::stop_atom(n.atoms.intern("system_limit")),
+        }
+    }
+
+    /// Replies, stops, or parks the service as `result` says, or first runs
+    /// the import it asks for.
+    fn finish_turn(
+        &mut self,
+        service: S,
+        result: TurnResult<S>,
+        heap: &mut RegionOwner,
+        self_pid: RawWord,
+    ) -> ServiceTurnStep {
+        let n = Arc::clone(&self.node.core.inner);
+        let TurnResult {
+            stop: stop_reason_opt,
+            hibernate,
+            timeout: arm_timeout,
+            reply: reply_out,
+            import,
+        } = result;
+        if let Some((pending, arguments)) = import {
+            let mut args = Vec::with_capacity(arguments.len());
+            for slab in &arguments {
+                match copy_slab_onto_owner(heap, slab) {
+                    Some(word) => args.push(word),
+                    None => return ServiceTurnStep::stop_atom(n.atoms.intern("system_limit")),
+                }
+            }
+            let (mod_name, fun_name) = (pending.registration.module, pending.registration.function);
+            self.pending_import = Some(pending);
+            self.park(service, false);
+            return ServiceTurnStep::ApplyBeam {
+                mod_name: mod_name.to_owned(),
+                fun_name: fun_name.to_owned(),
+                args,
+                catch_exceptions: true,
+            };
+        }
         // The reply goes out before the exit signal; a stop runs `terminate` first.
         let send_reply = |reply: Option<(Option<u64>, RawWord, DetachedTerm)>| {
             let Some((tag_ref_id, client_raw, det)) = reply else {
@@ -3006,6 +3229,7 @@ where
             node: node.clone(),
             monitors: crate::process_effects::ServiceMonitors::default(),
             timeout_generation: 0,
+            pending_import: None,
         };
         home.arm_hibernate_check();
         Ok(Box::new(home))
@@ -5811,6 +6035,26 @@ impl AsyncImportHost for Node {
             .await
             .map_err(|_| ImportError::VmStopped)?
         }
+    }
+}
+
+impl ImportArgumentEncoder for ServiceContext<'_> {
+    fn encode_import_arg<T: BeamEncode>(&self, value: &T) -> Result<DetachedTermSlab, ImportError> {
+        self.node.encode_import_arg(value)
+    }
+}
+
+/// A typed callback prepares a process import here and returns it with
+/// [`TypedCallReply::import`] or [`TypedAction::import`].
+impl PrepareProcessImportHost for ServiceContext<'_> {
+    fn check_process_import_available(&self) -> Result<(), ImportError> {
+        #[cfg(feature = "beam")]
+        {
+            if self.node.core.inner.code_server.is_some() {
+                return Ok(());
+            }
+        }
+        Err(ImportError::Unavailable)
     }
 }
 

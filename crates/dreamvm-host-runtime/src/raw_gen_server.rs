@@ -1393,7 +1393,7 @@ fn apply_step(registration: &'static BeamImportRegistration) -> ServiceTurnStep 
     }
 }
 
-fn import_reply(
+pub(crate) fn import_reply(
     heap: &mut RegionOwner,
     inner: &CoreNodeInner,
     registration: &'static BeamImportRegistration,
