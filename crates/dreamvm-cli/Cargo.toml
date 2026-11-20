@@ -32,6 +32,8 @@ dreamvm-core-actor = { path = "../dreamvm-core-actor", features = ["beam"] }
 dreamvm-core-bif = { path = "../dreamvm-core-bif" }
 dreamvm-core-code = { path = "../dreamvm-core-code" }
 dreamvm-core-exec = { path = "../dreamvm-core-exec" }
+dreamvm-ets = { path = "../dreamvm-ets" }
+dreamvm-port = { path = "../dreamvm-port" }
 dreamvm-core-heap = { path = "../dreamvm-core-heap" }
 dreamvm-core-jit = { path = "../dreamvm-core-jit" }
 dreamvm-core-word = { path = "../dreamvm-core-word" }

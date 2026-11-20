@@ -7420,6 +7420,18 @@ fn extract_actor_fault_reason(actor: &mut Actor, atoms: &AtomTable, code: u32) -
 // Single-Seed Deterministic Multi-Scheduler `SimCluster`
 // ============================================================================
 
+/// The current `CodeServer` of a running cluster, for readers on other threads.
+#[derive(Clone)]
+pub struct CodeServerView(Arc<RwLock<Arc<CodeServer>>>);
+
+impl CodeServerView {
+    /// The code server as of the latest change.
+    #[must_use]
+    pub fn current(&self) -> Arc<CodeServer> {
+        Arc::clone(&self.0.read().unwrap_or_else(|e| e.into_inner()))
+    }
+}
+
 /// Deterministic multi-scheduler discrete-event cluster:
 /// - Schedules `N` `SchedulerShard`s via a seeded `SplitMix64` PRNG (`seed`),
 /// - Compresses virtual time across all `N` `LocalTimerWheel`s in `O(1)` (`0.00ms` real sleep!),
@@ -7438,8 +7450,8 @@ pub struct SimCluster {
     active_on_loads: Vec<(u32, RawWord)>,
     halt_status: Option<i32>,
     target_actor: Option<RawWord>,
-    /// The latest `code_server`, for readers outside the cluster turn loop.
-    published_cs: Arc<RwLock<Arc<CodeServer>>>,
+    /// The current `code_server`, published for readers off the driving thread.
+    code_cell: Arc<RwLock<Arc<CodeServer>>>,
 }
 
 impl SimCluster {
@@ -7483,7 +7495,7 @@ impl SimCluster {
             })
             .collect();
         Self {
-            published_cs: Arc::new(RwLock::new(Arc::clone(&code_server))),
+            code_cell: Arc::new(RwLock::new(Arc::clone(&code_server))),
             code_server,
             atoms,
             dir,
@@ -8139,14 +8151,14 @@ impl SimCluster {
         for shard in &mut self.shards {
             shard.code_server = Arc::clone(&self.code_server);
         }
-        *self.published_cs.write().unwrap_or_else(|e| e.into_inner()) =
-            Arc::clone(&self.code_server);
+        *self.code_cell.write().unwrap_or_else(|e| e.into_inner()) = Arc::clone(&self.code_server);
         out
     }
 
-    /// A cell that always holds the latest `CodeServer`, for readers on other threads.
-    pub fn code_server_cell(&self) -> Arc<RwLock<Arc<CodeServer>>> {
-        Arc::clone(&self.published_cs)
+    /// A read-only view of the current `CodeServer`, updated after every change.
+    #[must_use]
+    pub fn code_server_view(&self) -> CodeServerView {
+        CodeServerView(Arc::clone(&self.code_cell))
     }
 
     /// Stages a `CodeModule` into `CodeServer`:
@@ -8711,9 +8723,10 @@ impl MultiSchedulerPool {
         Arc::clone(&self.latest_cs.read().unwrap_or_else(|e| e.into_inner()))
     }
 
-    /// A cell that always holds the latest `CodeServer`, for readers on other threads.
-    pub fn code_server_cell(&self) -> Arc<RwLock<Arc<CodeServer>>> {
-        Arc::clone(&self.latest_cs)
+    /// A read-only view of the current `CodeServer`, updated after every change.
+    #[must_use]
+    pub fn code_server_view(&self) -> CodeServerView {
+        CodeServerView(Arc::clone(&self.latest_cs))
     }
 
     /// Mutates the shared `CodeServer` snapshot and publishes the new version to all workers.

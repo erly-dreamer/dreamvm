@@ -24,8 +24,8 @@ pub mod system_trace;
 pub mod trace_ops;
 
 pub use cluster::{
-    CodeOnLoadFailure, CompletedActorRecord, KernelTurnCtx, KernelTurnEvent, MultiSchedulerPool,
-    SchedulerShard, SimCluster,
+    CodeOnLoadFailure, CodeServerView, CompletedActorRecord, KernelTurnCtx, KernelTurnEvent,
+    MultiSchedulerPool, SchedulerShard, SimCluster,
 };
 #[doc(hidden)]
 pub use dreamvm_core_bif::scheduler_thread;

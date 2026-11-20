@@ -204,7 +204,9 @@ fn run_core_node_inner(
                 let vm_view = break_handler::BreakVm {
                     dir: Arc::clone(vm.dir()),
                     atoms: Arc::clone(vm.atoms()),
-                    code: vm.code_server(),
+                    code: vm.code_server_view(),
+                    ets: Arc::clone(vm.ets_registry()),
+                    ports: Arc::clone(vm.port_host()),
                 };
                 (
                     Vec::new(),
@@ -234,7 +236,7 @@ fn run_core_node_inner(
         Arc::clone(vm.atoms()),
         Arc::clone(&vm.code_server().nodes),
         Arc::clone(vm.dir()),
-        vm.code_server_cell(),
+        vm.code_server_view(),
     );
     let hooks = if let Some(ref qualified_name) = config.node {
         let (net_ticktime, tick_intensity) = kernel_tick_options(&env_tuples);

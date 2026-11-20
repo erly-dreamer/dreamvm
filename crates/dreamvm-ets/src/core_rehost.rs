@@ -1844,6 +1844,20 @@ impl CoreEtsRegistry {
         ETS_REQ_REF_FLAG | (rid & ETS_REF_ID_MASK)
     }
 
+    /// The live tables in creation order, for readers outside a process.
+    #[must_use]
+    pub fn tables(&self) -> Vec<Arc<CoreEtsTable>> {
+        let guard = self
+            .inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .order
+            .iter()
+            .filter_map(|id| guard.tables.get(id).cloned())
+            .collect()
+    }
+
     /// Materializes `ets:all/0` as a list of live public handles in creation order.
     pub fn all_handles_in_heap(&self, heap: &mut HeapMut<'_>) -> RawWord {
         let handles: Vec<(bool, u32, u64)> = {

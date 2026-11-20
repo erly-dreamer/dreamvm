@@ -19,7 +19,6 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
 use dreamvm_config::BreakMode;
 use dreamvm_core_actor::{DetachedTerm, PidSlotDirectory, SignalEnvelope};
-use dreamvm_core_code::CodeServer;
 use dreamvm_core_heap::region::RegionOwner;
 use dreamvm_core_word::{AtomTable, RawWord};
 use dreamvm_os_signal::{Disposition, OsSignal, OsSignalOwner, SignalTrap};
@@ -31,7 +30,9 @@ const HELP: &str = "BREAK: (a)bort (A)bort with dump (c)ontinue (p)roc info (i)n
 pub(crate) struct BreakVm {
     pub(crate) dir: Arc<PidSlotDirectory>,
     pub(crate) atoms: Arc<AtomTable>,
-    pub(crate) code: Arc<CodeServer>,
+    pub(crate) code: dreamvm_core_exec::CodeServerView,
+    pub(crate) ets: Arc<dreamvm_ets::core_rehost::CoreEtsRegistry>,
+    pub(crate) ports: Arc<dreamvm_port::core_port_host::CorePortHost>,
 }
 
 struct BreakState {
@@ -210,7 +211,17 @@ fn do_break(state: &BreakState) {
                 }
                 return;
             }
-            b'o' | b'i' | b'D' => return,
+            b'o' => {
+                print(&port_info(&state.vm));
+                return;
+            }
+            b'D' => {
+                print(&db_info(&state.vm));
+                return;
+            }
+            // `info` (erts_memory, atom/module/export/register tables, the
+            // allocators) needs VM-wide tables the break thread cannot read.
+            b'i' => return,
             b'l' => {
                 print(&loaded(&state.vm));
                 return;
@@ -345,7 +356,7 @@ fn kill(vm: &BreakVm, pid: RawWord) {
 
 /// `break.c::loaded` for an interactive dump.
 fn loaded(vm: &BreakVm) -> String {
-    let cs = &vm.code;
+    let cs = vm.code.current();
     let size = |m: &dreamvm_core_code::CodeModule| {
         m.insns.len() * std::mem::size_of::<dreamvm_core_code::Insn>()
             + m.literal_pool.len() * std::mem::size_of::<RawWord>()
@@ -384,4 +395,69 @@ fn distribution_info(vm: &BreakVm) -> String {
     } else {
         format!("=node:{node}\nAlive but not holding any connections \n")
     }
+}
+
+/// `erl_db.c::db_info` with every table shown.
+fn db_info(vm: &BreakVm) -> String {
+    use dreamvm_ets::{AccessMode, TableType, WriteConcurrency};
+
+    let mut out = String::new();
+    for table in vm.ets.tables() {
+        let name = atom_text(vm, table.name_atom());
+        let tid = if table.named_table() {
+            name.clone()
+        } else {
+            format!("#Ref<0.0.0.{}>", table.tid_ref_id())
+        };
+        let kind = match table.table_type() {
+            TableType::Set => "set",
+            TableType::OrderedSet => "ordered_set",
+            TableType::Bag => "bag",
+            TableType::DuplicateBag => "duplicate_bag",
+        };
+        let protection = match table.access() {
+            AccessMode::Public => "public",
+            AccessMode::Protected => "protected",
+            AccessMode::Private => "private",
+        };
+        let write = match table.write_concurrency() {
+            WriteConcurrency::Off => "false",
+            WriteConcurrency::On => "true",
+            WriteConcurrency::Auto => "auto",
+            WriteConcurrency::ExplicitLocks(_) => "true",
+        };
+        let _ = write!(
+            out,
+            "=ets:{}\nSlot: {}\nTable: {tid}\nName: {name}\nObjects: {}\nWords: {}\n\
+             Type: {kind}\nProtection: {protection}\nCompressed: {}\n\
+             Write Concurrency: {write}\nRead Concurrency: {}\n",
+            pid_text(table.owner_pid()),
+            table.tid_ref_id(),
+            table.len(),
+            table.memory_words(),
+            table.compressed(),
+            table.read_concurrency(),
+        );
+    }
+    out
+}
+
+/// `io.c::print_port_info` for the ports DREAM records.
+fn port_info(vm: &BreakVm) -> String {
+    let mut out = String::new();
+    for port in vm.ports.live_ports() {
+        let Some(info) = vm.ports.port_info(port) else {
+            continue;
+        };
+        let _ = writeln!(out, "=port:#Port<0.{}>", info.local_id);
+        let _ = writeln!(out, "Slot: {}", info.local_id);
+        if info.connected_owner.as_pid().is_some() {
+            let _ = writeln!(out, "Connected: {}", pid_text(info.connected_owner));
+        }
+        if !info.links.is_empty() {
+            let links: Vec<String> = info.links.iter().map(|p| pid_text(*p)).collect();
+            let _ = writeln!(out, "Links: {}", links.join(","));
+        }
+    }
+    out
 }
