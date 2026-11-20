@@ -31,6 +31,7 @@ pub mod prim_tty_nif;
 mod re;
 mod term_conversions;
 mod time_calendar;
+mod tzif;
 mod zlib_deflate_ffi;
 mod zlib_inflate_ffi;
 mod zlib_mod;

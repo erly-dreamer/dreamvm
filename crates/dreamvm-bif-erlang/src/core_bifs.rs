@@ -484,62 +484,8 @@ fn days_in_month(year: i64, month: u32) -> u32 {
 /// year every platform's `mktime` handles up to `INT_MAX - 1`.
 const LOCAL_YEARS: std::ops::RangeInclusive<i64> = 1902..=(i32::MAX as i64 - 1);
 
-/// Map a year onto the same day of the Gregorian 400-year cycle within the
-/// range the time-zone database covers. Weekdays and leap years repeat every
-/// 400 years and far-future dates follow the zone's recurring rule, as with
-/// the C library's 64-bit `mktime` and `localtime_r`.
-fn cycle_shift(year: i64) -> (i32, i64) {
-    if year < 2400 {
-        return (year as i32, 0);
-    }
-    let shift = (year - 2000).div_euclid(400) * 400;
-    ((year - shift) as i32, shift)
-}
-
-fn naive_datetime(
-    year: i32,
-    mo: u32,
-    d: u32,
-    h: u32,
-    mi: u32,
-    s: u32,
-) -> Option<chrono::NaiveDateTime> {
-    chrono::NaiveDate::from_ymd_opt(year, mo, d)?.and_hms_opt(h, mi, s)
-}
-
-fn local_offset_at(utc: chrono::NaiveDateTime) -> i64 {
-    i64::from(Local.offset_from_utc_datetime(&utc).local_minus_utc())
-}
-
-/// The zone's standard and daylight offsets during `year`, in seconds east of
-/// UTC: the two offsets in force in January and in July.
-fn standard_and_daylight_offsets(year: i32) -> Option<(i64, i64)> {
-    let january = local_offset_at(naive_datetime(year, 1, 1, 0, 0, 0)?);
-    let july = local_offset_at(naive_datetime(year, 7, 1, 0, 0, 0)?);
-    Some((january.min(july), january.max(july)))
-}
-
-/// Whether the zone observes daylight time this year, the C library's
-/// `daylight` flag that makes `mktime` honour a DST hint.
-fn zone_has_daylight_time() -> bool {
-    standard_and_daylight_offsets(Utc::now().year()).is_some_and(|(std, dst)| std != dst)
-}
-
-fn split_datetime(dt: chrono::NaiveDateTime, shift: i64) -> (i64, u32, u32, u32, u32, u32) {
-    (
-        i64::from(dt.year()) + shift,
-        dt.month(),
-        dt.day(),
-        dt.hour(),
-        dt.minute(),
-        dt.second(),
-    )
-}
-
-/// ERTS `local_to_univ`: `mktime` with `tm_isdst` set from the hint. A hint
-/// selects the zone's daylight or standard offset; without one, a skipped
-/// local time takes the standard offset in force before the change and a
-/// repeated local time takes its first occurrence.
+/// ERTS `local_to_univ`: `mktime` with `tm_isdst` taken from the hint,
+/// resolved against the zone the C library would read for this process.
 fn local_to_universal(
     (y, mo, d, h, mi, s): (i64, u32, u32, u32, u32, u32),
     isdst: Option<bool>,
@@ -547,22 +493,9 @@ fn local_to_universal(
     if !LOCAL_YEARS.contains(&y) {
         return None;
     }
-    let (year, shift) = cycle_shift(y);
-    let local = naive_datetime(year, mo, d, h, mi, s)?;
-    let isdst = isdst.filter(|_| zone_has_daylight_time());
-    let (standard, daylight) = standard_and_daylight_offsets(year)?;
-    let offset = match isdst {
-        Some(true) => daylight,
-        Some(false) => standard,
-        None => match Local.from_local_datetime(&local) {
-            chrono::LocalResult::Single(t) | chrono::LocalResult::Ambiguous(t, _) => {
-                i64::from(t.offset().local_minus_utc())
-            }
-            chrono::LocalResult::None => standard,
-        },
-    };
-    let utc = local.checked_sub_signed(chrono::TimeDelta::seconds(offset))?;
-    Some(split_datetime(utc, shift))
+    let local = calendar_to_posix(y, mo, d, h, mi, s);
+    let utc = crate::tzif::current_zone().local_to_utc(local, isdst);
+    Some(crate::time_calendar::posix_to_calendar(utc))
 }
 
 /// ERTS `univ_to_local`: `localtime_r` of the universal time.
@@ -572,10 +505,9 @@ fn universal_to_local(
     if !LOCAL_YEARS.contains(&y) {
         return None;
     }
-    let (year, shift) = cycle_shift(y);
-    let utc = naive_datetime(year, mo, d, h, mi, s)?;
-    let local = utc.checked_add_signed(chrono::TimeDelta::seconds(local_offset_at(utc)))?;
-    Some(split_datetime(local, shift))
+    let utc = calendar_to_posix(y, mo, d, h, mi, s);
+    let local = crate::tzif::current_zone().utc_to_local(utc);
+    Some(crate::time_calendar::posix_to_calendar(local))
 }
 
 fn impl_erlang_date_0<'call>(

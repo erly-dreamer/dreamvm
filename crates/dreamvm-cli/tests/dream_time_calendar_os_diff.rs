@@ -708,7 +708,24 @@ main(_) ->
     p("local_below_floor", try erlang:localtime_to_universaltime({{1901,1,1},{0,0,0}})
         catch error:badarg -> badarg end),
     p("large_year", erlang:localtime_to_universaltime({{300000,1,1},{0,0,0}}, undefined)),
-    p("utc_to_local_large", erlang:universaltime_to_localtime({{300000,1,1},{0,0,0}})).
+    p("utc_to_local_large", erlang:universaltime_to_localtime({{300000,1,1},{0,0,0}})),
+    %% Transition edges, both hemispheres, and dates before and after each
+    %% zone's table. Calls run in a fixed order because glibc's mktime starts
+    %% from the offset its previous call found.
+    Edges = [{{2024,3,10},{1,59,59}}, {{2024,3,10},{2,0,0}}, {{2024,3,10},{2,30,0}},
+             {{2024,3,10},{3,0,0}}, {{2024,11,3},{0,59,59}}, {{2024,11,3},{1,0,0}},
+             {{2024,11,3},{1,30,0}}, {{2024,11,3},{2,0,0}}, {{2024,4,7},{1,45,0}},
+             {{2024,4,7},{2,15,0}}, {{2024,10,6},{2,15,0}}, {{2024,1,15},{12,0,0}},
+             {{2024,7,15},{12,0,0}}, {{2024,3,20},{12,0,0}}, {{2024,4,14},{2,30,0}},
+             {{2039,7,1},{12,0,0}}, {{2100,1,1},{0,0,0}}, {{300000,7,1},{12,0,0}},
+             {{1902,1,1},{0,0,0}}, {{1950,6,1},{12,0,0}}],
+    Indexed = lists:zip(lists:seq(1, length(Edges)), Edges),
+    [p(lists:flatten(io_lib:format("edge_~w_~w", [N, Hint])),
+       try erlang:localtime_to_universaltime(Local, Hint) catch error:badarg -> badarg end)
+     || {N, Local} <- Indexed, Hint <- [undefined, true, false]],
+    [p(lists:flatten(io_lib:format("edge_~w_u2l", [N])),
+       try erlang:universaltime_to_localtime(Utc) catch error:badarg -> badarg end)
+     || {N, Utc} <- Indexed].
 p(Key, Value) -> io:format("~s=~0p~n", [Key, Value]).
 "#;
 
@@ -720,7 +737,15 @@ fn localtime_dst_and_large_year_match_otp() {
     };
     let dir = precompile_driver(&otp_root, "time_cal_dst_diff", LOCALTIME_DST_DRIVER);
     let args = run_driver_args(&dir, "time_cal_dst_diff");
-    for zone in ["America/New_York", "Africa/Casablanca", "UTC"] {
+    for zone in [
+        "America/New_York",
+        "Africa/Casablanca",
+        "Australia/Lord_Howe",
+        "Australia/Sydney",
+        "America/Santiago",
+        "Asia/Tokyo",
+        "UTC",
+    ] {
         let mut otp_cmd = Command::new(support::tool_bin(&otp_root, "erl"));
         otp_cmd.args(&args).env("TZ", zone);
         let (otp_stdout, otp_stderr) =
