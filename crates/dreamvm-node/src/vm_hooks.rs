@@ -835,13 +835,21 @@ impl CoreSubsystemHooks for NodeVmHooks {
             return Err(ATOM_BADARG);
         };
         match NodeName::parse(&name_str) {
+            Ok(peer) if flag && allow_passive_connect => {
+                rt.block_on(node.monitor_node_passive_connect(caller_pid, &peer));
+            }
             Ok(peer) => {
-                rt.block_on(node.monitor_node_connect(
-                    caller_pid,
-                    &peer,
-                    flag,
-                    allow_passive_connect,
-                ));
+                node.monitor_node(caller_pid, &peer, flag);
+                // Arming a watch on a node that is not connected starts the
+                // auto-connect it waits on (`erts_dsig_prepare`'s PENDING arm);
+                // its failure is the watch's `nodedown`.
+                if flag && !node.is_connected(&peer) && peer != *node.local_name() {
+                    rt.spawn(async move {
+                        if !node.connect_node(&peer).await.unwrap_or(false) {
+                            node.fail_node_watches(&peer);
+                        }
+                    });
+                }
             }
             Err(_) => {
                 if flag {

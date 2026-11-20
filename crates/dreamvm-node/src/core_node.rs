@@ -1111,6 +1111,43 @@ impl CoreSharedState {
         }
     }
 
+    /// `{nodedown, Node}` to `pid`, from `Node`.
+    fn send_nodedown(&self, pid: RawWord, node: &NodeName) {
+        let node_atom = self.atoms.intern(node.as_str());
+        let payload = build_inline_two_tuple(self.atoms.intern("nodedown"), node_atom);
+        let _ = self.dir.send_signal(
+            pid,
+            SignalEnvelope::Message {
+                from: RawWord::atom(node_atom),
+                payload,
+            },
+        );
+    }
+
+    /// Ends every `monitor_node` watch on `node` with its `{nodedown, Node}`.
+    fn fire_node_watches(&self, node: &NodeName) {
+        let targets: Vec<(RawWord, usize)> = {
+            let mut guard = self.subscribers.lock().unwrap_or_else(|e| e.into_inner());
+            let keys: Vec<(u64, NodeName)> = guard
+                .monitor_node
+                .keys()
+                .filter(|(_, n)| n == node)
+                .cloned()
+                .collect();
+            keys.into_iter()
+                .filter_map(|key| {
+                    let count = guard.monitor_node.remove(&key)?;
+                    Some((RawWord(key.0), count))
+                })
+                .collect()
+        };
+        for (pid, count) in targets {
+            for _ in 0..count {
+                self.send_nodedown(pid, node);
+            }
+        }
+    }
+
     fn notify_nodedown(
         &self,
         peer_name: &NodeName,
@@ -1119,37 +1156,13 @@ impl CoreSharedState {
         cause: CoreNodeDownCause,
     ) {
         let peer_atom = self.atoms.intern(peer_name.as_str());
-        let (subs, mon_targets) = {
-            let mut guard = self.subscribers.lock().unwrap_or_else(|e| e.into_inner());
-            let subs = guard.monitor_nodes.clone();
-            let mut targets = Vec::new();
-            let matching_keys: Vec<(u64, NodeName)> = guard
-                .monitor_node
-                .keys()
-                .filter(|(_, n)| n == peer_name)
-                .cloned()
-                .collect();
-            for key in matching_keys {
-                if let Some(count) = guard.monitor_node.remove(&key) {
-                    targets.push((RawWord(key.0), count));
-                }
-            }
-            (subs, targets)
-        };
-
-        let nodedown_atom = self.atoms.intern("nodedown");
-        for (pid, count) in mon_targets {
-            for _ in 0..count {
-                let payload = build_inline_two_tuple(nodedown_atom, peer_atom);
-                let _ = self.dir.send_signal(
-                    pid,
-                    SignalEnvelope::Message {
-                        from: RawWord::atom(peer_atom),
-                        payload,
-                    },
-                );
-            }
-        }
+        self.fire_node_watches(peer_name);
+        let subs = self
+            .subscribers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .monitor_nodes
+            .clone();
 
         for sub in subs {
             if !sub.opts.node_type.admits(visible) {
@@ -2050,11 +2063,14 @@ impl CoreDreamNode {
         }
     }
 
-    /// Subscribes or unsubscribes `subscriber_pid` for `{nodedown, Node}` notifications
-    /// (`erlang:monitor_node/2,3`).
+    /// Arms (`flag == true`) or drops one `erlang:monitor_node/2,3` watch of
+    /// `subscriber_pid` on `node`.
     ///
-    /// If `flag == true` and `node` is not connected (and `allow_passive_connect` is `false`),
-    /// immediately delivers `{nodedown, Node}` to `subscriber_pid`.
+    /// A watch waits on the live connection, or on the connection attempt in
+    /// progress (`dist.c::monitor_node`'s CONNECTED and PENDING arms). When
+    /// that connection goes down, or [`Self::fail_node_watches`] reports that
+    /// the attempt failed, the subscriber receives one `{nodedown, Node}` per
+    /// watch. Dropping a watch neither connects nor sends anything.
     pub fn monitor_node(&self, subscriber_pid: RawWord, node: &NodeName, flag: bool) -> bool {
         if *node == self.shared.local_name {
             return true;
@@ -2067,19 +2083,6 @@ impl CoreDreamNode {
                 .insert(node.clone());
         }
         if flag {
-            if !self.is_connected(node) {
-                let nodedown_atom = self.shared.atoms.intern("nodedown");
-                let node_atom = self.shared.atoms.intern(node.as_str());
-                let payload = build_inline_two_tuple(nodedown_atom, node_atom);
-                let _ = self.shared.dir.send_signal(
-                    subscriber_pid,
-                    SignalEnvelope::Message {
-                        from: RawWord::atom(node_atom),
-                        payload,
-                    },
-                );
-                return true;
-            }
             let mut guard = self
                 .shared
                 .subscribers
@@ -2109,25 +2112,27 @@ impl CoreDreamNode {
         }
     }
 
-    /// Async `erlang:monitor_node/3` supporting `allow_passive_connect = true`.
-    ///
-    /// # Errors
-    /// Returns [`CoreNodeError`] only on unexpected transport error after `{nodedown, Node}` delivery.
-    pub async fn monitor_node_connect(
-        &self,
-        subscriber_pid: RawWord,
-        node: &NodeName,
-        flag: bool,
-        allow_passive_connect: bool,
-    ) -> bool {
-        if flag
-            && allow_passive_connect
-            && !self.is_connected(node)
-            && *node != self.shared.local_name
-        {
-            let _ = self.connect_node(node).await;
+    /// The connection attempt the watches on `node` were waiting for failed:
+    /// each [`Self::monitor_node`] watch on it receives its `{nodedown, Node}`.
+    /// Does nothing once the node is connected.
+    pub fn fail_node_watches(&self, node: &NodeName) {
+        if !self.is_connected(node) {
+            self.shared.fire_node_watches(node);
         }
-        self.monitor_node(subscriber_pid, node, flag)
+    }
+
+    /// `erlang:monitor_node(Node, true, [allow_passive_connect])`: connects
+    /// first, as `erlang:dmonitor_node/3` does, then arms the watch on the
+    /// connection, or answers `{nodedown, Node}` at once when there is none.
+    pub async fn monitor_node_passive_connect(&self, subscriber_pid: RawWord, node: &NodeName) {
+        if *node != self.shared.local_name
+            && !self.is_connected(node)
+            && !self.connect_node(node).await.unwrap_or(false)
+        {
+            self.shared.send_nodedown(subscriber_pid, node);
+            return;
+        }
+        self.monitor_node(subscriber_pid, node, true);
     }
 
     // ========================================================================
@@ -4768,10 +4773,17 @@ mod tests {
         assert_eq!(node.nodes(CoreNodesKind::This), vec![local]);
         assert!(node.nodes(CoreNodesKind::Connected).is_empty());
 
-        // `monitor_node` on disconnected node delivers immediate `{nodedown, Peer}`
+        // A watch on a node that is not connected waits on the connection
+        // attempt; that attempt failing is its one `{nodedown, Peer}`.
         assert!(node.monitor_node(pid, &peer, true));
         let slot = dir.shards[0].slot_arc(0).unwrap();
         let mut drained = Vec::new_in(OriginAlloc::new());
+        slot.drain_into(&mut drained);
+        assert!(drained.is_empty());
+        node.fail_node_watches(&peer);
+        slot.drain_into(&mut drained);
+        assert_eq!(drained.len(), 1);
+        node.fail_node_watches(&peer);
         slot.drain_into(&mut drained);
         assert_eq!(drained.len(), 1);
     }
