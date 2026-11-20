@@ -47,6 +47,31 @@ fn seq_counter_word(v: u64) -> RawWord {
     RawWord::small(((v << shift) as i64) >> shift)
 }
 
+/// Every session tracing the running process for `bit` (legacy first), excluding a
+/// tracer that is the process itself, as `(session, flags, tracer)`.
+fn own_tracers(env: &InterpTurnEnv<'_, '_>, bit: u32) -> Vec<(Option<i64>, u32, RawWord)> {
+    env.cold_suspended.as_deref().map_or_else(Vec::new, |c| {
+        dreamvm_core_actor::tracers_with(c, bit)
+            .filter(|&(_, _, tr)| tr != env.self_pid)
+            .collect()
+    })
+}
+
+/// One session's `(flags, tracer)` on the running process.
+fn session_entry(
+    cold: &dreamvm_core_actor::ColdSuspendedState,
+    session: Option<i64>,
+) -> Option<(u32, RawWord)> {
+    match session {
+        None => cold.tracer_pid.map(|tr| (cold.trace_flags, tr)),
+        Some(id) => cold
+            .session_tracers
+            .iter()
+            .find(|t| t.session == id)
+            .map(|t| (t.flags, t.tracer)),
+    }
+}
+
 fn alloc_ts_on_owner(
     owner: &mut RegionOwner,
     dir: &dreamvm_core_actor::PidSlotDirectory,
@@ -143,28 +168,21 @@ pub fn emit_proc_trace_event(
     let Some(atoms) = env.atoms else {
         return;
     };
-    let (trace_flags, tracer) = match env.cold_suspended.as_ref() {
-        Some(c) if (c.trace_flags & actor_trace_flags::TF_PROCS) != 0 => {
-            (c.trace_flags, c.tracer_pid)
-        }
-        _ => return,
-    };
-    let Some(tracer_pid) = tracer.filter(|&tr| tr != env.self_pid) else {
-        return;
-    };
     let tag_w = RawWord::atom(atoms.intern(tag_name));
-    let det = build_trace_detached_on_owner(
-        env.heap,
-        atoms,
-        kctx.dir,
-        env.self_pid,
-        trace_flags,
-        &[tag_w, data_word],
-    );
-    kctx.events.push(KernelTurnEvent::TraceDeliver {
-        tracer: tracer_pid,
-        payload: det,
-    });
+    for (_, trace_flags, tracer_pid) in own_tracers(env, actor_trace_flags::TF_PROCS) {
+        let det = build_trace_detached_on_owner(
+            env.heap,
+            atoms,
+            kctx.dir,
+            env.self_pid,
+            trace_flags,
+            &[tag_w, data_word],
+        );
+        kctx.events.push(KernelTurnEvent::TraceDeliver {
+            tracer: tracer_pid,
+            payload: det,
+        });
+    }
 }
 
 /// Runs `gc_fn(env)` wrapped with `gc_minor_start`/`gc_minor_end` (or `gc_major_start`/`gc_major_end`)
@@ -175,21 +193,21 @@ pub fn run_gc_with_trace(
     is_major: bool,
     gc_fn: impl FnOnce(&mut InterpTurnEnv<'_, '_>),
 ) {
-    let trace_cfg = kctx.as_ref().and_then(|_| {
-        let c = env.cold_suspended.as_ref()?;
-        if (c.trace_flags & actor_trace_flags::TF_GARBAGE_COLLECTION) == 0 {
-            return None;
-        }
-        let tr = c.tracer_pid.filter(|&p| p != env.self_pid)?;
-        Some((c.trace_flags, tr))
-    });
-
-    if let (Some((tflags, tracer_pid)), Some(kc), Some(atoms)) = (trace_cfg, kctx, env.atoms) {
-        let start_tag = RawWord::atom(atoms.intern(if is_major {
-            "gc_major_start"
-        } else {
-            "gc_minor_start"
-        }));
+    let tracers = if kctx.is_some() {
+        own_tracers(env, actor_trace_flags::TF_GARBAGE_COLLECTION)
+    } else {
+        Vec::new()
+    };
+    let (Some(kc), Some(atoms), false) = (kctx, env.atoms, tracers.is_empty()) else {
+        gc_fn(env);
+        return;
+    };
+    let start_tag = RawWord::atom(atoms.intern(if is_major {
+        "gc_major_start"
+    } else {
+        "gc_minor_start"
+    }));
+    for &(_, tflags, tracer_pid) in &tracers {
         let start_det = build_trace_detached_on_owner(
             env.heap,
             atoms,
@@ -202,12 +220,14 @@ pub fn run_gc_with_trace(
             tracer: tracer_pid,
             payload: start_det,
         });
-        gc_fn(env);
-        let end_tag = RawWord::atom(atoms.intern(if is_major {
-            "gc_major_end"
-        } else {
-            "gc_minor_end"
-        }));
+    }
+    gc_fn(env);
+    let end_tag = RawWord::atom(atoms.intern(if is_major {
+        "gc_major_end"
+    } else {
+        "gc_minor_end"
+    }));
+    for &(_, tflags, tracer_pid) in &tracers {
         let end_det = build_trace_detached_on_owner(
             env.heap,
             atoms,
@@ -220,8 +240,6 @@ pub fn run_gc_with_trace(
             tracer: tracer_pid,
             payload: end_det,
         });
-    } else {
-        gc_fn(env);
     }
 }
 
@@ -245,13 +263,12 @@ pub fn on_call_traced(
     else {
         return;
     };
-    let (trace_flags, tracer_opt) = match env.cold_suspended.as_ref() {
-        Some(c) if (c.trace_flags & actor_trace_flags::TF_CALL) != 0 => {
-            (c.trace_flags, c.tracer_pid)
-        }
-        _ => return,
-    };
-    let Some(tracer_pid) = tracer_opt.filter(|&p| p != env.self_pid) else {
+    // Function patterns here are the legacy session's; a dynamic session's own
+    // function patterns are not stored yet, so its call tracing reports nothing.
+    let Some((_, trace_flags, tracer_pid)) = own_tracers(env, actor_trace_flags::TF_CALL)
+        .into_iter()
+        .find(|&(session, _, _)| session.is_none())
+    else {
         return;
     };
 
@@ -340,6 +357,7 @@ pub fn on_call_traced(
         ensure_cold_state(env.cold_suspended)
             .return_trace_frames
             .push(ReturnTraceHook {
+                session: None,
                 call_depth: call_depth_for_return,
                 mod_atom,
                 fun_atom,
@@ -370,7 +388,8 @@ pub fn on_return_traced(
             let last = c.return_trace_frames.last()?;
             if last.call_depth >= current_call_depth {
                 let hook = c.return_trace_frames.pop()?;
-                Some((hook, c.trace_flags, c.tracer_pid))
+                let entry = session_entry(c, hook.session);
+                Some((hook, entry.map_or(0, |e| e.0), entry.map(|e| e.1)))
             } else {
                 None
             }
@@ -490,7 +509,8 @@ pub fn unwind_exception_traces(
             let last = c.return_trace_frames.last()?;
             if target_depth.is_none_or(|d| last.call_depth > d) {
                 let hook = c.return_trace_frames.pop()?;
-                Some((hook, c.trace_flags, c.tracer_pid))
+                let entry = session_entry(c, hook.session);
+                Some((hook, entry.map_or(0, |e| e.0), entry.map(|e| e.1)))
             } else {
                 None
             }
@@ -652,33 +672,45 @@ pub fn emit_send_trace(
     let Some(atoms) = env.atoms else {
         return;
     };
-    let (trace_flags, tracer) = match env.cold_suspended.as_ref() {
-        Some(c) if (c.trace_flags & actor_trace_flags::TF_SEND) != 0 => {
-            (c.trace_flags, c.tracer_pid)
-        }
-        _ => return,
-    };
-    let Some(tracer_pid) = tracer.filter(|&tr| tr != env.self_pid) else {
+    let tracers = own_tracers(env, actor_trace_flags::TF_SEND);
+    if tracers.is_empty() {
         return;
-    };
+    }
     let missing = to.as_pid().is_some() && to != env.self_pid && !kctx.dir.is_alive(to);
     let op = atoms.intern(if missing {
         "send_to_non_existing_process"
     } else {
         "send"
     });
-    let det = build_trace_detached_on_owner(
-        env.heap,
-        atoms,
-        kctx.dir,
-        env.self_pid,
-        trace_flags,
-        &[RawWord::atom(op), msg_word, to],
-    );
-    kctx.events.push(KernelTurnEvent::TraceDeliver {
-        tracer: tracer_pid,
-        payload: det,
-    });
+    for (session, trace_flags, tracer_pid) in tracers {
+        if !event_pattern_admits(kctx.dir, session, false) {
+            continue;
+        }
+        let det = build_trace_detached_on_owner(
+            env.heap,
+            atoms,
+            kctx.dir,
+            env.self_pid,
+            trace_flags,
+            &[RawWord::atom(op), msg_word, to],
+        );
+        kctx.events.push(KernelTurnEvent::TraceDeliver {
+            tracer: tracer_pid,
+            payload: det,
+        });
+    }
+}
+
+/// Whether a session's `send` (or `'receive'`) event pattern lets an event through.
+/// A pattern starts unconditionally on (`erts_trace_session_init`); a match-spec
+/// pattern admits every event until match-spec filtering of message events lands.
+fn event_pattern_admits(
+    dir: &dreamvm_core_actor::PidSlotDirectory,
+    session: Option<i64>,
+    receive: bool,
+) -> bool {
+    let registry = dir.trace_registry.lock().unwrap_or_else(|e| e.into_inner());
+    registry.event_pattern(session, receive).is_on()
 }
 
 /// `trace_receive` (`erl_trace.c`): `{trace, Pid, 'receive', Msg}` as a message
@@ -691,18 +723,27 @@ pub fn build_receive_trace(
     dir: &dreamvm_core_actor::PidSlotDirectory,
     pid: RawWord,
     msg_word: RawWord,
-) -> Option<(RawWord, DetachedTerm)> {
-    let cold = cold.filter(|c| (c.trace_flags & actor_trace_flags::TF_RECEIVE) != 0)?;
-    let tracer = cold.tracer_pid.filter(|&tr| tr != pid)?;
-    let det = build_trace_detached_on_owner(
-        heap,
-        atoms,
-        dir,
-        pid,
-        cold.trace_flags,
-        &[RawWord::atom(atoms.intern("receive")), msg_word],
-    );
-    Some((tracer, det))
+) -> Vec<(RawWord, DetachedTerm)> {
+    let Some(cold) = cold else {
+        return Vec::new();
+    };
+    let tracers: Vec<_> = dreamvm_core_actor::tracers_with(cold, actor_trace_flags::TF_RECEIVE)
+        .filter(|&(session, _, tr)| tr != pid && event_pattern_admits(dir, session, true))
+        .collect();
+    tracers
+        .into_iter()
+        .map(|(_, flags, tracer)| {
+            let det = build_trace_detached_on_owner(
+                heap,
+                atoms,
+                dir,
+                pid,
+                flags,
+                &[RawWord::atom(atoms.intern("receive")), msg_word],
+            );
+            (tracer, det)
+        })
+        .collect()
 }
 
 pub fn prepare_seq_send(
@@ -1061,11 +1102,85 @@ pub fn try_eval_trace_or_reg_bif<'code>(
         ("erlang", "unregister", 1) => Some(eval_unregister(env, kctx, pc, *reds)),
         ("erlang", "whereis", 1) => Some(eval_whereis(env, kctx, pc, *reds)),
         ("erlang", "registered", 0) => Some(eval_registered(env, kctx)),
-        ("erlang" | "erts_internal", "trace", 3) => Some(eval_erlang_trace(env, kctx, pc, *reds)),
+        ("erlang" | "erts_internal", "trace", 3) => {
+            Some(eval_erlang_trace(env, kctx, pc, *reds, None))
+        }
+        ("erts_internal", "trace", 4) => Some(eval_session_trace(env, kctx, pc, *reds)),
+        ("erlang", "trace_pattern", 2) | ("erlang" | "erts_internal", "trace_pattern", 3)
+            if is_event_atom(env, env.regs[0]) =>
+        {
+            let flags = if arity == 3 {
+                env.regs[2]
+            } else {
+                RawWord::nil()
+            };
+            Some(eval_event_pattern(
+                env,
+                kctx,
+                pc,
+                *reds,
+                None,
+                env.regs[0],
+                env.regs[1],
+                flags,
+            ))
+        }
+        ("erts_internal", "trace_pattern", 4) if is_event_atom(env, env.regs[1]) => {
+            let Some((weak_id, _)) = crate::system_trace::lookup_session(env, kctx, env.regs[0])
+            else {
+                return Some(Err(raise_session_badarg(
+                    env,
+                    pc,
+                    *reds,
+                    "trace_pattern",
+                    4,
+                )));
+            };
+            Some(eval_event_pattern(
+                env,
+                kctx,
+                pc,
+                *reds,
+                Some(weak_id),
+                env.regs[1],
+                env.regs[2],
+                env.regs[3],
+            ))
+        }
         ("erlang", "trace_pattern", 2) => Some(eval_trace_pattern(env, pc, *reds, false)),
         ("erlang" | "erts_internal", "trace_pattern", 3) => {
             Some(eval_trace_pattern(env, pc, *reds, true))
         }
+        ("erts_internal", "trace_info", 3) if is_event_atom(env, env.regs[1]) => {
+            let session = if env.regs[0].as_atom() == env.atoms.map(|a| a.intern("legacy")) {
+                None
+            } else {
+                match crate::system_trace::lookup_session(env, kctx, env.regs[0]) {
+                    Some((weak_id, _)) => Some(weak_id),
+                    None => {
+                        return Some(Err(raise_session_badarg(env, pc, *reds, "trace_info", 3)));
+                    }
+                }
+            };
+            Some(eval_event_info(
+                env,
+                kctx,
+                pc,
+                *reds,
+                session,
+                env.regs[1],
+                env.regs[2],
+            ))
+        }
+        ("erlang", "trace_info", 2) if is_event_atom(env, env.regs[0]) => Some(eval_event_info(
+            env,
+            kctx,
+            pc,
+            *reds,
+            None,
+            env.regs[0],
+            env.regs[1],
+        )),
         ("erlang", "trace_info", 2) => Some(eval_trace_info(env, kctx, pc, *reds)),
         ("erlang", "seq_trace", 2) => Some(eval_seq_trace(env, kctx, pc, *reds)),
         ("erlang", "seq_trace_info", 1) => Some(eval_seq_trace_info(env, kctx, pc, *reds)),
@@ -1200,15 +1315,22 @@ fn raise_reg_badarg(
     ))
 }
 
+/// The session a trace call addresses: `None` is the legacy session of
+/// `erlang:trace/3`; `Some((weak_id, tracer))` a dynamic one with its tracer.
+type TraceSessionArg = Option<(i64, Option<RawWord>)>;
+
 fn eval_erlang_trace(
     env: &mut InterpTurnEnv<'_, '_>,
     kctx: &mut KernelTurnCtx<'_>,
     pc: usize,
     reds: u32,
+    session_arg: TraceSessionArg,
 ) -> Result<RawWord, Result<usize, TurnOutcome>> {
-    let target_w = env.regs[0];
-    let how_w = env.regs[1];
-    let flags_w = env.regs[2];
+    let base = usize::from(session_arg.is_some());
+    let target_w = env.regs[base];
+    let how_w = env.regs[base + 1];
+    let flags_w = env.regs[base + 2];
+    let session = session_arg.map(|(id, _)| id);
     let Some(atoms) = env.atoms else {
         return Err(raise_beam_error(
             env,
@@ -1360,21 +1482,37 @@ fn eval_erlang_trace(
         ));
     }
 
-    if target_w.as_pid().is_some() {
-        if target_w == env.self_pid {
+    // `trace()`: without `{tracer, _}`, a session traces to its own tracer, and a
+    // tracer-less session (or the legacy one) to the caller.
+    let explicit_tracer = explicit_tracer.or(session_arg.and_then(|(_, tr)| tr));
+    let set_trace = |env: &mut InterpTurnEnv<'_, '_>, kctx: &mut KernelTurnCtx<'_>, target| {
+        if target == env.self_pid {
             let cold = ensure_cold_state(env.cold_suspended);
-            apply_trace_flags(kctx.gates, cold, how, mask, explicit_tracer, env.self_pid);
-            return Ok(RawWord::small(1));
+            apply_trace_flags(
+                kctx.gates,
+                cold,
+                session,
+                how,
+                mask,
+                explicit_tracer,
+                env.self_pid,
+            );
+        } else {
+            kctx.events.push(KernelTurnEvent::SetTrace {
+                target,
+                session,
+                how,
+                mask,
+                explicit_tracer,
+            });
         }
-        if !kctx.dir.is_alive(target_w) {
+    };
+
+    if target_w.as_pid().is_some() {
+        if target_w != env.self_pid && !kctx.dir.is_alive(target_w) {
             return Ok(RawWord::small(0));
         }
-        kctx.events.push(KernelTurnEvent::SetTrace {
-            target: target_w,
-            how,
-            mask,
-            explicit_tracer,
-        });
+        set_trace(env, kctx, target_w);
         return Ok(RawWord::small(1));
     }
 
@@ -1382,13 +1520,11 @@ fn eval_erlang_trace(
         match spec_name.as_str() {
             "new" | "new_processes" | "new_ports" | "ports" => return Ok(RawWord::small(0)),
             "processes" | "existing" | "existing_processes" | "all" => {
-                let cold = ensure_cold_state(env.cold_suspended);
-                apply_trace_flags(kctx.gates, cold, how, mask, explicit_tracer, env.self_pid);
-                return Ok(RawWord::small(
-                    kctx.dir
-                        .live_actors
-                        .load(core::sync::atomic::Ordering::Acquire) as i64,
-                ));
+                let pids = kctx.dir.all_live_pids();
+                for &pid in &pids {
+                    set_trace(env, kctx, pid);
+                }
+                return Ok(RawWord::small(pids.len() as i64));
             }
             _ => {}
         }
@@ -1401,6 +1537,191 @@ fn eval_erlang_trace(
         ATOM_ERROR,
         RawWord::atom(ATOM_BADARG),
     ))
+}
+
+fn is_event_atom(env: &InterpTurnEnv<'_, '_>, w: RawWord) -> bool {
+    env.atoms.is_some_and(|a| {
+        w.as_atom()
+            .is_some_and(|id| id == a.intern("send") || id == a.intern("receive"))
+    })
+}
+
+fn raise_session_badarg(
+    env: &mut InterpTurnEnv<'_, '_>,
+    pc: usize,
+    reds: u32,
+    fname: &str,
+    arity: usize,
+) -> Result<usize, TurnOutcome> {
+    let args = [env.regs[0], env.regs[1], env.regs[2], env.regs[3]];
+    let atoms = env.atoms;
+    crate::beam_ops::raise_bif_error_with_cause(
+        env,
+        pc,
+        reds,
+        RawWord::atom(ATOM_BADARG),
+        atoms.map_or(0, |a| a.intern("erts_internal")),
+        atoms.map_or(0, |a| a.intern(fname)),
+        &args[..arity],
+        Some("erl_erts_errors"),
+        Some("session"),
+    )
+}
+
+/// `trace_pattern(send | 'receive', Pattern, Flags)` for one session
+/// (`stage_trace_event_pattern`): `false` turns the event class off, `[]` and `true` on
+/// unconditionally, and a match spec on with that spec. Flags may not select a
+/// breakpoint (`local`, `meta`, `call_*`) or `global`. Answers `1`.
+#[allow(clippy::too_many_arguments)]
+fn eval_event_pattern(
+    env: &mut InterpTurnEnv<'_, '_>,
+    kctx: &mut KernelTurnCtx<'_>,
+    pc: usize,
+    reds: u32,
+    session: Option<i64>,
+    event: RawWord,
+    pattern: RawWord,
+    flags_w: RawWord,
+) -> Result<RawWord, Result<usize, TurnOutcome>> {
+    let Some(atoms) = env.atoms else {
+        return Err(raise_beam_error(
+            env,
+            pc,
+            reds,
+            ATOM_ERROR,
+            RawWord::atom(ATOM_BADARG),
+        ));
+    };
+    let fail = |env: &mut InterpTurnEnv<'_, '_>, cause: &str| {
+        let args = [event, pattern, flags_w];
+        Err(crate::beam_ops::raise_bif_error_with_cause(
+            env,
+            pc,
+            reds,
+            RawWord::atom(ATOM_BADARG),
+            atoms.intern("erts_internal"),
+            atoms.intern("trace_pattern"),
+            &args,
+            Some("erl_erts_errors"),
+            Some(cause),
+        ))
+    };
+    match unpack_proper_list(env.heap, flags_w) {
+        Some(items) if items.is_empty() => {}
+        _ => return fail(env, "badopt"),
+    }
+    let new_pattern = if pattern == RawWord::atom(ATOM_FALSE) {
+        dreamvm_core_actor::trace_registry::EventPattern::Off
+    } else if pattern.is_nil() || pattern == RawWord::atom(ATOM_TRUE) {
+        dreamvm_core_actor::trace_registry::EventPattern::On
+    } else {
+        let compiled = env
+            .heap
+            .with_heap_mut(|h| CompiledTraceMatchSpec::compile_from_heap(h, atoms, pattern));
+        if !matches!(compiled, Some((Ok(_), _))) || pattern.as_atom().is_some() {
+            return fail(env, "match_spec");
+        }
+        dreamvm_core_actor::trace_registry::EventPattern::MatchSpec(DetachedTerm::from_owner(
+            env.heap, pattern,
+        ))
+    };
+    let receive = event.as_atom() == Some(atoms.intern("receive"));
+    let mut registry = kctx
+        .dir
+        .trace_registry
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let events = match session {
+        None => Some(&mut registry.legacy_events),
+        Some(id) => registry
+            .sessions
+            .iter_mut()
+            .find(|s| s.weak_id == id)
+            .map(|s| &mut s.events),
+    };
+    if let Some(events) = events {
+        if receive {
+            events.receive = new_pattern;
+        } else {
+            events.send = new_pattern;
+        }
+    }
+    Ok(RawWord::small(1))
+}
+
+/// `trace_info(send | 'receive', match_spec)` (`trace_info_event`): `{match_spec,
+/// true | false | MatchSpec}`; any other item is `badarg`.
+fn eval_event_info(
+    env: &mut InterpTurnEnv<'_, '_>,
+    kctx: &mut KernelTurnCtx<'_>,
+    pc: usize,
+    reds: u32,
+    session: Option<i64>,
+    event: RawWord,
+    item: RawWord,
+) -> Result<RawWord, Result<usize, TurnOutcome>> {
+    let Some(atoms) = env.atoms else {
+        return Err(raise_beam_error(
+            env,
+            pc,
+            reds,
+            ATOM_ERROR,
+            RawWord::atom(ATOM_BADARG),
+        ));
+    };
+    let match_spec_a = atoms.intern("match_spec");
+    if item.as_atom() != Some(match_spec_a) {
+        return Err(raise_beam_error(
+            env,
+            pc,
+            reds,
+            ATOM_ERROR,
+            RawWord::atom(ATOM_BADARG),
+        ));
+    }
+    let receive = event.as_atom() == Some(atoms.intern("receive"));
+    let pattern = kctx
+        .dir
+        .trace_registry
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .event_pattern(session, receive);
+    let value = match pattern {
+        dreamvm_core_actor::trace_registry::EventPattern::On => RawWord::atom(ATOM_TRUE),
+        dreamvm_core_actor::trace_registry::EventPattern::Off => RawWord::atom(ATOM_FALSE),
+        dreamvm_core_actor::trace_registry::EventPattern::MatchSpec(ms) => {
+            ms.materialize_into(env.heap)
+        }
+    };
+    Ok(alloc_tuple_gc(env, &[RawWord::atom(match_spec_a), value]))
+}
+
+/// `erts_internal:trace/4` (`erts_internal_trace_4`): `erlang:trace/3` within a live
+/// dynamic session, failing `badarg` with cause `session` for any other handle.
+fn eval_session_trace(
+    env: &mut InterpTurnEnv<'_, '_>,
+    kctx: &mut KernelTurnCtx<'_>,
+    pc: usize,
+    reds: u32,
+) -> Result<RawWord, Result<usize, TurnOutcome>> {
+    let handle = env.regs[0];
+    let session = crate::system_trace::lookup_session(env, kctx, handle);
+    let Some((weak_id, tracer)) = session else {
+        let args = [env.regs[0], env.regs[1], env.regs[2], env.regs[3]];
+        let atoms = env.atoms;
+        return Err(crate::beam_ops::raise_bif_error_with_cause(
+            env,
+            pc,
+            reds,
+            RawWord::atom(ATOM_BADARG),
+            atoms.map_or(0, |a| a.intern("erts_internal")),
+            atoms.map_or(0, |a| a.intern("trace")),
+            &args,
+            Some("erl_erts_errors"),
+            Some("session"),
+        ));
+    };
+    eval_erlang_trace(env, kctx, pc, reds, Some((weak_id, tracer)))
 }
 
 fn eval_trace_pattern(

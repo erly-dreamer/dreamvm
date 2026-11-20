@@ -476,6 +476,8 @@ pub enum SignalEnvelope {
     },
     SetTrace {
         caller: RawWord,
+        /// The dynamic session being changed (`None` for legacy `erlang:trace/3`).
+        session: Option<i64>,
         how: bool,
         mask: u32,
         explicit_tracer: Option<RawWord>,
@@ -656,7 +658,7 @@ pub struct NativeProcess {
 
 // `PidSlot::proc_flags_bits` layout, owned here. The owning scheduler publishes the
 // whole word in one store at spawn commit and after every turn; BEAM processes leave
-// the native fields zero. Bit 7 is reserved for the suspended flag.
+// the native fields zero.
 /// `process_flag(trap_exit, true)`.
 pub const PROC_FLAG_TRAP_EXIT: u32 = 1 << 0;
 /// Waiting for a message or timer.
@@ -669,6 +671,10 @@ pub const PROC_FLAG_NATIVE_KIND_MASK: u32 = 0b111 << PROC_FLAG_NATIVE_KIND_SHIFT
 pub const PROC_FLAG_NATIVE_PENDING_SHIFT: u32 = 5;
 /// Mask of the [`NativePending`] field.
 pub const PROC_FLAG_NATIVE_PENDING_MASK: u32 = 0b11 << PROC_FLAG_NATIVE_PENDING_SHIFT;
+/// Set while the process is held by `suspend_process/1,2`, so another scheduler's
+/// `process_info(Pid, status)` reads `suspended`. The suspend fold sets and clears
+/// it directly, ahead of the next whole-word publish.
+pub const PROC_FLAG_SUSPENDED: u32 = 1 << 7;
 
 const _: () = {
     let fields = [
@@ -676,7 +682,7 @@ const _: () = {
         PROC_FLAG_WAITING,
         PROC_FLAG_NATIVE_KIND_MASK,
         PROC_FLAG_NATIVE_PENDING_MASK,
-        1 << 7, // reserved: suspended
+        PROC_FLAG_SUSPENDED,
     ];
     let mut seen = 0u32;
     let mut i = 0;
@@ -2316,6 +2322,25 @@ impl PidSlotDirectory {
                         },
                     );
                 }
+                // A suspend request becomes the suspender's monitor-down: it forgets the
+                // hold silently (`erts_proc_exit_handle_monitor`, `ERTS_MON_TYPE_SUSPEND`).
+                SignalEnvelope::Suspend(SuspendSignal::Monitor { suspender }) => {
+                    let _ = self.send_signal(
+                        suspender,
+                        SignalEnvelope::Suspend(SuspendSignal::SuspendeeGone { suspendee: pid }),
+                    );
+                }
+                // `sync_suspend_reply` on an exiting target.
+                SignalEnvelope::Suspend(SuspendSignal::Sync {
+                    requester,
+                    tag,
+                    exiting_reply,
+                    ..
+                }) => self.send_detached_tagged_reply(pid, requester, tag, exiting_reply),
+                // `process_display` on an exiting process answers `badarg` (`handle_rpc`).
+                SignalEnvelope::DisplayBacktrace { requester, tag } => {
+                    self.send_detached_tagged_reply(pid, requester, tag, ATOM_BADARG);
+                }
                 // OTP discards messages and data signals sent to an exiting process;
                 // exit, down, unlink and the remaining control signals have no
                 // receiver left to act on. New signal kinds must choose an answer here.
@@ -2329,9 +2354,34 @@ impl PidSlotDirectory {
                 | SignalEnvelope::Down { .. }
                 | SignalEnvelope::Exit { .. }
                 | SignalEnvelope::SetGroupLeader { .. }
+                | SignalEnvelope::AliasExit { .. }
+                | SignalEnvelope::Suspend(
+                    SuspendSignal::Demonitor { .. } | SuspendSignal::SuspendeeGone { .. },
+                )
                 | SignalEnvelope::PollHome => {}
             }
         }
+    }
+
+    /// Sends `{Tag, Value}` to `to` when no process heap is at hand.
+    fn send_detached_tagged_reply(
+        &self,
+        from: RawWord,
+        to: RawWord,
+        tag: DetachedTerm,
+        value: u32,
+    ) {
+        let mut scratch = RegionOwner::with_capacity(16, 0);
+        let tag_w = tag.materialize_into(&mut scratch);
+        ensure_proc_vec_space(&mut scratch.young, scratch.young_top, 3);
+        let idx = scratch.young_top;
+        scratch.young[idx] = RawWord::tuple_header(2);
+        scratch.young[idx + 1] = tag_w;
+        scratch.young[idx + 2] = RawWord::atom(value);
+        scratch.young_top = idx + 3;
+        let tuple = RawWord::direct(TAG_TUPLE, SPACE_YOUNG, idx);
+        let payload = DetachedTerm::from_owner(&mut scratch, tuple);
+        let _ = self.send_signal(to, SignalEnvelope::Message { from, payload });
     }
 
     /// OTP `erlang:register/2`: atomically associates `name_atom` with live `Pid` or open `Port`.
@@ -2925,6 +2975,7 @@ pub fn fold_signal_into_actor(
         }
         SignalEnvelope::SetTrace {
             caller,
+            session,
             how,
             mask,
             explicit_tracer,
@@ -2936,6 +2987,7 @@ pub fn fold_signal_into_actor(
             apply_trace_flags(
                 &mut actor.hot.gates,
                 cold,
+                session,
                 how,
                 mask,
                 explicit_tracer,
@@ -3110,10 +3162,6 @@ pub fn fold_signal_into_actor(
         }
     }
 }
-
-/// `proc_flags_bits` telemetry bit published while a process is suspended, so another
-/// scheduler's `process_info(Pid, status)` reads `suspended`.
-pub const PROC_FLAG_SUSPENDED: u32 = 1 << 2;
 
 fn fold_suspend_signal(
     actor: &mut Actor,

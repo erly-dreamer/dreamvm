@@ -306,6 +306,7 @@ fn replay_matchspec_dual(ms_term: Term) -> Vec<String> {
             tracee,
             SignalEnvelope::SetTrace {
                 caller: tracer,
+                session: None,
                 how: true,
                 mask: actor_trace_flags::TF_CALL,
                 explicit_tracer: Some(tracer),
@@ -366,6 +367,7 @@ fn replay_procs_dual(extra_ts_flags: u32) -> Vec<String> {
             tracee,
             SignalEnvelope::SetTrace {
                 caller: tracer,
+                session: None,
                 how: true,
                 mask: actor_trace_flags::TF_PROCS | extra_ts_flags,
                 explicit_tracer: Some(tracer),
@@ -568,6 +570,7 @@ fn exception_trace_caught_and_uncaught_match_otp29() {
             tracee,
             SignalEnvelope::SetTrace {
                 caller: tracer,
+                session: None,
                 how: true,
                 mask: actor_trace_flags::TF_CALL,
                 explicit_tracer: Some(tracer),

@@ -57,6 +57,30 @@ pub enum SessionTracer {
     Module(DetachedTerm),
 }
 
+/// A session's `send` or `'receive'` event pattern (`ErtsTracingEvent`): off, on
+/// unconditionally, or on with a match spec, kept as written for `trace:info/3`.
+#[derive(Clone, Debug, Default)]
+pub enum EventPattern {
+    /// `erts_trace_session_init` seeds both slots on with no match spec.
+    #[default]
+    On,
+    Off,
+    MatchSpec(DetachedTerm),
+}
+
+impl EventPattern {
+    pub fn is_on(&self) -> bool {
+        !matches!(self, Self::Off)
+    }
+}
+
+/// A session's two message-event patterns.
+#[derive(Clone, Debug, Default)]
+pub struct EventPatterns {
+    pub send: EventPattern,
+    pub receive: EventPattern,
+}
+
 /// One `trace:session_create/3` session.
 #[derive(Debug)]
 pub struct TraceSession {
@@ -66,6 +90,7 @@ pub struct TraceSession {
     pub handle_ref: u64,
     pub tracer: SessionTracer,
     pub monitor: SystemMonitorSpec,
+    pub events: EventPatterns,
 }
 
 /// All trace-session-scoped settings of one VM.
@@ -73,6 +98,8 @@ pub struct TraceSession {
 pub struct TraceRegistry {
     /// The static `legacy` session behind `erlang:system_monitor/0,1,2`.
     pub legacy_monitor: SystemMonitorSpec,
+    /// The legacy session's `erlang:trace_pattern(send | 'receive', ...)` patterns.
+    pub legacy_events: EventPatterns,
     pub profile: Option<SystemProfileSpec>,
     pub sessions: Vec<TraceSession>,
     next_weak_id: i64,
@@ -94,8 +121,29 @@ impl TraceRegistry {
             handle_ref,
             tracer,
             monitor: SystemMonitorSpec::default(),
+            events: EventPatterns::default(),
         });
         weak_id
+    }
+
+    /// The `send` (or, with `receive`, the `'receive'`) pattern of a session; a
+    /// session that no longer exists traces nothing.
+    pub fn event_pattern(&self, session: Option<i64>, receive: bool) -> EventPattern {
+        let events = match session {
+            None => Some(&self.legacy_events),
+            Some(id) => self
+                .sessions
+                .iter()
+                .find(|s| s.weak_id == id)
+                .map(|s| &s.events),
+        };
+        events.map_or(EventPattern::Off, |e| {
+            if receive {
+                e.receive.clone()
+            } else {
+                e.send.clone()
+            }
+        })
     }
 
     pub fn session_mut(&mut self, name_atom: u32, weak_id: i64) -> Option<&mut TraceSession> {

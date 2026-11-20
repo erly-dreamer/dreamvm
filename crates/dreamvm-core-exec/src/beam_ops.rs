@@ -2118,7 +2118,7 @@ pub fn raise_bif_error_with_frame(
     args_slice: &[RawWord],
     err_mod_name: Option<&str>,
 ) -> Result<usize, TurnOutcome> {
-    raise_bif_error_with_cause(
+    raise_bif_error_with_info(
         env,
         pc,
         reds,
@@ -2131,11 +2131,10 @@ pub fn raise_bif_error_with_frame(
     )
 }
 
-/// [`raise_bif_error_with_frame`] whose `error_info` map also carries OTP's
-/// `cause` key (`badarg_with_cause/2` and `EXF_HAS_EXT_INFO` BIF failures), as in
-/// `{error_info, #{cause => badopt, module => erl_erts_errors}}`.
+/// [`raise_bif_error_with_frame`] whose `error_info` map also carries `cause => Cause`, as
+/// ERTS reports a BIF that sets `fvalue` (for example `badopt`).
 #[allow(clippy::too_many_arguments)]
-pub fn raise_bif_error_with_cause(
+pub fn raise_bif_error_with_info(
     env: &mut InterpTurnEnv<'_, '_>,
     pc: usize,
     reds: u32,
@@ -2173,31 +2172,16 @@ pub fn raise_bif_error_with_cause(
         let module_atom = RawWord::atom(atoms.intern("module"));
         let em_atom = RawWord::atom(atoms.intern(em_name));
         let error_info_atom = RawWord::atom(atoms.intern("error_info"));
-        let cause_pair = cause.map(|c| {
-            (
+        let mut pairs = vec![(module_atom, em_atom)];
+        if let Some(cause) = cause {
+            pairs.push((
                 RawWord::atom(atoms.intern("cause")),
-                RawWord::atom(atoms.intern(c)),
-            )
-        });
-        let map_opt = env.heap.with_heap_mut(|h| match cause_pair {
-            // `cause` sorts before `module` in term order. The pair allocator orders atoms
-            // by table index, which depends on intern order, so name-ordered keys go
-            // straight into the key tuple.
-            Some((cause_key, cause_val)) => {
-                let keys = [cause_key, module_atom];
-                let flags = dreamvm_core_heap::region::compute_key_tuple_flags(&keys);
-                let key_tuple = h.overflow_mut().alloc_key_tuple(flags, &keys);
-                dreamvm_core_heap::flatmap::alloc_flatmap_with_descriptor_raw(
-                    h,
-                    flags,
-                    key_tuple,
-                    &[cause_val, em_atom],
-                )
-            }
-            None => {
-                dreamvm_core_heap::flatmap::alloc_flatmap_pairs_raw(h, &[(module_atom, em_atom)])
-            }
-        });
+                RawWord::atom(atoms.intern(cause)),
+            ));
+        }
+        let map_opt = env
+            .heap
+            .with_heap_mut(|h| dreamvm_core_heap::flatmap::alloc_flatmap_pairs_raw(h, &pairs));
         let info_map = match map_opt {
             Some((Ok(mut m_w), ov)) => {
                 if let Some(ov_ref) = ov {
@@ -6848,7 +6832,7 @@ fn eval_load_nif(
 
 #[inline]
 pub(crate) fn is_preloaded_module_name(name: &str) -> bool {
-    OTP29_PRELOADED_MODULES.contains(&name)
+    dreamvm_core_code::OTP_PRELOADED_MODULES.contains(&name)
 }
 
 fn is_erlang_runtime_builtin_export(fname: &str, arity: u8) -> bool {
@@ -7645,6 +7629,33 @@ fn eval_system_info(
                 &[RawWord::atom(atoms.intern("sequential_tracer")), tracer],
             )
         }
+        "alloc_util_allocators" => {
+            let names: Vec<RawWord> = ALLOC_UTIL_ALLOCATORS
+                .iter()
+                .map(|name| RawWord::atom(atoms.intern(name)))
+                .collect();
+            let mut list = RawWord::nil();
+            for &name in names.iter().rev() {
+                list = alloc_cons_gc(env, name, list);
+            }
+            list
+        }
+        "os_monotonic_time_source" => {
+            let now = dreamvm_core_heap::clock::core_monotonic_epoch()
+                .elapsed()
+                .as_nanos();
+            os_time_source_gc(env, atoms, "CLOCK_MONOTONIC", true, now)
+        }
+        "os_system_time_source" => {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+            os_time_source_gc(env, atoms, "CLOCK_REALTIME", false, now)
+        }
+        // Erlang monotonic time counts native nanoseconds from the VM's clock
+        // epoch, so it starts at zero and ends at the largest native value.
+        "start_time" => RawWord::small(0),
+        "end_time" => alloc_i64_gc(env, i64::MAX),
         "time_warp_mode" => RawWord::atom(atoms.intern("no_time_warp")),
         "time_offset" => RawWord::atom(atoms.intern("final")),
         "heap_type" => RawWord::atom(atoms.intern("private")),
@@ -8839,6 +8850,9 @@ pub fn is_native_bif_mfa_with_cs(
                     | ("system_monitor", 1 | 3)
                     | ("trace_session_create", 3)
                     | ("trace_session_destroy", 1)
+                    | ("trace", 4)
+                    | ("trace_pattern", 4)
+                    | ("trace_info", 3)
                     | ("erase_persistent_terms", 0)
                     | ("prepare_loading", 2)
                     | ("spawn_system_process", 3)

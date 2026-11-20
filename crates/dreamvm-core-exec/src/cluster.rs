@@ -76,6 +76,7 @@ pub enum KernelTurnEvent {
     },
     SetTrace {
         target: RawWord,
+        session: Option<i64>,
         how: bool,
         mask: u32,
         explicit_tracer: Option<RawWord>,
@@ -588,7 +589,7 @@ fn trace_self_receive(
         return;
     };
     env.saved_words.push(msg_w);
-    let event = crate::trace_ops::build_receive_trace(
+    let events = crate::trace_ops::build_receive_trace(
         env.heap,
         env.cold_suspended.as_deref(),
         atoms,
@@ -597,7 +598,7 @@ fn trace_self_receive(
         msg_w,
     );
     let _ = env.saved_words.pop();
-    if let Some((tracer, payload)) = event {
+    for (tracer, payload) in events {
         kept.push(KernelTurnEvent::TraceDeliver { tracer, payload });
     }
 }
@@ -6561,6 +6562,7 @@ impl SchedulerShard {
             }
             KernelTurnEvent::SetTrace {
                 target,
+                session,
                 how,
                 mask,
                 explicit_tracer,
@@ -6569,6 +6571,7 @@ impl SchedulerShard {
                     target,
                     SignalEnvelope::SetTrace {
                         caller: from_pid,
+                        session,
                         how,
                         mask,
                         explicit_tracer,
@@ -6910,26 +6913,30 @@ impl SchedulerShard {
 
         if (actor.hot.gates & gate_bits::TRACE_PROCS) != 0
             && let Some(cold) = actor.exec.cold_suspended.as_ref()
-            && (cold.trace_flags & dreamvm_core_actor::actor_trace_flags::TF_PROCS) != 0
-            && let Some(tracer) = cold.tracer_pid
-            && tracer != pid
         {
-            let tflags = cold.trace_flags;
-            let exit_ev = crate::trace_ops::build_exit_trace_detached(
-                &mut actor.exec.heap,
-                &self.atoms,
-                &self.dir,
-                pid,
-                tflags,
-                &reason,
-            );
-            let _ = self.dir.send_signal(
-                tracer,
-                SignalEnvelope::Message {
-                    from: pid,
-                    payload: exit_ev,
-                },
-            );
+            let tracers: Vec<_> = dreamvm_core_actor::tracers_with(
+                cold,
+                dreamvm_core_actor::actor_trace_flags::TF_PROCS,
+            )
+            .filter(|&(_, _, tr)| tr != pid)
+            .collect();
+            for (_, tflags, tracer) in tracers {
+                let exit_ev = crate::trace_ops::build_exit_trace_detached(
+                    &mut actor.exec.heap,
+                    &self.atoms,
+                    &self.dir,
+                    pid,
+                    tflags,
+                    &reason,
+                );
+                let _ = self.dir.send_signal(
+                    tracer,
+                    SignalEnvelope::Message {
+                        from: pid,
+                        payload: exit_ev,
+                    },
+                );
+            }
         }
 
         // Propagate linked exits & `DOWN` signals BEFORE releasing `live_actors` so quiescence
@@ -9302,7 +9309,7 @@ fn trace_received_signal(
         msg_w,
     );
     actor.hot.young_top = actor.exec.heap.young_used() as u32;
-    if let Some((tracer, det)) = event {
+    for (tracer, det) in event {
         let _ = dir.send_signal(
             tracer,
             SignalEnvelope::Message {

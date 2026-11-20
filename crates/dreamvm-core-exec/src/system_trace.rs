@@ -17,7 +17,7 @@ use dreamvm_core_word::{
 };
 
 use crate::beam_ops::{
-    alloc_cons_gc, alloc_tuple_gc, raise_bif_error_with_cause, raise_bif_error_with_frame,
+    alloc_cons_gc, alloc_tuple_gc, raise_bif_error_with_frame, raise_bif_error_with_info,
     unpack_proper_list,
 };
 use crate::cluster::{KernelTurnCtx, alloc_local_ref_gc, tuple2_elements as tuple2};
@@ -170,6 +170,30 @@ fn parse_session(
         name_atom: name,
         weak_id: weak,
     })
+}
+
+/// A live dynamic session's weak id and local tracer, from a strong or weak handle.
+pub(crate) fn lookup_session(
+    env: &InterpTurnEnv<'_, '_>,
+    kctx: &KernelTurnCtx<'_>,
+    handle: RawWord,
+) -> Option<(i64, Option<RawWord>)> {
+    let atoms = env.atoms?;
+    let MonitorSession::Dynamic { name_atom, weak_id } =
+        parse_session(env, kctx, atoms, handle, false)?
+    else {
+        return None;
+    };
+    let mut registry = kctx
+        .dir
+        .trace_registry
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let tracer = match &registry.session_mut(name_atom, weak_id)?.tracer {
+        SessionTracer::Local(tr) => Some(*tr),
+        SessionTracer::None | SessionTracer::Module(_) => None,
+    };
+    Some((weak_id, tracer))
 }
 
 fn monitor_spec(kctx: &KernelTurnCtx<'_>, session: &MonitorSession) -> Option<SystemMonitorSpec> {
@@ -595,7 +619,7 @@ fn session_destroy(
         }
     });
     let Some((name_atom, weak_id)) = handle else {
-        return Err(raise_bif_error_with_cause(
+        return Err(raise_bif_error_with_info(
             env,
             pc,
             reds,
@@ -614,11 +638,47 @@ fn session_destroy(
         .unwrap_or_else(|e| e.into_inner());
     let destroyed = registry.destroy_session(name_atom, weak_id);
     kctx.dir.monitor_flags.set(registry.monitor_flags());
+    drop(registry);
+    if destroyed {
+        clear_session_on_all_processes(env, kctx, weak_id);
+    }
     Ok(RawWord::atom(if destroyed {
         ATOM_TRUE
     } else {
         ATOM_FALSE
     }))
+}
+
+/// `trace_session_destroy` clears the session's settings on every process.
+fn clear_session_on_all_processes(
+    env: &mut InterpTurnEnv<'_, '_>,
+    kctx: &mut KernelTurnCtx<'_>,
+    weak_id: i64,
+) {
+    use dreamvm_core_actor::actor_trace_flags as tf;
+    let all = tf::TF_ACTIVE_MASK | tf::TF_SET_ON_SPAWN | tf::TF_RETURN_TO | tf::TF_TS_MASK;
+    for pid in kctx.dir.all_live_pids() {
+        if pid == env.self_pid {
+            let cold = crate::beam_ops::ensure_cold_state(env.cold_suspended);
+            dreamvm_core_actor::apply_trace_flags(
+                kctx.gates,
+                cold,
+                Some(weak_id),
+                false,
+                all,
+                None,
+                pid,
+            );
+        } else {
+            kctx.events.push(crate::cluster::KernelTurnEvent::SetTrace {
+                target: pid,
+                session: Some(weak_id),
+                how: false,
+                mask: all,
+                explicit_tracer: None,
+            });
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -138,13 +138,16 @@ pub use homes::{
 };
 pub use kernel::{
     ALIAS_ONESHOT_REPLY_FLAG, ALIAS_PRIORITY_FLAG, ALIAS_REF_FLAG, CoreSubsystemHooks,
-    DetachedTerm, PROC_FLAG_SUSPENDED, PendingSpawn, PidSlot, PidSlotDirectory, ProcessLimit,
-    ProcessSlab, SchedulerDoorbell, SchedulerShardDir, SignalEnvelope, SignalFoldResult,
-    SpawnMemOpts, SpawnTarget, SuspendSignal, alloc_kernel_ref_id, alloc_local_ref_on_owner,
-    enqueue_down_object_tuple, enqueue_down_ref_tuple, enqueue_exit_tuple, enqueue_exit_tuple_ext,
+    DetachedTerm, NativeKind, NativePending, NativeProcess, PROC_FLAG_NATIVE_KIND_MASK,
+    PROC_FLAG_NATIVE_KIND_SHIFT, PROC_FLAG_NATIVE_PENDING_MASK, PROC_FLAG_NATIVE_PENDING_SHIFT,
+    PROC_FLAG_SUSPENDED, PROC_FLAG_TRAP_EXIT, PROC_FLAG_WAITING, PendingSpawn, PidSlot,
+    PidSlotDirectory, ProcessLimit, ProcessSlab, SchedulerDoorbell, SchedulerShardDir,
+    SignalEnvelope, SignalFoldResult, SpawnMemOpts, SpawnTarget, SuspendSignal,
+    alloc_kernel_ref_id, alloc_local_ref_on_owner, enqueue_down_object_tuple,
+    enqueue_down_ref_tuple, enqueue_exit_tuple, enqueue_exit_tuple_ext,
     flush_monitor_down_from_mailbox, fold_signal_into_actor, monitor_node_when_not_alive,
-    pack_alias_ref_id, pack_alias_ref_id_ext, read_local_ref_id, release_suspend_on_exit,
-    send_tagged_reply, unpack_alias_ref_id,
+    pack_alias_ref_id, pack_alias_ref_id_ext, pack_proc_flags, read_local_ref_id,
+    release_suspend_on_exit, send_tagged_reply, unpack_alias_ref_id,
 };
 pub use observability::{FlightEvent, FlightKind, FlightRing, IncidentSnapshot, gate_bits};
 pub use substrate::{
@@ -813,6 +816,8 @@ pub enum ActorStatus {
     Suspended = 5,
 }
 
+const _: () = assert!(core::mem::size_of::<ActorStatus>() == 1);
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u8)]
 pub enum HomeTag {
@@ -892,6 +897,8 @@ pub mod seq_trace_flags {
 /// Pending `{return_trace}` / `{exception_trace}` activation armed at `call_depth`.
 #[derive(Clone, Copy, Debug)]
 pub struct ReturnTraceHook {
+    /// The session whose call trace armed the hook (`None` for legacy).
+    pub session: Option<i64>,
     pub call_depth: u32,
     pub mod_atom: u32,
     pub fun_atom: u32,
@@ -924,11 +931,102 @@ pub struct DetachedSeqTraceToken {
     pub reset_epoch: u64,
 }
 
-/// Updates `(cold.trace_flags, cold.tracer_pid)` and synchronizes `actor.hot.gates`
-/// (`TRACE_CALLS`, `TRACE_PROCS`, `TRACE_SEND_RECV`, and `JIT_EXCLUDE` when `TF_CALL` is armed).
+/// A dynamic trace session's flags and tracer on one process (OTP's `ErtsTracerRef`).
+/// The legacy session keeps its state in `ColdSuspendedState::{trace_flags, tracer_pid}`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SessionTracer {
+    pub session: i64,
+    pub flags: u32,
+    pub tracer: RawWord,
+}
+
+/// Updates one session's flags and tracer on a process — the legacy session for
+/// `session == None` — and synchronizes `actor.hot.gates` with the union of every
+/// session (`TRACE_CALLS`, `TRACE_PROCS`, `TRACE_SEND_RECV`, and `JIT_EXCLUDE` when
+/// `TF_CALL` is armed).
 pub fn apply_trace_flags(
     gates: &mut u32,
     cold: &mut ColdSuspendedState,
+    session: Option<i64>,
+    how: bool,
+    mask: u32,
+    explicit_tracer: Option<RawWord>,
+    default_tracer: RawWord,
+) {
+    match session {
+        None => {
+            let mut tracer = cold.tracer_pid;
+            update_trace_entry(
+                &mut cold.trace_flags,
+                &mut tracer,
+                how,
+                mask,
+                explicit_tracer,
+                default_tracer,
+            );
+            cold.tracer_pid = tracer;
+        }
+        Some(id) => {
+            let pos = cold.session_tracers.iter().position(|t| t.session == id);
+            let (mut flags, mut tracer) = pos.map_or((0, None), |i| {
+                (
+                    cold.session_tracers[i].flags,
+                    Some(cold.session_tracers[i].tracer),
+                )
+            });
+            update_trace_entry(
+                &mut flags,
+                &mut tracer,
+                how,
+                mask,
+                explicit_tracer,
+                default_tracer,
+            );
+            match (pos, tracer) {
+                (Some(i), Some(tracer)) => {
+                    cold.session_tracers[i] = SessionTracer {
+                        session: id,
+                        flags,
+                        tracer,
+                    }
+                }
+                (Some(i), None) => {
+                    cold.session_tracers.remove(i);
+                }
+                (None, Some(tracer)) => cold.session_tracers.push(SessionTracer {
+                    session: id,
+                    flags,
+                    tracer,
+                }),
+                (None, None) => {}
+            }
+        }
+    }
+
+    let all_flags = cold
+        .session_tracers
+        .iter()
+        .fold(cold.trace_flags, |acc, t| acc | t.flags);
+    let mut g = *gates
+        & !(gate_bits::TRACE_CALLS
+            | gate_bits::TRACE_PROCS
+            | gate_bits::TRACE_SEND_RECV
+            | gate_bits::JIT_EXCLUDE);
+    if (all_flags & actor_trace_flags::TF_CALL) != 0 {
+        g |= gate_bits::TRACE_CALLS | gate_bits::JIT_EXCLUDE;
+    }
+    if (all_flags & actor_trace_flags::TF_PROCS) != 0 {
+        g |= gate_bits::TRACE_PROCS;
+    }
+    if (all_flags & (actor_trace_flags::TF_SEND | actor_trace_flags::TF_RECEIVE)) != 0 {
+        g |= gate_bits::TRACE_SEND_RECV;
+    }
+    *gates = g;
+}
+
+fn update_trace_entry(
+    flags: &mut u32,
+    tracer: &mut Option<RawWord>,
     how: bool,
     mask: u32,
     explicit_tracer: Option<RawWord>,
@@ -936,37 +1034,38 @@ pub fn apply_trace_flags(
 ) {
     if how {
         if (mask & actor_trace_flags::TF_TS_MASK) != 0 {
-            cold.trace_flags &= !actor_trace_flags::TF_TS_MASK;
+            *flags &= !actor_trace_flags::TF_TS_MASK;
         }
-        cold.trace_flags |= mask;
+        *flags |= mask;
         if let Some(tr) = explicit_tracer {
-            cold.tracer_pid = Some(tr);
-        } else if cold.tracer_pid.is_none() {
-            cold.tracer_pid = Some(default_tracer);
+            *tracer = Some(tr);
+        } else if tracer.is_none() {
+            *tracer = Some(default_tracer);
         }
     } else {
-        cold.trace_flags &= !mask;
-        if (cold.trace_flags & actor_trace_flags::TF_ACTIVE_MASK) == 0 {
-            cold.trace_flags = 0;
-            cold.tracer_pid = None;
+        *flags &= !mask;
+        if (*flags & actor_trace_flags::TF_ACTIVE_MASK) == 0 {
+            *flags = 0;
+            *tracer = None;
         }
     }
+}
 
-    let mut g = *gates
-        & !(gate_bits::TRACE_CALLS
-            | gate_bits::TRACE_PROCS
-            | gate_bits::TRACE_SEND_RECV
-            | gate_bits::JIT_EXCLUDE);
-    if (cold.trace_flags & actor_trace_flags::TF_CALL) != 0 {
-        g |= gate_bits::TRACE_CALLS | gate_bits::JIT_EXCLUDE;
-    }
-    if (cold.trace_flags & actor_trace_flags::TF_PROCS) != 0 {
-        g |= gate_bits::TRACE_PROCS;
-    }
-    if (cold.trace_flags & (actor_trace_flags::TF_SEND | actor_trace_flags::TF_RECEIVE)) != 0 {
-        g |= gate_bits::TRACE_SEND_RECV;
-    }
-    *gates = g;
+/// Every session tracing `cold` for `bit`, legacy first, as `(session, flags, tracer)`.
+pub fn tracers_with(
+    cold: &ColdSuspendedState,
+    bit: u32,
+) -> impl Iterator<Item = (Option<i64>, u32, RawWord)> + '_ {
+    let legacy = cold
+        .tracer_pid
+        .filter(|_| (cold.trace_flags & bit) != 0)
+        .map(|tr| (None, cold.trace_flags, tr));
+    legacy.into_iter().chain(
+        cold.session_tracers
+            .iter()
+            .filter(move |t| (t.flags & bit) != 0)
+            .map(|t| (Some(t.session), t.flags, t.tracer)),
+    )
 }
 
 const FLUSHED_SMALL_CAP: usize = 16;
@@ -1201,6 +1300,8 @@ pub struct ColdSuspendedState {
     /// Links created with `link/2`'s `priority` option (`ERTS_ML_FLG_PRIO_ML`): a
     /// trapped exit arriving over one of them becomes a priority message.
     pub prio_links: Vec<RawWord, OriginAlloc<Processes>>,
+    /// Dynamic trace sessions tracing this process.
+    pub session_tracers: Vec<SessionTracer, OriginAlloc<Processes>>,
     /// Suspender side of `suspend_process/1,2`: each suspendee and this process's
     /// outstanding suspend count on it (`ERTS_MON_TYPE_SUSPEND` origin monitors).
     pub suspendees: Vec<(RawWord, u32), OriginAlloc<Processes>>,
@@ -1245,6 +1346,7 @@ impl ColdSuspendedState {
                 group_leader: None,
                 error_handler: None,
                 prio_links: Vec::new_in(OriginAlloc::new()),
+                session_tracers: Vec::new_in(OriginAlloc::new()),
                 suspendees: Vec::new_in(OriginAlloc::new()),
                 suspended_by: Vec::new_in(OriginAlloc::new()),
                 suspend_prior_status: ActorStatus::Runnable,
