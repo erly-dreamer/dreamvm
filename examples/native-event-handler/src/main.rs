@@ -20,7 +20,12 @@ fn count(args: &[BifVal<'_>], index: usize) -> Option<i64> {
 }
 
 /// Whether argument `index` is the atom `expected`.
-fn is_atom(env: &CoreBifEnv<'_, '_, '_>, args: &[BifVal<'_>], index: usize, expected: &str) -> bool {
+fn is_atom(
+    env: &CoreBifEnv<'_, '_, '_>,
+    args: &[BifVal<'_>],
+    index: usize,
+    expected: &str,
+) -> bool {
     args[index]
         .as_atom()
         .and_then(|id| env.atoms.with_str(id, |name| name == expected))
@@ -140,7 +145,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let otp_root =
         std::env::var_os("DREAM_OTP_ROOT").ok_or("set DREAM_OTP_ROOT to `mise where erlang`")?;
     let vm = Vm::start_blocking(
-        VmConfig::new().library_dir(std::path::PathBuf::from(otp_root).join("lib")),
+        VmConfig::new()
+            .library_dir(std::path::PathBuf::from(otp_root).join("lib"))
+            .start_application("kernel"),
     )?;
     let node = vm.node();
     let (ok, manager) = event_manager::start_blocking(node, TIMEOUT)?;
