@@ -268,9 +268,12 @@ seconds) for it. A failed lookup returns `SendError::Resolve` or
 `MultiCallOutcome`, with `as_process`, `as_local_name`, `as_name_on_node`,
 `as_global`, or `as_via`.
 
-This VM has no distribution, so a `{Name, Node}` destination works only when
-`Node` is this VM's own node name. Any other node returns
-`NodeDestError::RemoteUnsupported`.
+On a distributed VM, a send to a `{Name, Node}` destination or to a pid on
+another node goes through distribution, as `erlang:send/2` does; a
+deferred reply to a caller on another node does too. A VM without
+distribution reaches only its own node: a send to another node's name
+returns `NodeDestError::RemoteUnsupported`, and one to another node's pid
+`NodeDestError::RemotePidUnsupported`. Calls reach only this node.
 
 A `ProcessHandle` belongs to the VM that created it. DREAM can run several
 independent VMs in one program, and they can mint equal pids, so passing a

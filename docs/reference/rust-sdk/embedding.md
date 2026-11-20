@@ -482,9 +482,10 @@ pid. `handle.pid()` is the BEAM pid for protocols and diagnostics.
 node. It does not check liveness; a pid of another node or of an earlier
 incarnation returns `PidScopeError::NotLocal`.
 
-Independent `Vm` values do not connect to each other: there is no
-distribution between them, and a `{Name, Node}` destination naming another
-node returns `NodeDestError::RemoteUnsupported`. They still share one address
+Independent `Vm` values do not connect to each other unless they run as
+distributed nodes: without distribution, a send to another node's name or
+pid returns `NodeDestError::RemoteUnsupported` or
+`NodeDestError::RemotePidUnsupported`. They still share one address
 space, allocator, native code image, and process-wide host facilities, so use
 separate OS processes or containers when crash, memory, or hostile-tenant
 isolation matters.

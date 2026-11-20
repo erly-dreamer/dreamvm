@@ -342,9 +342,12 @@ destination is independent.
 `ProcessHandle`, a local name, `{Name, Node}`, `{global, Name}`, or
 `{via, Module, Name}`. Its representation is private behind constructors and
 `as_*` accessors. `global` and `via` resolve through `Module:whereis_name/1` on
-each use, as `gen:call/4` does, so they need `beam`. Without distribution,
-`{Name, Node}` for another node fails with
-`NodeDestError::RemoteUnsupported`. A handle from another VM fails with
+each use, as `gen:call/4` does, so they need `beam`. Sends and deferred
+replies to a pid or `{Name, Node}` on another node go through
+`CoreNodeInner::send_route` to the distribution hooks
+(`dist_send_remote_pid`, `dist_send_remote_reg`); without distribution they
+fail with `NodeDestError::RemotePidUnsupported` or
+`NodeDestError::RemoteUnsupported`, never a silent drop. A handle from another VM fails with
 `NodeDestError::ForeignProcessHandle` instead of being routed by pid value.
 
 `ProcessHandle` holds a pid and the `Node` that created it; it is an address,

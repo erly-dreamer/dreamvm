@@ -85,12 +85,37 @@ fn destinations_follow_otp_naming() {
     assert!(is_noproc(&missing), "{missing:?}");
     let remote = NodeName::from_atom(atom("elsewhere@nohost")).expect("node name");
     let error = node
-        .call_blocking((atom("echoer"), remote), Echo, timeout)
+        .call_blocking((atom("echoer"), remote.clone()), Echo, timeout)
         .unwrap_err();
     assert!(matches!(
         error,
         CallError::Destination(NodeDestError::RemoteUnsupported { .. })
     ));
+
+    // Without distribution, a send to another node fails rather than vanishing.
+    let error = node
+        .send_blocking((atom("echoer"), remote.clone()), atom("hi"))
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        SendError::Destination(NodeDestError::RemoteUnsupported { .. })
+    ));
+    let remote_pid = erly_symbols::Pid::new(atom("elsewhere@nohost"), 1, 0, 1);
+    let sent = node
+        .spawn_process_blocking(dreamvm_host_runtime::ProcessSpec::thread(
+            move |mut ctx| match ctx.send(&remote_pid, atom("hi")) {
+                Err(SendError::Destination(NodeDestError::RemotePidUnsupported { pid }))
+                    if pid == remote_pid =>
+                {
+                    Ok(())
+                }
+                other => Err(dreamvm_host_runtime::FiberExit::stop(format!("{other:?}"))),
+            },
+        ))
+        .expect("thread starts")
+        .wait_blocking()
+        .expect("exit reason");
+    assert_eq!(sent.as_atom(), Some(atom("normal")), "{sent:?}");
 
     // A send to an unregistered name fails like `Name ! Msg`; a dead pid drops it.
     let error = node.send_blocking("nobody_here", atom("hi")).unwrap_err();

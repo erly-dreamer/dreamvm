@@ -195,10 +195,12 @@ code. A native-only runtime has no BEAM engine, so a call or send returns
 source. A registry that answers `undefined` returns `ResolveError::NotPid`.
 Direct pids and registered names work in every runtime.
 
-### A `{Name, Node}` destination returns `RemoteUnsupported`
+### A send to another node returns `RemoteUnsupported`
 
-The VM has no distribution, so only its own node name is reachable.
-`NodeDestError::RemoteUnsupported` names the registered name and node.
+The VM has no distribution, so only its own node is reachable.
+`NodeDestError::RemoteUnsupported` names the registered name and node, and
+`NodeDestError::RemotePidUnsupported` the pid. Run the VM as a distributed
+node to reach other nodes.
 
 ## Running a node
 

@@ -59,9 +59,9 @@ use dreamvm_core_word::erly_bridge::{
 };
 use dreamvm_core_word::{
     ATOM_ERROR, ATOM_FALSE, ATOM_OK, ATOM_TRUE, ATOM_UNDEFINED, AtomTable, BrandWord,
-    EMPTY_TUPLE_RAW, HDR_FLATMAP, HDR_HAMT_NODE, HDR_KEY_TUPLE, HDR_SUBTAG_MASK, NodeIdentityTable,
-    RawWord, SMALL_MAX, SMALL_MIN, SPACE_DETACHED, SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_MASK,
-    TAG_TUPLE,
+    EMPTY_TUPLE_RAW, HDR_EXTERNAL_ID, HDR_FLATMAP, HDR_HAMT_NODE, HDR_KEY_TUPLE, HDR_SUBTAG_MASK,
+    HeaderSubtag, HeaderWord, NodeIdentityTable, NodeSlot, RawWord, SMALL_MAX, SMALL_MIN,
+    SPACE_DETACHED, SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_MASK, TAG_TUPLE,
 };
 use dreamvm_resources::core_resource::{CorePid, CoreResource};
 use dreamvm_resources::{ResourceError, ResourceState};
@@ -2941,16 +2941,41 @@ impl OwnedTerm {
     }
 }
 
+/// Rewrites a copied term's atoms and node references for the tables it moves to.
+trait TermRemap {
+    fn atom(&mut self, atom_id: u32) -> Result<RawWord, CoreEncodeError>;
+
+    /// The node slot of an external pid, port, or reference in the new table.
+    fn node(&mut self, slot: NodeSlot) -> Result<NodeSlot, CoreEncodeError> {
+        Ok(slot)
+    }
+}
+
+impl<F: FnMut(u32) -> Result<RawWord, CoreEncodeError>> TermRemap for F {
+    fn atom(&mut self, atom_id: u32) -> Result<RawWord, CoreEncodeError> {
+        self(atom_id)
+    }
+}
+
+/// Moves a term's node references from `from` to `to` by node name and creation.
+fn remap_node_slot(
+    from: &NodeIdentityTable,
+    to: &NodeIdentityTable,
+    slot: NodeSlot,
+) -> Result<NodeSlot, CoreEncodeError> {
+    let (name, creation) = from.resolve(slot).ok_or(CoreEncodeError::SystemLimit)?;
+    Ok(to.intern(&name, creation))
+}
+
 fn copy_turn_read_to_slab(
     read: &TurnRead<'_, '_>,
     root: RawWord,
-    mut remap_atom: Option<&mut dyn FnMut(u32) -> Result<RawWord, CoreEncodeError>>,
+    mut remap: Option<&mut dyn TermRemap>,
 ) -> Result<DetachedTermSlab, CoreEncodeError> {
     let mut owner = RegionOwner::with_capacity(32, 8);
     if !root.is_direct_ptr() {
-        let final_root = if let (Some(atom_id), Some(remap)) = (root.as_atom(), remap_atom.as_mut())
-        {
-            remap(atom_id)?
+        let final_root = if let (Some(atom_id), Some(remap)) = (root.as_atom(), remap.as_mut()) {
+            remap.atom(atom_id)?
         } else {
             root
         };
@@ -2962,11 +2987,14 @@ fn copy_turn_read_to_slab(
 
     let mut memo: HashMap<(u8, usize), RawWord> = HashMap::new();
     let mut fixup_ranges: Vec<(usize, usize, bool)> = Vec::new();
+    // Headers of copied external pids, ports, and references, by position.
+    let mut external_ids: Vec<usize> = Vec::new();
 
     let alloc_shallow = |w: RawWord,
                          owner: &mut RegionOwner,
                          memo: &mut HashMap<(u8, usize), RawWord>,
-                         fixup_ranges: &mut Vec<(usize, usize, bool)>|
+                         fixup_ranges: &mut Vec<(usize, usize, bool)>,
+                         external_ids: &mut Vec<usize>|
      -> Result<RawWord, CoreEncodeError> {
         if !w.is_direct_ptr() {
             return Ok(w);
@@ -3011,6 +3039,9 @@ fn copy_turn_read_to_slab(
                 let new_bin_id = owner.bins.alloc_shared_bytes(bytes);
                 owner.young[dst + 1] = RawWord(u64::from(new_bin_id));
             }
+            if (hdr & HDR_SUBTAG_MASK) == HDR_EXTERNAL_ID {
+                external_ids.push(dst);
+            }
             let new_w = RawWord::direct(tag, dreamvm_core_word::SPACE_YOUNG, dst);
             memo.insert((space, idx), new_w);
             let is_key_tuple = (hdr & HDR_SUBTAG_MASK) == HDR_KEY_TUPLE;
@@ -3025,7 +3056,13 @@ fn copy_turn_read_to_slab(
         }
     };
 
-    let dst_root = alloc_shallow(root, &mut owner, &mut memo, &mut fixup_ranges)?;
+    let dst_root = alloc_shallow(
+        root,
+        &mut owner,
+        &mut memo,
+        &mut fixup_ranges,
+        &mut external_ids,
+    )?;
     let mut cursor = 0;
     while cursor < fixup_ranges.len() {
         let (start, count, is_key_tuple) = fixup_ranges[cursor];
@@ -3033,17 +3070,33 @@ fn copy_turn_read_to_slab(
         for pos in start..start + count {
             let child = owner.young[pos];
             let rewritten = if child.is_direct_ptr() {
-                alloc_shallow(child, &mut owner, &mut memo, &mut fixup_ranges)?
-            } else if let (Some(atom_id), Some(remap)) = (child.as_atom(), remap_atom.as_mut()) {
-                remap(atom_id)?
+                alloc_shallow(
+                    child,
+                    &mut owner,
+                    &mut memo,
+                    &mut fixup_ranges,
+                    &mut external_ids,
+                )?
+            } else if let (Some(atom_id), Some(remap)) = (child.as_atom(), remap.as_mut()) {
+                remap.atom(atom_id)?
             } else {
                 child
             };
             owner.young[pos] = rewritten;
         }
-        if is_key_tuple && remap_atom.is_some() {
+        if is_key_tuple && remap.is_some() {
             let flags = compute_key_tuple_flags(&owner.young[start..start + count]);
             owner.young[start - 1] = RawWord::key_tuple_header(count, flags);
+        }
+    }
+
+    if let Some(remap) = remap.as_mut() {
+        for pos in external_ids {
+            let hdr = HeaderWord(owner.young[pos].0);
+            let slot = remap.node(NodeSlot(hdr.payload() as u32))?;
+            owner.young[pos] = RawWord(
+                HeaderWord::new(HeaderSubtag::ExternalId, hdr.flags(), u64::from(slot.0)).0,
+            );
         }
     }
 
@@ -3053,29 +3106,87 @@ fn copy_turn_read_to_slab(
         .ok_or(CoreEncodeError::SystemLimit)
 }
 
+/// Copies a decoded term into its own atom table and the codec's node table.
+struct DecodeRemap<'a> {
+    /// The decoder's atom table and the term's own.
+    atoms: Option<(&'a AtomTable, &'a AtomTable)>,
+    /// The decoder's node table, when node slots move to the codec's.
+    nodes: Option<&'a NodeIdentityTable>,
+}
+
+impl TermRemap for DecodeRemap<'_> {
+    fn atom(&mut self, atom_id: u32) -> Result<RawWord, CoreEncodeError> {
+        let Some((from, to)) = self.atoms else {
+            return Ok(RawWord::atom(atom_id));
+        };
+        let name = from.resolve(atom_id).ok_or(CoreEncodeError::SystemLimit)?;
+        Ok(RawWord::atom(to.intern(&name)))
+    }
+
+    fn node(&mut self, slot: NodeSlot) -> Result<NodeSlot, CoreEncodeError> {
+        match self.nodes {
+            Some(from) => remap_node_slot(from, fallback_node_table(), slot),
+            None => Ok(slot),
+        }
+    }
+}
+
+/// Writes an [`OwnedTerm`] into a sink whose atom or node tables differ from
+/// the term's own.
+struct SinkRemap<'a, S> {
+    sink: &'a mut S,
+    /// The term's own atom table, when its atom ids are not the sink's.
+    atoms: Option<&'a AtomTable>,
+    /// The term's node table, when its node slots are not the sink's.
+    nodes: Option<&'a NodeIdentityTable>,
+}
+
+impl<S: TermSink> TermRemap for SinkRemap<'_, S> {
+    fn atom(&mut self, atom_id: u32) -> Result<RawWord, CoreEncodeError> {
+        let Some(atoms) = self.atoms else {
+            return Ok(RawWord::atom(atom_id));
+        };
+        let name = atoms.resolve(atom_id).ok_or(CoreEncodeError::SystemLimit)?;
+        self.sink.intern_atom_str(&name)
+    }
+
+    fn node(&mut self, slot: NodeSlot) -> Result<NodeSlot, CoreEncodeError> {
+        match self.nodes {
+            Some(from) => remap_node_slot(from, self.sink.node_table(), slot),
+            None => Ok(slot),
+        }
+    }
+}
+
 impl BeamEncode for OwnedTerm {
     fn encode_beam<S: TermSink>(&self, sink: &mut S) -> Result<RawWord, CoreEncodeError> {
-        if !self.inner.off_vm_atoms {
+        // A term without its own node table keeps its node slots in the codec's.
+        let own_nodes = self
+            .inner
+            .nodes
+            .as_deref()
+            .unwrap_or_else(|| fallback_node_table());
+        let nodes = (!core::ptr::eq(own_nodes, sink.node_table())).then_some(own_nodes);
+        let atoms = self
+            .inner
+            .atoms
+            .as_deref()
+            .filter(|_| self.inner.off_vm_atoms);
+        if atoms.is_none() && nodes.is_none() {
             return sink.write_detached_slab(&self.inner.slab);
         }
-        let Some(ref src_atoms) = self.inner.atoms else {
-            return sink.write_detached_slab(&self.inner.slab);
-        };
         if self.inner.slab.words.is_empty() {
-            if let Some(atom_id) = self.inner.slab.root.as_atom() {
-                let name = src_atoms
-                    .resolve(atom_id)
-                    .ok_or(CoreEncodeError::SystemLimit)?;
+            if let (Some(atoms), Some(atom_id)) = (atoms, self.inner.slab.root.as_atom()) {
+                let name = atoms.resolve(atom_id).ok_or(CoreEncodeError::SystemLimit)?;
                 return sink.intern_atom_str(&name);
             }
             return sink.write_detached_slab(&self.inner.slab);
         }
         let remapped = self.inner.slab.with_turn_read(&[], |read, root| {
-            let mut remap = |atom_id: u32| -> Result<RawWord, CoreEncodeError> {
-                let name = src_atoms
-                    .resolve(atom_id)
-                    .ok_or(CoreEncodeError::SystemLimit)?;
-                sink.intern_atom_str(&name)
+            let mut remap = SinkRemap {
+                sink: &mut *sink,
+                atoms,
+                nodes,
             };
             copy_turn_read_to_slab(read, root.raw(), Some(&mut remap))
         })?;
@@ -3101,17 +3212,25 @@ impl<'a> BeamDecode<'a> for OwnedTerm {
         // decoder without the VM's `Arc<AtomTable>` cannot lend that table to
         // the term, so the term carries its own table, as `OwnedTerm::encode`
         // does.
+        // Without the decoder's `Arc` node table, node slots move to the codec's.
+        let to_fallback_nodes =
+            dec.nodes_arc.is_none() && !core::ptr::eq(dec.effective_nodes(), fallback_node_table());
+        let nodes = to_fallback_nodes.then(|| dec.effective_nodes());
         let (slab, atoms, off_vm_atoms) = match dec.atoms_arc {
-            Some(atoms) => (
-                copy_turn_read_to_slab(dec.read, word.raw(), None).map_err(system_limit)?,
-                Arc::clone(atoms),
-                false,
-            ),
+            Some(atoms) => {
+                let mut remap = DecodeRemap { atoms: None, nodes };
+                let remap = (nodes.is_some()).then_some(&mut remap as &mut dyn TermRemap);
+                (
+                    copy_turn_read_to_slab(dec.read, word.raw(), remap).map_err(system_limit)?,
+                    Arc::clone(atoms),
+                    false,
+                )
+            }
             None => {
                 let own = Arc::new(AtomTable::with_bootstrap());
-                let mut remap = |id: u32| -> Result<RawWord, CoreEncodeError> {
-                    let name = dec.atoms.resolve(id).ok_or(CoreEncodeError::SystemLimit)?;
-                    Ok(RawWord::atom(own.intern(&name)))
+                let mut remap = DecodeRemap {
+                    atoms: Some((dec.atoms, &own)),
+                    nodes,
                 };
                 let slab = copy_turn_read_to_slab(dec.read, word.raw(), Some(&mut remap))
                     .map_err(system_limit)?;
