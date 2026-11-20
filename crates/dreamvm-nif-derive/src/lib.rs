@@ -1031,7 +1031,12 @@ fn process_import_wrapper(
             }
         })
         .collect();
-    let drop_steps: Vec<_> = patterns.iter().map(|pat| quote!(drop(#pat);)).collect();
+    // Moving each argument into a scoped binding retires it here, before the
+    // call can suspend, without a `drop` call on types that need no drop.
+    let drop_steps: Vec<_> = patterns
+        .iter()
+        .map(|pat| quote!({ let _retired = #pat; }))
+        .collect();
 
     quote! {
         #[doc = "Prepare this typed call during a serialized callback without retaining any callback borrow."]
@@ -1213,7 +1218,7 @@ fn expand_beam_module(
             .iter()
             .map(|pt| {
                 let pat = &pt.pat;
-                quote!(drop(#pat);)
+                quote!({ let _retired = #pat; })
             })
             .collect();
 

@@ -113,6 +113,58 @@ To answer later, return `TypedCallReply::NoReply` after taking the caller's
 `Node::reply`, from another task or after a later message. The caller's own
 timeout still applies.
 
+Callbacks act as the service process through their `ServiceContext`: `send`
+and `send_self` deliver messages, `send_after`, `start_timer`, and
+`cancel_timer` follow `erlang:send_after/3`, `start_timer/3`, and
+`cancel_timer/1`, and `monitor`/`demonitor` watch another process. A timer
+that fires reaches `handle_info` like any other plain message:
+
+```rust
+# use std::time::Duration;
+# use dreamvm_native::prelude::*;
+#[derive(Decode, Encode)]
+#[term(tuple)]
+struct Tick;
+
+#[derive(Decode, Encode)]
+#[term(tuple)]
+struct Start;
+
+struct Heartbeat {
+    beats: u64,
+}
+
+impl TypedGenServer for Heartbeat {
+    type Calls = NoMessage;
+    type Cast = Start;
+    type Info = Tick;
+
+    fn handle_cast(&mut self, _: Start, context: &mut ServiceContext<'_>) -> TypedAction<Self> {
+        let me = context.self_pid().clone();
+        let _ = context.send_after(me, Tick, Duration::from_secs(1));
+        TypedAction::Continue
+    }
+
+    fn handle_info(&mut self, _: Tick, context: &mut ServiceContext<'_>) -> TypedAction<Self> {
+        self.beats += 1;
+        let me = context.self_pid().clone();
+        let _ = context.send_after(me, Tick, Duration::from_secs(1));
+        TypedAction::Continue
+    }
+}
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+# let vm = Vm::start_blocking(VmConfig::new())?;
+# let beat = vm.node().spawn_service_blocking(ServiceSpec::typed(|| Heartbeat { beats: 0 }))?;
+# beat.cast_blocking(Start)?;
+# assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+# Ok(())
+# }
+```
+
+An async factory can make a typed call with `ServiceInitContext::call`. The
+service is not running yet, so that call comes from a helper process rather
+than the service's own pid.
+
 A call that matches none of the listed request types stops the service with
 `{bad_call, Request}`, as an Erlang `gen_server` without a matching clause
 crashes. A cast or info message that does not decode as the declared `Cast` or

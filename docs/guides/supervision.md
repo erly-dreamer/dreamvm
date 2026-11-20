@@ -51,7 +51,8 @@ let supervisor = node.spawn_supervisor_blocking(
 
 `intensity(3, 60s)` is the restart budget: more than three restarts within
 sixty seconds and the supervisor gives up, stops its children, and exits.
-Without `intensity`, a supervisor allows three restarts in five seconds.
+Without `intensity`, a supervisor allows OTP's default of one restart in five
+seconds.
 
 That limit is the point, not a safety valve. Restarting works because it clears
 transient bad state; a process that keeps dying is not suffering from transient
