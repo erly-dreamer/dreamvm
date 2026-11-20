@@ -377,7 +377,7 @@ socket2 = { version = "0.5", features = ["all"] }
 # rustix::fs::sendfile (safe, no unsafe_code needed). dreamvm-bif-inet also
 # uses the safe `net` address wrappers for Linux abstract Unix sockets.
 # OTP reference: prim_file.erl:434 prim_inet:sendfile/4.
-rustix = { version = "1", features = ["fs", "std", "stdio", "termios", "pty", "process", "event", "pipe", "net", "thread"] }
+rustix = { version = "1", features = ["fs", "std", "stdio", "termios", "pty", "process", "event", "pipe", "net", "thread", "time"] }
 # Safe child file-descriptor mappings for spawned Unix ports. OTP's
 # `nouse_stdio` contract puts the command and data pipes on descriptors 3 and
 # 4 while leaving descriptors 0 and 1 inherited. The standard process API

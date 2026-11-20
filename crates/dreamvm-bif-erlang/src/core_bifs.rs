@@ -48,8 +48,6 @@ use crate::zlib_mod::{EosBehavior, ZlibMode};
 // ============================================================================
 
 static NEXT_UNIQUE_INT: AtomicI64 = AtomicI64::new(1);
-static NEXT_MONO_UNIQUE: AtomicI64 = AtomicI64::new(1);
-static LAST_NOW_US: AtomicI64 = AtomicI64::new(0);
 
 pub(crate) fn flatten_iodata_ref(root: CompatTermRef<'_>) -> Option<Vec<u8>> {
     if let Some(bytes) = root.as_aligned_bytes() {
@@ -384,7 +382,7 @@ fn impl_erlang_unique_integer_1<'call>(
         return call.raise(CompatExceptionSpec::Badarg);
     }
     let seq = if monotonic {
-        NEXT_MONO_UNIQUE.fetch_add(1, Ordering::SeqCst)
+        dreamvm_core_heap::clock::next_monotonic_unique()
     } else {
         NEXT_UNIQUE_INT.fetch_add(1, Ordering::Relaxed)
     };
@@ -409,15 +407,7 @@ fn impl_erlang_now_0<'call>(
     call: &mut CompatNativeCall<'call>,
     _args: CompatBifArgs<'call>,
 ) -> CompatOutcome<'call> {
-    let sample = os_system_time_us();
-    let mut prev = LAST_NOW_US.load(Ordering::Relaxed);
-    let chosen = loop {
-        let next = sample.max(prev + 1);
-        match LAST_NOW_US.compare_exchange_weak(prev, next, Ordering::SeqCst, Ordering::Relaxed) {
-            Ok(_) => break next,
-            Err(actual) => prev = actual,
-        }
-    };
+    let chosen = dreamvm_core_heap::clock::erlang_now_us();
     let (mega, secs, micro) = us_to_triple(chosen);
     call.return_built(|b| {
         let m = b.i64(mega)?;

@@ -32,13 +32,40 @@ pub mod bs_match;
 #[forbid(unsafe_code)]
 pub mod clock {
     use std::sync::LazyLock;
-    use std::time::Instant;
+    use std::sync::atomic::{AtomicI64, Ordering};
+    use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
     static CORE_MONOTONIC_EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
+    static NEXT_MONOTONIC_UNIQUE: AtomicI64 = AtomicI64::new(1);
+    static LAST_NOW_US: AtomicI64 = AtomicI64::new(0);
 
     #[inline]
     pub fn core_monotonic_epoch() -> Instant {
         *CORE_MONOTONIC_EPOCH
+    }
+
+    /// The next value of the VM's strictly increasing unique-integer sequence, shared by
+    /// `erlang:unique_integer([monotonic | _])` and the NIF `enif_make_unique_integer`.
+    pub fn next_monotonic_unique() -> i64 {
+        NEXT_MONOTONIC_UNIQUE.fetch_add(1, Ordering::SeqCst)
+    }
+
+    /// `erlang:now/0`'s microseconds since the epoch: the system time, made strictly
+    /// increasing across all callers.
+    pub fn erlang_now_us() -> i64 {
+        let sample = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_micros() as i64)
+            .unwrap_or(0);
+        let mut prev = LAST_NOW_US.load(Ordering::Relaxed);
+        loop {
+            let next = sample.max(prev + 1);
+            match LAST_NOW_US.compare_exchange_weak(prev, next, Ordering::SeqCst, Ordering::Relaxed)
+            {
+                Ok(_) => return next,
+                Err(actual) => prev = actual,
+            }
+        }
     }
 }
 #[forbid(unsafe_code)]

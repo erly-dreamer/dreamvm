@@ -142,6 +142,7 @@ fn classify_host_intercept(
             "erl_prim_loader" => Some(is_host_boot_bif_name("erl_prim_loader", fname, arity)),
             "init" => Some(is_host_boot_bif_name("init", fname, arity)),
             "io" => Some(arity == 0 && fname == "printable_range"),
+            "erl_tracer" => Some(matches!((fname, arity), ("enabled", 3) | ("trace", 5))),
             "net_kernel" => Some(matches!(
                 (fname, arity),
                 ("dflag_unicode_io", 1)
@@ -4293,22 +4294,13 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                 Err(handler_or_out) => handler_or_out.map(Some),
             };
         }
-        if mname == "erts_debug"
+        if mname == "erl_tracer"
             && let Some(kc) = kctx.as_deref_mut()
-            && let Some(is_res) = crate::trace_ops::try_eval_internal_state_bif(
-                env,
-                kc,
-                pc,
-                *reds,
-                fname.as_str(),
-                arity,
-            )
+            && let Some(val) =
+                crate::erl_tracer::try_eval_erl_tracer_bif(env, kc, fname.as_str(), arity)
         {
             *reds = reds.saturating_sub(1);
-            return match is_res {
-                Ok(val) => finish_bif_call_return(env, pc, *reds, val, is_tail, kctx),
-                Err(handler_or_out) => handler_or_out.map(Some),
-            };
+            return finish_bif_call_return(env, pc, *reds, val, is_tail, kctx);
         }
         if mname == "net_kernel"
             && let Some(kc) = kctx.as_deref_mut()
@@ -7104,6 +7096,7 @@ fn eval_load_nif(
             | "os_mon"
             | "net"
             | "prim_socket"
+            | "erl_tracer"
     ) || cur_mod_name
         .as_deref()
         .is_some_and(CoreBifRegistry::has_module_nifs);

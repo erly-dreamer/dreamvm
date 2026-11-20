@@ -16,6 +16,7 @@ pub mod backtrace;
 pub mod beam_ops;
 pub mod cluster;
 mod emulator_log;
+mod erl_tracer;
 pub mod interp;
 pub mod polyglot;
 pub mod programs;

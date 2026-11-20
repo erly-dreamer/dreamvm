@@ -16,6 +16,10 @@ dreamvm-core-actor = { workspace = true, features = ["beam"] }
 dreamvm-etf = { path = "../dreamvm-etf" }
 dreamvm-resources = { path = "../dreamvm-resources" }
 
+
+[target.'cfg(unix)'.dependencies]
+# `erl_tracer:trace/5`'s `cpu_timestamp` reads the thread CPU clock.
+rustix = { workspace = true }
 [dev-dependencies]
 dreamvm-test-toolchain = { path = "../dreamvm-test-toolchain" }
 
