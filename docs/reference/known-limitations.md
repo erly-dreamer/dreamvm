@@ -142,12 +142,11 @@ The Rust SDK is active pre-1.0 work. Important current limits include:
 - multiple embedded VMs share one OS process, allocator, native code, and
   process-wide host facilities. They provide independent VM state and lifecycle,
   not hostile-tenant or crash isolation;
-- filesystem code paths and minimal bundles are load-only unless the embedder
-  names applications with `VmConfig::start_application`; OTP and Elixir
-  runtime profiles start their base applications automatically;
-- graceful shutdown covers registered application masters and the kernel
-  shutdown hook, but detached and unsupervised processes remain the host
-  application's responsibility;
+- a VM starts no OTP application, whatever its code path or runtime bundle,
+  until the embedder names one with `VmConfig::start_application`;
+- graceful shutdown stops the applications `start_application` booted, in
+  reverse order, and supervision trees started from Rust, but detached and
+  unsupervised processes remain the host application's responsibility;
 - Fiber sends and calls support remote pids and `{Name, Node}`, including
   distribution monitor cleanup on replies, cancellation, and node loss.
   With the BEAM engine enabled, `global` and `via` run their normal resolver

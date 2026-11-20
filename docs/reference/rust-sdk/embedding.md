@@ -262,14 +262,30 @@ generations, and runs with either a DREAM-owned or host-lent Tokio runtime.
 
 `RuntimeBundle` selects the code carried by one BEAM-capable VM:
 
-| Constructor | Contents and embedded startup |
+| Constructor | Contents |
 | --- | --- |
-| `RuntimeBundle::minimal(applications)` | Application archives without bundled OTP or Elixir; load-only by default |
-| `RuntimeBundle::otp(otp, applications)` | OTP plus application archives; starts `kernel` and `stdlib` |
-| `RuntimeBundle::elixir(otp, elixir, applications)` | OTP, Elixir, and application archives; also starts `elixir` |
+| `RuntimeBundle::minimal(applications)` | Application archives without bundled OTP or Elixir |
+| `RuntimeBundle::otp(otp, applications)` | OTP plus application archives |
+| `RuntimeBundle::elixir(otp, elixir, applications)` | OTP, Elixir, and application archives |
 
 The selection belongs to `VmConfig`; it is not process-global. Cloned
-bundles share immutable archive bytes.
+bundles share immutable archive bytes. A bundle supplies code and starts
+nothing by itself:
+
+```rust
+use dreamvm_native::prelude::*;
+use dreamvm_native::embed::{ApplicationBundle, RuntimeBundle};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let runtime = RuntimeBundle::minimal(ApplicationBundle::empty());
+    let vm = Vm::start_blocking(VmConfig::new().runtime_bundle(runtime))?;
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+    Ok(())
+}
+```
+
+An application archive enters the bundle through `EmbeddedApplication`, and
+`start_application` names it for boot:
 
 ```rust
 use dreamvm_native::prelude::*;
@@ -307,11 +323,12 @@ same deterministic format and runtime validator as `dreamvm build`. The
 embeds the resulting archive with `include_bytes!`, and proves that only the
 copied executable is needed at runtime.
 
-`Vm::start` runs the selected profile's base applications through the real
-OTP application controller before returning. Additional application archives
-remain loadable but stopped until `start_application` names them. This keeps
-library-only dependencies available without assuming that every bundled
-application should run.
+Whatever the bundle, `Vm::start` boots OTP's application controller only when
+`start_application` names an application: it starts `kernel` and `stdlib`, then
+each named application with `application:ensure_all_started/1`. Bundled
+applications that are not named, including Elixir's, stay loadable but
+stopped. This keeps library-only dependencies available without assuming that
+every bundled application should run.
 
 ## Configure the BEAM environment
 
@@ -625,10 +642,10 @@ Dropping `Vm` stops it without waiting for the drain. The final binary must use 
 
 - An embedded VM does not take part in distribution: it cannot connect to other
   nodes, and VMs in one process do not form a cluster.
-- Filesystem code paths and minimal bundles are load-only unless
-  `start_application` names an application.
-- Embedded application startup supports runtime profiles and ordered
-  `ensure_all_started` requests, not arbitrary release boot scripts.
+- A VM starts no OTP application, whatever its code path or runtime bundle,
+  unless `start_application` names one.
+- Embedded application startup runs ordered `ensure_all_started` requests, not
+  arbitrary release boot scripts.
 - Multiple VMs in one process are not security sandboxes or independent crash
   domains.
 - Graceful shutdown does not promise termination callbacks for arbitrary

@@ -64,8 +64,8 @@ its dependencies. Repeat the flag for several.
 
 **Embedding.** A VM created from Rust starts with an empty code path and starts
 nothing on its own. `VmConfig::start_application("...")` names what should come
-up. The `otp` and `elixir` runtime profiles start their base applications for
-you; the `minimal` profile does not.
+up, after `kernel` and `stdlib`. A runtime bundle's profile chooses which code
+is available; it starts nothing until an application is named.
 
 **Assembly.** `dream.build.toml` embeds applications two ways: a
 `[[beam_projects]]` entry runs Mix, rebar3, or Gleam and captures the
