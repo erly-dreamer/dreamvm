@@ -235,7 +235,8 @@ let reply = fiber.call(&worker, Add { left: 1, right: 2 }, Duration::from_secs(2
 
 `Fiber::call` parks the fiber until the reply arrives, monitors the server,
 and reports `FiberCallError::ServerDown(reason)` with `noproc` or the server's
-exit reason, `Timeout`, or `CallingSelf`, the same cases as `CallError`. A timeout removes the pending reply and monitor; the server
+exit reason, `Timeout`, or `CallingSelf`, the same cases as `CallError`. A
+timeout removes the pending reply and monitor; the server
 keeps any work it already accepted.
 
 ## Choose a destination
@@ -343,6 +344,8 @@ Without `trap_exit(true)`, an abnormal linked exit stops the process.
 Processes that monitor a native process receive the usual `DOWN` when it exits.
 
 Async and thread contexts link, unlink, monitor, and demonitor at run time.
+A typed service's `ServiceContext` monitors and demonitors the same way; its
+monitors end when the service exits.
 These methods queue the effect in the same order as the process's messages and
 return at once:
 

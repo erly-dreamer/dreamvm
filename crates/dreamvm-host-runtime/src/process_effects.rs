@@ -233,3 +233,99 @@ pub(crate) fn read_timer<H: EffectHost>(
         .read_timer(timer)
         .map_err(|_| ProcessEffectError::VmStopped)
 }
+
+/// Monitors a typed service holds. A service turn runs on the scheduler, so
+/// its monitor signals go out at once; the home keeps them to drop each when
+/// its `DOWN` arrives and to demonitor the rest when the service exits, as an
+/// exiting OTP process removes its monitors.
+#[derive(Default)]
+pub(crate) struct ServiceMonitors(std::cell::RefCell<std::collections::HashMap<u64, RawWord>>);
+
+impl ServiceMonitors {
+    /// Sends `effect` from service `observer` and tracks its monitor.
+    pub(crate) fn signal(&self, inner: &CoreNodeInner, observer: RawWord, effect: ProcessEffect) {
+        use dreamvm_core_actor::SignalEnvelope;
+        match effect {
+            ProcessEffect::Monitor {
+                target,
+                monitor_ref,
+            } => {
+                let sent = inner.dir.send_signal(
+                    target,
+                    SignalEnvelope::Monitor {
+                        observer,
+                        monitor_ref,
+                        named_target_atom: 0,
+                    },
+                );
+                if sent {
+                    self.0.borrow_mut().insert(monitor_ref, target);
+                } else {
+                    // OTP delivers an immediate `noproc` DOWN for a dead target.
+                    let _ = inner.dir.send_signal(
+                        observer,
+                        SignalEnvelope::Down {
+                            monitor_ref,
+                            dead_pid: target,
+                            named_target_atom: 0,
+                            reason: dreamvm_core_actor::DetachedTerm::immediate(RawWord::atom(
+                                inner.dir.atom_noproc,
+                            )),
+                        },
+                    );
+                }
+            }
+            ProcessEffect::Demonitor {
+                target,
+                monitor_ref,
+            } => {
+                if self.0.borrow_mut().remove(&monitor_ref).is_some() {
+                    let _ = inner.dir.send_signal(
+                        target,
+                        SignalEnvelope::Demonitor {
+                            observer,
+                            monitor_ref,
+                        },
+                    );
+                }
+            }
+            // Services expose only monitors; links would also need the
+            // actor's link set to propagate the service's own exit.
+            ProcessEffect::Link { .. }
+            | ProcessEffect::Unlink { .. }
+            | ProcessEffect::Exit { .. } => {}
+        }
+    }
+
+    /// Forgets the monitor whose `{'DOWN', Ref, process, _, _}` is `msg`.
+    pub(crate) fn forget_down(&self, heap: &dreamvm_core_heap::RegionOwner, msg: RawWord) {
+        if self.0.borrow().is_empty() || msg.tag() != dreamvm_core_word::TAG_TUPLE {
+            return;
+        }
+        let reference = heap
+            .with_turn_read(msg, |read, word| {
+                let tag = read.tuple_element_1based(word, 1)?;
+                if tag.raw() != RawWord::atom(dreamvm_core_word::ATOM_DOWN) {
+                    return None;
+                }
+                Some(read.tuple_element_1based(word, 2)?.raw())
+            })
+            .flatten();
+        if let Some(id) = reference.and_then(|r| dreamvm_core_actor::read_local_ref_id(heap, r)) {
+            self.0.borrow_mut().remove(&id);
+        }
+    }
+
+    /// Demonitors everything still held by exiting service `observer`.
+    pub(crate) fn release(&self, inner: &CoreNodeInner, observer: RawWord) {
+        for (monitor_ref, target) in self.0.borrow_mut().drain() {
+            let _ = inner.dir.send_signal(
+                target,
+                dreamvm_core_actor::SignalEnvelope::Demonitor {
+                    observer,
+                    monitor_ref,
+                },
+            );
+        }
+    }
+}

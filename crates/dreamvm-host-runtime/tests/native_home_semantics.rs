@@ -675,3 +675,126 @@ fn fiber_apply_errors_carry_the_reason_and_reject_invalid_names() {
         Err(FiberApplyError::InvalidFunctionName { .. })
     ));
 }
+
+// ---------------------------------------------------------------------------
+// Typed services monitor like the other contexts
+// ---------------------------------------------------------------------------
+
+/// `{watch, Pid}` monitors `Pid`; `{unwatch, Pid}` demonitors it.
+struct Watch {
+    keep: bool,
+    pid: Pid,
+}
+
+impl BeamEncode for Watch {
+    fn encode_beam<S: TermSink>(
+        &self,
+        sink: &mut S,
+    ) -> Result<dreamvm_core_word::RawWord, CoreEncodeError> {
+        let tag = atom(if self.keep { "watch" } else { "unwatch" });
+        (tag, self.pid.clone()).encode_beam(sink)
+    }
+}
+
+impl<'a> BeamDecode<'a> for Watch {
+    fn decode_beam<'turn>(
+        dec: &TurnDecoder<'a, 'turn>,
+        word: dreamvm_core_word::BrandWord<'turn>,
+    ) -> Result<Self, CoreDecodeError> {
+        let (tag, pid) = <(Atom, Pid)>::decode_beam(dec, word)?;
+        Ok(Self {
+            keep: tag.as_str() == "watch",
+            pid,
+        })
+    }
+}
+
+/// Reports each `DOWN` it receives with whether its reference was the one
+/// `monitor` returned.
+struct Watcher {
+    monitors: Vec<dreamvm_host_runtime::ProcessMonitor>,
+    downs: mpsc::Sender<(Pid, bool, OwnedTerm)>,
+}
+
+impl TypedGenServer for Watcher {
+    type Calls = NoMessage;
+    type Cast = Watch;
+    type Info = (Atom, Ref, Atom, Pid, OwnedTerm);
+
+    fn handle_cast(
+        &mut self,
+        watch: Watch,
+        context: &mut ServiceContext<'_>,
+    ) -> dreamvm_host_runtime::TypedAction<Self> {
+        if watch.keep {
+            self.monitors
+                .push(context.monitor(&watch.pid).expect("monitor"));
+        } else if let Some(at) = self.monitors.iter().position(|m| m.target() == &watch.pid) {
+            context
+                .demonitor(&self.monitors.remove(at))
+                .expect("demonitor");
+        }
+        dreamvm_host_runtime::TypedAction::Continue
+    }
+
+    fn handle_info(
+        &mut self,
+        (_down, reference, _process, pid, reason): (Atom, Ref, Atom, Pid, OwnedTerm),
+        _context: &mut ServiceContext<'_>,
+    ) -> dreamvm_host_runtime::TypedAction<Self> {
+        let known = self.monitors.iter().any(|m| m.reference() == &reference);
+        let _ = self.downs.send((pid, known, reason));
+        dreamvm_host_runtime::TypedAction::Continue
+    }
+}
+
+#[test]
+fn typed_services_monitor_and_demonitor() {
+    let vm = boot();
+    let node = vm.node();
+    let idle = || {
+        node.spawn_process_blocking(ProcessSpec::thread(|mut ctx| {
+            ctx.ready();
+            let _ = ctx.recv::<OwnedTerm>();
+            Ok(())
+        }))
+        .expect("idle process")
+    };
+    let (tx, rx) = mpsc::channel();
+    let watcher = node
+        .spawn_service_blocking(ServiceSpec::typed(move || Watcher {
+            monitors: Vec::new(),
+            downs: tx.clone(),
+        }))
+        .expect("watcher starts");
+    let watched = idle();
+    let dropped = idle();
+    for (keep, target) in [(true, &watched), (true, &dropped), (false, &dropped)] {
+        watcher
+            .cast_blocking(Watch {
+                keep,
+                pid: target.pid().clone(),
+            })
+            .expect("cast");
+    }
+    // `dropped` was demonitored before it stops; only `watched` reports.
+    dropped.send_blocking(atom("stop")).expect("send");
+    watched.send_blocking(atom("stop")).expect("send");
+    let (pid, known, reason) = rx.recv_timeout(TIMEOUT).expect("DOWN");
+    assert_eq!((&pid, known), (watched.pid(), true));
+    assert_eq!(reason.as_atom(), Some(atom("normal")));
+    // A gone target answers at once with `noproc`.
+    watcher
+        .cast_blocking(Watch {
+            keep: true,
+            pid: watched.pid().clone(),
+        })
+        .expect("cast");
+    let (pid, known, reason) = rx.recv_timeout(TIMEOUT).expect("noproc DOWN");
+    assert_eq!((&pid, known), (watched.pid(), true));
+    assert_eq!(reason.as_atom(), Some(atom("noproc")));
+    assert!(
+        rx.recv_timeout(Duration::from_millis(100)).is_err(),
+        "no DOWN for a demonitor"
+    );
+}

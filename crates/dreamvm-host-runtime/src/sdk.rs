@@ -1551,6 +1551,7 @@ pub struct ServiceContext<'a> {
     raw_pid: RawWord,
     owner: &'a CoreResourceOwner,
     node: &'a Node,
+    monitors: &'a crate::process_effects::ServiceMonitors,
     current_from: Option<ReplyTo>,
 }
 
@@ -1588,63 +1589,10 @@ impl ServiceContext<'_> {
         self.current_from.take()
     }
 
-    /// `erlang:send(To, Msg)`; a message to a dead pid is dropped.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SendError`] for an unregistered name or an unencodable message.
-    pub fn send<M: BeamEncode>(&self, to: impl Into<CoreDest>, msg: M) -> Result<(), SendError> {
-        self.node.core.send(to, &msg)
-    }
-
-    /// Sends `msg` to this service; it arrives after the current callback.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SendError`] if `msg` cannot be encoded or the VM stopped.
-    pub fn send_self<M: BeamEncode>(&self, msg: M) -> Result<(), SendError> {
-        self.node.core.send(CoreDest::RawPid(self.raw_pid), &msg)
-    }
-
-    /// `erlang:send_after(Time, Dest, Msg)`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ProcessEffectError`] if the VM stopped, the destination is
-    /// remote, or `msg` cannot be encoded.
-    pub fn send_after<M: BeamEncode>(
-        &self,
-        to: impl Into<CoreDest>,
-        msg: M,
-        delay: Duration,
-    ) -> Result<Ref, ProcessEffectError> {
-        crate::process_effects::arm_timer(self, to.into(), &msg, delay, false)
-    }
-
-    /// `erlang:start_timer(Time, Dest, Msg)`: delivers `{timeout, TimerRef, Msg}`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ProcessEffectError`] as [`Self::send_after`] does.
-    pub fn start_timer<M: BeamEncode>(
-        &self,
-        to: impl Into<CoreDest>,
-        msg: M,
-        delay: Duration,
-    ) -> Result<Ref, ProcessEffectError> {
-        crate::process_effects::arm_timer(self, to.into(), &msg, delay, true)
-    }
-
-    /// `erlang:cancel_timer(TimerRef)`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ProcessEffectError::ForeignTimer`] for another VM's timer.
-    pub fn cancel_timer(&self, timer: &Ref) -> Result<Option<Duration>, ProcessEffectError> {
-        crate::process_effects::cancel_timer(self, timer)
-    }
-
-    /// `monitor(process, Pid)`: the `DOWN` arrives as an info message.
+    /// `erlang:monitor(process, Pid)`: the service receives
+    /// `{'DOWN', Ref, process, Pid, Reason}` when `pid` exits, or at once with
+    /// `noproc` when it is already gone. The monitor ends when the service
+    /// exits.
     ///
     /// # Errors
     ///
@@ -1653,7 +1601,7 @@ impl ServiceContext<'_> {
         crate::process_effects::monitor(self, pid)
     }
 
-    /// `demonitor(Ref)`.
+    /// `demonitor(Ref)`: removes the monitor. A `DOWN` already in the mailbox stays.
     ///
     /// # Errors
     ///
@@ -1663,8 +1611,6 @@ impl ServiceContext<'_> {
     }
 }
 
-/// A service turn sends its monitor signals directly; the service's own
-/// outbound-monitor set is not tracked, as for raw gen_server callbacks.
 impl crate::process_effects::EffectHost for ServiceContext<'_> {
     fn effect_node(&self) -> &Arc<crate::core_host::homes::CoreNodeInner> {
         &self.node.core.inner
@@ -1675,57 +1621,8 @@ impl crate::process_effects::EffectHost for ServiceContext<'_> {
     }
 
     fn push_effect(&self, effect: dreamvm_core_actor::ProcessEffect) {
-        use dreamvm_core_actor::{ProcessEffect, SignalEnvelope};
-        let inner = &self.node.core.inner;
-        let me = self.raw_pid;
-        match effect {
-            ProcessEffect::Monitor {
-                target,
-                monitor_ref,
-            } => {
-                let signal = SignalEnvelope::Monitor {
-                    observer: me,
-                    monitor_ref,
-                    named_target_atom: 0,
-                };
-                if !inner.dir.send_signal(target, signal) {
-                    // OTP delivers an immediate `noproc` DOWN for a gone target.
-                    let _ = inner.dir.send_signal(
-                        me,
-                        SignalEnvelope::Down {
-                            monitor_ref,
-                            dead_pid: target,
-                            named_target_atom: 0,
-                            reason: DetachedTerm::immediate(RawWord::atom(inner.dir.atom_noproc)),
-                        },
-                    );
-                }
-            }
-            ProcessEffect::Demonitor {
-                target,
-                monitor_ref,
-            } => {
-                let _ = inner.dir.send_signal(
-                    target,
-                    SignalEnvelope::Demonitor {
-                        observer: me,
-                        monitor_ref,
-                    },
-                );
-            }
-            ProcessEffect::Exit { target, reason } => {
-                let _ = inner.dir.send_signal(
-                    target,
-                    SignalEnvelope::Exit {
-                        from: me,
-                        reason,
-                        linked: false,
-                        direct_kill: false,
-                    },
-                );
-            }
-            ProcessEffect::Link { .. } | ProcessEffect::Unlink { .. } => {}
-        }
+        self.monitors
+            .signal(&self.node.core.inner, self.raw_pid, effect);
     }
 }
 
@@ -2089,6 +1986,7 @@ struct TypedGenServerHome<S: TypedGenServer> {
     self_pid: Pid,
     raw_pid: RawWord,
     node: Node,
+    monitors: crate::process_effects::ServiceMonitors,
 }
 
 impl<S: TypedGenServer> TypedGenServerHome<S> {
@@ -2191,6 +2089,7 @@ impl<S: TypedGenServer> Drop for TypedGenServerHome<S> {
                 raw_pid: self.raw_pid,
                 owner: &self.owner,
                 node: &self.node,
+                monitors: &self.monitors,
                 current_from: None,
             };
             // Runs during process teardown on a scheduler thread; a panic here
@@ -2199,6 +2098,7 @@ impl<S: TypedGenServer> Drop for TypedGenServerHome<S> {
                 st.terminate(OwnedTerm::from_atom(Atom::known("shutdown")), &mut ctx);
             }));
         }
+        self.monitors.release(&self.node.core.inner, self.raw_pid);
     }
 }
 
@@ -2214,6 +2114,7 @@ impl<S: TypedGenServer> ServiceHomeObj for TypedGenServerHome<S> {
         _outbound: &mut Vec<(RawWord, DetachedTerm)>,
         _alias_outbound: &mut Vec<(u64, DetachedTerm)>,
     ) -> ServiceTurnStep {
+        self.monitors.forget_down(heap, msg);
         if self.idle_tick(msg) {
             return ServiceTurnStep::YieldMore;
         }
@@ -2304,6 +2205,7 @@ impl<S: TypedGenServer> ServiceHomeObj for TypedGenServerHome<S> {
                                 raw_pid: self_pid,
                                 owner: &self.owner,
                                 node: &self.node,
+                                monitors: &self.monitors,
                                 current_from: Some(reply_to),
                             };
                             if let Some(dispatched) =
@@ -2377,6 +2279,7 @@ impl<S: TypedGenServer> ServiceHomeObj for TypedGenServerHome<S> {
                     raw_pid: self_pid,
                     owner: &self.owner,
                     node: &self.node,
+                    monitors: &self.monitors,
                     current_from: None,
                 };
                 match service.handle_cast(cmsg, &mut ctx) {
@@ -2391,6 +2294,7 @@ impl<S: TypedGenServer> ServiceHomeObj for TypedGenServerHome<S> {
                     raw_pid: self_pid,
                     owner: &self.owner,
                     node: &self.node,
+                    monitors: &self.monitors,
                     current_from: None,
                 };
                 match service.handle_info(imsg, &mut ctx) {
@@ -2441,6 +2345,7 @@ impl<S: TypedGenServer> ServiceHomeObj for TypedGenServerHome<S> {
                 raw_pid: self_pid,
                 owner: &self.owner,
                 node: &self.node,
+                monitors: &self.monitors,
                 current_from: None,
             };
             // gen_server: `try terminate(...) after reply(From, Reply) end`. A
@@ -2891,6 +2796,7 @@ where
             self_pid: seat.self_pid,
             raw_pid: seat.raw_pid,
             node: node.clone(),
+            monitors: crate::process_effects::ServiceMonitors::default(),
         };
         home.arm_hibernate_check();
         Ok(Box::new(home))
