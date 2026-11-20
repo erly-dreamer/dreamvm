@@ -289,6 +289,7 @@ impl RawDeflate {
     /// End the stream once and return zlib's exact status. In particular,
     /// `Z_DATA_ERROR` means the stream was freed before its finish flush.
     /// Drop must not call `deflateEnd` again after this method.
+    #[cfg(test)]
     pub(crate) fn end(mut self) -> DeflateStepStatus {
         self.ended = true;
         let p = self.strm.as_mut_ptr();

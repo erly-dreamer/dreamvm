@@ -2,9 +2,8 @@
 //! `erlang:system_info/1` keys `os_version` / `c_compiler_used`.
 //!
 //! `os:version/0` is defined in OTP as `erlang:system_info(os_version)`, so
-//! the kernel-version triple is authored once here and consumed from both the
-//! BIF surface (`stdlib::bif_os_version_0`) and the `system_info` dispatch in
-//! `dreamvm-interp`.
+//! the kernel-version triple is authored once here and consumed by
+//! `core_bifs` for both `os:version/0` and `erlang:system_info(os_version)`.
 
 /// Parse the leading integer of `s`, splitting on the first `.`.
 ///

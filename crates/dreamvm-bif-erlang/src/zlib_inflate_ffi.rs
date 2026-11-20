@@ -215,6 +215,7 @@ impl RawInflate {
 
     /// End the stream once and return the exact zlib status. Consuming the
     /// owner prevents a codec call after the stream has been freed.
+    #[cfg(test)]
     pub(crate) fn end(mut self) -> InflateStatus {
         self.ended = true;
         let p = self.strm.as_mut_ptr();

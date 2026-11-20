@@ -207,7 +207,6 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use dreamvm_bif_traits::{BifArgs, ExceptionSpec, NativeCall, NativeOutcome};
 use fancy_regex::{Captures, Regex};
 
 /// Opt-in libpcre2 backend for the C-only `re` tail (`c-pcre2` feature, default
@@ -241,14 +240,6 @@ impl Engine {
             Engine::Fancy(r) => r.captures_len().saturating_sub(1) as i64,
             #[cfg(feature = "c-pcre2")]
             Engine::Pcre2(p) => p.nsub(),
-        }
-    }
-
-    pub(crate) fn unicode(&self, fallback: bool) -> bool {
-        match self {
-            Self::Fancy(_) => fallback,
-            #[cfg(feature = "c-pcre2")]
-            Self::Pcre2(program) => program.unicode(),
         }
     }
 
@@ -1922,205 +1913,9 @@ fn resolve_named_capture<'t>(
         .find_map(|index| caps.get(index))
 }
 
-/// Return a binary naming the selected regex backend. Pinned OTP delegates
-/// `re:version/0` to a PCRE2 NIF and reports its own PCRE2 release. DREAM's
-/// default regex backend is fancy-regex, so this preserves the existing
-/// backend-identifying result. The corpus records the OTP string divergence
-/// until the selected backend can provide PCRE2 parity.
-
-#[dreamvm_bif_macro::bif(module = "re", name = "version", arity = 0, cost = 1)]
-pub fn bif_re_version_0_selected<'call>(
-    call: &mut NativeCall<'call>,
-    args: BifArgs<'call>,
-) -> NativeOutcome<'call> {
-    const VERSION_STRING: &[u8] = b"fancy-regex-0.18.0 (PCRE-subset/Rust)";
-    let mut bytes = Vec::new();
-    if bytes.try_reserve_exact(VERSION_STRING.len()).is_err() {
-        return call
-            .raise(ExceptionSpec::SystemLimit)
-            .expect("one regex version call installs one exception terminal");
-    }
-    bytes.extend_from_slice(VERSION_STRING);
-    match call.return_binary(args, bytes) {
-        Ok(outcome) => outcome,
-        Err(rejection) => call
-            .raise(crate::arith::selected_install_exception(rejection))
-            .expect("one regex version call installs one exception terminal"),
-    }
-}
-
-// ---------------------------------------------------------------------------
-// re:inspect/2 -- introspect compiled regex; needed by Elixir.Regex.
-// ---------------------------------------------------------------------------
-
-/// Compile a pattern into a VM-local magic reference, or return a compile error.
-///
-/// The compiled program remains usable while any term or running operation
-/// retains its payload. A same-VM ETF round trip recovers a live program;
-/// foreign or expired serialized references raise `badarg` when used.
-
-#[dreamvm_bif_macro::bif(module = "re", name = "compile", arity = 1, cost = 10)]
-pub fn bif_re_compile_1_selected<'call>(
-    call: &mut NativeCall<'call>,
-    args: BifArgs<'call>,
-) -> NativeOutcome<'call> {
-    selected::start(selected::Operation::Compile, call, args)
-}
-
-/// Compile a pattern under the supplied options. The `export` option returns
-/// source and option metadata that `re:import/1` recompiles on this backend.
-/// Invalid options raise `badarg`; invalid patterns return `{error, Reason}`.
-
-#[dreamvm_bif_macro::bif(module = "re", name = "compile", arity = 2, cost = 10)]
-pub fn bif_re_compile_2_selected<'call>(
-    call: &mut NativeCall<'call>,
-    args: BifArgs<'call>,
-) -> NativeOutcome<'call> {
-    selected::start(selected::Operation::Compile, call, args)
-}
-
-/// Import exported source into a new compiled program in the current VM.
-/// Invalid exports or patterns raise `badarg`. This backend recompiles source
-/// and options instead of decoding another engine's native program image.
-
-#[dreamvm_bif_macro::bif(module = "re", name = "import", arity = 1, cost = 10)]
-pub fn bif_re_import_1_selected<'call>(
-    call: &mut NativeCall<'call>,
-    args: BifArgs<'call>,
-) -> NativeOutcome<'call> {
-    selected::start(selected::Operation::Import, call, args)
-}
-
-/// Match a subject against source or a live compiled pattern. Offsets refer to
-/// original subject bytes. Compiled Unicode metadata controls charlist input;
-/// byte-mode patterns interpret every subject byte independently.
-
-#[dreamvm_bif_macro::bif(module = "re", name = "run", arity = 2, cost = 1)]
-pub fn bif_re_run_2_selected<'call>(
-    call: &mut NativeCall<'call>,
-    args: BifArgs<'call>,
-) -> NativeOutcome<'call> {
-    selected::start(selected::Operation::Run, call, args)
-}
-
-/// Match with capture, offset and global options. `re:replace` and `re:split`
-/// execute the loaded OTP wrappers and consume this same matching boundary.
-/// Global matching enters the loaded `re:grun/3` helper, which calls the same
-/// single-match engine for each step. Input and result construction yield in
-/// bounded slices; engine work runs in the runtime's blocking worker pool.
-/// A runtime is required for engine work.
-
-#[dreamvm_bif_macro::bif(module = "re", name = "run", arity = 3, cost = 1)]
-pub fn bif_re_run_3_selected<'call>(
-    call: &mut NativeCall<'call>,
-    args: BifArgs<'call>,
-) -> NativeOutcome<'call> {
-    selected::start(selected::Operation::Run, call, args)
-}
-
-/// Match one step of OTP's existing global matching wrapper. `FirstCall`
-/// must be a boolean describing the wrapper's subject validation state.
-/// Invalid booleans or options raise `badarg`; matching uses the same live
-/// compiled program as `re:run/3`.
-
-#[dreamvm_bif_macro::bif(module = "re", name = "internal_run", arity = 4, cost = 1)]
-pub fn bif_re_internal_run_4_selected<'call>(
-    call: &mut NativeCall<'call>,
-    args: BifArgs<'call>,
-) -> NativeOutcome<'call> {
-    selected::start(selected::Operation::InternalRun, call, args)
-}
-
-/// Return `{namelist, Names}` for a live compiled pattern. Names are binaries
-/// sorted by name; other keys, ordinary references and foreign capabilities
-/// raise `badarg`.
-
-#[dreamvm_bif_macro::bif(module = "re", name = "inspect", arity = 2, cost = 1)]
-pub fn bif_re_inspect_2_selected<'call>(
-    call: &mut NativeCall<'call>,
-    args: BifArgs<'call>,
-) -> NativeOutcome<'call> {
-    selected::start(selected::Operation::Inspect, call, args)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn selected_registry_program() -> Arc<CompiledRegex> {
-        let flags = CompileFlags::default();
-        let source = "(?<letter>a)".to_owned();
-        let engine =
-            compile_engine(&source, &flags).unwrap_or_else(|_| panic!("fixture pattern compiles"));
-        CompiledRegex::new(engine, source, flags)
-    }
-
-    fn selected_registry_reference(domain: &dreamvm_term::VmIdentityDomain) -> dreamvm_term::Ref {
-        domain
-            .mint_magic_ref(dreamvm_term::magic_ref_counter_words(
-                dreamvm_term::next_ref_counter(),
-            ))
-            .expect("fixture magic words are valid")
-    }
-
-    #[test]
-    fn selected_regex_recovery_retains_only_live_payloads() {
-        let domain = dreamvm_term::VmIdentityDomain::new();
-        let registry = crate::regex_registry::RegexRegistry::with_identity(&domain);
-        let reference = selected_registry_reference(&domain);
-        let program = selected_registry_program();
-        let observed = Arc::downgrade(&program);
-        let payload = registry
-            .prepare_selected(reference.clone(), program)
-            .expect("fixture registry has capacity");
-        let recovered = domain
-            .recover_magic_reference(&reference)
-            .expect("live payload recovers");
-        drop(payload);
-        assert!(observed.upgrade().is_some());
-        assert!(domain.recover_magic_reference(&reference).is_some());
-        drop(recovered);
-        assert!(observed.upgrade().is_none());
-        assert!(domain.recover_magic_reference(&reference).is_none());
-    }
-
-    #[test]
-    fn selected_regex_payload_requires_its_own_vm_registry() {
-        let domain = dreamvm_term::VmIdentityDomain::new();
-        let other_domain = dreamvm_term::VmIdentityDomain::new();
-        let registry = crate::regex_registry::RegexRegistry::with_identity(&domain);
-        let other = crate::regex_registry::RegexRegistry::with_identity(&other_domain);
-        let reference = selected_registry_reference(&domain);
-        let payload = registry
-            .prepare_selected(reference.clone(), selected_registry_program())
-            .expect("fixture registry has capacity");
-        let handle = payload
-            .downcast_ref::<crate::regex_registry::SelectedRegexHandle>()
-            .expect("producer installs the exact typed handle");
-        assert_eq!(handle.reference(), &reference);
-        assert!(handle.program_in(&registry).is_some());
-        assert!(handle.program_in(&other).is_none());
-        assert!(other_domain.recover_magic_reference(&reference).is_none());
-    }
-
-    #[test]
-    fn rejected_selected_regex_build_retires_unpublished_payload() {
-        let domain = dreamvm_term::VmIdentityDomain::new();
-        let registry = crate::regex_registry::RegexRegistry::with_identity(&domain);
-        let reference = selected_registry_reference(&domain);
-        let program = selected_registry_program();
-        let observed = Arc::downgrade(&program);
-        let payload = registry
-            .prepare_selected(reference.clone(), program)
-            .expect("fixture registry has capacity");
-        let rejected = dreamvm_term::PreparedTermBuildPlan::build(0, |builder, _| {
-            builder.magic_reference(reference.clone(), payload)?;
-            Err(dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm)
-        });
-        assert!(rejected.is_err());
-        assert!(observed.upgrade().is_none());
-        assert!(domain.recover_magic_reference(&reference).is_none());
-    }
 
     // -----------------------------------------------------------------------
     // F1 -- \Q...\E quotation block handling (translate_quote_blocks)

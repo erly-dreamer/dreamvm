@@ -513,9 +513,8 @@ oracle_tag = "process_bif"
 #   1> erlang:function_exported(erlang, '+', 2). -> true
 #   2> erlang:function_exported(no_such_module, no_such_function, 99). -> false
 #
-# DREAM: BIFs in BIF_REGISTRY and PROCESS_BIF_REGISTRY are always exported
-# (they are the erts_is_builtin set). User-module lookup deferred to B2
-# (dreamvm-code-server).
+# DREAM: built-ins in `CANONICAL_BIFS` and loaded exports in `dreamvm-core-code`
+# satisfy `erlang:function_exported/3`.
 #
 # OTP source: erts/emulator/beam/bif.c function_exported_3 (line ~4400).
 

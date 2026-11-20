@@ -9,27 +9,7 @@ description = "DREAM's Erlang, zlib, re, binary, and runtime-support BIF impleme
 
 [features]
 default = []
-
-# Private owning-crate consumer for the selected Unicode conversion window.
-unicode-borrowed-window-consumer = []
-
-# Private normal-library workload; the scheduler support is a dev dependency.
-prim-buffer-write-bench = ["dreamvm-sched/prim-buffer-write-bench"]
-
-# Private real-BEAM call-profile admission workload. It must build without
-# `test-observability`, so a workspace-unified build skips it.
-call-profile-admission-bench = []
-
-# Compile exact-site native-boundary phase observations for focused maintainer
-# probes. Normal BIF builds omit both the dependency and recording calls.
-test-observability = [
-    "dep:dreamvm-native-code",
-    "dreamvm-native-code/test-observability",
-]
-
-# Forward the optional arena-backed term representation through the runtime
-# types used by BIFs. The safe representation remains the default.
-
+test-observability = []
 # Use PCRE2 for pattern features that the default pure-Rust backend cannot
 # represent faithfully, including recursion, subroutine calls, duplicate names,
 # and several newline modes. The safe `pcre2` wrapper contains the FFI; see ADR
@@ -37,127 +17,36 @@ test-observability = [
 c-pcre2 = ["dep:pcre2"]
 
 [dependencies]
-# Optional PCRE2 backend. Default builds do not link it.
 pcre2 = { version = "0.2", optional = true }
-aho-corasick = { workspace = true }
-memchr = { workspace = true }
+adler = { workspace = true }
 chrono = { workspace = true }
 crc32fast = { workspace = true }
-erly-beam-format = { workspace = true }
-flate2 = { workspace = true }
-# Raw C `z_stream` access for stateful zlib streams, isolated in
-# `zlib_deflate_ffi.rs` and `zlib_inflate_ffi.rs`.
-# `zlib:deflateParams/3` must change the
-# compression level/strategy on a LIVE stream so the pre- and post-change
-# chunks form ONE inflatable stream (OTP's NIF calls the live `deflateParams`).
-# Selected inflate keeps OTP's exact `inflateInit2` window and framing modes.
-# No safe wrapper exists: flate2's `Compress::set_level` over the C `zlib`
-# backend returns `Z_STREAM_ERROR` (next_out is NULL after `compress_vec`), and
-# flate2's pure-Rust `zlib-rs` backend is NOT byte-identical to OTP's zlib (it
-# diverges on larger inputs -- proven against the byte-exact oracle), which
-# would break `compress`/`gzip`/`zip` byte identity. This is the same C zlib
-# flate2's `zlib` feature already links, so streaming deflate
-# output stays byte-identical to OTP. Necessary-FFI unsafe per ADR 0021
-# (isolated to one module behind `#[allow(unsafe_code)]`), NOT perf-unsafe
-# (ADR 0009). Mirrors `dreamvm-bif-inet`'s `raw_sockopt.rs` libc pattern.
-# `default-features = false` matches flate2's own libz-sys spec exactly so
-# feature-unification yields ONE libz-sys build == the zlib flate2 already
-# links == OTP-byte-identical.
-libz-sys = { version = "1", default-features = false }
-# Host `wcwidth(3)` + `setlocale(LC_CTYPE, "")` for the `prim_tty:wcwidth/1`
-# BIF, used only by `wcwidth_ffi.rs`. OTP's `wcwidth_nif` calls the system libc
-# `wcwidth` so column math matches the host's glibc tables; no safe Rust wrapper
-# exposes `wcwidth(3)`. Necessary-FFI unsafe per ADR 0021 (this module behind
-# `#[allow(unsafe_code)]`), NOT perf-unsafe (ADR 0009). Mirrors
-# `dreamvm-bif-inet`'s `raw_sockopt.rs` libc pattern.
-# Also supplies host mktime/gmtime_r for OTP-compatible local calendar
-# conversion in the isolated time_calendar_ffi module.
-# Also supplies TIOCSTI in display_string_ffi, the isolated ADR 0021 terminal
-# input operation for which std/rustix and existing safe dependencies have no wrapper.
-libc = "0.2"
-dreamvm-atom-table = { path = "../dreamvm-atom-table" }
-dreamvm-bif-file = { path = "../dreamvm-bif-file" }
-dreamvm-bif-macro = { path = "../dreamvm-bif-macro" }
 dreamvm-core-bif = { workspace = true }
 dreamvm-core-code = { workspace = true }
 dreamvm-core-heap = { workspace = true }
 dreamvm-core-word = { workspace = true }
-inventory = { workspace = true }
-libm = { workspace = true }
-rustc-hash = { workspace = true }
-sha2 = { workspace = true }
-smallvec = { version = "1", features = ["union"] }
-thiserror = { workspace = true }
-dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }
-dreamvm-error = { path = "../dreamvm-error" }
-dreamvm-gc = { path = "../dreamvm-gc" }
-dreamvm-native-code = { path = "../dreamvm-native-code", optional = true }
-dreamvm-etf = { path = "../dreamvm-etf" }
-dreamvm-loader = { path = "../dreamvm-loader" }
-dreamvm-process = { path = "../dreamvm-process" }
-dreamvm-messaging = { path = "../dreamvm-messaging" }
-dreamvm-alloc = { path = "../dreamvm-alloc" }
-dreamvm-resources = { path = "../dreamvm-resources" }
-dreamvm-term = { path = "../dreamvm-term" }
-dreamvm-timer = { path = "../dreamvm-timer" }
-dreamvm-trace = { path = "../dreamvm-trace" }
-erly-etf = { workspace = true }
-erly-file-host-core = { workspace = true }
-erly-io-lib = { workspace = true }
+erly-beam-format = { workspace = true }
 erly-symbols = { workspace = true }
-num-bigint = { workspace = true }
-num-traits = { workspace = true }
-md-5 = { workspace = true }
-adler = { workspace = true }
-regex = { workspace = true }
 fancy-regex = { workspace = true }
+flate2 = { workspace = true }
+inventory = { workspace = true }
+# Raw C `z_stream` access for stateful zlib streams, isolated in
+# `zlib_deflate_ffi.rs` and `zlib_inflate_ffi.rs` (ADR 0021).
+libz-sys = { version = "1", default-features = false }
+libc = "0.2"
 rustix = { workspace = true }
-tokio = { workspace = true }
-tracing = { workspace = true }
-
-[target.'cfg(unix)'.dependencies]
-signal-hook = { workspace = true }
 
 [dev-dependencies]
-criterion = { workspace = true }
-dreamvm-code-server = { path = "../dreamvm-code-server" }
-dreamvm-etf = { path = "../dreamvm-etf" }
-dreamvm-ir = { path = "../dreamvm-ir" }
-dreamvm-sched = { path = "../dreamvm-sched" }
-dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
-dreamvm-test-harness = { path = "../dreamvm-test-harness", default-features = false, features = ["runtime"] }
 dreamvm-test-toolchain = { path = "../dreamvm-test-toolchain" }
-futures-util = { workspace = true }
 serde = { workspace = true }
-tempfile = { workspace = true }
 toml = { workspace = true }
 
-[[bench]]
-name = "bif_dispatch"
-harness = false
-
-[[bench]]
-name = "prim_buffer_write"
-harness = false
-required-features = ["prim-buffer-write-bench"]
-
-[[bench]]
-name = "unicode_borrowed_window_consumer"
-harness = false
-required-features = ["unicode-borrowed-window-consumer"]
-
-[[bench]]
-name = "selected_call_profile_admission"
-harness = false
-required-features = ["call-profile-admission-bench"]
-
 # The workspace default is `unsafe_code = "forbid"`. This crate needs narrow
-# necessary-FFI blocks for live zlib state, host wcwidth, and host math erf/erfc
-# parity (ADR 0021). `forbid` cannot be overridden by a module `#[allow]`, so
-# inline the workspace lint set with `unsafe_code = "deny"`, then open it for the
-# audited modules (`zlib_deflate_ffi`, `wcwidth_ffi`, `math_libm_ffi`) with
-# `#[allow(unsafe_code)]`. Keep in sync with
-# `[workspace.lints.rust]` in the root Cargo.toml.
+# necessary-FFI blocks for live zlib deflate/inflate stream state (ADR 0021).
+# Keep the workspace lint set at `unsafe_code = "deny"` and open it only inside
+# those two audited modules (`zlib_deflate_ffi`, `zlib_inflate_ffi`) with
+# `#![allow(unsafe_code)]`.
+# Keep in sync with `[workspace.lints.rust]` in the root Cargo.toml.
 [lints.rust]
 unsafe_code = "deny"
 missing_docs = "warn"
@@ -167,9 +56,6 @@ unexpected_cfgs = { level = "warn", check-cfg = [
     'cfg(loom)',
 ] }
 
-# `[lints.rust]` above opts this crate out of `[lints] workspace = true`
-# entirely, so `[workspace.lints.clippy]` needs the same manual mirror. Keep
-# in sync with `[workspace.lints.clippy]` in the root Cargo.toml.
 [lints.clippy]
 missing_errors_doc = "warn"
 missing_panics_doc = "warn"

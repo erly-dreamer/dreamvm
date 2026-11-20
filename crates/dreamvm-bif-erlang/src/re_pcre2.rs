@@ -50,7 +50,7 @@ use super::{
 /// variant of [`super::Engine`]). Precomputes the sorted name list and a
 /// name->group-index map so `{capture, all_names}` / named-group capture specs
 /// and `re:inspect(MP, namelist)` resolve without re-walking PCRE2's name table.
-pub(super) struct Pcre2Program {
+pub(crate) struct Pcre2Program {
     regex: Regex,
     /// Named groups in the SORTED order OTP/PCRE2 reports (`re:inspect` namelist,
     /// `{capture, all_names}`); PCRE2 stores its name table sorted.
@@ -78,6 +78,7 @@ impl Pcre2Program {
     pub(super) fn sorted_names(&self) -> &[String] {
         &self.sorted_names
     }
+    #[cfg(test)]
     pub(super) fn unicode(&self) -> bool {
         self.unicode
     }

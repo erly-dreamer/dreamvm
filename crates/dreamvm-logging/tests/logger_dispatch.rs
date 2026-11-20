@@ -43,10 +43,12 @@ fn emit_log_event_bif_reaches_ring_buffer() {
     let rec = cluster
         .completed_record(pid)
         .expect("logger_calls completed");
-    assert_eq!(
-        rec.normal_return,
-        Some(DetachedTerm::Immediate(RawWord::atom(ATOM_OK))),
-        "dreamvm_internal:emit_log_event/1 must return ok"
+    assert!(
+        matches!(
+            rec.normal_return,
+            Some(DetachedTerm::Immediate(w)) if w == RawWord::atom(ATOM_OK)
+        ),
+        "dreamvm_internal:emit_log_event/1 must return ok, got {rec:?}"
     );
 
     let after = dreamvm_logging::recent_events()

@@ -13,14 +13,5 @@ dreamvm-core-heap = { workspace = true }
 dreamvm-core-word = { workspace = true }
 inventory = { workspace = true }
 
-[dev-dependencies]
-dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang" }
-dreamvm-bif-lists = { path = "../dreamvm-bif-lists" }
-dreamvm-core-code = { workspace = true }
-dreamvm-core-exec = { workspace = true }
-dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
-dreamvm-test-harness = { path = "../dreamvm-test-harness", default-features = false }
-erly-etf = { workspace = true }
-
 [lints]
 workspace = true

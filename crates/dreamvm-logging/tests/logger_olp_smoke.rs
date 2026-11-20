@@ -49,9 +49,11 @@ fn run_probe(fun_name: &str) {
     let rec = cluster
         .completed_record(pid)
         .unwrap_or_else(|| panic!("{fun_name} must complete"));
-    assert_eq!(
-        rec.normal_return,
-        Some(DetachedTerm::Immediate(RawWord::atom(ATOM_OK))),
+    assert!(
+        matches!(
+            rec.normal_return,
+            Some(DetachedTerm::Immediate(w)) if w == RawWord::atom(ATOM_OK)
+        ),
         "logger_olp_probe:{fun_name}/0 must return ok, got {rec:?}"
     );
 }

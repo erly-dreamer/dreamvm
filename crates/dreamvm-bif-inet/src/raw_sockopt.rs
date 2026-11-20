@@ -48,7 +48,12 @@ pub(crate) fn sendto_local_address(path: &[u8]) -> Option<socket2::SockAddr> {
 }
 
 /// Apply an arbitrary byte payload via `setsockopt(2)`.
-pub(crate) fn raw_setsockopt(fd: impl AsFd, level: i32, optname: i32, val: &[u8]) -> io::Result<()> {
+pub(crate) fn raw_setsockopt(
+    fd: impl AsFd,
+    level: i32,
+    optname: i32,
+    val: &[u8],
+) -> io::Result<()> {
     raw_setsockopt_ordinal(fd.as_fd().as_raw_fd(), level, optname, val)
 }
 
