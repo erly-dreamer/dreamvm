@@ -490,17 +490,24 @@ impl Drop for PendingRequest {
     }
 }
 
+/// Wakes an async home's actor: an outside waker (a Tokio timer or I/O
+/// readiness) asks the actor's scheduler to poll the future again.
 struct AsyncTaskWaker {
-    woken: AtomicBool,
+    dir: Arc<crate::kernel::PidSlotDirectory>,
+    /// The actor's pid word; it follows [`AsyncFutureHome::set_pid`].
+    pid: AtomicU64,
 }
 
 impl Wake for AsyncTaskWaker {
     fn wake(self: Arc<Self>) {
-        self.woken.store(true, Ordering::Release);
+        self.wake_by_ref();
     }
 
     fn wake_by_ref(self: &Arc<Self>) {
-        self.woken.store(true, Ordering::Release);
+        let _ = self.dir.send_signal(
+            RawWord(self.pid.load(Ordering::Acquire)),
+            crate::kernel::SignalEnvelope::PollHome,
+        );
     }
 }
 
@@ -737,7 +744,7 @@ pub struct AsyncFutureHome {
 }
 
 impl AsyncFutureHome {
-    pub fn new<F, Fut>(pid: RawWord, factory: F) -> Self
+    pub fn new<F, Fut>(pid: RawWord, dir: Arc<crate::kernel::PidSlotDirectory>, factory: F) -> Self
     where
         F: FnOnce(AsyncHandle) -> Fut,
         Fut: Future<Output = RawWord> + Send + 'static,
@@ -759,7 +766,8 @@ impl AsyncFutureHome {
         Self {
             future: fut,
             waker_state: Arc::new(AsyncTaskWaker {
-                woken: AtomicBool::new(true),
+                dir,
+                pid: AtomicU64::new(pid.0),
             }),
             shared,
             retired_sink,
@@ -769,6 +777,7 @@ impl AsyncFutureHome {
     }
 
     pub fn set_pid(&mut self, pid: RawWord) {
+        self.waker_state.pid.store(pid.0, Ordering::Release);
         self.shared.lock().unwrap().self_pid = pid;
     }
 

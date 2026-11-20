@@ -127,6 +127,9 @@ pub enum CoreBootError {
     /// Invalid node name (exceeds OTP's 255-character atom cap).
     #[error("invalid node name '{0}'")]
     InvalidNodeName(String),
+    /// The VM's own Tokio runtime could not start.
+    #[error("Tokio runtime failed to start: {0}")]
+    TokioRuntime(#[source] std::io::Error),
     /// `.beam` module failed validation or translation during boot (`feature = "beam"`).
     #[cfg(feature = "beam")]
     #[error("failed to load .beam module: {0:?}")]
@@ -760,6 +763,8 @@ pub(crate) struct CoreNodeInner {
     pub(crate) stopped: AtomicBool,
     pub(crate) wake_queue: Arc<FiberWakeQueue>,
     pub(crate) timers: Arc<HostTimerService>,
+    /// The Tokio runtime async and thread process bodies run inside.
+    pub(crate) tokio: tokio::runtime::Handle,
     /// `i64::MIN` until the VM halts itself.
     pub(crate) halt_status: std::sync::atomic::AtomicI64,
     #[cfg(feature = "beam")]
@@ -1553,6 +1558,24 @@ impl CoreThreadCtx<'_> {
             };
             node.eval_beam_blocking(module, function, args, timeout)
         }
+    }
+}
+
+/// Polls `future` inside the VM's Tokio runtime, so Tokio timers, I/O, and
+/// `spawn` work in an async process body. Their wakeups reschedule the actor
+/// through the waker it polls with; BEAM actors never pay for this.
+struct EnterTokio<F> {
+    handle: tokio::runtime::Handle,
+    future: Pin<Box<F>>,
+}
+
+impl<F: Future> Future for EnterTokio<F> {
+    type Output = F::Output;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<F::Output> {
+        let this = self.get_mut();
+        let _entered = this.handle.enter();
+        this.future.as_mut().poll(cx)
     }
 }
 
@@ -3321,6 +3344,7 @@ impl CoreNode {
         let raw_pid = match spec.kind {
             CoreProcessSpecKind::Async(factory) => {
                 let inner_c = Arc::clone(&self.inner);
+                let tokio_handle = self.inner.tokio.clone();
                 match &self.inner.backend {
                     #[cfg(feature = "beam")]
                     CorePoolBackend::Beam(mtx) => {
@@ -3343,9 +3367,12 @@ impl CoreNode {
                                 inner: inner_c,
                                 owner,
                             };
-                            async move {
-                                let _keep = drop_guard;
-                                factory(ctx).await
+                            EnterTokio {
+                                handle: tokio_handle,
+                                future: Box::pin(async move {
+                                    let _keep = drop_guard;
+                                    factory(ctx).await
+                                }),
                             }
                         })
                     }
@@ -3369,9 +3396,12 @@ impl CoreNode {
                                 inner: inner_c,
                                 owner,
                             };
-                            async move {
-                                let _keep = drop_guard;
-                                factory(ctx).await
+                            EnterTokio {
+                                handle: tokio_handle,
+                                future: Box::pin(async move {
+                                    let _keep = drop_guard;
+                                    factory(ctx).await
+                                }),
                             }
                         })
                     }
@@ -3399,6 +3429,7 @@ impl CoreNode {
                                     pid: cpid,
                                 };
                                 let panic_atom = inner_c.atoms.intern("rust_panic");
+                                let _tokio = inner_c.tokio.enter();
                                 let mut wrapped = CoreThreadCtx {
                                     raw_ctx: tctx,
                                     inner: Arc::clone(&inner_c),
@@ -3443,6 +3474,7 @@ impl CoreNode {
                                     owners: Arc::clone(&inner_c.owners),
                                     pid: cpid,
                                 };
+                                let _tokio = inner_c.tokio.enter();
                                 let mut wrapped = CoreThreadCtx {
                                     raw_ctx: tctx,
                                     inner: Arc::clone(&inner_c),
@@ -3970,6 +4002,7 @@ pub struct CoreVmConfig {
     env_store: EnvStore,
     process_limit: dreamvm_core_actor::ProcessLimit,
     atom_limit: dreamvm_core_word::AtomLimit,
+    tokio_handle: Option<tokio::runtime::Handle>,
     #[cfg(feature = "beam")]
     beam_modules: Vec<Vec<u8>>,
     #[cfg(feature = "beam")]
@@ -3997,6 +4030,7 @@ impl CoreVmConfig {
             env_store: EnvStore::from_host(),
             process_limit: dreamvm_core_actor::ProcessLimit::DEFAULT,
             atom_limit: dreamvm_core_word::AtomLimit::DEFAULT,
+            tokio_handle: None,
             #[cfg(feature = "beam")]
             beam_modules: Vec::new(),
             #[cfg(feature = "beam")]
@@ -4049,6 +4083,14 @@ impl CoreVmConfig {
     #[must_use]
     pub const fn drain_timeout(mut self, timeout: Duration) -> Self {
         self.drain_timeout = timeout;
+        self
+    }
+
+    /// Lends a Tokio runtime to async and thread process bodies instead of the
+    /// VM creating its own.
+    #[must_use]
+    pub fn tokio_handle(mut self, handle: tokio::runtime::Handle) -> Self {
+        self.tokio_handle = Some(handle);
         self
     }
 
@@ -4592,6 +4634,25 @@ pub struct AttachedVm {
 pub struct CoreVm {
     node: CoreNode,
     drain_timeout: Duration,
+    /// The Tokio runtime this VM created, when the host lent none.
+    tokio_runtime: Option<tokio::runtime::Runtime>,
+}
+
+/// The lent Tokio handle, or a small multi-thread runtime the VM owns, whose
+/// threads drive Tokio timers and I/O for async process bodies.
+fn vm_tokio(
+    lent: Option<tokio::runtime::Handle>,
+) -> Result<(tokio::runtime::Handle, Option<tokio::runtime::Runtime>), CoreBootError> {
+    if let Some(handle) = lent {
+        return Ok((handle, None));
+    }
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .thread_name("dream-tokio")
+        .enable_all()
+        .build()
+        .map_err(CoreBootError::TokioRuntime)?;
+    Ok((runtime.handle().clone(), Some(runtime)))
 }
 
 impl CoreVm {
@@ -4609,6 +4670,7 @@ impl CoreVm {
             .unwrap_or_else(|_| NodeName::from_atom(Atom::known("nonode@nohost")).expect("valid"));
 
         let atoms = Arc::new(AtomTable::with_limit(config.atom_limit));
+        let (tokio_handle, tokio_runtime) = vm_tokio(config.tokio_handle.clone())?;
         let nodes = Arc::new(NodeIdentityTable::new());
         let owners = Arc::new(CoreResourceOwnerRegistry::new());
         let env_store = Arc::new(config.env_store);
@@ -4939,6 +5001,7 @@ impl CoreVm {
             wake_queue,
             timers,
             halt_status: std::sync::atomic::AtomicI64::new(i64::MIN),
+            tokio: tokio_handle.clone(),
             #[cfg(feature = "beam")]
             code_server: cs_arc,
             #[cfg(feature = "beam")]
@@ -4955,6 +5018,7 @@ impl CoreVm {
         Ok(Self {
             node: CoreNode { inner },
             drain_timeout: config.drain_timeout,
+            tokio_runtime,
         })
     }
 
@@ -4967,6 +5031,7 @@ impl CoreVm {
             .unwrap_or_else(|_| NodeName::from_atom(Atom::known("nonode@nohost")).expect("valid"));
 
         let atoms = Arc::new(AtomTable::with_limit(config.atom_limit));
+        let (tokio_handle, tokio_runtime) = vm_tokio(config.tokio_handle.clone())?;
         let nodes = Arc::new(NodeIdentityTable::new());
         let resources = Arc::new(SharedColdResourceTable::new());
         let owners = Arc::new(CoreResourceOwnerRegistry::new());
@@ -5003,6 +5068,7 @@ impl CoreVm {
             wake_queue,
             timers,
             halt_status: std::sync::atomic::AtomicI64::new(i64::MIN),
+            tokio: tokio_handle.clone(),
             #[cfg(feature = "beam")]
             code_server: None,
             #[cfg(feature = "beam")]
@@ -5019,6 +5085,7 @@ impl CoreVm {
         Ok(Self {
             node: CoreNode { inner },
             drain_timeout: config.drain_timeout,
+            tokio_runtime,
         })
     }
 
@@ -5032,6 +5099,7 @@ impl CoreVm {
     #[cfg(feature = "beam")]
     pub fn attach(vm: AttachedVm) -> Result<Self, CoreBootError> {
         let config = CoreVmConfig::new();
+        let (tokio_handle, tokio_runtime) = vm_tokio(None)?;
         let node_atom = Atom::from_utf8(vm.node_name.as_bytes())
             .map_err(|_| CoreBootError::InvalidNodeName(vm.node_name.clone()))?;
         let node_name_obj = NodeName::from_atom(node_atom.clone())
@@ -5058,6 +5126,7 @@ impl CoreVm {
             wake_queue: FiberWakeQueue::new(),
             timers,
             halt_status: std::sync::atomic::AtomicI64::new(i64::MIN),
+            tokio: tokio_handle.clone(),
             code_server: None,
             code_path: None,
             rustler_lease: Mutex::new(None),
@@ -5069,6 +5138,7 @@ impl CoreVm {
         Ok(Self {
             node: CoreNode { inner },
             drain_timeout: config.drain_timeout,
+            tokio_runtime,
         })
     }
 
@@ -5093,6 +5163,10 @@ impl CoreVm {
 impl Drop for CoreVm {
     fn drop(&mut self) {
         let _ = self.shutdown_inner(false);
+        // A runtime cannot be dropped inside another runtime's context.
+        if let Some(runtime) = self.tokio_runtime.take() {
+            runtime.shutdown_background();
+        }
     }
 }
 

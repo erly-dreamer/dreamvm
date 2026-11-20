@@ -195,9 +195,13 @@ for the spec's `init_timeout` (five seconds by default). A body that returns
 `Err` first fails the spawn with `SpawnError::InitFailed`; one that never
 acknowledges fails with `SpawnError::InitTimeout`.
 
-Each `Vm` owns a Tokio runtime by default. A Tokio application can lend its own
-with `VmConfig::tokio_handle` and must keep that runtime alive until the VM
-stops.
+Each `Vm` owns a Tokio runtime by default. An `async_task` body is polled on
+a DREAM scheduler inside that runtime's context, so `tokio::time`,
+`tokio::net`, and `tokio::spawn` work in it, and their wakeups schedule the
+process again. `ProcessSpec::thread` bodies also run inside the context. A
+Tokio application can lend its own with `VmConfig::tokio_handle` and must keep
+that runtime alive and driven, for example a multi-thread runtime, until the
+VM stops.
 
 ## Use a bounded thread for blocking work
 

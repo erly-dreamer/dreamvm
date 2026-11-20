@@ -5477,9 +5477,13 @@ impl VmConfig {
         self
     }
 
-    /// Borrows an application-owned Tokio runtime handle (accepted for uniform host integration).
+    /// Runs async and thread process bodies inside an application-owned Tokio
+    /// runtime instead of one the VM creates. The runtime must keep running
+    /// (a multi-thread runtime, or one the application keeps driving), since
+    /// it drives Tokio timers and I/O for those bodies.
     #[must_use]
-    pub fn tokio_handle(self, _handle: tokio::runtime::Handle) -> Self {
+    pub fn tokio_handle(mut self, handle: tokio::runtime::Handle) -> Self {
+        self.core = self.core.tokio_handle(handle);
         self
     }
 

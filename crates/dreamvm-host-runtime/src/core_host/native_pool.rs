@@ -1269,7 +1269,7 @@ impl NativeActorPool {
             .dir
             .try_reserve_pid_round_robin()
             .ok_or(SpawnRefusal::ProcessLimit)?;
-        let fh = Box::new(AsyncFutureHome::new(pid, factory));
+        let fh = Box::new(AsyncFutureHome::new(pid, Arc::clone(&self.dir), factory));
         self.dir.shards[sched_id as usize].enqueue_spawn(PendingSpawn {
             pid,
             slot_idx,

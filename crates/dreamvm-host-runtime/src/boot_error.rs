@@ -20,6 +20,9 @@ pub enum SchedulerRuntimeError {
     /// OS thread creation failed while starting scheduler workers.
     #[error("failed to spawn scheduler thread: {0}")]
     ThreadSpawn(String),
+    /// The VM's own Tokio runtime could not start.
+    #[error("failed to start the VM's Tokio runtime: {0}")]
+    TokioRuntime(String),
 }
 
 /// Ordered collection of missing `#[beam_module]` import targets detected at boot.
@@ -128,6 +131,9 @@ impl From<CoreBootError> for BootError {
         match err {
             CoreBootError::InvalidNodeName(name) => Self::Runtime {
                 source: SchedulerRuntimeError::InvalidNodeName(name),
+            },
+            CoreBootError::TokioRuntime(source) => Self::Runtime {
+                source: SchedulerRuntimeError::TokioRuntime(source.to_string()),
             },
             #[cfg(feature = "beam")]
             CoreBootError::BeamLoad(load_err) => Self::Beam(Box::new(
