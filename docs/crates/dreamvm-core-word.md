@@ -46,7 +46,11 @@ buffers, scheduler, I/O, or bytecode decoder.
   process. Each thread takes 4096-id blocks from one process-wide counter, so
   schedulers mint without a shared atomic, the property OTP gets from its
   per-scheduler counters. Ids stay below `2^54`; alias and ETS-table flag bits
-  sit above that range.
+  sit above that range. The counter is process-global by design: OTP only
+  promises uniqueness per node, and a shared space keeps references unique
+  across co-resident VMs without threading a VM handle into every producer.
+  Work that snapshots, restores, or isolates a VM must not assume reference
+  ids restart or stay dense per VM.
   `NodeIdentityTable` maps remote `(node_name, creation)` pairs to compact
   `NodeSlot(u32)` handles without allocating cold slots.
 - **Canonical `erly-symbols` bridge (`erly_bridge`, [ADR 0004](../decisions/0004-identity-types-live-once.md)).**

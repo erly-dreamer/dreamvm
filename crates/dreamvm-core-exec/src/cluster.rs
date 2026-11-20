@@ -46,7 +46,6 @@ use crate::interp::{
 use crate::polyglot::{poll_polyglot_home_turn, try_resume_suspended_continuation};
 
 /// The `trap_exit` bit of `PidSlot::proc_flags_bits`, from its owning layout.
-const TRAP_EXIT_FLAG: u32 = dreamvm_core_actor::pack_proc_flags(true, false, None);
 
 /// Ordered side-effect emitted during an actor turn (`Send`, `AliasSend`, `Link`, `Unlink`,
 /// `Monitor`, `Demonitor`, `Exit`), preserving strict OTP 21+ causal signal order.
@@ -3778,10 +3777,10 @@ fn eval_process_flag(
                 let bit = u32::from(new_bool);
                 if bit != 0 {
                     slot.proc_flags_bits
-                        .fetch_or(TRAP_EXIT_FLAG, Ordering::Release);
+                        .fetch_or(dreamvm_core_actor::PROC_FLAG_TRAP_EXIT, Ordering::Release);
                 } else {
                     slot.proc_flags_bits
-                        .fetch_and(!TRAP_EXIT_FLAG, Ordering::Release);
+                        .fetch_and(!dreamvm_core_actor::PROC_FLAG_TRAP_EXIT, Ordering::Release);
                 }
             }
             Ok(bool_word(prev))

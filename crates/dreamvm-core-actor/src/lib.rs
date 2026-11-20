@@ -52,13 +52,15 @@ pub use homes::{
 };
 pub use kernel::{
     ALIAS_ONESHOT_REPLY_FLAG, ALIAS_PRIORITY_FLAG, ALIAS_REF_FLAG, CoreSubsystemHooks,
-    DetachedTerm, NativeKind, NativePending, NativeProcess, PendingSpawn, PidSlot,
-    PidSlotDirectory, ProcessLimit, ProcessSlab, SchedulerDoorbell, SchedulerShardDir,
-    SignalEnvelope, SignalFoldResult, SpawnMemOpts, SpawnTarget, alloc_kernel_ref_id,
-    alloc_local_ref_on_owner, enqueue_down_object_tuple, enqueue_down_ref_tuple,
-    enqueue_exit_tuple, flush_monitor_down_from_mailbox, fold_signal_into_actor,
-    monitor_node_when_not_alive, pack_alias_ref_id, pack_alias_ref_id_ext, pack_proc_flags,
-    read_local_ref_id, unpack_alias_ref_id,
+    DetachedTerm, NativeKind, NativePending, NativeProcess, PROC_FLAG_NATIVE_KIND_MASK,
+    PROC_FLAG_NATIVE_KIND_SHIFT, PROC_FLAG_NATIVE_PENDING_MASK, PROC_FLAG_NATIVE_PENDING_SHIFT,
+    PROC_FLAG_TRAP_EXIT, PROC_FLAG_WAITING, PendingSpawn, PidSlot, PidSlotDirectory, ProcessLimit,
+    ProcessSlab, SchedulerDoorbell, SchedulerShardDir, SignalEnvelope, SignalFoldResult,
+    SpawnMemOpts, SpawnTarget, alloc_kernel_ref_id, alloc_local_ref_on_owner,
+    enqueue_down_object_tuple, enqueue_down_ref_tuple, enqueue_exit_tuple,
+    flush_monitor_down_from_mailbox, fold_signal_into_actor, monitor_node_when_not_alive,
+    pack_alias_ref_id, pack_alias_ref_id_ext, pack_proc_flags, read_local_ref_id,
+    unpack_alias_ref_id,
 };
 pub use observability::{FlightEvent, FlightKind, FlightRing, IncidentSnapshot, gate_bits};
 pub use substrate::{

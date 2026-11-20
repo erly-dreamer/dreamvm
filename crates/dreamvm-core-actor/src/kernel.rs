@@ -602,15 +602,38 @@ pub struct NativeProcess {
     pub type_name: Option<u32>,
 }
 
-// `PidSlot::proc_flags_bits` layout. The owning scheduler publishes the whole word
-// in one store at spawn commit and after every turn; BEAM processes leave the
-// native fields zero.
-const PROC_FLAG_TRAP_EXIT: u32 = 1 << 0;
-const PROC_FLAG_WAITING: u32 = 1 << 1;
-const PROC_FLAG_NATIVE_KIND_SHIFT: u32 = 2;
-const PROC_FLAG_NATIVE_KIND_MASK: u32 = 0b111 << PROC_FLAG_NATIVE_KIND_SHIFT;
-const PROC_FLAG_NATIVE_PENDING_SHIFT: u32 = 5;
-const PROC_FLAG_NATIVE_PENDING_MASK: u32 = 0b11 << PROC_FLAG_NATIVE_PENDING_SHIFT;
+// `PidSlot::proc_flags_bits` layout, owned here. The owning scheduler publishes the
+// whole word in one store at spawn commit and after every turn; BEAM processes leave
+// the native fields zero. Bit 7 is reserved for the suspended flag.
+/// `process_flag(trap_exit, true)`.
+pub const PROC_FLAG_TRAP_EXIT: u32 = 1 << 0;
+/// Waiting for a message or timer.
+pub const PROC_FLAG_WAITING: u32 = 1 << 1;
+/// Shift of the [`NativeKind`] field (`0` for a BEAM process).
+pub const PROC_FLAG_NATIVE_KIND_SHIFT: u32 = 2;
+/// Mask of the [`NativeKind`] field.
+pub const PROC_FLAG_NATIVE_KIND_MASK: u32 = 0b111 << PROC_FLAG_NATIVE_KIND_SHIFT;
+/// Shift of the [`NativePending`] field.
+pub const PROC_FLAG_NATIVE_PENDING_SHIFT: u32 = 5;
+/// Mask of the [`NativePending`] field.
+pub const PROC_FLAG_NATIVE_PENDING_MASK: u32 = 0b11 << PROC_FLAG_NATIVE_PENDING_SHIFT;
+
+const _: () = {
+    let fields = [
+        PROC_FLAG_TRAP_EXIT,
+        PROC_FLAG_WAITING,
+        PROC_FLAG_NATIVE_KIND_MASK,
+        PROC_FLAG_NATIVE_PENDING_MASK,
+        1 << 7, // reserved: suspended
+    ];
+    let mut seen = 0u32;
+    let mut i = 0;
+    while i < fields.len() {
+        assert!(seen & fields[i] == 0, "proc_flags_bits fields overlap");
+        seen |= fields[i];
+        i += 1;
+    }
+};
 
 /// Packs the per-turn process flags published in `PidSlot::proc_flags_bits`.
 #[inline(always)]
@@ -1799,7 +1822,20 @@ impl PidSlotDirectory {
                         },
                     );
                 }
-                _ => {}
+                // OTP discards messages and data signals sent to an exiting process;
+                // exit, down, unlink and the remaining control signals have no
+                // receiver left to act on. New signal kinds must choose an answer here.
+                SignalEnvelope::Message { .. }
+                | SignalEnvelope::TracedMessage { .. }
+                | SignalEnvelope::AliasReply { .. }
+                | SignalEnvelope::SetTrace { .. }
+                | SignalEnvelope::InitSeqToken { .. }
+                | SignalEnvelope::Unlink { .. }
+                | SignalEnvelope::Demonitor { .. }
+                | SignalEnvelope::Down { .. }
+                | SignalEnvelope::Exit { .. }
+                | SignalEnvelope::SetGroupLeader { .. }
+                | SignalEnvelope::PollHome => {}
             }
         }
     }
