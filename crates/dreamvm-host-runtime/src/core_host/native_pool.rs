@@ -19,10 +19,10 @@ use std::time::{Duration, Instant};
 use dreamvm_core_actor::{
     ALIAS_REF_FLAG, ActivePendingCall, Actor, ActorStatus, AsyncDriverCommand, ColdSuspendedState,
     DetachedTerm, ExecutionHome, FiberCtx, FiberStep, HomeTag, LocalTimerWheel, MigrationError,
-    OriginMonitor, PendingSpawn, PidSlotDirectory, ProcessEffect, ScopedOutbound, ServiceTurnStep,
-    SignalEnvelope, SignalFoldResult, SpawnTarget, ThreadOutboundEffect, TimerToken, TurnKind,
-    TurnOutcome, alloc_local_ref_on_owner, flush_monitor_down_from_mailbox, fold_signal_into_actor,
-    rust_panic_exit_reason,
+    OriginMonitor, PROC_FLAG_TRAP_EXIT, PendingSpawn, PidSlotDirectory, ProcessEffect,
+    ServiceTurnStep, SignalEnvelope, SignalFoldResult, SpawnTarget, ThreadOutboundEffect,
+    TimerToken, TurnKind, TurnOutcome, alloc_local_ref_on_owner, flush_monitor_down_from_mailbox,
+    fold_signal_into_actor, rust_panic_exit_reason,
 };
 use dreamvm_core_heap::region::ensure_proc_vec_space;
 use dreamvm_core_heap::{OriginAlloc, Processes};

@@ -10,9 +10,9 @@ use std::sync::Arc;
 use dreamvm_core_actor::{
     ActivePendingCall, Actor, AsyncDriverCommand, BeamHome, BoundaryOutcome, ColdSuspendedState,
     DetachedTerm, ExecutionHome, FiberCtx, FiberStep, FlightKind, FlightRing, HomeTag,
-    LocalTimerWheel, OriginMonitor, ProcessEffect, ScopedOutbound, ServiceTurnStep,
-    SuspendedContinuation, ThreadOutboundEffect, TurnOutcome, alloc_local_ref_on_owner,
-    flush_monitor_down_from_mailbox, gate_bits, rust_panic_exit_reason,
+    LocalTimerWheel, OriginMonitor, ProcessEffect, ServiceTurnStep, SuspendedContinuation,
+    ThreadOutboundEffect, TurnOutcome, alloc_local_ref_on_owner, flush_monitor_down_from_mailbox,
+    gate_bits, rust_panic_exit_reason,
 };
 use dreamvm_core_code::{CodeModule, CodeServer, FAULT_UNCAUGHT_EXCEPTION};
 use dreamvm_core_heap::region::ensure_proc_vec_space;

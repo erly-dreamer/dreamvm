@@ -15,12 +15,11 @@ use dreamvm_core_actor::{
     ALIAS_PRIORITY_FLAG, ALIAS_REF_FLAG, Actor, ActorStatus, AsyncActorBody, AsyncFutureHome,
     AsyncHandle, AsyncPoll, AsyncTurnCtx, DetachedTerm, ExecutionHome, FiberCoroutine, FlightKind,
     FlightRing, HomeTag, LocalTimerWheel, MaxHeapSize, MigrationError, MonitorEntry, OriginMonitor,
-    OutboundMsg, PendingSpawn, PidSlotDirectory, ScopedBridge, ScopedHomeHandle, ScopedProcessCtx,
-    ServiceHome, ServiceHomeObj, SignalEnvelope, SignalFoldResult, SpawnMemOpts, SpawnRefusal,
-    SpawnTarget, SuspendSignal, ThreadBridge, ThreadCtx, ThreadHomeHandle, ThreadOutboundEffect,
-    ThreadTierPool, TimerToken, TurnOutcome, TurnOutcomeView, TypedGenServer, XRegFile,
-    alloc_kernel_ref_id, fold_signal_into_actor, gate_bits, pack_alias_ref_id_ext,
-    read_local_ref_id, send_tagged_reply,
+    OutboundMsg, PendingSpawn, PidSlotDirectory, ServiceHome, ServiceHomeObj, SignalEnvelope,
+    SignalFoldResult, SpawnMemOpts, SpawnRefusal, SpawnTarget, SuspendSignal, ThreadBridge,
+    ThreadCtx, ThreadHomeHandle, ThreadOutboundEffect, ThreadTierPool, TimerToken, TurnOutcome,
+    TurnOutcomeView, TypedGenServer, XRegFile, alloc_kernel_ref_id, fold_signal_into_actor,
+    gate_bits, pack_alias_ref_id_ext, read_local_ref_id, send_tagged_reply,
 };
 use dreamvm_core_bif::dist_entries;
 use dreamvm_core_code::{
@@ -7945,8 +7944,16 @@ impl SchedulerShard {
 
         // Propagate linked exits & `DOWN` signals BEFORE releasing `live_actors` so quiescence
         // observers never see `live_actors == 0` while downstream exit/down signals are in flight!
-        // Liveness ends first, so whoever receives them finds this process dead.
+        // Liveness ends first, so whoever receives them finds this process dead. Its
+        // tables, files, sockets, and linked ports go next, as OTP's
+        // `erts_continue_exit_process` (erl_process.c) clears ETS before the links and
+        // monitors phases: a monitor's DOWN then finds a linked port closed and its
+        // registered name free.
         self.dir.begin_exit(pid);
+        if let Some(subs) = self.dir.subsystems() {
+            let reason_atom = reason.as_atom().unwrap_or(ATOM_NORMAL);
+            subs.on_actor_exit(pid, reason_atom, &reason);
+        }
         for linked_pid in links {
             let _ = self.dir.send_signal(
                 linked_pid,
@@ -8008,10 +8015,6 @@ impl SchedulerShard {
             self.code_server
                 .real_application_controller
                 .store(false, Ordering::Release);
-        }
-        if let Some(subs) = self.dir.subsystems() {
-            let reason_atom = reason.as_atom().unwrap_or(ATOM_NORMAL);
-            subs.on_actor_exit(pid, reason_atom, &reason);
         }
     }
 
