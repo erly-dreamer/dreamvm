@@ -1817,38 +1817,37 @@ impl FlushedMonitorSet {
     }
 }
 
-/// `process_flag(priority, P)`: the process's priority level. DREAM records it for
-/// `process_info/2`; its schedulers run every level alike.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum ProcessPriority {
-    Low,
-    #[default]
-    Normal,
-    High,
-    Max,
+/// A BIF parked across turns, like OTP's `BIF_TRAP` continuation.
+///
+/// The continuation keeps no heap words itself: every word it needs between
+/// slices is in `roots`, which collections trace and update, and the call's
+/// arguments stay rooted for its exception's error info.
+pub struct ParkedBif {
+    /// The continuation; its type belongs to the runtime that parked it.
+    pub work: Box<dyn core::any::Any + Send>,
+    /// The call's arguments.
+    pub args: Vec<RawWord, OriginAlloc<Processes>>,
+    /// The words the continuation keeps between slices.
+    pub roots: Vec<RawWord, OriginAlloc<Processes>>,
+    /// `{Module, Function, Arity}` atoms of the BIF.
+    pub mfa: (u32, u32, u8),
+    /// The calling instruction, and whether it was a tail call.
+    pub call_pc: u32,
+    pub is_tail: bool,
 }
 
-impl ProcessPriority {
-    /// The level named `name`.
-    #[must_use]
-    pub fn from_name(name: &str) -> Option<Self> {
-        Some(match name {
-            "low" => Self::Low,
-            "normal" => Self::Normal,
-            "high" => Self::High,
-            "max" => Self::Max,
-            _ => return None,
-        })
+impl ParkedBif {
+    /// The words a collection traces: the arguments, then the roots.
+    pub fn gc_roots(&self) -> impl Iterator<Item = RawWord> + '_ {
+        self.args.iter().chain(self.roots.iter()).copied()
     }
 
-    #[must_use]
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::Low => "low",
-            Self::Normal => "normal",
-            Self::High => "high",
-            Self::Max => "max",
-        }
+    /// Stores collected words back in [`Self::gc_roots`] order.
+    pub fn write_back_roots(&mut self, words: &[RawWord]) {
+        let (args, rest) = words.split_at(self.args.len());
+        let roots = self.roots.len();
+        self.args.copy_from_slice(args);
+        self.roots.copy_from_slice(&rest[..roots]);
     }
 }
 
@@ -1957,6 +1956,9 @@ pub struct ColdSuspendedState {
     /// What a Rust service asked for when it resumed after a same-pid BEAM apply;
     /// it runs before the service's next mailbox message.
     pub pending_service_step: Option<crate::homes::ServiceTurnStep>,
+    /// A BIF that yielded its turn (OTP's `BIF_TRAP`); it resumes before this
+    /// process's next instruction.
+    pub parked_bif: Option<ParkedBif>,
     /// A same-pid apply's outcome, handed to the fiber on its next turn.
     pub pending_fiber_outcome: Option<crate::homes::BoundaryOutcome>,
     /// Links to processes on other nodes, one per remote pid, as OTP keeps one
@@ -2030,6 +2032,7 @@ impl ColdSuspendedState {
                 suspend_prior_status: ActorStatus::Runnable,
                 suspend_timer_left: None,
                 pending_service_step: None,
+                parked_bif: None,
                 pending_fiber_outcome: None,
                 remote_links: Vec::new_in(OriginAlloc::new()),
             },
@@ -2638,6 +2641,7 @@ impl Actor {
         let dict_start = roots.len();
         let mut seq_label_slot: Option<usize> = None;
         let mut gl_slot: Option<usize> = None;
+        let mut parked_slot: Option<usize> = None;
         if let Some(cold) = self.exec.cold_suspended.as_ref() {
             for &(k, v) in &cold.process_dict {
                 roots.push(k);
@@ -2661,6 +2665,10 @@ impl Actor {
             if let Some(gl) = cold.group_leader {
                 gl_slot = Some(roots.len());
                 roots.push(gl);
+            }
+            if let Some(parked) = cold.parked_bif.as_ref() {
+                parked_slot = Some(roots.len());
+                roots.extend(parked.gc_roots());
             }
         }
 
@@ -2701,10 +2709,26 @@ impl Actor {
             if let Some(slot_idx) = gl_slot {
                 cold.group_leader = Some(roots[slot_idx]);
             }
+            if let (Some(at), Some(parked)) = (parked_slot, cold.parked_bif.as_mut()) {
+                parked.write_back_roots(&roots[at..]);
+            }
         }
         self.hot.young_top = self.exec.heap.young_used() as u32;
         self.hot.young_limit = self.exec.heap.young_alloc_limit() as u32;
         stats
+    }
+
+    /// The `{Module, Function, Arity}` of the BIF this process is parked in.
+    ///
+    /// A `running` trace reports it in the `out` event when the BIF yields and
+    /// the `in` event when it resumes, as OTP reports a trapping BIF.
+    pub fn parked_bif_mfa(&self) -> Option<(u32, u32, u8)> {
+        self.exec
+            .cold_suspended
+            .as_ref()?
+            .parked_bif
+            .as_ref()
+            .map(|parked| parked.mfa)
     }
 
     pub fn invalidate_reply_alias(&mut self) {

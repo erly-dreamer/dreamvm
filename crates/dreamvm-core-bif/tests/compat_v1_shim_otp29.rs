@@ -25,6 +25,7 @@ use dreamvm_core_heap::cold_resources::{
 };
 use dreamvm_core_heap::ets::EtsRegistry;
 use dreamvm_core_heap::{AllocCategory, Binary, Processes, RegionOwner};
+use dreamvm_core_heap::{OriginAlloc, ProcWordVec};
 use dreamvm_core_word::{
     ATOM_OK, AtomTable, RawWord, SMALL_MAX, SMALL_MIN, TAG_BOXED, TAG_CONS, TAG_OVERFLOW,
     TAG_SMALL, TAG_TUPLE,
@@ -254,7 +255,7 @@ fn cold_outcome_variants_exception_yield_trap_mailbox_exit_apply() {
         })
         .unwrap();
 
-    // 2. Yield(Box<dyn CoreYieldingBif>)
+    // 2. Yield { work, roots }
     struct SumYield {
         remaining: i64,
         acc: i64,
@@ -265,6 +266,7 @@ fn cold_outcome_variants_exception_yield_trap_mailbox_exit_apply() {
             _ctx: &mut BifCtx<'_>,
             _atoms: &AtomTable,
             _resources: &mut ColdResourceTable,
+            _roots: &mut ProcWordVec,
             budget: u32,
         ) -> CoreYieldStep {
             let mut steps = 0u32;
@@ -292,10 +294,13 @@ fn cold_outcome_variants_exception_yield_trap_mailbox_exit_apply() {
             ) -> CompatOutcome<'c> {
                 call.charge_extra_reductions(5);
                 assert!(call.reductions_remaining() > 0);
-                call.yield_bif(Box::new(SumYield {
-                    remaining: 10,
-                    acc: 0,
-                }))
+                call.yield_bif(
+                    Box::new(SumYield {
+                        remaining: 10,
+                        acc: 0,
+                    }),
+                    ProcWordVec::new_in(OriginAlloc::new()),
+                )
             }
             let mut cold = None;
             let ret = dispatch_stateless_v1(
@@ -308,16 +313,20 @@ fn cold_outcome_variants_exception_yield_trap_mailbox_exit_apply() {
                 bif_yield,
             );
             assert_eq!(ret, CompatOutcome::cold_bif_ret());
-            let Some(BifColdOutcome::Yield(mut cont)) = cold.map(|b| *b) else {
+            let Some(BifColdOutcome::Yield {
+                work: mut cont,
+                mut roots,
+            }) = cold.map(|b| *b)
+            else {
                 panic!("expected Yield");
             };
             let mut res_tbl = ColdResourceTable::new();
             assert!(matches!(
-                cont.step(ctx, &atoms, &mut res_tbl, 4),
+                cont.step(ctx, &atoms, &mut res_tbl, &mut roots, 4),
                 CoreYieldStep::Yielded { reductions: 4 }
             ));
             assert!(matches!(
-                cont.step(ctx, &atoms, &mut res_tbl, 10),
+                cont.step(ctx, &atoms, &mut res_tbl, &mut roots, 10),
                 CoreYieldStep::Complete { result, reductions: 6 } if result == RawWord::small(55)
             ));
         })

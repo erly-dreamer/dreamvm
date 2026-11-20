@@ -8983,12 +8983,19 @@ impl SchedulerShard {
                 },
                 _ => false,
             };
+            // The interpreter resumes a parked BIF; the next turn may run native code.
+            let parked_bif = actor
+                .exec
+                .cold_suspended
+                .as_ref()
+                .is_some_and(|c| c.parked_bif.is_some());
             let outcome = if matches!(actor.exec.home, ExecutionHome::Beam(_))
                 && (actor.hot.gates & gate_bits::JIT_EXCLUDE) == 0
                 // Every process's calls hit `meta` and `call_count` breakpoints at
                 // interpreter call seams only.
                 && !self.code_server.has_every_process_breakpoints()
                 && !active_beam_oversized
+                && !parked_bif
                 && let Some(runner) = custom_beam
             {
                 runner(

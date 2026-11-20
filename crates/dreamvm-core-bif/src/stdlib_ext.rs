@@ -1325,11 +1325,71 @@ pub fn bif_maps_keys<'call>(ctx: &mut BifCtx<'call>, map_val: BifVal<'call>) -> 
     let Ok(pairs) = collect_map_pairs_in_heap(&ctx.heap, map) else {
         return BifRet::err(BifErr::BadMap);
     };
+    if pairs.len() > MAP_LIST_YIELD_THRESHOLD {
+        return MapListBuilder::start(pairs.iter().map(|&(k, _)| k));
+    }
     let mut acc = RawWord::nil();
     for &(k, _) in pairs.iter().rev() {
         acc = ctx.heap.alloc_cons(k, acc);
     }
     BifRet::ok(BifVal::from_raw_unchecked_call(acc))
+}
+
+/// A map with more entries than this builds its key or value list across slices.
+const MAP_LIST_YIELD_THRESHOLD: usize = 4096;
+
+/// List cells a yielding map BIF builds per reduction.
+const MAP_LIST_CELLS_PER_REDUCTION: usize = 4;
+
+/// `maps:keys/1` or `maps:values/1` of a large map, built a bounded number of
+/// cells per slice like OTP's trapping `maps:keys/1`. Its roots are the list
+/// built so far and then the words still to prepend, last first.
+struct MapListBuilder {
+    remaining: usize,
+}
+
+impl MapListBuilder {
+    fn start<'call>(words: impl ExactSizeIterator<Item = RawWord>) -> BifRet<'call> {
+        let remaining = words.len();
+        let mut roots = dreamvm_core_heap::ProcWordVec::with_capacity_in(
+            remaining + 1,
+            dreamvm_core_heap::OriginAlloc::new(),
+        );
+        roots.push(RawWord::nil());
+        roots.extend(words);
+        crate::compat_v1_shim::yield_core_bif(Box::new(Self { remaining }), roots)
+    }
+}
+
+impl crate::compat_v1_shim::CoreYieldingBif for MapListBuilder {
+    fn step(
+        &mut self,
+        ctx: &mut BifCtx<'_>,
+        _atoms: &AtomTable,
+        _resources: &mut dreamvm_core_heap::cold_resources::ColdResourceTable,
+        roots: &mut dreamvm_core_heap::ProcWordVec,
+        reductions_budget: u32,
+    ) -> crate::compat_v1_shim::CoreYieldStep {
+        use crate::compat_v1_shim::CoreYieldStep;
+        let cells = (reductions_budget as usize)
+            .saturating_mul(MAP_LIST_CELLS_PER_REDUCTION)
+            .min(self.remaining);
+        let mut acc = roots[0];
+        for i in (self.remaining - cells..self.remaining).rev() {
+            acc = ctx.heap.alloc_cons(roots[1 + i], acc);
+        }
+        roots[0] = acc;
+        self.remaining -= cells;
+        let reductions = cells.div_ceil(MAP_LIST_CELLS_PER_REDUCTION).max(1) as u32;
+        if self.remaining == 0 {
+            CoreYieldStep::Complete {
+                result: acc,
+                reductions,
+            }
+        } else {
+            CoreYieldStep::BudgetExhausted { reductions }
+        }
+    }
 }
 
 /// `maps:values/1`
@@ -1374,6 +1434,9 @@ pub fn bif_maps_values<'call>(ctx: &mut BifCtx<'call>, map_val: BifVal<'call>) -
     let Ok(pairs) = collect_map_pairs_in_heap(&ctx.heap, map) else {
         return BifRet::err(BifErr::BadMap);
     };
+    if pairs.len() > MAP_LIST_YIELD_THRESHOLD {
+        return MapListBuilder::start(pairs.iter().map(|&(_, v)| v));
+    }
     let mut acc = RawWord::nil();
     for &(_, v) in pairs.iter().rev() {
         acc = ctx.heap.alloc_cons(v, acc);
@@ -1434,7 +1497,8 @@ pub fn bif_maps_from_list<'call>(
 
     let mut unique: Vec<(RawWord, RawWord)> = Vec::with_capacity(raw_pairs.len());
     if raw_pairs.len() > MAX_FLATMAP_ARITY {
-        // A stable sort brings equal keys together in list order; the last one wins.
+        // A later pair replaces an earlier one with the same key; a stable sort
+        // keeps them in order, so the last of each run of equal keys wins.
         raw_pairs.sort_by(|(ka, _), (kb, _)| heap_flatmap_key_cmp(&ctx.heap, atoms, *ka, *kb));
         for (k, v) in raw_pairs {
             match unique.last_mut() {
@@ -1442,21 +1506,19 @@ pub fn bif_maps_from_list<'call>(
                 _ => unique.push((k, v)),
             }
         }
-    } else {
-        for (k, v) in raw_pairs {
-            let existing = if is_immediate_word(k) {
-                unique.iter().position(|(uk, _)| *uk == k)
-            } else {
-                unique
-                    .iter()
-                    .position(|(uk, _)| heap_term_eq_exact(&ctx.heap, *uk, k))
-            };
-            if let Some(pos) = existing {
-                if let Some(slot) = unique.get_mut(pos) {
-                    slot.1 = v;
-                }
-            } else {
-                unique.push((k, v));
+        raw_pairs = Vec::new();
+    }
+    for (k, v) in raw_pairs {
+        let existing = if is_immediate_word(k) {
+            unique.iter().position(|(uk, _)| *uk == k)
+        } else {
+            unique
+                .iter()
+                .position(|(uk, _)| heap_term_eq_exact(&ctx.heap, *uk, k))
+        };
+        if let Some(pos) = existing {
+            if let Some(slot) = unique.get_mut(pos) {
+                slot.1 = v;
             }
         }
     }
@@ -1888,6 +1950,16 @@ fn cbif_maps_from_list_1<'call>(
     let &[a0, ..] = args else {
         return BifRet::err(BifErr::BadArity);
     };
+    if crate::compat_v1_shim::ListWalkThenBuild::longer_than(
+        &env.ctx.heap,
+        a0.raw(),
+        MAP_LIST_YIELD_THRESHOLD,
+    ) {
+        return crate::compat_v1_shim::ListWalkThenBuild::start(&[a0.raw()], 0, |ctx, atoms, args| {
+            let list = ctx.brand_raw(args[0]);
+            bif_maps_from_list(ctx, Some(atoms), list)
+        });
+    }
     bif_maps_from_list(env.ctx, Some(env.atoms), a0)
 }
 

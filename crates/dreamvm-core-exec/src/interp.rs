@@ -219,6 +219,14 @@ pub fn run_turn_with_kernel(
     let mut reds = *env.reductions_left;
     env.reserve_x_regs(env.module.x_regs_needed as usize);
     let _ = env.module.note_warmup_call(pc as u32);
+    // A BIF that yielded its last turn (`BIF_TRAP`) resumes before anything else.
+    if let Some(resumed) = crate::beam_ops::resume_parked_bif(env, &mut reds, kctx.as_deref_mut()) {
+        match resumed {
+            Ok(Some(next_pc)) => pc = next_pc,
+            Ok(None) => pc += 1,
+            Err(out) => return out,
+        }
+    }
 
     loop {
         if reds == 0 {
@@ -2254,13 +2262,14 @@ pub(crate) struct GcRoots {
     dict_start: usize,
     seq_label_slot: Option<usize>,
     gl_slot: Option<usize>,
+    parked_slot: Option<usize>,
     off_heap_queue: bool,
 }
 
 impl GcRoots {
     /// The live X registers, the stack, unread messages and held self-sends, the
-    /// process dictionary, parked continuations' stacks, the sequential trace token and
-    /// a remote group leader.
+    /// process dictionary, parked continuations' stacks, the sequential trace token,
+    /// a remote group leader and a parked BIF call's state.
     pub(crate) fn gather(env: &InterpTurnEnv<'_, '_>) -> Self {
         let window = env.x_window.min(MAX_X_REGS);
         let mut words = Vec::with_capacity(window + env.saved_words.len() + 16);
@@ -2273,6 +2282,7 @@ impl GcRoots {
         let dict_start = words.len();
         let mut seq_label_slot: Option<usize> = None;
         let mut gl_slot: Option<usize> = None;
+        let mut parked_slot: Option<usize> = None;
         if let Some(cold) = env.cold_suspended.as_ref() {
             for &(k, v) in &cold.process_dict {
                 words.push(k);
@@ -2295,6 +2305,10 @@ impl GcRoots {
                 gl_slot = Some(words.len());
                 words.push(gl);
             }
+            if let Some(parked) = cold.parked_bif.as_ref() {
+                parked_slot = Some(words.len());
+                words.extend(parked.gc_roots());
+            }
         }
         Self {
             words,
@@ -2304,6 +2318,7 @@ impl GcRoots {
             dict_start,
             seq_label_slot,
             gl_slot,
+            parked_slot,
             off_heap_queue: env
                 .cold_suspended
                 .as_ref()
@@ -2355,6 +2370,9 @@ impl GcRoots {
             }
             if let Some(slot_idx) = self.gl_slot {
                 cold.group_leader = Some(roots[slot_idx]);
+            }
+            if let (Some(at), Some(parked)) = (self.parked_slot, cold.parked_bif.as_mut()) {
+                parked.write_back_roots(&roots[at..]);
             }
         }
     }
