@@ -18,7 +18,7 @@ active PMU observations validated at 100% scheduling; 1080 inactive hybrid rows
 were excluded. Instructions/cycles include the wait4 Python wrapper plus child
 and workers; CPU is actual child user+system time. RSS is child peak.
 
-The maintained [workload contract](../../../crates/dreamvm-bif-erlang/benches/README.md)
+The historical `prim_buffer_write` benchmark workload contract
 identifies all input sizes, repeat counts, independent VM/resource versus shared
 VM/four-home topology, partial commits and whole-command validation/cleanup. Original one-binary cases and partial 65 perform 32 writes per process; the
 64×65536 large-cohort control performs one 4 MiB write per process. Its eight

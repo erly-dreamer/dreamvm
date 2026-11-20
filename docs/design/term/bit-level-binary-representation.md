@@ -7,9 +7,9 @@ construction, comparison, hashing, display, and ETF conversion all preserve
 the same significant bits as OTP, including values whose size is not divisible
 by eight.
 
-This page records the current representation and its invariants. The public
-crate surface is summarized in [the `dreamvm-term` scope
-document](../../crates/dreamvm-term.md).
+This page records the current representation and its invariants. The crate
+surface is summarized in [the `dreamvm-core-heap` scope
+document](../../crates/dreamvm-core-heap.md).
 
 ## Representation
 

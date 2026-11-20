@@ -46,10 +46,10 @@ This ledger deliberately does not repeat normal safe entry routes:
   [process ingress and control frontier inventory](process/process-ingress-control-frontier-inventory.md)
   owns normal ingress, control, ordering, generation, domain, and close routes.
   Process records here cover only unsafe movement or raw execution adapters.
-- The integrated
-  [native publication frontier inventory](native/native-publication-frontier-inventory.md)
-  owns normal artifact, manifest, generation, binding, and publication entry
-  routes. This page records only executable memory, raw ABI, raw context,
+- [dreamvm-core-code](../crates/dreamvm-core-code.md) and
+  [dreamvm-core-jit](../crates/dreamvm-core-jit.md) own safe bytecode admission,
+  2-generation module epochs, and executable `mmap`/`mprotect` publication.
+  This page records only executable memory, raw ABI, raw context,
   materialization, invocation, and statepoint replacement seams.
 
 Together, this ledger and its integrated companions close the broader C0

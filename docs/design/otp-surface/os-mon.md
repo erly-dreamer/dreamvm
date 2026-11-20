@@ -185,23 +185,14 @@ The main ownership points are:
 
 - [`crates/dreamvm-bif-os-mon`](../../../crates/dreamvm-bif-os-mon) contains the
   `/proc` parsers, utilization math, disk enumeration, term builders, and the
-  two native `os_mon` application callbacks.
-- [`dreamvm-interp::try_intercept_os_mon`](../../../crates/dreamvm-interp/src/lib.rs)
-  dispatches only `os_mon:init/1` and `os_mon:stop/1`; public metric functions
-  remain ordinary OTP bytecode.
-- [`os_mon_host.rs`](../../../crates/dreamvm-host-runtime/src/os_mon_host.rs)
-  owns the three supervised services, periodic collection, cached state, and
-  alarm lifecycle. It also owns per-caller CPU samples and monitor cleanup.
-- [`VmRegistries::os_monitor`](../../../crates/dreamvm-bif-erlang/src/vm_registries.rs)
-  owns the sampling generation and service settings, whose typed storage lives
-  in [`dreamvm-resources`](../../../crates/dreamvm-resources/src/os_monitor.rs).
-- [`os_mon_callback_probe.rs`](../../../crates/dreamvm/tests/os_mon_callback_probe.rs)
-  starts the application and drives the monitoring call sequence used by
-  LiveDashboard through the full loader, interpreter, and service path. The
-  fixture proves public/direct cache identity, caller-monitor cleanup, and
-  node-wide largest-process selection with two schedulers.
-- [`vm_os_mon_isolation.rs`](../../../crates/dreamvm-sched/tests/vm_os_mon_isolation.rs)
-  covers the direct-dispatch fallback and VM configuration isolation.
+  native `os_mon` BIFs.
+- [`CoreVm`](../../../crates/dreamvm/src/core_vm.rs) hosts `CoreOsMonService`
+  for supervised OTP `os_mon` applications (`cpu_sup`, `memsup`, `disksup`, and
+  `alarm_handler`), while [`otp_hosts.rs`](../../../crates/dreamvm-host-runtime/src/core_host/otp_hosts.rs)
+  exposes the pure-Rust `erly-os-mon-host-core` adapter for native processes.
+- [`vm_settings.rs`](../../../crates/dreamvm-resources/src/vm_settings.rs) and
+  [`os_monitor.rs`](../../../crates/dreamvm-resources/src/os_monitor.rs) own the
+  VM-scoped sampling generation and service configuration.
 
 For compatibility research, use the OTP version pinned in `mise.toml`. The
 relevant upstream sources are:
@@ -216,11 +207,8 @@ Run the focused checks with:
 
 ```bash
 cargo test -p dreamvm-bif-os-mon
-cargo test -p dreamvm-sched --test vm_os_mon_isolation
-cargo test -p dreamvm --test os_mon_callback_probe
 ```
 
-The first command covers fixed snapshots and term shaping. The second covers
-VM configuration isolation. The third is the end-to-end application and
-callback probe. Follow the [working loop](../../process/loop.md) for
-branch-checkpoint and integrated-candidate validation.
+This command covers fixed snapshots, `/proc` parsing, and OTP term shaping.
+Follow the [working loop](../../process/loop.md) for branch-checkpoint and
+integrated-candidate validation.

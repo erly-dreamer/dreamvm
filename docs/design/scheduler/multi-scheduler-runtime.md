@@ -36,12 +36,8 @@ owns the replacement contract and explicitly retains this thread topology.
                   I/O drivers and async tasks
 ```
 
-[`SchedulerSet`](../../../crates/dreamvm-sched/src/scheduler_set.rs) builds the
-schedulers over one `Arc<Environment>` and one pid generator. Each scheduler
-has a one-based `SchedulerId`, a `ProcessKernel`, I/O state, slot counters,
-caches, and profiling state. The kernel owns resident-independent
-`ProcessState` beside the `ResidentStore`; the Store owns boxed resident bodies
-and intrusive run lanes. Atoms, code, ETS, persistent terms, native imports,
+[`MultiSchedulerPool`](../../../crates/dreamvm-core-exec/src/cluster.rs) builds
+the scheduler shards over one [`PidSlotDirectory`](../../../crates/dreamvm-core-actor/src/kernel.rs). Each shard owns a zero-based scheduler index, local actor slots, run queues, timers, and doorbell wake state. Atoms, code, ETS, persistent terms, native imports,
 resource registries, runtime metrics, scheduler counts, the halt latch, and the
 static placement directory are VM-wide.
 

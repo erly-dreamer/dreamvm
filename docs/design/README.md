@@ -97,7 +97,6 @@ how it is described.
 - [Native module export](native/native-module-export.md)
 - [Native process capability boundary](native/native-process-capability-boundary.md)
 - [Native execution contract](native/native-execution-contract.md)
-- [Native publication and binding frontier inventory](native/native-publication-frontier-inventory.md)
 - [Native statepoint kernel](native/native-statepoint-kernel.md)
 - [AOT compilation and inspection](native/aot-compilation.md)
 - [BIF authoring ergonomics](native/bif-authoring-ergonomics.md)

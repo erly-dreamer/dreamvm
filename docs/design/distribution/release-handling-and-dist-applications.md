@@ -299,38 +299,20 @@ protocol. It does not execute relup scripts and is not a replacement for
 The maintained evidence is organized by contract rather than implementation
 milestone:
 
-- [systools boot-script differential](../../../crates/dreamvm/tests/systools_make_script_probe.rs)
-  and [relup differential](../../../crates/dreamvm/tests/systools_make_relup_probe.rs);
-- [supervised-process discovery](../../../crates/dreamvm/tests/get_supervised_procs_probe.rs),
-  [system-message behavior](../../../crates/dreamvm/tests/r2_sys_chain_probe.rs),
-  and [live-frame purge](../../../crates/dreamvm-sched/tests/purge_live_frame_oracle.rs);
-- [same-ERTS install differential](../../../crates/dreamvm/tests/r3_install_release_probe.rs),
-  [registry lifecycle differential](../../../crates/dreamvm/tests/r4_releases_lifecycle_probe.rs),
-  [release queries](../../../crates/dreamvm/tests/release_handler_query_probe.rs),
-  and [restart boundaries](../../../crates/dreamvm/tests/release_restart_intercept_probe.rs);
-- [in-VM placement](../../../crates/dreamvm/tests/r5_dist_app_placement_probe.rs),
-  [two-daemon placement](../../../crates/dreamvm-acceptance/tests/r5b_dist_app_placement.rs),
-  [failover and takeover](../../../crates/dreamvm-acceptance/tests/r6_dist_app_failover.rs),
-  and [substrate conformance](../../../crates/dreamvm-node-substrate/tests/conformance.rs).
+- [two-daemon placement](../../../crates/dreamvm-acceptance/tests/r5b_dist_app_placement.rs)
+  and [failover and takeover](../../../crates/dreamvm-acceptance/tests/r6_dist_app_failover.rs);
+- [live-frame purge](../../../crates/dreamvm-core-code/src/code_server.rs) across
+  2-generation module epochs; and
+- [substrate conformance](../../../crates/dreamvm-core-actor/tests/core_substrate_conformance.rs).
 
-The release differentials require the `mise.toml`-pinned OTP installation. The
-daemon tests also require the built `dreamvm-cli` binary. The focused suites
-can be run with:
+The daemon and substrate suites can be run with:
 
 ```bash
-cargo nextest run -p dreamvm \
-  --test r2_sys_chain_probe \
-  --test r3_install_release_probe \
-  --test r4_releases_lifecycle_probe \
-  --test release_handler_query_probe \
-  --test release_restart_intercept_probe \
-  --test systools_make_script_probe \
-  --test systools_make_relup_probe
 cargo nextest run -p dreamvm-acceptance \
   --test r5b_dist_app_placement \
   --test r6_dist_app_failover
-cargo nextest run -p dreamvm-node-substrate \
-  -E 'test(dist_ac_failover_takeover_rides_existing_seam_ops)'
+cargo nextest run -p dreamvm-core-actor \
+  --test core_substrate_conformance
 ```
 
 Finish repository changes with `just gate`; use `just preflight` when changing
