@@ -27,27 +27,41 @@ The watermark is an observation, not a cap.
 
 ## DREAM's default
 
-Mailbox length is unbounded, as it is in OTP. OTP's `max_heap_size` check charges young usage (queued on-heap
-message words counted once, per `erl_gc.c::young_gen_usage`) plus the
-prospective new heap block the collection would allocate, so C BEAM kills a
-mailbox-flooded process once roughly twice its queued words exceed the limit.
-DREAM matches that observable independently of its physical mailbox
-representation. The default arena homes on-heap messages in the receiver's
-young region and adds a structural inbox walk as the prospective-block
-surrogate, landing within one message of C BEAM's kill point (locked by the
-`dream_max_heap_size_mailbox_diff` differential). Its detached off-heap
-fragments contribute zero. The selected runtime instead stores both modes in
-one RegionSet representation. After collection it subtracts the direct graph
-words and refcounted-binary payload reachable exclusively from the verified
-queued-message and live sequence-trace-label roots. A graph also reached from
-an ordinary process root remains charged. Physical capacity still retains the
-uniform graph, while parallel semantic limits exclude the off-heap mailbox.
-Thus the mailbox itself supplies no `max_heap_size` backstop in off-heap mode
-in either VM. A breach follows the process flag's `kill` and `error_logger`
-settings and uses OTP's `killed` exit reason when it terminates the process.
+Mailbox length is unbounded, as it is in OTP.
 
-The scheduler owns this accounting and runtime policy;
-`dreamvm-process::Inbox` owns message storage and receive order.
+The `max_heap_size` settings surface follows OTP. `process_flag/2`,
+`spawn_opt/2`, and `system_flag/2` accept an integer or a map with a mandatory
+`size` and optional boolean `kill`, `error_logger`, and
+`include_shared_binaries`. Omitted flags come from the system default, and
+unknown map keys are ignored (`erl_gc.c::erts_max_heap_size`). A nonzero size
+below the process, spawn, or system `min_heap_size` is a `badarg`. The
+settings read back as OTP's four-key map from `process_flag/2`,
+`process_info/2` (`max_heap_size` and `garbage_collection`), and
+`system_info(max_heap_size)`. `system_flag(max_heap_size, _)` sets the default
+that new processes start from. A breach with `kill` set exits the process with
+`killed`. With `error_logger` set, it also sends the system logger OTP's
+`maximum heap size reached` event, with OTP's format string, argument list,
+and `#{error_logger => #{emulator => true, tag => error}, gl, pid, time}`
+metadata. The report's stacktrace is empty and its sizes are DREAM's.
+
+The size a breach compares is the young block (at least the next heap size
+that holds live young data and the stack) plus the old generation. With
+`include_shared_binaries` it adds the off-heap binary sizes, in words. The
+check runs where an allocation would collect the heap, not after every
+allocation. A process can therefore pass the limit by more than OTP allows
+before it is killed.
+
+`message_queue_data` is recorded per process from `process_flag/2` and
+`spawn_opt/2`, and `process_info/2` reads it back for any process.
+`system_info(message_queue_data)` answers `on_heap`, OTP's default. Receive
+order and selective receive are the same in both modes. DREAM keeps every
+queued message on the receiver's heap in either mode, so an `off_heap` mailbox
+still counts toward `max_heap_size`. OTP excludes off-heap message fragments.
+The [parity register](../../reference/otp-parity-gaps.md) tracks this gap and
+the remaining accounting differences.
+
+The scheduler owns this accounting and runtime policy. `dreamvm-core-actor`'s
+`MailboxQueue` owns message storage and receive order.
 
 ## Queue-length caps
 
@@ -61,15 +75,14 @@ backpressure remains an application protocol concern, matching OTP's normal
 
 ## Verification
 
-Four selected real-fixture tests pin the representation-neutral boundary:
-
-- `max_heap_size_on_heap_mailbox_flood_is_killed` proves that an on-heap flood
-  reaches the configured kill action;
-- `max_heap_size_off_heap_mailbox_flood_survives` proves that the same queued
-  payload is excluded in off-heap mode;
-- `selected_off_heap_mailbox_semantic_reservation_ignores_physical_storage`
-  proves that the next allocation reservation uses semantic rather than
-  RegionSet physical capacity; and
-- `selected_off_heap_mailbox_shared_binary_is_excluded_from_max_heap` proves
-  that `include_shared_binaries` does not re-charge binary payload reachable
-  exclusively from the off-heap mailbox.
+- `dream_max_heap_size_flag_diff` compares the settings surface with pinned
+  OTP: option parsing and `badarg` rules for `process_flag/2`, `spawn_opt/2`,
+  and `system_flag/2`; what `process_info/2` and `system_info/1` read back;
+  the `killed` exit reason; `message_queue_data`; and the report's shape.
+- `off_heap_mailbox_matches_pinned_otp` (in
+  `dream_receive_mailbox_order_diff`) checks selective receive and
+  `process_info(Pid, message_queue_data)` on an `off_heap` mailbox.
+- `dream_max_heap_size_mailbox_diff` and `dream_max_heap_size_policy_diff`
+  compare kill points under mailbox floods, retained data, and allocation
+  churn with OTP's exact heap accounting. They do not yet pass on the current
+  runtime; see the parity register.

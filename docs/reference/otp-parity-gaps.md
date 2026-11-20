@@ -97,6 +97,18 @@ flagged inside a row is tracked in `backlog.md`.
   Unbound processes on an offline scheduler likewise keep running there, where OTP
   migrates them; bound ones wait as on OTP.
 
+- **`max_heap_size` accounting and kill points.** The settings, the `killed`
+  exit, and the logged report's shape match OTP
+  (`dream_max_heap_size_flag_diff`), but the size charged differs from
+  `erl_gc.c`'s. DREAM checks the limit only where an allocation would collect
+  the heap, so a process can overshoot before it is killed. An `off_heap`
+  mailbox still counts, because `MailboxQueue` keeps every message on the
+  receiver's heap. A breach with `kill => false` logs nothing, where OTP logs
+  at each collection over the limit. The report's stacktrace is empty. The
+  exact-accounting differentials `dream_max_heap_size_policy_diff` and
+  `dream_max_heap_size_mailbox_diff` fail until the collector charges what
+  OTP charges.
+
 - **Remote spawn group leader.** OTP gives a child spawned by a
   `DOP_SPAWN_REQUEST` the requester's group leader, so its I/O appears on the
   requester's node, and a request refused at `+P` logs `Too many processes`

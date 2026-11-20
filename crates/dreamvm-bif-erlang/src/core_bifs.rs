@@ -1320,24 +1320,6 @@ fn impl_erlang_system_flag_2<'call>(
             let _ = n;
             call.return_i64(16_384)
         }
-        "max_heap_size" => {
-            let Some(arg1) = args.get(1) else {
-                return call.raise(CompatExceptionSpec::Badarg);
-            };
-            let valid = arg1.is_map() || arg1.as_i64().is_some_and(|n| n >= 0);
-            if !valid {
-                return call.raise(CompatExceptionSpec::Badarg);
-            }
-            call.return_built(|b| {
-                let pairs = [
-                    (b.atom_str("error_logger")?, b.atom_str("true")?),
-                    (b.atom_str("include_shared_binaries")?, b.atom_str("false")?),
-                    (b.atom_str("kill")?, b.atom_str("true")?),
-                    (b.atom_str("size")?, b.i64(0)?),
-                ];
-                b.map_from_pairs(&pairs)
-            })
-        }
         "sequential_tracer" => {
             let Some(arg1) = args.get(1) else {
                 return call.raise(CompatExceptionSpec::Badarg);

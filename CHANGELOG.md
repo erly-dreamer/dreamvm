@@ -28,6 +28,19 @@ above 255 is truncated as the operating system does instead of raising `badarg`,
 `-eval`, and a raw `{Pid, get_plain_arguments}` request to `init` is answered
 with binaries, as OTP's `init` does.
 
+`max_heap_size` and `message_queue_data` now behave like OTP's settings.
+`process_flag/2`, `spawn_opt/2`, and `system_flag/2` take the integer or map
+forms with OTP's `badarg` rules. `process_flag/2`, `process_info/2`, and
+`system_info/1` report the four-key map, and `system_flag(max_heap_size, _)`
+sets the default for new processes. A process killed at its limit logs OTP's
+`maximum heap size reached` report when `error_logger` is set.
+`message_queue_data` is recorded and read back for any process, and
+`system_info(message_queue_data)` answers `on_heap`. Previously the flag
+returned a three-key map, `system_flag` changed nothing, and
+`process_info(Pid, message_queue_data)` raised `badarg`. Native service,
+thread, and scoped processes now collect their heap between messages, so a
+long-running native service no longer grows without bound.
+
 A monitor or link on a process that has already exited now answers with
 `noproc` only after the messages that process sent the caller before exiting,
 as OTP orders it. The `'DOWN'` (or trapped `'EXIT'`) used to go straight into

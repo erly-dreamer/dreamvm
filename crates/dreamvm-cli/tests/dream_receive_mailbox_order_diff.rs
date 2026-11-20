@@ -263,12 +263,7 @@ fn compare(label: &str, schedulers: &str) {
     );
 }
 
-/// KNOWN-RED: `process_flag(message_queue_data, off_heap)` is not recorded (the
-/// next call still reports `on_heap`) and `process_info(Pid, message_queue_data)`
-/// raises `badarg`. Owner: process flag and `process_info` handling in
-/// `dreamvm-core-exec`.
 #[test]
-#[ignore = "KNOWN-RED: message_queue_data off_heap is not recorded and process_info(message_queue_data) raises badarg"]
 fn off_heap_mailbox_matches_pinned_otp() {
     let Some(otp_root) = otp_root() else {
         return;
