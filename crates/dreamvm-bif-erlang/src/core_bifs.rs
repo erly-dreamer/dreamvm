@@ -5108,6 +5108,240 @@ register_erl_cbif!(
     true
 );
 
+fn impl_erlang_bitstring_to_list_1<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    use dreamvm_core_bif::BifErr;
+    use dreamvm_core_heap::binary::{
+        extract_otp_bitstring_raw, read_bits_be_u64, unwrap_bit_window_in_heap,
+    };
+    use dreamvm_core_word::{HDR_MATCH_CTX, HDR_SUBTAG_MASK, TAG_BOXED};
+
+    let [bs_v] = args else {
+        return BifRet::err(BifErr::BadArity);
+    };
+    let raw = bs_v.raw();
+    if env
+        .ctx
+        .heap
+        .object_tail(raw, TAG_BOXED)
+        .and_then(|t| t.first())
+        .is_some_and(|h| (h.0 & HDR_SUBTAG_MASK) == HDR_MATCH_CTX)
+    {
+        return BifRet::err(BifErr::BadArg);
+    }
+    let Some((_, _, avail_bits)) = unwrap_bit_window_in_heap(&env.ctx.heap, raw) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    let whole_len = avail_bits / 8;
+    let rem_bits = avail_bits % 8;
+    let mut bytes = Vec::new();
+    if bytes.try_reserve_exact(whole_len).is_err() {
+        return BifRet::err(BifErr::SystemLimit);
+    }
+    {
+        let read = env.turn_read();
+        let bw = read.brand(raw);
+        for i in 0..whole_len {
+            let Some(b) = read_bits_be_u64(&read, bw, i * 8, 8) else {
+                return BifRet::err(BifErr::BadArg);
+            };
+            bytes.push(b as u8);
+        }
+    }
+    let mut acc = env.ctx.brand_raw(RawWord::nil());
+    if rem_bits != 0 {
+        let Ok(tail_bs) =
+            extract_otp_bitstring_raw(&mut env.ctx.heap, raw, whole_len * 8, rem_bits)
+        else {
+            return BifRet::err(BifErr::BadArg);
+        };
+        let tail_val = env.ctx.brand_raw(tail_bs);
+        acc = env.ctx.cons(tail_val, acc);
+    }
+    for &b in bytes.iter().rev() {
+        let head = env.ctx.brand_raw(RawWord::small(i64::from(b)));
+        acc = env.ctx.cons(head, acc);
+    }
+    BifRet::ok(acc)
+}
+
+fn impl_erlang_list_to_bitstring_1<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    use dreamvm_core_bif::BifErr;
+    use dreamvm_core_heap::binary::{
+        alloc_binary_raw, alloc_sub_bin_raw, read_bits_be_u64, unwrap_bit_window_in_heap,
+    };
+    use dreamvm_core_heap::bs_create::MAX_BS_CREATE_BYTES;
+    use dreamvm_core_word::{HDR_MATCH_CTX, HDR_SUBTAG_MASK, TAG_BOXED};
+
+    let [list_v] = args else {
+        return BifRet::err(BifErr::BadArity);
+    };
+    let root = list_v.raw();
+    if root.is_nil() {
+        let empty = alloc_binary_raw(&mut env.ctx.heap, &[]);
+        return BifRet::ok(env.ctx.brand_raw(empty));
+    }
+
+    enum Work {
+        Elem(RawWord),
+        Tail(RawWord),
+    }
+
+    let mut out_bytes: Vec<u8> = Vec::new();
+    let mut cur_byte: u8 = 0;
+    let mut cur_bits: u8 = 0;
+
+    let mut push_bits = |val: u8, n: u8| -> Result<(), BifErr> {
+        if n == 0 {
+            return Ok(());
+        }
+        if cur_bits == 0 && n == 8 {
+            if out_bytes.len() >= MAX_BS_CREATE_BYTES {
+                return Err(BifErr::SystemLimit);
+            }
+            out_bytes.push(val);
+            return Ok(());
+        }
+        let shifted = u16::from(val) & ((1u16 << n) - 1);
+        let combined = (u16::from(cur_byte) << n) | shifted;
+        let total = cur_bits + n;
+        if total >= 8 {
+            if out_bytes.len() >= MAX_BS_CREATE_BYTES {
+                return Err(BifErr::SystemLimit);
+            }
+            let rem = total - 8;
+            out_bytes.push((combined >> rem) as u8);
+            cur_byte = if rem == 0 {
+                0
+            } else {
+                (combined & ((1u16 << rem) - 1)) as u8
+            };
+            cur_bits = rem;
+        } else {
+            cur_byte = combined as u8;
+            cur_bits = total;
+        }
+        Ok(())
+    };
+
+    {
+        let read = env.turn_read();
+        let Some((hd0, tl0)) = read.as_cons(read.brand(root)) else {
+            return BifRet::err(BifErr::BadArg);
+        };
+        let mut stack = Vec::with_capacity(16);
+        stack.push(Work::Tail(tl0.raw()));
+        stack.push(Work::Elem(hd0.raw()));
+
+        while let Some(item) = stack.pop() {
+            let (w, allow_byte) = match item {
+                Work::Elem(w) => (w, true),
+                Work::Tail(w) => (w, false),
+            };
+            if w.is_nil() {
+                continue;
+            }
+            if allow_byte && let Some(sm) = w.as_small() {
+                if !(0..=255).contains(&sm) {
+                    return BifRet::err(BifErr::BadArg);
+                }
+                if let Err(e) = push_bits(sm as u8, 8) {
+                    return BifRet::err(e);
+                }
+                continue;
+            }
+            if let Some((hd, tl)) = read.as_cons(read.brand(w)) {
+                stack.push(Work::Tail(tl.raw()));
+                stack.push(Work::Elem(hd.raw()));
+                continue;
+            }
+            if env
+                .ctx
+                .heap
+                .object_tail(w, TAG_BOXED)
+                .and_then(|t| t.first())
+                .is_some_and(|h| (h.0 & HDR_SUBTAG_MASK) == HDR_MATCH_CTX)
+            {
+                return BifRet::err(BifErr::BadArg);
+            }
+            let Some((_, _, avail_bits)) = unwrap_bit_window_in_heap(&env.ctx.heap, w) else {
+                return BifRet::err(BifErr::BadArg);
+            };
+            let bw = read.brand(w);
+            let whole = avail_bits / 8;
+            let rem = avail_bits % 8;
+            for i in 0..whole {
+                let Some(b) = read_bits_be_u64(&read, bw, i * 8, 8) else {
+                    return BifRet::err(BifErr::BadArg);
+                };
+                if let Err(e) = push_bits(b as u8, 8) {
+                    return BifRet::err(e);
+                }
+            }
+            if rem != 0 {
+                let Some(bits) = read_bits_be_u64(&read, bw, whole * 8, rem) else {
+                    return BifRet::err(BifErr::BadArg);
+                };
+                if let Err(e) = push_bits(bits as u8, rem as u8) {
+                    return BifRet::err(e);
+                }
+            }
+        }
+    }
+
+    if cur_bits == 0 {
+        let bin_w = alloc_binary_raw(&mut env.ctx.heap, &out_bytes);
+        BifRet::ok(env.ctx.brand_raw(bin_w))
+    } else {
+        if out_bytes.len() >= MAX_BS_CREATE_BYTES {
+            return BifRet::err(BifErr::SystemLimit);
+        }
+        let whole_bytes = out_bytes.len();
+        out_bytes.push(cur_byte << (8 - cur_bits));
+        let orig = alloc_binary_raw(&mut env.ctx.heap, &out_bytes);
+        let Ok(sub) = alloc_sub_bin_raw(&mut env.ctx.heap, cur_bits, 0, orig, 0, whole_bytes)
+        else {
+            return BifRet::err(BifErr::SystemLimit);
+        };
+        BifRet::ok(env.ctx.brand_raw(sub))
+    }
+}
+
+inventory::submit! {
+    CoreBifRegistration {
+        module: "erlang",
+        function: "bitstring_to_list",
+        arity: 1,
+        base_cost: 4,
+        capability: None,
+        is_public: true,
+        wants_process: false,
+        func: impl_erlang_bitstring_to_list_1,
+        native_impl: env!("CARGO_PKG_NAME"),
+        origin: concat!(module_path!(), "::impl_erlang_bitstring_to_list_1"),
+    }
+}
+
+inventory::submit! {
+    CoreBifRegistration {
+        module: "erlang",
+        function: "list_to_bitstring",
+        arity: 1,
+        base_cost: 4,
+        capability: None,
+        is_public: true,
+        wants_process: false,
+        func: impl_erlang_list_to_bitstring_1,
+        native_impl: env!("CARGO_PKG_NAME"),
+        origin: concat!(module_path!(), "::impl_erlang_list_to_bitstring_1"),
+    }
+}
+
 inventory::submit! {
     CoreBifRegistration {
         module: "erlang",
@@ -5238,6 +5472,8 @@ pub fn core_bif_link_anchor() -> usize {
         cbif_erts_get_creation_0 as *const (),
         cbif_erlang_pre_loaded_0 as *const (),
         cbif_erlang_ports_0 as *const (),
+        impl_erlang_bitstring_to_list_1 as *const (),
+        impl_erlang_list_to_bitstring_1 as *const (),
         impl_erlang_decode_packet_3 as *const (),
     ];
     core::hint::black_box(fns).len()

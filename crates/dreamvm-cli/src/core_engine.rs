@@ -3,7 +3,7 @@
 //! CLI runtime execution adapter over [`CoreVm`] (`ADR 0048` single runtime authority).
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -14,7 +14,7 @@ use dreamvm_bif_pg::core_pg::{CorePgService, set_current_core_pg_service};
 use dreamvm_core_actor::{
     CoreSubsystemHooks, DetachedTerm, PidSlotDirectory, SignalEnvelope, alloc_kernel_ref_id,
 };
-use dreamvm_core_code::{CodePath, CodePathSources, EMBEDDED_ELIXIR_ROOT, RuntimeBundle};
+use dreamvm_core_code::{CodePath, RuntimeBundle};
 use dreamvm_core_heap::etf_wire::{EXT_KIND_PID, EXT_KIND_REF};
 use dreamvm_core_heap::region::RegionOwner;
 use dreamvm_core_word::{
@@ -28,11 +28,7 @@ use dreamvm_node::core_node::{
 };
 use erly_symbols::NodeName;
 
-use crate::{
-    EXIT_EXCEPTION, EXIT_INTERNAL, EXIT_LOAD_ERROR, EXIT_SUCCESS, RunTarget, daemon_cmd,
-    direct_mix_cli_args, discover_elixir_root, elixir_erl_options_env, elixir_root_lib,
-    parse_elixir_launcher_args,
-};
+use crate::{EXIT_EXCEPTION, EXIT_INTERNAL, EXIT_LOAD_ERROR, EXIT_SUCCESS, RunTarget, daemon_cmd};
 
 /// Execution tier selected for [`CoreVm`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -330,51 +326,35 @@ fn build_detached_tuple_on_fresh_owner(
     DetachedTerm::from_owner(&mut owner, root)
 }
 
-fn alloc_local_ref_on_owner(owner: &mut RegionOwner, ref_id: u64) -> RawWord {
-    if owner.young_top + 2 <= owner.young.len() {
-        let top = owner.young_top;
-        owner.young[top] = RawWord::local_ref_header();
-        owner.young[top + 1] = RawWord(ref_id);
-        owner.young_top = top + 2;
-        RawWord::direct(TAG_BOXED, SPACE_YOUNG, top)
-    } else if let Some((mut w, ov)) =
-        owner.with_heap_mut(|h| h.overflow_mut().alloc_local_ref(ref_id))
-    {
-        if ov.is_some() {
-            owner.collect_minor(core::slice::from_mut(&mut w), ov.as_ref());
-        }
-        w
-    } else {
-        RawWord::NIL
+fn ensure_young_words(owner: &mut RegionOwner, needed: usize) {
+    let required = owner.young_top + needed;
+    if required > owner.young.len() {
+        owner
+            .young
+            .resize(required.next_power_of_two().max(64), RawWord(0));
     }
+}
+
+fn alloc_local_ref_on_owner(owner: &mut RegionOwner, ref_id: u64) -> RawWord {
+    ensure_young_words(owner, 2);
+    let top = owner.young_top;
+    owner.young[top] = RawWord::local_ref_header();
+    owner.young[top + 1] = RawWord(ref_id);
+    owner.young_top = top + 2;
+    RawWord::direct(TAG_BOXED, SPACE_YOUNG, top)
 }
 
 fn alloc_tuple_on_owner(owner: &mut RegionOwner, elems: &[RawWord]) -> RawWord {
-    if let Some(w) = owner.try_alloc_tuple(elems) {
-        return w;
+    if elems.is_empty() {
+        return RawWord::empty_tuple();
     }
-    if let Some((mut w, ov)) = owner.with_heap_mut(|h| h.overflow_mut().alloc_tuple(elems)) {
-        if ov.is_some() {
-            owner.collect_minor(core::slice::from_mut(&mut w), ov.as_ref());
-        }
-        w
-    } else {
-        RawWord::NIL
-    }
+    ensure_young_words(owner, 1 + elems.len());
+    owner.try_alloc_tuple(elems).unwrap_or(RawWord::NIL)
 }
 
 fn alloc_cons_on_owner(owner: &mut RegionOwner, head: RawWord, tail: RawWord) -> RawWord {
-    if let Some(w) = owner.try_alloc_cons(head, tail) {
-        return w;
-    }
-    if let Some((mut w, ov)) = owner.with_heap_mut(|h| h.overflow_mut().alloc_cons(head, tail)) {
-        if ov.is_some() {
-            owner.collect_minor(core::slice::from_mut(&mut w), ov.as_ref());
-        }
-        w
-    } else {
-        RawWord::NIL
-    }
+    ensure_young_words(owner, 2);
+    owner.try_alloc_cons(head, tail).unwrap_or(RawWord::NIL)
 }
 
 impl CoreSubsystemHooks for CoreNodeSubsystemHooks {
@@ -1263,168 +1243,4 @@ fn run_cmd_on_core_vm_inner(
     }
 }
 
-/// Attempts to execute `elixir`, `elixirc`, or `mix` on [`CoreVm`] when headless and non-distributed.
-/// Distributed `--sname` / `--name` Elixir invocations return `None` here and route through
-/// `daemon_cmd` -> `core_daemon::run_node_on_core_vm`.
-pub(crate) fn try_run_elixir_on_core_vm(
-    tool: &str,
-    user_args: &[String],
-    bundle: &RuntimeBundle,
-    mode: CoreEngineMode,
-) -> Option<ExitCode> {
-    if std::env::var_os("DREAM_NODE").is_some() {
-        return None;
-    }
-    let raw_args = match tool {
-        "elixir" => user_args.to_vec(),
-        "elixirc" => {
-            let mut v = vec!["+elixirc".to_owned()];
-            v.extend_from_slice(user_args);
-            v
-        }
-        "mix" => direct_mix_cli_args(user_args.iter().cloned()),
-        _ => return None,
-    };
 
-    let parsed = parse_elixir_launcher_args(raw_args);
-    if parsed.iex_mode
-        || parsed
-            .erl_pre
-            .iter()
-            .any(|f| matches!(f.as_str(), "-name" | "-sname" | "-remsh"))
-        || parsed.elixir_post.iter().any(|f| f == "--remsh")
-    {
-        return None;
-    }
-    if parsed
-        .elixir_post
-        .first()
-        .is_some_and(|tok| matches!(tok.as_str(), "-v" | "--version" | "-h" | "--help"))
-    {
-        return None;
-    }
-
-    daemon_cmd::mark_quiet_launcher();
-
-    let mut erl_tokens = elixir_erl_options_env();
-    erl_tokens.extend(parsed.erl_pre);
-    let mut pa = Vec::new();
-    let mut pz = Vec::new();
-    let mut i = 0;
-    while i < erl_tokens.len() {
-        match erl_tokens[i].as_str() {
-            "-pa" => {
-                i += 1;
-                while i < erl_tokens.len() && !erl_tokens[i].starts_with('-') {
-                    pa.push(PathBuf::from(&erl_tokens[i]));
-                    i += 1;
-                }
-            }
-            "-pz" => {
-                i += 1;
-                while i < erl_tokens.len() && !erl_tokens[i].starts_with('-') {
-                    pz.push(PathBuf::from(&erl_tokens[i]));
-                    i += 1;
-                }
-            }
-            _ => i += 1,
-        }
-    }
-
-    let (elixir_lib_root, elixir_ebins, embedded_elixir) =
-        if let Some(root) = discover_elixir_root() {
-            let lib = elixir_root_lib(&root);
-            let mut ebins = vec![lib.join("elixir").join("ebin")];
-            if let Ok(rd) = std::fs::read_dir(root.join("lib")) {
-                let mut sibs: Vec<PathBuf> = rd
-                    .filter_map(Result::ok)
-                    .map(|e| e.path().join("ebin"))
-                    .filter(|p| p.is_dir())
-                    .collect();
-                sibs.sort();
-                for s in sibs {
-                    if !ebins.contains(&s) {
-                        ebins.push(s);
-                    }
-                }
-            }
-            (lib, ebins, None)
-        } else if let Some(arch) = bundle.elixir_archive().cloned() {
-            let lib = Path::new(EMBEDDED_ELIXIR_ROOT).join("lib");
-            let ebins = arch.lib_ebin_dirs();
-            (lib, ebins, Some(arch))
-        } else {
-            eprintln!(
-                "dreamvm: no Elixir installation found (DREAM_ELIXIR_ROOT is unset, no \
-             `elixir`/`iex`/`mix` with a lib/elixir/ebin is on PATH, and this build \
-             carries no embedded Elixir). Set DREAM_ELIXIR_ROOT to an Elixir install \
-             root."
-            );
-            return Some(ExitCode::FAILURE);
-        };
-
-    pa.extend(elixir_ebins);
-    let sources = CodePathSources {
-        pa,
-        erl_libs: std::env::var_os("ERL_LIBS"),
-        ..Default::default()
-    };
-    let mut code_path = CodePath::from_sources(&sources);
-    bundle.applications().append_code_paths(&mut code_path);
-    let mut entries: Vec<PathBuf> = code_path.get_path().to_vec();
-
-    let (otp_ebins, embedded_otp, _) = daemon_cmd::discover_otp_ebins_for_core_vm(None, bundle);
-    for ebin in otp_ebins {
-        if !entries.contains(&ebin) {
-            entries.push(ebin);
-        }
-    }
-    if !entries.iter().any(|p| p.as_os_str() == ".") {
-        entries.push(PathBuf::from("."));
-    }
-    for dir in pz {
-        if !entries.contains(&dir) {
-            entries.push(dir);
-        }
-    }
-    code_path.set_path(entries);
-    if let Some(arch) = embedded_elixir {
-        code_path.add_embedded_archive(arch);
-    }
-    if let Some(arch) = embedded_otp {
-        code_path.add_embedded_archive(arch);
-    }
-    bundle.register_archives(&mut code_path);
-
-    let (sched_total, sched_online) = parse_schedulers_from_tokens_and_env(&erl_tokens, false);
-    let mut vm =
-        match build_core_vm_configured(mode, sched_total, sched_online, default_unicode_io()) {
-            Ok(v) => v,
-            Err(err) => {
-                eprintln!("error: {err}");
-                return Some(ExitCode::from(EXIT_INTERNAL));
-            }
-        };
-    let _pg = install_core_vm_subsystems(&vm, None, None, None);
-    vm.configure_code_path(code_path);
-    let ex_lib_str = elixir_lib_root.to_string_lossy().into_owned();
-
-    let code = match vm.run_elixir_cli(&parsed.elixir_post, Some(&ex_lib_str)) {
-        Ok(CoreExecOutcome::Halted(status)) => {
-            ExitCode::from(daemon_cmd::halt_code_for_exit(status))
-        }
-        Ok(CoreExecOutcome::Value(_)) => ExitCode::from(EXIT_SUCCESS),
-        Ok(CoreExecOutcome::Exception { class, reason }) => {
-            eprintln!(
-                "init terminating in do_boot ({{{class},{}}})",
-                erly_dialect::Dialect::Erlang.term(&reason),
-            );
-            ExitCode::from(EXIT_EXCEPTION)
-        }
-        Err(err) => {
-            eprintln!("error: {err}");
-            return Some(ExitCode::from(EXIT_INTERNAL));
-        }
-    };
-    Some(code)
-}

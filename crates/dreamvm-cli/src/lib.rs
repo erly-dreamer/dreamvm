@@ -1627,7 +1627,6 @@ pub fn dispatch_compat_tool_with_bundle(bundle: &RuntimeBundle) -> Option<ExitCo
 
 fn dispatch_named_erl_tool(tool: &str, user_args: Vec<String>, bundle: &RuntimeBundle) -> ExitCode {
     let elixir_cli_startup = daemon_cmd::elixir_cli_startup_eligible(tool, &user_args);
-    let mode = core_engine::default_engine_mode();
     match tool {
         "erlc" => daemon_cmd::run_as_erl_tool_with_bundle(
             "erlc",
@@ -1655,11 +1654,6 @@ fn dispatch_named_erl_tool(tool: &str, user_args: Vec<String>, bundle: &RuntimeB
             elixir_cli_startup,
         ),
         "elixir" => {
-            if let Some(exit) =
-                core_engine::try_run_elixir_on_core_vm("elixir", &user_args, bundle, mode)
-            {
-                return exit;
-            }
             let flags = elixir_erl_flags_for_bundle(user_args, bundle);
             daemon_cmd::run_as_erl_tool_with_bundle(
                 "elixir",
@@ -1669,11 +1663,6 @@ fn dispatch_named_erl_tool(tool: &str, user_args: Vec<String>, bundle: &RuntimeB
             )
         }
         "elixirc" => {
-            if let Some(exit) =
-                core_engine::try_run_elixir_on_core_vm("elixirc", &user_args, bundle, mode)
-            {
-                return exit;
-            }
             let flags = elixirc_erl_flags_for_bundle(user_args, bundle);
             daemon_cmd::run_as_erl_tool_with_bundle(
                 "elixirc",
@@ -1692,11 +1681,6 @@ fn dispatch_named_erl_tool(tool: &str, user_args: Vec<String>, bundle: &RuntimeB
             )
         }
         "mix" => {
-            if let Some(exit) =
-                core_engine::try_run_elixir_on_core_vm("mix", &user_args, bundle, mode)
-            {
-                return exit;
-            }
             let flags = mix_erl_flags_for_bundle(user_args, bundle);
             daemon_cmd::run_as_erl_tool_with_bundle(
                 "mix",

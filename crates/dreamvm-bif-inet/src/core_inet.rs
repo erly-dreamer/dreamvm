@@ -374,11 +374,23 @@ struct CorePendingSelect {
     select_ref: u64,
 }
 
+#[derive(Clone, Copy)]
+enum CoreSocketRcvBuf {
+    Single(i64),
+    Multi { count: i64, size: i64 },
+}
+
+impl Default for CoreSocketRcvBuf {
+    fn default() -> Self {
+        Self::Single(8192)
+    }
+}
+
 #[derive(Default)]
 struct CoreSocketOtpOpts {
     debug: bool,
     iow: bool,
-    rcvbuf: i64,
+    rcvbuf: CoreSocketRcvBuf,
     rcvctrlbuf: i64,
     sndctrlbuf: i64,
     use_registry: bool,
@@ -430,7 +442,7 @@ impl CoreSocketResource {
             otp_opts: Mutex::new(CoreSocketOtpOpts {
                 debug: false,
                 iow: false,
-                rcvbuf: 8192,
+                rcvbuf: CoreSocketRcvBuf::Single(8192),
                 rcvctrlbuf: 1024,
                 sndctrlbuf: 1024,
                 use_registry: true,
@@ -2060,11 +2072,21 @@ pub fn cbif_prim_socket_nif_accept_2<'ctx, 'call, 'vm>(
     match accepted {
         Ok((conn_sock, _peer_addr)) => {
             res.counters.accept_count.fetch_add(1, Ordering::Relaxed);
-            let use_reg = res
-                .otp_opts
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .use_registry;
+            let (debug, iow, rcvbuf, rcvctrlbuf, sndctrlbuf, use_reg, select_read) = {
+                let p = res
+                    .otp_opts
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                (
+                    p.debug,
+                    p.iow,
+                    p.rcvbuf,
+                    p.rcvctrlbuf,
+                    p.sndctrlbuf,
+                    p.use_registry,
+                    p.select_read,
+                )
+            };
             let reg = current_core_socket_registry();
             let child_id = reg.insert_socket(
                 conn_sock,
@@ -2074,11 +2096,17 @@ pub fn cbif_prim_socket_nif_accept_2<'ctx, 'call, 'vm>(
                 env.self_pid,
             );
             if let Some(child_res) = reg.get_socket(child_id) {
-                child_res
+                let mut co = child_res
                     .otp_opts
                     .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .use_registry = use_reg;
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                co.debug = debug;
+                co.iow = iow;
+                co.rcvbuf = rcvbuf;
+                co.rcvctrlbuf = rcvctrlbuf;
+                co.sndctrlbuf = sndctrlbuf;
+                co.use_registry = use_reg;
+                co.select_read = select_read;
             }
             if use_reg {
                 reg.emit_notifications(&[CoreSocketNotification::Registry {
@@ -2474,7 +2502,7 @@ pub fn cbif_prim_socket_nif_recv_4<'ctx, 'call, 'vm>(
     env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let [sock_v, len_v, _flags_v, ref_v] = args else {
+    let [sock_v, len_v, flags_v, ref_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
     let (id, res) = match resolve_socket_resource(env.ctx, env.atoms, sock_v.raw()) {
@@ -2485,16 +2513,38 @@ pub fn cbif_prim_socket_nif_recv_4<'ctx, 'call, 'vm>(
         Ok(l) => l,
         Err(e) => return BifRet::err(e),
     };
-    let cap = if req_len == 0 {
-        DEFAULT_RECV_CHUNK_BYTES
+    let rcvbuf_cfg = res
+        .otp_opts
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .rcvbuf;
+    let (max_iters, chunk_cap) = if req_len == 0 {
+        match rcvbuf_cfg {
+            CoreSocketRcvBuf::Single(sz) => (
+                1usize,
+                usize::try_from(sz)
+                    .unwrap_or(DEFAULT_RECV_CHUNK_BYTES)
+                    .clamp(1, MAX_INET_IO_BYTES),
+            ),
+            CoreSocketRcvBuf::Multi { count, size } => (
+                usize::try_from(count).unwrap_or(1).clamp(1, 1024),
+                usize::try_from(size)
+                    .unwrap_or(DEFAULT_RECV_CHUNK_BYTES)
+                    .clamp(1, MAX_INET_IO_BYTES),
+            ),
+        }
     } else {
-        req_len
+        (1usize, req_len)
     };
+    let flags_i32 = read_int_i64(&env.ctx.heap, flags_v.raw())
+        .and_then(|v| i32::try_from(v).ok())
+        .unwrap_or(0);
+    let msg_flags = nix::sys::socket::MsgFlags::from_bits_truncate(flags_i32);
     let select_ref = parse_select_ref_id(&env.ctx.heap, ref_v.raw());
     res.counters.read_tries.fetch_add(1, Ordering::Relaxed);
 
-    let mut buf = vec![0u8; cap];
-    let recv_res = {
+    let mut chunk = vec![0u8; chunk_cap];
+    let recv_res: Result<Vec<u8>, io::Error> = {
         let guard = res
             .inner
             .lock()
@@ -2502,19 +2552,41 @@ pub fn cbif_prim_socket_nif_recv_4<'ctx, 'call, 'vm>(
         let Some(sock) = guard.as_ref() else {
             return alloc_error_atom(env.ctx, env.atoms, "closed");
         };
-        sock.as_fd();
-        let mut s_ref = sock;
-        s_ref.read(&mut buf)
+        let fd = sock.as_raw_fd();
+        match nix::sys::socket::recv(fd, &mut chunk, msg_flags) {
+            Ok(0) => Ok(Vec::new()),
+            Ok(first_n) => {
+                let mut acc = Vec::with_capacity(first_n);
+                acc.extend_from_slice(chunk.get(..first_n).unwrap_or(&[]));
+                if max_iters > 1 && (flags_i32 & libc::MSG_PEEK) == 0 && first_n == chunk_cap {
+                    for _ in 1..max_iters {
+                        if acc.len() >= MAX_INET_IO_BYTES {
+                            break;
+                        }
+                        match nix::sys::socket::recv(fd, &mut chunk, msg_flags) {
+                            Ok(0) | Err(_) => break,
+                            Ok(more_n) => {
+                                acc.extend_from_slice(chunk.get(..more_n).unwrap_or(&[]));
+                                if more_n < chunk_cap {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(acc)
+            }
+            Err(errno) => Err(io::Error::from_raw_os_error(errno as i32)),
+        }
     };
     match recv_res {
-        Ok(0) => alloc_error_atom(env.ctx, env.atoms, "closed"),
-        Ok(n) => {
+        Ok(bytes) if bytes.is_empty() => alloc_error_atom(env.ctx, env.atoms, "closed"),
+        Ok(bytes) => {
             res.counters
                 .read_bytes
-                .fetch_add(n as u64, Ordering::Relaxed);
+                .fetch_add(bytes.len() as u64, Ordering::Relaxed);
             res.counters.read_packets.fetch_add(1, Ordering::Relaxed);
-            let got = buf.get(..n).unwrap_or(&[]);
-            let bin = alloc_binary_raw(&mut env.ctx.heap, got);
+            let bin = alloc_binary_raw(&mut env.ctx.heap, &bytes);
             alloc_ok_tuple(env.ctx, bin)
         }
         Err(e) if e.kind() == io::ErrorKind::WouldBlock => handle_socket_would_block(
@@ -2953,17 +3025,36 @@ fn resolve_nif_num_level_opt(
     find_plain_option_by_numbers(sys_level, opt_num).map(ResolvedOptTarget::Plain)
 }
 
+fn alloc_invalid_setopt<'call>(
+    ctx: &mut BifCtx<'call>,
+    atoms: &AtomTable,
+    from_nif: bool,
+    reason: &str,
+) -> BifRet<'call> {
+    if from_nif {
+        let inv = RawWord::atom(atoms.intern("invalid"));
+        let r = RawWord::atom(atoms.intern(reason));
+        let tup = alloc_tuple2_raw(ctx, inv, r);
+        BifRet::ok(ctx.brand_raw(tup))
+    } else {
+        alloc_error_atom(ctx, atoms, "einval")
+    }
+}
+
 fn execute_setopt_target<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     id: ColdHandleId,
     res: &CoreSocketResource,
     target: ResolvedOptTarget,
     val_w: RawWord,
+    from_nif: bool,
 ) -> BifRet<'call> {
     match target {
         ResolvedOptTarget::SocketDomain
         | ResolvedOptTarget::SocketType
-        | ResolvedOptTarget::SocketProtocol => alloc_error_atom(env.ctx, env.atoms, "einval"),
+        | ResolvedOptTarget::SocketProtocol => {
+            alloc_invalid_setopt(env.ctx, env.atoms, from_nif, "socket_option")
+        }
         ResolvedOptTarget::SocketLinger => {
             let read = turn_read_for(&env.ctx.heap);
             let pairs = collect_map_pairs(&read, val_w);
@@ -2975,26 +3066,26 @@ fn execute_setopt_target<'call>(
                 for (k, v) in pairs {
                     if k.0 == k_on.0 {
                         let Some(b) = read_bool(v) else {
-                            return alloc_error_atom(env.ctx, env.atoms, "einval");
+                            return alloc_invalid_setopt(env.ctx, env.atoms, from_nif, "value");
                         };
                         onoff = b;
                     } else if k.0 == k_linger.0 {
                         let Some(s) =
                             read_int_i64(&env.ctx.heap, v).and_then(|n| i32::try_from(n).ok())
                         else {
-                            return alloc_error_atom(env.ctx, env.atoms, "einval");
+                            return alloc_invalid_setopt(env.ctx, env.atoms, from_nif, "value");
                         };
                         sec = s;
                     }
                 }
             } else if let Some([on_w, sec_w]) = read_tuple(&env.ctx.heap, val_w) {
                 let Some(b) = read_bool(*on_w) else {
-                    return alloc_error_atom(env.ctx, env.atoms, "einval");
+                    return alloc_invalid_setopt(env.ctx, env.atoms, from_nif, "value");
                 };
                 let Some(s) =
                     read_int_i64(&env.ctx.heap, *sec_w).and_then(|n| i32::try_from(n).ok())
                 else {
-                    return alloc_error_atom(env.ctx, env.atoms, "einval");
+                    return alloc_invalid_setopt(env.ctx, env.atoms, from_nif, "value");
                 };
                 onoff = b;
                 sec = s;
@@ -3002,7 +3093,7 @@ fn execute_setopt_target<'call>(
                 onoff = true;
                 sec = 0;
             } else {
-                return alloc_error_atom(env.ctx, env.atoms, "einval");
+                return alloc_invalid_setopt(env.ctx, env.atoms, from_nif, "value");
             }
             let guard = res
                 .inner
@@ -3018,12 +3109,12 @@ fn execute_setopt_target<'call>(
         }
         ResolvedOptTarget::Plain(opt) => {
             if opt.access == OptAccess::ReadOnly {
-                return alloc_error_atom(env.ctx, env.atoms, "einval");
+                return alloc_invalid_setopt(env.ctx, env.atoms, from_nif, "socket_option");
             }
             let payload: Vec<u8> = match opt.shape {
                 OptShape::Bool => {
                     let Some(b) = read_bool(val_w) else {
-                        return alloc_error_atom(env.ctx, env.atoms, "einval");
+                        return alloc_invalid_setopt(env.ctx, env.atoms, from_nif, "value");
                     };
                     let v: i32 = if b { 1 } else { 0 };
                     v.to_ne_bytes().to_vec()
@@ -3032,7 +3123,7 @@ fn execute_setopt_target<'call>(
                     let Some(n) =
                         read_int_i64(&env.ctx.heap, val_w).and_then(|x| i32::try_from(x).ok())
                     else {
-                        return alloc_error_atom(env.ctx, env.atoms, "einval");
+                        return alloc_invalid_setopt(env.ctx, env.atoms, from_nif, "value");
                     };
                     n.to_ne_bytes().to_vec()
                 }
@@ -3040,16 +3131,16 @@ fn execute_setopt_target<'call>(
                     let Some(n) =
                         read_int_i64(&env.ctx.heap, val_w).and_then(|x| u32::try_from(x).ok())
                     else {
-                        return alloc_error_atom(env.ctx, env.atoms, "einval");
+                        return alloc_invalid_setopt(env.ctx, env.atoms, from_nif, "value");
                     };
                     n.to_ne_bytes().to_vec()
                 }
                 OptShape::Str { max, .. } => {
                     let Ok(mut s) = read_string_bytes(env.ctx, val_w, max) else {
-                        return alloc_error_atom(env.ctx, env.atoms, "einval");
+                        return alloc_invalid_setopt(env.ctx, env.atoms, from_nif, "value");
                     };
                     if s.len() >= max {
-                        return alloc_error_atom(env.ctx, env.atoms, "einval");
+                        return alloc_invalid_setopt(env.ctx, env.atoms, from_nif, "value");
                     }
                     s.push(0);
                     s
@@ -3078,7 +3169,7 @@ fn execute_setopt_target<'call>(
             {
                 n.to_ne_bytes().to_vec()
             } else {
-                return alloc_error_atom(env.ctx, env.atoms, "einval");
+                return alloc_invalid_setopt(env.ctx, env.atoms, from_nif, "value");
             };
             let guard = res
                 .inner
@@ -3096,7 +3187,7 @@ fn execute_setopt_target<'call>(
             match code {
                 1001 => {
                     let Some(b) = read_bool(val_w) else {
-                        return alloc_error_atom(env.ctx, env.atoms, "einval");
+                        return alloc_invalid_setopt(env.ctx, env.atoms, from_nif, "value");
                     };
                     res.otp_opts
                         .lock()
@@ -3105,7 +3196,7 @@ fn execute_setopt_target<'call>(
                 }
                 1002 => {
                     let Some(b) = read_bool(val_w) else {
-                        return alloc_error_atom(env.ctx, env.atoms, "einval");
+                        return alloc_invalid_setopt(env.ctx, env.atoms, from_nif, "value");
                     };
                     res.otp_opts
                         .lock()
@@ -3114,7 +3205,7 @@ fn execute_setopt_target<'call>(
                 }
                 1003 => {
                     if val_w.as_pid().is_none() {
-                        return alloc_error_atom(env.ctx, env.atoms, "einval");
+                        return alloc_invalid_setopt(env.ctx, env.atoms, from_nif, "value");
                     }
                     if res.owner_pid() != RawWord::NIL && env.self_pid != res.owner_pid() {
                         return alloc_error_atom(env.ctx, env.atoms, "not_owner");
@@ -3122,17 +3213,36 @@ fn execute_setopt_target<'call>(
                     current_core_socket_registry().update_owner(id, val_w);
                 }
                 1004 => {
-                    let Some(n) = read_int_i64(&env.ctx.heap, val_w).filter(|&v| v > 0) else {
-                        return alloc_error_atom(env.ctx, env.atoms, "einval");
+                    let parsed = if atom_eq(env.atoms, val_w, "default") {
+                        Some(CoreSocketRcvBuf::Single(8192))
+                    } else if let Some(n) = read_int_i64(&env.ctx.heap, val_w).filter(|&v| v > 0) {
+                        Some(CoreSocketRcvBuf::Single(n))
+                    } else if let Some([cnt_w, sz_w]) = read_tuple(&env.ctx.heap, val_w)
+                        && let Some(count) =
+                            read_int_i64(&env.ctx.heap, *cnt_w).filter(|&v| v > 0)
+                        && let Some(size) =
+                            read_int_i64(&env.ctx.heap, *sz_w).filter(|&v| v > 0)
+                    {
+                        Some(CoreSocketRcvBuf::Multi { count, size })
+                    } else {
+                        None
+                    };
+                    let Some(cfg) = parsed else {
+                        return alloc_invalid_setopt(env.ctx, env.atoms, from_nif, "value");
                     };
                     res.otp_opts
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .rcvbuf = n;
+                        .rcvbuf = cfg;
                 }
                 1006 => {
-                    let Some(n) = read_int_i64(&env.ctx.heap, val_w).filter(|&v| v >= 0) else {
-                        return alloc_error_atom(env.ctx, env.atoms, "einval");
+                    let parsed = if atom_eq(env.atoms, val_w, "default") {
+                        Some(1024)
+                    } else {
+                        read_int_i64(&env.ctx.heap, val_w).filter(|&v| v > 0)
+                    };
+                    let Some(n) = parsed else {
+                        return alloc_invalid_setopt(env.ctx, env.atoms, from_nif, "value");
                     };
                     res.otp_opts
                         .lock()
@@ -3140,8 +3250,13 @@ fn execute_setopt_target<'call>(
                         .rcvctrlbuf = n;
                 }
                 1007 => {
-                    let Some(n) = read_int_i64(&env.ctx.heap, val_w).filter(|&v| v >= 0) else {
-                        return alloc_error_atom(env.ctx, env.atoms, "einval");
+                    let parsed = if atom_eq(env.atoms, val_w, "default") {
+                        Some(1024)
+                    } else {
+                        read_int_i64(&env.ctx.heap, val_w).filter(|&v| v > 0)
+                    };
+                    let Some(n) = parsed else {
+                        return alloc_invalid_setopt(env.ctx, env.atoms, from_nif, "value");
                     };
                     res.otp_opts
                         .lock()
@@ -3150,7 +3265,7 @@ fn execute_setopt_target<'call>(
                 }
                 1010 => {
                     let Some(b) = read_bool(val_w) else {
-                        return alloc_error_atom(env.ctx, env.atoms, "einval");
+                        return alloc_invalid_setopt(env.ctx, env.atoms, from_nif, "value");
                     };
                     let notify_add = {
                         let mut guard = res
@@ -3173,7 +3288,7 @@ fn execute_setopt_target<'call>(
                 }
                 1011 => {
                     let Some(b) = read_bool(val_w) else {
-                        return alloc_error_atom(env.ctx, env.atoms, "einval");
+                        return alloc_invalid_setopt(env.ctx, env.atoms, from_nif, "value");
                     };
                     res.otp_opts
                         .lock()
@@ -3185,14 +3300,27 @@ fn execute_setopt_target<'call>(
                         &mut env.ctx.heap,
                         val_w,
                     ) else {
-                        return alloc_error_atom(env.ctx, env.atoms, "einval");
+                        return alloc_invalid_setopt(env.ctx, env.atoms, from_nif, "value");
                     };
                     res.otp_opts
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .meta = Some(row);
                 }
-                _ => return alloc_error_atom(env.ctx, env.atoms, "einval"),
+                _ => {
+                    if from_nif {
+                        let inv = RawWord::atom(env.atoms.intern("invalid"));
+                        let otp_so = RawWord::atom(env.atoms.intern("otp_socket_option"));
+                        let inner = alloc_tuple2_raw(
+                            env.ctx,
+                            otp_so,
+                            RawWord::small(i64::from(code)),
+                        );
+                        let reason = alloc_tuple2_raw(env.ctx, inv, inner);
+                        return BifRet::err(BifErr::CustomTerm(env.ctx.brand_raw(reason)));
+                    }
+                    return alloc_error_atom(env.ctx, env.atoms, "einval");
+                }
             }
             BifRet::ok(env.ctx.brand_raw(RawWord::atom(ATOM_OK)))
         }
@@ -3378,7 +3506,14 @@ fn execute_getopt_target<'call>(
                 1001 => RawWord::atom(if opts.debug { ATOM_TRUE } else { ATOM_FALSE }),
                 1002 => RawWord::atom(if opts.iow { ATOM_TRUE } else { ATOM_FALSE }),
                 1003 => res.owner_pid(),
-                1004 => alloc_i64_word(&mut env.ctx.heap, opts.rcvbuf),
+                1004 => match opts.rcvbuf {
+                    CoreSocketRcvBuf::Single(n) => alloc_i64_word(&mut env.ctx.heap, n),
+                    CoreSocketRcvBuf::Multi { count, size } => {
+                        let cw = alloc_i64_word(&mut env.ctx.heap, count);
+                        let sw = alloc_i64_word(&mut env.ctx.heap, size);
+                        alloc_tuple2_raw(env.ctx, cw, sw)
+                    }
+                },
                 1006 => alloc_i64_word(&mut env.ctx.heap, opts.rcvctrlbuf),
                 1007 => alloc_i64_word(&mut env.ctx.heap, opts.sndctrlbuf),
                 1008 => RawWord::small(i64::from(res.raw_fd)),
@@ -3434,7 +3569,14 @@ pub fn cbif_prim_socket_nif_setopt_5<'ctx, 'call, 'vm>(
         && let Some(opt) =
             read_int_i64(&env.ctx.heap, *optnum_w).and_then(|v| i32::try_from(v).ok())
     {
-        return execute_setopt_target(env, id, &res, ResolvedOptTarget::Raw { level, opt }, *bin_w);
+        return execute_setopt_target(
+            env,
+            id,
+            &res,
+            ResolvedOptTarget::Raw { level, opt },
+            *bin_w,
+            false,
+        );
     }
     let native_flag = read_int_i64(&env.ctx.heap, a4_v.raw()) == Some(1);
     if let Some(target) = resolve_nif_num_level_opt(
@@ -3444,12 +3586,12 @@ pub fn cbif_prim_socket_nif_setopt_5<'ctx, 'call, 'vm>(
         a2_v.raw(),
         native_flag,
     ) {
-        return execute_setopt_target(env, id, &res, target, a3_v.raw());
+        return execute_setopt_target(env, id, &res, target, a3_v.raw(), true);
     }
     if let Some(target) = resolve_opt_spec_tuple(&env.ctx.heap, env.atoms, a3_v.raw(), false) {
-        return execute_setopt_target(env, id, &res, target, a4_v.raw());
+        return execute_setopt_target(env, id, &res, target, a4_v.raw(), false);
     }
-    alloc_error_atom(env.ctx, env.atoms, "enoprotoopt")
+    alloc_invalid_setopt(env.ctx, env.atoms, true, "socket_option")
 }
 
 /// `prim_socket:setopt/3` (`(SRef, {Level, Opt}, Value) -> ok | {error, Reason}`)
@@ -3467,7 +3609,7 @@ pub fn cbif_prim_socket_setopt_3<'ctx, 'call, 'vm>(
     let Some(target) = resolve_opt_spec_tuple(&env.ctx.heap, env.atoms, opt_v.raw(), false) else {
         return alloc_error_atom(env.ctx, env.atoms, "enoprotoopt");
     };
-    execute_setopt_target(env, id, &res, target, val_v.raw())
+    execute_setopt_target(env, id, &res, target, val_v.raw(), false)
 }
 
 /// `prim_socket:setopt_native/3` (`(SRef, {Level, OptNum}, Value) -> ok | {error, Reason}`)
@@ -3485,7 +3627,7 @@ pub fn cbif_prim_socket_setopt_native_3<'ctx, 'call, 'vm>(
     let Some(target) = resolve_opt_spec_tuple(&env.ctx.heap, env.atoms, opt_v.raw(), true) else {
         return alloc_error_atom(env.ctx, env.atoms, "enoprotoopt");
     };
-    execute_setopt_target(env, id, &res, target, val_v.raw())
+    execute_setopt_target(env, id, &res, target, val_v.raw(), false)
 }
 
 /// `prim_socket:nif_getopt/5` (`(SRef, NumLevel, NumOpt, Kind, ValueOrSpec)`)
@@ -4321,7 +4463,17 @@ pub fn cbif_prim_net_nif_info_0<'ctx, 'call, 'vm>(
     if !args.is_empty() {
         return BifRet::err(BifErr::BadArity);
     }
-    let map_w = alloc_map_from_raw_pairs(env.ctx, &[]);
+    let pairs = [
+        (
+            RawWord::atom(env.atoms.intern("debug")),
+            RawWord::atom(dreamvm_core_word::ATOM_FALSE),
+        ),
+        (
+            RawWord::atom(env.atoms.intern("netns")),
+            RawWord::atom(dreamvm_core_word::ATOM_FALSE),
+        ),
+    ];
+    let map_w = alloc_map_from_raw_pairs(env.ctx, &pairs);
     BifRet::ok(env.ctx.brand_raw(map_w))
 }
 
@@ -4426,7 +4578,7 @@ pub fn cbif_prim_net_nif_getaddrinfo_3<'ctx, 'call, 'vm>(
     env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let [_ref_v, host_v, serv_v] = args else {
+    let [host_v, serv_v, _hints_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
     cbif_prim_net_getaddrinfo_common(env, host_v.raw(), serv_v.raw())
@@ -5188,8 +5340,6 @@ macro_rules! declare_core_inet_bifs {
 
 declare_core_inet_bifs!(
     inventory: [
-    ("prim_socket", "on_load", 0, 1, false, cbif_prim_on_load),
-    ("prim_socket", "on_load", 1, 1, false, cbif_prim_on_load),
     (
         "prim_socket",
         "nif_command",
@@ -5216,22 +5366,6 @@ declare_core_inet_bifs!(
     ),
     (
         "prim_socket",
-        "open",
-        2,
-        5,
-        true,
-        cbif_prim_socket_nif_open_2
-    ),
-    (
-        "prim_socket",
-        "open",
-        4,
-        5,
-        true,
-        cbif_prim_socket_nif_open_4
-    ),
-    (
-        "prim_socket",
         "nif_bind",
         2,
         4,
@@ -5244,22 +5378,6 @@ declare_core_inet_bifs!(
         3,
         4,
         false,
-        cbif_prim_socket_nif_bind_3
-    ),
-    (
-        "prim_socket",
-        "bind",
-        2,
-        4,
-        true,
-        cbif_prim_socket_nif_bind_2
-    ),
-    (
-        "prim_socket",
-        "bind",
-        3,
-        4,
-        true,
         cbif_prim_socket_nif_bind_3
     ),
     (
@@ -5272,14 +5390,6 @@ declare_core_inet_bifs!(
     ),
     (
         "prim_socket",
-        "listen",
-        2,
-        3,
-        true,
-        cbif_prim_socket_nif_listen_2
-    ),
-    (
-        "prim_socket",
         "nif_accept",
         2,
         4,
@@ -5288,14 +5398,6 @@ declare_core_inet_bifs!(
     ),
     (
         "prim_socket",
-        "accept",
-        2,
-        4,
-        true,
-        cbif_prim_socket_nif_accept_2
-    ),
-    (
-        "prim_socket",
         "nif_connect",
         1,
         3,
@@ -5308,22 +5410,6 @@ declare_core_inet_bifs!(
         3,
         5,
         false,
-        cbif_prim_socket_nif_connect_3
-    ),
-    (
-        "prim_socket",
-        "connect",
-        1,
-        3,
-        true,
-        cbif_prim_socket_nif_connect_1
-    ),
-    (
-        "prim_socket",
-        "connect",
-        3,
-        5,
-        true,
         cbif_prim_socket_nif_connect_3
     ),
     (
@@ -5334,7 +5420,6 @@ declare_core_inet_bifs!(
         false,
         cbif_prim_socket_nif_send_4
     ),
-    ("prim_socket", "send", 4, 4, true, cbif_prim_socket_send_4),
     (
         "prim_socket",
         "nif_sendv",
@@ -5353,26 +5438,10 @@ declare_core_inet_bifs!(
     ),
     (
         "prim_socket",
-        "sendto",
-        5,
-        4,
-        true,
-        cbif_prim_socket_sendto_5
-    ),
-    (
-        "prim_socket",
         "nif_sendmsg",
         5,
         4,
         false,
-        cbif_prim_socket_nif_sendmsg_5
-    ),
-    (
-        "prim_socket",
-        "sendmsg",
-        5,
-        4,
-        true,
         cbif_prim_socket_nif_sendmsg_5
     ),
     (
@@ -5417,14 +5486,6 @@ declare_core_inet_bifs!(
     ),
     (
         "prim_socket",
-        "recv",
-        4,
-        4,
-        true,
-        cbif_prim_socket_nif_recv_4
-    ),
-    (
-        "prim_socket",
         "nif_recvfrom",
         4,
         4,
@@ -5433,26 +5494,10 @@ declare_core_inet_bifs!(
     ),
     (
         "prim_socket",
-        "recvfrom",
-        4,
-        4,
-        true,
-        cbif_prim_socket_nif_recvfrom_safe_4
-    ),
-    (
-        "prim_socket",
         "nif_recvmsg",
         5,
         4,
         false,
-        cbif_prim_socket_nif_recvmsg_5
-    ),
-    (
-        "prim_socket",
-        "recvmsg",
-        5,
-        4,
-        true,
         cbif_prim_socket_nif_recvmsg_5
     ),
     (
@@ -5481,34 +5526,10 @@ declare_core_inet_bifs!(
     ),
     (
         "prim_socket",
-        "close",
-        1,
-        2,
-        true,
-        cbif_prim_socket_nif_close_1
-    ),
-    (
-        "prim_socket",
-        "finalize_close",
-        1,
-        2,
-        true,
-        cbif_prim_socket_nif_close_1
-    ),
-    (
-        "prim_socket",
         "nif_shutdown",
         2,
         2,
         false,
-        cbif_prim_socket_nif_shutdown_2
-    ),
-    (
-        "prim_socket",
-        "shutdown",
-        2,
-        2,
-        true,
         cbif_prim_socket_nif_shutdown_2
     ),
     (
@@ -5518,22 +5539,6 @@ declare_core_inet_bifs!(
         2,
         false,
         cbif_prim_socket_nif_setopt_5
-    ),
-    (
-        "prim_socket",
-        "setopt",
-        3,
-        2,
-        true,
-        cbif_prim_socket_setopt_3
-    ),
-    (
-        "prim_socket",
-        "setopt_native",
-        3,
-        2,
-        true,
-        cbif_prim_socket_setopt_native_3
     ),
     (
         "prim_socket",
@@ -5551,30 +5556,12 @@ declare_core_inet_bifs!(
         false,
         cbif_prim_socket_nif_getopt_5
     ),
-    ("prim_socket", "getopt", 2, 2, true, cbif_prim_socket_getopt),
-    ("prim_socket", "getopt", 3, 2, true, cbif_prim_socket_getopt),
-    (
-        "prim_socket",
-        "getopt_native",
-        3,
-        2,
-        true,
-        cbif_prim_socket_getopt_native_3
-    ),
     (
         "prim_socket",
         "nif_sockname",
         1,
         2,
         false,
-        cbif_prim_socket_nif_sockname_1
-    ),
-    (
-        "prim_socket",
-        "sockname",
-        1,
-        2,
-        true,
         cbif_prim_socket_nif_sockname_1
     ),
     (
@@ -5591,14 +5578,6 @@ declare_core_inet_bifs!(
         1,
         2,
         false,
-        cbif_prim_socket_nif_peername_1
-    ),
-    (
-        "prim_socket",
-        "peername",
-        1,
-        2,
-        true,
         cbif_prim_socket_nif_peername_1
     ),
     (
@@ -5627,27 +5606,10 @@ declare_core_inet_bifs!(
     ),
     (
         "prim_socket",
-        "info",
-        0,
-        2,
-        true,
-        cbif_prim_socket_nif_info_0
-    ),
-    ("prim_socket", "info", 1, 2, true, cbif_prim_socket_info_1),
-    (
-        "prim_socket",
         "nif_cancel",
         3,
         2,
         false,
-        cbif_prim_socket_nif_cancel_3
-    ),
-    (
-        "prim_socket",
-        "cancel",
-        3,
-        2,
-        true,
         cbif_prim_socket_nif_cancel_3
     ),
     (
@@ -5665,30 +5627,6 @@ declare_core_inet_bifs!(
         1,
         false,
         cbif_prim_socket_nif_supports_1
-    ),
-    (
-        "prim_socket",
-        "supports",
-        0,
-        1,
-        true,
-        cbif_prim_socket_nif_supports_0
-    ),
-    (
-        "prim_socket",
-        "supports",
-        1,
-        1,
-        true,
-        cbif_prim_socket_supports_1
-    ),
-    (
-        "prim_socket",
-        "supports",
-        2,
-        1,
-        true,
-        cbif_prim_socket_supports_2
     ),
     (
         "prim_socket",
@@ -5722,8 +5660,6 @@ declare_core_inet_bifs!(
         false,
         cbif_prim_socket_enotsup
     ),
-    ("prim_net", "on_load", 0, 1, false, cbif_prim_on_load),
-    ("prim_net", "on_load", 1, 1, false, cbif_prim_on_load),
     (
         "prim_net",
         "nif_command",
@@ -5740,21 +5676,12 @@ declare_core_inet_bifs!(
         false,
         cbif_prim_net_nif_info_0
     ),
-    ("prim_net", "info", 0, 1, true, cbif_prim_net_nif_info_0),
     (
         "prim_net",
         "nif_gethostname",
         0,
         2,
         false,
-        cbif_prim_net_gethostname_0
-    ),
-    (
-        "prim_net",
-        "gethostname",
-        0,
-        2,
-        true,
         cbif_prim_net_gethostname_0
     ),
     (
@@ -5767,26 +5694,10 @@ declare_core_inet_bifs!(
     ),
     (
         "prim_net",
-        "getaddrinfo",
-        2,
-        10,
-        true,
-        cbif_prim_net_getaddrinfo_2
-    ),
-    (
-        "prim_net",
         "nif_getnameinfo",
         2,
         5,
         false,
-        cbif_prim_net_getnameinfo_2
-    ),
-    (
-        "prim_net",
-        "getnameinfo",
-        2,
-        5,
-        true,
         cbif_prim_net_getnameinfo_2
     ),
     (
@@ -5799,26 +5710,10 @@ declare_core_inet_bifs!(
     ),
     (
         "prim_net",
-        "getservbyname",
-        2,
-        3,
-        true,
-        cbif_prim_net_getservbyname_2
-    ),
-    (
-        "prim_net",
         "nif_getservbyport",
         2,
         3,
         false,
-        cbif_prim_net_getservbyport_2
-    ),
-    (
-        "prim_net",
-        "getservbyport",
-        2,
-        3,
-        true,
         cbif_prim_net_getservbyport_2
     ),
     (
@@ -5831,26 +5726,10 @@ declare_core_inet_bifs!(
     ),
     (
         "prim_net",
-        "if_name2index",
-        1,
-        2,
-        true,
-        cbif_prim_net_if_name2index_1
-    ),
-    (
-        "prim_net",
         "nif_if_index2name",
         1,
         2,
         false,
-        cbif_prim_net_if_index2name_1
-    ),
-    (
-        "prim_net",
-        "if_index2name",
-        1,
-        2,
-        true,
         cbif_prim_net_if_index2name_1
     ),
     (
@@ -5861,21 +5740,12 @@ declare_core_inet_bifs!(
         false,
         cbif_prim_net_if_names_0
     ),
-    ("prim_net", "if_names", 0, 3, true, cbif_prim_net_if_names_0),
     (
         "prim_net",
         "nif_getifaddrs",
         1,
         4,
         false,
-        cbif_prim_net_getifaddrs_1
-    ),
-    (
-        "prim_net",
-        "getifaddrs",
-        1,
-        4,
-        true,
         cbif_prim_net_getifaddrs_1
     ),
     (
@@ -5941,6 +5811,50 @@ declare_core_inet_bifs!(
     ("inet", "getaddrs_tm", 3, 10, true, cbif_inet_getaddrs_tm_3),
     ],
     table_only: [
+    ("prim_socket", "on_load", 0, 1, false, cbif_prim_on_load),
+    ("prim_socket", "on_load", 1, 1, false, cbif_prim_on_load),
+    ("prim_socket", "open", 2, 5, true, cbif_prim_socket_nif_open_2),
+    ("prim_socket", "open", 4, 5, true, cbif_prim_socket_nif_open_4),
+    ("prim_socket", "bind", 2, 4, true, cbif_prim_socket_nif_bind_2),
+    ("prim_socket", "bind", 3, 4, true, cbif_prim_socket_nif_bind_3),
+    ("prim_socket", "listen", 2, 3, true, cbif_prim_socket_nif_listen_2),
+    ("prim_socket", "accept", 2, 4, true, cbif_prim_socket_nif_accept_2),
+    ("prim_socket", "connect", 1, 3, true, cbif_prim_socket_nif_connect_1),
+    ("prim_socket", "connect", 3, 5, true, cbif_prim_socket_nif_connect_3),
+    ("prim_socket", "send", 4, 4, true, cbif_prim_socket_send_4),
+    ("prim_socket", "sendto", 5, 4, true, cbif_prim_socket_sendto_5),
+    ("prim_socket", "sendmsg", 5, 4, true, cbif_prim_socket_nif_sendmsg_5),
+    ("prim_socket", "recv", 4, 4, true, cbif_prim_socket_nif_recv_4),
+    ("prim_socket", "recvfrom", 4, 4, true, cbif_prim_socket_nif_recvfrom_safe_4),
+    ("prim_socket", "recvmsg", 5, 4, true, cbif_prim_socket_nif_recvmsg_5),
+    ("prim_socket", "close", 1, 2, true, cbif_prim_socket_nif_close_1),
+    ("prim_socket", "finalize_close", 1, 2, true, cbif_prim_socket_nif_close_1),
+    ("prim_socket", "shutdown", 2, 2, true, cbif_prim_socket_nif_shutdown_2),
+    ("prim_socket", "setopt", 3, 2, true, cbif_prim_socket_setopt_3),
+    ("prim_socket", "setopt_native", 3, 2, true, cbif_prim_socket_setopt_native_3),
+    ("prim_socket", "getopt", 2, 2, true, cbif_prim_socket_getopt),
+    ("prim_socket", "getopt", 3, 2, true, cbif_prim_socket_getopt),
+    ("prim_socket", "getopt_native", 3, 2, true, cbif_prim_socket_getopt_native_3),
+    ("prim_socket", "sockname", 1, 2, true, cbif_prim_socket_nif_sockname_1),
+    ("prim_socket", "peername", 1, 2, true, cbif_prim_socket_nif_peername_1),
+    ("prim_socket", "info", 0, 2, true, cbif_prim_socket_nif_info_0),
+    ("prim_socket", "info", 1, 2, true, cbif_prim_socket_info_1),
+    ("prim_socket", "cancel", 3, 2, true, cbif_prim_socket_nif_cancel_3),
+    ("prim_socket", "supports", 0, 1, true, cbif_prim_socket_nif_supports_0),
+    ("prim_socket", "supports", 1, 1, true, cbif_prim_socket_supports_1),
+    ("prim_socket", "supports", 2, 1, true, cbif_prim_socket_supports_2),
+    ("prim_net", "on_load", 0, 1, false, cbif_prim_on_load),
+    ("prim_net", "on_load", 1, 1, false, cbif_prim_on_load),
+    ("prim_net", "info", 0, 1, true, cbif_prim_net_nif_info_0),
+    ("prim_net", "gethostname", 0, 2, true, cbif_prim_net_gethostname_0),
+    ("prim_net", "getaddrinfo", 2, 10, true, cbif_prim_net_getaddrinfo_2),
+    ("prim_net", "getnameinfo", 2, 5, true, cbif_prim_net_getnameinfo_2),
+    ("prim_net", "getservbyname", 2, 3, true, cbif_prim_net_getservbyname_2),
+    ("prim_net", "getservbyport", 2, 3, true, cbif_prim_net_getservbyport_2),
+    ("prim_net", "if_name2index", 1, 2, true, cbif_prim_net_if_name2index_1),
+    ("prim_net", "if_index2name", 1, 2, true, cbif_prim_net_if_index2name_1),
+    ("prim_net", "if_names", 0, 3, true, cbif_prim_net_if_names_0),
+    ("prim_net", "getifaddrs", 1, 4, true, cbif_prim_net_getifaddrs_1),
     ("inet", "getstat", 1, 2, true, cbif_inet_getstat),
     ("inet", "getstat", 2, 2, true, cbif_inet_getstat),
     (

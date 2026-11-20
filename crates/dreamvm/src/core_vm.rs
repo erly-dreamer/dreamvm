@@ -1177,7 +1177,11 @@ fn install_code_path_hooks(cs: &mut CodeServer, code_path: &Arc<RwLock<CodePath>
 // `erly_etf::Term` <-> `RawWord` / `DetachedTerm` Conversion
 // ============================================================================
 
-fn etf_to_raw_word_on_owner(owner: &mut RegionOwner, atoms: &AtomTable, term: &EtfTerm) -> RawWord {
+fn etf_to_raw_word_in_fresh_owner(
+    owner: &mut RegionOwner,
+    atoms: &AtomTable,
+    term: &EtfTerm,
+) -> RawWord {
     let (mut root, ov) = owner
         .with_heap_mut(|heap| alloc_etf_in_heap(heap, atoms, term))
         .expect("valid RegionOwner");
@@ -1189,8 +1193,15 @@ fn etf_to_raw_word_on_owner(owner: &mut RegionOwner, atoms: &AtomTable, term: &E
 
 fn etf_to_detached(atoms: &AtomTable, lit_pool: &Arc<[RawWord]>, term: &EtfTerm) -> DetachedTerm {
     let mut owner = RegionOwner::with_literals(256, 64, Arc::clone(lit_pool));
-    let w = etf_to_raw_word_on_owner(&mut owner, atoms, term);
+    let w = etf_to_raw_word_in_fresh_owner(&mut owner, atoms, term);
     DetachedTerm::from_owner(&mut owner, w)
+}
+
+/// Materializes `term` onto `owner` without running `collect_minor` on `owner`
+/// (preserving all unpassed live roots in `owner` such as `regs`, `saved_words`, and `mailbox`).
+fn etf_to_raw_word_on_owner(owner: &mut RegionOwner, atoms: &AtomTable, term: &EtfTerm) -> RawWord {
+    let det = etf_to_detached(atoms, &owner.lit, term);
+    det.materialize_into(owner)
 }
 
 fn detached_to_etf_with_code(
@@ -2267,20 +2278,18 @@ impl dreamvm_core_actor::CoreSubsystemHooks for CoreVmSubsystems {
             };
             let mut w = etf_to_raw_word_on_owner(heap, atoms, &etf_out);
             if item_str == "connected" {
-                // Preserve exact `sched_home` bits in `connected` PID!
-                let conn_tup = EtfTerm::Atom(
-                    Atom::from_utf8(b"connected").unwrap_or_else(|_| Atom::known("ok")),
-                );
-                let kw = etf_to_raw_word_on_owner(heap, atoms, &conn_tup);
+                // Preserve exact `sched_home` bits in `connected` PID without collecting `heap`!
+                let kw = RawWord::atom(atoms.intern("connected"));
                 let owner_w = info.connected_owner;
-                if let Some((tw, ov)) =
-                    heap.with_heap_mut(|h| h.overflow_mut().alloc_tuple(&[kw, owner_w]))
-                {
-                    w = tw;
-                    if ov.is_some() {
-                        heap.collect_minor(core::slice::from_mut(&mut w), ov.as_ref());
-                    }
+                let top = heap.young_top;
+                if top + 3 > heap.young.len() {
+                    heap.young.resize((top + 3).next_power_of_two().max(64), RawWord(0));
                 }
+                heap.young[top] = RawWord::tuple_header(2);
+                heap.young[top + 1] = kw;
+                heap.young[top + 2] = owner_w;
+                heap.young_top = top + 3;
+                w = RawWord::direct(dreamvm_core_word::TAG_TUPLE, dreamvm_core_word::SPACE_YOUNG, top);
             }
             return Ok(w);
         }

@@ -13,12 +13,12 @@ use std::sync::Arc;
 
 use dreamvm_core_word::{
     AtomTable, CLOSURE_FLAG_EXT_FUN, CLOSURE_FLAG_WIRE_FUN, EMPTY_TUPLE_RAW, HDR_BIG_INT,
-    HDR_CLOSURE, HDR_EXTERNAL_ID, HDR_FLATMAP, HDR_FLOAT, HDR_HAMT_NODE, HDR_HEAP_BIN,
-    HDR_KEY_TUPLE, HDR_LOCAL_REF, HDR_NATIVE_REC, HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK,
-    HDR_TUPLE, HeaderSubtag, HeaderWord, IMM_ATOM_TAG, IMM_BYTE_MASK, IMM_PID_TAG, IMM_PORT_TAG,
-    KEY_TUPLE_FLAG_ALL_ATOMS, KEY_TUPLE_FLAG_SORTED_CANON, NIL_RAW, NodeIdentityTable, NodeSlot,
-    RawWord, SMALL_MAX, SMALL_MIN, SPACE_DETACHED, SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_MASK,
-    TAG_OVERFLOW, TAG_TUPLE,
+    HDR_CLOSURE, HDR_COLD_HANDLE, HDR_EXTERNAL_ID, HDR_FLATMAP, HDR_FLOAT, HDR_HAMT_NODE,
+    HDR_HEAP_BIN, HDR_KEY_TUPLE, HDR_LOCAL_REF, HDR_NATIVE_REC, HDR_REFC_BIN, HDR_SUB_BIN,
+    HDR_SUBTAG_MASK, HDR_TUPLE, HeaderSubtag, HeaderWord, IMM_ATOM_TAG, IMM_BYTE_MASK,
+    IMM_PID_TAG, IMM_PORT_TAG, KEY_TUPLE_FLAG_ALL_ATOMS, KEY_TUPLE_FLAG_SORTED_CANON, NIL_RAW,
+    NodeIdentityTable, NodeSlot, RawWord, SMALL_MAX, SMALL_MIN, SPACE_DETACHED, SPACE_YOUNG,
+    TAG_BOXED, TAG_CONS, TAG_MASK, TAG_OVERFLOW, TAG_TUPLE,
 };
 
 use crate::binary::{ON_HEAP_BIN_LIMIT, alloc_sub_bin_raw};
@@ -910,7 +910,7 @@ pub fn etf_term_eq_exact(src: &impl RawWordSource, a_root: RawWord, b_root: RawW
                 }
                 continue;
             }
-            if sa == sb && sa == HDR_LOCAL_REF {
+            if sa == sb && (sa == HDR_LOCAL_REF || sa == HDR_COLD_HANDLE) {
                 if ha == hb && ta.get(1) == tb.get(1) {
                     continue;
                 }
@@ -963,7 +963,7 @@ fn map_key_rank(src: &impl RawWordSource, w: RawWord) -> u8 {
         return match sub {
             HDR_BIG_INT => 0,
             HDR_FLOAT => 1,
-            HDR_LOCAL_REF => 3,
+            HDR_LOCAL_REF | HDR_COLD_HANDLE => 3,
             HDR_CLOSURE => 4,
             HDR_FLATMAP | HDR_HAMT_NODE => 8,
             HDR_HEAP_BIN | HDR_REFC_BIN | HDR_SUB_BIN => 11,
@@ -1081,6 +1081,12 @@ fn read_ref_cmp_tuple(
             let id0 = w1 as u32;
             let id1 = (w1 >> 32) as u32;
             let id2 = RawWord::header_payload(hdr) as u32;
+            Some((resolve_node_cmp_key_local(ctx), [id2, id1, id0]))
+        }
+        HDR_COLD_HANDLE => {
+            let id0 = w1 as u32;
+            let id1 = u32::from(HeaderWord(hdr).flags());
+            let id2 = 0x8000_0000 | (RawWord::header_payload(hdr) as u32 & 0x7FFF_FFFF);
             Some((resolve_node_cmp_key_local(ctx), [id2, id1, id0]))
         }
         HDR_EXTERNAL_ID if (HeaderWord(hdr).flags() & 0b11) == EXT_KIND_REF => {
@@ -1879,6 +1885,25 @@ fn encode_term_body_with_cache(
                             let id0 = word1 as u32;
                             let id1 = (word1 >> 32) as u32;
                             let id2 = RawWord::header_payload(hdr) as u32;
+                            out.push(TAG_NEWER_REFERENCE_EXT);
+                            out.extend_from_slice(&3u16.to_be_bytes());
+                            encode_atom_id(
+                                local_id.node_atom_id,
+                                atoms,
+                                dist_cache.as_deref_mut(),
+                                out,
+                            )?;
+                            out.extend_from_slice(&local_id.creation.to_be_bytes());
+                            out.extend_from_slice(&id0.to_be_bytes());
+                            out.extend_from_slice(&id1.to_be_bytes());
+                            out.extend_from_slice(&id2.to_be_bytes());
+                        }
+                        HDR_COLD_HANDLE => {
+                            let word1 = tail.get(1).ok_or(EtfEncodeErr::BadTerm)?.0;
+                            let id0 = word1 as u32;
+                            let id1 = u32::from(HeaderWord(hdr).flags());
+                            let id2 = 0x8000_0000
+                                | (RawWord::header_payload(hdr) as u32 & 0x7FFF_FFFF);
                             out.push(TAG_NEWER_REFERENCE_EXT);
                             out.extend_from_slice(&3u16.to_be_bytes());
                             encode_atom_id(
