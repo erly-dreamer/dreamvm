@@ -7933,16 +7933,8 @@ impl SchedulerShard {
 
         // Propagate linked exits & `DOWN` signals BEFORE releasing `live_actors` so quiescence
         // observers never see `live_actors == 0` while downstream exit/down signals are in flight!
-        // Liveness ends first, so whoever receives them finds this process dead. Its
-        // tables, files, sockets, and linked ports go next, as OTP's
-        // `erts_continue_exit_process` (erl_process.c) clears ETS before the links and
-        // monitors phases: a monitor's DOWN then finds a linked port closed and its
-        // registered name free.
+        // Liveness ends first, so whoever receives them finds this process dead.
         self.dir.begin_exit(pid);
-        if let Some(subs) = self.dir.subsystems() {
-            let reason_atom = reason.as_atom().unwrap_or(ATOM_NORMAL);
-            subs.on_actor_exit(pid, reason_atom, &reason);
-        }
         for linked_pid in links {
             let _ = self.dir.send_signal(
                 linked_pid,
@@ -8004,6 +7996,10 @@ impl SchedulerShard {
             self.code_server
                 .real_application_controller
                 .store(false, Ordering::Release);
+        }
+        if let Some(subs) = self.dir.subsystems() {
+            let reason_atom = reason.as_atom().unwrap_or(ATOM_NORMAL);
+            subs.on_actor_exit(pid, reason_atom, &reason);
         }
     }
 
