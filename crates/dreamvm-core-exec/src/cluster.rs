@@ -16,9 +16,8 @@ use dreamvm_core_actor::{
     PidSlotDirectory, ScopedBridge, ScopedHomeHandle, ScopedProcessCtx, ServiceHome,
     ServiceHomeObj, SignalEnvelope, SignalFoldResult, SpawnMemOpts, SpawnRefusal, SpawnTarget,
     ThreadBridge, ThreadCtx, ThreadHomeHandle, ThreadOutboundEffect, ThreadTierPool, TimerToken,
-    TurnOutcome, TurnOutcomeView, TypedGenServer, alloc_kernel_ref_id, enqueue_down_object_tuple,
-    enqueue_exit_tuple, fold_signal_into_actor, gate_bits, pack_alias_ref_id_ext,
-    read_local_ref_id,
+    TurnOutcome, TurnOutcomeView, TypedGenServer, alloc_kernel_ref_id, fold_signal_into_actor,
+    gate_bits, pack_alias_ref_id_ext, read_local_ref_id,
 };
 use dreamvm_core_bif::dist_entries;
 use dreamvm_core_code::{
@@ -5855,27 +5854,21 @@ impl SchedulerShard {
                     );
                 }
                 if !self.route_signal(target, SignalEnvelope::Link { from: from_pid }) {
-                    // Linking to an already-dead / non-existent process immediately sends a
-                    // linked `noproc` exit signal back to the caller!
-                    let noproc = DetachedTerm::immediate(RawWord::atom(self.dir.atom_noproc));
+                    // A link signal that finds no process triggers a `noproc` exit signal from
+                    // that process, queued behind the signals it sent the caller before exiting.
                     if let Some(Some(caller)) = self.slots.get_mut(sender_slot as usize) {
                         caller.exec.links.retain(|&p| p != target);
-                        if caller.hot.trap_exit {
-                            let r_w = RawWord::atom(self.dir.atom_noproc);
-                            if enqueue_exit_tuple(caller, target, r_w, &mut self.timer_wheel) {
-                                self.run_queue.push_back(sender_slot);
-                            }
-                        } else {
-                            let _ = self.dir.send_signal(
-                                from_pid,
-                                SignalEnvelope::Exit {
-                                    from: target,
-                                    reason: noproc,
-                                    linked: false,
-                                    direct_kill: false,
-                                },
-                            );
-                        }
+                        let _ = self.dir.send_signal(
+                            from_pid,
+                            SignalEnvelope::Exit {
+                                from: target,
+                                reason: DetachedTerm::immediate(RawWord::atom(
+                                    self.dir.atom_noproc,
+                                )),
+                                linked: false,
+                                direct_kill: false,
+                            },
+                        );
                     }
                 }
             }
@@ -5901,37 +5894,18 @@ impl SchedulerShard {
                         named_target_atom,
                     },
                 ) {
-                    // Target is already dead -> deliver `{'DOWN', Ref, process, Object, noproc}`!
-                    if let Some(Some(caller)) = self.slots.get_mut(sender_slot as usize) {
-                        caller.deactivate_alias(monitor_ref);
-                        caller.remove_outbound_monitor(monitor_ref);
-                        let noproc_w = RawWord::atom(self.dir.atom_noproc);
-                        let dead_obj = if named_target_atom != 0 {
-                            let node_atom = self.dir.local_node_atom();
-                            ensure_proc_vec_space(
-                                &mut caller.exec.heap.young,
-                                caller.exec.heap.young_top,
-                                3,
-                            );
-                            let idx = caller.exec.heap.young_top;
-                            caller.exec.heap.young[idx] = RawWord::tuple_header(2);
-                            caller.exec.heap.young[idx + 1] = RawWord::atom(named_target_atom);
-                            caller.exec.heap.young[idx + 2] = RawWord::atom(node_atom);
-                            caller.exec.heap.young_top = idx + 3;
-                            RawWord::direct(TAG_TUPLE, SPACE_YOUNG, idx)
-                        } else {
-                            target
-                        };
-                        if enqueue_down_object_tuple(
-                            caller,
+                    // A monitor signal that finds no process is answered by a `noproc` down
+                    // signal from that process, so it queues behind every signal the target
+                    // sent the caller before exiting (OTP `ref_man_processes`, "Signals").
+                    let _ = self.dir.send_signal(
+                        from_pid,
+                        SignalEnvelope::Down {
                             monitor_ref,
-                            dead_obj,
-                            noproc_w,
-                            &mut self.timer_wheel,
-                        ) {
-                            self.run_queue.push_back(sender_slot);
-                        }
-                    }
+                            dead_pid: target,
+                            named_target_atom,
+                            reason: DetachedTerm::immediate(RawWord::atom(self.dir.atom_noproc)),
+                        },
+                    );
                 }
             }
             KernelTurnEvent::Demonitor {
