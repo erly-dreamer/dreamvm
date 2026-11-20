@@ -86,8 +86,9 @@ xtask = "run --package xtask --"
 TMPDIR = "$slot_tmp"
 EOF
 
-    # Mark the file --assume-unchanged so it never appears in git status.
-    (cd "$slot_dir" && git update-index --assume-unchanged .cargo/config.toml)
+    # Mark the file skip-worktree so git status, stash, reset --hard, merge, and
+    # rebase never touch the local copy.
+    (cd "$slot_dir" && git update-index --no-assume-unchanged .cargo/config.toml && git update-index --skip-worktree .cargo/config.toml)
     bash "$repo_root/scripts/check-worktree-cargo-target.sh" "$slot_dir"
 
     echo "slot $i created: $slot_dir (target=$slot_target)"

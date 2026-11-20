@@ -211,9 +211,6 @@ consumer without duplicating canonical identity types (`ADR 0004`).
   verifies `acceptance/phoenix_app/_build/prod/lib/dream_acceptance/ebin/dream_acceptance.app`
   so the five Phoenix probes in `crates/dreamvm/tests/` never skip silently on
   fresh worktrees.
-- **Durable worktree build isolation.** Evaluate an untracked include or
-  environment guard so `git rebase` or `checkout` cannot drop a linked
-  worktree's isolated `target-dir`.
 - **Property and fuzzing differentials.** Add a property differential `xtask`
   (`proptest` over bytecode load/call, ETS match-specs, GC reachability, and
   ETF round trips), `proper_statem` coverage, and bounded `erlfuzz` soak runs.

@@ -88,10 +88,14 @@ target-dir = "${TARGET_DIR}"
 TMPDIR = "${TMP_DIR}"
 EOF
 
-# Mark the file as assume-unchanged in the local worktree index so that
-# `git status` and `git add` do not pick it up.  This is a local-only index
+# Mark the file skip-worktree in the local worktree index so that
+# `git status`, `git add`, stash, reset --hard, merge, and rebase leave the
+# local copy alone (assume-unchanged is only a performance hint, and those
+# commands overwrite it). This is a local-only index
 # flag; it does not affect other checkouts or the committed file on main.
-git -C "${REPO_ROOT}" update-index --assume-unchanged .cargo/config.toml 2>/dev/null || true
+# update-index applies one marking mode per call, so clear and set separately.
+git -C "${REPO_ROOT}" update-index --no-assume-unchanged .cargo/config.toml 2>/dev/null || true
+git -C "${REPO_ROOT}" update-index --skip-worktree .cargo/config.toml 2>/dev/null || true
 
 # Keep the writer and the pre-build check on one contract. This catches a
 # future naming/path change here before an agent starts compiling.

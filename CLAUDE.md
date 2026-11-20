@@ -363,8 +363,8 @@ of creating another progress ledger.
 - **Committing the worktree-local `.cargo/config.toml`.** The
   committed `.cargo/config.toml` has only `[alias]`; the
   init-worktree script adds `target-dir` locally and marks the file
-  `--assume-unchanged`. If it shows up in `git status`, something
-  undid the assume-unchanged flag. Do not commit a `target-dir`
+  `--skip-worktree`. If it shows up in `git status`, something
+  undid the skip-worktree flag. Do not commit a `target-dir`
   entry to main. See `## Per-worktree build isolation` below.
 
 ## Build and test
@@ -540,8 +540,11 @@ occupy tens of gigabytes; placing it on a RAM-backed `/tmp` consumes active
 memory and can exhaust it during parallel builds. This runs
 automatically via the `SessionStart` hook in
 `.claude/settings.json`. The resulting
-`.cargo/config.toml` is marked `--assume-unchanged` in git so it
-does not appear in `git status` or get committed accidentally.
+`.cargo/config.toml` is marked `--skip-worktree` in git so it
+does not appear in `git status`, cannot be committed accidentally, and
+survives `git stash`, `reset --hard`, merges, and rebases. (The former
+`--assume-unchanged` flag is only a performance hint; those commands silently
+restored the committed alias-only file and sent builds into the worktree.)
 
 **Invariant to maintain:** never commit a `.cargo/config.toml` that
 contains a `target-dir` entry back to `main`. The committed
@@ -551,10 +554,10 @@ per-worktree only.
 **Pre-build guard:** every top-level `just` recipe that compiles Rust runs
 `scripts/check-worktree-cargo-target.sh` first. In an agent-pool slot it rejects
 a missing target or scratch directory, an in-worktree or RAM-backed target, or
-paths other than `$HOME/dream-slot-N-disk` and its `tmp` child. This catches the
-important failure mode where
-`git rebase` replaces the assume-unchanged local config with the committed
-alias-only file. Repair it before building:
+paths other than `$HOME/dream-slot-N-disk` and its `tmp` child. This catches a
+local config that was lost anyway (for example a worktree initialized before
+the skip-worktree flag, or a manual `git update-index` change). Repair it
+before building:
 
 ```bash
 bash scripts/init-worktree-cargo.sh

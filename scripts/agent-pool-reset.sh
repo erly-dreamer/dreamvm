@@ -85,7 +85,8 @@ xtask = "run --quiet -p xtask --"
 [env]
 TMPDIR = "$slot_tmp"
 EOF
-    git update-index --assume-unchanged .cargo/config.toml
+    git update-index --no-assume-unchanged .cargo/config.toml
+    git update-index --skip-worktree .cargo/config.toml
 )
 
 bash "$repo_root/scripts/check-worktree-cargo-target.sh" "$slot_dir"
