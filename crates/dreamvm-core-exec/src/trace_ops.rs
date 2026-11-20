@@ -1089,6 +1089,15 @@ fn eval_erlang_trace(
                     RawWord::atom(ATOM_BADARG),
                 ));
             };
+            if flags::flag_from_atom(name.as_str()).is_none() {
+                return Err(raise_beam_error(
+                    env,
+                    pc,
+                    reds,
+                    ATOM_ERROR,
+                    RawWord::atom(ATOM_BADARG),
+                ));
+            }
             match name.as_str() {
                 "call" | "arity" | "return_to" => mask |= actor_trace_flags::TF_CALL,
                 "procs" | "exiting" => mask |= actor_trace_flags::TF_PROCS,
@@ -1114,16 +1123,8 @@ fn eval_erlang_trace(
                         | actor_trace_flags::TF_SET_ON_SPAWN
                         | actor_trace_flags::TF_TS_NOW;
                 }
-                "silent" => {}
-                _ => {
-                    return Err(raise_beam_error(
-                        env,
-                        pc,
-                        reds,
-                        ATOM_ERROR,
-                        RawWord::atom(ATOM_BADARG),
-                    ));
-                }
+                "silent" | "ports" | "running_ports" | "scheduler_id" => {}
+                _ => unreachable!("validated by flags::flag_from_atom"),
             }
             continue;
         }
@@ -1956,4 +1957,195 @@ fn eval_system_flag(
             RawWord::atom(ATOM_BADARG),
         )),
     }
+}
+
+
+/// Canonical OTP 29 `F_TRACE_*` flag-bit layout, `erlang:trace/3` flag-atom parser,
+/// and `erlang:trace_info/2` read-back ordering (`erts/emulator/beam/erl_bif_trace.c`).
+pub mod flags {
+    /// Call tracing: emit `{trace, Pid, call, {M,F,A}}` when MFA is entered.
+    /// OTP: `F_TRACE_CALLS = F_TRACE_FLAG(7)` = `1 << 10`.
+    pub const TRACE_CALLS: u32 = 1 << 10;
+
+    /// Return-to tracing: emit when a traced call returns to the caller.
+    /// OTP: `F_TRACE_RETURN_TO = F_TRACE_FLAG(13)` = `1 << 16`.
+    pub const TRACE_RETURN_TO: u32 = 1 << 16;
+
+    /// Send tracing: emit `{trace, Pid, send, Msg, To}` on every send.
+    /// OTP: `F_TRACE_SEND = F_TRACE_FLAG(1)` = `1 << 4`.
+    pub const TRACE_SEND: u32 = 1 << 4;
+
+    /// Receive tracing: emit `{trace, Pid, 'receive', Msg}` on receive.
+    /// OTP: `F_TRACE_RECEIVE = F_TRACE_FLAG(2)` = `1 << 5`.
+    pub const TRACE_RECEIVE: u32 = 1 << 5;
+
+    /// Process events: spawn, exit, link, unlink, getting_linked, etc.
+    /// OTP: `F_TRACE_PROCS = F_TRACE_FLAG(8)` = `1 << 11`.
+    pub const TRACE_PROCS: u32 = 1 << 11;
+
+    /// GC tracing: emit `{trace, Pid, gc_minor_start/gc_minor_end, Info}`.
+    /// OTP: `F_TRACE_GC = F_TRACE_FLAG(11)` = `1 << 14`.
+    pub const TRACE_GC: u32 = 1 << 14;
+
+    /// Scheduler tracing: emit `{trace, Pid, in/out, {M,F,A}}`.
+    /// OTP: `F_TRACE_SCHED = F_TRACE_FLAG(10)` = `1 << 13`.
+    pub const TRACE_SCHED: u32 = 1 << 13;
+
+    /// Arity-only flag: `call` events carry only `{M, F, A}` not full args.
+    /// OTP: `F_TRACE_ARITY_ONLY = F_TRACE_FLAG(12)` = `1 << 15`.
+    pub const TRACE_ARITY_ONLY: u32 = 1 << 15;
+
+    /// Set-on-spawn: newly spawned children inherit the trace flags.
+    /// OTP: `F_TRACE_SOS = F_TRACE_FLAG(3)` = `1 << 6`.
+    pub const TRACE_SOS: u32 = 1 << 6;
+
+    /// Set-on-first-spawn: inherit trace on first spawn only.
+    /// OTP: `F_TRACE_SOS1 = F_TRACE_FLAG(4)` = `1 << 7`.
+    pub const TRACE_SOS1: u32 = 1 << 7;
+
+    /// Set-on-link: inherit trace when linked.
+    /// OTP: `F_TRACE_SOL = F_TRACE_FLAG(5)` = `1 << 8`.
+    pub const TRACE_SOL: u32 = 1 << 8;
+
+    /// Set-on-first-link: inherit on first link only.
+    /// OTP: `F_TRACE_SOL1 = F_TRACE_FLAG(6)` = `1 << 9`.
+    pub const TRACE_SOL1: u32 = 1 << 9;
+
+    /// Scheduler-exit tracing (`exiting`).
+    /// OTP: `F_TRACE_SCHED_EXIT = F_TRACE_FLAG(21)` = `1 << 24`.
+    pub const TRACE_SCHED_EXIT: u32 = 1 << 24;
+
+    /// Silent tracing: suppress call/return/exception trace delivery while set.
+    /// OTP: `F_TRACE_SILENT = F_TRACE_FLAG(14)` = `1 << 17`.
+    pub const TRACE_SILENT: u32 = 1 << 17;
+
+    /// Port lifecycle events (`ports`).
+    /// OTP: `F_TRACE_PORTS = F_TRACE_FLAG(19)` = `1 << 22`.
+    pub const TRACE_PORTS: u32 = 1 << 22;
+
+    /// Virtual-scheduling trace of processes (`running_procs`).
+    /// OTP: `F_TRACE_SCHED_PROCS = F_TRACE_FLAG(18)` = `1 << 21`.
+    pub const TRACE_SCHED_PROCS: u32 = 1 << 21;
+
+    /// Virtual-scheduling trace of ports (`running_ports`).
+    /// OTP: `F_TRACE_SCHED_PORTS = F_TRACE_FLAG(17)` = `1 << 20`.
+    pub const TRACE_SCHED_PORTS: u32 = 1 << 20;
+
+    /// Scheduler-id flag (`scheduler_id`).
+    /// OTP: `F_TRACE_SCHED_NO = F_TRACE_FLAG(20)` = `1 << 23`.
+    pub const TRACE_SCHED_NO: u32 = 1 << 23;
+
+    /// `timestamp` flag (`ERTS_TRACE_FLG_NOW_TIMESTAMP`).
+    pub const TRACE_TS_NOW: u32 = 1 << 0;
+
+    /// `strict_monotonic_timestamp` flag (`ERTS_TRACE_FLG_STRICT_MONOTONIC_TIMESTAMP`).
+    pub const TRACE_TS_STRICT_MONOTONIC: u32 = 1 << 1;
+
+    /// `monotonic_timestamp` flag (`ERTS_TRACE_FLG_MONOTONIC_TIMESTAMP`).
+    pub const TRACE_TS_MONOTONIC: u32 = 1 << 2;
+
+    /// Mask covering the three timestamp-type bits (`ERTS_TRACE_TS_TYPE_MASK`).
+    pub const TRACE_TS_TYPE_MASK: u32 =
+        TRACE_TS_NOW | TRACE_TS_STRICT_MONOTONIC | TRACE_TS_MONOTONIC;
+
+    /// Extract the active timestamp-type bit using OTP's least-significant-bit rule.
+    #[inline]
+    #[must_use]
+    pub fn ts_type(flags: u32) -> u32 {
+        (flags & TRACE_TS_TYPE_MASK).isolate_lowest_one()
+    }
+
+    /// Bitmask of all tracee-settable flags turned on by `erlang:trace(_, _, [all])`.
+    pub const TRACEE_FLAGS: u32 = TRACE_PROCS
+        | TRACE_CALLS
+        | TRACE_SOS
+        | TRACE_SOS1
+        | TRACE_RECEIVE
+        | TRACE_SOL
+        | TRACE_SOL1
+        | TRACE_SEND
+        | TRACE_SCHED
+        | TRACE_TS_TYPE_MASK
+        | TRACE_GC
+        | TRACE_ARITY_ONLY
+        | TRACE_RETURN_TO
+        | TRACE_SILENT
+        | TRACE_SCHED_PROCS
+        | TRACE_PORTS
+        | TRACE_SCHED_PORTS
+        | TRACE_SCHED_NO
+        | TRACE_SCHED_EXIT;
+
+    /// Parse an atom name to the corresponding OTP trace flag bitmask (`erts_trace_flag2bit`).
+    #[must_use]
+    pub fn flag_from_atom(name: &str) -> Option<u32> {
+        match name {
+            "call" => Some(TRACE_CALLS),
+            "return_to" => Some(TRACE_RETURN_TO),
+            "send" => Some(TRACE_SEND),
+            "receive" => Some(TRACE_RECEIVE),
+            "procs" => Some(TRACE_PROCS),
+            "ports" => Some(TRACE_PORTS),
+            "garbage_collection" => Some(TRACE_GC),
+            "running" => Some(TRACE_SCHED),
+            "running_procs" => Some(TRACE_SCHED_PROCS),
+            "running_ports" => Some(TRACE_SCHED_PORTS),
+            "scheduler_id" => Some(TRACE_SCHED_NO),
+            "exiting" => Some(TRACE_SCHED_EXIT),
+            "arity" => Some(TRACE_ARITY_ONLY),
+            "silent" => Some(TRACE_SILENT),
+            "set_on_spawn" => Some(TRACE_SOS),
+            "set_on_first_spawn" => Some(TRACE_SOS1),
+            "set_on_link" => Some(TRACE_SOL),
+            "set_on_first_link" => Some(TRACE_SOL1),
+            "timestamp" => Some(TRACE_TS_NOW),
+            "monotonic_timestamp" => Some(TRACE_TS_MONOTONIC),
+            "strict_monotonic_timestamp" => Some(TRACE_TS_STRICT_MONOTONIC),
+            "all" => Some(TRACEE_FLAGS),
+            _ => None,
+        }
+    }
+
+    /// Build the flag atom name list in OTP's `ERTS_TFLAG__` sequence (`build_trace_flags_term`).
+    #[must_use]
+    pub fn flags_to_atoms(flags: u32) -> Vec<&'static str> {
+        flag_atoms(flags).collect()
+    }
+
+    /// Iterate the canonical OTP flag names in `ERTS_TFLAG__` sequence.
+    pub fn flag_atoms(flags: u32) -> impl DoubleEndedIterator<Item = &'static str> {
+        [
+            (TRACE_TS_NOW, "timestamp"),
+            (TRACE_TS_STRICT_MONOTONIC, "strict_monotonic_timestamp"),
+            (TRACE_TS_MONOTONIC, "monotonic_timestamp"),
+            (TRACE_SEND, "send"),
+            (TRACE_RECEIVE, "receive"),
+            (TRACE_SOS, "set_on_spawn"),
+            (TRACE_CALLS, "call"),
+            (TRACE_PROCS, "procs"),
+            (TRACE_SOS1, "set_on_first_spawn"),
+            (TRACE_SOL, "set_on_link"),
+            (TRACE_SOL1, "set_on_first_link"),
+            (TRACE_SCHED, "running"),
+            (TRACE_SCHED_EXIT, "exiting"),
+            (TRACE_GC, "garbage_collection"),
+            (TRACE_ARITY_ONLY, "arity"),
+            (TRACE_RETURN_TO, "return_to"),
+            (TRACE_SILENT, "silent"),
+            (TRACE_SCHED_NO, "scheduler_id"),
+            (TRACE_PORTS, "ports"),
+            (TRACE_SCHED_PORTS, "running_ports"),
+            (TRACE_SCHED_PROCS, "running_procs"),
+        ]
+        .into_iter()
+        .filter_map(move |(bit, name)| (flags & bit != 0).then_some(name))
+    }
+
+    /// OTP's flags shared by process and port tracees (`ERTS_TRACEE_MODIFIER_FLAGS`).
+    pub const TRACEE_MODIFIER_FLAGS: u32 =
+        TRACE_SILENT | TRACE_TS_TYPE_MASK | TRACE_SCHED_NO | TRACE_RECEIVE | TRACE_SEND;
+    /// OTP's complete port tracee mask (`PORT_TRACEE_FLAGS`).
+    pub const PORT_TRACEE_FLAGS: u32 = TRACEE_MODIFIER_FLAGS | TRACE_PORTS | TRACE_SCHED_PORTS;
+    /// OTP's complete process tracee mask (`PROCESS_TRACEE_FLAGS`).
+    pub const PROCESS_TRACEE_FLAGS: u32 = (TRACEE_FLAGS & !PORT_TRACEE_FLAGS) | TRACEE_MODIFIER_FLAGS;
 }

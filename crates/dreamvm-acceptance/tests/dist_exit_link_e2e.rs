@@ -599,19 +599,13 @@ fn dist_exit2_and_nodedown_link_exit_matching_c_beam() {
 ///   * unlink:   n1 unlinks first, so the target's death delivers nothing
 ///     (oracle = `none`).
 ///
-/// The reverse link-death back-propagation is wired:
-/// `dreamvm_process::ProcessTable::exit_process` parks a `PendingDistLinkExit`
-/// on every process death; the daemon's `flush_pending_dist_link_exits` drains
-/// it through `DreamNode::flush_local_link_exit` ->
-/// `PeerConnection::notify_local_exit` -> `DistLinkTable::links_to_notify`,
-/// which emits `{DOP_EXIT, DeadPid, RemoteLinker, Reason}` (the LINK-death op,
-/// NOT `DOP_EXIT2`) to each peer in `dist_links`. The peer's inbound `DOP_EXIT`
-/// handler delivers a link-propagated `Signal::Exit` to its linker. OTP:
+/// The reverse link-death back-propagation is wired through
+/// `CoreDreamNode::notify_local_process_exit` -> `CoreDistPeer::notify_local_process_exit`,
+/// which emits `{DOP_EXIT, DeadPid, RemoteLinker, Reason}` (or `DOP_PAYLOAD_EXIT`)
+/// to each peer in `dist_links`. The peer's inbound `DOP_EXIT` handler delivers a
+/// link-propagated `SignalEnvelope::Exit` to its linker. OTP:
 /// `erts_proc_exit_handle_link` (`erl_process.c:14068`) ->
-/// `erts_dsig_send_exit_tt` (`dist.c:1715`). That wiring is proven in-process
-/// by `dreamvm-distribution/tests/outbound_exit_link.rs::
-/// local_death_emits_reverse_dop_exit_and_receiver_link_exits` and at the table
-/// layer by `dreamvm-process` `exit_process_queues_reverse_dop_exit_*`.
+/// `erts_dsig_send_exit_tt` (`dist.c:1715`).
 ///
 /// This test previously `#[ignore]`'d on an INDEPENDENT residual (#163): the n2
 /// target never died because `kill_target/1` does `Pid ! {self_exit, boom}` with

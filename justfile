@@ -3,8 +3,8 @@
 # Tiers. Each answers one question, and `just preflight` composes them.
 #
 # `just integrity` -- are the repo's cross-cutting invariants intact? Layer
-#                     rules, version stamps, BIF duplicates, shim and
-#                     process-exit callers, toolchain resolution, compat
+#                     rules, version stamps, BIF duplicates, shim callers,
+#                     toolchain resolution, compat
 #                     matrix, doc links and style, surface inventory, fixture
 #                     provenance, trace oracle. Seconds for the whole set, and
 #                     it runs FIRST everywhere -- it used to run last, which
@@ -14,7 +14,7 @@
 #                     baseline. `just corpus-regen SUITE` re-records one.
 #
 # `just gate`      -- integrated candidate check: the integrity tier plus
-#                     formatting, clippy, the skewed-feature composition,
+#                     formatting, clippy,
 #                     generated-surface and cross-crate schema checks,
 #                     agent-pool cache relocation, standalone Rust consumers,
 #                     and native SDK lints.
@@ -27,7 +27,6 @@
 #                     doctests, launcher compatibility differential, and
 #                     the full `just gate` integrity set (check-layers,
 #                     check-bif-duplicates, check-shim-callers,
-#                     check-facade-aliases,
 #                     check-compat-matrix, surface inventory, fixture and trace
 #                     checks, external Rust consumers, and native SDK lints),
 #                     with the ordinary C1 composition exercised in nextest.
@@ -36,8 +35,6 @@
 # `just plt-check`: explicit release/nightly full DREAM-built PLT
 #                     dialyzer check. Too slow for routine preflight.
 # `just check-layers` -- layer rule only.
-# `just check-feature-skew` -- compile the skewed feature compositions a real
-#                     consumer requests; unified builds cannot express them.
 # `just fmt`       -- format the workspace.
 # `just fmt-check` -- fmt-check only (subset of `just gate`).
 # `just lint`      -- clippy `-D warnings` only (subset of `just gate`).
@@ -98,8 +95,6 @@ integrity-core: _guard-cargo-target
     sweep_step "corpus classification" 'cargo xtask check-corpus-classification'
     sweep_step "BIF duplicates"        'cargo xtask check-bif-duplicates'
     sweep_step "shim callers"          'cargo xtask check-shim-callers'
-    sweep_step "facade aliases"        'cargo xtask check-facade-aliases'
-    sweep_step "process-exit callers"  'cargo xtask check-process-exit-callers'
     sweep_step "test deadlines"        'cargo xtask check-test-deadlines'
     sweep_step "toolchain resolution"  'cargo xtask check-toolchain-resolution'
     sweep_step "build locks"           'cargo xtask check-build-locks'
@@ -173,15 +168,7 @@ gate: _guard-cargo-target
     sweep_step "process-density harness tests" 'python3 -B -m unittest scripts/test_perf_process_density.py'
     sweep_step "formatting" 'cargo fmt --check --all'
     sweep_step "clippy (workspace)" 'cargo clippy --workspace --all-targets -- -D warnings'
-    sweep_step "boot-image schema golden" 'cargo test -p dreamvm-boot-image --test envelope canonical_permutations_match_golden_and_lookup_is_bounded -- --exact'
-    # Immediately after the unified clippy, because that clippy is the reason
-    # this stage exists: `--workspace` UNIFIES features, so a crate and its
-    # dependency always agree about a same-named feature and the skew cannot
-    # arise. One shipped consumer does request a skew, and the last one cost 23
-    # red dreamvm-cli tests that only preflight's nextest stage could see.
-    # Cheap here because the clippy above already compiled everything else:
-    # ~8s after a real edit, ~0.2s with nothing to redo.
-    sweep_step "feature skew" 'cargo xtask check-feature-skew'
+    sweep_step "boot-image schema golden" 'cargo test -p dreamvm-boot-image --lib --tests --no-fail-fast'
     sweep_step "clippy (rustler serde)" 'cargo clippy -p rustler --features serde --all-targets -- -D warnings'
     # Bin targets are doc-linted in their own pass, before the lib pass. Doing
     # both in one invocation trips cargo issue 6313: `dreamvm-cli`'s `dreamvm`
@@ -236,15 +223,6 @@ plt-check: _guard-cargo-target
 # Layer rule only.
 check-layers: _guard-cargo-target
     cargo xtask check-layers
-
-# Skewed feature compositions only.
-#
-# Compiles a crate while a dependency's same-named feature is on and its own is
-# off -- the one shape a `--workspace` build can never produce, because
-# unification turns both copies on together. Run it directly when changing an
-# item whose shape sits behind a feature that more than one crate forwards.
-check-feature-skew: _guard-cargo-target
-    cargo xtask check-feature-skew
 
 # Corpus classification only. Expected-red today, so `gate` and `preflight`
 # leave it out; run it directly to see what is still UNCLASSIFIED.
@@ -332,18 +310,6 @@ test-perf-process-density:
 # ordinary gates because it starts both runtimes and requires a release build.
 test-perf-process-density-integration: _guard-cargo-target
     python3 -B -m unittest scripts/test_perf_process_density_integration.py
-
-# Measure the internal generated-executable AOT boundary through the production
-# `dreamvm build --eject` path. This is maintainer evidence, not a public AOT
-# workflow. See docs/perf/aot-generated-measurement.md.
-perf-aot-generated: _guard-cargo-target
-    python3 scripts/perf-aot-generated.py
-
-# Measure generated AOT loading and JIT ownership across several embedded VMs.
-# The default is a smoke-sized N=1 matrix. Retained evidence must request its
-# VM populations and repetitions explicitly; see the runbook.
-perf-aot-multivm: _guard-cargo-target
-    python3 scripts/perf-aot-multivm.py
 
 # Check the maintained EEx compiler fixture's zero and scaled correctness
 # boundaries plus the macro sampler's shell syntax. This is a focused fixture

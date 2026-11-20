@@ -140,133 +140,9 @@ jobs:
             --test origin_accounting --test oom_and_drop_containment
         working-directory: ${{ github.workspace }}
 
-  # The safe RegionSet owner retains ADR 0049 holder and semantic contracts.
-  # Exercise ownership, Fragment, persistent-root, and strict-provenance proofs.
-  region-set-b5-evidence:
-    name: Safe RegionSet ownership evidence (dreamvm-term)
-    if: github.event_name != 'schedule'
-    runs-on: ubuntu-latest
-
-    steps:
-      - name: Check out dreamvm
-        uses: actions/checkout@v4
-
-      - name: Check out erly as sibling path dep
-        run: |
-          if [ -z "${{ vars.ERLY_REPO_URL }}" ]; then
-            echo "ERROR: repository variable ERLY_REPO_URL is not set."
-            exit 1
-          fi
-          git clone --depth 1 \
-            "${{ vars.ERLY_REPO_URL }}" \
-            "${{ github.workspace }}/../erly"
-
-      - name: Install Rust stable
-        uses: dtolnay/rust-toolchain@stable
-
-      # This date pins the RegionSet Miri evidence toolchain. Updating it is an
-      # explicit reviewable change rather than silent movement with nightly.
-      - name: Install pinned Rust nightly + miri
-        uses: dtolnay/rust-toolchain@nightly-2026-11-09
-        with:
-          components: miri
-
-      - name: Cache Cargo build artifacts
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: "${{ github.workspace }} -> target"
-
-      - name: Clippy, release properties, and ownership UI
-        run: |
-          cargo +stable clippy -p dreamvm-term --all-targets \
-            -- -D warnings
-          cargo +stable test -p dreamvm-term --lib --release \
-            execution_word::region_set::storage::tests
-          cargo +stable test -p dreamvm-term --lib --release \
-            persistent_map
-          cargo +stable test -p dreamvm-term \
-            --test fragment_lifecycle_ui
-          cargo +stable test -p dreamvm-term \
-            --test persistent_root_ui
-        working-directory: ${{ github.workspace }}
-
-      - name: Miri lifecycle, provenance, rollback, and teardown
-        env:
-          MIRIFLAGS: -Zmiri-strict-provenance
-        run: |
-          b5_tests=(
-            execution_word::region_set::storage::tests::b5_lifecycle::b5_miri_fault_matrix_drops_only_the_initialized_cold_prefix
-            execution_word::region_set::storage::tests::b5_lifecycle::b5_miri_live_base_projection_and_drop_use_strict_provenance
-            execution_word::region_set::storage::tests::b5_lifecycle::b5_miri_root_admission_binds_the_actual_marker_and_exact_loci
-            execution_word::region_set::storage::tests::b5_lifecycle::b5_miri_stopped_growth_rewrites_aliases_and_shared_dag_from_new_provenance
-            execution_word::region_set::storage::tests::b5_lifecycle::b5_miri_growth_fault_matrix_preserves_original_authority_and_roots
-            execution_word::region_set::storage::tests::b5_miri_segment_opens_reads_requalifies_and_rejects_a_stale_word
-            execution_word::region_set::storage::tests::term_builder::segment_cons_append_preserves_aliases_and_capacity_miss
-            execution_word::region_set::storage::tests::term_builder::segment_tuple_append_preserves_aliases_and_capacity_miss
-            execution_word::region_set::storage::tests::a_panic_under_a_segment_guard_leaves_the_segment_readable
-            execution_word::region_set::storage::tests::b5_lifecycle::b5_miri_expanded_typed_families_relocate_mixed_cycles_and_aliases
-            execution_word::region_set::storage::tests::b5_lifecycle::b5_miri_expanded_record_faults_preserve_source_and_exact_drop_prefixes
-            execution_word::region_set::storage::tests::b5_lifecycle::b5_miri_expanded_build_faults_drop_only_initialized_typed_records
-            execution_word::region_set::storage::tests::b5_families::b5_miri_hamt_alias_fault_commit_and_fragment_teardown_are_exact
-            execution_word::region_set::storage::tests::b5_lifecycle::b5_miri_binary_lease_scan_distinguishes_aliases_from_shared_payload
-            execution_word::region_set::storage::tests::b5_lifecycle::b5_miri_binary_match_context_only_root_retains_exact_lease
-            execution_word::region_set::storage::tests::binary::fitting_binary_context_build_preserves_roots_reserve_and_refusal
-            execution_word::region_set::storage::tests::binary::active_writable_current_append_relocates_before_infallible_mutation_and_conserves_faults
-            execution_word::region_set::storage::tests::imported_build::fused_tuple_update_charges_only_new_binary_descriptors
-            execution_word::region_set::storage::tests::imported_build::activated_empty_map_import_reuses_its_exact_literal_alias
-            execution_word::region_set::storage::tests::imported_build::activated_direct_literal_graph_appends_without_relocating_retained_roots
-            execution_word::region_set::storage::tests::basics::retained_binary_range_preserves_captured_backing_and_checked_copy_policy
-            execution_word::region_set::storage::tests::basics::retained_binary_range_keeps_small_native_source_until_plan_retirement
-            execution_word::region_set::storage::tests::b5_lifecycle::b5_miri_binary_relocation_and_fault_rollback_preserve_lease_authority
-            execution_word::region_set::storage::tests::b5_lifecycle::b5_miri_native_resource_binary_rollback_commit_and_drop_are_exact
-            execution_word::region_set::storage::tests::b5_families::b5_miri_resource_grow_collect_and_receiver_loss_preserve_exact_arc
-            execution_word::region_set::storage::tests::b5_families::b5_miri_magic_ref_grow_and_collect_preserve_exact_shell_without_save
-            execution_word::region_set::storage::tests::b5_lifecycle::b5_binary_owner_lease_covers_every_storage_form_and_small_retention_law
-            execution_word::region_set::storage::tests::b5_lifecycle::b5_binary_owner_faults_retire_candidate_edges_and_preserve_sources
-            execution_word::region_set::storage::tests::b5_lifecycle::b5_repacked_roots_and_unreachable_writable_retire_exactly
-            execution_word::region_set::storage::tests::b5_lifecycle::b5_binary_threshold_keeps_inline_values_and_exact_forced_owners_distinct
-            execution_word::region_set::storage::tests::b5_lifecycle::b5_miri_stopped_collection_compacts_cycles_and_retires_unreachable_owners
-            execution_word::region_set::storage::tests::b5_lifecycle::deferred_collection_retains_marks_and_rejects_other_owner_or_root_coordinates
-            execution_word::region_set::storage::tests::b5_lifecycle::b5_minor_promotes_only_the_previous_young_survivors_after_growth
-            execution_word::region_set::storage::tests::b5_lifecycle::b5_minor_keeps_old_cold_objects_but_collects_a_fresh_import_after_growth
-            execution_word::region_set::storage::tests::b5_lifecycle::b5_minor_preserves_survivor_age_after_compacting_a_dead_prefix_object
-            execution_word::region_set::storage::tests::b5_lifecycle::b5_minor_refusal_preserves_original_survivor_and_cold_ages
-            execution_word::region_set::storage::tests::term_builder::lexical_peer_message_copy_uses_repeated_edges_and_strict_fit
-            execution_word::region_set::storage::tests::term_builder::lexical_peer_message_copy_refuses_flattened_overflow_without_mutation
-            execution_word::region_set::storage::tests::imported_build::incoming_owned_message_copies_each_child_and_role_occurrence
-            execution_word::region_set::storage::tests::detach::persistent_detach_flattens_literal_edges_and_preserves_runtime_aliases
-            execution_word::region_set::storage::tests::imported_build::retired_persistent_value_moves_only_its_resident_aliases_to_old
-            execution_word::region_set::storage::tests::imported_build::nested_message_binary_keeps_its_original_literal_lease_role
-            execution_word::region_set::storage::tests::unread_literal_edges_append_without_recopying_message_shells
-            execution_word::region_set::storage::tests::unread_literal_nested_binary_occurrences_copy_headers_and_share_payload
-            execution_word::region_set::storage::tests::unread_literal_grafts_preserve_surrounding_descriptor_containers
-            execution_word::region_set::storage::tests::imported_build::incoming_cold_message_duplicates_integer_edges_and_uses_complete_fit
-            execution_word::region_set::storage::tests::imported_build::incoming_float_message_copies_numeric_edges_and_strict_fit
-            execution_word::region_set::storage::tests::imported_build::incoming_identity_message_copies_shells_and_strict_fit
-            execution_word::region_set::storage::tests::imported_build::copied_store_map_reuses_its_original_binary_shell
-            execution_word::region_set::storage::tests::b5_families::b5_miri_fragment_copy_alias_numeric_identity_record_rollback_and_retirement
-            execution_word::region_set::storage::tests::b5_families::b5_miri_fragment_binary_copy_alias_fault_relocation_and_retirement
-            execution_word::region_set::storage::tests::b5_families::b5_miri_fragment_resource_copy_alias_fault_relocation_and_retirement
-            execution_word::region_set::storage::tests::b5_families::b5_miri_fragment_magic_copy_alias_fault_relocation_and_retirement
-            execution_word::structural_fragment::tests::boxed_numeric_scanners_reject_every_noncanonical_layout
-            execution_word::fragment_lifecycle::tests::boxed_numerics_use_the_existing_shared_owner_and_final_terminal
-            execution_word::fragment_lifecycle::tests::fragment_shared_miri_partial_publication_and_final_drop_are_exact
-            execution_word::fragment_lifecycle::tests::fragment_shared_miri_accounting_exhaustion_rolls_back_root_batch
-            execution_word::persistent_map::tests::persistent_root_miri_fault_matrix_retires_complete_cohort_once
-            execution_word::persistent_map::tests::persistent_root_miri_clone_drop_preserves_one_cohort_terminal
-            execution_word::persistent_map_store::tests::persistent_map_miri_path_copy_fault_and_terminal_matrix
-            execution_word::persistent_map_store::tests::persistent_map_numeric_fragment_miri_faults_and_final_retirement_are_exact
-          )
-          for test_name in "${b5_tests[@]}"; do
-            cargo +nightly-2026-11-09 miri test -p dreamvm-term --lib \
-                  "${test_name}" -- --exact
-          done
-        working-directory: ${{ github.workspace }}
-
-  # Private object inspection disables the selected invocation default. The
-  # default backend and ordinary CLI exercise the bounded integer native tier.
+  # Core Tier-2 Cranelift JIT checks and ordinary CLI scalar-binary differential.
   unsafe-jit:
-    name: private object inspection and ordinary CLI
+    name: core JIT and ordinary CLI
     if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
 
@@ -295,34 +171,12 @@ jobs:
         with:
           workspaces: "${{ github.workspace }} -> target"
 
-      # Cover the private inspection feature and its disabled composition.
-      - name: private object checks and ordinary CLI build
+      - name: Core JIT checks and ordinary CLI build
         run: |
-          cargo clippy -p dreamvm-jit-cranelift --all-targets --no-default-features --features unsafe-jit -- -D warnings
-          cargo test -p dreamvm-jit-cranelift --no-default-features --features unsafe-jit
-          cargo test -p dreamvm-jit-cranelift
+          cargo clippy -p dreamvm-core-jit --all-targets -- -D warnings
+          cargo test -p dreamvm-core-jit
           cargo build -p dreamvm-cli
-        working-directory: ${{ github.workspace }}
-
-      - name: Install pinned Rust nightly and Miri
-        uses: dtolnay/rust-toolchain@nightly-2026-11-09
-        with:
-          components: miri
-
-      - name: Check selected scalar binary execution
-        run: |
-          cargo +stable clippy -p dreamvm-jit-cranelift --all-targets --features test-observability -- -D warnings
-          cargo +stable test -p dreamvm-interp --lib --no-fail-fast scalar_binary_site_tests
-          cargo +stable test -p dreamvm-jit-cranelift --lib --no-default-features --no-fail-fast
-          cargo +stable test -p dreamvm-jit-cranelift --lib --no-fail-fast --features test-observability
-          cargo +stable test -p dreamvm-cli --test dream_trace_match_context_arg_diff --no-fail-fast scalar_match_consumers_match_pinned_otp
-        working-directory: ${{ github.workspace }}
-
-      - name: Check scalar callback loans under Miri
-        env:
-          MIRIFLAGS: -Zmiri-strict-provenance
-        run: |
-          cargo +nightly-2026-11-09 miri test -p dreamvm-jit-cranelift --lib --features execution-word-jit execution_word_lowering::scalar_binary_adapter::tests
+          cargo test -p dreamvm-cli --test dream_trace_match_context_arg_diff --no-fail-fast scalar_match_consumers_match_pinned_otp
         working-directory: ${{ github.workspace }}
 
   # v0.5 G1 acceptance: spawn a 3-node DREAM cluster (real OS processes) over

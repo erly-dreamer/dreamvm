@@ -23,7 +23,7 @@ use super::{
     mise_in_workspace, oracle_toolchain_preamble, verify_oracle_output, write_oracle_output,
 };
 
-const LOADER_ORACLE_REL: &str = "crates/dreamvm-loader/tests/oracles/loader_oracle.toml";
+const LOADER_ORACLE_REL: &str = "crates/dreamvm-core-code/tests/oracles/loader_oracle.toml";
 const FIXTURES_REL: &str = "crates/dreamvm-test-fixtures/fixtures";
 const FIXTURES: &[Fixture] = &[
     Fixture {

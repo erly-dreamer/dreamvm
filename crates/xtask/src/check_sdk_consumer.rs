@@ -400,7 +400,6 @@ pub(crate) fn cmd_check_sdk_consumer() -> Result<(), String> {
                 ("dreamvm-native".to_owned(), DependencyKind::Normal),
                 ("dreamvm-liveview".to_owned(), DependencyKind::Normal),
                 ("dreamvm-acceptance".to_owned(), DependencyKind::Development),
-                ("dreamvm-atom-table".to_owned(), DependencyKind::Development),
                 (
                     "dreamvm-distribution".to_owned(),
                     DependencyKind::Development,
@@ -519,10 +518,6 @@ pub(crate) fn cmd_check_sdk_consumer() -> Result<(), String> {
         ) {
             let forbidden_native_packages = [
                 "dreamvm",
-                "dreamvm-interp",
-                "dreamvm-ir",
-                "dreamvm-loader",
-                "dreamvm-code-server",
                 "dreamvm-ets",
                 "dreamvm-distribution",
                 "dreamvm-port",
@@ -536,7 +531,7 @@ pub(crate) fn cmd_check_sdk_consumer() -> Result<(), String> {
                 .map(|package| package.name.as_str())
                 .filter(|name| {
                     forbidden_native_packages.contains(name)
-                        || (name.starts_with("dreamvm-bif-") && *name != "dreamvm-bif-traits")
+                        || (name.starts_with("dreamvm-bif-") && *name != "dreamvm-core-bif")
                 })
                 .collect::<Vec<_>>();
             if !forbidden_found.is_empty() {

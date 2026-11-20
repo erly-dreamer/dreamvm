@@ -20,13 +20,10 @@ description = "Whole-system acceptance support for DREAM clusters and mixed Rust
 #     they spawn the release `dreamvm-cli` binary as OS processes and need the
 #     provisioned ebins, so the default `cargo test` compiles them to zero
 #     tests. Run via `just acceptance` (sets `RUSTFLAGS=--cfg acceptance`).
-#   - `tls_mesh.rs`, `dynamic_member.rs`, `multi_peer_remote_monitor.rs`,
-#     `partition_heal.rs` are NOT cfg-gated: they run under the default
-#     `cargo test`. They do not spawn the release binary, but they DO start a
-#     private `epmd` on an ephemeral port and bring up in-process `DreamNode`s
-#     over real TLS-dist sockets (self-skipping green when `epmd` / the mise
-#     OTP toolchain is absent). So the default run binds an ephemeral EPMD
-#     port and exercises real dist sockets in-process.
+#   - `tls_mesh.rs`, `multi_peer_remote_monitor.rs`, and `partition_heal.rs`
+#     are NOT cfg-gated: they run under the default `cargo test`. They start a
+#     private EPMD on an ephemeral port and bring up in-process `CoreDreamNode`
+#     and `LocalCluster` coordinators over real TLS-dist sockets.
 
 [lib]
 path = "src/lib.rs"
@@ -36,11 +33,7 @@ path = "src/lib.rs"
 rcgen = { workspace = true }
 # The Phoenix-LiveView load driver (`src/ws_load.rs` + `src/bin/ws-load-client.rs`):
 # a real TLS WebSocket Phoenix-Channel ping/pong load client used by the v0.6
-# Workload class 1 perf rig (`scripts/perf-phoenix-liveview-load.sh`). These are
-# normal deps (not dev-deps) so the `[[bin]]` builds under the gate's clippy
-# sweep. Same crypto backend (rustls/ring) as the dist-TLS stack so the rig and
-# the VM agree. The crate stays test-infra: the binary drives the shipped
-# `dreamvm-cli` + a C BEAM node over real sockets and links no runtime crate.
+# Workload class 1 perf rig (`scripts/perf-phoenix-liveview-load.sh`).
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync"] }
 rustls = { workspace = true }
 tokio-rustls = { workspace = true }
@@ -48,67 +41,20 @@ rustls-pemfile = { workspace = true }
 tempfile = { workspace = true }
 
 [dev-dependencies]
-# `process` is the dev-only extra the OS-process tests need on top of the
-# load-driver feature set declared under [dependencies].
 tokio = { workspace = true, features = ["process", "time", "rt-multi-thread", "macros", "net", "io-util"] }
-# All runtime crates below are consumed strictly as test-only dev-dependencies
-# (no link into a shipped artifact), so the crate stays test-infra and exempt
-# from the layer map. They fall into two oracle groups:
-#
-# (1) Dist-TLS liveness probe: a real DREAM TLS *initiator* dials a spawned
-#     daemon by its EPMD-registered node name over mutual TLS. DREAM's acceptor
-#     does the TLS + dist handshake atomically, so a raw TLS socket cannot prove
-#     it -- only a genuine DREAM initiator can.
+dreamvm-core-word = { workspace = true }
+dreamvm-core-heap = { workspace = true }
+dreamvm-core-actor = { workspace = true, default-features = false, features = ["native-processes"] }
 dreamvm-distribution = { path = "../dreamvm-distribution" }
-dreamvm-atom-table = { path = "../dreamvm-atom-table" }
-# (2) In-process `DreamNode` oracles: the TLS-mesh oracle (C9: `nodes/0`
-#     convergence + dist-link `{nodedown, Node}`, since the spawned daemons
-#     expose no control-plane RPC to read their pool from outside yet) AND the
-#     dynamic-member / remote-monitor / partition-heal scenarios, which build
-#     and drive real `DreamNode`s end to end. That substrate is broader than the
-#     dist-TLS probe pair: it pulls in resources, node, bif-erlang, error,
-#     process, term, host-runtime, and rust-process below.
-dreamvm-resources = { path = "../dreamvm-resources" }
 dreamvm-node = { path = "../dreamvm-node" }
-dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang" }
-dreamvm-process = { path = "../dreamvm-process" }
-dreamvm-term = { path = "../dreamvm-term" }
 erly-symbols = { workspace = true }
-# The in-process `DreamNode` scenarios (dynamic_member / multi_peer_remote_
-# monitor / partition_heal) drive pg-scope convergence + remote-monitor +
-# nodeup/nodedown assertions alongside the TLS-dist mesh. Same dev-dep stance as
-# the oracle dependencies above -- consumed strictly as test-only.
-dreamvm-host-runtime = { path = "../dreamvm-host-runtime" }
-dreamvm-node-substrate = { path = "../dreamvm-node-substrate" }
-dreamvm-rust-process = { path = "../dreamvm-rust-process" }
-# `dynamic_member.rs` stands its mesh nodes on a real Scheduler and resident
-# Store pumped on its own thread, so host operations emitted by the pg
-# substrate have an owner draining them. Same
-# test-only dev-dep stance as the runtime crates above.
-dreamvm-sched = { path = "../dreamvm-sched" }
-# The TLS mesh drives resident selected sends through the ordinary fiber API.
-dreamvm-fiber = { path = "../dreamvm-fiber" }
 erly-etf = { workspace = true }
-# Real-erly-peer differential oracle for the distributed-spawn end-to-end test
-# (`dist_spawn_link_monitor.rs`): a genuine erly initiator dials DREAM, sends a
-# real DOP_SPAWN_REQUEST with [link]/[monitor], and reads the reverse DOP_EXIT /
-# DOP_MONITOR_P_EXIT off the wire -- the erl-peer side IS the oracle (ADR 0008).
-# Same test-only dev-dep stance as the runtime crates above.
 erly-erldist-tokio = { workspace = true }
 erly-erldist = { workspace = true }
 erly-epmd-blocking = { workspace = true }
-# Live 2-daemon outbound exit/link/unlink differential (`dist_exit_link_e2e.rs`):
-# the probe drives each daemon via `rpc:call` with the same AsyncClient machinery
-# `dreamvm-cli::cluster_cmd` uses, capturing pid terms from one daemon and acting
-# on them from the other. Same test-only dev-dep stance as the crates above.
 erly-rpc = { workspace = true }
 erly-rpc-tokio = { workspace = true }
 thiserror = { workspace = true }
-dreamvm-test-epmd = { path = "../dreamvm-test-epmd" }
-# Acceptance fixtures and reference-toolchain discovery.
-# Real monitor command-loop fixture activation under the canonical scheduler.
-dreamvm-ir = { path = "../dreamvm-ir" }
-dreamvm-loader = { path = "../dreamvm-loader" }
 dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
 dreamvm-test-toolchain = { path = "../dreamvm-test-toolchain" }
 

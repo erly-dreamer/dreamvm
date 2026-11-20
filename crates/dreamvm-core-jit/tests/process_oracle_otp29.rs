@@ -37,7 +37,7 @@ struct ProcessOracleEntry {
 #[test]
 fn all_8_process_oracle_entries_match_otp29_across_interp_and_cranelift_jit() {
     let oracle_path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../dreamvm-process/tests/oracles/process_oracle.toml");
+        .join("tests/oracles/process_oracle.toml");
     let oracle_text = std::fs::read_to_string(&oracle_path).expect("read process_oracle.toml");
     let oracle: ProcessOracleFile =
         toml::from_str(&oracle_text).expect("parse process_oracle.toml");

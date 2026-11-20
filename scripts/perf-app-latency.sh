@@ -68,8 +68,8 @@
 #   This likely FAILS at +S1 on the fanout class (the per-class r_c>3.0 ceiling
 #   fires at ~3.9x) -- that is the POINT: it names the dispatch/scheduler lever
 #   on a REAL app, the evidence that re-arms substrate-vs-JIT. A pass needs the
-#   dispatch cliff (the JIT, dreamvm-jit-cranelift.md) and/or R6 scheduler
-#   scaling (dreamvm-sched.md). With saturation no longer co-loaded, the gating
+#   dispatch cliff (the JIT, dreamvm-core-jit.md) and/or R6 scheduler
+#   scaling (dreamvm-core-actor.md). With saturation no longer co-loaded, the gating
 #   numbers now reflect each class's real (isolated-equivalent) ratio, not the
 #   single-scheduler co-load starvation the old basket measured.
 #
@@ -796,7 +796,7 @@ echo "  Convention: lower r_c is better; gating classes (pingpong/fanout/presenc
 echo "    = p99 latency (DREAM/CBEAM). saturation is an isolated diagnostic (sibling rig),"
 echo "    not co-loaded here. GATE = the +S$GATE_N pass."
 echo "  +S{4,32} passes are REPORTED scaling; they do NOT change the verdict"
-echo "  (R6 socket-migration is the scheduler lever -- dreamvm-sched.md)."
+echo "  (R6 socket-migration is the scheduler lever -- dreamvm-core-actor.md)."
 echo
 if [ "$OVERALL" -eq 0 ]; then
   echo "  OVERALL: PASS (the +S$GATE_N gate met all 3 conditions)"

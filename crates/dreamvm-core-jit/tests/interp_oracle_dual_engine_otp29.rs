@@ -56,7 +56,7 @@ fn fixture_requires_otp_json(fixture: &str) -> bool {
 #[test]
 fn interp_oracle_429_entries_dual_engine_interp_and_cranelift_jit_otp29() {
     let oracle_path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../dreamvm-interp/tests/oracles/interp_oracle.toml");
+        .join("tests/oracles/interp_oracle.toml");
     let toml_text = std::fs::read_to_string(&oracle_path).expect("read interp_oracle.toml");
     let oracle: InterpOracleFile = toml::from_str(&toml_text).expect("parse interp_oracle.toml");
 

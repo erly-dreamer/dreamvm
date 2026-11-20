@@ -30,7 +30,6 @@ command shape; it cannot replace whole-command reporting.
 | Application latency and serving | `scripts/perf-app-latency.sh`, `scripts/perf-phoenix-liveview-load.sh` |
 | Idle process memory | `scripts/perf-process-density.py` |
 | Startup | `scripts/perf-cold-start.sh` |
-| Internal AOT boundary and multi-VM loading | `scripts/perf-aot-generated.py`, `scripts/perf-aot-multivm.py` |
 | Distribution round trips | `scripts/perf-dist-throughput.sh` |
 | Public native service and codec calls | `just native-boundary-bench` |
 
@@ -90,7 +89,5 @@ Correct or remove superseded notes rather than moving them to another archive.
 [Unmeasured leads](investigate-later.md) do not substitute for the project backlog.
 
 More focused methods live in [forensic playbook](forensic-playbook.md),
-[subsystem measurements](subsystem-measurements.md),
-[AOT measurement](aot-generated-measurement.md),
-[multi-VM AOT measurement](aot-multivm-measurement.md), and the
+[subsystem measurements](subsystem-measurements.md), and the
 [Rust SDK performance guide](../reference/rust-sdk/performance.md).

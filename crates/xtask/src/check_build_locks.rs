@@ -301,15 +301,13 @@ fn probe_manifest(root: &Path, manifest_rel: &Path, version: &str) -> Result<Str
 
     let mut dependencies = format!(
         "dreamvm-cli = {{ version = \"={version}\", path = {}, default-features = false, \
-         features = [{}] }}\n\
-         dreamvm-native-code = {{ version = \"={version}\", path = {} }}\n",
+         features = [{}] }}\n",
         toml_string(&root.join("crates/dreamvm-cli").to_string_lossy()),
         cli_features
             .iter()
             .map(|feature| toml_string(feature))
             .collect::<Vec<_>>()
             .join(", "),
-        toml_string(&root.join("crates/dreamvm-native-code").to_string_lossy()),
     );
 
     let entries = manifest

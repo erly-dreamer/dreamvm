@@ -127,15 +127,10 @@ threads-required = "num-test-threads"
 # per-case deadlines run without unrelated nextest work beside them.
 [[profile.default.overrides]]
 filter = '''
-(package(dreamvm-cli) & binary(dream_trace_event_pattern_diff) & (
+package(dreamvm-cli) & binary(dream_trace_event_pattern_diff) & (
     test(=send_message_match_spec_association_removal_cases_a_and_b)
     | test(=send_message_match_spec_association_removal_case_c_divergence)
-))
-| (package(dreamvm-sched) & (
-    test(=process_kernel::map_snapshot_source_tests::snapshot_association_exact_live_source_partition_and_major_gc)
-    | test(=process_kernel::map_snapshot_source_tests::snapshot_association_runtime_persistent_value_native_send_materializes_direct_hamt_collision)
-    | test(=process_kernel::map_snapshot_source_tests::snapshot_association_runtime_persistent_value_native_send_materializes_direct_hamt_compound)
-))
+)
 '''
 threads-required = "num-test-threads"
 

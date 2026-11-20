@@ -20,8 +20,9 @@ The crate covers:
 - cold-start measurement and external load drivers.
 
 The tests do not replace a VM or network component with a mock. In-process
-cluster tests still use real `DreamNode` instances and real sockets. This keeps
-the harness useful for failures that unit tests cannot expose.
+cluster tests still use real `CoreDreamNode` and `LocalCluster` coordinators
+over real sockets. This keeps the harness useful for failures that unit tests
+cannot expose.
 
 Reusable support lives in `src/`. Process orchestration and assertions live in
 `tests/` because they are not part of a shipped DREAM runtime.
@@ -63,11 +64,11 @@ Some test binaries use `--cfg acceptance` because they spawn release DREAM
 processes and need provisioned OTP and Elixir code. The `just acceptance`
 recipe supplies the cfg and the expected binary paths.
 
-Other tests run in the normal workspace suite. They create `DreamNode`
-instances in-process but still use a private EPMD and real TLS distribution
-sockets. These tests cover membership changes, partitions, remote monitors,
-and distribution protocol behavior without paying the release-build cost on
-every edit.
+Other tests run in the normal workspace suite. They create `CoreDreamNode` and
+`LocalCluster` instances in-process while using a private EPMD and real TLS
+distribution sockets. These tests cover membership changes, partitions, remote
+monitors, and distribution protocol behavior without paying the release-build
+cost on every edit.
 
 The `ClusterLab` process harness launches every configured node before waiting
 for daemon boot completion. A bound distribution port permits peers to join,
@@ -82,9 +83,9 @@ The main groups are:
 - `cluster.rs`, `channels.rs`, `http2.rs`, `perf.rs`, `serving_saturation_pinned.rs`,
   `phoenix_*.rs`, `liveview_*.rs`, `live_dashboard_os_data.rs`, and
   `sasl_multinode_route.rs`: spawned applications and client-visible behavior;
-- `tls_mesh.rs`, `dynamic_member.rs`, `multi_peer_remote_monitor.rs`, and
-  `partition_heal.rs`: local clusters using real node and distribution
-  machinery;
+- `tls_mesh.rs`, `multi_peer_remote_monitor.rs`, and `partition_heal.rs`:
+  in-process clusters using real `CoreDreamNode`, `LocalCluster`, and mutual-TLS
+  distribution machinery;
 - `dist_*`, `cross_node_*`, `beam_triggered_connect_diff.rs`,
   `inbound_ping_diff.rs`, `interactive_dist_connect_diff.rs`,
   `slave_start_diff.rs`, `peer_*_diff.rs`, `r5b_*`, `r6_*`, `r7_*`, `mnesia_dist.rs`,

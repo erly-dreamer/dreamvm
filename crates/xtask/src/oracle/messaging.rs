@@ -10,7 +10,7 @@ use std::process::Command;
 
 use super::{mise_in_workspace, oracle_toolchain_preamble};
 
-const FIXTURE_DIR: &str = "crates/dreamvm-messaging/tests/fixtures";
+const FIXTURE_DIR: &str = "crates/dreamvm-core-exec/tests/fixtures";
 const SOURCE: &str = "messaging_oracle.escript";
 const OUTPUT: &str = "messaging_oracle.etf";
 const PROVENANCE: &str = ".provenance.toml";

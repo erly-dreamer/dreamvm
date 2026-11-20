@@ -4,8 +4,7 @@
 //! - `preflight`         : run the full local CI sweep: fmt, build, clippy,
 //!   strict release-prerequisite validation, the pinned launcher differential,
 //!   the `--cfg acceptance` clippy pass over `dreamvm-acceptance` (the
-//!   cfg-gated harnesses the default clippy never compiles), test, the private
-//!   object-loader stages, the skewed-feature composition, and the full
+//!   cfg-gated harnesses the default clippy never compiles), test, and the full
 //!   `just gate` integrity set (check-layers, check-bif-duplicates,
 //!   check-shim-callers, check-compat-matrix,
 //!   check-doc-style, surface-inventory, fixture/oracle checks, external Rust
@@ -17,16 +16,6 @@
 //! - `check-sdk-consumer`: compile the standalone projects that exercise
 //!   `dreamvm-native` with no direct dependencies on implementation crates.
 //! - `check-rustler-oracle`: validate the Rustler NIF oracle on stock BEAM.
-//! - `boot-aot-inventory`: turn one exact successful JSON load transcript,
-//!   one reference runtime manifest, and ordered runtime/application archives
-//!   into a deterministic self-hashed offline AOT coverage packet.
-//! - `native-text-corpus`: traverse a canonical boot plus named BEAM
-//!   population through the real text-artifact diagnostic and emit a
-//!   deterministic self-hashed budget packet.
-//! - `capture-native-code`: lower one exact raw-BEAM entry through offline
-//!   Cranelift object emission and persist strict diagnostic evidence.
-//! - `inspect-native-code`: render one exact native diagnostic definition
-//!   and disassemble its captured x86_64 GNU/Linux machine bytes.
 //! - `check-layers`      : enforce the layered-architecture rule (ADR 0001).
 //! - `gen-fixtures`      : recompile `.beam` fixtures from sources under
 //!   `crates/dreamvm-test-fixtures/sources/` via the mise-pinned OTP toolchain
@@ -54,7 +43,7 @@
 //!   process-lifecycle oracle from OTP's actual output, and read the
 //!   non-deterministic subset through verbatim.
 //! - `gen-messaging-oracle`: capture the OTP mailbox messages the
-//!   `dreamvm-messaging` differential uses as one ETF transcript. `--verify`
+//!   messaging differential uses as one ETF transcript. `--verify`
 //!   compares a stable protocol projection because runtime pids, refs, node
 //!   names, and connection ids are intentionally opaque.
 //! - `gen-gc-oracle`     : FULL regenerator for the gc_stress oracle: drive
@@ -123,11 +112,11 @@
 //!   an embedded escript, captures the exact tracer-message sequence, normalizes
 //!   it (pids/refs -> `$pid`/`$ref`; the `{trace_ts,...}` timestamp element ->
 //!   `$ts_now`/`$ts_mono`/`$ts_strict` shape placeholders), and verifies the
-//!   committed oracle (`crates/dreamvm-sched/tests/oracles/trace_oracle.toml`)
+//!   committed oracle (`crates/dreamvm-core-jit/tests/oracles/trace_oracle.toml`)
 //!   matches the live OTP. `--write` regenerates the oracle from the live
 //!   capture (audited regeneration). The DREAM half of the differential replays
 //!   the same scenarios and asserts against this oracle in
-//!   `dreamvm-sched/tests/trace_oracle.rs`.
+//!   `dreamvm-core-jit/tests/trace_oracle_otp29.rs`.
 //! - `check-trace-oracle`: OTP-free provenance check for the trace oracle:
 //!   the committed `[provenance].otp_version` matches the `mise.toml` pin, every
 //!   scenario names an existing fixture `.beam`, and no `events` block is empty.
@@ -175,13 +164,6 @@
 //!   `PROCESS_BIF_REGISTRY` field initialisers, the macro crate, and test
 //!   files. The correct pattern for intra-crate cross-BIF chaining is to call
 //!   `bif_X_inner` instead. Wired into `just gate`.
-//! - `check-facade-aliases`: assert `dreamvm-rustler-shim`'s hidden
-//!   `__private` module exports every name the macro expansions reach through
-//!   it -- the `::dreamvm_*::` paths `dreamvm-bif-macro` rewrites onto it plus
-//!   the `::rustler::__private::` paths `dreamvm-rustler-macros` emits
-//!   directly. A Rustler crate can name no other route into DREAM, so a
-//!   missing re-export breaks every ported NIF crate and nothing that an
-//!   ordinary build compiles. Wired into `just gate`.
 //! - `check-compat-matrix`: cross-check `docs/reference/beam-compat-matrix.md` against
 //!   the BIF inventory. Reports missing matrix rows (module has BIFs but no
 //!   entry), stale rows (matrix claims native BIFs but none are registered),
@@ -206,15 +188,6 @@
 //!   re-export tree) and, without
 //!   `--write`, fails if the committed page has drifted or if any first-party
 //!   verb / SDK module ships untiered.
-//! - `bif-gap-sweep`    : enumerate BIF MFAs called by OTP modules on disk
-//!   that DREAM does not yet implement and are not autoloadable, grouped by
-//!   called module. Developer report (plain stdout), not a gate.
-//! - `check-process-exit-callers`: reject scheduler process-removal call
-//!   sites that bypass owner revocation. Wired into `just gate`.
-//! - `check-feature-skew`: compile the feature compositions a shipped consumer
-//!   requests but workspace unification never produces, so a same-named
-//!   feature cannot drift out of step across a crate boundary. Wired into
-//!   `just gate`.
 //! - `check-test-deadlines`: reject a test whose own wall-clock budget sums
 //!   past the `cargo nextest` cap that applies to it, which makes the cap's
 //!   `SIGKILL` win and the test's own diagnostic unreachable. Wired into
@@ -244,19 +217,13 @@ use std::time::Instant;
 
 use cargo_metadata::MetadataCommand;
 
-mod bif_gap_sweep;
-mod boot_aot_inventory;
 mod bounded;
-mod capture_native_code;
 mod check_bif_duplicates;
 mod check_build_locks;
 mod check_compat_matrix;
 mod check_doc_links;
 mod check_doc_style;
-mod check_facade_aliases;
-mod check_feature_skew;
 mod check_layers;
-mod check_process_exit_callers;
 mod check_rustler_oracle;
 mod check_sdk_consumer;
 mod check_shim_callers;
@@ -265,10 +232,8 @@ mod check_toolchain_resolution;
 mod corpus;
 mod ecosystem;
 mod fixtures;
-mod inspect_native_code;
 mod install;
 mod mfa_set;
-mod native_text_corpus;
 mod normalize_fixture_paths;
 mod oracle;
 mod otp_matrix;
@@ -299,22 +264,6 @@ pub(crate) fn main() {
             exit_on_err(preflight::check_release_prerequisites())
         }
         Some("check-sdk-consumer") => exit_on_err(cmd_check_sdk_consumer()),
-        Some("boot-aot-inventory") => {
-            let remaining = args.collect::<Vec<_>>();
-            exit_on_err(boot_aot_inventory::cmd_boot_aot_inventory(&remaining))
-        }
-        Some("native-text-corpus") => {
-            let remaining = args.collect::<Vec<_>>();
-            exit_on_err(native_text_corpus::cmd_native_text_corpus(&remaining))
-        }
-        Some("capture-native-code") => {
-            let remaining = args.collect::<Vec<_>>();
-            exit_on_err(capture_native_code::cmd_capture_native_code(&remaining))
-        }
-        Some("inspect-native-code") => {
-            let remaining = args.collect::<Vec<_>>();
-            exit_on_err(inspect_native_code::cmd_inspect_native_code(&remaining))
-        }
         Some("check-rustler-oracle") => {
             let remaining = args.collect::<Vec<_>>();
             exit_on_err(cmd_check_rustler_oracle(&remaining))
@@ -374,7 +323,6 @@ pub(crate) fn main() {
         Some("gen-jiffy-oracle") => exit_on_err(oracle::gen_jiffy_oracle()),
         Some("gen-all-oracles") => exit_on_err(oracle::gen_all_oracles()),
         Some("regen-canonical") => exit_on_err(regen_canonical::regen()),
-        Some("bif-gap-sweep") => exit_on_err(bif_gap_sweep::cmd_bif_gap_sweep()),
         Some("check-bif-duplicates") => {
             exit_on_err(check_bif_duplicates::cmd_check_bif_duplicates())
         }
@@ -382,13 +330,6 @@ pub(crate) fn main() {
         Some("check-doc-links") => exit_on_err(check_doc_links::cmd_check_doc_links()),
         Some("check-doc-style") => exit_on_err(check_doc_style::cmd_check_doc_style()),
         Some("check-shim-callers") => exit_on_err(check_shim_callers::cmd_check_shim_callers()),
-        Some("check-process-exit-callers") => {
-            exit_on_err(check_process_exit_callers::cmd_check_process_exit_callers())
-        }
-        Some("check-facade-aliases") => {
-            exit_on_err(check_facade_aliases::cmd_check_facade_aliases())
-        }
-        Some("check-feature-skew") => exit_on_err(check_feature_skew::cmd_check_feature_skew()),
         Some("check-test-deadlines") => {
             exit_on_err(check_test_deadlines::cmd_check_test_deadlines())
         }
@@ -504,10 +445,6 @@ pub(crate) fn usage() {
         "  check-preflight-prerequisites verify pinned tools, offline Hex fixtures, nextest, and PTY support"
     );
     eprintln!("  check-sdk-consumer compile and run external Rust SDK consumers");
-    eprintln!("  boot-aot-inventory project one exact boot module population offline");
-    eprintln!("  native-text-corpus emit one exact native text budget corpus packet");
-    eprintln!("  capture-native-code capture offline object native diagnostics");
-    eprintln!("  inspect-native-code inspect one exact native diagnostic definition");
     eprintln!(
         "  check-rustler-oracle [--dream-executable PATH] compare Rustler probes with stock BEAM"
     );
@@ -585,25 +522,13 @@ pub(crate) fn usage() {
         "  gen-all-oracles    run every gen-X-oracle's read-only verify path (writes nothing) \
          and aggregate results"
     );
-    eprintln!("  bif-gap-sweep      enumerate BIF MFAs DREAM doesn't yet implement vs OTP modules");
     eprintln!(
         "  check-bif-duplicates  detect duplicate (module, name, arity) BIF registrations \
-         in the inventory and PROCESS_BIF_REGISTRY; fast-fail gate"
+         in the inventory and source declarations; fast-fail gate"
     );
     eprintln!(
         "  check-shim-callers    detect direct bif_*_shim calls outside registry declarations; \
          fast-fail gate (use bif_X_inner for cross-BIF chaining)"
-    );
-    eprintln!(
-        "  check-facade-aliases  assert the Rustler shim's `__private` exports every name \
-         the `#[bif]`, `#[nif]`, `init!`, and `#[resource_impl]` expansions emit through it"
-    );
-    eprintln!(
-        "  check-process-exit-callers reject scheduler removals that bypass owner revocation"
-    );
-    eprintln!(
-        "  check-feature-skew    compile the skewed feature compositions a real consumer \
-         requests and workspace unification hides"
     );
     eprintln!(
         "  check-test-deadlines  reject a test budget that its nextest cap can never let fire"
@@ -726,12 +651,6 @@ fn cmd_preflight() -> Result<(), String> {
             ],
             None,
         ),
-        // Immediately after the unified clippy, for the reason the stage
-        // exists: `--workspace` UNIFIES features, so a crate and its dependency
-        // always agree about a same-named feature and the skew that one shipped
-        // consumer requests cannot arise in any stage above. Cheap here because
-        // `build` and `clippy` already compiled everything else.
-        ("feature skew", &["xtask", "check-feature-skew"], None),
         // Bin targets get their own pass, before the lib pass. Documenting both
         // in one invocation trips cargo issue 6313: `dreamvm-cli`'s `dreamvm`
         // bin renders to the same doc path as the `dreamvm` facade lib, and
@@ -860,15 +779,6 @@ fn cmd_preflight() -> Result<(), String> {
             &["nextest", "run", "--workspace", "--no-fail-fast"],
             None,
         ),
-        // Workspace feature unification cannot prove that the process crate
-        // builds and tests with its own documented defaults. Keep an isolated
-        // invocation so its tests cannot depend on features enabled only by
-        // another workspace consumer.
-        (
-            "dreamvm-process standalone default tests",
-            &["test", "-p", "dreamvm-process", "--lib"],
-            None,
-        ),
         ("doctest", &["test", "--workspace", "--doc"], None),
         (
             "default, native-only, and feature-unified Rust consumers",
@@ -919,37 +829,6 @@ fn cmd_preflight() -> Result<(), String> {
                 "examples/process-homes/src",
                 "examples/tokio-host/src",
                 "tests/external-consumers/native-sdk/src",
-            ],
-            None,
-        ),
-        // Exercise the private audited object loader used by current object
-        // resource and seal consumers, independently of the selected invocation
-        // default exercised by workspace nextest.
-        (
-            "native object-loader clippy",
-            &[
-                "clippy",
-                "-p",
-                "dreamvm-jit-cranelift",
-                "--no-default-features",
-                "--features",
-                "unsafe-jit",
-                "--all-targets",
-                "--",
-                "-D",
-                "warnings",
-            ],
-            None,
-        ),
-        (
-            "native object-loader test",
-            &[
-                "test",
-                "-p",
-                "dreamvm-jit-cranelift",
-                "--no-default-features",
-                "--features",
-                "unsafe-jit",
             ],
             None,
         ),
@@ -1009,16 +888,6 @@ fn cmd_preflight() -> Result<(), String> {
         (
             "xtask check-shim-callers",
             &["xtask", "check-shim-callers"],
-            None,
-        ),
-        (
-            "xtask check-facade-aliases",
-            &["xtask", "check-facade-aliases"],
-            None,
-        ),
-        (
-            "xtask check-process-exit-callers",
-            &["xtask", "check-process-exit-callers"],
             None,
         ),
         (

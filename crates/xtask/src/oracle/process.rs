@@ -48,7 +48,7 @@ use super::{
 };
 
 /// The committed process oracle path, relative to the workspace root.
-const PROCESS_ORACLE_REL: &str = "crates/dreamvm-process/tests/oracles/process_oracle.toml";
+const PROCESS_ORACLE_REL: &str = "crates/dreamvm-core-jit/tests/oracles/process_oracle.toml";
 
 /// A parsed oracle entry (the fields the generator needs to drive OTP +
 /// re-author values). Parsed from `toml::Value` to avoid a serde dependency.

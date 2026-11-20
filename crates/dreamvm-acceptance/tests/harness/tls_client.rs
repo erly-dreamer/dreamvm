@@ -28,7 +28,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 pub use dreamvm_acceptance::ws::{https_client_config, open_tls};
-use dreamvm_distribution::{DistClient, DistTlsConfig};
+use dreamvm_core_actor::PidSlotDirectory;
+use dreamvm_core_word::{AtomTable, NodeIdentityTable};
+use dreamvm_node::{CoreDreamNode, CoreTlsConfig};
 use rustls::pki_types::ServerName;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_rustls::TlsConnector;
@@ -49,10 +51,25 @@ pub async fn dist_tls_handshake_ok(
     cert_pem: &Path,
     key_pem: &Path,
 ) -> bool {
-    let tls = DistTlsConfig::mutual_auth(cert_pem, key_pem, ca_pem);
+    let tls = CoreTlsConfig::mutual_auth(cert_pem, key_pem, ca_pem);
     let epmd = std::net::SocketAddr::from(([127, 0, 0, 1], epmd_port));
-    let client = match DistClient::with_epmd("dream_tls_probe@127.0.0.1", super::COOKIE, epmd) {
-        Ok(c) => c.with_tls(tls),
+    let probe_name = match erly_symbols::NodeName::parse("dream_tls_probe@127.0.0.1") {
+        Ok(name) => name,
+        Err(e) => {
+            eprintln!("dist_tls_handshake_ok: invalid probe node name: {e}");
+            return false;
+        }
+    };
+    let atoms = Arc::new(AtomTable::with_bootstrap());
+    let nodes = Arc::new(NodeIdentityTable::new());
+    let dir = PidSlotDirectory::new(
+        1,
+        atoms.intern("kill"),
+        atoms.intern("killed"),
+        atoms.intern("noproc"),
+    );
+    let client = match CoreDreamNode::start(probe_name, super::COOKIE, atoms, nodes, dir) {
+        Ok(c) => c.with_visibility(false).with_epmd(epmd).with_tls(tls),
         Err(e) => {
             eprintln!("dist_tls_handshake_ok: building initiator failed: {e}");
             return false;
@@ -73,10 +90,13 @@ pub async fn dist_tls_handshake_ok(
     // genuine crash.
     let attempt = async {
         for i in 0..8u32 {
-            match client.connect_peer(&peer_name).await {
-                Ok(peer) => {
-                    let _ = peer.close().await;
+            match client.connect_node(&peer_name).await {
+                Ok(true) => {
+                    let _ = client.disconnect_node(&peer_name).await;
                     return true;
+                }
+                Ok(false) => {
+                    tokio::time::sleep(Duration::from_millis(120)).await;
                 }
                 Err(e) => {
                     if i + 1 == 8 {

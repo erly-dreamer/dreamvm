@@ -41,8 +41,13 @@ use std::path::Path;
 
 use syn::parse::Parser as _;
 
-use dreamvm_bif_erlang::BIF_REGISTRY;
-use dreamvm_bif_traits::BifVisibility;
+use dreamvm_core_bif::CoreBifRegistration;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SurfaceVisibility {
+    Public,
+    PrivateNif,
+}
 
 /// The stability tiers accepted by the inventory.
 ///
@@ -196,13 +201,13 @@ fn line_is_top_level_dream_bif_attr(line: &str) -> bool {
 
 /// Pull `(module, name, arity, visibility)` out of a `#[bif(...)]` /
 /// `#[dreamvm_bif_macro::bif(...)]` attribute.
-fn bif_attr(attrs: &[syn::Attribute]) -> Option<(String, String, u32, BifVisibility)> {
+fn bif_attr(attrs: &[syn::Attribute]) -> Option<(String, String, u32, SurfaceVisibility)> {
     let attr = attrs
         .iter()
         .find(|a| a.path().segments.last().is_some_and(|s| s.ident == "bif"))?;
 
     let (mut module, mut name, mut arity) = (None, None, None);
-    let mut visibility = BifVisibility::Public;
+    let mut visibility = SurfaceVisibility::Public;
     // Parse every key so unknown ones (`cost_fn = path`, `wants_process = true`)
     // are consumed rather than aborting the parse; keep only the fields we need.
     attr.parse_nested_meta(|meta| {
@@ -219,7 +224,7 @@ fn bif_attr(attrs: &[syn::Attribute]) -> Option<(String, String, u32, BifVisibil
                 ("name", syn::Lit::Str(s)) => name = Some(s.value()),
                 ("arity", syn::Lit::Int(i)) => arity = i.base10_parse::<u32>().ok(),
                 ("visibility", syn::Lit::Str(s)) if s.value() == "private_nif" => {
-                    visibility = BifVisibility::PrivateNif;
+                    visibility = SurfaceVisibility::PrivateNif;
                 }
                 _ => {}
             }
@@ -235,7 +240,7 @@ fn beam_verb(f: &syn::ItemFn, home: &str, file: &Path) -> Result<Option<BeamVerb
     let Some((module, function, arity, visibility)) = bif_attr(&f.attrs) else {
         return Ok(None);
     };
-    if !module.starts_with("dream") || visibility == BifVisibility::PrivateNif {
+    if !module.starts_with("dream") || visibility == SurfaceVisibility::PrivateNif {
         return Ok(None);
     }
     let tier = doc_tier(&f.attrs).ok_or_else(|| {
@@ -297,14 +302,15 @@ fn doc_tier(attrs: &[syn::Attribute]) -> Option<String> {
 // ---------------------------------------------------------------------------
 
 fn cross_check_against_registry(scanned: &[BeamVerb]) -> Result<(), String> {
+    let _ = crate::check_bif_duplicates::retain_linked_core_bifs();
     let found: BTreeSet<(&str, &str, u32)> = scanned
         .iter()
         .map(|v| (v.module.as_str(), v.function.as_str(), v.arity))
         .collect();
 
     let mut missing = Vec::new();
-    for e in BIF_REGISTRY.iter() {
-        if e.visibility == BifVisibility::PrivateNif || !e.module.starts_with("dream") {
+    for e in inventory::iter::<CoreBifRegistration>() {
+        if !e.is_public || !e.module.starts_with("dream") {
             continue;
         }
         if !found.contains(&(e.module, e.function, e.arity)) {
@@ -894,7 +900,7 @@ mod tests {
                 "dreamvm".into(),
                 "blocking_pool_info".into(),
                 0,
-                BifVisibility::Public,
+                SurfaceVisibility::Public,
             ))
         );
     }
@@ -916,7 +922,7 @@ mod tests {
                 "dreamvm_internal".into(),
                 "loader_helper".into(),
                 1,
-                BifVisibility::PrivateNif,
+                SurfaceVisibility::PrivateNif,
             ))
         );
         assert_eq!(
@@ -1019,20 +1025,20 @@ mod tests {
         );
     }
 
-    /// A nested path keeps the ROOT crate as the origin: `dreamvm_bif_traits::
-    /// pole::{CanSuspend}` is owned by `dreamvm-bif-traits`, not by `pole`.
+    /// A nested path keeps the ROOT crate as the origin: `dreamvm_core_bif::
+    /// registry::{CoreBifEnv}` is owned by `dreamvm-core-bif`, not by `registry`.
     #[test]
     fn flatten_use_keeps_the_root_crate_as_origin() {
         let u: syn::ItemUse = syn::parse_quote! {
-            pub use dreamvm_bif_traits::pole::{CanSuspend, NoSuspend};
+            pub use dreamvm_core_bif::registry::{CoreBifEnv, CoreBifEntry};
         };
         let mut out = Vec::new();
         flatten_use(&u.tree, None, &mut out);
         assert_eq!(
             out,
             vec![
-                ("dreamvm_bif_traits".to_string(), "CanSuspend".to_string()),
-                ("dreamvm_bif_traits".to_string(), "NoSuspend".to_string()),
+                ("dreamvm_core_bif".to_string(), "CoreBifEnv".to_string()),
+                ("dreamvm_core_bif".to_string(), "CoreBifEntry".to_string()),
             ]
         );
     }

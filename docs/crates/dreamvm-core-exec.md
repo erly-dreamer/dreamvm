@@ -36,6 +36,11 @@ execution across all five polyglot Rust process homes (`polyglot`) with
   schedules `AsyncFutureHome`, `ThreadTierPool` (`ThreadCtx`), `FiberCoroutine`,
   `TypedGenServer` (`ServiceHome`), and `Node::with_process` (`ScopedProcessCtx`)
   actors alongside `.beam` processes with `FlightRing` observability.
+- **Tracing, causal `seq_trace`, and process registry (`trace_ops`).** Implements
+  `erlang:trace/3`, `erlang:trace_pattern/2,3`, `erlang:trace_info/2`,
+  `erlang:seq_trace/2`, `erlang:seq_trace_info/1`, `erlang:seq_trace_print/1,2`,
+  `register/2`, `unregister/1`, `whereis/1`, `registered/0`, and canonical OTP
+  `F_TRACE_*` flag-atom parsing and read-back order (`trace_ops::flags`).
 - **Codegen probes (`lib.rs::asm_probe_*`).** Exports non-generic
   `#[inline(never)]` functions across immediate tagging, `TurnRead`, `BifCtx`,
   `FlatMap`/`HAMT`, `bs_get_u32_be`, `EtsShard`, `MailboxQueue`,
@@ -77,3 +82,6 @@ free.
   execution inside BEAM turns.
 - `tests/full_origin_accounting.rs`: verifies zero leaked bytes across
   `Processes`, `Binary`, `Code`, and `Ets` in `OriginAlloc` after runtime drop.
+- `tests/trace_flag_atoms_oracle.rs`: verifies `trace_ops::flags` flag-atom
+  acceptance, rejection, bit layout, and `[all]` read-back order against
+  pinned OTP.

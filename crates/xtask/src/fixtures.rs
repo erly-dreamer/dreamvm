@@ -40,11 +40,9 @@ use crate::workspace::workspace_root;
 /// A pair of (sources, outputs) directories the `gen-fixtures` and
 /// `check-fixture-provenance` passes operate on.
 ///
-/// `dreamvm-test-fixtures` holds the bulk of the `.erl` fixtures used by tests
-/// (the historical home); `dreamvm-sched` holds production fixtures embedded
-/// into the runtime, including the DREAM boot driver and service adapters.
-/// Each location has its own `.provenance.toml` so source-hash churn in one
-/// does not invalidate the other.
+/// `dreamvm-test-fixtures` holds the bulk of the `.erl` fixtures used by tests;
+/// runtime and SDK crates with embedded `.beam` modules keep their own
+/// `.provenance.toml` so source-hash churn in one does not invalidate another.
 struct FixtureLocation {
     /// Display label for diagnostic output.
     label: &'static str,
@@ -67,18 +65,6 @@ fn fixture_locations(workspace_root: &Path) -> Vec<FixtureLocation> {
             fixtures_dir: workspace_root
                 .join("crates")
                 .join("dreamvm-test-fixtures")
-                .join("fixtures"),
-        },
-        // Runtime support modules embedded by dreamvm-sched.
-        FixtureLocation {
-            label: "dreamvm-sched",
-            sources_dir: workspace_root
-                .join("crates")
-                .join("dreamvm-sched")
-                .join("sources"),
-            fixtures_dir: workspace_root
-                .join("crates")
-                .join("dreamvm-sched")
                 .join("fixtures"),
         },
         FixtureLocation {

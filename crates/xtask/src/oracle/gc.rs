@@ -53,7 +53,7 @@ use super::{
 };
 
 /// The committed gc_stress oracle path, relative to the workspace root.
-const GC_STRESS_ORACLE_REL: &str = "crates/dreamvm-sched/tests/oracles/gc_stress_oracle.toml";
+const GC_STRESS_ORACLE_REL: &str = "crates/dreamvm-core-exec/tests/oracles/gc_stress_oracle.toml";
 
 /// A parsed oracle entry (the fields the generator needs to drive OTP +
 /// re-author values). Parsed from `toml::Value` to avoid a serde dependency.

@@ -2,7 +2,7 @@
 #![allow(missing_docs, clippy::missing_errors_doc, clippy::missing_panics_doc)]
 
 //! Differential verification of `dreamvm-core-code`'s `load_beam_module` and `CodeServer`
-//! `SPACE_LITERAL` relocation against `/crates/dreamvm-loader/tests/oracles/loader_oracle.toml`
+//! `SPACE_LITERAL` relocation against `tests/oracles/loader_oracle.toml`
 //! (`8` OTP 29.0.5 `.beam` fixtures: module metadata, exports, functions, imports, locals,
 //! attributes, compile_info, and `LitT` `SPACE_LITERAL` canonical terms).
 
@@ -27,7 +27,7 @@ use erly_symbols::Atom;
 static CODE_ORIGIN_LOCK: Mutex<()> = Mutex::new(());
 
 fn loader_oracle_path() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../dreamvm-loader/tests/oracles/loader_oracle.toml")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/oracles/loader_oracle.toml")
 }
 
 fn fixture_beam_path(name: &str) -> PathBuf {

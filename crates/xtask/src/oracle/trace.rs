@@ -58,7 +58,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 /// Path to the committed trace oracle, relative to the workspace root.
-const ORACLE_REL: &str = "crates/dreamvm-sched/tests/oracles/trace_oracle.toml";
+const ORACLE_REL: &str = "crates/dreamvm-core-jit/tests/oracles/trace_oracle.toml";
 
 /// The fixtures directory holding the committed `.beam` files the escript loads.
 const FIXTURES_REL: &str = "crates/dreamvm-test-fixtures/fixtures";

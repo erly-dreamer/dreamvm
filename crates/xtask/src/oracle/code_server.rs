@@ -53,7 +53,7 @@ use super::{
 
 /// The committed code_server oracle path, relative to the workspace root.
 const CODE_SERVER_ORACLE_REL: &str =
-    "crates/dreamvm-code-server/tests/oracles/code_server_oracle.toml";
+    "crates/dreamvm-core-code/tests/oracles/code_server_oracle.toml";
 
 /// A parsed oracle entry (the fields the generator needs to drive OTP +
 /// re-author values). Parsed from `toml::Value` to avoid a serde dependency.

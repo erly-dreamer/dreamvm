@@ -12,67 +12,34 @@ cargo_metadata = { workspace = true }
 toml = { workspace = true }
 sha2 = { workspace = true }
 serde_json = { workspace = true }
-zip = { workspace = true }
 digest = { workspace = true }
-# `bif-gap-sweep` reads OTP `.beam` ImpT chunks and compares against the
-# union of DREAM's per-crate BIF registries. xtask is build-time tooling
-# (ADR 0001 exempts it from runtime layer rules), so pulling these
-# runtime crates here is intentional.
 erly-beam-format = { workspace = true }
 erly-etf = { workspace = true }
 erly-symbols = { workspace = true }
-# `normalize-fixture-paths` re-wraps Elixir `Dbgi`/`Docs` chunks whose payload
-# is a zlib-compressed ETF term (the `131 | 80 | size:32 | zlib` form). Mirrors
-# the decompress/re-compress that erly-etf's decoder applies transparently on
-# the read side.
 flate2 = { workspace = true }
-dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang" }
-dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }
-dreamvm-error = { path = "../dreamvm-error" }
+inventory = { workspace = true }
+dreamvm-core-bif = { workspace = true }
 dreamvm-bif-lists = { path = "../dreamvm-bif-lists" }
 dreamvm-bif-maps = { path = "../dreamvm-bif-maps" }
-dreamvm-bif-crypto = { path = "../dreamvm-bif-crypto" }
-dreamvm-persistent-term = { path = "../dreamvm-persistent-term" }
 dreamvm-bif-asn1 = { path = "../dreamvm-bif-asn1" }
-dreamvm-bif-inet = { path = "../dreamvm-bif-inet" }
-dreamvm-bif-file = { path = "../dreamvm-bif-file" }
-# dreamvm-bif-jiffy is included so duplicate checks and the BIF gap sweep cover
-# its registry.
-# dreamvm-bif-pg is intentionally omitted: it pulls in the host runtime
-# which would substantially increase xtask build time. pg BIFs live on the
-# `pg` module (not `erlang`/`lists`/etc), making cross-crate MFA collisions
-# with the covered surface unlikely. Any duplicate would still surface at
-# BifTable::new() panic during cargo test.
 dreamvm-bif-jiffy = { path = "../dreamvm-bif-jiffy" }
+dreamvm-ets = { path = "../dreamvm-ets" }
 dreamvm-test-toolchain = { path = "../dreamvm-test-toolchain" }
-dreamvm = { path = "../dreamvm" }
-dreamvm-atom-table = { path = "../dreamvm-atom-table" }
-dreamvm-ir = { path = "../dreamvm-ir" }
-dreamvm-interp = { path = "../dreamvm-interp" }
-dreamvm-jit-cranelift = { path = "../dreamvm-jit-cranelift", features = ["native-text-corpus"] }
-dreamvm-native-code = { path = "../dreamvm-native-code" }
-dreamvm-loader = { path = "../dreamvm-loader" }
-dreamvm-test-harness = { path = "../dreamvm-test-harness" }
 
-# `surface-inventory` parses `#[bif]` attributes, their `stability:` rustdoc
-# tags, and the SDK re-export tree, then checks the result against the BIF
-# registries linked above.
+# `surface-inventory` and `check-bif-duplicates` parse `#[bif]` attributes,
+# `stability:` rustdoc tags, and the SDK re-export tree.
 syn = { workspace = true }
 quote = { workspace = true }
 
 tempfile = { workspace = true }
 
-# The interrupt reaper. `xtask` starts BEAM emulators that outlive a killed
-# harness, so it needs a real signal handler (signal-hook) and a process-group
-# kill (rustix), neither of which std provides. Both are safe wrappers; the
-# workspace forbids `unsafe` here. Unix-only: there is no process group to kill
-# anywhere else, and the reaper compiles out.
 [target.'cfg(unix)'.dependencies]
 rustix = { workspace = true }
 signal-hook = { version = "0.3", default-features = false, features = ["iterator"] }
 
 [dev-dependencies]
 dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
+dreamvm-test-harness = { path = "../dreamvm-test-harness", default-features = false }
 
 [lints]
 workspace = true

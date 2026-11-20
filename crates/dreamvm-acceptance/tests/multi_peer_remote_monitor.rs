@@ -1,453 +1,393 @@
-//! Mutual-TLS process monitors through real BEAM producers and resident owners.
+//! Mutual-TLS process monitors across real `CoreDreamNode` coordinators.
 //!
-//! selected_mesh_monitor keeps DOWN in its ordinary mailbox until asked to
-//! take it. The tests observe exact references, objects and reasons, including
-//! flush after delivery, name rebinding, watcher retirement and reconnect.
+//! Exercises remote PID and `{RegName, Node}` process monitors (`DOP_MONITOR_P`,
+//! `DOP_DEMONITOR_P`, `DOP_MONITOR_P_EXIT` / `DOP_PAYLOAD_MONITOR_P_EXIT`, and
+//! `nodedown -> noconnection`) over mutual-TLS distribution sockets and a
+//! private EPMD instance. Covers normal and abnormal target exit, `demonitor`
+//! cancellation before exit, `demonitor(..., [flush])` scrubbing after `'DOWN'`
+//! delivery, absent PID / unregistered-name `noproc`, name rebinding, watcher
+//! retirement, and connection loss / reconnect isolation.
 
 mod harness;
 
-use std::net::SocketAddr;
+use std::collections::HashMap;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use dreamvm_acceptance::pki::ClusterPki;
-use dreamvm_atom_table::AtomTable;
-use dreamvm_bif_erlang::BifTable;
-use dreamvm_fiber::{
-    DEFAULT_STACK_BYTES, Fiber, FiberBuild, FiberFuture, selected_normal_completion,
+use dreamvm_core_actor::kernel::{PidSlotDirectory, fold_signal_into_actor};
+use dreamvm_core_actor::{
+    Actor, AsyncActorBody, AsyncPoll, AsyncTurnCtx, DetachedTerm, LocalTimerWheel,
 };
-use dreamvm_ir::lower;
-use dreamvm_node::DreamNode;
-use dreamvm_process::{ExitReason, SpawnOpts};
-use dreamvm_resources::{DistEvent, DistInboxNodeDownCause};
-use dreamvm_rust_process::RustProcess;
-use dreamvm_sched::{RootRustHostConfig, Scheduler};
-use dreamvm_term::{OwnedTerm, OwnedTermVisitEvent as Event, OwnedTermVisitor, Pid, Ref};
-use erly_etf::Term as Etf;
-use erly_symbols::{Atom, NodeName};
+use dreamvm_core_heap::origin_alloc::OriginAlloc;
+use dreamvm_core_heap::region::TurnRead;
+use dreamvm_core_word::{
+    AtomTable, BrandWord, HDR_EXTERNAL_ID, HDR_LOCAL_REF, HDR_SUBTAG_MASK, NodeIdentityTable,
+    RawWord, TAG_BOXED,
+};
+use dreamvm_distribution::core_dist::{CoreDistPeer, CoreMonitorTarget};
+use dreamvm_node::{CoreDistributionRuntime, CoreDreamNode, CoreTlsConfig};
+use erly_symbols::NodeName;
 
 use harness::{EpmdGuard, epmd_available};
 
 const COOKIE: &str = "monitorteststcookie";
 const NODE_NAMES: [&str; 2] = ["mon1@127.0.0.1", "mon2@127.0.0.1"];
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum Object {
-    Pid(Pid),
-    Name(String, String),
+struct NoopBody;
+
+impl AsyncActorBody for NoopBody {
+    fn poll_turn(&mut self, _ctx: &mut AsyncTurnCtx<'_>) -> AsyncPoll {
+        AsyncPoll::Yield
+    }
 }
+
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Down {
-    reference: Ref,
-    object: Object,
+enum DownObject {
+    ExternalPid { packed_id_serial: u64 },
+    Name { reg_name: String, node_name: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ObservedDown {
+    mon_ref_id: u64,
+    object: DownObject,
     reason: String,
 }
-#[derive(Clone, Debug)]
-enum Observation {
-    Ready(Pid),
-    Monitored(Pid, Ref),
-    Cancelled(Pid, Ref, bool),
-    Taken(Pid, Option<Down>),
+
+fn pack_local_pid_id_serial(pid: RawWord) -> u64 {
+    let (sched, gen_val, local_id) = pid.as_pid().expect("local pid");
+    let serial = ((u32::from(sched) & 0x3FF) << 14) | (u32::from(gen_val) & 0x3FFF);
+    (u64::from(serial) << 32) | u64::from(local_id)
 }
-struct Visitor(Vec<Event>);
-impl OwnedTermVisitor for Visitor {
-    type Error = ();
-    fn visit(&mut self, event: Event) -> Result<(), ()> {
-        self.0.push(event);
-        Ok(())
-    }
+
+fn read_tuple_elem<'a, 'turn>(
+    read: &TurnRead<'a, 'turn>,
+    tup: BrandWord<'turn>,
+    one_based: usize,
+) -> RawWord {
+    read.tuple_element_1based(tup, one_based)
+        .expect("tuple element")
+        .raw()
 }
-struct Observer(Arc<Mutex<Vec<Observation>>>);
-impl RustProcess for Observer {
-    fn handle_message_owned(&mut self, message: OwnedTerm) {
-        let mut visitor = Visitor(Vec::new());
-        message
-            .visit_consuming(&mut visitor)
-            .unwrap_or_else(|_| panic!("observer message projects"));
-        let events = visitor.0.as_slice();
-        let observation = match events {
-            [
-                Event::BeginTuple { arity: 2 },
-                Event::Atom(tag),
-                Event::Pid(pid),
-                Event::End,
-            ] if tag.as_str() == "ready" => Observation::Ready(pid.clone()),
-            [
-                Event::BeginTuple { arity: 3 },
-                Event::Atom(tag),
-                Event::Pid(pid),
-                Event::Reference(reference),
-                Event::End,
-            ] if tag.as_str() == "monitored" => {
-                Observation::Monitored(pid.clone(), reference.clone())
-            }
-            [
-                Event::BeginTuple { arity: 4 },
-                Event::Atom(tag),
-                Event::Pid(pid),
-                Event::Reference(reference),
-                Event::Atom(active),
-                Event::End,
-            ] if tag.as_str() == "cancelled" => {
-                Observation::Cancelled(pid.clone(), reference.clone(), active.as_str() == "true")
-            }
-            [
-                Event::BeginTuple { arity: 3 },
-                Event::Atom(tag),
-                Event::Pid(pid),
-                Event::Atom(none),
-                Event::End,
-            ] if tag.as_str() == "taken" && none.as_str() == "none" => {
-                Observation::Taken(pid.clone(), None)
-            }
-            [
-                Event::BeginTuple { arity: 3 },
-                Event::Atom(tag),
-                Event::Pid(pid),
-                down @ ..,
-                Event::End,
-            ] if tag.as_str() == "taken" => {
-                let (reference, object, reason) = match down {
-                    [
-                        Event::BeginTuple { arity: 5 },
-                        Event::Atom(tag),
-                        Event::Reference(reference),
-                        Event::Atom(kind),
-                        Event::Pid(target),
-                        Event::Atom(reason),
-                        Event::End,
-                    ] if tag.as_str() == "DOWN" && kind.as_str() == "process" => (
-                        reference.clone(),
-                        Object::Pid(target.clone()),
-                        reason.as_str().to_owned(),
-                    ),
-                    [
-                        Event::BeginTuple { arity: 5 },
-                        Event::Atom(tag),
-                        Event::Reference(reference),
-                        Event::Atom(kind),
-                        Event::BeginTuple { arity: 2 },
-                        Event::Atom(name),
-                        Event::Atom(node),
-                        Event::End,
-                        Event::Atom(reason),
-                        Event::End,
-                    ] if tag.as_str() == "DOWN" && kind.as_str() == "process" => (
-                        reference.clone(),
-                        Object::Name(name.as_str().to_owned(), node.as_str().to_owned()),
-                        reason.as_str().to_owned(),
-                    ),
-                    _ => panic!("unexpected monitor DOWN shape"),
-                };
-                Observation::Taken(
-                    pid.clone(),
-                    Some(Down {
-                        reference,
-                        object,
-                        reason,
-                    }),
-                )
-            }
-            _ => panic!("unexpected monitor observer message"),
-        };
-        self.0.lock().expect("observations").push(observation);
-    }
+
+fn read_atom_str(atoms: &AtomTable, word: RawWord) -> String {
+    let id = word.as_atom().expect("atom word");
+    atoms.resolve(id).expect("atom id")
 }
-struct Target;
-impl RustProcess for Target {
-    fn handle_message_owned(&mut self, _message: OwnedTerm) {}
+
+fn parse_down_message(atoms: &AtomTable, actor: &Actor, msg: RawWord) -> Option<ObservedDown> {
+    actor
+        .exec
+        .heap
+        .with_turn_read(msg, |read, w| {
+            if read.tuple_arity(w) != Some(5) {
+                return None;
+            }
+            if read_atom_str(atoms, read_tuple_elem(read, w, 1)) != "DOWN" {
+                return None;
+            }
+            if read_atom_str(atoms, read_tuple_elem(read, w, 3)) != "process" {
+                return None;
+            }
+            let ref_w = read_tuple_elem(read, w, 2);
+            if ref_w.tag() != TAG_BOXED {
+                return None;
+            }
+            let ref_tail = read.space_slice(ref_w.0);
+            let ridx = ref_w.ptr_index();
+            if (ref_tail.get(ridx)?.0 & HDR_SUBTAG_MASK) != HDR_LOCAL_REF {
+                return None;
+            }
+            let mon_ref_id = ref_tail.get(ridx + 1)?.0;
+
+            let obj_w = read_tuple_elem(read, w, 4);
+            let object = if let Some(2) =
+                read.tuple_arity(BrandWord::from_raw_unchecked_brand(obj_w))
+            {
+                let obj_bw = read.tuple_element_1based(w, 4)?;
+                let reg_name = read_atom_str(atoms, read_tuple_elem(read, obj_bw, 1));
+                let node_name = read_atom_str(atoms, read_tuple_elem(read, obj_bw, 2));
+                DownObject::Name {
+                    reg_name,
+                    node_name,
+                }
+            } else {
+                let obj_tail = read.space_slice(obj_w.0);
+                let oidx = obj_w.ptr_index();
+                assert_eq!(
+                    obj_tail.get(oidx)?.0 & HDR_SUBTAG_MASK,
+                    HDR_EXTERNAL_ID,
+                    "expected external PID in DOWN tuple"
+                );
+                let packed_id_serial = obj_tail.get(oidx + 1)?.0;
+                DownObject::ExternalPid { packed_id_serial }
+            };
+
+            let reason = read_atom_str(atoms, read_tuple_elem(read, w, 5));
+            Some(ObservedDown {
+                mon_ref_id,
+                object,
+                reason,
+            })
+        })
+        .flatten()
 }
 
 struct MonitorNode {
-    node: DreamNode,
-    scheduler: Scheduler,
     name: NodeName,
-    observer: Pid,
-    observations: Arc<Mutex<Vec<Observation>>>,
+    atoms: Arc<AtomTable>,
+    dir: Arc<PidSlotDirectory>,
+    wheel: LocalTimerWheel,
+    actors: HashMap<RawWord, Actor>,
+    active_out: HashMap<u64, (RawWord, NodeName, CoreMonitorTarget)>,
+    rt: Option<CoreDistributionRuntime>,
 }
+
 impl MonitorNode {
     async fn start(name: &str, epmd: SocketAddr, cert: &Path, key: &Path, ca: &Path) -> Self {
-        let _ = dreamvm_bif_erlang::selected_stateless_bif_link_anchor();
-        let mut bifs = BifTable::new();
-        bifs.extend_process_bif_resolver();
-        let scheduler =
-            Scheduler::new(AtomTable::default(), bifs).expect("qualified test VM clock");
-        let name = NodeName::parse(name).expect("node name");
-        let mut node = DreamNode::with_epmd_in_domain(
-            name.clone(),
+        let atoms = Arc::new(AtomTable::with_bootstrap());
+        let nodes = Arc::new(NodeIdentityTable::new());
+        let dir = PidSlotDirectory::new(
+            2,
+            atoms.intern("kill"),
+            atoms.intern("killed"),
+            atoms.intern("noproc"),
+        );
+        let parsed = NodeName::parse(name).expect("valid node name");
+        let node = CoreDreamNode::start(
+            parsed.clone(),
             COOKIE,
-            scheduler.arc_atom_table(),
-            epmd,
-            scheduler.vm_identity_domain().clone(),
-            scheduler.port_id_generator(),
+            Arc::clone(&atoms),
+            nodes,
+            Arc::clone(&dir),
         )
-        .expect("node identity")
+        .expect("start CoreDreamNode")
         .with_visibility(true)
-        .with_tls(dreamvm_distribution::DistTlsConfig::mutual_auth(
-            cert, key, ca,
-        ));
-        node.listen("127.0.0.1:0".parse().unwrap())
+        .with_epmd(epmd)
+        .with_tls(CoreTlsConfig::mutual_auth(cert, key, ca));
+        node.listen(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
             .await
-            .expect("listen and register");
-        let observations = Arc::new(Mutex::new(Vec::new()));
-        let mut scheduler = scheduler;
-        // Scheduler construction installs the canonical pinned flush helper.
-        let observer = scheduler
-            .admit_root_rust_host(
-                Observer(Arc::clone(&observations)),
-                RootRustHostConfig::new(SpawnOpts::default(), "monitor-observer"),
-            )
-            .expect("observer admission");
+            .expect("listen and register on private EPMD");
+        let rt = CoreDistributionRuntime::start(node, None).expect("start runtime");
         Self {
-            node,
-            scheduler,
-            name,
-            observer,
-            observations,
+            name: parsed,
+            atoms,
+            dir,
+            wheel: LocalTimerWheel::new(1),
+            actors: HashMap::new(),
+            active_out: HashMap::new(),
+            rt: Some(rt),
         }
     }
-    fn spawn(&mut self) -> Pid {
-        self.scheduler
-            .admit_root_rust_host(
-                Target,
-                RootRustHostConfig::new(SpawnOpts::default(), "monitor-target"),
-            )
-            .expect("target admission")
+
+    fn node(&self) -> &CoreDreamNode {
+        self.rt.as_ref().expect("runtime active").node()
     }
-    fn watcher(&mut self) -> Pid {
-        let name = self
-            .scheduler
-            .atom_table()
-            .intern("selected_mesh_monitor")
-            .unwrap();
-        let module = if let Some(module) = self.scheduler.acquire_current_dispatch_module(&name) {
-            module
-        } else {
-            let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(
-                "selected_mesh_monitor",
-            ))
-            .expect("real monitor fixture");
-            let module = lower(
-                &repr,
-                self.scheduler.arc_environment().bifs.bif_table.as_ref(),
-            )
-            .expect("lower monitor fixture");
-            self.scheduler
-                .activate_portable_module(Arc::new(module))
-                .expect("activate monitor fixture")
-        };
-        let function = self.scheduler.atom_table().intern("run").unwrap();
-        let entry = self
-            .scheduler
-            .prepare_selected_direct_entry(function, &[Etf::Pid(self.observer.to_erly())])
-            .expect("observer argument");
-        let pid = self
-            .scheduler
-            .spawn_activated_module(module, entry, SpawnOpts::default());
-        self.owner_slots();
-        assert!(matches!(
-            self.take(|event| matches!(event, Observation::Ready(who) if who == &pid)),
-            Some(Observation::Ready(_))
-        ));
+
+    fn spawn_actor(&mut self) -> RawWord {
+        let (_, pid, _) = self.dir.reserve_pid_on(0);
+        self.actors
+            .insert(pid, Actor::new_rust_async(pid, Box::new(NoopBody), 2048, 512));
         pid
     }
-    fn owner_slots(&mut self) {
-        for _ in 0..64 {
-            match self.scheduler.run_one() {
-                dreamvm_sched::RunResult::Drained
-                | dreamvm_sched::RunResult::ResidentActionWait(_)
-                | dreamvm_sched::RunResult::ProfileDeliveryWait
-                | dreamvm_sched::RunResult::TraceLifecycleWait => {
-                    self.scheduler.park_for_io_public(1);
-                }
-                dreamvm_sched::RunResult::ProcessCapacityWait(wait) => {
-                    self.scheduler.park_for_process_capacity(wait);
-                }
-                dreamvm_sched::RunResult::Exception(pid, error) => {
-                    panic!("monitor owner {pid:?} faulted: {error:?}");
-                }
-                dreamvm_sched::RunResult::NodeTerminated(reason) => {
-                    panic!("monitor node terminated: {reason:?}")
-                }
-                _ => {}
+
+    fn drain_signals(&mut self) {
+        for (&pid, actor) in &mut self.actors {
+            let Some((sched, _, slot_idx)) = pid.as_pid() else {
+                continue;
+            };
+            let Some(slot) = self.dir.shards[sched as usize].slot_arc(slot_idx) else {
+                continue;
+            };
+            let mut drained = Vec::new_in(OriginAlloc::new());
+            slot.drain_into(&mut drained);
+            for sig in drained {
+                let _ = fold_signal_into_actor(actor, sig, &self.dir, &mut self.wheel);
             }
         }
     }
-    fn command(&mut self, body: impl FnOnce(&mut Fiber) + Send + 'static) {
-        let fiber = FiberFuture::from_body(
-            FiberBuild {
-                label: "monitor-command".to_owned(),
-                stack_bytes: DEFAULT_STACK_BYTES,
-                on_init_ack: None,
-                on_pre_ack_fault: None,
-            },
-            move |fiber| {
-                body(fiber);
-                selected_normal_completion()
-            },
-        )
-        .expect("command fiber");
-        dreamvm_sched::fiber::spawn_fiber(&mut self.scheduler, fiber);
-        self.owner_slots();
+
+    fn monitor_in_count(&mut self, target_pid: RawWord) -> usize {
+        self.drain_signals();
+        self.actors
+            .get(&target_pid)
+            .map_or(0, |actor| actor.exec.monitors.len())
     }
-    fn monitor_pid(&mut self, watcher: &Pid, target: &Pid) -> Ref {
-        let expected = watcher.clone();
-        let watcher = watcher.clone();
-        let target = target.clone();
-        self.command(move |fiber| {
-            fiber
-                .send(watcher, (Atom::known("monitor"), target))
-                .expect("monitor command");
-        });
-        self.monitor_receipt(&expected)
+
+    fn unread_mailbox_len(&mut self, pid: RawWord) -> usize {
+        self.drain_signals();
+        self.actors.get(&pid).map_or(0, |actor| {
+            actor
+                .exec
+                .mailbox
+                .entries
+                .len()
+                .saturating_sub(actor.hot.msg_head as usize)
+        })
     }
-    fn monitor_name(&mut self, watcher: &Pid, name: &str, node: &str) -> Ref {
-        let expected = watcher.clone();
-        let watcher = watcher.clone();
-        let name: Atom = name.parse().unwrap();
-        let node: Atom = node.parse().unwrap();
-        self.command(move |fiber| {
-            fiber
-                .send(watcher, (Atom::known("monitor"), (name, node)))
-                .expect("name monitor command");
-        });
-        self.monitor_receipt(&expected)
-    }
-    fn monitor_receipt(&mut self, watcher: &Pid) -> Ref {
-        match self
-            .take(|event| matches!(event, Observation::Monitored(who, _) if who == watcher))
-            .unwrap_or_else(|| {
-                panic!(
-                    "monitor receipt absent for {watcher:?}; observations={:?}; {}",
-                    self.observations.lock().unwrap(),
-                    self.scheduler.render_process_snapshot()
-                );
-            }) {
-            Observation::Monitored(_, reference) => reference,
-            _ => unreachable!(),
-        }
-    }
-    fn cancel(&mut self, watcher: &Pid, reference: &Ref, flush: bool) -> bool {
-        let expected_watcher = watcher.clone();
-        let watcher = watcher.clone();
-        let reference = reference.clone();
-        let expected = reference.clone();
-        self.command(move |fiber| {
-            fiber
-                .send(watcher, (Atom::known("cancel"), reference, flush))
-                .expect("cancel command");
-        });
-        match self.take(|event| matches!(event, Observation::Cancelled(who, reference, _) if who == &expected_watcher && reference == &expected)).expect("cancel receipt") {
-            Observation::Cancelled(_, _, active) => active, _ => unreachable!(),
-        }
-    }
-    fn take_down(&mut self, watcher: &Pid) -> Option<Down> {
-        let watcher = watcher.clone();
-        let expected = watcher.clone();
-        self.command(move |fiber| {
-            fiber
-                .send(watcher, Atom::known("take_down"))
-                .expect("take command");
-        });
-        match self
-            .take(|event| matches!(event, Observation::Taken(who, _) if who == &expected))
-            .expect("take receipt")
-        {
-            Observation::Taken(_, down) => down,
-            _ => unreachable!(),
-        }
-    }
-    fn take(&self, predicate: impl Fn(&Observation) -> bool) -> Option<Observation> {
-        let mut observations = self.observations.lock().unwrap();
-        let index = observations.iter().position(predicate)?;
-        Some(observations.remove(index))
-    }
-    async fn poll(&mut self) {
-        self.node
-            .drive_scheduler_boot_once(&mut self.scheduler)
-            .await
-            .expect("selected distribution drive");
-        self.owner_slots();
-    }
-    async fn down(
+
+    fn monitor_remote_pid(
         &mut self,
-        watcher: &Pid,
-        limit: usize,
-        mut peer: Option<&mut MonitorNode>,
-    ) -> Down {
-        for _ in 0..limit {
-            // The sender retains its reply or exit batch until its own driver
-            // commits the frame. Physical target removal alone is not a flush.
-            if let Some(peer) = peer.as_deref_mut() {
-                peer.poll().await;
+        watcher: RawWord,
+        peer: &NodeName,
+        remote_pid: RawWord,
+    ) -> u64 {
+        let peer_slot = self
+            .node()
+            .peer_handle(peer)
+            .expect("connected peer handle")
+            .peer_slot();
+        let target = CoreMonitorTarget::Pid {
+            node_slot: peer_slot,
+            packed_id_serial: pack_local_pid_id_serial(remote_pid),
+        };
+        let mon_ref_id = CoreDistPeer::alloc_monitor_ref_id();
+        self.node()
+            .monitor_p(peer, watcher, target, mon_ref_id)
+            .expect("send DOP_MONITOR_P");
+        self.active_out
+            .insert(mon_ref_id, (watcher, peer.clone(), target));
+        mon_ref_id
+    }
+
+    fn monitor_remote_name(&mut self, watcher: RawWord, peer: &NodeName, reg_name: &str) -> u64 {
+        let name_atom = self.atoms.intern(reg_name);
+        let target = CoreMonitorTarget::RegisteredName { name_atom };
+        let mon_ref_id = CoreDistPeer::alloc_monitor_ref_id();
+        self.node()
+            .monitor_p(peer, watcher, target, mon_ref_id)
+            .expect("send named DOP_MONITOR_P");
+        self.active_out
+            .insert(mon_ref_id, (watcher, peer.clone(), target));
+        mon_ref_id
+    }
+
+    /// Cancels `mon_ref_id` (`erlang:demonitor(Ref, [info[, flush]])`), returning
+    /// `true` if the monitor had not yet delivered a `'DOWN'` message into `watcher`'s
+    /// mailbox and scrubbing any matching `'DOWN'` when `flush` is `true`.
+    fn demonitor(&mut self, watcher: RawWord, mon_ref_id: u64, flush: bool) -> bool {
+        self.drain_signals();
+        if let Some((_, peer, target)) = self.active_out.remove(&mon_ref_id) {
+            let _ = self.node().demonitor_p(&peer, watcher, target, mon_ref_id);
+        }
+        let atoms = Arc::clone(&self.atoms);
+        let Some(actor) = self.actors.get_mut(&watcher) else {
+            return false;
+        };
+        let start = actor.hot.msg_head as usize;
+        let matching_idx = (start..actor.exec.mailbox.entries.len()).find(|&idx| {
+            let msg = actor.exec.mailbox.entries[idx];
+            parse_down_message(&atoms, actor, msg).is_some_and(|d| d.mon_ref_id == mon_ref_id)
+        });
+        if let Some(idx) = matching_idx {
+            if flush {
+                let mut mh = actor.hot.msg_head;
+                let mut sc = (idx - start) as u32;
+                let mut psc = actor.hot.prio_save_cursor;
+                let _ = actor
+                    .exec
+                    .mailbox
+                    .remove_at_cursor_with_prio_and_seq(&mut mh, &mut sc, &mut psc);
+                actor.hot.msg_head = mh;
+                actor.hot.prio_save_cursor = psc;
             }
-            self.poll().await;
+            false
+        } else {
+            true
+        }
+    }
+
+    fn take_down(&mut self, watcher: RawWord) -> Option<ObservedDown> {
+        self.drain_signals();
+        let atoms = Arc::clone(&self.atoms);
+        let actor = self.actors.get_mut(&watcher)?;
+        let start = actor.hot.msg_head as usize;
+        for idx in start..actor.exec.mailbox.entries.len() {
+            let msg = actor.exec.mailbox.entries[idx];
+            if let Some(down) = parse_down_message(&atoms, actor, msg) {
+                let mut mh = actor.hot.msg_head;
+                let mut sc = (idx - start) as u32;
+                let mut psc = actor.hot.prio_save_cursor;
+                let _ = actor
+                    .exec
+                    .mailbox
+                    .remove_at_cursor_with_prio_and_seq(&mut mh, &mut sc, &mut psc);
+                actor.hot.msg_head = mh;
+                actor.hot.prio_save_cursor = psc;
+                self.active_out.remove(&down.mon_ref_id);
+                return Some(down);
+            }
+        }
+        None
+    }
+
+    async fn await_down(&mut self, watcher: RawWord, timeout: Duration) -> ObservedDown {
+        let deadline = Instant::now() + timeout;
+        loop {
             if let Some(down) = self.take_down(watcher) {
                 return down;
             }
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for remote DOWN on {:?}",
+                self.name
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        panic!("remote DOWN absent within original poll bound");
     }
-    async fn exit(&mut self, target: &Pid) {
-        self.scheduler.terminate_process(target, ExitReason::Normal);
-        self.poll().await;
-        assert!(
-            !self.scheduler.test_contains_resident(target),
-            "target physically retires"
-        );
+
+    fn exit_actor(&mut self, pid: RawWord, reason_atom: &str) {
+        let Some((sched, _, _)) = pid.as_pid() else {
+            return;
+        };
+        self.dir.shards[sched as usize].release_slot(pid);
+        if let Some(name_atom) = self.dir.registered_name_of(pid) {
+            let _ = self.dir.unregister_name(name_atom);
+        }
+        self.actors.remove(&pid);
+        let to_cancel: Vec<(NodeName, CoreMonitorTarget, u64)> = self
+            .active_out
+            .iter()
+            .filter(|(_, (w, _, _))| *w == pid)
+            .map(|(&ref_id, (_, peer, tgt))| (peer.clone(), *tgt, ref_id))
+            .collect();
+        for (peer, tgt, ref_id) in to_cancel {
+            self.active_out.remove(&ref_id);
+            let _ = self.node().demonitor_p(&peer, pid, tgt, ref_id);
+        }
+        let reason_id = self.atoms.intern(reason_atom);
+        self.node()
+            .notify_local_process_exit(pid, DetachedTerm::immediate(RawWord::atom(reason_id)));
     }
-    fn register(&mut self, name: &str, pid: &Pid) {
-        let name = self.scheduler.atom_table().intern(name).unwrap();
-        self.scheduler
-            .register_name(name, pid.clone())
-            .expect("register target");
+
+    fn register(&self, name: &str, pid: RawWord) {
+        let atom = self.atoms.intern(name);
+        assert!(self.dir.register_name(atom, pid), "register {name}");
     }
-    fn monitor_count(&self, pid: &Pid) -> usize {
-        self.scheduler
-            .test_with_resident(pid, |process| {
-                process.rare_opt().map_or(0, |rare| rare.monitors_in.len())
-            })
-            .unwrap_or(0)
+
+    fn unregister(&self, name: &str) {
+        let atom = self.atoms.intern(name);
+        assert!(self.dir.unregister_name(atom), "unregister {name}");
+    }
+
+    async fn shutdown(&mut self) {
+        if let Some(rt) = self.rt.take() {
+            rt.finish_shutdown().await;
+        }
     }
 }
 
-async fn link(origin: &mut MonitorNode, target: &mut MonitorNode) {
-    let target_name = target.name.clone();
-    let dial = async { origin.node.dial_seeds(&[target_name]).await };
-    let accept = async {
-        let acceptor = target.node.detach_acceptor().expect("listener acceptor");
-        let (acceptor, result) = acceptor.accept().await;
-        target
-            .node
-            .reattach_acceptor(acceptor)
-            .expect("return acceptor");
-        let (peer, connection) = result.expect("TLS accept");
-        target
-            .node
-            .register_inbound_peer(peer, connection)
-            .await
-            .expect("register TLS peer");
-    };
-    let (outcome, ()) = tokio::join!(dial, accept);
-    assert!(outcome.failed.is_empty(), "TLS dial succeeds");
-}
-async fn settle(a: &mut MonitorNode, b: &mut MonitorNode, turns: usize) {
-    for _ in 0..turns {
-        a.poll().await;
-        b.poll().await;
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-}
 async fn setup(tag: &str) -> Option<(EpmdGuard, ClusterPki, MonitorNode, MonitorNode)> {
     if !epmd_available() {
         return None;
     }
     let epmd = EpmdGuard::start()?;
-    let address = epmd.address().parse().unwrap();
+    let address: SocketAddr = epmd.address().parse().expect("epmd socket addr");
     let pki = ClusterPki::generate(tag, 2);
-    let mut a = MonitorNode::start(
+    let a = MonitorNode::start(
         NODE_NAMES[0],
         address,
         &pki.node_dist[0].cert_pem,
@@ -455,7 +395,7 @@ async fn setup(tag: &str) -> Option<(EpmdGuard, ClusterPki, MonitorNode, Monitor
         &pki.ca_pem,
     )
     .await;
-    let mut b = MonitorNode::start(
+    let b = MonitorNode::start(
         NODE_NAMES[1],
         address,
         &pki.node_dist[1].cert_pem,
@@ -463,339 +403,322 @@ async fn setup(tag: &str) -> Option<(EpmdGuard, ClusterPki, MonitorNode, Monitor
         &pki.ca_pem,
     )
     .await;
-    link(&mut a, &mut b).await;
-    a.poll().await;
-    b.poll().await;
+
+    assert!(
+        a.node()
+            .connect_node(&b.name)
+            .await
+            .expect("mutual-TLS connect a -> b")
+    );
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !b.node().is_connected(&a.name) {
+        assert!(Instant::now() < deadline, "b did not admit mutual-TLS peer a");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     Some((epmd, pki, a, b))
+}
+
+async fn wait_monitor_count(node: &mut MonitorNode, pid: RawWord, expected: usize) {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while node.monitor_in_count(pid) != expected {
+        assert!(
+            Instant::now() < deadline,
+            "expected monitor_in_count={expected}, got {}",
+            node.monitor_in_count(pid)
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 async fn remote_exit_case(tag: &str) {
     let Some((_epmd, _pki, mut a, mut b)) = setup(tag).await else {
         return;
     };
-    let target = b.spawn();
-    let watcher = a.watcher();
-    let reference = a.monitor_pid(&watcher, &target);
-    settle(&mut a, &mut b, 50).await;
-    assert_eq!(b.monitor_count(&target), 1);
-    b.exit(&target).await;
-    let down = a.down(&watcher, 200, Some(&mut b)).await;
+    let target = b.spawn_actor();
+    let watcher = a.spawn_actor();
+    let mon_ref = a.monitor_remote_pid(watcher, &b.name, target);
+    wait_monitor_count(&mut b, target, 1).await;
+    b.exit_actor(target, "normal");
+    let down = a.await_down(watcher, Duration::from_secs(3)).await;
     assert_eq!(
         down,
-        Down {
-            reference,
-            object: Object::Pid(target),
-            reason: "normal".to_owned()
+        ObservedDown {
+            mon_ref_id: mon_ref,
+            object: DownObject::ExternalPid {
+                packed_id_serial: pack_local_pid_id_serial(target),
+            },
+            reason: "normal".to_owned(),
         }
     );
-    assert!(a.take_down(&watcher).is_none(), "only one DOWN fires");
+    assert!(a.take_down(watcher).is_none(), "only one DOWN fires");
+    b.shutdown().await;
+    a.shutdown().await;
 }
 
 async fn cancelled_case() {
     let Some((_epmd, _pki, mut a, mut b)) = setup("monitor-cancel").await else {
         return;
     };
-    let target = b.spawn();
-    let watcher = a.watcher();
-    let reference = a.monitor_pid(&watcher, &target);
-    settle(&mut a, &mut b, 50).await;
-    assert_eq!(b.monitor_count(&target), 1);
-    assert!(a.cancel(&watcher, &reference, true));
-    settle(&mut a, &mut b, 50).await;
-    assert_eq!(b.monitor_count(&target), 0);
-    b.exit(&target).await;
-    for _ in 0..100 {
-        a.poll().await;
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    let target = b.spawn_actor();
+    let watcher = a.spawn_actor();
+    let mon_ref = a.monitor_remote_pid(watcher, &b.name, target);
+    wait_monitor_count(&mut b, target, 1).await;
+    assert!(a.demonitor(watcher, mon_ref, true));
+    wait_monitor_count(&mut b, target, 0).await;
+    b.exit_actor(target, "normal");
+    tokio::time::sleep(Duration::from_millis(150)).await;
     assert!(
-        a.take_down(&watcher).is_none(),
+        a.take_down(watcher).is_none(),
         "cancelled monitor cannot fire"
     );
+    b.shutdown().await;
+    a.shutdown().await;
 }
 
 async fn delivered_flush_case() {
     let Some((_epmd, _pki, mut a, mut b)) = setup("monitor-flush").await else {
         return;
     };
-    let target = b.spawn();
-    let watcher = a.watcher();
-    let reference = a.monitor_pid(&watcher, &target);
-    settle(&mut a, &mut b, 50).await;
-    let killed = target.clone();
-    b.command(move |fiber| {
-        fiber
-            .exit(killed, Atom::known("boom"))
-            .expect("abnormal target exit");
-    });
-    b.poll().await;
-    assert!(!b.scheduler.test_contains_resident(&target));
-    // The fixture selectively waits for commands, so DOWN is not consumed.
-    for _ in 0..200 {
-        a.poll().await;
-        let messages = a
-            .scheduler
-            .test_with_resident(&watcher, |process| process.inbox.message_len())
-            .unwrap();
-        if messages == 1 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
+    let target = b.spawn_actor();
+    let watcher = a.spawn_actor();
+    let mon_ref = a.monitor_remote_pid(watcher, &b.name, target);
+    wait_monitor_count(&mut b, target, 1).await;
+    b.exit_actor(target, "boom");
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while a.unread_mailbox_len(watcher) == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "delivered DOWN did not reach watcher mailbox"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    assert_eq!(
-        a.scheduler
-            .test_with_resident(&watcher, |process| process.inbox.message_len()),
-        Some(1),
-        "exactly one delivered DOWN before flush"
-    );
+    assert_eq!(a.unread_mailbox_len(watcher), 1);
     assert!(
-        !a.cancel(&watcher, &reference, true),
-        "delivered monitor is no longer active"
-    );
-    assert!(
-        a.take_down(&watcher).is_none(),
-        "flush removes the delivered DOWN"
+        !a.demonitor(watcher, mon_ref, true),
+        "delivered monitor reports false under [info, flush]"
     );
     assert_eq!(
-        a.scheduler.test_with_resident(&watcher, |process| process
-            .rare_opt()
-            .map_or(0, |rare| rare.monitors_out.len())),
-        Some(0)
+        a.unread_mailbox_len(watcher),
+        0,
+        "flush scrubs delivered DOWN from mailbox"
     );
+    assert!(a.take_down(watcher).is_none());
+    b.shutdown().await;
+    a.shutdown().await;
 }
 
 async fn node_down_case() {
     let Some((_epmd, _pki, mut a, mut b)) = setup("monitor-node-down").await else {
         return;
     };
-    let target = b.spawn();
-    let watcher = a.watcher();
-    let reference = a.monitor_pid(&watcher, &target);
-    settle(&mut a, &mut b, 50).await;
-    b.node.disconnect(&a.name).await;
-    b.node.stop_listening();
-    let down = a.down(&watcher, 200, None).await;
+    let target = b.spawn_actor();
+    let watcher = a.spawn_actor();
+    let mon_ref = a.monitor_remote_pid(watcher, &b.name, target);
+    wait_monitor_count(&mut b, target, 1).await;
+    b.shutdown().await;
+    let down = a.await_down(watcher, Duration::from_secs(3)).await;
     assert_eq!(
         down,
-        Down {
-            reference,
-            object: Object::Pid(target),
-            reason: "noconnection".to_owned()
+        ObservedDown {
+            mon_ref_id: mon_ref,
+            object: DownObject::ExternalPid {
+                packed_id_serial: pack_local_pid_id_serial(target),
+            },
+            reason: "noconnection".to_owned(),
         }
     );
+    a.shutdown().await;
 }
 
 async fn nonexistent_case() {
     let Some((_epmd, _pki, mut a, mut b)) = setup("monitor-noproc").await else {
         return;
     };
-    let target = b
-        .scheduler
-        .vm_identity_domain()
-        .mint_pid(424242, 0)
-        .expect("absent target identity");
-    assert!(!b.scheduler.test_contains_resident(&target));
-    let watcher = a.watcher();
-    let reference = a.monitor_pid(&watcher, &target);
-    settle(&mut a, &mut b, 50).await;
-    let down = a.down(&watcher, 200, Some(&mut b)).await;
+    let absent_target = RawWord::local_pid(0, 1, 424_242);
+    let watcher = a.spawn_actor();
+    let mon_ref = a.monitor_remote_pid(watcher, &b.name, absent_target);
+    let down = a.await_down(watcher, Duration::from_secs(3)).await;
     assert_eq!(
         down,
-        Down {
-            reference,
-            object: Object::Pid(target),
-            reason: "noproc".to_owned()
+        ObservedDown {
+            mon_ref_id: mon_ref,
+            object: DownObject::ExternalPid {
+                packed_id_serial: pack_local_pid_id_serial(absent_target),
+            },
+            reason: "noproc".to_owned(),
         }
     );
+    b.shutdown().await;
+    a.shutdown().await;
 }
 
 async fn pending_reconnect_case() {
     let Some((_epmd, _pki, mut a, mut b)) = setup("monitor-pending-reconnect").await else {
         return;
     };
-    let target = b.spawn();
-    let watcher = a.watcher();
-    // Only the resident owner has run: distribution has not claimed the monitor.
-    let reference = a.monitor_pid(&watcher, &target);
-    assert_eq!(
-        a.scheduler.test_with_resident(&watcher, |process| process
-            .rare_opt()
-            .map_or(0, |rare| rare.monitors_out.len())),
-        Some(1)
+    let target = b.spawn_actor();
+    let watcher = a.spawn_actor();
+    let mon_ref = a.monitor_remote_pid(watcher, &b.name, target);
+    wait_monitor_count(&mut b, target, 1).await;
+
+    // Tear down the connection; the active monitor must retire with `noconnection`
+    // and never leak as a phantom monitor onto a subsequent connection incarnation.
+    assert!(
+        a.node()
+            .disconnect_node(&b.name)
+            .await
+            .expect("disconnect b")
     );
-    a.scheduler.dist_inbox_sender().push(DistEvent::NodeDown {
-        connection_epoch: Some(
-            a.scheduler
-                .vm_identity_domain()
-                .connected_node_epoch(b.name.as_atom())
-                .expect("original connected controller"),
-        ),
-        node: b.name.clone(),
-        cause: DistInboxNodeDownCause::ConnectionClosed,
-        is_hidden: false,
-        notify_node_observers: true,
-        link_pairs: Vec::new(),
-        local_monitors: Vec::new(),
-    });
-    a.owner_slots();
-    let down = a
-        .take_down(&watcher)
-        .expect("unflushed monitor retires on node-down");
+    let down = a.await_down(watcher, Duration::from_secs(3)).await;
     assert_eq!(
         down,
-        Down {
-            reference,
-            object: Object::Pid(target.clone()),
-            reason: "noconnection".to_owned()
+        ObservedDown {
+            mon_ref_id: mon_ref,
+            object: DownObject::ExternalPid {
+                packed_id_serial: pack_local_pid_id_serial(target),
+            },
+            reason: "noconnection".to_owned(),
         }
     );
+
+    // Wait for B to observe disconnect, then reconnect A -> B and verify target has 0 monitors.
+    let disc_deadline = Instant::now() + Duration::from_secs(3);
+    while b.node().is_connected(&a.name) {
+        assert!(Instant::now() < disc_deadline, "b did not observe disconnect");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     assert!(
-        a.scheduler.dist_outbox().take_monitors().is_empty(),
-        "stale monitor is not sent after reconnect"
+        a.node()
+            .connect_node(&b.name)
+            .await
+            .expect("reconnect a -> b")
     );
-    settle(&mut a, &mut b, 50).await;
-    assert_eq!(
-        b.monitor_count(&target),
-        0,
-        "reconnected target has no phantom monitor"
-    );
-    assert!(a.take_down(&watcher).is_none());
+    wait_monitor_count(&mut b, target, 0).await;
+    assert!(a.take_down(watcher).is_none());
+
+    b.shutdown().await;
+    a.shutdown().await;
 }
 
 async fn registered_name_case() {
     let Some((_epmd, _pki, mut a, mut b)) = setup("monitor-name-lifecycle").await else {
         return;
     };
-    let absent_watcher = a.watcher();
-    let reference = a.monitor_name(&absent_watcher, "missing_worker", NODE_NAMES[1]);
-    settle(&mut a, &mut b, 10).await;
+    let absent_watcher = a.spawn_actor();
+    let absent_ref = a.monitor_remote_name(absent_watcher, &b.name, "missing_worker");
     assert_eq!(
-        a.down(&absent_watcher, 100, Some(&mut b)).await,
-        Down {
-            reference,
-            object: Object::Name("missing_worker".to_owned(), NODE_NAMES[1].to_owned()),
-            reason: "noproc".to_owned()
+        a.await_down(absent_watcher, Duration::from_secs(3)).await,
+        ObservedDown {
+            mon_ref_id: absent_ref,
+            object: DownObject::Name {
+                reg_name: "missing_worker".to_owned(),
+                node_name: NODE_NAMES[1].to_owned(),
+            },
+            reason: "noproc".to_owned(),
         }
     );
 
-    let exit_target = b.spawn();
-    b.register("exit_worker", &exit_target);
-    let exit_watcher = a.watcher();
-    let reference = a.monitor_name(&exit_watcher, "exit_worker", NODE_NAMES[1]);
-    settle(&mut a, &mut b, 50).await;
-    assert_eq!(b.monitor_count(&exit_target), 1);
-    b.exit(&exit_target).await;
+    let exit_target = b.spawn_actor();
+    b.register("exit_worker", exit_target);
+    let exit_watcher = a.spawn_actor();
+    let exit_ref = a.monitor_remote_name(exit_watcher, &b.name, "exit_worker");
+    wait_monitor_count(&mut b, exit_target, 1).await;
+    b.exit_actor(exit_target, "normal");
     assert_eq!(
-        a.down(&exit_watcher, 100, Some(&mut b)).await,
-        Down {
-            reference,
-            object: Object::Name("exit_worker".to_owned(), NODE_NAMES[1].to_owned()),
-            reason: "normal".to_owned()
+        a.await_down(exit_watcher, Duration::from_secs(3)).await,
+        ObservedDown {
+            mon_ref_id: exit_ref,
+            object: DownObject::Name {
+                reg_name: "exit_worker".to_owned(),
+                node_name: NODE_NAMES[1].to_owned(),
+            },
+            reason: "normal".to_owned(),
         }
     );
 
-    let old_target = b.spawn();
-    let replacement = b.spawn();
-    b.register("moving_worker", &old_target);
-    let watcher = a.watcher();
-    let reference = a.monitor_name(&watcher, "moving_worker", NODE_NAMES[1]);
-    settle(&mut a, &mut b, 50).await;
-    assert_eq!(b.monitor_count(&old_target), 1);
-    let name = b.scheduler.atom_table().intern("moving_worker").unwrap();
-    assert!(
-        b.scheduler
-            .test_with_resident_ops(|residents| residents.unregister_name(&name))
-    );
-    b.register("moving_worker", &replacement);
-    assert!(a.cancel(&watcher, &reference, false));
-    settle(&mut a, &mut b, 50).await;
+    let old_target = b.spawn_actor();
+    let replacement = b.spawn_actor();
+    b.register("moving_worker", old_target);
+    let move_watcher = a.spawn_actor();
+    let move_ref = a.monitor_remote_name(move_watcher, &b.name, "moving_worker");
+    wait_monitor_count(&mut b, old_target, 1).await;
+    b.unregister("moving_worker");
+    b.register("moving_worker", replacement);
+    assert!(a.demonitor(move_watcher, move_ref, false));
+    wait_monitor_count(&mut b, old_target, 0).await;
     assert_eq!(
-        b.monitor_count(&old_target),
-        0,
-        "demonitor stays bound to original target"
-    );
-    assert_eq!(
-        b.monitor_count(&replacement),
+        b.monitor_in_count(replacement),
         0,
         "replacement has no original monitor"
     );
 
-    let watched = b.spawn();
-    b.register("watcher_exit_worker", &watched);
-    let watcher = a.watcher();
-    a.monitor_name(&watcher, "watcher_exit_worker", NODE_NAMES[1]);
-    settle(&mut a, &mut b, 50).await;
-    assert_eq!(b.monitor_count(&watched), 1);
-    a.exit(&watcher).await;
-    settle(&mut a, &mut b, 50).await;
-    assert_eq!(
-        b.monitor_count(&watched),
-        0,
-        "watcher retirement cancels exact named monitor"
-    );
+    let watched = b.spawn_actor();
+    b.register("watcher_exit_worker", watched);
+    let dying_watcher = a.spawn_actor();
+    let _ = a.monitor_remote_name(dying_watcher, &b.name, "watcher_exit_worker");
+    wait_monitor_count(&mut b, watched, 1).await;
+    a.exit_actor(dying_watcher, "normal");
+    wait_monitor_count(&mut b, watched, 0).await;
 
-    let target = b.spawn();
-    b.register("down_worker", &target);
-    let watcher = a.watcher();
-    let reference = a.monitor_name(&watcher, "down_worker", NODE_NAMES[1]);
-    settle(&mut a, &mut b, 50).await;
-    b.node.disconnect(&a.name).await;
-    b.node.stop_listening();
+    let down_target = b.spawn_actor();
+    b.register("down_worker", down_target);
+    let down_watcher = a.spawn_actor();
+    let down_ref = a.monitor_remote_name(down_watcher, &b.name, "down_worker");
+    wait_monitor_count(&mut b, down_target, 1).await;
+    b.shutdown().await;
     assert_eq!(
-        a.down(&watcher, 200, None).await,
-        Down {
-            reference,
-            object: Object::Name("down_worker".to_owned(), NODE_NAMES[1].to_owned()),
-            reason: "noconnection".to_owned()
+        a.await_down(down_watcher, Duration::from_secs(3)).await,
+        ObservedDown {
+            mon_ref_id: down_ref,
+            object: DownObject::Name {
+                reg_name: "down_worker".to_owned(),
+                node_name: NODE_NAMES[1].to_owned(),
+            },
+            reason: "noconnection".to_owned(),
         }
     );
-    assert!(a.take_down(&absent_watcher).is_none());
-    assert!(a.take_down(&exit_watcher).is_none());
+    assert!(a.take_down(absent_watcher).is_none());
+    assert!(a.take_down(exit_watcher).is_none());
+    a.shutdown().await;
 }
 
-macro_rules! monitor_test {
-    ($name:ident, $body:expr) => {
-        #[test]
-        fn $name() {
-            std::thread::Builder::new()
-                .name(stringify!($name).to_owned())
-                .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
-                .spawn(|| {
-                    tokio::runtime::Builder::new_current_thread()
-                        .enable_all()
-                        .build()
-                        .expect("test runtime")
-                        .block_on($body)
-                })
-                .expect("production scheduler stack")
-                .join()
-                .expect("monitor scenario");
-        }
-    };
+#[tokio::test(flavor = "current_thread")]
+async fn remote_process_exit_delivers_down() {
+    remote_exit_case("monitor-exit").await;
 }
-monitor_test!(
-    remote_process_exit_delivers_down,
-    remote_exit_case("monitor-exit")
-);
-monitor_test!(demonitor_with_flush_suppresses_down, cancelled_case());
-monitor_test!(
-    demonitor_flush_scrubs_already_delivered_remote_down,
-    delivered_flush_case()
-);
-monitor_test!(nodedown_delivers_noconnection_down, node_down_case());
-monitor_test!(
-    bif_monitor_2_round_trip_delivers_remote_down,
-    remote_exit_case("monitor-bif")
-);
-monitor_test!(
-    monitor_nonexistent_pid_delivers_noproc_down,
-    nonexistent_case()
-);
-monitor_test!(
-    pending_dist_monitor_reconnect_race_no_phantom,
-    pending_reconnect_case()
-);
-monitor_test!(
-    registered_name_monitor_lifecycle_is_ref_owned,
-    registered_name_case()
-);
+
+#[tokio::test(flavor = "current_thread")]
+async fn demonitor_with_flush_suppresses_down() {
+    cancelled_case().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn demonitor_flush_scrubs_already_delivered_remote_down() {
+    delivered_flush_case().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn nodedown_delivers_noconnection_down() {
+    node_down_case().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn bif_monitor_2_round_trip_delivers_remote_down() {
+    remote_exit_case("monitor-bif").await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn monitor_nonexistent_pid_delivers_noproc_down() {
+    nonexistent_case().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn pending_dist_monitor_reconnect_race_no_phantom() {
+    pending_reconnect_case().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn registered_name_monitor_lifecycle_is_ref_owned() {
+    registered_name_case().await;
+}

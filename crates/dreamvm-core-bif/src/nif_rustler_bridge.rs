@@ -4252,6 +4252,10 @@ impl<'a, 'h> TermSource<'a> for NifHashSource<'a, 'h> {
 // Link-Time Rustler VM Lifecycle Seam (`CoreVm` <-> `rustler` Without Upward Deps)
 // ============================================================================
 
+/// Registered-name lookup callback supplied by `CoreVm` to the Rustler runtime adapter.
+#[doc(hidden)]
+pub type WhereisLookupFn = Arc<dyn Fn(&str) -> Option<RawWord> + Send + Sync>;
+
 /// Process-liveness, name-resolution, and detached-slab delivery callbacks supplied
 /// by `CoreVm` to a linked `rustler` compatibility runtime.
 #[doc(hidden)]
@@ -4259,7 +4263,7 @@ pub struct CoreVmRustlerCallbacks {
     pub atoms: Arc<AtomTable>,
     pub resources: SharedColdResourceTable,
     pub is_alive: Arc<dyn Fn(RawWord) -> bool + Send + Sync>,
-    pub whereis: Arc<dyn Fn(&str) -> Option<RawWord> + Send + Sync>,
+    pub whereis: WhereisLookupFn,
     pub send_slab: Arc<dyn Fn(RawWord, DetachedTermSlab) -> bool + Send + Sync>,
     pub local_node: Arc<dyn Fn() -> String + Send + Sync>,
 }

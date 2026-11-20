@@ -67,7 +67,7 @@ use super::{
 };
 
 /// The committed interp oracle path, relative to the workspace root.
-const INTERP_ORACLE_REL: &str = "crates/dreamvm-interp/tests/oracles/interp_oracle.toml";
+const INTERP_ORACLE_REL: &str = "crates/dreamvm-core-jit/tests/oracles/interp_oracle.toml";
 
 /// The committed fixtures directory, relative to the workspace root.
 const FIXTURES_REL: &str = "crates/dreamvm-test-fixtures/fixtures";
@@ -279,7 +279,10 @@ fn drive_fixture(
     ];
     // These fixtures call into json.beam (otp/json). The shared predicate also
     // drives the DREAM-side load_fixture("otp/json") decision.
-    if dreamvm_test_harness::gen_oracle_input::interp_fixture_requires_otp_json(fixture) {
+    if matches!(
+        fixture,
+        "json_decode_unicode" | "json_differential" | "json_encode2_decode3"
+    ) {
         args.push("-pa".into());
         args.push(fixtures_dir.join("otp").display().to_string());
     }

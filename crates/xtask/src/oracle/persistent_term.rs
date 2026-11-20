@@ -44,7 +44,7 @@ use super::{
 
 /// The committed persistent_term oracle path, relative to the workspace root.
 const PT_ORACLE_REL: &str =
-    "crates/dreamvm-persistent-term/tests/oracles/persistent_term_oracle.toml";
+    "crates/dreamvm-core-bif/tests/oracles/persistent_term_oracle.toml";
 
 /// A parsed oracle entry (the fields the generator needs to drive OTP +
 /// re-author values). Parsed from `toml::Value` to avoid a serde dependency.

@@ -16,11 +16,12 @@ therefore exempt from layer enforcement alongside the workspace's test
 infrastructure, proc macros, and acceptance driver. The exact excluded set
 lives beside the layer map in `check_layers.rs`.
 
-It links the BIF crates as direct dependencies so the registry
-integrity checks (`check-bif-duplicates`, `check-shim-callers`,
-`check-compat-matrix`) can walk the real inventory and
-`PROCESS_BIF_REGISTRY`. It consumes `cargo_metadata` to read the workspace
-dependency graph for layer enforcement.
+It links `dreamvm-core-bif`, `dreamvm-ets`, and pure BIF crates as direct
+dependencies so the registry integrity checks (`check-bif-duplicates`,
+`check-shim-callers`, `check-compat-matrix`) can walk the inventory-collected
+`CoreBifRegistration` entries alongside source AST `#[bif]` attributes. It
+consumes `cargo_metadata` to read the workspace dependency graph for layer
+enforcement.
 
 ## Scope
 
@@ -35,40 +36,18 @@ Layer + integrity gates (wired into `just gate`):
   edges form a DAG. The authoritative `layer_map` (crate -> layer)
   and the layer-excluded set live in `check_layers.rs`.
 - `check-bif-duplicates`: assert each `(module, name, arity)`
-  appears exactly once across the inventory-collected `#[bif]`
-  registrations and `PROCESS_BIF_REGISTRY`; assert every
-  `wants_process = true` BIF (declared with either the `#[bif(...)]`
-  or the namespaced `#[dreamvm_bif_macro::bif(...)]` spelling) is
-  wired into `PROCESS_BIF_REGISTRY`; inline `#[cfg(test)]` scopes and test
-  directories do not declare production registrations. Flag interp-intercepted MFAs
-  that are also in the BIF table without an `// #[interp_override_ok]`
+  appears at most once across the inventory-collected `CoreBifRegistration`
+  entries and source `#[bif]` / `#[dreamvm_bif_macro::bif]` declarations, and
+  assert inline `#[cfg(test)]` scopes and test directories do not declare
+  production registrations. Flag core-exec or core-bif intercepted MFAs that
+  are also in the BIF table without an `// #[interp_override_ok]`
   acknowledgement.
 - `check-shim-callers`: report any direct `bif_*_shim` call outside
   registry field initialisers, the macro crate, and test files (the
   correct cross-BIF pattern is `bif_X_inner`).
-- `check-facade-aliases`: assert `dreamvm-rustler-shim`'s hidden `__private`
-  module exports every name a macro expansion reaches through it. A Rustler
-  crate depends on `rustler` alone, so that module is its only route into
-  DREAM: `#[nif]`, `init!`, and `#[resource_impl]` emit
-  `::rustler::__private::<alias>::<Item>` directly, the `#[bif]` they lower to
-  has its `::dreamvm_*::` paths rewritten onto the same aliases, and the
-  shim's own `macro_rules!` bodies reach them through `$crate`. The aliases
-  are hand-written per-item `pub use` lists, so a name added to a component
-  crate and emitted from a macro is a two-file change whose missing half
-  breaks only a ported Rustler crate, and nothing an ordinary build compiles.
-  The shim's own trybuild UI suite does not cover it either: the crate
-  trybuild generates carries the component crates as direct dependencies, so
-  the macro's facade rewrite short-circuits and those fixtures never reach
-  `__private`.
-  The invariant is one-directional (everything emitted must be exported, not
-  the reverse), the crate-to-alias map is read from the macro's own
-  `facade_alias` rather than duplicated, and the `#[bif]` arms no `#[nif]`
-  lowering can select carry a documented exclusion naming the pin that makes
-  them unreachable; the check fails when a pin moves. `dreamvm-native`'s
-  `__private` re-exports whole crates and so is structurally immune, which is
-  why only the shim is checked.
 - `check-compat-matrix`: cross-check `docs/reference/beam-compat-matrix.md`
-  against the BIF, interpreter, and built-in native hosted-child inventories:
+  against the BIF, core execution (`dreamvm-core-exec` and `dreamvm-core-bif`),
+  and built-in native hosted-child inventories:
   missing rows, stale rows, and status mismatches. Hosted names come from the
   original installed factories' admission guards, including `auth` and
   `net_kernel`, rather than reclassifying their OTP wrappers as auto-loaded.
@@ -86,7 +65,7 @@ Layer + integrity gates (wired into `just gate`):
   regular input filenames and bytes, excluding generated `.beam` files and
   `erl_crash.dump`. Local generator outputs do not change input provenance.
 - `check-trace-oracle`: OTP-free provenance check for the observability
-  trace oracle (`crates/dreamvm-sched/tests/oracles/trace_oracle.toml`):
+  trace oracle (`crates/dreamvm-core-jit/tests/oracles/trace_oracle.toml`):
   the committed `[provenance].otp_version` matches the `mise.toml` pin,
   every `[[scenarios]]` block names an existing fixture `.beam`, and no
   `events` block is empty. Mirrors `check-fixture-provenance`.
@@ -95,14 +74,6 @@ Layer + integrity gates (wired into `just gate`):
   public verb or SDK module is untiered or the page drifted. Loader-only
   `PrivateNif` helpers are parsed but omitted from this public surface.
   `--write` regenerates the page. Wired into `just gate`.
-- `check-process-exit-callers`: reject scheduler process-removal call
-  sites that bypass owner revocation. Its roots are the layers that hold a
-  `ProcessKernel` or run against a standalone table one owns: `dreamvm-sched`,
-  `dreamvm-interp`, `dreamvm-host-runtime`. A crate holding only a
-  `&mut ProcessTable` is out of scope by construction rather than by oversight,
-  because it has no registry to revoke against; the subcommand's own rustdoc
-  carries the reasoning, the measured effect of widening to `dreamvm-node`, and
-  the receiver-anchoring limit. Wired into `just gate`.
 
 - `check-test-deadlines`: reject a test whose own wall-clock budget sums to at
   least the `cargo nextest` cap that applies to it. The cap `SIGKILL`s and
@@ -199,16 +170,16 @@ Oracle generation + verification (ADR 0008):
     gracefully when the build env is absent; reads its input set from the
     committed TOML).
   - `gen-messaging-oracle` captures the actual OTP mailbox messages used by
-    the `dreamvm-messaging` differential as one ETF transcript. Its `--verify`
-    mode compares a stable protocol projection because runtime pids, refs,
-    node names, and connection ids are intentionally opaque.
-  - Receive queues and selective receive are owned by `dreamvm-process`; their
-    maintained mailbox differential is therefore part of
-    `gen-process-oracle`.
+    the `dreamvm-core-exec` messaging differential as one ETF transcript. Its
+    `--verify` mode compares a stable protocol projection because runtime pids,
+    refs, node names, and connection ids are intentionally opaque.
+  - Receive queues and selective receive are owned by `dreamvm-core-exec` and
+    `dreamvm-core-actor`; their maintained mailbox differential is therefore
+    part of `gen-process-oracle`.
   - `gen-maps-oracle` is the next conversion target but is blocked: its
     inputs are not in the TOML (`args = []`); the consuming test builds
     each map keyed by an `oracle_tag`, so a TOML-only regenerator cannot
-    reconstruct the call. Closing it needs the same interp-driven harness
+    reconstruct the call. Closing it needs the same execution-driven harness
     the lists `ho_only` entries also wait on.
 - `gen-trace-oracle`: the systematized ADR-0008 trace differential
   (observability). Runs a curated, extensible scenario set (call /
@@ -221,7 +192,7 @@ Oracle generation + verification (ADR 0008):
   oracle from the capture (audited; drops per-scenario comments, re-add by
   hand). The DREAM half of the differential (replaying the same scenarios
   and asserting against the same committed oracle) is
-  `crates/dreamvm-sched/tests/trace_oracle.rs`.
+  `crates/dreamvm-core-jit/tests/trace_oracle_otp29.rs`.
 - `gen-asn1-oracle`: a full regenerator that drives OTP's `asn1rt_nif`
   NIF and rewrites `asn1_ber_oracle.toml` in place. A separate
   verify-only path (regenerate-in-memory + compare, never write) is what
@@ -258,100 +229,10 @@ Fixture management:
   `beam_lib:md5_chunks/0`). Elixir fixtures must be run through this after
   `elixirc`; idempotent.
 
-Reporting + lifecycle:
+Conformance corpus and lifecycle:
 
-- `boot-aot-inventory`: consume one exact JSON-lines code-loader transcript,
-  one canonical reference artifact manifest, and repeated ordered runtime and
-  application ZIP inputs. Runtime archive labels and SHA-256 identities must
-  exactly match the `RuntimeIdentity` in the reference manifest. The command
-  requires one initial `resolved` / `prepared` / `published` event per module
-  and identical populations at all three boundaries. It then resolves each
-  published name to exactly one `<app>/ebin/<module>.beam` entry across all
-  supplied archives. Missing, duplicate, byte-size-drifted, or differently
-  named BEAM inputs fail closed. The exact bytes are parsed and lowered with
-  the linked complete BIF table, then passed to
-  `project_static_module_aot`. The canonical JSON packet retains transcript,
-  reference-manifest, ordered archive, and runtime provenance; complete
-  `LoadedModuleInfo` including `on_load`; raw BEAM identity; every admitted or
-  typed-rejected source entry; generated roles, final sizes, materials,
-  contexts, and relocations; canonical IR external-call sites; and per-module
-  and total coverage and fallback ceilings. `content_sha256` hashes the compact
-  canonical packet with that field set to JSON `null`. This is an offline
-  maintainer diagnostic. It does not load, register, or publish native code,
-  and it states that runtime hook, catalog, and dispatch attribution is absent.
-  Its role names describe each native product definition.
-- `native-text-corpus`: reuse the exact boot transcript, reference manifest,
-  archive resolver, runtime identity, and linked ABI checks from
-  `boot-aot-inventory`, then merge that observed load order with repeated
-  named `--beam-root NAME=PATH` and `--beam-list NAME=PATH` populations.
-  Roots are recursively enumerated; lists resolve relative to the list file.
-  Both forms reject symlinks, traversal, non-normal paths, duplicate logical
-  sources, and oversized inputs. A list file, every component of its own path,
-  and every component of each listed target must be non-symlinks; canonical
-  targets must remain inside the list directory. Population, archive, root,
-  and list labels use one printable path-free ASCII grammar. Normalized
-  relative-path inventories are sorted and hashed, and no host path enters the
-  packet. Each parseable module is lowered and keyed once, then the
-  non-default tool-only JIT seam traverses the real prepared build, object
-  emission, P1 load, P2 seal, and final drop. The versioned compact JSON binds
-  a fingerprinted current provider and ABI tuple, measurement build identity,
-  typed host support, and target page size to typed parse, lowering, key,
-  no-definition, diagnostic-rejection, and completion terminals. The path-free
-  build basis contains source revision and dirty state, rustc identity, Cargo
-  profile, target, and every relevant JIT feature bit. If that basis is not
-  exact, measurement evidence is typed unavailable. The packet records exact
-  declarations, object reservation, actual map and metadata extents,
-  protection and seal dispositions, slack, lifecycle accounting, unavailable
-  costs, and failures. A P1 rejection carries the exact extents of every map
-  actually created and its applied relocation count. A P2 rejection carries
-  the unpublished draft's exact map extents and complete planned relocation
-  inventory. A late observation-join rejection retains the completed safe
-  actuals and lifecycle boundaries; an early join carries no loader evidence.
-  Every row is shape-checked and its applicable load, object, scratch,
-  final-owner, map, mapped-byte, relocation, and terminal-retirement equations
-  run before hashing.
-  Load-order and unique-artifact aggregates carry checked sums, maxima,
-  nearest-rank percentiles, checked lifecycle totals and conservation, exact
-  duplicate parseable module-generation groups, and a per-candidate
-  conservative coexistence ledger. The
-  ledger adds prior retained bytes, current retained owners and mappings, and
-  the current transient peak. A required candidate without exact actuals, or
-  saturated accounting, or unavailable build, host, or page evidence makes the
-  high-water result typed unavailable rather than zero or partial. Differently
-  hashed generations of one module, repeated
-  source provenance, provenance drift, and different pointer-free observations
-  for one exact duplicate artifact fail closed. The packet has canonical input
-  and content hashes and grants no object, map, address, owner, store, binding,
-  publication, or invocation capability.
-- `capture-native-code`: load one exact raw `.beam`, retain the `RuntimeIdentity`
-  from a strict reference artifact manifest, and construct a fresh static key
-  with the current compiler and target policy. An exact Entry label selects
-  offline object lowering and its diagnostic definition or typed rejection.
-  Any emitted object is validated against its manifest before its record is
-  persisted through `NativeDiagnosticDirectory`. Reference helper and BIF ABI
-  fingerprints must match the inventories linked into xtask. The output must
-  be absent or empty. The tool constructs no live compiler, dispatch table,
-  activated runtime binding, or callable entry.
-
-- `inspect-native-code`: decode exactly one strict native diagnostic record
-  and select one definition by exact entry label, role, and artifact or
-  comparison digest when the record carries one. It renders producer and
-  comparison dimensions, MFA navigation, recipe and semantic decisions,
-  BEAM-offset and synthetic source attribution, compiler text and hashes,
-  machine bytes, frame data, relocations, and deterministic x86_64 GNU/Linux
-  disassembly. Strict decoding accepts only product and role tags represented
-  by the current diagnostic schema.
-  `--objdump <PATH>` selects a GNU-compatible disassembler;
-  the default is `objdump`. Live addresses are visibly process-local and
-  excluded from comparison. This is an opt-in maintainer report, not a gate.
-- `bif-gap-sweep`: enumerate BIF MFAs called by OTP modules on disk
-  that DREAM does not yet implement and are not autoloadable, grouped
-  by called module and sorted by distinct-caller count. Its known-BIF filter
-  includes only public global registrations, so loader-only helpers cannot
-  hide a public compatibility gap. A developer-facing report (plain stdout),
-  not a gate.
-The conformance corpus tier. These run upstream projects' own test suites,
-unmodified, on both engines, and compare them per case:
+The conformance corpus tier runs upstream projects' own test suites,
+unmodified, on both engines, and compares them per case:
 
 - `upstream-corpus <refresh|path NAME>`: fetch a pinned upstream corpus by
   commit, or print where one is cached. Tags derive from `[canonical]` in
@@ -490,8 +371,8 @@ baseline without measuring anything more.
   then runs
   `fmt --check`, `build`, `clippy -D warnings`, the nextest and doctest suites,
   the default/native-only/feature-unified external Rust consumers, the strict
-  launcher differential, the stock BEAM Rustler oracle, lifecycle-only native
-  object inspection with default features disabled, and the full `just gate`
+  launcher differential, the stock BEAM Rustler oracle, the scheduled sieve
+  stack regression check in release mode, and the full `just gate`
   integrity set. Selected native invocation runs in workspace nextest.
   Canonical heap and root tests
   run in ordinary nextest; the temporary selector matrix is retired.
@@ -513,12 +394,6 @@ baseline without measuring anything more.
   schedule processes, or speak distribution. The oracles it generates
   pin the *consuming* crates' behaviour; xtask itself has nothing for
   an oracle to assert against.
-- **Diagnostic evidence construction or storage policy.** The compiler
-  adapters own record evidence and `dreamvm-native-code` owns canonical
-  storage and naming. xtask owns only the explicit maintainer orchestration
-  that selects one Entry definition, verifies the matched pair, and invokes
-  those existing boundaries. It does not define another codec, filename,
-  compiler observer, or general dump registry.
 - **Compiler reimplementation.** Fixture compilation is delegated
   entirely to `erlc` (and future `elixirc`/`gleam`) via `mise exec`.
   The `gen-fixtures` path is a thin shell driver.
@@ -554,9 +429,9 @@ baseline without measuring anything more.
   every workspace crate is in `layer_map` or the excluded set
   (verified by a unit test).
 - The integrity gates (`check-bif-duplicates`, `check-shim-callers`,
-  `check-facade-aliases`, `check-compat-matrix`,
-  `check-doc-style`, `check-fixture-provenance`) are wired into `just gate`
-  AND `just preflight`, so a green preflight implies a green gate set.
+  `check-compat-matrix`, `check-doc-style`, `check-fixture-provenance`) are
+  wired into `just gate` AND `just preflight`, so a green preflight implies a
+  green gate set.
 - `preflight` prepares lock-derived Mix dependencies, fails before the build
   when a required pinned tool or Unix PTY facility is unavailable, and runs
   the ignored pinned-launcher differential on Unix.
@@ -591,25 +466,8 @@ baseline without measuring anything more.
   focused test over a real captured log pins all three, including that the
   earlier PASS survives a later group's skip.
 - `prune-worktrees` never deletes the worktree it runs from.
-- `capture-native-code` refuses populated output directories, non-Entry roots,
-  missing functions, and stale helper or BIF fingerprints. Existing real BEAM
-  fixture coverage verifies strict offline object diagnostic capture.
-
-- `boot-aot-inventory` refuses a transcript whose successful load boundaries
-  differ or repeat, runtime archives that drift from the reference identity,
-  and every missing, ambiguous, or name-drifted published BEAM entry. Its
-  compact JSON is deterministic and self-hashed.
-- `native-text-corpus` refuses ambiguous module generations and source
-  provenance before emitting a packet. Focused real-fixture and filesystem
-  tests pin canonical root/list ordering, normalized-list hashes, rejection of
-  list and target symlink components, label grammar, provider fingerprinting,
-  typed failure and no-definition terminals, terminal-shape and lifecycle
-  conservation, exact duplicate parseable module-generation reporting,
-  checked aggregation, self-hashing, and a committed x86_64 Linux budget
-  golden plus an unsupported-host packet shape.
 - The load-bearing pure logic (layer-map coverage, upward-violation
-  detection, `bif-gap-sweep` caller-union and known-BIF aggregation,
-  the wants_process dual-spelling scan, fixture provenance triggers,
+  detection, BIF registration attribute parsing, fixture provenance triggers,
   worktree-protection predicate) carries focused unit tests.
 
 ## Test strategy
@@ -621,26 +479,7 @@ baseline without measuring anything more.
   snippets covering both `#[bif(...)]` and
   `#[dreamvm_bif_macro::bif(...)]` spellings), the provenance
   drift-trigger and hash helpers, the worktree-porcelain parser, the
-  argument parsers, capture output precondition, current-worktree protection
-  predicate.
-- **Real native capture.** The committed `jit_bitmatch:sum32/2` fixture is
-  loaded and lowered with the complete built-in BIF table. Its static and live
-  `.ndg` records are decoded, checked across every required matched dimension,
-  and passed through the inspector renderer without starting an external
-  disassembler. The proof requires one `BsMatch` helper at a real BEAM source
-  site and corrupts that helper identity to prove the comparison fails closed.
-  The committed `subsys_counters:add_loop/2` fixture separately proves that its
-  `counters:add/3` CallExt site produces an exact static admission rejection,
-  a finalized live body containing dispatch-slot `call_indirect`, and a typed
-  deopt exit for interpreter-trampoline replay.
-- **Real offline boot closure.** Temporary runtime and application ZIPs carry
-  committed `rec_mutual.beam` and `on_load_ok.beam` fixtures. A synthetic
-  transcript uses the real code-loader JSON event shapes, and a real emitted
-  manifest supplies the runtime identity. Tests require repeated packet
-  equality, verify the self-hash, retain the `on_load` callback and external
-  IR edges, and fail closed for duplicate publication, a missing module,
-  ambiguous archive entries, runtime archive drift, and BEAM module-name
-  drift.
+  argument parsers, and the current-worktree protection predicate.
 - **No differential oracle for xtask itself.** Per ADR 0008's
   "Optional" category, xtask has no independently-BEAM-observable
   behaviour; the oracle discipline applies to the crates it generates
@@ -708,17 +547,13 @@ it, and closing that would need `PR_SET_PDEATHSIG` through an `unsafe`
 
 - `cargo_metadata`: read the workspace dependency graph for
   `check-layers`.
-- `dreamvm-bif-erlang` and the per-crate BIF registries
-  (`dreamvm-bif-lists`, `-maps`, `-crypto`, `-asn1`, `-inet`, `-ssl`,
-  `-file`, `dreamvm-persistent-term`): linked so the registry
-  integrity checks and `bif-gap-sweep` walk the real BIF surface.
-- `dreamvm`, `dreamvm-atom-table`, `dreamvm-ir`, `dreamvm-interp`,
-  `dreamvm-jit-cranelift`, and `dreamvm-native-code`: assemble the complete BIF
-  inventory, strictly lower one raw module, invoke the two existing diagnostic
-  producers, validate their match contract, and persist their canonical
-  records.
-- `erly-beam-format`: parse OTP `.beam` ImpT/ExpT chunks in
-  `bif-gap-sweep`; parse, chunk-rewrite, and re-emit `.beam` fixtures in
+- `dreamvm-core-bif`, `dreamvm-ets`, and pure BIF crates
+  (`dreamvm-bif-lists`, `-maps`, `-asn1`, `-jiffy`): linked so the registry
+  integrity checks walk the `CoreBifRegistration` inventory alongside source
+  AST `#[bif]` scanning.
+- `dreamvm-test-toolchain`: resolve pinned OTP, Elixir, and Gleam toolchain
+  installations for oracle verification, fixture generation, and preflight.
+- `erly-beam-format`: parse, chunk-rewrite, and re-emit `.beam` fixtures in
   `normalize-fixture-paths`.
 - `erly-etf`: decode and re-encode the `Dbgi`/`Docs`/`CInf`/`Attr` ETF
   payloads (handling the compressed `Dbgi`/`Docs` wrapper) in
@@ -726,8 +561,6 @@ it, and closing that would need `PR_SET_PDEATHSIG` through an `unsafe`
 - `flate2`: re-compress `Dbgi`/`Docs` chunk payloads after rewriting paths
   in `normalize-fixture-paths`.
 - `sha2` / `digest`: source-file hashing for fixture provenance.
-- `zip`: inspect ordered runtime and application archives for exact published
-  BEAM entries in the offline boot AOT inventory.
 - `toml`: read and write fixture provenance, corpus records and tool manifests.
 - `tempfile`: scratch dirs for the mismatched-module compile path
   and provenance tests.

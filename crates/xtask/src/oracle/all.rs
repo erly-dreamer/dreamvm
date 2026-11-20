@@ -204,11 +204,11 @@ pub fn gen_all_oracles() -> Result<(), String> {
         // .beam fixtures) and compares byte-for-byte, never writes, so the
         // aggregate sweep does not dirty the worktree. `gen-interp-oracle`
         // remains the real (writing) regenerator.
-        ("gen-interp-oracle", "dreamvm-interp", verify_interp_oracle),
+        ("gen-interp-oracle", "dreamvm-core-jit", verify_interp_oracle),
         // verify-only: regenerate the stable beam_disasm:file/1 projection for
         // every curated loader fixture, then compare it byte-for-byte. The
         // writing `gen-loader-oracle` command remains the authoritative refresh.
-        ("gen-loader-oracle", "dreamvm-loader", verify_loader_oracle),
+        ("gen-loader-oracle", "dreamvm-core-code", verify_loader_oracle),
         // verify-only: regenerates in memory from OTP (driving each driveable
         // entry's otp_expr) and compares byte-for-byte, never writes, so the
         // aggregate sweep does not dirty the worktree. `gen-process-oracle`
@@ -217,19 +217,19 @@ pub fn gen_all_oracles() -> Result<(), String> {
         // observable, so they are read through verbatim.
         (
             "gen-process-oracle",
-            "dreamvm-process",
+            "dreamvm-core-jit",
             verify_process_oracle,
         ),
         (
             "gen-messaging-oracle",
-            "dreamvm-messaging",
+            "dreamvm-core-exec",
             verify_messaging_oracle,
         ),
         // verify-only: regenerates gc_stress_oracle.toml in memory from OTP
         // (driving each entry's inlined gc_stress recurrence) and compares
         // byte-for-byte, never writes. `gen-gc-oracle` remains the real (writing)
         // regenerator. The gc_accounting oracle is curated and not byte-compared.
-        ("gen-gc-oracle", "dreamvm-sched", verify_gc_oracle),
+        ("gen-gc-oracle", "dreamvm-core-exec", verify_gc_oracle),
         // verify-only: regenerates in memory from OTP (driving each entry's
         // apply(lists,'F',[Args])) and compares byte-for-byte, never writes, so
         // the aggregate sweep does not dirty the worktree. `gen-lists-oracle`
@@ -250,7 +250,7 @@ pub fn gen_all_oracles() -> Result<(), String> {
         // verbatim.
         (
             "gen-persistent-term-oracle",
-            "dreamvm-persistent-term",
+            "dreamvm-core-bif",
             verify_persistent_term_oracle,
         ),
         // verify-only: regenerates code_server_oracle.toml in memory from OTP
@@ -263,7 +263,7 @@ pub fn gen_all_oracles() -> Result<(), String> {
         // through verbatim.
         (
             "gen-code-server-oracle",
-            "dreamvm-code-server",
+            "dreamvm-core-code",
             verify_code_server_oracle,
         ),
         // verify-only: regenerates ets_oracle.toml in memory from OTP (driving

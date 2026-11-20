@@ -7,7 +7,7 @@
 //! 29.0.1 -> 29.0.5 r4 RELEASES "divergence" and the large manual sweep)
 //! into a preflight failure: bump the pin, regenerate, and this lists
 //! exactly which stamps are stale. The `PINNED_OTP/ERTS_VERSION` constants
-//! in `dreamvm-interp` are covered separately by the `pinned_version_drift`
+//! in `dreamvm-config` are covered separately by the `pinned_version_drift`
 //! test, which cross-checks them against the discovered OTP install.
 
 use std::fs;
