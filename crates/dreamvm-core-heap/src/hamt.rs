@@ -1,4 +1,6 @@
-//! 32-way bitmap-compressed persistent Hash Array Mapped Trie (`HDR_HAMT_NODE`)
+//! OTP's 16-way bitmap-compressed persistent Hash Array Mapped Trie (`HDR_HAMT_NODE`): each
+//! level takes the next 4 bits of OTP's 64-bit map hash (`erts_map_hash`), so a large map
+//! has OTP's trie shape and iteration order,
 //! with:
 //! - Single-instruction `(hdr & 0xFF) != HDR_HAMT_NODE` bitmap-node tag check,
 //! - `count_ones()` (`popcnt`) child-slot compression,
@@ -47,8 +49,8 @@ pub fn hamt_get<'a, 'turn>(
     if (hdr & 0xFF) != HDR_HAMT_NODE {
         return None;
     }
-    let hash = key.raw().phash2_mix32();
-    let bit = 1u32 << (hash & 0x1F);
+    let hash = crate::etf_wire::otp_map_hash(read, key.raw());
+    let bit = 1u32 << (hash & 0xF);
     let bitmap = RawWord::hamt_bitmap(hdr);
     if (bitmap & bit) == 0 {
         return None;
@@ -66,7 +68,7 @@ pub fn hamt_get<'a, 'turn>(
             None
         };
     }
-    hamt_get_deeper(read, entry, key.raw(), hash, 5).map(BrandWord::from_raw_unchecked_brand)
+    hamt_get_deeper(read, entry, key.raw(), hash, 4).map(BrandWord::from_raw_unchecked_brand)
 }
 
 #[inline(never)]
@@ -74,7 +76,7 @@ fn hamt_get_deeper(
     read: &TurnRead<'_, '_>,
     mut node: RawWord,
     target_key: RawWord,
-    hash: u32,
+    hash: u64,
     mut shift: u32,
 ) -> Option<RawWord> {
     loop {
@@ -103,7 +105,7 @@ fn hamt_get_deeper(
             }
             return None;
         }
-        let bit = 1u32 << (hash.unbounded_shr(shift) & 0x1F);
+        let bit = 1u32 << (hash.unbounded_shr(shift) & 0xF);
         let bitmap = RawWord::hamt_bitmap(hdr);
         if (bitmap & bit) == 0 {
             return None;
@@ -122,11 +124,22 @@ fn hamt_get_deeper(
             };
         }
         node = entry;
-        shift += 5;
-        if shift > 35 {
+        shift += 4;
+        if shift >= 64 {
             return None;
         }
     }
+}
+
+/// OTP's map hash (`erts_map_hash`) of an immediate key, which needs no heap: the hash
+/// that places it in a large map. `None` for keys OTP stores boxed.
+pub fn immediate_key_hash(key: RawWord) -> Option<u64> {
+    crate::etf_wire::otp_immediate_key_hash(key)
+}
+
+/// OTP's map hash of a byte-aligned binary key with these bytes.
+pub fn binary_key_hash(bytes: &[u8]) -> u64 {
+    crate::etf_wire::otp_binary_key_hash(bytes)
 }
 
 /// HAMT lookup inside a `HeapMut` (supports `Young`, `Old`, `Literal`, and `OverflowScratch`).
@@ -135,7 +148,7 @@ pub fn hamt_get_in_heap(
     map_raw: RawWord,
     target_key: RawWord,
 ) -> Result<RawWord, HeapErr> {
-    let hash = crate::etf_wire::etf_term_hash32(heap, target_key);
+    let hash = crate::etf_wire::otp_map_hash(heap, target_key);
     hamt_get_in_heap_with_hash(heap, map_raw, target_key, hash)
 }
 
@@ -152,7 +165,7 @@ pub fn hamt_get_in_heap_with_hash(
     heap: &HeapMut<'_>,
     mut node: RawWord,
     target_key: RawWord,
-    hash: u32,
+    hash: u64,
 ) -> Result<RawWord, HeapErr> {
     let mut shift = 0u32;
     loop {
@@ -181,7 +194,7 @@ pub fn hamt_get_in_heap_with_hash(
             }
             return Err(HeapErr::BadKey);
         }
-        let bit = 1u32 << (hash.unbounded_shr(shift) & 0x1F);
+        let bit = 1u32 << (hash.unbounded_shr(shift) & 0xF);
         let bitmap = RawWord::hamt_bitmap(hdr);
         if (bitmap & bit) == 0 {
             return Err(HeapErr::BadKey);
@@ -203,8 +216,8 @@ pub fn hamt_get_in_heap_with_hash(
             };
         }
         node = entry;
-        shift += 5;
-        if shift > 35 {
+        shift += 4;
+        if shift >= 64 {
             return Err(HeapErr::BadKey);
         }
     }
@@ -222,7 +235,7 @@ pub fn hamt_insert_raw(
     key: RawWord,
     val: RawWord,
 ) -> Result<RawWord, HeapErr> {
-    let hash = crate::etf_wire::etf_term_hash32(heap, key);
+    let hash = crate::etf_wire::otp_map_hash(heap, key);
     let (new_root, _) = hamt_insert_rec(heap, root, key, val, hash, 0, None)?;
     Ok(new_root)
 }
@@ -233,7 +246,7 @@ pub fn hamt_insert_with_custom_hash_raw(
     root: RawWord,
     key: RawWord,
     val: RawWord,
-    custom_hash: u32,
+    custom_hash: u64,
 ) -> Result<RawWord, HeapErr> {
     let (new_root, _) = hamt_insert_rec(heap, root, key, val, custom_hash, 0, Some(custom_hash))?;
     Ok(new_root)
@@ -341,9 +354,9 @@ fn hamt_insert_rec(
     node: RawWord,
     key: RawWord,
     val: RawWord,
-    hash: u32,
+    hash: u64,
     shift: u32,
-    forced_leaf_hash: Option<u32>,
+    forced_leaf_hash: Option<u64>,
 ) -> Result<(RawWord, bool), HeapErr> {
     let (hdr, children) = {
         let Some(tail) = heap.object_tail(node, TAG_BOXED) else {
@@ -378,7 +391,7 @@ fn hamt_insert_rec(
 
     let bitmap = RawWord::hamt_bitmap(hdr);
     let prev_count_hint = ((hdr >> 9) & 0x7F_FFFF) as u32;
-    let bit = 1u32 << (hash.unbounded_shr(shift) & 0x1F);
+    let bit = 1u32 << (hash.unbounded_shr(shift) & 0xF);
     let slot = (bitmap & (bit - 1)).count_ones() as usize;
 
     if (bitmap & bit) == 0 {
@@ -409,8 +422,8 @@ fn hamt_insert_rec(
             ));
         }
         let old_hash =
-            forced_leaf_hash.unwrap_or_else(|| crate::etf_wire::etf_term_hash32(heap, old_k));
-        let sub = merge_two_leaves(heap, old_k, old_v, old_hash, key, val, hash, shift + 5);
+            forced_leaf_hash.unwrap_or_else(|| crate::etf_wire::otp_map_hash(heap, old_k));
+        let sub = merge_two_leaves(heap, old_k, old_v, old_hash, key, val, hash, shift + 4);
         let mut next_children = children;
         next_children[slot] = sub;
         let next_count = prev_count_hint.saturating_add(1);
@@ -421,7 +434,7 @@ fn hamt_insert_rec(
     }
 
     let (new_child, inserted) =
-        hamt_insert_rec(heap, existing, key, val, hash, shift + 5, forced_leaf_hash)?;
+        hamt_insert_rec(heap, existing, key, val, hash, shift + 4, forced_leaf_hash)?;
     let mut next_children = children;
     next_children[slot] = new_child;
     let next_count = if inserted {
@@ -440,21 +453,22 @@ fn merge_two_leaves(
     heap: &mut HeapMut<'_>,
     k1: RawWord,
     v1: RawWord,
-    h1: u32,
+    h1: u64,
     k2: RawWord,
     v2: RawWord,
-    h2: u32,
+    h2: u64,
     shift: u32,
 ) -> RawWord {
-    if shift >= 30 && ((h1 >> 30) & 0x3) == ((h2 >> 30) & 0x3) {
+    // All 16 levels of a 64-bit hash agree: OTP keeps the pair in a collision node.
+    if shift >= 64 {
         let l1 = heap.alloc_cons(k1, v1);
         let l2 = heap.alloc_cons(k2, v2);
         return alloc_hamt_collision_node(heap, &[l1, l2]);
     }
-    let idx1 = h1.unbounded_shr(shift) & 0x1F;
-    let idx2 = h2.unbounded_shr(shift) & 0x1F;
+    let idx1 = h1.unbounded_shr(shift) & 0xF;
+    let idx2 = h2.unbounded_shr(shift) & 0xF;
     if idx1 == idx2 {
-        let child = merge_two_leaves(heap, k1, v1, h1, k2, v2, h2, shift + 5);
+        let child = merge_two_leaves(heap, k1, v1, h1, k2, v2, h2, shift + 4);
         return alloc_hamt_bitmap_node(heap, 2, 1u32 << idx1, &[child]);
     }
     let l1 = heap.alloc_cons(k1, v1);

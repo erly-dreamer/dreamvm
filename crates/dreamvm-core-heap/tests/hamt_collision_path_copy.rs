@@ -23,7 +23,7 @@ fn synthetic_4096_key_full_32bit_hash_collision_path_copy_and_gc_promotion() {
 
     {
         const ENTRIES: usize = 4096;
-        const COLLISION_HASH: u32 = 0xCAFE_BABE;
+        const COLLISION_HASH: u64 = 0xCAFE_BABE_DEAD_BEEF;
 
         // Start with tight Young capacity so OverflowScratch spill + Minor GC promotion are exercised.
         let mut owner = RegionOwner::with_capacity(256, 512);
@@ -150,17 +150,18 @@ fn partial_hash_prefix_collisions_across_depths_and_flatmap_promotion_survive_ov
         // Small Young heap (32 words) forces `OverflowScratch` spill during map promotion.
         let mut owner = RegionOwner::with_capacity(32, 256);
 
-        // 1. Multi-depth hash prefix collisions (level 0, level 3, level 6, full 32-bit collision)
+        // 1. Multi-depth hash prefix collisions (level 0, level 1, level 4, level 15, and a full
+        //    64-bit collision)
         let (mut root, ov1) = owner
             .with_heap_mut(|heap| {
                 let mut h = alloc_empty_hamt_raw(heap);
                 let cases = [
-                    (1i64, 0x0000_0001u32),
-                    (2, 0x0000_0021),
-                    (3, 0x0001_0001),
-                    (4, 0x4001_0001),
-                    (5, 0x8001_0001),
-                    (6, 0x8001_0001),
+                    (1i64, 0x0000_0000_0000_0001u64),
+                    (2, 0x0000_0000_0000_0021),
+                    (3, 0x0000_0000_0001_0001),
+                    (4, 0x4000_0000_0001_0001),
+                    (5, 0x8000_0000_0001_0001),
+                    (6, 0x8000_0000_0001_0001),
                 ];
                 for &(k, hash) in &cases {
                     let val = heap.alloc_tuple2(RawWord::small(k), RawWord::small(k * 100));
@@ -190,7 +191,7 @@ fn partial_hash_prefix_collisions_across_depths_and_flatmap_promotion_survive_ov
                     heap,
                     check_roots[0],
                     RawWord::small(6),
-                    0x8001_0001,
+                    0x8000_0000_0001_0001,
                 )
                 .unwrap();
                 assert_ne!(got, check_roots[1]); // Independent boxed tuples have distinct addresses

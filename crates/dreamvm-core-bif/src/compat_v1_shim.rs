@@ -43,7 +43,7 @@ use dreamvm_core_heap::compare::{
 use dreamvm_core_heap::flatmap::{
     MAX_FLATMAP_ARITY, alloc_flatmap_pairs_raw, alloc_flatmap_with_descriptor_raw,
 };
-use dreamvm_core_heap::hamt::{alloc_empty_hamt_raw, map_put_raw};
+use dreamvm_core_heap::hamt::map_put_raw;
 use dreamvm_core_heap::origin_alloc::{Binary, OriginAlloc};
 use dreamvm_core_heap::region::{
     BinBacking, HeaderLayout, HeapErr, HeapMut, OffHeapBinTable, OverflowScratch, RegionOwner,
@@ -1734,7 +1734,7 @@ impl<'call> CompatTermRef<'call> {
     pub fn try_map_get(self, key: CompatTermRef<'_>) -> Option<Option<CompatTermRef<'call>>> {
         if self.same_frame(key) || is_immediate_word(key.raw) {
             let st = self.frame.state.borrow();
-            let val_opt = map_lookup_in_heap(&st.heap, st.atoms, self.raw, key.raw)?;
+            let val_opt = map_lookup_in_heap(&st.heap, self.raw, key.raw)?;
             return Some(val_opt.map(|raw| CompatTermRef {
                 frame: self.frame,
                 raw,
@@ -4243,83 +4243,10 @@ fn extract_unaligned_whole_bytes(
 }
 
 fn collect_map_pairs_in_heap(heap: &HeapMut<'_>, map: RawWord) -> Option<Vec<(RawWord, RawWord)>> {
-    let tail = heap.object_tail(map, TAG_BOXED)?;
-    let hdr = tail.first()?.0;
-    match hdr & HDR_SUBTAG_MASK {
-        HDR_FLATMAP => {
-            let arity = RawWord::header_payload(hdr);
-            if arity == 0 {
-                return Some(Vec::new());
-            }
-            if arity > MAX_FLATMAP_ARITY {
-                return None;
-            }
-            let kt_word = *tail.get(1)?;
-            let kt_tail = heap.object_tail(kt_word, TAG_BOXED)?;
-            let kt_hdr = kt_tail.first()?.0;
-            if (kt_hdr & HDR_SUBTAG_MASK) != HDR_KEY_TUPLE {
-                return None;
-            }
-            let keys = kt_tail.get(1..1 + arity)?;
-            let vals = tail.get(2..2 + arity)?;
-            let mut out = Vec::with_capacity(arity);
-            for (&k, &v) in keys.iter().zip(vals.iter()) {
-                out.push((k, v));
-            }
-            Some(out)
-        }
-        HDR_HAMT_NODE => {
-            let mut out = Vec::new();
-            let mut stack = vec![map];
-            while let Some(node) = stack.pop() {
-                let ns = heap.object_tail(node, TAG_BOXED)?;
-                let nhdr = ns.first()?.0;
-                if (nhdr & HDR_SUBTAG_MASK) != HDR_HAMT_NODE {
-                    return None;
-                }
-                let len = RawWord::hamt_child_len(nhdr);
-                let children = ns.get(1..1 + len)?;
-                for &c in children {
-                    if is_cons_word(c) {
-                        let kv = heap.object_tail(c, TAG_CONS)?.get(..2)?;
-                        let &[k, v] = kv else {
-                            return None;
-                        };
-                        out.push((k, v));
-                    } else {
-                        stack.push(c);
-                    }
-                }
-            }
-            Some(out)
-        }
-        _ => None,
-    }
+    dreamvm_core_heap::etf_wire::collect_map_pairs_iter(heap, map)
 }
 
-fn hamt_key_hash_in_heap(heap: &HeapMut<'_>, atoms: &AtomTable, key: RawWord) -> Option<u32> {
-    if is_immediate_word(key) {
-        return Some(key.phash2_mix32());
-    }
-    atoms
-        .with_read_slice(|atom_slice| {
-            let src = CompatHashSource {
-                heap,
-                atoms: atom_slice,
-                root: key,
-            };
-            make_hash2(&src)
-        })
-        .ok()
-        .map(|o| o.hash)
-}
-
-fn map_lookup_in_heap(
-    heap: &HeapMut<'_>,
-    atoms: &AtomTable,
-    map: RawWord,
-    key: RawWord,
-) -> Option<Option<RawWord>> {
+fn map_lookup_in_heap(heap: &HeapMut<'_>, map: RawWord, key: RawWord) -> Option<Option<RawWord>> {
     let tail = heap.object_tail(map, TAG_BOXED)?;
     let hdr = tail.first()?.0;
     match hdr & HDR_SUBTAG_MASK {
@@ -4342,189 +4269,10 @@ fn map_lookup_in_heap(
             }
             Some(None)
         }
-        HDR_HAMT_NODE => {
-            let Some(hash) = hamt_key_hash_in_heap(heap, atoms, key) else {
-                return Some(None);
-            };
-            let mut node = map;
-            let mut shift = 0u32;
-            loop {
-                let n_tail = heap.object_tail(node, TAG_BOXED)?;
-                let nhdr = n_tail.first()?.0;
-                if (nhdr & HDR_SUBTAG_MASK) != HDR_HAMT_NODE {
-                    return None;
-                }
-                if RawWord::is_hamt_collision(nhdr) {
-                    let len = RawWord::hamt_child_len(nhdr);
-                    let pairs = n_tail.get(1..1 + len)?;
-                    for &leaf in pairs {
-                        let kv = heap.object_tail(leaf, TAG_CONS)?.get(..2)?;
-                        let &[lk, lv] = kv else {
-                            return None;
-                        };
-                        if beam_eq_exact_in_heap(heap, lk, key) {
-                            return Some(Some(lv));
-                        }
-                    }
-                    return Some(None);
-                }
-                let bit = 1u32 << (hash.unbounded_shr(shift) & 0x1F);
-                let bitmap = RawWord::hamt_bitmap(nhdr);
-                if (bitmap & bit) == 0 {
-                    return Some(None);
-                }
-                let slot = (bitmap & (bit - 1)).count_ones() as usize;
-                let entry = *n_tail.get(1 + slot)?;
-                if is_cons_word(entry) {
-                    let kv = heap.object_tail(entry, TAG_CONS)?.get(..2)?;
-                    let &[lk, lv] = kv else {
-                        return None;
-                    };
-                    return if beam_eq_exact_in_heap(heap, lk, key) {
-                        Some(Some(lv))
-                    } else {
-                        Some(None)
-                    };
-                }
-                node = entry;
-                shift += 5;
-                if shift > 35 {
-                    return Some(None);
-                }
-            }
-        }
+        // One trie layout and hash for every large map: core-heap's OTP `HAMT`.
+        HDR_HAMT_NODE => Some(dreamvm_core_heap::hamt::hamt_get_in_heap(heap, map, key).ok()),
         _ => None,
     }
-}
-
-fn alloc_hamt_bitmap_in_heap(
-    heap: &mut HeapMut<'_>,
-    count_hint: u32,
-    bitmap: u32,
-    slots: &[RawWord],
-) -> RawWord {
-    let any_ov = slots.iter().any(|w| (w.0 & TAG_MASK) == TAG_OVERFLOW);
-    let total = 1 + slots.len();
-    let top = heap.young_top;
-    if !any_ov
-        && let Some(end) = top.checked_add(total)
-        && let Some(dst) = heap.young.get_mut(top..end)
-        && let Some((hdr_slot, body_slots)) = dst.split_first_mut()
-        && body_slots.len() == slots.len()
-    {
-        *hdr_slot = RawWord::hamt_bitmap_header(count_hint, bitmap);
-        for (d, s) in body_slots.iter_mut().zip(slots.iter()) {
-            *d = *s;
-        }
-        heap.young_top = end;
-        return RawWord::direct(TAG_BOXED, SPACE_YOUNG, top);
-    }
-    heap.overflow_mut()
-        .alloc_hamt_bitmap(count_hint, bitmap, slots)
-}
-
-fn alloc_hamt_collision_in_heap(heap: &mut HeapMut<'_>, leaves: &[RawWord]) -> RawWord {
-    let any_ov = leaves.iter().any(|w| (w.0 & TAG_MASK) == TAG_OVERFLOW);
-    let total = 1 + leaves.len();
-    let top = heap.young_top;
-    if !any_ov
-        && let Some(end) = top.checked_add(total)
-        && let Some(dst) = heap.young.get_mut(top..end)
-        && let Some((hdr_slot, body_slots)) = dst.split_first_mut()
-        && body_slots.len() == leaves.len()
-    {
-        *hdr_slot = RawWord::hamt_collision_header(leaves.len());
-        for (d, s) in body_slots.iter_mut().zip(leaves.iter()) {
-            *d = *s;
-        }
-        heap.young_top = end;
-        return RawWord::direct(TAG_BOXED, SPACE_YOUNG, top);
-    }
-    heap.overflow_mut().alloc_hamt_collision(leaves)
-}
-
-enum HamtBuildWork {
-    Partition {
-        entries: Vec<(RawWord, RawWord, u32)>,
-        shift: u32,
-    },
-    Assemble {
-        count_hint: u32,
-        bitmap: u32,
-        child_count: usize,
-    },
-}
-
-fn build_hamt_from_hashed_entries(
-    heap: &mut HeapMut<'_>,
-    entries: Vec<(RawWord, RawWord, u32)>,
-) -> Result<RawWord, CompatBuildErr> {
-    if entries.is_empty() {
-        return Ok(alloc_empty_hamt_raw(heap));
-    }
-    let mut work = vec![HamtBuildWork::Partition { entries, shift: 0 }];
-    let mut built: Vec<RawWord> = Vec::new();
-    while let Some(step) = work.pop() {
-        match step {
-            HamtBuildWork::Partition { entries, shift } => {
-                if shift > 0
-                    && entries.len() == 1
-                    && let Some(&(k, v, _)) = entries.first()
-                {
-                    built.push(heap.alloc_cons(k, v));
-                    continue;
-                }
-                if shift >= 35 {
-                    let mut leaves = Vec::with_capacity(entries.len());
-                    for (k, v, _) in entries {
-                        leaves.push(heap.alloc_cons(k, v));
-                    }
-                    built.push(alloc_hamt_collision_in_heap(heap, &leaves));
-                    continue;
-                }
-                let count_hint = entries.len() as u32;
-                let mut buckets: [Vec<(RawWord, RawWord, u32)>; 32] =
-                    core::array::from_fn(|_| Vec::new());
-                for (k, v, h) in entries {
-                    let b_idx = (h.unbounded_shr(shift) & 0x1F) as usize;
-                    if let Some(b) = buckets.get_mut(b_idx) {
-                        b.push((k, v, h));
-                    }
-                }
-                let mut bitmap = 0u32;
-                let mut non_empty = Vec::new();
-                for (bit_idx, b) in buckets.into_iter().enumerate() {
-                    if !b.is_empty() {
-                        bitmap |= 1u32 << (bit_idx as u32);
-                        non_empty.push(b);
-                    }
-                }
-                work.push(HamtBuildWork::Assemble {
-                    count_hint,
-                    bitmap,
-                    child_count: non_empty.len(),
-                });
-                for b in non_empty.into_iter().rev() {
-                    work.push(HamtBuildWork::Partition {
-                        entries: b,
-                        shift: shift + 5,
-                    });
-                }
-            }
-            HamtBuildWork::Assemble {
-                count_hint,
-                bitmap,
-                child_count,
-            } => {
-                let mut slots = vec![RawWord::nil(); child_count];
-                for slot in slots.iter_mut().rev() {
-                    *slot = built.pop().ok_or(CompatBuildErr::BadArg)?;
-                }
-                built.push(alloc_hamt_bitmap_in_heap(heap, count_hint, bitmap, &slots));
-            }
-        }
-    }
-    built.pop().ok_or(CompatBuildErr::BadArg)
 }
 
 fn build_map_from_unique_pairs(
@@ -4582,12 +4330,12 @@ fn build_map_from_unique_pairs(
         );
     }
 
-    let mut hashed = Vec::with_capacity(pairs.len());
+    let mut map = dreamvm_core_heap::hamt::alloc_empty_hamt_raw(heap);
     for (k, v) in pairs {
-        let h = hamt_key_hash_in_heap(heap, atoms, k).ok_or(CompatBuildErr::BadArg)?;
-        hashed.push((k, v, h));
+        map = dreamvm_core_heap::hamt::hamt_insert_raw(heap, map, k, v)
+            .map_err(|_| CompatBuildErr::BadArg)?;
     }
-    build_hamt_from_hashed_entries(heap, hashed)
+    Ok(map)
 }
 
 fn map_put_in_heap(

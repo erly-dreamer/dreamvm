@@ -34,7 +34,7 @@ use dreamvm_core_heap::compare::{
 use dreamvm_core_heap::flatmap::{
     MAX_FLATMAP_ARITY, alloc_flatmap_pairs_raw, alloc_flatmap_with_descriptor_raw,
 };
-use dreamvm_core_heap::hamt::{alloc_empty_hamt_raw, map_put_raw};
+use dreamvm_core_heap::hamt::map_put_raw;
 use dreamvm_core_heap::origin_alloc::{Binary, OriginAlloc};
 use dreamvm_core_heap::region::{
     BinBacking, DEFAULT_BIN_VHEAP_LIMIT, HeaderLayout, HeapErr, HeapMut, OffHeapBinTable,
@@ -43,10 +43,10 @@ use dreamvm_core_heap::region::{
 use dreamvm_core_word::{
     ATOM_BADARG, ATOM_ERROR, ATOM_FALSE, ATOM_OK, ATOM_TRUE, ATOM_UNDEFINED, AtomTable, BrandWord,
     CLOSURE_FLAG_EXT_FUN, EMPTY_TUPLE_RAW, HDR_BIG_INT, HDR_CLOSURE, HDR_COLD_HANDLE,
-    HDR_EXTERNAL_ID, HDR_FLATMAP, HDR_FLOAT, HDR_HAMT_NODE, HDR_HEAP_BIN, HDR_KEY_TUPLE,
-    HDR_LOCAL_REF, HDR_NATIVE_REC, HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK, HDR_TUPLE,
-    IMM_ATOM_TAG, IMM_BYTE_MASK, IMM_EMPTY_TUPLE_TAG, IMM_NIL_TAG, IMM_PID_TAG, IMM_PORT_TAG,
-    RawWord, SPACE_DETACHED, SPACE_LITERAL, SPACE_OLD, SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_MASK,
+    HDR_EXTERNAL_ID, HDR_FLATMAP, HDR_FLOAT, HDR_HAMT_NODE, HDR_HEAP_BIN, HDR_LOCAL_REF,
+    HDR_NATIVE_REC, HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK, HDR_TUPLE, IMM_ATOM_TAG,
+    IMM_BYTE_MASK, IMM_EMPTY_TUPLE_TAG, IMM_NIL_TAG, IMM_PID_TAG, IMM_PORT_TAG, RawWord,
+    SPACE_DETACHED, SPACE_LITERAL, SPACE_OLD, SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_MASK,
     TAG_OVERFLOW, TAG_SMALL, TAG_TUPLE,
 };
 use erly_term_hash::{
@@ -1168,8 +1168,7 @@ impl<'a> NifTerm<'a> {
     pub fn map_get(self, key: impl Encoder) -> NifResult<NifTerm<'a>> {
         let key_term = key.encode(self.env);
         let st = self.env.0.state.borrow();
-        let val = map_lookup_in_state(&st.heap, st.atoms, self.raw, key_term.raw)?
-            .ok_or(NifError::BadArg)?;
+        let val = map_lookup_in_state(&st.heap, self.raw, key_term.raw)?.ok_or(NifError::BadArg)?;
         Ok(NifTerm {
             env: self.env,
             raw: val,
@@ -1273,83 +1272,11 @@ fn collect_map_pairs_in_heap(
     heap: &HeapMut<'_>,
     map: RawWord,
 ) -> NifResult<Vec<(RawWord, RawWord)>> {
-    let tail = heap.object_tail(map, TAG_BOXED).ok_or(NifError::BadArg)?;
-    let &hdr_w = tail.first().ok_or(NifError::BadArg)?;
-    let hdr = hdr_w.0;
-    match hdr & HDR_SUBTAG_MASK {
-        HDR_FLATMAP => {
-            let arity = RawWord::header_payload(hdr);
-            if arity == 0 {
-                return Ok(Vec::new());
-            }
-            if arity > MAX_FLATMAP_ARITY {
-                return Err(NifError::BadArg);
-            }
-            let &kt_word = tail.get(1).ok_or(NifError::BadArg)?;
-            let kt_tail = heap
-                .object_tail(kt_word, TAG_BOXED)
-                .ok_or(NifError::BadArg)?;
-            let &kt_hdr = kt_tail.first().ok_or(NifError::BadArg)?;
-            if (kt_hdr.0 & HDR_SUBTAG_MASK) != HDR_KEY_TUPLE {
-                return Err(NifError::BadArg);
-            }
-            let keys = kt_tail.get(1..1 + arity).ok_or(NifError::BadArg)?;
-            let vals = tail.get(2..2 + arity).ok_or(NifError::BadArg)?;
-            let mut out = Vec::with_capacity(arity);
-            for (&k, &v) in keys.iter().zip(vals.iter()) {
-                out.push((k, v));
-            }
-            Ok(out)
-        }
-        HDR_HAMT_NODE => {
-            let mut out = Vec::new();
-            let mut stack = vec![map];
-            while let Some(node) = stack.pop() {
-                let ns = heap.object_tail(node, TAG_BOXED).ok_or(NifError::BadArg)?;
-                let &nhdr = ns.first().ok_or(NifError::BadArg)?;
-                if (nhdr.0 & HDR_SUBTAG_MASK) != HDR_HAMT_NODE {
-                    return Err(NifError::BadArg);
-                }
-                let len = RawWord::hamt_child_len(nhdr.0);
-                let children = ns.get(1..1 + len).ok_or(NifError::BadArg)?;
-                for &c in children {
-                    if is_cons_word(c) {
-                        let kv = heap
-                            .object_tail(c, TAG_CONS)
-                            .and_then(|s| s.get(..2))
-                            .ok_or(NifError::BadArg)?;
-                        out.push((kv[0], kv[1]));
-                    } else {
-                        stack.push(c);
-                    }
-                }
-            }
-            Ok(out)
-        }
-        _ => Err(NifError::BadArg),
-    }
-}
-
-fn hamt_key_hash_in_state(heap: &HeapMut<'_>, atoms: &AtomTable, key: RawWord) -> NifResult<u32> {
-    if is_immediate_word(key) {
-        return Ok(key.phash2_mix32());
-    }
-    atoms
-        .with_read_slice(|atom_slice| {
-            let src = NifHashSource {
-                heap,
-                atoms: atom_slice,
-                root: key,
-            };
-            make_hash2(&src)
-        })
-        .map(|o| o.hash)
-        .map_err(|_| NifError::BadArg)
+    dreamvm_core_heap::etf_wire::collect_map_pairs_iter(heap, map).ok_or(NifError::BadArg)
 }
 
 fn map_lookup_in_state(
     heap: &HeapMut<'_>,
-    atoms: &AtomTable,
     map: RawWord,
     key: RawWord,
 ) -> NifResult<Option<RawWord>> {
@@ -1377,188 +1304,10 @@ fn map_lookup_in_state(
             }
             Ok(None)
         }
-        HDR_HAMT_NODE => {
-            let hash = hamt_key_hash_in_state(heap, atoms, key)?;
-            let mut node = map;
-            let mut shift = 0u32;
-            loop {
-                let n_tail = heap.object_tail(node, TAG_BOXED).ok_or(NifError::BadArg)?;
-                let &nhdr_w = n_tail.first().ok_or(NifError::BadArg)?;
-                let nhdr = nhdr_w.0;
-                if (nhdr & HDR_SUBTAG_MASK) != HDR_HAMT_NODE {
-                    return Err(NifError::BadArg);
-                }
-                if RawWord::is_hamt_collision(nhdr) {
-                    let len = RawWord::hamt_child_len(nhdr);
-                    let pairs = n_tail.get(1..1 + len).ok_or(NifError::BadArg)?;
-                    for &leaf in pairs {
-                        let kv = heap
-                            .object_tail(leaf, TAG_CONS)
-                            .and_then(|s| s.get(..2))
-                            .ok_or(NifError::BadArg)?;
-                        if beam_eq_exact_in_heap(heap, kv[0], key) {
-                            return Ok(Some(kv[1]));
-                        }
-                    }
-                    return Ok(None);
-                }
-                let bit = 1u32 << (hash.unbounded_shr(shift) & 0x1F);
-                let bitmap = RawWord::hamt_bitmap(nhdr);
-                if (bitmap & bit) == 0 {
-                    return Ok(None);
-                }
-                let slot = (bitmap & (bit - 1)).count_ones() as usize;
-                let &entry = n_tail.get(1 + slot).ok_or(NifError::BadArg)?;
-                if is_cons_word(entry) {
-                    let kv = heap
-                        .object_tail(entry, TAG_CONS)
-                        .and_then(|s| s.get(..2))
-                        .ok_or(NifError::BadArg)?;
-                    return if beam_eq_exact_in_heap(heap, kv[0], key) {
-                        Ok(Some(kv[1]))
-                    } else {
-                        Ok(None)
-                    };
-                }
-                node = entry;
-                shift += 5;
-                if shift > 35 {
-                    return Ok(None);
-                }
-            }
-        }
+        // One trie layout and hash for every large map: core-heap's OTP `HAMT`.
+        HDR_HAMT_NODE => Ok(dreamvm_core_heap::hamt::hamt_get_in_heap(heap, map, key).ok()),
         _ => Err(NifError::BadArg),
     }
-}
-
-fn alloc_hamt_bitmap_in_heap(
-    heap: &mut HeapMut<'_>,
-    count_hint: u32,
-    bitmap: u32,
-    slots: &[RawWord],
-) -> RawWord {
-    let any_ov = slots.iter().any(|w| (w.0 & TAG_MASK) == TAG_OVERFLOW);
-    let total = 1 + slots.len();
-    let top = heap.young_top;
-    if !any_ov
-        && let Some(end) = top.checked_add(total)
-        && let Some(dst) = heap.young.get_mut(top..end)
-        && let Some((hdr_slot, body_slots)) = dst.split_first_mut()
-        && body_slots.len() == slots.len()
-    {
-        *hdr_slot = RawWord::hamt_bitmap_header(count_hint, bitmap);
-        for (d, s) in body_slots.iter_mut().zip(slots.iter()) {
-            *d = *s;
-        }
-        heap.young_top = end;
-        return RawWord::direct(TAG_BOXED, SPACE_YOUNG, top);
-    }
-    heap.overflow_mut()
-        .alloc_hamt_bitmap(count_hint, bitmap, slots)
-}
-
-fn alloc_hamt_collision_in_heap(heap: &mut HeapMut<'_>, leaves: &[RawWord]) -> RawWord {
-    let any_ov = leaves.iter().any(|w| (w.0 & TAG_MASK) == TAG_OVERFLOW);
-    let total = 1 + leaves.len();
-    let top = heap.young_top;
-    if !any_ov
-        && let Some(end) = top.checked_add(total)
-        && let Some(dst) = heap.young.get_mut(top..end)
-        && let Some((hdr_slot, body_slots)) = dst.split_first_mut()
-        && body_slots.len() == leaves.len()
-    {
-        *hdr_slot = RawWord::hamt_collision_header(leaves.len());
-        for (d, s) in body_slots.iter_mut().zip(leaves.iter()) {
-            *d = *s;
-        }
-        heap.young_top = end;
-        return RawWord::direct(TAG_BOXED, SPACE_YOUNG, top);
-    }
-    heap.overflow_mut().alloc_hamt_collision(leaves)
-}
-
-enum HamtBuildWork {
-    Partition {
-        entries: Vec<(RawWord, RawWord, u32)>,
-        shift: u32,
-    },
-    Assemble {
-        count_hint: u32,
-        bitmap: u32,
-        child_count: usize,
-    },
-}
-
-fn build_hamt_from_hashed_entries(
-    heap: &mut HeapMut<'_>,
-    entries: Vec<(RawWord, RawWord, u32)>,
-) -> NifResult<RawWord> {
-    if entries.is_empty() {
-        return Ok(alloc_empty_hamt_raw(heap));
-    }
-    let mut work = vec![HamtBuildWork::Partition { entries, shift: 0 }];
-    let mut built: Vec<RawWord> = Vec::new();
-    while let Some(step) = work.pop() {
-        match step {
-            HamtBuildWork::Partition { entries, shift } => {
-                if shift > 0
-                    && entries.len() == 1
-                    && let Some(&(k, v, _)) = entries.first()
-                {
-                    built.push(heap.alloc_cons(k, v));
-                    continue;
-                }
-                if shift >= 35 {
-                    let mut leaves = Vec::with_capacity(entries.len());
-                    for (k, v, _) in entries {
-                        leaves.push(heap.alloc_cons(k, v));
-                    }
-                    built.push(alloc_hamt_collision_in_heap(heap, &leaves));
-                    continue;
-                }
-                let count_hint = entries.len() as u32;
-                let mut buckets: [Vec<(RawWord, RawWord, u32)>; 32] =
-                    core::array::from_fn(|_| Vec::new());
-                for (k, v, h) in entries {
-                    let b_idx = (h.unbounded_shr(shift) & 0x1F) as usize;
-                    if let Some(b) = buckets.get_mut(b_idx) {
-                        b.push((k, v, h));
-                    }
-                }
-                let mut bitmap = 0u32;
-                let mut non_empty = Vec::new();
-                for (bit_idx, b) in buckets.into_iter().enumerate() {
-                    if !b.is_empty() {
-                        bitmap |= 1u32 << (bit_idx as u32);
-                        non_empty.push(b);
-                    }
-                }
-                work.push(HamtBuildWork::Assemble {
-                    count_hint,
-                    bitmap,
-                    child_count: non_empty.len(),
-                });
-                for b in non_empty.into_iter().rev() {
-                    work.push(HamtBuildWork::Partition {
-                        entries: b,
-                        shift: shift + 5,
-                    });
-                }
-            }
-            HamtBuildWork::Assemble {
-                count_hint,
-                bitmap,
-                child_count,
-            } => {
-                let mut slots = vec![RawWord::nil(); child_count];
-                for slot in slots.iter_mut().rev() {
-                    *slot = built.pop().ok_or(NifError::BadArg)?;
-                }
-                built.push(alloc_hamt_bitmap_in_heap(heap, count_hint, bitmap, &slots));
-            }
-        }
-    }
-    built.pop().ok_or(NifError::BadArg)
 }
 
 fn map_put_in_state(
@@ -1662,12 +1411,12 @@ fn build_map_from_unique_pairs(
             .map_err(NifError::from_heap_err);
     }
 
-    let mut hashed = Vec::with_capacity(pairs.len());
+    let mut map = dreamvm_core_heap::hamt::alloc_empty_hamt_raw(&mut st.heap);
     for (k, v) in pairs {
-        let h = hamt_key_hash_in_state(&st.heap, st.atoms, k)?;
-        hashed.push((k, v, h));
+        map = dreamvm_core_heap::hamt::hamt_insert_raw(&mut st.heap, map, k, v)
+            .map_err(NifError::from_heap_err)?;
     }
-    build_hamt_from_hashed_entries(&mut st.heap, hashed)
+    Ok(map)
 }
 
 impl NifError {

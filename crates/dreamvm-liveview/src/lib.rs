@@ -45,7 +45,9 @@ use dreamvm_native::__private::core_heap::binary::{
     BinView, ON_HEAP_BIN_LIMIT, alloc_binary_raw, read_binary,
 };
 use dreamvm_native::__private::core_heap::flatmap::{MAX_FLATMAP_ARITY, find_atom_key_fast};
-use dreamvm_native::__private::core_heap::hamt::{alloc_empty_hamt_raw, hamt_get, hamt_insert_raw};
+use dreamvm_native::__private::core_heap::hamt::{
+    alloc_empty_hamt_raw, binary_key_hash, hamt_get, hamt_insert_raw, immediate_key_hash,
+};
 use dreamvm_native::__private::core_heap::region::{
     OffHeapBinTable, TurnRead, compute_key_tuple_flags,
 };
@@ -454,7 +456,9 @@ fn hamt_lookup_atom_ov<'a>(
     mut node: RawWord,
     target_key: RawWord,
 ) -> Result<Option<RawWord>, ViewError> {
-    let hash = target_key.phash2_mix32();
+    let Some(hash) = immediate_key_hash(target_key) else {
+        return Ok(None);
+    };
     let mut shift = 0u32;
     let mut examined = 0usize;
     loop {
@@ -489,7 +493,7 @@ fn hamt_lookup_atom_ov<'a>(
             }
             return Ok(None);
         }
-        let bit = 1u32 << (hash.unbounded_shr(shift) & 0x1F);
+        let bit = 1u32 << (hash.unbounded_shr(shift) & 0xF);
         let bitmap = RawWord::hamt_bitmap(hdr);
         if (bitmap & bit) == 0 {
             return Ok(None);
@@ -508,8 +512,8 @@ fn hamt_lookup_atom_ov<'a>(
             return Ok((*k_w == target_key).then_some(*v_w));
         }
         node = entry;
-        shift += 5;
-        if shift > 35 {
+        shift += 4;
+        if shift >= 64 {
             return Ok(None);
         }
     }
@@ -744,30 +748,13 @@ impl<'a> CorePayload<'a> {
     }
 }
 
-fn binary_hamt_hash32(bytes: &[u8]) -> u32 {
-    let mut h: u64 = 0xCBF2_9CE4_8422_2325;
-    let mut mix_u64 = |v: u64| {
-        h ^= v;
-        h = h.wrapping_mul(0x0100_0000_01B3);
-    };
-    mix_u64((bytes.len() as u64) * 8);
-    let (chunks, rem) = bytes.as_chunks::<8>();
-    for chunk in chunks {
-        mix_u64(u64::from_le_bytes(*chunk));
-    }
-    for &b in rem {
-        mix_u64(u64::from(b));
-    }
-    ((h ^ (h >> 32)) as u32) | 1
-}
-
 fn hamt_lookup_binary_bounded<'a>(
     read: &'a TurnRead<'a, 'a>,
     overflow: &'a [RawWord],
     mut node: RawWord,
     needle: &[u8],
 ) -> Result<Option<RawWord>, ViewError> {
-    let hash = binary_hamt_hash32(needle);
+    let hash = binary_key_hash(needle);
     let mut shift = 0u32;
     let mut examined = 0usize;
     loop {
@@ -804,7 +791,7 @@ fn hamt_lookup_binary_bounded<'a>(
             }
             return Ok(None);
         }
-        let bit = 1u32 << (hash.unbounded_shr(shift) & 0x1F);
+        let bit = 1u32 << (hash.unbounded_shr(shift) & 0xF);
         let bitmap = RawWord::hamt_bitmap(hdr);
         if (bitmap & bit) == 0 {
             return Ok(None);
@@ -829,8 +816,8 @@ fn hamt_lookup_binary_bounded<'a>(
             };
         }
         node = entry;
-        shift += 5;
-        if shift > 35 {
+        shift += 4;
+        if shift >= 64 {
             return Ok(None);
         }
     }

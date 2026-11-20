@@ -204,6 +204,9 @@ pub enum EtfDecodeErr {
 
 /// Read-only view over either a `TurnRead<'_, '_>` (Young/Old/Literal/Detached)
 /// or an active `&HeapMut<'_>` (Young/Old/Literal + `TAG_OVERFLOW` scratch).
+mod otp_hash;
+pub(crate) use otp_hash::{otp_binary_key_hash, otp_immediate_key_hash, otp_map_hash};
+
 pub trait RawWordSource {
     fn read_tail(&self, word: RawWord, expected_tag: u64) -> Option<&[RawWord]>;
     fn read_bin_slice(&self, bin_id: u32, byte_len: usize) -> Option<&[u8]>;
@@ -799,24 +802,22 @@ pub fn collect_map_pairs_iter(
             Some(out)
         }
         HDR_HAMT_NODE => {
+            // OTP's iteration order (`hashmap_iterator_next`): depth first, slots ascending.
             let mut out = Vec::new();
             let mut stack = vec![map];
-            while let Some(node) = stack.pop() {
-                let ntail = src.read_tail(node, TAG_BOXED)?;
+            while let Some(entry) = stack.pop() {
+                if is_cons_like(entry) {
+                    let kv = src.read_tail(entry, TAG_CONS)?.get(..2)?;
+                    out.push((kv[0], kv[1]));
+                    continue;
+                }
+                let ntail = src.read_tail(entry, TAG_BOXED)?;
                 let nhdr = ntail.first()?.0;
                 if (nhdr & HDR_SUBTAG_MASK) != HDR_HAMT_NODE {
                     return None;
                 }
                 let child_len = RawWord::hamt_child_len(nhdr);
-                let children = ntail.get(1..1 + child_len)?;
-                for &child in children.iter().rev() {
-                    if is_cons_like(child) {
-                        let kv = src.read_tail(child, TAG_CONS)?.get(..2)?;
-                        out.push((kv[0], kv[1]));
-                    } else {
-                        stack.push(child);
-                    }
-                }
+                stack.extend(ntail.get(1..1 + child_len)?.iter().rev());
             }
             Some(out)
         }
@@ -4199,89 +4200,6 @@ fn finalize_decoded_map(
     }
 }
 
-/// Iterative 32-bit structural hash matching `RawWord::phash2_mix32()` on immediates.
-pub(crate) fn etf_term_hash32(src: &impl RawWordSource, root: RawWord) -> u32 {
-    if is_immediate_word(root) {
-        return root.phash2_mix32();
-    }
-    let mut h: u64 = 0xCBF2_9CE4_8422_2325;
-    let mut mix_u64 = |v: u64| {
-        h ^= v;
-        h = h.wrapping_mul(0x0100_0000_01B3);
-    };
-    let mut stack = vec![root];
-    while let Some(w) = stack.pop() {
-        if is_immediate_word(w) {
-            mix_u64(w.0);
-            continue;
-        }
-        if is_cons_like(w) {
-            mix_u64(TAG_CONS);
-            if let Some(pair) = src.read_tail(w, TAG_CONS).and_then(|s| s.get(..2)) {
-                stack.push(pair[1]);
-                stack.push(pair[0]);
-            }
-            continue;
-        }
-        if is_tuple_like(w) {
-            if let Some(tail) = src.read_tail(w, TAG_TUPLE)
-                && let Some(&hdr) = tail.first()
-            {
-                let arity = RawWord::header_payload(hdr.0);
-                mix_u64(hdr.0);
-                if let Some(elems) = tail.get(1..1 + arity) {
-                    for &e in elems.iter().rev() {
-                        stack.push(e);
-                    }
-                }
-            }
-            continue;
-        }
-        if let Some(f) = read_float_word(src, w) {
-            mix_u64(f.to_bits());
-            continue;
-        }
-        if let Some(IntView::Big(is_neg, limbs)) = as_int_view(src, w) {
-            mix_u64(u64::from(is_neg));
-            for limb in active_limb_slice(limbs) {
-                mix_u64(limb.0);
-            }
-            continue;
-        }
-        if let Some(bd) = read_bitstring_data(src, w) {
-            mix_u64(bd.bit_len as u64);
-            let (chunks, rem) = bd.bytes.as_slice().as_chunks::<8>();
-            for chunk in chunks {
-                mix_u64(u64::from_le_bytes(*chunk));
-            }
-            for &b in rem {
-                mix_u64(u64::from(b));
-            }
-            continue;
-        }
-        if let Some(mut pairs) = collect_map_pairs_iter(src, w) {
-            mix_u64(pairs.len() as u64);
-            if pairs.len() > 1 {
-                sort_pairs_iter(src, None, None, &mut pairs);
-            }
-            for (k, v) in pairs.into_iter().rev() {
-                stack.push(v);
-                stack.push(k);
-            }
-            continue;
-        }
-        if let Some(tail) = src.read_tail(w, TAG_BOXED)
-            && let Some(&hdr) = tail.first()
-        {
-            mix_u64(hdr.0);
-            if let Some(&w1) = tail.get(1) {
-                mix_u64(w1.0);
-            }
-        }
-    }
-    ((h ^ (h >> 32)) as u32) | 1
-}
-
 enum HamtBuildTask {
     Build {
         shift: u32,
@@ -4295,11 +4213,11 @@ enum HamtBuildTask {
     },
 }
 
-/// Builds a 32-way bitmap-compressed `HDR_HAMT_NODE` iteratively (`0` Rust recursion!).
+/// Builds OTP's 16-way bitmap-compressed `HDR_HAMT_NODE` iteratively (`0` Rust recursion!).
 fn build_hamt_iter(arena: &mut impl DecodeArena, pairs: &[(RawWord, RawWord)]) -> RawWord {
-    let mut entries: Vec<(u32, RawWord, RawWord)> = pairs
+    let mut entries: Vec<(u64, RawWord, RawWord)> = pairs
         .iter()
-        .map(|&(k, v)| (etf_term_hash32(arena, k), k, v))
+        .map(|&(k, v)| (otp_map_hash(arena, k), k, v))
         .collect();
 
     let mut tasks = vec![HamtBuildTask::Build {
@@ -4335,7 +4253,7 @@ fn build_hamt_iter(arena: &mut impl DecodeArena, pairs: &[(RawWord, RawWord)]) -
                     }
                     continue;
                 }
-                if shift >= 35 {
+                if shift >= 64 {
                     let mut leaves = Vec::with_capacity(end - start);
                     if let Some(slice) = entries.get(start..end) {
                         for &(_, k, v) in slice {
@@ -4346,16 +4264,16 @@ fn build_hamt_iter(arena: &mut impl DecodeArena, pairs: &[(RawWord, RawWord)]) -
                     continue;
                 }
                 if let Some(slice) = entries.get_mut(start..end) {
-                    slice.sort_unstable_by_key(|(h, _, _)| (h.unbounded_shr(shift)) & 0x1F);
+                    slice.sort_unstable_by_key(|(h, _, _)| (h.unbounded_shr(shift)) & 0xF);
                 }
-                let mut runs: Vec<(usize, usize)> = Vec::with_capacity(32);
+                let mut runs: Vec<(usize, usize)> = Vec::with_capacity(16);
                 let mut bitmap = 0u32;
                 let mut cursor = start;
                 while cursor < end {
                     let Some(&(h0, _, _)) = entries.get(cursor) else {
                         break;
                     };
-                    let bucket = (h0.unbounded_shr(shift)) & 0x1F;
+                    let bucket = (h0.unbounded_shr(shift)) & 0xF;
                     bitmap |= 1u32 << bucket;
                     let run_start = cursor;
                     cursor += 1;
@@ -4363,7 +4281,7 @@ fn build_hamt_iter(arena: &mut impl DecodeArena, pairs: &[(RawWord, RawWord)]) -
                         let Some(&(hc, _, _)) = entries.get(cursor) else {
                             break;
                         };
-                        if ((hc.unbounded_shr(shift)) & 0x1F) != bucket {
+                        if ((hc.unbounded_shr(shift)) & 0xF) != bucket {
                             break;
                         }
                         cursor += 1;
@@ -4377,7 +4295,7 @@ fn build_hamt_iter(arena: &mut impl DecodeArena, pairs: &[(RawWord, RawWord)]) -
                 });
                 for (rs, re) in runs.into_iter().rev() {
                     tasks.push(HamtBuildTask::Build {
-                        shift: shift + 5,
+                        shift: shift + 4,
                         start: rs,
                         end: re,
                     });

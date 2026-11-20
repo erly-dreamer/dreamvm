@@ -2228,72 +2228,8 @@ fn collect_map_pairs_in_heap(
     heap: &HeapMut<'_>,
     map: RawWord,
 ) -> Result<Vec<(RawWord, RawWord)>, BifErr> {
-    let Some(tail) = heap.object_tail(map, TAG_BOXED) else {
-        return Err(BifErr::BadMap);
-    };
-    let Some(&hdr_w) = tail.first() else {
-        return Err(BifErr::BadMap);
-    };
-    let hdr = hdr_w.0;
-    match hdr & HDR_SUBTAG_MASK {
-        HDR_FLATMAP => {
-            let arity = RawWord::header_payload(hdr);
-            if arity == 0 {
-                return Ok(Vec::new());
-            }
-            let Some(&kt_word) = tail.get(1) else {
-                return Err(BifErr::BadMap);
-            };
-            let Some(kt_tail) = heap.object_tail(kt_word, TAG_BOXED) else {
-                return Err(BifErr::BadMap);
-            };
-            let Some(&kt_hdr) = kt_tail.first() else {
-                return Err(BifErr::BadMap);
-            };
-            if (kt_hdr.0 & HDR_SUBTAG_MASK) != HDR_KEY_TUPLE
-                || RawWord::header_payload(kt_hdr.0) != arity
-            {
-                return Err(BifErr::BadMap);
-            }
-            let (Some(keys), Some(vals)) = (kt_tail.get(1..1 + arity), tail.get(2..2 + arity))
-            else {
-                return Err(BifErr::BadMap);
-            };
-            Ok(keys.iter().copied().zip(vals.iter().copied()).collect())
-        }
-        HDR_HAMT_NODE => {
-            let mut out = Vec::new();
-            let mut stack = vec![map];
-            while let Some(node) = stack.pop() {
-                let Some(ntail) = heap.object_tail(node, TAG_BOXED) else {
-                    return Err(BifErr::BadMap);
-                };
-                let Some(&nhdr) = ntail.first() else {
-                    return Err(BifErr::BadMap);
-                };
-                if (nhdr.0 & HDR_SUBTAG_MASK) != HDR_HAMT_NODE {
-                    return Err(BifErr::BadMap);
-                }
-                let len = RawWord::hamt_child_len(nhdr.0);
-                let Some(children) = ntail.get(1..1 + len) else {
-                    return Err(BifErr::BadMap);
-                };
-                for &c in children.iter().rev() {
-                    if is_cons_word(c) {
-                        let Some(kv) = heap.object_tail(c, TAG_CONS).and_then(|s| s.get(..2))
-                        else {
-                            return Err(BifErr::BadMap);
-                        };
-                        out.push((kv[0], kv[1]));
-                    } else {
-                        stack.push(c);
-                    }
-                }
-            }
-            Ok(out)
-        }
-        _ => Err(BifErr::BadMap),
-    }
+    // OTP's iteration order, shared with every other map reader.
+    dreamvm_core_heap::etf_wire::collect_map_pairs_iter(heap, map).ok_or(BifErr::BadMap)
 }
 
 #[derive(Clone, Copy)]
