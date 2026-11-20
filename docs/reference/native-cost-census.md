@@ -30,8 +30,8 @@ An abbreviated JSON row looks like this:
 }
 ```
 
-This row comes from the repository's checked `examples/native-extension`
-application; the full emitted row also carries the fields documented below.
+The row describes an application-linked `native_extension:add/2`
+registration; the full emitted row also carries the fields documented below.
 
 `module`, `function`, and `arity` form the BEAM MFA: the address BEAM code uses
 to call a function. A registration is the Rust declaration linked to that MFA.

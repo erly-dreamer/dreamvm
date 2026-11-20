@@ -30,8 +30,6 @@ separate stock Phoenix counterpart.
 | [embedded-rules](embedded-rules/) | A Cargo-embedded Erlang application with linked Rust functions and Async/Thread calls sharing pid, mailbox and dictionary. |
 | [embedded-elixir](embedded-elixir/) | Filesystem-backed Elixir calling a typed Rust service. |
 | [ported-nif](ported-nif/) | One unchanged Elixir wrapper on stock BEAM/Rustler and on dreamvm. |
-| [erlang-interop](erlang-interop/) | Erlang and a typed Rust service assembled with rebar3. |
-| [supervised-counter](supervised-counter/) | An Elixir supervisor restarts a Rust service called with `GenServer.call/2`. |
 | [gleam-service](gleam-service/) | A Gleam application starts, calls and stops an OTP-supervised Rust service. |
 | [interop-testing](interop-testing/) | Live source compilation plus committed `.beam` fixtures with OTP oracle results. |
 
