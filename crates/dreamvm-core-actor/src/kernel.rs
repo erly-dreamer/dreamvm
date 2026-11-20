@@ -1724,8 +1724,6 @@ impl PidSlotDirectory {
     ///
     /// Only VM-owned processes that OTP does not create through `erl_create_process`
     /// with a caller to fail (boot roots, `-on_load` owners, test fixtures) use this.
-    /// The native Rust process homes in `dreamvm-host-runtime` still call it until they
-    /// report [`Self::try_reserve_pid_round_robin`] failures through their SDK error.
     pub fn reserve_pid_round_robin(&self) -> (u16, RawWord, u32) {
         self.reserve_pid_on(self.next_round_robin_scheduler())
     }

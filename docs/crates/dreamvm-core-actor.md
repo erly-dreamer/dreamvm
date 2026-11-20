@@ -52,9 +52,8 @@ heap, and one causal message/monitor/link/alias contract.
   admission point for BEAM-visible spawns: one relaxed load and compare beside
   the existing live-count increment, undone when the table is full. The
   unchecked `reserve_pid_round_robin` / `reserve_pid_on` serve VM-owned
-  processes (boot roots, `-on_load` owners) and test fixtures; native Rust
-  process homes in `dreamvm-host-runtime` still use them until they report the
-  limit.
+  processes (boot roots, `-on_load` owners) and test fixtures; BEAM and native
+  Rust spawns use the checked path.
 - **Selective-receive mailbox and timer wheel (`MailboxQueue`, `LocalTimerWheel`).**
   `OriginAlloc<Processes>` mailbox queue with `MAILBOX_TOMBSTONE` removal and
   4-slot `RecvMarkerSlot` (`recv_mark` / `recv_set`) cursors, paired with a
