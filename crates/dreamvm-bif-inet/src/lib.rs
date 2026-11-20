@@ -11,7 +11,7 @@
 //!
 //! [`core_inet`] registers those native leaves in `CoreBifRegistration` backed
 //! by `SharedColdResourceTable` handles, nonblocking `socket2` descriptors, and
-//! [`CoreTrapIoDescriptor`] readiness parking (`0x67D`), while
+//! `CoreTrapIoDescriptor` readiness parking (`0x67D`), while
 //! [`resolver_identity`] derives the OS hostname and resolver domain in
 //! `inet_config:init/0` order for node-name startup.
 

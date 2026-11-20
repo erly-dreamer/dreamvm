@@ -1,168 +1,73 @@
 # dreamvm-bif-password
 
-Layer: 6 (see `crates/xtask/src/main.rs::layer_map`)
+Layer: 6 (see `crates/xtask/src/check_layers.rs`)
 
 ## Purpose
 
-This crate lets the standard `bcrypt_elixir` and `argon2_elixir` wrappers run
-without a C NIF. DREAM loads their Elixir modules normally, then replaces only
-the small native kernel behind these functions:
+`dreamvm-bif-password` backs the native NIF leaves of `bcrypt_elixir` and
+`argon2_elixir` in pure safe Rust on `dreamvm-core-bif` (`src/core_bifs.rs`),
+allowing Elixir applications to run standard Comeonin password hashing without
+loading C NIF shared objects:
 
 - `Elixir.Bcrypt.Base:gensalt_nif/3`, `hash_nif/2`, and `checkpass_nif/2`
 - `Elixir.Argon2.Base:hash_nif/10`, `verify_nif/3`, `error_nif/1`, and
   `encodedlen_nif/6`
 
-The rest of each package remains ordinary Elixir bytecode. Option handling,
-salt generation, and Comeonin integration therefore stay with the upstream
-libraries instead of being duplicated here.
+Option handling, salt generation, and higher-level wrapper APIs remain ordinary
+Elixir bytecode. `dreamvm-core-code` intercepts `@on_load` `erlang:load_nif/2`
+calls for `bcrypt_nif` and `argon2_nif` so both Elixir modules commit cleanly
+(ADR 0025).
 
-The crate also exposes synchronous Rust functions for Argon2id, bcrypt, and
-scrypt. Scrypt is a Rust API only; DREAM does not claim or invent a
-BEAM-package NIF contract for it.
-
-## Layer and dependencies
-
-The password algorithms are pure computation, but their BEAM adapters use the
-runtime's neutral native-trap seam so expensive work does not occupy a BEAM
-scheduler. The crate depends on:
-
-- `dreamvm-term` (layer 4) for BEAM terms
-- `dreamvm-error`, `dreamvm-bif-traits`, and `dreamvm-resources` (layer 5)
-- `dreamvm-bif-macro` for the `#[bif]` registrations
-- `argon2`, `bcrypt`, `scrypt`, and `password-hash` for the algorithms
-
-It performs no I/O other than the entropy used by the direct Rust hashing
-helpers when they generate a salt.
+The crate also exports synchronous Rust primitives (`hash_argon2id`,
+`verify_argon2id`, `hash_bcrypt`, `verify_bcrypt`, `hash_scrypt`,
+`verify_scrypt`, `PasswordError`). Scrypt is a Rust-only helper; no BEAM NIF
+surface is registered for it. PBKDF2 belongs to
+[`dreamvm-bif-crypto`](dreamvm-bif-crypto.md).
 
 ## Compatibility contract
 
-The intercepted surface is pinned to `bcrypt_elixir` 3.3.2 and
-`argon2_elixir` 4.1.3. Its argument types, return shapes, and error codes come
-from the packages' Elixir stubs and C sources, not from a DREAM-specific API.
+The NIF contract is pinned to `bcrypt_elixir` 3.3.2 and `argon2_elixir` 4.1.3:
 
-### bcrypt_elixir 3.3.2
+- **bcrypt_elixir**: `gensalt_nif/3` formats a 16-byte binary salt, cost, and
+  `$a`/`$b` revision into a 29-byte salt binary; `hash_nif/2` and
+  `checkpass_nif/2` accept Latin-1 charlists (preserving the C NIF's
+  `enif_get_string` fixed-buffer truncation to 255 password bytes, 29 salt
+  bytes, and 60 hash bytes) and return the 60-byte hash binary or `0`/`-1`.
+- **argon2_elixir**: `hash_nif/10` supports Argon2d (`0`), Argon2i (`1`), and
+  Argon2id (`2`), computing the KDF once for both raw lowercase hex and PHC
+  output; `verify_nif/3` truncates encoded charlists at 1023 bytes and returns
+  `0`, `-35` (mismatch), or reference Argon2 error codes; `error_nif/1` maps
+  error codes to charlists; and `encodedlen_nif/6` matches `argon2_encodedlen`
+  including the trailing C NUL byte.
 
-- `gensalt_nif/3` accepts a 16-byte binary salt, an unsigned cost, and the
-  integer value of `$a` or `$b`. It returns the 29-byte bcrypt salt binary.
-- `hash_nif/2` accepts LATIN-1 charlists for the password and salt and returns
-  the 60-byte hash binary.
-- `checkpass_nif/2` accepts LATIN-1 charlists and returns `0` for a match or
-  `-1` otherwise.
+### Intentional differences from C memory behavior
 
-The package checks `enif_get_string` in a way that treats its negative
-"buffer too small" result as success. DREAM therefore preserves the resulting
-truncation to 255 password bytes, 29 salt bytes, and 60 stored-hash bytes.
-Valid values with trailing bytes are accepted after truncation. This is odd,
-but changing it to the more intuitive `badarg` would break the executable
-package contract.
+- Unused elements in `hash_nif/10`'s `{RawHex, Encoded}` tuple return `[]`
+  instead of exposing uninitialized C stack bytes.
+- RustCrypto `argon2` 0.5 supports Argon2 versions `0x10` (16) and `0x13` (19);
+  other direct-stub version integers return `-26` (tracked in
+  [`docs/process/backlog.md`](../process/backlog.md)).
 
-### argon2_elixir 4.1.3
+## Dependencies
 
-- `hash_nif/10` accepts the package's time, memory-exponent, parallelism,
-  password, salt, format, hash-length, encoded-length, type, and version
-  values. It returns `{RawHex, Encoded}` as charlists or a reference error
-  code. Types `0`, `1`, and `2` select Argon2d, Argon2i, and Argon2id.
-- `verify_nif/3` returns `0` for a match, `-35` for a mismatch, and the
-  corresponding reference error for malformed input. The explicit type must
-  agree with the PHC identifier; an invalid type returns `-26`.
-- `error_nif/1` turns a reference error code into a charlist.
-- `encodedlen_nif/6` includes the trailing C NUL in the required buffer size,
-  just like `argon2_encodedlen`.
+- `dreamvm-core-word` (layer 4), `dreamvm-core-heap` (layer 5), and
+  `dreamvm-core-bif` (layer 5): term words, region builders, and
+  `CoreBifRegistration`.
+- `argon2`, `bcrypt`, `scrypt`, `password-hash`, `base64`, and `inventory`.
 
-Argon2 verification has the same fixed-buffer behavior: encoded charlists are
-truncated to 1023 bytes before parsing. Invalid list structure still raises
-`badarg`; malformed or truncated PHC content returns the reference decoding
-code.
+The crate carries `#![forbid(unsafe_code)]` via workspace lints and performs no
+I/O other than OS entropy when generating salts in the Rust helper API.
 
-The Argon2 hash path computes the KDF once. It uses that raw output both for
-the optional hexadecimal result and for the PHC value, avoiding a second
-`hash_password` call.
+## Verification
 
-## Rust API
+- Unit tests in `argon2id.rs`, `bcrypt.rs`, `scrypt.rs`, and `nif.rs` verify
+  known-answer vectors, fixed-buffer truncation, error codes, and encoded-length
+  formulas.
+- Dual-engine OTP 29 differential tests in `dreamvm-core-jit`
+  (`wave4_peripheral_bifs_otp29`) verify the registered `CoreBifRegistration`
+  entries across interpreter and Cranelift JIT execution.
 
-The direct functions are ordinary synchronous Rust calls:
-
-- `hash_argon2id` and `verify_argon2id`
-- `hash_bcrypt` and `verify_bcrypt`
-- `hash_scrypt` and `verify_scrypt`
-
-They return `PasswordError` for invalid hashes, invalid parameters, or failed
-computation. Callers that use these functions directly choose their own
-threading policy. Verification uses the constant-time comparison supplied by
-the underlying crates.
-
-## BEAM scheduling
-
-The package-facing functions follow the scheduling flags in the original NIFs:
-
-- bcrypt `hash_nif/2` and `checkpass_nif/2` run as blocking native traps;
-- Argon2 `hash_nif/10` and `verify_nif/3` run as blocking native traps;
-- salt formatting, encoded-length calculation, and error-message lookup remain
-  synchronous because they do not perform password work.
-
-Inputs are copied into owned Rust values before the worker handoff. The worker
-publishes owned output, and the parked process builds BEAM terms only when it
-resumes with its region installed. Dropping the process's pending trap cancels
-queued work and discards output from a calculation that was already running.
-The underlying password calls are not interruptible mid-KDF, so cancellation is
-checked immediately before and after each call. Argon2 output and memory-block
-buffers are reserved fallibly before initialization; allocation failure returns
-the package's `-22` error rather than entering an infallible allocation path.
-
-Tokio blocking submissions have a per-VM admission bound. The no-runtime
-fallback has a fixed worker set and bounded queue. Either path reports
-`error:system_limit` when it cannot admit more work; it never falls back to
-running a hash on a scheduler thread.
-
-Direct off-slot calls, used by focused Rust tests and native re-entry, stay
-synchronous. The neutral trap helper asserts that this fallback is not reached
-while a scheduler VM state is installed without its required pid attribution.
-
-## Dispatch and module loading
-
-The package-facing kernels register through lexical `dreamvm-bif-traits`
-inventory without a term-storage feature selector. The provider reads binary, integer, and bounded LATIN-1 list
-arguments from call-local resident projections. Heavy operations copy plain
-host bytes before worker admission and return typed resume recipes; no owning
-`BifFn` registry, `[Term]` shim, off-slot term bridge, or module selector
-remains. The lexical BIF inventory handles external and `apply` calls, while
-IR lowering replaces local calls to a registered NIF stub.
-Unrecognised functions in the wrapper modules continue to run as bytecode.
-
-Both packages use `@on_load` and reject a failed `erlang:load_nif/2` call.
-DREAM therefore returns `ok` for the `bcrypt_nif` and `argon2_nif` basenames:
-the compatible Rust kernel is already available. Other NIF libraries still
-receive `{error, {load, not_supported}}`.
-
-## Tests
-
-- Unit tests cover the Rust primitives, published known-answer vectors, salt
-  parsing, and the reference error and encoded-length formulas.
-- `crates/dreamvm/tests/password_fairness.rs` loads real `.beam` fixtures. It
-  compares fixed bytes, outputs, and errors captured from the pinned Hex
-  packages, proves a separate BEAM ticker advances during all four expensive
-  operations, and checks that killing a hashing process does not deliver the
-  completed worker result.
-
-## Intentional differences
-
-For Argon2's encoded-output form, the C NIF leaves the tuple's unused raw-hash
-buffer uninitialised and the Elixir wrapper discards it. DREAM returns `[]` in
-that position. The raw-output form returns the same lowercase hexadecimal
-value as the package.
-
-An `encodedlen` of zero asks the C NIF not to encode, after which it exposes an
-uninitialised buffer as a string. The package wrapper does not use that value.
-DREAM returns `[]` for the encoded element, giving the raw-output form a stable
-and memory-safe result.
-
-The C Argon2 implementation accepts any `u32` version and includes that raw
-integer in its initial hash. RustCrypto 0.5 exposes only versions 16 and 19.
-DREAM matches those versions, including the wrapper's normal version 19 path,
-and loudly returns `-26` for other direct-MFA version values. The follow-up is
-tracked in `docs/process/backlog.md`; this narrow direct-stub edge is not
-described as fully compatible.
-
-PBKDF2 is not part of this crate. `pbkdf2_elixir` is pure Elixir over
-`:crypto`, and its required HMAC/PBKDF2 operations belong to
-`dreamvm-bif-crypto`.
+```bash
+mise exec -- cargo nextest run -p dreamvm-bif-password
+mise exec -- cargo test --doc -p dreamvm-bif-password
+```

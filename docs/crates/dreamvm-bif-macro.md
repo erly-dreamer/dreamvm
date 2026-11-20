@@ -1,138 +1,104 @@
 # dreamvm-bif-macro
 
-Layer: exempt (compile-time macro crate; see ADR 0001 and `layer_excluded_crates`)
+Layer: exempt (compile-time proc-macro crate; see ADR 0001 and `layer_excluded_crates`)
 
-`dreamvm-bif-macro` exposes lexical Rust callbacks as BEAM built-in functions.
-It emits registry shims, cost callbacks, MFA metadata, and inventory
-registration. The callback owns its behavior; the runtime owns reduction
-accounting and panic isolation. ADR 0003 selects `#[bif]` as the canonical BIF
-surface.
+`dreamvm-bif-macro` provides the `#[bif]` procedural attribute macro and `bif_module!`
+helper used to register Rust functions as BEAM built-in functions in
+`dreamvm-core-bif`'s `CoreBifRegistration` inventory. ADR 0003 selects `#[bif]`
+as DREAM's canonical BIF authoring surface.
 
 ## Basic use
 
-Application code imports the macro and callback types from `dreamvm-native`:
+Direct `CoreBifRegistration` callbacks operate on `&mut BifCtx` (stateless) or
+`&mut CoreBifEnv` (VM- and process-aware) with borrowed `BifVal` arguments and
+return `BifRet`:
 
 ```rust
-use dreamvm_native::bif::{bif, BifArgs, NativeCall, NativeOutcome};
+use dreamvm_bif_macro::bif;
+use dreamvm_core_bif::{BifCtx, BifErr, BifRet, BifVal};
 
 #[bif(module = "Elixir.Example.Native", arity = 1)]
-fn identity<'call>(
-    call: &mut NativeCall<'call>,
-    args: BifArgs<'call>,
-) -> NativeOutcome<'call> {
-    call.return_argument(args, 0).expect("declared argument exists")
+pub fn identity<'call>(
+    _ctx: &mut BifCtx<'_, 'call>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let [val] = args else {
+        return BifRet::err(BifErr::BadArity);
+    };
+    BifRet::ok(*val)
 }
 ```
 
-The callback uses the current lexical argument and result arena. The Rust
-signature describes this context, so `arity = N` must state the BEAM arity.
-An owning `Term` slice, typed parameter list, or `EnvOps` callback is rejected;
-there is no discarded legacy registration or conversion adapter.
+`module` accepts a string literal or constant path and defaults to
+`crate::__BIF_MODULE`. `bif_module!("erlang");` binds that module constant for
+a group or crate. `name` defaults to the Rust function name. `arity = N`
+declares the BEAM arity. `cost` accepts an integer literal or constant path and
+defaults to `1` reduction.
 
-`module` accepts a literal or constant path and defaults to
-`crate::__BIF_MODULE`. `bif_module!` binds that module for a group or crate.
-`name` defaults to the Rust function name. `cost` accepts an integer, a `u32`
-constant path, or a quoted expression and defaults to one reduction.
+`capability = "..."` gates registration behind a VM construction-time
+capability string. `visibility = "private_nif"` marks the entry private so it
+resolves only from the declaring module's local NIF stub (`is_public: false`)
+while remaining absent from public MFA lookup and `module_info(exports)`.
 
-`capability` gates a stateless registration by a construction-time capability.
-`visibility = "private_nif"` limits either lexical body to the declaring loaded
-module's local `nif_start` stub. Other registrations are public.
-`charge_owner` records `descriptor`, `body`, `continuation`, or `intercept`
-accounting ownership as cold metadata without changing dispatch behavior.
+## Callback forms
 
-## Process callbacks and Rustler
+The macro recognizes four Rust callback shapes on `dreamvm-core-bif` and emits
+matching `CoreBifRegistration` shims:
 
-Internal process producers use `wants_process = true` with this signature:
+1. **Direct stateless (`&mut BifCtx`, `&[BifVal]`)**: sets `wants_process: false`
+   and forwards `&mut env.ctx` to the authored body.
+2. **Direct environment-aware (`&mut CoreBifEnv`, `&[BifVal]`)**: sets
+   `wants_process: true` (or honors an explicit `wants_process` attribute) and
+   forwards `&mut CoreBifEnv` directly so the callback can inspect atom tables,
+   shared cold resources, or caller metadata.
+3. **Compatibility stateless (`&mut CompatNativeCall`, `CompatBifArgs`)**: wraps
+   `CoreBifEnv` in `dreamvm_core_bif::compat_v1_shim::CompatNativeCall` for
+   zero-copy slice and builder helpers over `RegionOwner`.
+4. **Compatibility process-aware (`&CompatPid`, `&mut CompatNativeCall`,
+   `CompatBifArgs`, `&mut CompatProcessCtx`)**: supplies caller PID and
+   process-level context over the same `CoreBifEnv` authority.
 
-```text
-for<'call, 'resident> fn(
-    &Pid,
-    &mut NativeCall<'call>,
-    BifArgs<'call>,
-    &mut ProcessBifContext<'resident>,
-) -> NativeOutcome<'call>
-```
-
-These callbacks register in the existing selected process inventory.
-Capability tags require the stateless form. Private NIF process callbacks use
-the same process inventory and resident execution holder as public process
-callbacks, while public MFA resolution and export discovery exclude them.
-
-Generated Rustler process callbacks also carry the compatibility-only
-`__dreamvm_authoring = "rustler"` marker. Only this form accepts
-`dirty_cpu` or `dirty_io`: its lexical producer prepares an owned semantic
-handoff, and the runtime admits, executes, and settles the worker callback.
-The borrowed producer never crosses a worker boundary. The macro emits no
-owning dirty closure, fallback executor, or alternate callback authority.
-Hand-written DREAM-native declarations must not use the Rustler marker.
+No legacy owning-term slice, `EnvOps`, or dual-registry shim is emitted; every
+form compiles to a single `CoreBifRegistration` entry.
 
 ## Generated items
 
 For a callback named `identity`, expansion emits:
 
-- `identity_inner`, the original body and signature with attributes preserved;
-- `identity_shim`, the lexical registry entry;
-- `identity_selected_cost`, when the declared cost is dynamic;
-- `IDENTITY_MODULE`, `IDENTITY_NAME`, `IDENTITY_ARITY`, and `IDENTITY_BIF`;
-- executable inventory registration and a separate `BifDeclaration` row.
+- `identity_inner`, preserving the authored body, visibility, and attributes;
+- `identity_v2_shim` (or `identity_compat_v1_shim`), the `CoreBifRegistration`
+  entry point;
+- `IDENTITY_MODULE`, `IDENTITY_NAME`, and `IDENTITY_ARITY` constants; and
+- an `inventory::submit! { CoreBifRegistration { ... } }` block.
 
-Implementation items are doc-hidden. The original visibility remains on
-`_inner`; registry entry points are public for linkage. A shared BIF may call
-another `_inner` implementation. Direct `_shim` calls bypass dispatch
-accounting and panic isolation; `check-shim-callers` guards their consumers.
-The metadata inventory supports wrapper interception and does not dispatch.
+Generated shims and constants carry `#[doc(hidden)]`. Direct calls to generated
+`_shim` functions bypass interpreter reduction accounting and are guarded by
+`cargo xtask check-shim-callers`.
 
-Stateless callbacks register through `dreamvm-bif-traits::BifRegistration`;
-process callbacks register through
-`dreamvm-process::ProcessBifRegistration`. Both carry one executable
-`BifCostModel` and the same cold declaration metadata. Runtime dispatch reads
-the model, rather than consulting the metadata.
+## Path resolution and syntax
 
-## Cost and failures
+Proc macros inspect syntax before type resolution, so parameter types must end
+in `BifCtx`, `CoreBifEnv`, `CompatNativeCall`, `CompatBifArgs`, `CompatPid`, or
+`CompatProcessCtx` rather than opaque type aliases.
 
-Dispatch charges the declared call cost before invoking the lexical body.
-`len(argN)` observes the original BEAM argument. It counts binary bytes,
-tuple elements, and map entries exactly, bounds list traversal, and returns
-one for other values. Arithmetic saturates; division by zero returns zero.
-The dynamic callback receives the same lexical `BifArgs` cohort as dispatch.
+Generated paths resolve `dreamvm-core-bif` directly when the crate depends on it
+(preserving Cargo package renames via `proc-macro-crate`), or route through
+`dreamvm-native`'s hidden facade for external SDK consumers.
 
-The body returns `NativeOutcome` directly, including return, exception,
-yield, and runtime-purpose outcomes. It selects argument validation and
-exception construction explicitly. The macro does not infer typed codecs,
-encode return values, or generate EEP-54 conversion errors.
+## Dependencies
 
-## Facade and syntax
+- `syn`, `quote`, and `proc-macro2` parse attributes and generate token streams.
+- `proc-macro-crate` resolves `dreamvm-core-bif` or `dreamvm-native` in the
+  calling crate's `Cargo.toml`.
 
-If the consumer names `dreamvm-bif-traits` directly, generated paths keep
-component names. Otherwise `proc-macro-crate` resolves `dreamvm-native` or
-the Rustler shim and rewrites paths through its hidden facade. Cargo
-dependency renames are preserved.
+## Verification
 
-Proc macros inspect syntax before type resolution. Callback context and
-outcome types must use paths ending in `NativeCall`, `BifArgs`,
-`NativeOutcome`, and, for process callbacks, `Pid` and `ProcessBifContext`.
-Opaque aliases cannot be inferred. Rust type checking validates the generated
-call and registered function pointer. Generated entry points debug-assert
-argument arity; release dispatch supplies the registered cohort.
-
-## Verification and current closeout
-
-Use the focused library suite for parser and expansion changes:
+Run unit and compile-fail (`trybuild`) suites with:
 
 ```bash
-cargo test -p dreamvm-bif-macro --lib --no-fail-fast
+mise exec -- cargo nextest run -p dreamvm-bif-macro
 ```
 
-The compile fixtures exercise lexical stateless and resident signatures,
-module stamping, dependency paths, and invalid declarations. Cost metadata
-checks preserve authored provenance and accounting owners. Rustler's real
-scheduler fixture consumers cover native worker outcomes, resources, and
-cancellation. External SDK and assembled extension consumers prove facade
-rewriting and real BEAM entry. Follow the working loop for the integrated gate
-and final preflight.
-
-The generated Rustler process registration carries its source-free callback,
-schedule, and arity in the same canonical declaration as the lexical shim.
-The internal callback option requires Rustler authoring provenance and a
-process-aware declaration; it creates no additional registry or invocation
-authority.
+The `tests/ui/` fixtures verify stateless and process-aware `BifCtx` and
+`CoreBifEnv` expansions, `bif_module!` scoping, and rejection of invalid
+signatures or attributes.

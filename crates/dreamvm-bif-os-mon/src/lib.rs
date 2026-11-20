@@ -45,23 +45,20 @@
 //!   `statvfs(2)`. Mount decoding preserves UTF-8 names while translating the
 //!   four escapes documented by `/proc/mounts`.
 //! - [`util`] computes `cpu_sup:util/0,1` as a delta over `/proc/stat`
-//!   jiffy counters, in the four OTP shapes (aggregate, detailed,
-//!   `per_cpu`, and combined).
-//! - [`nif`] shapes reader output into the terms OTP's gen_servers return
-//!   (proplists, `{Total, Allocated, Worst}`, etc.) and supplies the
-//!   `os_mon:init/1` and `os_mon:stop/1` application callbacks.
-//!   Counter arithmetic uses wide intermediates and promotes visible disk and
-//!   extended-memory sizes to bignums when they exceed an immediate integer.
+//!   jiffy counters in the four OTP shapes (aggregate, detailed,
+//!   `per_cpu`, and combined) and shapes reader output into the portable
+//!   terms OTP's `os_mon` workers return.
+//! - `core_bifs` registers the `os_mon:init/1` and `os_mon:stop/1`
+//!   application callbacks on `dreamvm-core-bif`.
 //!
 //! ## Related crates
 //!
-//! - `dreamvm-host-runtime` owns the registered `cpu_sup`, `memsup`, and
-//!   `disksup` gen_servers, including per-caller state, periodic timers,
-//!   and `alarm_handler` integration.
+//! - `dreamvm-host-runtime` and `dreamvm` own the registered `cpu_sup`,
+//!   `memsup`, and `disksup` worker processes, including per-caller state,
+//!   periodic timers, and `alarm_handler` integration.
 //! - `erly-etf` for the portable values these readers shape for native workers.
 //! - `dreamvm-resources` for the per-VM monitoring configuration
-//!   (`OsMonitorConfig`, `OsMonitorState`) the application callbacks
-//!   install and the CPU-snapshot fallback used by direct callers.
+//!   (`OsMonitorConfig`, `OsMonitorState`).
 //!
 //! ## Runtime stance and limitations
 //!
@@ -83,11 +80,9 @@
 #[doc(hidden)]
 pub mod core_bifs;
 pub mod disksup;
-pub mod dispatch;
 
 #[doc(hidden)]
 pub use core_bifs::*;
-pub mod nif;
 pub mod proc;
 pub mod util;
 
@@ -95,15 +90,14 @@ pub use disksup::{
     DiskUsage, Mount, df_capacity, enumerate_local_disks, enumerate_local_disks_cancellable,
     parse_mounts, statvfs_usage, usage_from_statvfs,
 };
-pub use dispatch::OS_MON_MODULES;
-pub use nif::{
-    OsMonitorEnv, config_from_env, cpu_sup_util_for_process, disksup_disk_data,
-    disksup_disk_data_from, disksup_disk_info, disksup_disk_info_from, disksup_disk_info_path,
-    disksup_disk_info_path_from, memory_total_alloc_bytes, memsup_memory_data_tuple,
-    memsup_system_memory_data,
-};
 pub use proc::{
     CpuStat, LoadAvg, MemInfo, parse_loadavg, parse_meminfo, parse_proc_stat, read_loadavg,
     read_meminfo, read_proc_stat, sunify,
 };
-pub use util::{UtilResult, UtilValue, sample_snapshot as sample_util_snapshot, util_rel};
+pub use util::{
+    OsMonOptionError, OsMonitorEnv, UtilResult, UtilValue, config_from_env,
+    cpu_sup_util_for_process, disksup_disk_data, disksup_disk_data_from, disksup_disk_info,
+    disksup_disk_info_from, disksup_disk_info_path, disksup_disk_info_path_from,
+    memory_total_alloc_bytes, memsup_memory_data_tuple, memsup_system_memory_data,
+    sample_snapshot as sample_util_snapshot, util_rel,
+};

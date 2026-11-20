@@ -1,160 +1,83 @@
 # dreamvm-bif-zstd
 
-Layer: 6 (see `crates/xtask/src/main.rs::layer_map`)
+Layer: 6 (see `crates/xtask/src/check_layers.rs`)
 
 ## What this crate is
 
-The OTP `zstd` stdlib module, answered natively over libzstd. DREAM implements
-the module's 24 low-level `-nifs([...])` primitives:
-`init_compress_nif`, `compress_stream_nif`, `set_compress_parameter_nif`,
-`create_cdict_nif`, `get_frame_header_nif`, ...); the real `zstd.beam` bytecode
-does all the orchestration (`context/2`, `codec_loop`, `finish_1`, `stream/2`,
-`flush/1`, `compress/2`, `decompress/2`, `dict/2,3`, `get_dict_id/1`,
-`get_frame_header/1`) over those primitives. DREAM fake-`ok`s `zstd:on_load/0`'s
-`load_nif` (in `dreamvm-interp`'s `runtime_code_loading.rs` already-loaded set)
-so `zstd.beam` commits, and the `-nifs([...])` local-call BIF intercept
-(`dreamvm-ir`'s lower pass, `NifStartBifIntercept`) routes the module's own local
-calls to the native bodies. The `.so` never loads (ADR 0025: "NIF support" is
-the Erlang-visible contract satisfied by Rust).
+`dreamvm-bif-zstd` implements the 24 private `-nifs([...])` primitives behind
+OTP's `zstd` stdlib module (`init_compress_nif`, `compress_stream_nif`,
+`set_compress_parameter_nif`, `create_cdict_nif`, `get_frame_header_nif`, and
+siblings) on `dreamvm-core-bif` (`src/core_bifs.rs`).
 
-**Why the low-level leaves, not the high-level MFAs.** An earlier surface
-intercepted `zstd:compress`/`decompress` directly with a one-shot native kernel.
-That shadowed the beam, returned a single binary where OTP returns an iolist, and
-could not honour `#{dictionary => ...}` or the streaming/context API. Answering
-the `-nifs` leaves and letting OTP's own bytecode drive them is both simpler and
-strictly more faithful: one-shot, streaming, dictionary, parameters, and frame
-introspection all work through one mechanism.
+Loaded OTP `zstd.beam` bytecode drives all high-level orchestration
+(`context/1,2`, `stream/2`, `flush/1`, `finish/2`, `compress/1,2`,
+`decompress/1,2`, `dict/2,3`, `get_dict_id/1`, `get_frame_header/1`).
+`dreamvm-core-code` intercepts `zstd:on_load/0`'s `erlang:load_nif/2` call so
+`zstd.beam` commits cleanly without loading a C `.so` (ADR 0025), and local
+calls to `-nifs` stubs dispatch to `CoreBifRegistration` entries (`is_public:
+false`).
 
-The crate registers its complete leaf set through the ordinary lexical BIF
-inventory without a term-storage feature selector.
-Each body starts a process-owned yielding continuation, so no owning `Term`,
-execution word, or prepared build plan crosses the provider boundary. The raw
-registry and callback family have been deleted.
+## Surface
 
-## Surface (complete; no `notsup` gaps)
+- **One-shot and streaming codecs**: `compress_stream_nif` and
+  `decompress_stream_nif` process bounded output chunks (`ZSTD_CStreamOutSize`,
+  ~128 KiB) per call while `zstd.beam`'s `codec_loop` yields under normal BEAM
+  reduction accounting.
+- **Stateful contexts and dictionaries**: `CompressCtx`, `DecompressCtx`,
+  `CDict`, and `DDict` live in `SharedColdResourceTable` (`HDR_COLD_HANDLE`
+  magic references) and enforce OTP's creator-process ownership check
+  (`error:not_on_controlling_process` on cross-process access, `badarg` on
+  use-after-close).
+- **Parameters and frame introspection**: all `compress_parameters()`
+  (`windowLog`, `strategy`, LDM, frame flags), `windowLogMax`, `get_dict_id`,
+  and `get_frame_header`.
 
-- **One-shot**: `compress/1,2`, `decompress/1,2` (run the beam's `codec_loop`
-  over `compress_stream_nif`/`decompress_stream_nif`). Returns OTP's iolist.
-- **Streaming / context**: `context/1,2`, `stream/2`, `flush/1`, `finish/2`,
-  `set_parameter/3`, `get_parameter/2`, `reset/1`, `close/1`. The context is a
-  `Resource<T>` (`CompressCtx`/`DecompressCtx`) wrapping a libzstd streaming
-  `CCtx`/`DCtx`.
-- **Dictionaries**: `dict/2,3`, `get_dict_id/1`, and the `#{dictionary => Bin |
-  dict()}` compress/decompress parameter (`load_*_dictionary_nif` for a binary,
-  `ref_*_dictionary_nif` for a prepared `cdict`/`ddict`, pinned alive on the
-  context). Dictionary *training* is intentionally out of `m:zstd` (OTP exposes
-  none either; the `zstd` CLI trains).
-- **Advanced params**: all `compress_parameters()` (`windowLog`, `strategy`,
-  LDM, frame flags, ...) via `set_compress_parameter_nif`; `windowLogMax` via
-  `set_decompress_parameter_nif`. Previously `notsup`, now supported.
-- **Frame introspection**: `get_frame_header/1`, `get_dict_id/1` (frame + dict).
-  The fixed header map admits the canonical key-ordering semantic-work bound
-  for its atom-key schema; its return uses the existing destination build
-  and complete roots, with unchanged heap and workspace admission.
-
-`term_to_binary(T, [{compressed, zstd}])` is a SEPARATE erts surface (not
-`zstd.beam`); it is not this crate's scope and is tracked elsewhere.
-
-## Scheduler placement and dirty CPU leaves
-
-Each `*_stream_nif` call compresses/decompresses at most one output-buffer chunk
-(`ZSTD_CStreamOutSize` ~= 128 KiB) before returning, exactly as OTP marks its
-stream NIFs regular (flag 0). The `codec_loop` bytecode yields between calls
-under normal reduction accounting, so a large payload never monopolises a
-scheduler thread. This dissolves the "compression is unbounded CPU" concern the
-retired one-shot dirty kernel faced. These stream leaves and the remaining
-bounded context and inspection leaves run as regular BIF continuations.
-
-OTP marks exactly four leaves dirty CPU: loading a byte dictionary into a
-compression or decompression context, and constructing a prepared compression
-or decompression dictionary. The continuation
-first copies the complete byte source and projects the exact typed resource.
-It then atomically transfers those host-owned values into DREAM's bounded,
-cancellable blocking pool. The worker returns a semantic result or exception
-recipe; destination-owned term construction happens only after the scheduler
-rejoins the process. Admission rejection raises `system_limit`, dropping a
-parked process cancels the worker, and neither path retains a process root.
+`erlang:term_to_binary(T, [{compressed, zstd}])` is an ERTS External Term Format
+surface handled outside `zstd.beam`.
 
 ## Backend (ADR 0021 necessary-FFI)
 
-libzstd via the safe `zstd_safe` wrappers (`experimental` feature, for the
-streaming/context/dict API + `ZSTD_getFrameHeader`), isolated to `backend.rs`.
-No mature pure-Rust zstd *encoder* exists (`ruzstd` is decode-only). Same FFI
-posture as `dreamvm-bif-crypto`'s `ring` (module-isolated), NOT ADR 0009
-perf-unsafe. One direct `zstd_sys` block, `get_frame_header`, reads a header
-struct out of a byte slice because `zstd_safe` does not wrap it. The operation
-uses no context pointer or aliasing. The crate's `Cargo.toml` inlines the
-workspace lint set with `unsafe_code = "deny"` (the workspace `forbid` cannot
-be locally overridden) and opens that one function with
-`#[allow(unsafe_code)]`, mirroring `dreamvm-bif-erlang`. libzstd (1.5.x) is the
-same library OTP bundles, so frames interoperate.
-
-## Ownership (`not_on_controlling_process`)
-
-A libzstd context is single-owner in OTP (`get_zstd_context` compares the caller
-pid to the creator). DREAM captures the creating process
-(`owning_pid_attribution`) at `init_*_nif` and enforces the guard on every
-subsequent context NIF, including close; a cross-process use raises
-`error:not_on_controlling_process`. Off a scheduler slot (unit tests) there is no
-ambient pid, so the guard is inert. A successful close releases the resource
-exactly once; a repeated close raises `badarg`, matching OTP's live-context
-lookup.
+`src/backend.rs` wraps `libzstd` through `zstd::zstd_safe` (`experimental`
+feature for streaming, dictionary, and frame-header APIs). Because `zstd_safe`
+does not expose a safe wrapper for `ZSTD_getFrameHeader`, `Cargo.toml` sets
+`unsafe_code = "deny"` and opens a single audited `#[allow(unsafe_code)]`
+function (`get_frame_header` in `src/backend.rs`) over a read-only byte slice
+with zero pointer aliasing or retained state. `src/core_bifs.rs` carries
+`#![forbid(unsafe_code)]`.
 
 ## `get_parameter/2` fidelity (OTP 29 oracle-verified)
 
-Served from tracked set-values plus each parameter's fresh-context default
-(`compressionLevel` = 3, logs/LDM = 0, `strategy` = `default`, `windowLogMax` =
-27, all confirmed against OTP 29). Two deliberate matches to OTP's own
-behaviour:
+Parameter reads use tracked set-values layered over OTP 29's fresh-context
+defaults (`compressionLevel = 3`, logs/LDM = `0`, `strategy = default`,
+`windowLogMax = 27`), preserving two OTP 29 behaviors:
 
-- **Boolean flags always read back `false`** (`checksumFlag`, `contentSizeFlag`,
-  `dictIDFlag`, `enableLongDistanceMatching`), even right after being set `true`.
-  OTP's `get_compress_parameter_nif` returns `res ? true : false` on
-  `ZSTD_CCtx_getParameter`'s success code (`0`), not the value, so it is always
-  `false`. DREAM matches the pinned behavior. The likely OTP bug is
-  [noted in the upstream register](../process/upstream-issues.md#otp-zstd-boolean-parameter-readback).
-- A query of an *unset* integer parameter that libzstd would silently clamp on a
-  future set returns the tracked/default value. This is the one narrow case the
-  tracked model need not match a live `ZSTD_CCtx_getParameter`.
+- **Boolean flags read back as `false`** (`checksumFlag`, `contentSizeFlag`,
+  `dictIDFlag`, `enableLongDistanceMatching`), even after being set `true`,
+  because OTP's `get_compress_parameter_nif` tests `ZSTD_CCtx_getParameter`'s
+  `0` return status rather than the output integer. See
+  [upstream-issues.md](../process/upstream-issues.md#otp-zstd-boolean-parameter-readback).
+- Reading an unset integer parameter returns its tracked default before
+  libzstd's lazy clamping.
 
-## Differential (ADR 0008): a PRINCIPLED, KNOWN divergence
+## Differential testing (ADR 0008)
 
-zstd frames are non-canonical (libzstd's output varies by version / level /
-platform / whether the size is pledged), so compressed output is NOT
-byte-compared to OTP's. The differential is cross-impl ROUND-TRIP + INTEROP, the
-observable a user sees. `dreamvm-test/tests/zstd_diff.rs` (through real
-`zstd.beam` bytecode driving the native NIFs):
+Because compressed zstd frames vary across libzstd versions and pledge settings,
+differential tests verify cross-implementation round-trip and frame/parameter
+introspection against pinned OTP 29.0.5 (`wave4_peripheral_bifs_otp29` in
+`dreamvm-core-jit` and `zstd_diff` in `dreamvm-test`). The committed
+`tests/oracles/zstd_oracle.toml` records OTP frames, parameters, and dictionary
+IDs via `cargo xtask gen-zstd-oracle`.
 
-- DREAM round-trip: one-shot, streaming, dictionary, advanced params.
-- `get_parameter`, `get_frame_header`, `get_dict_id` match OTP 29.
-- Cross-impl: DREAM frames decompress under OTP 29 `erl` (and vice versa),
-  including streamed frames; and DREAM <-> the standard `zstd` CLI (v1.5.x).
+## Dependencies
 
-Those tests need a live OTP install. The committed oracle at
-`tests/oracles/zstd_oracle.toml` preserves pinned OTP answers for regeneration
-and review. `cargo xtask gen-zstd-oracle` authors it by driving OTP's own
-`zstd` module. Its entries describe:
+- `dreamvm-core-word` (layer 4), `dreamvm-core-heap` (layer 5), and
+  `dreamvm-core-bif` (layer 5): term representation, cold resource handles, and
+  `CoreBifRegistration`.
+- `dreamvm-resources` (layer 5): resource lifecycle support.
+- `zstd` (`experimental` feature) and `inventory`.
 
-- `kind = "frame"`: OTP frames, plaintext, and frame-header fields, including
-  a frame that requires a continuing codec step.
-- `kind = "parameter"`: compress and decompress defaults, reads after a set,
-  the boolean read-back quirk, and both
-  `{badarg, {invalid_key | invalid_value, _}}` shapes.
-- `kind = "dict"`: dictionary IDs from OTP's `zstd:get_dict_id/1`.
+## Verification
 
-`verify_zstd_oracle` is wired into `gen-all-oracles` in verify-only mode, so a
-pinned-OTP bump surfaces as oracle drift rather than silence. There is no
-curated carve-out; every authored field is driven.
-
-`dreamvm/tests/zstd_daemon_offload.rs` was retired: it validated the one-shot
-dirty-CPU offload, which no longer exists (the streaming NIFs are regular /
-bounded), and its bare-`Scheduler` harness cannot load `zstd.beam` (now required,
-since `zstd:compress` is bytecode, not a native BIF). The beam-driven path is
-covered by `zstd_diff.rs`; the multi-thread codec loop by the same.
-
-## Layer
-
-Layer 6 (a BIF crate), depends on `dreamvm-term`, `dreamvm-error`,
-`dreamvm-bif-traits`, `dreamvm-bif-macro`, `dreamvm-resources`,
-`erly-symbols`, `inventory`, `num-traits`, `tokio`, and the C-backed `zstd` crate
-(`experimental` feature).
+```bash
+mise exec -- cargo nextest run -p dreamvm-bif-zstd
+```

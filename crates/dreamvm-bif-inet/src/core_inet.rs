@@ -4,11 +4,11 @@
 //! and `gen_udp` (`#![forbid(unsafe_code)]`).
 //!
 //! Re-hosts the modern and classic socket/network BIF surfaces directly onto
-//! [`BifCtx<'call>`], [`CoreBifEnv`], [`BifRet<'call>`], and [`SharedColdResourceTable`] with:
+//! `BifCtx<'call>`, `CoreBifEnv`, `BifRet<'call>`, and `SharedColdResourceTable` with:
 //! - Synchronous nonblocking `socket2` fast paths writing `{ok, ...}` / `ok` / `{error, Posix}`
 //!   and `<= 64 B` `HeapBin` / `> 64 B` zero-copy `RefcBin` straight into `BifCtx<'call>`,
-//! - `WouldBlock` cold trap seam stashing [`CoreTrapIoDescriptor`] (fd, handle, interest,
-//!   timeout_ms, op) and returning [`CompatOutcome::cold_bif_ret()`] (`0x67D` in `%rax`),
+//! - `WouldBlock` cold trap seam stashing `CoreTrapIoDescriptor` (fd, handle, interest,
+//!   timeout_ms, op) and returning `CompatOutcome::cold_bif_ret()` (`0x67D` in `%rax`),
 //! - Two-word `HDR_COLD_HANDLE` socket handles with lock-free drop-outside-mutex cleanup and
 //!   explicit per-instance [`CoreSocketCounters`] (never global `OriginAlloc::live_bytes()`),
 //! - Explicit `TAG_OVERFLOW`, `HDR_BIG_INT`, and `MAX_*` `SystemLimit` guards before `Vec` allocs.

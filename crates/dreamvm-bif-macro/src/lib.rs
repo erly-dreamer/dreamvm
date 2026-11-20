@@ -465,10 +465,7 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
         ));
     }
     let arity = args.arity.ok_or_else(|| {
-        syn::Error::new_spanned(
-            &user_fn.sig,
-            "#[bif] requires an explicit BEAM `arity = N`",
-        )
+        syn::Error::new_spanned(&user_fn.sig, "#[bif] requires an explicit BEAM `arity = N`")
     })?;
     args.cost.validate_arity_bounds(arity as usize)?;
 
@@ -985,7 +982,11 @@ mod tests {
             },
         )
         .expect_err("explicit arity required");
-        assert!(missing_arity.to_string().contains("explicit BEAM `arity = N`"));
+        assert!(
+            missing_arity
+                .to_string()
+                .contains("explicit BEAM `arity = N`")
+        );
 
         let unknown_key = expand_bif(
             quote! { module = "erlang", arity = 1, wants_env = true },
