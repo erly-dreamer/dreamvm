@@ -250,7 +250,7 @@ Each process import generates four functions:
 | An `AsyncCtx` | `get_keys(&mut ctx).await` |
 | A `ThreadCtx` | `get_keys_blocking(&mut ctx)` |
 | A `Fiber` | `get_keys_fiber(fiber)` |
-| A raw `gen_server` callback | `get_keys_prepare(&mut context)` |
+| A typed or raw `gen_server` callback | `get_keys_prepare(&mut context)` |
 
 Arguments are encoded, and their Rust values dropped, when the generated
 function is called, before the returned future is first polled. Borrowed and
@@ -262,13 +262,17 @@ and the process keeps running.
 Process imports have no timeout. A fiber parks while BEAM runs and resumes on
 its original scheduler thread. A thread process blocks its own thread.
 
-A raw `gen_server` callback cannot hold the process across a suspension, so
-`get_keys_prepare` returns an owned `ProcessImport<Vec<Atom>>` instead. Return
-it with `raw::CallReply::import(state, import, resume)` or
-`raw::Action::import(state, import, resume)`. The service runs the call as its
-own process, keeps other callbacks queued meanwhile, and then calls `resume`
-with the state, the decoded `Result<Vec<Atom>, ImportError>`, and a fresh
-callback `Context`. Dropping an
+A service callback cannot hold the process across a suspension, so
+`get_keys_prepare` returns an owned `ProcessImport<Vec<Atom>>` instead. A typed
+callback returns it with `TypedCallReply::import(import, resume)` or
+`TypedAction::import(import, resume)`; `resume` gets `&mut self`, the decoded
+`Result<Vec<Atom>, ImportError>`, and a fresh `ServiceContext`, and returns the
+reply or action. A raw `gen_server` callback uses
+`raw::CallReply::import(state, import, resume)` or
+`raw::Action::import(state, import, resume)`, whose `resume` gets the state and
+a fresh `Context`. Either way the service runs the call as its own process and
+keeps other callbacks queued meanwhile; a caller waits for the reply `resume`
+decides, and `take_reply_to` in `resume` still defers it. Dropping an
 unused `ProcessImport` runs nothing.
 
 ## Handle import errors

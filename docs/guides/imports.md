@@ -110,9 +110,10 @@ generated `_blocking` and `_fiber` siblings with their own context. There is no
 timeout argument: the call belongs to the original process. Arguments are
 encoded before the call suspends, so borrowed and non-`Send` values are fine.
 
-A raw `gen_server` callback uses `quote_prepare(&mut context, sku, quantity)` to
-get an owned `ProcessImport<Quote>`, then returns it with
-`raw::CallReply::import` or `raw::Action::import`. The service runs the call as
+A service callback uses `quote_prepare(&mut context, sku, quantity)` to get an
+owned `ProcessImport<Quote>`, then returns it: a typed callback with
+`TypedCallReply::import` or `TypedAction::import`, a raw `gen_server` callback
+with `raw::CallReply::import` or `raw::Action::import`. The service runs the call as
 itself and resumes the callback with the decoded result. See
 [Calling BEAM functions from Rust](../reference/rust-sdk/imports.md#process-imports-under-the-callers-identity).
 

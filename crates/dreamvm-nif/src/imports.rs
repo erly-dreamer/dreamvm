@@ -281,7 +281,7 @@ pub trait PrepareProcessImportHost: ImportArgumentEncoder {
     }
 }
 
-/// Async same-PID `#[import(process)]` host (`AsyncProcessContext`, `ServiceInitContext`).
+/// Async same-PID `#[import(process)]` host (`AsyncCtx`).
 pub trait AsyncProcessImportHost: PrepareProcessImportHost + Send {
     /// Execute `registration` under the caller's own PID.
     fn invoke_process_import(
@@ -291,7 +291,7 @@ pub trait AsyncProcessImportHost: PrepareProcessImportHost + Send {
     ) -> impl Future<Output = Result<ImportReply, ImportError>> + Send + '_;
 }
 
-/// Blocking OS-thread same-PID `#[import(process)]` host (`ThreadProcessContext`).
+/// Blocking OS-thread same-PID `#[import(process)]` host (`ThreadCtx`).
 pub trait BlockingProcessImportHost: PrepareProcessImportHost {
     /// Execute `registration` under the caller's own PID on its OS thread.
     ///

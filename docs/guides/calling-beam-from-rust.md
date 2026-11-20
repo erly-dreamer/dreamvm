@@ -126,12 +126,13 @@ BEAM runs.
 
 `apply` lets an uncaught BEAM exception end the process, as it would end an
 Erlang process. `apply_caught` returns it instead, as
-`EvalError::Raised { class, reason }` for an async process or
+`EvalError::Raised { class, reason }` for an async or thread process, or
 `FiberApplyError::Caught { class, reason }` for a fiber. A target that is not exported returns
 `Undef`. A runtime without BEAM execution reports `Unavailable`.
 
-Thread processes have no `apply`. Use an async or fiber process when Rust must
-run BEAM code under its own pid.
+`ThreadCtx::apply` and `apply_caught` do the same from a thread process: the
+thread waits while its scheduler runs the BEAM code as that process. When an
+uncaught exception ends the process, `apply` returns `EvalError::VmStopped`.
 
 ## Call a service as your Rust process
 
@@ -319,11 +320,12 @@ decodes as `Quote`. There is no timeout parameter and no helper process.
 Arguments are encoded before the call suspends, so borrowed and non-`Send`
 values are fine.
 
-Typed-service callbacks cannot enter BEAM, because a callback must return
-before the service handles its next message. A raw `gen_server` callback can:
-it prepares the call with `last_quote_prepare(&mut context)` and returns it with
-`raw::CallReply::import` or `raw::Action::import`. The service runs it as
-itself and resumes the callback with the result. An async service factory
+A service callback must return before the service handles its next message,
+so it prepares the call with `last_quote_prepare(&mut context)` and returns it:
+a typed callback with `TypedCallReply::import` or `TypedAction::import`, a raw
+`gen_server` callback with `raw::CallReply::import` or `raw::Action::import`.
+The service runs it as itself and resumes the callback with the result; a
+caller waits for the reply the resume callback decides. An async service factory
 (`ServiceSpec::typed_async`) can also make isolated calls through
 `ServiceInitContext::node` before the service is ready. See the
 [import reference](../reference/rust-sdk/imports.md) for the complete contract.
