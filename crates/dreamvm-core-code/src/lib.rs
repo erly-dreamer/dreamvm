@@ -12,6 +12,7 @@
 
 pub mod beam_loader;
 pub mod bundle;
+pub mod cpu_topology;
 pub mod debug_info;
 pub mod nif_interception;
 #[doc(hidden)]
@@ -1485,6 +1486,14 @@ pub enum ExportLookup {
     Undef,
 }
 
+/// Sparse PC -> `(file_idx, line)` entry decoded from a `.beam` `"Line"` chunk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LineSpanEntry {
+    pub pc: u32,
+    pub file_idx: u16,
+    pub line: u32,
+}
+
 /// Immutable compiled bytecode module with `OriginAlloc<Code>`-accounted instruction stream
 /// and side-tables + shared `SPACE_LITERAL` pool.
 pub struct CodeModule {
@@ -1517,6 +1526,7 @@ pub struct CodeModule {
     pub record_defs: Box<[RecordDefDesc], OriginAlloc<Code>>,
     pub native_record_ops: Box<[NativeRecordOp], OriginAlloc<Code>>,
     pub md5: [u8; 16],
+    pub raw_sha256: [u8; 32],
     pub attributes_lit: RawWord,
     pub compile_info_lit: RawWord,
     pub lit_table_roots: Box<[RawWord], OriginAlloc<Code>>,
@@ -1524,6 +1534,8 @@ pub struct CodeModule {
     pub exports_table: Box<[FunLabelDesc], OriginAlloc<Code>>,
     pub locals_table: Box<[FunLabelDesc], OriginAlloc<Code>>,
     pub disasm_functions: Box<[DisasmFunDesc], OriginAlloc<Code>>,
+    pub line_files: Box<[Box<[u8], OriginAlloc<Code>>], OriginAlloc<Code>>,
+    pub line_spans: Box<[LineSpanEntry], OriginAlloc<Code>>,
     pub func_jit_slots: Box<[FuncJitSlot], OriginAlloc<Code>>,
     pub module_rx_entry_ptr: AtomicU64,
     pub jit_keepalive: std::sync::OnceLock<Arc<dyn core::any::Any + Send + Sync>>,
@@ -1596,6 +1608,7 @@ impl CodeModule {
             record_defs: alloc_code_vec_with(0, |_| unreachable!()),
             native_record_ops: alloc_code_vec_with(0, |_| unreachable!()),
             md5: [0; 16],
+            raw_sha256: [0; 32],
             attributes_lit: RawWord::nil(),
             compile_info_lit: RawWord::nil(),
             lit_table_roots: alloc_code_slice(&[]),
@@ -1603,6 +1616,8 @@ impl CodeModule {
             exports_table: alloc_code_slice(&[]),
             locals_table: alloc_code_slice(&[]),
             disasm_functions: alloc_code_slice(&[]),
+            line_files: alloc_code_vec_with(0, |_| unreachable!()),
+            line_spans: alloc_code_slice(&[]),
             func_jit_slots: alloc_code_vec_with(1, |_| FuncJitSlot::new()),
             module_rx_entry_ptr: AtomicU64::new(0),
             jit_keepalive: std::sync::OnceLock::new(),
@@ -1824,6 +1839,24 @@ impl CodeModule {
         }
         best
     }
+
+    /// Resolves the `{file, line}` active at `pc` bounded to the enclosing function's `min_pc`.
+    pub fn location_at_pc(&self, pc: u32, min_pc: u32) -> Option<(&str, u32)> {
+        if self.line_spans.is_empty() {
+            return None;
+        }
+        let idx = self.line_spans.partition_point(|e| e.pc <= pc);
+        if idx == 0 {
+            return None;
+        }
+        let span = self.line_spans[idx - 1];
+        if span.pc < min_pc {
+            return None;
+        }
+        let file = self.line_files.get(span.file_idx as usize)?;
+        let file_str = core::str::from_utf8(file).ok()?;
+        Some((file_str, span.line))
+    }
 }
 
 /// Active call-trace pattern entry installed by `erlang:trace_pattern/2,3`.
@@ -1896,6 +1929,53 @@ pub struct CodeServerShared {
     virtual_reader: std::sync::RwLock<Option<VirtualReadFn>>,
     virtual_stat: std::sync::RwLock<Option<VirtualStatFn>>,
     pub printable_range_unicode: core::sync::atomic::AtomicBool,
+    pub backtrace_depth: AtomicU32,
+    pub min_heap_size: core::sync::atomic::AtomicUsize,
+    pub min_bin_vheap_size: core::sync::atomic::AtomicUsize,
+    pub fullsweep_after: core::sync::atomic::AtomicUsize,
+    pub defined_cpu_topology: std::sync::RwLock<Option<cpu_topology::CpuTopology>>,
+}
+
+const NUM_OTP_HEAP_SIZES: usize = 137;
+const OTP_HEAP_SIZE_MAX_WORDS: usize = (1u64 << 53) as usize / 8;
+
+const fn build_otp_heap_sizes() -> [usize; NUM_OTP_HEAP_SIZES] {
+    let mut sizes = [0usize; NUM_OTP_HEAP_SIZES];
+    sizes[0] = 12;
+    sizes[1] = 38;
+    let mut i = 2;
+    while i < 23 {
+        sizes[i] = sizes[i - 1] + sizes[i - 2] + 1;
+        i += 1;
+    }
+    while i < NUM_OTP_HEAP_SIZES {
+        let next = sizes[i - 1] + sizes[i - 1] / 5;
+        assert!(
+            next <= OTP_HEAP_SIZE_MAX_WORDS,
+            "heap_sizes entry exceeds OTP max"
+        );
+        sizes[i] = next;
+        i += 1;
+    }
+    sizes
+}
+
+const OTP_HEAP_SIZES: [usize; NUM_OTP_HEAP_SIZES] = build_otp_heap_sizes();
+
+/// OTP 29 64-bit `heap_sizes[]` growth table (`137` entries).
+#[inline]
+pub fn otp_heap_sizes() -> &'static [usize] {
+    &OTP_HEAP_SIZES
+}
+
+/// OTP `erts_next_heap_size(size, 0)` ceiling lookup in `heap_sizes[]`.
+#[inline]
+pub fn otp_next_heap_size(requested: usize) -> usize {
+    let idx = OTP_HEAP_SIZES.partition_point(|&s| s < requested);
+    OTP_HEAP_SIZES
+        .get(idx)
+        .copied()
+        .unwrap_or(OTP_HEAP_SIZES[NUM_OTP_HEAP_SIZES - 1])
 }
 
 /// OTP 2-generation `(curr, old, pending)` `CodeServer` with:
@@ -1979,6 +2059,11 @@ impl CodeServer {
                 virtual_reader: std::sync::RwLock::new(None),
                 virtual_stat: std::sync::RwLock::new(None),
                 printable_range_unicode: core::sync::atomic::AtomicBool::new(false),
+                backtrace_depth: AtomicU32::new(8),
+                min_heap_size: core::sync::atomic::AtomicUsize::new(233),
+                min_bin_vheap_size: core::sync::atomic::AtomicUsize::new(46_422),
+                fullsweep_after: core::sync::atomic::AtomicUsize::new(65_535),
+                defined_cpu_topology: std::sync::RwLock::new(None),
             }),
         }
     }

@@ -23,18 +23,21 @@ use dreamvm_core_word::{
     TAG_BOXED, TAG_CONS, TAG_TUPLE,
 };
 use erly_beam_disasm::{
-    Alloc, AllocKind, DisasmError, Instruction as DisasmInsn, Operand, disassemble,
+    Alloc, AllocKind, DisasmError, ExecutableTables, Instruction as DisasmInsn, Operand,
+    disassemble_executable, validate_executable_structure,
 };
-use erly_beam_format::{AtomEncoding, BeamError, ParsedBeam};
+use erly_beam_format::{AtomEncoding, BeamError, LineFile, ParsedBeam};
 use erly_etf::{Sign, Term};
+use sha2::Digest;
 
 use crate::{
     BS_START_PC24_NO_FAIL, BS_START_PC24_RESUME, BifIC, BifSiteDesc, BsBinaryDesc, BsCreateBinDesc,
     BsCreateSegOp, BsGeneralDesc, BsGeneralOp, BsTailDesc, CodeModule, DisasmFunDesc, ExportIC,
     ExtCallDesc, FunLabelDesc, FuncJitSlot, FunctionDesc, ImportDesc, Insn, JumpTableDesc,
-    LambdaDesc, MakeFunDesc, MapKeyIC, MapOpDesc, NO_FAIL_PC, NO_FAIL_PC24, NUM_F_REGS, NUM_X_REGS,
-    NativeRecordOp, Op16, Opcode, RecordDefDesc, RecvMarkerTable, Reg16, TaggedTupleDesc,
-    TupleBuildDesc, TypeTestKind, UpdateRecordDesc, alloc_code_slice, alloc_code_vec_with,
+    LambdaDesc, LineSpanEntry, MakeFunDesc, MapKeyIC, MapOpDesc, NO_FAIL_PC, NO_FAIL_PC24,
+    NUM_F_REGS, NUM_X_REGS, NativeRecordOp, Op16, Opcode, RecordDefDesc, RecvMarkerTable, Reg16,
+    TaggedTupleDesc, TupleBuildDesc, TypeTestKind, UpdateRecordDesc, alloc_code_slice,
+    alloc_code_vec_with,
 };
 
 const FLATMAP_LITERAL_LIMIT: usize = 32;
@@ -144,7 +147,7 @@ pub fn probe_beam_module_meta(bytes: &[u8]) -> Result<(String, [u8; 16]), BeamLo
     } else {
         bytes
     };
-    let parsed = ParsedBeam::parse(container)?;
+    let parsed = ParsedBeam::parse_executable(container)?;
     let mod_name = parsed
         .atoms()
         .first()
@@ -156,6 +159,7 @@ pub fn probe_beam_module_meta(bytes: &[u8]) -> Result<(String, [u8; 16]), BeamLo
 /// Parses and lowers a compiled OTP 29 `.beam` binary into an immutable `CodeModule`
 /// accounted under `OriginAlloc<Code>` with `LitT` materialized in `SPACE_LITERAL`.
 pub fn load_beam_module(bytes: &[u8], atoms: &AtomTable) -> Result<CodeModule, BeamLoadError> {
+    let raw_sha256: [u8; 32] = sha2::Sha256::digest(bytes).into();
     let decoded;
     let container = if bytes.starts_with(b"\x1f\x8b") {
         decoded = decode_gzip_form(bytes)?;
@@ -163,19 +167,27 @@ pub fn load_beam_module(bytes: &[u8], atoms: &AtomTable) -> Result<CodeModule, B
     } else {
         bytes
     };
-    let parsed = ParsedBeam::parse(container)?;
+    let parsed = ParsedBeam::parse_executable(container)?;
     if parsed.atom_encoding() == AtomEncoding::Latin1Obsolete {
         return Err(BeamLoadError::ObsoleteAtomTable);
     }
-    let _ = parsed.lines().transpose()?;
-    let md5 = parsed.module_md5();
     let exports_raw = parsed.exports()?;
     let imports_raw = parsed.imports()?;
-    let locals_raw = parsed.locals().unwrap_or_default();
+    let locals_raw = parsed.locals()?;
+    let lit_terms = parsed.literals().transpose()?.unwrap_or_default();
+    validate_executable_structure(&parsed, &lit_terms)?;
+    let line_table = parsed.lines().transpose()?;
+    let md5 = parsed.module_md5();
     let attributes_etf = parsed.attributes().transpose()?;
     let compile_info_etf = parsed.compile_info().transpose()?;
-    let lit_terms = parsed.literals().transpose()?.unwrap_or_default();
-    let disasm = disassemble(&parsed)?;
+    let disasm = disassemble_executable(
+        &parsed,
+        ExecutableTables {
+            imports: &imports_raw,
+            literals: &lit_terms,
+            lines: line_table.as_ref(),
+        },
+    )?;
 
     let mod_atom = atoms.intern(disasm.module.as_str());
 
@@ -302,6 +314,19 @@ pub fn load_beam_module(bytes: &[u8], atoms: &AtomTable) -> Result<CodeModule, B
     if let Some(recs_chunk) = parsed.chunk(b"Recs") {
         ctx.decode_and_intern_recs_chunk(recs_chunk.data, parsed.atoms(), &lit_terms)?;
     }
+    if let Some(dbgb_chunk) = parsed.chunk(b"DbgB") {
+        crate::debug_info::decode_dbgb_chunk(dbgb_chunk.data, parsed.atoms(), &lit_terms)
+            .map_err(BeamLoadError::DebugInfoChunk)?;
+    }
+    let default_source = format!("{}.erl", disasm.module.as_str());
+    let named_files: std::collections::HashSet<&str> = line_table
+        .as_ref()
+        .map(|lt| lt.files.iter().map(String::as_str).collect())
+        .unwrap_or_default();
+    let mut line_files_vec: Vec<String> = Vec::new();
+    let mut line_file_ids: HashMap<String, u16> = HashMap::new();
+    let mut line_spans: Vec<LineSpanEntry> = Vec::new();
+
     let mut functions: Vec<FunctionDesc> = Vec::with_capacity(disasm.functions.len());
     let mut disasm_functions: Vec<DisasmFunDesc> = Vec::with_capacity(disasm.functions.len());
     let mut on_load_entry_pc: Option<u32> = None;
@@ -333,6 +358,77 @@ pub fn load_beam_module(bytes: &[u8], atoms: &AtomTable) -> Result<CodeModule, B
         });
 
         for insn in &func.instructions {
+            let cur_pc = ctx.insns.len() as u32;
+            let resolved_loc: Option<(&str, u32)> = if let Some(loc) = &insn.location {
+                let file = if named_files.contains(loc.file.as_str()) {
+                    loc.file.as_str()
+                } else {
+                    default_source.as_str()
+                };
+                Some((file, loc.line))
+            } else {
+                let marker_loc_idx = match insn.op.name {
+                    "executable_line" => match insn.args.first() {
+                        Some(Operand::U(idx)) => Some(*idx),
+                        _ => None,
+                    },
+                    "debug_line" => match (insn.args.first(), insn.args.get(1)) {
+                        (Some(Operand::Atom(Some(kind))), Some(Operand::U(idx)))
+                            if kind.as_str() != "entry" =>
+                        {
+                            Some(*idx)
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                marker_loc_idx.and_then(|idx| {
+                    if idx == 0 {
+                        return None;
+                    }
+                    let lt = line_table.as_ref()?;
+                    let entry = lt.entries.get(usize::try_from(idx - 1).ok()?)?;
+                    let file = match &entry.file {
+                        LineFile::Source => default_source.as_str(),
+                        LineFile::Named(i) => {
+                            let named = lt.files.get(*i as usize)?.as_str();
+                            if named_files.contains(named) {
+                                named
+                            } else {
+                                default_source.as_str()
+                            }
+                        }
+                    };
+                    Some((file, entry.line))
+                })
+            };
+            if let Some((file_str, line_num)) = resolved_loc {
+                let file_idx_opt = if let Some(&id) = line_file_ids.get(file_str) {
+                    Some(id)
+                } else if let Ok(id) = u16::try_from(line_files_vec.len()) {
+                    let owned = file_str.to_owned();
+                    line_files_vec.push(owned.clone());
+                    line_file_ids.insert(owned, id);
+                    Some(id)
+                } else {
+                    None
+                };
+                if let Some(file_idx) = file_idx_opt {
+                    let entry = LineSpanEntry {
+                        pc: cur_pc,
+                        file_idx,
+                        line: line_num,
+                    };
+                    if let Some(last) = line_spans.last_mut()
+                        && last.pc == cur_pc
+                    {
+                        *last = entry;
+                    } else {
+                        line_spans.push(entry);
+                    }
+                }
+            }
+
             let before = ctx.insns.len();
             ctx.lower_one(insn, func_idx)?;
             let emitted = ctx.insns.len() - before;
@@ -352,12 +448,15 @@ pub fn load_beam_module(bytes: &[u8], atoms: &AtomTable) -> Result<CodeModule, B
         on_load_entry_pc,
         BeamLoadedMeta {
             md5,
+            raw_sha256,
             attributes_lit,
             compile_info_lit,
             imports_table,
             exports_table,
             locals_table,
             disasm_functions,
+            line_files: line_files_vec,
+            line_spans,
         },
     ))
 }
@@ -398,12 +497,15 @@ fn insn_word_count(insn: &DisasmInsn) -> Result<usize, BeamLoadError> {
 
 struct BeamLoadedMeta {
     md5: [u8; 16],
+    raw_sha256: [u8; 32],
     attributes_lit: RawWord,
     compile_info_lit: RawWord,
     imports_table: Vec<ImportDesc>,
     exports_table: Vec<FunLabelDesc>,
     locals_table: Vec<FunLabelDesc>,
     disasm_functions: Vec<DisasmFunDesc>,
+    line_files: Vec<String>,
+    line_spans: Vec<LineSpanEntry>,
 }
 
 struct LowerCtx<'a> {
@@ -569,6 +671,7 @@ impl<'a> LowerCtx<'a> {
             record_defs: rdefs.into_boxed_slice(),
             native_record_ops: nops.into_boxed_slice(),
             md5: meta.md5,
+            raw_sha256: meta.raw_sha256,
             attributes_lit: meta.attributes_lit,
             compile_info_lit: meta.compile_info_lit,
             lit_table_roots: alloc_code_slice(&self.lit_table_roots),
@@ -576,6 +679,10 @@ impl<'a> LowerCtx<'a> {
             exports_table: alloc_code_slice(&meta.exports_table),
             locals_table: alloc_code_slice(&meta.locals_table),
             disasm_functions: alloc_code_slice(&meta.disasm_functions),
+            line_files: alloc_code_vec_with(meta.line_files.len(), |i| {
+                alloc_code_slice(meta.line_files[i].as_bytes())
+            }),
+            line_spans: alloc_code_slice(&meta.line_spans),
             func_jit_slots,
             module_rx_entry_ptr: core::sync::atomic::AtomicU64::new(0),
             jit_keepalive: std::sync::OnceLock::new(),
@@ -3030,6 +3137,7 @@ impl<'a> LowerCtx<'a> {
             beam_atoms,
             literals,
         };
+        let mut seen_records = std::collections::HashSet::new();
         let mut total_fields = 0usize;
         for _ in 0..record_count {
             let op_byte = cur.next_byte()?;
@@ -3039,6 +3147,9 @@ impl<'a> LowerCtx<'a> {
             let Some(rec_name_str) = cur.read_atom_str()? else {
                 return Err(BeamLoadError::RecordChunk("record name cannot be nil"));
             };
+            if !seen_records.insert(rec_name_str) {
+                return Err(BeamLoadError::RecordChunk("duplicate record in Recs"));
+            }
             let is_exported = match cur.read_atom_str()? {
                 Some("true") => true,
                 Some("false") => false,
@@ -3055,12 +3166,16 @@ impl<'a> LowerCtx<'a> {
             let field_count = list_len / 2;
             total_fields = total_fields.saturating_add(field_count);
 
+            let mut seen_fields = std::collections::HashSet::with_capacity(field_count);
             let mut field_atoms_raw: Vec<RawWord> = Vec::with_capacity(field_count);
             let mut fields_out: Vec<(u32, Option<Op16>)> = Vec::with_capacity(field_count);
             for _ in 0..field_count {
                 let Some(f_str) = cur.read_atom_str()? else {
                     return Err(BeamLoadError::RecordChunk("field name cannot be nil"));
                 };
+                if !seen_fields.insert(f_str) {
+                    return Err(BeamLoadError::RecordChunk("duplicate field in Recs"));
+                }
                 let f_atom = self.atoms.intern(f_str);
                 field_atoms_raw.push(RawWord::atom(f_atom));
                 let def_op = match cur.decode_default_val()? {

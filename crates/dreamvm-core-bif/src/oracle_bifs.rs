@@ -981,44 +981,17 @@ fn cbif_erlang_list_to_existing_atom_1<'call>(
     list_to_atom_impl(env, args[0].raw(), true)
 }
 
-fn format_otp_short_float(f: f64) -> String {
-    if f == 0.0 {
-        return if f.is_sign_negative() {
-            "-0.0".to_owned()
-        } else {
-            "0.0".to_owned()
-        };
-    }
-    let abs = f.abs();
-    if (1.0e-4..1.0e15).contains(&abs) {
-        let mut s = format!("{f}");
-        if !s.contains('.') {
-            s.push_str(".0");
-        }
-        s
-    } else {
-        let raw = format!("{f:e}");
-        if let Some((mant, exp_str)) = raw.split_once('e') {
-            let mant_dot = if mant.contains('.') {
-                mant.to_owned()
-            } else {
-                format!("{mant}.0")
-            };
-            format!("{mant_dot}e{exp_str}")
-        } else {
-            raw
-        }
-    }
-}
-
 fn format_float_with_opts(
     heap: &HeapMut<'_>,
     atoms: &AtomTable,
     f: f64,
     opts_opt: Option<RawWord>,
 ) -> Option<String> {
+    if !f.is_finite() {
+        return None;
+    }
     let Some(opts_w) = opts_opt else {
-        return Some(format!("{f:.20e}"));
+        return Some(dreamvm_core_word::format_float_scientific(f, 20));
     };
     let opts = read_proper_list_words(heap, opts_w)?;
     #[derive(Clone, Copy)]
@@ -1053,7 +1026,7 @@ fn format_float_with_opts(
         }
     }
     match mode {
-        Mode::Short => Some(format_otp_short_float(f)),
+        Mode::Short => Some(dreamvm_core_word::format_float(f)),
         Mode::Decimals(n) => {
             let mut s = format!("{f:.n$}");
             if compact && let Some(dot) = s.find('.') {
@@ -1063,19 +1036,7 @@ fn format_float_with_opts(
             }
             Some(s)
         }
-        Mode::Scientific(n) => {
-            let raw = format!("{f:.n$e}");
-            if let Some((mant, exp_i32)) = raw
-                .split_once('e')
-                .and_then(|(m, e)| Some((m, e.parse::<i32>().ok()?)))
-            {
-                let sign = if exp_i32 < 0 { '-' } else { '+' };
-                let mag = exp_i32.unsigned_abs();
-                Some(format!("{mant}e{sign}{mag:02}"))
-            } else {
-                Some(raw)
-            }
-        }
+        Mode::Scientific(n) => Some(dreamvm_core_word::format_float_scientific(f, n)),
     }
 }
 

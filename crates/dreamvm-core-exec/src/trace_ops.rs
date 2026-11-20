@@ -908,7 +908,7 @@ pub fn try_eval_trace_or_reg_bif<'code>(
         ("erlang", "seq_trace_info", 1) => Some(eval_seq_trace_info(env, kctx, pc, *reds)),
         ("erlang", "seq_trace_print", 1) => Some(eval_seq_trace_print(env, kctx, false)),
         ("erlang", "seq_trace_print", 2) => Some(eval_seq_trace_print(env, kctx, true)),
-        ("erlang", "system_flag", 2) => Some(eval_system_flag(env, kctx, pc, *reds)),
+        ("erlang", "system_flag", 2) => eval_system_flag(env, kctx, pc, *reds),
         ("erts_internal", "garbage_collect", 1) => {
             let mode = env.regs[0];
             let is_major = env
@@ -1877,37 +1877,31 @@ fn eval_system_flag(
     kctx: &mut KernelTurnCtx<'_>,
     pc: usize,
     reds: u32,
-) -> Result<RawWord, Result<usize, TurnOutcome>> {
+) -> Option<Result<RawWord, Result<usize, TurnOutcome>>> {
     let flag_w = env.regs[0];
     let val_w = env.regs[1];
     let Some(atoms) = env.atoms else {
-        return Err(raise_beam_error(
+        return Some(Err(raise_beam_error(
             env,
             pc,
             reds,
             ATOM_ERROR,
             RawWord::atom(ATOM_BADARG),
-        ));
+        )));
     };
     let Some(flag_str) = flag_w.as_atom().and_then(|id| atoms.resolve(id)) else {
-        return Err(raise_beam_error(
-            env,
-            pc,
-            reds,
-            ATOM_ERROR,
-            RawWord::atom(ATOM_BADARG),
-        ));
+        return None;
     };
     match flag_str.as_str() {
         "reset_seq_trace" => {
             if val_w != RawWord::atom(ATOM_TRUE) {
-                return Err(raise_beam_error(
+                return Some(Err(raise_beam_error(
                     env,
                     pc,
                     reds,
                     ATOM_ERROR,
                     RawWord::atom(ATOM_BADARG),
-                ));
+                )));
             }
             let new_ep = kctx.dir.reset_seq_trace();
             if let Some(cold) = env.cold_suspended.as_mut() {
@@ -1917,7 +1911,7 @@ fn eval_system_flag(
                 cold.seq_token = None;
             }
             *kctx.gates &= !gate_bits::SEQ_CAUSAL;
-            Ok(RawWord::atom(ATOM_TRUE))
+            Some(Ok(RawWord::atom(ATOM_TRUE)))
         }
         "sequential_tracer" => {
             let next = if val_w == RawWord::atom(ATOM_FALSE) {
@@ -1925,37 +1919,138 @@ fn eval_system_flag(
             } else if val_w.as_pid().is_some() || val_w.as_port().is_some() {
                 Some(val_w)
             } else {
-                return Err(raise_beam_error(
+                return Some(Err(raise_beam_error(
                     env,
                     pc,
                     reds,
                     ATOM_ERROR,
                     RawWord::atom(ATOM_BADARG),
-                ));
+                )));
             };
             let prev = kctx.dir.set_system_seq_tracer(next);
-            Ok(prev.unwrap_or(RawWord::atom(ATOM_FALSE)))
+            Some(Ok(prev.unwrap_or(RawWord::atom(ATOM_FALSE))))
         }
         "backtrace_depth" => {
-            let Some(d) = val_w.as_small().filter(|&n| n >= 0) else {
-                return Err(raise_beam_error(
+            let Some(d) = val_w.as_small().and_then(|n| u32::try_from(n).ok()) else {
+                return Some(Err(raise_beam_error(
                     env,
                     pc,
                     reds,
                     ATOM_ERROR,
                     RawWord::atom(ATOM_BADARG),
-                ));
+                )));
             };
-            let _ = d;
-            Ok(RawWord::small(8))
+            let prev = env.code_server.map_or(8, |cs| {
+                cs.backtrace_depth
+                    .swap(d, core::sync::atomic::Ordering::AcqRel)
+            });
+            Some(Ok(RawWord::small(i64::from(prev))))
         }
-        _ => Err(raise_beam_error(
-            env,
-            pc,
-            reds,
-            ATOM_ERROR,
-            RawWord::atom(ATOM_BADARG),
-        )),
+        "schedulers_online" => {
+            let total = kctx.dir.num_schedulers();
+            let Some(n) = val_w
+                .as_small()
+                .and_then(|v| usize::try_from(v).ok())
+                .filter(|&v| (1..=total).contains(&v))
+            else {
+                return Some(Err(raise_beam_error(
+                    env,
+                    pc,
+                    reds,
+                    ATOM_ERROR,
+                    RawWord::atom(ATOM_BADARG),
+                )));
+            };
+            let prev = kctx.dir.set_online_schedulers(n);
+            Some(Ok(RawWord::small(prev as i64)))
+        }
+        "min_heap_size" => {
+            let Some(n) = val_w.as_small().and_then(|v| usize::try_from(v).ok()) else {
+                return Some(Err(raise_beam_error(
+                    env,
+                    pc,
+                    reds,
+                    ATOM_ERROR,
+                    RawWord::atom(ATOM_BADARG),
+                )));
+            };
+            let rounded = dreamvm_core_code::otp_next_heap_size(n.max(1));
+            let prev = env.code_server.map_or(233, |cs| {
+                cs.min_heap_size
+                    .swap(rounded, core::sync::atomic::Ordering::AcqRel)
+            });
+            Some(Ok(RawWord::small(prev as i64)))
+        }
+        "min_bin_vheap_size" => {
+            let Some(n) = val_w.as_small().and_then(|v| usize::try_from(v).ok()) else {
+                return Some(Err(raise_beam_error(
+                    env,
+                    pc,
+                    reds,
+                    ATOM_ERROR,
+                    RawWord::atom(ATOM_BADARG),
+                )));
+            };
+            let rounded = dreamvm_core_code::otp_next_heap_size(n.max(46_422));
+            let prev = env.code_server.map_or(46_422, |cs| {
+                cs.min_bin_vheap_size
+                    .swap(rounded, core::sync::atomic::Ordering::AcqRel)
+            });
+            Some(Ok(RawWord::small(prev as i64)))
+        }
+        "fullsweep_after" => {
+            let Some(n) = val_w
+                .as_small()
+                .and_then(|v| usize::try_from(v).ok())
+                .filter(|&v| v <= usize::from(u16::MAX))
+            else {
+                return Some(Err(raise_beam_error(
+                    env,
+                    pc,
+                    reds,
+                    ATOM_ERROR,
+                    RawWord::atom(ATOM_BADARG),
+                )));
+            };
+            let prev = env.code_server.map_or(65_535, |cs| {
+                cs.fullsweep_after
+                    .swap(n, core::sync::atomic::Ordering::AcqRel)
+            });
+            Some(Ok(RawWord::small(prev as i64)))
+        }
+        "cpu_topology" => {
+            let parsed = env
+                .heap
+                .with_turn_read(val_w, |read, bw| {
+                    dreamvm_core_code::cpu_topology::validate_cpu_topology_turn(read, bw, atoms)
+                })
+                .ok_or(())
+                .and_then(|r| r);
+            let Ok(next_opt) = parsed else {
+                return Some(Err(raise_beam_error(
+                    env,
+                    pc,
+                    reds,
+                    ATOM_ERROR,
+                    RawWord::atom(ATOM_BADARG),
+                )));
+            };
+            let prev_defined = env.code_server.and_then(|cs| {
+                let mut guard = cs
+                    .defined_cpu_topology
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner());
+                core::mem::replace(&mut *guard, next_opt)
+            });
+            let prev_used = prev_defined
+                .or_else(|| dreamvm_core_code::cpu_topology::detected_cpu_topology().cloned());
+            let prev_word = match prev_used {
+                Some(topo) => crate::beam_ops::materialize_cpu_shape(env, &topo.to_term_shape()),
+                None => RawWord::atom(dreamvm_core_word::ATOM_UNDEFINED),
+            };
+            Some(Ok(prev_word))
+        }
+        _ => None,
     }
 }
 

@@ -3850,35 +3850,58 @@ fn impl_erts_beamfile_chunk_2<'call>(
     call: &mut CompatNativeCall<'call>,
     args: CompatBifArgs<'call>,
 ) -> CompatOutcome<'call> {
-    let Some(bytes) = args.get(0).and_then(|t| t.as_aligned_bytes()) else {
+    let Some(beam_val) = args.raw_arg(0) else {
         return call.raise(CompatExceptionSpec::Badarg);
     };
-    let Some(id_elems) = args
-        .get(1)
-        .and_then(|t| {
-            t.try_fold_list(Vec::with_capacity(4), |mut acc, item| {
-                if acc.len() >= 4 {
-                    return Err(());
-                }
-                let b = item.as_i64().and_then(|v| u8::try_from(v).ok()).ok_or(())?;
-                acc.push(b);
-                Ok(acc)
+    let chunk_range = {
+        let Some(bytes) = args.get(0).and_then(|t| t.as_aligned_bytes()) else {
+            return call.raise(CompatExceptionSpec::Badarg);
+        };
+        let Some(id_elems) = args
+            .get(1)
+            .and_then(|t| {
+                t.try_fold_list(Vec::with_capacity(4), |mut acc, item| {
+                    if acc.len() >= 4 {
+                        return Err(());
+                    }
+                    let b = item.as_i64().and_then(|v| u8::try_from(v).ok()).ok_or(())?;
+                    acc.push(b);
+                    Ok(acc)
+                })
+                .ok()
+                .flatten()
             })
-            .ok()
-            .flatten()
-        })
-        .filter(|v| v.len() == 4)
-    else {
-        return call.raise(CompatExceptionSpec::Badarg);
+            .filter(|v| v.len() == 4)
+        else {
+            return call.raise(CompatExceptionSpec::Badarg);
+        };
+        let chunk_id: [u8; 4] = [id_elems[0], id_elems[1], id_elems[2], id_elems[3]];
+        let Ok(beam) = erly_beam_format::ParsedBeam::parse(&bytes) else {
+            drop(bytes);
+            return call.return_atom_str("undefined");
+        };
+        match beam.chunk(&chunk_id) {
+            Some(raw) if !raw.data.is_empty() => {
+                let Some(range) = bytes.subslice_range(raw.data) else {
+                    let copied = raw.data.to_vec();
+                    drop(bytes);
+                    return call.return_bytes(&copied);
+                };
+                range
+            }
+            _ => {
+                drop(bytes);
+                return call.return_atom_str("undefined");
+            }
+        }
     };
-    let chunk_id: [u8; 4] = [id_elems[0], id_elems[1], id_elems[2], id_elems[3]];
-    let Ok(beam) = erly_beam_format::ParsedBeam::parse(&bytes) else {
-        return call.return_atom_str("undefined");
-    };
-    match beam.chunk(&chunk_id) {
-        Some(raw) if !raw.data.is_empty() => call.return_bytes(raw.data),
-        _ => call.return_atom_str("undefined"),
-    }
+    call.return_built(|b| {
+        b.extract_otp_sub_binary(
+            dreamvm_core_bif::compat_v1_shim::CompatBuilt::from_bif_val(beam_val),
+            chunk_range.start,
+            chunk_range.len(),
+        )
+    })
 }
 
 fn impl_erts_beamfile_module_md5_1<'call>(

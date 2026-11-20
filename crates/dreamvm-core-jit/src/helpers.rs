@@ -1305,7 +1305,9 @@ pub extern "C" fn rt_exec_complex(
                 let mod_w = env.regs.get(arity).copied().unwrap_or(RawWord::nil());
                 let fun_w = env.regs.get(arity + 1).copied().unwrap_or(RawWord::nil());
                 let (Some(m_atom), Some(f_atom)) = (mod_w.as_atom(), fun_w.as_atom()) else {
-                    return raise_beam_error(env, pc, reds, ATOM_ERROR, RawWord::atom(ATOM_BADARG));
+                    return dreamvm_core_exec::beam_ops::raise_apply_opcode_badarg(
+                        env, pc, reds, arity,
+                    );
                 };
                 let r = dispatch_mfa_dynamic_with_kernel(
                     env,

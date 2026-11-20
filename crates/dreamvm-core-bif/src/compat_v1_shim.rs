@@ -2364,6 +2364,32 @@ impl<'call> CompatNativeBuild<'_, 'call> {
         Ok(CompatBuilt(BifVal::from_raw_unchecked_call(raw)))
     }
 
+    pub fn extract_otp_sub_binary(
+        &mut self,
+        bin: CompatBuilt<'call>,
+        byte_offset: usize,
+        byte_len: usize,
+    ) -> Result<CompatBuilt<'call>, CompatBuildErr> {
+        let Some(bit_offset) = byte_offset.checked_mul(8) else {
+            return Err(CompatBuildErr::BadArg);
+        };
+        let Some(bit_len) = byte_len.checked_mul(8) else {
+            return Err(CompatBuildErr::BadArg);
+        };
+        let mut st = self.frame.state.borrow_mut();
+        let raw = dreamvm_core_heap::binary::extract_otp_bitstring_raw(
+            &mut st.heap,
+            bin.raw(),
+            bit_offset,
+            bit_len,
+        )
+        .map_err(|e| match e {
+            HeapErr::SystemLimit => CompatBuildErr::SystemLimit,
+            _ => CompatBuildErr::BadArg,
+        })?;
+        Ok(CompatBuilt(BifVal::from_raw_unchecked_call(raw)))
+    }
+
     #[inline(always)]
     pub fn cons(
         &mut self,

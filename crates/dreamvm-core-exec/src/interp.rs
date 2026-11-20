@@ -1319,7 +1319,7 @@ pub fn run_turn_with_kernel(
                 let m_opt = env.regs.get(a_idx).and_then(|w| w.as_atom());
                 let f_opt = env.regs.get(a_idx + 1).and_then(|w| w.as_atom());
                 let (Some(m_atom), Some(f_atom)) = (m_opt, f_opt) else {
-                    match raise_beam_error(env, pc, reds, ATOM_ERROR, RawWord::atom(ATOM_BADARG)) {
+                    match crate::beam_ops::raise_apply_opcode_badarg(env, pc, reds, a_idx) {
                         Ok(next_pc) => pc = next_pc,
                         Err(out) => return out,
                     }
