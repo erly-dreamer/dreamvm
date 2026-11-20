@@ -37,6 +37,7 @@ When the protocol is a fixed-shape record — the sort of thing Erlang code
 pattern-matches on positionally — use `#[term(tuple)]`:
 
 ```rust
+# use dreamvm_native::prelude::*;
 #[derive(Clone, Debug, Encode, Decode)]
 #[term(tuple)]
 struct Point {
@@ -49,8 +50,9 @@ struct Point {
 so the Rust type and the Erlang pattern stay in step without a second
 declaration.
 
-Tuple structs default to tagged tuples already; `#[term(map)]` forces the map
-representation when you want it.
+Tuple structs always encode as tagged tuples: `struct Pair(i64, i64)` is
+`{pair, 1, 2}`. `#[term(tag = "...")]` and `#[term(rename = "...")]` choose a
+different tag or map key when the Erlang name differs from the Rust one.
 
 The tradeoff is the usual one between the two shapes on the BEAM: tuples are
 compact and match positionally but break when the shape changes, and maps
@@ -85,7 +87,9 @@ Field names become atom keys automatically. For an atom in your own code, use
 `atom("...")` from the prelude:
 
 ```rust
+# use dreamvm_native::prelude::*;
 let ok_reply = (atom("ok"), 42_u64);
+# let _ = ok_reply;
 ```
 
 `atom` accepts only static strings, which is a deliberate limit. Atoms are
@@ -104,6 +108,7 @@ Enums are the natural fit for "one of several messages", and they land on the
 Erlang shapes that BEAM code already expects:
 
 ```rust
+# use dreamvm_native::prelude::*;
 #[derive(Clone, Debug, Encode, Decode)]
 enum Command {
     Stop,                                     // the atom `stop`
@@ -126,6 +131,9 @@ Structs and enums nest freely, as long as every field type also implements the
 traits:
 
 ```rust
+# use dreamvm_native::prelude::*;
+# #[derive(Clone, Debug, Encode, Decode)]
+# enum Command { Stop }
 #[derive(Clone, Debug, Encode, Decode)]
 struct Update {
     id: String,
@@ -137,14 +145,12 @@ struct Update {
 ## When the shape is unknown
 
 Sometimes you are forwarding a payload, or accepting something whose structure
-is the sender's business. Two dynamic types cover that:
-
-- **`TermRef<'a>`** — a borrowed, read-only view. Inspect a term without
-  copying it.
-- **`OwnedTerm`** — a detached term that owns its data. Use it when the term
-  must be stored in a struct, survive a suspension point, or be forwarded.
+is the sender's business. `OwnedTerm` holds any term as a detached value that
+owns its data, so it can be stored in a struct, cross threads, survive a
+suspension point, or be forwarded unchanged:
 
 ```rust
+# use dreamvm_native::prelude::*;
 #[derive(Clone, Debug, Encode, Decode)]
 struct Wrapper {
     event_id: u64,
@@ -152,19 +158,13 @@ struct Wrapper {
 }
 ```
 
-`OwnedTerm` works as a nested `Decode` field, so a typed envelope can retain an
-open payload beside ordinary values and registered resources. The decoder
-skips the payload's descendants and keeps its exact immutable source; it does
-not turn a native resource into portable ETF data.
+`OwnedTerm` works as a nested `Decode` field, so a typed envelope can keep an
+open payload beside ordinary values. Decoding copies that subterm out of the
+message, so the payload does not keep the rest of the message alive. Inspect
+it later with `as_atom`, `as_i64`, or `decode::<T>()` once you know its shape.
 
-The borrow/own split is the same distinction Rust makes everywhere, applied to
-term memory: `TermRef` is tied to the scope that produced it, and `OwnedTerm`
-is what you need the moment the term outlives that scope.
-
-A retained compound child shares the source backing. Keeping a small compound
-payload can keep a large sibling binary or resource alive until that payload
-is dropped. Inline integers and atoms are portable and do not retain sibling
-backing. DREAM does not copy every opaque field to shorten that lifetime.
+For data that only needs to be read during one decode, a `&str` or `&[u8]`
+field borrows the binary payload instead of copying it.
 
 ## Typed requests and replies
 
@@ -172,6 +172,7 @@ backing. DREAM does not copy every opaque field to shorten that lifetime.
 so a call site knows its own return type:
 
 ```rust
+# use dreamvm_native::prelude::*;
 #[derive(Clone, Debug, Encode, Decode, Request)]
 #[reply(u64)]
 enum CounterCall {
@@ -180,9 +181,18 @@ enum CounterCall {
 }
 ```
 
-```rust
+```rust,no_run
+# use std::time::Duration;
+# use dreamvm_native::prelude::*;
+# #[derive(Clone, Debug, Encode, Decode, Request)]
+# #[reply(u64)]
+# enum CounterCall { Increment(u64), Get }
+# fn demo(svc: &ProcessHandle) -> Result<(), Box<dyn std::error::Error>> {
 // The compiler knows this is a u64.
 let value = svc.call_blocking(CounterCall::Increment(5), Duration::from_secs(2))?;
+# let _: u64 = value;
+# Ok(())
+# }
 ```
 
 The pairing is checked once, at the type definition, instead of at every call

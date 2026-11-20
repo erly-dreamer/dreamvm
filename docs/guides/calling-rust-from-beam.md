@@ -5,14 +5,11 @@ it from Erlang or Elixir. A BIF is a runtime-provided BEAM function; the caller
 uses an ordinary module, function, and arity. For example:
 
 ```rust
-use dreamvm_native::bif::{bif, BifArgs, NativeCall, NativeOutcome};
+use dreamvm_native::bif::{BifCtx, BifRet, BifVal, bif};
 
 #[bif(module = "native_math", arity = 1)]
-fn identity<'call>(
-    call: &mut NativeCall<'call>,
-    args: BifArgs<'call>,
-) -> NativeOutcome<'call> {
-    call.return_argument(args, 0).expect("declared argument exists")
+fn identity<'call>(_ctx: &mut BifCtx<'call>, args: &[BifVal<'call>]) -> BifRet<'call> {
+    BifRet::ok(args[0])
 }
 ```
 
@@ -24,25 +21,21 @@ crates = [{ name = "my_native", path = "native/my_native" }]
 ```
 
 The assembled executable collects its linked registrations. BEAM code can then
-call `native_math:identity(Value)` and receives that same value. The Rust call
-context lends arguments only for the callback and stages results in the calling
-process. Keep synchronous bodies bounded because they run on a scheduler thread.
-See [Native functions](native-functions.md) for projection, result construction,
-exceptions, costs, and NIF wrapper registration. Process-aware callbacks can
-select an owned same-pid MFA or fun application through `ProcessBifContext`,
-then finish in a one-shot Rust continuation after the caller is restored.
-The scoped lexical call boundary handles synchronous lexical work.
+call `native_math:identity(Value)` and receives that same value. The function
+runs inside the calling process: its arguments are valid only for the call, and
+its result is written onto the caller's heap. Keep the body bounded because it
+runs on a scheduler thread. See [Native functions](native-functions.md) for
+reading arguments, building results, exceptions, costs, and NIF wrapper
+registration.
 
 ## Choose a function or process
 
 Use a function for a short operation with a direct return value. Use a Rust
-process when Rust should own the receive loop and service state, or when its
-body needs asynchronous or blocking work.
+process when Rust should own the receive loop and service state, wait for
+another process, or do asynchronous or blocking work.
 An OTP behaviour can instead retain its state as BEAM terms and call Rust
 functions; see the
 [event handler example](native-functions.md#supply-callbacks-to-an-otp-behaviour).
-Runtime-installed compiled Rust service factories can be started through
-`dreamvm:spawn_native/2,3`; see [Use Erlang and Rust](erlang-with-rust.md).
 Rust can call BEAM functions through typed imports or eval; see
 [Call BEAM code from Rust](calling-beam-from-rust.md).
 

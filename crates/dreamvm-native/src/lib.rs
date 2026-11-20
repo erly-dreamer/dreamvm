@@ -269,7 +269,7 @@ pub mod codec {
     pub use dreamvm_nif::core_codec::{
         BeamDecode as Decode, BeamEncode as Encode, BifCtxSink, CachedAtomKey,
         CoreDecodeError as DecodeError, CoreEncodeError as EncodeError, FlatMapFieldCache,
-        TermSink, TurnDecoder, encode_to_bif_ctx,
+        TermSink, TurnByteScratch, TurnDecoder, encode_to_bif_ctx,
     };
     pub use dreamvm_nif::{
         BeamException, BigInt, ByteList, Bytes, ConvError, ExceptionClass, OwnedTerm,
@@ -315,7 +315,9 @@ pub mod bif {
     //! such as ETS or resources takes a [`CoreBifEnv`] instead. From that
     //! environment, encode a Rust result onto the calling process's heap with
     //! [`encode_to_bif_ctx`](crate::codec::encode_to_bif_ctx)`(&value, env.ctx,
-    //! env.atoms)`.
+    //! env.atoms)`. To decode a typed argument, build a
+    //! [`TurnDecoder`](crate::codec::TurnDecoder) over `env.turn_read()` with
+    //! `env.atoms` and a [`TurnByteScratch`](crate::codec::TurnByteScratch).
     //!
     //! ```
     //! use dreamvm_native::bif::{BifCtx, BifRet, BifVal, bif};

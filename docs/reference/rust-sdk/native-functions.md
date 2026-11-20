@@ -1,26 +1,15 @@
 # Write Rust functions that BEAM code can call
 
 `#[bif]` and the Rustler shim let BEAM code call Rust functions linked into
-the application executable. The runtime provides scoped value and resource
-codecs, destination-owned results, and panic containment. Rustler wrappers
-activate their callbacks through `load_nif/2` for each loaded module version.
-Runtime-installed Rust process factories are a separate path. Use DREAM-native
-for new DREAM-specific code. Choose
-Rustler compatibility when keeping the source runnable on standard Erlang/OTP
-is a concrete requirement.
+the application executable. The call runs inside the calling BEAM process, on
+its scheduler thread, and returns a term or raises an exception there. Use
+DREAM-native for new DREAM-specific code. Choose Rustler compatibility when
+keeping the source runnable on standard Erlang/OTP is a concrete requirement.
 
-The available authoring boundary is a synchronous lexical `NativeCall` callback
-or a supported Rustler normal/dirty callback. Process-aware `#[bif]` callbacks
-can select `ProcessBifContext::apply` for an MFA or `apply_fun` for an owned
-local or external fun, with owned arguments and a one-shot completion recipe. The child uses the same pid, dictionary, and resident
-mailbox, and the runtime restores the caller before running the continuation.
-A callback selects at most one process operation. The low-level
-`ProcessBifContext::select_dist_spawn_abandon` selects abandonment for the
-current process. After selecting it, the callback must immediately return the
-atom `true` without retained result pins. The runtime replaces that placeholder
-with the actual abandonment boolean when the operation settles. A callback
-cannot retain a process heap borrow across a suspension. See
-[owned callback calls](../../guides/native-functions.md#call-beam-from-a-process-aware-function).
+A DREAM-native callback is synchronous: it reads its arguments, writes its
+result onto the caller's heap, and returns. It cannot wait for another process
+or keep a borrow of the caller's heap after it returns. Work that needs a
+mailbox, a wait, or its own lifetime belongs in a native process.
 
 | Door | Start here when | Rust dependency |
 | --- | --- | --- |
@@ -41,10 +30,8 @@ one-minute rule, runtime guarantees, trust boundary, and migration steps.
 
 ## Current examples and evidence
 
-[Embedded rules](../../../examples/embedded-rules/) links a lexical `#[bif]`
-fee helper into a standalone executable. Its loaded Erlang module calls that
-helper while Async and Thread callers retain their pid, mailbox and dictionary
-across process-owned apply. Start there for the DREAM-native function path.
+[Embedded rules](../../../examples/embedded-rules/) links a `#[bif]` fee
+helper into a standalone executable whose loaded Erlang module calls it.
 
 The [ported-NIF example](../../../examples/ported-nif/) uses the same Elixir
 wrapper and Rustler source for stock OTP and an assembled DREAM executable.
@@ -83,33 +70,56 @@ shapes, borrowed-value lifetime, atom policy, and dirty-call boundary.
 ## Door A: write a DREAM-native function
 
 A native crate depends on `dreamvm-native`. DREAM calls a runtime-implemented
-BEAM function a BIF, or built-in function. A declaration receives a scoped
-argument cohort and result capability:
+BEAM function a BIF, or built-in function. This one adds two integers:
 
 ```rust
-use dreamvm_native::bif::{bif, bif_module, BifArgs, NativeCall, NativeOutcome};
+use dreamvm_native::bif::{BifErr, BifRet, BifVal, CoreBifEnv, bif, bif_module};
+use dreamvm_native::codec::encode_to_bif_ctx;
 
 bif_module!("native_math");
 
-#[bif(arity = 0)]
-fn always_true<'call>(
-    call: &mut NativeCall<'call>,
-    args: BifArgs<'call>,
-) -> NativeOutcome<'call> {
-    call.return_bool(args, true)
-        .expect("the result fits in the current process")
+#[bif(arity = 2)]
+fn add<'ctx, 'call, 'vm>(
+    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let (Some(left), Some(right)) = (args[0].as_small(), args[1].as_small()) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    let sum = i128::from(left) + i128::from(right);
+    match encode_to_bif_ctx(&sum, env.ctx, env.atoms) {
+        Ok(term) => BifRet::ok(term),
+        Err(_) => BifRet::err(BifErr::SystemLimit),
+    }
 }
+# fn main() {}
 ```
 
-Declare `arity` explicitly. It describes BEAM arguments, not the Rust callback
-parameters. `name` defaults to the Rust function name, and `cost` defaults to
-one reduction. `bif_module!` supplies the BEAM module name for declarations in
-its Rust module.
+Once the crate is linked into the application, Erlang code calls it as
+`native_math:add(20, 22)` and gets `42`. A non-integer argument raises
+`error:badarg`, as a BEAM BIF does.
 
-`BifArgs` lends the call's values for lexical projection. `NativeCall` stages
-the return value or a typed `ExceptionSpec`, preserving the destination's
-ownership. The argument cohort and result capability cannot be retained as a
-process heap borrow after the callback returns.
+Declare `arity` explicitly. It counts BEAM arguments: the Rust callback takes
+the call context and an argument slice instead of one parameter per BEAM
+argument. `name` defaults to the Rust function name, and `cost` defaults to one
+reduction. `bif_module!` supplies the BEAM module name for the declarations in
+its crate; `#[bif(module = "...")]` names it per function instead.
+
+Choose the first parameter by what the function needs:
+
+| Parameter | Use it when |
+| --- | --- |
+| `&mut BifCtx<'call>` | The result is one of the arguments, or the function only inspects them |
+| `&mut CoreBifEnv<'ctx, 'call, 'vm>` | The function needs the VM: the atom table, ETS, resources, persistent terms, or the caller's pid |
+
+A `BifVal<'call>` is a term handle valid only during this call.
+`BifVal::as_small` reads a small integer and `BifVal::as_atom` an atom's index;
+`env.atoms` resolves that index to its name. Build results with
+`encode_to_bif_ctx(&value, env.ctx, env.atoms)`, which writes any
+[`Encode`](terms-and-codec.md) value onto the caller's heap. Return
+`BifRet::ok(term)`, or `BifRet::err` with a `BifErr` to raise `badarg`,
+`badarity`, `badmap`, `badkey`, `system_limit`, or `badarith` in the caller.
+Do not panic in a callback: return a `BifErr` for every invalid input.
 
 Link registrations through the application's native crate manifest. When
 keeping an existing NIF wrapper, declare its exact generated `*_BIF` function
@@ -117,17 +127,12 @@ set with `register_nif_interception!`; the VM validates the module and native
 crate owner. See [Building a mixed
 application](assembly.md#link-native-rust-crates) for crate entries.
 
-Application messaging protocols and typed services use `Encode` and `Decode`
-derives. These stage destination-owned encoding recipes and bounded owned
-decoding; they are separate from the lexical BIF signature. See [Terms and the
-codec](terms-and-codec.md).
-
 ### Keep synchronous work bounded
 
-The callback runs on a scheduler thread. It must not block or wait for another
-process. DREAM-native dirty BIF registration is unavailable; use an async or
-thread process when work needs blocking or offloaded execution, and a fiber
-for cooperative scheduler operations. See [Environment and
+The callback runs on a scheduler thread. It must not block, sleep, or wait for
+another process. `#[bif]` has no dirty-scheduler option: use an async or thread
+process when work needs blocking or offloaded execution, and a fiber for
+cooperative scheduler operations. See [Environment and
 suspension](env-and-suspend.md) for these boundaries.
 
 ## Door B: keep supported Rustler source
@@ -149,10 +154,10 @@ crates = [
 ```
 
 The generated Cargo project patches that crate's `rustler` dependency to
-DREAM's shim. Rustler's call-scoped `Env` keeps its 0.37.4 API; it does not
-expose DREAM-native `apply` or `apply_fun`. Use the separate
-[process-aware callback API](../../guides/native-functions.md#call-beam-from-a-process-aware-function)
-when Rust must select an owned BEAM call and resume afterward.
+DREAM's shim. Rustler's call-scoped `Env` keeps its 0.37.4 API. A function
+cannot call back into BEAM code and resume; when Rust must call BEAM and use
+the result, run it in a native process, which can
+[call BEAM functions](../../guides/calling-beam-from-rust.md).
 
 Source inside the supported subset keeps its Rustler declarations:
 
@@ -1036,8 +1041,7 @@ checked method.
 
 An unchanged Rustler dirty NIF has no cancellation parameter. DREAM's generated
 wrapper ignores its synthesized token, so the Rustler body runs to completion
-as it does on stock BEAM. A hand-written DREAM dirty BIF may instead accept and
-cooperatively check `CancelToken`. Killing the Rustler caller suppresses its
+as it does on stock BEAM. Killing the Rustler caller suppresses its
 BEAM continuation while the admitted body completes. Its resource owners and
 retained module generation remain valid through completion; a resource-backed
 binary can keep that allocation alive afterward.
@@ -1078,57 +1082,35 @@ calling process for a BIF so other runnable processes get opportunities to run.
 The charge is accounting, not preemption: reaching the budget does not stop a
 Rust function in the middle of its body.
 
-Current `#[bif]` cost behavior is deterministic:
+Declare the charge with `cost`:
 
 - Omitting `cost` charges `1`.
 - `cost = 5` or `cost = SOME_U32_CONST` declares a constant cost.
-- A string expression such as `cost = "len(arg1) / 16 + 1"` declares a dynamic
-  cost. `len(argN)` observes the live term: up to 160,000 list cells, binary
-  bytes, tuple arity, or map entries. Other term shapes contribute `1`. The DSL
-  supports non-negative integers, `+`, `-`, `*`, `/`, parentheses, and
-  `len(argN)`.
-- An explicit constant or dynamic expression is authoritative. Base it on the
-  operation's source-defined accounting or its algorithmic work rather than a
-  guess.
+- A string expression such as `cost = "len(arg1) / 16 + 1"` declares a cost
+  that grows with an argument. `len(argN)` names the Nth BEAM argument,
+  counting from 1. The expression supports non-negative integers, `+`, `-`,
+  `*`, `/`, parentheses, and `len(argN)`; `#[bif]` rejects an `argN` beyond
+  the declared arity.
+- Base an explicit cost on the operation's algorithmic work rather than a
+  guess. A Rustler function keeps Rustler's own accounting: one reduction per
+  call plus any `consume_timeslice` charge its body makes.
 
-There is no automatic cost-calibration command today. DREAM does have a narrow
-construction-time overlay seam for reviewed constants: the executable embeds
-the rows, then resolves stateless, process-aware, and environment-aware tables
-once while the VM is built. An entry must exactly match its registration pole,
-MFA, native package, and Rust declaration origin. Only a normal DREAM `#[bif]`
-whose cost was omitted and whose descriptor owns the charge is eligible.
-Explicit costs always win. The production overlay is currently empty, so
-omitting `cost` still means `1` in every released path.
-
-Measurements can inform a review, but no suggestion silently changes an
-explicit cost or a Rustler function's scheduling semantics. Shim-lowered Rustler functions all
-retain the stock-compatible one-reduction descriptor baseline and are marked
-descriptor-plus-body, even when they do not take `Env`. That forced explicit
-metadata is compatibility/report-only provenance, not evidence that the NIF
-author measured the cost. An explicit `consume_timeslice` call performs the
-additional live body charge and asks whether the NIF should return soon; a
-guessed descriptor cost is not a replacement for that cooperative request.
-
-After assembly, `dreamvm inspect native-costs` audits the declarations linked
-into that exact executable; add `--json` for the versioned machine-readable
-form. The [native cost declaration census reference](../native-cost-census.md)
-defines its fields and dispositions. This is read-only declaration evidence,
-not measurement, calibration, automatic table generation, or a view of the
-resolved runtime tables. Running it changes nothing.
+After assembly, `dreamvm inspect native-costs` lists the declarations linked
+into that executable; add `--json` for the versioned machine-readable form.
+The [native cost declaration census reference](../native-cost-census.md)
+defines its fields. It reads declarations only and changes nothing.
 
 Cost metadata never makes an unbounded normal body safe. Choose the execution
 shape from the work:
 
 | Shape | Use it for |
 | --- | --- |
-| Normal BIF | Short, bounded, non-blocking work that finishes in the current call |
-| Dirty CPU or I/O BIF | One bounded call that must leave the scheduler thread; DREAM-native dirty functions use owned inputs and cooperative cancellation |
-| Trap | Asynchronous continuation where the caller must park and later resume; dirty scheduling uses this machinery, and lower-level runtime integrations can return traps |
-| Native process or typed service | Long-lived work, owned state, a mailbox, backpressure, a separate failure lifecycle, or supervision |
+| `#[bif]` | Short, bounded, non-blocking work that finishes in the current call |
+| Rustler dirty NIF | Existing Rustler source whose bounded call must leave the scheduler thread |
+| Native process or typed service | Waiting, blocking, long-lived work, owned state, a mailbox, backpressure, a separate failure lifecycle, or supervision |
 
 Do not block a scheduler thread while waiting for another process, a condition
-variable, or I/O. For a long-lived async operation, a native process is usually
-clearer than repeatedly offloading dirty calls. [Performance at the Rust and
+variable, or I/O. For a long-lived async operation, use a native process. [Performance at the Rust and
 BEAM boundary](performance.md) explains the measurement and scheduling
 tradeoffs; [Failures and cancellation](lifecycle.md) covers the observable
 failure contracts.

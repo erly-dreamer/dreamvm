@@ -66,8 +66,9 @@ home:
   `OwnedTerm`, `BigInt`, `BeamException`, `ExceptionClass`, `ConvError`,
   `EncodeError`/`DecodeError`, and the sink and decoder vocabulary a manual
   implementation uses (`TermSink`, `TurnDecoder`, `RawWord`, `BrandWord`,
-  `CachedAtomKey`, `FlatMapFieldCache`), plus `BifCtxSink` and
-  `encode_to_bif_ctx` for BIF results. Helpers that need VM tables the SDK
+  `CachedAtomKey`, `FlatMapFieldCache`), plus `BifCtxSink`,
+  `encode_to_bif_ctx`, and `TurnByteScratch` for BIF results and typed BIF
+  arguments. Helpers that need VM tables the SDK
   does not expose stay in `dreamvm-nif` and `dreamvm-host-runtime`.
 - `messaging`: `Request` trait and derive, `Delivery`, `DownObject`, `ReplyTo`.
 - `process`: `Node`, `ProcessHandle`, `ProcessSpec` and its home aliases,

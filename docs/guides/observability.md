@@ -2,9 +2,8 @@
 
 DREAM exposes BEAM process inspection, crashdumps, logging, and health probes.
 Rust-only process homes have their own pid, mailbox, and lifecycle inspection.
-BEAM callers can start runtime-installed compiled Rust service factories; see
-[Use Erlang and Rust](erlang-with-rust.md). Support for `sys:get_state/1` depends
-on the service protocol, not merely on having a Rust process PID.
+Support for `sys` requests depends on the service protocol, not merely on having
+a Rust process PID.
 Ordinary `process_info/2` queries on these Rust services read their current
 resident status, monitors, links, mailbox, and heap state. Native services have
 no BEAM interpreter frames.
@@ -302,28 +301,21 @@ large maps can have different counts in different VM histories because OTP's
 internal routing hash is representation-local. This copied-word quantity is
 separate from live allocation bytes and unique-object sizing.
 
-For a snapshot of every native process, `dreamvm:native_info/0` paginates:
-
-```erlang
-{Page, Continuation} = dreamvm:native_info().
-```
-
-`dreamvm:native_info/1` takes a pid and returns a map with the native process
-type, its process home, and resource usage. It returns `undefined` for a pid
-that is not a native process, which is how you tell the two kinds apart.
-
 ## Inspecting processes from Rust
 
 Host control logic and tests can query without dropping into Erlang:
 
-```rust
+```rust,no_run
 use dreamvm_native::prelude::*;
 
+# async fn check(process: &ProcessHandle) -> Result<(), Box<dyn std::error::Error>> {
 let Some(summary) = process.summary().await? else {
     // The process has already exited.
     return Ok(());
 };
 println!("mailbox depth: {}", summary.message_queue_len);
+# Ok(())
+# }
 ```
 
 The `Option` is the interesting part: a process that has exited is a normal
@@ -333,39 +325,14 @@ up.
 
 ## Exposing service state
 
-`sys:get_state/1` is how BEAM operators inspect a `gen_server`. A native
-service exposes an immutable diagnostic value through `inspect_state`:
-
-```rust
-use dreamvm_native::prelude::*;
-
-struct Counter {
-    diagnostic_state: OwnedTerm,
-}
-
-impl TypedGenServer for Counter {
-    // ... protocol associated types ...
-
-    fn inspect_state(&self) -> Option<OwnedTerm> {
-        Some(self.diagnostic_state.clone())
-    }
-}
-```
-
-Retain a value admitted by the same VM, such as an owned BEAM evaluation result.
-Refresh the diagnostic snapshot alongside state changes. Construct its public
-fields explicitly, omitting secrets or replacing their values with
-`'$redacted'`. The runtime does not derive or redact Rust fields automatically.
-
-For a snapshot shaped as `#{count => Count, api_key => '$redacted'}`, query it
-from Erlang:
-
-```erlang
-#{count := Count, api_key := '$redacted'} = dreamvm_native:get_state(CounterPid).
-```
-
-`dreamvm_native:get_state/1` uses the same `{system, From, get_state}` protocol
-as `sys:get_state/1`. A service returning `None` exposes `'$opaque'`.
+`sys:get_status/2` is how BEAM operators inspect a `gen_server`. A Rust service
+started with `ServiceSpec::gen_server` answers it as an Erlang `gen_server`
+does, and `sys:suspend/2` and `sys:resume/2` pause and continue it. Its Rust
+state has no term form, so the status omits OTP's state item unless
+`GenServer::handle_sys` answers the request. Typed services do not answer `sys`
+requests; give them an explicit call that returns the diagnostic fields you
+choose to expose. See
+[Observing native processes](../reference/rust-sdk/observability.md#pause-and-inspect-a-raw-gen_server-service).
 
 ## Crashdumps
 
@@ -402,12 +369,20 @@ allocation counts per registered resource type:
 A count that only grows is a handle that BEAM code is retaining, or a resource
 that is never being dropped.
 
-VM memory statistics are available from Rust:
+Memory statistics are available from Rust:
 
-```rust
+```rust,no_run
+# use dreamvm_native::prelude::*;
+# async fn check(node: &Node) -> Result<(), Box<dyn std::error::Error>> {
 let memory = node.memory_stats().await?;
-println!("total VM heap words: {}", memory.total_heap_words);
+println!("live bytes: {}", memory.total_bytes());
+# Ok(())
+# }
 ```
+
+These are live and peak byte counts per allocation category (process memory,
+off-heap binaries, code, and ETS) for the whole host process. They exclude
+memory owned by Rust code.
 
 DREAM does not currently expose a Prometheus `/metrics` endpoint. Use the
 standard BEAM telemetry libraries for application metrics; they work here as

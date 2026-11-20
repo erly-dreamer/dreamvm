@@ -3,11 +3,11 @@
 Native Rust processes are ordinary BEAM processes for messaging, links,
 monitors, supervision, and tracing. Start with the usual BEAM tools. Use the
 `dreamvm` module when you need information that has no OTP equivalent, such as
-the Rust process home or the build manifest.
+resource counts, the thread pool, or the build manifest.
 
 The examples on this page use Erlang syntax. Elixir code can call the same
-functions as `:erlang.process_info/2`, `:sys.get_state/1`, and
-`:dreamvm.native_info/1`.
+functions as `:erlang.process_info/2`, `:sys.get_status/2`, and
+`:dreamvm.build_info/0`.
 
 ## Read the BEAM process view
 
@@ -143,62 +143,6 @@ scans reach the checkpoint before their recorded entry. Static apply and yield
 instructions do not add an outer MFA, while dynamically calling those exports
 records the actual named call.
 
-## Read the native process view
-
-`dreamvm:native_info/0` enumerates native pids in pages:
-
-```erlang
-{Page, Continuation} = dreamvm:native_info().
-%% Page = [{Pid, Type}, ...]
-```
-
-Each page contains at most 256 entries. `Continuation` is
-`'$end_of_natives'` when the walk is complete. Otherwise pass the opaque value
-back to `native_info/1`:
-
-```erlang
-{NextPage, NextContinuation} = dreamvm:native_info(Continuation).
-```
-
-The enumeration is live rather than snapshot-based. Each continuation reads
-current resident state again. If native processes start or stop during a
-multi-page walk, restart the walk when an exact current set matters.
-
-Pass a pid to `native_info/1` for the native-only fields:
-
-```erlang
-#{
-    type := Type,
-    home := Home,
-    crate := Crate,
-    rust_memory := RustMemory,
-    pending := Pending,
-    resources := Resources,
-    dangling_imports := DanglingImports,
-    nif_interceptions := NifInterceptions
-} = dreamvm:native_info(Pid).
-```
-
-The fields are:
-
-| Field | Meaning |
-| --- | --- |
-| `type` | The registered native process type, or `fiber` for a fiber process. |
-| `home` | `scheduler` for fibers; `host_runtime` for the other native homes. |
-| `crate` | The DREAM tier crate and version, or `unknown` when the type is not recognized. This is not the application crate that defined the service. |
-| `rust_memory` | `unknown`; DREAM does not attribute system-heap memory to individual processes yet. |
-| `pending` | `none`, `trap`, or `await`, derived from the current park state. |
-| `resources` | `unknown`; registered resources have host-process-wide label counts, not per-process attribution. |
-| `dangling_imports` | Imports whose target disappeared after a module reload. This list is VM-wide. |
-| `nif_interceptions` | NIF packages whose `load_nif/2` call DREAM observed. This list is VM-wide. |
-
-A dead pid or an ordinary BEAM pid returns `undefined`. Any argument that is
-neither a pid nor a continuation raises `badarg`.
-
-`native_info/0` and continuation calls scan resident state. The result is
-bounded, but the scan is O(number of processes). A pid lookup is O(1), plus
-the small registered import and interception lists included in its result.
-
 ## Check resources, blocking work, and build provenance
 
 `dreamvm:resource_info/0` returns the current number of live allocations for
@@ -265,106 +209,37 @@ with the Rustler modules, NIFs, and resources linked into the executable. See
 [Building mixed-language
 applications](assembly.md) for the manifest and bundle formats.
 
-## Expose typed service state
+## Pause and inspect a raw gen_server service
 
-Return an immutable `OwnedTerm` from `TypedGenServer::inspect_state`:
-
-```rust
-use dreamvm_native::prelude::*;
-
-struct Counter {
-    diagnostic_state: OwnedTerm,
-}
-
-impl TypedGenServer for Counter {
-    // ... protocol associated types ...
-
-    fn inspect_state(&self) -> Option<OwnedTerm> {
-        Some(self.diagnostic_state.clone())
-    }
-}
-```
-
-The snapshot must belong to the service's VM. Retain an owned evaluation or
-message result, and refresh it alongside state changes. Choose diagnostic
-fields explicitly: omit secrets or substitute `'$redacted'` when constructing
-the snapshot. The runtime does not automatically render or redact Rust fields.
-For a snapshot containing `count` and a redacted `access_token`:
-
-From BEAM code:
-
-```erlang
-#{count := Count, access_token := '$redacted'} =
-    dreamvm_native:get_state(CounterPid).
-```
-
-If a typed service does not opt in through `inspect_state`, its state is
-`'$opaque'`. The wrapper uses the same system-message transport as
-`sys:get_state/1`, but is friendlier to diagnostic callers:
-
-- a reply returns the state directly;
-- no reply within five seconds returns `'$busy'`;
-- a process that is gone, or exits during the query, returns `undefined`.
-
-Use `dreamvm_native:get_state(Pid, Timeout)` to supply a non-negative timeout
-in milliseconds or `infinity`. Invalid arguments raise `badarg`. The call uses
-a short-lived reply alias, so a reply that arrives after a timeout is dropped
-instead of being left in the caller's mailbox. `sys:get_state/1` remains
-available when OTP's exit-on-timeout behavior is desired.
-
-Calling either arity on the caller itself exits with
-`{calling_self, {dreamvm_native, get_state, Args}}`, where `Args` is the exact
-original argument list. A reply that wins against a simultaneous process exit
-is returned; an exit that wins returns `undefined`. Messages unrelated to the
-request retain their mailbox order across the wait.
-
-## Pause and inspect a hosted service
-
-Typed and raw `ServiceSpec` services support `sys:suspend/2`, `sys:resume/2`
-and `sys:get_status/2`:
+A service started with `ServiceSpec::gen_server` follows OTP's `sys` protocol,
+so `sys:suspend/2`, `sys:resume/2`, and `sys:get_status/2` work as they do for
+an Erlang `gen_server`:
 
 ```erlang
 try
     ok = sys:suspend(ServicePid, 2000),
-    {status, ServicePid, {module, dreamvm_native_service},
-     [Dictionary, suspended, Parent, [], State]} =
+    {status, ServicePid, {module, gen_server},
+     [_, suspended, Parent, [], Misc]} =
         sys:get_status(ServicePid, 2000)
 after
     sys:resume(ServicePid, 2000)
 end.
 ```
 
-`Dictionary` is the actual process dictionary. `Parent` is the original
-admitting parent PID, or `undefined` for a root service; it is independent of
-registered names in `$ancestors`. `State` is the typed service's
-`inspect_state` value, or `'$opaque'` when it has no inspector. The default raw
-status is also `'$opaque'`. The module descriptor identifies native diagnostic
-output and does not name a callable Erlang callback module. The debug list is
-empty.
+`Parent` is the process that started the service. `Misc` holds OTP's
+`{header, ...}` and `{data, ...}` items. The Rust state has no term form, so the
+status leaves out OTP's `{"State", State}` item unless the service answers the
+request itself from `GenServer::handle_sys`. Returning `SysReply::Ignore` keeps
+the built-in suspend, resume, status, and terminate behavior.
 
-Suspension takes effect between serialized callbacks, after an active callback
-and any applied BEAM child complete. A deferred reply can remain pending across
-suspend and resume. Ordinary call, cast and info messages stay in the original
-mailbox while system requests continue to be serviced. Termination, including
-the original parent's exit, can still stop the service. Unrelated trapped link
-exits remain queued with ordinary mail. The status mode is `running` or
-`suspended`; it is distinct from `process_info(Pid, status)` scheduling state.
+While suspended, ordinary calls, casts, and info messages stay in the mailbox
+and are handled in arrival order after `sys:resume/2`; system requests are still
+answered. `sys:terminate/2` runs the `terminate` callback and stops the service
+with the given reason. A timed-out system request can still be queued or take
+effect later; the timeout does not revoke it.
 
-Repeated suspend and resume are idempotent. A relative callback receive timeout
-is paused during suspension and starts its full interval again on resume.
-These operations keep the same service PID and Rust state. They do not apply
-to arbitrary Async, Thread or Fiber bodies with their own receive loops.
-
-Raw `handle_sys` runs on the same serialized boundary. Its explicit replies and
-returned state are retained, including custom `GetState` and `GetStatus`
-replies. Returning `SysReply::Ignore` lets the built-in suspend, resume and
-status behavior run. Suspend and resume always change the driver's mode,
-including when the raw hook supplies its own reply.
-
-Use `try`/`after` to resume after inspection, as shown in the
-[supervision guide](../../guides/supervision.md#pause-a-hosted-service-for-inspection).
-A timed-out system request can still be queued or take effect later; timeout
-does not revoke it.
+Typed services (`ServiceSpec::typed`) and receive-loop processes do not answer
+`sys` requests.
 
 ## Trace messages across the boundary
 
@@ -415,40 +290,53 @@ it does not profile time spent inside a Rust callback or offload.
 An off-VM Rust caller can invoke the same BEAM functions through `Node::eval`.
 Use `OwnedTerm` when the result is intentionally open-ended:
 
-```rust
+```rust,no_run
 use std::time::Duration;
 use dreamvm_native::prelude::*;
 
-let lens: OwnedTerm = node
+# async fn query(node: &Node) -> Result<(), Box<dyn std::error::Error>> {
+let pool: OwnedTerm = node
     .eval(
         "dreamvm",
-        "native_info",
-        std::slice::from_ref(&process),
+        "blocking_pool_info",
+        Vec::<OwnedTerm>::new(),
         Duration::from_secs(2),
     )
     .await?;
+# let _ = pool;
+# Ok(())
+# }
 ```
 
 For common reads, stay in typed Rust:
 
-```rust
+```rust,no_run
+# use dreamvm_native::prelude::*;
+# async fn query(node: &Node, process: &ProcessHandle) -> Result<(), Box<dyn std::error::Error>> {
 let Some(summary) = process.summary().await? else {
     // The process exited before the scheduler handled the query.
     return Ok(());
 };
-
 println!("mailbox depth: {}", summary.message_queue_len);
+println!("heap words: {}", summary.total_heap_words);
 
 let memory = node.memory_stats().await?;
-println!("process heap words: {}", memory.total_heap_words);
+println!("process memory: {} bytes", memory.processes_bytes);
+# Ok(())
+# }
 ```
 
-These async methods ask the owning scheduler for a point-in-time value.
-`ProcessHandle::summary_blocking` and `Node::memory_stats_blocking` follow the
-same blocking-context contract as the rest of the Rust SDK. A process handle
-always queries the VM that created it; use `Node::try_assume_pid_scope` when all you
-have is a raw pid. The memory totals cover VM-managed process heaps and
-mailboxes, not Rust allocations, ETS storage, or binary carriers.
+`ProcessHandle::summary` returns a point-in-time `ProcessSummary`: the pid,
+whether it is alive, its mailbox length, heap words, minor collection count,
+and `trap_exit` flag. `None` means the process has exited. `Node::memory_stats`
+returns `MemoryStats` with live and peak bytes for process memory (heaps,
+mailboxes, and signal queues), off-heap binaries, loaded code, and ETS and
+persistent terms; `total_bytes` sums the live counts. These counters cover
+every VM in the host process, not one VM, and exclude memory owned by Rust
+code. `ProcessHandle::summary_blocking` and `Node::memory_stats_blocking` are
+the ordinary-thread forms. A process handle always queries the VM that created
+it; use `Node::try_assume_pid_scope` when all you have is a decoded pid. Both
+report `IntrospectionError::VmStopped` after the VM stops.
 
 For how Rust panics and BEAM exits appear to linked processes and monitors, see
 [Failures, exits, and cancellation](lifecycle.md).

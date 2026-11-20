@@ -70,6 +70,26 @@ impl HandleCall<Increment> for Counter {
 The host starts the VM and service:
 
 ```rust
+# use dreamvm_native::prelude::*;
+# #[derive(Clone, Decode, Encode, Request)]
+# #[term(tuple)]
+# #[reply(Count)]
+# struct Increment { by: u64 }
+# #[derive(Clone, Decode, Encode)]
+# #[term(tuple)]
+# struct Count { value: u64 }
+# struct Counter { value: u64 }
+# impl TypedGenServer for Counter {
+#     type Calls = Increment;
+#     type Cast = NoMessage;
+#     type Info = NoMessage;
+# }
+# impl HandleCall<Increment> for Counter {
+#     fn handle_call(&mut self, request: Increment, _: &mut ServiceContext<'_>) -> TypedCallReply<Count, Self> {
+#         self.value += request.by;
+#         TypedCallReply::Reply(Count { value: self.value })
+#     }
+# }
 let vm = Vm::start_blocking(VmConfig::new())?;
 let counter = vm
     .node()
@@ -81,6 +101,7 @@ let count = counter.call_blocking(
 )?;
 assert_eq!(count.value, 42);
 assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+# Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
 Most Rust code addresses the service through the returned handle. When BEAM
@@ -92,8 +113,7 @@ name supplied at runtime, use
 `vm.node().intern_atom(name)`. That method applies this VM's atom quota and
 returns `AtomInternError`. `VmStopped` means a retained node no longer has a
 running VM; `NameTooLong` and `TableFull { limit }` report a name over 255
-characters and a full atom table. Inside a `#[bif]` body, use `env.intern_atom(name)`; capacity
-failures become the BEAM `system_limit` exception.
+characters and a full atom table.
 
 When a short Rust operation should be callable directly from BEAM, follow
 [Writing native functions](../reference/rust-sdk/native-functions.md). It introduces the
@@ -120,21 +140,17 @@ generator.
 The host-facing API has four main pieces:
 
 - `Vm` owns one running VM, its runtime resources, and its shutdown.
-- `VmConfig` chooses Tokio ownership, thread-home admission, and shutdown
-  policy. BEAM-capable builds also configure scheduler topology, BEAM-process
-  queue backstops, code paths, runtime contents, and applications there. The
-  default is one scheduler. Use `SchedulerTopology::new(n)` when independent
-  BEAM work should use several cores, or `with_online(total, online)` when some
-  workers should start offline. This setting does not change the execution
-  contract of native async, thread, or fiber process homes. Named embedded
-  distribution currently requires the default one-scheduler topology.
+- `VmConfig` chooses Tokio ownership, scheduler count, thread-home admission,
+  process and atom limits, and shutdown policy. BEAM-capable builds also
+  configure code paths, runtime contents, and the `erl`-style command line
+  there. A VM starts two scheduler threads; `schedulers(n)` or
+  `scheduler_topology(SchedulerTopology::new(n)?)` changes that. The count
+  does not change the execution contract of native async, thread, or fiber
+  process homes.
 - `Node` is the cloneable handle host tasks and threads use to spawn, call,
-  send, and evaluate within the VM. Its equality and hash identity follow that
-  VM, so clones compare equal and independent VMs remain distinct even when
-  their BEAM node names match.
+  send, and evaluate within the VM.
 - `ProcessHandle` identifies a process together with the VM that created it.
-  Its `pid()` retains exact VM provenance; `erly_pid()` is the explicit
-  canonical projection for protocols and diagnostics.
+  Its `pid()` is the BEAM pid to put in protocols and diagnostics.
 
 One OS process may host several `Vm` instances. Their process tables,
 registered names, code state, and lifecycle are separate. They still share the
@@ -143,10 +159,9 @@ they are not security sandboxes or independent crash domains.
 
 Independent VMs can produce equal pid values. Prefer a `ProcessHandle` for
 host-side calls and sends because it keeps the VM association. Use
-`Node::try_assume_pid_scope` only when a trusted protocol gives you a raw pid that
-should be routed through that node. The checked import does not look up
-liveness or reachability; invalid values claiming the current local identity
-return an identity-classification error.
+`Node::try_assume_pid_scope` when a protocol gives you a pid that should be
+routed through that node. It does not check liveness; a pid of another node or
+another incarnation of this one returns `PidScopeError::NotLocal`.
 
 Use `Atom::known("name")` for fixed names written in the program. For a name
 chosen at runtime, call `node.intern_atom(name)` so it is admitted through that
@@ -266,10 +281,16 @@ By default DREAM owns a Tokio runtime for typed services and async process
 homes. An async application can lend its existing runtime:
 
 ```rust
+# use dreamvm_native::prelude::*;
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 let vm = Vm::start(
     VmConfig::new().tokio_handle(tokio::runtime::Handle::current()),
 )
 .await?;
+# assert_eq!(vm.stop().await?, ShutdownOutcome::Drained);
+# Ok(())
+# }
 ```
 
 The application must keep a lent runtime alive until every VM using it has
@@ -282,24 +303,8 @@ graceful async shutdown.
 Add `dreamvm-test` as a development dependency. `LiveVm` keeps registered
 processes and mailbox state alive across operations. `stub_server` replaces a
 service callback while retaining the normal process, registration, gen-call,
-and reply paths:
-
-```rust
-use dreamvm_test::{LiveVm, stub_server};
-
-let vm = LiveVm::new();
-let counter = stub_server::<Increment>(&vm, "counter", |request| Count {
-    value: request.by,
-})?;
-
-assert_eq!(
-    counter.call_blocking(
-        Increment { by: 42 },
-        std::time::Duration::from_secs(2),
-    )?.value,
-    42,
-);
-```
+and reply paths. [Test from Rust](testing-from-rust.md) shows a stub service
+with its complete setup.
 
 Use `LiveVm::with_otp()` or `LiveVm::with_elixir()` when inline BEAM code
 should call the same service. Explicit `*_root` constructors let a test select
