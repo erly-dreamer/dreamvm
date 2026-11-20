@@ -24,6 +24,7 @@ mod dist_ctrl;
 mod dreamvm_info;
 mod os_info;
 pub mod prim_tty;
+pub mod prim_tty_nif;
 mod re;
 mod term_conversions;
 mod time_calendar;

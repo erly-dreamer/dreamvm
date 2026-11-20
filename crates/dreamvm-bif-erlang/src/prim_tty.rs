@@ -13,14 +13,15 @@ use rustix::termios::{self, OptionalActions, Termios};
 
 static TTY_RAW_OUTPUT: AtomicBool = AtomicBool::new(false);
 
+/// The output stream a tty resource writes to.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum StdStream {
+pub(crate) enum StdStream {
     Out,
     Err,
 }
 
 impl StdStream {
-    fn borrowed(self) -> BorrowedFd<'static> {
+    pub(crate) fn borrowed(self) -> BorrowedFd<'static> {
         match self {
             StdStream::Out => rustix::stdio::stdout(),
             StdStream::Err => rustix::stdio::stderr(),
@@ -79,6 +80,17 @@ pub fn set_break_active(active: bool) {
     if active {
         drop(STDIN_READ_GATE.lock().unwrap_or_else(|p| p.into_inner()));
     }
+}
+
+/// Whether the break menu currently owns standard input.
+pub(crate) fn break_active() -> bool {
+    BREAK_ACTIVE.load(Ordering::SeqCst)
+}
+
+/// Held around each `prim_tty:read_nif/3` read, so [`set_break_active`] can
+/// wait for one in flight before the break menu reads its key.
+pub(crate) fn stdin_read_gate() -> std::sync::MutexGuard<'static, ()> {
+    STDIN_READ_GATE.lock().unwrap_or_else(|p| p.into_inner())
 }
 
 /// Returns `true` while an interactive terminal is in raw mode.

@@ -345,6 +345,7 @@ impl CoreVm {
 
         let socket_registry = Arc::new(dreamvm_bif_inet::core_inet::CoreSocketRegistry::new());
         install_socket_notification_sink(&socket_registry, &dir, &atoms, &shared_lits);
+        install_tty_select_sink(&dir, &atoms);
 
         let port_host = Arc::new(dreamvm_port::core_port_host::CorePortHost::new(
             Arc::clone(&dir),
@@ -1977,6 +1978,46 @@ fn install_file_virtual_fs_hooks(
                 .materialize_embedded_file(path)
         })),
     });
+}
+
+/// Sends `prim_tty`'s read readiness as `{select, Tty, Ref, ready_input}`,
+/// the message `enif_select(ERL_NIF_SELECT_READ)` produces.
+fn install_tty_select_sink(
+    dir: &Arc<dreamvm_core_actor::PidSlotDirectory>,
+    atoms: &Arc<AtomTable>,
+) {
+    use dreamvm_core_bif::RegionOwnerBifExt as _;
+
+    let dir = Arc::downgrade(dir);
+    let atoms = Arc::clone(atoms);
+    dreamvm_bif_erlang::prim_tty_nif::set_select_sink(Some(Arc::new(move |ready| {
+        let Some(dir) = dir.upgrade() else {
+            return;
+        };
+        let mut owner = RegionOwner::with_capacity(16, 0);
+        let Some((tty, _)) = owner.with_bif_ctx(|ctx| {
+            dreamvm_core_heap::cold_resources::alloc_cold_handle_in_heap(&mut ctx.heap, ready.tty)
+        }) else {
+            return;
+        };
+        let select_ref = dreamvm_core_actor::alloc_local_ref_on_owner(&mut owner, ready.select_ref);
+        let Some(message) = owner.try_alloc_tuple(&[
+            RawWord::atom(atoms.intern("select")),
+            tty,
+            select_ref,
+            RawWord::atom(atoms.intern("ready_input")),
+        ]) else {
+            return;
+        };
+        let payload = DetachedTerm::from_owner(&mut owner, message);
+        let _ = dir.send_signal(
+            ready.target_pid,
+            dreamvm_core_actor::SignalEnvelope::Message {
+                from: RawWord::nil(),
+                payload,
+            },
+        );
+    })));
 }
 
 fn install_socket_notification_sink(

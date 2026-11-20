@@ -25,6 +25,13 @@ use dreamvm_core_heap::origin_alloc::{AllocCategory as _, Binary, Code, Ets, Pro
 use dreamvm_core_word::RawWord;
 
 use crate::checksum::{Md5Context, adler32_combine, adler32_update, crc32_bytes, crc32_combine};
+use crate::prim_tty_nif::{
+    impl_isatty_1, impl_isprint_1, impl_read_nif_3, impl_setlocale_1, impl_setupterm_nif_0,
+    impl_sizeof_wchar_0, impl_tigetflag_nif_1, impl_tigetnum_nif_1, impl_tigetstr_nif_1,
+    impl_tinfo_nif_0, impl_tputs_nif_2, impl_tty_create_1, impl_tty_encoding_1, impl_tty_init_2,
+    impl_tty_is_open_2, impl_tty_select_2, impl_tty_window_size_1, impl_wcswidth_1, impl_wcwidth_1,
+    impl_write_nif_2,
+};
 use crate::re::selected::{
     RunResult, WorkerFailure, annotate_list_conversion, decode_pattern, error_message, run_engine,
 };
@@ -4527,6 +4534,188 @@ register_erl_cbif!(
     true
 );
 
+// `prim_tty` NIFs (`prim_tty_nif.rs`)
+register_erl_cbif!(
+    cbif_prim_tty_isatty_1,
+    impl_isatty_1,
+    "prim_tty",
+    "isatty",
+    1,
+    1,
+    true
+);
+register_erl_cbif!(
+    cbif_prim_tty_tty_create_1,
+    impl_tty_create_1,
+    "prim_tty",
+    "tty_create",
+    1,
+    1,
+    true
+);
+register_erl_cbif!(
+    cbif_prim_tty_tty_init_2,
+    impl_tty_init_2,
+    "prim_tty",
+    "tty_init",
+    2,
+    1,
+    true
+);
+register_erl_cbif!(
+    cbif_prim_tty_setlocale_1,
+    impl_setlocale_1,
+    "prim_tty",
+    "setlocale",
+    1,
+    1,
+    true
+);
+register_erl_cbif!(
+    cbif_prim_tty_tty_select_2,
+    impl_tty_select_2,
+    "prim_tty",
+    "tty_select",
+    2,
+    1,
+    true
+);
+register_erl_cbif!(
+    cbif_prim_tty_tty_window_size_1,
+    impl_tty_window_size_1,
+    "prim_tty",
+    "tty_window_size",
+    1,
+    1,
+    true
+);
+register_erl_cbif!(
+    cbif_prim_tty_tty_encoding_1,
+    impl_tty_encoding_1,
+    "prim_tty",
+    "tty_encoding",
+    1,
+    1,
+    true
+);
+register_erl_cbif!(
+    cbif_prim_tty_tty_is_open_2,
+    impl_tty_is_open_2,
+    "prim_tty",
+    "tty_is_open",
+    2,
+    1,
+    true
+);
+register_erl_cbif!(
+    cbif_prim_tty_write_nif_2,
+    impl_write_nif_2,
+    "prim_tty",
+    "write_nif",
+    2,
+    1,
+    true
+);
+register_erl_cbif!(
+    cbif_prim_tty_read_nif_3,
+    impl_read_nif_3,
+    "prim_tty",
+    "read_nif",
+    3,
+    1,
+    true
+);
+register_erl_cbif!(
+    cbif_prim_tty_isprint_1,
+    impl_isprint_1,
+    "prim_tty",
+    "isprint",
+    1,
+    1,
+    true
+);
+register_erl_cbif!(
+    cbif_prim_tty_wcwidth_1,
+    impl_wcwidth_1,
+    "prim_tty",
+    "wcwidth",
+    1,
+    1,
+    true
+);
+register_erl_cbif!(
+    cbif_prim_tty_wcswidth_1,
+    impl_wcswidth_1,
+    "prim_tty",
+    "wcswidth",
+    1,
+    1,
+    true
+);
+register_erl_cbif!(
+    cbif_prim_tty_sizeof_wchar_0,
+    impl_sizeof_wchar_0,
+    "prim_tty",
+    "sizeof_wchar",
+    0,
+    1,
+    true
+);
+register_erl_cbif!(
+    cbif_prim_tty_setupterm_nif_0,
+    impl_setupterm_nif_0,
+    "prim_tty",
+    "setupterm_nif",
+    0,
+    1,
+    true
+);
+register_erl_cbif!(
+    cbif_prim_tty_tigetnum_nif_1,
+    impl_tigetnum_nif_1,
+    "prim_tty",
+    "tigetnum_nif",
+    1,
+    1,
+    true
+);
+register_erl_cbif!(
+    cbif_prim_tty_tigetflag_nif_1,
+    impl_tigetflag_nif_1,
+    "prim_tty",
+    "tigetflag_nif",
+    1,
+    1,
+    true
+);
+register_erl_cbif!(
+    cbif_prim_tty_tigetstr_nif_1,
+    impl_tigetstr_nif_1,
+    "prim_tty",
+    "tigetstr_nif",
+    1,
+    1,
+    true
+);
+register_erl_cbif!(
+    cbif_prim_tty_tinfo_nif_0,
+    impl_tinfo_nif_0,
+    "prim_tty",
+    "tinfo_nif",
+    0,
+    1,
+    true
+);
+register_erl_cbif!(
+    cbif_prim_tty_tputs_nif_2,
+    impl_tputs_nif_2,
+    "prim_tty",
+    "tputs_nif",
+    2,
+    1,
+    true
+);
+
 // Checksums, IO, Memory, System Flag, `code`
 register_erl_cbif!(cbif_md5_1, impl_erlang_md5_1, "erlang", "md5", 1, 10, true);
 register_erl_cbif!(
@@ -5538,6 +5727,26 @@ pub fn core_bif_link_anchor() -> usize {
         cbif_os_version_0 as *const (),
         cbif_os_getpid_0 as *const (),
         cbif_os_set_signal_2 as *const (),
+        cbif_prim_tty_isatty_1 as *const (),
+        cbif_prim_tty_tty_create_1 as *const (),
+        cbif_prim_tty_tty_init_2 as *const (),
+        cbif_prim_tty_setlocale_1 as *const (),
+        cbif_prim_tty_tty_select_2 as *const (),
+        cbif_prim_tty_tty_window_size_1 as *const (),
+        cbif_prim_tty_tty_encoding_1 as *const (),
+        cbif_prim_tty_tty_is_open_2 as *const (),
+        cbif_prim_tty_write_nif_2 as *const (),
+        cbif_prim_tty_read_nif_3 as *const (),
+        cbif_prim_tty_isprint_1 as *const (),
+        cbif_prim_tty_wcwidth_1 as *const (),
+        cbif_prim_tty_wcswidth_1 as *const (),
+        cbif_prim_tty_sizeof_wchar_0 as *const (),
+        cbif_prim_tty_setupterm_nif_0 as *const (),
+        cbif_prim_tty_tigetnum_nif_1 as *const (),
+        cbif_prim_tty_tigetflag_nif_1 as *const (),
+        cbif_prim_tty_tigetstr_nif_1 as *const (),
+        cbif_prim_tty_tinfo_nif_0 as *const (),
+        cbif_prim_tty_tputs_nif_2 as *const (),
         cbif_md5_1 as *const (),
         cbif_md5_init_0 as *const (),
         cbif_md5_update_2 as *const (),
