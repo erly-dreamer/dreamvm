@@ -265,7 +265,8 @@ registry's `whereis_name/1` on every use, like `gen:call/4`. A call's deadline
 covers that lookup; a send or cast waits at most `RESOLVE_TIMEOUT` (five
 seconds) for it. A failed lookup returns `SendError::Resolve` or
 `CallError::Resolve`. Inspect a `NodeDest`, for example one returned in a
-`MultiCallOutcome`, with `as_process` or `as_local_name`.
+`MultiCallOutcome`, with `as_process`, `as_local_name`, `as_name_on_node`,
+`as_global`, or `as_via`.
 
 This VM has no distribution, so a `{Name, Node}` destination works only when
 `Node` is this VM's own node name. Any other node returns
@@ -276,6 +277,31 @@ independent VMs in one program, and they can mint equal pids, so passing a
 handle to another VM's `Node` returns
 `CallError::Destination(NodeDestError::ForeignProcessHandle { .. })` or the
 matching `SendError::Destination` instead of reaching the wrong process.
+For the same reason, `ProcessHandle` and `Node` compare and hash by VM as well
+as pid, so handles from two VMs with equal pids stay distinct keys:
+
+```rust
+# use std::collections::HashSet;
+# use dreamvm_native::prelude::*;
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+let vm = Vm::start_blocking(VmConfig::new())?;
+let worker = vm
+    .node()
+    .spawn_process_blocking(ProcessSpec::async_task(|mut ctx| async move {
+        while ctx.recv::<()>().await.is_some() {}
+        Ok(())
+    }))?;
+#[allow(clippy::mutable_key_type)] // the hash reads only the VM and pid
+let workers: HashSet<ProcessHandle> = HashSet::from([worker.clone()]);
+assert!(workers.contains(&worker));
+# assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+# Ok(())
+# }
+```
+
+Clippy's `mutable_key_type` lint fires on such a set because a handle holds
+shared VM state, but equality and hashing read only the VM identity and the
+pid, so the warning does not apply. A `(Node, Pid)` pair is an equivalent key.
 
 When a protocol hands you a `Pid`, for example in a decoded message, turn it
 into a handle for this node:

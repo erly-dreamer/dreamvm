@@ -70,7 +70,8 @@ home:
   `encode_to_bif_ctx`, and `TurnByteScratch` for BIF results and typed BIF
   arguments. Helpers that need VM tables the SDK
   does not expose stay in `dreamvm-nif` and `dreamvm-host-runtime`.
-- `messaging`: `Request` trait and derive, `Delivery`, `DownObject`, `ReplyTo`.
+- `messaging`: `Request` trait and derive, `Delivery`, `DownObject`,
+  `NodeInfo`, `NodeType`, `NodeDownReason`, `ReplyTo`.
 - `process`: `Node`, `ProcessHandle`, `ProcessSpec` and its home aliases,
   `AsyncCtx`, `ThreadCtx`, `Fiber`, typed services (`TypedGenServer`,
   `HandleCall`, `calls!`, `ServiceSpec`, `ServiceStart`, `TypedCallReply`,
@@ -78,6 +79,8 @@ home:
   destination vocabulary (`IntoNodeDest`, `NodeDest`, `RESOLVE_TIMEOUT`,
   `MultiCallOutcome`), the call, send, wait, resolve, spawn, eval, compile,
   effect, receive, pid-scope, atom, and reference errors, `ProcessMonitor`,
+  the OS-signal trap vocabulary (`OsSignal`, `SignalTrap`, `SignalStream`,
+  `TrapSignalError`),
   `CoreDest`, the canonical identity types, and the `atom` constructor.
 - `process::raw` (with `beam`): the raw-term OTP `gen_server`
   callbacks behind `ServiceSpec::gen_server` and `hibernating_gen_server`.

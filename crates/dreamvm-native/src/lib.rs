@@ -291,7 +291,16 @@ pub mod messaging {
     //! [`OwnedTerm`](crate::codec::OwnedTerm). Answer a
     //! `ReplyTo` through the receiving process context or a
     //! [`Node`](crate::process::Node).
-    pub use dreamvm_host_runtime::{Delivery, DownObject, ReplyTo};
+    //!
+    //! System messages that do not decode as the expected type arrive
+    //! classified: `net_kernel:monitor_nodes/2` notifications as
+    //! `Delivery::NodeUp` and `Delivery::NodeDown` with their [`NodeInfo`],
+    //! [`NodeType`], and [`NodeDownReason`], `pg` group changes as
+    //! `Delivery::PgJoin` and `Delivery::PgLeave`, and a trapped OS signal as
+    //! `Delivery::Signal`.
+    pub use dreamvm_host_runtime::{
+        Delivery, DownObject, NodeDownReason, NodeInfo, NodeType, ReplyTo,
+    };
     pub use dreamvm_nif::types::Request;
     pub use dreamvm_nif_derive::NativeRequest as Request;
 }
@@ -544,6 +553,16 @@ pub mod process {
     //! [`Node::try_assume_pid_scope`] turns a decoded local [`Pid`] into a
     //! [`ProcessHandle`] or reports [`PidScopeError`].
     //!
+    //! ## OS signals
+    //!
+    //! A VM started with `VmConfig::os_signals(true)` owns the process's OS
+    //! signals, as the `erl` emulator does. A process context's `trap_signal`
+    //! then delivers each [`OsSignal`] as `Delivery::Signal`,
+    //! [`Node::trap_signal`] calls an observer until its [`SignalTrap`] is
+    //! dropped, and [`Node::trap_signal_stream`] yields them as a
+    //! [`SignalStream`]. A trapped signal never takes its default action.
+    //! Failures are [`TrapSignalError`]s.
+    //!
     //! ## Running BEAM code
     //!
     //! [`Node::eval`] runs an exported function in an isolated BEAM process
@@ -575,6 +594,7 @@ pub mod process {
         TryRecvError, TypedAction, TypedCallReply, TypedGenServer, TypedHibernate, WaitError,
         calls,
     };
+    pub use dreamvm_host_runtime::{OsSignal, SignalStream, SignalTrap, TrapSignalError};
     pub use erly_symbols::{Atom, AtomError, Mfa, MfaParseError, NodeName, Pid, Port, Ref};
 
     /// A reusable specification for a process hosted on a Tokio task.

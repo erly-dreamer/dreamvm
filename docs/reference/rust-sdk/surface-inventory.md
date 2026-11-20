@@ -38,7 +38,7 @@ analogue for differential testing. Public Erlang-visible extensions use a
 | `dreamvm_liveview:render_dynamics/3` | `internal` | `dreamvm-liveview` |
 | `dreamvm_liveview:template/1` | `internal` | `dreamvm-liveview` |
 
-## The Rust SDK surface: `dreamvm-native` (196 items, 11 modules)
+## The Rust SDK surface: `dreamvm-native` (203 items, 11 modules)
 
 `dreamvm-native` assembles its application API from re-exports, so the
 crate an item comes from is the subsystem that owns it. Doc-hidden
@@ -106,12 +106,15 @@ The named modules below remain the complete facade.
 | `TurnDecoder` | `dreamvm-nif` |
 | `encode_to_bif_ctx` | `dreamvm-nif` |
 
-### `dreamvm_native::messaging` (tier `experimental`, 4 items)
+### `dreamvm_native::messaging` (tier `experimental`, 7 items)
 
 | Item | Owning subsystem |
 | --- | --- |
 | `Delivery` | `dreamvm-host-runtime` |
 | `DownObject` | `dreamvm-host-runtime` |
+| `NodeDownReason` | `dreamvm-host-runtime` |
+| `NodeInfo` | `dreamvm-host-runtime` |
+| `NodeType` | `dreamvm-host-runtime` |
 | `ReplyTo` | `dreamvm-host-runtime` |
 | `Request` | `dreamvm-nif` |
 
@@ -175,7 +178,7 @@ The named modules below remain the complete facade.
 | `CoreVmBuilder` | `dreamvm-host-runtime` |
 | `CoreVmConfig` | `dreamvm-host-runtime` |
 
-### `dreamvm_native::process` (tier `experimental`, 81 items)
+### `dreamvm_native::process` (tier `experimental`, 85 items)
 
 | Item | Owning subsystem |
 | --- | --- |
@@ -219,6 +222,7 @@ The named modules below remain the complete facade.
 | `NodeDest` | `dreamvm-host-runtime` |
 | `NodeDestError` | `dreamvm-host-runtime` |
 | `NodeName` | `erly-symbols` |
+| `OsSignal` | `dreamvm-host-runtime` |
 | `Pid` | `erly-symbols` |
 | `PidScopeError` | `dreamvm-host-runtime` |
 | `Port` | `erly-symbols` |
@@ -240,6 +244,8 @@ The named modules below remain the complete facade.
 | `ServiceSpec` | `dreamvm-host-runtime` |
 | `ServiceStart` | `dreamvm-host-runtime` |
 | `Shutdown` | `dreamvm-host-runtime` |
+| `SignalStream` | `dreamvm-host-runtime` |
+| `SignalTrap` | `dreamvm-host-runtime` |
 | `SpawnError` | `dreamvm-host-runtime` |
 | `SpecError` | `dreamvm-host-runtime` |
 | `SupervisorChild` | `dreamvm-host-runtime` |
@@ -251,6 +257,7 @@ The named modules below remain the complete facade.
 | `SupervisorSpec` | `dreamvm-host-runtime` |
 | `SupervisorStrategy` | `dreamvm-host-runtime` |
 | `ThreadCtx` | `dreamvm-host-runtime` |
+| `TrapSignalError` | `dreamvm-host-runtime` |
 | `TryRecvError` | `dreamvm-host-runtime` |
 | `TypedAction` | `dreamvm-host-runtime` |
 | `TypedCallReply` | `dreamvm-host-runtime` |

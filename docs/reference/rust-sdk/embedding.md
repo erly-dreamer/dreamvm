@@ -596,13 +596,16 @@ changes nothing.
 
 Rust code can trap a signal on an owning VM:
 
-```rust,no_run
+```rust
 use dreamvm_native::prelude::*;
+use dreamvm_native::process::OsSignal;
 
 let vm = Vm::start_blocking(VmConfig::new().os_signals(true))?;
-let _trap = vm.node().trap_signal(OsSignal::Term, |_| {
+let trap = vm.node().trap_signal(OsSignal::Term, |_| {
     // Begin an orderly shutdown instead of SIGTERM's default action.
 })?;
+# drop(trap);
+# assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
