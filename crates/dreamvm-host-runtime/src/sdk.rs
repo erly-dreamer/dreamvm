@@ -1253,6 +1253,18 @@ where
     }
 }
 
+/// A service without calls: every `$gen_call` is unhandled.
+impl<S: TypedGenServer> DispatchTypedCalls<S> for NoMessage {
+    fn try_dispatch<'a, 'turn>(
+        _service: &mut S,
+        _dec: &TurnDecoder<'a, 'turn>,
+        _req_bw: dreamvm_core_word::BrandWord<'turn>,
+        _ctx: &mut ServiceContext<'_>,
+    ) -> Option<CallDispatch> {
+        None
+    }
+}
+
 impl<S, Head, Tail> DispatchTypedCalls<S> for CallCons<Head, Tail>
 where
     S: TypedGenServer,
@@ -1333,6 +1345,14 @@ struct TypedHibernation<S> {
     hibernate: fn(S) -> DormantState,
     resume: fn(DormantState) -> Result<S, OwnedTerm>,
 }
+
+impl<S> Clone for TypedHibernation<S> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<S> Copy for TypedHibernation<S> {}
 
 impl<S: TypedHibernate> TypedHibernation<S> {
     fn new(after: HibernateAfter) -> Self {
@@ -1875,7 +1895,9 @@ impl ServiceSpec {
             spawner: Arc::new(Mutex::new(move |node, reg_name, link_to| {
                 spawn_typed_service_inner(&node, reg_name, link_to, None, |ctx| {
                     let output = init(ctx);
-                    output.into_service_init(ctx.node)
+                    output
+                        .into_service_init(ctx.node)
+                        .map_err(|reason| SpawnError::InitFailed { reason })
                 })
             })),
         }
@@ -1883,8 +1905,80 @@ impl ServiceSpec {
 
     /// Construct a repeatable `ServiceSpec` with an async initializer closure.
     ///
-    /// The future resolves to the service or `Result<S, E>`; see [`IntoServiceInit`].
-    pub fn typed_async<S, O, F>(mut init: F) -> Self
+    /// The future resolves to the service or `Result<S, E>`; see
+    /// [`IntoServiceInit`]. It runs off the scheduler and waits without a
+    /// deadline; see [`Self::typed_async_with_init_timeout`].
+    pub fn typed_async<S, O, F>(init: F) -> Self
+    where
+        S: TypedGenServer,
+        O: IntoServiceInit<S>,
+        F: for<'a> FnMut(
+                &'a mut ServiceInitContext<'_>,
+            ) -> Pin<Box<dyn Future<Output = O> + Send + 'a>>
+            + Send
+            + 'static,
+    {
+        Self::async_typed(init, None, None)
+    }
+
+    /// [`Self::typed_async`] whose initializer must finish within `timeout`;
+    /// otherwise the spawn returns [`SpawnError::InitTimeout`] and the
+    /// provisional process and its name are released.
+    pub fn typed_async_with_init_timeout<S, O, F>(init: F, timeout: Duration) -> Self
+    where
+        S: TypedGenServer,
+        O: IntoServiceInit<S>,
+        F: for<'a> FnMut(
+                &'a mut ServiceInitContext<'_>,
+            ) -> Pin<Box<dyn Future<Output = O> + Send + 'a>>
+            + Send
+            + 'static,
+    {
+        Self::async_typed(init, Some(timeout), None)
+    }
+
+    /// [`Self::typed_async`] for a [`TypedHibernate`] service; see
+    /// [`Self::hibernating_typed`].
+    pub fn hibernating_typed_async<S, O, F>(init: F, hibernate_after: HibernateAfter) -> Self
+    where
+        S: TypedHibernate,
+        O: IntoServiceInit<S>,
+        F: for<'a> FnMut(
+                &'a mut ServiceInitContext<'_>,
+            ) -> Pin<Box<dyn Future<Output = O> + Send + 'a>>
+            + Send
+            + 'static,
+    {
+        Self::async_typed(init, None, Some(TypedHibernation::new(hibernate_after)))
+    }
+
+    /// [`Self::hibernating_typed_async`] whose initializer must finish within `timeout`.
+    pub fn hibernating_typed_async_with_init_timeout<S, O, F>(
+        init: F,
+        hibernate_after: HibernateAfter,
+        timeout: Duration,
+    ) -> Self
+    where
+        S: TypedHibernate,
+        O: IntoServiceInit<S>,
+        F: for<'a> FnMut(
+                &'a mut ServiceInitContext<'_>,
+            ) -> Pin<Box<dyn Future<Output = O> + Send + 'a>>
+            + Send
+            + 'static,
+    {
+        Self::async_typed(
+            init,
+            Some(timeout),
+            Some(TypedHibernation::new(hibernate_after)),
+        )
+    }
+
+    fn async_typed<S, O, F>(
+        mut init: F,
+        timeout: Option<Duration>,
+        hibernation: Option<TypedHibernation<S>>,
+    ) -> Self
     where
         S: TypedGenServer,
         O: IntoServiceInit<S>,
@@ -1896,14 +1990,23 @@ impl ServiceSpec {
     {
         Self {
             registered_name: None,
-            spawner: Arc::new(Mutex::new(move |node, reg_name, link_to| {
-                spawn_typed_service_inner(&node, reg_name, link_to, None, |ctx| {
+            spawner: Arc::new(Mutex::new(move |node: Node, reg_name, link_to| {
+                spawn_typed_service_inner(&node, reg_name, link_to, hibernation, |ctx| {
                     let rt = tokio::runtime::Builder::new_current_thread()
                         .enable_all()
                         .build()
-                        .map_err(|e| init_failure_reason(ctx.node, &e.to_string()))?;
-                    let output = rt.block_on(init(ctx));
-                    output.into_service_init(ctx.node)
+                        .map_err(|e| SpawnError::InitFailed {
+                            reason: init_failure_reason(ctx.node, &e.to_string()),
+                        })?;
+                    let output = match timeout {
+                        None => rt.block_on(init(ctx)),
+                        Some(timeout) => rt
+                            .block_on(async { tokio::time::timeout(timeout, init(ctx)).await })
+                            .map_err(|_| SpawnError::InitTimeout { timeout })?,
+                    };
+                    output
+                        .into_service_init(ctx.node)
+                        .map_err(|reason| SpawnError::InitFailed { reason })
                 })
             })),
         }
@@ -1924,7 +2027,9 @@ impl ServiceSpec {
             spawner: Arc::new(Mutex::new(move |node: Node, reg_name, link_to| {
                 let hibernation = Some(TypedHibernation::new(hibernate_after));
                 spawn_typed_service_inner(&node, reg_name, link_to, hibernation, |ctx| {
-                    constructor().into_service_init(ctx.node)
+                    constructor()
+                        .into_service_init(ctx.node)
+                        .map_err(|reason| SpawnError::InitFailed { reason })
                 })
             })),
         }
@@ -2009,7 +2114,7 @@ fn spawn_typed_service_inner<S, F>(
 ) -> Result<ProcessHandle, SpawnError>
 where
     S: TypedGenServer,
-    F: FnOnce(&mut ServiceInitContext<'_>) -> Result<S, OwnedTerm>,
+    F: FnOnce(&mut ServiceInitContext<'_>) -> Result<S, SpawnError>,
 {
     spawn_service_home(node, reg_name, initial_link, |seat| {
         let mut init_ctx = ServiceInitContext {
@@ -2018,7 +2123,7 @@ where
             owner: &seat.owner,
             node,
         };
-        let state = init(&mut init_ctx).map_err(|reason| SpawnError::InitFailed { reason })?;
+        let state = init(&mut init_ctx)?;
         let home = TypedGenServerHome {
             owner: seat.owner,
             _owner_down: seat.owner_down,
