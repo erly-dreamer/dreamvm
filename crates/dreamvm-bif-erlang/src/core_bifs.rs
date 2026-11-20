@@ -1215,6 +1215,13 @@ fn impl_erlang_system_flag_2<'call>(
     }
 }
 
+// Native code coverage. DREAM has no native coverage substrate, so it answers as a
+// pinned OTP built without `BEAMASM`: `coverage_support/0` is `false` and every other
+// coverage BIF raises `badarg` (`erts/emulator/beam/erl_bif_coverage.c`:
+// `code_coverage_support_0`, `code_set_coverage_mode_1`, `code_get_coverage_mode_0,1`,
+// `code_get_coverage_2`, `code_reset_coverage_1`; documented in `kernel/src/code.erl`
+// as "badarg if the runtime system does not support coverage"). OTP's `cover`
+// module then falls back to its own instrumentation.
 fn impl_code_coverage_support_0<'call>(
     call: &mut CompatNativeCall<'call>,
     _args: CompatBifArgs<'call>,
@@ -1222,24 +1229,22 @@ fn impl_code_coverage_support_0<'call>(
     call.return_atom_str("false")
 }
 
-fn impl_code_get_coverage_mode_0<'call>(
+fn impl_code_coverage_unsupported<'call>(
     call: &mut CompatNativeCall<'call>,
     _args: CompatBifArgs<'call>,
 ) -> CompatOutcome<'call> {
-    call.return_atom_str("none")
+    call.raise(CompatExceptionSpec::Badarg)
 }
 
-fn impl_code_set_coverage_mode_1<'call>(
+/// `erl_debugger:supported/0` is `ERTS_DEBUGGER_IS_ENABLED(0)`
+/// (`erts/emulator/beam/erl_debugger.c`): `true` only under `+D`. DREAM has no
+/// debugger support, so it answers `false`, and every other `erl_debugger` BIF
+/// raises `undef` through OTP's `nif_error(undef)` stub (`BIF_UNDEF_IF_NO_DEBUGGER_SUPPORT`).
+fn impl_erl_debugger_supported_0<'call>(
     call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
+    _args: CompatBifArgs<'call>,
 ) -> CompatOutcome<'call> {
-    match args.get(0).and_then(|t| t.as_atom_str()).as_deref() {
-        Some("none") => call.return_atom_str("none"),
-        Some("line" | "line_counters" | "function" | "function_counters") => {
-            call.raise(CompatExceptionSpec::Badarg)
-        }
-        _ => call.raise(CompatExceptionSpec::Badarg),
-    }
+    call.return_atom_str("false")
 }
 
 // ============================================================================
@@ -4545,7 +4550,7 @@ register_erl_cbif!(
 );
 register_erl_cbif!(
     cbif_code_get_cov_0,
-    impl_code_get_coverage_mode_0,
+    impl_code_coverage_unsupported,
     "code",
     "get_coverage_mode",
     0,
@@ -4553,11 +4558,47 @@ register_erl_cbif!(
     true
 );
 register_erl_cbif!(
+    cbif_code_get_cov_1,
+    impl_code_coverage_unsupported,
+    "code",
+    "get_coverage_mode",
+    1,
+    1,
+    true
+);
+register_erl_cbif!(
     cbif_code_set_cov_1,
-    impl_code_set_coverage_mode_1,
+    impl_code_coverage_unsupported,
     "code",
     "set_coverage_mode",
     1,
+    1,
+    true
+);
+register_erl_cbif!(
+    cbif_code_get_cov_2,
+    impl_code_coverage_unsupported,
+    "code",
+    "get_coverage",
+    2,
+    1,
+    true
+);
+register_erl_cbif!(
+    cbif_code_reset_cov_1,
+    impl_code_coverage_unsupported,
+    "code",
+    "reset_coverage",
+    1,
+    1,
+    true
+);
+register_erl_cbif!(
+    cbif_erl_debugger_supported_0,
+    impl_erl_debugger_supported_0,
+    "erl_debugger",
+    "supported",
+    0,
     1,
     true
 );
@@ -5376,6 +5417,10 @@ pub fn core_bif_link_anchor() -> usize {
         cbif_code_cov_sup_0 as *const (),
         cbif_code_get_cov_0 as *const (),
         cbif_code_set_cov_1 as *const (),
+        cbif_code_get_cov_1 as *const (),
+        cbif_code_get_cov_2 as *const (),
+        cbif_code_reset_cov_1 as *const (),
+        cbif_erl_debugger_supported_0 as *const (),
         cbif_atomics_new_2 as *const (),
         cbif_atomics_get_2 as *const (),
         cbif_atomics_put_3 as *const (),

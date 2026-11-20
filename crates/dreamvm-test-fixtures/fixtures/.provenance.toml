@@ -7,8 +7,8 @@
 
 otp_version      = "29.0.5"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-11-20T07:50:22Z"
-git_commit       = "7058cbad459a8b37706a48ad7a713b35ec6e21f0"
+generated_at     = "2026-11-20T16:51:10Z"
+git_commit       = "eab0505c14b0c413329df33af74ea1a5ee6c7bf6"
 
 [sources]
 "Elixir.PortedNif.Native" = "1d813b6a87122fa084460f3cacef53e729acc262e76c5ce50aac164c48077a9e"
@@ -45,6 +45,8 @@ context_reductions = "2109ecf6f74708574b9f2b397b141785b8e7a97d2b5ed8cf3f133e7987
 convergence_apply_identity = "b8dcf17189bcde6d093ae64ad13b4f127fc07339a8a5ec94b6b161a5b5d261de"
 convergence_apply_mailbox = "33f63d4e8d7b6d1ff4527628f2e1d5135ed35fc31d6b78c757ef24af72ffa21e"
 convergence_fun_dist = "bd9da93750acdce3106d04d54bb010aca8516c11136f57e8da85ae3d9301b1d2"
+convergence_fun_gen_v1 = "696df30fcd5d1c1a48ced6c6802cc26813937b35aac4de0bca8fdc6d47beb07e"
+convergence_fun_gen_v2 = "b3472a22ea774248ccc05c50a079228a4d9b702d0164132f5029b7676329b35c"
 convergence_fun_identity = "41006e6427d03bc8d4c067eba827290d88eb0c03324211aabd76160805f31396"
 convergence_fun_lifecycle = "52bbf6e64809f5a300a387266b4ab6a7230fc11125e8c8f0a7bdc26ce12eb9b3"
 convergence_mixed_target = "31d6f27f3cbcd8fc5d0134d05e8b7c31d861df4673520ac249a1dc6c3d76f876"
@@ -130,6 +132,7 @@ jump_test = "0e9891a048c8dd2e8c876b012fa81c0d203d8692628ee38b3658665598e8c67a"
 kill_uncatchable_in_receive = "af3ac07d48610a03061966240f605615133dfbdedb91144ccc4c53d448e760ff"
 linked_rustler_loader = "d9f65600040cb2781c51464ba874695dcfe0e3423c052cebb16b48c41c7b9d04"
 linked_rustler_probe = "ac3ea6d438d9d544b38fb28af7695c07dcaea2d39d0ba4b0c21779e182829cdb"
+linked_rustler_probe_unloaded = "c9043f62cbf61383ed9b7793fbbd497f42d3abaa6d5f51ad2e503ad08a229b6f"
 lists_ho_oracle = "f2702bc56a548c831406d6525a8dafc7e2707bf05fe1796b76c215126a5fcf2b"
 loader_candidate_oracle = "f0d8b9e0e389f9018caeb12a9fcf4eb7e74eedd852cddab326bcb4660f4bf1b5"
 logger_calls = "ca8242261a190aba43783c4b840818974d3b47d62fbedf99a95d17e96a185a9f"

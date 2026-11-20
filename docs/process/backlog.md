@@ -51,17 +51,30 @@ investigation steps; the classification is not a fix. Re-record on the current
 runtime, preserve the actual waiter or timeout reason, and resolve any
 reproduced cause. A partial record must not contribute agreement claims.
 
-### Re-host the peripheral surfaces whose differentials are known-red
+### Implement native code coverage as an optional capability
 
-Real-`.beam` CLI differentials against the pinned OTP now cover the code
-coverage substrate (`dream_code_coverage_diff`), `code:get_debug_info/1` and
-the debugger-support state (`dream_code_get_debug_info_diff`), `erl_debugger`
-(`dream_erl_debugger_diff`), and port tracing
-(`dream_port_trace_lifecycle_diff`). All four fail on the core runtime and are
-`#[ignore]`d as known-red: coverage, `get_debug_info`, and `erl_debugger` are
-unimplemented, spawn driver names such as `tcp_inet` run as OS commands, and
-`erlang:trace/3` rejects ports. Each test header names the divergence. Implement
-the surface, then remove the `ignore`.
+DREAM reports `code:coverage_support() == false` and answers every coverage
+function as an OTP without `BEAMASM` does; OTP's `cover` module runs on its own
+instrumentation and is differential-tested. Native `function`,
+`function_counters`, `line` and `line_counters` coverage needs per-module
+counters in `dreamvm-core-exec` and `dreamvm-core-jit`. `planned_native_coverage_matches_pinned_otp`
+in `dream_code_coverage_diff` is the ignored acceptance test.
+
+### Implement debugger support (`+D`) as an optional capability
+
+DREAM reports `erl_debugger:supported() == false`, as OTP does without `+D`.
+Attach, line breakpoints, enumeration, suspended-process inspection, and
+run-time enabling need debugger flags, the `DbgB` table, and breakpoint
+instrumentation in the executors. The ignored `planned_*` tests in
+`dream_erl_debugger_diff`, `dream_code_get_debug_info_diff`, and
+`dream_debugger_inspection_diff` are the acceptance tests.
+
+### Fix port tracing and spawn driver names
+
+`dream_port_trace_lifecycle_diff` compares port tracing against the pinned OTP
+and is `#[ignore]`d as known-red: `open_port({spawn, "tcp_inet"}, ..)` runs the
+name as an OS command instead of opening OTP's driver, and `erlang:trace/3`
+rejects ports and `new_ports`. Fix both, then remove the `ignore`.
 
 <a id="1-the-interop-buildout"></a>
 

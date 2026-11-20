@@ -15,10 +15,12 @@
 //!   (`badkey` against `unsupported`) over modules compiled with
 //!   `+beam_debug_info`, with `cover:compile_beam/1`, and plainly.
 //!
-//! KNOWN-RED: the core runtime has no `erl_debugger` module, so each probe dies
-//! at its first `erl_debugger:*` call. Remove the `ignore`s when the debugger
-//! surface is re-hosted (see docs/process/backlog.md). The inspection cases of
-//! `dream_debugger_inspection_diff.rs` share the same dependency.
+//! Without `+D` (the default) pinned OTP reports `erl_debugger:supported() ==
+//! false` and raises `undef` from every other `erl_debugger` BIF; DREAM supports
+//! exactly that configuration, and the first test compares it live through the
+//! committed fixtures' entry points. The `+D` cases are a planned capability
+//! and stay known-red: `dreamvm_debugger_inspection_diff.rs` shares the same
+//! dependency.
 
 mod support;
 
@@ -36,7 +38,7 @@ const FIXTURES: &[(&str, &str)] = &[
     ("factorial", "factorial"),
 ];
 
-fn compare(label: &str, eval: &str, min_lines: usize) {
+fn compare(label: &str, vm_args: &[&str], eval: &str, min_lines: usize) {
     let Some(otp_root) = otp_root() else {
         return;
     };
@@ -52,7 +54,7 @@ fn compare(label: &str, eval: &str, min_lines: usize) {
         label,
         &otp_root,
         &code_dir,
-        &["+D"],
+        vm_args,
         eval,
         &[],
         min_lines,
@@ -60,10 +62,27 @@ fn compare(label: &str, eval: &str, min_lines: usize) {
 }
 
 #[test]
-#[ignore = "KNOWN-RED: erl_debugger is not implemented on the core runtime"]
-fn attach_hit_suspend_resume_and_registration_match_pinned_otp() {
+fn fixture_entry_points_without_debugger_support_match_pinned_otp() {
+    compare(
+        "erl_debugger without +D",
+        &[],
+        "G = fun(Label, Fun) -> \
+                R = try Fun() catch C:Reason -> {C, Reason} end, \
+                io:format(\"~s -> ~0p~n\", [Label, R]) end, \
+         G(\"supported\", fun() -> erl_debugger:supported() end), \
+         G(\"attach\", fun() -> erl_debugger_attach_test:registration_probe() end), \
+         G(\"autohit_badkey\", fun() -> erl_debugger_autohit_test:badkey() end), \
+         halt(0).",
+        3,
+    );
+}
+
+#[test]
+#[ignore = "PLANNED CAPABILITY: debugger support (+D): attach, suspend and resume"]
+fn planned_attach_hit_suspend_resume_and_registration_match_pinned_otp() {
     compare(
         "erl_debugger attach",
+        &["+D"],
         "code:ensure_loaded(erl_debugger_autohit_test), \
          io:format(\"run -> ~0p~n\", [erl_debugger_attach_test:run()]), \
          io:format(\"registration -> ~0p~n\", [erl_debugger_attach_test:registration_probe()]), \
@@ -75,10 +94,11 @@ fn attach_hit_suspend_resume_and_registration_match_pinned_otp() {
 }
 
 #[test]
-#[ignore = "KNOWN-RED: erl_debugger is not implemented on the core runtime"]
-fn line_breakpoint_auto_hit_matches_pinned_otp() {
+#[ignore = "PLANNED CAPABILITY: debugger support (+D): line breakpoint auto-hit"]
+fn planned_line_breakpoint_auto_hit_matches_pinned_otp() {
     compare(
         "erl_debugger auto-hit",
+        &["+D"],
         "io:format(\"autohit -> ~0p~n\", [erl_debugger_autohit_test:run()]), \
          io:format(\"badkey -> ~0p~n\", [erl_debugger_autohit_test:badkey()]), \
          io:format(\"live_roots -> ~0p~n\", [erl_debugger_autohit_test:live_roots()]), \
@@ -89,10 +109,11 @@ fn line_breakpoint_auto_hit_matches_pinned_otp() {
 }
 
 #[test]
-#[ignore = "KNOWN-RED: erl_debugger is not implemented on the core runtime"]
-fn breakpoint_enumeration_and_line_verdicts_match_pinned_otp() {
+#[ignore = "PLANNED CAPABILITY: debugger support (+D): breakpoint enumeration and line verdicts"]
+fn planned_breakpoint_enumeration_and_line_verdicts_match_pinned_otp() {
     compare(
         "erl_debugger enumeration",
+        &["+D"],
         "[code:ensure_loaded(M) || M <- [erl_debugger_breakpoints_test, cover_target, factorial]], \
          io:format(\"probe -> ~0p~n\", \
                    [erl_debugger_breakpoints_test:probe([cover_target, factorial])]), \

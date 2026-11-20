@@ -666,6 +666,14 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     // Drives the two convergence_fun_gen generations below. Source:
     // sources/convergence_fun_lifecycle.erl.
     "convergence_fun_lifecycle",
+    // Generations 1 and 2 of the reload target. BOTH declare
+    // -module(convergence_fun_gen) (the mismatched-module compile pattern), so
+    // neither appears in list_fixtures: there is deliberately no
+    // convergence_fun_gen.beam on any code path, which keeps the lifecycle
+    // differential hermetic against autoload. Sources:
+    // sources/convergence_fun_gen_v1.erl, sources/convergence_fun_gen_v2.erl.
+    "convergence_fun_gen_v1",
+    "convergence_fun_gen_v2",
     // The distribution half of the fun semantics: which node's code a received
     // fun resolves against, what a receiver does with a generation it has never
     // loaded, and whose init process `fun_info(Fun, pid)` names once a fun has

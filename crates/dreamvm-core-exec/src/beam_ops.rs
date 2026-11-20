@@ -8125,6 +8125,7 @@ fn is_host_boot_bif_name(mname: &str, fname: &str, arity: u8) -> bool {
             | ("code", "ensure_loaded", 1)
             | ("code", "ensure_modules_loaded", 1)
             | ("code", "is_loaded", 1)
+            | ("code", "get_debug_info", 1)
             | ("code", "which" | "get_object_code", 1)
             | ("code", "load_binary", 3)
             | (
@@ -8477,6 +8478,20 @@ fn eval_load_binary_bif(
     }
     let raw_sha256 = loaded.raw_sha256;
     drop(loaded);
+
+    // `code:load_binary(Mod, Filename, Bin)` makes `Filename` what `code:which/1` reports
+    // (OTP's `cover` recognizes its instrumented modules by `cover_compiled`).
+    if is_code_load_binary_3 {
+        let file = match env.regs[1].as_atom() {
+            Some(file_atom) => Some(dreamvm_core_code::LoadedFile::Atom(file_atom)),
+            None => collect_iodata_turn(env.heap, env.regs[1]).map(|path| {
+                dreamvm_core_code::LoadedFile::Path(String::from_utf8_lossy(&path).into_owned())
+            }),
+        };
+        if let Some(file) = file {
+            cs.record_loaded_file(mod_atom, raw_sha256, file);
+        }
+    }
 
     if cs
         .get_active(mod_atom)
@@ -9718,6 +9733,37 @@ fn try_eval_host_boot_bif(
                 Some(Ok(RawWord::atom(ATOM_FALSE)))
             }
         }
+        // OTP `beam_bif_load.c` `code_get_debug_info_1`: `badarg` for a non-atom or
+        // an unloaded module, `none` without a debug table, and `[]` for a debug
+        // table when debugger support (`+D`) is off, which is the only mode here.
+        ("code", "get_debug_info", 1) => {
+            let loaded_debug = env.regs[0].as_atom().and_then(|m_atom| {
+                if let Some(module) = cs.get_active(m_atom) {
+                    Some(module.has_debug_table)
+                } else if m_atom == env.module.name_atom {
+                    Some(env.module.has_debug_table)
+                } else {
+                    atoms
+                        .resolve(m_atom)
+                        .is_some_and(|s| {
+                            is_preloaded_module_name(&s)
+                                || is_pure_native_bif_module(Some(cs), m_atom, &s)
+                        })
+                        .then_some(false)
+                }
+            });
+            match loaded_debug {
+                None => Some(Err(raise_beam_error(
+                    env,
+                    pc,
+                    *reds,
+                    ATOM_ERROR,
+                    RawWord::atom(ATOM_BADARG),
+                ))),
+                Some(true) => Some(Ok(RawWord::nil())),
+                Some(false) => Some(Ok(RawWord::atom(atoms.intern("none")))),
+            }
+        }
         ("code", "which", 1) => {
             let Some(m_atom) = env.regs[0].as_atom() else {
                 return Some(Err(raise_beam_error(
@@ -9729,9 +9775,21 @@ fn try_eval_host_boot_bif(
                 )));
             };
             let name = atoms.resolve(m_atom).unwrap_or_default();
+            let loaded_file = cs
+                .get_active(m_atom)
+                .and_then(|module| cs.loaded_file(m_atom, &module.raw_sha256));
             if is_preloaded_module_name(&name) || is_pure_native_bif_module(Some(cs), m_atom, &name)
             {
                 Some(Ok(RawWord::atom(atoms.intern("preloaded"))))
+            } else if let Some(file) = loaded_file {
+                match file {
+                    dreamvm_core_code::LoadedFile::Atom(file_atom) => {
+                        Some(Ok(RawWord::atom(file_atom)))
+                    }
+                    dreamvm_core_code::LoadedFile::Path(path) => {
+                        Some(Ok(alloc_charlist_gc(env, &path)))
+                    }
+                }
             } else {
                 let beam_rel = format!("{name}.beam");
                 let on_path = cs.dynamic_code_paths().into_iter().find_map(|dir| {

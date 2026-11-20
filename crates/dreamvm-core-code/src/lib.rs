@@ -1560,6 +1560,9 @@ pub struct CodeModule {
     pub raw_sha256: [u8; 32],
     pub attributes_lit: RawWord,
     pub compile_info_lit: RawWord,
+    /// Whether the `.beam` carried a valid `"DbgB"` debug-information chunk
+    /// (`erlc +beam_debug_info`); the decoded table is not retained.
+    pub has_debug_table: bool,
     pub lit_table_roots: Box<[RawWord], OriginAlloc<Code>>,
     pub imports_table: Box<[ImportDesc], OriginAlloc<Code>>,
     pub exports_table: Box<[FunLabelDesc], OriginAlloc<Code>>,
@@ -1642,6 +1645,7 @@ impl CodeModule {
             raw_sha256: [0; 32],
             attributes_lit: RawWord::nil(),
             compile_info_lit: RawWord::nil(),
+            has_debug_table: false,
             lit_table_roots: alloc_code_slice(&[]),
             imports_table: alloc_code_slice(&[]),
             exports_table: alloc_code_slice(&[]),
@@ -1934,6 +1938,16 @@ pub type NifOnLoadFn = Arc<
 
 pub const MAX_MODULE_GENERATIONS: usize = 65_536;
 
+/// The `Filename` a module was loaded under with `code:load_binary/3`
+/// (`code:which/1` reports it).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LoadedFile {
+    /// An atom such as `cover_compiled`.
+    Atom(u32),
+    /// A path given as a string.
+    Path(String),
+}
+
 /// Shared VM-wide tables and atomic module-generation epochs retained across copy-on-write
 /// [`CodeServer`] snapshots (`+S 1..32` zero-lock hot turns).
 pub struct CodeServerShared {
@@ -1951,6 +1965,7 @@ pub struct CodeServerShared {
     autoloader: std::sync::RwLock<Option<BeamAutoloadFn>>,
     failed_autoloads: std::sync::RwLock<std::collections::HashSet<u32>>,
     dynamic_code_paths: std::sync::RwLock<Vec<String>>,
+    loaded_files: std::sync::RwLock<HashMap<u32, ([u8; 32], LoadedFile)>>,
     staged_binary_loads: std::sync::Mutex<std::collections::VecDeque<(u32, Vec<u8>)>>,
     has_staged_loads: core::sync::atomic::AtomicBool,
     started_apps: std::sync::RwLock<std::collections::HashSet<u32>>,
@@ -2082,6 +2097,7 @@ impl CodeServer {
                 autoloader: std::sync::RwLock::new(None),
                 failed_autoloads: std::sync::RwLock::new(std::collections::HashSet::new()),
                 dynamic_code_paths: std::sync::RwLock::new(Vec::new()),
+                loaded_files: std::sync::RwLock::new(HashMap::new()),
                 staged_binary_loads: std::sync::Mutex::new(std::collections::VecDeque::new()),
                 has_staged_loads: core::sync::atomic::AtomicBool::new(false),
                 started_apps: std::sync::RwLock::new(std::collections::HashSet::new()),
@@ -2186,6 +2202,26 @@ impl CodeServer {
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
+    }
+
+    /// Remembers the `Filename` a `code:load_binary/3` call supplied for `module_atom`,
+    /// tagged with the loaded image's digest so a later load of different bytes never
+    /// reports it.
+    pub fn record_loaded_file(&self, module_atom: u32, raw_sha256: [u8; 32], file: LoadedFile) {
+        self.loaded_files
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(module_atom, (raw_sha256, file));
+    }
+
+    /// The file recorded by [`Self::record_loaded_file`] when the active image of
+    /// `module_atom` has the digest `active_sha256`.
+    pub fn loaded_file(&self, module_atom: u32, active_sha256: &[u8; 32]) -> Option<LoadedFile> {
+        let files = self.loaded_files.read().unwrap_or_else(|e| e.into_inner());
+        files
+            .get(&module_atom)
+            .filter(|(sha, _)| sha == active_sha256)
+            .map(|(_, file)| file.clone())
     }
 
     pub fn dynamic_code_paths(&self) -> Vec<String> {

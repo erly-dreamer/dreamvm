@@ -324,10 +324,13 @@ pub fn load_beam_module(bytes: &[u8], atoms: &AtomTable) -> Result<CodeModule, B
     if let Some(recs_chunk) = parsed.chunk(b"Recs") {
         ctx.decode_and_intern_recs_chunk(recs_chunk.data, parsed.atoms(), &lit_terms)?;
     }
-    if let Some(dbgb_chunk) = parsed.chunk(b"DbgB") {
+    let has_debug_table = if let Some(dbgb_chunk) = parsed.chunk(b"DbgB") {
         crate::debug_info::decode_dbgb_chunk(dbgb_chunk.data, parsed.atoms(), &lit_terms)
             .map_err(BeamLoadError::DebugInfoChunk)?;
-    }
+        true
+    } else {
+        false
+    };
     let default_source = format!("{}.erl", disasm.module.as_str());
     let named_files: std::collections::HashSet<&str> = line_table
         .as_ref()
@@ -462,6 +465,7 @@ pub fn load_beam_module(bytes: &[u8], atoms: &AtomTable) -> Result<CodeModule, B
             raw_sha256,
             attributes_lit,
             compile_info_lit,
+            has_debug_table,
             imports_table,
             exports_table,
             locals_table,
@@ -511,6 +515,7 @@ struct BeamLoadedMeta {
     raw_sha256: [u8; 32],
     attributes_lit: RawWord,
     compile_info_lit: RawWord,
+    has_debug_table: bool,
     imports_table: Vec<ImportDesc>,
     exports_table: Vec<FunLabelDesc>,
     locals_table: Vec<FunLabelDesc>,
@@ -685,6 +690,7 @@ impl<'a> LowerCtx<'a> {
             raw_sha256: meta.raw_sha256,
             attributes_lit: meta.attributes_lit,
             compile_info_lit: meta.compile_info_lit,
+            has_debug_table: meta.has_debug_table,
             lit_table_roots: alloc_code_slice(&self.lit_table_roots),
             imports_table: alloc_code_slice(&meta.imports_table),
             exports_table: alloc_code_slice(&meta.exports_table),

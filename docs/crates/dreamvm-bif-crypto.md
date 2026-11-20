@@ -87,8 +87,7 @@ Remaining parity items tracked in [`docs/process/backlog.md`](../process/backlog
 
 - Pure KAT and OTP 29 differential tests in `pkey_selected_kat.rs`,
   `mlkem_kat_vectors.rs`, `mldsa_kat_vectors.rs`, `cipher_selected.rs`,
-  `streaming.rs` (against
-  [`crypto_streaming_oracle.erl`](../../crates/dreamvm-test-fixtures/sources/crypto_streaming_oracle.erl)),
+  `streaming.rs`,
   and `tests/pki_deep_certificate_diff.rs`.
 - Dual-engine OTP 29 differential tests in `dreamvm-core-jit`
   (`wave4_peripheral_bifs_otp29`) and CLI `crypto`/`public_key`/`ssl` suites.
