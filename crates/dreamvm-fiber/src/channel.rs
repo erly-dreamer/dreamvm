@@ -80,10 +80,10 @@ pub enum FiberDesire {
     },
     /// Send a direct exit signal to `dest`.
     Exit {
-        /// Target process or local registered name.
-        dest: FiberDest,
-        /// Exit reason atom name.
-        reason_atom: String,
+        /// Target process.
+        target: erly_symbols::Pid,
+        /// Exit reason.
+        reason: Box<DetachedTermSlab>,
     },
     /// Enable or disable `trap_exit` on this fiber's own process.
     TrapExit {
@@ -139,11 +139,10 @@ impl std::fmt::Debug for FiberDesire {
             Self::Unlink { dest } => f.debug_struct("Unlink").field("dest", dest).finish(),
             Self::Monitor { dest } => f.debug_struct("Monitor").field("dest", dest).finish(),
             Self::Demonitor { mref } => f.debug_struct("Demonitor").field("mref", mref).finish(),
-            Self::Exit { dest, reason_atom } => f
+            Self::Exit { target, .. } => f
                 .debug_struct("Exit")
-                .field("dest", dest)
-                .field("reason_atom", reason_atom)
-                .finish(),
+                .field("target", target)
+                .finish_non_exhaustive(),
             Self::TrapExit { enabled } => f
                 .debug_struct("TrapExit")
                 .field("enabled", enabled)
@@ -189,8 +188,10 @@ pub enum FiberResume {
     TimedOut,
     /// `sleep` deadline elapsed.
     Slept,
-    /// Completion of `Send`, `Cast`, `Reply`, `Link`, `Unlink`, or `Exit`.
+    /// Completion of `Send`, `Cast`, `Reply`, `Link`, or `Unlink`.
     SendResult(Result<(), FiberSendError>),
+    /// Completion of `Exit`.
+    EffectResult(Result<(), crate::effects::ProcessEffectError>),
     /// Completion of a cooperative `$gen_call`.
     CallResult(Result<Box<DetachedTermSlab>, FiberCallError>),
     /// Completion of `Monitor`.
@@ -213,6 +214,7 @@ impl std::fmt::Debug for FiberResume {
             Self::TimedOut => f.write_str("TimedOut"),
             Self::Slept => f.write_str("Slept"),
             Self::SendResult(r) => f.debug_tuple("SendResult").field(r).finish(),
+            Self::EffectResult(r) => f.debug_tuple("EffectResult").field(r).finish(),
             Self::CallResult(Ok(_)) => f.write_str("CallResult(Ok(..))"),
             Self::CallResult(Err(e)) => {
                 f.debug_tuple("CallResult").field(&Err::<(), _>(e)).finish()

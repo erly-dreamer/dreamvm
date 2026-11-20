@@ -522,17 +522,25 @@ fn ping_from(node: &Node, kind: &str, echoes: Vec<Pid>) -> Vec<bool> {
             .expect("fiber pinger");
         }
         "with_process" => {
-            let answers = node
-                .with_process(|ctx| {
-                    echoes
-                        .iter()
-                        .map(|echo| {
-                            ctx.send(echo.clone(), &(ctx.self_pid(), "ping".to_owned()))
-                                .expect("send");
-                            ctx.recv_timeout::<String>(wait).is_ok_and(|t| t == "ping")
-                        })
-                        .collect::<Vec<_>>()
-                })
+            let caller = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("caller runtime");
+            let answers = caller
+                .block_on(node.with_process(async |ctx| {
+                    let mut answers = Vec::new();
+                    for echo in &echoes {
+                        let me = ctx.self_pid();
+                        ctx.send(echo.clone(), (me, "ping".to_owned()))
+                            .await
+                            .expect("send");
+                        answers.push(matches!(
+                            ctx.recv_timeout::<String>(wait).await,
+                            Ok(Delivery::Info(t)) if t == "ping"
+                        ));
+                    }
+                    answers
+                }))
                 .expect("borrowed process");
             let _ = tx.send(answers);
         }
@@ -714,6 +722,7 @@ impl<'a> BeamDecode<'a> for Watch {
 struct Watcher {
     monitors: Vec<dreamvm_host_runtime::ProcessMonitor>,
     downs: mpsc::Sender<(Pid, bool, OwnedTerm)>,
+    handled: mpsc::Sender<()>,
 }
 
 impl TypedGenServer for Watcher {
@@ -734,6 +743,7 @@ impl TypedGenServer for Watcher {
                 .demonitor(&self.monitors.remove(at))
                 .expect("demonitor");
         }
+        let _ = self.handled.send(());
         dreamvm_host_runtime::TypedAction::Continue
     }
 
@@ -761,10 +771,12 @@ fn typed_services_monitor_and_demonitor() {
         .expect("idle process")
     };
     let (tx, rx) = mpsc::channel();
+    let (handled_tx, handled) = mpsc::channel();
     let watcher = node
         .spawn_service_blocking(ServiceSpec::typed(move || Watcher {
             monitors: Vec::new(),
             downs: tx.clone(),
+            handled: handled_tx.clone(),
         }))
         .expect("watcher starts");
     let watched = idle();
@@ -776,6 +788,7 @@ fn typed_services_monitor_and_demonitor() {
                 pid: target.pid().clone(),
             })
             .expect("cast");
+        handled.recv_timeout(TIMEOUT).expect("cast handled");
     }
     // `dropped` was demonitored before it stops; only `watched` reports.
     dropped.send_blocking(atom("stop")).expect("send");
@@ -1021,4 +1034,44 @@ fn node_and_pg_events_classify_into_typed_deliveries() {
         .expect("send");
     assert!(matches!(next(), Delivery::Foreign(_)));
     receiver.send_blocking("stop".to_owned()).expect("send");
+}
+
+// ---------------------------------------------------------------------------
+// Fibers send exit signals with any reason term
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_fiber_exits_a_process_with_a_term_reason() {
+    let vm = boot();
+    let node = vm.node();
+    let (tx, rx) = mpsc::channel();
+    let trapping = node
+        .spawn_process_blocking(
+            ProcessSpec::thread(move |mut ctx| {
+                ctx.ready();
+                if let Some(Delivery::Exit { reason, .. }) = ctx.recv::<OwnedTerm>() {
+                    let _ = tx.send(reason);
+                }
+                Ok(())
+            })
+            .trap_exit(true),
+        )
+        .expect("trapping process");
+    let target = trapping.pid().clone();
+    let (done_tx, done_rx) = mpsc::channel();
+    node.spawn_process_blocking(ProcessSpec::fiber(move |fiber| {
+        let reason = OwnedTerm::encode(&(atom("shutdown"), 42_i64)).expect("reason");
+        let _ = done_tx.send(fiber.exit(&target, reason));
+        Ok(())
+    }))
+    .expect("fiber");
+    done_rx
+        .recv_timeout(TIMEOUT)
+        .expect("fiber reports")
+        .expect("exit signal sent");
+    let reason = rx.recv_timeout(TIMEOUT).expect("trapped exit");
+    assert_eq!(
+        reason.decode::<(Atom, i64)>().expect("{shutdown, 42}"),
+        (atom("shutdown"), 42)
+    );
 }

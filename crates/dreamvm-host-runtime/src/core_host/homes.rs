@@ -2673,25 +2673,36 @@ impl FiberCoroutine for StackfulFiberDriver {
                         }
                         next_resume = FiberResume::EffectDone;
                     }
-                    FiberDesire::Exit { dest, reason_atom } => {
-                        let res = match self.resolve_fiber_dest(&dest) {
-                            Some(target_raw) => {
-                                let atom_id = self.inner.atoms.intern(&reason_atom);
-                                let direct_kill = atom_id == self.inner.dir.atom_kill;
+                    FiberDesire::Exit { target, reason } => {
+                        let local = erly_pid_to_local_raw_word(
+                            &target,
+                            self.inner.node_atom.as_str(),
+                            self.inner.creation,
+                        );
+                        let res = match (local, slab_to_detached_term(&reason)) {
+                            (None, _) => {
+                                Err(dreamvm_fiber::ProcessEffectError::RemoteUnsupported {
+                                    pid: target,
+                                })
+                            }
+                            (Some(_), None) => Err(dreamvm_fiber::ProcessEffectError::VmStopped),
+                            (Some(target_raw), Some(reason)) => {
+                                // `exit(Pid, kill)` cannot be trapped.
+                                let direct_kill =
+                                    reason.as_atom() == Some(self.inner.dir.atom_kill);
                                 let _ = self.inner.dir.send_signal(
                                     target_raw,
                                     dreamvm_core_actor::SignalEnvelope::Exit {
                                         from: raw_ctx.self_pid,
-                                        reason: DetachedTerm::immediate(RawWord::atom(atom_id)),
+                                        reason,
                                         linked: false,
                                         direct_kill,
                                     },
                                 );
                                 Ok(())
                             }
-                            None => Err(FiberSendError::NoProc),
                         };
-                        next_resume = FiberResume::SendResult(res);
+                        next_resume = FiberResume::EffectResult(res);
                     }
                     FiberDesire::TrapExit { enabled } => {
                         self.wait_state = StackfulWaitState::PendingTrapExit {

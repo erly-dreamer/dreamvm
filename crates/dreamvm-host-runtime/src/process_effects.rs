@@ -13,12 +13,12 @@ use dreamvm_core_actor::ProcessEffect;
 use dreamvm_core_word::RawWord;
 use dreamvm_core_word::erly_bridge::erly_pid_to_local_raw_word;
 use dreamvm_fiber::{FiberDest, FiberTimerProvider};
-use dreamvm_nif::core_codec::{BeamEncode, CoreEncodeError};
+use dreamvm_nif::core_codec::BeamEncode;
 use erly_symbols::{Pid, Ref};
 
 use crate::core_host::CoreDest;
 use crate::core_host::homes::{CoreNodeInner, detached_term_to_slab};
-use crate::sdk::IntoStopReason;
+pub use dreamvm_fiber::{IntoStopReason, ProcessEffectError};
 
 /// A monitor from [`AsyncCtx::monitor`](crate::AsyncCtx::monitor) or
 /// [`ThreadCtx::monitor`](crate::ThreadCtx::monitor).
@@ -45,33 +45,6 @@ impl ProcessMonitor {
     pub const fn target(&self) -> &Pid {
         &self.target
     }
-}
-
-/// Why a link, monitor, exit, or timer operation failed.
-#[derive(Debug, thiserror::Error)]
-pub enum ProcessEffectError {
-    /// The VM has stopped.
-    #[error("VM is stopped")]
-    VmStopped,
-    /// `link/1` to a process that does not exist, from a process that does
-    /// not trap exits (OTP raises `noproc`).
-    #[error("process {pid} does not exist")]
-    NoProcess {
-        /// The missing process.
-        pid: Pid,
-    },
-    /// The process is on another node and this VM has no distribution.
-    #[error("{pid} is on another node")]
-    RemoteUnsupported {
-        /// The remote process.
-        pid: Pid,
-    },
-    /// The timer reference was not created by this VM.
-    #[error("timer {0:?} does not belong to this VM")]
-    ForeignTimer(Ref),
-    /// The timer message or exit reason could not be encoded.
-    #[error("encode error: {0}")]
-    Encode(#[source] CoreEncodeError),
 }
 
 /// A Rust process context that can queue process effects.
@@ -235,7 +208,7 @@ pub(crate) fn read_timer<H: EffectHost>(
 }
 
 /// Monitors a typed service holds. A service turn runs on the scheduler, so
-/// its monitor signals go out at once; the home keeps them to drop each when
+/// its monitor and exit signals go out at once; the home keeps them to drop each when
 /// its `DOWN` arrives and to demonitor the rest when the service exits, as an
 /// exiting OTP process removes its monitors.
 #[derive(Default)]
@@ -289,11 +262,22 @@ impl ServiceMonitors {
                     );
                 }
             }
-            // Services expose only monitors; links would also need the
-            // actor's link set to propagate the service's own exit.
-            ProcessEffect::Link { .. }
-            | ProcessEffect::Unlink { .. }
-            | ProcessEffect::Exit { .. } => {}
+            ProcessEffect::Exit { target, reason } => {
+                // `exit(Pid, kill)` cannot be trapped.
+                let direct_kill = reason.as_atom() == Some(inner.dir.atom_kill);
+                let _ = inner.dir.send_signal(
+                    target,
+                    SignalEnvelope::Exit {
+                        from: observer,
+                        reason,
+                        linked: false,
+                        direct_kill,
+                    },
+                );
+            }
+            // Links would also need the actor's link set to propagate the
+            // service's own exit; services do not expose them.
+            ProcessEffect::Link { .. } | ProcessEffect::Unlink { .. } => {}
         }
     }
 

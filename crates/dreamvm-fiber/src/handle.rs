@@ -27,6 +27,7 @@ use erly_symbols::{Atom, Mfa, NodeName, Pid as ErlPid, Ref as ErlRef};
 
 use crate::channel::{self, FiberDesire, FiberResume};
 use crate::coroutine::FiberHostContext;
+use crate::effects::{IntoStopReason, ProcessEffectError};
 
 struct Cancelled;
 struct FiberCancelled;
@@ -190,6 +191,8 @@ pub enum Delivery<T> {
         /// The pids that left.
         pids: Vec<ErlPid>,
     },
+    /// An OS signal this process trapped with its context's `trap_signal`.
+    Signal(dreamvm_os_signal::OsSignal),
     /// Message that did not match `T` or any recognized system envelope.
     Foreign(OwnedTerm),
 }
@@ -375,6 +378,7 @@ impl<T: std::fmt::Debug> std::fmt::Debug for Delivery<T> {
                 .field("monitor", monitor)
                 .field("pids", pids)
                 .finish_non_exhaustive(),
+            Self::Signal(signal) => f.debug_tuple("Signal").field(signal).finish(),
             Self::Foreign(_) => f.write_str("Foreign(..)"),
         }
     }
@@ -758,6 +762,7 @@ where
         },
         Info(M),
         Kernel(Delivery<M>),
+        Signal(dreamvm_os_signal::OsSignal),
         Foreign,
     }
 
@@ -995,10 +1000,20 @@ impl<'y> Fiber<'y> {
         self.host.raw_pid
     }
 
-    /// Returns this fiber's canonical `erly_symbols::Pid`.
+    /// Returns this fiber's canonical `erly_symbols::Pid`, with the node's
+    /// current creation.
+    ///
+    /// # Panics
+    ///
+    /// Never in practice: a fiber's own pid is always a local pid.
     #[must_use]
     pub fn self_pid(&self) -> ErlPid {
-        self.host.self_pid.clone()
+        dreamvm_core_word::erly_bridge::local_raw_word_to_erly_pid(
+            self.host.raw_pid,
+            &self.host.local_node,
+            self.host.creation(),
+        )
+        .expect("a fiber's own pid is a local pid")
     }
 
     /// Borrows this fiber's `CoreResourceOwner` capability.
@@ -1020,7 +1035,7 @@ impl<'y> Fiber<'y> {
             Some(Arc::clone(&self.host.resources)),
             Some(self.host.nodes.as_ref()),
             &self.host.local_node,
-            self.host.creation,
+            self.host.creation(),
         )
     }
 
@@ -1036,7 +1051,7 @@ impl<'y> Fiber<'y> {
         let scratch = TurnByteScratch::new();
         slab.with_turn_read(&[], |read, root| {
             let dec = TurnDecoder::new(read, &self.host.atoms, &scratch)
-                .with_local_node(&self.host.local_node, self.host.creation)
+                .with_local_node(&self.host.local_node, self.host.creation())
                 .with_shared_cold_table(&self.host.resources)
                 .with_node_table(&self.host.nodes)
                 .with_vm_arcs(
@@ -1092,7 +1107,7 @@ impl<'y> Fiber<'y> {
             Some(&self.host.resources),
             Some(&self.host.nodes),
             &self.host.local_node,
-            self.host.creation,
+            self.host.creation(),
         )
     }
 
@@ -1108,7 +1123,7 @@ impl<'y> Fiber<'y> {
             Some(&self.host.resources),
             Some(&self.host.nodes),
             &self.host.local_node,
-            self.host.creation,
+            self.host.creation(),
         ))
     }
 
@@ -1128,7 +1143,7 @@ impl<'y> Fiber<'y> {
             Some(&self.host.resources),
             Some(&self.host.nodes),
             &self.host.local_node,
-            self.host.creation,
+            self.host.creation(),
         ))
     }
 
@@ -1283,22 +1298,28 @@ impl<'y> Fiber<'y> {
         {}
     }
 
-    /// Sends an explicit exit signal (`reason_atom`) to `dest`.
+    /// `exit(Pid, Reason)`: sends an exit signal. `kill` cannot be trapped;
+    /// a signal to a process that is already gone is dropped, as in OTP.
     ///
     /// # Errors
     ///
-    /// Returns [`FiberSendError`] if `dest` is not alive or the VM stopped.
+    /// Returns [`ProcessEffectError`] if the VM stopped, `pid` is remote, or
+    /// `reason` cannot be encoded.
     pub fn exit(
         &mut self,
-        dest: impl Into<FiberDest>,
-        reason_atom: &str,
-    ) -> Result<(), FiberSendError> {
+        pid: &ErlPid,
+        reason: impl IntoStopReason,
+    ) -> Result<(), ProcessEffectError> {
+        let reason = self
+            .encode_slab(&reason.into_stop_reason())
+            .map_err(ProcessEffectError::Encode)?;
         match self.park(FiberDesire::Exit {
-            dest: dest.into(),
-            reason_atom: reason_atom.to_owned(),
-        })? {
-            FiberResume::SendResult(res) => res,
-            _ => unwind_cancelled(),
+            target: pid.clone(),
+            reason: Box::new(reason),
+        }) {
+            Ok(FiberResume::EffectResult(res)) => res,
+            Ok(_) => unwind_cancelled(),
+            Err(Cancelled) => Err(ProcessEffectError::VmStopped),
         }
     }
 
@@ -1588,7 +1609,7 @@ impl<'y> Fiber<'y> {
             resources: Some(Arc::clone(&self.host.resources)),
             nodes: Some(Arc::clone(&self.host.nodes)),
             local_node: self.host.local_node.clone(),
-            creation: self.host.creation,
+            creation: self.host.creation(),
         }
     }
 }
@@ -1601,7 +1622,7 @@ impl ImportArgumentEncoder for Fiber<'_> {
             Some(Arc::clone(&self.host.resources)),
             Some(self.host.nodes.as_ref()),
             &self.host.local_node,
-            self.host.creation,
+            self.host.creation(),
         )
     }
 }

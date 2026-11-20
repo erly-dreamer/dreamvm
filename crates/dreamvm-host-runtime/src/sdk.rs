@@ -59,7 +59,7 @@ pub use crate::errors::{
     SendError, WaitError,
 };
 pub use crate::node_dest::{IntoNodeDest, NodeDest};
-pub use crate::process_effects::{ProcessEffectError, ProcessMonitor};
+pub use crate::process_effects::{IntoStopReason, ProcessEffectError, ProcessMonitor};
 
 /// Why a non-blocking receive returned no message.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -1682,47 +1682,6 @@ impl<R, S: ?Sized> TypedCallReply<R, S> {
             reason: reason.into_stop_reason(),
             _marker: PhantomData,
         }
-    }
-}
-
-/// A service exit reason: an [`OwnedTerm`], or an atom given as [`Atom`] or text.
-pub trait IntoStopReason {
-    /// The reason as a term.
-    fn into_stop_reason(self) -> OwnedTerm;
-}
-
-impl IntoStopReason for OwnedTerm {
-    fn into_stop_reason(self) -> OwnedTerm {
-        self
-    }
-}
-
-impl IntoStopReason for Atom {
-    fn into_stop_reason(self) -> OwnedTerm {
-        OwnedTerm::from_atom(self)
-    }
-}
-
-impl IntoStopReason for &Atom {
-    fn into_stop_reason(self) -> OwnedTerm {
-        OwnedTerm::from_atom(self.clone())
-    }
-}
-
-/// The atom named `self`.
-///
-/// # Panics
-///
-/// Panics when `self` is longer than an atom allows, like [`Atom::known`].
-impl IntoStopReason for &str {
-    fn into_stop_reason(self) -> OwnedTerm {
-        OwnedTerm::from_atom(Atom::known(self))
-    }
-}
-
-impl IntoStopReason for String {
-    fn into_stop_reason(self) -> OwnedTerm {
-        self.as_str().into_stop_reason()
     }
 }
 

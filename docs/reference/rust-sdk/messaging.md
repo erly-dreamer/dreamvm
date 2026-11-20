@@ -396,9 +396,8 @@ operation returns `ProcessEffectError::VmStopped` once the VM has stopped.
 
 ## Send an exit signal
 
-Async and thread contexts send `exit/2` with `exit(&pid, reason)`, where the
-reason is an `OwnedTerm`, an `Atom`, or text naming an atom; a fiber's
-`exit(dest, "reason")` takes the atom name:
+Async and thread contexts and fibers send `exit/2` with `exit(&pid, reason)`,
+where the reason is an `OwnedTerm`, an `Atom`, or text naming an atom:
 
 ```rust
 # use dreamvm_native::prelude::*;
