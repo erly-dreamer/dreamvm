@@ -22,6 +22,7 @@ use dreamvm_core_word::{
 };
 
 use crate::binary::{ON_HEAP_BIN_LIMIT, alloc_sub_bin_raw};
+use crate::cold_resources::{ColdKind, cold_handle_header};
 use crate::flatmap::{MAX_FLATMAP_ARITY, alloc_flatmap_with_descriptor_raw};
 use crate::origin_alloc::OriginAlloc;
 use crate::region::{
@@ -2662,6 +2663,29 @@ pub fn decode_dist_body_to_detached(
     Ok((slab, ctrl, payload))
 }
 
+/// The boxed words of a local reference read from the wire.
+///
+/// A cold handle (a resource or magic reference) encodes as a local
+/// `NEWER_REFERENCE_EXT` with bit 31 of `id2` set, its generation in the rest
+/// of `id2`, its kind in `id1`, and its slot in `id0`; it decodes back to that
+/// handle, as OTP's decoder finds a magic reference's binary again by its
+/// number (`erts_magic_ref_lookup_bin`, `erl_bif_unique.c`). References this VM
+/// creates leave bit 31 of `id2` clear.
+fn local_ref_words(id0: u32, id1: u32, id2: u32) -> (RawWord, RawWord) {
+    if id2 & 0x8000_0000 != 0
+        && let Some(kind) = u8::try_from(id1).ok().and_then(ColdKind::from_u8)
+    {
+        return (
+            cold_handle_header(kind, id2 & 0x7FFF_FFFF),
+            RawWord(u64::from(id0)),
+        );
+    }
+    (
+        RawWord(HeaderWord::new(HeaderSubtag::LocalRef, 0, u64::from(id2)).0),
+        RawWord((u64::from(id1) << 32) | u64::from(id0)),
+    )
+}
+
 trait DecodeArena: RawWordSource {
     fn alloc_cons(&mut self, head: RawWord, tail: RawWord) -> RawWord;
     fn alloc_tuple(&mut self, elems: &[RawWord]) -> RawWord;
@@ -2794,8 +2818,7 @@ impl DecodeArena for HeapMutArena<'_, '_> {
     }
 
     fn alloc_local_ref(&mut self, id0: u32, id1: u32, id2: u32) -> RawWord {
-        let hdr = RawWord(HeaderWord::new(HeaderSubtag::LocalRef, 0, u64::from(id2)).0);
-        let word1 = RawWord((u64::from(id1) << 32) | u64::from(id0));
+        let (hdr, word1) = local_ref_words(id0, id1, id2);
         let top = self.heap.young_top;
         if let Some(end) = top.checked_add(2)
             && let Some(dst) = self.heap.young.get_mut(top..end)
@@ -3103,8 +3126,7 @@ impl DecodeArena for DetachedSlabArena<'_> {
     }
 
     fn alloc_local_ref(&mut self, id0: u32, id1: u32, id2: u32) -> RawWord {
-        let hdr = RawWord(HeaderWord::new(HeaderSubtag::LocalRef, 0, u64::from(id2)).0);
-        let w1 = RawWord((u64::from(id1) << 32) | u64::from(id0));
+        let (hdr, w1) = local_ref_words(id0, id1, id2);
         self.slab.alloc_obj(TAG_BOXED, &[hdr, w1])
     }
 
@@ -5039,5 +5061,26 @@ impl FragmentReassembler {
             pos += 4 + len;
         }
         Ok((completed, pos))
+    }
+}
+
+#[cfg(test)]
+mod cold_handle_wire_tests {
+    use super::*;
+
+    #[test]
+    fn a_cold_handle_reference_decodes_back_to_the_handle() {
+        // The words `encode` writes for a magic reference in slot 9, generation 5.
+        let (hdr, slot) = local_ref_words(9, ColdKind::MagicRef as u32, 0x8000_0000 | 5);
+        assert_eq!(hdr, cold_handle_header(ColdKind::MagicRef, 5));
+        assert_eq!(slot, RawWord(9));
+        // An ordinary local reference keeps its three id words.
+        let (hdr, word1) = local_ref_words(1, 2, 3);
+        assert_eq!(hdr.0 & HDR_SUBTAG_MASK, HDR_LOCAL_REF);
+        assert_eq!(RawWord::header_payload(hdr.0), 3);
+        assert_eq!(word1, RawWord((2 << 32) | 1));
+        // Bit 31 with an unknown kind is not a cold handle.
+        let (hdr, _) = local_ref_words(1, 7, 0x8000_0003);
+        assert_eq!(hdr.0 & HDR_SUBTAG_MASK, HDR_LOCAL_REF);
     }
 }
