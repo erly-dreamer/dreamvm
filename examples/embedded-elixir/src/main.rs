@@ -194,7 +194,8 @@ fn elixir_config() -> Result<VmConfig, Error> {
     // changes the live VM without rebuilding the Rust executable. Production
     // applications can pass the same config an immutable Elixir bundle.
     Ok(VmConfig::new()
-        .library_dirs([otp_root.join("lib"), elixir_root.join("lib")])
+        .library_dir(otp_root.join("lib"))
+        .library_dir(elixir_root.join("lib"))
         .start_application("elixir"))
 }
 
@@ -213,7 +214,7 @@ async fn compile_elixir(node: &Node, source: &str) -> Result<(), Error> {
         .eval(
             "Elixir.Code",
             "compile_string",
-            &[source.to_owned()],
+            vec![source.to_owned()],
             scaled(COMPILE_TIMEOUT),
         )
         .await?;
@@ -234,7 +235,7 @@ async fn quote(node: &Node) -> Result<i64, Error> {
         .eval(
             "Elixir.EmbeddedElixir.Pricing",
             "quote",
-            &[21_i64],
+            vec![21_i64],
             scaled(CALL_TIMEOUT),
         )
         .await?)
@@ -325,7 +326,7 @@ async fn run_lent() -> Result<RunReport, Error> {
         .eval(
             "Elixir.EmbeddedElixir.Pricing",
             "inspect_service",
-            &[] as &[i64],
+            Vec::<i64>::new(),
             scaled(CALL_TIMEOUT),
         )
         .await

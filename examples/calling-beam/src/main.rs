@@ -15,9 +15,6 @@ use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::Duration;
 
-use dreamvm_native::codec::{
-    EncodeSource, OwnedDecodeCapacityRequest, OwnedDecodeProgress, OwnedDecodeSession,
-};
 use dreamvm_native::imports::{ImportError, beam_module};
 use dreamvm_native::prelude::*;
 use dreamvm_native::process::{EvalError, Mfa, ProcessSpec};
@@ -151,7 +148,8 @@ fn vm_config() -> Result<VmConfig, Error> {
     let elixir_root = required_root("DREAM_ELIXIR_ROOT")?;
 
     Ok(VmConfig::new()
-        .library_dirs([otp_root.join("lib"), elixir_root.join("lib")])
+        .library_dir(otp_root.join("lib"))
+        .library_dir(elixir_root.join("lib"))
         .start_application("elixir"))
 }
 
@@ -181,39 +179,17 @@ fn call_library_functions(node: &Node) -> Result<(), Error> {
         node.eval_blocking("Elixir.String", "upcase", &["dream"], scaled(CALL_TIMEOUT))?;
     println!("   Elixir.String.upcase(\"dream\") = {shouted:?}");
 
-    // Arguments with different Rust types retain their values until the
-    // destination builds them. The reply stays open as an `OwnedTerm`.
-    let joined = node.eval_selected_sources_blocking(
+    // Arguments with different Rust types are encoded to `OwnedTerm` first,
+    // so one call can carry a list and a binary side by side.
+    let joined: String = node.eval_blocking(
         "Elixir.Enum",
         "join",
-        vec![
-            EncodeSource::from_owned(vec![1_i64, 2, 3]),
-            EncodeSource::from_owned(String::from("-")),
+        &[
+            OwnedTerm::encode(&vec![1_i64, 2, 3])?,
+            OwnedTerm::encode(&String::from("-"))?,
         ],
         scaled(CALL_TIMEOUT),
     )?;
-    let mut decode = OwnedDecodeSession::<String>::new(joined);
-    let joined = loop {
-        decode = match decode.resume(256) {
-            OwnedDecodeProgress::Pending { session, .. } => session,
-            OwnedDecodeProgress::NeedCapacity {
-                session,
-                request: OwnedDecodeCapacityRequest::CursorWork(required),
-                ..
-            } => session
-                .reserve_cursor_capacity(required)
-                .map_err(|failure| {
-                    io::Error::other(format!("join reply cursor: {:?}", failure.rejection))
-                })?,
-            OwnedDecodeProgress::Ready { value, .. } => break value,
-            OwnedDecodeProgress::NeedCapacity { .. } => {
-                return Err(io::Error::other("join reply decode storage unavailable").into());
-            }
-            OwnedDecodeProgress::Failed { rejection, .. } => {
-                return Err(io::Error::other(format!("join reply decode: {rejection:?}")).into());
-            }
-        };
-    };
     println!("   Elixir.Enum.join([1,2,3], \"-\") = {joined:?}");
 
     // A BEAM function's side effects are real. `IO.inspect/1` writes through
@@ -231,10 +207,10 @@ fn call_library_functions(node: &Node) -> Result<(), Error> {
 fn call_your_own_module(node: &Node) -> Result<Total, Error> {
     println!("2. call a module you compiled into this VM");
 
-    let _compiled = node.eval_selected_sources_blocking(
+    let _compiled: OwnedTerm = node.eval_blocking(
         "Elixir.Code",
         "compile_string",
-        vec![EncodeSource::from_owned(ORDERS_MODULE)],
+        &[ORDERS_MODULE],
         scaled(COMPILE_TIMEOUT),
     )?;
 
@@ -319,7 +295,7 @@ fn call_service_as_process(node: &Node) -> Result<(), Error> {
     let counter = node.spawn_service_blocking(ServiceSpec::typed(|| Counter))?;
     let target = counter.pid().clone();
     let retained = node.spawn_service_blocking(ServiceSpec::typed({
-        let counter = target.clone();
+        let counter = counter.clone();
         move || RetainingService {
             counter: counter.clone(),
         }
@@ -327,7 +303,7 @@ fn call_service_as_process(node: &Node) -> Result<(), Error> {
     let retained_pid = retained.pid().clone();
     let (done, completed) = mpsc::channel();
     let process =
-        node.spawn_process_blocking(ProcessSpec::async_task(move |mut ctx| async move {
+        node.spawn_process_blocking(ProcessSpec::async_task(move |ctx| async move {
             let reply = ctx
                 .call(target, GetCount, scaled(CALL_TIMEOUT))
                 .await
@@ -344,15 +320,15 @@ fn call_service_as_process(node: &Node) -> Result<(), Error> {
     assert_eq!(count, 42);
     assert_eq!(delegated, 42);
     println!("   process service call = {count}, same pid = true");
-    println!("   serialized service action request = {delegated}");
+    println!("   deferred service reply = {delegated}");
 
     // Keep a native resource and an opaque, Store-backed BEAM map in one
     // ordinary typed reply. The opaque field includes a large binary map and
     // an anonymous fun, then goes back into BEAM without decoding its shape.
-    let payload = node.eval_terms_blocking(
+    let payload: OwnedTerm = node.eval_blocking(
         "Elixir.CallingBeam.Orders",
         "opaque",
-        Vec::new(),
+        &[] as &[OwnedTerm],
         scaled(CALL_TIMEOUT),
     )?;
     let RetainedReply { session, payload } =
@@ -360,24 +336,18 @@ fn call_service_as_process(node: &Node) -> Result<(), Error> {
     let session_id = session.with_value(|session| session.0)?;
     let map_size: usize =
         node.eval_blocking("maps", "size", &[payload.clone()], scaled(CALL_TIMEOUT))?;
-    let predicate = node.eval_selected_sources_blocking(
+    let predicate: OwnedTerm = node.eval_blocking(
         "maps",
         "get",
-        vec![
-            EncodeSource::from_owned(atom("predicate")),
-            EncodeSource::from_owned(payload.clone()),
-        ],
+        &[OwnedTerm::encode(&atom("predicate"))?, payload.clone()],
         scaled(CALL_TIMEOUT),
     )?;
     drop(payload);
     drop(session);
-    let predicate_result = node.eval_selected_sources_blocking(
+    let predicate_result: OwnedTerm = node.eval_blocking(
         "erlang",
         "apply",
-        vec![
-            EncodeSource::from_owned(predicate),
-            EncodeSource::from_owned(vec![atom("retained_fun")]),
-        ],
+        &[predicate, OwnedTerm::encode(&vec![atom("retained_fun")])?],
         scaled(CALL_TIMEOUT),
     )?;
     let predicate_is_true = predicate_result
@@ -393,7 +363,7 @@ fn call_service_as_process(node: &Node) -> Result<(), Error> {
 }
 
 struct RetainingService {
-    counter: Pid,
+    counter: ProcessHandle,
 }
 
 impl TypedGenServer for RetainingService {
@@ -403,23 +373,27 @@ impl TypedGenServer for RetainingService {
 }
 
 impl HandleCall<GetCount> for RetainingService {
+    /// Forward the request to the counter without blocking this service: take
+    /// the caller's reply handle, return `NoReply`, and answer from a helper
+    /// thread once the counter replies. The service keeps handling its
+    /// mailbox meanwhile.
     fn handle_call(
         &mut self,
         request: GetCount,
         context: &mut ServiceContext<'_>,
     ) -> TypedCallReply<u64, Self> {
+        let reply_to = context
+            .take_reply_to()
+            .expect("a call carries its caller's reply handle");
+        let node = context.node().clone();
         let counter = self.counter.clone();
-        let original = context.self_pid().clone();
-        TypedCallReply::call(
-            context,
-            counter,
-            request,
-            scaled(CALL_TIMEOUT),
-            move |_, result, context| {
-                assert_eq!(context.self_pid(), &original);
-                TypedCallReply::Reply(result.expect("counter request succeeds"))
-            },
-        )
+        std::thread::spawn(move || {
+            let count = counter
+                .call_blocking(request, scaled(CALL_TIMEOUT))
+                .expect("counter request succeeds");
+            node.reply(reply_to, count).ok();
+        });
+        TypedCallReply::NoReply
     }
 }
 

@@ -52,7 +52,7 @@ impl HandleCall<CounterCall> for Counter {
         context: &mut ServiceContext<'_>,
     ) -> TypedCallReply<Snapshot, Self> {
         assert_eq!(&self.owner, context.self_pid());
-        assert_eq!(context.resource_owner().pid(), self.owner);
+        assert_eq!(context.resource_owner().pid().raw(), context.raw_pid());
         let CounterCall::Add(amount) = request;
         self.count += amount;
         TypedCallReply::Reply(Snapshot::Snapshot(self.owner.clone(), self.count))
