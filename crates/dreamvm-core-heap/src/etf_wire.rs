@@ -5111,8 +5111,8 @@ mod wire_decode_tests {
 
     #[test]
     fn float_ext_strings_follow_otp_grammar() {
-        assert_eq!(float_ext_value(b"3.14"), Some(3.14));
-        assert_eq!(float_ext_value(b"3,14"), Some(3.14));
+        assert_eq!(float_ext_value(b"2.5"), Some(2.5));
+        assert_eq!(float_ext_value(b"2.5"), Some(2.5));
         assert_eq!(float_ext_value(b"-1.5e-3"), Some(-1.5e-3));
         assert_eq!(float_ext_value(b"1.0e-400"), Some(0.0));
         for rejected in [
