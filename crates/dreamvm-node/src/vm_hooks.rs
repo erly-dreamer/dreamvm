@@ -236,7 +236,9 @@ pub struct NodeVmHooks {
     dist: Arc<DistSlot>,
     tokio_handle: Option<tokio::runtime::Handle>,
     nodes_table: Arc<NodeIdentityTable>,
-    remote_monitors: Mutex<HashMap<u64, (NodeName, CoreMonitorTarget)>>,
+    remote_monitors: Arc<Mutex<HashMap<u64, (NodeName, CoreMonitorTarget)>>>,
+    /// Signals to nodes whose auto-connect is in flight, in send order.
+    awaiting_connection: Arc<Mutex<HashMap<NodeName, Vec<OnConnection>>>>,
     next_unlink_id: AtomicU64,
 }
 
@@ -299,7 +301,8 @@ impl NodeVmHooks {
             }),
             tokio_handle: tokio,
             nodes_table: parts.nodes,
-            remote_monitors: Mutex::new(HashMap::new()),
+            remote_monitors: Arc::new(Mutex::new(HashMap::new())),
+            awaiting_connection: Arc::new(Mutex::new(HashMap::new())),
             next_unlink_id: AtomicU64::new(1),
         }
     }
@@ -539,6 +542,13 @@ enum DistReply {
     Failed(String),
 }
 
+/// A signal waiting for its node's connection; `None` when the connection failed.
+type OnConnection = Box<dyn FnOnce(Option<&CoreDreamNode>) + Send>;
+
+fn lock_any<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn lock_dist(state: &Mutex<DistState>) -> std::sync::MutexGuard<'_, DistState> {
     state.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -595,20 +605,56 @@ impl NodeVmHooks {
 }
 
 impl NodeVmHooks {
-    fn ensure_connected(&self, peer: &NodeName, noconnect: bool) -> bool {
+    /// Whether signals to `peer` go out now: connected, with nothing queued
+    /// ahead of them behind an auto-connect.
+    fn is_up(&self, node: &CoreDreamNode, peer: &NodeName) -> bool {
+        node.is_connected(peer) && !lock_any(&self.awaiting_connection).contains_key(peer)
+    }
+
+    /// Whether an auto-connect to `peer` is in flight. `noconnect` only stops a
+    /// send from starting one: like OTP's pending dist entry, an attempt in
+    /// flight still queues it.
+    fn is_connecting(&self, peer: &NodeName) -> bool {
+        lock_any(&self.awaiting_connection).contains_key(peer)
+    }
+
+    /// Runs `op` on the connection to `peer`, auto-connecting first as
+    /// `erts_dsig_prepare` does. It runs at once when the connection is up, and
+    /// otherwise after the connection attempt, in the order signals were sent,
+    /// so the calling scheduler never waits. `op` gets `None` when there is no
+    /// connection.
+    fn on_connection(
+        &self,
+        peer: &NodeName,
+        op: impl FnOnce(Option<&CoreDreamNode>) + Send + 'static,
+    ) {
         let Some(node) = self.node() else {
-            return false;
+            return op(None);
         };
-        if node.is_connected(peer) {
-            return true;
+        let mut awaiting = lock_any(&self.awaiting_connection);
+        if let Some(queued) = awaiting.get_mut(peer) {
+            queued.push(Box::new(op));
+            return;
         }
-        if noconnect || peer == node.local_name() {
-            return peer == node.local_name();
+        if node.is_connected(peer) || peer == node.local_name() {
+            drop(awaiting);
+            return op(Some(&node));
         }
-        let Some(ref rt) = self.tokio_handle else {
-            return false;
+        let Some(rt) = &self.tokio_handle else {
+            drop(awaiting);
+            return op(None);
         };
-        rt.block_on(node.connect_node(peer)).unwrap_or(false)
+        awaiting.insert(peer.clone(), vec![Box::new(op)]);
+        drop(awaiting);
+        let awaiting = Arc::clone(&self.awaiting_connection);
+        let peer = peer.clone();
+        rt.spawn(async move {
+            let connected = node.connect_node(&peer).await.unwrap_or(false);
+            let mut awaiting = lock_any(&awaiting);
+            for op in awaiting.remove(&peer).unwrap_or_default() {
+                op(connected.then_some(&*node));
+            }
+        });
     }
 
     fn resolve_slot_peer(&self, slot: NodeSlot) -> Option<NodeName> {
@@ -972,10 +1018,19 @@ impl CoreSubsystemHooks for NodeVmHooks {
         let Some(peer) = self.resolve_slot_peer(to_slot) else {
             return Ok(if noconnect { "noconnect" } else { "ok" });
         };
-        if !self.ensure_connected(&peer, noconnect) {
-            return Ok(if noconnect { "noconnect" } else { "ok" });
-        }
         let det = DetachedTerm::from_owner(heap, msg_word);
+        if !self.is_up(&node, &peer) {
+            if noconnect && !self.is_connecting(&peer) {
+                return Ok("noconnect");
+            }
+            let to = peer.clone();
+            self.on_connection(&peer, move |node| {
+                if let Some(node) = node {
+                    let _ = node.send_detached_to_pid(&to, to_slot, remote_id_serial, det, None);
+                }
+            });
+            return Ok("ok");
+        }
         match node.send_detached_to_pid(&peer, to_slot, remote_id_serial, det, None) {
             Ok(()) => Ok("ok"),
             Err(CoreNodeError::TxQueueFull { .. }) if nosuspend => Ok("nosuspend"),
@@ -1000,10 +1055,19 @@ impl CoreSubsystemHooks for NodeVmHooks {
         let Some(peer) = self.resolve_slot_peer(wire_ref.node_slot) else {
             return Ok(if noconnect { "noconnect" } else { "ok" });
         };
-        if !self.ensure_connected(&peer, noconnect) {
-            return Ok(if noconnect { "noconnect" } else { "ok" });
-        }
         let det = DetachedTerm::from_owner(heap, msg_word);
+        if !self.is_up(&node, &peer) {
+            if noconnect && !self.is_connecting(&peer) {
+                return Ok("noconnect");
+            }
+            let to = peer.clone();
+            self.on_connection(&peer, move |node| {
+                if let Some(node) = node {
+                    let _ = node.alias_send(&to, caller_pid, wire_ref, det);
+                }
+            });
+            return Ok("ok");
+        }
         match node.alias_send(&peer, caller_pid, wire_ref, det) {
             Ok(()) => Ok("ok"),
             Err(CoreNodeError::TxQueueFull { .. }) if nosuspend => Ok("nosuspend"),
@@ -1031,10 +1095,19 @@ impl CoreSubsystemHooks for NodeVmHooks {
         let Ok(peer) = NodeName::parse(&name_str) else {
             return Ok(if noconnect { "noconnect" } else { "ok" });
         };
-        if !self.ensure_connected(&peer, noconnect) {
-            return Ok(if noconnect { "noconnect" } else { "ok" });
-        }
         let det = DetachedTerm::from_owner(heap, msg_word);
+        if !self.is_up(&node, &peer) {
+            if noconnect && !self.is_connecting(&peer) {
+                return Ok("noconnect");
+            }
+            let to = peer.clone();
+            self.on_connection(&peer, move |node| {
+                if let Some(node) = node {
+                    let _ = node.reg_send_detached(&to, caller_pid, reg_atom, det, None);
+                }
+            });
+            return Ok("ok");
+        }
         match node.reg_send_detached(&peer, caller_pid, reg_atom, det, None) {
             Ok(()) => Ok("ok"),
             Err(CoreNodeError::TxQueueFull { .. }) if nosuspend => Ok("nosuspend"),
@@ -1059,13 +1132,29 @@ impl CoreSubsystemHooks for NodeVmHooks {
         let Some(peer) = self.resolve_slot_peer(to_slot) else {
             return Err(noconn);
         };
-        if !self.ensure_connected(&peer, false)
-            || node
+        if self.is_up(&node, &peer) {
+            if node
                 .link(&peer, caller_pid, to_slot, remote_id_serial)
-                .is_err()
-        {
-            if trap_exit {
-                let pid_det = DetachedTerm::from_owner(heap, remote_pid_word);
+                .is_ok()
+            {
+                return Ok(());
+            }
+            if !trap_exit {
+                return Err(noconn);
+            }
+        }
+        // The link's `noconnection` exit when the connection is never made: an
+        // `{'EXIT', Pid, noconnection}` message for a trapping caller, the exit
+        // signal itself otherwise.
+        let dir = Arc::clone(&self.dir);
+        let pid_det = DetachedTerm::from_owner(heap, remote_pid_word);
+        let peer_atom = atoms.intern(peer.as_str());
+        let to = peer.clone();
+        self.on_connection(&peer, move |node| {
+            if node.is_some_and(|n| n.link(&to, caller_pid, to_slot, remote_id_serial).is_ok()) {
+                return;
+            }
+            let signal = if trap_exit {
                 let payload = build_detached_tuple_on_fresh_owner(|owner| {
                     let pid_w = pid_det.materialize_into(owner);
                     alloc_tuple_on_owner(
@@ -1073,17 +1162,20 @@ impl CoreSubsystemHooks for NodeVmHooks {
                         &[RawWord::atom(ATOM_EXIT_UPPER), pid_w, RawWord::atom(noconn)],
                     )
                 });
-                let _ = self.dir.send_signal(
-                    caller_pid,
-                    SignalEnvelope::Message {
-                        from: RawWord::atom(atoms.intern(peer.as_str())),
-                        payload,
-                    },
-                );
-                return Ok(());
-            }
-            return Err(noconn);
-        }
+                SignalEnvelope::Message {
+                    from: RawWord::atom(peer_atom),
+                    payload,
+                }
+            } else {
+                SignalEnvelope::Exit {
+                    from: RawWord::atom(peer_atom),
+                    reason: DetachedTerm::immediate(RawWord::atom(noconn)),
+                    linked: false,
+                    direct_kill: false,
+                }
+            };
+            let _ = dir.send_signal(caller_pid, signal);
+        });
         Ok(())
     }
 
@@ -1121,6 +1213,7 @@ impl CoreSubsystemHooks for NodeVmHooks {
         atoms: &AtomTable,
     ) -> Result<(), u32> {
         let tag = tag.map(|t| DetachedTerm::from_owner(heap, t));
+        let tag_for_wire = tag.clone();
         let Some(node) = self.node() else {
             return Err(ATOM_BADARG);
         };
@@ -1151,8 +1244,8 @@ impl CoreSubsystemHooks for NodeVmHooks {
 
         // `{Tag, Ref, process, Target, Reason}` straight back to the caller.
         let target_det = DetachedTerm::from_owner(heap, target_word);
-        let send_down = |reason: &str, from: RawWord| {
-            let reason = atoms.intern(reason);
+        let dir = Arc::clone(&self.dir);
+        let send_down = move |reason: u32, from: RawWord| {
             let payload = build_detached_tuple_on_fresh_owner(|owner| {
                 let tag_w = tag
                     .as_ref()
@@ -1170,34 +1263,36 @@ impl CoreSubsystemHooks for NodeVmHooks {
                     ],
                 )
             });
-            let _ = self
-                .dir
-                .send_signal(caller_pid, SignalEnvelope::Message { from, payload });
+            let _ = dir.send_signal(caller_pid, SignalEnvelope::Message { from, payload });
         };
+        let noconnection = atoms.intern("noconnection");
 
         let Some((peer, mon_target)) = parsed else {
-            send_down("noconnection", RawWord::nil());
+            send_down(noconnection, RawWord::nil());
             return Ok(());
         };
         // A pid of this node's earlier incarnation names no live process: OTP
         // answers `noproc` without touching distribution.
         if peer == *node.local_name() {
-            send_down("noproc", RawWord::nil());
+            send_down(atoms.intern("noproc"), RawWord::nil());
             return Ok(());
         }
 
-        if self.ensure_connected(&peer, false)
-            && node
-                .monitor_p(&peer, caller_pid, mon_target, mon_ref_id, tag.clone())
-                .is_ok()
-        {
-            self.remote_monitors
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(mon_ref_id, (peer, mon_target));
-            return Ok(());
-        }
-        send_down("noconnection", RawWord::atom(atoms.intern(peer.as_str())));
+        let monitors = Arc::clone(&self.remote_monitors);
+        let peer_atom = RawWord::atom(atoms.intern(peer.as_str()));
+        let to = peer.clone();
+        let watch_tag = tag_for_wire;
+        self.on_connection(&peer, move |node| {
+            let armed = node.is_some_and(|n| {
+                n.monitor_p(&to, caller_pid, mon_target, mon_ref_id, watch_tag)
+                    .is_ok()
+            });
+            if armed {
+                lock_any(&monitors).insert(mon_ref_id, (to, mon_target));
+            } else {
+                send_down(noconnection, peer_atom);
+            }
+        });
         Ok(())
     }
 
@@ -1220,18 +1315,21 @@ impl CoreSubsystemHooks for NodeVmHooks {
         heap: &mut RegionOwner,
         _atoms: &AtomTable,
     ) -> Result<(), u32> {
-        let Some(node) = self.node() else {
+        if self.node().is_none() {
             return Err(ATOM_BADARG);
-        };
+        }
         let (to_slot, remote_id_serial) =
             read_ext_pid_from_owner(heap, remote_pid_word).ok_or(ATOM_BADARG)?;
         let Some(peer) = self.resolve_slot_peer(to_slot) else {
             return Ok(());
         };
-        if self.ensure_connected(&peer, false) {
-            let det = DetachedTerm::from_owner(heap, reason_word);
-            let _ = node.exit2(&peer, caller_pid, to_slot, remote_id_serial, det);
-        }
+        let det = DetachedTerm::from_owner(heap, reason_word);
+        let to = peer.clone();
+        self.on_connection(&peer, move |node| {
+            if let Some(node) = node {
+                let _ = node.exit2(&to, caller_pid, to_slot, remote_id_serial, det);
+            }
+        });
         Ok(())
     }
 
@@ -1487,16 +1585,18 @@ impl CoreSubsystemHooks for NodeVmHooks {
             DetachedTerm::from_owner(heap, list_w)
         };
 
-        let send_error_reply = |err_atom: u32| {
+        let dir = Arc::clone(&self.dir);
+        let spawn_reply_atom = atoms.intern("spawn_reply");
+        let error_tag = reply_tag_det.clone();
+        let send_error_reply = move |err_atom: u32| {
             if is_spawn_opt
                 || matches!(
                     reply_mode,
                     OutboundSpawnReplyMode::Yes | OutboundSpawnReplyMode::ErrorOnly
                 )
             {
-                let spawn_reply_atom = atoms.intern("spawn_reply");
                 let payload = build_detached_tuple_on_fresh_owner(|owner| {
-                    let tag_w = match reply_tag_det {
+                    let tag_w = match error_tag {
                         Some(ref dt) => dt.materialize_into(owner),
                         None => RawWord::atom(spawn_reply_atom),
                     };
@@ -1511,7 +1611,7 @@ impl CoreSubsystemHooks for NodeVmHooks {
                         ],
                     )
                 });
-                let _ = self.dir.send_signal(
+                let _ = dir.send_signal(
                     caller_pid,
                     SignalEnvelope::Message {
                         from: RawWord::nil(),
@@ -1526,10 +1626,10 @@ impl CoreSubsystemHooks for NodeVmHooks {
             return Ok((req_ref_id, mon_opt));
         }
         let noconn = atoms.intern("noconnection");
-        let Some(node) = self.node() else {
+        if self.node().is_none() {
             send_error_reply(noconn);
             return Ok((req_ref_id, mon_opt));
-        };
+        }
         let Some(peer_str) = atoms.resolve(node_atom) else {
             send_error_reply(noconn);
             return Ok((req_ref_id, mon_opt));
@@ -1538,29 +1638,29 @@ impl CoreSubsystemHooks for NodeVmHooks {
             send_error_reply(noconn);
             return Ok((req_ref_id, mon_opt));
         };
-        if !self.ensure_connected(&peer, false) {
-            send_error_reply(noconn);
-            return Ok((req_ref_id, mon_opt));
-        }
-        if node
-            .spawn_request_with_policy(
-                &peer,
-                req_ref_id,
-                caller_pid,
-                group_leader,
-                mod_atom,
-                fun_atom,
-                arity,
-                wire_opts_det,
-                args_det,
-                reply_mode,
-                reply_tag_det.clone(),
-                monitor_tag_det,
-            )
-            .is_err()
-        {
-            send_error_reply(noconn);
-        }
+        let to = peer.clone();
+        self.on_connection(&peer, move |node| {
+            let requested = node.is_some_and(|n| {
+                n.spawn_request_with_policy(
+                    &to,
+                    req_ref_id,
+                    caller_pid,
+                    group_leader,
+                    mod_atom,
+                    fun_atom,
+                    arity,
+                    wire_opts_det,
+                    args_det,
+                    reply_mode,
+                    reply_tag_det,
+                    monitor_tag_det,
+                )
+                .is_ok()
+            });
+            if !requested {
+                send_error_reply(noconn);
+            }
+        });
         Ok((req_ref_id, mon_opt))
     }
 }
