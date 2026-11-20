@@ -53,7 +53,9 @@ mod selected_value;
 /// `lists`/`maps`/`binary` (callees of the unicode modules), then
 /// `unicode_util` (the table + algorithm core), `unicode` (the chardata
 /// wrappers), `string` (to_graphemes / equal), `proplists` (string callee).
-fn build_vm() -> Vm {
+type TestVm = std::cell::RefCell<Vm>;
+
+fn build_vm() -> TestVm {
     let mut vm = Vm::new();
     for name in [
         "lists",
@@ -66,10 +68,10 @@ fn build_vm() -> Vm {
     ] {
         let bytes = dreamvm_test_fixtures::otp_fixture_bytes(name)
             .unwrap_or_else(|| panic!("otp/{name} fixture present"));
-        vm.load_bytes(bytes)
+        vm.load_bytes(bytes, name)
             .unwrap_or_else(|e| panic!("otp/{name} must load: {e:?}"));
     }
-    vm
+    std::cell::RefCell::new(vm)
 }
 
 // ---------------------------------------------------------------------------
@@ -124,17 +126,17 @@ fn to_expect(t: &EtfTerm) -> Expect {
 }
 
 fn run_terms(
-    vm: &Vm,
+    vm: &TestVm,
     module: &str,
     function: &str,
     args: &[Term],
-) -> Result<EtfTerm, dreamvm::VmError> {
-    selected_value::run_etf(vm, module, function, args).map(selected_value::into_etf)
+) -> Result<EtfTerm, String> {
+    selected_value::run_etf(&mut vm.borrow_mut(), module, function, args).map(selected_value::into_etf)
 }
 
 /// Run an MFA through the scheduler and assert the result matches the OTP
 /// golden `expected`. `label` names the case in the failure message.
-fn assert_norm(vm: &Vm, label: &str, m: &str, f: &str, args: &[Term], expected: Expect) {
+fn assert_norm(vm: &TestVm, label: &str, m: &str, f: &str, args: &[Term], expected: Expect) {
     let got =
         run_terms(vm, m, f, args).unwrap_or_else(|e| panic!("[{label}] {m}:{f} raised: {e:?}"));
     let got_e = to_expect(&got);
@@ -724,12 +726,12 @@ fn nfc_equal_class_marks_keep_input_order() {
 /// Drive an iterator-style `unicode_util` function (`gc`/`cp`) to exhaustion.
 /// Each step returns `[]`, `{Elem, Rest}`, or `[Elem | Rest]`; flatten every
 /// `Elem` into a codepoint group.
-fn drive_iter(vm: &Vm, func: &str, s: Term) -> Vec<Vec<i64>> {
+fn drive_iter(vm: &TestVm, func: &str, s: Term) -> Vec<Vec<i64>> {
     let mut clusters = Vec::new();
     let mut s = s;
     loop {
         let mut r = selected_value::into_etf(
-            selected_value::run_etf(vm, "unicode_util", func, &[s.clone()])
+            selected_value::run_etf(&mut vm.borrow_mut(), "unicode_util", func, &[s.clone()])
                 .unwrap_or_else(|e| panic!("unicode_util:{func} raised: {e:?}")),
         );
         match &mut r {

@@ -33,14 +33,10 @@ use dreamvm_core_word::{
 use erly_etf::{BigInt, BitBinary, EtfFloat, Export, NativeRecord, NewFun, Sign, Term as EtfTerm};
 use erly_symbols::{Atom, Pid as EtfPid, Port as EtfPort, Ref as EtfRef};
 
-const DREAMVM_USER_IO_BEAM: &[u8] =
-    include_bytes!("../../dreamvm-sched/fixtures/dreamvm_user_io.beam");
-const DREAMVM_BOOT_DRIVER_BEAM: &[u8] =
-    include_bytes!("../../dreamvm-sched/fixtures/dreamvm_boot_driver.beam");
-const DREAMVM_DIST_AC_BEAM: &[u8] =
-    include_bytes!("../../dreamvm-sched/fixtures/dreamvm_dist_ac.beam");
-const DREAMVM_NET_KERNEL_BEAM: &[u8] =
-    include_bytes!("../../dreamvm-sched/fixtures/dreamvm_net_kernel.beam");
+const DREAMVM_USER_IO_BEAM: &[u8] = include_bytes!("../fixtures/dreamvm_user_io.beam");
+const DREAMVM_BOOT_DRIVER_BEAM: &[u8] = include_bytes!("../fixtures/dreamvm_boot_driver.beam");
+const DREAMVM_DIST_AC_BEAM: &[u8] = include_bytes!("../fixtures/dreamvm_dist_ac.beam");
+const DREAMVM_NET_KERNEL_BEAM: &[u8] = include_bytes!("../fixtures/dreamvm_net_kernel.beam");
 
 /// Retains all linked `CoreBifRegistration` slices across peripheral BIF crates.
 pub fn retain_core_bif_registrations() -> usize {
@@ -539,6 +535,12 @@ impl CoreVm {
             .atoms
             .resolve(code_mod.name_atom)
             .unwrap_or_else(|| label.to_owned());
+        tracing::trace!(
+            target: "dreamvm_code_server::load",
+            module = %mod_name,
+            admission = "not_considered",
+            "module prepared"
+        );
         let file_reg = Arc::clone(&self.file_registry);
         let sock_reg = Arc::clone(&self.socket_registry);
         let ets_reg = Arc::clone(&self.ets_registry);
@@ -1118,12 +1120,24 @@ fn install_code_path_hooks(cs: &mut CodeServer, code_path: &Arc<RwLock<CodePath>
             let dir = Path::new(dir_str);
             for archive in cp.embedded_archives() {
                 if let Some(bytes) = archive.read_module_bytes(dir, mod_name) {
+                    tracing::trace!(
+                        target: "dreamvm_code_server::load",
+                        module = %mod_name,
+                        admission = "not_considered",
+                        "module prepared"
+                    );
                     return Some(bytes);
                 }
             }
             if !cp.embedded_owns(dir) {
                 let candidate = dir.join(format!("{mod_name}.beam"));
                 if let Ok(bytes) = std::fs::read(&candidate) {
+                    tracing::trace!(
+                        target: "dreamvm_code_server::load",
+                        module = %mod_name,
+                        admission = "not_considered",
+                        "module prepared"
+                    );
                     return Some(bytes);
                 }
             }
@@ -1133,7 +1147,15 @@ fn install_code_path_hooks(cs: &mut CodeServer, code_path: &Arc<RwLock<CodePath>
         cp.resolve_module(&atom)
             .ok()
             .flatten()
-            .map(|resolved| resolved.bytes)
+            .map(|resolved| {
+                tracing::trace!(
+                    target: "dreamvm_code_server::load",
+                    module = %mod_name,
+                    admission = "not_considered",
+                    "module prepared"
+                );
+                resolved.bytes
+            })
     }));
 
     let cp_read = Arc::clone(code_path);
@@ -3420,9 +3442,14 @@ mod tests {
             .to_string_lossy()
             .into_owned();
 
-        let code_expr = "defmodule Wave4Mod do def sq(x), do: x * x end; \
+        let code_expr = "defmodule Wave4Mod do \
+                           def sq(x), do: x * x; \
+                           def fib(0), do: 0; \
+                           def fib(1), do: 1; \
+                           def fib(n), do: fib(n - 1) + fib(n - 2) \
+                         end; \
                          vals = Enum.map(1..10, &Wave4Mod.sq/1); \
-                         t = Task.async(fn -> Enum.sum(vals) end); \
+                         t = Task.async(fn -> Enum.sum(vals) + Wave4Mod.fib(18) end); \
                          IO.puts(\"elixir=#{Task.await(t)}\")";
 
         for use_jit in [false, true] {
@@ -3456,7 +3483,7 @@ mod tests {
                 CoreExecOutcome::Halted(0),
                 "use_jit={use_jit}, output={text}"
             );
-            assert_eq!(text, "elixir=385\n", "use_jit={use_jit}");
+            assert_eq!(text, "elixir=2969\n", "use_jit={use_jit}");
             if use_jit {
                 assert!(
                     jit_count.load(core::sync::atomic::Ordering::Acquire) > 0,
@@ -3555,7 +3582,7 @@ mod tests {
                            def fib(1), do: 1; \
                            def fib(n), do: fib(n - 1) + fib(n - 2) \
                          end; \
-                         tasks = for i <- 1..16, do: Task.async(fn -> MultiPar.fib(14) + i end); \
+                         tasks = for i <- 1..16, do: Task.async(fn -> MultiPar.fib(18) + i end); \
                          total = tasks |> Enum.map(&Task.await/1) |> Enum.sum(); \
                          scheds = :erlang.system_info(:schedulers_online); \
                          IO.puts(\"multi=#{total}:#{scheds}\")";
@@ -3565,8 +3592,8 @@ mod tests {
             .expect("run_elixir_cli");
         let text = String::from_utf8_lossy(&captured.lock().unwrap()).into_owned();
         assert_eq!(out, CoreExecOutcome::Halted(0), "output={text}");
-        // fib(14) = 377; 16 * 377 + sum(1..16) = 6032 + 136 = 6168
-        assert_eq!(text, "multi=6168:4\n");
+        // fib(18) = 2584; 16 * 2584 + sum(1..16) = 41344 + 136 = 41480
+        assert_eq!(text, "multi=41480:4\n");
         assert!(
             shared_jit.compiled_module_count() > 0,
             "SharedJitEngine must compile hot modules across 4 OS threads"

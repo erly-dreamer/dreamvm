@@ -40,23 +40,30 @@
 //!      io:format(\"~p~n\",[R]),halt(0)."
 //!   % [180,120,60]
 
-use dreamvm::Vm;
+use dreamvm::{CodePath, Vm};
+use dreamvm_test_toolchain::OtpInstallation;
 #[path = "support/selected_value.rs"]
 mod selected_value;
 
 #[test]
 fn nested_foldl_inner_outer_both_complete() {
+    let otp = OtpInstallation::discover().expect("pinned OTP must be installed");
     let mut vm = Vm::new();
+    vm.configure_code_path(CodePath::from_dirs(
+        otp.ebin_dirs().expect("OTP ebin directories"),
+    ));
 
     // lists.beam is needed for lists:foreach/2 used in table setup.
-    vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("otp/lists"))
+    vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("otp/lists"), "lists")
         .expect("otp/lists must load");
 
-    vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("nested_ho_bif_test"))
-        .expect("nested_ho_bif_test.beam must load");
+    vm.load_bytes(
+        dreamvm_test_fixtures::fixture_bytes("nested_ho_bif_test"),
+        "nested_ho_bif_test",
+    )
+    .expect("nested_ho_bif_test.beam must load");
 
-    let result = vm
-        .run_scheduled("nested_ho_bif_test", "nested_foldl", &[])
+    let result = selected_value::run_etf(&mut vm, "nested_ho_bif_test", "nested_foldl", &[])
         .expect(
             "nested_foldl/0 must complete: if it crashes, the nested ets:foldl \
              is clobbering the outer continuation (pre-#135 single-slot bug)",
@@ -76,15 +83,21 @@ fn nested_foldl_inner_outer_both_complete() {
 
 #[test]
 fn foldr_uses_the_selected_parked_call_fun_continuation() {
+    let otp = OtpInstallation::discover().expect("pinned OTP must be installed");
     let mut vm = Vm::new();
+    vm.configure_code_path(CodePath::from_dirs(
+        otp.ebin_dirs().expect("OTP ebin directories"),
+    ));
 
-    vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("otp/lists"))
+    vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("otp/lists"), "lists")
         .expect("otp/lists must load");
-    vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("nested_ho_bif_test"))
-        .expect("nested_ho_bif_test.beam must load");
+    vm.load_bytes(
+        dreamvm_test_fixtures::fixture_bytes("nested_ho_bif_test"),
+        "nested_ho_bif_test",
+    )
+    .expect("nested_ho_bif_test.beam must load");
 
-    let result = vm
-        .run_scheduled("nested_ho_bif_test", "foldr_receive_park", &[])
+    let result = selected_value::run_etf(&mut vm, "nested_ho_bif_test", "foldr_receive_park", &[])
         .expect("foldr_receive_park/0 must complete through the selected scheduler");
 
     assert_eq!(

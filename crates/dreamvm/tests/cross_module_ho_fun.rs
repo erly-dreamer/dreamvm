@@ -38,26 +38,28 @@ fn load_pair() -> Vm {
     let mut vm = Vm::new();
     vm.load_bytes(
         dreamvm_test_fixtures::otp_fixture_bytes("maps").expect("otp/maps fixture present"),
+        "maps",
     )
     .expect("load OTP maps wrapper");
-    vm.load_bytes(dreamvm_test_fixtures::fixture_bytes(
+    vm.load_bytes(
+        dreamvm_test_fixtures::fixture_bytes("cross_module_ho_fun_callee"),
         "cross_module_ho_fun_callee",
-    ))
+    )
     .expect("load callee");
-    vm.load_bytes(dreamvm_test_fixtures::fixture_bytes(
+    vm.load_bytes(
+        dreamvm_test_fixtures::fixture_bytes("cross_module_ho_fun_caller"),
         "cross_module_ho_fun_caller",
-    ))
+    )
     .expect("load caller");
     vm
 }
 
 #[test]
 fn tail_ho_bif_closure_resumes_in_closure_module() {
-    let vm = load_pair();
+    let mut vm = load_pair();
     // min_clock(#{a=>5,b=>9}, #{a=>3,b=>1}) -> #{a=>3,b=>1}; caller returns
     // {maps:get(a,M), maps:get(b,M)} = {3, 1}.
-    let result = vm
-        .run_scheduled("cross_module_ho_fun_caller", "min_clock_two_keys", &[])
+    let result = selected_value::run_etf(&mut vm, "cross_module_ho_fun_caller", "min_clock_two_keys", &[])
         .expect("call returns normally");
 
     let result = selected_value::into_etf(result);

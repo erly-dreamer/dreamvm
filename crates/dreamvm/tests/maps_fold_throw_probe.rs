@@ -37,15 +37,16 @@ fn maps_fold_with_throwing_fun_returns_thrown_term() {
     // can still dispatch the call.
     vm.load_bytes(
         dreamvm_test_fixtures::otp_fixture_bytes("maps").expect("otp/maps fixture present"),
+        "maps",
     )
     .expect("load otp/maps");
-    vm.load_bytes(dreamvm_test_fixtures::fixture_bytes(
+    vm.load_bytes(
+        dreamvm_test_fixtures::fixture_bytes("maps_fold_throw_probe"),
         "maps_fold_throw_probe",
-    ))
+    )
     .expect("load probe");
 
-    let result = vm
-        .run_scheduled("maps_fold_throw_probe", "run", &[])
+    let result = selected_value::run_etf(&mut vm, "maps_fold_throw_probe", "run", &[])
         .expect("maps_fold_throw_probe:run/0 must complete");
 
     // Expected: {found, b, 2}

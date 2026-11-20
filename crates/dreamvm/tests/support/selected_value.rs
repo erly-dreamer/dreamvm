@@ -1,60 +1,91 @@
-//! Semantic observations for facade integration tests.
+//! Semantic observations for `dreamvm` integration tests over [`dreamvm::Vm`].
 
 #![allow(dead_code)]
 
-use dreamvm::{Vm, VmError, VmRunValue};
+use dreamvm::{CoreExecOutcome, Vm, VmError};
+use erly_etf::Term as EtfTerm;
 
-/// Run an entry with portable small integers through its ordinary facade API.
-pub fn run_i64(vm: &Vm, module: &str, function: &str, args: &[i64]) -> Result<VmRunValue, VmError> {
-    let args = args
-        .iter()
-        .map(|value| dreamvm::OwnedTerm::portable_small(*value).expect("small test input"))
-        .collect::<Vec<_>>();
-    vm.run_scheduled(module, function, &args)
+/// Value returned by a completed scheduled BEAM entry.
+pub type VmRunValue = EtfTerm;
+
+fn i64_to_etf(v: i64) -> EtfTerm {
+    if let Ok(u) = u8::try_from(v) {
+        EtfTerm::SmallInteger(u)
+    } else if let Ok(i) = i32::try_from(v) {
+        EtfTerm::Integer(i)
+    } else {
+        let sign = if v < 0 {
+            erly_etf::Sign::Negative
+        } else {
+            erly_etf::Sign::Positive
+        };
+        let mag = v.unsigned_abs();
+        let mut digits = mag.to_le_bytes().to_vec();
+        while digits.last() == Some(&0) {
+            digits.pop();
+        }
+        EtfTerm::BigInt(erly_etf::BigInt { sign, digits })
+    }
 }
 
-/// Run an entry from portable ETF input.
+/// Run a zero-or-more-arg ETF entry and unwrap a normal return value.
 pub fn run_etf(
-    vm: &Vm,
+    vm: &mut Vm,
     module: &str,
     function: &str,
-    args: &[erly_etf::Term],
-) -> Result<VmRunValue, VmError> {
-    vm.run_scheduled_etf(module, function, args)
+    args: &[EtfTerm],
+) -> Result<VmRunValue, String> {
+    match vm.run_scheduled_etf(module, function, args) {
+        Ok(CoreExecOutcome::Value(val)) => Ok(val),
+        Ok(CoreExecOutcome::Halted(code)) => Err(format!("halted({code})")),
+        Ok(CoreExecOutcome::Exception { class, reason }) => Err(format!("{class}:{reason:?}")),
+        Err(err) => Err(err.to_string()),
+    }
 }
 
-/// Observe a portable small integer.
+/// Run an entry with `i64` arguments through [`Vm::run_scheduled_etf`].
+pub fn run_i64(
+    vm: &mut Vm,
+    module: &str,
+    function: &str,
+    args: &[i64],
+) -> Result<VmRunValue, String> {
+    let etf_args: Vec<EtfTerm> = args.iter().copied().map(i64_to_etf).collect();
+    run_etf(vm, module, function, &etf_args)
+}
+
+/// Identity conversion for callers expecting an [`erly_etf::Term`].
+pub fn into_etf(value: VmRunValue) -> EtfTerm {
+    value
+}
+
+/// Observe a small integer.
 pub fn small(value: &VmRunValue) -> Option<i64> {
-    value.as_portable_small()
+    etf_int(value)
 }
 
-/// Observe a portable atom's canonical name.
+/// Observe an atom's canonical name.
 pub fn atom(value: &VmRunValue) -> Option<&str> {
-    value.as_portable_atom().map(erly_symbols::Atom::as_str)
-}
-
-/// Project a returned value to the portable ETF tree used by OTP oracles.
-pub fn into_etf(value: VmRunValue) -> erly_etf::Term {
-    dreamvm_etf::owned_to_etf(value).expect("returned value has a portable ETF projection")
-}
-
-/// Read an ETF integer that fits the ordinary integer tags.
-pub fn etf_int(value: &erly_etf::Term) -> Option<i64> {
     match value {
-        erly_etf::Term::SmallInteger(value) => Some(i64::from(*value)),
-        erly_etf::Term::Integer(value) => Some(i64::from(*value)),
+        EtfTerm::Atom(a) => Some(a.as_str()),
+        _ => None,
+    }
+}
+
+/// Read an ETF integer that fits `i64`.
+pub fn etf_int(value: &EtfTerm) -> Option<i64> {
+    match value {
+        EtfTerm::SmallInteger(v) => Some(i64::from(*v)),
+        EtfTerm::Integer(v) => Some(i64::from(*v)),
         _ => None,
     }
 }
 
 /// Read a proper returned list of ordinary integers.
 pub fn int_list(value: VmRunValue) -> Vec<i64> {
-    let value = into_etf(value);
     let elements = match &value {
-        erly_etf::Term::Nil => return Vec::new(),
-        erly_etf::Term::List { elements, tail } if matches!(tail.as_ref(), erly_etf::Term::Nil) => {
-            elements
-        }
+        EtfTerm::Nil => return Vec::new(),
+        EtfTerm::List { elements, tail } if matches!(tail.as_ref(), EtfTerm::Nil) => elements,
         _ => panic!("expected a proper integer list, got {value:?}"),
     };
     elements
@@ -63,4 +94,9 @@ pub fn int_list(value: VmRunValue) -> Vec<i64> {
             etf_int(element).unwrap_or_else(|| panic!("expected integer, got {element:?}"))
         })
         .collect()
+}
+
+/// Helper to load raw `.beam` bytes without repeating a separate label argument.
+pub fn load_beam(vm: &mut Vm, bytes: &[u8]) -> Result<String, VmError> {
+    vm.load_bytes(bytes, "<beam>")
 }

@@ -11,9 +11,10 @@ fn check(len: i64) {
     vm.configure_code_path(CodePath::from_dirs(
         otp.ebin_dirs().expect("pinned OTP code path"),
     ));
-    vm.load_bytes(dreamvm_test_fixtures::fixture_bytes(
+    vm.load_bytes(
+        dreamvm_test_fixtures::fixture_bytes("jit_heap_exit_call_args"),
         "jit_heap_exit_call_args",
-    ))
+    )
     .expect("jit_heap_exit_call_args.beam must load");
 
     // The lengths retain the original deep recursive construction shapes.
@@ -23,7 +24,7 @@ fn check(len: i64) {
     // A second scheduled call also reuses the same loaded module literal owner
     // after the first process and its result roots have retired.
     for _ in 0..2 {
-        let result = selected_value::run_i64(&vm, "jit_heap_exit_call_args", "check", &[2, len])
+        let result = selected_value::run_i64(&mut vm, "jit_heap_exit_call_args", "check", &[2, len])
             .expect("check/2 must not fail");
         assert_eq!(
             selected_value::atom(&result),

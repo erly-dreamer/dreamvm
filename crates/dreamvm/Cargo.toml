@@ -8,22 +8,10 @@ license.workspace = true
 description = "Low-level embeddable BEAM-compatible virtual machine for DREAM"
 
 [features]
-# Runs the observing allocator tests against the jemalloc origin-arena provider.
 jemalloc-provider = ["dreamvm-alloc/jemalloc", "dep:tikv-jemallocator"]
 default = []
-# Test-only forwarding to the object inspection backend. Its dev dependency
-# preserves the layer boundary between this VM facade and Cranelift. The
-# interpreter feature supplies no generated execution entry or runtime hook.
-unsafe-jit = ["dreamvm-jit-cranelift/unsafe-jit", "dreamvm-sched/unsafe-jit"]
-# Test-only forwarding for crates that exercise the facade through a dev
-# dependency while selecting the interpreter observer directly. This keeps the
-# scheduler and interpreter sides of ProcessBifCtx on one cfg boundary.
-test-observability = ["dreamvm-sched/test-observability"]
-# Curated default-off C backends (ADRs 0026, 0027; forwarded per ADR 0041).
-# Purely additive: each fills only the sites that would otherwise answer
-# `notsup`, and capability reporting stays truthful per build. Requires OpenSSL
-# 3.x and a C toolchain (`c-openssl`) or a C compiler for bundled PCRE2 source
-# (`c-pcre2`). They are separate because their prerequisites are unrelated.
+unsafe-jit = []
+test-observability = []
 c-openssl = ["dreamvm-bif-crypto/c-openssl"]
 c-pcre2 = ["dreamvm-bif-erlang/c-pcre2"]
 c-backends = ["c-openssl", "c-pcre2"]
@@ -31,11 +19,8 @@ c-backends = ["c-openssl", "c-pcre2"]
 [dependencies]
 tikv-jemallocator = { version = "0.6.1", optional = true }
 dreamvm-alloc = { path = "../dreamvm-alloc" }
-dreamvm-atom-table = { path = "../dreamvm-atom-table" }
 dreamvm-bif-asn1 = { path = "../dreamvm-bif-asn1" }
-dreamvm-code-server = { path = "../dreamvm-code-server" }
 dreamvm-bif-crypto = { path = "../dreamvm-bif-crypto" }
-dreamvm-bif-zstd = { path = "../dreamvm-bif-zstd" }
 dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang" }
 dreamvm-bif-file = { path = "../dreamvm-bif-file" }
 dreamvm-bif-inet = { path = "../dreamvm-bif-inet" }
@@ -44,105 +29,30 @@ dreamvm-bif-lists = { path = "../dreamvm-bif-lists" }
 dreamvm-bif-maps = { path = "../dreamvm-bif-maps" }
 dreamvm-bif-os-mon = { path = "../dreamvm-bif-os-mon" }
 dreamvm-bif-password = { path = "../dreamvm-bif-password" }
-dreamvm-error = { path = "../dreamvm-error" }
-dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }
-dreamvm-etf = { path = "../dreamvm-etf" }
-inventory = { workspace = true }
-dreamvm-ets = { path = "../dreamvm-ets" }
-dreamvm-interp = { path = "../dreamvm-interp" }
-dreamvm-ir = { path = "../dreamvm-ir" }
-dreamvm-loader = { path = "../dreamvm-loader" }
-dreamvm-logging = { path = "../dreamvm-logging" }
-dreamvm-native-code = { path = "../dreamvm-native-code" }
-dreamvm-persistent-term = { path = "../dreamvm-persistent-term" }
-dreamvm-port = { path = "../dreamvm-port" }
-dreamvm-resources = { path = "../dreamvm-resources" }
-dreamvm-sched = { path = "../dreamvm-sched" }
+dreamvm-bif-zstd = { path = "../dreamvm-bif-zstd" }
 dreamvm-core-actor = { path = "../dreamvm-core-actor", features = ["beam"] }
 dreamvm-core-bif = { path = "../dreamvm-core-bif" }
 dreamvm-core-code = { path = "../dreamvm-core-code" }
 dreamvm-core-exec = { path = "../dreamvm-core-exec" }
 dreamvm-core-heap = { path = "../dreamvm-core-heap" }
 dreamvm-core-word = { path = "../dreamvm-core-word" }
-dreamvm-term = { path = "../dreamvm-term" }
+dreamvm-ets = { path = "../dreamvm-ets" }
+dreamvm-logging = { path = "../dreamvm-logging" }
+dreamvm-port = { path = "../dreamvm-port" }
+dreamvm-resources = { path = "../dreamvm-resources" }
 erly-etf = { workspace = true }
 erly-symbols = { workspace = true }
+inventory = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
+tracing = { workspace = true }
 
 [dev-dependencies]
-criterion = { workspace = true }
-dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
-# Shared OTP root, executable, and application discovery for integration tests.
-# This leaf avoids a cycle through the full dreamvm-test facade.
-dreamvm-test-toolchain = { path = "../dreamvm-test-toolchain" }
-# Test-only object inspection backend. This dev dependency supplies no
-# production runtime edge from the VM facade to Cranelift.
-dreamvm-jit-cranelift = { path = "../dreamvm-jit-cranelift" }
+dreamvm-config = { path = "../dreamvm-config" }
 dreamvm-core-jit = { path = "../dreamvm-core-jit" }
-# Typed gen_server consumer in the maintained gen_server ping-pong benchmark.
-dreamvm-messaging = { path = "../dreamvm-messaging" }
-dreamvm-nif = { path = "../dreamvm-nif" }
-# dreamvm-code-server is now in [dependencies] (needed for Vm::configure_code_path
-# and the CodePath type in the public API). Tests use it via the [dependencies] entry.
-# Chain A #36 OTP-AC kernelProcess probe needs `RegName` from dreamvm-process
-# to verify the real OTP `register/2` wired the AC pid into the registry.
-dreamvm-process = { path = "../dreamvm-process" }
-# Selected dev-test compositions reach the real distributed node directly,
-# without adding a production dependency.
-dreamvm-node = { path = "../dreamvm-node", default-features = false }
-# R3 install_release probe (crates/dreamvm/tests/r3_install_release_probe.rs):
-# observe the committed RELEASES registry transition via erly-release's reader
-# (parse_releases / ReleaseEntry / ReleaseStatus), per ADR-0008's R3 chunk.
-erly-release = { workspace = true }
+dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
+dreamvm-test-toolchain = { path = "../dreamvm-test-toolchain" }
 tempfile = { workspace = true }
-# Phase 6.2 HTTPS probe (crates/dreamvm/tests/phase6_endpoint_bind_https.rs):
-# mint a one-shot self-signed cert + run a rustls client against the bound
-# endpoint to prove the TLS handshake completes. Both crates are already
-# workspace-wide dev tooling (rcgen for the acceptance harness PKI,
-# rustls for the dist + acceptance TLS surface).
-rcgen = { workspace = true }
-rustls = { workspace = true }
-tokio-rustls = { workspace = true }
-# KA-3 native get_until proof (crates/dreamvm/tests/native_consult_get_until_probe.rs):
-# install the bare-VM native erly file host (NOT the kernel-boot OTP
-# file_io_server) and drive `file:consult/1` through its `get_until` device.
-# A dev-only edge (check-layers exempts dev-deps; the production graph is
-# unchanged -- only `dreamvm-cli` boots the host in production).
-dreamvm-host-runtime = { path = "../dreamvm-host-runtime" }
-erly-file-host-core = { workspace = true }
-
-[[bench]]
-name = "ring"
-harness = false
-
-[[bench]]
-name = "sieve"
-harness = false
-
-[[bench]]
-name = "fib"
-harness = false
-
-[[bench]]
-name = "gen_server_ping_pong"
-harness = false
-
-[[bench]]
-name = "sched_contention"
-harness = false
-
-[[bench]]
-name = "eval_roundtrip"
-harness = false
-
-[[bench]]
-name = "cold_start"
-harness = false
-
-[[bench]]
-name = "raw_context_send"
-harness = false
 
 [lints]
 workspace = true

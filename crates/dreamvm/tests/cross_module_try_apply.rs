@@ -27,19 +27,21 @@ mod selected_value;
 
 fn load_pair() -> Vm {
     let mut vm = Vm::new();
-    vm.load_bytes(dreamvm_test_fixtures::fixture_bytes(
+    vm.load_bytes(
+        dreamvm_test_fixtures::fixture_bytes("cross_module_try_callee"),
         "cross_module_try_callee",
-    ))
+    )
     .expect("load callee");
-    vm.load_bytes(dreamvm_test_fixtures::fixture_bytes(
+    vm.load_bytes(
+        dreamvm_test_fixtures::fixture_bytes("cross_module_try_caller"),
         "cross_module_try_caller",
-    ))
+    )
     .expect("load caller");
     vm
 }
 
 /// Assert the result is `{caught, ExpectedClass, ExpectedReason}`.
-fn assert_caught(result: dreamvm::VmRunValue, expected_class: &str, expected_reason: &str) {
+fn assert_caught(result: selected_value::VmRunValue, expected_class: &str, expected_reason: &str) {
     let result = selected_value::into_etf(result);
     let EtfTerm::Tuple(elems) = &result else {
         panic!(
@@ -68,27 +70,24 @@ fn assert_caught(result: dreamvm::VmRunValue, expected_class: &str, expected_rea
 
 #[test]
 fn cross_module_apply_propagates_error_to_try_catch() {
-    let vm = load_pair();
-    let result = vm
-        .run_scheduled("cross_module_try_caller", "catch_apply_error", &[])
+    let mut vm = load_pair();
+    let result = selected_value::run_etf(&mut vm, "cross_module_try_caller", "catch_apply_error", &[])
         .expect("call returns normally");
     assert_caught(result, "error", "boom");
 }
 
 #[test]
 fn cross_module_apply_propagates_throw_to_try_catch() {
-    let vm = load_pair();
-    let result = vm
-        .run_scheduled("cross_module_try_caller", "catch_apply_throw", &[])
+    let mut vm = load_pair();
+    let result = selected_value::run_etf(&mut vm, "cross_module_try_caller", "catch_apply_throw", &[])
         .expect("call returns normally");
     assert_caught(result, "throw", "boom");
 }
 
 #[test]
 fn cross_module_apply_propagates_exit_to_try_catch() {
-    let vm = load_pair();
-    let result = vm
-        .run_scheduled("cross_module_try_caller", "catch_apply_exit", &[])
+    let mut vm = load_pair();
+    let result = selected_value::run_etf(&mut vm, "cross_module_try_caller", "catch_apply_exit", &[])
         .expect("call returns normally");
     assert_caught(result, "exit", "boom");
 }
@@ -99,9 +98,8 @@ fn cross_module_apply_propagates_case_clause_to_try_catch() {
     // must propagate through the apply/3 boundary back to the caller's
     // catch. Returns `{caught, error, {case_clause, {error, callback_crashed}}}`
     // on green.
-    let vm = load_pair();
-    let result = vm
-        .run_scheduled("cross_module_try_caller", "catch_apply_case_clause", &[])
+    let mut vm = load_pair();
+    let result = selected_value::run_etf(&mut vm, "cross_module_try_caller", "catch_apply_case_clause", &[])
         .expect("call returns normally");
 
     // The reason here is a compound term, so match the 3-tuple shape and
@@ -144,14 +142,14 @@ fn cross_module_call_propagates_case_clause_through_inner_throw_only_try() {
     // direct cross-module call. If this passes while the apply/3 version
     // fails, the bug is specifically in apply/3 + class-mismatch +
     // inner-try re-raise interaction.
-    let vm = load_pair();
-    let result = vm
-        .run_scheduled(
-            "cross_module_try_caller",
-            "catch_call_nested_throw_only",
-            &[],
-        )
-        .expect("call returns normally");
+    let mut vm = load_pair();
+    let result = selected_value::run_etf(
+        &mut vm,
+        "cross_module_try_caller",
+        "catch_call_nested_throw_only",
+        &[],
+    )
+    .expect("call returns normally");
 
     let result = selected_value::into_etf(result);
     let EtfTerm::Tuple(elems) = &result else {
@@ -179,14 +177,14 @@ fn cross_module_apply_propagates_case_clause_through_inner_throw_only_try() {
     // class-mismatch + inner-try re-raise + cross-module propagation
     // interaction -- which is exactly what kernel:start ->
     // internal_init_logger looks like.
-    let vm = load_pair();
-    let result = vm
-        .run_scheduled(
-            "cross_module_try_caller",
-            "catch_apply_nested_throw_only",
-            &[],
-        )
-        .expect("call returns normally");
+    let mut vm = load_pair();
+    let result = selected_value::run_etf(
+        &mut vm,
+        "cross_module_try_caller",
+        "catch_apply_nested_throw_only",
+        &[],
+    )
+    .expect("call returns normally");
 
     let result = selected_value::into_etf(result);
     let EtfTerm::Tuple(elems) = &result else {

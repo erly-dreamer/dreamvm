@@ -70,9 +70,9 @@ fn deep_sieve_recursion_under_scheduler_does_not_overflow_the_stack() {
         .stack_size(run_stack_bytes())
         .spawn(move || {
             let mut vm = Vm::new();
-            vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("sieve"))
+            vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("sieve"), "sieve")
                 .expect("sieve.beam must load");
-            let result = selected_value::run_i64(&vm, "sieve", "run", &[n])
+            let result = selected_value::run_i64(&mut vm, "sieve", "run", &[n])
                 .expect("sieve:run/1 must not overflow the stack or raise");
             list_len(result)
         })

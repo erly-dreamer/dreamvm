@@ -33,7 +33,9 @@ mod selected_value;
 // Fixture boot
 // ---------------------------------------------------------------------------
 
-fn build_vm() -> Vm {
+type TestVm = std::cell::RefCell<Vm>;
+
+fn build_vm() -> TestVm {
     let mut vm = Vm::new();
     for name in [
         "lists",
@@ -46,10 +48,10 @@ fn build_vm() -> Vm {
     ] {
         let bytes = dreamvm_test_fixtures::otp_fixture_bytes(name)
             .unwrap_or_else(|| panic!("otp/{name} fixture present"));
-        vm.load_bytes(bytes)
+        vm.load_bytes(bytes, name)
             .unwrap_or_else(|e| panic!("otp/{name} must load: {e:?}"));
     }
-    vm
+    std::cell::RefCell::new(vm)
 }
 
 // ---------------------------------------------------------------------------
@@ -155,11 +157,11 @@ fn to_expect(t: &EtfTerm) -> Expect {
     }
 }
 
-fn run_terms(vm: &Vm, f: &str, args: &[Term]) -> Result<EtfTerm, dreamvm::VmError> {
-    selected_value::run_etf(vm, "string", f, args).map(selected_value::into_etf)
+fn run_terms(vm: &TestVm, f: &str, args: &[Term]) -> Result<EtfTerm, String> {
+    selected_value::run_etf(&mut vm.borrow_mut(), "string", f, args).map(selected_value::into_etf)
 }
 
-fn assert_str(vm: &Vm, label: &str, f: &str, args: &[Term], expected: Expect) {
+fn assert_str(vm: &TestVm, label: &str, f: &str, args: &[Term], expected: Expect) {
     let got =
         run_terms(vm, f, args).unwrap_or_else(|e| panic!("[{label}] string:{f} raised: {e:?}"));
     let got_e = to_expect(&got);

@@ -68,21 +68,26 @@ fn build_vm() -> Vm {
     let mut vm = Vm::new();
     vm.load_bytes(
         dreamvm_test_fixtures::otp_fixture_bytes("lists").expect("otp/lists fixture present"),
+        "lists",
     )
     .expect("otp/lists must load");
     vm.load_bytes(
         dreamvm_test_fixtures::otp_fixture_bytes("maps").expect("otp/maps fixture present"),
+        "maps",
     )
     .expect("otp/maps must load");
-    vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("ho_bif_oracle"))
-        .expect("ho_bif_oracle.beam must load");
+    vm.load_bytes(
+        dreamvm_test_fixtures::fixture_bytes("ho_bif_oracle"),
+        "ho_bif_oracle",
+    )
+    .expect("ho_bif_oracle.beam must load");
     vm
 }
 
 /// Run `ho_bif_oracle:F/0` and return the result term.
 fn run(vm: &mut Vm, fun: &str) -> EtfTerm {
     selected_value::into_etf(
-        vm.run_scheduled("ho_bif_oracle", fun, &[])
+        selected_value::run_etf(vm, "ho_bif_oracle", fun, &[])
             .unwrap_or_else(|e| panic!("ho_bif_oracle:{fun}/0 failed: {e:?}")),
     )
 }
@@ -650,21 +655,26 @@ fn build_vm_ext() -> Vm {
     let mut vm = Vm::new();
     vm.load_bytes(
         dreamvm_test_fixtures::otp_fixture_bytes("lists").expect("otp/lists fixture present"),
+        "lists",
     )
     .expect("otp/lists must load");
     vm.load_bytes(
         dreamvm_test_fixtures::otp_fixture_bytes("maps").expect("otp/maps fixture present"),
+        "maps",
     )
     .expect("otp/maps must load");
-    vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("ho_bif_oracle_ext"))
-        .expect("ho_bif_oracle_ext.beam must load");
+    vm.load_bytes(
+        dreamvm_test_fixtures::fixture_bytes("ho_bif_oracle_ext"),
+        "ho_bif_oracle_ext",
+    )
+    .expect("ho_bif_oracle_ext.beam must load");
     vm
 }
 
 /// Run `ho_bif_oracle_ext:F/0` and return the result term.
 fn run_ext(vm: &mut Vm, fun: &str) -> EtfTerm {
     selected_value::into_etf(
-        vm.run_scheduled("ho_bif_oracle_ext", fun, &[])
+        selected_value::run_etf(vm, "ho_bif_oracle_ext", fun, &[])
             .unwrap_or_else(|e| panic!("ho_bif_oracle_ext:{fun}/0 failed: {e:?}")),
     )
 }

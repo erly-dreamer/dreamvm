@@ -1,15 +1,4 @@
-//! Drift guard for the pinned OTP/ERTS version constants.
-//!
-//! `dreamvm-interp` declares the OTP and ERTS versions DREAM emulates
-//! (`PINNED_OTP_VERSION` / `PINNED_ERTS_VERSION`) as hand-maintained constants,
-//! because it is a layer-6 crate that must not reach out to the toolchain at
-//! build time. That makes them a silent-drift hazard: bumping the OTP pin in
-//! `mise.toml` without moving these constants leaves DREAM reporting the wrong
-//! ERTS (the exact failure behind the 29.0.1 -> 29.0.5 r4 RELEASES
-//! "divergence"). This test cross-checks the constants against the
-//! `mise.toml`-pinned OTP install on disk, so the gate fails the moment the
-//! two fall out of sync. It skips gracefully when no OTP install is
-//! discoverable (pure-Rust CI without the BEAM toolchain).
+//! Drift guard for the pinned OTP/ERTS version constants in `dreamvm-config`.
 
 #![cfg(test)]
 
@@ -41,17 +30,15 @@ fn pinned_versions_match_the_discovered_otp_install() {
         .to_string();
 
     assert_eq!(
-        dreamvm_interp::pinned_erts_version(),
+        dreamvm_config::pinned_erts_version(),
         discovered_erts,
         "PINNED_ERTS_VERSION is stale: the mise.toml OTP pin ships ERTS \
-         {discovered_erts}. Bump PINNED_ERTS_VERSION in \
-         dreamvm-interp/src/dispatch/runtime_system_info.rs.",
+         {discovered_erts}. Bump PINNED_ERTS_VERSION in dreamvm-config.",
     );
     assert_eq!(
-        dreamvm_interp::pinned_otp_version(),
+        dreamvm_config::pinned_otp_version(),
         discovered_otp.as_str(),
         "PINNED_OTP_VERSION is stale: the mise.toml OTP pin is {discovered_otp}. \
-         Bump PINNED_OTP_VERSION in \
-         dreamvm-interp/src/dispatch/runtime_system_info.rs.",
+         Bump PINNED_OTP_VERSION in dreamvm-config.",
     );
 }
