@@ -1084,12 +1084,9 @@ pub struct VmFlags {
     /// The default is 60 seconds.
     pub node_table_gc_delay: Option<NodeTableGcDelay>,
 
-    /// `+Bd` / `+Bi` / `+Bc`, Ctrl-C / break-handler mode.
+    /// `+Bd` / `+Bi` / `+Bc`, the break-handler mode (`erl_init.c` `case 'B'`).
     ///
-    /// `d` = default (Ctrl-C drops to the break-handler); `i` = ignore
-    /// (Ctrl-C ignored, clean SIGTERM still shuts down); `c` = cooperative
-    /// (the VM installs its own handler). DREAM normalises to [`BreakMode`]
-    /// so the resolved value is typed.
+    /// Unset keeps the default: Ctrl-C raises the break menu. See [`BreakMode`].
     pub break_mode: Option<BreakMode>,
 
     /// `+W w|e|i`, the `error_logger` warning-map mode.
@@ -1178,14 +1175,18 @@ pub enum VmCoverageMode {
     LineCounters,
 }
 
-/// The Ctrl-C / break-handler mode (`+Bd` / `+Bi` / `+Bc`).
+/// A `+B` break-handler flag (`erts/emulator/beam/erl_init.c` `case 'B'`).
+///
+/// Without one, Ctrl-C raises the break menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BreakMode {
-    /// `+Bd`, default OTP break-handler (Ctrl-C prompts abort/continue).
+    /// `+Bd`: no break handler (`have_break_handler = 0`).
+    /// Ctrl-C and SIGQUIT keep their default actions and stop the emulator.
     Default,
-    /// `+Bi`, ignore Ctrl-C; the VM shuts down only on SIGTERM.
+    /// `+Bi`: ignore SIGINT, SIGQUIT and SIGTSTP (`erts_set_ignore_break`).
     Ignore,
-    /// `+Bc`, cooperative: the VM installs its own break handler.
+    /// `+Bc`: keep the break handler but disable the terminal's interrupt
+    /// character, so Ctrl-C reaches the shell (`erts_replace_intr`).
     Cooperative,
 }
 
