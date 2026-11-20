@@ -4264,7 +4264,6 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
             let mut mon_tag: Option<DetachedTerm> = None;
             let mut reply_mode: u8 = 0; // 0 = yes, 1 = no, 2 = error_only, 3 = success_only
             let mut reply_tag = RawWord::atom(atoms.intern("spawn_reply"));
-            let mut mon_tag: Option<DetachedTerm> = None;
             let mut mem_opts = SpawnMemOpts::default();
             let mut y_cap = kctx.default_young_cap;
             let mut min_heap = crate::beam_ops::system_min_heap_size(env);
@@ -4314,13 +4313,15 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
                         reply_tag = v_w;
                     }
                     Some("monitor") => {
-                        // `{monitor, [{tag, Tag}]}`: the `DOWN` message leads with `Tag`.
                         let Some(tag) = spawn_monitor_tag(env, atoms, v_w) else {
                             bad_opt = true;
                             continue;
                         };
+                        // `{tag, Tag}` replaces `'DOWN'` in the monitor's message.
+                        if let Some(tag) = tag {
+                            mon_tag = Some(DetachedTerm::from_owner(env.heap, tag));
+                        }
                         do_mon = true;
-                        mon_tag = tag.map(|t| DetachedTerm::from_owner(env.heap, t));
                     }
                     Some("max_heap_size") => {
                         let base = crate::beam_ops::system_max_heap_size(env);
@@ -4415,11 +4416,13 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
                 det_args.push(DetachedTerm::from_owner_sharing_literals(env.heap, a));
             }
             let initial_monitor = if do_mon {
-                let cold = ensure_cold_state(env.cold_suspended);
-                cold.outbound_monitors
+                ensure_cold_state(env.cold_suspended)
+                    .outbound_monitors
                     .push(OriginMonitor::by_id(req_ref_id, child_pid));
                 if let Some(tag) = mon_tag {
-                    cold.monitor_tags.push((req_ref_id, tag));
+                    ensure_cold_state(env.cold_suspended)
+                        .monitor_tags
+                        .push((req_ref_id, tag));
                 }
                 Some(MonitorEntry::pid(req_ref_id, env.self_pid))
             } else {
@@ -6914,6 +6917,15 @@ fn eval_one_process_info_item(
                             RawWord::small(3),
                         ],
                     )
+                } else if let Some((m, f, a)) = stopped_bif {
+                    alloc_tuple_gc(
+                        env,
+                        &[
+                            RawWord::atom(m),
+                            RawWord::atom(f),
+                            RawWord::small(i64::from(a)),
+                        ],
+                    )
                 } else if let Some((m, f, a)) = env.module.current_mfa(pc as u32) {
                     alloc_tuple_gc(
                         env,
@@ -8983,19 +8995,12 @@ impl SchedulerShard {
                 },
                 _ => false,
             };
-            // The interpreter resumes a parked BIF; the next turn may run native code.
-            let parked_bif = actor
-                .exec
-                .cold_suspended
-                .as_ref()
-                .is_some_and(|c| c.parked_bif.is_some());
             let outcome = if matches!(actor.exec.home, ExecutionHome::Beam(_))
                 && (actor.hot.gates & gate_bits::JIT_EXCLUDE) == 0
                 // Every process's calls hit `meta` and `call_count` breakpoints at
                 // interpreter call seams only.
                 && !self.code_server.has_every_process_breakpoints()
                 && !active_beam_oversized
-                && !parked_bif
                 && let Some(runner) = custom_beam
             {
                 runner(

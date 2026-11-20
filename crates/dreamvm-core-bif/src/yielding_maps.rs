@@ -8,7 +8,7 @@
 
 use dreamvm_core_heap::cold_resources::ColdResourceTable;
 use dreamvm_core_heap::flatmap::{MAX_FLATMAP_ARITY, alloc_flatmap_pairs_raw};
-use dreamvm_core_heap::hamt::map_put_raw;
+use dreamvm_core_heap::hamt::{HamtWalk, map_put_raw};
 use dreamvm_core_heap::region::HeapMut;
 use dreamvm_core_heap::{OriginAlloc, ProcWordVec};
 use dreamvm_core_word::{
@@ -83,8 +83,8 @@ enum Walk {
 
 /// `maps:from_list/1` over a long list.
 ///
-/// Its roots are the list cursor and the map built so far. It first walks the
-/// list to check it and count its associations, as OTP validates before it
+/// Its roots are the list cursor, the map built so far, and the list. It
+/// first walks the list to check it and count its associations, as OTP validates before it
 /// builds, then puts them in list order, so a later key replaces an earlier
 /// one and the map is a flatmap exactly when at most 32 keys are distinct.
 pub struct FromList {
@@ -100,6 +100,7 @@ enum FromListPhase {
 
 const CURSOR: usize = 0;
 const ACC: usize = 1;
+const LIST_HEAD: usize = 2;
 
 impl FromList {
     /// Continues `maps:from_list(List)` in slices.
@@ -182,7 +183,7 @@ impl CoreYieldingBif for FromList {
                     Walk::Done => {
                         // The check bills one iteration a pair of the total.
                         let tenths = from_list_tenths_per_pair(*walked).saturating_sub(10);
-                        roots[CURSOR] = roots[2];
+                        roots[CURSOR] = roots[LIST_HEAD];
                         self.phase = FromListPhase::Build { tenths };
                         CoreYieldStep::Yielded { reductions }
                     }
@@ -288,74 +289,6 @@ impl CoreYieldingBif for FromKeys {
     }
 }
 
-/// A hash trie walked a node at a time across slices, in the order the
-/// direct `maps:keys/1` lists it: each node's leaves last child first, then
-/// its subnodes first child first.
-///
-/// Pending nodes are kept as child-index paths from the trie's root, which
-/// stays rooted, so the walk itself holds no heap words.
-struct TrieWalk {
-    pending: Vec<NodePath>,
-}
-
-/// The child indices from a trie's root to one of its nodes.
-#[derive(Clone, Copy, Default)]
-struct NodePath {
-    len: u8,
-    steps: [u8; 8],
-}
-
-impl TrieWalk {
-    fn new() -> Self {
-        Self {
-            pending: vec![NodePath::default()],
-        }
-    }
-
-    /// Visits the leaves of the next pending node of the trie `root`; `false`
-    /// once the walk is complete. `Err` reports a malformed trie.
-    fn next_node(
-        &mut self,
-        heap: &HeapMut<'_>,
-        root: RawWord,
-        mut leaf: impl FnMut(RawWord, RawWord),
-    ) -> Result<bool, BifErr> {
-        let Some(path) = self.pending.pop() else {
-            return Ok(false);
-        };
-        let mut node = root;
-        for &step in &path.steps[..usize::from(path.len)] {
-            node = *trie_children(heap, node)?
-                .get(usize::from(step))
-                .ok_or(BifErr::BadMap)?;
-        }
-        // Subnodes are pushed last first, so the first is visited next.
-        let children = trie_children(heap, node)?;
-        for (i, &child) in children.iter().enumerate().rev() {
-            if let Some(&[k, v]) = heap.object_tail(child, TAG_CONS).and_then(|c| c.get(..2)) {
-                leaf(k, v);
-            } else {
-                let mut sub = path;
-                let depth = usize::from(path.len);
-                *sub.steps.get_mut(depth).ok_or(BifErr::BadMap)? = i as u8;
-                sub.len += 1;
-                self.pending.push(sub);
-            }
-        }
-        Ok(true)
-    }
-}
-
-fn trie_children<'h>(heap: &'h HeapMut<'_>, node: RawWord) -> Result<&'h [RawWord], BifErr> {
-    let tail = heap.object_tail(node, TAG_BOXED).ok_or(BifErr::BadMap)?;
-    let hdr = tail.first().ok_or(BifErr::BadMap)?.0;
-    if (hdr & HDR_SUBTAG_MASK) != HDR_HAMT_NODE {
-        return Err(BifErr::BadMap);
-    }
-    tail.get(1..1 + RawWord::hamt_child_len(hdr))
-        .ok_or(BifErr::BadMap)
-}
-
 /// `maps:keys/1` or `maps:values/1` of a hash trie.
 ///
 /// Its roots are the trie, the list built so far, and then the keys or values
@@ -363,7 +296,7 @@ fn trie_children<'h>(heap: &'h HeapMut<'_>, node: RawWord) -> Result<&'h [RawWor
 /// onto the list last first.
 pub struct MapList {
     values: bool,
-    walk: Option<TrieWalk>,
+    walk: Option<HamtWalk>,
 }
 
 const MAP: usize = 0;
@@ -376,7 +309,7 @@ impl MapList {
         yield_core_bif(
             Box::new(Self {
                 values,
-                walk: Some(TrieWalk::new()),
+                walk: Some(HamtWalk::new()),
             }),
             proc_words(&[map, RawWord::nil()]),
         )
@@ -400,9 +333,10 @@ impl CoreYieldingBif for MapList {
             while used < budget {
                 let before = roots.len();
                 let values = self.values;
-                match walk.next_node(&ctx.heap, root, |k, v| {
+                let next = walk.next_node(&ctx.heap, root, |k, v| {
                     roots.push(if values { v } else { k });
-                }) {
+                });
+                match next.map_err(|_| BifErr::BadMap) {
                     Ok(true) => used += (roots.len() - before) as u64,
                     Ok(false) => {
                         self.walk = None;
@@ -443,7 +377,7 @@ impl CoreYieldingBif for MapList {
 /// `Map2`'s associations into `Map1`. Its roots are the map built so far and
 /// `Map2`.
 pub struct Merge {
-    walk: Option<TrieWalk>,
+    walk: Option<HamtWalk>,
 }
 
 const MERGED: usize = 0;
@@ -458,7 +392,7 @@ pub fn merge_builds_in_slices(heap: &HeapMut<'_>, m1: RawWord, m2: RawWord) -> b
 impl Merge {
     /// Continues `maps:merge(m1, m2)` in slices; both are maps.
     pub fn start<'call>(heap: &HeapMut<'_>, m1: RawWord, m2: RawWord) -> BifRet<'call> {
-        let walk = is_hamt(heap, m2).then(TrieWalk::new);
+        let walk = is_hamt(heap, m2).then(HamtWalk::new);
         yield_core_bif(Box::new(Self { walk }), proc_words(&[m1, m2]))
     }
 }
@@ -479,7 +413,9 @@ impl CoreYieldingBif for Merge {
         loop {
             pairs.clear();
             let more = match &mut self.walk {
-                Some(walk) => walk.next_node(&ctx.heap, source, |k, v| pairs.push((k, v))),
+                Some(walk) => walk
+                    .next_node(&ctx.heap, source, |k, v| pairs.push((k, v)))
+                    .map_err(|_| BifErr::BadMap),
                 // A flatmap source has at most 32 associations, put at once.
                 None => crate::stdlib_ext::collect_map_pairs_in_heap(&ctx.heap, source).map(|p| {
                     pairs = p;

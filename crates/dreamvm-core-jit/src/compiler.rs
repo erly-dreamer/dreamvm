@@ -4486,11 +4486,13 @@ impl JitEngine {
                     stats.tiered_compilations += 1;
                 }
 
-                let use_native = !tiered_warmup
+                // A BIF call parked in the last turn resumes in the interpreter.
+                let use_native = (!tiered_warmup
                     || active_mod
                         .module_rx_entry_ptr
                         .load(core::sync::atomic::Ordering::Acquire)
-                        != 0;
+                        != 0)
+                    && actor.parked_bif_mfa().is_none();
 
                 if !use_native {
                     stats.interp_turns += 1;
@@ -4706,11 +4708,13 @@ impl JitEngine {
                         return TurnOutcome::fault(FAULT_BAD_PC);
                     }
 
-                    let use_native = !tiered_warmup
+                    // A BIF call parked in the last turn resumes in the interpreter.
+                    let use_native = (!tiered_warmup
                         || active_mod
                             .module_rx_entry_ptr
                             .load(core::sync::atomic::Ordering::Acquire)
-                            != 0;
+                            != 0)
+                        && actor.parked_bif_mfa().is_none();
 
                     if !use_native {
                         let out = {

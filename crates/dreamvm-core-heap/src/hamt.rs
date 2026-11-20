@@ -229,7 +229,84 @@ pub fn hamt_get_in_heap_with_hash(
     }
 }
 
-/// Allocates an empty trie head (size `0`, no children), the start of a promotion.
+/// A hash trie walked a node at a time across slices, in the order the
+/// maps BIFs list it: each node's leaves last child first, then
+/// its subnodes first child first.
+///
+/// Pending nodes are kept as child-index paths from the trie's root, which
+/// stays rooted, so the walk itself holds no heap words.
+pub struct HamtWalk {
+    pending: Vec<NodePath>,
+}
+
+/// The child indices from a trie's root to one of its nodes.
+#[derive(Clone, Copy, Default)]
+struct NodePath {
+    len: u8,
+    steps: [u8; 8],
+}
+
+impl HamtWalk {
+    /// A walk from the trie's root node.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            pending: vec![NodePath::default()],
+        }
+    }
+
+    /// Visits the leaves of the next pending node of the trie `root`; `false`
+    /// once the walk is complete. `Err` reports a malformed trie.
+    pub fn next_node(
+        &mut self,
+        heap: &HeapMut<'_>,
+        root: RawWord,
+        mut leaf: impl FnMut(RawWord, RawWord),
+    ) -> Result<bool, HeapErr> {
+        let Some(path) = self.pending.pop() else {
+            return Ok(false);
+        };
+        let mut node = root;
+        for &step in &path.steps[..usize::from(path.len)] {
+            node = *hamt_children(heap, node)?
+                .get(usize::from(step))
+                .ok_or(HeapErr::BadMap)?;
+        }
+        // Subnodes are pushed last first, so the first is visited next.
+        let children = hamt_children(heap, node)?;
+        for (i, &child) in children.iter().enumerate().rev() {
+            if let Some(&[k, v]) = heap.object_tail(child, TAG_CONS).and_then(|c| c.get(..2)) {
+                leaf(k, v);
+            } else {
+                let mut sub = path;
+                let depth = usize::from(path.len);
+                *sub.steps.get_mut(depth).ok_or(HeapErr::BadMap)? = i as u8;
+                sub.len += 1;
+                self.pending.push(sub);
+            }
+        }
+        Ok(true)
+    }
+}
+
+/// The children of the trie node `node`.
+pub fn hamt_children<'h>(heap: &'h HeapMut<'_>, node: RawWord) -> Result<&'h [RawWord], HeapErr> {
+    let tail = heap.object_tail(node, TAG_BOXED).ok_or(HeapErr::BadMap)?;
+    let hdr = tail.first().ok_or(HeapErr::BadMap)?.0;
+    if (hdr & HDR_SUBTAG_MASK) != HDR_HAMT_NODE {
+        return Err(HeapErr::BadMap);
+    }
+    tail.get(1..1 + RawWord::hamt_child_len(hdr))
+        .ok_or(HeapErr::BadMap)
+}
+
+impl Default for HamtWalk {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Allocates an empty HAMT root node (`bitmap = 0`, 1 word).
 pub fn alloc_empty_hamt_raw(heap: &mut HeapMut<'_>) -> RawWord {
     alloc_hamt_node(heap, RawWord::hamt_head_header(0), &[RawWord::small(0)])
 }
