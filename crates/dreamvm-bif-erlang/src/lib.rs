@@ -23,6 +23,7 @@ pub mod core_bifs;
 mod decode_packet;
 mod dist_ctrl;
 mod dreamvm_info;
+mod local_zone;
 #[cfg(unix)]
 mod locale_ffi;
 mod os_info;
@@ -31,7 +32,6 @@ pub mod prim_tty_nif;
 mod re;
 mod term_conversions;
 mod time_calendar;
-mod tzif;
 mod zlib_deflate_ffi;
 mod zlib_inflate_ffi;
 mod zlib_mod;

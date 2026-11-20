@@ -19,6 +19,8 @@ c-pcre2 = ["dep:pcre2"]
 pcre2 = { version = "0.2", optional = true }
 adler = { workspace = true }
 chrono = { workspace = true }
+# Zone transitions and DST flags behind local/universal time conversion.
+jiff = { workspace = true }
 crc32fast = { workspace = true }
 dreamvm-core-bif = { workspace = true }
 dreamvm-core-code = { workspace = true }

@@ -494,7 +494,7 @@ fn local_to_universal(
         return None;
     }
     let local = calendar_to_posix(y, mo, d, h, mi, s);
-    let utc = crate::tzif::current_zone().local_to_utc(local, isdst);
+    let utc = crate::local_zone::current_zone().local_to_utc(local, isdst);
     Some(crate::time_calendar::posix_to_calendar(utc))
 }
 
@@ -506,7 +506,7 @@ fn universal_to_local(
         return None;
     }
     let utc = calendar_to_posix(y, mo, d, h, mi, s);
-    let local = crate::tzif::current_zone().utc_to_local(utc);
+    let local = crate::local_zone::current_zone().utc_to_local(utc);
     Some(crate::time_calendar::posix_to_calendar(local))
 }
 

@@ -51,11 +51,6 @@ pub(crate) fn posix_to_calendar(seconds: i64) -> (i64, u32, u32, u32, u32, u32) 
     )
 }
 
-/// The Gregorian year containing the POSIX instant `seconds`.
-pub(crate) fn year_of_epoch_seconds(seconds: i64) -> i64 {
-    civil_from_days(seconds.div_euclid(86_400)).0
-}
-
 /// Current OS wall-clock time in microseconds since Unix epoch.
 #[must_use]
 pub(crate) fn os_system_time_us() -> i64 {

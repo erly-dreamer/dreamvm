@@ -218,6 +218,7 @@ fancy-regex = "0.18"
 # Default features OFF: pulls in `clock` (which needs `iana-time-zone`)
 # only for crates that explicitly opt into reading the system TZ.
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
+jiff = { version = "0.2.46", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
 serde_json = { version = "1", features = ["arbitrary_precision"] }
 # v0.5 C4: the base dist crate, for the public `NodeDownReason` carried by
 # `DistEvent::Closed` (the tokio facade re-exports DistEvent but not its reason
