@@ -25,6 +25,7 @@ mod dreamvm_info;
 mod os_info;
 pub mod prim_tty;
 mod re;
+mod term_conversions;
 mod time_calendar;
 mod zlib_deflate_ffi;
 mod zlib_inflate_ffi;

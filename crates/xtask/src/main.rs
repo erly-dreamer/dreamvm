@@ -217,6 +217,7 @@ use std::time::Instant;
 
 use cargo_metadata::MetadataCommand;
 
+mod bif_gap_sweep;
 mod bounded;
 mod check_bif_duplicates;
 mod check_build_locks;
@@ -323,6 +324,7 @@ pub(crate) fn main() {
         Some("gen-jiffy-oracle") => exit_on_err(oracle::gen_jiffy_oracle()),
         Some("gen-all-oracles") => exit_on_err(oracle::gen_all_oracles()),
         Some("regen-canonical") => exit_on_err(regen_canonical::regen()),
+        Some("bif-gap-sweep") => exit_on_err(bif_gap_sweep::cmd_bif_gap_sweep()),
         Some("check-bif-duplicates") => {
             exit_on_err(check_bif_duplicates::cmd_check_bif_duplicates())
         }
@@ -521,6 +523,10 @@ pub(crate) fn usage() {
     eprintln!(
         "  gen-all-oracles    run every gen-X-oracle's read-only verify path (writes nothing) \
          and aggregate results"
+    );
+    eprintln!(
+        "  bif-gap-sweep         call every native function OTP's own modules import on the pinned \
+         OTP and on dreamvm; fails if one exists on OTP and not on dreamvm"
     );
     eprintln!(
         "  check-bif-duplicates  detect duplicate (module, name, arity) BIF registrations \

@@ -5479,4 +5479,5 @@ pub fn core_bif_link_anchor() -> usize {
     core::hint::black_box(fns).len()
         + crate::dist_ctrl::link_anchor()
         + crate::dreamvm_info::link_anchor()
+        + crate::term_conversions::link_anchor()
 }

@@ -159,6 +159,16 @@ Not parity gaps, but durable ownership boundaries:
 - General C-NIF ABI: ADR 0025 non-goal (the reason wx needs a dedicated
   exception).
 - Hostile-tenant isolation: needs an OS/process boundary.
+- Erlang-driven distribution carriers: DREAM terminates distribution
+  connections in Rust, so no Erlang process is ever a dist controller and no
+  dist handle resolves. A custom `-proto_dist` module whose controller calls
+  `erlang:dist_ctrl_get_data/1` and its siblings cannot run. The functions
+  exist and raise the exceptions OTP raises for a handle that does not resolve
+  (`dist.c`): `notsup` from `dist_ctrl_input_handler/2`, `dist_ctrl_get_data/1`,
+  `dist_ctrl_get_data_notification/1`, `dist_ctrl_get_opt/2` and
+  `dist_ctrl_set_opt/3`; `badarg` from `dist_ctrl_put_data/2` and
+  `dist_get_stat/1`. `crates/dreamvm-cli/tests/dream_dist_bif_diff.rs` compares
+  them with the pinned OTP.
 - C-BEAM internal observability: `runnable_ports`, lock counting,
   DTrace/SystemTap (ADR 0016).
 - Ephemeral mid-turn GC status: OTP's `process_info(Pid, status)` can observe
