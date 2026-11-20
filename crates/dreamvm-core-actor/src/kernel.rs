@@ -589,10 +589,54 @@ pub enum SpawnTarget {
     RustScoped(Arc<crate::homes::ScopedBridge>),
 }
 
+/// A process's `max_heap_size` setting (`erts_max_heap_size`, `erl_gc.c`). A `size` of
+/// `0` means no limit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MaxHeapSize {
+    pub size: u64,
+    pub kill: bool,
+    pub error_logger: bool,
+    pub include_shared_binaries: bool,
+}
+
+impl MaxHeapSize {
+    /// OTP's `H_MAX_FLAGS`: no limit, kill and log on, shared binaries excluded.
+    pub const DEFAULT: Self = Self {
+        size: 0,
+        kill: true,
+        error_logger: true,
+        include_shared_binaries: false,
+    };
+
+    /// One word for `PidSlot::max_heap_packed`.
+    #[must_use]
+    pub const fn pack(self) -> u64 {
+        (self.size << 3)
+            | (self.kill as u64)
+            | ((self.error_logger as u64) << 1)
+            | ((self.include_shared_binaries as u64) << 2)
+    }
+
+    #[must_use]
+    pub const fn unpack(word: u64) -> Self {
+        Self {
+            size: word >> 3,
+            kill: word & 1 != 0,
+            error_logger: word & 2 != 0,
+            include_shared_binaries: word & 4 != 0,
+        }
+    }
+}
+
+impl Default for MaxHeapSize {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SpawnMemOpts {
-    pub max_heap_size: u64,
-    pub max_heap_kill: bool,
+    pub max_heap: MaxHeapSize,
     pub min_bin_vheap_size: u64,
     /// `{scheduler, N}`: the 1-based scheduler the process is bound to, `0` unbound.
     pub bound_scheduler: u16,
@@ -720,6 +764,8 @@ pub struct PidSlot {
     pub minor_gc_count: AtomicU64,
     pub msg_queue_len: AtomicU32,
     pub proc_flags_bits: AtomicU32,
+    /// [`MaxHeapSize::pack`] of the owner's setting, for foreign `process_info`.
+    pub max_heap_packed: AtomicU64,
 }
 
 impl PidSlot {
@@ -734,6 +780,7 @@ impl PidSlot {
             minor_gc_count: AtomicU64::new(0),
             msg_queue_len: AtomicU32::new(0),
             proc_flags_bits: AtomicU32::new(0),
+            max_heap_packed: AtomicU64::new(MaxHeapSize::DEFAULT.pack()),
         }
     }
 
@@ -771,6 +818,8 @@ impl PidSlot {
         self.minor_gc_count.store(0, Ordering::Relaxed);
         self.msg_queue_len.store(0, Ordering::Relaxed);
         self.proc_flags_bits.store(0, Ordering::Relaxed);
+        self.max_heap_packed
+            .store(MaxHeapSize::DEFAULT.pack(), Ordering::Relaxed);
         self.has_signals.store(false, Ordering::Release);
         self.dirty_queued.store(false, Ordering::Release);
         self.state.store(
