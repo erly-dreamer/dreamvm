@@ -567,7 +567,9 @@ $ dreamvm cluster rpc api@127.0.0.1 erlang system_info \
 ## Exit status
 
 Argument parsing errors exit with status 2. Commands that mirror Erlang or
-Elixir tools preserve their tool-specific status where supported. The main
+Elixir tools preserve their tool-specific status where supported; for example,
+`dreamvm erl` exits with status 1 when the VM refuses an emulator `+` flag such
+as `+P 1000` or `+t 8191`, as `erl` does. The main
 DREAM commands use these additional conventions:
 
 | Command | Status | Meaning |

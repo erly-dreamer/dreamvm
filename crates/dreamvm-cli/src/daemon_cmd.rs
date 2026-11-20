@@ -516,6 +516,14 @@ impl DaemonError {
             message: message.into(),
         }
     }
+    /// An emulator `+` flag the VM refuses. `erl` reports these through
+    /// `erts_usage` (`erl_init.c`), which exits with status 1.
+    fn emulator_flag(message: impl Into<String>) -> Self {
+        Self {
+            code: EXIT_EXCEPTION,
+            message: message.into(),
+        }
+    }
     fn load(message: impl Into<String>) -> Self {
         Self {
             code: EXIT_LOAD_ERROR,

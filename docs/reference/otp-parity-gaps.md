@@ -93,13 +93,6 @@ flagged inside a row is tracked in `backlog.md`.
   to the requester's group leader. Local refusals do log it. When no logger
   process is running, DREAM also drops the local report, where OTP prints
   `(no logger present) unexpected logger message` to stderr.
-- **Native-code atoms bypass `+t`.** Atoms created from native code through
-  the Rustler bridge (`enif_make_atom` and friends) are not checked against
-  the atom limit, so they can grow `atom_count` past it.
-- **Startup flag rejection exit status.** `dreamvm erl` refuses an
-  out-of-range `+P` or `+t` like `erl` does, but exits with status 2 (DREAM's
-  argument-error status) where `erl` exits with status 1 after
-  `bad number of processes` or `bad atom table size`.
 
 `cargo xtask bif-gap-sweep` found these `erlang` functions, which pinned OTP
 has and `dreamvm` lacks. Each raises `error:undefined` from the
@@ -319,9 +312,10 @@ actually returns.
   frame. The VM and all sibling processes keep running, and existing atoms keep
   resolving. This choice reflects DREAM's resilience posture
   (`docs/stewardship/resilience.md`) and the embedded model, where aborting the
-  OS process would tear down unrelated host services. Atoms the VM itself names
-  bypass the cap, as OTP creates its equivalents at boot. Atoms made by native
-  code (`enif_make_atom` through the Rustler bridge) also bypass it today. The
+  OS process would tear down unrelated host services. Atoms made by native code
+  through the Rustler bridge (`Atom::from_str` and friends, OTP's
+  `enif_make_atom`) raise `system_limit` the same way. Atoms the VM itself
+  names bypass the cap, as OTP creates its equivalents at boot. The
   differential `crates/dreamvm-cli/tests/dream_atom_limit_diff.rs` proves the
   shared capacity, OTP's abort, and DREAM's surviving behaviour.
 

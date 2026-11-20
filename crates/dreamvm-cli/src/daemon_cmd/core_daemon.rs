@@ -1832,7 +1832,7 @@ fn parse_effective_vm_flags(
     let flags = args.effective_flags(effective_vm_args)?;
     let synthetic = flags.combined_runtime_vm_args();
     dreamvm_config::parse_vm_flags_checked(&synthetic)
-        .map_err(|error| DaemonError::usage(error.to_string()))
+        .map_err(|error| DaemonError::emulator_flag(error.to_string()))
 }
 
 /// `+t`, validated like `erl_init.c` (`bad atom table size`).
@@ -1846,7 +1846,7 @@ fn resolve_atom_limit(
     match vm_flags.atom_table_size {
         None => Ok(AtomLimit::DEFAULT),
         Some(requested) => AtomLimit::from_request(requested).ok_or_else(|| {
-            DaemonError::usage(format!(
+            DaemonError::emulator_flag(format!(
                 "bad atom table size {requested}; expected {}..={}",
                 AtomLimit::MIN_REQUEST,
                 AtomLimit::MAX_REQUEST
@@ -1864,7 +1864,7 @@ fn resolve_process_limit(
     match requested {
         None => Ok(ProcessLimit::DEFAULT),
         Some(requested) => ProcessLimit::from_request(requested).ok_or_else(|| {
-            DaemonError::usage(format!(
+            DaemonError::emulator_flag(format!(
                 "bad number of processes {requested}; expected {}..={}",
                 ProcessLimit::MIN_REQUEST,
                 ProcessLimit::MAX_REQUEST

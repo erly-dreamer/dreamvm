@@ -429,7 +429,15 @@ impl<'a> Env<'a> {
         if name.chars().count() > 255 {
             return Err(NifError::BadArg);
         }
-        let id = self.0.state.borrow().atoms.intern(name);
+        // A full atom table raises `system_limit` in the calling process; OTP's
+        // `enif_make_atom` would stop the emulator (see `AtomTableFull`).
+        let id = self
+            .0
+            .state
+            .borrow()
+            .atoms
+            .try_intern(name)
+            .map_err(|_| NifError::RaiseAtom("system_limit"))?;
         Ok(NifAtom(id))
     }
 
@@ -442,7 +450,13 @@ impl<'a> Env<'a> {
         for &b in bytes {
             s.push(b as char);
         }
-        let id = self.0.state.borrow().atoms.intern(&s);
+        let id = self
+            .0
+            .state
+            .borrow()
+            .atoms
+            .try_intern(&s)
+            .map_err(|_| NifError::RaiseAtom("system_limit"))?;
         Ok(NifAtom(id))
     }
 

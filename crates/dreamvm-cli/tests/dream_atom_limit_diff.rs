@@ -270,9 +270,9 @@ fn atom_limit_flag_matches_pinned_otp() {
             &eval,
         ));
         assert!(
-            !dream.status.success()
+            dream.status.code() == oracle.status.code()
                 && dream_text.contains(&format!("bad atom table size {invalid}")),
-            "DREAM must refuse to start with +t {invalid}:\n{dream_text}"
+            "DREAM must refuse to start with +t {invalid} with erl's exit status:\n{dream_text}"
         );
     }
 }

@@ -28,20 +28,20 @@ fn daemon_check_rejects_an_atom_limit_below_the_otp_minimum() {
     dreamvm_cli()
         .args(["daemon", "--check", "--", "+t", "8191"])
         .assert()
-        .code(2)
+        .code(1)
         .stderr(predicate::str::contains(
-            "bad atom table size 8191; expected 8192..=16777216",
+            "bad atom table size 8191; expected 8192..=2147483647",
         ));
 }
 
 #[test]
-fn daemon_check_rejects_an_atom_limit_above_dreams_representation() {
+fn daemon_check_rejects_an_atom_limit_above_the_otp_maximum() {
     dreamvm_cli()
-        .args(["daemon", "--check", "--", "+t", "16777217"])
+        .args(["daemon", "--check", "--", "+t", "2147483648"])
         .assert()
-        .code(2)
+        .code(1)
         .stderr(predicate::str::contains(
-            "bad atom table size 16777217; expected 8192..=16777216",
+            "bad atom table size 2147483648; expected 8192..=2147483647",
         ));
 }
 

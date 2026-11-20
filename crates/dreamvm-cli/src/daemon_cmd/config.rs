@@ -835,7 +835,7 @@ pub(super) fn collect_vm_args_flags(
 
     let synthetic = erly_config::VmArgs { flags: collected };
     let (vm_flags, _) = parse_vm_flags_checked(&synthetic)
-        .map_err(|error| DaemonError::usage(error.to_string()))?;
+        .map_err(|error| DaemonError::emulator_flag(error.to_string()))?;
     Ok(vm_flags)
 }
 

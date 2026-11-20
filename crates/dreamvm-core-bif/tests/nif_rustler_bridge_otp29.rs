@@ -1217,3 +1217,29 @@ fn slab_copy_keeps_heap_binary_payload_in_young() {
         );
     }
 }
+
+/// A NIF that creates a new atom on a full table gets `system_limit` in its
+/// calling process; existing atoms keep resolving. OTP's `enif_make_atom` would
+/// stop the emulator instead (the documented atom-table deviation).
+#[test]
+fn nif_atom_creation_on_a_full_table_raises_system_limit() {
+    let atoms = AtomTable::with_limit(dreamvm_core_word::AtomLimit::from_request(8_192).unwrap());
+    let mut n = 0u32;
+    while atoms.try_intern(&format!("nif_fill_{n}")).is_ok() {
+        n += 1;
+    }
+    let mut owner = RegionOwner::with_capacity(32, 32);
+    owner.with_bif_ctx(|ctx| {
+        with_nif_env(ctx, &atoms, ResourceTableRef::None, None, |env| {
+            assert!(matches!(
+                env.intern_atom("nif_brand_new"),
+                Err(NifError::RaiseAtom("system_limit"))
+            ));
+            assert!(matches!(
+                env.intern_atom_latin1(b"nif_brand_new_latin1"),
+                Err(NifError::RaiseAtom("system_limit"))
+            ));
+            assert!(env.intern_atom("nif_fill_0").is_ok());
+        });
+    });
+}

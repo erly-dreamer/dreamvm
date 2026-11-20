@@ -275,8 +275,8 @@ fn process_limit_flag_rounding_matches_pinned_otp() {
             eval,
         ));
         assert!(
-            !dream.status.success() && !dream_text.contains("process_limit ->"),
-            "DREAM must refuse to start with +P {invalid}:\n{dream_text}"
+            dream.status.code() == oracle.status.code() && !dream_text.contains("process_limit ->"),
+            "DREAM must refuse to start with +P {invalid} with erl's exit status:\n{dream_text}"
         );
     }
 }
