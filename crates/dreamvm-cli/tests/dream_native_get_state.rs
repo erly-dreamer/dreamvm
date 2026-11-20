@@ -53,7 +53,7 @@ fn get_state_reads_a_real_gen_server() {
         eprintln!("skip: dream_native_get_state requires mise OTP 29.0.5");
         return;
     };
-    let script = executable_tempfile("native-get-state", ".escript", PROBE.to_owned());
+    let script = executable_tempfile("native-get-state", ".escript", PROBE);
     let out = std::process::Command::new(support::dream_bin())
         .arg("escript")
         .arg(&*script)
