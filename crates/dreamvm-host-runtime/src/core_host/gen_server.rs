@@ -10,7 +10,7 @@ use std::sync::Arc;
 use dreamvm_core_actor::substrate::{CoreMailbox, CoreSubstrateError};
 use dreamvm_core_actor::{
     ALIAS_REF_FLAG, BoundaryOutcome, DetachedTerm, GenCallFrom, ServiceHomeObj, ServiceTurnStep,
-    alloc_local_ref_on_owner,
+    alloc_local_ref_on_owner, rust_panic_exit_reason,
 };
 use dreamvm_core_heap::cold_resources::SharedColdResourceTable;
 use dreamvm_core_heap::region::{HeapMut, RegionOwner, ensure_proc_vec_space};
@@ -458,6 +458,15 @@ impl<S: CoreTypedService> CoreTypedServiceAdapter<S> {
     }
 }
 
+/// Runs `terminate`; `Ok` carries the stop reason atom, `Err` a panic payload.
+fn terminate_caught<S: CoreTypedService>(
+    state: &mut S,
+    atoms: &AtomTable,
+    reason: &str,
+) -> Result<u32, Box<dyn std::any::Any + Send>> {
+    catch_unwind(AssertUnwindSafe(|| state.terminate(reason))).map(|()| atoms.intern(reason))
+}
+
 impl<S: CoreTypedService> ServiceHomeObj for CoreTypedServiceAdapter<S> {
     fn step_message(
         &mut self,
@@ -547,15 +556,18 @@ impl<S: CoreTypedService> ServiceHomeObj for CoreTypedServiceAdapter<S> {
             resource_owner: owner_ref,
             atoms: &self.atoms,
             resources: &self.resources,
-            heap,
+            heap: &mut *heap,
             outbound,
             alias_outbound,
             pending_apply: &mut pending_apply,
             last_apply_outcome: None,
         };
 
-        let panic_atom = self.atoms.intern("rust_panic");
-        let step_res = catch_unwind(AssertUnwindSafe(|| match parsed {
+        // A panicking callback unwinds to the scheduler turn, which exits this
+        // process with `{rust_panic, Message}`. A panicking `terminate` still
+        // replies first, as gen_server's `after reply(From, Reply)` does.
+        let atoms = &self.atoms;
+        let stop = match parsed {
             Parsed::Call(from, req) => match self.state.handle_call(from, req, &mut ctx) {
                 CoreCallReply::Reply(rep) => {
                     let _ = ctx.send_gen_reply(from, &rep);
@@ -563,57 +575,42 @@ impl<S: CoreTypedService> ServiceHomeObj for CoreTypedServiceAdapter<S> {
                 }
                 CoreCallReply::Defer => None,
                 CoreCallReply::Stop { reason, reply } => {
-                    let term_res = catch_unwind(AssertUnwindSafe(|| {
-                        self.state.terminate(&reason);
-                    }));
+                    let stopped = terminate_caught(&mut self.state, atoms, &reason);
                     if let Some(rep) = reply {
                         let _ = ctx.send_gen_reply(from, &rep);
                     }
-                    if term_res.is_err() {
-                        Some(panic_atom)
-                    } else {
-                        Some(self.atoms.intern(&reason))
-                    }
+                    Some(stopped)
                 }
             },
             Parsed::Cast(cmsg) => match self.state.handle_cast(cmsg, &mut ctx) {
                 CoreCastAction::Continue => None,
                 CoreCastAction::Stop { reason } => {
-                    if catch_unwind(AssertUnwindSafe(|| self.state.terminate(&reason))).is_err() {
-                        Some(panic_atom)
-                    } else {
-                        Some(self.atoms.intern(&reason))
-                    }
+                    Some(terminate_caught(&mut self.state, atoms, &reason))
                 }
             },
             Parsed::Info => match self.state.handle_info(msg, &mut ctx) {
                 CoreCastAction::Continue => None,
                 CoreCastAction::Stop { reason } => {
-                    if catch_unwind(AssertUnwindSafe(|| self.state.terminate(&reason))).is_err() {
-                        Some(panic_atom)
-                    } else {
-                        Some(self.atoms.intern(&reason))
-                    }
+                    Some(terminate_caught(&mut self.state, atoms, &reason))
                 }
             },
-        }));
-
-        let stop_reason = match step_res {
-            Ok(r) => r,
-            Err(_) => Some(panic_atom),
         };
+        drop(ctx);
 
-        if let Some(reason_atom) = stop_reason {
-            ServiceTurnStep::stop_atom(reason_atom)
-        } else if let Some((mod_name, fun_name, args, catch_exceptions)) = pending_apply {
-            ServiceTurnStep::ApplyBeam {
-                mod_name,
-                fun_name,
-                args,
-                catch_exceptions,
-            }
-        } else {
-            ServiceTurnStep::YieldMore
+        match stop {
+            Some(Ok(reason_atom)) => ServiceTurnStep::stop_atom(reason_atom),
+            Some(Err(payload)) => ServiceTurnStep::Stop {
+                reason: rust_panic_exit_reason(heap, atoms, &*payload),
+            },
+            None => match pending_apply {
+                Some((mod_name, fun_name, args, catch_exceptions)) => ServiceTurnStep::ApplyBeam {
+                    mod_name,
+                    fun_name,
+                    args,
+                    catch_exceptions,
+                },
+                None => ServiceTurnStep::YieldMore,
+            },
         }
     }
 
@@ -642,9 +639,7 @@ impl<S: CoreTypedService> ServiceHomeObj for CoreTypedServiceAdapter<S> {
             pending_apply: &mut pending_apply,
             last_apply_outcome: Some(outcome.clone()),
         };
-        let _ = catch_unwind(AssertUnwindSafe(|| {
-            self.state.on_apply_complete(outcome, &mut ctx);
-        }));
+        self.state.on_apply_complete(outcome, &mut ctx);
         match pending_apply {
             Some((mod_name, fun_name, args, catch_exceptions)) => ServiceTurnStep::ApplyBeam {
                 mod_name,

@@ -1491,3 +1491,80 @@ fn core_otp_hosts_pg_global_code_io_file_and_erpc() {
         ])
     );
 }
+
+/// Request 1 panics in `handle_call`; 2 stops with reply `7` through a panicking
+/// `terminate`; 3 stops without a reply through a panicking `terminate`.
+struct FragileCoreService;
+
+impl CoreTypedService for FragileCoreService {
+    type CallReq = i64;
+    type CallReply = i64;
+    type CastMsg = i64;
+
+    fn handle_call(
+        &mut self,
+        _from: GenCallFrom,
+        req: Self::CallReq,
+        _ctx: &mut CoreServiceCtx<'_>,
+    ) -> CoreCallReply<Self::CallReply> {
+        match req {
+            1 => panic!("core call panicked"),
+            2 => CoreCallReply::Stop {
+                reason: "normal".to_owned(),
+                reply: Some(7),
+            },
+            _ => CoreCallReply::Stop {
+                reason: "normal".to_owned(),
+                reply: None,
+            },
+        }
+    }
+
+    fn terminate(&mut self, _reason: &str) {
+        panic!("core terminate panicked");
+    }
+}
+
+#[test]
+fn core_typed_service_panics_exit_with_rust_panic_message() {
+    for vm in boot_native_and_default_vms(|| CoreVmConfig::new().schedulers(2)) {
+        let node = vm.node().clone();
+        let outcomes = node
+            .with_process(|scope| {
+                let mut call = |req: i64| {
+                    let svc = node
+                        .spawn_service(FragileCoreService, None)
+                        .expect("spawn fragile core service");
+                    scope.call::<i64, i64>(
+                        CoreDest::RawPid(svc.raw_pid()),
+                        &req,
+                        Duration::from_secs(5),
+                    )
+                };
+                (call(1), call(2), call(3))
+            })
+            .expect("borrowed process");
+        let panic_reason = |result: Result<i64, CallError>| match result {
+            Err(CallError::ServerDown(reason)) => reason
+                .decode::<(Atom, String)>()
+                .expect("{rust_panic, Message}"),
+            other => panic!("expected ServerDown, got {other:?}"),
+        };
+        let (call_panic, reply_through_panic, stop_through_panic) = outcomes;
+        assert_eq!(
+            panic_reason(call_panic),
+            (Atom::known("rust_panic"), "core call panicked".to_owned())
+        );
+        assert_eq!(
+            reply_through_panic.expect("the reply survives a panicking terminate"),
+            7
+        );
+        assert_eq!(
+            panic_reason(stop_through_panic),
+            (
+                Atom::known("rust_panic"),
+                "core terminate panicked".to_owned()
+            )
+        );
+    }
+}
