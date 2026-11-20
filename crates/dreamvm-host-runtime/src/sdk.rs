@@ -53,6 +53,7 @@ use crate::child_commands::{ChildCommandGuard, ChildCommandPolicy, install_child
 use crate::core_host::{
     CoreAsyncCtx, CoreDest, CoreFiberCoroutine, CoreNode, CoreProcessHandle, CoreProcessSpec,
     CoreScopeError, CoreShutdownOutcome, CoreSpawnError, CoreThreadCtx, CoreVm, CoreVmConfig,
+    RemoteDest, SendRoute,
 };
 pub use crate::errors::{
     AtomInternError, CallError, NodeDestError, PidScopeError, ReferenceMintError, ResolveError,
@@ -5375,9 +5376,20 @@ impl Node {
         ))
     }
 
-    /// Resolves `to` for a send: a `global`/`via` lookup gets [`RESOLVE_TIMEOUT`].
-    fn send_dest(&self, to: impl IntoNodeDest) -> Result<CoreDest, SendError> {
-        Ok(to.into_node_dest().resolve(self, RESOLVE_TIMEOUT)?)
+    /// Where a send to `to` goes: a `global`/`via` lookup gets
+    /// [`RESOLVE_TIMEOUT`], and a name on another node goes through distribution.
+    fn send_route(&self, to: impl IntoNodeDest) -> Result<SendRoute, SendError> {
+        let to = to.into_node_dest();
+        let inner = &self.core.inner;
+        if let Some((name, node)) = to.as_name_on_node()
+            && node.as_atom() != &inner.node_atom
+        {
+            return inner.remote_route(RemoteDest::Name {
+                name: name.clone(),
+                node: node.clone(),
+            });
+        }
+        inner.send_route(&to.resolve(self, RESOLVE_TIMEOUT)?)
     }
 
     /// `erlang:send(To, Msg)`: a message to a dead pid is dropped, as in OTP.
@@ -5391,10 +5403,7 @@ impl Node {
         to: impl IntoNodeDest,
         msg: M,
     ) -> Result<(), SendError> {
-        crate::blocking::run(|| {
-            let dest = self.send_dest(to)?;
-            self.core.send(dest, &msg)
-        })
+        crate::blocking::run(|| self.core.send_routed(self.send_route(to)?, &msg))
     }
 
     /// Async [`Self::send_blocking`].
@@ -5423,10 +5432,7 @@ impl Node {
         to: impl IntoNodeDest,
         msg: M,
     ) -> Result<(), SendError> {
-        crate::blocking::run(|| {
-            let dest = self.send_dest(to)?;
-            self.core.cast(dest, &msg)
-        })
+        crate::blocking::run(|| self.core.cast_routed(self.send_route(to)?, &msg))
     }
 
     /// Async [`Self::cast_blocking`].
@@ -5475,21 +5481,22 @@ impl Node {
             let _ = inner.dir.send_alias_reply(RawWord::nil(), ref_id, det);
             Ok(())
         } else {
-            let target_raw = if to.raw_client.as_pid().is_some() {
-                Some(to.raw_client)
+            let route = if to.raw_client.as_pid().is_some() {
+                SendRoute::Local(to.raw_client)
             } else {
-                erly_pid_to_local_raw_word(
-                    &to.client_pid,
-                    inner.node_atom.as_str(),
-                    inner.creation(),
-                )
+                // A caller on another node gets the reply through distribution;
+                // like `gen:reply/2` to a gone caller, an unreachable one drops it.
+                match inner.send_route(&CoreDest::Pid(to.client_pid.clone())) {
+                    Ok(route) => route,
+                    Err(_) => return Ok(()),
+                }
             };
-            let Some(tr) = target_raw else {
-                // A caller on another node cannot be reached; like `gen:reply/2`
-                // to a gone caller, the reply is dropped.
-                return Ok(());
-            };
-            self.core.send_raw_detached(tr, det)
+            inner.deliver(
+                RawWord::nil(),
+                route,
+                || Ok(det),
+                |target, det| self.core.send_raw_detached(target, det),
+            )
         }
     }
 

@@ -62,7 +62,7 @@ use crate::core_host::gen_server::{
     encode_nif_on_owner,
 };
 use crate::core_host::native_pool::NativeActorPool;
-use crate::errors::{CallError, SendError, WaitError};
+use crate::errors::{CallError, NodeDestError, SendError, WaitError};
 use crate::sdk::EvalError;
 
 /// Encodes any `dreamvm_nif::core_codec::BeamEncode` value into an actor-transferable
@@ -207,6 +207,40 @@ pub enum CoreRegisterError {
 // Destinations & Process Handles
 // ============================================================================
 
+/// The process `dest` names on this VM, if it is alive.
+fn resolve_local_dest(
+    dir: &PidSlotDirectory,
+    atoms: &AtomTable,
+    local_node: &Atom,
+    creation: u32,
+    dest: &CoreDest,
+) -> Option<RawWord> {
+    match dest {
+        CoreDest::RawPid(raw) => dir.is_alive(*raw).then_some(*raw),
+        CoreDest::Pid(epid) => {
+            let raw = erly_pid_to_local_raw_word(epid, local_node.as_str(), creation)?;
+            dir.is_alive(raw).then_some(raw)
+        }
+        CoreDest::Named(name) => dir.whereis_name(lookup_atom_existing(atoms, name)?),
+    }
+}
+
+/// Where a send goes.
+pub(crate) enum SendRoute {
+    /// A live process on this VM.
+    Local(RawWord),
+    /// A dead pid: the message is dropped, as in OTP.
+    Dropped,
+    /// Another node, through distribution.
+    Remote(RemoteDest),
+}
+
+/// A destination on another node.
+pub(crate) enum RemoteDest {
+    Pid(ErlPid),
+    Name { name: Atom, node: NodeName },
+}
+
 /// Destination accepted by `send` and `call` on [`CoreNode`] and process contexts.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CoreDest {
@@ -216,6 +250,16 @@ pub enum CoreDest {
     Pid(ErlPid),
     /// Locally registered process name.
     Named(String),
+}
+
+impl From<FiberDest> for CoreDest {
+    fn from(dest: FiberDest) -> Self {
+        match dest {
+            FiberDest::RawPid(raw) => Self::RawPid(raw),
+            FiberDest::Pid(pid) => Self::Pid(pid),
+            FiberDest::Named(name) => Self::Named(name),
+        }
+    }
 }
 
 impl From<RawWord> for CoreDest {
@@ -509,21 +553,13 @@ impl HostTimerService {
     }
 
     fn resolve_dest(&self, dest: &FiberDest) -> Option<RawWord> {
-        match dest {
-            FiberDest::RawPid(raw) => self.dir.is_alive(*raw).then_some(*raw),
-            FiberDest::Pid(epid) => {
-                let raw = erly_pid_to_local_raw_word(
-                    epid,
-                    self.local_node.as_str(),
-                    self.creation.load(Ordering::Acquire),
-                )?;
-                self.dir.is_alive(raw).then_some(raw)
-            }
-            FiberDest::Named(name) => {
-                let atom_id = lookup_atom_existing(&self.atoms, name)?;
-                self.dir.whereis_name(atom_id)
-            }
-        }
+        resolve_local_dest(
+            &self.dir,
+            &self.atoms,
+            &self.local_node,
+            self.creation.load(Ordering::Acquire),
+            &CoreDest::from(dest.clone()),
+        )
     }
 
     fn ref_key(timer_ref: &ErlRef) -> u64 {
@@ -867,18 +903,90 @@ impl CoreNodeInner {
     }
 
     pub(crate) fn resolve_dest(&self, dest: &CoreDest) -> Option<RawWord> {
-        match dest {
-            CoreDest::RawPid(raw) => self.dir.is_alive(*raw).then_some(*raw),
-            CoreDest::Pid(epid) => {
-                let raw =
-                    erly_pid_to_local_raw_word(epid, self.node_atom.as_str(), self.creation())?;
-                self.dir.is_alive(raw).then_some(raw)
-            }
-            CoreDest::Named(name) => {
-                let atom_id = lookup_atom_existing(&self.atoms, name)?;
-                self.dir.whereis_name(atom_id)
+        resolve_local_dest(
+            &self.dir,
+            &self.atoms,
+            &self.node_atom,
+            self.creation(),
+            dest,
+        )
+    }
+
+    /// Where a send to `dst` goes: a pid of another node needs distribution.
+    pub(crate) fn send_route(&self, dst: &CoreDest) -> Result<SendRoute, SendError> {
+        if let CoreDest::Pid(pid) = dst
+            && pid.node() != &self.node_atom
+        {
+            return self.remote_route(RemoteDest::Pid(pid.clone()));
+        }
+        Ok(match self.send_target(dst)? {
+            Some(target) => SendRoute::Local(target),
+            None => SendRoute::Dropped,
+        })
+    }
+
+    /// The route to `to` on another node, or why this VM cannot reach it.
+    pub(crate) fn remote_route(&self, to: RemoteDest) -> Result<SendRoute, SendError> {
+        if self
+            .dir
+            .subsystems()
+            .is_some_and(|hooks| hooks.dist_is_alive())
+        {
+            return Ok(SendRoute::Remote(to));
+        }
+        Err(SendError::Destination(match to {
+            RemoteDest::Pid(pid) => NodeDestError::RemotePidUnsupported { pid },
+            RemoteDest::Name { name, node } => NodeDestError::RemoteUnsupported { name, node },
+        }))
+    }
+
+    /// Sends the message `encode` builds from `from` along `route`: a local
+    /// process through `local`, which keeps the caller's own send order, or
+    /// another node through distribution. `encode` runs only when the message
+    /// goes somewhere.
+    pub(crate) fn deliver(
+        &self,
+        from: RawWord,
+        route: SendRoute,
+        encode: impl FnOnce() -> Result<DetachedTerm, SendError>,
+        local: impl FnOnce(RawWord, DetachedTerm) -> Result<(), SendError>,
+    ) -> Result<(), SendError> {
+        match route {
+            SendRoute::Dropped => Ok(()),
+            SendRoute::Local(target) => local(target, encode()?),
+            SendRoute::Remote(to) => {
+                self.send_remote(from, &to, &encode()?);
+                Ok(())
             }
         }
+    }
+
+    /// Hands `payload` to distribution for `to`. Like `erlang:send/2` to another
+    /// node, it never fails: an unconnected node drops the message.
+    pub(crate) fn send_remote(&self, from: RawWord, to: &RemoteDest, payload: &DetachedTerm) {
+        let Some(hooks) = self.dir.subsystems() else {
+            return;
+        };
+        let mut heap = RegionOwner::with_capacity(16, 8);
+        let msg = payload.materialize_into(&mut heap);
+        let _ = match to {
+            RemoteDest::Pid(pid) => {
+                let Ok(pid_w) = self.encode_on(pid, &mut heap) else {
+                    return;
+                };
+                hooks.dist_send_remote_pid(from, pid_w, msg, false, false, &mut heap, &self.atoms)
+            }
+            RemoteDest::Name { name, node } => hooks.dist_send_remote_reg(
+                from,
+                self.atoms.intern(name.as_str()),
+                self.atoms.intern(node.as_str()),
+                msg,
+                false,
+                false,
+                &mut heap,
+                &self.atoms,
+            ),
+        };
     }
 
     /// The process a send to `dst` reaches: `None` for a dead pid, whose
@@ -1340,13 +1448,16 @@ impl CoreAsyncCtx {
         target: impl Into<CoreDest>,
         msg: &M,
     ) -> Result<(), SendError> {
-        let dst = target.into();
-        let Some(target_raw) = self.inner.send_target(&dst)? else {
-            return Ok(());
-        };
-        let payload = self.inner.encode_detached(msg).map_err(SendError::Encode)?;
-        self.handle.send(target_raw, payload);
-        Ok(())
+        let route = self.inner.send_route(&target.into())?;
+        self.inner.deliver(
+            self.raw_pid(),
+            route,
+            || self.inner.encode_detached(msg).map_err(SendError::Encode),
+            |target, payload| {
+                self.handle.send(target, payload);
+                Ok(())
+            },
+        )
     }
 
     /// Awaits the next raw `DetachedTerm` from this actor's mailbox.
@@ -1621,17 +1732,17 @@ impl CoreThreadCtx<'_> {
         target: impl Into<CoreDest>,
         msg: &M,
     ) -> Result<(), SendError> {
-        let dst = target.into();
-        let Some(target_raw) = self.inner.send_target(&dst)? else {
-            return Ok(());
-        };
-        let root = self
-            .inner
-            .encode_on(msg, &mut self.raw_ctx.local_heap)
-            .map_err(SendError::Encode)?;
-        let det = DetachedTerm::from_owner(&mut self.raw_ctx.local_heap, root);
-        self.raw_ctx.send(target_raw, det);
-        Ok(())
+        let route = self.inner.send_route(&target.into())?;
+        let raw_ctx = &*self.raw_ctx;
+        self.inner.deliver(
+            raw_ctx.self_pid(),
+            route,
+            || self.inner.encode_detached(msg).map_err(SendError::Encode),
+            |target, payload| {
+                raw_ctx.send(target, payload);
+                Ok(())
+            },
+        )
     }
 
     /// Blocks up to `timeout` waiting for a raw `DetachedTerm`.
@@ -2184,21 +2295,35 @@ pub(crate) fn detached_term_to_slab(det: &DetachedTerm) -> Option<DetachedTermSl
 
 impl StackfulFiberDriver {
     fn resolve_fiber_dest(&self, dest: &FiberDest) -> Option<RawWord> {
-        match dest {
-            FiberDest::RawPid(raw) => self.inner.dir.is_alive(*raw).then_some(*raw),
-            FiberDest::Pid(epid) => {
-                let raw = erly_pid_to_local_raw_word(
-                    epid,
-                    self.inner.node_atom.as_str(),
-                    self.inner.creation(),
-                )?;
-                self.inner.dir.is_alive(raw).then_some(raw)
+        self.inner.resolve_dest(&CoreDest::from(dest.clone()))
+    }
+
+    /// A fiber's send: a dead pid or unregistered name is `NoProc`, a pid on
+    /// another node goes through distribution.
+    fn fiber_send(
+        &self,
+        from: RawWord,
+        dest: FiberDest,
+        encode: impl FnOnce() -> Result<DetachedTerm, SendError>,
+    ) -> Result<(), FiberSendError> {
+        let route = match self.inner.send_route(&CoreDest::from(dest)) {
+            Ok(SendRoute::Dropped) => return Err(FiberSendError::NoProc),
+            Ok(route) => route,
+            Err(SendError::Destination(NodeDestError::RemotePidUnsupported { pid })) => {
+                return Err(FiberSendError::RemoteUnsupported { pid });
             }
-            FiberDest::Named(name) => {
-                let atom_id = lookup_atom_existing(&self.inner.atoms, name)?;
-                self.inner.dir.whereis_name(atom_id)
-            }
-        }
+            Err(SendError::VmStopped) => return Err(FiberSendError::VmStopped),
+            Err(_) => return Err(FiberSendError::NoProc),
+        };
+        self.inner
+            .deliver(from, route, encode, |target, payload| {
+                self.inner.send_detached(target, payload)
+            })
+            .map_err(|err| match err {
+                SendError::Encode(err) => FiberSendError::Encode(err),
+                SendError::VmStopped => FiberSendError::VmStopped,
+                _ => FiberSendError::NoProc,
+            })
     }
 
     fn notify_init_ready(&mut self) {
@@ -2586,42 +2711,26 @@ impl FiberCoroutine for StackfulFiberDriver {
                         }
                     }
                     FiberDesire::Send { dest, payload } => {
-                        let res = match self.resolve_fiber_dest(&dest) {
-                            Some(target_raw) => match slab_to_detached_term(&payload) {
-                                Some(det) => self
-                                    .inner
-                                    .send_detached(target_raw, det)
-                                    .map_err(|_| FiberSendError::NoProc),
-                                None => Err(FiberSendError::VmStopped),
-                            },
-                            None => Err(FiberSendError::NoProc),
-                        };
+                        let encode = || slab_to_detached_term(&payload).ok_or(SendError::VmStopped);
+                        let res = self.fiber_send(raw_ctx.self_pid, dest, encode);
                         next_resume = FiberResume::SendResult(res);
                     }
                     FiberDesire::Cast { dest, payload } => {
-                        let res = match self.resolve_fiber_dest(&dest) {
-                            Some(target_raw) => {
-                                let mut temp = RegionOwner::with_capacity(32, 8);
-                                if let Some(msg_w) = slab_to_raw_word_on_owner(&mut temp, &payload)
-                                {
-                                    let cast_atom = self.inner.atoms.intern("$gen_cast");
-                                    ensure_proc_vec_space(&mut temp.young, temp.young_top, 3);
-                                    let idx = temp.young_top;
-                                    temp.young[idx] = RawWord::tuple_header(2);
-                                    temp.young[idx + 1] = RawWord::atom(cast_atom);
-                                    temp.young[idx + 2] = msg_w;
-                                    temp.young_top = idx + 3;
-                                    let tup = RawWord::direct(TAG_TUPLE, SPACE_YOUNG, idx);
-                                    let det = DetachedTerm::from_owner(&mut temp, tup);
-                                    self.inner
-                                        .send_detached(target_raw, det)
-                                        .map_err(|_| FiberSendError::NoProc)
-                                } else {
-                                    Err(FiberSendError::VmStopped)
-                                }
-                            }
-                            None => Err(FiberSendError::NoProc),
+                        let encode = || {
+                            let mut temp = RegionOwner::with_capacity(32, 8);
+                            let msg_w = slab_to_raw_word_on_owner(&mut temp, &payload)
+                                .ok_or(SendError::VmStopped)?;
+                            let cast_atom = self.inner.atoms.intern("$gen_cast");
+                            ensure_proc_vec_space(&mut temp.young, temp.young_top, 3);
+                            let idx = temp.young_top;
+                            temp.young[idx] = RawWord::tuple_header(2);
+                            temp.young[idx + 1] = RawWord::atom(cast_atom);
+                            temp.young[idx + 2] = msg_w;
+                            temp.young_top = idx + 3;
+                            let tup = RawWord::direct(TAG_TUPLE, SPACE_YOUNG, idx);
+                            Ok(DetachedTerm::from_owner(&mut temp, tup))
                         };
+                        let res = self.fiber_send(raw_ctx.self_pid, dest, encode);
                         next_resume = FiberResume::SendResult(res);
                     }
                     FiberDesire::Reply { to, payload } => {
@@ -2652,22 +2761,14 @@ impl FiberCoroutine for StackfulFiberDriver {
                                         .send_alias_reply(raw_ctx.self_pid, ref_id, det);
                                 Ok(())
                             } else {
-                                let target_raw = if to.raw_client.as_pid().is_some() {
-                                    Some(to.raw_client)
+                                // A caller on another node gets the reply
+                                // through distribution.
+                                let dest = if to.raw_client.as_pid().is_some() {
+                                    FiberDest::RawPid(to.raw_client)
                                 } else {
-                                    erly_pid_to_local_raw_word(
-                                        &to.client_pid,
-                                        self.inner.node_atom.as_str(),
-                                        self.inner.creation(),
-                                    )
+                                    FiberDest::Pid(to.client_pid.clone())
                                 };
-                                match target_raw {
-                                    Some(tr) => self
-                                        .inner
-                                        .send_detached(tr, det)
-                                        .map_err(|_| FiberSendError::NoProc),
-                                    None => Err(FiberSendError::NoProc),
-                                }
+                                self.fiber_send(raw_ctx.self_pid, dest, || Ok(det))
                             }
                         } else {
                             Err(FiberSendError::VmStopped)
@@ -3387,15 +3488,25 @@ impl CoreNode {
         target: impl Into<CoreDest>,
         msg: &M,
     ) -> Result<(), SendError> {
+        let route = self.inner.send_route(&target.into())?;
+        self.send_routed(route, msg)
+    }
+
+    /// Sends `msg` from the host along `route`.
+    pub(crate) fn send_routed<M: NifBeamEncode>(
+        &self,
+        route: SendRoute,
+        msg: &M,
+    ) -> Result<(), SendError> {
         if self.inner.stopped.load(Ordering::Acquire) {
             return Err(SendError::VmStopped);
         }
-        let dst = target.into();
-        let Some(target_raw) = self.inner.send_target(&dst)? else {
-            return Ok(());
-        };
-        let payload = self.inner.encode_detached(msg).map_err(SendError::Encode)?;
-        self.inner.send_detached(target_raw, payload)
+        self.inner.deliver(
+            RawWord::nil(),
+            route,
+            || self.inner.encode_detached(msg).map_err(SendError::Encode),
+            |target, payload| self.inner.send_detached(target, payload),
+        )
     }
 
     /// Sends an OTP `$gen_cast` (`{'$gen_cast', Msg}`) to `target`.
@@ -3404,28 +3515,39 @@ impl CoreNode {
         target: impl Into<CoreDest>,
         msg: &M,
     ) -> Result<(), SendError> {
+        let route = self.inner.send_route(&target.into())?;
+        self.cast_routed(route, msg)
+    }
+
+    /// Sends `{'$gen_cast', Msg}` from the host along `route`.
+    pub(crate) fn cast_routed<M: NifBeamEncode>(
+        &self,
+        route: SendRoute,
+        msg: &M,
+    ) -> Result<(), SendError> {
         if self.inner.stopped.load(Ordering::Acquire) {
             return Err(SendError::VmStopped);
         }
-        let dst = target.into();
-        let Some(target_raw) = self.inner.send_target(&dst)? else {
-            return Ok(());
+        let encode = || {
+            let mut temp = RegionOwner::with_capacity(16, 8);
+            let msg_w = self
+                .inner
+                .encode_on(msg, &mut temp)
+                .map_err(SendError::Encode)?;
+            let cast_atom = self.inner.atoms.intern("$gen_cast");
+            ensure_proc_vec_space(&mut temp.young, temp.young_top, 3);
+            let idx = temp.young_top;
+            temp.young[idx] = RawWord::tuple_header(2);
+            temp.young[idx + 1] = RawWord::atom(cast_atom);
+            temp.young[idx + 2] = msg_w;
+            temp.young_top = idx + 3;
+            let tup = RawWord::direct(TAG_TUPLE, SPACE_YOUNG, idx);
+            Ok(DetachedTerm::from_owner(&mut temp, tup))
         };
-        let mut temp = RegionOwner::with_capacity(16, 8);
-        let msg_w = self
-            .inner
-            .encode_on(msg, &mut temp)
-            .map_err(SendError::Encode)?;
-        let cast_atom = self.inner.atoms.intern("$gen_cast");
-        ensure_proc_vec_space(&mut temp.young, temp.young_top, 3);
-        let idx = temp.young_top;
-        temp.young[idx] = RawWord::tuple_header(2);
-        temp.young[idx + 1] = RawWord::atom(cast_atom);
-        temp.young[idx + 2] = msg_w;
-        temp.young_top = idx + 3;
-        let tup = RawWord::direct(TAG_TUPLE, SPACE_YOUNG, idx);
-        let det = DetachedTerm::from_owner(&mut temp, tup);
-        self.inner.send_detached(target_raw, det)
+        self.inner
+            .deliver(RawWord::nil(), route, encode, |target, payload| {
+                self.inner.send_detached(target, payload)
+            })
     }
 
     /// Answers a [`CoreDeferredReply`] from any off-scheduler task or thread,

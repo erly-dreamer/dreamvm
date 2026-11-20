@@ -52,8 +52,9 @@ pub use erly_etf::Term as EtfTerm;
 pub use erly_genserver_core::{SysReply, SystemMessage, Timeout};
 use erly_symbols::{Atom, Pid, Ref};
 
-use crate::core_host::CoreDest;
 use crate::core_host::homes::CoreNodeInner;
+use crate::core_host::{CoreDest, SendRoute};
+use crate::errors::SendError;
 use crate::sdk::{HibernateAfter, Node, ServiceSeat, SharedOwnerDownGuard, panic_message};
 
 // ============================================================================
@@ -146,19 +147,20 @@ impl ReplyTo {
                 let _ = inner.dir.send_alias_reply(RawWord::nil(), alias, message);
             }
             _ => {
-                let target = if self.client.as_pid().is_some() {
-                    Some(self.client)
+                // A caller on another node gets the reply through distribution;
+                // like `gen:reply/2` to a gone caller, an unreachable one drops it.
+                let route = if self.client.as_pid().is_some() {
+                    Ok(SendRoute::Local(self.client))
                 } else {
-                    erly_pid_to_local_raw_word(
-                        &self.client_pid,
-                        inner.node_atom.as_str(),
-                        inner.creation(),
-                    )
+                    inner.send_route(&CoreDest::Pid(self.client_pid.clone()))
                 };
-                // A caller on another node cannot be reached from here; like
-                // `gen:reply/2` to a gone caller, the reply is dropped.
-                if let Some(target) = target {
-                    let _ = inner.send_detached(target, message);
+                if let Ok(route) = route {
+                    let _ = inner.deliver(
+                        RawWord::nil(),
+                        route,
+                        || Ok(message),
+                        |target, message| inner.send_detached(target, message),
+                    );
                 }
             }
         }
@@ -415,29 +417,37 @@ impl Context<'_> {
     }
 
     fn destination(&self, destination: &EtfTerm) -> Result<CoreDest, EffectError> {
-        let inner = self.inner()?;
         match destination {
             EtfTerm::Atom(name) => Ok(CoreDest::Named(name.as_str().to_owned())),
-            EtfTerm::Pid(pid) if pid.node() == &inner.node_atom => Ok(CoreDest::Pid(pid.clone())),
-            EtfTerm::Pid(_) => Err(EffectError::RemoteUnsupported),
+            EtfTerm::Pid(pid) => Ok(CoreDest::Pid(pid.clone())),
             other => Err(EffectError::InvalidDestination(other.clone())),
         }
     }
 
     /// `erlang:send(Destination, Message)` to a local pid or registered name.
     ///
-    /// Like OTP, a dead pid or an unregistered name drops the message.
+    /// Like OTP, a dead pid or an unregistered name drops the message, and a
+    /// pid on another node is reached through distribution.
     ///
     /// # Errors
     ///
-    /// Returns [`EffectError`] for a remote, invalid, or unbuildable send.
+    /// Returns [`EffectError`] for an invalid or unbuildable send, or a pid on
+    /// another node when this VM has no distribution.
     pub fn send(&mut self, destination: &EtfTerm, message: &EtfTerm) -> Result<(), EffectError> {
         let dest = self.destination(destination)?;
         let inner = self.inner()?;
         let payload = term_to_detached(&inner, message)?;
-        if let Some(target) = inner.resolve_dest(&dest) {
-            let _ = inner.send_detached(target, payload);
-        }
+        let route = match inner.send_route(&dest) {
+            Ok(route) => route,
+            Err(SendError::Destination(_)) => return Err(EffectError::RemoteUnsupported),
+            Err(_) => return Ok(()),
+        };
+        let _ = inner.deliver(
+            self.raw_pid,
+            route,
+            || Ok(payload),
+            |target, payload| inner.send_detached(target, payload),
+        );
         Ok(())
     }
 
@@ -460,12 +470,14 @@ impl Context<'_> {
         after_ms: u64,
         wrap_timeout_tuple: bool,
     ) -> Result<Ref, EffectError> {
+        let inner = self.inner()?;
+        // A timer, like `erlang:send_after/3`, reaches only a local process.
         let dest = match self.destination(destination)? {
             CoreDest::Named(name) => FiberDest::Named(name),
-            CoreDest::Pid(pid) => FiberDest::Pid(pid),
+            CoreDest::Pid(pid) if pid.node() == &inner.node_atom => FiberDest::Pid(pid),
+            CoreDest::Pid(_) => return Err(EffectError::RemoteUnsupported),
             CoreDest::RawPid(raw) => FiberDest::RawPid(raw),
         };
-        let inner = self.inner()?;
         let payload = term_to_slab(&inner, message)?;
         inner
             .timers

@@ -440,6 +440,12 @@ pub enum FiberSendError {
     /// Target registered name or PID is not alive (`noproc`).
     #[error("destination process is not alive (noproc)")]
     NoProc,
+    /// The pid belongs to another node and this VM has no distribution.
+    #[error("{pid} is on another node and needs distribution")]
+    RemoteUnsupported {
+        /// The pid.
+        pid: ErlPid,
+    },
     /// Outgoing term failed `BeamEncode`.
     #[error("encode error: {0}")]
     Encode(CoreEncodeError),

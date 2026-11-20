@@ -142,6 +142,12 @@ pub enum NodeDestError {
         /// Its node.
         node: NodeName,
     },
+    /// The pid belongs to another node and this VM has no distribution.
+    #[error("{pid} is on another node and needs distribution")]
+    RemotePidUnsupported {
+        /// The pid.
+        pid: Pid,
+    },
 }
 
 /// Why [`Node::intern_atom`](crate::Node::intern_atom) did not create an atom.
