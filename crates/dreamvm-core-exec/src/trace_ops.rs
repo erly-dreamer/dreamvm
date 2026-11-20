@@ -1891,9 +1891,7 @@ fn eval_system_flag(
             RawWord::atom(ATOM_BADARG),
         )));
     };
-    let Some(flag_str) = flag_w.as_atom().and_then(|id| atoms.resolve(id)) else {
-        return None;
-    };
+    let flag_str = flag_w.as_atom().and_then(|id| atoms.resolve(id))?;
     match flag_str.as_str() {
         "reset_seq_trace" => {
             if val_w != RawWord::atom(ATOM_TRUE) {
@@ -2056,7 +2054,7 @@ fn eval_system_flag(
                 .with_turn_read(val_w, |read, bw| {
                     dreamvm_core_code::cpu_topology::validate_cpu_topology_turn(read, bw, atoms)
                 })
-                .ok_or(())
+                .ok_or(dreamvm_core_code::cpu_topology::InvalidCpuTopology)
                 .and_then(|r| r);
             let Ok(next_opt) = parsed else {
                 return Some(Err(raise_beam_error(

@@ -328,14 +328,14 @@ impl CpuSyntaxWorkspace {
         read: &TurnRead<'_, 'turn>,
         root: BrandWord<'turn>,
         atoms: &AtomTable,
-    ) -> Result<Self, ()> {
+    ) -> Result<Self, InvalidCpuTopology> {
         let mut ws = Self::default();
         let mut stack = vec![WalkStep::Visit(root)];
         let mut steps = 0usize;
         while let Some(step) = stack.pop() {
             steps += 1;
             if steps > 262_144 {
-                return Err(());
+                return Err(InvalidCpuTopology);
             }
             match step {
                 WalkStep::FinishContainer(at) => {
@@ -344,7 +344,7 @@ impl CpuSyntaxWorkspace {
                         CpuSyntax::Tuple { end: slot, .. } | CpuSyntax::Cons { end: slot } => {
                             *slot = end;
                         }
-                        _ => return Err(()),
+                        _ => return Err(InvalidCpuTopology),
                     }
                 }
                 WalkStep::Visit(bw) => {
@@ -354,7 +354,7 @@ impl CpuSyntaxWorkspace {
                     } else if raw.is_nil() {
                         ws.syntax.push(CpuSyntax::Nil);
                     } else if let Some(aid) = raw.as_atom() {
-                        let s = atoms.resolve(aid).ok_or(())?;
+                        let s = atoms.resolve(aid).ok_or(InvalidCpuTopology)?;
                         let tag = match s.as_str() {
                             "node" => CpuTag::Node,
                             "processor" => CpuTag::Processor,
@@ -362,30 +362,32 @@ impl CpuSyntaxWorkspace {
                             "thread" => CpuTag::Thread,
                             "logical" => CpuTag::Logical,
                             "undefined" => CpuTag::Undefined,
-                            _ => return Err(()),
+                            _ => return Err(InvalidCpuTopology),
                         };
                         ws.syntax.push(CpuSyntax::Tag(tag));
                     } else if raw.tag() == TAG_CONS {
-                        let (h, t) = read.as_cons(bw).ok_or(())?;
+                        let (h, t) = read.as_cons(bw).ok_or(InvalidCpuTopology)?;
                         let at = ws.syntax.len();
                         ws.syntax.push(CpuSyntax::Cons { end: 0 });
                         stack.push(WalkStep::FinishContainer(at));
                         stack.push(WalkStep::Visit(t));
                         stack.push(WalkStep::Visit(h));
                     } else if raw.tag() == TAG_TUPLE {
-                        let arity = read.tuple_arity(bw).ok_or(())?;
+                        let arity = read.tuple_arity(bw).ok_or(InvalidCpuTopology)?;
                         if arity != 2 && arity != 3 {
-                            return Err(());
+                            return Err(InvalidCpuTopology);
                         }
                         let at = ws.syntax.len();
                         ws.syntax.push(CpuSyntax::Tuple { arity, end: 0 });
                         stack.push(WalkStep::FinishContainer(at));
                         for idx in (1..=arity).rev() {
-                            let elem = read.tuple_element_1based(bw, idx).ok_or(())?;
+                            let elem = read
+                                .tuple_element_1based(bw, idx)
+                                .ok_or(InvalidCpuTopology)?;
                             stack.push(WalkStep::Visit(elem));
                         }
                     } else {
-                        return Err(());
+                        return Err(InvalidCpuTopology);
                     }
                 }
             }
@@ -393,49 +395,49 @@ impl CpuSyntaxWorkspace {
         Ok(ws)
     }
 
-    fn at(&self, at: usize) -> Result<CpuSyntax, ()> {
-        self.syntax.get(at).copied().ok_or(())
+    fn at(&self, at: usize) -> Result<CpuSyntax, InvalidCpuTopology> {
+        self.syntax.get(at).copied().ok_or(InvalidCpuTopology)
     }
 
-    fn next(&self, at: usize) -> Result<usize, ()> {
+    fn next(&self, at: usize) -> Result<usize, InvalidCpuTopology> {
         Ok(match self.at(at)? {
             CpuSyntax::Tuple { end, .. } | CpuSyntax::Cons { end } => end,
             _ => at + 1,
         })
     }
 
-    fn entry(&self, at: usize) -> Result<(CpuTag, usize), ()> {
+    fn entry(&self, at: usize) -> Result<(CpuTag, usize), InvalidCpuTopology> {
         let CpuSyntax::Tuple { arity, end } = self.at(at)? else {
-            return Err(());
+            return Err(InvalidCpuTopology);
         };
         let CpuSyntax::Tag(tag) = self.at(at + 1)? else {
-            return Err(());
+            return Err(InvalidCpuTopology);
         };
         let body = if arity == 3 {
             if !matches!(self.at(at + 2)?, CpuSyntax::Nil) {
-                return Err(());
+                return Err(InvalidCpuTopology);
             }
             at + 3
         } else {
             at + 2
         };
         if self.next(body)? != end {
-            return Err(());
+            return Err(InvalidCpuTopology);
         }
         Ok((tag, body))
     }
 
-    fn child_level(&self, at: usize, parent: i32) -> Result<usize, ()> {
+    fn child_level(&self, at: usize, parent: i32) -> Result<usize, InvalidCpuTopology> {
         let first = match self.at(at)? {
             CpuSyntax::Tuple { arity: 2, .. } => {
                 return if matches!(self.entry(at)?.0, CpuTag::Logical) {
                     Ok(LVL_LOGICAL)
                 } else {
-                    Err(())
+                    Err(InvalidCpuTopology)
                 };
             }
             CpuSyntax::Cons { .. } => at + 1,
-            _ => return Err(()),
+            _ => return Err(InvalidCpuTopology),
         };
         Ok(match self.entry(first)?.0 {
             CpuTag::Node if parent == -1 => LVL_NODE,
@@ -444,7 +446,7 @@ impl CpuSyntaxWorkspace {
             CpuTag::Processor if parent == LVL_NODE as i32 => LVL_PROCESSOR,
             CpuTag::Core => LVL_CORE,
             CpuTag::Thread => LVL_THREAD,
-            _ => return Err(()),
+            _ => return Err(InvalidCpuTopology),
         })
     }
 
@@ -453,7 +455,7 @@ impl CpuSyntaxWorkspace {
         mut at: usize,
         mut context: CpuGrammarContext,
         out: &mut Vec<CpuCoord>,
-    ) -> Result<(), ()> {
+    ) -> Result<(), InvalidCpuTopology> {
         if !matches!(self.at(at)?, CpuSyntax::Cons { .. } | CpuSyntax::Nil) {
             return self.parse_entry(at, context, out);
         }
@@ -464,18 +466,18 @@ impl CpuSyntaxWorkspace {
                     let before = out.len();
                     self.parse_entry(at + 1, context, out)?;
                     if out.len() != before {
-                        let last = *out.last().ok_or(())?;
+                        let last = *out.last().ok_or(InvalidCpuTopology)?;
                         context.node_id = last.node.max(last.processor_node);
                         context.processor_id = last.processor;
                         context.cpu = last;
                     }
                     let tail = self.next(at + 1)?;
                     if self.next(tail)? != end {
-                        return Err(());
+                        return Err(InvalidCpuTopology);
                     }
                     at = tail;
                 }
-                _ => return Err(()),
+                _ => return Err(InvalidCpuTopology),
             }
         }
     }
@@ -485,17 +487,17 @@ impl CpuSyntaxWorkspace {
         at: usize,
         mut context: CpuGrammarContext,
         out: &mut Vec<CpuCoord>,
-    ) -> Result<(), ()> {
+    ) -> Result<(), InvalidCpuTopology> {
         let (tag, body) = self.entry(at)?;
         let parent = context.parent;
         let level = context.level;
         match tag {
             CpuTag::Logical if parent < LVL_LOGICAL as i32 && level == LVL_LOGICAL => {
                 let CpuSyntax::Small(id) = self.at(body)? else {
-                    return Err(());
+                    return Err(InvalidCpuTopology);
                 };
                 if !(0..65536).contains(&id) {
-                    return Err(());
+                    return Err(InvalidCpuTopology);
                 }
                 context.cpu.logical = id as i32;
                 if context.cpu.processor == -1 {
@@ -544,7 +546,7 @@ impl CpuSyntaxWorkspace {
                 context.cpu.thread += 1;
                 context.parent = LVL_THREAD as i32;
             }
-            _ => return Err(()),
+            _ => return Err(InvalidCpuTopology),
         }
         context.level = self.child_level(body, context.parent)?;
         self.content(body, context, out)
@@ -571,16 +573,20 @@ const fn empty_cpu() -> CpuCoord {
     }
 }
 
+/// An `erlang:system_flag(cpu_topology, Term)` value OTP rejects with `badarg`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InvalidCpuTopology;
+
 /// Validates an external `erlang:system_flag(cpu_topology, Term)` value against OTP 29's
 /// `cput_e2i` grammar and `erts_set_cpu_topology` physical entity invariants.
 ///
 /// Returns `Ok(None)` when `Term == undefined`, `Ok(Some(topo))` on a valid hierarchy,
-/// and `Err(())` on `badarg`.
+/// and `Err(InvalidCpuTopology)` on `badarg`.
 pub fn validate_cpu_topology_turn<'turn>(
     read: &TurnRead<'_, 'turn>,
     root: BrandWord<'turn>,
     atoms: &AtomTable,
-) -> Result<Option<CpuTopology>, ()> {
+) -> Result<Option<CpuTopology>, InvalidCpuTopology> {
     let workspace = CpuSyntaxWorkspace::from_turn_read(read, root, atoms)?;
     if matches!(workspace.at(0)?, CpuSyntax::Tag(CpuTag::Undefined)) {
         return Ok(None);
@@ -610,13 +616,13 @@ pub fn validate_cpu_topology_turn<'turn>(
         .iter()
         .any(|id| !(-1..=65535).contains(id))
         {
-            return Err(());
+            return Err(InvalidCpuTopology);
         }
     }
     let mut logical: Vec<i32> = coords.iter().map(|c| c.logical).collect();
     logical.sort_unstable();
     if logical.windows(2).any(|pair| pair[0] == pair[1]) {
-        return Err(());
+        return Err(InvalidCpuTopology);
     }
     coords.sort_unstable_by(|a, b| {
         a.processor
@@ -631,7 +637,7 @@ pub fn validate_cpu_topology_turn<'turn>(
         (a.processor, a.node, a.processor_node, a.core, a.thread)
             == (b.processor, b.node, b.processor_node, b.core, b.thread)
     }) {
-        return Err(());
+        return Err(InvalidCpuTopology);
     }
     if let Some(first) = coords.first() {
         let no_nodes = first.node < 0 && first.processor_node < 0;
@@ -640,16 +646,16 @@ pub fn validate_cpu_topology_turn<'turn>(
         for cpu in coords.iter().skip(1) {
             if no_nodes {
                 if cpu.node >= 0 || cpu.processor_node >= 0 {
-                    return Err(());
+                    return Err(InvalidCpuTopology);
                 }
             } else {
                 if cpu.processor == processor && cpu.node != node {
-                    return Err(());
+                    return Err(InvalidCpuTopology);
                 }
                 node = cpu.node;
                 processor = cpu.processor;
                 if (node >= 0 && cpu.processor_node >= 0) || (node < 0 && cpu.processor_node < 0) {
-                    return Err(());
+                    return Err(InvalidCpuTopology);
                 }
             }
         }

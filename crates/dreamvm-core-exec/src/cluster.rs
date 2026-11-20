@@ -227,10 +227,8 @@ fn send_to_port_or_badsig(
                         handled_valid = true;
                     }
                 }
-                Some("connect") => {
-                    if subs.port_connect(port, owner, arg_w, true).is_ok() {
-                        handled_valid = true;
-                    }
+                Some("connect") if subs.port_connect(port, owner, arg_w, true).is_ok() => {
+                    handled_valid = true;
                 }
                 _ => {}
             }
@@ -970,7 +968,12 @@ pub fn try_eval_kernel_bif<'code>(
                             RawWord::atom(ATOM_BADARG),
                         )));
                     }
-                    (kctx.dir.whereis_name(name_atom).filter(|w| w.as_pid().is_some()), name_atom)
+                    (
+                        kctx.dir
+                            .whereis_name(name_atom)
+                            .filter(|w| w.as_pid().is_some()),
+                        name_atom,
+                    )
                 } else if let Some((name_atom, node_atom)) = env
                     .heap
                     .with_turn_read(raw_target, |read, bw| {
@@ -1001,7 +1004,12 @@ pub fn try_eval_kernel_bif<'code>(
                         }
                     };
                     if local_node == 0 || node_atom == local_node {
-                        (kctx.dir.whereis_name(name_atom).filter(|w| w.as_pid().is_some()), name_atom)
+                        (
+                            kctx.dir
+                                .whereis_name(name_atom)
+                                .filter(|w| w.as_pid().is_some()),
+                            name_atom,
+                        )
                     } else if let (Some(subs), Some(atoms)) = (kctx.dir.subsystems(), env.atoms) {
                         if !subs.dist_is_alive() {
                             return Some(Err(raise_beam_error(

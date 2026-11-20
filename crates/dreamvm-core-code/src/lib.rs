@@ -1494,6 +1494,9 @@ pub struct LineSpanEntry {
     pub line: u32,
 }
 
+/// Byte buffer owned by loaded code (`OriginAlloc<Code>`).
+pub type CodeBytes = Box<[u8], OriginAlloc<Code>>;
+
 /// Immutable compiled bytecode module with `OriginAlloc<Code>`-accounted instruction stream
 /// and side-tables + shared `SPACE_LITERAL` pool.
 pub struct CodeModule {
@@ -1534,7 +1537,7 @@ pub struct CodeModule {
     pub exports_table: Box<[FunLabelDesc], OriginAlloc<Code>>,
     pub locals_table: Box<[FunLabelDesc], OriginAlloc<Code>>,
     pub disasm_functions: Box<[DisasmFunDesc], OriginAlloc<Code>>,
-    pub line_files: Box<[Box<[u8], OriginAlloc<Code>>], OriginAlloc<Code>>,
+    pub line_files: Box<[CodeBytes], OriginAlloc<Code>>,
     pub line_spans: Box<[LineSpanEntry], OriginAlloc<Code>>,
     pub func_jit_slots: Box<[FuncJitSlot], OriginAlloc<Code>>,
     pub module_rx_entry_ptr: AtomicU64,

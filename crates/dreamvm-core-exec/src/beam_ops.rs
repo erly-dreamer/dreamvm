@@ -7214,16 +7214,14 @@ fn eval_system_info(
         "scheduler_bind_type" => RawWord::atom(atoms.intern("unbound")),
         "system_logger" => {
             let logger_atom = RawWord::atom(atoms.intern("logger"));
-            let raw = env
-                .code_server
-                .map_or(0, |cs| cs.system_logger.load(core::sync::atomic::Ordering::Acquire));
+            let raw = env.code_server.map_or(0, |cs| {
+                cs.system_logger.load(core::sync::atomic::Ordering::Acquire)
+            });
             if raw == 0 {
                 logger_atom
             } else {
                 let w = RawWord(raw);
-                if w.as_pid().is_some()
-                    && kctx.is_some_and(|kc| !kc.dir.is_alive(w))
-                {
+                if w.as_pid().is_some() && kctx.is_some_and(|kc| !kc.dir.is_alive(w)) {
                     logger_atom
                 } else {
                     w
@@ -8984,7 +8982,10 @@ fn report_loader_file_error(
     let meta_map = alloc_flatmap_gc(
         env,
         &[
-            (RawWord::atom(atoms.intern("error_logger")), err_logger_restored),
+            (
+                RawWord::atom(atoms.intern("error_logger")),
+                err_logger_restored,
+            ),
             (RawWord::atom(atoms.intern("gl")), gl),
             (RawWord::atom(atoms.intern("pid")), env.self_pid),
             (RawWord::atom(atoms.intern("time")), time_w),
@@ -9801,21 +9802,24 @@ fn try_eval_host_boot_bif(
             }
             let paths = cs.dynamic_code_paths();
             let basename = !req_path.contains('/');
-            let search = basename && !paths.is_empty();
-            let count = if search { paths.len() } else { 1 };
+            // A bare basename searches each code path; anything else names one file.
+            let candidates: Vec<String> = if basename && !paths.is_empty() {
+                paths
+                    .iter()
+                    .map(|dir| {
+                        if dir == "/" {
+                            format!("/{req_path}")
+                        } else {
+                            format!("{}/{req_path}", dir.trim_end_matches('/'))
+                        }
+                    })
+                    .collect()
+            } else {
+                vec![req_path.clone()]
+            };
             let mut hit: Option<(Vec<u8>, String)> = None;
             let mut last_error: Option<&'static str> = None;
-            for idx in 0..count {
-                let cand = if search {
-                    let dir = &paths[idx];
-                    if dir == "/" {
-                        format!("/{req_path}")
-                    } else {
-                        format!("{}/{req_path}", dir.trim_end_matches('/'))
-                    }
-                } else {
-                    req_path.clone()
-                };
+            for cand in candidates {
                 if let Some(vbytes) = cs.read_virtual_file(&cand) {
                     hit = Some((vbytes, cand));
                     break;

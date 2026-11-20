@@ -226,7 +226,6 @@ pub struct FiberMultiCallOutcome<T> {
 
 impl<T> FiberMultiCallOutcome<T> {
     /// Decompose into `(pid, result)`.
-    #[must_use]
     pub fn into_parts(self) -> (ErlPid, Result<T, FiberCallError>) {
         (self.pid, self.result)
     }
