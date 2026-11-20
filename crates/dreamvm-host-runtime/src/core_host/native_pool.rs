@@ -20,11 +20,10 @@ use dreamvm_core_actor::{
     ALIAS_REF_FLAG, ActivePendingCall, Actor, ActorStatus, AsyncDriverCommand, AsyncFutureHome,
     AsyncHandle, ColdSuspendedState, DetachedTerm, ExecutionHome, FiberCoroutine, FiberCtx,
     FiberStep, HomeTag, LocalTimerWheel, MigrationError, PendingSpawn, PidSlotDirectory,
-    ProcessEffect, ScopedBridge, ScopedOutbound, ScopedProcessCtx, ServiceHome, ServiceHomeObj,
-    ServiceTurnStep, SignalEnvelope, SignalFoldResult, SpawnMemOpts, SpawnTarget, ThreadBridge,
-    ThreadCtx, ThreadOutboundEffect, ThreadTierPool, TimerToken, TurnKind, TurnOutcome,
-    TypedGenServer, alloc_local_ref_on_owner, flush_monitor_down_from_mailbox,
-    fold_signal_into_actor,
+    ProcessEffect, ScopedOutbound, ServiceHome, ServiceHomeObj, ServiceTurnStep, SignalEnvelope,
+    SignalFoldResult, SpawnMemOpts, SpawnRefusal, SpawnTarget, ThreadBridge, ThreadCtx,
+    ThreadOutboundEffect, ThreadTierPool, TimerToken, TurnKind, TurnOutcome, TypedGenServer,
+    alloc_local_ref_on_owner, flush_monitor_down_from_mailbox, fold_signal_into_actor,
 };
 use dreamvm_core_heap::region::ensure_proc_vec_space;
 use dreamvm_core_heap::{OriginAlloc, Processes};
@@ -33,6 +32,9 @@ use dreamvm_core_word::{
     SPACE_YOUNG, TAG_BOXED, TAG_TUPLE,
 };
 use dreamvm_resources::core_resource::{CorePid, CoreResourceOwnerRegistry};
+
+/// The `trap_exit` bit of `PidSlot::proc_flags_bits`, from its owning layout.
+const TRAP_EXIT_FLAG: u32 = dreamvm_core_actor::pack_proc_flags(true, false, None);
 
 const FAULT_EXIT: u32 = 1;
 
@@ -422,9 +424,13 @@ impl NativeShardState {
                     .and_then(|sh| sh.slot_arc(slot))
             {
                 if trap_bit != 0 {
-                    published.proc_flags_bits.fetch_or(1, Ordering::Release);
+                    published
+                        .proc_flags_bits
+                        .fetch_or(TRAP_EXIT_FLAG, Ordering::Release);
                 } else {
-                    published.proc_flags_bits.fetch_and(!1, Ordering::Release);
+                    published
+                        .proc_flags_bits
+                        .fetch_and(!TRAP_EXIT_FLAG, Ordering::Release);
                 }
             }
             (pid, out)
@@ -1254,12 +1260,15 @@ impl NativeActorPool {
     }
 
     /// Spawns an `AsyncFutureHome` actor on the pool.
-    pub fn spawn_async_future<F, Fut>(&self, factory: F) -> RawWord
+    pub fn spawn_async_future<F, Fut>(&self, factory: F) -> Result<RawWord, SpawnRefusal>
     where
         F: FnOnce(AsyncHandle) -> Fut,
         Fut: Future<Output = RawWord> + Send + 'static,
     {
-        let (sched_id, pid, slot_idx) = self.dir.reserve_pid_round_robin();
+        let (sched_id, pid, slot_idx) = self
+            .dir
+            .try_reserve_pid_round_robin()
+            .ok_or(SpawnRefusal::ProcessLimit)?;
         let fh = Box::new(AsyncFutureHome::new(pid, factory));
         self.dir.shards[sched_id as usize].enqueue_spawn(PendingSpawn {
             pid,
@@ -1271,12 +1280,15 @@ impl NativeActorPool {
             old_cap: 256,
             mem_opts: SpawnMemOpts::default(),
         });
-        pid
+        Ok(pid)
     }
 
     /// Spawns a `ServiceHomeObj` (`TypedGenServer` or custom service) on the pool.
-    pub fn spawn_service_obj(&self, svc: Box<dyn ServiceHomeObj>) -> RawWord {
-        let (sched_id, pid, slot_idx) = self.dir.reserve_pid_round_robin();
+    pub fn spawn_service_obj(&self, svc: Box<dyn ServiceHomeObj>) -> Result<RawWord, SpawnRefusal> {
+        let (sched_id, pid, slot_idx) = self
+            .dir
+            .try_reserve_pid_round_robin()
+            .ok_or(SpawnRefusal::ProcessLimit)?;
         self.dir.shards[sched_id as usize].enqueue_spawn(PendingSpawn {
             pid,
             slot_idx,
@@ -1287,17 +1299,20 @@ impl NativeActorPool {
             old_cap: 256,
             mem_opts: SpawnMemOpts::default(),
         });
-        pid
+        Ok(pid)
     }
 
     /// Spawns a `TypedGenServer` service actor on the pool.
-    pub fn spawn_service<S: TypedGenServer>(&self, state: S) -> RawWord {
+    pub fn spawn_service<S: TypedGenServer>(&self, state: S) -> Result<RawWord, SpawnRefusal> {
         self.spawn_service_obj(ServiceHome::boxed(state))
     }
 
     /// Spawns a scheduler-pinned `FiberCoroutine` actor on the pool.
-    pub fn spawn_fiber<C: FiberCoroutine>(&self, coro: C) -> RawWord {
-        let (sched_id, pid, slot_idx) = self.dir.reserve_pid_round_robin();
+    pub fn spawn_fiber<C: FiberCoroutine>(&self, coro: C) -> Result<RawWord, SpawnRefusal> {
+        let (sched_id, pid, slot_idx) = self
+            .dir
+            .try_reserve_pid_round_robin()
+            .ok_or(SpawnRefusal::ProcessLimit)?;
         self.dir.shards[sched_id as usize].enqueue_spawn(PendingSpawn {
             pid,
             slot_idx,
@@ -1308,7 +1323,7 @@ impl NativeActorPool {
             old_cap: 128,
             mem_opts: SpawnMemOpts::default(),
         });
-        pid
+        Ok(pid)
     }
 
     /// Spawns a dedicated OS-thread actor (`ThreadHome`) bounded by `tier_pool`,
@@ -1320,13 +1335,20 @@ impl NativeActorPool {
         acquire_timeout: Duration,
         f: F,
         finalizer: Option<Fin>,
-    ) -> Option<(RawWord, JoinHandle<()>, Arc<ThreadBridge>)>
+    ) -> Result<(RawWord, JoinHandle<()>, Arc<ThreadBridge>), SpawnRefusal>
     where
         F: FnOnce(&mut ThreadCtx) -> Result<DetachedTerm, DetachedTerm> + Send + 'static,
         Fin: FnOnce() + Send + 'static,
     {
-        let mut permit = tier_pool.acquire_timeout(acquire_timeout)?;
-        let (sched_id, pid, slot_idx) = self.dir.reserve_pid_round_robin();
+        // OTP checks the process limit before any other spawn resource.
+        let (sched_id, pid, slot_idx) = self
+            .dir
+            .try_reserve_pid_round_robin()
+            .ok_or(SpawnRefusal::ProcessLimit)?;
+        let Some(mut permit) = tier_pool.acquire_timeout(acquire_timeout) else {
+            self.dir.release_pid(pid);
+            return Err(SpawnRefusal::ThreadPoolExhausted);
+        };
         let bridge = Arc::new(ThreadBridge::new());
         let dir_wake = Arc::clone(&self.dir);
         let wake_fn: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
@@ -1372,36 +1394,7 @@ impl NativeActorPool {
             })
             .expect("spawn ThreadHome OS thread");
 
-        Some((pid, join, bridge))
-    }
-
-    /// Lends a real `Actor` `Pid` to a caller-stack closure (`!Send + !'static` allowed).
-    pub fn with_process<F, R>(&self, f: F) -> R
-    where
-        F: FnOnce(&mut ScopedProcessCtx<'_>) -> R,
-    {
-        let (sched_id, pid, slot_idx) = self.dir.reserve_pid_round_robin();
-        let bridge = Arc::new(ScopedBridge::new());
-        let dir_wake = Arc::clone(&self.dir);
-        let wake_fn: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-            let _ = dir_wake.send_signal(pid, SignalEnvelope::PollHome);
-        });
-
-        self.dir.shards[sched_id as usize].enqueue_spawn(PendingSpawn {
-            pid,
-            slot_idx,
-            target: SpawnTarget::RustScoped(Arc::clone(&bridge)),
-            initial_link: None,
-            initial_monitor: None,
-            young_cap: 128,
-            old_cap: 128,
-            mem_opts: SpawnMemOpts::default(),
-        });
-
-        let mut ctx = ScopedProcessCtx::new(pid, bridge, wake_fn);
-        let out = f(&mut ctx);
-        ctx.finish_cleanly(DetachedTerm::immediate(RawWord::atom(ATOM_OK)));
-        out
+        Ok((pid, join, bridge))
     }
 
     /// Sends a `DetachedTerm` message or alias reply into the pool.

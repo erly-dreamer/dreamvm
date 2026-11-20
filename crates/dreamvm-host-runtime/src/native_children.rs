@@ -44,7 +44,7 @@ use dreamvm_resources::native_panic::CaughtDispatch;
 use erly_symbols::Atom;
 
 use crate::core_host::{AttachedVm, CoreBootError, CoreVm, CoreVmConfig};
-use crate::sdk::{Node, ServiceSpec, SpawnError, panic_message};
+use crate::sdk::{Node, Placement, ServiceSpec, SpawnError, panic_message};
 
 /// Function pointer signature decoding initialization terms for [`CompiledNativeChildRegistration`].
 pub type PrepareRegisteredServiceFn = fn(
@@ -305,6 +305,7 @@ struct RegisteredStart {
     arguments: DetachedTermSlab,
     name: String,
     name_atom: u32,
+    type_atom: u32,
     caller: RawWord,
 }
 
@@ -332,7 +333,14 @@ impl RegisteredStart {
         let started = {
             let _caught = CaughtDispatch::new();
             catch_unwind(AssertUnwindSafe(|| {
-                spec.spawn_with_link(self.host.node.clone(), Some(self.name), Some(self.caller))
+                spec.spawn_placed(
+                    self.host.node.clone(),
+                    Placement {
+                        name: Some(self.name),
+                        link: Some(self.caller),
+                        native_type: Some(self.type_atom),
+                    },
+                )
             }))
         };
         match started {
@@ -358,7 +366,7 @@ impl RegisteredStart {
             }
             Ok(Err(SpawnError::InvalidName { .. })) => Err(StartFailure::Atom("badarg")),
             Ok(Err(SpawnError::VmStopped)) => Err(StartFailure::Atom("shutdown")),
-            Ok(Err(SpawnError::ThreadPoolSaturated { .. })) => {
+            Ok(Err(SpawnError::ThreadPoolSaturated { .. } | SpawnError::ProcessLimitReached)) => {
                 Err(StartFailure::Atom("system_limit"))
             }
             Ok(Err(SpawnError::InitTimeout { .. })) => Err(StartFailure::Atom("timeout")),
@@ -405,7 +413,11 @@ fn start_native_child<'call>(
         .vm_children
         .and_then(|vm_children| (vm_children.start)(&type_name, &inner.atoms))
     {
-        let (sched_id, child, slot_idx) = inner.dir.reserve_pid_round_robin();
+        // The process limit is reported like every other native-child limit.
+        let Some((sched_id, child, slot_idx)) = inner.dir.try_reserve_pid_round_robin() else {
+            return error_atom(env, "system_limit");
+        };
+        inner.dir.set_native_type_name(child, type_atom);
         if !inner.dir.register_name(name_atom, child) {
             inner.dir.release_pid(child);
             return match inner.dir.whereis_name(name_atom) {
@@ -445,6 +457,7 @@ fn start_native_child<'call>(
         arguments,
         name,
         name_atom,
+        type_atom,
         caller,
     };
     let spawned = std::thread::Builder::new()

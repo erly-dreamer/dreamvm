@@ -14,9 +14,9 @@ use dreamvm_core_actor::{
     AsyncHandle, AsyncPoll, AsyncTurnCtx, DetachedTerm, ExecutionHome, FiberCoroutine, FlightKind,
     FlightRing, HomeTag, LocalTimerWheel, MigrationError, MonitorEntry, OutboundMsg, PendingSpawn,
     PidSlotDirectory, ScopedBridge, ScopedHomeHandle, ScopedProcessCtx, ServiceHome,
-    ServiceHomeObj, SignalEnvelope, SignalFoldResult, SpawnMemOpts, SpawnTarget, ThreadBridge,
-    ThreadCtx, ThreadHomeHandle, ThreadOutboundEffect, ThreadTierPool, TimerToken, TurnOutcome,
-    TurnOutcomeView, TypedGenServer, alloc_kernel_ref_id, enqueue_down_object_tuple,
+    ServiceHomeObj, SignalEnvelope, SignalFoldResult, SpawnMemOpts, SpawnRefusal, SpawnTarget,
+    ThreadBridge, ThreadCtx, ThreadHomeHandle, ThreadOutboundEffect, ThreadTierPool, TimerToken,
+    TurnOutcome, TurnOutcomeView, TypedGenServer, alloc_kernel_ref_id, enqueue_down_object_tuple,
     enqueue_exit_tuple, fold_signal_into_actor, gate_bits, pack_alias_ref_id_ext,
     read_local_ref_id,
 };
@@ -44,6 +44,9 @@ use crate::interp::{
     run_turn_with_kernel,
 };
 use crate::polyglot::{poll_polyglot_home_turn, try_resume_suspended_continuation};
+
+/// The `trap_exit` bit of `PidSlot::proc_flags_bits`, from its owning layout.
+const TRAP_EXIT_FLAG: u32 = dreamvm_core_actor::pack_proc_flags(true, false, None);
 
 /// Ordered side-effect emitted during an actor turn (`Send`, `AliasSend`, `Link`, `Unlink`,
 /// `Monitor`, `Demonitor`, `Exit`), preserving strict OTP 21+ causal signal order.
@@ -3774,9 +3777,11 @@ fn eval_process_flag(
             if let Some(slot) = kctx.dir.slot_for_pid(env.self_pid) {
                 let bit = u32::from(new_bool);
                 if bit != 0 {
-                    slot.proc_flags_bits.fetch_or(1, Ordering::Release);
+                    slot.proc_flags_bits
+                        .fetch_or(TRAP_EXIT_FLAG, Ordering::Release);
                 } else {
-                    slot.proc_flags_bits.fetch_and(!1, Ordering::Release);
+                    slot.proc_flags_bits
+                        .fetch_and(!TRAP_EXIT_FLAG, Ordering::Release);
                 }
             }
             Ok(bool_word(prev))
@@ -7652,12 +7657,15 @@ impl MultiSchedulerPool {
         pid
     }
 
-    pub fn spawn_async_future<F, Fut>(&self, factory: F) -> RawWord
+    pub fn spawn_async_future<F, Fut>(&self, factory: F) -> Result<RawWord, SpawnRefusal>
     where
         F: FnOnce(AsyncHandle) -> Fut,
         Fut: Future<Output = RawWord> + Send + 'static,
     {
-        let (sched_id, pid, slot_idx) = self.dir.reserve_pid_round_robin();
+        let (sched_id, pid, slot_idx) = self
+            .dir
+            .try_reserve_pid_round_robin()
+            .ok_or(SpawnRefusal::ProcessLimit)?;
         let fh = Box::new(AsyncFutureHome::new(pid, factory));
         self.dir.shards[sched_id as usize].enqueue_spawn(PendingSpawn {
             pid,
@@ -7669,11 +7677,14 @@ impl MultiSchedulerPool {
             old_cap: 256,
             mem_opts: SpawnMemOpts::default(),
         });
-        pid
+        Ok(pid)
     }
 
-    pub fn spawn_service<S: TypedGenServer>(&self, state: S) -> RawWord {
-        let (sched_id, pid, slot_idx) = self.dir.reserve_pid_round_robin();
+    pub fn spawn_service<S: TypedGenServer>(&self, state: S) -> Result<RawWord, SpawnRefusal> {
+        let (sched_id, pid, slot_idx) = self
+            .dir
+            .try_reserve_pid_round_robin()
+            .ok_or(SpawnRefusal::ProcessLimit)?;
         let svc: Box<dyn ServiceHomeObj> = ServiceHome::boxed(state);
         self.dir.shards[sched_id as usize].enqueue_spawn(PendingSpawn {
             pid,
@@ -7685,11 +7696,14 @@ impl MultiSchedulerPool {
             old_cap: 256,
             mem_opts: SpawnMemOpts::default(),
         });
-        pid
+        Ok(pid)
     }
 
-    pub fn spawn_fiber<C: FiberCoroutine>(&self, coro: C) -> RawWord {
-        let (sched_id, pid, slot_idx) = self.dir.reserve_pid_round_robin();
+    pub fn spawn_fiber<C: FiberCoroutine>(&self, coro: C) -> Result<RawWord, SpawnRefusal> {
+        let (sched_id, pid, slot_idx) = self
+            .dir
+            .try_reserve_pid_round_robin()
+            .ok_or(SpawnRefusal::ProcessLimit)?;
         self.dir.shards[sched_id as usize].enqueue_spawn(PendingSpawn {
             pid,
             slot_idx,
@@ -7700,7 +7714,7 @@ impl MultiSchedulerPool {
             old_cap: 128,
             mem_opts: SpawnMemOpts::default(),
         });
-        pid
+        Ok(pid)
     }
 
     /// Spawns a dedicated off-scheduler OS thread (`ThreadHome`) bounded by `tier_pool`.
@@ -7710,12 +7724,19 @@ impl MultiSchedulerPool {
         tier_pool: &Arc<ThreadTierPool>,
         acquire_timeout: Duration,
         f: F,
-    ) -> Option<(RawWord, JoinHandle<()>, Arc<ThreadBridge>)>
+    ) -> Result<(RawWord, JoinHandle<()>, Arc<ThreadBridge>), SpawnRefusal>
     where
         F: FnOnce(&mut ThreadCtx) -> Result<DetachedTerm, DetachedTerm> + Send + 'static,
     {
-        let mut permit = tier_pool.acquire_timeout(acquire_timeout)?;
-        let (sched_id, pid, slot_idx) = self.dir.reserve_pid_round_robin();
+        // OTP checks the process limit before any other spawn resource.
+        let (sched_id, pid, slot_idx) = self
+            .dir
+            .try_reserve_pid_round_robin()
+            .ok_or(SpawnRefusal::ProcessLimit)?;
+        let Some(mut permit) = tier_pool.acquire_timeout(acquire_timeout) else {
+            self.dir.release_pid(pid);
+            return Err(SpawnRefusal::ThreadPoolExhausted);
+        };
         let bridge = Arc::new(ThreadBridge::new());
         let dir_wake = Arc::clone(&self.dir);
         let wake_fn: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
@@ -7756,7 +7777,7 @@ impl MultiSchedulerPool {
             })
             .expect("spawn ThreadHome OS thread");
 
-        Some((pid, join, bridge))
+        Ok((pid, join, bridge))
     }
 
     /// Lends a real first-class BEAM `Actor` `Pid` on the pool to a borrowed caller closure

@@ -110,11 +110,14 @@ pub(crate) fn link<H: EffectHost>(host: &H, pid: &Pid) -> Result<(), ProcessEffe
     Ok(())
 }
 
+/// The `trap_exit` bit of `PidSlot::proc_flags_bits`, from its owning layout.
+const TRAP_EXIT_FLAG: u32 = dreamvm_core_actor::pack_proc_flags(true, false, None);
+
 /// Whether the process at `raw` has `trap_exit` set.
 fn traps_exits(inner: &CoreNodeInner, raw: RawWord) -> bool {
     raw.as_pid()
         .and_then(|(shard, _, slot)| inner.dir.shards.get(shard as usize)?.slot_arc(slot))
-        .is_some_and(|slot| slot.proc_flags_bits.load(Ordering::Acquire) & 1 != 0)
+        .is_some_and(|slot| slot.proc_flags_bits.load(Ordering::Acquire) & TRAP_EXIT_FLAG != 0)
 }
 
 pub(crate) fn unlink<H: EffectHost>(host: &H, pid: &Pid) -> Result<(), ProcessEffectError> {

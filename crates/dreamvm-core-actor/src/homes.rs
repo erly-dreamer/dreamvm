@@ -504,6 +504,15 @@ impl Wake for AsyncTaskWaker {
     }
 }
 
+/// Why a pool refused to spawn a Rust home.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpawnRefusal {
+    /// The VM is at its process limit (`+P`).
+    ProcessLimit,
+    /// No thread-tier permit became free in time.
+    ThreadPoolExhausted,
+}
+
 /// A link, monitor, or exit signal a Rust home asks its driver to send.
 ///
 /// It travels in the same queue as the home's messages, so signals from one

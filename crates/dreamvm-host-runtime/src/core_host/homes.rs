@@ -168,9 +168,21 @@ pub enum CoreSpawnError {
     /// `ThreadTierPool` ceiling reached and permit acquisition timed out.
     #[error("OS thread tier pool exhausted (system_limit)")]
     ThreadPoolExhausted,
+    /// The VM is at its process limit (`+P`).
+    #[error("process limit reached (system_limit)")]
+    ProcessLimitReached,
     /// `CoreTypedService::init` returned `Err(reason)`.
     #[error("service initialization failed: {0}")]
     InitFailed(String),
+}
+
+impl From<dreamvm_core_actor::SpawnRefusal> for CoreSpawnError {
+    fn from(refusal: dreamvm_core_actor::SpawnRefusal) -> Self {
+        match refusal {
+            dreamvm_core_actor::SpawnRefusal::ProcessLimit => Self::ProcessLimitReached,
+            dreamvm_core_actor::SpawnRefusal::ThreadPoolExhausted => Self::ThreadPoolExhausted,
+        }
+    }
 }
 
 /// Errors produced by `CoreProcessCtx::register`.
@@ -3303,15 +3315,13 @@ impl CoreNode {
                                     }
                                 }
                             });
-                        let Some((pid, join, _)) = spawned else {
-                            return Err(CoreSpawnError::ThreadPoolExhausted);
-                        };
+                        let (pid, join, _) = spawned?;
                         self.inner
                             .thread_joins
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .push(join);
-                        pid
+                        Ok(pid)
                     }
                     CorePoolBackend::Native(mtx) => {
                         let guard = mtx
@@ -3341,15 +3351,13 @@ impl CoreNode {
                             },
                             finalizer,
                         );
-                        let Some((pid, join, _)) = spawned else {
-                            return Err(CoreSpawnError::ThreadPoolExhausted);
-                        };
+                        let (pid, join, _) = spawned?;
                         self.inner
                             .thread_joins
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .push(join);
-                        pid
+                        Ok(pid)
                     }
                 }
             }
@@ -3386,7 +3394,8 @@ impl CoreNode {
                     }
                 }
             }
-        };
+        }
+        .map_err(CoreSpawnError::from)?;
 
         if let Some(parent_raw) = spec.initial_link {
             let _ = self.inner.dir.send_signal(
@@ -3449,7 +3458,11 @@ impl CoreNode {
             }
         }
 
-        let (sched_id, raw_pid, slot_idx) = self.inner.dir.reserve_pid_round_robin();
+        let (sched_id, raw_pid, slot_idx) = self
+            .inner
+            .dir
+            .try_reserve_pid_round_robin()
+            .ok_or(CoreSpawnError::ProcessLimitReached)?;
         let mut adapter = CoreTypedServiceAdapter::new(
             state,
             Arc::clone(&self.inner.atoms),
@@ -3581,7 +3594,10 @@ impl CoreNode {
                 let Some(pool) = pool_guard.as_ref() else {
                     return Err(CoreSpawnError::VmStopped);
                 };
-                let (sched_id, pid, slot_idx) = pool.dir.reserve_pid_round_robin();
+                let (sched_id, pid, slot_idx) = pool
+                    .dir
+                    .try_reserve_pid_round_robin()
+                    .ok_or(CoreSpawnError::ProcessLimitReached)?;
                 let bridge = Arc::new(dreamvm_core_actor::ScopedBridge::new());
                 let dir_wake = Arc::clone(&pool.dir);
                 let wake_fn: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
@@ -3614,7 +3630,10 @@ impl CoreNode {
                 let Some(pool) = pool_guard.as_ref() else {
                     return Err(CoreSpawnError::VmStopped);
                 };
-                let (sched_id, pid, slot_idx) = pool.dir.reserve_pid_round_robin();
+                let (sched_id, pid, slot_idx) = pool
+                    .dir
+                    .try_reserve_pid_round_robin()
+                    .ok_or(CoreSpawnError::ProcessLimitReached)?;
                 let bridge = Arc::new(dreamvm_core_actor::ScopedBridge::new());
                 let dir_wake = Arc::clone(&pool.dir);
                 let wake_fn: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
@@ -3844,6 +3863,8 @@ pub struct CoreVmConfig {
     reduction_budget: u32,
     drain_timeout: Duration,
     env_store: EnvStore,
+    process_limit: dreamvm_core_actor::ProcessLimit,
+    atom_limit: dreamvm_core_word::AtomLimit,
     #[cfg(feature = "beam")]
     beam_modules: Vec<Vec<u8>>,
     #[cfg(feature = "beam")]
@@ -3869,6 +3890,8 @@ impl CoreVmConfig {
             reduction_budget: 2_000,
             drain_timeout: Duration::from_secs(2),
             env_store: EnvStore::from_host(),
+            process_limit: dreamvm_core_actor::ProcessLimit::DEFAULT,
+            atom_limit: dreamvm_core_word::AtomLimit::DEFAULT,
             #[cfg(feature = "beam")]
             beam_modules: Vec::new(),
             #[cfg(feature = "beam")]
@@ -3921,6 +3944,20 @@ impl CoreVmConfig {
     #[must_use]
     pub const fn drain_timeout(mut self, timeout: Duration) -> Self {
         self.drain_timeout = timeout;
+        self
+    }
+
+    /// Sets the live-process limit (`+P`), applied before the first spawn.
+    #[must_use]
+    pub const fn process_limit(mut self, limit: dreamvm_core_actor::ProcessLimit) -> Self {
+        self.process_limit = limit;
+        self
+    }
+
+    /// Sets the atom table limit (`+t`), applied before any code loads.
+    #[must_use]
+    pub const fn atom_limit(mut self, limit: dreamvm_core_word::AtomLimit) -> Self {
+        self.atom_limit = limit;
         self
     }
 
@@ -4466,7 +4503,7 @@ impl CoreVm {
         let node_name_obj = NodeName::from_atom(node_atom.clone())
             .unwrap_or_else(|_| NodeName::from_atom(Atom::known("nonode@nohost")).expect("valid"));
 
-        let atoms = Arc::new(AtomTable::with_bootstrap());
+        let atoms = Arc::new(AtomTable::with_limit(config.atom_limit));
         let nodes = Arc::new(NodeIdentityTable::new());
         let owners = Arc::new(CoreResourceOwnerRegistry::new());
         let env_store = Arc::new(config.env_store);
@@ -4531,6 +4568,7 @@ impl CoreVm {
             pool.dir
                 .set_local_node_atom(atoms.intern(node_atom.as_str()));
             pool.dir.enable_real_time_clock();
+            pool.dir.set_process_limit(config.process_limit);
             let dir = Arc::clone(&pool.dir);
 
             // ETS host hooks (`give_away` / `heir` transfer messages).
@@ -4763,6 +4801,7 @@ impl CoreVm {
                 Arc::clone(&owners),
                 node_atom.as_str(),
             );
+            pool.dir.set_process_limit(config.process_limit);
             let dir = Arc::clone(&pool.dir);
             (
                 dir,
@@ -4819,7 +4858,7 @@ impl CoreVm {
         let node_name_obj = NodeName::from_atom(node_atom.clone())
             .unwrap_or_else(|_| NodeName::from_atom(Atom::known("nonode@nohost")).expect("valid"));
 
-        let atoms = Arc::new(AtomTable::with_bootstrap());
+        let atoms = Arc::new(AtomTable::with_limit(config.atom_limit));
         let nodes = Arc::new(NodeIdentityTable::new());
         let resources = Arc::new(SharedColdResourceTable::new());
         let owners = Arc::new(CoreResourceOwnerRegistry::new());
@@ -4832,6 +4871,7 @@ impl CoreVm {
             Arc::clone(&owners),
             node_atom.as_str(),
         );
+        pool.dir.set_process_limit(config.process_limit);
         let dir = Arc::clone(&pool.dir);
         let timers = HostTimerService::new(
             Arc::clone(&atoms),

@@ -46,7 +46,7 @@ pub use homes::{
     BeamDecode, BeamEncode, BoundaryOutcome, CallAction, CastAction, FiberCoroutine, FiberCtx,
     FiberStep, FlatMapFieldCache, GenCallFrom, MigrationError, PendingRequest, ProcessEffect,
     RequestCancelCell, RetiredRequest, ScopedBridge, ScopedHomeHandle, ScopedOutbound,
-    ScopedProcessCtx, ServiceCtx, ServiceHome, ServiceHomeObj, ServiceTurnStep,
+    ScopedProcessCtx, ServiceCtx, ServiceHome, ServiceHomeObj, ServiceTurnStep, SpawnRefusal,
     SuspendedContinuation, ThreadBridge, ThreadCtx, ThreadHomeHandle, ThreadOutboundEffect,
     ThreadPermit, ThreadTierPool, TypedGenServer, decode_from_owner,
 };

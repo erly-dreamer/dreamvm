@@ -83,10 +83,6 @@ flagged inside a row is tracked in `backlog.md`.
 
 ### ADDRESS: parity gaps to close
 
-- **Native processes and the `+P` limit.** Native Rust processes take pids from
-  the same table but do not yet count against `process_limit`: their spawn
-  path in `dreamvm-host-runtime` still reserves pids without the admission
-  check, so they cannot fail with the limit. BEAM spawns do enforce it.
 - **Remote spawn group leader.** OTP gives a child spawned by a
   `DOP_SPAWN_REQUEST` the requester's group leader, so its I/O appears on the
   requester's node, and a request refused at `+P` logs `Too many processes`

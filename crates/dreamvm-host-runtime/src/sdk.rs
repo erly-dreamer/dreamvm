@@ -300,6 +300,9 @@ pub enum SpawnError {
         /// Rejected name.
         name: String,
     },
+    /// The VM is at its process limit (`+P`); BEAM `spawn` raises `system_limit` here.
+    #[error("process limit reached")]
+    ProcessLimitReached,
     /// `ThreadTierPool` ceiling reached; admission rejected immediately (`system_limit`).
     #[error("OS thread pool saturated at ceiling {ceiling}")]
     ThreadPoolSaturated {
@@ -2077,11 +2080,8 @@ impl<S: TypedGenServer> ServiceHomeObj for TypedGenServerHome<S> {
     }
 }
 
-type OneShotServiceSpawner = Box<
-    dyn FnOnce(Node, Option<String>, Option<RawWord>) -> Result<ProcessHandle, SpawnError>
-        + Send
-        + 'static,
->;
+type OneShotServiceSpawner =
+    Box<dyn FnOnce(Node, Placement) -> Result<ProcessHandle, SpawnError> + Send + 'static>;
 
 /// Single-instance service start description (`Node::spawn_service_once`).
 #[must_use = "a service start description does nothing until it is spawned"]
@@ -2095,8 +2095,8 @@ impl ServiceStart {
     pub fn typed<S: TypedGenServer>(service: S) -> Self {
         Self {
             registered_name: None,
-            spawner: Box::new(move |node, reg_name, link_to| {
-                spawn_typed_service_inner(&node, reg_name, link_to, None, move |_ctx| Ok(service))
+            spawner: Box::new(move |node, placement: Placement| {
+                spawn_typed_service_inner(&node, placement, None, move |_ctx| Ok(service))
             }),
         }
     }
@@ -2109,11 +2109,9 @@ impl ServiceStart {
     ) -> Self {
         Self {
             registered_name: None,
-            spawner: Box::new(move |node, reg_name, link_to| {
+            spawner: Box::new(move |node, placement: Placement| {
                 let hibernation = Some(TypedHibernation::new(hibernate_after));
-                spawn_typed_service_inner(&node, reg_name, link_to, hibernation, move |_ctx| {
-                    Ok(service)
-                })
+                spawn_typed_service_inner(&node, placement, hibernation, move |_ctx| Ok(service))
             }),
         }
     }
@@ -2131,13 +2129,8 @@ impl ServiceStart {
     }
 }
 
-type RepeatableServiceSpawner = Arc<
-    Mutex<
-        dyn FnMut(Node, Option<String>, Option<RawWord>) -> Result<ProcessHandle, SpawnError>
-            + Send
-            + 'static,
-    >,
->;
+type RepeatableServiceSpawner =
+    Arc<Mutex<dyn FnMut(Node, Placement) -> Result<ProcessHandle, SpawnError> + Send + 'static>>;
 
 /// When an idle hibernating service compacts its state.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -2244,8 +2237,8 @@ impl ServiceSpec {
     {
         Self {
             registered_name: None,
-            spawner: Arc::new(Mutex::new(move |node, reg_name, link_to| {
-                spawn_typed_service_inner(&node, reg_name, link_to, None, |ctx| {
+            spawner: Arc::new(Mutex::new(move |node, placement: Placement| {
+                spawn_typed_service_inner(&node, placement, None, |ctx| {
                     let output = init(ctx);
                     output
                         .into_service_init(ctx.node)
@@ -2342,8 +2335,8 @@ impl ServiceSpec {
     {
         Self {
             registered_name: None,
-            spawner: Arc::new(Mutex::new(move |node: Node, reg_name, link_to| {
-                spawn_typed_service_inner(&node, reg_name, link_to, hibernation, |ctx| {
+            spawner: Arc::new(Mutex::new(move |node: Node, placement: Placement| {
+                spawn_typed_service_inner(&node, placement, hibernation, |ctx| {
                     let rt = tokio::runtime::Builder::new_current_thread()
                         .enable_all()
                         .build()
@@ -2376,9 +2369,9 @@ impl ServiceSpec {
     {
         Self {
             registered_name: None,
-            spawner: Arc::new(Mutex::new(move |node: Node, reg_name, link_to| {
+            spawner: Arc::new(Mutex::new(move |node: Node, placement: Placement| {
                 let hibernation = Some(TypedHibernation::new(hibernate_after));
-                spawn_typed_service_inner(&node, reg_name, link_to, hibernation, |ctx| {
+                spawn_typed_service_inner(&node, placement, hibernation, |ctx| {
                     constructor()
                         .into_service_init(ctx.node)
                         .map_err(|reason| SpawnError::InitFailed { reason })
@@ -2414,9 +2407,10 @@ impl ServiceSpec {
     {
         Self {
             registered_name: None,
-            spawner: Arc::new(Mutex::new(move |node: Node, reg_name, link_to| {
+            spawner: Arc::new(Mutex::new(move |node: Node, placement: Placement| {
                 let args = init_args.clone();
-                spawn_service_home(&node, reg_name, link_to, |seat| {
+                let link_to = placement.link;
+                spawn_service_home(&node, placement, |seat| {
                     let home = crate::raw_gen_server::RawGenServerHome::<G, H>::start(
                         &node,
                         seat,
@@ -2442,25 +2436,26 @@ impl ServiceSpec {
         self
     }
 
-    pub(crate) fn spawn_with_link(
+    /// Spawns at `placement`; a placement without a name uses this spec's name.
+    pub(crate) fn spawn_placed(
         &self,
         node: Node,
-        override_name: Option<String>,
-        link_to: Option<RawWord>,
+        mut placement: Placement,
     ) -> Result<ProcessHandle, SpawnError> {
-        let name = override_name.or_else(|| self.registered_name.clone());
+        if placement.name.is_none() {
+            placement.name.clone_from(&self.registered_name);
+        }
         let mut guard = self
             .spawner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        (*guard)(node, name, link_to)
+        (*guard)(node, placement)
     }
 }
 
 fn spawn_typed_service_inner<S, F>(
     node: &Node,
-    reg_name: Option<String>,
-    initial_link: Option<RawWord>,
+    placement: Placement,
     hibernation: Option<TypedHibernation<S>>,
     init: F,
 ) -> Result<ProcessHandle, SpawnError>
@@ -2468,7 +2463,7 @@ where
     S: TypedGenServer,
     F: FnOnce(&mut ServiceInitContext<'_>) -> Result<S, SpawnError>,
 {
-    spawn_service_home(node, reg_name, initial_link, |seat| {
+    spawn_service_home(node, placement, |seat| {
         let mut init_ctx = ServiceInitContext {
             self_pid: seat.self_pid.clone(),
             raw_pid: seat.raw_pid,
@@ -2500,6 +2495,15 @@ pub(crate) struct ServiceSeat {
     pub(crate) owner_down: SharedOwnerDownGuard,
 }
 
+/// Where a service spawn goes: its registered name, its link parent, and the
+/// `dreamvm:spawn_native` type that started it.
+#[derive(Default)]
+pub(crate) struct Placement {
+    pub(crate) name: Option<String>,
+    pub(crate) link: Option<RawWord>,
+    pub(crate) native_type: Option<u32>,
+}
+
 /// Reserves a pid, registers `reg_name` before `build` runs (as OTP's
 /// `gen:start` does), and starts the service home `build` returns.
 ///
@@ -2507,8 +2511,7 @@ pub(crate) struct ServiceSeat {
 /// unused seat fires its owner's down notification.
 pub(crate) fn spawn_service_home<F>(
     node: &Node,
-    reg_name: Option<String>,
-    initial_link: Option<RawWord>,
+    placement: Placement,
     build: F,
 ) -> Result<ProcessHandle, SpawnError>
 where
@@ -2518,7 +2521,18 @@ where
     if inner.stopped.load(Ordering::Acquire) {
         return Err(SpawnError::VmStopped);
     }
-    let (sched_id, raw_pid, slot_idx) = inner.dir.reserve_pid_round_robin();
+    let Placement {
+        name: reg_name,
+        link: initial_link,
+        native_type,
+    } = placement;
+    let (sched_id, raw_pid, slot_idx) = inner
+        .dir
+        .try_reserve_pid_round_robin()
+        .ok_or(SpawnError::ProcessLimitReached)?;
+    if let Some(type_atom) = native_type {
+        inner.dir.set_native_type_name(raw_pid, type_atom);
+    }
     if let Some(ref name) = reg_name
         && let Err(conflict) = node.register_reserved(name, raw_pid)
     {
@@ -2710,6 +2724,9 @@ pub enum SpecError {
     /// Duplicate child ID in [`SupervisorSpec`] (OTP's `duplicate_child_name`).
     #[error("duplicate child id '{0}'")]
     DuplicateChildId(Atom),
+    /// The VM is at its process limit (`+P`), so the supervisor cannot start.
+    #[error("process limit reached")]
+    ProcessLimitReached,
     /// The restart period is zero (OTP's `{invalid_period, 0}`).
     #[error("restart period must be positive")]
     InvalidRestartPeriod,
@@ -2832,7 +2849,13 @@ impl Child {
             significant: false,
             starter: Arc::new(Mutex::new(move |node: Node, sup_raw_pid: RawWord| {
                 let handle = spec
-                    .spawn_with_link(node.clone(), None, Some(sup_raw_pid))
+                    .spawn_placed(
+                        node.clone(),
+                        Placement {
+                            link: Some(sup_raw_pid),
+                            ..Placement::default()
+                        },
+                    )
                     .map_err(|source| SupervisorChildStartError::Spawn { source })?;
                 let _ = node.core.inner.dir.send_signal(
                     sup_raw_pid,
@@ -3998,7 +4021,9 @@ impl ProcessHandle {
             message_queue_len: slot.msg_queue_len.load(Ordering::Acquire),
             total_heap_words: slot.total_heap_words.load(Ordering::Acquire),
             minor_gc_count: slot.minor_gc_count.load(Ordering::Acquire),
-            trap_exit: (slot.proc_flags_bits.load(Ordering::Acquire) & 1) != 0,
+            trap_exit: (slot.proc_flags_bits.load(Ordering::Acquire)
+                & dreamvm_core_actor::pack_proc_flags(true, false, None))
+                != 0,
         }))
     }
 
@@ -4500,13 +4525,16 @@ impl Node {
     where
         F: FnOnce(&mut CoreScopedCtx<'_, '_>) -> R,
     {
-        self.core.with_process(f).map_err(|_| SpawnError::VmStopped)
+        self.core
+            .with_process(f)
+            .map_err(|e| self.map_spawn_error(e))
     }
 
     fn map_spawn_error(&self, err: CoreSpawnError) -> SpawnError {
         match err {
             CoreSpawnError::VmStopped => SpawnError::VmStopped,
             CoreSpawnError::NameRegistrationFailed(name) => self.name_conflict(&name),
+            CoreSpawnError::ProcessLimitReached => SpawnError::ProcessLimitReached,
             CoreSpawnError::ThreadPoolExhausted => SpawnError::ThreadPoolSaturated {
                 ceiling: self.max_threads,
             },
@@ -4592,7 +4620,7 @@ impl Node {
     }
 
     fn spawn_service_inner(&self, spec: ServiceSpec) -> Result<ProcessHandle, SpawnError> {
-        spec.spawn_with_link(self.clone(), None, None)
+        spec.spawn_placed(self.clone(), Placement::default())
     }
 
     /// Spawns a [`ServiceSpec`] synchronously.
@@ -4625,7 +4653,15 @@ impl Node {
         &self,
         start: ServiceStart,
     ) -> Result<ProcessHandle, SpawnError> {
-        crate::blocking::run(|| (start.spawner)(self.clone(), start.registered_name, None))
+        crate::blocking::run(|| {
+            (start.spawner)(
+                self.clone(),
+                Placement {
+                    name: start.registered_name,
+                    ..Placement::default()
+                },
+            )
+        })
     }
 
     /// Spawns a single-instance [`ServiceStart`] asynchronously.
@@ -4638,9 +4674,17 @@ impl Node {
         start: ServiceStart,
     ) -> Result<ProcessHandle, SpawnError> {
         let node = self.clone();
-        tokio::task::spawn_blocking(move || (start.spawner)(node, start.registered_name, None))
-            .await
-            .map_err(|_| SpawnError::VmStopped)?
+        tokio::task::spawn_blocking(move || {
+            (start.spawner)(
+                node,
+                Placement {
+                    name: start.registered_name,
+                    ..Placement::default()
+                },
+            )
+        })
+        .await
+        .map_err(|_| SpawnError::VmStopped)?
     }
 
     /// Spawns an anonymous [`TypedGenServer`] value directly.
@@ -4722,6 +4766,7 @@ impl Node {
         let core_handle = self.core.spawn_process(core_spec).map_err(|e| match e {
             CoreSpawnError::VmStopped => SpecError::VmStopped,
             CoreSpawnError::NameRegistrationFailed(n) => SpecError::NameRegistrationFailed(n),
+            CoreSpawnError::ProcessLimitReached => SpecError::ProcessLimitReached,
             CoreSpawnError::ThreadPoolExhausted | CoreSpawnError::InitFailed(_) => {
                 SpecError::VmStopped
             }
@@ -5273,6 +5318,20 @@ impl VmConfig {
         self
     }
 
+    /// Sets the VM-wide live-process limit, as `erl +P` does.
+    #[must_use]
+    pub fn process_limit(mut self, limit: ProcessLimit) -> Self {
+        self.core = self.core.process_limit(limit.0);
+        self
+    }
+
+    /// Sets the atom table limit, as `erl +t` does.
+    #[must_use]
+    pub fn atom_limit(mut self, limit: AtomLimit) -> Self {
+        self.core = self.core.atom_limit(limit.0);
+        self
+    }
+
     /// Configures child-command shim installation policy.
     #[must_use]
     pub fn child_command_policy(mut self, policy: ChildCommandPolicy) -> Self {
@@ -5318,6 +5377,79 @@ impl VmConfig {
         self.app_bundle = Some(bundle);
         self
     }
+}
+
+/// A live-process limit for [`VmConfig::process_limit`], checked like `erl +P`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProcessLimit(dreamvm_core_actor::ProcessLimit);
+
+impl ProcessLimit {
+    /// A limit of at least `requested` processes. As `erl` does, the value is
+    /// rounded up to a power of two, which `erlang:system_info(process_limit)`
+    /// then reports.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LimitError`] outside `1_024..=134_217_727`, where `erl`
+    /// reports `bad number of processes`.
+    pub const fn new(requested: u64) -> Result<Self, LimitError> {
+        match dreamvm_core_actor::ProcessLimit::from_request(requested) {
+            Some(limit) => Ok(Self(limit)),
+            None => Err(LimitError {
+                requested,
+                min: dreamvm_core_actor::ProcessLimit::MIN_REQUEST,
+                max: dreamvm_core_actor::ProcessLimit::MAX_REQUEST,
+            }),
+        }
+    }
+
+    /// The number of processes that may exist at once.
+    #[must_use]
+    pub const fn get(self) -> u32 {
+        self.0.table_size()
+    }
+}
+
+/// An atom table limit for [`VmConfig::atom_limit`], checked like `erl +t`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AtomLimit(dreamvm_core_word::AtomLimit);
+
+impl AtomLimit {
+    /// A limit of `requested` atoms, which `erlang:system_info(atom_limit)`
+    /// reports.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LimitError`] outside `8_192..=2_147_483_647`, where `erl`
+    /// reports `bad atom table size`.
+    pub const fn new(requested: u64) -> Result<Self, LimitError> {
+        match dreamvm_core_word::AtomLimit::from_request(requested) {
+            Some(limit) => Ok(Self(limit)),
+            None => Err(LimitError {
+                requested,
+                min: dreamvm_core_word::AtomLimit::MIN_REQUEST,
+                max: dreamvm_core_word::AtomLimit::MAX_REQUEST,
+            }),
+        }
+    }
+
+    /// The limit `erlang:system_info(atom_limit)` reports.
+    #[must_use]
+    pub const fn get(self) -> u32 {
+        self.0.reported()
+    }
+}
+
+/// A [`ProcessLimit`] or [`AtomLimit`] request outside the range `erl` accepts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("limit {requested} is outside {min}..={max}")]
+pub struct LimitError {
+    /// The rejected value.
+    pub requested: u64,
+    /// The smallest accepted value.
+    pub min: u64,
+    /// The largest accepted value.
+    pub max: u64,
 }
 
 /// Owned embedded DREAM virtual machine.
