@@ -20,15 +20,13 @@ The one-shot Rust continuation checks the pid and replies to the original
 caller. Other service callbacks wait until that continuation finishes.
 
 An isolated typed `last_quote` query reads a fresh process's dictionary. The
-service then initializes
-through `ServiceSpec::typed_async`. Its factory
-borrows `ServiceInitContext` and uses a generated `#[import(process)]` call to
-`initialize_discount/0` under the
-reserved service pid. BEAM seeds that process's dictionary and invokes the
-same linked Rust fee helper before Rust returns its service state. The factory
-uses a caught call so a BEAM exception becomes an initialization error. No
-callback starts until state is returned, and the context cannot be retained
-in that state.
+service starts from `ServiceSpec::typed` and initializes on its first call:
+that callback returns `TypedCallReply::import` with a generated
+`#[import(process)]` call to `initialize_discount/0`, so BEAM seeds the
+service's own dictionary and invokes the same linked Rust fee helper. Its
+continuation checks the pid, marks the service initialized, and chains the
+discount import the call came for. The caller waits for that reply, and later
+callbacks wait until both imports finish.
 
 The executable uses DREAM's `minimal` runtime profile because this application
 needs only modules and BIFs implemented by the VM. It does not carry OTP's

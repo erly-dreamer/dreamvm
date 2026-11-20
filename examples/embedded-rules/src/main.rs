@@ -224,7 +224,10 @@ struct ServiceDiscount {
     service_fee: u64,
 }
 
-struct DiscountRules;
+/// The discount service; its first call initializes its dictionary.
+struct DiscountRules {
+    initialized: bool,
+}
 
 impl TypedGenServer for DiscountRules {
     type Calls = ApplyDiscount;
@@ -238,21 +241,44 @@ impl HandleCall<ApplyDiscount> for DiscountRules {
         request: ApplyDiscount,
         context: &mut ServiceContext<'_>,
     ) -> TypedCallReply<Discounted, Self> {
+        if self.initialized {
+            return apply_discount(request, context);
+        }
+        // The first call seeds the service's dictionary as the service itself,
+        // then applies the discount it came for.
         let service_pid = context.self_pid().clone();
-        context
-            .send_self((atom("discount_request"), request.subtotal, request.credits))
-            .expect("live service queues its owned request");
-        let prepared = process_rules::discount_in_process_prepare(context)
+        let prepared = process_rules::initialize_discount_prepare(context)
             .expect("live service prepares its argument-free import");
-        TypedCallReply::<_, Self>::import(prepared, move |_, result, _| {
-            let discount = result.expect("BEAM returns the declared service discount");
+        TypedCallReply::<_, Self>::import(prepared, move |rules, result, context| {
+            let discount = result.expect("BEAM returns the initial discount");
             assert_eq!(discount.caller, service_pid);
-            TypedCallReply::Reply(Discounted {
-                net: discount.net,
-                service_fee: discount.service_fee,
-            })
+            assert_eq!(discount.net, 0);
+            rules.initialized = true;
+            apply_discount(request, context)
         })
     }
+}
+
+/// Queues `request` to the service's own mailbox and lets BEAM apply it
+/// there, as the service.
+fn apply_discount(
+    request: ApplyDiscount,
+    context: &mut ServiceContext<'_>,
+) -> TypedCallReply<Discounted, DiscountRules> {
+    let service_pid = context.self_pid().clone();
+    context
+        .send_self((atom("discount_request"), request.subtotal, request.credits))
+        .expect("live service queues its owned request");
+    let prepared = process_rules::discount_in_process_prepare(context)
+        .expect("live service prepares its argument-free import");
+    TypedCallReply::import(prepared, move |_, result, _| {
+        let discount = result.expect("BEAM returns the declared service discount");
+        assert_eq!(discount.caller, service_pid);
+        TypedCallReply::Reply(Discounted {
+            net: discount.net,
+            service_fee: discount.service_fee,
+        })
+    })
 }
 
 fn application_bundle() -> Result<ApplicationBundle, ApplicationBundleError> {
@@ -279,18 +305,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     );
     let name = atom("discount_rules");
     let _rules = node.spawn_service_blocking(
-        ServiceSpec::typed_async(|context| {
-            Box::pin(async move {
-                let discount = process_rules::initialize_discount(context)
-                    .await
-                    .map_err(|error| error.to_string())?;
-                if discount.caller != *context.self_pid() || discount.net != 0 {
-                    return Err("discount initialization returned a different process".to_owned());
-                }
-                Ok(DiscountRules)
-            })
-        })
-        .registered(name),
+        ServiceSpec::typed(|| DiscountRules { initialized: false }).registered(name),
     )?;
 
     // build.rs compiled and packed the Erlang application. The generated
