@@ -4321,6 +4321,45 @@ fn seed_host_persistent_terms(cs: &CodeServer, atoms: &AtomTable) {
     }
 }
 
+/// Delivers `prim_tty` read readiness to the waiting process as
+/// `{select, Tty, Ref, ready_input}`, as `enif_select` does. The sink is
+/// process-global, so the most recently started VM receives it.
+#[cfg(feature = "beam")]
+fn install_tty_select_sink(dir: &Arc<PidSlotDirectory>, atoms: &Arc<AtomTable>) {
+    use dreamvm_core_bif::RegionOwnerBifExt as _;
+
+    let dir = Arc::downgrade(dir);
+    let atoms = Arc::clone(atoms);
+    dreamvm_bif_erlang::prim_tty_nif::set_select_sink(Some(Arc::new(move |ready| {
+        let Some(dir) = dir.upgrade() else {
+            return;
+        };
+        let mut owner = RegionOwner::with_capacity(16, 0);
+        let Some((tty, _)) = owner.with_bif_ctx(|ctx| {
+            dreamvm_core_heap::cold_resources::alloc_cold_handle_in_heap(&mut ctx.heap, ready.tty)
+        }) else {
+            return;
+        };
+        let select_ref = alloc_local_ref_on_owner(&mut owner, ready.select_ref);
+        let Some(message) = owner.try_alloc_tuple(&[
+            RawWord::atom(atoms.intern("select")),
+            tty,
+            select_ref,
+            RawWord::atom(atoms.intern("ready_input")),
+        ]) else {
+            return;
+        };
+        let payload = DetachedTerm::from_owner(&mut owner, message);
+        let _ = dir.send_signal(
+            ready.target_pid,
+            dreamvm_core_actor::SignalEnvelope::Message {
+                from: RawWord::nil(),
+                payload,
+            },
+        );
+    })));
+}
+
 #[cfg(feature = "beam")]
 pub(crate) struct HostBeamSubsystems {
     ets_registry: Arc<dreamvm_ets::core_rehost::CoreEtsRegistry>,
@@ -4339,6 +4378,8 @@ pub(crate) struct HostBeamSubsystems {
     os_signal_scope: Option<dreamvm_os_signal::OsSignalScope>,
     /// Process signal traps, dropped as their processes exit.
     signal_traps: ProcessSignalTraps,
+    /// Where `prim_tty` writes on this VM's scheduler threads: the host writer.
+    tty_output: dreamvm_bif_erlang::prim_tty_nif::TtyOutput,
 }
 
 #[cfg(feature = "beam")]
@@ -4399,6 +4440,7 @@ impl dreamvm_core_actor::CoreSubsystemHooks for HostBeamSubsystems {
         )));
         dreamvm_resources::vm_settings::install(Some(Arc::clone(&self.vm_context)));
         dreamvm_os_signal::bind_thread_scope(self.os_signal_scope.clone());
+        dreamvm_bif_erlang::prim_tty_nif::bind_thread_output(Some(Arc::clone(&self.tty_output)));
         self.with_ext((), |ext| ext.on_scheduler_thread_start(sched_id));
     }
 
@@ -4408,6 +4450,7 @@ impl dreamvm_core_actor::CoreSubsystemHooks for HostBeamSubsystems {
         dreamvm_bif_inet::core_inet::set_thread_core_socket_registry(None);
         dreamvm_resources::vm_settings::install(None);
         dreamvm_os_signal::bind_thread_scope(None);
+        dreamvm_bif_erlang::prim_tty_nif::bind_thread_output(None);
     }
 
     fn on_actor_exit(&self, dead_pid: RawWord, reason_atom: u32, reason: &DetachedTerm) {
@@ -5080,10 +5123,15 @@ impl CoreVm {
                     .as_ref()
                     .map(dreamvm_os_signal::OsSignalOwner::scope),
                 signal_traps: Arc::clone(&signal_traps),
+                tty_output: {
+                    let cs = Arc::clone(&cs_arc);
+                    Arc::new(move |is_stderr, bytes: &[u8]| cs.write_host_output(is_stderr, bytes))
+                },
             });
             dir.set_subsystems(Some(
                 Arc::clone(&subsystems) as Arc<dyn dreamvm_core_actor::CoreSubsystemHooks>
             ));
+            install_tty_select_sink(&dir, &atoms);
 
             (
                 dir,
@@ -5425,5 +5473,46 @@ impl CoreSimVm {
     /// Runs deterministic cluster turns until quiescent or `max_turns` is reached.
     pub fn run_until_quiescent(&mut self, max_turns: usize) -> usize {
         self.cluster.run_until_quiescent(2_000, max_turns)
+    }
+}
+
+#[cfg(all(test, feature = "beam"))]
+mod tty_tests {
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::time::Duration;
+
+    use crate::{ProcessSpec, Vm, VmConfig};
+
+    /// Each scheduler thread binds `prim_tty` output to the VM's host writer,
+    /// as the CLI's VM does, so tty writes from BEAM code reach the embedding
+    /// application rather than the process's stdout.
+    #[test]
+    fn scheduler_threads_bind_tty_output_to_the_host_writer() {
+        let vm = Vm::start_blocking(VmConfig::new()).expect("VM boots");
+        let node = vm.node();
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&captured);
+        node.core()
+            .inner
+            .code_server
+            .as_ref()
+            .expect("BEAM VM")
+            .set_host_writer(Arc::new(move |_is_stderr, bytes: &[u8]| {
+                sink.lock().expect("capture").extend_from_slice(bytes);
+            }));
+        let (tx, rx) = mpsc::channel();
+        // A fiber runs on its scheduler thread, where the binding lives.
+        node.spawn_process_blocking(ProcessSpec::fiber(move |_fiber| {
+            let bound = dreamvm_bif_erlang::prim_tty_nif::bind_thread_output(None);
+            if let Some(output) = &bound {
+                output(false, b"through the host");
+            }
+            let _ = tx.send(bound.is_some());
+            dreamvm_bif_erlang::prim_tty_nif::bind_thread_output(bound);
+            Ok(())
+        }))
+        .expect("fiber starts");
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(true));
+        assert_eq!(&*captured.lock().expect("capture"), b"through the host");
     }
 }
