@@ -26,11 +26,96 @@ use dreamvm_core_code::{CallFrame, CatchFrame, CodeModule, Opcode};
 use dreamvm_core_heap::{MinorGcStats, OriginAlloc, OverflowScratch, Processes, RegionOwner};
 use dreamvm_core_word::{ATOM_DOWN, ATOM_PROCESS, ERR_SENTINEL_TAG, RawWord};
 
-/// Canonical BEAM / actor register-file capacity (`X0..X63`).
-pub const NUM_X_REGS: usize = 64;
+/// X registers BEAM code may address (OTP `MAX_REG`): the size of a scheduler's [`XRegFile`].
+pub const MAX_X_REGS: usize = 1024;
+
+/// X registers kept inline in [`ActorHot::x`]; the rest of a process's live window sits in
+/// [`ActorColdExec::x_ext`].
+pub const INLINE_X_REGS: usize = 6;
 
 #[cfg(feature = "beam")]
-const _: () = assert!(NUM_X_REGS == dreamvm_core_code::NUM_X_REGS);
+const _: () = assert!(MAX_X_REGS == dreamvm_core_code::MAX_X_REGS);
+
+/// A process's saved `X6..` registers ([`ActorColdExec::x_ext`]).
+pub type XExt = Box<[RawWord], OriginAlloc<Processes>>;
+
+/// One scheduler's X register file, shared by every process that scheduler runs.
+///
+/// As in C BEAM, a running process uses the scheduler's registers and saves only its live
+/// window between turns ([`XRegFile::load`] / [`XRegFile::save`]). The file is sized for
+/// the largest register OTP allows, so code indexing it with a validated register number
+/// needs no bounds check, while an idle process stores no more than it uses.
+///
+/// Invariant between turns: every register from `X6` up is `nil`. A turn may therefore
+/// widen its window without clearing anything, and [`XRegFile::save`] restores the
+/// invariant by clearing the window it saved.
+pub struct XRegFile(Box<[RawWord; MAX_X_REGS], OriginAlloc<Processes>>);
+
+impl XRegFile {
+    pub fn new() -> Self {
+        Self(Box::new_in(
+            [RawWord::nil(); MAX_X_REGS],
+            OriginAlloc::new(),
+        ))
+    }
+
+    #[inline(always)]
+    pub fn regs(&mut self) -> &mut [RawWord; MAX_X_REGS] {
+        &mut self.0
+    }
+
+    /// Starts a turn: copies a process's saved window (`ActorHot::x` and `x_ext`) into the
+    /// file and returns its width.
+    #[inline]
+    pub fn load(&mut self, inline: &[RawWord; INLINE_X_REGS], ext: &[RawWord]) -> usize {
+        self.0[..INLINE_X_REGS].copy_from_slice(inline);
+        self.load_ext(ext)
+    }
+
+    /// [`XRegFile::load`] for an engine that keeps `X0..X5` in `ActorHot::x` while it runs.
+    #[inline]
+    pub fn load_ext(&mut self, ext: &[RawWord]) -> usize {
+        if let Some(dst) = self.0[INLINE_X_REGS..].get_mut(..ext.len()) {
+            dst.copy_from_slice(ext);
+        }
+        INLINE_X_REGS + ext.len()
+    }
+
+    /// Ends a turn: saves `X0..X(window - 1)` into `inline` and `ext` (resizing `ext` to
+    /// fit) and clears the saved registers so the next process starts from `nil`.
+    #[inline]
+    pub fn save(&mut self, window: usize, inline: &mut [RawWord; INLINE_X_REGS], ext: &mut XExt) {
+        inline.copy_from_slice(&self.0[..INLINE_X_REGS]);
+        self.save_ext(window, ext);
+    }
+
+    /// [`XRegFile::save`] for an engine that keeps `X0..X5` in `ActorHot::x` while it runs.
+    #[inline]
+    pub fn save_ext(&mut self, window: usize, ext: &mut XExt) {
+        let window = window.clamp(INLINE_X_REGS, MAX_X_REGS);
+        let Some(live) = self.0[INLINE_X_REGS..].get_mut(..window - INLINE_X_REGS) else {
+            return;
+        };
+        if ext.len() == live.len() {
+            ext.copy_from_slice(live);
+        } else {
+            let mut resized = Vec::with_capacity_in(live.len(), OriginAlloc::new());
+            resized.extend_from_slice(live);
+            *ext = resized.into_boxed_slice();
+        }
+        live.fill(RawWord::nil());
+        debug_assert!(
+            self.0.iter().skip(window).all(|w| *w == RawWord::nil()),
+            "an X register above the live window ({window}) was written during the turn"
+        );
+    }
+}
+
+impl Default for XRegFile {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 pub mod homes;
 #[forbid(unsafe_code)]
@@ -1083,7 +1168,6 @@ pub struct ColdSuspendedState {
     pub bound_scheduler: u16,
     pub wait_reason: u32,
     pub last_fault_pc: u32,
-    pub saved_regs: [RawWord; NUM_X_REGS],
     pub outbound_monitors: Vec<(u64, RawWord), OriginAlloc<Processes>>,
     pub flushed_monitors: FlushedMonitorSet,
     pub active_aliases: Vec<u64, OriginAlloc<Processes>>,
@@ -1118,7 +1202,6 @@ impl ColdSuspendedState {
                 bound_scheduler: 0,
                 wait_reason: 0,
                 last_fault_pc: 0,
-                saved_regs: [RawWord::nil(); NUM_X_REGS],
                 outbound_monitors: Vec::new_in(OriginAlloc::new()),
                 flushed_monitors: FlushedMonitorSet::new_in_proc(),
                 active_aliases: Vec::new_in(OriginAlloc::new()),
@@ -1250,7 +1333,9 @@ const _: () = assert!(core::mem::align_of::<ActorHot>() == 64);
 
 /// Companion warm/cold execution state (`<= 512` bytes).
 pub struct ActorColdExec {
-    pub x_ext: Box<[RawWord; NUM_X_REGS - 6], OriginAlloc<Processes>>,
+    /// Saved `X6..` of the process's live window; empty while the window fits in
+    /// [`ActorHot::x`].
+    pub x_ext: XExt,
     pub heap: RegionOwner,
     pub mailbox: MailboxQueue,
     pub monitors: Vec<MonitorEntry, OriginAlloc<Processes>>,
@@ -1258,6 +1343,10 @@ pub struct ActorColdExec {
     pub cold_suspended: Option<Box<ColdSuspendedState, OriginAlloc<Processes>>>,
     pub home: ExecutionHome,
     pub exit_reason: u32,
+}
+
+fn empty_x_ext() -> XExt {
+    Vec::new_in(OriginAlloc::new()).into_boxed_slice()
 }
 
 pub const ACTOR_COLD_EXEC_BYTE_SIZE: usize = core::mem::size_of::<ActorColdExec>();
@@ -1382,7 +1471,7 @@ impl Actor {
                 run_link_next: u32::MAX,
             },
             exec: ActorColdExec {
-                x_ext: Box::new_in([RawWord::nil(); NUM_X_REGS - 6], OriginAlloc::new()),
+                x_ext: empty_x_ext(),
                 heap,
                 mailbox: MailboxQueue::with_capacity(8),
                 monitors: Vec::new_in(OriginAlloc::new()),
@@ -1448,7 +1537,7 @@ impl Actor {
                 run_link_next: u32::MAX,
             },
             exec: ActorColdExec {
-                x_ext: Box::new_in([RawWord::nil(); NUM_X_REGS - 6], OriginAlloc::new()),
+                x_ext: empty_x_ext(),
                 heap: RegionOwner::with_capacity(young_cap, old_cap),
                 mailbox: MailboxQueue::with_capacity(8),
                 monitors: Vec::new_in(OriginAlloc::new()),
@@ -1476,36 +1565,48 @@ impl Actor {
         self.hot.status
     }
 
+    /// Reads `X(idx)` from the saved register window; registers outside it are `nil`.
     #[inline(always)]
     pub fn reg(&self, idx: usize) -> RawWord {
-        if idx < 6 {
-            self.hot.x[idx]
-        } else {
-            self.exec.x_ext[idx - 6]
+        match self.hot.x.get(idx) {
+            Some(&w) => w,
+            None => self
+                .exec
+                .x_ext
+                .get(idx - INLINE_X_REGS)
+                .copied()
+                .unwrap_or(RawWord::nil()),
         }
     }
 
-    #[inline(always)]
+    /// Writes `X(idx)` between turns, widening the saved window to cover it.
+    #[inline]
     pub fn set_reg(&mut self, idx: usize, val: RawWord) {
-        if idx < 6 {
-            self.hot.x[idx] = val;
-        } else if idx < NUM_X_REGS {
-            self.exec.x_ext[idx - 6] = val;
+        if let Some(slot) = self.hot.x.get_mut(idx) {
+            *slot = val;
+        } else if idx < MAX_X_REGS {
+            self.reserve_x_regs(idx + 1);
+            if let Some(slot) = self.exec.x_ext.get_mut(idx - INLINE_X_REGS) {
+                *slot = val;
+            }
         }
     }
 
+    /// Registers in the saved window: `X0..X(window - 1)`.
     #[inline(always)]
-    pub fn load_reg_file(&self) -> [RawWord; NUM_X_REGS] {
-        let mut regs = [RawWord::nil(); NUM_X_REGS];
-        regs[..6].copy_from_slice(&self.hot.x);
-        regs[6..].copy_from_slice(&*self.exec.x_ext);
-        regs
+    pub fn x_window(&self) -> usize {
+        INLINE_X_REGS + self.exec.x_ext.len()
     }
 
-    #[inline(always)]
-    pub fn store_reg_file(&mut self, regs: &[RawWord; NUM_X_REGS]) {
-        self.hot.x.copy_from_slice(&regs[..6]);
-        self.exec.x_ext.copy_from_slice(&regs[6..]);
+    /// Widens the saved window to at least `window` registers (`nil`-filled).
+    pub fn reserve_x_regs(&mut self, window: usize) {
+        let window = window.min(MAX_X_REGS);
+        if window > self.x_window() {
+            let mut ext = Vec::with_capacity_in(window - INLINE_X_REGS, OriginAlloc::new());
+            ext.extend_from_slice(&self.exec.x_ext);
+            ext.resize(window - INLINE_X_REGS, RawWord::nil());
+            self.exec.x_ext = ext.into_boxed_slice();
+        }
     }
 
     /// Collects all live roots across `hot.x`, `exec.x_ext`, `mailbox`, `process_dict`, and `BeamHome` /
@@ -1530,9 +1631,10 @@ impl Actor {
         full_gc: bool,
         shrink_to_live: bool,
     ) -> MinorGcStats {
-        let mut roots: Vec<RawWord> = Vec::with_capacity(NUM_X_REGS + 16);
+        let window = self.x_window();
+        let mut roots: Vec<RawWord> = Vec::with_capacity(window + 16);
         roots.extend_from_slice(&self.hot.x);
-        roots.extend_from_slice(&*self.exec.x_ext);
+        roots.extend_from_slice(&self.exec.x_ext);
 
         let mbox_start = roots.len();
         self.exec
@@ -1573,8 +1675,10 @@ impl Actor {
             self.exec.heap.collect_minor(&mut roots, overflow)
         };
 
-        self.hot.x.copy_from_slice(&roots[..6]);
-        self.exec.x_ext.copy_from_slice(&roots[6..NUM_X_REGS]);
+        self.hot.x.copy_from_slice(&roots[..INLINE_X_REGS]);
+        self.exec
+            .x_ext
+            .copy_from_slice(&roots[INLINE_X_REGS..window]);
         self.exec
             .mailbox
             .write_back_live_roots(self.hot.msg_head, &roots[mbox_start..mbox_end]);

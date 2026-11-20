@@ -34,8 +34,8 @@ use crate::{
     BS_START_PC24_NO_FAIL, BS_START_PC24_RESUME, BifIC, BifSiteDesc, BsBinaryDesc, BsCreateBinDesc,
     BsCreateSegOp, BsGeneralDesc, BsGeneralOp, BsTailDesc, CodeModule, DisasmFunDesc, ExportIC,
     ExtCallDesc, FunLabelDesc, FuncJitSlot, FunctionDesc, ImportDesc, Insn, JumpTableDesc,
-    LambdaDesc, LineSpanEntry, MakeFunDesc, MapKeyIC, MapOpDesc, NO_FAIL_PC, NO_FAIL_PC24,
-    NUM_F_REGS, NUM_X_REGS, NativeRecordOp, Op16, Opcode, RecordDefDesc, RecvMarkerTable, Reg16,
+    LambdaDesc, LineSpanEntry, MAX_ARG, MAX_X_REGS, MakeFunDesc, MapKeyIC, MapOpDesc, NO_FAIL_PC,
+    NO_FAIL_PC24, NUM_F_REGS, NativeRecordOp, Op16, Opcode, RecordDefDesc, RecvMarkerTable, Reg16,
     TaggedTupleDesc, TupleBuildDesc, TypeTestKind, UpdateRecordDesc, alloc_code_slice,
     alloc_code_vec_with,
 };
@@ -52,6 +52,11 @@ pub enum BeamLoadError {
     RegOutOfRange {
         kind: &'static str,
         index: u32,
+    },
+    /// A function, call, or import arity above OTP's `MAX_ARG` (255).
+    ArityOutOfRange {
+        op: &'static str,
+        arity: u64,
     },
     LabelNotFound(u32),
     LiteralPoolOverflow,
@@ -552,6 +557,8 @@ struct LowerCtx<'a> {
     bs_creates: Vec<BsCreateBinDesc>,
     record_defs: Vec<RecordDefDesc>,
     native_record_ops: Vec<NativeRecordOp>,
+    /// Running [`CodeModule::x_regs_needed`] bound.
+    x_regs_needed: u32,
 }
 
 impl<'a> LowerCtx<'a> {
@@ -584,6 +591,7 @@ impl<'a> LowerCtx<'a> {
             bs_creates: Vec::new(),
             record_defs: Vec::new(),
             native_record_ops: Vec::new(),
+            x_regs_needed: 0,
         }
     }
 
@@ -656,6 +664,10 @@ impl<'a> LowerCtx<'a> {
             alloc_code_vec_with(ic_count, |i| MapKeyIC::new(self.map_key_ic_atoms[i]));
         let slot_len = functions.len().max(1);
         let func_jit_slots = alloc_code_vec_with(slot_len, |_| FuncJitSlot::new());
+        let x_regs_needed = functions
+            .iter()
+            .map(|fd| u32::from(fd.arity))
+            .fold(self.x_regs_needed, u32::max);
 
         CodeModule {
             name_atom: self.mod_atom,
@@ -704,6 +716,7 @@ impl<'a> LowerCtx<'a> {
             module_rx_entry_ptr: core::sync::atomic::AtomicU64::new(0),
             jit_keepalive: std::sync::OnceLock::new(),
             ic_count,
+            x_regs_needed,
         }
     }
 
@@ -772,7 +785,7 @@ impl<'a> LowerCtx<'a> {
     fn unwrap_reg(arg: &Operand, op_name: &'static str) -> Result<Reg16, BeamLoadError> {
         match arg {
             Operand::XReg(idx) => {
-                if (*idx as usize) >= NUM_X_REGS {
+                if (*idx as usize) >= MAX_X_REGS {
                     return Err(BeamLoadError::RegOutOfRange {
                         kind: "X",
                         index: *idx,
@@ -816,7 +829,7 @@ impl<'a> LowerCtx<'a> {
     ) -> Result<Op16, BeamLoadError> {
         match arg {
             Operand::XReg(idx) => {
-                if (*idx as usize) >= NUM_X_REGS {
+                if (*idx as usize) >= MAX_X_REGS {
                     return Err(BeamLoadError::RegOutOfRange {
                         kind: "X",
                         index: *idx,
@@ -1192,15 +1205,46 @@ impl<'a> LowerCtx<'a> {
         site_idx
     }
 
+    /// Raises `x_regs_needed` to cover every X register `args` names, plus the
+    /// argument registers an arity-carrying call reads (`apply` also reads the module
+    /// and function after its arguments, `call_fun` the fun).
+    fn note_x_regs(&mut self, op: &str, args: &[Operand]) {
+        fn scan(arg: &Operand, need: &mut u32) {
+            match arg {
+                Operand::XReg(idx) => *need = (*need).max(idx.saturating_add(1)),
+                Operand::TypedReg { reg, .. } => scan(reg, need),
+                Operand::List(items) => items.iter().for_each(|item| scan(item, need)),
+                _ => {}
+            }
+        }
+        let mut need = self.x_regs_needed;
+        args.iter().for_each(|arg| scan(arg, &mut need));
+        let (arity_pos, extra) = match op {
+            "call" | "call_only" | "call_last" | "call_ext" | "call_ext_only" | "call_ext_last" => {
+                (0, 0)
+            }
+            "apply" | "apply_last" => (0, 2),
+            "call_fun" => (0, 1),
+            "call_fun2" => (1, 0),
+            _ => (usize::MAX, 0),
+        };
+        if let Some(&Operand::U(arity)) = args.get(arity_pos) {
+            let implied = u32::try_from(arity.saturating_add(extra)).unwrap_or(u32::MAX);
+            need = need.max(implied);
+        }
+        self.x_regs_needed = need.min(MAX_X_REGS as u32);
+    }
+
     fn lower_one(&mut self, insn: &DisasmInsn, func_idx: u32) -> Result<(), BeamLoadError> {
         let op = insn.op.name;
         let args = &insn.args;
+        self.note_x_regs(op, args);
 
         match op {
             "label" | "line" | "executable_line" | "debug_line" | "int_code_end" => {}
 
             "func_info" => {
-                let arity = extract_u32(args.get(2), op, "arity")? as u8;
+                let arity = extract_arity(args.get(2), op)?;
                 self.insns
                     .push(Insn::pack_ri32(Opcode::BFuncInfo, arity, 0, func_idx));
             }
@@ -1284,7 +1328,7 @@ impl<'a> LowerCtx<'a> {
             }
 
             "call" => {
-                let arity = extract_u32(args.first(), op, "arity")? as u8;
+                let arity = extract_arity(args.first(), op)?;
                 let lbl = extract_label(args.get(1), op)?;
                 let target_pc = self.resolve_label(lbl)?;
                 self.insns
@@ -1292,7 +1336,7 @@ impl<'a> LowerCtx<'a> {
             }
 
             "call_only" => {
-                let arity = extract_u32(args.first(), op, "arity")? as u8;
+                let arity = extract_arity(args.first(), op)?;
                 let lbl = extract_label(args.get(1), op)?;
                 let target_pc = self.resolve_label(lbl)?;
                 self.insns
@@ -1300,7 +1344,7 @@ impl<'a> LowerCtx<'a> {
             }
 
             "call_last" => {
-                let arity = extract_u32(args.first(), op, "arity")? as u8;
+                let arity = extract_arity(args.first(), op)?;
                 let lbl = extract_label(args.get(1), op)?;
                 let dealloc = extract_u32(args.get(2), op, "dealloc")? as u16;
                 let target_pc = self.resolve_label(lbl)?;
@@ -1313,7 +1357,7 @@ impl<'a> LowerCtx<'a> {
             }
 
             "call_ext" | "call_ext_only" => {
-                let arity = extract_u32(args.first(), op, "arity")? as u8;
+                let arity = extract_arity(args.first(), op)?;
                 let (m, f, a) = self.extract_ext_func(args.get(1), op)?;
                 let ext_idx = self.intern_ext_call(m, f, a);
                 let code = if op == "call_ext" {
@@ -1325,7 +1369,7 @@ impl<'a> LowerCtx<'a> {
             }
 
             "call_ext_last" => {
-                let arity = extract_u32(args.first(), op, "arity")? as u8;
+                let arity = extract_arity(args.first(), op)?;
                 let (m, f, a) = self.extract_ext_func(args.get(1), op)?;
                 let dealloc = extract_u32(args.get(2), op, "dealloc")? as u16;
                 let ext_idx = self.intern_ext_call(m, f, a);
@@ -1795,43 +1839,27 @@ impl<'a> LowerCtx<'a> {
             }
 
             "call_fun" => {
-                let arity = extract_u32(args.first(), op, "arity")?;
-                if (arity as usize) >= NUM_X_REGS {
-                    return Err(BeamLoadError::RegOutOfRange {
-                        kind: "X",
-                        index: arity,
-                    });
-                }
-                let fun_op = Op16::x_reg(arity as u16);
-                self.insns.push(Insn::pack_rrr(
-                    Opcode::BCallFun,
-                    arity as u8,
-                    fun_op.0,
-                    0,
-                    0,
-                ));
+                let arity = extract_arity(args.first(), op)?;
+                let fun_op = Op16::x_reg(u16::from(arity));
+                self.insns
+                    .push(Insn::pack_rrr(Opcode::BCallFun, arity, fun_op.0, 0, 0));
             }
 
             "call_fun2" => {
-                let arity = extract_u32(args.get(1), op, "arity")?;
+                let arity = extract_arity(args.get(1), op)?;
                 let fun_op = self.lower_src_op(args.get(2), op)?;
-                self.insns.push(Insn::pack_rrr(
-                    Opcode::BCallFun,
-                    arity as u8,
-                    fun_op.0,
-                    0,
-                    0,
-                ));
+                self.insns
+                    .push(Insn::pack_rrr(Opcode::BCallFun, arity, fun_op.0, 0, 0));
             }
 
             "apply" => {
-                let arity = extract_u32(args.first(), op, "arity")? as u8;
+                let arity = extract_arity(args.first(), op)?;
                 self.insns
                     .push(Insn::pack_rrr(Opcode::BApply, arity, 0, 0, 0));
             }
 
             "apply_last" => {
-                let arity = extract_u32(args.first(), op, "arity")? as u8;
+                let arity = extract_arity(args.first(), op)?;
                 let dealloc = extract_u32(args.get(1), op, "dealloc")? as u16;
                 if dealloc > 0 {
                     self.insns
@@ -3092,7 +3120,10 @@ impl<'a> LowerCtx<'a> {
         };
         let m = self.atoms.intern(module.as_str());
         let f = self.atoms.intern(function.as_str());
-        let a = u8::try_from(*arity).unwrap_or(u8::MAX);
+        let a = u8::try_from(*arity).map_err(|_| BeamLoadError::ArityOutOfRange {
+            op,
+            arity: u64::from(*arity),
+        })?;
         Ok((m, f, a))
     }
 
@@ -3380,6 +3411,22 @@ fn extract_u32(
             u32::try_from(*v).map_err(|_| BeamLoadError::MalformedOperand { op, detail: field })
         }
         _ => Err(BeamLoadError::MalformedOperand { op, detail: field }),
+    }
+}
+
+// OTP's `MAX_ARG` is exactly the `u8` range the lowered instructions carry.
+const _: () = assert!(MAX_ARG == u8::MAX as usize);
+
+/// Reads an arity operand, rejecting one above OTP's `MAX_ARG` as OTP's loader does.
+fn extract_arity(arg: Option<&Operand>, op: &'static str) -> Result<u8, BeamLoadError> {
+    match arg {
+        Some(&Operand::U(arity)) => {
+            u8::try_from(arity).map_err(|_| BeamLoadError::ArityOutOfRange { op, arity })
+        }
+        _ => Err(BeamLoadError::MalformedOperand {
+            op,
+            detail: "arity",
+        }),
     }
 }
 

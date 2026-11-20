@@ -28,12 +28,12 @@ use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 
 use dreamvm_core_actor::{
-    Actor, ActorHot, ExecutionHome, LocalTimerWheel, TurnOutcome, TurnOutcomeView,
+    Actor, ActorHot, ExecutionHome, LocalTimerWheel, TurnOutcome, TurnOutcomeView, XRegFile,
 };
 use dreamvm_core_code::{
     BS_START_PC24_RESUME, CALL_FRAME_BEAM_MARKER, CLOSURE_FLAG_HAS_MOD_ID, CallFrame, CatchFrame,
     CatchKind, CodeModule, CodeServer, ExportIC, FAULT_BAD_INSN, FAULT_BAD_LITERAL, FAULT_BAD_PC,
-    FAULT_UNCAUGHT_EXCEPTION, Insn, JumpTableDesc, NO_FAIL_PC, NUM_F_REGS, NUM_X_REGS, Op16,
+    FAULT_UNCAUGHT_EXCEPTION, Insn, JumpTableDesc, MAX_X_REGS, NO_FAIL_PC, NUM_F_REGS, Op16,
     Opcode, Reg16, TypeTestKind,
 };
 use dreamvm_core_exec::beam_ops::BeamExecResult;
@@ -50,6 +50,7 @@ use dreamvm_core_word::{
 use crate::helpers::{
     JitHelperTable, JitKernelHooks, JitModView, JitRustEnv, JitTurnCtx, RAW_KIND_FAULT,
     RAW_KIND_MODULE_SWITCH, RAW_KIND_YIELD, SENTINEL_GUARD_FAIL, SENTINEL_JUMP_LOCAL_TAG,
+    SIZE_JIT_MOD_VIEW,
 };
 use crate::safe_loader::{SafeLoaderError, SealedNativeArtifact};
 
@@ -65,6 +66,7 @@ const OFF_CTX_SPACES: i32 = offset_of!(JitTurnCtx<'static, 'static>, space_ptrs)
 const OFF_CTX_Y_STACK_PTR: i32 = offset_of!(JitTurnCtx<'static, 'static>, y_stack_ptr) as i32;
 const OFF_CTX_Y_STACK_LEN: i32 = offset_of!(JitTurnCtx<'static, 'static>, y_stack_len) as i32;
 const OFF_CTX_X_EXT_PTR: i32 = offset_of!(JitTurnCtx<'static, 'static>, x_ext_ptr) as i32;
+const OFF_CTX_X_WINDOW: i32 = offset_of!(JitTurnCtx<'static, 'static>, x_window) as i32;
 const OFF_CTX_FREGS_PTR: i32 = offset_of!(JitTurnCtx<'static, 'static>, fregs_ptr) as i32;
 const OFF_CTX_IC_TABLE_PTR: i32 = offset_of!(JitTurnCtx<'static, 'static>, ic_table_ptr) as i32;
 const OFF_CTX_ROOT_LITS_PTR: i32 = offset_of!(JitTurnCtx<'static, 'static>, root_lits_ptr) as i32;
@@ -121,6 +123,7 @@ const SIZE_EXPORT_IC: i64 = core::mem::size_of::<ExportIC>() as i64;
 
 const OFF_MV_ROOT_LITS: i32 = offset_of!(JitModView, root_lits_ptr) as i32;
 const OFF_MV_EXPORT_ICS: i32 = offset_of!(JitModView, export_ics_ptr) as i32;
+const OFF_MV_X_REGS_NEEDED: i32 = offset_of!(JitModView, x_regs_needed) as i32;
 
 const SIZE_CALL_FRAME: i64 = core::mem::size_of::<CallFrame>() as i64;
 const OFF_CF_CALLER_MOD_ID: i32 = offset_of!(CallFrame, caller_mod_id) as i32;
@@ -813,7 +816,7 @@ impl<'m> LowerState<'m> {
     fn read_x(&self, bx: &mut FunctionBuilder<'_>, idx: usize) -> Value {
         if idx < 6 {
             bx.use_var(self.var_x[idx])
-        } else if idx < NUM_X_REGS {
+        } else if idx < MAX_X_REGS {
             let x_ext = bx.ins().load(
                 types::I64,
                 MemFlags::trusted(),
@@ -830,7 +833,7 @@ impl<'m> LowerState<'m> {
     fn write_x(&self, bx: &mut FunctionBuilder<'_>, idx: usize, val: Value) {
         if idx < 6 {
             bx.def_var(self.var_x[idx], val);
-        } else if idx < NUM_X_REGS {
+        } else if idx < MAX_X_REGS {
             let x_ext = bx.ins().load(
                 types::I64,
                 MemFlags::trusted(),
@@ -900,7 +903,7 @@ impl<'m> LowerState<'m> {
 
     fn read_op16(&self, bx: &mut FunctionBuilder<'_>, op: Op16) -> Value {
         match op.kind() {
-            Op16::KIND_X => self.read_x(bx, (op.payload_u16() as usize) & (NUM_X_REGS - 1)),
+            Op16::KIND_X => self.read_x(bx, (op.payload_u16() as usize) & (MAX_X_REGS - 1)),
             Op16::KIND_Y => self.read_y(bx, op.payload_u16() as usize),
             Op16::KIND_SMALL14 => {
                 let raw = RawWord::small(op.as_signed_i14()).0 as i64;
@@ -1371,8 +1374,28 @@ impl<'m> LowerState<'m> {
             self.val_ctx,
             OFF_CTX_MOD_VIEWS_PTR,
         );
-        let view_off = bx.ins().ishl_imm(target_mod64, 4);
+        let view_off = bx.ins().imul_imm(target_mod64, SIZE_JIT_MOD_VIEW as i64);
         let view_ptr = bx.ins().iadd(views_base, view_off);
+        // Entering the callee widens the live register window to cover its registers.
+        let target_x_need = bx.ins().load(
+            types::I64,
+            MemFlags::trusted(),
+            view_ptr,
+            OFF_MV_X_REGS_NEEDED,
+        );
+        let cur_x_window = bx.ins().load(
+            types::I64,
+            MemFlags::trusted(),
+            self.val_ctx,
+            OFF_CTX_X_WINDOW,
+        );
+        let next_x_window = bx.ins().umax(cur_x_window, target_x_need);
+        bx.ins().store(
+            MemFlags::trusted(),
+            next_x_window,
+            self.val_ctx,
+            OFF_CTX_X_WINDOW,
+        );
         let target_lits =
             bx.ins()
                 .load(types::I64, MemFlags::trusted(), view_ptr, OFF_MV_ROOT_LITS);
@@ -3642,7 +3665,7 @@ impl<'m> LowerState<'m> {
                     .filter(|(_, l)| {
                         (l.arity as usize) == call_arity
                             && (l.num_free as usize) <= 6
-                            && call_arity + (l.num_free as usize) <= NUM_X_REGS
+                            && call_arity + (l.num_free as usize) <= MAX_X_REGS
                     })
                     .map(|(idx, l)| (idx, l.num_free, l.entry_pc))
                     .collect();
@@ -4304,12 +4327,14 @@ impl JitEngine {
             beam.active_mod_id = start_mod_id;
         }
         actor.hot.pc = entry_pc;
+        actor.reserve_x_regs(args.len());
         for (i, &arg) in args.iter().enumerate() {
             actor.set_reg(i, arg);
         }
 
         let mut wheel = LocalTimerWheel::new(0);
         let mut outbox = Vec::new();
+        let mut xregs = XRegFile::new();
         let mut fregs = [0.0f64; NUM_F_REGS];
 
         for _ in 0..100_000 {
@@ -4346,13 +4371,12 @@ impl JitEngine {
                         let ExecutionHome::Beam(beam) = &mut actor.exec.home else {
                             unreachable!()
                         };
-                        let mut regs = [RawWord::nil(); NUM_X_REGS];
-                        regs[..6].copy_from_slice(&actor.hot.x);
-                        regs[6..].copy_from_slice(&*actor.exec.x_ext);
+                        let x_window = xregs.load(&actor.hot.x, &actor.exec.x_ext);
                         let mut active_id = beam.active_mod_id;
                         let mut env = InterpTurnEnv {
                             self_pid: actor.hot.pid,
-                            regs: &mut regs,
+                            regs: xregs.regs(),
+                            x_window,
                             fregs: &mut fregs,
                             pc: &mut actor.hot.pc,
                             reductions_left: &mut actor.hot.reds,
@@ -4374,9 +4398,9 @@ impl JitEngine {
                             outbox: &mut outbox,
                         };
                         let o = run_turn(&mut env);
+                        let x_window = env.x_window;
                         beam.active_mod_id = active_id;
-                        actor.hot.x.copy_from_slice(&regs[..6]);
-                        actor.exec.x_ext.copy_from_slice(&regs[6..]);
+                        xregs.save(x_window, &mut actor.hot.x, &mut actor.exec.x_ext);
                         actor.hot.young_top = actor.exec.heap.young_top as u32;
                         actor.hot.young_limit = if actor.exec.heap.needs_gc
                             || actor
@@ -4435,6 +4459,7 @@ impl JitEngine {
                         atoms: Some(atoms),
                         timer_wheel: &mut wheel,
                         outbox: &mut outbox,
+                        xregs: &mut xregs,
                         fregs: &mut fregs,
                         kernel: None,
                         callout_count: 0,
@@ -4525,6 +4550,7 @@ impl JitEngine {
                               cs: &CodeServer,
                               atoms: &AtomTable,
                               dir: &dreamvm_core_actor::PidSlotDirectory,
+                              xregs: &mut XRegFile,
                               fregs: &mut [f64; NUM_F_REGS],
                               timer_wheel: &mut LocalTimerWheel,
                               outbox: &mut Vec<dreamvm_core_actor::OutboundMsg>,
@@ -4563,13 +4589,12 @@ impl JitEngine {
                             let ExecutionHome::Beam(beam) = &mut actor.exec.home else {
                                 return TurnOutcome::fault(FAULT_BAD_PC);
                             };
-                            let mut regs = [RawWord::nil(); NUM_X_REGS];
-                            regs[..6].copy_from_slice(&actor.hot.x);
-                            regs[6..].copy_from_slice(&*actor.exec.x_ext);
+                            let x_window = xregs.load(&actor.hot.x, &actor.exec.x_ext);
                             let mut active_id = beam.active_mod_id;
                             let mut env = InterpTurnEnv {
                                 self_pid: actor.hot.pid,
-                                regs: &mut regs,
+                                regs: xregs.regs(),
+                                x_window,
                                 fregs,
                                 pc: &mut actor.hot.pc,
                                 reductions_left: &mut actor.hot.reds,
@@ -4606,6 +4631,7 @@ impl JitEngine {
                                 &mut env,
                                 Some(&mut kctx),
                             );
+                            let x_window = env.x_window;
                             *terminate_self = kctx.terminate_self;
                             beam.active_mod_id = active_id;
                             if let Some(cur_arc) = cs.get_arc_by_id(active_id)
@@ -4613,8 +4639,7 @@ impl JitEngine {
                             {
                                 beam.module = Arc::clone(cur_arc);
                             }
-                            actor.hot.x.copy_from_slice(&regs[..6]);
-                            actor.exec.x_ext.copy_from_slice(&regs[6..]);
+                            xregs.save(x_window, &mut actor.hot.x, &mut actor.exec.x_ext);
                             actor.hot.young_top = actor.exec.heap.young_top as u32;
                             actor.hot.y_top = beam.saved_words.len() as u32;
                             o
@@ -4672,6 +4697,7 @@ impl JitEngine {
                             atoms: Some(atoms),
                             timer_wheel,
                             outbox,
+                            xregs,
                             fregs,
                             kernel: Some(JitKernelHooks {
                                 dir,
@@ -4788,6 +4814,7 @@ impl SharedJitEngine {
                       cs: &CodeServer,
                       atoms: &AtomTable,
                       dir: &dreamvm_core_actor::PidSlotDirectory,
+                      xregs: &mut XRegFile,
                       fregs: &mut [f64; NUM_F_REGS],
                       timer_wheel: &mut LocalTimerWheel,
                       outbox: &mut Vec<dreamvm_core_actor::OutboundMsg>,
@@ -4826,13 +4853,12 @@ impl SharedJitEngine {
                                 let ExecutionHome::Beam(beam) = &mut actor.exec.home else {
                                     return TurnOutcome::fault(FAULT_BAD_PC);
                                 };
-                                let mut regs = [RawWord::nil(); NUM_X_REGS];
-                                regs[..6].copy_from_slice(&actor.hot.x);
-                                regs[6..].copy_from_slice(&*actor.exec.x_ext);
+                                let x_window = xregs.load(&actor.hot.x, &actor.exec.x_ext);
                                 let mut active_id = beam.active_mod_id;
                                 let mut env = InterpTurnEnv {
                                     self_pid: actor.hot.pid,
-                                    regs: &mut regs,
+                                    regs: xregs.regs(),
+                                    x_window,
                                     fregs,
                                     pc: &mut actor.hot.pc,
                                     reductions_left: &mut actor.hot.reds,
@@ -4869,6 +4895,7 @@ impl SharedJitEngine {
                                     &mut env,
                                     Some(&mut kctx),
                                 );
+                                let x_window = env.x_window;
                                 *terminate_self = kctx.terminate_self;
                                 beam.active_mod_id = active_id;
                                 if let Some(cur_arc) = cs.get_arc_by_id(active_id)
@@ -4876,8 +4903,7 @@ impl SharedJitEngine {
                                 {
                                     beam.module = Arc::clone(cur_arc);
                                 }
-                                actor.hot.x.copy_from_slice(&regs[..6]);
-                                actor.exec.x_ext.copy_from_slice(&regs[6..]);
+                                xregs.save(x_window, &mut actor.hot.x, &mut actor.exec.x_ext);
                                 actor.hot.young_top = actor.exec.heap.young_top as u32;
                                 actor.hot.y_top = beam.saved_words.len() as u32;
                                 o
@@ -4925,6 +4951,7 @@ impl SharedJitEngine {
                                 atoms: Some(atoms),
                                 timer_wheel,
                                 outbox,
+                                xregs,
                                 fregs,
                                 kernel: Some(JitKernelHooks {
                                     dir,

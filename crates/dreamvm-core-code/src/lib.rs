@@ -67,7 +67,12 @@ use dreamvm_core_word::{
     SPACE_LITERAL, TAG_HEADER, TAG_MASK,
 };
 
-pub const NUM_X_REGS: usize = 64;
+/// X registers BEAM code may address (OTP `MAX_REG`, `erl_vm.h`).
+pub const MAX_X_REGS: usize = 1024;
+/// Largest function arity (OTP `MAX_ARG`, `erl_vm.h`).
+pub const MAX_ARG: usize = 255;
+/// X registers a synthetic module may touch: its instructions carry `u8` register fields.
+pub const SYNTHETIC_X_REGS: u32 = 256;
 pub const NUM_F_REGS: usize = 16;
 pub const WAIT_FOREVER_MS: u32 = u32::MAX;
 pub const NO_FAIL_PC: u32 = u32::MAX;
@@ -1574,6 +1579,10 @@ pub struct CodeModule {
     pub module_rx_entry_ptr: AtomicU64,
     pub jit_keepalive: std::sync::OnceLock<Arc<dyn core::any::Any + Send + Sync>>,
     pub ic_count: usize,
+    /// Upper bound on the X registers this module's code reads or writes, including the
+    /// registers implied by function and call arities. A process entering the module keeps
+    /// at least this many registers live; it is at most [`MAX_X_REGS`].
+    pub x_regs_needed: u32,
 }
 
 impl CodeModule {
@@ -1657,6 +1666,7 @@ impl CodeModule {
             module_rx_entry_ptr: AtomicU64::new(0),
             jit_keepalive: std::sync::OnceLock::new(),
             ic_count,
+            x_regs_needed: SYNTHETIC_X_REGS,
         }
     }
 
@@ -1685,6 +1695,7 @@ impl CodeModule {
             export_ic_idx: 0,
             bif_ic_idx: 0,
         }]);
+        m.x_regs_needed = u32::from(arity);
         m
     }
 

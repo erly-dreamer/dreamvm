@@ -266,13 +266,9 @@ fn sequential_get_map_elements_matches_otp29() {
     );
 }
 
-/// KNOWN-RED: on a miss part-way through a multi-pair `get_map_elements`, OTP
-/// has already written the destinations of the earlier keys; DREAM's engines
-/// write nothing (`partial_miss(#{a => 1}, sentinel)` returns `sentinel`
-/// where OTP returns `1`). Owner: the `get_map_elements` handlers in
-/// `dreamvm-core-exec` and `dreamvm-core-jit`.
+/// On a miss part-way through a multi-pair `get_map_elements`, the destinations of the
+/// keys found before it are already written.
 #[test]
-#[ignore = "KNOWN-RED: get_map_elements does not publish earlier destinations before a later key misses"]
 fn partial_get_map_elements_publication_matches_otp29() {
     let cases = vec![
         case("partial_miss", "#{a => 1}, sentinel"),
@@ -286,12 +282,8 @@ fn partial_get_map_elements_publication_matches_otp29() {
     );
 }
 
-/// KNOWN-RED: the loader rejects any X register above 63
-/// (`RegOutOfRange { kind: "X", index: 64 }`), where OTP allows 1024. Owner:
-/// `NUM_X_REGS` in `dreamvm-core-actor` and the register files of
-/// `dreamvm-core-exec` and `dreamvm-core-jit`.
+/// A 64-key `get_map_elements` whose destinations reach `X64`.
 #[test]
-#[ignore = "KNOWN-RED: X registers above 63 are rejected at load time (OTP allows 1024)"]
 fn wide_get_map_elements_matches_otp29() {
     let full = map64(None);
     let missing_last = map64(Some(63));
@@ -322,10 +314,9 @@ fn put_record_construction_and_update_match_otp29() {
     assert_matches_otp("put_record_test", "put_record_test.erl", &cases);
 }
 
-/// KNOWN-RED: every Erlang function of arity 65 or more fails to load; see
-/// `wide_get_map_elements_matches_otp29` for the owner.
+/// Functions of arity 100 (argument passing, local and remote calls) and `apply` beyond
+/// the 255-argument limit.
 #[test]
-#[ignore = "KNOWN-RED: functions of arity above 64 are rejected at load time (OTP allows 255)"]
 fn arity_above_the_x_register_file_matches_otp29() {
     let ones: Vec<String> = (1..=100).map(|n| n.to_string()).collect();
     let args = ones.join(", ");
@@ -334,6 +325,11 @@ fn arity_above_the_x_register_file_matches_otp29() {
         case("pass", &args),
         case("last", &args),
         case("call_through", ""),
+        case("apply_beyond_max_arg", "255"),
+        case("apply_beyond_max_arg", "256"),
+        case("apply_beyond_max_arg", "1022"),
+        case("apply_beyond_max_arg", "1023"),
+        case("apply_beyond_max_arg", "1024"),
     ];
     assert_matches_otp("high_arity", "high_arity.erl", &cases);
 }

@@ -16,7 +16,10 @@ execution across all five polyglot Rust process homes (`polyglot`) with
 
 - **Single-loop bytecode interpreter (`interp`, `beam_ops`).** Executes
   `BytecodeStream` (`Insn(u64)`) over `InterpTurnEnv`, keeping hot state local
-  and returning 16-byte `TurnOutcome` in `(rax, rdx)`. Implements OTP 29
+  and returning 16-byte `TurnOutcome` in `(rax, rdx)`. X registers live in the
+  scheduler's `XRegFile`; `InterpTurnEnv::x_window` is widened to the
+  loader-computed `CodeModule::x_regs_needed` of every module the turn enters,
+  and bounds GC roots and the registers the turn saves. Implements OTP 29
   arithmetic (including `BigInt` promotion), bitwise ops, tuples, lists,
   `FlatMap`/`HAMT` access and updates, native records, closures
   (`make_fun3`/`call_fun`), `ExportIC` cross-module calls, `BifIC` core and

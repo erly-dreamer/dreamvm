@@ -19,7 +19,11 @@ and `pending` `on_load` module lifecycles inside `CodeServer`.
   `KeyTuple`, `HAMT` for `> 32` keys, native records, and external fun
   descriptors) directly into `SPACE_LITERAL` with zero per-turn deserialization.
   `beamfile_module_md5` validates executable framing and `Recs`/`DbgB` chunks
-  for `erts_internal:beamfile_module_md5/1`.
+  for `erts_internal:beamfile_module_md5/1`. Like OTP's loader it admits X
+  registers below `MAX_X_REGS` (`1024`, OTP `MAX_REG`) and arities up to
+  `MAX_ARG` (`255`), and it records each module's `x_regs_needed`: the
+  registers its code and arities can touch, which bounds the live register
+  window of a process running it.
 - **Runtime bundles, code search paths, and OTP boot scripts (`bundle`).**
   Owns `CodePath`, `CodePathSources`, `RuntimeBundle`, `RuntimeProfile`,
   `ApplicationBundle`, `EmbeddedApplication`, `EmbeddedArchive`, `.ez` archive

@@ -917,7 +917,7 @@ pub fn try_eval_trace_or_reg_bif<'code>(
                 .as_deref()
                 != Some("minor");
             run_gc_with_trace(env, Some(kctx), is_major, |e| {
-                e.regs.fill(RawWord::nil());
+                e.live_x_regs().fill(RawWord::nil());
                 if is_major {
                     gc_turn_roots_full(e, 0, true);
                 } else {

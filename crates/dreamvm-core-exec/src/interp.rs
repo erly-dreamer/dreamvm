@@ -18,7 +18,7 @@ use dreamvm_core_code::{
     CALL_FRAME_BEAM_MARKER, CallFrame, CatchFrame, CatchKind, CodeModule, CodeServer, ExportLookup,
     FAULT_BAD_ARITH, FAULT_BAD_BS_MATCH, FAULT_BAD_CALL_FRAME, FAULT_BAD_INSN,
     FAULT_BAD_JUMP_TABLE, FAULT_BAD_LITERAL, FAULT_BAD_MAP_GET, FAULT_BAD_PC, FAULT_BAD_TUPLE_ELEM,
-    FAULT_MAX_HEAP_KILLED, FAULT_UNIMPLEMENTED_BEAM_OP, Insn, NO_FAIL_PC, NUM_F_REGS, NUM_X_REGS,
+    FAULT_MAX_HEAP_KILLED, FAULT_UNIMPLEMENTED_BEAM_OP, Insn, MAX_X_REGS, NO_FAIL_PC, NUM_F_REGS,
     Opcode, Reg16, TypeTestKind, WAIT_FOREVER_MS,
 };
 use dreamvm_core_heap::flatmap::map_get_atom;
@@ -47,7 +47,11 @@ use crate::cluster::{KernelTurnCtx, emit_beam_send, flush_self_turn_signals};
 /// Mutable state view passed into `run_turn`.
 pub struct InterpTurnEnv<'a, 'code> {
     pub self_pid: RawWord,
-    pub regs: &'a mut [RawWord; NUM_X_REGS],
+    /// The scheduler's X register file ([`dreamvm_core_actor::XRegFile`]).
+    pub regs: &'a mut [RawWord; MAX_X_REGS],
+    /// Live register window `X0..X(x_window - 1)`: the registers GC scans and the turn
+    /// saves. Everything above it is `nil`. It covers every module the turn has entered.
+    pub x_window: usize,
     pub fregs: &'a mut [f64; NUM_F_REGS],
     pub pc: &'a mut u32,
     pub reductions_left: &'a mut u32,
@@ -69,11 +73,43 @@ pub struct InterpTurnEnv<'a, 'code> {
     pub outbox: &'a mut Vec<OutboundMsg>,
 }
 
+impl<'code> InterpTurnEnv<'_, 'code> {
+    /// Makes `module` the running module, widening the live window to cover its registers.
+    #[inline(always)]
+    pub fn enter_module(&mut self, module: &'code CodeModule) {
+        self.module = module;
+        self.reserve_x_regs(module.x_regs_needed as usize);
+    }
+
+    /// Widens the live window to at least `n` registers. Registers above the old window
+    /// are already `nil`, so nothing is cleared.
+    #[inline(always)]
+    pub fn reserve_x_regs(&mut self, n: usize) {
+        self.x_window = self.x_window.max(n.min(MAX_X_REGS));
+    }
+
+    /// The live register window.
+    #[inline(always)]
+    pub fn live_x_regs(&mut self) -> &mut [RawWord] {
+        let window = self.x_window.min(MAX_X_REGS);
+        &mut self.regs[..window]
+    }
+
+    /// Clears every live register from `X(keep)` up (`erlang:hibernate`, GC with a live count).
+    #[inline]
+    pub fn clear_x_regs_from(&mut self, keep: usize) {
+        let window = self.x_window.min(MAX_X_REGS);
+        if let Some(dead) = self.regs.get_mut(keep..window) {
+            dead.fill(RawWord::nil());
+        }
+    }
+}
+
 /// Fast single-instruction step probe used to verify `(rax, rdx)` `TurnOutcome` return
 /// with zero `sret` spills and zero `panic_bounds_check` calls.
 #[inline(always)]
 pub fn step_fast_insn(
-    regs: &mut [RawWord; NUM_X_REGS],
+    regs: &mut [RawWord; MAX_X_REGS],
     pc: &mut u32,
     insns: &[Insn],
 ) -> TurnOutcome {
@@ -121,6 +157,7 @@ pub fn run_turn_with_kernel(
 ) -> TurnOutcome {
     let mut pc = *env.pc as usize;
     let mut reds = *env.reductions_left;
+    env.reserve_x_regs(env.module.x_regs_needed as usize);
     let _ = env.module.note_warmup_call(pc as u32);
 
     loop {
@@ -237,7 +274,7 @@ pub fn run_turn_with_kernel(
             }
             x if x == Opcode::CallLocal as u8 => {
                 let ret_dst = insn.a() as u8;
-                let save_count = (insn.b_u8() as usize).min(NUM_X_REGS);
+                let save_count = insn.b_u8() as usize;
                 let base = env.saved_words.len() as u32;
                 env.saved_words.extend_from_slice(&env.regs[..save_count]);
                 env.call_frames.push(CallFrame {
@@ -254,7 +291,7 @@ pub fn run_turn_with_kernel(
                 let ret_val = env.regs[insn.a()];
                 if let Some(frame) = env.call_frames.pop() {
                     let base = frame.saved_base as usize;
-                    let count = (frame.saved_count as usize).min(NUM_X_REGS);
+                    let count = frame.saved_count as usize;
                     let Some(saved) = env.saved_words.get(base..base + count) else {
                         return TurnOutcome::fault(FAULT_BAD_CALL_FRAME);
                     };
@@ -676,7 +713,7 @@ pub fn run_turn_with_kernel(
             x if x == Opcode::BAllocate as u8 => {
                 let stack_need = insn.a16() as usize;
                 let heap_need = insn.b16() as usize;
-                let live = (insn.c16() as usize).min(NUM_X_REGS);
+                let live = insn.c16() as usize;
                 if stack_need > 0 {
                     let new_len = env.saved_words.len() + stack_need;
                     env.saved_words.resize(new_len, RawWord::nil());
@@ -684,7 +721,7 @@ pub fn run_turn_with_kernel(
                 if (heap_need > 0 && env.heap.young_top + heap_need > env.heap.young.len())
                     || env.heap.needs_gc
                 {
-                    env.regs[live..].fill(RawWord::nil());
+                    env.clear_x_regs_from(live);
                     gc_turn_roots(env, None, heap_need);
                 }
                 if exceeds_max_heap_kill(env) {
@@ -702,11 +739,11 @@ pub fn run_turn_with_kernel(
             }
             x if x == Opcode::BTestHeap as u8 => {
                 let heap_need = insn.a16() as usize;
-                let live = (insn.b16() as usize).min(NUM_X_REGS);
+                let live = insn.b16() as usize;
                 if (heap_need > 0 && env.heap.young_top + heap_need > env.heap.young.len())
                     || env.heap.needs_gc
                 {
-                    env.regs[live..].fill(RawWord::nil());
+                    env.clear_x_regs_from(live);
                     gc_turn_roots(env, None, heap_need);
                 }
                 if exceeds_max_heap_kill(env) {
@@ -880,7 +917,7 @@ pub fn run_turn_with_kernel(
                         && let Some(cs) = env.code_server
                         && let Some(next_mod) = cs.get_by_id(target_mod_id)
                     {
-                        env.module = next_mod;
+                        env.enter_module(next_mod);
                         *env.active_mod_id = target_mod_id;
                     }
                     let _ = env.module.note_warmup_call(entry_pc);
@@ -917,7 +954,7 @@ pub fn run_turn_with_kernel(
                 if let Some(frame) = env.call_frames.pop() {
                     if frame.ret_dst != CALL_FRAME_BEAM_MARKER {
                         let base = frame.saved_base as usize;
-                        let count = (frame.saved_count as usize).min(NUM_X_REGS);
+                        let count = frame.saved_count as usize;
                         let Some(saved) = env.saved_words.get(base..base + count) else {
                             return TurnOutcome::fault(FAULT_BAD_CALL_FRAME);
                         };
@@ -929,7 +966,7 @@ pub fn run_turn_with_kernel(
                         && let Some(cs) = env.code_server
                         && let Some(caller_mod) = cs.get_by_id(frame.caller_mod_id)
                     {
-                        env.module = caller_mod;
+                        env.enter_module(caller_mod);
                         *env.active_mod_id = frame.caller_mod_id;
                     }
                     pc = frame.ret_pc as usize;
@@ -1822,8 +1859,9 @@ fn gc_turn_roots_impl(
         return;
     }
 
-    let mut roots = Vec::with_capacity(NUM_X_REGS + env.saved_words.len() + 16);
-    roots.extend_from_slice(env.regs);
+    let window = env.x_window.min(MAX_X_REGS);
+    let mut roots = Vec::with_capacity(window + env.saved_words.len() + 16);
+    roots.extend_from_slice(&env.regs[..window]);
     roots.extend_from_slice(env.saved_words);
     let mb_start = roots.len();
     env.mailbox.push_live_roots(*env.msg_head, &mut roots);
@@ -1854,9 +1892,8 @@ fn gc_turn_roots_impl(
         env.heap.collect_minor(&mut roots, overflow);
     }
 
-    env.regs.copy_from_slice(&roots[..NUM_X_REGS]);
-    env.saved_words
-        .copy_from_slice(&roots[NUM_X_REGS..mb_start]);
+    env.regs[..window].copy_from_slice(&roots[..window]);
+    env.saved_words.copy_from_slice(&roots[window..mb_start]);
     env.mailbox
         .write_back_live_roots(*env.msg_head, &roots[mb_start..mb_end]);
     if let Some(cold) = env.cold_suspended.as_mut() {

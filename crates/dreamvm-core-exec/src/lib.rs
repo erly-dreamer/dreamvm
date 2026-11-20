@@ -35,7 +35,7 @@ use dreamvm_core_bif::{
     BifCtx, BifRet, BifVal, bif_bs_get_u32_be, bif_hd, bif_ok_tuple, bif_sub_binary_slice,
     bif_update_map_exact, bif_ws_mask_xor4,
 };
-use dreamvm_core_code::{Insn, NUM_X_REGS};
+use dreamvm_core_code::{Insn, MAX_X_REGS};
 use dreamvm_core_heap::binary::{pack_bytes_be_into_slice, sub_binary_from_borrowed_subslice};
 use dreamvm_core_heap::ets::EtsShard;
 use dreamvm_core_heap::flatmap::map_get_atom;
@@ -116,7 +116,7 @@ pub fn asm_probe_timer_cancel(wheel: &mut LocalTimerWheel, token: TimerToken) ->
 
 #[inline(never)]
 pub fn asm_probe_interp_step_outcome(
-    regs: &mut [RawWord; NUM_X_REGS],
+    regs: &mut [RawWord; MAX_X_REGS],
     pc: &mut u32,
     insns: &[Insn],
 ) -> TurnOutcome {

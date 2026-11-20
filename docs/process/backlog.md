@@ -69,20 +69,16 @@ instrumentation in the executors. The ignored `planned_*` tests in
 `dream_erl_debugger_diff`, `dream_code_get_debug_info_diff`, and
 `dream_debugger_inspection_diff` are the acceptance tests.
 
-### Raise the X-register limit and fix three known-red divergences
+### Record off-heap message queue data and spawn with more than 255 arguments
 
-Four ignored differentials against the pinned OTP name these divergences:
-
-- Every function of arity 65 or more fails to load (`RegOutOfRange` for X63
-  and above) because `NUM_X_REGS` is 64; OTP allows arity 255 and 1024 X
-  registers (`arity_above_the_x_register_file_matches_otp29`,
-  `wide_get_map_elements_matches_otp29` in `dreamvm-core-jit`).
-- A multi-pair `get_map_elements` that misses a later key writes none of the
-  earlier destinations; OTP has already written them
-  (`partial_get_map_elements_publication_matches_otp29`).
 - `process_flag(message_queue_data, off_heap)` is not recorded and
   `process_info(Pid, message_queue_data)` raises `badarg`
-  (`off_heap_mailbox_matches_pinned_otp`).
+  (`off_heap_mailbox_matches_pinned_otp`, ignored as known-red).
+- `spawn/3,4`, `spawn_link`, `spawn_monitor` and `spawn_opt` with an argument
+  list longer than OTP's `MAX_ARG` (255) raise `badarg`. OTP creates the
+  process, which then exits with `undef` because no function has that arity.
+  `erlang:apply/2,3` already matches OTP (`undef`, `badarity`, or
+  `system_limit` from 1023 arguments).
 
 ### Make process tracing deliver events, then trace to ports and sessions
 

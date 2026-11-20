@@ -5,15 +5,14 @@
 //! Pre-Callout Sync (`08-cranelift-full-coverage-jit-spec.md` §2.5).
 
 use dreamvm_core_actor::{
-    ActorColdExec, ActorHot, DetachedTerm, ExecutionHome, LocalTimerWheel, OutboundMsg,
-    PidSlotDirectory, TurnKind, TurnOutcome,
+    ActorColdExec, ActorHot, DetachedTerm, ExecutionHome, INLINE_X_REGS, LocalTimerWheel,
+    OutboundMsg, PidSlotDirectory, TurnKind, TurnOutcome, XRegFile,
 };
 use dreamvm_core_code::{
     CALL_FRAME_BEAM_MARKER, CallFrame, CatchFrame, CatchKind, CodeModule, CodeServer, ExportIC,
     ExportLookup, FAULT_BAD_ARITH, FAULT_BAD_BS_MATCH, FAULT_BAD_CALL_FRAME, FAULT_BAD_INSN,
     FAULT_BAD_JUMP_TABLE, FAULT_BAD_MAP_GET, FAULT_MAX_HEAP_KILLED, FAULT_UNIMPLEMENTED_BEAM_OP,
-    Insn, NO_FAIL_PC, NUM_F_REGS, NUM_X_REGS, Opcode, Reg16, TypeTestKind,
-    pack_on_load_trap_payload,
+    Insn, NO_FAIL_PC, NUM_F_REGS, Opcode, Reg16, TypeTestKind, pack_on_load_trap_payload,
 };
 use dreamvm_core_exec::beam_ops::{
     alloc_float_gc, alloc_tuple_gc, cmp_terms, dispatch_mfa_dynamic_with_kernel,
@@ -136,16 +135,19 @@ pub static JIT_HELPERS: JitHelperTable = JitHelperTable {
     cache_refc_bin: rt_cache_refc_bin,
 };
 
-/// 16-byte per-module pointer pair enabling zero-callout `JitTurnCtx` switching across
-/// direct native-to-native `ExportIC` calls (`mod_views_ptr + (target_mod_id << 4)`).
+/// Per-module view enabling zero-callout `JitTurnCtx` switching across direct
+/// native-to-native `ExportIC` calls (`mod_views_ptr + target_mod_id * 24`).
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct JitModView {
     pub root_lits_ptr: *const RawWord,
     pub export_ics_ptr: *const ExportIC,
+    /// The module's `CodeModule::x_regs_needed`: entering it widens `JitTurnCtx::x_window`.
+    pub x_regs_needed: u64,
 }
 
-const _: () = assert!(core::mem::size_of::<JitModView>() == 16);
+pub const SIZE_JIT_MOD_VIEW: usize = core::mem::size_of::<JitModView>();
+const _: () = assert!(SIZE_JIT_MOD_VIEW == 24);
 
 const CALL_FRAME_SLACK: usize = 32;
 const CATCH_FRAME_SLACK: usize = 16;
@@ -183,6 +185,9 @@ pub struct JitRustEnv<'turn, 'code> {
     pub atoms: Option<&'code AtomTable>,
     pub timer_wheel: &'turn mut LocalTimerWheel,
     pub outbox: &'turn mut Vec<OutboundMsg>,
+    /// The scheduler's X register file. Native code addresses `X6..` in it directly;
+    /// `X0..X5` stay in `ActorHot::x`.
+    pub xregs: &'turn mut XRegFile,
     pub fregs: &'turn mut [f64; NUM_F_REGS],
     pub kernel: Option<JitKernelHooks<'turn>>,
     pub callout_count: u64,
@@ -197,7 +202,10 @@ pub struct JitTurnCtx<'turn, 'code> {
     pub space_ptrs: [*const RawWord; 4],
     pub y_stack_ptr: *mut RawWord,
     pub y_stack_len: usize,
+    /// `X6` of the scheduler's [`XRegFile`].
     pub x_ext_ptr: *mut RawWord,
+    /// Live register window (`InterpTurnEnv::x_window`), widened on every module entry.
+    pub x_window: u64,
     pub fregs_ptr: *mut f64,
     pub ic_table_ptr: *mut u32,
     pub root_lits_ptr: *const RawWord,
@@ -250,6 +258,10 @@ std::thread_local! {
 impl Drop for JitTurnCtx<'_, '_> {
     #[inline]
     fn drop(&mut self) {
+        // Saves `X6..` and leaves the scheduler's file `nil` above `X5` for the next process.
+        self.rust_env
+            .xregs
+            .save_ext(self.x_window as usize, &mut self.rust_env.exec.x_ext);
         if self.mod_views_storage.capacity() > 0 {
             let views = core::mem::take(&mut self.mod_views_storage);
             let view_stamp = self.cache_view_stamp;
@@ -287,11 +299,13 @@ impl<'turn, 'code> JitTurnCtx<'turn, 'code> {
                         mod_views_storage.push(JitModView {
                             root_lits_ptr: m.root_literals.as_ptr(),
                             export_ics_ptr: m.export_ics.as_ptr(),
+                            x_regs_needed: u64::from(m.x_regs_needed),
                         });
                     } else {
                         mod_views_storage.push(JitModView {
                             root_lits_ptr: core::ptr::null(),
                             export_ics_ptr: core::ptr::null(),
+                            x_regs_needed: 0,
                         });
                     }
                 }
@@ -302,11 +316,13 @@ impl<'turn, 'code> JitTurnCtx<'turn, 'code> {
         }
         let init_mod_id = rust_env.active_mod_id;
         let has_cs = u32::from(rust_env.code_server.is_some());
+        let x_window = rust_env.xregs.load_ext(&rust_env.exec.x_ext) as u64;
         let mut ctx = Self {
             space_ptrs: [core::ptr::null(); 4],
             y_stack_ptr: core::ptr::null_mut(),
             y_stack_len: 0,
             x_ext_ptr: core::ptr::null_mut(),
+            x_window,
             fregs_ptr: core::ptr::null_mut(),
             ic_table_ptr: core::ptr::null_mut(),
             root_lits_ptr: core::ptr::null(),
@@ -345,6 +361,14 @@ impl<'turn, 'code> JitTurnCtx<'turn, 'code> {
         ctx
     }
 
+    /// Widens the live register window to cover the running module.
+    #[inline(always)]
+    fn reserve_module_x_regs(&mut self) {
+        self.x_window = self
+            .x_window
+            .max(u64::from(self.rust_env.module.x_regs_needed));
+    }
+
     /// Commits native-side `active_mod_id`, `call_depth`, `catch_depth`, `y_top`, and `young_top`
     /// back into safe `BeamHome` `Vec` lengths before running any Rust helper or exiting the turn.
     #[inline]
@@ -355,6 +379,7 @@ impl<'turn, 'code> JitTurnCtx<'turn, 'code> {
         {
             self.rust_env.module = m;
         }
+        self.reserve_module_x_regs();
         self.rust_env.exec.heap.young_top = actor.young_top as usize;
         if let ExecutionHome::Beam(beam) = &mut self.rust_env.exec.home {
             beam.active_mod_id = self.active_mod_id;
@@ -388,7 +413,8 @@ impl<'turn, 'code> JitTurnCtx<'turn, 'code> {
         let old_ptr = self.rust_env.exec.heap.old.as_ptr();
         let lit_ptr = self.rust_env.exec.heap.lit.as_ptr();
         self.space_ptrs = [young_ptr, old_ptr, lit_ptr, young_ptr];
-        self.x_ext_ptr = self.rust_env.exec.x_ext.as_mut_ptr();
+        self.reserve_module_x_regs();
+        self.x_ext_ptr = self.rust_env.xregs.regs()[INLINE_X_REGS..].as_mut_ptr();
         self.fregs_ptr = self.rust_env.fregs.as_mut_ptr();
         self.root_lits_ptr = self.rust_env.module.root_literals.as_ptr();
         self.export_ics_ptr = self.rust_env.module.export_ics.as_ptr();
@@ -463,7 +489,7 @@ impl<'turn, 'code> JitTurnCtx<'turn, 'code> {
 }
 
 /// Opens a synchronized `InterpTurnEnv` over `(actor, ctx)`, runs `f`, writes back
-/// `actor.x`, `exec.x_ext`, `actor.young_top`, `actor.young_limit`, `actor.y_top`, and
+/// `actor.x`, `ctx.x_window`, `actor.young_top`, `actor.young_limit`, `actor.y_top`, and
 /// refreshes `ctx`'s raw pointers before returning to native JIT code.
 fn with_synced_env<R>(
     actor: &mut ActorHot,
@@ -477,14 +503,14 @@ fn with_synced_env<R>(
             unreachable!("JIT requires Beam execution home");
         };
 
-        let mut regs = [RawWord::nil(); NUM_X_REGS];
-        regs[..6].copy_from_slice(&actor.x);
-        regs[6..].copy_from_slice(&*ctx.rust_env.exec.x_ext);
+        let regs = ctx.rust_env.xregs.regs();
+        regs[..INLINE_X_REGS].copy_from_slice(&actor.x);
 
         let mut active_id = ctx.active_mod_id;
         let mut env = InterpTurnEnv {
             self_pid: actor.pid,
-            regs: &mut regs,
+            regs,
+            x_window: ctx.x_window as usize,
             fregs: ctx.rust_env.fregs,
             pc: &mut actor.pc,
             reductions_left: &mut actor.reds,
@@ -527,12 +553,12 @@ fn with_synced_env<R>(
             f(&mut env, None)
         };
         ctx.rust_env.module = env.module;
+        ctx.x_window = env.x_window as u64;
+        actor.x.copy_from_slice(&env.regs[..INLINE_X_REGS]);
         ctx.rust_env.active_mod_id = active_id;
         ctx.active_mod_id = active_id;
         ctx.call_depth = beam.call_frames.len() as u32;
         ctx.catch_depth = beam.catch_frames.len() as u32;
-        actor.x.copy_from_slice(&regs[..6]);
-        ctx.rust_env.exec.x_ext.copy_from_slice(&regs[6..]);
         actor.young_top = ctx.rust_env.exec.heap.young_top as u32;
         let force_slow = ctx.rust_env.exec.heap.needs_gc
             || ctx
@@ -582,8 +608,7 @@ pub extern "C" fn rt_gc_alloc(
 ) -> u64 {
     let killed = with_synced_env(actor, ctx, |env, _| {
         if live_plus_one > 0 {
-            let live = ((live_plus_one - 1) as usize).min(NUM_X_REGS);
-            env.regs[live..].fill(RawWord::nil());
+            env.clear_x_regs_from((live_plus_one - 1) as usize);
         }
         let hn = need_words as usize;
         if (hn > 0 && env.heap.young_top + hn > env.heap.young.len()) || env.heap.needs_gc {
@@ -615,8 +640,7 @@ pub extern "C" fn rt_allocate_stack_heap(
         }
         if (hn > 0 && env.heap.young_top + hn > env.heap.young.len()) || env.heap.needs_gc {
             if live_plus_one > 0 {
-                let live = ((live_plus_one - 1) as usize).min(NUM_X_REGS);
-                env.regs[live..].fill(RawWord::nil());
+                env.clear_x_regs_from((live_plus_one - 1) as usize);
             }
             gc_turn_roots(env, None, hn);
         }
@@ -680,7 +704,7 @@ pub extern "C" fn rt_pop_beam_frame(
         // Synthetic `CallLocal` frame: restore `saved_count` X registers from `saved_words`.
         let ok = with_synced_env(actor, ctx, |env, _| {
             let base = frame.saved_base as usize;
-            let count = (frame.saved_count as usize).min(NUM_X_REGS);
+            let count = frame.saved_count as usize;
             let Some(saved) = env.saved_words.get(base..base + count) else {
                 return false;
             };
@@ -737,8 +761,8 @@ pub extern "C" fn rt_call_ext(
     }
 
     // Fast path for non-tail `BCallExt` hitting a cached `CoreBifRegistry` slot (`arity <= 6`,
-    // no trace/max-heap gates): executes directly over `actor.x[..arity]` without copying
-    // `x_ext` (`928 B`) or resizing `call_frames`/`catch_frames`/`saved_words`!
+    // no trace/max-heap gates): executes directly over `actor.x[..arity]` without syncing
+    // the register file or resizing `call_frames`/`catch_frames`/`saved_words`!
     if !is_tail
         && actor.gates == 0
         && ctx
@@ -908,7 +932,7 @@ pub extern "C" fn rt_call_ext(
                     && let Some(cs) = env.code_server
                     && let Some(next_mod) = cs.get_by_id(target_mod_id)
                 {
-                    env.module = next_mod;
+                    env.enter_module(next_mod);
                     *env.active_mod_id = target_mod_id;
                 }
                 *env.reductions_left = env.reductions_left.saturating_sub(1);
@@ -1489,7 +1513,7 @@ pub extern "C" fn rt_exec_complex(
             }
             x if x == Opcode::CallLocal as u8 => {
                 let ret_dst = insn.a() as u8;
-                let save_count = (insn.b_u8() as usize).min(NUM_X_REGS);
+                let save_count = insn.b_u8() as usize;
                 let base = env.saved_words.len() as u32;
                 env.saved_words.extend_from_slice(&env.regs[..save_count]);
                 env.call_frames.push(CallFrame {

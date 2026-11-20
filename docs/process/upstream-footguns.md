@@ -1196,3 +1196,27 @@ implementer, and include the audit question, mechanism, mitigation, and test.
   `crates/dreamvm-sched/src/selected_tracer_callback.rs`, and
   `crates/dreamvm-cli/tests/dream_trace_meta_diff.rs`.
 
+
+## Partial writes from a multi-key `get_map_elements`
+
+- **Audit:** does a hand-assembled multi-key `get_map_elements` that misses a
+  key rely on which earlier destinations were already written?
+- **Mechanism:** OTP writes each destination as soon as its key is found and
+  branches to the fail label at the first missing key, so the destinations of
+  keys found before the miss stay written. The loader first sorts the keys
+  (`map_key_sort`), and the walk order then depends on the engine: the
+  emulator (`i_get_map_elements` in `map_instrs.tab`) and the JIT's generic
+  path (`beam_jit_get_map_elements`) walk the sorted keys forward, while the
+  x86 JIT's inline path (a flat map and fewer than eight immediate keys) walks
+  them backward. Which keys count as "before the miss" can therefore differ
+  between OTP flavors. The OTP compiler emits one key per instruction, so
+  only hand-assembled `.S` code can observe this.
+- **Mitigation:** DREAM's engines read the map and keys once, walk the keys in
+  instruction order, and publish every destination found before the first
+  miss. The pinned x86 JIT `erl` is the oracle for the differential case.
+- **Authority:** pinned OTP 29.0.5 `erts/emulator/beam/emu/map_instrs.tab`,
+  `beam/jit/beam_jit_common.cpp` (`beam_jit_get_map_elements`),
+  `beam/jit/x86/instr_map.cpp` (`emit_i_get_map_elements`), and
+  `beam/beam_transform_helpers.c` (`beam_load_map_key_sort`).
+- **Test:** `partial_get_map_elements_publication_matches_otp29` in
+  `crates/dreamvm-core-jit/tests/opcode_shapes_otp29.rs`.

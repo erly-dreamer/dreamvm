@@ -16,13 +16,14 @@ use dreamvm_core_actor::{
     PidSlotDirectory, ScopedBridge, ScopedHomeHandle, ScopedProcessCtx, ServiceHome,
     ServiceHomeObj, SignalEnvelope, SignalFoldResult, SpawnMemOpts, SpawnRefusal, SpawnTarget,
     ThreadBridge, ThreadCtx, ThreadHomeHandle, ThreadOutboundEffect, ThreadTierPool, TimerToken,
-    TurnOutcome, TurnOutcomeView, TypedGenServer, alloc_kernel_ref_id, fold_signal_into_actor,
-    gate_bits, pack_alias_ref_id_ext, read_local_ref_id,
+    TurnOutcome, TurnOutcomeView, TypedGenServer, XRegFile, alloc_kernel_ref_id,
+    enqueue_down_object_tuple, enqueue_exit_tuple, fold_signal_into_actor, gate_bits,
+    pack_alias_ref_id_ext, read_local_ref_id,
 };
 use dreamvm_core_bif::dist_entries;
 use dreamvm_core_code::{
     CLOSURE_FLAG_HAS_MOD_ID, CodeGen, CodeLoadError, CodeModule, CodeServer, FAULT_MAX_HEAP_KILLED,
-    FAULT_UNCAUGHT_EXCEPTION, NUM_F_REGS, NUM_X_REGS,
+    FAULT_UNCAUGHT_EXCEPTION, MAX_ARG, NUM_F_REGS,
 };
 use dreamvm_core_heap::flatmap::alloc_flatmap_pairs_raw;
 use dreamvm_core_heap::region::ensure_proc_vec_space;
@@ -2111,7 +2112,7 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
                     RawWord::atom(ATOM_BADARG),
                 )));
             };
-            if raw_args.len() > NUM_X_REGS {
+            if raw_args.len() > MAX_ARG {
                 return Some(Err(raise_beam_error(
                     env,
                     pc,
@@ -2501,7 +2502,7 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
             ) else {
                 return Some(Ok(RawWord::atom(ATOM_BADARG)));
             };
-            if raw_args.len() > NUM_X_REGS {
+            if raw_args.len() > MAX_ARG {
                 return Some(Ok(RawWord::atom(ATOM_BADARG)));
             }
             let badopt = atoms.intern("badopt");
@@ -3731,7 +3732,7 @@ fn spawn_mfa_with_opts(
             RawWord::atom(ATOM_BADARG),
         ));
     };
-    if raw_args.len() > NUM_X_REGS {
+    if raw_args.len() > MAX_ARG {
         return Err(raise_beam_error(
             env,
             pc,
@@ -4500,7 +4501,7 @@ fn eval_hibernate<'code>(
             RawWord::atom(ATOM_BADARG),
         ));
     };
-    if args.len() > NUM_X_REGS {
+    if args.len() > MAX_ARG {
         return Err(raise_beam_error(
             env,
             pc,
@@ -4539,10 +4540,9 @@ fn eval_hibernate<'code>(
         ));
     };
 
-    for (i, &a) in args.iter().enumerate() {
-        env.regs[i] = a;
-    }
-    env.regs[args.len()..].fill(RawWord::nil());
+    env.reserve_x_regs(args.len());
+    env.regs[..args.len()].copy_from_slice(&args);
+    env.clear_x_regs_from(args.len());
     env.call_frames.clear();
     env.catch_frames.clear();
     env.saved_words.clear();
@@ -4555,7 +4555,7 @@ fn eval_hibernate<'code>(
         return Err(Err(TurnOutcome::fault(FAULT_MAX_HEAP_KILLED)));
     }
     ensure_cold_state(env.cold_suspended).hibernated = true;
-    env.module = target_mod;
+    env.enter_module(target_mod);
     *env.active_mod_id = target_mod_id;
     *env.pc = entry_pc;
     *env.reductions_left = reds;
@@ -4669,6 +4669,7 @@ pub type CustomBeamFn<'a> = dyn FnMut(
         &CodeServer,
         &AtomTable,
         &PidSlotDirectory,
+        &mut XRegFile,
         &mut [f64; NUM_F_REGS],
         &mut LocalTimerWheel,
         &mut Vec<OutboundMsg>,
@@ -4685,6 +4686,7 @@ pub type CustomBeamRunner = Box<
             &CodeServer,
             &AtomTable,
             &PidSlotDirectory,
+            &mut XRegFile,
             &mut [f64; NUM_F_REGS],
             &mut LocalTimerWheel,
             &mut Vec<OutboundMsg>,
@@ -4715,6 +4717,7 @@ pub struct SchedulerShard {
     pub timer_wheel: LocalTimerWheel,
     pub default_young_cap: usize,
     pub default_old_cap: usize,
+    xregs: XRegFile,
     fregs: [f64; NUM_F_REGS],
     outbox: Vec<OutboundMsg>,
     turn_events: Vec<KernelTurnEvent>,
@@ -4784,6 +4787,7 @@ impl SchedulerShard {
             timer_wheel: LocalTimerWheel::new(now_ms),
             default_young_cap: 233,
             default_old_cap: 0,
+            xregs: XRegFile::new(),
             fregs: [0.0; NUM_F_REGS],
             outbox: Vec::new(),
             turn_events: Vec::new(),
@@ -4958,7 +4962,8 @@ impl SchedulerShard {
                         beam.active_mod_id = u32::MAX;
                     }
                     actor.hot.pc = 0;
-                    for (i, det) in args.iter().enumerate().take(NUM_X_REGS) {
+                    actor.reserve_x_regs(args.len());
+                    for (i, det) in args.iter().enumerate() {
                         let w = det.materialize_into(&mut actor.exec.heap);
                         actor.set_reg(i, w);
                     }
@@ -4977,7 +4982,8 @@ impl SchedulerShard {
                         beam.active_mod_id = mod_id;
                     }
                     actor.hot.pc = entry_pc;
-                    for (i, det) in args.iter().enumerate().take(NUM_X_REGS) {
+                    actor.reserve_x_regs(args.len());
+                    for (i, det) in args.iter().enumerate() {
                         let w = det.materialize_into(&mut actor.exec.heap);
                         actor.set_reg(i, w);
                     }
@@ -5202,7 +5208,8 @@ impl SchedulerShard {
                     beam.active_mod_id = u32::MAX;
                 }
                 actor.hot.pc = 0;
-                for (i, d) in args_det.iter().enumerate().take(NUM_X_REGS) {
+                actor.reserve_x_regs(args_det.len());
+                for (i, d) in args_det.iter().enumerate() {
                     let w = d.materialize_into(&mut actor.exec.heap);
                     actor.set_reg(i, w);
                 }
@@ -5228,7 +5235,8 @@ impl SchedulerShard {
                 beam.active_mod_id = mod_id;
             }
             actor.hot.pc = entry_pc;
-            for (i, d) in args_det.iter().enumerate().take(NUM_X_REGS) {
+            actor.reserve_x_regs(args_det.len());
+            for (i, d) in args_det.iter().enumerate() {
                 let w = d.materialize_into(&mut actor.exec.heap);
                 actor.set_reg(i, w);
             }
@@ -5263,7 +5271,8 @@ impl SchedulerShard {
         actor.hot.pc = lam.entry_pc;
         let arity_u = args_det.len();
         let mut any_ptr_reg = false;
-        for (i, d) in args_det.iter().enumerate().take(NUM_X_REGS) {
+        actor.reserve_x_regs(arity_u + env_words.len());
+        for (i, d) in args_det.iter().enumerate() {
             let w = d.materialize_into(&mut actor.exec.heap);
             any_ptr_reg |= w.is_direct_ptr() && w.ptr_space() == SPACE_YOUNG;
             actor.set_reg(i, w);
@@ -5516,6 +5525,7 @@ impl SchedulerShard {
                     &self.code_server,
                     &self.atoms,
                     &self.dir,
+                    &mut self.xregs,
                     &mut self.fregs,
                     &mut self.timer_wheel,
                     &mut self.outbox,
@@ -5527,9 +5537,7 @@ impl SchedulerShard {
             } else {
                 match &mut actor.exec.home {
                     ExecutionHome::Beam(beam) => {
-                        let mut regs = [RawWord::nil(); NUM_X_REGS];
-                        regs[..6].copy_from_slice(&actor.hot.x);
-                        regs[6..].copy_from_slice(&*actor.exec.x_ext);
+                        let x_window = self.xregs.load(&actor.hot.x, &actor.exec.x_ext);
 
                         let active_mod: &CodeModule = self
                             .code_server
@@ -5539,7 +5547,8 @@ impl SchedulerShard {
 
                         let mut env = InterpTurnEnv {
                             self_pid: pid,
-                            regs: &mut regs,
+                            regs: self.xregs.regs(),
+                            x_window,
                             fregs: &mut self.fregs,
                             pc: &mut actor.hot.pc,
                             reductions_left: &mut actor.hot.reds,
@@ -5573,6 +5582,7 @@ impl SchedulerShard {
                             turn_budget: reduction_budget,
                         };
                         let out = run_turn_with_kernel(&mut env, Some(&mut kctx));
+                        let x_window = env.x_window;
                         self_term = kctx.terminate_self;
                         beam.active_mod_id = active_id;
                         if let Some(cur_arc) = self.code_server.get_arc_by_id(active_id)
@@ -5580,8 +5590,8 @@ impl SchedulerShard {
                         {
                             beam.module = Arc::clone(cur_arc);
                         }
-                        actor.hot.x.copy_from_slice(&regs[..6]);
-                        actor.exec.x_ext.copy_from_slice(&regs[6..]);
+                        self.xregs
+                            .save(x_window, &mut actor.hot.x, &mut actor.exec.x_ext);
                         actor.hot.y_top = beam.saved_words.len() as u32;
                         out
                     }

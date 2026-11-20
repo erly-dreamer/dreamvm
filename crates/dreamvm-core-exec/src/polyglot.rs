@@ -13,7 +13,7 @@ use dreamvm_core_actor::{
     ThreadOutboundEffect, TurnOutcome, alloc_local_ref_on_owner, flush_monitor_down_from_mailbox,
     gate_bits,
 };
-use dreamvm_core_code::{CodeServer, FAULT_UNCAUGHT_EXCEPTION, NUM_X_REGS};
+use dreamvm_core_code::{CodeServer, FAULT_UNCAUGHT_EXCEPTION};
 use dreamvm_core_heap::region::ensure_proc_vec_space;
 use dreamvm_core_heap::{OriginAlloc, Processes};
 use dreamvm_core_word::{
@@ -512,7 +512,8 @@ fn enter_same_pid_beam_apply(
     };
 
     actor.exec.heap.lit = code_server.global_literals().clone();
-    for (i, &arg) in args.iter().enumerate().take(NUM_X_REGS) {
+    actor.reserve_x_regs(args.len());
+    for (i, &arg) in args.iter().enumerate() {
         actor.set_reg(i, arg);
     }
     actor.hot.pc = entry_pc;
@@ -588,6 +589,10 @@ pub fn try_resume_suspended_continuation(
 
     actor.hot.home_tag = sc.parked_home_tag;
     actor.exec.home = sc.parked_home;
+    if !matches!(actor.exec.home, ExecutionHome::Beam(_)) {
+        // A Rust home keeps no X registers beyond the inline ones.
+        actor.exec.x_ext = Vec::new_in(OriginAlloc::new()).into_boxed_slice();
+    }
 
     if (actor.hot.gates & gate_bits::FLIGHT_ACTIVE_MASK) != 0 {
         flight_ring.record(

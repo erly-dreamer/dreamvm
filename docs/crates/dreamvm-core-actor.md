@@ -24,6 +24,12 @@ heap, and one causal message/monitor/link/alias contract.
   run-queue links. `ActorColdExec` (`<= 512` bytes) holds `x_ext`,
   `RegionOwner`, `MailboxQueue`, `monitors`, `links`, `cold_suspended`, and
   `ExecutionHome`.
+- **Per-scheduler X register file (`XRegFile`).** As in C BEAM, a running
+  process uses its scheduler's `1024`-register file (OTP `MAX_REG`) and keeps
+  only its live window between turns: `X0..X5` inline in `ActorHot::x`, the
+  rest in a right-sized `x_ext` that stays empty while the window fits inline.
+  `XRegFile::load` / `save` move the window in and out; between turns every
+  register from `X6` up is `nil`, so a turn widens its window without clearing.
 - **16-byte register-returned `TurnOutcome`.** `#[repr(C)]` `TurnOutcome`
   (`TurnKind` + `u64` payload) fits `ScalarPair(u64, u64)` so turn returns
   stay in `(rax, rdx)` without `sret` spills.

@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use dreamvm_core_actor::{Actor, LocalTimerWheel};
+use dreamvm_core_actor::{Actor, LocalTimerWheel, XRegFile};
 use dreamvm_core_code::{CodeModule, Insn};
 use dreamvm_core_jit::helpers::{JitRustEnv, JitTurnCtx, RAW_KIND_COMPLETED};
 use dreamvm_core_jit::{JitCompiler, MAX_ARTIFACT_BYTES, SafeLoaderError, SealedNativeArtifact};
@@ -109,6 +109,7 @@ fn safe_loader_enforces_fail_closed_size_reloc_trap_stackmap_and_entry_bounds() 
     let mut actor = Actor::new_beam(RawWord::pid(1, 1), Arc::clone(&module), 32, 32);
     let mut wheel = LocalTimerWheel::new(0);
     let mut outbox = Vec::new();
+    let mut xregs = XRegFile::new();
     let mut fregs = [0.0f64; 16];
     let mut ctx = JitTurnCtx::new(JitRustEnv {
         exec: &mut actor.exec,
@@ -118,6 +119,7 @@ fn safe_loader_enforces_fail_closed_size_reloc_trap_stackmap_and_entry_bounds() 
         atoms: None,
         timer_wheel: &mut wheel,
         outbox: &mut outbox,
+        xregs: &mut xregs,
         fregs: &mut fregs,
         kernel: None,
         callout_count: 0,
@@ -208,6 +210,7 @@ fn run_proc_maps_wx_and_drop_child() {
     let mut actor = Actor::new_beam(RawWord::pid(1, 2), Arc::clone(&module), 32, 32);
     let mut wheel = LocalTimerWheel::new(0);
     let mut outbox = Vec::new();
+    let mut xregs = XRegFile::new();
     let mut fregs = [0.0f64; 16];
     let mut ctx = JitTurnCtx::new(JitRustEnv {
         exec: &mut actor.exec,
@@ -217,6 +220,7 @@ fn run_proc_maps_wx_and_drop_child() {
         atoms: None,
         timer_wheel: &mut wheel,
         outbox: &mut outbox,
+        xregs: &mut xregs,
         fregs: &mut fregs,
         kernel: None,
         callout_count: 0,

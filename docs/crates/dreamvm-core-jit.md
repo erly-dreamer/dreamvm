@@ -14,7 +14,9 @@ strict W^X boundary (`safe_loader`), and executes compiled modules through
 - **Register-pinned Cranelift compiler (`compiler`).** `JitCompiler` lowers
   `CodeModule::insns` into System V AMD64 `extern "C"` machine code (`fn(*mut
   ActorHot, *mut JitTurnCtx) -> RawOutcomePair` in `(rax, rdx)`), pinning
-  `young_top`, `reds`, `X[0..5]`, and XMM `FR[0..15]` in SSA registers, using
+  `young_top`, `reds`, `X[0..5]`, and XMM `FR[0..15]` in SSA registers
+  (`X6..` are addressed directly in the scheduler's `XRegFile`, whose live
+  window a native cross-module call widens to the callee's registers), using
   branchless `space_ptrs[(w & 0x18)]` direct loads across `Young`, `Old`, and
   `Literal`, inline `i61` overflow arithmetic, inline `Young` bump allocation
   for `Cons`/`Tuple`/`Float`, inline `MapKeyIC` field loads, inline `BsMatch`

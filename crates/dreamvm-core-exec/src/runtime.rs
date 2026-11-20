@@ -9,9 +9,10 @@ use std::time::Instant;
 
 use dreamvm_core_actor::{
     Actor, ActorStatus, ActorTable, AsyncActorBody, AsyncPoll, AsyncTurnCtx, ExecutionHome,
-    LocalTimerWheel, OutboundMsg, TimerToken, TurnOutcome, TurnOutcomeView, enqueue_down_tuple,
+    LocalTimerWheel, OutboundMsg, TimerToken, TurnOutcome, TurnOutcomeView, XRegFile,
+    enqueue_down_tuple,
 };
-use dreamvm_core_code::{CodeModule, CodeServer, NUM_F_REGS, NUM_X_REGS};
+use dreamvm_core_code::{CodeModule, CodeServer, NUM_F_REGS};
 use dreamvm_core_heap::OriginAlloc;
 use dreamvm_core_word::{ATOM_NORMAL, ATOM_TIMEOUT, AtomTable, RawWord};
 
@@ -105,29 +106,12 @@ pub fn turn_entry_fast_pc(actor: &Actor) -> Option<u32> {
 
 /// Executes one scheduler turn of `reduction_budget` reductions on `actor`, returning
 /// the 16-byte `TurnOutcome` directly in `(rax, rdx)`.
-pub fn poll_actor_turn(
-    actor: &mut Actor,
-    reduction_budget: u32,
-    timer_wheel: &mut LocalTimerWheel,
-    outbox: &mut Vec<OutboundMsg>,
-) -> TurnOutcome {
-    let mut local_fregs = [0.0f64; NUM_F_REGS];
-    poll_actor_turn_with_code(
-        actor,
-        reduction_budget,
-        None,
-        None,
-        &mut local_fregs,
-        timer_wheel,
-        outbox,
-    )
-}
-
 pub fn poll_actor_turn_with_code(
     actor: &mut Actor,
     reduction_budget: u32,
     code_server: Option<&CodeServer>,
     atoms: Option<&AtomTable>,
+    xregs: &mut XRegFile,
     fregs: &mut [f64; NUM_F_REGS],
     timer_wheel: &mut LocalTimerWheel,
     outbox: &mut Vec<OutboundMsg>,
@@ -135,9 +119,7 @@ pub fn poll_actor_turn_with_code(
     actor.hot.reds = reduction_budget;
     let outcome = match &mut actor.exec.home {
         ExecutionHome::Beam(beam) => {
-            let mut regs = [RawWord::nil(); NUM_X_REGS];
-            regs[..6].copy_from_slice(&actor.hot.x);
-            regs[6..].copy_from_slice(&*actor.exec.x_ext);
+            let x_window = xregs.load(&actor.hot.x, &actor.exec.x_ext);
 
             let active_mod: &CodeModule = code_server
                 .and_then(|cs| cs.get_by_id(beam.active_mod_id))
@@ -146,7 +128,8 @@ pub fn poll_actor_turn_with_code(
 
             let mut env = InterpTurnEnv {
                 self_pid: actor.hot.pid,
-                regs: &mut regs,
+                regs: xregs.regs(),
+                x_window,
                 fregs,
                 pc: &mut actor.hot.pc,
                 reductions_left: &mut actor.hot.reds,
@@ -168,9 +151,9 @@ pub fn poll_actor_turn_with_code(
                 outbox,
             };
             let out = run_turn(&mut env);
+            let x_window = env.x_window;
             beam.active_mod_id = active_id;
-            actor.hot.x.copy_from_slice(&regs[..6]);
-            actor.exec.x_ext.copy_from_slice(&regs[6..]);
+            xregs.save(x_window, &mut actor.hot.x, &mut actor.exec.x_ext);
             actor.hot.y_top = beam.saved_words.len() as u32;
             out
         }
@@ -233,8 +216,9 @@ pub fn poll_actor_turn_with_code(
     outcome
 }
 
-/// Reusable per-worker scratch buffers + inline `fregs: [f64; 16]` float register bank.
+/// Reusable per-worker scratch buffers and register files.
 pub struct WorkerScratch {
+    pub xregs: XRegFile,
     pub fregs: [f64; NUM_F_REGS],
     pub outbox: Vec<OutboundMsg>,
     pub expired_pids: Vec<RawWord>,
@@ -243,6 +227,7 @@ pub struct WorkerScratch {
 impl Default for WorkerScratch {
     fn default() -> Self {
         Self {
+            xregs: XRegFile::new(),
             fregs: [0.0; NUM_F_REGS],
             outbox: Vec::new(),
             expired_pids: Vec::new(),
@@ -350,6 +335,7 @@ impl<D: RuntimeDriver> SchedulerRuntime<D> {
                     reduction_budget,
                     Some(&self.code_server),
                     Some(&self.atoms),
+                    &mut self.scratch.xregs,
                     &mut self.scratch.fregs,
                     &mut self.timer_wheel,
                     &mut self.scratch.outbox,

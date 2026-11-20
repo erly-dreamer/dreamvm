@@ -4,7 +4,7 @@
 use core::cmp::Ordering;
 
 use dreamvm_core_actor::{
-    Actor, ColdSuspendedState, LocalTimerWheel, TurnOutcome, TurnOutcomeView,
+    Actor, ColdSuspendedState, LocalTimerWheel, TurnOutcome, TurnOutcomeView, XRegFile,
 };
 use dreamvm_core_bif::{BifErr, CoreBifEnv, CoreBifRegistry, RegionOwnerBifExt};
 use dreamvm_core_code::{
@@ -12,8 +12,8 @@ use dreamvm_core_code::{
     BS_START_PC24_NO_FAIL, BS_START_PC24_RESUME, BifIC, BifSiteDesc, BsCreateSegOp, BsGeneralOp,
     CALL_FRAME_BEAM_MARKER, CLOSURE_FLAG_HAS_MOD_ID, CallFrame, CodeModule, CodeServer,
     ExportLookup, FAULT_BAD_BS_MATCH, FAULT_BAD_INSN, FAULT_MAX_HEAP_KILLED,
-    FAULT_UNCAUGHT_EXCEPTION, Insn, JumpTableDesc, MapOpDesc, NO_FAIL_PC, NUM_F_REGS, NUM_X_REGS,
-    NativeRecordOp, Op16, Opcode, RecordDefDesc, Reg16, TypeTestKind,
+    FAULT_UNCAUGHT_EXCEPTION, Insn, JumpTableDesc, MAX_ARG, MAX_X_REGS, MapOpDesc, NO_FAIL_PC,
+    NUM_F_REGS, NativeRecordOp, Op16, Opcode, RecordDefDesc, Reg16, TypeTestKind,
 };
 use dreamvm_core_heap::bigint::{
     bigint_abs, bigint_add, bigint_band, bigint_bnot, bigint_bor, bigint_bsl, bigint_bsr,
@@ -215,15 +215,55 @@ pub fn is_ext_call_native_bif(
     }
 }
 
+/// Arities [`ArgRegs`] keeps inline; wider calls copy their arguments to the heap.
+const ARG_REGS_INLINE: usize = 16;
+
+/// A copy of a call's argument registers `X0..X(n - 1)`: inline for the usual small arities,
+/// so a call neither zeroes nor copies a whole register file.
+pub(crate) enum ArgRegs {
+    Inline([RawWord; ARG_REGS_INLINE], usize),
+    Wide(Vec<RawWord>),
+}
+
+impl ArgRegs {
+    #[inline]
+    pub(crate) fn copy_of(src: &[RawWord]) -> Self {
+        let mut inline = [RawWord::nil(); ARG_REGS_INLINE];
+        match inline.get_mut(..src.len()) {
+            Some(dst) => {
+                dst.copy_from_slice(src);
+                Self::Inline(inline, src.len())
+            }
+            None => Self::Wide(src.to_vec()),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[RawWord] {
+        match self {
+            Self::Inline(regs, len) => regs.get(..*len).unwrap_or(&[]),
+            Self::Wide(regs) => regs,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn as_mut_slice(&mut self) -> &mut [RawWord] {
+        match self {
+            Self::Inline(regs, len) => regs.get_mut(..*len).unwrap_or(&mut []),
+            Self::Wide(regs) => regs,
+        }
+    }
+}
+
 #[inline(always)]
 pub fn read_op16(
-    regs: &[RawWord; NUM_X_REGS],
+    regs: &[RawWord; MAX_X_REGS],
     saved_words: &[RawWord],
     module: &CodeModule,
     op: Op16,
 ) -> RawWord {
     match op.kind() {
-        Op16::KIND_X => regs[(op.payload_u16() as usize) & (NUM_X_REGS - 1)],
+        Op16::KIND_X => regs[(op.payload_u16() as usize) & (MAX_X_REGS - 1)],
         Op16::KIND_Y => {
             let idx = op.payload_u16() as usize;
             let len = saved_words.len();
@@ -243,16 +283,14 @@ pub fn read_op16(
 
 #[inline(always)]
 pub fn write_reg16(
-    regs: &mut [RawWord; NUM_X_REGS],
+    regs: &mut [RawWord; MAX_X_REGS],
     saved_words: &mut [RawWord],
     dst: Reg16,
     val: RawWord,
 ) {
     if !dst.is_y() {
-        let idx = dst.index();
-        if let Some(slot) = regs.get_mut(idx) {
-            *slot = val;
-        }
+        // The loader admits only `X0..X(MAX_X_REGS - 1)`, so the mask never changes `idx`.
+        regs[dst.index() & (MAX_X_REGS - 1)] = val;
     } else {
         let idx = dst.index();
         let len = saved_words.len();
@@ -265,9 +303,9 @@ pub fn write_reg16(
 }
 
 #[inline(always)]
-pub fn read_reg16(regs: &[RawWord; NUM_X_REGS], saved_words: &[RawWord], reg: Reg16) -> RawWord {
+pub fn read_reg16(regs: &[RawWord; MAX_X_REGS], saved_words: &[RawWord], reg: Reg16) -> RawWord {
     if !reg.is_y() {
-        regs.get(reg.index()).copied().unwrap_or(RawWord::nil())
+        regs[reg.index() & (MAX_X_REGS - 1)]
     } else {
         let len = saved_words.len();
         len.checked_sub(1 + reg.index())
@@ -897,20 +935,17 @@ fn eval_core_bif_slot(
     let (res, overflow) =
         env.heap
             .with_bif_ctx(|ctx| -> Option<Result<RawWord, CoreBifFailure>> {
-                let n = args_raw.len().min(NUM_X_REGS);
+                let n = args_raw.len().min(MAX_ARG);
                 let mut small_args = [dreamvm_core_bif::BifVal::nil(); 6];
-                let mut wide_args;
+                let wide_args: Vec<dreamvm_core_bif::BifVal<'_>>;
                 let arg_slice: &[dreamvm_core_bif::BifVal<'_>] = if n <= 6 {
                     for i in 0..n {
                         small_args[i] = ctx.brand_raw(args_raw[i]);
                     }
                     &small_args[..n]
                 } else {
-                    wide_args = [dreamvm_core_bif::BifVal::nil(); NUM_X_REGS];
-                    for i in 0..n {
-                        wide_args[i] = ctx.brand_raw(args_raw[i]);
-                    }
-                    &wide_args[..n]
+                    wide_args = args_raw[..n].iter().map(|&w| ctx.brand_raw(w)).collect();
+                    &wide_args
                 };
                 let mut cenv = CoreBifEnv {
                     ctx,
@@ -1940,7 +1975,7 @@ pub fn raise_or_unwind(
             && let Some(cs) = env.code_server
             && let Some(handler_mod) = cs.get_by_id(cf.mod_id)
         {
-            env.module = handler_mod;
+            env.enter_module(handler_mod);
             *env.active_mod_id = cf.mod_id;
         }
         env.regs[0] = RawWord::NON_VALUE;
@@ -1985,6 +2020,68 @@ pub fn error_info_module_for(
             Some("erl_stdlib_errors")
         }
         _ => None,
+    }
+}
+
+/// The callee of an `erlang:apply/2,3` whose argument list is longer than `MAX_ARG`.
+enum ApplyTarget {
+    Fun(RawWord, RawWord),
+    Mfa(u32, u32),
+}
+
+/// `erlang:apply/2,3` with more than `MAX_ARG` arguments, as OTP reports it. An argument
+/// list that does not fit the register file is `system_limit` against `erlang:apply`: from
+/// `MAX_REG` arguments for an MFA (`apply` in `beam_common.c`) and from `MAX_REG - 1` for a
+/// fun, whose unpacking keeps the last register free (`emit_apply_fun_shared` in the x86
+/// JIT's `instr_fun.cpp`). A shorter list names no existing function (`undef`), and no fun has
+/// that arity (`badarity`).
+#[allow(clippy::too_many_arguments)]
+fn raise_apply_beyond_max_arg(
+    env: &mut InterpTurnEnv<'_, '_>,
+    pc: usize,
+    reds: u32,
+    (apply_mod, apply_fun): (u32, u32),
+    apply_args: &[RawWord],
+    target: ApplyTarget,
+    args: &[RawWord],
+) -> Result<usize, TurnOutcome> {
+    let register_limit = match target {
+        ApplyTarget::Mfa(..) => MAX_X_REGS,
+        ApplyTarget::Fun(..) => MAX_X_REGS - 1,
+    };
+    if args.len() >= register_limit {
+        let reason = RawWord::atom(system_limit_atom(env));
+        return raise_bif_error_with_frame(
+            env,
+            pc,
+            reds,
+            reason,
+            apply_mod,
+            apply_fun,
+            apply_args,
+            Some("erl_erts_errors"),
+        );
+    }
+    match target {
+        ApplyTarget::Mfa(m_atom, f_atom) => raise_bif_error_with_frame(
+            env,
+            pc,
+            reds,
+            RawWord::atom(ATOM_UNDEF),
+            m_atom,
+            f_atom,
+            args,
+            None,
+        ),
+        ApplyTarget::Fun(fun_w, list_w) => {
+            let reason = if eval_type_test(env.heap, TypeTestKind::Function, fun_w) {
+                let inner = alloc_tuple_gc(env, &[fun_w, list_w]);
+                alloc_tuple_gc(env, &[RawWord::atom(ATOM_BADARITY), inner])
+            } else {
+                alloc_tuple_gc(env, &[RawWord::atom(ATOM_BADFUN), fun_w])
+            };
+            raise_beam_error(env, pc, reds, ATOM_ERROR, reason)
+        }
     }
 }
 
@@ -2732,9 +2829,8 @@ fn exec_call_fun_impl<'code>(
                 payload: dreamvm_core_code::pack_autoload_trap_payload(mod_atom),
             });
         }
-        let saved_n = (call_arity as usize).clamp(4, NUM_X_REGS);
-        let mut prev_regs = [RawWord::nil(); NUM_X_REGS];
-        prev_regs[..saved_n].copy_from_slice(&env.regs[..saved_n]);
+        let saved_n = (call_arity as usize).max(4);
+        let prev_regs = ArgRegs::copy_of(&env.regs[..saved_n]);
         let saved_tail = tail_dealloc.map(|drop_w| {
             let keep = env.saved_words.len().saturating_sub(drop_w);
             let tail = env.saved_words[keep..].to_vec();
@@ -2752,7 +2848,7 @@ fn exec_call_fun_impl<'code>(
             if let Some(tail) = saved_tail {
                 env.saved_words.extend_from_slice(&tail);
             }
-            env.regs[..saved_n].copy_from_slice(&prev_regs[..saved_n]);
+            env.regs[..saved_n].copy_from_slice(prev_regs.as_slice());
         }
         return res;
     }
@@ -2811,6 +2907,7 @@ fn exec_call_fun_impl<'code>(
             is_tail = true;
         }
         let arity_u = call_arity as usize;
+        env.reserve_x_regs(arity_u + free_vars.len());
         for (i, &w) in free_vars.iter().enumerate() {
             if let Some(slot) = env.regs.get_mut(arity_u + i) {
                 *slot = w;
@@ -2826,7 +2923,7 @@ fn exec_call_fun_impl<'code>(
             });
         }
         if target_mod_id != *env.active_mod_id {
-            env.module = target_mod;
+            env.enter_module(target_mod);
             *env.active_mod_id = target_mod_id;
         }
         *reds = reds.saturating_sub(1);
@@ -2858,6 +2955,7 @@ fn exec_call_fun_impl<'code>(
             is_tail = true;
         }
         let arity_u = call_arity as usize;
+        env.reserve_x_regs(arity_u + env_words.len());
         for (i, &w) in env_words.iter().enumerate() {
             if let Some(slot) = env.regs.get_mut(arity_u + i) {
                 *slot = w;
@@ -2873,7 +2971,7 @@ fn exec_call_fun_impl<'code>(
             });
         }
         if mod_id != *env.active_mod_id {
-            env.module = target_mod;
+            env.enter_module(target_mod);
             *env.active_mod_id = mod_id;
         }
         *reds = reds.saturating_sub(1);
@@ -2913,6 +3011,7 @@ fn exec_call_fun_impl<'code>(
     }
 
     let arity_u = call_arity as usize;
+    env.reserve_x_regs(arity_u + env_words.len());
     for (i, &w) in env_words.iter().enumerate() {
         if let Some(slot) = env.regs.get_mut(arity_u + i) {
             *slot = w;
@@ -2928,7 +3027,7 @@ fn exec_call_fun_impl<'code>(
         });
     }
     if target_mod_id != *env.active_mod_id {
-        env.module = target_mod;
+        env.enter_module(target_mod);
         *env.active_mod_id = target_mod_id;
     }
     *reds = reds.saturating_sub(1);
@@ -2957,7 +3056,7 @@ fn finish_bif_call_return(
                 && let Some(cs) = env.code_server
                 && let Some(caller_mod) = cs.get_by_id(frame.caller_mod_id)
             {
-                env.module = caller_mod;
+                env.enter_module(caller_mod);
                 *env.active_mod_id = frame.caller_mod_id;
             }
             Ok(Some(frame.ret_pc as usize))
@@ -3117,11 +3216,11 @@ pub fn eval_nif_start_with_kernel(
         return Ok(Some(pc + 1));
     };
 
-    let arity_u = (arity as usize).min(NUM_X_REGS);
-    let mut args_copy = [RawWord::nil(); NUM_X_REGS];
-    args_copy[..arity_u].copy_from_slice(&env.regs[..arity_u]);
+    let arity_u = arity as usize;
+    let args_copy = ArgRegs::copy_of(&env.regs[..arity_u]);
+    let args_copy = args_copy.as_slice();
 
-    let Some(core_res) = eval_core_bif_slot(env, atoms, slot, &args_copy[..arity_u]) else {
+    let Some(core_res) = eval_core_bif_slot(env, atoms, slot, args_copy) else {
         return Ok(Some(pc + 1));
     };
 
@@ -3184,21 +3283,13 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
     bif_ic: Option<&BifIC>,
     mut kctx: Option<&mut KernelTurnCtx<'_>>,
 ) -> Result<Option<usize>, TurnOutcome> {
-    let arity_u = (arity as usize).min(NUM_X_REGS);
+    let arity_u = arity as usize;
 
     // Fast path: `16 B` `BifIC` already resolved to a `CoreBifRegistry` slot (`O(1)` atomic load,
     // zero string/HashMap lookups!).
     if bif_ic.and_then(|ic| ic.probe_slot()).flatten().is_some() {
-        let mut small_copy = [RawWord::nil(); 6];
-        let mut wide_copy;
-        let args_slice: &mut [RawWord] = if arity_u <= 6 {
-            small_copy[..arity_u].copy_from_slice(&env.regs[..arity_u]);
-            &mut small_copy[..arity_u]
-        } else {
-            wide_copy = [RawWord::nil(); NUM_X_REGS];
-            wide_copy[..arity_u].copy_from_slice(&env.regs[..arity_u]);
-            &mut wide_copy[..arity_u]
-        };
+        let mut args_copy = ArgRegs::copy_of(&env.regs[..arity_u]);
+        let args_slice = args_copy.as_mut_slice();
         if let Some(core_res) =
             try_eval_core_bif_ic(env, mod_atom, fun_atom, arity, args_slice, bif_ic)
         {
@@ -3261,22 +3352,22 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                     )
                     .map(Some);
                 };
-                if args.len() > NUM_X_REGS {
-                    return raise_beam_error(
+                if args.len() > MAX_ARG {
+                    return raise_apply_beyond_max_arg(
                         env,
                         pc,
                         *reds,
-                        ATOM_ERROR,
-                        RawWord::atom(ATOM_BADARG),
+                        (mod_atom, fun_atom),
+                        &[fun_w, list_w],
+                        ApplyTarget::Fun(fun_w, list_w),
+                        &args,
                     )
                     .map(Some);
                 }
                 let saved_n = args.len().max(2);
-                let mut prev_regs = [RawWord::nil(); NUM_X_REGS];
-                prev_regs[..saved_n].copy_from_slice(&env.regs[..saved_n]);
-                for (i, &a) in args.iter().enumerate() {
-                    env.regs[i] = a;
-                }
+                let prev_regs = ArgRegs::copy_of(&env.regs[..saved_n]);
+                env.reserve_x_regs(args.len());
+                env.regs[..args.len()].copy_from_slice(&args);
                 let res = exec_call_fun_with_kernel(
                     env,
                     pc,
@@ -3290,7 +3381,7 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                     && out.kind == dreamvm_core_actor::TurnKind::Trap
                     && dreamvm_core_code::unpack_halt_trap_payload(out.payload).is_none()
                 {
-                    env.regs[..saved_n].copy_from_slice(&prev_regs[..saved_n]);
+                    env.regs[..saved_n].copy_from_slice(prev_regs.as_slice());
                 }
                 return res;
             }
@@ -3337,13 +3428,15 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                     )
                     .map(Some);
                 };
-                if args.len() > NUM_X_REGS {
-                    return raise_beam_error(
+                if args.len() > MAX_ARG {
+                    return raise_apply_beyond_max_arg(
                         env,
                         pc,
                         *reds,
-                        ATOM_ERROR,
-                        RawWord::atom(ATOM_BADARG),
+                        (mod_atom, fun_atom),
+                        &[r0, r1, r2],
+                        ApplyTarget::Mfa(m_atom, f_atom),
+                        &args,
                     )
                     .map(Some);
                 }
@@ -3384,11 +3477,9 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                     }
                 }
                 let saved_n = args.len().max(3);
-                let mut prev_regs = [RawWord::nil(); NUM_X_REGS];
-                prev_regs[..saved_n].copy_from_slice(&env.regs[..saved_n]);
-                for (i, &a) in args.iter().enumerate() {
-                    env.regs[i] = a;
-                }
+                let prev_regs = ArgRegs::copy_of(&env.regs[..saved_n]);
+                env.reserve_x_regs(args.len());
+                env.regs[..args.len()].copy_from_slice(&args);
                 let res = dispatch_mfa_dynamic_with_kernel(
                     env,
                     pc,
@@ -3403,7 +3494,7 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                     && out.kind == dreamvm_core_actor::TurnKind::Trap
                     && dreamvm_core_code::unpack_halt_trap_payload(out.payload).is_none()
                 {
-                    env.regs[..saved_n].copy_from_slice(&prev_regs[..saved_n]);
+                    env.regs[..saved_n].copy_from_slice(prev_regs.as_slice());
                 }
                 return res;
             }
@@ -3512,7 +3603,7 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
             ("garbage_collect", 0) | ("garbage_collect", 1) => {
                 *reds = reds.saturating_sub(1);
                 crate::trace_ops::run_gc_with_trace(env, kctx.as_deref_mut(), true, |e| {
-                    e.regs.fill(RawWord::nil());
+                    e.live_x_regs().fill(RawWord::nil());
                     gc_turn_roots_full(e, 0, true);
                 });
                 if exceeds_max_heap_kill(env) {
@@ -3716,7 +3807,7 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
             }
             ("hibernate", 0) => {
                 *reds = reds.saturating_sub(1);
-                env.regs.fill(RawWord::nil());
+                env.live_x_regs().fill(RawWord::nil());
                 *env.save_cursor = 0;
                 gc_turn_roots_full(env, 0, true);
                 if exceeds_max_heap_kill(env) {
@@ -3926,15 +4017,14 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
 
     // Check `CoreBifRegistry` (populates `bif_ic` on first resolution for `O(1)` future hits!).
     {
-        let mut args_copy = [RawWord::nil(); NUM_X_REGS];
-        args_copy[..arity_u].copy_from_slice(&env.regs[..arity_u]);
+        let mut args_copy = ArgRegs::copy_of(&env.regs[..arity_u]);
         let effective_ic = bif_ic.filter(|ic| ic.raw_state() != BIF_IC_HOST_INTERCEPT);
         if let Some(core_res) = try_eval_core_bif_ic(
             env,
             mod_atom,
             fun_atom,
             arity,
-            &args_copy[..arity_u],
+            args_copy.as_slice(),
             effective_ic,
         ) {
             *reds = reds.saturating_sub(1);
@@ -3954,15 +4044,15 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                     failure,
                     mod_atom,
                     fun_atom,
-                    &mut args_copy,
+                    args_copy.as_mut_slice(),
                     arity_u,
                 ),
             };
         }
     }
 
-    let mut args_copy = [RawWord::nil(); NUM_X_REGS];
-    args_copy[..arity_u].copy_from_slice(&env.regs[..arity_u]);
+    let args_copy = ArgRegs::copy_of(&env.regs[..arity_u]);
+    let args_copy = args_copy.as_slice();
 
     // Native `erlang:*` op/guard BIFs take precedence over `otp/erlang.beam` `nif_error` stubs,
     // while falling through to `CodeServer` on `ATOM_UNDEF` so pure-Erlang wrappers in
@@ -4054,7 +4144,7 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
             crate::trace_ops::on_call_traced(env, kc, mod_atom, fun_atom, arity, true, depth);
         }
         if target_mod_id != *env.active_mod_id {
-            env.module = target_mod;
+            env.enter_module(target_mod);
             *env.active_mod_id = target_mod_id;
         }
         *reds = reds.saturating_sub(1);
@@ -4381,32 +4471,36 @@ pub fn exec_get_map_elements(
     src_op: Op16,
     desc: &MapOpDesc,
 ) -> Option<usize> {
+    // OTP reads the source map and keys once at opcode entry, so a destination that aliases
+    // the source does not change later lookups.
     let map_word = read_op16(env.regs, env.saved_words, env.module, src_op);
-    // Evaluate all keys BEFORE writing any destination registers (OTP atomic multi-element contract!).
     let mut keys: Vec<(RawWord, Reg16, u32)> = Vec::with_capacity(desc.entries.len());
     for &(k_op, dst_u16, ic_idx) in &*desc.entries {
         let kw = read_op16(env.regs, env.saved_words, env.module, k_op);
         keys.push((kw, Reg16(dst_u16), ic_idx));
     }
     let ic_slice = &mut *env.ic_table;
-    let found_all: Option<Vec<(Reg16, RawWord)>> = env
+    let (found, all_found) = env
         .heap
         .with_turn_read(map_word, |read, _| {
-            let mut results = Vec::with_capacity(keys.len());
+            let mut found = Vec::with_capacity(keys.len());
             for &(kw, dst_reg, ic_idx) in &keys {
                 let ic_opt = ic_slice.get_mut(ic_idx as usize);
                 match map_get_general(read, map_word, kw, ic_opt) {
-                    Ok(Some(val)) => results.push((dst_reg, val)),
-                    _ => return None,
+                    Ok(Some(val)) => found.push((dst_reg, val)),
+                    _ => return (found, false),
                 }
             }
-            Some(results)
+            (found, true)
         })
-        .flatten();
-    if let Some(results) = found_all {
-        for (dst_reg, val) in results {
-            write_reg16(env.regs, env.saved_words, dst_reg, val);
-        }
+        .unwrap_or_default();
+    // Like OTP (`beam_jit_get_map_elements`, `i_get_map_elements` in `map_instrs.tab`), each
+    // key found before the first missing one has already written its destination when the
+    // instruction branches to the fail label.
+    for (dst_reg, val) in found {
+        write_reg16(env.regs, env.saved_words, dst_reg, val);
+    }
+    if all_found {
         Some(usize::MAX) // sentinel for `pc + 1`
     } else {
         Some(desc.fail_pc as usize)
@@ -5474,12 +5568,14 @@ pub fn execute_beam_mfa(
         beam.active_mod_id = mod_id;
     }
     actor.hot.pc = entry_pc;
+    actor.reserve_x_regs(args.len());
     for (i, &arg) in args.iter().enumerate() {
         actor.set_reg(i, arg);
     }
 
     let mut wheel = LocalTimerWheel::new(0);
     let mut outbox = Vec::new();
+    let mut xregs = XRegFile::new();
     let mut fregs = [0.0f64; NUM_F_REGS];
     for _ in 0..100_000 {
         actor.hot.reds = 128;
@@ -5487,9 +5583,7 @@ pub fn execute_beam_mfa(
             let dreamvm_core_actor::ExecutionHome::Beam(beam) = &mut actor.exec.home else {
                 unreachable!()
             };
-            let mut regs = [RawWord::nil(); NUM_X_REGS];
-            regs[..6].copy_from_slice(&actor.hot.x);
-            regs[6..].copy_from_slice(&*actor.exec.x_ext);
+            let x_window = xregs.load(&actor.hot.x, &actor.exec.x_ext);
 
             let active_mod: &CodeModule = code_server
                 .get_by_id(beam.active_mod_id)
@@ -5497,7 +5591,8 @@ pub fn execute_beam_mfa(
             let mut active_id = beam.active_mod_id;
             let mut env = InterpTurnEnv {
                 self_pid: actor.hot.pid,
-                regs: &mut regs,
+                regs: xregs.regs(),
+                x_window,
                 fregs: &mut fregs,
                 pc: &mut actor.hot.pc,
                 reductions_left: &mut actor.hot.reds,
@@ -5519,9 +5614,9 @@ pub fn execute_beam_mfa(
                 outbox: &mut outbox,
             };
             let out = run_turn(&mut env);
+            let x_window = env.x_window;
             beam.active_mod_id = active_id;
-            actor.hot.x.copy_from_slice(&regs[..6]);
-            actor.exec.x_ext.copy_from_slice(&regs[6..]);
+            xregs.save(x_window, &mut actor.hot.x, &mut actor.exec.x_ext);
             actor.hot.y_top = beam.saved_words.len() as u32;
             out
         };
