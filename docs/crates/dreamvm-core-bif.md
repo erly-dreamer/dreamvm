@@ -34,14 +34,16 @@ the caller's `Young` heap without intermediate `OwnedTerm` staging.
   `lists`, `maps`, `binary`, `ets`, `persistent_term` (`persistent_term_bifs`),
   and `erts_internal` (`map_next/3`) BIFs invoked by interpreter and JIT
   `BifIC` sites, alongside the Rustler scheduler-context TLS marker
-  (`scheduler_thread`). The `persistent_term` BIFs retire a replaced or erased
-  binding's literal block through `CorePersistentTermTable`; the scheduler sends
-  the literal-area collector its notice after the BIF's turn.
-- **`erts_debug` term BIFs (`erts_debug`).** `map_info/1`, `copy_shared/2`,
-  `unaligned_bitstring/2` and `dist_ext_to_term/2` over the caller's heap,
-  and the answers of an emulator without lock counting or an interpreter loop
-  (`lcnt_*`, `interpreter_size/0`, `disassemble/1`). They register in
-  `oracle_bifs`' table beside `same/2`, `flat_size/1` and `size_shared/1`.
+  (`scheduler_thread`).
+- **Map BIFs that build in slices (`yielding_maps`).** `maps:from_list/1` and
+  `maps:from_keys/2` over more than 32 elements, `maps:merge/2` when either
+  map is a hash trie, and `maps:keys/1` and `maps:values/1` of a hash trie
+  return a `CoreYieldingBif` continuation (`yield_core_bif`) that the runtime
+  spreads across the caller's turns, as OTP's trapping map BIFs do. Each keeps
+  the heap words it needs between slices in its roots and bills reductions
+  per OTP's trap-driver iterations (`erl_map.c`): 15 a reduction for keys and
+  values, 40 for building, at one reduction a key for `from_keys` and a
+  `log2(n)` line fitted to the pinned OTP for `from_list`.
 - **Pending distribution entries (`dist_entries`).** The per-VM state behind
   `erts_internal:new_connection/1` and `abort_pending_connection/2`: a node's
   entry is idle or pending under a connection id, and a dist handle

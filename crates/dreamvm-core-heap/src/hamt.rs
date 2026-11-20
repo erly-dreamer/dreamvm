@@ -412,9 +412,18 @@ fn hamt_insert_rec(
                 core::cmp::Ordering::Greater => {}
             }
         }
+        // OTP keeps a collision node's leaves in term order, so a map lists
+        // them the same way whatever order its keys were put in.
+        let mut at = updated.len();
+        for (i, slot) in updated.iter().enumerate() {
+            let leaf_key = read_leaf_kv(heap, *slot)?.0;
+            if crate::compare::beam_cmp_in_heap(heap, key, leaf_key, true).is_lt() {
+                at = i;
+                break;
+            }
+        }
         updated.insert(at, heap.alloc_cons(key, val));
-        let hdr = RawWord::hamt_collision_header(updated.len());
-        return Ok(Some((alloc_hamt_node(heap, hdr, &updated), true)));
+        return Ok((alloc_hamt_collision_node(heap, &updated), true));
     }
 
     let bitmap = RawWord::hamt_bitmap(hdr);
@@ -621,11 +630,21 @@ fn merge_two_leaves(
     h2: u64,
     shift: u32,
 ) -> RawWord {
-    let mut chain = Vec::new();
-    let mut shift = shift;
-    while shift < 64 && (h1.unbounded_shr(shift) & 0xF) == (h2.unbounded_shr(shift) & 0xF) {
-        chain.push(1u16 << (h1.unbounded_shr(shift) & 0xF));
-        shift += 4;
+    if shift >= 30 && ((h1 >> 30) & 0x3) == ((h2 >> 30) & 0x3) {
+        let l1 = heap.alloc_cons(k1, v1);
+        let l2 = heap.alloc_cons(k2, v2);
+        let leaves = if crate::compare::beam_cmp_in_heap(heap, k2, k1, true).is_lt() {
+            [l2, l1]
+        } else {
+            [l1, l2]
+        };
+        return alloc_hamt_collision_node(heap, &leaves);
+    }
+    let idx1 = h1.unbounded_shr(shift) & 0x1F;
+    let idx2 = h2.unbounded_shr(shift) & 0x1F;
+    if idx1 == idx2 {
+        let child = merge_two_leaves(heap, k1, v1, h1, k2, v2, h2, shift + 5);
+        return alloc_hamt_bitmap_node(heap, 2, 1u32 << idx1, &[child]);
     }
     let l1 = heap.alloc_cons(k1, v1);
     let l2 = heap.alloc_cons(k2, v2);

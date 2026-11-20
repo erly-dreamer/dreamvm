@@ -3309,4 +3309,68 @@ mod tests {
             })
             .unwrap();
     }
+
+    #[test]
+    fn a_collection_moves_a_parked_bif_calls_words_and_writes_them_back() {
+        let code = Arc::new(CodeModule::new(
+            1,
+            &[Insn::ret(0)],
+            Arc::from([RawWord::nil()]),
+            &[],
+            0,
+        ));
+        let pid = ActorTable::new().alloc_pid();
+        let mut actor = Actor::new_beam(pid, code, 64, 64);
+        let heap = &mut actor.exec.heap;
+        let _garbage = heap.try_alloc_tuple2(RawWord::small(1), RawWord::small(2));
+        let arg = heap
+            .try_alloc_tuple2(RawWord::small(7), RawWord::small(8))
+            .unwrap();
+        let root = heap.try_alloc_cons(arg, RawWord::nil()).unwrap();
+        let words = |w: RawWord| {
+            let mut v = Vec::new_in(OriginAlloc::new());
+            v.push(w);
+            v
+        };
+        actor.cold_mut().parked_bif = Some(ParkedBif {
+            work: Box::new(()),
+            args: words(arg),
+            roots: words(root),
+            mfa: (0, 0, 1),
+            call_pc: 0,
+            is_tail: false,
+        });
+
+        actor.collect_minor_all(None);
+
+        let parked = actor.exec.cold_suspended.as_ref().unwrap();
+        let parked = parked.parked_bif.as_ref().unwrap();
+        assert_ne!(
+            parked.args[0], arg,
+            "the dead tuple ahead of it moved the argument"
+        );
+        let heap = &actor.exec.heap;
+        let read = dreamvm_core_heap::TurnRead::new(
+            [
+                &heap.young[..heap.young_top],
+                &heap.old[..heap.old_top],
+                &heap.lit,
+                &[],
+            ],
+            &heap.bins,
+        );
+        let (head, tail) = read.as_cons(read.brand(parked.roots[0])).unwrap();
+        assert_eq!(
+            head.raw(),
+            parked.args[0],
+            "the root still points at the argument"
+        );
+        assert!(tail.raw().is_nil());
+        let space = read.space_slice(parked.args[0].0);
+        let at = parked.args[0].ptr_index();
+        assert_eq!(
+            space[at + 1..at + 3],
+            [RawWord::small(7), RawWord::small(8)]
+        );
+    }
 }

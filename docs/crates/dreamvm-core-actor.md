@@ -23,7 +23,8 @@ heap, and one causal message/monitor/link/alias contract.
   `young_limit`, `msg_head`, `save_cursor`, inline `X[0..6]`, `y_top`, and
   run-queue links. `ActorColdExec` (`<= 512` bytes) holds `x_ext`,
   `RegionOwner`, `MailboxQueue`, `monitors`, `links`, `cold_suspended`, and
-  `ExecutionHome`.
+  `ExecutionHome`. `cold_suspended.parked_bif` holds a BIF call that yielded
+  its turn (`ParkedBif`); `Actor` collections trace and update its words.
 - **Per-scheduler X register file (`XRegFile`).** As in C BEAM, a running
   process uses its scheduler's `1024`-register file (OTP `MAX_REG`) and keeps
   only its live window between turns: `X0..X5` inline in `ActorHot::x`, the

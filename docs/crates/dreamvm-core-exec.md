@@ -34,6 +34,18 @@ execution across all five polyglot Rust process homes (`polyglot`) with
   stacktraces, selective `receive` with `recv_mark`/`recv_set`,
   `LocalTimerWheel` `after` timeouts, multi-segment `BsCreateBin`, and
   `bs_match` bit-syntax parsing.
+- **BIFs that yield across turns (`beam_ops::park_or_finish_yielding_bif`).**
+  A BIF that returns a `CoreYieldingBif` continuation (OTP's `BIF_TRAP`) runs
+  its slices against the turn's remaining reductions. When they run out, the
+  call parks on the process as `ParkedBif` with its arguments and the
+  continuation's words, and the next turn resumes it in the interpreter before
+  any other instruction, so other processes run in between. Every collection
+  while the call is in flight roots and writes back those words. The JIT parks
+  a call through the same path and leaves the resumed turn to the interpreter.
+  Guard BIF sites cannot give up the turn and finish the work inline. The
+  hook for `running` trace events is where the call parks and where
+  `resume_parked_bif` picks it up: they report `ParkedBif::mfa` in the
+  process's `out` and `in` events, as OTP reports a trapping BIF.
 - **Multi-scheduler cluster, `SimDriver`, and `RealDriver` (`cluster`, `runtime`).**
   `MultiSchedulerPool` drives `N` OS scheduler threads over `PidSlotDirectory`,
   `SignalEnvelope`, `DetachedTerm`, and `SchedulerDoorbell`, preserving causal
