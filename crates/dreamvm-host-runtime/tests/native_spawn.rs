@@ -85,6 +85,29 @@ inventory::submit! {
     }
 }
 
+/// Released by the test once it has observed the scheduler running meanwhile.
+static SLOW_RELEASE: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>> =
+    std::sync::Mutex::new(None);
+
+fn slow_planner(_: &Atom) -> ServiceSpec {
+    ServiceSpec::typed_with_init(move |_| {
+        let release = SLOW_RELEASE.lock().unwrap().take().expect("one slow start");
+        release.recv().expect("the test releases initialization");
+        Ok(Planner { value: 0 })
+    })
+}
+
+inventory::submit! {
+    CompiledNativeChildRegistration {
+        name: "slow_planner",
+        prepare: |arguments, atoms, resources, nodes, local_node, creation| {
+            prepare_registered_service(
+                arguments, atoms, resources, nodes, local_node, creation, slow_planner,
+            )
+        },
+    }
+}
+
 fn boot() -> Vm {
     Vm::start_blocking(
         VmConfig::new().with_beam_bytes(
@@ -165,5 +188,52 @@ fn unknown_native_type_raises_and_registers_nothing() {
         )
         .expect("whereis answers");
     assert_eq!(unregistered, atom("undefined"));
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+}
+
+#[test]
+fn initialization_runs_off_the_calling_scheduler() {
+    let (release, released) = std::sync::mpsc::channel();
+    *SLOW_RELEASE.lock().unwrap() = Some(released);
+    let vm = Vm::start_blocking(
+        VmConfig::new().schedulers(1).with_beam_bytes(
+            dreamvm_test_fixtures::fixture_bytes("native_spawn_contract").to_vec(),
+        ),
+    )
+    .expect("single-scheduler VM boots");
+    let node = vm.node().clone();
+    let starter = std::thread::spawn(move || {
+        let started: (Atom, RawWord) = node
+            .eval_blocking(
+                "dreamvm",
+                "spawn_native",
+                &[atom("slow_planner"), atom("ignored"), atom("slow_planner")],
+                Duration::from_secs(10),
+            )
+            .expect("spawn_native returns after initialization");
+        started.0
+    });
+
+    // Once the initializer is blocked, other BEAM work still runs on the
+    // only scheduler: the caller waits in `receive`, not inside the BIF.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while SLOW_RELEASE.lock().unwrap().is_some() {
+        assert!(std::time::Instant::now() < deadline, "initialization starts");
+        std::thread::yield_now();
+    }
+    let owner: Atom = vm
+        .node()
+        .eval_blocking(
+            "erlang",
+            "whereis",
+            &[atom("slow_planner")],
+            Duration::from_secs(2),
+        )
+        .expect("the scheduler keeps running during Rust initialization");
+    assert_eq!(owner, atom("undefined"));
+    release.send(()).expect("initializer waits");
+    assert_eq!(starter.join().expect("starter"), atom("ok"));
+    let planner = vm.node().whereis("slow_planner").expect("registered after init");
+    assert!(planner.exit("shutdown"));
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }

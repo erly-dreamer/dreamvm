@@ -26,8 +26,8 @@ pub use dreamvm_core_code::{
 };
 #[cfg(feature = "beam")]
 pub use native_children::{
-    CompiledNativeChildRegistration, NativeChildAttachment, PrepareRegisteredServiceFn,
-    VmNativeChildStart, VmNativeChildren, prepare_registered_service,
+    CompiledNativeChildRegistration, DREAMVM_MODULE_BEAM, NativeChildAttachment,
+    PrepareRegisteredServiceFn, VmNativeChildStart, VmNativeChildren, prepare_registered_service,
 };
 pub use scheduler_topology::{MAX_SCHEDULERS, SchedulerTopology, SchedulerTopologyError};
 pub use sdk::{

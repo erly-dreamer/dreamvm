@@ -108,6 +108,9 @@ pub(crate) fn build_core_vm_configured(
         seed: 0xC0DE_2905_2026,
     };
     let mut vm = CoreVm::with_config(cfg);
+    // `dreamvm:spawn_native/2,3`; `install_core_vm_subsystems` attaches its Rust host.
+    vm.load_bytes(dreamvm_host_runtime::DREAMVM_MODULE_BEAM, "dreamvm.beam")
+        .map_err(|e| format!("failed to load the dreamvm support module: {e}"))?;
     vm.set_online_schedulers(online);
     vm.enable_real_time_clock();
     if mode == CoreEngineMode::Jit {

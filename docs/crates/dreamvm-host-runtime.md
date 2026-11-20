@@ -1378,31 +1378,38 @@ Custom registrar callbacks preserve OTP process identity: `start_link/0` runs
 supervised under `net_sup`, while `register_node/3` executes in the native `net_kernel`
 child via caller apply.
 
-This crate owns the single `dreamvm:spawn_native/2,3` registration
-(`native_children.rs`). Every VM that runs BEAM code registers one native child
-host, keyed by its atom table, so the BIF reaches the `Node` of the VM that is
-executing it. A BEAM-mode `Vm` registers its own `Node`. A VM whose schedulers
-another runtime owns gets one through `NativeChildAttachment::attach`, which
-builds an attached `CoreVm` over that VM's directory, atoms, node table and
-resources and adds the runtime's own `VmNativeChildren`; `dreamvm-cli` attaches
-its `dreamvm::Vm` with the native `os_mon` workers. Stopping an attached host
-stops only its timers, thread homes and resource owners.
+This crate owns `dreamvm:spawn_native/2,3` (`native_children.rs`). The
+functions are Erlang code in the `dreamvm` support module
+(`sources/dreamvm.erl`, embedded as `DREAMVM_MODULE_BEAM`), which every VM that
+runs BEAM code loads. Each such VM also registers one native child host, keyed
+by its atom table, so the internal `'__dreamvm_host':start_native_child/4` BIF
+reaches the `Node` of the VM that is executing it. A BEAM-mode `Vm` registers
+its own `Node`. A VM whose schedulers another runtime owns gets one through
+`NativeChildAttachment::attach`, which builds an attached `CoreVm` over that
+VM's directory, atoms, node table and resources and adds the runtime's own
+`VmNativeChildren`; `dreamvm-cli` loads the module into its `dreamvm::Vm` and
+attaches it with the native `os_mon` workers. Stopping an attached host stops
+only its timers, thread homes and resource owners.
 
-The BIF checks `Name` first and returns `{error, {already_started, Pid}}` when it
-is registered. A VM-provided type starts its service home directly. Otherwise
-the type selects a link-time `CompiledNativeChildRegistration`; its `prepare`
-decodes the argument term into a `ServiceSpec`, which starts under `Name` before
-the call returns. The child links to the caller. A rejected argument returns
-`{error, badarg}`, a panicking registration `{error, {rust_panic, Message}}`, an
-initialization failure `{error, Reason}` with the reason text as a binary, and a
-VM without a host `{error, notsup}`. An unknown type raises
-`error:{unknown_native_type, Type, KnownTypes}`. Two registrations, or a
-registration and a VM-provided type, that claim one type name panic when the
-index is first built. Registration decoding and service initialization run
-inside the BIF call on the calling scheduler, so they must stay short and
-nonblocking; the backlog owns moving them to a host task. This is Rust host interoperability; it
-does not enable generated AOT or JIT execution. Rust-authored services and
-process homes also start through their `Node` and supervision APIs.
+The BIF answers at once when no Rust code has to run. It checks `Name` first
+and returns `{error, {already_started, Pid}}` when it is registered, starts a
+VM-provided type's service home directly, and reports an unknown type, which
+the Erlang caller raises as `error:{unknown_native_type, Type, KnownTypes}`
+with `dreamvm:spawn_native(...)` as the top stack frame. Otherwise the type
+selects a link-time `CompiledNativeChildRegistration`. The BIF copies the
+argument term, returns `pending`, and a host thread runs the registration's
+`prepare`, which decodes the argument into a `ServiceSpec`, then starts that
+service under `Name` and sends `{Ref, Result}` to the caller. The caller waits
+in `receive`; no scheduler blocks on Rust decoding or initialization. The child
+links to the caller, and a caller that exited meanwhile leaves the child with
+`noproc`. A rejected argument returns `{error, badarg}`, a panicking
+registration `{error, {rust_panic, Message}}`, an initialization failure
+`{error, Reason}` with the reason text as a binary, and a VM without a host
+`{error, notsup}`. Two registrations, or a registration and a VM-provided type,
+that claim one type name panic when the index is first built. This is Rust host
+interoperability; it does not enable generated AOT or JIT execution.
+Rust-authored services and process homes also start through their `Node` and
+supervision APIs.
 
 ## Ownership and lifecycle invariants
 

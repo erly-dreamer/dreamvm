@@ -7,8 +7,14 @@
 //! [`NativeChildHost`], keyed by its atom table, so the BIF reaches the `Node`
 //! of the VM that is executing it.
 //!
-//! The call links the child to the caller and returns once the child is
-//! initialized:
+//! `dreamvm:spawn_native/2,3` is Erlang code in the [`DREAMVM_MODULE_BEAM`]
+//! support module (`sources/dreamvm.erl`). It calls the internal
+//! `'__dreamvm_host':start_native_child/4` BIF, which answers at once when no
+//! Rust code has to run. Otherwise the BIF hands the registration's `prepare`
+//! and the service initializer to a host thread and returns `pending`; the
+//! caller waits in `receive` for `{Ref, Result}`, so no scheduler blocks on Rust
+//! initialization. The child links to the caller, and the call returns once the
+//! child is initialized:
 //!
 //! - `{ok, Pid}` on success;
 //! - `{error, {already_started, Pid}}` when `Name` is registered;
@@ -17,22 +23,23 @@
 //! - `{error, Reason}` for other initialization or admission failures;
 //! - `{error, notsup}` on a VM without a native child host.
 //!
-//! An unknown type raises `error:{unknown_native_type, Type, KnownTypes}`.
+//! An unknown type raises `error:{unknown_native_type, Type, KnownTypes}` from
+//! `dreamvm:spawn_native/2,3`.
 
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, LazyLock, PoisonError, RwLock, Weak};
 
-use dreamvm_core_actor::{
-    PendingSpawn, PidSlotDirectory, ServiceHomeObj, SignalEnvelope, SpawnMemOpts, SpawnTarget,
-};
-use dreamvm_core_bif::compat_v1_shim::{ExcClass, raise_cold_raw};
+use dreamvm_core_actor::{PendingSpawn, ServiceHomeObj, SignalEnvelope, SpawnMemOpts, SpawnTarget};
 use dreamvm_core_bif::nif_rustler_bridge::DetachedTermSlab;
 use dreamvm_core_bif::registry::{CoreBifEnv, CoreBifRegistration};
 use dreamvm_core_bif::{BifErr, BifRet, BifVal};
 use dreamvm_core_heap::cold_resources::SharedColdResourceTable;
 use dreamvm_core_word::{ATOM_ERROR, ATOM_OK, AtomTable, NodeIdentityTable, RawWord};
-use dreamvm_nif::core_codec::{BeamDecode, CoreDecodeError, TurnByteScratch, TurnDecoder};
+use dreamvm_nif::core_codec::{
+    BeamDecode, BeamEncode, CoreDecodeError, CoreEncodeError, OwnedTerm, TermSink, TurnByteScratch,
+    TurnDecoder,
+};
 use dreamvm_resources::native_panic::{CaughtDispatch, truncate_panic_message};
 use erly_symbols::Atom;
 
@@ -248,23 +255,16 @@ fn already_started<'call>(env: &mut CoreBifEnv<'_, 'call, '_>, owner: RawWord) -
     error_tuple(env, reason)
 }
 
-fn rust_panic<'call>(
-    env: &mut CoreBifEnv<'_, 'call, '_>,
-    incident: &(dyn std::any::Any + Send),
-) -> BifRet<'call> {
+fn panic_message(incident: &(dyn std::any::Any + Send)) -> String {
     let message = incident
         .downcast_ref::<&str>()
         .copied()
         .or_else(|| incident.downcast_ref::<String>().map(String::as_str))
         .unwrap_or("non-string panic payload");
-    let tag = env
-        .ctx
-        .brand_raw(RawWord::atom(env.atoms.intern("rust_panic")));
-    let message = env.ctx.binary(truncate_panic_message(message).as_bytes());
-    let reason = env.ctx.tuple2(tag, message);
-    error_tuple(env, reason)
+    truncate_panic_message(message).to_owned()
 }
 
+/// `{raise, {unknown_native_type, Type, KnownTypes}}`; the Erlang caller raises it.
 fn unknown_native_type<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     type_raw: RawWord,
@@ -280,18 +280,109 @@ fn unknown_native_type<'call>(
         .brand_raw(RawWord::atom(env.atoms.intern("unknown_native_type")));
     let ty = env.ctx.brand_raw(type_raw);
     let reason = env.ctx.tuple(&[tag, ty, known]);
-    raise_cold_raw(ExcClass::Error, reason.raw())
+    let raise = env.ctx.brand_raw(RawWord::atom(env.atoms.intern("raise")));
+    BifRet::ok(env.ctx.tuple2(raise, reason))
 }
 
-/// Links `child` back to the BEAM caller; the child side links through its spawn request.
-fn link_caller(dir: &PidSlotDirectory, caller: Option<RawWord>, child: RawWord) {
-    if let Some(caller) = caller {
-        let _ = dir.send_signal(caller, SignalEnvelope::Link { from: child });
+/// Why a registered child did not start, as the `Reason` of `{error, Reason}`.
+enum StartFailure {
+    Atom(&'static str),
+    AlreadyStarted(RawWord),
+    RustPanic(String),
+    Text(String),
+}
+
+impl BeamEncode for StartFailure {
+    fn encode_beam<S: TermSink>(&self, sink: &mut S) -> Result<RawWord, CoreEncodeError> {
+        match self {
+            Self::Atom(name) => Atom::known(name).encode_beam(sink),
+            Self::AlreadyStarted(owner) => {
+                (Atom::known("already_started"), *owner).encode_beam(sink)
+            }
+            Self::RustPanic(message) => {
+                (Atom::known("rust_panic"), message.as_bytes()).encode_beam(sink)
+            }
+            Self::Text(text) => text.as_bytes().encode_beam(sink),
+        }
     }
 }
 
-fn spawn_native<'call>(
+/// One registered child start, run on its own host thread.
+struct RegisteredStart {
+    host: Arc<NativeChildHost>,
+    registration: &'static CompiledNativeChildRegistration,
+    arguments: DetachedTermSlab,
+    name: String,
+    name_atom: u32,
+    caller: RawWord,
+}
+
+impl RegisteredStart {
+    fn start(self) -> Result<RawWord, StartFailure> {
+        let inner = &self.host.node.core().inner;
+        let prepared = {
+            let _caught = CaughtDispatch::new();
+            catch_unwind(AssertUnwindSafe(|| {
+                (self.registration.prepare)(
+                    &self.arguments,
+                    &inner.atoms,
+                    &inner.resources,
+                    &inner.nodes,
+                    &inner.node_atom,
+                    inner.creation,
+                )
+            }))
+        };
+        let spec = match prepared {
+            Ok(Ok(spec)) => spec,
+            Ok(Err(_)) => return Err(StartFailure::Atom("badarg")),
+            Err(incident) => return Err(StartFailure::RustPanic(panic_message(incident.as_ref()))),
+        };
+        let started = {
+            let _caught = CaughtDispatch::new();
+            catch_unwind(AssertUnwindSafe(|| {
+                spec.spawn_with_link(self.host.node.clone(), Some(self.name), Some(self.caller))
+            }))
+        };
+        match started {
+            Ok(Ok(handle)) => {
+                let child = handle.raw_pid();
+                // The child already links to the caller; a caller that died
+                // meanwhile gets OTP's link-to-dead-process `noproc`.
+                if inner
+                    .dir
+                    .send_signal(self.caller, SignalEnvelope::Link { from: child })
+                {
+                    Ok(child)
+                } else {
+                    let _ = self.host.node.core().exit_raw(child, "noproc");
+                    Err(StartFailure::Atom("noproc"))
+                }
+            }
+            Ok(Err(SpawnError::NameRegistrationFailed(_))) => {
+                match inner.dir.whereis_name(self.name_atom) {
+                    Some(owner) => Err(StartFailure::AlreadyStarted(owner)),
+                    None => Err(StartFailure::Atom("badarg")),
+                }
+            }
+            Ok(Err(SpawnError::VmStopped)) => Err(StartFailure::Atom("shutdown")),
+            Ok(Err(SpawnError::ThreadPoolSaturated { .. })) => {
+                Err(StartFailure::Atom("system_limit"))
+            }
+            Ok(Err(SpawnError::InitTimedOut)) => Err(StartFailure::Atom("timeout")),
+            Ok(Err(SpawnError::InitFailed(reason))) => Err(StartFailure::Text(reason)),
+            Err(incident) => Err(StartFailure::RustPanic(panic_message(incident.as_ref()))),
+        }
+    }
+}
+
+/// `'__dreamvm_host':start_native_child(Ref, Type, Arguments, Name)`.
+///
+/// Returns the final `spawn_native` result, `{raise, Reason}`, or `pending`
+/// when a host thread will send `{Ref, Result}` to the caller.
+fn start_native_child<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
+    ref_raw: RawWord,
     type_raw: RawWord,
     args_raw: RawWord,
     name_raw: RawWord,
@@ -304,6 +395,9 @@ fn spawn_native<'call>(
     else {
         return BifRet::err(BifErr::BadArg);
     };
+    let Some(caller) = env.self_pid.as_pid().is_some().then_some(env.self_pid) else {
+        return BifRet::err(BifErr::BadArg);
+    };
     let Some(host) = NativeChildHost::for_vm(env.atoms) else {
         return error_atom(env, "notsup");
     };
@@ -311,7 +405,6 @@ fn spawn_native<'call>(
     if let Some(owner) = inner.dir.whereis_name(name_atom) {
         return already_started(env, owner);
     }
-    let caller = env.self_pid.as_pid().is_some().then_some(env.self_pid);
 
     if let Some(home) = host
         .vm_children
@@ -325,12 +418,14 @@ fn spawn_native<'call>(
                 None => BifRet::err(BifErr::BadArg),
             };
         }
-        link_caller(&inner.dir, caller, child);
+        let _ = inner
+            .dir
+            .send_signal(caller, SignalEnvelope::Link { from: child });
         inner.dir.shards[sched_id as usize].enqueue_spawn(PendingSpawn {
             pid: child,
             slot_idx,
             target: SpawnTarget::RustService(home),
-            initial_link: caller,
+            initial_link: Some(caller),
             initial_monitor: None,
             young_cap: 256,
             old_cap: 256,
@@ -340,117 +435,82 @@ fn spawn_native<'call>(
         return ok_tuple(env, child);
     }
 
-    let Some(registration) = registrations().get(type_name.as_str()) else {
+    let Some(&registration) = registrations().get(type_name.as_str()) else {
         return unknown_native_type(env, type_raw, &host);
     };
-    let Ok(arguments) = DetachedTermSlab::from_heap(&env.ctx.heap, args_raw) else {
+    let (Ok(arguments), Ok(reply_ref)) = (
+        DetachedTermSlab::from_heap(&env.ctx.heap, args_raw),
+        DetachedTermSlab::from_heap(&env.ctx.heap, ref_raw),
+    ) else {
         return error_atom(env, "system_limit");
     };
-    let prepared = {
-        let _caught = CaughtDispatch::new();
-        catch_unwind(AssertUnwindSafe(|| {
-            (registration.prepare)(
-                &arguments,
-                &inner.atoms,
-                &inner.resources,
-                &inner.nodes,
-                &inner.node_atom,
+    let start = RegisteredStart {
+        host: Arc::clone(&host),
+        registration,
+        arguments,
+        name,
+        name_atom,
+        caller,
+    };
+    let spawned = std::thread::Builder::new()
+        .name("dream-spawn-native".to_owned())
+        .spawn(move || {
+            let host = Arc::clone(&start.host);
+            let result = start.start();
+            let core = host.node.core();
+            let inner = &core.inner;
+            let reply_ref = OwnedTerm::from_vm_slab(
+                reply_ref,
+                Arc::clone(&inner.atoms),
+                Some(Arc::clone(&inner.resources)),
+                Some(Arc::clone(&inner.nodes)),
+                inner.node_atom.clone(),
                 inner.creation,
-            )
-        }))
-    };
-    let spec = match prepared {
-        Ok(Ok(spec)) => spec,
-        Ok(Err(_)) => return error_atom(env, "badarg"),
-        Err(incident) => return rust_panic(env, incident.as_ref()),
-    };
-    let started = {
-        let _caught = CaughtDispatch::new();
-        catch_unwind(AssertUnwindSafe(|| {
-            spec.spawn_with_link(host.node.clone(), Some(name), caller)
-        }))
-    };
-    match started {
-        Ok(Ok(handle)) => {
-            let child = handle.raw_pid();
-            link_caller(&inner.dir, caller, child);
-            let child = env.ctx.brand_raw(child);
-            ok_tuple(env, child)
-        }
-        Ok(Err(SpawnError::NameRegistrationFailed(_))) => match inner.dir.whereis_name(name_atom) {
-            Some(owner) => already_started(env, owner),
-            None => BifRet::err(BifErr::BadArg),
-        },
-        Ok(Err(SpawnError::VmStopped)) => error_atom(env, "shutdown"),
-        Ok(Err(SpawnError::ThreadPoolSaturated { .. })) => error_atom(env, "system_limit"),
-        Ok(Err(SpawnError::InitTimedOut)) => error_atom(env, "timeout"),
-        Ok(Err(SpawnError::InitFailed(reason))) => {
-            let reason = env.ctx.binary(reason.as_bytes());
-            error_tuple(env, reason)
-        }
-        Err(incident) => rust_panic(env, incident.as_ref()),
+            );
+            // A caller that exited no longer waits for the reply.
+            let _ = core.send(caller, &(reply_ref, result));
+        });
+    if spawned.is_err() {
+        return error_atom(env, "system_limit");
     }
+    let pending = env
+        .ctx
+        .brand_raw(RawWord::atom(env.atoms.intern("pending")));
+    BifRet::ok(pending)
 }
 
-/// The one BEAM name of this BIF; both arities register under it.
-const BIF_MODULE: &str = "dreamvm";
-const BIF_FUNCTION: &str = "spawn_native";
-
-fn cbif_dreamvm_spawn_native_2<'call>(
+fn cbif_start_native_child_4<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let [type_v, args_v] = args else {
+    let [ref_v, type_v, args_v, name_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    spawn_native(env, type_v.raw(), args_v.raw(), type_v.raw())
+    start_native_child(env, ref_v.raw(), type_v.raw(), args_v.raw(), name_v.raw())
 }
 
-fn cbif_dreamvm_spawn_native_3<'call>(
-    env: &mut CoreBifEnv<'_, 'call, '_>,
-    args: &[BifVal<'call>],
-) -> BifRet<'call> {
-    let [type_v, args_v, name_v] = args else {
-        return BifRet::err(BifErr::BadArity);
-    };
-    spawn_native(env, type_v.raw(), args_v.raw(), name_v.raw())
-}
+/// The Erlang `dreamvm` support module that defines `dreamvm:spawn_native/2,3`.
+///
+/// Every VM that runs BEAM code loads it; a VM attached through
+/// [`NativeChildAttachment`] loads it through its owning runtime.
+pub const DREAMVM_MODULE_BEAM: &[u8] = include_bytes!("../fixtures/dreamvm.beam");
 
 inventory::submit! {
     CoreBifRegistration {
-        module: BIF_MODULE,
-        function: BIF_FUNCTION,
-        arity: 2,
+        module: "__dreamvm_host",
+        function: "start_native_child",
+        arity: 4,
         base_cost: 5,
         capability: None,
         is_public: true,
         wants_process: true,
-        func: cbif_dreamvm_spawn_native_2,
+        func: cbif_start_native_child_4,
         native_impl: env!("CARGO_PKG_NAME"),
-        origin: concat!(module_path!(), "::cbif_dreamvm_spawn_native_2"),
+        origin: concat!(module_path!(), "::cbif_start_native_child_4"),
     }
 }
 
-inventory::submit! {
-    CoreBifRegistration {
-        module: BIF_MODULE,
-        function: BIF_FUNCTION,
-        arity: 3,
-        base_cost: 5,
-        capability: None,
-        is_public: true,
-        wants_process: true,
-        func: cbif_dreamvm_spawn_native_3,
-        native_impl: env!("CARGO_PKG_NAME"),
-        origin: concat!(module_path!(), "::cbif_dreamvm_spawn_native_3"),
-    }
-}
-
-/// Keeps the `dreamvm:spawn_native/2,3` registrations linked into every VM that uses this crate.
-pub(crate) fn spawn_native_bif_link_anchor() -> usize {
-    let fns = [
-        cbif_dreamvm_spawn_native_2 as *const (),
-        cbif_dreamvm_spawn_native_3 as *const (),
-    ];
-    core::hint::black_box(fns).len()
+/// Keeps the `'__dreamvm_host':start_native_child/4` registration linked into every VM that uses this crate.
+pub(crate) fn native_child_bif_link_anchor() -> usize {
+    core::hint::black_box([cbif_start_native_child_4 as *const ()]).len()
 }

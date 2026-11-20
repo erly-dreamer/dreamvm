@@ -85,13 +85,15 @@ known limitations live in
   transitional `CompatCallFrame` adapter to direct `BifCtx` kernels, and ensure
   long single-turn operations trap cooperatively with bounded per-turn budgets.
 - **BEAM-started native child initialization.** `dreamvm:spawn_native/2,3`
-  runs the registration's `prepare` and the service initializer inside the BIF
-  call, including `ServiceSpec::typed_async` initializers, which currently
-  `block_on` a fresh current-thread runtime. Move that work off the calling
-  scheduler (a trapped BIF completed by a host task) and restore the former
-  term-valued initialization failure reason, which `ServiceSpec` now reports as
-  text. The `native_spawn_contract` fixture's `native_graph_contract/1` is the
-  ready differential for the term-graph and stack-frame shape.
+  reports a service initialization failure as a binary of its text, because
+  `ServiceSpec` initializers fail with a `String`. Restore the former
+  term-valued reason; the `native_spawn_contract` fixture's
+  `native_graph_contract/1` is the ready differential.
+- **Attached native child hosts.** `NativeChildAttachment` fixes the node name
+  and creation when it attaches, so a later `net_kernel:start` leaves Rust
+  services encoding pids with the old identity. Its attached `CoreVm` has no
+  code server, so `Node::eval` from a Rust service started on the command-line
+  VM reports `Unavailable`.
 - **Runtime-boundary audit.** Keep process-home lifecycle, node monitoring,
   timers, calls, replies, and eval behind scheduler-owned effects. In-process
   shutdown deadlines remain cooperative; hard preemption requires an OS process

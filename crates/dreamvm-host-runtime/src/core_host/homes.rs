@@ -399,9 +399,7 @@ pub(crate) enum CorePoolBackend {
 }
 
 #[cfg(feature = "beam")]
-use crate::core_host::boot_beams::{
-    DREAMVM_BOOT_DRIVER_BEAM, DREAMVM_USER_IO_BEAM, HOST_DREAMVM_SHIM_BEAM, HOST_SYS_BEAM,
-};
+use crate::core_host::boot_beams::{DREAMVM_BOOT_DRIVER_BEAM, DREAMVM_USER_IO_BEAM, HOST_SYS_BEAM};
 
 struct FiberWakeInner {
     stopped: bool,
@@ -4117,7 +4115,7 @@ fn retain_host_beam_bifs() -> usize {
         + dreamvm_ets::core_bif_link_anchor()
         + dreamvm_bif_file::core_bif_link_anchor()
         + dreamvm_bif_inet::core_bif_link_anchor()
-        + crate::native_children::spawn_native_bif_link_anchor()
+        + crate::native_children::native_child_bif_link_anchor()
 }
 
 #[cfg(feature = "beam")]
@@ -4670,7 +4668,7 @@ impl CoreVm {
 
             for support_beam in [
                 HOST_SYS_BEAM,
-                HOST_DREAMVM_SHIM_BEAM,
+                crate::native_children::DREAMVM_MODULE_BEAM,
                 DREAMVM_USER_IO_BEAM,
                 DREAMVM_BOOT_DRIVER_BEAM,
                 dreamvm_logging::DREAMVM_LOG_HANDLER_BEAM,
