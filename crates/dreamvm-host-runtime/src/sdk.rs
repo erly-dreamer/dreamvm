@@ -431,15 +431,108 @@ impl ProcessHome for home::Thread {}
 impl ProcessHome for home::Fiber {}
 impl ProcessHome for home::RawFiber {}
 
-type InitGateSender = mpsc::SyncSender<Result<(), FiberExit>>;
+/// Sends a one-shot readiness result. A waiter that is a scheduler fiber
+/// cannot block on the channel, so it is also woken with a `()` message.
+struct ReadySender<T> {
+    tx: mpsc::SyncSender<T>,
+    wake: Option<(Node, RawWord)>,
+}
+
+impl<T> ReadySender<T> {
+    fn channel(wake: Option<(Node, RawWord)>) -> (Self, mpsc::Receiver<T>) {
+        let (tx, rx) = mpsc::sync_channel(1);
+        (Self { tx, wake }, rx)
+    }
+
+    fn send(&self, value: T) {
+        let _ = self.tx.send(value);
+        if let Some((node, waiter)) = &self.wake {
+            let _ = node.core.send(CoreDest::RawPid(*waiter), &());
+        }
+    }
+}
+
+/// How a spawner waits for a child to report readiness: an OS thread blocks
+/// on the channel, while a supervisor fiber suspends so that its scheduler
+/// keeps running the child, as OTP's supervisor awaits `proc_lib`'s ack.
+pub(crate) enum ReadyWait<'w, 'f> {
+    Thread,
+    Fiber {
+        fiber: &'w mut Fiber<'f>,
+        /// `EXIT`s that arrive meanwhile, kept for the supervisor loop.
+        stashed_exits: &'w mut VecDeque<(Pid, Option<String>)>,
+    },
+}
+
+impl ReadyWait<'_, '_> {
+    /// The fiber to wake when readiness arrives, if the waiter is one.
+    fn waker(&self, node: &Node) -> Option<(Node, RawWord)> {
+        match self {
+            Self::Thread => None,
+            Self::Fiber { fiber, .. } => Some((node.clone(), fiber.raw_pid())),
+        }
+    }
+
+    fn recv<T>(
+        &mut self,
+        rx: &mpsc::Receiver<T>,
+        timeout: Option<Duration>,
+    ) -> Result<T, mpsc::RecvTimeoutError> {
+        match self {
+            Self::Thread => match timeout {
+                Some(timeout) => rx.recv_timeout(timeout),
+                None => rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected),
+            },
+            Self::Fiber {
+                fiber,
+                stashed_exits,
+            } => {
+                let deadline = timeout.map(|timeout| Instant::now() + timeout);
+                loop {
+                    match rx.try_recv() {
+                        Ok(value) => return Ok(value),
+                        Err(mpsc::TryRecvError::Disconnected) => {
+                            return Err(mpsc::RecvTimeoutError::Disconnected);
+                        }
+                        Err(mpsc::TryRecvError::Empty) => {}
+                    }
+                    let slice = match deadline {
+                        Some(deadline) => {
+                            let left = deadline.saturating_duration_since(Instant::now());
+                            if left.is_zero() {
+                                return Err(mpsc::RecvTimeoutError::Timeout);
+                            }
+                            left.min(Duration::from_millis(50))
+                        }
+                        None => Duration::from_millis(50),
+                    };
+                    if let Ok(Delivery::Exit {
+                        pid, reason_atom, ..
+                    }) = fiber.recv_timeout::<()>(slice)
+                    {
+                        stashed_exits.push_back((pid, reason_atom));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Pauses without blocking a scheduler.
+    fn pause(&mut self, duration: Duration) {
+        match self {
+            Self::Thread => std::thread::sleep(duration),
+            Self::Fiber { fiber, .. } => fiber.sleep(duration),
+        }
+    }
+}
 
 #[derive(Clone)]
-struct InitGate(Arc<Mutex<Option<InitGateSender>>>);
+struct InitGate(Arc<Mutex<Option<ReadySender<Result<(), FiberExit>>>>>);
 
 impl InitGate {
-    fn new() -> (Self, mpsc::Receiver<Result<(), FiberExit>>) {
-        let (tx, rx) = mpsc::sync_channel(1);
-        (Self(Arc::new(Mutex::new(Some(tx)))), rx)
+    fn new(wake: Option<(Node, RawWord)>) -> (Self, mpsc::Receiver<Result<(), FiberExit>>) {
+        let (sender, rx) = ReadySender::channel(wake);
+        (Self(Arc::new(Mutex::new(Some(sender)))), rx)
     }
 
     fn noop() -> Self {
@@ -447,24 +540,21 @@ impl InitGate {
     }
 
     fn mark_ready(&self) {
-        if let Some(tx) = self
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
-        {
-            let _ = tx.send(Ok(()));
-        }
+        self.finish(Ok(()));
     }
 
     fn mark_failed(&self, err: FiberExit) {
-        if let Some(tx) = self
+        self.finish(Err(err));
+    }
+
+    fn finish(&self, result: Result<(), FiberExit>) {
+        let sender = self
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
-        {
-            let _ = tx.send(Err(err));
+            .take();
+        if let Some(sender) = sender {
+            sender.send(result);
         }
     }
 }
@@ -2786,7 +2876,11 @@ pub enum SupervisorOperationError {
 
 type ChildStarterClosure = Arc<
     Mutex<
-        dyn FnMut(Node, RawWord) -> Result<StartedChildInstance, SupervisorChildStartError>
+        dyn FnMut(
+                Node,
+                RawWord,
+                &mut ReadyWait<'_, '_>,
+            ) -> Result<StartedChildInstance, SupervisorChildStartError>
             + Send
             + 'static,
     >,
@@ -2817,25 +2911,27 @@ impl Child {
             shutdown: Shutdown::Timeout(Duration::from_secs(5)),
             child_type: ChildType::Worker,
             significant: false,
-            starter: Arc::new(Mutex::new(move |node: Node, sup_raw_pid: RawWord| {
-                let mut spec = factory();
-                if spec.initial_link.is_none() {
-                    spec.initial_link = Some(sup_raw_pid);
-                } else {
-                    // Preserve user's `link_to_parent` AND link to the supervisor below!
-                }
-                let also_link_sup = spec.initial_link != Some(sup_raw_pid);
-                let handle = node
-                    .spawn_process_inner(spec)
-                    .map_err(|source| SupervisorChildStartError::Spawn { source })?;
-                if also_link_sup {
-                    link_pair_raw(&node, sup_raw_pid, handle.raw_pid());
-                }
-                Ok(StartedChildInstance {
-                    handle,
-                    nested_tracker: None,
-                })
-            })),
+            starter: Arc::new(Mutex::new(
+                move |node: Node, sup_raw_pid: RawWord, wait: &mut ReadyWait<'_, '_>| {
+                    let mut spec = factory();
+                    if spec.initial_link.is_none() {
+                        spec.initial_link = Some(sup_raw_pid);
+                    } else {
+                        // Preserve user's `link_to_parent` AND link to the supervisor below!
+                    }
+                    let also_link_sup = spec.initial_link != Some(sup_raw_pid);
+                    let handle = node
+                        .spawn_process_waiting(spec, wait)
+                        .map_err(|source| SupervisorChildStartError::Spawn { source })?;
+                    if also_link_sup {
+                        link_pair_raw(&node, sup_raw_pid, handle.raw_pid());
+                    }
+                    Ok(StartedChildInstance {
+                        handle,
+                        nested_tracker: None,
+                    })
+                },
+            )),
         }
     }
 
@@ -2847,27 +2943,29 @@ impl Child {
             shutdown: Shutdown::Timeout(Duration::from_secs(5)),
             child_type: ChildType::Worker,
             significant: false,
-            starter: Arc::new(Mutex::new(move |node: Node, sup_raw_pid: RawWord| {
-                let handle = spec
-                    .spawn_placed(
-                        node.clone(),
-                        Placement {
-                            link: Some(sup_raw_pid),
-                            ..Placement::default()
+            starter: Arc::new(Mutex::new(
+                move |node: Node, sup_raw_pid: RawWord, _wait: &mut ReadyWait<'_, '_>| {
+                    let handle = spec
+                        .spawn_placed(
+                            node.clone(),
+                            Placement {
+                                link: Some(sup_raw_pid),
+                                ..Placement::default()
+                            },
+                        )
+                        .map_err(|source| SupervisorChildStartError::Spawn { source })?;
+                    let _ = node.core.inner.dir.send_signal(
+                        sup_raw_pid,
+                        dreamvm_core_actor::SignalEnvelope::Link {
+                            from: handle.raw_pid(),
                         },
-                    )
-                    .map_err(|source| SupervisorChildStartError::Spawn { source })?;
-                let _ = node.core.inner.dir.send_signal(
-                    sup_raw_pid,
-                    dreamvm_core_actor::SignalEnvelope::Link {
-                        from: handle.raw_pid(),
-                    },
-                );
-                Ok(StartedChildInstance {
-                    handle,
-                    nested_tracker: None,
-                })
-            })),
+                    );
+                    Ok(StartedChildInstance {
+                        handle,
+                        nested_tracker: None,
+                    })
+                },
+            )),
         }
     }
 
@@ -2879,15 +2977,17 @@ impl Child {
             shutdown: Shutdown::Infinity,
             child_type: ChildType::Supervisor,
             significant: false,
-            starter: Arc::new(Mutex::new(move |node: Node, sup_raw_pid: RawWord| {
-                let sup_handle = node
-                    .spawn_supervisor_with_parent(spec.clone(), Some(sup_raw_pid))
-                    .map_err(|e| SupervisorChildStartError::NestedSupervisor(Box::new(e)))?;
-                Ok(StartedChildInstance {
-                    handle: sup_handle.process.clone(),
-                    nested_tracker: Some(sup_handle.tracker),
-                })
-            })),
+            starter: Arc::new(Mutex::new(
+                move |node: Node, sup_raw_pid: RawWord, wait: &mut ReadyWait<'_, '_>| {
+                    let sup_handle = node
+                        .spawn_supervisor_waiting(spec.clone(), Some(sup_raw_pid), wait)
+                        .map_err(|e| SupervisorChildStartError::NestedSupervisor(Box::new(e)))?;
+                    Ok(StartedChildInstance {
+                        handle: sup_handle.process.clone(),
+                        nested_tracker: Some(sup_handle.tracker),
+                    })
+                },
+            )),
         }
     }
 
@@ -3286,12 +3386,13 @@ fn start_sup_entry(
     sup_raw_pid: RawWord,
     tracker: &SubtreeTracker,
     child: &Child,
+    wait: &mut ReadyWait<'_, '_>,
 ) -> Result<StartedChildInstance, SupervisorChildStartError> {
     let mut guard = child
         .starter
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let inst = (*guard)(node.clone(), sup_raw_pid)?;
+    let inst = (*guard)(node.clone(), sup_raw_pid, wait)?;
     tracker.record_pid(inst.handle.raw_pid());
     if let Some(ref sub) = inst.nested_tracker {
         tracker.record_sub(sub.clone());
@@ -3447,7 +3548,7 @@ fn run_supervisor_fiber(
     spec: SupervisorSpec,
     tracker: SubtreeTracker,
     cmd_rx: mpsc::Receiver<SupCommand>,
-    startup_tx: mpsc::SyncSender<Result<(), SpecError>>,
+    startup_tx: ReadySender<Result<(), SpecError>>,
 ) -> Result<(), FiberExit> {
     let mut drop_guard = SubtreeDropGuard {
         tracker: tracker.clone(),
@@ -3472,7 +3573,7 @@ fn run_supervisor_fiber(
             let _ = node.core.inner.dir.unregister_name(atom_id);
         }
         drop_guard.disarmed = true;
-        let _ = startup_tx.send(Err(error));
+        startup_tx.send(Err(error));
         return Ok(());
     }
 
@@ -3481,7 +3582,16 @@ fn run_supervisor_fiber(
 
     // Start initial children in forward order; roll back in reverse order on failure!
     for child in spec.children {
-        match start_sup_entry(&node, sup_raw_pid, &tracker, &child) {
+        match start_sup_entry(
+            &node,
+            sup_raw_pid,
+            &tracker,
+            &child,
+            &mut ReadyWait::Fiber {
+                fiber: &mut *fiber,
+                stashed_exits: &mut stashed_exits,
+            },
+        ) {
             Ok(inst) => {
                 entries.push(SupEntry {
                     child,
@@ -3504,7 +3614,7 @@ fn run_supervisor_fiber(
                     let _ = node.core.inner.dir.unregister_name(atom_id);
                 }
                 drop_guard.disarmed = true;
-                let _ = startup_tx.send(Err(SpecError::InitialChild {
+                startup_tx.send(Err(SpecError::InitialChild {
                     id: failed_id,
                     source,
                 }));
@@ -3513,7 +3623,7 @@ fn run_supervisor_fiber(
         }
     }
 
-    let _ = startup_tx.send(Ok(()));
+    startup_tx.send(Ok(()));
 
     let mut restart_history: VecDeque<Instant> = VecDeque::new();
 
@@ -3531,7 +3641,16 @@ fn run_supervisor_fiber(
                         let _ = reply.send(Err(err));
                         continue;
                     }
-                    match start_sup_entry(&node, sup_raw_pid, &tracker, &child) {
+                    match start_sup_entry(
+                        &node,
+                        sup_raw_pid,
+                        &tracker,
+                        &child,
+                        &mut ReadyWait::Fiber {
+                            fiber: &mut *fiber,
+                            stashed_exits: &mut stashed_exits,
+                        },
+                    ) {
                         Ok(inst) => {
                             let h = inst.handle.clone();
                             entries.push(SupEntry {
@@ -3574,7 +3693,16 @@ fn run_supervisor_fiber(
                         let _ = reply.send(Err(SupervisorOperationError::Running(id)));
                         continue;
                     }
-                    match start_sup_entry(&node, sup_raw_pid, &tracker, &entries[idx].child) {
+                    match start_sup_entry(
+                        &node,
+                        sup_raw_pid,
+                        &tracker,
+                        &entries[idx].child,
+                        &mut ReadyWait::Fiber {
+                            fiber: &mut *fiber,
+                            stashed_exits: &mut stashed_exits,
+                        },
+                    ) {
                         Ok(inst) => {
                             let h = inst.handle.clone();
                             entries[idx].running = Some(inst);
@@ -3764,7 +3892,16 @@ fn run_supervisor_fiber(
                 if entries[idx].running.is_some() {
                     continue;
                 }
-                match start_sup_entry(&node, sup_raw_pid, &tracker, &entries[idx].child) {
+                match start_sup_entry(
+                    &node,
+                    sup_raw_pid,
+                    &tracker,
+                    &entries[idx].child,
+                    &mut ReadyWait::Fiber {
+                        fiber: &mut *fiber,
+                        stashed_exits: &mut stashed_exits,
+                    },
+                ) {
                     Ok(inst) => {
                         entries[idx].running = Some(inst);
                     }
@@ -4545,7 +4682,16 @@ impl Node {
     }
 
     fn spawn_process_inner<H>(&self, spec: ProcessSpec<H>) -> Result<ProcessHandle, SpawnError> {
-        let (init_gate, init_rx) = InitGate::new();
+        self.spawn_process_waiting(spec, &mut ReadyWait::Thread)
+    }
+
+    /// Spawns `spec` and awaits its readiness through `wait`.
+    fn spawn_process_waiting<H>(
+        &self,
+        spec: ProcessSpec<H>,
+        wait: &mut ReadyWait<'_, '_>,
+    ) -> Result<ProcessHandle, SpawnError> {
+        let (init_gate, init_rx) = InitGate::new(wait.waker(self));
         let (core_spec, wait_init, init_timeout) = spec.into_core_spec(self.clone(), init_gate);
         let core = self
             .core
@@ -4555,13 +4701,13 @@ impl Node {
 
         if wait_init {
             let budget = init_timeout.unwrap_or(Duration::from_secs(5));
-            match init_rx.recv_timeout(budget) {
+            match wait.recv(&init_rx, Some(budget)) {
                 Ok(Ok(())) => {}
                 Ok(Err(exit)) => {
                     let _ = self.core.exit_raw(raw_pid, "kill");
                     let settle_dl = Instant::now() + Duration::from_millis(200);
                     while self.core.is_alive_raw(raw_pid) && Instant::now() < settle_dl {
-                        std::thread::sleep(Duration::from_micros(100));
+                        wait.pause(Duration::from_micros(100));
                     }
                     let reason = Atom::from_utf8(exit.reason_atom.as_bytes()).map_or_else(
                         |_| init_failure_reason(self, &exit.reason_atom),
@@ -4573,7 +4719,7 @@ impl Node {
                     let _ = self.core.exit_raw(raw_pid, "kill");
                     let settle_dl = Instant::now() + Duration::from_millis(200);
                     while self.core.is_alive_raw(raw_pid) && Instant::now() < settle_dl {
-                        std::thread::sleep(Duration::from_micros(100));
+                        wait.pause(Duration::from_micros(100));
                     }
                     return Err(SpawnError::InitTimeout { timeout: budget });
                 }
@@ -4716,6 +4862,16 @@ impl Node {
         spec: SupervisorSpec,
         parent_raw: Option<RawWord>,
     ) -> Result<SupervisorHandle, SpecError> {
+        self.spawn_supervisor_waiting(spec, parent_raw, &mut ReadyWait::Thread)
+    }
+
+    /// Spawns a supervisor and awaits its initial children through `wait`.
+    fn spawn_supervisor_waiting(
+        &self,
+        spec: SupervisorSpec,
+        parent_raw: Option<RawWord>,
+        wait: &mut ReadyWait<'_, '_>,
+    ) -> Result<SupervisorHandle, SpecError> {
         if self.core.inner.stopped.load(Ordering::Acquire) {
             return Err(SpecError::VmStopped);
         }
@@ -4737,7 +4893,8 @@ impl Node {
         let tracker = SubtreeTracker::new();
         let tracker_for_fiber = tracker.clone();
         let (cmd_tx, cmd_rx) = mpsc::channel::<SupCommand>();
-        let (startup_tx, startup_rx) = mpsc::sync_channel::<Result<(), SpecError>>(1);
+        let (startup_tx, startup_rx) =
+            ReadySender::<Result<(), SpecError>>::channel(wait.waker(self));
 
         let sup_name_opt = spec.name.clone();
         let node_for_fiber = self.clone();
@@ -4773,7 +4930,7 @@ impl Node {
         })?;
         let sup_raw_pid = core_handle.raw_pid();
 
-        match startup_rx.recv() {
+        match wait.recv(&startup_rx, None) {
             Ok(Ok(())) => {
                 let handle = SupervisorHandle {
                     process: ProcessHandle {
@@ -4791,7 +4948,7 @@ impl Node {
             Ok(Err(err)) => {
                 let settle_dl = Instant::now() + Duration::from_millis(200);
                 while self.core.is_alive_raw(sup_raw_pid) && Instant::now() < settle_dl {
-                    std::thread::sleep(Duration::from_micros(100));
+                    wait.pause(Duration::from_micros(100));
                 }
                 Err(err)
             }
