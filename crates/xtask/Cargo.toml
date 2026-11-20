@@ -24,6 +24,15 @@ dreamvm-bif-maps = { path = "../dreamvm-bif-maps" }
 dreamvm-bif-asn1 = { path = "../dreamvm-bif-asn1" }
 dreamvm-bif-jiffy = { path = "../dreamvm-bif-jiffy" }
 dreamvm-ets = { path = "../dreamvm-ets" }
+dreamvm-logging = { path = "../dreamvm-logging" }
+dreamvm-bif-os-mon = { path = "../dreamvm-bif-os-mon" }
+dreamvm-bif-password = { path = "../dreamvm-bif-password" }
+dreamvm-bif-zstd = { path = "../dreamvm-bif-zstd" }
+dreamvm-bif-crypto = { path = "../dreamvm-bif-crypto" }
+dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang" }
+dreamvm-bif-file = { path = "../dreamvm-bif-file" }
+dreamvm-bif-inet = { path = "../dreamvm-bif-inet" }
+dreamvm-bif-pg = { path = "../dreamvm-bif-pg" }
 dreamvm-test-toolchain = { path = "../dreamvm-test-toolchain" }
 
 # `surface-inventory` and `check-bif-duplicates` parse `#[bif]` attributes,

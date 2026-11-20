@@ -3961,14 +3961,6 @@ fn impl_erlang_pre_loaded_0<'call>(
     })
 }
 
-fn impl_erlang_ports_0<'call>(
-    call: &mut CompatNativeCall<'call>,
-    _args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    #[allow(clippy::redundant_closure)]
-    call.return_built(|b| b.nil())
-}
-
 fn build_core_packet_value<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     val: crate::decode_packet::PacketValue,
@@ -5098,15 +5090,6 @@ register_erl_cbif!(
     1,
     true
 );
-register_erl_cbif!(
-    cbif_erlang_ports_0,
-    impl_erlang_ports_0,
-    "erlang",
-    "ports",
-    0,
-    1,
-    true
-);
 
 fn impl_erlang_bitstring_to_list_1<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
@@ -5471,7 +5454,6 @@ pub fn core_bif_link_anchor() -> usize {
         cbif_erts_beamfile_md5_1 as *const (),
         cbif_erts_get_creation_0 as *const (),
         cbif_erlang_pre_loaded_0 as *const (),
-        cbif_erlang_ports_0 as *const (),
         impl_erlang_bitstring_to_list_1 as *const (),
         impl_erlang_list_to_bitstring_1 as *const (),
         impl_erlang_decode_packet_3 as *const (),

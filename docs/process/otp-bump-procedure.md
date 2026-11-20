@@ -94,33 +94,24 @@ mise exec -- erl -noshell -eval 'io:put_chars(code:which(gen_server)), halt().'
 The following crates have committed oracle artifacts:
 
 - `dreamvm-bif-erlang`: `bif_oracle.toml`, `zlib_oracle.toml`
-- `dreamvm-interp`: `interp_oracle.toml`
-- `dreamvm-process`: `process_oracle.toml` (including mailbox/receive-order
-  behavior owned by the process runtime)
-- `dreamvm-messaging`: `tests/fixtures/messaging_oracle.etf`
-- `dreamvm-sched`: `gc_stress_oracle.toml`
+- `dreamvm-core-jit`: `interp_oracle.toml`, `process_oracle.toml` (including
+  mailbox/receive-order behavior owned by the actor runtime), `trace_oracle.toml`
+- `dreamvm-core-exec`: `gc_stress_oracle.toml`
 - `dreamvm-bif-lists`: `lists_oracle.toml`
 - `dreamvm-bif-maps`: `maps_oracle.toml`
 - `dreamvm-ets`: `ets_oracle.toml`
-- `dreamvm-persistent-term`: `persistent_term_oracle.toml`
-- `dreamvm-code-server`: `code_server_oracle.toml`
+- `dreamvm-core-bif`: `persistent_term_oracle.toml`
+- `dreamvm-core-code`: `code_server_oracle.toml`, `loader_oracle.toml`
 - `dreamvm-bif-crypto`: `crypto_oracle.toml`
 - `dreamvm-bif-asn1`: `asn1_ber_oracle.toml` (full regen, not spot-check)
 - `dreamvm-bif-pg`: `pg_oracle.toml`
 - `dreamvm-logging`: `logger_oracle.toml`
 - `dreamvm-bif-jiffy`: `jiffy_oracle.toml` (conditionally live)
-- `dreamvm-atom-table`: `atom_table_oracle.toml`
 - `dreamvm-port`: `port_oracle.toml`
 
 Run `cargo xtask gen-all-oracles` after updating the pin.  Each
 generator drives the real OTP toolchain and compares against the
 committed oracle; divergences are printed.
-
-Regenerate the messaging ETF transcript with `cargo xtask
-gen-messaging-oracle`, then update its `tests/fixtures/.provenance.toml` OTP
-version. Review the stable protocol projection with `cargo xtask
-gen-messaging-oracle --verify`; raw pids, refs, node names, and connection ids
-are expected to change.
 
 For spot-check oracles (most of the above): the generators report
 pass/fail but do not rewrite the oracle file.  If an oracle diverges

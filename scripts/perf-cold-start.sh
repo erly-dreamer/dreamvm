@@ -2,9 +2,10 @@
 #
 # perf-cold-start.sh -- Class-4 cold-start measurement rig.
 #
-# The historical `cold_start/kernel_boot_to_ready` row remains the only
-# <100 ms bar input. Integrated rows use the public embedding boundary to
-# separate disk OTP boot, embedded bundle validation, and embedded OTP boot.
+# The `cold_start_integrated/disk_otp_boot_to_ready` row (`Vm::start_blocking`
+# over the pinned OTP's disk `lib` directory) is the <100 ms bar input. The
+# integrated rows use the public embedding boundary to separate disk OTP boot,
+# embedded bundle validation, and embedded OTP boot.
 # Binary wall-clock rows explicitly force disk or embedded OTP so ambient
 # `DREAM_OTP_ROOT` cannot silently change the subject. Paired short-tooling
 # rows exercise real Erlang escript, Elixir evaluation, and a warmed
@@ -168,7 +169,6 @@ cleanup() {
   rm -rf "$SCRATCH"
 }
 trap cleanup EXIT
-LOW_OUT="$SCRATCH/cold-start-low-level.txt"
 INTEGRATED_OUT="$SCRATCH/cold-start-integrated.txt"
 BASE_REPORT="$SCRATCH/base-report.json"
 DIAGNOSTIC_REPORT="$SCRATCH/diagnostic-report.json"
@@ -232,13 +232,6 @@ PYEOF
   || fail "cannot warm the Gleam short-tooling fixture"
 
 echo
-echo "perf-cold-start: running historical low-level Criterion rows..."
-if ! (cd "$ROOT" && DREAM_OTP_ROOT="$OTP_ROOT" \
-  cargo bench -p dreamvm --bench cold_start) >"$LOW_OUT" 2>&1; then
-  cat "$LOW_OUT" >&2
-  fail "historical cold_start bench failed"
-fi
-
 echo "perf-cold-start: running integrated disk/archive Criterion rows..."
 if ! (cd "$ROOT" && DREAM_OTP_ROOT="$OTP_ROOT" \
   DREAM_EMBED_OTP_ZIP_POLICY="$OTP_ZIP_POLICY" \
@@ -350,7 +343,6 @@ subject = {
         "warmup": "dependency-free Gleam build once, then one untimed internal-enabled and production-disabled invocation per workload",
     },
     "command_descriptions": {
-        "low_level": "cargo bench -p dreamvm --bench cold_start",
         "release_build": f"DREAM_EMBED_OTP_ZIP_POLICY={otp_zip_policy} cargo build --release -p dreamvm-cli",
         "integrated": f"DREAM_EMBED_OTP_ZIP_POLICY={otp_zip_policy} cargo bench -p dreamvm-cli --bench embedded_cold_start --no-default-features --features embedded-otp",
         "embedded_cli": "env -u DREAM_OTP_ROOT DREAMVM_INTERNAL_ENABLE_OTP_BOOT_IMAGE=1 dreamvm erl -noshell -eval halt(0).",
@@ -370,16 +362,13 @@ PYEOF
 )" || fail "cannot assemble subject provenance"
 
 python3 "$REPORT_PY" build \
-  --bench-output "$LOW_OUT" \
   --bench-output "$INTEGRATED_OUT" \
-  --row cold_start/scheduler_init \
-  --row cold_start/kernel_boot_to_ready \
   --row cold_start_integrated/disk_otp_boot_to_ready \
   --row cold_start_integrated/embedded_otp_bundle_construct \
   --row cold_start_integrated/embedded_otp_boot_to_ready \
   --row cold_start_integrated/embedded_otp_boot_to_ready_image_disabled \
   --subject-json "$SUBJECT_JSON" >"$BASE_REPORT" \
-  || { cat "$LOW_OUT" >&2; cat "$INTEGRATED_OUT" >&2; fail "Criterion report parse failed"; }
+  || { cat "$INTEGRATED_OUT" >&2; fail "Criterion report parse failed"; }
 
 TRACE_FILTER='dreamvm_code_server::load=trace,dreamvm_code_server::boot_image=debug'
 echo "perf-cold-start: recording paired same-binary admission diagnostics..." >&2
@@ -640,8 +629,6 @@ report_value() {
   python3 "$REPORT_PY" value --report "$FINAL_REPORT" --row "$1" --precision "$2"
 }
 
-SCHED_INIT_MS="$(report_value cold_start/scheduler_init 3)" || fail "missing scheduler row"
-KERNEL_BOOT_MS="$(report_value cold_start/kernel_boot_to_ready 1)" || fail "missing kernel row"
 DISK_BOOT_MS="$(report_value cold_start_integrated/disk_otp_boot_to_ready 1)" \
   || fail "missing integrated disk row"
 BUNDLE_MS="$(report_value cold_start_integrated/embedded_otp_bundle_construct 3)" \
@@ -672,7 +659,7 @@ GLEAM_TOOL_DISABLED_MS="$(report_value gleam_run_warm_image_disabled 3)" \
   || fail "missing image-disabled Gleam short-tooling wall row"
 
 BAR_MS=100.0
-VERDICT="$(awk -v v="$KERNEL_BOOT_MS" -v bar="$BAR_MS" \
+VERDICT="$(awk -v v="$DISK_BOOT_MS" -v bar="$BAR_MS" \
   'BEGIN { if (v+0 < bar+0) print "PASS"; else print "FAIL" }')"
 
 echo
@@ -683,14 +670,10 @@ echo "  ZIP policy   : $OTP_ZIP_POLICY"
 echo "  host         : $HOST, $(nproc) CPUs"
 echo "  clean guard  : REQUIRE_CLEAN=$REQUIRE_CLEAN"
 echo
-echo "--- Historical low-level Criterion (bar boundary unchanged) ---"
-echo "  cold_start/scheduler_init         : $SCHED_INIT_MS ms"
-echo "  cold_start/kernel_boot_to_ready   : $KERNEL_BOOT_MS ms"
-echo "  Bar                               : <${BAR_MS} ms"
-echo "  Verdict                           : $VERDICT"
-echo
-echo "--- Integrated public Vm::start_blocking boundary (informational) ---"
+echo "--- Integrated public Vm::start_blocking boundary ---"
 echo "  disk_otp_boot_to_ready            : $DISK_BOOT_MS ms"
+echo "  Bar (disk_otp_boot_to_ready)      : <${BAR_MS} ms"
+echo "  Verdict                           : $VERDICT"
 echo "  embedded_otp_bundle_construct     : $BUNDLE_MS ms"
 echo "  embedded_otp_boot_to_ready        : $EMBEDDED_BOOT_MS ms"
 echo "  embedded_otp_boot_image_disabled  : $EMBEDDED_DISABLED_BOOT_MS ms"
@@ -717,10 +700,10 @@ if [ -n "$REPORT_OUT" ]; then
 fi
 
 if [ "$VERDICT" = "PASS" ]; then
-  echo "perf-cold-start: PASS -- historical kernel row ${KERNEL_BOOT_MS}ms < ${BAR_MS}ms."
+  echo "perf-cold-start: PASS -- disk_otp_boot_to_ready ${DISK_BOOT_MS}ms < ${BAR_MS}ms."
   exit 0
 fi
 
-echo "perf-cold-start: FAIL -- historical kernel row ${KERNEL_BOOT_MS}ms >= ${BAR_MS}ms." >&2
+echo "perf-cold-start: FAIL -- disk_otp_boot_to_ready ${DISK_BOOT_MS}ms >= ${BAR_MS}ms." >&2
 echo "  Re-run on a quiescent host before treating a host-sensitive miss as a regression." >&2
 exit 1

@@ -39,8 +39,6 @@ from perf_cold_start_report import (  # noqa: E402
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures/cold-start-production-default-spot"
 ROWS = [
-    "cold_start/scheduler_init",
-    "cold_start/kernel_boot_to_ready",
     "cold_start_integrated/disk_otp_boot_to_ready",
     "cold_start_integrated/embedded_otp_bundle_construct",
     "cold_start_integrated/embedded_otp_boot_to_ready",
@@ -121,24 +119,20 @@ class CriterionParserTests(unittest.TestCase):
         output = "".join(
             [
                 row(ROWS[0], "450", "500", "550", "ns"),
-                "cold_start/not_kernel_boot_to_ready\n  time: [1 ms 2 ms 3 ms]\n",
+                "cold_start_integrated/not_disk_otp_boot_to_ready\n  time: [1 ms 2 ms 3 ms]\n",
                 row(ROWS[1], "0.08", "0.09", "0.10", "s"),
-                row(ROWS[2], "80", "90", "100", "ms"),
-                "\x1b[32m" + row(ROWS[3], "950", "1000", "1050", "us") + "\x1b[0m",
-                row(ROWS[4], "850", "900", "950", "µs").replace("\n", "\r"),
-                row(ROWS[5], "1.1", "1.2", "1.3", "ms"),
+                "\x1b[32m" + row(ROWS[2], "950", "1000", "1050", "us") + "\x1b[0m",
+                row(ROWS[3], "850", "900", "950", "µs").replace("\n", "\r"),
             ]
         )
         parsed = parse_criterion_rows([output], ROWS)
         self.assertEqual(parsed[ROWS[0]], 0.0005)
         self.assertEqual(parsed[ROWS[1]], 90.0)
-        self.assertEqual(parsed[ROWS[2]], 90.0)
-        self.assertEqual(parsed[ROWS[3]], 1.0)
-        self.assertEqual(parsed[ROWS[4]], 0.9)
-        self.assertEqual(parsed[ROWS[5]], 1.2)
+        self.assertEqual(parsed[ROWS[2]], 1.0)
+        self.assertEqual(parsed[ROWS[3]], 0.9)
         estimates = parse_criterion_estimates([output], ROWS)
         self.assertEqual(
-            estimates[ROWS[3]], {"lower": 0.95, "point": 1.0, "upper": 1.05}
+            estimates[ROWS[2]], {"lower": 0.95, "point": 1.0, "upper": 1.05}
         )
 
     def test_duplicate_row_is_rejected(self) -> None:

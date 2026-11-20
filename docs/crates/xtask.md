@@ -188,10 +188,6 @@ Oracle generation + verification (ADR 0008):
     `gen-jiffy-oracle` (conditionally live; builds jiffy from source, skips
     gracefully when the build env is absent; reads its input set from the
     committed TOML).
-  - `gen-messaging-oracle` captures the actual OTP mailbox messages used by
-    the `dreamvm-core-exec` messaging differential as one ETF transcript. Its
-    `--verify` mode compares a stable protocol projection because runtime pids,
-    refs, node names, and connection ids are intentionally opaque.
   - Receive queues and selective receive are owned by `dreamvm-core-exec` and
     `dreamvm-core-actor`; their maintained mailbox differential is therefore
     part of `gen-process-oracle`.

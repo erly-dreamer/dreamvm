@@ -51,14 +51,15 @@ latency, expose an AOT control, or justify a README or operator claim. A public
 claim requires a representative quiet-host record which passes the performance
 bar.
 
-`scripts/perf-cold-start.sh` runs two Criterion benches. Their stable row names
-and timing boundaries are:
+`scripts/perf-cold-start.sh` runs the `embedded_cold_start` Criterion bench in
+`dreamvm-cli`. The earlier `dreamvm` `cold_start` bench (rows
+`cold_start/scheduler_init` and `cold_start/kernel_boot_to_ready`) was removed
+with the legacy runtime, and `disk_otp_boot_to_ready` is now the `<100ms` bar
+row. Its stable row names and timing boundaries are:
 
 | Row | Timed work |
 | --- | --- |
-| `cold_start/scheduler_init` | Fresh scheduler, BIF inventory, and registration of already-discovered disk ebin paths. |
-| `cold_start/kernel_boot_to_ready` | Historical synthetic disk kernel boot. Fresh scheduler setup is excluded. This remains the only `<100ms` bar row. |
-| `cold_start_integrated/disk_otp_boot_to_ready` | `Vm::start_blocking` with the pinned OTP installation's `lib` directory, starting kernel and stdlib. |
+| `cold_start_integrated/disk_otp_boot_to_ready` | `Vm::start_blocking` with the pinned OTP installation's `lib` directory, starting kernel and stdlib. This is the only `<100ms` bar row. |
 | `cold_start_integrated/embedded_otp_bundle_construct` | `compiled_runtime_bundle` over the exact OTP archive compiled into the benchmark, including archive validation, followed by explicit BootImage attachment. The attachment preserves this historical comparison row; it is not the production default. |
 | `cold_start_integrated/embedded_otp_boot_to_ready` | `Vm::start_blocking` with that explicitly image-enabled comparison bundle, starting kernel and stdlib. Bundle construction is untimed setup. |
 | `cold_start_integrated/embedded_otp_boot_to_ready_image_disabled` | The same executable, archive, and readiness boundary through the production-default bundle, with the BootImage left detached. |
@@ -66,8 +67,9 @@ and timing boundaries are:
 The integrated boot rows return the running `Vm` from Criterion's timed
 routine. `BatchSize::PerIteration` ends the measurement before Criterion drops
 that value, so teardown is excluded. The disk and embedded rows cross the same
-readiness boundary. They must not be compared directly with the narrower
-historical bar row.
+readiness boundary. Earlier records in this file measured the narrower
+`kernel_boot_to_ready` row, which excluded scheduler setup; do not compare them
+directly with the integrated rows.
 
 The stock executable also recognizes
 `DREAMVM_INTERNAL_ENABLE_OTP_BOOT_IMAGE=1` for this maintainer counterfactual.
@@ -329,10 +331,9 @@ changing OTP's load order.
 
 ## Attribution target
 
-`scripts/perf-cold-start.sh`. Preserve the historical
-`kernel_boot_to_ready`/`scheduler_init` attribution while using
-`disk_otp_boot_to_ready`, `embedded_otp_bundle_construct`, and
-`embedded_otp_boot_to_ready` for archive and `BootImage` decisions.
+`scripts/perf-cold-start.sh`. Use `disk_otp_boot_to_ready` for the bar and
+`embedded_otp_bundle_construct` and `embedded_otp_boot_to_ready` for archive and
+`BootImage` decisions.
 
 Do not run the A/B while the host is concurrently compiling or benchmarking.
 After following `../quiet-host-measurement.md`, use these exact commands from
@@ -375,13 +376,13 @@ run_cold_start_policy() {
     return 1
   fi
   if ! python3 scripts/perf_cold_start_report.py value \
-    --report "$report" --row cold_start/kernel_boot_to_ready \
+    --report "$report" --row cold_start_integrated/disk_otp_boot_to_ready \
     --precision 6 >/dev/null; then
     echo "invalid canonical report for $policy" >&2
     return 1
   fi
   if [ "$harness_status" -ne 0 ]; then
-    echo "$policy retained a valid report, but the historical <100ms row missed" >&2
+    echo "$policy retained a valid report, but the <100ms row missed" >&2
   fi
 }
 run_cold_start_policy deflated || exit 1

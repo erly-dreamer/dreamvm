@@ -15,6 +15,7 @@ use crate::workspace::{rust_files_where, workspace_root};
 
 /// Internal modules excluded from the "missing matrix entry" check.
 const INTERNAL_MODULES: &[&str] = &[
+    "__dreamvm_host",
     "dreamvm_internal",
     "dreamvm_boot_driver",
     "erts_internal",
@@ -181,6 +182,13 @@ pub(crate) fn collect_bif_modules(workspace_root: &Path) -> Result<HashSet<Strin
     for reg in inventory::iter::<CoreBifRegistration>() {
         if is_erlang_module_name(reg.module) {
             modules.insert(reg.module.to_string());
+        }
+    }
+    // `gen_tcp`, `gen_udp` and the long-tail `prim_socket` entrypoints are table-only:
+    // dispatched from this table and never submitted to the inventory.
+    for entry in dreamvm_bif_inet::CORE_INET_BIF_TABLE {
+        if is_erlang_module_name(entry.module) {
+            modules.insert(entry.module.to_string());
         }
     }
 

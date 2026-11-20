@@ -294,18 +294,9 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     "file_bif_test",
     // Exact +fnuw/+fnui/+fnue warning, ordering, and trap-settlement consumer.
     "prim_file_list_dir_warning",
-    // GC accounting observable probe (ADR 0008).
-    // Returns {ComputeResult, MinGcsBefore, MinGcsAfter, RedsBefore, RedsAfter}
-    // so the oracle test can assert correctness + accounting monotonicity.
-    "gc_stats_probe",
     "gc_stress",
     // Numeric edge controls for the selected native Small multiplication body.
     "jit_small_multiply",
-    // Self-tail accumulator loop whose header uses `is_ge`, unlike gc_stress's
-    // `is_eq_exact`, so the unboxed type lattice stays
-    // active across iterations. run/2 is the gc_stress-equivalent workload; sum/3
-    // is a constant-addend loop for overflow-deopt testing.
-    "lattice_loop",
     // Real X-register pressure for the RA-6 storage tournament. over8/9 crosses
     // the small inline bank and over16/17 crosses the scheduler dirty cache.
     "register_storage_pressure",
@@ -317,11 +308,6 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     "counters_magic_ref_etf",
     // Fenced ETF traversal, scalar sizing and receiver-local identity laws.
     "fenced_etf_encode",
-    // Allocation-pressure GC trigger: builds a large list in one
-    // tail-recursive cons burst and returns {MinGcsBefore, MinGcsAfter, ListLen}
-    // so the oracle can assert a GC fired during the build, not only
-    // after the whole list was consed.
-    "alloc_pressure_probe",
     // A compiler-emitted allocate_heap request larger than the default young heap.
     // Returns the live list length together with OTP-observable heap sizing and GC
     // cadence so the instruction-boundary reservation can be differentially tested.
@@ -443,11 +429,8 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     "soak_mailbox",
     "portable_hash_sites",
     // Multi-scheduler fairness fixtures.
-    // Multi-scheduler fairness fixtures.
     "fairness_balanced",
-    "fairness_length",
     "fairness_producer_consumer",
-    "fairness_spawn_burst",
     // User-written OTP callback modules.
     "g1_counter",
     "native_gen_server_transaction",
@@ -1140,11 +1123,8 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     // Selected exception-from ordering across caught handlers and owner exit.
     // Source: sources/selected_exception_trace.erl. Compiled against OTP 29.0.5.
     "selected_exception_trace",
-    // Session-scoped trace smoke (trace:* / erts_internal:trace/4).
+    // Port-tracer lifecycle: new_ports default inheritance and birth/close events.
     "trace_port_lifecycle",
-    "trace_session_smoke",
-    // erlang:trace/3 flag validation + trace_info/2 MFA read-back.
-    "trace_info_readback",
     // dbg:tpl local tail-call trace regression.
     "tpl_tail_call",
     // dbg:tpl call-trace pattern whitelist: `call` flag without a pattern
@@ -1162,9 +1142,6 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     "tpl_whitelist",
     // bare `trace_pattern(MFA, true, [local])` non-tail call delivery.
     "tpl_bare_local",
-    // dbg:tpl cross-module tail-call trace regression.
-    "tpl_xmod_driver",
-    "tpl_xmod_callee",
     // dets lifecycle probe.
     "dets_probe",
     // inets boot and httpd round trip.
@@ -1307,9 +1284,6 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     "selected_receive_candidate_source_stability", // Preemption and park-survival coverage for yieldable native higher-order BIFs.
     // Source: sources/ho_bif_preempt.erl. OTP version: 29.0.5.
     "ho_bif_preempt",
-    // Size-proportional BIF reduction-cost differential probe.
-    // Source: sources/bif_reduction_cost.erl. OTP version: 29.0.5.
-    "bif_reduction_cost",
     // Real OTP `dict`, including the `ets:foldl(..,dict:store(..),dict:new(),T)`
     // callback the Dialyzer code server runs (`ets_dict_to_dict/1`).
     // The actual managed cookie callback and its protected ETS state.

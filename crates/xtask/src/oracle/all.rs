@@ -140,8 +140,8 @@ use super::{
     gen_logger_oracle, gen_pg_oracle, verify_application_oracle, verify_asn1_oracle,
     verify_bif_oracle, verify_code_server_oracle, verify_counters_oracle, verify_crypto_oracle,
     verify_ets_oracle, verify_gc_oracle, verify_interp_oracle, verify_jiffy_oracle,
-    verify_lists_oracle, verify_loader_oracle, verify_maps_oracle, verify_messaging_oracle,
-    verify_persistent_term_oracle, verify_process_oracle, verify_zlib_oracle, verify_zstd_oracle,
+    verify_lists_oracle, verify_loader_oracle, verify_maps_oracle, verify_persistent_term_oracle,
+    verify_process_oracle, verify_zlib_oracle, verify_zstd_oracle,
 };
 
 /// Type alias for a single generator row: (subcommand-label, crate-name, generator-fn).
@@ -225,11 +225,6 @@ pub fn gen_all_oracles() -> Result<(), String> {
             "gen-process-oracle",
             "dreamvm-core-jit",
             verify_process_oracle,
-        ),
-        (
-            "gen-messaging-oracle",
-            "dreamvm-core-exec",
-            verify_messaging_oracle,
         ),
         // verify-only: regenerates gc_stress_oracle.toml in memory from OTP
         // (driving each entry's inlined gc_stress recurrence) and compares

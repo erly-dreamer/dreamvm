@@ -42,10 +42,6 @@
 //!   through the pinned OTP, rewrite the deterministic subset of the committed
 //!   process-lifecycle oracle from OTP's actual output, and read the
 //!   non-deterministic subset through verbatim.
-//! - `gen-messaging-oracle`: capture the OTP mailbox messages the
-//!   messaging differential uses as one ETF transcript. `--verify`
-//!   compares a stable protocol projection because runtime pids, refs, node
-//!   names, and connection ids are intentionally opaque.
 //! - `gen-gc-oracle`     : FULL regenerator for the gc_stress oracle: drive
 //!   each of the 4 entries' `otp_expr` (inlined gc_stress recurrence) through
 //!   the pinned OTP and rewrite the committed gc_stress_oracle.toml. The
@@ -294,13 +290,6 @@ pub(crate) fn main() {
         Some("gen-interp-oracle") => exit_on_err(oracle::gen_interp_oracle()),
         Some("gen-loader-oracle") => exit_on_err(oracle::gen_loader_oracle()),
         Some("gen-process-oracle") => exit_on_err(oracle::gen_process_oracle()),
-        Some("gen-messaging-oracle") => {
-            if args.any(|arg| arg == "--verify") {
-                exit_on_err(oracle::verify_messaging_oracle())
-            } else {
-                exit_on_err(oracle::gen_messaging_oracle())
-            }
-        }
         Some("gen-gc-oracle") => exit_on_err(oracle::gen_gc_oracle()),
         Some("gen-lists-oracle") => exit_on_err(oracle::gen_lists_oracle()),
         Some("gen-maps-oracle") => exit_on_err(oracle::gen_maps_oracle()),
@@ -465,9 +454,6 @@ pub(crate) fn usage() {
     eprintln!("  gen-loader-oracle  regenerate the loader projection from pinned OTP (full)");
     eprintln!(
         "  gen-process-oracle regenerate the process-lifecycle oracle's deterministic subset from pinned OTP"
-    );
-    eprintln!(
-        "  gen-messaging-oracle capture OTP mailbox protocol messages as ETF; --verify checks drift"
     );
     eprintln!("  gen-gc-oracle      regenerate gc_stress oracle from pinned OTP");
     eprintln!(

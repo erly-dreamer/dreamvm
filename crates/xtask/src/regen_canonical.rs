@@ -10,8 +10,8 @@
 //!
 //! What this does NOT do: run DREAM's own test suite or prime the test-only
 //! environment (`mix local.rebar`, the Hex fixture cache) -- those are the
-//! preflight's job, not regeneration's. epmd IS primed, because
-//! `gen-messaging-oracle` boots a real distributed node.
+//! preflight's job, not regeneration's. epmd IS primed, because the
+//! distribution oracle boots real distributed nodes.
 //!
 //! It does run the *upstream* conformance suites, because their per-case
 //! baselines are recorded artifacts like any other oracle: a bump that left
@@ -20,12 +20,7 @@
 //! regeneration, which is the cost of the corpus tier being a recorded oracle
 //! rather than a live one.
 //!
-//! Idempotency caveat: `gen-messaging-oracle` rewrites the transcript ETF,
-//! which carries run-varying pids/refs/node-name/connection-id; its bytes
-//! change on every regeneration even when the dist protocol has not. The
-//! committed transcript is a single representative capture; correctness is
-//! checked by the messaging test's stable-protocol-projection comparison,
-//! not by byte-equality. Every other generator is byte-stable across runs.
+//! Every generator is byte-stable across runs.
 
 use std::path::Path;
 use std::process::Command;
@@ -120,7 +115,6 @@ const ORACLE_GENERATORS: &[&str] = &[
     "gen-lists-oracle",
     "gen-logger-oracle",
     "gen-maps-oracle",
-    "gen-messaging-oracle",
     "gen-persistent-term-oracle",
     "gen-pg-oracle",
     "gen-process-oracle",
