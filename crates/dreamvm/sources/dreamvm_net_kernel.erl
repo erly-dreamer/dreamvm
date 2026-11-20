@@ -52,50 +52,44 @@ start_link() ->
 %% values follow `net_kernel:start_link/1` (`net_kernel.erl:911`): `{ok, Pid}`,
 %% or `exit(nodistribution)` when the bring-up fails.
 start_link(Opts) when is_map(Opts) ->
-    #{name := Name,
-      name_domain := NameDomain,
-      net_ticktime := NetTicktime,
-      net_tickintensity := NetTickIntensity,
-      dist_listen := DistListen,
-      hidden := Hidden} = make_init_opts(Opts),
-    Ref = make_ref(),
-    Started =
-        case DistListen of
-            true ->
-                ok = dreamvm_internal:start_distribution(
-                       Name, NameDomain, NetTicktime, NetTickIntensity,
-                       Hidden, Ref),
-                receive {Ref, Result} -> Result end;
-            false ->
-                %% OTP's `start_protos_no_listen/4` path (and the dynamic
-                %% `undefined` node name it serves) has no native owner.
-                {error, dist_listen_false_not_supported}
-        end,
-    case Started of
-        ok ->
-            case gen_server:start_link({local, net_kernel}, ?MODULE, dynamic, []) of
-                {ok, Pid} ->
-                    {ok, Pid};
-                {error, {already_started, Pid}} ->
-                    {ok, Pid};
-                _Error ->
-                    _ = dreamvm_internal:stop_distribution(),
-                    exit(nodistribution)
-            end;
-        {error, {duplicate_name, Node}} ->
-            %% `start_protos_listen/6` and `proto_error/3` with `CleanHalt = false`
-            %% (`net_kernel.erl:2680`, `net_kernel.erl:2706`).
-            error_logger:info_msg("Protocol 'inet_tcp': the name " ++ atom_to_list(Node) ++
-                                      " seems to be in use by another Erlang node\n"),
-            exit(nodistribution);
-        {error, Reason} ->
-            %% `register_error/3` with `CleanHalt = false` (`net_kernel.erl:2699`).
-            error_logger:info_msg(
-              "Protocol 'inet_tcp': " ++
-                  lists:flatten(io_lib:format("register/listen error: ~p", [Reason])) ++
-                  "\n"),
+    case gen_server:start_link({local, net_kernel}, ?MODULE,
+                               {start, make_init_opts(Opts)}, []) of
+        {ok, Pid} ->
+            {ok, Pid};
+        {error, {already_started, Pid}} ->
+            {ok, Pid};
+        _Error ->
             exit(nodistribution)
     end.
+
+%% Brings distribution up from `init/1`, as `net_kernel:init/1` does: the name is
+%% registered first, so no peer reaches the node before `net_kernel` answers.
+start_native(#{name := Name,
+               name_domain := NameDomain,
+               net_ticktime := NetTicktime,
+               net_tickintensity := NetTickIntensity,
+               dist_listen := true,
+               hidden := Hidden}) ->
+    Ref = make_ref(),
+    ok = dreamvm_internal:start_distribution(
+           Name, NameDomain, NetTicktime, NetTickIntensity, Hidden, Ref),
+    receive {Ref, Result} -> Result end;
+start_native(#{dist_listen := false}) ->
+    %% OTP's `start_protos_no_listen/4` path (and the dynamic `undefined` node
+    %% name it serves) has no native owner.
+    {error, dist_listen_false_not_supported}.
+
+%% `net_kernel`'s failure reports with `CleanHalt = false` (`net_kernel.erl:2659-2712`).
+report_start_error({duplicate_name, Node}) ->
+    error_logger:info_msg("Protocol 'inet_tcp': the name " ++ atom_to_list(Node) ++
+                              " seems to be in use by another Erlang node\n");
+report_start_error({info_msg, Text}) ->
+    %% `create_name/3` (`net_kernel.erl:2404`) for a name it cannot build.
+    error_logger:info_msg(Text);
+report_start_error(Reason) ->
+    error_logger:info_msg(
+      "Protocol 'inet_tcp': " ++
+          lists:flatten(io_lib:format("register/listen error: ~p", [Reason])) ++ "\n").
 
 make_init_opts(Opts) ->
     NTT1 = case maps:find(net_ticktime, Opts) of
@@ -170,15 +164,24 @@ hidden_argument() ->
         _ -> false
     end.
 
-%% The state records which owner started distribution: `static` for a
-%% `-sname`/`-name` boot, `dynamic` for `net_kernel:start/1,2`. Only the
-%% dynamic owner tears the native transport down when `net_sup` stops it.
-init(Owner) ->
-    case Owner of
-        dynamic -> process_flag(trap_exit, true);
-        static -> ok
-    end,
-    {ok, Owner}.
+%% The state records which owner started distribution: `static` for a boot
+%% surrogate or the `net_sup` of a `-sname`/`-name` boot, `dynamic` for the
+%% `net_sup_dynamic` of `net_kernel:start/1,2`. Only the dynamic owner tears the
+%% native transport down when its supervisor stops it.
+init({start, Opts}) ->
+    process_flag(trap_exit, true),
+    case start_native(Opts) of
+        ok ->
+            case Opts of
+                #{supervisor := net_sup_dynamic} -> {ok, dynamic};
+                _ -> {ok, static}
+            end;
+        {error, Reason} ->
+            report_start_error(Reason),
+            {stop, Reason}
+    end;
+init(static) ->
+    {ok, static}.
 
 %% The single call this shim exists to handle: `net_adm:ping/1` sends
 %% `{is_auth, CallerNode}` as a `gen_server:call` to `{net_kernel, PeerNode}`.
