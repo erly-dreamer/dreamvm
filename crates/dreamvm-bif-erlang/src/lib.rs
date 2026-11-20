@@ -15,6 +15,7 @@
 #[macro_use]
 mod stateless;
 
+mod call_on_load;
 mod canonical_bifs;
 mod checksum;
 #[doc(hidden)]

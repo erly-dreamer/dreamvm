@@ -5860,6 +5860,7 @@ pub fn core_bif_link_anchor() -> usize {
         impl_erlang_decode_packet_3 as *const (),
     ];
     core::hint::black_box(fns).len()
+        + crate::call_on_load::link_anchor()
         + crate::dist_ctrl::link_anchor()
         + crate::dreamvm_info::link_anchor()
         + crate::term_conversions::link_anchor()

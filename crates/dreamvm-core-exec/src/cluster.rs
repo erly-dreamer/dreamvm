@@ -539,6 +539,23 @@ pub fn try_eval_kernel_bif<'code>(
             Some(eval_process_info(env, kctx, pc, *reds, arity))
         }
         ("hibernate", 3) => Some(eval_hibernate(env, pc, *reds)),
+        ("list_to_port", 1) => {
+            let creation = env
+                .code_server
+                .map_or(0, |cs| cs.local_vm_identity().creation);
+            let port = parse_port_text(env.heap, env.regs[0])
+                .map(|id| RawWord::port(id, (creation & 0x3FFF) as u16));
+            Some(match port {
+                Some(port) => Ok(port),
+                None => Err(raise_beam_error(
+                    env,
+                    pc,
+                    *reds,
+                    ATOM_ERROR,
+                    RawWord::atom(ATOM_BADARG),
+                )),
+            })
+        }
         ("processes", 0) => {
             let pids = kctx.dir.all_live_pids();
             let mut list = RawWord::nil();
@@ -3805,6 +3822,38 @@ fn read_dhandle(heap: &RegionOwner, handle: RawWord) -> Option<(u32, u64)> {
         .flatten()?;
     let conn_id = u32::try_from(conn.as_small()?).ok()?;
     Some((conn_id, read_local_ref_id(heap, entry)?))
+}
+
+/// The local port number named by a `#Port<0.N>` character list, as
+/// `erlang:list_to_port/1` reads it (`bif.c` `list_to_port_1`).
+///
+/// The `0` is the local node's channel number. A port is numbered below `2^32`
+/// here, so a larger number raises `badarg`, and no other channel is known.
+fn parse_port_text(heap: &RegionOwner, text: RawWord) -> Option<u32> {
+    // OTP copies at most 38 bytes into its parse buffer.
+    const MAX_BYTES: usize = 38;
+    let items = unpack_proper_list(heap, text)?;
+    if items.len() > MAX_BYTES {
+        return None;
+    }
+    let bytes: Vec<u8> = items
+        .iter()
+        .map(|item| item.as_small().and_then(|n| u8::try_from(n).ok()))
+        .collect::<Option<_>>()?;
+    let text = core::str::from_utf8(&bytes).ok()?;
+    let (channel, number) = text
+        .strip_prefix("#Port<")?
+        .strip_suffix('>')?
+        .split_once('.')?;
+    let digits = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+    if !digits(channel) || !digits(number) {
+        return None;
+    }
+    // Leading zeros are allowed; only channel 0 is this node.
+    if channel.bytes().any(|b| b != b'0') {
+        return None;
+    }
+    number.parse::<u32>().ok()
 }
 
 fn alloc_local_ref_gc(env: &mut InterpTurnEnv<'_, '_>, ref_id: u64) -> RawWord {

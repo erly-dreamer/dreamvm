@@ -1891,7 +1891,16 @@ fn eval_system_flag(
             RawWord::atom(ATOM_BADARG),
         )));
     };
-    let flag_str = flag_w.as_atom().and_then(|id| atoms.resolve(id))?;
+    let Some(flag_str) = flag_w.as_atom().and_then(|id| atoms.resolve(id)) else {
+        // `system_flag/2` takes only an atom flag (`bif.c` ends in `BIF_ERROR(BADARG)`).
+        return Some(Err(raise_beam_error(
+            env,
+            pc,
+            reds,
+            ATOM_ERROR,
+            RawWord::atom(ATOM_BADARG),
+        )));
+    };
     match flag_str.as_str() {
         "scheduler_wall_time" => {
             let enabled = if val_w == RawWord::atom(ATOM_TRUE) {
@@ -2115,9 +2124,45 @@ fn eval_system_flag(
             };
             Some(Ok(prev_word))
         }
-        _ => None,
+        // Flags OTP's `system_flag_2` accepts that DREAM has not implemented fall
+        // through to the stub, which is a gap. Any other flag is `badarg`.
+        flag if OTP_SYSTEM_FLAGS.contains(&flag) => None,
+        _ => Some(Err(raise_beam_error(
+            env,
+            pc,
+            reds,
+            ATOM_ERROR,
+            RawWord::atom(ATOM_BADARG),
+        ))),
     }
 }
+
+/// Every flag atom `erlang:system_flag/2` accepts in OTP 29 (`bif.c`
+/// `system_flag_2`).
+const OTP_SYSTEM_FLAGS: &[&str] = &[
+    "backtrace_depth",
+    "cpu_topology",
+    "debug_flags",
+    "dirty_cpu_schedulers_online",
+    "erts_alloc",
+    "fullsweep_after",
+    "internal_cpu_topology",
+    "max_heap_size",
+    "microstate_accounting",
+    "min_bin_vheap_size",
+    "min_heap_size",
+    "multi_scheduling",
+    "outstanding_system_requests_limit",
+    "reset_seq_trace",
+    "scheduler_bind_type",
+    "scheduler_wall_time",
+    "scheduling_statistics",
+    "schedulers_online",
+    "sequential_tracer",
+    "system_logger",
+    "time_offset",
+    "trace_control_word",
+];
 
 /// Canonical OTP 29 `F_TRACE_*` flag-bit layout, `erlang:trace/3` flag-atom parser,
 /// and `erlang:trace_info/2` read-back ordering (`erts/emulator/beam/erl_bif_trace.c`).

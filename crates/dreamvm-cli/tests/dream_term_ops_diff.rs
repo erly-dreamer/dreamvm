@@ -1,6 +1,8 @@
 //! Differential test for the pure `erlang` term operations the BIF gap sweep
 //! found missing on DREAM: `append_element/2`, `insert_element/3`,
-//! `delete_element/2`, `append/2`, `subtract/2` and `list_to_ref/1`.
+//! `delete_element/2`, `append/2`, `subtract/2` and `list_to_ref/1`, plus
+//! `get_keys/0,1`, `list_to_port/1`, the argument checks of `system_flag/2`,
+//! `call_on_load_function/1` and `external_size/1,2`.
 //!
 //! Every probe runs through the `dreamvm` binary and OTP's own `escript`; the
 //! assertion is that DREAM's stdout equals OTP's, line for line, including the
@@ -89,6 +91,72 @@ const PROBE_BODY: &str = r##"
     Pr("list_to_ref_not_list", Try(fun() -> erlang:list_to_ref(a) end)),
     Pr("list_to_ref_binary", Try(fun() -> erlang:list_to_ref(<<"#Ref<0.1.2.3>">>) end)),
     Pr("list_to_ref_improper", Try(fun() -> erlang:list_to_ref([$# | a]) end)),
+    %% get_keys/0,1: the process dictionary's keys
+    Pr("get_keys_all",
+       Try(fun() ->
+           put(k1, v), put(k2, w), put({k, 3}, v), put(k4, [v]),
+           lists:sort(erlang:get_keys())
+       end)),
+    Pr("get_keys_value",
+       Try(fun() ->
+           put(k1, v), put(k2, w), put({k, 3}, v), put(k4, [v]), put(k5, 1),
+           {lists:sort(erlang:get_keys(v)), erlang:get_keys(w), erlang:get_keys(1.0),
+            erlang:get_keys(1), erlang:get_keys([v]), erlang:get_keys(nope)}
+       end)),
+    Pr("get_keys_empty", Try(fun() -> erlang:erase(), {erlang:get_keys(), erlang:get_keys(a)} end)),
+    %% list_to_port/1
+    Pr("list_to_port_round_trip",
+       Try(fun() ->
+           lists:all(fun(P) -> erlang:list_to_port(erlang:port_to_list(P)) =:= P end,
+                     erlang:ports())
+       end)),
+    Pr("list_to_port_is_port",
+       Try(fun() -> is_port(erlang:list_to_port("#Port<0.1234>")) end)),
+    Pr("list_to_port_prints_back",
+       Try(fun() -> erlang:port_to_list(erlang:list_to_port("#Port<0.1234>")) end)),
+    Pr("list_to_port_leading_zeros",
+       Try(fun() -> erlang:port_to_list(erlang:list_to_port("#Port<00.007>")) end)),
+    [Pr("list_to_port_bad_" ++ Tag, Try(fun() -> erlang:list_to_port(Bad) end))
+     || {Tag, Bad} <- [{"channel", "#Port<1.2>"}, {"trailing", "#Port<0.2>x"},
+                       {"no_number", "#Port<0.>"}, {"no_dot", "#Port<02>"},
+                       {"empty", ""}, {"not_list", a}, {"improper", [$# | a]},
+                       {"binary", <<"#Port<0.2>">>}, {"sign", "#Port<0.-2>"},
+                       {"too_long", "#Port<0.00000000000000000000000000000002>"}]],
+    %% system_flag/2: an argument OTP rejects is badarg, not an undefined function
+    Pr("system_flag_ref", Try(fun() -> erlang:system_flag(make_ref(), 1) end)),
+    Pr("system_flag_unknown", Try(fun() -> erlang:system_flag(no_such_flag, 1) end)),
+    Pr("system_flag_not_atom", Try(fun() -> erlang:system_flag("backtrace_depth", 1) end)),
+    Pr("system_flag_bad_value", Try(fun() -> erlang:system_flag(backtrace_depth, {}) end)),
+    Pr("system_flag_negative", Try(fun() -> erlang:system_flag(backtrace_depth, -1) end)),
+    %% call_on_load_function/1: a direct call is badarg on a JIT emulator
+    Pr("call_on_load_loaded", Try(fun() -> erlang:call_on_load_function(lists) end)),
+    Pr("call_on_load_unknown", Try(fun() -> erlang:call_on_load_function(no_such_module) end)),
+    Pr("call_on_load_not_atom", Try(fun() -> erlang:call_on_load_function(1) end)),
+    %% external_size/1,2: the size of the plain encoding
+    Pr("external_size_terms",
+       Try(fun() ->
+           Ts = [a, 1, -1, 1 bsl 70, 1.5, "abc", [1, 2 | 3], {x, y}, #{a => 1}, <<1, 2>>,
+                 <<1:3>>, fun erlang:is_atom/1, {}, [], lists:seq(1, 300)],
+           [{erlang:external_size(T), byte_size(term_to_binary(T))} || T <- Ts]
+       end)),
+    Pr("external_size_compressed_is_ignored",
+       Try(fun() ->
+           T = lists:duplicate(500, a),
+           {erlang:external_size(T, [compressed]), erlang:external_size(T, [{compressed, 9}]),
+            erlang:external_size(T)}
+       end)),
+    Pr("external_size_versions",
+       Try(fun() ->
+           T = {1.5, 'é', "x"},
+           [erlang:external_size(T, [{minor_version, V}]) || V <- [0, 1, 2]]
+       end)),
+    Pr("external_size_deterministic",
+       Try(fun() -> erlang:external_size(#{b => 1, a => 2}, [deterministic]) end)),
+    [Pr("external_size_bad_" ++ Tag, Try(fun() -> erlang:external_size(a, Opts) end))
+     || {Tag, Opts} <- [{"atom", [bogus]}, {"level", [{compressed, 10}]},
+                        {"version", [{minor_version, 3}]}, {"improper", [compressed | x]},
+                        {"not_list", compressed}, {"tuple", [{x, 1}]},
+                        {"local_det", [local, deterministic]}]],
     halt(0).
 "##;
 

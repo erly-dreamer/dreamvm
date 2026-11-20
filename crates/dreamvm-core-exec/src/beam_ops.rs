@@ -55,6 +55,7 @@ pub const BIF_SLOT_ERL_SPECIAL_MIN: u64 = 0x7FFF_0000;
 const BIF_SLOT_ERL_T2B: usize = 0x7FFF_0001;
 const BIF_SLOT_ERL_B2T: usize = 0x7FFF_0002;
 const BIF_SLOT_ERL_BIN2ATOM: usize = 0x7FFF_0003;
+const BIF_SLOT_ERL_EXTSIZE: usize = 0x7FFF_0004;
 
 #[inline(always)]
 fn is_erlang_atom(atoms: &AtomTable, atom_id: u32) -> bool {
@@ -83,6 +84,7 @@ fn resolve_special_bif_slot(
         if (arity == 1 || arity == 2)
             && let Some(Some(special)) = atoms.with_str(fun_atom, |fname| match (fname, arity) {
                 ("term_to_binary", 1 | 2) => Some(BIF_SLOT_ERL_T2B),
+                ("external_size", 1 | 2) => Some(BIF_SLOT_ERL_EXTSIZE),
                 ("binary_to_term", 1 | 2) => Some(BIF_SLOT_ERL_B2T),
                 ("binary_to_atom" | "binary_to_existing_atom", 1) => Some(BIF_SLOT_ERL_BIN2ATOM),
                 _ => None,
@@ -1272,6 +1274,10 @@ pub fn try_eval_core_bif_ic(
             eval_term_to_binary_with_funs(env, atoms, arity, args_raw)
                 .map_err(|(e, c)| CoreBifFailure::Fast(e, c)),
         ),
+        BIF_SLOT_ERL_EXTSIZE => Some(
+            eval_external_size(env, atoms, arity, args_raw)
+                .map_err(|(e, c)| CoreBifFailure::Fast(e, c)),
+        ),
         BIF_SLOT_ERL_B2T => Some(
             eval_binary_to_term_core(env, atoms, arity, args_raw)
                 .map_err(|(e, c)| CoreBifFailure::Fast(e, c)),
@@ -2427,6 +2433,29 @@ pub(crate) fn pdict_get_all(env: &mut InterpTurnEnv<'_, '_>) -> RawWord {
         .as_ref()
         .map_or_else(Vec::new, |c| c.process_dict.to_vec());
     build_kv_tuple_list(env, &pairs)
+}
+
+/// `erlang:get_keys/0,1`: every key of the process dictionary, or the keys whose
+/// value matches `value` exactly (`=:=`).
+fn pdict_get_keys(env: &mut InterpTurnEnv<'_, '_>, value: Option<RawWord>) -> RawWord {
+    let keys: Vec<RawWord> = env.cold_suspended.as_ref().map_or_else(Vec::new, |cold| {
+        cold.process_dict
+            .iter()
+            .filter(|&&(_, v)| value.is_none_or(|wanted| eq_exact(env.heap, v, wanted)))
+            .map(|&(k, _)| k)
+            .collect()
+    });
+    let base = env.saved_words.len();
+    env.saved_words.extend_from_slice(&keys);
+    let mut list = RawWord::nil();
+    for i in (0..keys.len()).rev() {
+        env.saved_words.push(list);
+        let key = env.saved_words[base + i];
+        let tail = env.saved_words.pop().unwrap_or(RawWord::nil());
+        list = alloc_cons_gc(env, key, tail);
+    }
+    env.saved_words.truncate(base);
+    list
 }
 
 fn pdict_put(env: &mut InterpTurnEnv<'_, '_>, key: RawWord, val: RawWord) -> RawWord {
@@ -3627,6 +3656,16 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                 *reds = reds.saturating_sub(1);
                 let v = pdict_get_one(env, env.regs[0]);
                 return finish_bif_call_return(env, pc, *reds, v, is_tail, kctx);
+            }
+            ("get_keys", 0) => {
+                *reds = reds.saturating_sub(1);
+                let keys = pdict_get_keys(env, None);
+                return finish_bif_call_return(env, pc, *reds, keys, is_tail, kctx);
+            }
+            ("get_keys", 1) => {
+                *reds = reds.saturating_sub(1);
+                let keys = pdict_get_keys(env, Some(env.regs[0]));
+                return finish_bif_call_return(env, pc, *reds, keys, is_tail, kctx);
             }
             ("erase", 0) => {
                 *reds = reds.saturating_sub(1);
@@ -6229,6 +6268,7 @@ fn parse_core_term_to_binary_opts(
                 opts.compressed = Some(lvl as u8);
             }
             "minor_version" => match kv.1.as_small()? {
+                0 => opts.minor_version = CoreMinorVersion::V0,
                 1 => opts.minor_version = CoreMinorVersion::V1,
                 2 => opts.minor_version = CoreMinorVersion::V2,
                 _ => return None,
@@ -6242,12 +6282,18 @@ fn parse_core_term_to_binary_opts(
     Some(opts)
 }
 
-fn eval_term_to_binary_with_funs(
+/// Encodes `args_raw[0]` with the options in `args_raw[1]` (when `arity == 2`) as
+/// `erlang:term_to_binary/1,2` does, under the VM's node identity.
+///
+/// `measure_only` is `erlang:external_size/1,2`: the size is that of the plain
+/// form, so the `compressed` and `local` options are validated and then ignored.
+fn encode_term_bytes(
     env: &mut InterpTurnEnv<'_, '_>,
     atoms: &AtomTable,
     arity: u8,
     args_raw: &[RawWord],
-) -> Result<RawWord, (BifErr, RawWord)> {
+    measure_only: bool,
+) -> Result<Vec<u8>, (BifErr, RawWord)> {
     let self_pid = env.self_pid;
     let cur_mod = env.module;
     let cs_opt = env.code_server;
@@ -6276,6 +6322,11 @@ fn eval_term_to_binary_with_funs(
             local_hash_seed: local_seed,
             ..dreamvm_etf::core_wire::CoreTermToBinaryOpts::default()
         }
+    };
+    let opts = dreamvm_etf::core_wire::CoreTermToBinaryOpts {
+        compressed: opts.compressed.filter(|_| !measure_only),
+        local: opts.local && !measure_only,
+        ..opts
     };
 
     let resolver = |flags: u8, packed: u64| -> Option<LocalFunWireMeta> {
@@ -6313,13 +6364,38 @@ fn eval_term_to_binary_with_funs(
         };
         dreamvm_etf::core_wire::term_to_binary_with_funs(read, term, etf_ctx, opts, Some(&resolver))
     });
-    let bytes = match encoded_res {
-        Some(Ok(b)) => b,
+    match encoded_res {
+        Some(Ok(bytes)) => Ok(bytes),
         Some(Err(dreamvm_etf::core_wire::CoreEtfErr::SystemLimit)) => {
-            return Err((BifErr::SystemLimit, RawWord::nil()));
+            Err((BifErr::SystemLimit, RawWord::nil()))
         }
-        _ => return Err((BifErr::BadArg, RawWord::nil())),
-    };
+        _ => Err((BifErr::BadArg, RawWord::nil())),
+    }
+}
+
+/// `erlang:external_size/1,2`: the byte size `term_to_binary/1,2` would produce
+/// without compression.
+fn eval_external_size(
+    env: &mut InterpTurnEnv<'_, '_>,
+    atoms: &AtomTable,
+    arity: u8,
+    args_raw: &[RawWord],
+) -> Result<RawWord, (BifErr, RawWord)> {
+    let bytes = encode_term_bytes(env, atoms, arity, args_raw, true)?;
+    i64::try_from(bytes.len())
+        .ok()
+        .filter(|size| *size <= dreamvm_core_word::SMALL_MAX)
+        .map(RawWord::small)
+        .ok_or((BifErr::SystemLimit, RawWord::nil()))
+}
+
+fn eval_term_to_binary_with_funs(
+    env: &mut InterpTurnEnv<'_, '_>,
+    atoms: &AtomTable,
+    arity: u8,
+    args_raw: &[RawWord],
+) -> Result<RawWord, (BifErr, RawWord)> {
+    let bytes = encode_term_bytes(env, atoms, arity, args_raw, false)?;
     let (mut val, overflow) = env
         .heap
         .with_heap_mut(|h| dreamvm_core_heap::binary::alloc_binary_raw(h, &bytes))
@@ -6527,6 +6603,7 @@ fn is_erlang_runtime_builtin_export(fname: &str, arity: u8) -> bool {
             | ("exit", 1 | 2)
             | ("put", 2)
             | ("get", 0 | 1)
+            | ("get_keys", 0 | 1)
             | ("erase", 0 | 1)
             | ("garbage_collect", 0 | 1)
             | ("load_nif", 2)
@@ -8503,6 +8580,7 @@ pub fn is_native_bif_mfa_with_cs(
                     | ("cancel_timer", 1 | 2)
                     | ("read_timer", 1 | 2)
                     | ("group_leader", 0 | 2)
+                    | ("list_to_port", 1)
                     | ("apply", 2 | 3)
             )))
         || CoreBifRegistry::resolve_by_names(&m, &f, arity).is_some()

@@ -3,7 +3,7 @@
 //! Zero-AST `term_to_binary/1,2` and `binary_to_term/1,2` directly over
 //! `dreamvm-core-heap::etf_wire` (`TurnRead` / `HeapMut` / `DetachedEtfSlab`).
 //!
-//! Supports OTP `compressed` (`0..=9` zlib tag `80`), `minor_version` (`1 | 2`),
+//! Supports OTP `compressed` (`0..=9` zlib tag `80`), `minor_version` (`0 | 1 | 2`),
 //! `deterministic`, `local` (`TAG_LOCAL_EXT` `121`), `safe`, `used`, and strict
 //! `MAX_DECOMPRESSED_ETF_BYTES` zip-bomb protection without allocating any
 //! intermediate `erly_etf::Term` AST.
@@ -48,6 +48,8 @@ pub const MAX_DECOMPRESSED_ETF_BYTES: usize = 64 * 1024 * 1024;
 /// Supported OTP `term_to_binary/2` minor versions for the next-gen wire encoder.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CoreMinorVersion {
+    /// Minor version 0: as version 1, with floats as 31-byte `FLOAT_EXT` text.
+    V0,
     /// Legacy minor version 1: latin-1 `ATOM_EXT` when representable, IEEE-754 `NEW_FLOAT_EXT`.
     V1,
     /// Modern default minor version 2: UTF-8 atoms and `NEW_FLOAT_EXT`.
@@ -60,7 +62,7 @@ pub enum CoreMinorVersion {
 pub struct CoreTermToBinaryOpts {
     /// Optional zlib compression level (`0..=9`); `None` or `Some(0)` skips zlib framing.
     pub compressed: Option<u8>,
-    /// ETF atom/float encoding minor version (`1` or `2`).
+    /// ETF atom/float encoding minor version (`0`, `1` or `2`).
     pub minor_version: CoreMinorVersion,
     /// Sort map keys in deterministic BEAM term order.
     pub deterministic: bool,
@@ -310,7 +312,7 @@ pub fn term_to_binary_with_funs(
                 }
             }
         }
-        CoreMinorVersion::V1 => {
+        minor_version @ (CoreMinorVersion::V0 | CoreMinorVersion::V1) => {
             encode_term_body_core(
                 src,
                 root,
@@ -318,7 +320,7 @@ pub fn term_to_binary_with_funs(
                 EtfEncodeOpts {
                     deterministic: opts.deterministic,
                 },
-                CoreMinorVersion::V1,
+                minor_version,
                 resolve_fun,
                 &mut out,
             )?;
@@ -1320,8 +1322,13 @@ fn encode_term_body_core(
                             if !f64::from_bits(bits).is_finite() {
                                 return Err(CoreEtfErr::BadArg);
                             }
-                            out.push(TAG_NEW_FLOAT_EXT);
-                            out.extend_from_slice(&bits.to_be_bytes());
+                            if minor_version == CoreMinorVersion::V0 {
+                                out.push(TAG_FLOAT_EXT);
+                                out.extend_from_slice(&float_ext_text(f64::from_bits(bits)));
+                            } else {
+                                out.push(TAG_NEW_FLOAT_EXT);
+                                out.extend_from_slice(&bits.to_be_bytes());
+                            }
                         }
                         HDR_BIG_INT => {
                             let limb_count = RawWord::header_payload(hdr);
@@ -1607,6 +1614,20 @@ fn encode_atom_core_id(
     encode_atom_core_str(&text, minor_version, out)
 }
 
+/// The 31-byte NUL-padded `%.20e` text of a minor-version-0 `FLOAT_EXT`
+/// (`1.50000000000000000000e+00`).
+fn float_ext_text(value: f64) -> [u8; 31] {
+    let text = format!("{value:.20e}");
+    let (mantissa, exponent) = text.split_once('e').unwrap_or((&text, "0"));
+    let exponent: i32 = exponent.parse().unwrap_or(0);
+    let sign = if exponent < 0 { '-' } else { '+' };
+    let formatted = format!("{mantissa}e{sign}{:02}", exponent.unsigned_abs());
+    let mut field = [0u8; 31];
+    let bytes = formatted.as_bytes();
+    field[..bytes.len().min(31)].copy_from_slice(&bytes[..bytes.len().min(31)]);
+    field
+}
+
 fn encode_atom_core_str(
     s: &str,
     minor_version: CoreMinorVersion,
@@ -1616,7 +1637,7 @@ fn encode_atom_core_str(
     if char_count > MAX_ATOM_CHARACTERS {
         return Err(CoreEtfErr::BadArg);
     }
-    if minor_version == CoreMinorVersion::V1 {
+    if minor_version != CoreMinorVersion::V2 {
         let start = out.len();
         out.push(TAG_ATOM_EXT);
         out.extend_from_slice(&[0u8, 0u8]);
