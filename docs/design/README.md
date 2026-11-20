@@ -86,6 +86,7 @@ layout. C1 ownership is current; further physical changes remain measured choice
 - [Execution words, heap ownership, and detached values](term/term-heap-kernel-migration.md)
 - [C4 cons-arena study](term/c4-cons-arena.md): historical allocator work
 - [Bit-level binary representation](term/bit-level-binary-representation.md)
+- [Cold handle lifetime](term/cold-handle-lifetime.md): proposed GC custody for resources and magic references
 
 ### [`native/`](native/)
 
