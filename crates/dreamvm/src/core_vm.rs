@@ -372,7 +372,7 @@ impl CoreVm {
             rustler_lease: rustler_lease.clone(),
             atoms: Arc::clone(&atoms),
             resources: shared_resources,
-            ext_hooks: RwLock::new(None),
+            ext_hooks: std::sync::OnceLock::new(),
             os_signal_scope: RwLock::new(None),
         });
         dir.set_subsystems(Some(
@@ -444,17 +444,19 @@ impl CoreVm {
         &self.port_host
     }
 
-    /// Installs or clears optional upper-layer subsystem hooks (such as `CorePgService` and `CoreDreamNode`).
-    pub fn set_external_subsystem_hooks(
+    /// Installs upper-layer subsystem hooks (such as `CorePgService` and
+    /// `CoreDreamNode`) for the rest of this VM's life.
+    ///
+    /// # Errors
+    ///
+    /// Returns `hooks` unchanged when hooks are already installed.
+    pub fn install_external_subsystem_hooks(
         &self,
-        hooks: Option<Arc<dyn dreamvm_core_actor::CoreSubsystemHooks>>,
-    ) {
-        *self
-            .subsystems
-            .ext_hooks
-            .write()
-            .unwrap_or_else(|e| e.into_inner()) = hooks;
+        hooks: Arc<dyn dreamvm_core_actor::CoreSubsystemHooks>,
+    ) -> Result<(), Arc<dyn dreamvm_core_actor::CoreSubsystemHooks>> {
+        self.subsystems.ext_hooks.set(hooks)?;
         self.dir.bump_subsystems_epoch();
+        Ok(())
     }
 
     /// Makes this VM the owner of the process's OS signals; see
@@ -2207,7 +2209,9 @@ struct CoreVmSubsystems {
     rustler_lease: Option<Arc<dyn dreamvm_core_bif::nif_rustler_bridge::CoreVmRustlerLease>>,
     atoms: Arc<AtomTable>,
     resources: dreamvm_core_heap::cold_resources::SharedColdResourceTable,
-    ext_hooks: RwLock<Option<Arc<dyn dreamvm_core_actor::CoreSubsystemHooks>>>,
+    /// Upper-layer hooks, such as pg and distribution, installed at most once
+    /// so every process exit reads them without a lock.
+    ext_hooks: std::sync::OnceLock<Arc<dyn dreamvm_core_actor::CoreSubsystemHooks>>,
     /// Set once this VM claims the process's OS signals.
     os_signal_scope: RwLock<Option<dreamvm_os_signal::OsSignalScope>>,
 }
@@ -2245,9 +2249,8 @@ impl CoreVmSubsystems {
         default: R,
         f: impl FnOnce(&dyn dreamvm_core_actor::CoreSubsystemHooks) -> R,
     ) -> R {
-        let guard = self.ext_hooks.read().unwrap_or_else(|e| e.into_inner());
-        match guard.as_deref() {
-            Some(ext) => f(ext),
+        match self.ext_hooks.get() {
+            Some(ext) => f(ext.as_ref()),
             None => default,
         }
     }
@@ -2582,269 +2585,8 @@ impl dreamvm_core_actor::CoreSubsystemHooks for CoreVmSubsystems {
         let _ = self.socket_registry.demonitor_socket(id, mon_ref_id);
     }
 
-    fn dist_is_alive(&self) -> bool {
-        self.with_ext(false, |ext| ext.dist_is_alive())
-    }
-
-    fn dist_longnames(&self) -> Option<bool> {
-        self.with_ext(None, |ext| ext.dist_longnames())
-    }
-
-    fn dist_get_net_ticktime(&self) -> u64 {
-        self.with_ext(60, |ext| ext.dist_get_net_ticktime())
-    }
-
-    fn dist_set_net_ticktime(&self, secs: u64) -> &'static str {
-        self.with_ext("ignored", |ext| ext.dist_set_net_ticktime(secs))
-    }
-
-    fn dist_nodes(
-        &self,
-        filter_words: Option<&[RawWord]>,
-        atoms: &AtomTable,
-    ) -> Result<Vec<u32>, u32> {
-        self.with_ext(Ok(Vec::new()), |ext| ext.dist_nodes(filter_words, atoms))
-    }
-
-    fn dist_connect_node(&self, node_atom: u32, atoms: &AtomTable) -> Result<u32, u32> {
-        self.with_ext(Ok(atoms.intern("ignored")), |ext| {
-            ext.dist_connect_node(node_atom, atoms)
-        })
-    }
-
-    fn dist_disconnect_node(&self, node_atom: u32, atoms: &AtomTable) -> Result<u32, u32> {
-        self.with_ext(Ok(atoms.intern("ignored")), |ext| {
-            ext.dist_disconnect_node(node_atom, atoms)
-        })
-    }
-
-    fn dist_monitor_nodes(
-        &self,
-        caller_pid: RawWord,
-        flag: bool,
-        opts: &[RawWord],
-        heap: &RegionOwner,
-        atoms: &AtomTable,
-    ) -> Result<(), u32> {
-        self.with_ext(Ok(()), |ext| {
-            ext.dist_monitor_nodes(caller_pid, flag, opts, heap, atoms)
-        })
-    }
-
-    fn dist_monitor_node(
-        &self,
-        caller_pid: RawWord,
-        node_atom: u32,
-        flag: bool,
-        atoms: &AtomTable,
-    ) -> Result<(), u32> {
-        self.with_ext(
-            dreamvm_core_actor::monitor_node_when_not_alive(node_atom, atoms),
-            |ext| ext.dist_monitor_node(caller_pid, node_atom, flag, atoms),
-        )
-    }
-
-    fn dist_monitor_node_opts(
-        &self,
-        caller_pid: RawWord,
-        node_atom: u32,
-        flag: bool,
-        allow_passive_connect: bool,
-        atoms: &AtomTable,
-    ) -> Result<(), u32> {
-        self.with_ext(
-            dreamvm_core_actor::monitor_node_when_not_alive(node_atom, atoms),
-            |ext| {
-                ext.dist_monitor_node_opts(
-                    caller_pid,
-                    node_atom,
-                    flag,
-                    allow_passive_connect,
-                    atoms,
-                )
-            },
-        )
-    }
-
-    fn dist_send_remote_pid(
-        &self,
-        caller_pid: RawWord,
-        remote_pid_word: RawWord,
-        msg_word: RawWord,
-        noconnect: bool,
-        nosuspend: bool,
-        heap: &mut RegionOwner,
-        atoms: &AtomTable,
-    ) -> Result<&'static str, u32> {
-        let guard = self.ext_hooks.read().unwrap_or_else(|e| e.into_inner());
-        match guard.as_deref() {
-            Some(ext) => ext.dist_send_remote_pid(
-                caller_pid,
-                remote_pid_word,
-                msg_word,
-                noconnect,
-                nosuspend,
-                heap,
-                atoms,
-            ),
-            None => Ok("ok"),
-        }
-    }
-
-    fn dist_send_remote_alias(
-        &self,
-        caller_pid: RawWord,
-        remote_alias_ref_word: RawWord,
-        msg_word: RawWord,
-        noconnect: bool,
-        nosuspend: bool,
-        heap: &mut RegionOwner,
-        atoms: &AtomTable,
-    ) -> Result<&'static str, u32> {
-        let guard = self.ext_hooks.read().unwrap_or_else(|e| e.into_inner());
-        match guard.as_deref() {
-            Some(ext) => ext.dist_send_remote_alias(
-                caller_pid,
-                remote_alias_ref_word,
-                msg_word,
-                noconnect,
-                nosuspend,
-                heap,
-                atoms,
-            ),
-            None => Ok("ok"),
-        }
-    }
-
-    fn dist_send_remote_reg(
-        &self,
-        caller_pid: RawWord,
-        reg_atom: u32,
-        node_atom: u32,
-        msg_word: RawWord,
-        noconnect: bool,
-        nosuspend: bool,
-        heap: &mut RegionOwner,
-        atoms: &AtomTable,
-    ) -> Result<&'static str, u32> {
-        let guard = self.ext_hooks.read().unwrap_or_else(|e| e.into_inner());
-        match guard.as_deref() {
-            Some(ext) => ext.dist_send_remote_reg(
-                caller_pid, reg_atom, node_atom, msg_word, noconnect, nosuspend, heap, atoms,
-            ),
-            None => Ok("ok"),
-        }
-    }
-
-    fn dist_link_remote(
-        &self,
-        caller_pid: RawWord,
-        remote_pid_word: RawWord,
-        trap_exit: bool,
-        heap: &mut RegionOwner,
-        atoms: &AtomTable,
-    ) -> Result<(), u32> {
-        let guard = self.ext_hooks.read().unwrap_or_else(|e| e.into_inner());
-        match guard.as_deref() {
-            Some(ext) => ext.dist_link_remote(caller_pid, remote_pid_word, trap_exit, heap, atoms),
-            None => Ok(()),
-        }
-    }
-
-    fn dist_unlink_remote(
-        &self,
-        caller_pid: RawWord,
-        remote_pid_word: RawWord,
-        heap: &RegionOwner,
-        atoms: &AtomTable,
-    ) -> Result<(), u32> {
-        self.with_ext(Ok(()), |ext| {
-            ext.dist_unlink_remote(caller_pid, remote_pid_word, heap, atoms)
-        })
-    }
-
-    fn dist_monitor_remote(
-        &self,
-        caller_pid: RawWord,
-        target_word: RawWord,
-        mon_ref_id: u64,
-        heap: &mut RegionOwner,
-        atoms: &AtomTable,
-    ) -> Result<(), u32> {
-        let guard = self.ext_hooks.read().unwrap_or_else(|e| e.into_inner());
-        match guard.as_deref() {
-            Some(ext) => ext.dist_monitor_remote(caller_pid, target_word, mon_ref_id, heap, atoms),
-            None => Ok(()),
-        }
-    }
-
-    fn dist_demonitor_remote(&self, caller_pid: RawWord, mon_ref_id: u64) {
-        self.with_ext((), |ext| ext.dist_demonitor_remote(caller_pid, mon_ref_id));
-    }
-
-    fn dist_exit_remote(
-        &self,
-        caller_pid: RawWord,
-        remote_pid_word: RawWord,
-        reason_word: RawWord,
-        heap: &mut RegionOwner,
-        atoms: &AtomTable,
-    ) -> Result<(), u32> {
-        let guard = self.ext_hooks.read().unwrap_or_else(|e| e.into_inner());
-        match guard.as_deref() {
-            Some(ext) => {
-                ext.dist_exit_remote(caller_pid, remote_pid_word, reason_word, heap, atoms)
-            }
-            None => Ok(()),
-        }
-    }
-
-    fn dist_get_cookie(&self, peer_node_atom: Option<u32>, atoms: &AtomTable) -> Result<u32, u32> {
-        self.with_ext(Ok(atoms.intern("nocookie")), |ext| {
-            ext.dist_get_cookie(peer_node_atom, atoms)
-        })
-    }
-
-    fn dist_set_cookie(
-        &self,
-        peer_node_atom: Option<u32>,
-        cookie_atom: u32,
-        atoms: &AtomTable,
-    ) -> Result<(), u32> {
-        self.with_ext(Err(atoms.intern("distribution_not_started")), |ext| {
-            ext.dist_set_cookie(peer_node_atom, cookie_atom, atoms)
-        })
-    }
-
-    fn dist_spawn_request(
-        &self,
-        caller_pid: RawWord,
-        group_leader: RawWord,
-        node_atom: u32,
-        mod_atom: u32,
-        fun_atom: u32,
-        arg_list_word: RawWord,
-        opts_list_word: RawWord,
-        is_spawn_opt: bool,
-        heap: &mut RegionOwner,
-        atoms: &AtomTable,
-    ) -> Result<(u64, bool), u32> {
-        let guard = self.ext_hooks.read().unwrap_or_else(|e| e.into_inner());
-        match guard.as_deref() {
-            Some(ext) => ext.dist_spawn_request(
-                caller_pid,
-                group_leader,
-                node_atom,
-                mod_atom,
-                fun_atom,
-                arg_list_word,
-                opts_list_word,
-                is_spawn_opt,
-                heap,
-                atoms,
-            ),
-            None => Err(dreamvm_core_word::ATOM_BADARG),
-        }
+    fn dist_delegate(&self) -> Option<&dyn dreamvm_core_actor::CoreSubsystemHooks> {
+        self.ext_hooks.get().map(|ext| ext.as_ref())
     }
 }
 

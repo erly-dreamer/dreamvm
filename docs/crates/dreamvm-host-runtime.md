@@ -1200,9 +1200,11 @@ VM boots under its `VmConfig::named_node` name; `CoreVm::adopt_creation`
 takes the incarnation number EPMD assigns when the node starts listening, and
 updates both the Rust side and the code server's `VmIdentity` that BEAM code
 reads. An unnamed VM keeps OTP's `nonode@nohost` with creation 0.
-`CoreVm::set_external_subsystem_hooks` installs one upper-layer
-`CoreSubsystemHooks`: the VM's own hooks chain scheduler start/stop and
-process exits to it, and every `dist_*` call delegates to it. None of these
+`CoreVm::install_external_subsystem_hooks` installs one upper-layer
+`CoreSubsystemHooks` for the VM's life: the VM's own hooks chain scheduler
+start/stop and process exits to it, and the trait's default `dist_*` methods
+delegate to it through `CoreSubsystemHooks::dist_delegate`. The slot is a
+`OnceLock`, so the per-exit check is a single atomic load. None of these
 appear on `VmConfig` or `Node`. `tests/distribution_seams.rs` covers them.
 
 ### BEAM runtime plumbing

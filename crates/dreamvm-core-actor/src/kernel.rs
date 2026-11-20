@@ -1329,23 +1329,42 @@ pub trait CoreSubsystemHooks: Send + Sync {
     /// `erlang:demonitor(Ref)` for a socket monitor.
     fn demonitor_socket(&self, sock_handle: (u32, u32), mon_ref_id: u64) {}
 
+    /// The hooks of an upper runtime layer, such as a distribution node, that
+    /// every default `dist_*` method delegates to. `None` keeps the
+    /// not-alive defaults below.
+    fn dist_delegate(&self) -> Option<&dyn CoreSubsystemHooks> {
+        None
+    }
+
     /// `erlang:is_alive/0`.
     fn dist_is_alive(&self) -> bool {
+        if let Some(delegate) = self.dist_delegate() {
+            return delegate.dist_is_alive();
+        }
         false
     }
 
     /// `net_kernel:longnames/0` (`None` => `ignored`, `Some(b)` => `true | false`).
     fn dist_longnames(&self) -> Option<bool> {
+        if let Some(delegate) = self.dist_delegate() {
+            return delegate.dist_longnames();
+        }
         None
     }
 
     /// `net_kernel:get_net_ticktime/0`.
     fn dist_get_net_ticktime(&self) -> u64 {
+        if let Some(delegate) = self.dist_delegate() {
+            return delegate.dist_get_net_ticktime();
+        }
         60
     }
 
     /// `net_kernel:set_net_ticktime/1,2` (`"unchanged"`, `"change_initiated"`, or `"ignored"`).
     fn dist_set_net_ticktime(&self, secs: u64) -> &'static str {
+        if let Some(delegate) = self.dist_delegate() {
+            return delegate.dist_set_net_ticktime(secs);
+        }
         "ignored"
     }
 
@@ -1355,16 +1374,25 @@ pub trait CoreSubsystemHooks: Send + Sync {
         filter_words: Option<&[RawWord]>,
         atoms: &AtomTable,
     ) -> Result<Vec<u32>, u32> {
+        if let Some(delegate) = self.dist_delegate() {
+            return delegate.dist_nodes(filter_words, atoms);
+        }
         Ok(Vec::new())
     }
 
     /// `net_kernel:connect_node/1` (`true`, `false`, or `ignored` atom id).
     fn dist_connect_node(&self, node_atom: u32, atoms: &AtomTable) -> Result<u32, u32> {
+        if let Some(delegate) = self.dist_delegate() {
+            return delegate.dist_connect_node(node_atom, atoms);
+        }
         Ok(atoms.intern("ignored"))
     }
 
     /// `erlang:disconnect_node/1` (`true`, `false`, or `ignored` atom id).
     fn dist_disconnect_node(&self, node_atom: u32, atoms: &AtomTable) -> Result<u32, u32> {
+        if let Some(delegate) = self.dist_delegate() {
+            return delegate.dist_disconnect_node(node_atom, atoms);
+        }
         Ok(atoms.intern("ignored"))
     }
 
@@ -1377,6 +1405,9 @@ pub trait CoreSubsystemHooks: Send + Sync {
         heap: &RegionOwner,
         atoms: &AtomTable,
     ) -> Result<(), u32> {
+        if let Some(delegate) = self.dist_delegate() {
+            return delegate.dist_monitor_nodes(caller_pid, flag, opts, heap, atoms);
+        }
         Ok(())
     }
 
@@ -1388,6 +1419,9 @@ pub trait CoreSubsystemHooks: Send + Sync {
         flag: bool,
         atoms: &AtomTable,
     ) -> Result<(), u32> {
+        if let Some(delegate) = self.dist_delegate() {
+            return delegate.dist_monitor_node(caller_pid, node_atom, flag, atoms);
+        }
         monitor_node_when_not_alive(node_atom, atoms)
     }
 
@@ -1400,6 +1434,15 @@ pub trait CoreSubsystemHooks: Send + Sync {
         allow_passive_connect: bool,
         atoms: &AtomTable,
     ) -> Result<(), u32> {
+        if let Some(delegate) = self.dist_delegate() {
+            return delegate.dist_monitor_node_opts(
+                caller_pid,
+                node_atom,
+                flag,
+                allow_passive_connect,
+                atoms,
+            );
+        }
         let _ = allow_passive_connect;
         self.dist_monitor_node(caller_pid, node_atom, flag, atoms)
     }
@@ -1416,6 +1459,17 @@ pub trait CoreSubsystemHooks: Send + Sync {
         heap: &mut RegionOwner,
         atoms: &AtomTable,
     ) -> Result<&'static str, u32> {
+        if let Some(delegate) = self.dist_delegate() {
+            return delegate.dist_send_remote_pid(
+                caller_pid,
+                remote_pid_word,
+                msg_word,
+                noconnect,
+                nosuspend,
+                heap,
+                atoms,
+            );
+        }
         Ok("ok")
     }
 
@@ -1431,6 +1485,17 @@ pub trait CoreSubsystemHooks: Send + Sync {
         heap: &mut RegionOwner,
         atoms: &AtomTable,
     ) -> Result<&'static str, u32> {
+        if let Some(delegate) = self.dist_delegate() {
+            return delegate.dist_send_remote_alias(
+                caller_pid,
+                remote_alias_ref_word,
+                msg_word,
+                noconnect,
+                nosuspend,
+                heap,
+                atoms,
+            );
+        }
         let _ = (
             caller_pid,
             remote_alias_ref_word,
@@ -1456,6 +1521,11 @@ pub trait CoreSubsystemHooks: Send + Sync {
         heap: &mut RegionOwner,
         atoms: &AtomTable,
     ) -> Result<&'static str, u32> {
+        if let Some(delegate) = self.dist_delegate() {
+            return delegate.dist_send_remote_reg(
+                caller_pid, reg_atom, node_atom, msg_word, noconnect, nosuspend, heap, atoms,
+            );
+        }
         Ok("ok")
     }
 
@@ -1468,6 +1538,9 @@ pub trait CoreSubsystemHooks: Send + Sync {
         heap: &mut RegionOwner,
         atoms: &AtomTable,
     ) -> Result<(), u32> {
+        if let Some(delegate) = self.dist_delegate() {
+            return delegate.dist_link_remote(caller_pid, remote_pid_word, trap_exit, heap, atoms);
+        }
         Ok(())
     }
 
@@ -1479,6 +1552,9 @@ pub trait CoreSubsystemHooks: Send + Sync {
         heap: &RegionOwner,
         atoms: &AtomTable,
     ) -> Result<(), u32> {
+        if let Some(delegate) = self.dist_delegate() {
+            return delegate.dist_unlink_remote(caller_pid, remote_pid_word, heap, atoms);
+        }
         Ok(())
     }
 
@@ -1491,11 +1567,18 @@ pub trait CoreSubsystemHooks: Send + Sync {
         heap: &mut RegionOwner,
         atoms: &AtomTable,
     ) -> Result<(), u32> {
+        if let Some(delegate) = self.dist_delegate() {
+            return delegate.dist_monitor_remote(caller_pid, target_word, mon_ref_id, heap, atoms);
+        }
         Ok(())
     }
 
     /// Outbound `erlang:demonitor(Ref)` for a remote monitor.
-    fn dist_demonitor_remote(&self, caller_pid: RawWord, mon_ref_id: u64) {}
+    fn dist_demonitor_remote(&self, caller_pid: RawWord, mon_ref_id: u64) {
+        if let Some(delegate) = self.dist_delegate() {
+            delegate.dist_demonitor_remote(caller_pid, mon_ref_id);
+        }
+    }
 
     /// Outbound `erlang:exit(RemotePid, Reason)`.
     fn dist_exit_remote(
@@ -1506,11 +1589,23 @@ pub trait CoreSubsystemHooks: Send + Sync {
         heap: &mut RegionOwner,
         atoms: &AtomTable,
     ) -> Result<(), u32> {
+        if let Some(delegate) = self.dist_delegate() {
+            return delegate.dist_exit_remote(
+                caller_pid,
+                remote_pid_word,
+                reason_word,
+                heap,
+                atoms,
+            );
+        }
         Ok(())
     }
 
     /// `erlang:get_cookie/0,1` (`None` => local default cookie, `Some(node)` => cookie for `node`).
     fn dist_get_cookie(&self, peer_node_atom: Option<u32>, atoms: &AtomTable) -> Result<u32, u32> {
+        if let Some(delegate) = self.dist_delegate() {
+            return delegate.dist_get_cookie(peer_node_atom, atoms);
+        }
         let _ = peer_node_atom;
         Ok(atoms.intern("nocookie"))
     }
@@ -1522,6 +1617,9 @@ pub trait CoreSubsystemHooks: Send + Sync {
         cookie_atom: u32,
         atoms: &AtomTable,
     ) -> Result<(), u32> {
+        if let Some(delegate) = self.dist_delegate() {
+            return delegate.dist_set_cookie(peer_node_atom, cookie_atom, atoms);
+        }
         let _ = (peer_node_atom, cookie_atom);
         Err(atoms.intern("distribution_not_started"))
     }
@@ -1541,6 +1639,20 @@ pub trait CoreSubsystemHooks: Send + Sync {
         heap: &mut RegionOwner,
         atoms: &AtomTable,
     ) -> Result<(u64, bool), u32> {
+        if let Some(delegate) = self.dist_delegate() {
+            return delegate.dist_spawn_request(
+                caller_pid,
+                group_leader,
+                node_atom,
+                mod_atom,
+                fun_atom,
+                arg_list_word,
+                opts_list_word,
+                is_spawn_opt,
+                heap,
+                atoms,
+            );
+        }
         let _ = (
             caller_pid,
             group_leader,

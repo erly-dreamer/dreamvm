@@ -83,12 +83,14 @@ fn run_one_process(vm: &Vm) {
 }
 
 #[test]
-fn external_subsystem_hooks_see_process_exits_until_cleared() {
+fn installed_subsystem_hooks_see_process_exits_and_install_once() {
     let vm = Vm::start_blocking(VmConfig::new()).expect("VM boots");
     let hooks = Arc::new(ExitCounter::default());
-    vm.core().set_external_subsystem_hooks(Some(
-        Arc::clone(&hooks) as Arc<dyn dreamvm_core_actor::CoreSubsystemHooks>
-    ));
+    vm.core()
+        .install_external_subsystem_hooks(
+            Arc::clone(&hooks) as Arc<dyn dreamvm_core_actor::CoreSubsystemHooks>
+        )
+        .unwrap_or_else(|_| panic!("first install succeeds"));
     run_one_process(&vm);
     // The exit reaches the hooks as the process retires, which can follow the
     // waiter's wake-up.
@@ -96,15 +98,15 @@ fn external_subsystem_hooks_see_process_exits_until_cleared() {
     while hooks.0.load(Ordering::SeqCst) == 0 && std::time::Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(1));
     }
-    let seen = hooks.0.load(Ordering::SeqCst);
-    assert!(seen >= 1, "the installed hook observes the exit");
+    assert!(
+        hooks.0.load(Ordering::SeqCst) >= 1,
+        "the installed hooks observe the exit"
+    );
 
-    vm.core().set_external_subsystem_hooks(None);
-    run_one_process(&vm);
-    assert_eq!(
-        hooks.0.load(Ordering::SeqCst),
-        seen,
-        "a cleared hook is not called"
+    let second = Arc::new(ExitCounter::default());
+    assert!(
+        vm.core().install_external_subsystem_hooks(second).is_err(),
+        "hooks install once per VM"
     );
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }

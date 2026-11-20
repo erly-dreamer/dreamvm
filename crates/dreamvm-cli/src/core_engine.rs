@@ -248,7 +248,9 @@ pub(crate) fn install_core_vm_subsystems(
         next_unlink_id: AtomicU64::new(1),
         _native_children: native_children,
     });
-    vm.set_external_subsystem_hooks(Some(hooks));
+    if vm.install_external_subsystem_hooks(hooks).is_err() {
+        unreachable!("a VM's subsystem hooks are installed once, when it boots");
+    }
     pg_service
 }
 
