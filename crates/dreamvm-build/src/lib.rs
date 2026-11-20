@@ -58,3 +58,14 @@
 
 pub mod core_build;
 pub use core_build::*;
+
+/// Compiles the Rust snippets in the application assembly reference.
+///
+/// The page becomes one item whose documentation is the page, so rustdoc runs
+/// every `rust` block as a doctest. Filter it with
+/// `cargo test -p dreamvm-build --doc doc_pages`.
+#[cfg(doctest)]
+mod doc_pages {
+    #[doc = include_str!("../../../docs/reference/rust-sdk/assembly.md")]
+    pub struct RefAssembly;
+}

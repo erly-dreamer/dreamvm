@@ -315,3 +315,6 @@ RUSTDOCFLAGS="-D warnings" cargo doc -p dreamvm-test --no-deps
 cargo test -p dreamvm-test --doc
 cargo test -p dreamvm-test
 ```
+
+`cargo test -p dreamvm-test --doc doc_pages` compiles or runs every `rust`
+block in the [Rust testing guide](../guides/testing-from-rust.md).

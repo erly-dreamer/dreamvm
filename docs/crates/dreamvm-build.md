@@ -67,8 +67,12 @@ executable generation around this packer.
 
 ```console
 cargo nextest run -p dreamvm-build
+cargo test -p dreamvm-build --doc doc_pages
 just gate
 ```
+
+The `doc_pages` doctest compiles the `rust` blocks in the
+[application assembly reference](../reference/rust-sdk/assembly.md).
 
 The checked [embedded rules example](../../examples/embedded-rules/) compiles an
 Erlang module in `build.rs`, embeds the archive, and runs a standalone smoke

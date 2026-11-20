@@ -887,3 +887,14 @@ pub fn otp_app_ebin(app: &str) -> Result<PathBuf, TestVmError> {
             root,
         })
 }
+
+/// Compiles the Rust snippets in the Rust testing guide.
+///
+/// The page becomes one item whose documentation is the page, so rustdoc runs
+/// every `rust` block as a doctest. Filter it with
+/// `cargo test -p dreamvm-test --doc doc_pages`.
+#[cfg(doctest)]
+mod doc_pages {
+    #[doc = include_str!("../../../docs/guides/testing-from-rust.md")]
+    pub struct GuideTestingFromRust;
+}

@@ -22,14 +22,17 @@ the code that ships. The companion guide for BEAM-side test suites is
 
 Load a compiled module and call one exported function:
 
-```rust
+```rust,no_run
 use dreamvm_test::{OwnedTerm, Vm};
 
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
 let mut vm = Vm::new();
 let beam = std::fs::read("tests/fixtures/math.beam")?;
 vm.load_beam(&beam)?;
 let result = vm.call("math", "double", &[OwnedTerm::portable_small(21).unwrap()])?;
 assert_eq!(vm.decode::<i64>(&result)?, 42);
+# Ok(())
+# }
 ```
 
 `Vm::new()` has no code path, which is all a self-contained fixture needs. When
@@ -57,7 +60,18 @@ mailbox, or more than one interaction.
 This is the shape most interop tests take: start the Rust service, load a small
 BEAM module that calls it, and check the result of the real protocol.
 
-```rust
+```rust,no_run
+# use std::time::Duration;
+# use dreamvm_host_runtime::{NoMessage, ServiceSpec, TypedGenServer, atom};
+# use dreamvm_test::LiveVm;
+# struct RiskEngine;
+# impl TypedGenServer for RiskEngine {
+#     type Calls = NoMessage;
+#     type Cast = NoMessage;
+#     type Info = NoMessage;
+# }
+# const CHECKOUT_GUARD: &str = "-module(checkout_guard).";
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
 let vm = LiveVm::with_otp()?;
 vm.node().spawn_service_blocking(
     ServiceSpec::typed(|| RiskEngine).registered(atom("risk_engine")),
@@ -67,6 +81,8 @@ vm.load_erl(CHECKOUT_GUARD, Duration::from_secs(10))?;
 
 let approved = vm.eval_erl("checkout_guard:decision(100, 0).", Duration::from_secs(2))?;
 assert_eq!(approved.as_portable_atom(), Some(&atom("approve")));
+# Ok(())
+# }
 ```
 
 The Erlang module makes an ordinary `gen_server:call/2`; the process answering
@@ -93,10 +109,16 @@ that DREAM agrees with itself.
 That is what oracle replay is for. A TOML file records arguments and expected
 values captured from real OTP; the test replays them:
 
-```rust
+```rust,no_run
+# use dreamvm_test::{Vm, replay};
+# const FACTORIAL_BEAM: &[u8] = &[];
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+# let oracle_path = "tests/oracles/factorial_fact.oracle";
 let mut vm = Vm::new();
 vm.load_beam(FACTORIAL_BEAM)?;
 replay(&vm, "factorial", "fact", oracle_path)?;
+# Ok(())
+# }
 ```
 
 ## Assert on messages
@@ -121,7 +143,9 @@ assignment, and timer wakeups are fixed by a seed, so the same seed replays the
 same run. `assert_deterministic_across_seeds` runs a scenario twice per seed
 and fails when any two runs disagree:
 
-```rust
+```rust,no_run
+# use dreamvm_test::{SimVm, assert_deterministic_across_seeds};
+# const FACTORIAL_BEAM: &[u8] = &[];
 let outcome = assert_deterministic_across_seeds(&[1, 2, 3], 4, |sim: &mut SimVm| {
     sim.load_beam(FACTORIAL_BEAM).expect("load factorial");
     sim.call::<i64, i64>("factorial", "fact", &[12], 500)
@@ -141,9 +165,14 @@ suite: spawning peer nodes, managing `epmd`, waiting for connections, and
 cleaning up. `TestCluster` makes it a line of test setup:
 
 ```rust
+# use dreamvm_test::TestCluster;
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn survivors_keep_serving_when_a_node_dies() -> Result<(), Box<dyn std::error::Error>> {
     let mut cluster = TestCluster::start(["a", "b", "c"]).await?;
+#   cluster.stop().await;
+#   Ok(())
+# }
+# fn main() {}
 ```
 
 That boots three independent DREAM VMs in this process as a **startup-verified
@@ -156,10 +185,16 @@ share a node namespace.
 The cluster verbs are async and most take `&mut`, so the test needs a
 multi-thread Tokio runtime; the `flavor` above is what the dogfood suite uses.
 
-Run work on a specific member through its `Node` handle:
+Run work on a specific member through its distribution node handle:
 
 ```rust
-let name = cluster.on("a", |node| async move { node.name() }).await?;
+# use dreamvm_test::TestCluster;
+# async fn demo(cluster: &TestCluster) -> Result<(), Box<dyn std::error::Error>> {
+let name = cluster.on("a", |node| async move { node.local_name() }).await?;
+# let _ = name;
+# Ok(())
+# }
+# fn main() {}
 ```
 
 Then break things on purpose. The verbs are deterministic (they are not timing
