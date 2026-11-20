@@ -2565,7 +2565,10 @@ impl<S: TypedGenServer> TypedGenServerHome<S> {
             Unhandled,
         }
 
-        let turn_ev: TurnEvent<S, S::Cast, S::Info> = if timed_out {
+        // The reply tag, held before the read below borrows the heap.
+        let mut call_tag =
+            gen_call_tag(heap, msg, atom_gen_call).map(|tag| DetachedTerm::from_owner(heap, tag));
+        let turn_ev: TurnEvent<S::Cast, S::Info> = if timed_out {
             TurnEvent::Timeout
         } else {
             heap.with_turn_read(msg, |read, bw| {
@@ -2593,34 +2596,20 @@ impl<S: TypedGenServer> TypedGenServerHome<S> {
                             && let Ok(client_pid) = Pid::decode_beam(&dec, client_bw)
                         {
                             let tag_ref_id = extract_ref_or_alias(read, tag_bw, atom_alias);
-                            // A reference or `[alias | Ref]` tag is boxed: copy the
-                            // term itself so the route outlives this turn.
-                            let tag_slab = OwnedTerm::decode_beam(&dec, tag_bw)
-                                .ok()
-                                .and_then(|tag| {
-                                    encode_to_detached_slab_with_node(
-                                        &tag,
-                                        Arc::clone(&n.atoms),
-                                        Some(Arc::clone(&n.resources)),
-                                        Some(&n.nodes),
-                                        &n.node_atom,
-                                        n.creation(),
-                                    )
-                                    .ok()
-                                })
-                                .unwrap_or_else(|| {
-                                    dreamvm_nif::core_codec::encode_to_detached_slab(
-                                        &(),
-                                        Arc::clone(&n.atoms),
-                                        None,
-                                    )
-                                    .expect("unit slab")
-                                });
+                            // A caller on another node has a boxed pid that
+                            // does not outlive the turn.
+                            let raw_client = if client_bw.raw().as_pid().is_some() {
+                                client_bw.raw()
+                            } else {
+                                RawWord::nil()
+                            };
                             let reply_to = ReplyTo {
                                 client_pid,
-                                raw_client: client_bw.raw(),
+                                raw_client,
                                 tag_ref_id,
-                                tag_slab: Box::new(tag_slab),
+                                tag: call_tag
+                                    .take()
+                                    .unwrap_or(DetachedTerm::immediate(tag_bw.raw())),
                             };
                             let mut ctx = ServiceContext {
                                 self_pid: self.self_pid.clone(),
@@ -5376,7 +5365,7 @@ impl Node {
             .encode_on(&reply, &mut temp)
             .map_err(SendError::Encode)?;
         // Echo the caller's exact tag; `gen:call` waits for `{[alias | Mref], Reply}`.
-        let tag_w = copy_slab_onto_owner(&mut temp, &to.tag_slab).ok_or(SendError::VmStopped)?;
+        let tag_w = to.tag.materialize_into(&mut temp);
         ensure_proc_vec_space(&mut temp.young, temp.young_top, 3);
         let idx = temp.young_top;
         temp.young[idx] = RawWord::tuple_header(2);
@@ -7246,6 +7235,21 @@ pub(crate) fn copy_slab_onto_owner(
             (None, None) => return None,
         }
     }
+}
+
+/// The `Tag` of a `{'$gen_call', {Pid, Tag}, Request}` message.
+fn gen_call_tag(heap: &RegionOwner, msg: RawWord, atom_gen_call: u32) -> Option<RawWord> {
+    if msg.tag() != TAG_TUPLE {
+        return None;
+    }
+    heap.with_turn_read(msg, |read, bw| {
+        if read.tuple_element_1based(bw, 1)?.raw() != RawWord::atom(atom_gen_call) {
+            return None;
+        }
+        let from = read.tuple_element_1based(bw, 2)?;
+        Some(read.tuple_element_1based(from, 2)?.raw())
+    })
+    .flatten()
 }
 
 fn extract_ref_or_alias<'turn>(

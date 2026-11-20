@@ -93,12 +93,14 @@ impl From<&Atom> for FiberDest {
 pub struct ReplyTo {
     /// Canonical caller PID.
     pub client_pid: ErlPid,
-    /// Immediate local caller `RawWord` (or `RawWord::nil()` if external).
+    /// Immediate local caller `RawWord`, or `RawWord::nil()` for a caller on
+    /// another node, whose pid is a boxed term that does not outlive the turn.
     pub raw_client: RawWord,
     /// Direct local/alias reference ID when `Tag` is `Ref` or `[alias | Ref]`.
     pub tag_ref_id: Option<u64>,
-    /// Exact detached `Tag` term echoed in `{Tag, Reply}`.
-    pub tag_slab: Box<DetachedTermSlab>,
+    /// Exact `Tag` term echoed in `{Tag, Reply}`; a reference tag is held
+    /// inline without an allocation.
+    pub tag: dreamvm_core_actor::DetachedTerm,
 }
 
 impl std::fmt::Debug for ReplyTo {
@@ -924,21 +926,19 @@ where
             raw_client,
             tag_ref_id,
             tag_raw,
-        }) => {
-            if let Some(tag_slab) = subterm_to_slab(&mut temp, tag_raw) {
-                Delivery::Call {
-                    msg,
-                    from: ReplyTo {
-                        client_pid,
-                        raw_client,
-                        tag_ref_id,
-                        tag_slab: Box::new(tag_slab),
-                    },
-                }
-            } else {
-                Delivery::Foreign(wrap_owned(slab))
-            }
-        }
+        }) => Delivery::Call {
+            msg,
+            from: ReplyTo {
+                client_pid,
+                raw_client: if raw_client.as_pid().is_some() {
+                    raw_client
+                } else {
+                    RawWord::nil()
+                },
+                tag_ref_id,
+                tag: dreamvm_core_actor::DetachedTerm::from_owner(&mut temp, tag_raw),
+            },
+        },
         Some(RawClass::Cast(msg)) => Delivery::Cast(msg),
         Some(RawClass::Signal(signal)) => Delivery::Signal(signal),
         Some(RawClass::Exit {

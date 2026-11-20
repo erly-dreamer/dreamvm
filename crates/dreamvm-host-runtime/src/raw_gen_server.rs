@@ -146,7 +146,20 @@ impl ReplyTo {
                 let _ = inner.dir.send_alias_reply(RawWord::nil(), alias, message);
             }
             _ => {
-                let _ = inner.send_detached(self.client, message);
+                let target = if self.client.as_pid().is_some() {
+                    Some(self.client)
+                } else {
+                    erly_pid_to_local_raw_word(
+                        &self.client_pid,
+                        inner.node_atom.as_str(),
+                        inner.creation(),
+                    )
+                };
+                // A caller on another node cannot be reached from here; like
+                // `gen:reply/2` to a gone caller, the reply is dropped.
+                if let Some(target) = target {
+                    let _ = inner.send_detached(target, message);
+                }
             }
         }
         Ok(())
@@ -1452,6 +1465,8 @@ pub(crate) fn import_reply(
 // ============================================================================
 
 /// `{Tag, From, Request}` with `Tag` `'$gen_call'` or `system` and `From = {Pid, ReplyTag}`.
+/// Its words point into the message, so it lives only for the turn; the
+/// [`ReplyTo`] it becomes keeps nothing from the message heap.
 struct CallFrom {
     client: RawWord,
     alias: Option<u64>,
@@ -1470,7 +1485,13 @@ impl CallFrom {
             }
         };
         ReplyTo {
-            client: self.client,
+            // A caller on another node has a boxed pid that does not outlive
+            // the turn; its reply goes by `client_pid`.
+            client: if self.client.as_pid().is_some() {
+                self.client
+            } else {
+                RawWord::nil()
+            },
             client_pid,
             alias: self.alias,
             tag: DetachedTerm::from_owner(heap, self.tag),

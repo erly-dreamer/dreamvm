@@ -1134,3 +1134,34 @@ fn a_child_that_exits_at_once_still_signals_its_link_parent() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// A call from another node's pid is answered without keeping its heap word
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_typed_call_from_a_remote_caller_drops_its_reply_and_the_service_continues() {
+    let vm = boot();
+    let node = vm.node();
+    let (tx, rx) = mpsc::channel();
+    let service = node
+        .spawn_service_blocking(ServiceSpec::typed(move || Patient { events: tx.clone() }))
+        .expect("service starts");
+    // `{'$gen_call', {RemotePid, Tag}, Request}` as a distributed caller sends it.
+    let remote = Pid::new(atom("elsewhere@host"), 7, 0, 3);
+    let tag = node.make_ref().expect("reference");
+    service
+        .send_blocking((atom("$gen_call"), (remote, tag), 50_i64))
+        .expect("send");
+    // The service handled it: its receive timeout fires, and a local call works.
+    assert_eq!(
+        rx.recv_timeout(TIMEOUT).expect("timeout").as_str(),
+        "timeout"
+    );
+    assert_eq!(
+        service
+            .call_blocking(ArmFor(1_000), TIMEOUT)
+            .expect("local call"),
+        atom("armed")
+    );
+}

@@ -2604,9 +2604,9 @@ impl FiberCoroutine for StackfulFiberDriver {
                     }
                     FiberDesire::Reply { to, payload } => {
                         let mut temp = RegionOwner::with_capacity(32, 8);
+                        let tag_w = to.tag.materialize_into(&mut temp);
                         let res = if let Some(reply_w) =
                             slab_to_raw_word_on_owner(&mut temp, &payload)
-                            && let Some(tag_w) = slab_to_raw_word_on_owner(&mut temp, &to.tag_slab)
                         {
                             let actual_tag_w = if let Some(ref_id) = to.tag_ref_id {
                                 alloc_local_ref_on_owner(&mut temp, ref_id)
