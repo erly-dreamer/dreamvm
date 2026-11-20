@@ -1,7 +1,3 @@
-// Caller-created async bodies prove Send through the canonical Fragment and
-// resident effect graph, matching the owning host-runtime compiler budget.
-#![recursion_limit = "256"]
-
 //! Compile-time contract for the small application prelude.
 //!
 //! This test is built with both the default and `native-processes` feature
@@ -10,7 +6,6 @@
 
 #![allow(dead_code)]
 
-use dreamvm_native::process::SelectedNativeExitSource as ProcessExitReason;
 use dreamvm_native::process::ServiceContext as SvcCtx;
 
 use dreamvm_native::prelude::*;
@@ -62,7 +57,7 @@ fn process_body() {
                 );
             }
         }
-        Err(ProcessExitReason::stop("mailbox_closed".to_owned()))
+        Err(FiberExit::stop("mailbox_closed"))
     })
     .registered(Atom::known("prelude_contract"));
 }
@@ -70,7 +65,6 @@ fn process_body() {
 fn host_handles(
     _vm: Vm,
     _config: VmConfig,
-    _atom_limit: AtomLimit,
     _outcome: ShutdownOutcome,
     _node: Node,
     _process: ProcessHandle,

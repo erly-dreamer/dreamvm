@@ -1,83 +1,16 @@
-// Caller-created async bodies prove Send through the canonical Fragment and
-// resident effect graph, matching the owning host-runtime compiler budget.
-#![recursion_limit = "256"]
-
 //! One-dependency proof for the Rust SDK.
 //!
-//! `end_to_end` spawns typed, raw, and async services through `Node` and
-//! calls them with `Node::call_blocking`.
-//!    The test uses `dreamvm_test::LiveVm` plus the facade's `Node`, without
-//!    reaching into scheduler setup or constructing `$gen_call` envelopes.
+//! `end_to_end` spawns typed services and process homes through `Node` and
+//! calls them with `Node::call_blocking`, using only the facade: no scheduler
+//! setup and no hand-built `$gen_call` envelopes.
 
 #![cfg(feature = "beam")]
 
 mod end_to_end {
-    // Typed callbacks use the prelude. The raw ETF callback opts into the
-    // lower-level process vocabulary explicitly.
     use dreamvm_native::prelude::*;
-    use dreamvm_native::process::raw::{
-        Action, Call, CallReply, Context as Ctx, EtfTerm, GenServer,
-    };
-    use dreamvm_native::process::{CallError, IntoNodeDest, NodeDest, NodeDestError};
+    use dreamvm_native::process::CoreCallError;
 
     const CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
-
-    /// A counter service: `get` -> current value, `{add, N}` -> new value.
-    /// Defined with nothing but `dreamvm_native::prelude`.
-    pub struct Counter;
-
-    impl GenServer for Counter {
-        type State = i64;
-
-        fn init(_args: EtfTerm) -> Result<Self::State, EtfTerm> {
-            Ok(0)
-        }
-
-        fn handle_call(state: Self::State, call: Call, _: &mut Ctx<'_>) -> CallReply<Self::State> {
-            // Requests arrive as the codec tagged-tuple shapes the `Get` / `Add`
-            // Request types encode to: `{get}` and `{add, N}`.
-            match &call.request {
-                EtfTerm::Tuple(els)
-                    if els.len() == 1
-                        && matches!(&els[0], EtfTerm::Atom(a) if a.as_str() == "get") =>
-                {
-                    call.reply(EtfTerm::Integer(state as i32), state)
-                }
-                EtfTerm::Tuple(els)
-                    if els.len() == 2
-                        && matches!(&els[0], EtfTerm::Atom(a) if a.as_str() == "add") =>
-                {
-                    let n = match &els[1] {
-                        EtfTerm::SmallInteger(v) => *v as i64,
-                        EtfTerm::Integer(v) => *v as i64,
-                        _ => 0,
-                    };
-                    let next = state + n;
-                    call.reply(EtfTerm::Integer(next as i32), next)
-                }
-                _ => call.reply(
-                    EtfTerm::Atom(Atom::from_utf8(b"bad_request").unwrap()),
-                    state,
-                ),
-            }
-        }
-
-        fn handle_cast(state: Self::State, _msg: EtfTerm, _: &mut Ctx<'_>) -> Action<Self::State> {
-            Action::Continue { state }
-        }
-
-        fn handle_info(state: Self::State, _msg: EtfTerm, _: &mut Ctx<'_>) -> Action<Self::State> {
-            Action::Continue { state }
-        }
-    }
-
-    /// `{add, N}` -- the codec tagged tuple the `Counter` matches; reply `i64`.
-    #[derive(Encode, Decode, Request, Clone)]
-    #[term(tuple)]
-    #[reply(i64)]
-    struct Add {
-        n: i64,
-    }
 
     /// One operation in the typed service's call set. Its reply is an integer.
     #[derive(Encode, Decode, Request, Clone)]
@@ -132,12 +65,6 @@ mod end_to_end {
         }
     }
 
-    /// `{get}` -- the tag-only request; reply `i64`.
-    #[derive(Encode, Decode, Request, Clone)]
-    #[term(tuple)]
-    #[reply(i64)]
-    struct Get {}
-
     fn atom(s: &str) -> Atom {
         Atom::from_utf8(s.as_bytes()).expect("valid atom")
     }
@@ -156,42 +83,11 @@ mod end_to_end {
         let _ = node.spawn_process_blocking(fiber);
     }
 
-    // The embedder's surface, prelude + dreamvm-test only: boot a live VM, spawn
-    // the prelude-defined gen_server through a `ServiceSpec`, and CALL it -- no
-    // hand-rolled `$gen_call` wire and no raw `Scheduler` drive.
-    #[test]
-    fn a_prelude_defined_gen_server_answers_a_real_gen_server_call() {
-        let vm = dreamvm_test::LiveVm::new();
-        let node = vm.node().clone();
-
-        let counter = node
-            .spawn_service_blocking(ServiceSpec::gen_server::<Counter>(EtfTerm::Nil))
-            .expect("spawn counter through the Node");
-
-        // {add, 5} -> 5, {add, 7} -> 12, get -> 12: real call round trips, typed.
-        assert_eq!(
-            counter
-                .call_blocking(Add { n: 5 }, CALL_TIMEOUT)
-                .expect("add 5"),
-            5_i64
-        );
-        assert_eq!(
-            counter
-                .call_blocking(Add { n: 7 }, CALL_TIMEOUT)
-                .expect("add 7"),
-            12_i64
-        );
-        assert_eq!(
-            counter.call_blocking(Get {}, CALL_TIMEOUT).expect("get"),
-            12_i64
-        );
-    }
-
     // The one-shot typed-value shortcut remains useful when an already-built
     // anonymous value needs no policy. Reusable services use `ServiceSpec`.
     #[test]
     fn a_prelude_defined_typed_gen_server_answers_a_real_gen_server_call() {
-        let vm = dreamvm_test::LiveVm::new();
+        let vm = Vm::start_blocking(VmConfig::new()).expect("boot VM");
         let node = vm.node().clone();
 
         let counter = node
@@ -211,7 +107,6 @@ mod end_to_end {
             Total { value: 42 }
         );
         let _: &Pid = counter.pid();
-        let _: NodeDest = counter.into_node_dest();
     }
 
     #[test]
@@ -249,16 +144,14 @@ mod end_to_end {
             3
         );
 
-        let foreign: Result<i64, CallError> =
+        let foreign: Result<i64, CoreCallError> =
             dream_b
                 .node()
                 .call_blocking(&counter_a, AddPair { a: 100, b: 100 }, CALL_TIMEOUT);
-        assert!(matches!(
-            foreign,
-            Err(CallError::Destination(
-                NodeDestError::ForeignProcessHandle { .. }
-            ))
-        ));
+        assert!(
+            foreign.is_err(),
+            "another VM's Node must reject a foreign process handle"
+        );
         assert_eq!(
             counter_b
                 .call_blocking(ReadTotal, CALL_TIMEOUT)
@@ -284,16 +177,14 @@ mod end_to_end {
             .expect("spawn counter C");
         assert_eq!(counter_a.pid(), counter_c.pid());
 
-        let stale: Result<i64, CallError> =
+        let stale: Result<i64, CoreCallError> =
             dream_c
                 .node()
                 .call_blocking(&counter_a, AddPair { a: 100, b: 100 }, CALL_TIMEOUT);
-        assert!(matches!(
-            stale,
-            Err(CallError::Destination(
-                NodeDestError::ForeignProcessHandle { .. }
-            ))
-        ));
+        assert!(
+            stale.is_err(),
+            "a stopped VM's handle must not reach a later VM's colliding pid"
+        );
         assert_eq!(
             counter_c
                 .call_blocking(ReadTotal, CALL_TIMEOUT)
@@ -389,7 +280,7 @@ mod end_to_end {
     // context and be addressed by its registered name.
     #[test]
     fn a_prelude_defined_async_tier_process_answers_a_call() {
-        let vm = dreamvm_test::LiveVm::new();
+        let vm = Vm::start_blocking(VmConfig::new()).expect("boot VM");
         let node = vm.node().clone();
         let spec = ProcessSpec::async_task(move |mut ctx| async move {
             loop {

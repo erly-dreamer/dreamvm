@@ -1,7 +1,3 @@
-// Caller-created async bodies prove Send through the canonical Fragment and
-// resident effect graph, matching the owning host-runtime compiler budget.
-#![recursion_limit = "256"]
-
 //! External-shaped proof for Rust-authored supervision through the public SDK.
 
 use std::sync::mpsc;
@@ -12,10 +8,9 @@ use std::sync::{
 use std::time::Duration;
 
 use dreamvm_native::prelude::*;
-use dreamvm_native::process::SelectedNativeExitSource as ProcessExitReason;
 use dreamvm_native::process::{
-    Child, RestartType, SpawnError, SpecError, SupervisorChildStartError, SupervisorHandle,
-    SupervisorSpec, SupervisorStartError,
+    Child, RestartType, SpawnError, SupervisorChildStartError, SupervisorHandle, SupervisorSpec,
+    SupervisorStartError,
 };
 
 #[derive(Clone, Decode, Encode, Request)]
@@ -47,7 +42,7 @@ fn initial_child_init_failure_fails_the_supervisor_start() {
 
     let cannot_start = Child::process(atom("cannot_start"), || {
         ProcessSpec::async_task(|_ctx| async {
-            Err(ProcessExitReason::stop(atom("configuration_rejected")))
+            Err(FiberExit::stop(atom("configuration_rejected")))
         })
         .registered(atom("cannot_start"))
     });
@@ -66,21 +61,15 @@ fn initial_child_init_failure_fails_the_supervisor_start() {
         )
         .expect_err("an initial child init failure must fail the supervisor start call");
     match error {
-        SpecError::StartFailed {
+        SupervisorStartError::InitialChild {
+            id,
             source:
-                SupervisorStartError::InitialChild {
-                    id,
-                    source:
-                        SupervisorChildStartError::Spawn {
-                            source: SpawnError::InitFailed { reason },
-                        },
+                SupervisorChildStartError::Spawn {
+                    source: SpawnError::InitFailed(reason),
                 },
         } => {
             assert_eq!(id, atom("cannot_start"));
-            assert_eq!(
-                reason.as_portable_atom().map(Atom::as_str),
-                Some("configuration_rejected")
-            );
+            assert_eq!(reason, "configuration_rejected");
         }
         other => panic!("expected the typed initial-child failure, got {other:?}"),
     }
@@ -126,7 +115,7 @@ fn a_minimal_native_application_restarts_a_process_spec_child() {
         let attempt = child_attempts.fetch_add(1, Ordering::SeqCst);
         ProcessSpec::thread(move |mut ctx| {
             if attempt == 1 {
-                return Err(ProcessExitReason::stop("init_failed_once".to_owned()));
+                return Err(FiberExit::stop("init_failed_once".to_owned()));
             }
             ctx.ready();
             started_tx.send(()).ok();
@@ -134,7 +123,7 @@ fn a_minimal_native_application_restarts_a_process_spec_child() {
                 match ctx.recv::<Double>() {
                     Some(Delivery::Call { msg, from }) => {
                         let _ = ctx.reply(from, msg.0 * 2);
-                        return Err(ProcessExitReason::stop("finished_one_job".to_owned()));
+                        return Err(FiberExit::stop("finished_one_job".to_owned()));
                     }
                     Some(_) => {}
                     None => return Ok(()),
@@ -193,7 +182,7 @@ fn async_and_fiber_process_specs_are_restartable_children() {
                 match ctx.recv::<Stop>().await {
                     Some(Delivery::Call { from, .. }) => {
                         let _ = ctx.reply(from, true);
-                        return Err(ProcessExitReason::stop("async_restart".to_owned()));
+                        return Err(FiberExit::stop("async_restart".to_owned()));
                     }
                     Some(_) => {}
                     None => return Ok(()),
@@ -210,7 +199,7 @@ fn async_and_fiber_process_specs_are_restartable_children() {
             loop {
                 if let Delivery::Call { from, .. } = fiber.recv::<Stop>() {
                     let _ = fiber.reply(from, true);
-                    return Err(ProcessExitReason::stop("fiber_restart".to_owned()));
+                    return Err(FiberExit::stop("fiber_restart".to_owned()));
                 }
             }
         })

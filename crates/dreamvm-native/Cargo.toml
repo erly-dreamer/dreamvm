@@ -47,14 +47,9 @@ inventory = { workspace = true }
 tokio = { workspace = true }
 
 [dev-dependencies]
-# The companion test facade keeps SDK tests on the same application-facing
-# paths as external consumers.
-dreamvm-test = { path = "../dreamvm-test" }
 criterion = { workspace = true }
 dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
 tempfile = { workspace = true }
-rustls = { workspace = true }
-rcgen = { workspace = true }
 stats_alloc = "0.1"
 trybuild = { workspace = true }
 

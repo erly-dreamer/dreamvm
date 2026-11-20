@@ -640,7 +640,7 @@ pub mod prelude {
     pub use crate::embed::{ShutdownError, ShutdownOutcome, Vm, VmConfig};
     pub use crate::messaging::{Delivery, DownObject, Request};
     pub use crate::process::{
-        Atom, HandleCall, NoMessage, Node, NodeName, Pid, ProcessHandle, ProcessSpec,
+        Atom, FiberExit, HandleCall, NoMessage, Node, NodeName, Pid, ProcessHandle, ProcessSpec,
         ServiceContext, ServiceInitContext, ServiceSpec, TypedAction, TypedCallReply,
         TypedGenServer, atom, calls,
     };

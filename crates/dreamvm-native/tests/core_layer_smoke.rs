@@ -1,24 +1,26 @@
-//! Single-crate consumer smoke test for `dreamvm_native::core_sdk` across both
-//! `--no-default-features --features native-processes` and default `beam` modes.
+//! Single-crate consumer smoke test for the lower `embed::core` and
+//! `process::core` layers across both `--no-default-features --features
+//! native-processes` and default `beam` modes.
 
 #![forbid(unsafe_code)]
 
 use std::time::Duration;
 
-use dreamvm_native::core_sdk::codec::{BeamDecode, BeamEncode};
-use dreamvm_native::core_sdk::embed::{CoreShutdownOutcome, CoreVm, CoreVmConfig};
-use dreamvm_native::core_sdk::process::{
-    CoreAsyncCtx, CoreCallReply, CoreDest, CoreProcessSpec, CoreServiceCtx, CoreTypedService,
-    GenCallFrom,
+use dreamvm_native::codec::{Decode, Encode};
+use dreamvm_native::embed::ShutdownOutcome;
+use dreamvm_native::embed::core::{CoreVm, CoreVmConfig};
+use dreamvm_native::process::CoreDest;
+use dreamvm_native::process::core::{
+    CoreAsyncCtx, CoreCallReply, CoreProcessSpec, CoreServiceCtx, CoreTypedService, GenCallFrom,
 };
 
-#[derive(BeamEncode, BeamDecode, Debug, PartialEq, Eq)]
+#[derive(Encode, Decode, Debug, PartialEq, Eq)]
 struct FacadePing {
     seq: i64,
     label: String,
 }
 
-#[derive(BeamEncode, BeamDecode, Debug, PartialEq, Eq)]
+#[derive(Encode, Decode, Debug, PartialEq, Eq)]
 struct FacadePong {
     doubled: i64,
     echoed: String,
@@ -45,7 +47,7 @@ impl CoreTypedService for FacadeEchoService {
 }
 
 #[test]
-fn core_sdk_facade_derive_codec_and_homes_work_in_all_feature_modes() {
+fn core_layer_derive_codec_and_homes_work_in_all_feature_modes() {
     let vm = CoreVm::start(
         CoreVmConfig::new()
             .node_name("facade_smoke@localhost")
@@ -91,5 +93,5 @@ fn core_sdk_facade_derive_codec_and_homes_work_in_all_feature_modes() {
     );
 
     let _ = svc.exit("kill");
-    assert_eq!(vm.stop(), CoreShutdownOutcome::Drained);
+    assert_eq!(vm.stop(), ShutdownOutcome::Drained);
 }
