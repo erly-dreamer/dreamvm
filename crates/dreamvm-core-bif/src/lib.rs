@@ -23,6 +23,7 @@ pub mod registry;
 #[doc(hidden)]
 pub mod scheduler_thread;
 pub mod stdlib_ext;
+pub mod yielding_maps;
 pub use declaration::BifDeclaration;
 pub use registry::{
     CORE_BIF_TABLE, CoreBifEntry, CoreBifEnv, CoreBifFn, CoreBifRegistration, CoreBifRegistry,

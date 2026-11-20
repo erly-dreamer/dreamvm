@@ -1703,57 +1703,8 @@ fn cbif_maps_merge<'call>(
         env.bad_culprit = m2;
         return BifRet::err(BifErr::BadMap);
     }
-    // OTP returns an argument when the result equals it (`maps_merge_2`, `flatmap_merge`).
-    let (n1, n2, both_flat) = {
-        let read = env.turn_read();
-        let flat = |m: RawWord| {
-            read.space_slice(m.0)
-                .get(m.ptr_index())
-                .is_some_and(|h| (h.0 & HDR_SUBTAG_MASK) == HDR_FLATMAP)
-        };
-        (
-            dreamvm_core_heap::term_cmp::map_size(&read, m1).unwrap_or(0),
-            dreamvm_core_heap::term_cmp::map_size(&read, m2).unwrap_or(0),
-            flat(m1) && flat(m2),
-        )
-    };
-    if m1 == m2 || n2 == 0 {
-        return BifRet::ok(args[0]);
-    }
-    if n1 == 0 {
-        return BifRet::ok(args[1]);
-    }
-    // Into a trie, put the smaller map's pairs one by one: `O(small * log_16 large)`.
-    let larger_is_trie = {
-        let larger = if n1 >= n2 { m1 } else { m2 };
-        env.ctx
-            .heap
-            .object_tail(larger, TAG_BOXED)
-            .and_then(|t| t.first())
-            .is_some_and(|h| (h.0 & HDR_SUBTAG_MASK) == HDR_HAMT_NODE)
-    };
-    if larger_is_trie {
-        let (mut acc, smaller, right_wins) = if n1 >= n2 {
-            (m1, m2, true)
-        } else {
-            (m2, m1, false)
-        };
-        let pairs = {
-            let read = env.turn_read();
-            collect_map_pairs(&read, smaller)
-        };
-        for (k, v) in pairs {
-            if !right_wins
-                && dreamvm_core_heap::hamt::hamt_get_in_heap(&env.ctx.heap, acc, k).is_ok()
-            {
-                continue;
-            }
-            match map_put_raw(&mut env.ctx.heap, acc, k, v) {
-                Ok(next) => acc = next,
-                Err(e) => return BifRet::from_heap_result(Err(e)),
-            }
-        }
-        return BifRet::ok(BifVal::from_raw_unchecked_call(acc));
+    if crate::yielding_maps::merge_builds_in_slices(&env.ctx.heap, m1, m2) {
+        return crate::yielding_maps::Merge::start(&env.ctx.heap, m1, m2);
     }
     let merged = {
         let read = env.turn_read();

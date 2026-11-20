@@ -1325,71 +1325,11 @@ pub fn bif_maps_keys<'call>(ctx: &mut BifCtx<'call>, map_val: BifVal<'call>) -> 
     let Ok(pairs) = collect_map_pairs_in_heap(&ctx.heap, map) else {
         return BifRet::err(BifErr::BadMap);
     };
-    if pairs.len() > MAP_LIST_YIELD_THRESHOLD {
-        return MapListBuilder::start(pairs.iter().map(|&(k, _)| k));
-    }
     let mut acc = RawWord::nil();
     for &(k, _) in pairs.iter().rev() {
         acc = ctx.heap.alloc_cons(k, acc);
     }
     BifRet::ok(BifVal::from_raw_unchecked_call(acc))
-}
-
-/// A map with more entries than this builds its key or value list across slices.
-const MAP_LIST_YIELD_THRESHOLD: usize = 4096;
-
-/// List cells a yielding map BIF builds per reduction.
-const MAP_LIST_CELLS_PER_REDUCTION: usize = 4;
-
-/// `maps:keys/1` or `maps:values/1` of a large map, built a bounded number of
-/// cells per slice like OTP's trapping `maps:keys/1`. Its roots are the list
-/// built so far and then the words still to prepend, last first.
-struct MapListBuilder {
-    remaining: usize,
-}
-
-impl MapListBuilder {
-    fn start<'call>(words: impl ExactSizeIterator<Item = RawWord>) -> BifRet<'call> {
-        let remaining = words.len();
-        let mut roots = dreamvm_core_heap::ProcWordVec::with_capacity_in(
-            remaining + 1,
-            dreamvm_core_heap::OriginAlloc::new(),
-        );
-        roots.push(RawWord::nil());
-        roots.extend(words);
-        crate::compat_v1_shim::yield_core_bif(Box::new(Self { remaining }), roots)
-    }
-}
-
-impl crate::compat_v1_shim::CoreYieldingBif for MapListBuilder {
-    fn step(
-        &mut self,
-        ctx: &mut BifCtx<'_>,
-        _atoms: &AtomTable,
-        _resources: &mut dreamvm_core_heap::cold_resources::ColdResourceTable,
-        roots: &mut dreamvm_core_heap::ProcWordVec,
-        reductions_budget: u32,
-    ) -> crate::compat_v1_shim::CoreYieldStep {
-        use crate::compat_v1_shim::CoreYieldStep;
-        let cells = (reductions_budget as usize)
-            .saturating_mul(MAP_LIST_CELLS_PER_REDUCTION)
-            .min(self.remaining);
-        let mut acc = roots[0];
-        for i in (self.remaining - cells..self.remaining).rev() {
-            acc = ctx.heap.alloc_cons(roots[1 + i], acc);
-        }
-        roots[0] = acc;
-        self.remaining -= cells;
-        let reductions = cells.div_ceil(MAP_LIST_CELLS_PER_REDUCTION).max(1) as u32;
-        if self.remaining == 0 {
-            CoreYieldStep::Complete {
-                result: acc,
-                reductions,
-            }
-        } else {
-            CoreYieldStep::BudgetExhausted { reductions }
-        }
-    }
 }
 
 /// `maps:values/1`
@@ -1434,9 +1374,6 @@ pub fn bif_maps_values<'call>(ctx: &mut BifCtx<'call>, map_val: BifVal<'call>) -
     let Ok(pairs) = collect_map_pairs_in_heap(&ctx.heap, map) else {
         return BifRet::err(BifErr::BadMap);
     };
-    if pairs.len() > MAP_LIST_YIELD_THRESHOLD {
-        return MapListBuilder::start(pairs.iter().map(|&(_, v)| v));
-    }
     let mut acc = RawWord::nil();
     for &(_, v) in pairs.iter().rev() {
         acc = ctx.heap.alloc_cons(v, acc);
@@ -1833,6 +1770,9 @@ fn cbif_maps_keys_1<'call>(
     let &[a0, ..] = args else {
         return BifRet::err(BifErr::BadArity);
     };
+    if crate::yielding_maps::is_hamt(&env.ctx.heap, a0.raw()) {
+        return crate::yielding_maps::MapList::start(a0.raw(), false);
+    }
     let ret = bif_maps_keys(env.ctx, a0);
     if ret.into_result() == Err(BifErr::BadMap) {
         env.bad_culprit = a0.raw();
@@ -1847,6 +1787,9 @@ fn cbif_maps_values_1<'call>(
     let &[a0, ..] = args else {
         return BifRet::err(BifErr::BadArity);
     };
+    if crate::yielding_maps::is_hamt(&env.ctx.heap, a0.raw()) {
+        return crate::yielding_maps::MapList::start(a0.raw(), true);
+    }
     let ret = bif_maps_values(env.ctx, a0);
     if ret.into_result() == Err(BifErr::BadMap) {
         env.bad_culprit = a0.raw();
@@ -1950,15 +1893,8 @@ fn cbif_maps_from_list_1<'call>(
     let &[a0, ..] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    if crate::compat_v1_shim::ListWalkThenBuild::longer_than(
-        &env.ctx.heap,
-        a0.raw(),
-        MAP_LIST_YIELD_THRESHOLD,
-    ) {
-        return crate::compat_v1_shim::ListWalkThenBuild::start(&[a0.raw()], 0, |ctx, atoms, args| {
-            let list = ctx.brand_raw(args[0]);
-            bif_maps_from_list(ctx, Some(atoms), list)
-        });
+    if crate::yielding_maps::list_builds_in_slices(&env.ctx.heap, a0.raw()) {
+        return crate::yielding_maps::FromList::start(env.ctx, a0.raw());
     }
     bif_maps_from_list(env.ctx, Some(env.atoms), a0)
 }
@@ -2413,7 +2349,7 @@ fn build_word_list_raw(heap: &mut HeapMut<'_>, elems: &[RawWord], tail: RawWord)
     acc
 }
 
-fn collect_map_pairs_in_heap(
+pub(crate) fn collect_map_pairs_in_heap(
     heap: &HeapMut<'_>,
     map: RawWord,
 ) -> Result<Vec<(RawWord, RawWord)>, BifErr> {

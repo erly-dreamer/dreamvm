@@ -1,8 +1,8 @@
 //! Direct zero-alloc Micro-Core `CoreBifRegistration` entries for `maps:update/3`,
 //! `maps:take/2`, and `maps:from_keys/2`.
 
-use dreamvm_core_bif::compat_v1_shim::ListWalkThenBuild;
 use dreamvm_core_bif::registry::{CoreBifEnv, CoreBifRegistration};
+use dreamvm_core_bif::yielding_maps;
 use dreamvm_core_bif::{BifErr, BifRet, BifVal};
 use dreamvm_core_heap::flatmap::{
     MAX_FLATMAP_ARITY, alloc_flatmap_keys, alloc_flatmap_sharing_keys,
@@ -27,9 +27,10 @@ fn is_map_word(env: &CoreBifEnv<'_, '_, '_>, w: RawWord) -> bool {
 }
 
 fn build_sorted_map(
-    heap: &mut dreamvm_core_heap::HeapMut<'_>,
+    env: &mut CoreBifEnv<'_, '_, '_>,
     pairs: &[(RawWord, RawWord)],
 ) -> Result<RawWord, HeapErr> {
+    let heap = &mut env.ctx.heap;
     if pairs.len() <= MAX_FLATMAP_ARITY {
         let keys: Vec<RawWord> = pairs.iter().map(|(k, _)| *k).collect();
         let vals: Vec<RawWord> = pairs.iter().map(|(_, v)| *v).collect();
@@ -75,7 +76,7 @@ fn cbif_maps_update<'call>(
         pairs[pos].1 = val_v.raw();
         pairs
     };
-    match build_sorted_map(&mut env.ctx.heap, &updated) {
+    match build_sorted_map(env, &updated) {
         Ok(w) => BifRet::ok(BifVal::from_raw_unchecked_call(w)),
         Err(_) => BifRet::err(BifErr::SystemLimit),
     }
@@ -111,7 +112,7 @@ fn cbif_maps_take<'call>(
     let Some((val_w, rem_pairs)) = taken else {
         return BifRet::ok(BifVal::from_raw_unchecked_call(RawWord::atom(ATOM_ERROR)));
     };
-    let Ok(rem_map) = build_sorted_map(&mut env.ctx.heap, &rem_pairs) else {
+    let Ok(rem_map) = build_sorted_map(env, &rem_pairs) else {
         return BifRet::err(BifErr::SystemLimit);
     };
     let top = env.ctx.heap.young_top;
@@ -127,9 +128,6 @@ fn cbif_maps_take<'call>(
     BifRet::ok(BifVal::from_raw_unchecked_call(tup))
 }
 
-/// Lists longer than this build `maps:from_keys/2` across slices.
-const FROM_KEYS_YIELD_THRESHOLD: usize = 4096;
-
 fn cbif_maps_from_keys<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
@@ -137,27 +135,13 @@ fn cbif_maps_from_keys<'call>(
     let [keys_v, val_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let args = [keys_v.raw(), val_v.raw()];
-    if ListWalkThenBuild::longer_than(&env.ctx.heap, args[0], FROM_KEYS_YIELD_THRESHOLD) {
-        return ListWalkThenBuild::start(&args, 0, maps_from_keys);
+    let val_w = val_v.raw();
+    if yielding_maps::list_builds_in_slices(&env.ctx.heap, keys_v.raw()) {
+        return yielding_maps::FromKeys::start(env.ctx, keys_v.raw(), val_w);
     }
-    maps_from_keys(env.ctx, env.atoms, &args)
-}
-
-/// `maps:from_keys(Keys, Value)` over `args = [Keys, Value]`.
-fn maps_from_keys<'call>(
-    ctx: &mut dreamvm_core_bif::BifCtx<'call>,
-    atoms: &dreamvm_core_word::AtomTable,
-    args: &[RawWord],
-) -> BifRet<'call> {
-    let (keys_w, val_w) = (args[0], args[1]);
     let pairs = {
-        let heap = &ctx.heap;
-        let read = dreamvm_core_heap::TurnRead::new(
-            [&heap.young[..heap.young_top], &*heap.old, heap.lit, &[]],
-            heap.bins,
-        );
-        let mut cur = keys_w;
+        let read = env.turn_read();
+        let mut cur = keys_v.raw();
         let mut keys = Vec::new();
         while cur.tag() == TAG_CONS {
             let Some((h, t)) = read.as_cons(read.brand(cur)) else {
@@ -169,7 +153,7 @@ fn maps_from_keys<'call>(
         if !cur.is_nil() {
             return BifRet::err(BifErr::BadArg);
         }
-        keys.sort_by(|ka, kb| flatmap_key_cmp(&read, Some(atoms), *ka, *kb));
+        keys.sort_by(|ka, kb| flatmap_key_cmp(&read, Some(env.atoms), *ka, *kb));
         let mut deduped: Vec<(RawWord, RawWord)> = Vec::with_capacity(keys.len());
         for k in keys {
             if let Some(last) = deduped.last_mut()
@@ -182,7 +166,7 @@ fn maps_from_keys<'call>(
         }
         deduped
     };
-    match build_sorted_map(&mut ctx.heap, &pairs) {
+    match build_sorted_map(env, &pairs) {
         Ok(w) => BifRet::ok(BifVal::from_raw_unchecked_call(w)),
         Err(_) => BifRet::err(BifErr::SystemLimit),
     }

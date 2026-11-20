@@ -129,6 +129,9 @@ fn stash_pending_cold_outcome(cold: Box<BifColdOutcome>) {
 
 /// From a bare `CoreBifFn`: continues the call as `work` over `roots` in later
 /// slices, which the runtime can spread across the caller's turns.
+///
+/// The BIF yields before any side effect: a call site that cannot park the
+/// work starts the call again on the runtime's general call path.
 pub fn yield_core_bif<'call>(work: Box<dyn CoreYieldingBif>, roots: ProcWordVec) -> BifRet<'call> {
     stash_pending_cold_outcome(Box::new(BifColdOutcome::Yield { work, roots }));
     CompatOutcome::cold_bif_ret()
@@ -430,93 +433,24 @@ pub enum CoreYieldStep {
     },
 }
 
-/// List cells a yielding BIF walks per reduction.
-const LIST_CELLS_PER_REDUCTION: usize = 8;
-
-/// The builder a [`ListWalkThenBuild`] finishes with, over the call's arguments.
-pub type ListWalkBuild = for<'c> fn(&mut BifCtx<'c>, &AtomTable, &[RawWord]) -> BifRet<'c>;
-
-/// A BIF over a long list argument (`maps:from_list/1`, `maps:from_keys/2`):
-/// walks the list a bounded number of cells per slice, then builds its result
-/// from the original arguments. Its roots are the arguments and then the
-/// walk's cursor.
-pub struct ListWalkThenBuild {
-    arity: usize,
-    build: ListWalkBuild,
-}
-
-impl ListWalkThenBuild {
-    /// Whether `list` has more than `cells` cells, so a call over it yields.
-    #[must_use]
-    pub fn longer_than(heap: &HeapMut<'_>, mut list: RawWord, cells: usize) -> bool {
-        for _ in 0..=cells {
-            match heap.object_tail(list, TAG_CONS).and_then(|s| s.get(1)) {
-                Some(&tail) => list = tail,
-                None => return false,
-            }
-        }
-        true
-    }
-
-    /// Yields the call over `args`, walking the list `args[list_arg]`.
-    pub fn start<'call>(args: &[RawWord], list_arg: usize, build: ListWalkBuild) -> BifRet<'call> {
-        let mut roots = ProcWordVec::with_capacity_in(args.len() + 1, OriginAlloc::new());
-        roots.extend_from_slice(args);
-        roots.push(args[list_arg]);
-        yield_core_bif(
-            Box::new(Self {
-                arity: args.len(),
-                build,
-            }),
-            roots,
-        )
-    }
-}
-
-impl CoreYieldingBif for ListWalkThenBuild {
-    fn step(
-        &mut self,
-        ctx: &mut BifCtx<'_>,
-        atoms: &AtomTable,
-        _resources: &mut ColdResourceTable,
-        roots: &mut ProcWordVec,
-        reductions_budget: u32,
-    ) -> CoreYieldStep {
-        let cells = (reductions_budget as usize).saturating_mul(LIST_CELLS_PER_REDUCTION);
-        let mut cursor = roots[self.arity];
-        let mut walked = 0;
-        while walked < cells {
-            match ctx.heap.object_tail(cursor, TAG_CONS).and_then(|s| s.get(1)) {
-                Some(&tail) => cursor = tail,
-                None => break,
-            }
-            walked += 1;
-        }
-        roots[self.arity] = cursor;
-        let reductions = walked.div_ceil(LIST_CELLS_PER_REDUCTION).max(1) as u32;
-        if walked == cells {
-            return CoreYieldStep::BudgetExhausted { reductions };
-        }
-        match (self.build)(ctx, atoms, &roots[..self.arity]).into_result() {
-            Ok(result) => CoreYieldStep::Complete {
-                result: result.raw(),
-                reductions,
-            },
-            Err(err) => CoreYieldStep::Failed {
-                err,
-                culprit: RawWord::nil(),
-                reductions,
-            },
-        }
-    }
-}
-
 /// A BIF's work split into bounded slices, like OTP's `BIF_TRAP` continuation.
 ///
 /// The runtime parks it on the calling process between slices and resumes it
 /// on the process's next turn, so other processes run in between. It keeps no
 /// heap words itself: every word it needs across slices lives in `roots`, which
 /// the runtime traces and updates when the process's heap is collected.
+/// The calling VM's export table, as a slice of a yielding BIF sees it now.
+#[derive(Clone, Copy)]
+pub struct LiveExports<'a> {
+    /// Whether `M:F/A` is an active export entry: loaded code's export, a
+    /// BIF, or an activated stub (`erts_active_export_entry`).
+    pub active: &'a dyn Fn(u32, u32, u32) -> bool,
+    /// Finds or makes the entry for `M:F/A` (`erts_export_get_or_make_stub`).
+    pub make_stub: &'a dyn Fn(u32, u32, u32),
+    /// Resolves a decoded fun of a loaded module generation to that local fun.
+    pub local_funs: Option<&'a dyn dreamvm_core_heap::etf_wire::LocalFunDecoder>,
+}
+
 pub trait CoreYieldingBif: Send + 'static {
     /// Runs one slice of at most about `reductions_budget` reductions.
     fn step(
@@ -527,6 +461,22 @@ pub trait CoreYieldingBif: Send + 'static {
         roots: &mut ProcWordVec,
         reductions_budget: u32,
     ) -> CoreYieldStep;
+
+    /// Runs one slice as [`Self::step`] does, for work that depends on the
+    /// code loaded at that moment (see [`LiveExports`]). The runtime calls
+    /// this, so a parked call consults the code server again on every turn.
+    fn step_with_exports(
+        &mut self,
+        ctx: &mut BifCtx<'_>,
+        atoms: &AtomTable,
+        resources: &mut ColdResourceTable,
+        roots: &mut ProcWordVec,
+        reductions_budget: u32,
+        exports: LiveExports<'_>,
+    ) -> CoreYieldStep {
+        let _ = exports;
+        self.step(ctx, atoms, resources, roots, reductions_budget)
+    }
 
     fn trap_arity(&self) -> Option<u32> {
         None
@@ -542,12 +492,16 @@ pub enum BifColdOutcome {
         culprit_idx: Option<u16>,
         spec: Option<CompatExceptionSpec>,
     },
-    NotHandled,
     /// Continue as `work` over `roots` in later slices.
     Yield {
         work: Box<dyn CoreYieldingBif>,
         roots: ProcWordVec,
     },
+    /// [`decline_call`]: run the function's Erlang definition instead.
+    NotHandled,
+    /// The call started a dirty NIF job off the scheduler. The caller parks until
+    /// the job signals completion, then the same call runs again to take its result.
+    AwaitDirty,
 }
 
 impl fmt::Debug for BifColdOutcome {
@@ -569,6 +523,7 @@ impl fmt::Debug for BifColdOutcome {
             Self::Yield { roots, .. } => {
                 write!(f, "Yield(<CoreYieldingBif>, {} roots)", roots.len())
             }
+            Self::AwaitDirty => f.write_str("AwaitDirty"),
         }
     }
 }
@@ -3239,12 +3194,6 @@ impl<'call> CompatNativeCall<'call> {
             culprit_idx: None,
             spec: Some(CompatExceptionSpec::UserRaise),
         })
-    }
-
-    #[cold]
-    #[inline(never)]
-    pub fn not_handled(&mut self) -> CompatOutcome<'call> {
-        self.frame.set_cold_outcome(BifColdOutcome::NotHandled)
     }
 
     #[cold]

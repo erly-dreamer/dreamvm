@@ -946,12 +946,9 @@ pub enum CoreBifFailure {
         reason: RawWord,
         is_nif_error: bool,
     },
-    /// The BIF continues as `work` over `roots` in later slices, across turns
-    /// where its caller can park it (OTP's `BIF_TRAP`).
-    Yield {
-        work: Box<dyn dreamvm_core_bif::compat_v1_shim::CoreYieldingBif>,
-        roots: dreamvm_core_heap::ProcWordVec,
-    },
+    /// The BIF continues in later slices, across turns where its caller can
+    /// park it (OTP's `BIF_TRAP`).
+    Yield(Box<YieldingBif>),
 }
 
 impl core::fmt::Debug for CoreBifFailure {
@@ -968,11 +965,49 @@ impl core::fmt::Debug for CoreBifFailure {
                 .field("reason", reason)
                 .field("is_nif_error", is_nif_error)
                 .finish(),
-            Self::Yield { roots, .. } => f
+            Self::Yield(bif) => f
                 .debug_struct("Yield")
-                .field("roots", &roots.len())
+                .field("roots", &bif.roots.len())
                 .finish(),
         }
+    }
+}
+
+/// A BIF call whose work continues in bounded slices.
+///
+/// Its words stay valid across collections: every collection that runs while
+/// the call is in flight roots `args` and `roots` and writes them back.
+pub struct YieldingBif {
+    work: Box<dyn dreamvm_core_bif::compat_v1_shim::CoreYieldingBif>,
+    /// The call's arguments, for its exception's error info.
+    args: dreamvm_core_heap::ProcWordVec,
+    /// The words `work` keeps between slices.
+    roots: dreamvm_core_heap::ProcWordVec,
+}
+
+impl YieldingBif {
+    /// Collects `ov` into the heap with this call's words and `extra` rooted.
+    fn collect_overflow(
+        &mut self,
+        env: &mut InterpTurnEnv<'_, '_>,
+        ov: &dreamvm_core_heap::OverflowScratch,
+        extra: Option<&mut RawWord>,
+    ) {
+        let base = env.saved_words.len();
+        env.saved_words.extend_from_slice(&self.args);
+        env.saved_words.extend_from_slice(&self.roots);
+        if let Some(w) = extra.as_deref() {
+            env.saved_words.push(*w);
+        }
+        gc_turn_roots(env, Some(ov), 0);
+        let (args, rest) = env.saved_words[base..].split_at(self.args.len());
+        let (roots, rest) = rest.split_at(self.roots.len());
+        self.args.copy_from_slice(args);
+        self.roots.copy_from_slice(roots);
+        if let Some(w) = extra {
+            *w = rest[0];
+        }
+        env.saved_words.truncate(base);
     }
 }
 
@@ -1167,7 +1202,16 @@ fn eval_core_bif_slot(
                             )));
                         }
                         BifColdOutcome::Yield { work, roots } => {
-                            return Some(Err(CoreBifFailure::Yield { work, roots }));
+                            let mut args = dreamvm_core_heap::ProcWordVec::with_capacity_in(
+                                args_raw.len(),
+                                dreamvm_core_heap::OriginAlloc::new(),
+                            );
+                            args.extend_from_slice(args_raw);
+                            return Some(Err(CoreBifFailure::Yield(Box::new(YieldingBif {
+                                work,
+                                args,
+                                roots,
+                            }))));
                         }
                     }
                 }
@@ -1186,15 +1230,11 @@ fn eval_core_bif_slot(
             }
             Some(Ok(val))
         }
-        Err(CoreBifFailure::Yield { work, mut roots }) => {
+        Err(CoreBifFailure::Yield(mut bif)) => {
             if let Some(ov) = overflow {
-                let base = env.saved_words.len();
-                env.saved_words.extend_from_slice(&roots);
-                gc_turn_roots(env, Some(&ov), 0);
-                roots.copy_from_slice(&env.saved_words[base..]);
-                env.saved_words.truncate(base);
+                bif.collect_overflow(env, &ov, None);
             }
-            Some(Err(CoreBifFailure::Yield { work, roots }))
+            Some(Err(CoreBifFailure::Yield(bif)))
         }
         Err(CoreBifFailure::Fast(err, mut culprit)) => {
             if let Some(ov) = overflow {
@@ -1550,12 +1590,8 @@ pub fn finish_jit_core_bif_failure(
                 gc_turn_roots(env, Some(&ov), 0);
                 *reason = env.saved_words.pop().unwrap_or(*reason);
             }
-            CoreBifFailure::Yield { roots, .. } => {
-                let base = env.saved_words.len();
-                env.saved_words.extend_from_slice(roots);
-                gc_turn_roots(env, Some(&ov), 0);
-                roots.copy_from_slice(&env.saved_words[base..]);
-                env.saved_words.truncate(base);
+            CoreBifFailure::Yield(_) => {
+                unreachable!("the fast path leaves a yielding BIF to the general call path")
             }
         }
     }
@@ -1737,10 +1773,10 @@ pub fn eval_bif_site_with_kernel(
         bif_ic,
     ) {
         // A guard BIF cannot give up the turn; it finishes any yielding work here.
-        let core_res = finish_yielding_inline(env, core_res, &args_buf[..arity_u]);
+        let core_res = finish_yielding_inline(env, core_res);
         return match core_res {
             Ok(val) => Ok(val),
-            Err(CoreBifFailure::Yield { .. }) => unreachable!("finished inline"),
+            Err(CoreBifFailure::Yield(_)) => unreachable!("finished inline"),
             Err(CoreBifFailure::Fast(err, culprit)) => {
                 if site.fail_pc != NO_FAIL_PC {
                     Err(RawWord::atom(ATOM_BADARG))
@@ -3920,13 +3956,6 @@ fn exec_call_fun_impl<'code>(
     Ok(Some(lam.entry_pc as usize))
 }
 
-/// A call to a BIF whose work continues in later slices.
-pub(crate) struct YieldingCall<'a> {
-    pub(crate) mfa: (u32, u32, u8),
-    pub(crate) is_tail: bool,
-    pub(crate) args: &'a [RawWord],
-}
-
 /// How a yielding BIF's slices ended.
 enum YieldedSlices {
     Done(Result<RawWord, CoreBifFailure>),
@@ -3934,17 +3963,15 @@ enum YieldedSlices {
     Unfinished,
 }
 
-/// Runs `work` over `roots` in slices against `reds`, the turn's remaining
-/// reductions, until it completes, raises, or exhausts them.
+/// Runs `bif`'s slices against `reds`, the turn's remaining reductions, until
+/// it completes, raises, or exhausts them.
 ///
-/// Each slice runs inside the process's BIF context; words a slice left in
-/// overflow scratch are collected into the heap with the continuation's roots,
-/// the call's arguments, and the result rooted.
+/// Each slice runs inside the process's BIF context. Words a slice left in
+/// overflow scratch are collected into the heap with the call's words and the
+/// slice's result rooted.
 fn run_yielding_slices(
     env: &mut InterpTurnEnv<'_, '_>,
-    work: &mut dyn dreamvm_core_bif::compat_v1_shim::CoreYieldingBif,
-    roots: &mut dreamvm_core_heap::ProcWordVec,
-    args: &[RawWord],
+    bif: &mut YieldingBif,
     reds: &mut u32,
 ) -> YieldedSlices {
     use dreamvm_core_bif::compat_v1_shim::CoreYieldStep;
@@ -3956,19 +3983,18 @@ fn run_yielding_slices(
             return YieldedSlices::Unfinished;
         }
         let budget = *reds;
+        let YieldingBif { work, args, roots } = bif;
         let slice = env.heap.with_bif_ctx(|ctx| {
             let mut resources = dreamvm_core_heap::cold_resources::ColdResourceTable::new();
             match work.step(ctx, atoms, &mut resources, roots, budget) {
-                CoreYieldStep::Yielded { reductions } => (reductions, None, false),
-                CoreYieldStep::BudgetExhausted { reductions } => (reductions, None, true),
-                CoreYieldStep::Complete { result, reductions } => {
-                    (reductions, Some(Ok(result)), false)
-                }
+                CoreYieldStep::Yielded { reductions }
+                | CoreYieldStep::BudgetExhausted { reductions } => (reductions, None),
+                CoreYieldStep::Complete { result, reductions } => (reductions, Some(Ok(result))),
                 CoreYieldStep::Failed {
                     err,
                     culprit,
                     reductions,
-                } => (reductions, Some(Err(CoreBifFailure::Fast(err, culprit))), false),
+                } => (reductions, Some(Err(CoreBifFailure::Fast(err, culprit)))),
                 CoreYieldStep::Exception {
                     class,
                     reason,
@@ -3979,48 +4005,27 @@ fn run_yielding_slices(
                     Some(Err(materialize_cold_exception_in_heap(
                         ctx, atoms, args, class, reason, None, spec,
                     ))),
-                    false,
                 ),
             }
         });
-        let Some(((spent, mut done, exhausted), overflow)) = slice else {
+        let Some(((spent, mut done), overflow)) = slice else {
             return YieldedSlices::Done(Err(CoreBifFailure::Fast(BifErr::BadArg, RawWord::nil())));
         };
         if let Some(ov) = overflow {
-            let base = env.saved_words.len();
-            env.saved_words.extend_from_slice(roots);
-            let result_word = match &done {
-                Some(Ok(w)) => Some(*w),
+            let result = match &mut done {
+                Some(Ok(w)) => Some(w),
                 Some(Err(CoreBifFailure::Fast(_, w) | CoreBifFailure::Cold { reason: w, .. })) => {
-                    Some(*w)
+                    Some(w)
                 }
                 _ => None,
             };
-            if let Some(w) = result_word {
-                env.saved_words.push(w);
-            }
-            gc_turn_roots(env, Some(&ov), 0);
-            if result_word.is_some() {
-                let w = env.saved_words.pop().unwrap_or(RawWord::nil());
-                match &mut done {
-                    Some(Ok(v)) => *v = w,
-                    Some(Err(
-                        CoreBifFailure::Fast(_, v) | CoreBifFailure::Cold { reason: v, .. },
-                    )) => {
-                        *v = w;
-                    }
-                    _ => {}
-                }
-            }
-            roots.copy_from_slice(&env.saved_words[base..]);
-            env.saved_words.truncate(base);
+            bif.collect_overflow(env, &ov, result);
         }
+        // A slice that bills nothing still costs a reduction, so a BIF cannot
+        // keep the slot without spending its budget.
         *reds = reds.saturating_sub(spent.max(1));
         if let Some(done) = done {
             return YieldedSlices::Done(done);
-        }
-        if exhausted {
-            return YieldedSlices::Unfinished;
         }
     }
 }
@@ -4030,74 +4035,71 @@ fn run_yielding_slices(
 fn finish_yielding_inline(
     env: &mut InterpTurnEnv<'_, '_>,
     result: Result<RawWord, CoreBifFailure>,
-    args: &[RawWord],
 ) -> Result<RawWord, CoreBifFailure> {
-    let Err(CoreBifFailure::Yield {
-        mut work,
-        mut roots,
-    }) = result
-    else {
+    let Err(CoreBifFailure::Yield(mut bif)) = result else {
         return result;
     };
     loop {
         let mut budget = u32::MAX;
-        if let YieldedSlices::Done(done) =
-            run_yielding_slices(env, &mut *work, &mut roots, args, &mut budget)
-        {
+        if let YieldedSlices::Done(done) = run_yielding_slices(env, &mut bif, &mut budget) {
             return done;
         }
     }
 }
 
-/// A `call_ext` whose BIF yielded: runs its slices with the turn's remaining
+/// A call whose BIF yielded: runs its slices with the turn's remaining
 /// reductions and returns its result, or parks it on the process to resume
-/// before the next instruction of a later turn, as OTP's `BIF_TRAP` does, so
-/// that other processes run in between.
+/// before the process's next instruction, as OTP's `BIF_TRAP` does, so that
+/// other processes run in between.
+///
+/// `mfa` is the `{Module, Function, Arity}` a `running` trace reports while
+/// the call is parked.
 fn park_or_finish_yielding_bif(
     env: &mut InterpTurnEnv<'_, '_>,
     pc: usize,
     reds: &mut u32,
-    call: YieldingCall<'_>,
-    mut work: Box<dyn dreamvm_core_bif::compat_v1_shim::CoreYieldingBif>,
-    mut roots: dreamvm_core_heap::ProcWordVec,
+    mfa: (u32, u32, u8),
+    is_tail: bool,
+    mut bif: Box<YieldingBif>,
     kctx: Option<&mut KernelTurnCtx<'_>>,
 ) -> Result<Option<usize>, TurnOutcome> {
-    match run_yielding_slices(env, &mut *work, &mut roots, call.args, reds) {
+    match run_yielding_slices(env, &mut bif, reds) {
         YieldedSlices::Done(Ok(val)) => {
             if exceeds_max_heap_kill(env) {
                 *env.pc = pc as u32;
                 *env.reductions_left = *reds;
                 return Err(TurnOutcome::fault(FAULT_MAX_HEAP_KILLED));
             }
-            finish_bif_call_return(env, pc, *reds, val, call.is_tail, kctx)
+            finish_bif_call_return(env, pc, *reds, val, is_tail, kctx)
         }
         YieldedSlices::Done(Err(failure)) => {
-            let mut args = ArgRegs::copy_of(call.args);
+            let mut args = ArgRegs::copy_of(&bif.args);
+            let arity = bif.args.len();
             raise_core_bif_failure(
                 env,
                 pc,
                 *reds,
                 failure,
-                call.mfa.0,
-                call.mfa.1,
+                mfa.0,
+                mfa.1,
                 args.as_mut_slice(),
-                call.args.len(),
+                arity,
             )
         }
         YieldedSlices::Unfinished => {
-            let mut args = Vec::with_capacity_in(call.args.len(), OriginAlloc::new());
-            args.extend_from_slice(call.args);
+            let YieldingBif { work, args, roots } = *bif;
             ensure_cold_state(env.cold_suspended).parked_bif =
                 Some(dreamvm_core_actor::ParkedBif {
                     work: Box::new(work),
                     args,
                     roots,
-                    mfa: call.mfa,
+                    mfa,
                     call_pc: pc as u32,
-                    is_tail: call.is_tail,
+                    is_tail,
                 });
-            // The trace lane's `running` events report `Actor::parked_bif_mfa`
-            // in the `out` event here and the `in` event at the resume.
+            // Trace hook: a `running` trace reports `ParkedBif::mfa` here in
+            // the process's `out` event, and in its `in` event when
+            // `resume_parked_bif` picks the call up again.
             *env.pc = pc as u32;
             *env.reductions_left = 0;
             Err(TurnOutcome::YIELD)
@@ -4105,15 +4107,14 @@ fn park_or_finish_yielding_bif(
     }
 }
 
-/// Resumes the BIF the process is parked in, before its next instruction;
-/// `None` when it is not parked. The result continues the turn at the
-/// instruction after the call, or parks again.
+/// Resumes the BIF call the process is parked in, before its next
+/// instruction; `None` when it is not parked. The result continues the turn
+/// after the call, or parks the call again.
 pub(crate) fn resume_parked_bif(
     env: &mut InterpTurnEnv<'_, '_>,
     reds: &mut u32,
     kctx: Option<&mut KernelTurnCtx<'_>>,
 ) -> Option<Result<Option<usize>, TurnOutcome>> {
-    let parked = env.cold_suspended.as_mut()?.parked_bif.take()?;
     let dreamvm_core_actor::ParkedBif {
         work,
         args,
@@ -4121,22 +4122,18 @@ pub(crate) fn resume_parked_bif(
         mfa,
         call_pc,
         is_tail,
-    } = parked;
-    let work = work
+    } = env.cold_suspended.as_mut()?.parked_bif.take()?;
+    let work = *work
         .downcast::<Box<dyn dreamvm_core_bif::compat_v1_shim::CoreYieldingBif>>()
-        .expect("only core-exec parks a BIF");
-    let call = YieldingCall {
-        mfa,
-        is_tail,
-        args: &args,
-    };
+        .expect("only core-exec parks a BIF call");
+    let bif = Box::new(YieldingBif { work, args, roots });
     Some(park_or_finish_yielding_bif(
         env,
         call_pc as usize,
         reds,
-        call,
-        *work,
-        roots,
+        mfa,
+        is_tail,
+        bif,
         kctx,
     ))
 }
@@ -4336,22 +4333,8 @@ fn raise_core_bif_failure(
     arity_u: usize,
 ) -> Result<Option<usize>, TurnOutcome> {
     match failure {
-        CoreBifFailure::Yield { work, roots } => {
-            // Callers that cannot park the work finish it here.
-            let args = ArgRegs::copy_of(&args_copy[..arity_u]);
-            match finish_yielding_inline(
-                env,
-                Err(CoreBifFailure::Yield { work, roots }),
-                args.as_slice(),
-            ) {
-                Ok(val) => {
-                    env.regs[0] = val;
-                    Ok(Some(pc + 1))
-                }
-                Err(failure) => raise_core_bif_failure(
-                    env, pc, reds, failure, mod_atom, fun_atom, args_copy, arity_u,
-                ),
-            }
+        CoreBifFailure::Yield(_) => {
+            unreachable!("a caller parks or finishes a yielding BIF before raising")
         }
         CoreBifFailure::Fast(err, culprit) => {
             let cause = dreamvm_core_bif::registry::take_error_cause();
@@ -4456,7 +4439,10 @@ pub fn eval_nif_start_with_kernel(
     };
 
     *reds = reds.saturating_sub(1 + dreamvm_core_bif::registry::take_extra_reductions());
-    match finish_yielding_inline(env, core_res, args_copy) {
+    match core_res {
+        Err(CoreBifFailure::Yield(bif)) => {
+            park_or_finish_yielding_bif(env, pc, reds, (mod_atom, fun_atom, arity), true, bif, kctx)
+        }
         Ok(val) => {
             if exceeds_max_heap_kill(env) {
                 *env.pc = pc as u32;
@@ -4465,7 +4451,6 @@ pub fn eval_nif_start_with_kernel(
             }
             finish_bif_call_return(env, pc, *reds, val, true, kctx)
         }
-        Err(CoreBifFailure::Yield { .. }) => unreachable!("finished inline"),
         Err(CoreBifFailure::Fast(err, culprit)) => {
             let base = env.saved_words.len();
             env.saved_words.extend_from_slice(&args_copy[..arity_u]);
@@ -4558,13 +4543,9 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                     }
                     finish_bif_call_return(env, pc, *reds, val, is_tail, kctx)
                 }
-                Err(CoreBifFailure::Yield { work, roots }) => {
-                    let call = YieldingCall {
-                        mfa: (mod_atom, fun_atom, arity),
-                        is_tail,
-                        args: args_slice,
-                    };
-                    park_or_finish_yielding_bif(env, pc, reds, call, work, roots, kctx)
+                Err(CoreBifFailure::Yield(bif)) => {
+                    let mfa = (mod_atom, fun_atom, arity);
+                    park_or_finish_yielding_bif(env, pc, reds, mfa, is_tail, bif, kctx)
                 }
                 Err(failure) => raise_core_bif_failure(
                     env, pc, *reds, failure, mod_atom, fun_atom, args_slice, arity_u,
@@ -5594,13 +5575,9 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                     }
                     finish_bif_call_return(env, pc, *reds, val, is_tail, kctx)
                 }
-                Err(CoreBifFailure::Yield { work, roots }) => {
-                    let call = YieldingCall {
-                        mfa: (mod_atom, fun_atom, arity),
-                        is_tail,
-                        args: args_copy.as_slice(),
-                    };
-                    park_or_finish_yielding_bif(env, pc, reds, call, work, roots, kctx)
+                Err(CoreBifFailure::Yield(bif)) => {
+                    let mfa = (mod_atom, fun_atom, arity);
+                    park_or_finish_yielding_bif(env, pc, reds, mfa, is_tail, bif, kctx)
                 }
                 Err(failure) => raise_core_bif_failure(
                     env,
