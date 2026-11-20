@@ -2,7 +2,6 @@
 //! covering hot OTP 29 BIFs across `erlang:*`, `lists:*`, `maps:*`, `binary:*`, and `ets:*`,
 //! returning single-register `BifRet<'call>` (`8 B` in `rax`, `ERR_SENTINEL_TAG = 0x7D`).
 
-use core::sync::atomic::{AtomicU64, Ordering};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -40,7 +39,6 @@ use erly_term_hash::{
 use crate::stdlib_ext::EXT_STDLIB_BIF_TABLE;
 use crate::{BifCtx, BifErr, BifRet, BifVal, bif_element, bif_hd, bif_tl};
 
-static NEXT_REF_COUNTER: AtomicU64 = AtomicU64::new(10_000);
 static FALLBACK_ETS: LazyLock<EtsRegistry> = LazyLock::new(EtsRegistry::new);
 static FALLBACK_RESOURCES: LazyLock<SharedColdResourceTable> =
     LazyLock::new(SharedColdResourceTable::new);
@@ -991,8 +989,10 @@ fn cbif_erlang_make_ref<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     _args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let id = NEXT_REF_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let r = env.ctx.heap.alloc_local_ref(id);
+    let r = env
+        .ctx
+        .heap
+        .alloc_local_ref(dreamvm_core_word::alloc_ref_id());
     BifRet::ok(BifVal::from_raw_unchecked_call(r))
 }
 
@@ -3168,7 +3168,7 @@ fn cbif_erlang_ref_to_list_1<'call>(
         let ref_id = tail[1].0;
         format!(
             "#Ref<0.{}.{}.{}>",
-            (ref_id >> 36) & 0x3FFFF,
+            ref_id >> 36,
             (ref_id >> 18) & 0x3FFFF,
             ref_id & 0x3FFFF
         )
@@ -3179,7 +3179,7 @@ fn cbif_erlang_ref_to_list_1<'call>(
         let ref_id = tail.get(2).map_or(tail[1].0, |x| x.0);
         format!(
             "#Ref<0.{}.{}.{}>",
-            (ref_id >> 36) & 0x3FFFF,
+            ref_id >> 36,
             (ref_id >> 18) & 0x3FFFF,
             ref_id & 0x3FFFF
         )

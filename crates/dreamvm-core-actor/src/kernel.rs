@@ -38,8 +38,6 @@ pub const ALIAS_ONESHOT_REPLY_FLAG: u64 = 1_u64 << 60;
 /// Marks an alias created with `alias([priority])` (permits `[priority]` insertion on `erlang:send/3`).
 pub const ALIAS_PRIORITY_FLAG: u64 = 1_u64 << 59;
 
-static NEXT_KERNEL_REF_SEQ: AtomicU64 = AtomicU64::new(1 << 20);
-
 /// `erlang:monitor_node/2,3` on a node that is not alive, after argument checks.
 ///
 /// OTP's `monitor_node` (`erts/emulator/beam/dist.c`) raises `notalive` for
@@ -58,10 +56,16 @@ pub fn monitor_node_when_not_alive(node_atom: u32, atoms: &AtomTable) -> Result<
     }
 }
 
-#[inline]
-pub fn alloc_kernel_ref_id() -> u64 {
-    NEXT_KERNEL_REF_SEQ.fetch_add(1, Ordering::Relaxed)
-}
+/// The runtime's name for [`dreamvm_core_word::alloc_ref_id`], the single local
+/// reference id authority.
+pub use dreamvm_core_word::alloc_ref_id as alloc_kernel_ref_id;
+
+// Alias id layout below the flag bits: scheduler (10 bits), slot index (27 bits, the
+// largest `+P` table), and the low 22 bits of a fresh reference id.
+const ALIAS_SCHED_SHIFT: u32 = 49;
+const ALIAS_SLOT_SHIFT: u32 = 22;
+const ALIAS_SLOT_MASK: u64 = (1 << 27) - 1;
+const ALIAS_SEQ_MASK: u64 = (1 << ALIAS_SLOT_SHIFT) - 1;
 
 #[inline]
 pub fn pack_alias_ref_id(sched_id: u16, slot_idx: u32, reply_only: bool) -> u64 {
@@ -75,7 +79,8 @@ pub fn pack_alias_ref_id_ext(
     reply_only: bool,
     priority: bool,
 ) -> u64 {
-    let seq = (NEXT_KERNEL_REF_SEQ.fetch_add(1, Ordering::Relaxed)) & 0xFFFF_FFFF;
+    debug_assert!(u64::from(slot_idx) <= ALIAS_SLOT_MASK);
+    let seq = dreamvm_core_word::alloc_ref_id() & ALIAS_SEQ_MASK;
     let oneshot = if reply_only {
         ALIAS_ONESHOT_REPLY_FLAG
     } else {
@@ -85,8 +90,8 @@ pub fn pack_alias_ref_id_ext(
     ALIAS_REF_FLAG
         | oneshot
         | prio
-        | (((sched_id as u64) & 0x3FF) << 48)
-        | (((slot_idx as u64) & 0xFFFF) << 32)
+        | (((sched_id as u64) & 0x3FF) << ALIAS_SCHED_SHIFT)
+        | (((slot_idx as u64) & ALIAS_SLOT_MASK) << ALIAS_SLOT_SHIFT)
         | seq
 }
 
@@ -95,8 +100,8 @@ pub const fn unpack_alias_ref_id(ref_id: u64) -> Option<(u16, u32, bool)> {
     if (ref_id & ALIAS_REF_FLAG) == 0 {
         return None;
     }
-    let sched_id = ((ref_id >> 48) & 0x3FF) as u16;
-    let slot_idx = ((ref_id >> 32) & 0xFFFF) as u32;
+    let sched_id = ((ref_id >> ALIAS_SCHED_SHIFT) & 0x3FF) as u16;
+    let slot_idx = ((ref_id >> ALIAS_SLOT_SHIFT) & ALIAS_SLOT_MASK) as u32;
     let reply_only = (ref_id & ALIAS_ONESHOT_REPLY_FLAG) != 0;
     Some((sched_id, slot_idx, reply_only))
 }

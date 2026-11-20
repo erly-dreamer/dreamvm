@@ -15,7 +15,6 @@ use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::mem::DropGuard;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicU64, Ordering as AtomicOrd};
 use std::sync::{Arc, LazyLock, OnceLock};
 
 use dreamvm_core_heap::bigint::{
@@ -64,7 +63,6 @@ pub const MAX_NIF_CONTAINER_LEN: usize = 16 * 1024 * 1024;
 const SMALL_PIN_PAGE_SLOTS: usize = 64;
 const REFC_PIN_PAGE_SLOTS: usize = 16;
 
-static NEXT_NIF_REF_ID: AtomicU64 = AtomicU64::new(0x1000_0000);
 static PROBE_BOOTSTRAP_ATOMS: LazyLock<AtomTable> = LazyLock::new(AtomTable::with_bootstrap);
 
 /// Returns `true` iff `w` is an immediate word (`TAG_SMALL` `0b000` or `TAG_IMM` `0b001`).
@@ -421,7 +419,7 @@ impl<'a> Env<'a> {
 
     #[inline]
     pub fn make_ref(&self) -> NifTerm<'a> {
-        let id = NEXT_NIF_REF_ID.fetch_add(1, AtomicOrd::Relaxed);
+        let id = dreamvm_core_word::alloc_ref_id();
         let raw = self.0.state.borrow_mut().heap.alloc_local_ref(id);
         NifTerm { env: *self, raw }
     }

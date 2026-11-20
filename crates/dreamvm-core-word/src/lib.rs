@@ -14,7 +14,9 @@ use std::collections::HashMap;
 use std::sync::RwLock;
 
 pub mod float_fmt;
+pub mod local_ref;
 pub use float_fmt::{format_float, format_float_scientific};
+pub use local_ref::{REF_ID_LIMIT, alloc_ref_id};
 
 // ============================================================================
 // Primary 3-Bit Tag & 2-Bit SpaceId

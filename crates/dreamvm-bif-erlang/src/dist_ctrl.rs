@@ -23,8 +23,7 @@
 //! raises `badarg` before the handle is looked at.
 
 use dreamvm_core_bif::compat_v1_shim::{
-    CompatBifArgs, CompatExceptionSpec, CompatNativeCall, CompatOutcome,
-    CompatTermRef,
+    CompatBifArgs, CompatExceptionSpec, CompatNativeCall, CompatOutcome, CompatTermRef,
 };
 use dreamvm_core_bif::dist_entries::{self, DhandleEntry};
 

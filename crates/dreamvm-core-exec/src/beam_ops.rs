@@ -2,9 +2,6 @@
 //! keeping the fast dispatch loop in `interp.rs` compact and readable.
 
 use core::cmp::Ordering;
-use core::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
-
-static NEXT_LOCAL_REF_ID: AtomicU64 = AtomicU64::new(1);
 
 use dreamvm_core_actor::{
     Actor, ColdSuspendedState, LocalTimerWheel, TurnOutcome, TurnOutcomeView,
@@ -1487,7 +1484,7 @@ fn eval_erlang_op_bif(
     match (f_name, arity) {
         ("self", 0) => Ok(env.self_pid),
         ("make_ref", 0) => {
-            let ref_id = NEXT_LOCAL_REF_ID.fetch_add(1, AtomicOrdering::Relaxed);
+            let ref_id = dreamvm_core_word::alloc_ref_id();
             if env.heap.young_top + 2 > env.heap.young.len() {
                 gc_turn_roots(env, None, 2);
             }

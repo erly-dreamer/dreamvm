@@ -193,13 +193,13 @@ fn impl_erlang_subtract_2<'call>(
     })
 }
 
-/// Number of parts a printed local reference carries, and the width of each.
+/// Widths of the three parts a printed local reference carries, most significant
+/// first.
 ///
-/// `ref_to_list/1` prints `#Ref<0.A.B.C>` with three 18-bit parts of the
-/// reference's id, so only strings in that range name a reference DREAM can
-/// hold.
-const REF_PARTS: usize = 3;
-const REF_PART_BITS: u32 = 18;
+/// `ref_to_list/1` prints `#Ref<0.A.B.C>`: `C` and `B` are the low two 18-bit
+/// groups of the reference's 64-bit id and `A` is the remaining 28 bits, so every
+/// local reference, aliases included, reads back to itself.
+const REF_PART_BITS: [u32; 3] = [28, 18, 18];
 
 /// Parses `#Ref<0.A.B.C>` into the id that prints that way.
 ///
@@ -212,13 +212,13 @@ fn parse_local_ref(text: &str) -> Option<u64> {
         return None;
     }
     let mut id = 0u64;
-    for _ in 0..REF_PARTS {
+    for bits in REF_PART_BITS {
         let part = parts.next()?;
         if part.is_empty() || !part.bytes().all(|byte| byte.is_ascii_digit()) {
             return None;
         }
-        let value: u64 = part.parse().ok().filter(|v| *v < 1 << REF_PART_BITS)?;
-        id = (id << REF_PART_BITS) | value;
+        let value: u64 = part.parse().ok().filter(|v| *v < 1 << bits)?;
+        id = (id << bits) | value;
     }
     parts.next().is_none().then_some(id)
 }
@@ -313,10 +313,9 @@ mod tests {
         let id = (7u64 << 36) | (5 << 18) | 3;
         assert_eq!(parse_local_ref("#Ref<0.7.5.3>"), Some(id));
         assert_eq!(parse_local_ref("#Ref<0.0.0.0>"), Some(0));
-        let largest = (1u64 << 54) - 1;
         assert_eq!(
-            parse_local_ref("#Ref<0.262143.262143.262143>"),
-            Some(largest)
+            parse_local_ref("#Ref<0.268435455.262143.262143>"),
+            Some(u64::MAX)
         );
     }
 
@@ -332,6 +331,8 @@ mod tests {
             "#Ref<0.+1.2.3>",
             "#Ref<0..2.3>",
             "#Ref<0.1.2.262144>",
+            "#Ref<0.1.262144.2>",
+            "#Ref<0.268435456.0.0>",
         ] {
             assert_eq!(parse_local_ref(text), None, "{text:?}");
         }

@@ -25,7 +25,6 @@ use core::marker::PhantomData;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::mem::DropGuard;
-use std::sync::atomic::{AtomicU64, Ordering as AtomicOrd};
 use std::sync::{Arc, LazyLock};
 
 use dreamvm_core_heap::bigint::{
@@ -96,7 +95,6 @@ const ON_HEAP_BIN_LIMIT: usize = 64;
 const CURSOR_INLINE_STACK_CAP: usize = 16;
 const CURSOR_INLINE_TUPLE_CAP: usize = 4;
 
-static NEXT_COMPAT_REF_ID: AtomicU64 = AtomicU64::new(0x2000_0000);
 static PROBE_BOOTSTRAP_ATOMS: LazyLock<AtomTable> = LazyLock::new(AtomTable::with_bootstrap);
 
 thread_local! {
@@ -3709,7 +3707,7 @@ impl CompatProcessBifHost for StandaloneCompatProcessHost {
     }
 
     fn mint_reference(&mut self) -> u64 {
-        NEXT_COMPAT_REF_ID.fetch_add(1, AtomicOrd::Relaxed)
+        dreamvm_core_word::alloc_ref_id()
     }
 
     fn whereis_name(&self, name_atom: u32) -> Option<RawWord> {
