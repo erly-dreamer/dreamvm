@@ -8,6 +8,7 @@ use sdk::process::ServiceContext as SvcCtx;
 
 use sdk::process::raw::Context as Ctx;
 
+use sdk::bif::BifEnvDecode;
 use sdk::bif::register_nif_interception;
 use sdk::bif::{BifCtx, BifErr, BifRet, BifVal, CoreBifEnv, bif};
 use sdk::codec::{
@@ -20,14 +21,12 @@ use sdk::embed::{
     ChildCommandPolicyError, EmbeddedApplication, EpmdOwnership, EpmdStartError, EpmdStrategy,
     LimitError, LocalClusterConfig, LocalClusterStartError, NamedNodeBootError, NamedNodeConfig,
     NativeImportTargets, NodeCoordError, RuntimeArchiveError, RuntimeBundle, RuntimeBundleError,
-    SchedulerRuntimeError, SchedulerTopology, SchedulerTopologyError, SpawnLimitError,
-    VmConfigNodeExt,
+    SchedulerRuntimeError, SchedulerTopology, SchedulerTopologyError, VmConfigNodeExt,
 };
 use sdk::imports::{ImportError, beam_module};
 use sdk::introspection::{IntrospectionError, MemoryStats, ProcessSummary};
 use sdk::messaging::{NodeDownReason, ReplyTo};
 use sdk::prelude::*;
-use sdk::process::{OsSignal, TrapSignalError};
 use sdk::process::raw::{Action, Call, CallReply, EffectError, EtfTerm, GenServer};
 use sdk::process::{
     AsyncCtx, AtomError, AtomInternError, CallError, Child, CompileError, CompileStage, EvalError,
@@ -36,6 +35,7 @@ use sdk::process::{
     RegisteredNameOwner, ResolveError, SendError, ServiceStart, Shutdown, SpawnError, SpecError,
     SupervisorChildStartError, SupervisorOperationError, ThreadCtx, TryRecvError, WaitError, atom,
 };
+use sdk::process::{OsSignal, TrapSignalError};
 use sdk::resources::{
     CorePid, NifResource, OnOwnerDown, Resource, ResourceError, ResourceOwner, ResourceOwnerError,
     ResourceState, resource,
@@ -252,7 +252,7 @@ fn byte_count<'ctx, 'call, 'vm>(
     env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    match env.decode::<&[u8]>(args[0]) {
+    match env.decode::<Bytes>(args[0]) {
         Ok(bytes) => match encode_to_bif_ctx(&(bytes.len() as u64), env.ctx, env.atoms) {
             Ok(result) => BifRet::ok(result),
             Err(_) => BifRet::err(BifErr::SystemLimit),
@@ -381,14 +381,6 @@ pub fn local_cluster_connect_source(
         LocalClusterStartError::Connect { from, to, source } => {
             Some((from.as_str(), to.as_str(), source))
         }
-        _ => None,
-    }
-}
-
-/// Named-node process admission remains a typed, matchable startup failure.
-pub fn named_node_process_limit(error: &NamedNodeBootError) -> Option<&SpawnLimitError> {
-    match error {
-        NamedNodeBootError::ProcessLimit(source) => Some(source),
         _ => None,
     }
 }
@@ -1052,7 +1044,6 @@ pub fn assert_public_error_contracts() {
     assert_error::<SendError>();
     assert_error::<ShutdownError>();
     assert_error::<SpawnError>();
-    assert_error::<SpawnLimitError>();
     assert_error::<SpecError>();
     assert_error::<SupervisorChildStartError>();
     assert_error::<SupervisorOperationError>();
@@ -1368,7 +1359,7 @@ mod tests {
     use sdk::codec::DecodeError;
     use sdk::embed::{
         ApplicationBundle, BootError, EpmdOwnership, LocalClusterStartError, NamedNodeBootError,
-        NodeCoordError, RuntimeArchiveError, RuntimeBundle, SchedulerRuntimeError, SpawnLimitError,
+        NodeCoordError, RuntimeArchiveError, RuntimeBundle, SchedulerRuntimeError,
     };
     use sdk::imports::ImportError;
     use sdk::messaging::NodeDownReason;
@@ -1888,14 +1879,6 @@ mod tests {
             cluster_error
                 .source()
                 .is_some_and(|error| error.is::<NodeCoordError>())
-        );
-
-        let process_limit = NamedNodeBootError::ProcessLimit(SpawnLimitError);
-        assert!(crate::named_node_process_limit(&process_limit).is_some());
-        assert!(
-            process_limit
-                .source()
-                .is_some_and(|error| error.is::<SpawnLimitError>())
         );
     }
 
