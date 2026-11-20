@@ -637,6 +637,36 @@ pub fn read_binary<'a, 'turn>(
     }
 }
 
+/// Copies a binary (a whole number of bytes) out of any window, including one that starts at a
+/// bit offset inside its parent, as ERTS's `erts_get_aligned_binary_bytes` accepts.
+pub fn read_binary_bytes_any_offset<'a, 'turn>(
+    read: &'a TurnRead<'a, 'turn>,
+    word: BrandWord<'turn>,
+) -> Option<Vec<u8>> {
+    if let Some(view) = read_binary(read, word) {
+        return Some(view.as_slice().to_vec());
+    }
+    let w = word.raw().0;
+    if (w & TAG_MASK) != TAG_BOXED {
+        return None;
+    }
+    let tail = read.space_slice(w).get((w >> 5) as usize..)?;
+    let hdr = tail.first()?.0;
+    if hdr & HDR_SUBTAG_MASK != HDR_SUB_BIN {
+        return None;
+    }
+    let sub = tail.get(..4)?;
+    let (bit_len_rem, bit_off_rem) = RawWord::sub_bin_rem_bits(hdr);
+    if bit_len_rem != 0 {
+        return None;
+    }
+    let len = sub[3].0 as usize;
+    (0..len)
+        .map(|i| read_bits_be_u64(read, word, i * 8, 8).map(|b| b as u8))
+        .collect::<Option<Vec<u8>>>()
+        .filter(|_| bit_off_rem != 0)
+}
+
 /// Extracts up to 64 bits big-endian from any binary or bitstring window.
 pub fn read_bits_be_u64<'a, 'turn>(
     read: &'a TurnRead<'a, 'turn>,

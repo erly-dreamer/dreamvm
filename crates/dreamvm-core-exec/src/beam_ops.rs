@@ -9284,7 +9284,11 @@ fn eval_prepare_loading_bif(
 ) -> Result<RawWord, Result<usize, TurnOutcome>> {
     let (Some(mod_atom), Some(bytes), Some(atoms), Some(cs)) = (
         env.regs[0].as_atom(),
-        read_binary_bytes_turn(env.heap, env.regs[1]),
+        env.heap
+            .with_turn_read(env.regs[1], |read, bw| {
+                dreamvm_core_heap::binary::read_binary_bytes_any_offset(read, bw)
+            })
+            .flatten(),
         env.atoms,
         env.code_server,
     ) else {
