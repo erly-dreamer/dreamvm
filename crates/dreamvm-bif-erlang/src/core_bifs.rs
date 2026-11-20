@@ -1290,6 +1290,20 @@ fn impl_erl_debugger_supported_0<'call>(
 // 4. `atomics`, `counters`, & `prim_buffer` Resources
 // ============================================================================
 
+/// The `memory` that `atomics:info/1` and `counters:info/1` report: the
+/// magic binary's `orig_size` (`erl_bif_atomics.c`, `erl_bif_counters.c`),
+/// which is its data offset (`ERTS_MAGIC_DATA_OFFSET`, 24 bytes on a 64-bit
+/// build) plus the payload.
+const fn magic_bin_size(payload: usize) -> usize {
+    24 + payload
+}
+
+/// `offsetof(AtomicsRef, v)`: the `is_signed` and `vlen` words.
+const ATOMICS_REF_HEADER: usize = 16;
+
+/// `offsetof(CountersRef, u)`: the `arity` word.
+const COUNTERS_REF_HEADER: usize = 8;
+
 struct CoreAtomicsRes {
     signed: bool,
     cells: Box<[AtomicU64]>,
@@ -1541,7 +1555,7 @@ fn impl_atomics_info_1<'call>(
             b.u64(u64::MAX)?
         };
         let k_mem = b.atom_str("memory")?;
-        let v_mem = b.u64((len * 8 + 24) as u64)?;
+        let v_mem = b.u64(magic_bin_size(ATOMICS_REF_HEADER + len * 8) as u64)?;
         let k_min = b.atom_str("min")?;
         let v_min = if signed { b.i64(i64::MIN)? } else { b.i64(0)? };
         let k_sz = b.atom_str("size")?;
@@ -1966,9 +1980,10 @@ fn impl_counters_info_1<'call>(
             return None;
         }
         let bytes = if wc {
-            s.0.blocks.len() * 64 + 24
+            magic_bin_size(COUNTERS_REF_HEADER + s.0.blocks.len() * 64)
         } else {
-            s.0.len * 8 + 24
+            // Without write concurrency OTP's counters are an atomics array.
+            magic_bin_size(ATOMICS_REF_HEADER + s.0.len * 8)
         };
         Some((s.0.len, bytes))
     }) else {
