@@ -80,14 +80,14 @@ hands its worker off, but prefer the async method so the rest of the task can
 continue. A direct call on a current-thread runtime panics. DREAM scheduler
 slots and fibers reject blocking calls and use their scheduler-aware methods.
 
-## Borrow a process from the calling thread
+## Borrow a process from the calling task
 
 `Node::with_process` runs an async body on the caller's own task as a real
 process. Its send, call, receive, and process-dictionary operations share one
 pid and mailbox, the body may borrow non-Send local state, and the process
 exits when the body returns. `Node::eval` remains an isolated
 operation with a separate caller. See
-[Borrow a process from the calling thread](process-homes.md#borrow-a-process-from-the-calling-thread)
+[Borrow a process from the calling task](process-homes.md#borrow-a-process-from-the-calling-task)
 and the
 [borrowed-process example](../../guides/calling-beam-from-rust.md#borrow-a-process-for-a-few-calls).
 

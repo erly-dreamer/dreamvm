@@ -354,7 +354,7 @@ A fiber stays on the scheduler thread that first runs it. Its stack is fixed;
 the default is `DEFAULT_STACK_BYTES` (1 MiB). Size it for recursion and large
 frames, including values kept on the stack across a wait.
 
-## Borrow a process from the calling thread
+## Borrow a process from the calling task
 
 `Node::with_process` creates one real process, runs an async body as that
 process on the caller's own task, and retires the process when the body
