@@ -17,8 +17,8 @@ use dreamvm_core_heap::RegionOwner;
 use dreamvm_core_heap::ets_full::CompiledTraceMatchSpec;
 use dreamvm_core_heap::region::ensure_proc_vec_space;
 use dreamvm_core_word::{
-    ATOM_BADARG, ATOM_ERROR, ATOM_FALSE, ATOM_OK, ATOM_TRUE, ATOM_UNDEFINED, AtomTable, RawWord,
-    SPACE_YOUNG, TAG_TUPLE,
+    ATOM_BADARG, ATOM_ERROR, ATOM_FALSE, ATOM_OK, ATOM_TRUE, ATOM_UNDEF, ATOM_UNDEFINED, AtomTable,
+    RawWord, SPACE_YOUNG, TAG_TUPLE,
 };
 
 use crate::beam_ops::{
@@ -2484,6 +2484,91 @@ fn eval_seq_trace_print(
         });
     }
     Ok(RawWord::atom(ATOM_TRUE))
+}
+
+/// `erts_debug:get_internal_state/1` and `set_internal_state/2`, OTP's emulator
+/// test interface (`erl_bif_info.c`). Both raise `undef` until
+/// `set_internal_state(available_internal_state, true)` enables it; the keys
+/// DREAM has no counterpart for raise `badarg`.
+pub(crate) fn try_eval_internal_state_bif(
+    env: &mut InterpTurnEnv<'_, '_>,
+    kctx: &mut KernelTurnCtx<'_>,
+    pc: usize,
+    reds: u32,
+    fname: &str,
+    arity: u8,
+) -> Option<Result<RawWord, Result<usize, TurnOutcome>>> {
+    let setting = match (fname, arity) {
+        ("get_internal_state", 1) => false,
+        ("set_internal_state", 2) => true,
+        _ => return None,
+    };
+    let atoms = env.atoms?;
+    let cs = env.code_server?;
+    let key = env.regs[0].as_atom().and_then(|a| atoms.resolve(a));
+    let value = env.regs[1];
+    let raise = |env: &mut InterpTurnEnv<'_, '_>, reason: u32| {
+        Some(Err(raise_beam_error(
+            env,
+            pc,
+            reds,
+            ATOM_ERROR,
+            RawWord::atom(reason),
+        )))
+    };
+    if setting
+        && key.as_deref() == Some("available_internal_state")
+        && (value == RawWord::atom(ATOM_TRUE) || value == RawWord::atom(ATOM_FALSE))
+    {
+        let on = value == RawWord::atom(ATOM_TRUE);
+        let prev = cs
+            .available_internal_state
+            .swap(on, core::sync::atomic::Ordering::AcqRel);
+        if on {
+            let pid = env
+                .self_pid
+                .as_pid()
+                .map_or_else(String::new, |(sched, serial, slot)| {
+                    format!(
+                        "<0.{}.{serial}>",
+                        (u32::from(sched) << 16) | (slot & 0xFFFF)
+                    )
+                });
+            let node = kctx
+                .dir
+                .subsystems()
+                .is_some_and(|s| s.dist_is_alive())
+                .then(|| atoms.resolve(kctx.dir.local_node_atom()))
+                .flatten()
+                .map_or_else(String::new, |node| format!("on node {node} "));
+            crate::beam_ops::report_emulator_log(
+                env,
+                kctx,
+                crate::beam_ops::EmulatorLogLevel::Warning,
+                &format!(
+                    "Process {pid} {node}enabled access to the emulator internal state.\n\
+                     NOTE: This is an erts internal test feature and should *only* be used \
+                     by OTP test-suites.\n"
+                ),
+            );
+        }
+        return Some(Ok(bool_word(prev)));
+    }
+    if !cs
+        .available_internal_state
+        .load(core::sync::atomic::Ordering::Acquire)
+    {
+        return raise(env, ATOM_UNDEF);
+    }
+    let answer = match (setting, key.as_deref()) {
+        (false, Some("available_internal_state")) => RawWord::atom(ATOM_TRUE),
+        (false, Some("reds_left")) => RawWord::small(i64::from(reds)),
+        // A build without `FORCE_HEAP_FRAGS` or `ETS_DBG_FORCE_TRAP`.
+        (false, Some("force_heap_frags")) => RawWord::atom(ATOM_FALSE),
+        (true, Some("ets_force_trap")) => RawWord::atom(atoms.intern("notsup")),
+        _ => return raise(env, ATOM_BADARG),
+    };
+    Some(Ok(answer))
 }
 
 /// The `erlang:system_info(multi_scheduling)` atom for `state`.

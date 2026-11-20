@@ -4248,6 +4248,23 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                 Err(handler_or_out) => handler_or_out.map(Some),
             };
         }
+        if mname == "erts_debug"
+            && let Some(kc) = kctx.as_deref_mut()
+            && let Some(is_res) = crate::trace_ops::try_eval_internal_state_bif(
+                env,
+                kc,
+                pc,
+                *reds,
+                fname.as_str(),
+                arity,
+            )
+        {
+            *reds = reds.saturating_sub(1);
+            return match is_res {
+                Ok(val) => finish_bif_call_return(env, pc, *reds, val, is_tail, kctx),
+                Err(handler_or_out) => handler_or_out.map(Some),
+            };
+        }
         if mname == "net_kernel"
             && let Some(kc) = kctx.as_deref_mut()
             && let Some(nk_res) =

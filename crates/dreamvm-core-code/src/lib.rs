@@ -2046,6 +2046,8 @@ pub struct CodeServerShared {
     /// `erlang:system_flag(outstanding_system_requests_limit, _)`; `0` is OTP's
     /// default of two per scheduler.
     pub outstanding_system_requests_limit: core::sync::atomic::AtomicUsize,
+    /// `erts_debug:set_internal_state(available_internal_state, _)`.
+    pub available_internal_state: core::sync::atomic::AtomicBool,
     pub system_logger: AtomicU64,
     pub defined_cpu_topology: std::sync::RwLock<Option<cpu_topology::CpuTopology>>,
 }
@@ -2195,6 +2197,7 @@ impl CodeServer {
                 max_heap_size: AtomicU64::new(MaxHeapSize::DEFAULT.pack()),
                 scheduler_bind_type: core::sync::atomic::AtomicU8::new(0),
                 outstanding_system_requests_limit: core::sync::atomic::AtomicUsize::new(0),
+                available_internal_state: core::sync::atomic::AtomicBool::new(false),
                 system_logger: AtomicU64::new(0),
                 defined_cpu_topology: std::sync::RwLock::new(None),
             }),

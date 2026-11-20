@@ -171,6 +171,12 @@ pub static ORACLE_STDLIB_BIF_TABLE: &[CoreBifEntry] = &[
         arity: 1,
         func: cbif_erts_debug_flat_size_1,
     },
+    CoreBifEntry {
+        module: "erts_debug",
+        name: "size_shared",
+        arity: 1,
+        func: cbif_erts_debug_size_shared_1,
+    },
     // --- `string:*` (OTP `erts` BIFs in `erl_bif_lists.c`) ---
     CoreBifEntry {
         module: "string",
@@ -454,6 +460,12 @@ pub static ORACLE_STDLIB_BIF_TABLE: &[CoreBifEntry] = &[
     // --- `unicode:*` ---
     CoreBifEntry {
         module: "unicode",
+        name: "bin_is_7bit",
+        arity: 1,
+        func: cbif_unicode_bin_is_7bit_1,
+    },
+    CoreBifEntry {
+        module: "unicode",
         name: "characters_to_binary",
         arity: 1,
         func: cbif_unicode_characters_to_binary_1,
@@ -505,6 +517,21 @@ fn is_map_in_heap(heap: &HeapMut<'_>, raw: RawWord) -> bool {
         return false;
     };
     matches!(hdr.0 & HDR_SUBTAG_MASK, HDR_FLATMAP | HDR_HAMT_NODE)
+}
+
+/// `unicode:bin_is_7bit/1` (`erl_unicode.c`): whether every byte of a binary is
+/// below 128; anything that is not a whole-byte binary is `false`.
+fn cbif_unicode_bin_is_7bit_1<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let seven_bit =
+        read_whole_binary_bytes(&env.ctx.heap, args[0].raw()).is_some_and(|bytes| bytes.is_ascii());
+    BifRet::ok(BifVal::atom(if seven_bit {
+        dreamvm_core_word::ATOM_TRUE
+    } else {
+        dreamvm_core_word::ATOM_FALSE
+    }))
 }
 
 /// Reads whole-byte binary bytes (`bit_len % 8 == 0`) from any `HeapBin`, `RefcBin`, `SubBin`
@@ -2754,9 +2781,40 @@ fn cbif_erts_debug_flat_size_1<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let mut stack = vec![args[0].raw()];
+    BifRet::ok(BifVal::small(term_words(env, args[0].raw(), false) as i64))
+}
+
+/// `erts_debug:size_shared/1` (`erl_debug.c`): the words of `Term` counting each
+/// shared subterm once and literals not at all.
+fn cbif_erts_debug_size_shared_1<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    BifRet::ok(BifVal::small(term_words(env, args[0].raw(), true) as i64))
+}
+
+/// The heap words `root` occupies in OTP's layout: every edge copied
+/// (`flat_size/1`), or with `shared` each object once and literals excluded.
+fn term_words(env: &CoreBifEnv<'_, '_, '_>, root: RawWord, shared: bool) -> usize {
+    let mut stack = vec![root];
     let mut words: usize = 0;
+    let mut seen = std::collections::HashSet::new();
+    let mut inner_hamt = std::collections::HashSet::new();
     while let Some(w) = stack.pop() {
+        if shared
+            && (w.is_direct_ptr() || (w.0 & TAG_MASK) == TAG_OVERFLOW)
+            && ((w.is_direct_ptr() && w.ptr_space() == dreamvm_core_word::SPACE_LITERAL)
+                || !seen.insert(w.0))
+        {
+            continue;
+        }
+        // OTP's smalls are 60-bit; a wider DREAM small is a one-digit bignum there.
+        if let Some(n) = w.as_small()
+            && !(-(1_i64 << 59)..(1_i64 << 59)).contains(&n)
+        {
+            words = words.saturating_add(2);
+            continue;
+        }
         if w.is_nil()
             || w.0 == EMPTY_TUPLE_RAW
             || w.as_small().is_some()
@@ -2805,22 +2863,85 @@ fn cbif_erts_debug_flat_size_1<'call>(
             match sub {
                 HDR_FLOAT => words = words.saturating_add(2),
                 HDR_BIG_INT => words = words.saturating_add(1 + payload),
+                // OTP 29 (`erl_bits.h`): heap bits are a header, a size, and the
+                // data words; an off-heap binary is an `ErlSubBits` (5 words)
+                // over a `BinRef` (3); a window is an `ErlSubBits` over its
+                // original's storage.
                 dreamvm_core_word::HDR_HEAP_BIN => {
-                    words = words.saturating_add(1 + payload.div_ceil(8));
+                    words = words.saturating_add(2 + payload.div_ceil(8));
                 }
-                dreamvm_core_word::HDR_REFC_BIN | dreamvm_core_word::HDR_SUB_BIN => {
-                    words = words.saturating_add(4);
+                dreamvm_core_word::HDR_REFC_BIN => {
+                    words = words.saturating_add(8);
                 }
+                // A window copies as heap bits up to 64 bytes
+                // (`erts_extracted_bitstring_size`).
+                dreamvm_core_word::HDR_SUB_BIN
+                    if dreamvm_core_heap::binary::unwrap_bit_window_in_heap(&env.ctx.heap, w)
+                        .is_some_and(|(_, _, bits)| bits <= 64 * 8) =>
+                {
+                    let bits =
+                        dreamvm_core_heap::binary::unwrap_bit_window_in_heap(&env.ctx.heap, w)
+                            .map_or(0, |(_, _, bits)| bits);
+                    words = words.saturating_add(2 + bits.div_ceil(64));
+                }
+                dreamvm_core_word::HDR_SUB_BIN => {
+                    words = words.saturating_add(5);
+                    if let Some(&orig) = tail.get(1) {
+                        let orig_is_refc = env
+                            .ctx
+                            .heap
+                            .object_tail(orig, TAG_BOXED)
+                            .and_then(|t| t.first())
+                            .is_some_and(|h| {
+                                (h.0 & HDR_SUBTAG_MASK) == dreamvm_core_word::HDR_REFC_BIN
+                            });
+                        if !orig_is_refc {
+                            stack.push(orig);
+                        } else if !shared || seen.insert(orig.0) {
+                            words = words.saturating_add(3);
+                        }
+                    }
+                }
+                // OTP's flatmap is a header, its size, a pointer to its keys
+                // tuple, and the values; the keys tuple is its own object.
                 HDR_FLATMAP => {
-                    words = words.saturating_add(3 + payload * 2);
-                    if let Some(&kt) = tail.get(1)
-                        && let Some(kt_tail) = env.ctx.heap.object_tail(kt, TAG_BOXED)
-                        && let Some(keys) = kt_tail.get(1..1 + payload)
-                    {
-                        stack.extend_from_slice(keys);
+                    words = words.saturating_add(3 + payload);
+                    if let Some(&kt) = tail.get(1) {
+                        stack.push(kt);
                     }
                     if let Some(vals) = tail.get(2..2 + payload) {
                         stack.extend_from_slice(vals);
+                    }
+                }
+                // OTP's hashmap head node also holds the map size; inner
+                // nodes are a header and their children (`erl_map.h`).
+                dreamvm_core_word::HDR_HAMT_NODE => {
+                    let children = RawWord::hamt_child_len(hdr.0);
+                    let head = !inner_hamt.contains(&w.0);
+                    words = words.saturating_add(1 + children + usize::from(head));
+                    if let Some(kids) = tail.get(1..1 + children) {
+                        for &kid in kids {
+                            if env
+                                .ctx
+                                .heap
+                                .object_tail(kid, TAG_BOXED)
+                                .and_then(|t| t.first())
+                                .is_some_and(|h| {
+                                    (h.0 & HDR_SUBTAG_MASK) == dreamvm_core_word::HDR_HAMT_NODE
+                                })
+                            {
+                                inner_hamt.insert(kid.0);
+                            }
+                            stack.push(kid);
+                        }
+                    }
+                }
+                // The keys of an empty map are OTP's zero-word empty tuple.
+                dreamvm_core_word::HDR_KEY_TUPLE if payload == 0 => {}
+                dreamvm_core_word::HDR_KEY_TUPLE => {
+                    words = words.saturating_add(1 + payload);
+                    if let Some(keys) = tail.get(1..1 + payload) {
+                        stack.extend_from_slice(keys);
                     }
                 }
                 dreamvm_core_word::HDR_NATIVE_REC => {
@@ -2829,9 +2950,31 @@ fn cbif_erts_debug_flat_size_1<'call>(
                         stack.extend_from_slice(vals);
                     }
                 }
+                // A local fun is a 2-word `ErlFunThing` and its free variables;
+                // an external fun is a 2-word export reference.
+                dreamvm_core_word::HDR_CLOSURE
+                    if (dreamvm_core_word::HeaderWord(hdr.0).flags()
+                        & dreamvm_core_word::CLOSURE_FLAG_EXT_FUN)
+                        == 0 =>
+                {
+                    words = words.saturating_add(2 + payload);
+                    if let Some(free) = tail.get(2..2 + payload) {
+                        stack.extend_from_slice(free);
+                    }
+                }
+                dreamvm_core_word::HDR_LOCAL_REF => words = words.saturating_add(3),
+                dreamvm_core_word::HDR_EXTERNAL_ID => {
+                    let kind = dreamvm_core_word::HeaderWord(hdr.0).flags() & 0b11;
+                    let size = if kind == dreamvm_core_word::erly_bridge::EXT_ID_KIND_REF {
+                        5
+                    } else {
+                        4
+                    };
+                    words = words.saturating_add(size);
+                }
                 _ => words = words.saturating_add(2),
             }
         }
     }
-    BifRet::ok(BifVal::small(words as i64))
+    words
 }

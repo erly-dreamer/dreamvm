@@ -56,57 +56,7 @@
 %% behaviour.
 -module(dreamvm_boot_driver).
 
--export([run/1, eval/1, ensure_application_started/1, start_net_kernel/4, start_auth/4, init_it/6, auth_launch_initialization/0, auth_cookie_for_handshake/1]).
-
-%% The public OTP wrapper and net_sup own validation and supervision. Only
-%% their concrete transport child uses the existing compiled-native admission.
-%% Preserve make_init_opts/1 values rather than interpret startup options twice.
-start_net_kernel({local, net_kernel}, net_kernel,
-                 #{name := Name, name_domain := Domain,
-                   net_ticktime := Ticktime, net_tickintensity := Intensity,
-                   dist_listen := Listen, hidden := Hidden}, []) ->
-    dreamvm:spawn_native(dreamvm_net_kernel,
-                         {Name, Domain, Ticktime, Intensity, Listen, Hidden,
-                          net_kernel:epmd_module()}, net_kernel).
-
-%% Keep the actual auth callback and proc_lib lifecycle. Configured hosts
-%% supply immutable original seed atoms; OTP-selected hosts run auth:init/1.
-start_auth({local, auth} = Name, auth, [], Options) ->
-    case auth_launch_initialization() of
-        otp -> gen:start(gen_server, link, Name, auth, [], Options);
-        {Cookie, Peers} -> gen:start(?MODULE, link, Name, auth, {Cookie, Peers}, Options)
-    end.
-
-%% The selected native provider projects only immutable original launch input.
-auth_launch_initialization() -> erlang:nif_error(undef).
-
-%% Keep raw cookie graphs on the actual auth process. The native transport
-%% receives only the atom selection or its typed non-atom classification.
-auth_cookie_for_handshake(Node) ->
-    case whereis(auth) of
-        undefined -> absent;
-        _ ->
-            case auth:get_cookie(Node) of
-                Cookie when is_atom(Cookie) -> {cookie, Cookie};
-                _ -> invalid
-            end
-    end.
-
-%% The configured successor uses gen's original proc_lib admission and name
-%% ownership, then enters the loaded auth callback loop with its genuine state.
-init_it(Starter, _Parent, {local, auth} = Name, auth,
-        {Cookie, Peers}, Options) ->
-    State = try
-        process_flag(trap_exit, true),
-        Table = ets:new(cookies, [protected]),
-        true = ets:insert(Table, Peers),
-        {state, Cookie, Table}
-    catch Class:Reason:Stack ->
-        gen:unregister_name(Name),
-        erlang:raise(Class, Reason, Stack)
-    end,
-    proc_lib:init_ack(Starter, {ok, self()}),
-    gen_server:enter_loop(auth, Options, State, Name).
+-export([run/1, eval/1, ensure_application_started/1]).
 
 run(Script) ->
     process_flag(trap_exit, true),

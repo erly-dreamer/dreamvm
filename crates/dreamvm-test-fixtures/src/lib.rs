@@ -468,6 +468,9 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     "dist_spawn_placement_probe",
     // Remote pids, ports and references through compiled guards and BIFs.
     "remote_identity_probe",
+    // unicode:bin_is_7bit/1, erts_debug:size_shared/1, and the internal-state
+    // interface, printed for `dream_erts_debug_surface_diff`.
+    "erts_debug_surface",
     // erlang:system_flag/2 scheduler and allocator flags, printed for
     // `dream_system_flag_surface_diff`. OTP `bif.c::system_flag_2`.
     "system_flag_surface",
