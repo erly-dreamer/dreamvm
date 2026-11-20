@@ -144,6 +144,9 @@ pub struct EtfContext<'a> {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct EtfEncodeOpts {
     pub deterministic: bool,
+    /// `term_to_binary/2` `local`: this VM's own pids, ports and references name
+    /// their node as `NIL` with creation 0, the form `LOCAL_EXT` carries.
+    pub local: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -152,6 +155,8 @@ pub struct EtfDecodeOpts {
     pub used: bool,
     pub max_bytes: usize,
     pub max_containers: usize,
+    /// Inside `LOCAL_EXT`: a `NIL` node names this VM (creation 0).
+    pub local: bool,
 }
 
 impl Default for EtfDecodeOpts {
@@ -161,6 +166,7 @@ impl Default for EtfDecodeOpts {
             used: false,
             max_bytes: MAX_ETF_BYTES,
             max_containers: MAX_ETF_CONTAINERS,
+            local: false,
         }
     }
 }
@@ -1756,21 +1762,32 @@ fn encode_term_body_with_cache(
                 }
                 if let Some((sched_home, generation, local_pid_id)) = w.as_pid() {
                     out.push(TAG_NEW_PID_EXT);
-                    encode_atom_id(local_id.node_atom_id, atoms, dist_cache.as_deref_mut(), out)?;
+                    let creation = encode_local_node(
+                        local_id,
+                        opts.local,
+                        atoms,
+                        dist_cache.as_deref_mut(),
+                        out,
+                    )?;
                     let serial =
                         ((u32::from(sched_home) & 0x3FF) << 14) | (u32::from(generation) & 0x3FFF);
                     out.extend_from_slice(&local_pid_id.to_be_bytes());
                     out.extend_from_slice(&serial.to_be_bytes());
-                    out.extend_from_slice(&local_id.creation.to_be_bytes());
+                    out.extend_from_slice(&creation.to_be_bytes());
                     continue;
                 }
                 if let Some((local_port_id, generation)) = w.as_port() {
                     out.push(TAG_V4_PORT_EXT);
-                    encode_atom_id(local_id.node_atom_id, atoms, dist_cache.as_deref_mut(), out)?;
-                    let port_id_u64 =
-                        (u64::from(generation & 0x3FFF) << 32) | u64::from(local_port_id);
+                    let creation = encode_local_node(
+                        local_id,
+                        opts.local,
+                        atoms,
+                        dist_cache.as_deref_mut(),
+                        out,
+                    )?;
+                    let port_id_u64 = local_port_number(w, generation, local_port_id);
                     out.extend_from_slice(&port_id_u64.to_be_bytes());
-                    out.extend_from_slice(&local_id.creation.to_be_bytes());
+                    out.extend_from_slice(&creation.to_be_bytes());
                     continue;
                 }
                 if is_cons_like(w) {
@@ -1887,13 +1904,14 @@ fn encode_term_body_with_cache(
                             let id2 = RawWord::header_payload(hdr) as u32;
                             out.push(TAG_NEWER_REFERENCE_EXT);
                             out.extend_from_slice(&3u16.to_be_bytes());
-                            encode_atom_id(
-                                local_id.node_atom_id,
+                            let creation = encode_local_node(
+                                local_id,
+                                opts.local,
                                 atoms,
                                 dist_cache.as_deref_mut(),
                                 out,
                             )?;
-                            out.extend_from_slice(&local_id.creation.to_be_bytes());
+                            out.extend_from_slice(&creation.to_be_bytes());
                             out.extend_from_slice(&id0.to_be_bytes());
                             out.extend_from_slice(&id1.to_be_bytes());
                             out.extend_from_slice(&id2.to_be_bytes());
@@ -1906,13 +1924,14 @@ fn encode_term_body_with_cache(
                                 0x8000_0000 | (RawWord::header_payload(hdr) as u32 & 0x7FFF_FFFF);
                             out.push(TAG_NEWER_REFERENCE_EXT);
                             out.extend_from_slice(&3u16.to_be_bytes());
-                            encode_atom_id(
-                                local_id.node_atom_id,
+                            let creation = encode_local_node(
+                                local_id,
+                                opts.local,
                                 atoms,
                                 dist_cache.as_deref_mut(),
                                 out,
                             )?;
-                            out.extend_from_slice(&local_id.creation.to_be_bytes());
+                            out.extend_from_slice(&creation.to_be_bytes());
                             out.extend_from_slice(&id0.to_be_bytes());
                             out.extend_from_slice(&id1.to_be_bytes());
                             out.extend_from_slice(&id2.to_be_bytes());
@@ -2218,6 +2237,35 @@ fn encode_bigint_limbs(
         out.extend_from_slice(slice);
     }
     Ok(())
+}
+
+/// Bits of a local port's wire number: id (32), generation (14), home scheduler (10).
+const LOCAL_PORT_NUMBER_BITS: u32 = 56;
+
+/// The wire number of local port `word`: its id, generation and home scheduler
+/// (bits 54..64 of the word), so the decoded port is the same word.
+pub fn local_port_number(word: RawWord, generation: u16, local_port_id: u32) -> u64 {
+    let sched_home = (word.0 >> 54) & 0x3FF;
+    (sched_home << 46) | (u64::from(generation & 0x3FFF) << 32) | u64::from(local_port_id)
+}
+
+/// Writes this VM's node for a local pid, port or reference and returns the
+/// creation to follow it. A `local` encoding names the node `NIL` with creation
+/// 0 (`external.c` `INTERNAL_LOCAL_SYSNAME`).
+fn encode_local_node(
+    local_id: &VmIdentity,
+    local: bool,
+    atoms: &AtomTable,
+    dist_cache: Option<DistCacheEncoder<'_>>,
+    out: &mut Vec<u8>,
+) -> Result<u32, EtfEncodeErr> {
+    if local {
+        out.push(TAG_NIL_EXT);
+        Ok(0)
+    } else {
+        encode_atom_id(local_id.node_atom_id, atoms, dist_cache, out)?;
+        Ok(local_id.creation)
+    }
 }
 
 fn encode_atom_id(
@@ -3099,6 +3147,13 @@ impl<'a> WireReader<'a> {
     }
 
     #[inline(always)]
+    fn peek_u8(&self) -> Result<u8, EtfDecodeErr> {
+        self.bytes
+            .get(self.pos)
+            .copied()
+            .ok_or(EtfDecodeErr::Truncated)
+    }
+
     fn read_u8(&mut self) -> Result<u8, EtfDecodeErr> {
         let b = *self.bytes.get(self.pos).ok_or(EtfDecodeErr::Truncated)?;
         self.pos += 1;
@@ -3223,6 +3278,32 @@ fn validate_utf8_atom_str(raw: &[u8]) -> Result<&str, EtfDecodeErr> {
         return Err(EtfDecodeErr::BadArg);
     }
     Ok(s)
+}
+
+/// The node of a pid, port or reference on the wire. Inside `LOCAL_EXT` a `NIL`
+/// node means this VM; the flag says the creation that follows must be 0.
+fn resolve_wire_node(
+    r: &mut WireReader<'_>,
+    atoms: &AtomTable,
+    attab: &[u32],
+    opts: EtfDecodeOpts,
+    local_id: &VmIdentity,
+) -> Result<(u32, String, bool), EtfDecodeErr> {
+    if opts.local && r.peek_u8()? == TAG_NIL_EXT {
+        r.read_u8()?;
+        return Ok((local_id.node_atom_id, local_id.node_name.clone(), true));
+    }
+    let (atom_id, name) = resolve_wire_atom(r, atoms, attab, opts.safe)?;
+    Ok((atom_id, name, false))
+}
+
+/// The creation after a node written by [`resolve_wire_node`].
+fn wire_creation(read: u32, nil_node: bool, local_id: &VmIdentity) -> Result<u32, EtfDecodeErr> {
+    match (nil_node, read) {
+        (false, creation) => Ok(creation),
+        (true, 0) => Ok(local_id.creation),
+        (true, _) => Err(EtfDecodeErr::BadArg),
+    }
 }
 
 fn resolve_wire_atom(
@@ -3491,7 +3572,8 @@ fn decode_term_body_with_arena(
                 }
             }
             TAG_NEW_PID_EXT | TAG_PID_EXT => {
-                let (node_atom_id, node_name) = resolve_wire_atom(&mut r, atoms, attab, opts.safe)?;
+                let (node_atom_id, node_name, nil_node) =
+                    resolve_wire_node(&mut r, atoms, attab, opts, local_id)?;
                 let id = r.read_u32_be()?;
                 let serial = r.read_u32_be()?;
                 let creation = if tag == TAG_NEW_PID_EXT {
@@ -3499,6 +3581,7 @@ fn decode_term_body_with_arena(
                 } else {
                     u32::from(r.read_u8()?)
                 };
+                let creation = wire_creation(creation, nil_node, local_id)?;
                 if let Some(slot) = intern_or_lookup_node(
                     node_atom_id,
                     &node_name,
@@ -3525,7 +3608,8 @@ fn decode_term_body_with_arena(
                 }
             }
             TAG_V4_PORT_EXT | TAG_NEW_PORT_EXT | TAG_PORT_EXT => {
-                let (node_atom_id, node_name) = resolve_wire_atom(&mut r, atoms, attab, opts.safe)?;
+                let (node_atom_id, node_name, nil_node) =
+                    resolve_wire_node(&mut r, atoms, attab, opts, local_id)?;
                 let port_id: u64 = if tag == TAG_V4_PORT_EXT {
                     r.read_u64_be()?
                 } else {
@@ -3536,6 +3620,7 @@ fn decode_term_body_with_arena(
                 } else {
                     r.read_u32_be()?
                 };
+                let creation = wire_creation(creation, nil_node, local_id)?;
                 if let Some(slot) = intern_or_lookup_node(
                     node_atom_id,
                     &node_name,
@@ -3545,9 +3630,12 @@ fn decode_term_body_with_arena(
                     opts.safe,
                 )? {
                     Some(arena.alloc_external_id(EXT_KIND_PORT, u64::from(slot.0), port_id))
-                } else if (port_id >> 46) == 0 {
+                } else if (port_id >> LOCAL_PORT_NUMBER_BITS) == 0 {
                     let generation = ((port_id >> 32) & 0x3FFF) as u16;
-                    Some(RawWord::port(port_id as u32, generation))
+                    let sched_home = (port_id >> 46) & 0x3FF;
+                    Some(RawWord(
+                        RawWord::port(port_id as u32, generation).0 | (sched_home << 54),
+                    ))
                 } else {
                     let slot = if opts.safe {
                         lookup_node_readonly(nodes, &node_name, creation)
@@ -3563,12 +3651,14 @@ fn decode_term_body_with_arena(
                 if id_count == 0 || id_count > MAX_REF_IDS {
                     return Err(EtfDecodeErr::BadArg);
                 }
-                let (node_atom_id, node_name) = resolve_wire_atom(&mut r, atoms, attab, opts.safe)?;
+                let (node_atom_id, node_name, nil_node) =
+                    resolve_wire_node(&mut r, atoms, attab, opts, local_id)?;
                 let creation = if tag == TAG_NEWER_REFERENCE_EXT {
                     r.read_u32_be()?
                 } else {
                     u32::from(r.read_u8()?)
                 };
+                let creation = wire_creation(creation, nil_node, local_id)?;
                 if id_count.saturating_mul(4) > r.remaining() {
                     return Err(EtfDecodeErr::Truncated);
                 }

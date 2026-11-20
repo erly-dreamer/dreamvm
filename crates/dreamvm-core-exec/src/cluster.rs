@@ -540,11 +540,20 @@ pub fn try_eval_kernel_bif<'code>(
         }
         ("hibernate", 3) => Some(eval_hibernate(env, pc, *reds)),
         ("list_to_port", 1) => {
-            let creation = env
-                .code_server
-                .map_or(0, |cs| cs.local_vm_identity().creation);
-            let port = parse_port_text(env.heap, env.regs[0])
-                .map(|id| RawWord::port(id, (creation & 0x3FFF) as u16));
+            // A port word is its number and a generation that tells reuses of the
+            // number apart, and `#Port<0.N>` prints only the number. A live port
+            // numbered `N` is that port; a number no live port holds names the
+            // generation-0 port, which no live port ever has.
+            let port = parse_port_text(env.heap, env.regs[0]).map(|id| {
+                kctx.dir
+                    .subsystems()
+                    .and_then(|subs| {
+                        subs.live_ports()
+                            .into_iter()
+                            .find(|port| port.as_port().is_some_and(|(live, _)| live == id))
+                    })
+                    .unwrap_or_else(|| RawWord::port(id, 0))
+            });
             Some(match port {
                 Some(port) => Ok(port),
                 None => Err(raise_beam_error(

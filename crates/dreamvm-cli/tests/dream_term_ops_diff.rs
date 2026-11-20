@@ -156,6 +156,33 @@ const PROBE_BODY: &str = r##"
                        {"empty", ""}, {"not_list", a}, {"improper", [$# | a]},
                        {"binary", <<"#Port<0.2>">>}, {"sign", "#Port<0.-2>"},
                        {"too_long", "#Port<0.00000000000000000000000000000002>"}]],
+    Pr("list_to_port_live_port",
+       Try(fun() ->
+           P = open_port({spawn_executable, "/bin/cat"}, [binary, use_stdio]),
+           Same = erlang:list_to_port(erlang:port_to_list(P)) =:= P,
+           port_close(P),
+           Same
+       end)),
+    %% ports survive term_to_binary/binary_to_term, plain and `local`
+    Pr("port_etf_round_trip",
+       Try(fun() ->
+           P = open_port({spawn_executable, "/bin/cat"}, [binary, use_stdio]),
+           R = [binary_to_term(term_to_binary(P)) =:= P,
+                binary_to_term(term_to_binary(P, [local])) =:= P,
+                binary_to_term(term_to_binary({P, [P]}, [compressed])) =:= {P, [P]}],
+           port_close(P),
+           R
+       end)),
+    %% a `local` encoding names this node as NIL: pid, port and reference sizes
+    Pr("external_size_local_identities",
+       Try(fun() ->
+           P = open_port({spawn_executable, "/bin/cat"}, [binary, use_stdio]),
+           Sizes = [{erlang:external_size(T, [local]), byte_size(term_to_binary(T, [local])),
+                     erlang:external_size(T) - erlang:external_size(T, [local])}
+                    || T <- [self(), P, make_ref(), {self(), P, make_ref()}]],
+           port_close(P),
+           Sizes
+       end)),
     %% system_flag/2: an argument OTP rejects is badarg, not an undefined function
     Pr("system_flag_ref", Try(fun() -> erlang:system_flag(make_ref(), 1) end)),
     Pr("system_flag_unknown", Try(fun() -> erlang:system_flag(no_such_flag, 1) end)),

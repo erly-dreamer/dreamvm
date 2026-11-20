@@ -6285,8 +6285,8 @@ fn parse_core_term_to_binary_opts(
 /// Encodes `args_raw[0]` with the options in `args_raw[1]` (when `arity == 2`) as
 /// `erlang:term_to_binary/1,2` does, under the VM's node identity.
 ///
-/// `measure_only` is `erlang:external_size/1,2`: the size is that of the plain
-/// form, so the `compressed` and `local` options are validated and then ignored.
+/// `measure_only` is `erlang:external_size/1,2`: the size is that of the
+/// uncompressed form, so a `compressed` option is validated and then ignored.
 fn encode_term_bytes(
     env: &mut InterpTurnEnv<'_, '_>,
     atoms: &AtomTable,
@@ -6325,7 +6325,6 @@ fn encode_term_bytes(
     };
     let opts = dreamvm_etf::core_wire::CoreTermToBinaryOpts {
         compressed: opts.compressed.filter(|_| !measure_only),
-        local: opts.local && !measure_only,
         ..opts
     };
 

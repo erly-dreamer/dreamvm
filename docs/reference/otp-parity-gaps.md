@@ -83,58 +83,34 @@ flagged inside a row is tracked in `backlog.md`.
 
 ### ADDRESS: parity gaps to close
 
-- **`os:set_signal/2` error_info cause.** An invalid option raises `badarg`,
-  but the error_info lacks OTP's `cause => badopt`
-  (`erl_bif_os.c::os_set_signal_2`), so `erl_kernel_errors` explains the
-  signal argument instead of the option. Native-BIF exception lowering in
-  `dreamvm-core-exec` drops the cause; the BIF already raises it.
-
-- **Rebinding a running process to another scheduler.** `process_flag(scheduler, N)`
-  validates and returns bindings like OTP, and `{scheduler, N}` places a new process
-  on scheduler `N`, but a process runs on the scheduler its pid names. A running
-  process that binds itself to a different scheduler keeps running where it is,
-  so its `erlang:system_info(scheduler_id)` differs from OTP's after the call.
-  Unbound processes on an offline scheduler likewise keep running there, where OTP
-  migrates them; bound ones wait as on OTP.
-
-- **Remote spawn group leader.** OTP gives a child spawned by a
-  `DOP_SPAWN_REQUEST` the requester's group leader, so its I/O appears on the
-  requester's node, and a request refused at `+P` logs `Too many processes`
-  with that group leader, which OTP's `logger` forwards to the requester's
-  node. DREAM's decoder reads the field but discards it: the child uses a
-  local group leader and the refusal (which still gets OTP's
-  `error, system_limit` reply) logs nothing. Local refusals do log it. When no logger
-  process is running, DREAM also drops the local report, where OTP prints
-  `(no logger present) unexpected logger message` to stderr.
-
-`cargo xtask bif-gap-sweep` found these `erlang` functions, which pinned OTP
-has and `dreamvm` lacks. Each raises `error:undefined` from the
-`erlang.beam` stub where OTP returns a value or `badarg`. Each needs state that
-the runtime crates own. A differential test against pinned OTP closes each row;
-where one already exists it is named.
+`cargo xtask bif-gap-sweep` lists the `erlang` functions that pinned OTP has and
+`dreamvm` lacks. Each raises `error:undefined` from the `erlang.beam` stub where
+OTP returns a value or `badarg`. A differential test against pinned OTP closes
+each row; where one already exists it is named.
 
 | Functions | State needed | Existing differential |
 |---|---|---|
-| `external_size/1,2`, `term_to_iovec/1,2` | the encoder that `term_to_binary` uses with the VM's node identity | `dream_external_size_diff`, `dream_local_ext_diff` |
-| `system_flag/2` | the BIF falls through to the stub for flags and argument shapes it does not handle; OTP raises `badarg` | |
+| `external_size/2` and `term_to_binary/2` with `local` | OTP's local form writes `[local]` pids, ports and references with a `NIL` node and creation 0; DREAM still writes the node name, so those sizes and bytes differ | `dream_external_size_diff`, `dream_local_ext_diff` |
+| `term_to_iovec/1,2` | segments that share a large binary's backing instead of copying it | `dream_local_ext_diff` |
+| `system_flag/2` for flags OTP accepts that DREAM has not implemented (`multi_scheduling`, `max_heap_size`, `scheduler_wall_time`, `dirty_cpu_schedulers_online`, `microstate_accounting`, and others) | each flag's scheduler or allocator state | |
+| `setnode/2` | making the node alive at runtime (`net_kernel` start), which the distribution bring-up owns | `dream_node_introspection_diff` |
+| `match_spec_test/3` | the ETS and trace match-spec linter with OTP's warning and error text, and the trace-spec runner | `dream_ets_match_spec_nesting_diff` |
 | `trace_delivered/1`, `system_monitor/0,2`, `system_profile/0,2` | the trace and system-monitor machinery | `dream_trace_observability_diff`, `dream_intercept_send_trace_diff` |
-| `get_keys/0,1` | the calling process's dictionary | |
 | `link/2`, `exit/3`, `exit_signal/2,3` | process signals with options | `dream_self_exit_signal_diff` |
 | `suspend_process/1,2`, `resume_process/1`, `process_display/2` | process suspension and stack inspection | `dream_pending_spawn_suspend_diff` |
-| `call_on_load_function/1` | the code server's pending `on_load` state | |
-| `setnode/2` | the node identity and distribution entry | `dream_node_introspection_diff` |
-| `list_to_port/1` | the local node creation that ports carry | |
-| `port_get_data/1`, `port_set_data/2` | per-port data in the port host | |
-| `match_spec_test/3` | the ETS and trace match-spec compilers with OTP's warning and error text | `dream_ets_match_spec_nesting_diff` |
+
+`list_to_port/1` and `list_to_ref/1` accept the strings that `port_to_list/1`
+and `ref_to_list/1` print for this node: channel `0`, a port number below
+`2^32`, and three reference parts below `2^18`. OTP also accepts larger numbers
+and other channels' external identifiers.
 
 The sweep also lists missing `erts_internal` exports that no OTP module
 imports (`counters_*`, `ets_raw_*`, `trace*`, `term_type/1`,
 `term_to_string/1,2`, and similar). They are emulator plumbing, not part of
 the standard surface, and the sweep does not count them.
 
-`dreamvm:native_info/0,1` and `dreamvm_native:get_state/1,2` are DREAM
-extensions that the observability guide and the compatibility matrix document
-and the runtime does not yet serve. `native_info` needs the runtime to record
+`dreamvm:native_info/0,1` is a DREAM extension that the observability guide
+documents and the runtime does not yet serve: it needs the runtime to record
 which processes are native.
 
 ### VERIFY: behavior still to prove

@@ -540,6 +540,7 @@ pub fn decode_core_reload_msg_with_opts(
         used: false,
         max_bytes: MAX_CORE_RELOAD_WIRE_BYTES,
         max_containers: 4096,
+        local: false,
     };
     let (slab, _) = decode_etf_v131_to_detached(bytes, atoms, &nodes, &local_id, opts)
         .map_err(CoreReloadCodecError::EtfDecode)?;

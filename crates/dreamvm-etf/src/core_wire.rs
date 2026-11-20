@@ -287,6 +287,7 @@ pub fn term_to_binary_with_funs(
                     ctx,
                     EtfEncodeOpts {
                         deterministic: opts.deterministic,
+                        local: opts.local,
                     },
                     CoreMinorVersion::V2,
                     resolve_fun,
@@ -301,6 +302,7 @@ pub fn term_to_binary_with_funs(
                     ctx.local_id,
                     EtfEncodeOpts {
                         deterministic: opts.deterministic,
+                        local: opts.local,
                     },
                     resolve_fun,
                 )?;
@@ -319,6 +321,7 @@ pub fn term_to_binary_with_funs(
                 ctx,
                 EtfEncodeOpts {
                     deterministic: opts.deterministic,
+                    local: opts.local,
                 },
                 minor_version,
                 resolve_fun,
@@ -504,6 +507,7 @@ fn decode_core_dispatch(
         used: opts.used,
         max_bytes: opts.max_decompressed_bytes,
         max_containers: opts.max_containers,
+        local: false,
     };
     let mut run_v131 =
         |v131_bytes: &[u8], inner_opts: EtfDecodeOpts| -> Result<CoreDecodedTerm, CoreEtfErr> {
@@ -592,7 +596,13 @@ fn decode_local_ext_body(
     let mut wrapped = Vec::with_capacity(1 + inner.len());
     wrapped.push(ETF_VERSION_MAGIC);
     wrapped.extend_from_slice(inner);
-    let decoded = decode_v131(&wrapped, decode_opts)?;
+    let decoded = decode_v131(
+        &wrapped,
+        EtfDecodeOpts {
+            local: true,
+            ..decode_opts
+        },
+    )?;
     let used_inner = decoded.bytes_consumed.saturating_sub(1);
     let actual_slice = inner.get(..used_inner).ok_or(CoreEtfErr::BadArg)?;
     let mut hasher = SelectedBlockHash::new(seed, actual_slice.len());
@@ -1252,21 +1262,24 @@ fn encode_term_body_core(
                 }
                 if let Some((sched_home, generation, local_pid_id)) = w.as_pid() {
                     out.push(TAG_NEW_PID_EXT);
-                    encode_atom_core_str(&ctx.local_id.node_name, minor_version, out)?;
+                    let creation = encode_local_node_core(ctx, opts.local, minor_version, out)?;
                     let serial =
                         ((u32::from(sched_home) & 0x3FF) << 14) | (u32::from(generation) & 0x3FFF);
                     out.extend_from_slice(&local_pid_id.to_be_bytes());
                     out.extend_from_slice(&serial.to_be_bytes());
-                    out.extend_from_slice(&ctx.local_id.creation.to_be_bytes());
+                    out.extend_from_slice(&creation.to_be_bytes());
                     continue;
                 }
                 if let Some((local_port_id, generation)) = w.as_port() {
                     out.push(TAG_V4_PORT_EXT);
-                    encode_atom_core_str(&ctx.local_id.node_name, minor_version, out)?;
-                    let port_id_u64 =
-                        (u64::from(generation & 0x3FFF) << 32) | u64::from(local_port_id);
+                    let creation = encode_local_node_core(ctx, opts.local, minor_version, out)?;
+                    let port_id_u64 = dreamvm_core_heap::etf_wire::local_port_number(
+                        w,
+                        generation,
+                        local_port_id,
+                    );
                     out.extend_from_slice(&port_id_u64.to_be_bytes());
-                    out.extend_from_slice(&ctx.local_id.creation.to_be_bytes());
+                    out.extend_from_slice(&creation.to_be_bytes());
                     continue;
                 }
                 if is_cons_like(w) {
@@ -1377,8 +1390,9 @@ fn encode_term_body_core(
                             }
                             out.push(TAG_NEWER_REFERENCE_EXT);
                             out.extend_from_slice(&(id_len as u16).to_be_bytes());
-                            encode_atom_core_str(&ctx.local_id.node_name, minor_version, out)?;
-                            out.extend_from_slice(&ctx.local_id.creation.to_be_bytes());
+                            let creation =
+                                encode_local_node_core(ctx, opts.local, minor_version, out)?;
+                            out.extend_from_slice(&creation.to_be_bytes());
                             for &id_word in ids.iter().take(id_len) {
                                 out.extend_from_slice(&id_word.to_be_bytes());
                             }
@@ -1612,6 +1626,23 @@ fn encode_atom_core_id(
         .resolve(atom_id)
         .ok_or(CoreEtfErr::UnknownAtom(atom_id))?;
     encode_atom_core_str(&text, minor_version, out)
+}
+
+/// Writes this VM's node for a local pid, port or reference and returns the
+/// creation to follow it; a `local` encoding names it `NIL` with creation 0.
+fn encode_local_node_core(
+    ctx: EtfContext<'_>,
+    local: bool,
+    minor_version: CoreMinorVersion,
+    out: &mut Vec<u8>,
+) -> Result<u32, CoreEtfErr> {
+    if local {
+        out.push(TAG_NIL_EXT);
+        Ok(0)
+    } else {
+        encode_atom_core_str(&ctx.local_id.node_name, minor_version, out)?;
+        Ok(ctx.local_id.creation)
+    }
 }
 
 /// The 31-byte NUL-padded `%.20e` text of a minor-version-0 `FLOAT_EXT`

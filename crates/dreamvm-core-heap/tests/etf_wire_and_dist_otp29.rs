@@ -560,6 +560,7 @@ fn otp29_deterministic_maps_flatmap_hamt_and_duplicate_key_rejection() {
         &local_id,
         EtfEncodeOpts {
             deterministic: true,
+            local: false,
         },
     )
     .unwrap();
@@ -596,6 +597,7 @@ fn otp29_deterministic_maps_flatmap_hamt_and_duplicate_key_rejection() {
         &local_id,
         EtfEncodeOpts {
             deterministic: true,
+            local: false,
         },
     )
     .unwrap();
@@ -775,6 +777,7 @@ fn heap_mut_tag_overflow_spill_and_zero_recursion_5000_deep_structures() {
                     &local_id,
                     EtfEncodeOpts {
                         deterministic: true,
+                        local: false,
                     },
                 )
                 .unwrap()
@@ -797,6 +800,7 @@ fn heap_mut_tag_overflow_spill_and_zero_recursion_5000_deep_structures() {
             &local_id,
             EtfEncodeOpts {
                 deterministic: true,
+                local: false,
             },
         )
         .unwrap();
@@ -1441,6 +1445,7 @@ fn regression_dual_arena_flatmap_key_val_order_rank3_to_6_cmp_and_equal_nested_m
                 &local_id,
                 EtfEncodeOpts {
                     deterministic: true,
+                    local: false,
                 },
             )
             .unwrap();
@@ -1539,7 +1544,8 @@ fn regression_dual_arena_flatmap_key_val_order_rank3_to_6_cmp_and_equal_nested_m
             &nodes,
             &local_id,
             EtfEncodeOpts {
-                deterministic: true
+                deterministic: true,
+                local: false,
             },
         )
         .unwrap(),
@@ -1565,7 +1571,8 @@ fn regression_dual_arena_flatmap_key_val_order_rank3_to_6_cmp_and_equal_nested_m
                     &nodes,
                     &local_id,
                     EtfEncodeOpts {
-                        deterministic: true
+                        deterministic: true,
+                        local: false,
                     },
                 )
                 .unwrap(),
@@ -1979,7 +1986,7 @@ fn regression_atom_255_cap_unsplit_dist_ctrl_probe_bounds_rollback_and_safe_high
         node_bytes.len() as u8,
     ];
     high_bit_local_port.extend_from_slice(node_bytes);
-    high_bit_local_port.extend_from_slice(&(1u64 << 50).to_be_bytes()); // port_id >> 46 != 0!
+    high_bit_local_port.extend_from_slice(&(1u64 << 58).to_be_bytes()); // port_id >> 56 != 0!
     high_bit_local_port.extend_from_slice(&local_id.creation.to_be_bytes());
     assert_eq!(
         decode_etf_v131_to_detached(&high_bit_local_port, &atoms, &nodes, &local_id, safe_opts)
