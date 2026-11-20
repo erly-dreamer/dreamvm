@@ -112,11 +112,11 @@ def alive_token(b):
     return "?"
 if b"1>" not in waitfor(b"1>", 30):
     sys.stderr.write("NO_PROMPT\n"); kill_child(); sys.exit(2)
-# Spawn the victim + capture its pid id (the <0.ID.0> middle field).
+# Spawn the victim and capture its full pid as the shell prints it.
 os.write(fd, b"Victim = spawn(fun() -> receive after infinity -> ok end end).\r")
 time.sleep(0.4); ev = drain(2.0)
-m = re.search(rb"<0\.(\d+)\.0>", ev)
-victim = m.group(1).decode() if m else "?"
+m = re.search(rb"<0\.\d+\.\d+>", ev)
+victim = m.group(0).decode() if m else "?"
 sys.stdout.write("VICTIM=%s\n" % victim)
 # Alive before.
 os.write(fd, b"is_process_alive(Victim).\r"); time.sleep(0.4)
@@ -135,7 +135,7 @@ while steps < 60 and not killed:
     block = waitfor(b"(k)ill (n)ext (r)eturn:", 10.0)
     if b"(k)ill" not in block:
         os.write(fd, b"r\r"); break            # list ended: return to shell
-    ids = re.findall(rb"=proc:<[^.>]*\.(\d+)\.\d+>", block)
+    ids = re.findall(rb"=proc:(<[^>]*>)", block)
     shown = ids[-1].decode() if ids else None
     if shown == victim:
         os.write(fd, b"k\r"); time.sleep(0.3); killed = True
@@ -200,7 +200,7 @@ fn break_menu_k_kills_a_navigated_process() {
     assert_eq!(
         line_value(&out, "ALIVE_BEFORE").as_deref(),
         Some("true"),
-        "victim <0.{victim}.0> must be alive before the kill; stdout:\n{out}"
+        "victim {victim} must be alive before the kill; stdout:\n{out}"
     );
 
     // The Ctrl+C actually raised the ERTS break menu (not, e.g., an `interrupted`
@@ -222,7 +222,7 @@ fn break_menu_k_kills_a_navigated_process() {
     assert_eq!(
         line_value(&out, "ALIVE_AFTER").as_deref(),
         Some("false"),
-        "victim <0.{victim}.0> must be DEAD after the break-menu kill, and the shell \
+        "victim {victim} must be DEAD after the break-menu kill, and the shell \
          must be usable again to observe it; stdout:\n{out}"
     );
 }

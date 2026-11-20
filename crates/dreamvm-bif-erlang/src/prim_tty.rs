@@ -49,7 +49,24 @@ pub fn save_initial_tty_mode(stderr: bool, cooked: Termios) {
         .unwrap_or_else(|poison| poison.into_inner());
     if initial.is_none() {
         *initial = Some((stream, cooked));
+        register_exit_restore();
     }
+}
+
+/// Restores the terminal when the process leaves through
+/// `dreamvm_resources::process_exit`, where destructors do not run.
+struct ExitRestore;
+
+impl dreamvm_resources::process_exit::ProcessExitCleanup for ExitRestore {
+    fn cleanup_before_process_exit(&self) {
+        force_restore_tty();
+    }
+}
+
+fn register_exit_restore() {
+    static RESTORE: OnceLock<std::sync::Arc<ExitRestore>> = OnceLock::new();
+    let restore = RESTORE.get_or_init(|| std::sync::Arc::new(ExitRestore));
+    dreamvm_resources::process_exit::register(restore);
 }
 
 /// Update whether the output terminal (`stdout`) currently has `OPOST` cleared.

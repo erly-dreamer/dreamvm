@@ -1719,7 +1719,15 @@ impl RuntimeBundleProvider {
     }
 }
 
-fn run_with_bundle_provider(mut provider: RuntimeBundleProvider) -> ExitCode {
+fn run_with_bundle_provider(provider: RuntimeBundleProvider) -> ExitCode {
+    let code = run_with_bundle_provider_inner(provider);
+    // Every emulator exit restores the terminal's startup mode, as OTP's
+    // `sys_tty_reset` does (`erts/emulator/sys/unix/sys.c`).
+    dreamvm_bif_erlang::prim_tty::force_restore_tty();
+    code
+}
+
+fn run_with_bundle_provider_inner(mut provider: RuntimeBundleProvider) -> ExitCode {
     if GLOBAL.observe_global().is_err() {
         eprintln!("cannot observe the installed allocation provider");
         return ExitCode::FAILURE;
