@@ -384,8 +384,9 @@ For construction, use `atom("tag")` from the prelude when the name is fixed in
 the program. The function accepts only static names and returns the canonical
 `Atom` identity. A host task creates a runtime-selected name with
 `Node::intern_atom`, which applies the owning VM's atom limit. It returns
-`AtomInternError::VmStopped` when a retained node no longer has a running VM;
-`AtomInternError::Rejected` keeps the underlying `AtomTableError` inspectable.
+`AtomInternError::VmStopped` when a retained node no longer has a running VM,
+`NameTooLong` for a name over OTP's 255-character limit, and
+`TableFull { limit }` when the VM's atom table is full.
 
 ## Where to go next
 

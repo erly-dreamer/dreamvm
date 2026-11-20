@@ -492,8 +492,8 @@ pub mod process {
     //! preconstructed value starts once through [`ServiceStart::typed`] and
     //! [`Node::spawn_service_once`]. [`TypedHibernate`] with
     //! [`HibernateAfter`] lets an idle service keep a smaller dormant state.
-    //! With the `beam` feature, [`raw_gen_server`] hosts callbacks that
-    //! exchange raw Erlang terms.
+    //! With the `beam` feature, the `raw` module hosts `gen_server` callbacks
+    //! that exchange raw Erlang terms.
     //!
     //! [`Atom`], [`NodeName`], [`Pid`], [`Port`], [`Ref`], and [`Mfa`] are the
     //! canonical identity types the host API speaks. Use [`atom`] for a name
@@ -569,7 +569,7 @@ pub mod process {
     /// Prefer [`TypedGenServer`](super::TypedGenServer) for a protocol defined
     /// in Rust.
     #[cfg(feature = "beam")]
-    pub mod raw_gen_server {
+    pub mod raw {
         pub use dreamvm_host_runtime::raw_gen_server::{
             Action, Apply, Call, CallReply, Context, EffectError, EtfTerm, GenServer, Hibernate,
             ReplyError, ReplyTo, SysReply, SystemMessage, TermConversionError, Timeout,

@@ -91,8 +91,8 @@ with `spawn_service_once_blocking`. `atom` accepts a fixed `&'static str`; for a
 name supplied at runtime, use
 `vm.node().intern_atom(name)`. That method applies this VM's atom quota and
 returns `AtomInternError`. `VmStopped` means a retained node no longer has a
-running VM; `Rejected` retains the typed `AtomTableError` when the name cannot
-be admitted. Inside a `#[bif]` body, use `env.intern_atom(name)`; capacity
+running VM; `NameTooLong` and `TableFull { limit }` report a name over 255
+characters and a full atom table. Inside a `#[bif]` body, use `env.intern_atom(name)`; capacity
 failures become the BEAM `system_limit` exception.
 
 When a short Rust operation should be callable directly from BEAM, follow

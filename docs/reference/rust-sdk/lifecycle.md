@@ -182,8 +182,8 @@ a call when the application needs a lifecycle result.
 
 ```rust
 let reason = worker.wait().await?;
-match reason.as_portable_atom() {
-    Some(reason) if reason.as_str() == "normal" => {}
+match reason.as_atom() {
+    Some(atom) if atom.as_str() == "normal" => {}
     _ => report_exit(reason),
 }
 ```
@@ -197,14 +197,14 @@ independent monitors.
 Use `wait_timeout` when the async caller needs a deadline:
 
 ```rust
-let reason = worker.wait_timeout(deadline).await?;
+let reason = worker.wait_timeout(Duration::from_secs(5)).await?;
 ```
 
-The timeout covers monitor registration and exit delivery. Reaching it, or
-dropping either async wait future, unregisters the monitor. For a remote pid,
-DREAM establishes `DOP_MONITOR_P`, reports `noconnection` if the peer is
-unavailable, and sends `DOP_DEMONITOR_P` when a cancelled wait had already
-reached the connection.
+The timeout covers monitor registration and exit delivery. Reaching it
+unregisters the monitor and returns `WaitError::Timeout`; the process keeps
+running. The async forms wait on Tokio's blocking pool, so dropping the future
+does not end the wait: it continues until the process exits or the timeout
+passes. Prefer `wait_timeout` when a caller may give up.
 
 `wait_blocking` provides the indefinite ordinary-thread form.
 `wait_timeout_blocking` applies one deadline to monitor registration and the

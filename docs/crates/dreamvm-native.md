@@ -66,21 +66,27 @@ home:
   `OwnedTerm`, `BigInt`, `BeamException`, `ExceptionClass`, `ConvError`,
   `EncodeError`/`DecodeError`, and the sink and decoder vocabulary a manual
   implementation uses (`TermSink`, `TurnDecoder`, `RawWord`, `BrandWord`,
-  `CachedAtomKey`, `FlatMapFieldCache`, `BifCtxSink`, `HeapMutSink`,
-  `InlineWords`).
+  `CachedAtomKey`, `FlatMapFieldCache`), plus `BifCtxSink` and
+  `encode_to_bif_ctx` for BIF results. Helpers that need VM tables the SDK
+  does not expose stay in `dreamvm-nif` and `dreamvm-host-runtime`.
 - `messaging`: `Request` trait and derive, `Delivery`, `DownObject`, `ReplyTo`.
 - `process`: `Node`, `ProcessHandle`, `ProcessSpec` and its home aliases,
   `AsyncCtx`, `ThreadCtx`, `Fiber`, typed services (`TypedGenServer`,
   `HandleCall`, `calls!`, `ServiceSpec`, `ServiceStart`, `TypedCallReply`,
-  `TypedAction`), supervision, spawn and eval errors, `CoreDest`,
-  `CoreSendError`, `CoreCallError`, the canonical identity types, and the
-  `atom` constructor.
+  `TypedAction`, `TypedHibernate`), supervision and `SpecError`, the
+  destination vocabulary (`IntoNodeDest`, `NodeDest`, `RESOLVE_TIMEOUT`,
+  `MultiCallOutcome`), the call, send, wait, resolve, spawn, eval, compile,
+  effect, receive, pid-scope, atom, and reference errors, `ProcessMonitor`,
+  `CoreDest`, the canonical identity types, and the `atom` constructor.
+- `process::raw` (with `beam`): the raw-term OTP `gen_server`
+  callbacks behind `ServiceSpec::gen_server` and `hibernating_gen_server`.
 - `process::core`: the lower `CoreNode` process layer reached through
   `Node::core`: `CoreProcessSpec`, `CoreProcessHandle`, `CoreTypedService`,
   their contexts and replies, and `GenCallFrom`.
 - `embed`: `Vm`, `VmConfig`, `ShutdownOutcome`, `BootError`, scheduler
-  topology, `BeamEnvironment`, child-command policy, and (with `beam`) the
-  runtime and application bundle types.
+  topology, `ProcessLimit`, `AtomLimit`, `LimitError`, `BeamEnvironment`,
+  child-command policy, and (with `beam`) the runtime and application bundle
+  types.
 - `embed::core`: the lower `CoreVm` owner, its config and builder, and (with
   `beam`) `CoreSimVm`.
 - `bif` (with `beam`): `#[bif]`, `bif_module!`, `BifCtx`, `BifVal`, `BifRet`,
@@ -95,8 +101,9 @@ Module docs label each group `candidate` or `experimental`. The generated
 export.
 
 The `Core*` names in `process` appear in signatures of the typed API
-(`Node::send` takes `impl Into<CoreDest>`, `Node::with_process` lends a
-`CoreScopedCtx`, `ProcessSpec::fiber_coroutine` takes a `CoreFiberCoroutine`).
+(`AsyncCtx::send` and `ThreadCtx::send` take `impl Into<CoreDest>`,
+`Node::with_process` lends a `CoreScopedCtx`, `ProcessSpec::fiber_coroutine`
+takes a `CoreFiberCoroutine`). `Node` sends and calls take `impl IntoNodeDest`.
 They keep their owning crate's names rather than receiving facade aliases.
 
 ## Typed service path
@@ -114,7 +121,8 @@ supervised restarts receive fresh state. `ServiceStart::typed` with
 `Node::spawn_typed_gen_server` is the shortest anonymous form.
 
 Calls through `Node` and `ProcessHandle` require a `Duration` timeout and
-report `CoreCallError`. `ProcessHandle::wait*` returns the exit reason atom.
+report `CallError`; sends and casts report `SendError`. `ProcessHandle::wait*`
+returns the exit reason as an `OwnedTerm` or a `WaitError`.
 
 `register_service!("type_name", constructor)` (with `beam`) publishes a typed
 service factory in the compiled native-child inventory for BEAM
@@ -138,9 +146,9 @@ process. `ThreadCtx` has no apply operation.
 
 `SupervisorSpec` with `Child::process`, `Child::service`, or
 `Child::supervisor` builds an OTP-shaped tree. `Node::spawn_supervisor`
-returns a `SupervisorHandle` or a `SupervisorStartError`; an initial child
-failure is `SupervisorStartError::InitialChild` wrapping
-`SupervisorChildStartError::Spawn` with the child's `SpawnError`.
+returns a `SupervisorHandle` or a `SpecError`; an initial child failure is
+`SpecError::InitialChild` wrapping `SupervisorChildStartError::Spawn` with the
+child's `SpawnError`, such as `SpawnError::InitFailed { reason }`.
 
 ## Facade invariants
 
@@ -177,16 +185,22 @@ These capabilities had public facade API before the core runtime cutover and
 have no host-runtime owner now. They stay absent rather than returning through
 a legacy crate:
 
-- raw ETF `gen_server` services and hibernating services;
-- VM-scoped process handle rejection: another VM's `Node` currently routes a
-  foreign `ProcessHandle` by its raw pid;
-- `ThreadCtx::apply`, typed-service apply and deferred replies, and
-  `send_owned`;
-- OTP application start (`VmConfig::start_application`), atom and process
-  limits, named-node and local-cluster composition, and
-  multi-call;
+- `ThreadCtx::apply` and apply from a typed-service callback;
+- `send_owned` for consumed `OwnedTerm` messages;
+- OTP application start (`VmConfig::start_application`) and local-cluster
+  composition;
 - process-count and heap-word totals in `MemoryStats`, which now reports
   host-process-wide live bytes per allocation category.
+
+## Codec ownership
+
+The SDK exposes one typed codec: `dreamvm-nif`'s `BeamEncode`/`BeamDecode`
+pair, written to a `TermSink` and read from a `TurnDecoder` with typed
+errors. `dreamvm-core-actor` keeps a lower pair (`encode_to_owner`,
+`decode_from_turn -> Option`) for its own `TypedGenServer` kernel. The other
+consumers are `dreamvm-core-exec`'s cluster services and
+`NativeActorPool::spawn_service` in `dreamvm-host-runtime`; the SDK
+re-exports neither.
 
 ## Verification
 
