@@ -7,18 +7,10 @@ BEAM boundary. External crates add it to `[dev-dependencies]` to load BEAM
 modules, run inline Erlang or Elixir expressions, start typed test servers, and
 replay committed compatibility oracles inside DREAM.
 
-The crate uses the production VM, scheduler, mailbox, registration, messaging,
-and codec paths. It does not provide a mock VM or a second protocol format.
-
-Configured `LiveVm` startup and deadline-bearing `Vm` calls build and hand off
-their schedulers on the canonical BEAM stack. Callers receive only the completed
-public runtime handle; their Tokio context remains available during construction.
-Thread creation failure
-is typed, and construction panics retain their original panic payload.
-
-The facade uses the production process heap, execution words, and root
-inventory through the same runtime composition as `dreamvm`, including its
-runtime and test dependencies.
+The crate drives the production runtime through `dreamvm-host-runtime`: the
+same `Vm`, `Node`, scheduler, mailbox, registration, messaging, and codec paths
+an embedding application uses. It does not provide a mock VM or a second
+protocol format.
 
 For a self-contained module, the smallest test loads committed bytecode and
 calls one exported function:
@@ -43,7 +35,7 @@ live Rust/Erlang protocol test with the committed-fixture and oracle workflow.
 
 ## Choose a VM
 
-The facade has two execution models.
+The facade has three execution models.
 
 ### `Vm`
 
@@ -59,23 +51,22 @@ time.
 - `Vm::with_elixir_roots` selects both installations explicitly.
 - `load` and `load_beam` add an existing module.
 - `load_erl` compiles and loads a short Erlang module in memory.
-- `call` starts a fresh scheduler, applies one loaded entry MFA, and accepts
-  and returns process-independent `OwnedTerm` values.
-- `call_etf` accepts portable ETF trees for compound test inputs such as
-  binaries and tuples, then returns an `OwnedTerm`.
-- `call_with_timeout` applies an MFA on an owned scheduler runtime, then stops
-  and joins the scheduler before returning an `OwnedTerm`. It accepts owned
-  arguments. Its deadline is observed at scheduler boundaries; startup,
-  teardown, or blocking native work may delay the return.
-- `eval_erl` and `eval_ex` evaluate short expressions through the installed
-  language modules.
+- `call` starts a fresh runtime with the configured modules, applies one
+  exported function, and stops the runtime. Arguments and the result are
+  process-independent `OwnedTerm` values. It uses a 60 second deadline.
+- `call_with_timeout` is `call` with an explicit deadline covering startup,
+  execution, and the reply wait. The deadline is observed at scheduler slot
+  boundaries; blocking native work or teardown may delay the return.
+- `eval_erl`, `eval_ex`, and their `_with` variants evaluate short expressions
+  through the installed language modules, optionally with Rust-supplied
+  variable bindings.
+- `decode` converts a result into a Rust value.
 
-The entry module passed to `Vm::call` must already be loaded. A configured code
-path lazy-loads callees reached from that module; it does not make a bare OTP
-module a valid entry. Use `eval_erl` for a direct expression such as
+A module on the configured code path is loaded on first reference, including
+the entry module itself. Use `eval_erl` for a direct expression such as
 `lists:sum([1, 2, 3]).`.
 
-Each call receives a fresh scheduler. Modules remain loaded on `Vm`, but
+Each call receives a fresh runtime. Modules remain configured on `Vm`, but
 processes created during one call do not remain available to the next call.
 
 ### `LiveVm`
@@ -91,20 +82,35 @@ operations.
   `ProcessHandle` for typed calls.
 - `sink`, `receive`, `try_receive`, and the assertion helpers inspect messages
   delivered through a native sink process.
-- `drain` fences work accepted before the call and waits for finite runnable
-  scheduler work and native mailbox delivery to quiesce. Parked processes,
-  future timers, and idle services remain alive.
-- `kill` asynchronously requests normal termination of a local pid and reports
-  when the scheduler can no longer accept the request.
-- `load_erl`, `eval_erl`, and `eval_ex` run against the persistent VM, so inline
-  code can call registered native services. Each accepts an explicit timeout;
-  multi-stage source operations share one deadline.
+  `sink` is the sink's registered name and `sink_pid` its pid; both work as
+  send destinations from Rust and from BEAM code.
+- `kill` sends an untrappable `kill` exit signal to a local pid. The signal is
+  asynchronous, so a test that needs the process gone waits for an observable
+  effect, such as `receive` reporting `SinkStopped` for the sink.
+- `load_beam`, `load_erl`, `eval_erl`, and `eval_ex` run against the persistent
+  VM, so inline code can call registered native services. Each source helper
+  accepts an explicit timeout; multi-stage source operations share one
+  deadline.
+- `drain_resource_finalizers` runs the destructors of resources whose last
+  handle was dropped, before a resource-count assertion.
+- `stop` drains the runtime and reports how shutdown ended; dropping the
+  `LiveVm` stops it as well.
 
 `LiveVm::start(Vm)` turns an already configured stateless facade into a
 persistent runtime. This is useful after selecting an explicit root or loading
-modules. It returns `TestVmError::Vm` when the configured module batch cannot
-be activated atomically. It does not require a direct dependency on DREAM's
-lower-level VM crate.
+modules. It returns `TestVmError::Boot` when the runtime or a staged module
+cannot start, and `TestVmError::Spawn` when the sink cannot register.
+
+### `SimVm`
+
+Use `SimVm` for scheduling-sensitive tests that must be reproducible. It runs
+modules on single-threaded simulated schedulers whose interleavings, pid
+assignment, and timer wakeups are fixed by a seed. Time is virtual:
+`advance_timers_to` moves it without sleeping, and `run_until_quiescent` runs
+until no process is runnable. `assert_deterministic_across_seeds` runs a
+scenario twice per seed and fails when any two runs disagree.
+`live_resource_count`, `assert_resource_live_count`, and
+`assert_resource_live_delta` check owner-bound resource lifecycles.
 
 ## Runtime contents
 
@@ -181,7 +187,7 @@ drop.
   `to` from `from` while the link stays up (drop the next `count`; hold each
   `window` and release reversed; deliver the next `count` twice). Only messages
   are faulted (control frames pass through) and the verbs are deterministic,
-  so tests do not flake. Time-based `delay` is deferred to the virtual clock.
+  so tests do not flake. A time-based `delay` is not provided.
 - `is_running(node)`, `members()`, `severed_links()`, and
   `has_test_capability()` inspect state.
 - Teardown is automatic on drop; `stop().await` is the bounded, deterministic
@@ -191,10 +197,9 @@ The surface is capability-gated at construction. A cluster built with
 `test_capability(false)` returns `TestClusterError::CapabilityRequired` from
 `on`, `kill`, and `restart`, modelling a production VM composition that never
 opted into the test surface. The capability is decided at construction and
-checked on every hook, never inferred from live VM state. In this increment the
-capability is a property of the `TestCluster`; when the BEAM-facing
-`dreamvm_test` veneer lands it graduates to a VM-construction flag so the module
-is absent on a production VM. See `docs/design/testing/testing-experience.md`, pillar 1.
+checked on every hook, never inferred from live VM state. The capability is a
+property of the `TestCluster`; there is no BEAM-visible test module. See
+`docs/design/testing/testing-experience.md`, pillar 1.
 
 Each cluster owns its own VMs and a private EPMD lease on an OS-assigned
 loopback port, so `async: true` tests never share ports. Connection-level
@@ -240,19 +245,21 @@ projects own the equivalent reference-data step for their fixtures.
 
 ## Errors and assertions
 
-`TestVmError` covers VM failures, toolchain discovery, inline source, eval,
-message decoding, receive deadlines, and stopped persistent runtimes. Decode
-errors retain their `ConvError` source, and oracle format errors retain an
-`OracleParseError` source. `VmError` and `EvalError` remain available for
-structured inspection where the underlying runtime provides it.
+`TestVmError` covers runtime startup, toolchain discovery, inline source,
+evaluation, call deadlines, message encoding and decoding, receive deadlines,
+and stopped persistent runtimes. `TestVmError::Eval` carries the runtime's
+`EvalError`; a raised exception is `EvalError::Raised { class, reason }` with
+the exact reason term. Decode errors retain their `DecodeError` source, and
+oracle format errors retain an `OracleParseError` source.
 
 Use `assert_received` for the common case; it waits one second and prints the
 typed failure when the assertion fails. `assert_received_within` accepts an
 explicit deadline. Tests that need to inspect failures can use `receive`, which
 returns `ReceiveTimeout`, `SinkStopped`, or `Decode` through `TestVmError`.
 `try_receive` returns `Ok(None)` only when the sink is currently empty; a
-stopped sink remains distinguishable as an error. Call `drain` before a
-negative assertion when delivery may still be in flight.
+stopped sink remains distinguishable as an error. `assert_no_message` waits a
+quiet window; choose one long enough for any in-flight delivery it must rule
+out.
 
 ## Ownership and layering
 
@@ -261,9 +268,8 @@ infrastructure crates. External consumers use it as a development dependency;
 it is not linked into a release artifact unless an application chooses to do
 so explicitly.
 
-`Vm` is synchronous and owns the runtime needed by the wrapped `dreamvm::Vm`.
-`LiveVm` owns a `SchedulerRuntime` on a dedicated thread. Dropping `LiveVm`
-stops and joins that runtime.
+`Vm` is synchronous and starts a host-runtime `Vm` for each call. `LiveVm`
+owns one host-runtime `Vm` for its lifetime; dropping it stops that runtime.
 
 The shared oracle parser comes from `dreamvm-test-harness`, which also depends
 on DREAM's committed fixture crate. This keeps one oracle format, at the cost of
@@ -271,11 +277,8 @@ a larger development-dependency graph.
 
 ## Current limitations
 
-- The virtual clock is opt-in at construction. `LiveVm::start_with_virtual_clock`
-  grants the pillar-3 `clock` capability and `LiveVm::clock` then returns a
-  `TestClock` with freeze, advance, unfreeze, and compress. The plain
-  constructors leave it off and `clock` returns `ClockCapabilityError`, so a
-  production-shaped VM reads the real clock. `Vm` has no clock control.
+- Only `SimVm` has virtual time. `Vm` and `LiveVm` read the real clock and
+  have no freeze or advance control.
 - Call deadlines are cooperative. `Vm::call_with_timeout` cannot preempt a
   native operation while it blocks inside one scheduler slot. Work already
   handed to an OS thread or uncancellable blocking pool follows that facility's
@@ -290,9 +293,8 @@ a larger development-dependency graph.
   not cover TLS members, a time-based message `delay`, byte-level corruption, or
   a TCP-free in-memory transport. Raw-`DreamNode` and real-daemon cluster
   acceptance still live in `dreamvm-acceptance` and `dreamvm-test-epmd`.
-- The BEAM-facing `dreamvm_test` veneer covers pillar 3's clock verbs and
-  pillar 9's `rust/2` doubles door. There is no BEAM-facing counterpart for the
-  cluster and fault verbs.
+- There is no BEAM-visible `dreamvm_test` module. Calls to `dreamvm_test:*`
+  raise `undef`, as on any VM; the facade is driven from Rust only.
 - Oracle replay applies one module and function to every entry. A richer format
   belongs in the shared oracle owner, not a crate-local parser.
 - The test attribute has no OTP or Elixir options.
@@ -301,7 +303,8 @@ a larger development-dependency graph.
 
 The focused suite covers committed fixtures, typed decoding and resources,
 oracle replay, OTP discovery, inline Erlang and Elixir, persistent message
-delivery, quiescence, termination, and stateful typed stubs. Toolchain-backed
+delivery, sink termination, typed services, seed determinism, stateful typed
+stubs, and in-process clusters. Toolchain-backed
 tests may skip when their external prerequisite is absent; release preflight
 checks those prerequisites before running required coverage.
 
@@ -312,14 +315,3 @@ RUSTDOCFLAGS="-D warnings" cargo doc -p dreamvm-test --no-deps
 cargo test -p dreamvm-test --doc
 cargo test -p dreamvm-test
 ```
-
-Successful inline Erlang evaluation retains scanner tokens and parsed
-expressions as same-backed owned roles across the live call boundary. The
-existing selected encoder admits those roles directly; stateless calls keep
-their existing ETF conversion. Syntax failure diagnostics retain their original
-projection and formatting, and compilation still uses its original portable
-form-splitting path. All stages share the original caller deadline.
-
-Debugger support defaults to disabled, matching OTP without `+D`.
-`configure_debugger(true)` explicitly enables it before calls or scheduler
-construction, using the built scheduler's canonical VM registry.

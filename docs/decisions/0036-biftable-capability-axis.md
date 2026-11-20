@@ -1,6 +1,8 @@
 # 0036: Capability-gated BIF presence (the BifTable capability axis)
 
-Status: Accepted
+Status: Accepted; implementation retired. The capability axis and its first
+consumer were deleted with the scheduler that hosted them; see
+`docs/design/testing/beam-test-veneer.md` for the current state.
 Date: 2026-07-18
 
 Relates to: ADR 0003 (the `#[bif]` macro is the canonical BIF surface),

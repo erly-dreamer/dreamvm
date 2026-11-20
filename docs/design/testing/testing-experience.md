@@ -1,10 +1,12 @@
 # Testing experience
 
 Status: design search with implementation landing incrementally. Pillars 1
-(hermetic in-process clusters), 2 (connection- and frame-level fault injection),
-and 3 (virtual time, including the BEAM-facing `dreamvm_test` /
-`DreamVM.Test.Clock` veneer) have landed their Rust foundations and, for
-pillar 3, the BEAM door; see each pillar's status note below. Pillars 4
+(hermetic in-process clusters) and 2 (connection- and frame-level fault
+injection) are available through `dreamvm_test::TestCluster`. Pillar 3 (virtual
+time) is available only as the seed-deterministic `dreamvm_test::SimVm`; the
+live-VM clock verbs and the BEAM-facing `dreamvm_test` / `DreamVM.Test.Clock`
+veneer were retired with the runtime that hosted them (see the pillar 3 status
+note below). Pillars 4
 through 11 remain design-only; except where a pillar records landed work,
 nothing here is committed API. This document maps the space of testing
 capabilities DREAM can offer that the BEAM ecosystem cannot, ranks them, and
@@ -346,7 +348,18 @@ absent, every time read takes its current OS path, and the surface does not
 exist for pure-BEAM code. Capability-gated at VM construction, exactly like the
 other pillars.
 
-#### Status: clock seam + verbs + timeout compression + dogfoods landed
+#### Status: live-VM clock and BEAM veneer retired
+
+On the current runtime, virtual time exists only in `SimVm`: the simulated
+kernel clock moves through `SimVm::advance_timers_to`, and `Vm` and `LiveVm`
+read the real clock. The live-VM `TestClock`, timeout compression, and the
+capability-gated `dreamvm_test:freeze/0`, `advance/1`, `unfreeze/0`, and
+`compress/0` BIFs described below were implemented on the former scheduler and
+`dreamvm-timer` crates and were deleted with them. A `dreamvm_test:*` call now
+raises `undef` on every VM. Restoring them needs freeze/advance control over a
+live VM's kernel clock and capability-gated BIF presence in the core BIF table;
+[beam-test-veneer.md](beam-test-veneer.md) keeps the design. The notes below
+record the retired implementation.
 
 The `dreamvm-timer` clock seam (the injectable per-VM monotonic source wired
 through every time reader) landed first. On top of it:

@@ -176,7 +176,11 @@ impl<'a> SourceCall<'a> {
             })
             .unwrap_or_else(|_| format!("{location:?}"));
         let message = self
-            .apply(module.as_str(), "format_error", &[descriptor.clone()])
+            .apply(
+                module.as_str(),
+                "format_error",
+                std::slice::from_ref(&descriptor),
+            )
             .and_then(|chars| self.apply("unicode", "characters_to_binary", &[chars]))
             .ok()
             .and_then(|text| text.decode::<String>().ok())

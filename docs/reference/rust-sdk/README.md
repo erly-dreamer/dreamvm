@@ -157,7 +157,8 @@ For extensions and tests:
   application and compares its probes with stock OTP using the same source.
 - [Testing from Rust](../../guides/testing-from-rust.md) and
   [testing from BEAM](../../guides/testing-from-beam.md) cover the two
-  test-side workflows, including hermetic clusters and virtual time.
+  test-side workflows, including hermetic clusters and seed-deterministic
+  scheduling.
 - [Interop testing](../../../examples/interop-testing) exercises an Erlang
   caller and Rust service in one live VM, then shows the fixture-and-oracle
   path for compatibility tests.

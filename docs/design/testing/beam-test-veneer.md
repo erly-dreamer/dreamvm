@@ -1,11 +1,16 @@
 # BEAM-facing test veneer (`dreamvm_test` / `DreamVM.Test`)
 
-Status: proposal accepted; the **pillar-3 slice** (clock verbs +
-`DreamVM.Test.Clock`) **and the pillar-9 `rust/2` door** (user-registered Rust
-doubles) **are implemented**, capability-gated per
-[ADR 0036](../../decisions/0036-biftable-capability-axis.md). Pillars 1/2 (cluster,
-fault) remain proposal-only, as does pillar 9's closure-minting (Rust closures
-as BEAM funs). The "Implemented" notes at the end record what landed.
+Status: Retired from the current runtime. The capability axis, the live-VM
+virtual clock, and the `dreamvm_test` BIFs below lived in the scheduler and
+timer crates that the `dreamvm-core-*` runtime replaced, and were deleted with
+them. No VM registers a `dreamvm_test` module today, so `dreamvm_test:*` raises
+`undef` everywhere, which is also the production contract the design wanted.
+Virtual time survives only as the Rust-side `SimVm`. Reviving the BEAM door
+needs two runtime seams first: capability-gated BIF presence in the core BIF
+table (ADR 0036's axis) and freeze/advance control over a live VM's clock.
+The rest of this document is the design record for that revival. The "Implemented" notes at the end record what
+the retired runtime provided, capability-gated per
+[ADR 0036](../../decisions/0036-biftable-capability-axis.md).
 
 The testing-experience pillars ([testing-experience.md](testing-experience.md))
 have landed their Rust foundations: hermetic in-process clusters (pillar 1),

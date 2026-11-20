@@ -2,8 +2,8 @@
 
 You can write ordinary Rust `#[test]` functions that run real BEAM code and
 real Rust services in one VM, assert on the messages that cross between them,
-control time, and stand up a multi-node cluster, all in-process, with no
-external `erl`, no `epmd` you manage, and no mocks.
+replay scheduling by seed, and stand up a multi-node cluster, all in-process,
+with no external `erl`, no `epmd` you manage, and no mocks.
 
 Everything here comes from `dreamvm-test`, which belongs in
 `[dev-dependencies]`:
@@ -43,12 +43,12 @@ The two facades differ in whether anything survives between operations:
 
 | | `Vm` | `LiveVm` |
 | --- | --- | --- |
-| Scope | one exported call at a time | a persistent scheduler runtime |
+| Scope | one exported call at a time | a persistent runtime |
 | Processes | gone when the call returns | survive across operations |
 | Registered names | not retained | retained |
 | Use it for | pure functions, fixture replay | services, protocols, mailboxes |
 
-Each `Vm::call` gets a fresh scheduler; modules stay loaded but processes do
+Each `Vm::call` gets a fresh runtime; modules stay loaded but processes do
 not. Reach for `LiveVm` as soon as your test involves a registered service, a
 mailbox, or more than one interaction.
 
@@ -110,36 +110,29 @@ replay(&vm, "factorial", "fact", oracle_path)?;
   `assert_received_within` for an explicit deadline.
 - `receive`, `try_receive` return `TestVmError` variants when you want to
   inspect a failure rather than assert.
-- `drain` fences work already accepted and waits for runnable scheduler work
-  and native delivery to quiesce. Call it before a negative assertion, when
-  delivery may still be in flight.
+- `assert_no_message` waits a quiet window and fails if anything arrives.
+  Choose a window long enough for any in-flight delivery it must rule out.
 
-## Make time deterministic
+## Make scheduling deterministic
 
-A 30-second `receive … after` does not need a 30-second test. Start the VM with
-the virtual clock, then move time yourself:
+A concurrency test that passes only on lucky interleavings is worse than no
+test. `SimVm` runs modules on simulated schedulers whose interleavings, pid
+assignment, and timer wakeups are fixed by a seed, so the same seed replays the
+same run. `assert_deterministic_across_seeds` runs a scenario twice per seed
+and fails when any two runs disagree:
 
 ```rust
-let live = LiveVm::start_with_virtual_clock(Vm::with_otp()?)?;
-let clock = live.clock().expect("virtual-clock capable");
-clock.freeze();
-clock.advance(Duration::from_secs(30));
+let outcome = assert_deterministic_across_seeds(&[1, 2, 3], 4, |sim: &mut SimVm| {
+    sim.load_beam(FACTORIAL_BEAM).expect("load factorial");
+    sim.call::<i64, i64>("factorial", "fact", &[12], 500)
+        .expect("simulated fact(12)")
+});
+assert_eq!(outcome, 479_001_600);
 ```
 
-`freeze` holds the current monotonic time, so every time read on this VM
-(`receive … after`, `erlang:monotonic_time`, `os:system_time`) sees a constant
-until you `advance` it. A parked scheduler holding a timer whose virtual
-deadline you cross wakes and fires it on its next slot. `unfreeze` restores the
-real clock.
-
-`compress` is the middle setting: real time still passes, but the VM skips
-ahead when the only reason to sit idle is a future timer. Real I/O still
-suspends compression, so a test mixing sockets with virtual time never skips
-the time that I/O is waiting on.
-
-The capability is granted at construction. The plain constructors leave it off,
-so production-shaped VMs read the real clock and `clock()` returns
-`ClockCapabilityError`.
+`SimVm` time is virtual: `advance_timers_to` moves it without sleeping.
+`Vm` and `LiveVm` read the real clock and have no freeze or advance control,
+so a `receive ... after` in a live test waits its real timeout.
 
 ## Stand up a cluster
 
