@@ -1404,36 +1404,74 @@ fn cbif_lists_member<'call>(
     }
 }
 
+/// OTP's small integers are 60 bits wide (`-2^59 ..= 2^59 - 1`); DREAM's are one bit
+/// wider. `keyfind` branches on `is_small`, so the difference is observable there.
+const OTP_SMALL_MIN: i64 = -(1 << 59);
+const OTP_SMALL_MAX: i64 = (1 << 59) - 1;
+
+/// `lists:keyfind/3` and friends take the position only as an OTP small integer of
+/// at least one; a bignum is `badarg` like zero and negative numbers
+/// (`erl_bif_lists.c`, `keyfind`).
+fn parse_key_pos(w: RawWord) -> Option<usize> {
+    w.as_small()
+        .filter(|pos| (1..=OTP_SMALL_MAX).contains(pos))
+        .map(|pos| pos as usize)
+}
+
+/// Shared by `lists:keyfind/3`, `keymember/3` and `keysearch/3`. Walks `list_w` for the first tuple whose element `pos_w` matches `key`, as OTP's
+/// `keyfind`. A small-integer key takes OTP's fast path, which compares each float
+/// element with the key cast to `f64`: it finds `{9007199254740992.0, _}` for the key
+/// `9007199254740993` although `==` between those numbers is false. Any other key
+/// compares with `==`, without that cast.
+pub fn lists_key_search(
+    env: &CoreBifEnv<'_, '_, '_>,
+    key: RawWord,
+    pos_w: RawWord,
+    list_w: RawWord,
+) -> Result<Option<RawWord>, BifErr> {
+    let Some(pos_1based) = parse_key_pos(pos_w) else {
+        return Err(BifErr::BadArg);
+    };
+    let lossy_key = key
+        .as_small()
+        .filter(|small| (OTP_SMALL_MIN..=OTP_SMALL_MAX).contains(small))
+        .map(|small| small as f64);
+    let read = env.turn_read();
+    let mut cur = list_w;
+    while cur.tag() == TAG_CONS {
+        let Some((h, t)) = read.as_cons(read.brand(cur)) else {
+            return Err(BifErr::BadArg);
+        };
+        let item = h.raw();
+        if item.tag() == TAG_TUPLE
+            && let Some(elem) = read.tuple_element_1based(h, pos_1based)
+        {
+            let found = match lossy_key {
+                Some(float_key) => {
+                    elem.raw() == key || read.as_float(elem).is_some_and(|f| f == float_key)
+                }
+                None => term_eq_arith(&read, elem.raw(), key),
+            };
+            if found {
+                return Ok(Some(item));
+            }
+        }
+        cur = t.raw();
+    }
+    if !cur.is_nil() {
+        return Err(BifErr::BadArg);
+    }
+    Ok(None)
+}
+
 fn cbif_lists_keyfind<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let key = args[0].raw();
-    let Some(pos_i64) = args[1].as_small() else {
-        return BifRet::err(BifErr::BadArg);
-    };
-    if pos_i64 < 1 {
-        return BifRet::err(BifErr::BadArg);
-    }
-    let pos_1based = pos_i64 as usize;
-    let mut cur = args[2].raw();
-    let read = env.turn_read();
-    while cur.tag() == TAG_CONS {
-        let Some((h, t)) = read.as_cons(read.brand(cur)) else {
-            return BifRet::err(BifErr::BadArg);
-        };
-        // OTP `lists:keyfind/3` skips non-tuples and tuples shorter than `Pos`, matching via `==`!
-        if let Some(elem) = read.tuple_element_1based(h, pos_1based)
-            && term_eq_arith(&read, elem.raw(), key)
-        {
-            return BifRet::ok(BifVal::from_raw_unchecked_call(h.raw()));
-        }
-        cur = t.raw();
-    }
-    if cur.is_nil() {
-        BifRet::ok(BifVal::atom(ATOM_FALSE))
-    } else {
-        BifRet::err(BifErr::BadArg)
+    match lists_key_search(env, args[0].raw(), args[1].raw(), args[2].raw()) {
+        Ok(Some(found)) => BifRet::ok(BifVal::from_raw_unchecked_call(found)),
+        Ok(None) => BifRet::ok(BifVal::atom(ATOM_FALSE)),
+        Err(err) => BifRet::err(err),
     }
 }
 

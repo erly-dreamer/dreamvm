@@ -1,72 +1,12 @@
 //! Direct zero-alloc Micro-Core `CoreBifRegistration` entries for `lists:keymember/3`,
 //! `lists:keysearch/3`, and `lists:subtract/2`.
 
-use dreamvm_core_bif::registry::{CoreBifEnv, CoreBifRegistration};
+use dreamvm_core_bif::registry::{CoreBifEnv, CoreBifRegistration, lists_key_search};
 use dreamvm_core_bif::{BifErr, BifRet, BifVal};
-use dreamvm_core_heap::bigint::{is_integer_in_heap, read_bigint_limbs};
 use dreamvm_core_heap::ets_full::hash_term_exact;
-use dreamvm_core_heap::term_cmp::{term_eq_arith, term_eq_exact};
+use dreamvm_core_heap::term_cmp::term_eq_exact;
 use dreamvm_core_word::{ATOM_FALSE, ATOM_TRUE, RawWord, SPACE_YOUNG, TAG_CONS, TAG_TUPLE};
 use std::collections::HashMap;
-
-enum PosKind {
-    Valid(usize),
-    HugePositive,
-    Invalid,
-}
-
-fn parse_pos_arg(env: &CoreBifEnv<'_, '_, '_>, w: RawWord) -> PosKind {
-    if let Some(s) = w.as_small() {
-        if s >= 1 {
-            PosKind::Valid(s as usize)
-        } else {
-            PosKind::Invalid
-        }
-    } else if is_integer_in_heap(&env.ctx.heap, w) {
-        let read = env.turn_read();
-        if let Some((neg, _)) = read_bigint_limbs(&read, read.brand(w))
-            && !neg
-        {
-            PosKind::HugePositive
-        } else {
-            PosKind::Invalid
-        }
-    } else {
-        PosKind::Invalid
-    }
-}
-
-fn search_tuple_list(
-    env: &CoreBifEnv<'_, '_, '_>,
-    key: RawWord,
-    pos_w: RawWord,
-    list_w: RawWord,
-) -> Result<Option<RawWord>, BifErr> {
-    let pos_kind = parse_pos_arg(env, pos_w);
-    if matches!(pos_kind, PosKind::Invalid) {
-        return Err(BifErr::BadArg);
-    }
-    let read = env.turn_read();
-    let mut cur = list_w;
-    while cur.tag() == TAG_CONS {
-        let Some((h, t)) = read.as_cons(read.brand(cur)) else {
-            return Err(BifErr::BadArg);
-        };
-        let item = h.raw();
-        if let PosKind::Valid(pos_1based) = pos_kind
-            && item.tag() == TAG_TUPLE
-            && let Some(elem) = read.tuple_element_1based(h, pos_1based)
-            && term_eq_arith(&read, elem.raw(), key)
-        {
-            return Ok(Some(item));
-        }
-        cur = t.raw();
-    }
-    if !cur.is_nil() {
-        return Err(BifErr::BadArg);
-    }
-    Ok(None)
-}
 
 fn cbif_lists_keymember<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
@@ -75,7 +15,7 @@ fn cbif_lists_keymember<'call>(
     let [key, pos, list] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    match search_tuple_list(env, key.raw(), pos.raw(), list.raw()) {
+    match lists_key_search(env, key.raw(), pos.raw(), list.raw()) {
         Ok(Some(_)) => BifRet::ok(BifVal::from_raw_unchecked_call(RawWord::atom(ATOM_TRUE))),
         Ok(None) => BifRet::ok(BifVal::from_raw_unchecked_call(RawWord::atom(ATOM_FALSE))),
         Err(e) => BifRet::err(e),
@@ -89,7 +29,7 @@ fn cbif_lists_keysearch<'call>(
     let [key, pos, list] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    match search_tuple_list(env, key.raw(), pos.raw(), list.raw()) {
+    match lists_key_search(env, key.raw(), pos.raw(), list.raw()) {
         Ok(Some(found)) => {
             let value_atom = RawWord::atom(env.atoms.intern("value"));
             let top = env.ctx.heap.young_top;
