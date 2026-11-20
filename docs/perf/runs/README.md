@@ -26,6 +26,7 @@ in [`../experiments/`](../experiments/README.md).
 
 ### 2026-11
 
+- [Per-scheduler X register file, 2026-11-20](x-register-window-2026-11-20.md)
 - [Wave 5 `dreamvm-core` runtime qualification, 2026-11-19](wave5-core-qualification-2026-11-19.md)
 - [Integrated structural recovery qualification, 2026-11-18](structural-recovery-qualification-2026-11-18.md)
 - [Collector workspace comparison, 2026-11-14](gc-workspace-comparison-2026-11-14.md)
