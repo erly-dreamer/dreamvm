@@ -152,11 +152,12 @@ fn truncated_real_beam_and_corrupted_code_chunks_return_typed_errors() {
         Err(BeamLoadError::Disasm(_))
     ));
 
-    // Empty Code chunk -> Disasm error
+    // An empty Code chunk counts as a missing mandatory chunk (erly-beam-format's
+    // executable admission treats an empty required chunk as absent).
     let empty_code = replace_chunk_payload(&real, b"Code", &[]);
     assert!(matches!(
         load_beam_module(&empty_code, &atoms),
-        Err(BeamLoadError::Disasm(_))
+        Err(BeamLoadError::Format(BeamError::MandatoryChunkMissing { id })) if &id == b"Code"
     ));
 
     // Truncated mid-instruction Code chunk -> Disasm error without panic
