@@ -45,6 +45,11 @@
 //! - Direct dist-controller calls without a distribution handle retain OTP's
 //!   two exception reasons: controller operations raise `notsup`, while
 //!   `dist_ctrl_put_data/2` and `dist_get_stat/1` raise `badarg`.
+//! - Dist handles from `erts_internal:new_connection/1`: the pending-entry
+//!   state machine (`dist.c`), `abort_pending_connection/2`, node-name
+//!   validation, `create_dist_channel/3` raising `badarg` while no true
+//!   `net_kernel` runs, and how each `dist_ctrl_*` BIF treats a resolving
+//!   handle. These replaced placeholder atoms that stood in for handles.
 //!
 //! Each probe runs inside an isolated monitored child so a `noconnection`
 //! link-exit (`spawn_link/4`) cannot abort the run; the classifier collapses
@@ -151,6 +156,82 @@ const PROBE_BODY: &str = r#"
     Pr("dist_get_opt_ref", Iso(fun() -> erlang:dist_ctrl_get_opt(make_ref(), get_size) end)),
     Pr("dist_set_opt_ref",
        Iso(fun() -> erlang:dist_ctrl_set_opt(make_ref(), get_size, true) end)),
+    %% --- dist handles from erts_internal:new_connection/1 (pending entries) ---
+    Peer = 'probe@nowhere',
+    Pr("nc_shape",
+       Iso(fun() ->
+           {C, R} = erts_internal:new_connection(Peer),
+           {is_integer(C), is_reference(R)}
+       end)),
+    Pr("nc_pending_is_shared",
+       Iso(fun() ->
+           {C, R} = erts_internal:new_connection(Peer),
+           {C, R} =:= erts_internal:new_connection(Peer)
+       end)),
+    Pr("nc_abort_then_next_id",
+       Iso(fun() ->
+           {C1, R1} = erts_internal:new_connection(Peer),
+           Aborted = erts_internal:abort_pending_connection(Peer, {C1, R1}),
+           Again = erts_internal:abort_pending_connection(Peer, {C1, R1}),
+           {C2, R2} = erts_internal:new_connection(Peer),
+           {Aborted, Again, R1 =:= R2, C2 - C1}
+       end)),
+    Pr("nc_abort_stale_keeps_new_attempt",
+       Iso(fun() ->
+           {C1, R} = erts_internal:new_connection(Peer),
+           true = erts_internal:abort_pending_connection(Peer, {C1, R}),
+           New = erts_internal:new_connection(Peer),
+           Stale = erts_internal:abort_pending_connection(Peer, {C1, R}),
+           {Stale, New =:= erts_internal:new_connection(Peer)}
+       end)),
+    Pr("nc_abort_other_node",
+       Iso(fun() ->
+           H = erts_internal:new_connection(Peer),
+           erts_internal:abort_pending_connection('other@nowhere', H)
+       end)),
+    Pr("nc_abort_not_a_handle",
+       Iso(fun() -> erts_internal:abort_pending_connection(Peer, foo) end)),
+    Pr("nc_abort_not_atom",
+       Iso(fun() ->
+           H = erts_internal:new_connection(Peer),
+           erts_internal:abort_pending_connection("probe@nowhere", H)
+       end)),
+    Pr("nc_abort_ref_handle",
+       Iso(fun() -> erts_internal:abort_pending_connection(Peer, {1, make_ref()}) end)),
+    Pr("nc_names",
+       Iso(fun() ->
+           [begin
+                try is_tuple(erts_internal:new_connection(N)) catch error:badarg -> badarg end
+            end || N <- ['a@', '@b', '@', 'a@b@c', 'a b@c', a, '', 'a@b c', 'a@b.c', 'n-1_x@h']]
+       end)),
+    Pr("nc_not_atom", Iso(fun() -> erts_internal:new_connection("a@b") end)),
+    Pr("nc_local_node", Iso(fun() -> erts_internal:new_connection(node()) end)),
+    Pr("create_dist_channel",
+       Iso(fun() -> erts_internal:create_dist_channel(Peer, self(), {1, 1}) end)),
+    Pr("dh_get_stat",
+       Iso(fun() -> erlang:dist_get_stat(erts_internal:new_connection(Peer)) end)),
+    Pr("dh_get_stat_stale",
+       Iso(fun() ->
+           H = erts_internal:new_connection(Peer),
+           true = erts_internal:abort_pending_connection(Peer, H),
+           erlang:dist_get_stat(H)
+       end)),
+    Pr("dh_put_data_binary",
+       Iso(fun() -> erlang:dist_ctrl_put_data(erts_internal:new_connection(Peer), <<1>>) end)),
+    Pr("dh_put_data_iolist",
+       Iso(fun() -> erlang:dist_ctrl_put_data(erts_internal:new_connection(Peer), [1, <<2>>]) end)),
+    Pr("dh_put_data_bad_iolist",
+       Iso(fun() -> erlang:dist_ctrl_put_data(erts_internal:new_connection(Peer), [foo]) end)),
+    Pr("dh_put_data_not_data",
+       Iso(fun() -> erlang:dist_ctrl_put_data(erts_internal:new_connection(Peer), foo) end)),
+    Pr("dh_input_handler",
+       Iso(fun() -> erlang:dist_ctrl_input_handler(erts_internal:new_connection(Peer), self()) end)),
+    Pr("dh_get_data", Iso(fun() -> erlang:dist_ctrl_get_data(erts_internal:new_connection(Peer)) end)),
+    Pr("dh_get_opt",
+       Iso(fun() -> erlang:dist_ctrl_get_opt(erts_internal:new_connection(Peer), get_size) end)),
+    Pr("dh_set_opt",
+       Iso(fun() -> erlang:dist_ctrl_set_opt(erts_internal:new_connection(Peer), get_size, true) end)),
+    Pr("dh_nodes_unchanged", Iso(fun() -> nodes(connected) end)),
     halt(0).
 "#;
 

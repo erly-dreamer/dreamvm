@@ -45,7 +45,7 @@ static NEXT_UNIQUE_INT: AtomicI64 = AtomicI64::new(1);
 static NEXT_MONO_UNIQUE: AtomicI64 = AtomicI64::new(1);
 static LAST_NOW_US: AtomicI64 = AtomicI64::new(0);
 
-fn flatten_iodata_ref(root: CompatTermRef<'_>) -> Option<Vec<u8>> {
+pub(crate) fn flatten_iodata_ref(root: CompatTermRef<'_>) -> Option<Vec<u8>> {
     if let Some(bytes) = root.as_aligned_bytes() {
         return Some(bytes.into_owned());
     }

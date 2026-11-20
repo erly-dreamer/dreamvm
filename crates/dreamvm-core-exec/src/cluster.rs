@@ -20,6 +20,7 @@ use dreamvm_core_actor::{
     enqueue_exit_tuple, fold_signal_into_actor, gate_bits, pack_alias_ref_id_ext,
     read_local_ref_id,
 };
+use dreamvm_core_bif::dist_entries;
 use dreamvm_core_code::{
     CLOSURE_FLAG_HAS_MOD_ID, CodeGen, CodeLoadError, CodeModule, CodeServer, FAULT_MAX_HEAP_KILLED,
     FAULT_UNCAUGHT_EXCEPTION, NUM_F_REGS, NUM_X_REGS,
@@ -36,7 +37,7 @@ use dreamvm_core_word::{
 
 use crate::beam_ops::{
     alloc_cons_gc, alloc_tuple_gc, bool_word, ensure_cold_state, raise_beam_error,
-    raise_bif_error_with_frame, unpack_proper_list,
+    raise_bif_error_with_frame, tuple_arity_of, unpack_proper_list,
 };
 use crate::interp::{
     InterpTurnEnv, exceeds_max_heap_kill, gc_turn_roots, gc_turn_roots_full, next_otp_heap_size,
@@ -2405,8 +2406,19 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
                 Some(Ok(RawWord::small(i64::from(creation))))
             }
         }
+        // The pending half of OTP's dist-entry state machine; see
+        // `dreamvm_core_bif::dist_entries`. DREAM never runs OTP's `net_kernel`,
+        // so an attempt stays pending until it is aborted.
         ("new_connection", 1) => {
-            let Some(na) = env.regs[0].as_atom() else {
+            let node = env.regs[0].as_atom();
+            let local = match kctx.dir.local_node_atom() {
+                0 => atoms.intern("nonode@nohost"),
+                atom => atom,
+            };
+            let valid = node.is_some_and(|na| {
+                na != local && atoms.with_str(na, dist_entries::is_node_name) == Some(true)
+            });
+            let Some(node) = node.filter(|_| valid) else {
                 return Some(Err(raise_beam_error(
                     env,
                     pc,
@@ -2415,29 +2427,39 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
                     RawWord::atom(ATOM_BADARG),
                 )));
             };
-            let cur = kctx.dir.local_node_atom();
-            let local = if cur != 0 {
-                cur
+            let (conn_id, ref_id) = dist_entries::new_connection(atoms, node);
+            let ref_w = alloc_local_ref_gc(env, ref_id);
+            env.saved_words.push(ref_w);
+            let handle = alloc_tuple_gc(env, &[RawWord::small(i64::from(conn_id)), ref_w]);
+            let _ = env.saved_words.pop();
+            Some(Ok(handle))
+        }
+        ("abort_pending_connection", 2) => {
+            let aborted = env.regs[0]
+                .as_atom()
+                .zip(read_dhandle(env.heap, env.regs[1]))
+                .is_some_and(|(node, (conn_id, ref_id))| {
+                    dist_entries::abort_pending(atoms, node, conn_id, ref_id)
+                });
+            if aborted {
+                // `true`: the entry was not connected, and DREAM never connects one.
+                Some(Ok(RawWord::atom(ATOM_TRUE)))
             } else {
-                atoms.intern("nonode@nohost")
-            };
-            if na == local {
-                return Some(Err(raise_beam_error(
+                Some(Err(raise_beam_error(
                     env,
                     pc,
                     reds,
                     ATOM_ERROR,
                     RawWord::atom(ATOM_BADARG),
-                )));
+                )))
             }
-            let handle = RawWord::atom(atoms.intern("dist_handle_placeholder"));
-            Some(Ok(alloc_tuple_gc(env, &[RawWord::small(1), handle])))
         }
-        ("abort_pending_connection", 2) => Some(Ok(RawWord::atom(ATOM_TRUE))),
-        ("create_dist_channel", 3) => {
-            let handle = RawWord::atom(atoms.intern("dist_channel_placeholder"));
-            Some(Ok(alloc_tuple_gc(env, &[RawWord::atom(ATOM_OK), handle])))
-        }
+        // OTP *returns* the atom `badarg` (not an exception) unless the registered
+        // `net_kernel` is the true one: the process that owns this node's dist
+        // entry (`dist.c` `erts_internal_create_dist_channel_3`, `badarg:`
+        // label). DREAM runs a surrogate `net_kernel` and has no Erlang dist
+        // controllers, so that check never passes here.
+        ("create_dist_channel", 3) => Some(Ok(RawWord::atom(ATOM_BADARG))),
         ("purge_module", 2) => {
             let (Some(mod_a), Some(op_a)) = (env.regs[0].as_atom(), env.regs[1].as_atom()) else {
                 return Some(Err(raise_beam_error(
@@ -3556,6 +3578,23 @@ fn spawn_closure_with_opts(
         return Ok(rw_final);
     }
     Ok(ret_word)
+}
+
+/// `{ConnId, Ref}` as a distribution handle: the connection id and the
+/// reference id of the dist entry.
+fn read_dhandle(heap: &RegionOwner, handle: RawWord) -> Option<(u32, u64)> {
+    if tuple_arity_of(heap, handle)? != 2 {
+        return None;
+    }
+    let (conn, entry) = heap
+        .with_turn_read(handle, |read, _| {
+            let space = read.space_slice(handle.0);
+            let at = handle.ptr_index();
+            Some((*space.get(at + 1)?, *space.get(at + 2)?))
+        })
+        .flatten()?;
+    let conn_id = u32::try_from(conn.as_small()?).ok()?;
+    Some((conn_id, read_local_ref_id(heap, entry)?))
 }
 
 fn alloc_local_ref_gc(env: &mut InterpTurnEnv<'_, '_>, ref_id: u64) -> RawWord {

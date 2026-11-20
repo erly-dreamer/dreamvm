@@ -1287,6 +1287,17 @@ impl<'call> CompatTermRef<'call> {
         self.external_id_kind() == Some(1)
     }
 
+    /// The id of a local reference, or `None` for any other term.
+    #[must_use]
+    pub fn local_ref_id(self) -> Option<u64> {
+        let st = self.frame.state.borrow();
+        let tail = st.heap.object_tail(self.raw, TAG_BOXED)?;
+        let [header, id, ..] = tail else {
+            return None;
+        };
+        ((header.0 & HDR_SUBTAG_MASK) == HDR_LOCAL_REF).then_some(id.0)
+    }
+
     #[inline(always)]
     pub fn is_ref(self) -> bool {
         match self.boxed_subtag() {
@@ -2732,6 +2743,13 @@ impl<'call> CompatNativeCall<'call> {
     #[inline(always)]
     pub fn take_extra_reductions(&mut self) -> u32 {
         self.frame.take_extra_reductions()
+    }
+
+    /// Runs `f` with the calling VM's atom table, which also identifies the VM
+    /// for per-VM registries.
+    #[inline]
+    pub fn with_atoms<R>(&self, f: impl FnOnce(&AtomTable) -> R) -> R {
+        f(self.frame.state.borrow().atoms)
     }
 
     #[inline]

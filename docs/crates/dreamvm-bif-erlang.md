@@ -33,9 +33,10 @@ all `CoreBifRegistration` slices via `dreamvm_bif_erlang::core_bif_link_anchor()
   `dist_ctrl_get_data/1`, `dist_ctrl_get_data_notification/1`,
   `dist_ctrl_get_opt/2`, `dist_ctrl_set_opt/3`, `dist_ctrl_put_data/2` and
   `dist_get_stat/1`. DREAM terminates distribution in Rust, so no Erlang
-  process is a dist controller and no dist handle resolves; each function
-  raises what OTP's `dist.c` raises for an unresolved handle (`notsup` or
-  `badarg`, see the table in the module docs).
+  process is a dist controller and no connection leaves the pending state; each
+  function raises what OTP's `dist.c` raises for a handle that resolves to a
+  pending entry (`dreamvm-core-bif`'s `dist_entries`) or does not resolve
+  (`notsup` or `badarg`, see the table in the module docs).
 - **`src/dreamvm_info.rs`**: `dreamvm:build_info/0` and
   `dreamvm:resource_info/0,1`, projections of the process-wide
   `dreamvm-resources` registries (the provenance a `dreamvm build` executable

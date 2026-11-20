@@ -196,8 +196,12 @@ Not parity gaps, but durable ownership boundaries:
   (`dist.c`): `notsup` from `dist_ctrl_input_handler/2`, `dist_ctrl_get_data/1`,
   `dist_ctrl_get_data_notification/1`, `dist_ctrl_get_opt/2` and
   `dist_ctrl_set_opt/3`; `badarg` from `dist_ctrl_put_data/2` and
-  `dist_get_stat/1`. `crates/dreamvm-cli/tests/dream_dist_bif_diff.rs` compares
-  them with the pinned OTP.
+  `dist_get_stat/1`. `erts_internal:new_connection/1` and
+  `abort_pending_connection/2` keep OTP's pending-entry state per VM, so a
+  handle they return resolves in those calls, and
+  `erts_internal:create_dist_channel/3` returns `badarg` as OTP does when no
+  true `net_kernel` runs. `crates/dreamvm-cli/tests/dream_dist_bif_diff.rs`
+  compares all of it with the pinned OTP.
 - C-BEAM internal observability: `runnable_ports`, lock counting,
   DTrace/SystemTap (ADR 0016).
 - Ephemeral mid-turn GC status: OTP's `process_info(Pid, status)` can observe

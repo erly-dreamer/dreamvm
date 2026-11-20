@@ -20,10 +20,7 @@ fn impl_erlang_append_element_2<'call>(
     let (Some(tuple), Some(term)) = (args.get(0), args.get(1)) else {
         return call.raise(CompatExceptionSpec::Badarg);
     };
-    let Some(arity) = tuple
-        .tuple_len()
-        .filter(|arity| *arity < MAX_TUPLE_SIZE)
-    else {
+    let Some(arity) = tuple.tuple_len().filter(|arity| *arity < MAX_TUPLE_SIZE) else {
         return call.raise(CompatExceptionSpec::Badarg);
     };
     call.return_built(|b| {

@@ -13,6 +13,7 @@ use core::hint::cold_path;
 use core::marker::PhantomData;
 
 pub mod declaration;
+pub mod dist_entries;
 pub mod oracle_bifs;
 pub mod persistent_term_bifs;
 pub mod registry;
