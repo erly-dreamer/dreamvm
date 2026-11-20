@@ -8306,7 +8306,7 @@ fn eval_statistics(
         "garbage_collection" => alloc_tuple_gc(
             env,
             &[
-                RawWord::small(i64::from(env.heap.minor_gc_count)),
+                RawWord::small(env.heap.gc_count as i64),
                 RawWord::small(0),
                 RawWord::small(0),
             ],

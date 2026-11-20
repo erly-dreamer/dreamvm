@@ -5377,7 +5377,19 @@ fn eval_one_process_info_item(
                 list
             }
             "current_function" => {
-                if let Some(f) = env.module.function_containing_pc(pc as u32) {
+                // A hibernated process sits in `erlang:hibernate/3` until it wakes; its pc
+                // already names the function it will resume in.
+                let hibernated = env.cold_suspended.as_ref().is_some_and(|c| c.hibernated);
+                if hibernated {
+                    alloc_tuple_gc(
+                        env,
+                        &[
+                            RawWord::atom(dreamvm_core_word::ATOM_ERLANG),
+                            RawWord::atom(atoms.intern("hibernate")),
+                            RawWord::small(3),
+                        ],
+                    )
+                } else if let Some(f) = env.module.function_containing_pc(pc as u32) {
                     alloc_tuple_gc(
                         env,
                         &[
@@ -7005,7 +7017,7 @@ impl SchedulerShard {
             self.outbox.clear();
             self.turn_events.clear();
             let mut self_term: Option<DetachedTerm> = None;
-            let prev_gc_count = actor.exec.heap.minor_gc_count;
+            let prev_gc_count = actor.exec.heap.gc_count;
 
             let global_lits = self.code_server.global_literals();
             if !Arc::ptr_eq(&actor.exec.heap.lit, global_lits) {
@@ -7154,14 +7166,14 @@ impl SchedulerShard {
             actor.hot.young_top = actor.exec.heap.young_used() as u32;
             actor.hot.young_limit = actor.exec.heap.young_capacity() as u32;
             if (actor.hot.gates & gate_bits::FLIGHT_ACTIVE_MASK) != 0 {
-                if actor.exec.heap.minor_gc_count > prev_gc_count {
+                if actor.exec.heap.gc_count > prev_gc_count {
                     self.flight_ring.record(
                         self.sched_id,
                         pid,
                         actor.hot.home_tag as u8,
                         FlightKind::Gc,
                         consumed,
-                        actor.exec.heap.minor_gc_count as u64,
+                        actor.exec.heap.gc_count,
                     );
                 }
                 self.flight_ring.record(

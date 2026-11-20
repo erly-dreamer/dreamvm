@@ -287,7 +287,8 @@ pub struct ProcessSummary {
     pub message_queue_len: u32,
     /// Total heap words held by the process.
     pub total_heap_words: u64,
-    /// Minor garbage-collection count.
+    /// Minor garbage collections since the process's last full sweep, as
+    /// `process_info(Pid, garbage_collection)` reports `minor_gcs`.
     pub minor_gc_count: u64,
     /// Whether `trap_exit` is enabled.
     pub trap_exit: bool,

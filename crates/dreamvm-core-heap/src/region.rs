@@ -933,7 +933,10 @@ pub struct RegionOwner {
     pub bin_vheap_old: usize,
     pub bin_vheap_limit: usize,
     pub needs_gc: bool,
+    /// Minor collections since the last full sweep (`GEN_GCS` in erl_gc.c).
     pub minor_gc_count: u32,
+    /// Every collection this heap has run, minor and full; never reset.
+    pub gc_count: u64,
 }
 
 fn alloc_zeroed_proc_vec(len: usize) -> ProcWordVec {
@@ -967,6 +970,7 @@ impl RegionOwner {
             bin_vheap_limit: DEFAULT_BIN_VHEAP_LIMIT,
             needs_gc: false,
             minor_gc_count: 0,
+            gc_count: 0,
         }
     }
 
@@ -1381,6 +1385,7 @@ impl RegionOwner {
         self.young_top = to_top;
         self.young_mature_limit = to_top;
         self.minor_gc_count = self.minor_gc_count.saturating_add(1);
+        self.gc_count = self.gc_count.saturating_add(1);
 
         stats
     }
@@ -1510,6 +1515,7 @@ impl RegionOwner {
         self.needs_gc = false;
         // A full sweep restarts the generational count (`GEN_GCS(p) = 0` in erl_gc.c).
         self.minor_gc_count = 0;
+        self.gc_count = self.gc_count.saturating_add(1);
         stats
     }
 
