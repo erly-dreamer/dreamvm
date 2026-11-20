@@ -70,11 +70,12 @@ erly-symbols = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true }
 thiserror = { workspace = true }
+dreamvm-os-signal = { workspace = true }
+futures-util = { workspace = true }
 
 [dev-dependencies]
 dreamvm-test-toolchain = { path = "../dreamvm-test-toolchain" }
 dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
-futures-util = { workspace = true }
 sha2 = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 tempfile = { workspace = true }

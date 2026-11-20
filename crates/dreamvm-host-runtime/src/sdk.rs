@@ -72,6 +72,60 @@ pub enum TryRecvError {
     Closed,
 }
 
+pub use dreamvm_os_signal::{OsSignal, SignalTrap};
+
+/// Why [`Node::trap_signal`] did not install a trap.
+#[derive(Debug, thiserror::Error)]
+pub enum TrapSignalError {
+    /// This VM does not own the process's OS signals; see [`VmConfig::os_signals`].
+    #[error("this VM does not own the process's OS signals")]
+    NotOwner,
+    /// No process can catch the signal (`SIGSTOP`).
+    #[error("{0:?} cannot be caught")]
+    Uncatchable(OsSignal),
+    /// This system cannot manage the signal.
+    #[error("{0:?} is not supported here")]
+    Unsupported(OsSignal),
+    /// The operating system refused the handler.
+    #[error("cannot install the signal handler: {0}")]
+    Install(#[source] std::io::Error),
+}
+
+impl From<dreamvm_os_signal::SetError> for TrapSignalError {
+    fn from(error: dreamvm_os_signal::SetError) -> Self {
+        match error {
+            dreamvm_os_signal::SetError::NotOwner => Self::NotOwner,
+            dreamvm_os_signal::SetError::Uncatchable(signal) => Self::Uncatchable(signal),
+            dreamvm_os_signal::SetError::Unsupported(signal) => Self::Unsupported(signal),
+            dreamvm_os_signal::SetError::Install(error) => Self::Install(error),
+        }
+    }
+}
+
+/// Signals from [`Node::trap_signal_stream`]; dropping it removes the trap.
+pub struct SignalStream {
+    signals: tokio::sync::mpsc::Receiver<OsSignal>,
+    _trap: SignalTrap,
+}
+
+impl SignalStream {
+    /// The next trapped signal.
+    pub async fn recv(&mut self) -> Option<OsSignal> {
+        self.signals.recv().await
+    }
+}
+
+impl futures_util::Stream for SignalStream {
+    type Item = OsSignal;
+
+    fn poll_next(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<OsSignal>> {
+        self.signals.poll_recv(cx)
+    }
+}
+
 /// One destination's result from [`Node::multi_call_blocking`].
 #[derive(Debug)]
 pub struct MultiCallOutcome<T> {
@@ -696,6 +750,22 @@ impl AsyncCtx {
         self.node.classify(&det).ok_or(TryRecvError::Closed)
     }
 
+    /// Traps `signal` for this process: each occurrence arrives as
+    /// [`Delivery::Signal`] until the process exits. Trapping it again changes
+    /// nothing. A trapped signal never takes its default action.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TrapSignalError::NotOwner`] unless the VM owns the OS signals
+    /// ([`VmConfig::os_signals`]), and [`TrapSignalError::Uncatchable`] for SIGSTOP.
+    pub fn trap_signal(&self, signal: OsSignal) -> Result<(), TrapSignalError> {
+        Ok(self
+            .node
+            .core
+            .inner
+            .trap_signal_for(self.inner.raw_pid(), signal)?)
+    }
+
     /// Awaits and classifies the next mailbox message up to `timeout`.
     ///
     /// # Errors
@@ -983,6 +1053,22 @@ impl ThreadCtx<'_, '_> {
         } else {
             Err(TryRecvError::Empty)
         }
+    }
+
+    /// Traps `signal` for this process: each occurrence arrives as
+    /// [`Delivery::Signal`] until the process exits. Trapping it again changes
+    /// nothing. A trapped signal never takes its default action.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TrapSignalError::NotOwner`] unless the VM owns the OS signals
+    /// ([`VmConfig::os_signals`]), and [`TrapSignalError::Uncatchable`] for SIGSTOP.
+    pub fn trap_signal(&self, signal: OsSignal) -> Result<(), TrapSignalError> {
+        Ok(self
+            .node
+            .core
+            .inner
+            .trap_signal_for(self.inner.raw_pid(), signal)?)
     }
 
     /// Blocks up to `timeout` waiting for the next mailbox message.
@@ -4532,6 +4618,50 @@ impl Node {
         self.core.name()
     }
 
+    /// Calls `observer` each time `signal` reaches this process, until the
+    /// returned [`SignalTrap`] is dropped.
+    ///
+    /// A trapped signal never takes its default action: SIGTERM no longer
+    /// ends the process while the trap lives, so the observer acts in its
+    /// place. The observer runs on the signal dispatcher thread and must return
+    /// promptly.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TrapSignalError::NotOwner`] unless this VM was started with
+    /// [`VmConfig::os_signals`], and [`TrapSignalError::Uncatchable`] for SIGSTOP.
+    pub fn trap_signal(
+        &self,
+        signal: OsSignal,
+        observer: impl Fn(OsSignal) + Send + Sync + 'static,
+    ) -> Result<SignalTrap, TrapSignalError> {
+        let owner = self
+            .core
+            .inner
+            .os_signals
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let owner = owner.as_ref().ok_or(TrapSignalError::NotOwner)?;
+        Ok(owner.trap(signal, move |signal, _| observer(signal))?)
+    }
+
+    /// [`Self::trap_signal`] as a stream of signals. Signals arriving while 64
+    /// are unread are dropped.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TrapSignalError`] as [`Self::trap_signal`] does.
+    pub fn trap_signal_stream(&self, signal: OsSignal) -> Result<SignalStream, TrapSignalError> {
+        let (tx, signals) = tokio::sync::mpsc::channel(64);
+        let trap = self.trap_signal(signal, move |signal| {
+            let _ = tx.try_send(signal);
+        })?;
+        Ok(SignalStream {
+            signals,
+            _trap: trap,
+        })
+    }
+
     /// `erlang:binary_to_atom(Name, utf8)`: interns `name` in this VM's atom table.
     ///
     /// # Errors
@@ -5740,6 +5870,18 @@ impl VmConfig {
     #[must_use]
     pub fn beam_environment(mut self, env: BeamEnvironment) -> Self {
         self.core = self.core.with_env_store(env.store);
+        self
+    }
+
+    /// Makes this VM the owner of the process's OS signals, as the `erl`
+    /// emulator owns them: `os:set_signal/2` then takes effect, a handled
+    /// signal reaches `erl_signal_server` as `{notify, Signal}`, and
+    /// [`Node::trap_signal`] works. At most one VM in a process may own them
+    /// at a time; [`Vm::start`] fails with [`BootError::OsSignals`] otherwise.
+    /// Stopping the VM restores each signal's default action. Off by default.
+    #[must_use]
+    pub fn os_signals(mut self, own: bool) -> Self {
+        self.core = self.core.os_signals(own);
         self
     }
 

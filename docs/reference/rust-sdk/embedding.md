@@ -584,6 +584,35 @@ configure `user` or `nouser` yourself to choose otherwise. No boot script runs, 
 `restart/0,1` stop the VM at once with the halt status; `Vm::stop` then
 returns `ShutdownOutcome::Halted { status }`. There is no in-place restart.
 
+## Own the process's OS signals
+
+Signal handlers belong to the whole OS process, so at most one VM in it owns
+them. `VmConfig::os_signals(true)` makes this VM the owner, as the `erl`
+emulator owns its signals: `os:set_signal/2` then takes effect, and a signal set
+to `handle` reaches `erl_signal_server` as `{notify, Signal}`. A second owning
+VM fails to start with `BootError::OsSignals`; stopping the owner restores each
+signal's default action and frees the claim. Without it, `os:set_signal/2`
+changes nothing.
+
+Rust code can trap a signal on an owning VM:
+
+```rust,no_run
+use dreamvm_native::prelude::*;
+
+let vm = Vm::start_blocking(VmConfig::new().os_signals(true))?;
+let _trap = vm.node().trap_signal(OsSignal::Term, |_| {
+    // Begin an orderly shutdown instead of SIGTERM's default action.
+})?;
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+A trapped signal never takes its default action, so the observer acts in its
+place; it runs on the signal dispatcher thread and must return promptly.
+Dropping the returned `SignalTrap` removes the trap. `trap_signal_stream`
+offers the same as a stream. An async or thread process can call
+`trap_signal(signal)` on its context to receive each occurrence as
+`Delivery::Signal` until the process exits.
+
 ## Shut down explicitly
 
 `Vm::stop` and `Vm::stop_blocking` stop supervision trees started from Rust,

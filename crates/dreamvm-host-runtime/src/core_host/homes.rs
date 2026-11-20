@@ -133,6 +133,9 @@ pub enum CoreBootError {
     /// The VM's own Tokio runtime could not start.
     #[error("Tokio runtime failed to start: {0}")]
     TokioRuntime(#[source] std::io::Error),
+    /// The process's OS signals could not be claimed.
+    #[error(transparent)]
+    OsSignals(dreamvm_os_signal::ClaimError),
     /// `.beam` module failed validation or translation during boot (`feature = "beam"`).
     #[cfg(feature = "beam")]
     #[error("failed to load .beam module: {0:?}")]
@@ -771,6 +774,10 @@ pub(crate) struct CoreNodeInner {
     pub(crate) timers: Arc<HostTimerService>,
     /// The Tokio runtime async and thread process bodies run inside.
     pub(crate) tokio: tokio::runtime::Handle,
+    /// This VM's claim on the process's OS signals, released at shutdown.
+    pub(crate) os_signals: Mutex<Option<dreamvm_os_signal::OsSignalOwner>>,
+    /// OS signals trapped by this VM's processes.
+    pub(crate) signal_traps: ProcessSignalTraps,
     /// `i64::MIN` until the VM halts itself.
     pub(crate) halt_status: std::sync::atomic::AtomicI64,
     #[cfg(feature = "beam")]
@@ -939,6 +946,17 @@ impl CoreNodeInner {
             }
         }
         let _ = self.resources.drain_finalizers();
+        // Dropping the claim restores the default action of every signal.
+        self.signal_traps
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        drop(
+            self.os_signals
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take(),
+        );
         if drained {
             CoreShutdownOutcome::Drained
         } else {
@@ -964,6 +982,47 @@ impl CoreNodeInner {
     pub(crate) fn halted(&self) -> Option<i32> {
         let status = self.halt_status.load(Ordering::Acquire);
         (status != i64::MIN).then(|| i32::try_from(status).unwrap_or(i32::MAX))
+    }
+
+    /// Delivers `signal` to `pid` as `{'$dreamvm_signal', SigName}` until `pid`
+    /// exits. Repeating a trap for the same process and signal changes nothing.
+    pub(crate) fn trap_signal_for(
+        self: &Arc<Self>,
+        pid: RawWord,
+        signal: dreamvm_os_signal::OsSignal,
+    ) -> Result<(), dreamvm_os_signal::SetError> {
+        let owner = self
+            .os_signals
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let owner = owner
+            .as_ref()
+            .ok_or(dreamvm_os_signal::SetError::NotOwner)?;
+        let mut traps = self
+            .signal_traps
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // A native-only VM has no exit hook, so gone processes are pruned here.
+        traps.retain(|(trapped, _, _)| self.dir.is_alive(*trapped));
+        if traps.iter().any(|&(p, s, _)| p == pid && s == signal) {
+            return Ok(());
+        }
+        let node = Arc::downgrade(self);
+        let trap = owner.trap(signal, move |signal, _| {
+            let Some(inner) = node.upgrade() else {
+                return;
+            };
+            let mut message = RegionOwner::with_capacity(4, 0);
+            if let Some(word) = message.try_alloc_tuple2(
+                RawWord::atom(inner.atoms.intern(dreamvm_fiber::SIGNAL_TAG)),
+                RawWord::atom(inner.atoms.intern(signal.name())),
+            ) {
+                let payload = DetachedTerm::from_owner(&mut message, word);
+                let _ = inner.send_detached(pid, payload);
+            }
+        })?;
+        traps.push((pid, signal, trap));
+        Ok(())
     }
 
     /// `term` as an [`OwnedTerm`] bound to this VM's tables.
@@ -1572,6 +1631,46 @@ impl CoreThreadCtx<'_> {
             node.eval_beam_blocking(module, function, args, timeout)
         }
     }
+}
+
+/// OS signals trapped by processes: each trap lives until its process exits.
+pub(crate) type ProcessSignalTraps = Arc<
+    Mutex<
+        Vec<(
+            RawWord,
+            dreamvm_os_signal::OsSignal,
+            dreamvm_os_signal::SignalTrap,
+        )>,
+    >,
+>;
+
+/// Sends `{notify, Signal}` to `erl_signal_server`, as OTP's
+/// `signal_notify_requested` does; nothing happens when no process has that
+/// name. Runs on the signal dispatcher thread and never waits.
+#[cfg(feature = "beam")]
+fn notify_erl_signal_server(
+    dir: &PidSlotDirectory,
+    atoms: &AtomTable,
+    signal: dreamvm_os_signal::OsSignal,
+) {
+    let Some(server) = dir.whereis_name(atoms.intern("erl_signal_server")) else {
+        return;
+    };
+    let mut owner = RegionOwner::with_capacity(4, 0);
+    let Some(message) = owner.try_alloc_tuple2(
+        RawWord::atom(atoms.intern("notify")),
+        RawWord::atom(atoms.intern(signal.name())),
+    ) else {
+        return;
+    };
+    let payload = DetachedTerm::from_owner(&mut owner, message);
+    let _ = dir.send_signal(
+        server,
+        dreamvm_core_actor::SignalEnvelope::Message {
+            from: RawWord::nil(),
+            payload,
+        },
+    );
 }
 
 /// Polls `future` inside the VM's Tokio runtime, so Tokio timers, I/O, and
@@ -3951,6 +4050,7 @@ pub struct CoreVmConfig {
     process_limit: dreamvm_core_actor::ProcessLimit,
     atom_limit: dreamvm_core_word::AtomLimit,
     tokio_handle: Option<tokio::runtime::Handle>,
+    os_signals: bool,
     #[cfg(feature = "beam")]
     beam_modules: Vec<Vec<u8>>,
     #[cfg(feature = "beam")]
@@ -3979,6 +4079,7 @@ impl CoreVmConfig {
             process_limit: dreamvm_core_actor::ProcessLimit::DEFAULT,
             atom_limit: dreamvm_core_word::AtomLimit::DEFAULT,
             tokio_handle: None,
+            os_signals: false,
             #[cfg(feature = "beam")]
             beam_modules: Vec::new(),
             #[cfg(feature = "beam")]
@@ -4031,6 +4132,13 @@ impl CoreVmConfig {
     #[must_use]
     pub const fn drain_timeout(mut self, timeout: Duration) -> Self {
         self.drain_timeout = timeout;
+        self
+    }
+
+    /// Claims the process's OS signals for this VM (at most one VM at a time).
+    #[must_use]
+    pub const fn os_signals(mut self, own: bool) -> Self {
+        self.os_signals = own;
         self
     }
 
@@ -4229,9 +4337,10 @@ pub(crate) struct HostBeamSubsystems {
     rustler_lease: Option<Arc<dyn CoreVmRustlerLease>>,
     atoms: Arc<AtomTable>,
     resources: SharedColdResourceTable,
-    /// An upper layer's hooks, such as distribution, consulted after these.
-    /// Installed at most once, so every process exit reads it without a lock.
-    external: std::sync::OnceLock<Arc<dyn dreamvm_core_actor::CoreSubsystemHooks>>,
+    /// Bound on each scheduler thread when this VM owns the OS signals.
+    os_signal_scope: Option<dreamvm_os_signal::OsSignalScope>,
+    /// Process signal traps, dropped as their processes exit.
+    signal_traps: ProcessSignalTraps,
 }
 
 #[cfg(feature = "beam")]
@@ -4290,16 +4399,21 @@ impl dreamvm_core_actor::CoreSubsystemHooks for HostBeamSubsystems {
         dreamvm_bif_inet::core_inet::set_thread_core_socket_registry(Some(Arc::clone(
             &self.socket_registry,
         )));
-        self.with_ext((), |ext| ext.on_scheduler_thread_start(sched_id));
+        dreamvm_os_signal::bind_thread_scope(self.os_signal_scope.clone());
     }
 
     fn on_scheduler_thread_stop(&self, sched_id: u16) {
         self.with_ext((), |ext| ext.on_scheduler_thread_stop(sched_id));
         dreamvm_bif_file::core_file::set_thread_core_file_registry(None);
         dreamvm_bif_inet::core_inet::set_thread_core_socket_registry(None);
+        dreamvm_os_signal::bind_thread_scope(None);
     }
 
-    fn on_actor_exit(&self, dead_pid: RawWord, reason_atom: u32, reason: &DetachedTerm) {
+    fn on_actor_exit(&self, dead_pid: RawWord, reason_atom: u32, _reason: &DetachedTerm) {
+        self.signal_traps
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|(pid, _, _)| *pid != dead_pid);
         let _ = self.ets_registry.notify_owner_exit(dead_pid);
         let _ = self.file_registry.on_process_exit(dead_pid);
         let _ = self.socket_registry.on_process_exit(dead_pid);
@@ -4644,6 +4758,9 @@ impl CoreVm {
 
         let atoms = Arc::new(AtomTable::with_limit(config.atom_limit));
         let (tokio_handle, tokio_runtime) = vm_tokio(config.tokio_handle.clone())?;
+        #[allow(unused_mut)]
+        let mut os_signals: Option<dreamvm_os_signal::OsSignalOwner> = None;
+        let signal_traps = ProcessSignalTraps::default();
         let nodes = Arc::new(NodeIdentityTable::new());
         let owners = Arc::new(CoreResourceOwnerRegistry::new());
         let env_store = Arc::new(config.env_store);
@@ -4932,6 +5049,19 @@ impl CoreVm {
                 ));
             }
 
+            // A handled OS signal becomes `{notify, Signal}` for erl_signal_server.
+            if config.os_signals {
+                let dir_weak = Arc::downgrade(&dir);
+                let atoms_signal = Arc::clone(&atoms);
+                os_signals = Some(
+                    dreamvm_os_signal::claim(move |signal| {
+                        if let Some(dir) = dir_weak.upgrade() {
+                            notify_erl_signal_server(&dir, &atoms_signal, signal);
+                        }
+                    })
+                    .map_err(CoreBootError::OsSignals)?,
+                );
+            }
             let subsystems = Arc::new(HostBeamSubsystems {
                 ets_registry,
                 file_registry,
@@ -4940,7 +5070,10 @@ impl CoreVm {
                 rustler_lease: lease.clone(),
                 atoms: Arc::clone(&atoms),
                 resources: (*shared_resources).clone(),
-                external: std::sync::OnceLock::new(),
+                os_signal_scope: os_signals
+                    .as_ref()
+                    .map(dreamvm_os_signal::OsSignalOwner::scope),
+                signal_traps: Arc::clone(&signal_traps),
             });
             dir.set_subsystems(Some(
                 Arc::clone(&subsystems) as Arc<dyn dreamvm_core_actor::CoreSubsystemHooks>
@@ -5001,6 +5134,8 @@ impl CoreVm {
             timers,
             halt_status: std::sync::atomic::AtomicI64::new(i64::MIN),
             tokio: tokio_handle.clone(),
+            os_signals: Mutex::new(os_signals),
+            signal_traps,
             #[cfg(feature = "beam")]
             code_server: cs_arc,
             #[cfg(feature = "beam")]
@@ -5031,6 +5166,13 @@ impl CoreVm {
 
         let atoms = Arc::new(AtomTable::with_limit(config.atom_limit));
         let (tokio_handle, tokio_runtime) = vm_tokio(config.tokio_handle.clone())?;
+        let signal_traps = ProcessSignalTraps::default();
+        // A native-only VM has no erl_signal_server; it claims for Rust traps.
+        let os_signals = if config.os_signals {
+            Some(dreamvm_os_signal::claim(|_| {}).map_err(CoreBootError::OsSignals)?)
+        } else {
+            None
+        };
         let nodes = Arc::new(NodeIdentityTable::new());
         let resources = Arc::new(SharedColdResourceTable::new());
         let owners = Arc::new(CoreResourceOwnerRegistry::new());
@@ -5069,6 +5211,8 @@ impl CoreVm {
             timers,
             halt_status: std::sync::atomic::AtomicI64::new(i64::MIN),
             tokio: tokio_handle.clone(),
+            os_signals: Mutex::new(os_signals),
+            signal_traps,
             #[cfg(feature = "beam")]
             code_server: None,
             #[cfg(feature = "beam")]
@@ -5100,6 +5244,8 @@ impl CoreVm {
     pub fn attach(vm: AttachedVm) -> Result<Self, CoreBootError> {
         let config = CoreVmConfig::new();
         let (tokio_handle, tokio_runtime) = vm_tokio(None)?;
+        let os_signals = None;
+        let signal_traps = ProcessSignalTraps::default();
         let node_atom = Atom::from_utf8(vm.node_name.as_bytes())
             .map_err(|_| CoreBootError::InvalidNodeName(vm.node_name.clone()))?;
         let node_name_obj = NodeName::from_atom(node_atom.clone())
@@ -5128,6 +5274,8 @@ impl CoreVm {
             timers,
             halt_status: std::sync::atomic::AtomicI64::new(i64::MIN),
             tokio: tokio_handle.clone(),
+            os_signals: Mutex::new(os_signals),
+            signal_traps,
             code_server: None,
             code_path: None,
             rustler_lease: Mutex::new(None),

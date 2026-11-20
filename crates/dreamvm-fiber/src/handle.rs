@@ -155,6 +155,8 @@ pub enum Delivery<T> {
         /// Exact detached exit reason term.
         reason: OwnedTerm,
     },
+    /// An OS signal this process trapped with its context's `trap_signal`.
+    Signal(dreamvm_os_signal::OsSignal),
     /// Message that did not match `T` or any recognized system envelope.
     Foreign(OwnedTerm),
 }
@@ -187,6 +189,7 @@ impl<T: std::fmt::Debug> std::fmt::Debug for Delivery<T> {
                 .field("object", object)
                 .field("reason_atom", reason_atom)
                 .finish_non_exhaustive(),
+            Self::Signal(signal) => f.debug_tuple("Signal").field(signal).finish(),
             Self::Foreign(_) => f.write_str("Foreign(..)"),
         }
     }
@@ -481,6 +484,10 @@ fn atom_name_of(atoms: &AtomTable, id: u32) -> Option<String> {
         .map(|a| a.as_str().to_owned())
 }
 
+/// The tag of the message a trapped OS signal arrives as:
+/// `{'$dreamvm_signal', SigName}`, with `SigName` as in `os:set_signal/2`.
+pub const SIGNAL_TAG: &str = "$dreamvm_signal";
+
 /// Classify a detached mailbox message slab into a typed [`Delivery<T>`].
 #[allow(clippy::too_many_lines)]
 pub fn classify_delivery_slab<T>(
@@ -510,6 +517,7 @@ where
     let atom_exit = lookup_existing_atom(atoms, "EXIT");
     let atom_process = lookup_existing_atom(atoms, "process");
     let atom_alias = lookup_existing_atom(atoms, "alias");
+    let atom_signal = lookup_existing_atom(atoms, SIGNAL_TAG);
 
     let mut temp = RegionOwner::with_capacity(32, 8);
     let Some(root_raw) = materialize_slab_into_owner(&mut temp, &slab) else {
@@ -537,6 +545,7 @@ where
             reason_raw: RawWord,
         },
         Info(M),
+        Signal(dreamvm_os_signal::OsSignal),
         Foreign,
     }
 
@@ -608,6 +617,19 @@ where
                     };
                 }
 
+                // A trapped OS signal: `{'$dreamvm_signal', SigName}`.
+                if arity == 2
+                    && first_atom.is_some()
+                    && first_atom == atom_signal
+                    && let Some(name) = s
+                        .get(idx + 2)
+                        .and_then(|w| w.as_atom())
+                        .and_then(|id| atom_name_of(atoms, id))
+                    && let Some(signal) = dreamvm_os_signal::OsSignal::from_set_signal_name(&name)
+                {
+                    return RawClass::Signal(signal);
+                }
+
                 // 4. `{'DOWN', Ref, process, Object, Reason}`
                 if arity == 5
                     && first_atom == Some(ATOM_DOWN)
@@ -669,6 +691,7 @@ where
             }
         }
         Some(RawClass::Cast(msg)) => Delivery::Cast(msg),
+        Some(RawClass::Signal(signal)) => Delivery::Signal(signal),
         Some(RawClass::Exit {
             pid,
             reason_atom,

@@ -15,6 +15,7 @@ dreamvm-core-heap = { path = "../dreamvm-core-heap" }
 dreamvm-core-bif = { path = "../dreamvm-core-bif" }
 dreamvm-resources = { path = "../dreamvm-resources" }
 dreamvm-nif = { path = "../dreamvm-nif" }
+dreamvm-os-signal = { workspace = true }
 thiserror = { workspace = true }
 
 # The workspace default is `unsafe_code = "forbid"`. This crate carries ONE

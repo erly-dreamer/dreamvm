@@ -124,6 +124,13 @@ pub enum BootError {
     /// Startup reached a BEAM-specific configuration or runtime failure.
     #[error("{0}")]
     Beam(#[source] Box<BeamBootError>),
+    /// `VmConfig::os_signals(true)` could not claim the process's OS signals:
+    /// another VM in this process owns them ([`ClaimError::AlreadyOwned`]),
+    /// or the signal dispatcher could not start.
+    ///
+    /// [`ClaimError::AlreadyOwned`]: dreamvm_os_signal::ClaimError::AlreadyOwned
+    #[error("cannot claim OS signals: {0}")]
+    OsSignals(#[source] dreamvm_os_signal::ClaimError),
 }
 
 impl From<CoreBootError> for BootError {
@@ -132,6 +139,7 @@ impl From<CoreBootError> for BootError {
             CoreBootError::InvalidNodeName(name) => Self::Runtime {
                 source: SchedulerRuntimeError::InvalidNodeName(name),
             },
+            CoreBootError::OsSignals(source) => Self::OsSignals(source),
             CoreBootError::TokioRuntime(source) => Self::Runtime {
                 source: SchedulerRuntimeError::TokioRuntime(source.to_string()),
             },
