@@ -83,9 +83,48 @@ trace re-port. `process_info(Pid, monitored_by)` and `monitors` for another
 process are still empty lists. The `dream_inet_deliver_port_diff`,
 `dream_inet_reuseport_diff` and `dream_inet_controlling_process_flush_diff`
 probes open sockets through `gen_udp_socket` because DREAM seeds
-`inet_backend = socket`, where OTP defaults to the inet driver; their
-`{deliver, port}` at open, raw `getopts` shape and forwarded-message cases
-follow from that backend choice.
+`inet_backend = socket`, where OTP defaults to the inet driver.
+
+### Restore `tcp_inet` and `udp_inet` as core port drivers
+
+Decision: a lean rewrite of the classic inet driver on the core port host, not
+a port of the pruned v1 code (about 4-5k lines against about 38k deleted).
+`inet_drv.c` and `prim_inet.erl` of the pinned OTP are the authority; the pruned
+`dreamvm-bif-inet` classic files are only a checklist of quirks. SCTP stays out
+of scope. The `socket` module host in `core_inet.rs` stays.
+
+Shape: one `InetPortDriver` on `PortDriver`, resolved for `spawn_driver`
+`"tcp_inet"` / `"udp_inet"` in `resolve_linked_in_driver` (today `tcp_inet`
+opens the `TcpSocketSimDriver`), socket readiness from a `poll(2)` reactor
+thread like `core_inet.rs` (no tokio), and delivery through `IoTrapHost`.
+
+What the work needs, found while reading `prim_inet.erl`:
+- Commands arrive as `port_control(Port, Cmd + 16#03f1a300, Data)` and answer
+  `[1 | Reply]`, `[0 | ErrnoName]` or `[2]` (reply comes as a message).
+  `PortDriver::control` has no caller pid and no port word: it needs the caller
+  (async replies go to it) and a bound-port context (owner via
+  `connected_owner`, `IoTrapHost`).
+- `prim_inet:open` sets options before `INET_REQ_OPEN`, so the driver keeps
+  options until the socket exists.
+- `connect`, `accept` and passive `recv` answer `[1, Ref:16]` and later send
+  `{inet_async, S, Ref, Status}`; active data is `{tcp|udp, S, Data}`,
+  `{tcp_closed, S}`, `{tcp_error, S, Reason}`, `{tcp_passive, S}`; `deliver`
+  `port` uses `{S, {data, Data}}`.
+- `prim_inet:send` prefixes each command with `<<Size:16, term_to_binary(Mref,
+  [local])>>` and waits for `{inet_reply, S, Status, Mref}`; the driver must
+  decode that reference and echo it. The table's `{inet_reply, S, ok}` is the
+  old shape.
+- Packet framing (`raw`, 1/2/4, `line`, `asn1`, `sunrm`, `cdr`, `fcgi`,
+  `tpkt`, `http`/`http_bin`), `{active, once | N}`, `binary`/`list`, `header`,
+  `deliver`, getopts/setopts value codecs and `{raw, P, O, V}` all live in the
+  driver.
+- Checkpoints: (1) `tcp_inet` listen/connect/accept/send/recv/active and
+  deliver modes; (2) `udp_inet`, get/setopts, raw, reuseport,
+  `controlling_process`; (3) delete the `inet_backend = socket` seed in
+  `core_vm.rs` and make `dream_classic_driver_diff`,
+  `dream_inet_deliver_port_diff`, `dream_inet_reuseport_diff`,
+  `dream_inet_controlling_process_flush_diff` and the `gen_tcp`/`gen_udp`
+  corpus pass against OTP.
 
 ### Fix port tracing and spawn driver names
 
