@@ -88,9 +88,23 @@ in-process full mesh of independent `CoreDreamNode` runtimes sharing one
   reassembly while passing control frames (links, monitors, exits, spawns)
   through in order.
 
+### Embedded Named VMs (`embedded`)
+
+`NamedVm` runs a `dreamvm-host-runtime` `Vm` as a distributed node. It boots
+the VM under its node name, builds a `CoreDreamNode` over the VM's
+`CoreVm::distribution_parts` (directory, tables, identity cell, and the
+code-server fun and system-logger resolvers), listens and registers with EPMD,
+adopts the assigned creation, installs `NodeVmHooks` once, and starts
+accepting. `NamedVm::stop` runs the hooks' `finish_shutdown` before the VM
+drains. `VmCluster` starts several named VMs over one private embedded EPMD and
+returns only after every member sees every other. `dreamvm-native` re-exports
+these from `embed`. `tests/embedded_vm_cluster.rs` runs a two-VM mesh and
+delivers a BEAM send to a name registered on the other VM.
+
 ## Layering and Verification
 
-`dreamvm-node` (Layer 9) depends downward on `dreamvm-distribution` and
+`dreamvm-node` (Layer 9) depends downward on `dreamvm-host-runtime` (for
+`embedded`), `dreamvm-distribution` and
 `dreamvm-bif-pg` (Layer 8),
 `dreamvm-core-actor` (Layer 7), `dreamvm-core-heap` (Layer 5),
 `dreamvm-core-word` (Layer 4), `erly-erldist`, `erly-epmd-tokio`,

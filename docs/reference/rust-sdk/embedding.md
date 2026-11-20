@@ -482,13 +482,91 @@ pid. `handle.pid()` is the BEAM pid for protocols and diagnostics.
 node. It does not check liveness; a pid of another node or of an earlier
 incarnation returns `PidScopeError::NotLocal`.
 
-Independent `Vm` values do not connect to each other unless they run as
-distributed nodes: without distribution, a send to another node's name or
-pid returns `NodeDestError::RemoteUnsupported` or
-`NodeDestError::RemotePidUnsupported`. They still share one address
+A plain `Vm` is not distributed: it does not connect to other VMs, and a
+`{Name, Node}` destination naming another node returns
+`NodeDestError::RemoteUnsupported`. Run it as a named node, below, to join a
+cluster. VMs in one process still share one address
 space, allocator, native code image, and process-wide host facilities, so use
 separate OS processes or containers when crash, memory, or hostile-tenant
 isolation matters.
+
+## Run as a distributed node
+
+This section requires the default `beam` feature.
+
+`NamedVm` boots a VM under a node name, registers that name with EPMD, and
+accepts connections, so Erlang and Elixir nodes and other DREAM VMs can link,
+monitor, call, and send to its processes. `VmCluster` starts several named VMs
+in one process as a full mesh over a private EPMD, which suits development and
+tests:
+
+```rust
+use std::time::Duration;
+use dreamvm_native::prelude::*;
+use dreamvm_native::embed::{VmCluster, VmClusterConfig};
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let alpha = NodeName::parse("alpha@127.0.0.1")?;
+    let beta = NodeName::parse("beta@127.0.0.1")?;
+    let cluster = VmCluster::start(
+        VmClusterConfig::new("development-cookie")
+            .node(alpha.clone(), VmConfig::new())
+            .node(beta.clone(), VmConfig::new()),
+    )
+    .await?;
+
+    let a = cluster.member(&alpha).expect("declared member");
+    assert!(a.connected_nodes().contains(&beta));
+    let node: Atom = a
+        .node()
+        .eval("erlang", "node", Vec::<i64>::new(), Duration::from_secs(5))
+        .await?;
+    assert_eq!(node.as_str(), "alpha@127.0.0.1");
+
+    for (_name, outcome) in cluster.stop().await {
+        assert_eq!(outcome?, ShutdownOutcome::Drained);
+    }
+    Ok(())
+}
+```
+
+`VmCluster::start` returns once every member has connected to every other.
+The cluster's EPMD runs on the Tokio runtime that started it, for the
+cluster's life.
+
+A single node uses `NamedVm` with a `NamedNodeConfig`:
+
+```rust,no_run
+use dreamvm_native::prelude::*;
+use dreamvm_native::embed::{EpmdStrategy, NamedNodeConfig, NamedVm};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Joins the EPMD other nodes on this host use.
+    let vm = NamedVm::start_blocking(
+        VmConfig::new(),
+        NamedNodeConfig::new(NodeName::parse("app@127.0.0.1")?, "secret-cookie")
+            .epmd(EpmdStrategy::Auto, std::net::SocketAddr::from(([127, 0, 0, 1], 4369))),
+    )?;
+    println!("{} listening on {}", vm.name(), vm.listen_addr());
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+    Ok(())
+}
+```
+
+`EpmdStrategy::Auto` uses an EPMD already answering at the address and hosts
+one when none does; `Embedded` always hosts one and `External` only borrows.
+The node takes the incarnation number EPMD assigns. A name whose host part is
+dotted or an address is a long name (`-name`); otherwise it is short
+(`-sname`). `hidden(true)`, `net_ticktime`, `tls`, and `peer_cookie` match
+`erl -hidden`, `-kernel net_ticktime`, TLS distribution, and
+`erlang:set_cookie/2`. A start failure is a `NamedNodeError`: the VM's
+`BootError`, an `EpmdStartError`, or a `CoreNodeError` from the listener or
+the registration.
+
+`NamedVm::stop` ends distribution, closing the listener and peer connections
+and releasing the name, before the VM drains. BEAM code on a named VM sees
+`node()`, `nodes()`, and remote pids as on an `erl -name` node.
 
 ## Bound blocking process homes
 
@@ -672,8 +750,10 @@ Dropping `Vm` stops it without waiting for the drain. The final binary must use 
 
 ## Current limits
 
-- An embedded VM does not take part in distribution: it cannot connect to other
-  nodes, and VMs in one process do not form a cluster.
+- A plain `Vm` is not distributed; run it as a `NamedVm` to join other nodes.
+  On a named VM, BEAM code sends to and links with remote processes, and remote
+  nodes reach its Rust processes; Rust code's own sends to a pid or
+  `{Name, Node}` on another node are not routed yet.
 - A filesystem code path or minimal bundle starts no OTP application unless
   `start_application` names one.
 - Embedded application startup runs ordered `ensure_all_started` requests, not

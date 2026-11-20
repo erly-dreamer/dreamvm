@@ -16,12 +16,12 @@ use sdk::codec::{
     encode_to_bif_ctx,
 };
 use sdk::embed::{
-    AppKeysLoadError, ApplicationBundle, ApplicationBundleError, BeamBootErrorNodeExt,
-    BeamEnvironment, BeamEnvironmentError, BootError, BootExecError, ChildCommandInstallError,
-    ChildCommandPolicyError, EmbeddedApplication, EpmdOwnership, EpmdStartError, EpmdStrategy,
-    LimitError, LocalClusterConfig, LocalClusterStartError, NamedNodeBootError, NamedNodeConfig,
-    NativeImportTargets, NodeCoordError, RuntimeArchiveError, RuntimeBundle, RuntimeBundleError,
-    SchedulerRuntimeError, SchedulerTopology, SchedulerTopologyError, VmConfigNodeExt,
+    AppKeysLoadError, ApplicationBundle, ApplicationBundleError, BeamEnvironment,
+    BeamEnvironmentError, BootError, BootExecError, ChildCommandInstallError,
+    ChildCommandPolicyError, CoreNodeError, EmbeddedApplication, EpmdStartError, EpmdStrategy,
+    LimitError, NamedNodeConfig, NamedNodeError, NativeImportTargets, RuntimeArchiveError,
+    RuntimeBundle, RuntimeBundleError, SchedulerRuntimeError, SchedulerTopology,
+    SchedulerTopologyError, VmClusterConfig, VmClusterError,
 };
 use sdk::imports::{ImportError, beam_module};
 use sdk::introspection::{IntrospectionError, MemoryStats, ProcessSummary};
@@ -315,16 +315,14 @@ pub fn configure_library_dirs() -> VmConfig {
 }
 
 /// Embedded node identity is configurable through the one-dependency SDK.
-pub fn configure_named_node() -> VmConfig {
-    VmConfig::new().named_node(
-        NamedNodeConfig::new(
-            NodeName::parse("consumer@127.0.0.1").expect("valid node name"),
-            "consumer-cookie",
-        )
-        .epmd(
-            EpmdStrategy::External,
-            std::net::SocketAddr::from(([127, 0, 0, 1], 4369)),
-        ),
+pub fn configure_named_node() -> NamedNodeConfig {
+    NamedNodeConfig::new(
+        NodeName::parse("consumer@127.0.0.1").expect("valid node name"),
+        "consumer-cookie",
+    )
+    .epmd(
+        EpmdStrategy::External,
+        std::net::SocketAddr::from(([127, 0, 0, 1], 4369)),
     )
 }
 
@@ -344,8 +342,8 @@ pub fn trap_winch_fiber(fiber: &mut Fiber<'_>) -> Result<(), TrapSignalError> {
 }
 
 /// A full-mesh local cluster is configurable through the one-dependency SDK.
-pub fn configure_local_cluster() -> LocalClusterConfig {
-    LocalClusterConfig::new("consumer-cluster-cookie")
+pub fn configure_local_cluster() -> VmClusterConfig {
+    VmClusterConfig::new("consumer-cluster-cookie")
         .node(
             NodeName::parse("consumer_a@127.0.0.1").expect("valid node name"),
             VmConfig::new(),
@@ -356,45 +354,32 @@ pub fn configure_local_cluster() -> LocalClusterConfig {
         )
 }
 
-/// Distribution ownership returned by a running cluster stays inspectable
-/// without depending on the node implementation crate.
-pub fn classify_epmd_ownership(ownership: EpmdOwnership) -> &'static str {
-    match ownership {
-        EpmdOwnership::Embedded => "embedded",
-        EpmdOwnership::External => "external",
-    }
-}
-
 /// Retain the structured EPMD source behind cluster startup.
-pub fn local_cluster_epmd_source(error: &LocalClusterStartError) -> Option<&EpmdStartError> {
+pub fn local_cluster_epmd_source(error: &VmClusterError) -> Option<&EpmdStartError> {
     match error {
-        LocalClusterStartError::Epmd { source } => Some(source),
+        VmClusterError::Epmd(source) => Some(source),
         _ => None,
     }
 }
 
-/// Retain the coordinator source and endpoint context behind a failed mesh dial.
-pub fn local_cluster_connect_source(
-    error: &LocalClusterStartError,
-) -> Option<(&str, &str, &NodeCoordError)> {
+/// Keep the endpoints of a mesh connection that did not form.
+pub fn local_cluster_mesh_failure(error: &VmClusterError) -> Option<(&str, &str)> {
     match error {
-        LocalClusterStartError::Connect { from, to, source } => {
-            Some((from.as_str(), to.as_str(), source))
-        }
+        VmClusterError::Mesh { from, to } => Some((from.as_str(), to.as_str())),
         _ => None,
     }
 }
 
 /// Named-node EPMD and coordinator failures preserve their concrete sources.
-pub fn named_node_distribution_source(error: &NamedNodeBootError) -> &'static str {
+pub fn named_node_distribution_source(error: &NamedNodeError) -> &'static str {
     match error {
-        NamedNodeBootError::Epmd(source) => match source {
+        NamedNodeError::Epmd(source) => match source {
             EpmdStartError::Bind { .. } => "epmd_bind",
             EpmdStartError::LocalAddress { .. } => "epmd_local_address",
         },
-        NamedNodeBootError::Node(source) => match source {
-            NodeCoordError::ConnectFailed { .. } => "connect_failed",
-            NodeCoordError::NoConnection { .. } => "no_connection",
+        NamedNodeError::Node(source) => match source {
+            CoreNodeError::NotListening => "not_listening",
+            CoreNodeError::Epmd(_) => "epmd_registration",
             _ => "node",
         },
         _ => "other",
@@ -462,10 +447,7 @@ pub fn boot_script_source(error: &BootExecError) -> Option<&(dyn std::error::Err
     }
 }
 
-/// Prove a named-node boot failure is reachable by type from `Vm::start`'s
-/// error without a caller-side downcast (2026-07 contract review, decision 1).
-pub fn named_node_boot_source(error: &sdk::embed::BeamBootError) -> Option<&NamedNodeBootError> {
-    error.as_named_node_source()
+
 }
 
 /// Typed request carrying a sequence through the SDK service fixture.
@@ -1030,10 +1012,10 @@ pub fn assert_public_error_contracts() {
     assert_error::<IntrospectionError>();
     assert_error::<LimitError>();
     assert_error::<MfaParseError>();
-    assert_error::<LocalClusterStartError>();
+    assert_error::<VmClusterError>();
     assert_error::<NodeDestError>();
-    assert_error::<NodeCoordError>();
-    assert_error::<NamedNodeBootError>();
+    assert_error::<CoreNodeError>();
+    assert_error::<NamedNodeError>();
     assert_error::<ProcessEffectError>();
     assert_error::<RecvTimeout>();
     assert_error::<ResolveError>();
@@ -1358,8 +1340,7 @@ mod tests {
     };
     use sdk::codec::DecodeError;
     use sdk::embed::{
-        ApplicationBundle, BootError, EpmdOwnership, LocalClusterStartError, NamedNodeBootError,
-        NodeCoordError, RuntimeArchiveError, RuntimeBundle, SchedulerRuntimeError,
+        ApplicationBundle, BootError, RuntimeArchiveError, RuntimeBundle, SchedulerRuntimeError,
     };
     use sdk::imports::ImportError;
     use sdk::messaging::NodeDownReason;
@@ -1850,35 +1831,20 @@ mod tests {
 
     #[test]
     fn embedded_distribution_results_are_matchable_through_the_facade() {
-        assert_eq!(
-            crate::classify_epmd_ownership(EpmdOwnership::Embedded),
-            "embedded"
-        );
-        assert_eq!(
-            crate::classify_epmd_ownership(EpmdOwnership::External),
-            "external"
-        );
-
-        let cluster_error = LocalClusterStartError::Connect {
+        let cluster_error = VmClusterError::Mesh {
             from: NodeName::parse("a@127.0.0.1").expect("valid node name"),
             to: NodeName::parse("b@127.0.0.1").expect("valid node name"),
-            source: NodeCoordError::ConnectFailed {
-                peer: NodeName::parse("b@127.0.0.1").expect("valid node name"),
-                reason: "refused".to_owned(),
-            },
         };
-        let (from, to, source) = crate::local_cluster_connect_source(&cluster_error)
-            .expect("connect source remains visible");
-        assert_eq!((from, to), ("a@127.0.0.1", "b@127.0.0.1"));
-        assert!(matches!(
-            source,
-            NodeCoordError::ConnectFailed { peer, reason }
-                if peer.as_str() == "b@127.0.0.1" && reason == "refused"
-        ));
+        assert_eq!(
+            crate::local_cluster_mesh_failure(&cluster_error),
+            Some(("a@127.0.0.1", "b@127.0.0.1"))
+        );
+        let named = NamedNodeError::Node(CoreNodeError::NotListening);
+        assert_eq!(crate::named_node_distribution_source(&named), "not_listening");
         assert!(
-            cluster_error
+            named
                 .source()
-                .is_some_and(|error| error.is::<NodeCoordError>())
+                .is_some_and(|error| error.is::<CoreNodeError>())
         );
     }
 

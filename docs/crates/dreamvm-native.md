@@ -92,7 +92,10 @@ home:
   `NativeImportTargets` sources, scheduler topology, `ProcessLimit`,
   `AtomLimit`, `LimitError`, `BeamEnvironment`,
   child-command policy, and (with `beam`) the runtime and application bundle
-  types.
+  types plus distributed embedding: `NamedVm`, `NamedNodeConfig`,
+  `NamedNodeError`, `VmCluster`, `VmClusterConfig`, `VmClusterError`,
+  `EpmdStrategy`, `EpmdStartError`, `CoreNodeError`, and `CoreTlsConfig`
+  from `dreamvm-node`.
 - `embed::core`: the lower `CoreVm` owner, its config and builder, and (with
   `beam`) `CoreSimVm`.
 - `bif` (with `beam`): `#[bif]`, `bif_module!`, `BifCtx`, `BifVal`, `BifRet`,
@@ -191,10 +194,9 @@ These capabilities had public facade API before the core runtime cutover and
 have no host-runtime owner now. They stay absent rather than returning through
 a legacy crate:
 
-- `ThreadCtx::apply` and apply from a typed-service callback;
 - `send_owned` for consumed `OwnedTerm` messages;
-- OTP application start (`VmConfig::start_application`) and local-cluster
-  composition;
+- Rust-side sends to a remote pid or `{Name, Node}` from a named VM, which
+  host-runtime's local destination resolution does not route yet;
 - process-count and heap-word totals in `MemoryStats`, which now reports
   host-process-wide live bytes per allocation category.
 

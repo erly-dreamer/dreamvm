@@ -16,6 +16,7 @@ beam = [
     "native-processes",
     "dep:dreamvm-bif-macro",
     "dep:dreamvm-core-code",
+    "dep:dreamvm-node",
     "dreamvm-host-runtime/beam",
 ]
 
@@ -36,6 +37,8 @@ dreamvm-bif-macro = { path = "../dreamvm-bif-macro", optional = true }
 dreamvm-resources = { path = "../dreamvm-resources" }
 # The VM owner, process homes, typed services, and supervision.
 dreamvm-host-runtime = { path = "../dreamvm-host-runtime", default-features = false }
+# Named-node and local-cluster embedding over Erlang distribution (with `beam`).
+dreamvm-node = { path = "../dreamvm-node", optional = true }
 # The scheduler-fiber destination, deadline, and multi-call vocabulary.
 dreamvm-fiber = { path = "../dreamvm-fiber" }
 # Link-time metadata for unchanged NIF wrapper packages. The public facade

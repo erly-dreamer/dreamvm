@@ -420,7 +420,23 @@ pub mod embed {
     //! whose accessors return the typed source, such as a [`BootExecError`]
     //! or the [`NativeImportTargets`] a loaded module is missing.
     //!
+    //! ## Run as a distributed node
+    //!
+    //! With the `beam` feature, `NamedVm` boots a VM under a node name such as
+    //! `app@127.0.0.1`, registers it with EPMD, and accepts connections from
+    //! Erlang and Elixir nodes and other DREAM VMs. `NamedNodeConfig` sets the
+    //! cookie, EPMD, listener, visibility, tick time, and TLS. `VmCluster` runs
+    //! several named VMs in one process as a full mesh over a private EPMD,
+    //! for development and tests. Stop either with its own `stop`, which ends
+    //! distribution before draining the VM.
+    //!
     //! [`core`] holds the lower VM owner that [`Vm`] is built on.
+    #[cfg(feature = "beam")]
+    pub use dreamvm_node::embedded::{
+        NamedNodeConfig, NamedNodeError, NamedVm, VmCluster, VmClusterConfig, VmClusterError,
+    };
+    #[cfg(feature = "beam")]
+    pub use dreamvm_node::{CoreNodeError, CoreTlsConfig, EpmdStartError, EpmdStrategy};
     /// Why the `kernel` application's keys could not be loaded, from
     /// [`BeamBootError::as_kernel_application_source`].
     #[cfg(feature = "beam")]

@@ -1785,6 +1785,7 @@ dependencies = [
  "dreamvm-host-runtime",
  "dreamvm-nif",
  "dreamvm-nif-derive",
+ "dreamvm-node",
  "dreamvm-resources",
  "dreamvm-test-fixtures",
  "erly-symbols",
