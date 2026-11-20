@@ -835,6 +835,17 @@ pub struct OutboundMsg {
     pub payload: RawWord,
 }
 
+/// A `gc_{minor,major}_{start,end}` trace event a collection recorded: the
+/// tracer, its flags, the event tag atom, and the `Info` values in the order the
+/// tracing code lists their keys.
+#[derive(Clone, Copy, Debug)]
+pub struct PendingGcTrace {
+    pub tracer: RawWord,
+    pub trace_flags: u32,
+    pub tag: u32,
+    pub info: [u64; 12],
+}
+
 /// A monitor held by the observing process.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OriginMonitor {
@@ -1313,6 +1324,8 @@ pub struct ColdSuspendedState {
     /// `process_flag(message_queue_data, off_heap)`.
     pub off_heap_message_queue: bool,
     pub min_heap_size: u64,
+    /// `process_flag(fullsweep_after, N)`; `None` follows the VM default.
+    pub fullsweep_after: Option<u32>,
     pub min_bin_vheap_size: u64,
     pub hibernated: bool,
     pub suspended_continuations: Vec<SuspendedContinuation, OriginAlloc<Processes>>,
@@ -1335,6 +1348,9 @@ pub struct ColdSuspendedState {
     pub prio_monitors: Vec<u64, OriginAlloc<Processes>>,
     /// Dynamic trace sessions tracing this process.
     pub session_tracers: Vec<SessionTracer, OriginAlloc<Processes>>,
+    /// Garbage-collection trace events recorded during this turn's collections,
+    /// sent with the turn's other signals.
+    pub pending_gc_traces: Vec<PendingGcTrace, OriginAlloc<Processes>>,
     /// The process whose `process_info` reply this process is parked on.
     pub process_info_wait: Option<RawWord>,
     /// That reply, once it arrives, for the re-run call to take.
@@ -1370,6 +1386,7 @@ impl ColdSuspendedState {
                 max_heap: kernel::MaxHeapSize::DEFAULT,
                 off_heap_message_queue: false,
                 min_heap_size: 233,
+                fullsweep_after: None,
                 min_bin_vheap_size: 46_422,
                 hibernated: false,
                 suspended_continuations: Vec::new_in(OriginAlloc::new()),
@@ -1387,6 +1404,7 @@ impl ColdSuspendedState {
                 prio_links: Vec::new_in(OriginAlloc::new()),
                 prio_monitors: Vec::new_in(OriginAlloc::new()),
                 session_tracers: Vec::new_in(OriginAlloc::new()),
+                pending_gc_traces: Vec::new_in(OriginAlloc::new()),
                 process_info_wait: None,
                 process_info_reply: None,
                 suspendees: Vec::new_in(OriginAlloc::new()),

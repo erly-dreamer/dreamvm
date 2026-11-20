@@ -18,8 +18,8 @@ use dreamvm_core_heap::RegionOwner;
 use dreamvm_core_heap::ets_full::CompiledTraceMatchSpec;
 use dreamvm_core_heap::region::ensure_proc_vec_space;
 use dreamvm_core_word::{
-    ATOM_BADARG, ATOM_ERROR, ATOM_FALSE, ATOM_OK, ATOM_TRUE, ATOM_UNDEF, ATOM_UNDEFINED, AtomTable,
-    RawWord, SPACE_YOUNG, TAG_TUPLE,
+    ATOM_BADARG, ATOM_ERROR, ATOM_FALSE, ATOM_OK, ATOM_TRUE, ATOM_UNDEFINED, AtomTable, RawWord,
+    SPACE_YOUNG, TAG_CONS, TAG_TUPLE,
 };
 
 use crate::beam_ops::{
@@ -186,62 +186,105 @@ pub fn emit_proc_trace_event(
     }
 }
 
-/// Runs `gc_fn(env)` wrapped with `gc_minor_start`/`gc_minor_end` (or `gc_major_start`/`gc_major_end`)
-/// trace messages when `TF_GARBAGE_COLLECTION` is active and `tracer != Self`.
+/// Runs `gc_fn(env)`, an explicit collection, and queues the GC trace events it
+/// recorded with this turn's other events.
 pub fn run_gc_with_trace(
     env: &mut InterpTurnEnv<'_, '_>,
     kctx: Option<&mut KernelTurnCtx<'_>>,
-    is_major: bool,
     gc_fn: impl FnOnce(&mut InterpTurnEnv<'_, '_>),
 ) {
-    let tracers = if kctx.is_some() {
-        own_tracers(env, actor_trace_flags::TF_GARBAGE_COLLECTION)
-    } else {
-        Vec::new()
-    };
-    let (Some(kc), Some(atoms), false) = (kctx, env.atoms, tracers.is_empty()) else {
-        gc_fn(env);
+    gc_fn(env);
+    if let (Some(kc), Some(atoms), Some(cold)) = (kctx, env.atoms, env.cold_suspended.as_mut()) {
+        for (tracer, payload) in take_gc_traces(cold, atoms, kc.dir, env.self_pid) {
+            kc.events
+                .push(KernelTurnEvent::TraceDeliver { tracer, payload });
+        }
+    }
+}
+
+/// The `(flags, tracer)` of each session tracing this process's collections.
+pub(crate) fn gc_tracers(env: &InterpTurnEnv<'_, '_>) -> Vec<(u32, RawWord)> {
+    own_tracers(env, actor_trace_flags::TF_GARBAGE_COLLECTION)
+        .into_iter()
+        .map(|(_, flags, tracer)| (flags, tracer))
+        .collect()
+}
+
+/// Records a `gc_*` trace event for each of `tracers`. Its `Info` is
+/// `[{wordsize, WordSize} | process_info(Pid, garbage_collection_info)]`, as
+/// `trace_gc` (erl_trace.c) builds it; `word_size` is the words the collection
+/// was asked to make room for at a start, and the words it freed at an end.
+pub(crate) fn record_gc_trace(
+    env: &mut InterpTurnEnv<'_, '_>,
+    tracers: &[(u32, RawWord)],
+    tag: &str,
+    word_size: usize,
+) {
+    let Some(atoms) = env.atoms else {
         return;
     };
-    let start_tag = RawWord::atom(atoms.intern(if is_major {
-        "gc_major_start"
-    } else {
-        "gc_minor_start"
-    }));
-    for &(_, tflags, tracer_pid) in &tracers {
-        let start_det = build_trace_detached_on_owner(
-            env.heap,
-            atoms,
-            kc.dir,
-            env.self_pid,
-            tflags,
-            &[start_tag, RawWord::nil()],
-        );
-        kc.events.push(KernelTurnEvent::TraceDeliver {
-            tracer: tracer_pid,
-            payload: start_det,
-        });
+    let stack_words = env.saved_words.len() + env.call_frames.len();
+    let mut info = [0u64; 12];
+    info[0] = word_size as u64;
+    for (slot, value) in info[1..]
+        .iter_mut()
+        .zip(crate::emulator_log::gc_info_values(env.heap, stack_words))
+    {
+        *slot = value as u64;
     }
-    gc_fn(env);
-    let end_tag = RawWord::atom(atoms.intern(if is_major {
-        "gc_major_end"
-    } else {
-        "gc_minor_end"
-    }));
-    for &(_, tflags, tracer_pid) in &tracers {
-        let end_det = build_trace_detached_on_owner(
-            env.heap,
-            atoms,
-            kc.dir,
-            env.self_pid,
-            tflags,
-            &[end_tag, RawWord::nil()],
-        );
-        kc.events.push(KernelTurnEvent::TraceDeliver {
-            tracer: tracer_pid,
-            payload: end_det,
-        });
+    let tag = atoms.intern(tag);
+    let cold = ensure_cold_state(env.cold_suspended);
+    for &(trace_flags, tracer) in tracers {
+        cold.pending_gc_traces
+            .push(dreamvm_core_actor::PendingGcTrace {
+                tracer,
+                trace_flags,
+                tag,
+                info,
+            });
     }
+}
+
+/// Builds the GC trace messages `cold` has recorded, emptying its queue.
+pub fn take_gc_traces(
+    cold: &mut dreamvm_core_actor::ColdSuspendedState,
+    atoms: &AtomTable,
+    dir: &dreamvm_core_actor::PidSlotDirectory,
+    tracee: RawWord,
+) -> Vec<(RawWord, DetachedTerm)> {
+    if cold.pending_gc_traces.is_empty() {
+        return Vec::new();
+    }
+    let mut scratch = RegionOwner::with_capacity(64, 0);
+    let mut out = Vec::with_capacity(cold.pending_gc_traces.len());
+    let pending: Vec<_> = cold.pending_gc_traces.iter().copied().collect();
+    cold.pending_gc_traces.clear();
+    for ev in pending {
+        let keys = core::iter::once("wordsize").chain(crate::emulator_log::GC_INFO_KEYS);
+        let pairs: Vec<(u32, u64)> = keys.map(|k| atoms.intern(k)).zip(ev.info).collect();
+        ensure_proc_vec_space(&mut scratch.young, scratch.young_top, pairs.len() * 5);
+        let mut list = RawWord::nil();
+        for &(key, value) in pairs.iter().rev() {
+            let top = scratch.young_top;
+            scratch.young[top] = RawWord::tuple_header(2);
+            scratch.young[top + 1] = RawWord::atom(key);
+            scratch.young[top + 2] = RawWord::small(i64::try_from(value).unwrap_or(i64::MAX));
+            scratch.young[top + 3] = RawWord::direct(TAG_TUPLE, SPACE_YOUNG, top);
+            scratch.young[top + 4] = list;
+            scratch.young_top = top + 5;
+            list = RawWord::direct(TAG_CONS, SPACE_YOUNG, top + 3);
+        }
+        let payload = build_trace_detached_on_owner(
+            &mut scratch,
+            atoms,
+            dir,
+            tracee,
+            ev.trace_flags,
+            &[RawWord::atom(ev.tag), list],
+        );
+        out.push((ev.tracer, payload));
+    }
+    out
 }
 
 /// Counts a call of `(m, f, a)` against its `call_count` breakpoint. OTP's
@@ -1291,7 +1334,7 @@ pub fn try_eval_trace_or_reg_bif<'code>(
                 .and_then(|a| mode.as_atom().and_then(|id| a.resolve(id)))
                 .as_deref()
                 != Some("minor");
-            run_gc_with_trace(env, Some(kctx), is_major, |e| {
+            run_gc_with_trace(env, Some(kctx), |e| {
                 e.live_x_regs().fill(RawWord::nil());
                 if is_major {
                     gc_turn_roots_full(e, 0, true);
@@ -2158,6 +2201,27 @@ fn eval_trace_info(
             })
             .flatten()
     {
+        // `trace_info_func` (erl_bif_trace.c) rejects any other item before it
+        // looks the function up.
+        if !matches!(
+            item_name.as_str(),
+            "traced"
+                | "match_spec"
+                | "meta"
+                | "meta_match_spec"
+                | "call_count"
+                | "call_time"
+                | "call_memory"
+                | "all"
+        ) {
+            return Err(raise_beam_error(
+                env,
+                pc,
+                reds,
+                ATOM_ERROR,
+                RawWord::atom(ATOM_BADARG),
+            ));
+        }
         let Some((traced_opt, has_ms)) = cs.trace_pattern_info(m, f, a) else {
             return Ok(alloc_tuple_gc(env, &[item, RawWord::atom(ATOM_UNDEFINED)]));
         };

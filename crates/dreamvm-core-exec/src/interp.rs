@@ -1905,8 +1905,20 @@ fn gc_turn_roots_impl(
         return;
     }
 
-    // Microstate accounting counts the collection as `gc` time of this turn.
-    let msacc_since = dreamvm_core_actor::kernel::msacc_turn::armed().then(std::time::Instant::now);
+    // After `fullsweep_after` minor collections the next one is a full sweep
+    // (`GEN_GCS(p) >= MAX_GEN_GCS(p)` in erl_gc.c).
+    let full_gc = full_gc || env.heap.minor_gc_count as usize >= fullsweep_after(env);
+    let gc_tracers = crate::trace_ops::gc_tracers(env);
+    let (start_tag, end_tag) = if full_gc {
+        ("gc_major_start", "gc_major_end")
+    } else {
+        ("gc_minor_start", "gc_minor_end")
+    };
+    let words_before = env.heap.young_top + env.heap.old_top;
+    if !gc_tracers.is_empty() {
+        crate::trace_ops::record_gc_trace(env, &gc_tracers, start_tag, min_free_after);
+    }
+
     let window = env.x_window.min(MAX_X_REGS);
     let mut roots = Vec::with_capacity(window + env.saved_words.len() + 16);
     roots.extend_from_slice(&env.regs[..window]);
@@ -1977,9 +1989,25 @@ fn gc_turn_roots_impl(
         let next_cap = next_otp_heap_size(needed);
         env.heap.young.resize(next_cap, RawWord(0));
     }
-    if let Some(since) = msacc_since {
-        dreamvm_core_actor::kernel::msacc_turn::record_gc(since.elapsed());
+    if !gc_tracers.is_empty() {
+        let reclaimed = words_before.saturating_sub(env.heap.young_top + env.heap.old_top);
+        crate::trace_ops::record_gc_trace(env, &gc_tracers, end_tag, reclaimed);
     }
+}
+
+/// This process's `fullsweep_after` setting.
+pub(crate) fn fullsweep_after(env: &InterpTurnEnv<'_, '_>) -> usize {
+    env.cold_suspended
+        .as_ref()
+        .and_then(|c| c.fullsweep_after)
+        .map(|n| n as usize)
+        .or_else(|| {
+            env.code_server.map(|cs| {
+                cs.fullsweep_after
+                    .load(core::sync::atomic::Ordering::Acquire)
+            })
+        })
+        .unwrap_or(65_535)
 }
 
 fn alloc_cons_post_gc(heap: &mut RegionOwner, head: RawWord, tail: RawWord) -> RawWord {

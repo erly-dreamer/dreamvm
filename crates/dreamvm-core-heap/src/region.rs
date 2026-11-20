@@ -1523,7 +1523,8 @@ impl RegionOwner {
         self.bin_vheap_young = surviving_vheap_young;
         self.bin_vheap_old = 0;
         self.needs_gc = false;
-        self.minor_gc_count = self.minor_gc_count.saturating_add(1);
+        // A full sweep restarts the generational count (`GEN_GCS(p) = 0` in erl_gc.c).
+        self.minor_gc_count = 0;
         stats
     }
 

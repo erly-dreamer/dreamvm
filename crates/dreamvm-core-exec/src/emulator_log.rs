@@ -88,6 +88,40 @@ Message Queue Len:  ~p~n     GC Info:            ~p~n     Stacktrace:         ~p
 ///
 /// The process is reported without a node name, as on a node that is not
 /// alive. Its stacktrace is reported empty.
+/// The keys of `process_info(_, garbage_collection_info)`, in the order
+/// `erts_process_gc_info` (erl_gc.c) lists them.
+pub(crate) const GC_INFO_KEYS: [&str; 11] = [
+    "old_heap_block_size",
+    "heap_block_size",
+    "mbuf_size",
+    "recent_size",
+    "stack_size",
+    "old_heap_size",
+    "heap_size",
+    "bin_vheap_size",
+    "bin_vheap_block_size",
+    "bin_old_vheap_size",
+    "bin_old_vheap_block_size",
+];
+
+/// The [`GC_INFO_KEYS`] values for `heap` with `stack_words` on the stack.
+pub(crate) fn gc_info_values(heap: &RegionOwner, stack_words: usize) -> [usize; 11] {
+    let bin_words = |bytes: usize| bytes / core::mem::size_of::<RawWord>();
+    [
+        heap.old.len(),
+        heap.young.len(),
+        0,
+        heap.young_mature_limit,
+        stack_words,
+        heap.old_top,
+        heap.young_top,
+        bin_words(heap.bin_vheap_young),
+        bin_words(heap.bin_vheap_limit),
+        bin_words(heap.bin_vheap_old),
+        bin_words(heap.bin_vheap_limit),
+    ]
+}
+
 pub(crate) fn max_heap_size_report(
     actor: &Actor,
     setting: MaxHeapSize,
@@ -100,27 +134,15 @@ pub(crate) fn max_heap_size_report(
         _ => 0,
     };
     let total = max_heap_total_words(heap, stack_words);
-    let bin_words = |bytes: usize| bytes / core::mem::size_of::<RawWord>();
-    let gc_info = [
-        ("old_heap_block_size", heap.old.len()),
-        ("heap_block_size", heap.young.len()),
-        ("mbuf_size", 0),
-        ("recent_size", heap.young_mature_limit),
-        ("stack_size", stack_words),
-        ("old_heap_size", heap.old_top),
-        ("heap_size", heap.young_top),
-        ("bin_vheap_size", bin_words(heap.bin_vheap_young)),
-        ("bin_vheap_block_size", bin_words(heap.bin_vheap_limit)),
-        ("bin_old_vheap_size", bin_words(heap.bin_vheap_old)),
-        ("bin_old_vheap_block_size", bin_words(heap.bin_vheap_limit)),
-    ];
+    let gc_info = GC_INFO_KEYS
+        .into_iter()
+        .zip(gc_info_values(heap, stack_words));
     let small = |n: usize| RawWord::small(i64::try_from(n).unwrap_or(i64::MAX));
     let flag = |b: bool| RawWord::atom(if b { ATOM_TRUE } else { ATOM_FALSE });
 
     let mut s = Scratch::new();
     let info: Vec<RawWord> = gc_info
-        .iter()
-        .map(|&(key, value)| s.tuple(&[RawWord::atom(atoms.intern(key)), small(value)]))
+        .map(|(key, value)| s.tuple(&[RawWord::atom(atoms.intern(key)), small(value)]))
         .collect();
     let info = s.list(&info);
     let queue_len = actor.exec.mailbox.unread_len(actor.hot.msg_head);

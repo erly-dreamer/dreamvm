@@ -5008,7 +5008,7 @@ fn eval_process_flag(
             Ok(RawWord::atom(ATOM_FALSE))
         }
         "fullsweep_after" => {
-            if val_w.as_small().filter(|&n| n >= 0).is_none() {
+            let Some(n) = val_w.as_small().and_then(|n| u32::try_from(n).ok()) else {
                 return Err(raise_beam_error(
                     env,
                     pc,
@@ -5016,8 +5016,10 @@ fn eval_process_flag(
                     ATOM_ERROR,
                     RawWord::atom(ATOM_BADARG),
                 ));
-            }
-            Ok(RawWord::small(65_535))
+            };
+            let prev = crate::interp::fullsweep_after(env);
+            ensure_cold_state(env.cold_suspended).fullsweep_after = Some(n);
+            Ok(RawWord::small(prev as i64))
         }
         _ => Err(raise_beam_error(
             env,
@@ -5327,7 +5329,10 @@ fn eval_one_process_info_item(
                 let entries = [
                     (atoms.intern("min_bin_vheap_size"), min_bv),
                     (atoms.intern("min_heap_size"), min_h),
-                    (atoms.intern("fullsweep_after"), 65535),
+                    (
+                        atoms.intern("fullsweep_after"),
+                        crate::interp::fullsweep_after(env) as i64,
+                    ),
                     (atoms.intern("minor_gcs"), env.heap.minor_gc_count as i64),
                 ];
                 let max_heap = env
@@ -5444,6 +5449,28 @@ fn eval_one_process_info_item(
                 list
             }
             "suspending" => RawWord::nil(),
+            "garbage_collection_info" => {
+                let stack_words = env.saved_words.len() + env.call_frames.len();
+                let values = crate::emulator_log::gc_info_values(env.heap, stack_words);
+                let mut list = RawWord::nil();
+                for (key, value) in crate::emulator_log::GC_INFO_KEYS
+                    .into_iter()
+                    .zip(values)
+                    .rev()
+                {
+                    env.saved_words.push(list);
+                    let pair = alloc_tuple_gc(
+                        env,
+                        &[
+                            RawWord::atom(atoms.intern(key)),
+                            RawWord::small(value as i64),
+                        ],
+                    );
+                    let tail = env.saved_words.pop().unwrap_or(RawWord::nil());
+                    list = alloc_cons_gc(env, pair, tail);
+                }
+                list
+            }
             "status" => RawWord::atom(atoms.intern(self_status)),
             "initial_call" => {
                 if let Some(f) = env.module.function_containing_pc(pc as u32) {
@@ -7139,6 +7166,25 @@ impl SchedulerShard {
                 );
             }
             self.outbox = legacy_msgs;
+        }
+
+        // The turn's collections went first; their trace events precede its others.
+        let gc_traces = match self.slots.get_mut(slot_idx as usize) {
+            Some(Some(actor)) => actor
+                .exec
+                .cold_suspended
+                .as_mut()
+                .map_or_else(Vec::new, |cold| {
+                    crate::trace_ops::take_gc_traces(cold, &self.atoms, &self.dir, pid)
+                }),
+            _ => Vec::new(),
+        };
+        for (tracer, payload) in gc_traces {
+            self.dispatch_turn_event(
+                slot_idx,
+                pid,
+                KernelTurnEvent::TraceDeliver { tracer, payload },
+            );
         }
 
         // Flush ordered `KernelTurnEvent`s BEFORE actor exit signals so causal FIFO holds!
