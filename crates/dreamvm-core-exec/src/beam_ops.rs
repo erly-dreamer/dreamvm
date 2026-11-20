@@ -3171,6 +3171,51 @@ fn exec_call_fun_impl<'code>(
     if (flags & CLOSURE_FLAG_HAS_MOD_ID) != 0 {
         let mod_id = packed as u32;
         let Some(target_mod) = env.code_server.and_then(|cs| cs.get_by_id(mod_id)) else {
+            // ERTS sends a call into purged fun code to `error_handler:undefined_lambda/3`,
+            // which reloads the module or raises `undef`. A module that has current code
+            // gives `badfun`: `apply/2` does not call the handler again for a missing fun.
+            let unloaded = env.code_server.and_then(|cs| {
+                cs.module_atom_of_id(mod_id)
+                    .filter(|&m| cs.active_id_of(m).is_none())
+            });
+            if let (Some(mod_atom), Some(atoms)) = (unloaded, env.atoms) {
+                // The process's `error_handler` flag names the module, as in ERTS.
+                let handler = env
+                    .cold_suspended
+                    .as_ref()
+                    .and_then(|c| c.error_handler)
+                    .unwrap_or_else(|| atoms.intern("error_handler"));
+                let lambda = atoms.intern("undefined_lambda");
+                let saved_n = (call_arity as usize).max(4);
+                let prev_regs = ArgRegs::copy_of(&env.regs[..saved_n]);
+                env.saved_words.push(fun_word);
+                let args_list = build_args_list(env, call_arity as usize);
+                let fun_word = env.saved_words.pop().unwrap_or(fun_word);
+                env.reserve_x_regs(3);
+                env.regs[0] = RawWord::atom(mod_atom);
+                env.regs[1] = fun_word;
+                env.regs[2] = args_list;
+                let saved_tail = tail_dealloc.map(|drop_w| {
+                    let keep = env.saved_words.len().saturating_sub(drop_w);
+                    let tail = env.saved_words[keep..].to_vec();
+                    env.saved_words.truncate(keep);
+                    is_tail = true;
+                    tail
+                });
+                let res = dispatch_mfa_dynamic_with_kernel(
+                    env, pc, reds, handler, lambda, 3, is_tail, kctx,
+                );
+                if let Err(out) = &res
+                    && out.kind == dreamvm_core_actor::TurnKind::Trap
+                    && dreamvm_core_code::unpack_halt_trap_payload(out.payload).is_none()
+                {
+                    if let Some(tail) = saved_tail {
+                        env.saved_words.extend_from_slice(&tail);
+                    }
+                    env.regs[..saved_n].copy_from_slice(prev_regs.as_slice());
+                }
+                return res;
+            }
             let reason = alloc_tuple_gc(env, &[RawWord::atom(ATOM_BADFUN), fun_word]);
             return raise_beam_error(env, pc, *reds, ATOM_ERROR, reason).map(Some);
         };

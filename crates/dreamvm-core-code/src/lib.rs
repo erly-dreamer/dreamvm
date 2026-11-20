@@ -2109,6 +2109,8 @@ pub struct CodeServer {
     view_stamp: u64,
     slots: HashMap<u32, ModuleGenerationSlot>,
     modules_by_id: Vec<Option<Arc<CodeModule>>>,
+    /// The module each id was allocated for; it survives the id's purge.
+    module_atoms_by_id: Vec<u32>,
     pending_on_load_count: usize,
     global_lit_words: Vec<RawWord>,
     global_lit_arc: Arc<[RawWord]>,
@@ -2152,6 +2154,7 @@ impl CodeServer {
             view_stamp: NEXT_CS_VIEW_STAMP.fetch_add(1, Ordering::Relaxed),
             slots: HashMap::new(),
             modules_by_id: Vec::new(),
+            module_atoms_by_id: Vec::new(),
             pending_on_load_count: 0,
             global_lit_words,
             global_lit_arc,
@@ -2761,6 +2764,11 @@ impl CodeServer {
         out
     }
 
+    /// The module a generation id belongs to, also after that generation was purged.
+    pub fn module_atom_of_id(&self, mod_id: u32) -> Option<u32> {
+        self.module_atoms_by_id.get(mod_id as usize).copied()
+    }
+
     pub fn get_old(&self, name_atom: u32) -> Option<&Arc<CodeModule>> {
         self.slots
             .get(&name_atom)
@@ -2902,6 +2910,7 @@ impl CodeServer {
 
         let arc_mod = Arc::new(module);
         self.modules_by_id.push(Some(Arc::clone(&arc_mod)));
+        self.module_atoms_by_id.push(name_atom);
         self.view_stamp = NEXT_CS_VIEW_STAMP.fetch_add(1, Ordering::Relaxed);
         if let Some(ge) = self.shared.mod_gen_epochs.get(mod_id as usize) {
             ge.store(0, Ordering::Release);
