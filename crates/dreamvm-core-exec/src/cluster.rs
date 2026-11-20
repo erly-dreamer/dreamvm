@@ -97,6 +97,11 @@ pub enum KernelTurnEvent {
         reason: DetachedTerm,
         direct_kill: bool,
     },
+    PortExit {
+        target: RawWord,
+        port: RawWord,
+        reason: DetachedTerm,
+    },
 }
 
 /// Active multi-scheduler turn hooks threaded into `run_turn_with_kernel`.
@@ -171,6 +176,76 @@ fn external_id_kind_of(heap: &RegionOwner, w: RawWord) -> Option<u8> {
     .flatten()
 }
 
+fn send_to_port_or_badsig(
+    env: &mut InterpTurnEnv<'_, '_>,
+    kctx: &mut KernelTurnCtx<'_>,
+    port: RawWord,
+    msg: RawWord,
+) {
+    let (Some(subs), Some(atoms)) = (kctx.dir.subsystems(), env.atoms) else {
+        return;
+    };
+    let Some(port_owner) = subs.port_connected_owner(port) else {
+        return;
+    };
+    let decoded = env
+        .heap
+        .with_turn_read(msg, |read, bw| {
+            if read.tuple_arity(bw)? != 2 {
+                return None;
+            }
+            let owner = read.tuple_element_1based(bw, 1)?.raw();
+            let cmd = read.tuple_element_1based(bw, 2)?.raw();
+            Some((owner, cmd))
+        })
+        .flatten();
+    let mut handled_valid = false;
+    if let Some((owner, cmd_w)) = decoded
+        && owner == port_owner
+    {
+        if cmd_w.as_atom().and_then(|a| atoms.resolve(a)).as_deref() == Some("close") {
+            let _ = subs.port_close(port, owner, true);
+            handled_valid = true;
+        } else if let Some((tag_a, arg_w)) = env
+            .heap
+            .with_turn_read(cmd_w, |read, bw| {
+                if read.tuple_arity(bw)? != 2 {
+                    return None;
+                }
+                Some((
+                    read.tuple_element_1based(bw, 1)?.raw().as_atom()?,
+                    read.tuple_element_1based(bw, 2)?.raw(),
+                ))
+            })
+            .flatten()
+        {
+            match atoms.resolve(tag_a).as_deref() {
+                Some("command") => {
+                    if let Some(bytes) = crate::beam_ops::collect_iodata_turn(env.heap, arg_w)
+                        && subs.port_command(port, owner, &bytes, 0).is_ok()
+                    {
+                        handled_valid = true;
+                    }
+                }
+                Some("connect") => {
+                    if subs.port_connect(port, owner, arg_w, true).is_ok() {
+                        handled_valid = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if !handled_valid {
+        let badsig = DetachedTerm::immediate(RawWord::atom(atoms.intern("badsig")));
+        kctx.events.push(KernelTurnEvent::PortExit {
+            target: port_owner,
+            port,
+            reason: badsig,
+        });
+    }
+}
+
 pub fn emit_beam_send_with_opts(
     env: &mut InterpTurnEnv<'_, '_>,
     kctx: Option<&mut KernelTurnCtx<'_>>,
@@ -210,19 +285,23 @@ pub fn emit_beam_send_with_opts(
         return Ok("ok");
     }
     if let Some(a_id) = dst.as_atom() {
-        let Some(reg_pid) = kctx.dir.whereis_name(a_id) else {
+        let Some(reg_target) = kctx.dir.whereis_name(a_id) else {
             return Err(ATOM_BADARG);
         };
-        let seq_token = crate::trace_ops::prepare_seq_send(env, kctx, reg_pid, msg);
+        if reg_target.as_port().is_some() {
+            send_to_port_or_badsig(env, kctx, reg_target, msg);
+            return Ok("ok");
+        }
+        let seq_token = crate::trace_ops::prepare_seq_send(env, kctx, reg_target, msg);
         let det = DetachedTerm::from_owner(env.heap, msg);
         kctx.events.push(match seq_token {
             Some(tok) => KernelTurnEvent::TracedSend {
-                target: reg_pid,
+                target: reg_target,
                 payload: det,
                 seq_token: tok,
             },
             None => KernelTurnEvent::Send {
-                target: reg_pid,
+                target: reg_target,
                 payload: det,
             },
         });
@@ -250,54 +329,7 @@ pub fn emit_beam_send_with_opts(
         return Ok("ok");
     }
     if dst.as_port().is_some() {
-        if let Some(subs) = kctx.dir.subsystems()
-            && let Some(atoms) = env.atoms
-        {
-            let decoded = env
-                .heap
-                .with_turn_read(msg, |read, bw| {
-                    if read.tuple_arity(bw)? != 2 {
-                        return None;
-                    }
-                    let owner = read.tuple_element_1based(bw, 1)?.raw();
-                    let cmd = read.tuple_element_1based(bw, 2)?.raw();
-                    Some((owner, cmd))
-                })
-                .flatten();
-            if let Some((owner, cmd_w)) = decoded
-                && owner == env.self_pid
-            {
-                if cmd_w.as_atom().and_then(|a| atoms.resolve(a)).as_deref() == Some("close") {
-                    let _ = subs.port_close(dst, env.self_pid, true);
-                } else if let Some((tag_a, arg_w)) = env
-                    .heap
-                    .with_turn_read(cmd_w, |read, bw| {
-                        if read.tuple_arity(bw)? != 2 {
-                            return None;
-                        }
-                        Some((
-                            read.tuple_element_1based(bw, 1)?.raw().as_atom()?,
-                            read.tuple_element_1based(bw, 2)?.raw(),
-                        ))
-                    })
-                    .flatten()
-                {
-                    match atoms.resolve(tag_a).as_deref() {
-                        Some("command") => {
-                            if let Some(bytes) =
-                                crate::beam_ops::collect_iodata_turn(env.heap, arg_w)
-                            {
-                                let _ = subs.port_command(dst, env.self_pid, &bytes, 0);
-                            }
-                        }
-                        Some("connect") => {
-                            let _ = subs.port_connect(dst, env.self_pid, arg_w, true);
-                        }
-                        _ => {}
-                    }
-                }
-            }
-        }
+        send_to_port_or_badsig(env, kctx, dst, msg);
         return Ok("ok");
     }
     if let Some((reg_atom, node_atom)) = env
@@ -321,20 +353,24 @@ pub fn emit_beam_send_with_opts(
             }
         };
         if node_atom == local_node {
-            if let Some(reg_pid) = kctx.dir.whereis_name(reg_atom) {
-                let seq_token = crate::trace_ops::prepare_seq_send(env, kctx, reg_pid, msg);
-                let det = DetachedTerm::from_owner(env.heap, msg);
-                kctx.events.push(match seq_token {
-                    Some(tok) => KernelTurnEvent::TracedSend {
-                        target: reg_pid,
-                        payload: det,
-                        seq_token: tok,
-                    },
-                    None => KernelTurnEvent::Send {
-                        target: reg_pid,
-                        payload: det,
-                    },
-                });
+            if let Some(reg_target) = kctx.dir.whereis_name(reg_atom) {
+                if reg_target.as_port().is_some() {
+                    send_to_port_or_badsig(env, kctx, reg_target, msg);
+                } else {
+                    let seq_token = crate::trace_ops::prepare_seq_send(env, kctx, reg_target, msg);
+                    let det = DetachedTerm::from_owner(env.heap, msg);
+                    kctx.events.push(match seq_token {
+                        Some(tok) => KernelTurnEvent::TracedSend {
+                            target: reg_target,
+                            payload: det,
+                            seq_token: tok,
+                        },
+                        None => KernelTurnEvent::Send {
+                            target: reg_target,
+                            payload: det,
+                        },
+                    });
+                }
             }
             return Ok("ok");
         }
@@ -2822,7 +2858,13 @@ pub fn try_eval_port_bif<'code>(
             let (Some(subs), Some(atoms)) = (kctx.dir.subsystems(), env.atoms) else {
                 return Some(port_err(env, ATOM_BADARG));
             };
-            let port_w = env.regs[0];
+            let port_w = match env.regs[0].as_atom() {
+                Some(a) => match kctx.dir.whereis_name(a).filter(|w| w.as_port().is_some()) {
+                    Some(p) => p,
+                    None => return Some(port_err(env, ATOM_BADARG)),
+                },
+                None => env.regs[0],
+            };
             let mut flags: u32 = 0;
             if arity == 3 {
                 let Some(opts) = unpack_proper_list(env.heap, env.regs[2]) else {
@@ -2852,7 +2894,13 @@ pub fn try_eval_port_bif<'code>(
             let Some(subs) = kctx.dir.subsystems() else {
                 return Some(port_err(env, ATOM_BADARG));
             };
-            let port_w = env.regs[0];
+            let port_w = match env.regs[0].as_atom() {
+                Some(a) => match kctx.dir.whereis_name(a).filter(|w| w.as_port().is_some()) {
+                    Some(p) => p,
+                    None => return Some(port_err(env, ATOM_BADARG)),
+                },
+                None => env.regs[0],
+            };
             kctx.links.retain(|&w| w != port_w);
             match subs.port_close(port_w, env.self_pid, false) {
                 Ok(()) => Some(Ok(RawWord::atom(ATOM_TRUE))),
@@ -2863,7 +2911,14 @@ pub fn try_eval_port_bif<'code>(
             let Some(subs) = kctx.dir.subsystems() else {
                 return Some(port_err(env, ATOM_BADARG));
             };
-            match subs.port_connect(env.regs[0], env.self_pid, env.regs[1], false) {
+            let port_w = match env.regs[0].as_atom() {
+                Some(a) => match kctx.dir.whereis_name(a).filter(|w| w.as_port().is_some()) {
+                    Some(p) => p,
+                    None => return Some(port_err(env, ATOM_BADARG)),
+                },
+                None => env.regs[0],
+            };
+            match subs.port_connect(port_w, env.self_pid, env.regs[1], false) {
                 Ok(()) => Some(Ok(RawWord::atom(ATOM_TRUE))),
                 Err(err_a) => Some(port_err(env, err_a)),
             }
@@ -2871,6 +2926,13 @@ pub fn try_eval_port_bif<'code>(
         ("port_control", 3) => {
             let Some(subs) = kctx.dir.subsystems() else {
                 return Some(port_err(env, ATOM_BADARG));
+            };
+            let port_w = match env.regs[0].as_atom() {
+                Some(a) => match kctx.dir.whereis_name(a).filter(|w| w.as_port().is_some()) {
+                    Some(p) => p,
+                    None => return Some(port_err(env, ATOM_BADARG)),
+                },
+                None => env.regs[0],
             };
             let Some(cmd_i) = env.regs[1].as_small() else {
                 return Some(port_err(env, ATOM_BADARG));
@@ -2881,7 +2943,7 @@ pub fn try_eval_port_bif<'code>(
             let Some(bytes) = crate::beam_ops::collect_iodata_turn(env.heap, env.regs[2]) else {
                 return Some(port_err(env, ATOM_BADARG));
             };
-            match subs.port_control(env.regs[0], cmd, &bytes) {
+            match subs.port_control(port_w, cmd, &bytes) {
                 Ok(out_bytes) => {
                     let mut list = RawWord::nil();
                     for &b in out_bytes.iter().rev() {
@@ -2898,6 +2960,13 @@ pub fn try_eval_port_bif<'code>(
             let Some(subs) = kctx.dir.subsystems() else {
                 return Some(port_err(env, ATOM_BADARG));
             };
+            let port_w = match env.regs[0].as_atom() {
+                Some(a) => match kctx.dir.whereis_name(a).filter(|w| w.as_port().is_some()) {
+                    Some(p) => p,
+                    None => return Some(port_err(env, ATOM_BADARG)),
+                },
+                None => env.regs[0],
+            };
             let Some(cmd_i) = env.regs[1].as_small() else {
                 return Some(port_err(env, ATOM_BADARG));
             };
@@ -2906,7 +2975,7 @@ pub fn try_eval_port_bif<'code>(
             };
             let bytes =
                 crate::beam_ops::collect_iodata_turn(env.heap, env.regs[2]).unwrap_or_default();
-            match subs.port_call(env.regs[0], cmd, &bytes) {
+            match subs.port_call(port_w, cmd, &bytes) {
                 Ok(out_bytes) => match crate::beam_ops::alloc_binary_gc(env, &out_bytes) {
                     Ok(bin_w) => Some(Ok(bin_w)),
                     Err(out) => Some(Err(Err(out))),
@@ -2926,7 +2995,17 @@ pub fn try_eval_port_bif<'code>(
             } else {
                 None
             };
-            match subs.port_info(env.regs[0], item_opt, env.heap, atoms) {
+            let port_w = if let Some(a) = env.regs[0].as_atom() {
+                match kctx.dir.whereis_name(a).filter(|w| w.as_port().is_some()) {
+                    Some(p) => p,
+                    None => return Some(Ok(RawWord::atom(ATOM_UNDEFINED))),
+                }
+            } else if env.regs[0].as_port().is_some() {
+                env.regs[0]
+            } else {
+                return Some(port_err(env, ATOM_BADARG));
+            };
+            match subs.port_info(port_w, item_opt, env.heap, atoms) {
                 Ok(val) => Some(Ok(val)),
                 Err(err_a) => Some(port_err(env, err_a)),
             }
@@ -5738,6 +5817,21 @@ impl SchedulerShard {
                         reason,
                         linked: false,
                         direct_kill,
+                    },
+                );
+            }
+            KernelTurnEvent::PortExit {
+                target,
+                port,
+                reason,
+            } => {
+                let _ = self.route_signal(
+                    target,
+                    SignalEnvelope::Exit {
+                        from: port,
+                        reason,
+                        linked: false,
+                        direct_kill: false,
                     },
                 );
             }

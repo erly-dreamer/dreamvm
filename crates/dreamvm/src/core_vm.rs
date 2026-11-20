@@ -2138,7 +2138,7 @@ impl dreamvm_core_actor::CoreSubsystemHooks for CoreVmSubsystems {
     }
 
     fn port_close(&self, port: RawWord, caller_pid: RawWord, via_msg: bool) -> Result<(), u32> {
-        if via_msg {
+        let res = if via_msg {
             self.port_host
                 .port_close_msg(port, caller_pid)
                 .map_err(|e| self.map_port_err(e))
@@ -2146,7 +2146,13 @@ impl dreamvm_core_actor::CoreSubsystemHooks for CoreVmSubsystems {
             self.port_host
                 .close_port(port, dreamvm_core_word::ATOM_NORMAL)
                 .map_err(|e| self.map_port_err(e))
+        };
+        if res.is_ok()
+            && let Some(dir) = self.dir.upgrade()
+        {
+            dir.release_port_name(port);
         }
+        res
     }
 
     fn port_connect(
@@ -2216,6 +2222,14 @@ impl dreamvm_core_actor::CoreSubsystemHooks for CoreVmSubsystems {
             ])
         };
 
+        let reg_name_etf = self
+            .dir
+            .upgrade()
+            .and_then(|d| d.registered_name_of(port))
+            .and_then(|a| atoms.resolve(a))
+            .and_then(|s| Atom::from_utf8(s.as_bytes()).ok())
+            .map(EtfTerm::Atom);
+
         if let Some(ia) = item_atom {
             let item_str = atoms.resolve(ia).ok_or(dreamvm_core_word::ATOM_BADARG)?;
             let etf_out = match item_str.as_str() {
@@ -2229,7 +2243,10 @@ impl dreamvm_core_actor::CoreSubsystemHooks for CoreVmSubsystems {
                         tail: Box::new(EtfTerm::Nil),
                     },
                 ),
-                "registered_name" => EtfTerm::Nil,
+                "registered_name" => match reg_name_etf {
+                    Some(na) => tup2("registered_name", na),
+                    None => EtfTerm::Nil,
+                },
                 "input" => tup2("input", EtfTerm::Integer(info.input_bytes as i32)),
                 "output" => tup2("output", EtfTerm::Integer(info.output_bytes as i32)),
                 "queue_size" => tup2(
@@ -2268,28 +2285,33 @@ impl dreamvm_core_actor::CoreSubsystemHooks for CoreVmSubsystems {
             return Ok(w);
         }
 
+        let mut elements = Vec::with_capacity(8);
+        if let Some(na) = reg_name_etf {
+            elements.push(tup2("registered_name", na));
+        }
+        elements.extend([
+            tup2("name", charlist(&name_label)),
+            tup2(
+                "links",
+                EtfTerm::List {
+                    elements: links_etf,
+                    tail: Box::new(EtfTerm::Nil),
+                },
+            ),
+            tup2("id", EtfTerm::Integer(info.local_id as i32)),
+            tup2("connected", owner_etf),
+            tup2("input", EtfTerm::Integer(info.input_bytes as i32)),
+            tup2("output", EtfTerm::Integer(info.output_bytes as i32)),
+            tup2(
+                "os_pid",
+                match os_pid {
+                    Some(pid) => EtfTerm::Integer(pid as i32),
+                    None => EtfTerm::Atom(Atom::known("undefined")),
+                },
+            ),
+        ]);
         let all_items = EtfTerm::List {
-            elements: vec![
-                tup2("name", charlist(&name_label)),
-                tup2(
-                    "links",
-                    EtfTerm::List {
-                        elements: links_etf,
-                        tail: Box::new(EtfTerm::Nil),
-                    },
-                ),
-                tup2("id", EtfTerm::Integer(info.local_id as i32)),
-                tup2("connected", owner_etf),
-                tup2("input", EtfTerm::Integer(info.input_bytes as i32)),
-                tup2("output", EtfTerm::Integer(info.output_bytes as i32)),
-                tup2(
-                    "os_pid",
-                    match os_pid {
-                        Some(pid) => EtfTerm::Integer(pid as i32),
-                        None => EtfTerm::Atom(Atom::known("undefined")),
-                    },
-                ),
-            ],
+            elements,
             tail: Box::new(EtfTerm::Nil),
         };
         Ok(etf_to_raw_word_on_owner(heap, atoms, &all_items))
@@ -2297,6 +2319,14 @@ impl dreamvm_core_actor::CoreSubsystemHooks for CoreVmSubsystems {
 
     fn live_ports(&self) -> Vec<RawWord> {
         self.port_host.live_ports()
+    }
+
+    fn is_port_alive(&self, port: RawWord) -> bool {
+        self.port_host.port_info(port).is_some()
+    }
+
+    fn port_connected_owner(&self, port: RawWord) -> Option<RawWord> {
+        self.port_host.port_info(port).map(|i| i.connected_owner)
     }
 
     fn link_port(&self, port: RawWord, pid: RawWord) -> Result<(), u32> {

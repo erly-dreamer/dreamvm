@@ -971,6 +971,16 @@ pub trait CoreSubsystemHooks: Send + Sync {
         Vec::new()
     }
 
+    /// Returns `true` iff `port` currently names an open local port.
+    fn is_port_alive(&self, port: RawWord) -> bool {
+        false
+    }
+
+    /// Returns the connected owner `Pid` of `port` if `port` is currently open.
+    fn port_connected_owner(&self, port: RawWord) -> Option<RawWord> {
+        None
+    }
+
     /// `erlang:link(Port)`.
     fn link_port(&self, port: RawWord, pid: RawWord) -> Result<(), u32> {
         Err(ATOM_BADARG)
@@ -1515,48 +1525,61 @@ impl PidSlotDirectory {
         }
     }
 
-    /// OTP `erlang:register/2`: atomically associates `name_atom` with live `pid`.
-    /// Fails (`false`) if `pid` is dead, `name_atom` is already bound, or `pid` already has a name.
+    /// OTP `erlang:register/2`: atomically associates `name_atom` with live `Pid` or open `Port`.
+    /// Fails (`false`) if `pid` is dead/closed, `name_atom` is already bound, or `pid` already has a name.
     pub fn register_name(&self, name_atom: u32, pid: RawWord) -> bool {
-        if !self.is_alive(pid) {
+        if !self.is_alive_or_open(pid) {
             return false;
         }
         let mut guard = self.reg_names.lock().unwrap();
-        if !self.is_alive(pid) {
+        if !self.is_alive_or_open(pid) {
             return false;
         }
         if let Some(&existing_pid) = guard.0.get(&name_atom) {
-            if self.is_alive(existing_pid) {
+            if self.is_alive_or_open(existing_pid) {
                 return false;
             }
             guard.0.remove(&name_atom);
             guard.1.remove(&existing_pid.0);
         }
-        if guard.1.contains_key(&pid.0) {
-            return false;
+        if let Some(&existing_name) = guard.1.get(&pid.0) {
+            if self.is_alive_or_open(pid) {
+                return false;
+            }
+            guard.1.remove(&pid.0);
+            guard.0.remove(&existing_name);
         }
         guard.0.insert(name_atom, pid);
         guard.1.insert(pid.0, name_atom);
         true
     }
 
-    /// OTP `erlang:unregister/1`: removes `name_atom`, returning `true` iff it was registered.
+    /// Removes any registered name bound to `port` upon port termination.
+    pub fn release_port_name(&self, port: RawWord) {
+        let mut guard = self.reg_names.lock().unwrap();
+        if let Some(name_atom) = guard.1.remove(&port.0) {
+            guard.0.remove(&name_atom);
+        }
+    }
+
+    /// OTP `erlang:unregister/1`: removes `name_atom`, returning `true` iff it was registered
+    /// to a currently live `Pid` or open `Port`.
     pub fn unregister_name(&self, name_atom: u32) -> bool {
         let mut guard = self.reg_names.lock().unwrap();
         let Some(pid) = guard.0.remove(&name_atom) else {
             return false;
         };
         guard.1.remove(&pid.0);
-        true
+        self.is_alive_or_open(pid)
     }
 
-    /// OTP `erlang:whereis/1`: resolves `name_atom` to a live `Pid` if registered.
+    /// OTP `erlang:whereis/1`: resolves `name_atom` to a live `Pid` or open `Port` if registered.
     pub fn whereis_name(&self, name_atom: u32) -> Option<RawWord> {
         let pid = {
             let guard = self.reg_names.lock().unwrap();
             *guard.0.get(&name_atom)?
         };
-        self.is_alive(pid).then_some(pid)
+        self.is_alive_or_open(pid).then_some(pid)
     }
 
     pub fn registered_names(&self) -> Vec<u32> {
@@ -1564,13 +1587,27 @@ impl PidSlotDirectory {
         guard
             .0
             .iter()
-            .filter_map(|(&name, &pid)| self.is_alive(pid).then_some(name))
+            .filter_map(|(&name, &pid)| self.is_alive_or_open(pid).then_some(name))
             .collect()
     }
 
     pub fn registered_name_of(&self, pid: RawWord) -> Option<u32> {
-        let guard = self.reg_names.lock().unwrap();
-        guard.1.get(&pid.0).copied()
+        let name = {
+            let guard = self.reg_names.lock().unwrap();
+            guard.1.get(&pid.0).copied()?
+        };
+        self.is_alive_or_open(pid).then_some(name)
+    }
+
+    #[inline]
+    pub fn is_alive_or_open(&self, id: RawWord) -> bool {
+        if id.as_pid().is_some() {
+            self.is_alive(id)
+        } else if id.as_port().is_some() {
+            self.subsystems().is_some_and(|s| s.is_port_alive(id))
+        } else {
+            false
+        }
     }
 
     #[inline]

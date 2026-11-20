@@ -71,16 +71,39 @@ fn resolve_special_bif_slot(
     fun_atom: u32,
     arity: u8,
 ) -> Option<usize> {
-    if is_erlang_atom(atoms, mod_atom)
-        && (arity == 1 || arity == 2)
-        && let Some(Some(special)) = atoms.with_str(fun_atom, |fname| match (fname, arity) {
-            ("term_to_binary", 1 | 2) => Some(BIF_SLOT_ERL_T2B),
-            ("binary_to_term", 1 | 2) => Some(BIF_SLOT_ERL_B2T),
-            ("binary_to_atom" | "binary_to_existing_atom", 1) => Some(BIF_SLOT_ERL_BIN2ATOM),
-            _ => None,
+    if is_erlang_atom(atoms, mod_atom) {
+        if atoms
+            .with_str(fun_atom, |fname| {
+                matches!(
+                    (fname, arity),
+                    ("system_flag", 2) | ("ports", 0) | ("pre_loaded", 0)
+                )
+            })
+            .unwrap_or(false)
+        {
+            return None;
+        }
+        if (arity == 1 || arity == 2)
+            && let Some(Some(special)) = atoms.with_str(fun_atom, |fname| match (fname, arity) {
+                ("term_to_binary", 1 | 2) => Some(BIF_SLOT_ERL_T2B),
+                ("binary_to_term", 1 | 2) => Some(BIF_SLOT_ERL_B2T),
+                ("binary_to_atom" | "binary_to_existing_atom", 1) => Some(BIF_SLOT_ERL_BIN2ATOM),
+                _ => None,
+            })
+        {
+            return Some(special);
+        }
+    }
+    if atoms
+        .with_pair_str(mod_atom, fun_atom, |mname, fname| {
+            matches!(
+                (mname, fname, arity),
+                ("erts_internal", "get_creation", 0) | ("erl_prim_loader", "get_file", 1)
+            )
         })
+        .unwrap_or(false)
     {
-        return Some(special);
+        return None;
     }
     CoreBifRegistry::resolve_atoms(atoms, mod_atom, fun_atom, arity)
 }
@@ -3087,7 +3110,7 @@ pub fn eval_nif_start_with_kernel(
     reds: &mut u32,
     func_idx: usize,
     bif_ic_idx: usize,
-    kctx: Option<&mut KernelTurnCtx<'_>>,
+    mut kctx: Option<&mut KernelTurnCtx<'_>>,
 ) -> Result<Option<usize>, TurnOutcome> {
     let Some(atoms) = env.atoms else {
         return Ok(Some(pc + 1));
@@ -3115,7 +3138,8 @@ pub fn eval_nif_start_with_kernel(
     let Some(slot) = slot_opt else {
         if let (Some(mname), Some(fname)) = (atoms.resolve(mod_atom), atoms.resolve(fun_atom))
             && mname == "prim_tty"
-            && let Some(hres) = try_eval_host_boot_bif(env, pc, reds, &mname, &fname, arity)
+            && let Some(hres) =
+                try_eval_host_boot_bif(env, kctx.as_deref_mut(), pc, reds, &mname, &fname, arity)
         {
             *reds = reds.saturating_sub(1);
             return match hres {
@@ -3826,9 +3850,15 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                 Err(handler_or_out) => handler_or_out.map(Some),
             };
         }
-        if let Some(boot_res) =
-            try_eval_host_boot_bif(env, pc, reds, mname.as_str(), fname.as_str(), arity)
-        {
+        if let Some(boot_res) = try_eval_host_boot_bif(
+            env,
+            kctx.as_deref_mut(),
+            pc,
+            reds,
+            mname.as_str(),
+            fname.as_str(),
+            arity,
+        ) {
             return match boot_res {
                 Ok(val) => {
                     *reds = reds.saturating_sub(1);
@@ -3932,13 +3962,14 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
     {
         let mut args_copy = [RawWord::nil(); NUM_X_REGS];
         args_copy[..arity_u].copy_from_slice(&env.regs[..arity_u]);
+        let effective_ic = bif_ic.filter(|ic| ic.raw_state() != BIF_IC_HOST_INTERCEPT);
         if let Some(core_res) = try_eval_core_bif_ic(
             env,
             mod_atom,
             fun_atom,
             arity,
             &args_copy[..arity_u],
-            bif_ic,
+            effective_ic,
         ) {
             *reds = reds.saturating_sub(1);
             return match core_res {
@@ -7181,7 +7212,24 @@ fn eval_system_info(
         "message_queue_data" => RawWord::atom(atoms.intern("off_heap")),
         "multi_scheduling" => RawWord::atom(atoms.intern("enabled")),
         "scheduler_bind_type" => RawWord::atom(atoms.intern("unbound")),
-        "system_logger" => RawWord::atom(atoms.intern("logger")),
+        "system_logger" => {
+            let logger_atom = RawWord::atom(atoms.intern("logger"));
+            let raw = env
+                .code_server
+                .map_or(0, |cs| cs.system_logger.load(core::sync::atomic::Ordering::Acquire));
+            if raw == 0 {
+                logger_atom
+            } else {
+                let w = RawWord(raw);
+                if w.as_pid().is_some()
+                    && kctx.is_some_and(|kc| !kc.dir.is_alive(w))
+                {
+                    logger_atom
+                } else {
+                    w
+                }
+            }
+        }
         "cpu_topology" => {
             let used = env
                 .code_server
@@ -8749,8 +8797,236 @@ fn eval_finish_loading_bif(
     Ok(RawWord::atom(dreamvm_core_word::ATOM_OK))
 }
 
+fn io_error_to_otp_posix_str(err: &std::io::Error) -> &'static str {
+    if let Some(code) = err.raw_os_error() {
+        match code {
+            1 => return "eperm",
+            2 => return "enoent",
+            3 => return "esrch",
+            4 => return "eintr",
+            5 => return "eio",
+            6 => return "enxio",
+            9 => return "ebadf",
+            11 => return "eagain",
+            12 => return "enomem",
+            13 => return "eacces",
+            14 => return "efault",
+            16 => return "ebusy",
+            17 => return "eexist",
+            18 => return "exdev",
+            19 => return "enodev",
+            20 => return "enotdir",
+            21 => return "eisdir",
+            22 => return "einval",
+            23 => return "enfile",
+            24 => return "emfile",
+            27 => return "efbig",
+            28 => return "enospc",
+            29 => return "espipe",
+            30 => return "erofs",
+            31 => return "emlink",
+            32 => return "epipe",
+            36 => return "enametoolong",
+            39 => return "enotempty",
+            40 => return "eloop",
+            _ => {}
+        }
+    }
+    use std::io::ErrorKind;
+    match err.kind() {
+        ErrorKind::NotFound => "enoent",
+        ErrorKind::PermissionDenied => "eacces",
+        ErrorKind::AlreadyExists => "eexist",
+        ErrorKind::InvalidInput => "einval",
+        ErrorKind::IsADirectory => "eisdir",
+        ErrorKind::NotADirectory => "enotdir",
+        ErrorKind::DirectoryNotEmpty => "enotempty",
+        ErrorKind::ReadOnlyFilesystem => "erofs",
+        ErrorKind::StorageFull => "enospc",
+        ErrorKind::FileTooLarge => "efbig",
+        ErrorKind::ResourceBusy => "ebusy",
+        ErrorKind::BrokenPipe => "epipe",
+        ErrorKind::WouldBlock => "eagain",
+        _ => "eio",
+    }
+}
+
+fn format_loader_display_fallback(report: &str) -> Vec<u8> {
+    let printable = !report.is_empty()
+        && report
+            .chars()
+            .map(u32::from)
+            .all(|ch| matches!(ch, 9 | 10 | 13 | 32..=126 | 160..=255));
+    let mut out = Vec::with_capacity(report.len() + 40);
+    out.extend_from_slice(b"{erl_prim_loader,file_error}\n");
+    if printable {
+        out.push(b'"');
+        for ch in report.chars().map(u32::from) {
+            match ch {
+                10 => out.extend_from_slice(b"\\n"),
+                34 => out.extend_from_slice(b"\\\""),
+                _ => out.push(ch as u8),
+            }
+        }
+        out.extend_from_slice(b"\"\n");
+    } else {
+        out.push(b'[');
+        for (idx, ch) in report.chars().map(u32::from).enumerate() {
+            if idx != 0 {
+                out.push(b',');
+            }
+            out.extend_from_slice(ch.to_string().as_bytes());
+        }
+        out.extend_from_slice(b"]\n");
+    }
+    out
+}
+
+fn alloc_flatmap_gc(env: &mut InterpTurnEnv<'_, '_>, pairs: &[(RawWord, RawWord)]) -> RawWord {
+    let map_opt = env
+        .heap
+        .with_heap_mut(|h| dreamvm_core_heap::flatmap::alloc_flatmap_pairs_raw(h, pairs));
+    match map_opt {
+        Some((Ok(mut m_w), ov)) => {
+            if let Some(ov_ref) = ov {
+                env.saved_words.push(m_w);
+                gc_turn_roots(env, Some(&ov_ref), 0);
+                m_w = env.saved_words.pop().unwrap_or(m_w);
+            }
+            m_w
+        }
+        _ => RawWord::nil(),
+    }
+}
+
+fn alloc_i64_gc(env: &mut InterpTurnEnv<'_, '_>, val: i64) -> RawWord {
+    if let Some(sm) = RawWord::try_from_i64(val) {
+        return sm;
+    }
+    let Some((mut w, ov)) = env
+        .heap
+        .with_heap_mut(|h| dreamvm_core_heap::bigint::from_i64(h, val))
+    else {
+        return RawWord::small(0);
+    };
+    if let Some(ov_ref) = ov {
+        env.saved_words.push(w);
+        gc_turn_roots(env, Some(&ov_ref), 0);
+        w = env.saved_words.pop().unwrap_or(w);
+    }
+    w
+}
+
+fn report_loader_file_error(
+    env: &mut InterpTurnEnv<'_, '_>,
+    kctx: Option<&mut KernelTurnCtx<'_>>,
+    cs: &CodeServer,
+    atoms: &AtomTable,
+    target: &str,
+    reason: &str,
+    func_name: &str,
+) {
+    let registered_name = kctx
+        .as_deref()
+        .and_then(|kc| kc.dir.registered_name_of(env.self_pid))
+        .and_then(|a| atoms.resolve(a));
+    let mut report = format!("File operation error: {reason}. ");
+    if !target.is_empty() {
+        report.push_str(&format!("Target: {target}. "));
+    }
+    report.push_str(&format!("Function: {func_name}. "));
+    if let Some(reg_name) = registered_name {
+        report.push_str(&format!("Process: {reg_name}."));
+    }
+
+    let logger_atom = atoms.intern("logger");
+    let logger_target = kctx
+        .as_deref()
+        .and_then(|kc| kc.dir.whereis_name(logger_atom));
+    let Some(target_w) = logger_target else {
+        let fallback = format_loader_display_fallback(&report);
+        cs.write_host_output(false, &fallback);
+        return;
+    };
+
+    let gl = env
+        .cold_suspended
+        .as_ref()
+        .and_then(|c| c.group_leader)
+        .or_else(|| {
+            let kc = kctx.as_deref()?;
+            kc.dir
+                .whereis_name(atoms.intern("user"))
+                .or_else(|| kc.dir.whereis_name(atoms.intern("init")))
+        })
+        .unwrap_or(env.self_pid);
+    let time_us = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_micros()).unwrap_or(i64::MAX));
+
+    let err_logger_map = alloc_flatmap_gc(
+        env,
+        &[
+            (
+                RawWord::atom(atoms.intern("tag")),
+                RawWord::atom(atoms.intern("error_report")),
+            ),
+            (
+                RawWord::atom(atoms.intern("type")),
+                RawWord::atom(atoms.intern("std_error")),
+            ),
+        ],
+    );
+    env.saved_words.push(err_logger_map);
+    let time_w = alloc_i64_gc(env, time_us);
+    let err_logger_restored = env.saved_words.pop().unwrap_or(err_logger_map);
+
+    let meta_map = alloc_flatmap_gc(
+        env,
+        &[
+            (RawWord::atom(atoms.intern("error_logger")), err_logger_restored),
+            (RawWord::atom(atoms.intern("gl")), gl),
+            (RawWord::atom(atoms.intern("pid")), env.self_pid),
+            (RawWord::atom(atoms.intern("time")), time_w),
+        ],
+    );
+    env.saved_words.push(meta_map);
+
+    let label_tup = alloc_tuple_gc(
+        env,
+        &[
+            RawWord::atom(atoms.intern("erl_prim_loader")),
+            RawWord::atom(atoms.intern("file_error")),
+        ],
+    );
+    env.saved_words.push(label_tup);
+    let report_list = alloc_charlist_gc(env, &report);
+    let label_restored = env.saved_words.pop().unwrap_or(label_tup);
+    let body_map = alloc_flatmap_gc(
+        env,
+        &[
+            (RawWord::atom(atoms.intern("label")), label_restored),
+            (RawWord::atom(atoms.intern("report")), report_list),
+        ],
+    );
+    let meta_restored = env.saved_words.pop().unwrap_or(meta_map);
+    let event_tup = alloc_tuple_gc(
+        env,
+        &[
+            RawWord::atom(atoms.intern("log")),
+            RawWord::atom(ATOM_ERROR),
+            body_map,
+            meta_restored,
+        ],
+    );
+    let _ = crate::cluster::emit_beam_send_with_opts(
+        env, kctx, target_w, event_tup, false, false, false,
+    );
+}
+
 fn try_eval_host_boot_bif(
     env: &mut InterpTurnEnv<'_, '_>,
+    kctx: Option<&mut KernelTurnCtx<'_>>,
     pc: usize,
     reds: &mut u32,
     mname: &str,
@@ -9520,34 +9796,55 @@ fn try_eval_host_boot_bif(
             let Some(req_path) = decode_filename_string(env.heap, Some(atoms), env.regs[0]) else {
                 return Some(Ok(RawWord::atom(ATOM_ERROR)));
             };
-            let try_read_one = |cand: &str| -> Option<Vec<u8>> {
-                cs.read_virtual_file(cand)
-                    .or_else(|| std::fs::read(cand).ok())
-            };
-            let p_obj = std::path::Path::new(&req_path);
-            let hit: Option<(Vec<u8>, String)> =
-                if p_obj.is_absolute() || req_path.starts_with("./") || req_path.starts_with("../")
-                {
-                    try_read_one(&req_path).map(|b| (b, req_path.clone()))
+            if req_path.contains('\0') {
+                return Some(Ok(RawWord::atom(ATOM_ERROR)));
+            }
+            let paths = cs.dynamic_code_paths();
+            let basename = !req_path.contains('/');
+            let search = basename && !paths.is_empty();
+            let count = if search { paths.len() } else { 1 };
+            let mut hit: Option<(Vec<u8>, String)> = None;
+            let mut last_error: Option<&'static str> = None;
+            for idx in 0..count {
+                let cand = if search {
+                    let dir = &paths[idx];
+                    if dir == "/" {
+                        format!("/{req_path}")
+                    } else {
+                        format!("{}/{req_path}", dir.trim_end_matches('/'))
+                    }
                 } else {
-                    let mut found = None;
-                    for dir in cs.dynamic_code_paths() {
-                        let full = if dir.is_empty() || dir == "." {
-                            req_path.clone()
-                        } else {
-                            format!("{}/{req_path}", dir.trim_end_matches('/'))
-                        };
-                        if let Some(b) = try_read_one(&full) {
-                            found = Some((b, full));
+                    req_path.clone()
+                };
+                if let Some(vbytes) = cs.read_virtual_file(&cand) {
+                    hit = Some((vbytes, cand));
+                    break;
+                }
+                match std::fs::File::open(&cand).and_then(|mut f| {
+                    use std::io::Read as _;
+                    let mut buf = Vec::new();
+                    f.read_to_end(&mut buf)?;
+                    Ok(buf)
+                }) {
+                    Ok(bytes) => {
+                        hit = Some((bytes, cand));
+                        break;
+                    }
+                    Err(io_err) => {
+                        let posix = io_error_to_otp_posix_str(&io_err);
+                        last_error = Some(posix);
+                        if posix == "emfile" {
                             break;
                         }
                     }
-                    if found.is_none() {
-                        found = try_read_one(&req_path).map(|b| (b, req_path));
-                    }
-                    found
-                };
+                }
+            }
             let Some((bytes, full_name)) = hit else {
+                if let Some(reason) = last_error
+                    && !matches!(reason, "enoent" | "enotdir" | "einval")
+                {
+                    report_loader_file_error(env, kctx, cs, atoms, &req_path, reason, "get_file");
+                }
                 return Some(Ok(RawWord::atom(ATOM_ERROR)));
             };
             let bin_w = match alloc_binary_gc(env, &bytes) {

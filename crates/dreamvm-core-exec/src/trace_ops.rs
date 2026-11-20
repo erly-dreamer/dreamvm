@@ -948,7 +948,9 @@ fn eval_register(
     let Some(name_atom) = name_w.as_atom().filter(|&a| a != ATOM_UNDEFINED) else {
         return raise_reg_badarg(env, pc, reds, "register", &[name_w, pid_w]);
     };
-    if pid_w.as_pid().is_none() || !kctx.dir.register_name(name_atom, pid_w) {
+    if (pid_w.as_pid().is_none() && pid_w.as_port().is_none())
+        || !kctx.dir.register_name(name_atom, pid_w)
+    {
         return raise_reg_badarg(env, pc, reds, "register", &[name_w, pid_w]);
     }
     if let Some(cs) = env.code_server
@@ -2017,6 +2019,36 @@ fn eval_system_flag(
                     .swap(n, core::sync::atomic::Ordering::AcqRel)
             });
             Some(Ok(RawWord::small(prev as i64)))
+        }
+        "system_logger" => {
+            let logger_atom = RawWord::atom(atoms.intern("logger"));
+            let valid = val_w.as_pid().is_some()
+                || val_w == logger_atom
+                || val_w == RawWord::atom(dreamvm_core_word::ATOM_UNDEFINED);
+            if !valid {
+                return Some(Err(raise_beam_error(
+                    env,
+                    pc,
+                    reds,
+                    ATOM_ERROR,
+                    RawWord::atom(ATOM_BADARG),
+                )));
+            }
+            let prev_raw = env.code_server.map_or(0, |cs| {
+                cs.system_logger
+                    .swap(val_w.0, core::sync::atomic::Ordering::AcqRel)
+            });
+            let prev_w = if prev_raw == 0 {
+                logger_atom
+            } else {
+                let w = RawWord(prev_raw);
+                if w.as_pid().is_some() && !kctx.dir.is_alive(w) {
+                    logger_atom
+                } else {
+                    w
+                }
+            };
+            Some(Ok(prev_w))
         }
         "cpu_topology" => {
             let parsed = env

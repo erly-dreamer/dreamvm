@@ -1933,6 +1933,7 @@ pub struct CodeServerShared {
     pub min_heap_size: core::sync::atomic::AtomicUsize,
     pub min_bin_vheap_size: core::sync::atomic::AtomicUsize,
     pub fullsweep_after: core::sync::atomic::AtomicUsize,
+    pub system_logger: AtomicU64,
     pub defined_cpu_topology: std::sync::RwLock<Option<cpu_topology::CpuTopology>>,
 }
 
@@ -2063,6 +2064,7 @@ impl CodeServer {
                 min_heap_size: core::sync::atomic::AtomicUsize::new(233),
                 min_bin_vheap_size: core::sync::atomic::AtomicUsize::new(46_422),
                 fullsweep_after: core::sync::atomic::AtomicUsize::new(65_535),
+                system_logger: AtomicU64::new(0),
                 defined_cpu_topology: std::sync::RwLock::new(None),
             }),
         }
