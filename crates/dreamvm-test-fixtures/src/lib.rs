@@ -51,137 +51,43 @@ macro_rules! fixture_table {
 }
 
 static FIXTURES: &[(&str, &[u8])] = fixture_table![
-    "monitor_exit_shutdown",
     "port_driver_callbacks_probe",
     "classic_descriptor_lifecycle",
     "standalone_entry_status",
     "bif0_dispatch_perf",
-    // Back-to-back remote signals in one slice, for the outbound-order tests.
-    // Source: sources/dist_signal_order.erl.
-    "dist_signal_order",
-    "bounded_document_perf",
-    "bounded_document_perf_native",
-    // Real Jiffy decode/2 [return_maps] source-order map consumer. Source:
-    // sources/canonical_map_sort_consumer.erl.
-    "canonical_map_sort_consumer",
-    // Real io_request consumer for the selected Latin-1 user output path.
-    // Source: sources/user_io_latin1_probe.erl. OTP 29.0.5.
-    "user_io_latin1_probe",
-    "crypto_chacha_decrypt_perf",
-    "ets_fixation_exit_perf",
-    "ets_slot_rank_perf",
-    "lists_seq_admission_perf",
-    "lists_sequence_boundaries",
-    "lists_subtract_roots_perf",
     "arith",
-    "application_get_env_probe",
     "corpus_cookie_SUITE",
     "compare",
-    "comparison_bif_sites",
-    "compiled_magic_ref_test",
-    // cprof differential driver: runs the OTP `cprof` profiler (call-count
-    // breakpoints via erlang:trace_pattern(_, true, [call_count]) +
-    // erlang:trace_info(_, call_count)) over its own go/1 + helper/1 and returns
-    // the cprof:analyse/1 structure for a deterministic call-count differential
-    // against C BEAM. Source: sources/cprof_driver.erl.
-    "cprof_driver",
     // Native-BIF precedence regression target. The loaded bytecode body has the
     // same nif_error stub shape as an OTP C-BIF declaration; a registered native
     // implementation of the same MFA must win at every dispatch entry point.
     "d1c_stub",
     "dream_error_info_probe",
-    // eprof differential driver: runs the OTP `eprof` profiler (call_time
-    // breakpoints via erlang:trace_pattern(_, true, [call_time]) +
-    // erlang:trace_info(_, call_time)) over its own go/1 + helper/1 and returns the
-    // deterministic per-pid call counts for a differential against C BEAM (time is
-    // volatile and dropped). Source: sources/eprof_driver.erl.
-    "eprof_driver",
     // Runtime match-spec nesting and validation differential, invoked as main([]).
     "ets_match_spec_nesting_probe",
     // Populated ETS match-spec And/Or evaluator consumer. Source:
     // sources/f52_match_spec_and_or.erl.
     "f52_match_spec_and_or",
-    // fprof differential driver: runs the OTP `fprof` profiler over its own
-    // go/1 + helper/1 via the live tracer-process path (fprof:profile([start]) +
-    // fprof:trace([start, {tracer, Pid}, ...]) + return_to tracing with the
-    // {message,{{cp,{caller}}}} local match-spec), then fprof:analyse, and returns
-    // the deterministic per-MFA call counts parsed from the call-graph report (time
-    // is volatile and dropped). The tracer-process path avoids fprof's default
-    // `trace_file_drv` file-trace port. `run/1` takes a hermetic temporary
-    // directory for the analysis file.
-    // Source: sources/fprof_driver.erl.
-    "fprof_driver",
-    // tprof differential driver: runs the OTP 27+ unified `tprof` profiler over its
-    // own heap-allocating go/1 + alloc/1 recursion, once for each of the three
-    // profile types (call_count / call_time / call_memory), and returns the
-    // deterministic per-MFA hit counts (the volatile time/words measurement is
-    // dropped). On C BEAM all three types produce identical counts; the call_memory
-    // list catches missing per-call heap accounting: a VM with that bug returns an
-    // empty call_memory summary. Source:
-    // sources/tprof_driver.erl.
-    "tprof_driver",
-    // Fixed-work selected call-profile admission consumer. It installs real
-    // session-scoped call_count/call_time/call_memory patterns, gates only the
-    // latter two on process association, and returns exact count receipts after
-    // normal worker/session teardown. Source: sources/profile_admission_probe.erl.
-    "profile_admission_probe",
-    // Conversion-BIF differential oracle: drives pid/ref/port <-> charlist
-    // conversion BIFs end-to-end and asserts the dense local channel number (0)
-    // and round-trip identity against OTP 29.0.5.
-    "conv_bif_oracle",
     // Public system-info differential: the value returned for
     // `context_reductions` is the production BEAM scheduler slot budget.
     "context_reductions",
     // Original per-call public reduction model differential.
     "dream_reduction_model_probe",
     "dist_spawn_seq_probe",
-    // Public-MFA differential for bounded os_mon/prim_file/prim_net edge semantics.
-    "bounded_io_parity",
     // Public os:cmd framing, bounded reads, ordered merged output, status,
     // scheduler liveness, and caller/child lifecycle differential.
     // Source: sources/os_cmd_trap_parity.erl.
     "os_cmd_trap_parity",
-    // Public-MFA differential oracle for lists:min/max numeric representatives,
-    // concat exception classes, and flatten/2 improper-tail preservation.
-    "lists_parity_edges",
     // Original map argument generation and direct large-map ETF decoding.
     "maps_yielding",
     // Structural allocator query and private error-frame differential.
     // The actual supervised auth initializer retains native cookie callers.
     "auth_initialization_order",
     "memory_query_parity",
-    "remote_monitor_unnamed",
-    // Remote-monitor differential on an unnamed node: external pid returns a ref
-    // plus immediate noconnection, while {Name, RemoteNode} raises badarg.
-    "selected_mesh_monitor",
-    "removed_get_stacktrace_probe",
-    // Public-MFA differential oracle for max-based rand handler bit extraction,
-    // including uniform_real_s refill, normal_s/1,3, and raw-state advancement.
-    "rand_max_parity",
-    // Public-MFA differential oracle requiring one metadata map for every hash and
-    // cipher advertised through crypto:supports/1.
-    "crypto_info_completeness",
-    // Public-MFA differential oracle for negative crypto key_integer conversion
-    // and first-element-dependent mixed-list validation.
-    "crypto_negative_key_integer",
     // Minimal module named `crypto` with the four streaming private-NIF markers.
     // It isolates selected scheduler error-terminal composition from the unrelated
     // imports in OTP's full crypto.beam.
     "crypto",
-    // Public-MFA differential for immutable streaming hash resources, SHAKE
-    // defaults/XOF output, iodata validation, and large-input behavior.
-    "crypto_streaming_oracle",
-    // Public AEAD differential for reusable GCM resources and short ChaCha tags.
-    "crypto_aead_selected",
-    // Public PBKDF2 structured NIF errors through both direct and dirty paths.
-    "crypto_pbkdf2_errors",
-    // Public-MFA differential oracle for crypto.erl wrapper clauses and native
-    // provider error taxonomy, including exact structured reasons and stack tops.
-    "crypto_wrapper_taxonomy",
-    // Two-live-VM CA-cache isolation probe. The public_key calls resolve to
-    // DREAM's native leaves; the fixture supplies a normal bytecode entry point so
-    // the regression runs through the scheduler's current-VM installation.
-    "cacerts_vm_isolation_probe",
     // Public-MFA differential oracle for dirty CPU scheduler compatibility state:
     // validation, prior-value return, live readback, proportional coupling to the
     // normal online count, and sibling-scheduler/VM ownership.
@@ -198,10 +104,6 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     // the `?MODULE:fn` (call_ext) form (both must raise undef) plus an exported
     // target via apply (must return its value). Source: sources/export_table_gate.erl.
     "export_table_gate",
-    // Stacktrace fidelity: {file, line} location slots on caught frames and the
-    // erlang:raise/3 trace round trip. Compiled with line info (erlc
-    // default) so the Line chunk threads through to the frame locations.
-    "stacktrace_fidelity",
     // SSH KEXINIT decode regression: replays OTP's `ssh_message:decode/1`
     // (`decode_kex_init/3`) on an OTP 29.0.5 `ssh:daemon` payload captured from the
     // wire. It covers the post-quantum and strict-kex name lists, the 128-bit
@@ -248,24 +150,6 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     // so the emitted `.beam` carries no typed-register operands (empty operand
     // type-fact table on lowering). See `sources/factorial_no_type_opt.erl`.
     "factorial_no_type_opt",
-    // Daemon boot-action regression: both run/0 (`-run`) and run/1 (`-s`)
-    // synchronously wait for a native fiber body to finish.
-    "boot_action_native_fiber",
-    // Fiber process-home resolver callbacks. These deliberately return a pid from
-    // a non-pid name so tests cannot pass without executing whereis_name/1.
-    "fiber_via_registry",
-    "embedded_shutdown_hook",
-    // Real mailbox-await protocol driver for dreamvm_native:get_state/1,2. The
-    // target also serves the pinned-OTP sys:get_state protocol companion.
-    "dreamvm_native_get_state_mailbox",
-    // Real selected mailbox-await recipe and cross-module resume entries.
-    "mailbox_await_selected",
-    // Complete selected BEAM send-destination matrix. The fixture drives the
-    // `send` opcode and the external erlang:send/2,3 call shapes.
-    "selected_send_destinations",
-    // Host-runtime Node and typed-service probes. These stay committed so ordinary
-    // Rust test runs never discover or invoke an Erlang compiler.
-    "native_get_state_probe",
     // Stock counterpart for the public Rust-authored gen_event handler example.
     "native_event_handler",
     // BEAM-to-Rust native-child contract probe. The host-runtime test binary
@@ -276,64 +160,27 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     "raw_gen_server_contract",
     // BEAM-side observer of typed service stop reasons and unknown calls.
     "typed_stop_contract",
-    "native_sys_service",
-    "net_kernel_value_probe",
     "node_eval_probe",
-    "fiber_send_reset",
-    // Live two-node host-call probe. The bytecode supplies process-context BIF
-    // calls that cannot be invoked directly through the off-VM eval facade.
-    "remote_call_probe_helper",
-    "named_boot_probe",
     // Cross-node message-order collector for the pillar-2 link-fault dogfood.
-    "msg_probe",
-    "node_import_probe",
     "global",
-    // Zstandard differential driver (`zstd:compress`/`decompress` via bytecode).
-    "zstd_probe",
-    // Exercises prim_file:* and erl_prim_loader:read_file/1 from interpreted Erlang.
-    "file_bif_test",
     // Exact +fnuw/+fnui/+fnue warning, ordering, and trap-settlement consumer.
-    "prim_file_list_dir_warning",
     "gc_stress",
-    // Numeric edge controls for the selected native Small multiplication body.
-    "jit_small_multiply",
-    // Real X-register pressure for the RA-6 storage tournament. over8/9 crosses
-    // the small inline bank and over16/17 crosses the scheduler dirty cache.
-    "register_storage_pressure",
     // Native-boundary attribution fixture. Its add_loop/2 body reaches the static
     // counters:add/3 BIF through CallExt while retaining a local self-tail loop.
     "subsys_counters",
-    // Complete ETF-BIF differential, including counters identity and yielding.
-    // See `sources/counters_magic_ref_etf.erl`.
-    "counters_magic_ref_etf",
-    // Fenced ETF traversal, scalar sizing and receiver-local identity laws.
-    "fenced_etf_encode",
     // A compiler-emitted allocate_heap request larger than the default young heap.
     // Returns the live list length together with OTP-observable heap sizing and GC
     // cadence so the instruction-boundary reservation can be differentially tested.
     "heap_need_probe",
     "guards",
     "ring",
-    // Gen_server-shaped call, ring hop, self-send, alias reply and monitor loops
-    // whose settlement and stop counts the inline-effect laws bound.
-    // Source: sources/inline_effect_probes.erl. OTP 29.0.5.
-    "inline_effect_probes",
     "nested_receive_saveptr",
     "ref_reply_match",
     // Benchmark fixtures.
     "sieve",
     "fib",
-    // Real-bytecode driver and bytecode fallback for native external funs used as
-    // higher-order map callbacks. The scheduler test overlays matching native
-    // registrations to exercise both dirty/trapping and normal dispatch.
-    "native_ho_native_callback",
-    "native_ho_native_target",
     // Native records (OTP 29 typed records). Source: sources/native_records.erl.
     "native_records",
-    // Live typed application-config facade probe. The driver changes a kernel
-    // application value through the real application controller and calls a
-    // macro-generated native BIF after each change.
-    "native_app_env_facade_probe",
     // Coverage-instrumentation opcode fixtures (executable_line / debug_line).
     // Coverage-instrumented module as produced by `cover:compile_beam/1` (OTP 27+
     // native coverage: `executable_line` opcode markers). Regenerate it with
@@ -361,38 +208,18 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     // `#xrec_defs:vec{}` form. Sources: sources/xrec_defs.erl, sources/xrec_user.erl.
     "xrec_defs",
     "xrec_user",
-    // JIT recursion-unwind fixtures.
-    // JIT Shape-1 recursion-unwind validation fixtures (non-tail self-recursion).
-    "rec_raise",
-    "rec_hold",
     // JIT mutual-recursion validation fixture.
     "rec_mutual",
-    // JIT recursion-mode Y-register get_list/put_list validation fixture: `copy/1`
-    // saves the list head in a Y slot across the recursive call and re-conses it
-    // (`get_list {x,0},{y,0},{x,0}` + `put_list {y,0},{x,0},{x,0}`) -- sieve's
-    // saved-P shape minus the list-comprehension helper. Source: sources/rec_saved_y.erl.
-    "rec_saved_y",
     // JIT call-path benchmark fixtures (crates/dreamvm/benches/jit_call_paths.rs):
     // a non-self tail-call chain, a cross-module CallExt loop, and an acyclic
     // native CallExt caller. See each source for the workload details.
     "jit_tailchain",
     "jit_bitmatch",
-    "jit_ytuple",
-    "jit_error_tail",
     "jit_callext_a",
     "jit_callext_b",
-    "jit_callext_b_v2",
     "jit_callext_native_drv",
     "jit_callext_native_a",
-    "jit_nested_external_a",
-    "jit_nested_external_b",
-    "jit_nested_external_drv",
     "jit_machine_child",
-    "jit_retained_external",
-    "jit_retained_external_target",
-    "jit_retained_external_observer",
-    "jit_retained_recursive",
-    "jit_retained_recursive_callee",
     // Gate-2 A0 dispatch-slot workload: driver loop -> jit_slot_caller:hot/1
     // (K=4 slot-resolved cross-module calls) -> jit_slot_callee:mix/2 (a real,
     // non-inlinable, non-raw-fixnum leaf entered through its own frame). See each
@@ -405,68 +232,20 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     // with its own result after a mid-region heap exit (the dialyzer erl_types
     // `t_atom` double-wrap miscompile). Source: sources/jit_heap_exit_call_args.erl.
     "jit_heap_exit_call_args",
-    // Two recursion SCCs that share one literal-building call-out: the buggy cache
-    // drained both native call-out copies under the same key, dropping one while its
-    // SCC's baked code still referenced its pinned literals (use-after-free in
-    // `shim_put_tuple`). Source: sources/jit_shared_callout_literals.erl.
-    "jit_shared_callout_literals",
-    // Gate-2 A1 regression: a recursion SCC whose non-member call-out makes a
-    // multi-arg cross-module call whose arg staging clobbers the call-out's input
-    // register (the `inet_dns` `hexstr`/`io_lib:format` silent miscompile). DREAM
-    // keeps such a call-out on the interpreter; the result must match the
-    // interpreter. Sources: sources/jit_recursion_callout_ext.erl (+ _leaf.erl).
-    "jit_recursion_callout_ext",
-    "jit_recursion_callout_leaf",
-    "call_ext_append_probe",
     "callext_bif_loop",
     // Real CallExt effects whose old process-dictionary values expose callback
     // replay and caller-suffix replay. The target is a separate BEAM module so the
     // caller exercises a canonical cross-module handoff.
-    "term_call_ext_effect_probe",
-    "term_call_ext_effect_target",
-    "term_to_integer_direct_probe",
     "ping_pong_bench",
     "soak_mailbox",
-    "portable_hash_sites",
-    // Multi-scheduler fairness fixtures.
-    "fairness_balanced",
-    "fairness_producer_consumer",
     // User-written OTP callback modules.
     "g1_counter",
-    "native_gen_server_transaction",
-    "g1_crasher",
-    "g1_supervisor",
-    "g1_app",
-    // gen_server lifecycle driver.
-    // Exercises gen_server start_link/call/cast/stop.
-    "g1b_driver",
-    // Supervisor lifecycle driver and callback.
-    // Supervisor lifecycle driver and dedicated callback
-    // (`g1_supervisor_drv` wraps `g1_counter` so an external exit(P, kill)
-    // drives the restart path without needing the crasher gen_server).
-    "g1d_sup_driver",
-    "g1_supervisor_drv",
-    "g1d_sup_smoke",
-    "g1d_sup_probe",
-    // Supervisor and child gen_server call across restart (ADR 0015).
-    // An OTP supervisor owns a child gen_server end to end: start and call the
-    // child, kill it, let the supervisor
-    // restarts it, then call the restarted child (fresh state). Reuses the
-    // committed g1_supervisor_drv and g1_counter callbacks.
-    "c12_sup_gen_server_driver",
-    // gen_statem two-state on/off FSM callback.
-    "g1d_statem",
     // Config reload driver + callback module.
     // Config reload: prep_config_change/0, change_application_data/2,
     // and config_change/1. The callback module omits the optional config_change/3
     // callback, exercising the undef-catch->ok path.
     "cfg_reload_driver",
     "cfg_reload_cb",
-    // Config reload callback variant; exercises callback invocation.
-    // Config reload callback variant: exports config_change/3 and verifies OTP's
-    // do_config_change actually invokes it (application_controller.erl:1823).
-    "cfg_reload_driver_v2",
-    "cfg_reload_cb_v2",
     // Non-ASCII JSON encode/decode differential.
     "json_decode_unicode",
     // OTP JSON byte and structure differential.
@@ -494,11 +273,6 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     // Closure with an environment passed to lists:foldl/3.
     "foldl_closure_env_test",
     "parallel_pool_apply_test",
-    "password_argon2_stub",
-    "password_bcrypt_stub",
-    // Real-bytecode fairness and package-parity probe for the password NIF
-    // compatibility surface. Source: sources/password_fairness_probe.erl.
-    "password_fairness_probe",
     // A dynamically built fun that mirrors the meck/proper apply pattern and
     // blocks in a `receive` (the meck mock / gen_server pattern), applied via
     // apply/2, erlang:apply/3->fun, direct call, and nested apply. The applied fun
@@ -510,81 +284,20 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     // ordinary mailbox traffic (FIFO within class). Drives alias([priority]) +
     // erlang:send(Alias, Msg, [priority]) and the two negative controls.
     "eep76_priority_msg_test",
-    // Phoenix-Channel-like gen_statem composed stress probe: drives a single
-    // interleaved event sequence (postponed pushes + postponed await CALLS, a
-    // transition that carries a next_event, state_enter callbacks, and a generic
-    // heartbeat timeout) and checks the OTP-29.0.5 callback,
-    // transition / timeout trace. Pins the postpone-vs-next_event-vs-state_enter
-    // ordering and reply-from-a-different-state contract that Phoenix Channels
-    // lean on. Any divergence routes into DREAM's timer / message-ordering /
-    // selective-receive BIFs (gen_statem runs as OTP stdlib bytecode).
-    "phx_channel_stress",
-    // gen_statem composed stress probe: call-timeout-mid-processing + the async
-    // request/response surface. A short-timeout `call` expires while the server is
-    // busy (caller gets exit:{timeout,_}; the late reply is dropped via the
-    // deactivated alias so the mailbox stays clean), then send_request /
-    // receive_response / check_response exercise the async req-resp path. Drives
-    // DREAM's monitor / alias / timer / selective-receive BIFs.
-    "statem_call_timeout_async",
-    // gen_statem composed stress probe: same-slot multi-timeout ordering, an
-    // immediate next_event vs three zero-deadline generic timeouts, and
-    // hibernate-then-timeout wakeup. Verifies that monitor/hibernate
-    // interaction wakes the process for a real-deadline timeout while hibernating.
-    // Self-asserts the OTP-29.0.5 trace; divergence routes into DREAM's timer /
-    // message-ordering / selective-receive BIFs.
-    "statem_hibernate_slots",
-    // Hibernation behavior checked against OTP 29 for both
-    // `erlang:hibernate/0` (the OTP-28+ `i_hibernate` instruction) and
-    // `erlang:hibernate/3` (the BIF): full-sweep shrinking
-    // (`erts_garbage_collect_hibernate`, `erl_gc.c:973` -- BEAM-visible through
-    // `process_info(P, total_heap_size)`) and the non-empty-mailbox guard
-    // (`erts_hibernate` skips the GC and stays runnable when anything is already
-    // queued, `beam_common.c:1568`). `probe/0` returns `ok` only when both
-    // contracts hold for both arities.
-    // Real hibernate entry/continuation fixture, pinned OTP 29.0.5.
-    "hibernate_entry",
-    "hibernate_reclaim",
-    // gen_statem composed stress probe: a state_timeout that fires while events
-    // sit postponed (the postpones are keep_state, so the deadline survives), then
-    // those postponed events re-deliver across a repeat_state re-entry. Pins the
-    // state_timeout-survives-postpone + postpone-queue-across-repeat_state ordering
-    // on DREAM's timer / message-ordering / selective-receive BIFs.
-    "statem_state_timeout_postpone",
     // Dynamic-apply intercept-dispatch consolidation: direct vs apply differential
     // for the previously-diverging intercept families (erlang:hibernate/3,
     // code:soft_purge/1 + code:purge/1, maps:iterator/2 fun-comparator HO form).
     "apply_intercept_dispatch_test",
-    // Selective-receive marker opcodes.
-    // Pinned assembly calls self process_info before consuming its receive candidate.
-    "receive_self_probe",
-    "receive_self_exit_probe",
     // Foreign process-info preserves target messages but its caller-side
     // helper resets the receive save pointer before the outer removal.
-    "receive_foreign_probe",
-    "receive_foreign_driver",
-    "receive_foreign_skip_probe",
-    "receive_foreign_skip_driver",
-    "receive_self_signal_driver",
-    "monitor_publication",
     "recv_marker_test",
     "init_get_argument_probe",
     "map_ops_test",
-    "get_map_elements_sequential",
-    "get_map_elements_wide",
     // Map term-ordering differential: size, then keys in ascending term order,
     // then values in ascending key order, driven through `<`, `lists:sort/1`,
     // `ordsets`, `gb_trees`, `gb_sets`, and ETS `ordered_set`. `check/0` compares
     // `run/0` against the OTP 29.0.5 result the module carries.
-    "map_term_order_diff",
     "maps_fold_throw_probe",
-    // Large-map iteration order and cross-path equality.
-    // Large-map iteration order and cross-path map equality.
-    "map_large_iteration",
-    "map_snapshot_perf",
-    "map_compare",
-    // Exact printer receipts and complete diagnostic byte output with nested
-    // Hybrid keys; sort_receipt/0 keeps output short during deep key comparison.
-    "term_printer_private_work",
     // Public prim_tty init/reinit PTY mode differential with compound options.
     "dream_prim_tty_init_probe",
     // Map enumeration over a map whose keys are 2-tuples
@@ -594,13 +307,7 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     "map_enum_tuplekey",
     // ETS basic round trip.
     "ets_basic_test",
-    // Numeric binding order, repeated variables, wildcards, and nested map values.
-    "ets_match_bindings_test",
-    // Repeated real match bindings with retained graph/mailbox and GC controls.
-    "ets_binding_scope_probe",
     // Magic-reference conformance (ADR 0013, section 3).
-    "ets_magic_ref_test",
-    "resource_reference_test",
     "resource_table_diagnostics",
     // Receive parking inside ets:foldl.
     "ets_foldl_receive_park_test",
@@ -632,12 +339,7 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     // on_load execution fixtures.
     "on_load_ok",
     "on_load_fail",
-    "on_load_driver",
-    "on_load_waiter_driver",
-    "on_load_fail_driver",
-    "native_wrapper_call",
     // BigInt ETF-literal loader coverage.
-    "binary_scanner_reuse",
     "bin_match",
     // Sub-byte BitBinary match tails.
     "bin_match_bits",
@@ -672,11 +374,6 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     "bs_skip_utf_test",
     // maps:iterator/2 with a function comparator.
     "maps_iterator_fun",
-    "maps_advanced_diff",
-    // (registration order is dispatch-only; see ALL_FIXTURES for the
-    // sorted public list.)
-    // put_record loader coverage for OTP native records.
-    "put_record_test",
     // bs_init_writable + private_append fast path.
     "writable_binary",
     "bignum_literal",
@@ -685,25 +382,6 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     "bignum_arith",
     "float_arith",
     "logger_calls",
-    // Telemetry handler attach-and-execute probe.
-    // Telemetry handler attach-and-execute probe.
-    // The probe calls telemetry:attach/4 from inside a lists:foreach closure to
-    // exercise the apply_fun trap+resume path that replaced the no-op intercepts.
-    // Telemetry module files (telemetry.beam, telemetry_handler_table.beam, etc.)
-    // are loaded from the acceptance phoenix_app _build tree at test time.
-    "telemetry_handler_fire_probe",
-    // Phoenix-feature follow-on: attach_many/4 + detach/1 round-trip.
-    // Phoenix-feature follow-on: telemetry:attach_many/4 + detach/1 round-trip.
-    // Exercises the multi-event attach path (insert_many in telemetry_handler_table)
-    // and the detach path that purges all events for a given handler id.
-    // Three events attached in one call; each fired and asserted; then detached and
-    // confirmed silent.
-    "telemetry_attach_many_probe",
-    // Process-model fixtures.
-    // Closure-spawn scheduling regression: a `spawn(fun)` / `spawn_link(fun)`
-    // child must be enqueued on the run queue and run its closure body. Isolates
-    // the "closure child actually runs" behaviour from the unlink machinery.
-    "closure_spawn_runs",
     // Pending-spawn suspension differential: a hold taken after `spawn/3`
     // returns but before the child's first slot survives task activation, keeps
     // the child off the run queue, and clears only on `resume_process/1`.
@@ -725,101 +403,18 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     // already in `Waiting`, retain messages without running it, and release only
     // after the last matching resume.
     "waiting_suspend",
-    // Real selected profile, monitor and timer producers for scheduler routing tests.
-    "runtime_authority_routes",
-    // Selected process BIF wrappers with resident identities authored in BEAM.
-    "process_bifs_selected",
     // Process-edge behavior differential, invoked as main([]) on both VMs.
     "process_edge_parity_probe",
-    // Thin CallExt wrapper around the `unicode:characters_to_{binary,list}/{1,2,3}`
-    // chardata-conversion surface. Drives the conversions through the production
-    // dispatch path so DREAM's native BIFs shadow the loaded `unicode.beam` as they
-    // do in production (entering `unicode.beam` directly hits its `nif_error`
-    // stubs). Exercised by `crates/dreamvm/tests/unicode_conversion_oracle.rs`.
-    "unicode_conv_wrapper",
-    // Async unlink protocol: link/unlink with concurrent exit; verifies ack semantics.
-    // OTP `bif.c::unlink_1` + `erl_proc_sig_queue.c` UNLINK / UNLINK_ACK drain.
-    "unlink_ack_protocol",
-    // Unlink-before-kill BEAM-compat regression: a non-trapping caller does
-    // `spawn_link(P)`, `unlink(P)`, `exit(P, kill)`, then `spawn_link(P2)`. The
-    // caller must survive: per OTP, `unlink/1` severs the caller's half of the
-    // link from the caller's view immediately, so the `kill` exit propagated back
-    // over the now-severed link is discarded. OTP `erl_proc_sig_queue.c`
-    // exit-signal handler: `unlinking` link -> `ignore = destroy = 1`.
-    "unlink_kill_sever",
     // kill_uncatchable_in_receive: an `exit(Child, kill)` to a process parked in a
     // `receive` (with or without `after`) must terminate it untrappably, never as
     // a catchable `exit:killed` an enclosing `try` can swallow. The supervisor
     // force-kill escalation path. OTP `erl_proc_sig_queue.c:4768-4782`:
     // `erts_set_self_exiting(c_p, killed)`, bypassing the catch stack (EXF_PANIC).
     "kill_uncatchable_in_receive",
-    // error_handler flag: set process_flag(error_handler, M); call undefined function.
-    // OTP `bif.c::process_flag_2` am_error_handler arm; `beam_common.c::call_error_handler`.
-    "error_handler_flag",
-    // Current-consumer coverage for process-owned heap and mailbox flags. The
-    // fixture installs each policy through `erlang:process_flag/2`, then exercises
-    // minor/full GC floors, binary-vheap pressure, and shared-binary max charging.
-    "process_flag_heap_policy",
-    // Selected erlang:process_flag/2 lexical CallExt and OTP differential oracle.
-    // Source: sources/process_flag_selected.erl. OTP 29.0.5.
-    "process_flag_selected",
-    // Cross-process `process_info(B, current_stacktrace)` snapshot oracle
-    // (ADR 0016). A introspects B parked in a known non-tail call chain; the
-    // reply is served through the process introspection signal.
-    "process_info_cross_stacktrace",
-    // Registered-name monitor identity across reassignment, exit, and demonitor.
-    "registered_name_monitor_identity",
-    // Cross-process `process_info/2` snapshot oracle for `dictionary`,
-    // `{dictionary, Key}`,
-    // `stack_size`, `catchlevel`, `label`, `backtrace`. A introspects B (parked in
-    // a `receive` inside a live `try`, with a seeded pdict + process label); the
-    // replies are served through the process introspection signal and shared builder.
-    "process_info_cross_o4b",
-    // Cross-process `process_info/2` snapshot oracle for `current_function`,
-    // `current_location`,
-    // `garbage_collection_info`. A introspects B (parked in a `receive` at the
-    // innermost frame of a known call chain), plus a self
-    // garbage_collection_info probe; the replies are served through the
-    // introspection signal + shared builder.
-    "process_info_cross_o4c",
-    // Cross-process `process_info(B, [Key, ...])` list-form oracle (ADR 0016).
-    // A introspects B parked in a known non-tail chain
-    // with a mix of snapshot keys (current_stacktrace, dictionary) and ordinary
-    // keys (messages, registered_name, status); the list form must return the
-    // same `{Key, Value}` pairs, in the same order, as N single-key calls.
-    // See `sources/process_info_cross_list.erl`.
-    "process_info_cross_list",
-    // Cross-process `process_info/2` over a target with no scheduled task. Folds
-    // single-key and list snapshot forms over the whole process list, including a
-    // runtime helper that never runs a slot, and checks that no call hangs. See
-    // `sources/process_info_taskless.erl`.
-    "process_info_taskless",
     // `process_info(self(), [dictionary | _])` must return the live process
     // dictionary. See
     // `sources/process_info_self_list_dict.erl`.
     "process_info_self_list_dict",
-    // Cross-process `process_info/2` over hibernated, suspended, and waiting
-    // states. A hibernated or suspended target never reaches a
-    // dispatch slot, so its snapshot keys are served from saved task state; this
-    // fixture pins the OTP 29.0.5 values (hibernate -> `{erlang, hibernate, 3}` +
-    // `{status, waiting}`; suspend -> `{status, suspended}` + the parked frame).
-    // See `sources/process_info_blocked_states.erl`.
-    "process_info_blocked_states",
-    // Real-BEAM endpoints for the selected cross-scheduler `process_info/2`
-    // transport oracle. The Rust harness fixes target and requester placement,
-    // while this module supplies a receive-parked target, an acknowledged
-    // ordinary marker, a real process-info caller, and caller-mailbox preservation
-    // across the request/reply trap. Real `exit(Target, kill)` callers preserve
-    // legacy/default parity coverage but remain outside the selected direct
-    // ProcessBIF cut, whose exact close tests inject the production signal shape.
-    // Hibernated, suspended, and sensitive targets cover off-slot service and
-    // OTP's diagnostic scrubbing rules. See
-    // `sources/process_info_selected_transport.erl`.
-    "process_info_selected_transport",
-    // A receive-parked real-BEAM `ports/0` caller for selected direct-port
-    // term-build success and post-build arm-refusal settlement. See
-    // `sources/selected_port_build_retirement.erl`.
-    "selected_port_build_retirement",
     // Socket address validation and descriptor origin/lifetime differential probe.
     // Both CLI engines execute this same compiled escript body.
     "dream_socket_sockaddr_ctype_probe",
@@ -829,12 +424,6 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     "dream_inet_socket_opts_probe",
     // Structured IP socket-option codecs and kernel-result oracle.
     "dream_socket_ip_structured_opts_probe",
-    // Complete selected lexical counters MagicRef fixture. It covers every public
-    // counters MFA, exact error metadata, a forced once-terminal retry, and a
-    // payload-bearing reference crossing scheduler homes. `add/3` and `sub/3`
-    // wrap at 64 bits, while `put/3` accepts only signed 64-bit values. See
-    // `sources/selected_counters_magic_ref.erl`.
-    "selected_counters_magic_ref",
     // `soft_purge` / `check_process_code` live-frame correctness oracle
     // (ADR 0016): a worker parked with a live frame in the old
     // instance of a module across a hot reload must keep `code:soft_purge/1` from
@@ -861,22 +450,9 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     // An off-heap mailbox does not contribute to `max_heap_size`, so the
     // same flood survives. OTP `erl_message.c:667-686` (off-heap, never folded).
     "max_heap_size_offheap_mailbox",
-    // statistics(gc|io) and system_profile shapes.
-    // statistics(garbage_collection | io) and system_profile/2 shapes for the
-    // differential oracle in statistics_profile_oracle.rs.
-    "statistics_profile_probe",
     // Run-queue statistics shapes and invariants.
     // Run-queue statistics shapes and invariants for run_queue_oracle.rs.
-    "run_queue_probe",
-    "scheduler_binding_probe",
     "dist_spawn_placement_probe",
-    // system_monitor hooks.
-    // system_monitor large_heap hook: set threshold, grow heap, assert monitor msg.
-    // OTP `erl_gc.c:884-888` + `erl_trace.c::monitor_large_heap_session`.
-    "system_monitor_large_heap",
-    // system_monitor long_gc hook: set 0ms threshold, run GC, assert monitor msg.
-    // OTP `erl_gc.c:873-882` + `erl_trace.c::monitor_long_gc_session`.
-    "system_monitor_long_gc",
     // system_monitor long_schedule hook: set 0ms threshold, busy-loop, assert msg.
     // OTP `beam_common.c:347` `check_monitor_long_schedule`.
     "system_monitor_long_schedule",
@@ -887,41 +463,11 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     // Public system-task wrapper liveness over every visible local process.
     // Source: sources/system_task_liveness.erl.
     "system_task_liveness",
-    // code_change/3 failure paths.
-    "g3_cc_error_test",
-    "g3_cc_exception_test",
-    "g3_cc_undef_test",
-    // sys protocol fidelity fixtures.
-    "r2_sys_chain_driver",
-    "r2_sys_gen_server",
-    "r2_sys_gen_statem",
-    "r2_sys_supervisor",
-    // Additional gen_event, proc_lib, and sys differentials.
-    "ge_sup_driver",
-    "proc_lib_adv_driver",
-    "sys_adv_driver",
-    "sys_adv_srv",
-    // proc_lib start, timeout, label, hibernate, and stop differential.
-    "proc_lib_ext_driver",
-    "proc_lib_ext_gs",
-    // gen:call/4 error-shape: noproc and timeout exits.
-    "gen_call_error_driver",
-    // supervisor_bridge differential.
-    "sb_bridge_cb",
-    "supervisor_bridge_driver",
     // install_release lifecycle fixtures.
-    "r3_install_release_driver",
     "r3_relup_server",
     "r3_relup_server_v2",
     "r3_relup_sup",
     "r3_relup_app",
-    // Relup restart-instruction error probe.
-    // Relup restart-instruction error probe. Checks that
-    // `release_handler:install_release/1` answers `{error, no_erts_upgrade_path}`
-    // for an ERTS-mismatched target release, and `heart:set_cmd/1` (etc.) no
-    // longer crash with `badarg` now that DREAM never runs a `heart` process.
-    // Source: sources/release_restart_intercept_test.erl.
-    "release_restart_intercept_test",
     // systools make_script and make_relup drivers.
     // systools:make_script BUILD-side driver: runs `systools:make_script/2` over a
     // `.rel` file and returns the generated `.script` term + `.boot` bytes for a
@@ -931,132 +477,36 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     // `.rel` files + appups and returns the generated relup term for a
     // byte-differential against C BEAM. Source: sources/systools_make_relup_driver.erl.
     "systools_make_relup_driver",
-    // v1 module for the make_relup probe (`-vsn("1")`). The relapp the relup
-    // upgrades. Source: sources/systools_relup_mod.erl.
-    "systools_relup_mod",
-    // v2 counterpart of `systools_relup_mod` (same module name, `-vsn("2")`).
-    // Compiled to a distinct stem so both versions commit; the probe writes its
-    // bytes as the relapp-2 `systools_relup_mod.beam`. Source:
-    // sources/systools_relup_mod_v2.erl.
-    "systools_relup_mod_v2",
-    // Second module for the make_relup probe's richer appup: ADDED in the v2
-    // upgrade + DELETED in the downgrade. Source: sources/systools_relup_extra.erl.
-    "systools_relup_extra",
     // Distributed-application placement fixtures.
     "r5_dist_app",
     "r5_dist_app_sup",
     "r5_dist_app_server",
-    "r5_dist_app_driver",
     // Outbound cross-node exit/2 / link/1 / unlink/1 2-daemon driver.
     // Outbound cross-node exit/2 / link/1 / unlink/1 2-daemon differential driver.
     // Loaded on both daemons; the actor node drives the live signals against a
     // target pid on the peer. Compiled from sources/dist_exit_link_drv.erl; the
     // committed oracle is sources/dist_exit_link_make_oracle.escript -> C BEAM.
     "dist_exit_link_drv",
-    // Remote monitor-establishment failure probe: observes the exact tagged
-    // `{Name, Node}` DOWN and whether each monitor-alias mode accepts a later send.
-    // Source: sources/dist_monitor_failure_probe.erl.
-    "dist_monitor_failure_probe",
     // Public same-node distribution probe: connect_node(node()) and stale-
     // creation external-pid monitors, followed by node/kernel/file liveness checks.
     // Source: sources/self_node_routing.erl.
     "self_node_routing",
     "r4_releases_lifecycle_driver",
-    "g3_code_change_test",
-    // gen_statem code_change/4 fixture.
-    "g3_statem_cc_test",
-    // gen_statem callback modes and actions.
-    "g6_statem_hef",
-    "g6_statem_state_enter",
-    "g6_statem_postpone",
-    "g6_statem_next_event",
-    "g6_statem_timeouts",
-    // Additional gen_statem timer and ordering probes.
-    "g6_statem_adv_postpone_order",
-    "g6_statem_adv_state_timeout",
-    "g6_statem_adv_event_timeout",
-    "g6_statem_adv_named_timeouts",
-    "g6_statem_adv_next_event_order",
-    "g6_statem_adv_state_enter",
-    "g6_statem_adv_repeat_state",
-    "g6_statem_adv_stop_and_reply",
-    "g6_statem_adv_enter_loop",
-    "g6_statem_adv_format_status",
-    // Two-phase rolling-upgrade sentinel.
-    // v1: `which/0 -> v1`. v2: same module name, `which/0 -> v2`.
-    "dreamvm_rolling_sentinel",
-    "dreamvm_rolling_sentinel_v2",
-    // Supervisor restart intensity.
-    "g4_max_restart_sup",
-    "g4_max_restart_driver",
     // proc_lib:my_info_1/3-shaped self-introspection during a process's own
     // termination code: `process_info(self(), [registered_name, dictionary,
     // messages, ...])` must read live state, not `undefined`.
     "proc_info_self_my_info",
-    // Restart intensity with a self-crashing child (proc_lib crash-report
-    // path), distinct from g4's external `exit(Pid, kill)` (which bypasses the
-    // crash report). Exercises `process_info(self(), ...)`-during-own-termination.
-    "g6_crash_intensity_sup",
-    "g6_self_crasher",
-    "g6_crash_intensity_driver",
-    // Supervisor strategy probes.
-    "g5_one_for_all_sup",
-    "g5_one_for_all_driver",
-    "g5_rest_for_one_sup",
-    "g5_rest_for_one_driver",
-    "g5_simple_one_for_one_sup",
-    "g5_simple_one_for_one_driver",
-    // Additional supervisor semantics: restart-type matrix
-    // (transient/temporary), auto_shutdown, and introspection-API shapes.
-    // All four drivers are differential against OTP 29.0.5 (each returns
-    // `pass` only when DREAM's observable behaviour matches the OTP oracle).
-    "g7_exit_worker",
-    "g7_transient_sup",
-    "g7_transient_driver",
-    "g7_temporary_sup",
-    "g7_temporary_driver",
-    "g7_auto_shutdown_sup",
-    "g7_auto_shutdown_driver",
-    "g7_introspect_driver",
-    "g7_order_worker",
-    "g7_order_sup",
-    "g7_brutal_sup",
-    "g7_shutdown_order_driver",
-    // Supervision-tree graceful-shutdown probe: an `:infinity`-shutdown child that
-    // traps exits and is parked in `gen_tcp:accept` (a never-resolving async-I/O
-    // BIF trap) when the supervisor stops it. The minimal shrink of the
-    // ThousandIsland/Bandit `application:stop/1` hang -- an exit signal must abort
-    // the trap-parked blocking BIF so the child terminates and the supervisor's
-    // `terminate_children` (with `shutdown => infinity`, no kill fallback) returns.
-    "sup_infinity_accept_child",
-    "sup_infinity_accept_sup",
-    "sup_infinity_accept_driver",
-    // Composed gen_server, sys, and proc_lib stress sequence. A feature-rich
-    // worker (gss_worker), its supervised+registered variant (gss_worker_named),
-    // a one_for_one supervisor (gss_sup), and the interleaved-sequence driver
-    // (gss_composed_driver) that self-checks every leg against OTP 29.0.5.
-    "gss_worker",
-    "gss_worker_named",
-    "gss_sup",
-    "gss_composed_driver",
     // Legacy format_status/2 get_status path. A gen_server
     // that exports format_status/2 but not /1, exercising the {false, true}
     // branch of gen:format_status/4 -- Mod:format_status(Opt, [PDict, State]) is
     // invoked and its return spliced into sys:get_status's Misc as '$status'. The
     // callback scrubs a secret key to 'GONE'. gss_fs2_driver drives get_state /
     // replace_state / get_status and self-checks against OTP 29.0.5.
-    "gss_fs2_worker",
-    "gss_fs2_driver",
     "select_arity_test",
     "trim_test",
     "try_catch_test",
     "update_record_test",
-    "y_slot_exception_reason",
     "wait_timeout_test",
-    // gen_event verification probe.
-    "gen_event_probe",
-    // os_mon application and LiveDashboard callback probe.
-    "os_mon_callback_probe",
     // ct_util startup probe.
     "ct_util_probe",
     // Small Common Test suite: two passing and two failing cases.
@@ -1068,12 +518,6 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     // `ct:run_test/1 -> {5,2,{1,0}}` (5 ok, 2 failed, 1 user-skip of 8 cases).
     // Source: sources/deep_SUITE.erl + the deep_SUITE.cfg require-config file.
     "deep_SUITE",
-    // Common Test timetrap suite.
-    // Common Test timetrap suite: one in-budget case + one that exceeds a 2s
-    // timetrap. The over-budget case must be killed by the parked timetrap
-    // watchdog and counted Failed. OTP 29.0.5
-    // oracle: `ct:run_test/1 -> {1,1,{0,0}}`. Source: sources/timetrap_SUITE.erl.
-    "timetrap_SUITE",
     // Common Test framework-feature suites (ct/eunit differential sweep).
     // Common Test framework-feature suites (ct/eunit differential sweep).
     // `hooks_SUITE` exercises the full ct_hooks (CTH) callback sequence via a
@@ -1096,85 +540,10 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     // oracle: `ct:run_test/1 -> {5,3,{1,0}}` (5 ok, 3 failed, 1 user-skip of 9
     // cases, exit 1). Source: sources/discovery_SUITE.erl + discovery_SUITE.cfg.
     "discovery_SUITE",
-    // eunit framework-feature driver (generators/fixtures/assert shapes).
-    // eunit framework-feature driver: runs eunit:test/2 over generators + setup/
-    // foreach fixtures and self-asserts the ok|error result contract plus the
-    // ?assert* macro failure-term shapes ({assertEqual,[...]}, {assert,[...]},
-    // {assertMatch,[...]}, {assertException,[...]}) against the OTP 29.0.5 oracle.
-    "eunit_framework_driver",
     // :dbg and recon-style trace smoke.
     "dbg_trace_smoke",
-    // :dbg empty-match-spec (`dbg:tpl(M, F, [])`) call-trace smoke.
-    // :dbg empty-match-spec (`dbg:tpl(M, F, [])`) call-trace smoke. Drives the
-    // EMPTY match-spec `[]` path -- which OTP treats as the unconditional
-    // `[{'_', [], []}]` shortway -- through the real trace BIFs from bytecode.
-    // Source: sources/dbg_tpl_empty_ms.erl. Compiled against OTP 29.0.5.
-    "dbg_tpl_empty_ms",
-    // Selected lexical call matcher and trace-before-body ordering differential.
-    // Sources: sources/selected_call_trace{,_peer}.erl. Compiled against OTP 29.0.5.
-    "selected_call_trace",
-    "selected_call_trace_peer",
-    // Selected exception-from ordering across caught handlers and owner exit.
-    // Source: sources/selected_exception_trace.erl. Compiled against OTP 29.0.5.
-    "selected_exception_trace",
     // Port-tracer lifecycle: new_ports default inheritance and birth/close events.
     "trace_port_lifecycle",
-    // dbg:tpl local tail-call trace regression.
-    "tpl_tail_call",
-    // dbg:tpl call-trace pattern whitelist: `call` flag without a pattern
-    // traces nothing; only the patterned MFA fires.
-    // Ordinary signal boundaries compiled against the pinned OTP.
-    "signal_drain_sites",
-    // A loop of erlang:yield/0 round trips, to count what a slot exit costs.
-    "slot_route_lookups",
-    // Hop, call, selective-receive and cons workloads for the storage access laws.
-    "slot_storage_probe",
-    // Ordinary execution roots retained across explicit GC, compiled with pinned OTP.
-    "observed_gc",
-    "async_bif_trap",
-    "pending_trap_resume",
-    "tpl_whitelist",
-    // bare `trace_pattern(MFA, true, [local])` non-tail call delivery.
-    "tpl_bare_local",
-    // dets lifecycle probe.
-    "dets_probe",
-    // inets boot and httpd round trip.
-    "inets_probe",
-    // Active-mode delivery check within the inets boot context.
-    "inets_with_active_check",
-    // httpc HTTP client surface differential.
-    "httpc_surface",
-    // Additional httpc behaviors: redirects, cookies,
-    // streaming, async cancel, keep-alive, profiles, gzip.
-    "httpc_client_deep",
-    // inets httpd file-serving differential.
-    "httpd_serve_probe",
-    // inets httpd HTTPS differential.
-    "httpd_https_probe",
-    "httpd_https_esi",
-    "httpd_modchain_probe",
-    "httpd_esi_callbacks",
-    // Differential probe of inets mod_cgi (external executable CGI scripts).
-    "httpd_cgi_probe",
-    // Isolated active-mode socket delivery probe.
-    "tcp_active_once_probe",
-    "tcp_active_idle_park_liveness",
-    // controlling_process + active-mode probe.
-    "tcp_active_controlling_process_probe",
-    // connect/4 + send + {active, once} + receive probe (httpc_handler scenario).
-    "tcp_client_active_probe",
-    // ranch 2.2.0 acceptor model over gen_tcp (accept + controlling_process
-    // handoff + passive recv/send echo loop).
-    "ranch_acceptor_model_echo",
-    // Persistent TLS acceptor liveness after a failed handshake: the loop
-    // must keep accepting new connections after a client is rejected.
-    "tls_acceptor_failed_handshake_liveness",
-    // {active, once} with 'after infinity' receive (gen_server loop scenario).
-    "tcp_active_wait_infinity_probe",
-    // Two simultaneous active-mode sockets (httpc_handler + httpd_request_handler).
-    "tcp_two_active_sockets_probe",
-    // Active-mode delivery with background TrapWaiting process.
-    "tcp_active_with_trap_waiting",
     // OTP behaviour modules (OTP 29.0.5, stdlib-8.0, kernel-11.0.1).
     // seq_trace event surface: a single process with an active token + send/receive/
     // print flags self-sends, receives, and prints, so the node-global system seq
@@ -1183,11 +552,6 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     "seq_trace_events",
     // Trace hooks: emit_return_to, emit_send, emit_recv, emit_spawn, emit_exit, emit_gc.
     "trace_events",
-    // `erlang:trace_pattern/3` wildcard match-count differential: a module wildcard
-    // pattern returns the number of functions matched (exported for `global`, all
-    // for `[local]` / `[call_count]`), not a constant 1. Driven by
-    // trace_pattern_count_oracle.rs (full-boot harness, fixture traces itself).
-    "trace_pattern_count",
     // Trace match-spec evaluation (guard gating, return_trace, message).
     "trace_matchspec",
     // Trace-event completeness, including process sub-events
@@ -1198,21 +562,10 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     // succeeds but suppresses delivery, while a distinct tracer still receives
     // the forced collection's start/end pair.
     "trace_self_gc",
-    // set_on_link / set_on_first_link trace-flag inheritance: a SOL/SOL1-traced
-    // linker links to two parked targets; each target inherits the linker's procs
-    // flag + tracer at link time and emits its own register/unregister procs pair
-    // (SOL1 -> only the first target). Driven by the SOS/SOL inheritance oracle.
-    "trace_sol_events",
-    // set_on_spawn / set_on_first_spawn trace-flag inheritance: a SOS/SOS1-traced
-    // parent spawns two children; each inherits the parent's procs flag + tracer at
-    // spawn and emits its own register/unregister procs pair (SOS1 -> only the
-    // first child). Driven by the SOS/SOL inheritance oracle.
-    "trace_sos_events",
     // spawn_link parent-side procs events: a `[procs]`-traced parent does a linked
     // spawn in both the MFA form (spawn_link/3) and the fun form (spawn_link/1).
     // Each emits a parent-side `spawn` + `link` pair; the fun-form spawn MFA is
     // `{erlang, apply, [Fun, []]}`. Driven by the spawn_link trace oracle.
-    "trace_spawn_link_events",
     "logger_olp_probe",
     "ho_bif_oracle",
     // Broad higher-order BIF differential fixture (ADR 0008). Companion to
@@ -1229,19 +582,6 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     // dispatches each export through the scheduler and applies the shared exact
     // value/exception assertion. Source: sources/lists_ho_oracle.erl. OTP 29.0.5.
     "lists_ho_oracle",
-    // Real-bytecode selected erlang:list_to_tuple/1 result and failure oracle.
-    // Source: sources/list_to_tuple_selected.erl. OTP 29.0.5.
-    "list_to_tuple_selected",
-    // Selected lexical process-BIF oracle for exact name-registry identity results
-    // and current-generation export visibility. Source:
-    // sources/selected_name_export_observation.erl. OTP 29.0.5.
-    "selected_name_export_observation",
-    // Actual shutdown hook completion and reduction-budget exhaustion entries.
-    // Source: sources/shutdown_drain_hooks.erl. OTP 29.0.5.
-    "shutdown_drain_hooks",
-    // Public init subscription used by independent-VM startup gate tests.
-    // Source: sources/init_started_gate.erl. OTP 29.0.5.
-    "init_started_gate",
     // Trace-pattern validation, publication, and breakpoint-class differential.
     // Source: sources/dream_trace_pattern_profile_probe.erl. OTP 29.0.5.
     "dream_trace_pattern_profile_probe",
@@ -1252,35 +592,11 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     // Source: sources/Elixir.PortedNif.Native.erl. OTP 29.0.5.
     "Elixir.PortedNif.Native",
     "elixir_uri_path_override",
-    // Selected persistent-term bounded Hybrid detach and table round-trip oracle.
-    // Source: sources/selected_persistent_term_hybrid_detach.erl. OTP 29.0.5.
-    "selected_persistent_term_hybrid_detach",
-    // Selected process-local garbage-collection settlement and continuation
-    // oracle. Source: sources/selected_self_gc_settlement.erl. OTP 29.0.5.
-    "selected_self_gc_settlement",
     "on_demand_registrar_probe",
-    "time_offset_monitor_oracle",
-    // Pinned-OTP real-BEAM differential for selected erlang:ceil/1.
-    "selected_ceil_oracle",
     // Internal integer-parser protocol through a real call_ext to the OTP BIF.
     "erts_internal_integer_oracle",
     // Local erlang:spawn_opt/4 semantics against pinned OTP.
-    "selected_spawn_opt_oracle",
     "loader_candidate_oracle",
-    // Selected erlang:yield/0 ordinary/deferred-tail settlement and scheduler
-    // boundary oracle. Source: sources/selected_yield_settlement.erl. OTP 29.0.5.
-    "selected_yield_settlement",
-    // Real selected inbox GC and timer authority fixture. Source:
-    // sources/selected_inbox_timer_authority.erl. OTP 29.0.5.
-    "selected_inbox_timer_authority",
-    // Selected receive-candidate source-stability oracle. Source:
-    // sources/selected_receive_candidate_source_stability.erl. OTP 29.0.5.
-    "selected_receive_candidate_source_stability", // Preemption and park-survival coverage for yieldable native higher-order BIFs.
-    // Source: sources/ho_bif_preempt.erl. OTP version: 29.0.5.
-    "ho_bif_preempt",
-    // Real OTP `dict`, including the `ets:foldl(..,dict:store(..),dict:new(),T)`
-    // callback the Dialyzer code server runs (`ets_dict_to_dict/1`).
-    // The actual managed cookie callback and its protected ETS state.
     "otp/auth",
     "otp/dict",
     "otp/gen_server",
@@ -1339,17 +655,9 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     // directions, FIFO, message_queue_len, and selective-receive save position.
     // Source: sources/convergence_apply_mailbox.erl.
     "convergence_apply_mailbox",
-    // One process-local state authority: dictionary reads, writes, erase and
-    // process flags cross the apply boundary in both directions. Source:
-    // sources/convergence_apply_pdict.erl.
-    "convergence_apply_pdict",
     // Exact process-dictionary equality and all seven dynamic apply MFAs. Source:
     // sources/selected_process_dictionary.erl.
     "selected_process_dictionary",
-    // One exception edge: class, reason and the CALLER's own stack frame after a
-    // raise inside an applied target. Source:
-    // sources/convergence_apply_exception.erl.
-    "convergence_apply_exception",
     // Fun identity and higher-order provenance, including OTP 27+'s creator-pid
     // normalisation to the local init process. Source:
     // sources/convergence_fun_identity.erl.
@@ -1358,36 +666,18 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     // Drives the two convergence_fun_gen generations below. Source:
     // sources/convergence_fun_lifecycle.erl.
     "convergence_fun_lifecycle",
-    // Generations 1 and 2 of the reload target. BOTH declare
-    // -module(convergence_fun_gen) (the mismatched-module compile pattern), so
-    // neither appears in list_fixtures: there is deliberately no
-    // convergence_fun_gen.beam on any code path, which keeps the lifecycle
-    // differential hermetic against autoload. Sources:
-    // sources/convergence_fun_gen_v1.erl, sources/convergence_fun_gen_v2.erl.
-    "convergence_fun_gen_v1",
-    "convergence_fun_gen_v2",
     // The distribution half of the fun semantics: which node's code a received
     // fun resolves against, what a receiver does with a generation it has never
     // loaded, and whose init process `fun_info(Fun, pid)` names once a fun has
     // crossed a wire. Drives the two convergence_fun_gen generations above from
     // both ends of a two-node topology. Source: sources/convergence_fun_dist.erl.
     "convergence_fun_dist",
-    // Real OTP application, compiled Rust child and structured logger consumer.
-    "convergence_hosted_application",
     // The application-shaped mixed-loop target: yielding, collecting, receiving
     // and served-process entry points called both by the pure-BEAM differential
     // and by the Rust-side native loop. Source:
     // sources/convergence_mixed_target.erl.
     "convergence_mixed_target",
     "native_boundary_mixed",
-    "native_resource_shutdown",
-    "native_tls_shutdown",
-    // A distinct defining generation for cached local closure lifecycle tests.
-    "convergence_mixed_target_v2",
-    // Priority message reception: the two-sided opt-in rule, queue jumping,
-    // selective-receive preference and the process_info flag that reports the
-    // state. Source: sources/convergence_priority_messages.erl.
-    "convergence_priority_messages",
 ];
 
 /// Returns the committed `.beam` bytes for the named fixture.
@@ -1513,16 +803,10 @@ pub fn fixture_path(name: &str) -> PathBuf {
 /// with `code:load_binary/3`, so they must not find it by autoload.
 const SHARED_MODULE_FIXTURES: &[&str] = &[
     "elixir_uri_path_override",
-    "convergence_fun_gen_v1",
-    "convergence_fun_gen_v2",
-    "convergence_mixed_target_v2",
     "crypto",
     "cpc_self_probe_v2",
     "delete_reload_target_v2",
-    "dreamvm_rolling_sentinel_v2",
-    "jit_callext_b_v2",
     "r3_relup_server_v2",
-    "systools_relup_mod_v2",
 ];
 
 /// Returns primary fixture names in deterministic (sorted) order.
