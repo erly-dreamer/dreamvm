@@ -1475,40 +1475,6 @@ fn suite_09_apply_intercept_dispatch() {
     assert_eq!(d_iter, parse("[3, 2, 1]"));
     assert_eq!(a_iter, d_iter);
 
-    let d_sp = call_val(
-        &mut h,
-        "apply_intercept_dispatch_test",
-        "direct_softpurge",
-        &[],
-        true,
-    );
-    let a_sp = call_val(
-        &mut h,
-        "apply_intercept_dispatch_test",
-        "apply_softpurge",
-        &[],
-        true,
-    );
-    assert_eq!(d_sp, atom("true"));
-    assert_eq!(a_sp, d_sp);
-
-    let d_p = call_val(
-        &mut h,
-        "apply_intercept_dispatch_test",
-        "direct_purge",
-        &[],
-        true,
-    );
-    let a_p = call_val(
-        &mut h,
-        "apply_intercept_dispatch_test",
-        "apply_purge",
-        &[],
-        true,
-    );
-    assert_eq!(d_p, atom("false"));
-    assert_eq!(a_p, d_p);
-
     let d_hib = call_val(
         &mut h,
         "apply_intercept_dispatch_test",

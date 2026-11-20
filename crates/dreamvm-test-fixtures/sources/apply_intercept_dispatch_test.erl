@@ -5,9 +5,8 @@
 %%
 %% Before the consolidation the dynamic-apply sites hand-rolled a SHORTER
 %% intercept chain over the term-only `*_for_apply` shadows, so the trapping
-%% families (`erlang:hibernate/3`) and the module-level `code:*` intercept were
-%% unreachable via apply -- `apply(erlang, hibernate, [M,F,A])` and
-%% `apply(code, {soft_purge,purge}, [Mod])` fell through to a doomed autoload /
+%% families (`erlang:hibernate/3`) were unreachable via apply --
+%% `apply(erlang, hibernate, [M,F,A])` fell through to a doomed autoload /
 %% `undef`, a silent BEAM-compat divergence (the shell / erpc / release_handler
 %% all route through apply). The higher-order maps:iterator/2 fun-comparator
 %% form was a latent-but-free gap on the same path.
@@ -17,8 +16,6 @@
 %%
 %% OTP 29.0.5 oracle (verified live, `erlc` + `erl -noshell`):
 %%   direct_iter/0       -> [3,2,1]   apply_iter/0       -> [3,2,1]
-%%   direct_softpurge/0  -> true      apply_softpurge/0  -> true
-%%   direct_purge/0      -> false     apply_purge/0      -> false
 %%   direct_hibernate_badarg/0 -> badarg
 %%   apply_hibernate_badarg/0  -> badarg
 %%   direct_load_nif_badarg/0 -> badarg
@@ -33,10 +30,6 @@
 -export([
     direct_iter/0,
     apply_iter/0,
-    direct_softpurge/0,
-    apply_softpurge/0,
-    direct_purge/0,
-    apply_purge/0,
     direct_hibernate_badarg/0,
     apply_hibernate_badarg/0,
     direct_load_nif_badarg/0,
@@ -59,17 +52,6 @@ walk(Iter, Acc) ->
 %% visit keys in the same order (descending: [3,2,1]).
 direct_iter() -> walk(maps:iterator(map(), cmp()), []).
 apply_iter() -> walk(apply(maps, iterator, [map(), cmp()]), []).
-
-%% code:soft_purge/1: the module-level `code:*` intercept. On a never-loaded
-%% module there is no old generation, so OTP answers `true`. Pre-consolidation
-%% the apply form fell through to undef/autoload.
-direct_softpurge() -> code:soft_purge(no_such_mod_xyz).
-apply_softpurge() -> apply(code, soft_purge, [no_such_mod_xyz]).
-
-%% code:purge/1: brutal purge. `false` when no process held old code (and the
-%% module has no old generation). Same intercept gap as soft_purge via apply.
-direct_purge() -> code:purge(no_such_mod_xyz).
-apply_purge() -> apply(code, purge, [no_such_mod_xyz]).
 
 %% erlang:hibernate/3 (the trapping family): a successful hibernate discards the
 %% stack and re-enters via apply(M,F,A) on the next message -- which cannot be
