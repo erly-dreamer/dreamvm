@@ -2,7 +2,7 @@
 //! deterministic `SimCluster` discrete-event stepper built on `PidSlotDirectory`,
 //! `SignalEnvelope`, `DetachedTerm`, `SchedulerDoorbell`, and `LocalTimerWheel`.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
@@ -4527,6 +4527,46 @@ pub struct CompletedActorRecord {
     pub total_reds: u64,
 }
 
+/// Exit records of the processes a host asked to observe.
+///
+/// Only pids registered with [`Self::watch`] before they exit are recorded: the host
+/// spawn APIs and `-on_load` owners register theirs. A long-running VM therefore does
+/// not keep one record for every process that ever exited.
+#[derive(Debug, Default)]
+pub struct CompletedRecords {
+    watched: HashSet<u64>,
+    done: HashMap<u64, CompletedActorRecord>,
+}
+
+impl CompletedRecords {
+    /// Records `pid`'s exit when it happens.
+    pub fn watch(&mut self, pid: RawWord) {
+        self.watched.insert(pid.0);
+    }
+
+    fn record(&mut self, pid: RawWord, record: CompletedActorRecord) {
+        if self.watched.remove(&pid.0) {
+            self.done.insert(pid.0, record);
+        }
+    }
+
+    #[must_use]
+    pub fn get(&self, pid: RawWord) -> Option<&CompletedActorRecord> {
+        self.done.get(&pid.0)
+    }
+
+    /// Removes and returns `pid`'s record.
+    pub fn take(&mut self, pid: RawWord) -> Option<CompletedActorRecord> {
+        self.done.remove(&pid.0)
+    }
+
+    pub fn clear(&mut self) {
+        self.done.clear();
+    }
+}
+
+pub type SharedCompletedRecords = Arc<Mutex<CompletedRecords>>;
+
 pub type CustomBeamFn<'a> = dyn FnMut(
         &mut Actor,
         &CodeServer,
@@ -4589,7 +4629,7 @@ pub struct SchedulerShard {
     drain_signals: Vec<SignalEnvelope, OriginAlloc<Processes>>,
     drain_spawns: Vec<PendingSpawn, OriginAlloc<Processes>>,
     drain_dirty: Vec<u32, OriginAlloc<Processes>>,
-    results: Option<Arc<Mutex<HashMap<u64, CompletedActorRecord>>>>,
+    results: Option<SharedCompletedRecords>,
 }
 
 impl SchedulerShard {
@@ -4599,7 +4639,7 @@ impl SchedulerShard {
         dir: Arc<PidSlotDirectory>,
         code_server: Arc<CodeServer>,
         atoms: Arc<AtomTable>,
-        results: Option<Arc<Mutex<HashMap<u64, CompletedActorRecord>>>>,
+        results: Option<SharedCompletedRecords>,
     ) -> Self {
         Self::with_observability(
             sched_id,
@@ -4622,7 +4662,7 @@ impl SchedulerShard {
         atoms: Arc<AtomTable>,
         flight_ring: Arc<FlightRing>,
         default_gates: Arc<AtomicU32>,
-        results: Option<Arc<Mutex<HashMap<u64, CompletedActorRecord>>>>,
+        results: Option<SharedCompletedRecords>,
     ) -> Self {
         let mut slots = Vec::with_capacity(64);
         slots.resize_with(64, || None);
@@ -4957,8 +4997,8 @@ impl SchedulerShard {
             Err(undef_reason) => {
                 self.terminated_count = self.terminated_count.wrapping_add(1);
                 if let Some(rec) = &self.results {
-                    rec.lock().unwrap().insert(
-                        req.pid.0,
+                    rec.lock().unwrap().record(
+                        req.pid,
                         CompletedActorRecord {
                             normal_return: None,
                             uncaught_exception: Some((ATOM_ERROR, undef_reason.clone())),
@@ -6058,10 +6098,13 @@ impl SchedulerShard {
         let links = core::mem::replace(&mut actor.exec.links, Vec::new_in(OriginAlloc::new()));
         let monitors =
             core::mem::replace(&mut actor.exec.monitors, Vec::new_in(OriginAlloc::new()));
+        let outbound_monitors = actor.exec.cold_suspended.as_mut().map(|cold| {
+            core::mem::replace(&mut cold.outbound_monitors, Vec::new_in(OriginAlloc::new()))
+        });
 
         if let Some(rec) = &self.results {
-            rec.lock().unwrap().insert(
-                pid.0,
+            rec.lock().unwrap().record(
+                pid,
                 CompletedActorRecord {
                     normal_return,
                     uncaught_exception,
@@ -6118,6 +6161,20 @@ impl SchedulerShard {
                     reason: reason.clone(),
                 },
             );
+        }
+        // An exiting process removes the monitors it holds, as OTP's
+        // `erts_proc_exit_handle_monitor` (`erl_monitor_link.c`) does, so targets stop
+        // listing it in `monitored_by` and drop the entry.
+        for (monitor_ref, target) in outbound_monitors.into_iter().flatten() {
+            if target.as_pid().is_some() {
+                let _ = self.dir.send_signal(
+                    target,
+                    SignalEnvelope::Demonitor {
+                        observer: pid,
+                        monitor_ref,
+                    },
+                );
+            }
         }
 
         drop(actor);
@@ -6238,7 +6295,7 @@ pub struct SimCluster {
     pub virtual_ms: u64,
     pub wake_epochs_ms: Vec<u64>,
     rng_state: u64,
-    results: Arc<Mutex<HashMap<u64, CompletedActorRecord>>>,
+    results: SharedCompletedRecords,
     active_on_loads: Vec<(u32, RawWord)>,
     halt_status: Option<i32>,
     target_actor: Option<RawWord>,
@@ -6269,7 +6326,7 @@ impl SimCluster {
         let count = dir.num_schedulers();
         let flight_ring = Arc::new(FlightRing::with_capacity_pow2(512));
         let default_gates = Arc::new(AtomicU32::new(0));
-        let results = Arc::new(Mutex::new(HashMap::new()));
+        let results: SharedCompletedRecords = Arc::default();
         let shards = (0..count)
             .map(|i| {
                 SchedulerShard::with_observability(
@@ -6342,6 +6399,7 @@ impl SimCluster {
         let mod_atom = self.atoms.intern(mod_name);
         let fun_atom = self.atoms.intern(fun_name);
         let (sched_id, pid, slot_idx) = self.dir.reserve_pid_round_robin();
+        self.watch_result(pid);
         let mut det_args: Vec<DetachedTerm, OriginAlloc<Processes>> =
             Vec::with_capacity_in(args.len(), OriginAlloc::new());
         for a in args {
@@ -6366,6 +6424,7 @@ impl SimCluster {
 
     pub fn spawn_rust_async(&mut self, body: Box<dyn AsyncActorBody>) -> RawWord {
         let (sched_id, pid, slot_idx) = self.dir.reserve_pid_round_robin();
+        self.watch_result(pid);
         self.dir.shards[sched_id as usize].enqueue_spawn(PendingSpawn {
             pid,
             slot_idx,
@@ -6385,6 +6444,7 @@ impl SimCluster {
         Fut: Future<Output = RawWord> + Send + 'static,
     {
         let (sched_id, pid, slot_idx) = self.dir.reserve_pid_round_robin();
+        self.watch_result(pid);
         let fh = Box::new(AsyncFutureHome::new(pid, factory));
         self.dir.shards[sched_id as usize].enqueue_spawn(PendingSpawn {
             pid,
@@ -6401,6 +6461,7 @@ impl SimCluster {
 
     pub fn spawn_service<S: TypedGenServer>(&mut self, state: S) -> RawWord {
         let (sched_id, pid, slot_idx) = self.dir.reserve_pid_round_robin();
+        self.watch_result(pid);
         let svc: Box<dyn ServiceHomeObj> = ServiceHome::boxed(state);
         self.dir.shards[sched_id as usize].enqueue_spawn(PendingSpawn {
             pid,
@@ -6417,6 +6478,7 @@ impl SimCluster {
 
     pub fn spawn_fiber<C: FiberCoroutine>(&mut self, coro: C) -> RawWord {
         let (sched_id, pid, slot_idx) = self.dir.reserve_pid_round_robin();
+        self.watch_result(pid);
         self.dir.shards[sched_id as usize].enqueue_spawn(PendingSpawn {
             pid,
             slot_idx,
@@ -6481,17 +6543,18 @@ impl SimCluster {
         )
     }
 
+    /// The exit record of a host-spawned process, once it has exited.
     pub fn completed_record(&self, pid: RawWord) -> Option<CompletedActorRecord> {
-        self.results.lock().unwrap().get(&pid.0).cloned()
+        self.results.lock().unwrap().get(pid).cloned()
     }
 
-    pub fn all_completed_records(&self) -> Vec<(u64, CompletedActorRecord)> {
-        self.results
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|(&k, v)| (k, v.clone()))
-            .collect()
+    /// Removes and returns the exit record of a host-spawned process.
+    pub fn take_completed_record(&self, pid: RawWord) -> Option<CompletedActorRecord> {
+        self.results.lock().unwrap().take(pid)
+    }
+
+    fn watch_result(&self, pid: RawWord) {
+        self.results.lock().unwrap().watch(pid);
     }
 
     pub fn clear_completed_records(&self) {
@@ -6918,6 +6981,8 @@ impl SimCluster {
         };
 
         let (sched_id, owner_pid, slot_idx) = self.dir.reserve_pid_round_robin();
+
+        self.watch_result(owner_pid);
         let staged = self.mutate_code_server(|cs| cs.stage_on_load(mod_in, owner_pid));
         let (pend_id, pend_arc) = match staged {
             Ok(pair) => pair,
@@ -7192,7 +7257,7 @@ pub struct MultiSchedulerPool {
     target_actor: Arc<AtomicU64>,
     done_pair: Arc<(Mutex<()>, Condvar)>,
     shutdown: Arc<AtomicBool>,
-    results: Arc<Mutex<HashMap<u64, CompletedActorRecord>>>,
+    results: SharedCompletedRecords,
     workers: Vec<JoinHandle<()>>,
 }
 
@@ -7223,7 +7288,7 @@ impl MultiSchedulerPool {
         let target_actor = Arc::new(AtomicU64::new(0));
         let done_pair = Arc::new((Mutex::new(()), Condvar::new()));
         let shutdown = Arc::new(AtomicBool::new(false));
-        let results = Arc::new(Mutex::new(HashMap::new()));
+        let results: SharedCompletedRecords = Arc::default();
 
         let mut workers = Vec::with_capacity(count);
         for i in 0..count {
@@ -7344,7 +7409,8 @@ impl MultiSchedulerPool {
                                 && results_c
                                     .lock()
                                     .unwrap_or_else(|e| e.into_inner())
-                                    .contains_key(&tgt)
+                                    .get(RawWord(tgt))
+                                    .is_some()
                             {
                                 let _g = done_c.0.lock().unwrap_or_else(|e| e.into_inner());
                                 done_c.1.notify_all();
@@ -7534,6 +7600,7 @@ impl MultiSchedulerPool {
             }
             if let Some(epc) = mod_in.on_load_entry_pc {
                 let (sched_id, owner_pid, slot_idx) = self.dir.reserve_pid_round_robin();
+                self.watch_result(owner_pid);
                 let staged = Arc::make_mut(&mut working).stage_on_load(mod_in, owner_pid);
                 match staged {
                     Ok((pend_id, _)) => {
@@ -7617,6 +7684,7 @@ impl MultiSchedulerPool {
         let mod_atom = self.atoms.intern(mod_name);
         let fun_atom = self.atoms.intern(fun_name);
         let (sched_id, pid, slot_idx) = self.dir.reserve_pid_round_robin();
+        self.watch_result(pid);
         let mut det_args: Vec<DetachedTerm, OriginAlloc<Processes>> =
             Vec::with_capacity_in(args.len(), OriginAlloc::new());
         for a in args {
@@ -7641,6 +7709,7 @@ impl MultiSchedulerPool {
 
     pub fn spawn_rust_async(&self, body: Box<dyn AsyncActorBody>) -> RawWord {
         let (sched_id, pid, slot_idx) = self.dir.reserve_pid_round_robin();
+        self.watch_result(pid);
         self.dir.shards[sched_id as usize].enqueue_spawn(PendingSpawn {
             pid,
             slot_idx,
@@ -7663,6 +7732,7 @@ impl MultiSchedulerPool {
             .dir
             .try_reserve_pid_round_robin()
             .ok_or(SpawnRefusal::ProcessLimit)?;
+        self.watch_result(pid);
         let fh = Box::new(AsyncFutureHome::new(pid, factory));
         self.dir.shards[sched_id as usize].enqueue_spawn(PendingSpawn {
             pid,
@@ -7682,6 +7752,7 @@ impl MultiSchedulerPool {
             .dir
             .try_reserve_pid_round_robin()
             .ok_or(SpawnRefusal::ProcessLimit)?;
+        self.watch_result(pid);
         let svc: Box<dyn ServiceHomeObj> = ServiceHome::boxed(state);
         self.dir.shards[sched_id as usize].enqueue_spawn(PendingSpawn {
             pid,
@@ -7701,6 +7772,7 @@ impl MultiSchedulerPool {
             .dir
             .try_reserve_pid_round_robin()
             .ok_or(SpawnRefusal::ProcessLimit)?;
+        self.watch_result(pid);
         self.dir.shards[sched_id as usize].enqueue_spawn(PendingSpawn {
             pid,
             slot_idx,
@@ -7730,6 +7802,7 @@ impl MultiSchedulerPool {
             .dir
             .try_reserve_pid_round_robin()
             .ok_or(SpawnRefusal::ProcessLimit)?;
+        self.watch_result(pid);
         let Some(mut permit) = tier_pool.acquire_timeout(acquire_timeout) else {
             self.dir.release_pid(pid);
             return Err(SpawnRefusal::ThreadPoolExhausted);
@@ -7785,6 +7858,7 @@ impl MultiSchedulerPool {
         F: FnOnce(&mut ScopedProcessCtx<'_>) -> R,
     {
         let (sched_id, pid, slot_idx) = self.dir.reserve_pid_round_robin();
+        self.watch_result(pid);
         let bridge = Arc::new(ScopedBridge::new());
         let dir_wake = Arc::clone(&self.dir);
         let wake_fn: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
@@ -7833,17 +7907,18 @@ impl MultiSchedulerPool {
         )
     }
 
+    /// The exit record of a host-spawned process, once it has exited.
     pub fn completed_record(&self, pid: RawWord) -> Option<CompletedActorRecord> {
-        self.results.lock().unwrap().get(&pid.0).cloned()
+        self.results.lock().unwrap().get(pid).cloned()
     }
 
-    pub fn all_completed_records(&self) -> Vec<(u64, CompletedActorRecord)> {
-        self.results
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|(&k, v)| (k, v.clone()))
-            .collect()
+    /// Removes and returns the exit record of a host-spawned process.
+    pub fn take_completed_record(&self, pid: RawWord) -> Option<CompletedActorRecord> {
+        self.results.lock().unwrap().take(pid)
+    }
+
+    fn watch_result(&self, pid: RawWord) {
+        self.results.lock().unwrap().watch(pid);
     }
 
     pub fn clear_completed_records(&self) {
@@ -7893,7 +7968,7 @@ fn pool_service_code_traps(
     cs_ver: &Arc<AtomicU64>,
     code_coord: &Arc<Mutex<Vec<(u32, RawWord)>>>,
     has_active_on_loads: &Arc<AtomicBool>,
-    results: &Arc<Mutex<HashMap<u64, CompletedActorRecord>>>,
+    results: &SharedCompletedRecords,
 ) {
     let mut coord = code_coord.lock().unwrap_or_else(|e| e.into_inner());
     let mut working_cs = Arc::clone(&latest_cs.read().unwrap_or_else(|e| e.into_inner()));
@@ -7909,8 +7984,7 @@ fn pool_service_code_traps(
         let rec_opt = results
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get(&owner_pid.0)
-            .cloned();
+            .take(owner_pid);
         if let Some(rec) = rec_opt {
             coord.swap_remove(idx);
             let cs_mut = Arc::make_mut(&mut working_cs);
@@ -7935,6 +8009,10 @@ fn pool_service_code_traps(
             }
             if let Some(epc) = code_mod.on_load_entry_pc {
                 let (sched_id, owner_pid, slot_idx) = dir.reserve_pid_round_robin();
+                results
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .watch(owner_pid);
                 match Arc::make_mut(&mut working_cs).stage_on_load(code_mod, owner_pid) {
                     Ok((pend_id, _)) => {
                         pending_on_load_spawns
@@ -7997,6 +8075,10 @@ fn pool_service_code_traps(
                         working_cs.mark_autoload_failed(mod_atom);
                     } else if let Some(epc) = code_mod.on_load_entry_pc {
                         let (sched_id, owner_pid, slot_idx) = dir.reserve_pid_round_robin();
+                        results
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .watch(owner_pid);
                         match Arc::make_mut(&mut working_cs).stage_on_load(code_mod, owner_pid) {
                             Ok((pend_id, _)) => {
                                 pending_on_load_spawns
