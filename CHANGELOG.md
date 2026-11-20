@@ -28,6 +28,16 @@ above 255 is truncated as the operating system does instead of raising `badarg`,
 `-eval`, and a raw `{Pid, get_plain_arguments}` request to `init` is answered
 with binaries, as OTP's `init` does.
 
+`erlang:system_flag/2` answers `multi_scheduling`, `dirty_cpu_schedulers_online`,
+`outstanding_system_requests_limit`, `scheduler_bind_type`, and `erts_alloc`
+as OTP does, and `system_info/1` reads the results back: blocker lists,
+`blocked` and `blocked_normal`, the dirty CPU schedulers online (scaled with
+`schedulers_online`), the request limit (two per scheduler by default), the
+bind type with OTP's deprecation warning, and `notsup` for allocator
+parameters. An unknown flag raises `badarg` with `cause => badopt`; it used to
+raise `undefined`. Schedulers are not actually blocked or bound to CPUs; see
+the parity register.
+
 `max_heap_size` and `message_queue_data` now behave like OTP's settings.
 `process_flag/2`, `spawn_opt/2`, and `system_flag/2` take the integer or map
 forms with OTP's `badarg` rules. `process_flag/2`, `process_info/2`, and

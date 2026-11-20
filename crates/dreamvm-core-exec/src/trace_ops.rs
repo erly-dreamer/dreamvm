@@ -2486,6 +2486,24 @@ fn eval_seq_trace_print(
     Ok(RawWord::atom(ATOM_TRUE))
 }
 
+/// The `erlang:system_info(multi_scheduling)` atom for `state`.
+pub(crate) fn multi_scheduling_atom(
+    atoms: &AtomTable,
+    state: dreamvm_core_actor::MultiScheduling,
+) -> RawWord {
+    RawWord::atom(atoms.intern(match state {
+        dreamvm_core_actor::MultiScheduling::Enabled => "enabled",
+        dreamvm_core_actor::MultiScheduling::Blocked => "blocked",
+        dreamvm_core_actor::MultiScheduling::BlockedNormal => "blocked_normal",
+    }))
+}
+
+/// The `scheduler_bind_type` atom for a stored order index.
+pub(crate) fn scheduler_bind_type_atom(atoms: &AtomTable, order: u8) -> RawWord {
+    let names = &dreamvm_core_code::cpu_topology::SCHEDULER_BIND_TYPES;
+    RawWord::atom(atoms.intern(names.get(order as usize).copied().unwrap_or(names[0])))
+}
+
 fn eval_system_flag(
     env: &mut InterpTurnEnv<'_, '_>,
     kctx: &mut KernelTurnCtx<'_>,
@@ -2503,15 +2521,24 @@ fn eval_system_flag(
             RawWord::atom(ATOM_BADARG),
         )));
     };
-    let Some(flag_str) = flag_w.as_atom().and_then(|id| atoms.resolve(id)) else {
-        // `system_flag/2` takes only an atom flag (`bif.c` ends in `BIF_ERROR(BADARG)`).
-        return Some(Err(raise_beam_error(
+    // `system_flag_2` (`bif.c`) answers a flag it does not know, a non-atom
+    // included, with `badarg` and `cause => badopt`.
+    let badopt = |env: &mut InterpTurnEnv<'_, '_>| {
+        let args = [flag_w, val_w];
+        Some(Err(crate::beam_ops::raise_bif_error_with_info(
             env,
             pc,
             reds,
-            ATOM_ERROR,
             RawWord::atom(ATOM_BADARG),
-        )));
+            atoms.intern("erlang"),
+            atoms.intern("system_flag"),
+            &args,
+            Some("erl_erts_errors"),
+            Some("badopt"),
+        )))
+    };
+    let Some(flag_str) = flag_w.as_atom().and_then(|id| atoms.resolve(id)) else {
+        return badopt(env);
     };
     match flag_str.as_str() {
         "scheduler_wall_time" => {
@@ -2537,15 +2564,10 @@ fn eval_system_flag(
         }
         // DREAM runs in `no_time_warp` mode, whose time offset is final from
         // boot, so finalizing reports `final` as ERTS does in that mode.
+        // Only `{time_offset, finalize}` is a flag; any other value is unknown.
         "time_offset" => {
             if val_w.as_atom().and_then(|id| atoms.resolve(id)).as_deref() != Some("finalize") {
-                return Some(Err(raise_beam_error(
-                    env,
-                    pc,
-                    reds,
-                    ATOM_ERROR,
-                    RawWord::atom(ATOM_BADARG),
-                )));
+                return badopt(env);
             }
             Some(Ok(RawWord::atom(atoms.intern("final"))))
         }
@@ -2793,6 +2815,149 @@ fn eval_system_flag(
             };
             Some(Ok(prev_word))
         }
+        "multi_scheduling" => {
+            let request = val_w.as_atom().and_then(|a| atoms.resolve(a));
+            let state = match request.as_deref() {
+                Some("block") => kctx.dir.block_multi_scheduling(env.self_pid, false),
+                Some("block_normal") => kctx.dir.block_multi_scheduling(env.self_pid, true),
+                Some("unblock") => kctx.dir.unblock_multi_scheduling(env.self_pid, false),
+                Some("unblock_normal") => kctx.dir.unblock_multi_scheduling(env.self_pid, true),
+                _ => {
+                    return Some(Err(raise_beam_error(
+                        env,
+                        pc,
+                        reds,
+                        ATOM_ERROR,
+                        RawWord::atom(ATOM_BADARG),
+                    )));
+                }
+            };
+            Some(Ok(multi_scheduling_atom(atoms, state)))
+        }
+        "dirty_cpu_schedulers_online" => {
+            let Some(prev) = val_w
+                .as_small()
+                .and_then(|n| usize::try_from(n).ok())
+                .and_then(|n| kctx.dir.set_dirty_cpu_schedulers_online(n))
+            else {
+                return Some(Err(raise_beam_error(
+                    env,
+                    pc,
+                    reds,
+                    ATOM_ERROR,
+                    RawWord::atom(ATOM_BADARG),
+                )));
+            };
+            Some(Ok(RawWord::small(prev as i64)))
+        }
+        "outstanding_system_requests_limit" => {
+            // `erts_set_outstanding_system_requests_limit` (`beam_bif_load.c`)
+            // accepts 1 up to `ERTS_MAX_PROCESSES`.
+            const MAX_PROCESSES: i64 = (1 << 27) - 1;
+            let (Some(limit), Some(cs)) = (
+                val_w.as_small().filter(|n| (1..=MAX_PROCESSES).contains(n)),
+                env.code_server,
+            ) else {
+                return Some(Err(raise_beam_error(
+                    env,
+                    pc,
+                    reds,
+                    ATOM_ERROR,
+                    RawWord::atom(ATOM_BADARG),
+                )));
+            };
+            let prev = cs
+                .outstanding_system_requests_limit
+                .swap(limit as usize, core::sync::atomic::Ordering::AcqRel);
+            let prev = if prev == 0 {
+                2 * kctx.dir.num_schedulers()
+            } else {
+                prev
+            };
+            Some(Ok(RawWord::small(prev as i64)))
+        }
+        "scheduler_bind_type" => {
+            crate::beam_ops::report_emulator_log(
+                env,
+                kctx,
+                crate::beam_ops::EmulatorLogLevel::Warning,
+                "A call to erlang:system_flag(scheduler_bind_type, _) was\n\
+                 made. The scheduler_bind_type argument is deprecated and\n\
+                 scheduled for removal in Erlang/OTP 18. For more\n\
+                 information see the erlang:system_flag/2 documentation.\n",
+            );
+            // `erts_bind_schedulers` (`erl_cpu_topology.c`) needs a known order
+            // and a CPU topology. Schedulers record the order without binding.
+            let order = val_w
+                .as_atom()
+                .and_then(|a| atoms.resolve(a))
+                .and_then(|name| dreamvm_core_code::cpu_topology::scheduler_bind_type_index(&name))
+                .filter(|_| dreamvm_core_code::cpu_topology::detected_cpu_topology().is_some());
+            let (Some(order), Some(cs)) = (order, env.code_server) else {
+                return Some(Err(raise_beam_error(
+                    env,
+                    pc,
+                    reds,
+                    ATOM_ERROR,
+                    RawWord::atom(ATOM_BADARG),
+                )));
+            };
+            let prev = cs
+                .scheduler_bind_type
+                .swap(order, core::sync::atomic::Ordering::AcqRel);
+            Some(Ok(scheduler_bind_type_atom(atoms, prev)))
+        }
+        "erts_alloc" => {
+            // `erts_alloc_set_dyn_param` (`erl_alloc.c`): `{Allocator, Param, Int}`
+            // naming one of OTP's allocators. DREAM runs none of them, which OTP
+            // answers with `notsup`.
+            const ALLOCATORS: [&str; 12] = [
+                "sys_alloc",
+                "temp_alloc",
+                "sl_alloc",
+                "std_alloc",
+                "ll_alloc",
+                "eheap_alloc",
+                "ets_alloc",
+                "fix_alloc",
+                "literal_alloc",
+                "binary_alloc",
+                "driver_alloc",
+                "test_alloc",
+            ];
+            let known = env
+                .heap
+                .with_turn_read(val_w, |read, bw| {
+                    if read.tuple_arity(bw)? != 3 {
+                        return None;
+                    }
+                    let alloc = read.tuple_element_1based(bw, 1)?.as_atom()?;
+                    read.tuple_element_1based(bw, 2)?.as_atom()?;
+                    let value = read.tuple_element_1based(bw, 3)?.raw();
+                    let is_big = value.tag() == dreamvm_core_word::TAG_BOXED
+                        && read
+                            .space_slice(value.0)
+                            .get(value.ptr_index())
+                            .is_some_and(|h| {
+                                (h.0 & dreamvm_core_word::HDR_SUBTAG_MASK)
+                                    == dreamvm_core_word::HDR_BIG_INT
+                            });
+                    (value.as_small().is_some() || is_big).then_some(alloc)
+                })
+                .flatten()
+                .and_then(|a| atoms.resolve(a))
+                .is_some_and(|name| ALLOCATORS.contains(&name.as_str()));
+            if !known {
+                return Some(Err(raise_beam_error(
+                    env,
+                    pc,
+                    reds,
+                    ATOM_ERROR,
+                    RawWord::atom(ATOM_BADARG),
+                )));
+            }
+            Some(Ok(RawWord::atom(atoms.intern("notsup"))))
+        }
         "max_heap_size" => {
             // `system_flag_2` (`bif.c`): the flags of an integer size come from the
             // current default, and a nonzero size below `H_MIN_SIZE` is a `badarg`.
@@ -2819,45 +2984,12 @@ fn eval_system_flag(
                 env, atoms, prev,
             )))
         }
-        // Flags OTP's `system_flag_2` accepts that DREAM has not implemented fall
-        // through to the stub, which is a gap. Any other flag is `badarg`.
-        flag if OTP_SYSTEM_FLAGS.contains(&flag) => None,
-        _ => Some(Err(raise_beam_error(
-            env,
-            pc,
-            reds,
-            ATOM_ERROR,
-            RawWord::atom(ATOM_BADARG),
-        ))),
+        // The two OTP flags DREAM has not implemented fall through to the
+        // stub, which is a gap.
+        "microstate_accounting" | "trace_control_word" => None,
+        _ => badopt(env),
     }
 }
-
-/// Every flag atom `erlang:system_flag/2` accepts in OTP 29 (`bif.c`
-/// `system_flag_2`).
-const OTP_SYSTEM_FLAGS: &[&str] = &[
-    "backtrace_depth",
-    "cpu_topology",
-    "debug_flags",
-    "dirty_cpu_schedulers_online",
-    "erts_alloc",
-    "fullsweep_after",
-    "internal_cpu_topology",
-    "max_heap_size",
-    "microstate_accounting",
-    "min_bin_vheap_size",
-    "min_heap_size",
-    "multi_scheduling",
-    "outstanding_system_requests_limit",
-    "reset_seq_trace",
-    "scheduler_bind_type",
-    "scheduler_wall_time",
-    "scheduling_statistics",
-    "schedulers_online",
-    "sequential_tracer",
-    "system_logger",
-    "time_offset",
-    "trace_control_word",
-];
 
 /// Canonical OTP 29 `F_TRACE_*` flag-bit layout, `erlang:trace/3` flag-atom parser,
 /// and `erlang:trace_info/2` read-back ordering (`erts/emulator/beam/erl_bif_trace.c`).

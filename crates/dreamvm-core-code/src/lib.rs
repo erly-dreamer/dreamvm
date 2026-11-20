@@ -2041,6 +2041,12 @@ pub struct CodeServerShared {
     /// `erlang:system_flag(max_heap_size, _)`: the [`MaxHeapSize::pack`] default
     /// for new processes and the base flags of an integer `max_heap_size`.
     pub max_heap_size: AtomicU64,
+    /// `erlang:system_flag(scheduler_bind_type, _)`: a
+    /// [`cpu_topology::SCHEDULER_BIND_TYPES`] index. Schedulers do not bind to CPUs.
+    pub scheduler_bind_type: core::sync::atomic::AtomicU8,
+    /// `erlang:system_flag(outstanding_system_requests_limit, _)`; `0` is OTP's
+    /// default of two per scheduler.
+    pub outstanding_system_requests_limit: core::sync::atomic::AtomicUsize,
     pub system_logger: AtomicU64,
     pub defined_cpu_topology: std::sync::RwLock<Option<cpu_topology::CpuTopology>>,
 }
@@ -2189,6 +2195,8 @@ impl CodeServer {
                 min_bin_vheap_size: core::sync::atomic::AtomicUsize::new(46_422),
                 fullsweep_after: core::sync::atomic::AtomicUsize::new(65_535),
                 max_heap_size: AtomicU64::new(MaxHeapSize::DEFAULT.pack()),
+                scheduler_bind_type: core::sync::atomic::AtomicU8::new(0),
+                outstanding_system_requests_limit: core::sync::atomic::AtomicUsize::new(0),
                 system_logger: AtomicU64::new(0),
                 defined_cpu_topology: std::sync::RwLock::new(None),
             }),

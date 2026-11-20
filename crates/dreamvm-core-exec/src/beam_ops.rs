@@ -7690,8 +7690,10 @@ fn eval_system_info(
         "logical_processors" | "logical_processors_available" | "logical_processors_online" => {
             RawWord::small(std::thread::available_parallelism().map_or(2, |n| n.get() as i64))
         }
-        "dirty_cpu_schedulers" | "dirty_cpu_schedulers_online" => {
-            RawWord::small(kctx.map_or(2, |k| k.dir.online_schedulers() as i64))
+        // One dirty CPU scheduler per scheduler, OTP's default `+SDcpu`.
+        "dirty_cpu_schedulers" => RawWord::small(kctx.map_or(2, |k| k.dir.num_schedulers() as i64)),
+        "dirty_cpu_schedulers_online" => {
+            RawWord::small(kctx.map_or(2, |k| k.dir.dirty_cpu_schedulers_online() as i64))
         }
         "dirty_io_schedulers" => RawWord::small(10),
         "scheduler_id" => RawWord::small(
@@ -7718,7 +7720,14 @@ fn eval_system_info(
             }),
         )),
         "atom_limit" => RawWord::small(i64::from(atoms.limit().reported())),
-        "outstanding_system_requests_limit" => RawWord::small(1_048_576),
+        "outstanding_system_requests_limit" => {
+            let set = env.code_server.map_or(0, |cs| {
+                cs.outstanding_system_requests_limit
+                    .load(core::sync::atomic::Ordering::Acquire)
+            });
+            let schedulers = kctx.map_or(1, |k| k.dir.num_schedulers());
+            RawWord::small(if set == 0 { 2 * schedulers } else { set } as i64)
+        }
         "atom_count" => RawWord::small(atoms.count() as i64),
         "dist_buf_busy_limit" => RawWord::small(1_048_576),
         "backtrace_depth" => RawWord::small(env.code_server.map_or(8, |cs| {
@@ -7791,8 +7800,29 @@ fn eval_system_info(
         "time_offset" => RawWord::atom(atoms.intern("final")),
         "heap_type" => RawWord::atom(atoms.intern("private")),
         "message_queue_data" => RawWord::atom(atoms.intern("on_heap")),
-        "multi_scheduling" => RawWord::atom(atoms.intern("enabled")),
-        "scheduler_bind_type" => RawWord::atom(atoms.intern("unbound")),
+        "multi_scheduling" => kctx.map_or(RawWord::atom(atoms.intern("enabled")), |k| {
+            crate::trace_ops::multi_scheduling_atom(atoms, k.dir.multi_scheduling())
+        }),
+        "multi_scheduling_blockers" | "normal_multi_scheduling_blockers" => {
+            let normal = key_str == "normal_multi_scheduling_blockers";
+            // `erl_bif_info.c` answers `[]` on a single-scheduler node.
+            let blockers = kctx
+                .filter(|k| k.dir.num_schedulers() > 1)
+                .map(|k| k.dir.multi_scheduling_blockers(normal))
+                .unwrap_or_default();
+            let mut list = RawWord::nil();
+            for &pid in blockers.iter().rev() {
+                list = alloc_cons_gc(env, pid, list);
+            }
+            list
+        }
+        "scheduler_bind_type" => crate::trace_ops::scheduler_bind_type_atom(
+            atoms,
+            env.code_server.map_or(0, |cs| {
+                cs.scheduler_bind_type
+                    .load(core::sync::atomic::Ordering::Acquire)
+            }),
+        ),
         "system_logger" => {
             let logger_atom = RawWord::atom(atoms.intern("logger"));
             let raw = env.code_server.map_or(0, |cs| {
@@ -7904,15 +7934,9 @@ fn eval_system_info(
             }
             list
         }
-        "multi_scheduling_blockers"
-        | "normal_multi_scheduling_blockers"
-        | "taints"
-        | "emu_args"
-        | "dist_ctrl"
-        | "check_io"
-        | "allocated_areas"
-        | "procs"
-        | "dist" => RawWord::nil(),
+        "taints" | "emu_args" | "dist_ctrl" | "check_io" | "allocated_areas" | "procs" | "dist" => {
+            RawWord::nil()
+        }
         _ => {
             return Err(raise_beam_error(
                 env,
@@ -9927,14 +9951,38 @@ pub(crate) fn erts_print_atom(name: &str) -> String {
 }
 
 /// Sends an emulator error event to the system logger, like OTP's
-/// `erts_send_error_to_logger_str` (`utils.c`):
-/// `{log, error, "~s~n", [Text], #{error_logger => #{emulator => true, tag => error},
-/// gl => GL, pid => Self, time => SystemTimeUs}}`.
+/// `erts_send_error_to_logger_str` (`utils.c`).
 pub(crate) fn report_emulator_error(
     env: &mut InterpTurnEnv<'_, '_>,
     kctx: &mut KernelTurnCtx<'_>,
     text: &str,
 ) {
+    report_emulator_log(env, kctx, EmulatorLogLevel::Error, text);
+}
+
+/// The level of an emulator log event and its `error_logger` tag.
+#[derive(Clone, Copy)]
+pub(crate) enum EmulatorLogLevel {
+    /// `error`, tagged `error`.
+    Error,
+    /// `warning`, tagged `warning_msg` (`+W w`, OTP's default).
+    Warning,
+}
+
+/// Sends an emulator text event to the system logger, like OTP's
+/// `do_send_to_logger` (`utils.c`):
+/// `{log, Level, "~s~n", [Text], #{error_logger => #{emulator => true, tag => Tag},
+/// gl => GL, pid => Self, time => SystemTimeUs}}`.
+pub(crate) fn report_emulator_log(
+    env: &mut InterpTurnEnv<'_, '_>,
+    kctx: &mut KernelTurnCtx<'_>,
+    level: EmulatorLogLevel,
+    text: &str,
+) {
+    let (level_name, tag_name) = match level {
+        EmulatorLogLevel::Error => ("error", "error"),
+        EmulatorLogLevel::Warning => ("warning", "warning_msg"),
+    };
     let Some(atoms) = env.atoms else {
         return;
     };
@@ -9972,7 +10020,7 @@ pub(crate) fn report_emulator_error(
             ),
             (
                 RawWord::atom(atoms.intern("tag")),
-                RawWord::atom(ATOM_ERROR),
+                RawWord::atom(atoms.intern(tag_name)),
             ),
         ],
     );
@@ -10004,7 +10052,7 @@ pub(crate) fn report_emulator_error(
         env,
         &[
             RawWord::atom(atoms.intern("log")),
-            RawWord::atom(ATOM_ERROR),
+            RawWord::atom(atoms.intern(level_name)),
             format,
             args,
             meta,

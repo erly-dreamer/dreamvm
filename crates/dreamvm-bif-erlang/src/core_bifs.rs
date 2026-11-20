@@ -1248,8 +1248,10 @@ fn impl_erlang_system_flag_2<'call>(
     call: &mut CompatNativeCall<'call>,
     args: CompatBifArgs<'call>,
 ) -> CompatOutcome<'call> {
+    // `system_flag_2` (`bif.c`) raises `badarg` with `cause => badopt` for a flag
+    // it does not know, a non-atom included.
     let Some(flag) = args.get(0).and_then(|t| t.as_atom_str()) else {
-        return call.raise(CompatExceptionSpec::Badarg);
+        return call.raise(CompatExceptionSpec::BadOption);
     };
     match flag.as_str() {
         "backtrace_depth" => {
@@ -1308,30 +1310,6 @@ fn impl_erlang_system_flag_2<'call>(
             }
             call.return_atom_str("false")
         }
-        "multi_scheduling" => match args.get(1).and_then(|t| t.as_atom_str()).as_deref() {
-            Some("block") => call.return_atom_str("blocked"),
-            Some("block_normal") => call.return_atom_str("blocked_normal"),
-            Some("unblock" | "unblock_normal") => call.return_atom_str("enabled"),
-            _ => call.raise(CompatExceptionSpec::Badarg),
-        },
-        "dirty_cpu_schedulers_online" => {
-            let Some(n) = args.get(1).and_then(|t| t.as_i64()).filter(|&n| n >= 1) else {
-                return call.raise(CompatExceptionSpec::Badarg);
-            };
-            let _ = n;
-            call.return_i64(2)
-        }
-        "outstanding_system_requests_limit" => {
-            let Some(n) = args
-                .get(1)
-                .and_then(|t| t.as_i64())
-                .filter(|&n| (1..=((1 << 27) - 1)).contains(&n))
-            else {
-                return call.raise(CompatExceptionSpec::Badarg);
-            };
-            let _ = n;
-            call.return_i64(16_384)
-        }
         "sequential_tracer" => {
             let Some(arg1) = args.get(1) else {
                 return call.raise(CompatExceptionSpec::Badarg);
@@ -1358,15 +1336,10 @@ fn impl_erlang_system_flag_2<'call>(
             let _ = n;
             call.return_i64(0)
         }
-        "scheduler_bind_type" => {
-            if args.get(1).and_then(|t| t.as_atom_str()).is_none() {
-                return call.raise(CompatExceptionSpec::Badarg);
-            }
-            call.return_atom_str("unbound")
-        }
         "cpu_topology" => call.return_atom_str("undefined"),
         "time_offset" => call.return_atom_str("final"),
-        _ => call.raise(CompatExceptionSpec::Badarg),
+        "internal_cpu_topology" => call.raise(CompatExceptionSpec::Badarg),
+        _ => call.raise(CompatExceptionSpec::BadOption),
     }
 }
 

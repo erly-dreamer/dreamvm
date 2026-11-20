@@ -448,8 +448,8 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     // keep the in-flight exception's class through an `after` block that clobbers
     // X[0]. See `sources/try_after_reraise_class.erl`.
     "try_after_reraise_class",
-    // max_heap_size flag: set max_heap_size; allocate beyond it; assert kill.
-    // OTP `bif.c::process_flag_2` am_max_heap_size arm; `erl_gc.c` kill path.
+    // max_heap_size and message_queue_data settings surface, printed for
+    // `dream_max_heap_size_flag_diff`. OTP `erl_gc.c`, `bif.c`, `erl_process.c`.
     "max_heap_size_flag",
     // `max_heap_size` monitor regression: monitor a process killed
     // by max_heap_size enforcement; assert DOWN reason = `killed`.
@@ -466,6 +466,9 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     "dist_spawn_placement_probe",
     // Remote pids, ports and references through compiled guards and BIFs.
     "remote_identity_probe",
+    // erlang:system_flag/2 scheduler and allocator flags, printed for
+    // `dream_system_flag_surface_diff`. OTP `bif.c::system_flag_2`.
+    "system_flag_surface",
     // system_monitor long_schedule hook: set 0ms threshold, busy-loop, assert msg.
     // OTP `beam_common.c:347` `check_monitor_long_schedule`.
     "system_monitor_long_schedule",

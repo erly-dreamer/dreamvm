@@ -7202,6 +7202,7 @@ impl SchedulerShard {
         };
         self.terminated_count = self.terminated_count.wrapping_add(1);
         self.unregister_active_slot(slot_idx);
+        self.dir.release_multi_scheduling_blocks(actor.hot.pid);
         self.on_load_waiters.retain(|&(_, s)| s != slot_idx);
         self.autoload_waiters.retain(|&(_, s)| s != slot_idx);
         self.load_binary_waiters.retain(|&(_, s)| s != slot_idx);

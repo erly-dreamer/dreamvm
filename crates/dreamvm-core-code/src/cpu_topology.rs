@@ -722,3 +722,31 @@ pub fn validate_internal_cpu_topology_turn<'turn>(
     }
     verified(coords).map(Some)
 }
+
+/// `erlang:system_flag(scheduler_bind_type, _)` orders by their `erl_cpu_topology.c`
+/// names. Index `0` is `unbound`, the initial order.
+pub const SCHEDULER_BIND_TYPES: [&str; 8] = [
+    "unbound",
+    "no_spread",
+    "thread_spread",
+    "processor_spread",
+    "spread",
+    "no_node_thread_spread",
+    "no_node_processor_spread",
+    "thread_no_node_processor_spread",
+];
+
+/// The [`SCHEDULER_BIND_TYPES`] index a `scheduler_bind_type` request selects;
+/// `default_bind` is `thread_no_node_processor_spread` (`ERTS_CPU_BIND_DEFAULT_BIND`).
+#[must_use]
+pub fn scheduler_bind_type_index(name: &str) -> Option<u8> {
+    let name = if name == "default_bind" {
+        "thread_no_node_processor_spread"
+    } else {
+        name
+    };
+    SCHEDULER_BIND_TYPES
+        .iter()
+        .position(|&n| n == name)
+        .map(|i| i as u8)
+}

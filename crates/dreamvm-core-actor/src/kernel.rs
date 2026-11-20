@@ -1874,10 +1874,53 @@ impl Default for ProcessLimit {
     }
 }
 
+/// `erlang:system_info(multi_scheduling)`: whether a process blocks multi-scheduling.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MultiScheduling {
+    Enabled,
+    /// `system_flag(multi_scheduling, block)` holds.
+    Blocked,
+    /// Only `system_flag(multi_scheduling, block_normal)` holds.
+    BlockedNormal,
+}
+
+/// The processes blocking multi-scheduling, once per `block` call
+/// (`erts_block_multi_scheduling`, `erl_process.c`).
+#[derive(Default)]
+struct MultiSchedulingBlockers {
+    all: Vec<RawWord>,
+    normal: Vec<RawWord>,
+}
+
+impl MultiSchedulingBlockers {
+    fn state(&self) -> MultiScheduling {
+        if !self.all.is_empty() {
+            MultiScheduling::Blocked
+        } else if !self.normal.is_empty() {
+            MultiScheduling::BlockedNormal
+        } else {
+            MultiScheduling::Enabled
+        }
+    }
+
+    fn list(&mut self, normal: bool) -> &mut Vec<RawWord> {
+        if normal {
+            &mut self.normal
+        } else {
+            &mut self.all
+        }
+    }
+}
+
 /// Shared multi-scheduler generational `PidSlot` directory.
 pub struct PidSlotDirectory {
     pub shards: Vec<SchedulerShardDir>,
     online_schedulers: AtomicUsize,
+    /// `dirty_cpu_schedulers_online`, out of one dirty CPU scheduler per scheduler.
+    dirty_cpu_online: AtomicUsize,
+    multi_scheduling: Mutex<MultiSchedulingBlockers>,
+    /// Entries in `multi_scheduling`, so a process exit skips the lock.
+    multi_scheduling_blocks: AtomicUsize,
     rr_cursor: AtomicUsize,
     /// Reserved local process ids, including native Rust processes.
     pub live_actors: AtomicUsize,
@@ -1928,6 +1971,9 @@ impl PidSlotDirectory {
         Arc::new(Self {
             shards,
             online_schedulers: AtomicUsize::new(count),
+            dirty_cpu_online: AtomicUsize::new(count),
+            multi_scheduling: Mutex::new(MultiSchedulingBlockers::default()),
+            multi_scheduling_blocks: AtomicUsize::new(0),
             rr_cursor: AtomicUsize::new(0),
             live_actors: AtomicUsize::new(0),
             process_limit: AtomicU32::new(ProcessLimit::DEFAULT.table_size()),
@@ -2235,11 +2281,108 @@ impl PidSlotDirectory {
         let prev = self.online_schedulers();
         let clamped = online.clamp(1, self.shards.len());
         self.online_schedulers.store(clamped, Ordering::Release);
+        // `erts_set_schedulers_online` scales the dirty CPU schedulers online by
+        // the same proportion, in its integer percentages, keeping at least one.
+        if clamped != prev {
+            let dirty = self.dirty_cpu_schedulers_online();
+            let scaled = (dirty * (clamped * 100 / prev) / 100).max(1);
+            self.dirty_cpu_online.store(scaled, Ordering::Release);
+        }
         // Schedulers coming back online resume the processes bound to them.
         for shard in &self.shards {
             shard.doorbell.notify();
         }
         prev
+    }
+
+    /// `erlang:system_info(dirty_cpu_schedulers_online)`.
+    #[inline]
+    pub fn dirty_cpu_schedulers_online(&self) -> usize {
+        self.dirty_cpu_online
+            .load(Ordering::Acquire)
+            .clamp(1, self.shards.len())
+    }
+
+    /// `erlang:system_flag(dirty_cpu_schedulers_online, N)`: `None` unless `N` is
+    /// between one and the normal schedulers online, else the previous count.
+    pub fn set_dirty_cpu_schedulers_online(&self, online: usize) -> Option<usize> {
+        if online < 1 || online > self.online_schedulers() {
+            return None;
+        }
+        Some(self.dirty_cpu_online.swap(online, Ordering::AcqRel))
+    }
+
+    /// `erlang:system_info(multi_scheduling)`.
+    pub fn multi_scheduling(&self) -> MultiScheduling {
+        self.multi_scheduling
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .state()
+    }
+
+    /// `erlang:system_flag(multi_scheduling, block | block_normal)` from `pid`.
+    ///
+    /// The state is recorded and reported as on OTP; the other schedulers keep
+    /// running.
+    pub fn block_multi_scheduling(&self, pid: RawWord, normal: bool) -> MultiScheduling {
+        let mut blockers = self
+            .multi_scheduling
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        blockers.list(normal).push(pid);
+        self.multi_scheduling_blocks.fetch_add(1, Ordering::AcqRel);
+        blockers.state()
+    }
+
+    /// `erlang:system_flag(multi_scheduling, unblock | unblock_normal)` from
+    /// `pid`: drops one of its blocks of that kind.
+    pub fn unblock_multi_scheduling(&self, pid: RawWord, normal: bool) -> MultiScheduling {
+        let mut blockers = self
+            .multi_scheduling
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let list = blockers.list(normal);
+        if let Some(at) = list.iter().position(|&p| p == pid) {
+            list.remove(at);
+            self.multi_scheduling_blocks.fetch_sub(1, Ordering::AcqRel);
+        }
+        blockers.state()
+    }
+
+    /// Drops every multi-scheduling block an exiting `pid` holds.
+    pub fn release_multi_scheduling_blocks(&self, pid: RawWord) {
+        if self.multi_scheduling_blocks.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let mut blockers = self
+            .multi_scheduling
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for normal in [false, true] {
+            let list = blockers.list(normal);
+            let before = list.len();
+            list.retain(|&p| p != pid);
+            self.multi_scheduling_blocks
+                .fetch_sub(before - list.len(), Ordering::AcqRel);
+        }
+    }
+
+    /// `erlang:system_info(multi_scheduling_blockers)` or, with `normal`,
+    /// `normal_multi_scheduling_blockers`: each blocker once, most recent first
+    /// (`erts_multi_scheduling_blockers`, `erl_process.c`).
+    pub fn multi_scheduling_blockers(&self, normal: bool) -> Vec<RawWord> {
+        let mut blockers = self
+            .multi_scheduling
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut unique = Vec::new();
+        for &pid in blockers.list(normal).iter() {
+            if !unique.contains(&pid) {
+                unique.push(pid);
+            }
+        }
+        unique.reverse();
+        unique
     }
 
     /// Selects the process-table capacity. Call it before the first spawn; lowering it
