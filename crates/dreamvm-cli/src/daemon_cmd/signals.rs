@@ -358,41 +358,12 @@ pub(super) fn crashdump_calling_thread() -> String {
     }
 }
 
-/// Write a crashdump to the path resolved from `ERL_CRASH_DUMP` / `dream.toml
-/// [crashdump] path` / the default `erl_crash.dump`.
-pub(crate) fn write_crashdump_now(
+/// Builds the crash dump both writers share: slogan, system version, calling thread, recent
+/// log lines, and build provenance.
+fn build_crashdump(
     slogan: &str,
     logging_backend: Option<&dreamvm_logging::Backend>,
-    crashdump_path: Option<&std::path::Path>,
-    erl_crash_dump_seconds: Option<u64>,
-    format: dreamvm_config::CrashdumpFormat,
-) {
-    let _deadline = erl_crash_dump_seconds.and_then(|s| {
-        if s == 0 {
-            None
-        } else {
-            Some(std::time::Instant::now() + std::time::Duration::from_secs(s))
-        }
-    });
-
-    let requested_path: std::path::PathBuf = std::env::var("ERL_CRASH_DUMP")
-        .ok()
-        .map(std::path::PathBuf::from)
-        .or_else(|| crashdump_path.map(|p| p.to_path_buf()))
-        .unwrap_or_else(|| std::path::PathBuf::from("erl_crash.dump"));
-
-    let text_path: std::path::PathBuf = requested_path
-        .parent()
-        .map(|dir| dir.join("erl_crash.dump"))
-        .unwrap_or_else(|| std::path::PathBuf::from("erl_crash.dump"));
-    let cbor_path = if format.write_text() && format.write_cbor() && requested_path == text_path {
-        let mut name = requested_path.as_os_str().to_os_string();
-        name.push(".cbor");
-        std::path::PathBuf::from(name)
-    } else {
-        requested_path
-    };
-
+) -> dreamvm_logging::CrashDump {
     let created = {
         use std::time::{SystemTime, UNIX_EPOCH};
         let secs = SystemTime::now()
@@ -457,6 +428,73 @@ pub(crate) fn write_crashdump_now(
             natives: Vec::new(),
         },
     });
+    dump
+}
+
+/// Finishes an `erlang:halt(Slogan)` as ERTS `erts_exit(ERTS_DUMP_EXIT, ...)` does: the slogan
+/// on stderr, then an OTP text crash dump at `ERL_CRASH_DUMP` (default `erl_crash.dump`).
+/// `ERL_CRASH_DUMP_SECONDS=0` or `ERL_CRASH_DUMP_BYTES=0` skips the dump, and a positive
+/// `ERL_CRASH_DUMP_BYTES` caps its size (OTP `erl_crash_dump.c`).
+pub(crate) fn write_halt_crashdump(slogan: &str) {
+    use std::io::Write as _;
+    eprintln!("{slogan}");
+    let env_number = |name: &str| std::env::var(name).ok().map(|v| v.trim().parse::<i64>());
+    if matches!(env_number("ERL_CRASH_DUMP_SECONDS"), Some(Ok(0))) {
+        return;
+    }
+    let limit = match env_number("ERL_CRASH_DUMP_BYTES") {
+        Some(Ok(0)) => return,
+        Some(Ok(n)) if n > 0 => usize::try_from(n).ok(),
+        _ => None,
+    };
+    let path = std::env::var_os("ERL_CRASH_DUMP")
+        .map_or_else(|| "erl_crash.dump".into(), std::path::PathBuf::from);
+    eprint!("\nCrash dump is being written to: {}...", path.display());
+    let Ok(mut file) = std::fs::File::create(&path) else {
+        return;
+    };
+    let text = dreamvm_logging::crashdump_to_text(&build_crashdump(slogan, None));
+    let bytes = limit.map_or(text.as_bytes(), |n| &text.as_bytes()[..n.min(text.len())]);
+    let _ = file.write_all(bytes);
+    eprintln!("done");
+}
+
+/// Write a crashdump to the path resolved from `ERL_CRASH_DUMP` / `dream.toml
+/// [crashdump] path` / the default `erl_crash.dump`.
+pub(crate) fn write_crashdump_now(
+    slogan: &str,
+    logging_backend: Option<&dreamvm_logging::Backend>,
+    crashdump_path: Option<&std::path::Path>,
+    erl_crash_dump_seconds: Option<u64>,
+    format: dreamvm_config::CrashdumpFormat,
+) {
+    let _deadline = erl_crash_dump_seconds.and_then(|s| {
+        if s == 0 {
+            None
+        } else {
+            Some(std::time::Instant::now() + std::time::Duration::from_secs(s))
+        }
+    });
+
+    let requested_path: std::path::PathBuf = std::env::var("ERL_CRASH_DUMP")
+        .ok()
+        .map(std::path::PathBuf::from)
+        .or_else(|| crashdump_path.map(|p| p.to_path_buf()))
+        .unwrap_or_else(|| std::path::PathBuf::from("erl_crash.dump"));
+
+    let text_path: std::path::PathBuf = requested_path
+        .parent()
+        .map(|dir| dir.join("erl_crash.dump"))
+        .unwrap_or_else(|| std::path::PathBuf::from("erl_crash.dump"));
+    let cbor_path = if format.write_text() && format.write_cbor() && requested_path == text_path {
+        let mut name = requested_path.as_os_str().to_os_string();
+        name.push(".cbor");
+        std::path::PathBuf::from(name)
+    } else {
+        requested_path
+    };
+
+    let dump = build_crashdump(slogan, logging_backend);
 
     if format.write_text() {
         match std::fs::File::create(&text_path) {

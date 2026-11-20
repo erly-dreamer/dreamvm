@@ -504,16 +504,29 @@ fn run_core_node_inner(
         return Ok(early_exit);
     }
 
-    // 5. Ensure headless `user` / `standard_error` / `file_server_2` are registered if no boot claimed them.
+    // 5. Custom `-user <Mod>` (such as OTP `peer` child nodes). OTP's `user_sup:init/1` applies
+    //    `Mod:start()` during kernel start, before `.erlang` and `-eval`; it runs here because the
+    //    boot withholds it until the node name and distribution are in place.
+    if let Some(user_mod) = custom_user_mod
+        && let Ok(CoreExecOutcome::Halted(code)) = vm.run_scheduled_etf(&user_mod, "start", &[])
+    {
+        if let Some(t) = seed_task.take() {
+            t.abort();
+        }
+        shutdown_dist_rt(runtime, dist_rt.take());
+        return Ok(halt_code_for_exit(&vm, code));
+    }
+
+    // 6. Ensure headless `user` / `standard_error` / `file_server_2` are registered if no boot claimed them.
     vm.ensure_kernel_io()
         .map_err(|e| DaemonError::load(format!("kernel I/O initialization: {e}")))?;
 
-    // 6. `.erlang` startup file (`dreamvm erl` default boot).
+    // 7. `.erlang` startup file (`dreamvm erl` default boot).
     if launch_state.eval_erlangrc && vm.check_module_export("c", "erlangrc", 0).is_ok() {
         let _ = vm.run_scheduled_etf("c", "erlangrc", &[]);
     }
 
-    // 7. `-eval` / `-s` / `-run` / `-S` command-line boot actions.
+    // 8. `-eval` / `-s` / `-run` / `-S` command-line boot actions.
     let shim_entries = collect_shim_entries(&args, effective_vm_args)?;
     let shim_mfas = shim_entries_to_mfas(&shim_entries)?;
     if !shim_mfas.is_empty() {
@@ -531,7 +544,7 @@ fn run_core_node_inner(
                     t.abort();
                 }
                 shutdown_dist_rt(runtime, dist_rt.take());
-                return Ok(halt_code_for_exit(code));
+                return Ok(halt_code_for_exit(&vm, code));
             }
             Ok(CoreExecOutcome::Value(_)) => {}
             Ok(CoreExecOutcome::Exception { class, reason }) => {
@@ -553,11 +566,6 @@ fn run_core_node_inner(
                 return Err(DaemonError::load(err.to_string()));
             }
         }
-    }
-
-    // 8. Deferred custom `-user <Mod>` (such as OTP `peer` child nodes).
-    if let Some(user_mod) = custom_user_mod {
-        let _ = vm.spawn_background_beam_mfa(&user_mod, "start", &[]);
     }
 
     // 9. Steady-state serve loop until `erlang:halt` / `init:stop` or `SIGTERM` / `SIGINT`.
@@ -588,7 +596,7 @@ fn run_core_node_inner(
     }
 
     let exit_code = match halt_res {
-        Some(code) => halt_code_for_exit(code),
+        Some(code) => halt_code_for_exit(&vm, code),
         None => EXIT_SUCCESS,
     };
 
@@ -1007,7 +1015,7 @@ fn run_core_boot_script(
             daemon_note!("dreamvm daemon: .boot script complete");
             Ok(None)
         }
-        CoreExecOutcome::Halted(code) => Ok(Some(halt_code_for_exit(code))),
+        CoreExecOutcome::Halted(code) => Ok(Some(halt_code_for_exit(&vm, code))),
         CoreExecOutcome::Exception { class, reason } => Err(DaemonError::load(format!(
             "boot script failed ({class}: {})",
             erly_dialect::Dialect::Erlang.term(&reason)
@@ -1182,7 +1190,7 @@ fn run_core_start_apps(
             }
             Ok((deferred, None))
         }
-        CoreExecOutcome::Halted(code) => Ok((deferred, Some(halt_code_for_exit(code)))),
+        CoreExecOutcome::Halted(code) => Ok((deferred, Some(halt_code_for_exit(&vm, code)))),
         CoreExecOutcome::Exception { class, reason } => Err(DaemonError::load(format!(
             "start_apps: {class}: {}",
             erly_dialect::Dialect::Erlang.term(&reason)
@@ -1217,7 +1225,7 @@ fn run_core_deferred_distributed_apps(
         .map_err(|e| DaemonError::load(format!("start_distributed_apps: {e}")))?
     {
         CoreExecOutcome::Value(_) => Ok(None),
-        CoreExecOutcome::Halted(code) => Ok(Some(halt_code_for_exit(code))),
+        CoreExecOutcome::Halted(code) => Ok(Some(halt_code_for_exit(&vm, code))),
         CoreExecOutcome::Exception { class, reason } => Err(DaemonError::load(format!(
             "start_distributed_apps: {class}: {}",
             erly_dialect::Dialect::Erlang.term(&reason)
@@ -2040,6 +2048,11 @@ fn selected_custom_user<'a>(
         .flatten()
 }
 
-pub(crate) fn halt_code_for_exit(code: i32) -> u8 {
+/// Maps a VM halt to the process exit code. A halt that carried a crash-dump slogan prints it
+/// and writes the dump first, as `erlang:halt(Slogan)` does.
+pub(crate) fn halt_code_for_exit(vm: &CoreVm, code: i32) -> u8 {
+    if let Some(slogan) = vm.code_server().take_halt_slogan() {
+        write_halt_crashdump(&slogan);
+    }
     if code < 0 { 1 } else { code as u8 }
 }

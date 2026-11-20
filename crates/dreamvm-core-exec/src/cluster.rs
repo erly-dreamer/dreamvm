@@ -1477,23 +1477,45 @@ pub fn try_eval_kernel_bif<'code>(
             Some(Ok(RawWord::atom(ATOM_TRUE)))
         }
         ("halt", 0) | ("halt", 1) | ("halt", 2) => {
-            let status = if arity == 0 {
-                0
-            } else if let Some(n) = env.regs[0].as_small() {
-                if !(0..=255).contains(&n) {
-                    return Some(Err(raise_beam_error(
-                        env,
-                        pc,
-                        *reds,
-                        ATOM_ERROR,
-                        RawWord::atom(ATOM_BADARG),
-                    )));
-                }
-                n as i32
-            } else if env.regs[0] == RawWord::atom(env.atoms.map_or(0, |a| a.intern("abort"))) {
-                134
+            // ERTS `halt_2`: options first, then a masked non-negative status, `abort`, or a
+            // crash-dump slogan (exit status 1).
+            let args = &env.regs[..usize::from(arity)];
+            let args: Vec<RawWord> = args.to_vec();
+            let badarg = |env: &mut InterpTurnEnv<'_, '_>, cause: Option<&str>| {
+                let (erlang, halt) = env
+                    .atoms
+                    .map_or((0, 0), |a| (a.intern("erlang"), a.intern("halt")));
+                Some(Err(raise_bif_error_with_info(
+                    env,
+                    pc,
+                    *reds,
+                    RawWord::atom(ATOM_BADARG),
+                    erlang,
+                    halt,
+                    &args,
+                    Some("erl_erts_errors"),
+                    cause,
+                )))
+            };
+            if arity == 2 && !halt_options_valid(env, env.regs[1]) {
+                return badarg(env, Some("badopt"));
+            }
+            let halt_type = if arity == 0 {
+                RawWord::small(0)
             } else {
+                env.regs[0]
+            };
+            let status = if let Some(code) = halt_status_code(env, halt_type) {
+                code
+            } else if halt_type == RawWord::atom(env.atoms.map_or(0, |a| a.intern("abort"))) {
+                134
+            } else if let Some(slogan) = halt_slogan(env, halt_type) {
+                if let Some(cs) = env.code_server {
+                    cs.set_halt_slogan(slogan);
+                }
                 1
+            } else {
+                return badarg(env, None);
             };
             *env.pc = pc as u32;
             *env.reductions_left = 0;
@@ -1551,6 +1573,94 @@ pub fn try_eval_kernel_bif<'code>(
             crate::trace_ops::try_eval_trace_or_reg_bif(env, kctx, pc, reds, "erlang", fname, arity)
         }
     }
+}
+
+/// `term_to_Uint_mask` as ERTS `halt_2` reads a status: any non-negative integer, masked to
+/// `INT_MAX`; the operating system then keeps its low byte.
+fn halt_status_code(env: &InterpTurnEnv<'_, '_>, status: RawWord) -> Option<i32> {
+    let low = if let Some(n) = status.as_small() {
+        u64::try_from(n).ok()?
+    } else {
+        let (negative, limbs) = env
+            .heap
+            .with_turn_read(status, |read, bw| {
+                dreamvm_core_heap::bigint::read_bigint_limbs(read, bw)
+            })
+            .flatten()?;
+        if negative {
+            return None;
+        }
+        *limbs.first()?
+    };
+    Some((low & i32::MAX as u64) as i32)
+}
+
+/// `erts_unicode_list_to_buf` as `halt_2` uses it: at most 1023 code points, anything after
+/// them ignored; `None` for a non-list, a non-character element, or an earlier improper tail.
+fn halt_slogan(env: &InterpTurnEnv<'_, '_>, list: RawWord) -> Option<String> {
+    const HALT_MSG_SIZE: usize = 1023;
+    if list.is_nil() {
+        return Some(String::new());
+    }
+    env.heap
+        .with_turn_read(list, |read, _| {
+            let mut slogan = String::new();
+            let mut cur = list;
+            for _ in 0..HALT_MSG_SIZE {
+                if cur.is_nil() {
+                    return Some(slogan);
+                }
+                if cur.tag() != TAG_CONS {
+                    return None;
+                }
+                let (h, t) = read.as_cons(BrandWord::from_raw_unchecked_brand(cur))?;
+                let code_point = u32::try_from(h.raw().as_small()?).ok()?;
+                slogan.push(char::from_u32(code_point)?);
+                cur = t.raw();
+            }
+            Some(slogan)
+        })
+        .flatten()
+}
+
+/// ERTS `halt_2` options: a proper list of `{flush, boolean()}` and
+/// `{flush_timeout, 0..4294967295}`.
+fn halt_options_valid(env: &InterpTurnEnv<'_, '_>, opts: RawWord) -> bool {
+    let Some(opts) = unpack_proper_list(env.heap, opts) else {
+        return false;
+    };
+    let Some(atoms) = env.atoms else {
+        return opts.is_empty();
+    };
+    let (flush, flush_timeout) = (atoms.intern("flush"), atoms.intern("flush_timeout"));
+    opts.into_iter().all(|opt| {
+        let Some((key, value)) = env
+            .heap
+            .with_turn_read(opt, |read, _| {
+                if read.tuple_arity(BrandWord::from_raw_unchecked_brand(opt))? != 2 {
+                    return None;
+                }
+                Some((
+                    read.tuple_element_1based(BrandWord::from_raw_unchecked_brand(opt), 1)?
+                        .raw(),
+                    read.tuple_element_1based(BrandWord::from_raw_unchecked_brand(opt), 2)?
+                        .raw(),
+                ))
+            })
+            .flatten()
+        else {
+            return false;
+        };
+        if key == RawWord::atom(flush) {
+            value == RawWord::atom(ATOM_TRUE) || value == RawWord::atom(ATOM_FALSE)
+        } else if key == RawWord::atom(flush_timeout) {
+            value
+                .as_small()
+                .is_some_and(|t| u32::try_from(t).is_ok())
+        } else {
+            false
+        }
+    })
 }
 
 fn eval_dist_nodes_bif<'code>(

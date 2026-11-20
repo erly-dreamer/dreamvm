@@ -52,6 +52,7 @@ use signals::{
 };
 pub(crate) use signals::{
     sd_notify_ready, sd_notify_stopping, undelivered_os_signal, write_crashdump_now,
+    write_halt_crashdump,
 };
 use sys_config::{
     collect_daemon_env_tuples, load_daemon_sys_configs, load_unprepared_file_sys_configs,

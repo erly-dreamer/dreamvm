@@ -1982,6 +1982,7 @@ pub struct CodeServerShared {
     started_apps: std::sync::RwLock<std::collections::HashSet<u32>>,
     init_args: std::sync::RwLock<Vec<(String, Vec<Vec<String>>)>>,
     plain_args: std::sync::RwLock<Vec<String>>,
+    halt_slogan: std::sync::Mutex<Option<String>>,
     host_writer: std::sync::RwLock<Option<HostWriteFn>>,
     virtual_reader: std::sync::RwLock<Option<VirtualReadFn>>,
     virtual_stat: std::sync::RwLock<Option<VirtualStatFn>>,
@@ -2114,6 +2115,7 @@ impl CodeServer {
                 started_apps: std::sync::RwLock::new(std::collections::HashSet::new()),
                 init_args: std::sync::RwLock::new(Vec::new()),
                 plain_args: std::sync::RwLock::new(Vec::new()),
+                halt_slogan: std::sync::Mutex::new(None),
                 host_writer: std::sync::RwLock::new(None),
                 virtual_reader: std::sync::RwLock::new(None),
                 virtual_stat: std::sync::RwLock::new(None),
@@ -2313,6 +2315,20 @@ impl CodeServer {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    /// Records the crash-dump slogan of an `erlang:halt(Slogan)` before its halt trap. The
+    /// embedder that stops the VM prints it and writes the crash dump, as ERTS does.
+    pub fn set_halt_slogan(&self, slogan: String) {
+        *self.halt_slogan.lock().unwrap_or_else(|e| e.into_inner()) = Some(slogan);
+    }
+
+    /// Takes the slogan recorded by [`Self::set_halt_slogan`], if the halt carried one.
+    pub fn take_halt_slogan(&self) -> Option<String> {
+        self.halt_slogan
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
     }
 
     pub fn set_host_writer(&self, writer: HostWriteFn) {

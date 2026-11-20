@@ -1270,7 +1270,7 @@ fn run_cmd_on_core_vm_inner(
             }
             ExitCode::from(EXIT_SUCCESS)
         }
-        Ok(CoreExecOutcome::Halted(code)) => ExitCode::from(daemon_cmd::halt_code_for_exit(code)),
+        Ok(CoreExecOutcome::Halted(code)) => ExitCode::from(daemon_cmd::halt_code_for_exit(&vm, code)),
         Ok(CoreExecOutcome::Exception { class, reason }) => {
             eprintln!(
                 "error: runtime exception: {class}:{}\n[]",

@@ -2100,6 +2100,33 @@ pub fn raise_bif_error_with_frame(
     args_slice: &[RawWord],
     err_mod_name: Option<&str>,
 ) -> Result<usize, TurnOutcome> {
+    raise_bif_error_with_info(
+        env,
+        pc,
+        reds,
+        reason,
+        mod_atom,
+        fun_atom,
+        args_slice,
+        err_mod_name,
+        None,
+    )
+}
+
+/// [`raise_bif_error_with_frame`] whose `error_info` map also carries `cause => Cause`, as
+/// ERTS reports a BIF that sets `fvalue` (for example `badopt`).
+#[allow(clippy::too_many_arguments)]
+pub fn raise_bif_error_with_info(
+    env: &mut InterpTurnEnv<'_, '_>,
+    pc: usize,
+    reds: u32,
+    reason: RawWord,
+    mod_atom: u32,
+    fun_atom: u32,
+    args_slice: &[RawWord],
+    err_mod_name: Option<&str>,
+    cause: Option<&str>,
+) -> Result<usize, TurnOutcome> {
     let backtrace_depth = env.code_server.map_or(8, |cs| {
         cs.backtrace_depth
             .load(core::sync::atomic::Ordering::Acquire)
@@ -2127,9 +2154,16 @@ pub fn raise_bif_error_with_frame(
         let module_atom = RawWord::atom(atoms.intern("module"));
         let em_atom = RawWord::atom(atoms.intern(em_name));
         let error_info_atom = RawWord::atom(atoms.intern("error_info"));
-        let map_opt = env.heap.with_heap_mut(|h| {
-            dreamvm_core_heap::flatmap::alloc_flatmap_pairs_raw(h, &[(module_atom, em_atom)])
-        });
+        let mut pairs = vec![(module_atom, em_atom)];
+        if let Some(cause) = cause {
+            pairs.push((
+                RawWord::atom(atoms.intern("cause")),
+                RawWord::atom(atoms.intern(cause)),
+            ));
+        }
+        let map_opt = env
+            .heap
+            .with_heap_mut(|h| dreamvm_core_heap::flatmap::alloc_flatmap_pairs_raw(h, &pairs));
         let info_map = match map_opt {
             Some((Ok(mut m_w), ov)) => {
                 if let Some(ov_ref) = ov {
@@ -9541,12 +9575,20 @@ fn try_eval_host_boot_bif(
             }
             Some(Ok(list))
         }
+        // OTP's `init` keeps plain arguments as the emulator's argv binaries and answers a raw
+        // `{From, get_plain_arguments}` with them; `init:get_plain_arguments/0` converts.
         ("dreamvm_user_io", "project_plain_init_arguments", 0) => {
             let plain = cs.plain_init_args();
             let mut list = RawWord::nil();
             for arg in plain.iter().rev() {
                 env.saved_words.push(list);
-                let s_w = alloc_charlist_gc(env, arg);
+                let s_w = match alloc_binary_gc(env, arg.as_bytes()) {
+                    Ok(w) => w,
+                    Err(out) => {
+                        let _ = env.saved_words.pop();
+                        return Some(Err(Err(out)));
+                    }
+                };
                 let prev = env.saved_words.pop().unwrap_or(RawWord::nil());
                 list = alloc_cons_gc(env, s_w, prev);
             }
