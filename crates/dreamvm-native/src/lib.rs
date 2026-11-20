@@ -208,9 +208,9 @@ macro_rules! register_service {
         $crate::__private::inventory::submit! {
             $crate::__private::host_runtime::CompiledNativeChildRegistration {
                 name: $type_name,
-                prepare: |arguments, name, runtime| {
+                prepare: |slab, atoms, resources, nodes, local_node, creation| {
                     $crate::__private::host_runtime::prepare_registered_service(
-                        arguments, name, runtime, $constructor,
+                        slab, atoms, resources, nodes, local_node, creation, $constructor,
                     )
                 },
             }
@@ -484,15 +484,19 @@ pub mod process {
     pub use crate::register_service;
     pub use dreamvm_fiber::{FiberDest, FiberMultiCallOutcome, FiberTimeout};
     pub use dreamvm_host_runtime::{
-        AsyncCtx, AutoShutdown, CallCons, Child, ChildType, CompileError, CoreApplyError,
-        CoreCallError, CoreDest, CoreFiberCoroutine, CoreFiberCtx, CoreFiberStep, CoreNode,
-        CoreScopedCtx, CoreSendError, DEFAULT_STACK_BYTES, DispatchTypedCalls, EvalError, Fiber,
-        FiberApplyError, FiberCallError, FiberExit, FiberSendError, HandleCall, Modules, NoMessage,
-        Node, ProcessHandle, ProcessHome, ProcessSpec, RecvTimeout, RestartType, ServiceContext,
-        ServiceInitContext, ServiceSpec, ServiceStart, Shutdown, SpawnError, SupervisorChild,
-        SupervisorChildCounts, SupervisorChildStartError, SupervisorChildStatus, SupervisorHandle,
-        SupervisorOperationError, SupervisorSpec, SupervisorStartError, SupervisorStrategy,
-        ThreadCtx, TypedAction, TypedCallReply, TypedGenServer, calls,
+        AsyncCtx, AtomInternError, AutoShutdown, CallCons, CallError, Child, ChildType,
+        CompileError, CompileStage, CoreDest, CoreFiberCoroutine, CoreFiberCtx, CoreFiberStep,
+        CoreNode, CoreScopedCtx, DEFAULT_STACK_BYTES, DispatchTypedCalls, EvalError, Fiber,
+        FiberApplyError, FiberCallError, FiberExit, FiberSendError, HandleCall, HibernateAfter,
+        IntoNodeDest, IntoServiceInit, IntoStopReason, Modules, MultiCallOutcome, NoMessage, Node,
+        NodeDest, NodeDestError, PidScopeError, ProcessEffectError, ProcessHandle, ProcessHome,
+        ProcessMonitor, ProcessSpec, RESOLVE_TIMEOUT, RecvTimeout, ReferenceMintError,
+        RegisteredNameOwner, ResolveError, RestartType, SendError, ServiceContext,
+        ServiceInitContext, ServiceSpec, ServiceStart, Shutdown, SpawnError, SpecError,
+        SupervisorChild, SupervisorChildCounts, SupervisorChildStartError, SupervisorChildStatus,
+        SupervisorHandle, SupervisorOperationError, SupervisorSpec, SupervisorStrategy, ThreadCtx,
+        TryRecvError, TypedAction, TypedCallReply, TypedGenServer, TypedHibernate, WaitError,
+        calls,
     };
     pub use erly_symbols::{Atom, AtomError, Mfa, MfaParseError, NodeName, Pid, Port, Ref};
 

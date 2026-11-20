@@ -276,7 +276,11 @@ pub(super) fn bench(c: &mut Criterion, runtime: &Runtime) {
                     .block_on(handle.call(Request { mode: 2, sequence }, CALL_TIMEOUT))
                     .unwrap();
                 let reason = handle.wait_timeout_blocking(CALL_TIMEOUT).unwrap();
-                assert!(matches!(reason.as_str(), "normal" | "noproc"));
+                assert!(
+                    reason
+                        .as_atom()
+                        .is_some_and(|reason| matches!(reason.as_str(), "normal" | "noproc"))
+                );
             }
             drop(handles);
             assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);

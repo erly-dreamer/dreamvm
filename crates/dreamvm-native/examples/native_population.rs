@@ -195,7 +195,11 @@ fn run_population(count: usize, mixed: bool, interactive: bool) -> Report {
         let reason = process
             .wait_timeout_blocking(DEADLINE)
             .expect("original process retires");
-        assert!(matches!(reason.as_str(), "normal" | "noproc"));
+        assert!(
+            reason
+                .as_atom()
+                .is_some_and(|reason| matches!(reason.as_str(), "normal" | "noproc"))
+        );
         assert!(process.summary_blocking().unwrap().is_none());
     }
     drop(handles);

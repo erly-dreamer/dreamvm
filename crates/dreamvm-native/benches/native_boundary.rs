@@ -401,7 +401,11 @@ mod same_pid_apply {
                 .expect("original native process exits after sample commands close");
             // This address is not a join handle: a wait registered after the
             // native body's normal exit reports noproc.
-            assert!(matches!(reason.as_str(), "normal" | "noproc"));
+            assert!(
+                reason
+                    .as_atom()
+                    .is_some_and(|reason| matches!(reason.as_str(), "normal" | "noproc"))
+            );
         }
     }
 

@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 
 use dreamvm_native::prelude::*;
 use dreamvm_native::process::{
-    Child, RestartType, Shutdown, SpawnError, SupervisorChildStartError, SupervisorSpec,
-    SupervisorStartError, SupervisorStrategy,
+    Child, RestartType, Shutdown, SpawnError, SpecError, SupervisorChildStartError, SupervisorSpec,
+    SupervisorStrategy,
 };
 
 #[derive(Clone, Decode, Encode, Request)]
@@ -152,10 +152,10 @@ fn group_strategies_keep_transactional_initial_start() {
             .expect_err("the first initial failure rejects a group-strategy tree");
         assert!(matches!(
             error,
-            SupervisorStartError::InitialChild {
+            SpecError::InitialChild {
                 id,
                 source: SupervisorChildStartError::Spawn {
-                    source: SpawnError::InitFailed(_),
+                    source: SpawnError::InitFailed { .. },
                 },
             } if id == failed_id
         ));

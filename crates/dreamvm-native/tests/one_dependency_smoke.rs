@@ -8,7 +8,7 @@
 
 mod end_to_end {
     use dreamvm_native::prelude::*;
-    use dreamvm_native::process::CoreCallError;
+    use dreamvm_native::process::{CallError, NodeDestError};
 
     const CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
@@ -144,12 +144,17 @@ mod end_to_end {
             3
         );
 
-        let foreign: Result<i64, CoreCallError> =
+        let foreign =
             dream_b
                 .node()
                 .call_blocking(&counter_a, AddPair { a: 100, b: 100 }, CALL_TIMEOUT);
         assert!(
-            foreign.is_err(),
+            matches!(
+                foreign,
+                Err(CallError::Destination(
+                    NodeDestError::ForeignProcessHandle { .. }
+                ))
+            ),
             "another VM's Node must reject a foreign process handle"
         );
         assert_eq!(
@@ -177,12 +182,17 @@ mod end_to_end {
             .expect("spawn counter C");
         assert_eq!(counter_a.pid(), counter_c.pid());
 
-        let stale: Result<i64, CoreCallError> =
+        let stale =
             dream_c
                 .node()
                 .call_blocking(&counter_a, AddPair { a: 100, b: 100 }, CALL_TIMEOUT);
         assert!(
-            stale.is_err(),
+            matches!(
+                stale,
+                Err(CallError::Destination(
+                    NodeDestError::ForeignProcessHandle { .. }
+                ))
+            ),
             "a stopped VM's handle must not reach a later VM's colliding pid"
         );
         assert_eq!(
