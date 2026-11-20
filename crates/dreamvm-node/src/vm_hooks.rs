@@ -63,7 +63,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use dreamvm_bif_pg::core_pg::{CorePgService, set_current_core_pg_service};
-use dreamvm_core_actor::kernel::CoreDistStartRequest;
+use dreamvm_core_actor::kernel::{CoreCookieReply, CoreDistStartRequest};
 use dreamvm_core_actor::{
     CoreSubsystemHooks, DetachedTerm, PidSlotDirectory, SignalEnvelope, alloc_kernel_ref_id,
 };
@@ -78,8 +78,8 @@ use dreamvm_distribution::core_dist::{CoreMonitorTarget, OutboundSpawnReplyMode,
 use erly_symbols::NodeName;
 
 use crate::core_node::{
-    CoreDistributionRuntime, CoreDreamNode, CoreMonitorNodesOpts, CoreNodeError, CoreNodeTypeOpt,
-    CoreNodesKind,
+    CoreCookieResolver, CoreDistributionRuntime, CoreDreamNode, CoreMonitorNodesOpts,
+    CoreNodeError, CoreNodeTypeOpt, CoreNodesKind,
 };
 use crate::{EpmdLease, EpmdOwnership};
 
@@ -277,6 +277,15 @@ impl NodeVmHooks {
             Arc::clone(&parts.nodes),
         ));
         let _ = set_current_core_pg_service(Some(Arc::clone(&pg_service)));
+        let auth_cookies = Arc::new(AuthCookies {
+            pending: Mutex::new(HashMap::new()),
+            next_request: AtomicU64::new(1),
+            dir: Arc::clone(&parts.dir),
+            atoms: Arc::clone(&parts.atoms),
+        });
+        if let Some(node) = &state.node {
+            node.set_cookie_resolver(Arc::clone(&auth_cookies) as Arc<dyn CoreCookieResolver>);
+        }
         Self {
             dir: Arc::clone(&parts.dir),
             pg_service,
@@ -286,6 +295,7 @@ impl NodeVmHooks {
                 dir: parts.dir,
                 identity: parts.identity,
                 atoms: parts.atoms,
+                auth_cookies,
             }),
             tokio_handle: tokio,
             nodes_table: parts.nodes,
@@ -306,6 +316,74 @@ struct DistSlot {
     dir: Arc<PidSlotDirectory>,
     identity: Arc<dyn NodeVmIdentity>,
     atoms: Arc<AtomTable>,
+    auth_cookies: Arc<AuthCookies>,
+}
+
+/// Handshake cookies from this VM's `auth` process. Each handshake sends the
+/// `net_kernel` process `{dreamvm_cookie_request, Id, Node}`; it runs
+/// `auth:get_cookie(Node)` and answers through `dreamvm_internal:cookie_reply/2`.
+/// A VM without a `net_kernel` process keeps its node's own cookie table.
+struct AuthCookies {
+    pending: Mutex<HashMap<u64, tokio::sync::oneshot::Sender<CoreCookieReply>>>,
+    next_request: AtomicU64,
+    dir: Arc<PidSlotDirectory>,
+    atoms: Arc<AtomTable>,
+}
+
+impl AuthCookies {
+    fn answer(&self, req_id: u64, reply: CoreCookieReply) {
+        let waiter = self
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&req_id);
+        if let Some(waiter) = waiter {
+            let _ = waiter.send(reply);
+        }
+    }
+}
+
+impl CoreCookieResolver for AuthCookies {
+    fn cookie_for(&self, peer: &NodeName) -> erly_erldist::AcceptCookieFuture {
+        use erly_erldist::CookieResolverError;
+        let Some(net_kernel) = self.dir.whereis_name(self.atoms.intern("net_kernel")) else {
+            return Box::pin(std::future::ready(Ok(None)));
+        };
+        let req_id = self.next_request.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(req_id, tx);
+        let request = self.atoms.intern("dreamvm_cookie_request");
+        let peer_atom = self.atoms.intern(peer.as_str());
+        let payload = build_detached_tuple_on_fresh_owner(|owner| {
+            alloc_tuple_on_owner(
+                owner,
+                &[
+                    RawWord::atom(request),
+                    RawWord::small(req_id as i64),
+                    RawWord::atom(peer_atom),
+                ],
+            )
+        });
+        let _ = self.dir.send_signal(
+            net_kernel,
+            SignalEnvelope::Message {
+                from: RawWord::nil(),
+                payload,
+            },
+        );
+        Box::pin(async move {
+            match rx.await {
+                Ok(CoreCookieReply::Cookie(cookie)) => Ok(Some(cookie)),
+                Ok(CoreCookieReply::Absent) => Ok(Some("nocookie".to_owned())),
+                Ok(CoreCookieReply::Default) => Ok(None),
+                Ok(CoreCookieReply::Invalid) => Err(CookieResolverError::InvalidCookie),
+                Ok(CoreCookieReply::Unavailable) | Err(_) => Err(CookieResolverError::Unavailable),
+            }
+        })
+    }
 }
 
 #[derive(Default)]
@@ -435,6 +513,9 @@ impl DistSlot {
         state.replaced_identity = Some(self.identity.current());
         self.identity
             .adopt(VmIdentity::new(&self.atoms, &name, started.node.creation()));
+        started
+            .node
+            .set_cookie_resolver(Arc::clone(&self.auth_cookies) as Arc<dyn CoreCookieResolver>);
         for &(pid, opts) in &state.node_monitors {
             let _ = started.node.monitor_nodes(pid, true, opts);
         }
@@ -1154,42 +1235,8 @@ impl CoreSubsystemHooks for NodeVmHooks {
         Ok(())
     }
 
-    fn dist_get_cookie(&self, peer_node_atom: Option<u32>, atoms: &AtomTable) -> Result<u32, u32> {
-        let Some(node) = self.node() else {
-            return Ok(atoms.intern("nocookie"));
-        };
-        let cookie_str = match peer_node_atom {
-            None => node.default_cookie(),
-            Some(pa) => match atoms.resolve(pa).and_then(|s| NodeName::parse(&s).ok()) {
-                Some(peer) => node.cookie_for(&peer),
-                None => node.default_cookie(),
-            },
-        };
-        Ok(atoms.intern(&cookie_str))
-    }
-
-    fn dist_set_cookie(
-        &self,
-        peer_node_atom: Option<u32>,
-        cookie_atom: u32,
-        atoms: &AtomTable,
-    ) -> Result<(), u32> {
-        let Some(node) = self.node() else {
-            return Err(atoms.intern("distribution_not_started"));
-        };
-        let cookie_str = atoms.resolve(cookie_atom).ok_or(ATOM_BADARG)?;
-        match peer_node_atom {
-            None => node.set_default_cookie(cookie_str),
-            Some(pa) => {
-                let s = atoms.resolve(pa).ok_or(ATOM_BADARG)?;
-                if let Ok(peer) = NodeName::parse(&s) {
-                    node.set_peer_cookie(&peer, cookie_str);
-                } else {
-                    node.set_default_cookie(cookie_str);
-                }
-            }
-        }
-        Ok(())
+    fn dist_cookie_reply(&self, req_id: u64, reply: CoreCookieReply) {
+        self.dist.auth_cookies.answer(req_id, reply);
     }
 
     fn dist_start(

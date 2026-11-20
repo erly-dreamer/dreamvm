@@ -2062,8 +2062,6 @@ pub fn try_eval_kernel_bif<'code>(
         ("nodes", 0..=2) => Some(eval_dist_nodes_bif(env, kctx, pc, *reds, arity)),
         ("disconnect_node", 1) => Some(eval_disconnect_node_bif(env, kctx, pc, *reds)),
         ("monitor_node", 2 | 3) => Some(eval_monitor_node_bif(env, kctx, pc, *reds, arity)),
-        ("get_cookie", 0 | 1) => Some(eval_get_cookie_bif(env, kctx, pc, *reds, arity)),
-        ("set_cookie", 1 | 2) => Some(eval_set_cookie_bif(env, kctx, pc, *reds, arity)),
         ("spawn_request_abandon", 1) => {
             let r0 = env.regs[0];
             let is_ref = read_local_ref_id(env.heap, r0).is_some()
@@ -2551,135 +2549,7 @@ fn eval_monitor_node_bif<'code>(
     Ok(RawWord::atom(ATOM_TRUE))
 }
 
-fn eval_get_cookie_bif<'code>(
-    env: &mut InterpTurnEnv<'_, 'code>,
-    kctx: &mut KernelTurnCtx<'_>,
-    pc: usize,
-    reds: u32,
-    arity: u8,
-) -> Result<RawWord, Result<usize, TurnOutcome>> {
-    let Some(atoms) = env.atoms else {
-        return Ok(RawWord::atom(ATOM_UNDEFINED));
-    };
-    let peer_opt = if arity == 1 {
-        let Some(na) = env.regs[0].as_atom() else {
-            return Err(raise_beam_error(
-                env,
-                pc,
-                reds,
-                ATOM_ERROR,
-                RawWord::atom(ATOM_BADARG),
-            ));
-        };
-        let local_node = {
-            let cur = kctx.dir.local_node_atom();
-            if cur != 0 {
-                cur
-            } else {
-                atoms.intern("nonode@nohost")
-            }
-        };
-        (na != local_node).then_some(na)
-    } else {
-        None
-    };
-    let Some(subs) = kctx.dir.subsystems() else {
-        return Ok(RawWord::atom(atoms.intern("nocookie")));
-    };
-    if !subs.dist_is_alive() {
-        return Ok(RawWord::atom(atoms.intern("nocookie")));
-    }
-    match subs.dist_get_cookie(peer_opt, atoms) {
-        Ok(cookie_atom) => Ok(RawWord::atom(cookie_atom)),
-        Err(err_a) => Err(raise_beam_error(
-            env,
-            pc,
-            reds,
-            ATOM_ERROR,
-            RawWord::atom(err_a),
-        )),
-    }
-}
-
-fn eval_set_cookie_bif<'code>(
-    env: &mut InterpTurnEnv<'_, 'code>,
-    kctx: &mut KernelTurnCtx<'_>,
-    pc: usize,
-    reds: u32,
-    arity: u8,
-) -> Result<RawWord, Result<usize, TurnOutcome>> {
-    let Some(atoms) = env.atoms else {
-        return Ok(RawWord::atom(ATOM_TRUE));
-    };
-    let nonode = atoms.intern("nonode@nohost");
-    let (peer_opt, cookie_atom) = if arity == 1 {
-        let Some(ca) = env.regs[0].as_atom() else {
-            return Err(raise_beam_error(
-                env,
-                pc,
-                reds,
-                ATOM_ERROR,
-                RawWord::atom(ATOM_BADARG),
-            ));
-        };
-        (None, ca)
-    } else {
-        let (Some(na), Some(ca)) = (env.regs[0].as_atom(), env.regs[1].as_atom()) else {
-            return Err(raise_beam_error(
-                env,
-                pc,
-                reds,
-                ATOM_ERROR,
-                RawWord::atom(ATOM_BADARG),
-            ));
-        };
-        if na == nonode {
-            return Err(raise_beam_error(
-                env,
-                pc,
-                reds,
-                ATOM_ERROR,
-                RawWord::atom(ATOM_BADARG),
-            ));
-        }
-        let local_node = {
-            let cur = kctx.dir.local_node_atom();
-            if cur != 0 { cur } else { nonode }
-        };
-        ((na != local_node).then_some(na), ca)
-    };
-    let dist_not_started = atoms.intern("distribution_not_started");
-    let Some(subs) = kctx.dir.subsystems() else {
-        return Err(raise_beam_error(
-            env,
-            pc,
-            reds,
-            ATOM_ERROR,
-            RawWord::atom(dist_not_started),
-        ));
-    };
-    if !subs.dist_is_alive() {
-        return Err(raise_beam_error(
-            env,
-            pc,
-            reds,
-            ATOM_ERROR,
-            RawWord::atom(dist_not_started),
-        ));
-    }
-    match subs.dist_set_cookie(peer_opt, cookie_atom, atoms) {
-        Ok(()) => Ok(RawWord::atom(ATOM_TRUE)),
-        Err(err_a) => Err(raise_beam_error(
-            env,
-            pc,
-            reds,
-            ATOM_ERROR,
-            RawWord::atom(err_a),
-        )),
-    }
-}
-
-pub fn try_eval_auth_or_dreamvm_internal_bif<'code>(
+pub fn try_eval_dreamvm_internal_bif<'code>(
     env: &mut InterpTurnEnv<'_, 'code>,
     kctx: &mut KernelTurnCtx<'_>,
     pc: usize,
@@ -2690,8 +2560,6 @@ pub fn try_eval_auth_or_dreamvm_internal_bif<'code>(
 ) -> Option<Result<RawWord, Result<usize, TurnOutcome>>> {
     let atoms = env.atoms?;
     match (mname, fname, arity) {
-        ("auth", "get_cookie", 0 | 1) => Some(eval_get_cookie_bif(env, kctx, pc, reds, arity)),
-        ("auth", "set_cookie", 1 | 2) => Some(eval_set_cookie_bif(env, kctx, pc, reds, arity)),
         ("dreamvm_internal", "connect_node", 1) => {
             let Some(node_atom) = env.regs[0].as_atom() else {
                 return Some(Err(raise_beam_error(
@@ -2787,6 +2655,57 @@ pub fn try_eval_auth_or_dreamvm_internal_bif<'code>(
                     RawWord::atom(reason),
                 )),
             })
+        }
+        // `dreamvm_net_kernel`'s answer to a handshake's cookie request:
+        // `{cookie, Cookie}`, `invalid`, `absent`, `unavailable` or `default`.
+        ("dreamvm_internal", "cookie_reply", 2) => {
+            let Some(req_id) = env.regs[0].as_small().and_then(|i| u64::try_from(i).ok()) else {
+                return Some(Err(raise_beam_error(
+                    env,
+                    pc,
+                    reds,
+                    ATOM_ERROR,
+                    RawWord::atom(ATOM_BADARG),
+                )));
+            };
+            let reply_w = env.regs[1];
+            let cookie_atom = env
+                .heap
+                .with_turn_read(reply_w, |read, bw| {
+                    if read.tuple_arity(bw)? != 2 {
+                        return None;
+                    }
+                    (read.tuple_element_1based(bw, 1)?.as_atom()? == atoms.intern("cookie"))
+                        .then(|| read.tuple_element_1based(bw, 2)?.as_atom())
+                        .flatten()
+                })
+                .flatten();
+            use dreamvm_core_actor::kernel::CoreCookieReply;
+            let reply = match (
+                cookie_atom,
+                reply_w.as_atom().and_then(|a| atoms.resolve(a)),
+            ) {
+                (Some(cookie), _) => {
+                    CoreCookieReply::Cookie(atoms.resolve(cookie).unwrap_or_default())
+                }
+                (None, Some(kind)) if kind == "invalid" => CoreCookieReply::Invalid,
+                (None, Some(kind)) if kind == "absent" => CoreCookieReply::Absent,
+                (None, Some(kind)) if kind == "unavailable" => CoreCookieReply::Unavailable,
+                (None, Some(kind)) if kind == "default" => CoreCookieReply::Default,
+                _ => {
+                    return Some(Err(raise_beam_error(
+                        env,
+                        pc,
+                        reds,
+                        ATOM_ERROR,
+                        RawWord::atom(ATOM_BADARG),
+                    )));
+                }
+            };
+            if let Some(subs) = kctx.dir.subsystems() {
+                subs.dist_cookie_reply(req_id, reply);
+            }
+            Some(Ok(RawWord::atom(ATOM_OK)))
         }
         ("dreamvm_internal", "stop_distribution", 0) => {
             let stopped = kctx.dir.subsystems().is_some_and(|s| s.dist_stop());

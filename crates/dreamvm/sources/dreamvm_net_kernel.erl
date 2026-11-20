@@ -35,7 +35,7 @@
 %% We use the same name so `whereis(net_kernel)` resolves to this process and
 %% the dist-message router can deliver `{is_auth, _}` gen_server calls to it.
 start_link() ->
-    gen_server:start_link({local, net_kernel}, ?MODULE, static, []).
+    gen_server:start_link({local, net_kernel}, ?MODULE, bare, []).
 
 %% start_link/1 -- the `net_kernel` child of a dynamically started `net_sup`.
 %%
@@ -164,10 +164,11 @@ hidden_argument() ->
         _ -> false
     end.
 
-%% The state records which owner started distribution: `static` for a boot
-%% surrogate or the `net_sup` of a `-sname`/`-name` boot, `dynamic` for the
-%% `net_sup_dynamic` of `net_kernel:start/1,2`. Only the dynamic owner tears the
-%% native transport down when its supervisor stops it.
+%% The state records which owner started distribution: `static` for the
+%% `net_sup` of a `-sname`/`-name` boot, `dynamic` for the `net_sup_dynamic` of
+%% `net_kernel:start/1,2`, and `bare` for a boot surrogate with no `net_sup`
+%% (and so no `auth`). Only the dynamic owner tears the native transport down
+%% when its supervisor stops it.
 init({start, Opts}) ->
     process_flag(trap_exit, true),
     case start_native(Opts) of
@@ -180,8 +181,8 @@ init({start, Opts}) ->
             report_start_error(Reason),
             {stop, Reason}
     end;
-init(static) ->
-    {ok, static}.
+init(bare) ->
+    {ok, bare}.
 
 %% The single call this shim exists to handle: `net_adm:ping/1` sends
 %% `{is_auth, CallerNode}` as a `gen_server:call` to `{net_kernel, PeerNode}`.
@@ -259,8 +260,32 @@ handle_call(_Req, _From, State) ->
 handle_cast(_Msg, State) ->
     {noreply, State}.
 
+%% The native handshake asks for the cookie of `Node` right before it
+%% authenticates, as `net_kernel`'s connection setup asks `auth:get_cookie/1`
+%% (`lib/kernel/src/net_kernel.erl`, `dist_util`). A helper process makes the
+%% `auth` call, so a slow or suspended `auth` stalls only that handshake, whose
+%% setup deadline then fails it.
+handle_info({dreamvm_cookie_request, Id, _Node}, bare = State) ->
+    _ = dreamvm_internal:cookie_reply(Id, default),
+    {noreply, State};
+handle_info({dreamvm_cookie_request, Id, Node}, State) ->
+    _ = spawn(fun() -> dreamvm_internal:cookie_reply(Id, handshake_cookie(Node)) end),
+    {noreply, State};
 handle_info(_Msg, State) ->
     {noreply, State}.
+
+handshake_cookie(Node) ->
+    case whereis(auth) of
+        undefined ->
+            absent;
+        _ ->
+            try auth:get_cookie(Node) of
+                Cookie when is_atom(Cookie) -> {cookie, Cookie};
+                _ -> invalid
+            catch
+                exit:_ -> unavailable
+            end
+    end.
 
 terminate(_Reason, dynamic) ->
     _ = dreamvm_internal:stop_distribution(),

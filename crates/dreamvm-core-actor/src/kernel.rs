@@ -1431,6 +1431,21 @@ pub struct ScheduledBifTimer {
     pub payload: DetachedTerm,
 }
 
+/// The cookie a distribution handshake uses, as `auth:get_cookie(Node)` answered it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CoreCookieReply {
+    /// The atom `auth` holds for the peer.
+    Cookie(String),
+    /// `auth` holds a value that is not an atom; the handshake fails.
+    Invalid,
+    /// No `auth` process runs: OTP then authenticates with `nocookie`.
+    Absent,
+    /// `auth` did not answer; the handshake fails.
+    Unavailable,
+    /// This node has no `auth` of its own; the node's configured cookie applies.
+    Default,
+}
+
 /// The completed `net_kernel` start options handed to [`CoreSubsystemHooks::dist_start`]
 /// (`net_kernel:make_init_opts/1`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1904,27 +1919,12 @@ pub trait CoreSubsystemHooks: Send + Sync {
         Ok(())
     }
 
-    /// `erlang:get_cookie/0,1` (`None` => local default cookie, `Some(node)` => cookie for `node`).
-    fn dist_get_cookie(&self, peer_node_atom: Option<u32>, atoms: &AtomTable) -> Result<u32, u32> {
+    /// The `net_kernel` process's answer to cookie request `req_id`, which a
+    /// distribution handshake sent it (`dreamvm_internal:cookie_reply/2`).
+    fn dist_cookie_reply(&self, req_id: u64, reply: CoreCookieReply) {
         if let Some(delegate) = self.dist_delegate() {
-            return delegate.dist_get_cookie(peer_node_atom, atoms);
+            delegate.dist_cookie_reply(req_id, reply);
         }
-        let _ = peer_node_atom;
-        Ok(atoms.intern("nocookie"))
-    }
-
-    /// `erlang:set_cookie/1,2` (`None` => local default cookie, `Some(node)` => cookie for `node`).
-    fn dist_set_cookie(
-        &self,
-        peer_node_atom: Option<u32>,
-        cookie_atom: u32,
-        atoms: &AtomTable,
-    ) -> Result<(), u32> {
-        if let Some(delegate) = self.dist_delegate() {
-            return delegate.dist_set_cookie(peer_node_atom, cookie_atom, atoms);
-        }
-        let _ = (peer_node_atom, cookie_atom);
-        Err(atoms.intern("distribution_not_started"))
     }
 
     /// Starts distribution for `net_kernel:start/1,2` without blocking the caller's scheduler.

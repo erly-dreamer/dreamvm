@@ -404,6 +404,13 @@ impl CoreNodeError {
     }
 }
 
+/// Where each handshake takes its cookie from (OTP's `auth:get_cookie(Node)`).
+pub trait CoreCookieResolver: Send + Sync {
+    /// The cookie for a handshake with `peer`; `Ok(None)` uses the node's cookie
+    /// table, and an error fails the handshake.
+    fn cookie_for(&self, peer: &NodeName) -> erly_erldist::AcceptCookieFuture;
+}
+
 /// Direction in which a peer connection was established.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CorePeerDirection {
@@ -1038,6 +1045,7 @@ struct CoreSharedState {
     auto_spawn_beam_actors: AtomicBool,
     /// The VM's local-closure resolver, handed to every connection's encoder.
     local_funs: std::sync::RwLock<Option<dreamvm_core_heap::etf_wire::SharedLocalFunResolver>>,
+    cookie_resolver: RwLock<Option<Arc<dyn CoreCookieResolver>>>,
     /// Resolves the VM's system logger (`erlang:system_logger/1`) for emulator reports.
     system_logger: std::sync::RwLock<Option<SystemLoggerFn>>,
     has_link_faults: AtomicBool,
@@ -1072,6 +1080,32 @@ impl CoreSharedState {
             guard.pop_front();
         }
         guard.push_back(event);
+    }
+
+    /// The cookie a handshake with `peer` authenticates with: the resolver's
+    /// answer within `budget`, or the cookie table's.
+    async fn handshake_cookie(
+        &self,
+        peer: &NodeName,
+        budget: Duration,
+    ) -> Result<String, erly_erldist::CookieResolverError> {
+        let resolver = self
+            .cookie_resolver
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let selected = match resolver {
+            Some(resolver) => time::timeout(budget, resolver.cookie_for(peer))
+                .await
+                .unwrap_or(Err(erly_erldist::CookieResolverError::Unavailable))?,
+            None => None,
+        };
+        Ok(selected.unwrap_or_else(|| {
+            self.cookies
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .cookie_for(peer)
+        }))
     }
 
     fn incoming_wins_simultaneous(
@@ -1281,6 +1315,7 @@ impl CoreDreamNode {
             max_tx_queue_bytes: AtomicUsize::new(DEFAULT_MAX_TX_QUEUE_BYTES),
             auto_spawn_beam_actors: AtomicBool::new(false),
             local_funs: std::sync::RwLock::new(None),
+            cookie_resolver: RwLock::new(None),
             system_logger: std::sync::RwLock::new(None),
             has_link_faults: AtomicBool::new(false),
             link_faults: Mutex::new(crate::link_fault::LinkFaultController::default()),
@@ -1494,6 +1529,17 @@ impl CoreDreamNode {
         *self
             .shared
             .local_funs
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(resolver);
+    }
+
+    /// Asks `resolver` for the cookie of every handshake from now on, as OTP's
+    /// `net_kernel` asks `auth:get_cookie(Node)` right before each one. Without a
+    /// resolver, or when it answers `None`, the node's own cookie table applies.
+    pub fn set_cookie_resolver(&self, resolver: Arc<dyn CoreCookieResolver>) {
+        *self
+            .shared
+            .cookie_resolver
             .write()
             .unwrap_or_else(|e| e.into_inner()) = Some(resolver);
     }
@@ -1974,7 +2020,11 @@ impl CoreDreamNode {
             }
         };
 
-        let cookie = self.cookie_for(peer);
+        let cookie = self
+            .shared
+            .handshake_cookie(peer, self.handshake_timeout)
+            .await
+            .map_err(|e| CoreNodeError::HandshakeFailed(format!("cookie for '{peer}': {e}")))?;
         let local_id = self.shared.handshake_identity(HandshakeRole::Initiator);
         run_initiator_handshake(
             stream,
@@ -3042,12 +3092,8 @@ async fn run_acceptor_handshake(
                     write_all_stream(&mut stream, &bytes, hs_timeout).await?;
                 }
                 HandshakeEvent::CookieSelection { peer } => {
-                    let cookie = shared
-                        .cookies
-                        .read()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .cookie_for(&peer);
-                    events.extend(handshake.resolve_accept_cookie(Ok(Some(cookie))));
+                    let cookie = shared.handshake_cookie(&peer, hs_timeout).await;
+                    events.extend(handshake.resolve_accept_cookie(cookie.map(Some)));
                 }
                 HandshakeEvent::WaitPending { peer_name } => {
                     let old_entry = shared

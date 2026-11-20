@@ -131,10 +131,6 @@ fn classify_host_intercept(
                 Some(true)
             }
             "application" => None,
-            "auth" => Some(matches!(
-                (fname, arity),
-                ("get_cookie", 0 | 1) | ("set_cookie", 1 | 2)
-            )),
             "code" => Some(
                 matches!((fname, arity), ("is_module_native", 1))
                     || is_host_boot_bif_name("code", fname, arity),
@@ -4329,9 +4325,13 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                 return Err(TurnOutcome::WAITING_RECV);
             }
             _ => {
-                if let Some(kc) = kctx.as_deref_mut()
-                    && let Some(kres) = try_eval_kernel_bif(env, kc, pc, reds, fname, arity)
-                {
+                env.raising_bif = Some((mod_atom, fun_atom, arity));
+                let kernel = match kctx.as_deref_mut() {
+                    Some(kc) => try_eval_kernel_bif(env, kc, pc, reds, fname, arity),
+                    None => None,
+                };
+                env.raising_bif = None;
+                if let Some(kres) = kernel {
                     *reds = reds.saturating_sub(1);
                     return match kres {
                         Ok(val) => finish_bif_call_return(env, pc, *reds, val, is_tail, kctx),
@@ -4408,9 +4408,9 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                 Err(handler_or_out) => handler_or_out.map(Some),
             };
         }
-        if matches!(mname.as_str(), "auth" | "dreamvm_internal")
+        if mname.as_str() == "dreamvm_internal"
             && let Some(kc) = kctx.as_deref_mut()
-            && let Some(ad_res) = crate::cluster::try_eval_auth_or_dreamvm_internal_bif(
+            && let Some(ad_res) = crate::cluster::try_eval_dreamvm_internal_bif(
                 env,
                 kc,
                 pc,
@@ -9447,11 +9447,6 @@ pub fn is_native_bif_mfa_with_cs(
             && matches!(
                 (f.as_str(), arity),
                 ("connect_node", 1) | ("get_net_ticktime", 0) | ("set_net_ticktime", 2)
-            ))
-        || (m == "auth"
-            && matches!(
-                (f.as_str(), arity),
-                ("get_cookie", 0 | 1) | ("set_cookie", 1 | 2)
             ))
         || (m == "records"
             && matches!(
