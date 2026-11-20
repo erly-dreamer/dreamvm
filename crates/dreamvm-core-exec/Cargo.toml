@@ -14,6 +14,7 @@ dreamvm-core-bif = { workspace = true }
 dreamvm-core-code = { workspace = true }
 dreamvm-core-actor = { workspace = true, features = ["beam"] }
 dreamvm-etf = { path = "../dreamvm-etf" }
+dreamvm-resources = { path = "../dreamvm-resources" }
 
 [dev-dependencies]
 dreamvm-test-toolchain = { path = "../dreamvm-test-toolchain" }

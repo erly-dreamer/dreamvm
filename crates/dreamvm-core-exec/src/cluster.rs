@@ -5715,6 +5715,7 @@ impl SchedulerShard {
                         actor,
                         false,
                         ret_val.0,
+                        &self.atoms,
                         &mut resume_events,
                         &self.flight_ring,
                     )
@@ -5753,6 +5754,7 @@ impl SchedulerShard {
                             actor,
                             true,
                             code as u64,
+                            &self.atoms,
                             &mut resume_events,
                             &self.flight_ring,
                         )

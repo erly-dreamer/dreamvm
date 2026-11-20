@@ -4,6 +4,7 @@
 //! `SuspendedContinuation` (`apply` / `apply_caught`).
 
 use core::task::Poll;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
 use dreamvm_core_actor::{
@@ -11,9 +12,10 @@ use dreamvm_core_actor::{
     DetachedTerm, ExecutionHome, FiberCtx, FiberStep, FlightKind, FlightRing, HomeTag,
     LocalTimerWheel, ProcessEffect, ScopedOutbound, ServiceTurnStep, SuspendedContinuation,
     ThreadOutboundEffect, TurnOutcome, alloc_local_ref_on_owner, flush_monitor_down_from_mailbox,
-    gate_bits,
+    gate_bits, rust_panic_exit_reason,
 };
-use dreamvm_core_code::{CodeServer, FAULT_UNCAUGHT_EXCEPTION};
+use dreamvm_resources::native_panic::CaughtDispatch;
+use dreamvm_core_code::{CodeServer, FAULT_UNCAUGHT_EXCEPTION, NUM_X_REGS};
 use dreamvm_core_heap::region::ensure_proc_vec_space;
 use dreamvm_core_heap::{OriginAlloc, Processes};
 use dreamvm_core_word::{
@@ -24,8 +26,51 @@ use dreamvm_core_word::{
 use crate::cluster::KernelTurnEvent;
 
 /// Drives one scheduler turn for non-BEAM/non-legacy-`RustAsync` polyglot homes.
+///
+/// A Rust panic inside the home's callbacks exits only this process, with
+/// `{rust_panic, Message}`, as a crashing `gen_server` callback exits its
+/// server. Links and monitors observe that reason; the scheduler keeps running.
 #[allow(clippy::too_many_arguments)]
 pub fn poll_polyglot_home_turn(
+    sched_id: u16,
+    actor: &mut Actor,
+    code_server: &CodeServer,
+    atoms: &AtomTable,
+    timer_wheel: &mut LocalTimerWheel,
+    events: &mut Vec<KernelTurnEvent>,
+    flight_ring: &FlightRing,
+    self_term_out: &mut Option<DetachedTerm>,
+) -> TurnOutcome {
+    // A panic while an apply outcome was delivered selected this exit.
+    if let Some(reason) = actor.take_exit_term() {
+        *self_term_out = Some(reason);
+        return TurnOutcome::fault(FAULT_UNCAUGHT_EXCEPTION);
+    }
+    let turn = catch_unwind(AssertUnwindSafe(|| {
+        let _caught = CaughtDispatch::new();
+        drive_home_turn(
+            sched_id,
+            actor,
+            code_server,
+            atoms,
+            timer_wheel,
+            events,
+            flight_ring,
+            self_term_out,
+        )
+    }));
+    turn.unwrap_or_else(|payload| {
+        *self_term_out = Some(rust_panic_exit_reason(
+            &mut actor.exec.heap,
+            atoms,
+            &*payload,
+        ));
+        TurnOutcome::fault(FAULT_UNCAUGHT_EXCEPTION)
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn drive_home_turn(
     sched_id: u16,
     actor: &mut Actor,
     code_server: &CodeServer,
@@ -541,6 +586,7 @@ pub fn try_resume_suspended_continuation(
     actor: &mut Actor,
     is_fault: bool,
     ret_or_fault_code: u64,
+    atoms: &AtomTable,
     events: &mut Vec<KernelTurnEvent>,
     flight_ring: &FlightRing,
 ) -> bool {
@@ -605,7 +651,14 @@ pub fn try_resume_suspended_continuation(
         );
     }
 
-    deliver_boundary_to_current_home(actor, boundary, events);
+    let delivered = catch_unwind(AssertUnwindSafe(|| {
+        let _caught = CaughtDispatch::new();
+        deliver_boundary_to_current_home(actor, boundary, events);
+    }));
+    if let Err(payload) = delivered {
+        let reason = rust_panic_exit_reason(&mut actor.exec.heap, atoms, &*payload);
+        actor.set_exit_term(reason);
+    }
     true
 }
 

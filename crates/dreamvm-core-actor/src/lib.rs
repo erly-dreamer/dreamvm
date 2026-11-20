@@ -133,7 +133,7 @@ pub use homes::{
     RequestCancelCell, RetiredRequest, ScopedBridge, ScopedHomeHandle, ScopedOutbound,
     ScopedProcessCtx, ServiceCtx, ServiceHome, ServiceHomeObj, ServiceTurnStep, SpawnRefusal,
     SuspendedContinuation, ThreadBridge, ThreadCtx, ThreadHomeHandle, ThreadOutboundEffect,
-    ThreadPermit, ThreadTierPool, TypedGenServer, decode_from_owner,
+    ThreadPermit, ThreadTierPool, TypedGenServer, decode_from_owner, rust_panic_exit_reason,
 };
 pub use kernel::{
     ALIAS_ONESHOT_REPLY_FLAG, ALIAS_PRIORITY_FLAG, ALIAS_REF_FLAG, CoreSubsystemHooks,

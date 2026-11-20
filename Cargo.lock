@@ -1500,6 +1500,7 @@ dependencies = [
  "dreamvm-core-code",
  "dreamvm-core-heap",
  "dreamvm-core-word",
+ "dreamvm-resources",
  "dreamvm-test-toolchain",
  "erly-etf",
  "erly-node-substrate",
@@ -1556,6 +1557,7 @@ dependencies = [
  "dreamvm-core-heap",
  "dreamvm-core-word",
  "dreamvm-etf",
+ "dreamvm-resources",
  "dreamvm-test-toolchain",
 ]
 

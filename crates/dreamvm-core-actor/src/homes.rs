@@ -943,6 +943,36 @@ impl ServiceTurnStep {
     }
 }
 
+/// Exit reason `{rust_panic, Message}` for a Rust panic contained at a home turn.
+///
+/// `Message` is the panic text as a binary, truncated on a character boundary
+/// to [`dreamvm_resources::native_panic::MAX_PANIC_MSG_BYTES`]. Every process
+/// home reports a contained panic with this one shape.
+pub fn rust_panic_exit_reason(
+    heap: &mut RegionOwner,
+    atoms: &dreamvm_core_word::AtomTable,
+    payload: &(dyn core::any::Any + Send),
+) -> DetachedTerm {
+    let message = payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("non-string panic payload");
+    let message = dreamvm_resources::native_panic::truncate_panic_message(message);
+    // Reserve the binary and the tuple up front so neither spills to overflow.
+    let bin_words = 2 + message.len().div_ceil(8);
+    ensure_proc_vec_space(&mut heap.young, heap.young_top, bin_words + 3);
+    let bin = heap
+        .with_heap_mut(|h| alloc_binary_raw(h, message.as_bytes()))
+        .map_or(RawWord::nil(), |(word, _)| word);
+    let idx = heap.young_top;
+    heap.young[idx] = RawWord::tuple_header(2);
+    heap.young[idx + 1] = RawWord::atom(atoms.intern("rust_panic"));
+    heap.young[idx + 2] = bin;
+    heap.young_top = idx + 3;
+    DetachedTerm::from_owner(heap, RawWord::direct(TAG_TUPLE, SPACE_YOUNG, idx))
+}
+
 pub trait ServiceHomeObj: Send {
     #[allow(clippy::too_many_arguments)]
     fn step_message(

@@ -16,6 +16,7 @@ beam = ["native-processes", "dep:dreamvm-core-code"]
 dreamvm-core-word = { workspace = true }
 dreamvm-core-heap = { workspace = true }
 dreamvm-core-code = { workspace = true, optional = true }
+dreamvm-resources = { path = "../dreamvm-resources" }
 erly-etf = { workspace = true }
 erly-node-substrate = { workspace = true }
 erly-symbols = { workspace = true }

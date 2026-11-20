@@ -24,6 +24,7 @@ use dreamvm_core_actor::{
     SignalFoldResult, SpawnMemOpts, SpawnRefusal, SpawnTarget, ThreadBridge, ThreadCtx,
     ThreadOutboundEffect, ThreadTierPool, TimerToken, TurnKind, TurnOutcome, TypedGenServer,
     alloc_local_ref_on_owner, flush_monitor_down_from_mailbox, fold_signal_into_actor,
+    rust_panic_exit_reason,
 };
 use dreamvm_core_heap::region::ensure_proc_vec_space;
 use dreamvm_core_heap::{OriginAlloc, Processes};
@@ -32,6 +33,7 @@ use dreamvm_core_word::{
     SPACE_YOUNG, TAG_BOXED, TAG_TUPLE,
 };
 use dreamvm_resources::core_resource::{CorePid, CoreResourceOwnerRegistry};
+use dreamvm_resources::native_panic::CaughtDispatch;
 
 /// The `trap_exit` bit of `PidSlot::proc_flags_bits`, from its owning layout.
 const TRAP_EXIT_FLAG: u32 = dreamvm_core_actor::pack_proc_flags(true, false, None);
@@ -582,7 +584,30 @@ impl NativeShardState {
     }
 }
 
+/// Drives one turn of a Rust home. A panic in its callbacks exits only this
+/// process with `{rust_panic, Message}`; the scheduler thread keeps running.
 fn poll_native_home_turn(
+    actor: &mut Actor,
+    atoms: &AtomTable,
+    timer_wheel: &mut LocalTimerWheel,
+    events: &mut Vec<LocalTurnEvent>,
+    self_term_out: &mut Option<DetachedTerm>,
+) -> TurnOutcome {
+    let turn = catch_unwind(AssertUnwindSafe(|| {
+        let _caught = CaughtDispatch::new();
+        drive_home_turn(actor, atoms, timer_wheel, events, self_term_out)
+    }));
+    turn.unwrap_or_else(|payload| {
+        *self_term_out = Some(rust_panic_exit_reason(
+            &mut actor.exec.heap,
+            atoms,
+            &*payload,
+        ));
+        TurnOutcome::fault(FAULT_EXIT)
+    })
+}
+
+fn drive_home_turn(
     actor: &mut Actor,
     atoms: &AtomTable,
     timer_wheel: &mut LocalTimerWheel,
@@ -615,14 +640,7 @@ fn poll_native_home_turn(
                 fh.push_inbound_msg(det);
             }
 
-            let poll_res = match catch_unwind(AssertUnwindSafe(|| fh.poll_future())) {
-                Ok(res) => res,
-                Err(_) => {
-                    let panic_atom = atoms.intern("rust_panic");
-                    *self_term_out = Some(DetachedTerm::immediate(RawWord::atom(panic_atom)));
-                    return TurnOutcome::fault(FAULT_EXIT);
-                }
-            };
+            let poll_res = fh.poll_future();
             let cmds = fh.drain_commands();
             let mut scheduled_timer: Option<u64> = None;
             for cmd in cmds {
@@ -1398,22 +1416,29 @@ impl NativeActorPool {
 
         let bridge_thread = Arc::clone(&bridge);
         let dir_done = Arc::clone(&self.dir);
-        let panic_atom = self.atoms.intern("rust_panic");
+        let atoms = Arc::clone(&self.atoms);
         let join = thread::Builder::new()
             .name(format!("dream-native-thread-{}", pid.0))
             .spawn(move || {
                 let mut tctx = ThreadCtx::new(pid, Arc::clone(&bridge_thread), wake_fn);
-                let body_res = catch_unwind(AssertUnwindSafe(|| f(&mut tctx)));
+                let body_res = catch_unwind(AssertUnwindSafe(|| {
+                    let _caught = CaughtDispatch::new();
+                    f(&mut tctx)
+                }))
+                .unwrap_or_else(|payload| {
+                    Err(rust_panic_exit_reason(
+                        &mut tctx.local_heap,
+                        &atoms,
+                        &*payload,
+                    ))
+                });
                 drop(tctx);
                 if let Some(fin) = finalizer {
                     let _ = catch_unwind(AssertUnwindSafe(fin));
                 }
                 let final_eff = match body_res {
-                    Ok(Ok(v)) => ThreadOutboundEffect::FinishedOk(v),
-                    Ok(Err(reason)) => ThreadOutboundEffect::FinishedExit(reason),
-                    Err(_) => ThreadOutboundEffect::FinishedExit(DetachedTerm::immediate(
-                        RawWord::atom(panic_atom),
-                    )),
+                    Ok(v) => ThreadOutboundEffect::FinishedOk(v),
+                    Err(reason) => ThreadOutboundEffect::FinishedExit(reason),
                 };
                 bridge_thread.push_from_thread(final_eff);
                 bridge_thread
