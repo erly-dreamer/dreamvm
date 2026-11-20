@@ -141,15 +141,12 @@ happened:
 match vm.stop_blocking() {
     ShutdownOutcome::Drained => println!("application shutdown and hosted retirement completed"),
     ShutdownOutcome::TimedOut => eprintln!("deadline elapsed; retirement may remain pending"),
-    other => eprintln!("shutdown ended early: {other:?}"),
 }
 ```
 
 `Drained` is the only outcome that means a clean stop. `TimedOut` means the
 cooperative deadline elapsed; a blocked Rust destructor may still be running.
-`SchedulerStopped` and
-`SchedulerPanicked` mean the scheduler was already gone. Treat anything other
-than `Drained` as a signal worth reporting — ignoring the return value is how a
+Treat anything other than `Drained` as a signal worth reporting — ignoring the return value is how a
 partial shutdown becomes invisible.
 
 ## `Result` or let-it-crash?

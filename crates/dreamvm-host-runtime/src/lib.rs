@@ -32,12 +32,12 @@ pub use native_children::{
 pub use scheduler_topology::{MAX_SCHEDULERS, SchedulerTopology, SchedulerTopologyError};
 pub use sdk::{
     AsyncCtx, AutoShutdown, BeamEnvironment, BeamEnvironmentError, CallCons, Child, ChildType,
-    CompileError, DEFAULT_STACK_BYTES, Delivery, Dest, DispatchTypedCalls, DownObject, EvalError,
-    Fiber, FiberApplyError, FiberCallError, FiberExit, FiberSendError, HandleCall, IntoServiceInit,
+    DEFAULT_STACK_BYTES, Delivery, Dest, DispatchTypedCalls, DownObject, EvalError, Fiber,
+    FiberApplyError, FiberCallError, FiberExit, FiberSendError, HandleCall, IntoServiceInit,
     IntrospectionError, MemoryStats, Modules, NoMessage, Node, ProcessHandle, ProcessHome,
-    ProcessSpec, ProcessSummary, RecvTimeout, ReplyTo, RestartType, ServiceContext,
-    ServiceInitContext, ServiceSpec, ServiceStart, Shutdown, ShutdownError, ShutdownOutcome,
-    SpawnError, SupervisorChild, SupervisorChildCounts, SupervisorChildStartError,
+    ProcessSpec, ProcessSummary, RecvTimeout, RegisteredNameOwner, ReplyTo, RestartType,
+    ServiceContext, ServiceInitContext, ServiceSpec, ServiceStart, Shutdown, ShutdownError,
+    ShutdownOutcome, SpawnError, SupervisorChild, SupervisorChildCounts, SupervisorChildStartError,
     SupervisorChildStatus, SupervisorHandle, SupervisorOperationError, SupervisorSpec,
     SupervisorStartError, SupervisorStrategy, ThreadCtx, TypedAction, TypedCallReply,
     TypedGenServer, Vm, VmConfig, atom, classify_delivery_slab, home,

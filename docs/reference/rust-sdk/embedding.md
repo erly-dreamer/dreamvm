@@ -655,9 +655,7 @@ assert_eq!(outcome, ShutdownOutcome::Drained);
 
 `ShutdownOutcome::Drained` means bounded scheduler work and hosted state and
 capture retirement completed. `TimedOut` means the deadline elapsed; a blocked
-Rust destructor may still be running on an owned or borrowed executor. `SchedulerStopped` means the
-scheduler ended before acknowledging the request, while `SchedulerPanicked`
-means its owning thread panicked. Async shutdown returns
+Rust destructor may still be running on an owned or borrowed executor. Async shutdown returns
 `Result<ShutdownOutcome, ShutdownError>` so a cancelled or panicked Tokio
 blocking task remains distinct from the scheduler's own outcome. Both error
 variants retain the original task failure without requiring the application to

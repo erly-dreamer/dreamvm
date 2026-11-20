@@ -66,8 +66,32 @@ pub type ShutdownOutcome = CoreShutdownOutcome;
 
 /// Failure while awaiting VM shutdown on an async executor.
 #[derive(Debug, thiserror::Error)]
-#[error("VM shutdown task failed: {0}")]
-pub struct ShutdownError(#[from] pub tokio::task::JoinError);
+pub enum ShutdownError {
+    /// Tokio cancelled the task awaiting VM shutdown.
+    #[error("Tokio cancelled DREAM's shutdown task")]
+    HostTaskCancelled {
+        /// Underlying Tokio join error.
+        #[source]
+        source: tokio::task::JoinError,
+    },
+    /// The background shutdown task panicked.
+    #[error("DREAM's shutdown task panicked")]
+    HostTaskPanicked {
+        /// Underlying Tokio join error.
+        #[source]
+        source: tokio::task::JoinError,
+    },
+}
+
+impl From<tokio::task::JoinError> for ShutdownError {
+    fn from(source: tokio::task::JoinError) -> Self {
+        if source.is_cancelled() {
+            Self::HostTaskCancelled { source }
+        } else {
+            Self::HostTaskPanicked { source }
+        }
+    }
+}
 
 /// Construct an [`Atom`] from a validated UTF-8 string slice.
 ///
@@ -212,7 +236,7 @@ pub enum IntrospectionError {
 }
 
 // ============================================================================
-// Errors (`SpawnError`, `EvalError`, `CompileError`)
+// Errors (`SpawnError`, `EvalError`)
 // ============================================================================
 
 /// Why spawning a process or service failed.
@@ -221,9 +245,21 @@ pub enum SpawnError {
     /// Target VM has stopped.
     #[error("VM is stopped")]
     VmStopped,
-    /// Requested registered name is invalid or already bound.
-    #[error("name registration failed for '{0}'")]
-    NameRegistrationFailed(String),
+    /// Requested registered name already belongs to a live process or port.
+    #[error("name '{name}' is already registered")]
+    AlreadyStarted {
+        /// Conflicting registered name.
+        name: Atom,
+        /// Current live owner.
+        existing: RegisteredNameOwner,
+    },
+    /// Requested registered name cannot be registered (OTP's `register/2`
+    /// `badarg`): `undefined`, or not a valid atom.
+    #[error("'{name}' cannot be a registered name")]
+    InvalidName {
+        /// Rejected name.
+        name: String,
+    },
     /// `ThreadTierPool` ceiling reached; admission rejected immediately (`system_limit`).
     #[error("OS thread pool saturated at ceiling {ceiling}")]
     ThreadPoolSaturated {
@@ -243,8 +279,20 @@ pub enum SpawnError {
         message: String,
     },
     /// Process or service exceeded its configured `init_timeout`.
-    #[error("initialization timed out")]
-    InitTimedOut,
+    #[error("initialization timed out after {timeout:?}")]
+    InitTimeout {
+        /// Configured initialization budget.
+        timeout: Duration,
+    },
+}
+
+/// Existing owner of a conflicting locally registered name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RegisteredNameOwner {
+    /// Owned by a live process.
+    Pid(Pid),
+    /// Owned by a live port.
+    Port(erly_symbols::Port),
 }
 
 /// Why an isolated `.beam` evaluation (`Node::eval` / `eval_mfa`) failed.
@@ -256,6 +304,24 @@ pub enum EvalError {
     /// Target VM has stopped.
     #[error("VM is stopped")]
     VmStopped,
+    /// Module name is not a valid BEAM atom.
+    #[error("invalid module name {name:?}: {source}")]
+    InvalidModuleName {
+        /// Rejected module string.
+        name: String,
+        /// Underlying atom validation failure.
+        #[source]
+        source: erly_symbols::AtomError,
+    },
+    /// Function name is not a valid BEAM atom.
+    #[error("invalid function name {name:?}: {source}")]
+    InvalidFunctionName {
+        /// Rejected function string.
+        name: String,
+        /// Underlying atom validation failure.
+        #[source]
+        source: erly_symbols::AtomError,
+    },
     /// Target `M:F/A` is not exported.
     #[error("undef: {module}:{function}/{arity}")]
     Undef {
@@ -275,17 +341,15 @@ pub enum EvalError {
     /// Argument failed `BeamEncode`.
     #[error("argument encode error: {0}")]
     Encode(CoreEncodeError),
-    /// Return value failed `BeamDecode`.
-    #[error("reply decode error: {0}")]
-    Decode(CoreDecodeError),
-}
-
-/// Why compiling Erlang source inside an embedded VM failed.
-#[derive(Debug, thiserror::Error)]
-#[error("Erlang source compilation failed: {detail}")]
-pub struct CompileError {
-    /// Diagnostic detail returned by OTP's scanner/parser/compiler or loader.
-    pub detail: String,
+    /// Return value failed `BeamDecode`; the returned term is kept.
+    #[error("reply decode error: {error}")]
+    Decode {
+        /// The term the function returned.
+        source: OwnedTerm,
+        /// Underlying decode failure.
+        #[source]
+        error: CoreDecodeError,
+    },
 }
 
 // ============================================================================
@@ -1673,18 +1737,15 @@ where
     if inner.stopped.load(Ordering::Acquire) {
         return Err(SpawnError::VmStopped);
     }
-    if let Some(ref name) = reg_name {
-        if name == "undefined" {
-            return Err(SpawnError::NameRegistrationFailed(name.clone()));
-        }
-        if let Some(existing) = node.core.whereis(name)
-            && existing.is_alive()
-        {
-            return Err(SpawnError::NameRegistrationFailed(name.clone()));
-        }
-    }
-
     let (sched_id, raw_pid, slot_idx) = inner.dir.reserve_pid_round_robin();
+    // Like OTP's `gen:start`, the name belongs to the new process before its
+    // initializer runs.
+    if let Some(ref name) = reg_name
+        && let Err(conflict) = node.register_reserved(name, raw_pid)
+    {
+        inner.dir.release_pid(raw_pid);
+        return Err(conflict);
+    }
     let self_pid = inner.raw_to_erly_pid(raw_pid);
     let cpid = CorePid::from_raw(raw_pid).unwrap_or_else(|| CorePid::new(0, 1));
     let owner = inner.owners.owner_for(cpid);
@@ -1699,11 +1760,13 @@ where
     {
         Ok(Ok(s)) => s,
         Ok(Err(reason)) => {
+            // Releasing the pid also frees its registered name.
             inner.dir.release_pid(raw_pid);
             let _ = inner.owners.fire_owner_down(cpid);
             return Err(SpawnError::InitFailed { reason });
         }
         Err(incident) => {
+            // Releasing the pid also frees its registered name.
             inner.dir.release_pid(raw_pid);
             let _ = inner.owners.fire_owner_down(cpid);
             return Err(SpawnError::FactoryPanicked {
@@ -1711,15 +1774,6 @@ where
             });
         }
     };
-
-    if let Some(ref name) = reg_name {
-        let name_atom = inner.atoms.intern(name);
-        if !inner.dir.register_name(name_atom, raw_pid) {
-            inner.dir.release_pid(raw_pid);
-            let _ = inner.owners.fire_owner_down(cpid);
-            return Err(SpawnError::NameRegistrationFailed(name.clone()));
-        }
-    }
 
     let home = TypedGenServerHome {
         owner,
@@ -3193,6 +3247,48 @@ impl std::fmt::Debug for Node {
 }
 
 impl Node {
+    /// Why `name` cannot be registered: its live owner, or OTP's `badarg` case.
+    pub(crate) fn name_conflict(&self, name: &str) -> SpawnError {
+        let inner = &self.core.inner;
+        let owner = Atom::from_utf8(name.as_bytes()).ok().and_then(|atom| {
+            let raw = inner.dir.whereis_name(inner.atoms.intern(name))?;
+            let existing = if raw.as_port().is_some() {
+                RegisteredNameOwner::Port(
+                    dreamvm_core_word::erly_bridge::local_raw_word_to_erly_port(
+                        raw,
+                        &inner.node_atom,
+                        inner.creation,
+                    )
+                    .ok()?,
+                )
+            } else {
+                RegisteredNameOwner::Pid(inner.raw_to_erly_pid(raw))
+            };
+            Some((atom, existing))
+        });
+        match owner {
+            Some((name, existing)) => SpawnError::AlreadyStarted { name, existing },
+            None => SpawnError::InvalidName {
+                name: name.to_owned(),
+            },
+        }
+    }
+
+    /// Registers `name` for a reserved, not yet running `raw_pid`.
+    fn register_reserved(&self, name: &str, raw_pid: RawWord) -> Result<(), SpawnError> {
+        let inner = &self.core.inner;
+        if name == "undefined" || Atom::from_utf8(name.as_bytes()).is_err() {
+            return Err(SpawnError::InvalidName {
+                name: name.to_owned(),
+            });
+        }
+        if inner.dir.register_name(inner.atoms.intern(name), raw_pid) {
+            Ok(())
+        } else {
+            Err(self.name_conflict(name))
+        }
+    }
+
     #[cfg(feature = "beam")]
     pub(crate) fn from_core(core: CoreNode, max_threads: usize, drain_timeout: Duration) -> Self {
         Self {
@@ -3431,7 +3527,7 @@ impl Node {
     fn map_spawn_error(&self, err: CoreSpawnError) -> SpawnError {
         match err {
             CoreSpawnError::VmStopped => SpawnError::VmStopped,
-            CoreSpawnError::NameRegistrationFailed(n) => SpawnError::NameRegistrationFailed(n),
+            CoreSpawnError::NameRegistrationFailed(name) => self.name_conflict(&name),
             CoreSpawnError::ThreadPoolExhausted => SpawnError::ThreadPoolSaturated {
                 ceiling: self.max_threads,
             },
@@ -3472,7 +3568,7 @@ impl Node {
                     while self.core.is_alive_raw(raw_pid) && Instant::now() < settle_dl {
                         std::thread::sleep(Duration::from_micros(100));
                     }
-                    return Err(SpawnError::InitTimedOut);
+                    return Err(SpawnError::InitTimeout { timeout: budget });
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
                     if self.core.inner.stopped.load(Ordering::Acquire) {
@@ -3769,6 +3865,16 @@ impl Node {
         }
         #[cfg(feature = "beam")]
         {
+            Atom::from_utf8(module.as_bytes()).map_err(|source| EvalError::InvalidModuleName {
+                name: module.to_owned(),
+                source,
+            })?;
+            Atom::from_utf8(function.as_bytes()).map_err(|source| {
+                EvalError::InvalidFunctionName {
+                    name: function.to_owned(),
+                    source,
+                }
+            })?;
             crate::blocking::run(|| {
                 let n = &self.core.inner;
                 let mut slabs = Vec::with_capacity(args.len());
@@ -3800,7 +3906,17 @@ impl Node {
                             .with_node_table(&n.nodes);
                         Resp::decode_beam(&dec, root)
                     })
-                    .map_err(EvalError::Decode)
+                    .map_err(|error| EvalError::Decode {
+                        source: OwnedTerm::from_vm_slab(
+                            reply_slab,
+                            Arc::clone(&n.atoms),
+                            Some(Arc::clone(&n.resources)),
+                            Some(Arc::clone(&n.nodes)),
+                            n.node_atom.clone(),
+                            n.creation,
+                        ),
+                        error,
+                    })
             })
         }
     }
@@ -3902,7 +4018,7 @@ fn map_core_apply_to_eval_error(
         CoreApplyError::BeamUnavailable => EvalError::Unavailable,
         CoreApplyError::VmStopped => EvalError::VmStopped,
         CoreApplyError::Encode(e) => EvalError::Encode(e),
-        CoreApplyError::Decode(e) => EvalError::Decode(e),
+        CoreApplyError::Decode(_) => unreachable!("eval_slab_blocking returns the reply undecoded"),
         CoreApplyError::Caught {
             class, reason_atom, ..
         } => {
@@ -4118,7 +4234,10 @@ fn map_eval_to_import_error(
     match err {
         EvalError::Unavailable => ImportError::Unavailable,
         EvalError::VmStopped => ImportError::VmStopped,
-        EvalError::Undef { .. } => ImportError::Undef {
+        // A function whose name is not an atom cannot exist.
+        EvalError::Undef { .. }
+        | EvalError::InvalidModuleName { .. }
+        | EvalError::InvalidFunctionName { .. } => ImportError::Undef {
             module: registration.module.to_owned(),
             function: registration.function.to_owned(),
             arity: registration.arity,
@@ -4126,7 +4245,7 @@ fn map_eval_to_import_error(
         EvalError::Timeout => ImportError::Timeout,
         EvalError::Raised(exc) => ImportError::Raised(exc),
         EvalError::Encode(e) => ImportError::Encode(e),
-        EvalError::Decode(e) => ImportError::Decode(e),
+        EvalError::Decode { error, .. } => ImportError::Decode(error),
     }
 }
 
@@ -4495,7 +4614,7 @@ impl Vm {
     pub async fn stop(mut self) -> Result<ShutdownOutcome, ShutdownError> {
         tokio::task::spawn_blocking(move || self.stop_sync(true))
             .await
-            .map_err(ShutdownError)
+            .map_err(ShutdownError::from)
     }
 }
 

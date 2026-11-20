@@ -350,17 +350,18 @@ impl RegisteredStart {
                     Err(StartFailure::Atom("noproc"))
                 }
             }
-            Ok(Err(SpawnError::NameRegistrationFailed(_))) => {
+            Ok(Err(SpawnError::AlreadyStarted { .. })) => {
                 match inner.dir.whereis_name(self.name_atom) {
                     Some(owner) => Err(StartFailure::AlreadyStarted(owner)),
                     None => Err(StartFailure::Atom("badarg")),
                 }
             }
+            Ok(Err(SpawnError::InvalidName { .. })) => Err(StartFailure::Atom("badarg")),
             Ok(Err(SpawnError::VmStopped)) => Err(StartFailure::Atom("shutdown")),
             Ok(Err(SpawnError::ThreadPoolSaturated { .. })) => {
                 Err(StartFailure::Atom("system_limit"))
             }
-            Ok(Err(SpawnError::InitTimedOut)) => Err(StartFailure::Atom("timeout")),
+            Ok(Err(SpawnError::InitTimeout { .. })) => Err(StartFailure::Atom("timeout")),
             Ok(Err(SpawnError::InitFailed { reason })) => Err(StartFailure::Reason(reason)),
             Ok(Err(SpawnError::FactoryPanicked { message })) => {
                 Err(StartFailure::RustPanic(message))
