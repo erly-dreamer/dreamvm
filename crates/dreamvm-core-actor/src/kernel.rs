@@ -539,6 +539,15 @@ pub enum SignalEnvelope {
     SetGroupLeader {
         leader: DetachedTerm,
     },
+    /// `erts_internal:request_system_task(_, _, {check_process_code, ReqId, Module})`: the
+    /// target sends `requester` `reply_true` if it holds the old code `old_mod_id`, otherwise
+    /// `reply_false`. Both are the prebuilt `{check_process_code, ReqId, Bool}` replies.
+    CheckProcessCode {
+        requester: RawWord,
+        old_mod_id: u32,
+        reply_true: DetachedTerm,
+        reply_false: DetachedTerm,
+    },
     /// `erlang:suspend_process/2` / `resume_process/1` traffic (`ERTS_MON_TYPE_SUSPEND`
     /// monitors and `ERTS_SIG_Q_OP_SYNC_SUSPEND`, `erl_process.c` / `erl_proc_sig_queue.c`).
     Suspend(SuspendSignal),
@@ -2610,6 +2619,20 @@ impl PidSlotDirectory {
                     SuspendSignal::Demonitor { .. } | SuspendSignal::SuspendeeGone { .. },
                 )
                 | SignalEnvelope::PollHome => {}
+                // An exited process holds no code; ERTS answers `false` for it.
+                SignalEnvelope::CheckProcessCode {
+                    requester,
+                    reply_false,
+                    ..
+                } => {
+                    let _ = self.send_signal(
+                        requester,
+                        SignalEnvelope::Message {
+                            from: pid,
+                            payload: reply_false,
+                        },
+                    );
+                }
             }
         }
     }
@@ -3509,6 +3532,26 @@ pub fn fold_signal_into_actor(
             }
             let woke = actor.wake_on_message(wheel);
             SignalFoldResult::KeepRunning { woke }
+        }
+        SignalEnvelope::CheckProcessCode {
+            requester,
+            old_mod_id,
+            reply_true,
+            reply_false,
+        } => {
+            let payload = if actor.holds_mod_id(old_mod_id) {
+                reply_true
+            } else {
+                reply_false
+            };
+            let _ = dir.send_signal(
+                requester,
+                SignalEnvelope::Message {
+                    from: actor.hot.pid,
+                    payload,
+                },
+            );
+            SignalFoldResult::KeepRunning { woke: false }
         }
     }
 }

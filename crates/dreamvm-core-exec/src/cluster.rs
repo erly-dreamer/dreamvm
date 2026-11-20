@@ -1864,35 +1864,11 @@ pub fn try_eval_kernel_bif<'code>(
                 )));
             };
             if target_pid == env.self_pid {
-                let holds = env.code_server.is_some_and(|cs| {
-                    let mut hit = cs.check_process_code(
-                        mod_atom,
-                        CodeGen::Old,
-                        Some(*env.active_mod_id),
-                        env.call_frames,
-                        env.catch_frames,
-                    );
-                    if !hit && let Some(cold) = env.cold_suspended.as_ref() {
-                        for sc in &cold.suspended_continuations {
-                            if let ExecutionHome::Beam(beam) = &sc.parked_home
-                                && cs.check_process_code(
-                                    mod_atom,
-                                    CodeGen::Old,
-                                    Some(beam.active_mod_id),
-                                    &beam.call_frames,
-                                    &beam.catch_frames,
-                                )
-                            {
-                                hit = true;
-                                break;
-                            }
-                        }
-                    }
-                    hit
-                });
-                return Some(Ok(bool_word(holds)));
+                return Some(Ok(bool_word(self_holds_old_code(env, mod_atom))));
             }
-            Some(Ok(bool_word(false)))
+            // Another process answers for itself: `erlang.erl` sends the system task through
+            // `erts_internal:check_process_code/3` and waits for the reply.
+            None
         }
         ("group_leader", 0) => {
             let gl = env
@@ -2161,6 +2137,30 @@ fn halt_options(env: &InterpTurnEnv<'_, '_>, opts: RawWord) -> Option<(bool, Opt
         }
     }
     Some(options)
+}
+
+/// Whether the running process holds the old code of `mod_atom`, scanning its running code,
+/// frames and parked BEAM continuations as ERTS's `check_process_code` does.
+fn self_holds_old_code(env: &InterpTurnEnv<'_, '_>, mod_atom: u32) -> bool {
+    env.code_server.is_some_and(|cs| {
+        cs.check_process_code(
+            mod_atom,
+            CodeGen::Old,
+            Some(*env.active_mod_id),
+            env.call_frames,
+            env.catch_frames,
+        ) || env.cold_suspended.as_ref().is_some_and(|cold| {
+            cold.suspended_continuations.iter().any(|sc| {
+                matches!(&sc.parked_home, ExecutionHome::Beam(beam) if cs.check_process_code(
+                    mod_atom,
+                    CodeGen::Old,
+                    Some(beam.active_mod_id),
+                    &beam.call_frames,
+                    &beam.catch_frames,
+                ))
+            })
+        })
+    })
 }
 
 fn eval_dist_nodes_bif<'code>(
@@ -2918,7 +2918,7 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
             )))
         }
         ("check_process_code", 1) => {
-            if env.regs[0].as_atom().is_none() {
+            let Some(mod_atom) = env.regs[0].as_atom() else {
                 return Some(Err(raise_beam_error(
                     env,
                     pc,
@@ -2926,8 +2926,8 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
                     ATOM_ERROR,
                     RawWord::atom(ATOM_BADARG),
                 )));
-            }
-            Some(Ok(RawWord::atom(ATOM_FALSE)))
+            };
+            Some(Ok(bool_word(self_holds_old_code(env, mod_atom))))
         }
         ("request_system_task", 3 | 4) => {
             let (requester, target, prio_w, req_w) = if arity == 3 {
@@ -2996,7 +2996,45 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
                     }
                     true
                 }
-                Some("check_process_code") => false,
+                Some("check_process_code") => {
+                    let old_id = env.code_server.and_then(|cs| cs.old_id_of(arg_a));
+                    match old_id {
+                        None => false,
+                        Some(_) if target == env.self_pid => self_holds_old_code(env, arg_a),
+                        Some(old_mod_id) => {
+                            // Only the target's own scheduler can scan its frames: it answers
+                            // with one of the two prebuilt replies.
+                            env.saved_words.push(req_id);
+                            let reply_true = alloc_tuple_gc(
+                                env,
+                                &[
+                                    RawWord::atom(kind_a),
+                                    env.saved_words[env.saved_words.len() - 1],
+                                    RawWord::atom(ATOM_TRUE),
+                                ],
+                            );
+                            let reply_true = DetachedTerm::from_owner(env.heap, reply_true);
+                            let id_now = env.saved_words.pop().unwrap_or(req_id);
+                            let reply_false = alloc_tuple_gc(
+                                env,
+                                &[RawWord::atom(kind_a), id_now, RawWord::atom(ATOM_FALSE)],
+                            );
+                            let reply_false = DetachedTerm::from_owner(env.heap, reply_false);
+                            if kctx.dir.send_signal(
+                                target,
+                                SignalEnvelope::CheckProcessCode {
+                                    requester,
+                                    old_mod_id,
+                                    reply_true,
+                                    reply_false,
+                                },
+                            ) {
+                                return Some(Ok(RawWord::atom(ATOM_OK)));
+                            }
+                            false
+                        }
+                    }
+                }
                 _ => {
                     return Some(Err(raise_beam_error(
                         env,
@@ -8687,7 +8725,7 @@ impl SimCluster {
                 .slots
                 .iter()
                 .flatten()
-                .any(|actor| actor_holds_mod_id(actor, old_id))
+                .any(|actor| actor.holds_mod_id(old_id))
         });
         if lingering {
             return false;
@@ -8712,7 +8750,7 @@ impl SimCluster {
             let mut to_kill: Vec<u32> = Vec::new();
             for &slot_idx in &shard.active_slot_indices {
                 if let Some(Some(actor)) = shard.slots.get(slot_idx as usize)
-                    && actor_holds_mod_id(actor, old_id)
+                    && actor.holds_mod_id(old_id)
                 {
                     to_kill.push(slot_idx);
                 }
@@ -8737,34 +8775,6 @@ pub enum CodeOnLoadFailure {
     ReturnedNonOk(DetachedTerm),
     Crashed(DetachedTerm),
     TimedOut,
-}
-
-fn actor_holds_mod_id(actor: &Actor, target_mod_id: u32) -> bool {
-    if let ExecutionHome::Beam(beam) = &actor.exec.home
-        && CodeServer::frames_hold_mod_id(
-            target_mod_id,
-            Some(beam.active_mod_id),
-            &beam.call_frames,
-            &beam.catch_frames,
-        )
-    {
-        return true;
-    }
-    if let Some(cold) = actor.exec.cold_suspended.as_ref() {
-        for sc in &cold.suspended_continuations {
-            if let ExecutionHome::Beam(beam) = &sc.parked_home
-                && CodeServer::frames_hold_mod_id(
-                    target_mod_id,
-                    Some(beam.active_mod_id),
-                    &beam.call_frames,
-                    &beam.catch_frames,
-                )
-            {
-                return true;
-            }
-        }
-    }
-    false
 }
 
 fn actor_holds_code_gen(cs: &CodeServer, actor: &Actor, mod_atom: u32, code_gen: CodeGen) -> bool {

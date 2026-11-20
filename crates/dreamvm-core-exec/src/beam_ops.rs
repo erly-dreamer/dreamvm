@@ -125,18 +125,17 @@ fn classify_host_intercept(
     }
     atoms
         .with_pair_str(mod_atom, fun_atom, |mname, fname| match mname {
-            "erlang" | "erts_internal" | "records" | "dreamvm_user_io" | "erts_code_purger"
-            | "dreamvm_internal" => Some(true),
+            "erlang" | "erts_internal" | "records" | "dreamvm_user_io" | "dreamvm_internal" => {
+                Some(true)
+            }
             "application" => None,
             "auth" => Some(matches!(
                 (fname, arity),
                 ("get_cookie", 0 | 1) | ("set_cookie", 1 | 2)
             )),
             "code" => Some(
-                matches!(
-                    (fname, arity),
-                    ("soft_purge" | "purge" | "is_module_native", 1)
-                ) || is_host_boot_bif_name("code", fname, arity),
+                matches!((fname, arity), ("is_module_native", 1))
+                    || is_host_boot_bif_name("code", fname, arity),
             ),
             "erl_prim_loader" => Some(is_host_boot_bif_name("erl_prim_loader", fname, arity)),
             "init" => Some(is_host_boot_bif_name("init", fname, arity)),
@@ -4122,13 +4121,6 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
     if let Some(mname) = env.atoms.and_then(|t| t.resolve(mod_atom))
         && let Some(fname) = env.atoms.and_then(|t| t.resolve(fun_atom))
     {
-        if mname == "code" && matches!((fname.as_str(), arity), ("soft_purge", 1) | ("purge", 1)) {
-            *reds = reds.saturating_sub(1);
-            return match eval_code_purge_bif(env, pc, *reds, fname == "soft_purge") {
-                Ok(val) => finish_bif_call_return(env, pc, *reds, val, is_tail, kctx),
-                Err(handler_or_out) => handler_or_out.map(Some),
-            };
-        }
         if mname == "code" && fname == "is_module_native" && arity == 1 {
             *reds = reds.saturating_sub(1);
             if env.regs[0].as_atom().is_none() {
@@ -8128,26 +8120,6 @@ fn process_cpu_ms() -> u64 {
     user.saturating_add(system).saturating_mul(10)
 }
 
-fn eval_code_purge_bif(
-    env: &mut InterpTurnEnv<'_, '_>,
-    pc: usize,
-    reds: u32,
-    is_soft: bool,
-) -> Result<RawWord, Result<usize, TurnOutcome>> {
-    let Some(_mod_atom) = env.regs[0].as_atom() else {
-        return Err(raise_beam_error(
-            env,
-            pc,
-            reds,
-            ATOM_ERROR,
-            RawWord::atom(ATOM_BADARG),
-        ));
-    };
-    // Without an active unpurged `old` generation with lingering processes:
-    // OTP `code:soft_purge/1` returns `true` and `code:purge/1` returns `false`.
-    Ok(bool_word(is_soft))
-}
-
 fn eval_fun_info_or_to_list(
     env: &mut InterpTurnEnv<'_, '_>,
     pc: usize,
@@ -8912,7 +8884,6 @@ fn is_host_boot_bif_name(mname: &str, fname: &str, arity: u8) -> bool {
             | ("erl_prim_loader", "get_file", 1)
             | ("erl_prim_loader", "read_link_info", 1)
             | ("erl_prim_loader", "set_primary_archive", 4)
-            | ("erts_code_purger", "soft_purge" | "purge", 1)
             | ("application", "load", 1 | 2)
             | ("application", "get_env", 2 | 3)
             | ("application", "set_env", 3 | 4)
@@ -10810,11 +10781,6 @@ fn try_eval_host_boot_bif(
                 )))
             }
         }
-        ("erts_code_purger", "soft_purge", 1) => Some(Ok(RawWord::atom(ATOM_TRUE))),
-        ("erts_code_purger", "purge", 1) => Some(Ok(alloc_tuple_gc(
-            env,
-            &[RawWord::atom(ATOM_TRUE), RawWord::atom(ATOM_FALSE)],
-        ))),
         ("application", "load", 1 | 2) => {
             if let Some(app_a) = env.regs[0].as_atom() {
                 let _ = cs.mark_app_started(app_a);

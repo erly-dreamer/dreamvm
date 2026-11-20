@@ -1551,6 +1551,38 @@ impl ProcessEffect {
 }
 
 impl Actor {
+    /// Whether this process runs or would return into the code with module id `mod_id`, as
+    /// ERTS's `check_process_code` scans a process: the running code, its call and catch
+    /// frames, and any parked BEAM continuation.
+    pub fn holds_mod_id(&self, mod_id: u32) -> bool {
+        #[cfg(feature = "beam")]
+        {
+            let holds = |beam: &BeamHome| {
+                dreamvm_core_code::CodeServer::frames_hold_mod_id(
+                    mod_id,
+                    Some(beam.active_mod_id),
+                    &beam.call_frames,
+                    &beam.catch_frames,
+                )
+            };
+            if let ExecutionHome::Beam(beam) = &self.exec.home
+                && holds(beam)
+            {
+                return true;
+            }
+            self.exec.cold_suspended.as_ref().is_some_and(|cold| {
+                cold.suspended_continuations
+                    .iter()
+                    .any(|sc| matches!(&sc.parked_home, ExecutionHome::Beam(beam) if holds(beam)))
+            })
+        }
+        #[cfg(not(feature = "beam"))]
+        {
+            let _ = mod_id;
+            false
+        }
+    }
+
     /// Makes `leader` this process's group leader.
     pub fn set_group_leader(&mut self, leader: &DetachedTerm) {
         let leader_w = leader.materialize_into(&mut self.exec.heap);

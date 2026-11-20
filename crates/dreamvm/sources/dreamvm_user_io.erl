@@ -58,7 +58,7 @@
          start_init_sink/0,
          ensure_preloaded_processes/0,
          start_erl_prim_loader_sink/0, erl_prim_loader_loop/0,
-         start_erts_code_purger_sink/0, erts_code_purger_loop/0,
+         start_erts_code_purger/0,
          start_inet_gethost_native_sink/0, inet_gethost_native_loop/0,
          start_inet_gethost_native_sup_sink/0, inet_gethost_native_sup_loop/0,
          standard_error_sup_loop/0, standard_error_writer_loop/0,
@@ -384,7 +384,7 @@ ensure_preloaded_processes() ->
         _ -> ok
     end,
     case whereis(erts_code_purger) of
-        undefined -> _ = start_erts_code_purger_sink(), ok;
+        undefined -> _ = start_erts_code_purger(), ok;
         _ -> ok
     end,
     case whereis(inet_gethost_native) of
@@ -464,32 +464,17 @@ erl_prim_loader_loop() ->
             erl_prim_loader_loop()
     end.
 
--spec start_erts_code_purger_sink() -> pid().
-start_erts_code_purger_sink() ->
-    Pid = spawn(?MODULE, erts_code_purger_loop, []),
-    register(erts_code_purger, Pid),
-    Pid.
+%% OTP's own code purger, which ERTS starts before init. It registers itself, so
+%% wait until it has: code_server sends purge requests to the name.
+-spec start_erts_code_purger() -> pid().
+start_erts_code_purger() ->
+    Pid = spawn(erts_code_purger, start, []),
+    await_registered(erts_code_purger, Pid).
 
--spec erts_code_purger_loop() -> no_return().
-erts_code_purger_loop() ->
-    receive
-        {purge, Mod, From, Ref} when is_pid(From) ->
-            Res = erts_code_purger:purge(Mod),
-            From ! {reply, purge, Res, Ref},
-            erts_code_purger_loop();
-        {soft_purge, Mod, From, Ref} when is_pid(From) ->
-            Res = erts_code_purger:soft_purge(Mod),
-            From ! {reply, soft_purge, Res, Ref},
-            erts_code_purger_loop();
-        {finish_after_on_load, {Mod, Keep}, From, Ref} when is_pid(From) ->
-            _ = try erlang:finish_after_on_load(Mod, Keep) catch _:_ -> ok end,
-            From ! {reply, finish_after_on_load, ok, Ref},
-            erts_code_purger_loop();
-        {change_code, From, Ref} when is_pid(From) ->
-            From ! {change_code, erts_code_purger, ok, Ref},
-            erts_code_purger_loop();
-        _ ->
-            erts_code_purger_loop()
+await_registered(Name, Pid) ->
+    case whereis(Name) of
+        Pid -> Pid;
+        _ -> receive after 1 -> await_registered(Name, Pid) end
     end.
 
 -spec start_inet_gethost_native_sink() -> pid().
