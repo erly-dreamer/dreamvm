@@ -1017,6 +1017,10 @@ impl<'m> LowerState<'m> {
         bx.ins().brif(exhausted, yield_blk, &[], target_blk, &[]);
 
         bx.switch_to_block(yield_blk);
+        // Never store a negative count into the actor's unsigned reductions.
+        let zero = bx.ins().iconst(types::I32, 0);
+        let left = bx.ins().smax(next_reds, zero);
+        bx.def_var(self.var_reds, left);
         self.emit_sync_to_actor(bx, Some(resume_pc));
         let k_yield = bx.ins().iconst(types::I64, RAW_KIND_YIELD as i64);
         let z = bx.ins().iconst(types::I64, 0);
@@ -2481,6 +2485,12 @@ impl<'m> LowerState<'m> {
             }
             x if x == Opcode::BReturn as u8 => {
                 self.inline_fast_ops += 1;
+                // OTP's `return` charges one reduction (`dec FCALLS` in `emit_return_do`).
+                let reds_now = bx.use_var(self.var_reds);
+                let reds_less = bx.ins().iadd_imm(reds_now, -1);
+                let zero = bx.ins().iconst(types::I32, 0);
+                let reds_after = bx.ins().smax(reds_less, zero);
+                bx.def_var(self.var_reds, reds_after);
                 let ret_val = self.read_x(bx, 0);
                 // Fast inline return when `ctx.call_depth == ctx.native_floor_depth`,
                 // plus inline same-module BEAM frame pop when `depth > floor`!
@@ -2560,6 +2570,25 @@ impl<'m> LowerState<'m> {
                 let ret_pc32 =
                     bx.ins()
                         .load(types::I32, MemFlags::trusted(), cf_ptr, OFF_CF_RET_PC);
+                // A return that spends the last reduction schedules out at the return
+                // address, as OTP's `return` does once `FCALLS` runs out.
+                let reds_left = bx.use_var(self.var_reds);
+                let spent = bx
+                    .ins()
+                    .icmp_imm(IntCC::SignedLessThanOrEqual, reds_left, 0);
+                let ret_yield_blk = bx.create_block();
+                let ret_go_blk = bx.create_block();
+                bx.ins().brif(spent, ret_yield_blk, &[], ret_go_blk, &[]);
+
+                bx.switch_to_block(ret_yield_blk);
+                self.emit_sync_to_actor(bx, None);
+                bx.ins()
+                    .store(MemFlags::trusted(), ret_pc32, self.val_actor, OFF_ACTOR_PC);
+                let k_yield = bx.ins().iconst(types::I64, RAW_KIND_YIELD as i64);
+                let z = bx.ins().iconst(types::I64, 0);
+                bx.ins().return_(&[k_yield, z]);
+
+                bx.switch_to_block(ret_go_blk);
                 bx.def_var(self.var_disp_pc, ret_pc32);
                 bx.ins().jump(self.dispatch_blk, &[]);
 

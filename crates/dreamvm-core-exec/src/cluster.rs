@@ -2362,7 +2362,10 @@ fn eval_dist_nodes_bif<'code>(
                 } else {
                     "known"
                 };
-                kv_pairs.push((RawWord::atom(atoms.intern("node_type")), RawWord::atom(atoms.intern(nt))));
+                kv_pairs.push((
+                    RawWord::atom(atoms.intern("node_type")),
+                    RawWord::atom(atoms.intern(nt)),
+                ));
             }
             kv_pairs.sort_by(|(ka, _), (kb, _)| ka.immediate_key_cmp(*kb));
             let mut map_reloc = RawWord::atom(ATOM_UNDEFINED);
@@ -4885,6 +4888,26 @@ fn eval_process_flag(
             let cold = ensure_cold_state(env.cold_suspended);
             let prev = core::mem::replace(&mut cold.max_heap, new);
             Ok(crate::beam_ops::alloc_max_heap_size_map(env, atoms, prev))
+        }
+        "save_calls" => {
+            // OTP accepts `0..=10000` (`process_flag_2` in `bif.c`) and
+            // answers the previous depth.
+            let Some(depth) = val_w
+                .as_small()
+                .and_then(|n| u16::try_from(n).ok())
+                .filter(|&n| n <= 10_000)
+            else {
+                return Err(raise_beam_error(
+                    env,
+                    pc,
+                    reds,
+                    ATOM_ERROR,
+                    RawWord::atom(ATOM_BADARG),
+                ));
+            };
+            let cold = ensure_cold_state(env.cold_suspended);
+            let prev = core::mem::replace(&mut cold.save_calls, depth);
+            Ok(RawWord::small(i64::from(prev)))
         }
         "min_bin_vheap_size" => {
             let Some(words) = val_w.as_small().filter(|&n| n >= 0) else {

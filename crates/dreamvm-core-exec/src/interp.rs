@@ -945,6 +945,8 @@ pub fn run_turn_with_kernel(
                 }
             }
             x if x == Opcode::BReturn as u8 => {
+                // OTP's `return` charges one reduction (`dec FCALLS` in `emit_return_do`).
+                reds = reds.saturating_sub(1);
                 let mut ret_val = env.regs[0];
                 let cur_depth = env.call_frames.len() as u32;
                 if let Some(kc) = kctx.as_deref_mut()

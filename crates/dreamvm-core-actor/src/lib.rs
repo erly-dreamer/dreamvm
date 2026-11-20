@@ -1299,6 +1299,8 @@ pub struct ColdSuspendedState {
     pub seq_token: Option<ActorSeqToken>,
     pub group_leader: Option<RawWord>,
     pub error_handler: Option<u32>,
+    /// `process_flag(save_calls, N)`: how many recent calls the process records (`0..=10000`).
+    pub save_calls: u16,
     /// Links created with `link/2`'s `priority` option (`ERTS_ML_FLG_PRIO_ML`): a
     /// trapped exit arriving over one of them becomes a priority message.
     pub prio_links: Vec<RawWord, OriginAlloc<Processes>>,
@@ -1350,6 +1352,7 @@ impl ColdSuspendedState {
                 seq_token: None,
                 group_leader: None,
                 error_handler: None,
+                save_calls: 0,
                 prio_links: Vec::new_in(OriginAlloc::new()),
                 prio_monitors: Vec::new_in(OriginAlloc::new()),
                 session_tracers: Vec::new_in(OriginAlloc::new()),
