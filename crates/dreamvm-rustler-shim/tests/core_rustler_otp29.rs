@@ -1135,3 +1135,76 @@ mod serde_tests {
         assert_eq!(otp_check, "otp29_serde_ok");
     }
 }
+
+/// `num_bigint::BigInt` crosses the small/big boundary exactly as OTP encodes it.
+#[cfg(feature = "big_integer")]
+#[test]
+fn big_integer_round_trips_and_matches_otp29_term_to_binary() {
+    use num_bigint::BigInt;
+
+    // Each Erlang expression with its Rust value, around every width boundary.
+    let cases: Vec<(String, BigInt)> = [59u32, 60, 63, 64, 127, 128, 200]
+        .iter()
+        .flat_map(|&bits| {
+            let p = BigInt::from(1) << bits;
+            [
+                (format!("(1 bsl {bits}) - 1"), &p - 1),
+                (format!("1 bsl {bits}"), p.clone()),
+                (format!("-(1 bsl {bits})"), -&p),
+                (format!("-(1 bsl {bits}) - 1"), -&p - 1),
+            ]
+        })
+        .chain([(
+            "12345678901234567890123456789012345678901234567890".to_owned(),
+            "12345678901234567890123456789012345678901234567890"
+                .parse::<BigInt>()
+                .expect("decimal literal"),
+        )])
+        .collect();
+
+    let domain = CoreResourceDomain::with_bootstrap_atoms();
+    let mut owner = RegionOwner::with_capacity(512, 64);
+    let (dream_etf, _) = owner
+        .with_bif_ctx(|ctx| {
+            let mut etf = Vec::new();
+            let ret = run_core_nif(ctx, &domain, None, &[], |env, _| {
+                for (_, value) in &cases {
+                    let term = value.encode(env);
+                    assert_eq!(&term.decode::<BigInt>()?, value, "DREAM round trip");
+                    etf.push(bytes_to_hex(term.to_binary().as_slice()));
+                }
+                Ok(Atom::from_str(env, "ok")?.encode(env))
+            });
+            assert!(!ret.is_err());
+            etf
+        })
+        .expect("with_bif_ctx");
+
+    let values = cases
+        .iter()
+        .map(|(expr, _)| expr.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let oracle = run_canonical_otp_eval(&format!(
+        "Hex = [string:lowercase(binary_to_list(binary:encode_hex(term_to_binary(V)))) \
+         || V <- [{values}]], io:format(\"~s\", [lists:join(\",\", Hex)])."
+    ));
+    let otp_etf: Vec<&str> = oracle.split(',').collect();
+    assert_eq!(otp_etf.len(), cases.len());
+
+    owner
+        .with_bif_ctx(|ctx| {
+            let ret = run_core_nif(ctx, &domain, None, &[], |env, _| {
+                for (((expr, value), dream), otp) in cases.iter().zip(&dream_etf).zip(&otp_etf) {
+                    assert_eq!(dream, otp, "term_to_binary({expr})");
+                    let (term, _) = env
+                        .binary_to_term(&hex_to_bytes(otp))
+                        .expect("OTP ETF decodes");
+                    assert_eq!(&term.decode::<BigInt>()?, value, "decode OTP {expr}");
+                }
+                Ok(Atom::from_str(env, "ok")?.encode(env))
+            });
+            assert!(!ret.is_err());
+        })
+        .expect("with_bif_ctx");
+}

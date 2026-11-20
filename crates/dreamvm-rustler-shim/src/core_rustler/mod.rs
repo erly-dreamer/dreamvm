@@ -3271,6 +3271,12 @@ impl<'a> Decoder<'a> for std::path::PathBuf {
     }
 }
 
+/// ETF tags for integers outside `i128`/`u128`: `SMALL_BIG_EXT` and `LARGE_BIG_EXT`.
+#[cfg(feature = "big_integer")]
+const ETF_SMALL_BIG: u8 = 110;
+#[cfg(feature = "big_integer")]
+const ETF_LARGE_BIG: u8 = 111;
+
 #[cfg(feature = "big_integer")]
 impl Encoder for num_bigint::BigInt {
     fn encode<'a>(&self, env: Env<'a>) -> Term<'a> {
@@ -3280,12 +3286,26 @@ impl Encoder for num_bigint::BigInt {
         if let Ok(u) = u128::try_from(self) {
             return u.encode(env);
         }
-        match dreamvm_nif::encode_to_detached_slab(self, Arc::clone(env.0.atoms), None) {
-            Ok(slab) => match env.0.bridge.import_slab(&slab) {
-                Ok(raw) => Term { env, raw },
-                Err(_) => env.make_badarg_term(),
-            },
-            Err(_) => env.make_badarg_term(),
+        // Wider values travel as ETF big-integer bytes: little-endian
+        // magnitude digits after a sign byte, as `term_to_binary/1` writes them.
+        let (sign, digits) = self.to_bytes_le();
+        let mut etf = Vec::with_capacity(digits.len() + 7);
+        etf.push(131);
+        match u8::try_from(digits.len()) {
+            Ok(len) => etf.extend_from_slice(&[ETF_SMALL_BIG, len]),
+            Err(_) => {
+                let Ok(len) = u32::try_from(digits.len()) else {
+                    return env.make_badarg_term();
+                };
+                etf.push(ETF_LARGE_BIG);
+                etf.extend_from_slice(&len.to_be_bytes());
+            }
+        }
+        etf.push(u8::from(sign == num_bigint::Sign::Minus));
+        etf.extend_from_slice(&digits);
+        match env.binary_to_term(&etf) {
+            Some((term, _)) => term,
+            None => env.make_badarg_term(),
         }
     }
 }
@@ -3307,12 +3327,38 @@ impl<'a> Decoder<'a> for num_bigint::BigInt {
             .0
             .bridge
             .detach_to_slab(term.raw, term.env.0.atoms)?;
-        let scratch = dreamvm_nif::TurnByteScratch::new();
-        slab.with_turn_read(&[], |read, root| {
-            dreamvm_nif::TurnDecoder::new(read, term.env.0.atoms, &scratch)
-                .decode::<num_bigint::BigInt>(root)
-        })
-        .map_err(|_| Error::BadArg)
+        let nodes = NodeIdentityTable::new();
+        let vm_id = VmIdentity::new(term.env.0.atoms, "nonode@nohost", 0);
+        let etf = slab
+            .with_turn_read(&[], |read, root| {
+                encode_etf_v131(
+                    read,
+                    root.raw(),
+                    term.env.0.atoms,
+                    &nodes,
+                    &vm_id,
+                    EtfEncodeOpts::default(),
+                )
+            })
+            .map_err(|_| Error::BadArg)?;
+        let (negative, digits) = match etf.as_slice() {
+            [131, ETF_SMALL_BIG, len, sign, digits @ ..] if digits.len() == usize::from(*len) => {
+                (*sign, digits)
+            }
+            [131, ETF_LARGE_BIG, l0, l1, l2, l3, sign, digits @ ..]
+                if u32::try_from(digits.len()).ok()
+                    == Some(u32::from_be_bytes([*l0, *l1, *l2, *l3])) =>
+            {
+                (*sign, digits)
+            }
+            _ => return Err(Error::BadArg),
+        };
+        let sign = if negative == 0 {
+            num_bigint::Sign::Plus
+        } else {
+            num_bigint::Sign::Minus
+        };
+        Ok(num_bigint::BigInt::from_bytes_le(sign, digits))
     }
 }
 

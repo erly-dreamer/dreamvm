@@ -5,7 +5,7 @@ fn inspect_atom(atom: Atom) {
     let _ = atom.as_str();
 }
 
-fn compare_raw(atom: Atom, raw: dreamvm_nif::DetachedTermSlab) {
+fn compare_raw(atom: Atom, raw: dreamvm_core_bif::nif_rustler_bridge::DetachedTermSlab) {
     let _ = atom == raw;
 }
 

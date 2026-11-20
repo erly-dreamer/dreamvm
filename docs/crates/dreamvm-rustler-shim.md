@@ -354,7 +354,8 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   ordinary `types` aliases include `Atom`, `Binary`, `Decoder`, `Encoder`,
   `ErlOption`, `ListIterator`, `LocalPid`, `MapIterator`, `NewBinary`,
   `OwnedBinary`, and `Reference<'call>`; feature-enabled builds also expose
-  `types::BigInt`. Codec implementation paths such as `types::i128`,
+  `types::BigInt`, which converts values outside `i128`/`u128` through the
+  ETF big-integer form that OTP's `term_to_binary/1` writes. Codec implementation paths such as `types::i128`,
   `types::primitive`, and `types::string` are present without inventing raw-C
   behavior. The safe Cargo graph matches Rustler 0.37.4: defaults chain through
   `nif_version_2_15` to `nif_version_2_14`; `2_17` chains through `2_16` and
