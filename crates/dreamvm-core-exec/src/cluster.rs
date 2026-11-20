@@ -15,9 +15,9 @@ use dreamvm_core_actor::{
     ALIAS_PRIORITY_FLAG, ALIAS_REF_FLAG, Actor, ActorStatus, AsyncActorBody, AsyncFutureHome,
     AsyncHandle, AsyncPoll, AsyncTurnCtx, DetachedTerm, ExecutionHome, FiberCoroutine, FlightKind,
     FlightRing, HomeTag, LocalTimerWheel, MaxHeapSize, MigrationError, MonitorEntry, OutboundMsg,
-    PendingSpawn, PidSlotDirectory, ProcessInfoItem, ServiceHome, ServiceHomeObj, SignalEnvelope,
-    SignalFoldResult, SpawnMemOpts, SpawnRefusal, SpawnTarget, SuspendSignal, ThreadBridge,
-    ThreadCtx, ThreadHomeHandle, ThreadOutboundEffect, ThreadTierPool, TimerToken, TurnOutcome,
+    PendingSpawn, PidSlotDirectory, ServiceHome, ServiceHomeObj, SignalEnvelope, SignalFoldResult,
+    SpawnMemOpts, SpawnRefusal, SpawnTarget, SuspendSignal, ThreadBridge, ThreadCtx,
+    ThreadHomeHandle, ThreadOutboundEffect, ThreadTierPool, TimerToken, TurnOutcome,
     TurnOutcomeView, TypedGenServer, XRegFile, alloc_kernel_ref_id, fold_signal_into_actor,
     gate_bits, pack_alias_ref_id_ext, read_local_ref_id, send_tagged_reply,
 };
@@ -10366,62 +10366,6 @@ fn eval_erts_internal_process_display(
         dead_reply: Some((tag, ATOM_BADARG)),
     });
     ref_w
-}
-
-/// Sends `process_info(Pid, Items)` to another process `Pid` when an item is one
-/// only the target holds (`messages`), leaving the call's reference in `x0`.
-/// `None` leaves the call to the local answer.
-pub(crate) fn request_remote_process_info(
-    env: &mut InterpTurnEnv<'_, '_>,
-    kctx: &mut KernelTurnCtx<'_>,
-) -> Option<()> {
-    let atoms = env.atoms?;
-    let target = env.regs[0];
-    if target == env.self_pid || target.as_pid().is_none() || !kctx.dir.is_alive(target) {
-        return None;
-    }
-    let (keys, list) = match env.regs[1].as_atom() {
-        Some(key) => (vec![key], false),
-        None => (
-            crate::beam_ops::unpack_proper_list(env.heap, env.regs[1])?
-                .iter()
-                .map(|w| w.as_atom())
-                .collect::<Option<Vec<u32>>>()?,
-            true,
-        ),
-    };
-    let items = keys
-        .iter()
-        .map(|&key| {
-            let item = match atoms.resolve(key)?.as_str() {
-                "messages" => ProcessInfoItem::Messages,
-                "message_queue_len" => ProcessInfoItem::MessageQueueLen,
-                _ => return None,
-            };
-            Some((key, item))
-        })
-        .collect::<Option<Vec<_>>>()?;
-    if !items
-        .iter()
-        .any(|&(_, item)| item == ProcessInfoItem::Messages)
-    {
-        return None;
-    }
-    let ref_w = alloc_local_ref_gc(env, alloc_kernel_ref_id());
-    let tag = DetachedTerm::from_owner(env.heap, ref_w);
-    kctx.events.push(KernelTurnEvent::TargetRequest {
-        target,
-        signal: SignalEnvelope::ProcessInfo {
-            requester: env.self_pid,
-            tag: tag.clone(),
-            items,
-            list,
-        },
-        // A process that is gone answers `undefined`.
-        dead_reply: Some((tag, dreamvm_core_word::ATOM_UNDEFINED)),
-    });
-    env.regs[0] = ref_w;
-    Some(())
 }
 
 /// The two elements of a 2-tuple, or `None` for any other term.

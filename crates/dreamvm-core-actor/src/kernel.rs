@@ -548,27 +548,7 @@ pub enum SignalEnvelope {
         requester: RawWord,
         tag: DetachedTerm,
     },
-    /// `process_info/2` on another process for items only the target holds: the
-    /// target replies `{Tag, Result}` once every earlier signal is handled, so
-    /// messages already sent to it are in the answer
-    /// (`erts_proc_sig_send_process_info_request`, `erl_bif_info.c`).
-    ProcessInfo {
-        requester: RawWord,
-        tag: DetachedTerm,
-        /// Each requested item with its key atom.
-        items: Vec<(u32, ProcessInfoItem)>,
-        /// `process_info(Pid, [Item])` answers a list, `process_info(Pid, Item)`
-        /// one `{Item, Value}`.
-        list: bool,
-    },
     PollHome,
-}
-
-/// An item a [`SignalEnvelope::ProcessInfo`] target answers from its own state.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ProcessInfoItem {
-    Messages,
-    MessageQueueLen,
 }
 
 /// One step of the suspend protocol between a suspender and its suspendee.
@@ -2805,15 +2785,6 @@ impl PidSlotDirectory {
                 SignalEnvelope::DisplayBacktrace { requester, tag } => {
                     self.send_detached_tagged_reply(pid, requester, tag, ATOM_BADARG);
                 }
-                // `process_info/2` on a process that is gone answers `undefined`.
-                SignalEnvelope::ProcessInfo { requester, tag, .. } => {
-                    self.send_detached_tagged_reply(
-                        pid,
-                        requester,
-                        tag,
-                        dreamvm_core_word::ATOM_UNDEFINED,
-                    );
-                }
                 // OTP discards messages and data signals sent to an exiting process;
                 // exit, down, unlink and the remaining control signals have no
                 // receiver left to act on. New signal kinds must choose an answer here.
@@ -3440,53 +3411,6 @@ fn fold_explicit_exit(
 }
 
 /// Folds one inbound `SignalEnvelope` into `actor` in exact OTP arrival order.
-/// The answer to a [`SignalEnvelope::ProcessInfo`], built on `actor`'s heap:
-/// `{Item, Value}`, or a list of them.
-fn process_info_answer(actor: &mut Actor, items: &[(u32, ProcessInfoItem)], list: bool) -> RawWord {
-    let heap = &mut actor.exec.heap;
-    let cons = |heap: &mut RegionOwner, head: RawWord, tail: RawWord| {
-        ensure_proc_vec_space(&mut heap.young, heap.young_top, 2);
-        heap.try_alloc_cons(head, tail).unwrap_or(tail)
-    };
-    let mut pairs = Vec::with_capacity(items.len());
-    for &(key, item) in items {
-        let value = match item {
-            ProcessInfoItem::Messages => {
-                let mut messages = Vec::new();
-                let mut cursor = 0u32;
-                while let Some(msg) = actor
-                    .exec
-                    .mailbox
-                    .peek_at_cursor(actor.hot.msg_head, &mut cursor)
-                {
-                    messages.push(msg);
-                    cursor += 1;
-                }
-                messages
-                    .iter()
-                    .rev()
-                    .fold(RawWord::nil(), |tail, &msg| cons(heap, msg, tail))
-            }
-            ProcessInfoItem::MessageQueueLen => {
-                RawWord::small(actor.exec.mailbox.unread_len(actor.hot.msg_head) as i64)
-            }
-        };
-        ensure_proc_vec_space(&mut heap.young, heap.young_top, 3);
-        pairs.push(
-            heap.try_alloc_tuple2(RawWord::atom(key), value)
-                .unwrap_or(value),
-        );
-    }
-    if list {
-        pairs
-            .iter()
-            .rev()
-            .fold(RawWord::nil(), |tail, &pair| cons(heap, pair, tail))
-    } else {
-        pairs.first().copied().unwrap_or(RawWord::nil())
-    }
-}
-
 pub fn fold_signal_into_actor(
     actor: &mut Actor,
     sig: SignalEnvelope,
@@ -3783,16 +3707,6 @@ pub fn fold_signal_into_actor(
                 tag,
                 RawWord::atom(dreamvm_core_word::ATOM_TRUE),
             );
-            SignalFoldResult::KeepRunning { woke: false }
-        }
-        SignalEnvelope::ProcessInfo {
-            requester,
-            tag,
-            items,
-            list,
-        } => {
-            let answer = process_info_answer(actor, &items, list);
-            send_tagged_reply(actor, dir, requester, tag, answer);
             SignalFoldResult::KeepRunning { woke: false }
         }
         SignalEnvelope::PollHome => {
