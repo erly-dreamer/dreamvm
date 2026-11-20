@@ -241,7 +241,7 @@ fn cr5_rapid_spawn_exit_reuse_isolates_stale_pid_and_port_generations() {
                 table.connect_owner(stale, owner, watcher, &host),
                 Err(PortError::BadArg)
             );
-            assert!(!table.monitor_port(stale, watcher, u64::from(cycle) + 1, &host));
+            assert!(!table.monitor_port(stale, watcher, u64::from(cycle) + 1, 0, &host));
         }
 
         prev_port = Some(port);
@@ -745,7 +745,7 @@ fn io_port_driver_differential_otp29_port_monitor_connect_close_nosuspend() {
         )
         .unwrap();
     let r1 = 1001_u64;
-    assert!(table.monitor_port(port, me, r1, &host));
+    assert!(table.monitor_port(port, me, r1, 0, &host));
     assert_eq!(table.port_info(port).unwrap().connected_owner, me);
 
     table
@@ -771,16 +771,18 @@ fn io_port_driver_differential_otp29_port_monitor_connect_close_nosuspend() {
         watcher_pid: me,
         mon_ref_id: r1,
         port_word: port,
+        name: 0,
         reason_atom: atoms.normal,
     }));
 
     let r2 = 1002_u64;
-    assert!(!table.monitor_port(port, me, r2, &host));
+    assert!(!table.monitor_port(port, me, r2, 0, &host));
     let evs2 = host.take_events();
     assert!(evs2.contains(&LocalPortEvent::PortDown {
         watcher_pid: me,
         mon_ref_id: r2,
         port_word: port,
+        name: 0,
         reason_atom: atoms.noproc,
     }));
     assert_eq!(
@@ -1137,7 +1139,7 @@ fn io_port_driver_end_to_end_actor_signal_fold_down_ref_flush_links_and_exit_otp
     table.link_port(p6, peer_norm_pid, &host).unwrap();
     table.link_port(p6, peer_boom_pid, &host).unwrap();
     let mon_id_6 = alloc_kernel_ref_id();
-    assert!(table.monitor_port(p6, watcher_pid, mon_id_6, &host));
+    assert!(table.monitor_port(p6, watcher_pid, mon_id_6, 0, &host));
 
     // Non-owner `normal` exit -> port stays alive!
     assert_eq!(

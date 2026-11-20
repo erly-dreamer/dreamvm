@@ -20,9 +20,9 @@ use dreamvm_core_heap::{
     OriginAlloc, ProcWordVec, Processes, RegionOwner, TrackedBinBox, decode_header_layout,
 };
 use dreamvm_core_word::{
-    ATOM_BADARG, ATOM_DOWN, ATOM_EXIT_UPPER, ATOM_NORMAL, ATOM_PROCESS, AtomTable, HDR_LOCAL_REF,
-    HDR_SUBTAG_MASK, HDR_TUPLE, RawWord, SPACE_DETACHED, SPACE_LITERAL, SPACE_OLD, SPACE_YOUNG,
-    TAG_BOXED, TAG_CONS, TAG_OVERFLOW, TAG_TUPLE,
+    ATOM_BADARG, ATOM_DOWN, ATOM_EXIT_UPPER, ATOM_NORMAL, ATOM_PORT, ATOM_PROCESS, AtomTable,
+    HDR_LOCAL_REF, HDR_SUBTAG_MASK, HDR_TUPLE, RawWord, SPACE_DETACHED, SPACE_LITERAL, SPACE_OLD,
+    SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_OVERFLOW, TAG_TUPLE,
 };
 
 use crate::io_port_driver::{PortCmdResult, PortNotice};
@@ -1611,8 +1611,14 @@ pub trait CoreSubsystemHooks: Send + Sync {
         Err(ATOM_BADARG)
     }
 
-    /// `erlang:monitor(port, Port)`.
-    fn monitor_port(&self, port: RawWord, watcher_pid: RawWord, mon_ref_id: u64) -> bool {
+    /// `erlang:monitor(port, Port)`; `name` is the registered name monitored by, or `0`.
+    fn monitor_port(
+        &self,
+        port: RawWord,
+        watcher_pid: RawWord,
+        mon_ref_id: u64,
+        name: u32,
+    ) -> bool {
         false
     }
 
@@ -3257,11 +3263,13 @@ pub fn enqueue_exit_tuple_ext(
     actor.wake_on_message(wheel)
 }
 
-/// Allocates a real `HDR_LOCAL_REF` + `{'DOWN', Ref, :process, dead_object_word, reason_word}`
-/// 5-tuple on `observer.exec.heap` and pushes it into `mailbox`.
+/// Allocates a real `HDR_LOCAL_REF` + `{'DOWN', Ref, Kind, dead_object_word, reason_word}`
+/// 5-tuple on `observer.exec.heap` and pushes it into `mailbox`. `kind` is the
+/// `process` or `port` atom.
 pub fn enqueue_down_object_tuple(
     observer: &mut Actor,
     mon_ref_id: u64,
+    kind: u32,
     dead_object_word: RawWord,
     reason_word: RawWord,
     wheel: &mut LocalTimerWheel,
@@ -3317,7 +3325,7 @@ pub fn enqueue_down_typed_tuple(
     let elems = [
         RawWord::atom(ATOM_DOWN),
         ref_word,
-        RawWord::atom(kind_atom),
+        RawWord::atom(kind),
         dead_object_word,
         reason_word,
     ];
@@ -3351,7 +3359,14 @@ pub fn enqueue_down_ref_tuple(
     reason_word: RawWord,
     wheel: &mut LocalTimerWheel,
 ) -> bool {
-    enqueue_down_object_tuple(observer, mon_ref_id, dead_pid, reason_word, wheel)
+    enqueue_down_object_tuple(
+        observer,
+        mon_ref_id,
+        ATOM_PROCESS,
+        dead_pid,
+        reason_word,
+        wheel,
+    )
 }
 
 /// Scans unread mailbox entries for `{'DOWN', Ref(mon_ref_id), :process, _, _}` and tombstones
@@ -3607,51 +3622,14 @@ pub fn fold_signal_into_actor(
             } else {
                 dead_pid
             };
-            let priority = actor.take_prio_monitor(monitor_ref);
-            let woke = enqueue_down_object_tuple_ext(
-                actor,
-                monitor_ref,
-                dead_obj,
-                reason_word,
-                priority,
-                wheel,
-            );
-            SignalFoldResult::KeepRunning { woke }
-        }
-        SignalEnvelope::PortDown {
-            monitor_ref,
-            port,
-            kind_atom,
-            named_target_atom,
-            reason,
-        } => {
-            if actor.take_flushed_monitor(monitor_ref) {
-                return SignalFoldResult::KeepRunning { woke: false };
-            }
-            actor.remove_outbound_monitor(monitor_ref);
-            let reason_word = reason.materialize_into(&mut actor.exec.heap);
-            let object = if named_target_atom != 0 {
-                let node_atom = dir.local_node_atom();
-                ensure_proc_vec_space(&mut actor.exec.heap.young, actor.exec.heap.young_top, 3);
-                let idx = actor.exec.heap.young_top;
-                actor.exec.heap.young[idx] = RawWord::tuple_header(2);
-                actor.exec.heap.young[idx + 1] = RawWord::atom(named_target_atom);
-                actor.exec.heap.young[idx + 2] = RawWord::atom(node_atom);
-                actor.exec.heap.young_top = idx + 3;
-                RawWord::direct(TAG_TUPLE, SPACE_YOUNG, idx)
+            // A port's DOWN carries `port` (`erts_proc_sig_send_monitor_down`).
+            let kind = if dead_pid.as_port().is_some() {
+                ATOM_PORT
             } else {
-                port
+                ATOM_PROCESS
             };
-            let priority = actor.take_prio_monitor(monitor_ref);
-            let woke = enqueue_down_typed_tuple(
-                actor,
-                monitor_ref,
-                kind_atom,
-                object,
-                reason_word,
-                priority,
-                wheel,
-            );
+            let woke =
+                enqueue_down_object_tuple(actor, monitor_ref, kind, dead_obj, reason_word, wheel);
             SignalFoldResult::KeepRunning { woke }
         }
         SignalEnvelope::Exit {

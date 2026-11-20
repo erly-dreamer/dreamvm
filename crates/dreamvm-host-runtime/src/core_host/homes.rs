@@ -4632,7 +4632,7 @@ impl dreamvm_core_actor::CoreSubsystemHooks for HostBeamSubsystems {
                 })
                 .unwrap_or(RawWord::nil())
         };
-        let build_pid_list = |h: &mut RegionOwner, pids: &[RawWord]| -> RawWord {
+        let build_pids = |h: &mut RegionOwner, pids: &[RawWord]| -> RawWord {
             let mut cur = RawWord::nil();
             for &p in pids.iter().rev() {
                 cur = h
@@ -4658,7 +4658,7 @@ impl dreamvm_core_actor::CoreSubsystemHooks for HostBeamSubsystems {
                 "id" => Ok(tup2(heap, "id", RawWord::small(info.local_id as i64))),
                 "connected" => Ok(tup2(heap, "connected", info.connected_owner)),
                 "links" => {
-                    let v = build_links(heap);
+                    let v = build_pids(heap, &info.links);
                     Ok(tup2(heap, "links", v))
                 }
                 "registered_name" => Ok(RawWord::nil()),
@@ -4683,20 +4683,15 @@ impl dreamvm_core_actor::CoreSubsystemHooks for HostBeamSubsystems {
                 "memory" => Ok(tup2(heap, "memory", RawWord::small(64))),
                 "monitors" => Ok(tup2(heap, "monitors", RawWord::nil())),
                 "monitored_by" => {
-                    let v = build_pid_list(heap, &info.monitored_by);
+                    let v = build_pids(heap, &info.monitored_by);
                     Ok(tup2(heap, "monitored_by", v))
                 }
-                "parallelism" => Ok(tup2(
-                    heap,
-                    "parallelism",
-                    RawWord::atom(dreamvm_core_word::ATOM_FALSE),
-                )),
                 "locking" => Ok(tup2(heap, "locking", RawWord::atom(ATOM_FALSE))),
                 _ => Err(dreamvm_core_word::ATOM_BADARG),
             };
         }
         let n_v = charlist(heap, &name_label);
-        let l_v = build_links(heap);
+        let l_v = build_pids(heap, &info.links);
         let os_v = match os_pid {
             Some(pid) => RawWord::small(i64::from(pid)),
             None => RawWord::atom(dreamvm_core_word::ATOM_UNDEFINED),
@@ -4741,8 +4736,15 @@ impl dreamvm_core_actor::CoreSubsystemHooks for HostBeamSubsystems {
             .map_err(|e| self.map_port_err(e))
     }
 
-    fn monitor_port(&self, port: RawWord, watcher_pid: RawWord, mon_ref_id: u64) -> bool {
-        self.port_host.monitor_port(port, watcher_pid, mon_ref_id)
+    fn monitor_port(
+        &self,
+        port: RawWord,
+        watcher_pid: RawWord,
+        mon_ref_id: u64,
+        name: u32,
+    ) -> bool {
+        self.port_host
+            .monitor_port(port, watcher_pid, mon_ref_id, name)
     }
 
     fn monitor_named_port(

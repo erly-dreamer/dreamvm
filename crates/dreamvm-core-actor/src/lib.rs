@@ -138,14 +138,13 @@ pub use homes::{
 };
 pub use kernel::{
     ALIAS_ONESHOT_REPLY_FLAG, ALIAS_PRIORITY_FLAG, ALIAS_REF_FLAG, CoreSubsystemHooks,
-    DetachedTerm, MaxHeapSize, MultiScheduling, NativeKind, NativePending, NativeProcess,
+    DetachedTerm, MaxHeapSize, NativeKind, NativePending, NativeProcess,
     PROC_FLAG_NATIVE_KIND_MASK, PROC_FLAG_NATIVE_KIND_SHIFT, PROC_FLAG_NATIVE_PENDING_MASK,
-    PROC_FLAG_NATIVE_PENDING_SHIFT, PROC_FLAG_PRIORITY_MESSAGES, PROC_FLAG_SUSPENDED,
-    PROC_FLAG_TRAP_EXIT, PROC_FLAG_WAITING, PendingSpawn, PidSlot, PidSlotDirectory, ProcessLimit,
-    ProcessSlab, SchedulerDoorbell, SchedulerShardDir, SignalEnvelope, SignalFoldResult,
-    SpawnMemOpts, SpawnTarget, SuspendSignal, alloc_kernel_ref_id, alloc_local_ref_on_owner,
-    enqueue_down_object_tuple, enqueue_down_object_tuple_ext, enqueue_down_ref_tuple,
-    enqueue_down_typed_tuple, enqueue_exit_tuple, enqueue_exit_tuple_ext,
+    PROC_FLAG_NATIVE_PENDING_SHIFT, PROC_FLAG_SUSPENDED, PROC_FLAG_TRAP_EXIT, PROC_FLAG_WAITING,
+    PendingSpawn, PidSlot, PidSlotDirectory, ProcessLimit, ProcessSlab, SchedulerDoorbell,
+    SchedulerShardDir, SignalEnvelope, SignalFoldResult, SpawnMemOpts, SpawnTarget, SuspendSignal,
+    alloc_kernel_ref_id, alloc_local_ref_on_owner, enqueue_down_object_tuple,
+    enqueue_down_ref_tuple, enqueue_exit_tuple, enqueue_exit_tuple_ext,
     flush_monitor_down_from_mailbox, fold_signal_into_actor, monitor_node_when_not_alive,
     pack_alias_ref_id, pack_alias_ref_id_ext, pack_proc_flags, read_local_ref_id,
     release_suspend_on_exit, send_tagged_reply, unpack_alias_ref_id,
@@ -836,6 +835,30 @@ pub struct OutboundMsg {
     pub payload: RawWord,
 }
 
+/// A monitor held by the observing process.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OriginMonitor {
+    pub monitor_ref: u64,
+    /// The monitored pid or port, a socket monitor's sentinel, or `NIL` for a
+    /// remote target.
+    pub target: RawWord,
+    /// The registered name the monitor was created with, `0` when it was created
+    /// by identifier. A named monitor reports `{Name, Node}` in its `DOWN` and in
+    /// `process_info(_, monitors)`.
+    pub name: u32,
+}
+
+impl OriginMonitor {
+    #[inline]
+    pub const fn by_id(monitor_ref: u64, target: RawWord) -> Self {
+        Self {
+            monitor_ref,
+            target,
+            name: 0,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct MonitorEntry {
     pub monitor_ref: u64,
@@ -1208,7 +1231,8 @@ impl FlushedLargeTable {
     }
 }
 
-/// Bounded `O(1)` set of recently `demonitor([flush])`-retired monitor/alias IDs, backed
+/// Bounded `O(1)` set of recently demonitored monitor/alias IDs whose DOWN may still be
+/// in flight, so its fold drops it. Backed
 /// exclusively by `OriginAlloc<Processes>`. Uses an inline `<= 16`-entry `Vec` for ordinary
 /// actors and promotes to a `2048`-entry FIFO + open-addressed `u64` table under sustained churn.
 pub struct FlushedMonitorSet {
@@ -1277,7 +1301,8 @@ pub struct ColdSuspendedState {
     /// signal wakes the process, as `erts_suspend` does, so the command retries then.
     pub parked_on_busy_port: bool,
     pub last_fault_pc: u32,
-    pub outbound_monitors: Vec<(u64, RawWord), OriginAlloc<Processes>>,
+    /// Monitors this process holds (OTP's origin entries in `ERTS_P_MONITORS`).
+    pub outbound_monitors: Vec<OriginMonitor, OriginAlloc<Processes>>,
     pub flushed_monitors: FlushedMonitorSet,
     pub active_aliases: Vec<u64, OriginAlloc<Processes>>,
     pub monitor_reply_demonitor: Vec<(u64, RawWord), OriginAlloc<Processes>>,
@@ -1548,10 +1573,11 @@ impl ProcessEffect {
             } => cold
                 .get_or_insert_with(ColdSuspendedState::new_empty)
                 .outbound_monitors
-                .push((monitor_ref, target)),
+                .push(OriginMonitor::by_id(monitor_ref, target)),
             Self::Demonitor { monitor_ref, .. } => {
                 if let Some(cold) = cold.as_mut() {
-                    cold.outbound_monitors.retain(|&(r, _)| r != monitor_ref);
+                    cold.outbound_monitors
+                        .retain(|m| m.monitor_ref != monitor_ref);
                 }
             }
             Self::Exit { .. } => {}
@@ -1949,16 +1975,16 @@ impl Actor {
     pub fn register_outbound_monitor(&mut self, mon_ref: u64, target_pid: RawWord) {
         self.cold_mut()
             .outbound_monitors
-            .push((mon_ref, target_pid));
+            .push(OriginMonitor::by_id(mon_ref, target_pid));
     }
 
-    pub fn remove_outbound_monitor(&mut self, mon_ref: u64) -> Option<RawWord> {
+    pub fn remove_outbound_monitor(&mut self, mon_ref: u64) -> Option<OriginMonitor> {
         let cold = self.exec.cold_suspended.as_mut()?;
         let pos = cold
             .outbound_monitors
             .iter()
-            .position(|&(r, _)| r == mon_ref)?;
-        Some(cold.outbound_monitors.swap_remove(pos).1)
+            .position(|m| m.monitor_ref == mon_ref)?;
+        Some(cold.outbound_monitors.swap_remove(pos))
     }
 
     pub fn mark_monitor_flushed(&mut self, mon_ref: u64) {
@@ -2005,7 +2031,8 @@ impl Actor {
                 .position(|&(r, _)| r == alias_ref)
             {
                 let (_, target) = cold.monitor_reply_demonitor.swap_remove(mpos);
-                cold.outbound_monitors.retain(|&(r, _)| r != alias_ref);
+                cold.outbound_monitors
+                    .retain(|m| m.monitor_ref != alias_ref);
                 cold.flushed_monitors.insert(alias_ref);
                 auto_demon_target = Some(target);
             }

@@ -538,6 +538,7 @@ fn with_synced_env<R>(
                 gates: &mut actor.gates,
                 trap_exit: &mut actor.trap_exit,
                 links: &mut ctx.rust_env.exec.links,
+                monitored_by: &ctx.rust_env.exec.monitors,
                 events: kh.events,
                 terminate_self: None,
                 default_young_cap: kh.default_young_cap,

@@ -155,6 +155,7 @@ pub const ATOM_BADKEY: u32 = static_atom("badkey");
 pub const ATOM_ERLANG: u32 = static_atom("erlang");
 pub const ATOM_BADRECORD: u32 = static_atom("badrecord");
 pub const ATOM_UNDEFINED: u32 = static_atom("undefined");
+pub const ATOM_PORT: u32 = static_atom("port");
 
 pub const CLOSURE_FLAG_EXT_FUN: u8 = 1 << 0;
 pub const CLOSURE_FLAG_WIRE_FUN: u8 = 1 << 2;

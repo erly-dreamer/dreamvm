@@ -2683,19 +2683,15 @@ impl dreamvm_core_actor::CoreSubsystemHooks for CoreVmSubsystems {
             .map_err(|e| self.map_port_err(e))
     }
 
-    fn monitor_port(&self, port: RawWord, watcher_pid: RawWord, mon_ref_id: u64) -> bool {
-        self.port_host.monitor_port(port, watcher_pid, mon_ref_id)
-    }
-
-    fn monitor_named_port(
+    fn monitor_port(
         &self,
         port: RawWord,
         watcher_pid: RawWord,
         mon_ref_id: u64,
-        named_atom: u32,
+        name: u32,
     ) -> bool {
         self.port_host
-            .monitor_named_port(port, watcher_pid, mon_ref_id, named_atom)
+            .monitor_port(port, watcher_pid, mon_ref_id, name)
     }
 
     fn demonitor_port(&self, port: RawWord, watcher_pid: RawWord, mon_ref_id: u64) -> bool {

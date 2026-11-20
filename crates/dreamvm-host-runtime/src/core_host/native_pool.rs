@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use dreamvm_core_actor::{
     ALIAS_REF_FLAG, ActivePendingCall, Actor, ActorStatus, AsyncDriverCommand, ColdSuspendedState,
     DetachedTerm, ExecutionHome, FiberCtx, FiberStep, HomeTag, LocalTimerWheel, MigrationError,
-    PROC_FLAG_TRAP_EXIT, PendingSpawn, PidSlotDirectory, ProcessEffect, ServiceTurnStep,
+    OriginMonitor, PendingSpawn, PidSlotDirectory, ProcessEffect, ScopedOutbound, ServiceTurnStep,
     SignalEnvelope, SignalFoldResult, SpawnTarget, ThreadOutboundEffect, TimerToken, TurnKind,
     TurnOutcome, alloc_local_ref_on_owner, flush_monitor_down_from_mailbox, fold_signal_into_actor,
     rust_panic_exit_reason,
@@ -535,7 +535,12 @@ impl NativeShardState {
             .map(|c| core::mem::replace(&mut c.outbound_monitors, Vec::new_in(OriginAlloc::new())))
             .unwrap_or_else(|| Vec::new_in(OriginAlloc::new()));
 
-        for (mon_ref, target_pid) in outbound_monitors {
+        for OriginMonitor {
+            monitor_ref: mon_ref,
+            target: target_pid,
+            ..
+        } in outbound_monitors
+        {
             let _ = self.dir.send_signal(
                 target_pid,
                 SignalEnvelope::Demonitor {
@@ -665,7 +670,8 @@ fn drive_home_turn(
                             .cold_suspended
                             .get_or_insert_with(ColdSuspendedState::new_empty);
                         cold.active_aliases.push(alias_ref);
-                        cold.outbound_monitors.push((mon_ref, target));
+                        cold.outbound_monitors
+                            .push(OriginMonitor::by_id(mon_ref, target));
                         events.push(LocalTurnEvent::Effect(ProcessEffect::Monitor {
                             target,
                             monitor_ref: mon_ref,
@@ -1089,7 +1095,8 @@ fn try_match_pending_call(
             let det = DetachedTerm::from_owner(heap, reply_w);
             let _ = call.cell.complete_ok(det);
             if let Some(c) = cold.as_mut() {
-                c.outbound_monitors.retain(|&(r, _)| r != call.mon_ref);
+                c.outbound_monitors
+                    .retain(|m| m.monitor_ref != call.mon_ref);
                 c.flushed_monitors.insert(call.mon_ref);
             }
             events.push(LocalTurnEvent::Effect(ProcessEffect::Demonitor {
@@ -1104,7 +1111,8 @@ fn try_match_pending_call(
             let _ = call.cell.complete_down(det);
             if let Some(c) = cold.as_mut() {
                 c.active_aliases.retain(|&r| r != call.alias_ref);
-                c.outbound_monitors.retain(|&(r, _)| r != call.mon_ref);
+                c.outbound_monitors
+                    .retain(|m| m.monitor_ref != call.mon_ref);
             }
             true
         }

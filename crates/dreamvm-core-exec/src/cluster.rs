@@ -14,12 +14,13 @@ use dreamvm_core_actor::trace_registry::{ProfileTimestamp, ShardControl};
 use dreamvm_core_actor::{
     ALIAS_PRIORITY_FLAG, ALIAS_REF_FLAG, Actor, ActorStatus, AsyncActorBody, AsyncFutureHome,
     AsyncHandle, AsyncPoll, AsyncTurnCtx, DetachedTerm, ExecutionHome, FiberCoroutine, FlightKind,
-    FlightRing, HomeTag, LocalTimerWheel, MaxHeapSize, MigrationError, MonitorEntry, OutboundMsg,
-    PendingSpawn, PidSlotDirectory, ServiceHome, ServiceHomeObj, SignalEnvelope, SignalFoldResult,
-    SpawnMemOpts, SpawnRefusal, SpawnTarget, SuspendSignal, ThreadBridge, ThreadCtx,
-    ThreadHomeHandle, ThreadOutboundEffect, ThreadTierPool, TimerToken, TurnOutcome,
-    TurnOutcomeView, TypedGenServer, XRegFile, alloc_kernel_ref_id, fold_signal_into_actor,
-    gate_bits, pack_alias_ref_id_ext, read_local_ref_id, send_tagged_reply,
+    FlightRing, HomeTag, LocalTimerWheel, MaxHeapSize, MigrationError, MonitorEntry, OriginMonitor,
+    OutboundMsg, PendingSpawn, PidSlotDirectory, ScopedBridge, ScopedHomeHandle, ScopedProcessCtx,
+    ServiceHome, ServiceHomeObj, SignalEnvelope, SignalFoldResult, SpawnMemOpts, SpawnRefusal,
+    SpawnTarget, SuspendSignal, ThreadBridge, ThreadCtx, ThreadHomeHandle, ThreadOutboundEffect,
+    ThreadTierPool, TimerToken, TurnOutcome, TurnOutcomeView, TypedGenServer, XRegFile,
+    alloc_kernel_ref_id, fold_signal_into_actor, gate_bits, pack_alias_ref_id_ext,
+    read_local_ref_id, send_tagged_reply,
 };
 use dreamvm_core_bif::dist_entries;
 use dreamvm_core_code::{
@@ -30,7 +31,7 @@ use dreamvm_core_heap::region::ensure_proc_vec_space;
 use dreamvm_core_heap::term_cmp::collect_map_pairs;
 use dreamvm_core_heap::{OriginAlloc, Processes, RegionOwner};
 use dreamvm_core_word::{
-    ATOM_BADARG, ATOM_BADFUN, ATOM_ERROR, ATOM_EXIT, ATOM_FALSE, ATOM_NORMAL, ATOM_OK,
+    ATOM_BADARG, ATOM_BADFUN, ATOM_ERROR, ATOM_EXIT, ATOM_FALSE, ATOM_NORMAL, ATOM_OK, ATOM_PORT,
     ATOM_PROCESS, ATOM_THROW, ATOM_TIMEOUT, ATOM_TRUE, ATOM_UNDEF, ATOM_UNDEFINED, AtomTable,
     BrandWord, CLOSURE_FLAG_EXT_FUN, HDR_CLOSURE, HDR_SUBTAG_MASK, RawWord, SPACE_YOUNG, TAG_BOXED,
     TAG_CONS, TAG_TUPLE,
@@ -125,6 +126,8 @@ pub struct KernelTurnCtx<'a> {
     pub gates: &'a mut u32,
     pub trap_exit: &'a mut bool,
     pub links: &'a mut Vec<RawWord, OriginAlloc<Processes>>,
+    /// Monitors other processes hold on this one (`process_info(_, monitored_by)`).
+    pub monitored_by: &'a [dreamvm_core_actor::MonitorEntry],
     pub events: &'a mut Vec<KernelTurnEvent>,
     pub terminate_self: Option<DetachedTerm>,
     pub default_young_cap: usize,
@@ -1242,33 +1245,27 @@ pub fn try_eval_kernel_bif<'code>(
                 .atoms
                 .and_then(|a| kind.as_atom().and_then(|id| a.resolve(id)));
             if kind_str.as_deref() == Some("port") {
-                // By registered name the `DOWN` object is `{Name, Node}`; an unregistered
-                // name answers `noproc` at once.
-                if let Some(name_atom) = raw_target.as_atom()
-                    && name_atom != ATOM_UNDEFINED
-                {
-                    let mon_ref_id = alloc_kernel_ref_id();
-                    let port = kctx
-                        .dir
-                        .whereis_name(name_atom)
-                        .filter(|w| w.as_port().is_some());
-                    if let Some(subs) = kctx.dir.subsystems() {
-                        let alive = subs.monitor_named_port(
-                            port.unwrap_or(RawWord::NIL),
-                            env.self_pid,
-                            mon_ref_id,
-                            name_atom,
-                        );
-                        if let (true, Some(port)) = (alive, port) {
-                            ensure_cold_state(env.cold_suspended)
-                                .outbound_monitors
-                                .push((mon_ref_id, port));
+                // `monitor(port, Port | Name | {Name, LocalNode})` (`monitor_2` in bif.c).
+                // A name resolves now; one that names no port gets an immediate
+                // `noproc` DOWN whose object is `{Name, Node}`.
+                let name = if raw_target.as_port().is_some() {
+                    0
+                } else if let Some(name) = raw_target.as_atom() {
+                    name
+                } else if let Some(name) = env
+                    .heap
+                    .with_turn_read(raw_target, |read, bw| {
+                        if read.tuple_arity(bw)? != 2 {
+                            return None;
                         }
-                    }
-                    let ref_w = alloc_local_ref_gc(env, mon_ref_id);
-                    return Some(Ok(ref_w));
-                }
-                if raw_target.as_port().is_none() {
+                        let name = read.tuple_element_1based(bw, 1)?.as_atom()?;
+                        let node = read.tuple_element_1based(bw, 2)?.as_atom()?;
+                        (node == kctx.dir.local_node_atom()).then_some(name)
+                    })
+                    .flatten()
+                {
+                    name
+                } else {
                     return Some(Err(raise_beam_error(
                         env,
                         pc,
@@ -1276,15 +1273,30 @@ pub fn try_eval_kernel_bif<'code>(
                         ATOM_ERROR,
                         RawWord::atom(ATOM_BADARG),
                     )));
-                }
+                };
+                let port = if name == 0 {
+                    Some(raw_target)
+                } else {
+                    kctx.dir
+                        .whereis_name(name)
+                        .filter(|w| w.as_port().is_some())
+                };
                 let mon_ref_id = alloc_kernel_ref_id();
-                if let Some(subs) = kctx.dir.subsystems() {
-                    let alive = subs.monitor_port(raw_target, env.self_pid, mon_ref_id);
-                    if alive {
-                        ensure_cold_state(env.cold_suspended)
-                            .outbound_monitors
-                            .push((mon_ref_id, raw_target));
-                    }
+                let Some(port) = port else {
+                    return Some(Ok(enqueue_named_noproc_down(
+                        env, kctx, mon_ref_id, ATOM_PORT, name,
+                    )));
+                };
+                if let Some(subs) = kctx.dir.subsystems()
+                    && subs.monitor_port(port, env.self_pid, mon_ref_id, name)
+                {
+                    ensure_cold_state(env.cold_suspended)
+                        .outbound_monitors
+                        .push(OriginMonitor {
+                            monitor_ref: mon_ref_id,
+                            target: port,
+                            name,
+                        });
                 }
                 let ref_w = alloc_local_ref_gc(env, mon_ref_id);
                 return Some(Ok(ref_w));
@@ -1304,7 +1316,10 @@ pub fn try_eval_kernel_bif<'code>(
                     Ok((slot_idx, generation)) => {
                         ensure_cold_state(env.cold_suspended)
                             .outbound_monitors
-                            .push((mon_ref_id, pack_socket_mon_sentinel(slot_idx, generation)));
+                            .push(OriginMonitor::by_id(
+                                mon_ref_id,
+                                pack_socket_mon_sentinel(slot_idx, generation),
+                            ));
                         let ref_w = alloc_local_ref_gc(env, mon_ref_id);
                         return Some(Ok(ref_w));
                     }
@@ -1459,7 +1474,7 @@ pub fn try_eval_kernel_bif<'code>(
                     }
                     ensure_cold_state(env.cold_suspended)
                         .outbound_monitors
-                        .push((mon_ref_id, RawWord::NIL));
+                        .push(OriginMonitor::by_id(mon_ref_id, RawWord::NIL));
                 }
                 let ref_w = alloc_local_ref_gc(env, mon_ref_id);
                 return Some(Ok(ref_w));
@@ -1551,7 +1566,7 @@ pub fn try_eval_kernel_bif<'code>(
                         }
                         ensure_cold_state(env.cold_suspended)
                             .outbound_monitors
-                            .push((mon_ref_id, RawWord::NIL));
+                            .push(OriginMonitor::by_id(mon_ref_id, RawWord::NIL));
                         let ref_w = alloc_local_ref_gc(env, mon_ref_id);
                         return Some(Ok(ref_w));
                     } else {
@@ -1577,7 +1592,11 @@ pub fn try_eval_kernel_bif<'code>(
                     }
                     ensure_cold_state(env.cold_suspended)
                         .outbound_monitors
-                        .push((mon_ref_id, target));
+                        .push(OriginMonitor {
+                            monitor_ref: mon_ref_id,
+                            target,
+                            name: named_target_atom,
+                        });
                     kctx.events.push(KernelTurnEvent::Monitor {
                         target,
                         monitor_ref: mon_ref_id,
@@ -1589,47 +1608,13 @@ pub fn try_eval_kernel_bif<'code>(
                 if let Some(cold) = env.cold_suspended.as_mut() {
                     cold.active_aliases.retain(|&r| r != mon_ref_id);
                 }
-                let node_atom = {
-                    let cur = kctx.dir.local_node_atom();
-                    if cur != 0 {
-                        cur
-                    } else {
-                        env.atoms
-                            .map_or(ATOM_UNDEFINED, |a| a.intern("nonode@nohost"))
-                    }
-                };
-                let name_obj = alloc_tuple_gc(
+                return Some(Ok(enqueue_named_noproc_down(
                     env,
-                    &[RawWord::atom(named_target_atom), RawWord::atom(node_atom)],
-                );
-                env.saved_words.push(name_obj);
-                if env.heap.young_top + 8 > env.heap.young.len() {
-                    gc_turn_roots(env, None, 8);
-                }
-                let popped_obj = env.saved_words.pop().unwrap_or(name_obj);
-                let top = env.heap.young_top;
-                env.heap.young[top] = RawWord::local_ref_header();
-                env.heap.young[top + 1] = RawWord(mon_ref_id);
-                let ref_w = RawWord::direct(TAG_BOXED, SPACE_YOUNG, top);
-                env.heap.young[top + 2] = RawWord::tuple_header(5);
-                env.heap.young[top + 3] = RawWord::atom(dreamvm_core_word::ATOM_DOWN);
-                env.heap.young[top + 4] = ref_w;
-                env.heap.young[top + 5] = RawWord::atom(ATOM_PROCESS);
-                env.heap.young[top + 6] = popped_obj;
-                env.heap.young[top + 7] = RawWord::atom(kctx.dir.atom_noproc);
-                let down_t = RawWord::direct(TAG_TUPLE, SPACE_YOUNG, top + 2);
-                env.heap.young_top = top + 8;
-                if alias_prio {
-                    env.mailbox.push_priority(
-                        *env.msg_head,
-                        env.prio_save_cursor,
-                        env.save_cursor,
-                        down_t,
-                    );
-                } else {
-                    env.mailbox.push_back(down_t);
-                }
-                return Some(Ok(ref_w));
+                    kctx,
+                    mon_ref_id,
+                    ATOM_PROCESS,
+                    named_target_atom,
+                )));
             }
             let ref_w = alloc_local_ref_gc(env, mon_ref_id);
             Some(Ok(ref_w))
@@ -1682,8 +1667,8 @@ pub fn try_eval_kernel_bif<'code>(
                 let pos = c
                     .outbound_monitors
                     .iter()
-                    .position(|&(r, _)| r == mon_ref_id)?;
-                Some(c.outbound_monitors.swap_remove(pos).1)
+                    .position(|m| m.monitor_ref == mon_ref_id)?;
+                Some(c.outbound_monitors.swap_remove(pos).target)
             });
             if let Some(target) = removed_target {
                 if target.as_pid().is_some() {
@@ -1705,13 +1690,15 @@ pub fn try_eval_kernel_bif<'code>(
                     subs.dist_demonitor_remote(env.self_pid, mon_ref_id);
                 }
             }
-            let mut flushed_down = false;
-            if opt_flush {
-                flushed_down = flush_down_in_turn_env(env, mon_ref_id);
-                if !flushed_down && removed_target.is_some() {
-                    let cold = ensure_cold_state(env.cold_suspended);
-                    cold.flushed_monitors.insert(mon_ref_id);
-                }
+            // `[flush]` removes a DOWN already queued. Either way, no DOWN for this
+            // monitor reaches the mailbox once `demonitor` returns: OTP converts a
+            // `MONITOR_DOWN` signal only while its origin monitor is still in the
+            // table (`erts_proc_sig_handle_incoming`, erl_proc_sig_queue.c), so one
+            // still in flight is dropped when it folds.
+            let flushed_down = opt_flush && flush_down_in_turn_env(env, mon_ref_id);
+            if !flushed_down && removed_target.is_some() {
+                let cold = ensure_cold_state(env.cold_suspended);
+                cold.flushed_monitors.insert(mon_ref_id);
             }
             if opt_info && (flushed_down || removed_target.is_none()) {
                 Some(Ok(RawWord::atom(ATOM_FALSE)))
@@ -3454,7 +3441,7 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
             let initial_monitor = if do_mon {
                 ensure_cold_state(env.cold_suspended)
                     .outbound_monitors
-                    .push((req_ref_id, child_pid));
+                    .push(OriginMonitor::by_id(req_ref_id, child_pid));
                 Some(MonitorEntry::pid(req_ref_id, env.self_pid))
             } else {
                 None
@@ -3543,7 +3530,7 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
                     if mon_opt {
                         ensure_cold_state(env.cold_suspended)
                             .outbound_monitors
-                            .push((req_ref_id, RawWord::NIL));
+                            .push(OriginMonitor::by_id(req_ref_id, RawWord::NIL));
                     }
                     let ref_w = alloc_local_ref_gc(env, req_ref_id);
                     if is_spawn_opt {
@@ -4558,7 +4545,7 @@ fn spawn_closure_with_opts(
         let mon_ref_id = alloc_kernel_ref_id();
         ensure_cold_state(env.cold_suspended)
             .outbound_monitors
-            .push((mon_ref_id, child_pid));
+            .push(OriginMonitor::by_id(mon_ref_id, child_pid));
         env.saved_words.push(fun_w);
         let pair = alloc_pid_ref_pair_gc(env, child_pid, mon_ref_id);
         fun_reloc = env.saved_words.pop().unwrap_or(fun_w);
@@ -4745,7 +4732,7 @@ fn spawn_mfa_with_opts(
         let mon_ref_id = alloc_kernel_ref_id();
         ensure_cold_state(env.cold_suspended)
             .outbound_monitors
-            .push((mon_ref_id, child_pid));
+            .push(OriginMonitor::by_id(mon_ref_id, child_pid));
         env.saved_words.push(args_w);
         let pair = alloc_pid_ref_pair_gc(env, child_pid, mon_ref_id);
         args_reloc = env.saved_words.pop().unwrap_or(args_w);
@@ -5448,7 +5435,15 @@ fn eval_one_process_info_item(
                     .and_then(|c| c.error_handler)
                     .unwrap_or_else(|| atoms.intern("error_handler")),
             ),
-            "monitors" | "monitored_by" | "suspending" => RawWord::nil(),
+            "monitors" => process_info_monitors(env, kctx, atoms),
+            "monitored_by" => {
+                let mut list = RawWord::nil();
+                for m in kctx.monitored_by {
+                    list = alloc_cons_gc(env, m.observer_pid, list);
+                }
+                list
+            }
+            "suspending" => RawWord::nil(),
             "status" => RawWord::atom(atoms.intern(self_status)),
             "initial_call" => {
                 if let Some(f) = env.module.function_containing_pc(pc as u32) {
@@ -5590,6 +5585,91 @@ fn eval_one_process_info_item(
         }
     };
     Some(alloc_tuple_gc(env, &[RawWord::atom(key_atom), val_w]))
+}
+
+/// Queues `{'DOWN', Ref, Kind, {Name, Node}, noproc}` for a monitor whose name
+/// resolved to nothing of that kind (`monitor_2` in bif.c), returning `Ref`.
+fn enqueue_named_noproc_down(
+    env: &mut InterpTurnEnv<'_, '_>,
+    kctx: &KernelTurnCtx<'_>,
+    mon_ref_id: u64,
+    kind: u32,
+    name: u32,
+) -> RawWord {
+    let name_obj = alloc_tuple_gc(
+        env,
+        &[
+            RawWord::atom(name),
+            RawWord::atom(kctx.dir.local_node_atom()),
+        ],
+    );
+    env.saved_words.push(name_obj);
+    if env.heap.young_top + 8 > env.heap.young.len() {
+        gc_turn_roots(env, None, 8);
+    }
+    let name_obj = env.saved_words.pop().unwrap_or(name_obj);
+    let top = env.heap.young_top;
+    env.heap.young[top] = RawWord::local_ref_header();
+    env.heap.young[top + 1] = RawWord(mon_ref_id);
+    let ref_w = RawWord::direct(TAG_BOXED, SPACE_YOUNG, top);
+    env.heap.young[top + 2] = RawWord::tuple_header(5);
+    env.heap.young[top + 3] = RawWord::atom(dreamvm_core_word::ATOM_DOWN);
+    env.heap.young[top + 4] = ref_w;
+    env.heap.young[top + 5] = RawWord::atom(kind);
+    env.heap.young[top + 6] = name_obj;
+    env.heap.young[top + 7] = RawWord::atom(kctx.dir.atom_noproc);
+    env.heap.young_top = top + 8;
+    env.mailbox
+        .push_back(RawWord::direct(TAG_TUPLE, SPACE_YOUNG, top + 2));
+    ref_w
+}
+
+/// `process_info(_, monitors)`: `{process | port, Id}` for each monitor this process
+/// holds, or `{process | port, {Name, Node}}` for one created by registered name
+/// (`ERTS_PI_IX_MONITORS` in erl_bif_info.c), newest first. Socket and remote
+/// monitors are not listed.
+fn process_info_monitors(
+    env: &mut InterpTurnEnv<'_, '_>,
+    kctx: &KernelTurnCtx<'_>,
+    atoms: &AtomTable,
+) -> RawWord {
+    let held: Vec<OriginMonitor> = env
+        .cold_suspended
+        .as_ref()
+        .map(|c| {
+            c.outbound_monitors
+                .iter()
+                .filter(|m| m.target.as_pid().is_some() || m.target.as_port().is_some())
+                .copied()
+                .collect()
+        })
+        .unwrap_or_default();
+    let port_atom = RawWord::atom(atoms.intern("port"));
+    let mut list = RawWord::nil();
+    for m in held {
+        let kind = if m.target.as_port().is_some() {
+            port_atom
+        } else {
+            RawWord::atom(ATOM_PROCESS)
+        };
+        // Each allocation may collect; keep the list built so far rooted.
+        env.saved_words.push(list);
+        let id = if m.name == 0 {
+            m.target
+        } else {
+            alloc_tuple_gc(
+                env,
+                &[
+                    RawWord::atom(m.name),
+                    RawWord::atom(kctx.dir.local_node_atom()),
+                ],
+            )
+        };
+        let entry = alloc_tuple_gc(env, &[kind, id]);
+        let tail = env.saved_words.pop().unwrap_or(RawWord::nil());
+        list = alloc_cons_gc(env, entry, tail);
+    }
+    list
 }
 
 fn eval_hibernate<'code>(
@@ -6944,6 +7024,7 @@ impl SchedulerShard {
                             gates: &mut actor.hot.gates,
                             trap_exit: &mut actor.hot.trap_exit,
                             links: &mut actor.exec.links,
+                            monitored_by: &actor.exec.monitors,
                             events: &mut self.turn_events,
                             terminate_self: None,
                             default_young_cap: self.default_young_cap,
@@ -7523,8 +7604,7 @@ impl SchedulerShard {
                     signal,
                     SignalEnvelope::Suspend(SuspendSignal::Monitor { .. })
                 );
-                let asks_process_info =
-                    matches!(signal, SignalEnvelope::ProcessInfoRequest { .. });
+                let asks_process_info = matches!(signal, SignalEnvelope::ProcessInfoRequest { .. });
                 if !self.route_signal(target, signal) {
                     if asks_process_info {
                         // `process_info` on a process that is gone answers `undefined`.
@@ -7540,7 +7620,13 @@ impl SchedulerShard {
                             cold.suspendees.retain(|&(p, _)| p != target);
                         }
                         if let Some((tag, reply)) = dead_reply {
-                            send_tagged_reply(sender, &self.dir, from_pid, tag, RawWord::atom(reply));
+                            send_tagged_reply(
+                                sender,
+                                &self.dir,
+                                from_pid,
+                                tag,
+                                RawWord::atom(reply),
+                            );
                         }
                     }
                 }
@@ -7883,7 +7969,12 @@ impl SchedulerShard {
         // An exiting process removes the monitors it holds, as OTP's
         // `erts_proc_exit_handle_monitor` (`erl_monitor_link.c`) does, so targets stop
         // listing it in `monitored_by` and drop the entry.
-        for (monitor_ref, target) in outbound_monitors.into_iter().flatten() {
+        for OriginMonitor {
+            monitor_ref,
+            target,
+            ..
+        } in outbound_monitors.into_iter().flatten()
+        {
             if target.as_pid().is_some() {
                 let _ = self.dir.send_signal(
                     target,
@@ -10320,6 +10411,7 @@ fn answer_process_info(actor: &mut Actor, ask: ProcessInfoAsk, scope: ProcessInf
             gates: &mut actor.hot.gates,
             trap_exit: &mut actor.hot.trap_exit,
             links: &mut actor.exec.links,
+            monitored_by: &actor.exec.monitors,
             events: &mut events,
             terminate_self: None,
             default_young_cap: scope.young_cap,

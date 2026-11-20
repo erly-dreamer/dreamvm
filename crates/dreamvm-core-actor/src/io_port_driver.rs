@@ -252,8 +252,7 @@ pub struct PortInfo {
     pub local_id: u32,
     pub connected_owner: RawWord,
     pub links: Vec<RawWord>,
-    pub monitor_count: usize,
-    /// Watchers of this port, one entry per monitor (`port_info(Port, monitored_by)`).
+    /// Processes monitoring the port, oldest first (`port_info(Port, monitored_by)`).
     pub monitored_by: Vec<RawWord>,
     pub input_bytes: u64,
     pub output_bytes: u64,
@@ -560,11 +559,14 @@ pub trait IoTrapHost: Send + Sync {
         format: PortPacketFormat,
         data: &[u8],
     );
+    /// Delivers `{'DOWN', Ref, port, Object, Reason}`. `Object` is `port_word`, or
+    /// `{Name, Node}` when `name` is the registered name the monitor was created with.
     fn deliver_port_down(
         &self,
         watcher_pid: RawWord,
         mon_ref_id: u64,
         port_word: RawWord,
+        name: u32,
         reason_atom: u32,
     );
     fn deliver_port_exit(&self, linked_pid: RawWord, port_word: RawWord, reason_atom: u32);
@@ -829,14 +831,19 @@ impl IoTrapHost for DirectoryIoTrapHost {
         watcher_pid: RawWord,
         mon_ref_id: u64,
         port_word: RawWord,
+        name: u32,
         reason_atom: u32,
     ) {
-        self.deliver_port_down_named(
+        // The watcher's fold builds the DOWN, so a demonitored or flushed monitor
+        // drops it just as it drops a process DOWN.
+        let _ = self.send_signal_counted(
             watcher_pid,
-            mon_ref_id,
-            port_word,
-            0,
-            &DetachedTerm::immediate(RawWord::atom(reason_atom)),
+            SignalEnvelope::Down {
+                monitor_ref: mon_ref_id,
+                dead_pid: port_word,
+                named_target_atom: name,
+                reason: DetachedTerm::immediate(RawWord::atom(reason_atom)),
+            },
         );
     }
 
@@ -1140,6 +1147,7 @@ pub enum LocalPortEvent {
         watcher_pid: RawWord,
         mon_ref_id: u64,
         port_word: RawWord,
+        name: u32,
         reason_atom: u32,
     },
     PortExit {
@@ -1270,12 +1278,14 @@ impl IoTrapHost for LocalIoTrapHost {
         watcher_pid: RawWord,
         mon_ref_id: u64,
         port_word: RawWord,
+        name: u32,
         reason_atom: u32,
     ) {
         lock_mutex(&self.events).push(LocalPortEvent::PortDown {
             watcher_pid,
             mon_ref_id,
             port_word,
+            name,
             reason_atom,
         });
         if let Some((sched_home, _, _)) = watcher_pid.as_pid() {
@@ -1354,6 +1364,15 @@ impl PendingChunk {
     }
 }
 
+/// A process monitoring a port. `name` is the registered name the monitor was
+/// created with, `0` when it was created by port identifier.
+#[derive(Clone, Copy, Debug)]
+struct PortMonitor {
+    watcher: u64,
+    monitor_ref: u64,
+    name: u32,
+}
+
 struct PortSlotInner {
     alive: bool,
     sched_home: u16,
@@ -1361,8 +1380,7 @@ struct PortSlotInner {
     local_id: u32,
     connected_owner: u64,
     links: Vec<u64>,
-    /// `(watcher, monitor ref, registered name atom or 0)`.
-    monitors: Vec<(u64, u64, u32)>,
+    monitors: Vec<PortMonitor>,
     input_bytes: u64,
     output_bytes: u64,
     input_msgs: u64,
@@ -1781,8 +1799,8 @@ impl PortTable {
         for linked_raw in links {
             host.deliver_port_exit_term(RawWord(linked_raw), port, reason);
         }
-        for (watcher_raw, mon_ref_id, named) in monitors {
-            host.deliver_port_down_named(RawWord(watcher_raw), mon_ref_id, port, named, reason);
+        for m in monitors {
+            host.deliver_port_down(RawWord(m.watcher), m.monitor_ref, port, m.name, reason_atom);
         }
         for waiter_raw in waiters {
             host.resume_busy_waiter(RawWord(waiter_raw), port);
@@ -1848,9 +1866,8 @@ impl PortTable {
         for linked_raw in links {
             host.deliver_port_exit(RawWord(linked_raw), port, atom_normal);
         }
-        let normal = DetachedTerm::immediate(RawWord::atom(atom_normal));
-        for (watcher_raw, mon_ref_id, named) in monitors {
-            host.deliver_port_down_named(RawWord(watcher_raw), mon_ref_id, port, named, &normal);
+        for m in monitors {
+            host.deliver_port_down(RawWord(m.watcher), m.monitor_ref, port, m.name, atom_normal);
         }
         for waiter_raw in waiters {
             host.resume_busy_waiter(RawWord(waiter_raw), port);
@@ -1894,6 +1911,26 @@ impl PortTable {
             if self.close_port_with_reason(port, reason, host).is_ok() {
                 closed_count = closed_count.saturating_add(1);
             }
+            if let Some(tid) = ticket {
+                let owner_home = owner_pid.as_pid().map(|(h, _, _)| h).unwrap_or(sched_home);
+                host.complete_io_trap(tid, port, owner_pid, owner_home);
+            }
+            for linked_raw in links {
+                host.deliver_port_exit(RawWord(linked_raw), port, reason_atom);
+            }
+            for m in monitors {
+                host.deliver_port_down(
+                    RawWord(m.watcher),
+                    m.monitor_ref,
+                    port,
+                    m.name,
+                    reason_atom,
+                );
+            }
+            for waiter_raw in waiters {
+                host.resume_busy_waiter(RawWord(waiter_raw), port);
+            }
+            closed_count = closed_count.saturating_add(1);
         }
         closed_count
     }
@@ -2584,48 +2621,33 @@ impl PortTable {
         Ok(())
     }
 
-    /// Registers `erlang:monitor(port, Port)` by `mon_ref_id`. If `Port` is already closed/stale/
-    /// unknown, immediately delivers `{'DOWN', Ref, port, Port, noproc}` and returns `false`.
+    /// Registers `erlang:monitor(port, Port)` by `mon_ref_id`; `name` is the registered
+    /// name the caller monitored by, or `0`. If `Port` is already closed, stale, or
+    /// unknown, immediately delivers `{'DOWN', Ref, port, Object, noproc}` and returns
+    /// `false`.
     pub fn monitor_port(
         &self,
         port: RawWord,
         watcher_pid: RawWord,
         mon_ref_id: u64,
+        name: u32,
         host: &dyn IoTrapHost,
     ) -> bool {
-        self.monitor_named_port(port, watcher_pid, mon_ref_id, 0, host)
-    }
-
-    /// [`Self::monitor_port`] for `erlang:monitor(port, Name)`: `named_atom` is the registered
-    /// name the monitor was made by (`0` for a monitor by port), which the `'DOWN'` object
-    /// reports as `{Name, Node}`.
-    pub fn monitor_named_port(
-        &self,
-        port: RawWord,
-        watcher_pid: RawWord,
-        mon_ref_id: u64,
-        named_atom: u32,
-        host: &dyn IoTrapHost,
-    ) -> bool {
-        let noproc = DetachedTerm::immediate(RawWord::atom(self.atom_noproc));
-        let Some((generation, local_id)) = unpack_local_port(port) else {
-            host.deliver_port_down_named(watcher_pid, mon_ref_id, port, named_atom, &noproc);
-            return false;
-        };
-        let Some(slot) = self.slot_arc(local_id) else {
-            host.deliver_port_down_named(watcher_pid, mon_ref_id, port, named_atom, &noproc);
-            return false;
-        };
-        {
+        let slot = unpack_local_port(port)
+            .and_then(|(generation, local_id)| Some((generation, self.slot_arc(local_id)?)));
+        if let Some((generation, slot)) = slot {
             let mut inner = lock_mutex(&slot.inner);
-            if !inner.alive || inner.generation != generation {
-                drop(inner);
-                host.deliver_port_down_named(watcher_pid, mon_ref_id, port, named_atom, &noproc);
-                return false;
+            if inner.alive && inner.generation == generation {
+                inner.monitors.push(PortMonitor {
+                    watcher: watcher_pid.0,
+                    monitor_ref: mon_ref_id,
+                    name,
+                });
+                return true;
             }
-            inner.monitors.push((watcher_pid.0, mon_ref_id, named_atom));
         }
-        true
+        host.deliver_port_down(watcher_pid, mon_ref_id, port, name, self.atom_noproc);
+        false
     }
 
     /// Registers `erlang:monitor(port, Port)` using a caller-heap boxed `HDR_LOCAL_REF` `RawWord`.
@@ -2640,7 +2662,7 @@ impl PortTable {
         let Some(mon_ref_id) = read_local_ref_id(watcher_heap, ref_word) else {
             return Err(PortError::BadArg);
         };
-        Ok(self.monitor_port(port, watcher_pid, mon_ref_id, host))
+        Ok(self.monitor_port(port, watcher_pid, mon_ref_id, 0, host))
     }
 
     pub fn demonitor_port(&self, port: RawWord, watcher_pid: RawWord, mon_ref_id: u64) -> bool {
@@ -2657,7 +2679,7 @@ impl PortTable {
         let before = inner.monitors.len();
         inner
             .monitors
-            .retain(|&(w, r, _)| !(w == watcher_pid.0 && r == mon_ref_id));
+            .retain(|m| !(m.watcher == watcher_pid.0 && m.monitor_ref == mon_ref_id));
         inner.monitors.len() < before
     }
 
@@ -2696,12 +2718,7 @@ impl PortTable {
             local_id: inner.local_id,
             connected_owner: RawWord(inner.connected_owner),
             links: inner.links.iter().copied().map(RawWord).collect(),
-            monitor_count: inner.monitors.len(),
-            monitored_by: inner
-                .monitors
-                .iter()
-                .map(|&(watcher, _, _)| RawWord(watcher))
-                .collect(),
+            monitored_by: inner.monitors.iter().map(|m| RawWord(m.watcher)).collect(),
             input_bytes: inner.input_bytes,
             output_bytes: inner.output_bytes,
             input_msgs: inner.input_msgs,

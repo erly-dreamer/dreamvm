@@ -1345,7 +1345,8 @@ impl ActorKernel {
     fn demonitor_in_place(&mut self, observer: RawWord, mon_ref: u64) {
         let target_from_obs = self
             .slot_actor_mut(observer)
-            .and_then(|(_, obs)| obs.remove_outbound_monitor(mon_ref));
+            .and_then(|(_, obs)| obs.remove_outbound_monitor(mon_ref))
+            .map(|m| m.target);
         let target_raw = self.active_monitors.remove(&mon_ref).or(target_from_obs);
         if let Some(target) = target_raw {
             if let Some((_, tgt_actor)) = self.slot_actor_mut(target) {

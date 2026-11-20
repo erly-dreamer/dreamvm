@@ -10,9 +10,9 @@ use std::sync::Arc;
 use dreamvm_core_actor::{
     ActivePendingCall, Actor, AsyncDriverCommand, BeamHome, BoundaryOutcome, ColdSuspendedState,
     DetachedTerm, ExecutionHome, FiberCtx, FiberStep, FlightKind, FlightRing, HomeTag,
-    LocalTimerWheel, ProcessEffect, ServiceTurnStep, SuspendedContinuation, ThreadOutboundEffect,
-    TurnOutcome, alloc_local_ref_on_owner, flush_monitor_down_from_mailbox, gate_bits,
-    rust_panic_exit_reason,
+    LocalTimerWheel, OriginMonitor, ProcessEffect, ScopedOutbound, ServiceTurnStep,
+    SuspendedContinuation, ThreadOutboundEffect, TurnOutcome, alloc_local_ref_on_owner,
+    flush_monitor_down_from_mailbox, gate_bits, rust_panic_exit_reason,
 };
 use dreamvm_core_code::{CodeModule, CodeServer, FAULT_UNCAUGHT_EXCEPTION};
 use dreamvm_core_heap::region::ensure_proc_vec_space;
@@ -158,7 +158,7 @@ fn drive_home_turn(
                             .as_mut()
                             .unwrap()
                             .outbound_monitors
-                            .push((mon_ref, target));
+                            .push(OriginMonitor::by_id(mon_ref, target));
                         events.push(KernelTurnEvent::Monitor {
                             target,
                             monitor_ref: mon_ref,
@@ -830,7 +830,8 @@ fn try_match_pending_call_msg(
             let det = DetachedTerm::from_owner(heap, reply_w);
             let _ = call.cell.complete_ok(det);
             if let Some(c) = cold.as_mut() {
-                c.outbound_monitors.retain(|&(r, _)| r != call.mon_ref);
+                c.outbound_monitors
+                    .retain(|m| m.monitor_ref != call.mon_ref);
                 c.flushed_monitors.insert(call.mon_ref);
             }
             events.push(KernelTurnEvent::Demonitor {
@@ -845,7 +846,8 @@ fn try_match_pending_call_msg(
             let _ = call.cell.complete_down(det);
             if let Some(c) = cold.as_mut() {
                 c.active_aliases.retain(|&r| r != call.alias_ref);
-                c.outbound_monitors.retain(|&(r, _)| r != call.mon_ref);
+                c.outbound_monitors
+                    .retain(|m| m.monitor_ref != call.mon_ref);
             }
             true
         }

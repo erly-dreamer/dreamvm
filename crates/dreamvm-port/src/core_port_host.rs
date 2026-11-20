@@ -1408,10 +1408,17 @@ impl CorePortHost {
         Ok(self.table.unlink_port(port, pid, self.trap_host.as_ref())?)
     }
 
-    /// Monitors `port` (`erlang:monitor(port, Port)`).
-    pub fn monitor_port(&self, port: RawWord, watcher_pid: RawWord, mon_ref_id: u64) -> bool {
+    /// Monitors `port` (`erlang:monitor(port, Port)`); `name` is the registered name
+    /// monitored by, or `0`.
+    pub fn monitor_port(
+        &self,
+        port: RawWord,
+        watcher_pid: RawWord,
+        mon_ref_id: u64,
+        name: u32,
+    ) -> bool {
         self.table
-            .monitor_port(port, watcher_pid, mon_ref_id, self.trap_host.as_ref())
+            .monitor_port(port, watcher_pid, mon_ref_id, name, self.trap_host.as_ref())
     }
 
     /// Monitors the port registered as `named_atom` (`erlang:monitor(port, Name)`).
