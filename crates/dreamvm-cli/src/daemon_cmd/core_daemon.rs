@@ -238,17 +238,13 @@ fn run_core_node_inner(
         Arc::clone(vm.dir()),
     );
     let hooks = if let Some(ref qualified_name) = config.node {
-        let net_ticktime = match dreamvm_config::kernel_env_value(&env_tuples, "net_ticktime") {
-            Some(EtfTerm::Integer(nt)) if *nt > 0 => Some(Duration::from_secs(*nt as u64)),
-            Some(EtfTerm::SmallInteger(nt)) if *nt > 0 => Some(Duration::from_secs(u64::from(*nt))),
-            _ => None,
-        };
+        let (net_ticktime, tick_intensity) = kernel_tick_options(&env_tuples);
         let started = runtime
             .block_on(bringup.start(DistOptions {
                 qualified_name: qualified_name.clone(),
                 hidden: is_hidden,
-                net_ticktime,
-                tick_intensity: None,
+                net_ticktime: Some(net_ticktime),
+                tick_intensity: Some(tick_intensity),
             }))
             .map_err(DistStartError::into_daemon_error)?;
         if started.epmd_addr.port() != 4369 {
@@ -358,7 +354,7 @@ fn run_core_node_inner(
         return Ok(early_exit);
     }
 
-    // Restore public `-sname` / `-name` in `init` flags now that `kernel_sup` has started.
+    // Drop the boot-only `-nouser` from `init` flags now that `kernel_sup` has started.
     vm.set_init_args(post_boot_flags, plain_args);
 
     // 4. Start `dreamvm_net_kernel` surrogate + dial cluster seeds + deferred distributed apps.
@@ -541,6 +537,29 @@ fn run_core_node_inner(
     }
 
     Ok(exit_code)
+}
+
+/// The boot node's tick settings, completed from the `kernel` environment exactly as
+/// `net_kernel:make_init_opts/1` does (`lib/kernel/src/net_kernel.erl:922`): the tick time
+/// in milliseconds rounded up to a multiple of the intensity.
+fn kernel_tick_options(env_tuples: &[EnvTuple]) -> (Duration, u32) {
+    let integer = |key: &str| match dreamvm_config::kernel_env_value(env_tuples, key) {
+        Some(EtfTerm::Integer(n)) => Some(i64::from(*n)),
+        Some(EtfTerm::SmallInteger(n)) => Some(i64::from(*n)),
+        _ => None,
+    };
+    let ticktime_ms: u64 = match integer("net_ticktime") {
+        Some(n) if n < 1 => 1000,
+        Some(n) => (n as u64).saturating_mul(1000),
+        None => 60_000,
+    };
+    let intensity: u32 = match integer("net_tickintensity") {
+        Some(n) => n.clamp(4, 1000) as u32,
+        None => 4,
+    };
+    let per = u64::from(intensity);
+    let ticktime_ms = ticktime_ms.div_ceil(per).saturating_mul(per);
+    (Duration::from_millis(ticktime_ms), intensity)
 }
 
 fn shutdown_dist_rt(runtime: &tokio::runtime::Runtime, dist_rt: Option<CoreDistributionRuntime>) {
@@ -826,11 +845,10 @@ fn assemble_core_init_args(
             continue;
         }
         append_init_flag_group(&mut final_flags, &key, vals.clone());
-        // Withhold `sname` / `name` during `kernel_sup` startup so `erl_distribution:start_link/0`
-        // returns `ignore` while `CoreDreamNode` + `dreamvm_net_kernel` own distribution.
-        if !matches!(key.as_str(), "sname" | "name") {
-            append_init_flag_group(&mut boot_flags, &key, vals);
-        }
+        // `-sname` / `-name` stay visible to `kernel_sup`: `erl_distribution:start_link/0`
+        // builds OTP's `net_sup`, and its `net_kernel` child is the native surrogate that
+        // attaches to the already-running `CoreDreamNode`.
+        append_init_flag_group(&mut boot_flags, &key, vals);
     }
     if custom_user_opt.is_some() {
         append_init_flag_group(&mut boot_flags, "nouser", Vec::new());

@@ -55,8 +55,7 @@ pub const BIF_SLOT_ERL_SPECIAL_MIN: u64 = 0x7FFF_0000;
 const BIF_SLOT_ERL_T2B: usize = 0x7FFF_0001;
 const BIF_SLOT_ERL_B2T: usize = 0x7FFF_0002;
 const BIF_SLOT_ERL_BIN2ATOM: usize = 0x7FFF_0003;
-const BIF_SLOT_ERL_EXTSIZE: usize = 0x7FFF_0004;
-const BIF_SLOT_ERL_T2IOV: usize = 0x7FFF_0005;
+const BIF_SLOT_ERL_ID_TO_LIST: usize = 0x7FFF_0004;
 
 #[inline(always)]
 fn is_erlang_atom(atoms: &AtomTable, atom_id: u32) -> bool {
@@ -89,6 +88,9 @@ fn resolve_special_bif_slot(
                 ("term_to_iovec", 1 | 2) => Some(BIF_SLOT_ERL_T2IOV),
                 ("binary_to_term", 1 | 2) => Some(BIF_SLOT_ERL_B2T),
                 ("binary_to_atom" | "binary_to_existing_atom", 1) => Some(BIF_SLOT_ERL_BIN2ATOM),
+                ("pid_to_list" | "port_to_list" | "ref_to_list", 1) => {
+                    Some(BIF_SLOT_ERL_ID_TO_LIST)
+                }
                 _ => None,
             })
         {
@@ -322,14 +324,36 @@ pub fn read_reg16(regs: &[RawWord; MAX_X_REGS], saved_words: &[RawWord], reg: Re
     }
 }
 
+/// The kind (pid, port or reference) of a boxed `HDR_EXTERNAL_ID` identity, the
+/// representation of every remote pid, port and reference.
+fn external_id_kind(heap: &RegionOwner, val: RawWord) -> Option<u8> {
+    if val.tag() != TAG_BOXED {
+        return None;
+    }
+    heap.with_turn_read(val, |read, _| {
+        let hdr = read.space_slice(val.0).get(val.ptr_index())?.0;
+        ((hdr & HDR_SUBTAG_MASK) == dreamvm_core_word::HDR_EXTERNAL_ID)
+            .then(|| dreamvm_core_word::HeaderWord(hdr).flags() & 0b11)
+    })
+    .flatten()
+}
+
 pub fn eval_type_test(heap: &RegionOwner, kind: TypeTestKind, val: RawWord) -> bool {
     match kind {
         TypeTestKind::Atom => val.is_atom(),
         TypeTestKind::Boolean => {
             val == RawWord::atom(ATOM_TRUE) || val == RawWord::atom(ATOM_FALSE)
         }
-        TypeTestKind::Pid => val.as_pid().is_some(),
-        TypeTestKind::Port => val.as_port().is_some(),
+        TypeTestKind::Pid => {
+            val.as_pid().is_some()
+                || external_id_kind(heap, val)
+                    == Some(dreamvm_core_word::erly_bridge::EXT_ID_KIND_PID)
+        }
+        TypeTestKind::Port => {
+            val.as_port().is_some()
+                || external_id_kind(heap, val)
+                    == Some(dreamvm_core_word::erly_bridge::EXT_ID_KIND_PORT)
+        }
         TypeTestKind::Nil => val.is_nil(),
         TypeTestKind::List => val.is_nil() || val.tag() == TAG_CONS,
         TypeTestKind::NonemptyList => val.tag() == TAG_CONS,
@@ -363,7 +387,7 @@ pub fn eval_type_test(heap: &RegionOwner, kind: TypeTestKind, val: RawWord) -> b
                         sub == HDR_LOCAL_REF
                             || sub == dreamvm_core_word::HDR_COLD_HANDLE
                             || (sub == dreamvm_core_word::HDR_EXTERNAL_ID
-                                && dreamvm_core_word::HeaderWord(hdr_w.0).flags()
+                                && dreamvm_core_word::HeaderWord(hdr_w.0).flags() & 0b11
                                     == dreamvm_core_word::erly_bridge::EXT_ID_KIND_REF)
                     }
                     TypeTestKind::Map => sub == HDR_FLATMAP || sub == HDR_HAMT_NODE,
@@ -1294,6 +1318,13 @@ pub fn try_eval_core_bif_ic(
             eval_binary_to_term_core(env, atoms, arity, args_raw)
                 .map_err(|(e, c)| CoreBifFailure::Fast(e, c)),
         ),
+        BIF_SLOT_ERL_ID_TO_LIST => {
+            if let Some(text) = format_external_identity(env, atoms, fun_atom, args_raw[0]) {
+                return Some(Ok(alloc_ascii_charlist_gc(env, &text)));
+            }
+            let raw_slot = CoreBifRegistry::resolve_atoms(atoms, mod_atom, fun_atom, arity)?;
+            eval_core_bif_slot(env, atoms, raw_slot, args_raw)
+        }
         BIF_SLOT_ERL_BIN2ATOM => {
             if env
                 .code_server
@@ -6472,13 +6503,62 @@ fn parse_core_term_to_binary_opts(
     Some(opts)
 }
 
-/// Encodes `args_raw[0]` with the options in `args_raw[1]` (when `arity == 2`) as
-/// `erlang:term_to_binary/1,2` does, under the VM's node identity.
+/// `pid_to_list/1`, `port_to_list/1` and `ref_to_list/1` of a remote identity.
 ///
-/// `measure_only` is `erlang:external_size/1,2`: the size is that of the
-/// uncompressed form, so a `compressed` option is validated and then ignored.
-/// `iovec` also reports the payloads `term_to_iovec` references.
-fn encode_term_bytes(
+/// OTP prints the channel number of a remote node as the index of its node-name atom
+/// (`dist_entry_channel_no`, `erl_node_container_utils.h:100`; `erl_printf_term.c:497`):
+/// `<Channel.Number.Serial>`, `#Port<Channel.Number>` and `#Ref<Channel.N2.N1.N0>`.
+/// Returns `None` for local identities and for a mismatched argument, which keep the
+/// registry implementation and its `badarg`.
+fn format_external_identity(
+    env: &InterpTurnEnv<'_, '_>,
+    atoms: &AtomTable,
+    fun_atom: u32,
+    arg: RawWord,
+) -> Option<String> {
+    let want = match atoms.resolve(fun_atom)?.as_str() {
+        "pid_to_list" => dreamvm_core_word::erly_bridge::EXT_ID_KIND_PID,
+        "port_to_list" => dreamvm_core_word::erly_bridge::EXT_ID_KIND_PORT,
+        _ => dreamvm_core_word::erly_bridge::EXT_ID_KIND_REF,
+    };
+    if external_id_kind(env.heap, arg)? != want {
+        return None;
+    }
+    let (hdr, w1) = env
+        .heap
+        .with_turn_read(arg, |read, _| {
+            let tail = read
+                .space_slice(arg.0)
+                .get(arg.ptr_index()..arg.ptr_index() + 2)?;
+            Some((dreamvm_core_word::HeaderWord(tail[0].0), tail[1].0))
+        })
+        .flatten()?;
+    let payload = hdr.payload() as u64;
+    let slot = if want == dreamvm_core_word::erly_bridge::EXT_ID_KIND_REF {
+        payload & dreamvm_core_heap::etf_wire::EXT_REF_NODE_SLOT_MASK
+    } else {
+        payload
+    };
+    let (node_name, _creation) = env
+        .code_server?
+        .nodes
+        .resolve(dreamvm_core_word::NodeSlot(slot as u32))?;
+    let channel = atoms.intern(&node_name);
+    Some(match want {
+        dreamvm_core_word::erly_bridge::EXT_ID_KIND_PID => {
+            format!("<{channel}.{}.{}>", w1 as u32, w1 >> 32)
+        }
+        dreamvm_core_word::erly_bridge::EXT_ID_KIND_PORT => format!("#Port<{channel}.{w1}>"),
+        _ => format!(
+            "#Ref<{channel}.{}.{}.{}>",
+            payload >> 17,
+            w1 >> 32,
+            w1 as u32
+        ),
+    })
+}
+
+fn eval_term_to_binary_with_funs(
     env: &mut InterpTurnEnv<'_, '_>,
     atoms: &AtomTable,
     arity: u8,

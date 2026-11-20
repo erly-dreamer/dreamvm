@@ -1155,9 +1155,6 @@ impl CoreSubsystemHooks for CoreNodeSubsystemHooks {
         request: CoreDistStartRequest,
         atoms: &AtomTable,
     ) -> Result<(), u32> {
-        let (Some(bringup), Some(rt)) = (&self.dist.bringup, &self.tokio_handle) else {
-            return Err(atoms.intern("not_supported"));
-        };
         let name = atoms.resolve(request.name_atom).ok_or(ATOM_BADARG)?;
         let qualified_name = match DistBringup::qualify(&name, request.longnames) {
             Ok(qualified) => qualified,
@@ -1169,11 +1166,27 @@ impl CoreSubsystemHooks for CoreNodeSubsystemHooks {
         };
         {
             let mut state = lock_dist(&self.dist.state);
-            if state.node.is_some() || state.starting {
+            if let Some(node) = &state.node {
+                // A `-sname`/`-name` boot: `kernel_sup`'s own `net_sup` starts its
+                // `net_kernel` child for the node the daemon already brought up.
+                if node.local_name().as_str() != qualified_name {
+                    return Err(atoms.intern("already_started"));
+                }
+                drop(state);
+                self.dist.reply(caller_pid, reply_ref_id, DistReply::Ok);
+                return Ok(());
+            }
+            if state.starting {
                 return Err(atoms.intern("already_started"));
+            }
+            if self.dist.bringup.is_none() || self.tokio_handle.is_none() {
+                return Err(atoms.intern("not_supported"));
             }
             state.starting = true;
         }
+        let (Some(bringup), Some(rt)) = (&self.dist.bringup, &self.tokio_handle) else {
+            return Err(atoms.intern("not_supported"));
+        };
         let slot = Arc::clone(&self.dist);
         let bringup = Arc::clone(bringup);
         rt.spawn(async move {

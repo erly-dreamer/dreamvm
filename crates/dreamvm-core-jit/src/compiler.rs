@@ -925,6 +925,18 @@ impl<'m> LowerState<'m> {
         }
     }
 
+    /// `hdr` is an `HDR_EXTERNAL_ID` header of identity `kind` (`HeaderWord::flags() & 0b11`).
+    fn external_id_kind_is(&self, bx: &mut FunctionBuilder<'_>, hdr: Value, kind: u8) -> Value {
+        let sub = bx.ins().band_imm(hdr, HDR_SUBTAG_MASK as i64);
+        let is_ext =
+            bx.ins()
+                .icmp_imm(IntCC::Equal, sub, dreamvm_core_word::HDR_EXTERNAL_ID as i64);
+        let flags = bx.ins().ushr_imm(hdr, 7);
+        let ext_kind = bx.ins().band_imm(flags, 0b11);
+        let kind_ok = bx.ins().icmp_imm(IntCC::Equal, ext_kind, i64::from(kind));
+        bx.ins().band(is_ext, kind_ok)
+    }
+
     /// Computes the object pointer `[ctx.space_ptrs[(w & 0x18) >> 3] + (w >> 5) * 8]`
     /// across `SPACE_YOUNG`, `SPACE_OLD`, and `SPACE_LITERAL` in 4 ALU/load instructions!
     fn resolve_direct_ptr(&self, bx: &mut FunctionBuilder<'_>, word: Value) -> Value {
@@ -2614,16 +2626,33 @@ impl<'m> LowerState<'m> {
                         let ok = bx.ins().bor(t_ok, f_ok);
                         bx.ins().brif(ok, pass_blk, &[], fail_blk, &[]);
                     }
-                    TypeTestKind::Pid => {
+                    TypeTestKind::Pid | TypeTestKind::Port => {
+                        // A local pid or port is an immediate; a remote one is a boxed
+                        // `HDR_EXTERNAL_ID` whose header flags carry the identity kind.
                         self.inline_fast_ops += 1;
+                        let (imm_tag, ext_kind) = if kind == TypeTestKind::Pid {
+                            (IMM_PID_TAG, dreamvm_core_word::erly_bridge::EXT_ID_KIND_PID)
+                        } else {
+                            (
+                                IMM_PORT_TAG,
+                                dreamvm_core_word::erly_bridge::EXT_ID_KIND_PORT,
+                            )
+                        };
                         let b0 = bx.ins().band_imm(val, IMM_BYTE_MASK as i64);
-                        let ok = bx.ins().icmp_imm(IntCC::Equal, b0, IMM_PID_TAG as i64);
-                        bx.ins().brif(ok, pass_blk, &[], fail_blk, &[]);
-                    }
-                    TypeTestKind::Port => {
-                        self.inline_fast_ops += 1;
-                        let b0 = bx.ins().band_imm(val, IMM_BYTE_MASK as i64);
-                        let ok = bx.ins().icmp_imm(IntCC::Equal, b0, IMM_PORT_TAG as i64);
+                        let is_imm = bx.ins().icmp_imm(IntCC::Equal, b0, imm_tag as i64);
+                        let box_blk = bx.create_block();
+                        let hdr_blk = bx.create_block();
+                        bx.ins().brif(is_imm, pass_blk, &[], box_blk, &[]);
+
+                        bx.switch_to_block(box_blk);
+                        let tag = bx.ins().band_imm(val, TAG_MASK as i64);
+                        let is_box = bx.ins().icmp_imm(IntCC::Equal, tag, TAG_BOXED as i64);
+                        bx.ins().brif(is_box, hdr_blk, &[], fail_blk, &[]);
+
+                        bx.switch_to_block(hdr_blk);
+                        let obj_ptr = self.resolve_direct_ptr(bx, val);
+                        let hdr = bx.ins().load(types::I64, MemFlags::trusted(), obj_ptr, 0);
+                        let ok = self.external_id_kind_is(bx, hdr, ext_kind);
                         bx.ins().brif(ok, pass_blk, &[], fail_blk, &[]);
                     }
                     TypeTestKind::Nil => {
@@ -2677,7 +2706,13 @@ impl<'m> LowerState<'m> {
                                 sub,
                                 dreamvm_core_word::HDR_COLD_HANDLE as i64,
                             );
-                            bx.ins().bor(r1, r2)
+                            let r3 = self.external_id_kind_is(
+                                bx,
+                                hdr,
+                                dreamvm_core_word::erly_bridge::EXT_ID_KIND_REF,
+                            );
+                            let local = bx.ins().bor(r1, r2);
+                            bx.ins().bor(local, r3)
                         };
                         bx.ins().brif(ok, pass_blk, &[], fail_blk, &[]);
                     }
