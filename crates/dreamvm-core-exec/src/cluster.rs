@@ -5186,12 +5186,12 @@ impl SchedulerShard {
             actor.exec.mailbox.unread_len(actor.hot.msg_head) as u32,
             Ordering::Release,
         );
-        let waiting_bit = u32::from(matches!(
+        let waiting = matches!(
             actor.hot.status,
             ActorStatus::WaitingRecv | ActorStatus::WaitingTimer
-        )) << 1;
+        );
         ps.proc_flags_bits.store(
-            u32::from(actor.hot.trap_exit) | waiting_bit,
+            dreamvm_core_actor::pack_proc_flags(actor.hot.trap_exit, waiting, actor.native_state()),
             Ordering::Release,
         );
     }

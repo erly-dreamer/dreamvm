@@ -52,11 +52,12 @@ pub use homes::{
 };
 pub use kernel::{
     ALIAS_ONESHOT_REPLY_FLAG, ALIAS_PRIORITY_FLAG, ALIAS_REF_FLAG, CoreSubsystemHooks,
-    DetachedTerm, PendingSpawn, PidSlot, PidSlotDirectory, ProcessLimit, ProcessSlab,
-    SchedulerDoorbell, SchedulerShardDir, SignalEnvelope, SignalFoldResult, SpawnMemOpts,
-    SpawnTarget, alloc_kernel_ref_id, alloc_local_ref_on_owner, enqueue_down_object_tuple,
-    enqueue_down_ref_tuple, enqueue_exit_tuple, flush_monitor_down_from_mailbox,
-    fold_signal_into_actor, monitor_node_when_not_alive, pack_alias_ref_id, pack_alias_ref_id_ext,
+    DetachedTerm, NativeKind, NativePending, NativeProcess, PendingSpawn, PidSlot,
+    PidSlotDirectory, ProcessLimit, ProcessSlab, SchedulerDoorbell, SchedulerShardDir,
+    SignalEnvelope, SignalFoldResult, SpawnMemOpts, SpawnTarget, alloc_kernel_ref_id,
+    alloc_local_ref_on_owner, enqueue_down_object_tuple, enqueue_down_ref_tuple,
+    enqueue_exit_tuple, flush_monitor_down_from_mailbox, fold_signal_into_actor,
+    monitor_node_when_not_alive, pack_alias_ref_id, pack_alias_ref_id_ext, pack_proc_flags,
     read_local_ref_id, unpack_alias_ref_id,
 };
 pub use observability::{FlightEvent, FlightKind, FlightRing, IncidentSnapshot, gate_bits};
@@ -1300,6 +1301,46 @@ impl ProcessEffect {
 }
 
 impl Actor {
+    /// The native kind and park state to publish for this actor, or `None` for a BEAM
+    /// process. A native home parked under a same-pid BEAM apply is still native.
+    #[must_use]
+    pub fn native_state(&self) -> Option<(kernel::NativeKind, kernel::NativePending)> {
+        use kernel::{NativeKind, NativePending};
+        let suspended = (self.hot.gates & gate_bits::SUSPENDED_CONT) != 0;
+        let home = if suspended {
+            &self
+                .exec
+                .cold_suspended
+                .as_ref()?
+                .suspended_continuations
+                .first()?
+                .parked_home
+        } else {
+            &self.exec.home
+        };
+        let kind = match home {
+            #[cfg(feature = "beam")]
+            ExecutionHome::Beam(_) => return None,
+            ExecutionHome::RustAsync(_) => NativeKind::RustHome,
+            ExecutionHome::RustFuture(_) => NativeKind::RustFuture,
+            ExecutionHome::RustService(_) => NativeKind::RustService,
+            ExecutionHome::RustFiber(_) => NativeKind::RustFiber,
+            ExecutionHome::RustThread(_) => NativeKind::RustThread,
+            ExecutionHome::RustScoped(_) => NativeKind::RustScoped,
+        };
+        let pending = if suspended {
+            NativePending::Trap
+        } else if matches!(
+            self.hot.status,
+            ActorStatus::WaitingRecv | ActorStatus::WaitingTimer
+        ) {
+            NativePending::Await
+        } else {
+            NativePending::None
+        };
+        Some((kind, pending))
+    }
+
     #[cfg(feature = "beam")]
     pub fn new_beam(
         pid: RawWord,

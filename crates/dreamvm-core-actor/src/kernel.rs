@@ -563,6 +563,67 @@ const SLOT_KILLED_BIT: u32 = 1 << 17;
 /// Generational process directory entry (`(home_sched, slot_idx, generation)`) owning the
 /// per-process inbound MPSC signal queue with an `AtomicBool` zero-lock empty fast path, plus
 /// lock-free atomic telemetry for cross-scheduler `erlang:process_info/2`.
+/// The Rust execution home of a native process.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum NativeKind {
+    RustHome = 1,
+    RustFuture = 2,
+    RustService = 3,
+    RustFiber = 4,
+    RustThread = 5,
+    RustScoped = 6,
+}
+
+/// What a native process is parked on, as of its last scheduler turn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum NativePending {
+    /// Runnable, or running.
+    None = 0,
+    /// Its Rust home is suspended while a same-pid BEAM apply runs.
+    Trap = 1,
+    /// Waiting for a message or a timer.
+    Await = 2,
+}
+
+/// One live native process, read from its slot and the directory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NativeProcess {
+    pub pid: RawWord,
+    pub kind: NativeKind,
+    pub pending: NativePending,
+    /// The registered type atom of a child started from BEAM, if any.
+    pub type_name: Option<u32>,
+}
+
+// `PidSlot::proc_flags_bits` layout. The owning scheduler publishes the whole word
+// in one store at spawn commit and after every turn; BEAM processes leave the
+// native fields zero.
+const PROC_FLAG_TRAP_EXIT: u32 = 1 << 0;
+const PROC_FLAG_WAITING: u32 = 1 << 1;
+const PROC_FLAG_NATIVE_KIND_SHIFT: u32 = 2;
+const PROC_FLAG_NATIVE_KIND_MASK: u32 = 0b111 << PROC_FLAG_NATIVE_KIND_SHIFT;
+const PROC_FLAG_NATIVE_PENDING_SHIFT: u32 = 5;
+const PROC_FLAG_NATIVE_PENDING_MASK: u32 = 0b11 << PROC_FLAG_NATIVE_PENDING_SHIFT;
+
+/// Packs the per-turn process flags published in `PidSlot::proc_flags_bits`.
+#[inline(always)]
+#[must_use]
+pub const fn pack_proc_flags(
+    trap_exit: bool,
+    waiting: bool,
+    native: Option<(NativeKind, NativePending)>,
+) -> u32 {
+    let mut bits =
+        ((trap_exit as u32) * PROC_FLAG_TRAP_EXIT) | ((waiting as u32) * PROC_FLAG_WAITING);
+    if let Some((kind, pending)) = native {
+        bits |= (kind as u32) << PROC_FLAG_NATIVE_KIND_SHIFT;
+        bits |= (pending as u32) << PROC_FLAG_NATIVE_PENDING_SHIFT;
+    }
+    bits
+}
+
 pub struct PidSlot {
     state: AtomicU32,
     has_signals: AtomicBool,
@@ -588,6 +649,29 @@ impl PidSlot {
             msg_queue_len: AtomicU32::new(0),
             proc_flags_bits: AtomicU32::new(0),
         }
+    }
+
+    /// The native kind and park state the owning scheduler last published, or
+    /// `None` for a BEAM process.
+    #[must_use]
+    pub fn native_state(&self) -> Option<(NativeKind, NativePending)> {
+        let bits = self.proc_flags_bits.load(Ordering::Acquire);
+        let kind = match (bits & PROC_FLAG_NATIVE_KIND_MASK) >> PROC_FLAG_NATIVE_KIND_SHIFT {
+            1 => NativeKind::RustHome,
+            2 => NativeKind::RustFuture,
+            3 => NativeKind::RustService,
+            4 => NativeKind::RustFiber,
+            5 => NativeKind::RustThread,
+            6 => NativeKind::RustScoped,
+            _ => return None,
+        };
+        let pending = match (bits & PROC_FLAG_NATIVE_PENDING_MASK) >> PROC_FLAG_NATIVE_PENDING_SHIFT
+        {
+            1 => NativePending::Trap,
+            2 => NativePending::Await,
+            _ => NativePending::None,
+        };
+        Some((kind, pending))
     }
 
     #[inline(always)]
@@ -1331,6 +1415,9 @@ pub struct PidSlotDirectory {
     /// Reserved local process ids, including native Rust processes.
     pub live_actors: AtomicUsize,
     process_limit: AtomicU32,
+    /// Registered type atoms of native children started from BEAM, keyed by the full
+    /// pid word so a reused slot never inherits a name. Only native spawns touch it.
+    native_type_names: Mutex<HashMap<u64, u32>>,
     pub atom_kill: u32,
     pub atom_killed: u32,
     pub atom_noproc: u32,
@@ -1366,6 +1453,7 @@ impl PidSlotDirectory {
             rr_cursor: AtomicUsize::new(0),
             live_actors: AtomicUsize::new(0),
             process_limit: AtomicU32::new(ProcessLimit::DEFAULT.table_size()),
+            native_type_names: Mutex::new(HashMap::new()),
             atom_kill,
             atom_killed,
             atom_noproc,
@@ -1897,6 +1985,76 @@ impl PidSlotDirectory {
         let (sched, generation, slot_idx) = pid.as_pid()?;
         let slot = self.shards.get(sched as usize)?.slot_arc(slot_idx)?;
         slot.matches_live(generation).then_some(slot)
+    }
+
+    /// Records the registered type atom of a native child started from BEAM. Call it
+    /// after reserving the pid and before the child can exit.
+    pub fn set_native_type_name(&self, pid: RawWord, type_atom: u32) {
+        let mut names = self
+            .native_type_names
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // Entries of exited children are dropped when the map outgrows its live set,
+        // which keeps it proportional to the live native children.
+        if names.len() >= 64 && names.len().is_power_of_two() {
+            names.retain(|&raw, _| self.is_alive(RawWord(raw)));
+        }
+        names.insert(pid.0, type_atom);
+    }
+
+    /// The native view of one live process, or `None` for a BEAM or dead pid.
+    #[must_use]
+    pub fn native_process(&self, pid: RawWord) -> Option<NativeProcess> {
+        let (kind, pending) = self.slot_for_pid(pid)?.native_state()?;
+        Some(NativeProcess {
+            pid,
+            kind,
+            pending,
+            type_name: self.native_type_name(pid),
+        })
+    }
+
+    /// Every live native process, ordered by scheduler and slot. The scan is
+    /// O(reserved slots) and reads each slot's last published state.
+    #[must_use]
+    pub fn native_processes(&self) -> Vec<NativeProcess> {
+        let mut out = Vec::new();
+        for shard in &self.shards {
+            let slots = shard.slots.read().unwrap_or_else(|e| e.into_inner());
+            for (slot_idx, slot) in slots.iter().enumerate() {
+                let Some(generation) = slot.live_generation() else {
+                    continue;
+                };
+                let Some((kind, pending)) = slot.native_state() else {
+                    continue;
+                };
+                let pid = RawWord::local_pid(shard.sched_id, generation, slot_idx as u32);
+                out.push(NativeProcess {
+                    pid,
+                    kind,
+                    pending,
+                    type_name: None,
+                });
+            }
+        }
+        if !out.is_empty() {
+            let names = self
+                .native_type_names
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for process in &mut out {
+                process.type_name = names.get(&process.pid.0).copied();
+            }
+        }
+        out
+    }
+
+    fn native_type_name(&self, pid: RawWord) -> Option<u32> {
+        self.native_type_names
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&pid.0)
+            .copied()
     }
 }
 
