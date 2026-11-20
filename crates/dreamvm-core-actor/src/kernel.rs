@@ -557,6 +557,9 @@ pub enum SuspendSignal {
         tag: DetachedTerm,
         suspended_reply: u32,
         other_reply: u32,
+        /// The answer when the target is already exiting: `exited` for an asynchronous
+        /// request, `badarg` for a synchronous one (`sync_suspend_reply`).
+        exiting_reply: u32,
     },
 }
 
@@ -3186,6 +3189,7 @@ fn fold_suspend_signal(
             tag,
             suspended_reply,
             other_reply,
+            ..
         } => {
             let reply = if actor.hot.status == ActorStatus::Suspended {
                 suspended_reply

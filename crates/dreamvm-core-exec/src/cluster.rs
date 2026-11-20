@@ -3541,105 +3541,45 @@ fn eval_start_or_send_timer_bif<'code>(
     let time_w = env.regs[0];
     let dest_w = env.regs[1];
     let msg_w = env.regs[2];
+    // `send_after_3,4` / `start_timer_3,4` (`erl_hl_timer.c`): options fail with cause
+    // `badopt`, the time with cause `time`, and the destination with a plain BIF badarg.
+    let fail = |env: &mut InterpTurnEnv<'_, 'code>, cause: Option<&str>| {
+        let args = [env.regs[0], env.regs[1], env.regs[2], env.regs[3]];
+        let erl_a = env.atoms.map_or(0, |a| a.intern("erlang"));
+        let fun_a = env.atoms.map_or(0, |a| {
+            a.intern(if wrap_timeout_tuple {
+                "start_timer"
+            } else {
+                "send_after"
+            })
+        });
+        Err(raise_bif_error_with_cause(
+            env,
+            pc,
+            reds,
+            RawWord::atom(ATOM_BADARG),
+            erl_a,
+            fun_a,
+            &args[..arity as usize],
+            Some("erl_erts_errors"),
+            cause,
+        ))
+    };
     let mut abs = false;
     if arity == 4 {
-        let Some(opts) = crate::beam_ops::unpack_proper_list(env.heap, env.regs[3]) else {
-            return Err(raise_beam_error(
-                env,
-                pc,
-                reds,
-                ATOM_ERROR,
-                RawWord::atom(ATOM_BADARG),
-            ));
+        let Some(parsed) = parse_bif_timer_abs(env, env.regs[3]) else {
+            return fail(env, Some("badopt"));
         };
-        let Some(atoms) = env.atoms else {
-            return Err(raise_beam_error(
-                env,
-                pc,
-                reds,
-                ATOM_ERROR,
-                RawWord::atom(ATOM_BADARG),
-            ));
-        };
-        for opt in opts {
-            let kv = env
-                .heap
-                .with_turn_read(opt, |r, bw| {
-                    if r.tuple_arity(bw)? != 2 {
-                        return None;
-                    }
-                    Some((
-                        r.tuple_element_1based(bw, 1)?.raw(),
-                        r.tuple_element_1based(bw, 2)?.raw(),
-                    ))
-                })
-                .flatten();
-            let Some((kw, vw)) = kv else {
-                return Err(raise_beam_error(
-                    env,
-                    pc,
-                    reds,
-                    ATOM_ERROR,
-                    RawWord::atom(ATOM_BADARG),
-                ));
-            };
-            let Some(ka) = kw.as_atom().and_then(|a| atoms.resolve(a)) else {
-                return Err(raise_beam_error(
-                    env,
-                    pc,
-                    reds,
-                    ATOM_ERROR,
-                    RawWord::atom(ATOM_BADARG),
-                ));
-            };
-            match ka.as_str() {
-                "abs" => {
-                    if vw == RawWord::atom(ATOM_TRUE) {
-                        abs = true;
-                    } else if vw == RawWord::atom(ATOM_FALSE) {
-                        abs = false;
-                    } else {
-                        return Err(raise_beam_error(
-                            env,
-                            pc,
-                            reds,
-                            ATOM_ERROR,
-                            RawWord::atom(ATOM_BADARG),
-                        ));
-                    }
-                }
-                _ => {
-                    return Err(raise_beam_error(
-                        env,
-                        pc,
-                        reds,
-                        ATOM_ERROR,
-                        RawWord::atom(ATOM_BADARG),
-                    ));
-                }
-            }
-        }
+        abs = parsed;
     }
-
     let Some(raw_time) = time_w.as_small() else {
-        return Err(raise_beam_error(
-            env,
-            pc,
-            reds,
-            ATOM_ERROR,
-            RawWord::atom(ATOM_BADARG),
-        ));
+        return fail(env, Some("time"));
     };
-    if (!abs && !(0..=4_294_967_295).contains(&raw_time))
-        || (dest_w.as_pid().is_none() && dest_w.as_atom().is_none())
-    {
-        return Err(raise_beam_error(
-            env,
-            pc,
-            reds,
-            ATOM_ERROR,
-            RawWord::atom(ATOM_BADARG),
-        ));
+    if !abs && !(0..=4_294_967_295).contains(&raw_time) {
+        return fail(env, Some("time"));
+    }
+    if dest_w.as_pid().is_none() && dest_w.as_atom().is_none() {
+        return fail(env, None);
     }
     let delay_ms = raw_time.max(0) as u64;
     let ref_id = dreamvm_core_word::alloc_ref_id();
@@ -9037,6 +8977,26 @@ fn pool_service_code_traps(
     }
 }
 
+/// `parse_bif_timer_options`: a proper list of `{abs, Bool}`; returns the last `abs`.
+fn parse_bif_timer_abs(env: &InterpTurnEnv<'_, '_>, opts: RawWord) -> Option<bool> {
+    let abs_atom = env.atoms?.intern("abs");
+    let mut abs = false;
+    for opt in unpack_proper_list(env.heap, opts)? {
+        let [key, value] = tuple2_elements(env.heap, opt)?;
+        if key.as_atom() != Some(abs_atom) {
+            return None;
+        }
+        abs = if value == RawWord::atom(ATOM_TRUE) {
+            true
+        } else if value == RawWord::atom(ATOM_FALSE) {
+            false
+        } else {
+            return None;
+        };
+    }
+    Some(abs)
+}
+
 /// `erts_internal:suspend_process/2` (`erts_internal_suspend_process_2`, `erl_process.c`).
 /// Answers `true`/`false`, the atoms `badarg`/`badopt`, or a reference the
 /// `erlang:suspend_process/1,2` wrapper then receives `{Ref, Result}` on.
@@ -9123,12 +9083,20 @@ fn eval_erts_internal_suspend_process(
         // `erts_proc_sig_send_sync_suspend`: an asynchronous request answers
         // `suspended` / `not_suspended`, and `badarg` if the target is gone; a
         // synchronous one answers its result, `internal_error`, or `exited`.
-        let (suspended_reply, other_reply, dead_reply) = match reply_res {
-            Some(r) => (r, atoms.intern("internal_error"), atoms.intern("exited")),
+        // A target already gone answers the other way round when it is merely
+        // exiting (`sync_suspend_reply`): `exited` async, `badarg` sync.
+        let (suspended_reply, other_reply, dead_reply, exiting_reply) = match reply_res {
+            Some(r) => (
+                r,
+                atoms.intern("internal_error"),
+                atoms.intern("exited"),
+                ATOM_BADARG,
+            ),
             None => (
                 atoms.intern("suspended"),
                 atoms.intern("not_suspended"),
                 ATOM_BADARG,
+                atoms.intern("exited"),
             ),
         };
         kctx.events.push(KernelTurnEvent::TargetRequest {
@@ -9138,6 +9106,7 @@ fn eval_erts_internal_suspend_process(
                 tag: tag_det.clone(),
                 suspended_reply,
                 other_reply,
+                exiting_reply,
             }),
             dead_reply: Some((tag_det, dead_reply)),
         });

@@ -2358,11 +2358,9 @@ fn raise_caller_error_with_args(
     if !is_none_atom && !eval_type_test(env.heap, TypeTestKind::List, args_list) {
         return raise_beam_error(env, pc, reds, ATOM_ERROR, RawWord::atom(ATOM_BADARG));
     }
-    if let Some(opts) = extra_opts
-        && !eval_type_test(env.heap, TypeTestKind::List, opts)
-    {
-        return raise_beam_error(env, pc, reds, ATOM_ERROR, RawWord::atom(ATOM_BADARG));
-    }
+    // `error_3`: the options count only as a proper list of `{error_info, Map}`
+    // tuples, the last of which is kept; anything else is plain `error/2`.
+    let extra_opts = extra_opts.and_then(|opts| error_info_option(env, opts));
     let base = env.saved_words.len();
     env.saved_words.push(reason);
     env.saved_words.push(args_list);
@@ -2387,22 +2385,14 @@ fn raise_caller_error_with_args(
         let third = if is_none_atom { caller_ar } else { args_reloc };
         env.saved_words.push(rest);
         env.saved_words.push(third);
-        let merged_info = if extra_opts.is_none() || opts_reloc.is_nil() {
+        // `erts_build_mfa_item`: the location comes first, then `{error_info, Map}`.
+        let merged_info = if extra_opts.is_none() {
             caller_info
-        } else if let Some(mut items) = unpack_proper_list(env.heap, opts_reloc) {
-            let items_base = env.saved_words.len();
-            env.saved_words.push(caller_info);
-            env.saved_words.extend_from_slice(&items);
-            let mut acc = env.saved_words[items_base];
-            for idx in (0..items.len()).rev() {
-                let elem = env.saved_words[items_base + 1 + idx];
-                acc = alloc_cons_gc(env, elem, acc);
-            }
-            items.clear();
-            env.saved_words.truncate(items_base);
-            acc
         } else {
-            opts_reloc
+            env.saved_words.push(caller_info);
+            let tail = alloc_cons_gc(env, opts_reloc, RawWord::nil());
+            let caller_info = env.saved_words.pop().unwrap_or(caller_info);
+            append_to_list(env, caller_info, tail)
         };
         let third_reloc = env.saved_words.pop().unwrap_or(third);
         let top = alloc_tuple_gc(env, &[m, f, third_reloc, merged_info]);
@@ -2414,6 +2404,53 @@ fn raise_caller_error_with_args(
     let reason_reloc = env.saved_words.pop().unwrap_or(reason);
     debug_assert_eq!(env.saved_words.len(), base);
     raise_or_unwind(env, pc, reds, ATOM_ERROR, reason_reloc, Some(final_frames))
+}
+
+/// The `{error_info, Map}` tuple `error/3` keeps from its options (`error_3`), or
+/// `None` when the options fall back to `error/2`.
+fn error_info_option(env: &InterpTurnEnv<'_, '_>, opts: RawWord) -> Option<RawWord> {
+    let error_info = env.atoms?.intern("error_info");
+    let mut kept = None;
+    for item in unpack_proper_list(env.heap, opts)? {
+        if item.tag() != TAG_TUPLE {
+            return None;
+        }
+        let value = env
+            .heap
+            .with_turn_read(item, |read, bw| {
+                if read.tuple_arity(bw)? != 2
+                    || read.tuple_element_1based(bw, 1)?.raw() != RawWord::atom(error_info)
+                {
+                    return None;
+                }
+                Some(read.tuple_element_1based(bw, 2)?.raw())
+            })
+            .flatten()?;
+        if !eval_type_test(env.heap, TypeTestKind::Map, value) {
+            return None;
+        }
+        kept = Some(item);
+    }
+    kept
+}
+
+/// `front ++ tail` for a proper list `front`, rooting `tail` across allocation.
+fn append_to_list(env: &mut InterpTurnEnv<'_, '_>, front: RawWord, tail: RawWord) -> RawWord {
+    let Some(items) = unpack_proper_list(env.heap, front) else {
+        return tail;
+    };
+    let base = env.saved_words.len();
+    env.saved_words.extend_from_slice(&items);
+    env.saved_words.push(tail);
+    let mut acc = tail;
+    for idx in (0..items.len()).rev() {
+        env.saved_words[base + items.len()] = acc;
+        let elem = env.saved_words[base + idx];
+        let rest = env.saved_words[base + items.len()];
+        acc = alloc_cons_gc(env, elem, rest);
+    }
+    env.saved_words.truncate(base);
+    acc
 }
 
 pub fn raise_func_info_clause(
@@ -2573,6 +2610,26 @@ fn build_raw_trace_tuple(env: &mut InterpTurnEnv<'_, '_>, pc: usize, class_atom:
     build_raw_trace_tuple_capped(env, pc, class_atom, max_frames)
 }
 
+/// The `{file, ...}, {line, ...}` source of a stack frame. OTP embeds its preloaded
+/// modules without their `Line` chunk (`beam_strip` in `erts/emulator/utils/make_preload`),
+/// so frames in them carry no location.
+fn frame_location(
+    atoms: Option<&AtomTable>,
+    module: &CodeModule,
+    pc: u32,
+    func_info_pc: u32,
+) -> Option<(String, u32)> {
+    let preloaded = atoms
+        .and_then(|a| a.resolve(module.name_atom))
+        .is_some_and(|name| is_preloaded_module_name(&name));
+    if preloaded {
+        return None;
+    }
+    module
+        .location_at_pc(pc, func_info_pc)
+        .map(|(file, line)| (file.to_owned(), line))
+}
+
 fn build_raw_trace_tuple_capped(
     env: &mut InterpTurnEnv<'_, '_>,
     pc: usize,
@@ -2584,10 +2641,7 @@ fn build_raw_trace_tuple_capped(
     if max_frames > 0
         && let Some(f) = env.module.function_containing_pc(pc as u32)
     {
-        let loc = env
-            .module
-            .location_at_pc(pc as u32, f.func_info_pc)
-            .map(|(file, line)| (file.to_owned(), line));
+        let loc = frame_location(env.atoms, env.module, pc as u32, f.func_info_pc);
         mfas.push((env.module.name_atom, f.fun_atom, f.arity, loc));
     }
     for frame in env.call_frames.iter().rev() {
@@ -2601,9 +2655,7 @@ fn build_raw_trace_tuple_capped(
                 .unwrap_or(env.module);
             let call_pc = frame.ret_pc.saturating_sub(1);
             if let Some(f) = caller_mod.function_containing_pc(call_pc) {
-                let loc = caller_mod
-                    .location_at_pc(call_pc, f.func_info_pc)
-                    .map(|(file, line)| (file.to_owned(), line));
+                let loc = frame_location(env.atoms, caller_mod, call_pc, f.func_info_pc);
                 mfas.push((caller_mod.name_atom, f.fun_atom, f.arity, loc));
             }
         }

@@ -394,6 +394,9 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     // counts, asynchronous replies, paused timers, and exit cleanup.
     // Source: sources/process_suspend_resume.erl.
     "process_suspend_resume",
+    // `error/2,3` option handling and top-frame location, including the
+    // line-less preloaded `erlang` wrappers. Source: sources/error_info_frames.erl.
+    "error_info_frames",
     // `max_heap_size` charges an on-heap mailbox the way OTP does: queued words
     // count once in young usage, and the check adds the prospective new heap
     // block on top, so a parked receiver dies once roughly twice its queued
