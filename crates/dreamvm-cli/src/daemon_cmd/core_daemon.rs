@@ -181,21 +181,33 @@ fn run_core_node_inner(
 
     let tokio_handle = runtime.handle().clone();
     let daemon = !launch_state.erlexec_prepared;
-    let _operator_signals = match vm.os_signals() {
+    let break_mode = parse_effective_vm_flags(&args, effective_vm_args)?
+        .0
+        .break_mode;
+    let (_operator_signals, _break_handler) = match vm.os_signals() {
         Some(owner) => {
             set_otp_boot_dispositions(owner, daemon)?;
             if daemon {
-                trap_daemon_operator_signals(
+                let traps = trap_daemon_operator_signals(
                     owner,
                     config.crashdump.path.clone(),
                     config.crashdump.dump_seconds,
                     config.crashdump.format,
-                )
+                );
+                (traps, None)
             } else {
-                Vec::new()
+                let vm_view = break_handler::BreakVm {
+                    dir: Arc::clone(vm.dir()),
+                    atoms: Arc::clone(vm.atoms()),
+                    code: vm.code_server(),
+                };
+                (
+                    Vec::new(),
+                    break_handler::install(owner, break_mode, vm_view),
+                )
             }
         }
-        None => Vec::new(),
+        None => (Vec::new(), None),
     };
 
     let mut dist_rt: Option<CoreDistributionRuntime> = None;
@@ -550,8 +562,10 @@ fn run_core_node_inner(
 
     // 9. Steady-state serve loop until `erlang:halt` / `init:stop` or `SIGTERM` / `SIGINT`.
     let stop_flag = Arc::new(AtomicBool::new(false));
+    // The erl launchers' SIGINT belongs to the break handler.
     let interrupt = vm
         .os_signals()
+        .filter(|_| daemon)
         .and_then(|owner| trap_interrupt(owner, &stop_flag, vm.dir()));
     set_undelivered_sigterm(if daemon {
         UndeliveredSigterm::Stop {

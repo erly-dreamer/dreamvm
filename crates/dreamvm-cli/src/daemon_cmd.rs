@@ -91,6 +91,7 @@ macro_rules! daemon_enote {
     };
 }
 
+mod break_handler;
 mod config;
 mod cookie;
 mod core_daemon;

@@ -1400,6 +1400,7 @@ dependencies = [
  "criterion",
  "dreamvm",
  "dreamvm-alloc",
+ "dreamvm-bif-erlang",
  "dreamvm-bif-inet",
  "dreamvm-bif-pg",
  "dreamvm-boot-image",
