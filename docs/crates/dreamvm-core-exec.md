@@ -35,7 +35,10 @@ execution across all five polyglot Rust process homes (`polyglot`) with
 - **Five same-PID polyglot Rust process homes (`polyglot`).** Polls and
   schedules `AsyncFutureHome`, `ThreadTierPool` (`ThreadCtx`), `FiberCoroutine`,
   `TypedGenServer` (`ServiceHome`), and `Node::with_process` (`ScopedProcessCtx`)
-  actors alongside `.beam` processes with `FlightRing` observability.
+  actors alongside `.beam` processes with `FlightRing` observability. Their
+  link, monitor, and exit effects go through one `push_process_effect`, and
+  `process_flag(trap_exit, _)` publishes the new flag to the pid slot at once,
+  so a Rust home resuming in the same turn sees it.
 - **Tracing, causal `seq_trace`, and process registry (`trace_ops`).** Implements
   `erlang:trace/3`, `erlang:trace_pattern/2,3`, `erlang:trace_info/2`,
   `erlang:seq_trace/2`, `erlang:seq_trace_info/1`, `erlang:seq_trace_print/1,2`,

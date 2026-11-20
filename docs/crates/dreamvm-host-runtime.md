@@ -259,32 +259,31 @@ Rust task or thread
     -> detached reply
 ```
 
-Calls and sends to an existing process follow this path in both feature modes.
-They do not require an interpreter. A call installs its server monitor before
-delivering the request. This applies to local pids and names and, on a named VM,
-remote pids and `{Name, Node}` destinations. An absent process returns
-`CallError::ServerDown(noproc)` promptly; if the server exits during the call,
-the error retains its exact BEAM reason as an `OwnedTerm`; connection loss
-returns `ServerDown(noconnection)`. Reply, exit, timeout, and cancellation
-consume the same alias registration, so only one terminal outcome wins and a
-late reply is dropped. Remote reply or cancellation also retires the
-connection-owned monitor. With `beam` enabled, `Node::eval` and
-`Node::eval_terms` add a different final leg: the BEAM scheduler creates a
-transient process and runs the requested MFA through the interpreter. The
-owned-term form accepts heterogeneous arguments and leaves the reply detached
-instead of decoding it. `Node::eval_selected_sources_blocking` accepts a
-heterogeneous batch of selected encode sources and returns the exact owned
-result. In the selected composition, typed arguments cross the
-off-thread boundary as exact `Send` Rust sources, and owned arguments remain
-canonical owners. Return, raise, and resource-limit completions arrive through
-the typed eval channel without parsing an intermediate reply tuple. Global and
-`via` destination resolution also uses BEAM eval; those destinations are
-absent from the native-only API. Dynamic module and function strings are
-validated as BEAM atoms before dispatch. Invalid names return a typed
-`EvalError` with the canonical atom error as its source.
-Callers that already hold the canonical `erly_symbols::Mfa` use the matching
-`*_mfa` methods. Those methods reuse the target atoms and reject an argument
-count that does not match its arity before dispatch.
+Calls and sends follow OTP's observable rules in both feature modes; they do
+not need an interpreter. `Node::call` and `call_blocking` take any
+`IntoNodeDest` and one deadline that covers destination resolution, delivery,
+and the reply. The call monitors the server before sending
+`{'$gen_call', {Pid, [alias | Mref]}, Request}`, and the reply must echo that
+exact tag. An absent server ends the call with `CallError::ServerDown(noproc)`,
+like `gen:call/4`; a server that exits first returns its exact exit reason as
+an `OwnedTerm`. A process that calls itself gets `CallError::CallingSelf`.
+
+`Node::send` and `cast` follow `erlang:send/2`: a message to a dead pid is
+dropped and the send succeeds, while a send to an unregistered name fails with
+`SendError::NotRegistered`, the `badarg` of `Name ! Msg`. Casts send
+`{'$gen_cast', Msg}`. A send waits at most `RESOLVE_TIMEOUT` for a `global` or
+`via` lookup.
+
+With `beam` enabled, `Node::eval` runs the requested MFA in a transient
+process. Dynamic module and function strings are validated as atoms before
+dispatch. `EvalError::Raised` keeps the exception class and the exact reason
+term. `EvalError::Timeout` comes only from the eval deadline: a callee that
+raises `exit(timeout)` is a `Raised` exit. `EvalError::Undef` names the
+evaluated function only when it is neither a BIF nor exported; an `undef`
+raised deeper in the callee stays `Raised`. Context `apply` and `apply_caught`
+report the same `EvalError`. Callers that already hold an `erly_symbols::Mfa`
+use the matching `*_mfa` methods, which reject an argument count that does not
+match its arity before dispatch.
 
 Hosted gen_servers retain canonical `OwnedTerm` messages through their
 pending-message trackers and consume `OpenGenServerDelivery` directly in the
@@ -321,127 +320,66 @@ its ordinary provenance checks. A successful send confirms ingress acceptance; d
 and delivery occur in the owning scheduler. A terminal VM reports `VmStopped`,
 and a process handle from another VM reports `SendError::Destination`.
 
-Malformed call and eval envelopes remain inspectable:
-`CallError::InvalidReply` and `EvalError::InvalidReply` carry the complete
-detached reply. Likewise, `ResolveError::NotPid` retains a registry's canonical
-module `Atom` and its non-pid `whereis_name/1` result; `ResolveError::Eval`
-keeps the same module identity beside the eval failure. Display implementations
-summarize these values, but application code can use the atom or decode the
-original `OwnedTerm` without parsing text.
+Replies that do not decode stay inspectable. `CallError::Decode` and
+`EvalError::Decode` keep the complete reply as an `OwnedTerm` beside the shape
+error. `CallError::DecodeRejected` is the same for a reply whose shape matched
+but whose resource handle was rejected. `ResolveError::NotPid` keeps the
+registry module and its non-pid `whereis_name/1` result (`undefined` when the
+name is free). `ResolveError::Eval` keeps the module beside the eval failure.
 
-Typed result conversion also retains that exact detached source. `CallError`'s
-and `EvalError`'s `Decode` variants carry it beside the shape error, while
-`DecodeRejected` carries it beside projection or storage refusal. Retained
-`OwnedTerm` fields share the source backing when they retain a compound
-child; even a small compound child can keep large sibling payloads and
-resources alive until its last owner is dropped. Inline integers and atoms
-remain portable and do not keep the shared backing alive.
+`Node::multi_call` and `multi_call_blocking` call each destination
+concurrently under one shared deadline and return one `MultiCallOutcome` per
+input destination, in input order. A failure affects only its own outcome.
+Unlike `gen_server:multi_call/4`, which takes one name on many nodes, each
+destination is independent.
 
-Selected resolution distinguishes a semantic non-pid reply from local result
-projection or capacity failure. `ResolveError::ResultUnavailable` returns the
-exact unconsumed result for the latter. A successfully decoded pid is not
-routed until its source owner has been retired under containment;
-`ResultRetirementIncident` reports the otherwise impossible destructor
-incident without publishing a destination.
+`NodeDest` names a destination the way `gen_server:call/2` does: a
+`ProcessHandle`, a local name, `{Name, Node}`, `{global, Name}`, or
+`{via, Module, Name}`. Its representation is private behind constructors and
+`as_*` accessors. `global` and `via` resolve through `Module:whereis_name/1` on
+each use, as `gen:call/4` does, so they need `beam`. Without distribution,
+`{Name, Node}` for another node fails with
+`NodeDestError::RemoteUnsupported`. A handle from another VM fails with
+`NodeDestError::ForeignProcessHandle` instead of being routed by pid value.
 
-`Node::multi_call` and `multi_call_blocking` encode the request once and return
-one `MultiCallOutcome` per input destination, in input order. Each outcome keeps
-either the decoded reply or the complete `CallError`; partial success never
-reduces resolution, destination, timeout, shutdown, invalid-reply, or decoding
-failures to an unexplained destination. One deadline covers the complete
-fan-out. The blocking form runs `global` and `via` lookup through its blocking
-BEAM runner under that same deadline, so both forms accept the same destination
-set and retain lookup failures as `CallError::Resolve`. In the selected
-composition, its indexed one-shot routes move exact owned replies and exit
-reasons into the gather channel. Arrival order never changes input order, and
-neither terminal is cloned or reconstructed through the legacy term family.
+`ProcessHandle` holds a pid and the `Node` that created it; it is an address,
+not an owning join handle, so dropping it does not stop the process.
+`Node::try_assume_pid_scope` turns a local pid that arrived in a message into
+a handle without a liveness check. It refuses a pid of another node or
+incarnation with `PidScopeError::NotLocal`. `ProcessHandle::wait` monitors the
+process and returns its exact exit reason, or `noproc` when it is already
+gone. The untimed form waits until the exit or a VM stop;
+`wait_timeout` returns `WaitError::Timeout` and leaves the process running.
 
-`NodeDest::global` and `NodeDest::via` accept a
-completed `SemanticTermDocument`; an `Atom` converts directly for the
-common registry-name case. An open-ended selected `OwnedTerm` must first pass
-through `SemanticTermDocumentSession`, whose bounded projection keeps
-the exact owner on pending, capacity, and failure outcomes. This deliberate
-pre-1.0 contract avoids a second raw or resident term
-authority.
+`Node::intern_atom` creates a runtime-selected atom through the VM's atom
+table and its configured limit. It returns `AtomInternError::NameTooLong`
+beyond 255 characters, `TableFull` at the limit, and `VmStopped` after
+shutdown. Fixed protocol names use `Atom::known`. `Node::make_ref` mints a
+local reference from the kernel allocator that monitors and timers use, and
+returns `ReferenceMintError::VmStopped` after shutdown. BEAM `make_ref/0` and
+NIF references currently draw from separate counters that can overlap after
+about a million BEAM references; one shared allocator is tracked as a kernel
+fix.
 
-`NodeDest` keeps its representation private and exposes typed `as_*` accessors
-for process, local-name, named-node, global, and via forms. Destinations compare
-and hash by their complete address and exact BEAM name value, so a multi-call
-result can be matched or indexed by its original input. Selected map names are
-insertion-order independent. Process destinations retain the handle's VM
-scope; equal raw pids from independent VMs are different keys. `CallError`,
-`SendError`, `ResolveError`, and `EvalError` remain definition-available in
-both feature modes; a native-only runtime does not produce their
-resolution/evaluation arms and still avoids the BEAM dependency graph.
+Async and thread contexts expose the process effects of the `erlang` BIFs:
+`link`, `unlink`, `exit`, `monitor` (returning a `ProcessMonitor` whose
+reference arrives in `Delivery::Down`), `demonitor`, `send_after`,
+`start_timer`, `cancel_timer`, and `read_timer`, all reporting
+`ProcessEffectError`. `link` to a gone local pid fails with `NoProcess` unless
+the process traps exits, in which case it receives `{'EXIT', Pid, noproc}`,
+matching `link/1`. A monitor of a gone pid delivers an immediate `noproc`
+`DOWN`, and `exit(Pid, kill)` cannot be trapped. Links, monitors, and exits
+travel in the same queue as the context's sends, as one core-actor
+`ProcessEffect`, so a send followed by an exit arrives in that order.
+`try_recv` returns the next delivered message or `TryRecvError::{Empty,
+Closed}` without waiting.
 
-`ProcessHandle` retains the exact DREAM pid and the `Node` that created it,
-with `pid()` borrowing that exact identity and `erly_pid()` explicitly
-projecting a canonical value for protocols and diagnostics. This
-prevents equal pid values from independent local VMs being routed through the
-wrong resident authority. A handle returned by a successful DREAM spawn also
-keeps private, non-owning proof of that live generation for spawn-time linking.
-`Node::try_assume_pid_scope` explicitly imports a raw pid through this node's
-identity domain; it does not check liveness or reachability and creates an
-address-only handle that cannot authorize a lifecycle link. Equality, hashing,
-routing, summaries, and waits use the retained
-identity rather than comparing node-name text. Clones are the same key while
-colliding pids from separate VMs remain distinct. A VM can acquire its public
-distribution name after local handles were minted under `nonode@nohost`; those
-handles remain local and their canonical projection follows the live public
-identity. Calls, casts, bare sends, and lifecycle waits are available through
-the handle.
-`ProcessHandle::wait` returns the exact BEAM monitor reason;
-ordinary host threads can wait indefinitely or apply one deadline to monitor
-registration and exit observation. The handle is an address rather than an
-owning join handle: dropping it does not stop the process, and waiting after the
-process has gone returns `noproc`. Local and remote waits use the same monitor
-contract. In the selected term-kernel composition, the monitored completion
-route moves its exact `OwnedTerm` reason, or an unexpected ordinary completion,
-directly into the public wait result. It does not rebuild either terminal
-through a legacy term. Casts and sends share destination resolution and bounded
-ingress; only the cast's standard `'$gen_cast'` envelope differs. Generic
-`Node` and `ProcessHandle` send and cast payloads in that selected composition
-must implement `Encode + Send + 'static`. A process handle moves the payload
-once to its node, which remains the only authority that constructs the semantic
-source or gen-cast envelope.
-
-Encoding a `ProcessHandle` or `SupervisorHandle` passes its
-provenance-preserving `dreamvm_term::Pid` to the term provider. BEAM code sees
-the canonical pid value, while the selected provider retains the provenance
-inside that pid for identity admission. The separate `Node` and VM routing
-scope, generation and link witness, and supervisor control channel remain
-host-side authorities and never enter the encoded message.
-
-`Node` itself has the same value-like identity contract for its VM scope.
-Clones compare and hash equally; handles into independent VMs remain distinct,
-including when both VMs use the same BEAM node name. `Node::name` returns the
-VM's live canonical `NodeName`: `nonode@nohost` for an ordinary local runtime,
-or the name established by its distribution service before embedded startup returns.
-Its debug output shows that same name without exposing the private ingress
-identity.
-
-That scope is backed by the scheduler-supplied `VmIdentityDomain`, the same
-opaque identity used by resident storage, standalone process tables, port
-tables, reply capabilities, and live-node views. It no longer derives identity
-from the address of the eval pending registry.
-
-Dynamic atom names use the same ownership boundary. `Node::intern_atom`
-admits a runtime-selected name through that VM's atom table and returns the
-canonical `erly_symbols::Atom`. Fixed protocol names continue to use
-`Atom::known`. `AtomInternError::VmStopped` rejects handles retained after the
-VM closes its ingress. Its `Rejected` variant retains `AtomTableError` for the
-255-character limit, the VM's configured quota, and aggregate process-wide
-immediate-atom exhaustion. A call already racing shutdown may complete when it
-observes an open ingress, matching the other `Node` operations.
-
-`Node::make_ref` is the corresponding VM-sensitive retained constructor. It
-draws from the same process-wide reference counter as monitors, timers, and
-BEAM `make_ref/0`, mints through this node's exact identity domain, and returns
-a provenance-bearing `dreamvm_term::Ref`. The reference is cloneable across
-tasks and implements the typed codec without first becoming an `OwnedTerm`.
-It rejects a closed ingress or terminal identity domain with
-`ReferenceMintError::VmStopped`. No public environment, saved-term generation,
-or parallel VM-ownership token is introduced.
+`SpecError` reports a supervisor spec that OTP's `supervisor` would reject,
+checked in `supervisor.erl` order: a zero restart period, a significant child
+under `auto_shutdown => never`, a significant permanent child, and a
+duplicate child id. `SupervisorSpec::validate` runs the same checks before a
+spawn. The supervisor validates after registering its name and releases the
+name on rejection, as OTP's `init` does.
 
 ### State scope
 

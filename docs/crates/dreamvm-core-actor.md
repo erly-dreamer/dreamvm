@@ -41,6 +41,11 @@ heap, and one causal message/monitor/link/alias contract.
   `AliasReply`, `Link`, `Unlink`, `Monitor`, `Demonitor`, `Down`, and `Exit`
   signals in FIFO causal order (converting exits into `{'EXIT', From, Reason}`
   tuples when `trap_exit` is enabled).
+- **Rust home process effects (`homes::ProcessEffect`).** Async, thread, and
+  scoped homes queue `Link`, `Unlink`, `Monitor`, `Demonitor`, and `Exit` as
+  one `ProcessEffect` in the same channel as their sends, so signals from one
+  process keep OTP's order. `ProcessEffect::record` updates the sender's own
+  link and outbound-monitor sets; each driver then sends the signal.
 - **Process limit (`ProcessLimit`).** The directory owns the `+P` table size
   with OTP's validation, power-of-two rounding, and `process_limit` /
   `process_count` reporting. `try_reserve_pid_round_robin` is the only
