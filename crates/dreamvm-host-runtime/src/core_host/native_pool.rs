@@ -143,7 +143,8 @@ impl NativeShardState {
                 if let ExecutionHome::RustFuture(fh) = &mut actor.exec.home {
                     fh.notify_timer_fired();
                 }
-                actor.hot.status = ActorStatus::Runnable;
+                // A suspended process stays held; it runs once resumed.
+                actor.wake_from_park();
             }
         }
         let mut reuse = expired;
@@ -191,7 +192,7 @@ impl NativeShardState {
             for sig in signals {
                 if let Some(Some(actor)) = self.slots.get_mut(slot_idx) {
                     if matches!(sig, SignalEnvelope::PollHome) {
-                        actor.hot.status = ActorStatus::Runnable;
+                        actor.wake_from_park();
                         continue;
                     }
                     match fold_signal_into_actor(actor, sig, &self.dir, &mut self.timer_wheel) {
@@ -202,7 +203,7 @@ impl NativeShardState {
                                     ExecutionHome::RustFuture(_) | ExecutionHome::RustThread(_)
                                 )
                             {
-                                actor.hot.status = ActorStatus::Runnable;
+                                actor.wake_from_park();
                             }
                         }
                         SignalFoldResult::Terminate { reason } => {
@@ -1345,5 +1346,95 @@ impl NativeActorPool {
 impl Drop for NativeActorPool {
     fn drop(&mut self) {
         self.shutdown_and_join();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use dreamvm_core_actor::{SignalEnvelope, SuspendSignal};
+    use dreamvm_nif::core_codec::OwnedTerm;
+
+    use crate::{Delivery, ProcessHandle, ProcessSpec, Vm, VmConfig, atom};
+
+    const TIMEOUT: Duration = Duration::from_secs(5);
+
+    /// Sends `step` from `suspender` to `target`, as `suspend_process/1`
+    /// and `resume_process/1` do.
+    fn suspend_step(vm: &Vm, target: &ProcessHandle, step: SuspendSignal) {
+        let dir = &vm.node().core().inner.dir;
+        assert!(dir.send_signal(target.raw_pid(), SignalEnvelope::Suspend(step)));
+    }
+
+    /// A suspended native process holds its mail until it is resumed, in every
+    /// home that the pool wakes on signals and timers.
+    #[test]
+    fn a_suspended_native_process_stays_held_until_resumed() {
+        let vm = Vm::start_blocking(VmConfig::new().native_only()).expect("Rust-only VM");
+        let node = vm.node();
+        let suspender = node
+            .spawn_process_blocking(ProcessSpec::thread(|mut ctx| {
+                ctx.ready();
+                let _ = ctx.recv::<OwnedTerm>();
+                Ok(())
+            }))
+            .expect("suspender");
+        let (tx, rx) = mpsc::channel();
+        let thread_tx = tx.clone();
+        let thread = node
+            .spawn_process_blocking(ProcessSpec::thread(move |mut ctx| {
+                ctx.ready();
+                while let Some(Delivery::Info(msg)) = ctx.recv::<OwnedTerm>() {
+                    let _ = thread_tx.send(("thread", msg.as_atom()));
+                }
+                Ok(())
+            }))
+            .expect("thread home");
+        let fiber_tx = tx.clone();
+        let fiber = node
+            .spawn_process_blocking(ProcessSpec::fiber(move |fiber| {
+                loop {
+                    if let Delivery::Info(msg) = fiber.recv::<OwnedTerm>() {
+                        let _ = fiber_tx.send(("fiber", msg.as_atom()));
+                    }
+                }
+            }))
+            .expect("fiber home");
+        let async_home = node
+            .spawn_process_blocking(ProcessSpec::async_task(move |mut ctx| async move {
+                ctx.ready();
+                while let Some(Delivery::Info(msg)) = ctx.recv::<OwnedTerm>().await {
+                    let _ = tx.send(("async", msg.as_atom()));
+                }
+                Ok(())
+            }))
+            .expect("async home");
+
+        let by = suspender.raw_pid();
+        for home in [&thread, &fiber, &async_home] {
+            suspend_step(&vm, home, SuspendSignal::Monitor { suspender: by });
+            home.send_blocking(atom("held")).expect("send");
+        }
+        assert!(
+            rx.recv_timeout(Duration::from_millis(200)).is_err(),
+            "no suspended home runs"
+        );
+        for home in [&thread, &fiber, &async_home] {
+            suspend_step(&vm, home, SuspendSignal::Demonitor { suspender: by });
+        }
+        let mut released: Vec<_> = (0..3)
+            .map(|_| rx.recv_timeout(TIMEOUT).expect("released"))
+            .collect();
+        released.sort_by_key(|(home, _)| *home);
+        assert_eq!(
+            released,
+            [
+                ("async", Some(atom("held"))),
+                ("fiber", Some(atom("held"))),
+                ("thread", Some(atom("held"))),
+            ]
+        );
     }
 }
