@@ -1092,14 +1092,117 @@ pub fn try_eval_kernel_bif<'code>(
                 y_cap,
             ))
         }
-        ("link", 1 | 2) => Some(eval_link_bif(env, kctx, pc, *reds, arity)),
-        ("resume_process", 1) => Some(eval_resume_process_bif(env, kctx, pc, *reds)),
+        ("link", 1) => {
+            let target = env.regs[0];
+            if target.as_port().is_some() {
+                let res = kctx
+                    .dir
+                    .subsystems()
+                    .map_or(Err(ATOM_BADARG), |s| s.link_port(target, env.self_pid));
+                return match res {
+                    Ok(()) => {
+                        // `link/1` records the port on the caller's side immediately; the
+                        // `Link` signal the port host sends is idempotent.
+                        if !kctx.links.contains(&target) {
+                            kctx.links.push(target);
+                        }
+                        Some(Ok(RawWord::atom(ATOM_TRUE)))
+                    }
+                    // A closed port: a trapping caller gets its own `{'EXIT', Port, noproc}`.
+                    Err(err_a) if err_a == kctx.dir.atom_noproc && *kctx.trap_exit => {
+                        let tup = alloc_tuple_gc(
+                            env,
+                            &[
+                                RawWord::atom(dreamvm_core_word::ATOM_EXIT_UPPER),
+                                target,
+                                RawWord::atom(err_a),
+                            ],
+                        );
+                        env.mailbox.push_back(tup);
+                        Some(Ok(RawWord::atom(ATOM_TRUE)))
+                    }
+                    Err(err_a) => {
+                        let erl_a = env.atoms.map_or(0, |a| a.intern("erlang"));
+                        let lnk_a = env.atoms.map_or(0, |a| a.intern("link"));
+                        Some(Err(raise_bif_error_with_frame(
+                            env,
+                            pc,
+                            *reds,
+                            RawWord::atom(err_a),
+                            erl_a,
+                            lnk_a,
+                            &[target],
+                            Some("erl_erts_errors"),
+                        )))
+                    }
+                };
+            }
+            if external_id_kind_of(env.heap, target)
+                == Some(dreamvm_core_heap::etf_wire::EXT_KIND_PID)
+            {
+                if let (Some(subs), Some(atoms)) = (kctx.dir.subsystems(), env.atoms)
+                    && let Err(err_a) = subs.dist_link_remote(
+                        env.self_pid,
+                        target,
+                        *kctx.trap_exit,
+                        env.heap,
+                        atoms,
+                    )
+                {
+                    return Some(Err(raise_beam_error(
+                        env,
+                        pc,
+                        *reds,
+                        ATOM_ERROR,
+                        RawWord::atom(err_a),
+                    )));
+                }
+                return Some(Ok(RawWord::atom(ATOM_TRUE)));
+            }
+            if target.as_pid().is_none() {
+                let erl_a = env.atoms.map_or(0, |a| a.intern("erlang"));
+                let lnk_a = env.atoms.map_or(0, |a| a.intern("link"));
+                return Some(Err(raise_bif_error_with_frame(
+                    env,
+                    pc,
+                    *reds,
+                    RawWord::atom(ATOM_BADARG),
+                    erl_a,
+                    lnk_a,
+                    &[target],
+                    Some("erl_erts_errors"),
+                )));
+            }
+            if target != env.self_pid {
+                if !kctx.dir.is_alive(target) && !*kctx.trap_exit {
+                    let erl_a = env.atoms.map_or(0, |a| a.intern("erlang"));
+                    let lnk_a = env.atoms.map_or(0, |a| a.intern("link"));
+                    return Some(Err(raise_bif_error_with_frame(
+                        env,
+                        pc,
+                        *reds,
+                        RawWord::atom(kctx.dir.atom_noproc),
+                        erl_a,
+                        lnk_a,
+                        &[target],
+                        Some("erl_erts_errors"),
+                    )));
+                }
+                if !kctx.links.contains(&target) {
+                    kctx.links.push(target);
+                }
+                crate::trace_ops::emit_proc_trace_event(env, kctx, "link", target);
+                kctx.events.push(KernelTurnEvent::Link { target });
+            }
+            Some(Ok(RawWord::atom(ATOM_TRUE)))
+        }
         ("unlink", 1) => {
             let target = env.regs[0];
             if target.as_port().is_some() {
                 if let Some(subs) = kctx.dir.subsystems() {
                     let _ = subs.unlink_port(target, env.self_pid);
                 }
+                kctx.links.retain(|&w| w != target);
                 return Some(Ok(RawWord::atom(ATOM_TRUE)));
             }
             if external_id_kind_of(env.heap, target)

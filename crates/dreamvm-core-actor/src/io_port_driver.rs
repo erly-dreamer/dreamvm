@@ -2340,17 +2340,14 @@ impl PortTable {
         if pid.as_pid().is_none() {
             return Err(PortError::BadArg);
         }
+        // A closed port sends no signal: the `link/1` BIF raises `noproc`, or hands a trapping
+        // caller its own `{'EXIT', Port, noproc}`.
         let Some(slot) = self.slot_arc(local_id) else {
-            host.deliver_port_link(pid, port);
-            host.deliver_port_exit(pid, port, self.atom_noproc);
             return Err(PortError::NoProc);
         };
         {
             let mut inner = lock_mutex(&slot.inner);
-            if !inner.alive || inner.generation != generation {
-                drop(inner);
-                host.deliver_port_link(pid, port);
-                host.deliver_port_exit(pid, port, self.atom_noproc);
+            if !inner.alive || inner.sched_home != sched_home || inner.generation != generation {
                 return Err(PortError::NoProc);
             }
             if !inner.links.contains(&pid.0) {

@@ -1089,29 +1089,24 @@ fn io_port_driver_end_to_end_actor_signal_fold_down_ref_flush_links_and_exit_otp
     assert_eq!(term_reason.as_atom(), Some(atom_boom));
 
     // -------------------------------------------------------------------------
-    // 4. Dead-port `link_port(dead_port, ...)` delivers `{'EXIT', Port, noproc}`
-    //    when `trap_exit = true` and terminates when `trap_exit = false`!
+    // 4. Dead-port `link_port(dead_port, ...)` answers `NoProc` and sends no signal;
+    //    the `link/1` BIF raises `noproc` or hands a trapping caller its own EXIT.
     // -------------------------------------------------------------------------
     assert_eq!(
         table.link_port(p5, owner_pid, &host),
         Err(PortError::NoProc)
     );
     assert!(drain_and_fold_signals(&mut owner_actor, &dir, &mut wheel).is_none());
-    let dead_link_msg = owner_actor
-        .exec
-        .mailbox
-        .pop_front(
-            &mut owner_actor.hot.msg_head,
-            &mut owner_actor.hot.save_cursor,
-        )
-        .expect("expected {'EXIT', DeadPort, noproc}");
-    assert_eq!(
-        read_tuple_words(&owner_actor, dead_link_msg),
-        vec![
-            RawWord::atom(ATOM_EXIT_UPPER),
-            p5,
-            RawWord::atom(atoms.noproc)
-        ]
+    assert!(
+        owner_actor
+            .exec
+            .mailbox
+            .pop_front(
+                &mut owner_actor.hot.msg_head,
+                &mut owner_actor.hot.save_cursor,
+            )
+            .is_none(),
+        "a dead-port link sends no signal"
     );
 
     let (_, worker2_pid, _) = dir.reserve_pid_on(1);
@@ -1120,9 +1115,7 @@ fn io_port_driver_end_to_end_actor_signal_fold_down_ref_flush_links_and_exit_otp
         table.link_port(p5, worker2_pid, &host),
         Err(PortError::NoProc)
     );
-    let noproc_term = drain_and_fold_signals(&mut worker2_actor, &dir, &mut wheel)
-        .expect("dead-port link must terminate non-trapping caller with noproc");
-    assert_eq!(noproc_term.as_atom(), Some(atoms.noproc));
+    assert!(drain_and_fold_signals(&mut worker2_actor, &dir, &mut wheel).is_none());
 
     // -------------------------------------------------------------------------
     // 5. `on_linked_process_exit`: OTP 29 `erts_deliver_port_exit` parity!

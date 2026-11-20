@@ -4422,10 +4422,10 @@ impl HostBeamSubsystems {
     fn map_port_err(&self, err: dreamvm_port::core_port_host::CorePortErr) -> u32 {
         use dreamvm_port::core_port_host::CorePortErr;
         match err {
-            CorePortErr::BadArg
-            | CorePortErr::NotOwner
-            | CorePortErr::Closed
-            | CorePortErr::NoProc => dreamvm_core_word::ATOM_BADARG,
+            CorePortErr::BadArg | CorePortErr::NotOwner | CorePortErr::Closed => {
+                dreamvm_core_word::ATOM_BADARG
+            }
+            CorePortErr::NoProc => self.atoms.intern("noproc"),
             CorePortErr::BadOpt => self.atoms.intern("badopt"),
             CorePortErr::SystemLimit => self.atoms.intern("system_limit"),
             CorePortErr::Io(io_err) => {
