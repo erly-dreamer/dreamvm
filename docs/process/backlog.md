@@ -84,6 +84,17 @@ Four ignored differentials against the pinned OTP name these divergences:
   `process_info(Pid, message_queue_data)` raises `badarg`
   (`off_heap_mailbox_matches_pinned_otp`).
 
+### Make process tracing deliver events, then trace to ports and sessions
+
+`erlang:trace(Pid, true, [send, 'receive', {tracer, Tracer}])` emits no
+`send`, `receive` or `procs` events on the core runtime even with a pid tracer,
+and a `trace` flag set on another process only takes effect when that process
+next runs. `trace:session_create/3` is undefined, so `dbg:tracer(port, _)`
+crashes. Writing a trace message to a tracer port is wired
+(`KernelTurnEvent::TraceDeliver` encodes the message and writes it to the port),
+and `trace_ip_drv` matches the pinned driver, but the two ignored tests in
+`dream_trace_ip_drv_diff` stay red until tracing itself works.
+
 ### Fix port tracing and spawn driver names
 
 `dream_port_trace_lifecycle_diff` compares port tracing against the pinned OTP

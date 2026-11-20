@@ -5946,13 +5946,17 @@ impl SchedulerShard {
                 );
             }
             KernelTurnEvent::TraceDeliver { tracer, payload } => {
-                self.route_signal(
-                    tracer,
-                    SignalEnvelope::Message {
-                        from: from_pid,
-                        payload,
-                    },
-                );
+                if tracer.as_port().is_some() {
+                    self.write_trace_to_port(tracer, from_pid, &payload);
+                } else {
+                    self.route_signal(
+                        tracer,
+                        SignalEnvelope::Message {
+                            from: from_pid,
+                            payload,
+                        },
+                    );
+                }
             }
             KernelTurnEvent::SetTrace {
                 target,
@@ -6083,6 +6087,35 @@ impl SchedulerShard {
 
     fn route_signal(&mut self, target_pid: RawWord, sig: SignalEnvelope) -> bool {
         self.dir.send_signal(target_pid, sig)
+    }
+
+    /// A trace message for a port tracer: the port driver's output callback receives the
+    /// message in external format (`erts_trace_*` with a port tracer writes `term_to_binary`).
+    fn write_trace_to_port(&self, port: RawWord, tracee: RawWord, payload: &DetachedTerm) {
+        let Some(subs) = self.dir.subsystems() else {
+            return;
+        };
+        let mut scratch = RegionOwner::with_capacity(16, 4);
+        let root = payload.materialize_into(&mut scratch);
+        let identity = self
+            .code_server
+            .local_vm_id
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let encoded = scratch.with_turn_read(root, |read, bw| {
+            dreamvm_core_heap::etf_wire::encode_etf_v131(
+                read,
+                bw.raw(),
+                &self.atoms,
+                &self.code_server.nodes,
+                &identity,
+                dreamvm_core_heap::etf_wire::EtfEncodeOpts::default(),
+            )
+        });
+        if let Some(Ok(bytes)) = encoded {
+            let _ = subs.port_command(port, tracee, &bytes, 0);
+        }
     }
 
     pub fn wake_on_load_waiters(&mut self, mod_atom: u32) {

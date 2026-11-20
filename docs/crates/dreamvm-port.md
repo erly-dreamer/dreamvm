@@ -6,7 +6,7 @@ Layer: 7
 
 `dreamvm-port` implements Erlang ports for DREAM: OS child processes, inherited
 file descriptors, stream/packet/line framing, and the built-in `ram_file_drv`
-driver.
+and `trace_ip_drv` drivers.
 
 Classic and modern network sockets live in
 [`dreamvm-bif-inet`](dreamvm-bif-inet.md). `dreamvm-port` owns generic OS port
@@ -21,7 +21,10 @@ execution and in-VM linked-in drivers over
 - **`CorePortHost` and `CorePortErr` (`core_port_host`)**:
   - Opens `{spawn, Command}` (`/bin/sh -c`), `{spawn_executable, Path}` (direct
     exec with `args`, `arg0`, `cd`, `env`, `use_stdio` / `nouse_stdio` fd `3`/`4`
-    mapping, and `stderr_to_stdout`), `{fd, In, Out}`, and `{spawn_driver, "ram_file_drv"}`.
+    mapping, and `stderr_to_stdout`), `{fd, In, Out}`, and the linked-in drivers
+    `ram_file_drv` and `trace_ip_drv` by `{spawn, Command}` or
+    `{spawn_driver, Name}`. A `{spawn, Command}` whose first word names a
+    linked-in driver opens that driver; the port's `name` is the whole command.
   - Runs non-blocking OS pipe readers and writers that frame output (`stream`,
     `{packet, 1 | 2 | 4}`, and `line` / `{line, Max}`) and deliver `{Port, {data, ...}}`,
     `{Port, eof}`, `{Port, {exit_status, N}}`, `{Port, closed}`, and port exit
@@ -38,6 +41,17 @@ execution and in-VM linked-in drivers over
     reply shapes expected by `lib/kernel/src/ram_file.erl`.
   - `prepare_command` reserves reply and buffer capacity before mutating flags,
     cursor, or file bytes.
+- **`TraceIpDriver` (`trace_ip`)**:
+  - Implements `runtime_tools`' `trace_ip_drv` (`dbg:trace_port(ip, Port)`). The
+    start command is `"trace_ip_drv <Port> <QueueSize> <Flags>"`; the driver
+    listens on TCP and sends each message written to the port to one client as
+    `<<Op:8, Size:32, Term/binary>>`, with `Op` 1 reporting dropped messages. The
+    bounded queue follows the C driver's ring and drop rule exactly, and
+    `port_control(Port, $p, [])` returns `<<0, ListenPort:16>>` as a binary.
+  - Invalid arguments, a flag above 3, a negative port or queue size, or a listen
+    port another `trace_ip_drv` port holds make `open_port` raise `error:einval`.
+  - The pinned OTP loads this driver through `erl_ddll`; DREAM links it in, so a
+    failed `erl_ddll:load_driver/2` is ignored as `dbg` already does.
 - **`OsReadFraming` (`read_framing`)**:
   - Fallibly prepares raw, 1/2/4-byte big-endian packet, and CRLF-aware
     `{eol | noeol, Line}` framed chunks from incremental OS reads.
@@ -56,6 +70,10 @@ and `dreamvm-core-actor`.
 - Unit tests in `src/ram_file.rs` and `src/read_framing.rs` cover `ram_file_drv`
   wire commands, signed 32-bit offset validation, reservation rollback, and
   packet/line framing boundaries.
+- `dream_ram_file_diff` and `dream_trace_ip_drv_diff` in `dreamvm-cli` compare both
+  linked-in drivers with the pinned OTP, including the raw `port_command/2`
+  protocol and the trace frames. The pinned `ram_file_drv` has no compress,
+  uncompress or uuencode commands (they are commented out in the C source).
 - `tests/core_port_e2e.rs` exercises live OS child processes, stdin/stdout
   framing, `exit_status`, `nouse_stdio` fd `3`/`4`, backpressure watermarks,
   owner-exit link/monitor teardown, and differential parity against the
