@@ -1861,6 +1861,43 @@ pub fn try_eval_kernel_bif<'code>(
             let alive = kctx.dir.subsystems().is_some_and(|s| s.dist_is_alive());
             Some(Ok(bool_word(alive)))
         }
+        // `setnode_2` (`dist.c`): a 32-bit creation, a node-name atom other than
+        // `nonode@nohost`, a node that is not alive and a registered `net_kernel`, or
+        // `badarg`. The remaining state names a node without any transport, which
+        // the native distribution owner does not model, so it is refused loudly.
+        ("setnode", 2) => {
+            let atoms = env.atoms?;
+            let (name_w, creation_w) = (env.regs[0], env.regs[1]);
+            let creation_ok = creation_w
+                .as_small()
+                .is_some_and(|c| u32::try_from(c).is_ok());
+            let name_ok = name_w.as_atom().is_some_and(|a| {
+                a != atoms.intern("nonode@nohost")
+                    && atoms.with_str(a, is_node_name).unwrap_or(false)
+            });
+            let alive = kctx.dir.subsystems().is_some_and(|s| s.dist_is_alive());
+            let has_net_kernel = kctx.dir.whereis_name(atoms.intern("net_kernel")).is_some();
+            let fun_atom = atoms.intern("setnode");
+            if !creation_ok || !name_ok || alive || !has_net_kernel {
+                return Some(Err(raise_bif_error_with_frame(
+                    env,
+                    pc,
+                    *reds,
+                    RawWord::atom(ATOM_BADARG),
+                    atoms.intern("erlang"),
+                    fun_atom,
+                    &[name_w, creation_w],
+                    Some("erl_erts_errors"),
+                )));
+            }
+            Some(Err(raise_beam_error(
+                env,
+                pc,
+                *reds,
+                ATOM_ERROR,
+                RawWord::atom(atoms.intern("notsup")),
+            )))
+        }
         ("nodes", 0..=2) => Some(eval_dist_nodes_bif(env, kctx, pc, *reds, arity)),
         ("disconnect_node", 1) => Some(eval_disconnect_node_bif(env, kctx, pc, *reds)),
         ("monitor_node", 2 | 3) => Some(eval_monitor_node_bif(env, kctx, pc, *reds, arity)),
@@ -3312,6 +3349,22 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
         }
         ("dynamic_node_name", 0) => Some(Ok(RawWord::atom(ATOM_FALSE))),
         _ => None,
+    }
+}
+
+/// `is_node_name` (`dist.c:815`): `Name@Host` with a non-empty name of
+/// `[A-Za-z0-9_-]`, a non-empty host, and exactly one `@`.
+fn is_node_name(text: &str) -> bool {
+    match text.split_once('@') {
+        Some((name, host)) => {
+            !name.is_empty()
+                && !host.is_empty()
+                && !host.contains('@')
+                && name
+                    .bytes()
+                    .all(|c| c == b'-' || c == b'_' || c.is_ascii_alphanumeric())
+        }
+        None => false,
     }
 }
 

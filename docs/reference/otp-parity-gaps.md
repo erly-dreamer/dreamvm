@@ -83,6 +83,38 @@ flagged inside a row is tracked in `backlog.md`.
 
 ### ADDRESS: parity gaps to close
 
+- **`os:set_signal/2` error_info cause.** An invalid option raises `badarg`,
+  but the error_info lacks OTP's `cause => badopt`
+  (`erl_bif_os.c::os_set_signal_2`), so `erl_kernel_errors` explains the
+  signal argument instead of the option. Native-BIF exception lowering in
+  `dreamvm-core-exec` drops the cause; the BIF already raises it.
+
+- **Rebinding a running process to another scheduler.** `process_flag(scheduler, N)`
+  validates and returns bindings like OTP, and `{scheduler, N}` places a new process
+  on scheduler `N`, but a process runs on the scheduler its pid names. A running
+  process that binds itself to a different scheduler keeps running where it is,
+  so its `erlang:system_info(scheduler_id)` differs from OTP's after the call.
+  Unbound processes on an offline scheduler likewise keep running there, where OTP
+  migrates them; bound ones wait as on OTP.
+
+- **`max_heap_size` accounting and kill points.** The settings, the `killed`
+  exit, and the logged report's shape match OTP
+  (`dream_max_heap_size_flag_diff`), but the size charged differs from
+  `erl_gc.c`'s. DREAM checks the limit only where an allocation would collect
+  the heap, so a process can overshoot before it is killed. An `off_heap`
+  mailbox still counts, because `MailboxQueue` keeps every message on the
+  receiver's heap. A breach with `kill => false` logs nothing, where OTP logs
+  at each collection over the limit. The report's stacktrace is empty. The
+  exact-accounting differentials `dream_max_heap_size_policy_diff` and
+  `dream_max_heap_size_mailbox_diff` fail until the collector charges what
+  OTP charges.
+
+- **`setnode/2` without a transport.** OTP's `setnode/2` names a node that has
+  a registered `net_kernel` but is not yet alive, with no listener behind it
+  (the state `net_kernel:start_protos_no_listen/4` uses). DREAM's distribution
+  owner always brings a transport with the name, so that one state raises
+  `notsup`; every other call answers OTP's `badarg`.
+
 - **Emulator reports without a logger.** When no logger process is running,
   DREAM drops emulator reports such as `Too many processes`, where OTP prints
   `(no logger present) unexpected logger message` to stderr.
@@ -96,7 +128,6 @@ each row; where one already exists it is named.
 |---|---|---|
 | `term_to_iovec/1,2` segmentation | OTP also returns a binary of 64 bytes or more, when byte-aligned, as its own segment that shares the source's backing; DREAM returns one segment holding the whole encoding. The concatenation is identical. The scattered `local` hash differs from the flat one in OTP only | `dream_local_ext_diff` (its segment-size rows) |
 | `system_flag/2` for flags OTP accepts that DREAM has not implemented (`multi_scheduling`, `max_heap_size`, `scheduler_wall_time`, `dirty_cpu_schedulers_online`, `microstate_accounting`, and others) | each flag's scheduler or allocator state | |
-| `setnode/2` | making the node alive at runtime (`net_kernel` start), which the distribution bring-up owns | `dream_node_introspection_diff` |
 | `match_spec_test/3` | the ETS and trace match-spec linter with OTP's warning and error text, and the trace-spec runner | `dream_ets_match_spec_nesting_diff` |
 
 `list_to_port/1` and `list_to_ref/1` accept the strings that `port_to_list/1`
