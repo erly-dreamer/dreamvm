@@ -3899,7 +3899,7 @@ fn impl_erts_beamfile_chunk_2<'call>(
         b.extract_otp_sub_binary(
             dreamvm_core_bif::compat_v1_shim::CompatBuilt::from_bif_val(beam_val),
             chunk_range.start,
-            chunk_range.len(),
+            chunk_range.end.saturating_sub(chunk_range.start),
         )
     })
 }

@@ -24,7 +24,7 @@ use dreamvm_core_word::{
 };
 use erly_beam_disasm::{
     Alloc, AllocKind, DisasmError, ExecutableTables, Instruction as DisasmInsn, Operand,
-    disassemble_executable, validate_executable_structure,
+    disassemble, disassemble_executable, validate_executable_structure,
 };
 use erly_beam_format::{AtomEncoding, BeamError, LineFile, ParsedBeam};
 use erly_etf::{Sign, Term};
@@ -360,8 +360,9 @@ pub fn load_beam_module(bytes: &[u8], atoms: &AtomTable) -> Result<CodeModule, B
         for insn in &func.instructions {
             let cur_pc = ctx.insns.len() as u32;
             let resolved_loc: Option<(&str, u32)> = if let Some(loc) = &insn.location {
-                let file = if named_files.contains(loc.file.as_str()) {
-                    loc.file.as_str()
+                let loc_file: &str = &loc.file;
+                let file = if named_files.contains(loc_file) {
+                    loc_file
                 } else {
                     default_source.as_str()
                 };

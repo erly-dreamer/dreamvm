@@ -4,8 +4,8 @@
 use std::cmp::Ordering;
 use std::sync::OnceLock;
 
-use dreamvm_core_heap::{BrandWord, TurnRead};
-use dreamvm_core_word::{AtomTable, TAG_CONS, TAG_TUPLE};
+use dreamvm_core_heap::TurnRead;
+use dreamvm_core_word::{AtomTable, BrandWord, TAG_CONS, TAG_TUPLE};
 
 /// One logical CPU's coordinates (`erts_cpu_topology_t`). `-1` marks an undefined level.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -324,9 +324,9 @@ enum WalkStep<'a> {
 }
 
 impl CpuSyntaxWorkspace {
-    fn from_turn_read(
-        read: &TurnRead<'_, '_>,
-        root: BrandWord<'_>,
+    fn from_turn_read<'turn>(
+        read: &TurnRead<'_, 'turn>,
+        root: BrandWord<'turn>,
         atoms: &AtomTable,
     ) -> Result<Self, ()> {
         let mut ws = Self::default();
@@ -576,9 +576,9 @@ const fn empty_cpu() -> CpuCoord {
 ///
 /// Returns `Ok(None)` when `Term == undefined`, `Ok(Some(topo))` on a valid hierarchy,
 /// and `Err(())` on `badarg`.
-pub fn validate_cpu_topology_turn(
-    read: &TurnRead<'_, '_>,
-    root: BrandWord<'_>,
+pub fn validate_cpu_topology_turn<'turn>(
+    read: &TurnRead<'_, 'turn>,
+    root: BrandWord<'turn>,
     atoms: &AtomTable,
 ) -> Result<Option<CpuTopology>, ()> {
     let workspace = CpuSyntaxWorkspace::from_turn_read(read, root, atoms)?;
