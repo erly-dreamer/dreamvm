@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use dreamvm_core_heap::binary::{alloc_binary_raw, sub_binary_slice_raw, sub_bitstring_slice_raw};
 use dreamvm_core_heap::cold_resources::{
     BytePinSlab, ColdHandleId, ColdKind, ColdResourceTable, MagicRefPayload, PinnedBin,
-    ResourceArc, ResourceMonitor, SharedColdResourceTable, alloc_cold_handle_in_heap,
+    ResourceArc, ResourceMonitor, SharedColdResourceTable, alloc_untracked_cold_handle_in_heap,
     read_cold_handle, read_cold_handle_in_heap,
 };
 use dreamvm_core_heap::compare::{beam_cmp_with_atom_table, beam_eq_exact, beam_eq_exact_in_heap};
@@ -105,7 +105,7 @@ fn cold_resource_table_handles_downcast_magic_ref_and_cr8_1500_chain_plus_panic_
         // Encode/decode HDR_COLD_HANDLE (0x5D) on HeapMut (Young + OverflowScratch) and TurnRead
         let mut owner = RegionOwner::with_capacity(4, 16);
         let (handle_raw, _) = owner
-            .with_heap_mut(|heap| alloc_cold_handle_in_heap(heap, id_sock))
+            .with_heap_mut(|heap| alloc_untracked_cold_handle_in_heap(heap, id_sock))
             .unwrap();
         let _ = owner
             .with_heap_mut(|heap| {
@@ -121,7 +121,7 @@ fn cold_resource_table_handles_downcast_magic_ref_and_cr8_1500_chain_plus_panic_
         let mut tiny_owner = RegionOwner::with_capacity(1, 16);
         let (spilled_handle, _ov) = tiny_owner
             .with_heap_mut(|heap| {
-                let h = alloc_cold_handle_in_heap(heap, id_sock);
+                let h = alloc_untracked_cold_handle_in_heap(heap, id_sock);
                 assert_eq!(h.tag(), TAG_OVERFLOW);
                 assert_eq!(read_cold_handle_in_heap(heap, h), Some(id_sock));
                 h
@@ -173,7 +173,7 @@ fn cold_resource_table_handles_downcast_magic_ref_and_cr8_1500_chain_plus_panic_
         assert_eq!(stats.drained_resources, 1);
         assert_eq!(stats.drained_magic_refs, 2);
         assert_eq!(stats.panicked_destructors, 0);
-        assert_eq!(stats.monitors_fired, vec![mon]);
+        assert_eq!(stats.demonitored, vec![mon]);
     }
 
     // 2. CR-8: 1,500-deep recursive linked resource chain drains iteratively in O(1) stack space,
@@ -193,13 +193,15 @@ fn cold_resource_table_handles_downcast_magic_ref_and_cr8_1500_chain_plus_panic_
         }
 
         const CHAIN_LEN: usize = 1500;
+        // Terms would hold this custody; the chain retires each child explicitly instead.
+        let mut custodies = Vec::with_capacity(CHAIN_LEN);
         let mut next_id: Option<ColdHandleId> = None;
         for i in 0..CHAIN_LEN {
             let tbl_ref = Arc::clone(&table);
             let runs_ref = Arc::clone(&dtor_runs);
             let child = next_id;
             let panic_here = i == 750 || i == 1499;
-            let id = table.alloc_resource_with_dtor(
+            let cold = table.alloc_resource_with_dtor(
                 ChainPayload {
                     drops: Arc::clone(&drop_runs),
                 },
@@ -213,7 +215,8 @@ fn cold_resource_table_handles_downcast_magic_ref_and_cr8_1500_chain_plus_panic_
                     }
                 },
             );
-            next_id = Some(id);
+            next_id = Some(cold.id());
+            custodies.push(cold);
         }
 
         // Attach a monitor to the panicking head node (1499) and to node 750;
@@ -227,13 +230,13 @@ fn cold_resource_table_handles_downcast_magic_ref_and_cr8_1500_chain_plus_panic_
 
         let sibling_runs = Arc::new(AtomicUsize::new(0));
         let s_runs = Arc::clone(&sibling_runs);
-        let sib_id = table.alloc_resource_with_dtor(123u32, move |_| {
+        let sib = table.alloc_resource_with_dtor(123u32, move |_| {
             s_runs.fetch_add(1, AtomicOrd::SeqCst);
         });
 
         // Retiring head must NOT run destructors while table is borrowed:
         assert!(table.retire_handle(head));
-        assert!(table.retire_handle(sib_id));
+        assert!(table.retire_handle(sib.id()));
         assert_eq!(dtor_runs.load(AtomicOrd::SeqCst), 0);
         assert_eq!(drop_runs.load(AtomicOrd::SeqCst), 0);
         assert_eq!(table.live_count(), CHAIN_LEN - 1);
@@ -245,7 +248,7 @@ fn cold_resource_table_handles_downcast_magic_ref_and_cr8_1500_chain_plus_panic_
         assert_eq!(sibling_runs.load(AtomicOrd::SeqCst), 1);
         assert_eq!(stats.panicked_destructors, 2);
         assert_eq!(stats.drained_resources, (CHAIN_LEN - 2) + 1);
-        assert_eq!(stats.monitors_fired, vec![head_mon]);
+        assert_eq!(stats.demonitored, vec![head_mon]);
         assert_eq!(table.live_count(), 0);
         assert_eq!(table.pending_count(), 0);
 
@@ -253,8 +256,14 @@ fn cold_resource_table_handles_downcast_magic_ref_and_cr8_1500_chain_plus_panic_
         let cap_before = table.slot_capacity();
         let reused = table.alloc_resource(42u64);
         assert_eq!(table.slot_capacity(), cap_before);
-        assert!(table.retire_handle(reused));
+        assert!(table.retire_handle(reused.id()));
         let _ = table.drain_finalizers();
+
+        // Dropping custody of explicitly retired slots retires nothing a second time.
+        drop((custodies, sib, reused));
+        assert_eq!(table.pending_count(), 0);
+        assert_eq!(dtor_runs.load(AtomicOrd::SeqCst), CHAIN_LEN);
+        assert_eq!(sibling_runs.load(AtomicOrd::SeqCst), 1);
     }
 
     assert_eq!(Processes::live_bytes(), base_proc);
@@ -1116,14 +1125,14 @@ fn cold_resource_keep_refs_defer_dtor_and_monitors_until_last_arc_drops() {
 
         let s0 = tbl.drain_finalizers();
         assert_eq!(s0.drained_resources, 0);
-        assert!(s0.monitors_fired.is_empty());
+        assert!(s0.demonitored.is_empty());
         assert_eq!(dtor_hits.load(AtomicOrd::SeqCst), 0);
 
         drop(arc1);
         drop(arc2);
         let s1 = tbl.drain_finalizers();
         assert_eq!(s1.drained_resources, 0);
-        assert!(s1.monitors_fired.is_empty());
+        assert!(s1.demonitored.is_empty());
         assert_eq!(dtor_hits.load(AtomicOrd::SeqCst), 0);
 
         // Dropping the final external `ResourceArc` queues the finalizer onto `tbl`.
@@ -1132,7 +1141,7 @@ fn cold_resource_keep_refs_defer_dtor_and_monitors_until_last_arc_drops() {
         assert_eq!(s2.drained_resources, 1);
         assert_eq!(dtor_hits.load(AtomicOrd::SeqCst), 1);
         assert_eq!(
-            s2.monitors_fired,
+            s2.demonitored,
             vec![ResourceMonitor {
                 pid_raw: RawWord::small(101),
                 ref_raw: RawWord::small(9001),

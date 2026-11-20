@@ -139,14 +139,14 @@ fn cold_handle_boxing_turn_read_and_keep_guard_defer_finalizer_and_monitors() {
     assert!(table.retire_handle(id));
     let stats_early = drain_cold_finalizers_caught(&mut table);
     assert_eq!(stats_early.drained_resources, 0);
-    assert!(stats_early.monitors_fired.is_empty());
+    assert!(stats_early.demonitored.is_empty());
     assert_eq!(keep.with_value(|c| c.offset), Ok(42));
 
     // Dropping the last KeepGuard enqueues the deferred finalizer + monitor!
     drop(keep);
     let stats_final = drain_cold_finalizers_caught(&mut table);
     assert_eq!(stats_final.drained_resources, 1);
-    assert_eq!(stats_final.monitors_fired, vec![mon]);
+    assert_eq!(stats_final.demonitored, vec![mon]);
     assert!(dropped_in_caught.load(Ordering::SeqCst));
     assert_eq!(
         resource_info_one(CountedCursor::RESOURCE_NAME),

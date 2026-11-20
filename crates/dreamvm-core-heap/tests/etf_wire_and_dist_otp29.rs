@@ -398,6 +398,7 @@ fn otp29_bidirectional_differential_primitives_bigints_floats_atoms_binaries_and
         &atoms,
         &nodes,
         &local_id,
+        None,
         EtfDecodeOpts::default(),
     )
     .unwrap();
@@ -423,6 +424,7 @@ fn otp29_bidirectional_differential_primitives_bigints_floats_atoms_binaries_and
                 &atoms,
                 &nodes,
                 &local_id,
+                None,
                 EtfDecodeOpts::default(),
             )
             .unwrap()
@@ -452,6 +454,7 @@ fn otp29_bidirectional_differential_primitives_bigints_floats_atoms_binaries_and
         &atoms,
         &nodes,
         &local_id,
+        None,
         EtfDecodeOpts::default(),
     )
     .unwrap();
@@ -462,6 +465,7 @@ fn otp29_bidirectional_differential_primitives_bigints_floats_atoms_binaries_and
         &atoms,
         &nodes,
         &local_id,
+        None,
         EtfDecodeOpts::default(),
     )
     .unwrap();
@@ -482,6 +486,7 @@ fn otp29_bidirectional_differential_primitives_bigints_floats_atoms_binaries_and
         &atoms,
         &nodes,
         &local_id,
+        None,
         EtfDecodeOpts::default(),
     )
     .unwrap();
@@ -490,6 +495,7 @@ fn otp29_bidirectional_differential_primitives_bigints_floats_atoms_binaries_and
         &atoms,
         &nodes,
         &local_id,
+        None,
         EtfDecodeOpts::default(),
     )
     .unwrap();
@@ -545,6 +551,7 @@ fn otp29_deterministic_maps_flatmap_hamt_and_duplicate_key_rejection() {
         &atoms,
         &nodes,
         &local_id,
+        None,
         EtfDecodeOpts::default(),
     )
     .unwrap();
@@ -582,6 +589,7 @@ fn otp29_deterministic_maps_flatmap_hamt_and_duplicate_key_rejection() {
         &atoms,
         &nodes,
         &local_id,
+        None,
         EtfDecodeOpts::default(),
     )
     .unwrap();
@@ -616,6 +624,7 @@ fn otp29_deterministic_maps_flatmap_hamt_and_duplicate_key_rejection() {
                 &atoms,
                 &nodes,
                 &local_id,
+                None,
                 EtfDecodeOpts::default(),
             )
             .unwrap()
@@ -651,6 +660,7 @@ fn otp29_deterministic_maps_flatmap_hamt_and_duplicate_key_rejection() {
             &atoms,
             &nodes,
             &local_id,
+            None,
             EtfDecodeOpts::default()
         )
         .err(),
@@ -666,6 +676,7 @@ fn otp29_deterministic_maps_flatmap_hamt_and_duplicate_key_rejection() {
             &atoms,
             &nodes,
             &local_id,
+            None,
             EtfDecodeOpts::default()
         )
         .err(),
@@ -708,6 +719,7 @@ fn heap_mut_tag_overflow_spill_and_zero_recursion_5000_deep_structures() {
                 &atoms,
                 &nodes,
                 &local_id,
+                None,
                 EtfDecodeOpts::default(),
             )
             .unwrap();
@@ -788,6 +800,7 @@ fn heap_mut_tag_overflow_spill_and_zero_recursion_5000_deep_structures() {
             &atoms,
             &nodes,
             &local_id,
+            None,
             EtfDecodeOpts::default(),
         )
         .unwrap();
@@ -843,7 +856,15 @@ fn safe_used_caps_and_adversarial_fuzz_bytes_never_panic_or_oom() {
         ..EtfDecodeOpts::default()
     };
     assert_eq!(
-        decode_etf_v131_to_detached(&unknown_atom_etf, &atoms, &nodes, &local_id, safe_opts).err(),
+        decode_etf_v131_to_detached(
+            &unknown_atom_etf,
+            &atoms,
+            &nodes,
+            &local_id,
+            None,
+            safe_opts
+        )
+        .err(),
         Some(EtfDecodeErr::BadArg)
     );
     // Confirm atom was NOT interned into AtomTable!
@@ -856,7 +877,8 @@ fn safe_used_caps_and_adversarial_fuzz_bytes_never_panic_or_oom() {
     remote_pid_wire.extend_from_slice(b"unknown_peer@10.0.0.2");
     remote_pid_wire.extend_from_slice(&[0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3]);
     assert_eq!(
-        decode_etf_v131_to_detached(&remote_pid_wire, &atoms, &nodes, &local_id, safe_opts).err(),
+        decode_etf_v131_to_detached(&remote_pid_wire, &atoms, &nodes, &local_id, None, safe_opts)
+            .err(),
         Some(EtfDecodeErr::BadArg)
     );
     assert!(nodes.resolve(dreamvm_core_word::NodeSlot(0)).is_none());
@@ -868,6 +890,7 @@ fn safe_used_caps_and_adversarial_fuzz_bytes_never_panic_or_oom() {
         &atoms,
         &nodes,
         &local_id,
+        None,
         EtfDecodeOpts {
             used: true,
             ..EtfDecodeOpts::default()
@@ -885,6 +908,7 @@ fn safe_used_caps_and_adversarial_fuzz_bytes_never_panic_or_oom() {
             &atoms,
             &nodes,
             &local_id,
+            None,
             EtfDecodeOpts::default()
         )
         .err(),
@@ -897,6 +921,7 @@ fn safe_used_caps_and_adversarial_fuzz_bytes_never_panic_or_oom() {
             &atoms,
             &nodes,
             &local_id,
+            None,
             EtfDecodeOpts::default()
         )
         .err(),
@@ -909,6 +934,7 @@ fn safe_used_caps_and_adversarial_fuzz_bytes_never_panic_or_oom() {
             &atoms,
             &nodes,
             &local_id,
+            None,
             EtfDecodeOpts::default()
         )
         .err(),
@@ -921,6 +947,7 @@ fn safe_used_caps_and_adversarial_fuzz_bytes_never_panic_or_oom() {
             &atoms,
             &nodes,
             &local_id,
+            None,
             EtfDecodeOpts::default()
         )
         .err(),
@@ -933,6 +960,7 @@ fn safe_used_caps_and_adversarial_fuzz_bytes_never_panic_or_oom() {
             &atoms,
             &nodes,
             &local_id,
+            None,
             EtfDecodeOpts::default()
         )
         .err(),
@@ -954,6 +982,7 @@ fn safe_used_caps_and_adversarial_fuzz_bytes_never_panic_or_oom() {
             &atoms,
             &nodes,
             &local_id,
+            None,
             EtfDecodeOpts::default()
         )
         .err(),
@@ -966,6 +995,7 @@ fn safe_used_caps_and_adversarial_fuzz_bytes_never_panic_or_oom() {
             &atoms,
             &nodes,
             &local_id,
+            None,
             EtfDecodeOpts::default()
         )
         .err(),
@@ -977,6 +1007,7 @@ fn safe_used_caps_and_adversarial_fuzz_bytes_never_panic_or_oom() {
             &atoms,
             &nodes,
             &local_id,
+            None,
             EtfDecodeOpts::default()
         )
         .err(),
@@ -988,6 +1019,7 @@ fn safe_used_caps_and_adversarial_fuzz_bytes_never_panic_or_oom() {
             &atoms,
             &nodes,
             &local_id,
+            None,
             EtfDecodeOpts::default()
         )
         .err(),
@@ -1016,6 +1048,7 @@ fn safe_used_caps_and_adversarial_fuzz_bytes_never_panic_or_oom() {
             &atoms,
             &nodes,
             &local_id,
+            None,
             EtfDecodeOpts::default(),
         );
     }
@@ -1362,6 +1395,7 @@ fn regression_dual_arena_flatmap_key_val_order_rank3_to_6_cmp_and_equal_nested_m
         &atoms,
         &nodes,
         &local_id,
+        None,
         EtfDecodeOpts::default(),
     )
     .unwrap();
@@ -1403,6 +1437,7 @@ fn regression_dual_arena_flatmap_key_val_order_rank3_to_6_cmp_and_equal_nested_m
                 &atoms,
                 &nodes,
                 &local_id,
+                None,
                 EtfDecodeOpts::default(),
             )
             .unwrap();
@@ -1533,6 +1568,7 @@ fn regression_dual_arena_flatmap_key_val_order_rank3_to_6_cmp_and_equal_nested_m
         &atoms,
         &nodes,
         &local_id,
+        None,
         EtfDecodeOpts::default(),
     )
     .unwrap();
@@ -1560,6 +1596,7 @@ fn regression_dual_arena_flatmap_key_val_order_rank3_to_6_cmp_and_equal_nested_m
                 &atoms,
                 &nodes,
                 &local_id,
+                None,
                 EtfDecodeOpts::default(),
             )
             .unwrap();
@@ -1705,6 +1742,7 @@ fn regression_dual_arena_flatmap_key_val_order_rank3_to_6_cmp_and_equal_nested_m
                 &atoms,
                 &nodes,
                 &local_id,
+                None,
                 EtfDecodeOpts::default()
             )
             .err(),
@@ -1719,6 +1757,7 @@ fn regression_dual_arena_flatmap_key_val_order_rank3_to_6_cmp_and_equal_nested_m
                         &atoms,
                         &nodes,
                         &local_id,
+                        None,
                         EtfDecodeOpts::default()
                     )
                     .err(),
@@ -1753,6 +1792,7 @@ fn regression_atom_255_cap_unsplit_dist_ctrl_probe_bounds_rollback_and_safe_high
             &atoms,
             &nodes,
             &local_id,
+            None,
             EtfDecodeOpts::default()
         )
         .is_ok()
@@ -1767,6 +1807,7 @@ fn regression_atom_255_cap_unsplit_dist_ctrl_probe_bounds_rollback_and_safe_high
             &atoms,
             &nodes,
             &local_id,
+            None,
             EtfDecodeOpts::default()
         )
         .err(),
@@ -1781,6 +1822,7 @@ fn regression_atom_255_cap_unsplit_dist_ctrl_probe_bounds_rollback_and_safe_high
             &atoms,
             &nodes,
             &local_id,
+            None,
             EtfDecodeOpts::default()
         )
         .err(),
@@ -1917,6 +1959,7 @@ fn regression_atom_255_cap_unsplit_dist_ctrl_probe_bounds_rollback_and_safe_high
                     &atoms,
                     &nodes,
                     &local_id,
+                    None,
                     EtfDecodeOpts::default(),
                 )
                 .err(),
@@ -1936,6 +1979,7 @@ fn regression_atom_255_cap_unsplit_dist_ctrl_probe_bounds_rollback_and_safe_high
         &atoms,
         &nodes,
         &local_id,
+        None,
         EtfDecodeOpts::default(),
     )
     .unwrap();
@@ -1948,6 +1992,7 @@ fn regression_atom_255_cap_unsplit_dist_ctrl_probe_bounds_rollback_and_safe_high
             &atoms,
             &nodes,
             &local_id,
+            None,
             EtfDecodeOpts::default(),
         )
         .err(),
@@ -1973,8 +2018,15 @@ fn regression_atom_255_cap_unsplit_dist_ctrl_probe_bounds_rollback_and_safe_high
     high_bit_local_pid.extend_from_slice(&0xFF00_0001u32.to_be_bytes()); // serial >> 24 != 0!
     high_bit_local_pid.extend_from_slice(&local_id.creation.to_be_bytes());
     assert_eq!(
-        decode_etf_v131_to_detached(&high_bit_local_pid, &atoms, &nodes, &local_id, safe_opts)
-            .err(),
+        decode_etf_v131_to_detached(
+            &high_bit_local_pid,
+            &atoms,
+            &nodes,
+            &local_id,
+            None,
+            safe_opts
+        )
+        .err(),
         Some(EtfDecodeErr::BadArg)
     );
     assert!(nodes.resolve(dreamvm_core_word::NodeSlot(0)).is_none());
@@ -1989,8 +2041,15 @@ fn regression_atom_255_cap_unsplit_dist_ctrl_probe_bounds_rollback_and_safe_high
     high_bit_local_port.extend_from_slice(&(1u64 << 58).to_be_bytes()); // port_id >> 56 != 0!
     high_bit_local_port.extend_from_slice(&local_id.creation.to_be_bytes());
     assert_eq!(
-        decode_etf_v131_to_detached(&high_bit_local_port, &atoms, &nodes, &local_id, safe_opts)
-            .err(),
+        decode_etf_v131_to_detached(
+            &high_bit_local_port,
+            &atoms,
+            &nodes,
+            &local_id,
+            None,
+            safe_opts
+        )
+        .err(),
         Some(EtfDecodeErr::BadArg)
     );
     assert!(nodes.resolve(dreamvm_core_word::NodeSlot(0)).is_none());

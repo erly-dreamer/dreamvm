@@ -17,6 +17,7 @@ use dreamvm_core_word::{
     TAG_CONS, TAG_HEADER, TAG_MASK, TAG_TUPLE,
 };
 
+use crate::cold_resources::{ColdCustodyTable, cold_handle_key};
 use crate::origin_alloc::{Binary, OriginAlloc, Processes};
 
 const NO_FREE_BIN: u32 = u32::MAX;
@@ -556,6 +557,7 @@ pub struct MinorGcStats {
     pub promoted_old_words: usize,
     pub materialized_overflow_words: usize,
     pub swept_offheap_bins: usize,
+    pub swept_cold_handles: usize,
     pub surviving_bin_vheap_young: usize,
 }
 
@@ -685,6 +687,7 @@ pub struct RawBifParts<'a> {
     pub old: &'a [RawWord],
     pub lit: &'a [RawWord],
     pub bins: &'a mut OffHeapBinTable,
+    pub cold: &'a mut ColdCustodyTable,
     pub bin_vheap_young: &'a mut usize,
     pub bin_vheap_limit: usize,
     pub needs_gc: &'a mut bool,
@@ -698,6 +701,8 @@ pub struct HeapMut<'a> {
     pub old: &'a mut [RawWord],
     pub lit: &'a [RawWord],
     pub bins: &'a mut OffHeapBinTable,
+    /// Custody of the cold handles this heap names; see [`ColdCustodyTable`].
+    pub cold: &'a mut ColdCustodyTable,
     pub bin_vheap_young: usize,
     pub bin_vheap_limit: usize,
     pub needs_gc: bool,
@@ -929,6 +934,7 @@ pub struct RegionOwner {
     pub old_top: usize,
     pub lit: Arc<[RawWord]>,
     pub bins: OffHeapBinTable,
+    pub cold: ColdCustodyTable,
     pub bin_vheap_young: usize,
     pub bin_vheap_old: usize,
     pub bin_vheap_limit: usize,
@@ -965,6 +971,7 @@ impl RegionOwner {
             old_top: 0,
             lit,
             bins: OffHeapBinTable::new(),
+            cold: ColdCustodyTable::new(),
             bin_vheap_young: 0,
             bin_vheap_old: 0,
             bin_vheap_limit: DEFAULT_BIN_VHEAP_LIMIT,
@@ -1027,6 +1034,7 @@ impl RegionOwner {
             old,
             lit: &self.lit,
             bins: &mut self.bins,
+            cold: &mut self.cold,
             bin_vheap_young: &mut self.bin_vheap_young,
             bin_vheap_limit: self.bin_vheap_limit,
             needs_gc: &mut self.needs_gc,
@@ -1045,6 +1053,7 @@ impl RegionOwner {
             old,
             lit: &self.lit,
             bins: &mut self.bins,
+            cold: &mut self.cold,
             bin_vheap_young: self.bin_vheap_young,
             bin_vheap_limit: self.bin_vheap_limit,
             needs_gc: self.needs_gc,
@@ -1216,6 +1225,8 @@ impl RegionOwner {
         overflow: Option<&OverflowScratch>,
     ) -> MinorGcStats {
         self.bins.begin_minor_gc();
+        self.cold.begin_minor_gc();
+        let track_cold = !self.cold.is_empty();
 
         let mut to_space = core::mem::replace(
             &mut self.spare_young,
@@ -1295,6 +1306,10 @@ impl RegionOwner {
                         let bin_id = to_space[young_scan + 1].0 as u32;
                         self.bins.mark_young(bin_id);
                         surviving_vheap_young = surviving_vheap_young.saturating_add(byte_len);
+                    } else if track_cold
+                        && let Some((slot, generation)) = cold_handle_key(&to_space[young_scan..])
+                    {
+                        self.cold.mark_young(slot, generation);
                     }
                     for off in layout.traced_start..layout.traced_end {
                         let child = to_space[young_scan + off];
@@ -1354,6 +1369,10 @@ impl RegionOwner {
                         if self.bins.mark_promoted_old(bin_id) {
                             self.bin_vheap_old = self.bin_vheap_old.saturating_add(byte_len);
                         }
+                    } else if track_cold
+                        && let Some((slot, generation)) = cold_handle_key(&self.old[old_scan..])
+                    {
+                        self.cold.mark_promoted_old(slot, generation);
                     }
                     for off in layout.traced_start..layout.traced_end {
                         let child = self.old[old_scan + off];
@@ -1375,8 +1394,9 @@ impl RegionOwner {
             }
         }
 
-        // Phase 4: Off-heap binary sweep & semi-space flip.
+        // Phase 4: Off-heap binary and cold-handle sweep & semi-space flip.
         stats.swept_offheap_bins = self.bins.sweep_unmarked_young();
+        stats.swept_cold_handles = self.cold.sweep_unmarked_young();
         stats.surviving_bin_vheap_young = surviving_vheap_young;
 
         self.bin_vheap_young = surviving_vheap_young;
@@ -1401,6 +1421,8 @@ impl RegionOwner {
         shrink_to_live: bool,
     ) -> MinorGcStats {
         self.bins.reset_all_marks_for_full_gc();
+        self.cold.reset_all_marks_for_full_gc();
+        let track_cold = !self.cold.is_empty();
 
         let ov_words = overflow.map_or(0, |ov| ov.words.len());
         let init_cap = if shrink_to_live {
@@ -1471,6 +1493,10 @@ impl RegionOwner {
                     let bin_id = to_space[scan + 1].0 as u32;
                     self.bins.mark_young(bin_id);
                     surviving_vheap_young = surviving_vheap_young.saturating_add(byte_len);
+                } else if track_cold
+                    && let Some((slot, generation)) = cold_handle_key(&to_space[scan..])
+                {
+                    self.cold.mark_young(slot, generation);
                 }
                 for off in layout.traced_start..layout.traced_end {
                     let child = to_space[scan + off];
@@ -1490,6 +1516,7 @@ impl RegionOwner {
         }
 
         stats.swept_offheap_bins = self.bins.sweep_unmarked_young();
+        stats.swept_cold_handles = self.cold.sweep_unmarked_young();
         stats.surviving_bin_vheap_young = surviving_vheap_young;
 
         if shrink_to_live {
@@ -1738,6 +1765,13 @@ fn copy_dag_rec(
         let out = RawWord::direct(ptr_tag, SPACE_YOUNG, dst_idx);
         memo.insert(word.0, out);
         return out;
+    }
+    if layout.total_words == 2
+        && let Some((slot, generation)) = cold_handle_key(&[hdr, read_src_word(src, word, 1)])
+    {
+        for cold in src.cold.carriers(slot, generation) {
+            dst.cold.insert_clone(cold);
+        }
     }
 
     let mut scratch_words: ProcWordVec =

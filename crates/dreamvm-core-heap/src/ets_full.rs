@@ -18,6 +18,7 @@ use dreamvm_core_word::{
 };
 
 use crate::bigint::{BitOp, OwnedBigInt};
+use crate::cold_resources::{ColdRef, cold_handle_key};
 use crate::compare::{beam_cmp_cross, beam_eq_exact_cross, collect_map_pairs, extract_bitstring};
 use crate::origin_alloc::{Ets, OriginAlloc};
 use crate::region::{
@@ -30,6 +31,8 @@ pub const ETS_SHARD_MASK: usize = ETS_SHARDS - 1;
 
 pub type EtsWordVec = Vec<RawWord, OriginAlloc<Ets>>;
 pub type EtsBinVec = Vec<Arc<TrackedBinBox>, OriginAlloc<Ets>>;
+/// Cold-handle custody a detached row keeps for the handles it contains.
+pub type EtsColdVec = Vec<ColdRef, OriginAlloc<Ets>>;
 
 /// OTP ETS table mode (`set`, `ordered_set`, `bag`, `duplicate_bag`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -44,6 +47,8 @@ pub enum EtsTableType {
 pub struct DetachedRow {
     pub words: EtsWordVec,
     pub shared_bins: EtsBinVec,
+    /// One carrier per distinct cold handle in `words`, so a stored resource stays alive.
+    pub cold_refs: EtsColdVec,
     pub root: RawWord,
 }
 
@@ -56,9 +61,13 @@ impl Clone for DetachedRow {
         for b in &self.shared_bins {
             shared_bins.push(Arc::clone(b));
         }
+        let mut cold_refs: EtsColdVec =
+            Vec::with_capacity_in(self.cold_refs.len(), OriginAlloc::new());
+        cold_refs.extend(self.cold_refs.iter().cloned());
         Self {
             words,
             shared_bins,
+            cold_refs,
             root: self.root,
         }
     }
@@ -75,6 +84,24 @@ fn decode_layout_ext(hdr: u64) -> Option<HeaderLayout> {
         });
     }
     decode_header_layout(hdr)
+}
+
+/// Adds a clone of `cold` to `carriers` unless they already hold that custody.
+fn push_cold_carrier(carriers: &mut EtsColdVec, cold: &ColdRef) {
+    if !carriers.iter().any(|c| c.same_custody(cold)) {
+        carriers.push(cold.clone());
+    }
+}
+
+fn row_cold_carriers(
+    row: &DetachedRow,
+    slot_idx: u32,
+    generation: u32,
+) -> impl Iterator<Item = &ColdRef> {
+    row.cold_refs.iter().filter(move |c| {
+        let id = c.id();
+        id.slot_idx == slot_idx && id.generation == generation
+    })
 }
 
 impl DetachedRow {
@@ -158,6 +185,7 @@ fn build_detached_from_source(
     let mut words: EtsWordVec = Vec::with_capacity_in(16, OriginAlloc::new());
     words.push(RawWord::nil());
     let mut shared_bins: EtsBinVec = Vec::new_in(OriginAlloc::new());
+    let mut cold_refs: EtsColdVec = Vec::new_in(OriginAlloc::new());
     let mut memo: HashMap<u64, RawWord> = HashMap::new();
 
     let detached_root = copy_heap_to_slab_iter(
@@ -166,6 +194,7 @@ fn build_detached_from_source(
         target_space,
         &mut words,
         &mut shared_bins,
+        &mut cold_refs,
         &mut memo,
     )?;
     words.shrink_to_fit();
@@ -173,6 +202,7 @@ fn build_detached_from_source(
     Ok(DetachedRow {
         words,
         shared_bins,
+        cold_refs,
         root: detached_root,
     })
 }
@@ -183,6 +213,7 @@ fn copy_heap_to_slab_iter(
     target_space: usize,
     words: &mut EtsWordVec,
     shared_bins: &mut EtsBinVec,
+    cold_refs: &mut EtsColdVec,
     memo: &mut HashMap<u64, RawWord>,
 ) -> Result<RawWord, HeapErr> {
     #[inline]
@@ -243,6 +274,11 @@ fn copy_heap_to_slab_iter(
                     memo.insert(src_word.0, out);
                     out
                 } else {
+                    if let Some((slot, generation)) = cold_handle_key(&obj) {
+                        for cold in heap.cold.carriers(slot, generation) {
+                            push_cold_carrier(cold_refs, cold);
+                        }
+                    }
                     let dst_idx = words.len();
                     words.extend_from_slice(&obj);
                     let out = RawWord::direct(ptr_tag, target_space, dst_idx);
@@ -374,6 +410,11 @@ fn copy_term_source_to_heap<'a, S: TermSource<'a>>(
                     continue;
                 };
                 if layout.traced_start >= layout.traced_end {
+                    if let Some((slot, generation)) = cold_handle_key(obj_slice) {
+                        src.each_cold_carrier(word, slot, generation, &mut |cold| {
+                            heap.cold.insert_clone(cold);
+                        });
+                    }
                     let top = heap.young_top;
                     let out = if let Some(dst) = heap
                         .young
@@ -459,6 +500,15 @@ pub trait TermSource<'a>: Copy {
         bin_id: u32,
         byte_len: usize,
     ) -> Option<Arc<TrackedBinBox>>;
+    /// Calls `f` with each custody the source holds for the cold handle `(slot_idx, generation)`
+    /// stored at `word`, so a copy into a heap can take its own.
+    fn each_cold_carrier(
+        self,
+        word: RawWord,
+        slot_idx: u32,
+        generation: u32,
+        f: &mut dyn FnMut(&ColdRef),
+    );
 }
 
 impl<'a> TermSource<'a> for &'a HeapMut<'_> {
@@ -498,6 +548,16 @@ impl<'a> TermSource<'a> for &'a HeapMut<'_> {
         let slice = self.bins.get_slice(bin_id, byte_len)?;
         Some(Arc::new(alloc_tracked_bin_box(slice)))
     }
+
+    fn each_cold_carrier(
+        self,
+        _word: RawWord,
+        slot_idx: u32,
+        generation: u32,
+        f: &mut dyn FnMut(&ColdRef),
+    ) {
+        self.cold.carriers(slot_idx, generation).for_each(f);
+    }
 }
 
 impl<'a, 'turn> TermSource<'a> for &'a TurnRead<'a, 'turn> {
@@ -532,6 +592,17 @@ impl<'a, 'turn> TermSource<'a> for &'a TurnRead<'a, 'turn> {
     ) -> Option<Arc<TrackedBinBox>> {
         let slice = self.bins().get_slice(bin_id, byte_len)?;
         Some(Arc::new(alloc_tracked_bin_box(slice)))
+    }
+
+    /// A `TurnRead` is a read-only view without the heap's custody table: it serves
+    /// comparisons and hashing, never a copy that must keep a handle alive.
+    fn each_cold_carrier(
+        self,
+        _word: RawWord,
+        _slot_idx: u32,
+        _generation: u32,
+        _f: &mut dyn FnMut(&ColdRef),
+    ) {
     }
 }
 
@@ -571,6 +642,16 @@ impl<'a> TermSource<'a> for &'a DetachedRow {
         } else {
             Some(Arc::new(alloc_tracked_bin_box(arc.get(..byte_len)?)))
         }
+    }
+
+    fn each_cold_carrier(
+        self,
+        _word: RawWord,
+        slot_idx: u32,
+        generation: u32,
+        f: &mut dyn FnMut(&ColdRef),
+    ) {
+        row_cold_carriers(self, slot_idx, generation).for_each(f);
     }
 }
 
@@ -2822,19 +2903,29 @@ fn detach_key_row(src_row: &DetachedRow, key_word: RawWord) -> DetachedRow {
         return DetachedRow {
             words,
             shared_bins: Vec::new_in(OriginAlloc::new()),
+            cold_refs: Vec::new_in(OriginAlloc::new()),
             root: key_word,
         };
     }
     let mut words: EtsWordVec = Vec::with_capacity_in(8, OriginAlloc::new());
     words.push(RawWord::nil());
     let mut shared_bins: EtsBinVec = Vec::new_in(OriginAlloc::new());
+    let mut cold_refs: EtsColdVec = Vec::new_in(OriginAlloc::new());
     let mut memo: HashMap<u64, RawWord> = HashMap::new();
-    let root = copy_detached_subdag(src_row, key_word, &mut words, &mut shared_bins, &mut memo);
+    let root = copy_detached_subdag(
+        src_row,
+        key_word,
+        &mut words,
+        &mut shared_bins,
+        &mut cold_refs,
+        &mut memo,
+    );
     words.shrink_to_fit();
     shared_bins.shrink_to_fit();
     DetachedRow {
         words,
         shared_bins,
+        cold_refs,
         root,
     }
 }
@@ -2882,6 +2973,7 @@ fn rebuild_row_with_updates(
     let mut words: EtsWordVec = Vec::with_capacity_in(row.words.len().max(16), OriginAlloc::new());
     words.push(RawWord::nil());
     let mut shared_bins: EtsBinVec = Vec::new_in(OriginAlloc::new());
+    let mut cold_refs: EtsColdVec = Vec::new_in(OriginAlloc::new());
     let mut row_memo: HashMap<u64, RawWord> = HashMap::new();
     let mut heap_memo: HashMap<u64, RawWord> = HashMap::new();
 
@@ -2892,6 +2984,7 @@ fn rebuild_row_with_updates(
             SPACE_DETACHED,
             &mut words,
             &mut shared_bins,
+            &mut cold_refs,
             &mut heap_memo,
         )?;
         elems[pos - 1] = copied;
@@ -2903,7 +2996,14 @@ fn rebuild_row_with_updates(
     }
     for (i, slot) in elems.iter_mut().enumerate() {
         if !is_updated[i] {
-            *slot = copy_detached_subdag(row, *slot, &mut words, &mut shared_bins, &mut row_memo);
+            *slot = copy_detached_subdag(
+                row,
+                *slot,
+                &mut words,
+                &mut shared_bins,
+                &mut cold_refs,
+                &mut row_memo,
+            );
         }
     }
 
@@ -2915,6 +3015,7 @@ fn rebuild_row_with_updates(
     Ok(DetachedRow {
         words,
         shared_bins,
+        cold_refs,
         root: RawWord::direct(TAG_TUPLE, SPACE_DETACHED, tuple_idx),
     })
 }
@@ -2924,6 +3025,7 @@ fn copy_detached_subdag(
     root: RawWord,
     words: &mut EtsWordVec,
     shared_bins: &mut EtsBinVec,
+    cold_refs: &mut EtsColdVec,
     memo: &mut HashMap<u64, RawWord>,
 ) -> RawWord {
     if !root.is_direct_ptr() {
@@ -2960,8 +3062,13 @@ fn copy_detached_subdag(
                     memo.insert(w.0, out);
                     out
                 } else {
-                    let dst_idx = words.len();
                     let obj = &src.words[s_idx..s_idx + layout.total_words];
+                    if let Some((slot, generation)) = cold_handle_key(&obj) {
+                        for cold in row_cold_carriers(src, slot, generation) {
+                            push_cold_carrier(cold_refs, cold);
+                        }
+                    }
+                    let dst_idx = words.len();
                     words.extend_from_slice(obj);
                     let out = RawWord::direct(w.tag(), SPACE_DETACHED, dst_idx);
                     memo.insert(w.0, out);
@@ -3056,6 +3163,7 @@ fn apply_counter_ops_on_row(
             Vec::with_capacity_in(row.words.len().max(16), OriginAlloc::new());
         words.push(RawWord::nil());
         let mut shared_bins: EtsBinVec = Vec::new_in(OriginAlloc::new());
+        let mut cold_refs: EtsColdVec = Vec::new_in(OriginAlloc::new());
         let mut memo: HashMap<u64, RawWord> = HashMap::new();
         let mut new_elems: Vec<RawWord> = Vec::with_capacity(arity);
         for i in 0..arity {
@@ -3068,6 +3176,7 @@ fn apply_counter_ops_on_row(
                     orig,
                     &mut words,
                     &mut shared_bins,
+                    &mut cold_refs,
                     &mut memo,
                 ));
             }
@@ -3080,6 +3189,7 @@ fn apply_counter_ops_on_row(
         *row = DetachedRow {
             words,
             shared_bins,
+            cold_refs,
             root: RawWord::direct(TAG_TUPLE, SPACE_DETACHED, tuple_idx),
         };
         *key_word = row
@@ -3235,6 +3345,7 @@ impl CompiledMatchSpec {
                 v
             },
             shared_bins: Vec::new_in(OriginAlloc::new()),
+            cold_refs: Vec::new_in(OriginAlloc::new()),
             root: RawWord::nil(),
         };
         let mut compiled = Vec::with_capacity(clauses.len());
@@ -3257,6 +3368,7 @@ impl CompiledMatchSpec {
         let mut const_words: EtsWordVec = Vec::with_capacity_in(16, OriginAlloc::new());
         const_words.push(RawWord::nil());
         let mut const_bins: EtsBinVec = Vec::new_in(OriginAlloc::new());
+        let mut const_cold: EtsColdVec = Vec::new_in(OriginAlloc::new());
         let mut const_memo: HashMap<u64, RawWord> = HashMap::new();
 
         let mut raw_clauses = Vec::new();
@@ -3293,6 +3405,7 @@ impl CompiledMatchSpec {
                 &mut bound_mask,
                 &mut const_words,
                 &mut const_bins,
+                &mut const_cold,
                 &mut const_memo,
             )?;
             let bound_vars_sorted = bound_mask
@@ -3317,6 +3430,7 @@ impl CompiledMatchSpec {
                     &bound_mask,
                     &mut const_words,
                     &mut const_bins,
+                    &mut const_cold,
                     &mut const_memo,
                 )?);
                 g_cur = gt;
@@ -3337,6 +3451,7 @@ impl CompiledMatchSpec {
                     &bound_mask,
                     &mut const_words,
                     &mut const_bins,
+                    &mut const_cold,
                     &mut const_memo,
                 )?);
                 b_cur = bt;
@@ -3354,6 +3469,7 @@ impl CompiledMatchSpec {
             consts: DetachedRow {
                 words: const_words,
                 shared_bins: const_bins,
+                cold_refs: const_cold,
                 root: RawWord::nil(),
             },
         })
@@ -3368,6 +3484,7 @@ impl CompiledMatchSpec {
         let mut const_words: EtsWordVec = Vec::with_capacity_in(16, OriginAlloc::new());
         const_words.push(RawWord::nil());
         let mut const_bins: EtsBinVec = Vec::new_in(OriginAlloc::new());
+        let mut const_cold: EtsColdVec = Vec::new_in(OriginAlloc::new());
         let mut const_memo: HashMap<u64, RawWord> = HashMap::new();
         let mut bound_mask = [false; MAX_MATCH_VAR + 1];
         let head = compile_pat_from_heap(
@@ -3377,6 +3494,7 @@ impl CompiledMatchSpec {
             &mut bound_mask,
             &mut const_words,
             &mut const_bins,
+            &mut const_cold,
             &mut const_memo,
         )?;
         Ok(Self {
@@ -3388,6 +3506,7 @@ impl CompiledMatchSpec {
             consts: DetachedRow {
                 words: const_words,
                 shared_bins: const_bins,
+                cold_refs: const_cold,
                 root: RawWord::nil(),
             },
         })
@@ -3588,6 +3707,7 @@ fn compile_pat_from_heap(
     bound: &mut [bool; MAX_MATCH_VAR + 1],
     const_words: &mut EtsWordVec,
     const_bins: &mut EtsBinVec,
+    const_cold: &mut EtsColdVec,
     const_memo: &mut HashMap<u64, RawWord>,
 ) -> Result<CompiledPat, HeapErr> {
     if word.0 == NIL_RAW {
@@ -3620,6 +3740,7 @@ fn compile_pat_from_heap(
             bound,
             const_words,
             const_bins,
+            const_cold,
             const_memo,
         )?;
         let t = compile_pat_from_heap(
@@ -3629,6 +3750,7 @@ fn compile_pat_from_heap(
             bound,
             const_words,
             const_bins,
+            const_cold,
             const_memo,
         )?;
         return Ok(CompiledPat::Cons(Box::new(h), Box::new(t)));
@@ -3652,6 +3774,7 @@ fn compile_pat_from_heap(
                 bound,
                 const_words,
                 const_bins,
+                const_cold,
                 const_memo,
             )?);
         }
@@ -3663,6 +3786,7 @@ fn compile_pat_from_heap(
         SPACE_LITERAL,
         const_words,
         const_bins,
+        const_cold,
         const_memo,
     )?;
     Ok(CompiledPat::Literal(lit))
@@ -3675,6 +3799,7 @@ fn compile_expr_from_heap(
     bound: &[bool; MAX_MATCH_VAR + 1],
     const_words: &mut EtsWordVec,
     const_bins: &mut EtsBinVec,
+    const_cold: &mut EtsColdVec,
     const_memo: &mut HashMap<u64, RawWord>,
 ) -> Result<CompiledExpr, HeapErr> {
     if word.0 == NIL_RAW {
@@ -3713,6 +3838,7 @@ fn compile_expr_from_heap(
             bound,
             const_words,
             const_bins,
+            const_cold,
             const_memo,
         )?;
         let t = compile_expr_from_heap(
@@ -3722,6 +3848,7 @@ fn compile_expr_from_heap(
             bound,
             const_words,
             const_bins,
+            const_cold,
             const_memo,
         )?;
         return Ok(CompiledExpr::MakeCons(Box::new(h), Box::new(t)));
@@ -3760,6 +3887,7 @@ fn compile_expr_from_heap(
                     bound,
                     const_words,
                     const_bins,
+                    const_cold,
                     const_memo,
                 )?);
             }
@@ -3777,6 +3905,7 @@ fn compile_expr_from_heap(
                 SPACE_LITERAL,
                 const_words,
                 const_bins,
+                const_cold,
                 const_memo,
             )?;
             return Ok(CompiledExpr::Const(lit));
@@ -3809,6 +3938,7 @@ fn compile_expr_from_heap(
                 bound,
                 const_words,
                 const_bins,
+                const_cold,
                 const_memo,
             )?;
             return Ok(CompiledExpr::Unary(op, Box::new(a)));
@@ -3849,6 +3979,7 @@ fn compile_expr_from_heap(
                 bound,
                 const_words,
                 const_bins,
+                const_cold,
                 const_memo,
             )?;
             let b = compile_expr_from_heap(
@@ -3858,6 +3989,7 @@ fn compile_expr_from_heap(
                 bound,
                 const_words,
                 const_bins,
+                const_cold,
                 const_memo,
             )?;
             return Ok(CompiledExpr::Binary(op, Box::new(a), Box::new(b)));
@@ -3870,6 +4002,7 @@ fn compile_expr_from_heap(
         SPACE_LITERAL,
         const_words,
         const_bins,
+        const_cold,
         const_memo,
     )?;
     Ok(CompiledExpr::Const(lit))
@@ -3972,6 +4105,21 @@ impl<'a> TermSource<'a> for EvalSource<'a> {
         } else {
             Some(Arc::new(alloc_tracked_bin_box(arc.get(..byte_len)?)))
         }
+    }
+
+    fn each_cold_carrier(
+        self,
+        word: RawWord,
+        slot_idx: u32,
+        generation: u32,
+        f: &mut dyn FnMut(&ColdRef),
+    ) {
+        let row = match word.ptr_space() {
+            SPACE_DETACHED => self.row,
+            SPACE_LITERAL => self.consts,
+            _ => return,
+        };
+        row_cold_carriers(row, slot_idx, generation).for_each(f);
     }
 }
 
@@ -4493,6 +4641,7 @@ impl CompiledTraceMatchSpec {
             consts: DetachedRow {
                 words,
                 shared_bins: Vec::new_in(OriginAlloc::new()),
+                cold_refs: Vec::new_in(OriginAlloc::new()),
                 root: RawWord::nil(),
             },
         }
@@ -4509,6 +4658,7 @@ impl CompiledTraceMatchSpec {
         let mut const_words: EtsWordVec = Vec::with_capacity_in(16, OriginAlloc::new());
         const_words.push(RawWord::nil());
         let mut const_bins: EtsBinVec = Vec::new_in(OriginAlloc::new());
+        let mut const_cold: EtsColdVec = Vec::new_in(OriginAlloc::new());
         let mut const_memo: HashMap<u64, RawWord> = HashMap::new();
 
         let mut raw_clauses = Vec::new();
@@ -4547,6 +4697,7 @@ impl CompiledTraceMatchSpec {
                 &mut bound_mask,
                 &mut const_words,
                 &mut const_bins,
+                &mut const_cold,
                 &mut const_memo,
             )?;
 
@@ -4567,6 +4718,7 @@ impl CompiledTraceMatchSpec {
                     &bound_mask,
                     &mut const_words,
                     &mut const_bins,
+                    &mut const_cold,
                     &mut const_memo,
                 )?);
                 g_cur = gt;
@@ -4590,6 +4742,7 @@ impl CompiledTraceMatchSpec {
                     &bound_mask,
                     &mut const_words,
                     &mut const_bins,
+                    &mut const_cold,
                     &mut const_memo,
                 )?;
                 body.push(action);
@@ -4604,6 +4757,7 @@ impl CompiledTraceMatchSpec {
             consts: DetachedRow {
                 words: const_words,
                 shared_bins: const_bins,
+                cold_refs: const_cold,
                 root: RawWord::nil(),
             },
         })
@@ -4722,6 +4876,7 @@ fn compile_trace_action_from_heap(
     bound: &[bool; MAX_MATCH_VAR + 1],
     const_words: &mut EtsWordVec,
     const_bins: &mut EtsBinVec,
+    const_cold: &mut EtsColdVec,
     const_memo: &mut HashMap<u64, RawWord>,
 ) -> Result<TraceBodyAction, HeapErr> {
     if heap.ptr_tag(word) == Some(TAG_TUPLE) {
@@ -4752,6 +4907,7 @@ fn compile_trace_action_from_heap(
                         bound,
                         const_words,
                         const_bins,
+                        const_cold,
                         const_memo,
                     )?;
                     return Ok(TraceBodyAction::Message(expr));
@@ -4767,6 +4923,7 @@ fn compile_trace_action_from_heap(
         bound,
         const_words,
         const_bins,
+        const_cold,
         const_memo,
     )?;
     Ok(TraceBodyAction::Expr(expr))

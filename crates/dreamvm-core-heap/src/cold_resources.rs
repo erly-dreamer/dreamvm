@@ -2,12 +2,25 @@
 //! `CR-8` deferred `catch_unwind`-contained `PendingFinalizerQueue` drain with external
 //! `ResourceArc<T>` keep-ref lifecycle tracking, and call-scoped `OriginAlloc<Binary>`
 //! `BytePinSlab` for `#![forbid(unsafe_code)]` Rustler / BIF slicing.
+//!
+//! # Custody
+//!
+//! A slot of a [`SharedColdResourceTable`] lives while some [`ColdRef`] names it. Every
+//! place that holds a copy of the handle term holds one: a process heap's
+//! [`ColdCustodyTable`] (swept by GC like off-heap binaries), a message slab, an ETS
+//! row, a `persistent_term` snapshot, and a Rust [`ResourceArc`]. The slot itself keeps
+//! only a `Weak` back-reference, so the last `ColdRef` drop retires the slot and queues
+//! its destructor on the [`PendingFinalizerQueue`], which a scheduler drains. That is
+//! OTP's magic-binary lifetime: `nif_resource_dtor_prologue` (`erl_nif.c`) runs when the
+//! last reference goes and schedules the destructor as scheduler aux work.
+//!
+//! Retiring takes a shard lock, so no `ColdRef` may drop while a shard lock is held.
 
 use core::any::Any;
 use core::fmt;
 use core::ops::Deref;
 use core::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering as AtomicOrd};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 
@@ -56,9 +69,21 @@ pub const fn cold_handle_header(kind: ColdKind, generation: u32) -> RawWord {
     RawWord(HeaderWord::new(HeaderSubtag::ColdHandle, kind as u8, generation as u64).0)
 }
 
-/// Allocates a 2-word `HDR_COLD_HANDLE` boxed handle (`[header(kind, generation), slot_idx]`) on `HeapMut`.
+/// Allocates a 2-word `HDR_COLD_HANDLE` boxed handle (`[header(kind, generation), slot_idx]`) on
+/// `HeapMut` and registers `cold` in the heap's [`ColdCustodyTable`], so the slot lives as long
+/// as this heap can reach the handle.
 #[inline]
-pub fn alloc_cold_handle_in_heap(heap: &mut HeapMut<'_>, id: ColdHandleId) -> RawWord {
+pub fn alloc_cold_handle_in_heap(heap: &mut HeapMut<'_>, cold: &ColdRef) -> RawWord {
+    heap.cold.insert_clone(cold);
+    alloc_untracked_cold_handle_in_heap(heap, cold.id())
+}
+
+/// Writes the two handle words for `id` without registering custody.
+///
+/// Only for handles of an unshared [`ColdResourceTable`], whose slots have no custody and are
+/// retired explicitly, or when the caller registers the carrier itself.
+#[inline]
+pub fn alloc_untracked_cold_handle_in_heap(heap: &mut HeapMut<'_>, id: ColdHandleId) -> RawWord {
     let hdr = cold_handle_header(id.kind, id.generation);
     let slot_word = RawWord(id.slot_idx as u64);
     let top = heap.young_top;
@@ -118,6 +143,194 @@ const fn decode_cold_handle_words(hdr_w: RawWord, slot_w: RawWord) -> Option<Col
     })
 }
 
+/// One strong claim on a [`SharedColdResourceTable`] slot.
+///
+/// Clones share one custody object per slot generation; when the last clone drops, the slot
+/// retires (see the module docs). Dropping a `ColdRef` takes a shard lock of its table.
+#[derive(Clone)]
+pub struct ColdRef(Arc<ColdCustody>);
+
+struct ColdCustody {
+    id: ColdHandleId,
+    table: Weak<SharedColdInner>,
+}
+
+impl Drop for ColdCustody {
+    fn drop(&mut self) {
+        if let Some(inner) = self.table.upgrade() {
+            SharedColdResourceTable { inner }.retire(self.id.slot_idx, self.id.generation);
+        }
+    }
+}
+
+impl ColdRef {
+    /// The handle this custody keeps alive.
+    #[inline(always)]
+    pub fn id(&self) -> ColdHandleId {
+        self.0.id
+    }
+
+    /// Identity of the owning table ([`SharedColdResourceTable::table_id`]).
+    #[inline(always)]
+    pub fn table_id(&self) -> usize {
+        self.0.table.as_ptr() as usize
+    }
+
+    /// Whether `self` and `other` name the same slot generation of the same table.
+    #[inline(always)]
+    pub fn same_custody(&self, other: &ColdRef) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl fmt::Debug for ColdRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("ColdRef").field(&self.0.id).finish()
+    }
+}
+
+#[inline(always)]
+const fn custody_key(slot_idx: u32, generation: u32) -> u64 {
+    ((generation as u64) << 32) | slot_idx as u64
+}
+
+/// The `(slot_idx, generation)` custody key of the cold-handle object starting at `obj[0]`, or
+/// `None` when `obj` does not start with a cold-handle header.
+#[inline(always)]
+pub fn cold_handle_key(obj: &[RawWord]) -> Option<(u32, u32)> {
+    let hdr = obj.first()?.0;
+    if (hdr & HDR_SUBTAG_MASK) != HDR_COLD_HANDLE {
+        return None;
+    }
+    Some((obj.get(1)?.0 as u32, HeaderWord(hdr).payload() as u32))
+}
+
+struct CustodyEntry {
+    carrier: ColdRef,
+    /// The same `(slot_idx, generation)` issued by another table (handles carry no table id).
+    others: Vec<ColdRef>,
+    in_old: bool,
+    marked_young: bool,
+}
+
+impl CustodyEntry {
+    fn holds(&self, cold: &ColdRef) -> bool {
+        self.carrier.same_custody(cold) || self.others.iter().any(|c| c.same_custody(cold))
+    }
+
+    fn carriers(&self) -> impl Iterator<Item = &ColdRef> {
+        core::iter::once(&self.carrier).chain(self.others.iter())
+    }
+}
+
+/// Per-heap custody of the cold handles a process heap names, beside its `OffHeapBinTable`.
+///
+/// It follows the off-heap binary marking rules: minor GC clears young marks, copying a
+/// handle object marks its entry, promotion sets `in_old`, and the sweep drops unmarked
+/// young entries; a full GC also clears `in_old`. Dropping the table (process exit) drops
+/// every carrier.
+#[derive(Default)]
+pub struct ColdCustodyTable {
+    entries: HashMap<u64, CustodyEntry>,
+}
+
+impl ColdCustodyTable {
+    #[inline]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[inline(always)]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[inline(always)]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Takes custody of `cold`. A heap keeps one carrier per handle, so a duplicate is dropped.
+    pub fn insert(&mut self, cold: ColdRef) {
+        let id = cold.id();
+        match self.entries.entry(custody_key(id.slot_idx, id.generation)) {
+            std::collections::hash_map::Entry::Occupied(mut e) => {
+                if !e.get().holds(&cold) {
+                    e.get_mut().others.push(cold);
+                }
+            }
+            std::collections::hash_map::Entry::Vacant(e) => {
+                e.insert(CustodyEntry {
+                    carrier: cold,
+                    others: Vec::new(),
+                    in_old: false,
+                    marked_young: false,
+                });
+            }
+        }
+    }
+
+    /// Takes custody of a clone of `cold` unless this heap already holds it.
+    pub fn insert_clone(&mut self, cold: &ColdRef) {
+        let id = cold.id();
+        if let Some(e) = self.entries.get(&custody_key(id.slot_idx, id.generation))
+            && e.holds(cold)
+        {
+            return;
+        }
+        self.insert(cold.clone());
+    }
+
+    /// The carriers this heap holds for `(slot_idx, generation)`.
+    pub fn carriers(&self, slot_idx: u32, generation: u32) -> impl Iterator<Item = &ColdRef> {
+        self.entries
+            .get(&custody_key(slot_idx, generation))
+            .into_iter()
+            .flat_map(CustodyEntry::carriers)
+    }
+
+    /// Whether this heap holds custody of `(slot_idx, generation)`.
+    #[inline]
+    pub fn contains(&self, slot_idx: u32, generation: u32) -> bool {
+        self.entries
+            .contains_key(&custody_key(slot_idx, generation))
+    }
+
+    pub(crate) fn reset_all_marks_for_full_gc(&mut self) {
+        for e in self.entries.values_mut() {
+            e.in_old = false;
+            e.marked_young = false;
+        }
+    }
+
+    pub(crate) fn begin_minor_gc(&mut self) {
+        for e in self.entries.values_mut() {
+            e.marked_young = false;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn mark_young(&mut self, slot_idx: u32, generation: u32) {
+        if let Some(e) = self.entries.get_mut(&custody_key(slot_idx, generation)) {
+            e.marked_young = true;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn mark_promoted_old(&mut self, slot_idx: u32, generation: u32) {
+        if let Some(e) = self.entries.get_mut(&custody_key(slot_idx, generation)) {
+            e.in_old = true;
+        }
+    }
+
+    /// Drops every young entry the collection did not mark, returning how many it dropped.
+    pub(crate) fn sweep_unmarked_young(&mut self) -> usize {
+        let before = self.entries.len();
+        self.entries.retain(|_, e| e.in_old || e.marked_young);
+        before - self.entries.len()
+    }
+}
+
 struct ResourceLifecycle {
     keep_count: AtomicUsize,
     deferred_on_keep_drop: Mutex<Option<ResourceEntry>>,
@@ -163,10 +376,15 @@ impl Drop for KeepGuard {
 /// While any `ResourceArc<T>` clone obtained from `ColdResourceTable` remains alive, retiring the
 /// table slot defers `dtor` execution and `ResourceMonitor` firing until the last `ResourceArc<T>`
 /// also drops (matching OTP `enif_keep_resource` / `enif_release_resource`).
+///
+/// One from a [`SharedColdResourceTable`] also carries a [`ColdRef`], so a Rust holder keeps the
+/// slot (and the handle's identity) alive like a term does, as `enif_keep_resource` shares the
+/// resource's single reference count in OTP.
 pub struct ResourceArc<T: Any + Send + Sync + 'static> {
     inner: Arc<T>,
     handle: Option<ColdHandleId>,
     keep_guard: Option<KeepGuard>,
+    custody: Option<ColdRef>,
 }
 
 impl<T: Any + Send + Sync + 'static + fmt::Debug> fmt::Debug for ResourceArc<T> {
@@ -185,6 +403,7 @@ impl<T: Any + Send + Sync + 'static> Clone for ResourceArc<T> {
             inner: Arc::clone(&self.inner),
             handle: self.handle,
             keep_guard: self.keep_guard.clone(),
+            custody: self.custody.clone(),
         }
     }
 }
@@ -205,6 +424,7 @@ impl<T: Any + Send + Sync + 'static> ResourceArc<T> {
             inner: Arc::new(value),
             handle: None,
             keep_guard: None,
+            custody: None,
         }
     }
 
@@ -214,12 +434,19 @@ impl<T: Any + Send + Sync + 'static> ResourceArc<T> {
             inner,
             handle,
             keep_guard: None,
+            custody: None,
         }
     }
 
     #[inline(always)]
     pub fn handle(&self) -> Option<ColdHandleId> {
         self.handle
+    }
+
+    /// The custody this holder keeps on its shared-table slot, if any.
+    #[inline(always)]
+    pub fn cold_ref(&self) -> Option<&ColdRef> {
+        self.custody.as_ref()
     }
 
     #[inline(always)]
@@ -281,6 +508,8 @@ struct ColdSlot {
     generation: u32,
     entry: Option<ColdEntry>,
     next_free: u32,
+    /// Back-reference to the live generation's custody; never strong (see the module docs).
+    custody: Weak<ColdCustody>,
 }
 
 /// Retired cold entry queued for deferred `O(1)`-stack, `catch_unwind`-contained teardown.
@@ -320,7 +549,10 @@ pub struct FinalizerDrainStats {
     pub drained_resources: usize,
     pub drained_magic_refs: usize,
     pub panicked_destructors: usize,
-    pub monitors_fired: Vec<ResourceMonitor>,
+    /// Monitors of finalized resources. They are removed without a `down` callback, as OTP's
+    /// `run_resource_dtor` (`erl_nif.c`) deletes a dying resource's monitors through
+    /// `dtor_demonitor` (`erts_proc_sig_send_demonitor`) instead of firing them.
+    pub demonitored: Vec<ResourceMonitor>,
 }
 
 /// Deferred FIFO queue of retired cold handles drained iteratively (`while let Some(...)`)
@@ -365,7 +597,7 @@ impl PendingFinalizerQueue {
         while let Some(mut fin) = self.queue.pop_front() {
             let is_res = fin.is_resource();
             let mut monitors = fin.take_monitors();
-            stats.monitors_fired.append(&mut monitors);
+            stats.demonitored.append(&mut monitors);
             let res = catch_unwind(AssertUnwindSafe(move || fin.run_destructor()));
             if res.is_err() {
                 stats.panicked_destructors += 1;
@@ -474,6 +706,7 @@ impl ColdResourceTable {
                 generation,
                 entry: Some(entry),
                 next_free: NO_FREE_SLOT,
+                custody: Weak::new(),
             });
             ColdHandleId {
                 slot_idx,
@@ -540,6 +773,7 @@ impl ColdResourceTable {
             inner: arc,
             handle: Some(id),
             keep_guard: Some(guard),
+            custody: None,
         };
         (id, res_arc)
     }
@@ -624,6 +858,7 @@ impl ColdResourceTable {
                 kind: ColdKind::Resource,
             }),
             keep_guard: Some(guard),
+            custody: None,
         })
     }
 
@@ -679,6 +914,21 @@ impl ColdResourceTable {
         }
     }
 
+    /// The custody back-reference of the live `(slot_idx, generation)` of `kind`.
+    fn custody_of(
+        &self,
+        slot_idx: u32,
+        generation: u32,
+        kind: ColdKind,
+    ) -> Option<Weak<ColdCustody>> {
+        let slot = self.slots.get(slot_idx as usize)?;
+        let live_kind = match slot.entry.as_ref()? {
+            ColdEntry::Resource(_) => ColdKind::Resource,
+            ColdEntry::MagicRef(_) => ColdKind::MagicRef,
+        };
+        (slot.generation == generation && live_kind == kind).then(|| slot.custody.clone())
+    }
+
     fn enqueue_or_defer_retired_entry(&self, entry: ColdEntry) {
         match entry {
             ColdEntry::Resource(res) => {
@@ -727,6 +977,7 @@ impl ColdResourceTable {
         };
         let next_gen = slot.generation.wrapping_add(1);
         slot.generation = if next_gen == 0 { 1 } else { next_gen };
+        slot.custody = Weak::new();
         slot.next_free = self.free_head;
         self.free_head = slot_idx;
         self.live_count -= 1;
@@ -888,57 +1139,72 @@ impl SharedColdResourceTable {
             .len()
     }
 
-    pub fn alloc_resource<T: Any + Send + Sync + 'static>(&self, value: T) -> ColdHandleId {
+    /// Allocates in a round-robin shard and returns the slot's first custody.
+    fn alloc_with(&self, alloc: impl FnOnce(&mut ColdResourceTable) -> ColdHandleId) -> ColdRef {
         let shard_idx = self.pick_alloc_shard();
-        let mut id = self.inner.shards[shard_idx]
+        let mut shard = self.inner.shards[shard_idx]
             .0
             .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .alloc_resource(value);
-        id.slot_idx = Self::encode_slot(shard_idx, id.slot_idx);
-        id
+            .unwrap_or_else(|e| e.into_inner());
+        let mut id = alloc(&mut shard);
+        let local_slot = id.slot_idx;
+        id.slot_idx = Self::encode_slot(shard_idx, local_slot);
+        let cold = ColdRef(Arc::new(ColdCustody {
+            id,
+            table: Arc::downgrade(&self.inner),
+        }));
+        if let Some(slot) = shard.slots.get_mut(local_slot as usize) {
+            slot.custody = Arc::downgrade(&cold.0);
+        }
+        cold
+    }
+
+    pub fn alloc_resource<T: Any + Send + Sync + 'static>(&self, value: T) -> ColdRef {
+        self.alloc_with(|shard| shard.alloc_resource(value))
     }
 
     pub fn alloc_resource_with_dtor<T: Any + Send + Sync + 'static>(
         &self,
         value: T,
         dtor: impl FnOnce(&dyn Any) + Send + 'static,
-    ) -> ColdHandleId {
-        let shard_idx = self.pick_alloc_shard();
-        let mut id = self.inner.shards[shard_idx]
-            .0
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .alloc_resource_with_dtor(value, dtor);
-        id.slot_idx = Self::encode_slot(shard_idx, id.slot_idx);
-        id
+    ) -> ColdRef {
+        self.alloc_with(|shard| shard.alloc_resource_with_dtor(value, dtor))
     }
 
+    /// Allocates a resource slot and returns its custody with a keep-counted holder that also
+    /// carries the custody.
     pub fn alloc_resource_arc<T: Any + Send + Sync + 'static>(
         &self,
         arc: Arc<T>,
         dtor: Option<ResourceDtor>,
-    ) -> (ColdHandleId, ResourceArc<T>) {
-        let shard_idx = self.pick_alloc_shard();
-        let (mut id, mut res_arc) = self.inner.shards[shard_idx]
-            .0
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .alloc_resource_arc(arc, dtor);
-        id.slot_idx = Self::encode_slot(shard_idx, id.slot_idx);
-        res_arc.handle = Some(id);
-        (id, res_arc)
+    ) -> (ColdRef, ResourceArc<T>) {
+        let mut res_arc = None;
+        let cold = self.alloc_with(|shard| {
+            let (id, arc) = shard.alloc_resource_arc(arc, dtor);
+            res_arc = Some(arc);
+            id
+        });
+        let mut res_arc = res_arc.expect("alloc_resource_arc returns a holder");
+        res_arc.handle = Some(cold.id());
+        res_arc.custody = Some(cold.clone());
+        (cold, res_arc)
     }
 
-    pub fn alloc_magic_ref(&self, payload: MagicRefPayload) -> ColdHandleId {
-        let shard_idx = self.pick_alloc_shard();
-        let mut id = self.inner.shards[shard_idx]
+    pub fn alloc_magic_ref(&self, payload: MagicRefPayload) -> ColdRef {
+        self.alloc_with(|shard| shard.alloc_magic_ref(payload))
+    }
+
+    /// A new custody of the live handle `id`, or `None` once it retired (its generation moved on
+    /// or its last custody dropped).
+    pub fn custody(&self, id: ColdHandleId) -> Option<ColdRef> {
+        let (shard_idx, local_slot) = Self::decode_slot(id.slot_idx);
+        let weak = self.inner.shards[shard_idx]
             .0
-            .write()
+            .read()
             .unwrap_or_else(|e| e.into_inner())
-            .alloc_magic_ref(payload);
-        id.slot_idx = Self::encode_slot(shard_idx, id.slot_idx);
-        id
+            .custody_of(local_slot, id.generation, id.kind)?;
+        // Upgrade after the read lock is released: no `ColdRef` may drop under a shard lock.
+        weak.upgrade().map(ColdRef)
     }
 
     #[inline]
@@ -964,16 +1230,21 @@ impl SharedColdResourceTable {
         generation: u32,
     ) -> Option<ResourceArc<T>> {
         let (shard_idx, local_slot) = Self::decode_slot(slot_idx);
-        let mut res_arc = self.inner.shards[shard_idx]
-            .0
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .get_resource_arc::<T>(local_slot, generation)?;
+        let (mut res_arc, weak) = {
+            let shard = self.inner.shards[shard_idx]
+                .0
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            let res_arc = shard.get_resource_arc::<T>(local_slot, generation)?;
+            let weak = shard.custody_of(local_slot, generation, ColdKind::Resource);
+            (res_arc, weak)
+        };
         res_arc.handle = Some(ColdHandleId {
             slot_idx,
             generation,
             kind: ColdKind::Resource,
         });
+        res_arc.custody = weak.and_then(|w| w.upgrade()).map(ColdRef);
         Some(res_arc)
     }
 
@@ -1020,7 +1291,7 @@ impl SharedColdResourceTable {
         while let Some(mut fin) = self.pop_one_pending() {
             let is_res = fin.is_resource();
             let mut monitors = fin.take_monitors();
-            stats.monitors_fired.append(&mut monitors);
+            stats.demonitored.append(&mut monitors);
             let res = catch_unwind(AssertUnwindSafe(move || fin.run_destructor()));
             if res.is_err() {
                 stats.panicked_destructors += 1;

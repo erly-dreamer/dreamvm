@@ -533,9 +533,9 @@ impl CoreResourceDomain {
         loop {
             let table_stats = self.table.drain_finalizers();
             report.panicked_callbacks += table_stats.panicked_destructors;
-            if !table_stats.monitors_fired.is_empty() {
+            if !table_stats.demonitored.is_empty() {
                 let mut map = self.monitors.lock().unwrap_or_else(|e| e.into_inner());
-                for fired in &table_stats.monitors_fired {
+                for fired in &table_stats.demonitored {
                     if let Some(id) = fired.ref_raw.as_small() {
                         map.remove(&(id as u64));
                     }

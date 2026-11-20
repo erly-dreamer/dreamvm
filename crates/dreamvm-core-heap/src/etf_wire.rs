@@ -22,7 +22,9 @@ use dreamvm_core_word::{
 };
 
 use crate::binary::{ON_HEAP_BIN_LIMIT, alloc_sub_bin_raw};
-use crate::cold_resources::{ColdKind, cold_handle_header};
+use crate::cold_resources::{
+    ColdHandleId, ColdKind, ColdRef, SharedColdResourceTable, cold_handle_header,
+};
 use crate::flatmap::{MAX_FLATMAP_ARITY, alloc_flatmap_with_descriptor_raw};
 use crate::origin_alloc::OriginAlloc;
 use crate::region::{
@@ -268,6 +270,8 @@ fn is_boxed_like(w: RawWord) -> bool {
 pub struct DetachedEtfSlab {
     pub words: ProcWordVec,
     pub bins: OffHeapBinTable,
+    /// Custody of the live cold handles the decode resolved (see `local_ref_words`).
+    pub cold_refs: Vec<ColdRef>,
     pub root: RawWord,
 }
 
@@ -285,6 +289,7 @@ impl DetachedEtfSlab {
         Self {
             words,
             bins: OffHeapBinTable::new(),
+            cold_refs: Vec::new(),
             root: RawWord::nil(),
         }
     }
@@ -2515,12 +2520,17 @@ impl HeapRollbackCheckpoint {
 
 /// Decodes ETF v131 bytes directly into `HeapMut<'_>` (`SPACE_YOUNG` with `OverflowScratch`
 /// fallback) using an explicit continuation frame stack (`0` Rust call-stack recursion).
+///
+/// `cold_table` is this VM's resource table: an encoded cold handle decodes to the handle while
+/// the table keeps it alive, and to a plain reference otherwise (see `local_ref_words`).
+#[allow(clippy::too_many_arguments)]
 pub fn decode_etf_v131_to_heap(
     bytes: &[u8],
     heap: &mut HeapMut<'_>,
     atoms: &AtomTable,
     nodes: &NodeIdentityTable,
     local_id: &VmIdentity,
+    cold_table: Option<&SharedColdResourceTable>,
     opts: EtfDecodeOpts,
 ) -> Result<EtfDecoded, EtfDecodeErr> {
     let Some((&ver, rest)) = bytes.split_first() else {
@@ -2531,7 +2541,7 @@ pub fn decode_etf_v131_to_heap(
     }
     let ckpt = HeapRollbackCheckpoint::capture(heap);
     let res = {
-        let mut arena = HeapMutArena { heap };
+        let mut arena = HeapMutArena { heap, cold_table };
         decode_term_body_with_arena(rest, &mut arena, atoms, nodes, local_id, &[], opts)
     };
     match res {
@@ -2547,16 +2557,20 @@ pub fn decode_etf_v131_to_heap(
 }
 
 /// Decodes ETF v131 bytes directly into a fresh `OriginAlloc<Processes>`-backed
-/// `SPACE_DETACHED` `DetachedEtfSlab` (`0` Rust call-stack recursion).
+/// `SPACE_DETACHED` `DetachedEtfSlab` (`0` Rust call-stack recursion). `cold_table` resolves
+/// encoded cold handles as in [`decode_etf_v131_to_heap`]; the slab keeps their custody.
 pub fn decode_etf_v131_to_detached(
     bytes: &[u8],
     atoms: &AtomTable,
     nodes: &NodeIdentityTable,
     local_id: &VmIdentity,
+    cold_table: Option<&SharedColdResourceTable>,
     opts: EtfDecodeOpts,
 ) -> Result<(DetachedEtfSlab, usize), EtfDecodeErr> {
     let mut slab = DetachedEtfSlab::new();
-    let decoded = decode_etf_v131_to_detached_into(bytes, &mut slab, atoms, nodes, local_id, opts)?;
+    let decoded = decode_etf_v131_to_detached_into(
+        bytes, &mut slab, atoms, nodes, local_id, cold_table, opts,
+    )?;
     slab.root = decoded.root;
     Ok((slab, decoded.bytes_consumed))
 }
@@ -2568,6 +2582,7 @@ pub fn decode_etf_v131_to_detached_into(
     atoms: &AtomTable,
     nodes: &NodeIdentityTable,
     local_id: &VmIdentity,
+    cold_table: Option<&SharedColdResourceTable>,
     opts: EtfDecodeOpts,
 ) -> Result<EtfDecoded, EtfDecodeErr> {
     let Some((&ver, rest)) = bytes.split_first() else {
@@ -2577,9 +2592,10 @@ pub fn decode_etf_v131_to_detached_into(
         return Err(EtfDecodeErr::InvalidVersion(ver));
     }
     let saved_words_len = slab.words.len();
+    let saved_cold_len = slab.cold_refs.len();
     let saved_root = slab.root;
     let res = {
-        let mut arena = DetachedSlabArena { slab };
+        let mut arena = DetachedSlabArena { slab, cold_table };
         decode_term_body_with_arena(rest, &mut arena, atoms, nodes, local_id, &[], opts)
     };
     match res {
@@ -2592,6 +2608,7 @@ pub fn decode_etf_v131_to_detached_into(
         }
         Err(e) => {
             slab.words.truncate(saved_words_len);
+            slab.cold_refs.truncate(saved_cold_len);
             slab.root = saved_root;
             Err(e)
         }
@@ -2610,7 +2627,12 @@ pub fn decode_dist_body_to_heap(
 ) -> Result<(RawWord, Option<RawWord>), EtfDecodeErr> {
     let ckpt = HeapRollbackCheckpoint::capture(heap);
     let res = (|| {
-        let mut arena = HeapMutArena { heap };
+        // Distribution decodes have no resource table: a cold handle that left this node and
+        // came back decodes to a plain reference.
+        let mut arena = HeapMutArena {
+            heap,
+            cold_table: None,
+        };
         let (ctrl, used) = decode_term_body_with_arena(
             body,
             &mut arena,
@@ -2652,7 +2674,11 @@ pub fn decode_dist_body_to_detached(
     opts: EtfDecodeOpts,
 ) -> Result<(DetachedEtfSlab, RawWord, Option<RawWord>), EtfDecodeErr> {
     let mut slab = DetachedEtfSlab::new();
-    let mut arena = DetachedSlabArena { slab: &mut slab };
+    // No resource table, as in `decode_dist_body_to_heap`.
+    let mut arena = DetachedSlabArena {
+        slab: &mut slab,
+        cold_table: None,
+    };
     let (ctrl, used) = decode_term_body_with_arena(
         body,
         &mut arena,
@@ -2682,66 +2708,44 @@ pub fn decode_dist_body_to_detached(
     Ok((slab, ctrl, payload))
 }
 
-/// The value of a `FLOAT_EXT` string, by `sys_chars_to_double`'s grammar
-/// (`sys_float.c`): `[+-]digits[.,]digits` with an optional
-/// `[eE][+-]digits` exponent and nothing else. Overflow is an error; underflow
-/// is zero.
-fn float_ext_value(text: &[u8]) -> Option<f64> {
-    let digits = |at: usize| text[at..].iter().take_while(|b| b.is_ascii_digit()).count();
-    let mut at = usize::from(matches!(text.first(), Some(b'+' | b'-')));
-    let int = digits(at);
-    if int == 0 {
-        return None;
-    }
-    at += int;
-    let radix = at;
-    if !matches!(text.get(at), Some(b'.' | b',')) {
-        return None;
-    }
-    at += 1;
-    let frac = digits(at);
-    if frac == 0 {
-        return None;
-    }
-    at += frac;
-    if matches!(text.get(at), Some(b'e' | b'E')) {
-        at += 1;
-        at += usize::from(matches!(text.get(at), Some(b'+' | b'-')));
-        let exp = digits(at);
-        if exp == 0 {
-            return None;
-        }
-        at += exp;
-    }
-    if at != text.len() {
-        return None;
-    }
-    let mut normalized = text.to_vec();
-    normalized[radix] = b'.';
-    let value: f64 = core::str::from_utf8(&normalized).ok()?.parse().ok()?;
-    value.is_finite().then_some(value)
-}
-
-/// The boxed words of a local reference read from the wire.
+/// The boxed words of a local reference read from the wire, with the custody that keeps the
+/// handle alive when they name one.
 ///
 /// A cold handle (a resource or magic reference) encodes as a local
 /// `NEWER_REFERENCE_EXT` with bit 31 of `id2` set, its generation in the rest
-/// of `id2`, its kind in `id1`, and its slot in `id0`; it decodes back to that
-/// handle, as OTP's decoder finds a magic reference's binary again by its
-/// number (`erts_magic_ref_lookup_bin`, `erl_bif_unique.c`). References this VM
-/// creates leave bit 31 of `id2` clear.
-fn local_ref_words(id0: u32, id1: u32, id2: u32) -> (RawWord, RawWord) {
+/// of `id2`, its kind in `id1`, and its slot in `id0`. It decodes back to that
+/// handle only while `cold_table` still holds that slot generation alive, as
+/// OTP's decoder finds a magic reference's binary again by its number and makes
+/// an ordinary reference when the lookup fails (`erts_magic_ref_lookup_bin`
+/// in `dec_term`, `external.c`). A released or reused slot, or a decode without
+/// a table, yields a plain local reference from the same three numbers, so it
+/// still prints, compares, and re-encodes as before. References this VM creates
+/// leave bit 31 of `id2` clear.
+fn local_ref_words(
+    id0: u32,
+    id1: u32,
+    id2: u32,
+    cold_table: Option<&SharedColdResourceTable>,
+) -> (RawWord, RawWord, Option<ColdRef>) {
     if id2 & 0x8000_0000 != 0
         && let Some(kind) = u8::try_from(id1).ok().and_then(ColdKind::from_u8)
+        && let Some(table) = cold_table
+        && let Some(cold) = table.custody(ColdHandleId {
+            slot_idx: id0,
+            generation: id2 & 0x7FFF_FFFF,
+            kind,
+        })
     {
         return (
             cold_handle_header(kind, id2 & 0x7FFF_FFFF),
             RawWord(u64::from(id0)),
+            Some(cold),
         );
     }
     (
         RawWord(HeaderWord::new(HeaderSubtag::LocalRef, 0, u64::from(id2)).0),
         RawWord((u64::from(id1) << 32) | u64::from(id0)),
+        None,
     )
 }
 
@@ -2785,6 +2789,7 @@ trait DecodeArena: RawWordSource {
 
 struct HeapMutArena<'a, 'h> {
     heap: &'a mut HeapMut<'h>,
+    cold_table: Option<&'a SharedColdResourceTable>,
 }
 
 /// OTP's canonical large-map trie over `pairs` (unique keys, in map-key order).
@@ -2882,7 +2887,10 @@ impl DecodeArena for HeapMutArena<'_, '_> {
     }
 
     fn alloc_local_ref(&mut self, id0: u32, id1: u32, id2: u32) -> RawWord {
-        let (hdr, word1) = local_ref_words(id0, id1, id2);
+        let (hdr, word1, cold) = local_ref_words(id0, id1, id2, self.cold_table);
+        if let Some(cold) = cold {
+            self.heap.cold.insert(cold);
+        }
         let top = self.heap.young_top;
         if let Some(end) = top.checked_add(2)
             && let Some(dst) = self.heap.young.get_mut(top..end)
@@ -3091,6 +3099,7 @@ impl DecodeArena for HeapMutArena<'_, '_> {
 
 struct DetachedSlabArena<'a> {
     slab: &'a mut DetachedEtfSlab,
+    cold_table: Option<&'a SharedColdResourceTable>,
 }
 
 impl RawWordSource for DetachedSlabArena<'_> {
@@ -3170,7 +3179,12 @@ impl DecodeArena for DetachedSlabArena<'_> {
     }
 
     fn alloc_local_ref(&mut self, id0: u32, id1: u32, id2: u32) -> RawWord {
-        let (hdr, w1) = local_ref_words(id0, id1, id2);
+        let (hdr, w1, cold) = local_ref_words(id0, id1, id2, self.cold_table);
+        if let Some(cold) = cold
+            && !self.slab.cold_refs.iter().any(|c| c.same_custody(&cold))
+        {
+            self.slab.cold_refs.push(cold);
+        }
         self.slab.alloc_obj(TAG_BOXED, &[hdr, w1])
     }
 
@@ -5017,38 +5031,49 @@ mod wire_decode_tests {
     use super::*;
 
     #[test]
-    fn float_ext_strings_follow_otp_grammar() {
-        assert_eq!(float_ext_value(b"2.5"), Some(2.5));
-        assert_eq!(float_ext_value(b"2.5"), Some(2.5));
-        assert_eq!(float_ext_value(b"-1.5e-3"), Some(-1.5e-3));
-        assert_eq!(float_ext_value(b"1.0e-400"), Some(0.0));
-        for rejected in [
-            &b" 3.14"[..],
-            b"3.14 ",
-            b"3e5",
-            b"3.",
-            b".5",
-            b"1.0e999",
-            b"1.0e",
-            b"",
-        ] {
-            assert_eq!(float_ext_value(rejected), None, "{rejected:?}");
-        }
+    fn a_live_cold_handle_reference_decodes_back_to_the_handle() {
+        let table = SharedColdResourceTable::new();
+        let cold = table.alloc_resource(7u64);
+        let id = cold.id();
+        let (hdr, slot, decoded) = local_ref_words(
+            id.slot_idx,
+            ColdKind::Resource as u32,
+            0x8000_0000 | id.generation,
+            Some(&table),
+        );
+        assert_eq!(hdr, cold_handle_header(ColdKind::Resource, id.generation));
+        assert_eq!(slot, RawWord(u64::from(id.slot_idx)));
+        assert!(decoded.is_some_and(|d| d.same_custody(&cold)));
     }
 
     #[test]
-    fn a_cold_handle_reference_decodes_back_to_the_handle() {
-        // The words `encode` writes for a magic reference in slot 9, generation 5.
-        let (hdr, slot) = local_ref_words(9, ColdKind::MagicRef as u32, 0x8000_0000 | 5);
-        assert_eq!(hdr, cold_handle_header(ColdKind::MagicRef, 5));
-        assert_eq!(slot, RawWord(9));
+    fn a_released_or_unresolved_cold_handle_decodes_to_a_plain_reference() {
+        let table = SharedColdResourceTable::new();
+        let id = table.alloc_resource(7u64).id();
+        assert_eq!(
+            table.live_count(),
+            0,
+            "the last custody drop retires the slot"
+        );
+        let id2 = 0x8000_0000 | id.generation;
+        for cold_table in [Some(&table), None] {
+            let (hdr, word1, decoded) =
+                local_ref_words(id.slot_idx, ColdKind::Resource as u32, id2, cold_table);
+            assert!(decoded.is_none());
+            assert_eq!(hdr.0 & HDR_SUBTAG_MASK, HDR_LOCAL_REF);
+            assert_eq!(RawWord::header_payload(hdr.0), id2 as usize);
+            assert_eq!(
+                word1,
+                RawWord(((ColdKind::Resource as u64) << 32) | u64::from(id.slot_idx))
+            );
+        }
         // An ordinary local reference keeps its three id words.
-        let (hdr, word1) = local_ref_words(1, 2, 3);
+        let (hdr, word1, _) = local_ref_words(1, 2, 3, Some(&table));
         assert_eq!(hdr.0 & HDR_SUBTAG_MASK, HDR_LOCAL_REF);
         assert_eq!(RawWord::header_payload(hdr.0), 3);
         assert_eq!(word1, RawWord((2 << 32) | 1));
         // Bit 31 with an unknown kind is not a cold handle.
-        let (hdr, _) = local_ref_words(1, 7, 0x8000_0003);
+        let (hdr, _, _) = local_ref_words(1, 7, 0x8000_0003, Some(&table));
         assert_eq!(hdr.0 & HDR_SUBTAG_MASK, HDR_LOCAL_REF);
     }
 }
