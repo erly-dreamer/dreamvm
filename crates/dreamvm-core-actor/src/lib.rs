@@ -1272,7 +1272,9 @@ impl FlushedMonitorSet {
 pub struct ColdSuspendedState {
     /// `process_flag(scheduler, N)` / `{scheduler, N}` binding, `0` when unbound.
     pub bound_scheduler: u16,
-    pub wait_reason: u32,
+    /// Parked by a `port_command` or `Port !` on a busy port: only the port's resume
+    /// signal wakes the process, as `erts_suspend` does, so the command retries then.
+    pub parked_on_busy_port: bool,
     pub last_fault_pc: u32,
     pub outbound_monitors: Vec<(u64, RawWord), OriginAlloc<Processes>>,
     pub flushed_monitors: FlushedMonitorSet,
@@ -1322,7 +1324,7 @@ impl ColdSuspendedState {
         Box::new_in(
             Self {
                 bound_scheduler: 0,
-                wait_reason: 0,
+                parked_on_busy_port: false,
                 last_fault_pc: 0,
                 outbound_monitors: Vec::new_in(OriginAlloc::new()),
                 flushed_monitors: FlushedMonitorSet::new_in_proc(),
@@ -2025,6 +2027,14 @@ impl Actor {
             self.hot.status,
             ActorStatus::WaitingRecv | ActorStatus::WaitingTimer
         ) && self.is_clauseless_beam_wait()
+        {
+            return false;
+        }
+        if self
+            .exec
+            .cold_suspended
+            .as_ref()
+            .is_some_and(|c| c.parked_on_busy_port)
         {
             return false;
         }

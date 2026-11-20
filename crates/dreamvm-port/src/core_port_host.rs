@@ -64,8 +64,6 @@ pub struct CorePortAtoms {
     pub closed: u32,
     /// `"connected"`
     pub connected: u32,
-    /// `"busy_resume"`
-    pub busy_resume: u32,
     /// `"exit_status"`
     pub exit_status: u32,
     /// `"eof"`
@@ -137,7 +135,6 @@ impl CorePortAtoms {
             normal: ATOM_NORMAL,
             closed: atoms.intern("closed"),
             connected: atoms.intern("connected"),
-            busy_resume: atoms.intern("busy_resume"),
             exit_status: atoms.intern("exit_status"),
             eof: atoms.intern("eof"),
             eol: atoms.intern("eol"),
@@ -181,7 +178,6 @@ impl CorePortAtoms {
             normal: self.normal,
             closed: self.closed,
             connected: self.connected,
-            busy_resume: self.busy_resume,
         }
     }
 }

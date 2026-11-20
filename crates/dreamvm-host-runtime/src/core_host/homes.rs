@@ -4506,17 +4506,10 @@ impl dreamvm_core_actor::CoreSubsystemHooks for HostBeamSubsystems {
         caller_pid: RawWord,
         data: &[u8],
         flags: u32,
-    ) -> Result<bool, u32> {
-        use dreamvm_core_actor::io_port_driver::PortCmdResult;
-        match self.port_host.port_command(port, caller_pid, data, flags) {
-            Ok(
-                PortCmdResult::SyncOk
-                | PortCmdResult::QueuedAsync { .. }
-                | PortCmdResult::BusySuspend,
-            ) => Ok(true),
-            Ok(PortCmdResult::BusyFalse) => Ok(false),
-            Err(e) => Err(self.map_port_err(e)),
-        }
+    ) -> Result<dreamvm_core_actor::io_port_driver::PortCmdResult, u32> {
+        self.port_host
+            .port_command(port, caller_pid, data, flags)
+            .map_err(|e| self.map_port_err(e))
     }
 
     fn port_close(&self, port: RawWord, caller_pid: RawWord, via_msg: bool) -> Result<(), u32> {

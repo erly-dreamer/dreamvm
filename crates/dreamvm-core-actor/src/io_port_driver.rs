@@ -642,7 +642,6 @@ pub struct PortAtomIds {
     pub normal: u32,
     pub closed: u32,
     pub connected: u32,
-    pub busy_resume: u32,
 }
 
 /// Production [`IoTrapHost`] wired directly onto [`PidSlotDirectory`] (`SchedulerDoorbell`).
@@ -948,24 +947,8 @@ impl IoTrapHost for DirectoryIoTrapHost {
         );
     }
 
-    fn resume_busy_waiter(&self, waiter_pid: RawWord, port_word: RawWord) {
-        let payload = DetachedTerm::InlineWords {
-            root: RawWord::direct(TAG_TUPLE, SPACE_DETACHED, 0),
-            len: 3,
-            words: [
-                RawWord::tuple_header(2),
-                RawWord::atom(self.atoms.busy_resume),
-                port_word,
-                RawWord::nil(),
-            ],
-        };
-        let sent = self.send_signal_counted(
-            waiter_pid,
-            SignalEnvelope::Message {
-                from: port_word,
-                payload,
-            },
-        );
+    fn resume_busy_waiter(&self, waiter_pid: RawWord, _port_word: RawWord) {
+        let sent = self.send_signal_counted(waiter_pid, SignalEnvelope::PollHome);
         if !sent && let Some((sched_home, _, _)) = waiter_pid.as_pid() {
             self.wake_home(sched_home);
         }
@@ -1788,7 +1771,9 @@ impl PortTable {
                     return Ok(PortCmdResult::BusyFalse);
                 }
                 if (flags & PORT_CMD_FLAG_FORCE) == 0 {
-                    inner.busy_waiters.push_back(caller_pid.0);
+                    if !inner.busy_waiters.contains(&caller_pid.0) {
+                        inner.busy_waiters.push_back(caller_pid.0);
+                    }
                     slot.sync_probe(&inner);
                     return Ok(PortCmdResult::BusySuspend);
                 }

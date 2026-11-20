@@ -9,7 +9,7 @@ use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use dreamvm_core_actor::trace_registry::{ProfileTimestamp, ShardControl};
+use dreamvm_core_actor::io_port_driver::PortCmdResult;
 use dreamvm_core_actor::{
     ALIAS_PRIORITY_FLAG, ALIAS_REF_FLAG, Actor, ActorStatus, AsyncActorBody, AsyncFutureHome,
     AsyncHandle, AsyncPoll, AsyncTurnCtx, DetachedTerm, ExecutionHome, FiberCoroutine, FlightKind,
@@ -190,17 +190,50 @@ fn external_id_kind_of(heap: &RegionOwner, w: RawWord) -> Option<u8> {
     .flatten()
 }
 
+/// The error `emit_beam_send` answers when a send to a busy port parked nothing: the
+/// sender must suspend and re-execute the send once the port resumes it
+/// (`ERTS_PORT_OP_BUSY` in `do_send`, `bif.c`). Callers that can park use
+/// [`park_on_busy_port`]; the rest never see it because they do not send to ports.
+pub const ERR_PORT_BUSY_PARK: u32 = u32::MAX;
+
+/// Parks the running process until its busy port resumes it, then re-runs the instruction at
+/// `pc`. The port holds the process on its busy-waiter list.
+pub fn park_on_busy_port(env: &mut InterpTurnEnv<'_, '_>, pc: usize, reds: u32) -> TurnOutcome {
+    ensure_cold_state(env.cold_suspended).parked_on_busy_port = true;
+    *env.pc = pc as u32;
+    *env.reductions_left = reds;
+    TurnOutcome::WAITING_RECV
+}
+
+fn port_send_status(sent: PortSend) -> Result<&'static str, u32> {
+    match sent {
+        PortSend::Done => Ok("ok"),
+        PortSend::Suspend => Err(ERR_PORT_BUSY_PARK),
+        PortSend::NoSuspend => Ok("nosuspend"),
+    }
+}
+
+/// How a `Port ! Msg` ended.
+enum PortSend {
+    Done,
+    /// The port is busy and the sender must wait.
+    Suspend,
+    /// The port is busy and the send asked for `nosuspend`.
+    NoSuspend,
+}
+
 fn send_to_port_or_badsig(
     env: &mut InterpTurnEnv<'_, '_>,
     kctx: &mut KernelTurnCtx<'_>,
     port: RawWord,
     msg: RawWord,
-) {
+    nosuspend: bool,
+) -> PortSend {
     let (Some(subs), Some(atoms)) = (kctx.dir.subsystems(), env.atoms) else {
-        return;
+        return PortSend::Done;
     };
     let Some(port_owner) = subs.port_connected_owner(port) else {
-        return;
+        return PortSend::Done;
     };
     // `do_send`'s `port_common` traces a live port by its id, before the command.
     if (*kctx.gates & gate_bits::TRACE_SEND_RECV) != 0 {
@@ -239,11 +272,21 @@ fn send_to_port_or_badsig(
         {
             match atoms.resolve(tag_a).as_deref() {
                 Some("command") => {
-                    if let Some(bytes) = crate::beam_ops::collect_iodata_turn(env.heap, arg_w)
-                        && subs.port_command(port, owner, &bytes, 0).is_ok()
-                    {
-                        kctx.dir.statistics.record_io_output(bytes.len());
-                        handled_valid = true;
+                    if let Some(bytes) = crate::beam_ops::collect_iodata_turn(env.heap, arg_w) {
+                        let flags = if nosuspend {
+                            dreamvm_core_actor::io_port_driver::PORT_CMD_FLAG_NOSUSPEND
+                        } else {
+                            0
+                        };
+                        match subs.port_command(port, env.self_pid, &bytes, flags) {
+                            Ok(PortCmdResult::BusySuspend) => return PortSend::Suspend,
+                            Ok(PortCmdResult::BusyFalse) => return PortSend::NoSuspend,
+                            Ok(_) => {
+                                kctx.dir.statistics.record_io_output(bytes.len());
+                                handled_valid = true;
+                            }
+                            Err(_) => {}
+                        }
                     }
                 }
                 Some("connect") if subs.port_connect(port, owner, arg_w, true).is_ok() => {
@@ -261,6 +304,7 @@ fn send_to_port_or_badsig(
             reason: badsig,
         });
     }
+    PortSend::Done
 }
 
 pub fn emit_beam_send_with_opts(
@@ -306,8 +350,9 @@ pub fn emit_beam_send_with_opts(
             return Err(ATOM_BADARG);
         };
         if reg_target.as_port().is_some() {
-            send_to_port_or_badsig(env, kctx, reg_target, msg);
-            return Ok("ok");
+            return port_send_status(send_to_port_or_badsig(
+                env, kctx, reg_target, msg, nosuspend,
+            ));
         }
         let seq_token = crate::trace_ops::on_send(env, kctx, dst, reg_target, msg);
         let det = DetachedTerm::from_owner(env.heap, msg);
@@ -346,8 +391,7 @@ pub fn emit_beam_send_with_opts(
         return Ok("ok");
     }
     if dst.as_port().is_some() {
-        send_to_port_or_badsig(env, kctx, dst, msg);
-        return Ok("ok");
+        return port_send_status(send_to_port_or_badsig(env, kctx, dst, msg, nosuspend));
     }
     if let Some((reg_atom, node_atom)) = env
         .heap
@@ -372,7 +416,9 @@ pub fn emit_beam_send_with_opts(
         if node_atom == local_node {
             if let Some(reg_target) = kctx.dir.whereis_name(reg_atom) {
                 if reg_target.as_port().is_some() {
-                    send_to_port_or_badsig(env, kctx, reg_target, msg);
+                    return port_send_status(send_to_port_or_badsig(
+                        env, kctx, reg_target, msg, nosuspend,
+                    ));
                 } else {
                     let seq_token = crate::trace_ops::on_send(env, kctx, dst, reg_target, msg);
                     let det = DetachedTerm::from_owner(env.heap, msg);
@@ -1779,6 +1825,7 @@ pub fn try_eval_kernel_bif<'code>(
                 } else {
                     msg
                 })),
+                Err(ERR_PORT_BUSY_PARK) => Some(Err(Err(park_on_busy_port(env, pc, *reds)))),
                 Err(atom_err) => Some(Err(raise_beam_error(
                     env,
                     pc,
@@ -3784,9 +3831,13 @@ pub fn try_eval_port_bif<'code>(
                 return Some(port_err(env, ATOM_BADARG));
             };
             match subs.port_command(port_w, env.self_pid, &bytes, flags) {
-                Ok(ok_b) => {
+                // Nothing was written: the caller waits on the port and runs the command
+                // again when the port resumes it (`erts_internal_port_command_3`).
+                Ok(PortCmdResult::BusySuspend) => Some(Err(Err(park_on_busy_port(env, pc, reds)))),
+                Ok(PortCmdResult::BusyFalse) => Some(Ok(bool_word(false))),
+                Ok(_) => {
                     kctx.dir.statistics.record_io_output(bytes.len());
-                    Some(Ok(bool_word(ok_b)))
+                    Some(Ok(bool_word(true)))
                 }
                 Err(err_a) => Some(port_err(env, err_a)),
             }
@@ -6966,7 +7017,13 @@ impl SchedulerShard {
                 if let Some(Some(actor)) = self.slots.get_mut(slot_idx as usize) {
                     actor.hot.status = ActorStatus::WaitingRecv;
                     let mut probe_cur = actor.hot.save_cursor;
-                    if !actor.is_clauseless_beam_wait()
+                    let parked_on_port = actor
+                        .exec
+                        .cold_suspended
+                        .as_ref()
+                        .is_some_and(|c| c.parked_on_busy_port);
+                    if !parked_on_port
+                        && !actor.is_clauseless_beam_wait()
                         && actor
                             .exec
                             .mailbox

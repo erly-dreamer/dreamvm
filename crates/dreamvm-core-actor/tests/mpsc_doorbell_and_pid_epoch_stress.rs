@@ -49,7 +49,6 @@ fn make_port_atoms() -> PortAtomIds {
         normal: ATOM_NORMAL,
         closed: 105,
         connected: 107,
-        busy_resume: 106,
     }
 }
 

@@ -25,6 +25,7 @@ use dreamvm_core_word::{
     TAG_BOXED, TAG_CONS, TAG_OVERFLOW, TAG_TUPLE,
 };
 
+use crate::io_port_driver::PortCmdResult;
 use crate::{
     Actor, ActorSeqToken, ActorStatus, AsyncActorBody, DetachedSeqTraceToken, LocalTimerWheel,
     MonitorEntry, apply_trace_flags, gate_bits,
@@ -1340,7 +1341,7 @@ pub trait CoreSubsystemHooks: Send + Sync {
         caller_pid: RawWord,
         data: &[u8],
         flags: u32,
-    ) -> Result<bool, u32> {
+    ) -> Result<PortCmdResult, u32> {
         Err(ATOM_BADARG)
     }
 
@@ -3372,6 +3373,10 @@ pub fn fold_signal_into_actor(
             SignalFoldResult::KeepRunning { woke: false }
         }
         SignalEnvelope::PollHome => {
+            // The resume of a sender parked on a busy port arrives as `PollHome`.
+            if let Some(cold) = actor.exec.cold_suspended.as_mut() {
+                cold.parked_on_busy_port = false;
+            }
             let woke = actor.wake_on_message(wheel);
             SignalFoldResult::KeepRunning { woke }
         }

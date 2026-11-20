@@ -42,7 +42,9 @@ use crate::beam_ops::{
     raise_func_info_clause, raise_or_unwind, read_exact_f64, read_num_as_f64, read_op16,
     read_reg16, tail_dealloc_after_call_fun, tuple_arity_of, write_reg16,
 };
-use crate::cluster::{KernelTurnCtx, emit_beam_send, flush_self_turn_signals};
+use crate::cluster::{
+    ERR_PORT_BUSY_PARK, KernelTurnCtx, emit_beam_send, flush_self_turn_signals, park_on_busy_port,
+};
 
 /// Mutable state view passed into `run_turn`.
 pub struct InterpTurnEnv<'a, 'code> {
@@ -1598,6 +1600,7 @@ pub fn run_turn_with_kernel(
                         reds = reds.saturating_sub(1);
                         pc += 1;
                     }
+                    Err(ERR_PORT_BUSY_PARK) => return park_on_busy_port(env, pc, reds),
                     Err(atom_err) => {
                         match raise_beam_error(env, pc, reds, ATOM_ERROR, RawWord::atom(atom_err)) {
                             Ok(next_pc) => pc = next_pc,

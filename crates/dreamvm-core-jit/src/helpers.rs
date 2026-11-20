@@ -27,7 +27,8 @@ use dreamvm_core_exec::beam_ops::{
     read_op16, tail_dealloc_after_call_fun, tuple_arity_of, write_reg16,
 };
 use dreamvm_core_exec::cluster::{
-    KernelTurnCtx, KernelTurnEvent, emit_beam_send, flush_self_turn_signals,
+    ERR_PORT_BUSY_PARK, KernelTurnCtx, KernelTurnEvent, emit_beam_send, flush_self_turn_signals,
+    park_on_busy_port,
 };
 use dreamvm_core_exec::interp::{InterpTurnEnv, exceeds_max_heap_kill, gc_turn_roots};
 use dreamvm_core_heap::bs_match::{
@@ -1539,6 +1540,7 @@ pub extern "C" fn rt_exec_complex(
                         *env.reductions_left = reds.saturating_sub(1);
                         Ok(pc + 1)
                     }
+                    Err(ERR_PORT_BUSY_PARK) => Err(park_on_busy_port(env, pc, reds)),
                     Err(atom_err) => {
                         raise_beam_error(env, pc, reds, ATOM_ERROR, RawWord::atom(atom_err))
                     }
