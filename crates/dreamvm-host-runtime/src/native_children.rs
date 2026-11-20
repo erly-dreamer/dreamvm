@@ -499,6 +499,18 @@ fn cbif_start_native_child_4<'call>(
     start_native_child(env, ref_v.raw(), type_v.raw(), args_v.raw(), name_v.raw())
 }
 
+/// The Erlang `dreamvm` support module that defines `dreamvm:spawn_native/2,3`.
+///
+/// Every VM that runs BEAM code loads it; a VM attached through
+/// [`NativeChildAttachment`] loads it through its owning runtime.
+pub const DREAMVM_MODULE_BEAM: &[u8] = include_bytes!("../fixtures/dreamvm.beam");
+
+/// The Erlang `dreamvm_native` support module that defines
+/// `dreamvm_native:get_state/1,2` (`sources/dreamvm_native.erl`).
+///
+/// Loaded beside [`DREAMVM_MODULE_BEAM`] by every VM that loads that one.
+pub const DREAMVM_NATIVE_MODULE_BEAM: &[u8] = include_bytes!("../fixtures/dreamvm_native.beam");
+
 inventory::submit! {
     CoreBifRegistration {
         module: "__dreamvm_host",

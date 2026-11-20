@@ -124,6 +124,12 @@ pub(crate) fn build_core_vm_configured(
     // `dreamvm:spawn_native/2,3`; `install_core_vm_subsystems` attaches its Rust host.
     vm.load_bytes(dreamvm_host_runtime::DREAMVM_MODULE_BEAM, "dreamvm.beam")
         .map_err(|e| format!("failed to load the dreamvm support module: {e}"))?;
+    // `dreamvm_native:get_state/1,2`.
+    vm.load_bytes(
+        dreamvm_host_runtime::DREAMVM_NATIVE_MODULE_BEAM,
+        "dreamvm_native.beam",
+    )
+    .map_err(|e| format!("failed to load the dreamvm_native support module: {e}"))?;
     vm.set_online_schedulers(online);
     vm.enable_real_time_clock();
     if mode == CoreEngineMode::Jit {
