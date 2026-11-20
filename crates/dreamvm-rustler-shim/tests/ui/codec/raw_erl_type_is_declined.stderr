@@ -1,4 +1,4 @@
-error[E0599]: no method named `get_erl_type` found for struct `rustler::Term<'call>` in the current scope
+error[E0599]: no method named `get_erl_type` found for struct `rustler::Term<'a>` in the current scope
  --> tests/ui/codec/raw_erl_type_is_declined.rs:4:18
   |
 4 |     let _ = term.get_erl_type();

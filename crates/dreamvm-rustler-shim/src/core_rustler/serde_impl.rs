@@ -750,7 +750,7 @@ impl<'de, 'a: 'de> de::Deserializer<'de> for Deserializer<'a> {
             }
             TermType::Float => visitor.visit_f64(parse_number::<f64>(&self.term)?),
             TermType::Binary => self.deserialize_str(visitor),
-            TermType::List | TermType::EmptyList => self.deserialize_seq(visitor),
+            TermType::List => self.deserialize_seq(visitor),
             TermType::Map => {
                 let iter = MapIterator::new(self.term).ok_or(Error::ExpectedMap)?;
                 let de = match validate_struct(&self.term, None) {

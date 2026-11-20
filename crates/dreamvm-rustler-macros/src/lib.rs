@@ -195,6 +195,14 @@ pub fn resource_impl(attr: TokenStream, item: TokenStream) -> TokenStream {
                     registration: #registration,
                 }
             }
+            ::rustler::__private::inventory::submit! {
+                ::rustler::__private::CoreRustlerResourceInit {
+                    module: crate::#module_const,
+                    native_impl: env!("CARGO_PKG_NAME"),
+                    registration: #registration,
+                    register_fn: ::rustler::__private::stage_resource_in_tx::<#type_path>,
+                }
+            }
         }
     });
 
@@ -440,8 +448,8 @@ fn lower_nif(attr: TokenStream2, mut user_fn: ItemFn) -> syn::Result<TokenStream
                     };
                     schedule = match s.value().as_str() {
                         "Normal" => RustlerSchedule::Normal,
-                        "DirtyCpu" => RustlerSchedule::DirtyCpu(s.clone()),
-                        "DirtyIo" => RustlerSchedule::DirtyIo(s.clone()),
+                        "DirtyCpu" => RustlerSchedule::DirtyCpu,
+                        "DirtyIo" => RustlerSchedule::DirtyIo,
                         other => {
                             return Err(syn::Error::new_spanned(
                                 lit,
@@ -476,38 +484,7 @@ fn lower_nif(attr: TokenStream2, mut user_fn: ItemFn) -> syn::Result<TokenStream
     validate_nif_name(&exported_name, exported_name_span)?;
 
     let env_param = rustler_env_param(&user_fn)?;
-    // Collapse repeated Rustler options only after parsing all of them:
-    // Rustler 0.37 overwrites its stored name/schedule on every occurrence, so
-    // only the final value reaches the generated NIF registration.
-    let name_option = custom_name.map(|name| quote! { name = #name });
-    let schedule_option = schedule
-        .dream_schedule()
-        .map(|schedule| quote! { schedule = #schedule });
-    // Rustler's source-compatible baseline is fixed at one reduction and must
-    // never be silently replaced by DREAM-native calibration. The body owns
-    // any additional live charge requested through consume_timeslice.
-    let cost_options = [
-        quote! { cost = 1 },
-        quote! { charge_owner = "body" },
-        quote! { __dreamvm_authoring = "rustler" },
-    ];
-    let extra = name_option
-        .into_iter()
-        .chain(schedule_option)
-        .chain(cost_options);
-
-    // The module is read from the crate-root const `init!` defines. The `bif`
-    // attribute is named through the shim's `__private` re-export so it resolves
-    // in a crate that only `use rustler::...`.
-    let module_const = syn::Ident::new(MODULE_CONST, proc_macro2::Span::call_site());
-    let options = quote! { module = crate::#module_const #(, #extra)* };
-    lower_selected_semantic_call(
-        &mut user_fn,
-        env_param.as_ref(),
-        &schedule,
-        &exported_name,
-        options,
-    )
+    lower_core_nif_call(&mut user_fn, env_param.as_ref(), &schedule, &exported_name)
 }
 
 /// Return the first Rustler `Env` parameter, rejecting every placement Rustler
@@ -538,12 +515,11 @@ fn is_rustler_env_type(ty: &Type) -> bool {
     )
 }
 
-fn lower_selected_semantic_call(
+fn lower_core_nif_call(
     user_fn: &mut ItemFn,
     env_param: Option<&(Pat, Type)>,
     schedule: &RustlerSchedule,
     exported_name: &str,
-    bif_options: TokenStream2,
 ) -> syn::Result<TokenStream2> {
     rebind_call_lifetimes(user_fn);
     let original_body = &user_fn.block;
@@ -570,20 +546,19 @@ fn lower_selected_semantic_call(
         decode.push(quote_spanned! {param.span()=>
             let #pattern: #ty = match ::rustler::Decoder::decode(__rustler_args[#index]) {
                 ::core::result::Result::Ok(value) => value,
-                ::core::result::Result::Err(error) => return
-                    ::rustler::__private::NifReturnable::into_returned(error, __rustler_env),
+                ::core::result::Result::Err(error) => return ::core::result::Result::Err(error),
             };
         });
     }
     let env = env_param.map(|(pattern, _)| quote! { let #pattern = __rustler_env; });
     let name = &user_fn.sig.ident;
-    let callback = Ident::new(&format!("__dream_rustler_{name}_call"), name.span());
-    let core_shim = Ident::new(&format!("__dream_rustler_{name}_core_bif"), name.span());
+    let upper = name.to_string().to_uppercase();
+    let item_module_const = Ident::new(&format!("{upper}_MODULE"), name.span());
+    let item_name_const = Ident::new(&format!("{upper}_NAME"), name.span());
+    let item_arity_const = Ident::new(&format!("{upper}_ARITY"), name.span());
+    let item_bif_const = Ident::new(&format!("{upper}_BIF"), name.span());
     let module_const = Ident::new(MODULE_CONST, Span::call_site());
     let attrs = &user_fn.attrs;
-    // Conditional compilation governs both generated halves. Declaration
-    // attributes stay on the canonical provider rather than registering the
-    // source-free callback as another NIF.
     let callback_attrs: Vec<_> = attrs
         .iter()
         .filter(|attribute| {
@@ -593,69 +568,75 @@ fn lower_selected_semantic_call(
     let visibility = &user_fn.vis;
     let scheduler = match schedule {
         RustlerSchedule::Normal => quote! { Normal },
-        RustlerSchedule::DirtyCpu(_) => quote! { DirtyCpu },
-        RustlerSchedule::DirtyIo(_) => quote! { DirtyIo },
+        RustlerSchedule::DirtyCpu => quote! { DirtyCpu },
+        RustlerSchedule::DirtyIo => quote! { DirtyIo },
     };
+    let arity_u32 = arity as u32;
     Ok(quote! {
         #(#callback_attrs)*
-        fn #callback(
-            process: &mut dyn ::rustler::__private::bif_traits::NifCallProcessEnv,
-            timeslice: &mut dyn ::rustler::__private::resources::NativeLoadTimeslice,
-            arguments: &[::std::sync::Arc<::rustler::__private::bif_traits::NifCallTermDocument>],
-        ) -> ::rustler::__private::SelectedNifCallOutcome {
-            ::rustler::__private::with_selected_nif_call(process, timeslice, arguments,
-                |__rustler_env, __rustler_args| {
-                    #env
-                    #(#decode)*
-                    let value: #output = (move || -> #output #original_body)();
-                    ::rustler::__private::NifReturnable::into_returned(value, __rustler_env)
-                })
-        }
+        #[doc(hidden)]
+        #[allow(dead_code, non_upper_case_globals)]
+        pub const #item_module_const: &str = crate::#module_const;
         #(#callback_attrs)*
         #[doc(hidden)]
-        fn #core_shim<'ctx, 'call, 'vm>(
-            env: &mut ::rustler::__private::core_bif::CoreBifEnv<'ctx, 'call, 'vm>,
-            args: &[::rustler::__private::core_bif::BifVal<'call>],
-        ) -> ::rustler::__private::core_bif::BifRet<'call> {
-            ::rustler::__private::invoke_selected_nif_on_core_env(
-                env,
-                args,
-                #callback,
-                ::rustler::__private::error::BifSchedule::#scheduler,
-                crate::#module_const,
-                env!("CARGO_PKG_NAME"),
-            )
+        #[allow(dead_code, non_upper_case_globals)]
+        pub const #item_name_const: &str = #exported_name;
+        #(#callback_attrs)*
+        #[doc(hidden)]
+        #[allow(dead_code, non_upper_case_globals)]
+        pub const #item_arity_const: u32 = #arity_u32;
+        #(#callback_attrs)*
+        #[doc(hidden)]
+        #[allow(dead_code, non_upper_case_globals)]
+        pub const #item_bif_const: ::rustler::__private::core_bif::BifDeclaration =
+            ::rustler::__private::core_bif::BifDeclaration {
+                module: crate::#module_const,
+                function: #exported_name,
+                arity: #arity_u32,
+                native_impl: env!("CARGO_PKG_NAME"),
+            };
+        #(#callback_attrs)*
+        ::rustler::__private::inventory::submit! {
+            ::rustler::__private::core_bif::BifDeclaration {
+                module: crate::#module_const,
+                function: #exported_name,
+                arity: #arity_u32,
+                native_impl: env!("CARGO_PKG_NAME"),
+            }
         }
         #(#callback_attrs)*
         ::rustler::__private::inventory::submit! {
             ::rustler::__private::core_bif::CoreBifRegistration {
                 module: crate::#module_const,
                 function: #exported_name,
-                arity: #arity as u32,
+                arity: #arity_u32,
                 base_cost: 1,
                 capability: ::core::option::Option::None,
                 is_public: true,
                 wants_process: true,
-                func: #core_shim,
+                func: #name,
                 native_impl: env!("CARGO_PKG_NAME"),
                 origin: ::core::module_path!(),
             }
         }
         #(#attrs)*
-        #[::rustler::__private::bif(#bif_options, arity = #arity, wants_process = true,
-            __dreamvm_rustler_callback = #callback)]
-        #visibility fn #name<'call>(
-            _caller: &::rustler::__private::term::Pid,
-            call: &mut ::rustler::__private::bif_traits::NativeCall<'call>,
-            args: ::rustler::__private::bif_traits::BifArgs<'call>,
-            process: &mut ::rustler::__private::process::ProcessBifContext<'_>,
-        ) -> ::rustler::__private::bif_traits::NativeOutcome<'call> {
-            ::rustler::__private::stage_selected_nif_call(call, args, process,
-                ::rustler::__private::process::SelectedRustlerCall {
-                    callback: #callback,
-                    schedule: ::rustler::__private::error::BifSchedule::#scheduler,
-                    arity: #arity as u32,
-                })
+        #visibility fn #name<'__ctx, '__call, '__vm>(
+            __core_env: &mut ::rustler::__private::core_bif::CoreBifEnv<'__ctx, '__call, '__vm>,
+            __core_args: &[::rustler::__private::core_bif::BifVal<'__call>],
+        ) -> ::rustler::__private::core_bif::BifRet<'__call> {
+            ::rustler::__private::invoke_core_nif_on_env(
+                __core_env,
+                __core_args,
+                ::rustler::SchedulerFlags::#scheduler,
+                crate::#module_const,
+                env!("CARGO_PKG_NAME"),
+                |__rustler_env, __rustler_args| {
+                    #env
+                    #(#decode)*
+                    let value: #output = (move || -> #output #original_body)();
+                    ::rustler::__private::NifReturnable::into_returned(value, __rustler_env)
+                },
+            )
         }
     })
 }
@@ -736,18 +717,8 @@ fn validate_nif_name(name: &str, span: Span) -> syn::Result<()> {
 
 enum RustlerSchedule {
     Normal,
-    DirtyCpu(LitStr),
-    DirtyIo(LitStr),
-}
-
-impl RustlerSchedule {
-    fn dream_schedule(&self) -> Option<LitStr> {
-        match self {
-            Self::Normal => None,
-            Self::DirtyCpu(source) => Some(LitStr::new("dirty_cpu", source.span())),
-            Self::DirtyIo(source) => Some(LitStr::new("dirty_io", source.span())),
-        }
-    }
+    DirtyCpu,
+    DirtyIo,
 }
 
 /// The module string carried by `init!`.
@@ -923,42 +894,21 @@ pub fn init(input: TokenStream) -> TokenStream {
         load,
     } = parse_macro_input!(input as InitArgs);
     let module_const = syn::Ident::new(MODULE_CONST, proc_macro2::Span::call_site());
-    let (load_thunk, selected_load_registration, core_load_opt) = match load {
+    let (load_thunk, core_load_opt) = match load {
         Some(load) => (
             quote! {
                 #[doc(hidden)]
-                fn __dream_rustler_selected_load(
-                    transaction: &mut ::rustler::__private::resources::NativeResourceTransaction,
-                    resource_domain: &::std::sync::Arc<::rustler::__private::resources::NativeResourceDomain>,
-                    timeslice: &mut dyn ::rustler::__private::resources::NativeLoadTimeslice,
-                    process: &mut dyn ::rustler::__private::bif_traits::NifCallProcessEnv,
-                    load_info: ::rustler::__private::bif_traits::TermDocument,
+                fn __dream_rustler_core_load<'__call>(
+                    __env: ::rustler::Env<'__call>,
+                    __load_info: ::rustler::Term<'__call>,
                 ) -> bool {
-                    ::rustler::__private::run_selected_init_callback(
-                        transaction,
-                        resource_domain,
-                        timeslice,
-                        process,
-                        load_info,
-                        |env, load_info| {
-                            let callback = #load;
-                            callback(env, load_info)
-                        },
-                    )
+                    let __callback = #load;
+                    __callback(__env, __load_info)
                 }
             },
-            quote! {
-                ::rustler::__private::inventory::submit! {
-                    ::rustler::__private::code_server::nif_interception::SelectedModuleNifLoadInterception {
-                        module: #module,
-                        native_impl: env!("CARGO_PKG_NAME"),
-                        load: __dream_rustler_selected_load,
-                    }
-                }
-            },
-            quote! { ::core::option::Option::Some(__dream_rustler_selected_load) },
+            quote! { ::core::option::Option::Some(__dream_rustler_core_load) },
         ),
-        None => (quote!(), quote!(), quote! { ::core::option::Option::None }),
+        None => (quote!(), quote! { ::core::option::Option::None }),
     };
     quote! {
         #deprecated_function_list_warning
@@ -971,7 +921,6 @@ pub fn init(input: TokenStream) -> TokenStream {
         const _: fn() = ::rustler::__private::retain_rustler_runtime_adapter;
 
         #load_thunk
-        #selected_load_registration
 
         ::rustler::__private::inventory::submit! {
             ::rustler::__private::CoreRustlerModuleInit {
@@ -981,17 +930,12 @@ pub fn init(input: TokenStream) -> TokenStream {
             }
         }
 
-        // Register the module-keyed load_nif interception (commit 3). The
-        // provenance/version are the consuming crate's own -- advisory only for
-        // a module-keyed entry, since there is no external `.so` ABI to
-        // check. Reached through the shim's `__private` re-exports so a
-        // crate that depends only on `rustler` still registers it.
         ::rustler::__private::inventory::submit! {
-            ::rustler::__private::code_server::nif_interception::ModuleNifInterception {
+            ::rustler::__private::core_code::ModuleNifInterception {
                 module: #module,
                 native_impl: env!("CARGO_PKG_NAME"),
                 verified_against:
-                    ::rustler::__private::code_server::nif_interception::VerifiedAgainst {
+                    ::rustler::__private::core_code::VerifiedAgainst {
                         provenance: concat!(env!("CARGO_PKG_NAME"), " ", env!("CARGO_PKG_VERSION")),
                         version: env!("CARGO_PKG_VERSION"),
                     },
@@ -1044,7 +988,7 @@ mod tests {
             .expect("normal semantic lowering")
             .to_string();
 
-        assert!(expanded.contains("with_selected_nif_call"));
+        assert!(expanded.contains("invoke_core_nif_on_env"));
         assert!(expanded.contains("Decoder :: decode"));
         assert!(expanded.contains("NifReturnable :: into_returned"));
         assert!(expanded.contains("AppResult < '_ >"));

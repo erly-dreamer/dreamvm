@@ -65,18 +65,16 @@ const fn is_tuple_word(w: RawWord) -> bool {
 const fn map_bridge_type(t: BridgeTermType) -> TermType {
     match t {
         BridgeTermType::Atom => TermType::Atom,
-        BridgeTermType::Binary => TermType::Binary,
-        BridgeTermType::Bitstring => TermType::Bitstring,
+        BridgeTermType::Binary | BridgeTermType::Bitstring => TermType::Binary,
         BridgeTermType::Float => TermType::Float,
         BridgeTermType::Fun => TermType::Fun,
         BridgeTermType::Integer => TermType::Integer,
-        BridgeTermType::List => TermType::List,
+        BridgeTermType::List | BridgeTermType::EmptyList => TermType::List,
         BridgeTermType::Map => TermType::Map,
         BridgeTermType::Pid => TermType::Pid,
         BridgeTermType::Port => TermType::Port,
         BridgeTermType::Ref => TermType::Ref,
         BridgeTermType::Tuple => TermType::Tuple,
-        BridgeTermType::EmptyList => TermType::EmptyList,
         BridgeTermType::Unknown => TermType::Unknown,
     }
 }
@@ -158,6 +156,7 @@ pub(crate) trait ErasedBridge {
     fn tuple_arity(&self, raw: RawWord) -> Result<usize, Error>;
     fn tuple_element_raw(&self, raw: RawWord, idx0: usize) -> Result<RawWord, Error>;
     fn boxed_term_type(&self, raw: RawWord) -> TermType;
+    fn raw_bridge_type(&self, raw: RawWord) -> BridgeTermType;
     fn eq_exact(&self, a: RawWord, b: RawWord) -> bool;
     fn cmp_exact(&self, a: RawWord, b: RawWord) -> Ordering;
     fn atom_to_string(&self, raw: RawWord) -> Result<String, Error>;
@@ -305,6 +304,11 @@ impl<'env> ErasedBridge for BridgeHolder<'env> {
     #[inline]
     fn boxed_term_type(&self, raw: RawWord) -> TermType {
         map_bridge_type(self.bridge.brand_raw(raw).get_type())
+    }
+
+    #[inline]
+    fn raw_bridge_type(&self, raw: RawWord) -> BridgeTermType {
+        self.bridge.brand_raw(raw).get_type()
     }
 
     #[inline]
@@ -803,8 +807,8 @@ impl<'a> Env<'a> {
     }
 
     /// Remove an active process monitor created by `resource`.
-    pub fn demonitor<T: Resource>(self, resource: &ResourceArc<T>, monitor: Monitor) -> bool {
-        resource.demonitor_in_env(self, &monitor)
+    pub fn demonitor<T: Resource>(self, resource: &ResourceArc<T>, monitor: &Monitor) -> bool {
+        resource.demonitor_in_env(self, monitor)
     }
 
     /// Build `{error, reason}` in `self`.
@@ -954,7 +958,7 @@ impl<'a> Term<'a> {
         }
         if tag == TAG_IMM_BITS {
             return match w & IMM_BYTE_MASK {
-                IMM_NIL_TAG => TermType::EmptyList,
+                IMM_NIL_TAG => TermType::List,
                 IMM_EMPTY_TUPLE_TAG => TermType::Tuple,
                 IMM_ATOM_TAG => TermType::Atom,
                 IMM_PID_TAG => TermType::Pid,
@@ -980,19 +984,28 @@ impl<'a> Term<'a> {
     /// Return `true` when `self` is a byte-aligned binary.
     #[inline(always)]
     pub fn is_binary(self) -> bool {
-        self.get_type() == TermType::Binary
+        !is_immediate_word(self.raw)
+            && !is_cons_word(self.raw)
+            && !is_tuple_word(self.raw)
+            && self.env.0.bridge.raw_bridge_type(self.raw) == BridgeTermType::Binary
     }
 
     /// Return `true` when `self` is a binary or bitstring.
     #[inline(always)]
     pub fn is_bitstring(self) -> bool {
-        matches!(self.get_type(), TermType::Binary | TermType::Bitstring)
+        !is_immediate_word(self.raw)
+            && !is_cons_word(self.raw)
+            && !is_tuple_word(self.raw)
+            && matches!(
+                self.env.0.bridge.raw_bridge_type(self.raw),
+                BridgeTermType::Binary | BridgeTermType::Bitstring
+            )
     }
 
     /// Return `true` when `self` is `[]`.
     #[inline(always)]
     pub fn is_empty_list(self) -> bool {
-        self.get_type() == TermType::EmptyList
+        self.raw.is_nil()
     }
 
     /// Return `true` when `self` is a fun.
@@ -1004,7 +1017,7 @@ impl<'a> Term<'a> {
     /// Return `true` when `self` is a list cell or `[]`.
     #[inline(always)]
     pub fn is_list(self) -> bool {
-        matches!(self.get_type(), TermType::List | TermType::EmptyList)
+        self.get_type() == TermType::List
     }
 
     /// Return `true` when `self` is a map.
@@ -1177,6 +1190,32 @@ impl<'a> Term<'a> {
         Ok(Self { env: self.env, raw })
     }
 
+    /// Prepend one encoded `head` onto `self`, permitting either a proper or improper tail.
+    pub fn list_prepend(self, head: impl Encoder) -> Self {
+        let env = self.env;
+        let h_raw = head.encode(env).raw;
+        if self.raw.is_nil() {
+            return Self {
+                env,
+                raw: env.0.bridge.encode_list_raw(&[h_raw]),
+            };
+        }
+        let tup_raw = env.0.bridge.tuple2_raw(h_raw, self.raw);
+        let mut slab = env
+            .0
+            .bridge
+            .detach_to_slab(tup_raw, env.0.atoms)
+            .expect("list_prepend detach succeeded");
+        let base = slab.root.ptr_index();
+        slab.root = RawWord::direct(TAG_CONS, dreamvm_core_word::SPACE_DETACHED, base + 1);
+        let raw = env
+            .0
+            .bridge
+            .import_slab(&slab)
+            .expect("list_prepend import succeeded");
+        Self { env, raw }
+    }
+
     /// Convert `self` into a [`ListIterator`].
     ///
     /// # Errors
@@ -1230,6 +1269,22 @@ impl<'a> Term<'a> {
         vals: &[Term<'a>],
     ) -> NifResult<Self> {
         Self::map_from_arrays(env, keys, vals)
+    }
+
+    /// Construct a map from `(key, value)` pairs, rejecting duplicate keys.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::BadArg`] if duplicate keys exist.
+    pub fn map_from_pairs(env: Env<'a>, pairs: &[(impl Encoder, impl Encoder)]) -> NifResult<Self> {
+        let mut kr = Vec::with_capacity(pairs.len());
+        let mut vr = Vec::with_capacity(pairs.len());
+        for (k, v) in pairs {
+            kr.push(k.encode(env).raw);
+            vr.push(v.encode(env).raw);
+        }
+        let raw = env.0.bridge.map_from_arrays_raw(&kr, &vr)?;
+        Ok(Self { env, raw })
     }
 
     /// Return the number of entries in a map.
@@ -1341,25 +1396,23 @@ impl<'a> Term<'a> {
 // `TermType`, `Error`, `NifResult`, `Return`, `ErlOption`, `Truthy`
 // ============================================================================
 
-/// Rustler `0.37.4` dynamic term classification.
+/// Rustler `0.37.4` dynamic term classification (`nif_version_2_15`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CoreTermType {
     /// Atom term.
     Atom,
-    /// Byte-aligned binary (`bit_size % 8 == 0`).
+    /// Binary or bitstring (`ERL_NIF_TERM_TYPE_BITSTRING`).
     Binary,
-    /// Non-byte-aligned bitstring (`bit_size % 8 != 0`).
-    Bitstring,
-    /// IEEE-754 finite float.
-    Float,
     /// Local or external fun.
     Fun,
-    /// Small or arbitrary-precision integer.
-    Integer,
-    /// Non-empty cons list cell.
+    /// List cell or empty list `[]`.
     List,
     /// FlatMap (`<= 32`) or HAMT (`> 32`) map.
     Map,
+    /// Small or arbitrary-precision integer.
+    Integer,
+    /// IEEE-754 finite float.
+    Float,
     /// Local or external pid.
     Pid,
     /// Local or external port.
@@ -1368,8 +1421,6 @@ pub enum CoreTermType {
     Ref,
     /// Tuple (including `{}`).
     Tuple,
-    /// Empty list `[]`.
-    EmptyList,
     /// Unclassified internal header.
     Unknown,
 }
@@ -1447,6 +1498,64 @@ impl<T> From<ErlOption<T>> for Option<T> {
     #[inline(always)]
     fn from(value: ErlOption<T>) -> Self {
         value.0
+    }
+}
+
+impl<T> AsRef<Option<T>> for ErlOption<T> {
+    #[inline(always)]
+    fn as_ref(&self) -> &Option<T> {
+        &self.0
+    }
+}
+
+impl<T> AsMut<Option<T>> for ErlOption<T> {
+    #[inline(always)]
+    fn as_mut(&mut self) -> &mut Option<T> {
+        &mut self.0
+    }
+}
+
+impl<T> Deref for ErlOption<T> {
+    type Target = Option<T>;
+
+    #[inline(always)]
+    fn deref(&self) -> &Option<T> {
+        &self.0
+    }
+}
+
+impl<T> DerefMut for ErlOption<T> {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut Option<T> {
+        &mut self.0
+    }
+}
+
+impl<T: PartialEq> PartialEq<Option<T>> for ErlOption<T> {
+    #[inline]
+    fn eq(&self, other: &Option<T>) -> bool {
+        &self.0 == other
+    }
+}
+
+impl<T: PartialEq> PartialEq<ErlOption<T>> for Option<T> {
+    #[inline]
+    fn eq(&self, other: &ErlOption<T>) -> bool {
+        self == &other.0
+    }
+}
+
+impl<T: PartialOrd> PartialOrd<Option<T>> for ErlOption<T> {
+    #[inline]
+    fn partial_cmp(&self, other: &Option<T>) -> Option<Ordering> {
+        self.0.partial_cmp(other)
+    }
+}
+
+impl<T: PartialOrd> PartialOrd<ErlOption<T>> for Option<T> {
+    #[inline]
+    fn partial_cmp(&self, other: &ErlOption<T>) -> Option<Ordering> {
+        self.partial_cmp(&other.0)
     }
 }
 
@@ -1792,8 +1901,8 @@ impl<'a> Bitstring<'a> {
 ///
 /// Calling [`OwnedBinary::release`] transfers `> 64 B` buffers directly into
 /// `OffHeapBinTable` (`HDR_REFC_BIN`) with **zero `.to_vec()` byte copies**.
-pub struct CoreOwnedBinary(pub(crate) OwnedNifBinary);
-pub(crate) use self::CoreOwnedBinary as OwnedBinary;
+pub struct OwnedBinary(pub(crate) OwnedNifBinary);
+pub use self::OwnedBinary as CoreOwnedBinary;
 
 impl OwnedBinary {
     /// Allocate a zero-initialized `OwnedBinary` of `size` bytes.
@@ -1919,11 +2028,11 @@ impl fmt::Debug for OwnedBinary {
 }
 
 /// Call-scoped mutable binary builder (`<= 64 B` stack inline, `> 64 B` zero-copy `OwnedNifBinary`).
-pub struct CoreNewBinary<'a> {
+pub struct NewBinary<'a> {
     env: Env<'a>,
     owned: OwnedNifBinary,
 }
-pub(crate) use self::CoreNewBinary as NewBinary;
+pub use self::NewBinary as CoreNewBinary;
 
 impl<'a> NewBinary<'a> {
     /// Allocate a zero-filled mutable binary builder in `env`.
@@ -2011,7 +2120,7 @@ impl Atom {
 
     /// Return the atom's UTF-8 string slice.
     #[inline(always)]
-    pub fn as_str(&self) -> &str {
+    pub(crate) fn as_str(&self) -> &str {
         self.0.as_str()
     }
 
@@ -2142,12 +2251,26 @@ macro_rules! core_atoms {
 pub use crate::core_atoms as atoms;
 
 /// VM-scoped local process identifier (`RawWord` immediate pid + VM `domain_id`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct CoreLocalPid {
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct LocalPid {
     pub(crate) raw: RawWord,
     pub(crate) domain_id: u64,
 }
-pub(crate) use self::CoreLocalPid as LocalPid;
+pub use self::LocalPid as CoreLocalPid;
+
+impl PartialOrd for CoreLocalPid {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for CoreLocalPid {
+    #[inline]
+    fn cmp(&self, other: &Self) -> Ordering {
+        (self.domain_id, self.raw.0).cmp(&(other.domain_id, other.raw.0))
+    }
+}
 
 impl LocalPid {
     /// Construct a `LocalPid` bound to `domain_id`.
@@ -2166,20 +2289,20 @@ impl LocalPid {
 
     /// Return the underlying immediate `RawWord`.
     #[inline(always)]
-    pub const fn raw(self) -> RawWord {
+    pub const fn raw(&self) -> RawWord {
         self.raw
     }
 
     /// Return the owning VM domain identifier.
     #[inline(always)]
-    pub const fn domain_id(self) -> u64 {
+    pub const fn domain_id(&self) -> u64 {
         self.domain_id
     }
 
     /// Check whether this local process is currently alive in `env`.
     #[inline]
-    pub fn is_alive(self, env: Env<'_>) -> bool {
-        env.is_process_alive(self)
+    pub fn is_alive(&self, env: Env<'_>) -> bool {
+        env.is_process_alive(self.clone())
     }
 }
 
@@ -2219,6 +2342,19 @@ impl<'a> From<Reference<'a>> for Term<'a> {
     #[inline(always)]
     fn from(r: Reference<'a>) -> Self {
         r.0
+    }
+}
+
+impl<'a> TryFrom<Term<'a>> for Reference<'a> {
+    type Error = Error;
+
+    #[inline]
+    fn try_from(term: Term<'a>) -> NifResult<Self> {
+        if term.is_ref() {
+            Ok(Reference(term))
+        } else {
+            Err(Error::BadArg)
+        }
     }
 }
 
@@ -2330,6 +2466,26 @@ impl<T: Resource> ResourceArc<T> {
         self.cold.handle()
     }
 
+    /// Build a binary in `env` over bytes borrowed from this resource (`selector(&self)`).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `env` belongs to another VM domain.
+    pub fn make_binary<'env, F>(&self, env: Env<'env>, selector: F) -> Binary<'env>
+    where
+        F: for<'a> FnOnce(&'a T) -> &'a [u8],
+    {
+        let env_domain = env.0.ctx.borrow().domain_id;
+        assert_eq!(
+            self.cold.domain_id, env_domain,
+            "ResourceArc::make_binary cannot expose a resource from another VM"
+        );
+        let slice = selector(self);
+        let raw = env.0.bridge.alloc_bytes_raw(slice);
+        Binary::from_term(Term { env, raw })
+            .expect("ResourceArc::make_binary allocated valid binary")
+    }
+
     ///Monitor `pid` on behalf of this resource, firing [`Resource::down`] if `pid` exits.
     ///
     /// # Panics
@@ -2380,7 +2536,7 @@ impl<T: Resource> ResourceArc<T> {
         if self.cold.domain_id != env_domain_id || pid.domain_id != env_domain_id {
             return None;
         }
-        if !env.is_process_alive(*pid) {
+        if !env.is_process_alive(pid.clone()) {
             return None;
         }
         let domain = self.typed.domain.upgrade()?;
@@ -2445,7 +2601,7 @@ impl<T: Encoder + ?Sized> Encoder for &T {
     }
 }
 
-impl<T: Encoder + ?Sized> Encoder for Box<T> {
+impl<T: Encoder> Encoder for Box<T> {
     #[inline(always)]
     fn encode<'a>(&self, env: Env<'a>) -> Term<'a> {
         self.as_ref().encode(env)
@@ -3067,6 +3223,98 @@ impl_core_tuple!(3; A 0, B 1, C 2);
 impl_core_tuple!(4; A 0, B 1, C 2, D 3);
 impl_core_tuple!(5; A 0, B 1, C 2, D 3, E 4);
 impl_core_tuple!(6; A 0, B 1, C 2, D 3, E 4, F 5);
+impl_core_tuple!(7; A 0, B 1, C 2, D 3, E 4, F 5, G 6);
+
+impl<'a, T: Decoder<'a>> Decoder<'a> for core::ops::RangeInclusive<T> {
+    fn decode(term: Term<'a>) -> NifResult<Self> {
+        let name: Atom = term.map_get(types::atom::__struct__())?.decode()?;
+        if name.as_str() != "Elixir.Range" {
+            return Err(Error::BadArg);
+        }
+        let first = term.map_get(types::atom::first())?.decode()?;
+        let last = term.map_get(types::atom::last())?.decode()?;
+        if let Ok(step) = term.map_get(types::atom::step())
+            && step.decode::<i64>()? != 1
+        {
+            return Err(Error::BadArg);
+        }
+        Ok(first..=last)
+    }
+}
+
+impl Encoder for std::path::Path {
+    #[inline]
+    fn encode<'a>(&self, env: Env<'a>) -> Term<'a> {
+        self.as_os_str().to_str().encode(env)
+    }
+}
+
+impl Encoder for std::path::PathBuf {
+    #[inline]
+    fn encode<'a>(&self, env: Env<'a>) -> Term<'a> {
+        self.as_path().encode(env)
+    }
+}
+
+impl<'a> Decoder<'a> for &'a std::path::Path {
+    fn decode(term: Term<'a>) -> NifResult<Self> {
+        let binary = term.decode_as_binary().map_err(|_| Error::BadArg)?;
+        let string = core::str::from_utf8(binary.as_slice()).map_err(|_| Error::BadArg)?;
+        Ok(std::path::Path::new(string))
+    }
+}
+
+impl<'a> Decoder<'a> for std::path::PathBuf {
+    #[inline]
+    fn decode(term: Term<'a>) -> NifResult<Self> {
+        term.decode::<&str>().map(std::path::PathBuf::from)
+    }
+}
+
+#[cfg(feature = "big_integer")]
+impl Encoder for num_bigint::BigInt {
+    fn encode<'a>(&self, env: Env<'a>) -> Term<'a> {
+        if let Ok(v) = i128::try_from(self) {
+            return v.encode(env);
+        }
+        if let Ok(u) = u128::try_from(self) {
+            return u.encode(env);
+        }
+        match dreamvm_nif::encode_to_detached_slab(self, Arc::clone(env.0.atoms), None) {
+            Ok(slab) => match env.0.bridge.import_slab(&slab) {
+                Ok(raw) => Term { env, raw },
+                Err(_) => env.make_badarg_term(),
+            },
+            Err(_) => env.make_badarg_term(),
+        }
+    }
+}
+
+#[cfg(feature = "big_integer")]
+impl<'a> Decoder<'a> for num_bigint::BigInt {
+    fn decode(term: Term<'a>) -> NifResult<Self> {
+        if let Some(s) = term.raw.as_small() {
+            return Ok(num_bigint::BigInt::from(s));
+        }
+        if let Ok(v) = i128::decode(term) {
+            return Ok(num_bigint::BigInt::from(v));
+        }
+        if let Ok(u) = u128::decode(term) {
+            return Ok(num_bigint::BigInt::from(u));
+        }
+        let slab = term
+            .env
+            .0
+            .bridge
+            .detach_to_slab(term.raw, term.env.0.atoms)?;
+        let scratch = dreamvm_nif::TurnByteScratch::new();
+        slab.with_turn_read(&[], |read, root| {
+            dreamvm_nif::TurnDecoder::new(read, term.env.0.atoms, &scratch)
+                .decode::<num_bigint::BigInt>(root)
+        })
+        .map_err(|_| Error::BadArg)
+    }
+}
 
 impl Encoder for Truthy {
     #[inline(always)]
@@ -3169,16 +3417,25 @@ pub mod r#return {
     pub use super::Return;
 }
 
-/// Type helpers matching `rustler::types` (used by `CoreNif*` derives and user NIFs).
+/// Type helpers matching `rustler::types` (used by `Nif*` / `CoreNif*` derives and user NIFs).
 pub mod types {
     pub use super::{
         Atom, Binary, Bitstring, CoreLocalPid, CoreNewBinary, CoreOwnedBinary, Decoder, Encoder,
-        ErlOption, ListIterator, MapIterator, Reference, Truthy,
+        ErlOption, ListIterator, LocalPid, MapIterator, NewBinary, OwnedBinary, Reference, Truthy,
     };
+    #[cfg(feature = "big_integer")]
+    pub use num_bigint::BigInt;
+
+    /// Arbitrary-precision integer module (`feature = "big_integer"`).
+    #[cfg(feature = "big_integer")]
+    pub mod big_int {
+        pub use num_bigint::BigInt;
+    }
 
     /// Atom helpers and standard constants.
     pub mod atom {
         pub use super::super::Atom;
+        use super::super::{Term, Truthy};
 
         super::super::atoms! {
             /// Standard `:ok` atom.
@@ -3195,17 +3452,75 @@ pub mod types {
             nil,
             /// Standard `:badarg` atom.
             badarg,
+            /// Elixir struct marker `:__struct__`.
+            __struct__,
+            /// Elixir Range `:first` key.
+            first,
+            /// Elixir Range `:last` key.
+            last,
+            /// Elixir Range `:step` key.
+            step,
+            /// Standard `:nif_panicked` atom.
+            nif_panicked,
+        }
+
+        /// Return Elixir truthiness of `term` (`false` only for `:false` and `:nil`).
+        #[inline]
+        pub fn is_truthy(term: Term<'_>) -> bool {
+            term.decode::<Truthy>().map(|t| t.0).unwrap_or(true)
         }
     }
 
     /// Binary types module.
     pub mod binary {
-        pub use super::super::{Binary, Bitstring, CoreNewBinary, CoreOwnedBinary};
+        pub use super::super::{
+            Binary, Bitstring, CoreNewBinary, CoreOwnedBinary, NewBinary, OwnedBinary,
+        };
     }
+
+    /// Elixir struct helpers.
+    pub mod elixir_struct {
+        use super::super::{Atom, Env, NifResult, Term};
+
+        /// Return the module atom stored under an Elixir struct's `__struct__` key.
+        ///
+        /// # Errors
+        ///
+        /// Returns `Error::BadArg` when `map` is not an Elixir struct map.
+        #[inline]
+        pub fn get_ex_struct_name(map: Term<'_>) -> NifResult<Atom> {
+            map.map_get(super::atom::__struct__())
+                .and_then(Atom::from_term)
+        }
+
+        /// Construct an empty Elixir struct map for `struct_module`.
+        ///
+        /// # Errors
+        ///
+        /// Returns `Error::BadArg` when `struct_module` is not valid Latin-1 or exceeds 255 bytes.
+        #[inline]
+        pub fn make_ex_struct<'a>(env: Env<'a>, struct_module: &str) -> NifResult<Term<'a>> {
+            let module = Atom::from_str(env, struct_module)?;
+            Term::map_new(env).map_put(super::atom::__struct__(), module)
+        }
+    }
+
+    /// Erlang option compatibility path.
+    pub mod erlang_option {
+        pub use super::super::ErlOption;
+    }
+
+    /// 128-bit integer codec marker module.
+    pub mod i128 {}
 
     /// List iterator module.
     pub mod list {
         pub use super::super::ListIterator;
+    }
+
+    /// LocalPid compatibility path.
+    pub mod local_pid {
+        pub use super::super::LocalPid;
     }
 
     /// Map iterator and constructor helpers.
@@ -3234,18 +3549,32 @@ pub mod types {
         }
     }
 
-    /// LocalPid module.
+    /// Path codec marker module.
+    pub mod path {}
+
+    /// LocalPid alias module.
     pub mod pid {
-        pub use super::super::CoreLocalPid;
+        pub use super::super::{CoreLocalPid, LocalPid};
     }
 
-    /// Tuple construction and unpacking helpers used by `CoreNifTuple`, `CoreNifRecord`, and `CoreNifTaggedEnum`.
+    /// Primitive scalar codec marker module.
+    pub mod primitive {}
+
+    /// Reference compatibility path.
+    pub mod reference {
+        pub use super::super::Reference;
+    }
+
+    /// String codec marker module.
+    pub mod string {}
+
+    /// Tuple construction and unpacking helpers used by `NifTuple`, `NifRecord`, and `NifTaggedEnum`.
     pub mod tuple {
         use super::super::{Env, Error, NifResult, Term};
 
         /// Construct a tuple from `terms` in `env`.
         #[inline]
-        pub fn make_tuple<'a>(env: Env<'a>, terms: &[Term<'a>]) -> Term<'a> {
+        pub fn make_tuple<'a>(env: Env<'a>, terms: &[Term<'_>]) -> Term<'a> {
             let mut raws = Vec::with_capacity(terms.len());
             for t in terms {
                 raws.push(t.in_env(env).raw);

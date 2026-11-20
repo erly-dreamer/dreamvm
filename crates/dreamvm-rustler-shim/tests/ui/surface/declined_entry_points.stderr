@@ -32,7 +32,7 @@ error[E0407]: method `dyncall` is not a member of trait `rustler::Resource`
 13 | |     }
    | |_____^ not a member of trait `rustler::Resource`
 
-error[E0599]: no method named `dynamic_resource_call` found for struct `Env<'call>` in the current scope
+error[E0599]: no method named `dynamic_resource_call` found for struct `Env<'a>` in the current scope
   --> tests/ui/surface/declined_entry_points.rs:23:22
    |
 23 |         unsafe { env.dynamic_resource_call(module, name, resource, core::ptr::null_mut()) };

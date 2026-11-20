@@ -405,9 +405,9 @@ fn resource_keep_guard_deferred_gc_destructor_and_process_down_monitor() {
 
                 // Monitor target_a and immediately demonitor it; monitor target_b and leave active.
                 let mon_a = env.monitor(&arc, &target_a).expect("monitor target_a");
-                assert!(env.demonitor(&arc, mon_a));
+                assert!(env.demonitor(&arc, &mon_a));
                 assert!(
-                    !env.demonitor(&arc, mon_a),
+                    !env.demonitor(&arc, &mon_a),
                     "second demonitor must return false"
                 );
 
@@ -948,8 +948,8 @@ fn etf_to_binary_binary_to_term_and_phash2_match_otp29_oracle() {
                     "consumed count must exclude trailing bytes"
                 );
                 let (tag, _orig, unseen): (Atom, Term<'_>, Atom) = decoded.decode()?;
-                assert_eq!(tag.as_str(), "otp_verified");
-                assert_eq!(unseen.as_str(), "otp29_unseen_atom_xyz");
+                assert_eq!(tag, Atom::from_str(env, "otp_verified")?);
+                assert_eq!(unseen, Atom::from_str(env, "otp29_unseen_atom_xyz")?);
 
                 // Now that `otp29_unseen_atom_xyz` & `otp_verified` exist in `AtomTable`, safe `binary_to_term` succeeds!
                 let (_, safe_consumed) = env

@@ -20,15 +20,15 @@ error[E0432]: unresolved import `rustler::types::BigInt`
 2 | use rustler::types::BigInt as TypesBigInt;
   |     ^^^^^^^^^^^^^^^^------^^^^^^^^^^^^^^^
   |                     |
-  |                     no `BigInt` in `types`
+  |                     no `BigInt` in `core_rustler::types`
   |
 note: found an item that was configured out
- --> src/types.rs
+ --> src/core_rustler/mod.rs
   |
-  | #[cfg(feature = "big_integer")]
-  |       ----------------------- the item is gated behind the `big_integer` feature
-  | pub use crate::BigInt;
-  |                ^^^^^^
+  |     #[cfg(feature = "big_integer")]
+  |           ----------------------- the item is gated behind the `big_integer` feature
+  |     pub use num_bigint::BigInt;
+  |                         ^^^^^^
 
 error[E0432]: unresolved import `rustler::types::big_int`
  --> tests/ui/codec/bigint_feature_paths.rs:4:5
@@ -36,12 +36,12 @@ error[E0432]: unresolved import `rustler::types::big_int`
 4 | use rustler::types::big_int as _;
   |     ^^^^^^^^^^^^^^^^-------^^^^^
   |                     |
-  |                     no `big_int` in `types`
+  |                     no `big_int` in `core_rustler::types`
   |
 note: found an item that was configured out
- --> src/types.rs
+ --> src/core_rustler/mod.rs
   |
-  | #[cfg(feature = "big_integer")]
-  |       ----------------------- the item is gated behind the `big_integer` feature
-  | pub mod big_int {}
-  |         ^^^^^^^
+  |     #[cfg(feature = "big_integer")]
+  |           ----------------------- the item is gated behind the `big_integer` feature
+  |     pub mod big_int {
+  |             ^^^^^^^

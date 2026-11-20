@@ -1,13 +1,38 @@
-error[E0624]: associated function `from_name` is private
+error[E0425]: cannot find type `DetachedTermSlab` in crate `dreamvm_nif`
+ --> tests/ui/surface/dream_only_convenience.rs:8:46
+  |
+8 | fn compare_raw(atom: Atom, raw: dreamvm_nif::DetachedTermSlab) {
+  |                                              ^^^^^^^^^^^^^^^^ not found in `dreamvm_nif`
+
+error[E0599]: no associated function or constant named `from_name` found for struct `rustler::Atom` in the current scope
  --> tests/ui/surface/dream_only_convenience.rs:4:19
   |
 4 |     let _ = Atom::from_name("not_upstream");
-  |                   ^^^^^^^^^ private associated function
+  |                   ^^^^^^^^^ associated function or constant not found in `rustler::Atom`
   |
- ::: src/atom.rs
+note: if you're trying to build a new `rustler::Atom` consider using one of the following associated functions:
+      rustler::Atom::__from_macro_name
+      rustler::Atom::from_term
+      rustler::Atom::from_bytes
+      rustler::Atom::from_str
+ --> src/core_rustler/mod.rs
   |
-  |     pub(crate) fn from_name(name: &str) -> Result<Self, erly_symbols::AtomError> {
-  |     ---------------------------------------------------------------------------- private associated function defined here
+  |     pub fn __from_macro_name(name: &str) -> Self {
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+...
+  |     pub fn from_term(term: Term<'_>) -> NifResult<Self> {
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+...
+  |     pub fn from_bytes(env: Env<'_>, bytes: &[u8]) -> NifResult<Self> {
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+...
+  |     pub fn from_str(env: Env<'_>, name: &str) -> NifResult<Self> {
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+help: there is an associated function `__from_macro_name` with a similar name
+  |
+4 -     let _ = Atom::from_name("not_upstream");
+4 +     let _ = Atom::__from_macro_name("not_upstream");
+  |
 
 error[E0624]: method `as_str` is private
  --> tests/ui/surface/dream_only_convenience.rs:5:18
@@ -15,37 +40,21 @@ error[E0624]: method `as_str` is private
 5 |     let _ = atom.as_str();
   |                  ^^^^^^ private method
   |
- ::: src/atom.rs
+ ::: src/core_rustler/mod.rs
   |
   |     pub(crate) fn as_str(&self) -> &str {
   |     ----------------------------------- private method defined here
 
-error[E0277]: can't compare `rustler::Atom` with `dreamvm_term::OwnedTerm`
- --> tests/ui/surface/dream_only_convenience.rs:9:18
-  |
-9 |     let _ = atom == raw;
-  |                  ^^ no implementation for `rustler::Atom == dreamvm_term::OwnedTerm`
-  |
-  = help: the trait `PartialEq<dreamvm_term::OwnedTerm>` is not implemented for `rustler::Atom`
-help: `rustler::Atom` implements trait `PartialEq<Rhs>`
- --> src/atom.rs
-  |
-  | #[derive(Clone, PartialEq, Eq, Hash)]
-  |                 ^^^^^^^^^ `PartialEq`
-...
-  | impl PartialEq<Term<'_>> for Atom {
-  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `PartialEq<rustler::Term<'_>>`
-
-error[E0599]: no associated function or constant named `from_vec` found for struct `OwnedBinary` in the current scope
+error[E0599]: no associated function or constant named `from_vec` found for struct `CoreOwnedBinary` in the current scope
   --> tests/ui/surface/dream_only_convenience.rs:13:26
    |
 13 |     let _ = OwnedBinary::from_vec(vec![1, 2, 3]);
-   |                          ^^^^^^^^ associated function or constant not found in `OwnedBinary`
+   |                          ^^^^^^^^ associated function or constant not found in `CoreOwnedBinary`
    |
-note: if you're trying to build a new `OwnedBinary` consider using one of the following associated functions:
-      OwnedBinary::new
-      OwnedBinary::from_unowned
-  --> src/binary.rs
+note: if you're trying to build a new `CoreOwnedBinary` consider using one of the following associated functions:
+      CoreOwnedBinary::new
+      CoreOwnedBinary::from_unowned
+  --> src/core_rustler/mod.rs
    |
    |     pub fn new(size: usize) -> Option<Self> {
    |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -58,24 +67,13 @@ help: there is an associated function `from` with a similar name
 13 +     let _ = OwnedBinary::from(vec![1, 2, 3]);
    |
 
-error[E0599]: no associated function or constant named `from_slice` found for struct `OwnedBinary` in the current scope
+error[E0624]: associated function `from_slice` is private
   --> tests/ui/surface/dream_only_convenience.rs:14:26
    |
 14 |     let _ = OwnedBinary::from_slice(b"not upstream");
-   |                          ^^^^^^^^^^ associated function or constant not found in `OwnedBinary`
+   |                          ^^^^^^^^^^ private associated function
    |
-note: if you're trying to build a new `OwnedBinary` consider using one of the following associated functions:
-      OwnedBinary::new
-      OwnedBinary::from_unowned
-  --> src/binary.rs
+  ::: src/core_rustler/mod.rs
    |
-   |     pub fn new(size: usize) -> Option<Self> {
-   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-...
-   |     pub fn from_unowned(src: &Binary<'_>) -> Option<Self> {
-   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-help: there is a method `as_slice` with a similar name, but with different arguments
-  --> src/binary.rs
-   |
-   |     pub fn as_slice(&self) -> &[u8] {
-   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |     pub(crate) fn from_slice(bytes: &[u8]) -> Option<Self> {
+   |     ------------------------------------------------------ private associated function defined here

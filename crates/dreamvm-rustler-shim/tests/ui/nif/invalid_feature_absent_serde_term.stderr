@@ -9,5 +9,5 @@ note: found an item that was configured out
   |
   | #[cfg(feature = "serde")]
   |       ----------------- the item is gated behind the `serde` feature
-  | pub use serde::SerdeTerm;
-  |                ^^^^^^^^^
+  | pub use core_rustler::{SerdeTerm, serde};
+  |                        ^^^^^^^^^

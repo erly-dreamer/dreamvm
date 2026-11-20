@@ -174,6 +174,8 @@ pub struct CoreCallbackDrainReport {
 }
 
 type CallbackSendHook = Box<dyn FnMut(RawWord, DetachedTermSlab) -> bool + Send>;
+type VmIsAliveHook = Arc<dyn Fn(RawWord) -> bool + Send + Sync>;
+type VmWhereisHook = Arc<dyn Fn(&str) -> Option<RawWord> + Send + Sync>;
 
 /// Per-VM cold-resource, process-liveness, and callback-drain domain backed by
 /// [`SharedColdResourceTable`].
@@ -191,6 +193,8 @@ pub struct CoreResourceDomain {
     pending_callbacks: Mutex<VecDeque<PendingCoreResourceCallback>>,
     callback_outbox: Mutex<Vec<(RawWord, DetachedTermSlab)>>,
     callback_send_hook: Mutex<Option<CallbackSendHook>>,
+    vm_is_alive_hook: RwLock<Option<VmIsAliveHook>>,
+    vm_whereis_hook: RwLock<Option<VmWhereisHook>>,
 }
 
 impl CoreResourceDomain {
@@ -208,6 +212,8 @@ impl CoreResourceDomain {
             pending_callbacks: Mutex::new(VecDeque::new()),
             callback_outbox: Mutex::new(Vec::new()),
             callback_send_hook: Mutex::new(None),
+            vm_is_alive_hook: RwLock::new(None),
+            vm_whereis_hook: RwLock::new(None),
         })
     }
 
@@ -282,6 +288,32 @@ impl CoreResourceDomain {
             .unwrap_or_else(|e| e.into_inner()) = hook;
     }
 
+    /// Install VM-wide liveness and registered-name lookup hooks for dirty NIFs and callbacks.
+    pub fn set_vm_process_hooks(
+        &self,
+        is_alive: Option<VmIsAliveHook>,
+        whereis: Option<VmWhereisHook>,
+    ) {
+        *self
+            .vm_is_alive_hook
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = is_alive;
+        *self
+            .vm_whereis_hook
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = whereis;
+    }
+
+    /// Return `true` when any resource callbacks or table finalizers are queued.
+    pub fn has_pending_callbacks(&self) -> bool {
+        self.table.pending_count() > 0
+            || !self
+                .pending_callbacks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty()
+    }
+
     /// Take all messages sent from resource callbacks when using the default outbox.
     pub fn take_callback_outbox(&self) -> Vec<(RawWord, DetachedTermSlab)> {
         core::mem::take(
@@ -294,18 +326,36 @@ impl CoreResourceDomain {
 
     /// Check whether `pid_raw` is currently registered as alive in this domain.
     pub fn is_pid_alive(&self, pid_raw: RawWord) -> bool {
-        self.live_pids
+        if self
+            .live_pids
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .contains(&pid_raw)
+        {
+            return true;
+        }
+        self.vm_is_alive_hook
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|hook| hook(pid_raw))
     }
 
     pub(crate) fn whereis_name(&self, name: &str) -> Option<RawWord> {
-        self.registered_names
+        if let Some(pid) = self
+            .registered_names
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .get(name)
             .copied()
+        {
+            return Some(pid);
+        }
+        self.vm_whereis_hook
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(|hook| hook(name))
     }
 
     pub(crate) fn send_from_callback(&self, target_pid: RawWord, slab: DetachedTermSlab) -> bool {
@@ -361,7 +411,7 @@ impl CoreResourceDomain {
                 queue.push_back(PendingCoreResourceCallback::Down {
                     holder,
                     down_runner: entry.down_runner,
-                    pid: dead_pid,
+                    pid: dead_pid.clone(),
                     monitor: entry.monitor,
                 });
             }
@@ -749,6 +799,10 @@ impl CoreModuleNifLoader {
     pub fn with_resource_type<T: Resource>(mut self) -> Self {
         self.prestaged.push(RegisteredTypeMeta::of::<T>());
         self
+    }
+
+    pub(crate) fn push_resource_type<T: Resource>(&mut self) {
+        self.prestaged.push(RegisteredTypeMeta::of::<T>());
     }
 
     /// Execute `load(env, load_info)` against `domain` and `host`.

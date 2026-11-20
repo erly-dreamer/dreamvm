@@ -4,18 +4,14 @@ error[E0432]: unresolved import `rustler::__private::bif_erlang`
 1 | use rustler::__private::bif_erlang::BifTable;
   |                         ^^^^^^^^^^ could not find `bif_erlang` in `__private`
 
-error[E0432]: unresolved import `rustler::__private::code_server::CodeServer`
- --> tests/ui/surface/private_runtime_crates.rs:2:5
+error[E0432]: unresolved import `rustler::__private::code_server`
+ --> tests/ui/surface/private_runtime_crates.rs:2:25
   |
 2 | use rustler::__private::code_server::CodeServer;
-  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^----------
-  |                                      |
-  |                                      no `CodeServer` in `__private::code_server`
+  |                         ^^^^^^^^^^^ could not find `code_server` in `__private`
 
-error[E0432]: unresolved import `rustler::__private::term::ResourceRef`
- --> tests/ui/surface/private_runtime_crates.rs:3:5
+error[E0432]: unresolved import `rustler::__private::term`
+ --> tests/ui/surface/private_runtime_crates.rs:3:25
   |
 3 | use rustler::__private::term::ResourceRef;
-  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^-----------
-  |                               |
-  |                               no `ResourceRef` in `__private::term`
+  |                         ^^^^ could not find `term` in `__private`

@@ -1,8 +1,8 @@
-error[E0277]: the trait bound `LocalPid: Copy` is not satisfied
+error[E0277]: the trait bound `CoreLocalPid: Copy` is not satisfied
  --> tests/ui/codec/local_pid_is_not_copy.rs:6:19
   |
 6 |     assert_copy::<LocalPid>();
-  |                   ^^^^^^^^ the trait `Copy` is not implemented for `LocalPid`
+  |                   ^^^^^^^^ the trait `Copy` is not implemented for `CoreLocalPid`
   |
 note: required by a bound in `assert_copy`
  --> tests/ui/codec/local_pid_is_not_copy.rs:3:19

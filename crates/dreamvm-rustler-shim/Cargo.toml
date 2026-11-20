@@ -14,44 +14,20 @@ description = "Supported Rustler 0.37 source-compatibility subset for linked DRE
 
 [dependencies]
 dreamvm-rustler-macros = { path = "../dreamvm-rustler-macros" }
-dreamvm-nif = { path = "../dreamvm-nif" }
-dreamvm-term = { path = "../dreamvm-term" }
-dreamvm-etf = { path = "../dreamvm-etf" }
-dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang" }
-dreamvm-error = { path = "../dreamvm-error" }
+dreamvm-nif = { path = "../dreamvm-nif", optional = true }
 dreamvm-core-word = { workspace = true }
 dreamvm-core-heap = { workspace = true }
 dreamvm-core-bif = { workspace = true }
-dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }
-dreamvm-bif-macro = { path = "../dreamvm-bif-macro" }
-# `init!` registers a module-keyed `ModuleNifInterception` so the wrapper's
-# `load_nif` on-load commits (there is no `.so` basename to key on). A rustler
-# crate depends only on `rustler`, so the type is reached through this shim.
-dreamvm-code-server = { path = "../dreamvm-code-server" }
-dreamvm-process = { path = "../dreamvm-process" }
-# A dirty `#[nif]` lowers to a dirty `#[bif]`, whose generated body references
-# `CancelToken` and tokio (the offload trap); the shim re-exports both through
-# `__private` so the facade rewrite resolves, exactly as `dreamvm-native` does.
+dreamvm-core-code = { workspace = true }
 dreamvm-resources = { path = "../dreamvm-resources" }
-tokio = { workspace = true }
 erly-symbols = { workspace = true }
-erly-etf = { workspace = true }
-erly-term-hash = { workspace = true }
 inventory = { workspace = true }
 num-traits = { workspace = true }
 num-bigint = { version = "0.4", optional = true }
 serde = { version = "1", optional = true }
 
-# The smoke test uses this crate's own `#[nif]`/`init!`. Because it is this
-# crate's own integration test, `#[bif]`'s facade rewrite resolves the crate as
-# `FoundCrate::Itself` and emits absolute `::dreamvm_*` paths (the real facade
-# rewrite is exercised by an EXTERNAL crate in the ported-nif differential), so
-# the test crate must name those component crates directly.
 [dev-dependencies]
 trybuild = { workspace = true }
-dreamvm-atom-table = { path = "../dreamvm-atom-table" }
-dreamvm-term = { path = "../dreamvm-term" }
-dreamvm-error = { path = "../dreamvm-error" }
 dreamvm-nif = { path = "../dreamvm-nif" }
 dreamvm-core-word = { workspace = true }
 dreamvm-core-heap = { workspace = true }
@@ -60,46 +36,19 @@ dreamvm-core-exec = { workspace = true }
 dreamvm-core-bif = { workspace = true }
 dreamvm-test-toolchain = { path = "../dreamvm-test-toolchain" }
 serde = { workspace = true, features = ["derive"] }
-dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }
 dreamvm-resources = { path = "../dreamvm-resources" }
-dreamvm-sched = { path = "../dreamvm-sched" }
-dreamvm-loader = { path = "../dreamvm-loader" }
-dreamvm-ir = { path = "../dreamvm-ir" }
-dreamvm-interp = { path = "../dreamvm-interp" }
-dreamvm-process = { path = "../dreamvm-process" }
-dreamvm-host-runtime = { path = "../dreamvm-host-runtime" }
-sha2 = { workspace = true }
-zip = { workspace = true }
-tokio = { workspace = true }
-erly-symbols = { workspace = true }
-erly-etf = { workspace = true }
 inventory = { workspace = true }
 
-# These safe source-compatibility spellings and their chaining exactly match
-# Rustler 0.37.4. The NIF-version features are minimum/capability markers for
-# source resolution on DREAM; they do not select a C ABI. `serde` enables the
-# source-compatible high-level conversion module and root `SerdeTerm` wrapper.
 [features]
-big_integer = ["dep:num-bigint"]
+big_integer = ["dep:num-bigint", "dep:dreamvm-nif"]
 default = ["nif_version_2_15"]
-# Upstream Rustler accepts this historical feature spelling. Its derives are
-# available unconditionally in both Rustler 0.37 and the DREAM shim.
 derive = []
 nif_version_2_14 = []
 nif_version_2_15 = ["nif_version_2_14"]
 nif_version_2_16 = ["nif_version_2_15"]
 nif_version_2_17 = ["nif_version_2_16"]
 serde = ["dep:serde"]
-# Do not declare upstream's `allocator` feature: it installs an ERTS-backed
-# global allocator, which DREAM permanently declines rather than accepting as
-# an empty compatibility marker.
 
-# Rustler's exact safe high-level topology includes one `unsafe fn` whose
-# contract is semantic (trusted ETF may admit permanent atoms). The shim's
-# implementation contains no unsafe operation, but the declaration itself is
-# linted as unsafe code. Mirror the workspace lint table at `deny` so the one
-# source-compatibility method can carry a local allowance while every actual
-# unsafe block remains denied by default.
 [lints.rust]
 unsafe_code = "deny"
 missing_docs = "warn"
@@ -109,10 +58,6 @@ unexpected_cfgs = { level = "warn", check-cfg = [
     'cfg(loom)',
 ] }
 
-# A crate with its own [lints.rust] table does not carry `[lints]
-# workspace = true`, so it inherits nothing from [workspace.lints.clippy]
-# either. Restate the doc-comment lints here explicitly; keep in sync with
-# the workspace root.
 [lints.clippy]
 missing_errors_doc = "warn"
 missing_panics_doc = "warn"
