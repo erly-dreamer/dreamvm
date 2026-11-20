@@ -45,8 +45,6 @@ use crate::interp::{
 };
 use crate::polyglot::{poll_polyglot_home_turn, try_resume_suspended_continuation};
 
-/// The `trap_exit` bit of `PidSlot::proc_flags_bits`, from its owning layout.
-
 /// Ordered side-effect emitted during an actor turn (`Send`, `AliasSend`, `Link`, `Unlink`,
 /// `Monitor`, `Demonitor`, `Exit`), preserving strict OTP 21+ causal signal order.
 pub enum KernelTurnEvent {
