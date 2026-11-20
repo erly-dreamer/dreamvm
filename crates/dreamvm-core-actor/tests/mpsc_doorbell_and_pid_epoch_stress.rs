@@ -1142,14 +1142,22 @@ fn io_port_driver_end_to_end_actor_signal_fold_down_ref_flush_links_and_exit_otp
 
     // Non-owner `normal` exit -> port stays alive!
     assert_eq!(
-        table.on_linked_process_exit(peer_norm_pid, ATOM_NORMAL, &host),
+        table.on_linked_process_exit(
+            peer_norm_pid,
+            &DetachedTerm::immediate(RawWord::atom(ATOM_NORMAL)),
+            &host
+        ),
         0
     );
     assert!(table.lookup_probe(p6).is_alive());
 
     // Non-owner `boom` exit -> port closes with `boom`, notifying `owner_pid` and `watcher_pid`!
     assert_eq!(
-        table.on_linked_process_exit(peer_boom_pid, atom_boom, &host),
+        table.on_linked_process_exit(
+            peer_boom_pid,
+            &DetachedTerm::immediate(RawWord::atom(atom_boom)),
+            &host
+        ),
         1
     );
     assert!(!table.lookup_probe(p6).is_alive());
@@ -1192,7 +1200,11 @@ fn io_port_driver_end_to_end_actor_signal_fold_down_ref_flush_links_and_exit_otp
         )
         .unwrap();
     assert_eq!(
-        table.on_linked_process_exit(temp_owner_pid, ATOM_NORMAL, &host),
+        table.on_linked_process_exit(
+            temp_owner_pid,
+            &DetachedTerm::immediate(RawWord::atom(ATOM_NORMAL)),
+            &host
+        ),
         1
     );
     assert!(!table.lookup_probe(p7).is_alive());

@@ -7551,6 +7551,12 @@ impl SchedulerShard {
             }
         }
 
+        // Ports close first: OTP handles links, which close linked ports, before monitors, so
+        // no `DOWN` is observable while a port the process owned is still open.
+        if let Some(subs) = self.dir.subsystems() {
+            subs.on_exit_close_ports(pid, &reason);
+        }
+
         // Propagate linked exits & `DOWN` signals BEFORE releasing `live_actors` so quiescence
         // observers never see `live_actors == 0` while downstream exit/down signals are in flight!
         for linked_pid in links {

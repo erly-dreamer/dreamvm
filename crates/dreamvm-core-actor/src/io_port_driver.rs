@@ -1706,23 +1706,24 @@ impl PortTable {
         Ok(())
     }
 
-    /// Propagates a linked process termination (`dead_pid`, `reason_atom`) across any ports linked
-    /// to `dead_pid` (`erts_deliver_port_exit` semantics: closes the port with `reason_atom` if
-    /// `dead_pid == connected_owner || reason_atom != ATOM_NORMAL`; otherwise removes `dead_pid`
+    /// Propagates a linked process termination across any ports linked to `dead_pid`
+    /// (`erts_deliver_port_exit` semantics: closes the port with `reason` if
+    /// `dead_pid == connected_owner` or `reason` is not `normal`; otherwise removes `dead_pid`
     /// from `links` and keeps the port alive).
     pub fn on_linked_process_exit(
         &self,
         dead_pid: RawWord,
-        reason_atom: u32,
+        reason: &DetachedTerm,
         host: &dyn IoTrapHost,
     ) -> usize {
         let slots: Vec<Arc<PortSlot>> = {
             let dir = read_rw(&self.dir);
             dir.slots.clone()
         };
+        let reason_is_normal = reason.as_atom() == Some(ATOM_NORMAL);
         let mut closed_count = 0usize;
         for slot in slots {
-            let closed_batch = {
+            let port = {
                 let mut inner = lock_mutex(&slot.inner);
                 if !inner.alive {
                     continue;
@@ -1732,65 +1733,14 @@ impl PortTable {
                 if inner.links.len() == before_len {
                     continue;
                 }
-                let is_owner = inner.connected_owner == dead_pid.0;
-                if !is_owner && reason_atom == ATOM_NORMAL {
+                if inner.connected_owner != dead_pid.0 && reason_is_normal {
                     continue;
                 }
-                let port = pack_local_port(inner.generation, inner.local_id);
-                let sched_home = inner.sched_home;
-                let local_id = inner.local_id;
-                inner.alive = false;
-                let next_gen = next_non_zero_gen(inner.generation);
-                inner.generation = next_gen;
-                inner.busy = false;
-                inner.pending_output_bytes = 0;
-                inner.pending_queue.clear();
-                inner.inbound_queue.clear();
-                inner.inbound_bytes = 0;
-                let links = core::mem::take(&mut inner.links);
-                let monitors = core::mem::take(&mut inner.monitors);
-                let waiters: Vec<u64> = inner.busy_waiters.drain(..).collect();
-                let driver = inner.driver.take();
-                let ticket = inner.active_write_ticket.take();
-                let owner_pid = RawWord(inner.connected_owner);
-                slot.sync_probe(&inner);
-                (
-                    port, sched_home, local_id, next_gen, links, monitors, waiters, driver, ticket,
-                    owner_pid,
-                )
+                pack_local_port(inner.sched_home, inner.generation, inner.local_id)
             };
-
-            let (
-                port,
-                sched_home,
-                local_id,
-                next_gen,
-                links,
-                monitors,
-                waiters,
-                driver,
-                ticket,
-                owner_pid,
-            ) = closed_batch;
-            write_rw(&self.dir).free_slots.push((local_id, next_gen));
-
-            if let Some(drv) = driver {
-                drv.close();
+            if self.close_port_with_reason(port, reason, host).is_ok() {
+                closed_count = closed_count.saturating_add(1);
             }
-            if let Some(tid) = ticket {
-                let owner_home = owner_pid.as_pid().map(|(h, _, _)| h).unwrap_or(sched_home);
-                host.complete_io_trap(tid, port, owner_pid, owner_home);
-            }
-            for linked_raw in links {
-                host.deliver_port_exit(RawWord(linked_raw), port, reason_atom);
-            }
-            for (watcher_raw, mon_ref_id) in monitors {
-                host.deliver_port_down(RawWord(watcher_raw), mon_ref_id, port, reason_atom);
-            }
-            for waiter_raw in waiters {
-                host.resume_busy_waiter(RawWord(waiter_raw), port);
-            }
-            closed_count = closed_count.saturating_add(1);
         }
         closed_count
     }

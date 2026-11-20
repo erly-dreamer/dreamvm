@@ -4411,7 +4411,9 @@ impl HostBeamSubsystems {
             let _ = self.ets_registry.notify_owner_exit(raw);
             let _ = self.file_registry.on_process_exit(raw);
             let _ = self.socket_registry.on_process_exit(raw);
-            let _ = self.port_host.on_linked_process_exit(raw, ATOM_NORMAL);
+            let _ = self
+                .port_host
+                .on_linked_process_exit(raw, &DetachedTerm::immediate(RawWord::atom(ATOM_NORMAL)));
         }
         for port in self.port_host.live_ports() {
             let _ = self.port_host.close_port(port, ATOM_NORMAL);
@@ -4464,15 +4466,14 @@ impl dreamvm_core_actor::CoreSubsystemHooks for HostBeamSubsystems {
         dreamvm_bif_erlang::prim_tty_nif::bind_thread_output(None);
     }
 
-    fn on_actor_exit(&self, dead_pid: RawWord, reason_atom: u32, reason: &DetachedTerm) {
-        self.signal_traps
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .retain(|(pid, _, _)| *pid != dead_pid);
+    fn on_exit_close_ports(&self, dead_pid: RawWord, reason: &DetachedTerm) {
+        let _ = self.port_host.on_linked_process_exit(dead_pid, reason);
+    }
+
+    fn on_actor_exit(&self, dead_pid: RawWord, _reason_atom: u32, _reason: &DetachedTerm) {
         let _ = self.ets_registry.notify_owner_exit(dead_pid);
         let _ = self.file_registry.on_process_exit(dead_pid);
         let _ = self.socket_registry.on_process_exit(dead_pid);
-        let _ = self.port_host.on_linked_process_exit(dead_pid, reason_atom);
         if let Some(lease) = &self.rustler_lease {
             lease.on_actor_exit(dead_pid);
         }

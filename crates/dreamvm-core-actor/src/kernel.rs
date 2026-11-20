@@ -1312,6 +1312,12 @@ pub trait CoreSubsystemHooks: Send + Sync {
     fn on_scheduler_thread_stop(&self, sched_id: u16) {}
 
     /// Invoked synchronously whenever an actor exits (`terminate_actor`).
+    /// Closes the ports `dead_pid` is linked to, with the exit `reason`. The scheduler calls
+    /// it before the dead process's links and monitors are signalled, so a monitor's `'DOWN'`
+    /// is never observable while a port the process owned is still open
+    /// (`erts_continue_exit_process`: links, which close ports, precede monitors).
+    fn on_exit_close_ports(&self, dead_pid: RawWord, reason: &DetachedTerm) {}
+
     fn on_actor_exit(&self, dead_pid: RawWord, reason_atom: u32, reason: &DetachedTerm) {}
 
     /// `erlang:open_port/2` / `erts_internal:open_port/2`.

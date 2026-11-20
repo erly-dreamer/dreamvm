@@ -747,7 +747,15 @@ fn in_only_ebadf_out_only_stay_open_and_kill_wait_zero_zombies() {
         );
 
         if via_owner_exit {
-            assert_eq!(host.on_linked_process_exit(owner_pid, host.atoms.normal), 1);
+            assert_eq!(
+                host.on_linked_process_exit(
+                    owner_pid,
+                    &dreamvm_core_actor::kernel::DetachedTerm::immediate(RawWord::atom(
+                        host.atoms.normal
+                    ))
+                ),
+                1
+            );
         } else {
             host.close_port(sleep_port, host.atoms.normal).unwrap();
             let _ = drain_mailbox_msgs(&mut owner, &dir, &mut wheel);

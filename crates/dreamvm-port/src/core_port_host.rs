@@ -1422,10 +1422,10 @@ impl CorePortHost {
     }
 
     /// Propagates a linked process termination across open ports.
-    pub fn on_linked_process_exit(&self, dead_pid: RawWord, reason_atom: u32) -> usize {
+    pub fn on_linked_process_exit(&self, dead_pid: RawWord, reason: &DetachedTerm) -> usize {
         let closed_count =
             self.table
-                .on_linked_process_exit(dead_pid, reason_atom, self.trap_host.as_ref());
+                .on_linked_process_exit(dead_pid, reason, self.trap_host.as_ref());
         if closed_count > 0
             && let Ok(mut g) = self.metas.lock()
         {

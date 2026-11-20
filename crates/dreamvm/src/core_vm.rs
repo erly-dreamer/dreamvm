@@ -2383,11 +2383,14 @@ impl dreamvm_core_actor::CoreSubsystemHooks for CoreVmSubsystems {
         dreamvm_bif_erlang::prim_tty_nif::bind_thread_output(None);
     }
 
+    fn on_exit_close_ports(&self, dead_pid: RawWord, reason: &DetachedTerm) {
+        let _ = self.port_host.on_linked_process_exit(dead_pid, reason);
+    }
+
     fn on_actor_exit(&self, dead_pid: RawWord, reason_atom: u32, reason: &DetachedTerm) {
         let _ = self.ets_registry.notify_owner_exit(dead_pid);
         let _ = self.file_registry.on_process_exit(dead_pid);
         let _ = self.socket_registry.on_process_exit(dead_pid);
-        let _ = self.port_host.on_linked_process_exit(dead_pid, reason_atom);
         if let Some(lease) = &self.rustler_lease {
             lease.on_actor_exit(dead_pid);
         }
