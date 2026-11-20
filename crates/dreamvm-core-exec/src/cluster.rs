@@ -2897,8 +2897,25 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
         // label). DREAM runs a surrogate `net_kernel` and has no Erlang dist
         // controllers, so that check never passes here.
         ("create_dist_channel", 3) => Some(Ok(RawWord::atom(ATOM_BADARG))),
+        // `erts_internal:purge_module/2` (`beam_bif_load.c`): one module at a time is prepared,
+        // as ERTS keeps a single `purge_state`; `complete` drops its old code through the code
+        // coordinator, and the caller re-executes this call to read the outcome.
         ("purge_module", 2) => {
-            let (Some(mod_a), Some(op_a)) = (env.regs[0].as_atom(), env.regs[1].as_atom()) else {
+            // Only the system code purger may drive a purge (`EXC_NOTSUP` otherwise).
+            if kctx.dir.whereis_name(atoms.intern("erts_code_purger")) != Some(env.self_pid) {
+                return Some(Err(raise_beam_error(
+                    env,
+                    pc,
+                    reds,
+                    ATOM_ERROR,
+                    RawWord::atom(atoms.intern("notsup")),
+                )));
+            }
+            let (Some(mod_a), Some(op_a), Some(cs)) = (
+                env.regs[0].as_atom(),
+                env.regs[1].as_atom(),
+                env.code_server,
+            ) else {
                 return Some(Err(raise_beam_error(
                     env,
                     pc,
@@ -2907,21 +2924,58 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
                     RawWord::atom(ATOM_BADARG),
                 )));
             };
-            match atoms.resolve(op_a).as_deref() {
-                Some("prepare" | "prepare_on_load") => {
-                    let has_old = env
-                        .code_server
-                        .is_some_and(|cs| cs.old_id_of(mod_a).is_some());
-                    Some(Ok(bool_word(has_old)))
-                }
-                Some("abort" | "complete") => Some(Ok(RawWord::atom(ATOM_TRUE))),
-                _ => Some(Err(raise_beam_error(
+            let badarg = |env: &mut InterpTurnEnv<'_, '_>| {
+                Some(Err(raise_beam_error(
                     env,
                     pc,
                     reds,
                     ATOM_ERROR,
                     RawWord::atom(ATOM_BADARG),
-                ))),
+                )))
+            };
+            match atoms.resolve(op_a).as_deref() {
+                Some("prepare" | "prepare_on_load") => {
+                    if cs.purge_prepared().is_some() {
+                        return badarg(env);
+                    }
+                    // A failed `on_load` image never reaches `old` here: the coordinator
+                    // discards it, so `prepare_on_load` has nothing to purge.
+                    let has_old = atoms.resolve(op_a).as_deref() == Some("prepare")
+                        && cs.old_id_of(mod_a).is_some();
+                    if has_old {
+                        cs.set_purge_prepared(Some(mod_a));
+                    }
+                    Some(Ok(bool_word(has_old)))
+                }
+                Some("abort") => {
+                    if cs.purge_prepared() != Some(mod_a) {
+                        return badarg(env);
+                    }
+                    cs.set_purge_prepared(None);
+                    Some(Ok(RawWord::atom(ATOM_FALSE)))
+                }
+                Some("complete") => {
+                    if cs.purge_prepared() != Some(mod_a) {
+                        return badarg(env);
+                    }
+                    let Some(outcome) = cs.take_code_op_outcome(env.self_pid.0) else {
+                        cs.enqueue_code_op(dreamvm_core_code::StagedCodeOp::Purge {
+                            module: mod_a,
+                            caller: env.self_pid.0,
+                        });
+                        *env.pc = pc as u32;
+                        *env.reductions_left = 0;
+                        return Some(Err(Err(TurnOutcome {
+                            kind: dreamvm_core_actor::TurnKind::Trap,
+                            payload: dreamvm_core_code::pack_load_binary_trap_payload(mod_a),
+                        })));
+                    };
+                    cs.set_purge_prepared(None);
+                    Some(Ok(bool_word(
+                        outcome == dreamvm_core_code::CodeOpOutcome::Purged,
+                    )))
+                }
+                _ => badarg(env),
             }
         }
         ("spawn_request", 4) => {
@@ -7565,7 +7619,7 @@ impl SimCluster {
         }
 
         // 2. Commit any staged `code:load_binary/3` / `erlang:load_module/2` payloads.
-        while let Some((mod_atom, bytes)) = self.code_server.pop_staged_binary_load() {
+        while let Some((mod_atom, bytes, caller)) = self.code_server.pop_staged_binary_load() {
             progressed = true;
             let mut moved_to_on_load = false;
             if let Ok(code_mod) =
@@ -7574,9 +7628,20 @@ impl SimCluster {
                 if self.code_server.old_id_of(mod_atom).is_some() {
                     let _ = self.soft_purge(&self.atoms.resolve(mod_atom).unwrap_or_default());
                 }
-                if let Ok(Some(owner_pid)) = self.stage_beam_on_load(code_mod) {
-                    self.active_on_loads.push((mod_atom, owner_pid));
-                    moved_to_on_load = true;
+                match self.stage_beam_on_load(code_mod) {
+                    Ok(Some(owner_pid)) => {
+                        self.active_on_loads.push((mod_atom, owner_pid));
+                        moved_to_on_load = true;
+                    }
+                    Ok(None) => {
+                        if let Some(caller) = caller {
+                            self.code_server.record_code_op_outcome(
+                                caller,
+                                dreamvm_core_code::CodeOpOutcome::Loaded,
+                            );
+                        }
+                    }
+                    Err(_) => {}
                 }
             }
             for shard in &mut self.shards {
@@ -7585,14 +7650,26 @@ impl SimCluster {
         }
 
         // 2b. Apply staged generation changes in request order, after the loads above.
-        while let Some(dreamvm_core_code::StagedCodeOp::Delete { module, caller }) =
-            self.code_server.pop_staged_code_op()
-        {
+        while let Some(op) = self.code_server.pop_staged_code_op() {
             progressed = true;
-            let outcome = self.code_server.delete_module_outcome(module);
-            if outcome == dreamvm_core_code::CodeOpOutcome::Deleted {
-                let _ = self.mutate_code_server(|cs| cs.delete_module(module));
-            }
+            let (module, caller, outcome) = match op {
+                dreamvm_core_code::StagedCodeOp::Delete { module, caller } => {
+                    let outcome = self.code_server.delete_module_outcome(module);
+                    if outcome == dreamvm_core_code::CodeOpOutcome::Deleted {
+                        let _ = self.mutate_code_server(|cs| cs.delete_module(module));
+                    }
+                    (module, caller, outcome)
+                }
+                dreamvm_core_code::StagedCodeOp::Purge { module, caller } => {
+                    let outcome = if self.code_server.old_id_of(module).is_some() {
+                        let _ = self.mutate_code_server(|cs| cs.purge(module, |_| 0));
+                        dreamvm_core_code::CodeOpOutcome::Purged
+                    } else {
+                        dreamvm_core_code::CodeOpOutcome::NoOldCode
+                    };
+                    (module, caller, outcome)
+                }
+            };
             self.code_server.record_code_op_outcome(caller, outcome);
             for shard in &mut self.shards {
                 shard.wake_load_binary_waiters(module, false);
@@ -9033,7 +9110,7 @@ fn pool_service_code_traps(
     }
 
     // 2. Commit any staged `code:load_binary/3` / `erlang:load_module/2` payloads.
-    while let Some((mod_atom, bytes)) = working_cs.pop_staged_binary_load() {
+    while let Some((mod_atom, bytes, caller)) = working_cs.pop_staged_binary_load() {
         let mut moved_to_on_load = false;
         if let Ok(code_mod) = dreamvm_core_code::beam_loader::load_beam_module(&bytes, atoms) {
             if working_cs.old_id_of(mod_atom).is_some() {
@@ -9063,6 +9140,12 @@ fn pool_service_code_traps(
                     let _ = cs_mut.commit_on_load(mod_atom);
                     cs_mutated = true;
                     broadcast_events.push((2, mod_atom, false));
+                    if let Some(caller) = caller {
+                        working_cs.record_code_op_outcome(
+                            caller,
+                            dreamvm_core_code::CodeOpOutcome::Loaded,
+                        );
+                    }
                 }
             }
         }
@@ -9070,14 +9153,27 @@ fn pool_service_code_traps(
     }
 
     // 2b. Apply staged generation changes in request order, after the loads above.
-    while let Some(dreamvm_core_code::StagedCodeOp::Delete { module, caller }) =
-        working_cs.pop_staged_code_op()
-    {
-        let outcome = working_cs.delete_module_outcome(module);
-        if outcome == dreamvm_core_code::CodeOpOutcome::Deleted {
-            let _ = Arc::make_mut(&mut working_cs).delete_module(module);
-            cs_mutated = true;
-        }
+    while let Some(op) = working_cs.pop_staged_code_op() {
+        let (module, caller, outcome) = match op {
+            dreamvm_core_code::StagedCodeOp::Delete { module, caller } => {
+                let outcome = working_cs.delete_module_outcome(module);
+                if outcome == dreamvm_core_code::CodeOpOutcome::Deleted {
+                    let _ = Arc::make_mut(&mut working_cs).delete_module(module);
+                    cs_mutated = true;
+                }
+                (module, caller, outcome)
+            }
+            dreamvm_core_code::StagedCodeOp::Purge { module, caller } => {
+                let outcome = if working_cs.old_id_of(module).is_some() {
+                    let _ = Arc::make_mut(&mut working_cs).purge(module, |_| 0);
+                    cs_mutated = true;
+                    dreamvm_core_code::CodeOpOutcome::Purged
+                } else {
+                    dreamvm_core_code::CodeOpOutcome::NoOldCode
+                };
+                (module, caller, outcome)
+            }
+        };
         working_cs.record_code_op_outcome(caller, outcome);
         broadcast_events.push((1, module, false));
     }

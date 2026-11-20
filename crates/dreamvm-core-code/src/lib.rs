@@ -1514,7 +1514,13 @@ pub enum CodeLoadError {
 pub enum StagedCodeOp {
     /// `erlang:delete_module/1` from the process whose pid word is `caller`.
     Delete { module: u32, caller: u64 },
+    /// `erts_internal:purge_module(Module, complete)`: drop the old generation.
+    Purge { module: u32, caller: u64 },
 }
+
+/// A module image queued for the code coordinator, with the process (pid word) that waits for
+/// it when one does.
+pub type StagedBinaryLoad = (u32, Vec<u8>, Option<u64>);
 
 /// The coordinator's answer to a [`StagedCodeOp`], read back by the requesting process.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1525,6 +1531,12 @@ pub enum CodeOpOutcome {
     NotLoaded,
     /// An old generation must be purged first (`badarg`).
     NotPurged,
+    /// `purge_module(_, complete)` removed the old generation (`true`).
+    Purged,
+    /// `purge_module(_, complete)` found no old generation (`false`).
+    NoOldCode,
+    /// A staged image without `on_load` became the current generation.
+    Loaded,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1996,11 +2008,12 @@ pub struct CodeServerShared {
     failed_autoloads: std::sync::RwLock<std::collections::HashSet<u32>>,
     dynamic_code_paths: std::sync::RwLock<Vec<String>>,
     loaded_files: std::sync::RwLock<HashMap<u32, ([u8; 32], LoadedFile)>>,
-    staged_binary_loads: std::sync::Mutex<std::collections::VecDeque<(u32, Vec<u8>)>>,
+    staged_binary_loads: std::sync::Mutex<std::collections::VecDeque<StagedBinaryLoad>>,
     has_staged_loads: core::sync::atomic::AtomicBool,
     staged_code_ops: std::sync::Mutex<std::collections::VecDeque<StagedCodeOp>>,
     has_staged_code_ops: core::sync::atomic::AtomicBool,
     code_op_outcomes: std::sync::Mutex<HashMap<u64, CodeOpOutcome>>,
+    purge_prepared: std::sync::Mutex<Option<u32>>,
     started_apps: std::sync::RwLock<std::collections::HashSet<u32>>,
     init_args: std::sync::RwLock<Vec<(String, Vec<Vec<String>>)>>,
     plain_args: std::sync::RwLock<Vec<String>>,
@@ -2149,6 +2162,7 @@ impl CodeServer {
                 staged_code_ops: std::sync::Mutex::new(std::collections::VecDeque::new()),
                 has_staged_code_ops: core::sync::atomic::AtomicBool::new(false),
                 code_op_outcomes: std::sync::Mutex::new(HashMap::new()),
+                purge_prepared: std::sync::Mutex::new(None),
                 started_apps: std::sync::RwLock::new(std::collections::HashSet::new()),
                 init_args: std::sync::RwLock::new(Vec::new()),
                 plain_args: std::sync::RwLock::new(Vec::new()),
@@ -2288,6 +2302,12 @@ impl CodeServer {
     }
 
     pub fn enqueue_binary_load(&self, mod_atom: u32, bytes: Vec<u8>) {
+        self.enqueue_binary_load_for(mod_atom, bytes, None);
+    }
+
+    /// Queues an image whose installation `caller` (a pid word) waits for: the coordinator
+    /// records [`CodeOpOutcome::Loaded`] for it once the image is current.
+    pub fn enqueue_binary_load_for(&self, mod_atom: u32, bytes: Vec<u8>, caller: Option<u64>) {
         self.failed_autoloads
             .write()
             .unwrap_or_else(|e| e.into_inner())
@@ -2295,7 +2315,7 @@ impl CodeServer {
         self.staged_binary_loads
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .push_back((mod_atom, bytes));
+            .push_back((mod_atom, bytes, caller));
         self.has_staged_loads.store(true, Ordering::Release);
     }
 
@@ -2346,7 +2366,23 @@ impl CodeServer {
             .remove(&caller)
     }
 
-    pub fn pop_staged_binary_load(&self) -> Option<(u32, Vec<u8>)> {
+    /// The module a `purge_module(_, prepare)` reserved, as ERTS's single `purge_state`.
+    pub fn purge_prepared(&self) -> Option<u32> {
+        *self
+            .purge_prepared
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Reserves (`Some`) or releases (`None`) the module being purged.
+    pub fn set_purge_prepared(&self, module: Option<u32>) {
+        *self
+            .purge_prepared
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = module;
+    }
+
+    pub fn pop_staged_binary_load(&self) -> Option<StagedBinaryLoad> {
         let mut guard = self
             .staged_binary_loads
             .lock()

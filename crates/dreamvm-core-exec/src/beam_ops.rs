@@ -3984,6 +3984,11 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                 let result = match outcome {
                     dreamvm_core_code::CodeOpOutcome::Deleted => ATOM_TRUE,
                     dreamvm_core_code::CodeOpOutcome::NotLoaded => ATOM_UNDEFINED,
+                    dreamvm_core_code::CodeOpOutcome::Purged
+                    | dreamvm_core_code::CodeOpOutcome::NoOldCode
+                    | dreamvm_core_code::CodeOpOutcome::Loaded => {
+                        unreachable!("a delete_module caller only receives a delete outcome")
+                    }
                     dreamvm_core_code::CodeOpOutcome::NotPurged => {
                         let name = env.atoms.and_then(|a| a.resolve(mod_a)).unwrap_or_default();
                         if let Some(k) = kctx {
@@ -9135,6 +9140,7 @@ fn eval_load_binary_bif(
         return Ok(alloc_tuple_gc(env, &[RawWord::atom(ATOM_ERROR), badfile]));
     }
     let raw_sha256 = loaded.raw_sha256;
+    let has_on_load = loaded.on_load_entry_pc.is_some();
     drop(loaded);
 
     // `code:load_binary(Mod, Filename, Bin)` makes `Filename` what `code:which/1` reports
@@ -9151,15 +9157,21 @@ fn eval_load_binary_bif(
         }
     }
 
-    if cs
-        .get_active(mod_atom)
-        .is_some_and(|m| m.raw_sha256 == raw_sha256)
-    {
+    // The coordinator installs a new instance even for identical bytes, as ERTS does, and
+    // records the outcome this re-executed call reads. An `on_load` image is recognized as
+    // current instead, since its outcome is decided by the `on_load` owner.
+    let installed = cs.take_code_op_outcome(env.self_pid.0)
+        == Some(dreamvm_core_code::CodeOpOutcome::Loaded)
+        || has_on_load
+            && cs
+                .get_active(mod_atom)
+                .is_some_and(|m| m.raw_sha256 == raw_sha256);
+    if installed {
         let module_tag = RawWord::atom(atoms.intern("module"));
         return Ok(alloc_tuple_gc(env, &[module_tag, RawWord::atom(mod_atom)]));
     }
 
-    cs.enqueue_binary_load(mod_atom, bytes);
+    cs.enqueue_binary_load_for(mod_atom, bytes, Some(env.self_pid.0));
     *env.pc = pc as u32;
     *env.reductions_left = 0;
     *reds = 0;
@@ -9342,6 +9354,22 @@ fn eval_finish_loading_bif(
     if ids.is_empty() {
         return Ok(RawWord::atom(dreamvm_core_word::ATOM_OK));
     }
+    let consume_all = |ids: &[dreamvm_core_heap::cold_resources::ColdHandleId]| {
+        for id in ids {
+            let _ = cs.resources.with_resource::<PreparedBeamCold, _>(
+                id.slot_idx,
+                id.generation,
+                |p| {
+                    p.consumed
+                        .store(true, core::sync::atomic::Ordering::Release);
+                },
+            );
+        }
+    };
+    if cs.take_code_op_outcome(env.self_pid.0) == Some(dreamvm_core_code::CodeOpOutcome::Loaded) {
+        consume_all(&ids);
+        return Ok(RawWord::atom(dreamvm_core_word::ATOM_OK));
+    }
 
     type PreparedEntry = (
         dreamvm_core_heap::cold_resources::ColdHandleId,
@@ -9351,25 +9379,23 @@ fn eval_finish_loading_bif(
         Option<Vec<u8>>,
     );
     let mut entries: Vec<PreparedEntry> = Vec::with_capacity(ids.len());
-    for id in ids {
+    for &id in &ids {
         let Some(info) =
             cs.resources
                 .with_resource::<PreparedBeamCold, _>(id.slot_idx, id.generation, |p| {
-                    let already_active = cs
-                        .get_active(p.mod_atom)
-                        .is_some_and(|m| m.raw_sha256 == p.raw_sha256);
+                    // Only an `on_load` image re-executing this call after its owner ran is
+                    // recognized by content; ordinary images always install a new instance.
+                    let already_active = p.has_on_load
+                        && cs
+                            .get_active(p.mod_atom)
+                            .is_some_and(|m| m.raw_sha256 == p.raw_sha256);
                     let was_consumed = p.consumed.load(core::sync::atomic::Ordering::Acquire);
                     let bytes = if already_active {
                         None
                     } else {
                         Some(p.bytes.clone())
                     };
-                    (
-                        p.mod_atom,
-                        p.raw_sha256,
-                        was_consumed && !already_active,
-                        bytes,
-                    )
+                    (p.mod_atom, p.raw_sha256, was_consumed, bytes)
                 })
         else {
             return Err(raise_beam_error(
@@ -9420,6 +9446,7 @@ fn eval_finish_loading_bif(
     // `finish_loading_1`: a module that has both current and old code must be purged first.
     let not_purged: Vec<u32> = entries
         .iter()
+        .filter(|&&(_, _, _, already_active, _)| !already_active)
         .map(|&(_, mod_a, _, _, _)| mod_a)
         .filter(|&mod_a| cs.active_id_of(mod_a).is_some() && cs.old_id_of(mod_a).is_some())
         .collect();
@@ -9434,14 +9461,21 @@ fn eval_finish_loading_bif(
         return Ok(alloc_tuple_gc(env, &[tag, list_restored]));
     }
 
-    let mut last_enqueued_mod: Option<u32> = None;
-    for (_, mod_a, _md5, already_active, bytes_opt) in &entries {
-        if !already_active && let Some(bytes) = bytes_opt {
-            cs.enqueue_binary_load(*mod_a, bytes.clone());
-            last_enqueued_mod = Some(*mod_a);
-        }
+    let to_install: Vec<(u32, &Vec<u8>)> = entries
+        .iter()
+        .filter_map(|(_, mod_a, _, already_active, bytes)| {
+            bytes
+                .as_ref()
+                .filter(|_| !already_active)
+                .map(|b| (*mod_a, b))
+        })
+        .collect();
+    let last = to_install.len().checked_sub(1);
+    for (i, &(mod_a, bytes)) in to_install.iter().enumerate() {
+        let caller = (Some(i) == last).then_some(env.self_pid.0);
+        cs.enqueue_binary_load_for(mod_a, bytes.clone(), caller);
     }
-    if let Some(wait_mod) = last_enqueued_mod {
+    if let Some(&(wait_mod, _)) = to_install.last() {
         *env.pc = pc as u32;
         *env.reductions_left = 0;
         *reds = 0;
@@ -9451,14 +9485,7 @@ fn eval_finish_loading_bif(
         }));
     }
 
-    for &(id, _, _, _, _) in &entries {
-        let _ =
-            cs.resources
-                .with_resource::<PreparedBeamCold, _>(id.slot_idx, id.generation, |p| {
-                    p.consumed
-                        .store(true, core::sync::atomic::Ordering::Release);
-                });
-    }
+    consume_all(&ids);
     Ok(RawWord::atom(dreamvm_core_word::ATOM_OK))
 }
 
