@@ -744,11 +744,12 @@ fn poll_native_home_turn(
                         TurnOutcome::fault(FAULT_EXIT)
                     }
                 }
-                ServiceTurnStep::Stop { reason_atom } => {
-                    if reason_atom == ATOM_NORMAL {
+                ServiceTurnStep::Stop { reason } => {
+                    if matches!(reason, DetachedTerm::Immediate(w) if w == RawWord::atom(ATOM_NORMAL))
+                    {
                         TurnOutcome::completed(RawWord::atom(ATOM_OK))
                     } else {
-                        *self_term_out = Some(DetachedTerm::immediate(RawWord::atom(reason_atom)));
+                        *self_term_out = Some(reason);
                         TurnOutcome::fault(FAULT_EXIT)
                     }
                 }

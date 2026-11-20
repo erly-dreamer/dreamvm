@@ -3526,9 +3526,13 @@ impl CoreNode {
                 heap: &mut RegionOwner,
                 outbound: &mut Vec<(RawWord, DetachedTerm)>,
                 alias_outbound: &mut Vec<(u64, DetachedTerm)>,
-            ) -> Option<(String, String, Vec<RawWord>, bool)> {
+            ) -> dreamvm_core_actor::ServiceTurnStep {
                 self.inner
                     .resume_after_apply(self_pid, outcome, heap, outbound, alias_outbound)
+            }
+
+            fn trap_exit(&self) -> bool {
+                self.inner.trap_exit()
             }
         }
 

@@ -174,34 +174,45 @@ pub fn poll_polyglot_home_turn(
             }
         }
         ExecutionHome::RustService(svc) => {
-            let Some(msg) = actor
-                .exec
-                .mailbox
-                .pop_front(&mut actor.hot.msg_head, &mut actor.hot.save_cursor)
-            else {
-                return TurnOutcome::WAITING_RECV;
-            };
-            if (actor.hot.gates & gate_bits::FLIGHT_ACTIVE_MASK) != 0 {
-                flight_ring.record(
-                    sched_id,
-                    pid,
-                    actor.hot.home_tag as u8,
-                    FlightKind::Recv,
-                    actor.hot.reds,
-                    msg.0,
-                );
-            }
             let mut outbound = Vec::new();
             let mut alias_outbound = Vec::new();
-            let step = svc.step_message(
-                pid,
-                msg,
-                atom_gen_call,
-                atom_gen_cast,
-                &mut actor.exec.heap,
-                &mut outbound,
-                &mut alias_outbound,
-            );
+            // A step the service returned when it resumed from a same-pid apply
+            // runs before its next mailbox message.
+            let pending = actor
+                .exec
+                .cold_suspended
+                .as_mut()
+                .and_then(|cold| cold.pending_service_step.take());
+            let step = if let Some(step) = pending {
+                step
+            } else {
+                let Some(msg) = actor
+                    .exec
+                    .mailbox
+                    .pop_front(&mut actor.hot.msg_head, &mut actor.hot.save_cursor)
+                else {
+                    return TurnOutcome::WAITING_RECV;
+                };
+                if (actor.hot.gates & gate_bits::FLIGHT_ACTIVE_MASK) != 0 {
+                    flight_ring.record(
+                        sched_id,
+                        pid,
+                        actor.hot.home_tag as u8,
+                        FlightKind::Recv,
+                        actor.hot.reds,
+                        msg.0,
+                    );
+                }
+                svc.step_message(
+                    pid,
+                    msg,
+                    atom_gen_call,
+                    atom_gen_cast,
+                    &mut actor.exec.heap,
+                    &mut outbound,
+                    &mut alias_outbound,
+                )
+            };
             for (target, payload) in outbound {
                 events.push(KernelTurnEvent::Send { target, payload });
             }
@@ -230,11 +241,13 @@ pub fn poll_polyglot_home_turn(
                     apply_req = Some((mod_name, fun_name, args, catch_exceptions));
                     TurnOutcome::YIELD
                 }
-                ServiceTurnStep::Stop { reason_atom } => {
-                    if reason_atom == dreamvm_core_word::ATOM_NORMAL {
+                ServiceTurnStep::Stop { reason } => {
+                    if matches!(reason, DetachedTerm::Immediate(w)
+                        if w == RawWord::atom(dreamvm_core_word::ATOM_NORMAL))
+                    {
                         TurnOutcome::completed(RawWord::atom(dreamvm_core_word::ATOM_OK))
                     } else {
-                        *self_term_out = Some(DetachedTerm::immediate(RawWord::atom(reason_atom)));
+                        *self_term_out = Some(reason);
                         TurnOutcome::fault(FAULT_UNCAUGHT_EXCEPTION)
                     }
                 }
@@ -588,13 +601,14 @@ fn deliver_boundary_to_current_home(
         ExecutionHome::RustService(svc) => {
             let mut outbound = Vec::new();
             let mut alias_outbound = Vec::new();
-            let _ = svc.resume_after_apply(
+            let step = svc.resume_after_apply(
                 pid,
                 boundary,
                 &mut actor.exec.heap,
                 &mut outbound,
                 &mut alias_outbound,
             );
+            actor.cold_mut().pending_service_step = Some(step);
             for (target, payload) in outbound {
                 events.push(KernelTurnEvent::Send { target, payload });
             }

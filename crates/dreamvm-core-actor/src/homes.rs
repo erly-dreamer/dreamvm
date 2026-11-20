@@ -866,9 +866,20 @@ pub enum ServiceTurnStep {
         args: Vec<RawWord>,
         catch_exceptions: bool,
     },
+    /// Exit with `reason`; `normal` completes the process.
     Stop {
-        reason_atom: u32,
+        reason: DetachedTerm,
     },
+}
+
+impl ServiceTurnStep {
+    /// Exit with the atom `reason_atom`.
+    #[must_use]
+    pub const fn stop_atom(reason_atom: u32) -> Self {
+        Self::Stop {
+            reason: DetachedTerm::immediate(RawWord::atom(reason_atom)),
+        }
+    }
 }
 
 pub trait ServiceHomeObj: Send {
@@ -884,14 +895,25 @@ pub trait ServiceHomeObj: Send {
         alias_outbound: &mut Vec<(u64, DetachedTerm)>,
     ) -> ServiceTurnStep;
 
+    /// Resumes after a same-pid BEAM apply requested by [`ServiceTurnStep::ApplyBeam`].
+    ///
+    /// The returned step runs before the next mailbox message: another apply,
+    /// a stop, or [`ServiceTurnStep::YieldMore`] to return to the mailbox.
     fn resume_after_apply(
         &mut self,
-        self_pid: RawWord,
-        outcome: BoundaryOutcome,
-        heap: &mut RegionOwner,
-        outbound: &mut Vec<(RawWord, DetachedTerm)>,
-        alias_outbound: &mut Vec<(u64, DetachedTerm)>,
-    ) -> Option<(String, String, Vec<RawWord>, bool)>;
+        _self_pid: RawWord,
+        _outcome: BoundaryOutcome,
+        _heap: &mut RegionOwner,
+        _outbound: &mut Vec<(RawWord, DetachedTerm)>,
+        _alias_outbound: &mut Vec<(u64, DetachedTerm)>,
+    ) -> ServiceTurnStep {
+        ServiceTurnStep::YieldMore
+    }
+
+    /// Whether linked exit signals arrive as `{'EXIT', From, Reason}` messages.
+    fn trap_exit(&self) -> bool {
+        false
+    }
 }
 
 pub struct ServiceHome<S: TypedGenServer> {
@@ -1013,7 +1035,7 @@ impl<S: TypedGenServer> ServiceHomeObj for ServiceHome<S> {
         };
 
         if let Some(reason_atom) = stop_reason {
-            ServiceTurnStep::Stop { reason_atom }
+            ServiceTurnStep::stop_atom(reason_atom)
         } else if let Some((mod_name, fun_name, args, catch_exceptions)) = pending_apply {
             ServiceTurnStep::ApplyBeam {
                 mod_name,
@@ -1033,7 +1055,7 @@ impl<S: TypedGenServer> ServiceHomeObj for ServiceHome<S> {
         heap: &mut RegionOwner,
         outbound: &mut Vec<(RawWord, DetachedTerm)>,
         alias_outbound: &mut Vec<(u64, DetachedTerm)>,
-    ) -> Option<(String, String, Vec<RawWord>, bool)> {
+    ) -> ServiceTurnStep {
         let mut pending_apply = None;
         let mut ctx = ServiceCtx {
             self_pid,
@@ -1044,7 +1066,15 @@ impl<S: TypedGenServer> ServiceHomeObj for ServiceHome<S> {
             last_apply_outcome: Some(outcome.clone()),
         };
         self.state.on_apply_complete(outcome, &mut ctx);
-        pending_apply
+        match pending_apply {
+            Some((mod_name, fun_name, args, catch_exceptions)) => ServiceTurnStep::ApplyBeam {
+                mod_name,
+                fun_name,
+                args,
+                catch_exceptions,
+            },
+            None => ServiceTurnStep::YieldMore,
+        }
     }
 }
 

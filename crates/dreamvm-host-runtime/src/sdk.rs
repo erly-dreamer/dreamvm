@@ -1306,9 +1306,7 @@ impl<S: TypedGenServer> ServiceHomeObj for TypedGenServerHome<S> {
         alias_outbound: &mut Vec<(u64, DetachedTerm)>,
     ) -> ServiceTurnStep {
         let Some(mut service) = self.state.take() else {
-            return ServiceTurnStep::Stop {
-                reason_atom: ATOM_NORMAL,
-            };
+            return ServiceTurnStep::stop_atom(ATOM_NORMAL);
         };
 
         let n = &self.node.core.inner;
@@ -1500,22 +1498,11 @@ impl<S: TypedGenServer> ServiceHomeObj for TypedGenServerHome<S> {
             } else {
                 n.atoms.intern(&reason_str)
             };
-            ServiceTurnStep::Stop { reason_atom }
+            ServiceTurnStep::stop_atom(reason_atom)
         } else {
             self.state = Some(service);
             ServiceTurnStep::YieldMore
         }
-    }
-
-    fn resume_after_apply(
-        &mut self,
-        _self_pid: RawWord,
-        _outcome: dreamvm_core_actor::BoundaryOutcome,
-        _heap: &mut RegionOwner,
-        _outbound: &mut Vec<(RawWord, DetachedTerm)>,
-        _alias_outbound: &mut Vec<(u64, DetachedTerm)>,
-    ) -> Option<(String, String, Vec<RawWord>, bool)> {
-        None
     }
 }
 

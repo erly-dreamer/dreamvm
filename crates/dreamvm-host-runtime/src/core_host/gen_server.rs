@@ -604,7 +604,7 @@ impl<S: CoreTypedService> ServiceHomeObj for CoreTypedServiceAdapter<S> {
         };
 
         if let Some(reason_atom) = stop_reason {
-            ServiceTurnStep::Stop { reason_atom }
+            ServiceTurnStep::stop_atom(reason_atom)
         } else if let Some((mod_name, fun_name, args, catch_exceptions)) = pending_apply {
             ServiceTurnStep::ApplyBeam {
                 mod_name,
@@ -624,7 +624,7 @@ impl<S: CoreTypedService> ServiceHomeObj for CoreTypedServiceAdapter<S> {
         heap: &mut RegionOwner,
         outbound: &mut Vec<(RawWord, DetachedTerm)>,
         alias_outbound: &mut Vec<(u64, DetachedTerm)>,
-    ) -> Option<(String, String, Vec<RawWord>, bool)> {
+    ) -> ServiceTurnStep {
         let _ = self.owner_for(self_pid);
         let owner_ref = self
             .cached_owner
@@ -645,7 +645,15 @@ impl<S: CoreTypedService> ServiceHomeObj for CoreTypedServiceAdapter<S> {
         let _ = catch_unwind(AssertUnwindSafe(|| {
             self.state.on_apply_complete(outcome, &mut ctx);
         }));
-        pending_apply
+        match pending_apply {
+            Some((mod_name, fun_name, args, catch_exceptions)) => ServiceTurnStep::ApplyBeam {
+                mod_name,
+                fun_name,
+                args,
+                catch_exceptions,
+            },
+            None => ServiceTurnStep::YieldMore,
+        }
     }
 }
 

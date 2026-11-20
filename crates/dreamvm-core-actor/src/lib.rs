@@ -1101,6 +1101,9 @@ pub struct ColdSuspendedState {
     pub seq_token: Option<ActorSeqToken>,
     pub group_leader: Option<RawWord>,
     pub error_handler: Option<u32>,
+    /// What a Rust service asked for when it resumed after a same-pid BEAM apply;
+    /// it runs before the service's next mailbox message.
+    pub pending_service_step: Option<crate::homes::ServiceTurnStep>,
 }
 
 impl ColdSuspendedState {
@@ -1132,6 +1135,7 @@ impl ColdSuspendedState {
                 seq_token: None,
                 group_leader: None,
                 error_handler: None,
+                pending_service_step: None,
             },
             OriginAlloc::new(),
         )
@@ -1347,7 +1351,7 @@ impl Actor {
                 status: ActorStatus::Runnable,
                 home_tag,
                 cold_flag: 0,
-                trap_exit: false,
+                trap_exit: matches!(&home, ExecutionHome::RustService(svc) if svc.trap_exit()),
                 gates: 0,
                 pc: 0,
                 reds: 2_000,

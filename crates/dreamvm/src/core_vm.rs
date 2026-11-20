@@ -3132,21 +3132,10 @@ impl dreamvm_core_actor::homes::ServiceHomeObj for CoreOsMonService {
         }
 
         if let Some(reason_atom) = stop_reason {
-            ServiceTurnStep::Stop { reason_atom }
+            ServiceTurnStep::stop_atom(reason_atom)
         } else {
             ServiceTurnStep::YieldMore
         }
-    }
-
-    fn resume_after_apply(
-        &mut self,
-        _self_pid: RawWord,
-        _outcome: dreamvm_core_actor::BoundaryOutcome,
-        _heap: &mut RegionOwner,
-        _outbound: &mut Vec<(RawWord, DetachedTerm)>,
-        _alias_outbound: &mut Vec<(u64, DetachedTerm)>,
-    ) -> Option<(String, String, Vec<RawWord>, bool)> {
-        None
     }
 }
 
