@@ -48,7 +48,7 @@ come from the enclosing module.
 A plain `#[import]` generates isolated-call wrappers. Each call runs in a fresh
 BEAM process created for it; the three forms differ in how Rust waits:
 
-```rust,no_run
+```rust
 # use dreamvm_native::imports::{ImportError, beam_module};
 # use dreamvm_native::prelude::*;
 # use dreamvm_native::process::Fiber;
@@ -87,7 +87,7 @@ helper process.
 Declare `#[import(process)]` when the BEAM function must share your process's
 pid, mailbox, and dictionary:
 
-```rust,no_run
+```rust
 # use dreamvm_native::imports::{ImportError, beam_module};
 # use dreamvm_native::prelude::*;
 use dreamvm_native::process::AsyncCtx;

@@ -30,7 +30,7 @@ hand-written `CoreFiberCoroutine` state machine; most code uses `fiber`.
 request type declares its reply type, and the service implements one
 `HandleCall<Request>` per accepted request:
 
-```rust,no_run
+```rust
 use dreamvm_native::prelude::*;
 use std::time::Duration;
 
@@ -140,7 +140,7 @@ contract and starts through `ServiceSpec::gen_server`.
 
 `ProcessSpec::async_task` runs an async receive loop:
 
-```rust,no_run
+```rust
 use dreamvm_native::prelude::*;
 use std::time::Duration;
 
@@ -203,7 +203,7 @@ stops.
 
 `ProcessSpec::thread` gives a blocking integration its own OS thread:
 
-```rust,no_run
+```rust
 use dreamvm_native::prelude::*;
 use std::time::Duration;
 
@@ -252,7 +252,7 @@ at once. DREAM does not queue the spawn or start an unbounded extra thread.
 
 `ProcessSpec::fiber` runs a sequential body on a VM-owned coroutine stack:
 
-```rust,no_run
+```rust
 use dreamvm_native::prelude::*;
 use std::time::Duration;
 
@@ -304,7 +304,7 @@ frames, including values kept on the stack across a wait.
 closure on the calling thread, and retires the process when the closure
 returns. The closure may borrow local and non-`Send` values:
 
-```rust,no_run
+```rust
 use dreamvm_native::prelude::*;
 use std::time::Duration;
 
@@ -377,7 +377,7 @@ arbitrary Rust or FFI code.
 A Rust supervisor can own any home. `Child::process` takes a factory because
 every restart needs a fresh spec and a fresh body:
 
-```rust,no_run
+```rust
 use dreamvm_native::prelude::*;
 use dreamvm_native::process::{Child, RestartType, SupervisorSpec};
 

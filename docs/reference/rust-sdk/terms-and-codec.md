@@ -196,7 +196,7 @@ its data, so it can outlive a call or cross a thread boundary. Decoding an
 as an evaluation result, and inspect it later with `as_atom`, `as_i64`, or
 `decode::<T>()`:
 
-```rust,no_run
+```rust
 # use std::time::Duration;
 # use dreamvm_native::prelude::*;
 # fn demo(node: &Node) -> Result<(), Box<dyn std::error::Error>> {
@@ -230,7 +230,7 @@ Dynamic atoms use `Node::intern_atom`, and fresh references use
 `Node::make_ref`. `Ref` implements `Encode`, so a reference can be a
 correlation tag:
 
-```rust,no_run
+```rust
 # use dreamvm_native::prelude::*;
 # async fn tag(node: &Node, worker: &ProcessHandle) -> Result<(), Box<dyn std::error::Error>> {
 let tag = node.make_ref()?;

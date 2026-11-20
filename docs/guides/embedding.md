@@ -65,14 +65,18 @@ In a full-BEAM build, `VmConfig::new()` starts with an empty code path — the V
 has no opinion about where your modules live. Point it at the libraries you
 need:
 
-```rust,no_run
+```rust
 # use dreamvm_native::prelude::*;
+# #[tokio::main]
+# async fn main() {
 # let otp_root = std::path::PathBuf::from("/opt/otp");
 # let elixir_root = std::path::PathBuf::from("/opt/elixir");
 let config = VmConfig::new()
     .tokio_handle(tokio::runtime::Handle::current())
     .library_dir(otp_root.join("lib"))
     .library_dir(elixir_root.join("lib"));
+# let _ = config;
+# }
 ```
 
 BEAM code that reads its command line sees the arguments you configure, as if
@@ -143,7 +147,7 @@ from one Erlang process. The closure may borrow local, non-`Send` state. The
 process exits when the closure returns, and resources bound to its
 `resource_owner()` run their owner-down cleanup then.
 
-```rust,no_run
+```rust
 # use std::time::Duration;
 # use dreamvm_native::prelude::*;
 # use dreamvm_native::process::CallError;

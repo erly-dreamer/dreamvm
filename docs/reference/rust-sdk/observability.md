@@ -290,7 +290,7 @@ it does not profile time spent inside a Rust callback or offload.
 An off-VM Rust caller can invoke the same BEAM functions through `Node::eval`.
 Use `OwnedTerm` when the result is intentionally open-ended:
 
-```rust,no_run
+```rust
 use std::time::Duration;
 use dreamvm_native::prelude::*;
 
@@ -310,7 +310,7 @@ let pool: OwnedTerm = node
 
 For common reads, stay in typed Rust:
 
-```rust,no_run
+```rust
 # use dreamvm_native::prelude::*;
 # async fn query(node: &Node, process: &ProcessHandle) -> Result<(), Box<dyn std::error::Error>> {
 let Some(summary) = process.summary().await? else {

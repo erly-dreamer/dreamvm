@@ -32,7 +32,7 @@ struct Completed {
 
 Supervisor types live in `dreamvm_native::process` rather than the prelude:
 
-```rust,no_run
+```rust
 use dreamvm_native::prelude::*;
 use dreamvm_native::process::SupervisorSpec;
 use std::time::Duration;
@@ -78,7 +78,7 @@ A child specification pairs an identifier with a factory closure. The
 supervisor calls the factory to start the child and calls it again for every
 restart, which is how a restarted process gets clean state.
 
-```rust,no_run
+```rust
 # use dreamvm_native::prelude::*;
 # #[derive(Encode, Decode, Request)] #[term(tuple)] #[reply(Completed)] struct Run { value: i64 }
 # #[derive(Debug, Encode, Decode)] #[term(tuple)] struct Completed { value: i64 }
@@ -128,20 +128,40 @@ The pieces:
 
 ## Start it and call it
 
-```rust,no_run
+```rust
 # use dreamvm_native::prelude::*;
-# use dreamvm_native::process::{Child, SupervisorSpec};
+# use dreamvm_native::process::{Child, RestartType, SupervisorSpec};
 # use std::time::Duration;
 # #[derive(Encode, Decode, Request)] #[term(tuple)] #[reply(Completed)] struct Run { value: i64 }
 # #[derive(Debug, Encode, Decode)] #[term(tuple)] struct Completed { value: i64 }
+# fn job_worker() -> Child {
+#     Child::process(atom("job_worker"), || {
+#         ProcessSpec::async_task(|mut ctx| async move {
+#             ctx.ready();
+#             while let Some(delivery) = ctx.recv::<Run>().await {
+#                 if let Delivery::Call { msg, from } = delivery {
+#                     let _ = ctx.reply(from, Completed { value: msg.value * 2 });
+#                     return Err(FiberExit::stop(atom("simulated_failure")));
+#                 }
+#             }
+#             Ok(())
+#         })
+#         .registered(atom("job_worker"))
+#         .init_timeout(Duration::from_secs(1))
+#     })
+#     .restart(RestartType::Transient)
+# }
 # fn main() -> Result<(), Box<dyn std::error::Error>> {
 # let vm = Vm::start_blocking(VmConfig::new())?;
 # let node = vm.node().clone();
 # let supervisor = node.spawn_supervisor_blocking(SupervisorSpec::new())?;
-# let worker = Child::process(atom("job_worker"), || ProcessSpec::async_task(|_| async { Ok(()) }));
+# let worker = job_worker();
 let first_worker = supervisor.start_child_blocking(worker)?;
 
 let first = node.call_blocking(atom("job_worker"), Run { value: 21 }, Duration::from_secs(2))?;
+# assert_eq!(first.value, 42);
+# let _ = first_worker;
+# assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 # Ok(()) }
 ```
 
@@ -157,17 +177,43 @@ Because the child is `Transient` and the exit was abnormal, the supervisor
 calls the factory again. The replacement process gets a new pid, fresh state,
 and the same registered name:
 
-```rust,no_run
+```rust
 # use dreamvm_native::prelude::*;
+# use dreamvm_native::process::{Child, RestartType, SupervisorSpec};
 # use std::time::Duration;
 # #[derive(Encode, Decode, Request)] #[term(tuple)] #[reply(Completed)] struct Run { value: i64 }
 # #[derive(Debug, Encode, Decode)] #[term(tuple)] struct Completed { value: i64 }
+# fn job_worker() -> Child {
+#     Child::process(atom("job_worker"), || {
+#         ProcessSpec::async_task(|mut ctx| async move {
+#             ctx.ready();
+#             while let Some(delivery) = ctx.recv::<Run>().await {
+#                 if let Delivery::Call { msg, from } = delivery {
+#                     let _ = ctx.reply(from, Completed { value: msg.value * 2 });
+#                     return Err(FiberExit::stop(atom("simulated_failure")));
+#                 }
+#             }
+#             Ok(())
+#         })
+#         .registered(atom("job_worker"))
+#         .init_timeout(Duration::from_secs(1))
+#     })
+#     .restart(RestartType::Transient)
+# }
 # fn main() -> Result<(), Box<dyn std::error::Error>> {
 # let vm = Vm::start_blocking(VmConfig::new())?;
 # let node = vm.node().clone();
+# let supervisor = node.spawn_supervisor_blocking(SupervisorSpec::new().child(job_worker()))?;
+# let crashed = node.whereis("job_worker").expect("worker registered").pid().clone();
+# let first = node.call_blocking(atom("job_worker"), Run { value: 21 }, Duration::from_secs(2))?;
+# while node.whereis("job_worker").is_none_or(|h| h.pid() == &crashed) {
+#     std::thread::sleep(Duration::from_millis(5));
+# }
+# let _ = supervisor;
 // Resolves to the replacement.
 let after_restart =
     node.call_blocking(atom("job_worker"), Run { value: 11 }, Duration::from_secs(2))?;
+# assert_eq!((first.value, after_restart.value), (42, 22));
 # Ok(()) }
 ```
 
@@ -212,12 +258,32 @@ answer `sys` requests, so a `sys` call to one waits until its timeout. See the
 
 Children can be stopped, restarted, and removed by their identifier:
 
-```rust,no_run
+```rust
 # use dreamvm_native::prelude::*;
-# use dreamvm_native::process::SupervisorSpec;
+# use dreamvm_native::process::{Child, RestartType, SupervisorSpec};
+# use std::time::Duration;
+# #[derive(Encode, Decode, Request)] #[term(tuple)] #[reply(Completed)] struct Run { value: i64 }
+# #[derive(Debug, Encode, Decode)] #[term(tuple)] struct Completed { value: i64 }
+# fn job_worker() -> Child {
+#     Child::process(atom("job_worker"), || {
+#         ProcessSpec::async_task(|mut ctx| async move {
+#             ctx.ready();
+#             while let Some(delivery) = ctx.recv::<Run>().await {
+#                 if let Delivery::Call { msg, from } = delivery {
+#                     let _ = ctx.reply(from, Completed { value: msg.value * 2 });
+#                     return Err(FiberExit::stop(atom("simulated_failure")));
+#                 }
+#             }
+#             Ok(())
+#         })
+#         .registered(atom("job_worker"))
+#         .init_timeout(Duration::from_secs(1))
+#     })
+#     .restart(RestartType::Transient)
+# }
 # fn main() -> Result<(), Box<dyn std::error::Error>> {
 # let vm = Vm::start_blocking(VmConfig::new())?;
-# let supervisor = vm.node().spawn_supervisor_blocking(SupervisorSpec::new())?;
+# let supervisor = vm.node().spawn_supervisor_blocking(SupervisorSpec::new().child(job_worker()))?;
 // Stop the process and keep its specification for a later restart.
 supervisor.terminate_child_blocking(atom("job_worker"))?;
 let restarted = supervisor.restart_child_blocking(atom("job_worker"))?;
@@ -238,7 +304,7 @@ cases OTP reports, such as `NotFound` and `Running`.
 
 ## Shut down
 
-```rust,no_run
+```rust
 # use dreamvm_native::prelude::*;
 # fn main() -> Result<(), Box<dyn std::error::Error>> {
 # let vm = Vm::start_blocking(VmConfig::new())?;

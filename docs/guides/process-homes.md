@@ -42,7 +42,7 @@ Use async processes for services, I/O, network calls, and work that spends
 most of its time awaiting. The body must not block its thread, because a
 blocked Tokio worker stalls every other future sharing it.
 
-```rust,no_run
+```rust
 # use dreamvm_native::prelude::*;
 # #[derive(Encode, Decode, Request)] #[term(tuple)] #[reply(JobResult)]
 # struct Job { input: i64 }
@@ -74,7 +74,7 @@ how many may exist, and a spawn past the ceiling fails immediately with
 `SpawnError::ThreadPoolSaturated`. An explicit admission limit is more useful
 than discovering the limit as thread exhaustion under load.
 
-```rust,no_run
+```rust
 # use dreamvm_native::prelude::*;
 # #[derive(Encode, Decode, Request)] #[term(tuple)] #[reply(JobResult)]
 # struct Job { input: i64 }
@@ -110,7 +110,7 @@ Use a fiber when the logic is a sequence of steps with waits in between, and an
 async state machine would obscure it, or when you want Erlang-style message
 handling without `async`/`await` spreading through your call graph.
 
-```rust,no_run
+```rust
 # use dreamvm_native::prelude::*;
 # use std::time::Duration;
 # #[derive(Encode, Decode, Request)] #[term(tuple)] #[reply(JobResult)]

@@ -38,7 +38,7 @@ source or path dependencies.
 
 ## Start and stop
 
-```rust,no_run
+```rust
 use std::time::Duration;
 use dreamvm_native::prelude::*;
 
@@ -179,7 +179,7 @@ Small Erlang modules can be compiled directly into a running VM. This is handy
 for generated rules, test protocols, and other source that does not need
 `-include` files or `epp` macros:
 
-```rust,no_run
+```rust
 use std::time::Duration;
 use dreamvm_native::prelude::*;
 use dreamvm_native::process::CompileError;
@@ -241,7 +241,7 @@ generations, and runs with either a DREAM-owned or host-lent Tokio runtime.
 The selection belongs to `VmConfig`; it is not process-global. Cloned
 bundles share immutable archive bytes.
 
-```rust,no_run
+```rust
 use dreamvm_native::prelude::*;
 use dreamvm_native::embed::{ApplicationBundle, EmbeddedApplication, RuntimeBundle};
 
@@ -337,7 +337,7 @@ its own executable instead of depending on the host `PATH`.
 Give the VM a `ChildCommandPolicy` that routes those names back to the current
 executable:
 
-```rust,no_run
+```rust
 use dreamvm_native::prelude::*;
 use dreamvm_native::embed::{BeamEnvironment, ChildCommandPolicy};
 
@@ -386,7 +386,7 @@ processes and VM work. An async host can lend its current runtime with
 
 Start, spawn, and stop operations have async forms for Tokio applications:
 
-```rust,no_run
+```rust
 use dreamvm_native::prelude::*;
 
 #[tokio::main]

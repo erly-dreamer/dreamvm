@@ -181,7 +181,7 @@ enum CounterCall {
 }
 ```
 
-```rust,no_run
+```rust
 # use std::time::Duration;
 # use dreamvm_native::prelude::*;
 # #[derive(Clone, Debug, Encode, Decode, Request)]

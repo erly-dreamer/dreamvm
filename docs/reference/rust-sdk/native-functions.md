@@ -119,7 +119,9 @@ A `BifVal<'call>` is a term handle valid only during this call.
 [`Encode`](terms-and-codec.md) value onto the caller's heap. Return
 `BifRet::ok(term)`, or `BifRet::err` with a `BifErr` to raise `badarg`,
 `badarity`, `badmap`, `badkey`, `system_limit`, or `badarith` in the caller.
-Do not panic in a callback: return a `BifErr` for every invalid input.
+Return a `BifErr` for every invalid input. A panic in the body is contained:
+the caller receives an `error` exception, the VM and its scheduler keep
+running.
 
 Link registrations through the application's native crate manifest. When
 keeping an existing NIF wrapper, declare its exact generated `*_BIF` function

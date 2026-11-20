@@ -17,7 +17,7 @@ dictionary. The [calling-beam example](../../examples/calling-beam/) shows both.
 
 Starting a VM gives you a `Node`, which is the handle you call through:
 
-```rust,no_run
+```rust
 use dreamvm_native::prelude::*;
 use std::time::Duration;
 
@@ -59,7 +59,7 @@ The most common first surprise is an empty VM. `VmConfig::new()` can execute
 bytecode but starts with **no BEAM code path**, so `lists` is not there yet.
 During development, point it at installed OTP and Elixir libraries:
 
-```rust,no_run
+```rust
 # use dreamvm_native::prelude::*;
 # fn main() -> Result<(), Box<dyn std::error::Error>> {
 # let otp_root = std::path::PathBuf::from("/usr/lib/erlang");
@@ -102,7 +102,7 @@ An async or fiber process can run an exported BEAM function under its own
 identity. BEAM observes the original pid, mailbox, and process dictionary, and
 the Rust body resumes with the decoded result:
 
-```rust,no_run
+```rust
 # use dreamvm_native::prelude::*;
 use dreamvm_native::process::{AsyncCtx, EvalError};
 
@@ -135,7 +135,7 @@ run BEAM code under its own pid.
 A process context's `call` makes an OTP `gen_server:call` from that process's
 own pid, and decodes the reply as the request's `Reply` type:
 
-```rust,no_run
+```rust
 # use dreamvm_native::prelude::*;
 use dreamvm_native::process::{AsyncCtx, CallError};
 use std::time::Duration;
@@ -166,13 +166,26 @@ To reach a `{global, Name}` or `{via, Module, Name}` registration, call through
 `Node::with_process` lends one real process to a closure on the calling thread,
 for several operations that should share a caller:
 
-```rust,no_run
+```rust
 # use dreamvm_native::prelude::*;
 # use std::time::Duration;
 # #[derive(Encode, Decode, Request)] #[reply(i64)] struct GetCount;
+# struct Counter(i64);
+# impl TypedGenServer for Counter {
+#     type Calls = GetCount;
+#     type Cast = NoMessage;
+#     type Info = NoMessage;
+# }
+# impl HandleCall<GetCount> for Counter {
+#     fn handle_call(&mut self, _: GetCount, _: &mut ServiceContext<'_>) -> TypedCallReply<i64, Self> {
+#         self.0 += 1;
+#         TypedCallReply::Reply(self.0)
+#     }
+# }
 # fn main() -> Result<(), Box<dyn std::error::Error>> {
 # let vm = Vm::start_blocking(VmConfig::new())?;
 # let node = vm.node();
+# node.spawn_service_blocking(ServiceSpec::typed(|| Counter(0)).registered(atom("counter")))?;
 let total = node.with_process(|ctx| -> Result<i64, Box<dyn std::error::Error>> {
     let first: i64 = ctx.call(atom("counter"), &GetCount, Duration::from_secs(1))?;
     let second: i64 = ctx.call(atom("counter"), &GetCount, Duration::from_secs(1))?;
@@ -192,7 +205,7 @@ blocks the calling thread, so call it from an ordinary thread or
 Passing module and function names as strings is fine for a one-off. For a
 function you call repeatedly, declare it once and get a real Rust signature:
 
-```rust,no_run
+```rust
 # use dreamvm_native::imports::{ImportError, beam_module};
 # use dreamvm_native::prelude::*;
 # use std::time::Duration;
@@ -274,7 +287,7 @@ quotes Erlang would need.
 
 When a process call's target and types are stable, declare `#[import(process)]`:
 
-```rust,no_run
+```rust
 # use dreamvm_native::imports::{ImportError, beam_module};
 # use dreamvm_native::prelude::*;
 use dreamvm_native::process::AsyncCtx;
@@ -329,7 +342,7 @@ isolation and failure behavior:
 
 Match the error rather than reading its text:
 
-```rust,no_run
+```rust
 # use dreamvm_native::imports::{ImportError, beam_module};
 # use dreamvm_native::prelude::*;
 # use std::time::Duration;

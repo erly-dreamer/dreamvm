@@ -40,7 +40,7 @@ The declaration names the BEAM target `Elixir.MyApp.Pricing:quote/2`. In async
 code, call the generated function with a `Node`, the declared arguments, and a
 timeout:
 
-```rust,no_run
+```rust
 # use dreamvm_native::imports::{ImportError, beam_module};
 # use dreamvm_native::prelude::*;
 # #[derive(Decode, Encode)] #[term(tuple)] struct Quote { cents: u64 }
@@ -120,7 +120,7 @@ There are two kinds of call:
 `Node::eval` runs the MFA in a fresh process with its own mailbox, reductions,
 and failure boundary:
 
-```rust,no_run
+```rust
 # use dreamvm_native::prelude::*;
 # use dreamvm_native::process::EvalError;
 async fn absolute(node: &Node) -> Result<i64, EvalError> {
@@ -131,7 +131,7 @@ async fn absolute(node: &Node) -> Result<i64, EvalError> {
 
 When the same dynamic target is reused, parse it into an `Mfa` once:
 
-```rust,no_run
+```rust
 # use dreamvm_native::prelude::*;
 use dreamvm_native::process::Mfa;
 
@@ -163,7 +163,7 @@ before dispatch. A return value that does not decode returns
 A fiber calls the same kind of isolated MFA through its own handle, parking the
 coroutine instead of blocking the scheduler:
 
-```rust,no_run
+```rust
 use dreamvm_native::process::{Fiber, FiberApplyError};
 
 fn absolute(fiber: &mut Fiber<'_>) -> Result<i64, FiberApplyError> {
@@ -187,7 +187,7 @@ as `eval`. They differ only in how the caller waits:
 | An ordinary OS thread, or `spawn_blocking` | `quote_blocking(&node, …, timeout)` |
 | A fiber | `quote_fiber(fiber, …, timeout)` |
 
-```rust,no_run
+```rust
 # use dreamvm_native::imports::{ImportError, beam_module};
 # use dreamvm_native::prelude::*;
 # use dreamvm_native::process::Fiber;
@@ -226,7 +226,7 @@ in those places.
 Use `#[import(process)]` when BEAM code must use the caller's pid, mailbox,
 process dictionary, or links:
 
-```rust,no_run
+```rust
 # use dreamvm_native::imports::{ImportError, beam_module};
 # use dreamvm_native::prelude::*;
 use dreamvm_native::process::AsyncCtx;
@@ -275,7 +275,7 @@ unused `ProcessImport` runs nothing.
 
 Match `ImportError` rather than parsing its display text:
 
-```rust,no_run
+```rust
 # use dreamvm_native::imports::{ImportError, beam_module};
 # use dreamvm_native::prelude::*;
 # #[derive(Debug, Decode, Encode)] #[term(tuple)] struct Quote { cents: u64 }

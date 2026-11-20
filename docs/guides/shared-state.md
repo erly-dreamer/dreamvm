@@ -29,7 +29,7 @@ So the option you reach for depends on which build you are in:
 The default answer, and the one that works everywhere: give the state to a
 process and let everyone else ask it.
 
-```rust,no_run
+```rust
 # use dreamvm_native::prelude::*;
 # struct RouteTable;
 # impl RouteTable { fn load() -> Self { RouteTable } }
