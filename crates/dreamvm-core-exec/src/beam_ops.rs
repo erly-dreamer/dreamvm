@@ -968,21 +968,12 @@ fn eval_core_bif_slot(
                                             cenv.ctx, atoms, args_raw, class, reason, None, spec,
                                         )));
                                     }
-                                    CoreYieldStep::TrapFuture { .. } => {
-                                        return Some(Err(CoreBifFailure::Fast(
-                                            BifErr::BadArg,
-                                            RawWord::nil(),
-                                        )));
-                                    }
                                 }
                             }
                             return Some(Err(CoreBifFailure::Fast(
                                 BifErr::SystemLimit,
                                 RawWord::nil(),
                             )));
-                        }
-                        _ => {
-                            return Some(Err(CoreBifFailure::Fast(BifErr::BadArg, RawWord::nil())));
                         }
                     }
                 }
@@ -1124,21 +1115,12 @@ pub fn try_eval_jit_core_bif_fast(
                                         cenv.ctx, atoms, args_raw, class, reason, None, spec,
                                     )));
                                 }
-                                CoreYieldStep::TrapFuture { .. } => {
-                                    return Some(Err(CoreBifFailure::Fast(
-                                        BifErr::BadArg,
-                                        RawWord::nil(),
-                                    )));
-                                }
                             }
                         }
                         return Some(Err(CoreBifFailure::Fast(
                             BifErr::SystemLimit,
                             RawWord::nil(),
                         )));
-                    }
-                    _ => {
-                        return Some(Err(CoreBifFailure::Fast(BifErr::BadArg, RawWord::nil())));
                     }
                 }
             }

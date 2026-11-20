@@ -3,7 +3,6 @@
 
 use core::cmp::Ordering;
 use core::mem::size_of;
-use core::task::{Context, Poll, Waker};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrd};
@@ -12,11 +11,10 @@ use std::sync::{Arc, Mutex};
 use dreamvm_core_bif::compat_v1_shim::{
     BifColdOutcome, COLD_ERR_CODE, CompatBifArgs, CompatBuildErr, CompatBuilt,
     CompatExceptionReason, CompatExceptionSpec, CompatIntegerSignMagnitude, CompatLoaderFileSource,
-    CompatMailboxAwait, CompatNativeCall, CompatNumber, CompatOutcome, CompatProcessCtx,
-    CompatTermRef, CompatV1BifKind, CoreTrapResume, CoreYieldStep, CoreYieldingBif, ExcClass,
-    RegionOwnerCompatExt, StandaloneCompatProcessHost, compat_cursor_tuple_probe,
-    compat_stateless_bif_add_probe, dispatch_stateless_v1, dispatch_v1_as_core_bif,
-    take_pending_cold_outcome, with_compat_call,
+    CompatNativeCall, CompatNumber, CompatOutcome, CompatProcessCtx, CompatTermRef,
+    CompatV1BifKind, CoreYieldStep, CoreYieldingBif, ExcClass, RegionOwnerCompatExt,
+    StandaloneCompatProcessHost, compat_cursor_tuple_probe, compat_stateless_bif_add_probe,
+    dispatch_stateless_v1, dispatch_v1_as_core_bif, take_pending_cold_outcome, with_compat_call,
 };
 use dreamvm_core_bif::nif_rustler_bridge::{ResourceTableRef, is_immediate_word};
 use dreamvm_core_bif::registry::{CoreBifEnv, CoreBifFn};
@@ -64,10 +62,6 @@ fn run_erl(eval: &str) -> String {
         String::from_utf8_lossy(&out.stderr)
     );
     String::from_utf8_lossy(&out.stdout).trim().to_string()
-}
-
-fn safe_waker() -> &'static Waker {
-    Waker::noop()
 }
 
 #[test]
@@ -342,92 +336,27 @@ fn cold_outcome_variants_exception_yield_trap_mailbox_exit_apply() {
         })
         .unwrap();
 
-    // 3. TrapFuture(Pin<Box<dyn Future<Output = CoreTrapResume> + Send>>)
+    // 3. A bare CoreBifFn returns its cold outcome through the thread-local side slot.
     owner
         .with_bif_ctx(|ctx| {
-            fn bif_trap<'c>(
+            fn bif_not_handled<'c>(
                 call: &mut CompatNativeCall<'c>,
                 _args: CompatBifArgs<'c>,
             ) -> CompatOutcome<'c> {
-                call.trap_future(Box::pin(async {
-                    CoreTrapResume::Build(Box::new(|c, _, _| {
-                        let b = c.binary(b"async_ok");
-                        BifRet::ok(b)
-                    }))
-                }))
-            }
-            let mut cold = None;
-            let _ = dispatch_stateless_v1(
-                ctx,
-                &atoms,
-                ResourceTableRef::None,
-                &[],
-                Some(&mut cold),
-                bif_trap,
-            );
-            let Some(BifColdOutcome::TrapFuture(mut fut)) = cold.map(|b| *b) else {
-                panic!("expected TrapFuture");
-            };
-            let waker = safe_waker();
-            let mut cx = Context::from_waker(waker);
-            let Poll::Ready(CoreTrapResume::Build(build_fn)) = fut.as_mut().poll(&mut cx) else {
-                panic!("expected Ready(Build)");
-            };
-            let mut res_tbl = ColdResourceTable::new();
-            let resumed = build_fn(ctx, &atoms, &mut res_tbl);
-            assert!(!resumed.is_err());
-        })
-        .unwrap();
-
-    // 4. AwaitMailbox + ExitCallingSelf + bare CoreBifFn TLS cold outcome fallback
-    owner
-        .with_bif_ctx(|ctx| {
-            fn bif_mailbox<'c>(
-                call: &mut CompatNativeCall<'c>,
-                _args: CompatBifArgs<'c>,
-            ) -> CompatOutcome<'c> {
-                call.await_mailbox(CompatMailboxAwait {
-                    target_pid: RawWord::local_pid(0, 1, 77),
-                    timeout_ms: Some(500),
-                    resume: Box::new(|_, msg| match msg {
-                        Some(w) => BifRet::ok(BifVal::from_raw_unchecked_call(w)),
-                        None => BifRet::err(BifErr::BadArg),
-                    }),
-                })
+                call.not_handled()
             }
             let ets = EtsRegistry::new();
             let mut env = CoreBifEnv::with_defaults(ctx, RawWord::local_pid(0, 1, 1), &atoms, &ets);
             let ret = dispatch_v1_as_core_bif(
                 &mut env,
                 &[],
-                CompatV1BifKind::Stateless(bif_mailbox),
+                CompatV1BifKind::Stateless(bif_not_handled),
                 None,
             );
             assert_eq!(ret, CompatOutcome::cold_bif_ret());
-            let Some(BifColdOutcome::AwaitMailbox(wait)) = take_pending_cold_outcome().map(|b| *b)
-            else {
-                panic!("expected TLS AwaitMailbox");
-            };
-            assert_eq!(wait.timeout_ms, Some(500));
-            let r = (wait.resume)(env.ctx, Some(RawWord::small(99)));
-            assert_eq!(r.into_result().unwrap().as_small(), Some(99));
-
-            fn bif_exit_self<'c>(
-                call: &mut CompatNativeCall<'c>,
-                _args: CompatBifArgs<'c>,
-            ) -> CompatOutcome<'c> {
-                call.exit_calling_self()
-            }
-            let ret2 = dispatch_v1_as_core_bif(
-                &mut env,
-                &[],
-                CompatV1BifKind::Stateless(bif_exit_self),
-                None,
-            );
-            assert_eq!(ret2, CompatOutcome::cold_bif_ret());
             assert!(matches!(
                 take_pending_cold_outcome().as_deref(),
-                Some(BifColdOutcome::ExitCallingSelf)
+                Some(BifColdOutcome::NotHandled)
             ));
         })
         .unwrap();
@@ -1111,37 +1040,14 @@ fn process_bif_host_and_uniform_core_bif_dispatch() {
         assert_eq!(proc_ctx.live_pids(), vec![self_pid]);
         assert!(proc_ctx.take_loader_file_source().is_some());
         assert!(proc_ctx.take_loader_file_source().is_none());
+        let lists = call.intern_atom("lists").unwrap();
+        let reverse = call.intern_atom("reverse").unwrap();
+        assert!(proc_ctx.is_exported(lists, reverse, 1));
 
         let mref = proc_ctx.mint_reference(call);
         let found_pid = call.build(|b| b.pid(42, 0)).unwrap();
         let tup = call.build(|b| b.tuple(&[mref, found_pid])).unwrap();
         call.return_term(tup)
-    }
-
-    fn v1_proc_apply<'c>(
-        _self_pid: RawWord,
-        call: &mut CompatNativeCall<'c>,
-        args: CompatBifArgs<'c>,
-        proc_ctx: &mut CompatProcessCtx<'_>,
-    ) -> CompatOutcome<'c> {
-        let mode = args.with_term_ref(0, |t| t.as_i64()).unwrap().unwrap();
-        let resume: dreamvm_core_bif::compat_v1_shim::CompatApplyResume =
-            Box::new(|_ctx, res| match res {
-                Ok(w) => BifRet::ok(BifVal::from_raw_unchecked_call(w)),
-                Err(_) => BifRet::err(BifErr::BadArg),
-            });
-        if mode == 1 {
-            let m = call.intern_atom("lists").unwrap();
-            let f = call.intern_atom("reverse").unwrap();
-            assert!(proc_ctx.is_exported(m, f, 1));
-            proc_ctx.apply_mfa(call, m, f, vec![RawWord::nil()], resume)
-        } else {
-            let fun_word = call
-                .build(|b| b.external_fun("lists", "reverse", 1))
-                .unwrap()
-                .raw();
-            proc_ctx.apply_fun(call, fun_word, vec![RawWord::small(7)], resume)
-        }
     }
 
     fn v1_stateless_double<'c>(
@@ -1175,43 +1081,6 @@ fn process_bif_host_and_uniform_core_bif_dispatch() {
                 None,
             );
             assert_eq!(ret_stateless.into_result(), Ok(BifVal::small(42)));
-
-            let ret_mfa = dispatch_v1_as_core_bif(
-                &mut env,
-                &[BifVal::small(1)],
-                CompatV1BifKind::Process(v1_proc_apply),
-                Some(&mut host),
-            );
-            assert!(ret_mfa.is_err());
-            assert_eq!(ret_mfa, CompatOutcome::cold().into_bif_ret());
-            match *take_pending_cold_outcome().expect("TrapApply stored") {
-                BifColdOutcome::TrapApply(trap) => {
-                    assert!(matches!(
-                        trap.target,
-                        dreamvm_core_bif::compat_v1_shim::CompatApplyTarget::Mfa { .. }
-                    ));
-                    assert_eq!(trap.arguments, vec![RawWord::nil()]);
-                }
-                other => panic!("expected TrapApply, got {other:?}"),
-            }
-
-            let ret_fun = dispatch_v1_as_core_bif(
-                &mut env,
-                &[BifVal::small(2)],
-                CompatV1BifKind::Process(v1_proc_apply),
-                Some(&mut host),
-            );
-            assert!(ret_fun.is_err());
-            match *take_pending_cold_outcome().expect("TrapApply fun stored") {
-                BifColdOutcome::TrapApply(trap) => {
-                    assert!(matches!(
-                        trap.target,
-                        dreamvm_core_bif::compat_v1_shim::CompatApplyTarget::Fun(_)
-                    ));
-                    assert_eq!(trap.arguments, vec![RawWord::small(7)]);
-                }
-                other => panic!("expected TrapApply Fun, got {other:?}"),
-            }
         })
         .unwrap();
 

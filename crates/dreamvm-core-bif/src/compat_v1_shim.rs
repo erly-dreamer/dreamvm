@@ -19,11 +19,9 @@ use core::any::Any;
 use core::cell::{Cell, OnceCell, RefCell};
 use core::cmp::Ordering;
 use core::fmt;
-use core::future::Future;
 use core::hash::{BuildHasherDefault, Hasher};
 use core::hint::cold_path;
 use core::marker::PhantomData;
-use core::pin::Pin;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::mem::DropGuard;
@@ -410,10 +408,6 @@ pub enum CoreYieldStep {
         spec: Option<CompatExceptionSpec>,
         reductions: u32,
     },
-    TrapFuture {
-        future: Pin<Box<dyn Future<Output = CoreTrapResume> + Send>>,
-        reductions: u32,
-    },
 }
 
 /// Resumable yielding BIF continuation (`143` v1 sites).
@@ -431,91 +425,6 @@ pub trait CoreYieldingBif: Send + 'static {
     }
 }
 
-/// Resume callback for `CoreTrapResume::Build`.
-pub type CoreTrapBuildFn = Box<
-    dyn for<'c> FnOnce(&mut BifCtx<'c>, &AtomTable, &mut ColdResourceTable) -> BifRet<'c> + Send,
->;
-
-/// Resume callback for [`CompatMailboxAwait`].
-pub type CompatMailboxResume =
-    Box<dyn for<'c> FnOnce(&mut BifCtx<'c>, Option<RawWord>) -> BifRet<'c> + Send>;
-
-/// Resume recipe produced by an async `TrapFuture` (`47` v1 sites in `bif-inet`/`bif-file`/`bif-pg`).
-pub enum CoreTrapResume {
-    Return(RawWord),
-    ReturnAtom(&'static str),
-    ReturnBytes(Vec<u8>),
-    Build(CoreTrapBuildFn),
-    Exception {
-        class: ExcClass,
-        reason: CompatExceptionReason,
-        spec: Option<CompatExceptionSpec>,
-    },
-}
-
-impl fmt::Debug for CoreTrapResume {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Return(w) => write!(f, "Return(0x{:016x})", w.0),
-            Self::ReturnAtom(a) => write!(f, "ReturnAtom({a})"),
-            Self::ReturnBytes(b) => write!(f, "ReturnBytes(len={})", b.len()),
-            Self::Build(_) => f.write_str("Build(<fn>)"),
-            Self::Exception { class, spec, .. } => f
-                .debug_struct("Exception")
-                .field("class", class)
-                .field("spec", spec)
-                .finish(),
-        }
-    }
-}
-
-/// Selected mailbox-await trap payload.
-pub struct CompatMailboxAwait {
-    pub target_pid: RawWord,
-    pub timeout_ms: Option<u64>,
-    pub resume: CompatMailboxResume,
-}
-
-impl fmt::Debug for CompatMailboxAwait {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("CompatMailboxAwait")
-            .field("target_pid", &self.target_pid.0)
-            .field("timeout_ms", &self.timeout_ms)
-            .finish()
-    }
-}
-
-/// Target of a `ProcessBifContext::apply` / `apply_fun` re-entry trap.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CompatApplyTarget {
-    Mfa {
-        module_atom: u32,
-        function_atom: u32,
-    },
-    Fun(RawWord),
-}
-
-/// Resume callback for `ProcessBifContext::apply` / `apply_fun`.
-pub type CompatApplyResume = Box<
-    dyn for<'c> FnOnce(&mut BifCtx<'c>, Result<RawWord, (ExcClass, RawWord)>) -> BifRet<'c> + Send,
->;
-
-/// Owned trap payload for `ProcessBifContext::apply` / `apply_fun`.
-pub struct CompatTrapApply {
-    pub target: CompatApplyTarget,
-    pub arguments: Vec<RawWord>,
-    pub resume: CompatApplyResume,
-}
-
-impl fmt::Debug for CompatTrapApply {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("CompatTrapApply")
-            .field("target", &self.target)
-            .field("arg_count", &self.arguments.len())
-            .finish()
-    }
-}
-
 /// Cold control-transfer payload stored in `CompatCallFrame::cold_outcome` only when
 /// `%rax` returns the `((COLD_ERR_CODE as u64) << 8) | 0x7D` (`0x77D`) sentinel.
 pub enum BifColdOutcome {
@@ -527,10 +436,6 @@ pub enum BifColdOutcome {
     },
     NotHandled,
     Yield(Box<dyn CoreYieldingBif>),
-    TrapFuture(Pin<Box<dyn Future<Output = CoreTrapResume> + Send>>),
-    AwaitMailbox(CompatMailboxAwait),
-    ExitCallingSelf,
-    TrapApply(CompatTrapApply),
 }
 
 impl fmt::Debug for BifColdOutcome {
@@ -550,12 +455,6 @@ impl fmt::Debug for BifColdOutcome {
                 .finish(),
             Self::NotHandled => f.write_str("NotHandled"),
             Self::Yield(_) => f.write_str("Yield(<CoreYieldingBif>)"),
-            Self::TrapFuture(_) => f.write_str("TrapFuture(<Future>)"),
-            Self::AwaitMailbox(await_info) => {
-                f.debug_tuple("AwaitMailbox").field(await_info).finish()
-            }
-            Self::ExitCallingSelf => f.write_str("ExitCallingSelf"),
-            Self::TrapApply(apply) => f.debug_tuple("TrapApply").field(apply).finish(),
         }
     }
 }
@@ -3197,35 +3096,6 @@ impl<'call> CompatNativeCall<'call> {
         self.frame.set_cold_outcome(BifColdOutcome::Yield(cont))
     }
 
-    #[cold]
-    #[inline(never)]
-    pub fn trap_future(
-        &mut self,
-        fut: Pin<Box<dyn Future<Output = CoreTrapResume> + Send>>,
-    ) -> CompatOutcome<'call> {
-        self.frame.set_cold_outcome(BifColdOutcome::TrapFuture(fut))
-    }
-
-    #[cold]
-    #[inline(never)]
-    pub fn await_mailbox(&mut self, wait_req: CompatMailboxAwait) -> CompatOutcome<'call> {
-        self.frame
-            .set_cold_outcome(BifColdOutcome::AwaitMailbox(wait_req))
-    }
-
-    #[cold]
-    #[inline(never)]
-    pub fn exit_calling_self(&mut self) -> CompatOutcome<'call> {
-        self.frame.set_cold_outcome(BifColdOutcome::ExitCallingSelf)
-    }
-
-    #[cold]
-    #[inline(never)]
-    pub fn trap_apply(&mut self, apply: CompatTrapApply) -> CompatOutcome<'call> {
-        self.frame
-            .set_cold_outcome(BifColdOutcome::TrapApply(apply))
-    }
-
     #[inline(always)]
     pub fn begin_young_cursor(&mut self) -> CompatYoungCursorWriter<'call> {
         CompatYoungCursorWriter::new(self.frame)
@@ -3691,17 +3561,6 @@ pub trait CompatProcessBifHost {
     fn monitor_active(&self, _ref_word: RawWord) -> bool {
         false
     }
-    fn on_apply_mfa(
-        &mut self,
-        _module_atom: u32,
-        _function_atom: u32,
-        _args: &[RawWord],
-    ) -> Result<(), CompatBuildErr> {
-        Ok(())
-    }
-    fn on_apply_fun(&mut self, _fun: RawWord, _args: &[RawWord]) -> Result<(), CompatBuildErr> {
-        Ok(())
-    }
 }
 
 /// Borrowed process capability facade passed to `wants_process = true` v1 `#[bif]` bodies.
@@ -3786,47 +3645,6 @@ impl<'host> CompatProcessCtx<'host> {
     #[inline(always)]
     pub fn monitor_active(&self, ref_word: RawWord) -> bool {
         self.host.monitor_active(ref_word)
-    }
-
-    pub fn apply_mfa<'call>(
-        &mut self,
-        call: &mut CompatNativeCall<'call>,
-        module_atom: u32,
-        function_atom: u32,
-        arguments: Vec<RawWord>,
-        resume: CompatApplyResume,
-    ) -> CompatOutcome<'call> {
-        if let Err(err) = self
-            .host
-            .on_apply_mfa(module_atom, function_atom, &arguments)
-        {
-            return CompatOutcome::from_bif_err(err.into_bif_err());
-        }
-        call.trap_apply(CompatTrapApply {
-            target: CompatApplyTarget::Mfa {
-                module_atom,
-                function_atom,
-            },
-            arguments,
-            resume,
-        })
-    }
-
-    pub fn apply_fun<'call>(
-        &mut self,
-        call: &mut CompatNativeCall<'call>,
-        fun: RawWord,
-        arguments: Vec<RawWord>,
-        resume: CompatApplyResume,
-    ) -> CompatOutcome<'call> {
-        if let Err(err) = self.host.on_apply_fun(fun, &arguments) {
-            return CompatOutcome::from_bif_err(err.into_bif_err());
-        }
-        call.trap_apply(CompatTrapApply {
-            target: CompatApplyTarget::Fun(fun),
-            arguments,
-            resume,
-        })
     }
 }
 
