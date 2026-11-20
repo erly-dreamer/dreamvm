@@ -2989,6 +2989,7 @@ where
         young_cap: 256,
         old_cap: 256,
         mem_opts: dreamvm_core_actor::SpawnMemOpts::default(),
+        group_leader: None,
     });
     if initial_link.is_none() {
         node.shutdown_track.record_standalone(raw_pid);

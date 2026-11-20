@@ -1395,6 +1395,17 @@ impl ProcessEffect {
 }
 
 impl Actor {
+    /// Makes `leader` this process's group leader.
+    pub fn set_group_leader(&mut self, leader: &DetachedTerm) {
+        let leader_w = leader.materialize_into(&mut self.exec.heap);
+        self.hot.young_top = self.exec.heap.young_used() as u32;
+        self.hot.young_limit = self.exec.heap.young_capacity() as u32;
+        self.exec
+            .cold_suspended
+            .get_or_insert_with(ColdSuspendedState::new_empty)
+            .group_leader = Some(leader_w);
+    }
+
     /// The native kind and park state to publish for this actor, or `None` for a BEAM
     /// process. A native home parked under a same-pid BEAM apply is still native.
     #[must_use]

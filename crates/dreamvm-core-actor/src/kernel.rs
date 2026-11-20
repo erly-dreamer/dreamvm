@@ -564,6 +564,9 @@ pub struct PendingSpawn {
     pub young_cap: usize,
     pub old_cap: usize,
     pub mem_opts: SpawnMemOpts,
+    /// The child's group leader: its parent's (`erl_create_process` copies
+    /// `parent->group_leader`), or `None` when the spawner has none.
+    pub group_leader: Option<DetachedTerm>,
 }
 
 const SLOT_GEN_MASK: u32 = 0x3FFF;
@@ -2830,14 +2833,7 @@ pub fn fold_signal_into_actor(
             }
         }
         SignalEnvelope::SetGroupLeader { leader } => {
-            let leader_w = leader.materialize_into(&mut actor.exec.heap);
-            actor.hot.young_top = actor.exec.heap.young_used() as u32;
-            actor.hot.young_limit = actor.exec.heap.young_capacity() as u32;
-            actor
-                .exec
-                .cold_suspended
-                .get_or_insert_with(crate::ColdSuspendedState::new_empty)
-                .group_leader = Some(leader_w);
+            actor.set_group_leader(&leader);
             SignalFoldResult::KeepRunning { woke: false }
         }
         SignalEnvelope::PollHome => {

@@ -438,6 +438,7 @@ fn start_native_child<'call>(
             young_cap: 256,
             old_cap: 256,
             mem_opts: SpawnMemOpts::default(),
+            group_leader: None,
         });
         let child = env.ctx.brand_raw(child);
         return ok_tuple(env, child);

@@ -2253,6 +2253,7 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
                 young_cap: kctx.default_young_cap,
                 old_cap: kctx.default_old_cap,
                 mem_opts: SpawnMemOpts::default(),
+                group_leader: parent_group_leader(env),
             });
             Some(Ok(child_pid))
         }
@@ -2774,6 +2775,7 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
                 young_cap: y_cap,
                 old_cap: kctx.default_old_cap,
                 mem_opts,
+                group_leader: parent_group_leader(env),
             });
             env.saved_words.push(reply_tag);
             let ref_w = alloc_local_ref_gc(env, req_ref_id);
@@ -3685,6 +3687,13 @@ fn raise_process_table_full(
     raise_beam_error(env, pc, reds, ATOM_ERROR, RawWord::atom(system_limit))
 }
 
+/// The spawning process's group leader, which the child inherits
+/// (`erl_process.c::erl_create_process`).
+fn parent_group_leader(env: &mut InterpTurnEnv<'_, '_>) -> Option<DetachedTerm> {
+    let leader = env.cold_suspended.as_ref().and_then(|c| c.group_leader)?;
+    Some(DetachedTerm::from_owner(env.heap, leader))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_closure_with_opts(
     env: &mut InterpTurnEnv<'_, '_>,
@@ -3743,6 +3752,7 @@ fn spawn_closure_with_opts(
         young_cap,
         old_cap: kctx.default_old_cap,
         mem_opts,
+        group_leader: parent_group_leader(env),
     });
     if let Some(atoms) = env.atoms
         && ((*kctx.gates & gate_bits::SEQ_CAUSAL) != 0
@@ -3897,6 +3907,7 @@ fn spawn_mfa_with_opts(
         young_cap,
         old_cap: kctx.default_old_cap,
         mem_opts,
+        group_leader: parent_group_leader(env),
     });
     if (*kctx.gates & gate_bits::SEQ_CAUSAL) != 0
         || env
@@ -5241,6 +5252,9 @@ impl SchedulerShard {
                         actor.exec.heap.bin_vheap_limit =
                             ((req.mem_opts.min_bin_vheap_size as usize).max(1)).saturating_mul(8);
                     }
+                }
+                if let Some(leader) = &req.group_leader {
+                    actor.set_group_leader(leader);
                 }
                 if let Some(lp) = req.initial_link
                     && !actor.exec.links.contains(&lp)
@@ -6722,6 +6736,7 @@ impl SimCluster {
             young_cap: 233,
             old_cap: 0,
             mem_opts: SpawnMemOpts::default(),
+            group_leader: None,
         });
         pid
     }
@@ -6738,6 +6753,7 @@ impl SimCluster {
             young_cap: 256,
             old_cap: 256,
             mem_opts: SpawnMemOpts::default(),
+            group_leader: None,
         });
         pid
     }
@@ -6759,6 +6775,7 @@ impl SimCluster {
             young_cap: 256,
             old_cap: 256,
             mem_opts: SpawnMemOpts::default(),
+            group_leader: None,
         });
         pid
     }
@@ -6776,6 +6793,7 @@ impl SimCluster {
             young_cap: 256,
             old_cap: 256,
             mem_opts: SpawnMemOpts::default(),
+            group_leader: None,
         });
         pid
     }
@@ -6792,6 +6810,7 @@ impl SimCluster {
             young_cap: 64,
             old_cap: 128,
             mem_opts: SpawnMemOpts::default(),
+            group_leader: None,
         });
         pid
     }
@@ -7923,6 +7942,7 @@ impl MultiSchedulerPool {
                             young_cap: 233,
                             old_cap: 0,
                             mem_opts: SpawnMemOpts::default(),
+                            group_leader: None,
                         });
                         Some(owner_pid)
                     }
@@ -8007,6 +8027,7 @@ impl MultiSchedulerPool {
             young_cap: 233,
             old_cap: 0,
             mem_opts: SpawnMemOpts::default(),
+            group_leader: None,
         });
         pid
     }
@@ -8023,6 +8044,7 @@ impl MultiSchedulerPool {
             young_cap: 256,
             old_cap: 256,
             mem_opts: SpawnMemOpts::default(),
+            group_leader: None,
         });
         pid
     }
@@ -8058,6 +8080,7 @@ impl MultiSchedulerPool {
             young_cap: 256,
             old_cap: 256,
             mem_opts: SpawnMemOpts::default(),
+            group_leader: None,
         });
         Ok(pid)
     }
@@ -8078,6 +8101,7 @@ impl MultiSchedulerPool {
             young_cap: 256,
             old_cap: 256,
             mem_opts: SpawnMemOpts::default(),
+            group_leader: None,
         });
         Ok(pid)
     }
@@ -8108,6 +8132,7 @@ impl MultiSchedulerPool {
             young_cap: 64,
             old_cap: 128,
             mem_opts: SpawnMemOpts::default(),
+            group_leader: None,
         });
         Ok(pid)
     }
@@ -8156,6 +8181,7 @@ impl MultiSchedulerPool {
             young_cap: 128,
             old_cap: 128,
             mem_opts: SpawnMemOpts::default(),
+            group_leader: None,
         });
 
         let bridge_thread = Arc::clone(&bridge);
@@ -8208,6 +8234,7 @@ impl MultiSchedulerPool {
             young_cap: 128,
             old_cap: 128,
             mem_opts: SpawnMemOpts::default(),
+            group_leader: None,
         });
 
         let mut ctx = ScopedProcessCtx::new(pid, bridge, wake_fn);
@@ -8474,6 +8501,7 @@ fn pool_service_code_traps(
             young_cap: 233,
             old_cap: 0,
             mem_opts: SpawnMemOpts::default(),
+            group_leader: None,
         });
     }
 

@@ -3791,6 +3791,7 @@ fn handle_inbound_beam_spawn_request(
             bound_scheduler,
             ..SpawnMemOpts::default()
         },
+        group_leader: None,
     });
 }
 

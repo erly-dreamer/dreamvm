@@ -279,6 +279,9 @@ impl NativeShardState {
                 return;
             }
         };
+        if let Some(leader) = &req.group_leader {
+            actor.set_group_leader(leader);
+        }
         actor.hot.trap_exit = req.mem_opts.trap_exit;
         if req.mem_opts.trap_exit
             && let Some(published) = self

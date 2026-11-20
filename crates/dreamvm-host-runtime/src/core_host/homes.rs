@@ -3509,6 +3509,7 @@ impl CoreNode {
                 trap_exit: spec.trap_exit,
                 ..SpawnMemOpts::default()
             },
+            group_leader: None,
         });
 
         if let Some(parent_raw) = spec.initial_link {
@@ -3724,6 +3725,7 @@ impl CoreNode {
             young_cap: 256,
             old_cap: 256,
             mem_opts: dreamvm_core_actor::SpawnMemOpts::default(),
+            group_leader: None,
         });
 
         Ok(CoreProcessHandle {
@@ -3792,6 +3794,7 @@ impl CoreNode {
                         young_cap: 128,
                         old_cap: 128,
                         mem_opts: dreamvm_core_actor::SpawnMemOpts::default(),
+                        group_leader: None,
                     },
                 );
                 drop(pool_guard);
@@ -3828,6 +3831,7 @@ impl CoreNode {
                         young_cap: 128,
                         old_cap: 128,
                         mem_opts: dreamvm_core_actor::SpawnMemOpts::default(),
+                        group_leader: None,
                     },
                 );
                 drop(pool_guard);
@@ -4337,6 +4341,9 @@ pub(crate) struct HostBeamSubsystems {
     rustler_lease: Option<Arc<dyn CoreVmRustlerLease>>,
     atoms: Arc<AtomTable>,
     resources: SharedColdResourceTable,
+    /// An upper layer's hooks, such as distribution, consulted after these.
+    /// Installed at most once, so every process exit reads it without a lock.
+    external: std::sync::OnceLock<Arc<dyn dreamvm_core_actor::CoreSubsystemHooks>>,
     /// Bound on each scheduler thread when this VM owns the OS signals.
     os_signal_scope: Option<dreamvm_os_signal::OsSignalScope>,
     /// Process signal traps, dropped as their processes exit.
@@ -4400,6 +4407,7 @@ impl dreamvm_core_actor::CoreSubsystemHooks for HostBeamSubsystems {
             &self.socket_registry,
         )));
         dreamvm_os_signal::bind_thread_scope(self.os_signal_scope.clone());
+        self.with_ext((), |ext| ext.on_scheduler_thread_start(sched_id));
     }
 
     fn on_scheduler_thread_stop(&self, sched_id: u16) {
@@ -4409,7 +4417,7 @@ impl dreamvm_core_actor::CoreSubsystemHooks for HostBeamSubsystems {
         dreamvm_os_signal::bind_thread_scope(None);
     }
 
-    fn on_actor_exit(&self, dead_pid: RawWord, reason_atom: u32, _reason: &DetachedTerm) {
+    fn on_actor_exit(&self, dead_pid: RawWord, reason_atom: u32, reason: &DetachedTerm) {
         self.signal_traps
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -5070,6 +5078,7 @@ impl CoreVm {
                 rustler_lease: lease.clone(),
                 atoms: Arc::clone(&atoms),
                 resources: (*shared_resources).clone(),
+                external: std::sync::OnceLock::new(),
                 os_signal_scope: os_signals
                     .as_ref()
                     .map(dreamvm_os_signal::OsSignalOwner::scope),
