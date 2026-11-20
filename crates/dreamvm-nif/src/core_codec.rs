@@ -48,8 +48,8 @@ use dreamvm_core_heap::flatmap::{MAX_FLATMAP_ARITY, alloc_flatmap_pairs_raw, fin
 use dreamvm_core_heap::hamt::{alloc_empty_hamt_raw, hamt_insert_raw};
 use dreamvm_core_heap::origin_alloc::{Binary, OriginAlloc};
 use dreamvm_core_heap::region::{
-    HeapMut, OffHeapBinTable, RegionOwner, TurnRead, compute_key_tuple_flags,
-    decode_header_layout, ensure_proc_vec_space, pack_bytes_le_into_slice,
+    HeapMut, OffHeapBinTable, RegionOwner, TurnRead, compute_key_tuple_flags, decode_header_layout,
+    ensure_proc_vec_space, pack_bytes_le_into_slice,
 };
 use dreamvm_core_heap::term_cmp::{collect_map_pairs, map_get_general};
 use dreamvm_core_word::erly_bridge::{
@@ -2796,11 +2796,9 @@ impl OwnedTerm {
         T: for<'a> BeamDecode<'a>,
     {
         static FALLBACK_ATOMS: OnceLock<Arc<AtomTable>> = OnceLock::new();
-        let atoms_arc = self
-            .inner
-            .atoms
-            .as_ref()
-            .unwrap_or_else(|| FALLBACK_ATOMS.get_or_init(|| Arc::new(AtomTable::with_bootstrap())));
+        let atoms_arc = self.inner.atoms.as_ref().unwrap_or_else(|| {
+            FALLBACK_ATOMS.get_or_init(|| Arc::new(AtomTable::with_bootstrap()))
+        });
         self.decode_with_tables(
             atoms_arc,
             self.inner.resources.as_ref(),
@@ -2897,10 +2895,7 @@ fn copy_turn_read_to_slab(
             fixup_ranges.push((dst, 2, false));
             Ok(new_w)
         } else {
-            let hdr = src_slice
-                .get(idx)
-                .ok_or(CoreEncodeError::SystemLimit)?
-                .0;
+            let hdr = src_slice.get(idx).ok_or(CoreEncodeError::SystemLimit)?.0;
             let layout = decode_header_layout(hdr).ok_or(CoreEncodeError::SystemLimit)?;
             let obj = src_slice
                 .get(idx..idx + layout.total_words)
@@ -2996,25 +2991,45 @@ impl<'a> BeamDecode<'a> for OwnedTerm {
         dec: &TurnDecoder<'a, 'turn>,
         word: BrandWord<'turn>,
     ) -> Result<Self, CoreDecodeError> {
-        let slab = copy_turn_read_to_slab(dec.read, word.raw(), None)
-            .map_err(|_| CoreDecodeError::WrongType {
-                expected: "valid term",
-                actual: "system_limit",
-            })?;
         let root_atom_cache = word
             .as_atom()
             .and_then(|id| dec.atoms.resolve(id))
             .and_then(|s| Atom::from_utf8(s.as_bytes()).ok());
         let (local_node, creation) = dec.effective_local_node();
+        let system_limit = |_| CoreDecodeError::WrongType {
+            expected: "valid term",
+            actual: "system_limit",
+        };
+        // Atom ids only mean something next to the table that issued them. A
+        // decoder without the VM's `Arc<AtomTable>` cannot lend that table to
+        // the term, so the term carries its own table, as `OwnedTerm::encode`
+        // does.
+        let (slab, atoms, off_vm_atoms) = match dec.atoms_arc {
+            Some(atoms) => (
+                copy_turn_read_to_slab(dec.read, word.raw(), None).map_err(system_limit)?,
+                Arc::clone(atoms),
+                false,
+            ),
+            None => {
+                let own = Arc::new(AtomTable::with_bootstrap());
+                let mut remap = |id: u32| -> Result<RawWord, CoreEncodeError> {
+                    let name = dec.atoms.resolve(id).ok_or(CoreEncodeError::SystemLimit)?;
+                    Ok(RawWord::atom(own.intern(&name)))
+                };
+                let slab = copy_turn_read_to_slab(dec.read, word.raw(), Some(&mut remap))
+                    .map_err(system_limit)?;
+                (slab, own, true)
+            }
+        };
         Ok(Self {
             inner: Arc::new(OwnedTermInner {
                 slab,
-                atoms: dec.atoms_arc.cloned(),
+                atoms: Some(atoms),
                 resources: dec.resources_arc.cloned(),
                 nodes: dec.nodes_arc.cloned(),
                 local_node: local_node.clone(),
                 creation,
-                off_vm_atoms: false,
+                off_vm_atoms,
                 root_atom_cache,
             }),
         })

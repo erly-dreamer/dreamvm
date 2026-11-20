@@ -1274,6 +1274,7 @@ dependencies = [
  "dreamvm-core-code",
  "dreamvm-core-heap",
  "dreamvm-core-word",
+ "dreamvm-resources",
  "dreamvm-test-toolchain",
  "erly-beam-format",
  "erly-symbols",
