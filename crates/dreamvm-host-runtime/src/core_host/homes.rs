@@ -59,6 +59,7 @@ use crate::core_host::gen_server::{
 };
 use crate::core_host::native_pool::NativeActorPool;
 use crate::errors::{CallError, SendError, WaitError};
+use crate::sdk::EvalError;
 
 /// Encodes any `dreamvm_nif::core_codec::BeamEncode` value into an actor-transferable
 /// [`DetachedTerm`].
@@ -170,33 +171,6 @@ pub enum CoreSpawnError {
     /// `CoreTypedService::init` returned `Err(reason)`.
     #[error("service initialization failed: {0}")]
     InitFailed(String),
-}
-
-/// Errors produced by same-PID `.beam` `apply` / `apply_caught` calls.
-#[derive(Clone, Debug, thiserror::Error)]
-pub enum CoreApplyError {
-    /// Current runtime was built without the `beam` feature (`native-processes` only).
-    #[error("BEAM engine is unavailable in native-processes mode")]
-    BeamUnavailable,
-    /// Target VM has stopped.
-    #[error("VM is stopped")]
-    VmStopped,
-    /// Applied `.beam` function raised a BEAM exception (`error` / `exit` / `throw`).
-    #[error("caught BEAM exception ({class}:{reason_atom:?})")]
-    Caught {
-        /// Exception class (`"error"`, `"exit"`, or `"throw"`).
-        class: String,
-        /// Optional atom name when the exception reason is an atom.
-        reason_atom: Option<String>,
-        /// Detached exception reason term.
-        reason: DetachedTerm,
-    },
-    /// Argument encoding failed.
-    #[error("argument encode error: {0}")]
-    Encode(CoreEncodeError),
-    /// Return value decoding failed.
-    #[error("return decode error: {0}")]
-    Decode(CoreDecodeError),
 }
 
 /// Errors produced by `CoreProcessCtx::register`.
@@ -809,6 +783,57 @@ impl CoreNodeInner {
         }
     }
 
+    /// Decodes a BEAM reply, keeping the reply term when it does not decode.
+    pub(crate) fn decode_reply<Resp>(&self, reply: &DetachedTerm) -> Result<Resp, EvalError>
+    where
+        Resp: for<'turn> NifBeamDecode<'turn>,
+    {
+        decode_from_detached(reply, &self.atoms, Some(&self.resources)).map_err(|error| {
+            EvalError::Decode {
+                source: self.owned_term(reply),
+                error,
+            }
+        })
+    }
+
+    /// A raised BEAM exception of `class` (an atom id) with `reason`.
+    pub(crate) fn raised(&self, class: Option<u32>, reason: &DetachedTerm) -> EvalError {
+        let class = class
+            .and_then(|id| self.atom_name(id))
+            .map_or(ExceptionClass::Error, |name| {
+                ExceptionClass::from_class_str(&name)
+            });
+        EvalError::Raised {
+            class,
+            reason: self.owned_term(reason),
+        }
+    }
+
+    /// Whether `module:function/arity` is a BIF or exported by loaded code.
+    #[cfg(feature = "beam")]
+    pub(crate) fn exported(&self, module: &str, function: &str, arity: usize) -> bool {
+        #[cfg(feature = "beam")]
+        if u32::try_from(arity)
+            .is_ok_and(|arity| dreamvm_bif_erlang::is_canonical_bif(module, function, arity))
+        {
+            return true;
+        }
+        if let CorePoolBackend::Beam(pool) = &self.backend
+            && let (Some(m), Some(f), Ok(arity)) = (
+                lookup_atom_existing(&self.atoms, module),
+                lookup_atom_existing(&self.atoms, function),
+                u8::try_from(arity),
+            )
+        {
+            return pool
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_ref()
+                .is_some_and(|pool| pool.code_server.resolve_export(m, f, arity).is_some());
+        }
+        false
+    }
+
     /// `term` as an [`OwnedTerm`] bound to this VM's tables.
     pub(crate) fn owned_term(&self, term: &DetachedTerm) -> OwnedTerm {
         detached_term_to_slab(term).map_or_else(
@@ -1136,7 +1161,7 @@ impl CoreAsyncCtx {
         module: &str,
         function: &str,
         args: &[A],
-    ) -> Result<Resp, CoreApplyError>
+    ) -> Result<Resp, EvalError>
     where
         A: NifBeamEncode,
         Resp: for<'turn> NifBeamDecode<'turn>,
@@ -1144,23 +1169,22 @@ impl CoreAsyncCtx {
         #[cfg(not(feature = "beam"))]
         if module != "__dreamvm_host" {
             let _ = (function, args);
-            return Err(CoreApplyError::BeamUnavailable);
+            return Err(EvalError::Unavailable);
         }
         #[cfg(feature = "beam")]
         if module != "__dreamvm_host" && matches!(self.inner.backend, CorePoolBackend::Native(_)) {
             let _ = (function, args);
-            return Err(CoreApplyError::BeamUnavailable);
+            return Err(EvalError::Unavailable);
         }
         let mut det_args = Vec::with_capacity(args.len());
         for a in args {
             det_args.push(
                 encode_to_detached(a, &self.inner.atoms, Some(&self.inner.resources))
-                    .map_err(CoreApplyError::Encode)?,
+                    .map_err(EvalError::Encode)?,
             );
         }
         let det = self.handle.apply_beam(module, function, det_args).await;
-        decode_from_detached(&det, &self.inner.atoms, Some(&self.inner.resources))
-            .map_err(CoreApplyError::Decode)
+        self.inner.decode_reply(&det)
     }
 
     /// Invokes a `.beam` `M:F(Args)` on the **exact same `Pid`**, catching BEAM exceptions!
@@ -1169,7 +1193,7 @@ impl CoreAsyncCtx {
         module: &str,
         function: &str,
         args: &[A],
-    ) -> Result<Resp, CoreApplyError>
+    ) -> Result<Resp, EvalError>
     where
         A: NifBeamEncode,
         Resp: for<'turn> NifBeamDecode<'turn>,
@@ -1177,18 +1201,18 @@ impl CoreAsyncCtx {
         #[cfg(not(feature = "beam"))]
         if module != "__dreamvm_host" {
             let _ = (function, args);
-            return Err(CoreApplyError::BeamUnavailable);
+            return Err(EvalError::Unavailable);
         }
         #[cfg(feature = "beam")]
         if module != "__dreamvm_host" && matches!(self.inner.backend, CorePoolBackend::Native(_)) {
             let _ = (function, args);
-            return Err(CoreApplyError::BeamUnavailable);
+            return Err(EvalError::Unavailable);
         }
         let mut det_args = Vec::with_capacity(args.len());
         for a in args {
             det_args.push(
                 encode_to_detached(a, &self.inner.atoms, Some(&self.inner.resources))
-                    .map_err(CoreApplyError::Encode)?,
+                    .map_err(EvalError::Encode)?,
             );
         }
         match self
@@ -1196,20 +1220,8 @@ impl CoreAsyncCtx {
             .apply_beam_caught(module, function, det_args)
             .await
         {
-            Ok(det) => decode_from_detached(&det, &self.inner.atoms, Some(&self.inner.resources))
-                .map_err(CoreApplyError::Decode),
-            Err((class_w, reason_det)) => {
-                let class = class_w
-                    .as_atom()
-                    .and_then(|id| self.inner.atom_name(id))
-                    .unwrap_or_else(|| "error".to_owned());
-                let reason_atom = reason_det.as_atom().and_then(|id| self.inner.atom_name(id));
-                Err(CoreApplyError::Caught {
-                    class,
-                    reason_atom,
-                    reason: reason_det,
-                })
-            }
+            Ok(det) => self.inner.decode_reply(&det),
+            Err((class_w, reason_det)) => Err(self.inner.raised(class_w.as_atom(), &reason_det)),
         }
     }
 }
@@ -1410,7 +1422,7 @@ impl CoreThreadCtx<'_> {
         function: &str,
         args: &[A],
         timeout: Duration,
-    ) -> Result<Resp, CoreApplyError>
+    ) -> Result<Resp, EvalError>
     where
         A: NifBeamEncode,
         Resp: for<'turn> NifBeamDecode<'turn>,
@@ -1418,7 +1430,7 @@ impl CoreThreadCtx<'_> {
         #[cfg(not(feature = "beam"))]
         {
             let _ = (module, function, args, timeout);
-            Err(CoreApplyError::BeamUnavailable)
+            Err(EvalError::Unavailable)
         }
         #[cfg(feature = "beam")]
         {
@@ -3694,13 +3706,13 @@ impl CoreNode {
         function: &str,
         args: &[DetachedTermSlab],
         timeout: Duration,
-    ) -> Result<DetachedTermSlab, CoreApplyError> {
+    ) -> Result<DetachedTermSlab, EvalError> {
         if self.inner.stopped.load(Ordering::Acquire) {
-            return Err(CoreApplyError::VmStopped);
+            return Err(EvalError::VmStopped);
         }
         let mut det_args = Vec::with_capacity(args.len());
         for slab in args {
-            let det = slab_to_detached_term(slab).ok_or(CoreApplyError::VmStopped)?;
+            let det = slab_to_detached_term(slab).ok_or(EvalError::VmStopped)?;
             det_args.push(det);
         }
         let runner_pid = match &self.inner.backend {
@@ -3709,11 +3721,11 @@ impl CoreNode {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let Some(pool) = guard.as_ref() else {
-                    return Err(CoreApplyError::VmStopped);
+                    return Err(EvalError::VmStopped);
                 };
                 pool.spawn_beam_mfa(module, function, &det_args)
             }
-            CorePoolBackend::Native(_) => return Err(CoreApplyError::BeamUnavailable),
+            CorePoolBackend::Native(_) => return Err(EvalError::Unavailable),
         };
 
         let deadline = Instant::now() + timeout;
@@ -3729,33 +3741,27 @@ impl CoreNode {
             };
             if let Some(done) = rec {
                 if let Some(ret_det) = done.normal_return {
-                    return detached_term_to_slab(&ret_det).ok_or(CoreApplyError::VmStopped);
+                    return detached_term_to_slab(&ret_det).ok_or(EvalError::VmStopped);
                 }
-                let (cls_str, reason_det) = match done.uncaught_exception {
-                    Some((cls_id, det)) => (
-                        self.inner
-                            .atom_name(cls_id)
-                            .unwrap_or_else(|| "error".to_owned()),
-                        det,
-                    ),
-                    None => ("exit".to_owned(), done.exit_reason),
+                let (class, reason) = match done.uncaught_exception {
+                    Some((class, reason)) => (Some(class), reason),
+                    None => (Some(dreamvm_core_word::ATOM_EXIT), done.exit_reason),
                 };
-                let reason_atom = reason_det.as_atom().and_then(|id| self.inner.atom_name(id));
-                return Err(CoreApplyError::Caught {
-                    class: cls_str,
-                    reason_atom,
-                    reason: reason_det,
-                });
+                // `undef` names the evaluated function only when it is not exported.
+                if reason.as_atom() == Some(dreamvm_core_word::ATOM_UNDEF)
+                    && !self.inner.exported(module, function, args.len())
+                {
+                    return Err(EvalError::Undef {
+                        module: module.to_owned(),
+                        function: function.to_owned(),
+                        arity: args.len() as u32,
+                    });
+                }
+                return Err(self.inner.raised(class, &reason));
             }
             if Instant::now() >= deadline {
                 let _ = self.exit_raw(runner_pid, "kill");
-                return Err(CoreApplyError::Caught {
-                    class: "exit".to_owned(),
-                    reason_atom: Some("timeout".to_owned()),
-                    reason: DetachedTerm::immediate(RawWord::atom(
-                        self.inner.atoms.intern("timeout"),
-                    )),
-                });
+                return Err(EvalError::Timeout);
             }
             std::thread::sleep(Duration::from_micros(250));
         }
@@ -3769,77 +3775,20 @@ impl CoreNode {
         function: &str,
         args: &[A],
         timeout: Duration,
-    ) -> Result<Resp, CoreApplyError>
+    ) -> Result<Resp, EvalError>
     where
         A: NifBeamEncode,
         Resp: for<'turn> NifBeamDecode<'turn>,
     {
-        if self.inner.stopped.load(Ordering::Acquire) {
-            return Err(CoreApplyError::VmStopped);
-        }
-        let mut det_args = Vec::with_capacity(args.len());
+        let mut slabs = Vec::with_capacity(args.len());
         for a in args {
-            det_args.push(
-                encode_to_detached(a, &self.inner.atoms, Some(&self.inner.resources))
-                    .map_err(CoreApplyError::Encode)?,
-            );
+            let det = encode_to_detached(a, &self.inner.atoms, Some(&self.inner.resources))
+                .map_err(EvalError::Encode)?;
+            slabs.push(detached_term_to_slab(&det).ok_or(EvalError::VmStopped)?);
         }
-        let runner_pid = match &self.inner.backend {
-            CorePoolBackend::Beam(mtx) => {
-                let guard = mtx
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let Some(pool) = guard.as_ref() else {
-                    return Err(CoreApplyError::VmStopped);
-                };
-                pool.spawn_beam_mfa(module, function, &det_args)
-            }
-            CorePoolBackend::Native(_) => return Err(CoreApplyError::BeamUnavailable),
-        };
-
-        let deadline = Instant::now() + timeout;
-        loop {
-            let rec = match &self.inner.backend {
-                CorePoolBackend::Beam(mtx) => {
-                    let guard = mtx
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    guard.as_ref().and_then(|p| p.completed_record(runner_pid))
-                }
-                CorePoolBackend::Native(_) => None,
-            };
-            if let Some(done) = rec {
-                if let Some(ret_det) = done.normal_return {
-                    return decode_from_detached(
-                        &ret_det,
-                        &self.inner.atoms,
-                        Some(&self.inner.resources),
-                    )
-                    .map_err(CoreApplyError::Decode);
-                }
-                let reason_det = done
-                    .uncaught_exception
-                    .map(|(_, det)| det)
-                    .unwrap_or(done.exit_reason);
-                let reason_atom = reason_det.as_atom().and_then(|id| self.inner.atom_name(id));
-                return Err(CoreApplyError::Caught {
-                    class: "error".to_owned(),
-                    reason_atom,
-                    reason: reason_det,
-                });
-            }
-            if Instant::now() >= deadline {
-                let _ = self.exit_raw(runner_pid, "kill");
-                return Err(CoreApplyError::Caught {
-                    class: "exit".to_owned(),
-                    reason_atom: Some("timeout".to_owned()),
-                    reason: DetachedTerm::immediate(RawWord::atom(
-                        self.inner.atoms.intern("timeout"),
-                    )),
-                });
-            }
-            std::thread::sleep(Duration::from_micros(250));
-        }
+        let reply = self.eval_slab_blocking(module, function, &slabs, timeout)?;
+        let reply = slab_to_detached_term(&reply).ok_or(EvalError::VmStopped)?;
+        self.inner.decode_reply(&reply)
     }
 }
 

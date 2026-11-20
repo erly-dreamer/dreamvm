@@ -1,5 +1,7 @@
 //! Typed services stop with full OTP reason terms, observed from stock OTP calls.
 
+#![cfg(feature = "beam")]
+
 use std::time::Duration;
 
 use dreamvm_core_word::RawWord;

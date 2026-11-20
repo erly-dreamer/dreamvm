@@ -266,13 +266,17 @@ fn unknown_native_type_raises_and_registers_nothing() {
         ],
         Duration::from_secs(5),
     );
-    // The eval boundary reports only the class and whether the reason is an
-    // atom; the `{unknown_native_type, Type, KnownTypes}` tuple stays in BEAM.
-    let Err(EvalError::Raised(exception)) = outcome else {
+    let Err(EvalError::Raised { class, reason }) = outcome else {
         panic!("an unknown type raises, got {outcome:?}");
     };
-    assert_eq!(exception.class.as_str(), "error");
-    assert_eq!(exception.reason_atom, None, "the reason is a tuple");
+    assert_eq!(class.as_str(), "error");
+    let (tag, requested, _known): (Atom, Atom, dreamvm_nif::core_codec::OwnedTerm) = reason
+        .decode()
+        .expect("{unknown_native_type, Type, KnownTypes}");
+    assert_eq!(
+        (tag, requested),
+        (atom("unknown_native_type"), atom("no_such_native_type"))
+    );
     let unregistered: Atom = vm
         .node()
         .eval_blocking(
@@ -430,6 +434,6 @@ fn the_dreamvm_module_does_not_shadow_other_dreamvm_bifs() {
         ],
         Duration::from_secs(5),
     );
-    assert!(matches!(outcome, Err(EvalError::Raised(_))));
+    assert!(matches!(outcome, Err(EvalError::Raised { .. })));
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }

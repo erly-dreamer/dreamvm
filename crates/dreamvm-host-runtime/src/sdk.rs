@@ -27,8 +27,8 @@ pub use dreamvm_fiber::{
     DEFAULT_STACK_BYTES, Delivery, DownObject, Fiber, FiberApplyError, FiberCallError,
     FiberDest as Dest, FiberExit, FiberSendError, RecvTimeout, ReplyTo, classify_delivery_slab,
 };
-use dreamvm_nif::BeamException;
 #[cfg(feature = "beam")]
+use dreamvm_nif::BeamException;
 use dreamvm_nif::ExceptionClass;
 use dreamvm_nif::Request;
 use dreamvm_nif::core_codec::{
@@ -49,8 +49,6 @@ use erly_symbols::{Atom, Mfa, NodeName, Pid, Ref};
 use crate::boot_error::BeamBootStage;
 use crate::boot_error::{BeamBootError, BootError};
 use crate::child_commands::{ChildCommandGuard, ChildCommandPolicy, install_child_commands};
-#[cfg(feature = "beam")]
-use crate::core_host::CoreApplyError;
 use crate::core_host::gen_server::encode_nif_on_owner;
 use crate::core_host::{
     CoreAsyncCtx, CoreDest, CoreFiberCoroutine, CoreNode, CoreProcessHandle, CoreProcessSpec,
@@ -377,9 +375,14 @@ pub enum EvalError {
     /// Evaluation deadline elapsed and the runner was cancelled.
     #[error("evaluation timed out")]
     Timeout,
-    /// Target function raised an uncaught BEAM exception.
-    #[error("evaluation raised {0}")]
-    Raised(BeamException),
+    /// The function raised an uncaught `error`, `exit`, or `throw`.
+    #[error("evaluation raised {}:{reason:?}", class.as_str())]
+    Raised {
+        /// The exception class.
+        class: ExceptionClass,
+        /// The exact exception reason.
+        reason: OwnedTerm,
+    },
     /// Argument failed `BeamEncode`.
     #[error("argument encode error: {0}")]
     Encode(CoreEncodeError),
@@ -617,13 +620,13 @@ impl AsyncCtx {
     ///
     /// # Errors
     ///
-    /// Returns [` crate::core_host::CoreApplyError`] if BEAM execution is unavailable or codec conversion fails.
+    /// Returns [`EvalError`] if BEAM execution is unavailable or codec conversion fails.
     pub async fn apply<A, Resp>(
         &self,
         module: &str,
         function: &str,
         args: &[A],
-    ) -> Result<Resp, crate::core_host::CoreApplyError>
+    ) -> Result<Resp, EvalError>
     where
         A: BeamEncode,
         Resp: for<'a> BeamDecode<'a>,
@@ -732,13 +735,13 @@ impl AsyncCtx {
     ///
     /// # Errors
     ///
-    /// Returns [`crate::core_host::CoreApplyError`] if BEAM execution is unavailable, target raises, or codecs fail.
+    /// Returns [`EvalError`] if BEAM execution is unavailable, target raises, or codecs fail.
     pub async fn apply_caught<A, Resp>(
         &self,
         module: &str,
         function: &str,
         args: &[A],
-    ) -> Result<Resp, crate::core_host::CoreApplyError>
+    ) -> Result<Resp, EvalError>
     where
         A: BeamEncode,
         Resp: for<'a> BeamDecode<'a>,
@@ -4720,13 +4723,12 @@ impl Node {
         let Some(ref cs) = self.core.inner.code_server else {
             return Err(EvalError::Unavailable);
         };
-        let code_mod = load_beam_module(bytes, &self.core.inner.atoms).map_err(|e| {
-            EvalError::Raised(BeamException {
+        // `erlang:load_module/2` rejects invalid bytes as `badfile`.
+        let code_mod =
+            load_beam_module(bytes, &self.core.inner.atoms).map_err(|_| EvalError::Raised {
                 class: ExceptionClass::Error,
-                reason: format!("{e:?}"),
-                reason_atom: None,
-            })
-        })?;
+                reason: OwnedTerm::from_atom(Atom::known("badfile")),
+            })?;
         let name_id = code_mod.name_atom;
         let mod_name = self
             .core
@@ -4799,10 +4801,7 @@ impl Node {
                 }
                 let reply_slab = self
                     .core
-                    .eval_slab_blocking(module, function, &slabs, timeout)
-                    .map_err(|e| {
-                        map_core_apply_to_eval_error(e, module, function, args.len() as u32)
-                    })?;
+                    .eval_slab_blocking(module, function, &slabs, timeout)?;
                 let scratch = TurnByteScratch::new();
                 reply_slab
                     .with_turn_read(&[], |read, root| {
@@ -4913,43 +4912,6 @@ impl Node {
     }
 }
 
-#[cfg(feature = "beam")]
-fn map_core_apply_to_eval_error(
-    err: CoreApplyError,
-    module: &str,
-    function: &str,
-    arity: u32,
-) -> EvalError {
-    match err {
-        CoreApplyError::BeamUnavailable => EvalError::Unavailable,
-        CoreApplyError::VmStopped => EvalError::VmStopped,
-        CoreApplyError::Encode(e) => EvalError::Encode(e),
-        CoreApplyError::Decode(_) => unreachable!("eval_slab_blocking returns the reply undecoded"),
-        CoreApplyError::Caught {
-            class, reason_atom, ..
-        } => {
-            if class == "exit" && reason_atom.as_deref() == Some("timeout") {
-                return EvalError::Timeout;
-            }
-            if class == "error" && reason_atom.as_deref() == Some("undef") {
-                return EvalError::Undef {
-                    module: module.to_owned(),
-                    function: function.to_owned(),
-                    arity,
-                };
-            }
-            let reason = reason_atom
-                .clone()
-                .unwrap_or_else(|| "exception".to_owned());
-            EvalError::Raised(BeamException {
-                class: ExceptionClass::from_class_str(&class),
-                reason,
-                reason_atom,
-            })
-        }
-    }
-}
-
 // ============================================================================
 // `#[beam_module]` Import Host Implementations (`Node`, `AsyncCtx`, `ThreadCtx`)
 // ============================================================================
@@ -4987,17 +4949,7 @@ impl BlockingImportHost for Node {
                 let slab = self
                     .core
                     .eval_slab_blocking(registration.module, registration.function, &args, timeout)
-                    .map_err(|err| {
-                        map_eval_to_import_error(
-                            map_core_apply_to_eval_error(
-                                err,
-                                registration.module,
-                                registration.function,
-                                registration.arity,
-                            ),
-                            registration,
-                        )
-                    })?;
+                    .map_err(|err| map_eval_to_import_error(err, registration))?;
                 Ok(ImportReply {
                     slab,
                     atoms: Arc::clone(&n.atoms),
@@ -5062,7 +5014,7 @@ impl AsyncProcessImportHost for AsyncCtx {
             }
             #[cfg(feature = "beam")]
             {
-                let raw_res: Result<RawWord, CoreApplyError> = self
+                let raw_res: Result<RawWord, EvalError> = self
                     .inner
                     .apply_caught(registration.module, registration.function, &args)
                     .await;
@@ -5087,15 +5039,7 @@ impl AsyncProcessImportHost for AsyncCtx {
                             creation: n.creation,
                         })
                     }
-                    Err(e) => Err(map_eval_to_import_error(
-                        map_core_apply_to_eval_error(
-                            e,
-                            registration.module,
-                            registration.function,
-                            registration.arity,
-                        ),
-                        registration,
-                    )),
+                    Err(e) => Err(map_eval_to_import_error(e, registration)),
                 }
             }
         }
@@ -5149,7 +5093,13 @@ fn map_eval_to_import_error(
             arity: registration.arity,
         },
         EvalError::Timeout => ImportError::Timeout,
-        EvalError::Raised(exc) => ImportError::Raised(exc),
+        EvalError::Raised { class, reason } => ImportError::Raised(BeamException {
+            class,
+            reason: reason
+                .as_atom()
+                .map_or_else(|| format!("{reason:?}"), |a| a.as_str().to_owned()),
+            reason_atom: reason.as_atom().map(|a| a.as_str().to_owned()),
+        }),
         EvalError::Encode(e) => ImportError::Encode(e),
         EvalError::Decode { error, .. } => ImportError::Decode(error),
     }

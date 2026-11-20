@@ -26,6 +26,8 @@ use std::time::Duration;
 use dreamvm_core_actor::substrate::{ActorKernel, DirectNodeSubstrate};
 use dreamvm_core_actor::{GenCallFrom, MigrationError};
 use dreamvm_core_word::RawWord;
+#[cfg(feature = "beam")]
+use dreamvm_host_runtime::EvalError;
 use dreamvm_host_runtime::core_host::{
     CoreAsyncCtx, CoreCallReply, CoreCastAction, CoreDeferredReply, CoreDest, CoreFiberCoroutine,
     CoreFiberCtx, CoreFiberStep, CoreProcessSpec, CoreRawGenServerDriver, CoreRecvTimeoutError,
@@ -50,8 +52,8 @@ use erly_symbols::{Atom, Pid as ErlPid};
 use dreamvm_core_actor::substrate::CoreOutboundEffect;
 #[cfg(feature = "beam")]
 use dreamvm_host_runtime::core_host::{
-    CoreApplyError, CoreBoundaryOutcome, CoreCapturingIoSink, CoreCodeHost, CoreErpcHost,
-    CoreFileHost, CoreGlobalHost, CoreIoHost, CorePgHost, decode_from_detached, encode_to_detached,
+    CoreBoundaryOutcome, CoreCapturingIoSink, CoreCodeHost, CoreErpcHost, CoreFileHost,
+    CoreGlobalHost, CoreIoHost, CorePgHost, decode_from_detached, encode_to_detached,
 };
 
 fn boot_native_and_default_vms(cfg_fn: impl Fn() -> CoreVmConfig) -> Vec<CoreVm> {
@@ -1106,14 +1108,12 @@ fn core_same_pid_rust_to_beam_apply_across_homes() {
 
                 // `apply_caught` catches `arith:div_(42, 0)` (`error:badarith`) cleanly without
                 // terminating this Rust actor!
-                let caught: Result<i64, CoreApplyError> =
+                let caught: Result<i64, EvalError> =
                     ctx.apply_caught("arith", "div_", &[42_i64, 0_i64]).await;
                 match caught {
-                    Err(CoreApplyError::Caught {
-                        class, reason_atom, ..
-                    }) => {
-                        assert_eq!(class, "error");
-                        assert_eq!(reason_atom.as_deref(), Some("badarith"));
+                    Err(EvalError::Raised { class, reason }) => {
+                        assert_eq!(class.as_str(), "error");
+                        assert_eq!(reason.as_atom(), Some(Atom::known("badarith")));
                     }
                     other => panic!("expected Err(Caught(badarith)), got {other:?}"),
                 }
