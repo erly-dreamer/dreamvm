@@ -1180,6 +1180,12 @@ enum CallTimeout<'a> {
     /// A timer on this process's scheduler, as `gen:call`'s `receive ... after`.
     Timer(Pin<Box<dyn Future<Output = ()> + Send + 'a>>),
     /// A host thread's own clock; its executor polls again at the deadline.
+    ///
+    /// Blocking host calls use this rather than [`Self::Timer`]: a cancelled
+    /// scheduler timer still leaves its timer-wheel bucket's allocation behind,
+    /// so a completed blocking call would retain memory it never needed. A
+    /// Tokio timeout is no substitute, because a caller-supplied current-thread
+    /// runtime handle cannot drive timers from `Handle::block_on`.
     Deadline(Instant),
 }
 
