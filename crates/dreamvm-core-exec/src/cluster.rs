@@ -17,8 +17,7 @@ use dreamvm_core_actor::{
     ServiceHomeObj, SignalEnvelope, SignalFoldResult, SpawnMemOpts, SpawnRefusal, SpawnTarget,
     ThreadBridge, ThreadCtx, ThreadHomeHandle, ThreadOutboundEffect, ThreadTierPool, TimerToken,
     TurnOutcome, TurnOutcomeView, TypedGenServer, XRegFile, alloc_kernel_ref_id,
-    enqueue_down_object_tuple, enqueue_exit_tuple, fold_signal_into_actor, gate_bits,
-    pack_alias_ref_id_ext, read_local_ref_id,
+    fold_signal_into_actor, gate_bits, pack_alias_ref_id_ext, read_local_ref_id,
 };
 use dreamvm_core_bif::dist_entries;
 use dreamvm_core_code::{
@@ -225,6 +224,7 @@ fn send_to_port_or_badsig(
                     if let Some(bytes) = crate::beam_ops::collect_iodata_turn(env.heap, arg_w)
                         && subs.port_command(port, owner, &bytes, 0).is_ok()
                     {
+                        kctx.dir.statistics.record_io_output(bytes.len());
                         handled_valid = true;
                     }
                 }
@@ -2387,7 +2387,19 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
         ("set_code_and_literal_cleaner_prio", 1) => Some(Ok(RawWord::nil())),
         ("no_aux_work_threads", 0) => Some(Ok(RawWord::small(1))),
         ("gather_alloc_histograms" | "gather_carrier_info", 1) => Some(Ok(RawWord::small(0))),
-        ("scheduler_wall_time", 1) => Some(Ok(RawWord::atom(ATOM_FALSE))),
+        ("scheduler_wall_time", 1) => {
+            let enabled = env.regs[0] == RawWord::atom(ATOM_TRUE);
+            if !enabled && env.regs[0] != RawWord::atom(ATOM_FALSE) {
+                return Some(Err(raise_beam_error(
+                    env,
+                    pc,
+                    reds,
+                    ATOM_ERROR,
+                    RawWord::atom(ATOM_BADARG),
+                )));
+            }
+            Some(Ok(bool_word(kctx.dir.set_scheduler_wall_time(enabled))))
+        }
         ("get_dflags", 0) => {
             let tag = RawWord::atom(atoms.intern("erts_dflags"));
             Some(Ok(alloc_tuple_gc(
@@ -2966,7 +2978,10 @@ pub fn try_eval_port_bif<'code>(
                 return Some(port_err(env, ATOM_BADARG));
             };
             match subs.port_command(port_w, env.self_pid, &bytes, flags) {
-                Ok(ok_b) => Some(Ok(bool_word(ok_b))),
+                Ok(ok_b) => {
+                    kctx.dir.statistics.record_io_output(bytes.len());
+                    Some(Ok(bool_word(ok_b)))
+                }
                 Err(err_a) => Some(port_err(env, err_a)),
             }
         }
@@ -4090,12 +4105,12 @@ fn eval_process_info(
         let mut list = RawWord::nil();
         for &k in keys.iter().rev() {
             let k_atom = atoms.intern(k);
-            if let Some(pair) =
-                eval_one_process_info_item(env, kctx, pc, reds, target, k_atom, k, true)
-            {
-                env.saved_words.push(list);
-                let prev = env.saved_words.pop().unwrap_or(RawWord::nil());
-                list = alloc_cons_gc(env, pair, prev);
+            // The item may collect; keep the list built so far rooted.
+            env.saved_words.push(list);
+            let pair = eval_one_process_info_item(env, kctx, pc, reds, target, k_atom, k, true);
+            list = env.saved_words.pop().unwrap_or(RawWord::nil());
+            if let Some(pair) = pair {
+                list = alloc_cons_gc(env, pair, list);
             }
         }
         return Ok(list);
@@ -4121,33 +4136,24 @@ fn eval_process_info(
         return Ok(dict_pair);
     }
     if let Some(item_list) = unpack_proper_list(env.heap, item_w) {
-        let mut out = Vec::with_capacity(item_list.len());
-        for kw in item_list {
+        // Each item may collect, so the requested items and the pairs built
+        // so far stay rooted in `saved_words` and are re-read after every
+        // evaluation: items at `base..base + n`, pairs after them.
+        let n = item_list.len();
+        let base = env.saved_words.len();
+        env.saved_words.extend_from_slice(&item_list);
+        for idx in 0..n {
+            let kw = env.saved_words[base + idx];
             if let Some(dp) = eval_dict_tuple_process_info_item(env, atoms, target, kw) {
-                out.push(dp);
+                env.saved_words.push(dp);
                 continue;
             }
-            let Some(ka) = kw.as_atom() else {
-                return Err(raise_beam_error(
-                    env,
-                    pc,
-                    reds,
-                    ATOM_ERROR,
-                    RawWord::atom(ATOM_BADARG),
-                ));
-            };
-            let Some(ks) = atoms.resolve(ka) else {
-                return Err(raise_beam_error(
-                    env,
-                    pc,
-                    reds,
-                    ATOM_ERROR,
-                    RawWord::atom(ATOM_BADARG),
-                ));
-            };
-            let Some(p) =
+            let pair = kw.as_atom().and_then(|ka| {
+                let ks = atoms.resolve(ka)?;
                 eval_one_process_info_item(env, kctx, pc, reds, target, ka, ks.as_str(), true)
-            else {
+            });
+            let Some(pair) = pair else {
+                env.saved_words.truncate(base);
                 return Err(raise_beam_error(
                     env,
                     pc,
@@ -4156,16 +4162,12 @@ fn eval_process_info(
                     RawWord::atom(ATOM_BADARG),
                 ));
             };
-            out.push(p);
+            env.saved_words.push(pair);
         }
-        let base = env.saved_words.len();
-        env.saved_words.extend_from_slice(&out);
         let mut list = RawWord::nil();
-        for i in (0..out.len()).rev() {
-            env.saved_words.push(list);
-            let item = env.saved_words[base + i];
-            let prev = env.saved_words.pop().unwrap_or(RawWord::nil());
-            list = alloc_cons_gc(env, item, prev);
+        for i in (0..n).rev() {
+            let item = env.saved_words[base + n + i];
+            list = alloc_cons_gc(env, item, list);
         }
         env.saved_words.truncate(base);
         return Ok(list);
@@ -5459,9 +5461,17 @@ impl SchedulerShard {
     ) -> bool {
         self.drain_spawns_and_signals();
 
+        let shard_stats = &self.dir.shards[self.sched_id as usize].stats;
         let Some(slot_idx) = self.run_queue.pop_front() else {
+            shard_stats.idle();
             return false;
         };
+        let busy_since = self
+            .dir
+            .statistics
+            .scheduler_wall_time_enabled()
+            .then(std::time::Instant::now);
+        shard_stats.begin_turn(self.run_queue.len());
         self.drain_signals_for_slot(slot_idx);
 
         let (pid, outcome, self_term) = {
@@ -5638,6 +5648,11 @@ impl SchedulerShard {
 
             let consumed = reduction_budget.saturating_sub(actor.hot.reds);
             actor.hot.total_reds = actor.hot.total_reds.saturating_add(consumed as u64);
+            self.dir.shards[self.sched_id as usize].stats.end_turn(
+                consumed,
+                self.run_queue.len(),
+                busy_since.map(|since| since.elapsed()),
+            );
             actor.hot.young_top = actor.exec.heap.young_used() as u32;
             actor.hot.young_limit = actor.exec.heap.young_capacity() as u32;
             if (actor.hot.gates & gate_bits::FLIGHT_ACTIVE_MASK) != 0 {

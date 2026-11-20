@@ -7070,6 +7070,23 @@ fn eval_system_info(
             })
             .flatten();
         if let Some((k0, k1)) = tup_pair
+            && matches!(
+                k0.as_atom().and_then(|a| atoms.resolve(a)).as_deref(),
+                Some("allocator_sizes" | "allocator")
+            )
+        {
+            return match allocator_info_gc(env, atoms, k1) {
+                Some(val) => Ok(val),
+                None => Err(raise_beam_error(
+                    env,
+                    pc,
+                    reds,
+                    ATOM_ERROR,
+                    RawWord::atom(ATOM_BADARG),
+                )),
+            };
+        }
+        if let Some((k0, k1)) = tup_pair
             && let (Some(s0), Some(s1)) = (
                 k0.as_atom().and_then(|a| atoms.resolve(a)),
                 k1.as_atom().and_then(|a| atoms.resolve(a)),
@@ -7245,6 +7262,17 @@ fn eval_system_info(
         | "dynamic_trace"
         | "dynamic_trace_probes"
         | "sequential_tracer" => bool_word(false),
+        "alloc_util_allocators" => {
+            let names: Vec<RawWord> = ALLOC_UTIL_ALLOCATORS
+                .iter()
+                .map(|name| RawWord::atom(atoms.intern(name)))
+                .collect();
+            let mut list = RawWord::nil();
+            for &name in names.iter().rev() {
+                list = alloc_cons_gc(env, name, list);
+            }
+            list
+        }
         "os_monotonic_time_source" => {
             let now = dreamvm_core_heap::clock::core_monotonic_epoch()
                 .elapsed()
@@ -7414,29 +7442,149 @@ fn eval_statistics(
                 RawWord::small(0),
             ],
         ),
-        "reductions" | "exact_reductions" => {
-            let total = kctx.map_or(0, |kc| {
-                kc.total_reds_base
-                    .saturating_add(u64::from(kc.turn_budget.saturating_sub(reds)))
-                    as i64
-            });
-            alloc_tuple_gc(env, &[RawWord::small(total), RawWord::small(0)])
-        }
-        "runtime" | "wall_clock" | "context_switches" => {
-            alloc_tuple_gc(env, &[RawWord::small(0), RawWord::small(0)])
-        }
-        "run_queue" | "run_queue_lengths_all" => RawWord::small(0),
-        _ => {
-            return Err(raise_beam_error(
-                env,
-                pc,
-                reds,
-                ATOM_ERROR,
-                RawWord::atom(ATOM_BADARG),
-            ));
-        }
+        key => match kctx {
+            Some(kc) => match statistics_from_kernel(env, kc, atoms, key, reds) {
+                Some(val) => val,
+                None => {
+                    return Err(raise_beam_error(
+                        env,
+                        pc,
+                        reds,
+                        ATOM_ERROR,
+                        RawWord::atom(ATOM_BADARG),
+                    ));
+                }
+            },
+            None => {
+                return Err(raise_beam_error(
+                    env,
+                    pc,
+                    reds,
+                    ATOM_ERROR,
+                    RawWord::atom(ATOM_BADARG),
+                ));
+            }
+        },
     };
     Ok(val)
+}
+
+/// Dirty CPU and dirty IO schedulers `system_info/1` reports. DREAM runs no
+/// separate dirty run queues, so their queue lengths and busy time are zero.
+fn dirty_scheduler_counts(kc: &KernelTurnCtx<'_>) -> (usize, usize) {
+    (kc.dir.online_schedulers(), 10)
+}
+
+/// `erlang:statistics/1` keys read from the scheduler counters.
+fn statistics_from_kernel(
+    env: &mut InterpTurnEnv<'_, '_>,
+    kc: &KernelTurnCtx<'_>,
+    atoms: &AtomTable,
+    key: &str,
+    reds: u32,
+) -> Option<RawWord> {
+    let stats = &kc.dir.statistics;
+    let shards = &kc.dir.shards;
+    let small = |v: u64| RawWord::small(i64::try_from(v).unwrap_or(i64::MAX));
+    let pair = |env: &mut InterpTurnEnv<'_, '_>, (a, b): (u64, u64)| {
+        let a = alloc_i64_gc(env, i64::try_from(a).unwrap_or(i64::MAX));
+        env.saved_words.push(a);
+        let b = alloc_i64_gc(env, i64::try_from(b).unwrap_or(i64::MAX));
+        let a = env.saved_words.pop().unwrap_or(RawWord::small(0));
+        alloc_tuple_gc(env, &[a, b])
+    };
+    let queue_lengths: Vec<u64> = shards.iter().map(|s| s.stats.run_queue_length()).collect();
+    let active: Vec<u64> = shards.iter().map(|s| s.stats.active_tasks()).collect();
+    Some(match key {
+        "reductions" | "exact_reductions" => {
+            let finished: u64 = shards.iter().map(|s| s.stats.reductions()).sum();
+            let in_turn = u64::from(kc.turn_budget.saturating_sub(reds));
+            pair(env, stats.reductions(finished.saturating_add(in_turn)))
+        }
+        "wall_clock" => pair(env, stats.wall_clock_ms()),
+        "runtime" => pair(env, stats.runtime_ms(process_cpu_ms())),
+        "context_switches" => {
+            let turns: u64 = shards.iter().map(|s| s.stats.turns()).sum();
+            alloc_tuple_gc(env, &[small(turns), RawWord::small(0)])
+        }
+        "io" => {
+            let (input, output) = stats.io_bytes();
+            let input = alloc_i64_gc(env, i64::try_from(input).unwrap_or(i64::MAX));
+            let input = alloc_tuple_gc(env, &[RawWord::atom(atoms.intern("input")), input]);
+            env.saved_words.push(input);
+            let output = alloc_i64_gc(env, i64::try_from(output).unwrap_or(i64::MAX));
+            let output = alloc_tuple_gc(env, &[RawWord::atom(atoms.intern("output")), output]);
+            let input = env.saved_words.pop().unwrap_or(RawWord::nil());
+            alloc_tuple_gc(env, &[input, output])
+        }
+        "run_queue" | "total_run_queue_lengths" | "total_run_queue_lengths_all" => {
+            small(queue_lengths.iter().sum())
+        }
+        "total_active_tasks" | "total_active_tasks_all" => small(active.iter().sum()),
+        "run_queue_lengths" | "active_tasks" | "run_queue_lengths_all" | "active_tasks_all" => {
+            let mut values = if key.starts_with("run_queue") {
+                queue_lengths
+            } else {
+                active
+            };
+            // One dirty CPU queue, plus the dirty IO queue for the `_all` forms.
+            values.push(0);
+            if key.ends_with("_all") {
+                values.push(0);
+            }
+            alloc_small_list_gc(env, &values)
+        }
+        "scheduler_wall_time" | "scheduler_wall_time_all" => {
+            if !stats.scheduler_wall_time_enabled() {
+                return Some(RawWord::atom(ATOM_UNDEFINED));
+            }
+            let total = stats.scheduler_wall_time_total_ns();
+            let (dirty_cpu, dirty_io) = dirty_scheduler_counts(kc);
+            let mut rows: Vec<(u64, u64)> =
+                shards.iter().map(|s| (s.stats.busy_ns(), total)).collect();
+            rows.extend(std::iter::repeat_n((0, total), dirty_cpu));
+            if key.ends_with("_all") {
+                rows.extend(std::iter::repeat_n((0, total), dirty_io));
+            }
+            let mut list = RawWord::nil();
+            for (index, (busy, total)) in rows.into_iter().enumerate().rev() {
+                env.saved_words.push(list);
+                let row =
+                    alloc_tuple_gc(env, &[small(index as u64 + 1), small(busy), small(total)]);
+                list = env.saved_words.pop().unwrap_or(RawWord::nil());
+                list = alloc_cons_gc(env, row, list);
+            }
+            list
+        }
+        _ => return None,
+    })
+}
+
+/// A list of small non-negative integers; only the list cells allocate.
+fn alloc_small_list_gc(env: &mut InterpTurnEnv<'_, '_>, values: &[u64]) -> RawWord {
+    let mut list = RawWord::nil();
+    for &value in values.iter().rev() {
+        let head = RawWord::small(i64::try_from(value).unwrap_or(i64::MAX));
+        list = alloc_cons_gc(env, head, list);
+    }
+    list
+}
+
+/// CPU time this OS process has consumed, in milliseconds, for
+/// `statistics(runtime)`: user plus system time from `/proc/self/stat`,
+/// counted in the kernel's fixed 100 Hz user-visible clock ticks.
+fn process_cpu_ms() -> u64 {
+    let Ok(stat) = std::fs::read_to_string("/proc/self/stat") else {
+        return 0;
+    };
+    let Some((_, fields)) = stat.rsplit_once(')') else {
+        return 0;
+    };
+    let mut fields = fields.split_whitespace().skip(11);
+    let ticks = |field: Option<&str>| field.and_then(|f| f.parse::<u64>().ok()).unwrap_or(0);
+    let user = ticks(fields.next());
+    let system = ticks(fields.next());
+    user.saturating_add(system).saturating_mul(10)
 }
 
 fn eval_code_purge_bif(
@@ -8964,6 +9112,52 @@ fn alloc_flatmap_gc(env: &mut InterpTurnEnv<'_, '_>, pairs: &[(RawWord, RawWord)
         }
         _ => RawWord::nil(),
     }
+}
+
+/// The ERTS alloc_util allocators `system_info(alloc_util_allocators)` names,
+/// in OTP's order.
+const ALLOC_UTIL_ALLOCATORS: [&str; 10] = [
+    "temp_alloc",
+    "sl_alloc",
+    "std_alloc",
+    "ll_alloc",
+    "eheap_alloc",
+    "ets_alloc",
+    "fix_alloc",
+    "literal_alloc",
+    "binary_alloc",
+    "driver_alloc",
+];
+
+/// `system_info({allocator_sizes | allocator, Alloc})`. DREAM allocates
+/// through Rust rather than ERTS alloc_util, so every allocator reports
+/// `false`, the answer OTP gives for a disabled allocator: `false` for a name
+/// and `[{Name, false}]` for a list of names. An unknown name is `badarg`.
+fn allocator_info_gc(
+    env: &mut InterpTurnEnv<'_, '_>,
+    atoms: &AtomTable,
+    alloc: RawWord,
+) -> Option<RawWord> {
+    let known = |word: RawWord| {
+        word.as_atom()
+            .and_then(|a| atoms.resolve(a))
+            .is_some_and(|name| ALLOC_UTIL_ALLOCATORS.contains(&name.as_str()))
+    };
+    if alloc.as_atom().is_some() {
+        return known(alloc).then_some(RawWord::atom(ATOM_FALSE));
+    }
+    let names = unpack_proper_list(env.heap, alloc)?;
+    if !names.iter().all(|&name| known(name)) {
+        return None;
+    }
+    let mut list = RawWord::nil();
+    for &name in names.iter().rev() {
+        env.saved_words.push(list);
+        let row = alloc_tuple_gc(env, &[name, RawWord::atom(ATOM_FALSE)]);
+        list = env.saved_words.pop().unwrap_or(RawWord::nil());
+        list = alloc_cons_gc(env, row, list);
+    }
+    Some(list)
 }
 
 /// `system_info(os_monotonic_time_source | os_system_time_source)`: the

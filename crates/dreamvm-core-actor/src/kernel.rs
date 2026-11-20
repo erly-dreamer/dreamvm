@@ -882,6 +882,173 @@ pub struct SchedulerShardDir {
     has_code_events: AtomicBool,
     code_events: Mutex<Vec<(u8, u32, bool)>>,
     pub doorbell: SchedulerDoorbell,
+    /// Counters `erlang:statistics/1` reads; only this shard's scheduler writes them.
+    pub stats: ShardStatistics,
+}
+
+/// Per-scheduler counters behind `erlang:statistics/1`. The owning scheduler
+/// is the only writer, so updates are plain relaxed stores at turn boundaries.
+#[derive(Debug, Default)]
+pub struct ShardStatistics {
+    reductions: AtomicU64,
+    turns: AtomicU64,
+    queued: AtomicU32,
+    running: AtomicBool,
+    busy_ns: AtomicU64,
+}
+
+impl ShardStatistics {
+    /// Marks a process turn as started with `queued` processes still waiting.
+    #[inline]
+    pub fn begin_turn(&self, queued: usize) {
+        self.queued.store(queued as u32, Ordering::Relaxed);
+        self.running.store(true, Ordering::Relaxed);
+    }
+
+    /// Records a finished turn that consumed `reductions` and left `queued`
+    /// processes waiting; `busy` is its wall time while sampling is on.
+    #[inline]
+    pub fn end_turn(&self, reductions: u32, queued: usize, busy: Option<Duration>) {
+        let total = self.reductions.load(Ordering::Relaxed);
+        self.reductions
+            .store(total.wrapping_add(u64::from(reductions)), Ordering::Relaxed);
+        let turns = self.turns.load(Ordering::Relaxed);
+        self.turns.store(turns.wrapping_add(1), Ordering::Relaxed);
+        self.queued.store(queued as u32, Ordering::Relaxed);
+        self.running.store(false, Ordering::Relaxed);
+        if let Some(busy) = busy {
+            let ns = self.busy_ns.load(Ordering::Relaxed);
+            let add = u64::try_from(busy.as_nanos()).unwrap_or(u64::MAX);
+            self.busy_ns
+                .store(ns.saturating_add(add), Ordering::Relaxed);
+        }
+    }
+
+    /// Records an empty run queue.
+    #[inline]
+    pub fn idle(&self) {
+        self.queued.store(0, Ordering::Relaxed);
+    }
+
+    /// Reductions completed by finished turns on this scheduler.
+    #[must_use]
+    pub fn reductions(&self) -> u64 {
+        self.reductions.load(Ordering::Relaxed)
+    }
+
+    /// Process turns completed on this scheduler.
+    #[must_use]
+    pub fn turns(&self) -> u64 {
+        self.turns.load(Ordering::Relaxed)
+    }
+
+    /// Runnable processes waiting in this scheduler's run queue.
+    #[must_use]
+    pub fn run_queue_length(&self) -> u64 {
+        u64::from(self.queued.load(Ordering::Relaxed))
+    }
+
+    /// Waiting plus currently running processes on this scheduler.
+    #[must_use]
+    pub fn active_tasks(&self) -> u64 {
+        self.run_queue_length() + u64::from(self.running.load(Ordering::Relaxed))
+    }
+
+    /// Wall time spent running process turns since sampling was enabled.
+    #[must_use]
+    pub fn busy_ns(&self) -> u64 {
+        self.busy_ns.load(Ordering::Relaxed)
+    }
+
+    fn reset_busy(&self) {
+        self.busy_ns.store(0, Ordering::Relaxed);
+    }
+}
+
+/// VM-wide state behind `erlang:statistics/1`: the boot instant, the
+/// previous readings the `SinceLastCall` elements subtract, and the
+/// `scheduler_wall_time` system flag.
+#[derive(Debug)]
+pub struct VmStatistics {
+    started: Instant,
+    last_wall_clock_ms: AtomicU64,
+    last_runtime_ms: AtomicU64,
+    last_reductions: AtomicU64,
+    scheduler_wall_time: AtomicBool,
+    wall_time_since: Mutex<Instant>,
+    io_input_bytes: AtomicU64,
+    io_output_bytes: AtomicU64,
+}
+
+impl VmStatistics {
+    fn new() -> Self {
+        let now = Instant::now();
+        Self {
+            started: now,
+            last_wall_clock_ms: AtomicU64::new(0),
+            last_runtime_ms: AtomicU64::new(0),
+            last_reductions: AtomicU64::new(0),
+            scheduler_wall_time: AtomicBool::new(false),
+            wall_time_since: Mutex::new(now),
+            io_input_bytes: AtomicU64::new(0),
+            io_output_bytes: AtomicU64::new(0),
+        }
+    }
+
+    /// Counts `bytes` received from a port, for `statistics(io)`.
+    pub fn record_io_input(&self, bytes: usize) {
+        self.io_input_bytes
+            .fetch_add(bytes as u64, Ordering::Relaxed);
+    }
+
+    /// Counts `bytes` sent to a port, for `statistics(io)`.
+    pub fn record_io_output(&self, bytes: usize) {
+        self.io_output_bytes
+            .fetch_add(bytes as u64, Ordering::Relaxed);
+    }
+
+    /// `{Input, Output}` bytes through ports since boot.
+    #[must_use]
+    pub fn io_bytes(&self) -> (u64, u64) {
+        (
+            self.io_input_bytes.load(Ordering::Relaxed),
+            self.io_output_bytes.load(Ordering::Relaxed),
+        )
+    }
+
+    /// `{Total, SinceLastCall}` for `wall_clock`, in milliseconds since boot.
+    pub fn wall_clock_ms(&self) -> (u64, u64) {
+        let now = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let last = self.last_wall_clock_ms.swap(now, Ordering::Relaxed);
+        (now, now.saturating_sub(last))
+    }
+
+    /// `{Total, SinceLastCall}` for a cumulative reading `now` of `runtime`.
+    pub fn runtime_ms(&self, now: u64) -> (u64, u64) {
+        let last = self.last_runtime_ms.swap(now, Ordering::Relaxed);
+        (now, now.saturating_sub(last))
+    }
+
+    /// `{Total, SinceLastCall}` for a cumulative reading `now` of `reductions`.
+    pub fn reductions(&self, now: u64) -> (u64, u64) {
+        let last = self.last_reductions.swap(now, Ordering::Relaxed);
+        (now, now.saturating_sub(last))
+    }
+
+    /// Whether schedulers sample their busy time for `scheduler_wall_time`.
+    #[inline(always)]
+    pub fn scheduler_wall_time_enabled(&self) -> bool {
+        self.scheduler_wall_time.load(Ordering::Relaxed)
+    }
+
+    /// Wall time since `scheduler_wall_time` was last turned on.
+    pub fn scheduler_wall_time_total_ns(&self) -> u64 {
+        let since = *self
+            .wall_time_since
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        u64::try_from(since.elapsed().as_nanos()).unwrap_or(u64::MAX)
+    }
 }
 
 impl SchedulerShardDir {
@@ -903,6 +1070,7 @@ impl SchedulerShardDir {
             has_code_events: AtomicBool::new(false),
             code_events: Mutex::new(Vec::new()),
             doorbell: SchedulerDoorbell::new(),
+            stats: ShardStatistics::default(),
         }
     }
 
@@ -1477,6 +1645,8 @@ pub struct PidSlotDirectory {
     has_subsystems: AtomicBool,
     subsystems_epoch: AtomicU64,
     subsystems: RwLock<Option<Arc<dyn CoreSubsystemHooks>>>,
+    /// VM-wide `erlang:statistics/1` state.
+    pub statistics: VmStatistics,
 }
 
 impl PidSlotDirectory {
@@ -1513,7 +1683,28 @@ impl PidSlotDirectory {
             has_subsystems: AtomicBool::new(false),
             subsystems_epoch: AtomicU64::new(0),
             subsystems: RwLock::new(None),
+            statistics: VmStatistics::new(),
         })
+    }
+
+    /// `system_flag(scheduler_wall_time, Enabled)`: returns the previous
+    /// value. Turning sampling on restarts every scheduler's measurement.
+    pub fn set_scheduler_wall_time(&self, enabled: bool) -> bool {
+        let previous = self
+            .statistics
+            .scheduler_wall_time
+            .swap(enabled, Ordering::AcqRel);
+        if enabled && !previous {
+            *self
+                .statistics
+                .wall_time_since
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Instant::now();
+            for shard in &self.shards {
+                shard.stats.reset_busy();
+            }
+        }
+        previous
     }
 
     /// Installs or replaces the VM-wide [`CoreSubsystemHooks`] implementation.

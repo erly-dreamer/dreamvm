@@ -1472,6 +1472,7 @@ fn run_os_port_reader_loop(
         match stdout.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
+                trap_host.dir.statistics.record_io_input(n);
                 if driver.closed.load(Ordering::Acquire) {
                     break;
                 }

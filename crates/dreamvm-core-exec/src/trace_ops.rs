@@ -1893,6 +1893,41 @@ fn eval_system_flag(
     };
     let flag_str = flag_w.as_atom().and_then(|id| atoms.resolve(id))?;
     match flag_str.as_str() {
+        "scheduler_wall_time" => {
+            let enabled = if val_w == RawWord::atom(ATOM_TRUE) {
+                true
+            } else if val_w == RawWord::atom(ATOM_FALSE) {
+                false
+            } else {
+                return Some(Err(raise_beam_error(
+                    env,
+                    pc,
+                    reds,
+                    ATOM_ERROR,
+                    RawWord::atom(ATOM_BADARG),
+                )));
+            };
+            let previous = kctx.dir.set_scheduler_wall_time(enabled);
+            Some(Ok(RawWord::atom(if previous {
+                ATOM_TRUE
+            } else {
+                ATOM_FALSE
+            })))
+        }
+        // DREAM runs in `no_time_warp` mode, whose time offset is final from
+        // boot, so finalizing reports `final` as ERTS does in that mode.
+        "time_offset" => {
+            if val_w.as_atom().and_then(|id| atoms.resolve(id)).as_deref() != Some("finalize") {
+                return Some(Err(raise_beam_error(
+                    env,
+                    pc,
+                    reds,
+                    ATOM_ERROR,
+                    RawWord::atom(ATOM_BADARG),
+                )));
+            }
+            Some(Ok(RawWord::atom(atoms.intern("final"))))
+        }
         "reset_seq_trace" => {
             if val_w != RawWord::atom(ATOM_TRUE) {
                 return Some(Err(raise_beam_error(
