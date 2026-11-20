@@ -15,7 +15,7 @@
 use std::time::Duration;
 
 use dreamvm_test::{
-    Atom, Decode, Encode, EvalError, LiveVm, OwnedTerm, Pid, Request, TestVmError, Vm, stub_server,
+    Atom, Decode, Encode, LiveVm, OwnedTerm, Pid, Request, TestVmError, Vm, stub_server,
 };
 
 fn small(value: i64) -> OwnedTerm {
@@ -537,13 +537,11 @@ fn inline_elixir_gen_server_calls_a_native_rust_server() {
     assert_small(&sum, 42);
 }
 
-/// The Elixir boundary, asserted rather than assumed: `defmodule` reaches the
-/// `:elixir` application's `elixir_config` ETS table, which needs the `:elixir`
-/// APPLICATION started -- and this boot profile runs no application controller.
-/// So there is deliberately no `compile_ex`/`load_ex`. When a full-OTP boot
-/// profile lands, this test is the tripwire that says "now you can".
+/// `defmodule` reaches the `:elixir` application's `elixir_config` ETS table,
+/// so it needs the `elixir` application started. `LiveVm::with_elixir` starts
+/// it, and a module defined from source is then callable like any other.
 #[test]
-fn elixir_module_definition_needs_an_application_controller() {
+fn elixir_module_definition_runs_with_the_elixir_application_started() {
     let vm = match LiveVm::with_elixir() {
         Ok(vm) => vm,
         Err(TestVmError::NoOtpRoot) | Err(TestVmError::NoElixirRoot) => {
@@ -553,39 +551,13 @@ fn elixir_module_definition_needs_an_application_controller() {
         Err(e) => panic!("{e}"),
     };
 
-    let err = vm
-        .eval_ex(
-            "defmodule Probe do\n  def go, do: :ok\nend",
-            Duration::from_secs(2),
-        )
-        .expect_err("defmodule needs the :elixir application started");
-    let TestVmError::Eval(EvalError::Raised { reason, .. }) = &err else {
-        panic!("expected a raised BEAM exception, got: {err:?}");
-    };
-    assert_eq!(reason.decode::<Atom>().unwrap().as_str(), "badarg");
-
-    // The structured eval error carries no stacktrace, so catch the same
-    // failure in Erlang to inspect the frames OTP recorded.
-    let caught = vm
-        .eval_erl_with(
-            "try 'Elixir.Code':eval_string(Src, []) \
-             catch Class:Reason:Stack -> {Class, Reason, Stack} end.",
-            &[(
-                "Src",
-                OwnedTerm::encode(&"defmodule Probe do\n  def go, do: :ok\nend".to_owned())
-                    .unwrap(),
-            )],
-            Duration::from_secs(5),
-        )
-        .expect("the caught failure is a value");
-    let (class, reason, stack): (Atom, Atom, Vec<OwnedTerm>) = caught
-        .decode()
-        .unwrap_or_else(|_| panic!("expected {{Class, Reason, Stack}}, got {caught:?}"));
-    assert_eq!((class.as_str(), reason.as_str()), ("error", "badarg"));
-    assert!(
-        stack.iter().any(|frame| frame
-            .decode::<(Atom, OwnedTerm, OwnedTerm, OwnedTerm)>()
-            .is_ok_and(|(module, _, _, _)| module.as_str() == "elixir_config")),
-        "expected the stacktrace to identify the missing elixir_config table: {stack:?}"
-    );
+    vm.eval_ex(
+        "defmodule Probe do\n  def go, do: :ok\nend",
+        Duration::from_secs(10),
+    )
+    .expect("defmodule with the elixir application started");
+    let result = vm
+        .eval_ex("Probe.go()", Duration::from_secs(2))
+        .expect("the defined module is callable");
+    assert_eq!(result.decode::<Atom>().unwrap().as_str(), "ok");
 }

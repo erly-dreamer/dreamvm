@@ -127,8 +127,8 @@
 //! explicitly. The `with_elixir` constructors also use `DREAM_ELIXIR_ROOT` or
 //! `elixir` on `PATH`; [`Vm::with_elixir_roots`] and
 //! [`LiveVm::with_elixir_roots`] accept both installations explicitly. These
-//! modes make modules available but do not boot the OTP application controller
-//! or supervision trees.
+//! modes make modules available; [`Vm::start_application`] starts an
+//! application at boot, and the `LiveVm` Elixir constructors start `elixir`.
 //!
 //! Call deadlines are cooperative. A native operation that blocks inside one
 //! scheduler slot cannot be preempted; keep a test-runner timeout as a final
@@ -364,6 +364,7 @@ impl From<BootError> for TestVmError {
 pub struct Vm {
     modules: Vec<Vec<u8>>,
     library_dirs: Vec<PathBuf>,
+    applications: Vec<String>,
 }
 
 impl Vm {
@@ -419,6 +420,7 @@ impl Vm {
         Ok(Self {
             modules: Vec::new(),
             library_dirs: vec![otp_lib],
+            applications: Vec::new(),
         })
     }
 
@@ -447,8 +449,8 @@ impl Vm {
     /// lookup, or subprocesses are used. This keeps the selected toolchain
     /// stable when tests run in parallel or under a build-system sandbox.
     ///
-    /// This configures module resolution only. It does not start the
-    /// application controller or the `:elixir` application.
+    /// This configures module resolution only. Add
+    /// [`Vm::start_application`]`("elixir")` to define modules from source.
     ///
     /// # Examples
     ///
@@ -506,6 +508,20 @@ impl Vm {
             .map_err(|error| TestVmError::BeamLoad(format!("{error:?}")))?;
         self.modules.push(bytes.to_vec());
         Ok(())
+    }
+
+    /// Start `application` and its dependencies when the runtime boots, as
+    /// `application:ensure_all_started/1` does.
+    ///
+    /// The application must be on the code path. [`LiveVm::with_elixir`]
+    /// uses this to start `elixir`, which `defmodule` needs.
+    #[must_use]
+    pub fn start_application(mut self, application: impl Into<String>) -> Self {
+        let application = application.into();
+        if !self.applications.contains(&application) {
+            self.applications.push(application);
+        }
+        self
     }
 
     /// Decode a call result as a Rust value.
@@ -693,10 +709,10 @@ impl Vm {
     /// # Limitations
     ///
     /// Calls, bindings, interpolation, and other expressions work. Module
-    /// definitions do not: `defmodule` and `Code.compile_string/1` require the
-    /// `elixir_config` ETS table created when the `:elixir` application starts,
-    /// while this constructor only configures a code path. There is therefore
-    /// no Elixir equivalent of [`Vm::load_erl`].
+    /// definitions with `defmodule` and `Code.compile_string/1` need the
+    /// `elixir` application started, through [`Vm::start_application`] or
+    /// [`LiveVm::with_elixir`]. A stateless `Vm` starts a fresh runtime per
+    /// call, so a module defined in one call is gone by the next.
     ///
     /// # Errors
     ///
@@ -731,7 +747,7 @@ impl Vm {
         for bytes in &self.modules {
             config = config.with_beam_bytes(bytes.clone());
         }
-        config
+        config.start_applications(&self.applications)
     }
 
     /// Run `f` against a fresh runtime, then stop the runtime.

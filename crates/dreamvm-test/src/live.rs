@@ -89,16 +89,17 @@ impl LiveVm {
     }
 
     /// Start a persistent VM whose code path resolves installed OTP and Elixir
-    /// modules.
+    /// modules, with the `elixir` application started so `defmodule` works.
     ///
     /// # Errors
     ///
     /// As [`Vm::with_elixir`] and [`LiveVm::start`].
     pub fn with_elixir() -> Result<Self, TestVmError> {
-        Self::start(Vm::with_elixir()?)
+        Self::start(Vm::with_elixir()?.start_application("elixir"))
     }
 
-    /// Start a persistent VM over explicit OTP and Elixir installation roots.
+    /// Start a persistent VM over explicit OTP and Elixir installation roots,
+    /// with the `elixir` application started.
     ///
     /// # Errors
     ///
@@ -107,7 +108,7 @@ impl LiveVm {
         otp_root: impl AsRef<Path>,
         elixir_root: impl AsRef<Path>,
     ) -> Result<Self, TestVmError> {
-        Self::start(Vm::with_elixir_roots(otp_root, elixir_root)?)
+        Self::start(Vm::with_elixir_roots(otp_root, elixir_root)?.start_application("elixir"))
     }
 
     /// Start a persistent VM with the modules and code path configured on `vm`.

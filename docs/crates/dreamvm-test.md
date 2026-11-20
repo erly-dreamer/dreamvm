@@ -130,15 +130,18 @@ constructors do not read environment variables, search `PATH`, or start a
 toolchain subprocess, so separate tests can select different installations
 without changing process-wide state.
 
-These constructors configure module resolution. They do not execute a boot
-script, start the application controller, or start kernel and stdlib
-supervision trees. A test that expects a server to be running must start that
-server itself.
+These constructors configure module resolution; they start no application.
+`Vm::start_application(name)` starts an application and its dependencies when
+the runtime boots, as `application:ensure_all_started/1` does. A test that
+expects another server to be running must start that server itself.
 
-The Elixir code-path mode can evaluate expressions through
-`Code.eval_string/2`. It cannot define modules because `defmodule` depends on
-the `elixir_config` ETS table created when the `:elixir` application starts.
-There is no `load_ex` helper until the test facade has a booted-Elixir mode.
+`LiveVm::with_elixir` and `with_elixir_roots` start the `elixir` application,
+so `eval_ex` can define modules with `defmodule` and later calls reach them.
+The stateless `Vm::with_elixir` evaluates expressions through
+`Code.eval_string/2` but defines no modules unless it is given
+`.start_application("elixir")`, because `defmodule` needs the `elixir_config`
+table that application creates. There is no `load_ex` helper; define a module
+with `eval_ex` on a `LiveVm`.
 
 ## Inline source and committed fixtures
 
