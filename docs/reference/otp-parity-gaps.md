@@ -90,8 +90,7 @@ each row; where one already exists it is named.
 
 | Functions | State needed | Existing differential |
 |---|---|---|
-| `external_size/2` and `term_to_binary/2` with `local` | OTP's local form writes `[local]` pids, ports and references with a `NIL` node and creation 0; DREAM still writes the node name, so those sizes and bytes differ | `dream_external_size_diff`, `dream_local_ext_diff` |
-| `term_to_iovec/1,2` | segments that share a large binary's backing instead of copying it | `dream_local_ext_diff` |
+| `term_to_iovec/1,2` segmentation | OTP also returns a binary of 64 bytes or more, when byte-aligned, as its own segment that shares the source's backing; DREAM returns one segment holding the whole encoding. The concatenation is identical. The scattered `local` hash differs from the flat one in OTP only | `dream_local_ext_diff` (its segment-size rows) |
 | `system_flag/2` for flags OTP accepts that DREAM has not implemented (`multi_scheduling`, `max_heap_size`, `scheduler_wall_time`, `dirty_cpu_schedulers_online`, `microstate_accounting`, and others) | each flag's scheduler or allocator state | |
 | `setnode/2` | making the node alive at runtime (`net_kernel` start), which the distribution bring-up owns | `dream_node_introspection_diff` |
 | `match_spec_test/3` | the ETS and trace match-spec linter with OTP's warning and error text, and the trace-spec runner | `dream_ets_match_spec_nesting_diff` |

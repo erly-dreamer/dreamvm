@@ -56,6 +56,7 @@ const BIF_SLOT_ERL_T2B: usize = 0x7FFF_0001;
 const BIF_SLOT_ERL_B2T: usize = 0x7FFF_0002;
 const BIF_SLOT_ERL_BIN2ATOM: usize = 0x7FFF_0003;
 const BIF_SLOT_ERL_EXTSIZE: usize = 0x7FFF_0004;
+const BIF_SLOT_ERL_T2IOV: usize = 0x7FFF_0005;
 
 #[inline(always)]
 fn is_erlang_atom(atoms: &AtomTable, atom_id: u32) -> bool {
@@ -85,6 +86,7 @@ fn resolve_special_bif_slot(
             && let Some(Some(special)) = atoms.with_str(fun_atom, |fname| match (fname, arity) {
                 ("term_to_binary", 1 | 2) => Some(BIF_SLOT_ERL_T2B),
                 ("external_size", 1 | 2) => Some(BIF_SLOT_ERL_EXTSIZE),
+                ("term_to_iovec", 1 | 2) => Some(BIF_SLOT_ERL_T2IOV),
                 ("binary_to_term", 1 | 2) => Some(BIF_SLOT_ERL_B2T),
                 ("binary_to_atom" | "binary_to_existing_atom", 1) => Some(BIF_SLOT_ERL_BIN2ATOM),
                 _ => None,
@@ -1272,6 +1274,10 @@ pub fn try_eval_core_bif_ic(
     match slot {
         BIF_SLOT_ERL_T2B => Some(
             eval_term_to_binary_with_funs(env, atoms, arity, args_raw)
+                .map_err(|(e, c)| CoreBifFailure::Fast(e, c)),
+        ),
+        BIF_SLOT_ERL_T2IOV => Some(
+            eval_term_to_iovec(env, atoms, arity, args_raw)
                 .map_err(|(e, c)| CoreBifFailure::Fast(e, c)),
         ),
         BIF_SLOT_ERL_EXTSIZE => Some(
@@ -6386,6 +6392,19 @@ fn eval_external_size(
         .filter(|size| *size <= dreamvm_core_word::SMALL_MAX)
         .map(RawWord::small)
         .ok_or((BifErr::SystemLimit, RawWord::nil()))
+}
+
+/// `erlang:term_to_iovec/1,2`: the encoding as an iovec, here always one
+/// segment. OTP also splits out large binaries so the iovec shares their
+/// backing; the concatenation of the segments is the same either way.
+fn eval_term_to_iovec(
+    env: &mut InterpTurnEnv<'_, '_>,
+    atoms: &AtomTable,
+    arity: u8,
+    args_raw: &[RawWord],
+) -> Result<RawWord, (BifErr, RawWord)> {
+    let encoded = eval_term_to_binary_with_funs(env, atoms, arity, args_raw)?;
+    Ok(alloc_cons_gc(env, encoded, RawWord::nil()))
 }
 
 fn eval_term_to_binary_with_funs(

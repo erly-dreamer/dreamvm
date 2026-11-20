@@ -183,6 +183,24 @@ const PROBE_BODY: &str = r##"
            port_close(P),
            Sizes
        end)),
+    %% term_to_iovec/1,2: the segments concatenate to term_to_binary's result
+    Pr("term_to_iovec_concatenation",
+       Try(fun() ->
+           Terms = [a, {1, "two", 3.0, #{k => <<"v">>}}, lists:seq(1, 100), make_ref(), self(),
+                    <<"small">>, binary:copy(<<"x">>, 1000)],
+           [begin
+                IoV = erlang:term_to_iovec(T),
+                {is_list(IoV), lists:all(fun is_binary/1, IoV), IoV =/= [],
+                 iolist_to_binary(IoV) =:= term_to_binary(T),
+                 iolist_to_binary(erlang:term_to_iovec(T, [{compressed, 3}])) =:=
+                     term_to_binary(T, [{compressed, 3}]),
+                 binary_to_term(iolist_to_binary(erlang:term_to_iovec(T, [local]))) =:= T}
+            end || T <- Terms]
+       end)),
+    [Pr("term_to_iovec_bad_" ++ Tag, Try(fun() -> erlang:term_to_iovec(a, Opts) end))
+     || {Tag, Opts} <- [{"atom", [bogus]}, {"iovec", [iovec]}, {"level", [{compressed, 10}]},
+                        {"version", [{minor_version, 3}]}, {"improper", [compressed | x]},
+                        {"local_det", [local, deterministic]}]],
     %% system_flag/2: an argument OTP rejects is badarg, not an undefined function
     Pr("system_flag_ref", Try(fun() -> erlang:system_flag(make_ref(), 1) end)),
     Pr("system_flag_unknown", Try(fun() -> erlang:system_flag(no_such_flag, 1) end)),
