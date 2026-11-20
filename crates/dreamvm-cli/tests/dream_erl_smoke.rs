@@ -78,6 +78,24 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+/// `Erlang/OTP <release> [erts-<version>]`, the start of the pinned OTP's
+/// `erlang:system_info(system_version)` banner.
+fn otp_banner_prefix(otp_root: &std::path::Path) -> String {
+    let out = Command::new(support::tool_bin(otp_root, "erl"))
+        .args([
+            "-noshell",
+            "-eval",
+            "io:format(\"~s\", [erlang:system_info(system_version)]), halt().",
+        ])
+        .output()
+        .expect("run OTP erl for its banner");
+    let version = String::from_utf8_lossy(&out.stdout).into_owned();
+    let end = version
+        .find(']')
+        .unwrap_or_else(|| panic!("OTP banner has no [erts-...] field: {version:?}"));
+    version[..=end].to_owned()
+}
+
 /// Enumerate every `lib/*/ebin` directory under the OTP install.
 fn collect_otp_ebin_dirs(otp_root: &std::path::Path) -> Vec<PathBuf> {
     let Ok(read) = std::fs::read_dir(otp_root.join("lib")) else {
@@ -234,19 +252,17 @@ fn dream_erl_evaluates_one_plus_one() {
 /// DREAM-identifying line reaches the output. Shell mode demotes the CLI's
 /// daemon banners to tracing, so the line this catches is one of:
 ///
-/// - the kept shell banner: the slogan `erlang:system_info(system_version)`
-///   ("DREAM x.y.z -- BEAM-compatible VM (OTP-x.y.z compatible)") printed by
-///   OTP's `user_drv:init_shell/2` -- the same machinery real `erl` uses for
-///   its `Erlang/OTP ...` banner; or
-/// - in an environment with no OTP install to discover, the loud
-///   "dreamvm daemon: interactive shell: no OTP installation found" failure
-///   note (error paths stay on stderr in both modes).
-///
-/// Either way a `dreamvm erl` boot identifies itself; a regression where the
-/// boot dies silently before both points is caught here.
+/// The banner is `erlang:system_info(system_version)`, printed by OTP's
+/// `user_drv:init_shell/2` exactly as real `erl` prints it. Its
+/// `Erlang/OTP <release> [erts-<version>]` prefix is compared with the pinned
+/// OTP's own; the flags after it describe the host (scheduler counts, JIT).
 #[test]
 #[ignore = "daemon-spawn; flakes under parallel cargo load; run via `cargo test -- --ignored` or `just acceptance`"]
-fn dream_erl_prints_dream_banner_on_boot() {
+fn dream_erl_prints_otp_banner_on_boot() {
+    let Some(otp_root) = otp_root() else {
+        return;
+    };
+    let banner = otp_banner_prefix(&otp_root);
     let bin = std::path::PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
     assert!(bin.is_file(), "binary missing: {}", bin.display());
 
@@ -263,7 +279,7 @@ fn dream_erl_prints_dream_banner_on_boot() {
         {
             let guard = buf.lock().unwrap();
             let text = std::str::from_utf8(&guard).unwrap_or("");
-            if text.contains("DREAM") || text.contains("dreamvm") {
+            if text.contains(&banner) {
                 saw_banner = true;
                 break;
             }
@@ -281,12 +297,15 @@ fn dream_erl_prints_dream_banner_on_boot() {
 
     let final_buf = buf.lock().unwrap().clone();
     let dump = String::from_utf8_lossy(&final_buf);
-    assert!(saw_banner, "expected DREAM banner on boot; got:\n{dump}");
+    assert!(
+        saw_banner,
+        "expected OTP's banner `{banner}` on boot; got:\n{dump}"
+    );
 }
 
-/// Shell-mode boots keep the tty as clean as OTP's `erl`: the kept banner is
-/// the system_version slogan ("DREAM x.y.z -- BEAM-compatible VM (OTP-x.y.z
-/// compatible)", printed by `user_drv:init_shell/2`), and none of the daemon's
+/// Shell-mode boots keep the tty as clean as OTP's `erl`: the only banner is
+/// OTP's `system_version` line (printed by `user_drv:init_shell/2`), and none
+/// of the daemon's
 /// operator-facing chatter -- code-path counts, lazy-load notes, app-start
 /// progress, the non-distributed note, halt/shutdown notices -- reaches the
 /// terminal. Those lines are demoted to `tracing` in shell mode (recoverable
@@ -320,19 +339,17 @@ fn dream_erl_shell_boot_is_free_of_daemon_chatter() {
     let (mut child, buf, drain_handles) =
         spawn_dreamvm_cli(&bin, &args).expect("failed to spawn dreamvm-cli");
 
-    // Wait for the kept banner (the slogan) instead of a fixed boot sleep, so
-    // the chatter assertions below run against a boot that actually reached
-    // the shell. Same 20s ceiling as the banner probe.
+    // Wait for OTP's banner instead of a fixed boot sleep, so the chatter
+    // assertions below run against a boot that actually reached the shell.
+    // Same 20s ceiling as the banner probe.
+    let banner = otp_banner_prefix(&otp_root);
     let banner_deadline = Instant::now() + Duration::from_secs(20);
     let mut saw_banner = false;
     while Instant::now() < banner_deadline {
         {
             let guard = buf.lock().unwrap();
             let text = String::from_utf8_lossy(&guard);
-            // "compatible)" is the slogan's distinctive tail; the daemon-mode
-            // banner ends in "TLS set)" so a demotion regression cannot
-            // satisfy this wait by accident.
-            if text.contains("BEAM-compatible VM (OTP-") && text.contains("compatible)") {
+            if text.contains(&banner) {
                 saw_banner = true;
                 break;
             }
@@ -360,7 +377,7 @@ fn dream_erl_shell_boot_is_free_of_daemon_chatter() {
     let dump = String::from_utf8_lossy(&final_buf);
     assert!(
         saw_banner,
-        "expected the kept shell banner (system_version slogan) on boot; got:\n{dump}"
+        "expected OTP's banner `{banner}` on boot; got:\n{dump}"
     );
     assert!(
         !dump.contains("dreamvm daemon:"),
@@ -432,15 +449,16 @@ fn dream_erl_node_terminated_is_not_printed_in_shell_mode() {
     let (mut child, buf, drain_handles) =
         spawn_dreamvm_cli(&bin, &args).expect("failed to spawn dreamvm-cli");
 
-    // Wait for the kept banner (system_version slogan) so we know we reached
-    // a live shell before sending q().
+    // Wait for OTP's banner so we know we reached a live shell before
+    // sending q().
+    let banner = otp_banner_prefix(&otp_root);
     let banner_deadline = Instant::now() + Duration::from_secs(20);
     let mut saw_banner = false;
     while Instant::now() < banner_deadline {
         {
             let guard = buf.lock().unwrap();
             let text = String::from_utf8_lossy(&guard);
-            if text.contains("BEAM-compatible VM (OTP-") && text.contains("compatible)") {
+            if text.contains(&banner) {
                 saw_banner = true;
                 break;
             }
@@ -544,6 +562,10 @@ fn dream_erl_zero_config_evaluates_one_plus_one() {
 /// external signal arrived -- the REPL printed "halt requested" and
 /// hung. This test pins the contract: after `q().`, the process exits
 /// 0 on its own.
+///
+/// Known red: the exit is right, but the `ok` OTP prints before halting is
+/// lost, like other output written just before `init:stop/0`. That belongs to
+/// the cutover to OTP's own `init:boot/1` and `init:stop/0`.
 #[test]
 #[ignore = "daemon-spawn; flakes under parallel cargo load; run via `cargo test -- --ignored` or `just acceptance`"]
 fn dream_erl_exits_zero_on_q() {
