@@ -526,11 +526,14 @@ impl ReadyWait<'_, '_> {
     }
 }
 
+/// A child's one-shot init result: ready, or the exit it failed with.
+type InitResult = Result<(), FiberExit>;
+
 #[derive(Clone)]
-struct InitGate(Arc<Mutex<Option<ReadySender<Result<(), FiberExit>>>>>);
+struct InitGate(Arc<Mutex<Option<ReadySender<InitResult>>>>);
 
 impl InitGate {
-    fn new(wake: Option<(Node, RawWord)>) -> (Self, mpsc::Receiver<Result<(), FiberExit>>) {
+    fn new(wake: Option<(Node, RawWord)>) -> (Self, mpsc::Receiver<InitResult>) {
         let (sender, rx) = ReadySender::channel(wake);
         (Self(Arc::new(Mutex::new(Some(sender)))), rx)
     }
@@ -547,7 +550,7 @@ impl InitGate {
         self.finish(Err(err));
     }
 
-    fn finish(&self, result: Result<(), FiberExit>) {
+    fn finish(&self, result: InitResult) {
         let sender = self
             .0
             .lock()
