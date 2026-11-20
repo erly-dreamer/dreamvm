@@ -1599,7 +1599,11 @@ pub fn run_turn_with_kernel(
                 match emit_beam_send(env, kctx.as_deref_mut(), dst_pid, msg) {
                     Ok(()) => {
                         env.regs[0] = msg;
-                        reds = reds.saturating_sub(1);
+                        // A process recording its calls (`save_calls`) enters `send`
+                        // like any saved call, with no entry reduction (as OTP does).
+                        if !crate::beam_ops::records_calls(env) {
+                            reds = reds.saturating_sub(1);
+                        }
                         pc += 1;
                     }
                     Err(ERR_PORT_BUSY_PARK) => return park_on_busy_port(env, pc, reds),

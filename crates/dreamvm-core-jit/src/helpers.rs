@@ -771,7 +771,7 @@ pub extern "C" fn rt_call_ext(
             .exec
             .cold_suspended
             .as_ref()
-            .is_none_or(|c| c.max_heap.size == 0)
+            .is_none_or(|c| c.max_heap.size == 0 && c.save_calls == 0)
         && let Some(&ext) = ctx.rust_env.module.ext_calls.get(ext_idx)
         && ext.arity <= 6
         && let Some(bic) = ctx.rust_env.module.bif_ics.get(ext.bif_ic_idx as usize)
@@ -1537,7 +1537,15 @@ pub extern "C" fn rt_exec_complex(
                 match emit_beam_send(env, kctx, dst_pid, msg) {
                     Ok(()) => {
                         env.regs[0] = msg;
-                        *env.reductions_left = reds.saturating_sub(1);
+                        // A process recording its calls enters `send` with no entry
+                        // reduction, as in the interpreter.
+                        let recording = env
+                            .cold_suspended
+                            .as_ref()
+                            .is_some_and(|cold| cold.save_calls > 0);
+                        if !recording {
+                            *env.reductions_left = reds.saturating_sub(1);
+                        }
                         Ok(pc + 1)
                     }
                     Err(ERR_PORT_BUSY_PARK) => Err(park_on_busy_port(env, pc, reds)),

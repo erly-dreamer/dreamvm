@@ -3032,6 +3032,16 @@ fn exec_call_fun_impl<'code>(
                 payload: dreamvm_core_code::pack_autoload_trap_payload(mod_atom),
             });
         }
+        // A fun naming `erlang:apply/2,3` runs `erlang.erl`'s wrapper, whose own `apply`
+        // charges a reduction. Only OTP's `apply` instruction unwraps `erlang:apply/3` for
+        // free (`apply` in `beam_common.c`).
+        if env
+            .atoms
+            .is_some_and(|atoms| mod_atom == ATOM_ERLANG && atoms.eq_str(fun_atom, "apply"))
+            && matches!(call_arity, 2 | 3)
+        {
+            *reds = reds.saturating_sub(1);
+        }
         let saved_n = (call_arity as usize).max(4);
         let prev_regs = ArgRegs::copy_of(&env.regs[..saved_n]);
         let saved_tail = tail_dealloc.map(|drop_w| {
@@ -3311,12 +3321,20 @@ pub fn dispatch_mfa_dynamic_with_kernel<'code>(
     // A BIF reached through a fun, `apply` or an export pays no entry reduction in OTP;
     // only a direct `call_ext` to an ordinary BIF does. The BIF dispatch charges that
     // entry, so refund it here.
-    if pays_no_indirect_entry(env.atoms, mod_atom, fun_atom, arity) {
+    if !records_calls(env) && pays_no_indirect_entry(env.atoms, mod_atom, fun_atom, arity) {
         *reds = reds.saturating_add(1);
     }
     dispatch_mfa_with_ic_kernel(
         env, pc, reds, mod_atom, fun_atom, arity, is_tail, None, kctx,
     )
+}
+
+/// Whether the process records its calls (`process_flag(save_calls, N)` with `N > 0`).
+#[inline]
+pub(crate) fn records_calls(env: &InterpTurnEnv<'_, '_>) -> bool {
+    env.cold_suspended
+        .as_ref()
+        .is_some_and(|cold| cold.save_calls > 0)
 }
 
 /// Whether a call reaching `M:F/A` indirectly owes a refund of the entry reduction the
@@ -3534,6 +3552,12 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
     mut kctx: Option<&mut KernelTurnCtx<'_>>,
 ) -> Result<Option<usize>, TurnOutcome> {
     let arity_u = arity as usize;
+    // A process recording its calls (`process_flag(save_calls, N)`) enters every
+    // ordinary BIF through its export, which charges no entry reduction, even from a
+    // direct `call_ext`.
+    if records_calls(env) && pays_no_indirect_entry(env.atoms, mod_atom, fun_atom, arity) {
+        *reds = reds.saturating_add(1);
+    }
 
     // A traced BIF reports its call at its export entry, before its body runs, as
     // OTP's export breakpoint does. Its `return_from` fires in `finish_bif_call_return`.
