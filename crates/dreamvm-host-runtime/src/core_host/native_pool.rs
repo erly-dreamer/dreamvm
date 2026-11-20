@@ -1246,9 +1246,10 @@ impl NativeActorPool {
                             .earliest_active_deadline()
                             .map(|d| d.saturating_sub(now_ms).clamp(1, 5))
                             .unwrap_or(5);
-                        dir_c.shards[i]
-                            .doorbell
-                            .park_timeout(Duration::from_millis(wait_ms));
+                        dir_c.shards[i].park(
+                            Duration::from_millis(wait_ms),
+                            dir_c.statistics.msacc_enabled(),
+                        );
                     }
                     shard.slots.clear();
                 })

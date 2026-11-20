@@ -2984,9 +2984,38 @@ fn eval_system_flag(
                 env, atoms, prev,
             )))
         }
-        // The two OTP flags DREAM has not implemented fall through to the
+        // `true` and `false` return the previous state and `reset` the
+        // current one (`erl_msacc.c`); any other value is `badarg`.
+        "microstate_accounting" => {
+            let previous = if val_w == RawWord::atom(ATOM_TRUE) {
+                kctx.dir.set_microstate_accounting(true)
+            } else if val_w == RawWord::atom(ATOM_FALSE) {
+                kctx.dir.set_microstate_accounting(false)
+            } else if val_w == RawWord::atom(atoms.intern("reset")) {
+                kctx.dir.reset_microstate_accounting()
+            } else {
+                let args = [flag_w, val_w];
+                return Some(Err(crate::beam_ops::raise_bif_error_with_info(
+                    env,
+                    pc,
+                    reds,
+                    RawWord::atom(ATOM_BADARG),
+                    atoms.intern("erlang"),
+                    atoms.intern("system_flag"),
+                    &args,
+                    Some("erl_erts_errors"),
+                    None,
+                )));
+            };
+            Some(Ok(RawWord::atom(if previous {
+                ATOM_TRUE
+            } else {
+                ATOM_FALSE
+            })))
+        }
+        // The one OTP flag DREAM has not implemented falls through to the
         // stub, which is a gap.
-        "microstate_accounting" | "trace_control_word" => None,
+        "trace_control_word" => None,
         _ => badopt(env),
     }
 }

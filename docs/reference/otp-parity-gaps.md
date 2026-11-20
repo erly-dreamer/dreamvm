@@ -142,7 +142,8 @@ each row; where one already exists it is named.
 | Functions | State needed | Existing differential |
 |---|---|---|
 | `term_to_iovec/1,2` segmentation | OTP also returns a binary of 64 bytes or more, when byte-aligned, as its own segment that shares the source's backing; DREAM returns one segment holding the whole encoding. The concatenation is identical. The scattered `local` hash differs from the flat one in OTP only | `dream_local_ext_diff` (its segment-size rows) |
-| `system_flag/2` for `microstate_accounting` and `trace_control_word` | microstate accounting and the trace control word | `dream_system_flag_surface_diff` covers the other flags |
+| `system_flag/2` for `trace_control_word` | the trace control word | `dream_system_flag_surface_diff` covers the other flags |
+| `setnode/2` | making the node alive at runtime (`net_kernel` start), which the distribution bring-up owns | `dream_node_introspection_diff` |
 | `match_spec_test/3` | the ETS and trace match-spec linter with OTP's warning and error text, and the trace-spec runner | `dream_ets_match_spec_nesting_diff` |
 
 `list_to_port/1` and `list_to_ref/1` accept the strings that `port_to_list/1`
@@ -299,6 +300,16 @@ Not parity gaps, but durable ownership boundaries:
   `erts_alloc` answers `notsup` for every OTP allocator, OTP's answer for a
   disabled one, because DREAM runs none of them; OTP can answer `ok` for an
   enabled allocator's `sbct`.
+
+- **Microstate accounting measures three states on scheduler threads.**
+  `erlang:system_flag(microstate_accounting, true | false | reset)` returns
+  what OTP returns, and `erlang:statistics(microstate_accounting)` returns one
+  map per thread with OTP's seven states, in nanoseconds. DREAM times
+  `emulator` (a process turn, less its garbage collections), `gc`, and `sleep`
+  (a scheduler parked waiting for work). It does not track `aux`, `check_io`,
+  `other`, or `port`, which always report 0, so time between turns is not
+  counted. Only `scheduler` threads are listed: DREAM runs no separate poll,
+  aux, async, or dirty scheduler threads to account for.
 
 - **OS signals in an embedded VM.** One VM per OS process owns the signal
   dispositions. In a VM that does not own them, `os:set_signal/2` answers

@@ -2,7 +2,8 @@
 //! on two schedulers: `multi_scheduling` blocks and their release on exit,
 //! `dirty_cpu_schedulers_online` and its scaling with `schedulers_online`,
 //! `outstanding_system_requests_limit`, `scheduler_bind_type` with its logged
-//! warning, `erts_alloc`, and `badopt` for unknown flags.
+//! warning, `erts_alloc`, `microstate_accounting` with its statistics, and
+//! `badopt` for unknown flags.
 
 mod support;
 
@@ -95,6 +96,11 @@ fn scheduler_bind_type_matches_otp() {
 #[test]
 fn erts_alloc_answers_like_an_otp_without_the_allocator() {
     compare_entry("erts_alloc");
+}
+
+#[test]
+fn microstate_accounting_flags_and_statistics_match_otp() {
+    compare_entry("microstate_accounting");
 }
 
 #[test]

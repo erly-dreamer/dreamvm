@@ -1303,15 +1303,6 @@ fn impl_erlang_system_flag_2<'call>(
             }
             call.return_atom_str("false")
         }
-        "microstate_accounting" => {
-            let Some(b) = args.get(1).and_then(|t| t.as_atom_str()) else {
-                return call.raise(CompatExceptionSpec::Badarg);
-            };
-            if !matches!(b.as_str(), "true" | "false" | "reset") {
-                return call.raise(CompatExceptionSpec::Badarg);
-            }
-            call.return_atom_str("false")
-        }
         "sequential_tracer" => {
             let Some(arg1) = args.get(1) else {
                 return call.raise(CompatExceptionSpec::Badarg);

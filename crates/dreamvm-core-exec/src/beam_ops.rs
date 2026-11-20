@@ -8091,6 +8091,40 @@ fn statistics_from_kernel(
             }
             list
         }
+        // One map per scheduler thread, whether accounting is on or off, with
+        // OTP's default state set (`erl_msacc.h`). DREAM measures `emulator`,
+        // `gc`, and `sleep`; the other states stay 0.
+        "microstate_accounting" => {
+            let atom = |name: &str| RawWord::atom(atoms.intern(name));
+            let mut list = RawWord::nil();
+            for (index, shard) in shards.iter().enumerate().rev() {
+                let (emulator, gc, sleep) = shard.stats.msacc_ns();
+                env.saved_words.push(list);
+                let counters = alloc_flatmap_gc(
+                    env,
+                    &[
+                        (atom("aux"), small(0)),
+                        (atom("check_io"), small(0)),
+                        (atom("emulator"), small(emulator)),
+                        (atom("gc"), small(gc)),
+                        (atom("other"), small(0)),
+                        (atom("port"), small(0)),
+                        (atom("sleep"), small(sleep)),
+                    ],
+                );
+                let thread = alloc_flatmap_gc(
+                    env,
+                    &[
+                        (atom("counters"), counters),
+                        (atom("id"), small(index as u64 + 1)),
+                        (atom("type"), atom("scheduler")),
+                    ],
+                );
+                list = env.saved_words.pop().unwrap_or(RawWord::nil());
+                list = alloc_cons_gc(env, thread, list);
+            }
+            list
+        }
         _ => return None,
     })
 }

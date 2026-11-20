@@ -5,10 +5,12 @@
 %% OTP source: bif.c system_flag_2; erl_process.c erts_block_multi_scheduling,
 %% erts_multi_scheduling_blockers, and erts_set_schedulers_online (dirty CPU
 %% scaling); beam_bif_load.c erts_set_outstanding_system_requests_limit;
-%% erl_cpu_topology.c erts_bind_schedulers; erl_alloc.c erts_alloc_set_dyn_param.
+%% erl_cpu_topology.c erts_bind_schedulers; erl_alloc.c erts_alloc_set_dyn_param;
+%% erl_msacc.c erts_msacc_request.
 -module(system_flag_surface).
 -export([run/1, multi_scheduling/0, dirty_cpu/0, requests_limit/0,
-         bind_type/0, erts_alloc/0, unknown/0, log/2]).
+         bind_type/0, erts_alloc/0, microstate_accounting/0, unknown/0,
+         log/2]).
 
 run(Entry) -> ?MODULE:Entry().
 
@@ -112,6 +114,37 @@ erts_alloc() ->
      t(fun() -> erlang:system_flag(erts_alloc, {ets_alloc, sbct, x}) end),
      t(fun() -> erlang:system_flag(erts_alloc, {ets_alloc, sbct}) end),
      t(fun() -> erlang:system_flag(erts_alloc, ets_alloc) end)].
+
+%% `true` and `false` return the previous state and `reset` the current one.
+%% Thread sets and counter values are host-specific; what is compared is the
+%% scheduler rows with their states, zero counters after a reset while off,
+%% and that allocating work under accounting shows as emulator, gc, and sleep
+%% time.
+microstate_accounting() ->
+    Flag = fun(Value) -> erlang:system_flag(microstate_accounting, Value) end,
+    Flags = [Flag(true), Flag(true), Flag(reset), Flag(false), Flag(false),
+             Flag(reset), t(fun() -> Flag(sideways) end)],
+    Off = schedulers(),
+    false = Flag(true),
+    _ = churn(200),
+    receive after 50 -> ok end,
+    On = schedulers(),
+    true = Flag(false),
+    Total = fun(State, Rows) ->
+                lists:sum([maps:get(State, Counters) || {_, Counters} <- Rows])
+            end,
+    {Flags,
+     [{Id, lists:sort(maps:keys(Counters))} || {Id, Counters} <- Off],
+     lists:all(fun({_, Counters}) -> lists:all(fun(V) -> V =:= 0 end, maps:values(Counters)) end, Off),
+     [{State, Total(State, On) > 0} || State <- [emulator, gc, sleep]]}.
+
+schedulers() ->
+    lists:sort([{Id, Counters}
+                || #{type := scheduler, id := Id, counters := Counters}
+                       <- erlang:statistics(microstate_accounting)]).
+
+churn(0) -> ok;
+churn(N) -> _ = lists:reverse(lists:seq(1, 10000)), churn(N - 1).
 
 unknown() ->
     [t(fun() -> erlang:system_flag(no_such_flag, 1) end),

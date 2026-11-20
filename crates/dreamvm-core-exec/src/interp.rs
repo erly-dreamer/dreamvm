@@ -1888,6 +1888,8 @@ fn gc_turn_roots_impl(
         return;
     }
 
+    // Microstate accounting counts the collection as `gc` time of this turn.
+    let msacc_since = dreamvm_core_actor::kernel::msacc_turn::armed().then(std::time::Instant::now);
     let window = env.x_window.min(MAX_X_REGS);
     let mut roots = Vec::with_capacity(window + env.saved_words.len() + 16);
     roots.extend_from_slice(&env.regs[..window]);
@@ -1957,6 +1959,9 @@ fn gc_turn_roots_impl(
     if needed > env.heap.young.len() {
         let next_cap = next_otp_heap_size(needed);
         env.heap.young.resize(next_cap, RawWord(0));
+    }
+    if let Some(since) = msacc_since {
+        dreamvm_core_actor::kernel::msacc_turn::record_gc(since.elapsed());
     }
 }
 

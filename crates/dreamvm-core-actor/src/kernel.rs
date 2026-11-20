@@ -1008,10 +1008,10 @@ pub mod msacc_turn {
         static GC_NS: Cell<u64> = const { Cell::new(0) };
     }
 
-    /// Start a turn, accounting it when `armed`.
+    /// Start accounting a turn.
     #[inline]
-    pub fn begin(armed: bool) {
-        ARMED.with(|cell| cell.set(armed));
+    pub fn begin() {
+        ARMED.with(|cell| cell.set(true));
         GC_NS.with(|cell| cell.set(0));
     }
 
