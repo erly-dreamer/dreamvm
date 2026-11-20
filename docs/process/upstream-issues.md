@@ -221,9 +221,7 @@ false = zstd:get_parameter(C0, checksumFlag).
 ```
 
 DREAM matches the pinned behavior because ordinary OTP bytecode can observe
-it. The regression proof is
-[`dream_get_parameter_matches_otp_29`](../../crates/dreamvm-test/tests/zstd_diff.rs);
-the compatibility implementation is documented in the
+it. The compatibility implementation is documented in the
 [`dreamvm-bif-zstd` scope](../crates/dreamvm-bif-zstd.md#get_parameter2-fidelity-otp-29-oracle-verified).
 
 No public issue URL was found when this register was created. The earlier

@@ -8,7 +8,6 @@ license.workspace = true
 description = "Low-level embeddable BEAM-compatible virtual machine for DREAM"
 
 [features]
-jemalloc-provider = ["dreamvm-alloc/jemalloc", "dep:tikv-jemallocator"]
 default = []
 unsafe-jit = []
 test-observability = []
@@ -17,8 +16,6 @@ c-pcre2 = ["dreamvm-bif-erlang/c-pcre2"]
 c-backends = ["c-openssl", "c-pcre2"]
 
 [dependencies]
-tikv-jemallocator = { version = "0.6.1", optional = true }
-dreamvm-alloc = { path = "../dreamvm-alloc" }
 dreamvm-bif-asn1 = { path = "../dreamvm-bif-asn1" }
 dreamvm-bif-crypto = { path = "../dreamvm-bif-crypto" }
 dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang" }

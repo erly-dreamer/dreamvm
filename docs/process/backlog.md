@@ -51,6 +51,14 @@ investigation steps; the classification is not a fix. Re-record on the current
 runtime, preserve the actual waiter or timeout reason, and resolve any
 reproduced cause. A partial record must not contribute agreement claims.
 
+### Rebuild the peripheral differentials the legacy interpreter owned
+
+The legacy interpreter's tests for `code:get_coverage`, `code:get_debug_info`,
+`erl_debugger:*`, and port-tracer lifecycle drove its Rust API and were deleted
+with it. No `dreamvm-core-*` suite covers those behaviours yet. Rebuild each as
+a real-`.beam` differential against the pinned OTP on `dreamvm-core-exec` or the
+CLI, then record the result in the conformance plan.
+
 <a id="1-the-interop-buildout"></a>
 
 ### Unsettled self-alias ordering needs a focused differential
