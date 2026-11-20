@@ -28,6 +28,11 @@ above 255 is truncated as the operating system does instead of raising `badarg`,
 `-eval`, and a raw `{Pid, get_plain_arguments}` request to `init` is answered
 with binaries, as OTP's `init` does.
 
+A process that dies of an uncaught error or throw now logs OTP's emulator
+report, `Error in process <Pid> with exit value: ...`, through the system
+logger with OTP's event shape and metadata. It used to exit without a report.
+An `exit/1` death stays quiet, as on OTP.
+
 `erlang:system_flag/2` answers `multi_scheduling`, `dirty_cpu_schedulers_online`,
 `outstanding_system_requests_limit`, `scheduler_bind_type`, and `erts_alloc`
 as OTP does, and `system_info/1` reads the results back: blocker lists,

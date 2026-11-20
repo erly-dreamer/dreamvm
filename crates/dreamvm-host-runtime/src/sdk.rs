@@ -2326,10 +2326,23 @@ impl<S: TypedGenServer> ServiceHomeObj for TypedGenServerHome<S> {
             Unhandled,
         }
 
-        let turn_ev: TurnEvent<S::Cast, S::Info> = if timed_out {
-            TurnEvent::Timeout
-        } else {
-            heap.with_turn_read(msg, |read, bw| {
+        // A deferred reply must echo the caller's exact tag, a boxed reference
+        // or `[alias | Ref]`, after this turn; copy it off the heap first.
+        let mut call_tag_slab = heap
+            .with_turn_read(msg, |read, bw| {
+                (read.tuple_arity(bw)? == 3
+                    && read.tuple_element_1based(bw, 1)?.as_atom() == Some(atom_gen_call))
+                .then_some(())?;
+                let from_bw = read.tuple_element_1based(bw, 2)?;
+                Some(read.tuple_element_1based(from_bw, 2)?.raw())
+            })
+            .flatten()
+            .and_then(|tag| {
+                heap.with_heap_mut(|h| DetachedTermSlab::from_heap(h, tag).ok())
+                    .and_then(|(slab, _)| slab)
+            });
+        let turn_ev: TurnEvent<S::Cast, S::Info> = heap
+            .with_turn_read(msg, |read, bw| {
                 let scratch = TurnByteScratch::new();
                 let dec = TurnDecoder::new(read, &n.atoms, &scratch)
                     .with_local_node(&n.node_atom, n.creation())
@@ -2354,22 +2367,9 @@ impl<S: TypedGenServer> ServiceHomeObj for TypedGenServerHome<S> {
                             && let Ok(client_pid) = Pid::decode_beam(&dec, client_bw)
                         {
                             let tag_ref_id = extract_ref_or_alias(read, tag_bw, atom_alias);
-                            let tag_slab = encode_to_detached_slab_with_node(
-                                &tag_bw.raw(),
-                                Arc::clone(&n.atoms),
-                                Some(Arc::clone(&n.resources)),
-                                Some(&n.nodes),
-                                &n.node_atom,
-                                n.creation(),
-                            )
-                            .unwrap_or_else(|_| {
-                                dreamvm_nif::core_codec::encode_to_detached_slab(
-                                    &(),
-                                    Arc::clone(&n.atoms),
-                                    None,
-                                )
-                                .expect("unit slab")
-                            });
+                            let Some(tag_slab) = call_tag_slab.take() else {
+                                return TurnEvent::Unhandled;
+                            };
                             let reply_to = ReplyTo {
                                 client_pid,
                                 raw_client: client_bw.raw(),
