@@ -114,7 +114,7 @@ fn decode_owned<T: Decode>(source: OwnedTerm) -> Result<T, io::Error> {
 }
 
 fn process_failure(error: impl std::fmt::Display) -> SelectedNativeExitSource {
-    SelectedNativeExitSource::shutdown(error.to_string())
+    FiberExit::shutdown(error.to_string())
 }
 
 fn check_caught(error: ProcessApplyError) -> Result<(), io::Error> {

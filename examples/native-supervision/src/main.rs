@@ -77,7 +77,7 @@ fn run() -> Result<RunReport, Box<dyn std::error::Error>> {
                         // Simulate one failed worker. A transient child restarts
                         // after an abnormal exit, then remains alive normally.
                         if generation == 1 {
-                            return Err(SelectedNativeExitSource::stop(
+                            return Err(FiberExit::stop(
                                 "simulated_failure".to_owned(),
                             ));
                         }

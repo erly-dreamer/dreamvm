@@ -151,7 +151,7 @@ fn run_job(input: u64) -> Result<RunReport, Box<dyn std::error::Error>> {
                         // A transient child restarts after this abnormal,
                         // non-shutdown exit. The linked result board observes
                         // the same lifecycle event independently.
-                        return Err(SelectedNativeExitSource::stop(
+                        return Err(FiberExit::stop(
                             "job_worker_retired".to_owned(),
                         ));
                     }
@@ -203,7 +203,7 @@ fn run_job(input: u64) -> Result<RunReport, Box<dyn std::error::Error>> {
                             )
                             .await
                             .map_err(|error| {
-                                SelectedNativeExitSource::shutdown(format!(
+                                FiberExit::shutdown(format!(
                                     "blocking worker request failed: {error}"
                                 ))
                             })?;
@@ -211,7 +211,7 @@ fn run_job(input: u64) -> Result<RunReport, Box<dyn std::error::Error>> {
                             .send(JobProtocol::Completed(result.clone()))
                             .await
                             .map_err(|error| {
-                                SelectedNativeExitSource::shutdown(format!(
+                                FiberExit::shutdown(format!(
                                     "result delivery failed: {error}"
                                 ))
                             })?;

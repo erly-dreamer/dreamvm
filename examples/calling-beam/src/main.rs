@@ -331,11 +331,11 @@ fn call_service_as_process(node: &Node) -> Result<(), Error> {
             let reply = ctx
                 .call(target, GetCount, scaled(CALL_TIMEOUT))
                 .await
-                .map_err(|error| SelectedNativeExitSource::shutdown(error.to_string()))?;
+                .map_err(|error| FiberExit::shutdown(error.to_string()))?;
             let delegated = ctx
                 .call(retained_pid, GetCount, scaled(CALL_TIMEOUT))
                 .await
-                .map_err(|error| SelectedNativeExitSource::shutdown(error.to_string()))?;
+                .map_err(|error| FiberExit::shutdown(error.to_string()))?;
             done.send((ctx.self_pid(), reply, delegated)).ok();
             Ok(())
         }))?;
