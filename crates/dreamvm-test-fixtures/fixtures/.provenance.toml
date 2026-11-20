@@ -7,8 +7,8 @@
 
 otp_version      = "29.0.5"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-11-20T16:51:10Z"
-git_commit       = "eab0505c14b0c413329df33af74ea1a5ee6c7bf6"
+generated_at     = "2026-11-20T17:12:36Z"
+git_commit       = "79b01b4b856257167f78502d41fa65f66d58c84c"
 
 [sources]
 "Elixir.PortedNif.Native" = "1d813b6a87122fa084460f3cacef53e729acc262e76c5ce50aac164c48077a9e"
@@ -59,6 +59,7 @@ cross_module_ho_fun_caller = "34cac73b50a648dd75a3eaee94dea643e235235914529d22d9
 cross_module_try_callee = "ef5723713934145039cdb6649866d91230e9660e3c309332ccb83be34692d608"
 cross_module_try_caller = "c0df2e278c67a0654f0343a4090f2113a34d35f3bf76c5fe1271699570564f7e"
 crypto = "a71a479a0bf8936fee05921d5cd92fff2cf3bd40f0c411cf7d40880d69a4140b"
+crypto_aes_ofb_oracle = "306b3fff7d767ddd668b7bcaad52ccbb588878b286d450d9591cc3ec8b188dfa"
 ct_hooks_cth = "1e8a81444df89486116ab1cb894cebcfe95e49b9894f76e0196403a1c6bb8f5e"
 ct_util_probe = "bd1e0dc0dfd8a7bffdaf13d9c487b1159b6d09e2dc0f7a47f2a37af3666e7905"
 d1c_stub = "c1ae529fe1e9e387a4794a3dcf8175d048b3f8257c6890a69e165d9f30dc7c4b"

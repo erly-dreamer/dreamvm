@@ -595,6 +595,8 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     "on_demand_registrar_probe",
     // Internal integer-parser protocol through a real call_ext to the OTP BIF.
     "erts_internal_integer_oracle",
+    // crypto:supports(ciphers) and the absent generic aes_ofb alias.
+    "crypto_aes_ofb_oracle",
     // Local erlang:spawn_opt/4 semantics against pinned OTP.
     "loader_candidate_oracle",
     "otp/auth",
