@@ -4530,9 +4530,9 @@ impl dreamvm_core_actor::CoreSubsystemHooks for HostBeamSubsystems {
         }
     }
 
-    fn port_exit(&self, port: RawWord, reason_atom: u32) -> Result<(), u32> {
+    fn port_exit(&self, port: RawWord, reason: &DetachedTerm) -> Result<(), u32> {
         self.port_host
-            .close_port(port, reason_atom)
+            .exit_port(port, reason)
             .map_err(|e| self.map_port_err(e))
     }
 

@@ -1236,6 +1236,19 @@ impl CorePortHost {
         Ok(self.table.on_io_writable(port, self.trap_host.as_ref())?)
     }
 
+    /// Terminates `port` with `reason` (`erlang:exit(Port, Reason)`).
+    ///
+    /// # Errors
+    /// Returns [`CorePortErr`] if `port` is invalid or already closed.
+    pub fn exit_port(&self, port: RawWord, reason: &DetachedTerm) -> Result<(), CorePortErr> {
+        self.table
+            .close_port_with_reason(port, reason, self.trap_host.as_ref())?;
+        if let Ok(mut g) = self.metas.lock() {
+            g.remove(&port.0);
+        }
+        Ok(())
+    }
+
     /// Closes a port (`erlang:port_close/1`), delivering `'EXIT'` / `'DOWN'` signals.
     ///
     /// # Errors

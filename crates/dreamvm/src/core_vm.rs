@@ -1480,7 +1480,13 @@ fn alloc_etf_in_heap(heap: &mut HeapMut<'_>, atoms: &AtomTable, term: &EtfTerm) 
             }
             acc
         }
-        EtfTerm::Pid(p) => RawWord::local_pid(0, (p.serial() & 0x3FFF) as u16, p.id()),
+        // The serial packs `sched_home << 14 | generation`, the inverse of the
+        // `RawWord`-to-`EtfTerm` direction.
+        EtfTerm::Pid(p) => RawWord::local_pid(
+            ((p.serial() >> 14) & 0x3FF) as u16,
+            (p.serial() & 0x3FFF) as u16,
+            p.id(),
+        ),
         EtfTerm::Port(p) => RawWord::port(p.id() as u32, (p.creation() & 0x3FFF) as u16),
         EtfTerm::Reference(r) => {
             // The VM-to-host direction writes the 64-bit id as its low and high words.
@@ -2445,9 +2451,9 @@ impl dreamvm_core_actor::CoreSubsystemHooks for CoreVmSubsystems {
         res
     }
 
-    fn port_exit(&self, port: RawWord, reason_atom: u32) -> Result<(), u32> {
+    fn port_exit(&self, port: RawWord, reason: &DetachedTerm) -> Result<(), u32> {
         self.port_host
-            .close_port(port, reason_atom)
+            .exit_port(port, reason)
             .map_err(|e| self.map_port_err(e))
     }
 
@@ -2503,22 +2509,18 @@ impl dreamvm_core_actor::CoreSubsystemHooks for CoreVmSubsystems {
                 tail: Box::new(EtfTerm::Nil),
             }
         };
-        let links_etf: Vec<EtfTerm> = info
-            .links
-            .iter()
-            .filter_map(|p| {
-                let (_, gen_u16, id) = p.as_pid()?;
-                let node = Atom::known("nonode@nohost");
-                Some(EtfTerm::Pid(EtfPid::new(node, id, u32::from(gen_u16), 0)))
-            })
-            .collect();
-        let (_, owner_gen, owner_id) = info.connected_owner.as_pid().unwrap_or((0, 0, 0));
-        let owner_etf = EtfTerm::Pid(EtfPid::new(
-            Atom::known("nonode@nohost"),
-            owner_id,
-            u32::from(owner_gen),
-            0,
-        ));
+        let pid_etf = |p: RawWord| -> Option<EtfTerm> {
+            let (home, generation, id) = p.as_pid()?;
+            Some(EtfTerm::Pid(EtfPid::new(
+                Atom::known("nonode@nohost"),
+                id,
+                (u32::from(home) << 14) | u32::from(generation),
+                0,
+            )))
+        };
+        let links_etf: Vec<EtfTerm> = info.links.iter().filter_map(|&p| pid_etf(p)).collect();
+        let owner_etf = pid_etf(info.connected_owner)
+            .unwrap_or_else(|| EtfTerm::Atom(Atom::known("undefined")));
         let tup2 = |k: &str, v: EtfTerm| -> EtfTerm {
             EtfTerm::Tuple(vec![
                 EtfTerm::Atom(Atom::from_utf8(k.as_bytes()).unwrap_or_else(|_| Atom::known("ok"))),
@@ -2569,26 +2571,7 @@ impl dreamvm_core_actor::CoreSubsystemHooks for CoreVmSubsystems {
                 "locking" => tup2("locking", EtfTerm::Atom(Atom::known("false"))),
                 _ => return Err(dreamvm_core_word::ATOM_BADARG),
             };
-            let mut w = etf_to_raw_word_on_owner(heap, atoms, &etf_out);
-            if item_str == "connected" {
-                // Preserve exact `sched_home` bits in `connected` PID without collecting `heap`!
-                let kw = RawWord::atom(atoms.intern("connected"));
-                let owner_w = info.connected_owner;
-                let top = heap.young_top;
-                if top + 3 > heap.young.len() {
-                    heap.young
-                        .resize((top + 3).next_power_of_two().max(64), RawWord(0));
-                }
-                heap.young[top] = RawWord::tuple_header(2);
-                heap.young[top + 1] = kw;
-                heap.young[top + 2] = owner_w;
-                heap.young_top = top + 3;
-                w = RawWord::direct(
-                    dreamvm_core_word::TAG_TUPLE,
-                    dreamvm_core_word::SPACE_YOUNG,
-                    top,
-                );
-            }
+            let w = etf_to_raw_word_on_owner(heap, atoms, &etf_out);
             return Ok(w);
         }
 

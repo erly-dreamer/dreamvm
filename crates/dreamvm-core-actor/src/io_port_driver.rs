@@ -26,7 +26,8 @@ use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuar
 use dreamvm_core_heap::region::alloc_tracked_bin_box;
 use dreamvm_core_heap::{OriginAlloc, Processes, RegionOwner};
 use dreamvm_core_word::{
-    ATOM_ERROR, ATOM_NORMAL, ATOM_OK, RawWord, SPACE_DETACHED, TAG_BOXED, TAG_TUPLE,
+    ATOM_ERROR, ATOM_NORMAL, ATOM_OK, IMM_BYTE_MASK, IMM_PORT_TAG, RawWord, SPACE_DETACHED,
+    SPACE_YOUNG, TAG_BOXED, TAG_TUPLE,
 };
 
 use crate::Actor;
@@ -566,6 +567,30 @@ pub trait IoTrapHost: Send + Sync {
         reason_atom: u32,
     );
     fn deliver_port_exit(&self, linked_pid: RawWord, port_word: RawWord, reason_atom: u32);
+    /// `deliver_port_exit` for an arbitrary exit reason (`exit(Port, Reason)`). The default
+    /// serves hosts that only record atom reasons.
+    fn deliver_port_exit_term(
+        &self,
+        linked_pid: RawWord,
+        port_word: RawWord,
+        reason: &DetachedTerm,
+    ) {
+        if let Some(reason_atom) = reason.as_atom() {
+            self.deliver_port_exit(linked_pid, port_word, reason_atom);
+        }
+    }
+    /// `deliver_port_down` for an arbitrary exit reason.
+    fn deliver_port_down_term(
+        &self,
+        watcher_pid: RawWord,
+        mon_ref_id: u64,
+        port_word: RawWord,
+        reason: &DetachedTerm,
+    ) {
+        if let Some(reason_atom) = reason.as_atom() {
+            self.deliver_port_down(watcher_pid, mon_ref_id, port_word, reason_atom);
+        }
+    }
     fn deliver_port_link(&self, linked_pid: RawWord, port_word: RawWord);
     fn deliver_port_unlink(&self, linked_pid: RawWord, port_word: RawWord);
     fn deliver_port_status(&self, target_pid: RawWord, port_word: RawWord, status_atom: u32);
@@ -825,6 +850,64 @@ impl IoTrapHost for DirectoryIoTrapHost {
                 reason: DetachedTerm::immediate(RawWord::atom(reason_atom)),
                 linked: true,
                 direct_kill: false,
+            },
+        );
+    }
+
+    fn deliver_port_exit_term(
+        &self,
+        linked_pid: RawWord,
+        port_word: RawWord,
+        reason: &DetachedTerm,
+    ) {
+        let _ = self.send_signal_counted(
+            linked_pid,
+            SignalEnvelope::Exit {
+                from: port_word,
+                reason: reason.clone(),
+                linked: true,
+                direct_kill: false,
+            },
+        );
+    }
+
+    fn deliver_port_down_term(
+        &self,
+        watcher_pid: RawWord,
+        mon_ref_id: u64,
+        port_word: RawWord,
+        reason: &DetachedTerm,
+    ) {
+        if let Some(reason_atom) = reason.as_atom() {
+            self.deliver_port_down(watcher_pid, mon_ref_id, port_word, reason_atom);
+            return;
+        }
+        // `{'DOWN', Ref, port, Port, Reason}` around a reason with its own heap data.
+        let mut owner = RegionOwner::with_capacity(128, 32);
+        let reason_w = reason.materialize_into(&mut owner);
+        let top = owner.young_top;
+        if top + 8 > owner.young.len() {
+            owner
+                .young
+                .resize((top + 8).next_power_of_two().max(64), RawWord(0));
+        }
+        owner.young[top] = RawWord::local_ref_header();
+        owner.young[top + 1] = RawWord(mon_ref_id);
+        let ref_w = RawWord::direct(TAG_BOXED, SPACE_YOUNG, top);
+        owner.young[top + 2] = RawWord::tuple_header(5);
+        owner.young[top + 3] = RawWord::atom(self.atoms.down);
+        owner.young[top + 4] = ref_w;
+        owner.young[top + 5] = RawWord::atom(self.atoms.port);
+        owner.young[top + 6] = port_word;
+        owner.young[top + 7] = reason_w;
+        owner.young_top = top + 8;
+        let tuple_w = RawWord::direct(TAG_TUPLE, SPACE_YOUNG, top + 2);
+        let payload = DetachedTerm::from_owner(&mut owner, tuple_w);
+        let _ = self.send_signal_counted(
+            watcher_pid,
+            SignalEnvelope::Message {
+                from: port_word,
+                payload,
             },
         );
     }
@@ -1486,7 +1569,22 @@ impl PortTable {
         reason_atom: u32,
         host: &dyn IoTrapHost,
     ) -> Result<(), PortError> {
-        let Some((generation, local_id)) = unpack_local_port(port) else {
+        self.close_port_with_reason(
+            port,
+            &DetachedTerm::immediate(RawWord::atom(reason_atom)),
+            host,
+        )
+    }
+
+    /// Closes `port` with an arbitrary exit reason (`erlang:exit(Port, Reason)`), which its
+    /// links and monitors observe.
+    pub fn close_port_with_reason(
+        &self,
+        port: RawWord,
+        reason: &DetachedTerm,
+        host: &dyn IoTrapHost,
+    ) -> Result<(), PortError> {
+        let Some((sched_home, generation, local_id)) = unpack_local_port(port) else {
             return Err(PortError::BadArg);
         };
         let Some(slot) = self.slot_arc(local_id) else {
@@ -1529,10 +1627,10 @@ impl PortTable {
             host.complete_io_trap(tid, port, owner_pid, owner_home);
         }
         for linked_raw in links {
-            host.deliver_port_exit(RawWord(linked_raw), port, reason_atom);
+            host.deliver_port_exit_term(RawWord(linked_raw), port, reason);
         }
         for (watcher_raw, mon_ref_id) in monitors {
-            host.deliver_port_down(RawWord(watcher_raw), mon_ref_id, port, reason_atom);
+            host.deliver_port_down_term(RawWord(watcher_raw), mon_ref_id, port, reason);
         }
         for waiter_raw in waiters {
             host.resume_busy_waiter(RawWord(waiter_raw), port);

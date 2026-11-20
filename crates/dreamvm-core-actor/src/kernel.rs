@@ -1338,9 +1338,9 @@ pub trait CoreSubsystemHooks: Send + Sync {
         Err(ATOM_BADARG)
     }
 
-    /// `erlang:exit(Port, Reason)`: terminates `port` with `reason_atom`, which its links and
+    /// `erlang:exit(Port, Reason)`: terminates `port` with `reason`, which its links and
     /// monitors observe. A closed or unknown port is ignored.
-    fn port_exit(&self, port: RawWord, reason_atom: u32) -> Result<(), u32> {
+    fn port_exit(&self, port: RawWord, reason: &DetachedTerm) -> Result<(), u32> {
         Err(ATOM_BADARG)
     }
 

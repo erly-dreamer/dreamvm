@@ -1795,13 +1795,13 @@ pub fn try_eval_kernel_bif<'code>(
                 // `erts_deliver_port_exit` (io.c): the port terminates with `Reason`
                 // (`kill` becomes `killed`), `normal` included, and its links and monitors
                 // see that reason.
-                if let (Some(subs), Some(reason_atom)) = (kctx.dir.subsystems(), reason.as_atom()) {
-                    let reason_atom = if reason_atom == kctx.dir.atom_kill {
-                        kctx.dir.atom_killed
+                if let Some(subs) = kctx.dir.subsystems() {
+                    let reason = if reason == RawWord::atom(kctx.dir.atom_kill) {
+                        DetachedTerm::immediate(RawWord::atom(kctx.dir.atom_killed))
                     } else {
-                        reason_atom
+                        DetachedTerm::from_owner(env.heap, reason)
                     };
-                    let _ = subs.port_exit(target, reason_atom);
+                    let _ = subs.port_exit(target, &reason);
                 }
                 return Some(Ok(RawWord::atom(ATOM_TRUE)));
             }
