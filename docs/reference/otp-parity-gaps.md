@@ -118,9 +118,6 @@ each row; where one already exists it is named.
 | `system_flag/2` for flags OTP accepts that DREAM has not implemented (`multi_scheduling`, `max_heap_size`, `scheduler_wall_time`, `dirty_cpu_schedulers_online`, `microstate_accounting`, and others) | each flag's scheduler or allocator state | |
 | `setnode/2` | making the node alive at runtime (`net_kernel` start), which the distribution bring-up owns | `dream_node_introspection_diff` |
 | `match_spec_test/3` | the ETS and trace match-spec linter with OTP's warning and error text, and the trace-spec runner | `dream_ets_match_spec_nesting_diff` |
-| `trace_delivered/1`, `system_monitor/0,2`, `system_profile/0,2` | the trace and system-monitor machinery | `dream_trace_observability_diff`, `dream_intercept_send_trace_diff` |
-| `link/2`, `exit/3`, `exit_signal/2,3` | process signals with options | `dream_self_exit_signal_diff` |
-| `suspend_process/1,2`, `resume_process/1`, `process_display/2` | process suspension and stack inspection | `dream_pending_spawn_suspend_diff` |
 
 `list_to_port/1` and `list_to_ref/1` accept the strings that `port_to_list/1`
 and `ref_to_list/1` print for this node: channel `0`, a port number below
@@ -128,9 +125,21 @@ and `ref_to_list/1` print for this node: channel `0`, a port number below
 and other channels' external identifiers.
 
 The sweep also lists missing `erts_internal` exports that no OTP module
-imports (`counters_*`, `ets_raw_*`, `trace*`, `term_type/1`,
-`term_to_string/1,2`, and similar). They are emulator plumbing, not part of
-the standard surface, and the sweep does not count them.
+imports (`counters_*`, `ets_raw_*`, `term_type/1`, `term_to_string/1,2`, and
+similar). They are emulator plumbing, not part of the standard surface, and the
+sweep does not count them.
+
+These observability and process-control behaviors are still missing. The rest
+of each surface matches pinned OTP:
+
+| Behavior | What is missing | Differential |
+|---|---|---|
+| Session-scoped tracing: `trace:process/4`, `trace:function/4`, `trace:send/3`, `trace:recv/3`, `trace:info/3`, `trace:session_info/1` (`erts_internal:trace/4`, `trace_pattern/4`, `trace_info/3`) | Each process holds a single tracer and flag set. Sessions own system-monitor settings and can be created and destroyed, but they cannot trace processes, functions, or messages independently of each other or of the legacy session. A dropped session handle is not destroyed by garbage collection. | |
+| `system_profile/2` with `runnable_ports` or `exclusive` | DREAM's port host does not report the active/inactive edges of a linked-in driver callback (`ram_file_drv`, `tcp_inet`, `trace_ip_drv`), and those drivers are not linked in. A port profiler receives no events. `runnable_procs` events to a process profiler match OTP. | `dream_trace_observability_diff` |
+| Sending to a busy port | OTP suspends the sender until the port drains and then runs the command. DREAM's port driver registers the sender as a busy waiter but drops the command, and the host answers `true` without suspending. So the data is lost, and neither `process_info(Pid, status)` = `suspended` nor the `{monitor, Pid, busy_port, Port}` system-monitor event occurs. | `dream_intercept_send_trace_diff` |
+| `process_info/2` on another process for `sequential_trace_token` | The other process's token is not reachable from the caller, so the call raises `badarg`. OTP routes the request to the target. | `dream_trace_observability_diff` |
+| `system_monitor` `long_gc`, `long_schedule`, `large_heap`, and `long_message_queue` events | The settings are stored and read back exactly, but no event is emitted. | |
+| `process_display/2` output | It prints DREAM's own frames: instruction-index addresses, `y` registers, and compound terms shown by shape. OTP leaves the format unspecified. | `dream_process_suspend_resume_diff` (return values) |
 
 `dreamvm:native_info/1` reports `unknown` for `dangling_imports` and `nif_interceptions`,
 because the runtime records neither; the observability reference lists the fields.

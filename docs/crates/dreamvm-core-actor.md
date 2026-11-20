@@ -46,7 +46,22 @@ heap, and one causal message/monitor/link/alias contract.
   parks idle schedulers via `SeqCst` `SchedulerDoorbell`, and folds `Message`,
   `AliasReply`, `Link`, `Unlink`, `Monitor`, `Demonitor`, `Down`, and `Exit`
   signals in FIFO causal order (converting exits into `{'EXIT', From, Reason}`
-  tuples when `trap_exit` is enabled).
+  tuples when `trap_exit` is enabled). A non-linked `normal` exit never
+  terminates its receiver. `AliasExit` acts only on an active alias, and
+  priority aliases and `link/2` priority links deliver trapped exits as
+  priority messages.
+- **Process suspension (`SignalEnvelope::Suspend`, `ActorStatus::Suspended`).**
+  Mirrors OTP's suspend monitors. The first hold parks the actor and keeps its
+  prior status, pauses its `receive ... after` timer and pid-addressed BIF
+  timers (re-created with fresh references on resume), and publishes
+  `PROC_FLAG_SUSPENDED`. The last release restores the status. Messages that
+  arrive meanwhile make the process runnable on resume. Either side's exit
+  releases the hold. `Sync` requests answer `{Tag, Result}` once the target has
+  handled every earlier signal.
+- **Trace registry (`trace_registry`).** The per-VM owner of the legacy and
+  session system monitors, the system profile, and trace sessions. It also
+  holds the per-shard control items, trace-delivered barriers and profile
+  changes, that ride the scheduler's existing spawn flag.
 - **Rust home process effects (`homes::ProcessEffect`).** Async, thread, and
   scoped homes queue `Link`, `Unlink`, `Monitor`, `Demonitor`, and `Exit` as
   one `ProcessEffect` in the same channel as their sends, so signals from one

@@ -51,9 +51,26 @@ execution across all five polyglot Rust process homes (`polyglot`) with
   so a Rust home resuming in the same turn sees it.
 - **Tracing, causal `seq_trace`, and process registry (`trace_ops`).** Implements
   `erlang:trace/3`, `erlang:trace_pattern/2,3`, `erlang:trace_info/2`,
-  `erlang:seq_trace/2`, `erlang:seq_trace_info/1`, `erlang:seq_trace_print/1,2`,
+  `erlang:seq_trace/2`, `erlang:seq_trace_info/1`, `erlang:seq_trace_print/1,2`
+  (60-bit wrapping serials, independent timestamp flags),
   `register/2`, `unregister/1`, `whereis/1`, `registered/0`, and canonical OTP
   `F_TRACE_*` flag-atom parsing and read-back order (`trace_ops::flags`).
+- **System monitor, system profile, trace sessions, and `trace_delivered`
+  (`system_trace`).** Parses and renders `erts_internal:system_monitor/1,3`,
+  `erlang:system_profile/0,2`, and `erts_internal:trace_session_create/3` /
+  `trace_session_destroy/1` against the `TraceRegistry` in
+  `dreamvm-core-actor`. `erlang:trace_delivered/1` is an all-schedulers barrier.
+  Profile changes and barriers reach each scheduler through its control queue.
+  `runnable_procs` events come from the scheduler's own copy of the profile
+  settings, so unprofiled turns pay nothing.
+- **Process signals with options and suspension (`cluster`).** `link/1,2`
+  (`priority` links), `exit/2,3` and `exit_signal/2,3` share one
+  `send_exit_signal_bif` path. Self-sent exit signals fold at the next
+  `loop_rec` in order with self-sends, and alias targets travel as
+  `SignalEnvelope::AliasExit`. `erts_internal:suspend_process/2` and
+  `resume_process/1` drive the core-actor suspend protocol.
+  `erts_internal:process_display/2` renders stack dumps (`backtrace`) for the
+  caller, or for a target scheduled on this pool.
 - **Codegen probes (`lib.rs::asm_probe_*`).** Exports non-generic
   `#[inline(never)]` functions across immediate tagging, `TurnRead`, `BifCtx`,
   `FlatMap`/`HAMT`, `bs_get_u32_be`, `EtsShard`, `MailboxQueue`,
@@ -98,3 +115,10 @@ free.
 - `tests/trace_flag_atoms_oracle.rs`: verifies `trace_ops::flags` flag-atom
   acceptance, rejection, bit layout, and `[all]` read-back order against
   pinned OTP.
+- `dreamvm-cli` differentials with real `.beam` fixtures on 1 and 4 schedulers:
+  `dream_process_exit_signal_options_diff` (exit signals, priority aliases and
+  links, `link` trace order, `badopt` shapes),
+  `dream_process_suspend_resume_diff` and `dream_pending_spawn_suspend_diff`
+  (suspend counts, asynchronous replies, paused timers, exit cleanup), and
+  `dream_trace_observability_diff` (system monitor, system profile, sessions,
+  `seq_trace`, and `trace_delivered`).

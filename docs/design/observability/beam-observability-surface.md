@@ -76,14 +76,12 @@ answers `true` rather than `false` on a session that has never been narrowed.
 Turning a class off suppresses it for that session while the process flag stays
 set.
 
-In the selected interpreter, `erlang:trace_delivered/1` returns a fresh
-reference before its marker is ready. The marker is a system message and is
-published only after every physical scheduler has crossed a later ingress
-boundary, so current process-tracer call and send events admitted before the
-request cannot be overtaken. `all`, a current local pid, and a former local pid
-are valid targets. Other atoms, non-pids, and foreign-VM pids raise `badarg`.
-This guarantee does not yet include module or IP tracer drains, sequence-trace
-events, or profiling events.
+`erlang:trace_delivered/1` returns a fresh reference, then posts a barrier to
+every scheduler, as OTP's `trace_delivered_1` does. Each scheduler
+acknowledges between turns, after the trace messages of every turn it already
+ran were routed. The last one sends `{trace_delivered, Tracee, Ref}`. `all`
+and local pids, live or dead, are valid targets. Other atoms and non-pids raise
+`badarg`.
 
 Trace destinations can be:
 
@@ -196,7 +194,7 @@ The current attachment story is:
 
 | State | Owner |
 | --- | --- |
-| Session patterns, tracer destinations, monitor/profile registrations, system sequential tracer | Per-VM `VmRegistries` in `dreamvm-bif-erlang` |
+| System monitor and profile settings, trace sessions, system sequential tracer | Per-VM `TraceRegistry` and `PidSlotDirectory` in `dreamvm-core-actor` |
 | Trace flags, process tracer, sequential token | Process control block |
 | Call/return and exception trace state | Live `ProcessImpl` on the owning scheduler |
 | Pattern evaluation and semantic call events | Interpreter |
