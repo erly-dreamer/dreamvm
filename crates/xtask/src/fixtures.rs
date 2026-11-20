@@ -68,6 +68,17 @@ fn fixture_locations(workspace_root: &Path) -> Vec<FixtureLocation> {
                 .join("fixtures"),
         },
         FixtureLocation {
+            label: "dreamvm",
+            sources_dir: workspace_root
+                .join("crates")
+                .join("dreamvm")
+                .join("sources"),
+            fixtures_dir: workspace_root
+                .join("crates")
+                .join("dreamvm")
+                .join("fixtures"),
+        },
+        FixtureLocation {
             label: "dreamvm-logging",
             sources_dir: workspace_root
                 .join("crates")
@@ -315,7 +326,13 @@ fn gen_one_location(
     // committed BEFORE the pipeline fingerprint existed can be stale without
     // tripping any trigger (found the day a sibling source change recompiled a
     // crate and rewrote three untouched fixtures).
-    let need_compile = force || hashes_changed || otp_changed || pipeline_changed;
+    let missing_beam = erl_sources.iter().any(|source| {
+        source
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .is_some_and(|stem| !loc.fixtures_dir.join(format!("{stem}.beam")).exists())
+    });
+    let need_compile = force || hashes_changed || otp_changed || pipeline_changed || missing_beam;
 
     let mut compiled = 0usize;
     // Sources that failed to compile even after retrying transient errors.
@@ -2735,7 +2752,7 @@ arith     = \"cafebabe\"\n\
     }
 
     /// A fixtures dir with no manifest yields no escript fixtures (the common
-    /// case for locations like dreamvm-sched / dreamvm-logging).
+    /// case for locations like dreamvm / dreamvm-logging).
     #[test]
     fn read_escript_fixtures_absent_returns_empty() {
         let dir = tempfile::tempdir().expect("tempdir");
