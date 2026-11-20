@@ -117,7 +117,7 @@ os.write(fd, b"\x03")
 menu = drain(10.0)
 # Then 'a' (abort) at the menu: should HALT the VM.
 try:
-    os.write(fd, b"a")
+    os.write(fd, b"a\r")
 except OSError:
     pass
 drain(10.0)
@@ -308,11 +308,11 @@ while b"iex(1)>" not in buf:
 os.write(fd, b"\x03")
 drain(10.0)
 # 'v': print the emulator version, returning to the shell.
-os.write(fd, b"v")
+os.write(fd, b"v\r")
 vout = drain(10.0)
 # Clean shutdown: Ctrl+C then 'a' (abort) so no child is left running.
 try:
-    os.write(fd, b"\x03"); drain(1.0); os.write(fd, b"a")
+    os.write(fd, b"\x03"); drain(1.0); os.write(fd, b"a\r")
 except OSError:
     pass
 drain(6.0)
@@ -468,11 +468,11 @@ while b"iex(1)>" not in buf:
 os.write(fd, b"\x03")
 drain(10.0)
 # 'l': dump loaded modules, returning to the shell.
-os.write(fd, b"l")
+os.write(fd, b"l\r")
 lout = drain(10.0)
 # Clean shutdown: Ctrl+C then 'a' (abort) so no child is left running.
 try:
-    os.write(fd, b"\x03"); drain(1.0); os.write(fd, b"a")
+    os.write(fd, b"\x03"); drain(1.0); os.write(fd, b"a\r")
 except OSError:
     pass
 drain(6.0)
@@ -926,7 +926,7 @@ fn exit_paths_restore_cooked_tty() {
         &dream_bin(),
         &dir,
         "03",
-        "61",
+        "610d",
         &deps.reference_path,
     )
     .expect("DREAM iex produced no tty-restore lines for break-`a` (no prompt?)");

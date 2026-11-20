@@ -245,14 +245,19 @@ fn live_pids(vm: &BreakVm) -> Vec<RawWord> {
     pids
 }
 
+/// `(Number, Serial)` as `erlang:pid_to_list/1` renders a local pid.
 fn pid_triple(pid: RawWord) -> (u32, u32) {
-    pid.as_pid()
-        .map_or((0, 0), |(sched, _, slot)| (u32::from(sched), slot))
+    pid.as_pid().map_or((0, 0), |(sched, serial, slot)| {
+        (
+            (u32::from(sched) << 16) | (slot & 0xFFFF),
+            u32::from(serial),
+        )
+    })
 }
 
 fn pid_text(pid: RawWord) -> String {
-    let (sched, slot) = pid_triple(pid);
-    format!("<0.{slot}.{sched}>")
+    let (number, serial) = pid_triple(pid);
+    format!("<0.{number}.{serial}>")
 }
 
 /// An atom as `%T` prints it.

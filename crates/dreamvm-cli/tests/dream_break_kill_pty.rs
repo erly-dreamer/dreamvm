@@ -125,7 +125,7 @@ sys.stdout.write("ALIVE_BEFORE=%s\n" % alive_token(drain(2.0)))
 os.write(fd, b"\x03"); time.sleep(0.3)
 menu = drain(2.0)
 sys.stdout.write("MENU_OK=%d\n" % (1 if (b"BREAK:" in menu and b"(k)ill" in menu) else 0))
-os.write(fd, b"k"); time.sleep(0.3)
+os.write(fd, b"k\r"); time.sleep(0.3)
 killed = False; steps = 0
 while steps < 60 and not killed:
     steps += 1
@@ -134,14 +134,14 @@ while steps < 60 and not killed:
     # for the actual per-process prompt within the test's hard deadline.
     block = waitfor(b"(k)ill (n)ext (r)eturn:", 10.0)
     if b"(k)ill" not in block:
-        os.write(fd, b"r"); break            # list ended: return to shell
+        os.write(fd, b"r\r"); break            # list ended: return to shell
     ids = re.findall(rb"=proc:<[^.>]*\.(\d+)\.\d+>", block)
     shown = ids[-1].decode() if ids else None
     if shown == victim:
-        os.write(fd, b"k"); time.sleep(0.3); killed = True
-        drain(1.0); os.write(fd, b"r"); time.sleep(0.3)
+        os.write(fd, b"k\r"); time.sleep(0.3); killed = True
+        drain(1.0); os.write(fd, b"r\r"); time.sleep(0.3)
     else:
-        os.write(fd, b"n"); time.sleep(0.2)
+        os.write(fd, b"n\r"); time.sleep(0.2)
 sys.stdout.write("KILLED=%d\n" % (1 if killed else 0))
 drain(1.0)
 # Alive after: the victim must be dead and the shell usable again.
