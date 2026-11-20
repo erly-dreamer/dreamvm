@@ -390,6 +390,10 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     // next receive, priority aliases and links, procs trace order, and badopt
     // error shapes. Source: sources/process_exit_signal_options.erl.
     "process_exit_signal_options",
+    // `suspend_process/1,2`, `resume_process/1`, and `process_display/2`: suspend
+    // counts, asynchronous replies, paused timers, and exit cleanup.
+    // Source: sources/process_suspend_resume.erl.
+    "process_suspend_resume",
     // `max_heap_size` charges an on-heap mailbox the way OTP does: queued words
     // count once in young usage, and the check adds the prospective new heap
     // block on top, so a parked receiver dies once roughly twice its queued

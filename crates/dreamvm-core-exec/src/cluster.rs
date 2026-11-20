@@ -14,11 +14,11 @@ use dreamvm_core_actor::{
     AsyncHandle, AsyncPoll, AsyncTurnCtx, DetachedTerm, ExecutionHome, FiberCoroutine, FlightKind,
     FlightRing, HomeTag, LocalTimerWheel, MigrationError, MonitorEntry, OutboundMsg, PendingSpawn,
     PidSlotDirectory, ScopedBridge, ScopedHomeHandle, ScopedProcessCtx, ServiceHome,
-    ServiceHomeObj, SignalEnvelope, SignalFoldResult, SpawnMemOpts, SpawnTarget, ThreadBridge,
-    ThreadCtx, ThreadHomeHandle, ThreadOutboundEffect, ThreadTierPool, TimerToken, TurnOutcome,
-    TurnOutcomeView, TypedGenServer, alloc_kernel_ref_id, enqueue_down_object_tuple,
+    ServiceHomeObj, SignalEnvelope, SignalFoldResult, SpawnMemOpts, SpawnTarget, SuspendSignal,
+    ThreadBridge, ThreadCtx, ThreadHomeHandle, ThreadOutboundEffect, ThreadTierPool, TimerToken,
+    TurnOutcome, TurnOutcomeView, TypedGenServer, alloc_kernel_ref_id, enqueue_down_object_tuple,
     enqueue_exit_tuple_ext, fold_signal_into_actor, gate_bits, pack_alias_ref_id_ext,
-    read_local_ref_id,
+    read_local_ref_id, send_tagged_reply,
 };
 use dreamvm_core_bif::dist_entries;
 use dreamvm_core_code::{
@@ -103,6 +103,13 @@ pub enum KernelTurnEvent {
         alias_ref: u64,
         reason: DetachedTerm,
         priority: bool,
+    },
+    /// A suspend-protocol step or a `process_display/2` request for `target`. When the
+    /// target is gone, `dead_reply` is the `{Tag, Atom}` the sender gets back instead.
+    TargetRequest {
+        target: RawWord,
+        signal: SignalEnvelope,
+        dead_reply: Option<(DetachedTerm, u32)>,
     },
     PortExit {
         target: RawWord,
@@ -1042,6 +1049,7 @@ pub fn try_eval_kernel_bif<'code>(
             ))
         }
         ("link", 1 | 2) => Some(eval_link_bif(env, kctx, pc, *reds, arity)),
+        ("resume_process", 1) => Some(eval_resume_process_bif(env, kctx, pc, *reds)),
         ("unlink", 1) => {
             let target = env.regs[0];
             if target.as_port().is_some() {
@@ -2469,6 +2477,10 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
 ) -> Option<Result<RawWord, Result<usize, TurnOutcome>>> {
     let atoms = env.atoms?;
     match (fname, arity) {
+        ("suspend_process", 2) => Some(Ok(eval_erts_internal_suspend_process(env, kctx, atoms))),
+        ("process_display", 2) => {
+            Some(Ok(eval_erts_internal_process_display(env, kctx, atoms, pc)))
+        }
         ("spawn_system_process", 3) => {
             let (Some(m_atom), Some(f_atom), Some(raw_args)) = (
                 env.regs[0].as_atom(),
@@ -4873,8 +4885,15 @@ fn eval_one_process_info_item(
             }
             "trap_exit" => bool_word((slot.proc_flags_bits.load(Ordering::Acquire) & 1) != 0),
             "status" => {
-                let waiting = (slot.proc_flags_bits.load(Ordering::Acquire) & 2) != 0;
-                RawWord::atom(atoms.intern(if waiting { "waiting" } else { "runnable" }))
+                let bits = slot.proc_flags_bits.load(Ordering::Acquire);
+                let status = if (bits & dreamvm_core_actor::PROC_FLAG_SUSPENDED) != 0 {
+                    "suspended"
+                } else if (bits & 2) != 0 {
+                    "waiting"
+                } else {
+                    "runnable"
+                };
+                RawWord::atom(atoms.intern(status))
             }
             "group_leader" => kctx
                 .dir
@@ -5816,9 +5835,14 @@ impl SchedulerShard {
         let waiting = matches!(
             actor.hot.status,
             ActorStatus::WaitingRecv | ActorStatus::WaitingTimer
-        );
+        )) << 1;
+        let suspended_bit = if actor.hot.status == ActorStatus::Suspended {
+            dreamvm_core_actor::PROC_FLAG_SUSPENDED
+        } else {
+            0
+        };
         ps.proc_flags_bits.store(
-            dreamvm_core_actor::pack_proc_flags(actor.hot.trap_exit, waiting, actor.native_state()),
+            u32::from(actor.hot.trap_exit) | waiting_bit | suspended_bit,
             Ordering::Release,
         );
     }
@@ -5876,6 +5900,9 @@ impl SchedulerShard {
             batch.reverse();
             if let Some(Some(actor)) = self.slots.get_mut(idx) {
                 while let Some(sig) = batch.pop() {
+                    if matches!(sig, SignalEnvelope::DisplayBacktrace { .. }) {
+                        display_backtrace_of(actor, &self.code_server, &self.atoms);
+                    }
                     match fold_signal_into_actor(actor, sig, &self.dir, &mut self.timer_wheel) {
                         SignalFoldResult::KeepRunning { woke } => {
                             any_woke |= woke;
@@ -6578,6 +6605,26 @@ impl SchedulerShard {
                     .dir
                     .send_alias_exit(from_pid, alias_ref, reason, priority);
             }
+            KernelTurnEvent::TargetRequest {
+                target,
+                signal,
+                dead_reply,
+            } => {
+                let starts_suspend = matches!(
+                    signal,
+                    SignalEnvelope::Suspend(SuspendSignal::Monitor { .. })
+                );
+                if !self.route_signal(target, signal)
+                    && let Some(Some(sender)) = self.slots.get_mut(sender_slot as usize)
+                {
+                    if starts_suspend && let Some(cold) = sender.exec.cold_suspended.as_mut() {
+                        cold.suspendees.retain(|&(p, _)| p != target);
+                    }
+                    if let Some((tag, reply)) = dead_reply {
+                        send_tagged_reply(sender, &self.dir, from_pid, tag, RawWord::atom(reply));
+                    }
+                }
+            }
             KernelTurnEvent::PortExit {
                 target,
                 port,
@@ -6634,8 +6681,9 @@ impl SchedulerShard {
         while idx < self.on_load_waiters.len() {
             if self.on_load_waiters[idx].0 == mod_atom {
                 let (_, slot_idx) = self.on_load_waiters.swap_remove(idx);
-                if let Some(Some(actor)) = self.slots.get_mut(slot_idx as usize) {
-                    actor.hot.status = ActorStatus::Runnable;
+                if let Some(Some(actor)) = self.slots.get_mut(slot_idx as usize)
+                    && actor.wake_from_park()
+                {
                     self.run_queue.push_back(slot_idx);
                 }
             } else {
@@ -6663,8 +6711,9 @@ impl SchedulerShard {
                 let (_, slot_idx) = self.load_binary_waiters.swap_remove(idx);
                 if move_to_on_load {
                     self.on_load_waiters.push((mod_atom, slot_idx));
-                } else if let Some(Some(actor)) = self.slots.get_mut(slot_idx as usize) {
-                    actor.hot.status = ActorStatus::Runnable;
+                } else if let Some(Some(actor)) = self.slots.get_mut(slot_idx as usize)
+                    && actor.wake_from_park()
+                {
                     self.run_queue.push_back(slot_idx);
                 }
             } else {
@@ -6674,15 +6723,27 @@ impl SchedulerShard {
     }
 
     pub fn wake_autoload_waiters(&mut self, mod_atom: u32, move_to_on_load: bool) {
+        // OTP's preloaded modules are resident from boot, so a first call into one never
+        // costs the caller its place: it resumes ahead of anything that became runnable
+        // while its lazy load was serviced.
+        let preloaded = self
+            .atoms
+            .resolve(mod_atom)
+            .is_some_and(|name| crate::beam_ops::is_preloaded_module_name(&name));
         let mut idx = 0usize;
         while idx < self.autoload_waiters.len() {
             if self.autoload_waiters[idx].0 == mod_atom {
                 let (_, slot_idx) = self.autoload_waiters.swap_remove(idx);
                 if move_to_on_load {
                     self.on_load_waiters.push((mod_atom, slot_idx));
-                } else if let Some(Some(actor)) = self.slots.get_mut(slot_idx as usize) {
-                    actor.hot.status = ActorStatus::Runnable;
-                    self.run_queue.push_back(slot_idx);
+                } else if let Some(Some(actor)) = self.slots.get_mut(slot_idx as usize)
+                    && actor.wake_from_park()
+                {
+                    if preloaded {
+                        self.run_queue.push_front(slot_idx);
+                    } else {
+                        self.run_queue.push_back(slot_idx);
+                    }
                 }
             } else {
                 idx += 1;
@@ -6743,6 +6804,7 @@ impl SchedulerShard {
         // The name is free before linked processes see the exit.
         self.dir.unregister_pid(pid);
         let total_reds = actor.hot.total_reds;
+        dreamvm_core_actor::release_suspend_on_exit(&mut actor, &self.dir);
         let links = core::mem::replace(&mut actor.exec.links, Vec::new_in(OriginAlloc::new()));
         let monitors =
             core::mem::replace(&mut actor.exec.monitors, Vec::new_in(OriginAlloc::new()));
@@ -7538,6 +7600,9 @@ impl SimCluster {
                     {
                         self.halt_status = Some(code);
                         return Some(code);
+                    }
+                    if !self.shards[sched_idx].autoload_waiters.is_empty() {
+                        break;
                     }
                 }
                 continue;
@@ -8873,4 +8938,239 @@ fn pool_service_code_traps(
             s_dir.push_code_event(kind, mod_atom, flag);
         }
     }
+}
+
+/// `erts_internal:suspend_process/2` (`erts_internal_suspend_process_2`, `erl_process.c`).
+/// Answers `true`/`false`, the atoms `badarg`/`badopt`, or a reference the
+/// `erlang:suspend_process/1,2` wrapper then receives `{Ref, Result}` on.
+fn eval_erts_internal_suspend_process(
+    env: &mut InterpTurnEnv<'_, '_>,
+    kctx: &mut KernelTurnCtx<'_>,
+    atoms: &AtomTable,
+) -> RawWord {
+    let target = env.regs[0];
+    let opts = env.regs[1];
+    let badarg = RawWord::atom(ATOM_BADARG);
+    if target == env.self_pid || target.as_pid().is_none() {
+        return badarg;
+    }
+    let unless_suspending_a = atoms.intern("unless_suspending");
+    let asynchronous_a = atoms.intern("asynchronous");
+    let mut unless_suspending = false;
+    let mut async_req = false;
+    let mut reply_tag: Option<RawWord> = None;
+    let Some(items) = unpack_proper_list(env.heap, opts) else {
+        return RawWord::atom(atoms.intern("badopt"));
+    };
+    for item in items {
+        if item.as_atom() == Some(unless_suspending_a) {
+            unless_suspending = true;
+        } else if item.as_atom() == Some(asynchronous_a) {
+            async_req = true;
+        } else if let Some([tag_key, tag]) = tuple2_elements(env.heap, item)
+            && tag_key.as_atom() == Some(asynchronous_a)
+        {
+            async_req = true;
+            reply_tag = Some(tag);
+        } else {
+            return RawWord::atom(atoms.intern("badopt"));
+        }
+    }
+
+    let cold = ensure_cold_state(env.cold_suspended);
+    let existing = cold.suspendees.iter().position(|&(p, _)| p == target);
+    let (suspend, mut res, mut sync) = match (unless_suspending, existing) {
+        (false, Some(pos)) => {
+            let count = &mut cold.suspendees[pos].1;
+            if *count == u32::MAX {
+                return RawWord::atom(atoms.intern("system_limit"));
+            }
+            *count += 1;
+            (false, RawWord::atom(ATOM_TRUE), !async_req)
+        }
+        (true, Some(_)) => (false, RawWord::atom(ATOM_FALSE), !async_req),
+        (_, None) => {
+            cold.suspendees.push((target, 1));
+            (true, RawWord::atom(ATOM_TRUE), false)
+        }
+    };
+    if suspend {
+        if kctx.dir.is_alive(target) {
+            kctx.events.push(KernelTurnEvent::TargetRequest {
+                target,
+                signal: SignalEnvelope::Suspend(SuspendSignal::Monitor {
+                    suspender: env.self_pid,
+                }),
+                dead_reply: None,
+            });
+            sync = !async_req;
+        } else {
+            cold.suspendees.retain(|&(p, _)| p != target);
+            if !async_req {
+                res = badarg;
+            }
+        }
+    }
+    let mut reply_res = None;
+    if sync {
+        reply_res = res.as_atom();
+        let ref_id = alloc_kernel_ref_id();
+        let ref_w = alloc_local_ref_gc(env, ref_id);
+        reply_tag = Some(ref_w);
+        res = ref_w;
+    }
+    if let Some(tag) = reply_tag {
+        env.saved_words.push(res);
+        let tag_det = DetachedTerm::from_owner(env.heap, tag);
+        res = env.saved_words.pop().unwrap_or(res);
+        // `erts_proc_sig_send_sync_suspend`: an asynchronous request answers
+        // `suspended` / `not_suspended`, and `badarg` if the target is gone; a
+        // synchronous one answers its result, `internal_error`, or `exited`.
+        let (suspended_reply, other_reply, dead_reply) = match reply_res {
+            Some(r) => (r, atoms.intern("internal_error"), atoms.intern("exited")),
+            None => (
+                atoms.intern("suspended"),
+                atoms.intern("not_suspended"),
+                ATOM_BADARG,
+            ),
+        };
+        kctx.events.push(KernelTurnEvent::TargetRequest {
+            target,
+            signal: SignalEnvelope::Suspend(SuspendSignal::Sync {
+                requester: env.self_pid,
+                tag: tag_det.clone(),
+                suspended_reply,
+                other_reply,
+            }),
+            dead_reply: Some((tag_det, dead_reply)),
+        });
+    }
+    res
+}
+
+/// `erlang:resume_process/1` (`resume_process_1`, `erl_process.c`).
+fn eval_resume_process_bif(
+    env: &mut InterpTurnEnv<'_, '_>,
+    kctx: &mut KernelTurnCtx<'_>,
+    pc: usize,
+    reds: u32,
+) -> Result<RawWord, Result<usize, TurnOutcome>> {
+    let target = env.regs[0];
+    let entry = env.cold_suspended.as_mut().and_then(|cold| {
+        let pos = cold.suspendees.iter().position(|&(p, _)| p == target)?;
+        cold.suspendees[pos].1 -= 1;
+        if cold.suspendees[pos].1 == 0 {
+            cold.suspendees.swap_remove(pos);
+            Some(true)
+        } else {
+            Some(false)
+        }
+    });
+    let Some(released) = entry.filter(|_| target != env.self_pid) else {
+        let erl_a = env.atoms.map_or(0, |a| a.intern("erlang"));
+        let fun_a = env.atoms.map_or(0, |a| a.intern("resume_process"));
+        return Err(raise_bif_error_with_frame(
+            env,
+            pc,
+            reds,
+            RawWord::atom(ATOM_BADARG),
+            erl_a,
+            fun_a,
+            &[target],
+            Some("erl_erts_errors"),
+        ));
+    };
+    if released {
+        kctx.events.push(KernelTurnEvent::TargetRequest {
+            target,
+            signal: SignalEnvelope::Suspend(SuspendSignal::Demonitor {
+                suspender: env.self_pid,
+            }),
+            dead_reply: None,
+        });
+    }
+    Ok(RawWord::atom(ATOM_TRUE))
+}
+
+/// `erts_internal:process_display/2` (`erts_internal_process_display_2`,
+/// `erl_bif_info.c`): `badopt` unless `backtrace`, an immediate dump for the caller,
+/// and a reference answered with `{Ref, true | badarg}` for another process.
+fn eval_erts_internal_process_display(
+    env: &mut InterpTurnEnv<'_, '_>,
+    kctx: &mut KernelTurnCtx<'_>,
+    atoms: &AtomTable,
+    pc: usize,
+) -> RawWord {
+    let target = env.regs[0];
+    if env.regs[1].as_atom() != Some(atoms.intern("backtrace")) {
+        return RawWord::atom(atoms.intern("badopt"));
+    }
+    if target == env.self_pid {
+        let dump = crate::backtrace::render_backtrace(
+            &crate::backtrace::StackView {
+                module: env.module,
+                pc: pc as u32,
+                call_frames: env.call_frames,
+                saved_words: env.saved_words,
+            },
+            env.code_server,
+            env.heap,
+            atoms,
+        );
+        eprint!("{dump}");
+        return RawWord::atom(ATOM_TRUE);
+    }
+    if target.as_pid().is_none() || !kctx.dir.is_alive(target) {
+        return RawWord::atom(ATOM_BADARG);
+    }
+    let ref_w = alloc_local_ref_gc(env, alloc_kernel_ref_id());
+    let tag = DetachedTerm::from_owner(env.heap, ref_w);
+    kctx.events.push(KernelTurnEvent::TargetRequest {
+        target,
+        signal: SignalEnvelope::DisplayBacktrace {
+            requester: env.self_pid,
+            tag: tag.clone(),
+        },
+        dead_reply: Some((tag, ATOM_BADARG)),
+    });
+    ref_w
+}
+
+/// The two elements of a 2-tuple, or `None` for any other term.
+fn tuple2_elements(heap: &RegionOwner, w: RawWord) -> Option<[RawWord; 2]> {
+    if w.tag() != TAG_TUPLE {
+        return None;
+    }
+    heap.with_turn_read(w, |read, bw| {
+        if read.tuple_arity(bw)? != 2 {
+            return None;
+        }
+        Some([
+            read.tuple_element_1based(bw, 1)?.raw(),
+            read.tuple_element_1based(bw, 2)?.raw(),
+        ])
+    })
+    .flatten()
+}
+
+/// Writes a scheduled BEAM process's stack dump for `process_display/2`.
+fn display_backtrace_of(actor: &Actor, code_server: &CodeServer, atoms: &AtomTable) {
+    let ExecutionHome::Beam(beam) = &actor.exec.home else {
+        return;
+    };
+    let module = code_server
+        .get_by_id(beam.active_mod_id)
+        .unwrap_or(&beam.module);
+    let dump = crate::backtrace::render_backtrace(
+        &crate::backtrace::StackView {
+            module,
+            pc: actor.hot.pc,
+            call_frames: &beam.call_frames,
+            saved_words: &beam.saved_words,
+        },
+        Some(code_server),
+        &actor.exec.heap,
+        atoms,
+    );
+    eprint!("{dump}");
 }

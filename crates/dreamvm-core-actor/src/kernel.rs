@@ -526,7 +526,38 @@ pub enum SignalEnvelope {
     SetGroupLeader {
         leader: DetachedTerm,
     },
+    /// `erlang:suspend_process/2` / `resume_process/1` traffic (`ERTS_MON_TYPE_SUSPEND`
+    /// monitors and `ERTS_SIG_Q_OP_SYNC_SUSPEND`, `erl_process.c` / `erl_proc_sig_queue.c`).
+    Suspend(SuspendSignal),
+    /// `erlang:process_display(Pid, backtrace)` from another process: the target writes
+    /// its stack dump to standard error and replies `{Tag, true}` (an
+    /// `erts_proc_sig_send_rpc_request` running `process_display`, `erl_bif_info.c`).
+    DisplayBacktrace {
+        requester: RawWord,
+        tag: DetachedTerm,
+    },
     PollHome,
+}
+
+/// One step of the suspend protocol between a suspender and its suspendee.
+#[derive(Debug)]
+pub enum SuspendSignal {
+    /// The suspender's first `suspend_process` on this target: the target suspends.
+    Monitor { suspender: RawWord },
+    /// The suspender's count reached zero (or it exited): drop its hold.
+    Demonitor { suspender: RawWord },
+    /// Sent to a suspender when its suspendee exits, so `resume_process/1` fails `badarg`.
+    SuspendeeGone { suspendee: RawWord },
+    /// Reply `{Tag, Result}` to `requester` once every earlier signal is handled:
+    /// `suspended_reply` when the target is suspended, `other_reply` otherwise
+    /// (`not_suspended` for an asynchronous request and `internal_error` for a
+    /// synchronous one, `sync_suspend_reply`).
+    Sync {
+        requester: RawWord,
+        tag: DetachedTerm,
+        suspended_reply: u32,
+        other_reply: u32,
+    },
 }
 
 /// Spawn specification pushed into a target scheduler's `spawn_inbox`.
@@ -1781,6 +1812,11 @@ pub struct PidSlotDirectory {
     real_time_origin: RwLock<Option<Instant>>,
     has_bif_timers: AtomicBool,
     bif_timers: Mutex<HashMap<u64, ScheduledBifTimer>>,
+    /// BIF timers addressed by pid to a suspended process, as `(time_left_ms, message)`.
+    /// OTP 29 cancels them on suspend and re-creates them with fresh references on
+    /// resume (`erts_pause_bif_timers`, `erts_resume_paused_bif_timers`).
+    has_paused_bif_timers: AtomicBool,
+    paused_bif_timers: Mutex<HashMap<u64, Vec<(u64, DetachedTerm)>>>,
     has_subsystems: AtomicBool,
     subsystems_epoch: AtomicU64,
     subsystems: RwLock<Option<Arc<dyn CoreSubsystemHooks>>>,
@@ -1819,6 +1855,8 @@ impl PidSlotDirectory {
             real_time_origin: RwLock::new(None),
             has_bif_timers: AtomicBool::new(false),
             bif_timers: Mutex::new(HashMap::new()),
+            has_paused_bif_timers: AtomicBool::new(false),
+            paused_bif_timers: Mutex::new(HashMap::new()),
             has_subsystems: AtomicBool::new(false),
             subsystems_epoch: AtomicU64::new(0),
             subsystems: RwLock::new(None),
@@ -1924,6 +1962,17 @@ impl PidSlotDirectory {
         } else {
             now.saturating_add(delay_ms)
         };
+        if self.has_paused_bif_timers.load(Ordering::Acquire) {
+            let mut paused = self
+                .paused_bif_timers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(list) = paused.get_mut(&dest.0) {
+                // A timer created for a suspended pid starts paused (`setup_bif_timer`).
+                list.push((deadline_ms.saturating_sub(now), payload));
+                return;
+            }
+        }
         let mut guard = self.bif_timers.lock().unwrap_or_else(|e| e.into_inner());
         guard.insert(
             ref_id,
@@ -1939,6 +1988,63 @@ impl PidSlotDirectory {
             && let Some(first_shard) = self.shards.first()
         {
             first_shard.doorbell.notify();
+        }
+    }
+
+    /// Pauses every BIF timer addressed to `pid` (not to a registered name).
+    pub fn pause_bif_timers(&self, pid: RawWord) {
+        let now = self.current_clock_ms();
+        let mut paused_list = Vec::new();
+        {
+            let mut guard = self.bif_timers.lock().unwrap_or_else(|e| e.into_inner());
+            guard.retain(|_, t| {
+                if t.dest == pid {
+                    paused_list.push((
+                        t.deadline_ms.saturating_sub(now),
+                        core::mem::replace(&mut t.payload, DetachedTerm::immediate(RawWord::nil())),
+                    ));
+                    false
+                } else {
+                    true
+                }
+            });
+            if guard.is_empty() {
+                self.has_bif_timers.store(false, Ordering::Release);
+            }
+        }
+        let mut paused = self
+            .paused_bif_timers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        paused.insert(pid.0, paused_list);
+        self.has_paused_bif_timers.store(true, Ordering::Release);
+    }
+
+    /// Re-arms the BIF timers paused for `pid` with their remaining time and fresh
+    /// references; with `discard` (the process exited) they are dropped instead.
+    pub fn resume_bif_timers(&self, pid: RawWord, discard: bool) {
+        if !self.has_paused_bif_timers.load(Ordering::Acquire) {
+            return;
+        }
+        let list = {
+            let mut paused = self
+                .paused_bif_timers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let list = paused.remove(&pid.0);
+            if paused.is_empty() {
+                self.has_paused_bif_timers.store(false, Ordering::Release);
+            }
+            list
+        };
+        let Some(list) = list else {
+            return;
+        };
+        if discard {
+            return;
+        }
+        for (left_ms, payload) in list {
+            self.schedule_bif_timer(alloc_kernel_ref_id(), left_ms, false, pid, payload);
         }
     }
 
@@ -2956,9 +3062,169 @@ pub fn fold_signal_into_actor(
             actor.set_group_leader(&leader);
             SignalFoldResult::KeepRunning { woke: false }
         }
+        SignalEnvelope::Suspend(step) => fold_suspend_signal(actor, step, dir, wheel),
+        SignalEnvelope::DisplayBacktrace { requester, tag } => {
+            // A scheduler that runs BEAM code renders the dump before folding; a
+            // home with no BEAM stack has nothing to print.
+            send_tagged_reply(
+                actor,
+                dir,
+                requester,
+                tag,
+                RawWord::atom(dreamvm_core_word::ATOM_TRUE),
+            );
+            SignalFoldResult::KeepRunning { woke: false }
+        }
         SignalEnvelope::PollHome => {
             let woke = actor.wake_on_message(wheel);
             SignalFoldResult::KeepRunning { woke }
         }
+    }
+}
+
+/// `proc_flags_bits` telemetry bit published while a process is suspended, so another
+/// scheduler's `process_info(Pid, status)` reads `suspended`.
+pub const PROC_FLAG_SUSPENDED: u32 = 1 << 2;
+
+fn fold_suspend_signal(
+    actor: &mut Actor,
+    step: SuspendSignal,
+    dir: &PidSlotDirectory,
+    wheel: &mut LocalTimerWheel,
+) -> SignalFoldResult {
+    let pid = actor.hot.pid;
+    match step {
+        SuspendSignal::Monitor { suspender } => {
+            let cold = actor
+                .exec
+                .cold_suspended
+                .get_or_insert_with(crate::ColdSuspendedState::new_empty);
+            cold.suspended_by.push(suspender);
+            if cold.suspended_by.len() == 1 {
+                // `suspend_process` + `erts_pause_proc_timer` + `erts_pause_bif_timers`.
+                cold.suspend_prior_status = actor.hot.status;
+                cold.suspend_timer_left = None;
+                if actor.hot.status == ActorStatus::WaitingTimer
+                    && actor.hot.active_timer.is_some()
+                    && !matches!(actor.exec.home, crate::ExecutionHome::RustFuture(_))
+                {
+                    cold.suspend_timer_left = wheel.cancel(actor.hot.active_timer);
+                    actor.hot.active_timer = crate::TimerToken::NONE;
+                }
+                actor.hot.status = ActorStatus::Suspended;
+                dir.pause_bif_timers(pid);
+                if let Some(slot) = dir.slot_for_pid(pid) {
+                    slot.proc_flags_bits
+                        .fetch_or(PROC_FLAG_SUSPENDED, Ordering::AcqRel);
+                }
+            }
+            SignalFoldResult::KeepRunning { woke: false }
+        }
+        SuspendSignal::Demonitor { suspender } => {
+            let Some(cold) = actor.exec.cold_suspended.as_mut() else {
+                return SignalFoldResult::KeepRunning { woke: false };
+            };
+            let Some(pos) = cold.suspended_by.iter().position(|&p| p == suspender) else {
+                return SignalFoldResult::KeepRunning { woke: false };
+            };
+            cold.suspended_by.swap_remove(pos);
+            if !cold.suspended_by.is_empty() {
+                return SignalFoldResult::KeepRunning { woke: false };
+            }
+            // `erts_resume` + `erts_resume_paused_proc_timer` + `erts_resume_paused_bif_timers`.
+            let prior = cold.suspend_prior_status;
+            let timer_left = cold.suspend_timer_left.take();
+            actor.hot.status = prior;
+            if prior == ActorStatus::WaitingTimer
+                && let Some(left_ms) = timer_left
+            {
+                actor.hot.active_timer = wheel.schedule(left_ms, pid.0);
+            }
+            dir.resume_bif_timers(pid, false);
+            if let Some(slot) = dir.slot_for_pid(pid) {
+                slot.proc_flags_bits
+                    .fetch_and(!PROC_FLAG_SUSPENDED, Ordering::AcqRel);
+            }
+            SignalFoldResult::KeepRunning {
+                woke: prior == ActorStatus::Runnable,
+            }
+        }
+        SuspendSignal::SuspendeeGone { suspendee } => {
+            if let Some(cold) = actor.exec.cold_suspended.as_mut() {
+                cold.suspendees.retain(|&(p, _)| p != suspendee);
+            }
+            SignalFoldResult::KeepRunning { woke: false }
+        }
+        SuspendSignal::Sync {
+            requester,
+            tag,
+            suspended_reply,
+            other_reply,
+        } => {
+            let reply = if actor.hot.status == ActorStatus::Suspended {
+                suspended_reply
+            } else {
+                other_reply
+            };
+            send_tagged_reply(actor, dir, requester, tag, RawWord::atom(reply));
+            SignalFoldResult::KeepRunning { woke: false }
+        }
+    }
+}
+
+/// Sends `{Tag, Value}` from `actor` to `to` as an ordinary message.
+pub fn send_tagged_reply(
+    actor: &mut Actor,
+    dir: &PidSlotDirectory,
+    to: RawWord,
+    tag: DetachedTerm,
+    value: RawWord,
+) {
+    let tag_w = tag.materialize_into(&mut actor.exec.heap);
+    ensure_proc_vec_space(&mut actor.exec.heap.young, actor.exec.heap.young_top, 3);
+    let idx = actor.exec.heap.young_top;
+    actor.exec.heap.young[idx] = RawWord::tuple_header(2);
+    actor.exec.heap.young[idx + 1] = tag_w;
+    actor.exec.heap.young[idx + 2] = value;
+    actor.exec.heap.young_top = idx + 3;
+    actor.hot.young_top = actor.exec.heap.young_top as u32;
+    actor.hot.young_limit = actor.exec.heap.young_capacity() as u32;
+    let tup = RawWord::direct(TAG_TUPLE, SPACE_YOUNG, idx);
+    let payload = DetachedTerm::from_owner(&mut actor.exec.heap, tup);
+    let _ = dir.send_signal(
+        to,
+        SignalEnvelope::Message {
+            from: actor.hot.pid,
+            payload,
+        },
+    );
+}
+
+/// Releases the suspend relationships of an exiting process: every process it suspends
+/// loses this hold, every suspender forgets it, and its own paused BIF timers are dropped.
+pub fn release_suspend_on_exit(actor: &mut Actor, dir: &PidSlotDirectory) {
+    let Some(cold) = actor.exec.cold_suspended.as_mut() else {
+        return;
+    };
+    if cold.suspendees.is_empty() && cold.suspended_by.is_empty() {
+        return;
+    }
+    let pid = actor.hot.pid;
+    for (suspendee, _) in core::mem::replace(&mut cold.suspendees, Vec::new_in(OriginAlloc::new()))
+    {
+        let _ = dir.send_signal(
+            suspendee,
+            SignalEnvelope::Suspend(SuspendSignal::Demonitor { suspender: pid }),
+        );
+    }
+    let suspenders = core::mem::replace(&mut cold.suspended_by, Vec::new_in(OriginAlloc::new()));
+    if !suspenders.is_empty() {
+        dir.resume_bif_timers(pid, true);
+    }
+    for suspender in suspenders {
+        let _ = dir.send_signal(
+            suspender,
+            SignalEnvelope::Suspend(SuspendSignal::SuspendeeGone { suspendee: pid }),
+        );
     }
 }

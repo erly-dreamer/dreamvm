@@ -6775,8 +6775,8 @@ fn eval_load_nif(
 }
 
 #[inline]
-fn is_preloaded_module_name(name: &str) -> bool {
-    dreamvm_core_code::OTP_PRELOADED_MODULES.contains(&name)
+pub(crate) fn is_preloaded_module_name(name: &str) -> bool {
+    OTP29_PRELOADED_MODULES.contains(&name)
 }
 
 fn is_erlang_runtime_builtin_export(fname: &str, arity: u8) -> bool {
@@ -6823,6 +6823,7 @@ fn is_erlang_runtime_builtin_export(fname: &str, arity: u8) -> bool {
             | ("spawn_opt", 2 | 4)
             | ("link", 1 | 2)
             | ("unlink", 1)
+            | ("resume_process", 1)
             | ("monitor", 2 | 3)
             | ("demonitor", 1 | 2)
             | ("alias", 0 | 1)
@@ -8777,6 +8778,8 @@ pub fn is_native_bif_mfa_with_cs(
             && matches!(
                 (f.as_str(), arity),
                 ("cmp_term", 2)
+                    | ("suspend_process", 2)
+                    | ("process_display", 2)
                     | ("erase_persistent_terms", 0)
                     | ("prepare_loading", 2)
                     | ("spawn_system_process", 3)

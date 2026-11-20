@@ -1136,6 +1136,7 @@ impl ActorKernel {
             }
         }
         self.mailbox_buffers[slot_idx as usize] = None;
+        crate::kernel::release_suspend_on_exit(&mut actor, &self.dir);
 
         let links = core::mem::replace(&mut actor.exec.links, Vec::new_in(OriginAlloc::new()));
         let monitors =

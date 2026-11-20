@@ -137,12 +137,13 @@ pub use homes::{
 };
 pub use kernel::{
     ALIAS_ONESHOT_REPLY_FLAG, ALIAS_PRIORITY_FLAG, ALIAS_REF_FLAG, CoreSubsystemHooks,
-    DetachedTerm, PendingSpawn, PidSlot, PidSlotDirectory, ProcessLimit, ProcessSlab,
-    SchedulerDoorbell, SchedulerShardDir, SignalEnvelope, SignalFoldResult, SpawnMemOpts,
-    SpawnTarget, alloc_kernel_ref_id, alloc_local_ref_on_owner, enqueue_down_object_tuple,
-    enqueue_down_ref_tuple, enqueue_exit_tuple, enqueue_exit_tuple_ext,
+    DetachedTerm, PROC_FLAG_SUSPENDED, PendingSpawn, PidSlot, PidSlotDirectory, ProcessLimit,
+    ProcessSlab, SchedulerDoorbell, SchedulerShardDir, SignalEnvelope, SignalFoldResult,
+    SpawnMemOpts, SpawnTarget, SuspendSignal, alloc_kernel_ref_id, alloc_local_ref_on_owner,
+    enqueue_down_object_tuple, enqueue_down_ref_tuple, enqueue_exit_tuple, enqueue_exit_tuple_ext,
     flush_monitor_down_from_mailbox, fold_signal_into_actor, monitor_node_when_not_alive,
-    pack_alias_ref_id, pack_alias_ref_id_ext, read_local_ref_id, unpack_alias_ref_id,
+    pack_alias_ref_id, pack_alias_ref_id_ext, read_local_ref_id, release_suspend_on_exit,
+    send_tagged_reply, unpack_alias_ref_id,
 };
 pub use observability::{FlightEvent, FlightKind, FlightRing, IncidentSnapshot, gate_bits};
 pub use substrate::{
@@ -806,6 +807,9 @@ pub enum ActorStatus {
     WaitingTimer = 2,
     Completed = 3,
     Faulted = 4,
+    /// Held by `erlang:suspend_process/1,2`; the status it left is kept in
+    /// [`ColdSuspendedState::suspend_prior_status`] until the last suspender resumes it.
+    Suspended = 5,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1190,6 +1194,15 @@ pub struct ColdSuspendedState {
     /// Links created with `link/2`'s `priority` option (`ERTS_ML_FLG_PRIO_ML`): a
     /// trapped exit arriving over one of them becomes a priority message.
     pub prio_links: Vec<RawWord, OriginAlloc<Processes>>,
+    /// Suspender side of `suspend_process/1,2`: each suspendee and this process's
+    /// outstanding suspend count on it (`ERTS_MON_TYPE_SUSPEND` origin monitors).
+    pub suspendees: Vec<(RawWord, u32), OriginAlloc<Processes>>,
+    /// Suspendee side: one entry per process holding this one suspended.
+    pub suspended_by: Vec<RawWord, OriginAlloc<Processes>>,
+    /// The status a suspended process returns to on its last resume.
+    pub suspend_prior_status: ActorStatus,
+    /// Remaining `receive ... after` time paused by the suspension.
+    pub suspend_timer_left: Option<u64>,
     /// What a Rust service asked for when it resumed after a same-pid BEAM apply;
     /// it runs before the service's next mailbox message.
     pub pending_service_step: Option<crate::homes::ServiceTurnStep>,
@@ -1225,6 +1238,10 @@ impl ColdSuspendedState {
                 group_leader: None,
                 error_handler: None,
                 prio_links: Vec::new_in(OriginAlloc::new()),
+                suspendees: Vec::new_in(OriginAlloc::new()),
+                suspended_by: Vec::new_in(OriginAlloc::new()),
+                suspend_prior_status: ActorStatus::Runnable,
+                suspend_timer_left: None,
                 pending_service_step: None,
             },
             OriginAlloc::new(),
@@ -1874,8 +1891,52 @@ impl Actor {
                 self.hot.status = ActorStatus::Runnable;
                 true
             }
+            ActorStatus::Suspended => {
+                self.note_wake_while_suspended();
+                false
+            }
             _ => false,
         }
+    }
+
+    /// Makes a process parked on a code load or similar wait runnable, unless it is
+    /// suspended, in which case it becomes runnable when resumed. Returns whether the
+    /// caller should enqueue it now.
+    pub fn wake_from_park(&mut self) -> bool {
+        if self.hot.status == ActorStatus::Suspended {
+            if let Some(cold) = self.exec.cold_suspended.as_mut() {
+                cold.suspend_prior_status = ActorStatus::Runnable;
+                cold.suspend_timer_left = None;
+            }
+            return false;
+        }
+        self.hot.status = ActorStatus::Runnable;
+        true
+    }
+
+    /// A message arrived for a suspended process that was waiting in a receive: it
+    /// resumes runnable, and a paused `after` timer no longer applies.
+    #[cold]
+    fn note_wake_while_suspended(&mut self) {
+        let Some(cold) = self.exec.cold_suspended.as_mut() else {
+            return;
+        };
+        if !matches!(
+            cold.suspend_prior_status,
+            ActorStatus::WaitingRecv | ActorStatus::WaitingTimer
+        ) {
+            return;
+        }
+        if cold.hibernated {
+            cold.hibernated = false;
+        } else if self.is_clauseless_beam_wait() {
+            return;
+        }
+        let Some(cold) = self.exec.cold_suspended.as_mut() else {
+            return;
+        };
+        cold.suspend_prior_status = ActorStatus::Runnable;
+        cold.suspend_timer_left = None;
     }
 }
 
