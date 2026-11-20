@@ -4329,13 +4329,38 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                 return Err(TurnOutcome::WAITING_RECV);
             }
             _ => {
-                env.raising_bif = Some((mod_atom, fun_atom, arity));
-                let kernel = match kctx.as_deref_mut() {
-                    Some(kc) => try_eval_kernel_bif(env, kc, pc, reds, fname, arity),
-                    None => None,
-                };
-                env.raising_bif = None;
-                if let Some(kres) = kernel {
+                // The target answers `{Ref, Result}`; wait for it as OTP's
+                // `process_info_bif` traps to `erts_internal:await_result/1`.
+                if fname == "process_info"
+                    && arity == 2
+                    && let Some(atoms) = env.atoms
+                    && let Some(cs) = env.code_server
+                    && let Some(kc) = kctx.as_deref_mut()
+                {
+                    let await_mod = atoms.intern("erts_internal");
+                    let await_fun = atoms.intern("await_result");
+                    // The request goes out only once the wait can run, so a load
+                    // retry never sends it twice.
+                    if cs.resolve_export(await_mod, await_fun, 1).is_none() {
+                        if cs.has_autoload_candidate(await_mod) {
+                            *env.pc = pc as u32;
+                            *env.reductions_left = 0;
+                            *reds = 0;
+                            return Err(TurnOutcome {
+                                kind: dreamvm_core_actor::TurnKind::Trap,
+                                payload: dreamvm_core_code::pack_autoload_trap_payload(await_mod),
+                            });
+                        }
+                    } else if crate::cluster::request_remote_process_info(env, kc).is_some() {
+                        *reds = reds.saturating_sub(1);
+                        return dispatch_mfa_dynamic_with_kernel(
+                            env, pc, reds, await_mod, await_fun, 1, is_tail, kctx,
+                        );
+                    }
+                }
+                if let Some(kc) = kctx.as_deref_mut()
+                    && let Some(kres) = try_eval_kernel_bif(env, kc, pc, reds, fname, arity)
+                {
                     *reds = reds.saturating_sub(1);
                     return match kres {
                         Ok(val) => finish_bif_call_return(env, pc, *reds, val, is_tail, kctx),
