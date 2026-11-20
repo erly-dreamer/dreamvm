@@ -28,7 +28,7 @@ use dreamvm_core_heap::bs_match::{
     bs_get_u8_raw, bs_get_u16_be_raw, bs_get_u32_be_raw, bs_start_match_raw,
 };
 use dreamvm_core_heap::compare::{beam_cmp_with_atom_table, beam_eq_arith, beam_eq_exact};
-use dreamvm_core_heap::etf_wire::LocalFunWireMeta;
+use dreamvm_core_heap::etf_wire::{LocalFunEncoder, LocalFunWireMeta};
 use dreamvm_core_heap::flatmap::{MAX_FLATMAP_ARITY, alloc_flatmap_with_descriptor_raw};
 use dreamvm_core_heap::hamt::{
     alloc_empty_hamt_raw, hamt_get_in_heap, hamt_insert_raw, map_put_raw,
@@ -6741,6 +6741,23 @@ fn format_external_identity(
 /// Encodes `args_raw[0]` with the options in `args_raw[1]` (when `arity == 2`) as
 /// `erlang:term_to_binary/1,2` does, under the VM's node identity.
 ///
+/// The local funs `term_to_binary/1,2` writes: the calling turn's modules and
+/// this VM's `init` process as creator.
+struct TurnLocalFuns<F> {
+    lambda: F,
+    creator: RawWord,
+}
+
+impl<F: Fn(u8, u64) -> Option<LocalFunWireMeta>> LocalFunEncoder for TurnLocalFuns<F> {
+    fn lambda(&self, flags: u8, packed: u64) -> Option<LocalFunWireMeta> {
+        (self.lambda)(flags, packed)
+    }
+
+    fn creator(&self) -> Option<RawWord> {
+        Some(self.creator)
+    }
+}
+
 /// `measure_only` is `erlang:external_size/1,2`: the size is that of the
 /// uncompressed form, so a `compressed` option is validated and then ignored.
 /// `iovec` also reports the payloads `term_to_iovec` references.
@@ -6752,7 +6769,6 @@ fn encode_term_bytes(
     measure_only: bool,
     iovec: bool,
 ) -> Result<dreamvm_etf::core_wire::CoreIovecEncoding, (BifErr, RawWord)> {
-    let self_pid = env.self_pid;
     let cur_mod = env.module;
     let cs_opt = env.code_server;
     let fallback_nodes = dreamvm_core_word::NodeIdentityTable::new();
@@ -6786,7 +6802,7 @@ fn encode_term_bytes(
         ..opts
     };
 
-    let resolver = |flags: u8, packed: u64| -> Option<LocalFunWireMeta> {
+    let lambda = |flags: u8, packed: u64| -> Option<LocalFunWireMeta> {
         let lam_idx = (packed >> 32) as usize;
         let target_mod = if (flags & CLOSURE_FLAG_HAS_MOD_ID) != 0 {
             let mod_id = packed as u32;
@@ -6809,8 +6825,11 @@ fn encode_term_bytes(
             index: lam.index,
             old_index: lam.old_index as i32,
             old_uniq: lam.old_uniq as i32,
-            creator_pid: self_pid,
         })
+    };
+    let resolver = TurnLocalFuns {
+        lambda,
+        creator: fun_info_init_pid(env),
     };
 
     let encoded_res = env.heap.with_turn_read(term, |read, _| {
@@ -8471,6 +8490,15 @@ fn process_cpu_ms() -> u64 {
     user.saturating_add(system).saturating_mul(10)
 }
 
+/// `fun_info(F, pid)` of a local fun: this VM's `init` process since OTP 27
+/// (`erl_bif_info.c`, `erts_init_process_id`), whoever created the fun. A VM that
+/// never booted `init` reports the caller.
+fn fun_info_init_pid(env: &InterpTurnEnv<'_, '_>) -> RawWord {
+    env.code_server
+        .and_then(|cs| cs.boot_init.get().copied())
+        .unwrap_or(env.self_pid)
+}
+
 fn eval_fun_info_or_to_list(
     env: &mut InterpTurnEnv<'_, '_>,
     pc: usize,
@@ -8711,10 +8739,9 @@ fn eval_fun_info_or_to_list(
             let old_idx = (meta0 as u32) as i32;
             let old_uniq = words.get(1).and_then(|w| w.as_small()).unwrap_or(0) as u32;
             let uniq_bin = words.get(2).copied().unwrap_or(RawWord::nil());
-            let cpid = words.get(3).copied().unwrap_or(env.self_pid);
             let free_vars = words.get(4..).unwrap_or(&[]);
             match ks.as_str() {
-                "pid" => cpid,
+                "pid" => fun_info_init_pid(env),
                 "module" => RawWord::atom(m_atom),
                 "new_index" => RawWord::small(i64::from(new_idx)),
                 "new_uniq" => uniq_bin,
@@ -8799,7 +8826,7 @@ fn eval_fun_info_or_to_list(
                 ));
             };
             match ks.as_str() {
-                "pid" => env.self_pid,
+                "pid" => fun_info_init_pid(env),
                 "module" => RawWord::atom(tm.name_atom),
                 "new_index" => RawWord::small(i64::from(lam.index)),
                 "new_uniq" => {

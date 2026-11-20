@@ -17,8 +17,8 @@ use dreamvm_config::{DistTlsVerify, NodeNameMode, VmConfig};
 use dreamvm_core_actor::PidSlotDirectory;
 use dreamvm_core_code::CLOSURE_FLAG_HAS_MOD_ID;
 use dreamvm_core_exec::CodeServerView;
-use dreamvm_core_heap::etf_wire::{LocalFunWireMeta, SharedLocalFunResolver};
-use dreamvm_core_word::{AtomTable, NodeIdentityTable};
+use dreamvm_core_heap::etf_wire::{LocalFunEncoder, LocalFunWireMeta, SharedLocalFunResolver};
+use dreamvm_core_word::{AtomTable, NodeIdentityTable, RawWord};
 use dreamvm_node::core_node::{CoreDreamNode, CoreNodeError, CoreTlsConfig};
 use dreamvm_node::{
     BoundNode, EpmdLease, EpmdOwnership, NodeBringup, NodeStartError, NodeStartOptions, StartedNode,
@@ -198,32 +198,8 @@ impl DistBringup {
         Ok(BoundNode::new(node, epmd_lease, bound, epmd_addr))
     }
 
-    /// Local funs travel as `NEW_FUN_EXT` with their defining module's lambda metadata
-    /// and, since OTP 27, the sending node's `init` process as creator
-    /// (`erts/emulator/beam/external.c:3974`).
     fn local_fun_resolver(&self) -> SharedLocalFunResolver {
-        let code_server_view = self.code_server.clone();
-        let dir = Arc::clone(&self.dir);
-        let init_atom = self.atoms.intern("init");
-        Arc::new(move |flags: u8, packed: u64| {
-            let code_server = code_server_view.current();
-            let lam_idx = (packed >> 32) as usize;
-            let module = if (flags & CLOSURE_FLAG_HAS_MOD_ID) != 0 {
-                code_server.get_by_id(packed as u32)?
-            } else {
-                code_server.get_by_id(code_server.active_id_of(packed as u32)?)?
-            };
-            let lam = module.lambdas.get(lam_idx)?;
-            Some(LocalFunWireMeta {
-                mod_atom: module.name_atom,
-                arity: lam.arity,
-                uniq: module.md5,
-                index: lam.index,
-                old_index: lam.old_index as i32,
-                old_uniq: lam.old_uniq as i32,
-                creator_pid: dir.whereis_name(init_atom)?,
-            })
-        })
+        Arc::new(VmLocalFuns(self.code_server.clone()))
     }
 
     /// The process `erlang:system_logger/1` names: the registered `logger` by default.
@@ -270,6 +246,36 @@ impl DistBringup {
         node.listen(SocketAddr::from(([0, 0, 0, 0], 0)))
             .await
             .map_err(DistStartError::Listen)
+    }
+}
+
+/// Local funs travel as `NEW_FUN_EXT` with their defining module's lambda metadata
+/// and, since OTP 27, the sending node's `init` process as creator
+/// (`erts/emulator/beam/external.c`).
+struct VmLocalFuns(CodeServerView);
+
+impl LocalFunEncoder for VmLocalFuns {
+    fn lambda(&self, flags: u8, packed: u64) -> Option<LocalFunWireMeta> {
+        let code_server = self.0.current();
+        let lam_idx = (packed >> 32) as usize;
+        let module = if (flags & CLOSURE_FLAG_HAS_MOD_ID) != 0 {
+            code_server.get_by_id(packed as u32)?
+        } else {
+            code_server.get_by_id(code_server.active_id_of(packed as u32)?)?
+        };
+        let lam = module.lambdas.get(lam_idx)?;
+        Some(LocalFunWireMeta {
+            mod_atom: module.name_atom,
+            arity: lam.arity,
+            uniq: module.md5,
+            index: lam.index,
+            old_index: lam.old_index as i32,
+            old_uniq: lam.old_uniq as i32,
+        })
+    }
+
+    fn creator(&self) -> Option<RawWord> {
+        self.0.current().boot_init.get().copied()
     }
 }
 

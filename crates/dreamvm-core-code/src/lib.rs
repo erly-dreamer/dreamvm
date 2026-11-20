@@ -2072,6 +2072,12 @@ pub struct CodeServerShared {
     /// `erts_debug:set_internal_state(available_internal_state, _)`.
     pub available_internal_state: core::sync::atomic::AtomicBool,
     pub system_logger: AtomicU64,
+    /// This VM's `init` process, OTP's `erts_init_process_id`: the first process
+    /// registered as `init` (`init:boot/1` registers itself before running any
+    /// other code). Unregistering, re-registering, or its exit never replace it.
+    /// Every local fun reports it from `erlang:fun_info(F, pid)` and carries it as
+    /// its creator on the wire.
+    pub boot_init: std::sync::OnceLock<dreamvm_core_word::RawWord>,
     pub defined_cpu_topology: std::sync::RwLock<Option<cpu_topology::CpuTopology>>,
 }
 
@@ -2227,6 +2233,7 @@ impl CodeServer {
                 outstanding_system_requests_limit: core::sync::atomic::AtomicUsize::new(0),
                 available_internal_state: core::sync::atomic::AtomicBool::new(false),
                 system_logger: AtomicU64::new(0),
+                boot_init: std::sync::OnceLock::new(),
                 defined_cpu_topology: std::sync::RwLock::new(None),
             }),
         }

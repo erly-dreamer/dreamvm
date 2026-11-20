@@ -1609,14 +1609,24 @@ pub struct LocalFunWireMeta {
     pub index: u32,
     pub old_index: i32,
     pub old_uniq: i32,
-    pub creator_pid: RawWord,
 }
 
-pub type ResolveLocalFunFn<'a> = &'a dyn Fn(u8, u64) -> Option<LocalFunWireMeta>;
+/// How the encoder writes this VM's local funs as `TAG_NEW_FUN_EXT`.
+pub trait LocalFunEncoder {
+    /// The defining module's lambda metadata for a local closure's `flags` and
+    /// `packed` word, or `None` when the module is not loaded.
+    fn lambda(&self, flags: u8, packed: u64) -> Option<LocalFunWireMeta>;
 
-/// A VM-wide [`ResolveLocalFunFn`] that distribution encoders keep per connection.
-pub type SharedLocalFunResolver =
-    std::sync::Arc<dyn Fn(u8, u64) -> Option<LocalFunWireMeta> + Send + Sync>;
+    /// The creator pid every local fun carries, received funs included: this
+    /// VM's `init` process since OTP 27 (`external.c`, `erts_init_process_id`).
+    /// `None` before the VM has an `init` process.
+    fn creator(&self) -> Option<RawWord>;
+}
+
+pub type ResolveLocalFunFn<'a> = &'a dyn LocalFunEncoder;
+
+/// A VM-wide [`LocalFunEncoder`] that distribution encoders keep per connection.
+pub type SharedLocalFunResolver = std::sync::Arc<dyn LocalFunEncoder + Send + Sync>;
 
 /// Encodes any `RawWord` graph from `TurnRead<'_, '_>` or `&HeapMut<'_>` (including
 /// `TAG_OVERFLOW`) into ETF v131 bytes using an explicit work-stack (`0` recursion).
@@ -2068,7 +2078,9 @@ fn encode_term_body_with_cache(
                                     .as_slice()
                                     .try_into()
                                     .map_err(|_| EtfEncodeErr::BadTerm)?;
-                                let creator_w = *tail.get(5).ok_or(EtfEncodeErr::BadTerm)?;
+                                let creator_w = resolve_fun
+                                    .and_then(LocalFunEncoder::creator)
+                                    .unwrap_or(*tail.get(5).ok_or(EtfEncodeErr::BadTerm)?);
                                 let free_vars: Vec<RawWord> = tail
                                     .get(6..6 + env_len)
                                     .ok_or(EtfEncodeErr::BadTerm)?
@@ -2089,8 +2101,8 @@ fn encode_term_body_with_cache(
                                 }
                                 stack.push(EncodeWork::Term(creator_w));
                             } else {
-                                let meta = resolve_fun
-                                    .and_then(|f| f(flags, packed))
+                                let (meta, creator) = resolve_fun
+                                    .and_then(|r| Some((r.lambda(flags, packed)?, r.creator()?)))
                                     .ok_or(EtfEncodeErr::UnsupportedTerm)?;
                                 let free_vars: Vec<RawWord> = tail
                                     .get(2..2 + payload)
@@ -2115,7 +2127,7 @@ fn encode_term_body_with_cache(
                                 for &fv in free_vars.iter().rev() {
                                     stack.push(EncodeWork::Term(fv));
                                 }
-                                stack.push(EncodeWork::Term(meta.creator_pid));
+                                stack.push(EncodeWork::Term(creator));
                             }
                         }
                         HDR_NATIVE_REC => {
@@ -4698,9 +4710,7 @@ impl FragmentFramer {
             max_hdr_cache_bytes,
         };
         let local_funs = self.local_funs.clone();
-        let resolve_fun = local_funs
-            .as_deref()
-            .map(|f| f as &dyn Fn(u8, u64) -> Option<LocalFunWireMeta>);
+        let resolve_fun = local_funs.as_deref().map(|f| f as &dyn LocalFunEncoder);
         encode_term_body_with_cache(src, ctrl, ctx, opts, Some(dc), resolve_fun, &mut body)?;
         let ctrl_len = body.len();
         if let Some(pay) = payload {

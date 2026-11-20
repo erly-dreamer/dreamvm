@@ -1371,11 +1371,15 @@ fn eval_register(
     {
         return raise_reg_badarg(env, pc, reds, "register", &[name_w, pid_w]);
     }
-    if let Some(cs) = env.code_server
-        && env.atoms.and_then(|a| a.resolve(name_atom)).as_deref() == Some("application_controller")
-    {
-        cs.real_application_controller
-            .store(true, core::sync::atomic::Ordering::Release);
+    if let Some(cs) = env.code_server {
+        if name_atom == dreamvm_core_word::ATOM_INIT && pid_w.as_pid().is_some() {
+            let _ = cs.boot_init.set(pid_w);
+        } else if env.atoms.and_then(|a| a.resolve(name_atom)).as_deref()
+            == Some("application_controller")
+        {
+            cs.real_application_controller
+                .store(true, core::sync::atomic::Ordering::Release);
+        }
     }
     emit_proc_trace_event(env, kctx, "register", name_w);
     Ok(RawWord::atom(ATOM_TRUE))

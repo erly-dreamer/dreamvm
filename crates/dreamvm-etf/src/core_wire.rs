@@ -13,14 +13,14 @@ use std::io::Read;
 use dreamvm_core_heap::etf_wire::{
     DetachedEtfSlab, ETF_VERSION_MAGIC, EXT_KIND_PID, EXT_KIND_PORT, EXT_KIND_REF,
     EXT_REF_NODE_SLOT_MASK, EtfContext, EtfDecodeErr, EtfDecodeOpts, EtfEncodeErr, EtfEncodeOpts,
-    IovecMark, LocalFunWireMeta, MAX_ATOM_CHARACTERS, MAX_BIGINT_BYTES, MAX_ETF_BYTES,
-    MAX_ETF_CONTAINERS, MAX_REF_IDS, RawWordSource, ResolveLocalFunFn, ScalarPair, TAG_ATOM_EXT,
-    TAG_ATOM_UTF8_EXT, TAG_BINARY_EXT, TAG_BIT_BINARY_EXT, TAG_EXPORT_EXT, TAG_FLOAT_EXT,
-    TAG_INTEGER_EXT, TAG_LARGE_BIG_EXT, TAG_LARGE_TUPLE_EXT, TAG_LIST_EXT, TAG_MAP_EXT,
-    TAG_NEW_FLOAT_EXT, TAG_NEW_FUN_EXT, TAG_NEW_PID_EXT, TAG_NEW_PORT_EXT, TAG_NEW_REFERENCE_EXT,
-    TAG_NEWER_REFERENCE_EXT, TAG_NIL_EXT, TAG_PID_EXT, TAG_PORT_EXT, TAG_RECORD_EXT,
-    TAG_REFERENCE_EXT, TAG_SMALL_ATOM_EXT, TAG_SMALL_ATOM_UTF8_EXT, TAG_SMALL_BIG_EXT,
-    TAG_SMALL_INTEGER_EXT, TAG_SMALL_TUPLE_EXT, TAG_STRING_EXT, TAG_V4_PORT_EXT,
+    IovecMark, LocalFunEncoder, LocalFunWireMeta, MAX_ATOM_CHARACTERS, MAX_BIGINT_BYTES,
+    MAX_ETF_BYTES, MAX_ETF_CONTAINERS, MAX_REF_IDS, RawWordSource, ResolveLocalFunFn, ScalarPair,
+    TAG_ATOM_EXT, TAG_ATOM_UTF8_EXT, TAG_BINARY_EXT, TAG_BIT_BINARY_EXT, TAG_EXPORT_EXT,
+    TAG_FLOAT_EXT, TAG_INTEGER_EXT, TAG_LARGE_BIG_EXT, TAG_LARGE_TUPLE_EXT, TAG_LIST_EXT,
+    TAG_MAP_EXT, TAG_NEW_FLOAT_EXT, TAG_NEW_FUN_EXT, TAG_NEW_PID_EXT, TAG_NEW_PORT_EXT,
+    TAG_NEW_REFERENCE_EXT, TAG_NEWER_REFERENCE_EXT, TAG_NIL_EXT, TAG_PID_EXT, TAG_PORT_EXT,
+    TAG_RECORD_EXT, TAG_REFERENCE_EXT, TAG_SMALL_ATOM_EXT, TAG_SMALL_ATOM_UTF8_EXT,
+    TAG_SMALL_BIG_EXT, TAG_SMALL_INTEGER_EXT, TAG_SMALL_TUPLE_EXT, TAG_STRING_EXT, TAG_V4_PORT_EXT,
     collect_iovec_marks, collect_map_pairs_iter, decode_etf_fast_probe,
     decode_etf_v131_to_detached, decode_etf_v131_to_heap, encode_etf_fast_probe,
     encode_etf_v131_with_funs, etf_map_key_cmp, iovec_marks, note_iovec_payload, shift_iovec_marks,
@@ -1595,7 +1595,9 @@ fn encode_term_body_core(
                                     as i32;
                                 let uniq_w = *tail.get(4).ok_or(CoreEtfErr::BadArg)?;
                                 let uniq = read_exact_16_bytes(src, uniq_w)?;
-                                let creator_w = *tail.get(5).ok_or(CoreEtfErr::BadArg)?;
+                                let creator_w = resolve_fun
+                                    .and_then(LocalFunEncoder::creator)
+                                    .unwrap_or(*tail.get(5).ok_or(CoreEtfErr::BadArg)?);
                                 let free_vars: Vec<RawWord> =
                                     tail.get(6..6 + env_len).ok_or(CoreEtfErr::BadArg)?.to_vec();
                                 out.push(TAG_NEW_FUN_EXT);
@@ -1614,8 +1616,8 @@ fn encode_term_body_core(
                                 }
                                 stack.push(CoreEncodeWork::Term(creator_w));
                             } else {
-                                let meta: LocalFunWireMeta = resolve_fun
-                                    .and_then(|f| f(flags, packed))
+                                let (meta, creator): (LocalFunWireMeta, RawWord) = resolve_fun
+                                    .and_then(|r| Some((r.lambda(flags, packed)?, r.creator()?)))
                                     .ok_or(CoreEtfErr::UnsupportedTerm)?;
                                 let free_vars: Vec<RawWord> =
                                     tail.get(2..2 + payload).ok_or(CoreEtfErr::BadArg)?.to_vec();
@@ -1633,7 +1635,7 @@ fn encode_term_body_core(
                                 for &fv in free_vars.iter().rev() {
                                     stack.push(CoreEncodeWork::Term(fv));
                                 }
-                                stack.push(CoreEncodeWork::Term(meta.creator_pid));
+                                stack.push(CoreEncodeWork::Term(creator));
                             }
                         }
                         HDR_NATIVE_REC => {
