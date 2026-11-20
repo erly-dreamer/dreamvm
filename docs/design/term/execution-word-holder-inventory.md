@@ -6,7 +6,7 @@ Status: Selected by the
 The logical ownership cut is implemented. Current RegionSet storage uses safe
 initialized buffers and typed cold records; ADR 0049's raw coallocated kernel
 is retired. Its physical choices and unsafe exception are not current authority.
-The current [Term scope](../../crates/dreamvm-term.md) owns storage contracts.
+The current [core-heap scope](../../crates/dreamvm-core-heap.md) owns storage contracts.
 Slice 5b uses only `Heap(ExecutionWord)` and no dormant attachment arm;
 5c may later select and atomically introduce a heap-or-attached schema. A
 valid BEAM graph cannot be rejected at a migrated or durable boundary. Slice

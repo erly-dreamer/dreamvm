@@ -55,7 +55,7 @@ The separate real inbox lifetime tests pass both backlog/monitor retention and
 nested-map/Fragment/binary-manifest lifetime through ordinary full GC, alive
 live-root shrink, detached output, and final owner death. Existing focused Miri
 collection evidence also passes. These establish ownership and requested/usable
-allocation laws described in [the GC scope](../../crates/dreamvm-gc.md), not
+allocation laws described in [the core-heap scope](../../crates/dreamvm-core-heap.md), not
 aggregate RSS, a population floor, or a shrink ratio.
 
 A separate qualified parked-worker observation proves the current ordinary

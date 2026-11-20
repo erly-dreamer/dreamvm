@@ -7,7 +7,7 @@ cite it.
 
 This document describes the remaining path from DREAM's selective Cranelift
 tier to useful native coverage of ordinary OTP and application code. Read it
-with the [JIT crate scope](../../crates/dreamvm-jit-cranelift.md), which is the
+with the [JIT crate scope](../../crates/dreamvm-core-jit.md), which is the
 authority for the implementation that exists today. The
 [BeamAsm study](../jit/beamasm-architecture-study.md) explains the reference design,
 and the [capability map](gate2-capability-map.md) records the corpus evidence
@@ -107,7 +107,7 @@ so replaying from those registers would silently pass the wrong arguments.
 Native admission for that shape is separate future work requiring input-
 preserving deoptimization; it is not part of the landed A1 claim. The current
 contract and regression coverage live in the
-[JIT crate scope](../../crates/dreamvm-jit-cranelift.md).
+[JIT crate scope](../../crates/dreamvm-core-jit.md).
 
 The original increment description follows.
 

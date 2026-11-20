@@ -22,7 +22,7 @@ semantic accounting and combined runtime qualification remain unfinished. The
 selected ordinary Minor path now traces Young data and stops at qualified Old
 coordinates; arbitrary exact attribution queries can still trace Old graphs.
 The unreachable resident weak literal-origin authority has been removed. The
-raw coallocated kernel is retired. Read the current [Term scope](../crates/dreamvm-term.md) and
+raw coallocated kernel is retired. Read the current [core-heap scope](../crates/dreamvm-core-heap.md) and
 [recovery plan](../plans/otp-performance-gap-closure.md) before using dated
 profiles or physical sketches below. Proposed formats still need reconciliation
 with current consumers; this document does not select a new representation.
@@ -1318,7 +1318,7 @@ Young-only Minor must stop at bounded Old coordinates before payload projection,
 retain committed Old stock and inspect only roots, Young allocations and any
 actually required field patches. A Fresh root may share independently matured
 interiors. Retaining whole previous versions, a second accounting trie or a new per-node Arc-age authority does not close
-that boundary. The [term scope](../crates/dreamvm-term.md) describes the selected
+that boundary. The [core-heap scope](../crates/dreamvm-core-heap.md) describes the selected
 physical owner; the [performance plan](../plans/otp-performance-gap-closure.md)
 owns the remaining semantic and runtime qualification.
 
@@ -1448,7 +1448,7 @@ current owner rather than restore a retired physical peer.
 The earlier physical conversion has removed coallocation-derived projection
 and raw record machinery. Those are completed changes, not prerequisites to
 implement again. Current safe storage and the remaining collector boundary
-are described in the [Term scope](../crates/dreamvm-term.md).
+are described in the [core-heap scope](../crates/dreamvm-core-heap.md).
 
 The selected ordinary Minor avoids implicit Old-root enumeration and retains
 Old garbage. Exact generic attribution can still trace Old graphs separately.
@@ -1591,7 +1591,7 @@ publication after admission closes. Retain that claim through the actual
 receiver append or private PID visibility, then release it. Retirement waits
 for earlier claims to publish or withdraw before capturing targets. New or
 unclaimed admissions after closure use the purpose-correct copy, as described
-by the [persistent-term release contract](../crates/dreamvm-persistent-term.md#global-value-lifetime).
+by the [persistent-term release contract](../crates/dreamvm-core-bif.md).
 
 #### 3.5.5 Holders
 
@@ -1719,7 +1719,7 @@ section S5:
   detach session, which preserves qualified literal provenance in its owned
   result. Typed decoding retains those canonical owners. Direct discovery and
   final copy/sealing still need the session budget completion described in the
-  [GC scope](../crates/dreamvm-gc.md).
+  [core-heap scope](../crates/dreamvm-core-heap.md).
 - **Embedding API and SDK: unchanged contract.** Ordinary `OwnedTerm`
   detachment retains qualified source provenance. Destination import admits
   the original Area while allowed, otherwise it makes the purpose-correct

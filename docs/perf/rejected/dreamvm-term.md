@@ -19,7 +19,7 @@ private scratch and publish Owned messages, reaching the owned Fragment
 importer instead of this graph installer. Candidate typed instruction samples
 still attribute 26.32% self to vacant-record append. Reopen graph admission
 only for an actual incoming-Build consumer with matched gains. The
-[term scope](../../crates/dreamvm-term.md#root-build-and-transfer-boundaries)
+[core-heap scope](../../crates/dreamvm-core-heap.md)
 owns the distinct binary writer, reused-seat and credit boundary.
 
 ## Bounded stable merge for Hybrid schedules

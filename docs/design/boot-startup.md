@@ -60,7 +60,7 @@ Confirm ordinary artifact absence and compare bundle/OUT_DIR size and build
 cost. Automatic image activation stays disabled unless new evidence selects it.
 
 The [BootImage scope](../crates/dreamvm-boot-image.md) owns the envelope,
-admission, and raw fallback. The [code-server scope](../crates/dreamvm-code-server.md)
+admission, and raw fallback. The [core-code scope](../crates/dreamvm-core-code.md)
 owns module loading. AOT and BootImage have different artifact, lifetime, and
 acceptance contracts.
 

@@ -13,7 +13,7 @@ disjoint process, task, peer-operation, and root views inside that lease;
 yield, park, and close consume it into one legal disposition.
 
 No raw resident-store reference or parallel runnable authority escapes. The
-[current scheduler scope](../../crates/dreamvm-sched.md) owns concrete private
+[current actor scope](../../crates/dreamvm-core-actor.md) owns concrete private
 schemas and recovery. Current residency is fixed; a future transfer consumes
 owner-granted quiescence for the complete resident.
 

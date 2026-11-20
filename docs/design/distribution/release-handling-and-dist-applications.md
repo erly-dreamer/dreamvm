@@ -14,9 +14,9 @@ separate strict cluster-reload protocol; see
 
 Related documents:
 
-- [code-server scope](../../crates/dreamvm-code-server.md) for module generations,
+- [core-code scope](../../crates/dreamvm-core-code.md) for module generations,
   staging, and embedded release artifacts;
-- [node-substrate scope](../../crates/dreamvm-node-substrate.md) for the host-to-VM
+- [core-actor scope](../../crates/dreamvm-core-actor.md) for the host-to-VM
   message boundary used by node events and application-controller replies;
 - [OTP application-controller decision](../../decisions/0012-rust-ac-sunset.md);
 - [cluster operations smoke plan](../../process/cluster-ops-smoke-plan.md) for the

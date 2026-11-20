@@ -347,7 +347,7 @@ remains open.
 Direct detach uses one budgeted session through discovery, copying, validation
 and publication preparation. Native consumers retain its physical work receipt;
 synchronous drains preserve cancellation custody until source and resident
-loans end. The [GC scope](../crates/dreamvm-gc.md) owns that contract. Physical
+loans end. The [core-heap scope](../crates/dreamvm-core-heap.md) owns that contract. Physical
 detach work does not supply selected send's separate OTP copy debit.
 
 The final writable-carrier pin remains one indivisible publication tail after

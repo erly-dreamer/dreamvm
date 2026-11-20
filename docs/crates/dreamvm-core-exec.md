@@ -1,6 +1,6 @@
 # `dreamvm-core-exec`
 
-Layer: 8 (depends on `dreamvm-core-word`, `dreamvm-core-heap`, `dreamvm-core-bif`, `dreamvm-core-code`, and `dreamvm-core-actor`).
+Layer: 7 (same-layer peer depending on `dreamvm-core-word`, `dreamvm-core-heap`, `dreamvm-core-bif`, `dreamvm-core-code`, and `dreamvm-core-actor`).
 
 ## Purpose
 

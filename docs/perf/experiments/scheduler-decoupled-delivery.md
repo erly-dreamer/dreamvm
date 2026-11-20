@@ -4,7 +4,7 @@ This experiment tested ADR 0022's separation of message delivery from scheduler
 placement. It records the scaling measurements and the instrumentation that
 corrected the original root-cause analysis. The current runtime contract lives
 in [ADR 0022](../../decisions/0022-decouple-delivery-from-scheduler-placement.md)
-and the [`dreamvm-process` crate documentation](../../crates/dreamvm-process.md).
+and the [`dreamvm-core-actor` crate documentation](../../crates/dreamvm-core-actor.md).
 
 ## Result
 
@@ -103,5 +103,5 @@ message-ordering point. Migration requests, introspection, and code checks stay
 there because they act on scheduler-owned state rather than a process inbox.
 
 See the [multi-scheduler design](../../design/scheduler/multi-scheduler-runtime.md) for the
-runtime composition and the [`dreamvm-sched` crate documentation](../../crates/dreamvm-sched.md)
+runtime composition and the [`dreamvm-core-exec` crate documentation](../../crates/dreamvm-core-exec.md)
 for the maintained scheduler contract.

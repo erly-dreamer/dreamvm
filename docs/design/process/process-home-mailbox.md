@@ -7,7 +7,7 @@ serialized services. Physical alternatives need their own consumer evidence.
 
 ArrivalIngress, resumable native receive-detach sessions and same-pid apply
 share the resident mailbox owner. Direct graph discovery and final copy/sealing
-remain synchronous; see the [GC scope](../../crates/dreamvm-gc.md) for the
+remain synchronous; see the [core-heap scope](../../crates/dreamvm-core-heap.md) for the
 current work-budget boundary.
 
 ## Outcome

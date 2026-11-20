@@ -1,6 +1,6 @@
 # `dreamvm-core-bif`
 
-Layer: 5 (same-layer peer above `dreamvm-core-word` and `dreamvm-core-heap`, plus `erly-term-hash`).
+Layer: 6 (depends on `dreamvm-core-word`, `dreamvm-core-heap`, and `erly-term-hash`).
 
 ## Purpose
 

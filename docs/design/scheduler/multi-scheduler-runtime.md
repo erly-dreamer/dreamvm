@@ -11,7 +11,8 @@ This page describes the current runtime. [ADR 0014](../../decisions/0014-multi-s
 records the decision to use dedicated scheduler threads, and
 [ADR 0022](../../decisions/0022-decouple-delivery-from-scheduler-placement.md) records the
 placement-independent delivery model. The crate-level ownership rules live in the
-[`dreamvm-sched` scope](../../crates/dreamvm-sched.md).
+[`dreamvm-core-actor` scope](../../crates/dreamvm-core-actor.md) and
+[`dreamvm-core-exec` scope](../../crates/dreamvm-core-exec.md).
 [ADR 0043](../../decisions/0043-join-pid-admission-resident-and-transfer-authority.md)
 owns the replacement contract and explicitly retains this thread topology.
 

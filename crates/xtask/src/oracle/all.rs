@@ -204,11 +204,19 @@ pub fn gen_all_oracles() -> Result<(), String> {
         // .beam fixtures) and compares byte-for-byte, never writes, so the
         // aggregate sweep does not dirty the worktree. `gen-interp-oracle`
         // remains the real (writing) regenerator.
-        ("gen-interp-oracle", "dreamvm-core-jit", verify_interp_oracle),
+        (
+            "gen-interp-oracle",
+            "dreamvm-core-jit",
+            verify_interp_oracle,
+        ),
         // verify-only: regenerate the stable beam_disasm:file/1 projection for
         // every curated loader fixture, then compare it byte-for-byte. The
         // writing `gen-loader-oracle` command remains the authoritative refresh.
-        ("gen-loader-oracle", "dreamvm-core-code", verify_loader_oracle),
+        (
+            "gen-loader-oracle",
+            "dreamvm-core-code",
+            verify_loader_oracle,
+        ),
         // verify-only: regenerates in memory from OTP (driving each driveable
         // entry's otp_expr) and compares byte-for-byte, never writes, so the
         // aggregate sweep does not dirty the worktree. `gen-process-oracle`

@@ -63,12 +63,11 @@ The ownership split is:
 
 - erly defines `NodeSubstrate`, its event and envelope types, and the
   substrate-generic host behavior;
-- [`dreamvm-node-substrate`](../../crates/dreamvm-node-substrate.md) translates
-  host operations into typed effects and queries;
-- [`dreamvm-process`](../../crates/dreamvm-process.md) owns process lifecycle,
-  mailboxes, names, aliases, signals, relationships, and timer semantics;
-- [`dreamvm-sched`](../../crates/dreamvm-sched.md) owns drain ordering,
-  cross-scheduler routing, BEAM execution, and scheduler-local resources;
+- [`dreamvm-core-actor`](../../crates/dreamvm-core-actor.md) owns the substrate
+  adapters, process lifecycle, mailboxes, names, aliases, signals,
+  relationships, and timer semantics;
+- [`dreamvm-core-exec`](../../crates/dreamvm-core-exec.md) owns scheduler turn
+  execution, cross-scheduler routing, and BEAM execution;
 - [`dreamvm-host-runtime`](../../crates/dreamvm-host-runtime.md) owns native task
   supervision, mailbox bridges, service installation, and process-driver
   lifecycle; and

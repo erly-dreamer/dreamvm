@@ -3,8 +3,8 @@
 Status: Closed. Historical implementation playbook. The owning cons slab and arena
 collector described below are retired. The ordinary runtime uses the B5
 RegionSet and selected ProcessHeap collector; see
-[dreamvm-term](../../crates/dreamvm-term.md) and
-[dreamvm-gc](../../crates/dreamvm-gc.md). The following status and measurements
+[dreamvm-core-word](../../crates/dreamvm-core-word.md) and
+[dreamvm-core-heap](../../crates/dreamvm-core-heap.md). The following status and measurements
 record the original implementation, not current feature defaults.
 
 Historical status: LANDED + DEFAULT ON. The slab pool is the default cons path; the safe
@@ -396,7 +396,7 @@ change) and consumes this slab pool as the allocation substrate.
 
 The copying collector now ships behind `dreamvm-gc/unsafe-arena`; the
 `dreamvm` facade and CLI enable it by default. Its current ownership, root,
-copying, and verification contracts live in `docs/crates/dreamvm-gc.md`.
+copying, and verification contracts live in `docs/crates/dreamvm-core-heap.md`.
 
 ---
 

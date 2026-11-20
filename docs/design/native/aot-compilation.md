@@ -56,7 +56,7 @@ memory. Preserve supported semantics through interpreter and pinned-OTP
 controls. AOT availability is not required for interpreter same-pid apply.
 
 Current implementation and inspection details remain in the
-[native-code scope](../../crates/dreamvm-native-code.md),
-[JIT scope](../../crates/dreamvm-jit-cranelift.md), and
+[JIT scope](../../crates/dreamvm-core-jit.md),
+[core-code scope](../../crates/dreamvm-core-code.md), and
 [AOT/JIT inspection contract](../../perf/experiments/aot-jit-codegen-comparison.md).
 Source history and dated evidence retain completed implementation work.

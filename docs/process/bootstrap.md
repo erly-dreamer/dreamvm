@@ -81,7 +81,7 @@ validation, and publication preparation in one budgeted session. Collection
 refreshes source coordinates while retaining prepared output, and pinning waits
 for final admission. Synchronous adapters drain the same session. Only runtime
 consumers that retain the continuation yield between advances; other callers
-remain synchronous. The [GC scope](../crates/dreamvm-gc.md) describes that
+remain synchronous. The [core-heap scope](../crates/dreamvm-core-heap.md) describes that
 boundary. Physical heap, mailbox and operation choices are revisable through
 actual consumers and measurements;
 [ADR 0058](../decisions/0058-deliver-interop-and-performance-together.md)

@@ -25,7 +25,7 @@ the interpreter.
 
 This note records what the experiment proved. The exact current admission,
 fallback, and reduction contracts live in the
-[`dreamvm-jit-cranelift` scope](../../crates/dreamvm-jit-cranelift.md). Future
+[`dreamvm-core-jit` scope](../../crates/dreamvm-core-jit.md). Future
 coverage work belongs to the [Gate-2 JIT program](../../design/archive/gate2-jit-program.md).
 
 ## Problem

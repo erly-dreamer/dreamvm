@@ -1959,7 +1959,6 @@ fn eval_system_flag(
     }
 }
 
-
 /// Canonical OTP 29 `F_TRACE_*` flag-bit layout, `erlang:trace/3` flag-atom parser,
 /// and `erlang:trace_info/2` read-back ordering (`erts/emulator/beam/erl_bif_trace.c`).
 pub mod flags {
@@ -2147,5 +2146,6 @@ pub mod flags {
     /// OTP's complete port tracee mask (`PORT_TRACEE_FLAGS`).
     pub const PORT_TRACEE_FLAGS: u32 = TRACEE_MODIFIER_FLAGS | TRACE_PORTS | TRACE_SCHED_PORTS;
     /// OTP's complete process tracee mask (`PROCESS_TRACEE_FLAGS`).
-    pub const PROCESS_TRACEE_FLAGS: u32 = (TRACEE_FLAGS & !PORT_TRACEE_FLAGS) | TRACEE_MODIFIER_FLAGS;
+    pub const PROCESS_TRACEE_FLAGS: u32 =
+        (TRACEE_FLAGS & !PORT_TRACEE_FLAGS) | TRACEE_MODIFIER_FLAGS;
 }

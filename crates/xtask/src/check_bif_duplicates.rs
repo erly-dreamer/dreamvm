@@ -71,7 +71,10 @@ fn check_core_bif_registrations(errors: &mut Vec<String>) -> usize {
             .push(entry.origin);
     }
 
-    let mut duplicates: Vec<_> = seen.into_iter().filter(|(_, origins)| origins.len() > 1).collect();
+    let mut duplicates: Vec<_> = seen
+        .into_iter()
+        .filter(|(_, origins)| origins.len() > 1)
+        .collect();
     duplicates.sort_by_key(|((m, f, a), _)| (*m, *f, *a));
     for ((module, function, arity), origins) in duplicates {
         errors.push(format!(
@@ -94,7 +97,10 @@ fn check_bif_declarations(errors: &mut Vec<String>) -> usize {
             .push(decl.native_impl);
     }
 
-    let mut duplicates: Vec<_> = seen.into_iter().filter(|(_, crates)| crates.len() > 1).collect();
+    let mut duplicates: Vec<_> = seen
+        .into_iter()
+        .filter(|(_, crates)| crates.len() > 1)
+        .collect();
     duplicates.sort_by_key(|((m, f, a), _)| (*m, *f, *a));
     for ((module, function, arity), crates) in duplicates {
         // Skip duplicate legacy+core declarations inside the same crate while
@@ -117,7 +123,9 @@ fn check_bif_declarations(errors: &mut Vec<String>) -> usize {
 fn check_static_core_bif_table(errors: &mut Vec<String>) -> usize {
     let mut seen: HashMap<(&'static str, &'static str, u8), usize> = HashMap::new();
     for entry in CORE_BIF_TABLE {
-        *seen.entry((entry.module, entry.name, entry.arity)).or_insert(0) += 1;
+        *seen
+            .entry((entry.module, entry.name, entry.arity))
+            .or_insert(0) += 1;
     }
     let mut duplicates: Vec<_> = seen.into_iter().filter(|(_, count)| *count > 1).collect();
     duplicates.sort_by_key(|((m, f, a), _)| (*m, *f, *a));
@@ -239,9 +247,7 @@ pub(crate) fn exec_port_intercept_mfas(source: &str) -> Result<Vec<(String, Stri
     result.sort();
     result.dedup();
     if result.is_empty() {
-        return Err(
-            "the dreamvm-core-exec `try_eval_port_bif` scan found no MFAs".to_string(),
-        );
+        return Err("the dreamvm-core-exec `try_eval_port_bif` scan found no MFAs".to_string());
     }
     Ok(result)
 }
@@ -278,10 +284,11 @@ fn collect_interp_override_ok_mfas(crates_dir: &Path) -> Result<MfaSet, String> 
         rust_files_where(crates_dir, |text| text.contains("#[interp_override_ok]"))?;
 
     for file_path in &candidate_files {
-        if file_path
-            .components()
-            .any(|c| c.as_os_str() == "dreamvm-bif-macro" || c.as_os_str() == "xtask" || c.as_os_str() == "tests")
-        {
+        if file_path.components().any(|c| {
+            c.as_os_str() == "dreamvm-bif-macro"
+                || c.as_os_str() == "xtask"
+                || c.as_os_str() == "tests"
+        }) {
             continue;
         }
         let source = std::fs::read_to_string(file_path)

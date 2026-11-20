@@ -104,27 +104,26 @@ fn parse_down_message(atoms: &AtomTable, actor: &Actor, msg: RawWord) -> Option<
             let mon_ref_id = ref_tail.get(ridx + 1)?.0;
 
             let obj_w = read_tuple_elem(read, w, 4);
-            let object = if let Some(2) =
-                read.tuple_arity(BrandWord::from_raw_unchecked_brand(obj_w))
-            {
-                let obj_bw = read.tuple_element_1based(w, 4)?;
-                let reg_name = read_atom_str(atoms, read_tuple_elem(read, obj_bw, 1));
-                let node_name = read_atom_str(atoms, read_tuple_elem(read, obj_bw, 2));
-                DownObject::Name {
-                    reg_name,
-                    node_name,
-                }
-            } else {
-                let obj_tail = read.space_slice(obj_w.0);
-                let oidx = obj_w.ptr_index();
-                assert_eq!(
-                    obj_tail.get(oidx)?.0 & HDR_SUBTAG_MASK,
-                    HDR_EXTERNAL_ID,
-                    "expected external PID in DOWN tuple"
-                );
-                let packed_id_serial = obj_tail.get(oidx + 1)?.0;
-                DownObject::ExternalPid { packed_id_serial }
-            };
+            let object =
+                if let Some(2) = read.tuple_arity(BrandWord::from_raw_unchecked_brand(obj_w)) {
+                    let obj_bw = read.tuple_element_1based(w, 4)?;
+                    let reg_name = read_atom_str(atoms, read_tuple_elem(read, obj_bw, 1));
+                    let node_name = read_atom_str(atoms, read_tuple_elem(read, obj_bw, 2));
+                    DownObject::Name {
+                        reg_name,
+                        node_name,
+                    }
+                } else {
+                    let obj_tail = read.space_slice(obj_w.0);
+                    let oidx = obj_w.ptr_index();
+                    assert_eq!(
+                        obj_tail.get(oidx)?.0 & HDR_SUBTAG_MASK,
+                        HDR_EXTERNAL_ID,
+                        "expected external PID in DOWN tuple"
+                    );
+                    let packed_id_serial = obj_tail.get(oidx + 1)?.0;
+                    DownObject::ExternalPid { packed_id_serial }
+                };
 
             let reason = read_atom_str(atoms, read_tuple_elem(read, w, 5));
             Some(ObservedDown {
@@ -189,8 +188,10 @@ impl MonitorNode {
 
     fn spawn_actor(&mut self) -> RawWord {
         let (_, pid, _) = self.dir.reserve_pid_on(0);
-        self.actors
-            .insert(pid, Actor::new_rust_async(pid, Box::new(NoopBody), 2048, 512));
+        self.actors.insert(
+            pid,
+            Actor::new_rust_async(pid, Box::new(NoopBody), 2048, 512),
+        );
         pid
     }
 
@@ -412,7 +413,10 @@ async fn setup(tag: &str) -> Option<(EpmdGuard, ClusterPki, MonitorNode, Monitor
     );
     let deadline = Instant::now() + Duration::from_secs(3);
     while !b.node().is_connected(&a.name) {
-        assert!(Instant::now() < deadline, "b did not admit mutual-TLS peer a");
+        assert!(
+            Instant::now() < deadline,
+            "b did not admit mutual-TLS peer a"
+        );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     Some((epmd, pki, a, b))
@@ -585,7 +589,10 @@ async fn pending_reconnect_case() {
     // Wait for B to observe disconnect, then reconnect A -> B and verify target has 0 monitors.
     let disc_deadline = Instant::now() + Duration::from_secs(3);
     while b.node().is_connected(&a.name) {
-        assert!(Instant::now() < disc_deadline, "b did not observe disconnect");
+        assert!(
+            Instant::now() < disc_deadline,
+            "b did not observe disconnect"
+        );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert!(

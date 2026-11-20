@@ -220,9 +220,8 @@ relevant differential oracle against the `mise.toml`-pinned OTP version.
 - [Multi-scheduler runtime](../scheduler/multi-scheduler-runtime.md)
 - [ADR 0014: multi-scheduler runtime](../../decisions/0014-multi-scheduler-runtime.md)
 - [ADR 0016: BEAM observability surface](../../decisions/0016-beam-observability-surface.md)
-- [Process crate scope](../../crates/dreamvm-process.md)
-- [Scheduler crate scope](../../crates/dreamvm-sched.md)
-- [Trace crate scope](../../crates/dreamvm-trace.md)
+- [Actor crate scope](../../crates/dreamvm-core-actor.md)
+- [Execution and trace crate scope](../../crates/dreamvm-core-exec.md)
 - [BEAM compatibility](../../stewardship/beam-compatibility.md)
 - [Resilience](../../stewardship/resilience.md)
 

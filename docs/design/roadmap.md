@@ -99,7 +99,7 @@ throughout.
 The post-1.0 north star is convergence between DREAM's VM substrate and erly's
 OTP service hosts through `dreamvm-node-substrate`. The durable boundary is
 described in [the erly stewardship guide](../stewardship/erly-boundary.md) and
-the [crate scope](../crates/dreamvm-node-substrate.md). That work is separate
+the [actor substrate scope](../crates/dreamvm-core-actor.md). That work is separate
 from the v0.8 native-process SDK: Rust services can participate in today's VM
 without replacing OTP's BEAM implementations.
 

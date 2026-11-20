@@ -111,7 +111,7 @@ the discipline.
 
 Layered architecture enforced by `cargo xtask check-layers` (same-layer
 DAGs allowed per the erly-equivalent rule); identity types live once
-in `erly-symbols`: DREAM wraps them in `dreamvm-term` for in-VM
+in `erly-symbols`: DREAM wraps them in `dreamvm-core-word` for in-VM
 packing but does not fork them (ADR 0004); per-crate scope doc
 required before dependents (ADR 0005); all crates use the `dreamvm-`
 prefix (ADR 0006); the `#[bif]` macro is the canonical BIF surface
@@ -152,9 +152,10 @@ See ADR 0051 and `docs/stewardship/performance.md`.
 ### Trust model
 
 Per-crate-tier. Format crates trust user-supplied bytes from the user's own
-toolchain. Runtime crates (term, interp, sched, gc) trust loaded bytecode that
-passed the loader's validation. The current in-process runtime is not a
-hostile-tenant security boundary. Capability restriction and separate-process
+toolchain. Runtime crates (`dreamvm-core-word`, `dreamvm-core-heap`,
+`dreamvm-core-actor`, `dreamvm-core-exec`, `dreamvm-core-jit`) trust loaded
+bytecode that passed the loader's validation. The current in-process runtime is
+not a hostile-tenant security boundary. Capability restriction and separate-process
 sandboxing require explicit designs rather than being inferred from VM-owned
 state. See `docs/stewardship/trust-model.md`.
 
@@ -231,14 +232,14 @@ No silent OTP-version drift: the supported OTP is named in
 ### Common decisions
 
 - "Fork an identity type (atom / pid / ref)" -> decline; identity
-  lives in `erly-symbols`. DREAM wraps in `dreamvm-term` (ADR 0004).
+  lives in `erly-symbols`. DREAM wraps in `dreamvm-core-word` (ADR 0004).
 - "Ship a crate without a scope doc" -> decline (ADR 0005).
 - "Drop the `dreamvm-` prefix" -> decline (ADR 0006).
 - "Mock the BEAM VM in a bytecode-execution test" -> decline; use a
   real `.beam` fixture (ADR 0008).
 - "Skip the differential oracle, property tests cover it" -> decline
   for any crate whose behaviour must match C BEAM (ADR 0008).
-- "Add tokio to `dreamvm-term` / `dreamvm-ir` / `dreamvm-interp`"
+- "Add tokio to `dreamvm-core-word` / `dreamvm-core-heap` / `dreamvm-core-exec`"
   -> decline at the foundation tier; runtime adapters live in their
   own crates per ADR 0002.
 - "Diverge from BEAM semantics on a pure-BEAM input" -> decline;
@@ -327,8 +328,8 @@ of creating another progress ledger.
 ## Common pitfalls
 
 - **Forking an identity type.** Atoms, pids, refs, ports, node names
-  live in `erly-symbols`. DREAM's `dreamvm-term::AtomIndex` *wraps*
-  the canonical `erly_symbols::Atom` with in-VM packing; it does
+  live in `erly-symbols`. DREAM's `dreamvm-core-word` wraps
+  the canonical `erly_symbols` identities with in-VM packing; it does
   not redefine identity (ADR 0004).
 - **Treating external design braindumps as
   authoritative for current implementation state.** The workspace
@@ -417,23 +418,20 @@ after its prerequisite check. `cmd_preflight` in `crates/xtask/src/main.rs` is
 the authoritative list; the groups are:
 
 ```text
-build and lint      fmt, build, clippy, feature skew, strict rustdoc
-                    (bins), strict rustdoc, acceptance-cfg clippy
+build and lint      fmt, build, clippy, strict rustdoc (bins),
+                    strict rustdoc, acceptance-cfg clippy
 Rustler surface     serde clippy, serde strict rustdoc, default-feature UI,
                     serde tests
-tests               test (nextest), dreamvm-process standalone default
-                    tests, doctest, native boundary benchmark smoke
+tests               test (nextest), doctest, native boundary benchmark smoke
 SDK consumers       default, native-only, and feature-unified Rust
                     consumers; native SDK lints
 Rustler oracle      stock BEAM NIF differential
-object inspection   private object-loader clippy and test, scheduled sieve
-                    stack regression (release)
+stack regression    scheduled sieve stack regression (release)
 integrity           corpus-status, check-corpus-classification,
                     check-ecosystem-anchors,
                     check-layers, check-version-stamps,
                     check-bif-duplicates, check-shim-callers,
-                    check-facade-aliases,
-                    check-process-exit-callers, check-test-deadlines,
+                    check-test-deadlines,
                     check-toolchain-resolution, check-build-locks,
                     check-compat-matrix,
                     check-doc-links, check-doc-style, surface-inventory,
@@ -447,16 +445,6 @@ Unix-only           pinned launcher compatibility differential, interactive
 The C1 composition is the ordinary product default. Its behavioral and root
 tests run in workspace nextest; the temporary selector matrix is retired.
 When a stage fails, run that stage directly rather than re-running the sweep.
-
-The `feature skew` stage is the one build stage that is NOT a workspace build.
-`cargo build`/`clippy --workspace` unify features, so a crate and its
-dependency always agree about a same-named feature; the AOT link probe written
-by `dreamvm build --eject` does not, and a `ResidentCallbacks::new` arity that
-tracked `dreamvm-sched`'s `test-observability` instead of
-`dreamvm-process`'s cost 23 red `dreamvm-cli` tests before anything caught it.
-The stage compiles that skew directly and runs in `just gate` too. Add a
-composition when a consumer starts requesting a new divergence, not when a new
-same-named feature appears.
 
 `check-corpus-classification` runs in `integrity-core` (and therefore in both
 `just gate` and `just preflight`) so any newly recorded `UNCLASSIFIED` corpus

@@ -10,8 +10,8 @@ lower layer or on an acyclic peer in the same layer. It may not depend upward.
 
 `cargo xtask check-layers` checks every workspace crate and rejects upward
 dependencies and same-layer cycles. The map in
-`crates/xtask/src/main.rs::layer_map` is the source of truth; this page explains
-the boundaries rather than duplicating every crate entry.
+`crates/xtask/src/check_layers.rs::layer_map` is the source of truth; this page
+explains the boundaries rather than duplicating every crate entry.
 
 ## Layer map
 
@@ -22,11 +22,11 @@ layers above them rather than redefining the lower tiers.
 
 | Layer | Responsibility | Representative crates |
 | --- | --- | --- |
-| 4 | VM terms and `.beam` loading | `dreamvm-term`, `dreamvm-loader` |
-| 5 | Shared runtime vocabulary and data structures | `dreamvm-atom-table`, `dreamvm-error`, `dreamvm-nif`, `dreamvm-messaging`, `dreamvm-fiber`, `dreamvm-resources`, `dreamvm-etf`, `dreamvm-timer`, `dreamvm-trace`, `dreamvm-native-code` |
-| 6 | Processes, IR, GC, persistent terms, and most BIF implementations | `dreamvm-process`, `dreamvm-ir`, `dreamvm-gc`, `dreamvm-bif-erlang`, `dreamvm-bif-crypto` |
-| 7 | Bytecode execution and VM subsystems | `dreamvm-native-statepoint`, `dreamvm-interp`, `dreamvm-sched`, `dreamvm`, `dreamvm-code-server`, `dreamvm-boot-image`, `dreamvm-ets`, `dreamvm-port`, `dreamvm-config`, `dreamvm-logging` |
-| 8 | Host and protocol adapters, plus BEAM build support | `dreamvm-host-runtime`, `dreamvm-distribution`, `dreamvm-jit-cranelift`, `dreamvm-bif-pg`, `dreamvm-build` |
+| 4 | Tagged words, identity tables, and allocation accounting | `dreamvm-core-word`, `dreamvm-alloc` |
+| 5 | Generational process heaps, ETF boundary, typed codecs, and resources | `dreamvm-core-heap`, `dreamvm-etf`, `dreamvm-nif`, `dreamvm-resources` |
+| 6 | BIF ABI, `.beam` loader and code server, and BIF families | `dreamvm-core-bif`, `dreamvm-core-code`, `dreamvm-bif-erlang`, `dreamvm-bif-crypto` |
+| 7 | Actor runtime, bytecode interpreter, fibers, and VM subsystems | `dreamvm-core-actor`, `dreamvm-core-exec`, `dreamvm-fiber`, `dreamvm`, `dreamvm-boot-image`, `dreamvm-ets`, `dreamvm-port`, `dreamvm-config`, `dreamvm-logging` |
+| 8 | Tier-2 JIT, host and protocol adapters, and BEAM build support | `dreamvm-core-jit`, `dreamvm-host-runtime`, `dreamvm-distribution`, `dreamvm-bif-pg`, `dreamvm-build` |
 | 9 | Node and application composition | `dreamvm-node`, `dreamvm-cli`, `dreamvm-code-server-cluster` |
 | 10 | External Rust SDK facade | `dreamvm-native`, `dreamvm-liveview` |
 
@@ -42,8 +42,8 @@ Most Rust applications enter through the layer-10 SDK:
 Rust application
     -> dreamvm-native
     -> dreamvm-host-runtime
-    -> dreamvm-sched
-    -> process runtime, interpreter, and VM services
+    -> dreamvm-core-actor / dreamvm-core-exec
+    -> actor runtime, interpreter, Tier-2 JIT, and VM services
 ```
 
 `dreamvm-native` is an assembly facade. It re-exports the supported codec,
@@ -52,16 +52,16 @@ does not need to depend on implementation crates. The external-consumer checks
 in `just gate` enforce that one-dependency shape.
 
 `dreamvm-host-runtime` owns application-facing VM lifecycle and off-scheduler
-Rust process homes. It creates the scheduler thread, connects host tasks and
-bounded threads to scheduler-owned state through queued effects, and exposes
-the `Vm` and `Node` handles used by the SDK.
+Rust process homes. It creates the scheduler runtime, connects host tasks and
+bounded threads to actor-owned state through queued substrate effects, and
+exposes the `Vm` and `Node` handles used by the SDK.
 
-`dreamvm-sched` is the runtime composition point. `ProcessKernel` owns
-`ProcessState`, the resident Store, timers, native hosts, ingress, and
-VM-scoped reply identity.
-The native-only build drives it directly. The BEAM build contains the same
-kernel and adds runnable bytecode, interpreter state, ports, distribution, ETS,
-and code services. The exact boundary is described in the
+`dreamvm-core-actor` owns actor slots, `ActorHot` scheduling state, mailboxes,
+links, monitors, names, aliases, timers, ports, and substrate ingress.
+The native-only build drives `dreamvm-core-actor` and `dreamvm-fiber` directly.
+The BEAM build contains the same actor runtime and adds `dreamvm-core-code`,
+`dreamvm-core-exec`, `dreamvm-core-jit`, ports, distribution, ETS, and BIF
+services. The exact boundary is described in the
 [native process capability design](native/native-process-capability-boundary.md).
 
 ## Native-only and BEAM-capable builds
@@ -70,15 +70,15 @@ The SDK has two additive feature levels:
 
 - `native-processes` provides pids, mailboxes, links, monitors, names,
   supervision, and async, thread, and fiber process homes.
-- `beam` adds bytecode execution, BIFs, ETS, ports, distribution, code loading,
-  imports, and runtime bundles. It is the default and includes
-  `native-processes`.
+- `beam` adds bytecode execution, Tier-2 JIT compilation, BIFs, ETS, ports,
+  distribution, code loading, imports, and runtime bundles. It is the default
+  and includes `native-processes`.
 
-The native-only dependency graph omits the interpreter, loader, code server,
-ETS, ports, distribution, and BIF implementation crates. This is a compile-time
-capability boundary, not merely a smaller runtime payload. Runtime profiles
-such as `minimal`, `otp`, and `elixir` select what a BEAM-capable executable
-carries after the `beam` feature is already enabled.
+The native-only dependency graph omits `dreamvm-core-code`, `dreamvm-core-exec`,
+`dreamvm-core-jit`, ETS, ports, distribution, and BIF implementation crates.
+This is a compile-time capability boundary, not merely a smaller runtime
+payload. Runtime profiles such as `minimal`, `otp`, and `elixir` select what a
+BEAM-capable executable carries after the `beam` feature is already enabled.
 
 See [Native process capability boundary](native/native-process-capability-boundary.md)
 for the checked package exclusions and supported behavior.
@@ -86,95 +86,70 @@ for the checked package exclusions and supported behavior.
 ## Identities and terms
 
 Atoms, pids, references, ports, and node names have one canonical identity in
-`erly-symbols`. DREAM wraps those values only where the VM needs a packed or
-generation-aware representation. Public messaging and process APIs convert at
-the ownership boundary rather than inventing application-specific identity
-types.
+`erly-symbols`. DREAM wraps those values in `dreamvm-core-word` only where the
+VM needs a packed or generation-aware representation. Public messaging and
+process APIs convert at the ownership boundary rather than inventing
+application-specific identity types.
 
-`dreamvm-term` owns the VM's internal term representation. `dreamvm-nif`
-provides the Rust authoring codec: borrowed `TermRef` values for decoding,
-`OwnedTerm` for detached arbitrary terms, and typed `Encode` and `Decode`
-implementations. `dreamvm-etf` handles the external term format. Keeping these
-jobs separate prevents internal word layout from leaking into ordinary Rust
-protocol types.
+`dreamvm-core-word` and `dreamvm-core-heap` own the VM's internal tagged words
+and generational per-actor heaps. `dreamvm-nif` provides the Rust authoring
+codec: borrowed `TermRef` values for decoding, `OwnedTerm` for detached
+arbitrary terms, and typed `Encode` and `Decode` implementations. `dreamvm-etf`
+handles the external term format. Keeping these jobs separate prevents internal
+word layout from leaking into ordinary Rust protocol types.
 
 ## Bytecode execution
 
 The execution path is deliberately staged:
 
 ```text
-.beam bytes
-    -> dreamvm-loader
-    -> dreamvm-ir
-    -> dreamvm-interp
-    -> dreamvm-sched
+erly-beam-format (.beam chunks)
+    -> dreamvm-core-code (BytecodeStream + SPACE_LITERAL + CodeServer)
+    -> dreamvm-core-exec / dreamvm-core-jit
+    -> dreamvm-core-actor
 ```
 
-The loader parses and validates `.beam` data. The IR crate lowers decoded
-instructions into DREAM's fixed execution form. The interpreter executes that
-form against a process, while the scheduler owns fairness, lifecycle, timers,
-asynchronous completion, and cross-scheduler coordination. The interpreter is
-the general execution tier. A bounded integer native product and recovery
-prototypes use the selected C1/C3 owners; they do not
-establish general statepoint or same-pid interop qualification. Broader native
-execution consumes the shared process, root, effect, and code-binding contracts.
-
-`dreamvm-boot-image` owns deterministic pre-lowered envelopes. Production
-bundles keep image activation detached after the measured regression. Ordinary
-source loading remains available, and the selected Stored archive policy is
-the current default. AOT and BootImage have distinct admission and lifetime
+`erly-beam-format` parses raw `.beam` containers, and `dreamvm-core-code`
+validates and lowers chunks into `CodeModule` bytecode streams, inline caches,
+and literal regions inside `CodeServer`. `dreamvm-core-exec` executes turns in
+its interpreter loop and coordinates multi-scheduler execution over
+`dreamvm-core-actor`, while `dreamvm-core-jit` compiles hot functions to native
+code with Cranelift and shares the same actor turn, inline-cache, and BIF
 contracts.
 
-BIFs are registered through the `#[bif]` surface. Pure or synchronous BIF
-families generally live at layer 6. BIFs that need VM services receive those
-services through explicit process or host boundaries rather than reaching
-upward into application composition.
+`dreamvm-boot-image` owns deterministic pre-compiled module envelopes paired
+with embedded runtime archives. BIFs are registered through `dreamvm-core-bif`
+and the `#[bif]` surface; pure and subsystem BIF families live at layer 6.
 
 ## Ownership and asynchronous work
 
-Mutable process lifecycle state belongs to its scheduler. Host tasks, OS
-threads, distribution drivers, and other asynchronous producers do not borrow
-ProcessState or the resident Store. They submit typed effects or queries, wake
-the owner, and let the scheduler apply the result. This keeps ordering visible
-and prevents two threads from independently mutating one process.
+Mutable actor lifecycle and heap state belongs to its owning scheduler shard.
+Host tasks, OS threads, distribution drivers, and other asynchronous producers
+do not borrow another actor's `RegionOwner` or scheduler-local state. They
+submit typed signals or substrate effects, ring the target scheduler's
+doorbell, and let the owning scheduler apply the transition.
 
-The selected C1 term authority is the ordinary product default: one safe
-`RegionSetOwner` per `ProcessHeap`, with a safe core, independent initialized
-word/start buffers and typed cold seats. Non-owning `ExecutionWord` storage
-and one typed `RootInventory` serve collection and moving installation.
-Detached graphs use canonical Fragments with exact manifests; resident mailbox values are
-heap-only. Public Rust uses scoped borrows or explicit `OwnedTerm` values.
-The incompatible owning-term backend and migration selector are deleted.
+Each actor owns a safe generational `RegionOwner` (`SPACE_YOUNG` and
+`SPACE_OLD` buffers plus typed cold records in `dreamvm-core-heap`), while
+cross-process messages detach into `DetachedTerm` payloads (`SPACE_DETACHED`)
+or copy directly at send time without cross-actor heap pointers. Public Rust
+uses scoped borrows or explicit `OwnedTerm` values.
 
-The selected C3 PID lifecycle, stable `ArrivalIngress`, indexed `ResidentStore`,
-run membership, scoped `ResidentOps`, and exclusive `RunLease` are production
-authorities. Residency is fixed. General same-pid Rust/BEAM execution and
-broader native statepoints remain target contracts. The [runtime delivery plan](../plans/runtime-architecture-ceiling-removal.md)
-puts interop and performance together: establish a small interpreted
-mode-switch consumer early and qualify native execution through the same
-handoff. Movement is not a prerequisite for that first consumer.
-
-Current physical controls are heap-copy ingress and the safe RegionSet core
-with initialized buffers and typed cold seats.
-[Operation-cost work](runtime-operation-costs.md) may reopen their organization
-when complete measurements justify it. One logical owner and exact roots do
-not by themselves establish preserving Minor, S5 completion or performance
-recovery. The [authority protocols](runtime-authority-protocols.md) keep those
-roles distinct.
-
-All schedulers in a VM share an `Environment` containing VM-owned registries
-and configuration. Each scheduler owns its `ProcessState`, resident Store and
-run-lane membership, I/O receivers, caches, and scheduler-local accounting.
-Multiple `Vm` instances have separate environments and lifecycle, even when
-they borrow the same host Tokio runtime.
+All scheduler shards in a VM share `CodeServer`, `AtomTable`, `PidSlotDirectory`,
+and VM-owned subsystem registries (`dreamvm-ets`, `dreamvm-port`, file and
+socket tables), while keeping run queues, timer wheels, and turn execution
+shard-local. Multiple `Vm` instances have separate state and lifecycle, even
+when they borrow the same host Tokio runtime.
 
 Scheduler fibers are different from host async tasks: a fiber's coroutine body
-runs and is destroyed on its scheduler thread. It cooperates through explicit
-receive, call, send, and timer operations. Blocking work belongs in a bounded
-thread process; async libraries belong in an async process.
+runs and is destroyed on its scheduler thread through `dreamvm-fiber`. It
+cooperates through explicit receive, call, send, and timer operations. Blocking
+work belongs in a bounded thread process; async libraries belong in an async
+process.
 
 The detailed invariants live in the
-[`dreamvm-sched` scope](../crates/dreamvm-sched.md) and
+[`dreamvm-core-actor` scope](../crates/dreamvm-core-actor.md),
+[`dreamvm-core-exec` scope](../crates/dreamvm-core-exec.md), and
 [Rust process-home guide](../reference/rust-sdk/process-homes.md).
 
 ## Distribution and applications

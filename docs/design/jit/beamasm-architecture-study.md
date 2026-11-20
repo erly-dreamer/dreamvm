@@ -251,7 +251,7 @@ observable reductions and fairness. Matching DREAM's own interpreter alone
 cannot establish that contract. Generated checks and cold-yield handling must
 preserve the same required count; exact behavior takes precedence over a
 historical instruction-budget model. The
-[JIT scope](../../crates/dreamvm-jit-cranelift.md) owns the current execution
+[JIT scope](../../crates/dreamvm-core-jit.md) owns the current execution
 boundary and its differential coverage.
 
 **Where DREAM pays and BeamAsm does not.** BeamAsm's yield is O(1): the Erlang

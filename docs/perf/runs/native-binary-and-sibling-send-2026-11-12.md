@@ -109,7 +109,7 @@ an Owned message. The receiver uses the owned Fragment importer's
 ExportSelectedRoots path. Its tail record helpers omit leased binaries, its
 direct binary writer accepts only inline inputs, and its append commit reports
 zero new binary credit. A guard-only change cannot complete that consumer.
-The [term scope](../../crates/dreamvm-term.md#root-build-and-transfer-boundaries)
+The [core-heap scope](../../crates/dreamvm-core-heap.md)
 owns canonical leased-window writing, actual reused slot/generation mapping,
 shared-carrier and borrowed-literal policy, exact credit overflow and the
 existing fault/observer/Fragment-seat boundary. A separate mostly vacant

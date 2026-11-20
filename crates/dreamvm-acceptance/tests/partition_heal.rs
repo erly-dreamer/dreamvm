@@ -57,8 +57,18 @@ async fn recv_node_event(
                 .heap
                 .with_turn_read(msg, |read, w| {
                     assert_eq!(read.tuple_arity(w), Some(2));
-                    let tag = read.tuple_element_1based(w, 1).unwrap().raw().as_atom().unwrap();
-                    let peer = read.tuple_element_1based(w, 2).unwrap().raw().as_atom().unwrap();
+                    let tag = read
+                        .tuple_element_1based(w, 1)
+                        .unwrap()
+                        .raw()
+                        .as_atom()
+                        .unwrap();
+                    let peer = read
+                        .tuple_element_1based(w, 2)
+                        .unwrap()
+                        .raw()
+                        .as_atom()
+                        .unwrap();
                     (
                         atoms.resolve(tag).expect("tag atom"),
                         atoms.resolve(peer).expect("peer atom"),
@@ -66,7 +76,10 @@ async fn recv_node_event(
                 })
                 .unwrap();
         }
-        assert!(Instant::now() < deadline, "timed out waiting for node event");
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for node event"
+        );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }
@@ -144,15 +157,35 @@ async fn partition_and_heal_restores_mutual_tls_full_mesh() {
         .partition(std::slice::from_ref(&n1), &[n2.clone(), n3.clone()])
         .await
         .expect("partition n1 from {n2, n3}");
-    assert!(cluster.node(&n1).unwrap().nodes(CoreNodesKind::Visible).is_empty());
+    assert!(
+        cluster
+            .node(&n1)
+            .unwrap()
+            .nodes(CoreNodesKind::Visible)
+            .is_empty()
+    );
     assert_eq!(
         cluster.node(&n2).unwrap().nodes(CoreNodesKind::Visible),
         vec![n3.clone()]
     );
 
     let mut downs = vec![
-        recv_node_event(&atoms_1, &mut obs_actor, &dir_1, &mut wheel_1, Duration::from_secs(3)).await,
-        recv_node_event(&atoms_1, &mut obs_actor, &dir_1, &mut wheel_1, Duration::from_secs(3)).await,
+        recv_node_event(
+            &atoms_1,
+            &mut obs_actor,
+            &dir_1,
+            &mut wheel_1,
+            Duration::from_secs(3),
+        )
+        .await,
+        recv_node_event(
+            &atoms_1,
+            &mut obs_actor,
+            &dir_1,
+            &mut wheel_1,
+            Duration::from_secs(3),
+        )
+        .await,
     ];
     downs.sort();
     assert_eq!(
@@ -166,8 +199,22 @@ async fn partition_and_heal_restores_mutual_tls_full_mesh() {
     // Heal the partition and assert `{nodeup, ...}` + full 3-node mesh restoration.
     cluster.heal().await.expect("heal partition");
     let mut ups = vec![
-        recv_node_event(&atoms_1, &mut obs_actor, &dir_1, &mut wheel_1, Duration::from_secs(3)).await,
-        recv_node_event(&atoms_1, &mut obs_actor, &dir_1, &mut wheel_1, Duration::from_secs(3)).await,
+        recv_node_event(
+            &atoms_1,
+            &mut obs_actor,
+            &dir_1,
+            &mut wheel_1,
+            Duration::from_secs(3),
+        )
+        .await,
+        recv_node_event(
+            &atoms_1,
+            &mut obs_actor,
+            &dir_1,
+            &mut wheel_1,
+            Duration::from_secs(3),
+        )
+        .await,
     ];
     ups.sort();
     assert_eq!(

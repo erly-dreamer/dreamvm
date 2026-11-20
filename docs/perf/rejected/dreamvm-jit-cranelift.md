@@ -87,8 +87,8 @@
 | `subsys_binparse(64k, 200)` | 2,870,028,114 | 2,869,941,142 | -0.0030% |
 | `jit_tailchain(20m)` | 454,624,117 | 454,647,503 | +0.0051% |
 
-The [IR scope](../../crates/dreamvm-ir.md) owns the live sparse fact table and
-version trust gate. The compiler still has a narrow integer-fact consumer;
+The [core-code scope](../../crates/dreamvm-core-code.md) owns bytecode metadata and
+module validation. The compiler still has a narrow integer-fact consumer;
 this rejection does not remove it or permit facts to replace memory-safety
 checks. Reopen a broader consumer only on a current guard-dense workload whose
 remaining generated guard disappears and whose complete CPU/latency cost

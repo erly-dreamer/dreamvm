@@ -167,8 +167,18 @@ async fn three_node_tls_mesh_forms_converges_and_nodedowns() {
         .heap
         .with_turn_read(down, |read, w| {
             assert_eq!(read.tuple_arity(w), Some(2));
-            let tag = read.tuple_element_1based(w, 1).unwrap().raw().as_atom().unwrap();
-            let peer = read.tuple_element_1based(w, 2).unwrap().raw().as_atom().unwrap();
+            let tag = read
+                .tuple_element_1based(w, 1)
+                .unwrap()
+                .raw()
+                .as_atom()
+                .unwrap();
+            let peer = read
+                .tuple_element_1based(w, 2)
+                .unwrap()
+                .raw()
+                .as_atom()
+                .unwrap();
             assert_eq!(atoms_1.resolve(tag).as_deref(), Some("nodedown"));
             assert_eq!(atoms_1.resolve(peer).as_deref(), Some(NAMES[2]));
         })

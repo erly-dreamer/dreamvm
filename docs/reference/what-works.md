@@ -355,7 +355,7 @@ collection.
 
 Borrowing is selected for the complete key and value graph. Native-record,
 empty-tuple, fun, resource and magic-reference bindings retain owning copies. The
-[persistent-term scope](../crates/dreamvm-persistent-term.md) defines the
+[core-bif scope](../crates/dreamvm-core-bif.md) defines the
 supported graph boundary.
 
 Ordinary running-process and parked-process GCs check `max_heap_size` before

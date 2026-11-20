@@ -8,7 +8,7 @@ Historical term and arena rows record retired boundaries; the selected
 
 The original coallocated B5 unsafe kernel and representation selectors are
 deleted. Current storage forbids unsafe code in
-`execution_word/region_set/storage.rs`. The [Term scope](../crates/dreamvm-term.md)
+`execution_word/region_set/storage.rs`. The [core-heap scope](../crates/dreamvm-core-heap.md)
 owns its live representation contract. Retired layout evidence grants no
 permission for new unsafe code; swappable algorithms require ADR 0009 evidence.
 
@@ -280,7 +280,7 @@ through this selected authority, not a parallel raw implementation.
 
 [ADR 0049](../decisions/0049-coallocate-the-production-region-set.md) records the
 historical physical selection and its retirement. The
-[Term scope](../crates/dreamvm-term.md) owns current storage and consumer
+[core-heap scope](../crates/dreamvm-core-heap.md) owns current storage and consumer
 contracts. Neither the original canonical-foundation exception nor historical
 Miri/layout trials authorize reintroducing the deleted kernel.
 
@@ -752,7 +752,7 @@ Flags: `PLANNED`, `FEATURE-OPEN`.
 - Exact source evidence: `crates/dreamvm-native-statepoint/src/lib.rs`
   (safe posture and schema), `crates/dreamvm-native-statepoint/src/liveness.rs`
   (certificate and rejection rules),
-  `docs/crates/dreamvm-native-statepoint.md`, the native statepoint design, and
+  `docs/crates/dreamvm-core-jit.md`, the native statepoint design, and
   C5 in the runtime ceiling-removal plan.
 
 ## Closure rule

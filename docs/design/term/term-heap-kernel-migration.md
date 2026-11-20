@@ -100,7 +100,7 @@ loses cleanup authority. No panic crosses an unaudited generated boundary.
 Logical heap and binary-vheap policy, process introspection, thresholds, and
 resource semantics are pinned-OTP contracts. Remaining max-heap geometry, cold
 occupancy and construction cadence are named in the
-[GC scope](../../crates/dreamvm-gc.md#collection-and-sizing). Layout and collector proposals
+[core-heap scope](../../crates/dreamvm-core-heap.md). Layout and collector proposals
 report pause tails, peak/simultaneous space, retained capacity, shrink, backlog,
 and final-owner release. Changing fullsweep policy to improve a diagnostic is
 not recovery of the original workload.

@@ -333,4 +333,4 @@ or the change retains a measured cost claim.
 The relevant crate contracts are
 [`dreamvm-native`](../../crates/dreamvm-native.md),
 [`dreamvm-host-runtime`](../../crates/dreamvm-host-runtime.md), and
-[`dreamvm-sched`](../../crates/dreamvm-sched.md).
+[`dreamvm-core-actor`](../../crates/dreamvm-core-actor.md).

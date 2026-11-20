@@ -237,4 +237,4 @@ two input points before interpreting marginal CPU. The collection law uses
 committed real bytecode; its instrumented test counts are separate from release
 timing. Remaining process storage and post-peak sizing belong to the
 [performance plan](../../plans/otp-performance-gap-closure.md#resident-footprint)
-and [Term sizing boundary](../../crates/dreamvm-term.md#collection-and-remaining-boundaries).
+and [core-heap sizing boundary](../../crates/dreamvm-core-heap.md).

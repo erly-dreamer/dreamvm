@@ -11,7 +11,7 @@ The cross-subsystem contract lives in
 [runtime ownership](../runtime-authority-protocols.md#movement-and-supported-scheduler-changes).
 This page describes its scheduler consumer. The
 [multi-scheduler runtime](multi-scheduler-runtime.md) owns topology and delivery;
-the [scheduler scope](../../crates/dreamvm-sched.md) owns the crate boundary.
+the [actor scope](../../crates/dreamvm-core-actor.md) owns the crate boundary.
 
 ## Placement and binding
 

@@ -27,8 +27,7 @@ struct TraceScenario {
 }
 
 fn load_trace_oracle() -> Vec<TraceScenario> {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/oracles/trace_oracle.toml");
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/oracles/trace_oracle.toml");
     let text = std::fs::read_to_string(&path)
         .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
     let value: toml::Value = toml::from_str(&text).expect("parse trace_oracle.toml");

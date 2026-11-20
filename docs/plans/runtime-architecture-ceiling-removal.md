@@ -106,7 +106,7 @@ experiments do not establish this integrated qualification.
 
 Explicit spawn placement, current-process scheduler binding and normal online
 set changes already use the resident movement and completion owners. Their
-contracts live in the [scheduler scope](../crates/dreamvm-sched.md) and
+contracts live in the [actor scope](../crates/dreamvm-core-actor.md) and
 [authority design](../design/runtime-authority-protocols.md#movement-and-supported-scheduler-changes).
 Qualify throughput, scaling, fairness, latency tails and these supported
 operations together. Optional balancing and NUMA policy follow measured need;
