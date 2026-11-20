@@ -4257,6 +4257,33 @@ macro_rules! register_erl_cbif {
     };
 }
 
+/// [`register_erl_cbif`] for a BIF that needs the calling process's pid.
+macro_rules! register_erl_process_cbif {
+    ($fn_ident:ident, $impl_fn:ident, $mod_name:literal, $name:literal, $arity:literal, $cost:literal, $is_pub:literal) => {
+        fn $fn_ident<'call>(
+            env: &mut CoreBifEnv<'_, 'call, '_>,
+            args: &[BifVal<'call>],
+        ) -> BifRet<'call> {
+            dispatch_v1_as_core_bif(env, args, CompatV1BifKind::Process($impl_fn), None)
+        }
+
+        inventory::submit! {
+            CoreBifRegistration {
+                module: $mod_name,
+                function: $name,
+                arity: $arity,
+                base_cost: $cost,
+                capability: None,
+                is_public: $is_pub,
+                wants_process: true,
+                func: $fn_ident,
+                native_impl: env!("CARGO_PKG_NAME"),
+                origin: concat!(module_path!(), "::", stringify!($fn_ident)),
+            }
+        }
+    };
+}
+
 // Time & Calendar (`erlang`, `erts_internal`, `os`)
 register_erl_cbif!(
     cbif_monotonic_time_0,
@@ -4542,7 +4569,7 @@ register_erl_cbif!(
     "isatty",
     1,
     1,
-    true
+    false
 );
 register_erl_cbif!(
     cbif_prim_tty_tty_create_1,
@@ -4551,7 +4578,7 @@ register_erl_cbif!(
     "tty_create",
     1,
     1,
-    true
+    false
 );
 register_erl_cbif!(
     cbif_prim_tty_tty_init_2,
@@ -4560,7 +4587,7 @@ register_erl_cbif!(
     "tty_init",
     2,
     1,
-    true
+    false
 );
 register_erl_cbif!(
     cbif_prim_tty_setlocale_1,
@@ -4569,16 +4596,16 @@ register_erl_cbif!(
     "setlocale",
     1,
     1,
-    true
+    false
 );
-register_erl_cbif!(
+register_erl_process_cbif!(
     cbif_prim_tty_tty_select_2,
     impl_tty_select_2,
     "prim_tty",
     "tty_select",
     2,
     1,
-    true
+    false
 );
 register_erl_cbif!(
     cbif_prim_tty_tty_window_size_1,
@@ -4587,7 +4614,7 @@ register_erl_cbif!(
     "tty_window_size",
     1,
     1,
-    true
+    false
 );
 register_erl_cbif!(
     cbif_prim_tty_tty_encoding_1,
@@ -4596,7 +4623,7 @@ register_erl_cbif!(
     "tty_encoding",
     1,
     1,
-    true
+    false
 );
 register_erl_cbif!(
     cbif_prim_tty_tty_is_open_2,
@@ -4605,7 +4632,7 @@ register_erl_cbif!(
     "tty_is_open",
     2,
     1,
-    true
+    false
 );
 register_erl_cbif!(
     cbif_prim_tty_write_nif_2,
@@ -4614,16 +4641,16 @@ register_erl_cbif!(
     "write_nif",
     2,
     1,
-    true
+    false
 );
-register_erl_cbif!(
+register_erl_process_cbif!(
     cbif_prim_tty_read_nif_3,
     impl_read_nif_3,
     "prim_tty",
     "read_nif",
     3,
     1,
-    true
+    false
 );
 register_erl_cbif!(
     cbif_prim_tty_isprint_1,
@@ -4632,7 +4659,7 @@ register_erl_cbif!(
     "isprint",
     1,
     1,
-    true
+    false
 );
 register_erl_cbif!(
     cbif_prim_tty_wcwidth_1,
@@ -4641,7 +4668,7 @@ register_erl_cbif!(
     "wcwidth",
     1,
     1,
-    true
+    false
 );
 register_erl_cbif!(
     cbif_prim_tty_wcswidth_1,
@@ -4650,7 +4677,7 @@ register_erl_cbif!(
     "wcswidth",
     1,
     1,
-    true
+    false
 );
 register_erl_cbif!(
     cbif_prim_tty_sizeof_wchar_0,
@@ -4659,7 +4686,7 @@ register_erl_cbif!(
     "sizeof_wchar",
     0,
     1,
-    true
+    false
 );
 register_erl_cbif!(
     cbif_prim_tty_setupterm_nif_0,
@@ -4668,7 +4695,7 @@ register_erl_cbif!(
     "setupterm_nif",
     0,
     1,
-    true
+    false
 );
 register_erl_cbif!(
     cbif_prim_tty_tigetnum_nif_1,
@@ -4677,7 +4704,7 @@ register_erl_cbif!(
     "tigetnum_nif",
     1,
     1,
-    true
+    false
 );
 register_erl_cbif!(
     cbif_prim_tty_tigetflag_nif_1,
@@ -4686,7 +4713,7 @@ register_erl_cbif!(
     "tigetflag_nif",
     1,
     1,
-    true
+    false
 );
 register_erl_cbif!(
     cbif_prim_tty_tigetstr_nif_1,
@@ -4695,7 +4722,7 @@ register_erl_cbif!(
     "tigetstr_nif",
     1,
     1,
-    true
+    false
 );
 register_erl_cbif!(
     cbif_prim_tty_tinfo_nif_0,
@@ -4704,7 +4731,7 @@ register_erl_cbif!(
     "tinfo_nif",
     0,
     1,
-    true
+    false
 );
 register_erl_cbif!(
     cbif_prim_tty_tputs_nif_2,
@@ -4713,7 +4740,7 @@ register_erl_cbif!(
     "tputs_nif",
     2,
     1,
-    true
+    false
 );
 
 // Checksums, IO, Memory, System Flag, `code`

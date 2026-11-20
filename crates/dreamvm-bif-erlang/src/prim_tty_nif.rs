@@ -15,7 +15,8 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, RwLock};
 use std::time::Duration;
 
 use dreamvm_core_bif::compat_v1_shim::{
-    CompatBifArgs, CompatBuilt, CompatExceptionSpec, CompatNativeCall, CompatOutcome, CompatTermRef,
+    CompatBifArgs, CompatBuilt, CompatExceptionSpec, CompatNativeCall, CompatOutcome,
+    CompatProcessCtx, CompatTermRef,
 };
 use dreamvm_core_heap::cold_resources::ColdHandleId;
 use dreamvm_core_word::RawWord;
@@ -367,8 +368,10 @@ pub(crate) fn impl_write_nif_2<'call>(
 }
 
 pub(crate) fn impl_read_nif_3<'call>(
+    target_pid: RawWord,
     call: &mut CompatNativeCall<'call>,
     args: CompatBifArgs<'call>,
+    _process: &mut CompatProcessCtx<'_>,
 ) -> CompatOutcome<'call> {
     let Some(tty_ref) = args.get(0) else {
         return badarg(call);
@@ -403,19 +406,19 @@ pub(crate) fn impl_read_nif_3<'call>(
         Err(None) => return call.return_error_atom("closed"),
         Err(Some(errno)) => return errno_error(call, "read", errno),
     };
-    if let Some(target_pid) = call.self_pid() {
-        arm_select(TtySelect {
-            target_pid,
-            tty,
-            select_ref,
-        });
-    }
+    arm_select(TtySelect {
+        target_pid,
+        tty,
+        select_ref,
+    });
     call.return_ok_built(|b| b.bytes(&buf[..n]))
 }
 
 pub(crate) fn impl_tty_select_2<'call>(
+    target_pid: RawWord,
     call: &mut CompatNativeCall<'call>,
     args: CompatBifArgs<'call>,
+    _process: &mut CompatProcessCtx<'_>,
 ) -> CompatOutcome<'call> {
     let Some(tty_ref) = args.get(0) else {
         return badarg(call);
@@ -423,9 +426,7 @@ pub(crate) fn impl_tty_select_2<'call>(
     let Some(tty) = tty_handle(Some(tty_ref)) else {
         return badarg(call);
     };
-    let (Some(select_ref), Some(target_pid)) =
-        (args.get(1).and_then(|r| r.local_ref_id()), call.self_pid())
-    else {
+    let Some(select_ref) = args.get(1).and_then(|r| r.local_ref_id()) else {
         return badarg(call);
     };
     arm_select(TtySelect {
@@ -596,7 +597,7 @@ pub(crate) fn impl_tigetstr_nif_1<'call>(
     let Some(full) = terminfo::names::ALIASES
         .get(name.as_str())
         .copied()
-        .filter(|full| terminfo::names::STRING_INDEX.contains_key(*full))
+        .filter(|full| is_string_capability(full))
     else {
         return badarg(call);
     };
@@ -607,6 +608,12 @@ pub(crate) fn impl_tigetstr_nif_1<'call>(
         Some(value) => call.return_ok_built(|b| b.bytes(&value)),
         None => call.return_atom_str("false"),
     }
+}
+
+/// Whether `full` names a standard string capability. (`terminfo`'s
+/// `STRING_INDEX` keys carry literal quotes, so search the values.)
+fn is_string_capability(full: &str) -> bool {
+    terminfo::names::STRING.values().any(|name| *name == full)
 }
 
 /// Removes `$<delay>` padding: with no output speed set, `tputs` emits none.
