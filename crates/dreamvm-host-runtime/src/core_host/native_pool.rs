@@ -953,6 +953,13 @@ fn drive_home_turn(
                         effect.record(&mut actor.exec.links, &mut actor.exec.cold_suspended);
                         events.push(LocalTurnEvent::Effect(effect));
                     }
+                    // This pool runs no BEAM code, so nothing can be applied.
+                    ThreadOutboundEffect::ApplyBeam { .. } => {
+                        th.bridge.push_apply_outcome(Err((
+                            RawWord::atom(dreamvm_core_word::ATOM_ERROR),
+                            DetachedTerm::immediate(RawWord::atom(dreamvm_core_word::ATOM_UNDEF)),
+                        )));
+                    }
                     ThreadOutboundEffect::FinishedOk(ret_det) => {
                         let ret_w = ret_det.materialize_into(&mut actor.exec.heap);
                         return TurnOutcome::completed(ret_w);

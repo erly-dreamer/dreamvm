@@ -7269,8 +7269,17 @@ impl SchedulerShard {
                 reason.as_atom().unwrap_or(0) as u64,
             );
         }
-        if let ExecutionHome::RustThread(th) = &actor.exec.home {
-            th.bridge.notify_actor_terminated();
+        // A thread home parked under a same-pid apply waits for it too.
+        let parked = actor
+            .exec
+            .cold_suspended
+            .iter()
+            .flat_map(|cold| &cold.suspended_continuations)
+            .map(|sc| &sc.parked_home);
+        for home in std::iter::once(&actor.exec.home).chain(parked) {
+            if let ExecutionHome::RustThread(th) = home {
+                th.bridge.notify_actor_terminated();
+            }
         }
         let pid = actor.hot.pid;
         // The name is free before linked processes see the exit.

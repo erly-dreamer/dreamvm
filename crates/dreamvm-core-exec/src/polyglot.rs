@@ -396,6 +396,18 @@ fn drive_home_turn(
                             events,
                         );
                     }
+                    ThreadOutboundEffect::ApplyBeam {
+                        mod_name,
+                        fun_name,
+                        args,
+                        catch_exceptions,
+                    } => {
+                        let raw_args = args
+                            .iter()
+                            .map(|a| a.materialize_into(&mut actor.exec.heap))
+                            .collect();
+                        apply_req = Some((mod_name, fun_name, raw_args, catch_exceptions));
+                    }
                     ThreadOutboundEffect::FinishedOk(ret_det) => {
                         let ret_w = ret_det.materialize_into(&mut actor.exec.heap);
                         return TurnOutcome::completed(ret_w);
@@ -406,7 +418,12 @@ fn drive_home_turn(
                     }
                 }
             }
-            TurnOutcome::WAITING_RECV
+            // The thread waits while its apply runs as this process.
+            if apply_req.is_some() {
+                TurnOutcome::YIELD
+            } else {
+                TurnOutcome::WAITING_RECV
+            }
         }
         ExecutionHome::Beam(_) | ExecutionHome::RustAsync(_) => unreachable!(),
     };
@@ -731,6 +748,15 @@ fn deliver_boundary_to_current_home(
         }
         // The fiber takes it on its next turn, which also runs the step it returns.
         ExecutionHome::RustFiber(_) => actor.cold_mut().pending_fiber_outcome = Some(boundary),
+        ExecutionHome::RustThread(th) => {
+            let heap = &mut actor.exec.heap;
+            th.bridge.push_apply_outcome(match boundary {
+                BoundaryOutcome::Returned(w) => Ok(DetachedTerm::from_owner(heap, w)),
+                BoundaryOutcome::Caught { class, reason } => {
+                    Err((class, DetachedTerm::from_owner(heap, reason)))
+                }
+            });
+        }
         _ => {}
     }
 }

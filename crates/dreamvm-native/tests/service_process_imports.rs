@@ -1,12 +1,15 @@
-//! A typed service runs `#[import(process)]` calls as its own process: the
-//! BEAM code shares the service's process dictionary, the caller waits for
-//! the reply the resume callback decides, and later messages wait their turn.
+//! `#[import(process)]` calls and `apply` run as the calling process in every
+//! home: the BEAM code shares the caller's process dictionary, a typed
+//! service's caller waits for the reply its resume callback decides, and a
+//! thread waits while its scheduler runs the BEAM code.
 
+use std::sync::mpsc;
 use std::time::Duration;
 
 use dreamvm_native::codec::OwnedTerm;
 use dreamvm_native::imports::{ImportError, beam_module};
 use dreamvm_native::prelude::*;
+use dreamvm_native::process::EvalError;
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -17,6 +20,9 @@ mod process_erlang {
 
     #[import(process)]
     pub fn get(key: Atom) -> OwnedTerm;
+
+    #[import(process)]
+    pub fn list_to_tuple(list: Vec<i64>) -> (i64, i64);
 }
 
 #[derive(Encode, Decode, Request)]
@@ -100,5 +106,95 @@ fn typed_callbacks_import_as_the_service_process() {
             .expect("deferred call"),
         7
     );
+    let _ = vm.stop_blocking();
+}
+
+#[test]
+fn a_thread_applies_and_imports_as_its_own_process() {
+    let vm = Vm::start_blocking(VmConfig::new()).expect("VM boots");
+    let (tx, rx) = mpsc::channel();
+    vm.node()
+        .spawn_process_blocking(ProcessSpec::thread(move |mut ctx| {
+            let previous: OwnedTerm = ctx
+                .apply(
+                    "erlang",
+                    "put",
+                    &[OwnedTerm::from_atom(atom("k")), OwnedTerm::from_i64(5)],
+                )
+                .expect("put/2 as this process");
+            let stored = process_erlang::get_blocking(&mut ctx, atom("k"))
+                .expect("the import reads this process's dictionary");
+            let pair = process_erlang::list_to_tuple_blocking(&mut ctx, vec![1, 2])
+                .expect("a BIF import returns a tuple");
+            let raised = ctx.apply_caught::<_, OwnedTerm>("erlang", "error", &[atom("boom")]);
+            let _ = tx.send((
+                previous.as_atom() == Some(atom("undefined")),
+                stored.decode::<i64>().ok(),
+                pair,
+                matches!(raised, Err(EvalError::Raised { reason, .. })
+                    if reason.as_atom() == Some(atom("boom"))),
+            ));
+            Ok(())
+        }))
+        .expect("thread starts");
+    assert_eq!(
+        rx.recv_timeout(TIMEOUT).expect("thread reports"),
+        (true, Some(5), (1, 2), true)
+    );
+    let _ = vm.stop_blocking();
+}
+
+#[test]
+fn an_async_process_import_returns_a_boxed_term() {
+    let vm = Vm::start_blocking(VmConfig::new()).expect("VM boots");
+    let (tx, rx) = mpsc::channel();
+    vm.node()
+        .spawn_process_blocking(ProcessSpec::async_task(move |mut ctx| async move {
+            let pair = process_erlang::list_to_tuple(&mut ctx, vec![3, 4]).await;
+            let _ = tx.send(pair.ok());
+            Ok(())
+        }))
+        .expect("async process starts");
+    assert_eq!(rx.recv_timeout(TIMEOUT).expect("reports"), Some((3, 4)));
+    let _ = vm.stop_blocking();
+}
+
+#[test]
+fn an_uncaught_exception_from_a_thread_apply_ends_the_process() {
+    let vm = Vm::start_blocking(VmConfig::new()).expect("VM boots");
+    let (released_tx, released_rx) = mpsc::channel();
+    let applier = vm
+        .node()
+        .spawn_process_blocking(ProcessSpec::thread(move |mut ctx| {
+            ctx.ready();
+            let _ = ctx.recv::<OwnedTerm>();
+            let ended = ctx.apply::<_, OwnedTerm>("erlang", "error", &[atom("boom")]);
+            let _ = released_tx.send(matches!(ended, Err(EvalError::VmStopped)));
+            Ok(())
+        }))
+        .expect("applier starts");
+    let target = applier.pid().clone();
+    let (down_tx, down_rx) = mpsc::channel();
+    vm.node()
+        .spawn_process_blocking(ProcessSpec::thread(move |mut ctx| {
+            ctx.monitor(&target).expect("monitor the applier");
+            ctx.send(&target, atom("go")).expect("go");
+            if let Ok(Delivery::Down { reason, .. }) = ctx.recv_timeout::<OwnedTerm>(TIMEOUT) {
+                let _ = down_tx.send(reason.decode::<(Atom, Vec<OwnedTerm>)>().ok());
+            }
+            Ok(())
+        }))
+        .expect("watcher starts");
+    assert!(
+        released_rx
+            .recv_timeout(TIMEOUT)
+            .expect("the thread is released"),
+        "apply reports that the process ended"
+    );
+    let (reason, _stack) = down_rx
+        .recv_timeout(TIMEOUT)
+        .expect("DOWN")
+        .expect("{Reason, Stack}");
+    assert_eq!(reason, atom("boom"));
     let _ = vm.stop_blocking();
 }

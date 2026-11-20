@@ -1730,29 +1730,71 @@ impl CoreThreadCtx<'_> {
         }
     }
 
-    /// Synchronous `.beam` `M:F(Args)` execution from this OS-thread actor.
+    /// Runs `M:F(Args)` as this process, resolved as `erlang:apply/3` does,
+    /// blocking this thread until it returns. An uncaught exception ends the
+    /// process, as it would end an Erlang process.
     pub fn apply<A, Resp>(
         &mut self,
         module: &str,
         function: &str,
         args: &[A],
-        timeout: Duration,
+    ) -> Result<Resp, EvalError>
+    where
+        A: NifBeamEncode,
+        Resp: for<'turn> NifBeamDecode<'turn>,
+    {
+        self.apply_on_self(module, function, args, false)
+    }
+
+    /// [`Self::apply`], returning an uncaught exception as
+    /// [`EvalError::Raised`] instead of ending the process.
+    pub fn apply_caught<A, Resp>(
+        &mut self,
+        module: &str,
+        function: &str,
+        args: &[A],
+    ) -> Result<Resp, EvalError>
+    where
+        A: NifBeamEncode,
+        Resp: for<'turn> NifBeamDecode<'turn>,
+    {
+        self.apply_on_self(module, function, args, true)
+    }
+
+    fn apply_on_self<A, Resp>(
+        &mut self,
+        module: &str,
+        function: &str,
+        args: &[A],
+        catch_exceptions: bool,
     ) -> Result<Resp, EvalError>
     where
         A: NifBeamEncode,
         Resp: for<'turn> NifBeamDecode<'turn>,
     {
         #[cfg(not(feature = "beam"))]
-        {
-            let _ = (module, function, args, timeout);
-            Err(EvalError::Unavailable)
-        }
+        let available = false;
         #[cfg(feature = "beam")]
-        {
-            let node = CoreNode {
-                inner: Arc::clone(&self.inner),
-            };
-            node.eval_beam_blocking(module, function, args, timeout)
+        let available = !matches!(self.inner.backend, CorePoolBackend::Native(_));
+        if !available {
+            return Err(EvalError::Unavailable);
+        }
+        let mut det_args = Vec::with_capacity(args.len());
+        for arg in args {
+            det_args.push(self.inner.encode_detached(arg).map_err(EvalError::Encode)?);
+        }
+        let outcome = self
+            .raw_ctx
+            .apply_beam(
+                module.to_owned(),
+                function.to_owned(),
+                det_args,
+                catch_exceptions,
+            )
+            .ok_or(EvalError::VmStopped)?;
+        match outcome {
+            Ok(det) => self.inner.decode_reply(&det),
+            Err((class, reason)) => Err(self.inner.raised(class.as_atom(), &reason)),
         }
     }
 }

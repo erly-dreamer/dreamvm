@@ -128,13 +128,13 @@ pub mod trace_registry;
 pub use substrate::{NODEDOWN_FORWARD_SENTINEL, NODEUP_FORWARD_SENTINEL};
 
 pub use homes::{
-    ActivePendingCall, AsyncDriverCommand, AsyncFutureHome, AsyncHandle, BeamApplyRequest,
-    BeamDecode, BeamEncode, BoundaryOutcome, CallAction, CastAction, FiberCoroutine, FiberCtx,
-    FiberStep, FlatMapFieldCache, GenCallFrom, GenReplyRoute, MigrationError, PendingRequest,
-    ProcessEffect, RequestCancelCell, RetiredRequest, ServiceCtx, ServiceHome, ServiceHomeObj,
-    ServiceTurnStep, SpawnRefusal, SuspendedContinuation, ThreadBridge, ThreadCtx,
-    ThreadHomeHandle, ThreadOutboundEffect, ThreadPermit, ThreadTierPool, TypedGenServer,
-    decode_from_owner, rust_panic_exit_reason,
+    ActivePendingCall, ApplyOutcome, AsyncDriverCommand, AsyncFutureHome, AsyncHandle,
+    BeamApplyRequest, BeamDecode, BeamEncode, BoundaryOutcome, CallAction, CastAction,
+    FiberCoroutine, FiberCtx, FiberStep, FlatMapFieldCache, GenCallFrom, GenReplyRoute,
+    MigrationError, PendingRequest, ProcessEffect, RequestCancelCell, RetiredRequest, ServiceCtx,
+    ServiceHome, ServiceHomeObj, ServiceTurnStep, SpawnRefusal, SuspendedContinuation,
+    ThreadBridge, ThreadCtx, ThreadHomeHandle, ThreadOutboundEffect, ThreadPermit, ThreadTierPool,
+    TypedGenServer, decode_from_owner, rust_panic_exit_reason,
 };
 pub use kernel::{
     ALIAS_ONESHOT_REPLY_FLAG, ALIAS_PRIORITY_FLAG, ALIAS_REF_FLAG, CoreSubsystemHooks,
@@ -1832,6 +1832,11 @@ impl Actor {
                     roots.extend([class, reason]);
                 }
                 None => {}
+            }
+            // A remote group leader is a boxed external pid on this heap.
+            if let Some(gl) = cold.group_leader {
+                gl_slot = Some(roots.len());
+                roots.push(gl);
             }
         }
 

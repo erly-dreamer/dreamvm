@@ -1028,6 +1028,54 @@ pub struct ThreadCtx<'ctx, 'raw> {
 }
 
 impl ThreadCtx<'_, '_> {
+    /// Calls `M:F(Args)` as this process: the same pid, mailbox, and process
+    /// dictionary. The thread waits while its scheduler runs the BEAM code.
+    ///
+    /// It resolves as `erlang:apply/3` does: a loaded or BIF export, or a module
+    /// autoloaded from the code path. An uncaught BEAM exception ends the process.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalError`] if BEAM execution is unavailable, the process has
+    /// ended, or codec conversion fails.
+    pub fn apply<A, Resp>(
+        &mut self,
+        module: &str,
+        function: &str,
+        args: &[A],
+    ) -> Result<Resp, EvalError>
+    where
+        A: BeamEncode,
+        Resp: for<'a> BeamDecode<'a>,
+    {
+        self.init_gate.mark_ready();
+        self.inner.apply(module, function, args)
+    }
+
+    /// Calls `M:F(Args)` as this process, catching BEAM exceptions.
+    ///
+    /// It resolves as `erlang:apply/3` does: a loaded or BIF export, or a module
+    /// autoloaded from the code path.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalError::Raised`] for a BEAM exception, and [`EvalError`]
+    /// if BEAM execution is unavailable, the process has ended, or codec
+    /// conversion fails.
+    pub fn apply_caught<A, Resp>(
+        &mut self,
+        module: &str,
+        function: &str,
+        args: &[A],
+    ) -> Result<Resp, EvalError>
+    where
+        A: BeamEncode,
+        Resp: for<'a> BeamDecode<'a>,
+    {
+        self.init_gate.mark_ready();
+        self.inner.apply_caught(module, function, args)
+    }
+
     /// Immediate `RawWord` PID of this OS-thread process.
     #[inline]
     #[must_use]
@@ -2660,8 +2708,15 @@ impl<S: TypedGenServer> ServiceHomeObj for TypedGenServerHome<S> {
             Err(reason) => return self.stop_step(&reason),
         };
         let inner = Arc::clone(&self.node.core.inner);
+        // Without BEAM execution no import can be prepared, so none is pending.
+        #[cfg(feature = "beam")]
         let reply =
             crate::raw_gen_server::import_reply(heap, &inner, pending.registration, outcome);
+        #[cfg(not(feature = "beam"))]
+        let reply = {
+            let _ = outcome;
+            Err(ImportError::Unavailable)
+        };
         let mut result = TurnResult::new();
         match pending.resume {
             PendingResume::Call { reply_to, resume } => {
@@ -6091,33 +6146,11 @@ impl AsyncProcessImportHost for AsyncCtx {
             }
             #[cfg(feature = "beam")]
             {
-                let raw_res: Result<RawWord, EvalError> = self
+                let reply = self
                     .inner
-                    .apply_caught(registration.module, registration.function, &args)
+                    .apply_caught::<_, OwnedTerm>(registration.module, registration.function, &args)
                     .await;
-                let n = &self.node.core.inner;
-                match raw_res {
-                    Ok(raw_w) => {
-                        let slab = encode_to_detached_slab_with_node(
-                            &raw_w,
-                            Arc::clone(&n.atoms),
-                            Some(Arc::clone(&n.resources)),
-                            Some(&n.nodes),
-                            &n.node_atom,
-                            n.creation(),
-                        )
-                        .map_err(ImportError::Encode)?;
-                        Ok(ImportReply {
-                            slab,
-                            atoms: Arc::clone(&n.atoms),
-                            resources: Some(Arc::clone(&n.resources)),
-                            nodes: Some(Arc::clone(&n.nodes)),
-                            local_node: n.node_atom.clone(),
-                            creation: n.creation(),
-                        })
-                    }
-                    Err(e) => Err(map_eval_to_import_error(e, registration)),
-                }
+                process_import_reply(&self.node, registration, reply)
             }
         }
     }
@@ -6148,9 +6181,48 @@ impl BlockingProcessImportHost for ThreadCtx<'_, '_> {
         args: Vec<DetachedTermSlab>,
     ) -> Result<ImportReply, ImportError> {
         self.init_gate.mark_ready();
-        self.node
-            .invoke_import_blocking(registration, args, Duration::from_secs(30))
+        let reply = self.inner.apply_caught::<_, OwnedTerm>(
+            registration.module,
+            registration.function,
+            &args,
+        );
+        process_import_reply(&self.node, registration, reply)
     }
+}
+
+/// An `#[import(process)]` reply from a same-pid `apply_caught`.
+fn process_import_reply(
+    node: &Node,
+    registration: &'static BeamImportRegistration,
+    reply: Result<OwnedTerm, EvalError>,
+) -> Result<ImportReply, ImportError> {
+    #[cfg(not(feature = "beam"))]
+    let _ = registration;
+    let n = &node.core.inner;
+    let value = match reply {
+        Ok(value) => value,
+        #[cfg(feature = "beam")]
+        Err(err) => return Err(map_eval_to_import_error(err, registration)),
+        #[cfg(not(feature = "beam"))]
+        Err(_) => return Err(ImportError::Unavailable),
+    };
+    let slab = encode_to_detached_slab_with_node(
+        &value,
+        Arc::clone(&n.atoms),
+        Some(Arc::clone(&n.resources)),
+        Some(&n.nodes),
+        &n.node_atom,
+        n.creation(),
+    )
+    .map_err(ImportError::Encode)?;
+    Ok(ImportReply {
+        slab,
+        atoms: Arc::clone(&n.atoms),
+        resources: Some(Arc::clone(&n.resources)),
+        nodes: Some(Arc::clone(&n.nodes)),
+        local_node: n.node_atom.clone(),
+        creation: n.creation(),
+    })
 }
 
 #[cfg(feature = "beam")]

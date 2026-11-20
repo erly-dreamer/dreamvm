@@ -1561,12 +1561,29 @@ pub enum ThreadOutboundEffect {
         payload: DetachedTerm,
     },
     Effect(ProcessEffect),
+    /// Run `M:F(Args)` as this process; the thread waits for the outcome.
+    ApplyBeam {
+        mod_name: String,
+        fun_name: String,
+        args: Vec<DetachedTerm>,
+        catch_exceptions: bool,
+    },
     FinishedOk(DetachedTerm),
     FinishedExit(DetachedTerm),
 }
 
+/// A same-pid apply's result: the return value, or a caught `(Class, Reason)`.
+pub type ApplyOutcome = Result<DetachedTerm, (RawWord, DetachedTerm)>;
+
+/// What the scheduler hands its thread: mailbox messages and apply outcomes.
+#[derive(Default)]
+struct ThreadInbox {
+    messages: VecDeque<DetachedTerm>,
+    apply_outcome: Option<ApplyOutcome>,
+}
+
 pub struct ThreadBridge {
-    to_thread: Mutex<VecDeque<DetachedTerm>>,
+    to_thread: Mutex<ThreadInbox>,
     to_thread_cvar: Condvar,
     from_thread: Mutex<VecDeque<ThreadOutboundEffect>>,
     actor_killed: AtomicBool,
@@ -1582,7 +1599,7 @@ impl Default for ThreadBridge {
 impl ThreadBridge {
     pub fn new() -> Self {
         Self {
-            to_thread: Mutex::new(VecDeque::new()),
+            to_thread: Mutex::new(ThreadInbox::default()),
             to_thread_cvar: Condvar::new(),
             from_thread: Mutex::new(VecDeque::new()),
             actor_killed: AtomicBool::new(false),
@@ -1591,8 +1608,14 @@ impl ThreadBridge {
     }
 
     pub fn push_to_thread(&self, msg: DetachedTerm) {
-        self.to_thread.lock().unwrap().push_back(msg);
+        self.to_thread.lock().unwrap().messages.push_back(msg);
         self.to_thread_cvar.notify_one();
+    }
+
+    /// Completes the thread's pending [`ThreadCtx::apply_beam`].
+    pub fn push_apply_outcome(&self, outcome: ApplyOutcome) {
+        self.to_thread.lock().unwrap().apply_outcome = Some(outcome);
+        self.to_thread_cvar.notify_all();
     }
 
     pub fn push_from_thread(&self, eff: ThreadOutboundEffect) {
@@ -1678,7 +1701,7 @@ impl ThreadCtx {
         let deadline = Instant::now() + timeout;
         let mut g = self.bridge.to_thread.lock().unwrap();
         loop {
-            if let Some(msg) = g.pop_front() {
+            if let Some(msg) = g.messages.pop_front() {
                 return Some(msg);
             }
             if self.bridge.actor_killed.load(Ordering::Acquire) {
@@ -1690,6 +1713,41 @@ impl ThreadCtx {
             }
             let (ng, _) = self.bridge.to_thread_cvar.wait_timeout(g, rem).unwrap();
             g = ng;
+        }
+    }
+}
+
+impl ThreadCtx {
+    /// Runs `M:F(Args)` as this process on its scheduler, blocking this thread
+    /// until it returns; `None` once the process has ended.
+    pub fn apply_beam(
+        &self,
+        mod_name: String,
+        fun_name: String,
+        args: Vec<DetachedTerm>,
+        catch_exceptions: bool,
+    ) -> Option<ApplyOutcome> {
+        self.bridge.to_thread.lock().unwrap().apply_outcome = None;
+        self.bridge
+            .from_thread
+            .lock()
+            .unwrap()
+            .push_back(ThreadOutboundEffect::ApplyBeam {
+                mod_name,
+                fun_name,
+                args,
+                catch_exceptions,
+            });
+        (self.wake_sched)();
+        let mut g = self.bridge.to_thread.lock().unwrap();
+        loop {
+            if let Some(outcome) = g.apply_outcome.take() {
+                return Some(outcome);
+            }
+            if self.bridge.actor_killed.load(Ordering::Acquire) {
+                return None;
+            }
+            g = self.bridge.to_thread_cvar.wait(g).unwrap();
         }
     }
 }
