@@ -113,7 +113,18 @@ when it can and recognizes the standard OTP envelopes around it:
 | `Exit { pid, reason_atom, reason }` | `{'EXIT', Pid, Reason}`, received by a process trapping exits |
 | `Down { mref, object, reason_atom, reason }` | `{'DOWN', Ref, process, Pid \| {Name, Node}, Reason}` |
 | `Info(msg)` | any other term that decodes as `T` |
+| `NodeUp { node, info }` | `{nodeup, Node}` or `{nodeup, Node, Info}` from `net_kernel:monitor_nodes/1,2` |
+| `NodeDown { node, info, reason }` | `{nodedown, Node}` or `{nodedown, Node, Info}` |
+| `PgJoin { monitor, group, pids }` | `{Ref, join, Group, Pids}` from `pg:monitor/1,2` or `pg:monitor_scope/0,1` |
+| `PgLeave { monitor, group, pids }` | `{Ref, leave, Group, Pids}` |
 | `Foreign(term)` | anything else, kept as an `OwnedTerm` |
+
+Node and `pg` events are recognized only when the message does not decode as
+`T`, so a `T` that matches them still receives them as `Info`. `NodeInfo`
+carries the `connection_id` and `node_type` that the subscription asked for,
+whether OTP sent `Info` as a map or a list; `reason` is the `nodedown_reason`
+as a `NodeDownReason`, with `Other(term)` for reasons outside the standard
+TCP distribution's set.
 
 The envelopes are checked first. A call or cast whose payload does not decode
 as `T` is not unwrapped: the whole message is decoded as an `Info(T)` if it

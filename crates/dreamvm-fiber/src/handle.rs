@@ -1,6 +1,7 @@
 //! Straight-line [`Fiber`] handle, OTP envelope [`Delivery`] classification,
 //! and typed `#[beam_module]` import host implementations.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -22,7 +23,7 @@ use dreamvm_nif::imports::{
 };
 use dreamvm_nif::{BeamException, ExceptionClass, Request};
 use dreamvm_resources::core_resource::CoreResourceOwner;
-use erly_symbols::{Atom, Mfa, Pid as ErlPid, Ref as ErlRef};
+use erly_symbols::{Atom, Mfa, NodeName, Pid as ErlPid, Ref as ErlRef};
 
 use crate::channel::{self, FiberDesire, FiberResume};
 use crate::coroutine::FiberHostContext;
@@ -155,10 +156,174 @@ pub enum Delivery<T> {
         /// Exact detached exit reason term.
         reason: OwnedTerm,
     },
-    /// An OS signal this process trapped with its context's `trap_signal`.
-    Signal(dreamvm_os_signal::OsSignal),
+    /// `{nodeup, Node}` or `{nodeup, Node, Info}` from `net_kernel:monitor_nodes/1,2`.
+    NodeUp {
+        /// The node that connected.
+        node: NodeName,
+        /// What the subscription asked to include.
+        info: NodeInfo,
+    },
+    /// `{nodedown, Node}` or `{nodedown, Node, Info}` from `net_kernel:monitor_nodes/1,2`.
+    NodeDown {
+        /// The node that disconnected.
+        node: NodeName,
+        /// What the subscription asked to include.
+        info: NodeInfo,
+        /// `nodedown_reason`, when the subscription asked for it.
+        reason: Option<NodeDownReason>,
+    },
+    /// `{Ref, join, Group, Pids}` from `pg:monitor/1,2` or `pg:monitor_scope/0,1`.
+    PgJoin {
+        /// The reference the monitor call returned.
+        monitor: ErlRef,
+        /// The group the pids joined.
+        group: OwnedTerm,
+        /// The pids that joined.
+        pids: Vec<ErlPid>,
+    },
+    /// `{Ref, leave, Group, Pids}` from `pg:monitor/1,2` or `pg:monitor_scope/0,1`.
+    PgLeave {
+        /// The reference the monitor call returned.
+        monitor: ErlRef,
+        /// The group the pids left.
+        group: OwnedTerm,
+        /// The pids that left.
+        pids: Vec<ErlPid>,
+    },
     /// Message that did not match `T` or any recognized system envelope.
     Foreign(OwnedTerm),
+}
+
+/// The `Info` of a `nodeup` or `nodedown` message, from a map
+/// (`monitor_nodes(true, #{...})`) or a list (`monitor_nodes(true, [...])`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NodeInfo {
+    /// `connection_id`, when requested.
+    pub connection_id: Option<i64>,
+    /// `node_type`, when requested.
+    pub node_type: Option<NodeType>,
+}
+
+/// A connected node's `node_type`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum NodeType {
+    /// A visible node.
+    Visible,
+    /// A hidden node.
+    Hidden,
+}
+
+/// A `nodedown_reason`. The standard TCP distribution uses the named reasons;
+/// another distribution module may report any term.
+#[derive(Clone, Debug)]
+pub enum NodeDownReason {
+    /// `connection_setup_failed`.
+    ConnectionSetupFailed,
+    /// `no_network`.
+    NoNetwork,
+    /// `net_kernel_terminated`.
+    NetKernelTerminated,
+    /// `shutdown`.
+    Shutdown,
+    /// `connection_closed`.
+    ConnectionClosed,
+    /// `disconnect`.
+    Disconnect,
+    /// `net_tick_timeout`.
+    NetTickTimeout,
+    /// `send_net_tick_failed`.
+    SendNetTickFailed,
+    /// `get_status_failed`.
+    GetStatusFailed,
+    /// Any other reason term.
+    Other(OwnedTerm),
+}
+
+impl NodeDownReason {
+    fn from_term(reason: OwnedTerm) -> Self {
+        match reason.as_atom().as_ref().map(Atom::as_str) {
+            Some("connection_setup_failed") => Self::ConnectionSetupFailed,
+            Some("no_network") => Self::NoNetwork,
+            Some("net_kernel_terminated") => Self::NetKernelTerminated,
+            Some("shutdown") => Self::Shutdown,
+            Some("connection_closed") => Self::ConnectionClosed,
+            Some("disconnect") => Self::Disconnect,
+            Some("net_tick_timeout") => Self::NetTickTimeout,
+            Some("send_net_tick_failed") => Self::SendNetTickFailed,
+            Some("get_status_failed") => Self::GetStatusFailed,
+            _ => Self::Other(reason),
+        }
+    }
+}
+
+/// `{nodeup | nodedown, Node[, Info]}` or `{Ref, join | leave, Group, Pids}`,
+/// recognized only after the message failed to decode as the process's `T`.
+fn classify_kernel_event<'a, 'turn, T>(
+    dec: &TurnDecoder<'a, 'turn>,
+    read: &dreamvm_core_heap::TurnRead<'_, 'turn>,
+    bw: dreamvm_core_word::BrandWord<'turn>,
+) -> Option<Delivery<T>> {
+    let first = read.tuple_element_1based(bw, 1)?;
+    let second = read.tuple_element_1based(bw, 2)?;
+    let third = read.tuple_element_1based(bw, 3);
+    if let Ok(event) = Atom::decode_beam(dec, first)
+        && matches!(event.as_str(), "nodeup" | "nodedown")
+    {
+        if read.tuple_element_1based(bw, 4).is_some() {
+            return None;
+        }
+        let node = NodeName::from_atom(Atom::decode_beam(dec, second).ok()?).ok()?;
+        let mut entries: Vec<(Atom, OwnedTerm)> = match third {
+            None => Vec::new(),
+            Some(info) => match BTreeMap::<Atom, OwnedTerm>::decode_beam(dec, info) {
+                Ok(map) => map.into_iter().collect(),
+                Err(_) => Vec::<(Atom, OwnedTerm)>::decode_beam(dec, info).ok()?,
+            },
+        };
+        let mut take = |key: &str| {
+            let at = entries.iter().position(|(k, _)| k.as_str() == key)?;
+            Some(entries.swap_remove(at).1)
+        };
+        let info = NodeInfo {
+            connection_id: take("connection_id").and_then(|id| id.decode::<i64>().ok()),
+            node_type: take("node_type").and_then(|kind| kind.as_atom()).and_then(
+                |kind| match kind.as_str() {
+                    "visible" => Some(NodeType::Visible),
+                    "hidden" => Some(NodeType::Hidden),
+                    _ => None,
+                },
+            ),
+        };
+        return Some(if event.as_str() == "nodeup" {
+            Delivery::NodeUp { node, info }
+        } else {
+            Delivery::NodeDown {
+                node,
+                info,
+                reason: take("nodedown_reason").map(NodeDownReason::from_term),
+            }
+        });
+    }
+    let monitor = ErlRef::decode_beam(dec, first).ok()?;
+    let event = Atom::decode_beam(dec, second).ok()?;
+    let group = OwnedTerm::decode_beam(dec, third?).ok()?;
+    let pids = Vec::<ErlPid>::decode_beam(dec, read.tuple_element_1based(bw, 4)?).ok()?;
+    if read.tuple_element_1based(bw, 5).is_some() {
+        return None;
+    }
+    match event.as_str() {
+        "join" => Some(Delivery::PgJoin {
+            monitor,
+            group,
+            pids,
+        }),
+        "leave" => Some(Delivery::PgLeave {
+            monitor,
+            group,
+            pids,
+        }),
+        _ => None,
+    }
 }
 
 impl<T: std::fmt::Debug> std::fmt::Debug for Delivery<T> {
@@ -189,7 +354,27 @@ impl<T: std::fmt::Debug> std::fmt::Debug for Delivery<T> {
                 .field("object", object)
                 .field("reason_atom", reason_atom)
                 .finish_non_exhaustive(),
-            Self::Signal(signal) => f.debug_tuple("Signal").field(signal).finish(),
+            Self::NodeUp { node, info } => f
+                .debug_struct("NodeUp")
+                .field("node", node)
+                .field("info", info)
+                .finish(),
+            Self::NodeDown { node, info, reason } => f
+                .debug_struct("NodeDown")
+                .field("node", node)
+                .field("info", info)
+                .field("reason", reason)
+                .finish(),
+            Self::PgJoin { monitor, pids, .. } => f
+                .debug_struct("PgJoin")
+                .field("monitor", monitor)
+                .field("pids", pids)
+                .finish_non_exhaustive(),
+            Self::PgLeave { monitor, pids, .. } => f
+                .debug_struct("PgLeave")
+                .field("monitor", monitor)
+                .field("pids", pids)
+                .finish_non_exhaustive(),
             Self::Foreign(_) => f.write_str("Foreign(..)"),
         }
     }
@@ -572,7 +757,7 @@ where
             reason_raw: RawWord,
         },
         Info(M),
-        Signal(dreamvm_os_signal::OsSignal),
+        Kernel(Delivery<M>),
         Foreign,
     }
 
@@ -690,6 +875,10 @@ where
 
         if let Ok(info_val) = T::decode_beam(&dec, bw) {
             RawClass::Info(info_val)
+        } else if bw.raw().tag() == TAG_TUPLE
+            && let Some(event) = classify_kernel_event(&dec, read, bw)
+        {
+            RawClass::Kernel(event)
         } else {
             RawClass::Foreign
         }
@@ -752,6 +941,7 @@ where
             }
         }
         Some(RawClass::Info(msg)) => Delivery::Info(msg),
+        Some(RawClass::Kernel(event)) => event,
         Some(RawClass::Foreign) | None => Delivery::Foreign(wrap_owned(slab)),
     }
 }

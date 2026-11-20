@@ -30,5 +30,6 @@ pub use coroutine::{
 };
 pub use handle::{
     Delivery, DownObject, Fiber, FiberApplyError, FiberCallError, FiberDest, FiberMultiCallOutcome,
-    FiberSendError, FiberTimeout, RecvTimeout, ReplyTo, SIGNAL_TAG, classify_delivery_slab,
+    FiberSendError, FiberTimeout, NodeDownReason, NodeInfo, NodeType, RecvTimeout, ReplyTo,
+    classify_delivery_slab,
 };

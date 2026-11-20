@@ -25,7 +25,8 @@ use dreamvm_core_word::{
 };
 pub use dreamvm_fiber::{
     DEFAULT_STACK_BYTES, Delivery, DownObject, Fiber, FiberApplyError, FiberCallError,
-    FiberDest as Dest, FiberExit, FiberSendError, RecvTimeout, ReplyTo, classify_delivery_slab,
+    FiberDest as Dest, FiberExit, FiberSendError, NodeDownReason, NodeInfo, NodeType, RecvTimeout,
+    ReplyTo, classify_delivery_slab,
 };
 #[cfg(feature = "beam")]
 use dreamvm_nif::BeamException;

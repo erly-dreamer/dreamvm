@@ -911,3 +911,114 @@ fn typed_receive_timeouts_fire_unless_a_message_arrives() {
     assert_eq!(next(), "rearm");
     assert_eq!(next(), "timeout");
 }
+
+// ---------------------------------------------------------------------------
+// Node and pg events arrive typed; anything else stays Foreign
+// ---------------------------------------------------------------------------
+
+#[test]
+fn node_and_pg_events_classify_into_typed_deliveries() {
+    use dreamvm_host_runtime::{NodeDownReason, NodeInfo, NodeType};
+    use std::collections::BTreeMap;
+
+    let vm = boot();
+    let node = vm.node();
+    let (tx, rx) = mpsc::channel();
+    let receiver = node
+        .spawn_process_blocking(ProcessSpec::thread(move |mut ctx| {
+            ctx.ready();
+            // `String` matches none of these, so they reach classification.
+            while let Some(delivery) = ctx.recv::<String>() {
+                let _ = tx.send(delivery);
+            }
+            Ok(())
+        }))
+        .expect("receiver");
+    let next = || rx.recv_timeout(TIMEOUT).expect("delivery");
+
+    receiver
+        .send_blocking((atom("nodeup"), atom("a@host")))
+        .expect("send");
+    match next() {
+        Delivery::NodeUp { node, info } => {
+            assert_eq!(node.as_atom(), &atom("a@host"));
+            assert_eq!(info, NodeInfo::default());
+        }
+        other => panic!("expected NodeUp, got {other:?}"),
+    }
+
+    let info: BTreeMap<Atom, OwnedTerm> = [
+        (atom("connection_id"), OwnedTerm::from_i64(7)),
+        (atom("node_type"), OwnedTerm::from_atom(atom("visible"))),
+        (
+            atom("nodedown_reason"),
+            OwnedTerm::from_atom(atom("net_tick_timeout")),
+        ),
+    ]
+    .into();
+    receiver
+        .send_blocking((atom("nodedown"), atom("b@host"), info))
+        .expect("send");
+    match next() {
+        Delivery::NodeDown { node, info, reason } => {
+            assert_eq!(node.as_atom(), &atom("b@host"));
+            assert_eq!(
+                info,
+                NodeInfo {
+                    connection_id: Some(7),
+                    node_type: Some(NodeType::Visible),
+                }
+            );
+            assert!(matches!(reason, Some(NodeDownReason::NetTickTimeout)));
+        }
+        other => panic!("expected NodeDown, got {other:?}"),
+    }
+
+    let listed = vec![
+        (atom("connection_id"), OwnedTerm::from_i64(9)),
+        (atom("node_type"), OwnedTerm::from_atom(atom("hidden"))),
+    ];
+    receiver
+        .send_blocking((atom("nodeup"), atom("c@host"), listed))
+        .expect("send");
+    match next() {
+        Delivery::NodeUp { info, .. } => assert_eq!(
+            info,
+            NodeInfo {
+                connection_id: Some(9),
+                node_type: Some(NodeType::Hidden),
+            }
+        ),
+        other => panic!("expected NodeUp, got {other:?}"),
+    }
+
+    let monitor = node.make_ref().expect("reference");
+    let member = receiver.pid().clone();
+    receiver
+        .send_blocking((
+            monitor.clone(),
+            atom("join"),
+            atom("workers"),
+            vec![member.clone()],
+        ))
+        .expect("send");
+    match next() {
+        Delivery::PgJoin {
+            monitor: got,
+            group,
+            pids,
+        } => {
+            assert_eq!(got, monitor);
+            assert_eq!(group.as_atom(), Some(atom("workers")));
+            assert_eq!(pids, vec![member]);
+        }
+        other => panic!("expected PgJoin, got {other:?}"),
+    }
+
+    // Not a node name: an ordinary foreign message, as before.
+    receiver
+        .send_blocking((atom("nodeup"), 42_i64))
+        .expect("send");
+    assert!(matches!(next(), Delivery::Foreign(_)));
+    receiver.send_blocking("stop".to_owned()).expect("send");
+}
