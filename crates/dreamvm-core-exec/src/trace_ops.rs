@@ -682,68 +682,150 @@ pub fn emit_send_trace(
     } else {
         "send"
     });
+    let base = env.saved_words.len();
+    env.saved_words.push(msg_word);
+    env.saved_words.push(to);
     for (session, trace_flags, tracer_pid) in tracers {
-        if !event_pattern_admits(kctx.dir, session, false) {
-            continue;
-        }
+        let pattern = kctx
+            .dir
+            .trace_registry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .event_pattern(session, false);
+        let extra = match pattern {
+            dreamvm_core_actor::trace_registry::EventPattern::Off => continue,
+            dreamvm_core_actor::trace_registry::EventPattern::On => None,
+            dreamvm_core_actor::trace_registry::EventPattern::MatchSpec(ms) => {
+                // `trace_send`: the match spec runs over `[To, Msg]`.
+                let msg = env.saved_words[base];
+                let args = alloc_cons_gc(env, msg, RawWord::nil());
+                let to = env.saved_words[base + 1];
+                let args = alloc_cons_gc(env, to, args);
+                match eval_event_ms_in_turn(env, atoms, &ms.compiled, args) {
+                    None => continue,
+                    Some(extra) => extra,
+                }
+            }
+        };
+        let (msg, to) = (env.saved_words[base], env.saved_words[base + 1]);
+        let mut fields = vec![RawWord::atom(op), msg, to];
+        fields.extend(extra);
         let det = build_trace_detached_on_owner(
             env.heap,
             atoms,
             kctx.dir,
             env.self_pid,
             trace_flags,
-            &[RawWord::atom(op), msg_word, to],
+            &fields,
         );
         kctx.events.push(KernelTurnEvent::TraceDeliver {
             tracer: tracer_pid,
             payload: det,
         });
     }
+    env.saved_words.truncate(base);
 }
 
-/// Whether a session's `send` (or `'receive'`) event pattern lets an event through.
-/// A pattern starts unconditionally on (`erts_trace_session_init`); a match-spec
-/// pattern admits every event until match-spec filtering of message events lands.
-fn event_pattern_admits(
-    dir: &dreamvm_core_actor::PidSlotDirectory,
-    session: Option<i64>,
-    receive: bool,
-) -> bool {
-    let registry = dir.trace_registry.lock().unwrap_or_else(|e| e.into_inner());
-    registry.event_pattern(session, receive).is_on()
+/// Runs a message-event match spec over `args`: `None` when it does not match,
+/// otherwise the `{message, X}` term to append, if any.
+fn eval_event_ms_in_turn(
+    env: &mut InterpTurnEnv<'_, '_>,
+    atoms: &AtomTable,
+    spec: &CompiledTraceMatchSpec,
+    args: RawWord,
+) -> Option<Option<RawWord>> {
+    let (outcome, ov) = env
+        .heap
+        .with_heap_mut(|h| spec.evaluate(args, h, Some(atoms), RawWord::atom(ATOM_UNDEFINED)))?;
+    let mut message = outcome.message;
+    if let Some(ov_ref) = ov {
+        if let Some(m) = message {
+            env.saved_words.push(m);
+        }
+        gc_turn_roots(env, Some(&ov_ref), 8);
+        if message.is_some() {
+            message = env.saved_words.pop();
+        }
+    }
+    outcome.matched.then_some(message)
+}
+
+/// [`eval_event_ms_in_turn`] for a process between turns. Young space is reserved
+/// first so the evaluation does not spill; if it still does, the event keeps no
+/// `{message, X}` term.
+pub fn eval_event_ms_on_heap(
+    heap: &mut RegionOwner,
+    atoms: &AtomTable,
+    spec: &CompiledTraceMatchSpec,
+    args: &[RawWord],
+) -> Option<Option<RawWord>> {
+    ensure_proc_vec_space(&mut heap.young, heap.young_top, 2 * args.len() + 1024);
+    let mut list = RawWord::nil();
+    for &arg in args.iter().rev() {
+        let idx = heap.young_top;
+        heap.young[idx] = arg;
+        heap.young[idx + 1] = list;
+        heap.young_top = idx + 2;
+        list = RawWord::direct(dreamvm_core_word::TAG_CONS, SPACE_YOUNG, idx);
+    }
+    let (outcome, ov) =
+        heap.with_heap_mut(|h| spec.evaluate(list, h, Some(atoms), RawWord::atom(ATOM_UNDEFINED)))?;
+    let message = if ov.is_some() { None } else { outcome.message };
+    outcome.matched.then_some(message)
 }
 
 /// `trace_receive` (`erl_trace.c`): `{trace, Pid, 'receive', Msg}` as a message
 /// enters the queue of a process traced with `'receive'`. Returns the event and its
 /// tracer, or `None` when the process is not receive-traced.
+#[allow(clippy::too_many_arguments)]
 pub fn build_receive_trace(
     heap: &mut RegionOwner,
     cold: Option<&dreamvm_core_actor::ColdSuspendedState>,
     atoms: &AtomTable,
     dir: &dreamvm_core_actor::PidSlotDirectory,
     pid: RawWord,
+    sender: RawWord,
     msg_word: RawWord,
 ) -> Vec<(RawWord, DetachedTerm)> {
     let Some(cold) = cold else {
         return Vec::new();
     };
     let tracers: Vec<_> = dreamvm_core_actor::tracers_with(cold, actor_trace_flags::TF_RECEIVE)
-        .filter(|&(session, _, tr)| tr != pid && event_pattern_admits(dir, session, true))
+        .filter(|&(_, _, tr)| tr != pid)
         .collect();
-    tracers
-        .into_iter()
-        .map(|(_, flags, tracer)| {
-            let det = build_trace_detached_on_owner(
-                heap,
-                atoms,
-                dir,
-                pid,
-                flags,
-                &[RawWord::atom(atoms.intern("receive")), msg_word],
-            );
-            (tracer, det)
-        })
-        .collect()
+    let mut out = Vec::new();
+    for (session, flags, tracer) in tracers {
+        let pattern = dir
+            .trace_registry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .event_pattern(session, true);
+        let extra = match pattern {
+            dreamvm_core_actor::trace_registry::EventPattern::Off => continue,
+            dreamvm_core_actor::trace_registry::EventPattern::On => None,
+            dreamvm_core_actor::trace_registry::EventPattern::MatchSpec(ms) => {
+                // `trace_receive`: the match spec runs over `[Node, Sender, Msg]`.
+                let node = RawWord::atom(match dir.local_node_atom() {
+                    0 => atoms.intern("nonode@nohost"),
+                    n => n,
+                });
+                let sender = if sender.as_pid().is_some() || sender.as_port().is_some() {
+                    sender
+                } else {
+                    RawWord::atom(ATOM_UNDEFINED)
+                };
+                match eval_event_ms_on_heap(heap, atoms, &ms.compiled, &[node, sender, msg_word]) {
+                    None => continue,
+                    Some(extra) => extra,
+                }
+            }
+        };
+        let mut fields = vec![RawWord::atom(atoms.intern("receive")), msg_word];
+        fields.extend(extra);
+        let det = build_trace_detached_on_owner(heap, atoms, dir, pid, flags, &fields);
+        out.push((tracer, det));
+    }
+    out
 }
 
 pub fn prepare_seq_send(
@@ -1539,6 +1621,46 @@ fn eval_erlang_trace(
     ))
 }
 
+/// A trace match-spec clause head (`db_match_set_compile` with `DCOMP_TRACE`): `'_'`,
+/// a `'$N'` variable, or a list of argument patterns, proper or ending in `'_'`.
+fn trace_clause_head_ok(heap: &RegionOwner, atoms: &AtomTable, clause: RawWord) -> bool {
+    let Some(head) = heap
+        .with_turn_read(clause, |read, bw| {
+            (read.tuple_arity(bw)? == 3)
+                .then(|| read.tuple_element_1based(bw, 1).map(|h| h.raw()))?
+        })
+        .flatten()
+    else {
+        return false;
+    };
+    let is_var_or_skip = |w: RawWord| {
+        w.as_atom()
+            .and_then(|a| atoms.resolve(a))
+            .is_some_and(|name| {
+                name == "_"
+                    || name
+                        .strip_prefix('$')
+                        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+            })
+    };
+    if is_var_or_skip(head) {
+        return true;
+    }
+    let mut cur = head;
+    loop {
+        if cur.is_nil() {
+            return true;
+        }
+        let Some(tail) = heap
+            .with_turn_read(cur, |read, bw| read.as_cons(bw).map(|(_, t)| t.raw()))
+            .flatten()
+        else {
+            return cur.as_atom().and_then(|a| atoms.resolve(a)).as_deref() == Some("_");
+        };
+        cur = tail;
+    }
+}
+
 fn is_event_atom(env: &InterpTurnEnv<'_, '_>, w: RawWord) -> bool {
     env.atoms.is_some_and(|a| {
         w.as_atom()
@@ -1555,7 +1677,7 @@ fn raise_session_badarg(
 ) -> Result<usize, TurnOutcome> {
     let args = [env.regs[0], env.regs[1], env.regs[2], env.regs[3]];
     let atoms = env.atoms;
-    crate::beam_ops::raise_bif_error_with_cause(
+    crate::beam_ops::raise_bif_error_with_info(
         env,
         pc,
         reds,
@@ -1594,7 +1716,7 @@ fn eval_event_pattern(
     };
     let fail = |env: &mut InterpTurnEnv<'_, '_>, cause: &str| {
         let args = [event, pattern, flags_w];
-        Err(crate::beam_ops::raise_bif_error_with_cause(
+        Err(crate::beam_ops::raise_bif_error_with_info(
             env,
             pc,
             reds,
@@ -1615,15 +1737,23 @@ fn eval_event_pattern(
     } else if pattern.is_nil() || pattern == RawWord::atom(ATOM_TRUE) {
         dreamvm_core_actor::trace_registry::EventPattern::On
     } else {
+        let heads_ok = unpack_proper_list(env.heap, pattern).is_some_and(|clauses| {
+            clauses
+                .iter()
+                .all(|&clause| trace_clause_head_ok(env.heap, atoms, clause))
+        });
         let compiled = env
             .heap
             .with_heap_mut(|h| CompiledTraceMatchSpec::compile_from_heap(h, atoms, pattern));
-        if !matches!(compiled, Some((Ok(_), _))) || pattern.as_atom().is_some() {
+        let (true, Some((Ok(compiled), _))) = (heads_ok, compiled) else {
             return fail(env, "match_spec");
-        }
-        dreamvm_core_actor::trace_registry::EventPattern::MatchSpec(DetachedTerm::from_owner(
-            env.heap, pattern,
-        ))
+        };
+        dreamvm_core_actor::trace_registry::EventPattern::MatchSpec(
+            dreamvm_core_actor::trace_registry::EventMatchSpec {
+                source: DetachedTerm::from_owner(env.heap, pattern),
+                compiled: Arc::new(compiled),
+            },
+        )
     };
     let receive = event.as_atom() == Some(atoms.intern("receive"));
     let mut registry = kctx
@@ -1690,7 +1820,7 @@ fn eval_event_info(
         dreamvm_core_actor::trace_registry::EventPattern::On => RawWord::atom(ATOM_TRUE),
         dreamvm_core_actor::trace_registry::EventPattern::Off => RawWord::atom(ATOM_FALSE),
         dreamvm_core_actor::trace_registry::EventPattern::MatchSpec(ms) => {
-            ms.materialize_into(env.heap)
+            ms.source.materialize_into(env.heap)
         }
     };
     Ok(alloc_tuple_gc(env, &[RawWord::atom(match_spec_a), value]))
@@ -1709,7 +1839,7 @@ fn eval_session_trace(
     let Some((weak_id, tracer)) = session else {
         let args = [env.regs[0], env.regs[1], env.regs[2], env.regs[3]];
         let atoms = env.atoms;
-        return Err(crate::beam_ops::raise_bif_error_with_cause(
+        return Err(crate::beam_ops::raise_bif_error_with_info(
             env,
             pc,
             reds,

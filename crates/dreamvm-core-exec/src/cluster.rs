@@ -15,11 +15,10 @@ use dreamvm_core_actor::{
     AsyncHandle, AsyncPoll, AsyncTurnCtx, DetachedTerm, ExecutionHome, FiberCoroutine, FlightKind,
     FlightRing, HomeTag, LocalTimerWheel, MigrationError, MonitorEntry, OutboundMsg, PendingSpawn,
     PidSlotDirectory, ScopedBridge, ScopedHomeHandle, ScopedProcessCtx, ServiceHome,
-    ServiceHomeObj, SignalEnvelope, SignalFoldResult, SpawnMemOpts, SpawnTarget, SuspendSignal,
-    ThreadBridge, ThreadCtx, ThreadHomeHandle, ThreadOutboundEffect, ThreadTierPool, TimerToken,
-    TurnOutcome, TurnOutcomeView, TypedGenServer, alloc_kernel_ref_id, enqueue_down_object_tuple,
-    enqueue_exit_tuple_ext, fold_signal_into_actor, gate_bits, pack_alias_ref_id_ext,
-    read_local_ref_id, send_tagged_reply,
+    ServiceHomeObj, SignalEnvelope, SignalFoldResult, SpawnMemOpts, SpawnRefusal, SpawnTarget,
+    SuspendSignal, ThreadBridge, ThreadCtx, ThreadHomeHandle, ThreadOutboundEffect, ThreadTierPool,
+    TimerToken, TurnOutcome, TurnOutcomeView, TypedGenServer, XRegFile, alloc_kernel_ref_id,
+    fold_signal_into_actor, gate_bits, pack_alias_ref_id_ext, read_local_ref_id, send_tagged_reply,
 };
 use dreamvm_core_bif::dist_entries;
 use dreamvm_core_code::{
@@ -39,7 +38,7 @@ use dreamvm_core_word::{
 
 use crate::beam_ops::{
     alloc_cons_gc, alloc_tuple_gc, bool_word, ensure_cold_state, raise_beam_error,
-    raise_bif_error_with_cause, raise_bif_error_with_frame, unpack_proper_list,
+    raise_bif_error_with_frame, raise_bif_error_with_info, tuple_arity_of, unpack_proper_list,
 };
 use crate::interp::{
     InterpTurnEnv, exceeds_max_heap_kill, gc_turn_roots, gc_turn_roots_full, next_otp_heap_size,
@@ -595,6 +594,7 @@ fn trace_self_receive(
         atoms,
         kctx.dir,
         env.self_pid,
+        env.self_pid,
         msg_w,
     );
     let _ = env.saved_words.pop();
@@ -708,7 +708,7 @@ fn eval_link_bif(
     // `link_opt` reports the attempt to a `procs` tracer before validating anything.
     crate::trace_ops::emit_proc_trace_event(env, kctx, "link", target);
     let Some(priority) = parse_priority_opts(env, opts) else {
-        return Err(raise_bif_error_with_cause(
+        return Err(raise_bif_error_with_info(
             env,
             pc,
             reds,
@@ -828,7 +828,7 @@ fn eval_send_exit_signal_bif(
         .atoms
         .map_or(0, |a| a.intern(if exit2 { "exit" } else { "exit_signal" }));
     let Some(priority) = parse_priority_opts(env, opts) else {
-        return Err(raise_bif_error_with_cause(
+        return Err(raise_bif_error_with_info(
             env,
             pc,
             reds,
@@ -3597,7 +3597,7 @@ fn eval_start_or_send_timer_bif<'code>(
                 "send_after"
             })
         });
-        Err(raise_bif_error_with_cause(
+        Err(raise_bif_error_with_info(
             env,
             pc,
             reds,
@@ -4079,6 +4079,38 @@ fn read_dhandle(heap: &RegionOwner, handle: RawWord) -> Option<(u32, u64)> {
         .flatten()?;
     let conn_id = u32::try_from(conn.as_small()?).ok()?;
     Some((conn_id, read_local_ref_id(heap, entry)?))
+}
+
+/// The local port number named by a `#Port<0.N>` character list, as
+/// `erlang:list_to_port/1` reads it (`bif.c` `list_to_port_1`).
+///
+/// The `0` is the local node's channel number. A port is numbered below `2^32`
+/// here, so a larger number raises `badarg`, and no other channel is known.
+fn parse_port_text(heap: &RegionOwner, text: RawWord) -> Option<u32> {
+    // OTP copies at most 38 bytes into its parse buffer.
+    const MAX_BYTES: usize = 38;
+    let items = unpack_proper_list(heap, text)?;
+    if items.len() > MAX_BYTES {
+        return None;
+    }
+    let bytes: Vec<u8> = items
+        .iter()
+        .map(|item| item.as_small().and_then(|n| u8::try_from(n).ok()))
+        .collect::<Option<_>>()?;
+    let text = core::str::from_utf8(&bytes).ok()?;
+    let (channel, number) = text
+        .strip_prefix("#Port<")?
+        .strip_suffix('>')?
+        .split_once('.')?;
+    let digits = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+    if !digits(channel) || !digits(number) {
+        return None;
+    }
+    // Leading zeros are allowed; only channel 0 is this node.
+    if channel.bytes().any(|b| b != b'0') {
+        return None;
+    }
+    number.parse::<u32>().ok()
 }
 
 pub(crate) fn alloc_local_ref_gc(env: &mut InterpTurnEnv<'_, '_>, ref_id: u64) -> RawWord {
@@ -5108,6 +5140,8 @@ pub struct SchedulerShard {
     /// This scheduler's copy of the `system_profile/2` settings, delivered through its
     /// control queue so emit sites read it without synchronization.
     profile: Option<dreamvm_core_actor::trace_registry::SystemProfileSpec>,
+    /// Runnable processes bound to this scheduler while it is offline.
+    offline_bound: Vec<u32>,
     pub timer_wheel: LocalTimerWheel,
     pub default_young_cap: usize,
     pub default_old_cap: usize,
@@ -5178,6 +5212,7 @@ impl SchedulerShard {
             active_slot_indices: Vec::with_capacity(64),
             run_queue: VecDeque::with_capacity(64),
             profile: None,
+            offline_bound: Vec::new(),
             timer_wheel: LocalTimerWheel::new(now_ms),
             default_young_cap: 233,
             default_old_cap: 0,
@@ -5805,14 +5840,15 @@ impl SchedulerShard {
         let waiting = matches!(
             actor.hot.status,
             ActorStatus::WaitingRecv | ActorStatus::WaitingTimer
-        )) << 1;
+        );
         let suspended_bit = if actor.hot.status == ActorStatus::Suspended {
             dreamvm_core_actor::PROC_FLAG_SUSPENDED
         } else {
             0
         };
         ps.proc_flags_bits.store(
-            u32::from(actor.hot.trap_exit) | waiting_bit | suspended_bit,
+            dreamvm_core_actor::pack_proc_flags(actor.hot.trap_exit, waiting, actor.native_state())
+                | suspended_bit,
             Ordering::Release,
         );
     }
@@ -5961,15 +5997,22 @@ impl SchedulerShard {
                 core::mem::replace(&mut self.drain_signals, Vec::new_in(OriginAlloc::new()));
             batch.reverse();
             if let Some(Some(actor)) = self.slots.get_mut(idx) {
-                let receive_traced = (actor.hot.gates & gate_bits::TRACE_SEND_RECV) != 0;
+                let mut receive_traced = (actor.hot.gates & gate_bits::TRACE_SEND_RECV) != 0;
                 while let Some(sig) = batch.pop() {
+                    let changes_tracing = matches!(sig, SignalEnvelope::SetTrace { .. });
                     if matches!(sig, SignalEnvelope::DisplayBacktrace { .. }) {
                         display_backtrace_of(actor, &self.code_server, &self.atoms);
                     }
                     if receive_traced {
                         trace_received_signal(actor, &sig, &self.dir, &self.atoms);
                     }
-                    match fold_signal_into_actor(actor, sig, &self.dir, &mut self.timer_wheel) {
+                    let folded =
+                        fold_signal_into_actor(actor, sig, &self.dir, &mut self.timer_wheel);
+                    if changes_tracing {
+                        // Messages queued behind a trace change in the same batch see it.
+                        receive_traced = (actor.hot.gates & gate_bits::TRACE_SEND_RECV) != 0;
+                    }
+                    match folded {
                         SignalFoldResult::KeepRunning { woke } => {
                             any_woke |= woke;
                         }
@@ -6592,32 +6635,17 @@ impl SchedulerShard {
                 if !self.route_signal(target, SignalEnvelope::Link { from: from_pid }) {
                     // A link signal that finds no process triggers a `noproc` exit signal from
                     // that process, queued behind the signals it sent the caller before exiting.
-                    if let Some(Some(caller)) = self.slots.get_mut(sender_slot as usize) {
-                        caller.exec.links.retain(|&p| p != target);
-                        let priority = caller.take_prio_link(target);
-                        if caller.hot.trap_exit {
-                            let r_w = RawWord::atom(self.dir.atom_noproc);
-                            if enqueue_exit_tuple_ext(
-                                caller,
-                                target,
-                                r_w,
-                                priority,
-                                &mut self.timer_wheel,
-                            ) {
-                                self.run_queue.push_back(sender_slot);
-                            }
-                        } else {
-                            let _ = self.dir.send_signal(
-                                from_pid,
-                                SignalEnvelope::Exit {
-                                    from: target,
-                                    reason: noproc,
-                                    linked: false,
-                                    direct_kill: false,
-                                },
-                            );
-                        }
-                    }
+                    // `erts_proc_sig_send_link_exit`: a linked exit, so the fold drops the
+                    // link and honours its `priority` flag.
+                    let _ = self.dir.send_signal(
+                        from_pid,
+                        SignalEnvelope::Exit {
+                            from: target,
+                            reason: DetachedTerm::immediate(RawWord::atom(self.dir.atom_noproc)),
+                            linked: true,
+                            direct_kill: false,
+                        },
+                    );
                 }
             }
             KernelTurnEvent::Unlink { target } => {
@@ -9282,19 +9310,21 @@ fn trace_received_signal(
     dir: &PidSlotDirectory,
     atoms: &AtomTable,
 ) {
-    let payload = match sig {
-        SignalEnvelope::Message { payload, .. } | SignalEnvelope::TracedMessage { payload, .. } => {
-            payload
-        }
+    let (sender, payload) = match sig {
+        SignalEnvelope::Message { from, payload }
+        | SignalEnvelope::TracedMessage { from, payload, .. } => (*from, payload),
         SignalEnvelope::AliasReply {
-            alias_ref, payload, ..
+            from,
+            alias_ref,
+            payload,
+            ..
         } if actor
             .exec
             .cold_suspended
             .as_ref()
             .is_some_and(|c| c.active_aliases.contains(alias_ref)) =>
         {
-            payload
+            (*from, payload)
         }
         _ => return,
     };
@@ -9306,6 +9336,7 @@ fn trace_received_signal(
         atoms,
         dir,
         pid,
+        sender,
         msg_w,
     );
     actor.hot.young_top = actor.exec.heap.young_used() as u32;

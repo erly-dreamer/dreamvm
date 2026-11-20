@@ -65,7 +65,22 @@ pub enum EventPattern {
     #[default]
     On,
     Off,
-    MatchSpec(DetachedTerm),
+    MatchSpec(EventMatchSpec),
+}
+
+/// A compiled message-event match spec and the source `trace:info/3` returns.
+#[derive(Clone)]
+pub struct EventMatchSpec {
+    pub source: DetachedTerm,
+    pub compiled: Arc<dreamvm_core_heap::ets_full::CompiledTraceMatchSpec>,
+}
+
+impl core::fmt::Debug for EventMatchSpec {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("EventMatchSpec")
+            .field("source", &self.source)
+            .finish_non_exhaustive()
+    }
 }
 
 impl EventPattern {
