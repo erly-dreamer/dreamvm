@@ -15,8 +15,11 @@ use std::sync::RwLock;
 
 pub mod float_fmt;
 pub mod local_ref;
+mod otp_atoms;
+
 pub use float_fmt::{format_float, format_float_scientific};
 pub use local_ref::{REF_ID_LIMIT, alloc_ref_id};
+use otp_atoms::OTP_BOOT_ATOMS;
 
 // ============================================================================
 // Primary 3-Bit Tag & 2-Bit SpaceId
@@ -94,34 +97,64 @@ pub const CATCH_VAL_RAW: u64 = IMM_CATCH_VAL_TAG;
 pub const SMALL_MIN: i64 = -(1_i64 << 60);
 pub const SMALL_MAX: i64 = (1_i64 << 60) - 1;
 
-// Well-known bootstrap atom indices (`AtomTable::with_bootstrap()`).
-pub const ATOM_OK: u32 = 1;
-pub const ATOM_ERROR: u32 = 2;
-pub const ATOM_TRUE: u32 = 3;
-pub const ATOM_FALSE: u32 = 4;
-pub const ATOM_DOWN: u32 = 5;
-pub const ATOM_PROCESS: u32 = 6;
-pub const ATOM_NORMAL: u32 = 7;
-pub const ATOM_TIMEOUT: u32 = 8;
-pub const ATOM_THROW: u32 = 9;
-pub const ATOM_EXIT: u32 = 10;
-pub const ATOM_EXIT_UPPER: u32 = 11;
-pub const ATOM_BADARG: u32 = 12;
-pub const ATOM_BADARITH: u32 = 13;
-pub const ATOM_BADMATCH: u32 = 14;
-pub const ATOM_FUNCTION_CLAUSE: u32 = 15;
-pub const ATOM_CASE_CLAUSE: u32 = 16;
-pub const ATOM_IF_CLAUSE: u32 = 17;
-pub const ATOM_TRY_CLAUSE: u32 = 18;
-pub const ATOM_UNDEF: u32 = 19;
-pub const ATOM_BADFUN: u32 = 20;
-pub const ATOM_BADARITY: u32 = 21;
-pub const ATOM_INFINITY: u32 = 22;
-pub const ATOM_BADMAP: u32 = 23;
-pub const ATOM_BADKEY: u32 = 24;
-pub const ATOM_ERLANG: u32 = 25;
-pub const ATOM_BADRECORD: u32 = 26;
-pub const ATOM_UNDEFINED: u32 = 27;
+// Well-known atom ids. Every `AtomTable` starts with the atoms OTP has after preloading, in
+// OTP's order (`OTP_BOOT_ATOMS`), so these are fixed: OTP's atom index plus one, because
+// id `0` is reserved for the nil-atom sentinel.
+
+/// The id of one of OTP's boot atoms; fails to compile for any other name.
+const fn static_atom(name: &str) -> u32 {
+    let mut i = 0;
+    while i < OTP_BOOT_ATOMS.len() {
+        if str_eq(OTP_BOOT_ATOMS[i], name) {
+            return i as u32 + 1;
+        }
+        i += 1;
+    }
+    panic!("not one of OTP's boot atoms");
+}
+
+const fn str_eq(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+pub const ATOM_OK: u32 = static_atom("ok");
+pub const ATOM_ERROR: u32 = static_atom("error");
+pub const ATOM_TRUE: u32 = static_atom("true");
+pub const ATOM_FALSE: u32 = static_atom("false");
+pub const ATOM_DOWN: u32 = static_atom("DOWN");
+pub const ATOM_PROCESS: u32 = static_atom("process");
+pub const ATOM_NORMAL: u32 = static_atom("normal");
+pub const ATOM_TIMEOUT: u32 = static_atom("timeout");
+pub const ATOM_THROW: u32 = static_atom("throw");
+pub const ATOM_EXIT: u32 = static_atom("exit");
+pub const ATOM_EXIT_UPPER: u32 = static_atom("EXIT");
+pub const ATOM_BADARG: u32 = static_atom("badarg");
+pub const ATOM_BADARITH: u32 = static_atom("badarith");
+pub const ATOM_BADMATCH: u32 = static_atom("badmatch");
+pub const ATOM_FUNCTION_CLAUSE: u32 = static_atom("function_clause");
+pub const ATOM_CASE_CLAUSE: u32 = static_atom("case_clause");
+pub const ATOM_IF_CLAUSE: u32 = static_atom("if_clause");
+pub const ATOM_TRY_CLAUSE: u32 = static_atom("try_clause");
+pub const ATOM_UNDEF: u32 = static_atom("undef");
+pub const ATOM_BADFUN: u32 = static_atom("badfun");
+pub const ATOM_BADARITY: u32 = static_atom("badarity");
+pub const ATOM_INFINITY: u32 = static_atom("infinity");
+pub const ATOM_BADMAP: u32 = static_atom("badmap");
+pub const ATOM_BADKEY: u32 = static_atom("badkey");
+pub const ATOM_ERLANG: u32 = static_atom("erlang");
+pub const ATOM_BADRECORD: u32 = static_atom("badrecord");
+pub const ATOM_UNDEFINED: u32 = static_atom("undefined");
 
 pub const CLOSURE_FLAG_EXT_FUN: u8 = 1 << 0;
 pub const CLOSURE_FLAG_WIRE_FUN: u8 = 1 << 2;
@@ -728,7 +761,9 @@ pub struct AtomTableFull {
     pub limit: u32,
 }
 
-/// Append-only VM-global atom interner pre-populated with bootstrap atoms `1..=27`.
+/// Append-only VM-global atom interner. It starts with the atoms OTP has created once its
+/// preloaded modules are loaded, in OTP's index order (ids `1..=OTP_BOOT_ATOMS.len()`), so
+/// atom-keyed small maps, which order their keys by atom index, list those keys as OTP does.
 ///
 /// [`Self::try_intern`] creates atoms named by BEAM code or external input and enforces
 /// the [`AtomLimit`]. [`Self::intern`] is for names the VM itself defines; OTP creates
@@ -764,36 +799,11 @@ impl Default for AtomTable {
     }
 }
 
-const BOOTSTRAP_ATOMS: [&str; 28] = [
-    "", // index 0 reserved for BEAM nil-atom sentinel
-    "ok",
-    "error",
-    "true",
-    "false",
-    "DOWN",
-    "process",
-    "normal",
-    "timeout",
-    "throw",
-    "exit",
-    "EXIT",
-    "badarg",
-    "badarith",
-    "badmatch",
-    "function_clause",
-    "case_clause",
-    "if_clause",
-    "try_clause",
-    "undef",
-    "badfun",
-    "badarity",
-    "infinity",
-    "badmap",
-    "badkey",
-    "erlang",
-    "badrecord",
-    "undefined",
-];
+/// The name of a boot atom id (see `OTP_BOOT_ATOMS`), without taking the table lock.
+#[inline(always)]
+fn static_name(id: u32) -> Option<&'static str> {
+    OTP_BOOT_ATOMS.get((id as usize).wrapping_sub(1)).copied()
+}
 
 impl AtomTable {
     pub fn with_bootstrap() -> Self {
@@ -801,13 +811,12 @@ impl AtomTable {
     }
 
     pub fn with_limit(limit: AtomLimit) -> Self {
-        let mut by_id = Vec::with_capacity(BOOTSTRAP_ATOMS.len() + 64);
-        let mut by_str = HashMap::with_capacity(BOOTSTRAP_ATOMS.len() + 64);
-        for (idx, &name) in BOOTSTRAP_ATOMS.iter().enumerate() {
+        let mut by_id = Vec::with_capacity(OTP_BOOT_ATOMS.len() + 1024);
+        let mut by_str = HashMap::with_capacity(OTP_BOOT_ATOMS.len() + 1024);
+        by_id.push(String::new()); // id 0: the reserved nil-atom sentinel
+        for &name in &OTP_BOOT_ATOMS {
+            by_str.insert(name.to_owned(), by_id.len() as u32);
             by_id.push(name.to_owned());
-            if idx > 0 {
-                by_str.insert(name.to_owned(), idx as u32);
-            }
         }
         Self {
             inner: RwLock::new(AtomTableInner { by_id, by_str }),
@@ -866,7 +875,7 @@ impl AtomTable {
         if id == 0 {
             return None;
         }
-        if let Some(&s) = BOOTSTRAP_ATOMS.get(id as usize) {
+        if let Some(s) = static_name(id) {
             return Some(s.to_owned());
         }
         self.inner.read().unwrap().by_id.get(id as usize).cloned()
@@ -877,7 +886,7 @@ impl AtomTable {
         if id == 0 {
             return None;
         }
-        if let Some(&s) = BOOTSTRAP_ATOMS.get(id as usize) {
+        if let Some(s) = static_name(id) {
             return Some(f(s));
         }
         let guard = self.inner.read().unwrap();
@@ -894,10 +903,7 @@ impl AtomTable {
         if id1 == 0 || id2 == 0 {
             return None;
         }
-        if let (Some(&s1), Some(&s2)) = (
-            BOOTSTRAP_ATOMS.get(id1 as usize),
-            BOOTSTRAP_ATOMS.get(id2 as usize),
-        ) {
+        if let (Some(s1), Some(s2)) = (static_name(id1), static_name(id2)) {
             return Some(f(s1, s2));
         }
         let guard = self.inner.read().unwrap();

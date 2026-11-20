@@ -1220,3 +1220,26 @@ implementer, and include the audit question, mechanism, mitigation, and test.
   `beam/beam_transform_helpers.c` (`beam_load_map_key_sort`).
 - **Test:** `partial_get_map_elements_publication_matches_otp29` in
   `crates/dreamvm-core-jit/tests/opcode_shapes_otp29.rs`.
+
+## Atom-keyed map order follows atom creation order
+
+- **Audit:** does a map keyed by atoms print or iterate its keys in the same
+  order as OTP?
+- **Mechanism:** a flat map orders atom keys by atom-table index
+  (`erts_cmp_flatmap_keys` in `erl_utils.h`), including literal maps the
+  decoder builds. Indices follow creation order: the emulator's static atoms
+  (`erl_atom_table.c`), then the atoms of each preloaded module in `preload.c`
+  order and of the static NIF libraries, then whatever boot creates. `group.erl`
+  builds `#{stdin, stdout, stderr}` for `io:getopts/0`; OTP lists `stdout`,
+  `stderr`, `stdin` because `init` creates `stdout` and `erlang` creates `stderr`
+  while they preload, and `stdin` comes later.
+- **Mitigation:** DREAM's `AtomTable` is seeded with OTP's whole post-preload
+  table in OTP's order, generated from the pinned OTP. Atoms first created later
+  in boot can still be ordered differently, because DREAM's boot creates them in
+  its own order.
+- **Authority:** pinned OTP 29.0.5 `erts/emulator/beam/erl_utils.h`
+  (`erts_cmp_flatmap_keys`), `external.c` (literal map decoding),
+  `beam_file.c` (atom chunk loading), and the generated `erl_atom_table.c`,
+  `preload.c` and `driver_tab.c`.
+- **Test:** `dream_preloaded_atom_keyed_maps_match_pinned_otp` in
+  `crates/dreamvm-cli/tests/dream_preloaded_atom_order_diff.rs`.

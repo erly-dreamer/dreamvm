@@ -728,6 +728,9 @@ impl CoreVm {
                 "dreamvm_net_kernel.beam",
             ),
         ];
+        // OTP's preloaded modules come first, as in the emulator, so the atoms they
+        // introduce precede DREAM's own support modules' atoms.
+        self.preload_otp_modules()?;
         let cs_now = self.code_server();
         for (mod_name, bytes, label) in needed {
             let ma = self.atoms.intern(mod_name);
@@ -735,7 +738,6 @@ impl CoreVm {
                 self.load_bytes(bytes, label)?;
             }
         }
-        self.preload_otp_modules()?;
         // `net_sup`'s `net_kernel` child (`{net_kernel, start_link, [Opts]}`,
         // `erl_distribution.erl:98`) starts the native surrogate: DREAM terminates
         // distribution in Rust, so OTP's own `net_kernel` server never runs.
@@ -776,9 +778,13 @@ impl CoreVm {
     /// the emulator does with `erts/preloaded/ebin`. Lazy loading would park the first
     /// caller of each module on an autoload trap and reorder scheduling around it.
     /// Without an OTP code path the modules are left to autoload.
+    ///
+    /// The emulator loads them in its `preload.c` order, the reverse of
+    /// `erlang:pre_loaded/0`. Loading interns each module's atoms, so keeping that order
+    /// gives the atoms they introduce (such as `stdout` in `init`) OTP's relative order.
     fn preload_otp_modules(&mut self) -> Result<(), CoreVmError> {
         let cs = self.code_server();
-        for &name in dreamvm_core_code::OTP_PRELOADED_MODULES {
+        for &name in dreamvm_core_code::OTP_PRELOADED_MODULES.iter().rev() {
             let mod_atom = self.atoms.intern(name);
             if cs.active_id_of(mod_atom).is_some() {
                 continue;

@@ -3374,13 +3374,19 @@ fn extract_freg(arg: Option<&Operand>, op: &'static str) -> Result<usize, BeamLo
     Ok(fr)
 }
 
+/// OTP's flat-map key order (`erts_cmp_flatmap_keys` in `erl_utils.h`, which the decoder
+/// applies to literal maps): two atoms compare by atom index, anything else by exact term
+/// order.
 fn lit_map_key_cmp(
     read: &dreamvm_core_heap::TurnRead<'_, '_>,
     atoms: &AtomTable,
     a: RawWord,
     b: RawWord,
 ) -> Ordering {
-    beam_cmp_with_atom_table(*read, Some(atoms), a, b, true)
+    match (a.as_atom(), b.as_atom()) {
+        (Some(ia), Some(ib)) => ia.cmp(&ib),
+        _ => beam_cmp_with_atom_table(*read, Some(atoms), a, b, true),
+    }
 }
 
 fn try_bigint_to_i61(big: &erly_etf::BigInt) -> Result<i64, BeamLoadError> {
