@@ -26,7 +26,7 @@ analogue for differential testing. Public Erlang-visible extensions use a
 | Verb | Tier | Owning subsystem |
 | --- | --- | --- |
 
-## The Rust SDK surface: `dreamvm-native` (165 items, 10 modules)
+## The Rust SDK surface: `dreamvm-native` (188 items, 11 modules)
 
 `dreamvm-native` assembles its application API from re-exports, so the
 crate an item comes from is the subsystem that owns it. Doc-hidden
@@ -66,7 +66,7 @@ The named modules below remain the complete facade.
 - `atom`
 - `calls`
 
-### `dreamvm_native::codec` (tier `candidate`, 29 items)
+### `dreamvm_native::codec` (tier `candidate`, 19 items)
 
 | Item | Owning subsystem |
 | --- | --- |
@@ -82,23 +82,13 @@ The named modules below remain the complete facade.
 | `DecodeError` | `dreamvm-nif` |
 | `Encode` | `dreamvm-nif` |
 | `EncodeError` | `dreamvm-nif` |
-| `EncodedPayload` | `dreamvm-nif` |
 | `ExceptionClass` | `dreamvm-nif` |
 | `FlatMapFieldCache` | `dreamvm-nif` |
-| `HeapMutSink` | `dreamvm-nif` |
-| `InlineWords` | `dreamvm-nif` |
-| `InlineWordsSink` | `dreamvm-nif` |
 | `OwnedTerm` | `dreamvm-nif` |
 | `RawWord` | `dreamvm-core-word` |
 | `TermSink` | `dreamvm-nif` |
-| `TurnByteScratch` | `dreamvm-nif` |
 | `TurnDecoder` | `dreamvm-nif` |
-| `decode_from_detached` | `dreamvm-host-runtime` |
-| `encode_inline_or_slab` | `dreamvm-nif` |
 | `encode_to_bif_ctx` | `dreamvm-nif` |
-| `encode_to_detached` | `dreamvm-host-runtime` |
-| `encode_to_detached_slab` | `dreamvm-nif` |
-| `encode_to_inline_words` | `dreamvm-nif` |
 
 ### `dreamvm_native::messaging` (tier `experimental`, 4 items)
 
@@ -161,27 +151,27 @@ The named modules below remain the complete facade.
 | `CoreVmBuilder` | `dreamvm-host-runtime` |
 | `CoreVmConfig` | `dreamvm-host-runtime` |
 
-### `dreamvm_native::process` (tier `experimental`, 65 items)
+### `dreamvm_native::process` (tier `experimental`, 83 items)
 
 | Item | Owning subsystem |
 | --- | --- |
 | `AsyncCtx` | `dreamvm-host-runtime` |
 | `Atom` | `erly-symbols` |
 | `AtomError` | `erly-symbols` |
+| `AtomInternError` | `dreamvm-host-runtime` |
 | `AutoShutdown` | `dreamvm-host-runtime` |
 | `CallCons` | `dreamvm-host-runtime` |
+| `CallError` | `dreamvm-host-runtime` |
 | `Child` | `dreamvm-host-runtime` |
 | `ChildType` | `dreamvm-host-runtime` |
 | `CompileError` | `dreamvm-host-runtime` |
-| `CoreApplyError` | `dreamvm-host-runtime` |
-| `CoreCallError` | `dreamvm-host-runtime` |
+| `CompileStage` | `dreamvm-host-runtime` |
 | `CoreDest` | `dreamvm-host-runtime` |
 | `CoreFiberCoroutine` | `dreamvm-host-runtime` |
 | `CoreFiberCtx` | `dreamvm-host-runtime` |
 | `CoreFiberStep` | `dreamvm-host-runtime` |
 | `CoreNode` | `dreamvm-host-runtime` |
 | `CoreScopedCtx` | `dreamvm-host-runtime` |
-| `CoreSendError` | `dreamvm-host-runtime` |
 | `DEFAULT_STACK_BYTES` | `dreamvm-host-runtime` |
 | `DispatchTypedCalls` | `dreamvm-host-runtime` |
 | `EvalError` | `dreamvm-host-runtime` |
@@ -194,26 +184,42 @@ The named modules below remain the complete facade.
 | `FiberSendError` | `dreamvm-host-runtime` |
 | `FiberTimeout` | `dreamvm-fiber` |
 | `HandleCall` | `dreamvm-host-runtime` |
+| `HibernateAfter` | `dreamvm-host-runtime` |
+| `IntoNodeDest` | `dreamvm-host-runtime` |
+| `IntoServiceInit` | `dreamvm-host-runtime` |
+| `IntoStopReason` | `dreamvm-host-runtime` |
 | `Mfa` | `erly-symbols` |
 | `MfaParseError` | `erly-symbols` |
 | `Modules` | `dreamvm-host-runtime` |
+| `MultiCallOutcome` | `dreamvm-host-runtime` |
 | `NoMessage` | `dreamvm-host-runtime` |
 | `Node` | `dreamvm-host-runtime` |
+| `NodeDest` | `dreamvm-host-runtime` |
+| `NodeDestError` | `dreamvm-host-runtime` |
 | `NodeName` | `erly-symbols` |
 | `Pid` | `erly-symbols` |
+| `PidScopeError` | `dreamvm-host-runtime` |
 | `Port` | `erly-symbols` |
+| `ProcessEffectError` | `dreamvm-host-runtime` |
 | `ProcessHandle` | `dreamvm-host-runtime` |
 | `ProcessHome` | `dreamvm-host-runtime` |
+| `ProcessMonitor` | `dreamvm-host-runtime` |
 | `ProcessSpec` | `dreamvm-host-runtime` |
+| `RESOLVE_TIMEOUT` | `dreamvm-host-runtime` |
 | `RecvTimeout` | `dreamvm-host-runtime` |
 | `Ref` | `erly-symbols` |
+| `ReferenceMintError` | `dreamvm-host-runtime` |
+| `RegisteredNameOwner` | `dreamvm-host-runtime` |
+| `ResolveError` | `dreamvm-host-runtime` |
 | `RestartType` | `dreamvm-host-runtime` |
+| `SendError` | `dreamvm-host-runtime` |
 | `ServiceContext` | `dreamvm-host-runtime` |
 | `ServiceInitContext` | `dreamvm-host-runtime` |
 | `ServiceSpec` | `dreamvm-host-runtime` |
 | `ServiceStart` | `dreamvm-host-runtime` |
 | `Shutdown` | `dreamvm-host-runtime` |
 | `SpawnError` | `dreamvm-host-runtime` |
+| `SpecError` | `dreamvm-host-runtime` |
 | `SupervisorChild` | `dreamvm-host-runtime` |
 | `SupervisorChildCounts` | `dreamvm-host-runtime` |
 | `SupervisorChildStartError` | `dreamvm-host-runtime` |
@@ -221,15 +227,37 @@ The named modules below remain the complete facade.
 | `SupervisorHandle` | `dreamvm-host-runtime` |
 | `SupervisorOperationError` | `dreamvm-host-runtime` |
 | `SupervisorSpec` | `dreamvm-host-runtime` |
-| `SupervisorStartError` | `dreamvm-host-runtime` |
 | `SupervisorStrategy` | `dreamvm-host-runtime` |
 | `ThreadCtx` | `dreamvm-host-runtime` |
+| `TryRecvError` | `dreamvm-host-runtime` |
 | `TypedAction` | `dreamvm-host-runtime` |
 | `TypedCallReply` | `dreamvm-host-runtime` |
 | `TypedGenServer` | `dreamvm-host-runtime` |
+| `TypedHibernate` | `dreamvm-host-runtime` |
+| `WaitError` | `dreamvm-host-runtime` |
 | `atom` | `dreamvm-native` |
 | `calls` | `dreamvm-host-runtime` |
 | `register_service` | `dreamvm-native` |
+
+### `dreamvm_native::process::raw_gen_server` (tier `experimental`, 15 items)
+
+| Item | Owning subsystem |
+| --- | --- |
+| `Action` | `dreamvm-host-runtime` |
+| `Apply` | `dreamvm-host-runtime` |
+| `Call` | `dreamvm-host-runtime` |
+| `CallReply` | `dreamvm-host-runtime` |
+| `Context` | `dreamvm-host-runtime` |
+| `EffectError` | `dreamvm-host-runtime` |
+| `EtfTerm` | `dreamvm-host-runtime` |
+| `GenServer` | `dreamvm-host-runtime` |
+| `Hibernate` | `dreamvm-host-runtime` |
+| `ReplyError` | `dreamvm-host-runtime` |
+| `ReplyTo` | `dreamvm-host-runtime` |
+| `SysReply` | `dreamvm-host-runtime` |
+| `SystemMessage` | `dreamvm-host-runtime` |
+| `TermConversionError` | `dreamvm-host-runtime` |
+| `Timeout` | `dreamvm-host-runtime` |
 
 ### `dreamvm_native::process::core` (tier `experimental`, 16 items)
 

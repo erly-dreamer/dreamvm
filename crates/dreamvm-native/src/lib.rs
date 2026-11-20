@@ -266,13 +266,10 @@ pub mod codec {
     //! # let _ = Upload { name: String::new(), body: Bytes::from(vec![1, 2, 3]) };
     //! ```
     pub use dreamvm_core_word::{BrandWord, RawWord};
-    pub use dreamvm_host_runtime::{decode_from_detached, encode_to_detached};
     pub use dreamvm_nif::core_codec::{
         BeamDecode as Decode, BeamEncode as Encode, BifCtxSink, CachedAtomKey,
-        CoreDecodeError as DecodeError, CoreEncodeError as EncodeError, EncodedPayload,
-        FlatMapFieldCache, HeapMutSink, InlineWords, InlineWordsSink, TermSink, TurnByteScratch,
-        TurnDecoder, encode_inline_or_slab, encode_to_bif_ctx, encode_to_detached_slab,
-        encode_to_inline_words,
+        CoreDecodeError as DecodeError, CoreEncodeError as EncodeError, FlatMapFieldCache,
+        TermSink, TurnDecoder, encode_to_bif_ctx,
     };
     pub use dreamvm_nif::{
         BeamException, BigInt, ByteList, Bytes, ConvError, ExceptionClass, OwnedTerm,
@@ -315,9 +312,10 @@ pub mod bif {
     //!
     //! A stateless callback receives a [`BifCtx`] and its [`BifVal`]
     //! arguments and returns a [`BifRet`]. A callback that needs VM services
-    //! such as ETS or resources takes a [`CoreBifEnv`] instead. Encode a Rust
-    //! result into the calling process with
-    //! [`encode_to_bif_ctx`](crate::codec::encode_to_bif_ctx).
+    //! such as ETS or resources takes a [`CoreBifEnv`] instead. From that
+    //! environment, encode a Rust result onto the calling process's heap with
+    //! [`encode_to_bif_ctx`](crate::codec::encode_to_bif_ctx)`(&value, env.ctx,
+    //! env.atoms)`.
     //!
     //! ```
     //! use dreamvm_native::bif::{BifCtx, BifRet, BifVal, bif};
@@ -410,11 +408,23 @@ pub mod process {
     //! fiber process tiers are available and still evolving.
     //!
     //! [`Node`] spawn methods return a [`ProcessHandle`]. Call, cast, or send
-    //! through the handle directly, or pass a [`CoreDest`] (a handle, a
-    //! [`Pid`], or a registered name) to the `Node` that created it. Send and
-    //! cast report [`CoreSendError`]; calls and lifecycle waits report
-    //! [`CoreCallError`]. Every call takes an explicit
-    //! [`Duration`](std::time::Duration) timeout.
+    //! through the handle directly, or give the `Node` that created it any
+    //! [`IntoNodeDest`] destination: a handle, a registered name as an
+    //! [`Atom`] or `&str`, an `(Atom, NodeName)` pair, or a [`NodeDest`] for
+    //! OTP's `{global, Name}` and `{via, Module, Name}` forms. A `global` or
+    //! `via` name resolves through `Module:whereis_name/1` on each use; a send
+    //! waits at most [`RESOLVE_TIMEOUT`] for that lookup.
+    //!
+    //! Errors follow what Erlang code observes. A send to a dead pid succeeds
+    //! and a send to an unregistered name fails, so send and cast report
+    //! [`SendError`]. A call reports [`CallError`], including the server's exit
+    //! reason when it goes down first. Every call takes an explicit
+    //! [`Duration`](std::time::Duration) timeout. [`Node::multi_call`] calls
+    //! several destinations under one deadline and returns a
+    //! [`MultiCallOutcome`] for each. [`ProcessHandle::wait`] returns the exit
+    //! reason as an [`OwnedTerm`](crate::codec::OwnedTerm) or a [`WaitError`].
+    //! A handle from another VM is rejected with [`NodeDestError`] rather than
+    //! routed by its pid number.
     //!
     //! ## Receive-loop processes
     //!
@@ -444,7 +454,10 @@ pub mod process {
     //!
     //! Async and thread bodies receive [`Delivery`](crate::messaging::Delivery)
     //! values through [`AsyncCtx`] or [`ThreadCtx`]; `recv_timeout` returns
-    //! [`RecvTimeout`] when the deadline passes. A fiber body receives a
+    //! [`RecvTimeout`] when the deadline passes, and `try_recv` returns
+    //! [`TryRecvError`] instead of waiting. The same contexts link, unlink,
+    //! monitor ([`ProcessMonitor`]), send exit signals, and start or cancel
+    //! timers, reporting [`ProcessEffectError`]. A fiber body receives a
     //! [`Fiber`] with straight-line `recv`, `recv_timeout`, `sleep`, link,
     //! monitor, and timer operations and returns a [`FiberExit`] on failure.
     //! [`Node::with_process`] lends a real process context to a closure on the
@@ -459,7 +472,9 @@ pub mod process {
     //! returns fresh state for the initial process and every restart.
     //! [`Child::process`] asks for a fresh `ProcessSpec` because each spec owns
     //! its body. [`SupervisorStrategy`], [`RestartType`], [`Shutdown`], and
-    //! [`SupervisorSpec::intensity`] use the ordinary OTP vocabulary.
+    //! [`SupervisorSpec::intensity`] use the ordinary OTP vocabulary. A spec
+    //! that OTP's `supervisor` would reject, or an initial child that fails to
+    //! start, returns a [`SpecError`]; earlier children are stopped first.
     //!
     //! ## Typed callbacks
     //!
@@ -471,12 +486,29 @@ pub mod process {
     //! [`TypedCallReply`] type. Casts reach `handle_cast` and plain messages
     //! reach `handle_info`. [`NoMessage`] marks an unsupported channel. A
     //! preconstructed value starts once through [`ServiceStart::typed`] and
-    //! [`Node::spawn_service_once`].
+    //! [`Node::spawn_service_once`]. [`TypedHibernate`] with
+    //! [`HibernateAfter`] lets an idle service keep a smaller dormant state.
+    //! With the `beam` feature, [`raw_gen_server`] hosts callbacks that
+    //! exchange raw Erlang terms.
     //!
     //! [`Atom`], [`NodeName`], [`Pid`], [`Port`], [`Ref`], and [`Mfa`] are the
     //! canonical identity types the host API speaks. Use [`atom`] for a name
     //! fixed in the program and [`Node::intern_atom`] for a name selected at
-    //! runtime.
+    //! runtime; it reports [`AtomInternError`] when the name is too long or the
+    //! atom table is full. [`Node::make_ref`] mints a reference, and
+    //! [`Node::try_assume_pid_scope`] turns a decoded local [`Pid`] into a
+    //! [`ProcessHandle`] or reports [`PidScopeError`].
+    //!
+    //! ## Running BEAM code
+    //!
+    //! [`Node::eval`] runs an exported function in an isolated BEAM process
+    //! and reports [`EvalError`]. [`Node::compile_and_load`] compiles one
+    //! Erlang module from source through OTP's scanner, parser, and compiler
+    //! and loads it, reporting the failed [`CompileStage`] in a
+    //! [`CompileError`]; the OTP `stdlib` and `compiler` applications must be
+    //! on the VM's code path. A VM without BEAM execution reports
+    //! [`EvalError::Unavailable`], which a compile wraps in
+    //! [`CompileError::Eval`].
     //!
     //! [`core`] holds the lower process layer reached through [`Node::core`].
     pub use crate::fixed_atom::atom;
@@ -511,6 +543,34 @@ pub mod process {
 
     /// A specification for a stackless state-machine fiber.
     pub type CoroutineProcessSpec = ProcessSpec<dreamvm_host_runtime::home::RawFiber>;
+
+    /// OTP `gen_server` callbacks over raw Erlang terms.
+    ///
+    /// **Stability: experimental.**
+    ///
+    /// Implement [`GenServer`] and start it with
+    /// [`ServiceSpec::gen_server`](super::ServiceSpec::gen_server) when the
+    /// protocol is easier to express as arbitrary terms than as typed
+    /// [`codec`](crate::codec) values, for example when porting an Erlang
+    /// module's callbacks. Every request, cast, and info message arrives as an
+    /// [`EtfTerm`], and each callback answers with the OTP return shapes:
+    /// replies, receive [`Timeout`]s, `{continue, Term}`, hibernation, and
+    /// stops with any reason term. `sys:suspend/1`, `sys:resume/1`,
+    /// `sys:get_status/1`, and `sys:terminate/2` behave as they do for an
+    /// Erlang `gen_server`. [`Hibernate`] with
+    /// [`ServiceSpec::hibernating_gen_server`](super::ServiceSpec::hibernating_gen_server)
+    /// swaps the working state for a smaller dormant form while the service
+    /// waits.
+    ///
+    /// Prefer [`TypedGenServer`](super::TypedGenServer) for a protocol defined
+    /// in Rust.
+    #[cfg(feature = "beam")]
+    pub mod raw_gen_server {
+        pub use dreamvm_host_runtime::raw_gen_server::{
+            Action, Apply, Call, CallReply, Context, EffectError, EtfTerm, GenServer, Hibernate,
+            ReplyError, ReplyTo, SysReply, SystemMessage, TermConversionError, Timeout,
+        };
+    }
 
     /// The lower process layer reached through [`Node::core`](super::Node::core).
     ///

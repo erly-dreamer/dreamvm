@@ -58,7 +58,7 @@ fn process_child(
                     Some(Delivery::Exit { .. }) => match behavior {
                         ShutdownBehavior::Graceful(delay) => {
                             events.send(Event::ShutdownBegan(id, generation)).ok();
-                            tokio::time::sleep(delay).await;
+                            ctx.sleep(delay).await;
                             events.send(Event::ShutdownFinished(id, generation)).ok();
                             return Ok(());
                         }
