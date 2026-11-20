@@ -493,8 +493,8 @@ pub(crate) fn impl_wcswidth_1<'call>(
         return badarg(call);
     };
     let mut width = 0usize;
-    for chunk in bytes.chunks_exact(4) {
-        let cp = u32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+    for chunk in bytes.as_chunks::<4>().0 {
+        let cp = u32::from_ne_bytes(*chunk);
         match wcwidth(cp) {
             Some(w) => width += w,
             None => return call.return_error_atom("not_printable"),
@@ -621,11 +621,12 @@ fn strip_padding(input: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(input.len());
     let mut i = 0;
     while i < input.len() {
-        if input[i] == b'$' && input.get(i + 1) == Some(&b'<') {
-            if let Some(end) = input[i + 2..].iter().position(|b| *b == b'>') {
-                i += end + 3;
-                continue;
-            }
+        if input[i] == b'$'
+            && input.get(i + 1) == Some(&b'<')
+            && let Some(end) = input[i + 2..].iter().position(|b| *b == b'>')
+        {
+            i += end + 3;
+            continue;
         }
         out.push(input[i]);
         i += 1;
@@ -815,5 +816,56 @@ fn input_thread(waiter: &'static InputWaiter) {
         if let (Some(request), Some(sink)) = (request, sink) {
             sink(request);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tputs_drops_padding() {
+        assert_eq!(
+            strip_padding(b"\x1b[?5h$<100/>\x1b[?5l"),
+            b"\x1b[?5h\x1b[?5l"
+        );
+        assert_eq!(strip_padding(b"$<"), b"$<");
+    }
+
+    #[test]
+    fn widths_follow_wcwidth() {
+        assert_eq!(wcwidth(u32::from('a')), Some(1));
+        assert_eq!(wcwidth(0x4E2D), Some(2));
+        assert_eq!(wcwidth(0), Some(0));
+        assert_eq!(wcwidth(0x07), None);
+    }
+
+    #[test]
+    fn raw_mode_keeps_isig() {
+        let Ok(pty) =
+            rustix::pty::openpt(rustix::pty::OpenptFlags::RDWR | rustix::pty::OpenptFlags::NOCTTY)
+        else {
+            return;
+        };
+        let Ok(original) = termios::tcgetattr(&pty) else {
+            return;
+        };
+        let raw = raw_mode(&original);
+        assert!(
+            !raw.local_modes
+                .contains(LocalModes::ICANON | LocalModes::ECHO)
+        );
+        assert!(!raw.output_modes.contains(OutputModes::OPOST));
+        assert_eq!(
+            raw.local_modes.contains(LocalModes::ISIG),
+            original.local_modes.contains(LocalModes::ISIG)
+        );
+    }
+
+    #[test]
+    fn string_capabilities_resolve_by_terminfo_name() {
+        assert!(is_string_capability("key_up"));
+        assert!(!is_string_capability("columns"));
+        assert_eq!(termcap_full_name("co"), Some("columns"));
     }
 }
