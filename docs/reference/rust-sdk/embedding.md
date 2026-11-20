@@ -65,10 +65,10 @@ empty code path and a minimal empty runtime bundle. A bare configuration does
 not discover a host OTP installation, start distribution or EPMD, install
 signal handlers, or start an OTP application controller.
 
-OTP application bring-up establishes the VM's stable init identity. Local-fun
-metadata and ETF encoding report that identity independently of later name
-registration changes. A bare application-only VM has no live init process to
-report; calling BEAM code alone does not bring up OTP services.
+A BEAM-capable VM starts a small `init` process before any user code, so OTP
+library code that asks `init` for arguments or boot status gets an answer.
+`init:stop/0,1` and `halt/0,1` from BEAM code stop the VM at once, and
+`Vm::stop` then reports `ShutdownOutcome::Halted { status }`.
 
 `Vm::stop` consumes the VM, performs a bounded drain, and joins its
 scheduler thread. See [Shut down explicitly](#shut-down-explicitly) for the
@@ -80,31 +80,27 @@ hands its worker off, but prefer the async method so the rest of the task can
 continue. A direct call on a current-thread runtime panics. DREAM scheduler
 slots and fibers reject blocking calls and use their scheduler-aware methods.
 
-## Reuse an external async caller
+## Borrow a process from the calling thread
 
-`Node::with_process(async |ctx| { ... })` creates a real caller for an
-external async Rust body. Repeated apply, service-call and mailbox operations
-share its pid, dictionary and resident mailbox. The body can borrow local
-non-Send state on its executor; its exclusive context is not a cloneable
-process handle.
-
-The result is `Result<BodyResult, ProcessScopeError>`. Normal body return closes
-the process before exposing the result. Dropping the future requests that
-caller's termination, and VM close suppresses its pending continuation.
-`Node::eval` remains an isolated operation with a separate caller. See
-[external async process contexts](process-homes.md#borrow-an-external-async-process-context)
-for error and cancellation details and
-[reusable calls](../../guides/calling-beam-from-rust.md#reuse-one-process-from-a-borrowed-async-body)
-for a borrowed-body example.
+`Node::with_process` lends a real process to a synchronous closure on the
+caller's stack. Its send, call, receive, and process-dictionary operations
+share one pid and mailbox, the closure may borrow non-Send local state, and
+the process exits when the closure returns. `Node::eval` remains an isolated
+operation with a separate caller. See
+[Borrow a process from the calling thread](process-homes.md#borrow-a-process-from-the-calling-thread)
+and the
+[borrowed-process example](../../guides/calling-beam-from-rust.md#borrow-a-process-for-a-few-calls).
 
 ## Inspect startup failures
 
 `BootError` has the same exhaustive-match shape in native-only and
-feature-unified builds. `Runtime` retains a typed `SchedulerRuntimeError` when
-Tokio runtime or scheduler-thread creation fails. Unexpected construction
-panics remain `BootPanicked` rather than unwinding through the embedding
-boundary. If Tokio cannot return the async startup task, `HostTaskCancelled`
-and `HostTaskPanicked` preserve its `JoinError` separately.
+feature-unified builds. `PanicAbort` rejects a binary built with
+`panic = "abort"`, because DREAM contains process panics by unwinding.
+`Runtime` retains a typed `SchedulerRuntimeError` when scheduler-thread
+creation or the node name fails. Unexpected construction panics remain
+`BootPanicked` rather than unwinding through the embedding boundary. If Tokio
+cannot return the async startup task, `HostTaskCancelled` and
+`HostTaskPanicked` preserve its `JoinError` separately.
 
 BEAM-specific failures use one `BootError::Beam` arm. Classify the opaque
 `BeamBootError` with `stage()`, then use its typed accessor. The normal
@@ -152,6 +148,7 @@ This section requires the default `beam` feature.
 contains application directories with `ebin` children:
 
 ```rust,no_run
+use std::time::Duration;
 use dreamvm_native::prelude::*;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -203,10 +200,9 @@ async fn install_rules(node: &Node) -> Result<(), CompileError> {
 }
 ```
 
-The timeout covers scanning, parsing, compilation, and loading. Cancelling the
-future stops the active compiler runner, but it cannot undo stages that already
-completed. If cancellation races with the final load, the module may already be
-installed. The returned `Atom` is the module's canonical BEAM identity, ready
+The timeout covers scanning, parsing, compilation, and loading. The async form
+runs on Tokio's blocking pool, so dropping its future does not stop the
+pipeline; the module may still be loaded. The returned `Atom` is the module's canonical BEAM identity, ready
 to use in an `Mfa`; call `module.as_str()` when ordinary text is more useful.
 Source is parsed as Erlang forms, so every form must end with a dot; an
 incomplete trailing form is returned as `CompileError::Parse` instead of being
@@ -220,47 +216,17 @@ start another VM. The [interop testing example](../../../examples/interop-testin
 uses this path for a small module created during a test.
 
 Adding modules to the code path does not start the applications that own them.
-Name the application when the VM should boot it before returning:
-
-```rust,no_run
-use std::time::Duration;
-use dreamvm_native::prelude::*;
-
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let vm = Vm::start_blocking(
-        VmConfig::new()
-            .library_dirs([
-                "/usr/lib/erlang/lib",
-                "/usr/lib/elixir/lib",
-            ])
-            .start_application("elixir"),
-    )?;
-
-    let modules: OwnedTerm = vm.node().eval_blocking(
-        "Elixir.Code",
-        "compile_string",
-        &["defmodule Sample do\n  def answer, do: 42\nend".to_owned()],
-        Duration::from_secs(10),
-    )?;
-    drop(modules);
-    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
-    Ok(())
-}
-```
-
-`start_application` uses OTP's `application:ensure_all_started/1`, so declared
-dependencies start first. Repeated calls retain the first requested order.
-If a configured application cannot start, `Vm::start` returns `BootError::Beam`
-with stage `BeamBootStage::ApplicationBoot` instead of returning a usable VM.
+`VmConfig::start_application("elixir")` names an application the VM should
+boot before `Vm::start` returns. It uses OTP's
+`application:ensure_all_started/1`, so declared dependencies start first, and
+repeated calls keep the first requested order. If a configured application
+cannot start, `Vm::start` returns `BootError::Beam` with stage
+`BeamBootStage::ApplicationBoot` instead of a usable VM.
 
 The checked [embedded Elixir example](../../../examples/embedded-elixir) takes
 this filesystem-backed development path through a complete application. It
 compiles the same Elixir module twice, calls a typed Rust service from both
 generations, and runs with either a DREAM-owned or host-lent Tokio runtime.
-
-When a host already receives an `ERL_LIBS` environment value,
-`VmConfig::erl_libs` can parse that platform-separated string. Prefer the
-typed path builders in ordinary Rust code.
 
 ## Install immutable runtime contents
 
@@ -290,9 +256,7 @@ fn config(
     )?;
     let applications = ApplicationBundle::new([application])?;
     let runtime = RuntimeBundle::otp(otp_zip, applications)?;
-    Ok(VmConfig::new()
-        .runtime_bundle(runtime)
-        .start_application("my_app"))
+    Ok(VmConfig::new().runtime_bundle(runtime))
 }
 ```
 
@@ -370,49 +334,31 @@ dependencies start another `mix`, `elixir`, `erl`, or build tool process. A
 self-contained application should route DREAM's language tools back through
 its own executable instead of depending on the host `PATH`.
 
-Add `dreamvm-cli` beside the SDK when the application carries DREAM's command
-launchers, then dispatch compatibility names before parsing the application's
-ordinary arguments:
+Give the VM a `ChildCommandPolicy` that routes those names back to the current
+executable:
 
 ```rust,no_run
-use std::process::ExitCode;
-
-use dreamvm_cli::{ApplicationBundle, RuntimeProfile};
 use dreamvm_native::prelude::*;
+use dreamvm_native::embed::{BeamEnvironment, ChildCommandPolicy};
 
-fn main() -> ExitCode {
-    let bundle = dreamvm_cli::compiled_runtime_bundle(
-        RuntimeProfile::Elixir,
-        ApplicationBundle::empty(),
-    )
-    .expect("the selected profile is compiled into this application");
-
-    if let Some(exit) =
-        dreamvm_cli::dispatch_compat_tool_with_bundle(&bundle)
-    {
-        return exit;
-    }
-
-    let policy = ChildCommandPolicy::current_executable();
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     let vm = Vm::start_blocking(
         VmConfig::new()
-            .runtime_bundle(bundle)
             .beam_environment(BeamEnvironment::empty())
-            .child_commands(policy),
-    )
-    .expect("DREAM should start");
-
-    // Run the Rust application. System.cmd("mix", ...) inside this VM now
-    // starts the bundled Mix launcher even when the host has no Mix install.
-    match vm.stop_blocking() {
-        ShutdownOutcome::Drained => ExitCode::SUCCESS,
-        outcome => {
-            eprintln!("DREAM stopped without draining: {outcome:?}");
-            ExitCode::FAILURE
-        }
-    }
+            .child_command_policy(ChildCommandPolicy::current_executable()),
+    )?;
+    // System.cmd("mix", ...) inside this VM now starts this executable.
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+    Ok(())
 }
 ```
+
+The executable must then act as the tool when it is started under that name.
+Add `dreamvm-cli` beside the SDK and, before parsing the application's own
+arguments, call `dreamvm_cli::dispatch_compat_tool_with_bundle(&bundle)` with
+the runtime bundle from `dreamvm_cli::compiled_runtime_bundle`. It returns
+`Some(exit_code)` when argument zero names a bundled launcher, and `None`
+otherwise.
 
 `ChildCommandPolicy::current_executable()` selects DREAM's `erl`, Erlang tool,
 Elixir, IEx, and Mix basenames. Add an application-owned name with
@@ -464,9 +410,9 @@ The lent runtime must outlive every VM using it. DREAM never shuts it down.
 Multiple VMs may borrow the same handle; stopping one leaves the runtime and
 the other VMs running.
 
-A scheduler waiting for a BEAM timer still wakes for new host calls, incoming
-distribution messages, async completions and trace control work. Those requests
-do not wait for that unrelated timer to expire.
+A scheduler waiting for a BEAM timer still wakes for new host calls, async
+completions, and trace control work. Those requests do not wait for that
+unrelated timer to expire.
 
 The checked [Tokio-host example](../../../examples/tokio-host) adds a typed
 service and awaited call to this lifecycle against a native-only VM. The
@@ -476,72 +422,32 @@ ownership choice while the VM boots Elixir and reloads live code.
 ## Run multiple local VMs
 
 Multiple `Vm` instances can run concurrently in one process. Each has its
-own scheduler workers, resident Stores, process services, shutdown state, and,
-for a BEAM-capable build, code path, application controller, and BEAM
-environment.
+own scheduler threads, process table, registered names, limits, shutdown
+state, and, in a BEAM-capable build, code path and BEAM environment.
 
 Local pid values can collide between these VMs. Keep the `ProcessHandle`
 returned by a spawn and use it for calls and sends. The handle remembers its
-VM, so another VM's `Node` rejects it before delivery. `handle.pid()` borrows
-the provenance-preserving DREAM pid; `handle.erly_pid()` explicitly projects
-the canonical BEAM value for a protocol or diagnostic.
-`node.try_assume_pid_scope(pid)?` imports a canonical pid through that node's
-identity domain. It does not check liveness or reachability. A remote pid becomes
-an external identity; an invalid pid claiming the VM's current local identity
-returns an explicit classification error instead of being treated as remote.
+VM, so another VM's `Node` rejects it with
+`NodeDestError::ForeignProcessHandle` instead of delivering to a colliding
+pid. `handle.pid()` is the BEAM pid for protocols and diagnostics.
+`node.try_assume_pid_scope(&pid)?` turns a pid back into a handle on that
+node. It does not check liveness; a pid of another node or of an earlier
+incarnation returns `PidScopeError::NotLocal`.
 
-Independent `Vm` values do not connect merely because they coexist. Give one
-VM a distribution identity with `VmConfig::named_node`, or declare an
-in-process full mesh explicitly:
-
-```rust,no_run
-use dreamvm_native::prelude::*;
-use dreamvm_native::embed::{LocalCluster, LocalClusterConfig};
-
-let cluster = LocalCluster::start_blocking(
-    LocalClusterConfig::new("development-cookie")
-        .node(NodeName::parse("alpha@127.0.0.1")?, VmConfig::new())
-        .node(NodeName::parse("beta@127.0.0.1")?, VmConfig::new()),
-)?;
-
-let alpha_name = NodeName::parse("alpha@127.0.0.1")?;
-let alpha = cluster.node(&alpha_name).expect("declared member");
-// Use `alpha` like any other VM-scoped `Node` handle.
-let _ = alpha;
-
-let outcomes = cluster.stop_blocking();
-assert!(outcomes
-    .iter()
-    .all(|(_, outcome)| *outcome == ShutdownOutcome::Drained));
-# Ok::<(), Box<dyn std::error::Error>>(())
-```
-
-The cluster root owns one private EPMD and Tokio runtime by default. Use
-`LocalClusterConfig::tokio_handle` to borrow a host runtime, or `epmd` to select
-an external service. Membership declares a full mesh which is verified before
-startup returns. The facade does not add dynamic membership or periodic
-reconnect policy.
-
-Each distributed VM has a node name plus a creation number that distinguishes
-one running incarnation from an older run with the same name. DREAM chooses
-that creation during startup, keeps it consistent across inbound and outbound
-handshakes, and may advance it when another active VM or live distribution
-connection in the process retains the requested pair. Application code
-normally does not need to manage this number. This guard currently covers VM
-lifecycles and live connections. Independently decoded and retained pid, port,
-and reference values join it with the separate identity-provenance work.
-
-Clustered VMs still share one address space, allocator, native code image, and
-process-wide host facilities. Use separate OS processes or containers when
-crash, memory, or hostile-tenant isolation matters. A local cluster does not
-migrate workloads between VMs.
+Independent `Vm` values do not connect to each other: there is no
+distribution between them, and a `{Name, Node}` destination naming another
+node returns `NodeDestError::RemoteUnsupported`. They still share one address
+space, allocator, native code image, and process-wide host facilities, so use
+separate OS processes or containers when crash, memory, or hostile-tenant
+isolation matters.
 
 ## Bound blocking process homes
 
 `VmConfig::thread_ceiling(n)` limits concurrent `ProcessSpec::thread`
 processes. A spawn beyond the limit returns
-`SpawnError::ThreadPoolSaturated { ceiling }`; it is not queued. The default is
-128 per `Vm`.
+`SpawnError::ThreadPoolSaturated { ceiling }` at once; it is not queued.
+Without `thread_ceiling`, a `Vm` admits 16 thread processes and a spawn waits
+up to 200 ms for a slot before failing the same way.
 
 The limit does not apply to Tokio tasks, scheduler fibers, or Tokio's own
 blocking pool.
@@ -628,25 +534,21 @@ returns `ShutdownOutcome::Halted { status }`. There is no in-place restart.
 
 ## Shut down explicitly
 
-`Vm::stop` and `Vm::stop_blocking` wait for bounded scheduler work and join the
-scheduler thread. In a BEAM-capable VM they first apply the kernel shutdown
-hook, if configured, and send `shutdown` to registered application masters.
-Detached and unsupervised processes are outside that application-master
-contract. Remaining hosted services are cancelled without orderly terminate
-callbacks, and their original drivers retire before a `Drained` result.
-Both methods return an outcome that must be inspected; a joined
-scheduler does not necessarily mean application shutdown drained cleanly.
+`Vm::stop` and `Vm::stop_blocking` stop supervision trees started from Rust,
+wait for bounded scheduler work, and join the scheduler threads. Remaining
+hosted services are cancelled without orderly terminate callbacks. Both
+methods return an outcome that must be inspected; a joined scheduler does not
+necessarily mean every process drained cleanly.
 
-The default cooperative deadline is five seconds. A positive kernel
-`shutdown_timeout` is used when the host did not set a deadline. An embedder can
-choose that drain budget directly:
+The default cooperative deadline is two seconds. Choose another drain budget
+with `VmConfig::drain_timeout`:
 
 ```rust
 use std::time::Duration;
 use dreamvm_native::prelude::*;
 
 let vm = Vm::start_blocking(
-    VmConfig::new().shutdown_timeout(Duration::from_secs(2)),
+    VmConfig::new().drain_timeout(Duration::from_secs(5)),
 )?;
 let outcome = vm.stop_blocking();
 assert_eq!(outcome, ShutdownOutcome::Drained);
@@ -680,15 +582,13 @@ also prevent it from observing the deadline. `stop` still waits for the
 scheduler thread to join. Use a separate OS process when shutdown itself needs
 a hard wall-clock bound against untrusted or potentially wedged code.
 
-Dropping `Vm` joins the scheduler thread but skips the graceful kernel and
-application-master drain. The final binary must use `panic = "unwind"`;
+Dropping `Vm` stops it without waiting for the drain. The final binary must use `panic = "unwind"`;
 `Vm::start` returns `BootError::PanicAbort` for an aborting panic strategy.
 
 ## Current limits
 
-- Named embedded nodes and fixed in-process full-mesh clusters configure
-  distribution and EPMD explicitly; dynamic membership, discovery, and
-  automatic reconnect are not implemented.
+- An embedded VM does not take part in distribution: it cannot connect to other
+  nodes, and VMs in one process do not form a cluster.
 - Filesystem code paths and minimal bundles are load-only unless
   `start_application` names an application.
 - Embedded application startup supports runtime profiles and ordered
