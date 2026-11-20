@@ -40,6 +40,24 @@ pub const ALIAS_PRIORITY_FLAG: u64 = 1_u64 << 59;
 
 static NEXT_KERNEL_REF_SEQ: AtomicU64 = AtomicU64::new(1 << 20);
 
+/// `erlang:monitor_node/2,3` on a node that is not alive, after argument checks.
+///
+/// OTP's `monitor_node` (`erts/emulator/beam/dist.c`) raises `notalive` for
+/// any node other than `nonode@nohost` when the local node is not alive.
+/// Monitoring `nonode@nohost`, the local node itself, is a no-op that returns
+/// `true` and never sends `nodedown`.
+///
+/// # Errors
+///
+/// Returns the `notalive` atom for any other node.
+pub fn monitor_node_when_not_alive(node_atom: u32, atoms: &AtomTable) -> Result<(), u32> {
+    if atoms.resolve(node_atom).as_deref() == Some("nonode@nohost") {
+        Ok(())
+    } else {
+        Err(atoms.intern("notalive"))
+    }
+}
+
 #[inline]
 pub fn alloc_kernel_ref_id() -> u64 {
     NEXT_KERNEL_REF_SEQ.fetch_add(1, Ordering::Relaxed)
@@ -1067,7 +1085,7 @@ pub trait CoreSubsystemHooks: Send + Sync {
         Ok(())
     }
 
-    /// `erlang:monitor_node/2,3`.
+    /// `erlang:monitor_node/2,3`; the default is a node that is not alive.
     fn dist_monitor_node(
         &self,
         caller_pid: RawWord,
@@ -1075,7 +1093,7 @@ pub trait CoreSubsystemHooks: Send + Sync {
         flag: bool,
         atoms: &AtomTable,
     ) -> Result<(), u32> {
-        Err(ATOM_BADARG)
+        monitor_node_when_not_alive(node_atom, atoms)
     }
 
     /// `erlang:monitor_node/3` with `allow_passive_connect`.

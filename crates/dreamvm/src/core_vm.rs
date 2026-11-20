@@ -2446,9 +2446,10 @@ impl dreamvm_core_actor::CoreSubsystemHooks for CoreVmSubsystems {
         flag: bool,
         atoms: &AtomTable,
     ) -> Result<(), u32> {
-        self.with_ext(Err(atoms.intern("notalive")), |ext| {
-            ext.dist_monitor_node(caller_pid, node_atom, flag, atoms)
-        })
+        self.with_ext(
+            dreamvm_core_actor::monitor_node_when_not_alive(node_atom, atoms),
+            |ext| ext.dist_monitor_node(caller_pid, node_atom, flag, atoms),
+        )
     }
 
     fn dist_monitor_node_opts(
@@ -2459,9 +2460,18 @@ impl dreamvm_core_actor::CoreSubsystemHooks for CoreVmSubsystems {
         allow_passive_connect: bool,
         atoms: &AtomTable,
     ) -> Result<(), u32> {
-        self.with_ext(Err(atoms.intern("notalive")), |ext| {
-            ext.dist_monitor_node_opts(caller_pid, node_atom, flag, allow_passive_connect, atoms)
-        })
+        self.with_ext(
+            dreamvm_core_actor::monitor_node_when_not_alive(node_atom, atoms),
+            |ext| {
+                ext.dist_monitor_node_opts(
+                    caller_pid,
+                    node_atom,
+                    flag,
+                    allow_passive_connect,
+                    atoms,
+                )
+            },
+        )
     }
 
     fn dist_send_remote_pid(

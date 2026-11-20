@@ -56,8 +56,8 @@ pub use kernel::{
     SchedulerShardDir, SignalEnvelope, SignalFoldResult, SpawnMemOpts, SpawnTarget,
     alloc_kernel_ref_id, alloc_local_ref_on_owner, enqueue_down_object_tuple,
     enqueue_down_ref_tuple, enqueue_exit_tuple, flush_monitor_down_from_mailbox,
-    fold_signal_into_actor, pack_alias_ref_id, pack_alias_ref_id_ext, read_local_ref_id,
-    unpack_alias_ref_id,
+    fold_signal_into_actor, monitor_node_when_not_alive, pack_alias_ref_id, pack_alias_ref_id_ext,
+    read_local_ref_id, unpack_alias_ref_id,
 };
 pub use observability::{FlightEvent, FlightKind, FlightRing, IncidentSnapshot, gate_bits};
 pub use substrate::{

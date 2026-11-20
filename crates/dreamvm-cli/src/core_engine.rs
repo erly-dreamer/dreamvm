@@ -572,7 +572,7 @@ impl CoreSubsystemHooks for CoreNodeSubsystemHooks {
         atoms: &AtomTable,
     ) -> Result<(), u32> {
         let (Some(node), Some(rt)) = (&self.node, &self.tokio_handle) else {
-            return Err(atoms.intern("notalive"));
+            return dreamvm_core_actor::monitor_node_when_not_alive(node_atom, atoms);
         };
         let Some(name_str) = atoms.resolve(node_atom) else {
             return Err(ATOM_BADARG);

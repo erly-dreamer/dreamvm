@@ -4503,18 +4503,6 @@ impl dreamvm_core_actor::CoreSubsystemHooks for HostBeamSubsystems {
         };
         let _ = self.socket_registry.demonitor_socket(id, mon_ref_id);
     }
-
-    /// A host VM never runs distribution, so OTP's `monitor_node/2,3` raises
-    /// `notalive` (`erts/emulator/beam/dist.c`, `monitor_node`).
-    fn dist_monitor_node(
-        &self,
-        _caller_pid: RawWord,
-        _node_atom: u32,
-        _flag: bool,
-        atoms: &AtomTable,
-    ) -> Result<(), u32> {
-        Err(atoms.intern("notalive"))
-    }
 }
 
 /// Shared state of a BEAM VM that [`CoreVm::attach`] hosts Rust processes on.
