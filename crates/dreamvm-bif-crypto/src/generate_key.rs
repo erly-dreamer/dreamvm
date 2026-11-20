@@ -3,202 +3,16 @@
 //! OTP keeps the public `generate_key/{2,3}` and `compute_key/4` wrappers in
 //! BEAM. Their private calls supply normalized binaries and curve definitions.
 
-use dreamvm_bif_traits::{
-    BifArgAccessRejection, BifArgs, ExceptionSpec, NativeCall, NativeCallInstallRejection,
-    NativeOutcome, RegionSetListVisit, TermNumber, TermRefListItem,
-};
-use dreamvm_error::ResumeRecipe;
 use dreamvm_resources::CancelToken;
-use dreamvm_resources::native_trap::trap_blocking_resume_future_with;
-use dreamvm_term::{
-    OwnedBinaryBytes, RegionSetTermBuildRejection, RegionSetTermProjectionRejection,
-};
-use num_bigint::BigUint;
-use num_traits::ToPrimitive;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum KeyFailure {
     Badarg,
     Notsup,
     Error,
-    Allocation,
-    Cancelled,
     UnknownKeyType,
     GenerateCurveDefinition,
     ComputeCurveDefinition,
-}
-
-impl From<RegionSetTermProjectionRejection> for KeyFailure {
-    fn from(rejection: RegionSetTermProjectionRejection) -> Self {
-        match ExceptionSpec::from(rejection) {
-            ExceptionSpec::SystemLimit => Self::Allocation,
-            _ => Self::Cancelled,
-        }
-    }
-}
-
-impl From<BifArgAccessRejection> for KeyFailure {
-    fn from(rejection: BifArgAccessRejection) -> Self {
-        match ExceptionSpec::from(rejection) {
-            ExceptionSpec::SystemLimit => Self::Allocation,
-            _ => Self::Cancelled,
-        }
-    }
-}
-
-impl From<NativeCallInstallRejection> for KeyFailure {
-    fn from(rejection: NativeCallInstallRejection) -> Self {
-        match ExceptionSpec::from(rejection) {
-            ExceptionSpec::SystemLimit => Self::Allocation,
-            _ => Self::Cancelled,
-        }
-    }
-}
-
-fn reason(failure: KeyFailure) -> ExceptionSpec {
-    match failure {
-        KeyFailure::Badarg => ExceptionSpec::Badarg,
-        KeyFailure::Notsup => ExceptionSpec::ErrorName("notsup"),
-        KeyFailure::Error => ExceptionSpec::ErrorName("error"),
-        KeyFailure::Allocation => ExceptionSpec::SystemLimit,
-        KeyFailure::Cancelled => ExceptionSpec::RustPanic,
-        KeyFailure::UnknownKeyType => ExceptionSpec::CryptoNifError {
-            file: "evp.c",
-            kind: "badarg",
-            line: 259,
-            argument: 0,
-            message: "Bad key type",
-        },
-        KeyFailure::GenerateCurveDefinition => ExceptionSpec::CryptoNifError {
-            file: "ec.c",
-            kind: "badarg",
-            line: 391,
-            argument: 0,
-            message: "Couldn't get Curve definition",
-        },
-        KeyFailure::ComputeCurveDefinition => ExceptionSpec::CryptoNifError {
-            file: "ec.c",
-            kind: "error",
-            line: 84,
-            argument: 1,
-            message: "Bad curve def. Expect 5-tuple.",
-        },
-    }
-}
-
-fn raise<'call>(call: &mut NativeCall<'call>, failure: KeyFailure) -> NativeOutcome<'call> {
-    call.raise(reason(failure))
-        .expect("a rejected key operation leaves its exception terminal available")
-}
-
-fn read_binary(args: BifArgs<'_>, index: usize) -> Result<Vec<u8>, KeyFailure> {
-    args.with_term_ref(index, |value| value.as_binary_bytes())??
-        .ok_or(KeyFailure::Badarg)
-}
-
-fn read_atom(args: BifArgs<'_>, index: usize) -> Result<erly_symbols::Atom, KeyFailure> {
-    args.with_term_ref(index, |value| value.as_atom())??
-        .ok_or(KeyFailure::Badarg)
-}
-
-fn read_optional_binary(args: BifArgs<'_>, index: usize) -> Result<Option<Vec<u8>>, KeyFailure> {
-    args.with_term_ref(index, |value| {
-        if let Some(bytes) = value.as_binary_bytes().map_err(KeyFailure::from)? {
-            return Ok(Some(bytes));
-        }
-        if value
-            .as_atom()
-            .map_err(KeyFailure::from)?
-            .is_some_and(|atom| atom.as_str() == "undefined")
-        {
-            Ok(None)
-        } else {
-            Err(KeyFailure::Badarg)
-        }
-    })?
-}
-
-fn read_u32(args: BifArgs<'_>, index: usize) -> Result<u32, KeyFailure> {
-    match args.with_term_ref(index, |value| value.as_number())?? {
-        Some(TermNumber::Integer(value)) => value.to_u32().ok_or(KeyFailure::Badarg),
-        _ => Err(KeyFailure::Badarg),
-    }
-}
-
-fn read_curve_name(args: BifArgs<'_>, index: usize) -> Result<String, KeyFailure> {
-    args.with_term_ref(index, |curve| {
-        let name = curve
-            .with_tuple_element(1, |name| name.as_atom())
-            .map_err(KeyFailure::from)?
-            .ok_or(KeyFailure::Badarg)?;
-        name.map_err(KeyFailure::from)?
-            .map(|atom| atom.as_str().to_owned())
-            .ok_or(KeyFailure::Badarg)
-    })?
-}
-
-fn has_curve_definition(args: BifArgs<'_>, index: usize) -> Result<bool, KeyFailure> {
-    args.with_term_ref(index, |curve| {
-        curve.with_tuple_element(0, |definition| definition.tuple_arity())
-    })?
-    .map_err(KeyFailure::from)?
-    .ok_or(KeyFailure::Badarg)?
-    .map(|arity| arity == Some(5))
-    .map_err(KeyFailure::from)
-}
-
-fn read_dh_params(args: BifArgs<'_>, index: usize) -> Result<(BigUint, BigUint), KeyFailure> {
-    let result = args.with_term_ref(index, |params| {
-        let mut values = Vec::new();
-        let mut error = None;
-        let visit = params.visit_list(3, |item| {
-            match item {
-                TermRefListItem::Element(value) => match value.as_binary_bytes() {
-                    Ok(Some(bytes)) => values.push(BigUint::from_bytes_be(&bytes)),
-                    Ok(None) => error = Some(KeyFailure::Badarg),
-                    Err(rejection) => error = Some(rejection.into()),
-                },
-                TermRefListItem::ImproperTail(_) => error = Some(KeyFailure::Badarg),
-            }
-            error.is_none()
-        });
-        if let Some(error) = error {
-            return Err(error);
-        }
-        match visit {
-            Ok(RegionSetListVisit::Proper { elements: 2 }) => {
-                let generator = values.pop().expect("two validated DH values");
-                let prime = values.pop().expect("two validated DH values");
-                Ok((prime, generator))
-            }
-            Ok(_) => Err(KeyFailure::Badarg),
-            Err(rejection) => Err(rejection.into()),
-        }
-    });
-    result.map_err(KeyFailure::from)?
-}
-
-fn return_binary<'call>(
-    call: &mut NativeCall<'call>,
-    args: BifArgs<'call>,
-    bytes: Vec<u8>,
-) -> NativeOutcome<'call> {
-    match call.return_binary(args, bytes) {
-        Ok(outcome) => outcome,
-        Err(error) => raise(call, error.into()),
-    }
-}
-
-fn return_binary_pair<'call>(
-    call: &mut NativeCall<'call>,
-    args: BifArgs<'call>,
-    public: Vec<u8>,
-    private: Vec<u8>,
-) -> NativeOutcome<'call> {
-    match call.return_binary_pair(args, public, private) {
-        Ok(outcome) => outcome,
-        Err(error) => raise(call, error.into()),
-    }
 }
 
 #[derive(Debug)]
@@ -219,28 +33,6 @@ pub(crate) enum RsaWorkError {
 }
 
 type RsaWorkResult = Result<RsaKeyBytes, RsaWorkError>;
-
-fn rsa_resume_recipe(result: RsaWorkResult) -> Box<dyn ResumeRecipe + Send> {
-    crate::trap_resume::custom_worker_resume_recipe(
-        result.map_err(|e| match e {
-            RsaWorkError::LowLevel => ExceptionSpec::ErrorName("error"),
-            RsaWorkError::Cancelled => ExceptionSpec::RustPanic,
-        }),
-        |builder, key| {
-            if key.components.len() != 8 {
-                return Err(RegionSetTermBuildRejection::Capacity);
-            }
-            let mut values = Vec::new();
-            values
-                .try_reserve_exact(8)
-                .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-            for bytes in key.components {
-                values.push(builder.binary(OwnedBinaryBytes::from_vec(bytes))?);
-            }
-            crate::trap_resume::binary_list(builder, &values)
-        },
-    )
-}
 
 pub(crate) fn rsa_generate_work(request: RsaRequest, cancel: CancelToken) -> RsaWorkResult {
     if cancel.is_cancelled() {
@@ -289,118 +81,6 @@ pub(crate) fn rsa_generate_work(request: RsaRequest, cancel: CancelToken) -> Rsa
     } else {
         Ok(RsaKeyBytes { components })
     }
-}
-
-#[dreamvm_bif_macro::bif(
-    module = "crypto",
-    name = "rsa_generate_key_nif",
-    arity = 2,
-    cost = 200,
-    visibility = "private_nif"
-)]
-pub fn bif_rsa_generate_key_nif_2_selected<'call>(
-    call: &mut NativeCall<'call>,
-    args: BifArgs<'call>,
-) -> NativeOutcome<'call> {
-    let bits = match read_u32(args, 0) {
-        Ok(bits @ 256..) => bits as usize,
-        Ok(_) => return raise(call, KeyFailure::Badarg),
-        Err(failure) => return raise(call, failure),
-    };
-    let exponent = match read_binary(args, 1) {
-        Ok(bytes) => rsa::BigUint::from_bytes_be(&bytes),
-        Err(failure) => return raise(call, failure),
-    };
-    let request = RsaRequest {
-        modulus_bits: bits,
-        exponent,
-    };
-    match trap_blocking_resume_future_with(
-        move |cancel| rsa_generate_work(request, cancel),
-        rsa_resume_recipe,
-        || rsa_resume_recipe(Err(RsaWorkError::Cancelled)),
-    ) {
-        Ok(future) => NativeOutcome::TrapFuture(future),
-        Err(_) => raise(call, KeyFailure::Allocation),
-    }
-}
-
-#[dreamvm_bif_macro::bif(
-    module = "crypto",
-    name = "dh_generate_key_nif",
-    arity = 4,
-    cost = 200,
-    visibility = "private_nif"
-)]
-pub fn bif_dh_generate_key_nif_4_selected<'call>(
-    call: &mut NativeCall<'call>,
-    args: BifArgs<'call>,
-) -> NativeOutcome<'call> {
-    let private = match read_optional_binary(args, 0) {
-        Ok(private) => private,
-        Err(failure) => return raise(call, failure),
-    };
-    let (prime, generator) = match read_dh_params(args, 1) {
-        Ok(params) => params,
-        Err(failure) => return raise(call, failure),
-    };
-    // The public wrapper always selects mpint=0. Length limits only the fresh
-    // private exponent and does not affect a caller-supplied private value.
-    let mpint = match read_u32(args, 2) {
-        Ok(value) => value,
-        Err(failure) => return raise(call, failure),
-    };
-    let length = match read_u32(args, 3) {
-        Ok(value) => value,
-        Err(failure) => return raise(call, failure),
-    };
-    if mpint != 0 || prime < BigUint::from(5_u8) {
-        return raise(call, KeyFailure::Badarg);
-    }
-    let _validated_private = private;
-    let private = {
-        use rand::RngCore;
-        let width = if length == 0 {
-            prime.to_bytes_be().len()
-        } else {
-            (length as usize).div_ceil(8)
-        };
-        let mut bytes = vec![0; width];
-        rand::rngs::OsRng.fill_bytes(&mut bytes);
-        let range = &prime - BigUint::from(3_u8);
-        BigUint::from_bytes_be(&bytes) % range + BigUint::from(2_u8)
-    };
-    let public = generator.modpow(&private, &prime);
-    return_binary_pair(call, args, public.to_bytes_be(), private.to_bytes_be())
-}
-
-#[dreamvm_bif_macro::bif(
-    module = "crypto",
-    name = "dh_compute_key_nif",
-    arity = 3,
-    cost = 200,
-    visibility = "private_nif"
-)]
-pub fn bif_dh_compute_key_nif_3_selected<'call>(
-    call: &mut NativeCall<'call>,
-    args: BifArgs<'call>,
-) -> NativeOutcome<'call> {
-    let other = match read_binary(args, 0) {
-        Ok(bytes) => BigUint::from_bytes_be(&bytes),
-        Err(failure) => return raise(call, failure),
-    };
-    let private = match read_binary(args, 1) {
-        Ok(bytes) => BigUint::from_bytes_be(&bytes),
-        Err(failure) => return raise(call, failure),
-    };
-    let (prime, _) = match read_dh_params(args, 2) {
-        Ok(params) => params,
-        Err(failure) => return raise(call, failure),
-    };
-    if prime < BigUint::from(2_u8) {
-        return raise(call, KeyFailure::Badarg);
-    }
-    return_binary(call, args, other.modpow(&private, &prime).to_bytes_be())
 }
 
 fn pad_scalar_be(bytes: &[u8], width: usize) -> Result<Vec<u8>, KeyFailure> {
@@ -490,72 +170,6 @@ pub(crate) fn compute_ec_named(
             32
         ),
         _ => Err(KeyFailure::Notsup),
-    }
-}
-
-#[dreamvm_bif_macro::bif(
-    module = "crypto",
-    name = "ec_generate_key_nif",
-    arity = 2,
-    cost = 200,
-    visibility = "private_nif"
-)]
-pub fn bif_ec_generate_key_nif_2_selected<'call>(
-    call: &mut NativeCall<'call>,
-    args: BifArgs<'call>,
-) -> NativeOutcome<'call> {
-    let curve = match read_curve_name(args, 0) {
-        Ok(curve) => curve,
-        Err(failure) => return raise(call, failure),
-    };
-    let private = match read_optional_binary(args, 1) {
-        Ok(private) => private,
-        Err(failure) => return raise(call, failure),
-    };
-    if private.is_none() {
-        match has_curve_definition(args, 0) {
-            Ok(false) => return raise(call, KeyFailure::GenerateCurveDefinition),
-            Err(failure) => return raise(call, failure),
-            Ok(true) => {}
-        }
-    }
-    match generate_ec_named(&curve, private.as_deref()) {
-        Ok((public, private)) => return_binary_pair(call, args, public, private),
-        Err(failure) => raise(call, failure),
-    }
-}
-
-#[dreamvm_bif_macro::bif(
-    module = "crypto",
-    name = "ecdh_compute_key_nif",
-    arity = 3,
-    cost = 200,
-    visibility = "private_nif"
-)]
-pub fn bif_ecdh_compute_key_nif_3_selected<'call>(
-    call: &mut NativeCall<'call>,
-    args: BifArgs<'call>,
-) -> NativeOutcome<'call> {
-    let other = match read_binary(args, 0) {
-        Ok(bytes) => bytes,
-        Err(failure) => return raise(call, failure),
-    };
-    match has_curve_definition(args, 1) {
-        Ok(false) => return raise(call, KeyFailure::ComputeCurveDefinition),
-        Err(failure) => return raise(call, failure),
-        Ok(true) => {}
-    }
-    let curve = match read_curve_name(args, 1) {
-        Ok(curve) => curve,
-        Err(failure) => return raise(call, failure),
-    };
-    let private = match read_binary(args, 2) {
-        Ok(bytes) => bytes,
-        Err(failure) => return raise(call, failure),
-    };
-    match compute_ec_named(&curve, &other, &private) {
-        Ok(secret) => return_binary(call, args, secret),
-        Err(failure) => raise(call, failure),
     }
 }
 
@@ -669,90 +283,10 @@ pub(crate) fn compute_evp_key(
     }
 }
 
-#[dreamvm_bif_macro::bif(
-    module = "crypto",
-    name = "evp_generate_key_nif",
-    arity = 2,
-    cost = 200,
-    visibility = "private_nif"
-)]
-pub fn bif_evp_generate_key_nif_2_selected<'call>(
-    call: &mut NativeCall<'call>,
-    args: BifArgs<'call>,
-) -> NativeOutcome<'call> {
-    let curve = match read_atom(args, 0) {
-        Ok(curve) => curve,
-        Err(failure) => return raise(call, failure),
-    };
-    if !matches!(
-        curve.as_str(),
-        "x25519"
-            | "x448"
-            | "ed25519"
-            | "ed448"
-            | "mlkem512"
-            | "mlkem768"
-            | "mlkem1024"
-            | "mldsa44"
-            | "mldsa65"
-            | "mldsa87"
-            | "slh_dsa_shake_128s"
-            | "slh_dsa_shake_128f"
-            | "slh_dsa_sha2_128s"
-            | "slh_dsa_sha2_128f"
-            | "slh_dsa_shake_192s"
-            | "slh_dsa_shake_192f"
-            | "slh_dsa_sha2_192s"
-            | "slh_dsa_sha2_192f"
-            | "slh_dsa_shake_256s"
-            | "slh_dsa_shake_256f"
-            | "slh_dsa_sha2_256s"
-            | "slh_dsa_sha2_256f"
-    ) {
-        return raise(call, KeyFailure::UnknownKeyType);
-    }
-    let private = match read_optional_binary(args, 1) {
-        Ok(private) => private,
-        Err(failure) => return raise(call, failure),
-    };
-    match generate_evp_key(curve.as_str(), private.as_deref()) {
-        Ok((public, private)) => return_binary_pair(call, args, public, private),
-        Err(failure) => raise(call, failure),
-    }
-}
-
-#[dreamvm_bif_macro::bif(
-    module = "crypto",
-    name = "evp_compute_key_nif",
-    arity = 3,
-    cost = 200,
-    visibility = "private_nif"
-)]
-pub fn bif_evp_compute_key_nif_3_selected<'call>(
-    call: &mut NativeCall<'call>,
-    args: BifArgs<'call>,
-) -> NativeOutcome<'call> {
-    let curve = match read_atom(args, 0) {
-        Ok(curve) => curve,
-        Err(failure) => return raise(call, failure),
-    };
-    let other = match read_binary(args, 1) {
-        Ok(bytes) => bytes,
-        Err(failure) => return raise(call, failure),
-    };
-    let private = match read_binary(args, 2) {
-        Ok(bytes) => bytes,
-        Err(failure) => return raise(call, failure),
-    };
-    match compute_evp_key(curve.as_str(), &other, &private) {
-        Ok(shared) => return_binary(call, args, shared),
-        Err(failure) => raise(call, failure),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use num_bigint::BigUint;
 
     fn unhex(hex: &str) -> Vec<u8> {
         let hex: String = hex.chars().filter(|ch| !ch.is_whitespace()).collect();
@@ -887,26 +421,5 @@ mod tests {
                    21776A93074DFC076E7A8A3FFE038609A582B8E0F2327B84"
             )
         );
-    }
-
-    #[test]
-    fn selected_rsa_recipe_covers_terminal_outcomes() {
-        use dreamvm_error::ResumeContextTerminal;
-        let rows = [
-            (
-                rsa_resume_recipe(Ok(RsaKeyBytes {
-                    components: vec![vec![1]; 8],
-                })),
-                true,
-            ),
-            (rsa_resume_recipe(Err(RsaWorkError::LowLevel)), false),
-            (rsa_resume_recipe(Err(RsaWorkError::Cancelled)), false),
-        ];
-        for (recipe, returns) in rows {
-            let (terminal, return_count, raise_count) = crate::trap_resume::probe_recipe(recipe);
-            assert_eq!(terminal == ResumeContextTerminal::Returned, returns);
-            assert_eq!(return_count, usize::from(returns));
-            assert_eq!(raise_count, usize::from(!returns));
-        }
     }
 }

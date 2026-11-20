@@ -9,20 +9,12 @@ description = "DREAM's native crypto and public_key BIF implementations"
 
 [features]
 default = []
-# Private matched experiment for complete-tag ChaCha20-Poly1305 decryption.
-chacha-full-tag-decrypt = []
-# Private direct-binary data lending experiment; no facade forwarding.
-borrow-direct-binary-data = []
 # Default-off C crypto backend. Requires libssl/libcrypto (OpenSSL 3.x) + a C
 # toolchain at build time. Purely additive: it only fills sites that return
 # `notsup` in the default build. ADR 0026.
 c-openssl = ["dep:openssl"]
 
 [dependencies]
-dreamvm-term = { path = "../dreamvm-term" }
-dreamvm-error = { path = "../dreamvm-error" }
-dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }
-dreamvm-bif-macro = { path = "../dreamvm-bif-macro" }
 dreamvm-core-bif = { workspace = true }
 dreamvm-core-heap = { workspace = true }
 dreamvm-core-word = { workspace = true }
@@ -137,7 +129,6 @@ dreamvm-test-toolchain = { path = "../dreamvm-test-toolchain" }
 # Parse PEM fixtures for DER and entry unit tests. Production PEM scanning
 # belongs to OTP's pubkey_pem BEAM module.
 rustls-pemfile = { workspace = true }
-dreamvm-gc = { path = "../dreamvm-gc" }
 tempfile = { workspace = true }
 # `hazmat` enables deterministic encapsulation (encapsulate_deterministic) for
 # the byte-exact encapsulation KAT; only ever used in tests.

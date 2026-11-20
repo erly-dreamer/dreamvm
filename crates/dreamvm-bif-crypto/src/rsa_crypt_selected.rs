@@ -5,12 +5,6 @@
 //! flags here. The flags are true only for the literal atom `true`, as in
 //! `lib/crypto/c_src/pkey.c:pkey_crypt_nif` on the pinned OTP.
 
-use dreamvm_bif_traits::{
-    BifArgAccessRejection, BifArgs, ExceptionSpec, NativeCall, NativeCallInstallRejection,
-    NativeOutcome, RegionSetListVisit, TermRefListItem,
-};
-use dreamvm_term::RegionSetTermProjectionRejection;
-
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum CryptFailure {
     Nif {
@@ -20,35 +14,6 @@ pub(crate) enum CryptFailure {
         message: &'static str,
     },
     Notsup,
-    Allocation,
-    Cancelled,
-}
-
-impl From<RegionSetTermProjectionRejection> for CryptFailure {
-    fn from(rejection: RegionSetTermProjectionRejection) -> Self {
-        match ExceptionSpec::from(rejection) {
-            ExceptionSpec::SystemLimit => Self::Allocation,
-            _ => Self::Cancelled,
-        }
-    }
-}
-
-impl From<BifArgAccessRejection> for CryptFailure {
-    fn from(rejection: BifArgAccessRejection) -> Self {
-        match ExceptionSpec::from(rejection) {
-            ExceptionSpec::SystemLimit => Self::Allocation,
-            _ => Self::Cancelled,
-        }
-    }
-}
-
-impl From<NativeCallInstallRejection> for CryptFailure {
-    fn from(rejection: NativeCallInstallRejection) -> Self {
-        match ExceptionSpec::from(rejection) {
-            ExceptionSpec::SystemLimit => Self::Allocation,
-            _ => Self::Cancelled,
-        }
-    }
 }
 
 pub(crate) fn nif_badarg(line: i64, argument: i64, message: &'static str) -> CryptFailure {
@@ -67,77 +32,6 @@ fn nif_error(line: i64, message: &'static str) -> CryptFailure {
         argument: -1,
         message,
     }
-}
-
-fn exception(failure: CryptFailure) -> ExceptionSpec {
-    match failure {
-        CryptFailure::Nif {
-            kind,
-            line,
-            argument,
-            message,
-        } => ExceptionSpec::CryptoNifError {
-            file: "pkey.c",
-            kind,
-            line,
-            argument,
-            message,
-        },
-        CryptFailure::Notsup => ExceptionSpec::ErrorName("notsup"),
-        CryptFailure::Allocation => ExceptionSpec::SystemLimit,
-        CryptFailure::Cancelled => ExceptionSpec::RustPanic,
-    }
-}
-
-fn raise<'call>(call: &mut NativeCall<'call>, failure: CryptFailure) -> NativeOutcome<'call> {
-    call.raise(exception(failure))
-        .expect("rejected RSA crypt NIF retains its exception terminal")
-}
-
-fn read_algorithm(args: BifArgs<'_>) -> Result<(), CryptFailure> {
-    let algorithm = args.with_term_ref(0, |value| value.as_atom())??;
-    match algorithm.as_ref().map(|atom| atom.as_str()) {
-        Some("rsa") => Ok(()),
-        Some("dss" | "ecdsa" | "eddsa") => Err(CryptFailure::Notsup),
-        _ => Err(nif_badarg(244, 0, "Bad algorithm")),
-    }
-}
-
-fn read_binary(args: BifArgs<'_>, index: usize) -> Result<Vec<u8>, CryptFailure> {
-    args.with_term_ref(index, |value| value.as_binary_bytes())??
-        .ok_or(nif_badarg(1342, index as i64, "Binary expected"))
-}
-
-fn read_flag(args: BifArgs<'_>, index: usize) -> Result<bool, CryptFailure> {
-    let atom = args.with_term_ref(index, |value| value.as_atom())??;
-    Ok(atom.as_ref().is_some_and(|value| value.as_str() == "true"))
-}
-
-fn read_key_parts(args: BifArgs<'_>, private: bool) -> Result<Vec<Vec<u8>>, CryptFailure> {
-    let result = args.with_term_ref(2, |root| {
-        let mut parts = Vec::new();
-        let mut failure = None;
-        let visit = root.visit_list(16, |item| {
-            match item {
-                TermRefListItem::Element(value) => match value.as_binary_bytes() {
-                    Ok(Some(bytes)) => parts.push(bytes),
-                    Ok(None) => failure = Some(key_error(private)),
-                    Err(error) => failure = Some(error.into()),
-                },
-                TermRefListItem::ImproperTail(_) => failure = Some(key_error(private)),
-            }
-            failure.is_none()
-        });
-        if let Some(failure) = failure {
-            return Err(failure);
-        }
-        match visit {
-            Ok(RegionSetListVisit::Proper { elements }) if elements <= 16 => Ok(parts),
-            Ok(_) => Err(key_error(private)),
-            Err(error) => Err(error.into()),
-        }
-    });
-    result.map_err(CryptFailure::from)?
 }
 
 fn key_error(private: bool) -> CryptFailure {
@@ -283,138 +177,6 @@ pub(crate) struct OaepOptions {
     pub(crate) digest: String,
     pub(crate) mgf_digest: String,
     pub(crate) label: Vec<u8>,
-}
-
-fn read_options(args: BifArgs<'_>) -> Result<CryptOptions, CryptFailure> {
-    let result = args.with_term_ref(3, |root| {
-        let mut padding = "rsa_pkcs1_padding".to_string();
-        let mut digest = None;
-        let mut mgf_digest = None;
-        let mut label = Vec::new();
-        let mut signature_md = None;
-        let mut failure = None;
-        let visit = root.visit_list(1024, |item| {
-            let TermRefListItem::Element(value) = item else {
-                // OTP's while(enif_get_list_cell(...)) stops at an improper
-                // final tail without inspecting it.
-                return true;
-            };
-            let option = (|| {
-                if value.tuple_arity().map_err(CryptFailure::from)? != Some(2) {
-                    return Err(nif_badarg(1214, 3, "Expect only two-tuples in the list"));
-                }
-                let name = value
-                    .with_tuple_element(0, |key| key.as_atom())
-                    .map_err(CryptFailure::from)?
-                    .ok_or(nif_badarg(1287, 3, "Unknown option"))?
-                    .map_err(CryptFailure::from)?
-                    .ok_or(nif_badarg(1287, 3, "Unknown option"))?;
-                let option_name = name.as_str();
-                match option_name {
-                    "rsa_padding" | "rsa_pad" => {
-                        let value = value
-                            .with_tuple_element(1, |item| item.as_atom())
-                            .map_err(CryptFailure::from)?
-                            .ok_or(nif_badarg(
-                                1239,
-                                3,
-                                "Bad padding type in option rsa_padding",
-                            ))?
-                            .map_err(CryptFailure::from)?
-                            .ok_or(nif_badarg(
-                                1239,
-                                3,
-                                "Bad padding type in option rsa_padding",
-                            ))?;
-                        padding = value.as_str().to_owned();
-                    }
-                    "rsa_oaep_md" | "rsa_mgf1_md" | "signature_md" => {
-                        let wrong_type = if option_name == "signature_md" {
-                            "Atom expected as argument to option signature_md"
-                        } else if option_name == "rsa_mgf1_md" {
-                            "Atom expected as argument to option rsa_mgf1_md"
-                        } else {
-                            "Atom expected as argument to option rsa_oaep_md"
-                        };
-                        let value = value
-                            .with_tuple_element(1, |item| item.as_atom())
-                            .map_err(CryptFailure::from)?
-                            .ok_or(nif_badarg(1276, 3, wrong_type))?
-                            .map_err(CryptFailure::from)?
-                            .ok_or(nif_badarg(1276, 3, wrong_type))?;
-                        let digest_name = value.as_str().to_owned();
-                        if !supported_digest(&digest_name) {
-                            return Err(nif_badarg(278, 3, "Bad digest type"));
-                        }
-                        match option_name {
-                            "rsa_oaep_md" => digest = Some(digest_name),
-                            "rsa_mgf1_md" => mgf_digest = Some(digest_name),
-                            "signature_md" => signature_md = Some(digest_name),
-                            _ => unreachable!("matched digest option"),
-                        }
-                    }
-                    "rsa_oaep_label" => {
-                        label = value
-                            .with_tuple_element(1, |item| item.as_binary_bytes())
-                            .map_err(CryptFailure::from)?
-                            .ok_or(nif_badarg(
-                                1268,
-                                3,
-                                "Binary expected for option rsa_oaep_label",
-                            ))?
-                            .map_err(CryptFailure::from)?
-                            .ok_or(nif_badarg(
-                                1268,
-                                3,
-                                "Binary expected for option rsa_oaep_label",
-                            ))?;
-                    }
-                    _ => return Err(nif_badarg(1287, 3, "Unknown option")),
-                }
-                Ok(())
-            })();
-            if let Err(error) = option {
-                failure = Some(error);
-            }
-            failure.is_none()
-        });
-        if let Some(failure) = failure {
-            return Err(failure);
-        }
-        match visit {
-            Ok(
-                RegionSetListVisit::Proper { elements } | RegionSetListVisit::Improper { elements },
-            ) if elements <= 1024 => {}
-            Ok(_) => return Err(nif_badarg(1185, 3, "Expected a list")),
-            Err(error) => return Err(error.into()),
-        }
-        let padding = match padding.as_str() {
-            "rsa_pkcs1_padding" => Padding::Pkcs1,
-            "rsa_pkcs1_oaep_padding" => {
-                let digest = digest.unwrap_or_else(|| "sha".to_string());
-                Padding::Oaep(OaepOptions {
-                    mgf_digest: mgf_digest.unwrap_or_else(|| digest.clone()),
-                    digest,
-                    label,
-                })
-            }
-            "rsa_no_padding" => Padding::None,
-            "rsa_x931_padding" => Padding::X931,
-            "rsa_sslv23_padding" => return Err(CryptFailure::Notsup),
-            _ => {
-                return Err(nif_badarg(
-                    1239,
-                    3,
-                    "Bad padding type in option rsa_padding",
-                ));
-            }
-        };
-        Ok(CryptOptions {
-            padding,
-            signature_md,
-        })
-    });
-    result.map_err(CryptFailure::from)?
 }
 
 pub(crate) fn supported_digest(name: &str) -> bool {
@@ -868,58 +630,6 @@ pub(crate) fn crypt(
                 }
             }
         }
-    }
-}
-
-/// Private NIF used by the four `crypto.beam` RSA crypt wrappers.
-#[dreamvm_bif_macro::bif(
-    module = "crypto",
-    name = "pkey_crypt_nif",
-    arity = 6,
-    cost = 100,
-    visibility = "private_nif"
-)]
-pub fn bif_pkey_crypt_nif_6_selected<'call>(
-    call: &mut NativeCall<'call>,
-    args: BifArgs<'call>,
-) -> NativeOutcome<'call> {
-    if let Err(error) = read_algorithm(args) {
-        return raise(call, error);
-    }
-    let input = match read_binary(args, 1) {
-        Ok(input) => input,
-        Err(error) => return raise(call, error),
-    };
-    let private = match read_flag(args, 4) {
-        Ok(value) => value,
-        Err(error) => return raise(call, error),
-    };
-    let encrypt = match read_flag(args, 5) {
-        Ok(value) => value,
-        Err(error) => return raise(call, error),
-    };
-    let parts = match read_key_parts(args, private) {
-        Ok(parts) => parts,
-        Err(error) => return raise(call, error),
-    };
-    let options = match read_options(args) {
-        Ok(options) => options,
-        Err(error) => return raise(call, error),
-    };
-    let bytes = match crypt(
-        &input,
-        &parts,
-        &options.padding,
-        options.signature_md.as_deref(),
-        private,
-        encrypt,
-    ) {
-        Ok(bytes) => bytes,
-        Err(error) => return raise(call, error),
-    };
-    match call.return_binary(args, bytes) {
-        Ok(outcome) => outcome,
-        Err(error) => raise(call, error.into()),
     }
 }
 

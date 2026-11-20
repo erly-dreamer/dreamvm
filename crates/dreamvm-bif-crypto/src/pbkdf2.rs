@@ -66,146 +66,10 @@
 //! salt. DREAM preserves that order. Its RustCrypto backend fills one output
 //! allocation in place; it does not allocate a digest-sized `Vec` per round.
 
-use num_traits::ToPrimitive;
 use sha1::Sha1;
 use sha2::{Sha224, Sha256, Sha384, Sha512, Sha512_224, Sha512_256};
 
-use dreamvm_bif_traits::{BifArgs, ExceptionSpec, NativeCall, NativeOutcome, TermNumber};
-
 use dreamvm_resources::CancelToken;
-use dreamvm_resources::native_trap::trap_blocking_resume_future_with;
-
-use crate::exception_map::{raise, return_binary};
-
-/// OTP's direct-call ceiling from `lib/crypto/c_src/pbkdf2_hmac.c`.
-const DIRECT_ITERATIONS_MAX: u64 = 100;
-const DIRECT_KEY_LENGTH_MAX: u64 = 64;
-
-fn nif_badarg(line: i64, argument: i64, message: &'static str) -> ExceptionSpec {
-    ExceptionSpec::CryptoNifError {
-        file: "pbkdf2_hmac.c",
-        kind: "badarg",
-        line,
-        argument,
-        message,
-    }
-}
-
-fn nif_error(line: i64, message: &'static str) -> ExceptionSpec {
-    ExceptionSpec::CryptoNifError {
-        file: "pbkdf2_hmac.c",
-        kind: "error",
-        line,
-        argument: -1,
-        message,
-    }
-}
-
-fn read_positive_u64(
-    args: BifArgs<'_>,
-    index: usize,
-    not_integer_line: i64,
-    zero_line: i64,
-) -> Result<u64, ExceptionSpec> {
-    match args.with_term_ref(index, |value| value.as_number())? {
-        Ok(Some(TermNumber::Integer(value))) => match value.to_u64() {
-            Some(0) => Err(nif_badarg(zero_line, index as i64, "Must be > 0")),
-            Some(value) => Ok(value),
-            None => Err(nif_badarg(not_integer_line, index as i64, "Not integer")),
-        },
-        Ok(_) => Err(nif_badarg(not_integer_line, index as i64, "Not integer")),
-        Err(rejection) => Err(ExceptionSpec::from(rejection)),
-    }
-}
-
-fn read_binary(args: BifArgs<'_>, index: usize) -> Result<Option<Vec<u8>>, ExceptionSpec> {
-    match args.with_term_ref(index, |value| value.as_binary_bytes())? {
-        Ok(bytes) => Ok(bytes),
-        Err(rejection) => Err(ExceptionSpec::from(rejection)),
-    }
-}
-
-/// The private OTP NIF behind `crypto.beam:pbkdf2_hmac/5`.
-
-#[dreamvm_bif_macro::bif(
-    module = "crypto",
-    name = "pbkdf2_hmac_nif",
-    arity = 5,
-    cost = 100,
-    visibility = "private_nif"
-)]
-pub fn bif_pbkdf2_hmac_nif_5_selected<'call>(
-    call: &mut NativeCall<'call>,
-    args: BifArgs<'call>,
-) -> NativeOutcome<'call> {
-    // `pbkdf2_hmac_nif/5` validates these two scalar arguments before it
-    // chooses the direct or dirty-CPU path. OTP's native body then validates
-    // digest, password, and salt in that order; DREAM preserves the observable
-    // order before scheduling so invalid calls never consume worker capacity.
-    let iter_count = match read_positive_u64(args, 3, 77, 79) {
-        Ok(value) => value,
-        Err(reason) => return raise(call, reason),
-    };
-    let out_len = match read_positive_u64(args, 4, 82, 84) {
-        Ok(value) => value,
-        Err(reason) => return raise(call, reason),
-    };
-    let digest = match args.with_term_ref(0, |value| value.as_atom()) {
-        Ok(Ok(Some(atom))) => match Digest::public(atom.as_str()) {
-            Some(digest) => digest,
-            None if Digest::registered_but_ineligible(atom.as_str()) => {
-                return raise(call, nif_badarg(40, 0, "Not eligible digest type"));
-            }
-            None => return raise(call, nif_badarg(36, 0, "Bad digest type")),
-        },
-        Ok(Ok(None)) => return raise(call, nif_badarg(36, 0, "Bad digest type")),
-        Ok(Err(rejection)) => return raise(call, ExceptionSpec::from(rejection)),
-        Err(rejection) => return raise(call, ExceptionSpec::from(rejection)),
-    };
-    let pw = match read_binary(args, 1) {
-        Ok(Some(bytes)) => bytes,
-        Ok(None) => return raise(call, nif_badarg(43, 1, "Not binary")),
-        Err(reason) => return raise(call, reason),
-    };
-    let salt_bytes = match read_binary(args, 2) {
-        Ok(Some(bytes)) => bytes,
-        Ok(None) => return raise(call, nif_badarg(46, 2, "Not binary")),
-        Err(reason) => return raise(call, reason),
-    };
-    // The worker needs owned bytes after this call frame returns. Passwords and
-    // salts are ordinarily small; preserving the existing one-time copies is
-    // proportionate here. The unbounded cost fixed below is the iteration loop,
-    // not an elaborate cross-thread transport for two binary arguments.
-
-    if !needs_blocking_worker(iter_count, out_len) {
-        return match derive_key(
-            digest,
-            &pw,
-            &salt_bytes,
-            iter_count,
-            out_len,
-            &CancelToken::never(),
-        ) {
-            Ok(bytes) => return_binary(call, args, bytes),
-            Err(err) => raise(call, work_error_to_spec(err)),
-        };
-    }
-    let work = move |cancel| derive_key(digest, &pw, &salt_bytes, iter_count, out_len, &cancel);
-    match trap_blocking_resume_future_with(
-        work,
-        |result| {
-            crate::trap_resume::binary_worker_resume_recipe(result.map_err(work_error_to_spec))
-        },
-        || crate::trap_resume::binary_worker_resume_recipe(Err(ExceptionSpec::RustPanic)),
-    ) {
-        Ok(future) => NativeOutcome::TrapFuture(future),
-        Err(_) => raise(call, ExceptionSpec::SystemLimit),
-    }
-}
-
-fn needs_blocking_worker(iterations: u64, out_len: u64) -> bool {
-    iterations > DIRECT_ITERATIONS_MAX || out_len > DIRECT_KEY_LENGTH_MAX
-}
 
 /// The SHA-1 + SHA-2 digests OTP marks as PBKDF2-eligible.
 #[derive(Clone, Copy, Debug)]
@@ -264,14 +128,6 @@ pub(crate) enum WorkError {
     /// The parked caller disappeared before or during the uninterruptible
     /// cryptographic primitive.
     Cancelled,
-}
-
-fn work_error_to_spec(err: WorkError) -> ExceptionSpec {
-    match err {
-        WorkError::LowLevel => nif_error(63, "Low-level call failed"),
-        WorkError::Allocation => nif_error(56, "Can't allocate binary"),
-        WorkError::Cancelled => ExceptionSpec::RustPanic,
-    }
 }
 
 /// Fill the derived key in one allocation.
@@ -333,53 +189,6 @@ pub(crate) fn derive_key(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn selected_recipe_exhausts_success_failure_cancel_and_death() {
-        use dreamvm_error::ResumeContextTerminal;
-
-        let rows = [
-            (
-                crate::trap_resume::binary_worker_resume_recipe(Ok(vec![0x42; 96])),
-                true,
-            ),
-            (
-                crate::trap_resume::binary_worker_resume_recipe(Err(work_error_to_spec(
-                    WorkError::LowLevel,
-                ))),
-                false,
-            ),
-            (
-                crate::trap_resume::binary_worker_resume_recipe(Err(work_error_to_spec(
-                    WorkError::Allocation,
-                ))),
-                false,
-            ),
-            (
-                crate::trap_resume::binary_worker_resume_recipe(Err(work_error_to_spec(
-                    WorkError::Cancelled,
-                ))),
-                false,
-            ),
-            (
-                crate::trap_resume::binary_worker_resume_recipe(Err(ExceptionSpec::RustPanic)),
-                false,
-            ),
-        ];
-        for (recipe, returns) in rows {
-            let (terminal, return_count, raise_count) = crate::trap_resume::probe_recipe(recipe);
-            assert_eq!(terminal == ResumeContextTerminal::Returned, returns);
-            assert_eq!(return_count, usize::from(returns));
-            assert_eq!(raise_count, usize::from(!returns));
-        }
-    }
-
-    #[test]
-    fn direct_worker_boundary_matches_otp() {
-        assert!(!needs_blocking_worker(100, 64));
-        assert!(needs_blocking_worker(101, 64));
-        assert!(needs_blocking_worker(100, 65));
-    }
 
     #[test]
     fn pinned_otp_eligible_digest_vectors() {

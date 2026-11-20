@@ -1,53 +1,10 @@
-//! The private `crypto:hash_equals_nif/2` binary comparison leaf.
+//! The private `crypto:hash_equals_nif/2` binary comparison helper.
 //!
-//! OTP's public `hash_equals/2` stays in `crypto.beam` and delegates to this
+//! OTP's public `hash_equals/2` stays in `crypto.beam` and delegates to its
 //! NIF stub. The C implementation inspects two binaries, rejects unequal
 //! lengths with `badarg`, then compares every byte with `CRYPTO_memcmp`.
 
 use std::sync::atomic::{Ordering, compiler_fence};
-
-use crate::exception_map::{access_exception, install_exception, projection_exception, raise};
-use dreamvm_bif_traits::{BifArgs, ExceptionSpec, NativeCall, NativeOutcome};
-
-/// Compare exactly two whole binaries without a content-dependent early exit.
-///
-/// `crypto.beam:hash_equals/2` calls this private NIF. A non-binary or a size
-/// mismatch raises `badarg` rather than returning `false`.
-#[dreamvm_bif_macro::bif(
-    module = "crypto",
-    name = "hash_equals_nif",
-    arity = 2,
-    cost = 10,
-    visibility = "private_nif"
-)]
-pub fn bif_hash_equals_nif_2_selected<'call>(
-    call: &mut NativeCall<'call>,
-    args: BifArgs<'call>,
-) -> NativeOutcome<'call> {
-    let equal = match args.with_term_ref_pair(0, 1, |left, right| {
-        left.with_binary_bytes(|first| {
-            right
-                .with_binary_bytes(|second| {
-                    if first.len() != second.len() {
-                        return Err(ExceptionSpec::Badarg);
-                    }
-                    Ok(constant_time_eq(first, second))
-                })
-                .map_err(projection_exception)?
-                .ok_or(ExceptionSpec::Badarg)?
-        })
-        .map_err(projection_exception)?
-        .ok_or(ExceptionSpec::Badarg)?
-    }) {
-        Ok(Ok(equal)) => equal,
-        Ok(Err(exception)) => return raise(call, exception),
-        Err(rejection) => return raise(call, access_exception(rejection)),
-    };
-    match call.return_bool(args, equal) {
-        Ok(outcome) => outcome,
-        Err(rejection) => raise(call, install_exception(rejection)),
-    }
-}
 
 pub(crate) fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
     debug_assert_eq!(left.len(), right.len());

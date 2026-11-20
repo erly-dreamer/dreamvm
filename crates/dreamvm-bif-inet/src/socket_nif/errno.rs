@@ -1,6 +1,6 @@
 //! `errno` names, I/O reasons and the message-flag table.
 
-use super::*;
+use std::io;
 
 // ---------------------------------------------------------------------------
 // Term helpers
@@ -240,9 +240,3 @@ pub(crate) const MSG_FLAG_TABLE: &[(&str, i32)] = &[
     ("trunc", 0),
     ("notification", 0),
 ];
-
-/// Convert a `nix` errno into a `std::io::Error` (companion to `udp.rs`'s
-/// helper of the same purpose; kept local to avoid a cross-module export).
-pub(super) fn nix_io_error(error: nix::errno::Errno) -> io::Error {
-    io::Error::from_raw_os_error(error as i32)
-}

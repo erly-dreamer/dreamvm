@@ -1,21 +1,9 @@
-//! Selected private `crypto:mac_nif/4` behind OTP's `crypto.beam:mac/4`.
-//!
-//! The BEAM wrapper converts the key to a binary and resolves cipher aliases.
-//! The NIF accepts nested iodata for its text and key, then computes HMAC,
-//! CMAC, or Poly1305. OTP moves text above 20,000 bytes to a dirty CPU worker.
+//! Pure MAC calculation helpers behind OTP's `crypto.beam:mac/4`.
 
 use aes::{Aes128, Aes192, Aes256};
 use blake2::{Blake2b512, Blake2s256};
 use cmac::{Cmac, Mac as CmacTrait};
-use dreamvm_bif_traits::{
-    BifArgAccessRejection, BifArgs, ExceptionSpec, NativeCall, NativeCallInstallRejection,
-    NativeOutcome,
-};
 use dreamvm_resources::CancelToken;
-use dreamvm_resources::native_trap::trap_blocking_resume_future_with;
-#[cfg(feature = "borrow-direct-binary-data")]
-use dreamvm_term::LexicalTermClass;
-use dreamvm_term::RegionSetTermProjectionRejection;
 use hmac::Hmac;
 use md4::Md4;
 use md5::Md5;
@@ -25,219 +13,14 @@ use sha2::{Sha224, Sha256, Sha384, Sha512, Sha512_224, Sha512_256};
 use sha3::{Sha3_224, Sha3_256, Sha3_384, Sha3_512};
 use sm3::Sm3;
 
-const DIRECT_TEXT_MAX: usize = 20_000;
-
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum MacFailure {
     Badarg,
     Error,
-    Allocation,
     Cancelled,
 }
 
-impl From<RegionSetTermProjectionRejection> for MacFailure {
-    fn from(rejection: RegionSetTermProjectionRejection) -> Self {
-        match ExceptionSpec::from(rejection) {
-            ExceptionSpec::SystemLimit => Self::Allocation,
-            _ => Self::Cancelled,
-        }
-    }
-}
-
-impl From<BifArgAccessRejection> for MacFailure {
-    fn from(rejection: BifArgAccessRejection) -> Self {
-        match ExceptionSpec::from(rejection) {
-            ExceptionSpec::SystemLimit => Self::Allocation,
-            _ => Self::Cancelled,
-        }
-    }
-}
-
-impl From<NativeCallInstallRejection> for MacFailure {
-    fn from(rejection: NativeCallInstallRejection) -> Self {
-        match ExceptionSpec::from(rejection) {
-            ExceptionSpec::SystemLimit => Self::Allocation,
-            _ => Self::Cancelled,
-        }
-    }
-}
-
 type MacResult = Result<Vec<u8>, MacFailure>;
-
-fn exception(failure: MacFailure) -> ExceptionSpec {
-    match failure {
-        MacFailure::Badarg => ExceptionSpec::Badarg,
-        MacFailure::Error => ExceptionSpec::ErrorName("error"),
-        MacFailure::Allocation => ExceptionSpec::SystemLimit,
-        MacFailure::Cancelled => ExceptionSpec::RustPanic,
-    }
-}
-
-fn raise<'call>(call: &mut NativeCall<'call>, failure: MacFailure) -> NativeOutcome<'call> {
-    call.raise(exception(failure))
-        .expect("a rejected MAC call leaves its exception terminal available")
-}
-
-fn read_atom(args: BifArgs<'_>, index: usize) -> Result<String, MacFailure> {
-    let atom = args
-        .with_term_ref(index, |value| value.as_atom())??
-        .ok_or(MacFailure::Badarg)?;
-    Ok(atom.as_str().to_owned())
-}
-
-/// Flatten nested iodata with the resident owner's stackless lexical walk.
-/// An integer is valid only as a list head; a binary is valid at any edge.
-fn read_iodata(args: BifArgs<'_>, index: usize) -> Result<Vec<u8>, MacFailure> {
-    args.with_term_ref(index, crate::iodata::copy_iodata::<MacFailure>)?
-}
-
-impl crate::iodata::IodataFailure for MacFailure {
-    fn badarg() -> Self {
-        Self::Badarg
-    }
-    fn allocation() -> Self {
-        Self::Allocation
-    }
-    fn projection(rejection: RegionSetTermProjectionRejection) -> Self {
-        rejection.into()
-    }
-}
-
-#[cfg(feature = "borrow-direct-binary-data")]
-enum MacData {
-    DirectBinary { len: usize },
-    Owned(Vec<u8>),
-}
-
-#[cfg(feature = "borrow-direct-binary-data")]
-impl MacData {
-    fn len(&self) -> usize {
-        match self {
-            Self::DirectBinary { len } => *len,
-            Self::Owned(bytes) => bytes.len(),
-        }
-    }
-}
-
-#[cfg(feature = "borrow-direct-binary-data")]
-fn read_mac_data(args: BifArgs<'_>, index: usize) -> Result<MacData, MacFailure> {
-    let binary_len = args.with_term_ref(index, |value| {
-        if !matches!(value.class()?, LexicalTermClass::Binary { .. }) {
-            return Ok(None);
-        }
-        value.with_binary_bytes(<[u8]>::len)
-    })???;
-    match binary_len {
-        Some(len) if len <= DIRECT_TEXT_MAX => Ok(MacData::DirectBinary { len }),
-        _ => read_iodata(args, index).map(MacData::Owned),
-    }
-}
-
-#[cfg(feature = "borrow-direct-binary-data")]
-fn with_mac_data(
-    args: BifArgs<'_>,
-    index: usize,
-    data: &MacData,
-    read: impl FnOnce(&[u8]) -> MacResult,
-) -> MacResult {
-    match data {
-        MacData::Owned(bytes) => read(bytes),
-        // This branded argument stays immutable through the intervening
-        // argument projections. No source loan spans those projections.
-        MacData::DirectBinary { .. } => args
-            .with_term_ref(index, |value| value.with_binary_bytes(read))???
-            .ok_or(MacFailure::Badarg)?,
-    }
-}
-
-#[cfg(all(test, feature = "borrow-direct-binary-data"))]
-#[test]
-fn direct_mac_data_retains_original_match_context_refusal() {
-    crate::direct_data_test_source::with_match_context(|args| {
-        assert!(matches!(read_iodata(args, 0), Err(MacFailure::Cancelled)));
-        assert!(matches!(read_mac_data(args, 0), Err(MacFailure::Cancelled)));
-    });
-}
-
-fn return_binary<'call>(
-    call: &mut NativeCall<'call>,
-    args: BifArgs<'call>,
-    bytes: Vec<u8>,
-) -> NativeOutcome<'call> {
-    match call.return_binary(args, bytes) {
-        Ok(outcome) => outcome,
-        Err(rejection) => raise(call, rejection.into()),
-    }
-}
-
-#[dreamvm_bif_macro::bif(
-    module = "crypto",
-    name = "mac_nif",
-    arity = 4,
-    cost = 50,
-    visibility = "private_nif"
-)]
-pub fn bif_mac_nif_4_selected<'call>(
-    call: &mut NativeCall<'call>,
-    args: BifArgs<'call>,
-) -> NativeOutcome<'call> {
-    // The NIF checks text before key or algorithms. The public BEAM wrapper
-    // already converted Key0 to binary before reaching this private leaf.
-    #[cfg(not(feature = "borrow-direct-binary-data"))]
-    let data = match read_iodata(args, 3) {
-        Ok(data) if data.len() <= i32::MAX as usize => data,
-        Ok(_) => return raise(call, MacFailure::Badarg),
-        Err(failure) => return raise(call, failure),
-    };
-    #[cfg(feature = "borrow-direct-binary-data")]
-    let data = match read_mac_data(args, 3) {
-        Ok(data) if data.len() <= i32::MAX as usize => data,
-        Ok(_) => return raise(call, MacFailure::Badarg),
-        Err(failure) => return raise(call, failure),
-    };
-    let key = match read_iodata(args, 2) {
-        Ok(key) => key,
-        Err(failure) => return raise(call, failure),
-    };
-    let mac_type = match read_atom(args, 0) {
-        Ok(mac_type) => mac_type,
-        Err(failure) => return raise(call, failure),
-    };
-    let subtype = match mac_type.as_str() {
-        "hmac" | "cmac" => match read_atom(args, 1) {
-            Ok(subtype) => subtype,
-            Err(failure) => return raise(call, failure),
-        },
-        _ => String::new(),
-    };
-    if data.len() <= DIRECT_TEXT_MAX {
-        #[cfg(not(feature = "borrow-direct-binary-data"))]
-        return match compute_mac(&mac_type, &subtype, &key, &data, &CancelToken::never()) {
-            Ok(bytes) => return_binary(call, args, bytes),
-            Err(failure) => raise(call, failure),
-        };
-        #[cfg(feature = "borrow-direct-binary-data")]
-        return match with_mac_data(args, 3, &data, |bytes| {
-            compute_mac(&mac_type, &subtype, &key, bytes, &CancelToken::never())
-        }) {
-            Ok(bytes) => return_binary(call, args, bytes),
-            Err(failure) => raise(call, failure),
-        };
-    }
-    #[cfg(feature = "borrow-direct-binary-data")]
-    let MacData::Owned(data) = data else {
-        unreachable!("direct binary is bounded by the direct threshold")
-    };
-    let work = move |cancel| compute_mac(&mac_type, &subtype, &key, &data, &cancel);
-    match trap_blocking_resume_future_with(
-        work,
-        |result| crate::trap_resume::binary_worker_resume_recipe(result.map_err(exception)),
-        || crate::trap_resume::binary_worker_resume_recipe(Err(exception(MacFailure::Cancelled))),
-    ) {
-        Ok(future) => NativeOutcome::TrapFuture(future),
-        Err(_) => raise(call, MacFailure::Allocation),
-    }
-}
 
 pub(crate) fn compute_mac(
     mac_type: &str,
@@ -398,8 +181,7 @@ mod tests {
     }
 
     #[test]
-    fn direct_worker_threshold_and_digest_errors() {
-        assert_eq!(DIRECT_TEXT_MAX, 20_000);
+    fn digest_errors() {
         assert!(matches!(
             hmac_bytes("sha1", b"k", b"d"),
             Err(MacFailure::Badarg)

@@ -79,104 +79,24 @@
 
 mod backend;
 mod certificate_result;
-
 mod cipher_selected;
 #[doc(hidden)]
 pub mod core_bifs;
 mod der;
-#[cfg(all(test, feature = "borrow-direct-binary-data"))]
-mod direct_data_test_source;
-
-mod exception_map;
-mod exor;
 mod extensions;
-
 mod generate_key;
-
 mod hash_equals;
-
 mod info;
-mod iodata;
-
-mod info_fips;
-
 mod mac;
 mod mldsa;
-
 mod mlkem;
-
-mod mod_exp_selected;
-
 mod pbkdf2;
-
 mod pkey_selected;
-
 mod pki_selected;
-
 mod rand_selected;
-
 mod rsa_crypt_selected;
-
 mod streaming;
-
-mod streaming_selected;
-
 mod supports;
 
-mod trap_resume;
-
-pub use core_bifs::core_bif_link_anchor;
+pub use core_bifs::*;
 pub use pki_selected::decode_otp_certificate_deep_etf;
-
-/// Retain the selected lexical streaming-hash NIF provider in the final binary.
-#[doc(hidden)]
-#[must_use]
-pub fn selected_stateless_bif_link_anchor() -> usize {
-    let providers = [
-        cipher_selected::bif_ng_crypto_init_nif_4_selected_shim as *const (),
-        cipher_selected::bif_ng_crypto_update_nif_2_selected_shim as *const (),
-        cipher_selected::bif_ng_crypto_final_nif_1_selected_shim as *const (),
-        cipher_selected::bif_ng_crypto_get_data_nif_1_selected_shim as *const (),
-        cipher_selected::bif_ng_crypto_one_time_nif_5_selected_shim as *const (),
-        cipher_selected::bif_aead_cipher_nif_7_selected_shim as *const (),
-        cipher_selected::bif_aead_cipher_init_nif_4_selected_shim as *const (),
-        cipher_selected::bif_aead_cipher_nif_4_selected_shim as *const (),
-        streaming_selected::bif_hash_nif_2_selected_shim as *const (),
-        streaming_selected::bif_hash_init_nif_1_selected_shim as *const (),
-        streaming_selected::bif_hash_update_nif_2_selected_shim as *const (),
-        streaming_selected::bif_hash_final_nif_1_selected_shim as *const (),
-        streaming_selected::bif_hash_final_xof_nif_2_selected_shim as *const (),
-        hash_equals::bif_hash_equals_nif_2_selected_shim as *const (),
-        exor::bif_do_exor_2_selected_shim as *const (),
-        info_fips::bif_info_fips_0_selected_shim as *const (),
-        info_fips::bif_enable_fips_mode_nif_1_selected_shim as *const (),
-        info::bif_cipher_info_nif_1_selected_shim as *const (),
-        info::bif_hash_info_1_selected_shim as *const (),
-        rand_selected::bif_strong_rand_bytes_nif_1_selected_shim as *const (),
-        rand_selected::bif_strong_rand_range_nif_1_selected_shim as *const (),
-        rand_selected::bif_rand_uniform_nif_2_selected_shim as *const (),
-        supports::bif_hash_algorithms_0_selected_shim as *const (),
-        supports::bif_pubkey_algorithms_0_selected_shim as *const (),
-        supports::bif_cipher_algorithms_0_selected_shim as *const (),
-        supports::bif_kem_algorithms_nif_0_selected_shim as *const (),
-        supports::bif_mac_algorithms_0_selected_shim as *const (),
-        supports::bif_curve_algorithms_0_selected_shim as *const (),
-        supports::bif_rsa_opts_algorithms_0_selected_shim as *const (),
-        mod_exp_selected::bif_mod_exp_nif_4_selected_shim as *const (),
-        pbkdf2::bif_pbkdf2_hmac_nif_5_selected_shim as *const (),
-        mac::bif_mac_nif_4_selected_shim as *const (),
-        generate_key::bif_rsa_generate_key_nif_2_selected_shim as *const (),
-        generate_key::bif_dh_generate_key_nif_4_selected_shim as *const (),
-        generate_key::bif_dh_compute_key_nif_3_selected_shim as *const (),
-        generate_key::bif_ec_generate_key_nif_2_selected_shim as *const (),
-        generate_key::bif_ecdh_compute_key_nif_3_selected_shim as *const (),
-        generate_key::bif_evp_generate_key_nif_2_selected_shim as *const (),
-        generate_key::bif_evp_compute_key_nif_3_selected_shim as *const (),
-        mlkem::bif_encapsulate_key_nif_2_selected_shim as *const (),
-        mlkem::bif_decapsulate_key_nif_3_selected_shim as *const (),
-        pkey_selected::bif_pkey_sign_nif_5_selected_shim as *const (),
-        pkey_selected::bif_pkey_verify_nif_6_selected_shim as *const (),
-        rsa_crypt_selected::bif_pkey_crypt_nif_6_selected_shim as *const (),
-    ];
-    core::hint::black_box(providers).len()
-}

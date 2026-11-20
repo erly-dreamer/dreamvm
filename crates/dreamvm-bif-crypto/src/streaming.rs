@@ -47,12 +47,8 @@
 //! Length in `hash_final_xof/2` is in BITS (same as `hash_xof/3`).
 //! OTP verified: `len>>3` bytes produced per `EVP_DigestFinalXOF`.
 
-use std::any::Any;
-use std::sync::{Arc, Mutex};
-
 use blake2::{Blake2b512, Blake2s256};
 use digest::Digest;
-use dreamvm_term::{ErasedResource, ResourceRef};
 use md4::Md4;
 use md5::Md5;
 use ripemd::Ripemd160;
@@ -255,11 +251,6 @@ impl<N: digest::generic_array::ArrayLength<u8>> From<digest::generic_array::Gene
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum HashStateFailure {
-    Badarg,
-}
-
 pub(crate) fn new_hash_state(name: &str) -> Option<HashOrXofInner> {
     let state = match name {
         "sha" => HashOrXofInner::Fixed(HashStateInner::Sha1(sha1::Sha1::new())),
@@ -290,59 +281,6 @@ pub(crate) fn new_hash_state(name: &str) -> Option<HashOrXofInner> {
         _ => return None,
     };
     Some(state)
-}
-
-// ---------------------------------------------------------------------------
-// HashStateResource -- implements ErasedResource directly
-// ---------------------------------------------------------------------------
-
-/// The streaming hash state stored as a `Repr::Resource` term.
-///
-/// Implements `ErasedResource` directly so the selected private NIFs can
-/// downcast the resource through the holder's typed projection.
-///
-/// Holds either a fixed-length `HashStateInner` or a XOF `XofStateInner`
-/// so a single resource type covers both `hash_final/1` and `hash_final_xof/2`.
-///
-/// Copy-on-update: selected `hash_update_nif/2` clones the inner state into a
-/// new resource, leaving `self` unchanged.
-pub(crate) struct HashStateResource {
-    state: Mutex<Option<HashOrXofInner>>,
-}
-
-impl HashStateResource {
-    pub(crate) fn new(inner: HashOrXofInner) -> Arc<Self> {
-        Arc::new(Self {
-            state: Mutex::new(Some(inner)),
-        })
-    }
-
-    pub(crate) fn clone_inner(&self) -> Result<HashOrXofInner, HashStateFailure> {
-        let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        guard.as_ref().cloned().ok_or(HashStateFailure::Badarg)
-    }
-
-    /// Produce a `ResourceRef` from this `Arc<HashStateResource>`.
-    pub(crate) fn into_resource_ref(self: Arc<Self>) -> ResourceRef {
-        let erased: Arc<dyn ErasedResource> = self;
-        ResourceRef::from_erased(erased, std::any::type_name::<HashStateResource>())
-    }
-}
-
-impl ErasedResource for HashStateResource {
-    fn is_closed(&self) -> bool {
-        self.state.lock().map(|g| g.is_none()).unwrap_or(true)
-    }
-
-    fn force_close(&self) {
-        if let Ok(mut g) = self.state.lock() {
-            let _ = g.take();
-        }
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
 }
 
 #[cfg(all(test, unix))]

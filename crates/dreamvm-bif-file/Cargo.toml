@@ -8,30 +8,15 @@ license.workspace = true
 description = "Native file and primitive loader operations for DREAM"
 
 [dependencies]
-dreamvm-atom-table = { path = "../dreamvm-atom-table" }
-dreamvm-bif-macro = { path = "../dreamvm-bif-macro" }
-dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }
-dreamvm-bif-inet = { path = "../dreamvm-bif-inet" }
 dreamvm-core-word = { workspace = true }
 dreamvm-core-heap = { workspace = true }
 dreamvm-core-bif = { workspace = true }
-dreamvm-error = { path = "../dreamvm-error" }
-dreamvm-process = { path = "../dreamvm-process" }
 dreamvm-resources = { path = "../dreamvm-resources" }
-dreamvm-term = { path = "../dreamvm-term" }
-chrono = { workspace = true }
 erly-file = { workspace = true }
 erly-file-host-core = { workspace = true }
 erly-symbols = { workspace = true }
 inventory = { workspace = true }
-num-bigint = { workspace = true }
-num-traits = { workspace = true }
 rustix = { workspace = true }
-tokio = { workspace = true }
-tracing = { workspace = true }
-
-[target.'cfg(unix)'.dependencies]
-nix = { version = "=0.31.3", default-features = false, features = ["fs"] }
 
 [dev-dependencies]
 criterion = { workspace = true }

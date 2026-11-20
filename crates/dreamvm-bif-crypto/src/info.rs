@@ -30,11 +30,6 @@
 //!
 //! Raises `error:badarg` for unknown cipher/hash atoms.
 
-use crate::exception_map::{access_exception, install_exception, raise};
-use dreamvm_bif_traits::{BifArgs, ExceptionSpec, NativeCall, NativeOutcome};
-use dreamvm_term::RegionSetTermProjectionRejection;
-use erly_symbols::Atom;
-
 // ---------------------------------------------------------------------------
 // cipher_info table
 // ---------------------------------------------------------------------------
@@ -324,59 +319,6 @@ pub(crate) fn lookup_cipher_info(name: &str) -> Option<CipherInfoEntry> {
     }
 }
 
-/// Native metadata for OTP's `crypto.beam:cipher_info/1` wrapper.
-///
-/// The private NIF accepts provider cipher atoms. OTP's wrapper catches
-/// `badarg` and resolves public aliases through `alias1/2`.
-#[dreamvm_bif_macro::bif(
-    module = "crypto",
-    name = "cipher_info_nif",
-    arity = 1,
-    cost = 2,
-    visibility = "private_nif"
-)]
-pub fn bif_cipher_info_nif_1_selected<'call>(
-    call: &mut NativeCall<'call>,
-    args: BifArgs<'call>,
-) -> NativeOutcome<'call> {
-    let info = match args.with_term_ref(0, |value| {
-        value
-            .as_atom()
-            .map(|atom| atom.and_then(|atom| lookup_cipher_info(atom.as_str())))
-    }) {
-        Ok(Ok(Some(info))) => info,
-        Ok(Ok(None)) => return raise(call, ExceptionSpec::Badarg),
-        Ok(Err(RegionSetTermProjectionRejection::Allocation)) => {
-            return raise(call, ExceptionSpec::SystemLimit);
-        }
-        Ok(Err(_)) => return raise(call, ExceptionSpec::RustPanic),
-        Err(rejection) => return raise(call, access_exception(rejection)),
-    };
-    match call.return_built(args, &[], move |builder| {
-        let block_size = builder.signed_integer(i64::from(info.block_size))?;
-        let iv_length = builder.signed_integer(i64::from(info.iv_length))?;
-        let key_length = builder.signed_integer(i64::from(info.key_length))?;
-        let mode = builder.atom(Atom::known(info.mode))?;
-        let prop_aead = builder.atom(Atom::known(if info.prop_aead { "true" } else { "false" }))?;
-        let type_value = match info.nid {
-            Some(nid) => builder.signed_integer(nid)?,
-            None => builder.atom(Atom::known("undefined"))?,
-        };
-        let map = builder.ordered_atom_map(&[
-            (Atom::known("block_size"), block_size),
-            (Atom::known("iv_length"), iv_length),
-            (Atom::known("key_length"), key_length),
-            (Atom::known("mode"), mode),
-            (Atom::known("prop_aead"), prop_aead),
-            (Atom::known("type"), type_value),
-        ])?;
-        builder.select(map)
-    }) {
-        Ok(outcome) => outcome,
-        Err(rejection) => raise(call, install_exception(rejection)),
-    }
-}
-
 // ---------------------------------------------------------------------------
 // hash_info table
 // ---------------------------------------------------------------------------
@@ -429,43 +371,5 @@ pub(crate) fn lookup_hash_info(name: &str) -> Option<HashInfoEntry> {
         "shake128" => Some(HashInfoEntry::new(0, Some(1100), 168)),
         "shake256" => Some(HashInfoEntry::new(0, Some(1101), 136)),
         _ => None,
-    }
-}
-
-/// Native metadata for OTP's loaded `crypto:hash_info/1` NIF.
-#[dreamvm_bif_macro::bif(module = "crypto", name = "hash_info", arity = 1, cost = 2)]
-pub fn bif_hash_info_1_selected<'call>(
-    call: &mut NativeCall<'call>,
-    args: BifArgs<'call>,
-) -> NativeOutcome<'call> {
-    let info = match args.with_term_ref(0, |value| {
-        value
-            .as_atom()
-            .map(|atom| atom.and_then(|atom| lookup_hash_info(atom.as_str())))
-    }) {
-        Ok(Ok(Some(info))) => info,
-        Ok(Ok(None)) => return raise(call, ExceptionSpec::Badarg),
-        Ok(Err(RegionSetTermProjectionRejection::Allocation)) => {
-            return raise(call, ExceptionSpec::SystemLimit);
-        }
-        Ok(Err(_)) => return raise(call, ExceptionSpec::RustPanic),
-        Err(rejection) => return raise(call, access_exception(rejection)),
-    };
-    match call.return_built(args, &[], move |builder| {
-        let block_size = builder.signed_integer(i64::from(info.block_size))?;
-        let size = builder.signed_integer(i64::from(info.size))?;
-        let type_value = match info.nid {
-            Some(nid) => builder.signed_integer(nid)?,
-            None => builder.atom(Atom::known("undefined"))?,
-        };
-        let map = builder.ordered_atom_map(&[
-            (Atom::known("block_size"), block_size),
-            (Atom::known("size"), size),
-            (Atom::known("type"), type_value),
-        ])?;
-        builder.select(map)
-    }) {
-        Ok(outcome) => outcome,
-        Err(rejection) => raise(call, install_exception(rejection)),
     }
 }

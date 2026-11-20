@@ -10,62 +10,32 @@ description = "Native Erlang TCP, inet, and socket operations for DREAM"
 [features]
 default = []
 test-observability = []
-# Owning normal-library component qualification, without facade forwarding.
 socket-exit-bench = []
-# Private requested-kernel-snapshot candidate; no facade forwarding.
-getopts-requested-kernel = []
 
 [dependencies]
-dreamvm-alloc = { path = "../dreamvm-alloc" }
 dreamvm-core-word = { workspace = true }
 dreamvm-core-heap = { workspace = true }
 dreamvm-core-bif = { workspace = true }
-dreamvm-term = { path = "../dreamvm-term" }
-dreamvm-error = { path = "../dreamvm-error" }
-dreamvm-bif-macro = { path = "../dreamvm-bif-macro" }
-dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }
-dreamvm-resources = { path = "../dreamvm-resources" }
-dreamvm-process = { path = "../dreamvm-process" }
-dreamvm-timer = { path = "../dreamvm-timer" }
 erly-symbols = { workspace = true }
 inventory = { workspace = true }
-tracing = { workspace = true }
-tokio = { workspace = true }
 socket2 = { workspace = true }
-# rustix: safe `sendfile(2)` plus Unix-domain abstract-address bind/connect
-# wrappers for the modern socket host. No unsafe; the transfer mirrors the
-# classic `prim_file:sendfile/8` path in dreamvm-bif-file.
 rustix = { workspace = true }
 num-traits = { workspace = true }
-num-bigint = { workspace = true }
-# libc: for the `{raw, Protocol, OptNum, ValBin}` setsockopt/getsockopt path.
-# The raw 4-tuple option is a direct pass-through to the kernel setsockopt(2)
-# syscall with arbitrary byte payloads; no safe Rust abstraction exists for
-# this (socket2 and rustix only expose typed options). The unsafe code is
-# isolated to the audited modules documented below (ADR 0021 necessary FFI).
+# libc: for the `{raw, Protocol, OptNum, ValBin}` setsockopt/getsockopt path,
+# POSIX resolver/interface APIs, and SCTP option structures (ADR 0021).
 libc = "0.2"
 nix = { version = "0.31", features = ["feature", "net", "uio"] }
 
 [dev-dependencies]
 dreamvm-core-actor = { workspace = true }
-dreamvm-etf = { path = "../dreamvm-etf" }
-dreamvm-gc = { path = "../dreamvm-gc" }
 dreamvm-test-toolchain = { path = "../dreamvm-test-toolchain" }
-tokio = { workspace = true }
-
-[[bench]]
-name = "socket_exit"
-required-features = ["socket-exit-bench"]
-harness = false
 
 # The workspace default is `unsafe_code = "forbid"`. This crate needs a small
-# unsafe in `raw_sockopt.rs`, `getifaddrs.rs`, `net_nif.rs`, `socket_ioctl.rs`,
-# and `sctp_sys.rs` for raw socket options, POSIX
-# resolver/interface APIs, `ioctl(2)` device control, and SCTP control-message
-# and option structures, none of which have safe equivalents.
-# Keep the workspace lint at `deny` and open it only inside those audited
-# modules with `#[allow(unsafe_code)]`. Keep this set in sync with the crate
-# scope doc and `[workspace.lints.rust]` in the root Cargo.toml.
+# unsafe in `raw_sockopt.rs` and `net_nif.rs` for raw socket options and POSIX
+# resolver/interface APIs, neither of which has safe equivalents. Keep the
+# workspace lint at `deny` and open it only inside those audited modules with
+# `#[allow(unsafe_code)]`. Keep this set in sync with the crate scope doc and
+# `[workspace.lints.rust]` in the root Cargo.toml.
 [lints.rust]
 unsafe_code = "deny"
 missing_docs = "warn"
@@ -75,10 +45,6 @@ unexpected_cfgs = { level = "warn", check-cfg = [
     'cfg(loom)',
 ] }
 
-# A `[lints.rust]` table above means this crate does NOT get
-# `[lints] workspace = true` treatment, so `[workspace.lints.clippy]` is
-# never inherited. Replicate the two doc lints here explicitly; keep this
-# block in sync with the root Cargo.toml by hand.
 [lints.clippy]
 missing_errors_doc = "warn"
 missing_panics_doc = "warn"

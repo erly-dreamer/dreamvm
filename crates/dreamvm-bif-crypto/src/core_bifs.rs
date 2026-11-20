@@ -224,7 +224,6 @@ fn raise_cipher<'call>(
     let spec = match failure {
         CipherFailure::Badarg => CompatExceptionSpec::Badarg,
         CipherFailure::Allocation => CompatExceptionSpec::SystemLimit,
-        CipherFailure::Invariant => CompatExceptionSpec::RustPanic,
         CipherFailure::Api {
             file,
             kind,
@@ -1126,7 +1125,6 @@ fn impl_mac_nif<'call>(
         Ok(bytes) => call.return_bytes(&bytes),
         Err(MacFailure::Badarg) => call.raise(CompatExceptionSpec::Badarg),
         Err(MacFailure::Error) => call.raise(CompatExceptionSpec::ErrorName("error")),
-        Err(MacFailure::Allocation) => call.raise(CompatExceptionSpec::SystemLimit),
         Err(MacFailure::Cancelled) => call.raise(CompatExceptionSpec::RustPanic),
     }
 }
@@ -1208,8 +1206,6 @@ fn raise_key_failure<'call>(
         KeyFailure::Badarg => CompatExceptionSpec::Badarg,
         KeyFailure::Notsup => CompatExceptionSpec::ErrorName("notsup"),
         KeyFailure::Error => CompatExceptionSpec::ErrorName("error"),
-        KeyFailure::Allocation => CompatExceptionSpec::SystemLimit,
-        KeyFailure::Cancelled => CompatExceptionSpec::RustPanic,
         KeyFailure::UnknownKeyType => CompatExceptionSpec::CryptoNifError {
             file: "evp.c",
             kind: "badarg",
@@ -1518,8 +1514,6 @@ fn impl_encapsulate_key_nif<'call>(
             b.tuple(&[s, c])
         }),
         Err(KemFailure::Provider) => call.raise(CompatExceptionSpec::ErrorName("error")),
-        Err(KemFailure::Allocation) => call.raise(CompatExceptionSpec::SystemLimit),
-        Err(KemFailure::Cancelled) => call.raise(CompatExceptionSpec::RustPanic),
     }
 }
 
@@ -1543,8 +1537,6 @@ fn impl_decapsulate_key_nif<'call>(
     match decapsulate(variant, &private, &ciphertext) {
         Ok(secret) => call.return_bytes(&secret),
         Err(KemFailure::Provider) => call.raise(CompatExceptionSpec::ErrorName("error")),
-        Err(KemFailure::Allocation) => call.raise(CompatExceptionSpec::SystemLimit),
-        Err(KemFailure::Cancelled) => call.raise(CompatExceptionSpec::RustPanic),
     }
 }
 
@@ -1599,7 +1591,6 @@ fn raise_pkey<'call>(
         PkeyFailure::Notsup => CompatExceptionSpec::ErrorName("notsup"),
         PkeyFailure::Provider => CompatExceptionSpec::ErrorName("error"),
         PkeyFailure::Allocation => CompatExceptionSpec::SystemLimit,
-        PkeyFailure::Cancelled => CompatExceptionSpec::RustPanic,
     };
     call.raise(spec)
 }
@@ -2013,8 +2004,6 @@ fn raise_crypt<'call>(
             message,
         },
         CryptFailure::Notsup => CompatExceptionSpec::ErrorName("notsup"),
-        CryptFailure::Allocation => CompatExceptionSpec::SystemLimit,
-        CryptFailure::Cancelled => CompatExceptionSpec::RustPanic,
     };
     call.raise(spec)
 }
