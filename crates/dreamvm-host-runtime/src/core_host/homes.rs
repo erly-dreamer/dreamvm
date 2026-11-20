@@ -4118,10 +4118,14 @@ fn retain_host_beam_bifs() -> usize {
         + crate::native_children::native_child_bif_link_anchor()
 }
 
+/// An atom, or a 2-tuple of atoms when the second name is present.
+#[cfg(feature = "beam")]
+type AtomOrPair<'a> = (&'a str, Option<&'a str>);
+
 #[cfg(feature = "beam")]
 fn seed_host_persistent_terms(cs: &CodeServer, atoms: &AtomTable) {
     let mut owner = RegionOwner::with_literals(128, 32, Arc::clone(cs.global_literals()));
-    let pairs: [((&str, Option<&str>), (&str, Option<&str>)); 3] = [
+    let pairs: [(AtomOrPair<'_>, AtomOrPair<'_>); 3] = [
         (("kernel", Some("inet_backend")), ("socket", None)),
         (("erl_prim_loader", None), ("efile", Some("undefined"))),
         (("dreamvm_user_io", Some("encoding")), ("unicode", None)),
@@ -4170,20 +4174,10 @@ pub(crate) struct HostBeamSubsystems {
     rustler_lease: Option<Arc<dyn CoreVmRustlerLease>>,
     atoms: Arc<AtomTable>,
     resources: SharedColdResourceTable,
-    ext_hooks: std::sync::RwLock<Option<Arc<dyn dreamvm_core_actor::CoreSubsystemHooks>>>,
 }
 
 #[cfg(feature = "beam")]
 impl HostBeamSubsystems {
-    pub(crate) fn set_ext_hooks(
-        &self,
-        dir: &PidSlotDirectory,
-        hooks: Option<Arc<dyn dreamvm_core_actor::CoreSubsystemHooks>>,
-    ) {
-        *self.ext_hooks.write().unwrap_or_else(|e| e.into_inner()) = hooks;
-        dir.bump_subsystems_epoch();
-    }
-
     fn close_all_on_vm_stop(&self, dir: &PidSlotDirectory) {
         for raw in dir.all_live_pids() {
             let _ = self.ets_registry.notify_owner_exit(raw);
@@ -4216,39 +4210,25 @@ impl HostBeamSubsystems {
             }
         }
     }
-
-    fn with_ext<R>(
-        &self,
-        default: R,
-        f: impl FnOnce(&dyn dreamvm_core_actor::CoreSubsystemHooks) -> R,
-    ) -> R {
-        let guard = self.ext_hooks.read().unwrap_or_else(|e| e.into_inner());
-        match guard.as_deref() {
-            Some(ext) => f(ext),
-            None => default,
-        }
-    }
 }
 
 #[cfg(feature = "beam")]
 impl dreamvm_core_actor::CoreSubsystemHooks for HostBeamSubsystems {
-    fn on_scheduler_thread_start(&self, sched_id: u16) {
+    fn on_scheduler_thread_start(&self, _sched_id: u16) {
         dreamvm_bif_file::core_file::set_thread_core_file_registry(Some(Arc::clone(
             &self.file_registry,
         )));
         dreamvm_bif_inet::core_inet::set_thread_core_socket_registry(Some(Arc::clone(
             &self.socket_registry,
         )));
-        self.with_ext((), |ext| ext.on_scheduler_thread_start(sched_id));
     }
 
-    fn on_scheduler_thread_stop(&self, sched_id: u16) {
-        self.with_ext((), |ext| ext.on_scheduler_thread_stop(sched_id));
+    fn on_scheduler_thread_stop(&self, _sched_id: u16) {
         dreamvm_bif_file::core_file::set_thread_core_file_registry(None);
         dreamvm_bif_inet::core_inet::set_thread_core_socket_registry(None);
     }
 
-    fn on_actor_exit(&self, dead_pid: RawWord, reason_atom: u32, reason: &DetachedTerm) {
+    fn on_actor_exit(&self, dead_pid: RawWord, reason_atom: u32, _reason: &DetachedTerm) {
         let _ = self.ets_registry.notify_owner_exit(dead_pid);
         let _ = self.file_registry.on_process_exit(dead_pid);
         let _ = self.socket_registry.on_process_exit(dead_pid);
@@ -4258,7 +4238,6 @@ impl dreamvm_core_actor::CoreSubsystemHooks for HostBeamSubsystems {
         }
         let _ =
             dreamvm_resources::core_resource::drain_shared_cold_finalizers_caught(&self.resources);
-        self.with_ext((), |ext| ext.on_actor_exit(dead_pid, reason_atom, reason));
     }
 
     fn open_port(
@@ -4525,78 +4504,16 @@ impl dreamvm_core_actor::CoreSubsystemHooks for HostBeamSubsystems {
         let _ = self.socket_registry.demonitor_socket(id, mon_ref_id);
     }
 
-    fn dist_is_alive(&self) -> bool {
-        self.with_ext(false, |ext| ext.dist_is_alive())
-    }
-
-    fn dist_longnames(&self) -> Option<bool> {
-        self.with_ext(None, |ext| ext.dist_longnames())
-    }
-
-    fn dist_get_net_ticktime(&self) -> u64 {
-        self.with_ext(60, |ext| ext.dist_get_net_ticktime())
-    }
-
-    fn dist_set_net_ticktime(&self, secs: u64) -> &'static str {
-        self.with_ext("ignored", |ext| ext.dist_set_net_ticktime(secs))
-    }
-
-    fn dist_nodes(
-        &self,
-        filter_words: Option<&[RawWord]>,
-        atoms: &AtomTable,
-    ) -> Result<Vec<u32>, u32> {
-        self.with_ext(Ok(Vec::new()), |ext| ext.dist_nodes(filter_words, atoms))
-    }
-
-    fn dist_connect_node(&self, node_atom: u32, atoms: &AtomTable) -> Result<u32, u32> {
-        self.with_ext(Ok(atoms.intern("ignored")), |ext| {
-            ext.dist_connect_node(node_atom, atoms)
-        })
-    }
-
-    fn dist_disconnect_node(&self, node_atom: u32, atoms: &AtomTable) -> Result<u32, u32> {
-        self.with_ext(Ok(atoms.intern("ignored")), |ext| {
-            ext.dist_disconnect_node(node_atom, atoms)
-        })
-    }
-
-    fn dist_monitor_nodes(
-        &self,
-        caller_pid: RawWord,
-        flag: bool,
-        opts: &[RawWord],
-        heap: &RegionOwner,
-        atoms: &AtomTable,
-    ) -> Result<(), u32> {
-        self.with_ext(Ok(()), |ext| {
-            ext.dist_monitor_nodes(caller_pid, flag, opts, heap, atoms)
-        })
-    }
-
+    /// A host VM never runs distribution, so OTP's `monitor_node/2,3` raises
+    /// `notalive` (`erts/emulator/beam/dist.c`, `monitor_node`).
     fn dist_monitor_node(
         &self,
-        caller_pid: RawWord,
-        node_atom: u32,
-        flag: bool,
+        _caller_pid: RawWord,
+        _node_atom: u32,
+        _flag: bool,
         atoms: &AtomTable,
     ) -> Result<(), u32> {
-        self.with_ext(Err(atoms.intern("notalive")), |ext| {
-            ext.dist_monitor_node(caller_pid, node_atom, flag, atoms)
-        })
-    }
-
-    fn dist_monitor_node_opts(
-        &self,
-        caller_pid: RawWord,
-        node_atom: u32,
-        flag: bool,
-        allow_passive_connect: bool,
-        atoms: &AtomTable,
-    ) -> Result<(), u32> {
-        self.with_ext(Err(atoms.intern("notalive")), |ext| {
-            ext.dist_monitor_node_opts(caller_pid, node_atom, flag, allow_passive_connect, atoms)
-        })
+        Err(atoms.intern("notalive"))
     }
 }
 
@@ -4908,7 +4825,6 @@ impl CoreVm {
                 rustler_lease: lease.clone(),
                 atoms: Arc::clone(&atoms),
                 resources: (*shared_resources).clone(),
-                ext_hooks: std::sync::RwLock::new(None),
             });
             dir.set_subsystems(Some(
                 Arc::clone(&subsystems) as Arc<dyn dreamvm_core_actor::CoreSubsystemHooks>

@@ -120,7 +120,7 @@ pub enum BootError {
 
     /// Startup reached a BEAM-specific configuration or runtime failure.
     #[error("{0}")]
-    Beam(#[source] BeamBootError),
+    Beam(#[source] Box<BeamBootError>),
 }
 
 impl From<CoreBootError> for BootError {
@@ -130,10 +130,10 @@ impl From<CoreBootError> for BootError {
                 source: SchedulerRuntimeError::InvalidNodeName(name),
             },
             #[cfg(feature = "beam")]
-            CoreBootError::BeamLoad(load_err) => Self::Beam(BeamBootError::application_boot(
-                BootExecError::Script(Box::new(std::io::Error::other(format!(
-                    "failed to load .beam module: {load_err:?}"
-                )))),
+            CoreBootError::BeamLoad(load_err) => Self::Beam(Box::new(
+                BeamBootError::application_boot(BootExecError::Script(Box::new(
+                    std::io::Error::other(format!("failed to load .beam module: {load_err:?}")),
+                ))),
             )),
         }
     }

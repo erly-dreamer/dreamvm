@@ -1515,6 +1515,10 @@ pub struct ServiceSpec {
 pub trait IntoServiceInit<S> {
     /// Converts the initializer's output into the service or its reason term,
     /// encoded against `node`'s VM.
+    ///
+    /// # Errors
+    ///
+    /// Returns the encoded initialization failure reason.
     fn into_service_init(self, node: &Node) -> Result<S, OwnedTerm>;
 }
 
@@ -4290,7 +4294,7 @@ impl Vm {
         let mut child_cleanup = None;
         if let Some(ref policy) = config.child_commands {
             child_cleanup = install_child_commands(config.core.env_store(), policy, false)
-                .map_err(|e| BootError::Beam(BeamBootError::child_commands(e)))?;
+                .map_err(|e| BootError::Beam(Box::new(BeamBootError::child_commands(e))))?;
         }
 
         #[cfg(feature = "beam")]
