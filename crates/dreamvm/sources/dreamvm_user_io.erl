@@ -59,8 +59,6 @@
          ensure_preloaded_processes/0,
          start_erl_prim_loader_sink/0, erl_prim_loader_loop/0,
          start_erts_code_purger/0,
-         start_inet_gethost_native_sink/0, inet_gethost_native_loop/0,
-         start_inet_gethost_native_sup_sink/0, inet_gethost_native_sup_loop/0,
          standard_error_sup_loop/0, standard_error_writer_loop/0,
          loop/2, user_drv_loop/1, init_sink_loop/0, request_stop/2, request_reboot/0,
          host_write/2, project_init_argument/1, project_init_arguments/0,
@@ -387,14 +385,6 @@ ensure_preloaded_processes() ->
         undefined -> _ = start_erts_code_purger(), ok;
         _ -> ok
     end,
-    case whereis(inet_gethost_native) of
-        undefined -> _ = start_inet_gethost_native_sink(), ok;
-        _ -> ok
-    end,
-    case whereis(inet_gethost_native_sup) of
-        undefined -> _ = start_inet_gethost_native_sup_sink(), ok;
-        _ -> ok
-    end,
     ok.
 
 -spec start_erl_prim_loader_sink() -> pid().
@@ -476,26 +466,6 @@ await_registered(Name, Pid) ->
         Pid -> Pid;
         _ -> receive after 1 -> await_registered(Name, Pid) end
     end.
-
--spec start_inet_gethost_native_sink() -> pid().
-start_inet_gethost_native_sink() ->
-    Pid = spawn(?MODULE, inet_gethost_native_loop, []),
-    register(inet_gethost_native, Pid),
-    Pid.
-
--spec inet_gethost_native_loop() -> no_return().
-inet_gethost_native_loop() ->
-    receive _ -> inet_gethost_native_loop() end.
-
--spec start_inet_gethost_native_sup_sink() -> pid().
-start_inet_gethost_native_sup_sink() ->
-    Pid = spawn(?MODULE, inet_gethost_native_sup_loop, []),
-    register(inet_gethost_native_sup, Pid),
-    Pid.
-
--spec inet_gethost_native_sup_loop() -> no_return().
-inet_gethost_native_sup_loop() ->
-    receive _ -> inet_gethost_native_sup_loop() end.
 
 -spec start_init_sink() -> pid().
 start_init_sink() ->

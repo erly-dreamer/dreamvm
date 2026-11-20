@@ -2663,6 +2663,46 @@ pub fn decode_dist_body_to_detached(
     Ok((slab, ctrl, payload))
 }
 
+/// The value of a `FLOAT_EXT` string, by `sys_chars_to_double`'s grammar
+/// (`sys_float.c`): `[+-]digits[.,]digits` with an optional
+/// `[eE][+-]digits` exponent and nothing else. Overflow is an error; underflow
+/// is zero.
+fn float_ext_value(text: &[u8]) -> Option<f64> {
+    let digits = |at: usize| text[at..].iter().take_while(|b| b.is_ascii_digit()).count();
+    let mut at = usize::from(matches!(text.first(), Some(b'+' | b'-')));
+    let int = digits(at);
+    if int == 0 {
+        return None;
+    }
+    at += int;
+    let radix = at;
+    if !matches!(text.get(at), Some(b'.' | b',')) {
+        return None;
+    }
+    at += 1;
+    let frac = digits(at);
+    if frac == 0 {
+        return None;
+    }
+    at += frac;
+    if matches!(text.get(at), Some(b'e' | b'E')) {
+        at += 1;
+        at += usize::from(matches!(text.get(at), Some(b'+' | b'-')));
+        let exp = digits(at);
+        if exp == 0 {
+            return None;
+        }
+        at += exp;
+    }
+    if at != text.len() {
+        return None;
+    }
+    let mut normalized = text.to_vec();
+    normalized[radix] = b'.';
+    let value: f64 = core::str::from_utf8(&normalized).ok()?.parse().ok()?;
+    value.is_finite().then_some(value)
+}
+
 /// The boxed words of a local reference read from the wire.
 ///
 /// A cold handle (a resource or magic reference) encodes as a local
@@ -3562,14 +3602,15 @@ fn decode_term_body_with_arena(
                 Some(arena.alloc_float(f))
             }
             TAG_FLOAT_EXT => {
-                let raw = r.read_slice(31)?;
-                let text = core::str::from_utf8(raw).map_err(|_| EtfDecodeErr::BadArg)?;
-                let trimmed = text.trim_matches(|c: char| c == '\0' || c.is_ascii_whitespace());
-                let f: f64 = trimmed.parse().map_err(|_| EtfDecodeErr::BadArg)?;
-                if !f.is_finite() {
-                    return Err(EtfDecodeErr::BadArg);
-                }
-                Some(arena.alloc_float(f))
+                // OTP reads the field as a C string, through its NUL even when
+                // that lies past the 31 bytes (`sys_chars_to_double`).
+                let text = r.bytes.get(r.pos..).unwrap_or_default();
+                let text = &text[..text
+                    .iter()
+                    .position(|&b| b == 0)
+                    .ok_or(EtfDecodeErr::BadArg)?];
+                r.read_slice(31)?;
+                Some(arena.alloc_float(float_ext_value(text).ok_or(EtfDecodeErr::BadArg)?))
             }
             TAG_SMALL_BIG_EXT | TAG_LARGE_BIG_EXT => {
                 let len = if tag == TAG_SMALL_BIG_EXT {
@@ -5065,8 +5106,28 @@ impl FragmentReassembler {
 }
 
 #[cfg(test)]
-mod cold_handle_wire_tests {
+mod wire_decode_tests {
     use super::*;
+
+    #[test]
+    fn float_ext_strings_follow_otp_grammar() {
+        assert_eq!(float_ext_value(b"3.14"), Some(3.14));
+        assert_eq!(float_ext_value(b"3,14"), Some(3.14));
+        assert_eq!(float_ext_value(b"-1.5e-3"), Some(-1.5e-3));
+        assert_eq!(float_ext_value(b"1.0e-400"), Some(0.0));
+        for rejected in [
+            &b" 3.14"[..],
+            b"3.14 ",
+            b"3e5",
+            b"3.",
+            b".5",
+            b"1.0e999",
+            b"1.0e",
+            b"",
+        ] {
+            assert_eq!(float_ext_value(rejected), None, "{rejected:?}");
+        }
+    }
 
     #[test]
     fn a_cold_handle_reference_decodes_back_to_the_handle() {

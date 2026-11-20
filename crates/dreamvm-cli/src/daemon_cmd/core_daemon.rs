@@ -813,18 +813,50 @@ fn assemble_core_init_args(
     if !root_already_set {
         pairs.insert(0, ("-root".to_owned(), vec![otp_root_str.to_owned()]));
     }
+    // OTP's `erl` script passes `-bindir $ROOTDIR/erts-$VSN/bin`; kernel finds
+    // its port programs there (`inet_gethost_native:do_open_port/2`).
+    let bindir_already_set = pairs
+        .iter()
+        .any(|(name, _)| name.trim_start_matches(['-', '+']) == "bindir");
+    let bindir = std::path::Path::new(otp_root_str)
+        .join(format!("erts-{}", dreamvm_config::PINNED_ERTS_VERSION))
+        .join("bin");
+    if !bindir_already_set && bindir.is_dir() {
+        let after_root = pairs
+            .iter()
+            .position(|(name, _)| name.trim_start_matches(['-', '+']) == "root")
+            .map_or(0, |at| at + 1);
+        pairs.insert(
+            after_root,
+            (
+                "-bindir".to_owned(),
+                vec![bindir.to_string_lossy().into_owned()],
+            ),
+        );
+    }
     let progname_already_set = pairs
         .iter()
         .any(|(name, _)| name.trim_start_matches(['-', '+']) == "progname");
     if !progname_already_set {
-        pairs.insert(1, ("-progname".to_owned(), vec![invoked_program_name()]));
+        let after_bindir = pairs
+            .iter()
+            .position(|(name, _)| name.trim_start_matches(['-', '+']) == "bindir")
+            .map_or(1, |at| at + 1);
+        pairs.insert(
+            after_bindir,
+            ("-progname".to_owned(), vec![invoked_program_name()]),
+        );
     }
     let home_already_set = pairs
         .iter()
         .any(|(name, _)| name.trim_start_matches(['-', '+']) == "home");
     if !home_already_set && let Some(home) = std::env::var_os("HOME") {
+        let after_progname = pairs
+            .iter()
+            .position(|(name, _)| name.trim_start_matches(['-', '+']) == "progname")
+            .map_or(2, |at| at + 1);
         pairs.insert(
-            2,
+            after_progname,
             (
                 "-home".to_owned(),
                 vec![home.to_string_lossy().into_owned()],

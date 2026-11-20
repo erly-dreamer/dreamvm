@@ -810,7 +810,7 @@ impl CoreVm {
     }
 
     /// Starts the primordial `init` relay and preloaded sinks (`erl_prim_loader`,
-    /// `erts_code_purger`, `inet_gethost_native`) without claiming `user`, `standard_error`, or
+    /// `erts_code_purger`) without claiming `user`, `standard_error`, or
     /// `user_drv`, which OTP's `.boot` script (`kernel_sup`) owns.
     ///
     /// # Errors
