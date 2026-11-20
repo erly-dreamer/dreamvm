@@ -92,8 +92,8 @@ struct Count {
 }
 ```
 
-`#[reply(Count)]` is what makes `counter.call_blocking(Increment { by: 42 })`
-return a `Count` and nothing else — the compiler knows the pairing, so there is
+`#[reply(Count)]` is what makes
+`counter.call_blocking(Increment { by: 42 }, timeout)` return a `Count` and nothing else — the compiler knows the pairing, so there is
 no downcast and no runtime type check at the call site.
 
 `#[term(tuple)]` chooses the BEAM representation. A named struct encodes as a
@@ -118,6 +118,35 @@ messages with no OTP envelope — `NoMessage` says this service does not expect
 any.
 
 ```rust
+# use dreamvm_native::prelude::*;
+# #[derive(Clone, Debug, Decode, Encode, Request)]
+# #[term(tuple)]
+# #[reply(Count)]
+# struct Increment { by: u64 }
+# #[derive(Clone, Debug, Decode, Encode, Request)]
+# #[term(tuple)]
+# #[reply(CurrentCount)]
+# struct Get;
+# #[derive(Clone, Debug, Decode, Encode)]
+# #[term(tuple)]
+# struct Add { by: u64 }
+# #[derive(Clone, Debug, Decode, Encode, PartialEq, Eq)]
+# #[term(tuple)]
+# struct CurrentCount { value: u64 }
+# #[derive(Clone, Debug, Decode, Encode, PartialEq, Eq)]
+# #[term(tuple)]
+# struct Count { value: u64 }
+# struct Counter { value: u64 }
+# impl HandleCall<Increment> for Counter {
+#     fn handle_call(&mut self, request: Increment, _: &mut ServiceContext<'_>) -> TypedCallReply<Count, Self> {
+#         TypedCallReply::Reply(Count { value: request.by })
+#     }
+# }
+# impl HandleCall<Get> for Counter {
+#     fn handle_call(&mut self, _: Get, _: &mut ServiceContext<'_>) -> TypedCallReply<CurrentCount, Self> {
+#         TypedCallReply::Reply(CurrentCount { value: self.value })
+#     }
+# }
 impl TypedGenServer for Counter {
     type Calls = calls![Increment, Get];
     type Cast = Add;
@@ -134,6 +163,34 @@ Each call type gets its own `HandleCall` impl, so the reply type is checked per
 request rather than per service:
 
 ```rust
+# use dreamvm_native::prelude::*;
+# #[derive(Clone, Debug, Decode, Encode, Request)]
+# #[term(tuple)]
+# #[reply(Count)]
+# struct Increment { by: u64 }
+# #[derive(Clone, Debug, Decode, Encode, Request)]
+# #[term(tuple)]
+# #[reply(CurrentCount)]
+# struct Get;
+# #[derive(Clone, Debug, Decode, Encode)]
+# #[term(tuple)]
+# struct Add { by: u64 }
+# #[derive(Clone, Debug, Decode, Encode, PartialEq, Eq)]
+# #[term(tuple)]
+# struct CurrentCount { value: u64 }
+# #[derive(Clone, Debug, Decode, Encode, PartialEq, Eq)]
+# #[term(tuple)]
+# struct Count { value: u64 }
+# struct Counter { value: u64 }
+# impl TypedGenServer for Counter {
+#     type Calls = calls![Increment, Get];
+#     type Cast = Add;
+#     type Info = NoMessage;
+#     fn handle_cast(&mut self, message: Add, _: &mut ServiceContext<'_>) -> TypedAction<Self> {
+#         self.value += message.by;
+#         TypedAction::Continue
+#     }
+# }
 impl HandleCall<Increment> for Counter {
     fn handle_call(
         &mut self,
@@ -160,15 +217,53 @@ Handlers take `&mut self`, so the state is plain owned Rust data with no locks
 around it. Only one message is handled at a time, which is what makes that
 safe.
 
-If DREAM cannot retain a selected message because host storage is unavailable,
-the typed service stops with `system_limit` before invoking a channel callback.
-Once a call, cast, or info payload has been selected, its decode-rejection
-callback can inspect the complete original input and codec cause. Typed shape
-mismatches still use the foreign callbacks.
+A call whose request matches none of the listed types stops the service with
+`{bad_call, Request}`, as an Erlang `gen_server` without a matching
+`handle_call` clause crashes. A cast or plain message that does not decode as
+`Cast` or `Info` is dropped.
 
 ## Start the VM and talk to it
 
 ```rust
+# use dreamvm_native::prelude::*;
+# #[derive(Clone, Debug, Decode, Encode, Request)]
+# #[term(tuple)]
+# #[reply(Count)]
+# struct Increment { by: u64 }
+# #[derive(Clone, Debug, Decode, Encode, Request)]
+# #[term(tuple)]
+# #[reply(CurrentCount)]
+# struct Get;
+# #[derive(Clone, Debug, Decode, Encode)]
+# #[term(tuple)]
+# struct Add { by: u64 }
+# #[derive(Clone, Debug, Decode, Encode, PartialEq, Eq)]
+# #[term(tuple)]
+# struct CurrentCount { value: u64 }
+# #[derive(Clone, Debug, Decode, Encode, PartialEq, Eq)]
+# #[term(tuple)]
+# struct Count { value: u64 }
+# struct Counter { value: u64 }
+# impl TypedGenServer for Counter {
+#     type Calls = calls![Increment, Get];
+#     type Cast = Add;
+#     type Info = NoMessage;
+#     fn handle_cast(&mut self, message: Add, _: &mut ServiceContext<'_>) -> TypedAction<Self> {
+#         self.value += message.by;
+#         TypedAction::Continue
+#     }
+# }
+# impl HandleCall<Increment> for Counter {
+#     fn handle_call(&mut self, request: Increment, _: &mut ServiceContext<'_>) -> TypedCallReply<Count, Self> {
+#         self.value += request.by;
+#         TypedCallReply::Reply(Count { value: self.value })
+#     }
+# }
+# impl HandleCall<Get> for Counter {
+#     fn handle_call(&mut self, _: Get, _: &mut ServiceContext<'_>) -> TypedCallReply<CurrentCount, Self> {
+#         TypedCallReply::Reply(CurrentCount { value: self.value })
+#     }
+# }
 use std::time::Duration;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {

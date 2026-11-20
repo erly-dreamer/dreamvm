@@ -46,6 +46,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         VmConfig::new().tokio_handle(tokio::runtime::Handle::current())
     ).await?;
     // ...
+#   let _ = Duration::ZERO;
+#   assert_eq!(vm.stop().await?, ShutdownOutcome::Drained);
+#   Ok(())
 }
 ```
 
@@ -62,7 +65,10 @@ In a full-BEAM build, `VmConfig::new()` starts with an empty code path — the V
 has no opinion about where your modules live. Point it at the libraries you
 need:
 
-```rust
+```rust,no_run
+# use dreamvm_native::prelude::*;
+# let otp_root = std::path::PathBuf::from("/opt/otp");
+# let elixir_root = std::path::PathBuf::from("/opt/elixir");
 let config = VmConfig::new()
     .tokio_handle(tokio::runtime::Handle::current())
     .library_dir(otp_root.join("lib"))
@@ -73,9 +79,11 @@ BEAM code that reads its command line sees the arguments you configure, as if
 the VM had been started with `erl -mode embedded -extra input.csv`:
 
 ```rust
+# use dreamvm_native::prelude::*;
 let config = VmConfig::new()
     .argument(atom("mode"), ["embedded"])
     .plain_arguments(["input.csv"]);
+# let _ = config;
 ```
 
 `init:get_argument(mode)` returns `{ok, [["embedded"]]}`; a repeated flag keeps
@@ -88,6 +96,26 @@ Native-only applications skip this entirely.
 Every operation has both forms. Inside a Tokio task, use the async ones:
 
 ```rust
+# use std::time::Duration;
+# use dreamvm_native::prelude::*;
+# #[derive(Encode, Decode, Request)]
+# #[term(tuple)]
+# #[reply(i64)]
+# struct Multiply { value: i64, by: i64 }
+# struct Multiplier;
+# impl TypedGenServer for Multiplier {
+#     type Calls = Multiply;
+#     type Cast = NoMessage;
+#     type Info = NoMessage;
+# }
+# impl HandleCall<Multiply> for Multiplier {
+#     fn handle_call(&mut self, r: Multiply, _: &mut ServiceContext<'_>) -> TypedCallReply<i64, Self> {
+#         TypedCallReply::Reply(r.value * r.by)
+#     }
+# }
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+# let vm = Vm::start(VmConfig::new()).await?;
 let svc = vm.node()
     .spawn_service(ServiceSpec::typed(|| Multiplier))
     .await?;
@@ -95,6 +123,10 @@ let svc = vm.node()
 let product = svc
     .call(Multiply { value: 6, by: 7 }, Duration::from_secs(1))
     .await?;
+# assert_eq!(product, 42);
+# assert_eq!(vm.stop().await?, ShutdownOutcome::Drained);
+# Ok(())
+# }
 ```
 
 Outside async context — a dedicated thread, or a plain synchronous `main` — use
@@ -105,27 +137,49 @@ mistake to avoid, because it stalls that executor thread.
 
 ## Reuse one BEAM caller
 
-Use `Node::with_process` when an external async Rust request should make
-several calls as one BEAM process. Its body runs on your executor and borrows
-an exclusive `AsyncCtx`; local state and call inputs may borrow non-Send
-values. Calls share the same pid, process dictionary and mailbox. Normal body
-completion closes that caller before returning the result; dropping the scope
-future requests its termination and retires pending work. `Node::eval` remains
-an isolated call with a separate caller. See
-[Borrow an external async process context](../reference/rust-sdk/process-homes.md#borrow-an-external-async-process-context)
-for lifecycle details. For the opposite direction, a BEAM-callable Rust
-function can select an owned BEAM child call and finish in a one-shot Rust
-continuation; see
-[Process-aware native functions](native-functions.md#call-beam-from-a-process-aware-function).
+`Node::with_process` lends a real process to a closure on your own stack, so
+several calls share one pid, mailbox, and process dictionary, as they would
+from one Erlang process. The closure may borrow local, non-`Send` state. The
+process exits when the closure returns, and resources bound to its
+`resource_owner()` run their owner-down cleanup then.
+
+```rust,no_run
+# use std::time::Duration;
+# use dreamvm_native::prelude::*;
+# use dreamvm_native::process::CallError;
+# #[derive(Encode, Decode, Request)]
+# #[term(tuple)]
+# #[reply(i64)]
+# struct Add { left: i64, right: i64 }
+# fn total(node: &Node, calculator: &ProcessHandle) -> Result<i64, Box<dyn std::error::Error>> {
+let timeout = Duration::from_secs(2);
+let total = node.with_process(|ctx| -> Result<i64, CallError> {
+    let first: i64 = ctx.call(calculator, &Add { left: 1, right: 2 }, timeout)?;
+    ctx.call(calculator, &Add { left: first, right: 3 }, timeout)
+})??;
+# Ok(total)
+# }
+```
+
+The scope's `send`, `call`, and `recv_timeout` wait on the calling thread, so
+use `with_process` from an ordinary thread or `tokio::task::spawn_blocking`.
+`Node::eval` is the isolated alternative: each evaluation runs in its own
+short-lived process.
 
 ## Shutdown
 
 ```rust
+# use dreamvm_native::prelude::*;
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+# let vm = Vm::start(VmConfig::new()).await?;
 let shutdown = vm.stop().await?;
 
 if shutdown != ShutdownOutcome::Drained {
     return Err("DREAM stopped without a clean drain".into());
 }
+# Ok(())
+# }
 ```
 
 `stop().await` (or `stop_blocking()`) drains the VM: supervisors stop their

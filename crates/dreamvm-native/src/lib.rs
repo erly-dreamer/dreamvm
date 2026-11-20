@@ -699,6 +699,66 @@ pub mod introspection {
     pub use dreamvm_host_runtime::{IntrospectionError, MemoryStats, ProcessSummary};
 }
 
+/// Compiles the Rust snippets in the SDK reference pages and guides.
+///
+/// Each page becomes one item whose documentation is the page, so rustdoc runs
+/// every `rust` block as a doctest. Filter one page with, for example,
+/// `cargo test -p dreamvm-native --doc doc_pages::RefLifecycle`.
+#[cfg(all(doctest, feature = "beam"))]
+mod doc_pages {
+    macro_rules! page {
+        ($name:ident, $path:literal) => {
+            #[doc = include_str!(concat!("../../../", $path))]
+            pub struct $name;
+        };
+    }
+
+    page!(RefEmbedding, "docs/reference/rust-sdk/embedding.md");
+    page!(
+        RefEnvAndSuspend,
+        "docs/reference/rust-sdk/env-and-suspend.md"
+    );
+    page!(RefImports, "docs/reference/rust-sdk/imports.md");
+    page!(RefLifecycle, "docs/reference/rust-sdk/lifecycle.md");
+    page!(RefMessaging, "docs/reference/rust-sdk/messaging.md");
+    page!(
+        RefNativeFunctions,
+        "docs/reference/rust-sdk/native-functions.md"
+    );
+    page!(RefObservability, "docs/reference/rust-sdk/observability.md");
+    page!(RefProcessHomes, "docs/reference/rust-sdk/process-homes.md");
+    page!(
+        RefTermsAndCodec,
+        "docs/reference/rust-sdk/terms-and-codec.md"
+    );
+    page!(
+        GuideCallingBeamFromRust,
+        "docs/guides/calling-beam-from-rust.md"
+    );
+    page!(
+        GuideCallingRustFromBeam,
+        "docs/guides/calling-rust-from-beam.md"
+    );
+    page!(GuideComingFromRust, "docs/guides/coming-from-rust.md");
+    page!(GuideCookbook, "docs/guides/cookbook.md");
+    page!(GuideEmbedding, "docs/guides/embedding.md");
+    page!(
+        GuideErrorsAndLifecycle,
+        "docs/guides/errors-and-lifecycle.md"
+    );
+    page!(GuideGettingStarted, "docs/guides/getting-started.md");
+    page!(GuideImports, "docs/guides/imports.md");
+    page!(GuideMessagesAndTerms, "docs/guides/messages-and-terms.md");
+    page!(GuideMessaging, "docs/guides/messaging.md");
+    page!(GuideObservability, "docs/guides/observability.md");
+    page!(GuideOtpApplications, "docs/guides/otp-applications.md");
+    page!(GuidePerformance, "docs/guides/performance.md");
+    page!(GuideProcessHomes, "docs/guides/process-homes.md");
+    page!(GuideSharedState, "docs/guides/shared-state.md");
+    page!(GuideSupervision, "docs/guides/supervision.md");
+    page!(GuideTroubleshooting, "docs/guides/troubleshooting.md");
+}
+
 /// The application prelude: `use dreamvm_native::prelude::*;`.
 ///
 /// This is the small common path for defining typed protocols and services,

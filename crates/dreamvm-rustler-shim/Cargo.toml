@@ -28,7 +28,6 @@ serde = { version = "1", optional = true }
 
 [dev-dependencies]
 trybuild = { workspace = true }
-dreamvm-nif = { path = "../dreamvm-nif" }
 dreamvm-core-word = { workspace = true }
 dreamvm-core-heap = { workspace = true }
 dreamvm-core-actor = { workspace = true }

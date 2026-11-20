@@ -76,24 +76,6 @@ and is `#[ignore]`d as known-red: `open_port({spawn, "tcp_inet"}, ..)` runs the
 name as an OS command instead of opening OTP's driver, and `erlang:trace/3`
 rejects ports and `new_ports`. Fix both, then remove the `ignore`.
 
-### SDK reference pages still describe the pre-cutover runtime
-
-Several `docs/reference/rust-sdk/` and `docs/guides/` pages document process,
-call, and apply behavior from the SDK that preceded the core runtime cutover.
-They name items with no current owner: `ProcessCallError`, `ProcessApplyError`,
-`ProcessScopeError`, `ProcessGone`, `apply_fun`, typed-service apply actions,
-`send_owned`, `eval_terms`, `Delivery::NodeUp`/`NodeDown`,
-`Delivery::as_foreign_term`, `Fiber::pg_monitor`, `Fiber::recv_refs`,
-`ProcessBifContext`, `CoreBifEnv::intern_atom`, `VmConfig::start_application`,
-`TypedGenServer::inspect_state`, remote-pid waits, and the async
-`Node::with_process` closure. The heaviest pages are `lifecycle.md`,
-`messaging.md`, `process-homes.md`, `imports.md`, and `native-functions.md`, plus
-the `calling-beam-from-rust`, `calling-rust-from-beam`, `native-functions`,
-`otp-applications`, `troubleshooting`, and `testing-from-rust` guides. Rewrite
-each against `dreamvm-host-runtime` and `dreamvm-fiber` sources, and delete
-claims for capabilities that remain absent. The `dreamvm-native` scope doc
-lists those absences.
-
 <a id="1-the-interop-buildout"></a>
 
 ### Unsettled self-alias ordering needs a focused differential
