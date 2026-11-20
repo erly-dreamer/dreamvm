@@ -24,6 +24,11 @@ pub use dreamvm_core_code::{
     ApplicationBundle, ApplicationBundleError, EmbeddedApplication, EmbeddedArchive,
     EmbeddedFileType, RuntimeArchiveError, RuntimeBundle, RuntimeBundleError, RuntimeProfile,
 };
+#[cfg(feature = "beam")]
+pub use native_children::{
+    CompiledNativeChildRegistration, NativeChildAttachment, PrepareRegisteredServiceFn,
+    VmNativeChildStart, VmNativeChildren, prepare_registered_service,
+};
 pub use scheduler_topology::{MAX_SCHEDULERS, SchedulerTopology, SchedulerTopologyError};
 pub use sdk::{
     AsyncCtx, AutoShutdown, BeamEnvironment, BeamEnvironmentError, CallCons, Child, ChildType,
@@ -36,9 +41,4 @@ pub use sdk::{
     SupervisorChildStatus, SupervisorHandle, SupervisorOperationError, SupervisorSpec,
     SupervisorStartError, SupervisorStrategy, ThreadCtx, TypedAction, TypedCallReply,
     TypedGenServer, Vm, VmConfig, atom, classify_delivery_slab, home,
-};
-#[cfg(feature = "beam")]
-pub use native_children::{
-    CompiledNativeChildRegistration, NativeChildAttachment, PrepareRegisteredServiceFn,
-    VmNativeChildren, prepare_registered_service,
 };

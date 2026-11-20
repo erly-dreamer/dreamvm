@@ -84,6 +84,14 @@ known limitations live in
   peripheral BIFs (`crypto`, `zstd`, `jiffy`, `asn1`, `zlib`, `re`) from the
   transitional `CompatCallFrame` adapter to direct `BifCtx` kernels, and ensure
   long single-turn operations trap cooperatively with bounded per-turn budgets.
+- **BEAM-started native child initialization.** `dreamvm:spawn_native/2,3`
+  runs the registration's `prepare` and the service initializer inside the BIF
+  call, including `ServiceSpec::typed_async` initializers, which currently
+  `block_on` a fresh current-thread runtime. Move that work off the calling
+  scheduler (a trapped BIF completed by a host task) and restore the former
+  term-valued initialization failure reason, which `ServiceSpec` now reports as
+  text. The `native_spawn_contract` fixture's `native_graph_contract/1` is the
+  ready differential for the term-graph and stack-frame shape.
 - **Runtime-boundary audit.** Keep process-home lifecycle, node monitoring,
   timers, calls, replies, and eval behind scheduler-owned effects. In-process
   shutdown deadlines remain cooperative; hard preemption requires an OS process

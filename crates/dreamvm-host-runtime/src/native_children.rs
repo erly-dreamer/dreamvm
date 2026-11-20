@@ -106,13 +106,16 @@ fn registrations() -> &'static HashMap<&'static str, &'static CompiledNativeChil
     &INDEX
 }
 
+/// Builds the service home for a VM-provided type, or `None` for another type.
+pub type VmNativeChildStart = fn(&str, &Arc<AtomTable>) -> Option<Box<dyn ServiceHomeObj>>;
+
 /// Rust children that a VM runtime itself provides to `dreamvm:spawn_native/2,3`.
 #[derive(Clone, Copy)]
 pub struct VmNativeChildren {
     /// Type atom names this runtime provides.
     pub types: &'static [&'static str],
     /// Builds the service home for one of `types`.
-    pub start: fn(&str, &Arc<AtomTable>) -> Option<Box<dyn ServiceHomeObj>>,
+    pub start: VmNativeChildStart,
 }
 
 /// The `Node` that `dreamvm:spawn_native/2,3` starts children on for one VM.
@@ -296,7 +299,8 @@ fn spawn_native<'call>(
     let (Some(type_atom), Some(name_atom)) = (type_raw.as_atom(), name_raw.as_atom()) else {
         return BifRet::err(BifErr::BadArg);
     };
-    let (Some(type_name), Some(name)) = (env.atoms.resolve(type_atom), env.atoms.resolve(name_atom))
+    let (Some(type_name), Some(name)) =
+        (env.atoms.resolve(type_atom), env.atoms.resolve(name_atom))
     else {
         return BifRet::err(BifErr::BadArg);
     };

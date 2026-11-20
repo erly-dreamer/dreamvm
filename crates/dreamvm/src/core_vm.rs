@@ -2269,13 +2269,18 @@ impl dreamvm_core_actor::CoreSubsystemHooks for CoreVmSubsystems {
                 let owner_w = info.connected_owner;
                 let top = heap.young_top;
                 if top + 3 > heap.young.len() {
-                    heap.young.resize((top + 3).next_power_of_two().max(64), RawWord(0));
+                    heap.young
+                        .resize((top + 3).next_power_of_two().max(64), RawWord(0));
                 }
                 heap.young[top] = RawWord::tuple_header(2);
                 heap.young[top + 1] = kw;
                 heap.young[top + 2] = owner_w;
                 heap.young_top = top + 3;
-                w = RawWord::direct(dreamvm_core_word::TAG_TUPLE, dreamvm_core_word::SPACE_YOUNG, top);
+                w = RawWord::direct(
+                    dreamvm_core_word::TAG_TUPLE,
+                    dreamvm_core_word::SPACE_YOUNG,
+                    top,
+                );
             }
             return Ok(w);
         }

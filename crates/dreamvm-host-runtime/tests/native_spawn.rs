@@ -86,9 +86,11 @@ inventory::submit! {
 }
 
 fn boot() -> Vm {
-    Vm::start_blocking(VmConfig::new().with_beam_bytes(
-        dreamvm_test_fixtures::fixture_bytes("native_spawn_contract").to_vec(),
-    ))
+    Vm::start_blocking(
+        VmConfig::new().with_beam_bytes(
+            dreamvm_test_fixtures::fixture_bytes("native_spawn_contract").to_vec(),
+        ),
+    )
     .expect("VM boots with the contract fixture")
 }
 
@@ -112,7 +114,10 @@ fn beam_starts_registered_rust_service_and_observes_start_failures() {
         )
         .expect("contract runs");
     assert!(started, "spawn_native/2 returns {{ok, Pid}}");
-    assert_eq!(constructor_error, (atom("error"), "negative_plan".to_owned()));
+    assert_eq!(
+        constructor_error,
+        (atom("error"), "negative_plan".to_owned())
+    );
     assert_eq!(constructor_cleanup, atom("undefined"));
     assert_eq!(decode_error, (atom("error"), atom("badarg")));
     assert_eq!(decode_cleanup, atom("undefined"));
@@ -136,7 +141,11 @@ fn unknown_native_type_raises_and_registers_nothing() {
     let outcome: Result<Atom, EvalError> = vm.node().eval_blocking(
         "dreamvm",
         "spawn_native",
-        &[atom("no_such_native_type"), atom("init"), atom("no_such_name")],
+        &[
+            atom("no_such_native_type"),
+            atom("init"),
+            atom("no_such_name"),
+        ],
         Duration::from_secs(5),
     );
     // The eval boundary reports only the class and whether the reason is an

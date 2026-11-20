@@ -1378,14 +1378,31 @@ Custom registrar callbacks preserve OTP process identity: `start_link/0` runs
 supervised under `net_sup`, while `register_node/3` executes in the native `net_kernel`
 child via caller apply.
 
-BEAM-triggered compiled Rust child registration uses the VM-installed
-`SelectedNativeChildFactories` capability. `CompiledNativeChildRegistration`
-receives the complete canonical initialization graph outside owner loans and
-returns the existing `PlannedChild`. Its original admission, initialization,
-link and ready receipts remain authoritative. This is Rust host interoperability;
-it does not enable generated AOT or JIT execution. The replaced owning-term
-native spawn host remains deleted. Rust-authored services and process homes
-also start through their `Node` and supervision APIs.
+This crate owns the single `dreamvm:spawn_native/2,3` registration
+(`native_children.rs`). Every VM that runs BEAM code registers one native child
+host, keyed by its atom table, so the BIF reaches the `Node` of the VM that is
+executing it. A BEAM-mode `Vm` registers its own `Node`. A VM whose schedulers
+another runtime owns gets one through `NativeChildAttachment::attach`, which
+builds an attached `CoreVm` over that VM's directory, atoms, node table and
+resources and adds the runtime's own `VmNativeChildren`; `dreamvm-cli` attaches
+its `dreamvm::Vm` with the native `os_mon` workers. Stopping an attached host
+stops only its timers, thread homes and resource owners.
+
+The BIF checks `Name` first and returns `{error, {already_started, Pid}}` when it
+is registered. A VM-provided type starts its service home directly. Otherwise
+the type selects a link-time `CompiledNativeChildRegistration`; its `prepare`
+decodes the argument term into a `ServiceSpec`, which starts under `Name` before
+the call returns. The child links to the caller. A rejected argument returns
+`{error, badarg}`, a panicking registration `{error, {rust_panic, Message}}`, an
+initialization failure `{error, Reason}` with the reason text as a binary, and a
+VM without a host `{error, notsup}`. An unknown type raises
+`error:{unknown_native_type, Type, KnownTypes}`. Two registrations, or a
+registration and a VM-provided type, that claim one type name panic when the
+index is first built. Registration decoding and service initialization run
+inside the BIF call on the calling scheduler, so they must stay short and
+nonblocking; the backlog owns moving them to a host task. This is Rust host interoperability; it
+does not enable generated AOT or JIT execution. Rust-authored services and
+process homes also start through their `Node` and supervision APIs.
 
 ## Ownership and lifecycle invariants
 

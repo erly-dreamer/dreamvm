@@ -41,6 +41,11 @@ dedicated BEAM interpreter stacks).
 - `Vm::park_daemon_until_halt_or_stop` drives long-lived daemon and distributed
   node execution across the configured scheduler worker threads until an explicit
   halt or stop signal arrives.
+- `OS_MON_NATIVE_CHILD_TYPES` and `os_mon_native_child` provide the native
+  `cpu_sup`, `memsup`, and `disksup` workers that `os_mon:init/1` names in its
+  child specifications. `dreamvm:spawn_native/2,3` itself belongs to
+  [`dreamvm-host-runtime`](dreamvm-host-runtime.md); `dreamvm-cli` attaches
+  that host to its `Vm` with these workers.
 
 ## Execution architecture
 

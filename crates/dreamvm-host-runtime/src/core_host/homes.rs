@@ -567,7 +567,8 @@ impl HostTimerService {
         match dest {
             FiberDest::RawPid(raw) => self.dir.is_alive(*raw).then_some(*raw),
             FiberDest::Pid(epid) => {
-                let raw = erly_pid_to_local_raw_word(epid, self.local_node.as_str(), self.creation)?;
+                let raw =
+                    erly_pid_to_local_raw_word(epid, self.local_node.as_str(), self.creation)?;
                 self.dir.is_alive(raw).then_some(raw)
             }
             FiberDest::Named(name) => {
@@ -778,7 +779,9 @@ impl FiberTimerProvider for HostTimerService {
         let Some(entry) = g.active.get(&key) else {
             return Ok(None);
         };
-        Ok(Some(entry.deadline.saturating_duration_since(Instant::now())))
+        Ok(Some(
+            entry.deadline.saturating_duration_since(Instant::now()),
+        ))
     }
 
     fn cancel_timer(&self, timer_ref: &ErlRef) -> Result<Option<Duration>, FiberSendError> {
@@ -793,7 +796,9 @@ impl FiberTimerProvider for HostTimerService {
         let Some(entry) = g.active.remove(&key) else {
             return Ok(None);
         };
-        Ok(Some(entry.deadline.saturating_duration_since(Instant::now())))
+        Ok(Some(
+            entry.deadline.saturating_duration_since(Instant::now()),
+        ))
     }
 }
 
@@ -4349,7 +4354,10 @@ impl dreamvm_core_actor::CoreSubsystemHooks for HostBeamSubsystems {
             let mut cur = RawWord::nil();
             for &b in s.as_bytes().iter().rev() {
                 cur = h
-                    .with_heap_mut(|hm| hm.overflow_mut().alloc_cons(RawWord::small(i64::from(b)), cur))
+                    .with_heap_mut(|hm| {
+                        hm.overflow_mut()
+                            .alloc_cons(RawWord::small(i64::from(b)), cur)
+                    })
                     .map(|(mut w, ov)| {
                         if ov.is_some() {
                             h.collect_minor(core::slice::from_mut(&mut w), ov.as_ref());
@@ -4401,7 +4409,11 @@ impl dreamvm_core_actor::CoreSubsystemHooks for HostBeamSubsystems {
                 }
                 "registered_name" => Ok(RawWord::nil()),
                 "input" => Ok(tup2(heap, "input", RawWord::small(info.input_bytes as i64))),
-                "output" => Ok(tup2(heap, "output", RawWord::small(info.output_bytes as i64))),
+                "output" => Ok(tup2(
+                    heap,
+                    "output",
+                    RawWord::small(info.output_bytes as i64),
+                )),
                 "queue_size" => Ok(tup2(
                     heap,
                     "queue_size",

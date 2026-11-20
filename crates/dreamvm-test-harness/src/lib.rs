@@ -67,9 +67,9 @@ use std::path::Path;
 use std::sync::OnceLock;
 
 #[cfg(feature = "runtime")]
-pub use dreamvm::core_vm::{CoreExecOutcome, CoreVmError};
-#[cfg(feature = "runtime")]
 use dreamvm::core_vm::CoreVm;
+#[cfg(feature = "runtime")]
+pub use dreamvm::core_vm::{CoreExecOutcome, CoreVmError};
 pub use erly_etf::Term;
 /// Structured TOML error returned when an oracle file cannot be decoded.
 pub use toml::de::Error as OracleParseError;
@@ -223,7 +223,10 @@ impl Harness {
         args: &[erly_etf::Term],
     ) -> CallResult {
         CallResult {
-            result: self.vm.borrow_mut().run_scheduled_etf(module, function, args),
+            result: self
+                .vm
+                .borrow_mut()
+                .run_scheduled_etf(module, function, args),
         }
     }
 
