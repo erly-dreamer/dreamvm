@@ -3833,6 +3833,13 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                 let v = pdict_erase_one(env, env.regs[0]);
                 return finish_bif_call_return(env, pc, *reds, v, is_tail, kctx);
             }
+            ("yield", 0) => {
+                // OTP's loader turns a call to `erlang:yield/0` into `i_yield` (`ops.tab`):
+                // it returns `true` and schedules the process out. The `erlang.beam` body
+                // only calls `erlang:yield()` again, so it must never be entered.
+                *reds = 0;
+                return finish_bif_call_return(env, pc, 0, RawWord::atom(ATOM_TRUE), is_tail, kctx);
+            }
             ("garbage_collect", 0) | ("garbage_collect", 1) => {
                 *reds = reds.saturating_sub(1);
                 crate::trace_ops::run_gc_with_trace(env, kctx.as_deref_mut(), true, |e| {

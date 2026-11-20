@@ -7036,6 +7036,10 @@ impl SchedulerShard {
                 if let Some(Some(actor)) = self.slots.get(slot_idx as usize) {
                     self.sync_pid_slot_telemetry(actor, slot_idx);
                 }
+                // A process this turn spawned is runnable from the spawn, as in OTP, so it
+                // queues ahead of the process that yields (`erlang:yield/0`, or a used-up
+                // reduction budget).
+                self.drain_pending_spawns();
                 self.run_queue.push_back(slot_idx);
             }
             TurnOutcomeView::Trap => {
