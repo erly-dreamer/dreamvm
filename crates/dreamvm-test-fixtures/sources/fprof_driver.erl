@@ -10,11 +10,11 @@
 %% linked-in `trace_file_drv` PORT that writes the raw binary trace to disk.
 %% DREAM has the in-VM `trace_ip_drv` (IP tracer) but not the `trace_file_drv`
 %% file-trace driver; that native-driver subsystem is scoped out of the trace
-%% layer (docs/crates/dreamvm-trace.md). The tracer-process path needs only what
+%% layer (docs/crates/dreamvm-core-exec.md). The tracer-process path needs only what
 %% DREAM already supports: `erlang:trace(P, true, [{tracer, Pid}, call,
 %% return_to, ...])` delivery to a designated tracer process + the
 %% `{message,{{cp,{caller}}}}` local match-spec, both of which are differentially
-%% pinned against OTP 29.0.1 by dreamvm-sched/tests/trace_matchspec_oracle.rs.
+%% pinned against OTP by dreamvm-core-jit/tests/trace_oracle_otp29.rs.
 %%
 %% Sequence (OTP fprof.erl, tools-4.2):
 %%   1. fprof:profile([start])        -> spawns the in-VM tracer client process

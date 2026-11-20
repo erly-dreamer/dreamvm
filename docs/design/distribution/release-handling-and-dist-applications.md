@@ -301,7 +301,7 @@ milestone:
 
 - [two-daemon placement](../../../crates/dreamvm-acceptance/tests/r5b_dist_app_placement.rs)
   and [failover and takeover](../../../crates/dreamvm-acceptance/tests/r6_dist_app_failover.rs);
-- [live-frame purge](../../../crates/dreamvm-core-code/src/code_server.rs) across
+- [live-frame purge](../../../crates/dreamvm-core-code/src/lib.rs) across
   2-generation module epochs; and
 - [substrate conformance](../../../crates/dreamvm-core-actor/tests/core_substrate_conformance.rs).
 

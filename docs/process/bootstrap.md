@@ -12,21 +12,20 @@ process, mailbox, supervision, and distribution model. Public documentation
 must describe available behavior accurately.
 
 The [current work](plan.md) and
-[joint runtime delivery plan](../plans/runtime-architecture-ceiling-removal.md)
-give native Rust interop and performance equal shipping priority. Supported
-same-pid homes and process-aware callbacks share the selected process contract;
-broader native execution and attributed costs retain their own acceptance. The
-[plan index](../plans/README.md) routes other active and conditional work.
+[inside-out optimization map](../perf/inside-out-optimization-map.md)
+give native Rust interop and performance equal shipping priority. The seven
+`#![forbid(unsafe_code)]` micro-core crates (`dreamvm-core-word`,
+`dreamvm-core-heap`, `dreamvm-core-bif`, `dreamvm-core-code`,
+`dreamvm-core-actor`, `dreamvm-core-exec`, and `dreamvm-core-jit`, with audited
+executable-page sealing confined to `safe_loader.rs` and allocation accounting
+in `dreamvm-alloc`) own in-VM words, `RegionOwner` heaps, `BifCtx` BIF
+execution, bytecode loading, multi-scheduler `Actor` execution, and
+register-pinned Cranelift JIT compilation. The [plan index](../plans/README.md)
+routes active and conditional work.
 
-The accepted C1/C3 base provides inert execution words, explicit heap and
-Fragment ownership, complete roots, ArrivalIngress, ResidentStore, and
-RunLease. Async, Thread, and Fiber homes support interpreted same-pid calls
-to exported MFAs and owned local or external funs through the resident mailbox. Initial
-targets follow ordinary loading and error-handler rules; embedded runtimes
-require explicit admission. Thread receive and probe retain the original OS
-thread and pool permit. Fiber parks its actual coroutine and boot task under
-complete roots, then resumes on the original scheduler thread; its boot-bank
-storage cost remains open.
+Async, Thread, Fiber, Service, and `Node::with_process` homes execute over the
+unified `Actor` mailbox and `CoreVm` runtime, while `dreamvm-fiber` provides a
+stackful `corosensei` coroutine adapter directly over `CoreFiberCoroutine`.
 
 Typed and raw services use that mailbox and one serialized action loop for
 BEAM calls from call, cast, info and continuation callbacks. Async service

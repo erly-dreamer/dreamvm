@@ -2,34 +2,59 @@
 
 ## Direction
 
-DREAM is completing its v0.8 Rust and BEAM interoperability product. Native Rust
-interop and performance are equal requirements before shipping. Neither waits
-for a separate architecture arc to finish before informing the design.
+DREAM is completing its Wave 6 single-authority cutover onto the seven
+`dreamvm-core-*` runtime crates (`Rust 1.100.0`) before continuing its v0.8
+Rust/BEAM interoperability and inside-out performance program. Native Rust
+interop and performance remain equal shipping requirements under
+[ADR 0058](../decisions/0058-deliver-interop-and-performance-together.md) and
+[ADR 0048](../decisions/0048-direct-runtime-authority-cutovers.md).
+The [plan index](../plans/README.md) routes specialized work; the
+[backlog](backlog.md) owns durable follow-up items.
 
-The [runtime delivery plan](../plans/runtime-architecture-ceiling-removal.md)
-is the primary sequence. It preserves explicit ownership and same-pid process
-semantics while reopening expensive physical and operation choices through
-complete consumers. [ADR 0058](../decisions/0058-deliver-interop-and-performance-together.md)
-records that planning change. The [plan index](../plans/README.md) routes
-specialized work; the [backlog](backlog.md) owns the wider queue.
+## Immediate Wave 6 cutover closure (active priority)
+
+Waves 0 through 5 (micro-core foundation, actor kernel, register-pinned
+Cranelift JIT, peripheral crate re-hosting, and quiet-host paired-slope
+qualification recorded in [status.md](../perf/status.md)) and Wave 6 Phases 6.1
+through 6.3a (`CoreVm` sole CLI/VM engine, all 12 `dreamvm-bif-*` crates,
+`dreamvm-{ets,etf,distribution,port,node,build,boot-image,code-server-cluster,acceptance}`,
+`dreamvm-{resources,nif,rustler-shim,fiber,host-runtime,liveview}`, `xtask`,
+CI, and retired scope documentation) are integrated on `feat/wave6-integrated`
+(paired with `erly` branch `chore/rust-1.100`).
+
+Four concrete steps remain to close Wave 6 and merge to `main`:
+
+1. Finish promoting the clean-slate `dreamvm-native` and `dreamvm-test` facades
+   (zero legacy `RegionSet*`, `DecodeCursor`, or `TermRecipe` shims) and update
+   the 12 standalone `examples/*` crates and 11 `tests/external-consumers/*`
+   fixtures.
+2. Delete the 20 superseded legacy crate directories (`dreamvm-term`,
+   `dreamvm-sched`, `dreamvm-interp`, `dreamvm-process`,
+   `dreamvm-jit-cranelift`, `dreamvm-ir`, `dreamvm-gc`, `dreamvm-code-server`,
+   `dreamvm-node-substrate`, `dreamvm-native-code`, `dreamvm-native-statepoint`,
+   `dreamvm-error`, `dreamvm-bif-traits`, `dreamvm-messaging`, `dreamvm-timer`,
+   `dreamvm-loader`, `dreamvm-persistent-term`, `dreamvm-rust-process`,
+   `dreamvm-atom-table`, and `dreamvm-trace`) and remove them plus unused
+   workspace dependencies from the root `Cargo.toml` (retaining re-hosted
+   `dreamvm-fiber`).
+3. Regenerate `docs/reference/rust-sdk/surface-inventory.md` via
+   `cargo xtask surface-inventory --write` and refresh `Cargo.lock`, the three
+   `dream.build*.lock` files, and standalone example lockfiles.
+4. Run `just gate`, workspace `nextest`, fresh-eyes review, one serialized
+   `just preflight`, and `just acceptance`, then fast-forward `erly` `main` and
+   `dreamvm` `main`.
 
 ## Performance continuation
 
-Performance recovery is active alongside Rust/BEAM composition. The
-[performance plan](../plans/otp-performance-gap-closure.md) orders the work:
-recurring slot/call overhead, occupancy and young-data collection, resident
-footprint, local messaging, profile-directed native coverage, startup, and
-map/literal ownership. Investigate map representation early where it determines
-later bookkeeping; do not make that redesign a prerequisite for ordinary
-occupancy or physical Old preservation.
-
-Correctness investigations address their actual monitor-publication, compiler
-completion, Fiber request and trace boundaries in parallel. A reproduced
-failure blocks the affected candidate, not unrelated work. Typed retained-source
-decoding and cancellable requests have equal shipping priority through the
-[first-class interop design](../plans/first-class-rust-beam-interop.md).
-Qualified local improvements and correctness checks do not establish original
-benchmark recovery or release acceptance.
+Once the single-authority cutover lands on `main`, performance work walks up
+the stack from `Ring 0` (`dreamvm-core-word` and `dreamvm-core-heap`) through
+`Ring 5` (`#[rustler::nif]` and full-stack Elixir/Phoenix) using the tracked
+`Pass 0` through `Pass 3` maturity table and `P1` through `P12` safe-Rust
+root-cause queue in
+[inside-out-optimization-map.md](../perf/inside-out-optimization-map.md). The
+[performance plan](../plans/otp-performance-gap-closure.md) and
+[first-class interop design](../plans/first-class-rust-beam-interop.md) remain
+companion authorities.
 
 ## Runtime delivery
 

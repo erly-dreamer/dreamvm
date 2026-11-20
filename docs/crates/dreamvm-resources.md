@@ -1121,7 +1121,7 @@ terminal generation behavior. Scheduler endpoint close never disposes an open
 process; only process or VM lifecycle authority drops the box. The recovery
 queue is bounded shadow proof machinery, not a production promise that `Drop`
 may allocate or perform an arbitrary fallible send. The named model exercises that bounded protocol. Production remains pinned
-to admission homes as specified by the [scheduler scope](dreamvm-sched.md).
+to admission homes as specified by the [actor scope](dreamvm-core-actor.md).
 
 `b6_resource_contention` is a diagnostic Criterion benchmark for live-count,
 downcast, and owner-registry contention. Use measurements to justify structural
