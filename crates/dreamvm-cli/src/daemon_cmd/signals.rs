@@ -10,14 +10,23 @@ use super::*;
 /// SIGQUIT. Kernel's `erl_signal_handler` turns the handled ones into
 /// `init:stop/0`, `erlang:halt("Received SIGUSR1")`, and `erlang:halt/0`.
 /// SIGINT belongs to the break path; see [`trap_interrupt`].
+///
+/// `dreamvm daemon` leaves SIGUSR1 at `default` instead, so its operator
+/// trap writes a live crashdump; see [`trap_daemon_operator_signals`].
 pub(super) fn set_otp_boot_dispositions(
     owner: &dreamvm_os_signal::OsSignalOwner,
+    daemon: bool,
 ) -> Result<(), DaemonError> {
     use dreamvm_os_signal::{Disposition, OsSignal};
 
+    let usr1 = if daemon {
+        Disposition::Default
+    } else {
+        Disposition::Handle
+    };
     for (signal, disposition) in [
         (OsSignal::Term, Disposition::Handle),
-        (OsSignal::Usr1, Disposition::Handle),
+        (OsSignal::Usr1, usr1),
         (OsSignal::Chld, Disposition::Ignore),
         (OsSignal::Quit, Disposition::Handle),
     ] {
@@ -32,6 +41,116 @@ pub(super) fn set_otp_boot_dispositions(
         }
     }
     Ok(())
+}
+
+/// `dreamvm daemon`'s operator signals, documented in the deployment
+/// reference: SIGUSR1 writes a live crashdump without stopping the VM, SIGHUP
+/// reopens a stderr log file for rotation, and SIGUSR2 is logged and
+/// ignored. Each acts only while the signal's disposition is still
+/// `default`, in place of the default action; once the application sets it
+/// with `os:set_signal/2`, the BEAM disposition decides. The `erl` launchers
+/// install none of these and keep OTP's default actions.
+pub(super) fn trap_daemon_operator_signals(
+    owner: &dreamvm_os_signal::OsSignalOwner,
+    crashdump_path: Option<std::path::PathBuf>,
+    erl_crash_dump_seconds: Option<u64>,
+    crashdump_format: dreamvm_config::CrashdumpFormat,
+) -> Vec<dreamvm_os_signal::SignalTrap> {
+    use dreamvm_os_signal::{Disposition, OsSignal};
+
+    let traps = [
+        owner.trap(OsSignal::Usr1, move |_, disposition| {
+            if disposition == Disposition::Default {
+                tracing::info!("SIGUSR1 received -- writing crashdump (no VM stop)");
+                write_crashdump_now(
+                    "Received SIGUSR1",
+                    None,
+                    crashdump_path.as_deref(),
+                    erl_crash_dump_seconds,
+                    crashdump_format,
+                );
+            }
+        }),
+        owner.trap(OsSignal::Usr2, |_, disposition| {
+            if disposition == Disposition::Default {
+                tracing::info!(
+                    "SIGUSR2 received (heart protocol signal) -- heart is not supported, ignoring"
+                );
+            }
+        }),
+        owner.trap(OsSignal::Hup, |_, disposition| {
+            if disposition == Disposition::Default {
+                reopen_log_on_sighup();
+            }
+        }),
+    ];
+    traps
+        .into_iter()
+        .filter_map(|trap| {
+            trap.map_err(|error| tracing::warn!("daemon signal trap not available: {error}"))
+                .ok()
+        })
+        .collect()
+}
+
+fn reopen_log_on_sighup() {
+    #[cfg(unix)]
+    match reopen_stderr_log_fd() {
+        Ok(true) => tracing::info!(
+            "SIGHUP received -- stderr fd reopened on new log file (rename-and-create logrotate)"
+        ),
+        Ok(false) => {
+            let _ = {
+                use std::io::Write as _;
+                std::io::stderr().flush()
+            };
+            tracing::info!(
+                "SIGHUP received -- stderr flushed; fd reopen skipped \
+                 (fd 2 is not a named file, or not on Linux)"
+            );
+        }
+        Err(e) => {
+            tracing::warn!("SIGHUP received -- stderr fd reopen failed: {e}; continuing on old fd")
+        }
+    }
+}
+
+/// Reopen stderr (fd 2) on the same path it currently points to.
+#[cfg(unix)]
+pub(super) fn reopen_stderr_log_fd() -> std::io::Result<bool> {
+    use rustix::fs::{Mode, OFlags, open};
+    use rustix::stdio::dup2_stderr;
+
+    #[cfg(target_os = "linux")]
+    let log_path = {
+        let link = std::fs::read_link("/proc/self/fd/2")?;
+        if !link.is_absolute() {
+            return Ok(false);
+        }
+        let s = link.to_string_lossy();
+        if s.starts_with("socket:") || s.starts_with("pipe:") || s.starts_with("anon_inode:") {
+            return Ok(false);
+        }
+        link
+    };
+    #[cfg(not(target_os = "linux"))]
+    {
+        return Ok(false);
+    }
+
+    {
+        use std::io::Write as _;
+        let _ = std::io::stderr().flush();
+    }
+
+    let new_fd = open(
+        log_path.as_os_str(),
+        OFlags::WRONLY | OFlags::CREATE | OFlags::APPEND,
+        Mode::from_raw_mode(0o644),
+    )?;
+
+    dup2_stderr(new_fd).map_err(std::io::Error::from)?;
+    Ok(true)
 }
 
 /// Whether a handled SIGTERM that finds no `erl_signal_server` exits the
@@ -62,7 +181,7 @@ pub(super) fn trap_interrupt(
 ) -> Option<dreamvm_os_signal::SignalTrap> {
     let stop_flag = Arc::clone(stop_flag);
     let dir = Arc::downgrade(dir);
-    let trap = owner.trap(dreamvm_os_signal::OsSignal::Int, move |_| {
+    let trap = owner.trap(dreamvm_os_signal::OsSignal::Int, move |_, _| {
         if stop_flag.swap(true, Ordering::AcqRel) {
             daemon_enote!("dreamvm daemon: second shutdown signal -- forcing exit");
             dreamvm_resources::process_exit::exit(130);

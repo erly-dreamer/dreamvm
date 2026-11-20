@@ -106,12 +106,15 @@ mod unix_delivery {
         let (observed, observations) = mpsc::channel();
         let observed = Mutex::new(observed);
         let trap = owner
-            .trap(OsSignal::Usr1, move |signal| {
-                let _ = observed.lock().unwrap().send(signal);
+            .trap(OsSignal::Usr1, move |signal, disposition| {
+                let _ = observed.lock().unwrap().send((signal, disposition));
             })
             .expect("trap");
         signal_hook::low_level::raise(signal_hook::consts::SIGUSR1).expect("raise");
-        assert_eq!(observations.recv_timeout(WAIT), Ok(OsSignal::Usr1));
+        assert_eq!(
+            observations.recv_timeout(WAIT),
+            Ok((OsSignal::Usr1, Disposition::Ignore))
+        );
         assert!(
             deliveries.recv_timeout(QUIET).is_err(),
             "trap does not handle"
@@ -119,7 +122,7 @@ mod unix_delivery {
         drop(trap);
 
         assert!(matches!(
-            owner.trap(OsSignal::Stop, |_| {}),
+            owner.trap(OsSignal::Stop, |_, _| {}),
             Err(SetError::Uncatchable(OsSignal::Stop))
         ));
         owner

@@ -11,7 +11,9 @@
 //!
 //! let owner = claim(|signal| println!("deliver {}", signal.name()))?;
 //! owner.set_disposition(OsSignal::Usr1, Disposition::Handle)?;
-//! let _trap = owner.trap(OsSignal::Term, |_| println!("SIGTERM observed"))?;
+//! let _trap = owner.trap(OsSignal::Term, |_, disposition| {
+//!     println!("SIGTERM observed while set to {disposition:?}");
+//! })?;
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
@@ -26,7 +28,8 @@
 //!
 //! A [trap](OsSignalOwner::trap) lets Rust code observe a signal as well. A
 //! trapped signal is always caught, so it never takes its default action
-//! while a trap is alive.
+//! while a trap is alive; the trap sees the disposition in force and can act
+//! in place of the default action.
 //!
 //! Callbacks run on one dedicated dispatcher thread, never inside the signal
 //! handler. They must return promptly: a callback that blocks delays every
@@ -235,16 +238,17 @@ impl std::fmt::Display for SetError {
 
 impl std::error::Error for SetError {}
 
-type Callback = Arc<dyn Fn(OsSignal) + Send + Sync>;
+type Deliver = Arc<dyn Fn(OsSignal) + Send + Sync>;
+type Observer = Arc<dyn Fn(OsSignal, Disposition) + Send + Sync>;
 
 struct TrapEntry {
     id: u64,
     signal: OsSignal,
-    callback: Callback,
+    observer: Observer,
 }
 
 struct Owner {
-    deliver: Callback,
+    deliver: Deliver,
     dispositions: [AtomicU8; SIGNAL_COUNT],
     traps: Mutex<Vec<TrapEntry>>,
 }
@@ -269,19 +273,20 @@ impl Owner {
 
     #[cfg_attr(not(unix), allow(dead_code))]
     fn dispatch(&self, signal: OsSignal) {
-        if self.disposition(signal) == Disposition::Handle {
+        let disposition = self.disposition(signal);
+        if disposition == Disposition::Handle {
             (self.deliver)(signal);
         }
-        let observers: Vec<Callback> = self
+        let observers: Vec<Observer> = self
             .traps
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .iter()
             .filter(|trap| trap.signal == signal)
-            .map(|trap| Arc::clone(&trap.callback))
+            .map(|trap| Arc::clone(&trap.observer))
             .collect();
         for observer in observers {
-            observer(signal);
+            observer(signal, disposition);
         }
     }
 }
@@ -363,10 +368,12 @@ impl OsSignalOwner {
     }
 
     /// Calls `observer` on the dispatcher thread each time `signal` arrives,
-    /// until the returned [`SignalTrap`] is dropped.
+    /// with the disposition in force, until the returned [`SignalTrap`] is
+    /// dropped.
     ///
-    /// A trapped signal never takes its default action. The disposition
-    /// still decides whether the owner's delivery callback also runs.
+    /// A trapped signal never takes its default action, so an observer that
+    /// sees [`Disposition::Default`] acts in its place. The disposition still
+    /// decides whether the owner's delivery callback also runs.
     ///
     /// # Errors
     ///
@@ -376,14 +383,14 @@ impl OsSignalOwner {
     pub fn trap(
         &self,
         signal: OsSignal,
-        observer: impl Fn(OsSignal) + Send + Sync + 'static,
+        observer: impl Fn(OsSignal, Disposition) + Send + Sync + 'static,
     ) -> Result<SignalTrap, SetError> {
         if signal == OsSignal::Stop {
             return Err(SetError::Uncatchable(signal));
         }
         static NEXT_TRAP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let id = NEXT_TRAP.fetch_add(1, Ordering::Relaxed);
-        let callback: Callback = Arc::new(observer);
+        let observer: Observer = Arc::new(observer);
         apply(&self.owner, signal, |owner| {
             owner
                 .traps
@@ -392,7 +399,7 @@ impl OsSignalOwner {
                 .push(TrapEntry {
                     id,
                     signal,
-                    callback,
+                    observer,
                 });
         })?;
         Ok(SignalTrap {

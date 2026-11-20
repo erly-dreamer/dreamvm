@@ -180,9 +180,23 @@ fn run_core_node_inner(
         assemble_core_init_args(&args, effective_vm_args, &otp_root_str)?;
 
     let tokio_handle = runtime.handle().clone();
-    if let Some(owner) = vm.os_signals() {
-        set_otp_boot_dispositions(owner)?;
-    }
+    let daemon = !launch_state.erlexec_prepared;
+    let _operator_signals = match vm.os_signals() {
+        Some(owner) => {
+            set_otp_boot_dispositions(owner, daemon)?;
+            if daemon {
+                trap_daemon_operator_signals(
+                    owner,
+                    config.crashdump.path.clone(),
+                    config.crashdump.dump_seconds,
+                    config.crashdump.format,
+                )
+            } else {
+                Vec::new()
+            }
+        }
+        None => Vec::new(),
+    };
 
     let mut dist_rt: Option<CoreDistributionRuntime> = None;
     let mut epmd_port_override: Option<u16> = None;
