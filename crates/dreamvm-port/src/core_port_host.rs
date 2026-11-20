@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::io::{ErrorKind, Read, Write};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 #[cfg(unix)]
 use command_fds::{CommandFdExt, FdMapping};
@@ -19,6 +19,7 @@ use std::os::fd::AsFd;
 #[cfg(unix)]
 use std::os::unix::process::ExitStatusExt;
 
+use crate::ram_file::{RamFilePort, RamReply};
 use dreamvm_core_actor::io_port_driver::{
     ActiveMode, DEFAULT_HIGH_WATERMARK, DEFAULT_LOW_WATERMARK, DirectoryIoTrapHost, IoTrapHost,
     PipeDriver, PortAtomIds, PortCmdResult, PortConfig as CoreActorPortConfig, PortDriver,
@@ -263,6 +264,8 @@ pub enum CorePortOpenName {
     Pipe,
     /// Nonblocking simulated TCP socket driver (`tcp_inet`).
     TcpSim(Arc<TcpSocketSimDriver>),
+    /// Linked-in in-memory file driver (`ram_file_drv`), backing `file:open(Data, [ram, ...])`.
+    RamFile,
 }
 
 /// Options governing [`CorePortHost::open_port`] (`open_port/2`).
@@ -718,6 +721,9 @@ pub struct CorePortHost {
     max_buffer_bytes: usize,
     /// Per-live-port framing & delivery metadata keyed by `port_word.0`.
     metas: Arc<Mutex<HashMap<u64, PortRuntimeMeta>>>,
+    /// Live `ram_file_drv` ports keyed by `port_word.0`. The driver owns the state; a dead
+    /// port's weak entry is pruned on the next lookup.
+    ram_files: Mutex<HashMap<u64, Weak<Mutex<RamFilePort>>>>,
 }
 
 impl CorePortHost {
@@ -742,6 +748,7 @@ impl CorePortHost {
             atoms: port_atoms,
             max_buffer_bytes: max_buffer_bytes.max(1),
             metas: Arc::new(Mutex::new(HashMap::new())),
+            ram_files: Mutex::new(HashMap::new()),
         }
     }
 
@@ -827,6 +834,21 @@ impl CorePortHost {
                     self.trap_host.as_ref(),
                 )?;
                 self.record_meta(port, "tcp_inet".to_owned(), None, &opts);
+                Ok(port)
+            }
+            CorePortOpenName::RamFile => {
+                let state = Arc::new(Mutex::new(RamFilePort::new(opts.binary_mode)));
+                let port = self.table.open_port(
+                    sched_home,
+                    owner_pid,
+                    PortDriverKind::Custom(Box::new(RamFileDriver {
+                        state: Arc::clone(&state),
+                    })),
+                    table_cfg,
+                    self.trap_host.as_ref(),
+                )?;
+                self.record_meta(port, "ram_file_drv".to_owned(), None, &opts);
+                lock_poisoned(&self.ram_files).insert(port.0, Arc::downgrade(&state));
                 Ok(port)
             }
             CorePortOpenName::Spawn(cmd_str) => {
@@ -1084,6 +1106,56 @@ impl CorePortHost {
     /// # Errors
     /// Returns [`CorePortErr`] if `port` is invalid/closed or payload exceeds configured packet width.
     pub fn port_command(
+        &self,
+        port: RawWord,
+        caller_pid: RawWord,
+        data: &[u8],
+        flags: u32,
+    ) -> Result<PortCmdResult, CorePortErr> {
+        let result = self.port_command_framed(port, caller_pid, data, flags)?;
+        self.deliver_ram_file_replies(port);
+        Ok(result)
+    }
+
+    /// Delivers the replies a `ram_file_drv` command queued as `{Port, {data, Reply}}`.
+    fn deliver_ram_file_replies(&self, port: RawWord) {
+        let state = {
+            let mut files = lock_poisoned(&self.ram_files);
+            match files.get(&port.0).map(Weak::upgrade) {
+                Some(Some(state)) => state,
+                Some(None) => {
+                    files.remove(&port.0);
+                    return;
+                }
+                None => return,
+            }
+        };
+        let (replies, binary_mode) = {
+            let mut file = lock_poisoned(&state);
+            (file.take_pending(), file.binary_mode)
+        };
+        if replies.is_empty() {
+            return;
+        }
+        let probe = self.table.lookup_probe(port);
+        if !probe.is_alive() {
+            return;
+        }
+        let owner = RawWord(probe.connected_owner);
+        for reply in &replies {
+            deliver_ram_file_reply(
+                &self.trap_host.dir,
+                owner,
+                port,
+                reply,
+                binary_mode,
+                self.atoms.data,
+            );
+        }
+    }
+
+    /// Applies `{packet, 1|2|4}` outbound framing, then writes through the driver.
+    fn port_command_framed(
         &self,
         port: RawWord,
         caller_pid: RawWord,
@@ -1550,6 +1622,114 @@ fn deliver_exit_status(
     );
 }
 
+/// Linked-in `ram_file_drv`: runs each `port_command/2` payload as a driver command.
+///
+/// The replies queue on the shared [`RamFilePort`]; [`CorePortHost::port_command`] delivers
+/// them to the owner right after the command returns.
+struct RamFileDriver {
+    state: Arc<Mutex<RamFilePort>>,
+}
+
+impl PortDriver for RamFileDriver {
+    fn driver_name(&self) -> &'static str {
+        "ram_file_drv"
+    }
+
+    fn try_write_now(&self, data: &[u8]) -> SyncWriteOutcome {
+        lock_poisoned(&self.state).command(data);
+        SyncWriteOutcome::Completed
+    }
+
+    // `ram_file_drv` registers no `control` or `call` callback, so OTP raises `badarg`.
+    fn control(&self, _command: u32, _data: &[u8]) -> Result<Vec<u8>, u32> {
+        Err(1)
+    }
+
+    fn call(&self, _command: u32, _data: &[u8]) -> Result<Vec<u8>, u32> {
+        Err(1)
+    }
+
+    fn close(&self) {}
+}
+
+fn lock_poisoned<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Delivers one `ram_file_drv` reply as `{Port, {data, [Head... | Tail]}}`.
+///
+/// The head bytes are always list elements. The data tail is a binary in binary mode (an
+/// improper list, as `driver_output_binary` builds) and ordinary list elements otherwise.
+fn deliver_ram_file_reply(
+    dir: &PidSlotDirectory,
+    owner: RawWord,
+    port: RawWord,
+    reply: &RamReply,
+    binary_mode: bool,
+    data_atom: u32,
+) {
+    let mut words = Vec::with_capacity_in(reply.head.len() * 2 + 12, OriginAlloc::new());
+    let mut shared_bins = Vec::new_in(OriginAlloc::new());
+    let tail_word = match &reply.binary_tail {
+        None => RawWord::NIL,
+        Some(bytes) if binary_mode => {
+            if bytes.len() <= 64 {
+                let idx = words.len();
+                words.push(RawWord::heap_bin_header(bytes.len()));
+                pack_bytes_le_into_proc_vec(&mut words, bytes);
+                RawWord::direct(TAG_BOXED, SPACE_DETACHED, idx)
+            } else {
+                let bin_id = shared_bins.len() as u64;
+                shared_bins.push(Arc::new(alloc_tracked_bin_box(bytes)));
+                let idx = words.len();
+                words.push(RawWord::refc_bin_header(bytes.len()));
+                words.push(RawWord(bin_id));
+                RawWord::direct(TAG_BOXED, SPACE_DETACHED, idx)
+            }
+        }
+        Some(bytes) => build_byte_list_in_slab(&mut words, bytes),
+    };
+    let head = reply.head.as_slice();
+    let list_word = if head.is_empty() {
+        tail_word
+    } else {
+        let base = words.len();
+        for (i, &b) in head.iter().enumerate() {
+            words.push(RawWord::small(i64::from(b)));
+            let next = if i + 1 < head.len() {
+                RawWord::direct(TAG_CONS, SPACE_DETACHED, base + (i + 1) * 2)
+            } else {
+                tail_word
+            };
+            words.push(next);
+        }
+        RawWord::direct(TAG_CONS, SPACE_DETACHED, base)
+    };
+    let inner_idx = words.len();
+    words.push(RawWord::tuple_header(2));
+    words.push(RawWord::atom(data_atom));
+    words.push(list_word);
+    let inner = RawWord::direct(TAG_TUPLE, SPACE_DETACHED, inner_idx);
+    let outer_idx = words.len();
+    words.push(RawWord::tuple_header(2));
+    words.push(port);
+    words.push(inner);
+    let payload = DetachedTerm::Slab(ProcessSlab {
+        words,
+        shared_bins,
+        root: RawWord::direct(TAG_TUPLE, SPACE_DETACHED, outer_idx),
+    });
+    let _ = dir.send_signal(
+        owner,
+        SignalEnvelope::Message {
+            from: port,
+            payload,
+        },
+    );
+}
+
 fn deliver_port_data_list(
     dir: &PidSlotDirectory,
     owner: RawWord,
@@ -1838,7 +2018,11 @@ pub fn parse_core_open_port_args(
         if saw_argv {
             return Err(CorePortErr::BadArg);
         }
-        CorePortOpenName::Spawn(cmd_str)
+        // A `{spawn, Name}` whose first word names a linked-in driver opens that driver.
+        match cmd_str.split(' ').next() {
+            Some("ram_file_drv") => CorePortOpenName::RamFile,
+            _ => CorePortOpenName::Spawn(cmd_str),
+        }
     } else if kind_atom == port_atoms.spawn_executable {
         CorePortOpenName::SpawnExecutable(cmd_str)
     } else if kind_atom == port_atoms.spawn_driver {
@@ -1847,6 +2031,7 @@ pub fn parse_core_open_port_args(
         }
         match cmd_str.as_str() {
             "pipe_drv" => CorePortOpenName::Pipe,
+            "ram_file_drv" => CorePortOpenName::RamFile,
             "tcp_inet" => CorePortOpenName::TcpSim(Arc::new(TcpSocketSimDriver::new())),
             _ => return Err(CorePortErr::BadArg),
         }
