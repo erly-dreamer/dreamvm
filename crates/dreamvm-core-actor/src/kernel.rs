@@ -558,6 +558,18 @@ pub enum SignalEnvelope {
         requester: RawWord,
         tag: DetachedTerm,
     },
+    /// `process_info/1,2` from another process (`erts_proc_sig_send_process_info_request`):
+    /// the target answers between its turns, in order after the requester's earlier
+    /// signals. `items` is the second argument (unused for arity 1).
+    ProcessInfoRequest {
+        requester: RawWord,
+        items: DetachedTerm,
+        arity: u8,
+    },
+    /// The answer to a [`Self::ProcessInfoRequest`], or `undefined` if the target exited.
+    ProcessInfoReply {
+        result: DetachedTerm,
+    },
     PollHome,
 }
 
@@ -2778,6 +2790,17 @@ impl PidSlotDirectory {
                 SignalEnvelope::DisplayBacktrace { requester, tag } => {
                     self.send_detached_tagged_reply(pid, requester, tag, ATOM_BADARG);
                 }
+                // `process_info` on a process that is gone answers `undefined`.
+                SignalEnvelope::ProcessInfoRequest { requester, .. } => {
+                    let _ = self.send_signal(
+                        requester,
+                        SignalEnvelope::ProcessInfoReply {
+                            result: DetachedTerm::immediate(RawWord::atom(
+                                dreamvm_core_word::ATOM_UNDEFINED,
+                            )),
+                        },
+                    );
+                }
                 // OTP discards messages and data signals sent to an exiting process;
                 // exit, down, unlink and the remaining control signals have no
                 // receiver left to act on. New signal kinds must choose an answer here.
@@ -2793,6 +2816,7 @@ impl PidSlotDirectory {
                 | SignalEnvelope::Exit { .. }
                 | SignalEnvelope::SetGroupLeader { .. }
                 | SignalEnvelope::AliasExit { .. }
+                | SignalEnvelope::ProcessInfoReply { .. }
                 | SignalEnvelope::Suspend(
                     SuspendSignal::Demonitor { .. } | SuspendSignal::SuspendeeGone { .. },
                 )
@@ -3691,6 +3715,34 @@ pub fn fold_signal_into_actor(
             SignalFoldResult::KeepRunning { woke: false }
         }
         SignalEnvelope::Suspend(step) => fold_suspend_signal(actor, step, dir, wheel),
+        SignalEnvelope::ProcessInfoRequest { requester, .. } => {
+            // A scheduler running BEAM code answers before folding. A home without
+            // BEAM process state replies `[]`: the requester reads its published
+            // telemetry instead.
+            let _ = dir.send_signal(
+                requester,
+                SignalEnvelope::ProcessInfoReply {
+                    result: DetachedTerm::immediate(RawWord::nil()),
+                },
+            );
+            SignalFoldResult::KeepRunning { woke: false }
+        }
+        SignalEnvelope::ProcessInfoReply { result } => {
+            let cold = actor
+                .exec
+                .cold_suspended
+                .get_or_insert_with(crate::ColdSuspendedState::new_empty);
+            cold.process_info_wait = None;
+            cold.process_info_reply = Some(result);
+            let woke = matches!(
+                actor.hot.status,
+                ActorStatus::WaitingRecv | ActorStatus::WaitingTimer
+            );
+            if woke {
+                actor.hot.status = ActorStatus::Runnable;
+            }
+            SignalFoldResult::KeepRunning { woke }
+        }
         SignalEnvelope::DisplayBacktrace { requester, tag } => {
             // A scheduler that runs BEAM code renders the dump before folding; a
             // home with no BEAM stack has nothing to print.

@@ -1308,6 +1308,10 @@ pub struct ColdSuspendedState {
     pub prio_monitors: Vec<u64, OriginAlloc<Processes>>,
     /// Dynamic trace sessions tracing this process.
     pub session_tracers: Vec<SessionTracer, OriginAlloc<Processes>>,
+    /// The process whose `process_info` reply this process is parked on.
+    pub process_info_wait: Option<RawWord>,
+    /// That reply, once it arrives, for the re-run call to take.
+    pub process_info_reply: Option<DetachedTerm>,
     /// Suspender side of `suspend_process/1,2`: each suspendee and this process's
     /// outstanding suspend count on it (`ERTS_MON_TYPE_SUSPEND` origin monitors).
     pub suspendees: Vec<(RawWord, u32), OriginAlloc<Processes>>,
@@ -1356,6 +1360,8 @@ impl ColdSuspendedState {
                 prio_links: Vec::new_in(OriginAlloc::new()),
                 prio_monitors: Vec::new_in(OriginAlloc::new()),
                 session_tracers: Vec::new_in(OriginAlloc::new()),
+                process_info_wait: None,
+                process_info_reply: None,
                 suspendees: Vec::new_in(OriginAlloc::new()),
                 suspended_by: Vec::new_in(OriginAlloc::new()),
                 suspend_prior_status: ActorStatus::Runnable,
@@ -2059,13 +2065,15 @@ impl Actor {
     pub fn is_clauseless_beam_wait(&self) -> bool {
         #[cfg(feature = "beam")]
         {
-            if self
-                .exec
-                .cold_suspended
-                .as_ref()
-                .is_some_and(|c| c.hibernated)
-            {
-                return false;
+            if let Some(cold) = self.exec.cold_suspended.as_ref() {
+                // A caller parked on another process's `process_info` reply waits for
+                // that reply only.
+                if cold.process_info_wait.is_some() {
+                    return true;
+                }
+                if cold.hibernated {
+                    return false;
+                }
             }
             let ExecutionHome::Beam(beam) = &self.exec.home else {
                 return false;

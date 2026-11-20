@@ -5042,6 +5042,9 @@ fn eval_process_flag(
     }
 }
 
+/// Trap payload of a process parked on another process's `process_info` reply.
+const PROCESS_INFO_WAIT_TRAP: u64 = u64::from_be_bytes(*b"PINFWAIT");
+
 fn eval_process_info(
     env: &mut InterpTurnEnv<'_, '_>,
     kctx: &mut KernelTurnCtx<'_>,
@@ -5050,7 +5053,7 @@ fn eval_process_info(
     arity: u8,
 ) -> Result<RawWord, Result<usize, TurnOutcome>> {
     let target = env.regs[0];
-    if target.as_pid().is_none() {
+    if target.as_pid().is_none() || env.atoms.is_none() {
         return Err(raise_beam_error(
             env,
             pc,
@@ -5059,18 +5062,96 @@ fn eval_process_info(
             RawWord::atom(ATOM_BADARG),
         ));
     }
-    let Some(atoms) = env.atoms else {
-        return Err(raise_beam_error(
+    if target != env.self_pid {
+        // A re-run call takes the reply its request produced.
+        if let Some(reply) = env
+            .cold_suspended
+            .as_mut()
+            .and_then(|c| c.process_info_reply.take())
+        {
+            let reply_w = reply.materialize_into(env.heap);
+            match tuple2_elements(env.heap, reply_w) {
+                Some([_, result]) => return Ok(result),
+                None if reply_w == RawWord::atom(ATOM_UNDEFINED) => return Ok(reply_w),
+                // A non-BEAM home answers from its published telemetry below.
+                None if reply_w.is_nil() => {}
+                None => {
+                    return Err(raise_beam_error(
+                        env,
+                        pc,
+                        reds,
+                        ATOM_ERROR,
+                        RawWord::atom(ATOM_BADARG),
+                    ));
+                }
+            }
+        } else if !kctx.dir.is_alive(target) {
+            return Ok(RawWord::atom(ATOM_UNDEFINED));
+        } else if kctx
+            .dir
+            .slot_for_pid(target)
+            .is_some_and(|slot| slot.native_state().is_none())
+        {
+            // `process_info_aux` on another process is a signal-ordered request
+            // (`erts_proc_sig_send_process_info_request`): the target answers after
+            // every signal this process sent it earlier. Native processes have no
+            // BEAM state to evaluate and answer from their published telemetry.
+            let cold = ensure_cold_state(env.cold_suspended);
+            if cold.process_info_wait.is_none() {
+                cold.process_info_wait = Some(target);
+                let items = if arity == 2 {
+                    DetachedTerm::from_owner(env.heap, env.regs[1])
+                } else {
+                    DetachedTerm::immediate(RawWord::nil())
+                };
+                kctx.events.push(KernelTurnEvent::TargetRequest {
+                    target,
+                    signal: SignalEnvelope::ProcessInfoRequest {
+                        requester: env.self_pid,
+                        items,
+                        arity,
+                    },
+                    dead_reply: None,
+                });
+            }
+            // Park as a trap so a dynamic `apply` restores its own registers and the
+            // call re-runs to take the reply.
+            *env.pc = pc as u32;
+            *env.reductions_left = reds;
+            return Err(Err(TurnOutcome {
+                kind: dreamvm_core_actor::TurnKind::Trap,
+                payload: PROCESS_INFO_WAIT_TRAP,
+            }));
+        }
+    }
+    let item_w = env.regs[1];
+    match compute_process_info(env, kctx, pc, reds, target, arity, item_w, "running") {
+        Some(result) => Ok(result),
+        None => Err(raise_beam_error(
             env,
             pc,
             reds,
             ATOM_ERROR,
             RawWord::atom(ATOM_BADARG),
-        ));
-    };
-    if target != env.self_pid && !kctx.dir.is_alive(target) {
-        return Ok(RawWord::atom(ATOM_UNDEFINED));
+        )),
     }
+}
+
+/// The `process_info/1,2` result for `target` as seen by the running process, or
+/// `None` for an argument OTP rejects with `badarg`. It never raises, so a target
+/// can evaluate a request against its own state.
+#[allow(clippy::too_many_arguments)]
+fn compute_process_info(
+    env: &mut InterpTurnEnv<'_, '_>,
+    kctx: &mut KernelTurnCtx<'_>,
+    pc: usize,
+    reds: u32,
+    target: RawWord,
+    arity: u8,
+    item_w: RawWord,
+    self_status: &str,
+) -> Option<RawWord> {
+    let atoms = env.atoms?;
     if arity == 1 {
         let keys = [
             "status",
@@ -5084,16 +5165,25 @@ fn eval_process_info(
             let k_atom = atoms.intern(k);
             // The item may collect; keep the list built so far rooted.
             env.saved_words.push(list);
-            let pair = eval_one_process_info_item(env, kctx, pc, reds, target, k_atom, k, true);
+            let pair = eval_one_process_info_item(
+                env,
+                kctx,
+                pc,
+                reds,
+                target,
+                k_atom,
+                k,
+                true,
+                self_status,
+            );
             list = env.saved_words.pop().unwrap_or(RawWord::nil());
             if let Some(pair) = pair {
                 list = alloc_cons_gc(env, pair, list);
             }
         }
-        return Ok(list);
+        return Some(list);
     }
 
-    let item_w = env.regs[1];
     if let Some(item_atom) = item_w.as_atom()
         && let Some(item_str) = atoms.resolve(item_atom)
         && let Some(pair) = eval_one_process_info_item(
@@ -5105,12 +5195,13 @@ fn eval_process_info(
             item_atom,
             item_str.as_str(),
             false,
+            self_status,
         )
     {
-        return Ok(pair);
+        return Some(pair);
     }
     if let Some(dict_pair) = eval_dict_tuple_process_info_item(env, atoms, target, item_w) {
-        return Ok(dict_pair);
+        return Some(dict_pair);
     }
     if let Some(item_list) = unpack_proper_list(env.heap, item_w) {
         // Each item may collect, so the requested items and the pairs built
@@ -5127,17 +5218,21 @@ fn eval_process_info(
             }
             let pair = kw.as_atom().and_then(|ka| {
                 let ks = atoms.resolve(ka)?;
-                eval_one_process_info_item(env, kctx, pc, reds, target, ka, ks.as_str(), true)
+                eval_one_process_info_item(
+                    env,
+                    kctx,
+                    pc,
+                    reds,
+                    target,
+                    ka,
+                    ks.as_str(),
+                    true,
+                    self_status,
+                )
             });
             let Some(pair) = pair else {
                 env.saved_words.truncate(base);
-                return Err(raise_beam_error(
-                    env,
-                    pc,
-                    reds,
-                    ATOM_ERROR,
-                    RawWord::atom(ATOM_BADARG),
-                ));
+                return None;
             };
             env.saved_words.push(pair);
         }
@@ -5147,15 +5242,9 @@ fn eval_process_info(
             list = alloc_cons_gc(env, item, list);
         }
         env.saved_words.truncate(base);
-        return Ok(list);
+        return Some(list);
     }
-    Err(raise_beam_error(
-        env,
-        pc,
-        reds,
-        ATOM_ERROR,
-        RawWord::atom(ATOM_BADARG),
-    ))
+    None
 }
 
 fn eval_dict_tuple_process_info_item(
@@ -5195,6 +5284,7 @@ fn eval_dict_tuple_process_info_item(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 fn eval_one_process_info_item(
     env: &mut InterpTurnEnv<'_, '_>,
     kctx: &mut KernelTurnCtx<'_>,
@@ -5204,6 +5294,7 @@ fn eval_one_process_info_item(
     key_atom: u32,
     key_str: &str,
     in_list: bool,
+    self_status: &str,
 ) -> Option<RawWord> {
     let atoms = env.atoms?;
     if key_str == "registered_name" {
@@ -5357,39 +5448,8 @@ fn eval_one_process_info_item(
                     .and_then(|c| c.error_handler)
                     .unwrap_or_else(|| atoms.intern("error_handler")),
             ),
-            "monitors" => {
-                // `{process, Pid}` and `{port, Port}` for the monitors this process holds.
-                let held: Vec<(u32, RawWord)> = env
-                    .cold_suspended
-                    .as_ref()
-                    .map(|c| {
-                        c.outbound_monitors
-                            .iter()
-                            .filter_map(|&(_, target)| {
-                                if target.as_pid().is_some() {
-                                    Some((ATOM_PROCESS, target))
-                                } else if target.as_port().is_some() {
-                                    Some((atoms.intern("port"), target))
-                                } else {
-                                    None
-                                }
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let base = env.saved_words.len();
-                let mut list = RawWord::nil();
-                for &(kind, target) in held.iter().rev() {
-                    env.saved_words.push(list);
-                    let item = alloc_tuple_gc(env, &[RawWord::atom(kind), target]);
-                    list = env.saved_words.pop().unwrap_or(RawWord::nil());
-                    list = alloc_cons_gc(env, item, list);
-                }
-                env.saved_words.truncate(base);
-                list
-            }
-            "monitored_by" | "suspending" => RawWord::nil(),
-            "status" => RawWord::atom(atoms.intern("running")),
+            "monitors" | "monitored_by" | "suspending" => RawWord::nil(),
+            "status" => RawWord::atom(atoms.intern(self_status)),
             "initial_call" => {
                 if let Some(f) = env.module.function_containing_pc(pc as u32) {
                     alloc_tuple_gc(
@@ -6670,6 +6730,35 @@ impl SchedulerShard {
                     if matches!(sig, SignalEnvelope::DisplayBacktrace { .. }) {
                         display_backtrace_of(actor, &self.code_server, &self.atoms);
                     }
+                    let sig = match sig {
+                        SignalEnvelope::ProcessInfoRequest {
+                            requester,
+                            items,
+                            arity,
+                        } if matches!(actor.exec.home, ExecutionHome::Beam(_)) => {
+                            answer_process_info(
+                                actor,
+                                ProcessInfoAsk {
+                                    requester,
+                                    items,
+                                    arity,
+                                },
+                                ProcessInfoScope {
+                                    xregs: &mut self.xregs,
+                                    fregs: &mut self.fregs,
+                                    code_server: &self.code_server,
+                                    atoms: &self.atoms,
+                                    dir: &self.dir,
+                                    timer_wheel: &mut self.timer_wheel,
+                                    outbox: &mut self.outbox,
+                                    young_cap: self.default_young_cap,
+                                    old_cap: self.default_old_cap,
+                                },
+                            );
+                            continue;
+                        }
+                        other => other,
+                    };
                     if receive_traced {
                         trace_received_signal(actor, &sig, &self.dir, &self.atoms);
                     }
@@ -7113,6 +7202,25 @@ impl SchedulerShard {
                         self.sync_pid_slot_telemetry(actor, slot_idx);
                     }
                     self.load_binary_waiters.push((lbin_mod, slot_idx));
+                } else if outcome.payload == PROCESS_INFO_WAIT_TRAP {
+                    // The reply's fold makes the process runnable again; a reply
+                    // folded already leaves it runnable now.
+                    if let Some(Some(actor)) = self.slots.get_mut(slot_idx as usize) {
+                        let answered = actor
+                            .exec
+                            .cold_suspended
+                            .as_ref()
+                            .is_some_and(|c| c.process_info_reply.is_some());
+                        if answered {
+                            actor.hot.status = ActorStatus::Runnable;
+                            self.run_queue.push_back(slot_idx);
+                        } else {
+                            actor.hot.status = ActorStatus::WaitingRecv;
+                        }
+                    }
+                    if let Some(Some(actor)) = self.slots.get(slot_idx as usize) {
+                        self.sync_pid_slot_telemetry(actor, slot_idx);
+                    }
                 } else if let Some(wait_mod) =
                     dreamvm_core_code::unpack_on_load_trap_payload(outcome.payload)
                     && self.code_server.has_pending_on_load(wait_mod)
@@ -7415,14 +7523,25 @@ impl SchedulerShard {
                     signal,
                     SignalEnvelope::Suspend(SuspendSignal::Monitor { .. })
                 );
-                if !self.route_signal(target, signal)
-                    && let Some(Some(sender)) = self.slots.get_mut(sender_slot as usize)
-                {
-                    if starts_suspend && let Some(cold) = sender.exec.cold_suspended.as_mut() {
-                        cold.suspendees.retain(|&(p, _)| p != target);
+                let asks_process_info =
+                    matches!(signal, SignalEnvelope::ProcessInfoRequest { .. });
+                if !self.route_signal(target, signal) {
+                    if asks_process_info {
+                        // `process_info` on a process that is gone answers `undefined`.
+                        let _ = self.dir.send_signal(
+                            from_pid,
+                            SignalEnvelope::ProcessInfoReply {
+                                result: DetachedTerm::immediate(RawWord::atom(ATOM_UNDEFINED)),
+                            },
+                        );
                     }
-                    if let Some((tag, reply)) = dead_reply {
-                        send_tagged_reply(sender, &self.dir, from_pid, tag, RawWord::atom(reply));
+                    if let Some(Some(sender)) = self.slots.get_mut(sender_slot as usize) {
+                        if starts_suspend && let Some(cold) = sender.exec.cold_suspended.as_mut() {
+                            cold.suspendees.retain(|&(p, _)| p != target);
+                        }
+                        if let Some((tag, reply)) = dead_reply {
+                            send_tagged_reply(sender, &self.dir, from_pid, tag, RawWord::atom(reply));
+                        }
                     }
                 }
             }
@@ -10126,6 +10245,114 @@ fn trace_received_signal(
             },
         );
     }
+}
+
+/// A `process_info` request a target answers between its turns.
+struct ProcessInfoAsk {
+    requester: RawWord,
+    items: DetachedTerm,
+    arity: u8,
+}
+
+/// The scheduler state a target borrows to evaluate a `process_info` request.
+struct ProcessInfoScope<'s> {
+    xregs: &'s mut XRegFile,
+    fregs: &'s mut [f64; NUM_F_REGS],
+    code_server: &'s CodeServer,
+    atoms: &'s AtomTable,
+    dir: &'s PidSlotDirectory,
+    timer_wheel: &'s mut LocalTimerWheel,
+    outbox: &'s mut Vec<OutboundMsg>,
+    young_cap: usize,
+    old_cap: usize,
+}
+
+/// Evaluates another process's `process_info` request against this BEAM process's
+/// own state, as its signal handler does in OTP, and replies `{ok, Result}` or
+/// `badarg`. The process's registers, stack, and position are left as they were.
+fn answer_process_info(actor: &mut Actor, ask: ProcessInfoAsk, scope: ProcessInfoScope<'_>) {
+    let pid = actor.hot.pid;
+    // Between turns the process is not running: report what OTP's signal handler sees.
+    let self_status = match actor.hot.status {
+        ActorStatus::Suspended => "suspended",
+        ActorStatus::WaitingRecv | ActorStatus::WaitingTimer => "waiting",
+        _ => "runnable",
+    };
+    let items_w = ask.items.materialize_into(&mut actor.exec.heap);
+    let ExecutionHome::Beam(beam) = &mut actor.exec.home else {
+        return;
+    };
+    let x_window = scope.xregs.load(&actor.hot.x, &actor.exec.x_ext);
+    let active_mod: &CodeModule = scope
+        .code_server
+        .get_by_id(beam.active_mod_id)
+        .unwrap_or(&beam.module);
+    let mut active_id = beam.active_mod_id;
+    let mut events = Vec::new();
+    let pc = actor.hot.pc as usize;
+    let (reply, x_window) = {
+        let mut env = InterpTurnEnv {
+            self_pid: pid,
+            regs: scope.xregs.regs(),
+            x_window,
+            fregs: scope.fregs,
+            pc: &mut actor.hot.pc,
+            reductions_left: &mut actor.hot.reds,
+            msg_head: &mut actor.hot.msg_head,
+            save_cursor: &mut actor.hot.save_cursor,
+            prio_save_cursor: &mut actor.hot.prio_save_cursor,
+            heap: &mut actor.exec.heap,
+            mailbox: &mut actor.exec.mailbox,
+            cold_suspended: &mut actor.exec.cold_suspended,
+            call_frames: &mut beam.call_frames,
+            catch_frames: &mut beam.catch_frames,
+            saved_words: &mut beam.saved_words,
+            ic_table: &mut beam.ic_table,
+            module: active_mod,
+            active_mod_id: &mut active_id,
+            code_server: Some(scope.code_server),
+            atoms: Some(scope.atoms),
+            timer_wheel: scope.timer_wheel,
+            outbox: scope.outbox,
+        };
+        let mut kctx = KernelTurnCtx {
+            dir: scope.dir,
+            gates: &mut actor.hot.gates,
+            trap_exit: &mut actor.hot.trap_exit,
+            links: &mut actor.exec.links,
+            events: &mut events,
+            terminate_self: None,
+            default_young_cap: scope.young_cap,
+            default_old_cap: scope.old_cap,
+            total_reds_base: actor.hot.total_reds,
+            turn_budget: 0,
+        };
+        let result = compute_process_info(
+            &mut env,
+            &mut kctx,
+            pc,
+            0,
+            pid,
+            ask.arity,
+            items_w,
+            self_status,
+        );
+        let reply = match result {
+            Some(r) => {
+                let tup = alloc_tuple_gc(&mut env, &[RawWord::atom(ATOM_OK), r]);
+                DetachedTerm::from_owner(env.heap, tup)
+            }
+            None => DetachedTerm::immediate(RawWord::atom(ATOM_BADARG)),
+        };
+        (reply, env.x_window)
+    };
+    scope
+        .xregs
+        .save(x_window, &mut actor.hot.x, &mut actor.exec.x_ext);
+    let _ = scope.dir.send_signal(
+        ask.requester,
+        SignalEnvelope::ProcessInfoReply { result: reply },
+    );
 }
 
 /// Writes a scheduled BEAM process's stack dump for `process_display/2`.
