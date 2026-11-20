@@ -145,18 +145,6 @@ pub(crate) fn build_core_vm_configured(
     Ok(vm)
 }
 
-fn default_unicode_io() -> bool {
-    for var in ["LC_ALL", "LC_CTYPE", "LANG"] {
-        if let Ok(val) = std::env::var(var)
-            && !val.is_empty()
-        {
-            let upper = val.to_ascii_uppercase();
-            return upper.contains("UTF-8") || upper.contains("UTF8");
-        }
-    }
-    true
-}
-
 fn parse_schedulers_from_tokens_and_env(tokens: &[String], default_single: bool) -> (usize, usize) {
     let mut s_spec: Option<String> = None;
     let mut i = 0;
@@ -1668,7 +1656,8 @@ fn run_cmd_on_core_vm_inner(
         mode,
         sched_total,
         sched_online,
-        default_unicode_io(),
+        // OTP's printable range is latin1 without `+pc unicode`.
+        false,
         CoreVmLimits::default(),
         std::sync::Arc::new(dreamvm_resources::env_store::EnvStore::from_host()),
     ) {

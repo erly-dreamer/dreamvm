@@ -296,6 +296,12 @@ impl Default for CoreVm {
 }
 
 impl CoreVm {
+    /// The settings, services, accounting, and environment this VM's code reads.
+    #[must_use]
+    pub fn vm_context(&self) -> &Arc<dreamvm_resources::vm_settings::VmContext> {
+        &self.subsystems.vm_context
+    }
+
     /// Creates a new [`CoreVm`] with default configuration and interpreted execution.
     #[must_use]
     pub fn new() -> Self {

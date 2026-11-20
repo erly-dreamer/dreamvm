@@ -11,7 +11,7 @@
 //!   to `{'EXIT', From, Reason}` and `kill -> killed` propagation).
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -987,6 +987,63 @@ pub struct ShardStatistics {
     queued: AtomicU32,
     running: AtomicBool,
     busy_ns: AtomicU64,
+    /// Microstate time in nanoseconds: running process code, collecting
+    /// garbage within a turn, and parked waiting for work.
+    msacc_emulator_ns: AtomicU64,
+    msacc_gc_ns: AtomicU64,
+    msacc_sleep_ns: AtomicU64,
+}
+
+/// Microstate accounting for the process turn running on this thread.
+///
+/// A scheduler arms it at the start of a turn while
+/// `microstate_accounting` is on, and garbage collections inside the turn add
+/// their time, which the turn then counts as `gc` rather than `emulator`.
+pub mod msacc_turn {
+    use std::cell::Cell;
+    use std::time::Duration;
+
+    thread_local! {
+        static ARMED: Cell<bool> = const { Cell::new(false) };
+        static GC_NS: Cell<u64> = const { Cell::new(0) };
+    }
+
+    /// Start a turn, accounting it when `armed`.
+    #[inline]
+    pub fn begin(armed: bool) {
+        ARMED.with(|cell| cell.set(armed));
+        GC_NS.with(|cell| cell.set(0));
+    }
+
+    /// Whether the current turn is accounted.
+    #[inline]
+    #[must_use]
+    pub fn armed() -> bool {
+        ARMED.with(Cell::get)
+    }
+
+    /// Count a garbage collection inside the current turn.
+    pub fn record_gc(elapsed: Duration) {
+        let add = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
+        GC_NS.with(|cell| cell.set(cell.get().saturating_add(add)));
+    }
+
+    /// End the turn, returning its collection time.
+    #[inline]
+    pub fn finish() -> u64 {
+        ARMED.with(|cell| cell.set(false));
+        GC_NS.with(|cell| cell.replace(0))
+    }
+}
+
+/// `VmStatistics::sampling` bit: sample busy time for `scheduler_wall_time`.
+pub const SAMPLE_WALL_TIME: u8 = 1 << 0;
+/// `VmStatistics::sampling` bit: account microstates.
+pub const SAMPLE_MSACC: u8 = 1 << 1;
+
+fn add_ns(counter: &AtomicU64, ns: u64) {
+    let total = counter.load(Ordering::Relaxed);
+    counter.store(total.saturating_add(ns), Ordering::Relaxed);
 }
 
 impl ShardStatistics {
@@ -998,9 +1055,10 @@ impl ShardStatistics {
     }
 
     /// Records a finished turn that consumed `reductions` and left `queued`
-    /// processes waiting; `busy` is its wall time while sampling is on.
+    /// processes waiting. `busy` is its wall time when `sampling` (the
+    /// [`VmStatistics::sampling`] bits read at its start) was non-zero.
     #[inline]
-    pub fn end_turn(&self, reductions: u32, queued: usize, busy: Option<Duration>) {
+    pub fn end_turn(&self, reductions: u32, queued: usize, sampling: u8, busy: Option<Duration>) {
         let total = self.reductions.load(Ordering::Relaxed);
         self.reductions
             .store(total.wrapping_add(u64::from(reductions)), Ordering::Relaxed);
@@ -1009,11 +1067,41 @@ impl ShardStatistics {
         self.queued.store(queued as u32, Ordering::Relaxed);
         self.running.store(false, Ordering::Relaxed);
         if let Some(busy) = busy {
-            let ns = self.busy_ns.load(Ordering::Relaxed);
-            let add = u64::try_from(busy.as_nanos()).unwrap_or(u64::MAX);
-            self.busy_ns
-                .store(ns.saturating_add(add), Ordering::Relaxed);
+            let busy = u64::try_from(busy.as_nanos()).unwrap_or(u64::MAX);
+            if sampling & SAMPLE_WALL_TIME != 0 {
+                add_ns(&self.busy_ns, busy);
+            }
+            if sampling & SAMPLE_MSACC != 0 {
+                let gc = msacc_turn::finish().min(busy);
+                add_ns(&self.msacc_gc_ns, gc);
+                add_ns(&self.msacc_emulator_ns, busy - gc);
+            }
         }
+    }
+
+    /// Records `elapsed` spent parked waiting for work.
+    #[inline]
+    pub fn record_sleep(&self, elapsed: Duration) {
+        add_ns(
+            &self.msacc_sleep_ns,
+            u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX),
+        );
+    }
+
+    /// `(emulator, gc, sleep)` microstate nanoseconds.
+    #[must_use]
+    pub fn msacc_ns(&self) -> (u64, u64, u64) {
+        (
+            self.msacc_emulator_ns.load(Ordering::Relaxed),
+            self.msacc_gc_ns.load(Ordering::Relaxed),
+            self.msacc_sleep_ns.load(Ordering::Relaxed),
+        )
+    }
+
+    fn reset_msacc(&self) {
+        self.msacc_emulator_ns.store(0, Ordering::Relaxed);
+        self.msacc_gc_ns.store(0, Ordering::Relaxed);
+        self.msacc_sleep_ns.store(0, Ordering::Relaxed);
     }
 
     /// Records an empty run queue.
@@ -1066,8 +1154,12 @@ pub struct VmStatistics {
     last_wall_clock_ms: AtomicU64,
     last_runtime_ms: AtomicU64,
     last_reductions: AtomicU64,
-    scheduler_wall_time: AtomicBool,
+    /// [`SAMPLE_WALL_TIME`] | [`SAMPLE_MSACC`]: what schedulers time.
+    sampling: AtomicU8,
     wall_time_since: Mutex<Instant>,
+    /// Accounted wall time before the current enabled period, and the start
+    /// of that period while `microstate_accounting` is on.
+    msacc_window: Mutex<(Duration, Option<Instant>)>,
     io_input_bytes: AtomicU64,
     io_output_bytes: AtomicU64,
 }
@@ -1080,8 +1172,9 @@ impl VmStatistics {
             last_wall_clock_ms: AtomicU64::new(0),
             last_runtime_ms: AtomicU64::new(0),
             last_reductions: AtomicU64::new(0),
-            scheduler_wall_time: AtomicBool::new(false),
+            sampling: AtomicU8::new(0),
             wall_time_since: Mutex::new(now),
+            msacc_window: Mutex::new((Duration::ZERO, None)),
             io_input_bytes: AtomicU64::new(0),
             io_output_bytes: AtomicU64::new(0),
         }
@@ -1127,10 +1220,34 @@ impl VmStatistics {
         (now, now.saturating_sub(last))
     }
 
+    /// What schedulers time, as [`SAMPLE_WALL_TIME`] and [`SAMPLE_MSACC`]
+    /// bits; zero (the default) costs a scheduler this one load per turn.
+    #[inline(always)]
+    pub fn sampling(&self) -> u8 {
+        self.sampling.load(Ordering::Relaxed)
+    }
+
     /// Whether schedulers sample their busy time for `scheduler_wall_time`.
     #[inline(always)]
     pub fn scheduler_wall_time_enabled(&self) -> bool {
-        self.scheduler_wall_time.load(Ordering::Relaxed)
+        self.sampling() & SAMPLE_WALL_TIME != 0
+    }
+
+    /// Whether `microstate_accounting` is on.
+    #[inline(always)]
+    pub fn msacc_enabled(&self) -> bool {
+        self.sampling() & SAMPLE_MSACC != 0
+    }
+
+    /// Wall time accounted for `microstate_accounting`: every enabled period
+    /// since the last reset.
+    pub fn msacc_total_ns(&self) -> u64 {
+        let (before, since) = *self
+            .msacc_window
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let total = before + since.map_or(Duration::ZERO, |start| start.elapsed());
+        u64::try_from(total.as_nanos()).unwrap_or(u64::MAX)
     }
 
     /// Wall time since `scheduler_wall_time` was last turned on.
@@ -1144,6 +1261,19 @@ impl VmStatistics {
 }
 
 impl SchedulerShardDir {
+    /// Park this scheduler for up to `timeout`, counting the wait as `sleep`
+    /// while `msacc` (whether microstate accounting is on) is set.
+    #[inline]
+    pub fn park(&self, timeout: Duration, msacc: bool) {
+        if msacc {
+            let start = Instant::now();
+            self.doorbell.park_timeout(timeout);
+            self.stats.record_sleep(start.elapsed());
+        } else {
+            self.doorbell.park_timeout(timeout);
+        }
+    }
+
     fn new(sched_id: u16, initial_slots: usize) -> Self {
         let mut slots = Vec::with_capacity(initial_slots);
         let mut free_slots = Vec::with_capacity(initial_slots);
@@ -2064,10 +2194,7 @@ impl PidSlotDirectory {
     /// `system_flag(scheduler_wall_time, Enabled)`: returns the previous
     /// value. Turning sampling on restarts every scheduler's measurement.
     pub fn set_scheduler_wall_time(&self, enabled: bool) -> bool {
-        let previous = self
-            .statistics
-            .scheduler_wall_time
-            .swap(enabled, Ordering::AcqRel);
+        let previous = self.set_sampling(SAMPLE_WALL_TIME, enabled);
         if enabled && !previous {
             *self
                 .statistics
@@ -2079,6 +2206,52 @@ impl PidSlotDirectory {
             }
         }
         previous
+    }
+
+    fn set_sampling(&self, bit: u8, enabled: bool) -> bool {
+        let previous = if enabled {
+            self.statistics.sampling.fetch_or(bit, Ordering::AcqRel)
+        } else {
+            self.statistics.sampling.fetch_and(!bit, Ordering::AcqRel)
+        };
+        previous & bit != 0
+    }
+
+    /// `system_flag(microstate_accounting, Enabled)`: returns the previous
+    /// value. Accounting accumulates across enabled periods until reset.
+    pub fn set_microstate_accounting(&self, enabled: bool) -> bool {
+        let mut window = self
+            .statistics
+            .msacc_window
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let previous = self.set_sampling(SAMPLE_MSACC, enabled);
+        match (previous, enabled) {
+            (false, true) => window.1 = Some(Instant::now()),
+            (true, false) => {
+                if let Some(start) = window.1.take() {
+                    window.0 += start.elapsed();
+                }
+            }
+            _ => {}
+        }
+        previous
+    }
+
+    /// `system_flag(microstate_accounting, reset)`: zeroes every counter and
+    /// returns whether accounting is on.
+    pub fn reset_microstate_accounting(&self) -> bool {
+        let mut window = self
+            .statistics
+            .msacc_window
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let enabled = self.statistics.msacc_enabled();
+        *window = (Duration::ZERO, enabled.then(Instant::now));
+        for shard in &self.shards {
+            shard.stats.reset_msacc();
+        }
+        enabled
     }
 
     /// Installs or replaces the VM-wide [`CoreSubsystemHooks`] implementation.

@@ -165,7 +165,9 @@ fn run_core_node_inner(
         scheduler_online = scheduler_total;
     }
 
-    let unicode_io = resolve_core_unicode_io(&args, effective_vm_args);
+    let (vm_flags, _) = parse_effective_vm_flags(&args, effective_vm_args)?;
+    // OTP's printable range is latin1 unless `+pc unicode` (erl_init.c).
+    let unicode_io = vm_flags.printable_range == Some(dreamvm_config::PrintableRange::Unicode);
     let limits = CoreVmLimits {
         process: resolve_process_limit(config.scheduler.max_processes)?,
         atom: resolve_atom_limit(&args, effective_vm_args)?,
@@ -179,6 +181,7 @@ fn run_core_node_inner(
         std::sync::Arc::clone(&environment),
     )
     .map_err(DaemonError::load)?;
+    seed_vm_settings(vm.vm_context().settings(), &vm_flags);
     vm.configure_code_path(code_path.clone());
 
     let (boot_init_flags, final_init_flags, plain_args, peer_cookies, is_hidden, custom_user_mod) =
@@ -186,9 +189,7 @@ fn run_core_node_inner(
 
     let tokio_handle = runtime.handle().clone();
     let daemon = !launch_state.erlexec_prepared;
-    let break_mode = parse_effective_vm_flags(&args, effective_vm_args)?
-        .0
-        .break_mode;
+    let break_mode = vm_flags.break_mode;
     let (_operator_signals, _break_handler) = match vm.os_signals() {
         Some(owner) => {
             set_otp_boot_dispositions(owner, daemon)?;
@@ -693,32 +694,54 @@ fn build_core_daemon_code_path(
     Ok((path, otp_root_str))
 }
 
-fn resolve_core_unicode_io(args: &DaemonArgs, effective_vm_args: Option<&Path>) -> bool {
-    let mut unicode = true;
-    for var in ["LC_ALL", "LC_CTYPE", "LANG"] {
-        if let Ok(val) = std::env::var(var)
-            && !val.is_empty()
-        {
-            let upper = val.to_ascii_uppercase();
-            unicode = upper.contains("UTF-8") || upper.contains("UTF8");
-            break;
-        }
+/// Install the per-VM settings the emulator flags select, as `erl_init.c`
+/// fixes them at boot: `+W` (the `error_logger` warning map),
+/// `+fnl`/`+fnu`/`+fna` with their `w|i|e` mode (filename encoding), and
+/// `+pc` (the printable range the logging formatter honours).
+fn seed_vm_settings(
+    settings: &dreamvm_resources::vm_settings::VmSettings,
+    flags: &dreamvm_config::VmFlags,
+) {
+    use dreamvm_resources::vm_settings::{
+        FilenameWarningMode, NativeNameEncoding, PrintableRange, WarningMapMode,
+    };
+    if let Some(mode) = flags.warning_map {
+        settings.set_warning_map(match mode {
+            dreamvm_config::WarningMap::Warning => WarningMapMode::Warning,
+            dreamvm_config::WarningMap::Info => WarningMapMode::Info,
+            dreamvm_config::WarningMap::Error => WarningMapMode::Error,
+        });
     }
-    if let Ok(flags) = args.effective_flags(effective_vm_args) {
-        let combined = flags.combined_runtime_vm_args();
-        for f in &combined.flags {
-            if f.name == "+pc"
-                && let Some(mode) = f.args.first()
-            {
-                match mode.as_str() {
-                    "latin1" => unicode = false,
-                    "unicode" => unicode = true,
-                    _ => {}
-                }
+    // `+fna` and no flag leave the encoding to the locale probe, OTP's
+    // ERL_FILENAME_UNKNOWN resolution; macOS, Windows, and Android default to
+    // UTF-8 without probing.
+    match flags.filename_encoding {
+        Some(dreamvm_config::FilenameEncoding::Latin1) => {
+            settings.set_native_name_encoding(Some(NativeNameEncoding::Latin1));
+        }
+        Some(dreamvm_config::FilenameEncoding::Utf8) => {
+            settings.set_native_name_encoding(Some(NativeNameEncoding::Utf8));
+        }
+        Some(dreamvm_config::FilenameEncoding::Auto) => settings.set_native_name_encoding(None),
+        None => {
+            if cfg!(any(target_os = "macos", target_os = "windows", target_os = "android")) {
+                settings.set_native_name_encoding(Some(NativeNameEncoding::Utf8));
             }
         }
     }
-    unicode
+    if let Some(mode) = flags.filename_warning_mode {
+        settings.set_filename_warning_mode(Some(match mode {
+            dreamvm_config::FilenameWarningMode::Warning => FilenameWarningMode::Warning,
+            dreamvm_config::FilenameWarningMode::Ignore => FilenameWarningMode::Ignore,
+            dreamvm_config::FilenameWarningMode::Error => FilenameWarningMode::Error,
+        }));
+    }
+    if let Some(range) = flags.printable_range {
+        settings.set_printable_range(match range {
+            dreamvm_config::PrintableRange::Unicode => PrintableRange::Unicode,
+            dreamvm_config::PrintableRange::Latin1 => PrintableRange::Latin1,
+        });
+    }
 }
 
 type CoreInitArgsParts = (
