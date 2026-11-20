@@ -111,11 +111,15 @@ pub fn poll_actor_turn_with_code(
     reduction_budget: u32,
     code_server: Option<&CodeServer>,
     atoms: Option<&AtomTable>,
-    xregs: &mut XRegFile,
-    fregs: &mut [f64; NUM_F_REGS],
+    scratch: &mut WorkerScratch,
     timer_wheel: &mut LocalTimerWheel,
-    outbox: &mut Vec<OutboundMsg>,
 ) -> TurnOutcome {
+    let WorkerScratch {
+        xregs,
+        fregs,
+        outbox,
+        ..
+    } = scratch;
     actor.hot.reds = reduction_budget;
     let outcome = match &mut actor.exec.home {
         ExecutionHome::Beam(beam) => {
@@ -335,10 +339,8 @@ impl<D: RuntimeDriver> SchedulerRuntime<D> {
                     reduction_budget,
                     Some(&self.code_server),
                     Some(&self.atoms),
-                    &mut self.scratch.xregs,
-                    &mut self.scratch.fregs,
+                    &mut self.scratch,
                     &mut self.timer_wheel,
-                    &mut self.scratch.outbox,
                 )
             };
             turns += 1;
