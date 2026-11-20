@@ -7729,13 +7729,6 @@ impl SchedulerShard {
     }
 
     pub fn wake_autoload_waiters(&mut self, mod_atom: u32, move_to_on_load: bool) {
-        // OTP's preloaded modules are resident from boot, so a first call into one never
-        // costs the caller its place: it resumes ahead of anything that became runnable
-        // while its lazy load was serviced.
-        let preloaded = self
-            .atoms
-            .resolve(mod_atom)
-            .is_some_and(|name| crate::beam_ops::is_preloaded_module_name(&name));
         let mut idx = 0usize;
         while idx < self.autoload_waiters.len() {
             if self.autoload_waiters[idx].0 == mod_atom {
@@ -7745,11 +7738,7 @@ impl SchedulerShard {
                 } else if let Some(Some(actor)) = self.slots.get_mut(slot_idx as usize)
                     && actor.wake_from_park()
                 {
-                    if preloaded {
-                        self.run_queue.push_front(slot_idx);
-                    } else {
-                        self.run_queue.push_back(slot_idx);
-                    }
+                    self.run_queue.push_back(slot_idx);
                 }
             } else {
                 idx += 1;
