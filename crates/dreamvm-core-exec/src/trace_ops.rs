@@ -257,7 +257,7 @@ pub fn take_gc_traces(
     }
     let mut scratch = RegionOwner::with_capacity(64, 0);
     let mut out = Vec::with_capacity(cold.pending_gc_traces.len());
-    let pending: Vec<_> = cold.pending_gc_traces.iter().copied().collect();
+    let pending = cold.pending_gc_traces.to_vec();
     cold.pending_gc_traces.clear();
     for ev in pending {
         let keys = core::iter::once("wordsize").chain(crate::emulator_log::GC_INFO_KEYS);
@@ -808,7 +808,7 @@ fn eval_event_ms_in_turn(
     outcome.matched.then_some(message)
 }
 
-/// [`eval_event_ms_in_turn`] for a process between turns. Young space is reserved
+/// `eval_event_ms_in_turn` for a process between turns. Young space is reserved
 /// first so the evaluation does not spill; if it still does, the event keeps no
 /// `{message, X}` term.
 pub fn eval_event_ms_on_heap(

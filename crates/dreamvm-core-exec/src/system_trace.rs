@@ -1,7 +1,7 @@
 //! System monitors, system profiles, dynamic trace sessions, and
 //! `erlang:trace_delivered/1` (`erts/emulator/beam/erl_bif_trace.c`).
 //!
-//! Settings live in the VM's [`TraceRegistry`]. This module parses and renders them
+//! Settings live in the VM's [`TraceRegistry`](dreamvm_core_actor::trace_registry::TraceRegistry). This module parses and renders them
 //! exactly as OTP does: `system_monitor_make_list` and `system_profile_get` rebuild
 //! option lists in a fixed order, thresholds are clamped by `term_to_limit`, and a
 //! rejected option list leaves the previous settings untouched.

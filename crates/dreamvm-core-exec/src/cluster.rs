@@ -5277,7 +5277,6 @@ fn eval_dict_tuple_process_info_item(
 }
 
 #[allow(clippy::too_many_arguments)]
-#[allow(clippy::too_many_arguments)]
 fn eval_one_process_info_item(
     env: &mut InterpTurnEnv<'_, '_>,
     kctx: &mut KernelTurnCtx<'_>,
