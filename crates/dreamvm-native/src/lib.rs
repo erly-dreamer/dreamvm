@@ -514,8 +514,10 @@ pub mod process {
     //! timers, reporting [`ProcessEffectError`]. A fiber body receives a
     //! [`Fiber`] with straight-line `recv`, `recv_timeout`, `sleep`, link,
     //! monitor, and timer operations and returns a [`FiberExit`] on failure.
-    //! [`Node::with_process`] lends a real process context to a closure on the
-    //! caller's stack.
+    //! [`Node::with_process`] runs an async body on the caller's own task as a
+    //! real process with an [`AsyncCtx`]; the body may borrow locals and hold
+    //! non-`Send` values, and [`ProcessScopeError`] reports why it returned no
+    //! value.
     //!
     //! ## Supervision
     //!
@@ -582,17 +584,17 @@ pub mod process {
     pub use dreamvm_host_runtime::{
         AsyncCtx, AtomInternError, AutoShutdown, CallCons, CallError, Child, ChildType,
         CompileError, CompileStage, CoreDest, CoreFiberCoroutine, CoreFiberCtx, CoreFiberStep,
-        CoreNode, CoreScopedCtx, DEFAULT_STACK_BYTES, DispatchTypedCalls, EvalError, Fiber,
-        FiberApplyError, FiberCallError, FiberExit, FiberSendError, HandleCall, HibernateAfter,
-        IntoNodeDest, IntoServiceInit, IntoStopReason, Modules, MultiCallOutcome, NoMessage, Node,
-        NodeDest, NodeDestError, PidScopeError, ProcessEffectError, ProcessHandle, ProcessHome,
-        ProcessMonitor, ProcessSpec, RESOLVE_TIMEOUT, RecvTimeout, ReferenceMintError,
-        RegisteredNameOwner, ResolveError, RestartType, SendError, ServiceContext,
-        ServiceInitContext, ServiceSpec, ServiceStart, Shutdown, SpawnError, SpecError,
-        SupervisorChild, SupervisorChildCounts, SupervisorChildStartError, SupervisorChildStatus,
-        SupervisorHandle, SupervisorOperationError, SupervisorSpec, SupervisorStrategy, ThreadCtx,
-        TryRecvError, TypedAction, TypedCallReply, TypedGenServer, TypedHibernate, WaitError,
-        calls,
+        CoreNode, DEFAULT_STACK_BYTES, DispatchTypedCalls, EvalError, Fiber, FiberApplyError,
+        FiberCallError, FiberExit, FiberSendError, HandleCall, HibernateAfter, IntoNodeDest,
+        IntoServiceInit, IntoStopReason, Modules, MultiCallOutcome, NoMessage, Node, NodeDest,
+        NodeDestError, PidScopeError, ProcessEffectError, ProcessHandle, ProcessHome,
+        ProcessMonitor, ProcessScopeError, ProcessSpec, RESOLVE_TIMEOUT, RecvTimeout,
+        ReferenceMintError, RegisteredNameOwner, ResolveError, RestartType, SendError,
+        ServiceContext, ServiceInitContext, ServiceSpec, ServiceStart, Shutdown, SpawnError,
+        SpecError, SupervisorChild, SupervisorChildCounts, SupervisorChildStartError,
+        SupervisorChildStatus, SupervisorHandle, SupervisorOperationError, SupervisorSpec,
+        SupervisorStrategy, ThreadCtx, TryRecvError, TypedAction, TypedCallReply, TypedGenServer,
+        TypedHibernate, WaitError, calls,
     };
     pub use dreamvm_host_runtime::{OsSignal, SignalStream, SignalTrap, TrapSignalError};
     pub use erly_symbols::{Atom, AtomError, Mfa, MfaParseError, NodeName, Pid, Port, Ref};
@@ -650,8 +652,8 @@ pub mod process {
         pub use dreamvm_host_runtime::{
             CoreAsyncCtx, CoreBoundaryOutcome, CoreCallFuture, CoreCallReply, CoreCastAction,
             CoreDeferredReply, CoreProcessHandle, CoreProcessSpec, CoreRecvTimeoutError,
-            CoreRegisterError, CoreServiceCtx, CoreServiceInitCtx, CoreSpawnError, CoreThreadCtx,
-            CoreTypedService, GenCallFrom,
+            CoreRegisterError, CoreScopeError, CoreServiceCtx, CoreServiceInitCtx, CoreSpawnError,
+            CoreThreadCtx, CoreTypedService, GenCallFrom,
         };
     }
 }

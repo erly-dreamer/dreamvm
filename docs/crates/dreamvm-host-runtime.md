@@ -100,12 +100,17 @@ No extracted file, separate parser or device registry is introduced.
 
 Layer: 8 (`crates/xtask/src/main.rs::layer_map`)
 
-`Node::with_process` lends the actual Async home context to an external
-caller-owned future. The body and its call inputs may borrow non-Send local
-values. Ordinary child admission, startup readiness and drive completion own
-its one PID and terminal; the existing mailbox closed state wakes the external
-body without a second receive queue. Normal return waits for the original mailbox closure receipt. Panic, future drop and VM stop retire the borrowed body on its
-external executor and revoke the same resource owner.
+`Node::with_process` (over `CoreNode::with_process`) runs a caller-owned async
+body as an external `AsyncFutureHome`: the caller's executor polls the body
+through the ordinary `AsyncHandle`, while the scheduler-side future only waits
+for the body to finish. Each scheduler turn runs the body's commands, delivers
+its messages and completions, and wakes the caller. The body and its call
+inputs may borrow non-Send local values. Normal return ends the actor `normal`
+after its queued commands; panic or future drop sends `exit(self(), kill)`;
+an actor that terminates first closes the body (`ProcessScopeError::Closed`).
+Every path fires the resource owner's owner-down. `CoreNode::call_blocking`
+and `wait_raw_blocking` run on the same external home under the VM Tokio
+handle's `block_on`, so they are for host threads only.
 
 Async typed calls seal their original destination and request on the caller's
 executor, independently retiring source and partial roles outside any resident

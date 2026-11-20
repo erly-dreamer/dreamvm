@@ -198,7 +198,6 @@ The named modules below remain the complete facade.
 | `CoreFiberCtx` | `dreamvm-host-runtime` |
 | `CoreFiberStep` | `dreamvm-host-runtime` |
 | `CoreNode` | `dreamvm-host-runtime` |
-| `CoreScopedCtx` | `dreamvm-host-runtime` |
 | `DEFAULT_STACK_BYTES` | `dreamvm-host-runtime` |
 | `DispatchTypedCalls` | `dreamvm-host-runtime` |
 | `EvalError` | `dreamvm-host-runtime` |
@@ -230,6 +229,7 @@ The named modules below remain the complete facade.
 | `ProcessHandle` | `dreamvm-host-runtime` |
 | `ProcessHome` | `dreamvm-host-runtime` |
 | `ProcessMonitor` | `dreamvm-host-runtime` |
+| `ProcessScopeError` | `dreamvm-host-runtime` |
 | `ProcessSpec` | `dreamvm-host-runtime` |
 | `RESOLVE_TIMEOUT` | `dreamvm-host-runtime` |
 | `RecvTimeout` | `dreamvm-host-runtime` |
@@ -302,6 +302,7 @@ The named modules below remain the complete facade.
 | `CoreProcessSpec` | `dreamvm-host-runtime` |
 | `CoreRecvTimeoutError` | `dreamvm-host-runtime` |
 | `CoreRegisterError` | `dreamvm-host-runtime` |
+| `CoreScopeError` | `dreamvm-host-runtime` |
 | `CoreServiceCtx` | `dreamvm-host-runtime` |
 | `CoreServiceInitCtx` | `dreamvm-host-runtime` |
 | `CoreSpawnError` | `dreamvm-host-runtime` |

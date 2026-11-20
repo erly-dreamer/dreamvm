@@ -141,10 +141,10 @@ mistake to avoid, because it stalls that executor thread.
 
 ## Reuse one BEAM caller
 
-`Node::with_process` lends a real process to a closure on your own stack, so
+`Node::with_process` runs an async body on your own task as a real process, so
 several calls share one pid, mailbox, and process dictionary, as they would
-from one Erlang process. The closure may borrow local, non-`Send` state. The
-process exits when the closure returns, and resources bound to its
+from one Erlang process. The body may borrow local, non-`Send` state. The
+process exits when the body returns, and resources bound to its
 `resource_owner()` run their owner-down cleanup then.
 
 ```rust
@@ -155,18 +155,20 @@ process exits when the closure returns, and resources bound to its
 # #[term(tuple)]
 # #[reply(i64)]
 # struct Add { left: i64, right: i64 }
-# fn total(node: &Node, calculator: &ProcessHandle) -> Result<i64, Box<dyn std::error::Error>> {
+# async fn total(node: &Node, calculator: &ProcessHandle) -> Result<i64, Box<dyn std::error::Error>> {
 let timeout = Duration::from_secs(2);
-let total = node.with_process(|ctx| -> Result<i64, CallError> {
-    let first: i64 = ctx.call(calculator, &Add { left: 1, right: 2 }, timeout)?;
-    ctx.call(calculator, &Add { left: first, right: 3 }, timeout)
-})??;
+let total = node
+    .with_process(async |ctx| -> Result<i64, CallError> {
+        let first = ctx.call(calculator, Add { left: 1, right: 2 }, timeout).await?;
+        ctx.call(calculator, Add { left: first, right: 3 }, timeout).await
+    })
+    .await??;
 # Ok(total)
 # }
 ```
 
-The scope's `send`, `call`, and `recv_timeout` wait on the calling thread, so
-use `with_process` from an ordinary thread or `tokio::task::spawn_blocking`.
+The body's `send`, `call`, and `recv_timeout` are awaits on your task, so they
+yield your executor rather than block a thread.
 `Node::eval` is the isolated alternative: each evaluation runs in its own
 short-lived process.
 

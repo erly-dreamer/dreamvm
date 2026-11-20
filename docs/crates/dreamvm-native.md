@@ -108,7 +108,7 @@ export.
 
 The `Core*` names in `process` appear in signatures of the typed API
 (`AsyncCtx::send` and `ThreadCtx::send` take `impl Into<CoreDest>`,
-`Node::with_process` lends a `CoreScopedCtx`, `ProcessSpec::fiber_coroutine`
+`ProcessSpec::fiber_coroutine`
 takes a `CoreFiberCoroutine`). `Node` sends and calls take `impl IntoNodeDest`.
 They keep their owning crate's names rather than receiving facade aliases.
 

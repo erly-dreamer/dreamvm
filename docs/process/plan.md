@@ -89,10 +89,11 @@ Process-aware callbacks select an owned same-pid MFA call or an owned local or
 external fun call through the existing handoff. The restored caller supplies
 the result to a one-shot Rust continuation; parked roots and executing
 generations survive the child.
-`Node::with_process` lends an actual Async caller context to borrowed external
-Rust bodies on their caller executor. Repeated calls share its pid, dictionary,
-mailbox and resource owner; return, panic, future drop and VM stop use the same
-original lifecycle owner. Imported pid scopes remain addresses and isolated
+`Node::with_process` runs borrowed external Rust bodies on their caller
+executor as an external `AsyncFutureHome` with an ordinary `AsyncCtx`. Repeated
+calls share its pid, dictionary, mailbox and resource owner; return ends it
+`normal`, panic or future drop kill it, and an actor that ends first closes the
+body. Imported pid scopes remain addresses and isolated
 eval remains a separate caller. Supported homes retain nested roots, hosted
 supervision, process-local state and resource terminals. Native proc_lib reports
 query visible foreign neighbours under the dying caller; same-pid trace takeover

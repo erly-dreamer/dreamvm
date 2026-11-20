@@ -50,10 +50,10 @@ execute through existing provider and exact-generation module-load owners.
 `#[bif]` callbacks run to completion; Rust runs BEAM code from a process
 context (`AsyncCtx::apply`, `Fiber::apply`) or through isolated `Node::eval`.
 
-`Node::with_process` lends a real process to a synchronous closure on the
-caller's stack. The closure may borrow non-Send local state; its send, call,
-receive, and process-dictionary operations share one pid, and the process
-exits when the closure returns.
+`Node::with_process` runs an async body on the caller's own task as a real
+process with an `AsyncCtx`. The body may borrow non-Send local state; its
+send, call, receive, and process-dictionary operations share one pid, and the
+process exits when the body returns.
 Imported pid scopes remain sending addresses, and isolated eval keeps its own
 caller. Native proc_lib reports collect local, cross-home and visible foreign
 neighbours through their original query owners. Same-pid priority-mail and

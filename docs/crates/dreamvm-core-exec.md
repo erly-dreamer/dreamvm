@@ -42,10 +42,10 @@ execution across all five polyglot Rust process homes (`polyglot`) with
   `SchedulerRuntime<SimDriver>` provide single-seed deterministic virtual-clock
   execution that advances across `LocalTimerWheel` epochs in zero wall-clock
   sleep time.
-- **Five same-PID polyglot Rust process homes (`polyglot`).** Polls and
-  schedules `AsyncFutureHome`, `ThreadTierPool` (`ThreadCtx`), `FiberCoroutine`,
-  `TypedGenServer` (`ServiceHome`), and `Node::with_process` (`ScopedProcessCtx`)
-  actors alongside `.beam` processes with `FlightRing` observability. Their
+- **Same-PID polyglot Rust process homes (`polyglot`).** Polls and
+  schedules `AsyncFutureHome` (including the external home behind
+  `Node::with_process`), `ThreadTierPool` (`ThreadCtx`), `FiberCoroutine`, and
+  `TypedGenServer` (`ServiceHome`) actors alongside `.beam` processes with `FlightRing` observability. Their
   link, monitor, and exit effects go through one `push_process_effect`, and
   `process_flag(trap_exit, _)` publishes the new flag to the pid slot at once,
   so a Rust home resuming in the same turn sees it.

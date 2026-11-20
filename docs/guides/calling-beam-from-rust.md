@@ -164,7 +164,7 @@ To reach a `{global, Name}` or `{via, Module, Name}` registration, call through
 
 ## Borrow a process for a few calls
 
-`Node::with_process` lends one real process to a closure on the calling thread,
+`Node::with_process` runs an async body on your own task as one real process,
 for several operations that should share a caller:
 
 ```rust
@@ -183,23 +183,27 @@ for several operations that should share a caller:
 #         TypedCallReply::Reply(self.0)
 #     }
 # }
-# fn main() -> Result<(), Box<dyn std::error::Error>> {
-# let vm = Vm::start_blocking(VmConfig::new())?;
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# let vm = Vm::start(VmConfig::new()).await?;
 # let node = vm.node();
-# node.spawn_service_blocking(ServiceSpec::typed(|| Counter(0)).registered(atom("counter")))?;
-let total = node.with_process(|ctx| -> Result<i64, Box<dyn std::error::Error>> {
-    let first: i64 = ctx.call(atom("counter"), &GetCount, Duration::from_secs(1))?;
-    let second: i64 = ctx.call(atom("counter"), &GetCount, Duration::from_secs(1))?;
-    Ok(first + second)
-})??;
-# let _ = total;
+# node.spawn_service(ServiceSpec::typed(|| Counter(0)).registered(atom("counter"))).await?;
+let total = node
+    .with_process(async |ctx| -> Result<i64, Box<dyn std::error::Error>> {
+        let first = ctx.call(atom("counter"), GetCount, Duration::from_secs(1)).await?;
+        let second = ctx.call(atom("counter"), GetCount, Duration::from_secs(1)).await?;
+        Ok(first + second)
+    })
+    .await??;
+# assert_eq!(total, 3);
 # Ok(()) }
 ```
 
-Both calls come from the same pid, and the closure may borrow local and
-non-`Send` values. The process exits when the closure returns. `with_process`
-blocks the calling thread, so call it from an ordinary thread or
-`tokio::task::spawn_blocking`.
+Both calls come from the same pid. Your task polls the body directly, so it may
+borrow local and non-`Send` values, and waiting for a reply yields your
+executor instead of blocking a thread. The process exits `normal` when the body
+returns, and is killed if the body panics or the `with_process` future is
+dropped first.
 
 ## Declare the calls you make often
 

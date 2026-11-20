@@ -356,39 +356,50 @@ frames, including values kept on the stack across a wait.
 
 ## Borrow a process from the calling thread
 
-`Node::with_process` creates one real process, lends its `CoreScopedCtx` to a
-closure on the calling thread, and retires the process when the closure
-returns. The closure may borrow local and non-`Send` values:
+`Node::with_process` creates one real process, runs an async body as that
+process on the caller's own task, and retires the process when the body
+returns. The body gets an `AsyncCtx`, so it can do everything an `async_task`
+body can, and because the caller's task polls it, it may borrow local and
+non-`Send` values:
 
 ```rust
 use dreamvm_native::prelude::*;
 use std::time::Duration;
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let vm = Vm::start_blocking(VmConfig::new())?;
-    let echo = vm.node().spawn_process_blocking(ProcessSpec::thread(|mut ctx| {
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let vm = Vm::start(VmConfig::new()).await?;
+    let echo = vm.node().spawn_process(ProcessSpec::thread(|mut ctx| {
         while let Some(Delivery::Info((sender, text))) = ctx.recv::<(Pid, String)>() {
             let _ = ctx.send(sender, text);
         }
         Ok(())
-    }))?;
-    let reply = vm.node().with_process(
-        |ctx| -> Result<String, Box<dyn std::error::Error>> {
+    })).await?;
+    let reply = vm.node()
+        .with_process(async |ctx| -> Result<String, Box<dyn std::error::Error>> {
             let me = ctx.self_pid();
-            ctx.send(&echo, &(me, "ping".to_owned()))?;
-            Ok(ctx.recv_timeout::<String>(Duration::from_secs(1))?)
-        },
-    )??;
+            ctx.send(&echo, (me, "ping".to_owned())).await?;
+            let Delivery::Info(text) = ctx.recv_timeout::<String>(Duration::from_secs(1)).await?
+            else {
+                return Err("expected the echo".into());
+            };
+            Ok(text)
+        })
+        .await??;
     assert_eq!(reply, "ping");
-    # let _ = vm.stop_blocking();
+    # let _ = vm.stop().await;
     Ok(())
 }
 ```
 
-The scoped process has its own pid, mailbox, and process dictionary
-(`pdict_get`/`pdict_put`) for the closure's duration, and `call` makes a typed
-`gen_server` call from that pid. `with_process` blocks the calling thread, so
-call it from an ordinary thread or `tokio::task::spawn_blocking`.
+The process has its own pid, mailbox, and process dictionary for the body's
+duration. `pdict_put` and `pdict_get` use the same dictionary that `apply`
+code reads with `get/1`, and `call` makes a typed `gen_server` call from that
+pid. The process exits `normal` when the body returns. When the body panics,
+or the `with_process` future is dropped before the body returns, the process
+is killed, so links and monitors see `killed`. An exit signal that ends the
+process first drops the body and returns `ProcessScopeError::Closed`; a panic
+returns `ProcessScopeError::Panicked`.
 
 ## Keep caller-owned work in a BIF
 

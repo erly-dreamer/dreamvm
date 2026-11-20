@@ -82,10 +82,10 @@ slots and fibers reject blocking calls and use their scheduler-aware methods.
 
 ## Borrow a process from the calling thread
 
-`Node::with_process` lends a real process to a synchronous closure on the
-caller's stack. Its send, call, receive, and process-dictionary operations
-share one pid and mailbox, the closure may borrow non-Send local state, and
-the process exits when the closure returns. `Node::eval` remains an isolated
+`Node::with_process` runs an async body on the caller's own task as a real
+process. Its send, call, receive, and process-dictionary operations share one
+pid and mailbox, the body may borrow non-Send local state, and the process
+exits when the body returns. `Node::eval` remains an isolated
 operation with a separate caller. See
 [Borrow a process from the calling thread](process-homes.md#borrow-a-process-from-the-calling-thread)
 and the
