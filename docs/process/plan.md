@@ -19,8 +19,8 @@ qualification recorded in [status.md](../perf/status.md)) and Wave 6 Phases 6.1
 through 6.3a (`CoreVm` sole CLI/VM engine, all 12 `dreamvm-bif-*` crates,
 `dreamvm-{ets,etf,distribution,port,node,build,boot-image,code-server-cluster,acceptance}`,
 `dreamvm-{resources,nif,rustler-shim,fiber,host-runtime,liveview}`, `xtask`,
-CI, and retired scope documentation) are integrated on `feat/wave6-integrated`
-(paired with `erly` branch `chore/rust-1.100`).
+CI, and retired scope documentation) are integrated on `integration/core-vm`
+across both `dreamvm` and `erly`.
 
 Four concrete steps remain to close Wave 6 and merge to `main`:
 
