@@ -97,3 +97,15 @@ fn init_stop_halts_the_vm_with_its_status() {
     }
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Halted { status: 3 });
 }
+
+#[test]
+fn an_unconfigured_vm_answers_like_an_empty_argv_init() {
+    let vm = boot(VmConfig::new());
+    let all: Vec<OwnedTerm> = init(&vm, "get_arguments", &[]);
+    assert!(all.is_empty());
+    let missing: Atom = init(&vm, "get_argument", &[OwnedTerm::from_atom(atom("root"))]);
+    assert_eq!(missing, atom("error"));
+    let plain: Vec<OwnedTerm> = init(&vm, "get_plain_arguments", &[]);
+    assert!(plain.is_empty());
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+}
