@@ -149,7 +149,7 @@ fn typed_service_call_panic_exits_the_service_and_fails_the_caller() {
         .spawn_service_blocking(ServiceSpec::typed(|| Fragile))
         .expect("service starts");
     let (call_tx, call_rx) = mpsc::channel();
-    let reason = exit_reason(&node, &service, move |ctx, pid| {
+    let reason = exit_reason(node, &service, move |ctx, pid| {
         let _ = call_tx.send(ctx.call(pid.clone(), Explode, TIMEOUT));
     });
     match call_rx.recv_timeout(TIMEOUT).expect("call returns") {
@@ -157,7 +157,7 @@ fn typed_service_call_panic_exits_the_service_and_fails_the_caller() {
         other => panic!("a panicking call fails its caller with the exit reason: {other:?}"),
     }
     assert_rust_panic(&reason, "call callback panicked");
-    assert_vm_serves(&node);
+    assert_vm_serves(node);
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
 
@@ -168,9 +168,9 @@ fn typed_service_info_panic_exits_with_rust_panic() {
     let service = node
         .spawn_service_blocking(ServiceSpec::typed(|| Fragile))
         .expect("service starts");
-    let reason = exit_reason(&node, &service, send_go);
+    let reason = exit_reason(node, &service, send_go);
     assert_rust_panic(&reason, "info callback panicked");
-    assert_vm_serves(&node);
+    assert_vm_serves(node);
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
 
@@ -203,10 +203,10 @@ fn async_thread_and_fiber_panics_share_one_reason_shape() {
         (&thread_home, "thread body panicked"),
         (&fiber_home, "fiber body panicked"),
     ] {
-        let reason = exit_reason(&node, home, send_go);
+        let reason = exit_reason(node, home, send_go);
         assert_rust_panic(&reason, message);
     }
-    assert_vm_serves(&node);
+    assert_vm_serves(node);
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
 
@@ -272,7 +272,7 @@ fn trapped_reason<H: dreamvm_host_runtime::ProcessHome>(
 fn trap_exit_holds_for_async_thread_and_fiber_homes() {
     let vm = boot();
     let node = vm.node();
-    let from_async = trapped_reason(&node, |tx| {
+    let from_async = trapped_reason(node, |tx| {
         ProcessSpec::async_task(move |mut ctx| async move {
             ctx.ready();
             if let Some(Delivery::Exit { reason_atom, .. }) = ctx.recv::<OwnedTerm>().await {
@@ -282,7 +282,7 @@ fn trap_exit_holds_for_async_thread_and_fiber_homes() {
         })
         .trap_exit(true)
     });
-    let from_thread = trapped_reason(&node, |tx| {
+    let from_thread = trapped_reason(node, |tx| {
         ProcessSpec::thread(move |mut ctx| {
             ctx.ready();
             if let Some(Delivery::Exit { reason_atom, .. }) = ctx.recv::<OwnedTerm>() {
@@ -292,7 +292,7 @@ fn trap_exit_holds_for_async_thread_and_fiber_homes() {
         })
         .trap_exit(true)
     });
-    let from_fiber = trapped_reason(&node, |tx| {
+    let from_fiber = trapped_reason(node, |tx| {
         ProcessSpec::fiber(move |fiber| {
             if let Delivery::Exit { reason_atom, .. } = fiber.recv::<OwnedTerm>() {
                 let _ = tx.send(reason_atom);
