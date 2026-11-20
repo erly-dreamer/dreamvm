@@ -726,6 +726,10 @@ pub struct CorePortHost {
     max_buffer_bytes: usize,
     /// Per-live-port framing & delivery metadata keyed by `port_word.0`.
     metas: Arc<Mutex<HashMap<u64, PortRuntimeMeta>>>,
+    /// The term each live port holds for `erlang:port_set_data/2`, keyed by
+    /// `port_word.0`. A closed port's entry is unreachable (its generation is
+    /// retired) and is dropped by the next `set_port_data`.
+    data: Mutex<HashMap<u64, DetachedTerm>>,
     /// Live `ram_file_drv` ports keyed by `port_word.0`. The driver owns the state; a dead
     /// port's weak entry is pruned on the next lookup.
     ram_files: Mutex<HashMap<u64, Weak<Mutex<RamFilePort>>>>,
@@ -753,6 +757,7 @@ impl CorePortHost {
             atoms: port_atoms,
             max_buffer_bytes: max_buffer_bytes.max(1),
             metas: Arc::new(Mutex::new(HashMap::new())),
+            data: Mutex::new(HashMap::new()),
             ram_files: Mutex::new(HashMap::new()),
         }
     }
@@ -1325,6 +1330,36 @@ impl CorePortHost {
             info.input_msgs = info.input_msgs.saturating_add(m.extra_input_msgs);
         }
         Some(info)
+    }
+
+    /// Stores `data` as `port`'s data cell (`erlang:port_set_data/2`).
+    ///
+    /// Returns `false`, leaving the cell alone, when `port` is not a live port.
+    pub fn set_port_data(&self, port: RawWord, data: DetachedTerm) -> bool {
+        if self.table.port_info(port).is_none() {
+            return false;
+        }
+        let mut cells = self.data.lock().unwrap_or_else(|e| e.into_inner());
+        // Keep the table from outliving its ports: drop the cells of closed ports
+        // once the table is larger than the set of live ports could explain.
+        if cells.len() >= 64 && cells.len() >= 2 * self.live_ports().len().max(1) {
+            cells.retain(|&word, _| self.table.port_info(RawWord(word)).is_some());
+        }
+        cells.insert(port.0, data);
+        true
+    }
+
+    /// Runs `read` on `port`'s data cell (`erlang:port_get_data/1`): `Some` with
+    /// the stored term, or `None` when none was stored. Returns `None` without
+    /// calling `read` when `port` is not a live port.
+    pub fn with_port_data<R>(
+        &self,
+        port: RawWord,
+        read: impl FnOnce(Option<&DetachedTerm>) -> R,
+    ) -> Option<R> {
+        self.table.port_info(port)?;
+        let cells = self.data.lock().unwrap_or_else(|e| e.into_inner());
+        Some(read(cells.get(&port.0)))
     }
 
     /// Transfers port ownership (`erlang:port_connect/2`).

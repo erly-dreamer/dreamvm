@@ -3210,6 +3210,31 @@ pub fn try_eval_port_bif<'code>(
                 Err(err_a) => Some(port_err(env, err_a)),
             }
         }
+        ("port_get_data", 1) | ("port_set_data", 2) => {
+            // Both accept a port or the name a port is registered under.
+            let Some(subs) = kctx.dir.subsystems() else {
+                return Some(port_err(env, ATOM_BADARG));
+            };
+            let port_w = match env.regs[0].as_atom() {
+                Some(a) => kctx.dir.whereis_name(a).filter(|w| w.as_port().is_some()),
+                None => env.regs[0].as_port().map(|_| env.regs[0]),
+            };
+            let Some(port_w) = port_w else {
+                return Some(port_err(env, ATOM_BADARG));
+            };
+            if arity == 2 {
+                let data = DetachedTerm::from_owner(env.heap, env.regs[1]);
+                match subs.port_set_data(port_w, data) {
+                    Ok(()) => Some(Ok(RawWord::atom(ATOM_TRUE))),
+                    Err(err_a) => Some(port_err(env, err_a)),
+                }
+            } else {
+                match subs.port_get_data(port_w, env.heap) {
+                    Ok(val) => Some(Ok(val)),
+                    Err(err_a) => Some(port_err(env, err_a)),
+                }
+            }
+        }
         ("port_info", 1 | 2) => {
             let (Some(subs), Some(atoms)) = (kctx.dir.subsystems(), env.atoms) else {
                 return Some(port_err(env, ATOM_BADARG));

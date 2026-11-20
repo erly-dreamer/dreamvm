@@ -2578,6 +2578,23 @@ impl dreamvm_core_actor::CoreSubsystemHooks for CoreVmSubsystems {
         self.port_host.live_ports()
     }
 
+    fn port_set_data(&self, port: RawWord, data: DetachedTerm) -> Result<(), u32> {
+        if self.port_host.set_port_data(port, data) {
+            Ok(())
+        } else {
+            Err(dreamvm_core_word::ATOM_BADARG)
+        }
+    }
+
+    fn port_get_data(&self, port: RawWord, heap: &mut RegionOwner) -> Result<RawWord, u32> {
+        self.port_host
+            .with_port_data(port, |cell| match cell {
+                Some(data) => data.materialize_into(heap),
+                None => RawWord::atom(dreamvm_core_word::ATOM_UNDEFINED),
+            })
+            .ok_or(dreamvm_core_word::ATOM_BADARG)
+    }
+
     fn is_port_alive(&self, port: RawWord) -> bool {
         self.port_host.port_info(port).is_some()
     }

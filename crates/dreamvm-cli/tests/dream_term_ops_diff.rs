@@ -91,6 +91,40 @@ const PROBE_BODY: &str = r##"
     Pr("list_to_ref_not_list", Try(fun() -> erlang:list_to_ref(a) end)),
     Pr("list_to_ref_binary", Try(fun() -> erlang:list_to_ref(<<"#Ref<0.1.2.3>">>) end)),
     Pr("list_to_ref_improper", Try(fun() -> erlang:list_to_ref([$# | a]) end)),
+    %% port_set_data/2, port_get_data/1: a per-port data cell
+    Pr("port_data_cell",
+       Try(fun() ->
+           P = open_port({spawn_executable, "/bin/cat"}, [binary, use_stdio]),
+           Initial = erlang:port_get_data(P),
+           SetImmediate = erlang:port_set_data(P, 42),
+           Immediate = erlang:port_get_data(P),
+           Compound = {data, [1, 2, 3], <<"payload">>, #{k => make_ref()}},
+           SetBig = erlang:port_set_data(P, Compound),
+           Back = erlang:port_get_data(P),
+           register(data_port, P),
+           ByName = {erlang:port_set_data(data_port, named), erlang:port_get_data(P),
+                     erlang:port_get_data(data_port)},
+           port_close(P),
+           {Initial, SetImmediate, Immediate, SetBig, Back =:= Compound, ByName}
+       end)),
+    Pr("port_data_closed",
+       Try(fun() ->
+           P = open_port({spawn_executable, "/bin/cat"}, [binary, use_stdio]),
+           ok = erlang:port_set_data(P, x) =:= true andalso ok,
+           port_close(P),
+           [begin try F() catch error:badarg -> badarg end end
+            || F <- [fun() -> erlang:port_get_data(P) end,
+                     fun() -> erlang:port_set_data(P, y) end]]
+       end)),
+    Pr("port_data_bad_port",
+       Try(fun() ->
+           [begin try F() catch error:badarg -> badarg end end
+            || F <- [fun() -> erlang:port_get_data(self()) end,
+                     fun() -> erlang:port_set_data(self(), 1) end,
+                     fun() -> erlang:port_get_data(no_such_port_name) end,
+                     fun() -> erlang:port_set_data(no_such_port_name, 1) end,
+                     fun() -> erlang:port_get_data("x") end]]
+       end)),
     %% get_keys/0,1: the process dictionary's keys
     Pr("get_keys_all",
        Try(fun() ->

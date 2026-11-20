@@ -1285,6 +1285,17 @@ pub trait CoreSubsystemHooks: Send + Sync {
         Err(ATOM_BADARG)
     }
 
+    /// `erlang:port_set_data/2`: stores `data` in the port's data cell.
+    fn port_set_data(&self, port: RawWord, data: DetachedTerm) -> Result<(), u32> {
+        Err(ATOM_BADARG)
+    }
+
+    /// `erlang:port_get_data/1`: the port's data cell as a term on `heap`
+    /// (`undefined` until one is stored).
+    fn port_get_data(&self, port: RawWord, heap: &mut RegionOwner) -> Result<RawWord, u32> {
+        Err(ATOM_BADARG)
+    }
+
     /// `erlang:ports/0`.
     fn live_ports(&self) -> Vec<RawWord> {
         Vec::new()
