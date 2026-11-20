@@ -41,7 +41,8 @@
 //! - `erlang:atom_to_binary/2`: UTF-8, Latin-1, and an unrepresentable atom.
 //! - `characters_to_binary/1,2,3`: valid ASCII, multi-byte codepoints, mixed
 //!   iolist, latin1 in, UTF-8 out, and the exact `{error,_,_}` /
-//!   `{incomplete,_,_}` shapes (a known divergence-prone surface).
+//!   `{incomplete,_,_}` shapes (a known divergence-prone surface), including
+//!   surrogate, negative, and bignum list elements and the nested `Rest`.
 //! - `characters_to_list/1,2`: same shape families.
 //! - `bom_to_encoding/1` for all BOM prefixes.
 //! - `encoding_to_bom/1` for `utf8`, `{utf16,big}`, `{utf16,little}`,
@@ -399,6 +400,20 @@ main(_) ->
     %% Badarg for a type-wrong leaf (not chardata).
     Pr("ctb_badarg_atom",   Bg(fun() -> unicode:characters_to_binary([foo]) end)),
     Pr("ctb_badarg_tuple",  Bg(fun() -> unicode:characters_to_binary([{x}]) end)),
+    %% Integers that are not code points end conversion with {error, _, Rest},
+    %% Rest keeping the failing cell inside every enclosing list's tail.
+    Pr("ctb_err_surrogate_list",   unicode:characters_to_binary([$a, 16#D800, $b])),
+    Pr("ctb_err_surrogate_nested", unicode:characters_to_binary([$a, [$b, 16#D800], $c])),
+    Pr("ctb_err_surrogate_deep",   unicode:characters_to_binary([[[16#DFFF]]])),
+    Pr("ctb_err_surrogate_utf8",   unicode:characters_to_binary(<<$a, 16#ED, 16#A0, 16#80>>)),
+    Pr("ctb_err_surrogate_utf32",  unicode:characters_to_binary(<<0, 0, 16#D8, 0>>, utf32)),
+    Pr("ctb_err_big_pos",          unicode:characters_to_binary([1 bsl 100])),
+    Pr("ctb_err_big_neg",          unicode:characters_to_binary([$a, -(1 bsl 100), $b])),
+    Pr("ctb_err_negative",         unicode:characters_to_binary([$a, -1])),
+    Pr("ctb_err_above_max",        unicode:characters_to_binary([16#110000])),
+    Pr("ctb_err_latin1_range",     unicode:characters_to_binary([$a, 256], latin1)),
+    Pr("ctb_err_bin_in_list",      unicode:characters_to_binary([$x, <<$a, 255, $b>>, $y])),
+    Pr("ctb_err_bin_tail",         unicode:characters_to_binary([$x | <<$a, 255>>])),
 
     %% --- unicode:characters_to_list/{1,2} ---
     Pr("ctl1_ascii",   unicode:characters_to_list(<<"hello">>)),
@@ -411,6 +426,11 @@ main(_) ->
     Pr("ctl_inc_2b",   unicode:characters_to_list(<<16#C3>>, utf8)),
     Pr("ctl_empty",    unicode:characters_to_list(<<>>)),
     Pr("ctl_badarg_atom", Bg(fun() -> unicode:characters_to_list([foo]) end)),
+    Pr("ctl_err_surrogate_list",   unicode:characters_to_list([$a, 16#D800, $b])),
+    Pr("ctl_err_surrogate_utf8",   unicode:characters_to_list(<<$a, 16#ED, 16#A0, 16#80>>)),
+    Pr("ctl_err_big_pos",          unicode:characters_to_list([$a, [1 bsl 100]])),
+    Pr("ctl_err_big_neg",          unicode:characters_to_list([-(1 bsl 100)])),
+    Pr("ctl_err_negative",         unicode:characters_to_list([[-7], $b])),
 
     %% --- unicode:bom_to_encoding/1 ---
     Pr("bom_utf8",     unicode:bom_to_encoding(<<239, 187, 191, 104, 105>>)),

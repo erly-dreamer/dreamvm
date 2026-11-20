@@ -3688,7 +3688,7 @@ fn decode_ipv6_membership(env: &CoreBifEnv<'_, '_, '_>, w: RawWord) -> Option<Ve
         if parts.len() != 8 {
             return None;
         }
-        for (bytes, part) in payload[..16].chunks_exact_mut(2).zip(parts) {
+        for (bytes, part) in payload[..16].as_chunks_mut::<2>().0.iter_mut().zip(parts) {
             let part = read_int_i64(&env.ctx.heap, *part).and_then(|v| u16::try_from(v).ok())?;
             bytes.copy_from_slice(&part.to_be_bytes());
         }

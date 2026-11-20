@@ -2500,9 +2500,44 @@ fn parse_uni_enc(heap: &HeapMut<'_>, atoms: &AtomTable, w: RawWord) -> Option<Un
 
 enum UniOutcome {
     Ok(Vec<char>),
-    Error(Vec<char>, Vec<u8>),
-    Incomplete(Vec<char>, Vec<u8>),
+    Error(Vec<char>, UniRest),
+    Incomplete(Vec<char>, UniRest),
     BadArg,
+}
+
+/// The unconverted remainder of chardata, as `erl_unicode.c` returns it: the
+/// failing element's list cell, or a binary's undecoded bytes consed onto that
+/// list's tail, wrapped once in each enclosing list's tail.
+struct UniRest {
+    head: UniRestHead,
+    /// The tails of the enclosing lists, innermost last.
+    enclosing: Vec<RawWord>,
+}
+
+enum UniRestHead {
+    /// The list cell whose head is the failing code point.
+    Cell(RawWord),
+    /// Undecoded binary bytes, and the tail of the list holding them.
+    Bytes(Vec<u8>, Option<RawWord>),
+}
+
+impl UniRest {
+    fn alloc(self, heap: &mut HeapMut<'_>) -> RawWord {
+        let mut rest = match self.head {
+            UniRestHead::Cell(cell) => cell,
+            UniRestHead::Bytes(bytes, tail) => {
+                let bin = alloc_binary_raw(heap, &bytes);
+                match tail {
+                    Some(tail) => heap.alloc_cons(bin, tail),
+                    None => bin,
+                }
+            }
+        };
+        for tail in self.enclosing.into_iter().rev() {
+            rest = heap.alloc_cons(rest, tail);
+        }
+        rest
+    }
 }
 
 fn decode_binary_segment(
@@ -2603,64 +2638,108 @@ fn decode_binary_segment(
     }
 }
 
+fn is_cons_word(w: RawWord) -> bool {
+    (w.0 & TAG_MASK) == TAG_CONS
+        || ((w.0 & TAG_MASK) == TAG_OVERFLOW && ((w.0 >> 3) & TAG_MASK) == TAG_CONS)
+}
+
+fn is_bignum_word(heap: &HeapMut<'_>, w: RawWord) -> bool {
+    heap.object_tail(w, TAG_BOXED)
+        .and_then(|tail| tail.first())
+        .is_some_and(|h| (h.0 & HDR_SUBTAG_MASK) == HDR_BIG_INT)
+}
+
+/// Collect chardata in `in_enc`. An integer that is not a code point of the
+/// encoding ends conversion with `{error, Converted, Rest}`, as does an
+/// undecodable binary; any other element is `badarg`. OTP: `erl_unicode.c`.
 fn collect_chardata(heap: &HeapMut<'_>, root: RawWord, in_enc: UniEnc) -> UniOutcome {
+    let max_cp = if in_enc == UniEnc::Latin1 {
+        255
+    } else {
+        0x10FFFF
+    };
     let mut out = Vec::new();
-    let mut stack = vec![root];
-    while let Some(mut cur) = stack.pop() {
-        while (cur.0 & TAG_MASK) == TAG_CONS {
+    // The tails of the lists enclosing `cur`.
+    let mut enclosing: Vec<RawWord> = Vec::new();
+    let mut cur = root;
+    loop {
+        if is_cons_word(cur) {
             let Some(pair) = heap.object_tail(cur, TAG_CONS).and_then(|s| s.get(..2)) else {
                 return UniOutcome::BadArg;
             };
-            let h = pair[0];
-            let t = pair[1];
-            if !t.is_nil() {
-                stack.push(t);
-            }
-            if let Some(cp_i64) = h.as_small() {
-                let max_cp = if in_enc == UniEnc::Latin1 {
-                    255
-                } else {
-                    0x10FFFF
-                };
-                if cp_i64 < 0 || cp_i64 > max_cp {
-                    return UniOutcome::BadArg;
+            let (h, t) = (pair[0], pair[1]);
+            if let Some(cp) = h.as_small() {
+                match u32::try_from(cp)
+                    .ok()
+                    .filter(|cp| i64::from(*cp) <= max_cp)
+                    .and_then(char::from_u32)
+                {
+                    Some(ch) => {
+                        out.push(ch);
+                        cur = t;
+                    }
+                    None => {
+                        let rest = UniRest {
+                            head: UniRestHead::Cell(cur),
+                            enclosing,
+                        };
+                        return UniOutcome::Error(out, rest);
+                    }
                 }
-                let Some(ch) = char::from_u32(cp_i64 as u32) else {
-                    return UniOutcome::BadArg;
+            } else if is_bignum_word(heap, h) {
+                let rest = UniRest {
+                    head: UniRestHead::Cell(cur),
+                    enclosing,
                 };
-                out.push(ch);
-                cur = RawWord::nil();
+                return UniOutcome::Error(out, rest);
             } else if h.is_nil() {
-                cur = RawWord::nil();
-            } else if (h.0 & TAG_MASK) == TAG_CONS {
+                cur = t;
+            } else if is_cons_word(h) {
+                enclosing.push(t);
                 cur = h;
             } else if let Some(bytes) = read_whole_binary_bytes(heap, h) {
-                if let Err((incomp, rest_b)) = decode_binary_segment(&bytes, in_enc, &mut out) {
-                    return if incomp {
-                        UniOutcome::Incomplete(out, rest_b)
+                if let Err((incomplete, rest_bytes)) =
+                    decode_binary_segment(&bytes, in_enc, &mut out)
+                {
+                    let rest = UniRest {
+                        head: UniRestHead::Bytes(rest_bytes, Some(t)),
+                        enclosing,
+                    };
+                    return if incomplete {
+                        UniOutcome::Incomplete(out, rest)
                     } else {
-                        UniOutcome::Error(out, rest_b)
+                        UniOutcome::Error(out, rest)
                     };
                 }
-                cur = RawWord::nil();
+                cur = t;
             } else {
                 return UniOutcome::BadArg;
             }
-        }
-        if !cur.is_nil() {
-            let Some(bytes) = read_whole_binary_bytes(heap, cur) else {
-                return UniOutcome::BadArg;
-            };
-            if let Err((incomp, rest_b)) = decode_binary_segment(&bytes, in_enc, &mut out) {
-                return if incomp {
-                    UniOutcome::Incomplete(out, rest_b)
+        } else if cur.is_nil() {
+            match enclosing.pop() {
+                Some(tail) => cur = tail,
+                None => return UniOutcome::Ok(out),
+            }
+        } else if let Some(bytes) = read_whole_binary_bytes(heap, cur) {
+            if let Err((incomplete, rest_bytes)) = decode_binary_segment(&bytes, in_enc, &mut out) {
+                let rest = UniRest {
+                    head: UniRestHead::Bytes(rest_bytes, None),
+                    enclosing,
+                };
+                return if incomplete {
+                    UniOutcome::Incomplete(out, rest)
                 } else {
-                    UniOutcome::Error(out, rest_b)
+                    UniOutcome::Error(out, rest)
                 };
             }
+            match enclosing.pop() {
+                Some(tail) => cur = tail,
+                None => return UniOutcome::Ok(out),
+            }
+        } else {
+            return UniOutcome::BadArg;
         }
     }
-    UniOutcome::Ok(out)
 }
 
 fn encode_chars_to_bytes(chars: &[char], out_enc: UniEnc) -> Result<Vec<u8>, usize> {
@@ -2726,20 +2805,20 @@ fn characters_to_binary_impl<'call>(
                 BifRet::ok(BifVal::from_raw_unchecked_call(tup))
             }
         },
-        UniOutcome::Error(prefix_chars, rest_bytes) => {
+        UniOutcome::Error(prefix_chars, rest) => {
             let ok_bytes = encode_chars_to_bytes(&prefix_chars, out_enc).unwrap_or_default();
             let prefix_bin = alloc_binary_raw(&mut env.ctx.heap, &ok_bytes);
-            let rest_bin = alloc_binary_raw(&mut env.ctx.heap, &rest_bytes);
+            let rest_bin = rest.alloc(&mut env.ctx.heap);
             let tup = env
                 .ctx
                 .heap
                 .alloc_tuple(&[RawWord::atom(ATOM_ERROR), prefix_bin, rest_bin]);
             BifRet::ok(BifVal::from_raw_unchecked_call(tup))
         }
-        UniOutcome::Incomplete(prefix_chars, rest_bytes) => {
+        UniOutcome::Incomplete(prefix_chars, rest) => {
             let ok_bytes = encode_chars_to_bytes(&prefix_chars, out_enc).unwrap_or_default();
             let prefix_bin = alloc_binary_raw(&mut env.ctx.heap, &ok_bytes);
-            let rest_bin = alloc_binary_raw(&mut env.ctx.heap, &rest_bytes);
+            let rest_bin = rest.alloc(&mut env.ctx.heap);
             let inc_atom = RawWord::atom(env.atoms.intern("incomplete"));
             let tup = env.ctx.heap.alloc_tuple(&[inc_atom, prefix_bin, rest_bin]);
             BifRet::ok(BifVal::from_raw_unchecked_call(tup))
@@ -2789,20 +2868,20 @@ fn characters_to_list_impl<'call>(
             let list = alloc_codepoint_list_in_heap(&mut env.ctx.heap, &cps);
             BifRet::ok(BifVal::from_raw_unchecked_call(list))
         }
-        UniOutcome::Error(prefix_chars, rest_bytes) => {
+        UniOutcome::Error(prefix_chars, rest) => {
             let cps: Vec<u32> = prefix_chars.iter().map(|&c| c as u32).collect();
             let prefix_list = alloc_codepoint_list_in_heap(&mut env.ctx.heap, &cps);
-            let rest_bin = alloc_binary_raw(&mut env.ctx.heap, &rest_bytes);
+            let rest_bin = rest.alloc(&mut env.ctx.heap);
             let tup = env
                 .ctx
                 .heap
                 .alloc_tuple(&[RawWord::atom(ATOM_ERROR), prefix_list, rest_bin]);
             BifRet::ok(BifVal::from_raw_unchecked_call(tup))
         }
-        UniOutcome::Incomplete(prefix_chars, rest_bytes) => {
+        UniOutcome::Incomplete(prefix_chars, rest) => {
             let cps: Vec<u32> = prefix_chars.iter().map(|&c| c as u32).collect();
             let prefix_list = alloc_codepoint_list_in_heap(&mut env.ctx.heap, &cps);
-            let rest_bin = alloc_binary_raw(&mut env.ctx.heap, &rest_bytes);
+            let rest_bin = rest.alloc(&mut env.ctx.heap);
             let inc_atom = RawWord::atom(env.atoms.intern("incomplete"));
             let tup = env.ctx.heap.alloc_tuple(&[inc_atom, prefix_list, rest_bin]);
             BifRet::ok(BifVal::from_raw_unchecked_call(tup))

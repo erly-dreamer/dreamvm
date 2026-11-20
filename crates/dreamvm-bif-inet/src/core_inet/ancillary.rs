@@ -231,7 +231,9 @@ fn control_value(
         }
         (libc::IPPROTO_IPV6, "pktinfo") if data.len() >= 20 => {
             let segments: Vec<BifVal<'_>> = data[..16]
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|pair| {
                     env.ctx
                         .brand_raw(RawWord::small(i64::from(u16::from_be_bytes([
@@ -251,10 +253,12 @@ fn control_value(
             if data.len() >= 2 * std::mem::size_of::<libc::c_long>() =>
         {
             let width = std::mem::size_of::<libc::c_long>();
+            // `c_long` is narrower than `i64` on 32-bit hosts.
+            #[allow(clippy::useless_conversion)]
             let field = |at: usize| {
                 let mut bytes = [0u8; std::mem::size_of::<libc::c_long>()];
                 bytes.copy_from_slice(&data[at..at + width]);
-                libc::c_long::from_ne_bytes(bytes) as i64
+                i64::from(libc::c_long::from_ne_bytes(bytes))
             };
             let seconds = alloc_i64_word(&mut env.ctx.heap, field(0));
             let fraction = alloc_i64_word(&mut env.ctx.heap, field(width));

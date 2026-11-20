@@ -48,6 +48,10 @@ pub struct NifInterception {
     pub functions: &'static [BifDeclaration],
     /// How `load_nif` responds for `so_basename`.
     pub fake_load: FakeLoad,
+    /// Atoms the native library creates when it loads, in creation order.
+    /// The intercepted `load_nif` interns them so atom indices, and with them
+    /// the order of atom-keyed small maps, follow the pinned OTP.
+    pub load_atoms: &'static [&'static str],
     /// Validated upstream package version.
     pub verified_against: VerifiedAgainst,
 }
@@ -102,6 +106,7 @@ macro_rules! register_nif_interception {
                 native_impl: env!("CARGO_PKG_NAME"),
                 functions: &[$($function),+],
                 fake_load: $fake_load,
+                load_atoms: &[],
                 verified_against: $crate::nif_interception::VerifiedAgainst {
                     provenance: $provenance,
                     version: $version,
@@ -120,6 +125,7 @@ pub static BUILT_IN_INTERCEPTIONS: &[NifInterception] = &[
         native_impl: "dreamvm-bif-crypto",
         functions: &[],
         fake_load: FakeLoad::AlreadyLoaded,
+        load_atoms: &[],
         verified_against: VerifiedAgainst {
             provenance: "OTP 29.0.5",
             version: "29.0.5",
@@ -132,6 +138,7 @@ pub static BUILT_IN_INTERCEPTIONS: &[NifInterception] = &[
         native_impl: "dreamvm-bif-zstd",
         functions: &[],
         fake_load: FakeLoad::AlreadyLoaded,
+        load_atoms: &[],
         verified_against: VerifiedAgainst {
             provenance: "OTP 29.0.5",
             version: "29.0.5",
@@ -144,6 +151,7 @@ pub static BUILT_IN_INTERCEPTIONS: &[NifInterception] = &[
         native_impl: "dreamvm-bif-erlang",
         functions: &[],
         fake_load: FakeLoad::AlreadyLoaded,
+        load_atoms: &[],
         verified_against: VerifiedAgainst {
             provenance: "OTP 29.0.5",
             version: "29.0.5",
@@ -156,6 +164,7 @@ pub static BUILT_IN_INTERCEPTIONS: &[NifInterception] = &[
         native_impl: "dreamvm-bif-asn1",
         functions: &[],
         fake_load: FakeLoad::AlreadyLoaded,
+        load_atoms: &[],
         verified_against: VerifiedAgainst {
             provenance: "OTP 29.0.5",
             version: "29.0.5",
@@ -168,6 +177,7 @@ pub static BUILT_IN_INTERCEPTIONS: &[NifInterception] = &[
         native_impl: "dreamvm-bif-password",
         functions: &[],
         fake_load: FakeLoad::AlreadyLoaded,
+        load_atoms: &[],
         verified_against: VerifiedAgainst {
             provenance: "hex bcrypt_elixir 3.3.2",
             version: "3.3.2",
@@ -180,6 +190,7 @@ pub static BUILT_IN_INTERCEPTIONS: &[NifInterception] = &[
         native_impl: "dreamvm-bif-password",
         functions: &[],
         fake_load: FakeLoad::AlreadyLoaded,
+        load_atoms: &[],
         verified_against: VerifiedAgainst {
             provenance: "hex argon2_elixir 4.1.3",
             version: "4.1.3",
@@ -192,6 +203,7 @@ pub static BUILT_IN_INTERCEPTIONS: &[NifInterception] = &[
         native_impl: "dreamvm-bif-erlang",
         functions: &[],
         fake_load: FakeLoad::Reload,
+        load_atoms: &[],
         verified_against: VerifiedAgainst {
             provenance: "OTP 29.0.5",
             version: "29.0.5",
@@ -204,6 +216,7 @@ pub static BUILT_IN_INTERCEPTIONS: &[NifInterception] = &[
         native_impl: "dreamvm-bif-inet",
         functions: &[],
         fake_load: FakeLoad::AlreadyLoaded,
+        load_atoms: &[],
         verified_against: VerifiedAgainst {
             provenance: "OTP 29.0.5",
             version: "29.0.5",
@@ -216,6 +229,7 @@ pub static BUILT_IN_INTERCEPTIONS: &[NifInterception] = &[
         native_impl: "dreamvm-bif-inet",
         functions: &[],
         fake_load: FakeLoad::AlreadyLoaded,
+        load_atoms: crate::prim_socket_load_atoms::PRIM_SOCKET_LOAD_ATOMS,
         verified_against: VerifiedAgainst {
             provenance: "OTP 29.0.5",
             version: "29.0.5",

@@ -2970,10 +2970,13 @@ fn dream_socket_support_queries_are_shaped_like_otp_and_truthful() {
     let socket_options = level_list(&socket_options);
     let ip_options = level_list(&ip_options);
     let ipv6_options = level_list(&ipv6_options);
+    // `supports(msg_flags | ioctl_requests | ioctl_flags)` fold `prim_socket`'s
+    // name maps, so their order is the pinned OTP's map iteration order (atom
+    // index for the small msg_flags map, HAMT order for the ioctl tables).
     let msg_flags = if cfg!(target_os = "linux") {
-        "[{cmsg_cloexec,true},{confirm,true},{ctrunc,true},{dontroute,true},{eor,true},{errqueue,true},{more,true},{nosignal,true},{oob,true},{peek,true},{trunc,true},{notification,false}]"
+        "[{peek,true},{oob,true},{notification,false},{nosignal,true},{errqueue,true},{eor,true},{ctrunc,true},{confirm,true},{cmsg_cloexec,true},{dontroute,true},{trunc,true},{more,true}]"
     } else {
-        "[{cmsg_cloexec,false},{confirm,false},{ctrunc,false},{dontroute,false},{eor,false},{errqueue,false},{more,false},{nosignal,false},{oob,false},{peek,false},{trunc,false},{notification,false}]"
+        "[{peek,false},{oob,false},{notification,false},{nosignal,false},{errqueue,false},{eor,false},{ctrunc,false},{confirm,false},{cmsg_cloexec,false},{dontroute,false},{trunc,false},{more,false}]"
     };
     // Protocol names and aliases are compared with pinned OTP above. They
     // identify known numbers independently of kernel open/build capability.
@@ -2983,14 +2986,14 @@ fn dream_socket_support_queries_are_shaped_like_otp_and_truthful() {
     // either, so OTP rejects both as unknown requests.
     let (ioctl_requests, ioctl_flags, nread_supported) = if cfg!(target_os = "linux") {
         (
-            "[{nread,true},{atmark,true},{gifconf,true},{gifname,true},{gifindex,true},{gifflags,true},{gifaddr,true},{gifdstaddr,true},{gifbrdaddr,true},{gifnetmask,true},{gifmtu,true},{gifhwaddr,true},{gifmap,true},{giftxqlen,true},{sifflags,true},{sifaddr,true},{sifdstaddr,true},{sifbrdaddr,true},{sifmtu,true},{siftxqlen,true}]",
-            "[{up,true},{broadcast,true},{debug,true},{loopback,true},{pointopoint,true},{notrailers,true},{knowsepoch,false},{running,true},{noarp,true},{promisc,true},{allmulti,true},{master,true},{oactive,false},{slave,true},{simplex,false},{multicast,true},{link0,false},{link1,false},{link2,false},{portsel,true},{automedia,true},{dynamic,true},{cantconfig,false},{lower_up,true},{ppromisc,false},{dormant,true},{monitor,false},{echo,true},{staticarp,false},{dying,false},{renaming,false},{nogroup,false},{dhcprunning,false},{private,false}]",
+            "[{siftxqlen,true},{sifmtu,true},{sifdstaddr,true},{sifbrdaddr,true},{sifaddr,true},{nread,true},{giftxqlen,true},{gifnetmask,true},{gifname,true},{gifmtu,true},{gifmap,true},{gifindex,true},{gifhwaddr,true},{gifflags,true},{gifdstaddr,true},{gifconf,true},{gifbrdaddr,true},{gifaddr,true},{atmark,true},{sifflags,true}]",
+            "[{promisc,true},{lower_up,true},{dynamic,true},{loopback,true},{dormant,true},{link2,false},{pointopoint,true},{debug,true},{dying,false},{ppromisc,false},{private,false},{renaming,false},{portsel,true},{up,true},{oactive,false},{dhcprunning,false},{automedia,true},{notrailers,true},{running,true},{slave,true},{noarp,true},{staticarp,false},{multicast,true},{monitor,false},{broadcast,true},{allmulti,true},{nogroup,false},{cantconfig,false},{echo,true},{simplex,false},{link0,false},{link1,false},{master,true},{knowsepoch,false}]",
             "true",
         )
     } else {
         (
             "[]",
-            "[{up,false},{broadcast,false},{debug,false},{loopback,false},{pointopoint,false},{notrailers,false},{knowsepoch,false},{running,false},{noarp,false},{promisc,false},{allmulti,false},{master,false},{oactive,false},{slave,false},{simplex,false},{multicast,false},{link0,false},{link1,false},{link2,false},{portsel,false},{automedia,false},{dynamic,false},{cantconfig,false},{lower_up,false},{ppromisc,false},{dormant,false},{monitor,false},{echo,false},{staticarp,false},{dying,false},{renaming,false},{nogroup,false},{dhcprunning,false},{private,false}]",
+            "[{promisc,false},{lower_up,false},{dynamic,false},{loopback,false},{dormant,false},{link2,false},{pointopoint,false},{debug,false},{dying,false},{ppromisc,false},{private,false},{renaming,false},{portsel,false},{up,false},{oactive,false},{dhcprunning,false},{automedia,false},{notrailers,false},{running,false},{slave,false},{noarp,false},{staticarp,false},{multicast,false},{monitor,false},{broadcast,false},{allmulti,false},{nogroup,false},{cantconfig,false},{echo,false},{simplex,false},{link0,false},{link1,false},{master,false},{knowsepoch,false}]",
             "false",
         )
     };

@@ -31,7 +31,10 @@ and `pending` `on_load` module lifecycles inside `CodeServer`.
   `parse_boot_script`), `.app`/`sys.config`/`vm.args` parsing (`artifacts`),
   and `application_controller:start/1` descriptor packing (`app_descriptor`),
   plus link-time NIF package interception metadata (`nif_interception`,
-  `register_nif_interception!`).
+  `register_nif_interception!`). An interception's `load_atoms` lists the
+  atoms its native library creates at load, in OTP's order; the intercepted
+  `load_nif` interns them so atom-keyed small maps iterate as on OTP
+  (`prim_socket`'s come from `prim_socket_nif.c`).
 - **Compact instruction and inline-cache descriptors (`lib.rs`).** Defines
   `Insn(u64)`, `Opcode`, `Reg16` (`X`/`Y` register tags), `Op16` (`XReg`,
   `YReg`, `SmallImm14`, `LiteralIdx14`), `JumpTableDesc` (`DenseInt` O(1)
