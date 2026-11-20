@@ -42,5 +42,6 @@ pub use sdk::{
     ShutdownError, ShutdownOutcome, SpawnError, SupervisorChild, SupervisorChildCounts,
     SupervisorChildStartError, SupervisorChildStatus, SupervisorHandle, SupervisorOperationError,
     SupervisorSpec, SupervisorStartError, SupervisorStrategy, ThreadCtx, TypedAction,
-    TypedCallReply, TypedGenServer, Vm, VmConfig, atom, classify_delivery_slab, home,
+    TypedCallReply, TypedGenServer, TypedHibernate, Vm, VmConfig, atom, classify_delivery_slab,
+    home,
 };

@@ -1069,6 +1069,8 @@ impl ServiceContext<'_> {
 pub enum TypedCallReply<R, S: ?Sized> {
     /// Send `R` to the caller and keep running.
     Reply(R),
+    /// Send `R` to the caller, then hibernate (`{reply, Reply, State, hibernate}`).
+    ReplyHibernate(R),
     /// Defer replying (use [`ServiceContext::take_reply_to`] + [`Node::reply`]).
     NoReply,
     /// Send `reply` to the caller and stop the service with `reason_atom`.
@@ -1111,6 +1113,8 @@ impl<R, S: ?Sized> TypedCallReply<R, S> {
 pub enum TypedAction<S: ?Sized> {
     /// Keep running.
     Continue,
+    /// Keep running, hibernating first (`{noreply, State, hibernate}`).
+    Hibernate,
     /// Stop the service with `reason_atom`.
     Stop {
         /// OTP exit reason atom string.
@@ -1163,7 +1167,14 @@ pub trait DispatchTypedCalls<S: TypedGenServer> {
         dec: &TurnDecoder<'a, 'turn>,
         req_bw: dreamvm_core_word::BrandWord<'turn>,
         ctx: &mut ServiceContext<'_>,
-    ) -> Option<(Option<DetachedTermSlab>, Option<String>)>;
+    ) -> Option<CallDispatch>;
+}
+
+/// What one dispatched typed call produced.
+pub struct CallDispatch {
+    reply: Option<DetachedTermSlab>,
+    stop: Option<String>,
+    hibernate: bool,
 }
 
 impl<S, R> DispatchTypedCalls<S> for R
@@ -1176,7 +1187,7 @@ where
         dec: &TurnDecoder<'a, 'turn>,
         req_bw: dreamvm_core_word::BrandWord<'turn>,
         ctx: &mut ServiceContext<'_>,
-    ) -> Option<(Option<DetachedTermSlab>, Option<String>)> {
+    ) -> Option<CallDispatch> {
         let req = R::decode_beam(dec, req_bw).ok()?;
         let n = &ctx.node.core.inner;
         match <S as HandleCall<R>>::handle_call(service, req, ctx) {
@@ -1190,9 +1201,33 @@ where
                     n.creation,
                 )
                 .ok()?;
-                Some((Some(slab), None))
+                Some(CallDispatch {
+                    reply: Some(slab),
+                    stop: None,
+                    hibernate: false,
+                })
             }
-            TypedCallReply::NoReply => Some((None, None)),
+            TypedCallReply::ReplyHibernate(rep) => {
+                let slab = encode_to_detached_slab_with_node(
+                    &rep,
+                    Arc::clone(&n.atoms),
+                    Some(Arc::clone(&n.resources)),
+                    Some(&n.nodes),
+                    &n.node_atom,
+                    n.creation,
+                )
+                .ok()?;
+                Some(CallDispatch {
+                    reply: Some(slab),
+                    stop: None,
+                    hibernate: true,
+                })
+            }
+            TypedCallReply::NoReply => Some(CallDispatch {
+                reply: None,
+                stop: None,
+                hibernate: false,
+            }),
             TypedCallReply::StopWithReply { reply, reason_atom } => {
                 let slab = encode_to_detached_slab_with_node(
                     &reply,
@@ -1203,9 +1238,17 @@ where
                     n.creation,
                 )
                 .ok()?;
-                Some((Some(slab), Some(reason_atom)))
+                Some(CallDispatch {
+                    reply: Some(slab),
+                    stop: Some(reason_atom),
+                    hibernate: false,
+                })
             }
-            TypedCallReply::Stop { reason_atom, .. } => Some((None, Some(reason_atom))),
+            TypedCallReply::Stop { reason_atom, .. } => Some(CallDispatch {
+                reply: None,
+                stop: Some(reason_atom),
+                hibernate: false,
+            }),
         }
     }
 }
@@ -1221,7 +1264,7 @@ where
         dec: &TurnDecoder<'a, 'turn>,
         req_bw: dreamvm_core_word::BrandWord<'turn>,
         ctx: &mut ServiceContext<'_>,
-    ) -> Option<(Option<DetachedTermSlab>, Option<String>)> {
+    ) -> Option<CallDispatch> {
         Head::try_dispatch(service, dec, req_bw, ctx)
             .or_else(|| Tail::try_dispatch(service, dec, req_bw, ctx))
     }
@@ -1258,13 +1301,150 @@ pub trait TypedGenServer: Send + Sized + 'static {
     fn terminate(self, _reason_atom: &str, _context: &mut ServiceContext<'_>) {}
 }
 
+/// A typed service whose state can be compacted while it waits.
+///
+/// Start it with [`ServiceSpec::hibernating_typed`] or
+/// [`ServiceStart::hibernating_typed`]; it hibernates on
+/// [`TypedCallReply::ReplyHibernate`], [`TypedAction::Hibernate`], or an idle
+/// [`HibernateAfter::After`] deadline, and resumes before its next message.
+pub trait TypedHibernate: TypedGenServer {
+    /// The cheaper state kept while the service sleeps.
+    type Dormant: Send + 'static;
+
+    /// Replaces the working state with its dormant form.
+    fn hibernate(self) -> Self::Dormant;
+
+    /// Rebuilds the working state before the next message.
+    ///
+    /// # Errors
+    ///
+    /// `Err(reason)` exits the service with `reason`.
+    fn resume(dormant: Self::Dormant) -> Result<Self, OwnedTerm>;
+}
+
+/// Internal message that re-checks an idle typed service for hibernation.
+const TYPED_HIBERNATE_TICK: &str = "$dreamvm_typed_hibernate";
+
+type DormantState = Box<dyn std::any::Any + Send>;
+
+/// A [`TypedHibernate`] service's hooks, erased so the home stays one type.
+struct TypedHibernation<S> {
+    after: HibernateAfter,
+    hibernate: fn(S) -> DormantState,
+    resume: fn(DormantState) -> Result<S, OwnedTerm>,
+}
+
+impl<S: TypedHibernate> TypedHibernation<S> {
+    fn new(after: HibernateAfter) -> Self {
+        Self {
+            after,
+            hibernate: |state| Box::new(state.hibernate()),
+            resume: |dormant| {
+                let dormant = dormant
+                    .downcast::<S::Dormant>()
+                    .expect("dormant state has the service's own type");
+                S::resume(*dormant)
+            },
+        }
+    }
+}
+
+enum TypedSlot<S> {
+    Active(S),
+    Dormant(DormantState),
+    Gone,
+}
+
 struct TypedGenServerHome<S: TypedGenServer> {
     owner: CoreResourceOwner,
     _owner_down: SharedOwnerDownGuard,
-    state: Option<S>,
+    state: TypedSlot<S>,
+    hibernation: Option<TypedHibernation<S>>,
+    last_activity: Instant,
     self_pid: Pid,
     raw_pid: RawWord,
     node: Node,
+}
+
+impl<S: TypedGenServer> TypedGenServerHome<S> {
+    fn arm_hibernate_check(&self) {
+        let Some(TypedHibernation {
+            after: HibernateAfter::After(idle),
+            ..
+        }) = self.hibernation
+        else {
+            return;
+        };
+        let inner = &self.node.core.inner;
+        if let Ok(tick) = dreamvm_nif::core_codec::encode_to_detached_slab(
+            &Atom::known(TYPED_HIBERNATE_TICK),
+            Arc::clone(&inner.atoms),
+            None,
+        ) {
+            let _ = inner.timers.arm_for_host(
+                dreamvm_fiber::FiberDest::RawPid(self.raw_pid),
+                idle,
+                tick,
+                false,
+            );
+        }
+    }
+
+    /// Keeps `service` working, or hibernates it when asked and supported.
+    fn park(&mut self, service: S, hibernate: bool) {
+        self.last_activity = Instant::now();
+        self.state = match &self.hibernation {
+            Some(hooks) if hibernate => TypedSlot::Dormant((hooks.hibernate)(service)),
+            _ => TypedSlot::Active(service),
+        };
+        self.arm_hibernate_check();
+    }
+
+    /// Handles the idle tick; `true` when `msg` was the tick.
+    fn idle_tick(&mut self, msg: RawWord) -> bool {
+        let inner = &self.node.core.inner;
+        if msg
+            .as_atom()
+            .and_then(|id| inner.atoms.resolve(id))
+            .as_deref()
+            != Some(TYPED_HIBERNATE_TICK)
+        {
+            return false;
+        }
+        if let Some(TypedHibernation {
+            after: HibernateAfter::After(idle),
+            hibernate,
+            ..
+        }) = self.hibernation
+        {
+            if self.last_activity.elapsed() >= idle {
+                if let TypedSlot::Active(service) =
+                    std::mem::replace(&mut self.state, TypedSlot::Gone)
+                {
+                    self.state = TypedSlot::Dormant(hibernate(service));
+                }
+            } else {
+                self.arm_hibernate_check();
+            }
+        }
+        true
+    }
+
+    /// The working state, resuming it from hibernation first.
+    fn take_service(&mut self) -> Result<Option<S>, OwnedTerm> {
+        match std::mem::replace(&mut self.state, TypedSlot::Gone) {
+            TypedSlot::Active(service) => Ok(Some(service)),
+            TypedSlot::Dormant(dormant) => {
+                let resume = self
+                    .hibernation
+                    .as_ref()
+                    .expect("only a hibernating service holds dormant state")
+                    .resume;
+                resume(dormant).map(Some)
+            }
+            TypedSlot::Gone => Ok(None),
+        }
+    }
 }
 
 pub(crate) struct SharedOwnerDownGuard {
@@ -1280,7 +1460,7 @@ impl Drop for SharedOwnerDownGuard {
 
 impl<S: TypedGenServer> Drop for TypedGenServerHome<S> {
     fn drop(&mut self) {
-        if let Some(st) = self.state.take() {
+        if let TypedSlot::Active(st) = std::mem::replace(&mut self.state, TypedSlot::Gone) {
             let mut ctx = ServiceContext {
                 self_pid: self.self_pid.clone(),
                 raw_pid: self.raw_pid,
@@ -1305,8 +1485,23 @@ impl<S: TypedGenServer> ServiceHomeObj for TypedGenServerHome<S> {
         outbound: &mut Vec<(RawWord, DetachedTerm)>,
         alias_outbound: &mut Vec<(u64, DetachedTerm)>,
     ) -> ServiceTurnStep {
-        let Some(mut service) = self.state.take() else {
-            return ServiceTurnStep::stop_atom(ATOM_NORMAL);
+        if self.idle_tick(msg) {
+            return ServiceTurnStep::YieldMore;
+        }
+        let mut service = match self.take_service() {
+            Ok(Some(service)) => service,
+            Ok(None) => return ServiceTurnStep::stop_atom(ATOM_NORMAL),
+            Err(reason) => {
+                let inner = &self.node.core.inner;
+                return match crate::core_host::encode_to_detached(
+                    &reason,
+                    &inner.atoms,
+                    Some(&inner.resources),
+                ) {
+                    Ok(reason) => ServiceTurnStep::Stop { reason },
+                    Err(_) => ServiceTurnStep::stop_atom(inner.atoms.intern("system_limit")),
+                };
+            }
         };
 
         let n = &self.node.core.inner;
@@ -1322,8 +1517,7 @@ impl<S: TypedGenServer> ServiceHomeObj for TypedGenServerHome<S> {
                 client_raw: RawWord,
                 tag_ref_id: Option<u64>,
                 raw_tag: RawWord,
-                reply_slab: Option<DetachedTermSlab>,
-                stop_reason: Option<String>,
+                dispatched: CallDispatch,
             },
             Cast(C),
             Info(I),
@@ -1385,7 +1579,7 @@ impl<S: TypedGenServer> ServiceHomeObj for TypedGenServerHome<S> {
                                 node: &self.node,
                                 current_from: Some(reply_to),
                             };
-                            if let Some((reply_slab, stop_reason)) =
+                            if let Some(dispatched) =
                                 <S::Calls as DispatchTypedCalls<S>>::try_dispatch(
                                     &mut service,
                                     &dec,
@@ -1397,8 +1591,7 @@ impl<S: TypedGenServer> ServiceHomeObj for TypedGenServerHome<S> {
                                     client_raw: client_bw.raw(),
                                     tag_ref_id,
                                     raw_tag: tag_bw.raw(),
-                                    reply_slab,
-                                    stop_reason,
+                                    dispatched,
                                 };
                             }
                             return TurnEvent::Unhandled;
@@ -1423,15 +1616,17 @@ impl<S: TypedGenServer> ServiceHomeObj for TypedGenServerHome<S> {
             .unwrap_or(TurnEvent::Unhandled);
 
         let mut stop_reason_opt: Option<String> = None;
+        let mut hibernate = false;
         match turn_ev {
             TurnEvent::DispatchedCall {
                 client_raw,
                 tag_ref_id,
                 raw_tag,
-                reply_slab,
-                stop_reason,
+                dispatched,
             } => {
-                if let Some(slab) = reply_slab
+                hibernate = dispatched.hibernate;
+                let stop_reason = dispatched.stop;
+                if let Some(slab) = dispatched.reply
                     && let Some(reply_w) = copy_slab_onto_owner(heap, &slab)
                 {
                     let tag_w = if let Some(ref_id) = tag_ref_id {
@@ -1465,8 +1660,10 @@ impl<S: TypedGenServer> ServiceHomeObj for TypedGenServerHome<S> {
                     node: &self.node,
                     current_from: None,
                 };
-                if let TypedAction::Stop { reason_atom, .. } = service.handle_cast(cmsg, &mut ctx) {
-                    stop_reason_opt = Some(reason_atom);
+                match service.handle_cast(cmsg, &mut ctx) {
+                    TypedAction::Continue => {}
+                    TypedAction::Hibernate => hibernate = true,
+                    TypedAction::Stop { reason_atom, .. } => stop_reason_opt = Some(reason_atom),
                 }
             }
             TurnEvent::Info(imsg) => {
@@ -1477,8 +1674,10 @@ impl<S: TypedGenServer> ServiceHomeObj for TypedGenServerHome<S> {
                     node: &self.node,
                     current_from: None,
                 };
-                if let TypedAction::Stop { reason_atom, .. } = service.handle_info(imsg, &mut ctx) {
-                    stop_reason_opt = Some(reason_atom);
+                match service.handle_info(imsg, &mut ctx) {
+                    TypedAction::Continue => {}
+                    TypedAction::Hibernate => hibernate = true,
+                    TypedAction::Stop { reason_atom, .. } => stop_reason_opt = Some(reason_atom),
                 }
             }
             TurnEvent::Unhandled => {}
@@ -1500,7 +1699,7 @@ impl<S: TypedGenServer> ServiceHomeObj for TypedGenServerHome<S> {
             };
             ServiceTurnStep::stop_atom(reason_atom)
         } else {
-            self.state = Some(service);
+            self.park(service, hibernate);
             ServiceTurnStep::YieldMore
         }
     }
@@ -1525,7 +1724,24 @@ impl ServiceStart {
         Self {
             registered_name: None,
             spawner: Box::new(move |node, reg_name, link_to| {
-                spawn_typed_service_inner(&node, reg_name, link_to, move |_ctx| Ok(service))
+                spawn_typed_service_inner(&node, reg_name, link_to, None, move |_ctx| Ok(service))
+            }),
+        }
+    }
+
+    /// One existing [`TypedHibernate`] value that hibernates on a hibernate
+    /// reply or action, or after `hibernate_after` without messages.
+    pub fn hibernating_typed<S: TypedHibernate>(
+        service: S,
+        hibernate_after: HibernateAfter,
+    ) -> Self {
+        Self {
+            registered_name: None,
+            spawner: Box::new(move |node, reg_name, link_to| {
+                let hibernation = Some(TypedHibernation::new(hibernate_after));
+                spawn_typed_service_inner(&node, reg_name, link_to, hibernation, move |_ctx| {
+                    Ok(service)
+                })
             }),
         }
     }
@@ -1657,7 +1873,7 @@ impl ServiceSpec {
         Self {
             registered_name: None,
             spawner: Arc::new(Mutex::new(move |node, reg_name, link_to| {
-                spawn_typed_service_inner(&node, reg_name, link_to, |ctx| {
+                spawn_typed_service_inner(&node, reg_name, link_to, None, |ctx| {
                     let output = init(ctx);
                     output.into_service_init(ctx.node)
                 })
@@ -1681,13 +1897,34 @@ impl ServiceSpec {
         Self {
             registered_name: None,
             spawner: Arc::new(Mutex::new(move |node, reg_name, link_to| {
-                spawn_typed_service_inner(&node, reg_name, link_to, |ctx| {
+                spawn_typed_service_inner(&node, reg_name, link_to, None, |ctx| {
                     let rt = tokio::runtime::Builder::new_current_thread()
                         .enable_all()
                         .build()
                         .map_err(|e| init_failure_reason(ctx.node, &e.to_string()))?;
                     let output = rt.block_on(init(ctx));
                     output.into_service_init(ctx.node)
+                })
+            })),
+        }
+    }
+
+    /// A [`TypedHibernate`] service built by `constructor` that hibernates on a
+    /// hibernate reply or action, or after `hibernate_after` without messages.
+    ///
+    /// The constructor returns the service or `Result<S, E>`; see [`IntoServiceInit`].
+    pub fn hibernating_typed<S, O, F>(mut constructor: F, hibernate_after: HibernateAfter) -> Self
+    where
+        S: TypedHibernate,
+        O: IntoServiceInit<S>,
+        F: FnMut() -> O + Send + 'static,
+    {
+        Self {
+            registered_name: None,
+            spawner: Arc::new(Mutex::new(move |node: Node, reg_name, link_to| {
+                let hibernation = Some(TypedHibernation::new(hibernate_after));
+                spawn_typed_service_inner(&node, reg_name, link_to, hibernation, |ctx| {
+                    constructor().into_service_init(ctx.node)
                 })
             })),
         }
@@ -1767,6 +2004,7 @@ fn spawn_typed_service_inner<S, F>(
     node: &Node,
     reg_name: Option<String>,
     initial_link: Option<RawWord>,
+    hibernation: Option<TypedHibernation<S>>,
     init: F,
 ) -> Result<ProcessHandle, SpawnError>
 where
@@ -1781,14 +2019,18 @@ where
             node,
         };
         let state = init(&mut init_ctx).map_err(|reason| SpawnError::InitFailed { reason })?;
-        Ok(Box::new(TypedGenServerHome {
+        let home = TypedGenServerHome {
             owner: seat.owner,
             _owner_down: seat.owner_down,
-            state: Some(state),
+            state: TypedSlot::Active(state),
+            hibernation,
+            last_activity: Instant::now(),
             self_pid: seat.self_pid,
             raw_pid: seat.raw_pid,
             node: node.clone(),
-        }))
+        };
+        home.arm_hibernate_check();
+        Ok(Box::new(home))
     })
 }
 
