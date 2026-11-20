@@ -16,7 +16,7 @@
 mod stateless;
 
 mod call_on_load;
-mod canonical_bifs;
+use dreamvm_core_bif::canonical_bifs;
 mod checksum;
 #[doc(hidden)]
 pub mod core_bifs;

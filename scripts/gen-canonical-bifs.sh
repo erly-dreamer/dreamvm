@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# Regenerate crates/dreamvm-bif-erlang/src/canonical_bifs.rs from OTP's
+# Regenerate crates/dreamvm-core-bif/src/canonical_bifs.rs from OTP's
 # bif.tab, then verify every entry against the live (mise.toml-pinned) OTP
 # emulator's erlang:is_builtin/3.
 #
@@ -22,7 +22,7 @@ set -euo pipefail
 OTP_DIR="${1:-$HOME/github/erlang/otp}"
 BIF_TAB="$OTP_DIR/erts/emulator/beam/bif.tab"
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-OUT="$REPO_ROOT/crates/dreamvm-bif-erlang/src/canonical_bifs.rs"
+OUT="$REPO_ROOT/crates/dreamvm-core-bif/src/canonical_bifs.rs"
 
 [ -f "$BIF_TAB" ] || { echo "bif.tab not found: $BIF_TAB" >&2; exit 1; }
 

@@ -3308,9 +3308,46 @@ pub fn dispatch_mfa_dynamic_with_kernel<'code>(
     is_tail: bool,
     kctx: Option<&mut KernelTurnCtx<'_>>,
 ) -> Result<Option<usize>, TurnOutcome> {
+    // A BIF reached through a fun, `apply` or an export pays no entry reduction in OTP;
+    // only a direct `call_ext` to an ordinary BIF does. The BIF dispatch charges that
+    // entry, so refund it here.
+    if pays_no_indirect_entry(env.atoms, mod_atom, fun_atom, arity) {
+        *reds = reds.saturating_add(1);
+    }
     dispatch_mfa_with_ic_kernel(
         env, pc, reds, mod_atom, fun_atom, arity, is_tail, None, kctx,
     )
+}
+
+/// Whether a call reaching `M:F/A` indirectly owes a refund of the entry reduction the
+/// BIF dispatch charges: true for an ordinary OTP BIF (`bif.tab`). Heavy BIFs (`hbif`)
+/// charge no entry anywhere, and `apply/2,3` is OTP's dispatch, not a BIF body.
+fn pays_no_indirect_entry(
+    atoms: Option<&AtomTable>,
+    mod_atom: u32,
+    fun_atom: u32,
+    arity: u8,
+) -> bool {
+    const NOT_ORDINARY: [(&str, &str, u8); 9] = [
+        ("erlang", "erase", 1),
+        ("erlang", "put", 2),
+        ("erlang", "process_info", 1),
+        ("erlang", "process_info", 2),
+        ("erlang", "hibernate", 3),
+        ("erts_internal", "garbage_collect", 1),
+        ("erts_internal", "check_process_code", 1),
+        ("erlang", "apply", 2),
+        ("erlang", "apply", 3),
+    ];
+    let Some(atoms) = atoms else {
+        return false;
+    };
+    atoms
+        .with_pair_str(mod_atom, fun_atom, |m, f| {
+            dreamvm_core_bif::canonical_bifs::is_canonical_bif(m, f, u32::from(arity))
+                && !NOT_ORDINARY.contains(&(m, f, arity))
+        })
+        .unwrap_or(false)
 }
 
 /// Dispatches an external `M:F/A` call with optional `16 B` `BifIC` inline cache.
@@ -3799,7 +3836,7 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                 return raise_beam_error(env, pc, *reds, ATOM_EXIT, reason).map(Some);
             }
             ("put", 2) => {
-                *reds = reds.saturating_sub(1);
+                // A heavy BIF (`hbif`): no entry reduction.
                 let old = pdict_put(env, env.regs[0], env.regs[1]);
                 return finish_bif_call_return(env, pc, *reds, old, is_tail, kctx);
             }
@@ -3829,7 +3866,7 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                 return finish_bif_call_return(env, pc, *reds, all, is_tail, kctx);
             }
             ("erase", 1) => {
-                *reds = reds.saturating_sub(1);
+                // A heavy BIF (`hbif`): no entry reduction.
                 let v = pdict_erase_one(env, env.regs[0]);
                 return finish_bif_call_return(env, pc, *reds, v, is_tail, kctx);
             }

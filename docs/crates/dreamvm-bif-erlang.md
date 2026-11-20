@@ -6,7 +6,7 @@ Layer: 6 (see `crates/xtask/src/check_layers.rs`)
 `erts_internal`, `code`, `os`, `re`, `zlib`, `atomics`, `counters`, and
 `prim_buffer` on `dreamvm-core-bif` (`src/core_bifs.rs`), alongside terminal
 mode restoration helpers (`src/prim_tty.rs`) and the canonical OTP C-BIF
-membership table (`src/canonical_bifs.rs`).
+membership table (`dreamvm_core_bif::canonical_bifs`, re-exported).
 
 Fast inline BIFs (arithmetic, comparisons, type tests, binary/tuple/map
 primitives, `term_to_binary`, `binary_to_term`, `phash2`, Unicode codecs, and
@@ -48,7 +48,7 @@ all `CoreBifRegistration` slices via `dreamvm_bif_erlang::core_bif_link_anchor()
   `delete_element/2`, `append/2`, `subtract/2` and `list_to_ref/1`.
   `list_to_ref/1` accepts the `#Ref<0.A.B.C>` strings `ref_to_list/1` prints
   (three parts below 2^18); other strings raise `badarg`.
-- **`src/canonical_bifs.rs`**: exports `CANONICAL_BIFS` and `is_canonical_bif`,
+- **`canonical_bifs`** (lives in `dreamvm-core-bif` so the executor can consult it): re-exports `CANONICAL_BIFS` and `is_canonical_bif`,
   the sorted OTP 29 `bif.tab` membership table used to distinguish C-implemented
   built-ins (`erlang:is_builtin/3`) from Erlang-implemented stdlib functions.
 - **`src/prim_tty.rs`**: maintains ERTS's cooked-terminal save/restore invariant
@@ -129,7 +129,7 @@ all non-zlib modules. `Cargo.toml` sets `unsafe_code = "deny"` and opens
 - Unit and oracle tests in `re_selected.rs` (`tests/oracles/re_oracle.toml`),
   `re.rs`, `re_pcre2.rs`, `zlib_deflate_ffi.rs`, `zlib_inflate_ffi.rs`,
   `checksum.rs`, `prim_tty.rs`, `os_info.rs`, `time_calendar.rs`, and
-  `canonical_bifs.rs`, and `term_conversions.rs`.
+  and `term_conversions.rs`.
 - CLI differentials against pinned OTP: `dream_dist_bif_diff` (`dist_ctrl_*`) and
   `dream_term_ops_diff` (the pure term operations). `dream_dreamvm_info` (CLI
   VM) and the `dreamvm_info` host-runtime test (SDK VM) cover the `dreamvm:*`

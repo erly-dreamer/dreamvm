@@ -4127,7 +4127,7 @@ fn impl_erlang_decode_packet_3<'call>(
 // ============================================================================
 
 macro_rules! register_erl_cbif {
-    ($fn_ident:ident, $impl_fn:ident, $mod_name:literal, $name:literal, $arity:literal, $cost:literal, $is_pub:literal) => {
+    ($fn_ident:ident, $impl_fn:ident, $mod_name:literal, $name:literal, $arity:literal, $is_pub:literal $(,)?) => {
         fn $fn_ident<'call>(
             env: &mut CoreBifEnv<'_, 'call, '_>,
             args: &[BifVal<'call>],
@@ -4140,7 +4140,9 @@ macro_rules! register_erl_cbif {
                 module: $mod_name,
                 function: $name,
                 arity: $arity,
-                base_cost: $cost,
+                // An ordinary BIF: one reduction, as OTP charges (`BUMP_REDS` only where
+                // the BIF does its own accounting).
+                base_cost: 1,
                 capability: None,
                 is_public: $is_pub,
                 wants_process: false,
@@ -4154,7 +4156,7 @@ macro_rules! register_erl_cbif {
 
 /// [`register_erl_cbif`] for a BIF that needs the calling process's pid.
 macro_rules! register_erl_process_cbif {
-    ($fn_ident:ident, $impl_fn:ident, $mod_name:literal, $name:literal, $arity:literal, $cost:literal, $is_pub:literal) => {
+    ($fn_ident:ident, $impl_fn:ident, $mod_name:literal, $name:literal, $arity:literal, $is_pub:literal $(,)?) => {
         fn $fn_ident<'call>(
             env: &mut CoreBifEnv<'_, 'call, '_>,
             args: &[BifVal<'call>],
@@ -4167,7 +4169,9 @@ macro_rules! register_erl_process_cbif {
                 module: $mod_name,
                 function: $name,
                 arity: $arity,
-                base_cost: $cost,
+                // An ordinary BIF: one reduction, as OTP charges (`BUMP_REDS` only where
+                // the BIF does its own accounting).
+                base_cost: 1,
                 capability: None,
                 is_public: $is_pub,
                 wants_process: true,
@@ -4186,8 +4190,7 @@ register_erl_cbif!(
     "erlang",
     "monotonic_time",
     0,
-    1,
-    true
+    true,
 );
 register_erl_cbif!(
     cbif_monotonic_time_1,
@@ -4195,8 +4198,7 @@ register_erl_cbif!(
     "erlang",
     "monotonic_time",
     1,
-    1,
-    true
+    true,
 );
 register_erl_cbif!(
     cbif_system_time_0,
@@ -4204,8 +4206,7 @@ register_erl_cbif!(
     "erlang",
     "system_time",
     0,
-    1,
-    true
+    true,
 );
 register_erl_cbif!(
     cbif_system_time_1,
@@ -4213,8 +4214,7 @@ register_erl_cbif!(
     "erlang",
     "system_time",
     1,
-    1,
-    true
+    true,
 );
 register_erl_cbif!(
     cbif_time_offset_0,
@@ -4222,8 +4222,7 @@ register_erl_cbif!(
     "erlang",
     "time_offset",
     0,
-    1,
-    true
+    true,
 );
 register_erl_cbif!(
     cbif_time_offset_1,
@@ -4231,8 +4230,7 @@ register_erl_cbif!(
     "erlang",
     "time_offset",
     1,
-    1,
-    true
+    true,
 );
 register_erl_cbif!(
     cbif_erts_time_unit_0,
@@ -4240,8 +4238,7 @@ register_erl_cbif!(
     "erts_internal",
     "time_unit",
     0,
-    1,
-    true
+    true,
 );
 register_erl_cbif!(
     cbif_erts_perf_unit_0,
@@ -4249,8 +4246,7 @@ register_erl_cbif!(
     "erts_internal",
     "perf_counter_unit",
     0,
-    1,
-    true
+    true,
 );
 register_erl_cbif!(
     cbif_unique_integer_0,
@@ -4258,8 +4254,7 @@ register_erl_cbif!(
     "erlang",
     "unique_integer",
     0,
-    1,
-    true
+    true,
 );
 register_erl_cbif!(
     cbif_unique_integer_1,
@@ -4267,8 +4262,7 @@ register_erl_cbif!(
     "erlang",
     "unique_integer",
     1,
-    1,
-    true
+    true,
 );
 register_erl_cbif!(
     cbif_timestamp_0,
@@ -4276,36 +4270,18 @@ register_erl_cbif!(
     "erlang",
     "timestamp",
     0,
-    1,
-    true
+    true,
 );
-register_erl_cbif!(cbif_now_0, impl_erlang_now_0, "erlang", "now", 0, 1, true);
-register_erl_cbif!(
-    cbif_date_0,
-    impl_erlang_date_0,
-    "erlang",
-    "date",
-    0,
-    1,
-    true
-);
-register_erl_cbif!(
-    cbif_time_0,
-    impl_erlang_time_0,
-    "erlang",
-    "time",
-    0,
-    1,
-    true
-);
+register_erl_cbif!(cbif_now_0, impl_erlang_now_0, "erlang", "now", 0, true,);
+register_erl_cbif!(cbif_date_0, impl_erlang_date_0, "erlang", "date", 0, true,);
+register_erl_cbif!(cbif_time_0, impl_erlang_time_0, "erlang", "time", 0, true,);
 register_erl_cbif!(
     cbif_localtime_0,
     impl_erlang_localtime_0,
     "erlang",
     "localtime",
     0,
-    1,
-    true
+    true,
 );
 register_erl_cbif!(
     cbif_universaltime_0,
@@ -4313,8 +4289,7 @@ register_erl_cbif!(
     "erlang",
     "universaltime",
     0,
-    1,
-    true
+    true,
 );
 register_erl_cbif!(
     cbif_posix_to_univ_1,
@@ -4322,8 +4297,7 @@ register_erl_cbif!(
     "erlang",
     "posixtime_to_universaltime",
     1,
-    1,
-    true
+    true,
 );
 register_erl_cbif!(
     cbif_univ_to_posix_1,
@@ -4331,8 +4305,7 @@ register_erl_cbif!(
     "erlang",
     "universaltime_to_posixtime",
     1,
-    1,
-    true
+    true,
 );
 register_erl_cbif!(
     cbif_univ_to_local_1,
@@ -4340,8 +4313,7 @@ register_erl_cbif!(
     "erlang",
     "universaltime_to_localtime",
     1,
-    2,
-    true
+    true,
 );
 register_erl_cbif!(
     cbif_local_to_univ_1,
@@ -4349,8 +4321,7 @@ register_erl_cbif!(
     "erlang",
     "localtime_to_universaltime",
     1,
-    2,
-    true
+    true,
 );
 register_erl_cbif!(
     cbif_local_to_univ_2,
@@ -4358,8 +4329,7 @@ register_erl_cbif!(
     "erlang",
     "localtime_to_universaltime",
     2,
-    2,
-    true
+    true,
 );
 
 // `os`
@@ -4369,8 +4339,7 @@ register_erl_cbif!(
     "os",
     "system_time",
     0,
-    1,
-    true
+    true,
 );
 register_erl_cbif!(
     cbif_os_system_time_1,
@@ -4378,8 +4347,7 @@ register_erl_cbif!(
     "os",
     "system_time",
     1,
-    1,
-    true
+    true,
 );
 register_erl_cbif!(
     cbif_os_perf_counter_0,
@@ -4387,8 +4355,7 @@ register_erl_cbif!(
     "os",
     "perf_counter",
     0,
-    1,
-    true
+    true,
 );
 register_erl_cbif!(
     cbif_os_timestamp_0,
@@ -4396,64 +4363,36 @@ register_erl_cbif!(
     "os",
     "timestamp",
     0,
-    1,
-    true
+    true,
 );
-register_erl_cbif!(cbif_os_env_0, impl_os_env_0, "os", "env", 0, 10, true);
-register_erl_cbif!(
-    cbif_os_getenv_1,
-    impl_os_getenv_1,
-    "os",
-    "getenv",
-    1,
-    1,
-    true
-);
-register_erl_cbif!(
-    cbif_os_putenv_2,
-    impl_os_putenv_2,
-    "os",
-    "putenv",
-    2,
-    10,
-    true
-);
+register_erl_cbif!(cbif_os_env_0, impl_os_env_0, "os", "env", 0, true,);
+register_erl_cbif!(cbif_os_getenv_1, impl_os_getenv_1, "os", "getenv", 1, true,);
+register_erl_cbif!(cbif_os_putenv_2, impl_os_putenv_2, "os", "putenv", 2, true,);
 register_erl_cbif!(
     cbif_os_unsetenv_1,
     impl_os_unsetenv_1,
     "os",
     "unsetenv",
     1,
-    10,
-    true
+    true,
 );
-register_erl_cbif!(cbif_os_type_0, impl_os_type_0, "os", "type", 0, 1, true);
+register_erl_cbif!(cbif_os_type_0, impl_os_type_0, "os", "type", 0, true,);
 register_erl_cbif!(
     cbif_os_version_0,
     impl_os_version_0,
     "os",
     "version",
     0,
-    1,
-    true
+    true,
 );
-register_erl_cbif!(
-    cbif_os_getpid_0,
-    impl_os_getpid_0,
-    "os",
-    "getpid",
-    0,
-    1,
-    true
-);
+register_erl_cbif!(cbif_os_getpid_0, impl_os_getpid_0, "os", "getpid", 0, true,);
 register_erl_cbif!(
     cbif_os_set_signal_2,
     impl_os_set_signal_2,
     "os",
     "set_signal",
     2,
-    5,
-    true
+    true,
 );
 
 // `prim_tty` NIFs (`prim_tty_nif.rs`)
@@ -4463,8 +4402,7 @@ register_erl_cbif!(
     "prim_tty",
     "isatty",
     1,
-    1,
-    false
+    false,
 );
 register_erl_cbif!(
     cbif_prim_tty_tty_create_1,
@@ -4472,8 +4410,7 @@ register_erl_cbif!(
     "prim_tty",
     "tty_create",
     1,
-    1,
-    false
+    false,
 );
 register_erl_cbif!(
     cbif_prim_tty_tty_init_2,
@@ -4481,8 +4418,7 @@ register_erl_cbif!(
     "prim_tty",
     "tty_init",
     2,
-    1,
-    false
+    false,
 );
 register_erl_cbif!(
     cbif_prim_tty_setlocale_1,
@@ -4490,8 +4426,7 @@ register_erl_cbif!(
     "prim_tty",
     "setlocale",
     1,
-    1,
-    false
+    false,
 );
 register_erl_process_cbif!(
     cbif_prim_tty_tty_select_2,
@@ -4499,8 +4434,7 @@ register_erl_process_cbif!(
     "prim_tty",
     "tty_select",
     2,
-    1,
-    false
+    false,
 );
 register_erl_cbif!(
     cbif_prim_tty_tty_window_size_1,
@@ -4508,8 +4442,7 @@ register_erl_cbif!(
     "prim_tty",
     "tty_window_size",
     1,
-    1,
-    false
+    false,
 );
 register_erl_cbif!(
     cbif_prim_tty_tty_encoding_1,
@@ -4517,8 +4450,7 @@ register_erl_cbif!(
     "prim_tty",
     "tty_encoding",
     1,
-    1,
-    false
+    false,
 );
 register_erl_cbif!(
     cbif_prim_tty_tty_is_open_2,
@@ -4526,8 +4458,7 @@ register_erl_cbif!(
     "prim_tty",
     "tty_is_open",
     2,
-    1,
-    false
+    false,
 );
 register_erl_cbif!(
     cbif_prim_tty_write_nif_2,
@@ -4535,8 +4466,7 @@ register_erl_cbif!(
     "prim_tty",
     "write_nif",
     2,
-    1,
-    false
+    false,
 );
 register_erl_process_cbif!(
     cbif_prim_tty_read_nif_3,
@@ -4544,8 +4474,7 @@ register_erl_process_cbif!(
     "prim_tty",
     "read_nif",
     3,
-    1,
-    false
+    false,
 );
 register_erl_cbif!(
     cbif_prim_tty_isprint_1,
@@ -4553,8 +4482,7 @@ register_erl_cbif!(
     "prim_tty",
     "isprint",
     1,
-    1,
-    false
+    false,
 );
 register_erl_cbif!(
     cbif_prim_tty_wcwidth_1,
@@ -4562,8 +4490,7 @@ register_erl_cbif!(
     "prim_tty",
     "wcwidth",
     1,
-    1,
-    false
+    false,
 );
 register_erl_cbif!(
     cbif_prim_tty_wcswidth_1,
@@ -4571,8 +4498,7 @@ register_erl_cbif!(
     "prim_tty",
     "wcswidth",
     1,
-    1,
-    false
+    false,
 );
 register_erl_cbif!(
     cbif_prim_tty_sizeof_wchar_0,
@@ -4580,8 +4506,7 @@ register_erl_cbif!(
     "prim_tty",
     "sizeof_wchar",
     0,
-    1,
-    false
+    false,
 );
 register_erl_cbif!(
     cbif_prim_tty_setupterm_nif_0,
@@ -4589,8 +4514,7 @@ register_erl_cbif!(
     "prim_tty",
     "setupterm_nif",
     0,
-    1,
-    false
+    false,
 );
 register_erl_cbif!(
     cbif_prim_tty_tigetnum_nif_1,
@@ -4598,8 +4522,7 @@ register_erl_cbif!(
     "prim_tty",
     "tigetnum_nif",
     1,
-    1,
-    false
+    false,
 );
 register_erl_cbif!(
     cbif_prim_tty_tigetflag_nif_1,
@@ -4607,8 +4530,7 @@ register_erl_cbif!(
     "prim_tty",
     "tigetflag_nif",
     1,
-    1,
-    false
+    false,
 );
 register_erl_cbif!(
     cbif_prim_tty_tigetstr_nif_1,
@@ -4616,8 +4538,7 @@ register_erl_cbif!(
     "prim_tty",
     "tigetstr_nif",
     1,
-    1,
-    false
+    false,
 );
 register_erl_cbif!(
     cbif_prim_tty_tinfo_nif_0,
@@ -4625,8 +4546,7 @@ register_erl_cbif!(
     "prim_tty",
     "tinfo_nif",
     0,
-    1,
-    false
+    false,
 );
 register_erl_cbif!(
     cbif_prim_tty_tputs_nif_2,
@@ -4634,20 +4554,18 @@ register_erl_cbif!(
     "prim_tty",
     "tputs_nif",
     2,
-    1,
-    false
+    false,
 );
 
 // Checksums, IO, Memory, System Flag, `code`
-register_erl_cbif!(cbif_md5_1, impl_erlang_md5_1, "erlang", "md5", 1, 10, true);
+register_erl_cbif!(cbif_md5_1, impl_erlang_md5_1, "erlang", "md5", 1, true,);
 register_erl_cbif!(
     cbif_md5_init_0,
     impl_erlang_md5_init_0,
     "erlang",
     "md5_init",
     0,
-    1,
-    true
+    true,
 );
 register_erl_cbif!(
     cbif_md5_update_2,
@@ -4655,8 +4573,7 @@ register_erl_cbif!(
     "erlang",
     "md5_update",
     2,
-    10,
-    true
+    true,
 );
 register_erl_cbif!(
     cbif_md5_final_1,
@@ -4664,8 +4581,7 @@ register_erl_cbif!(
     "erlang",
     "md5_final",
     1,
-    5,
-    true
+    true,
 );
 register_erl_cbif!(
     cbif_crc32_1,
@@ -4673,8 +4589,7 @@ register_erl_cbif!(
     "erlang",
     "crc32",
     1,
-    5,
-    true
+    true,
 );
 register_erl_cbif!(
     cbif_crc32_2,
@@ -4682,8 +4597,7 @@ register_erl_cbif!(
     "erlang",
     "crc32",
     2,
-    5,
-    true
+    true,
 );
 register_erl_cbif!(
     cbif_crc32_combine_3,
@@ -4691,8 +4605,7 @@ register_erl_cbif!(
     "erlang",
     "crc32_combine",
     3,
-    1,
-    true
+    true,
 );
 register_erl_cbif!(
     cbif_adler32_1,
@@ -4700,8 +4613,7 @@ register_erl_cbif!(
     "erlang",
     "adler32",
     1,
-    5,
-    true
+    true,
 );
 register_erl_cbif!(
     cbif_adler32_2,
@@ -4709,8 +4621,7 @@ register_erl_cbif!(
     "erlang",
     "adler32",
     2,
-    5,
-    true
+    true,
 );
 register_erl_cbif!(
     cbif_adler32_combine_3,
@@ -4718,8 +4629,7 @@ register_erl_cbif!(
     "erlang",
     "adler32_combine",
     3,
-    1,
-    true
+    true,
 );
 register_erl_cbif!(
     cbif_iolist_to_iovec_1,
@@ -4727,8 +4637,7 @@ register_erl_cbif!(
     "erlang",
     "iolist_to_iovec",
     1,
-    5,
-    true
+    true,
 );
 register_erl_cbif!(
     cbif_is_builtin_3,
@@ -4736,8 +4645,7 @@ register_erl_cbif!(
     "erlang",
     "is_builtin",
     3,
-    1,
-    true
+    true,
 );
 register_erl_cbif!(
     cbif_display_1,
@@ -4745,8 +4653,7 @@ register_erl_cbif!(
     "erlang",
     "display",
     1,
-    10,
-    true
+    true,
 );
 register_erl_cbif!(
     cbif_display_string_1,
@@ -4754,8 +4661,7 @@ register_erl_cbif!(
     "erlang",
     "display_string",
     1,
-    10,
-    true
+    true,
 );
 register_erl_cbif!(
     cbif_display_string_2,
@@ -4763,8 +4669,7 @@ register_erl_cbif!(
     "erlang",
     "display_string",
     2,
-    10,
-    true
+    true,
 );
 register_erl_cbif!(
     cbif_system_flag_2,
@@ -4772,8 +4677,7 @@ register_erl_cbif!(
     "erlang",
     "system_flag",
     2,
-    5,
-    true
+    true,
 );
 register_erl_cbif!(
     cbif_code_cov_sup_0,
@@ -4781,8 +4685,7 @@ register_erl_cbif!(
     "code",
     "coverage_support",
     0,
-    1,
-    true
+    true,
 );
 register_erl_cbif!(
     cbif_code_get_cov_0,
@@ -4790,8 +4693,7 @@ register_erl_cbif!(
     "code",
     "get_coverage_mode",
     0,
-    1,
-    true
+    true,
 );
 register_erl_cbif!(
     cbif_code_get_cov_1,
@@ -4799,8 +4701,7 @@ register_erl_cbif!(
     "code",
     "get_coverage_mode",
     1,
-    1,
-    true
+    true,
 );
 register_erl_cbif!(
     cbif_code_set_cov_1,
@@ -4808,8 +4709,7 @@ register_erl_cbif!(
     "code",
     "set_coverage_mode",
     1,
-    1,
-    true
+    true,
 );
 register_erl_cbif!(
     cbif_code_get_cov_2,
@@ -4817,8 +4717,7 @@ register_erl_cbif!(
     "code",
     "get_coverage",
     2,
-    1,
-    true
+    true,
 );
 register_erl_cbif!(
     cbif_code_reset_cov_1,
@@ -4826,8 +4725,7 @@ register_erl_cbif!(
     "code",
     "reset_coverage",
     1,
-    1,
-    true
+    true,
 );
 register_erl_cbif!(
     cbif_erl_debugger_supported_0,
@@ -4835,8 +4733,7 @@ register_erl_cbif!(
     "erl_debugger",
     "supported",
     0,
-    1,
-    true
+    true,
 );
 
 // `atomics`, `counters`, `prim_buffer`
@@ -4846,8 +4743,7 @@ register_erl_cbif!(
     "erts_internal",
     "atomics_new",
     2,
-    1,
-    true
+    true,
 );
 register_erl_cbif!(
     cbif_atomics_get_2,
@@ -4855,8 +4751,7 @@ register_erl_cbif!(
     "atomics",
     "get",
     2,
-    1,
-    true
+    true,
 );
 register_erl_cbif!(
     cbif_atomics_put_3,
@@ -4864,8 +4759,7 @@ register_erl_cbif!(
     "atomics",
     "put",
     3,
-    1,
-    true
+    true,
 );
 register_erl_cbif!(
     cbif_atomics_add_3,
@@ -4873,8 +4767,7 @@ register_erl_cbif!(
     "atomics",
     "add",
     3,
-    1,
-    true
+    true,
 );
 register_erl_cbif!(
     cbif_atomics_add_get_3,
@@ -4882,8 +4775,7 @@ register_erl_cbif!(
     "atomics",
     "add_get",
     3,
-    1,
-    true
+    true,
 );
 register_erl_cbif!(
     cbif_atomics_exchange_3,
@@ -4891,8 +4783,7 @@ register_erl_cbif!(
     "atomics",
     "exchange",
     3,
-    1,
-    true
+    true,
 );
 register_erl_cbif!(
     cbif_atomics_cmpxchg_4,
@@ -4900,8 +4791,7 @@ register_erl_cbif!(
     "atomics",
     "compare_exchange",
     4,
-    1,
-    true
+    true,
 );
 register_erl_cbif!(
     cbif_atomics_info_1,
@@ -4909,8 +4799,7 @@ register_erl_cbif!(
     "atomics",
     "info",
     1,
-    1,
-    true
+    true,
 );
 
 register_erl_cbif!(
@@ -4919,8 +4808,7 @@ register_erl_cbif!(
     "counters",
     "new",
     2,
-    1,
-    true
+    true,
 );
 inventory::submit! {
     CoreBifRegistration {
@@ -4984,8 +4872,7 @@ register_erl_cbif!(
     "counters",
     "info",
     1,
-    1,
-    true
+    true,
 );
 
 register_erl_cbif!(
@@ -4994,8 +4881,7 @@ register_erl_cbif!(
     "prim_buffer",
     "new",
     0,
-    1,
-    true
+    true,
 );
 register_erl_cbif!(
     cbif_pbuf_size_1,
@@ -5003,8 +4889,7 @@ register_erl_cbif!(
     "prim_buffer",
     "size",
     1,
-    1,
-    true
+    true,
 );
 register_erl_cbif!(
     cbif_pbuf_peek_1,
@@ -5012,8 +4897,7 @@ register_erl_cbif!(
     "prim_buffer",
     "peek_head",
     1,
-    2,
-    true
+    true,
 );
 register_erl_cbif!(
     cbif_pbuf_read_2,
@@ -5021,8 +4905,7 @@ register_erl_cbif!(
     "prim_buffer",
     "copying_read",
     2,
-    5,
-    true
+    true,
 );
 register_erl_cbif!(
     cbif_pbuf_write_2,
@@ -5030,8 +4913,7 @@ register_erl_cbif!(
     "prim_buffer",
     "write",
     2,
-    5,
-    true
+    true,
 );
 register_erl_cbif!(
     cbif_pbuf_skip_2,
@@ -5039,8 +4921,7 @@ register_erl_cbif!(
     "prim_buffer",
     "skip",
     2,
-    2,
-    true
+    true,
 );
 register_erl_cbif!(
     cbif_pbuf_find_2,
@@ -5048,8 +4929,7 @@ register_erl_cbif!(
     "prim_buffer",
     "find_byte_index",
     2,
-    5,
-    true
+    true,
 );
 register_erl_cbif!(
     cbif_pbuf_trylock_1,
@@ -5057,8 +4937,7 @@ register_erl_cbif!(
     "prim_buffer",
     "try_lock",
     1,
-    1,
-    true
+    true,
 );
 register_erl_cbif!(
     cbif_pbuf_unlock_1,
@@ -5066,8 +4945,7 @@ register_erl_cbif!(
     "prim_buffer",
     "unlock",
     1,
-    1,
-    true
+    true,
 );
 
 // `re`
@@ -5077,8 +4955,7 @@ register_erl_cbif!(
     "re",
     "version",
     0,
-    1,
-    true
+    true,
 );
 register_erl_cbif!(
     cbif_re_compile_1,
@@ -5086,8 +4963,7 @@ register_erl_cbif!(
     "re",
     "compile",
     1,
-    10,
-    true
+    true,
 );
 register_erl_cbif!(
     cbif_re_compile_2,
@@ -5095,28 +4971,18 @@ register_erl_cbif!(
     "re",
     "compile",
     2,
-    10,
-    true
+    true,
 );
-register_erl_cbif!(
-    cbif_re_import_1,
-    impl_re_import_1,
-    "re",
-    "import",
-    1,
-    10,
-    true
-);
-register_erl_cbif!(cbif_re_run_2, impl_re_run_2, "re", "run", 2, 5, true);
-register_erl_cbif!(cbif_re_run_3, impl_re_run_3, "re", "run", 3, 5, true);
+register_erl_cbif!(cbif_re_import_1, impl_re_import_1, "re", "import", 1, true,);
+register_erl_cbif!(cbif_re_run_2, impl_re_run_2, "re", "run", 2, true,);
+register_erl_cbif!(cbif_re_run_3, impl_re_run_3, "re", "run", 3, true,);
 register_erl_cbif!(
     cbif_re_internal_run_4,
     impl_re_internal_run_4,
     "re",
     "internal_run",
     4,
-    5,
-    true
+    true,
 );
 register_erl_cbif!(
     cbif_re_inspect_2,
@@ -5124,8 +4990,7 @@ register_erl_cbif!(
     "re",
     "inspect",
     2,
-    1,
-    true
+    true,
 );
 
 // `zlib` private NIFs (`setStash_nif/2` registered directly on `CoreBifEnv`)
@@ -5135,8 +5000,7 @@ register_erl_cbif!(
     "zlib",
     "open_nif",
     0,
-    5,
-    false
+    false,
 );
 register_erl_cbif!(
     cbif_zlib_close_1,
@@ -5144,8 +5008,7 @@ register_erl_cbif!(
     "zlib",
     "close_nif",
     1,
-    5,
-    false
+    false,
 );
 register_erl_cbif!(
     cbif_zlib_set_ctrl_2,
@@ -5153,8 +5016,7 @@ register_erl_cbif!(
     "zlib",
     "set_controller_nif",
     2,
-    2,
-    false
+    false,
 );
 register_erl_cbif!(
     cbif_zlib_clear_stash_1,
@@ -5162,8 +5024,7 @@ register_erl_cbif!(
     "zlib",
     "clearStash_nif",
     1,
-    5,
-    false
+    false,
 );
 register_erl_cbif!(
     cbif_zlib_get_stash_1,
@@ -5171,8 +5032,7 @@ register_erl_cbif!(
     "zlib",
     "getStash_nif",
     1,
-    8,
-    false
+    false,
 );
 register_erl_cbif!(
     cbif_zlib_deflate_init_6,
@@ -5180,8 +5040,7 @@ register_erl_cbif!(
     "zlib",
     "deflateInit_nif",
     6,
-    5,
-    false
+    false,
 );
 register_erl_cbif!(
     cbif_zlib_inflate_init_3,
@@ -5189,8 +5048,7 @@ register_erl_cbif!(
     "zlib",
     "inflateInit_nif",
     3,
-    5,
-    false
+    false,
 );
 register_erl_cbif!(
     cbif_zlib_enqueue_2,
@@ -5198,8 +5056,7 @@ register_erl_cbif!(
     "zlib",
     "enqueue_nif",
     2,
-    2,
-    false
+    false,
 );
 register_erl_cbif!(
     cbif_zlib_deflate_4,
@@ -5207,8 +5064,7 @@ register_erl_cbif!(
     "zlib",
     "deflate_nif",
     4,
-    50,
-    false
+    false,
 );
 register_erl_cbif!(
     cbif_zlib_inflate_4,
@@ -5216,8 +5072,7 @@ register_erl_cbif!(
     "zlib",
     "inflate_nif",
     4,
-    50,
-    false
+    false,
 );
 register_erl_cbif!(
     cbif_zlib_deflate_end_1,
@@ -5225,8 +5080,7 @@ register_erl_cbif!(
     "zlib",
     "deflateEnd_nif",
     1,
-    5,
-    false
+    false,
 );
 register_erl_cbif!(
     cbif_zlib_inflate_end_1,
@@ -5234,8 +5088,7 @@ register_erl_cbif!(
     "zlib",
     "inflateEnd_nif",
     1,
-    5,
-    false
+    false,
 );
 register_erl_cbif!(
     cbif_zlib_deflate_reset_1,
@@ -5243,8 +5096,7 @@ register_erl_cbif!(
     "zlib",
     "deflateReset_nif",
     1,
-    5,
-    false
+    false,
 );
 register_erl_cbif!(
     cbif_zlib_inflate_reset_1,
@@ -5252,8 +5104,7 @@ register_erl_cbif!(
     "zlib",
     "inflateReset_nif",
     1,
-    5,
-    false
+    false,
 );
 register_erl_cbif!(
     cbif_zlib_deflate_sdict_2,
@@ -5261,8 +5112,7 @@ register_erl_cbif!(
     "zlib",
     "deflateSetDictionary_nif",
     2,
-    10,
-    false
+    false,
 );
 register_erl_cbif!(
     cbif_zlib_inflate_sdict_2,
@@ -5270,8 +5120,7 @@ register_erl_cbif!(
     "zlib",
     "inflateSetDictionary_nif",
     2,
-    10,
-    false
+    false,
 );
 register_erl_cbif!(
     cbif_zlib_inflate_gdict_1,
@@ -5279,8 +5128,7 @@ register_erl_cbif!(
     "zlib",
     "inflateGetDictionary_nif",
     1,
-    5,
-    false
+    false,
 );
 register_erl_cbif!(
     cbif_zlib_deflate_params_3,
@@ -5288,8 +5136,7 @@ register_erl_cbif!(
     "zlib",
     "deflateParams_nif",
     3,
-    5,
-    false
+    false,
 );
 
 inventory::submit! {
@@ -5313,8 +5160,7 @@ register_erl_cbif!(
     "erts_internal",
     "beamfile_chunk",
     2,
-    5,
-    true
+    true,
 );
 register_erl_cbif!(
     cbif_erts_beamfile_md5_1,
@@ -5322,8 +5168,7 @@ register_erl_cbif!(
     "erts_internal",
     "beamfile_module_md5",
     1,
-    5,
-    true
+    true,
 );
 register_erl_cbif!(
     cbif_erts_get_creation_0,
@@ -5331,8 +5176,7 @@ register_erl_cbif!(
     "erts_internal",
     "get_creation",
     0,
-    1,
-    true
+    true,
 );
 register_erl_cbif!(
     cbif_erlang_pre_loaded_0,
@@ -5340,8 +5184,7 @@ register_erl_cbif!(
     "erlang",
     "pre_loaded",
     0,
-    1,
-    true
+    true,
 );
 
 fn impl_erlang_bitstring_to_list_1<'call>(

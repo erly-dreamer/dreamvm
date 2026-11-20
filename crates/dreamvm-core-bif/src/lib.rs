@@ -12,6 +12,7 @@
 use core::hint::cold_path;
 use core::marker::PhantomData;
 
+pub mod canonical_bifs;
 pub mod declaration;
 pub mod dist_entries;
 pub mod oracle_bifs;
