@@ -327,6 +327,9 @@ struct DistState {
     starting: bool,
     /// The identity an on-demand node replaced, restored when it stops.
     replaced_identity: Option<(u32, VmIdentity)>,
+    /// `net_kernel:monitor_nodes/1,2` subscriptions. OTP keeps them per process,
+    /// independent of distribution, so they reach every node this VM later runs as.
+    node_monitors: Vec<(RawWord, CoreMonitorNodesOpts)>,
 }
 
 impl DistSlot {
@@ -336,6 +339,23 @@ impl DistSlot {
 
     fn longnames(&self) -> Option<bool> {
         lock_dist(&self.state).longnames
+    }
+
+    /// Records a `monitor_nodes` change and applies it to the current node, if any.
+    fn monitor_nodes(&self, pid: RawWord, flag: bool, opts: CoreMonitorNodesOpts) {
+        let mut state = lock_dist(&self.state);
+        if flag {
+            state.node_monitors.push((pid, opts));
+        } else if let Some(at) = state
+            .node_monitors
+            .iter()
+            .position(|&(p, o)| p == pid && o == opts)
+        {
+            state.node_monitors.remove(at);
+        }
+        if let Some(node) = &state.node {
+            let _ = node.monitor_nodes(pid, flag, opts);
+        }
     }
 
     /// Answers `{Ref, Result}` to the `dreamvm_net_kernel` caller.
@@ -419,6 +439,10 @@ impl DistSlot {
             &name,
             started.node.creation(),
         ));
+        for &(pid, opts) in &state.node_monitors {
+            let _ = started.node.monitor_nodes(pid, true, opts);
+        }
+        started.node.notify_local_nodeup();
         state.node = Some(started.node);
         state.longnames = Some(longnames);
         state.runtime = Some(started.runtime);
@@ -602,6 +626,9 @@ impl CoreSubsystemHooks for CoreNodeSubsystemHooks {
 
     fn on_actor_exit(&self, dead_pid: RawWord, _reason_atom: u32, reason: &DetachedTerm) {
         self.pg_service.on_process_exit(dead_pid);
+        lock_dist(&self.dist.state)
+            .node_monitors
+            .retain(|&(pid, _)| pid != dead_pid);
         if let Some(node) = self.node() {
             node.notify_local_process_exit(dead_pid, reason.clone());
         }
@@ -722,6 +749,12 @@ impl CoreSubsystemHooks for CoreNodeSubsystemHooks {
         heap: &RegionOwner,
         atoms: &AtomTable,
     ) -> Result<(), u32> {
+        if let [map_w] = *opts
+            && let Some(parsed) = parse_monitor_nodes_map(heap, atoms, map_w)?
+        {
+            self.dist.monitor_nodes(caller_pid, flag, parsed);
+            return Ok(());
+        }
         let mut parsed = CoreMonitorNodesOpts::bare();
         for &opt in opts {
             if let Some(a_id) = opt.as_atom() {
@@ -758,9 +791,7 @@ impl CoreSubsystemHooks for CoreNodeSubsystemHooks {
                 _ => return Err(ATOM_BADARG),
             }
         }
-        if let Some(node) = self.node() {
-            let _ = node.monitor_nodes(caller_pid, flag, parsed);
-        }
+        self.dist.monitor_nodes(caller_pid, flag, parsed);
         Ok(())
     }
 
@@ -1172,6 +1203,7 @@ impl CoreSubsystemHooks for CoreNodeSubsystemHooks {
                 if node.local_name().as_str() != qualified_name {
                     return Err(atoms.intern("already_started"));
                 }
+                node.notify_local_nodeup();
                 drop(state);
                 self.dist.reply(caller_pid, reply_ref_id, DistReply::Ok);
                 return Ok(());
@@ -1225,8 +1257,13 @@ impl CoreSubsystemHooks for CoreNodeSubsystemHooks {
             self.dist.dir.set_local_node_atom(node_atom);
             self.dist.code_server.set_local_vm_identity(identity);
         }
-        drop(node);
-        rt.spawn(runtime.finish_shutdown());
+        // Peers go down first; then the node itself, as OTP's `set_node_not_alive`.
+        rt.spawn(async move {
+            runtime.finish_shutdown().await;
+            if let Some(node) = node {
+                node.notify_local_nodedown();
+            }
+        });
         true
     }
 
@@ -1433,6 +1470,43 @@ impl CoreSubsystemHooks for CoreNodeSubsystemHooks {
         }
         Ok((req_ref_id, mon_opt))
     }
+}
+
+/// `net_kernel:monitor_nodes/2` with an options map: the checks of `dist.c:6740-6800`,
+/// returning `Ok(None)` when `map_w` is not a map. The map selects map-shaped `Info`
+/// unless it carries `list => true`, and every key must be one OTP knows.
+fn parse_monitor_nodes_map(
+    heap: &RegionOwner,
+    atoms: &AtomTable,
+    map_w: RawWord,
+) -> Result<Option<CoreMonitorNodesOpts>, u32> {
+    let Some(pairs) = heap
+        .with_turn_read(map_w, |read, bw| {
+            let hdr = read.space_slice(bw.raw().0).get(bw.raw().ptr_index())?.0;
+            let sub = hdr & HDR_SUBTAG_MASK;
+            (sub == dreamvm_core_word::HDR_FLATMAP || sub == dreamvm_core_word::HDR_HAMT_NODE)
+                .then(|| dreamvm_core_heap::term_cmp::collect_map_pairs(read, map_w))
+        })
+        .flatten()
+    else {
+        return Ok(None);
+    };
+    let mut parsed = CoreMonitorNodesOpts::info_map(CoreNodeTypeOpt::None, false);
+    let name = |w: RawWord| w.as_atom().and_then(|a| atoms.resolve(a));
+    for (k, v) in pairs {
+        match (name(k).as_deref(), name(v).as_deref()) {
+            (Some("list"), Some("true")) => parsed.info_map = false,
+            (Some("connection_id"), Some(b @ ("true" | "false"))) => parsed.conn_id = b == "true",
+            (Some("node_type"), Some("visible")) => parsed.node_type = CoreNodeTypeOpt::Visible,
+            (Some("node_type"), Some("hidden")) => parsed.node_type = CoreNodeTypeOpt::Hidden,
+            (Some("node_type"), Some("all")) => parsed.node_type = CoreNodeTypeOpt::All,
+            (Some("nodedown_reason"), Some(b @ ("true" | "false"))) => {
+                parsed.reason = b == "true";
+            }
+            _ => return Err(ATOM_BADARG),
+        }
+    }
+    Ok(Some(parsed))
 }
 
 /// `erts_monitor_opts/2` (`bif.c:697`): `Some(tag)` for a valid `{monitor, Opts}` list,

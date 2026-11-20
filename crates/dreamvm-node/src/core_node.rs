@@ -441,7 +441,13 @@ pub enum CoreNodeDownCause {
     BadFrame,
     /// Local `disconnect_node/1` closed the connection.
     Disconnect,
+    /// This node stopped being distributed (`net_kernel` terminated).
+    NetKernelTerminated,
 }
+
+/// The `connection_id` OTP reports for the local node's own `nodeup`/`nodedown`
+/// (`~((Uint32) 0)`, rendered `undefined`; `erts/emulator/beam/dist.c:5039`).
+const LOCAL_NODE_CONNECTION_ID: u64 = u64::MAX;
 
 impl CoreNodeDownCause {
     fn to_reason_atom(self) -> &'static str {
@@ -450,6 +456,7 @@ impl CoreNodeDownCause {
             Self::NetTickTimeout => "net_tick_timeout",
             Self::SendNetTickFailed => "send_net_tick_failed",
             Self::Disconnect => "disconnect",
+            Self::NetKernelTerminated => "net_kernel_terminated",
         }
     }
 
@@ -458,7 +465,7 @@ impl CoreNodeDownCause {
             Self::ConnectionClosed | Self::Disconnect => Some(NodeDownReason::ConnectionClosed),
             Self::NetTickTimeout => Some(NodeDownReason::NetTickTimeout),
             Self::SendNetTickFailed => Some(NodeDownReason::ConnectionClosed),
-            Self::BadFrame => None,
+            Self::BadFrame | Self::NetKernelTerminated => None,
         }
     }
 }
@@ -1431,6 +1438,25 @@ impl CoreDreamNode {
             .unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Tells `monitor_nodes` subscribers that this node became distributed:
+    /// `{nodeup, ThisNode, Info}` as a visible node with an undefined connection id
+    /// (`send_nodes_mon_msgs` in `erts/emulator/beam/dist.c:5039`).
+    pub fn notify_local_nodeup(&self) {
+        self.shared
+            .notify_nodeup(&self.shared.local_name, true, LOCAL_NODE_CONNECTION_ID);
+    }
+
+    /// Tells `monitor_nodes` subscribers that this node stopped being distributed,
+    /// with reason `net_kernel_terminated` (`set_node_not_alive`, `dist.c:864`).
+    pub fn notify_local_nodedown(&self) {
+        self.shared.notify_nodedown(
+            &self.shared.local_name,
+            true,
+            LOCAL_NODE_CONNECTION_ID,
+            CoreNodeDownCause::NetKernelTerminated,
+        );
+    }
+
     /// Lets connections encode local funs, which need the defining module's lambda
     /// metadata from the VM's code server (`NEW_FUN_EXT`). Without a resolver such a
     /// term cannot cross the wire.
@@ -1952,15 +1978,17 @@ impl CoreDreamNode {
             let visible = entry.handle.visible;
             let conn_id = entry.handle.connection_id;
             shutdown_peer_entry(entry, Some(CoreNodeDownCause::Disconnect)).await;
+            // Connections closed because this node stops being distributed are
+            // reported as `net_kernel_terminated`, as OTP's `erts_do_net_exits` does.
             self.shared.notify_nodedown(
                 &peer_name,
                 visible,
                 conn_id,
-                CoreNodeDownCause::Disconnect,
+                CoreNodeDownCause::NetKernelTerminated,
             );
             self.shared.push_node_event(CoreNodeEvent::NodeDown {
                 peer: peer_name,
-                cause: CoreNodeDownCause::Disconnect,
+                cause: CoreNodeDownCause::NetKernelTerminated,
             });
         }
     }
@@ -4419,9 +4447,26 @@ fn build_node_lifecycle_term(
     if opts.conn_id
         && let Some(slot) = raw_pairs.get_mut(count)
     {
-        let id_w = RawWord::try_from_i64(i64::try_from(connection_id).unwrap_or(0))
-            .unwrap_or(RawWord::small(0));
+        let id_w = if connection_id == LOCAL_NODE_CONNECTION_ID {
+            RawWord::atom(atoms.intern("undefined"))
+        } else {
+            RawWord::try_from_i64(i64::try_from(connection_id).unwrap_or(0))
+                .unwrap_or(RawWord::small(0))
+        };
         *slot = (RawWord::atom(atoms.intern("connection_id")), id_w);
+        count += 1;
+    }
+    // OTP's info list is `[connection_id, nodedown_reason, node_type]` (`dist.c:7037-7073`);
+    // the map form sorts its keys below.
+    if opts.reason
+        && let Some(cause) = down_cause
+        && let Some(slot) = raw_pairs.get_mut(count)
+    {
+        let reason_atom = atoms.intern(cause.to_reason_atom());
+        *slot = (
+            RawWord::atom(atoms.intern("nodedown_reason")),
+            RawWord::atom(reason_atom),
+        );
         count += 1;
     }
     if opts.node_type.include_key()
@@ -4431,17 +4476,6 @@ fn build_node_lifecycle_term(
         *slot = (
             RawWord::atom(atoms.intern("node_type")),
             RawWord::atom(vis_atom),
-        );
-        count += 1;
-    }
-    if opts.reason
-        && let Some(cause) = down_cause
-        && let Some(slot) = raw_pairs.get_mut(count)
-    {
-        let reason_atom = atoms.intern(cause.to_reason_atom());
-        *slot = (
-            RawWord::atom(atoms.intern("nodedown_reason")),
-            RawWord::atom(reason_atom),
         );
         count += 1;
     }

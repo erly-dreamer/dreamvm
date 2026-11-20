@@ -3380,23 +3380,9 @@ pub fn try_eval_net_kernel_bif<'code>(
                     if pairs.iter().any(|(k, _)| *k == list_atom) {
                         return Some(Ok(RawWord::atom(ATOM_ERROR)));
                     }
-                    let base = env.saved_words.len();
-                    for &(k, v) in &pairs {
-                        env.saved_words.push(k);
-                        env.saved_words.push(v);
-                    }
-                    let mut out = Vec::with_capacity(pairs.len());
-                    for i in 0..pairs.len() {
-                        let k = env.saved_words[base + i * 2];
-                        let v = env.saved_words[base + i * 2 + 1];
-                        let tup = alloc_tuple_gc(env, &[k, v]);
-                        env.saved_words.push(tup);
-                    }
-                    for i in 0..pairs.len() {
-                        out.push(env.saved_words[base + pairs.len() * 2 + i]);
-                    }
-                    env.saved_words.truncate(base);
-                    out
+                    // A map selects map-shaped `Info` (`dist.c:6740`), so the hook
+                    // receives the map itself rather than its pairs.
+                    vec![map_w]
                 } else {
                     return Some(Ok(RawWord::atom(ATOM_ERROR)));
                 }
