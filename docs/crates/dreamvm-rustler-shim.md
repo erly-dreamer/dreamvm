@@ -680,3 +680,16 @@ slices, zero-copy `OwnedBinary::release` handoff for off-heap binaries,
 `Serializer`/`Deserializer` traversal. `#[nif]` and `init!` emit companion
 `CoreBifRegistration` and `CoreRustlerModuleInit` descriptors so unchanged
 Rustler crates register into both runtime dispatch tables without source edits.
+
+## Verification
+
+```console
+cargo nextest run -p rustler --all-features
+cargo test -p rustler --doc --all-features doc_pages
+cargo xtask check-rustler-oracle
+```
+
+The `doc_pages` doctest module compiles and runs every `rust` block in the
+Rustler reference pages. Filter one page with
+`doc_pages::RustlerFunctions`, `doc_pages::RustlerResources`, or (with the
+`serde` feature) `doc_pages::RustlerSerde`.

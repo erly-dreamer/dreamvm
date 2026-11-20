@@ -41,6 +41,7 @@ fn read(counter: rustler::ResourceArc<Counter>) -> i64 {
 }
 
 rustler::init!("Elixir.MyApp.Native");
+# fn main() {}
 ```
 
 The BEAM side treats the returned value as an opaque reference:
@@ -93,19 +94,31 @@ Use an owned `ResourceArc<T>` argument when Rust code must keep a handle after
 the immediate borrow or return it to BEAM:
 
 ```rust
+# use std::sync::atomic::{AtomicI64, Ordering};
+# struct Counter { value: AtomicI64 }
+# #[rustler::resource_impl(name = "my-counter")]
+# impl rustler::Resource for Counter {}
 #[rustler::nif]
 fn echo(counter: rustler::ResourceArc<Counter>) -> rustler::ResourceArc<Counter> {
     counter
 }
+# rustler::init!("Elixir.DocExample");
+# fn main() {}
 ```
 
 Use `&T` when the function only needs the value during this call:
 
 ```rust
+# use std::sync::atomic::{AtomicI64, Ordering};
+# struct Counter { value: AtomicI64 }
+# #[rustler::resource_impl(name = "my-counter")]
+# impl rustler::Resource for Counter {}
 #[rustler::nif]
 fn read_borrowed(counter: &Counter) -> i64 {
     counter.value.load(Ordering::SeqCst)
 }
+# rustler::init!("Elixir.DocExample");
+# fn main() {}
 ```
 
 The borrowed decoder is anchored in the call's rooted term. Rust will reject
@@ -139,6 +152,8 @@ fn packet_bytes<'a>(
 ) -> rustler::Binary<'a> {
     packet.make_binary(env, |packet| &packet.bytes)
 }
+# rustler::init!("Elixir.DocExample");
+# fn main() {}
 ```
 
 The returned value is an ordinary BEAM binary. Binary equality, hashing,
@@ -177,6 +192,12 @@ Resource arguments and returns use the same source shape in normal and dirty
 NIFs. Choose the schedule for the work, not for the resource:
 
 ```rust
+# use std::sync::atomic::{AtomicI64, Ordering};
+# struct Counter { value: AtomicI64 }
+# #[rustler::resource_impl(name = "my-counter")]
+# impl rustler::Resource for Counter {}
+# fn expensive_calculation(value: i64) -> i64 { value }
+# fn blocking_device_read(counter: &Counter) -> i64 { counter.value.load(Ordering::SeqCst) }
 #[rustler::nif(schedule = "DirtyCpu")]
 fn calculate(counter: rustler::ResourceArc<Counter>) -> i64 {
     expensive_calculation(counter.value.load(Ordering::SeqCst))
@@ -186,6 +207,8 @@ fn calculate(counter: rustler::ResourceArc<Counter>) -> i64 {
 fn wait_for_device(counter: &Counter) -> i64 {
     blocking_device_read(counter)
 }
+# rustler::init!("Elixir.DocExample");
+# fn main() {}
 ```
 
 Use `DirtyCpu` for sustained computation and `DirtyIo` for blocking I/O.
@@ -237,6 +260,8 @@ impl rustler::Resource for Session {
         let _ = env.send(&self.owner, closed);
     }
 }
+# rustler::init!("Elixir.DocExample");
+# fn main() {}
 ```
 
 The callback environment has no caller pid or timeslice. `Env::pid()` and
@@ -305,6 +330,8 @@ fn stop_watching(
         false
     }
 }
+# rustler::init!("Elixir.DocExample");
+# fn main() {}
 ```
 
 Each successful `monitor` call returns a distinct, copyable token, even for the

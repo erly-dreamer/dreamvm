@@ -202,3 +202,21 @@ macro_rules! resource {
         $env.register::<$resource_type>().is_ok()
     }};
 }
+
+/// Compiles the Rust snippets in the Rustler reference pages.
+///
+/// Each page becomes one item whose documentation is the page, so rustdoc runs
+/// every `rust` block as a doctest. Filter one page with, for example,
+/// `cargo test -p rustler --doc --all-features doc_pages::RustlerFunctions`.
+#[cfg(doctest)]
+mod doc_pages {
+    #[doc = include_str!("../../../docs/reference/rust-sdk/rustler-functions.md")]
+    pub struct RustlerFunctions;
+
+    #[doc = include_str!("../../../docs/reference/rust-sdk/rustler-resources.md")]
+    pub struct RustlerResources;
+
+    #[cfg(feature = "serde")]
+    #[doc = include_str!("../../../docs/reference/rust-sdk/rustler-serde.md")]
+    pub struct RustlerSerde;
+}

@@ -25,6 +25,8 @@ fn double(SerdeTerm(mut reading): SerdeTerm<Reading>) -> SerdeTerm<Reading> {
     reading.value *= 2;
     SerdeTerm(reading)
 }
+# rustler::init!("Elixir.DocExample");
+# fn main() {}
 ```
 
 The same source uses Rustler 0.37.4 on stock BEAM and DREAM's shim in an
@@ -80,12 +82,14 @@ Serde knows a Rust type's Rust name, while an Elixir struct carries its full
 module atom. Rename the serialized struct when those names differ:
 
 ```rust
+# use serde::{Deserialize, Serialize};
 #[derive(Deserialize, Serialize)]
 #[serde(rename = "Elixir.MyApp.Reading")]
 struct Reading {
     sensor: String,
     value: i64,
 }
+# fn main() {}
 ```
 
 Apply the same rule to enum variants that stand for Elixir record or struct
@@ -112,6 +116,8 @@ fn text_length(term: rustler::Term<'_>) -> rustler::NifResult<usize> {
     let text: &str = rustler::serde::from_term(term)?;
     Ok(text.len())
 }
+# rustler::init!("Elixir.DocExample");
+# fn main() {}
 ```
 
 Use `String` or `Vec<u8>` when the value must be retained. A `Vec<u8>` uses
@@ -123,8 +129,18 @@ bytes explicitly.
 The direct functions preserve the detailed Rustler 0.37.4 error enum:
 
 ```rust
+# use serde::{Deserialize, Serialize};
+# #[derive(Deserialize, Serialize)]
+# struct Reading { sensor: String, value: i64 }
+# fn convert<'a>(
+#     env: rustler::Env<'a>,
+#     term: rustler::Term<'a>,
+# ) -> Result<rustler::Term<'a>, rustler::serde::Error> {
 let decoded: Reading = rustler::serde::from_term(term)?;
 let encoded = rustler::serde::to_term(env, decoded)?;
+# Ok(encoded)
+# }
+# fn main() {}
 ```
 
 `SerdeTerm` intentionally matches upstream's convenience contract: encoding

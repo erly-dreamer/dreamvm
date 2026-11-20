@@ -175,6 +175,7 @@ example also retains its stock OTP oracle for differential comparison.
 - [Failures and cancellation](lifecycle.md)
 - [Calling BEAM from Rust](imports.md)
 - [Writing native functions](native-functions.md)
+- [Keeping supported Rustler source](rustler-functions.md)
 - [Using Rustler resources](rustler-resources.md)
 - [Using Serde in a Rustler-compatible NIF](rustler-serde.md)
 - [Rust process recipes](../../guides/cookbook.md)
