@@ -6692,11 +6692,12 @@ impl SchedulerShard {
             shard_stats.idle();
             return false;
         };
-        let busy_since = self
-            .dir
-            .statistics
-            .scheduler_wall_time_enabled()
-            .then(std::time::Instant::now);
+        // One relaxed load decides whether this turn is timed at all.
+        let sampling = self.dir.statistics.sampling();
+        let busy_since = (sampling != 0).then(std::time::Instant::now);
+        if sampling & dreamvm_core_actor::kernel::SAMPLE_MSACC != 0 {
+            dreamvm_core_actor::kernel::msacc_turn::begin();
+        }
         shard_stats.begin_turn(self.run_queue.len());
         self.drain_signals_for_slot(slot_idx);
 
@@ -6877,6 +6878,7 @@ impl SchedulerShard {
             self.dir.shards[self.sched_id as usize].stats.end_turn(
                 consumed,
                 self.run_queue.len(),
+                sampling,
                 busy_since.map(|since| since.elapsed()),
             );
             actor.hot.young_top = actor.exec.heap.young_used() as u32;
@@ -8383,9 +8385,10 @@ impl SimCluster {
                     let wait_ms = earliest
                         .map(|d| d.saturating_sub(now_ms).clamp(1, 25))
                         .unwrap_or(10);
-                    self.dir.shards[0]
-                        .doorbell
-                        .park_timeout(Duration::from_millis(wait_ms));
+                    self.dir.shards[0].park(
+                        Duration::from_millis(wait_ms),
+                        self.dir.statistics.msacc_enabled(),
+                    );
                     continue;
                 }
                 if timer_advances >= max_turns {
@@ -8512,9 +8515,10 @@ impl SimCluster {
             let wait_ms = earliest
                 .map(|d| d.saturating_sub(now_ms).clamp(1, 25))
                 .unwrap_or(25);
-            self.dir.shards[0]
-                .doorbell
-                .park_timeout(Duration::from_millis(wait_ms));
+            self.dir.shards[0].park(
+                Duration::from_millis(wait_ms),
+                self.dir.statistics.msacc_enabled(),
+            );
         }
         self.halt_status
     }
@@ -9065,9 +9069,10 @@ impl MultiSchedulerPool {
                         let wait_ms = earliest
                             .map(|d| d.saturating_sub(now_ms).clamp(1, 25))
                             .unwrap_or(25);
-                        dir_c.shards[i]
-                            .doorbell
-                            .park_timeout(Duration::from_millis(wait_ms));
+                        dir_c.shards[i].park(
+                            Duration::from_millis(wait_ms),
+                            dir_c.statistics.msacc_enabled(),
+                        );
                     }
                     // Final drain on shutdown so any remaining actors/slabs and TLS bindings drop cleanly!
                     shard.slots.clear();

@@ -10308,10 +10308,12 @@ fn try_eval_host_boot_bif(
             Some(Ok(RawWord::atom(ATOM_TRUE)))
         }
         ("io", "printable_range", 0) => {
-            let use_unicode = cs
-                .printable_range_unicode
-                .load(core::sync::atomic::Ordering::Acquire);
-            let a = atoms.intern(if use_unicode { "unicode" } else { "latin1" });
+            use dreamvm_resources::vm_settings::{PrintableRange, with_current_or_fallback};
+            let range = with_current_or_fallback(|settings| settings.printable_range());
+            let a = atoms.intern(match range {
+                PrintableRange::Unicode => "unicode",
+                PrintableRange::Latin1 => "latin1",
+            });
             Some(Ok(RawWord::atom(a)))
         }
         ("code", "ensure_loaded", 1) => {

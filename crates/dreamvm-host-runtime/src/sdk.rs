@@ -6576,6 +6576,17 @@ impl VmConfig {
         self
     }
 
+    /// Treats every Unicode character as printable when BEAM code formats or
+    /// tests lists as strings, as `erl +pc unicode` does (`feature = "beam"`).
+    /// By default the range is OTP's `latin1`: `io:format("~tp", [[1024]])`
+    /// prints `[1024]`, and with this set it prints `"Ѐ"`.
+    #[cfg(feature = "beam")]
+    #[must_use]
+    pub fn unicode_printable_range(mut self, unicode: bool) -> Self {
+        self.core = self.core.unicode_printable_range(unicode);
+        self
+    }
+
     /// Adds an OTP/Elixir `lib` directory (or `.beam` directory) to the VM code path (`feature = "beam"`).
     #[cfg(feature = "beam")]
     #[must_use]

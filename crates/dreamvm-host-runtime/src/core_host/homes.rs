@@ -4057,6 +4057,8 @@ pub struct CoreVmConfig {
     beam_modules: Vec<Vec<u8>>,
     #[cfg(feature = "beam")]
     code_path: Option<CodePath>,
+    #[cfg(feature = "beam")]
+    unicode_printable_range: bool,
 }
 
 impl Default for CoreVmConfig {
@@ -4088,6 +4090,8 @@ impl CoreVmConfig {
             beam_modules: Vec::new(),
             #[cfg(feature = "beam")]
             code_path: None,
+            #[cfg(feature = "beam")]
+            unicode_printable_range: false,
         }
     }
 
@@ -4198,6 +4202,17 @@ impl CoreVmConfig {
     #[must_use]
     pub fn with_code_path(mut self, path: CodePath) -> Self {
         self.code_path = Some(path);
+        self
+    }
+
+    /// Treats every Unicode character as printable when BEAM code formats or
+    /// tests lists as strings, as `erl +pc unicode` does (`feature = "beam"`).
+    /// The default is OTP's `latin1` range, which `io:printable_range/0`
+    /// reports.
+    #[cfg(feature = "beam")]
+    #[must_use]
+    pub const fn unicode_printable_range(mut self, unicode: bool) -> Self {
+        self.unicode_printable_range = unicode;
         self
     }
 }
@@ -4865,7 +4880,6 @@ impl CoreVm {
             dreamvm_rustler_shim::__private::retain_rustler_runtime_adapter();
 
             let mut cs = CodeServer::new();
-            cs.printable_range_unicode.store(true, Ordering::Release);
             // BEAM code reads the node's identity from the code server; an
             // unnamed VM keeps OTP's `nonode@nohost` with creation 0.
             if node_atom.as_str() != "nonode@nohost" {
@@ -5157,6 +5171,12 @@ impl CoreVm {
                     .map_err(CoreBootError::OsSignals)?,
                 );
             }
+            let vm_context = dreamvm_resources::vm_settings::VmContext::new(Arc::clone(&env_store));
+            if config.unicode_printable_range {
+                vm_context
+                    .settings()
+                    .set_printable_range(dreamvm_resources::vm_settings::PrintableRange::Unicode);
+            }
             let subsystems = Arc::new(HostBeamSubsystems {
                 ets_registry,
                 file_registry,
@@ -5166,7 +5186,7 @@ impl CoreVm {
                 atoms: Arc::clone(&atoms),
                 resources: (*shared_resources).clone(),
                 external: std::sync::OnceLock::new(),
-                vm_context: dreamvm_resources::vm_settings::VmContext::new(Arc::clone(&env_store)),
+                vm_context,
                 os_signal_scope: os_signals
                     .as_ref()
                     .map(dreamvm_os_signal::OsSignalOwner::scope),

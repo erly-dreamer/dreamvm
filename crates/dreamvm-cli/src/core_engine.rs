@@ -105,7 +105,6 @@ pub(crate) fn build_core_vm_configured(
     mode: CoreEngineMode,
     schedulers_total: usize,
     schedulers_online: usize,
-    unicode_io: bool,
     limits: CoreVmLimits,
     environment: std::sync::Arc<dreamvm_resources::env_store::EnvStore>,
 ) -> Result<CoreVm, String> {
@@ -116,7 +115,7 @@ pub(crate) fn build_core_vm_configured(
         multi_threaded: total > 1,
         reduction_budget: 2_000,
         max_turns: usize::MAX,
-        unicode_io,
+        unicode_stdio: dreamvm::host_locale_is_utf8(),
         seed: 0xC0DE_2905_2026,
         process_limit: limits.process,
         atom_limit: limits.atom,
@@ -1656,8 +1655,6 @@ fn run_cmd_on_core_vm_inner(
         mode,
         sched_total,
         sched_online,
-        // OTP's printable range is latin1 without `+pc unicode`.
-        false,
         CoreVmLimits::default(),
         std::sync::Arc::new(dreamvm_resources::env_store::EnvStore::from_host()),
     ) {

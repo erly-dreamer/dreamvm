@@ -38,7 +38,7 @@ Cross-references:
 5. [Break / signal mode](#5-break--signal-mode)
 6. [Distribution buffer busy limit](#6-distribution-buffer-busy-limit)
 7. [Async thread pool size](#7-async-thread-pool-size)
-8. [Legacy warning mapping](#8-legacy-warning-mapping)
+8. [Logging and formatting](#8-logging-and-formatting)
 9. [Shutdown deadline](#9-shutdown-deadline)
 10. [Code-loading mode](#10-code-loading-mode)
 11. [sys.config stack](#11-sysconfig-stack)
@@ -399,7 +399,7 @@ async runtime work rather than only driver callbacks.
 
 ---
 
-## 8. Legacy warning mapping
+## 8. Logging and formatting
 
 ### `+W i|w|e`: `error_logger` warning mapping
 
@@ -432,6 +432,33 @@ None at the file rung.
 Leave the default (`+W w`) unless an application deliberately uses the legacy
 mapping. `+W e` raises those reports to error level; `+W i` lowers them to
 info. Neither mode changes whether the underlying operation succeeds.
+
+### `+pc latin1|unicode`: printable character range
+
+**Support: HONORED**
+
+OTP semantics: selects which character lists count as printable when they are
+formatted or tested as strings. `io:printable_range/0` returns the selection.
+
+| Value | Behaviour |
+| ----- | --------- |
+| `latin1` | Only Latin-1 printable characters count (the OTP default). |
+| `unicode` | Every printable Unicode character counts. |
+
+DREAM: parsed and applied at boot. `io:printable_range/0`, the `~tp` control
+in `io:format/2`, `io_lib:printable_list/1`, and DREAM's log formatter all use
+it, so `io:format("~tp", [[1024]])` prints `[1024]` by default and `"Ѐ"` under
+`+pc unicode`. The range is independent of the standard I/O encoding, which
+follows the locale as in OTP. An embedded VM selects the Unicode range with
+`VmConfig::unicode_printable_range(true)`.
+
+**vm.args**
+
+    +pc unicode
+
+**dream.toml equivalent**
+
+None at the file rung.
 
 ---
 
@@ -639,6 +666,7 @@ a hard boot error rather than a silent auto-mint.
 | `+zdbbl N` | none yet | vm.args / trailing flags only |
 | `+Bd / +Bi / +Bc` | none yet (STORED) | vm.args / trailing flags only |
 | `+W i/w/e` | none (honored via `error_logger` mapping) | vm.args / trailing flags only |
+| `+pc latin1/unicode` | none | vm.args / trailing flags only |
 | `-shutdown_time N` | `{kernel, [{shutdown_timeout, N}]}` in sys.config | sys.config |
 | `-mode embedded` | none (erl-flags / vm.args only) | vm.args / trailing flags |
 | `-config path` | via `--sys-config` flag | `--sys-config` beats vm.args |

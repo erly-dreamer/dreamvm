@@ -152,8 +152,11 @@ pub struct CoreVmConfig {
     pub reduction_budget: u32,
     /// Hard turn bound per top-level invocation.
     pub max_turns: usize,
-    /// Whether `io:printable_range/0` and default `user` encoding use `unicode`.
-    pub unicode_io: bool,
+    /// Whether the standard I/O devices default to `unicode` encoding, which
+    /// OTP derives from the locale ([`host_locale_is_utf8`]).
+    /// `io:printable_range/0` is separate: it stays `latin1` unless the VM's
+    /// settings select `unicode`, as `erl +pc unicode` does.
+    pub unicode_stdio: bool,
     /// Deterministic scheduler PRNG seed.
     pub seed: u64,
     /// Process-table capacity (`erl +P`). Spawning past it raises `system_limit`.
@@ -173,7 +176,7 @@ impl Default for CoreVmConfig {
             multi_threaded: false,
             reduction_budget: 2_000,
             max_turns: 2_000_000,
-            unicode_io: host_locale_is_utf8(),
+            unicode_stdio: host_locale_is_utf8(),
             seed: 0xC0DE_2905_2026,
             process_limit: dreamvm_core_actor::ProcessLimit::DEFAULT,
             atom_limit: dreamvm_core_word::AtomLimit::DEFAULT,
@@ -182,7 +185,12 @@ impl Default for CoreVmConfig {
     }
 }
 
-fn host_locale_is_utf8() -> bool {
+/// Whether the host locale's character encoding is UTF-8, read from the first
+/// non-empty `LC_ALL`, `LC_CTYPE`, or `LANG` as `setlocale(LC_CTYPE, "")`
+/// resolves it. With none set the locale is `C`, whose encoding OTP reports as
+/// `latin1`.
+#[must_use]
+pub fn host_locale_is_utf8() -> bool {
     for var in ["LC_ALL", "LC_CTYPE", "LANG"] {
         if let Ok(val) = std::env::var(var)
             && !val.is_empty()
@@ -191,7 +199,7 @@ fn host_locale_is_utf8() -> bool {
             return upper.contains("UTF-8") || upper.contains("UTF8");
         }
     }
-    true
+    false
 }
 
 /// Outcome of executing an entry call or boot action on [`CoreVm`].
@@ -315,8 +323,6 @@ impl CoreVm {
         let atoms = Arc::new(AtomTable::with_limit(config.atom_limit));
         let code_path = Arc::new(RwLock::new(CodePath::new()));
         let mut cs = CodeServer::new();
-        cs.printable_range_unicode
-            .store(config.unicode_io, core::sync::atomic::Ordering::Release);
         install_code_path_hooks(&mut cs, &code_path);
         seed_core_boot_persistent_terms(&cs, &atoms);
 
@@ -759,7 +765,7 @@ impl CoreVm {
         // so `dreamvm_user_io:default_opts/0` selects the configured stream encoding.
         let cs = self.code_server();
         let atoms = &self.atoms;
-        let enc_str = if self.config.unicode_io {
+        let enc_str = if self.config.unicode_stdio {
             "unicode"
         } else {
             "latin1"
@@ -3573,7 +3579,7 @@ mod tests {
             multi_threaded: false,
             reduction_budget: 2_000,
             max_turns: 20_000,
-            unicode_io: true,
+            unicode_stdio: true,
             seed: 0xC0DE_2905_2026,
             ..CoreVmConfig::default()
         });

@@ -33,16 +33,6 @@ pub enum FilenameWarningMode {
     Error = 2,
 }
 
-/// Default encoding of the VM's standard I/O devices.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-pub enum StdioEncoding {
-    /// Latin-1 device encoding.
-    Latin1 = 0,
-    /// Unicode device encoding.
-    Unicode = 1,
-}
-
 /// Character range used by printable-list rendering.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -69,7 +59,6 @@ pub enum WarningMapMode {
 pub struct VmSettings {
     native_name_encoding: AtomicU8,
     filename_warning_mode: AtomicU8,
-    stdio_encoding: AtomicU8,
     printable_range: AtomicU8,
     warning_map: AtomicU8,
 }
@@ -89,7 +78,6 @@ impl VmSettings {
             // fallback when it observes `None`.
             native_name_encoding: AtomicU8::new(0),
             filename_warning_mode: AtomicU8::new(FilenameWarningMode::Warning as u8),
-            stdio_encoding: AtomicU8::new(StdioEncoding::Latin1 as u8),
             printable_range: AtomicU8::new(PrintableRange::Latin1 as u8),
             warning_map: AtomicU8::new(WarningMapMode::Warning as u8),
         }
@@ -126,20 +114,6 @@ impl VmSettings {
             1 => FilenameWarningMode::Ignore,
             2 => FilenameWarningMode::Error,
             _ => FilenameWarningMode::Warning,
-        }
-    }
-
-    /// Set the standard I/O device encoding.
-    pub fn set_stdio_encoding(&self, encoding: StdioEncoding) {
-        self.stdio_encoding.store(encoding as u8, Ordering::Relaxed);
-    }
-
-    #[must_use]
-    /// Return the standard I/O device encoding.
-    pub fn stdio_encoding(&self) -> StdioEncoding {
-        match self.stdio_encoding.load(Ordering::Relaxed) {
-            1 => StdioEncoding::Unicode,
-            _ => StdioEncoding::Latin1,
         }
     }
 

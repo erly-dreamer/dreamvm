@@ -166,8 +166,6 @@ fn run_core_node_inner(
     }
 
     let (vm_flags, _) = parse_effective_vm_flags(&args, effective_vm_args)?;
-    // OTP's printable range is latin1 unless `+pc unicode` (erl_init.c).
-    let unicode_io = vm_flags.printable_range == Some(dreamvm_config::PrintableRange::Unicode);
     let limits = CoreVmLimits {
         process: resolve_process_limit(config.scheduler.max_processes)?,
         atom: resolve_atom_limit(&args, effective_vm_args)?,
@@ -176,7 +174,6 @@ fn run_core_node_inner(
         mode,
         scheduler_total,
         scheduler_online,
-        unicode_io,
         limits,
         std::sync::Arc::clone(&environment),
     )
@@ -724,7 +721,11 @@ fn seed_vm_settings(
         }
         Some(dreamvm_config::FilenameEncoding::Auto) => settings.set_native_name_encoding(None),
         None => {
-            if cfg!(any(target_os = "macos", target_os = "windows", target_os = "android")) {
+            if cfg!(any(
+                target_os = "macos",
+                target_os = "windows",
+                target_os = "android"
+            )) {
                 settings.set_native_name_encoding(Some(NativeNameEncoding::Utf8));
             }
         }

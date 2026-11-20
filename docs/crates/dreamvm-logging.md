@@ -29,9 +29,10 @@ with `term_to_binary/1` and passes the binary to
 the binary directly from the caller's `dreamvm-core-heap` region, decodes the
 portable ETF map, formats `io:format`-style report tuples through `erly-io-lib`,
 appends the rendered `LogEvent` to the active VM's ring buffer, and emits a
-host `tracing` event. Printable Latin-1 lists in flattened metadata render as
-text, while non-printable lists and compound values keep their structural term
-rendering.
+host `tracing` event. Lists printable in the VM's `+pc` range (`VmSettings`,
+Latin-1 unless `+pc unicode`) render as text in flattened metadata, while
+non-printable lists and compound values keep their structural term rendering.
+`io:printable_range/0` reads the same setting.
 
 `src/core_bifs.rs` also registers `error_logger:warning_map/0` on
 `CoreBifRegistration` so `error_logger.beam` observes the VM's `+W` warning-map
