@@ -4440,6 +4440,7 @@ impl JitEngine {
                         let x_window = xregs.load(&actor.hot.x, &actor.exec.x_ext);
                         let mut active_id = beam.active_mod_id;
                         let mut env = InterpTurnEnv {
+                            raising_bif: None,
                             self_pid: actor.hot.pid,
                             regs: xregs.regs(),
                             x_window,
@@ -4658,6 +4659,7 @@ impl JitEngine {
                             let x_window = xregs.load(&actor.hot.x, &actor.exec.x_ext);
                             let mut active_id = beam.active_mod_id;
                             let mut env = InterpTurnEnv {
+                                raising_bif: None,
                                 self_pid: actor.hot.pid,
                                 regs: xregs.regs(),
                                 x_window,
@@ -4923,6 +4925,7 @@ impl SharedJitEngine {
                                 let x_window = xregs.load(&actor.hot.x, &actor.exec.x_ext);
                                 let mut active_id = beam.active_mod_id;
                                 let mut env = InterpTurnEnv {
+                                    raising_bif: None,
                                     self_pid: actor.hot.pid,
                                     regs: xregs.regs(),
                                     x_window,

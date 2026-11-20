@@ -2096,6 +2096,13 @@ pub fn raise_beam_error(
     class_atom: u32,
     reason: RawWord,
 ) -> Result<usize, TurnOutcome> {
+    if class_atom == ATOM_ERROR
+        && let Some((m, f, arity)) = env.raising_bif.take()
+    {
+        let args = env.regs[..arity as usize].to_vec();
+        let module = error_info_module_for(env.atoms, m, reason);
+        return raise_bif_error_with_info(env, pc, reds, reason, m, f, &args, module, None);
+    }
     raise_or_unwind(env, pc, reds, class_atom, reason, None)
 }
 
@@ -2108,9 +2115,12 @@ pub fn error_info_module_for(
     if reason == RawWord::atom(ATOM_UNDEF) {
         return None;
     }
+    // The modules `add_stacktrace` (beam_common.c) names a formatter for.
     match atoms.and_then(|a| a.resolve(mod_atom)).as_deref()? {
-        "erlang" | "erts_internal" | "persistent_term" => Some("erl_erts_errors"),
-        "os" => Some("erl_kernel_errors"),
+        "atomics" | "counters" | "erlang" | "erts_internal" | "persistent_term" => {
+            Some("erl_erts_errors")
+        }
+        "code" | "os" => Some("erl_kernel_errors"),
         "binary" | "ets" | "lists" | "maps" | "math" | "re" | "unicode" => {
             Some("erl_stdlib_errors")
         }
@@ -4256,9 +4266,13 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                 return Err(TurnOutcome::WAITING_RECV);
             }
             _ => {
-                if let Some(kc) = kctx.as_deref_mut()
-                    && let Some(kres) = try_eval_kernel_bif(env, kc, pc, reds, fname, arity)
-                {
+                env.raising_bif = Some((mod_atom, fun_atom, arity));
+                let kernel = match kctx.as_deref_mut() {
+                    Some(kc) => try_eval_kernel_bif(env, kc, pc, reds, fname, arity),
+                    None => None,
+                };
+                env.raising_bif = None;
+                if let Some(kres) = kernel {
                     *reds = reds.saturating_sub(1);
                     return match kres {
                         Ok(val) => finish_bif_call_return(env, pc, *reds, val, is_tail, kctx),
@@ -6020,6 +6034,7 @@ pub fn execute_beam_mfa(
                 .unwrap_or(&beam.module);
             let mut active_id = beam.active_mod_id;
             let mut env = InterpTurnEnv {
+                raising_bif: None,
                 self_pid: actor.hot.pid,
                 regs: xregs.regs(),
                 x_window,

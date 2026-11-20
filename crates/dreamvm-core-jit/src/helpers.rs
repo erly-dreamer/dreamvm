@@ -509,6 +509,7 @@ fn with_synced_env<R>(
 
         let mut active_id = ctx.active_mod_id;
         let mut env = InterpTurnEnv {
+            raising_bif: None,
             self_pid: actor.pid,
             regs,
             x_window: ctx.x_window as usize,

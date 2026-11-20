@@ -131,6 +131,7 @@ pub fn poll_actor_turn_with_code(
             let mut active_id = beam.active_mod_id;
 
             let mut env = InterpTurnEnv {
+                raising_bif: None,
                 self_pid: actor.hot.pid,
                 regs: xregs.regs(),
                 x_window,

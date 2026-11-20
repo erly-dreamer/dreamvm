@@ -7048,6 +7048,7 @@ impl SchedulerShard {
                         let mut active_id = beam.active_mod_id;
 
                         let mut env = InterpTurnEnv {
+                            raising_bif: None,
                             self_pid: pid,
                             regs: self.xregs.regs(),
                             x_window,
@@ -10463,6 +10464,7 @@ fn answer_process_info(actor: &mut Actor, ask: ProcessInfoAsk, scope: ProcessInf
     let pc = actor.hot.pc as usize;
     let (reply, x_window) = {
         let mut env = InterpTurnEnv {
+            raising_bif: None,
             self_pid: pid,
             regs: scope.xregs.regs(),
             x_window,

@@ -49,6 +49,10 @@ use crate::cluster::{
 /// Mutable state view passed into `run_turn`.
 pub struct InterpTurnEnv<'a, 'code> {
     pub self_pid: RawWord,
+    /// The BIF a kernel BIF evaluation is running for, as `(module, function, arity)`.
+    /// An `error` it raises gets that BIF's frame and `error_info`, as OTP gives every
+    /// BIF exception (`add_stacktrace`'s BIF case in beam_common.c).
+    pub raising_bif: Option<(u32, u32, u8)>,
     /// The scheduler's X register file ([`dreamvm_core_actor::XRegFile`]).
     pub regs: &'a mut [RawWord; MAX_X_REGS],
     /// Live register window `X0..X(x_window - 1)`: the registers GC scans and the turn
@@ -1919,6 +1923,8 @@ fn gc_turn_roots_impl(
         crate::trace_ops::record_gc_trace(env, &gc_tracers, start_tag, min_free_after);
     }
 
+    // Microstate accounting counts the collection as `gc` time of this turn.
+    let msacc_since = dreamvm_core_actor::kernel::msacc_turn::armed().then(std::time::Instant::now);
     let window = env.x_window.min(MAX_X_REGS);
     let mut roots = Vec::with_capacity(window + env.saved_words.len() + 16);
     roots.extend_from_slice(&env.regs[..window]);
@@ -1988,6 +1994,9 @@ fn gc_turn_roots_impl(
     if needed > env.heap.young.len() {
         let next_cap = next_otp_heap_size(needed);
         env.heap.young.resize(next_cap, RawWord(0));
+    }
+    if let Some(since) = msacc_since {
+        dreamvm_core_actor::kernel::msacc_turn::record_gc(since.elapsed());
     }
     if !gc_tracers.is_empty() {
         let reclaimed = words_before.saturating_sub(env.heap.young_top + env.heap.old_top);
