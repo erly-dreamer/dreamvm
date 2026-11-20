@@ -209,8 +209,7 @@ consumer without duplicating canonical identity types (`ADR 0004`).
   native-process admission through `PidSlotDirectory::try_reserve_pid_round_robin`
   (then delete the unchecked `reserve_pid_round_robin` callers in
   `dreamvm-host-runtime`) and the remote-spawn group leader, which both the
-  child's I/O and the `Too many processes` report on refusal need. A boot whose `+t` is below what boot needs sometimes
-  hangs instead of reporting the failed boot script; find where.
+  child's I/O and the `Too many processes` report on refusal need.
 
 ### Acceptance and test infrastructure
 

@@ -699,15 +699,19 @@ impl PidSlot {
     }
 
     #[inline(always)]
-    pub fn mark_dead(&self) {
-        let prev = self.state.load(Ordering::Acquire);
-        let gen_only = prev & SLOT_GEN_MASK;
-        self.state.store(gen_only, Ordering::Release);
+    /// Marks the slot dead and returns the signals its owner never folded.
+    ///
+    /// Liveness flips under the inbox lock, so a concurrent [`Self::push_signal`]
+    /// either lands in the returned batch or sees the slot dead and fails.
+    #[must_use]
+    pub fn mark_dead(&self) -> Vec<SignalEnvelope, OriginAlloc<Processes>> {
         let mut q = self.inbox.lock().unwrap();
-        q.clear();
-        q.shrink_to_fit();
+        let prev = self.state.load(Ordering::Acquire);
+        self.state.store(prev & SLOT_GEN_MASK, Ordering::Release);
+        let residual = core::mem::replace(&mut *q, Vec::new_in(OriginAlloc::new()));
         self.has_signals.store(false, Ordering::Release);
         self.dirty_queued.store(false, Ordering::Release);
+        residual
     }
 
     #[inline(always)]
@@ -919,21 +923,24 @@ impl SchedulerShardDir {
         (pid, slot_idx, slot_arc)
     }
 
-    pub fn release_slot(&self, pid: RawWord) {
+    /// Frees `pid`'s slot and returns the signals that reached it after its owner's
+    /// last drain.
+    #[must_use]
+    pub fn release_slot(&self, pid: RawWord) -> Vec<SignalEnvelope, OriginAlloc<Processes>> {
         let Some((sched, cur_gen, slot_idx)) = pid.as_pid() else {
-            return;
+            return Vec::new_in(OriginAlloc::new());
         };
         if sched != self.sched_id {
-            return;
+            return Vec::new_in(OriginAlloc::new());
         }
-        if let Some(slot) = self.slots.read().unwrap().get(slot_idx as usize) {
-            slot.mark_dead();
-        }
+        let slot = self.slots.read().unwrap().get(slot_idx as usize).cloned();
+        let residual = slot.map_or_else(|| Vec::new_in(OriginAlloc::new()), |s| s.mark_dead());
         let mut next_gen = cur_gen.wrapping_add(1) & 0x3FFF;
         if next_gen == 0 {
             next_gen = 1;
         }
         self.free_slots.lock().unwrap().push((slot_idx, next_gen));
+        residual
     }
 
     #[inline]
@@ -1751,8 +1758,51 @@ impl PidSlotDirectory {
         if let Some((sched, _, _)) = pid.as_pid()
             && let Some(shard) = self.shards.get(sched as usize)
         {
-            shard.release_slot(pid);
+            let residual = shard.release_slot(pid);
             self.live_actors.fetch_sub(1, Ordering::AcqRel);
+            self.answer_signals_after_exit(pid, residual);
+        }
+    }
+
+    /// Answers signals that reached `pid` after it stopped folding them, like OTP's
+    /// `erts_proc_sig_handle_exit` (`erl_proc_sig_queue.c`): a monitor request gets
+    /// `DOWN` and a link request an exit signal, both with reason `noproc`; messages
+    /// and everything else are discarded.
+    fn answer_signals_after_exit(
+        &self,
+        pid: RawWord,
+        residual: Vec<SignalEnvelope, OriginAlloc<Processes>>,
+    ) {
+        for sig in residual {
+            match sig {
+                SignalEnvelope::Monitor {
+                    observer,
+                    monitor_ref,
+                    named_target_atom,
+                } => {
+                    let _ = self.send_signal(
+                        observer,
+                        SignalEnvelope::Down {
+                            monitor_ref,
+                            dead_pid: pid,
+                            named_target_atom,
+                            reason: DetachedTerm::immediate(RawWord::atom(self.atom_noproc)),
+                        },
+                    );
+                }
+                SignalEnvelope::Link { from } => {
+                    let _ = self.send_signal(
+                        from,
+                        SignalEnvelope::Exit {
+                            from: pid,
+                            reason: DetachedTerm::immediate(RawWord::atom(self.atom_noproc)),
+                            linked: true,
+                            direct_kill: false,
+                        },
+                    );
+                }
+                _ => {}
+            }
         }
     }
 

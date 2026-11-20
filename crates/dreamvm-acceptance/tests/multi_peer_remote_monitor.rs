@@ -344,7 +344,7 @@ impl MonitorNode {
         let Some((sched, _, _)) = pid.as_pid() else {
             return;
         };
-        self.dir.shards[sched as usize].release_slot(pid);
+        let _ = self.dir.shards[sched as usize].release_slot(pid);
         if let Some(name_atom) = self.dir.registered_name_of(pid) {
             let _ = self.dir.unregister_name(name_atom);
         }
