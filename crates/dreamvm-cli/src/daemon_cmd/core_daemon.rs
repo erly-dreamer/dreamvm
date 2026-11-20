@@ -1015,7 +1015,7 @@ fn run_core_boot_script(
             daemon_note!("dreamvm daemon: .boot script complete");
             Ok(None)
         }
-        CoreExecOutcome::Halted(code) => Ok(Some(halt_code_for_exit(&vm, code))),
+        CoreExecOutcome::Halted(code) => Ok(Some(halt_code_for_exit(vm, code))),
         CoreExecOutcome::Exception { class, reason } => Err(DaemonError::load(format!(
             "boot script failed ({class}: {})",
             erly_dialect::Dialect::Erlang.term(&reason)
@@ -1190,7 +1190,7 @@ fn run_core_start_apps(
             }
             Ok((deferred, None))
         }
-        CoreExecOutcome::Halted(code) => Ok((deferred, Some(halt_code_for_exit(&vm, code)))),
+        CoreExecOutcome::Halted(code) => Ok((deferred, Some(halt_code_for_exit(vm, code)))),
         CoreExecOutcome::Exception { class, reason } => Err(DaemonError::load(format!(
             "start_apps: {class}: {}",
             erly_dialect::Dialect::Erlang.term(&reason)
@@ -1225,7 +1225,7 @@ fn run_core_deferred_distributed_apps(
         .map_err(|e| DaemonError::load(format!("start_distributed_apps: {e}")))?
     {
         CoreExecOutcome::Value(_) => Ok(None),
-        CoreExecOutcome::Halted(code) => Ok(Some(halt_code_for_exit(&vm, code))),
+        CoreExecOutcome::Halted(code) => Ok(Some(halt_code_for_exit(vm, code))),
         CoreExecOutcome::Exception { class, reason } => Err(DaemonError::load(format!(
             "start_distributed_apps: {class}: {}",
             erly_dialect::Dialect::Erlang.term(&reason)

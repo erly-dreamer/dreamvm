@@ -31,12 +31,13 @@ use dreamvm_core_heap::{OriginAlloc, Processes, RegionOwner};
 use dreamvm_core_word::{
     ATOM_BADARG, ATOM_BADFUN, ATOM_ERROR, ATOM_EXIT, ATOM_FALSE, ATOM_NORMAL, ATOM_OK,
     ATOM_PROCESS, ATOM_THROW, ATOM_TIMEOUT, ATOM_TRUE, ATOM_UNDEF, ATOM_UNDEFINED, AtomTable,
-    CLOSURE_FLAG_EXT_FUN, HDR_CLOSURE, HDR_SUBTAG_MASK, RawWord, SPACE_YOUNG, TAG_BOXED, TAG_TUPLE,
+    BrandWord, CLOSURE_FLAG_EXT_FUN, HDR_CLOSURE, HDR_SUBTAG_MASK, RawWord, SPACE_YOUNG, TAG_BOXED,
+    TAG_CONS, TAG_TUPLE,
 };
 
 use crate::beam_ops::{
     alloc_cons_gc, alloc_tuple_gc, bool_word, ensure_cold_state, raise_beam_error,
-    raise_bif_error_with_frame, tuple_arity_of, unpack_proper_list,
+    raise_bif_error_with_frame, raise_bif_error_with_info, tuple_arity_of, unpack_proper_list,
 };
 use crate::interp::{
     InterpTurnEnv, exceeds_max_heap_kill, gc_turn_roots, gc_turn_roots_full, next_otp_heap_size,
@@ -1497,16 +1498,27 @@ pub fn try_eval_kernel_bif<'code>(
                     cause,
                 )))
             };
-            if arity == 2 && !halt_options_valid(env, env.regs[1]) {
-                return badarg(env, Some("badopt"));
-            }
+            let (flush, flush_timeout) = if arity == 2 {
+                match halt_options(env, env.regs[1]) {
+                    Some(options) => options,
+                    None => return badarg(env, Some("badopt")),
+                }
+            } else {
+                (true, None)
+            };
             let halt_type = if arity == 0 {
                 RawWord::small(0)
             } else {
                 env.regs[0]
             };
             let status = if let Some(code) = halt_status_code(env, halt_type) {
-                code
+                // A flush that cannot finish within `flush_timeout` exits 255
+                // (`ERTS_HALT_FLUSH_TIMEOUT_EXIT_CODE`); a zero budget never can.
+                if flush && flush_timeout == Some(0) {
+                    255
+                } else {
+                    code
+                }
             } else if halt_type == RawWord::atom(env.atoms.map_or(0, |a| a.intern("abort"))) {
                 134
             } else if let Some(slogan) = halt_slogan(env, halt_type) {
@@ -1624,43 +1636,40 @@ fn halt_slogan(env: &InterpTurnEnv<'_, '_>, list: RawWord) -> Option<String> {
 }
 
 /// ERTS `halt_2` options: a proper list of `{flush, boolean()}` and
-/// `{flush_timeout, 0..4294967295}`.
-fn halt_options_valid(env: &InterpTurnEnv<'_, '_>, opts: RawWord) -> bool {
-    let Some(opts) = unpack_proper_list(env.heap, opts) else {
-        return false;
-    };
-    let Some(atoms) = env.atoms else {
-        return opts.is_empty();
-    };
+/// `{flush_timeout, 0..4294967295}`, read as `(flush, flush_timeout)`; later entries win.
+fn halt_options(env: &InterpTurnEnv<'_, '_>, opts: RawWord) -> Option<(bool, Option<u32>)> {
+    let opts = unpack_proper_list(env.heap, opts)?;
+    let mut options = (true, None);
+    if opts.is_empty() {
+        return Some(options);
+    }
+    let atoms = env.atoms?;
     let (flush, flush_timeout) = (atoms.intern("flush"), atoms.intern("flush_timeout"));
-    opts.into_iter().all(|opt| {
-        let Some((key, value)) = env
+    for opt in opts {
+        let (key, value) = env
             .heap
             .with_turn_read(opt, |read, _| {
-                if read.tuple_arity(BrandWord::from_raw_unchecked_brand(opt))? != 2 {
+                let tuple = BrandWord::from_raw_unchecked_brand(opt);
+                if read.tuple_arity(tuple)? != 2 {
                     return None;
                 }
                 Some((
-                    read.tuple_element_1based(BrandWord::from_raw_unchecked_brand(opt), 1)?
-                        .raw(),
-                    read.tuple_element_1based(BrandWord::from_raw_unchecked_brand(opt), 2)?
-                        .raw(),
+                    read.tuple_element_1based(tuple, 1)?.raw(),
+                    read.tuple_element_1based(tuple, 2)?.raw(),
                 ))
             })
-            .flatten()
-        else {
-            return false;
-        };
-        if key == RawWord::atom(flush) {
-            value == RawWord::atom(ATOM_TRUE) || value == RawWord::atom(ATOM_FALSE)
+            .flatten()?;
+        if key == RawWord::atom(flush) && value == RawWord::atom(ATOM_TRUE) {
+            options.0 = true;
+        } else if key == RawWord::atom(flush) && value == RawWord::atom(ATOM_FALSE) {
+            options.0 = false;
         } else if key == RawWord::atom(flush_timeout) {
-            value
-                .as_small()
-                .is_some_and(|t| u32::try_from(t).is_ok())
+            options.1 = Some(u32::try_from(value.as_small()?).ok()?);
         } else {
-            false
+            return None;
         }
-    })
+    }
+    Some(options)
 }
 
 fn eval_dist_nodes_bif<'code>(

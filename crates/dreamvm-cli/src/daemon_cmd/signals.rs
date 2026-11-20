@@ -437,7 +437,8 @@ fn build_crashdump(
 /// `ERL_CRASH_DUMP_BYTES` caps its size (OTP `erl_crash_dump.c`).
 pub(crate) fn write_halt_crashdump(slogan: &str) {
     use std::io::Write as _;
-    eprintln!("{slogan}");
+    // ERTS writes these lines through `erts_fprintf`, which ends each with CR LF.
+    eprint!("{slogan}\r\n");
     let env_number = |name: &str| std::env::var(name).ok().map(|v| v.trim().parse::<i64>());
     if matches!(env_number("ERL_CRASH_DUMP_SECONDS"), Some(Ok(0))) {
         return;
@@ -449,14 +450,14 @@ pub(crate) fn write_halt_crashdump(slogan: &str) {
     };
     let path = std::env::var_os("ERL_CRASH_DUMP")
         .map_or_else(|| "erl_crash.dump".into(), std::path::PathBuf::from);
-    eprint!("\nCrash dump is being written to: {}...", path.display());
+    eprint!("\r\nCrash dump is being written to: {}...", path.display());
     let Ok(mut file) = std::fs::File::create(&path) else {
         return;
     };
     let text = dreamvm_logging::crashdump_to_text(&build_crashdump(slogan, None));
     let bytes = limit.map_or(text.as_bytes(), |n| &text.as_bytes()[..n.min(text.len())]);
     let _ = file.write_all(bytes);
-    eprintln!("done");
+    eprint!("done\r\n");
 }
 
 /// Write a crashdump to the path resolved from `ERL_CRASH_DUMP` / `dream.toml

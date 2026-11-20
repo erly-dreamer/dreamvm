@@ -1,6 +1,11 @@
-//! A fatal boot-apply failure must exit cleanly: a helpful message and a
-//! non-zero exit code, with NO Tokio-shutdown panic and NO raw `Tuple([...])`
-//! Debug dump of the boot-driver error term.
+//! A fatal boot-apply failure exits with the pinned OTP's status, with NO
+//! Tokio-shutdown panic and NO raw `Tuple([...])` Debug dump of the boot-driver
+//! error term.
+//!
+//! OTP's `init` reports such a failure through `crash/2`, that is
+//! `halt("Runtime terminating during boot (...)")` (`init.erl`), which writes a
+//! crash dump and exits 1. DREAM's CLI runs `-s` through its own boot driver and
+//! prints a different message; the exit status is the part compared here.
 //!
 //! Repro vehicle: `dreamvm erl -noshell -s no_such_module_xyz start` -- a boot
 //! `-s` directive applying a module that exists nowhere (not on disk, not in the
@@ -42,30 +47,40 @@ fn boot_apply_failure_exits_cleanly_without_tokio_panic_or_raw_tuple() {
     // serves `elixir` regardless of DREAM_ELIXIR_ROOT/PATH, so the apply
     // succeeded and exited 0). The contract pinned here is generic to ANY fatal
     // boot-apply, so the trigger just has to be truly missing.
+    let args = [
+        "-noshell",
+        "-s",
+        "no_such_module_xyz",
+        "start",
+        "-s",
+        "init",
+        "stop",
+    ];
+    let scratch = support::tempdir("boot-apply-failure");
+    let oracle = Command::new(otp_root.join("bin/erl"))
+        .args(args)
+        .current_dir(&*scratch)
+        .env("ERL_CRASH_DUMP_SECONDS", "0")
+        .output()
+        .expect("spawn pinned OTP erl");
+
     let mut cmd = Command::new(support::dream_bin());
     cmd.arg("erl")
-        .args([
-            "-noshell",
-            "-s",
-            "no_such_module_xyz",
-            "start",
-            "-s",
-            "init",
-            "stop",
-        ])
+        .args(args)
+        .current_dir(&*scratch)
+        .env("ERL_CRASH_DUMP_SECONDS", "0")
         .env("DREAM_OTP_ROOT", &otp_root)
         .env("RUST_LOG", "off");
 
-    let out = cmd.output().expect("spawn dreamvm elixir");
+    let out = cmd.output().expect("spawn dreamvm erl");
     let stderr = String::from_utf8_lossy(&out.stderr);
     let stdout = String::from_utf8_lossy(&out.stdout);
-    let code = out.status.code();
 
-    // Non-zero exit (the boot-load failure code).
+    assert_eq!(oracle.status.code(), Some(1), "OTP oracle: {oracle:?}");
     assert_eq!(
-        code,
-        Some(3),
-        "boot-apply failure must exit 3 (EXIT_LOAD_ERROR); got {code:?}\n\
+        out.status.code(),
+        oracle.status.code(),
+        "boot-apply failure must exit with OTP's status\n\
          --- stderr ---\n{stderr}\n--- stdout ---\n{stdout}"
     );
 
@@ -88,10 +103,4 @@ fn boot_apply_failure_exits_cleanly_without_tokio_panic_or_raw_tuple() {
         !stderr.contains("Atom { inner:"),
         "raw Atom Debug dump leaked to stderr instead of a clean message:\n{stderr}"
     );
-
-    // (The former "no Elixir installation found" help-message assertion was
-    // removed: Elixir is now embedded in the binary, so that disk-missing path is
-    // unreachable in the default build. The contract pinned above -- a fatal
-    // boot-apply exits 3 cleanly, with no Tokio-shutdown panic and no raw Debug
-    // dump of the error term -- is the durable, trigger-agnostic part.)
 }
