@@ -15,11 +15,9 @@ use std::io;
 use std::sync::mpsc;
 use std::time::Duration;
 
-use dreamvm_native::bif::{
-    BifArgs, ExceptionSpec, NativeCall, NativeOutcome, RegionSetIntegerSignMagnitude, bif,
-};
-use dreamvm_native::codec::{OwnedDecodeCapacityRequest, OwnedDecodeProgress, OwnedDecodeSession};
-use dreamvm_native::process::{ProcessApplyError, ProcessSpec};
+use dreamvm_native::bif::{BifCtx, BifErr, BifRet, BifVal, bif};
+use dreamvm_native::codec::ExceptionClass;
+use dreamvm_native::process::{EvalError, ProcessSpec};
 
 use dreamvm_native::embed::{
     ApplicationBundle, ApplicationBundleError, EmbeddedApplication, RuntimeBundle,
@@ -53,25 +51,11 @@ struct Quote {
 // This lexical helper runs at the BEAM call site. It does not own a process
 // context or wait for another BEAM call.
 #[bif(module = "order_rules", name = "service_fee", arity = 1, cost = 1)]
-fn service_fee<'call>(call: &mut NativeCall<'call>, args: BifArgs<'call>) -> NativeOutcome<'call> {
-    let net = match args.with_term_ref(0, |term| term.integer_sign_magnitude()) {
-        Ok(Ok(RegionSetIntegerSignMagnitude::Nonnegative(net))) => net,
-        Ok(Ok(_)) => {
-            return call
-                .raise(ExceptionSpec::Badarg)
-                .expect("one exception terminal");
-        }
-        _ => {
-            return call
-                .raise(ExceptionSpec::RustPanic)
-                .expect("one exception terminal");
-        }
-    };
-    call.return_built(args, &[], |builder| {
-        let fee = builder.unsigned_integer(net / 10)?;
-        builder.select(fee)
-    })
-    .expect("publish service fee into the caller")
+fn service_fee<'call>(_ctx: &mut BifCtx<'call>, args: &[BifVal<'call>]) -> BifRet<'call> {
+    match args[0].as_small() {
+        Some(net) if net >= 0 => BifRet::ok(BifVal::small(net / 10)),
+        _ => BifRet::err(BifErr::BadArg),
+    }
 }
 
 #[derive(Decode)]
@@ -88,44 +72,22 @@ struct ProcessReport {
     result: Quote,
 }
 
-fn decode_owned<T: Decode>(source: OwnedTerm) -> Result<T, io::Error> {
-    let mut decode = OwnedDecodeSession::<T>::new(source);
-    loop {
-        decode = match decode.resume(128) {
-            OwnedDecodeProgress::Pending { session, .. } => session,
-            OwnedDecodeProgress::NeedCapacity {
-                session,
-                request: OwnedDecodeCapacityRequest::CursorWork(required),
-                ..
-            } => session
-                .reserve_cursor_capacity(required)
-                .map_err(|failure| {
-                    io::Error::other(format!("decode cursor: {:?}", failure.rejection))
-                })?,
-            OwnedDecodeProgress::Ready { value, .. } => return Ok(value),
-            OwnedDecodeProgress::NeedCapacity { .. } => {
-                return Err(io::Error::other("decode storage unavailable"));
-            }
-            OwnedDecodeProgress::Failed { rejection, .. } => {
-                return Err(io::Error::other(format!("decode: {rejection:?}")));
-            }
-        };
-    }
-}
-
-fn process_failure(error: impl std::fmt::Display) -> SelectedNativeExitSource {
+fn process_failure(error: impl std::fmt::Display) -> FiberExit {
     FiberExit::shutdown(error.to_string())
 }
 
-fn check_caught(error: ProcessApplyError) -> Result<(), io::Error> {
+fn check_caught(error: EvalError) -> Result<(), io::Error> {
     match error {
-        ProcessApplyError::Exception { class, reason, .. } => {
-            let reason = decode_owned::<Atom>(reason)?;
-            if class == atom("error") && reason == atom("function_clause") {
+        EvalError::Raised { class, reason } => {
+            let reason: Atom = reason
+                .decode()
+                .map_err(|error| io::Error::other(format!("exception reason: {error}")))?;
+            if class == ExceptionClass::Error && reason == atom("function_clause") {
                 Ok(())
             } else {
                 Err(io::Error::other(format!(
-                    "expected function_clause, got {class}:{reason}"
+                    "expected function_clause, got {}:{reason}",
+                    class.as_str()
                 )))
             }
         }
@@ -138,8 +100,8 @@ fn check_caught(error: ProcessApplyError) -> Result<(), io::Error> {
 fn checked_mail<T>(delivery: Option<Delivery<T>>) -> Result<T, io::Error> {
     match delivery {
         Some(Delivery::Info(value)) => Ok(value),
-        Some(Delivery::DecodeRejected { source, rejection }) => Err(io::Error::other(format!(
-            "process mail decode was rejected: {rejection:?}, source {source:?}"
+        Some(Delivery::Foreign(source)) => Err(io::Error::other(format!(
+            "process mail did not decode as the expected type: {source:?}"
         ))),
         _ => Err(io::Error::other("expected ordinary process mail")),
     }
@@ -151,21 +113,16 @@ fn async_quote(node: &Node) -> Result<ProcessReport, Box<dyn std::error::Error>>
         node.spawn_process_blocking(ProcessSpec::async_task(move |mut ctx| async move {
             let pid = ctx.self_pid();
             ctx.send(pid.clone(), (atom("left"), 7_u64))
+                .await
                 .map_err(process_failure)?;
             ctx.send(pid.clone(), (atom("quote_request"), 120_u64, 20_u64))
+                .await
                 .map_err(process_failure)?;
             let ProcessQuote { caller, quote } = process_rules::quote_in_process(&mut ctx)
                 .await
                 .map_err(process_failure)?;
             let failure = ctx
-                .apply_caught(
-                    atom("order_rules"),
-                    atom("quote"),
-                    vec![
-                        OwnedTerm::portable_small(-1).unwrap(),
-                        OwnedTerm::portable_small(0).unwrap(),
-                    ],
-                )
+                .apply_caught::<i64, OwnedTerm>("order_rules", "quote", &[-1, 0])
                 .await
                 .unwrap_err();
             check_caught(failure).map_err(process_failure)?;
@@ -203,14 +160,7 @@ fn thread_quote(node: &Node) -> Result<ProcessReport, Box<dyn std::error::Error>
         let ProcessQuote { caller, quote } =
             process_rules::quote_in_process_blocking(&mut ctx).map_err(process_failure)?;
         let failure = ctx
-            .apply_caught(
-                atom("order_rules"),
-                atom("quote"),
-                vec![
-                    OwnedTerm::portable_small(-1).unwrap(),
-                    OwnedTerm::portable_small(0).unwrap(),
-                ],
-            )
+            .apply_caught::<i64, OwnedTerm>("order_rules", "quote", &[-1, 0])
             .unwrap_err();
         check_caught(failure).map_err(process_failure)?;
         let dictionary = process_rules::last_quote_blocking(&mut ctx).map_err(process_failure)?;
