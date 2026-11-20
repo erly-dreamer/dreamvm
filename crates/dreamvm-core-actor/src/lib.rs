@@ -1429,6 +1429,9 @@ pub struct ColdSuspendedState {
     pub flushed_monitors: FlushedMonitorSet,
     pub active_aliases: Vec<u64, OriginAlloc<Processes>>,
     pub monitor_reply_demonitor: Vec<(u64, RawWord), OriginAlloc<Processes>>,
+    /// `monitor/3`'s `{tag, Tag}` per local monitor reference: the term that
+    /// replaces `'DOWN'` in its down message. OTP keeps it on the monitor's origin.
+    pub monitor_tags: Vec<(u64, DetachedTerm), OriginAlloc<Processes>>,
     pub process_dict: Vec<(RawWord, RawWord), OriginAlloc<Processes>>,
     pub max_heap: kernel::MaxHeapSize,
     /// `process_flag(message_queue_data, off_heap)`.
@@ -1492,6 +1495,7 @@ impl ColdSuspendedState {
                 flushed_monitors: FlushedMonitorSet::new_in_proc(),
                 active_aliases: Vec::new_in(OriginAlloc::new()),
                 monitor_reply_demonitor: Vec::new_in(OriginAlloc::new()),
+                monitor_tags: Vec::new_in(OriginAlloc::new()),
                 process_dict: Vec::new_in(OriginAlloc::new()),
                 max_heap: kernel::MaxHeapSize::DEFAULT,
                 off_heap_message_queue: false,

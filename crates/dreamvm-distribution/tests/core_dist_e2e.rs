@@ -223,6 +223,7 @@ fn two_node_fragmented_256kib_send_monitor_and_nodedown_zero_leak() {
                 packed_id_serial: (u64::from(serial_b1) << 32) | u64::from(lid_b1),
             },
             mon_ref,
+            None,
             &atoms_a,
             &nodes_a,
         )
@@ -976,6 +977,7 @@ fn dop_exit_tt_13_18_remote_down_object_fidelity_and_demonitor_gate() {
                 name_atom: missing_name,
             },
             reg_mon_ref,
+            None,
             &atoms_a,
             &nodes_a,
         )
@@ -1035,6 +1037,7 @@ fn dop_exit_tt_13_18_remote_down_object_fidelity_and_demonitor_gate() {
                 name_atom: missing_name,
             },
             demon_ref,
+            None,
             &atoms_a,
             &nodes_a,
         )

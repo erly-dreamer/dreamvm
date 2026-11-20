@@ -1035,13 +1035,14 @@ impl CoreSubsystemHooks for NodeVmHooks {
         caller_pid: RawWord,
         target_word: RawWord,
         mon_ref_id: u64,
+        tag: Option<RawWord>,
         heap: &mut RegionOwner,
         atoms: &AtomTable,
     ) -> Result<(), u32> {
+        let tag = tag.map(|t| DetachedTerm::from_owner(heap, t));
         let Some(node) = self.node() else {
             return Err(ATOM_BADARG);
         };
-        let noconn = atoms.intern("noconnection");
         let parsed: Option<(NodeName, CoreMonitorTarget)> =
             if let Some((slot, id_ser)) = read_ext_pid_from_owner(heap, target_word) {
                 self.resolve_slot_peer(slot).map(|peer| {
@@ -1067,35 +1068,46 @@ impl CoreSubsystemHooks for NodeVmHooks {
                 .flatten()
             };
 
-        let Some((peer, mon_target)) = parsed else {
-            let target_det = DetachedTerm::from_owner(heap, target_word);
+        // `{Tag, Ref, process, Target, Reason}` straight back to the caller.
+        let target_det = DetachedTerm::from_owner(heap, target_word);
+        let send_down = |reason: &str, from: RawWord| {
+            let reason = atoms.intern(reason);
             let payload = build_detached_tuple_on_fresh_owner(|owner| {
+                let tag_w = tag
+                    .as_ref()
+                    .map_or(RawWord::atom(ATOM_DOWN), |t| t.materialize_into(owner));
                 let obj_w = target_det.materialize_into(owner);
                 let ref_w = alloc_local_ref_on_owner(owner, mon_ref_id);
                 alloc_tuple_on_owner(
                     owner,
                     &[
-                        RawWord::atom(ATOM_DOWN),
+                        tag_w,
                         ref_w,
                         RawWord::atom(ATOM_PROCESS),
                         obj_w,
-                        RawWord::atom(noconn),
+                        RawWord::atom(reason),
                     ],
                 )
             });
-            let _ = self.dir.send_signal(
-                caller_pid,
-                SignalEnvelope::Message {
-                    from: RawWord::nil(),
-                    payload,
-                },
-            );
+            let _ = self
+                .dir
+                .send_signal(caller_pid, SignalEnvelope::Message { from, payload });
+        };
+
+        let Some((peer, mon_target)) = parsed else {
+            send_down("noconnection", RawWord::nil());
             return Ok(());
         };
+        // A pid of this node's earlier incarnation names no live process: OTP
+        // answers `noproc` without touching distribution.
+        if peer == *node.local_name() {
+            send_down("noproc", RawWord::nil());
+            return Ok(());
+        }
 
         if self.ensure_connected(&peer, false)
             && node
-                .monitor_p(&peer, caller_pid, mon_target, mon_ref_id)
+                .monitor_p(&peer, caller_pid, mon_target, mon_ref_id, tag.clone())
                 .is_ok()
         {
             self.remote_monitors
@@ -1104,29 +1116,7 @@ impl CoreSubsystemHooks for NodeVmHooks {
                 .insert(mon_ref_id, (peer, mon_target));
             return Ok(());
         }
-
-        let target_det = DetachedTerm::from_owner(heap, target_word);
-        let payload = build_detached_tuple_on_fresh_owner(|owner| {
-            let obj_w = target_det.materialize_into(owner);
-            let ref_w = alloc_local_ref_on_owner(owner, mon_ref_id);
-            alloc_tuple_on_owner(
-                owner,
-                &[
-                    RawWord::atom(ATOM_DOWN),
-                    ref_w,
-                    RawWord::atom(ATOM_PROCESS),
-                    obj_w,
-                    RawWord::atom(noconn),
-                ],
-            )
-        });
-        let _ = self.dir.send_signal(
-            caller_pid,
-            SignalEnvelope::Message {
-                from: RawWord::atom(atoms.intern(peer.as_str())),
-                payload,
-            },
-        );
+        send_down("noconnection", RawWord::atom(atoms.intern(peer.as_str())));
         Ok(())
     }
 

@@ -339,6 +339,7 @@ async fn core_node_to_core_node_live_tcp_cluster_roundtrip() {
                 packed_id_serial: b2_id_serial,
             },
             mon_ref_id,
+            None,
         )
         .expect("send DOP_MONITOR_P");
 
@@ -922,6 +923,7 @@ async fn core_node_live_otp29_erl_bidirectional_echo_and_monitor_down() {
                 packed_id_serial: erl_id_serial,
             },
             mon_ref_a,
+            None,
         )
         .expect("monitor ErlTarget");
 

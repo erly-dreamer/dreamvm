@@ -1205,7 +1205,8 @@ impl CoreDistPeer {
     }
 
     /// Queues `DOP_MONITOR_P (19)`: `{19, WatcherLocalPid, TargetProc, LocalRef(mon_ref_id)}`
-    /// and registers the outbound monitor for `nodedown` cleanup.
+    /// and registers the outbound monitor for `nodedown` cleanup. Its `'DOWN'`
+    /// message starts with `custom_tag` when one is given (`monitor/3`'s `{tag, Tag}`).
     ///
     /// # Errors
     /// Returns [`CoreDistErr`] if ETF encoding fails.
@@ -1214,6 +1215,7 @@ impl CoreDistPeer {
         watcher_local_pid: RawWord,
         target: CoreMonitorTarget,
         mon_ref_id: u64,
+        custom_tag: Option<DetachedTerm>,
         atoms: &AtomTable,
         nodes: &NodeIdentityTable,
     ) -> Result<(), CoreDistErr> {
@@ -1236,7 +1238,7 @@ impl CoreDistPeer {
                 watcher_pid: watcher_local_pid,
                 mon_ref_id2: 0,
                 target,
-                custom_tag: None,
+                custom_tag,
             },
         );
         Ok(())

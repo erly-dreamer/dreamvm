@@ -247,7 +247,7 @@ impl MonitorNode {
         };
         let mon_ref_id = CoreDistPeer::alloc_monitor_ref_id();
         self.node()
-            .monitor_p(peer, watcher, target, mon_ref_id)
+            .monitor_p(peer, watcher, target, mon_ref_id, None)
             .expect("send DOP_MONITOR_P");
         self.active_out
             .insert(mon_ref_id, (watcher, peer.clone(), target));
@@ -259,7 +259,7 @@ impl MonitorNode {
         let target = CoreMonitorTarget::RegisteredName { name_atom };
         let mon_ref_id = CoreDistPeer::alloc_monitor_ref_id();
         self.node()
-            .monitor_p(peer, watcher, target, mon_ref_id)
+            .monitor_p(peer, watcher, target, mon_ref_id, None)
             .expect("send named DOP_MONITOR_P");
         self.active_out
             .insert(mon_ref_id, (watcher, peer.clone(), target));

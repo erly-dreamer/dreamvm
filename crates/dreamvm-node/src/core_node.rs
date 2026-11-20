@@ -899,6 +899,7 @@ enum CorePeerCmd {
         watcher_local_pid: RawWord,
         target: CoreMonitorTarget,
         mon_ref_id: u64,
+        tag: Option<DetachedTerm>,
     },
     DemonitorP {
         watcher_local_pid: RawWord,
@@ -2305,7 +2306,8 @@ impl CoreDreamNode {
         )
     }
 
-    /// Sends `DOP_MONITOR_P (19)` targeting a remote PID or registered name.
+    /// Sends `DOP_MONITOR_P (19)` targeting a remote PID or registered name; its
+    /// `'DOWN'` starts with `tag` when one is given.
     ///
     /// # Errors
     /// Returns [`CoreNodeError`] if `peer` is not connected.
@@ -2315,6 +2317,7 @@ impl CoreDreamNode {
         watcher_local_pid: RawWord,
         target: CoreMonitorTarget,
         mon_ref_id: u64,
+        tag: Option<DetachedTerm>,
     ) -> Result<(), CoreNodeError> {
         let handle = self.get_peer_handle(peer)?;
         handle.enqueue_cmd(
@@ -2322,6 +2325,7 @@ impl CoreDreamNode {
                 watcher_local_pid,
                 target,
                 mon_ref_id,
+                tag,
             },
             false,
         )
@@ -4118,7 +4122,8 @@ fn apply_peer_cmd(
             watcher_local_pid,
             target,
             mon_ref_id,
-        } => core_peer.send_dop_monitor_p(watcher_local_pid, target, mon_ref_id, atoms, nodes),
+            tag,
+        } => core_peer.send_dop_monitor_p(watcher_local_pid, target, mon_ref_id, tag, atoms, nodes),
         CorePeerCmd::DemonitorP {
             watcher_local_pid,
             target,

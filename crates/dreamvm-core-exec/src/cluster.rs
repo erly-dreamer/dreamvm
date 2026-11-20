@@ -1344,6 +1344,8 @@ pub fn try_eval_kernel_bif<'code>(
             }
             let mut alias_mode: u8 = 0; // 0 = none, 1 = explicit_unalias, 2 = demonitor, 3 = reply_demonitor
             let mut alias_prio = false;
+            // `{tag, Tag}`: the term that replaces `'DOWN'` in the down message.
+            let mut tag_word: Option<RawWord> = None;
             if arity == 3 {
                 let Some(opts) = unpack_proper_list(env.heap, env.regs[2]) else {
                     return Some(Err(crate::beam_ops::raise_bif_cause(
@@ -1412,7 +1414,7 @@ pub fn try_eval_kernel_bif<'code>(
                                 }
                             };
                         }
-                        Some("tag") => {}
+                        Some("tag") => tag_word = Some(v_word),
                         _ => {
                             return Some(Err(crate::beam_ops::raise_bif_cause(
                                 env,
@@ -1457,6 +1459,7 @@ pub fn try_eval_kernel_bif<'code>(
                         env.self_pid,
                         raw_target,
                         mon_ref_id,
+                        tag_word,
                         env.heap,
                         atoms,
                     ) {
@@ -1549,6 +1552,7 @@ pub fn try_eval_kernel_bif<'code>(
                             env.self_pid,
                             raw_target,
                             mon_ref_id,
+                            tag_word,
                             env.heap,
                             atoms,
                         ) {
@@ -1601,20 +1605,62 @@ pub fn try_eval_kernel_bif<'code>(
                         monitor_ref: mon_ref_id,
                         named_target_atom,
                     });
+                    if let Some(tag) = tag_word {
+                        let tag = dreamvm_core_actor::DetachedTerm::from_owner(env.heap, tag);
+                        ensure_cold_state(env.cold_suspended)
+                            .monitor_tags
+                            .push((mon_ref_id, tag));
+                    }
                 }
             } else {
                 // Unregistered name -> immediate `{'DOWN', Ref, process, {Name, Node}, noproc}`
                 if let Some(cold) = env.cold_suspended.as_mut() {
                     cold.active_aliases.retain(|&r| r != mon_ref_id);
                 }
-                return Some(Ok(enqueue_named_noproc_down(
+                let node_atom = {
+                    let cur = kctx.dir.local_node_atom();
+                    if cur != 0 {
+                        cur
+                    } else {
+                        env.atoms
+                            .map_or(ATOM_UNDEFINED, |a| a.intern("nonode@nohost"))
+                    }
+                };
+                let down_tag = tag_word.unwrap_or(RawWord::atom(dreamvm_core_word::ATOM_DOWN));
+                env.saved_words.push(down_tag);
+                let name_obj = alloc_tuple_gc(
                     env,
-                    kctx,
-                    mon_ref_id,
-                    ATOM_PROCESS,
-                    named_target_atom,
-                    alias_prio,
-                )));
+                    &[RawWord::atom(named_target_atom), RawWord::atom(node_atom)],
+                );
+                env.saved_words.push(name_obj);
+                if env.heap.young_top + 8 > env.heap.young.len() {
+                    gc_turn_roots(env, None, 8);
+                }
+                let popped_obj = env.saved_words.pop().unwrap_or(name_obj);
+                let down_tag = env.saved_words.pop().unwrap_or(down_tag);
+                let top = env.heap.young_top;
+                env.heap.young[top] = RawWord::local_ref_header();
+                env.heap.young[top + 1] = RawWord(mon_ref_id);
+                let ref_w = RawWord::direct(TAG_BOXED, SPACE_YOUNG, top);
+                env.heap.young[top + 2] = RawWord::tuple_header(5);
+                env.heap.young[top + 3] = down_tag;
+                env.heap.young[top + 4] = ref_w;
+                env.heap.young[top + 5] = RawWord::atom(ATOM_PROCESS);
+                env.heap.young[top + 6] = popped_obj;
+                env.heap.young[top + 7] = RawWord::atom(kctx.dir.atom_noproc);
+                let down_t = RawWord::direct(TAG_TUPLE, SPACE_YOUNG, top + 2);
+                env.heap.young_top = top + 8;
+                if alias_prio {
+                    env.mailbox.push_priority(
+                        *env.msg_head,
+                        env.prio_save_cursor,
+                        env.save_cursor,
+                        down_t,
+                    );
+                } else {
+                    env.mailbox.push_back(down_t);
+                }
+                return Some(Ok(ref_w));
             }
             let ref_w = alloc_local_ref_gc(env, mon_ref_id);
             Some(Ok(ref_w))
@@ -1664,6 +1710,7 @@ pub fn try_eval_kernel_bif<'code>(
                 c.prio_monitors.retain(|&r| r != mon_ref_id);
                 c.active_aliases.retain(|&r| r != mon_ref_id);
                 c.monitor_reply_demonitor.retain(|&(r, _)| r != mon_ref_id);
+                c.monitor_tags.retain(|(r, _)| *r != mon_ref_id);
                 let pos = c
                     .outbound_monitors
                     .iter()

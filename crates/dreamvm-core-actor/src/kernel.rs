@@ -1851,17 +1851,27 @@ pub trait CoreSubsystemHooks: Send + Sync {
         Ok(())
     }
 
-    /// Outbound `erlang:monitor(process, RemotePid | {RegName, RemoteNode})`.
+    /// Outbound `erlang:monitor(process, RemotePid | {RegName, RemoteNode}, Opts)`.
+    /// `tag` is `{tag, Tag}`'s term on `heap`, which replaces `'DOWN'` in the
+    /// monitor's down message.
     fn dist_monitor_remote(
         &self,
         caller_pid: RawWord,
         target_word: RawWord,
         mon_ref_id: u64,
+        tag: Option<RawWord>,
         heap: &mut RegionOwner,
         atoms: &AtomTable,
     ) -> Result<(), u32> {
         if let Some(delegate) = self.dist_delegate() {
-            return delegate.dist_monitor_remote(caller_pid, target_word, mon_ref_id, heap, atoms);
+            return delegate.dist_monitor_remote(
+                caller_pid,
+                target_word,
+                mon_ref_id,
+                tag,
+                heap,
+                atoms,
+            );
         }
         Ok(())
     }
@@ -3291,6 +3301,16 @@ pub fn enqueue_down_typed_tuple(
     priority: bool,
     wheel: &mut LocalTimerWheel,
 ) -> bool {
+    let tag = observer.exec.cold_suspended.as_mut().and_then(|cold| {
+        let at = cold
+            .monitor_tags
+            .iter()
+            .position(|(r, _)| *r == mon_ref_id)?;
+        Some(cold.monitor_tags.swap_remove(at).1)
+    });
+    let tag_word = tag.map_or(RawWord::atom(ATOM_DOWN), |t| {
+        t.materialize_into(&mut observer.exec.heap)
+    });
     ensure_proc_vec_space(
         &mut observer.exec.heap.young,
         observer.exec.heap.young_top,
@@ -3298,7 +3318,7 @@ pub fn enqueue_down_typed_tuple(
     );
     let ref_word = alloc_local_ref_on_owner(&mut observer.exec.heap, mon_ref_id);
     let elems = [
-        RawWord::atom(ATOM_DOWN),
+        tag_word,
         ref_word,
         RawWord::atom(kind_atom),
         dead_object_word,
