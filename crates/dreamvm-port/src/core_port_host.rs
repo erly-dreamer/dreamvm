@@ -2043,29 +2043,38 @@ pub fn parse_core_open_port_args(
         if saw_argv {
             return Err(CorePortErr::BadArg);
         }
-        // A `{spawn, Name}` whose first word names a linked-in driver opens that driver.
-        match cmd_str.split(' ').next() {
-            Some("ram_file_drv") => CorePortOpenName::RamFile(cmd_str),
-            Some("trace_ip_drv") => CorePortOpenName::TraceIp(cmd_str),
-            _ => CorePortOpenName::Spawn(cmd_str),
-        }
+        // A `{spawn, Command}` whose first word names a linked-in driver opens that driver.
+        resolve_linked_in_driver(&cmd_str).unwrap_or(CorePortOpenName::Spawn(cmd_str))
     } else if kind_atom == port_atoms.spawn_executable {
         CorePortOpenName::SpawnExecutable(cmd_str)
     } else if kind_atom == port_atoms.spawn_driver {
         if saw_argv {
             return Err(CorePortErr::BadArg);
         }
-        match cmd_str.as_str() {
-            "pipe_drv" => CorePortOpenName::Pipe,
-            "ram_file_drv" => CorePortOpenName::RamFile(cmd_str),
-            "tcp_inet" => CorePortOpenName::TcpSim(Arc::new(TcpSocketSimDriver::new())),
-            _ => return Err(CorePortErr::BadArg),
+        match resolve_linked_in_driver(&cmd_str) {
+            Some(driver) => driver,
+            None => match cmd_str.as_str() {
+                "pipe_drv" => CorePortOpenName::Pipe,
+                "tcp_inet" => CorePortOpenName::TcpSim(Arc::new(TcpSocketSimDriver::new())),
+                _ => return Err(CorePortErr::BadArg),
+            },
         }
     } else {
         let _ = atoms;
         return Err(CorePortErr::BadArg);
     };
     Ok((name, opts))
+}
+
+/// The linked-in driver an `open_port` command names, as OTP's driver lookup does: the
+/// command's first space-delimited word is the driver name and the whole command is
+/// passed to the driver's start callback. `None` means no such driver is linked in.
+fn resolve_linked_in_driver(command: &str) -> Option<CorePortOpenName> {
+    match command.split(' ').next()? {
+        "ram_file_drv" => Some(CorePortOpenName::RamFile(command.to_owned())),
+        "trace_ip_drv" => Some(CorePortOpenName::TraceIp(command.to_owned())),
+        _ => None,
+    }
 }
 
 fn read_tuple_elems(src: &impl RawWordSource, w: RawWord) -> Option<&[RawWord]> {
