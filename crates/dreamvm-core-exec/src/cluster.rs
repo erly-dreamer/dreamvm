@@ -6694,7 +6694,8 @@ impl SchedulerShard {
         };
         // One relaxed load decides whether this turn is timed at all.
         let sampling = self.dir.statistics.sampling();
-        let busy_since = (sampling != 0).then(std::time::Instant::now);
+        let busy_since = (sampling & dreamvm_core_actor::kernel::SAMPLE_WALL_TIME != 0)
+            .then(std::time::Instant::now);
         if sampling & dreamvm_core_actor::kernel::SAMPLE_MSACC != 0 {
             dreamvm_core_actor::kernel::msacc_turn::begin();
         }
@@ -6878,7 +6879,6 @@ impl SchedulerShard {
             self.dir.shards[self.sched_id as usize].stats.end_turn(
                 consumed,
                 self.run_queue.len(),
-                sampling,
                 busy_since.map(|since| since.elapsed()),
             );
             actor.hot.young_top = actor.exec.heap.young_used() as u32;
