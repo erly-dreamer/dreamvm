@@ -340,6 +340,7 @@ impl RegisteredStart {
                         link: Some(self.caller),
                         native_type: Some(self.type_atom),
                     },
+                    &mut crate::sdk::ReadyWait::Thread,
                 )
             }))
         };

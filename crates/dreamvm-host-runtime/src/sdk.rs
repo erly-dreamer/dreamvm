@@ -452,6 +452,22 @@ impl<T> ReadySender<T> {
     }
 }
 
+/// Wakes a fiber that is polling a future by sending it a `()` message.
+struct FiberPoke {
+    node: Node,
+    pid: RawWord,
+}
+
+impl std::task::Wake for FiberPoke {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        let _ = self.node.core.send(CoreDest::RawPid(self.pid), &());
+    }
+}
+
 /// How a spawner waits for a child to report readiness: an OS thread blocks
 /// on the channel, while a supervisor fiber suspends so that its scheduler
 /// keeps running the child, as OTP's supervisor awaits `proc_lib`'s ack.
@@ -459,6 +475,7 @@ pub(crate) enum ReadyWait<'w, 'f> {
     Thread,
     Fiber {
         fiber: &'w mut Fiber<'f>,
+        node: &'w Node,
         /// `EXIT`s that arrive meanwhile, kept for the supervisor loop.
         stashed_exits: &'w mut VecDeque<(Pid, Option<String>)>,
     },
@@ -486,6 +503,7 @@ impl ReadyWait<'_, '_> {
             Self::Fiber {
                 fiber,
                 stashed_exits,
+                ..
             } => {
                 let deadline = timeout.map(|timeout| Instant::now() + timeout);
                 loop {
@@ -509,6 +527,42 @@ impl ReadyWait<'_, '_> {
                     if let Ok(Delivery::Exit {
                         pid, reason_atom, ..
                     }) = fiber.recv_timeout::<()>(slice)
+                    {
+                        stashed_exits.push_back((pid, reason_atom));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Runs `future` to completion inside the VM's Tokio context. An OS
+    /// thread blocks on it; a fiber polls it with a waker that pokes the
+    /// fiber, suspending between polls so its scheduler keeps running.
+    fn block_on<F: Future>(&mut self, tokio: &tokio::runtime::Handle, future: F) -> F::Output {
+        match self {
+            Self::Thread => tokio.block_on(future),
+            Self::Fiber {
+                fiber,
+                node,
+                stashed_exits,
+            } => {
+                let waker = std::task::Waker::from(Arc::new(FiberPoke {
+                    node: (*node).clone(),
+                    pid: fiber.raw_pid(),
+                }));
+                let mut cx = std::task::Context::from_waker(&waker);
+                let mut future = std::pin::pin!(future);
+                loop {
+                    let polled = {
+                        let _entered = tokio.enter();
+                        future.as_mut().poll(&mut cx)
+                    };
+                    if let std::task::Poll::Ready(output) = polled {
+                        return output;
+                    }
+                    if let Ok(Delivery::Exit {
+                        pid, reason_atom, ..
+                    }) = fiber.recv_timeout::<()>(Duration::from_millis(50))
                     {
                         stashed_exits.push_back((pid, reason_atom));
                     }
@@ -1375,6 +1429,27 @@ pub struct ServiceInitContext<'a> {
 }
 
 impl ServiceInitContext<'_> {
+    /// `gen_server:call(To, Req, Timeout)` from a `typed_async` initializer.
+    ///
+    /// The service is not running yet, so the call is made from a helper
+    /// process rather than from the service's reserved pid.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CallError`] as [`Node::call`] does.
+    pub async fn call<R>(
+        &self,
+        to: impl IntoNodeDest,
+        req: R,
+        timeout: Duration,
+    ) -> Result<R::Reply, CallError>
+    where
+        R: Request + Send + 'static,
+        R::Reply: Send + 'static,
+    {
+        self.node.call(to, req, timeout).await
+    }
+
     /// Canonical PID assigned to the initializing service.
     #[inline]
     #[must_use]
@@ -1445,6 +1520,146 @@ impl ServiceContext<'_> {
     /// Takes the active caller [`ReplyTo`] handle when returning [`TypedCallReply::NoReply`].
     pub fn take_reply_to(&mut self) -> Option<ReplyTo> {
         self.current_from.take()
+    }
+
+    /// `erlang:send(To, Msg)`; a message to a dead pid is dropped.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SendError`] for an unregistered name or an unencodable message.
+    pub fn send<M: BeamEncode>(&self, to: impl Into<CoreDest>, msg: M) -> Result<(), SendError> {
+        self.node.core.send(to, &msg)
+    }
+
+    /// Sends `msg` to this service; it arrives after the current callback.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SendError`] if `msg` cannot be encoded or the VM stopped.
+    pub fn send_self<M: BeamEncode>(&self, msg: M) -> Result<(), SendError> {
+        self.node.core.send(CoreDest::RawPid(self.raw_pid), &msg)
+    }
+
+    /// `erlang:send_after(Time, Dest, Msg)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessEffectError`] if the VM stopped, the destination is
+    /// remote, or `msg` cannot be encoded.
+    pub fn send_after<M: BeamEncode>(
+        &self,
+        to: impl Into<CoreDest>,
+        msg: M,
+        delay: Duration,
+    ) -> Result<Ref, ProcessEffectError> {
+        crate::process_effects::arm_timer(self, to.into(), &msg, delay, false)
+    }
+
+    /// `erlang:start_timer(Time, Dest, Msg)`: delivers `{timeout, TimerRef, Msg}`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessEffectError`] as [`Self::send_after`] does.
+    pub fn start_timer<M: BeamEncode>(
+        &self,
+        to: impl Into<CoreDest>,
+        msg: M,
+        delay: Duration,
+    ) -> Result<Ref, ProcessEffectError> {
+        crate::process_effects::arm_timer(self, to.into(), &msg, delay, true)
+    }
+
+    /// `erlang:cancel_timer(TimerRef)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessEffectError::ForeignTimer`] for another VM's timer.
+    pub fn cancel_timer(&self, timer: &Ref) -> Result<Option<Duration>, ProcessEffectError> {
+        crate::process_effects::cancel_timer(self, timer)
+    }
+
+    /// `monitor(process, Pid)`: the `DOWN` arrives as an info message.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessEffectError`] if the VM stopped or `pid` is remote.
+    pub fn monitor(&self, pid: &Pid) -> Result<ProcessMonitor, ProcessEffectError> {
+        crate::process_effects::monitor(self, pid)
+    }
+
+    /// `demonitor(Ref)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessEffectError::VmStopped`] if the VM stopped.
+    pub fn demonitor(&self, monitor: &ProcessMonitor) -> Result<(), ProcessEffectError> {
+        crate::process_effects::demonitor(self, monitor)
+    }
+}
+
+/// A service turn sends its monitor signals directly; the service's own
+/// outbound-monitor set is not tracked, as for raw gen_server callbacks.
+impl crate::process_effects::EffectHost for ServiceContext<'_> {
+    fn effect_node(&self) -> &Arc<crate::core_host::homes::CoreNodeInner> {
+        &self.node.core.inner
+    }
+
+    fn effect_self(&self) -> RawWord {
+        self.raw_pid
+    }
+
+    fn push_effect(&self, effect: dreamvm_core_actor::ProcessEffect) {
+        use dreamvm_core_actor::{ProcessEffect, SignalEnvelope};
+        let inner = &self.node.core.inner;
+        let me = self.raw_pid;
+        match effect {
+            ProcessEffect::Monitor {
+                target,
+                monitor_ref,
+            } => {
+                let signal = SignalEnvelope::Monitor {
+                    observer: me,
+                    monitor_ref,
+                    named_target_atom: 0,
+                };
+                if !inner.dir.send_signal(target, signal) {
+                    // OTP delivers an immediate `noproc` DOWN for a gone target.
+                    let _ = inner.dir.send_signal(
+                        me,
+                        SignalEnvelope::Down {
+                            monitor_ref,
+                            dead_pid: target,
+                            named_target_atom: 0,
+                            reason: DetachedTerm::immediate(RawWord::atom(inner.dir.atom_noproc)),
+                        },
+                    );
+                }
+            }
+            ProcessEffect::Demonitor {
+                target,
+                monitor_ref,
+            } => {
+                let _ = inner.dir.send_signal(
+                    target,
+                    SignalEnvelope::Demonitor {
+                        observer: me,
+                        monitor_ref,
+                    },
+                );
+            }
+            ProcessEffect::Exit { target, reason } => {
+                let _ = inner.dir.send_signal(
+                    target,
+                    SignalEnvelope::Exit {
+                        from: me,
+                        reason,
+                        linked: false,
+                        direct_kill: false,
+                    },
+                );
+            }
+            ProcessEffect::Link { .. } | ProcessEffect::Unlink { .. } => {}
+        }
     }
 }
 
@@ -2173,8 +2388,11 @@ impl<S: TypedGenServer> ServiceHomeObj for TypedGenServerHome<S> {
     }
 }
 
-type OneShotServiceSpawner =
-    Box<dyn FnOnce(Node, Placement) -> Result<ProcessHandle, SpawnError> + Send + 'static>;
+type OneShotServiceSpawner = Box<
+    dyn FnOnce(Node, Placement, &mut ReadyWait<'_, '_>) -> Result<ProcessHandle, SpawnError>
+        + Send
+        + 'static,
+>;
 
 /// Single-instance service start description (`Node::spawn_service_once`).
 #[must_use = "a service start description does nothing until it is spawned"]
@@ -2188,9 +2406,11 @@ impl ServiceStart {
     pub fn typed<S: TypedGenServer>(service: S) -> Self {
         Self {
             registered_name: None,
-            spawner: Box::new(move |node, placement: Placement| {
-                spawn_typed_service_inner(&node, placement, None, move |_ctx| Ok(service))
-            }),
+            spawner: Box::new(
+                move |node, placement: Placement, _wait: &mut ReadyWait<'_, '_>| {
+                    spawn_typed_service_inner(&node, placement, None, move |_ctx| Ok(service))
+                },
+            ),
         }
     }
 
@@ -2202,10 +2422,14 @@ impl ServiceStart {
     ) -> Self {
         Self {
             registered_name: None,
-            spawner: Box::new(move |node, placement: Placement| {
-                let hibernation = Some(TypedHibernation::new(hibernate_after));
-                spawn_typed_service_inner(&node, placement, hibernation, move |_ctx| Ok(service))
-            }),
+            spawner: Box::new(
+                move |node, placement: Placement, _wait: &mut ReadyWait<'_, '_>| {
+                    let hibernation = Some(TypedHibernation::new(hibernate_after));
+                    spawn_typed_service_inner(&node, placement, hibernation, move |_ctx| {
+                        Ok(service)
+                    })
+                },
+            ),
         }
     }
 
@@ -2222,8 +2446,13 @@ impl ServiceStart {
     }
 }
 
-type RepeatableServiceSpawner =
-    Arc<Mutex<dyn FnMut(Node, Placement) -> Result<ProcessHandle, SpawnError> + Send + 'static>>;
+type RepeatableServiceSpawner = Arc<
+    Mutex<
+        dyn FnMut(Node, Placement, &mut ReadyWait<'_, '_>) -> Result<ProcessHandle, SpawnError>
+            + Send
+            + 'static,
+    >,
+>;
 
 /// When an idle hibernating service compacts its state.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -2330,14 +2559,16 @@ impl ServiceSpec {
     {
         Self {
             registered_name: None,
-            spawner: Arc::new(Mutex::new(move |node, placement: Placement| {
-                spawn_typed_service_inner(&node, placement, None, |ctx| {
-                    let output = init(ctx);
-                    output
-                        .into_service_init(ctx.node)
-                        .map_err(|reason| SpawnError::InitFailed { reason })
-                })
-            })),
+            spawner: Arc::new(Mutex::new(
+                move |node, placement: Placement, _wait: &mut ReadyWait<'_, '_>| {
+                    spawn_typed_service_inner(&node, placement, None, |ctx| {
+                        let output = init(ctx);
+                        output
+                            .into_service_init(ctx.node)
+                            .map_err(|reason| SpawnError::InitFailed { reason })
+                    })
+                },
+            )),
         }
     }
 
@@ -2428,25 +2659,25 @@ impl ServiceSpec {
     {
         Self {
             registered_name: None,
-            spawner: Arc::new(Mutex::new(move |node: Node, placement: Placement| {
-                spawn_typed_service_inner(&node, placement, hibernation, |ctx| {
-                    let rt = tokio::runtime::Builder::new_current_thread()
-                        .enable_all()
-                        .build()
-                        .map_err(|e| SpawnError::InitFailed {
-                            reason: init_failure_reason(ctx.node, &e.to_string()),
-                        })?;
-                    let output = match timeout {
-                        None => rt.block_on(init(ctx)),
-                        Some(timeout) => rt
-                            .block_on(async { tokio::time::timeout(timeout, init(ctx)).await })
-                            .map_err(|_| SpawnError::InitTimeout { timeout })?,
-                    };
-                    output
-                        .into_service_init(ctx.node)
-                        .map_err(|reason| SpawnError::InitFailed { reason })
-                })
-            })),
+            spawner: Arc::new(Mutex::new(
+                move |node: Node, placement: Placement, wait: &mut ReadyWait<'_, '_>| {
+                    let tokio = node.core.inner.tokio.clone();
+                    spawn_typed_service_inner(&node, placement, hibernation, |ctx| {
+                        // The caller drives the init without blocking a scheduler.
+                        let output = match timeout {
+                            None => wait.block_on(&tokio, init(ctx)),
+                            Some(timeout) => wait
+                                .block_on(&tokio, async {
+                                    tokio::time::timeout(timeout, init(ctx)).await
+                                })
+                                .map_err(|_| SpawnError::InitTimeout { timeout })?,
+                        };
+                        output
+                            .into_service_init(ctx.node)
+                            .map_err(|reason| SpawnError::InitFailed { reason })
+                    })
+                },
+            )),
         }
     }
 
@@ -2462,14 +2693,16 @@ impl ServiceSpec {
     {
         Self {
             registered_name: None,
-            spawner: Arc::new(Mutex::new(move |node: Node, placement: Placement| {
-                let hibernation = Some(TypedHibernation::new(hibernate_after));
-                spawn_typed_service_inner(&node, placement, hibernation, |ctx| {
-                    constructor()
-                        .into_service_init(ctx.node)
-                        .map_err(|reason| SpawnError::InitFailed { reason })
-                })
-            })),
+            spawner: Arc::new(Mutex::new(
+                move |node: Node, placement: Placement, _wait: &mut ReadyWait<'_, '_>| {
+                    let hibernation = Some(TypedHibernation::new(hibernate_after));
+                    spawn_typed_service_inner(&node, placement, hibernation, |ctx| {
+                        constructor()
+                            .into_service_init(ctx.node)
+                            .map_err(|reason| SpawnError::InitFailed { reason })
+                    })
+                },
+            )),
         }
     }
 
@@ -2500,20 +2733,22 @@ impl ServiceSpec {
     {
         Self {
             registered_name: None,
-            spawner: Arc::new(Mutex::new(move |node: Node, placement: Placement| {
-                let args = init_args.clone();
-                let link_to = placement.link;
-                spawn_service_home(&node, placement, |seat| {
-                    let home = crate::raw_gen_server::RawGenServerHome::<G, H>::start(
-                        &node,
-                        seat,
-                        args,
-                        hibernate_after,
-                        link_to,
-                    )?;
-                    Ok(Box::new(home) as Box<dyn ServiceHomeObj>)
-                })
-            })),
+            spawner: Arc::new(Mutex::new(
+                move |node: Node, placement: Placement, _wait: &mut ReadyWait<'_, '_>| {
+                    let args = init_args.clone();
+                    let link_to = placement.link;
+                    spawn_service_home(&node, placement, |seat| {
+                        let home = crate::raw_gen_server::RawGenServerHome::<G, H>::start(
+                            &node,
+                            seat,
+                            args,
+                            hibernate_after,
+                            link_to,
+                        )?;
+                        Ok(Box::new(home) as Box<dyn ServiceHomeObj>)
+                    })
+                },
+            )),
         }
     }
 
@@ -2534,6 +2769,7 @@ impl ServiceSpec {
         &self,
         node: Node,
         mut placement: Placement,
+        wait: &mut ReadyWait<'_, '_>,
     ) -> Result<ProcessHandle, SpawnError> {
         if placement.name.is_none() {
             placement.name.clone_from(&self.registered_name);
@@ -2542,7 +2778,7 @@ impl ServiceSpec {
             .spawner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        (*guard)(node, placement)
+        (*guard)(node, placement, wait)
     }
 }
 
@@ -2947,7 +3183,7 @@ impl Child {
             child_type: ChildType::Worker,
             significant: false,
             starter: Arc::new(Mutex::new(
-                move |node: Node, sup_raw_pid: RawWord, _wait: &mut ReadyWait<'_, '_>| {
+                move |node: Node, sup_raw_pid: RawWord, wait: &mut ReadyWait<'_, '_>| {
                     let handle = spec
                         .spawn_placed(
                             node.clone(),
@@ -2955,6 +3191,7 @@ impl Child {
                                 link: Some(sup_raw_pid),
                                 ..Placement::default()
                             },
+                            wait,
                         )
                         .map_err(|source| SupervisorChildStartError::Spawn { source })?;
                     let _ = node.core.inner.dir.send_signal(
@@ -3063,12 +3300,13 @@ impl Default for SupervisorSpec {
 }
 
 impl SupervisorSpec {
-    /// Create a default `OneForOne` supervisor (`3` restarts per `5s`).
+    /// A `OneForOne` supervisor allowing one restart per 5 seconds, OTP's
+    /// default `intensity => 1, period => 5`.
     pub const fn new() -> Self {
         Self {
             name: None,
             strategy: SupervisorStrategy::OneForOne,
-            max_restarts: 3,
+            max_restarts: 1,
             period: Duration::from_secs(5),
             auto_shutdown: AutoShutdown::Never,
             children: Vec::new(),
@@ -3592,6 +3830,7 @@ fn run_supervisor_fiber(
             &child,
             &mut ReadyWait::Fiber {
                 fiber: &mut *fiber,
+                node: &node,
                 stashed_exits: &mut stashed_exits,
             },
         ) {
@@ -3651,6 +3890,7 @@ fn run_supervisor_fiber(
                         &child,
                         &mut ReadyWait::Fiber {
                             fiber: &mut *fiber,
+                            node: &node,
                             stashed_exits: &mut stashed_exits,
                         },
                     ) {
@@ -3703,6 +3943,7 @@ fn run_supervisor_fiber(
                         &entries[idx].child,
                         &mut ReadyWait::Fiber {
                             fiber: &mut *fiber,
+                            node: &node,
                             stashed_exits: &mut stashed_exits,
                         },
                     ) {
@@ -3902,6 +4143,7 @@ fn run_supervisor_fiber(
                     &entries[idx].child,
                     &mut ReadyWait::Fiber {
                         fiber: &mut *fiber,
+                        node: &node,
                         stashed_exits: &mut stashed_exits,
                     },
                 ) {
@@ -4162,7 +4404,7 @@ impl ProcessHandle {
             total_heap_words: slot.total_heap_words.load(Ordering::Acquire),
             minor_gc_count: slot.minor_gc_count.load(Ordering::Acquire),
             trap_exit: (slot.proc_flags_bits.load(Ordering::Acquire)
-                & dreamvm_core_actor::pack_proc_flags(true, false, None))
+                & dreamvm_core_actor::PROC_FLAG_TRAP_EXIT)
                 != 0,
         }))
     }
@@ -4773,7 +5015,7 @@ impl Node {
     }
 
     fn spawn_service_inner(&self, spec: ServiceSpec) -> Result<ProcessHandle, SpawnError> {
-        spec.spawn_placed(self.clone(), Placement::default())
+        spec.spawn_placed(self.clone(), Placement::default(), &mut ReadyWait::Thread)
     }
 
     /// Spawns a [`ServiceSpec`] synchronously.
@@ -4813,6 +5055,7 @@ impl Node {
                     name: start.registered_name,
                     ..Placement::default()
                 },
+                &mut ReadyWait::Thread,
             )
         })
     }
@@ -4834,6 +5077,7 @@ impl Node {
                     name: start.registered_name,
                     ..Placement::default()
                 },
+                &mut ReadyWait::Thread,
             )
         })
         .await
@@ -5701,8 +5945,8 @@ fn erlexec_flags(
     let mut flags = Vec::new();
     let root = code_path.get_path().iter().find_map(|dir| {
         // <root>/lib/kernel-<vsn>/ebin/kernel.app
-        dir.join("kernel.app")
-            .is_file()
+        let kernel_app = dir.join("kernel.app");
+        (kernel_app.is_file() || code_path.embedded_read_file(&kernel_app).is_some())
             .then(|| dir.ancestors().nth(3).map(Path::to_path_buf))
             .flatten()
     });
@@ -5946,10 +6190,18 @@ impl Vm {
 
         #[cfg(feature = "beam")]
         let mut application_code_path = None;
+        // A runtime bundle's profile starts its base applications.
+        #[cfg(feature = "beam")]
+        let mut profile_applications: &[&str] = &[];
         #[cfg(feature = "beam")]
         if !config.force_native_only {
             let mut cp = CodePath::new();
             if let Some(rb) = config.runtime_bundle.take() {
+                profile_applications = match rb.profile() {
+                    dreamvm_core_code::RuntimeProfile::Minimal => &[],
+                    dreamvm_core_code::RuntimeProfile::Otp => &["kernel", "stdlib"],
+                    dreamvm_core_code::RuntimeProfile::Elixir => &["kernel", "stdlib", "elixir"],
+                };
                 rb.install(&mut cp);
             }
             if let Some(ab) = config.app_bundle.take() {
@@ -6017,12 +6269,19 @@ impl Vm {
             None
         };
         #[cfg(feature = "beam")]
-        let booted_applications = match application_code_path {
-            Some(code_path) if !config.start_applications.is_empty() => {
-                boot_applications(&node, &code_path, &config.start_applications)?;
-                true
+        let booted_applications = {
+            let applications: Vec<String> = profile_applications
+                .iter()
+                .map(|&name| name.to_owned())
+                .chain(config.start_applications.iter().cloned())
+                .collect();
+            match application_code_path {
+                Some(code_path) if !applications.is_empty() => {
+                    boot_applications(&node, &code_path, &applications)?;
+                    true
+                }
+                _ => false,
             }
-            _ => false,
         };
         Ok(Self {
             #[cfg(feature = "beam")]

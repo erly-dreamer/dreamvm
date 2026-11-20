@@ -290,8 +290,8 @@ An abnormal exit after startup follows the ordinary BEAM rules:
   `object` is `DownObject::Pid` or `DownObject::Named { name, node }`.
 - A supervisor applies the child's `RestartType` and restart intensity.
 
-`SupervisorSpec::intensity(max_restarts, period)` takes a `Duration`. OTP
-requires a positive period, so a zero period fails with
+`SupervisorSpec::intensity(max_restarts, period)` takes a `Duration`; the
+default is OTP's one restart per 5 seconds. OTP requires a positive period, so a zero period fails with
 `SpecError::InvalidRestartPeriod` before any child starts. A transient child
 restarts only after an abnormal exit; `normal` and `shutdown` are graceful.
 

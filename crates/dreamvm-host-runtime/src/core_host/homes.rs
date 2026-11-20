@@ -2229,7 +2229,9 @@ impl FiberCoroutine for StackfulFiberDriver {
                             let guard = mtx
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            guard.as_ref().and_then(|p| p.completed_record(runner_pid))
+                            guard
+                                .as_ref()
+                                .and_then(|p| p.take_completed_record(runner_pid))
                         }
                         CorePoolBackend::Native(_) => None,
                     };
@@ -3912,7 +3914,9 @@ impl CoreNode {
                     let guard = mtx
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    guard.as_ref().and_then(|p| p.completed_record(runner_pid))
+                    guard
+                        .as_ref()
+                        .and_then(|p| p.take_completed_record(runner_pid))
                 }
                 CorePoolBackend::Native(_) => None,
             };
@@ -4767,6 +4771,21 @@ impl CoreVm {
             {
                 if let Ok(m) = load_beam_module(support_beam, &atoms) {
                     let _ = cs.register_module(m);
+                }
+            }
+            // OTP's preloaded modules are resident before any BEAM code runs, as with
+            // the emulator's `erts/preloaded/ebin`; lazy loading would park each first
+            // caller on an autoload trap and reorder scheduling. Without an OTP code
+            // path they still autoload.
+            for &name in dreamvm_core_code::OTP_PRELOADED_MODULES {
+                let mod_atom = atoms.intern(name);
+                if cs.active_id_of(mod_atom).is_some() {
+                    continue;
+                }
+                if let Some(bytes) = cs.fetch_autoload_bytes(mod_atom, name) {
+                    let code_mod =
+                        load_beam_module(&bytes, &atoms).map_err(CoreBootError::BeamLoad)?;
+                    let _ = cs.register_module(code_mod);
                 }
             }
             for beam_bytes in &config.beam_modules {
