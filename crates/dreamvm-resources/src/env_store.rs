@@ -83,6 +83,20 @@ impl EnvStore {
     }
 }
 
+/// Run `f` against the environment table of the VM installed on this thread.
+///
+/// A thread with no installed VM, such as a direct standalone BIF test, reads
+/// a process-wide table sampled from the host once; no running VM uses it.
+pub fn with_current<R>(f: impl FnOnce(&EnvStore) -> R) -> R {
+    match crate::vm_settings::current_context() {
+        Some(context) => f(context.env()),
+        None => {
+            static STANDALONE: std::sync::OnceLock<EnvStore> = std::sync::OnceLock::new();
+            f(STANDALONE.get_or_init(EnvStore::from_host))
+        }
+    }
+}
+
 impl Default for EnvStore {
     fn default() -> Self {
         Self::from_host()

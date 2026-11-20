@@ -104,6 +104,7 @@ pub(crate) fn build_core_vm_configured(
     schedulers_online: usize,
     unicode_io: bool,
     limits: CoreVmLimits,
+    environment: std::sync::Arc<dreamvm_resources::env_store::EnvStore>,
 ) -> Result<CoreVm, String> {
     let total = schedulers_total.clamp(1, 1024);
     let online = schedulers_online.clamp(1, total);
@@ -116,6 +117,7 @@ pub(crate) fn build_core_vm_configured(
         seed: 0xC0DE_2905_2026,
         process_limit: limits.process,
         atom_limit: limits.atom,
+        environment,
     };
     let mut vm = CoreVm::with_config(cfg);
     // The CLI's VM is the only one in its process, so it owns the OS signals.
@@ -1216,6 +1218,7 @@ fn run_cmd_on_core_vm_inner(
         sched_online,
         default_unicode_io(),
         CoreVmLimits::default(),
+        std::sync::Arc::new(dreamvm_resources::env_store::EnvStore::from_host()),
     ) {
         Ok(v) => v,
         Err(err) => {

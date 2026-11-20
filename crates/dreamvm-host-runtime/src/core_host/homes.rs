@@ -4332,6 +4332,8 @@ pub(crate) struct HostBeamSubsystems {
     /// An upper layer's hooks, such as distribution, consulted after these.
     /// Installed at most once, so every process exit reads it without a lock.
     external: std::sync::OnceLock<Arc<dyn dreamvm_core_actor::CoreSubsystemHooks>>,
+    /// Settings, services, accounting, and environment this VM's code reads.
+    vm_context: Arc<dreamvm_resources::vm_settings::VmContext>,
     /// Bound on each scheduler thread when this VM owns the OS signals.
     os_signal_scope: Option<dreamvm_os_signal::OsSignalScope>,
     /// Process signal traps, dropped as their processes exit.
@@ -4394,6 +4396,7 @@ impl dreamvm_core_actor::CoreSubsystemHooks for HostBeamSubsystems {
         dreamvm_bif_inet::core_inet::set_thread_core_socket_registry(Some(Arc::clone(
             &self.socket_registry,
         )));
+        dreamvm_resources::vm_settings::install(Some(Arc::clone(&self.vm_context)));
         dreamvm_os_signal::bind_thread_scope(self.os_signal_scope.clone());
         self.with_ext((), |ext| ext.on_scheduler_thread_start(sched_id));
     }
@@ -4402,6 +4405,7 @@ impl dreamvm_core_actor::CoreSubsystemHooks for HostBeamSubsystems {
         self.with_ext((), |ext| ext.on_scheduler_thread_stop(sched_id));
         dreamvm_bif_file::core_file::set_thread_core_file_registry(None);
         dreamvm_bif_inet::core_inet::set_thread_core_socket_registry(None);
+        dreamvm_resources::vm_settings::install(None);
         dreamvm_os_signal::bind_thread_scope(None);
     }
 
@@ -4996,13 +5000,16 @@ impl CoreVm {
                 })));
             }
 
-            // Port host.
-            let port_host = Arc::new(dreamvm_port::core_port_host::CorePortHost::new(
-                Arc::clone(&dir),
-                &atoms,
-                65_536,
-                64 * 1024 * 1024,
-            ));
+            // Port host. Children start from the VM's environment table.
+            let port_host = Arc::new(
+                dreamvm_port::core_port_host::CorePortHost::new(
+                    Arc::clone(&dir),
+                    &atoms,
+                    65_536,
+                    64 * 1024 * 1024,
+                )
+                .with_environment(Arc::clone(&env_store)),
+            );
 
             let dir_alive = Arc::clone(&dir);
             let dir_whereis = Arc::clone(&dir);
@@ -5067,6 +5074,7 @@ impl CoreVm {
                 atoms: Arc::clone(&atoms),
                 resources: (*shared_resources).clone(),
                 external: std::sync::OnceLock::new(),
+                vm_context: dreamvm_resources::vm_settings::VmContext::new(Arc::clone(&env_store)),
                 os_signal_scope: os_signals
                     .as_ref()
                     .map(dreamvm_os_signal::OsSignalOwner::scope),

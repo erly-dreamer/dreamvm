@@ -173,15 +173,63 @@ impl VmSettings {
     }
 }
 
-struct CurrentVm {
+/// The state one VM instance owns for the BIF and host code running on its
+/// behalf: scalar settings, services such as the logging bridge, OS-monitor
+/// state, socket-wire accounting, and the `os:*` environment table.
+///
+/// A composition creates one `VmContext` per VM and [installs](install) it on
+/// every thread that runs that VM's code, so several VMs can share a process
+/// without seeing each other's settings or environment.
+pub struct VmContext {
     settings: Arc<VmSettings>,
     services: Arc<VmServices>,
     os_monitor: Arc<crate::os_monitor::OsMonitorState>,
     io_accounting: Arc<crate::io_accounting::IoAccounting>,
+    env: Arc<crate::env_store::EnvStore>,
+}
+
+impl std::fmt::Debug for VmContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VmContext").finish_non_exhaustive()
+    }
+}
+
+impl VmContext {
+    /// A fresh context with OTP-default settings and `env` as the VM's
+    /// environment table.
+    #[must_use]
+    pub fn new(env: Arc<crate::env_store::EnvStore>) -> Arc<Self> {
+        Arc::new(Self {
+            settings: Arc::new(VmSettings::new()),
+            services: Arc::new(VmServices::new()),
+            os_monitor: Arc::new(crate::os_monitor::OsMonitorState::default()),
+            io_accounting: Arc::new(crate::io_accounting::IoAccounting::default()),
+            env,
+        })
+    }
+
+    /// The VM's scalar settings.
+    #[must_use]
+    pub fn settings(&self) -> &Arc<VmSettings> {
+        &self.settings
+    }
+
+    /// The VM's service set.
+    #[must_use]
+    pub fn services(&self) -> &Arc<VmServices> {
+        &self.services
+    }
+
+    /// The VM's environment table, which `os:*` reads and writes and every
+    /// child process starts from.
+    #[must_use]
+    pub fn env(&self) -> &Arc<crate::env_store::EnvStore> {
+        &self.env
+    }
 }
 
 thread_local! {
-    static CURRENT: RefCell<Option<CurrentVm>> = const { RefCell::new(None) };
+    static CURRENT: RefCell<Option<Arc<VmContext>>> = const { RefCell::new(None) };
     static STANDALONE_OS_MONITOR: crate::os_monitor::OsMonitorState =
         crate::os_monitor::OsMonitorState::default();
 }
@@ -190,39 +238,41 @@ thread_local! {
 // a scheduler. Runtime composition never treats this as a VM ownership root.
 static FALLBACK: OnceLock<Arc<VmSettings>> = OnceLock::new();
 
-/// Install the context for the VM currently executing on this thread.
-///
-/// The context carries scalar settings, the logging bridge, typed OS-monitor
-/// state, and socket-wire accounting.
-#[doc(hidden)]
-pub fn set_current(
-    settings: Arc<VmSettings>,
-    services: Arc<VmServices>,
-    os_monitor: Arc<crate::os_monitor::OsMonitorState>,
-    io_accounting: Arc<crate::io_accounting::IoAccounting>,
-) {
-    CURRENT.with(|slot| {
-        *slot.borrow_mut() = Some(CurrentVm {
-            settings,
-            services,
-            os_monitor,
-            io_accounting,
-        });
-    });
+/// Install `context` as the VM executing on this thread, returning the one it
+/// replaces. Scheduler, port, and pool threads install their VM's context
+/// when they start work for it and restore the previous value afterwards.
+pub fn install(context: Option<Arc<VmContext>>) -> Option<Arc<VmContext>> {
+    CURRENT.with(|slot| core::mem::replace(&mut *slot.borrow_mut(), context))
 }
 
-/// Clear the current VM context at the scheduler boundary.
-#[doc(hidden)]
-pub fn clear_current() {
-    CURRENT.with(|slot| *slot.borrow_mut() = None);
+/// Install `context` on this thread until the returned guard drops, which
+/// restores the previous context, including during unwinding.
+#[must_use = "the context is uninstalled when the guard drops"]
+pub fn enter(context: Arc<VmContext>) -> ContextGuard {
+    ContextGuard(install(Some(context)))
+}
+
+/// Restores the previously installed context when dropped; see [`enter`].
+pub struct ContextGuard(Option<Arc<VmContext>>);
+
+impl Drop for ContextGuard {
+    fn drop(&mut self) {
+        install(self.0.take());
+    }
+}
+
+/// The context installed on this thread, for handing to another thread that
+/// works on the same VM's behalf.
+#[must_use]
+pub fn current_context() -> Option<Arc<VmContext>> {
+    CURRENT.with(|slot| slot.borrow().clone())
 }
 
 /// Borrow the current VM's scalar settings without cloning its `Arc`.
 ///
-/// This is the synchronous BIF read path. `VmRegistries::set_current_vm` is the
-/// sole production installer, keeping this lower-layer slot synchronized with
-/// the BIF registry slot. Only scalar settings use the process-wide fallback;
-/// it exists for direct standalone tests.
+/// This is the synchronous BIF read path; [`install`] sets the context. Only
+/// scalar settings use the process-wide fallback; it exists for direct
+/// standalone tests.
 pub fn with_current_or_fallback<R>(f: impl FnOnce(&VmSettings) -> R) -> R {
     CURRENT.with(|slot| {
         let current = slot.borrow();
@@ -307,4 +357,47 @@ fn fallback_ref() -> &'static VmSettings {
     FALLBACK
         .get_or_init(|| Arc::new(VmSettings::new()))
         .as_ref()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::env_store::EnvStore;
+
+    fn context() -> Arc<VmContext> {
+        VmContext::new(Arc::new(EnvStore::from_pairs::<_, &str, &str>([])))
+    }
+
+    #[test]
+    fn installed_contexts_keep_settings_and_environment_apart() {
+        let first = context();
+        let second = context();
+        {
+            let _entered = enter(Arc::clone(&first));
+            with_current_or_fallback(|settings| {
+                settings.set_native_name_encoding(Some(NativeNameEncoding::Latin1));
+            });
+            crate::env_store::with_current(|env| env.put("KEY", "first"));
+        }
+        let worker = std::thread::spawn({
+            let second = Arc::clone(&second);
+            move || {
+                let _entered = enter(second);
+                (
+                    with_current_or_fallback(VmSettings::native_name_encoding),
+                    crate::env_store::with_current(|env| env.get("KEY")),
+                )
+            }
+        });
+        assert_eq!(worker.join().unwrap(), (None, None));
+        assert_eq!(
+            first.settings().native_name_encoding(),
+            Some(NativeNameEncoding::Latin1)
+        );
+        assert_eq!(first.env().get("KEY").as_deref(), Some("first".as_ref()));
+        assert!(
+            current_context().is_none(),
+            "the guard restored the empty slot"
+        );
+    }
 }

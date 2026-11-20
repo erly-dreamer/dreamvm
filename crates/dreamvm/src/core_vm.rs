@@ -160,6 +160,9 @@ pub struct CoreVmConfig {
     pub process_limit: dreamvm_core_actor::ProcessLimit,
     /// Atom-table capacity (`erl +t`). A new atom past it stops the VM with status 1.
     pub atom_limit: dreamvm_core_word::AtomLimit,
+    /// The VM's environment table: what `os:getenv/1` reads, `os:putenv/2`
+    /// writes, and every child process starts from.
+    pub environment: Arc<dreamvm_resources::env_store::EnvStore>,
 }
 
 impl Default for CoreVmConfig {
@@ -174,6 +177,7 @@ impl Default for CoreVmConfig {
             seed: 0xC0DE_2905_2026,
             process_limit: dreamvm_core_actor::ProcessLimit::DEFAULT,
             atom_limit: dreamvm_core_word::AtomLimit::DEFAULT,
+            environment: Arc::new(dreamvm_resources::env_store::EnvStore::from_host()),
         }
     }
 }
@@ -347,12 +351,17 @@ impl CoreVm {
         install_socket_notification_sink(&socket_registry, &dir, &atoms, &shared_lits);
         install_tty_select_sink(&dir, &atoms);
 
-        let port_host = Arc::new(dreamvm_port::core_port_host::CorePortHost::new(
-            Arc::clone(&dir),
-            &atoms,
-            65_536,
-            64 * 1024 * 1024,
-        ));
+        let vm_context =
+            dreamvm_resources::vm_settings::VmContext::new(Arc::clone(&config.environment));
+        let port_host = Arc::new(
+            dreamvm_port::core_port_host::CorePortHost::new(
+                Arc::clone(&dir),
+                &atoms,
+                65_536,
+                64 * 1024 * 1024,
+            )
+            .with_environment(Arc::clone(vm_context.env())),
+        );
 
         let rustler_lease = attach_rustler_lease_to_core_vm(
             res_key,
@@ -374,6 +383,7 @@ impl CoreVm {
             resources: shared_resources,
             ext_hooks: std::sync::OnceLock::new(),
             os_signal_scope: RwLock::new(None),
+            vm_context,
             tty_output: {
                 let cs = Arc::clone(&shared_cs);
                 Arc::new(move |is_stderr, bytes: &[u8]| cs.write_host_output(is_stderr, bytes))
@@ -623,6 +633,8 @@ impl CoreVm {
         let file_reg = Arc::clone(&self.file_registry);
         let sock_reg = Arc::clone(&self.socket_registry);
         let os_scope = self.subsystems.os_signal_scope();
+        let _vm_context =
+            dreamvm_resources::vm_settings::enter(Arc::clone(&self.subsystems.vm_context));
         let tty_output = Arc::clone(&self.subsystems.tty_output);
         let ets_reg = Arc::clone(&self.ets_registry);
         let budget = self.config.reduction_budget;
@@ -956,6 +968,8 @@ impl CoreVm {
         let file_reg = Arc::clone(&self.file_registry);
         let sock_reg = Arc::clone(&self.socket_registry);
         let os_scope = self.subsystems.os_signal_scope();
+        let _vm_context =
+            dreamvm_resources::vm_settings::enter(Arc::clone(&self.subsystems.vm_context));
         let tty_output = Arc::clone(&self.subsystems.tty_output);
         let budget = self.config.reduction_budget;
         let out = match &mut self.cluster {
@@ -1181,6 +1195,8 @@ impl CoreVm {
         let file_reg = Arc::clone(&self.file_registry);
         let sock_reg = Arc::clone(&self.socket_registry);
         let os_scope = self.subsystems.os_signal_scope();
+        let _vm_context =
+            dreamvm_resources::vm_settings::enter(Arc::clone(&self.subsystems.vm_context));
         let tty_output = Arc::clone(&self.subsystems.tty_output);
         let budget = self.config.reduction_budget;
         let max_turns = self.config.max_turns;
@@ -2272,6 +2288,8 @@ struct CoreVmSubsystems {
     ext_hooks: std::sync::OnceLock<Arc<dyn dreamvm_core_actor::CoreSubsystemHooks>>,
     /// Set once this VM claims the process's OS signals.
     os_signal_scope: RwLock<Option<dreamvm_os_signal::OsSignalScope>>,
+    /// Settings, services, accounting, and environment this VM's code reads.
+    vm_context: Arc<dreamvm_resources::vm_settings::VmContext>,
     /// Where `prim_tty:write_nif/2` sends this VM's output: its host writer.
     tty_output: dreamvm_bif_erlang::prim_tty_nif::TtyOutput,
 }
@@ -2325,6 +2343,7 @@ impl dreamvm_core_actor::CoreSubsystemHooks for CoreVmSubsystems {
             &self.socket_registry,
         )));
         dreamvm_os_signal::bind_thread_scope(self.os_signal_scope());
+        dreamvm_resources::vm_settings::install(Some(Arc::clone(&self.vm_context)));
         dreamvm_bif_erlang::prim_tty_nif::bind_thread_output(Some(Arc::clone(&self.tty_output)));
         self.with_ext((), |ext| ext.on_scheduler_thread_start(sched_id));
     }
@@ -2334,6 +2353,7 @@ impl dreamvm_core_actor::CoreSubsystemHooks for CoreVmSubsystems {
         dreamvm_bif_file::core_file::set_thread_core_file_registry(None);
         dreamvm_bif_inet::core_inet::set_thread_core_socket_registry(None);
         dreamvm_os_signal::bind_thread_scope(None);
+        dreamvm_resources::vm_settings::install(None);
         dreamvm_bif_erlang::prim_tty_nif::bind_thread_output(None);
     }
 

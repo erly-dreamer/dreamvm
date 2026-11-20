@@ -362,23 +362,23 @@ mod tests {
 
         let vm_backend = Arc::new(backend::Backend::default());
         vm_backend.set_primary_level(Threshold::Level(Level::Debug));
-        let services = Arc::new(dreamvm_resources::vm_services::VmServices::new());
+        let context = dreamvm_resources::vm_settings::VmContext::new(Arc::new(
+            dreamvm_resources::env_store::EnvStore::from_pairs::<_, &str, &str>([]),
+        ));
         assert!(
-            services.install_logging(Arc::clone(&vm_backend)).is_ok(),
+            context
+                .services()
+                .install_logging(Arc::clone(&vm_backend))
+                .is_ok(),
             "logging backend installs once"
         );
-        dreamvm_resources::vm_settings::set_current(
-            Arc::new(dreamvm_resources::vm_settings::VmSettings::new()),
-            services,
-            Arc::new(dreamvm_resources::os_monitor::OsMonitorState::default()),
-            Arc::new(dreamvm_resources::io_accounting::IoAccounting::default()),
-        );
+        let previous = dreamvm_resources::vm_settings::install(Some(context));
 
         let bridge = DreamLogBridge::for_current_vm();
         let args = format_args!("slot-owned record");
         bridge.log(&record(LogLevel::Info, "application::worker", &args));
 
-        dreamvm_resources::vm_settings::clear_current();
+        dreamvm_resources::vm_settings::install(previous);
 
         assert!(
             vm_backend

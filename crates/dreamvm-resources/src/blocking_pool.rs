@@ -131,7 +131,11 @@ impl FallbackBlockingPool {
     {
         let state = Arc::new(FallbackTaskState::new());
         let complete = Arc::clone(&state);
+        // The job runs on behalf of the submitting VM, so its settings,
+        // accounting, and environment follow it onto the worker.
+        let context = crate::vm_settings::current_context();
         let job: FallbackJob = Box::new(move || {
+            let previous = crate::vm_settings::install(context);
             let result = if cancel.is_cancelled() {
                 Err(FallbackTaskError::Cancelled)
             } else {
@@ -141,6 +145,7 @@ impl FallbackBlockingPool {
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
                     .map_err(|_| FallbackTaskError::Panicked)
             };
+            crate::vm_settings::install(previous);
             complete.complete(result);
         });
         let sender = self.sender.as_ref().ok_or(FallbackSubmitError::Closed)?;

@@ -36,6 +36,7 @@ use dreamvm_core_word::{
     HDR_SUB_BIN, HDR_SUBTAG_MASK, HDR_TUPLE, RawWord, SPACE_DETACHED, TAG_BOXED, TAG_CONS,
     TAG_TUPLE,
 };
+use dreamvm_resources::env_store::EnvStore;
 
 // ============================================================================
 // Atom Bundle & Errors
@@ -733,6 +734,8 @@ pub struct CorePortHost {
     /// Live `ram_file_drv` ports keyed by `port_word.0`. The driver owns the state; a dead
     /// port's weak entry is pruned on the next lookup.
     ram_files: Mutex<HashMap<u64, Weak<Mutex<RamFilePort>>>>,
+    /// The VM's environment table, which every spawned child starts from.
+    environment: Arc<EnvStore>,
 }
 
 impl CorePortHost {
@@ -759,7 +762,16 @@ impl CorePortHost {
             metas: Arc::new(Mutex::new(HashMap::new())),
             data: Mutex::new(HashMap::new()),
             ram_files: Mutex::new(HashMap::new()),
+            environment: Arc::new(EnvStore::from_host()),
         }
+    }
+
+    /// Spawn children from `environment`, the owning VM's table, instead of
+    /// a snapshot of the host environment.
+    #[must_use]
+    pub fn with_environment(mut self, environment: Arc<EnvStore>) -> Self {
+        self.environment = environment;
+        self
     }
 
     /// Lock-free `16 B` port lookup probe (`0` `sret` spill).
@@ -946,6 +958,9 @@ impl CorePortHost {
         if let Some(ref cd) = opts.cd {
             cmd.current_dir(cd);
         }
+        // As ERTS: a child starts from the VM's environment table, then the
+        // port's `{env, ...}` option sets or (with `false`) removes entries.
+        cmd.env_clear().envs(self.environment.snapshot());
         for (k, v) in &opts.env {
             match v {
                 Some(val) => {

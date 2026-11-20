@@ -720,35 +720,120 @@ fn local_to_universaltime<'call>(
 // 2. `os:*` BIFs
 // ============================================================================
 
+/// ERTS's native-filename form of an `os:*` environment key or value
+/// (`erts_native_filename_need`, UTF-8 or Latin-1 per the VM's filename
+/// encoding): a possibly deep list of non-zero code points. A top-level atom,
+/// a binary, a NUL, an out-of-range code point, or an improper list is
+/// `badarg`.
+fn env_native_bytes(term: CompatTermRef<'_>) -> Option<Vec<u8>> {
+    use dreamvm_resources::vm_settings::{NativeNameEncoding, with_current_or_fallback};
+    if term.as_atom_str().is_some() {
+        return None;
+    }
+    let latin1 = with_current_or_fallback(|settings| {
+        settings.native_name_encoding() == Some(NativeNameEncoding::Latin1)
+    });
+    let mut out = Vec::new();
+    let mut pending = vec![term];
+    while let Some(list) = pending.pop() {
+        // Walk one flat level; nested lists are processed after the rest of
+        // this level is queued, so the output keeps the term's order.
+        let mut level = Vec::new();
+        list.try_fold_list((), |(), item| {
+            level.push(item);
+            Ok::<_, ()>(())
+        })
+        .ok()??;
+        for item in level.into_iter().rev() {
+            pending.push(item);
+        }
+        while let Some(item) = pending.last().copied() {
+            let Some(code) = item.as_i64() else {
+                break;
+            };
+            pending.pop();
+            let code = u32::try_from(code).ok().filter(|&c| c != 0)?;
+            if latin1 {
+                out.push(u8::try_from(code).ok()?);
+            } else {
+                let ch = char::from_u32(code)?;
+                let mut buf = [0u8; 4];
+                out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+            }
+        }
+    }
+    Some(out)
+}
+
+/// An environment key: a native value with no `=` in it.
+fn env_key_bytes(term: CompatTermRef<'_>) -> Option<Vec<u8>> {
+    env_native_bytes(term).filter(|key| !key.contains(&b'='))
+}
+
+#[cfg(unix)]
+fn os_string_from_bytes(bytes: Vec<u8>) -> std::ffi::OsString {
+    use std::os::unix::ffi::OsStringExt as _;
+    std::ffi::OsString::from_vec(bytes)
+}
+
+#[cfg(not(unix))]
+fn os_string_from_bytes(bytes: Vec<u8>) -> std::ffi::OsString {
+    String::from_utf8_lossy(&bytes).into_owned().into()
+}
+
+/// `erts_convert_native_to_filename`: valid UTF-8 becomes its code points,
+/// anything else one code point per byte.
+fn env_term_chars(value: &std::ffi::OsStr) -> Vec<u32> {
+    let bytes = value.as_encoded_bytes();
+    match std::str::from_utf8(bytes) {
+        Ok(text) => text.chars().map(u32::from).collect(),
+        Err(_) => bytes.iter().map(|&b| u32::from(b)).collect(),
+    }
+}
+
 fn impl_os_env_0<'call>(
     call: &mut CompatNativeCall<'call>,
     _args: CompatBifArgs<'call>,
 ) -> CompatOutcome<'call> {
-    let vars: Vec<(String, String)> = std::env::vars().collect();
+    let vars = dreamvm_resources::env_store::with_current(|env| env.snapshot());
     call.return_built(|b| {
+        // ERTS conses each pair onto the result in key order, so the list
+        // comes back in descending key order.
         let mut items = Vec::with_capacity(vars.len());
-        for (k, v) in &vars {
-            let kl = b.string_charlist(k)?;
-            let vl = b.string_charlist(v)?;
+        for (k, v) in vars.iter().rev() {
+            let kl = char_list(b, &env_term_chars(k))?;
+            let vl = char_list(b, &env_term_chars(v))?;
             items.push(b.tuple(&[kl, vl])?);
         }
         b.proper_list(&items)
     })
 }
 
+fn char_list<'call>(
+    b: &mut dreamvm_core_bif::compat_v1_shim::CompatNativeBuild<'_, 'call>,
+    chars: &[u32],
+) -> Result<CompatBuilt<'call>, dreamvm_core_bif::compat_v1_shim::CompatBuildErr> {
+    let items = chars
+        .iter()
+        .map(|&c| b.i64(i64::from(c)))
+        .collect::<Result<Vec<_>, _>>()?;
+    b.proper_list(&items)
+}
+
 fn impl_os_getenv_1<'call>(
     call: &mut CompatNativeCall<'call>,
     args: CompatBifArgs<'call>,
 ) -> CompatOutcome<'call> {
-    let Some(key) = args.get(0).and_then(read_os_string) else {
+    let Some(key) = args.get(0).and_then(env_key_bytes) else {
         return call.raise(CompatExceptionSpec::Badarg);
     };
-    if key.contains('=') {
-        return call.return_atom_str("false");
-    }
-    match std::env::var(&key) {
-        Ok(val) => call.return_built(|b| b.string_charlist(&val)),
-        Err(_) => call.return_atom_str("false"),
+    let key = os_string_from_bytes(key);
+    match dreamvm_resources::env_store::with_current(|env| env.get(&key)) {
+        Some(value) => {
+            let chars = env_term_chars(&value);
+            call.return_built(|b| char_list(b, &chars))
+        }
+        None => call.return_atom_str("false"),
     }
 }
 
@@ -756,18 +841,14 @@ fn impl_os_putenv_2<'call>(
     call: &mut CompatNativeCall<'call>,
     args: CompatBifArgs<'call>,
 ) -> CompatOutcome<'call> {
-    let Some(key) = args.get(0).and_then(read_os_string) else {
+    let (Some(key), Some(value)) = (
+        args.get(0).and_then(env_key_bytes),
+        args.get(1).and_then(env_native_bytes),
+    ) else {
         return call.raise(CompatExceptionSpec::Badarg);
     };
-    let Some(val) = args.get(1).and_then(read_os_string) else {
-        return call.raise(CompatExceptionSpec::Badarg);
-    };
-    if key.is_empty() || key.contains('=') {
-        return call.raise(CompatExceptionSpec::Badarg);
-    }
-    let _ = (&key, &val);
-    // Note: Rust 2024 marks `std::env::set_var` unsafe in multi-threaded processes;
-    // return `true` without UB while keeping `#![forbid(unsafe_code)]`.
+    let (key, value) = (os_string_from_bytes(key), os_string_from_bytes(value));
+    dreamvm_resources::env_store::with_current(|env| env.put(key, value));
     call.return_atom_str("true")
 }
 
@@ -775,12 +856,11 @@ fn impl_os_unsetenv_1<'call>(
     call: &mut CompatNativeCall<'call>,
     args: CompatBifArgs<'call>,
 ) -> CompatOutcome<'call> {
-    let Some(key) = args.get(0).and_then(read_os_string) else {
+    let Some(key) = args.get(0).and_then(env_key_bytes) else {
         return call.raise(CompatExceptionSpec::Badarg);
     };
-    if key.is_empty() || key.contains('=') {
-        return call.raise(CompatExceptionSpec::Badarg);
-    }
+    let key = os_string_from_bytes(key);
+    dreamvm_resources::env_store::with_current(|env| env.unset(&key));
     call.return_atom_str("true")
 }
 
