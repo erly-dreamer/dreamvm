@@ -8941,11 +8941,7 @@ impl MultiSchedulerPool {
         pid
     }
 
-    pub fn spawn_async_future<F, Fut>(
-        &self,
-        name: Option<u32>,
-        factory: F,
-    ) -> Result<RawWord, SpawnRefusal>
+    pub fn spawn_async_future<F, Fut>(&self, factory: F) -> Result<RawWord, SpawnRefusal>
     where
         F: FnOnce(AsyncHandle) -> Fut,
         Fut: Future<Output = RawWord> + Send + 'static,
@@ -8954,13 +8950,6 @@ impl MultiSchedulerPool {
             .dir
             .try_reserve_pid_round_robin()
             .ok_or(SpawnRefusal::ProcessLimit)?;
-        // Registered before the body can run, as OTP's gen registers before init.
-        if let Some(name) = name
-            && !self.dir.register_name(name, pid)
-        {
-            self.dir.release_pid(pid);
-            return Err(SpawnRefusal::NameTaken);
-        }
         self.watch_result(pid);
         let fh = Box::new(AsyncFutureHome::new(pid, Arc::clone(&self.dir), factory));
         self.dir.shards[sched_id as usize].enqueue_spawn(PendingSpawn {
@@ -8998,22 +8987,11 @@ impl MultiSchedulerPool {
         Ok(pid)
     }
 
-    pub fn spawn_fiber<C: FiberCoroutine>(
-        &self,
-        name: Option<u32>,
-        coro: C,
-    ) -> Result<RawWord, SpawnRefusal> {
+    pub fn spawn_fiber<C: FiberCoroutine>(&self, coro: C) -> Result<RawWord, SpawnRefusal> {
         let (sched_id, pid, slot_idx) = self
             .dir
             .try_reserve_pid_round_robin()
             .ok_or(SpawnRefusal::ProcessLimit)?;
-        // Registered before the body can run, as OTP's gen registers before init.
-        if let Some(name) = name
-            && !self.dir.register_name(name, pid)
-        {
-            self.dir.release_pid(pid);
-            return Err(SpawnRefusal::NameTaken);
-        }
         self.watch_result(pid);
         self.dir.shards[sched_id as usize].enqueue_spawn(PendingSpawn {
             pid,
@@ -9033,7 +9011,6 @@ impl MultiSchedulerPool {
     /// The `ThreadPermit` is released strictly AFTER `DrainThreadIdle` completes!
     pub fn spawn_thread<F>(
         &self,
-        name: Option<u32>,
         tier_pool: &Arc<ThreadTierPool>,
         acquire_timeout: Duration,
         f: F,
@@ -9046,13 +9023,6 @@ impl MultiSchedulerPool {
             .dir
             .try_reserve_pid_round_robin()
             .ok_or(SpawnRefusal::ProcessLimit)?;
-        // Registered before the body can run, as OTP's gen registers before init.
-        if let Some(name) = name
-            && !self.dir.register_name(name, pid)
-        {
-            self.dir.release_pid(pid);
-            return Err(SpawnRefusal::NameTaken);
-        }
         self.watch_result(pid);
         let Some(mut permit) = tier_pool.acquire_timeout(acquire_timeout) else {
             self.dir.release_pid(pid);

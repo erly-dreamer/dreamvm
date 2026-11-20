@@ -18,10 +18,10 @@ use std::time::{Duration, Instant};
 use dreamvm_core_actor::{
     ALIAS_REF_FLAG, ActivePendingCall, Actor, ActorStatus, AsyncDriverCommand, ColdSuspendedState,
     DetachedTerm, ExecutionHome, FiberCtx, FiberStep, HomeTag, LocalTimerWheel, MigrationError,
-    PendingSpawn, PidSlotDirectory, ProcessEffect, ScopedOutbound, ServiceTurnStep, SignalEnvelope,
-    SignalFoldResult, SpawnTarget, ThreadOutboundEffect, TimerToken, TurnKind, TurnOutcome,
-    alloc_local_ref_on_owner, flush_monitor_down_from_mailbox, fold_signal_into_actor,
-    rust_panic_exit_reason,
+    PROC_FLAG_TRAP_EXIT, PendingSpawn, PidSlotDirectory, ProcessEffect, ScopedOutbound,
+    ServiceTurnStep, SignalEnvelope, SignalFoldResult, SpawnTarget, ThreadOutboundEffect,
+    TimerToken, TurnKind, TurnOutcome, alloc_local_ref_on_owner, flush_monitor_down_from_mailbox,
+    fold_signal_into_actor, rust_panic_exit_reason,
 };
 use dreamvm_core_heap::region::ensure_proc_vec_space;
 use dreamvm_core_heap::{OriginAlloc, Processes};
@@ -31,9 +31,6 @@ use dreamvm_core_word::{
 };
 use dreamvm_resources::core_resource::{CorePid, CoreResourceOwnerRegistry};
 use dreamvm_resources::native_panic::CaughtDispatch;
-
-/// The `trap_exit` bit of `PidSlot::proc_flags_bits`, from its owning layout.
-const TRAP_EXIT_FLAG: u32 = dreamvm_core_actor::pack_proc_flags(true, false, None);
 
 const FAULT_EXIT: u32 = 1;
 
@@ -292,7 +289,7 @@ impl NativeShardState {
         {
             published
                 .proc_flags_bits
-                .fetch_or(TRAP_EXIT_FLAG, Ordering::Release);
+                .fetch_or(PROC_FLAG_TRAP_EXIT, Ordering::Release);
         }
         self.slots[req.slot_idx as usize] = Some(actor);
         if let Some(parent_pid) = req.initial_link {
@@ -440,11 +437,11 @@ impl NativeShardState {
                 if trap_bit != 0 {
                     published
                         .proc_flags_bits
-                        .fetch_or(TRAP_EXIT_FLAG, Ordering::Release);
+                        .fetch_or(PROC_FLAG_TRAP_EXIT, Ordering::Release);
                 } else {
                     published
                         .proc_flags_bits
-                        .fetch_and(!TRAP_EXIT_FLAG, Ordering::Release);
+                        .fetch_and(!PROC_FLAG_TRAP_EXIT, Ordering::Release);
                 }
             }
             (pid, out)

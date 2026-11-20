@@ -516,8 +516,6 @@ pub enum SpawnRefusal {
     ProcessLimit,
     /// No thread-tier permit became free in time.
     ThreadPoolExhausted,
-    /// The requested registered name is already taken.
-    NameTaken,
 }
 
 /// A link, monitor, or exit signal a Rust home asks its driver to send.

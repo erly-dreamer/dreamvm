@@ -486,7 +486,7 @@ crash_receiver_loop(Rem) ->
             // Home 4 (`ThreadHome`): spawn dedicated OS thread under `ThreadTierPool(1)`
             // exchanging `SPACE_DETACHED` messages with `ScopedProcessCtx`!
             let (thread_pid, thread_join, thread_bridge) = pool
-                .spawn_thread(None, &tier_pool, Duration::from_secs(2), move |tctx| {
+                .spawn_thread(&tier_pool, Duration::from_secs(2), move |tctx| {
                     let msg = tctx
                         .recv_timeout(Duration::from_secs(2))
                         .expect("ThreadHome must receive message on its Pid");
