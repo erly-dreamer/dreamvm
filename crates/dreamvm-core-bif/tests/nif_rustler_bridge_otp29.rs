@@ -1191,3 +1191,29 @@ fn adversarial_boxed_hamt_gc_relocation_dedup_utf8_improper_list_and_pin_stabili
     assert_eq!(Processes::live_bytes(), base_proc);
     assert_eq!(Binary::live_bytes(), base_bin);
 }
+
+/// Heap-binary bytes are data: a payload word whose low bits match
+/// `TAG_OVERFLOW` (here `'_'`, `0x5F`) must not push the copy into overflow.
+#[test]
+fn slab_copy_keeps_heap_binary_payload_in_young() {
+    use dreamvm_core_bif::nif_rustler_bridge::DetachedTermSlab;
+    for bytes in [&b"negative_plan"[..], &[0xFF; 40][..]] {
+        let mut src = RegionOwner::with_capacity(64, 8);
+        let (slab, _) = src
+            .with_heap_mut(|heap| {
+                let word = dreamvm_core_heap::binary::alloc_binary_raw(heap, bytes);
+                DetachedTermSlab::from_heap(heap, word).expect("binary detaches")
+            })
+            .expect("source heap");
+        let mut dst = RegionOwner::with_capacity(64, 8);
+        let (copied, overflow) = dst
+            .with_heap_mut(|heap| slab.copy_into_heap(heap).expect("binary copies"))
+            .expect("destination heap");
+        assert!(overflow.is_none(), "{bytes:?} fits the young heap");
+        assert_ne!(
+            copied.0 & 0b111,
+            TAG_OVERFLOW,
+            "{bytes:?} is a young-heap binary"
+        );
+    }
+}

@@ -2924,10 +2924,20 @@ impl CopyDst<'_, '_> {
         }
     }
 
-    fn alloc_words(&mut self, ptr_tag: u64, words: &[RawWord]) -> RawWord {
+    /// Allocates one object; only `words[traced]` hold terms, so only they can
+    /// be overflow references that force the object into overflow scratch.
+    /// Untraced payload (such as heap-binary bytes) is data whatever its bits.
+    fn alloc_words(
+        &mut self,
+        ptr_tag: u64,
+        words: &[RawWord],
+        traced: core::ops::Range<usize>,
+    ) -> RawWord {
         match self {
             Self::Heap(heap, _) => {
-                let any_ov = words.iter().any(|w| (w.0 & TAG_MASK) == TAG_OVERFLOW);
+                let any_ov = words
+                    .get(traced)
+                    .is_some_and(|terms| terms.iter().any(|w| (w.0 & TAG_MASK) == TAG_OVERFLOW));
                 let top = heap.young_top;
                 if !any_ov
                     && let Some(end) = top.checked_add(words.len())
@@ -3039,7 +3049,7 @@ fn copy_dag_iterative(
                     }
                 }
                 if layout.traced_start == layout.traced_end {
-                    let out = dst.alloc_words(ptr_tag, obj_words);
+                    let out = dst.alloc_words(ptr_tag, obj_words, 0..0);
                     memo.insert(key, out);
                     results.push(out);
                 } else {
@@ -3090,7 +3100,7 @@ fn copy_dag_iterative(
                 if let Some(&cached) = memo.get(&key) {
                     results.push(cached);
                 } else {
-                    let out = dst.alloc_words(ptr_tag, &words);
+                    let out = dst.alloc_words(ptr_tag, &words, traced_start..traced_end);
                     memo.insert(key, out);
                     results.push(out);
                 }
