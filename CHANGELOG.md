@@ -11,6 +11,11 @@ documentation, test-suite improvements, and the attributed performance
 residuals carried by the v0.7 tag. See `docs/process/plan.md`,
 `docs/process/backlog.md`, and `docs/design/roadmap.md`.
 
+An embedded VM can run as a distributed Erlang node. `dreamvm_native::distribution`
+adds `NamedVm`, which boots a VM under a node name, registers it with EPMD,
+and accepts connections from Erlang, Elixir, and DREAM nodes, and `VmCluster`,
+which starts several connected named VMs in one process over a private EPMD.
+
 A panic inside a linked `#[bif]` now raises `error:rust_panic` in the calling
 process and the VM keeps running; it used to unwind the scheduler thread. A
 `#[bif]`'s declared `cost` is now charged to the caller's reductions, as OTP's

@@ -92,12 +92,13 @@ home:
   `NativeImportTargets` sources, scheduler topology, `ProcessLimit`,
   `AtomLimit`, `LimitError`, `BeamEnvironment`,
   child-command policy, and (with `beam`) the runtime and application bundle
-  types plus distributed embedding: `NamedVm`, `NamedNodeConfig`,
-  `NamedNodeError`, `VmCluster`, `VmClusterConfig`, `VmClusterError`,
-  `EpmdStrategy`, `EpmdStartError`, `CoreNodeError`, and `CoreTlsConfig`
-  from `dreamvm-node`.
+  types.
 - `embed::core`: the lower `CoreVm` owner, its config and builder, and (with
   `beam`) `CoreSimVm`.
+- `distribution` (with `beam`): named-node embedding from `dreamvm-node`:
+  `NamedVm`, `NamedNodeConfig`, `NamedNodeError`, `VmCluster`,
+  `VmClusterConfig`, `VmClusterError`, `EpmdStrategy`, `EpmdStartError`,
+  `CoreNodeError`, and `CoreTlsConfig`.
 - `bif` (with `beam`): `#[bif]`, `bif_module!`, `BifCtx`, `BifVal`, `BifRet`,
   `BifErr`, `CoreBifEnv`, and `register_nif_interception!`.
 - `imports`: `#[beam_module]`, `ImportError`, `ProcessImport`.
@@ -195,8 +196,7 @@ have no host-runtime owner now. They stay absent rather than returning through
 a legacy crate:
 
 - `send_owned` for consumed `OwnedTerm` messages;
-- Rust-side sends to a remote pid or `{Name, Node}` from a named VM, which
-  host-runtime's local destination resolution does not route yet;
+- Rust-side calls to a process on another node;
 - process-count and heap-word totals in `MemoryStats`, which now reports
   host-process-wide live bytes per allocation category.
 

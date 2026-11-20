@@ -98,7 +98,7 @@ adopts the assigned creation, installs `NodeVmHooks` once, and starts
 accepting. `NamedVm::stop` runs the hooks' `finish_shutdown` before the VM
 drains. `VmCluster` starts several named VMs over one private embedded EPMD and
 returns only after every member sees every other. `dreamvm-native` re-exports
-these from `embed`. `tests/embedded_vm_cluster.rs` runs a two-VM mesh and
+these from its `distribution` module. `tests/embedded_vm_cluster.rs` runs a two-VM mesh and
 delivers a BEAM send to a name registered on the other VM.
 
 ## Layering and Verification

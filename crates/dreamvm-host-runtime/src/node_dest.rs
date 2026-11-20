@@ -154,7 +154,7 @@ fn whereis(
         .map_err(|source| {
             DestError::Resolve(ResolveError::Eval {
                 module: module.clone(),
-                source: Box::new(source),
+                source,
             })
         })?;
     match returned.decode::<Pid>() {

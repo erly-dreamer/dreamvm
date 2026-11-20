@@ -483,9 +483,9 @@ node. It does not check liveness; a pid of another node or of an earlier
 incarnation returns `PidScopeError::NotLocal`.
 
 A plain `Vm` is not distributed: it does not connect to other VMs, and a
-`{Name, Node}` destination naming another node returns
-`NodeDestError::RemoteUnsupported`. Run it as a named node, below, to join a
-cluster. VMs in one process still share one address
+send to another node's name or pid returns `NodeDestError::RemoteUnsupported`
+or `NodeDestError::RemotePidUnsupported`. Run it as a named node, below, to
+join a cluster. VMs in one process still share one address
 space, allocator, native code image, and process-wide host facilities, so use
 separate OS processes or containers when crash, memory, or hostile-tenant
 isolation matters.
@@ -503,7 +503,7 @@ tests:
 ```rust
 use std::time::Duration;
 use dreamvm_native::prelude::*;
-use dreamvm_native::embed::{VmCluster, VmClusterConfig};
+use dreamvm_native::distribution::{VmCluster, VmClusterConfig};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -539,7 +539,7 @@ A single node uses `NamedVm` with a `NamedNodeConfig`:
 
 ```rust,no_run
 use dreamvm_native::prelude::*;
-use dreamvm_native::embed::{EpmdStrategy, NamedNodeConfig, NamedVm};
+use dreamvm_native::distribution::{EpmdStrategy, NamedNodeConfig, NamedVm};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Joins the EPMD other nodes on this host use.
@@ -751,9 +751,8 @@ Dropping `Vm` stops it without waiting for the drain. The final binary must use 
 ## Current limits
 
 - A plain `Vm` is not distributed; run it as a `NamedVm` to join other nodes.
-  On a named VM, BEAM code sends to and links with remote processes, and remote
-  nodes reach its Rust processes; Rust code's own sends to a pid or
-  `{Name, Node}` on another node are not routed yet.
+  On a named VM, Rust sends reach processes on other nodes, but Rust calls
+  reach only processes on this node.
 - A filesystem code path or minimal bundle starts no OTP application unless
   `start_application` names one.
 - Embedded application startup runs ordered `ensure_all_started` requests, not

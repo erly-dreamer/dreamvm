@@ -108,6 +108,29 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
+name = "aws-lc-rs"
+version = "1.19.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "048006790404103c488e6c5616b3e7e702a71292aadda08e8f7698a9e0d2eb53"
+dependencies = [
+ "aws-lc-sys",
+ "zeroize",
+]
+
+[[package]]
+name = "aws-lc-sys"
+version = "0.47.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8bfbe32ac36b3c428696ce315464181bc4029d689fd58e3f2a4e58c252242f52"
+dependencies = [
+ "cc",
+ "cmake",
+ "dunce",
+ "fs_extra",
+ "pkg-config",
+]
+
+[[package]]
 name = "base16ct"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -208,6 +231,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e17dd265a7d0f31ef544e1b20e03add05d3b45b491b633b10d67145d2acc1a38"
 dependencies = [
  "find-msvc-tools",
+ "jobserver",
+ "libc",
  "shlex",
 ]
 
@@ -305,6 +330,15 @@ dependencies = [
  "cipher",
  "dbl",
  "digest 0.10.7",
+]
+
+[[package]]
+name = "cmake"
+version = "0.1.58"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c0f78a02292a74a88ac736019ab962ece0bc380e3f977bf72e376c5d78ff0678"
+dependencies = [
+ "cc",
 ]
 
 [[package]]
@@ -721,6 +755,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "dreamvm-bif-pg"
+version = "0.8.0-dev"
+dependencies = [
+ "dreamvm-core-actor",
+ "dreamvm-core-bif",
+ "dreamvm-core-heap",
+ "dreamvm-core-word",
+ "erly-etf",
+ "erly-node-substrate",
+ "erly-pg-host-core",
+ "erly-symbols",
+ "inventory",
+]
+
+[[package]]
 name = "dreamvm-build"
 version = "0.8.0-dev"
 dependencies = [
@@ -793,6 +842,7 @@ dependencies = [
  "dreamvm-core-word",
  "dreamvm-etf",
  "dreamvm-resources",
+ "rustix",
 ]
 
 [[package]]
@@ -807,6 +857,25 @@ name = "dreamvm-core-word"
 version = "0.8.0-dev"
 dependencies = [
  "erly-symbols",
+]
+
+[[package]]
+name = "dreamvm-distribution"
+version = "0.8.0-dev"
+dependencies = [
+ "dreamvm-core-actor",
+ "dreamvm-core-heap",
+ "dreamvm-core-word",
+ "erly-epmd-tokio",
+ "erly-erldist",
+ "erly-erldist-tls-tokio",
+ "erly-erldist-tokio",
+ "erly-symbols",
+ "rustls",
+ "rustls-pemfile",
+ "thiserror",
+ "tracing",
+ "x509-parser",
 ]
 
 [[package]]
@@ -935,6 +1004,7 @@ dependencies = [
  "dreamvm-host-runtime",
  "dreamvm-nif",
  "dreamvm-nif-derive",
+ "dreamvm-node",
  "dreamvm-resources",
  "erly-symbols",
  "inventory",
@@ -965,6 +1035,28 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn",
+]
+
+[[package]]
+name = "dreamvm-node"
+version = "0.8.0-dev"
+dependencies = [
+ "dreamvm-bif-pg",
+ "dreamvm-core-actor",
+ "dreamvm-core-heap",
+ "dreamvm-core-word",
+ "dreamvm-distribution",
+ "dreamvm-host-runtime",
+ "erly-epmd-host-tokio",
+ "erly-epmd-tokio",
+ "erly-erldist",
+ "erly-symbols",
+ "rustls",
+ "rustls-pemfile",
+ "thiserror",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
 ]
 
 [[package]]
@@ -1014,6 +1106,12 @@ version = "0.8.0-dev"
 dependencies = [
  "thiserror",
 ]
+
+[[package]]
+name = "dunce"
+version = "1.0.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "92773504d58c093f6de2459af4af33faa518c13451eb8f2b5698ed3d36e7c813"
 
 [[package]]
 name = "ecdsa"
@@ -1413,6 +1511,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "erly-epmd-host-core"
+version = "0.1.0"
+dependencies = [
+ "erly-epmd",
+]
+
+[[package]]
+name = "erly-epmd-host-tokio"
+version = "0.1.0"
+dependencies = [
+ "erly-epmd-host-core",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "erly-epmd-tokio"
 version = "0.1.0"
 dependencies = [
@@ -1512,6 +1626,23 @@ dependencies = [
  "if-addrs",
  "md-5",
  "nix",
+]
+
+[[package]]
+name = "erly-erldist-tls-tokio"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "erly-epmd-tokio",
+ "erly-erldist",
+ "erly-erldist-blocking",
+ "erly-erldist-tokio",
+ "erly-symbols",
+ "rustls",
+ "rustls-pki-types",
+ "thiserror",
+ "tokio",
+ "tokio-rustls",
 ]
 
 [[package]]
@@ -2200,6 +2331,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3f9eec918d3f24069decb9af1554cad7c880e2da24a9afd88aca000531ab82c1"
 
 [[package]]
+name = "fs_extra"
+version = "1.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "42703706b716c37f96a77aea830392ad231f44c9e9a67872fa5548707e11b11c"
+
+[[package]]
 name = "futures-core"
 version = "0.3.32"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2476,6 +2613,16 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn",
+]
+
+[[package]]
+name = "jobserver"
+version = "0.1.35"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1c00acbd29eabad4a2392fa0e921c874934dbbf4194312ad20f04a0ed67a3cb3"
+dependencies = [
+ "getrandom 0.4.3",
+ "libc",
 ]
 
 [[package]]
@@ -3260,6 +3407,52 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustls"
+version = "0.23.46"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "48e13bd8c0e9365c43cfa5c9e8f9ad49d3c8444926c9aac819e0e4dc503c8fdf"
+dependencies = [
+ "aws-lc-rs",
+ "log",
+ "once_cell",
+ "ring",
+ "rustls-pki-types",
+ "rustls-webpki",
+ "subtle",
+ "zeroize",
+]
+
+[[package]]
+name = "rustls-pemfile"
+version = "2.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dce314e5fee3f39953d46bb63bb8a46d40c2f8fb7cc5a3b6cab2bde9721d6e50"
+dependencies = [
+ "rustls-pki-types",
+]
+
+[[package]]
+name = "rustls-pki-types"
+version = "1.16.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "102f35f7de7b06d8c61f1cff6592f5253e0dea431c74867aad5dfd70f44663fb"
+dependencies = [
+ "zeroize",
+]
+
+[[package]]
+name = "rustls-webpki"
+version = "0.103.17"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e3a0760a887c14823fca5a1c970b01d47c328c696c0c64829d1df50e8f853fd5"
+dependencies = [
+ "aws-lc-rs",
+ "ring",
+ "rustls-pki-types",
+ "untrusted",
+]
+
+[[package]]
 name = "rustversion"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3680,6 +3873,16 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn",
+]
+
+[[package]]
+name = "tokio-rustls"
+version = "0.26.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c9cc2678c2cdd569ef8215e2afd7954ada2ae20b4fdd2c5fe6139a3b02d105db"
+dependencies = [
+ "rustls",
+ "tokio",
 ]
 
 [[package]]

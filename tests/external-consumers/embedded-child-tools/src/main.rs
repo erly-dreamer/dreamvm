@@ -53,7 +53,7 @@ fn start(
         VmConfig::new()
             .runtime_bundle(bundle)
             .beam_environment(BeamEnvironment::empty())
-            .child_commands(policy),
+            .child_command_policy(policy),
     )?)
 }
 

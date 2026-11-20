@@ -767,6 +767,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "dreamvm-bif-pg"
+version = "0.8.0-dev"
+dependencies = [
+ "dreamvm-core-actor",
+ "dreamvm-core-bif",
+ "dreamvm-core-heap",
+ "dreamvm-core-word",
+ "erly-etf",
+ "erly-node-substrate",
+ "erly-pg-host-core",
+ "erly-symbols",
+ "inventory",
+]
+
+[[package]]
 name = "dreamvm-core-actor"
 version = "0.8.0-dev"
 dependencies = [
@@ -827,6 +842,7 @@ dependencies = [
  "dreamvm-core-word",
  "dreamvm-etf",
  "dreamvm-resources",
+ "rustix",
 ]
 
 [[package]]
@@ -841,6 +857,25 @@ name = "dreamvm-core-word"
 version = "0.8.0-dev"
 dependencies = [
  "erly-symbols",
+]
+
+[[package]]
+name = "dreamvm-distribution"
+version = "0.8.0-dev"
+dependencies = [
+ "dreamvm-core-actor",
+ "dreamvm-core-heap",
+ "dreamvm-core-word",
+ "erly-epmd-tokio",
+ "erly-erldist",
+ "erly-erldist-tls-tokio",
+ "erly-erldist-tokio",
+ "erly-symbols",
+ "rustls",
+ "rustls-pemfile",
+ "thiserror",
+ "tracing",
+ "x509-parser",
 ]
 
 [[package]]
@@ -977,6 +1012,7 @@ dependencies = [
  "dreamvm-host-runtime",
  "dreamvm-nif",
  "dreamvm-nif-derive",
+ "dreamvm-node",
  "dreamvm-resources",
  "erly-symbols",
  "inventory",
@@ -1007,6 +1043,28 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn",
+]
+
+[[package]]
+name = "dreamvm-node"
+version = "0.8.0-dev"
+dependencies = [
+ "dreamvm-bif-pg",
+ "dreamvm-core-actor",
+ "dreamvm-core-heap",
+ "dreamvm-core-word",
+ "dreamvm-distribution",
+ "dreamvm-host-runtime",
+ "erly-epmd-host-tokio",
+ "erly-epmd-tokio",
+ "erly-erldist",
+ "erly-symbols",
+ "rustls",
+ "rustls-pemfile",
+ "thiserror",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
 ]
 
 [[package]]
@@ -1473,6 +1531,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "erly-epmd-host-core"
+version = "0.1.0"
+dependencies = [
+ "erly-epmd",
+]
+
+[[package]]
+name = "erly-epmd-host-tokio"
+version = "0.1.0"
+dependencies = [
+ "erly-epmd-host-core",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "erly-epmd-tokio"
 version = "0.1.0"
 dependencies = [
@@ -1572,6 +1646,23 @@ dependencies = [
  "if-addrs",
  "md-5",
  "nix",
+]
+
+[[package]]
+name = "erly-erldist-tls-tokio"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "erly-epmd-tokio",
+ "erly-erldist",
+ "erly-erldist-blocking",
+ "erly-erldist-tokio",
+ "erly-symbols",
+ "rustls",
+ "rustls-pki-types",
+ "thiserror",
+ "tokio",
+ "tokio-rustls",
 ]
 
 [[package]]

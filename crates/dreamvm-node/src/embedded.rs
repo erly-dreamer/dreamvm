@@ -118,16 +118,16 @@ impl NamedNodeConfig {
 #[derive(Debug, thiserror::Error)]
 pub enum NamedNodeError {
     /// The VM itself did not boot.
-    #[error(transparent)]
+    #[error("{0}")]
     Boot(#[from] BootError),
     /// The VM has no BEAM engine, so it cannot run as a node.
     #[error("the VM cannot run as a distributed node without BEAM execution")]
     Unavailable,
     /// EPMD could not be hosted or reached.
-    #[error(transparent)]
+    #[error("{0}")]
     Epmd(#[from] EpmdStartError),
     /// The node configuration, listener, or EPMD registration failed.
-    #[error(transparent)]
+    #[error("{0}")]
     Node(#[from] CoreNodeError),
 }
 
@@ -379,7 +379,7 @@ impl VmClusterConfig {
 #[derive(Debug, thiserror::Error)]
 pub enum VmClusterError {
     /// The cluster's private EPMD could not start.
-    #[error(transparent)]
+    #[error("{0}")]
     Epmd(#[from] EpmdStartError),
     /// A member did not start.
     #[error("member {name} did not start: {source}")]

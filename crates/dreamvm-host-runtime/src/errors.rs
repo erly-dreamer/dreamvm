@@ -45,10 +45,10 @@ pub enum CallError {
         error: CoreDecodeError,
     },
     /// A `global` or `via` destination did not resolve.
-    #[error(transparent)]
+    #[error("{0}")]
     Resolve(#[from] ResolveError),
     /// The destination cannot be used from this node.
-    #[error(transparent)]
+    #[error("{0}")]
     Destination(#[from] NodeDestError),
 }
 
@@ -84,10 +84,10 @@ pub enum SendError {
     #[error("message encode error: {0}")]
     Encode(#[source] CoreEncodeError),
     /// A `global` or `via` destination did not resolve.
-    #[error(transparent)]
+    #[error("{0}")]
     Resolve(#[from] ResolveError),
     /// The destination cannot be used from this node.
-    #[error(transparent)]
+    #[error("{0}")]
     Destination(#[from] NodeDestError),
 }
 
@@ -112,7 +112,7 @@ pub enum ResolveError {
         module: Atom,
         /// The evaluation failure.
         #[source]
-        source: Box<crate::sdk::EvalError>,
+        source: crate::sdk::EvalError,
     },
     /// `Module:whereis_name/1` returned something other than a pid
     /// (`undefined` when nothing is registered).

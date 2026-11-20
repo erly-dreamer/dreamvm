@@ -1306,6 +1306,7 @@ dependencies = [
  "dreamvm-core-word",
  "dreamvm-etf",
  "dreamvm-resources",
+ "rustix",
 ]
 
 [[package]]
@@ -1472,6 +1473,7 @@ dependencies = [
  "dreamvm-host-runtime",
  "dreamvm-nif",
  "dreamvm-nif-derive",
+ "dreamvm-node",
  "dreamvm-resources",
  "erly-symbols",
  "inventory",
@@ -1508,10 +1510,12 @@ dependencies = [
 name = "dreamvm-node"
 version = "0.8.0-dev"
 dependencies = [
+ "dreamvm-bif-pg",
  "dreamvm-core-actor",
  "dreamvm-core-heap",
  "dreamvm-core-word",
  "dreamvm-distribution",
+ "dreamvm-host-runtime",
  "erly-epmd-host-tokio",
  "erly-epmd-tokio",
  "erly-erldist",

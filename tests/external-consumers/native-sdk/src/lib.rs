@@ -15,13 +15,16 @@ use sdk::codec::{
     BeamException, BrandWord, ConvError, DecodeError, EncodeError, RawWord, TermSink, TurnDecoder,
     encode_to_bif_ctx,
 };
+use sdk::distribution::{
+    CoreNodeError, EpmdStartError, EpmdStrategy, NamedNodeConfig, NamedNodeError, NamedVm,
+    VmCluster, VmClusterConfig, VmClusterError,
+};
 use sdk::embed::{
     AppKeysLoadError, ApplicationBundle, ApplicationBundleError, BeamEnvironment,
     BeamEnvironmentError, BootError, BootExecError, ChildCommandInstallError,
-    ChildCommandPolicyError, CoreNodeError, EmbeddedApplication, EpmdStartError, EpmdStrategy,
-    LimitError, NamedNodeConfig, NamedNodeError, NativeImportTargets, RuntimeArchiveError,
-    RuntimeBundle, RuntimeBundleError, SchedulerRuntimeError, SchedulerTopology,
-    SchedulerTopologyError, VmClusterConfig, VmClusterError,
+    ChildCommandPolicyError, EmbeddedApplication, LimitError, NativeImportTargets,
+    RuntimeArchiveError, RuntimeBundle, RuntimeBundleError, SchedulerRuntimeError,
+    SchedulerTopology, SchedulerTopologyError,
 };
 use sdk::imports::{ImportError, beam_module};
 use sdk::introspection::{IntrospectionError, MemoryStats, ProcessSummary};
@@ -341,8 +344,8 @@ pub fn trap_winch_fiber(fiber: &mut Fiber<'_>) -> Result<(), TrapSignalError> {
     fiber.trap_signal(OsSignal::Winch)
 }
 
-/// A full-mesh local cluster is configurable through the one-dependency SDK.
-pub fn configure_local_cluster() -> VmClusterConfig {
+/// A full-mesh VM cluster is configurable through the one-dependency SDK.
+pub fn configure_vm_cluster() -> VmClusterConfig {
     VmClusterConfig::new("consumer-cluster-cookie")
         .node(
             NodeName::parse("consumer_a@127.0.0.1").expect("valid node name"),
@@ -354,16 +357,33 @@ pub fn configure_local_cluster() -> VmClusterConfig {
         )
 }
 
-/// Retain the structured EPMD source behind cluster startup.
-pub fn local_cluster_epmd_source(error: &VmClusterError) -> Option<&EpmdStartError> {
+/// Retain the structured EPMD source behind VM cluster startup.
+pub fn vm_cluster_epmd_source(error: &VmClusterError) -> Option<&EpmdStartError> {
     match error {
         VmClusterError::Epmd(source) => Some(source),
         _ => None,
     }
 }
 
+/// Name the member whose own start failed, with its named-node source.
+pub fn vm_cluster_member_failure(error: &VmClusterError) -> Option<(&str, &NamedNodeError)> {
+    match error {
+        VmClusterError::Member { name, source } => Some((name.as_str(), source)),
+        _ => None,
+    }
+}
+
+/// A running cluster's members are named VMs reachable through the facade.
+pub fn vm_cluster_member_names(cluster: &VmCluster) -> Vec<NodeName> {
+    cluster
+        .members()
+        .iter()
+        .map(|member: &NamedVm| member.name().clone())
+        .collect()
+}
+
 /// Keep the endpoints of a mesh connection that did not form.
-pub fn local_cluster_mesh_failure(error: &VmClusterError) -> Option<(&str, &str)> {
+pub fn vm_cluster_mesh_failure(error: &VmClusterError) -> Option<(&str, &str)> {
     match error {
         VmClusterError::Mesh { from, to } => Some((from.as_str(), to.as_str())),
         _ => None,
@@ -445,9 +465,6 @@ pub fn boot_script_source(error: &BootExecError) -> Option<&(dyn std::error::Err
         BootExecError::Script(source) => Some(source.as_ref()),
         _ => None,
     }
-}
-
-
 }
 
 /// Typed request carrying a sequence through the SDK service fixture.
@@ -1339,6 +1356,9 @@ mod tests {
         index_node_destinations,
     };
     use sdk::codec::DecodeError;
+    use sdk::distribution::{
+        CoreNodeError, EpmdStrategy, NamedNodeConfig, NamedNodeError, NamedVm, VmClusterError,
+    };
     use sdk::embed::{
         ApplicationBundle, BootError, RuntimeArchiveError, RuntimeBundle, SchedulerRuntimeError,
     };
@@ -1790,7 +1810,7 @@ mod tests {
 
         let resolve = ResolveError::Eval {
             module: atom("global"),
-            source: Box::new(EvalError::Timeout),
+            source: EvalError::Timeout,
         };
         assert_eq!(crate::resolver_module(&resolve), &atom("global"));
         assert!(
@@ -1836,16 +1856,58 @@ mod tests {
             to: NodeName::parse("b@127.0.0.1").expect("valid node name"),
         };
         assert_eq!(
-            crate::local_cluster_mesh_failure(&cluster_error),
+            crate::vm_cluster_mesh_failure(&cluster_error),
             Some(("a@127.0.0.1", "b@127.0.0.1"))
         );
         let named = NamedNodeError::Node(CoreNodeError::NotListening);
-        assert_eq!(crate::named_node_distribution_source(&named), "not_listening");
+        assert_eq!(
+            crate::named_node_distribution_source(&named),
+            "not_listening"
+        );
+        assert_eq!(named.to_string(), CoreNodeError::NotListening.to_string());
         assert!(
             named
                 .source()
                 .is_some_and(|error| error.is::<CoreNodeError>())
         );
+
+        let member_error = VmClusterError::Member {
+            name: NodeName::parse("a@127.0.0.1").expect("valid node name"),
+            source: named,
+        };
+        let (name, source) =
+            crate::vm_cluster_member_failure(&member_error).expect("member source remains visible");
+        assert_eq!(name, "a@127.0.0.1");
+        assert!(matches!(
+            source,
+            NamedNodeError::Node(CoreNodeError::NotListening)
+        ));
+        assert!(
+            member_error
+                .source()
+                .is_some_and(|error| error.is::<NamedNodeError>())
+        );
+    }
+
+    #[test]
+    fn a_named_vm_runs_through_the_one_dependency_sdk() {
+        let name = NodeName::parse("consumer_solo@127.0.0.1").expect("valid node name");
+        let vm = NamedVm::start_blocking(
+            VmConfig::new(),
+            NamedNodeConfig::new(name.clone(), "consumer-cookie").epmd(
+                EpmdStrategy::Embedded,
+                std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
+            ),
+        )
+        .expect("named VM starts on a private EPMD");
+        assert_eq!(vm.name(), &name);
+        assert!(vm.connected_nodes().is_empty());
+        let node: Atom = vm
+            .node()
+            .eval_blocking("erlang", "node", &[] as &[i64], Duration::from_secs(5))
+            .expect("erlang:node/0 answers");
+        assert_eq!(node.as_str(), name.as_str());
+        assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
     }
 
     #[test]

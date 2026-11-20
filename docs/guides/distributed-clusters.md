@@ -78,6 +78,31 @@ The cookie is authentication, not authorization. A node that connects is a peer
 with full access, so distribution belongs on a trusted network or behind mutual
 TLS — not exposed to the internet with a strong cookie and nothing else.
 
+### From a Rust program
+
+A Rust program that embeds DREAM starts a node with `NamedVm` from
+`dreamvm_native::distribution`:
+
+```rust,no_run
+use dreamvm_native::distribution::{NamedNodeConfig, NamedVm};
+use dreamvm_native::prelude::*;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let vm = NamedVm::start_blocking(
+        VmConfig::new(),
+        NamedNodeConfig::new(NodeName::parse("n3@127.0.0.1")?, "mycluster"),
+    )?;
+    println!("{} is up", vm.name());
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+    Ok(())
+}
+```
+
+`n1` and `n2` above can connect to `n3` as they would to any node. `VmCluster`
+starts several connected nodes in one program for tests. The
+[embedding reference](../reference/rust-sdk/embedding.md#run-as-a-distributed-node)
+covers both.
+
 ## Discovery and EPMD
 
 Nodes find each other's ports through EPMD, the Erlang Port Mapper Daemon. By

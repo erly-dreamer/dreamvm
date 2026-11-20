@@ -159,13 +159,13 @@ The detailed invariants live in the
 `dreamvm` executable is provided by `dreamvm-cli`; it is an application of the
 same lower-level crates available to embedders, not part of the VM core.
 
-The reusable embedded distribution driver is not yet exposed through
-`dreamvm-native`. The node implements a host-runtime-defined downward service
-so the dependency direction stays clean: host-runtime never depends on the
-node, and the service's factory and callbacks run on the owning scheduler
-thread to preserve per-VM ownership. Node naming and reconnect timing remain
-outside the SDK; see the [Rust interop issue register](../process/rust-interop-known-issues.md)
-for the current limitation set.
+`dreamvm-native` exposes embedded distribution through `dreamvm-node`'s
+`NamedVm` and `VmCluster`. The dependency direction stays clean: host-runtime
+never depends on the node. `CoreVm::distribution_parts` hands the node the
+VM's process directory, tables, identity cell, and code-server resolvers, and
+the node installs its `NodeVmHooks` as the VM's subsystem hooks, which run on
+the owning scheduler threads to preserve per-VM ownership. Seed discovery and
+reconnect policy stay above the SDK.
 
 ## Test structure
 

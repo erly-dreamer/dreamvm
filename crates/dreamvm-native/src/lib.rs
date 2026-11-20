@@ -94,7 +94,8 @@
 //! - [`imports`] calls BEAM functions from Rust through typed wrappers.
 //!
 //! With the default `beam` feature, the `bif` module adds BEAM-callable Rust
-//! function authoring.
+//! function authoring, and the `distribution` module runs a VM as a named
+//! node that Erlang, Elixir, and other DREAM nodes connect to.
 //!
 //! Use [`process::TypedGenServer`] for request/reply services. Use
 //! [`process::ProcessSpec`] when the work is better expressed as a receive loop,
@@ -420,23 +421,10 @@ pub mod embed {
     //! whose accessors return the typed source, such as a [`BootExecError`]
     //! or the [`NativeImportTargets`] a loaded module is missing.
     //!
-    //! ## Run as a distributed node
-    //!
-    //! With the `beam` feature, `NamedVm` boots a VM under a node name such as
-    //! `app@127.0.0.1`, registers it with EPMD, and accepts connections from
-    //! Erlang and Elixir nodes and other DREAM VMs. `NamedNodeConfig` sets the
-    //! cookie, EPMD, listener, visibility, tick time, and TLS. `VmCluster` runs
-    //! several named VMs in one process as a full mesh over a private EPMD,
-    //! for development and tests. Stop either with its own `stop`, which ends
-    //! distribution before draining the VM.
+    //! With the `beam` feature, the `distribution` module runs a VM as a named
+    //! node that other Erlang nodes connect to.
     //!
     //! [`core`] holds the lower VM owner that [`Vm`] is built on.
-    #[cfg(feature = "beam")]
-    pub use dreamvm_node::embedded::{
-        NamedNodeConfig, NamedNodeError, NamedVm, VmCluster, VmClusterConfig, VmClusterError,
-    };
-    #[cfg(feature = "beam")]
-    pub use dreamvm_node::{CoreNodeError, CoreTlsConfig, EpmdStartError, EpmdStrategy};
     /// Why the `kernel` application's keys could not be loaded, from
     /// [`BeamBootError::as_kernel_application_source`].
     #[cfg(feature = "beam")]
@@ -469,6 +457,79 @@ pub mod embed {
         pub use dreamvm_host_runtime::CoreSimVm;
         pub use dreamvm_host_runtime::{CoreBootError, CoreVm, CoreVmBuilder, CoreVmConfig};
     }
+}
+
+#[cfg(feature = "beam")]
+pub mod distribution {
+    //! Run a VM as a distributed Erlang node.
+    //!
+    //! **Stability: experimental.** This API may change before 1.0.
+    //!
+    //! A [`NamedVm`] is a [`Vm`](crate::embed::Vm) running under a node name
+    //! such as `app@127.0.0.1`. It registers that name with EPMD and accepts
+    //! connections, so Erlang and Elixir nodes and other DREAM VMs can link to,
+    //! monitor, call, and send to its processes. A [`VmCluster`] starts several
+    //! named VMs in one process, connected to each other over a private EPMD:
+    //!
+    //! ```
+    //! use dreamvm_native::distribution::{VmCluster, VmClusterConfig};
+    //! use dreamvm_native::prelude::*;
+    //!
+    //! #[tokio::main]
+    //! async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    //!     let alpha = NodeName::parse("alpha@127.0.0.1")?;
+    //!     let beta = NodeName::parse("beta@127.0.0.1")?;
+    //!     let cluster = VmCluster::start(
+    //!         VmClusterConfig::new("development-cookie")
+    //!             .node(alpha.clone(), VmConfig::new())
+    //!             .node(beta.clone(), VmConfig::new()),
+    //!     )
+    //!     .await?;
+    //!
+    //!     let a = cluster.member(&alpha).expect("declared member");
+    //!     assert_eq!(a.connected_nodes(), [beta]);
+    //!
+    //!     for (_name, outcome) in cluster.stop().await {
+    //!         assert_eq!(outcome?, ShutdownOutcome::Drained);
+    //!     }
+    //!     Ok(())
+    //! }
+    //! ```
+    //!
+    //! A single node joins the EPMD other nodes on the host use:
+    //!
+    //! ```no_run
+    //! use dreamvm_native::distribution::{NamedNodeConfig, NamedVm};
+    //! use dreamvm_native::prelude::*;
+    //!
+    //! fn main() -> Result<(), Box<dyn std::error::Error>> {
+    //!     let name = NodeName::parse("app@127.0.0.1")?;
+    //!     let vm = NamedVm::start_blocking(
+    //!         VmConfig::new(),
+    //!         NamedNodeConfig::new(name, "secret-cookie"),
+    //!     )?;
+    //!     println!("{} listening on {}", vm.name(), vm.listen_addr());
+    //!     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+    //!     Ok(())
+    //! }
+    //! ```
+    //!
+    //! BEAM code on a named VM sees `node()`, `nodes()`, and remote pids as on
+    //! an `erl -name` node. [`NamedNodeConfig`] sets the cookie, the EPMD
+    //! [`EpmdStrategy`] and address, the listener, hidden-node mode,
+    //! `net_ticktime`, TLS through [`CoreTlsConfig`], and per-peer cookies.
+    //! [`NamedVm::stop`] and [`VmCluster::stop`] close the listener and peer
+    //! connections and release the name before the VM drains.
+    //!
+    //! A start failure is a [`NamedNodeError`] carrying the VM's
+    //! [`BootError`](crate::embed::BootError), an [`EpmdStartError`], or a
+    //! [`CoreNodeError`] from the listener or EPMD registration. A cluster
+    //! failure is a [`VmClusterError`] that names the member or the pair of
+    //! members that did not connect.
+    pub use dreamvm_node::embedded::{
+        NamedNodeConfig, NamedNodeError, NamedVm, VmCluster, VmClusterConfig, VmClusterError,
+    };
+    pub use dreamvm_node::{CoreNodeError, CoreTlsConfig, EpmdStartError, EpmdStrategy};
 }
 
 pub mod process {
@@ -818,6 +879,10 @@ mod doc_pages {
     );
     page!(GuideComingFromRust, "docs/guides/coming-from-rust.md");
     page!(GuideCookbook, "docs/guides/cookbook.md");
+    page!(
+        GuideDistributedClusters,
+        "docs/guides/distributed-clusters.md"
+    );
     page!(GuideEmbedding, "docs/guides/embedding.md");
     page!(
         GuideErrorsAndLifecycle,
