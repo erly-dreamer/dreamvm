@@ -223,10 +223,6 @@ consumer without duplicating canonical identity types (`ADR 0004`).
   tracer, and options, use monotonic weak identity and true Erlang reference
   semantics for strong handles, and scope handles explicitly per VM.
 
-- **Remote spawn group leader.** Close the ADDRESS row in
-  [otp-parity-gaps.md](../reference/otp-parity-gaps.md#address-parity-gaps-to-close):
-  carry the `DOP_SPAWN_REQUEST` group leader to the child, which both the
-  child's I/O and the `Too many processes` report on a refusal at `+P` need.
 
 ### Acceptance and test infrastructure
 

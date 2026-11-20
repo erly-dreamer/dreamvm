@@ -139,11 +139,11 @@ pub use homes::{
 };
 pub use kernel::{
     ALIAS_ONESHOT_REPLY_FLAG, ALIAS_PRIORITY_FLAG, ALIAS_REF_FLAG, CoreSubsystemHooks,
-    DetachedTerm, MaxHeapSize, NativeKind, NativePending, NativeProcess, PROC_FLAG_NATIVE_KIND_MASK,
-    PROC_FLAG_NATIVE_KIND_SHIFT, PROC_FLAG_NATIVE_PENDING_MASK, PROC_FLAG_NATIVE_PENDING_SHIFT,
-    PROC_FLAG_SUSPENDED, PROC_FLAG_TRAP_EXIT, PROC_FLAG_WAITING, PendingSpawn, PidSlot,
-    PidSlotDirectory, ProcessLimit, ProcessSlab, SchedulerDoorbell, SchedulerShardDir,
-    SignalEnvelope, SignalFoldResult, SpawnMemOpts, SpawnTarget, SuspendSignal,
+    DetachedTerm, MaxHeapSize, NativeKind, NativePending, NativeProcess,
+    PROC_FLAG_NATIVE_KIND_MASK, PROC_FLAG_NATIVE_KIND_SHIFT, PROC_FLAG_NATIVE_PENDING_MASK,
+    PROC_FLAG_NATIVE_PENDING_SHIFT, PROC_FLAG_SUSPENDED, PROC_FLAG_TRAP_EXIT, PROC_FLAG_WAITING,
+    PendingSpawn, PidSlot, PidSlotDirectory, ProcessLimit, ProcessSlab, SchedulerDoorbell,
+    SchedulerShardDir, SignalEnvelope, SignalFoldResult, SpawnMemOpts, SpawnTarget, SuspendSignal,
     alloc_kernel_ref_id, alloc_local_ref_on_owner, enqueue_down_object_tuple,
     enqueue_down_ref_tuple, enqueue_exit_tuple, enqueue_exit_tuple_ext,
     flush_monitor_down_from_mailbox, fold_signal_into_actor, monitor_node_when_not_alive,
@@ -1794,6 +1794,7 @@ impl Actor {
 
         let dict_start = roots.len();
         let mut seq_label_slot: Option<usize> = None;
+        let mut gl_slot: Option<usize> = None;
         if let Some(cold) = self.exec.cold_suspended.as_ref() {
             for &(k, v) in &cold.process_dict {
                 roots.push(k);
@@ -1802,6 +1803,11 @@ impl Actor {
             if let Some(tok) = cold.seq_token.as_ref() {
                 seq_label_slot = Some(roots.len());
                 roots.push(tok.label);
+            }
+            // A remote group leader is a boxed external pid on this heap.
+            if let Some(gl) = cold.group_leader {
+                gl_slot = Some(roots.len());
+                roots.push(gl);
             }
         }
 
@@ -1835,6 +1841,9 @@ impl Actor {
             }
             if let (Some(slot_idx), Some(tok)) = (seq_label_slot, cold.seq_token.as_mut()) {
                 tok.label = roots[slot_idx];
+            }
+            if let Some(slot_idx) = gl_slot {
+                cold.group_leader = Some(roots[slot_idx]);
             }
         }
         self.hot.young_top = self.exec.heap.young_used() as u32;

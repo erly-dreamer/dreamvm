@@ -31,7 +31,7 @@ use dreamvm_node::core_node::{
 };
 use erly_symbols::NodeName;
 
-use crate::daemon_cmd::{DistBringup, DistOptions, DistStartError, StartedDist};
+use crate::daemon_cmd::{BoundDist, DistBringup, DistOptions, DistStartError, StartedDist};
 use crate::{EXIT_EXCEPTION, EXIT_INTERNAL, EXIT_LOAD_ERROR, EXIT_SUCCESS, RunTarget, daemon_cmd};
 
 /// Execution tier selected for [`CoreVm`].
@@ -212,11 +212,9 @@ fn parse_schedulers_from_tokens_and_env(tokens: &[String], default_single: bool)
 pub(crate) enum CoreDistAttachment {
     /// Not distributed, and `net_kernel:start/1,2` cannot start a node (`dreamvm run`).
     Unavailable,
-    /// A `-sname`/`-name` boot node, fixed for the VM's lifetime.
-    Static {
-        node: Arc<CoreDreamNode>,
-        longnames: bool,
-    },
+    /// A `-sname`/`-name` boot node, fixed for the VM's lifetime. It is bound and
+    /// registered but accepts connections only once `net_sup` starts `net_kernel`.
+    Boot { bound: BoundDist, longnames: bool },
     /// Not distributed yet; `net_kernel:start/1,2` starts a node from this configuration.
     OnDemand(Arc<DistBringup>),
 }
@@ -231,10 +229,11 @@ pub(crate) fn install_core_vm_subsystems(
 ) -> Arc<CoreNodeSubsystemHooks> {
     let (state, bringup) = match attachment {
         CoreDistAttachment::Unavailable => (DistState::default(), None),
-        CoreDistAttachment::Static { node, longnames } => (
+        CoreDistAttachment::Boot { bound, longnames } => (
             DistState {
-                node: Some(node),
+                node: Some(Arc::clone(&bound.node)),
                 longnames: Some(longnames),
+                boot_bound: Some(bound),
                 ..DistState::default()
             },
             None,
@@ -323,6 +322,10 @@ struct DistState {
     longnames: Option<bool>,
     /// The accept loop and EPMD lease of an on-demand node.
     runtime: Option<CoreDistributionRuntime>,
+    /// A boot node not yet accepting connections.
+    boot_bound: Option<BoundDist>,
+    /// The accept loop and EPMD lease of the boot node.
+    boot_runtime: Option<CoreDistributionRuntime>,
     /// An on-demand bring-up is in flight.
     starting: bool,
     /// The identity an on-demand node replaced, restored when it stops.
@@ -425,9 +428,6 @@ impl DistSlot {
                 return;
             }
         };
-        if let Some(bringup) = &self.bringup {
-            tracing::info!("{}", started.listening_note(bringup.config()));
-        }
         let name = started.node.local_name().as_str().to_owned();
         state.replaced_identity = Some((
             self.dir.local_node_atom(),
@@ -475,16 +475,41 @@ fn alloc_charlist_on_owner(owner: &mut RegionOwner, bytes: &[u8]) -> RawWord {
 }
 
 impl CoreNodeSubsystemHooks {
-    fn node(&self) -> Option<Arc<CoreDreamNode>> {
+    /// The node this VM runs as, if distributed.
+    pub(crate) fn node(&self) -> Option<Arc<CoreDreamNode>> {
         self.dist.node()
     }
 
-    /// Ends an on-demand node still running when the VM exits.
-    pub(crate) async fn finish_on_demand_shutdown(&self) {
-        let runtime = lock_dist(&self.dist.state).runtime.take();
-        if let Some(runtime) = runtime {
-            runtime.finish_shutdown().await;
+    /// Starts accepting on a boot node whose `net_kernel` child never attached
+    /// (a boot without OTP's `net_sup`). Must run inside the Tokio runtime.
+    pub(crate) fn ensure_boot_accepting(&self) -> Result<(), String> {
+        let mut state = lock_dist(&self.dist.state);
+        if let Some(bound) = state.boot_bound.take() {
+            state.boot_runtime = Some(bound.accept().map_err(DistStartError::message)?.runtime);
         }
+        Ok(())
+    }
+
+    /// Ends every distribution runtime still running when the VM exits. Returns
+    /// whether one ran and whether it owned an embedded EPMD.
+    pub(crate) async fn finish_shutdown(&self) -> Option<bool> {
+        let runtimes: Vec<CoreDistributionRuntime> = {
+            let mut state = lock_dist(&self.dist.state);
+            state.boot_bound = None;
+            [state.boot_runtime.take(), state.runtime.take()]
+                .into_iter()
+                .flatten()
+                .collect()
+        };
+        let mut ran = None;
+        for runtime in runtimes {
+            let embedded = runtime
+                .epmd_lease()
+                .is_some_and(|l| l.ownership() == dreamvm_node::EpmdOwnership::Embedded);
+            runtime.finish_shutdown().await;
+            ran = Some(ran.unwrap_or(false) || embedded);
+        }
+        ran
     }
 }
 
@@ -1203,6 +1228,24 @@ impl CoreSubsystemHooks for CoreNodeSubsystemHooks {
                 if node.local_name().as_str() != qualified_name {
                     return Err(atoms.intern("already_started"));
                 }
+                let node = Arc::clone(node);
+                if let Some(bound) = state.boot_bound.take() {
+                    let Some(rt) = &self.tokio_handle else {
+                        return Err(atoms.intern("not_supported"));
+                    };
+                    let _enter = rt.enter();
+                    match bound.accept() {
+                        Ok(started) => state.boot_runtime = Some(started.runtime),
+                        Err(error) => {
+                            drop(state);
+                            let text = error.message();
+                            tracing::warn!("boot node could not start accepting: {text}");
+                            self.dist
+                                .reply(caller_pid, reply_ref_id, DistReply::Failed(text));
+                            return Ok(());
+                        }
+                    }
+                }
                 node.notify_local_nodeup();
                 drop(state);
                 self.dist.reply(caller_pid, reply_ref_id, DistReply::Ok);
@@ -1223,13 +1266,17 @@ impl CoreSubsystemHooks for CoreNodeSubsystemHooks {
         let bringup = Arc::clone(bringup);
         rt.spawn(async move {
             let started = bringup
-                .start(DistOptions {
+                .bind(DistOptions {
                     qualified_name: qualified_name.clone(),
                     hidden: request.hidden,
                     net_ticktime: Some(Duration::from_millis(request.net_ticktime_ms)),
                     tick_intensity: Some(request.tick_intensity),
                 })
-                .await;
+                .await
+                .and_then(|bound| {
+                    tracing::info!("{}", bound.listening_note(bringup.config()));
+                    bound.accept()
+                });
             slot.finish_start(
                 caller_pid,
                 reply_ref_id,

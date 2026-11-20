@@ -1895,6 +1895,7 @@ fn gc_turn_roots_impl(
 
     let dict_start = roots.len();
     let mut seq_label_slot: Option<usize> = None;
+    let mut gl_slot: Option<usize> = None;
     if let Some(cold) = env.cold_suspended.as_ref() {
         for &(k, v) in &cold.process_dict {
             roots.push(k);
@@ -1908,6 +1909,11 @@ fn gc_turn_roots_impl(
         if let Some(tok) = cold.seq_token.as_ref() {
             seq_label_slot = Some(roots.len());
             roots.push(tok.label);
+        }
+        // A remote group leader is a boxed external pid on this heap.
+        if let Some(gl) = cold.group_leader {
+            gl_slot = Some(roots.len());
+            roots.push(gl);
         }
     }
 
@@ -1938,6 +1944,9 @@ fn gc_turn_roots_impl(
         }
         if let (Some(slot_idx), Some(tok)) = (seq_label_slot, cold.seq_token.as_mut()) {
             tok.label = roots[slot_idx];
+        }
+        if let Some(slot_idx) = gl_slot {
+            cold.group_leader = Some(roots[slot_idx]);
         }
     }
 

@@ -304,12 +304,6 @@ pub enum CoreDistEvent {
         opcode: u8,
     },
     /// `DOP_GROUP_LEADER` (7) received.
-    GroupLeader {
-        /// New group leader pid (`RawWord`, local or external in `nodes`).
-        leader_is_local: bool,
-        /// Member local pid.
-        member_pid: RawWord,
-    },
     /// `DOP_SPAWN_REQUEST` (29 / 30) received; arg list is carried zero-AST as a [`DetachedTerm`].
     SpawnRequest {
         /// Originating remote correlation reference.
@@ -328,6 +322,8 @@ pub enum CoreDistEvent {
         opts: CoreSpawnOpts,
         /// Decoded argument list (`DetachedTerm`).
         arg_list: DetachedTerm,
+        /// The requester's group leader, which the child runs under.
+        group_leader: DetachedTerm,
     },
     /// `DOP_SPAWN_REPLY` (31 / 32) received and delivered as `{spawn_reply, ReqRef, ok | error, Result}`.
     SpawnReply {
@@ -2053,13 +2049,23 @@ impl CoreDistPeer {
                 }
             }
             DOP_GROUP_LEADER => {
+                // `{7, Leader, Member}`: `erts_proc_sig_send_group_leader` on the local
+                // member (`dist.c` `DOP_GROUP_LEADER`), whatever node the leader lives on.
                 let [_, leader_w, member_w] = *elems.as_slice() else {
                     return Err(CoreDistErr::InvalidControlTuple("DOP_GROUP_LEADER arity"));
                 };
-                Ok(Some(CoreDistEvent::GroupLeader {
-                    leader_is_local: leader_w.as_pid().is_some(),
-                    member_pid: member_w,
-                }))
+                if member_w.as_pid().is_none() {
+                    return Err(CoreDistErr::NonLocalTarget);
+                }
+                let leader = detached_slab_to_term(slab, leader_w);
+                if dir.send_signal(member_w, SignalEnvelope::SetGroupLeader { leader }) {
+                    Ok(Some(CoreDistEvent::Delivered {
+                        opcode,
+                        target_pid: Some(member_w),
+                    }))
+                } else {
+                    Ok(Some(CoreDistEvent::TargetNotFound { opcode }))
+                }
             }
             DOP_EXIT | DOP_EXIT_TT | DOP_PAYLOAD_EXIT | DOP_PAYLOAD_EXIT_TT => {
                 let (from_w, to_pid, reason_w) = match (opcode, elems.as_slice(), payload_word) {
@@ -2330,9 +2336,9 @@ impl CoreDistPeer {
                 }
             }
             DOP_SPAWN_REQUEST | DOP_SPAWN_REQUEST_TT => {
-                let (req_ref_w, from_w, mfa_w, opts_w) = match (opcode, elems.as_slice()) {
-                    (DOP_SPAWN_REQUEST, [_, r, f, _, m, o])
-                    | (DOP_SPAWN_REQUEST_TT, [_, r, f, _, m, o, _]) => (*r, *f, *m, *o),
+                let (req_ref_w, from_w, gl_w, mfa_w, opts_w) = match (opcode, elems.as_slice()) {
+                    (DOP_SPAWN_REQUEST, [_, r, f, g, m, o])
+                    | (DOP_SPAWN_REQUEST_TT, [_, r, f, g, m, o, _]) => (*r, *f, *g, *m, *o),
                     _ => {
                         return Err(CoreDistErr::InvalidControlTuple("DOP_SPAWN_REQUEST arity"));
                     }
@@ -2359,8 +2365,12 @@ impl CoreDistPeer {
                 let arg_w = payload_word.ok_or(CoreDistErr::InvalidControlTuple(
                     "missing DOP_SPAWN_REQUEST arg list",
                 ))?;
+                let mut gl_slab = DetachedEtfSlab::new();
+                let gl_copy = copy_word_into_slab(&slab.as_turn_read(), gl_w, &mut gl_slab)?;
+                let group_leader = detached_slab_to_term(gl_slab, gl_copy);
                 let arg_list = detached_slab_to_term(slab, arg_w);
                 Ok(Some(CoreDistEvent::SpawnRequest {
+                    group_leader,
                     request_ref: req_ref,
                     from_slot,
                     from_id_serial,

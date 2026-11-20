@@ -1,10 +1,12 @@
 //! Native distribution bring-up shared by a `-sname`/`-name` boot and a later
 //! `net_kernel:start/1,2`.
 //!
-//! Both paths bind the listener, register with EPMD (or use `ERL_DIST_PORT`), and
-//! start the accept loop through the same [`DistBringup::start`]. The boot path
-//! runs it before any BEAM code; the dynamic path runs it on the Tokio runtime
-//! while the `net_sup` process that asked for it waits for the answer.
+//! Both paths bind the listener and register with EPMD (or use `ERL_DIST_PORT`)
+//! through [`DistBringup::bind`], then start accepting with [`BoundDist::accept`].
+//! The boot path binds before any BEAM code, so `-master` can dial out, but
+//! accepts only when kernel's `net_sup` starts its `net_kernel` child: as in OTP,
+//! no peer reaches the node before `net_kernel` exists. The dynamic path does both
+//! on the Tokio runtime while the `net_sup` process that asked waits for the answer.
 
 use std::net::SocketAddr;
 use std::sync::{Arc, RwLock};
@@ -42,12 +44,18 @@ pub(crate) struct DistOptions {
     pub(crate) tick_intensity: Option<u32>,
 }
 
+/// A node whose listener is bound and whose name is registered, not yet accepting.
+pub(crate) struct BoundDist {
+    pub(crate) node: Arc<CoreDreamNode>,
+    epmd_lease: Option<EpmdLease>,
+    bound: SocketAddr,
+    pub(crate) epmd_addr: SocketAddr,
+}
+
 /// A node that is listening and accepting connections.
 pub(crate) struct StartedDist {
     pub(crate) node: Arc<CoreDreamNode>,
     pub(crate) runtime: CoreDistributionRuntime,
-    pub(crate) bound: SocketAddr,
-    pub(crate) epmd_addr: SocketAddr,
 }
 
 /// Why [`DistBringup::start`] produced no node.
@@ -141,8 +149,8 @@ impl DistBringup {
         Ok(qualified)
     }
 
-    /// Binds the listener, registers the name, and starts the accept loop.
-    pub(crate) async fn start(&self, opts: DistOptions) -> Result<StartedDist, DistStartError> {
+    /// Binds the listener and registers the name, without accepting connections yet.
+    pub(crate) async fn bind(&self, opts: DistOptions) -> Result<BoundDist, DistStartError> {
         let config = &self.config;
         let cookie = resolve_configured_cookie(config).map_err(DistStartError::Config)?;
         let local_name = NodeName::parse(&opts.qualified_name).map_err(|e| {
@@ -210,18 +218,13 @@ impl DistBringup {
         }
         node.enable_auto_beam_spawn();
         node.set_local_fun_resolver(self.local_fun_resolver());
+        node.set_system_logger(self.system_logger());
 
         let node = Arc::new(node);
         let bound = self.listen(&node).await?;
-        let runtime =
-            CoreDistributionRuntime::start_arc(Arc::clone(&node), epmd_lease).map_err(|e| {
-                DistStartError::Config(DaemonError::load(format!(
-                    "dist runtime startup failed: {e}"
-                )))
-            })?;
-        Ok(StartedDist {
+        Ok(BoundDist {
             node,
-            runtime,
+            epmd_lease,
             bound,
             epmd_addr,
         })
@@ -255,6 +258,25 @@ impl DistBringup {
         })
     }
 
+    /// The process `erlang:system_logger/1` names: the registered `logger` by default.
+    fn system_logger(&self) -> dreamvm_node::core_node::SystemLoggerFn {
+        let code_servers = Arc::clone(&self.code_servers);
+        let dir = Arc::clone(&self.dir);
+        let logger_atom = self.atoms.intern("logger");
+        Arc::new(move || {
+            let configured = code_servers
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .system_logger
+                .load(std::sync::atomic::Ordering::Acquire);
+            match dreamvm_core_word::RawWord(configured) {
+                _ if configured == 0 => dir.whereis_name(logger_atom),
+                w if w.as_pid().is_some() => Some(w),
+                w => w.as_atom().and_then(|name| dir.whereis_name(name)),
+            }
+        })
+    }
+
     async fn listen(&self, node: &CoreDreamNode) -> Result<SocketAddr, DistStartError> {
         let dist = &self.config.dist;
         if let Some(port) = dist.erl_dist_port.or(self.listen_port) {
@@ -284,8 +306,22 @@ impl DistBringup {
     }
 }
 
-impl StartedDist {
-    /// The operator note printed once the node is reachable.
+impl BoundDist {
+    /// Starts the accept loop. Must run inside the Tokio runtime.
+    pub(crate) fn accept(self) -> Result<StartedDist, DistStartError> {
+        let runtime = CoreDistributionRuntime::start_arc(Arc::clone(&self.node), self.epmd_lease)
+            .map_err(|e| {
+            DistStartError::Config(DaemonError::load(format!(
+                "dist runtime startup failed: {e}"
+            )))
+        })?;
+        Ok(StartedDist {
+            node: self.node,
+            runtime,
+        })
+    }
+
+    /// The operator note printed once the node is bound.
     pub(crate) fn listening_note(&self, config: &VmConfig) -> String {
         let name = self.node.local_name();
         let bound = self.bound;
@@ -296,8 +332,8 @@ impl StartedDist {
             );
         }
         let epmd_kind = if self
-            .runtime
-            .epmd_lease()
+            .epmd_lease
+            .as_ref()
             .is_some_and(|lease| lease.ownership() == EpmdOwnership::Embedded)
         {
             "embedded EPMD"

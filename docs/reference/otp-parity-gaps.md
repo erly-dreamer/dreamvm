@@ -83,40 +83,8 @@ flagged inside a row is tracked in `backlog.md`.
 
 ### ADDRESS: parity gaps to close
 
-- **`os:set_signal/2` error_info cause.** An invalid option raises `badarg`,
-  but the error_info lacks OTP's `cause => badopt`
-  (`erl_bif_os.c::os_set_signal_2`), so `erl_kernel_errors` explains the
-  signal argument instead of the option. Native-BIF exception lowering in
-  `dreamvm-core-exec` drops the cause; the BIF already raises it.
-
-- **Rebinding a running process to another scheduler.** `process_flag(scheduler, N)`
-  validates and returns bindings like OTP, and `{scheduler, N}` places a new process
-  on scheduler `N`, but a process runs on the scheduler its pid names. A running
-  process that binds itself to a different scheduler keeps running where it is,
-  so its `erlang:system_info(scheduler_id)` differs from OTP's after the call.
-  Unbound processes on an offline scheduler likewise keep running there, where OTP
-  migrates them; bound ones wait as on OTP.
-
-- **`max_heap_size` accounting and kill points.** The settings, the `killed`
-  exit, and the logged report's shape match OTP
-  (`dream_max_heap_size_flag_diff`), but the size charged differs from
-  `erl_gc.c`'s. DREAM checks the limit only where an allocation would collect
-  the heap, so a process can overshoot before it is killed. An `off_heap`
-  mailbox still counts, because `MailboxQueue` keeps every message on the
-  receiver's heap. A breach with `kill => false` logs nothing, where OTP logs
-  at each collection over the limit. The report's stacktrace is empty. The
-  exact-accounting differentials `dream_max_heap_size_policy_diff` and
-  `dream_max_heap_size_mailbox_diff` fail until the collector charges what
-  OTP charges.
-
-- **Remote spawn group leader.** OTP gives a child spawned by a
-  `DOP_SPAWN_REQUEST` the requester's group leader, so its I/O appears on the
-  requester's node, and a request refused at `+P` logs `Too many processes`
-  with that group leader, which OTP's `logger` forwards to the requester's
-  node. DREAM's decoder reads the field but discards it: the child uses a
-  local group leader and the refusal (which still gets OTP's
-  `error, system_limit` reply) logs nothing. Local refusals do log it. When no logger
-  process is running, DREAM also drops the local report, where OTP prints
+- **Emulator reports without a logger.** When no logger process is running,
+  DREAM drops emulator reports such as `Too many processes`, where OTP prints
   `(no logger present) unexpected logger message` to stderr.
 
 `cargo xtask bif-gap-sweep` lists the `erlang` functions that pinned OTP has and

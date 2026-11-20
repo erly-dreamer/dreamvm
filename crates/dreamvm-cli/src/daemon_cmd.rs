@@ -97,7 +97,7 @@ mod config;
 mod cookie;
 mod core_daemon;
 mod dist_bringup;
-pub(crate) use dist_bringup::{DistBringup, DistOptions, DistStartError, StartedDist};
+pub(crate) use dist_bringup::{BoundDist, DistBringup, DistOptions, DistStartError, StartedDist};
 mod erlexec;
 mod init_args;
 mod signals;

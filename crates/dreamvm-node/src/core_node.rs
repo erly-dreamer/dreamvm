@@ -445,6 +445,9 @@ pub enum CoreNodeDownCause {
     NetKernelTerminated,
 }
 
+/// Resolves the process `erlang:system_logger/1` names, if one is running.
+pub type SystemLoggerFn = Arc<dyn Fn() -> Option<RawWord> + Send + Sync>;
+
 /// The `connection_id` OTP reports for the local node's own `nodeup`/`nodedown`
 /// (`~((Uint32) 0)`, rendered `undefined`; `erts/emulator/beam/dist.c:5039`).
 const LOCAL_NODE_CONNECTION_ID: u64 = u64::MAX;
@@ -592,15 +595,8 @@ pub enum CoreNodeEvent {
         opts: dreamvm_distribution::core_dist::CoreSpawnOpts,
         /// Decoded argument list.
         arg_list: DetachedTerm,
-    },
-    /// An inbound `DOP_GROUP_LEADER` arrived.
-    GroupLeader {
-        /// Peer node name.
-        peer: NodeName,
-        /// Whether leader pid is local.
-        leader_is_local: bool,
-        /// Member pid word.
-        member_pid: RawWord,
+        /// The requester's group leader.
+        group_leader: DetachedTerm,
     },
     /// An outbound `DOP_UNLINK_ID` received its `DOP_UNLINK_ID_ACK`.
     UnlinkAck {
@@ -1038,6 +1034,8 @@ struct CoreSharedState {
     auto_spawn_beam_actors: AtomicBool,
     /// The VM's local-closure resolver, handed to every connection's encoder.
     local_funs: std::sync::RwLock<Option<dreamvm_core_heap::etf_wire::SharedLocalFunResolver>>,
+    /// Resolves the VM's system logger (`erlang:system_logger/1`) for emulator reports.
+    system_logger: std::sync::RwLock<Option<SystemLoggerFn>>,
     has_link_faults: AtomicBool,
     link_faults: Mutex<crate::link_fault::LinkFaultController>,
 }
@@ -1265,6 +1263,7 @@ impl CoreDreamNode {
             max_tx_queue_bytes: AtomicUsize::new(DEFAULT_MAX_TX_QUEUE_BYTES),
             auto_spawn_beam_actors: AtomicBool::new(false),
             local_funs: std::sync::RwLock::new(None),
+            system_logger: std::sync::RwLock::new(None),
             has_link_faults: AtomicBool::new(false),
             link_faults: Mutex::new(crate::link_fault::LinkFaultController::default()),
         });
@@ -1436,6 +1435,16 @@ impl CoreDreamNode {
             .net_ticktime
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Lets the node send emulator reports, such as a refused inbound spawn, to the
+    /// VM's system logger.
+    pub fn set_system_logger(&self, resolver: SystemLoggerFn) {
+        *self
+            .shared
+            .system_logger
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(resolver);
     }
 
     /// Tells `monitor_nodes` subscribers that this node became distributed:
@@ -3661,6 +3670,7 @@ fn process_inbound_rx_buf(
                     arity,
                     opts,
                     arg_list,
+                    group_leader,
                 } => {
                     if shared.auto_spawn_beam_actors.load(Ordering::Acquire) {
                         handle_inbound_beam_spawn_request(
@@ -3674,6 +3684,7 @@ fn process_inbound_rx_buf(
                             arity,
                             opts,
                             &arg_list,
+                            group_leader,
                         );
                     } else {
                         shared.push_node_event(CoreNodeEvent::SpawnRequest {
@@ -3686,18 +3697,9 @@ fn process_inbound_rx_buf(
                             arity,
                             opts,
                             arg_list,
+                            group_leader,
                         });
                     }
-                }
-                CoreDistEvent::GroupLeader {
-                    leader_is_local,
-                    member_pid,
-                } => {
-                    shared.push_node_event(CoreNodeEvent::GroupLeader {
-                        peer: peer_name.clone(),
-                        leader_is_local,
-                        member_pid,
-                    });
                 }
                 CoreDistEvent::UnlinkAck {
                     unlink_id,
@@ -3741,6 +3743,7 @@ fn handle_inbound_beam_spawn_request(
     arity: u8,
     opts: dreamvm_distribution::core_dist::CoreSpawnOpts,
     arg_list: &DetachedTerm,
+    group_leader: DetachedTerm,
 ) {
     // `erts_parse_spawn_opts` refuses before any process exists (`dist.c:2930`), and its
     // `{scheduler, N}` bound is this node's scheduler count (`erl_process.c:12361`).
@@ -3795,27 +3798,8 @@ fn handle_inbound_beam_spawn_request(
     for w in elems {
         det_args.push(DetachedTerm::from_owner(&mut owner, w));
     }
-    // `erts_parse_spawn_opts` (`erl_process.c`) refuses an option outside its accepted
-    // set, including `{scheduler, N}` beyond the scheduler count, and `dist.c` answers
-    // that with an `error, badopt` spawn reply.
-    let bound_scheduler = match opts.scheduler {
-        None => Some(0),
-        Some(n) => (0..=shared.dir.num_schedulers() as i64)
-            .contains(&n)
-            .then_some(n as u16),
-    };
-    let Some(bound_scheduler) = bound_scheduler.filter(|_| !opts.badopt) else {
-        let _ = core_peer.send_dop_spawn_reply(
-            request_ref,
-            from_slot,
-            from_id_serial,
-            0,
-            Err(shared.atoms.intern("badopt")),
-            &shared.atoms,
-            &shared.nodes,
-        );
-        return;
-    };
+    // `{scheduler, 0}` and no option leave the child unbound; the range was checked above.
+    let bound_scheduler = opts.scheduler.map_or(0, |n| n as u16);
     // `dist.c` answers a DOP_SPAWN_REQUEST that `erl_create_process` cannot admit with
     // an `error, system_limit` spawn reply.
     let reserved = match bound_scheduler {
@@ -3823,6 +3807,7 @@ fn handle_inbound_beam_spawn_request(
         n => shared.dir.try_reserve_pid_on(n - 1),
     };
     let Some((sched_id, child_pid, slot_idx)) = reserved else {
+        send_emulator_error_to_logger(shared, &group_leader, "Too many processes\n");
         let _ = core_peer.send_dop_spawn_reply(
             request_ref,
             from_slot,
@@ -3870,8 +3855,88 @@ fn handle_inbound_beam_spawn_request(
             bound_scheduler,
             ..SpawnMemOpts::default()
         },
-        group_leader: None,
+        // The child runs under the requester's group leader (`so.group_leader`, `dist.c`),
+        // so its I/O goes back to the requesting node.
+        group_leader: Some(group_leader),
     });
+}
+
+/// `erts_send_error_to_logger_str(GL, Text)` from a spawn with no current process
+/// (`erl_process.c:12538`, built by `do_send_logger_message` in `utils.c:770-860`):
+/// `{log, error, "~s~n", [Text], #{error_logger => #{emulator => true, tag => error},
+/// gl => GL, time => SystemTimeUs}}`, queued to the system logger. Nothing is sent
+/// when no logger runs.
+fn send_emulator_error_to_logger(
+    shared: &CoreSharedState,
+    group_leader: &DetachedTerm,
+    text: &str,
+) {
+    let resolver = shared
+        .system_logger
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let Some(target) = resolver.and_then(|resolve| resolve()) else {
+        return;
+    };
+    let atoms = &shared.atoms;
+    let time_us = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_micros()).unwrap_or(i64::MAX));
+    let mut owner = dreamvm_core_heap::region::RegionOwner::with_capacity(512, 64);
+    let charlist = |owner: &mut dreamvm_core_heap::region::RegionOwner, text: &str| {
+        let mut list = RawWord::NIL;
+        for b in text.bytes().rev() {
+            list = owner
+                .try_alloc_cons(RawWord::small(i64::from(b)), list)
+                .unwrap_or(RawWord::NIL);
+        }
+        list
+    };
+    let gl_w = group_leader.materialize_into(&mut owner);
+    let format = charlist(&mut owner, "~s~n");
+    let text_w = charlist(&mut owner, text);
+    let args = owner
+        .try_alloc_cons(text_w, RawWord::NIL)
+        .unwrap_or(RawWord::NIL);
+    let atom = |name: &str| RawWord::atom(atoms.intern(name));
+    let flatmap = |owner: &mut dreamvm_core_heap::region::RegionOwner,
+                   pairs: &[(RawWord, RawWord)]| {
+        owner
+            .with_heap_mut(|h| dreamvm_core_heap::flatmap::alloc_flatmap_pairs_raw(h, pairs))
+            .and_then(|(res, _)| res.ok())
+    };
+    let Some(error_logger) = flatmap(
+        &mut owner,
+        &[
+            (atom("emulator"), atom("true")),
+            (atom("tag"), atom("error")),
+        ],
+    ) else {
+        return;
+    };
+    let Some(meta) = flatmap(
+        &mut owner,
+        &[
+            (atom("error_logger"), error_logger),
+            (atom("gl"), gl_w),
+            (atom("time"), RawWord::small(time_us)),
+        ],
+    ) else {
+        return;
+    };
+    let Some(message) = owner.try_alloc_tuple(&[atom("log"), atom("error"), format, args, meta])
+    else {
+        return;
+    };
+    let payload = DetachedTerm::from_owner(&mut owner, message);
+    let _ = shared.dir.send_signal(
+        target,
+        SignalEnvelope::Message {
+            from: RawWord::NIL,
+            payload,
+        },
+    );
 }
 
 /// Bridges a legacy `'p'` (`pass_through`) frame `[b'p', 131, Ctrl..., (131, Payload...)]` into a
