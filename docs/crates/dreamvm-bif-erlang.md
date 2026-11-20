@@ -99,14 +99,17 @@ feature) back OTP's `re:version/0`, `re:compile/1,2`, `re:inspect/2`,
 
 Safe Rust is enforced across `src/core_bifs.rs` (`#![forbid(unsafe_code)]`) and
 all non-zlib modules. `Cargo.toml` sets `unsafe_code = "deny"` and opens
-`#![allow(unsafe_code)]` in only two audited ADR 0021 modules:
+`#![allow(unsafe_code)]` in only three audited ADR 0021 modules:
 
 - `src/zlib_deflate_ffi.rs`: wraps `libz-sys::z_stream` so `deflateParams`,
   `deflateSetDictionary`, and `deflateReset` preserve exact live stream state
   and `MemLevel` byte parity (`tests/oracles/zlib_memlevel.txt`);
 - `src/zlib_inflate_ffi.rs`: wraps `libz-sys::z_stream` for OTP's exact
   `inflateInit2` window sizes, auto gzip/zlib detection, and
-  `inflateGetDictionary`, clearing borrowed slice pointers after every step.
+  `inflateGetDictionary`, clearing borrowed slice pointers after every step;
+- `src/locale_ffi.rs`: `setlocale(LC_CTYPE, "")` and `nl_langinfo(CODESET)` for
+  `prim_tty:setlocale/1`, serialised under one lock. As in OTP, it sets the
+  host process's `LC_CTYPE` locale, also when an embedded VM opens a terminal.
 
 ## Dependencies
 

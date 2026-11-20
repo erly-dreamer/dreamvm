@@ -267,6 +267,8 @@ pub(crate) fn impl_tty_init_2<'call>(
     call.return_atom_str("ok")
 }
 
+/// `setlocale/1`. Like OTP, this sets the host process's `LC_CTYPE` locale,
+/// also when an embedded VM opens a terminal.
 pub(crate) fn impl_setlocale_1<'call>(
     call: &mut CompatNativeCall<'call>,
     args: CompatBifArgs<'call>,
@@ -274,14 +276,12 @@ pub(crate) fn impl_setlocale_1<'call>(
     if tty_arg(args.get(0)).is_none() {
         return badarg(call);
     }
-    // `setlocale(LC_CTYPE, "")` then `nl_langinfo(CODESET) == "UTF-8"`.
-    let utf8 = ["LC_ALL", "LC_CTYPE", "LANG"]
-        .iter()
-        .find_map(|var| std::env::var(var).ok().filter(|v| !v.is_empty()))
-        .is_some_and(|value| {
-            let upper = value.to_ascii_uppercase();
-            upper.contains("UTF-8") || upper.contains("UTF8")
-        });
+    // `setlocale(LC_CTYPE, "")` then `nl_langinfo(CODESET) == "UTF-8"`; on
+    // Windows OTP switches the console to UTF-8 and answers true.
+    #[cfg(unix)]
+    let utf8 = crate::locale_ffi::ctype_is_utf8();
+    #[cfg(not(unix))]
+    let utf8 = true;
     call.return_atom_str(if utf8 { "true" } else { "false" })
 }
 

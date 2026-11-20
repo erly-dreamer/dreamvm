@@ -23,6 +23,8 @@ pub mod core_bifs;
 mod decode_packet;
 mod dist_ctrl;
 mod dreamvm_info;
+#[cfg(unix)]
+mod locale_ffi;
 mod os_info;
 pub mod prim_tty;
 pub mod prim_tty_nif;
