@@ -301,7 +301,6 @@ trait ErasedCoreOwnerDownHook: Send + Sync {
 
 #[derive(Default)]
 struct OwnerProcessBucket {
-    exited: bool,
     next_hook_id: u64,
     hooks: HashMap<u64, Weak<dyn ErasedCoreOwnerDownHook>>,
 }
@@ -384,9 +383,9 @@ impl CoreResourceOwnerRegistry {
         }
     }
 
-    /// Fire all live [`CoreOnOwnerDown`] hooks registered under `owner` and mark
-    /// `owner` exited so late async registrations fail with
-    /// [`ResourceOwnerError::OwnerExited`].
+    /// Fire all live [`CoreOnOwnerDown`] hooks registered under `owner` and
+    /// forget `owner`. Capabilities minted for it before the sweep stay revoked,
+    /// so late async registrations fail with [`ResourceOwnerError::OwnerExited`].
     ///
     /// Hooks execute outside the registry lock inside [`CaughtDispatch`] +
     /// `catch_unwind`. Returns the number of live hooks invoked.
@@ -395,7 +394,7 @@ impl CoreResourceOwnerRegistry {
             .leases
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&owner.raw())
+            .remove(&owner.raw())
         {
             lease.alive.store(false, Ordering::Release);
         }
@@ -404,13 +403,16 @@ impl CoreResourceOwnerRegistry {
                 .buckets
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let bucket = buckets.entry(owner.raw()).or_default();
-            bucket.exited = true;
-            bucket
-                .hooks
-                .drain()
-                .filter_map(|(_, weak)| weak.upgrade())
-                .collect()
+            buckets
+                .remove(&owner.raw())
+                .map(|bucket| {
+                    bucket
+                        .hooks
+                        .into_values()
+                        .filter_map(|weak| weak.upgrade())
+                        .collect()
+                })
+                .unwrap_or_default()
         };
         let mut fired = 0usize;
         for hook in hooks {
@@ -441,10 +443,14 @@ impl CoreResourceOwnerRegistry {
         if self.stopped.load(Ordering::Acquire) {
             return Err(ResourceOwnerError::VmStopped);
         }
-        let bucket = buckets.entry(owner.pid.raw()).or_default();
-        if bucket.exited || !owner.lease.alive.load(Ordering::Acquire) {
+        // Recheck under the bucket lock: `fire_owner_down` clears the lease
+        // before it removes the bucket, so a hook inserted here is either
+        // drained by that sweep or rejected now. Checking before `entry`
+        // keeps a dead owner from leaving an empty bucket behind.
+        if !owner.lease.alive.load(Ordering::Acquire) {
             return Err(ResourceOwnerError::OwnerExited);
         }
+        let bucket = buckets.entry(owner.pid.raw()).or_default();
         bucket.next_hook_id += 1;
         let hook_id = bucket.next_hook_id;
         bucket.hooks.insert(hook_id, hook);
@@ -1140,4 +1146,54 @@ pub fn core_resource_lookup_probe(
     let inner = table.get::<CoreResourceInner<u64>>(slot_idx, generation)?;
     let guard = inner.value.lock().ok()?;
     *guard
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Probe;
+
+    static PROBE_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+    impl NifResource for Probe {
+        const RESOURCE_NAME: &'static str = "core_resource_owner_leak_probe";
+
+        fn live_count() -> &'static AtomicUsize {
+            &PROBE_COUNT
+        }
+    }
+
+    impl CoreOnOwnerDown for Probe {
+        fn on_owner_down(&self, _owner: CorePid) {}
+    }
+
+    fn tracked(registry: &CoreResourceOwnerRegistry) -> (usize, usize) {
+        let leases = registry.leases.lock().unwrap().len();
+        let buckets = registry.buckets.lock().unwrap().len();
+        (leases, buckets)
+    }
+
+    #[test]
+    fn exited_owners_leave_no_registry_entries() {
+        let registry = Arc::new(CoreResourceOwnerRegistry::new());
+        let mut held = Vec::new();
+        for serial in 0..64 {
+            let pid = CorePid::new(1000 + serial, 1);
+            let owner = registry.owner_for(pid);
+            held.push(CoreResource::new_owned(Probe, &owner).expect("live owner"));
+            assert_eq!(registry.fire_owner_down(pid), 1);
+            // A capability captured before the sweep stays revoked and does
+            // not recreate a bucket for the dead owner.
+            assert_eq!(
+                CoreResource::new_owned(Probe, &owner).unwrap_err(),
+                ResourceOwnerError::OwnerExited
+            );
+            // Owners that never registered a hook leave nothing either.
+            let idle = CorePid::new(5000 + serial, 1);
+            let _ = registry.owner_for(idle);
+            assert_eq!(registry.fire_owner_down(idle), 0);
+        }
+        assert_eq!(tracked(&registry), (0, 0));
+    }
 }
