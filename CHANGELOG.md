@@ -11,6 +11,15 @@ documentation, test-suite improvements, and the attributed performance
 residuals carried by the v0.7 tag. See `docs/process/plan.md`,
 `docs/process/backlog.md`, and `docs/design/roadmap.md`.
 
+A monitor or link on a process that has already exited now answers with
+`noproc` only after the messages that process sent the caller before exiting,
+as OTP orders it. The `'DOWN'` (or trapped `'EXIT'`) used to go straight into
+the caller's mailbox, so with parallel schedulers it could overtake such a
+message. `file:open/2` depends on that order: its opener sends
+`{Ref, {error, enoent}}` and exits before being monitored. Some boots therefore
+logged `file:path_eval(..., ".erlang"): unknown POSIX error: noproc` and a stray
+`handle_Info({Ref, {error, enoent}}, _)` from `file_server_2`.
+
 One process's remote signals now reach the wire in the order it produced them.
 The node drained the scheduler's outbound queues by category, so
 `exit(R, kill), R ! go` delivered `go` before the kill, and `unlink(R), link(R)`
