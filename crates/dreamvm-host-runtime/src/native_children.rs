@@ -392,6 +392,10 @@ fn spawn_native<'call>(
     }
 }
 
+/// The one BEAM name of this BIF; both arities register under it.
+const BIF_MODULE: &str = "dreamvm";
+const BIF_FUNCTION: &str = "spawn_native";
+
 fn cbif_dreamvm_spawn_native_2<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
@@ -414,8 +418,8 @@ fn cbif_dreamvm_spawn_native_3<'call>(
 
 inventory::submit! {
     CoreBifRegistration {
-        module: "dreamvm",
-        function: "spawn_native",
+        module: BIF_MODULE,
+        function: BIF_FUNCTION,
         arity: 2,
         base_cost: 5,
         capability: None,
@@ -429,8 +433,8 @@ inventory::submit! {
 
 inventory::submit! {
     CoreBifRegistration {
-        module: "dreamvm",
-        function: "spawn_native",
+        module: BIF_MODULE,
+        function: BIF_FUNCTION,
         arity: 3,
         base_cost: 5,
         capability: None,
