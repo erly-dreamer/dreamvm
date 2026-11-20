@@ -263,6 +263,8 @@ pub fn read_op16(
     op: Op16,
 ) -> RawWord {
     match op.kind() {
+        // The loader admits only `X0..X(MAX_X_REGS - 1)` (`unwrap_reg`, `lower_operand_ref`), so
+        // the mask never changes the index; it only lets the access skip a bounds check.
         Op16::KIND_X => regs[(op.payload_u16() as usize) & (MAX_X_REGS - 1)],
         Op16::KIND_Y => {
             let idx = op.payload_u16() as usize;
@@ -289,7 +291,8 @@ pub fn write_reg16(
     val: RawWord,
 ) {
     if !dst.is_y() {
-        // The loader admits only `X0..X(MAX_X_REGS - 1)`, so the mask never changes `idx`.
+        // The loader admits only `X0..X(MAX_X_REGS - 1)`, so the mask never changes the
+        // index; it only lets the access skip a bounds check.
         regs[dst.index() & (MAX_X_REGS - 1)] = val;
     } else {
         let idx = dst.index();
@@ -305,6 +308,7 @@ pub fn write_reg16(
 #[inline(always)]
 pub fn read_reg16(regs: &[RawWord; MAX_X_REGS], saved_words: &[RawWord], reg: Reg16) -> RawWord {
     if !reg.is_y() {
+        // Masked as in `write_reg16`: the loader proves the index is below `MAX_X_REGS`.
         regs[reg.index() & (MAX_X_REGS - 1)]
     } else {
         let len = saved_words.len();

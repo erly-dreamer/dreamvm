@@ -903,6 +903,8 @@ impl<'m> LowerState<'m> {
 
     fn read_op16(&self, bx: &mut FunctionBuilder<'_>, op: Op16) -> Value {
         match op.kind() {
+            // The loader admits only `X0..X(MAX_X_REGS - 1)`, so the mask never changes the
+            // index, and `x_ext_ptr` addresses a full `MAX_X_REGS` scheduler file.
             Op16::KIND_X => self.read_x(bx, (op.payload_u16() as usize) & (MAX_X_REGS - 1)),
             Op16::KIND_Y => self.read_y(bx, op.payload_u16() as usize),
             Op16::KIND_SMALL14 => {

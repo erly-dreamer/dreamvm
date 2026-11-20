@@ -19,7 +19,14 @@ execution across all five polyglot Rust process homes (`polyglot`) with
   and returning 16-byte `TurnOutcome` in `(rax, rdx)`. X registers live in the
   scheduler's `XRegFile`; `InterpTurnEnv::x_window` is widened to the
   loader-computed `CodeModule::x_regs_needed` of every module the turn enters,
-  and bounds GC roots and the registers the turn saves. Implements OTP 29
+  and bounds GC roots and the registers the turn saves. A multi-key
+  `get_map_elements` walks its keys in instruction order and keeps every
+  destination found before the first missing key, as OTP does
+  (`erts/emulator/beam/emu/map_instrs.tab`, `beam_jit_get_map_elements` in
+  `beam/jit/beam_jit_common.cpp`). OTP's own walk order depends on the engine:
+  its x86 JIT inline path (`emit_i_get_map_elements` in
+  `beam/jit/x86/instr_map.cpp`) walks the loader-sorted keys backward; see
+  [upstream footguns](../process/upstream-footguns.md). Implements OTP 29
   arithmetic (including `BigInt` promotion), bitwise ops, tuples, lists,
   `FlatMap`/`HAMT` access and updates, native records, closures
   (`make_fun3`/`call_fun`), `ExportIC` cross-module calls, `BifIC` core and
