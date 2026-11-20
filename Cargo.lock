@@ -1679,6 +1679,7 @@ dependencies = [
  "dreamvm-bif-file",
  "dreamvm-bif-inet",
  "dreamvm-bif-lists",
+ "dreamvm-bif-macro",
  "dreamvm-bif-maps",
  "dreamvm-core-actor",
  "dreamvm-core-bif",

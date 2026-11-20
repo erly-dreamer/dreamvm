@@ -11,6 +11,14 @@ documentation, test-suite improvements, and the attributed performance
 residuals carried by the v0.7 tag. See `docs/process/plan.md`,
 `docs/process/backlog.md`, and `docs/design/roadmap.md`.
 
+A panic inside a linked `#[bif]` now raises `error:rust_panic` in the calling
+process and the VM keeps running; it used to unwind the scheduler thread. A
+`#[bif]`'s declared `cost` is now charged to the caller's reductions, as OTP's
+`BUMP_REDS` charges a BIF's work, including an expression such as
+`cost = "len(arg1) / 16 + 1"`; the declaration was recorded but never read. A
+port's wire number is its id and generation only, as in OTP; the home
+scheduler used to occupy high bits an OTP peer never sees.
+
 `erlang:halt/1,2` follow OTP. `halt("Slogan")` prints the slogan, writes an
 Erlang crash dump to `ERL_CRASH_DUMP` (default `erl_crash.dump`; skipped when
 `ERL_CRASH_DUMP_SECONDS=0`), and exits 1; it used to exit 1 silently. A status

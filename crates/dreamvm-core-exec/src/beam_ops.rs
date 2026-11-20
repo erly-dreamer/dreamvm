@@ -1058,6 +1058,12 @@ fn eval_core_bif_slot(
     }
 }
 
+/// Reductions beyond the first the BIF call just made charges (`#[bif(cost)]`).
+#[inline(always)]
+pub fn take_bif_extra_reductions() -> u32 {
+    dreamvm_core_bif::registry::take_extra_reductions()
+}
+
 pub enum FastJitBifOutcome {
     Ok(RawWord),
     Overflow(RawWord, dreamvm_core_heap::OverflowScratch),
@@ -3297,7 +3303,7 @@ pub fn eval_nif_start_with_kernel(
         return Ok(Some(pc + 1));
     };
 
-    *reds = reds.saturating_sub(1);
+    *reds = reds.saturating_sub(1 + dreamvm_core_bif::registry::take_extra_reductions());
     match core_res {
         Ok(val) => {
             if exceeds_max_heap_kill(env) {
@@ -3366,7 +3372,7 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
         if let Some(core_res) =
             try_eval_core_bif_ic(env, mod_atom, fun_atom, arity, args_slice, bif_ic)
         {
-            *reds = reds.saturating_sub(1);
+            *reds = reds.saturating_sub(1 + dreamvm_core_bif::registry::take_extra_reductions());
             return match core_res {
                 Ok(val) => {
                     if exceeds_max_heap_kill(env) {
@@ -4110,7 +4116,7 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
             args_copy.as_slice(),
             effective_ic,
         ) {
-            *reds = reds.saturating_sub(1);
+            *reds = reds.saturating_sub(1 + dreamvm_core_bif::registry::take_extra_reductions());
             return match core_res {
                 Ok(val) => {
                     if exceeds_max_heap_kill(env) {

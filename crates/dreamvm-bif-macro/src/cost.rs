@@ -84,6 +84,42 @@ impl CostExpr {
         }
     }
 
+    /// An expression over `env: &mut CoreBifEnv` and `args: &[BifVal]` that
+    /// evaluates to this cost as a `u32`. Subtraction saturates at zero,
+    /// multiplication and addition saturate at `u32::MAX`, and a zero divisor
+    /// gives zero, so evaluating a cost never panics.
+    pub(crate) fn to_runtime_tokens(&self) -> TokenStream2 {
+        match self {
+            CostExpr::Literal(n) => {
+                let lit = Literal::u32_suffixed(*n);
+                quote! { #lit }
+            }
+            CostExpr::Path(path) => quote! { #path },
+            CostExpr::Len(n) => {
+                let index = n - 1;
+                quote! {
+                    ::dreamvm_core_bif::registry::cost_len(&env.ctx.heap, args[#index].raw())
+                }
+            }
+            CostExpr::Add(l, r) => {
+                let (l, r) = (l.to_runtime_tokens(), r.to_runtime_tokens());
+                quote! { (#l).saturating_add(#r) }
+            }
+            CostExpr::Sub(l, r) => {
+                let (l, r) = (l.to_runtime_tokens(), r.to_runtime_tokens());
+                quote! { (#l).saturating_sub(#r) }
+            }
+            CostExpr::Mul(l, r) => {
+                let (l, r) = (l.to_runtime_tokens(), r.to_runtime_tokens());
+                quote! { (#l).saturating_mul(#r) }
+            }
+            CostExpr::Div(l, r) => {
+                let (l, r) = (l.to_runtime_tokens(), r.to_runtime_tokens());
+                quote! { (#l).checked_div(#r).unwrap_or(0) }
+            }
+        }
+    }
+
     /// Whether this expression uses dynamic operators or `len(argN)` leaves.
     pub(crate) fn is_dynamic(&self) -> bool {
         !matches!(self, CostExpr::Literal(_) | CostExpr::Path(_))

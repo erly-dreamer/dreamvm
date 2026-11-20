@@ -30,7 +30,7 @@ use dreamvm_core_word::{
     ATOM_ERROR, ATOM_FALSE, ATOM_OK, ATOM_TRUE, ATOM_UNDEFINED, AtomTable, BrandWord,
     CLOSURE_FLAG_EXT_FUN, EMPTY_TUPLE_RAW, HDR_BIG_INT, HDR_CLOSURE, HDR_FLATMAP, HDR_FLOAT,
     HDR_HAMT_NODE, HDR_HEAP_BIN, HDR_LOCAL_REF, HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK,
-    HDR_TUPLE, RawWord, SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_TUPLE,
+    HDR_TUPLE, RawWord, SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_MASK, TAG_TUPLE,
 };
 use erly_term_hash::{
     BigInteger, BitString, HashError, TermSource, TermView, make_hash2, phash_range,
@@ -794,17 +794,25 @@ impl CoreBifRegistry {
                 .is_some_and(|ext| (ext.has_module)(module))
     }
 
+    /// Calls the BIF in `slot`.
+    ///
+    /// Linked `#[bif]` registrations and the external provider run behind a panic
+    /// boundary: a panic raises `error:rust_panic` in the caller and the VM
+    /// survives. A registration's declared `base_cost` is the reductions it
+    /// charges, which the interpreter collects with [`take_extra_reductions`].
     #[inline(always)]
     pub fn call<'ctx, 'call, 'vm>(
         slot: usize,
         env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
         args: &[BifVal<'call>],
     ) -> BifRet<'call> {
+        EXTRA_REDUCTIONS.set(0);
         if slot >= EXT_PROVIDER_BASE {
             let Some(ext) = EXTERNAL_BIF_PROVIDER.get() else {
                 return BifRet::err(BifErr::BadArg);
             };
-            return (ext.call)((slot - EXT_PROVIDER_BASE) as u32, env, args);
+            let ext_slot = (slot - EXT_PROVIDER_BASE) as u32;
+            return call_isolated(env, |env| (ext.call)(ext_slot, env, args));
         }
         if let Some(entry) = CORE_BIF_TABLE.get(slot) {
             return (entry.func)(env, args);
@@ -821,8 +829,127 @@ impl CoreBifRegistry {
         let Some(inv_entry) = INVENTORY_CORE_BIFS.get(inv_idx) else {
             return BifRet::err(BifErr::BadArg);
         };
-        (inv_entry.func)(env, args)
+        charge_reductions(inv_entry.base_cost);
+        call_isolated(env, |env| (inv_entry.func)(env, args))
     }
+}
+
+thread_local! {
+    /// Reductions the BIF call in flight charges beyond the one every call costs.
+    static EXTRA_REDUCTIONS: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
+}
+
+/// Sets the total reductions the BIF call in flight charges its caller, as OTP's
+/// `BUMP_REDS`. A call always costs at least one, so `0` and `1` are the same.
+#[inline(always)]
+pub fn charge_reductions(total: u32) {
+    EXTRA_REDUCTIONS.set(total.saturating_sub(1));
+}
+
+/// Returns, and clears, the reductions beyond the first that the BIF call just
+/// made charges. The caller subtracts them together with the call's own one.
+#[inline(always)]
+pub fn take_extra_reductions() -> u32 {
+    EXTRA_REDUCTIONS.replace(0)
+}
+
+/// The size `len(argN)` names in a `#[bif(cost = "...")]` expression: a list's cons
+/// cells, a binary's bytes, a tuple's arity, a map's pairs, and `1` for any other
+/// term, so an unexpected argument costs a base unit instead of failing the call.
+pub fn cost_len(heap: &dreamvm_core_heap::HeapMut<'_>, word: RawWord) -> u32 {
+    let clamp = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
+    if word.0 == EMPTY_TUPLE_RAW {
+        return 0;
+    }
+    if word.is_nil() {
+        return 0;
+    }
+    if (word.0 & TAG_MASK) == TAG_CONS {
+        let mut cells = 0usize;
+        let mut cur = word;
+        while (cur.0 & TAG_MASK) == TAG_CONS {
+            let Some(next) = heap
+                .object_tail(cur, TAG_CONS)
+                .and_then(|pair| pair.get(1).copied())
+            else {
+                break;
+            };
+            cells += 1;
+            cur = next;
+        }
+        return clamp(cells);
+    }
+    if let Some(tail) = heap.object_tail(word, TAG_TUPLE)
+        && let Some(hdr) = tail.first().map(|w| w.0)
+        && (hdr & HDR_SUBTAG_MASK) == HDR_TUPLE
+    {
+        return clamp(RawWord::header_payload(hdr));
+    }
+    let Some(tail) = heap.object_tail(word, TAG_BOXED) else {
+        return 1;
+    };
+    let Some(hdr) = tail.first().map(|w| w.0) else {
+        return 1;
+    };
+    match hdr & HDR_SUBTAG_MASK {
+        HDR_HEAP_BIN | HDR_REFC_BIN | HDR_SUB_BIN => binary_byte_size_raw(heap, word)
+            .ok()
+            .and_then(|size| size.as_small())
+            .map_or(1, |size| clamp(size.max(0) as usize)),
+        HDR_FLATMAP => clamp(RawWord::header_payload(hdr)),
+        HDR_HAMT_NODE => {
+            let mut pairs = 0usize;
+            let mut nodes = vec![word];
+            while let Some(node) = nodes.pop() {
+                let Some(node_tail) = heap.object_tail(node, TAG_BOXED) else {
+                    continue;
+                };
+                let Some(node_hdr) = node_tail.first().map(|w| w.0) else {
+                    continue;
+                };
+                if (node_hdr & HDR_SUBTAG_MASK) != HDR_HAMT_NODE {
+                    continue;
+                }
+                let len = RawWord::hamt_child_len(node_hdr);
+                for &child in node_tail.get(1..1 + len).unwrap_or(&[]) {
+                    if (child.0 & TAG_MASK) == TAG_CONS {
+                        pairs += 1;
+                    } else {
+                        nodes.push(child);
+                    }
+                }
+            }
+            clamp(pairs)
+        }
+        _ => 1,
+    }
+}
+
+/// Runs `body` so a panic in it raises `error:rust_panic` in the calling BEAM
+/// process instead of unwinding the scheduler thread. Nothing runs on the
+/// return path beyond the landing pad the unwind needs.
+#[inline(always)]
+fn call_isolated<'ctx, 'call, 'vm>(
+    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
+    body: impl FnOnce(&mut CoreBifEnv<'ctx, 'call, 'vm>) -> BifRet<'call>,
+) -> BifRet<'call> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| body(&mut *env))) {
+        Ok(ret) => ret,
+        Err(payload) => {
+            // A payload whose own drop panics must not unwind from here.
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(payload)));
+            bif_panicked(env.atoms)
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn bif_panicked<'call>(atoms: &AtomTable) -> BifRet<'call> {
+    crate::compat_v1_shim::raise_cold_raw(
+        crate::compat_v1_shim::ExcClass::Error,
+        RawWord::atom(atoms.intern("rust_panic")),
+    )
 }
 
 // ============================================================================

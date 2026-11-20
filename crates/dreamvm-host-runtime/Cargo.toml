@@ -74,6 +74,7 @@ dreamvm-os-signal = { workspace = true }
 futures-util = { workspace = true }
 
 [dev-dependencies]
+dreamvm-bif-macro = { path = "../dreamvm-bif-macro" }
 dreamvm-test-toolchain = { path = "../dreamvm-test-toolchain" }
 dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
 sha2 = { workspace = true }
