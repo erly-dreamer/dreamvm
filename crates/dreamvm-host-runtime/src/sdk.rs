@@ -11,9 +11,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-use dreamvm_core_actor::{
-    ALIAS_REF_FLAG, DetachedTerm, ServiceHomeObj, ServiceTurnStep, alloc_local_ref_on_owner,
-};
+use dreamvm_core_actor::{ALIAS_REF_FLAG, DetachedTerm, ServiceHomeObj, ServiceTurnStep};
 use dreamvm_core_bif::nif_rustler_bridge::DetachedTermSlab;
 #[cfg(feature = "beam")]
 use dreamvm_core_code::{
@@ -56,10 +54,13 @@ use crate::core_host::CoreApplyError;
 use crate::core_host::gen_server::encode_nif_on_owner;
 use crate::core_host::{
     CoreAsyncCtx, CoreDest, CoreFiberCoroutine, CoreNode, CoreProcessHandle, CoreProcessSpec,
-    CoreScopedCtx, CoreSendError, CoreShutdownOutcome, CoreSpawnError, CoreThreadCtx, CoreVm,
-    CoreVmConfig,
+    CoreScopedCtx, CoreShutdownOutcome, CoreSpawnError, CoreThreadCtx, CoreVm, CoreVmConfig,
 };
 pub use crate::errors::{CallError, NodeDestError, ResolveError, SendError, WaitError};
+pub use crate::node_dest::{IntoNodeDest, NodeDest};
+
+/// How long a send waits for a `global` or `via` destination to resolve.
+pub const RESOLVE_TIMEOUT: Duration = Duration::from_secs(5);
 use crate::scheduler_topology::SchedulerTopology;
 
 /// Outcome of graceful VM shutdown (`Vm::stop` / `Vm::stop_blocking`).
@@ -529,12 +530,12 @@ impl AsyncCtx {
     ///
     /// # Errors
     ///
-    /// Returns [`CoreSendError`] if `target` is dead or encoding fails.
+    /// Returns [`SendError`] if `target` is dead or encoding fails.
     pub async fn send<M: BeamEncode>(
         &self,
         target: impl Into<CoreDest>,
         msg: M,
-    ) -> Result<(), CoreSendError> {
+    ) -> Result<(), SendError> {
         self.inner.send(target, &msg)
     }
 
@@ -542,8 +543,8 @@ impl AsyncCtx {
     ///
     /// # Errors
     ///
-    /// Returns [`CoreSendError`] if encoding fails or the caller is gone.
-    pub fn reply<R: BeamEncode>(&self, to: ReplyTo, reply: R) -> Result<(), CoreSendError> {
+    /// Returns [`SendError`] if encoding fails or the caller is gone.
+    pub fn reply<R: BeamEncode>(&self, to: ReplyTo, reply: R) -> Result<(), SendError> {
         self.node.reply(to, reply)
     }
 
@@ -689,12 +690,12 @@ impl ThreadCtx<'_, '_> {
     ///
     /// # Errors
     ///
-    /// Returns [`CoreSendError`] if `target` is dead or encoding fails.
+    /// Returns [`SendError`] if `target` is dead or encoding fails.
     pub fn send<M: BeamEncode>(
         &mut self,
         target: impl Into<CoreDest>,
         msg: M,
-    ) -> Result<(), CoreSendError> {
+    ) -> Result<(), SendError> {
         self.inner.send(target, &msg)
     }
 
@@ -702,8 +703,8 @@ impl ThreadCtx<'_, '_> {
     ///
     /// # Errors
     ///
-    /// Returns [`CoreSendError`] if encoding fails or the caller is gone.
-    pub fn reply<R: BeamEncode>(&mut self, to: ReplyTo, reply: R) -> Result<(), CoreSendError> {
+    /// Returns [`SendError`] if encoding fails or the caller is gone.
+    pub fn reply<R: BeamEncode>(&mut self, to: ReplyTo, reply: R) -> Result<(), SendError> {
         self.node.reply(to, reply)
     }
 
@@ -3520,8 +3521,8 @@ impl ProcessHandle {
     ///
     /// # Errors
     ///
-    /// Returns [`CoreSendError`] if the process is gone or encoding fails.
-    pub async fn send<M: BeamEncode>(&self, msg: M) -> Result<(), CoreSendError> {
+    /// Returns [`SendError`] if the process is gone or encoding fails.
+    pub async fn send<M: BeamEncode>(&self, msg: M) -> Result<(), SendError> {
         self.core.send(&msg)
     }
 
@@ -3529,8 +3530,8 @@ impl ProcessHandle {
     ///
     /// # Errors
     ///
-    /// Returns [`CoreSendError`] if the process is gone or encoding fails.
-    pub fn send_blocking<M: BeamEncode>(&self, msg: M) -> Result<(), CoreSendError> {
+    /// Returns [`SendError`] if the process is gone or encoding fails.
+    pub fn send_blocking<M: BeamEncode>(&self, msg: M) -> Result<(), SendError> {
         self.core.send(&msg)
     }
 
@@ -3538,8 +3539,8 @@ impl ProcessHandle {
     ///
     /// # Errors
     ///
-    /// Returns [`CoreSendError`] if the process is gone or encoding fails.
-    pub async fn cast<M: BeamEncode>(&self, msg: M) -> Result<(), CoreSendError> {
+    /// Returns [`SendError`] if the process is gone or encoding fails.
+    pub async fn cast<M: BeamEncode>(&self, msg: M) -> Result<(), SendError> {
         self.core.cast(&msg)
     }
 
@@ -3547,8 +3548,8 @@ impl ProcessHandle {
     ///
     /// # Errors
     ///
-    /// Returns [`CoreSendError`] if the process is gone or encoding fails.
-    pub fn cast_blocking<M: BeamEncode>(&self, msg: M) -> Result<(), CoreSendError> {
+    /// Returns [`SendError`] if the process is gone or encoding fails.
+    pub fn cast_blocking<M: BeamEncode>(&self, msg: M) -> Result<(), SendError> {
         self.core.cast(&msg)
     }
 
@@ -3581,50 +3582,52 @@ impl ProcessHandle {
         crate::blocking::run(|| self.core.call_blocking(&req, timeout))
     }
 
-    /// Waits synchronously up to `timeout` for this process to exit, returning its exit reason atom.
+    /// Waits up to `timeout` for this process to exit and returns its exit
+    /// reason (`noproc` when it is already gone).
     ///
     /// # Errors
     ///
-    /// Returns [`CallError`] if the VM stops or `timeout` elapses.
-    pub fn wait_timeout_blocking(&self, timeout: Duration) -> Result<Atom, CallError> {
+    /// Returns [`WaitError::Timeout`] if it is still running at the deadline,
+    /// or [`WaitError::VmStopped`].
+    pub fn wait_timeout_blocking(&self, timeout: Duration) -> Result<OwnedTerm, WaitError> {
         crate::blocking::run(|| {
-            let (reason_atom, _slab) = self
-                .node
+            self.node
                 .core
-                .wait_raw_blocking(self.core.raw_pid(), timeout)?;
-            let s = reason_atom.as_deref().unwrap_or("normal");
-            Ok(Atom::from_utf8(s.as_bytes()).unwrap_or_else(|_| Atom::known("normal")))
+                .wait_raw_blocking(self.core.raw_pid(), Some(timeout))
         })
     }
 
-    /// Waits synchronously for this process to exit, returning its exit reason atom (or `"noproc"`).
+    /// Waits for this process to exit and returns its exit reason.
     ///
     /// # Errors
     ///
-    /// Returns [`CallError`] if the VM stops or wait times out.
-    pub fn wait_blocking(&self) -> Result<Atom, CallError> {
-        self.wait_timeout_blocking(Duration::from_secs(10))
+    /// Returns [`WaitError::VmStopped`] if the VM stops first.
+    pub fn wait_blocking(&self) -> Result<OwnedTerm, WaitError> {
+        crate::blocking::run(|| self.node.core.wait_raw_blocking(self.core.raw_pid(), None))
     }
 
-    /// Waits asynchronously up to `timeout` for this process to exit.
+    /// Async [`Self::wait_timeout_blocking`].
     ///
     /// # Errors
     ///
-    /// Returns [`CallError`] if the VM stops or `timeout` elapses.
-    pub async fn wait_timeout(&self, timeout: Duration) -> Result<Atom, CallError> {
+    /// Returns [`WaitError`] as [`Self::wait_timeout_blocking`] does.
+    pub async fn wait_timeout(&self, timeout: Duration) -> Result<OwnedTerm, WaitError> {
         let h = self.clone();
         tokio::task::spawn_blocking(move || h.wait_timeout_blocking(timeout))
             .await
-            .map_err(|_| CallError::VmStopped)?
+            .map_err(|_| WaitError::VmStopped)?
     }
 
-    /// Waits asynchronously for this process to exit, returning its exit reason atom.
+    /// Async [`Self::wait_blocking`].
     ///
     /// # Errors
     ///
-    /// Returns [`CallError`] if the VM stops or wait times out.
-    pub async fn wait(&self) -> Result<Atom, CallError> {
-        self.wait_timeout(Duration::from_secs(10)).await
+    /// Returns [`WaitError::VmStopped`] if the VM stops first.
+    pub async fn wait(&self) -> Result<OwnedTerm, WaitError> {
+        let h = self.clone();
+        tokio::task::spawn_blocking(move || h.wait_blocking())
+            .await
+            .map_err(|_| WaitError::VmStopped)?
     }
 
     /// Delivers an explicit exit signal (`reason_atom`) to this process.
@@ -3843,76 +3846,91 @@ impl Node {
         self.memory_stats_blocking()
     }
 
-    /// Sends a typed fire-and-forget message synchronously.
+    /// Resolves `to` for a send: a `global`/`via` lookup gets [`RESOLVE_TIMEOUT`].
+    fn send_dest(&self, to: impl IntoNodeDest) -> Result<CoreDest, SendError> {
+        Ok(to.into_node_dest().resolve(self, RESOLVE_TIMEOUT)?)
+    }
+
+    /// `erlang:send(To, Msg)`: a message to a dead pid is dropped, as in OTP.
     ///
     /// # Errors
     ///
-    /// Returns [`CoreSendError`] if `target` is dead or encoding fails.
+    /// Returns [`SendError`] for an unregistered name, an unresolved or
+    /// foreign destination, an unencodable message, or a stopped VM.
     pub fn send_blocking<M: BeamEncode>(
         &self,
-        target: impl Into<CoreDest>,
+        to: impl IntoNodeDest,
         msg: M,
-    ) -> Result<(), CoreSendError> {
-        self.core.send(target, &msg)
+    ) -> Result<(), SendError> {
+        crate::blocking::run(|| {
+            let dest = self.send_dest(to)?;
+            self.core.send(dest, &msg)
+        })
     }
 
-    /// Sends a typed fire-and-forget message asynchronously.
+    /// Async [`Self::send_blocking`].
     ///
     /// # Errors
     ///
-    /// Returns [`CoreSendError`] if `target` is dead or encoding fails.
-    pub async fn send<M: BeamEncode>(
-        &self,
-        target: impl Into<CoreDest>,
-        msg: M,
-    ) -> Result<(), CoreSendError> {
-        self.core.send(target, &msg)
+    /// Returns [`SendError`] as [`Self::send_blocking`] does.
+    pub async fn send<M>(&self, to: impl IntoNodeDest, msg: M) -> Result<(), SendError>
+    where
+        M: BeamEncode + Send + 'static,
+    {
+        let node = self.clone();
+        let to = to.into_node_dest();
+        tokio::task::spawn_blocking(move || node.send_blocking(to, msg))
+            .await
+            .map_err(|_| SendError::VmStopped)?
     }
 
-    /// Sends an OTP `$gen_cast` synchronously.
+    /// `gen_server:cast(To, Msg)`: sends `{'$gen_cast', Msg}`.
     ///
     /// # Errors
     ///
-    /// Returns [`CoreSendError`] if `target` is dead or encoding fails.
+    /// Returns [`SendError`] as [`Self::send_blocking`] does.
     pub fn cast_blocking<M: BeamEncode>(
         &self,
-        target: impl Into<CoreDest>,
+        to: impl IntoNodeDest,
         msg: M,
-    ) -> Result<(), CoreSendError> {
-        self.core.cast(target, &msg)
+    ) -> Result<(), SendError> {
+        crate::blocking::run(|| {
+            let dest = self.send_dest(to)?;
+            self.core.cast(dest, &msg)
+        })
     }
 
-    /// Sends an OTP `$gen_cast` asynchronously.
+    /// Async [`Self::cast_blocking`].
     ///
     /// # Errors
     ///
-    /// Returns [`CoreSendError`] if `target` is dead or encoding fails.
-    pub async fn cast<M: BeamEncode>(
-        &self,
-        target: impl Into<CoreDest>,
-        msg: M,
-    ) -> Result<(), CoreSendError> {
-        self.core.cast(target, &msg)
+    /// Returns [`SendError`] as [`Self::send_blocking`] does.
+    pub async fn cast<M>(&self, to: impl IntoNodeDest, msg: M) -> Result<(), SendError>
+    where
+        M: BeamEncode + Send + 'static,
+    {
+        let node = self.clone();
+        let to = to.into_node_dest();
+        tokio::task::spawn_blocking(move || node.cast_blocking(to, msg))
+            .await
+            .map_err(|_| SendError::VmStopped)?
     }
 
     /// Replies to a deferred or manual [`ReplyTo`] handle.
     ///
     /// # Errors
     ///
-    /// Returns [`CoreSendError`] if encoding fails or the caller is gone.
-    pub fn reply<R: BeamEncode>(&self, to: ReplyTo, reply: R) -> Result<(), CoreSendError> {
+    /// Returns [`SendError`] if encoding fails or the caller is gone.
+    pub fn reply<R: BeamEncode>(&self, to: ReplyTo, reply: R) -> Result<(), SendError> {
         let inner = &self.core.inner;
         if inner.stopped.load(Ordering::Acquire) {
-            return Err(CoreSendError::VmStopped);
+            return Err(SendError::VmStopped);
         }
         let mut temp = RegionOwner::with_capacity(32, 8);
         let reply_w = encode_nif_on_owner(&reply, &mut temp, &inner.atoms, Some(&inner.resources))
-            .map_err(CoreSendError::Encode)?;
-        let tag_w = if let Some(ref_id) = to.tag_ref_id {
-            alloc_local_ref_on_owner(&mut temp, ref_id)
-        } else {
-            copy_slab_onto_owner(&mut temp, &to.tag_slab).ok_or(CoreSendError::VmStopped)?
-        };
+            .map_err(SendError::Encode)?;
+        // Echo the caller's exact tag; `gen:call` waits for `{[alias | Mref], Reply}`.
+        let tag_w = copy_slab_onto_owner(&mut temp, &to.tag_slab).ok_or(SendError::VmStopped)?;
         ensure_proc_vec_space(&mut temp.young, temp.young_top, 3);
         let idx = temp.young_top;
         temp.young[idx] = RawWord::tuple_header(2);
@@ -3933,7 +3951,9 @@ impl Node {
                 erly_pid_to_local_raw_word(&to.client_pid, inner.node_atom.as_str(), inner.creation)
             };
             let Some(tr) = target_raw else {
-                return Err(CoreSendError::NoProc);
+                // A caller on another node cannot be reached; like `gen:reply/2`
+                // to a gone caller, the reply is dropped.
+                return Ok(());
             };
             self.core.send_raw_detached(tr, det)
         }
@@ -3943,38 +3963,41 @@ impl Node {
     ///
     /// # Errors
     ///
-    /// Returns [`CoreSendError`] if encoding fails or the caller is gone.
-    pub fn reply_blocking<R: BeamEncode>(
-        &self,
-        to: ReplyTo,
-        reply: R,
-    ) -> Result<(), CoreSendError> {
+    /// Returns [`SendError`] if encoding fails or the caller is gone.
+    pub fn reply_blocking<R: BeamEncode>(&self, to: ReplyTo, reply: R) -> Result<(), SendError> {
         crate::blocking::run(|| self.reply(to, reply))
     }
 
-    /// Synchronous host-thread OTP `$gen_call` for a [`Request`] type.
+    /// `gen_server:call(To, Req, Timeout)`. One deadline covers resolving
+    /// `to`, delivering the request, and the reply.
     ///
     /// # Errors
     ///
-    /// Returns [`CallError`] on timeout, `noproc`, server exit, or codec failure.
+    /// Returns [`CallError`]: [`CallError::ServerDown`] with the server's exit
+    /// reason (`noproc` when absent), a timeout, a resolution or destination
+    /// failure, or a codec failure.
     pub fn call_blocking<R: Request>(
         &self,
-        target: impl Into<CoreDest>,
+        to: impl IntoNodeDest,
         req: R,
         timeout: Duration,
     ) -> Result<R::Reply, CallError> {
-        let dst = target.into();
-        crate::blocking::run(|| self.core.call_blocking(dst, &req, timeout))
+        crate::blocking::run(|| {
+            let deadline = Instant::now() + timeout;
+            let dest = to.into_node_dest().resolve(self, timeout)?;
+            let left = deadline.saturating_duration_since(Instant::now());
+            self.core.call_blocking(dest, &req, left)
+        })
     }
 
-    /// Async OTP `$gen_call` for a [`Request`] type.
+    /// Async [`Self::call_blocking`].
     ///
     /// # Errors
     ///
-    /// Returns [`CallError`] on timeout, `noproc`, server exit, or codec failure.
+    /// Returns [`CallError`] as [`Self::call_blocking`] does.
     pub async fn call<R>(
         &self,
-        target: impl Into<CoreDest>,
+        to: impl IntoNodeDest,
         req: R,
         timeout: Duration,
     ) -> Result<R::Reply, CallError>
@@ -3982,9 +4005,9 @@ impl Node {
         R: Request + Send + 'static,
         R::Reply: Send + 'static,
     {
-        let dst = target.into();
         let node = self.clone();
-        tokio::task::spawn_blocking(move || node.core.call_blocking(dst, &req, timeout))
+        let to = to.into_node_dest();
+        tokio::task::spawn_blocking(move || node.call_blocking(to, req, timeout))
             .await
             .map_err(|_| CallError::VmStopped)?
     }

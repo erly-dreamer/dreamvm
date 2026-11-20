@@ -58,7 +58,7 @@ use crate::core_host::gen_server::{
     encode_nif_on_owner,
 };
 use crate::core_host::native_pool::NativeActorPool;
-use crate::errors::CallError;
+use crate::errors::{CallError, SendError, WaitError};
 
 /// Encodes any `dreamvm_nif::core_codec::BeamEncode` value into an actor-transferable
 /// [`DetachedTerm`].
@@ -139,20 +139,6 @@ pub enum CoreShutdownOutcome {
     Drained,
     /// Drain deadline elapsed before all actors exited; workers were joined cleanly.
     TimedOut,
-}
-
-/// Errors produced by [`CoreNode::send`] and home `send` operations.
-#[derive(Clone, PartialEq, Eq, Debug, thiserror::Error)]
-pub enum CoreSendError {
-    /// Target VM has already stopped.
-    #[error("VM is stopped")]
-    VmStopped,
-    /// Target registered name or PID is not alive on this node.
-    #[error("destination process is not alive (noproc)")]
-    NoProc,
-    /// Value failed `BeamEncode`.
-    #[error("encode error: {0}")]
-    Encode(CoreEncodeError),
 }
 
 /// Errors produced by [`CoreAsyncCtx::recv_timeout`] and [`CoreThreadCtx::recv`].
@@ -331,12 +317,12 @@ impl CoreProcessHandle {
     }
 
     /// Sends a typed `BeamEncode` message to this process.
-    pub fn send<M: NifBeamEncode>(&self, msg: &M) -> Result<(), CoreSendError> {
+    pub fn send<M: NifBeamEncode>(&self, msg: &M) -> Result<(), SendError> {
         self.node.send(self.raw_pid, msg)
     }
 
     /// Sends an OTP `$gen_cast` (`{'$gen_cast', Msg}`) to this process.
-    pub fn cast<M: NifBeamEncode>(&self, msg: &M) -> Result<(), CoreSendError> {
+    pub fn cast<M: NifBeamEncode>(&self, msg: &M) -> Result<(), SendError> {
         self.node.cast(self.raw_pid, msg)
     }
 
@@ -811,6 +797,18 @@ impl CoreNodeInner {
         }
     }
 
+    /// The process a send to `dst` reaches: `None` for a dead pid, whose
+    /// message OTP drops, and [`SendError::NotRegistered`] for an unregistered name.
+    pub(crate) fn send_target(&self, dst: &CoreDest) -> Result<Option<RawWord>, SendError> {
+        match (self.resolve_dest(dst), dst) {
+            (Some(target), _) => Ok(Some(target)),
+            (None, CoreDest::Named(name)) => Err(SendError::NotRegistered {
+                name: Atom::from_utf8(name.as_bytes()).unwrap_or_else(|_| Atom::known("undefined")),
+            }),
+            (None, _) => Ok(None),
+        }
+    }
+
     /// `term` as an [`OwnedTerm`] bound to this VM's tables.
     pub(crate) fn owned_term(&self, term: &DetachedTerm) -> OwnedTerm {
         detached_term_to_slab(term).map_or_else(
@@ -856,22 +854,19 @@ impl CoreNodeInner {
         &self,
         target: RawWord,
         payload: DetachedTerm,
-    ) -> Result<(), CoreSendError> {
+    ) -> Result<(), SendError> {
         if self.stopped.load(Ordering::Acquire) {
-            return Err(CoreSendError::VmStopped);
+            return Err(SendError::VmStopped);
         }
-        let ok = self.dir.send_signal(
+        // As in OTP, a message to a dead pid is dropped.
+        let _ = self.dir.send_signal(
             target,
             dreamvm_core_actor::SignalEnvelope::Message {
                 from: RawWord::nil(),
                 payload,
             },
         );
-        if ok {
-            Ok(())
-        } else {
-            Err(CoreSendError::NoProc)
-        }
+        Ok(())
     }
 }
 
@@ -1005,13 +1000,13 @@ impl CoreAsyncCtx {
         &self,
         target: impl Into<CoreDest>,
         msg: &M,
-    ) -> Result<(), CoreSendError> {
+    ) -> Result<(), SendError> {
         let dst = target.into();
-        let Some(target_raw) = self.inner.resolve_dest(&dst) else {
-            return Err(CoreSendError::NoProc);
+        let Some(target_raw) = self.inner.send_target(&dst)? else {
+            return Ok(());
         };
         let payload = encode_to_detached(msg, &self.inner.atoms, Some(&self.inner.resources))
-            .map_err(CoreSendError::Encode)?;
+            .map_err(SendError::Encode)?;
         self.handle.send(target_raw, payload);
         Ok(())
     }
@@ -1265,10 +1260,10 @@ impl CoreThreadCtx<'_> {
         &mut self,
         target: impl Into<CoreDest>,
         msg: &M,
-    ) -> Result<(), CoreSendError> {
+    ) -> Result<(), SendError> {
         let dst = target.into();
-        let Some(target_raw) = self.inner.resolve_dest(&dst) else {
-            return Err(CoreSendError::NoProc);
+        let Some(target_raw) = self.inner.send_target(&dst)? else {
+            return Ok(());
         };
         let root = encode_nif_on_owner(
             msg,
@@ -1276,7 +1271,7 @@ impl CoreThreadCtx<'_> {
             &self.inner.atoms,
             Some(&self.inner.resources),
         )
-        .map_err(CoreSendError::Encode)?;
+        .map_err(SendError::Encode)?;
         let det = DetachedTerm::from_owner(&mut self.raw_ctx.local_heap, root);
         self.raw_ctx.send(target_raw, det);
         Ok(())
@@ -2643,10 +2638,10 @@ impl<'scope, 'ctx> CoreScopedCtx<'scope, 'ctx> {
         &mut self,
         target: impl Into<CoreDest>,
         msg: &M,
-    ) -> Result<(), CoreSendError> {
+    ) -> Result<(), SendError> {
         let dst = target.into();
-        let Some(target_raw) = self.inner.resolve_dest(&dst) else {
-            return Err(CoreSendError::NoProc);
+        let Some(target_raw) = self.inner.send_target(&dst)? else {
+            return Ok(());
         };
         let w = encode_nif_on_owner(
             msg,
@@ -2654,7 +2649,7 @@ impl<'scope, 'ctx> CoreScopedCtx<'scope, 'ctx> {
             &self.inner.atoms,
             Some(&self.inner.resources),
         )
-        .map_err(CoreSendError::Encode)?;
+        .map_err(SendError::Encode)?;
         let det = DetachedTerm::from_owner(&mut self.raw_ctx.heap, w);
         self.raw_ctx.send(target_raw, det);
         Ok(())
@@ -3039,7 +3034,7 @@ impl CoreNode {
         &self,
         target: RawWord,
         payload: DetachedTerm,
-    ) -> Result<(), CoreSendError> {
+    ) -> Result<(), SendError> {
         self.inner.send_detached(target, payload)
     }
 
@@ -3060,16 +3055,16 @@ impl CoreNode {
         &self,
         target: impl Into<CoreDest>,
         msg: &M,
-    ) -> Result<(), CoreSendError> {
+    ) -> Result<(), SendError> {
         if self.inner.stopped.load(Ordering::Acquire) {
-            return Err(CoreSendError::VmStopped);
+            return Err(SendError::VmStopped);
         }
         let dst = target.into();
-        let Some(target_raw) = self.inner.resolve_dest(&dst) else {
-            return Err(CoreSendError::NoProc);
+        let Some(target_raw) = self.inner.send_target(&dst)? else {
+            return Ok(());
         };
         let payload = encode_to_detached(msg, &self.inner.atoms, Some(&self.inner.resources))
-            .map_err(CoreSendError::Encode)?;
+            .map_err(SendError::Encode)?;
         self.inner.send_detached(target_raw, payload)
     }
 
@@ -3078,13 +3073,13 @@ impl CoreNode {
         &self,
         target: impl Into<CoreDest>,
         msg: &M,
-    ) -> Result<(), CoreSendError> {
+    ) -> Result<(), SendError> {
         if self.inner.stopped.load(Ordering::Acquire) {
-            return Err(CoreSendError::VmStopped);
+            return Err(SendError::VmStopped);
         }
         let dst = target.into();
-        let Some(target_raw) = self.inner.resolve_dest(&dst) else {
-            return Err(CoreSendError::NoProc);
+        let Some(target_raw) = self.inner.send_target(&dst)? else {
+            return Ok(());
         };
         let mut temp = RegionOwner::with_capacity(16, 8);
         let msg_w = encode_nif_on_owner(
@@ -3093,7 +3088,7 @@ impl CoreNode {
             &self.inner.atoms,
             Some(&self.inner.resources),
         )
-        .map_err(CoreSendError::Encode)?;
+        .map_err(SendError::Encode)?;
         let cast_atom = self.inner.atoms.intern("$gen_cast");
         ensure_proc_vec_space(&mut temp.young, temp.young_top, 3);
         let idx = temp.young_top;
@@ -3113,9 +3108,9 @@ impl CoreNode {
         &self,
         deferred: CoreDeferredReply,
         reply: &R,
-    ) -> Result<(), CoreSendError> {
+    ) -> Result<(), SendError> {
         if self.inner.stopped.load(Ordering::Acquire) {
-            return Err(CoreSendError::VmStopped);
+            return Err(SendError::VmStopped);
         }
         let mut temp = RegionOwner::with_capacity(16, 8);
         let reply_w = encode_nif_on_owner(
@@ -3124,7 +3119,7 @@ impl CoreNode {
             &self.inner.atoms,
             Some(&self.inner.resources),
         )
-        .map_err(CoreSendError::Encode)?;
+        .map_err(SendError::Encode)?;
         let tag_w = if let Some(ref_id) = deferred.from.tag_ref_id {
             alloc_local_ref_on_owner(&mut temp, ref_id)
         } else {
@@ -3649,34 +3644,38 @@ impl CoreNode {
             .map_err(|_| CallError::VmStopped)?
     }
 
-    /// Waits for `raw_pid` to exit up to `timeout`, returning `(reason_atom, reason_slab)`.
-    /// If `raw_pid` is already dead when monitored, returns `("noproc", slab(:noproc))`.
+    /// Waits for `raw_pid` to exit, up to `timeout` when one is given, and
+    /// returns its exit reason; `noproc` when it is already gone.
     pub fn wait_raw_blocking(
         &self,
         raw_pid: RawWord,
-        timeout: Duration,
-    ) -> Result<(Option<String>, DetachedTermSlab), CallError> {
+        timeout: Option<Duration>,
+    ) -> Result<OwnedTerm, WaitError> {
         self.with_process(|ctx| {
             let mon_ref = ctx.monitor(raw_pid);
-            let deadline = Instant::now() + timeout;
+            let deadline = timeout.map(|timeout| Instant::now() + timeout);
             loop {
-                let rem = deadline.saturating_duration_since(Instant::now());
-                if rem.is_zero() {
-                    return Err(CallError::Timeout);
+                // Without a deadline, wake periodically to notice a VM stop.
+                let slice = deadline.map_or(Duration::from_millis(250), |deadline| {
+                    deadline.saturating_duration_since(Instant::now())
+                });
+                if slice.is_zero() {
+                    return Err(WaitError::Timeout);
                 }
-                let Some(msg_det) = ctx.raw_ctx.recv_timeout(rem) else {
-                    return Err(CallError::Timeout);
+                let Some(msg_det) = ctx.raw_ctx.recv_timeout(slice) else {
+                    if self.inner.stopped.load(Ordering::Acquire) {
+                        return Err(WaitError::VmStopped);
+                    }
+                    continue;
                 };
-                if let Some(SyncCallMatch::Down(reason_det)) =
+                if let Some(SyncCallMatch::Down(reason)) =
                     match_sync_call_msg(&mut ctx.raw_ctx.heap, &msg_det, u64::MAX, mon_ref)
                 {
-                    let reason_atom = reason_det.as_atom().and_then(|id| self.inner.atom_name(id));
-                    let slab = detached_term_to_slab(&reason_det).ok_or(CallError::VmStopped)?;
-                    return Ok((reason_atom, slab));
+                    return Ok(self.inner.owned_term(&reason));
                 }
             }
         })
-        .map_err(|_| CallError::VmStopped)?
+        .map_err(|_| WaitError::VmStopped)?
     }
 
     /// Evaluates pre-encoded `DetachedTermSlab` arguments on an isolated `.beam` runner actor.

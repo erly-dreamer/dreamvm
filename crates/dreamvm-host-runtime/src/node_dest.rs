@@ -1,0 +1,215 @@
+//! Where [`Node`] calls, sends, and casts go.
+//!
+//! A [`NodeDest`] names a process the way OTP's `gen_server:call/2` does: a
+//! process handle, a locally registered name, `{Name, Node}`, `{global, Name}`,
+//! or `{via, Module, Name}`. `global` and `via` resolve through
+//! `Module:whereis_name/1` on each use, like `gen:call/4`.
+
+use std::time::Duration;
+
+use dreamvm_nif::core_codec::OwnedTerm;
+use erly_symbols::{Atom, NodeName, Pid};
+
+use crate::core_host::CoreDest;
+use crate::errors::{CallError, NodeDestError, ResolveError, SendError};
+use crate::sdk::{Node, ProcessHandle, SupervisorHandle};
+
+/// A call, send, or cast destination.
+#[derive(Clone, Debug)]
+pub struct NodeDest(Repr);
+
+#[derive(Clone, Debug)]
+enum Repr {
+    Process(ProcessHandle),
+    LocalName(Atom),
+    NameOnNode(Atom, NodeName),
+    Global(OwnedTerm),
+    Via(Atom, OwnedTerm),
+}
+
+impl NodeDest {
+    /// The process behind `handle`.
+    #[must_use]
+    pub const fn process(handle: ProcessHandle) -> Self {
+        Self(Repr::Process(handle))
+    }
+
+    /// A locally registered name (`Name`).
+    #[must_use]
+    pub const fn local_name(name: Atom) -> Self {
+        Self(Repr::LocalName(name))
+    }
+
+    /// A name registered on `node` (`{Name, Node}`).
+    #[must_use]
+    pub const fn name_on_node(name: Atom, node: NodeName) -> Self {
+        Self(Repr::NameOnNode(name, node))
+    }
+
+    /// A `global` registry name (`{global, Name}`).
+    #[must_use]
+    pub const fn global(name: OwnedTerm) -> Self {
+        Self(Repr::Global(name))
+    }
+
+    /// A name in a `via` registry module (`{via, Module, Name}`).
+    #[must_use]
+    pub const fn via(module: Atom, name: OwnedTerm) -> Self {
+        Self(Repr::Via(module, name))
+    }
+
+    /// The process handle, for a process destination.
+    #[must_use]
+    pub const fn as_process(&self) -> Option<&ProcessHandle> {
+        match &self.0 {
+            Repr::Process(handle) => Some(handle),
+            _ => None,
+        }
+    }
+
+    /// The local name, for a locally registered destination.
+    #[must_use]
+    pub const fn as_local_name(&self) -> Option<&Atom> {
+        match &self.0 {
+            Repr::LocalName(name) => Some(name),
+            _ => None,
+        }
+    }
+
+    /// Resolves this destination for `node`, evaluating `whereis_name/1` for
+    /// `global` and `via` within `timeout`.
+    pub(crate) fn resolve(&self, node: &Node, timeout: Duration) -> Result<CoreDest, DestError> {
+        match &self.0 {
+            Repr::Process(handle) => {
+                if std::sync::Arc::ptr_eq(&handle.node.core.inner, &node.core.inner) {
+                    Ok(CoreDest::RawPid(handle.core.raw_pid()))
+                } else {
+                    Err(DestError::Destination(
+                        NodeDestError::ForeignProcessHandle {
+                            pid: handle.pid().clone(),
+                        },
+                    ))
+                }
+            }
+            Repr::LocalName(name) => Ok(CoreDest::Named(name.as_str().to_owned())),
+            Repr::NameOnNode(name, on) => {
+                if on.as_atom() == &node.core.inner.node_atom {
+                    Ok(CoreDest::Named(name.as_str().to_owned()))
+                } else {
+                    Err(DestError::Destination(NodeDestError::RemoteUnsupported {
+                        name: name.clone(),
+                        node: on.clone(),
+                    }))
+                }
+            }
+            Repr::Global(name) => whereis(node, &Atom::known("global"), name, timeout),
+            Repr::Via(module, name) => whereis(node, module, name, timeout),
+        }
+    }
+}
+
+/// `Module:whereis_name(Name)`: the pid, or [`ResolveError::NotPid`].
+fn whereis(
+    node: &Node,
+    module: &Atom,
+    name: &OwnedTerm,
+    timeout: Duration,
+) -> Result<CoreDest, DestError> {
+    let returned: OwnedTerm = node
+        .eval_blocking(
+            module.as_str(),
+            "whereis_name",
+            std::slice::from_ref(name),
+            timeout,
+        )
+        .map_err(|source| {
+            DestError::Resolve(ResolveError::Eval {
+                module: module.clone(),
+                source: Box::new(source),
+            })
+        })?;
+    match returned.decode::<Pid>() {
+        Ok(pid) => Ok(CoreDest::Pid(pid)),
+        Err(_) => Err(DestError::Resolve(ResolveError::NotPid {
+            module: module.clone(),
+            returned,
+        })),
+    }
+}
+
+/// A destination failure, before it becomes a [`CallError`] or [`SendError`].
+pub(crate) enum DestError {
+    Resolve(ResolveError),
+    Destination(NodeDestError),
+}
+
+impl From<DestError> for CallError {
+    fn from(error: DestError) -> Self {
+        match error {
+            DestError::Resolve(e) => Self::Resolve(e),
+            DestError::Destination(e) => Self::Destination(e),
+        }
+    }
+}
+
+impl From<DestError> for SendError {
+    fn from(error: DestError) -> Self {
+        match error {
+            DestError::Resolve(e) => Self::Resolve(e),
+            DestError::Destination(e) => Self::Destination(e),
+        }
+    }
+}
+
+/// Converts a value into a [`NodeDest`].
+pub trait IntoNodeDest {
+    /// The destination.
+    fn into_node_dest(self) -> NodeDest;
+}
+
+impl IntoNodeDest for NodeDest {
+    fn into_node_dest(self) -> NodeDest {
+        self
+    }
+}
+
+impl IntoNodeDest for ProcessHandle {
+    fn into_node_dest(self) -> NodeDest {
+        NodeDest::process(self)
+    }
+}
+
+impl IntoNodeDest for SupervisorHandle {
+    fn into_node_dest(self) -> NodeDest {
+        NodeDest::process(self.process().clone())
+    }
+}
+
+impl IntoNodeDest for Atom {
+    fn into_node_dest(self) -> NodeDest {
+        NodeDest::local_name(self)
+    }
+}
+
+/// A locally registered name.
+///
+/// # Panics
+///
+/// Panics when the name is longer than an atom allows, like [`Atom::known`].
+impl IntoNodeDest for &str {
+    fn into_node_dest(self) -> NodeDest {
+        NodeDest::local_name(Atom::known(self))
+    }
+}
+
+impl IntoNodeDest for (Atom, NodeName) {
+    fn into_node_dest(self) -> NodeDest {
+        NodeDest::name_on_node(self.0, self.1)
+    }
+}
+
+impl<T: IntoNodeDest + Clone> IntoNodeDest for &T {
+    fn into_node_dest(self) -> NodeDest {
+        self.clone().into_node_dest()
+    }
+}

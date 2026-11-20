@@ -22,9 +22,8 @@ pub use homes::{AttachedVm, CoreSimVm};
 pub use homes::{
     CoreApplyError, CoreAsyncCtx, CoreBootError, CoreBoundaryOutcome, CoreCallFuture, CoreDest,
     CoreFiberCoroutine, CoreFiberCtx, CoreFiberStep, CoreNode, CoreProcessHandle, CoreProcessSpec,
-    CoreRecvTimeoutError, CoreRegisterError, CoreScopedCtx, CoreSendError, CoreShutdownOutcome,
-    CoreSpawnError, CoreThreadCtx, CoreVm, CoreVmBuilder, CoreVmConfig, decode_from_detached,
-    encode_to_detached,
+    CoreRecvTimeoutError, CoreRegisterError, CoreScopedCtx, CoreShutdownOutcome, CoreSpawnError,
+    CoreThreadCtx, CoreVm, CoreVmBuilder, CoreVmConfig, decode_from_detached, encode_to_detached,
 };
 pub use native_pool::{NativeActorPool, NativeCompletedRecord};
 #[cfg(feature = "beam")]
