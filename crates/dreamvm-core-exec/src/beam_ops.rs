@@ -3032,15 +3032,39 @@ fn exec_call_fun_impl<'code>(
                 payload: dreamvm_core_code::pack_autoload_trap_payload(mod_atom),
             });
         }
-        // A fun naming `erlang:apply/2,3` runs `erlang.erl`'s wrapper, whose own `apply`
-        // charges a reduction. Only OTP's `apply` instruction unwraps `erlang:apply/3` for
-        // free (`apply` in `beam_common.c`).
-        if env
-            .atoms
-            .is_some_and(|atoms| mod_atom == ATOM_ERLANG && atoms.eq_str(fun_atom, "apply"))
+        // A fun naming `erlang:apply/2,3` runs `erlang.erl`'s wrapper as ordinary code,
+        // as in OTP: the call costs a reduction and the wrapper's frame is on the stack
+        // when its `erlang:apply` call fails. Only OTP's `apply` instruction unwraps
+        // `erlang:apply/3` without it (`apply` in `beam_common.c`).
+        if mod_atom == ATOM_ERLANG
             && matches!(call_arity, 2 | 3)
+            && env
+                .atoms
+                .is_some_and(|atoms| atoms.eq_str(fun_atom, "apply"))
+            && let Some(cs) = env.code_server
+            && let Some((wrapper_id, entry_pc)) = cs.resolve_export(mod_atom, fun_atom, call_arity)
+            && let Some(wrapper) = cs.get_by_id(wrapper_id)
         {
+            if let Some(drop_w) = tail_dealloc {
+                let keep = env.saved_words.len().saturating_sub(drop_w);
+                env.saved_words.truncate(keep);
+                is_tail = true;
+            }
+            if !is_tail {
+                env.call_frames.push(CallFrame {
+                    caller_mod_id: *env.active_mod_id,
+                    ret_pc: (pc + 1) as u32,
+                    saved_base: env.saved_words.len() as u32,
+                    ret_dst: CALL_FRAME_BEAM_MARKER,
+                    saved_count: 0,
+                });
+            }
+            if wrapper_id != *env.active_mod_id {
+                env.enter_module(wrapper);
+                *env.active_mod_id = wrapper_id;
+            }
             *reds = reds.saturating_sub(1);
+            return Ok(Some(entry_pc as usize));
         }
         let saved_n = (call_arity as usize).max(4);
         let prev_regs = ArgRegs::copy_of(&env.regs[..saved_n]);
