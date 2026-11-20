@@ -2184,8 +2184,13 @@ impl CodeServer {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .is_some();
+        // As OTP's `error_handler` loads on any call to a module without current code, a
+        // module whose entry survives `delete_module/1` is a candidate again.
         has_loader
-            && !self.slots.contains_key(&mod_atom)
+            && self
+                .slots
+                .get(&mod_atom)
+                .is_none_or(|slot| slot.curr.is_none() && slot.pending.is_none())
             && !self
                 .failed_autoloads
                 .read()
@@ -2681,6 +2686,18 @@ impl CodeServer {
             .slots
             .iter()
             .filter_map(|(&atom, slot)| slot.curr.as_ref().map(|_| atom))
+            .collect();
+        out.sort_unstable();
+        out
+    }
+
+    /// Modules with current or old code, as `erlang:loaded/0` lists them (`beam_bif_load.c`).
+    pub fn modules_with_code(&self) -> Vec<u32> {
+        let mut out: Vec<u32> = self
+            .slots
+            .iter()
+            .filter(|(_, slot)| slot.curr.is_some() || slot.old.is_some())
+            .map(|(&atom, _)| atom)
             .collect();
         out.sort_unstable();
         out

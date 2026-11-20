@@ -7071,7 +7071,7 @@ fn eval_erlang_loaded(env: &mut InterpTurnEnv<'_, '_>) -> RawWord {
     };
     let mut mod_atoms: Vec<u32> = env
         .code_server
-        .map_or_else(|| vec![env.module.name_atom], |cs| cs.loaded_module_atoms());
+        .map_or_else(|| vec![env.module.name_atom], |cs| cs.modules_with_code());
     for &pre in dreamvm_core_code::OTP_PRELOADED_MODULES {
         let a = atoms.intern(pre);
         if !mod_atoms.contains(&a) {
@@ -9415,6 +9415,23 @@ fn eval_finish_loading_bif(
         let dup_tag = RawWord::atom(atoms.intern("duplicated"));
         let list_restored = env.saved_words.pop().unwrap_or(RawWord::nil());
         return Ok(alloc_tuple_gc(env, &[dup_tag, list_restored]));
+    }
+
+    // `finish_loading_1`: a module that has both current and old code must be purged first.
+    let not_purged: Vec<u32> = entries
+        .iter()
+        .map(|&(_, mod_a, _, _, _)| mod_a)
+        .filter(|&mod_a| cs.active_id_of(mod_a).is_some() && cs.old_id_of(mod_a).is_some())
+        .collect();
+    if !not_purged.is_empty() {
+        let mut list = RawWord::nil();
+        for a in not_purged.into_iter().rev() {
+            list = alloc_cons_gc(env, RawWord::atom(a), list);
+        }
+        env.saved_words.push(list);
+        let tag = RawWord::atom(atoms.intern("not_purged"));
+        let list_restored = env.saved_words.pop().unwrap_or(RawWord::nil());
+        return Ok(alloc_tuple_gc(env, &[tag, list_restored]));
     }
 
     let mut last_enqueued_mod: Option<u32> = None;
