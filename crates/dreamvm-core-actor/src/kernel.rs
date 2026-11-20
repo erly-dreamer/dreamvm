@@ -15,12 +15,13 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize,
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
+use dreamvm_core_heap::cold_resources::{ColdRef, cold_handle_key};
 use dreamvm_core_heap::region::ensure_proc_vec_space;
 use dreamvm_core_heap::{
     OriginAlloc, ProcWordVec, Processes, RegionOwner, TrackedBinBox, decode_header_layout,
 };
 use dreamvm_core_word::{
-    ATOM_BADARG, ATOM_DOWN, ATOM_EXIT_UPPER, ATOM_NORMAL, ATOM_PORT, ATOM_PROCESS, AtomTable,
+    ATOM_BADARG, ATOM_DOWN, ATOM_EXIT_UPPER, ATOM_NORMAL, ATOM_PROCESS, AtomTable, HDR_COLD_HANDLE,
     HDR_LOCAL_REF, HDR_SUBTAG_MASK, HDR_TUPLE, RawWord, SPACE_DETACHED, SPACE_LITERAL, SPACE_OLD,
     SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_OVERFLOW, TAG_TUPLE,
 };
@@ -141,11 +142,15 @@ pub fn alloc_local_ref_on_owner(owner: &mut RegionOwner, ref_id: u64) -> RawWord
 // ============================================================================
 
 pub type ProcBinVec = Vec<Arc<TrackedBinBox>, OriginAlloc<Processes>>;
+/// Custody of the cold handles a message slab carries, one per distinct handle.
+pub type ProcColdVec = Vec<ColdRef, OriginAlloc<Processes>>;
 
 /// Self-contained heap-independent term packet accounted under `OriginAlloc<Processes>`.
 pub struct ProcessSlab {
     pub words: ProcWordVec,
     pub shared_bins: ProcBinVec,
+    /// Keeps the slab's cold handles alive in flight; delivery moves them into the receiver.
+    pub cold_refs: ProcColdVec,
     pub root: RawWord,
 }
 
@@ -158,9 +163,13 @@ impl Clone for ProcessSlab {
         for b in &self.shared_bins {
             shared_bins.push(Arc::clone(b));
         }
+        let mut cold_refs: ProcColdVec =
+            Vec::with_capacity_in(self.cold_refs.len(), OriginAlloc::new());
+        cold_refs.extend(self.cold_refs.iter().cloned());
         Self {
             words,
             shared_bins,
+            cold_refs,
             root: self.root,
         }
     }
@@ -232,6 +241,7 @@ impl DetachedTerm {
                 let hdr = read_owner_word(src, word, 0);
                 if let Some(layout) = decode_header_layout(hdr.0)
                     && !layout.marks_refc_bin
+                    && (hdr.0 & HDR_SUBTAG_MASK) != HDR_COLD_HANDLE
                     && layout.total_words <= 4
                 {
                     let mut all_imm = true;
@@ -260,16 +270,26 @@ impl DetachedTerm {
 
         let mut words: ProcWordVec = Vec::with_capacity_in(16, OriginAlloc::new());
         let mut shared_bins: ProcBinVec = Vec::new_in(OriginAlloc::new());
+        let mut cold_refs: ProcColdVec = Vec::new_in(OriginAlloc::new());
         let mut memo: HashMap<u64, RawWord> = HashMap::new();
-        let root = copy_owner_to_slab_rec(src, word, &mut words, &mut shared_bins, &mut memo);
+        let root = copy_owner_to_slab_rec(
+            src,
+            word,
+            &mut words,
+            &mut shared_bins,
+            &mut cold_refs,
+            &mut memo,
+        );
         Self::Slab(ProcessSlab {
             words,
             shared_bins,
+            cold_refs,
             root,
         })
     }
 
     /// Materializes `self` onto `dst.young`, returning the relocated `RawWord` on `dst`.
+    /// `dst` takes its own custody of any cold handle; see [`Self::materialize_owned`].
     pub fn materialize_into(&self, dst: &mut RegionOwner) -> RawWord {
         match self {
             Self::Immediate(w) => *w,
@@ -283,8 +303,27 @@ impl DetachedTerm {
             }
             Self::Slab(slab) => {
                 let mut memo: HashMap<u64, RawWord> = HashMap::new();
+                for cold in &slab.cold_refs {
+                    dst.cold.insert_clone(cold);
+                }
                 copy_slab_to_owner_rec(dst, slab, slab.root, &mut memo)
             }
+        }
+    }
+
+    /// Delivers `self` onto `dst.young` like [`Self::materialize_into`], moving the slab's
+    /// cold-handle custody into `dst` instead of cloning it.
+    pub fn materialize_owned(self, dst: &mut RegionOwner) -> RawWord {
+        match self {
+            Self::Slab(slab) => {
+                let mut memo: HashMap<u64, RawWord> = HashMap::new();
+                let root = copy_slab_to_owner_rec(dst, &slab, slab.root, &mut memo);
+                for cold in slab.cold_refs {
+                    dst.cold.insert(cold);
+                }
+                root
+            }
+            other => other.materialize_into(dst),
         }
     }
 }
@@ -314,6 +353,7 @@ fn copy_owner_to_slab_rec(
     word: RawWord,
     words: &mut ProcWordVec,
     shared_bins: &mut ProcBinVec,
+    cold_refs: &mut ProcColdVec,
     memo: &mut HashMap<u64, RawWord>,
 ) -> RawWord {
     if !word.is_direct_ptr() {
@@ -329,11 +369,11 @@ fn copy_owner_to_slab_rec(
         while cur.is_direct_ptr() && cur.tag() == TAG_CONS && !memo.contains_key(&cur.0) {
             let h = read_owner_word(src, cur, 0);
             let t = read_owner_word(src, cur, 1);
-            let h2 = copy_owner_to_slab_rec(src, h, words, shared_bins, memo);
+            let h2 = copy_owner_to_slab_rec(src, h, words, shared_bins, cold_refs, memo);
             spine.push((cur, h2));
             cur = t;
         }
-        let mut acc = copy_owner_to_slab_rec(src, cur, words, shared_bins, memo);
+        let mut acc = copy_owner_to_slab_rec(src, cur, words, shared_bins, cold_refs, memo);
         for (orig_w, h2) in spine.into_iter().rev() {
             let dst_idx = words.len();
             words.push(h2);
@@ -363,11 +403,27 @@ fn copy_owner_to_slab_rec(
         return out;
     }
 
+    if layout.total_words == 2
+        && let Some((slot, generation)) = cold_handle_key(&[hdr, read_owner_word(src, word, 1)])
+    {
+        for cold in src.cold.carriers(slot, generation) {
+            if !cold_refs.iter().any(|c| c.same_custody(cold)) {
+                cold_refs.push(cold.clone());
+            }
+        }
+    }
     let mut staged: ProcWordVec = Vec::with_capacity_in(layout.total_words, OriginAlloc::new());
     for off in 0..layout.total_words {
         let w = read_owner_word(src, word, off);
         if off >= layout.traced_start && off < layout.traced_end {
-            staged.push(copy_owner_to_slab_rec(src, w, words, shared_bins, memo));
+            staged.push(copy_owner_to_slab_rec(
+                src,
+                w,
+                words,
+                shared_bins,
+                cold_refs,
+                memo,
+            ));
         } else {
             staged.push(w);
         }
@@ -3572,7 +3628,7 @@ pub fn fold_signal_into_actor(
 
     match sig {
         SignalEnvelope::Message { payload, .. } => {
-            let msg_word = payload.materialize_into(&mut actor.exec.heap);
+            let msg_word = payload.materialize_owned(&mut actor.exec.heap);
             actor.hot.young_top = actor.exec.heap.young_used() as u32;
             actor.hot.young_limit = actor.exec.heap.young_capacity() as u32;
             actor.exec.mailbox.push_back(msg_word);
@@ -3582,7 +3638,7 @@ pub fn fold_signal_into_actor(
         SignalEnvelope::TracedMessage {
             payload, seq_token, ..
         } => {
-            let msg_word = payload.materialize_into(&mut actor.exec.heap);
+            let msg_word = payload.materialize_owned(&mut actor.exec.heap);
             actor.hot.young_top = actor.exec.heap.young_used() as u32;
             actor.hot.young_limit = actor.exec.heap.young_capacity() as u32;
             actor
@@ -3612,7 +3668,7 @@ pub fn fold_signal_into_actor(
                     },
                 );
             }
-            let msg_word = payload.materialize_into(&mut actor.exec.heap);
+            let msg_word = payload.materialize_owned(&mut actor.exec.heap);
             actor.hot.young_top = actor.exec.heap.young_used() as u32;
             actor.hot.young_limit = actor.exec.heap.young_capacity() as u32;
             if priority_send && (alias_ref & ALIAS_PRIORITY_FLAG) != 0 {

@@ -171,13 +171,16 @@ fn panicking_destructor_and_poison_are_contained_without_aborting_drain() {
         panic_on_drop: false,
     });
 
-    let id1 = r_panic.alloc_in_shared_cold_table(&shared_table);
-    let id2 = r_ok.alloc_in_shared_cold_table(&shared_table);
+    let cold1 = r_panic.alloc_in_shared_cold_table(&shared_table);
+    let cold2 = r_ok.alloc_in_shared_cold_table(&shared_table);
     drop(r_panic);
     drop(r_ok);
 
-    assert!(shared_table.retire_handle(id1));
-    assert!(shared_table.retire_handle(id2));
+    assert!(shared_table.retire_handle(cold1.id()));
+    // Dropping the last custody retires the other slot without an explicit close.
+    drop(cold2);
+    drop(cold1);
+    assert_eq!(shared_table.live_count(), 0);
 
     let stats = drain_shared_cold_finalizers_caught(&shared_table);
     assert_eq!(stats.drained_resources, 2);

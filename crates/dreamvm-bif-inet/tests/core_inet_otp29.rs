@@ -530,6 +530,7 @@ fn core_inet_otp29_select_abort_down_slab_gc_and_wrapper_fidelity() {
     {
         let sink_atoms = Arc::clone(&atoms);
         let sink_dir = Arc::clone(&dir);
+        let sink_table = reg.cold_table().clone();
         reg.set_notification_sink(Some(Arc::new(move |note: CoreSocketNotification| {
             let target = match note {
                 CoreSocketNotification::Select { target_pid, .. }
@@ -538,7 +539,8 @@ fn core_inet_otp29_select_abort_down_slab_gc_and_wrapper_fidelity() {
                 CoreSocketNotification::Registry { .. } => return,
             };
             let mut scratch = RegionOwner::with_capacity(128, 32);
-            let root = build_socket_notification_on_owner(&mut scratch, &sink_atoms, note);
+            let root =
+                build_socket_notification_on_owner(&mut scratch, &sink_atoms, &sink_table, note);
             let payload = DetachedTerm::from_owner(&mut scratch, root);
             assert!(
                 matches!(payload, DetachedTerm::Slab(_)),

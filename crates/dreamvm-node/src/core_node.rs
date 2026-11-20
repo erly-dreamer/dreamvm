@@ -4974,6 +4974,7 @@ fn build_node_lifecycle_term(
         words: slab.words,
         shared_bins,
         root,
+        cold_refs: Vec::new_in(OriginAlloc::new()),
     })
 }
 

@@ -3024,9 +3024,12 @@ pub fn detached_slab_to_term(slab: DetachedEtfSlab, root: RawWord) -> DetachedTe
             None => {}
         }
     }
+    let mut cold_refs = Vec::with_capacity_in(slab.cold_refs.len(), OriginAlloc::new());
+    cold_refs.extend(slab.cold_refs);
     DetachedTerm::Slab(ProcessSlab {
         words: slab.words,
         shared_bins,
+        cold_refs,
         root,
     })
 }

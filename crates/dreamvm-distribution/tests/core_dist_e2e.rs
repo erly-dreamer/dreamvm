@@ -738,8 +738,9 @@ fn otp_etf_wire_payload_decodes_zero_ast_in_core_dist() {
     let atoms = AtomTable::with_bootstrap();
     let nodes = NodeIdentityTable::new();
     let id = VmIdentity::new(&atoms, "dream_dist@localhost", 1);
-    let (slab, used) = decode_etf_v131_to_detached(&bytes, &atoms, &nodes, &id, Default::default())
-        .expect("decode OTP term zero-AST");
+    let (slab, used) =
+        decode_etf_v131_to_detached(&bytes, &atoms, &nodes, &id, None, Default::default())
+            .expect("decode OTP term zero-AST");
     assert_eq!(used, bytes.len());
     let reencoded = encode_etf_v131(
         &slab.as_turn_read(),
@@ -786,7 +787,7 @@ fn detached_slab_origin_alloc_zero_byte_leak_check() {
         .unwrap();
 
     let (slab, _) =
-        decode_etf_v131_to_detached(&wire, &atoms, &nodes, &id, Default::default()).unwrap();
+        decode_etf_v131_to_detached(&wire, &atoms, &nodes, &id, None, Default::default()).unwrap();
     let term = dreamvm_distribution::core_dist::detached_slab_to_term(
         slab,
         RawWord::direct(
@@ -1143,9 +1144,15 @@ fn guardrail_10_remote_external_pid_port_ref_survive_minor_gc_and_promotion() {
     let mut actor_b = make_actor(pid_b);
     let mut wheel_b = LocalTimerWheel::new(1);
 
-    let (src_slab, _) =
-        decode_etf_v131_to_detached(&otp_wire, &atoms_a, &nodes_a, &id_a, Default::default())
-            .expect("decode external pid/port/ref");
+    let (src_slab, _) = decode_etf_v131_to_detached(
+        &otp_wire,
+        &atoms_a,
+        &nodes_a,
+        &id_a,
+        None,
+        Default::default(),
+    )
+    .expect("decode external pid/port/ref");
     let (_, gen_b, lid_b) = pid_b.as_pid().unwrap();
     let mut to_slab = src_slab;
     let to_idx = to_slab.words.len();

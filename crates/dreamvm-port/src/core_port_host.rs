@@ -2055,6 +2055,7 @@ fn deliver_exit_status(
         words,
         shared_bins: Vec::new_in(OriginAlloc::new()),
         root: RawWord::direct(TAG_TUPLE, SPACE_DETACHED, outer_idx),
+        cold_refs: Vec::new_in(OriginAlloc::new()),
     });
     send_from_port(table, trap_host, owner, port, msg);
 }
@@ -2157,6 +2158,7 @@ fn deliver_ram_file_reply(
         words,
         shared_bins,
         root: RawWord::direct(TAG_TUPLE, SPACE_DETACHED, outer_idx),
+        cold_refs: Vec::new_in(OriginAlloc::new()),
     });
     let _ = dir.send_signal(
         owner,
@@ -2190,6 +2192,7 @@ fn deliver_port_data_list(
         words,
         shared_bins: Vec::new_in(OriginAlloc::new()),
         root: RawWord::direct(TAG_TUPLE, SPACE_DETACHED, outer_idx),
+        cold_refs: Vec::new_in(OriginAlloc::new()),
     });
     send_from_port(table, host, owner, port, payload);
 }
@@ -2245,6 +2248,7 @@ fn deliver_port_line_data(
         words,
         shared_bins,
         root: RawWord::direct(TAG_TUPLE, SPACE_DETACHED, outer_idx),
+        cold_refs: Vec::new_in(OriginAlloc::new()),
     });
     send_from_port(table, host, owner, port, payload);
 }

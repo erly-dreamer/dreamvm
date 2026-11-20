@@ -691,7 +691,7 @@ pub fn flush_self_turn_signals(
         }
         match ev {
             KernelTurnEvent::Send { target, payload } if target == self_pid => {
-                let msg_w = payload.materialize_into(env.heap);
+                let msg_w = payload.materialize_owned(env.heap);
                 trace_self_receive(env, kctx, &mut kept, msg_w);
                 env.mailbox.push_back(msg_w);
             }
@@ -700,7 +700,7 @@ pub fn flush_self_turn_signals(
                 payload,
                 seq_token,
             } if target == self_pid => {
-                let msg_w = payload.materialize_into(env.heap);
+                let msg_w = payload.materialize_owned(env.heap);
                 trace_self_receive(env, kctx, &mut kept, msg_w);
                 env.mailbox.push_back_with_seq(msg_w, Some(seq_token));
             }
@@ -1162,7 +1162,7 @@ fn fold_self_alias_signal(
     if !accepted {
         return;
     }
-    let msg_w = payload.materialize_into(env.heap);
+    let msg_w = payload.materialize_owned(env.heap);
     if priority && (alias_ref & ALIAS_PRIORITY_FLAG) != 0 {
         env.mailbox.push_priority_with_seq(
             *env.msg_head,

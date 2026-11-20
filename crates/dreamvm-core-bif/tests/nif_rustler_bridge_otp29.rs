@@ -656,7 +656,7 @@ fn resource_arc_keep_ref_survives_retire_until_both_nif_env_and_owned_env_drop()
     let cold = SharedColdResourceTable::new();
     let dtor_flag = Arc::clone(&dtor_ran);
     let dtor_cnt = Arc::clone(&dtor_count);
-    let (res_id, res_arc) = cold.alloc_resource_arc(
+    let (res_cold, res_arc) = cold.alloc_resource_arc(
         Arc::new(GuardedPayload {
             id: 777,
             tag: "keep-ref",
@@ -689,7 +689,7 @@ fn resource_arc_keep_ref_survives_retire_until_both_nif_env_and_owned_env_drop()
             let saved = owned_env.save(term).unwrap();
 
             // 4. Retire from `ColdResourceTable` while BOTH `NifEnv` and `OwnedEnv` are alive!
-            assert!(cold.retire_handle(res_id));
+            assert!(cold.retire_handle(res_cold.id()));
             let _ = cold.drain_finalizers();
             assert!(
                 !dtor_ran.load(AtomicOrd::SeqCst),

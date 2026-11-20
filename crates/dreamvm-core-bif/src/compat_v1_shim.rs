@@ -701,30 +701,32 @@ struct CompatFrameState<'call> {
 
 impl CompatFrameState<'_> {
     /// Allocates a resource slot holding `arc` and writes its handle into this frame's heap.
-    /// The heap takes custody of a shared-table slot; an unshared table's holder stays in
-    /// the frame.
+    /// The heap takes custody of a shared-table slot. The frame also keeps the holder until it
+    /// ends, so an explicit retire during the call defers the destructor.
     fn alloc_resource_handle<T: Any + Send + Sync + 'static>(
         &mut self,
         arc: Arc<T>,
         dtor: Option<ResourceDtor>,
     ) -> Result<(RawWord, ResourceArc<T>), CompatBuildErr> {
-        match &mut self.resources {
+        let (id, holder, cold) = match &mut self.resources {
             ResourceTableRef::Shared(tbl) => {
                 let (cold, holder) = tbl.alloc_resource_arc(arc, dtor);
-                Ok((alloc_cold_handle_in_heap(&mut self.heap, &cold), holder))
+                (cold.id(), holder, Some(cold))
             }
             ResourceTableRef::BorrowedMut(tbl) => {
                 let (id, holder) = tbl.alloc_resource_arc(arc, dtor);
-                self.retain_resource_arc(id, &holder);
-                Ok((
-                    alloc_untracked_cold_handle_in_heap(&mut self.heap, id),
-                    holder,
-                ))
+                (id, holder, None)
             }
             ResourceTableRef::None | ResourceTableRef::Borrowed(_) => {
-                Err(CompatBuildErr::NoResourceTable)
+                return Err(CompatBuildErr::NoResourceTable);
             }
-        }
+        };
+        self.retain_resource_arc(id, &holder);
+        let raw = match &cold {
+            Some(cold) => alloc_cold_handle_in_heap(&mut self.heap, cold),
+            None => alloc_untracked_cold_handle_in_heap(&mut self.heap, id),
+        };
+        Ok((raw, holder))
     }
 
     fn retain_resource_arc<T: Any + Send + Sync + 'static>(
@@ -2507,8 +2509,8 @@ impl<'call> CompatNativeBuild<'_, 'call> {
     }
 
     /// Embeds an already-allocated [`ResourceArc`] onto the heap, preserving its `ColdHandleId`
-    /// (`=:=` handle identity) while its slot is live. The heap takes custody of a shared-table
-    /// slot; an unshared table's holder stays retained for this call frame's lifetime.
+    /// (`=:=` handle identity) while its slot is live and retaining its `KeepGuard` for this call
+    /// frame's lifetime. The heap takes custody of a shared-table slot.
     pub fn existing_resource<T: Any + Send + Sync + 'static>(
         &mut self,
         res: &ResourceArc<T>,
@@ -2523,6 +2525,7 @@ impl<'call> CompatNativeBuild<'_, 'call> {
                 _ => None,
             });
         if let Some(cold) = cold {
+            st.retain_resource_arc(cold.id(), res);
             let raw = alloc_cold_handle_in_heap(&mut st.heap, &cold);
             return Ok(CompatBuilt(BifVal::from_raw_unchecked_call(raw)));
         }
