@@ -14,9 +14,11 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use dreamvm_core_actor::{
-    ALIAS_REF_FLAG, AsyncHandle, DetachedTerm, FiberCoroutine, FiberCtx, FiberStep, MigrationError,
-    PendingRequest, PidSlotDirectory, ProcessEffect, ScopedProcessCtx, ServiceHomeObj, ThreadCtx,
-    ThreadTierPool, alloc_kernel_ref_id, alloc_local_ref_on_owner,
+    ALIAS_REF_FLAG, AsyncFutureHome, AsyncHandle, DetachedTerm, FiberCoroutine, FiberCtx,
+    FiberStep, MigrationError, PendingRequest, PendingSpawn, PidSlotDirectory, ProcessEffect,
+    ScopedProcessCtx, ServiceHomeObj, SpawnMemOpts, SpawnTarget, ThreadBridge, ThreadCtx,
+    ThreadOutboundEffect, ThreadTierPool, alloc_kernel_ref_id, alloc_local_ref_on_owner,
+    rust_panic_exit_reason,
 };
 use dreamvm_core_bif::nif_rustler_bridge::DetachedTermSlab;
 #[cfg(feature = "beam")]
@@ -51,6 +53,7 @@ use dreamvm_nif::core_codec::{
 };
 use dreamvm_resources::core_resource::{CorePid, CoreResourceOwner, CoreResourceOwnerRegistry};
 use dreamvm_resources::env_store::EnvStore;
+use dreamvm_resources::native_panic::CaughtDispatch;
 use erly_symbols::{Atom, NodeName, Pid as ErlPid, Ref as ErlRef};
 
 use crate::core_host::gen_server::{
@@ -1859,7 +1862,6 @@ struct StackfulFiberDriver {
     cached_owner: Option<(CoreResourceOwner, OwnerDownOnDrop)>,
     coro: PinnedCoroutine,
     inner: Arc<CoreNodeInner>,
-    initial_trap_exit: Option<bool>,
     on_init: Option<FiberInitCallback>,
     unread_stash: VecDeque<DetachedTermSlab>,
     monitored_targets: HashMap<u64, RawWord>,
@@ -2028,27 +2030,6 @@ impl FiberCoroutine for StackfulFiberDriver {
                 pid: cpid,
             };
             self.cached_owner = Some((owner, guard));
-        }
-
-        // Apply initial `.trap_exit(true)` before entering the body on first turn.
-        if let Some(enabled) = self.initial_trap_exit.take()
-            && enabled
-        {
-            if let Some(msg_w) = raw_ctx.next_message.take()
-                && let Some(slab) = raw_word_to_slab_on_owner(raw_ctx.heap, msg_w)
-            {
-                self.unread_stash.push_back(slab);
-            }
-            self.wait_state = StackfulWaitState::PendingTrapExit {
-                next_resume: FiberResume::Start,
-            };
-            let arg = RawWord::atom(ATOM_TRUE);
-            return FiberStep::ApplyBeam {
-                mod_name: "__dreamvm_host".to_owned(),
-                fun_name: "set_trap_exit".to_owned(),
-                args: vec![arg],
-                catch_exceptions: true,
-            };
         }
 
         // Process any newly arrived message on `raw_ctx.next_message`.
@@ -2962,6 +2943,7 @@ enum CoreProcessSpecKind {
 pub struct CoreProcessSpec {
     registered_name: Option<String>,
     initial_link: Option<RawWord>,
+    trap_exit: bool,
     kind: CoreProcessSpecKind,
 }
 
@@ -2975,6 +2957,7 @@ impl CoreProcessSpec {
         Self {
             registered_name: None,
             initial_link: None,
+            trap_exit: false,
             kind: CoreProcessSpecKind::Async(Box::new(move |ctx| {
                 Box::pin(async move {
                     factory(ctx).await;
@@ -2992,6 +2975,7 @@ impl CoreProcessSpec {
         Self {
             registered_name: None,
             initial_link: None,
+            trap_exit: false,
             kind: CoreProcessSpecKind::Thread {
                 body: Box::new(move |ctx| {
                     let atoms = Arc::clone(&ctx.inner.atoms);
@@ -3030,6 +3014,7 @@ impl CoreProcessSpec {
         Self {
             registered_name: None,
             initial_link: None,
+            trap_exit: false,
             kind: CoreProcessSpecKind::Fiber(Box::new(move |inner| {
                 Box::new(CoreFiberAdapter {
                     cached_owner: None,
@@ -3044,16 +3029,15 @@ impl CoreProcessSpec {
     }
 
     /// Builds a straight-line stackful `dreamvm_fiber::Fiber` specification (`ADR 0033`).
-    pub fn stackful_fiber<F>(stack_bytes: usize, trap_exit: bool, body: F) -> Self
+    pub fn stackful_fiber<F>(stack_bytes: usize, body: F) -> Self
     where
         F: FnOnce(&mut dreamvm_fiber::Fiber<'_>) -> Result<(), FiberExit> + Send + 'static,
     {
-        Self::stackful_fiber_with_init(stack_bytes, trap_exit, None, body)
+        Self::stackful_fiber_with_init(stack_bytes, None, body)
     }
 
     pub(crate) fn stackful_fiber_with_init<F>(
         stack_bytes: usize,
-        trap_exit: bool,
         on_init: Option<FiberInitCallback>,
         body: F,
     ) -> Self
@@ -3063,6 +3047,7 @@ impl CoreProcessSpec {
         Self {
             registered_name: None,
             initial_link: None,
+            trap_exit: false,
             kind: CoreProcessSpecKind::Fiber(Box::new(move |inner| {
                 let coro = PinnedCoroutine::from_body(
                     FiberBuild {
@@ -3076,7 +3061,6 @@ impl CoreProcessSpec {
                     cached_owner: None,
                     coro,
                     inner,
-                    initial_trap_exit: trap_exit.then_some(true),
                     on_init,
                     unread_stash: VecDeque::new(),
                     monitored_targets: HashMap::new(),
@@ -3097,6 +3081,13 @@ impl CoreProcessSpec {
     #[must_use]
     pub fn named(mut self, name: impl Into<String>) -> Self {
         self.registered_name = Some(name.into());
+        self
+    }
+
+    /// Starts the process trapping exits, before its body runs.
+    #[must_use]
+    pub const fn trap_exit(mut self, enabled: bool) -> Self {
+        self.trap_exit = enabled;
         self
     }
 }
@@ -3355,185 +3346,54 @@ impl CoreNode {
         if self.inner.stopped.load(Ordering::Acquire) {
             return Err(CoreSpawnError::VmStopped);
         }
-        if let Some(ref name) = spec.registered_name {
-            if name == "undefined" {
-                return Err(CoreSpawnError::NameRegistrationFailed(name.clone()));
-            }
-            if let Some(atom_id) = lookup_atom_existing(&self.inner.atoms, name)
-                && self.inner.dir.whereis_name(atom_id).is_some()
-            {
-                return Err(CoreSpawnError::NameRegistrationFailed(name.clone()));
+        let dir = &self.inner.dir;
+        // OTP checks the process limit before any other spawn resource.
+        let (sched_id, raw_pid, slot_idx) = dir
+            .try_reserve_pid_round_robin()
+            .ok_or(CoreSpawnError::ProcessLimitReached)?;
+        // The name exists before the body runs, as `proc_lib` registers before `init`.
+        if let Some(name) = spec.registered_name {
+            let registered =
+                name != "undefined" && dir.register_name(self.inner.atoms.intern(&name), raw_pid);
+            if !registered {
+                dir.release_pid(raw_pid);
+                return Err(CoreSpawnError::NameRegistrationFailed(name));
             }
         }
 
-        // The pools register the name before the body runs.
-        let name_atom = spec
-            .registered_name
-            .as_deref()
-            .map(|name| self.inner.atoms.intern(name));
-        let raw_pid = match spec.kind {
+        let (target, young_cap, old_cap) = match spec.kind {
             CoreProcessSpecKind::Async(factory) => {
-                let inner_c = Arc::clone(&self.inner);
-                let tokio_handle = self.inner.tokio.clone();
-                match &self.inner.backend {
-                    #[cfg(feature = "beam")]
-                    CorePoolBackend::Beam(mtx) => {
-                        let guard = mtx
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        let Some(pool) = guard.as_ref() else {
-                            return Err(CoreSpawnError::VmStopped);
-                        };
-                        pool.spawn_async_future(name_atom, move |handle| {
-                            let cpid = CorePid::from_raw(handle.self_pid())
-                                .unwrap_or_else(|| CorePid::new(0, 1));
-                            let owner = inner_c.owners.owner_for(cpid);
-                            let drop_guard = OwnerDownOnDrop {
-                                owners: Arc::clone(&inner_c.owners),
-                                pid: cpid,
-                            };
-                            let ctx = CoreAsyncCtx {
-                                handle,
-                                inner: inner_c,
-                                owner,
-                            };
-                            EnterTokio {
-                                handle: tokio_handle,
-                                future: Box::pin(async move {
-                                    let _keep = drop_guard;
-                                    factory(ctx).await
-                                }),
-                            }
-                        })
+                let inner = Arc::clone(&self.inner);
+                let home = AsyncFutureHome::new(raw_pid, move |handle| {
+                    let cpid =
+                        CorePid::from_raw(handle.self_pid()).unwrap_or_else(|| CorePid::new(0, 1));
+                    let owner = inner.owners.owner_for(cpid);
+                    let drop_guard = OwnerDownOnDrop {
+                        owners: Arc::clone(&inner.owners),
+                        pid: cpid,
+                    };
+                    let ctx = CoreAsyncCtx {
+                        handle,
+                        inner,
+                        owner,
+                    };
+                    async move {
+                        let _keep = drop_guard;
+                        factory(ctx).await
                     }
-                    CorePoolBackend::Native(mtx) => {
-                        let guard = mtx
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        let Some(pool) = guard.as_ref() else {
-                            return Err(CoreSpawnError::VmStopped);
-                        };
-                        pool.spawn_async_future(name_atom, move |handle| {
-                            let cpid = CorePid::from_raw(handle.self_pid())
-                                .unwrap_or_else(|| CorePid::new(0, 1));
-                            let owner = inner_c.owners.owner_for(cpid);
-                            let drop_guard = OwnerDownOnDrop {
-                                owners: Arc::clone(&inner_c.owners),
-                                pid: cpid,
-                            };
-                            let ctx = CoreAsyncCtx {
-                                handle,
-                                inner: inner_c,
-                                owner,
-                            };
-                            EnterTokio {
-                                handle: tokio_handle,
-                                future: Box::pin(async move {
-                                    let _keep = drop_guard;
-                                    factory(ctx).await
-                                }),
-                            }
-                        })
-                    }
-                }
+                });
+                (SpawnTarget::RustFuture(Box::new(home)), 256, 256)
             }
             CoreProcessSpecKind::Thread { body, finalizer } => {
-                let inner_c = Arc::clone(&self.inner);
-                let timeout = self.inner.thread_acquire_timeout;
-                match &self.inner.backend {
-                    #[cfg(feature = "beam")]
-                    CorePoolBackend::Beam(mtx) => {
-                        let guard = mtx
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        let Some(pool) = guard.as_ref() else {
-                            return Err(CoreSpawnError::VmStopped);
-                        };
-                        let spawned = pool.spawn_thread(
-                            name_atom,
-                            &self.inner.thread_pool,
-                            timeout,
-                            move |tctx| {
-                                let cpid = CorePid::from_raw(tctx.self_pid())
-                                    .unwrap_or_else(|| CorePid::new(0, 1));
-                                let owner = inner_c.owners.owner_for(cpid);
-                                let _drop_guard = OwnerDownOnDrop {
-                                    owners: Arc::clone(&inner_c.owners),
-                                    pid: cpid,
-                                };
-                                let panic_atom = inner_c.atoms.intern("rust_panic");
-                                let _tokio = inner_c.tokio.enter();
-                                let mut wrapped = CoreThreadCtx {
-                                    raw_ctx: tctx,
-                                    inner: Arc::clone(&inner_c),
-                                    owner,
-                                    unread_stash: VecDeque::new(),
-                                };
-                                let res = catch_unwind(AssertUnwindSafe(|| body(&mut wrapped)));
-                                drop(wrapped);
-                                if let Some(fin) = finalizer {
-                                    let _ = catch_unwind(AssertUnwindSafe(fin));
-                                }
-                                match res {
-                                    Ok(r) => r,
-                                    Err(_) => {
-                                        Err(DetachedTerm::immediate(RawWord::atom(panic_atom)))
-                                    }
-                                }
-                            },
-                        );
-                        spawned.map(|(pid, join, _)| {
-                            self.inner
-                                .thread_joins
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .push(join);
-                            pid
-                        })
-                    }
-                    CorePoolBackend::Native(mtx) => {
-                        let guard = mtx
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        let Some(pool) = guard.as_ref() else {
-                            return Err(CoreSpawnError::VmStopped);
-                        };
-                        let spawned = pool.spawn_thread(
-                            name_atom,
-                            &self.inner.thread_pool,
-                            timeout,
-                            move |tctx| {
-                                let cpid = CorePid::from_raw(tctx.self_pid())
-                                    .unwrap_or_else(|| CorePid::new(0, 1));
-                                let owner = inner_c.owners.owner_for(cpid);
-                                let _drop_guard = OwnerDownOnDrop {
-                                    owners: Arc::clone(&inner_c.owners),
-                                    pid: cpid,
-                                };
-                                let _tokio = inner_c.tokio.enter();
-                                let mut wrapped = CoreThreadCtx {
-                                    raw_ctx: tctx,
-                                    inner: Arc::clone(&inner_c),
-                                    owner,
-                                    unread_stash: VecDeque::new(),
-                                };
-                                body(&mut wrapped)
-                            },
-                            finalizer,
-                        );
-                        spawned.map(|(pid, join, _)| {
-                            self.inner
-                                .thread_joins
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .push(join);
-                            pid
-                        })
+                match self.start_thread_home(raw_pid, body, finalizer) {
+                    Ok(bridge) => (SpawnTarget::RustThread(bridge), 128, 128),
+                    Err(error) => {
+                        dir.release_pid(raw_pid);
+                        return Err(error);
                     }
                 }
             }
             CoreProcessSpecKind::Fiber(coro_builder) => {
-                let coro = coro_builder(Arc::clone(&self.inner));
                 struct BoxedCoro(Box<dyn FiberCoroutine>);
                 impl FiberCoroutine for BoxedCoro {
                     fn resume(&mut self, ctx: &mut FiberCtx<'_>) -> FiberStep {
@@ -3543,42 +3403,35 @@ impl CoreNode {
                         self.0.pinned_roots_mut()
                     }
                 }
-                match &self.inner.backend {
-                    #[cfg(feature = "beam")]
-                    CorePoolBackend::Beam(mtx) => {
-                        let guard = mtx
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        let Some(pool) = guard.as_ref() else {
-                            return Err(CoreSpawnError::VmStopped);
-                        };
-                        pool.spawn_fiber(name_atom, BoxedCoro(coro))
-                    }
-                    CorePoolBackend::Native(mtx) => {
-                        let guard = mtx
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        let Some(pool) = guard.as_ref() else {
-                            return Err(CoreSpawnError::VmStopped);
-                        };
-                        pool.spawn_fiber(name_atom, BoxedCoro(coro))
-                    }
-                }
+                let coro = BoxedCoro(coro_builder(Arc::clone(&self.inner)));
+                (SpawnTarget::RustFiber(Box::new(coro)), 64, 128)
             }
-        }
-        .map_err(|refusal| CoreSpawnError::refused(refusal, spec.registered_name.as_deref()))?;
+        };
+        dir.shards[sched_id as usize].enqueue_spawn(PendingSpawn {
+            pid: raw_pid,
+            slot_idx,
+            target,
+            initial_link: None,
+            initial_monitor: None,
+            young_cap,
+            old_cap,
+            mem_opts: SpawnMemOpts {
+                trap_exit: spec.trap_exit,
+                ..SpawnMemOpts::default()
+            },
+        });
 
         if let Some(parent_raw) = spec.initial_link {
-            let _ = self.inner.dir.send_signal(
+            let _ = dir.send_signal(
                 raw_pid,
                 dreamvm_core_actor::SignalEnvelope::Link { from: parent_raw },
             );
-            if !self.inner.dir.send_signal(
+            if !dir.send_signal(
                 parent_raw,
                 dreamvm_core_actor::SignalEnvelope::Link { from: raw_pid },
             ) {
-                let noproc = DetachedTerm::immediate(RawWord::atom(self.inner.dir.atom_noproc));
-                let _ = self.inner.dir.send_signal(
+                let noproc = DetachedTerm::immediate(RawWord::atom(dir.atom_noproc));
+                let _ = dir.send_signal(
                     raw_pid,
                     dreamvm_core_actor::SignalEnvelope::Exit {
                         from: parent_raw,
@@ -3595,6 +3448,81 @@ impl CoreNode {
             erly_pid: self.inner.raw_to_erly_pid(raw_pid),
             node: self.clone(),
         })
+    }
+
+    /// Admits and starts the OS thread for thread home `pid`, which is reserved
+    /// but not yet installed. The ceiling permit is released only after the
+    /// thread drains idle, so a saturated pool refuses rather than queues.
+    fn start_thread_home(
+        &self,
+        pid: RawWord,
+        body: ThreadBodyFn,
+        finalizer: Option<ThreadFinalizerFn>,
+    ) -> Result<Arc<ThreadBridge>, CoreSpawnError> {
+        let mut permit = self
+            .inner
+            .thread_pool
+            .acquire_timeout(self.inner.thread_acquire_timeout)
+            .ok_or(CoreSpawnError::ThreadPoolExhausted)?;
+        let bridge = Arc::new(ThreadBridge::new());
+        let wake_dir = Arc::clone(&self.inner.dir);
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            let _ = wake_dir.send_signal(pid, dreamvm_core_actor::SignalEnvelope::PollHome);
+        });
+        let inner = Arc::clone(&self.inner);
+        let thread_bridge = Arc::clone(&bridge);
+        let join = std::thread::Builder::new()
+            .name(format!("dream-thread-home-{}", pid.0))
+            .spawn(move || {
+                let mut tctx = ThreadCtx::new(pid, Arc::clone(&thread_bridge), wake);
+                let cpid = CorePid::from_raw(pid).unwrap_or_else(|| CorePid::new(0, 1));
+                let owner_down = OwnerDownOnDrop {
+                    owners: Arc::clone(&inner.owners),
+                    pid: cpid,
+                };
+                let mut ctx = CoreThreadCtx {
+                    raw_ctx: &mut tctx,
+                    inner: Arc::clone(&inner),
+                    owner: inner.owners.owner_for(cpid),
+                    unread_stash: VecDeque::new(),
+                };
+                let ran = catch_unwind(AssertUnwindSafe(|| {
+                    let _caught = CaughtDispatch::new();
+                    body(&mut ctx)
+                }));
+                drop(ctx);
+                let result = ran.unwrap_or_else(|payload| {
+                    Err(rust_panic_exit_reason(
+                        &mut tctx.local_heap,
+                        &inner.atoms,
+                        &*payload,
+                    ))
+                });
+                drop(owner_down);
+                // The thread's heap goes before the permit is released.
+                drop(tctx);
+                if let Some(finalizer) = finalizer {
+                    let _ = catch_unwind(AssertUnwindSafe(finalizer));
+                }
+                thread_bridge.push_from_thread(match result {
+                    Ok(value) => ThreadOutboundEffect::FinishedOk(value),
+                    Err(reason) => ThreadOutboundEffect::FinishedExit(reason),
+                });
+                thread_bridge
+                    .drain_idle_completed
+                    .store(true, Ordering::Release);
+                permit.release_on_drain_idle();
+                let _ = inner
+                    .dir
+                    .send_signal(pid, dreamvm_core_actor::SignalEnvelope::PollHome);
+            })
+            .map_err(|_| CoreSpawnError::ThreadPoolExhausted)?;
+        self.inner
+            .thread_joins
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(join);
+        Ok(bridge)
     }
 
     /// Spawns a [`CoreTypedService`] actor (optionally registered under `name`),

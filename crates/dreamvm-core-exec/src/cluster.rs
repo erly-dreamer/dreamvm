@@ -5076,6 +5076,7 @@ impl SchedulerShard {
         match built {
             Ok(mut actor) => {
                 actor.hot.gates |= self.default_gates.load(Ordering::Relaxed);
+                actor.hot.trap_exit = req.mem_opts.trap_exit;
                 if (actor.hot.gates & gate_bits::FLIGHT_ACTIVE_MASK) != 0 {
                     self.flight_ring.record(
                         self.sched_id,
@@ -6256,6 +6257,8 @@ impl SchedulerShard {
             _ => {}
         }
         let pid = actor.hot.pid;
+        // The name is free before linked processes see the exit.
+        self.dir.unregister_pid(pid);
         let total_reds = actor.hot.total_reds;
         let links = core::mem::replace(&mut actor.exec.links, Vec::new_in(OriginAlloc::new()));
         let monitors =

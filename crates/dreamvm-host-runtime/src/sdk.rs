@@ -1171,7 +1171,7 @@ impl crate::process_effects::EffectHost for AsyncCtx {
 }
 
 type ProcessSpecBuilderFn =
-    Box<dyn FnOnce(Node, usize, bool, InitGate) -> (CoreProcessSpec, bool) + Send + 'static>;
+    Box<dyn FnOnce(Node, usize, InitGate) -> (CoreProcessSpec, bool) + Send + 'static>;
 
 enum ProcessSpecAction {
     Build(ProcessSpecBuilderFn),
@@ -1202,49 +1202,38 @@ impl ProcessSpec<home::AsyncTask> {
             stack_bytes: DEFAULT_STACK_BYTES,
             trap_exit: false,
             init_timeout: None,
-            action: ProcessSpecAction::Build(Box::new(
-                move |node, _stack, trap_exit, init_gate| {
-                    let spec = CoreProcessSpec::async_fn(move |core_ctx| async move {
-                        let exit_ctx = core_ctx.clone();
-                        let panic_guard = InitPanicGuard(init_gate.clone());
-                        if trap_exit {
-                            let _ = exit_ctx
-                                .apply_caught::<bool, RawWord>(
-                                    "__dreamvm_host",
-                                    "set_trap_exit",
-                                    &[true],
-                                )
-                                .await;
+            action: ProcessSpecAction::Build(Box::new(move |node, _stack, init_gate| {
+                let spec = CoreProcessSpec::async_fn(move |core_ctx| async move {
+                    let exit_ctx = core_ctx.clone();
+                    let panic_guard = InitPanicGuard(init_gate.clone());
+                    let ctx = AsyncCtx {
+                        inner: core_ctx,
+                        node: node.clone(),
+                        init_gate: init_gate.clone(),
+                    };
+                    match factory(ctx).await {
+                        Ok(()) => {
+                            init_gate.mark_ready();
+                            core::mem::forget(panic_guard);
                         }
-                        let ctx = AsyncCtx {
-                            inner: core_ctx,
-                            node: node.clone(),
-                            init_gate: init_gate.clone(),
-                        };
-                        match factory(ctx).await {
-                            Ok(()) => {
-                                init_gate.mark_ready();
-                                core::mem::forget(panic_guard);
-                            }
-                            Err(exit) => {
-                                init_gate.mark_failed(exit.clone());
-                                core::mem::forget(panic_guard);
-                                if exit.reason_atom != "normal" {
-                                    let atom_id = node.core.inner.atoms.intern(&exit.reason_atom);
-                                    let _ = exit_ctx
-                                        .apply::<RawWord, RawWord>(
-                                            "__dreamvm_host",
-                                            "raise_exit",
-                                            &[RawWord::atom(atom_id)],
-                                        )
-                                        .await;
-                                }
+                        Err(exit) => {
+                            init_gate.mark_failed(exit.clone());
+                            core::mem::forget(panic_guard);
+                            if exit.reason_atom != "normal" {
+                                let atom_id = node.core.inner.atoms.intern(&exit.reason_atom);
+                                let _ = exit_ctx
+                                    .apply::<RawWord, RawWord>(
+                                        "__dreamvm_host",
+                                        "raise_exit",
+                                        &[RawWord::atom(atom_id)],
+                                    )
+                                    .await;
                             }
                         }
-                    });
-                    (spec, true)
-                },
-            )),
+                    }
+                });
+                (spec, true)
+            })),
             _home: PhantomData,
         }
     }
@@ -1262,26 +1251,24 @@ impl ProcessSpec<home::Thread> {
             stack_bytes: DEFAULT_STACK_BYTES,
             trap_exit: false,
             init_timeout: None,
-            action: ProcessSpecAction::Build(Box::new(
-                move |node, _stack, _trap_exit, init_gate| {
-                    let spec = CoreProcessSpec::thread(move |raw_tctx| {
-                        let panic_guard = InitPanicGuard(init_gate.clone());
-                        let tctx = ThreadCtx {
-                            inner: raw_tctx,
-                            node,
-                            init_gate: init_gate.clone(),
-                        };
-                        let res = body(tctx);
-                        match &res {
-                            Ok(()) => init_gate.mark_ready(),
-                            Err(exit) => init_gate.mark_failed(exit.clone()),
-                        }
-                        core::mem::forget(panic_guard);
-                        res.map_err(|e| e.reason_atom)
-                    });
-                    (spec, true)
-                },
-            )),
+            action: ProcessSpecAction::Build(Box::new(move |node, _stack, init_gate| {
+                let spec = CoreProcessSpec::thread(move |raw_tctx| {
+                    let panic_guard = InitPanicGuard(init_gate.clone());
+                    let tctx = ThreadCtx {
+                        inner: raw_tctx,
+                        node,
+                        init_gate: init_gate.clone(),
+                    };
+                    let res = body(tctx);
+                    match &res {
+                        Ok(()) => init_gate.mark_ready(),
+                        Err(exit) => init_gate.mark_failed(exit.clone()),
+                    }
+                    core::mem::forget(panic_guard);
+                    res.map_err(|e| e.reason_atom)
+                });
+                (spec, true)
+            })),
             _home: PhantomData,
         }
     }
@@ -1299,21 +1286,14 @@ impl ProcessSpec<home::Fiber> {
             stack_bytes: DEFAULT_STACK_BYTES,
             trap_exit: false,
             init_timeout: None,
-            action: ProcessSpecAction::Build(Box::new(
-                move |_node, stack_bytes, trap_exit, init_gate| {
-                    let cb = Box::new(move |res: Result<(), FiberExit>| match res {
-                        Ok(()) => init_gate.mark_ready(),
-                        Err(e) => init_gate.mark_failed(e),
-                    });
-                    let spec = CoreProcessSpec::stackful_fiber_with_init(
-                        stack_bytes,
-                        trap_exit,
-                        Some(cb),
-                        body,
-                    );
-                    (spec, true)
-                },
-            )),
+            action: ProcessSpecAction::Build(Box::new(move |_node, stack_bytes, init_gate| {
+                let cb = Box::new(move |res: Result<(), FiberExit>| match res {
+                    Ok(()) => init_gate.mark_ready(),
+                    Err(e) => init_gate.mark_failed(e),
+                });
+                let spec = CoreProcessSpec::stackful_fiber_with_init(stack_bytes, Some(cb), body);
+                (spec, true)
+            })),
             _home: PhantomData,
         }
     }
@@ -1334,7 +1314,7 @@ impl ProcessSpec<home::RawFiber> {
             stack_bytes: 0,
             trap_exit: false,
             init_timeout: None,
-            action: ProcessSpecAction::Build(Box::new(move |_node, _stack, _trap, init_gate| {
+            action: ProcessSpecAction::Build(Box::new(move |_node, _stack, init_gate| {
                 init_gate.mark_ready();
                 (CoreProcessSpec::fiber(coro), false)
             })),
@@ -1380,7 +1360,8 @@ impl<H> ProcessSpec<H> {
         init_gate: InitGate,
     ) -> (CoreProcessSpec, bool, Option<Duration>) {
         let ProcessSpecAction::Build(builder) = self.action;
-        let (mut core, wait_init) = builder(node, self.stack_bytes, self.trap_exit, init_gate);
+        let (core, wait_init) = builder(node, self.stack_bytes, init_gate);
+        let mut core = core.trap_exit(self.trap_exit);
         if let Some(name) = self.registered_name {
             core = core.named(name);
         }
@@ -2127,7 +2108,11 @@ impl<S: TypedGenServer> Drop for TypedGenServerHome<S> {
                 node: &self.node,
                 current_from: None,
             };
-            st.terminate(OwnedTerm::from_atom(Atom::known("shutdown")), &mut ctx);
+            // Runs during process teardown on a scheduler thread; a panic here
+            // must not unwind it.
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                st.terminate(OwnedTerm::from_atom(Atom::known("shutdown")), &mut ctx);
+            }));
         }
     }
 }
@@ -2278,6 +2263,7 @@ impl<S: TypedGenServer> ServiceHomeObj for TypedGenServerHome<S> {
 
         let mut stop_reason_opt: Option<OwnedTerm> = None;
         let mut hibernate = false;
+        let mut reply_out: Option<(Option<u64>, RawWord, DetachedTerm)> = None;
         match turn_ev {
             TurnEvent::DispatchedCall {
                 client_raw,
@@ -2300,16 +2286,7 @@ impl<S: TypedGenServer> ServiceHomeObj for TypedGenServerHome<S> {
                     heap.young[idx + 2] = reply_w;
                     heap.young_top = idx + 3;
                     let tup = RawWord::direct(TAG_TUPLE, SPACE_YOUNG, idx);
-                    let det = DetachedTerm::from_owner(heap, tup);
-                    // Deliver now: a stop-with-reply must reach the caller
-                    // before the exit does, as in OTP.
-                    if let Some(ref_id) = tag_ref_id
-                        && (ref_id & ALIAS_REF_FLAG) != 0
-                    {
-                        let _ = n.dir.send_alias_reply(RawWord::nil(), ref_id, det);
-                    } else {
-                        let _ = n.send_detached(client_raw, det);
-                    }
+                    reply_out = Some((tag_ref_id, client_raw, DetachedTerm::from_owner(heap, tup)));
                 }
                 stop_reason_opt = stop_reason;
             }
@@ -2364,6 +2341,19 @@ impl<S: TypedGenServer> ServiceHomeObj for TypedGenServerHome<S> {
             TurnEvent::Unhandled => {}
         }
 
+        // The reply goes out before the exit signal; a stop runs `terminate` first.
+        let send_reply = |reply: Option<(Option<u64>, RawWord, DetachedTerm)>| {
+            let Some((tag_ref_id, client_raw, det)) = reply else {
+                return;
+            };
+            if let Some(ref_id) = tag_ref_id
+                && (ref_id & ALIAS_REF_FLAG) != 0
+            {
+                let _ = n.dir.send_alias_reply(RawWord::nil(), ref_id, det);
+            } else {
+                let _ = n.send_detached(client_raw, det);
+            }
+        };
         if let Some(reason) = stop_reason_opt {
             let mut ctx = ServiceContext {
                 self_pid: self.self_pid.clone(),
@@ -2372,7 +2362,17 @@ impl<S: TypedGenServer> ServiceHomeObj for TypedGenServerHome<S> {
                 node: &self.node,
                 current_from: None,
             };
-            service.terminate(reason.clone(), &mut ctx);
+            // gen_server: `try terminate(...) after reply(From, Reply) end`. A
+            // panicking `terminate` still replies, then exits with its panic.
+            let terminated = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                service.terminate(reason.clone(), &mut ctx);
+            }));
+            send_reply(reply_out);
+            if let Err(payload) = terminated {
+                return ServiceTurnStep::Stop {
+                    reason: dreamvm_core_actor::rust_panic_exit_reason(heap, &n.atoms, &*payload),
+                };
+            }
             if reason.as_atom().is_some_and(|a| a.as_str() == "normal") {
                 ServiceTurnStep::stop_atom(ATOM_NORMAL)
             } else {
@@ -2382,6 +2382,7 @@ impl<S: TypedGenServer> ServiceHomeObj for TypedGenServerHome<S> {
                 }
             }
         } else {
+            send_reply(reply_out);
             self.park(service, hibernate);
             ServiceTurnStep::YieldMore
         }

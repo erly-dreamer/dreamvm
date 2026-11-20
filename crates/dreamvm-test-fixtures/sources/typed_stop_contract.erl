@@ -3,7 +3,9 @@
 %% The host-runtime test starts the service under Name; this bytecode
 %% observes it only through stock OTP `gen_server` calls and monitors.
 -module(typed_stop_contract).
--export([unknown_call/1, stop_reason/2]).
+-behaviour(gen_server).
+-export([unknown_call/1, stop_reason/2, stop_order/1, start_reference/1]).
+-export([init/1, handle_call/3, handle_cast/2, terminate/2]).
 
 %% An unhandled request stops the server with {bad_call, Request}, the reason
 %% both the caller's exit and the monitor see.
@@ -24,3 +26,39 @@ down(Ref) ->
         {'DOWN', Ref, process, _, Reason} -> Reason
     after 1000 -> no_down
     end.
+
+%% A stop-with-reply runs terminate before it replies: gen_server.erl handles
+%% {stop, Reason, Reply, State} with `try terminate(...) after reply(From,
+%% Reply) end`. The server's terminate messages the caller, so the caller's
+%% mailbox after the server's DOWN shows which went first.
+stop_order(Name) ->
+    Pid = whereis(Name),
+    Ref = erlang:monitor(process, Pid),
+    Tag = make_ref(),
+    Pid ! {'$gen_call', {self(), Tag}, {finish, self()}},
+    Down = receive
+        {'DOWN', Ref, process, Pid, Reason} -> Reason
+    after 2000 -> no_down
+    end,
+    {Down, arrivals(Tag, [])}.
+
+arrivals(Tag, Acc) ->
+    receive
+        {Tag, Reply} -> arrivals(Tag, [{reply, Reply} | Acc]);
+        Other -> arrivals(Tag, [Other | Acc])
+    after 0 -> lists:reverse(Acc)
+    end.
+
+%% The stock OTP server the Rust service is compared against.
+start_reference(Name) ->
+    {ok, _} = gen_server:start({local, Name}, ?MODULE, [], []),
+    ok.
+
+init([]) -> {ok, no_observer}.
+
+handle_call({finish, Observer}, _From, _State) -> {stop, normal, stopped, Observer}.
+
+handle_cast(_Msg, State) -> {noreply, State}.
+
+terminate(_Reason, Observer) when is_pid(Observer) -> Observer ! terminated;
+terminate(_Reason, _State) -> ok.

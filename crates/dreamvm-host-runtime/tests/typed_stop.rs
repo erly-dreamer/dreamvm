@@ -13,7 +13,7 @@ use dreamvm_nif::Request;
 use dreamvm_nif::core_codec::{
     BeamDecode, BeamEncode, CoreDecodeError, CoreEncodeError, OwnedTerm, TermSink, TurnDecoder,
 };
-use erly_symbols::Atom;
+use erly_symbols::{Atom, Pid};
 
 /// The only request this service accepts: `finish`.
 struct Finish;
@@ -103,5 +103,123 @@ fn typed_stop_with_reply_keeps_the_full_reason() {
         .expect("contract runs");
     assert_eq!(reply, atom("stopped"));
     assert_eq!(down, (atom("shutdown"), atom("done")));
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+}
+
+/// `{finish, Observer}`: stop with reply `stopped`; `terminate` tells `Observer`.
+struct FinishFor {
+    observer: Pid,
+}
+
+impl BeamEncode for FinishFor {
+    fn encode_beam<S: TermSink>(&self, sink: &mut S) -> Result<RawWord, CoreEncodeError> {
+        (atom("finish"), self.observer.clone()).encode_beam(sink)
+    }
+}
+
+impl<'a> BeamDecode<'a> for FinishFor {
+    fn decode_beam<'turn>(
+        dec: &TurnDecoder<'a, 'turn>,
+        word: dreamvm_core_word::BrandWord<'turn>,
+    ) -> Result<Self, CoreDecodeError> {
+        match <(Atom, Pid)>::decode_beam(dec, word)? {
+            (tag, observer) if tag.as_str() == "finish" => Ok(Self { observer }),
+            _ => Err(CoreDecodeError::WrongType {
+                expected: "{finish, Pid}",
+                actual: "tuple",
+            }),
+        }
+    }
+}
+
+impl Request for FinishFor {
+    type Reply = Atom;
+}
+
+/// Reports its own `terminate` to the observer the stop request named.
+struct ReportingFinisher {
+    observer: Option<Pid>,
+}
+
+impl TypedGenServer for ReportingFinisher {
+    type Calls = FinishFor;
+    type Cast = NoMessage;
+    type Info = NoMessage;
+
+    fn terminate(self, _reason: OwnedTerm, context: &mut ServiceContext<'_>) {
+        if let Some(observer) = self.observer {
+            context
+                .node()
+                .core()
+                .send(observer, &atom("terminated"))
+                .expect("observer is alive");
+        }
+    }
+}
+
+impl HandleCall<FinishFor> for ReportingFinisher {
+    fn handle_call(
+        &mut self,
+        request: FinishFor,
+        _: &mut ServiceContext<'_>,
+    ) -> TypedCallReply<Atom, Self> {
+        self.observer = Some(request.observer);
+        TypedCallReply::stop(atom("stopped"), atom("normal"))
+    }
+}
+
+/// What the OTP reference server shows the contract: terminate, reply, exit.
+const OTP_STOP_ORDER: &str = "{normal,[terminated,{reply,stopped}]}";
+
+#[test]
+fn typed_stop_with_reply_terminates_before_replying_like_otp() {
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP");
+    // Only this module joins OTP's code path; the fixture directory shadows OTP.
+    let code_dir = tempfile::tempdir().expect("scratch code directory");
+    std::fs::write(
+        code_dir.path().join("typed_stop_contract.beam"),
+        dreamvm_test_fixtures::fixture_bytes("typed_stop_contract"),
+    )
+    .expect("write the contract module");
+    let oracle = std::process::Command::new(otp.executable("erl").expect("pinned erl"))
+        .arg("-noshell")
+        .arg("-pa")
+        .arg(code_dir.path())
+        .arg("-eval")
+        .arg(
+            "ok = typed_stop_contract:start_reference(reference), \
+             io:format(\"~0p\", [typed_stop_contract:stop_order(reference)]), halt().",
+        )
+        .output()
+        .expect("run the OTP reference");
+    assert_eq!(String::from_utf8_lossy(&oracle.stdout), OTP_STOP_ORDER);
+
+    let vm = boot();
+    let node = vm.node();
+    node.spawn_service_blocking(
+        ServiceSpec::typed(|| ReportingFinisher { observer: None }).named("reporter"),
+    )
+    .expect("typed service starts");
+    let (down, arrivals): (Atom, (Atom, (Atom, Atom))) = node
+        .eval_blocking(
+            "typed_stop_contract",
+            "stop_order",
+            &[atom("reporter")],
+            Duration::from_secs(10),
+        )
+        .map(|(down, [first, second]): (Atom, [OwnedTerm; 2])| {
+            let first = first.decode::<Atom>().expect("terminate's message");
+            let second = second.decode::<(Atom, Atom)>().expect("the reply");
+            (down, (first, second))
+        })
+        .expect("contract runs");
+    assert_eq!(
+        (down, arrivals),
+        (
+            atom("normal"),
+            (atom("terminated"), (atom("reply"), atom("stopped")))
+        ),
+        "DREAM matches {OTP_STOP_ORDER}"
+    );
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }

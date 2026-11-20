@@ -9,7 +9,6 @@
 
 use core::task::Poll;
 use std::collections::HashMap;
-use std::future::Future;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -17,12 +16,10 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use dreamvm_core_actor::{
-    ALIAS_REF_FLAG, ActivePendingCall, Actor, ActorStatus, AsyncDriverCommand, AsyncFutureHome,
-    AsyncHandle, ColdSuspendedState, DetachedTerm, ExecutionHome, FiberCoroutine, FiberCtx,
-    FiberStep, HomeTag, LocalTimerWheel, MigrationError, PendingSpawn, PidSlotDirectory,
-    ProcessEffect, ScopedOutbound, ServiceHome, ServiceHomeObj, ServiceTurnStep, SignalEnvelope,
-    SignalFoldResult, SpawnMemOpts, SpawnRefusal, SpawnTarget, ThreadBridge, ThreadCtx,
-    ThreadOutboundEffect, ThreadTierPool, TimerToken, TurnKind, TurnOutcome, TypedGenServer,
+    ALIAS_REF_FLAG, ActivePendingCall, Actor, ActorStatus, AsyncDriverCommand, ColdSuspendedState,
+    DetachedTerm, ExecutionHome, FiberCtx, FiberStep, HomeTag, LocalTimerWheel, MigrationError,
+    PendingSpawn, PidSlotDirectory, ProcessEffect, ScopedOutbound, ServiceTurnStep, SignalEnvelope,
+    SignalFoldResult, SpawnTarget, ThreadOutboundEffect, TimerToken, TurnKind, TurnOutcome,
     alloc_local_ref_on_owner, flush_monitor_down_from_mailbox, fold_signal_into_actor,
     rust_panic_exit_reason,
 };
@@ -233,7 +230,7 @@ impl NativeShardState {
             return;
         }
         self.ensure_slot(req.slot_idx);
-        let actor = match req.target {
+        let mut actor = match req.target {
             SpawnTarget::RustHome(body) => {
                 Actor::new_rust_async(req.pid, body, req.young_cap, req.old_cap)
             }
@@ -282,6 +279,18 @@ impl NativeShardState {
                 return;
             }
         };
+        actor.hot.trap_exit = req.mem_opts.trap_exit;
+        if req.mem_opts.trap_exit
+            && let Some(published) = self
+                .dir
+                .shards
+                .get(self.sched_id as usize)
+                .and_then(|sh| sh.slot_arc(req.slot_idx))
+        {
+            published
+                .proc_flags_bits
+                .fetch_or(TRAP_EXIT_FLAG, Ordering::Release);
+        }
         self.slots[req.slot_idx as usize] = Some(actor);
         if let Some(parent_pid) = req.initial_link {
             if let Some(Some(a)) = self.slots.get_mut(req.slot_idx as usize) {
@@ -519,6 +528,8 @@ impl NativeShardState {
             let _ = self.owners.fire_owner_down(core_pid);
         }
 
+        // The name is free before linked processes see the exit.
+        self.dir.unregister_pid(actor_pid);
         let exit_signal_reason = if normal {
             DetachedTerm::immediate(RawWord::atom(ATOM_NORMAL))
         } else {
@@ -1275,181 +1286,6 @@ impl NativeActorPool {
             results,
             workers,
         }
-    }
-
-    /// Spawns an `AsyncFutureHome` actor on the pool.
-    pub fn spawn_async_future<F, Fut>(
-        &self,
-        name: Option<u32>,
-        factory: F,
-    ) -> Result<RawWord, SpawnRefusal>
-    where
-        F: FnOnce(AsyncHandle) -> Fut,
-        Fut: Future<Output = RawWord> + Send + 'static,
-    {
-        let (sched_id, pid, slot_idx) = self
-            .dir
-            .try_reserve_pid_round_robin()
-            .ok_or(SpawnRefusal::ProcessLimit)?;
-        // Registered before the body can run, as OTP's gen registers before init.
-        if let Some(name) = name
-            && !self.dir.register_name(name, pid)
-        {
-            self.dir.release_pid(pid);
-            return Err(SpawnRefusal::NameTaken);
-        }
-        let fh = Box::new(AsyncFutureHome::new(pid, Arc::clone(&self.dir), factory));
-        self.dir.shards[sched_id as usize].enqueue_spawn(PendingSpawn {
-            pid,
-            slot_idx,
-            target: SpawnTarget::RustFuture(fh),
-            initial_link: None,
-            initial_monitor: None,
-            young_cap: 256,
-            old_cap: 256,
-            mem_opts: SpawnMemOpts::default(),
-        });
-        Ok(pid)
-    }
-
-    /// Spawns a `ServiceHomeObj` (`TypedGenServer` or custom service) on the pool.
-    pub fn spawn_service_obj(&self, svc: Box<dyn ServiceHomeObj>) -> Result<RawWord, SpawnRefusal> {
-        let (sched_id, pid, slot_idx) = self
-            .dir
-            .try_reserve_pid_round_robin()
-            .ok_or(SpawnRefusal::ProcessLimit)?;
-        self.dir.shards[sched_id as usize].enqueue_spawn(PendingSpawn {
-            pid,
-            slot_idx,
-            target: SpawnTarget::RustService(svc),
-            initial_link: None,
-            initial_monitor: None,
-            young_cap: 256,
-            old_cap: 256,
-            mem_opts: SpawnMemOpts::default(),
-        });
-        Ok(pid)
-    }
-
-    /// Spawns a `TypedGenServer` service actor on the pool.
-    pub fn spawn_service<S: TypedGenServer>(&self, state: S) -> Result<RawWord, SpawnRefusal> {
-        self.spawn_service_obj(ServiceHome::boxed(state))
-    }
-
-    /// Spawns a scheduler-pinned `FiberCoroutine` actor on the pool.
-    pub fn spawn_fiber<C: FiberCoroutine>(
-        &self,
-        name: Option<u32>,
-        coro: C,
-    ) -> Result<RawWord, SpawnRefusal> {
-        let (sched_id, pid, slot_idx) = self
-            .dir
-            .try_reserve_pid_round_robin()
-            .ok_or(SpawnRefusal::ProcessLimit)?;
-        // Registered before the body can run, as OTP's gen registers before init.
-        if let Some(name) = name
-            && !self.dir.register_name(name, pid)
-        {
-            self.dir.release_pid(pid);
-            return Err(SpawnRefusal::NameTaken);
-        }
-        self.dir.shards[sched_id as usize].enqueue_spawn(PendingSpawn {
-            pid,
-            slot_idx,
-            target: SpawnTarget::RustFiber(Box::new(coro)),
-            initial_link: None,
-            initial_monitor: None,
-            young_cap: 64,
-            old_cap: 128,
-            mem_opts: SpawnMemOpts::default(),
-        });
-        Ok(pid)
-    }
-
-    /// Spawns a dedicated OS-thread actor (`ThreadHome`) bounded by `tier_pool`,
-    /// running `finalizer` before `DrainThreadIdle` and releasing the pool permit
-    /// strictly after `DrainThreadIdle` completes.
-    pub fn spawn_thread<F, Fin>(
-        &self,
-        name: Option<u32>,
-        tier_pool: &Arc<ThreadTierPool>,
-        acquire_timeout: Duration,
-        f: F,
-        finalizer: Option<Fin>,
-    ) -> Result<(RawWord, JoinHandle<()>, Arc<ThreadBridge>), SpawnRefusal>
-    where
-        F: FnOnce(&mut ThreadCtx) -> Result<DetachedTerm, DetachedTerm> + Send + 'static,
-        Fin: FnOnce() + Send + 'static,
-    {
-        // OTP checks the process limit before any other spawn resource.
-        let (sched_id, pid, slot_idx) = self
-            .dir
-            .try_reserve_pid_round_robin()
-            .ok_or(SpawnRefusal::ProcessLimit)?;
-        // Registered before the body can run, as OTP's gen registers before init.
-        if let Some(name) = name
-            && !self.dir.register_name(name, pid)
-        {
-            self.dir.release_pid(pid);
-            return Err(SpawnRefusal::NameTaken);
-        }
-        let Some(mut permit) = tier_pool.acquire_timeout(acquire_timeout) else {
-            self.dir.release_pid(pid);
-            return Err(SpawnRefusal::ThreadPoolExhausted);
-        };
-        let bridge = Arc::new(ThreadBridge::new());
-        let dir_wake = Arc::clone(&self.dir);
-        let wake_fn: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-            let _ = dir_wake.send_signal(pid, SignalEnvelope::PollHome);
-        });
-
-        self.dir.shards[sched_id as usize].enqueue_spawn(PendingSpawn {
-            pid,
-            slot_idx,
-            target: SpawnTarget::RustThread(Arc::clone(&bridge)),
-            initial_link: None,
-            initial_monitor: None,
-            young_cap: 128,
-            old_cap: 128,
-            mem_opts: SpawnMemOpts::default(),
-        });
-
-        let bridge_thread = Arc::clone(&bridge);
-        let dir_done = Arc::clone(&self.dir);
-        let atoms = Arc::clone(&self.atoms);
-        let join = thread::Builder::new()
-            .name(format!("dream-native-thread-{}", pid.0))
-            .spawn(move || {
-                let mut tctx = ThreadCtx::new(pid, Arc::clone(&bridge_thread), wake_fn);
-                let body_res = catch_unwind(AssertUnwindSafe(|| {
-                    let _caught = CaughtDispatch::new();
-                    f(&mut tctx)
-                }))
-                .unwrap_or_else(|payload| {
-                    Err(rust_panic_exit_reason(
-                        &mut tctx.local_heap,
-                        &atoms,
-                        &*payload,
-                    ))
-                });
-                drop(tctx);
-                if let Some(fin) = finalizer {
-                    let _ = catch_unwind(AssertUnwindSafe(fin));
-                }
-                let final_eff = match body_res {
-                    Ok(v) => ThreadOutboundEffect::FinishedOk(v),
-                    Err(reason) => ThreadOutboundEffect::FinishedExit(reason),
-                };
-                bridge_thread.push_from_thread(final_eff);
-                bridge_thread
-                    .drain_idle_completed
-                    .store(true, Ordering::Release);
-                permit.release_on_drain_idle();
-                let _ = dir_done.send_signal(pid, SignalEnvelope::PollHome);
-            })
-            .expect("spawn ThreadHome OS thread");
-
-        Ok((pid, join, bridge))
     }
 
     /// Sends a `DetachedTerm` message or alias reply into the pool.

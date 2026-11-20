@@ -550,6 +550,9 @@ pub struct SpawnMemOpts {
     pub min_bin_vheap_size: u64,
     /// `{scheduler, N}`: the 1-based scheduler the process is bound to, `0` unbound.
     pub bound_scheduler: u16,
+    /// The process traps exits from its first turn. BEAM processes set it with
+    /// `process_flag/2`; Rust homes request it at spawn.
+    pub trap_exit: bool,
 }
 
 pub struct PendingSpawn {
@@ -2097,18 +2100,23 @@ impl PidSlotDirectory {
     }
 
     pub fn release_pid(&self, pid: RawWord) {
-        {
-            let mut reg = self.reg_names.lock().unwrap();
-            if let Some(name_atom) = reg.1.remove(&pid.0) {
-                reg.0.remove(&name_atom);
-            }
-        }
+        self.unregister_pid(pid);
         if let Some((sched, _, _)) = pid.as_pid()
             && let Some(shard) = self.shards.get(sched as usize)
         {
             let residual = shard.release_slot(pid);
             self.live_actors.fetch_sub(1, Ordering::AcqRel);
             self.answer_signals_after_exit(pid, residual);
+        }
+    }
+
+    /// Frees `pid`'s registered name, if it has one. An exiting process frees it
+    /// before its exit signals go out, as OTP's `erts_do_exit_process` unregisters
+    /// before handling links, so a supervisor restarting on `EXIT` can reuse it.
+    pub fn unregister_pid(&self, pid: RawWord) {
+        let mut reg = self.reg_names.lock().unwrap();
+        if let Some(name_atom) = reg.1.remove(&pid.0) {
+            reg.0.remove(&name_atom);
         }
     }
 
