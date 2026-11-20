@@ -81,6 +81,17 @@ fn call_inet(
     res
 }
 
+/// The `port` of a `prim_socket:nif_sockname/1` address map, looked up by key: map keys
+/// are stored in atom-index order, not in any order a test should rely on.
+fn sockname_port(owner: &RegionOwner, map: RawWord) -> i64 {
+    let read = TurnRead::new([&owner.young, &owner.old, &owner.lit, &[]], &owner.bins);
+    let port_key = RawWord::atom(AtomTable::with_bootstrap().intern("port"));
+    collect_map_pairs(&read, map)
+        .into_iter()
+        .find_map(|(k, v)| (k == port_key).then(|| v.as_small()).flatten())
+        .expect("sockname map has an integer port")
+}
+
 fn read_charlist(heap: &RegionOwner, w: RawWord) -> String {
     let mut cur = w;
     let mut bytes = Vec::new();
@@ -265,7 +276,7 @@ fn core_inet_loopback_tcp_udp_and_otp29_parity() {
             |_| vec![l_sock],
         );
         let map_w = owner.young[sn_res.ptr_index() + 2];
-        let port = owner.young[map_w.ptr_index() + 4].as_small().unwrap();
+        let port = sockname_port(&owner, map_w);
         assert!(port > 0);
 
         // connect + accept
@@ -743,7 +754,7 @@ fn core_inet_otp29_select_abort_down_slab_gc_and_wrapper_fidelity() {
             &|_| vec![l_sock],
         );
         let sn_map = owner.young[sn_res.ptr_index() + 2];
-        let port = owner.young[sn_map.ptr_index() + 4].as_small().unwrap();
+        let port = sockname_port(&owner, sn_map);
 
         // Nonblocking `nif_accept(L, AccRef)` with real `HDR_LOCAL_REF` returns bare atom `select`!
         let acc_ref_id = 0xA11C_0001_u64;

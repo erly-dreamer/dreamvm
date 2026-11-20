@@ -11,7 +11,7 @@ use dreamvm_core_heap::binary::{alloc_binary_raw, read_binary};
 use dreamvm_core_heap::cold_resources::{alloc_cold_handle_in_heap, read_cold_handle_in_heap};
 use dreamvm_core_heap::flatmap::alloc_flatmap_with_descriptor_raw;
 use dreamvm_core_heap::region::{TurnRead, compute_key_tuple_flags};
-use dreamvm_core_heap::term_cmp::map_key_cmp;
+use dreamvm_core_heap::term_cmp::flatmap_key_cmp;
 use dreamvm_core_word::{
     ATOM_ERROR, ATOM_FALSE, ATOM_OK, ATOM_TRUE, ATOM_UNDEFINED, RawWord, SPACE_YOUNG, TAG_BOXED,
     TAG_CONS, TAG_TUPLE,
@@ -801,7 +801,7 @@ fn cbif_frame_header<'call>(
     ];
     {
         let read = env.turn_read();
-        pairs.sort_by(|(ka, _), (kb, _)| map_key_cmp(&read, Some(env.atoms), *ka, *kb));
+        pairs.sort_by(|(ka, _), (kb, _)| flatmap_key_cmp(&read, Some(env.atoms), *ka, *kb));
     }
     let keys: Vec<RawWord> = pairs.iter().map(|(k, _)| *k).collect();
     let vals: Vec<RawWord> = pairs.iter().map(|(_, v)| *v).collect();

@@ -218,6 +218,14 @@ fn read_list_elems(owner: &RegionOwner, mut cur: RawWord) -> Vec<RawWord> {
     out
 }
 
+/// The value stored under atom key `key` in pairs from [`read_flatmap_atom_keys_and_vals`].
+fn kv_value(kv: &[(String, RawWord)], key: &str) -> RawWord {
+    kv.iter()
+        .find(|(k, _)| k == key)
+        .map(|&(_, v)| v)
+        .unwrap_or_else(|| panic!("no `{key}` key in {kv:?}"))
+}
+
 fn read_flatmap_atom_keys_and_vals(
     owner: &RegionOwner,
     atoms: &AtomTable,
@@ -350,11 +358,15 @@ fn core_liveview_template_mount_diff_escape_and_scalar_extremes() {
             "connected mount pushes `mounted` event"
         );
 
-        // Verify compile-time lexical key order: `["alpha", "flag", "zebra"]`!
+        // Atom keys sit in atom-index order, as in OTP; compare them as a set.
         let kv = read_flatmap_atom_keys_and_vals(&turn, &atoms, assigns_map);
-        let key_names: Vec<&str> = kv.iter().map(|(k, _)| k.as_str()).collect();
+        let mut key_names: Vec<&str> = kv.iter().map(|(k, _)| k.as_str()).collect();
+        key_names.sort_unstable();
         assert_eq!(key_names, vec!["alpha", "flag", "zebra"]);
-        assert_eq!(decode_i64_from_owner(&turn, &atoms, kv[2].1), extreme);
+        assert_eq!(
+            decode_i64_from_owner(&turn, &atoms, kv_value(&kv, "zebra")),
+            extreme
+        );
 
         // Render all dynamic slots (`track = false`) and verify HTML escaping + exact decimal!
         let dyn_raw = turn
@@ -1002,10 +1014,13 @@ fn core_liveview_guardrail2_tag_overflow_spilled_inputs_roundtrip() {
     let mount_elems = read_tuple_elems(&owner, roots[0]);
     let mounted_kv = read_flatmap_atom_keys_and_vals(&owner, &atoms, mount_elems[0]);
     assert_eq!(mounted_kv.len(), 3);
-    assert_eq!(decode_utf8_from_owner(&owner, mounted_kv[0].1), long_title);
-    assert_eq!(mounted_kv[1].1, RawWord::atom(ATOM_TRUE));
     assert_eq!(
-        decode_i64_from_owner(&owner, &atoms, mounted_kv[2].1),
+        decode_utf8_from_owner(&owner, kv_value(&mounted_kv, "alpha")),
+        long_title
+    );
+    assert_eq!(kv_value(&mounted_kv, "flag"), RawWord::atom(ATOM_TRUE));
+    assert_eq!(
+        decode_i64_from_owner(&owner, &atoms, kv_value(&mounted_kv, "zebra")),
         big_init
     );
 

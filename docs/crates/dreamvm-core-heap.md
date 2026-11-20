@@ -33,6 +33,10 @@ zero-AST streaming External Term Format (`etf_wire`) wire encoding and decoding.
   `update_map_exact_raw`. Maps exceeding 32 keys promote seamlessly into
   32-way bitmap-compressed `HAMT` nodes (`popcnt`, `u32::lowest_one`,
   `u32::isolate_lowest_one`) with path-copy persistence and collision nodes.
+  Every flat map stores its keys in OTP's flat-map key order
+  (`term_cmp::flatmap_key_cmp`, `compare::flatmap_key_cmp_in_heap`: two atoms
+  by atom index, anything else by exact term order), whether it was built by a
+  BIF, decoded from ETF, or loaded as a literal.
 - **Binaries, `BsCreateBin`, and bit-syntax matching (`binary`, `bs_create`, `bs_match`).**
   Inline `HeapBin` (`<= 64` bytes), shared `RefcBin` (`Arc<TrackedBinBox>` under
   `OriginAlloc<Binary>`), growable `WritableBin` (`bs_append`), zero-copy

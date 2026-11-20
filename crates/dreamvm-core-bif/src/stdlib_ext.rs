@@ -2665,7 +2665,11 @@ fn heap_flatmap_key_cmp(
     a: RawWord,
     b: RawWord,
 ) -> Ordering {
-    heap_map_key_cmp_inner(heap, atoms, a, b, true)
+    match (a.as_atom(), b.as_atom()) {
+        // OTP's flat-map key order (`erts_cmp_flatmap_keys`): atoms by atom index.
+        (Some(ia), Some(ib)) => ia.cmp(&ib),
+        _ => heap_map_key_cmp_inner(heap, atoms, a, b, true),
+    }
 }
 
 #[derive(Clone, Copy)]

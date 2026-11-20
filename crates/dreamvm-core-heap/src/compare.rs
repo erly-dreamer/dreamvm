@@ -238,6 +238,20 @@ pub fn beam_cmp_in_heap_with_atom_table(
     }
 }
 
+/// [`crate::term_cmp::flatmap_key_cmp`] inside a BIF (`HeapMut`): OTP's flat-map key order.
+#[inline]
+pub fn flatmap_key_cmp_in_heap(
+    heap: &HeapMut<'_>,
+    atoms: Option<&AtomTable>,
+    a: RawWord,
+    b: RawWord,
+) -> Ordering {
+    match (a.as_atom(), b.as_atom()) {
+        (Some(ia), Some(ib)) => ia.cmp(&ib),
+        _ => beam_cmp_in_heap_with_atom_table(heap, atoms, a, b, true),
+    }
+}
+
 /// Crate-internal cross-source exact structural equality (`=:=`) across distinct `DetachedRow` / `HeapMut` / `TurnRead` slabs.
 #[inline(always)]
 pub(crate) fn beam_eq_exact_cross<'a, 'b, SA: CompareSource<'a>, SB: CompareSource<'b>>(

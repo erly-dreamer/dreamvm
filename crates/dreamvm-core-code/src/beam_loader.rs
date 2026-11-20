@@ -7,7 +7,6 @@
 //!   and `OriginAlloc<Code>`-accounted side-tables (`JumpTableDesc`, `ExportIC`, `MapKeyIC`,
 //!   `BifIC`, `FunctionDesc`, `BifSiteDesc`, `TupleBuildDesc`, `UpdateRecordDesc`).
 
-use core::cmp::Ordering;
 use std::collections::HashMap;
 use std::io::Read;
 use std::sync::Arc;
@@ -15,9 +14,9 @@ use std::sync::Arc;
 use dreamvm_core_heap::OriginAlloc;
 use dreamvm_core_heap::binary::ON_HEAP_BIN_LIMIT;
 use dreamvm_core_heap::bs_create::{BSF_ALIGNED, BSF_EXACT, BSF_LITTLE, BSF_NATIVE, BSF_SIGNED};
-use dreamvm_core_heap::compare::beam_cmp_with_atom_table;
 use dreamvm_core_heap::hamt::{alloc_empty_hamt_raw, hamt_insert_raw};
 use dreamvm_core_heap::region::{RegionOwner, compute_key_tuple_flags, pack_bytes_le_into_slice};
+use dreamvm_core_heap::term_cmp::flatmap_key_cmp;
 use dreamvm_core_word::{
     AtomTable, CLOSURE_FLAG_EXT_FUN, RawWord, SMALL_MAX, SPACE_LITERAL, SPACE_OLD, SPACE_YOUNG,
     TAG_BOXED, TAG_CONS, TAG_TUPLE,
@@ -1088,7 +1087,7 @@ impl<'a> LowerCtx<'a> {
         let owner = RegionOwner::with_literals(8, 8, lit_arc);
         let atoms = self.atoms;
         let _ = owner.with_turn_read(RawWord::nil(), |read, _| {
-            kv.sort_by(|(ka, _), (kb, _)| lit_map_key_cmp(read, atoms, *ka, *kb));
+            kv.sort_by(|(ka, _), (kb, _)| flatmap_key_cmp(read, Some(atoms), *ka, *kb));
         });
     }
 
@@ -3372,21 +3371,6 @@ fn extract_freg(arg: Option<&Operand>, op: &'static str) -> Result<usize, BeamLo
         });
     }
     Ok(fr)
-}
-
-/// OTP's flat-map key order (`erts_cmp_flatmap_keys` in `erl_utils.h`, which the decoder
-/// applies to literal maps): two atoms compare by atom index, anything else by exact term
-/// order.
-fn lit_map_key_cmp(
-    read: &dreamvm_core_heap::TurnRead<'_, '_>,
-    atoms: &AtomTable,
-    a: RawWord,
-    b: RawWord,
-) -> Ordering {
-    match (a.as_atom(), b.as_atom()) {
-        (Some(ia), Some(ib)) => ia.cmp(&ib),
-        _ => beam_cmp_with_atom_table(*read, Some(atoms), a, b, true),
-    }
 }
 
 fn try_bigint_to_i61(big: &erly_etf::BigInt) -> Result<i64, BeamLoadError> {

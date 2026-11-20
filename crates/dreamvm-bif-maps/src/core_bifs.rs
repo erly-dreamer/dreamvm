@@ -6,7 +6,7 @@ use dreamvm_core_bif::{BifErr, BifRet, BifVal};
 use dreamvm_core_heap::flatmap::{MAX_FLATMAP_ARITY, alloc_flatmap_with_descriptor_raw};
 use dreamvm_core_heap::hamt::{alloc_empty_hamt_raw, hamt_insert_raw};
 use dreamvm_core_heap::region::{HeapErr, compute_key_tuple_flags};
-use dreamvm_core_heap::term_cmp::{collect_map_pairs, map_key_cmp, term_eq_exact};
+use dreamvm_core_heap::term_cmp::{collect_map_pairs, flatmap_key_cmp, term_eq_exact};
 use dreamvm_core_word::{
     ATOM_ERROR, HDR_FLATMAP, HDR_HAMT_NODE, HDR_SUBTAG_MASK, RawWord, SPACE_YOUNG, TAG_BOXED,
     TAG_CONS, TAG_TUPLE,
@@ -155,7 +155,7 @@ fn cbif_maps_from_keys<'call>(
         if !cur.is_nil() {
             return BifRet::err(BifErr::BadArg);
         }
-        keys.sort_by(|ka, kb| map_key_cmp(&read, Some(env.atoms), *ka, *kb));
+        keys.sort_by(|ka, kb| flatmap_key_cmp(&read, Some(env.atoms), *ka, *kb));
         let mut deduped: Vec<(RawWord, RawWord)> = Vec::with_capacity(keys.len());
         for k in keys {
             if let Some(last) = deduped.last_mut()

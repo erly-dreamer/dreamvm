@@ -34,7 +34,9 @@ use dreamvm_core_heap::hamt::{
     alloc_empty_hamt_raw, hamt_get_in_heap, hamt_insert_raw, map_put_raw,
 };
 use dreamvm_core_heap::region::{HeapErr, compute_key_tuple_flags};
-use dreamvm_core_heap::term_cmp::{collect_map_pairs, map_get_general, map_key_cmp, term_eq_exact};
+use dreamvm_core_heap::term_cmp::{
+    collect_map_pairs, flatmap_key_cmp, map_get_general, term_eq_exact,
+};
 use dreamvm_core_heap::{MaxHeapSize, OriginAlloc, Processes, RegionOwner};
 use dreamvm_core_word::{
     ATOM_BADARG, ATOM_BADARITH, ATOM_BADARITY, ATOM_BADFUN, ATOM_BADKEY, ATOM_BADMAP,
@@ -4683,7 +4685,7 @@ pub fn exec_put_map(
                 pairs.push((uk, uv));
             }
         }
-        pairs.sort_by(|(ka, _), (kb, _)| map_key_cmp(read, atoms_ref, *ka, *kb));
+        pairs.sort_by(|(ka, _), (kb, _)| flatmap_key_cmp(read, atoms_ref, *ka, *kb));
         Ok(pairs)
     });
     let pairs = match merged_res {

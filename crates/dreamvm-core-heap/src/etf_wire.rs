@@ -2970,14 +2970,14 @@ impl DecodeArena for HeapMutArena<'_, '_> {
             )
             .map_err(|_| EtfDecodeErr::SystemLimit);
         }
-        // Co-sort `(key, val)` pairs by `immediate_key_cmp` so `KeyTuple` and `FlatMap` value
+        // Co-sort `(key, val)` pairs in flat-map key order so `KeyTuple` and `FlatMap` value
         // slots stay in 1-to-1 lockstep (without invoking `slice::sort_by` bounds panics).
         let mut sorted_pairs = pairs.to_vec();
         for i in 1..sorted_pairs.len() {
             let mut j = i;
             while j > 0
                 && let (Some(&prev), Some(&cur)) = (sorted_pairs.get(j - 1), sorted_pairs.get(j))
-                && prev.0.immediate_key_cmp(cur.0).is_gt()
+                && crate::compare::flatmap_key_cmp_in_heap(self.heap, None, prev.0, cur.0).is_gt()
             {
                 sorted_pairs.swap(j - 1, j);
                 j -= 1;

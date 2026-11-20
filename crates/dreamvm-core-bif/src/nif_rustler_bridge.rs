@@ -29,6 +29,7 @@ use dreamvm_core_heap::cold_resources::{
 };
 use dreamvm_core_heap::compare::{
     beam_cmp_in_heap_with_atom_table, beam_eq_arith_in_heap, beam_eq_exact_in_heap,
+    flatmap_key_cmp_in_heap,
 };
 use dreamvm_core_heap::flatmap::{
     MAX_FLATMAP_ARITY, alloc_flatmap_pairs_raw, alloc_flatmap_with_descriptor_raw,
@@ -1629,9 +1630,7 @@ fn build_map_from_unique_pairs(
                 let (Some(&(ka, _)), Some(&(kb, _))) = (pairs.get(j - 1), pairs.get(j)) else {
                     break;
                 };
-                if beam_cmp_in_heap_with_atom_table(&st.heap, Some(st.atoms), ka, kb, true)
-                    != Ordering::Greater
-                {
+                if flatmap_key_cmp_in_heap(&st.heap, Some(st.atoms), ka, kb) != Ordering::Greater {
                     break;
                 }
                 pairs.swap(j - 1, j);

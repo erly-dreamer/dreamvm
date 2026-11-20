@@ -7,7 +7,7 @@
 //! `scripts/gen-otp-atoms.escript` from the `mise.toml`-pinned OTP; regenerate it
 //! when that changes.
 
-pub(crate) const OTP_BOOT_ATOMS: [&str; 2502] = [
+pub(crate) static OTP_BOOT_ATOMS: [&str; 2502] = [
     "false",
     "true",
     "_",

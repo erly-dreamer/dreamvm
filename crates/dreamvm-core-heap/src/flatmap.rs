@@ -423,7 +423,7 @@ pub fn alloc_key_tuple_raw(heap: &mut HeapMut<'_>, keys: &[RawWord]) -> (u8, Raw
     if sorted.iter().all(|k| (k.0 & 0b110) == 0 && !k.is_atom()) {
         sorted.sort_by(|a, b| a.immediate_key_cmp(*b));
     } else {
-        sorted.sort_by(|a, b| crate::compare::beam_cmp_in_heap(heap, *a, *b, true));
+        sorted.sort_by(|a, b| crate::compare::flatmap_key_cmp_in_heap(heap, None, *a, *b));
     }
     let flags = compute_key_tuple_flags(&sorted);
     let any_overflow = sorted.iter().any(|w| (w.0 & TAG_MASK) == TAG_OVERFLOW);
@@ -453,7 +453,9 @@ pub fn alloc_flatmap_pairs_raw(
     if kv.iter().all(|(k, _)| (k.0 & 0b110) == 0 && !k.is_atom()) {
         kv.sort_by(|(ka, _), (kb, _)| ka.immediate_key_cmp(*kb));
     } else {
-        kv.sort_by(|(ka, _), (kb, _)| crate::compare::beam_cmp_in_heap(heap, *ka, *kb, true));
+        kv.sort_by(|(ka, _), (kb, _)| {
+            crate::compare::flatmap_key_cmp_in_heap(heap, None, *ka, *kb)
+        });
     }
     let keys_raw: Vec<RawWord> = kv.iter().map(|(k, _)| *k).collect();
     let (flags, keys_tuple) = alloc_key_tuple_raw(heap, &keys_raw);

@@ -24,7 +24,7 @@ use dreamvm_core_heap::hamt::{alloc_empty_hamt_raw, hamt_insert_raw, map_put_raw
 use dreamvm_core_heap::persistent_term::CorePersistentTermTable;
 use dreamvm_core_heap::region::{HeapErr, TurnRead, compute_key_tuple_flags};
 use dreamvm_core_heap::term_cmp::{
-    collect_map_pairs, map_get_general, map_key_cmp, term_eq_arith, term_eq_exact,
+    collect_map_pairs, flatmap_key_cmp, map_get_general, term_eq_arith, term_eq_exact,
 };
 use dreamvm_core_word::{
     ATOM_ERROR, ATOM_FALSE, ATOM_OK, ATOM_TRUE, ATOM_UNDEFINED, AtomTable, BrandWord,
@@ -1607,7 +1607,7 @@ fn cbif_maps_put<'call>(
         } else {
             pairs.push((key, val));
         }
-        pairs.sort_by(|(ka, _), (kb, _)| map_key_cmp(&read, Some(env.atoms), *ka, *kb));
+        pairs.sort_by(|(ka, _), (kb, _)| flatmap_key_cmp(&read, Some(env.atoms), *ka, *kb));
         pairs
     };
     build_map_from_sorted_pairs(env, &pairs)
@@ -1631,7 +1631,7 @@ fn cbif_maps_remove<'call>(
         if pairs.len() == orig_len {
             None
         } else {
-            pairs.sort_by(|(ka, _), (kb, _)| map_key_cmp(&read, Some(env.atoms), *ka, *kb));
+            pairs.sort_by(|(ka, _), (kb, _)| flatmap_key_cmp(&read, Some(env.atoms), *ka, *kb));
             Some(pairs)
         }
     };
@@ -1666,7 +1666,7 @@ fn cbif_maps_merge<'call>(
                 p1.push((k2, v2));
             }
         }
-        p1.sort_by(|(ka, _), (kb, _)| map_key_cmp(&read, Some(env.atoms), *ka, *kb));
+        p1.sort_by(|(ka, _), (kb, _)| flatmap_key_cmp(&read, Some(env.atoms), *ka, *kb));
         p1
     };
     build_map_from_sorted_pairs(env, &merged)

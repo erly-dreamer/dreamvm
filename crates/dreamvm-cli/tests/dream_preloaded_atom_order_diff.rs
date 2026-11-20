@@ -2,7 +2,8 @@
 //! map keyed by atoms OTP creates before any process runs (its static atoms, and those
 //! its preloaded modules and static NIF libraries create) must list them as OTP does.
 //! `group.erl` builds `#{stdin => _, stdout => _, stderr => _}` for `io:getopts/0`,
-//! where OTP prints `stdout`, `stderr`, `stdin`.
+//! where OTP prints `stdout`, `stderr`, `stdin`. Every way of building a flat map must
+//! also store its keys in that one order.
 
 mod support;
 
@@ -64,4 +65,62 @@ fn dream_preloaded_atom_keyed_maps_match_pinned_otp() {
         expected,
         "atom-keyed map order differs: {dream}"
     );
+}
+
+/// Every flat map stores its keys in one order (atoms by atom index, anything else by term
+/// order), however it was built: a literal, `maps:from_list/1`, or `binary_to_term/1`. So
+/// printing, iteration and `maps:keys/1` agree, and maps from different sources compare
+/// and merge alike.
+const BUILT_PROBE: &str = r#"#!/usr/bin/env escript
+%%! -noshell
+main(_) ->
+    V = id(x),
+    Lit = #{size => 1, kill => 2, error_logger => 3},
+    Run = maps:from_list(id([{size, 1}, {kill, 2}, {error_logger, 3}])),
+    Etf = binary_to_term(term_to_binary(Run)),
+    io:format("keys=~w~n", [[maps:keys(Lit), maps:keys(Run), maps:keys(Etf)]]),
+    io:format("print_literal=~p~n", [Lit]),
+    io:format("print_built=~p~n", [Run]),
+    {K, _, _} = maps:next(maps:iterator(Lit)),
+    io:format("next=~w~n", [K]),
+    io:format("same=~w~n", [[Lit =:= Run, maps:merge(Lit, Run) =:= Run,
+                             maps:keys(maps:merge(Lit, #{V => 4}))]]),
+    io:format("compound=~w~n", [maps:keys(maps:from_list(id(
+        [{{stdout}, 1}, {{stdin}, 2}, {{a, 1}, 3}, {1, 4}, {"s", 5}])))]),
+    io:format("compound_literal=~w~n",
+              [maps:keys(#{{stdout} => 1, {stdin} => 2, {a, 1} => 3, 1 => 4, "s" => 5})]).
+
+id(X) -> X.
+"#;
+
+#[test]
+fn dream_literal_built_and_decoded_maps_share_otp_key_order() {
+    let Some(otp_root) = otp_root() else {
+        return;
+    };
+    let dir = tempdir("built-map-order");
+    let script = dir.join("probe.escript");
+    std::fs::write(&script, BUILT_PROBE).expect("write map-order probe");
+    let lines = |output: &str| -> Vec<String> {
+        output
+            .lines()
+            .filter(|line| line.contains('='))
+            .map(str::to_owned)
+            .collect()
+    };
+
+    let otp = run_otp_escript(&otp_root, &script, &[]);
+    let expected = [
+        "keys=[[error_logger,kill,size],[error_logger,kill,size],[error_logger,kill,size]]",
+        "print_literal=#{error_logger => 3,kill => 2,size => 1}",
+        "print_built=#{error_logger => 3,kill => 2,size => 1}",
+        "next=error_logger",
+        "same=[true,true,[error_logger,kill,size,x]]",
+        "compound=[1,{stdin},{stdout},{a,1},[115]]",
+        "compound_literal=[1,{stdin},{stdout},{a,1},[115]]",
+    ];
+    assert_eq!(lines(&otp), expected, "pinned OTP oracle drifted: {otp}");
+
+    let dream = run_dream_escript(&otp_root, &script, &[]);
+    assert_eq!(lines(&dream), expected, "map key order differs: {dream}");
 }
