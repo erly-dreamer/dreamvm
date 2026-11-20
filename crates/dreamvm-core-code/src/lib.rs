@@ -2588,7 +2588,10 @@ impl CodeServer {
         fun_atom: u32,
         arity: u8,
         is_external_call: bool,
-    ) -> Option<Arc<dreamvm_core_heap::ets_full::CompiledTraceMatchSpec>> {
+    ) -> Option<(
+        Arc<dreamvm_core_heap::ets_full::CompiledTraceMatchSpec>,
+        bool,
+    )> {
         if !self.has_any_trace_patterns() {
             return None;
         }
@@ -2597,7 +2600,7 @@ impl CodeServer {
         if !entry.local_scope && !is_external_call {
             return None;
         }
-        Some(Arc::clone(&entry.spec))
+        Some((Arc::clone(&entry.spec), entry.local_scope))
     }
 
     /// Queries `(mod_atom, fun_atom, arity)` for `erlang:trace_info/2`:

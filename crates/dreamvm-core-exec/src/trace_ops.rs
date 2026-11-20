@@ -240,7 +240,9 @@ pub fn on_call_traced(
     let (Some(cs), Some(atoms)) = (env.code_server, env.atoms) else {
         return;
     };
-    let Some(spec) = cs.lookup_trace_pattern(mod_atom, fun_atom, arity, is_external_call) else {
+    let Some((spec, local_pattern)) =
+        cs.lookup_trace_pattern(mod_atom, fun_atom, arity, is_external_call)
+    else {
         return;
     };
     let (trace_flags, tracer_opt) = match env.cold_suspended.as_ref() {
@@ -331,7 +333,10 @@ pub fn on_call_traced(
         });
     }
 
-    if matched_out.return_trace {
+    // `erts_call_trace`: `return_to` applies to `local` patterns of a process traced
+    // with the `return_to` flag.
+    let return_to = local_pattern && (trace_flags & actor_trace_flags::TF_RETURN_TO) != 0;
+    if matched_out.return_trace || return_to {
         ensure_cold_state(env.cold_suspended)
             .return_trace_frames
             .push(ReturnTraceHook {
@@ -340,6 +345,8 @@ pub fn on_call_traced(
                 fun_atom,
                 arity,
                 exception_trace: matched_out.exception_trace,
+                return_from: matched_out.return_trace,
+                return_to,
             });
     }
 }
@@ -353,6 +360,7 @@ pub fn on_return_traced(
     kctx: &mut KernelTurnCtx<'_>,
     current_call_depth: u32,
     mut ret_val: RawWord,
+    return_site: Option<(u32, u32)>,
 ) -> RawWord {
     let Some(atoms) = env.atoms else {
         return ret_val;
@@ -377,28 +385,62 @@ pub fn on_return_traced(
             continue;
         };
         env.saved_words.push(ret_val);
-        let mfa_tup = alloc_tuple_gc(
-            env,
-            &[
-                RawWord::atom(hook.mod_atom),
-                RawWord::atom(hook.fun_atom),
-                RawWord::small(hook.arity as i64),
-            ],
-        );
+        if hook.return_from {
+            let mfa_tup = alloc_tuple_gc(
+                env,
+                &[
+                    RawWord::atom(hook.mod_atom),
+                    RawWord::atom(hook.fun_atom),
+                    RawWord::small(hook.arity as i64),
+                ],
+            );
+            let ret_now = *env.saved_words.last().unwrap_or(&ret_val);
+            let ret_from_atom = RawWord::atom(atoms.intern("return_from"));
+            let det = build_trace_detached_on_owner(
+                env.heap,
+                atoms,
+                kctx.dir,
+                env.self_pid,
+                trace_flags,
+                &[ret_from_atom, mfa_tup, ret_now],
+            );
+            kctx.events.push(KernelTurnEvent::TraceDeliver {
+                tracer: tracer_pid,
+                payload: det,
+            });
+        }
+        if hook.return_to {
+            // `erts_trace_return_to`: the function holding the return address.
+            let caller = return_site.and_then(|(mod_id, ret_pc)| {
+                let module = env.code_server.and_then(|cs| cs.get_by_id(mod_id))?;
+                let f = module.function_containing_pc(ret_pc)?;
+                Some((module.name_atom, f.fun_atom, f.arity))
+            });
+            let where_w = match caller {
+                Some((m, f, a)) => alloc_tuple_gc(
+                    env,
+                    &[
+                        RawWord::atom(m),
+                        RawWord::atom(f),
+                        RawWord::small(i64::from(a)),
+                    ],
+                ),
+                None => RawWord::atom(ATOM_UNDEFINED),
+            };
+            let det = build_trace_detached_on_owner(
+                env.heap,
+                atoms,
+                kctx.dir,
+                env.self_pid,
+                trace_flags,
+                &[RawWord::atom(atoms.intern("return_to")), where_w],
+            );
+            kctx.events.push(KernelTurnEvent::TraceDeliver {
+                tracer: tracer_pid,
+                payload: det,
+            });
+        }
         ret_val = env.saved_words.pop().unwrap_or(ret_val);
-        let ret_from_atom = RawWord::atom(atoms.intern("return_from"));
-        let det = build_trace_detached_on_owner(
-            env.heap,
-            atoms,
-            kctx.dir,
-            env.self_pid,
-            trace_flags,
-            &[ret_from_atom, mfa_tup, ret_val],
-        );
-        kctx.events.push(KernelTurnEvent::TraceDeliver {
-            tracer: tracer_pid,
-            payload: det,
-        });
     }
     ret_val
 }
@@ -583,6 +625,86 @@ fn build_seq_trace_event_detached(
 
 /// Advances the sender's Lamport clock on `!` / `erlang:send`, emits `{seq_trace, ..., {send, ...}}`
 /// when `SEQ_SEND` is set, and returns the `DetachedSeqTraceToken` to attach to the message.
+/// Reports a message send to the process's `send` tracer and prepares its
+/// sequential trace token. `to` is the destination as written (a registered name
+/// stays an atom, as `trace_send` reports it); `dst_word` is the resolved receiver.
+pub fn on_send(
+    env: &mut InterpTurnEnv<'_, '_>,
+    kctx: &mut KernelTurnCtx<'_>,
+    to: RawWord,
+    dst_word: RawWord,
+    msg_word: RawWord,
+) -> Option<DetachedSeqTraceToken> {
+    if (*kctx.gates & gate_bits::TRACE_SEND_RECV) != 0 {
+        emit_send_trace(env, kctx, to, msg_word);
+    }
+    prepare_seq_send(env, kctx, dst_word, msg_word)
+}
+
+/// `trace_send` (`erl_trace.c`): `{trace, Pid, send, Msg, To}`, or
+/// `send_to_non_existing_process` when `To` is a local pid that does not exist.
+pub fn emit_send_trace(
+    env: &mut InterpTurnEnv<'_, '_>,
+    kctx: &mut KernelTurnCtx<'_>,
+    to: RawWord,
+    msg_word: RawWord,
+) {
+    let Some(atoms) = env.atoms else {
+        return;
+    };
+    let (trace_flags, tracer) = match env.cold_suspended.as_ref() {
+        Some(c) if (c.trace_flags & actor_trace_flags::TF_SEND) != 0 => {
+            (c.trace_flags, c.tracer_pid)
+        }
+        _ => return,
+    };
+    let Some(tracer_pid) = tracer.filter(|&tr| tr != env.self_pid) else {
+        return;
+    };
+    let missing = to.as_pid().is_some() && to != env.self_pid && !kctx.dir.is_alive(to);
+    let op = atoms.intern(if missing {
+        "send_to_non_existing_process"
+    } else {
+        "send"
+    });
+    let det = build_trace_detached_on_owner(
+        env.heap,
+        atoms,
+        kctx.dir,
+        env.self_pid,
+        trace_flags,
+        &[RawWord::atom(op), msg_word, to],
+    );
+    kctx.events.push(KernelTurnEvent::TraceDeliver {
+        tracer: tracer_pid,
+        payload: det,
+    });
+}
+
+/// `trace_receive` (`erl_trace.c`): `{trace, Pid, 'receive', Msg}` as a message
+/// enters the queue of a process traced with `'receive'`. Returns the event and its
+/// tracer, or `None` when the process is not receive-traced.
+pub fn build_receive_trace(
+    heap: &mut RegionOwner,
+    cold: Option<&dreamvm_core_actor::ColdSuspendedState>,
+    atoms: &AtomTable,
+    dir: &dreamvm_core_actor::PidSlotDirectory,
+    pid: RawWord,
+    msg_word: RawWord,
+) -> Option<(RawWord, DetachedTerm)> {
+    let cold = cold.filter(|c| (c.trace_flags & actor_trace_flags::TF_RECEIVE) != 0)?;
+    let tracer = cold.tracer_pid.filter(|&tr| tr != pid)?;
+    let det = build_trace_detached_on_owner(
+        heap,
+        atoms,
+        dir,
+        pid,
+        cold.trace_flags,
+        &[RawWord::atom(atoms.intern("receive")), msg_word],
+    );
+    Some((tracer, det))
+}
+
 pub fn prepare_seq_send(
     env: &mut InterpTurnEnv<'_, '_>,
     kctx: &mut KernelTurnCtx<'_>,
@@ -1142,7 +1264,8 @@ fn eval_erlang_trace(
                 ));
             }
             match name.as_str() {
-                "call" | "arity" | "return_to" => mask |= actor_trace_flags::TF_CALL,
+                "call" | "arity" => mask |= actor_trace_flags::TF_CALL,
+                "return_to" => mask |= actor_trace_flags::TF_RETURN_TO,
                 "procs" | "exiting" => mask |= actor_trace_flags::TF_PROCS,
                 "send" => mask |= actor_trace_flags::TF_SEND,
                 "receive" => mask |= actor_trace_flags::TF_RECEIVE,
@@ -1475,16 +1598,26 @@ fn eval_trace_info(
         match item_name.as_str() {
             "flags" => {
                 let mut list = RawWord::nil();
+                // `trace_info_pid` conses `ERTS_TFLAG__` in `erl_bif_trace.c` order, so the
+                // list reads back in the reverse of that order.
                 let pairs = [
-                    (actor_trace_flags::TF_CALL, "call"),
-                    (actor_trace_flags::TF_PROCS, "procs"),
-                    (actor_trace_flags::TF_SEND, "send"),
-                    (actor_trace_flags::TF_RECEIVE, "receive"),
+                    (actor_trace_flags::TF_RETURN_TO, "return_to"),
                     (
                         actor_trace_flags::TF_GARBAGE_COLLECTION,
                         "garbage_collection",
                     ),
                     (actor_trace_flags::TF_RUNNING, "running"),
+                    (actor_trace_flags::TF_PROCS, "procs"),
+                    (actor_trace_flags::TF_CALL, "call"),
+                    (actor_trace_flags::TF_SET_ON_SPAWN, "set_on_spawn"),
+                    (actor_trace_flags::TF_RECEIVE, "receive"),
+                    (actor_trace_flags::TF_SEND, "send"),
+                    (actor_trace_flags::TF_TS_MONO, "monotonic_timestamp"),
+                    (
+                        actor_trace_flags::TF_TS_STRICT,
+                        "strict_monotonic_timestamp",
+                    ),
+                    (actor_trace_flags::TF_TS_NOW, "timestamp"),
                 ];
                 for &(bit, fname) in pairs.iter().rev() {
                     if (tflags & bit) != 0 {

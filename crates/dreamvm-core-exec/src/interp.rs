@@ -948,7 +948,8 @@ pub fn run_turn_with_kernel(
                 if let Some(kc) = kctx.as_deref_mut()
                     && crate::trace_ops::has_pending_return_trace(env, cur_depth)
                 {
-                    ret_val = crate::trace_ops::on_return_traced(env, kc, cur_depth, ret_val);
+                    let site = env.call_frames.last().map(|f| (f.caller_mod_id, f.ret_pc));
+                    ret_val = crate::trace_ops::on_return_traced(env, kc, cur_depth, ret_val, site);
                     env.regs[0] = ret_val;
                 }
                 if let Some(frame) = env.call_frames.pop() {

@@ -203,6 +203,10 @@ fn send_to_port_or_badsig(
     let Some(port_owner) = subs.port_connected_owner(port) else {
         return;
     };
+    // `do_send`'s `port_common` traces a live port by its id, before the command.
+    if (*kctx.gates & gate_bits::TRACE_SEND_RECV) != 0 {
+        crate::trace_ops::emit_send_trace(env, kctx, port, msg);
+    }
     let decoded = env
         .heap
         .with_turn_read(msg, |read, bw| {
@@ -283,7 +287,7 @@ pub fn emit_beam_send_with_opts(
     };
 
     if dst.as_pid().is_some() {
-        let seq_token = crate::trace_ops::prepare_seq_send(env, kctx, dst, msg);
+        let seq_token = crate::trace_ops::on_send(env, kctx, dst, dst, msg);
         let det = DetachedTerm::from_owner(env.heap, msg);
         kctx.events.push(match seq_token {
             Some(tok) => KernelTurnEvent::TracedSend {
@@ -306,7 +310,7 @@ pub fn emit_beam_send_with_opts(
             send_to_port_or_badsig(env, kctx, reg_target, msg);
             return Ok("ok");
         }
-        let seq_token = crate::trace_ops::prepare_seq_send(env, kctx, reg_target, msg);
+        let seq_token = crate::trace_ops::on_send(env, kctx, dst, reg_target, msg);
         let det = DetachedTerm::from_owner(env.heap, msg);
         kctx.events.push(match seq_token {
             Some(tok) => KernelTurnEvent::TracedSend {
@@ -323,7 +327,7 @@ pub fn emit_beam_send_with_opts(
     }
     if let Some(ref_id) = read_local_ref_id(env.heap, dst) {
         if (ref_id & ALIAS_REF_FLAG) != 0 {
-            let seq_token = crate::trace_ops::prepare_seq_send(env, kctx, dst, msg);
+            let seq_token = crate::trace_ops::on_send(env, kctx, dst, dst, msg);
             let det = DetachedTerm::from_owner(env.heap, msg);
             let prio = priority && (ref_id & ALIAS_PRIORITY_FLAG) != 0;
             kctx.events.push(match seq_token {
@@ -371,7 +375,7 @@ pub fn emit_beam_send_with_opts(
                 if reg_target.as_port().is_some() {
                     send_to_port_or_badsig(env, kctx, reg_target, msg);
                 } else {
-                    let seq_token = crate::trace_ops::prepare_seq_send(env, kctx, reg_target, msg);
+                    let seq_token = crate::trace_ops::on_send(env, kctx, dst, reg_target, msg);
                     let det = DetachedTerm::from_owner(env.heap, msg);
                     kctx.events.push(match seq_token {
                         Some(tok) => KernelTurnEvent::TracedSend {
@@ -388,6 +392,9 @@ pub fn emit_beam_send_with_opts(
             }
             return Ok("ok");
         }
+        if (*kctx.gates & gate_bits::TRACE_SEND_RECV) != 0 {
+            crate::trace_ops::emit_send_trace(env, kctx, dst, msg);
+        }
         if let (Some(subs), Some(atoms)) = (kctx.dir.subsystems(), env.atoms) {
             return subs.dist_send_remote_reg(
                 env.self_pid,
@@ -403,6 +410,11 @@ pub fn emit_beam_send_with_opts(
         return Ok("ok");
     }
     if let Some(ext_kind) = external_id_kind_of(env.heap, dst) {
+        if (*kctx.gates & gate_bits::TRACE_SEND_RECV) != 0
+            && ext_kind != dreamvm_core_heap::etf_wire::EXT_KIND_PORT
+        {
+            crate::trace_ops::emit_send_trace(env, kctx, dst, msg);
+        }
         if ext_kind == dreamvm_core_heap::etf_wire::EXT_KIND_PID {
             if let (Some(subs), Some(atoms)) = (kctx.dir.subsystems(), env.atoms) {
                 return subs.dist_send_remote_pid(
@@ -516,6 +528,7 @@ pub fn flush_self_turn_signals(
         match ev {
             KernelTurnEvent::Send { target, payload } if target == self_pid => {
                 let msg_w = payload.materialize_into(env.heap);
+                trace_self_receive(env, kctx, &mut kept, msg_w);
                 env.mailbox.push_back(msg_w);
             }
             KernelTurnEvent::TracedSend {
@@ -524,6 +537,7 @@ pub fn flush_self_turn_signals(
                 seq_token,
             } if target == self_pid => {
                 let msg_w = payload.materialize_into(env.heap);
+                trace_self_receive(env, kctx, &mut kept, msg_w);
                 env.mailbox.push_back_with_seq(msg_w, Some(seq_token));
             }
             KernelTurnEvent::AliasSend {
@@ -557,6 +571,35 @@ pub fn flush_self_turn_signals(
     }
     *kctx.events = kept;
     terminate
+}
+
+/// The `'receive'` trace event for a message a process sent itself, queued among the
+/// turn's remaining events so it reaches the tracer in order.
+fn trace_self_receive(
+    env: &mut InterpTurnEnv<'_, '_>,
+    kctx: &KernelTurnCtx<'_>,
+    kept: &mut Vec<KernelTurnEvent>,
+    msg_w: RawWord,
+) {
+    if (*kctx.gates & gate_bits::TRACE_SEND_RECV) == 0 {
+        return;
+    }
+    let Some(atoms) = env.atoms else {
+        return;
+    };
+    env.saved_words.push(msg_w);
+    let event = crate::trace_ops::build_receive_trace(
+        env.heap,
+        env.cold_suspended.as_deref(),
+        atoms,
+        kctx.dir,
+        env.self_pid,
+        msg_w,
+    );
+    let _ = env.saved_words.pop();
+    if let Some((tracer, payload)) = event {
+        kept.push(KernelTurnEvent::TraceDeliver { tracer, payload });
+    }
 }
 
 /// How a self-addressed exit signal folds (`handle_exit_signal` with `normal_kills == 0`).
@@ -5917,9 +5960,13 @@ impl SchedulerShard {
                 core::mem::replace(&mut self.drain_signals, Vec::new_in(OriginAlloc::new()));
             batch.reverse();
             if let Some(Some(actor)) = self.slots.get_mut(idx) {
+                let receive_traced = (actor.hot.gates & gate_bits::TRACE_SEND_RECV) != 0;
                 while let Some(sig) = batch.pop() {
                     if matches!(sig, SignalEnvelope::DisplayBacktrace { .. }) {
                         display_backtrace_of(actor, &self.code_server, &self.atoms);
+                    }
+                    if receive_traced {
+                        trace_received_signal(actor, &sig, &self.dir, &self.atoms);
                     }
                     match fold_signal_into_actor(actor, sig, &self.dir, &mut self.timer_wheel) {
                         SignalFoldResult::KeepRunning { woke } => {
@@ -9217,6 +9264,53 @@ pub(crate) fn tuple2_elements(heap: &RegionOwner, w: RawWord) -> Option<[RawWord
         ])
     })
     .flatten()
+}
+
+/// Emits the `'receive'` trace event for a message signal about to enter the queue
+/// of a receive-traced process. An alias reply is traced only when its alias is
+/// still active, since an inactive one never reaches the queue.
+fn trace_received_signal(
+    actor: &mut Actor,
+    sig: &SignalEnvelope,
+    dir: &PidSlotDirectory,
+    atoms: &AtomTable,
+) {
+    let payload = match sig {
+        SignalEnvelope::Message { payload, .. } | SignalEnvelope::TracedMessage { payload, .. } => {
+            payload
+        }
+        SignalEnvelope::AliasReply {
+            alias_ref, payload, ..
+        } if actor
+            .exec
+            .cold_suspended
+            .as_ref()
+            .is_some_and(|c| c.active_aliases.contains(alias_ref)) =>
+        {
+            payload
+        }
+        _ => return,
+    };
+    let msg_w = payload.clone().materialize_into(&mut actor.exec.heap);
+    let pid = actor.hot.pid;
+    let event = crate::trace_ops::build_receive_trace(
+        &mut actor.exec.heap,
+        actor.exec.cold_suspended.as_deref(),
+        atoms,
+        dir,
+        pid,
+        msg_w,
+    );
+    actor.hot.young_top = actor.exec.heap.young_used() as u32;
+    if let Some((tracer, det)) = event {
+        let _ = dir.send_signal(
+            tracer,
+            SignalEnvelope::Message {
+                from: pid,
+                payload: det,
+            },
+        );
+    }
 }
 
 /// Writes a scheduled BEAM process's stack dump for `process_display/2`.

@@ -3195,7 +3195,10 @@ fn finish_bif_call_return(
         if let Some(kc) = kctx
             && crate::trace_ops::has_pending_return_trace(env, cur_depth)
         {
-            val = crate::trace_ops::on_return_traced(env, kc, cur_depth, val);
+            // A traced BIF reports `return_to` as the function that called it, tail
+            // call or not, as OTP's BIF trace wrapper does.
+            let site = Some((*env.active_mod_id, pc as u32));
+            val = crate::trace_ops::on_return_traced(env, kc, cur_depth, val, site);
         }
         env.regs[0] = val;
         if let Some(frame) = env.call_frames.pop() {
@@ -3213,6 +3216,13 @@ fn finish_bif_call_return(
             Err(TurnOutcome::completed(val))
         }
     } else {
+        let bif_depth = env.call_frames.len() as u32 + 1;
+        if let Some(kc) = kctx
+            && crate::trace_ops::has_pending_return_trace(env, bif_depth)
+        {
+            let site = Some((*env.active_mod_id, pc as u32));
+            val = crate::trace_ops::on_return_traced(env, kc, bif_depth, val, site);
+        }
         env.regs[0] = val;
         Ok(Some(pc + 1))
     }
@@ -3431,6 +3441,16 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
     mut kctx: Option<&mut KernelTurnCtx<'_>>,
 ) -> Result<Option<usize>, TurnOutcome> {
     let arity_u = arity as usize;
+
+    // A traced BIF reports its call at its export entry, before its body runs, as
+    // OTP's export breakpoint does. Its `return_from` fires in `finish_bif_call_return`.
+    if let Some(kc) = kctx.as_deref_mut()
+        && (*kc.gates & dreamvm_core_actor::gate_bits::TRACE_CALLS) != 0
+        && is_native_bif_mfa_with_cs(env.atoms, env.code_server, mod_atom, fun_atom, arity)
+    {
+        let depth = env.call_frames.len() as u32 + 1;
+        crate::trace_ops::on_call_traced(env, kc, mod_atom, fun_atom, arity, true, depth);
+    }
 
     // Fast path: `16 B` `BifIC` already resolved to a `CoreBifRegistry` slot (`O(1)` atomic load,
     // zero string/HashMap lookups!).

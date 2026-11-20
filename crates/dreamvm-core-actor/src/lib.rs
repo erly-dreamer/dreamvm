@@ -872,6 +872,8 @@ pub mod actor_trace_flags {
     pub const TF_TS_NOW: u32 = 1 << 7;
     pub const TF_TS_MONO: u32 = 1 << 8;
     pub const TF_TS_STRICT: u32 = 1 << 9;
+    /// `return_to`: report where a `local`-pattern traced call returns to.
+    pub const TF_RETURN_TO: u32 = 1 << 10;
     pub const TF_TS_MASK: u32 = TF_TS_NOW | TF_TS_MONO | TF_TS_STRICT;
     pub const TF_ACTIVE_MASK: u32 =
         TF_CALL | TF_PROCS | TF_SEND | TF_RECEIVE | TF_GARBAGE_COLLECTION | TF_RUNNING;
@@ -895,6 +897,10 @@ pub struct ReturnTraceHook {
     pub fun_atom: u32,
     pub arity: u8,
     pub exception_trace: bool,
+    /// Emit `return_from` (the match spec's `return_trace`).
+    pub return_from: bool,
+    /// Emit `return_to` (process flag `return_to` on a `local` pattern).
+    pub return_to: bool,
 }
 
 /// Resident `seq_trace` token on an `Actor` (`label` is rooted across minor & major GC).
