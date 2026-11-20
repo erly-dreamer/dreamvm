@@ -1256,24 +1256,6 @@ pub fn try_eval_core_bif_ic(
     }
 }
 
-/// OTP's `index_put_entry` (`index.c`) calls `erts_exit` when a new atom does not fit:
-/// it prints `no more index entries in atom_tab (max=Limit)` and stops the VM with
-/// status 1. The calling process does not run again.
-pub(crate) fn halt_atom_table_full(env: &mut InterpTurnEnv<'_, '_>, pc: usize) -> TurnOutcome {
-    if let (Some(atoms), Some(cs)) = (env.atoms, env.code_server) {
-        let full = dreamvm_core_word::AtomTableFull {
-            limit: atoms.limit().reported(),
-        };
-        cs.write_host_output(true, full.erts_exit_message().as_bytes());
-    }
-    *env.pc = pc as u32;
-    *env.reductions_left = 0;
-    TurnOutcome {
-        kind: dreamvm_core_actor::TurnKind::Trap,
-        payload: dreamvm_core_code::pack_halt_trap_payload(1),
-    }
-}
-
 pub fn bif_err_to_reason_word(
     env: &mut InterpTurnEnv<'_, '_>,
     err: BifErr,
@@ -1284,9 +1266,7 @@ pub fn bif_err_to_reason_word(
         BifErr::BadKey => alloc_tuple_gc(env, &[RawWord::atom(ATOM_BADKEY), culprit]),
         BifErr::BadArity => RawWord::atom(ATOM_BADARITY),
         BifErr::BadArith => RawWord::atom(ATOM_BADARITH),
-        // Atom-creating BIFs are never guards, and their call sites halt the VM on
-        // `AtomTableFull` before building a reason.
-        BifErr::SystemLimit | BifErr::AtomTableFull => {
+        BifErr::SystemLimit => {
             let sys_atom = env
                 .atoms
                 .map(|a| a.intern("system_limit"))
@@ -3054,7 +3034,6 @@ fn raise_core_bif_failure(
     arity_u: usize,
 ) -> Result<Option<usize>, TurnOutcome> {
     match failure {
-        CoreBifFailure::Fast(BifErr::AtomTableFull, _) => Err(halt_atom_table_full(env, pc)),
         CoreBifFailure::Fast(err, culprit) => {
             let base = env.saved_words.len();
             env.saved_words.extend_from_slice(&args_copy[..arity_u]);
@@ -3171,10 +3150,6 @@ pub fn eval_nif_start_with_kernel(
                 return Err(TurnOutcome::fault(FAULT_MAX_HEAP_KILLED));
             }
             finish_bif_call_return(env, pc, *reds, val, true, kctx)
-        }
-        Err(CoreBifFailure::Fast(BifErr::AtomTableFull, _)) => {
-            *reds = 0;
-            Err(halt_atom_table_full(env, pc))
         }
         Err(CoreBifFailure::Fast(err, culprit)) => {
             let base = env.saved_words.len();
@@ -6311,9 +6286,6 @@ fn eval_binary_to_term_core(
                 dreamvm_etf::core_wire::CoreEtfErr::SystemLimit => {
                     Err((BifErr::SystemLimit, RawWord::nil()))
                 }
-                dreamvm_etf::core_wire::CoreEtfErr::AtomTableFull => {
-                    Err((BifErr::AtomTableFull, RawWord::nil()))
-                }
                 _ => Err((BifErr::BadArg, RawWord::nil())),
             }
         }
@@ -7176,10 +7148,11 @@ fn eval_system_info(
         "port_limit" | "ets_limit" => RawWord::small(65_536),
         "ets_count" => RawWord::small(0),
         "process_count" => RawWord::small(kctx.map_or(1, |k| k.dir.process_count().max(1) as i64)),
-        "process_limit" => RawWord::small(i64::from(kctx.map_or(
-            dreamvm_core_actor::ProcessLimit::DEFAULT.reported(),
-            |k| k.dir.process_limit().reported(),
-        ))),
+        "process_limit" => RawWord::small(i64::from(
+            kctx.map_or(dreamvm_core_actor::ProcessLimit::DEFAULT.reported(), |k| {
+                k.dir.process_limit().reported()
+            }),
+        )),
         "atom_limit" => RawWord::small(i64::from(atoms.limit().reported())),
         "outstanding_system_requests_limit" => RawWord::small(1_048_576),
         "atom_count" => RawWord::small(atoms.count() as i64),
@@ -8512,9 +8485,14 @@ fn eval_load_binary_bif(
     };
     let loaded = match dreamvm_core_code::beam_loader::load_beam_module(&bytes, atoms) {
         Ok(loaded) => loaded,
+        // DREAM keeps the VM up where OTP's loader would `erts_exit`; the code server
+        // sees an ordinary load error.
         Err(dreamvm_core_code::beam_loader::BeamLoadError::AtomTableFull(_)) => {
-            *reds = 0;
-            return Err(Err(halt_atom_table_full(env, pc)));
+            let system_limit = RawWord::atom(atoms.intern("system_limit"));
+            return Ok(alloc_tuple_gc(
+                env,
+                &[RawWord::atom(ATOM_ERROR), system_limit],
+            ));
         }
         Err(_) => {
             let badfile = RawWord::atom(atoms.intern("badfile"));
@@ -8584,8 +8562,14 @@ fn eval_prepare_loading_bif(
     };
     let loaded = match dreamvm_core_code::beam_loader::load_beam_module(&bytes, atoms) {
         Ok(loaded) => loaded,
+        // DREAM keeps the VM up where OTP's loader would `erts_exit`; the code server
+        // sees an ordinary load error.
         Err(dreamvm_core_code::beam_loader::BeamLoadError::AtomTableFull(_)) => {
-            return Err(Err(halt_atom_table_full(env, pc)));
+            let system_limit = RawWord::atom(atoms.intern("system_limit"));
+            return Ok(alloc_tuple_gc(
+                env,
+                &[RawWord::atom(ATOM_ERROR), system_limit],
+            ));
         }
         Err(_) => {
             let badfile = RawWord::atom(atoms.intern("badfile"));
@@ -9095,7 +9079,10 @@ pub(crate) fn report_emulator_error(
                 RawWord::atom(atoms.intern("emulator")),
                 RawWord::atom(ATOM_TRUE),
             ),
-            (RawWord::atom(atoms.intern("tag")), RawWord::atom(ATOM_ERROR)),
+            (
+                RawWord::atom(atoms.intern("tag")),
+                RawWord::atom(ATOM_ERROR),
+            ),
         ],
     );
     env.saved_words.push(error_logger);
@@ -9113,10 +9100,7 @@ pub(crate) fn report_emulator_error(
             .unwrap_or(RawWord::nil())
     };
     let meta_pairs = [
-        (
-            RawWord::atom(atoms.intern("error_logger")),
-            rooted(env, 1),
-        ),
+        (RawWord::atom(atoms.intern("error_logger")), rooted(env, 1)),
         (RawWord::atom(atoms.intern("gl")), rooted(env, 0)),
         (RawWord::atom(atoms.intern("pid")), env.self_pid),
         (RawWord::atom(atoms.intern("time")), rooted(env, 2)),

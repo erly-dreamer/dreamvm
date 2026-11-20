@@ -881,7 +881,7 @@ fn binary_to_atom_impl<'call>(
     } else {
         match env.atoms.try_intern(&s) {
             Ok(id) => BifRet::ok(BifVal::atom(id)),
-            Err(_) => BifRet::err(BifErr::AtomTableFull),
+            Err(_) => BifRet::err(BifErr::SystemLimit),
         }
     }
 }
@@ -968,7 +968,7 @@ fn list_to_atom_impl<'call>(
     } else {
         match env.atoms.try_intern(&s) {
             Ok(id) => BifRet::ok(BifVal::atom(id)),
-            Err(_) => BifRet::err(BifErr::AtomTableFull),
+            Err(_) => BifRet::err(BifErr::SystemLimit),
         }
     }
 }

@@ -1851,7 +1851,6 @@ fn binary_to_term_impl<'call>(
                 }
             }
             Err(EtfDecodeErr::SystemLimit) => BifRet::err(BifErr::SystemLimit),
-            Err(EtfDecodeErr::AtomTableFull) => BifRet::err(BifErr::AtomTableFull),
             _ => BifRet::err(BifErr::BadArg),
         };
     }
@@ -1874,7 +1873,6 @@ fn binary_to_term_impl<'call>(
             }
         }
         Err(EtfDecodeErr::SystemLimit) => BifRet::err(BifErr::SystemLimit),
-        Err(EtfDecodeErr::AtomTableFull) => BifRet::err(BifErr::AtomTableFull),
         Err(_) => BifRet::err(BifErr::BadArg),
     }
 }

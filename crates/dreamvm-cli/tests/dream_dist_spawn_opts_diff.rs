@@ -184,29 +184,29 @@ fn probes_of(out: &str, who: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-#[test]
-fn dist_spawn_request_option_handling_matches_otp_in_both_directions() {
-    let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
-        return;
-    };
+/// A private epmd, the constant OTP peer, and the peer's full node name.
+struct Topology {
+    _epmd: SpawnedEpmd,
+    _peer: PeerGuard,
+    epmd_port: u16,
+    peer_node: String,
+}
 
+/// Starts the two-node topology, or explains on stderr why the test skips.
+fn topology(otp_root: &Path, cookie: &str, peer_short: &str) -> Option<Topology> {
     let epmd_port = free_port();
-    let _epmd = match SpawnedEpmd::start(&otp_root, epmd_port) {
+    let epmd = match SpawnedEpmd::start(otp_root, epmd_port) {
         Ok(g) => g,
         Err(e) => {
             eprintln!("skip: could not start a private epmd ({e})");
-            return;
+            return None;
         }
     };
-
-    let cookie = "spawn_opts_dist_cookie";
-    let peer_short = "sopeer";
-    let _peer = match PeerGuard::start(&otp_root, epmd_port, peer_short, cookie) {
+    let peer = match PeerGuard::start(otp_root, epmd_port, peer_short, cookie) {
         Ok(g) => g,
         Err(e) => {
             eprintln!("skip: could not start the OTP peer node ({e})");
-            return;
+            return None;
         }
     };
 
@@ -224,9 +224,27 @@ fn dist_spawn_request_option_handling_matches_otp_in_both_directions() {
     );
     let Some(host) = tagged_line(&host_probe, "HOST=").map(|s| s.trim().to_string()) else {
         eprintln!("skip: could not resolve the short hostname; got {host_probe:?}");
+        return None;
+    };
+    Some(Topology {
+        _epmd: epmd,
+        _peer: peer,
+        epmd_port,
+        peer_node: format!("{peer_short}@{host}"),
+    })
+}
+
+#[test]
+fn dist_spawn_request_option_handling_matches_otp_in_both_directions() {
+    let Some(otp_root) = support::otp_root() else {
+        eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
         return;
     };
-    let peer_node = format!("{peer_short}@{host}");
+    let cookie = "spawn_opts_dist_cookie";
+    let Some(topology) = topology(&otp_root, cookie, "sopeer") else {
+        return;
+    };
+    let (epmd_port, peer_node) = (topology.epmd_port, topology.peer_node.clone());
 
     // --- OTP reference. ---
     let otp_out = stdout_of(
@@ -444,4 +462,106 @@ fn inbound_spawn_scheduler_placement_and_offline_reply_match_otp() {
             .args(["-eval", &eval]);
         placement_output(command, who);
     }
+}
+
+/// Probe lines of the process-limit run, in print order.
+const LIMIT_PROBES: &[&str] = &[
+    "PROCESS_LIMIT=",
+    "RECV_AT_LIMIT=",
+    "RECV_AT_LIMIT_MONITOR=",
+    "PEER_STILL_CONNECTED=",
+    "RECV_AFTER_RELEASE=",
+];
+
+/// The node under test fills its own process table, then asks the peer to aim a
+/// `DOP_SPAWN_REQUEST` back at it. `dist.c` answers a request that
+/// `erl_create_process` cannot admit with `{spawn_reply, Ref, error, system_limit}`
+/// and keeps the connection.
+fn limit_eval_src(uname: &str, peer_node: &str) -> String {
+    format!(
+        "{{ok,_}}=net_kernel:start([{uname},shortnames]), \
+         pong=net_adm:ping('{peer_node}'), \
+         Self=self(), \
+         Park=fun() -> receive stop -> ok end end, \
+         Fill=fun F(Acc) -> try spawn(Park) of P -> F([P|Acc]) \
+                            catch error:system_limit -> Acc end end, \
+         Back=fun(Opts) -> \
+             {{relay, '{peer_node}'}} ! {{spawn_req, Self, node(), Opts}}, \
+             receive {{spawn_res, X}} -> X after 5000 -> timeout end \
+         end, \
+         Settle=fun G(0) -> stuck; G(N) -> \
+             case erlang:system_info(process_count) < erlang:system_info(process_limit) of \
+                 true -> ok; false -> timer:sleep(10), G(N-1) end end, \
+         io:format(\"PROCESS_LIMIT=~p~n\",[erlang:system_info(process_limit)]), \
+         Parked=Fill([]), \
+         io:format(\"RECV_AT_LIMIT=~p~n\",[Back([])]), \
+         io:format(\"RECV_AT_LIMIT_MONITOR=~p~n\",[Back([monitor, link])]), \
+         io:format(\"PEER_STILL_CONNECTED=~p~n\",[lists:member('{peer_node}', nodes())]), \
+         [P ! stop || P <- Parked], \
+         ok=Settle(500), \
+         io:format(\"RECV_AFTER_RELEASE=~p~n\",[Back([])]), \
+         halt(0)."
+    )
+}
+
+#[test]
+fn dist_spawn_request_at_the_process_limit_replies_system_limit_like_otp() {
+    let Some(otp_root) = support::otp_root() else {
+        eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
+        return;
+    };
+    let cookie = "spawn_limit_dist_cookie";
+    let Some(topology) = topology(&otp_root, cookie, "slpeer") else {
+        return;
+    };
+    let run = |mut command: Command, who: &str, uname: &str| {
+        let out = stdout_of(
+            command
+                .env("ERL_EPMD_PORT", topology.epmd_port.to_string())
+                .args([
+                    "+P",
+                    "1024",
+                    "-noshell",
+                    "-setcookie",
+                    cookie,
+                    "-eval",
+                    &limit_eval_src(uname, &topology.peer_node),
+                ])
+                .stderr(Stdio::null()),
+        );
+        LIMIT_PROBES
+            .iter()
+            .map(|tag| {
+                let val = tagged_line(&out, tag)
+                    .unwrap_or_else(|| panic!("{who} produced no {tag} line; got {out:?}"));
+                ((*tag).to_owned(), val.trim().to_owned())
+            })
+            .collect::<Vec<_>>()
+    };
+
+    let otp = run(
+        Command::new(otp_root.join("bin/erl")),
+        "OTP reference",
+        "slotp",
+    );
+    let expected = [
+        ("PROCESS_LIMIT=", "1024"),
+        ("RECV_AT_LIMIT=", "system_limit"),
+        ("RECV_AT_LIMIT_MONITOR=", "system_limit"),
+        ("PEER_STILL_CONNECTED=", "true"),
+        ("RECV_AFTER_RELEASE=", "ok"),
+    ]
+    .map(|(tag, val)| (tag.to_owned(), val.to_owned()));
+    assert_eq!(otp, expected, "OTP reference drifted");
+
+    let mut dream = Command::new(support::dream_bin());
+    dream
+        .arg("erl")
+        .env("DREAM_OTP_ROOT", &otp_root)
+        .env("RUST_LOG", "off");
+    let dream = run(dream, "DREAM", "sldrm");
+    assert_eq!(
+        dream, otp,
+        "a DOP_SPAWN_REQUEST past the process limit must get OTP's system_limit reply"
+    );
 }

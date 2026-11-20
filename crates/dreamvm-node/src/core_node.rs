@@ -3716,7 +3716,20 @@ fn handle_inbound_beam_spawn_request(
     for w in elems {
         det_args.push(DetachedTerm::from_owner(&mut owner, w));
     }
-    let (sched_id, child_pid, slot_idx) = shared.dir.reserve_pid_round_robin();
+    // `dist.c` answers a DOP_SPAWN_REQUEST that `erl_create_process` cannot admit with
+    // an `error, system_limit` spawn reply.
+    let Some((sched_id, child_pid, slot_idx)) = shared.dir.try_reserve_pid_round_robin() else {
+        let _ = core_peer.send_dop_spawn_reply(
+            request_ref,
+            from_slot,
+            from_id_serial,
+            0,
+            Err(shared.atoms.intern("system_limit")),
+            &shared.atoms,
+            &shared.nodes,
+        );
+        return;
+    };
     let flags: u64 = u64::from(opts.link) | (u64::from(opts.monitor) << 1);
     let mon_tag = core_peer.register_inbound_spawn_relations(
         request_ref,

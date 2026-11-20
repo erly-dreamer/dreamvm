@@ -718,19 +718,12 @@ impl Default for AtomLimit {
 
 /// A new atom did not fit in the atom table.
 ///
-/// OTP has no exception for this: `index_put_entry` calls `erts_exit`, which prints
-/// [`Self::erts_exit_message`] and stops the VM with exit status 1.
+/// OTP's `index_put_entry` (`index.c`) stops the whole emulator with `erts_exit` here.
+/// DREAM deliberately keeps the VM running instead: callers report a `system_limit`
+/// error to the process that asked for the atom.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AtomTableFull {
     pub limit: u32,
-}
-
-impl AtomTableFull {
-    /// The exact stderr bytes OTP writes; Unix `erts_printf` adds the carriage return.
-    #[must_use]
-    pub fn erts_exit_message(self) -> String {
-        format!("no more index entries in atom_tab (max={})\r\n", self.limit)
-    }
 }
 
 /// Append-only VM-global atom interner pre-populated with bootstrap atoms `1..=27`.

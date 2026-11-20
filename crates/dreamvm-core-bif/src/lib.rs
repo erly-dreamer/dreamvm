@@ -119,9 +119,6 @@ pub enum BifErr {
     BadKey = 4,
     SystemLimit = 5,
     BadArith = 6,
-    /// A new atom did not fit in the atom table. OTP stops the VM instead of raising;
-    /// the BIF caller turns this into that halt.
-    AtomTableFull = 7,
 }
 
 impl BifErr {
@@ -133,7 +130,6 @@ impl BifErr {
             4 => Self::BadKey,
             5 => Self::SystemLimit,
             6 => Self::BadArith,
-            7 => Self::AtomTableFull,
             _ => Self::BadArg,
         }
     }

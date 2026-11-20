@@ -64,7 +64,8 @@ pub enum BeamLoadError {
     RecordChunk(&'static str),
     MissingLocalRecordDefinition(String),
     DebugInfoChunk(crate::debug_info::DebugInfoChunkError),
-    /// The module named a new atom and the atom table is full. OTP stops the VM here.
+    /// The module named a new atom and the atom table is full. OTP stops the emulator
+    /// here; DREAM fails the load and keeps running.
     AtomTableFull(dreamvm_core_word::AtomTableFull),
 }
 

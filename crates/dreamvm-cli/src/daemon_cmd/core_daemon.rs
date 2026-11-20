@@ -171,14 +171,9 @@ fn run_core_node_inner(
         process: resolve_process_limit(config.scheduler.max_processes)?,
         atom: resolve_atom_limit(&args, effective_vm_args)?,
     };
-    let mut vm = build_core_vm_configured(
-        mode,
-        scheduler_total,
-        scheduler_online,
-        unicode_io,
-        limits,
-    )
-    .map_err(DaemonError::load)?;
+    let mut vm =
+        build_core_vm_configured(mode, scheduler_total, scheduler_online, unicode_io, limits)
+            .map_err(DaemonError::load)?;
     vm.configure_code_path(code_path.clone());
 
     let (boot_init_flags, final_init_flags, plain_args, peer_cookies, is_hidden, custom_user_mod) =

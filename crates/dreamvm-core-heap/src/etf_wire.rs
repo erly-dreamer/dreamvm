@@ -15,8 +15,8 @@ use dreamvm_core_word::{
     AtomTable, CLOSURE_FLAG_EXT_FUN, CLOSURE_FLAG_WIRE_FUN, EMPTY_TUPLE_RAW, HDR_BIG_INT,
     HDR_CLOSURE, HDR_COLD_HANDLE, HDR_EXTERNAL_ID, HDR_FLATMAP, HDR_FLOAT, HDR_HAMT_NODE,
     HDR_HEAP_BIN, HDR_KEY_TUPLE, HDR_LOCAL_REF, HDR_NATIVE_REC, HDR_REFC_BIN, HDR_SUB_BIN,
-    HDR_SUBTAG_MASK, HDR_TUPLE, HeaderSubtag, HeaderWord, IMM_ATOM_TAG, IMM_BYTE_MASK,
-    IMM_PID_TAG, IMM_PORT_TAG, KEY_TUPLE_FLAG_ALL_ATOMS, KEY_TUPLE_FLAG_SORTED_CANON, NIL_RAW,
+    HDR_SUBTAG_MASK, HDR_TUPLE, HeaderSubtag, HeaderWord, IMM_ATOM_TAG, IMM_BYTE_MASK, IMM_PID_TAG,
+    IMM_PORT_TAG, KEY_TUPLE_FLAG_ALL_ATOMS, KEY_TUPLE_FLAG_SORTED_CANON, NIL_RAW,
     NodeIdentityTable, NodeSlot, RawWord, SMALL_MAX, SMALL_MIN, SPACE_DETACHED, SPACE_YOUNG,
     TAG_BOXED, TAG_CONS, TAG_MASK, TAG_OVERFLOW, TAG_TUPLE,
 };
@@ -189,8 +189,6 @@ pub enum EtfDecodeErr {
     UnsupportedTag(u8),
     UnknownCacheSlot(u16),
     BadFraming,
-    /// Decoding needed a new atom and the atom table is full. OTP stops the VM here.
-    AtomTableFull,
 }
 
 // ============================================================================
@@ -1904,8 +1902,8 @@ fn encode_term_body_with_cache(
                             let word1 = tail.get(1).ok_or(EtfEncodeErr::BadTerm)?.0;
                             let id0 = word1 as u32;
                             let id1 = u32::from(HeaderWord(hdr).flags());
-                            let id2 = 0x8000_0000
-                                | (RawWord::header_payload(hdr) as u32 & 0x7FFF_FFFF);
+                            let id2 =
+                                0x8000_0000 | (RawWord::header_payload(hdr) as u32 & 0x7FFF_FFFF);
                             out.push(TAG_NEWER_REFERENCE_EXT);
                             out.extend_from_slice(&3u16.to_be_bytes());
                             encode_atom_id(
@@ -3252,9 +3250,7 @@ fn resolve_wire_atom(
             let atom_id = if safe {
                 lookup_atom_readonly(atoms, s).ok_or(EtfDecodeErr::BadArg)?
             } else {
-                atoms
-                    .try_intern(s)
-                    .map_err(|_| EtfDecodeErr::AtomTableFull)?
+                atoms.try_intern(s).map_err(|_| EtfDecodeErr::SystemLimit)?
             };
             Ok((atom_id, s.to_owned()))
         }
@@ -3277,7 +3273,7 @@ fn resolve_wire_atom(
             } else {
                 atoms
                     .try_intern(&s)
-                    .map_err(|_| EtfDecodeErr::AtomTableFull)?
+                    .map_err(|_| EtfDecodeErr::SystemLimit)?
             };
             Ok((atom_id, s))
         }
@@ -3398,9 +3394,7 @@ fn decode_term_body_with_arena(
                 let atom_id = if opts.safe {
                     lookup_atom_readonly(atoms, s).ok_or(EtfDecodeErr::BadArg)?
                 } else {
-                    atoms
-                    .try_intern(s)
-                    .map_err(|_| EtfDecodeErr::AtomTableFull)?
+                    atoms.try_intern(s).map_err(|_| EtfDecodeErr::SystemLimit)?
                 };
                 Some(RawWord::atom(atom_id))
             }
@@ -3425,8 +3419,8 @@ fn decode_term_body_with_arena(
                     lookup_atom_readonly(atoms, &s).ok_or(EtfDecodeErr::BadArg)?
                 } else {
                     atoms
-                    .try_intern(&s)
-                    .map_err(|_| EtfDecodeErr::AtomTableFull)?
+                        .try_intern(&s)
+                        .map_err(|_| EtfDecodeErr::SystemLimit)?
                 };
                 Some(RawWord::atom(atom_id))
             }
@@ -4449,9 +4443,7 @@ pub fn decode_dist_atom_cache_section(
             let atom_id = if safe {
                 lookup_atom_readonly(atoms, s).ok_or(EtfDecodeErr::BadArg)?
             } else {
-                atoms
-                    .try_intern(s)
-                    .map_err(|_| EtfDecodeErr::AtomTableFull)?
+                atoms.try_intern(s).map_err(|_| EtfDecodeErr::SystemLimit)?
             };
             if let Some(slot) = in_cache.slots.get_mut(cix as usize) {
                 *slot = atom_id;

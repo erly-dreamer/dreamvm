@@ -113,10 +113,8 @@ pub enum CoreEtfErr {
     BadOption,
     /// Malformed term, invalid ETF tag, unknown safe atom, or truncated input.
     BadArg,
-    /// System limit or zip-bomb decompression cap exceeded.
+    /// System limit, full atom table, or zip-bomb decompression cap exceeded.
     SystemLimit,
-    /// Decoding needed a new atom and the atom table is full.
-    AtomTableFull,
     /// Unknown local atom index referenced during encode.
     UnknownAtom(u32),
     /// Unknown remote node slot referenced during encode.
@@ -133,7 +131,6 @@ impl core::fmt::Display for CoreEtfErr {
             Self::BadOption => f.write_str("invalid term_to_binary/binary_to_term option"),
             Self::BadArg => f.write_str("invalid ETF term or malformed wire bytes"),
             Self::SystemLimit => f.write_str("ETF system or decompression size limit exceeded"),
-            Self::AtomTableFull => f.write_str("atom table is full"),
             Self::UnknownAtom(id) => write!(f, "unknown atom id {id}"),
             Self::UnknownNode(slot) => write!(f, "unknown node slot {slot}"),
             Self::UnsupportedTerm => f.write_str("unsupported term shape for ETF encode"),
@@ -160,7 +157,6 @@ impl From<EtfDecodeErr> for CoreEtfErr {
     fn from(err: EtfDecodeErr) -> Self {
         match err {
             EtfDecodeErr::SystemLimit => Self::SystemLimit,
-            EtfDecodeErr::AtomTableFull => Self::AtomTableFull,
             EtfDecodeErr::InvalidVersion(_)
             | EtfDecodeErr::Truncated
             | EtfDecodeErr::BadArg

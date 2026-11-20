@@ -20,7 +20,6 @@ use dreamvm_core_actor::{
     enqueue_exit_tuple, fold_signal_into_actor, gate_bits, pack_alias_ref_id_ext,
     read_local_ref_id,
 };
-use dreamvm_core_code::beam_loader::BeamLoadError;
 use dreamvm_core_code::{
     CLOSURE_FLAG_HAS_MOD_ID, CodeGen, CodeLoadError, CodeModule, CodeServer, FAULT_MAX_HEAP_KILLED,
     FAULT_UNCAUGHT_EXCEPTION, NUM_F_REGS, NUM_X_REGS,
@@ -2115,8 +2114,7 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
                     RawWord::atom(ATOM_BADARG),
                 )));
             }
-            let Some((target_sched, child_pid, slot_idx)) =
-                kctx.dir.try_reserve_pid_round_robin()
+            let Some((target_sched, child_pid, slot_idx)) = kctx.dir.try_reserve_pid_round_robin()
             else {
                 return Some(Err(raise_process_table_full(env, kctx, pc, reds)));
             };
@@ -2553,8 +2551,7 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
                 }
             }
             let req_ref_id = alloc_kernel_ref_id();
-            let Some((target_sched, child_pid, slot_idx)) =
-                kctx.dir.try_reserve_pid_round_robin()
+            let Some((target_sched, child_pid, slot_idx)) = kctx.dir.try_reserve_pid_round_robin()
             else {
                 // `erl_create_process` fails an asynchronous request with an
                 // `{Tag, Ref, error, system_limit}` reply unless `reply` suppresses errors.
@@ -6486,11 +6483,9 @@ impl SimCluster {
         while let Some((mod_atom, bytes)) = self.code_server.pop_staged_binary_load() {
             progressed = true;
             let mut moved_to_on_load = false;
-            let loaded = dreamvm_core_code::beam_loader::load_beam_module(&bytes, &self.atoms);
-            if let Err(BeamLoadError::AtomTableFull(full)) = &loaded {
-                self.halt_status = Some(halt_for_full_atom_table(&self.code_server, *full));
-            }
-            if let Ok(code_mod) = loaded {
+            if let Ok(code_mod) =
+                dreamvm_core_code::beam_loader::load_beam_module(&bytes, &self.atoms)
+            {
                 if self.code_server.old_id_of(mod_atom).is_some() {
                     let _ = self.soft_purge(&self.atoms.resolve(mod_atom).unwrap_or_default());
                 }
@@ -6567,11 +6562,7 @@ impl SimCluster {
                             }
                         }
                     }
-                    Err(err) => {
-                        if let BeamLoadError::AtomTableFull(full) = err {
-                            self.halt_status =
-                                Some(halt_for_full_atom_table(&self.code_server, full));
-                        }
+                    Err(_) => {
                         self.code_server.mark_autoload_failed(mod_atom);
                     }
                 }
@@ -7830,13 +7821,6 @@ impl Drop for MultiSchedulerPool {
 }
 
 #[allow(clippy::too_many_arguments)]
-/// The loader found the atom table full: write OTP's `erts_exit` message and return the
-/// exit status 1 that stops the VM.
-fn halt_for_full_atom_table(cs: &CodeServer, full: dreamvm_core_word::AtomTableFull) -> i32 {
-    cs.write_host_output(true, full.erts_exit_message().as_bytes());
-    1
-}
-
 fn pool_service_code_traps(
     shard: &mut SchedulerShard,
     local_cs_ver: &mut u64,
@@ -7882,11 +7866,7 @@ fn pool_service_code_traps(
     // 2. Commit any staged `code:load_binary/3` / `erlang:load_module/2` payloads.
     while let Some((mod_atom, bytes)) = working_cs.pop_staged_binary_load() {
         let mut moved_to_on_load = false;
-        let loaded = dreamvm_core_code::beam_loader::load_beam_module(&bytes, atoms);
-        if let Err(BeamLoadError::AtomTableFull(full)) = &loaded {
-            shard.halt_status = Some(halt_for_full_atom_table(&working_cs, *full));
-        }
-        if let Ok(code_mod) = loaded {
+        if let Ok(code_mod) = dreamvm_core_code::beam_loader::load_beam_module(&bytes, atoms) {
             if working_cs.old_id_of(mod_atom).is_some() {
                 let _ = Arc::make_mut(&mut working_cs).purge(mod_atom, |_| 0);
             }
@@ -7978,10 +7958,7 @@ fn pool_service_code_traps(
                         }
                     }
                 }
-                Err(err) => {
-                    if let BeamLoadError::AtomTableFull(full) = err {
-                        shard.halt_status = Some(halt_for_full_atom_table(&working_cs, full));
-                    }
+                Err(_) => {
                     working_cs.mark_autoload_failed(mod_atom);
                 }
             }

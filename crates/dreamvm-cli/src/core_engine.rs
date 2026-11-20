@@ -1199,20 +1199,19 @@ fn run_cmd_on_core_vm_inner(
     }
 
     let (sched_total, sched_online) = parse_schedulers_from_tokens_and_env(&[], true);
-    let mut vm =
-        match build_core_vm_configured(
-            mode,
-            sched_total,
-            sched_online,
-            default_unicode_io(),
-            CoreVmLimits::default(),
-        ) {
-            Ok(v) => v,
-            Err(err) => {
-                eprintln!("error: {err}");
-                return ExitCode::from(EXIT_INTERNAL);
-            }
-        };
+    let mut vm = match build_core_vm_configured(
+        mode,
+        sched_total,
+        sched_online,
+        default_unicode_io(),
+        CoreVmLimits::default(),
+    ) {
+        Ok(v) => v,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::from(EXIT_INTERNAL);
+        }
+    };
     let _pg = install_core_vm_subsystems(&vm, None, None, None);
     vm.configure_code_path(code_path.clone());
 

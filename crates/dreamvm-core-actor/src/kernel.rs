@@ -1280,7 +1280,9 @@ impl ProcessLimit {
     pub const MAX_REQUEST: u64 = (1 << 27) - 1;
     const MAX_TABLE_SIZE: u32 = 1 << 27;
     /// `ERTS_DEFAULT_MAX_PROCESSES` (`1 << 20`).
-    pub const DEFAULT: Self = Self { table_size: 1 << 20 };
+    pub const DEFAULT: Self = Self {
+        table_size: 1 << 20,
+    };
 
     /// Returns the limit for a `+P` request, or `None` when `erl` would reject it with
     /// `bad number of processes`.
