@@ -43,24 +43,23 @@ multi_scheduling() ->
     Steps ++ [Held, Info()].
 
 dirty_cpu() ->
+    %% OTP applies these changes asynchronously, so `system_info` lags; the
+    %% previous count each `system_flag` call returns is exact.
     Total = erlang:system_info(dirty_cpu_schedulers),
-    Rows = [Total,
-            erlang:system_info(dirty_cpu_schedulers_online),
-            %% OTP applies the change asynchronously, so it is read back
-            %% only through the next call's answer.
-            erlang:system_flag(dirty_cpu_schedulers_online, 1),
-            t(fun() -> erlang:system_flag(dirty_cpu_schedulers_online, 0) end),
-            t(fun() -> erlang:system_flag(dirty_cpu_schedulers_online, Total + 1) end),
-            t(fun() -> erlang:system_flag(dirty_cpu_schedulers_online, x) end),
-            erlang:system_flag(dirty_cpu_schedulers_online, Total),
-            %% Taking schedulers offline scales the dirty CPU schedulers online,
-            %% again asynchronously on OTP; no more than the normal schedulers
-            %% online may run.
-            erlang:system_flag(schedulers_online, 1),
-            t(fun() -> erlang:system_flag(dirty_cpu_schedulers_online, 2) end),
-            erlang:system_flag(schedulers_online, Total),
-            erlang:system_info(dirty_cpu_schedulers_online)],
-    Rows.
+    [Total,
+     erlang:system_info(dirty_cpu_schedulers_online),
+     erlang:system_flag(dirty_cpu_schedulers_online, 1),
+     t(fun() -> erlang:system_flag(dirty_cpu_schedulers_online, 0) end),
+     t(fun() -> erlang:system_flag(dirty_cpu_schedulers_online, Total + 1) end),
+     t(fun() -> erlang:system_flag(dirty_cpu_schedulers_online, x) end),
+     erlang:system_flag(dirty_cpu_schedulers_online, Total),
+     %% Taking schedulers offline scales the dirty CPU schedulers online, and
+     %% no more than the normal schedulers online may run.
+     erlang:system_flag(schedulers_online, 1),
+     t(fun() -> erlang:system_flag(dirty_cpu_schedulers_online, 2) end),
+     erlang:system_flag(dirty_cpu_schedulers_online, 1),
+     erlang:system_flag(schedulers_online, Total),
+     erlang:system_flag(dirty_cpu_schedulers_online, Total)].
 
 requests_limit() ->
     Default = erlang:system_info(outstanding_system_requests_limit),
