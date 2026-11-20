@@ -880,6 +880,31 @@ impl CoreVm {
         Ok(())
     }
 
+    /// Boots the VM the way ERTS does (`erl_init.c`): OTP's preloaded modules, the system code
+    /// purger, then the boot process running `erl_init:start(init, BootArgs)`, which hands
+    /// `boot_args` (the command-line flags, in order) to OTP's `init:boot/1`. `init` then runs
+    /// the boot script, `-s`/`-run`/`-eval` and the `.erlang` file itself.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreVmError`] if the boot support modules cannot be loaded.
+    pub fn boot_through_init(&mut self, boot_args: &[String]) -> Result<RawWord, CoreVmError> {
+        self.preload_boot_support_modules()?;
+        let _ = self.spawn_background_beam_mfa("erts_code_purger", "start", &[]);
+        let args = EtfTerm::List {
+            elements: boot_args
+                .iter()
+                .map(|arg| EtfTerm::Binary(arg.as_bytes().to_vec()))
+                .collect(),
+            tail: Box::new(EtfTerm::Nil),
+        };
+        Ok(self.spawn_background_beam_mfa(
+            "erl_init",
+            "start",
+            &[EtfTerm::Atom(Atom::known("init")), args],
+        ))
+    }
+
     /// Starts the primordial `init` relay and preloaded sinks (`erl_prim_loader`,
     /// `erts_code_purger`) without claiming `user`, `standard_error`, or
     /// `user_drv`, which OTP's `.boot` script (`kernel_sup`) owns.
