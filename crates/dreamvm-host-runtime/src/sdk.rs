@@ -55,8 +55,8 @@ use crate::core_host::{
     CoreScopedCtx, CoreShutdownOutcome, CoreSpawnError, CoreThreadCtx, CoreVm, CoreVmConfig,
 };
 pub use crate::errors::{
-    AtomInternError, CallError, NodeDestError, ReferenceMintError, ResolveError, SendError,
-    WaitError,
+    AtomInternError, CallError, NodeDestError, PidScopeError, ReferenceMintError, ResolveError,
+    SendError, WaitError,
 };
 pub use crate::node_dest::{IntoNodeDest, NodeDest};
 pub use crate::process_effects::{ProcessEffectError, ProcessMonitor};
@@ -4114,6 +4114,29 @@ impl Node {
         let words = [id as u32, (id >> 32) as u32, 0];
         Ok(Ref::new(inner.node_atom.clone(), inner.creation, &words)
             .expect("a three-word local reference is valid"))
+    }
+
+    /// Scopes `pid` to this node as a [`ProcessHandle`] for sends and calls.
+    ///
+    /// This only imports the address: it does not check that the process is
+    /// alive, so a send to a gone pid is dropped as usual. Spawn APIs already
+    /// return handles; this is for a pid that arrived in a message.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PidScopeError::NotLocal`] for a pid of another node or
+    /// incarnation, or [`PidScopeError::VmStopped`].
+    pub fn try_assume_pid_scope(&self, pid: &Pid) -> Result<ProcessHandle, PidScopeError> {
+        let inner = &self.core.inner;
+        if inner.stopped.load(Ordering::Acquire) {
+            return Err(PidScopeError::VmStopped);
+        }
+        let raw = erly_pid_to_local_raw_word(pid, inner.node_atom.as_str(), inner.creation)
+            .ok_or_else(|| PidScopeError::NotLocal { pid: pid.clone() })?;
+        Ok(ProcessHandle {
+            core: self.core.handle_for_raw(raw),
+            node: self.clone(),
+        })
     }
 
     /// Resolves a locally registered process name.

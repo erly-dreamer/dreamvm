@@ -168,3 +168,19 @@ pub enum ReferenceMintError {
     #[error("VM is stopped")]
     VmStopped,
 }
+
+/// Why [`Node::try_assume_pid_scope`](crate::Node::try_assume_pid_scope) did
+/// not scope a pid.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum PidScopeError {
+    /// The VM has stopped.
+    #[error("VM is stopped")]
+    VmStopped,
+    /// The pid names another node or another incarnation of this one, or a
+    /// process number this node cannot have; it needs distribution to reach.
+    #[error("{pid} is not a pid of this node")]
+    NotLocal {
+        /// The pid.
+        pid: Pid,
+    },
+}

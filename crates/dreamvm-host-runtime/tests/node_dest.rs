@@ -183,3 +183,27 @@ fn refs_are_unique_and_atom_names_are_bounded() {
     assert_eq!(node.make_ref(), Err(ReferenceMintError::VmStopped));
     assert_eq!(node.intern_atom("late"), Err(AtomInternError::VmStopped));
 }
+
+#[test]
+fn a_pid_from_a_message_scopes_to_a_handle_without_a_liveness_check() {
+    let vm = Vm::start_blocking(VmConfig::new()).expect("VM boots");
+    let node = vm.node();
+    let handle = node
+        .spawn_service_blocking(ServiceSpec::typed(|| Echoer))
+        .expect("service starts");
+    let scoped = node.try_assume_pid_scope(handle.pid()).expect("local pid");
+    assert_eq!(
+        node.call_blocking(&scoped, Echo, Duration::from_secs(5))
+            .unwrap(),
+        atom("pong")
+    );
+
+    let remote = erly_symbols::Pid::new(atom("elsewhere@nohost"), 1, 0, 0);
+    assert!(matches!(
+        node.try_assume_pid_scope(&remote),
+        Err(dreamvm_host_runtime::PidScopeError::NotLocal { .. })
+    ));
+    assert!(handle.exit("shutdown"));
+    drop((handle, scoped));
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+}
