@@ -28,6 +28,25 @@ use crate::beam_ops::{
 use crate::cluster::{KernelTurnCtx, KernelTurnEvent};
 use crate::interp::{InterpTurnEnv, exceeds_max_heap_kill, gc_turn_roots, gc_turn_roots_full};
 
+/// OTP's 64-bit small integers span `-2^59 ..= 2^59 - 1` (60 bits); DREAM's own smalls
+/// are wider, so `seq_trace` counters check OTP's range explicitly.
+const OTP_SMALL_BITS: u32 = 60;
+
+/// `unsigned_val` of an OTP small: the 60-bit pattern a `seq_trace` counter holds.
+fn seq_counter_of(w: RawWord) -> Option<u64> {
+    let n = w.as_small()?;
+    let limit = 1i64 << (OTP_SMALL_BITS - 1);
+    (-limit..limit)
+        .contains(&n)
+        .then_some((n as u64) & ((1u64 << OTP_SMALL_BITS) - 1))
+}
+
+/// `make_small` of a `seq_trace` counter: its low 60 bits, sign-extended.
+fn seq_counter_word(v: u64) -> RawWord {
+    let shift = 64 - OTP_SMALL_BITS;
+    RawWord::small(((v << shift) as i64) >> shift)
+}
+
 fn alloc_ts_on_owner(
     owner: &mut RegionOwner,
     dir: &dreamvm_core_actor::PidSlotDirectory,
@@ -500,6 +519,28 @@ fn sync_actor_seq_epoch(
     cur_ep
 }
 
+/// The caller's `{Flags, Label, Serial, From, LastCnt}` sequential trace token, or
+/// `[]` without one (`process_info(self(), sequential_trace_token)`).
+pub(crate) fn own_seq_token_word(
+    env: &mut InterpTurnEnv<'_, '_>,
+    kctx: &mut KernelTurnCtx<'_>,
+) -> RawWord {
+    sync_actor_seq_epoch(env.cold_suspended, kctx.gates, kctx.dir);
+    match env.cold_suspended.as_ref().and_then(|c| c.seq_token) {
+        None => RawWord::nil(),
+        Some(t) => alloc_tuple_gc(
+            env,
+            &[
+                RawWord::small(t.flags as i64),
+                t.label,
+                seq_counter_word(t.serial),
+                t.sender,
+                seq_counter_word(t.lastcnt),
+            ],
+        ),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_seq_trace_event_detached(
     owner: &mut RegionOwner,
@@ -517,8 +558,8 @@ fn build_seq_trace_event_detached(
     ensure_proc_vec_space(&mut owner.young, owner.young_top, 13);
     let ser_idx = owner.young_top;
     owner.young[ser_idx] = RawWord::tuple_header(2);
-    owner.young[ser_idx + 1] = RawWord::small(lastcnt as i64);
-    owner.young[ser_idx + 2] = RawWord::small(serial as i64);
+    owner.young[ser_idx + 1] = seq_counter_word(lastcnt);
+    owner.young[ser_idx + 2] = seq_counter_word(serial);
     let ser_tup = RawWord::direct(TAG_TUPLE, SPACE_YOUNG, ser_idx);
 
     let info_idx = ser_idx + 3;
@@ -559,7 +600,7 @@ pub fn prepare_seq_send(
     let cur_ep = sync_actor_seq_epoch(env.cold_suspended, kctx.gates, kctx.dir);
     let cold = env.cold_suspended.as_mut()?;
     let mut tok = cold.seq_token?;
-    cold.seq_trace_clock = cold.seq_trace_clock.saturating_add(1);
+    cold.seq_trace_clock = cold.seq_trace_clock.wrapping_add(1);
     tok.serial = cold.seq_trace_clock;
     tok.lastcnt = cold.seq_trace_lastcnt;
     tok.sender = env.self_pid;
@@ -717,7 +758,7 @@ pub fn emit_spawn_seq_trace(
 
     let (l0, s1) = {
         let cold = env.cold_suspended.as_mut().unwrap();
-        cold.seq_trace_clock = cold.seq_trace_clock.saturating_add(1);
+        cold.seq_trace_clock = cold.seq_trace_clock.wrapping_add(1);
         (cold.seq_trace_lastcnt, cold.seq_trace_clock)
     };
     let s2 = s1.saturating_add(1);
@@ -933,7 +974,7 @@ pub fn try_eval_trace_or_reg_bif<'code>(
             }
             Some(Ok(RawWord::atom(ATOM_TRUE)))
         }
-        _ => None,
+        _ => crate::system_trace::try_eval(env, kctx, pc, *reds, mod_name, fname, arity),
     }
 }
 
@@ -1560,9 +1601,9 @@ fn eval_seq_trace(
                     &[
                         RawWord::small(t.flags as i64),
                         t.label,
-                        RawWord::small(t.serial as i64),
+                        seq_counter_word(t.serial),
                         t.sender,
-                        RawWord::small(t.lastcnt as i64),
+                        seq_counter_word(t.lastcnt),
                     ],
                 );
                 let _ = env.saved_words.pop();
@@ -1584,9 +1625,9 @@ fn eval_seq_trace(
                 }
                 let fl = read.tuple_element_1based(bw, 1)?.as_small()? as u8;
                 let lbl = read.tuple_element_1based(bw, 2)?.raw();
-                let ser = read.tuple_element_1based(bw, 3)?.as_small()? as u64;
+                let ser = seq_counter_of(read.tuple_element_1based(bw, 3)?.raw())?;
                 let snd = read.tuple_element_1based(bw, 4)?.raw();
-                let lcnt = read.tuple_element_1based(bw, 5)?.as_small()? as u64;
+                let lcnt = seq_counter_of(read.tuple_element_1based(bw, 5)?.raw())?;
                 snd.as_pid()?;
                 Some((fl, lbl, ser, snd, lcnt))
             })
@@ -1656,14 +1697,8 @@ fn eval_seq_trace(
                     if read.tuple_arity(bw)? != 2 {
                         return None;
                     }
-                    let lc = read
-                        .tuple_element_1based(bw, 1)?
-                        .as_small()
-                        .filter(|&n| n >= 0)? as u64;
-                    let sr = read
-                        .tuple_element_1based(bw, 2)?
-                        .as_small()
-                        .filter(|&n| n >= 0)? as u64;
+                    let lc = seq_counter_of(read.tuple_element_1based(bw, 1)?.raw())?;
+                    let sr = seq_counter_of(read.tuple_element_1based(bw, 2)?.raw())?;
                     Some((lc, sr))
                 })
                 .flatten();
@@ -1688,10 +1723,7 @@ fn eval_seq_trace(
             };
             Ok(alloc_tuple_gc(
                 env,
-                &[
-                    RawWord::small(prev_lc as i64),
-                    RawWord::small(prev_sr as i64),
-                ],
+                &[seq_counter_word(prev_lc), seq_counter_word(prev_sr)],
             ))
         }
         "send"
@@ -1724,10 +1756,9 @@ fn eval_seq_trace(
             let cold = ensure_tok(env.cold_suspended, kctx.gates, env.self_pid, cur_ep);
             let tok = cold.seq_token.as_mut().unwrap();
             let prev = (tok.flags & bit) != 0;
+            // Every flag, the three timestamp kinds included, is an independent bit
+            // (`erts_seq_trace`); the event builder picks which timestamp to emit.
             if new_bool {
-                if matches!(bit, SEQ_TIMESTAMP | SEQ_STRICT_MON_TS | SEQ_MON_TS) {
-                    tok.flags &= !(SEQ_TIMESTAMP | SEQ_STRICT_MON_TS | SEQ_MON_TS);
-                }
                 tok.flags |= bit;
             } else {
                 tok.flags &= !bit;
@@ -1782,10 +1813,7 @@ fn eval_seq_trace_info(
             Some(tok) => {
                 let pair = alloc_tuple_gc(
                     env,
-                    &[
-                        RawWord::small(tok.lastcnt as i64),
-                        RawWord::small(tok.serial as i64),
-                    ],
+                    &[seq_counter_word(tok.lastcnt), seq_counter_word(tok.serial)],
                 );
                 Ok(alloc_tuple_gc(env, &[what_w, pair]))
             }
@@ -1826,9 +1854,8 @@ fn eval_seq_trace_print(
     let Some(tok_snapshot) = env.cold_suspended.as_ref().and_then(|c| c.seq_token) else {
         return Ok(RawWord::atom(ATOM_FALSE));
     };
-    if (tok_snapshot.flags & SEQ_PRINT) == 0 {
-        return Ok(RawWord::atom(ATOM_FALSE));
-    }
+    // `seq_trace_print_1,2` answer `true` and advance the serial whenever a token is
+    // present (and its label matches); the `print` flag only gates the output.
     let msg_w = if has_label_arg {
         let label_arg = env.regs[0];
         if !eq_exact(env.heap, label_arg, tok_snapshot.label) {
@@ -1841,7 +1868,7 @@ fn eval_seq_trace_print(
 
     let (lastcnt, serial, label_w) = {
         let cold = env.cold_suspended.as_mut().unwrap();
-        cold.seq_trace_clock = cold.seq_trace_clock.saturating_add(1);
+        cold.seq_trace_clock = cold.seq_trace_clock.wrapping_add(1);
         let tok = cold.seq_token.as_mut().unwrap();
         tok.serial = cold.seq_trace_clock;
         tok.lastcnt = cold.seq_trace_lastcnt;
@@ -1849,7 +1876,8 @@ fn eval_seq_trace_print(
         (tok.lastcnt, tok.serial, tok.label)
     };
 
-    if let Some(atoms) = env.atoms
+    if (tok_snapshot.flags & SEQ_PRINT) != 0
+        && let Some(atoms) = env.atoms
         && let Some(seq_tracer) = kctx
             .dir
             .get_system_seq_tracer()

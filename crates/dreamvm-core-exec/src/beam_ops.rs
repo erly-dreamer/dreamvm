@@ -6824,6 +6824,8 @@ fn is_erlang_runtime_builtin_export(fname: &str, arity: u8) -> bool {
             | ("link", 1 | 2)
             | ("unlink", 1)
             | ("resume_process", 1)
+            | ("trace_delivered", 1)
+            | ("system_profile", 0 | 2)
             | ("monitor", 2 | 3)
             | ("demonitor", 1 | 2)
             | ("alias", 0 | 1)
@@ -7560,35 +7562,17 @@ fn eval_system_info(
         | "ets_always_compress"
         | "io_thread"
         | "dynamic_trace"
-        | "dynamic_trace_probes"
-        | "sequential_tracer" => bool_word(false),
-        "alloc_util_allocators" => {
-            let names: Vec<RawWord> = ALLOC_UTIL_ALLOCATORS
-                .iter()
-                .map(|name| RawWord::atom(atoms.intern(name)))
-                .collect();
-            let mut list = RawWord::nil();
-            for &name in names.iter().rev() {
-                list = alloc_cons_gc(env, name, list);
-            }
-            list
+        | "dynamic_trace_probes" => bool_word(false),
+        // `{sequential_tracer, Tracer | false}` (`erts_get_system_seq_tracer`).
+        "sequential_tracer" => {
+            let tracer = kctx
+                .and_then(|k| k.dir.get_system_seq_tracer())
+                .unwrap_or(RawWord::atom(ATOM_FALSE));
+            alloc_tuple_gc(
+                env,
+                &[RawWord::atom(atoms.intern("sequential_tracer")), tracer],
+            )
         }
-        "os_monotonic_time_source" => {
-            let now = dreamvm_core_heap::clock::core_monotonic_epoch()
-                .elapsed()
-                .as_nanos();
-            os_time_source_gc(env, atoms, "CLOCK_MONOTONIC", true, now)
-        }
-        "os_system_time_source" => {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos());
-            os_time_source_gc(env, atoms, "CLOCK_REALTIME", false, now)
-        }
-        // Erlang monotonic time counts native nanoseconds from the VM's clock
-        // epoch, so it starts at zero and ends at the largest native value.
-        "start_time" => RawWord::small(0),
-        "end_time" => alloc_i64_gc(env, i64::MAX),
         "time_warp_mode" => RawWord::atom(atoms.intern("no_time_warp")),
         "time_offset" => RawWord::atom(atoms.intern("final")),
         "heap_type" => RawWord::atom(atoms.intern("private")),
@@ -8780,6 +8764,9 @@ pub fn is_native_bif_mfa_with_cs(
                 ("cmp_term", 2)
                     | ("suspend_process", 2)
                     | ("process_display", 2)
+                    | ("system_monitor", 1 | 3)
+                    | ("trace_session_create", 3)
+                    | ("trace_session_destroy", 1)
                     | ("erase_persistent_terms", 0)
                     | ("prepare_loading", 2)
                     | ("spawn_system_process", 3)

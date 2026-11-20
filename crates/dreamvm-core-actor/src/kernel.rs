@@ -928,6 +928,9 @@ pub struct SchedulerShardDir {
     dirty_slots: Mutex<Vec<u32, OriginAlloc<Processes>>>,
     has_code_events: AtomicBool,
     code_events: Mutex<Vec<(u8, u32, bool)>>,
+    /// Trace-delivered barriers and profile changes. Posting one raises `has_spawns`, so
+    /// a scheduler with no control work pays nothing new between turns.
+    control: Mutex<Vec<crate::trace_registry::ShardControl>>,
     pub doorbell: SchedulerDoorbell,
     /// Counters `erlang:statistics/1` reads; only this shard's scheduler writes them.
     pub stats: ShardStatistics,
@@ -1116,6 +1119,7 @@ impl SchedulerShardDir {
             dirty_slots: Mutex::new(Vec::new_in(OriginAlloc::new())),
             has_code_events: AtomicBool::new(false),
             code_events: Mutex::new(Vec::new()),
+            control: Mutex::new(Vec::new()),
             doorbell: SchedulerDoorbell::new(),
             stats: ShardStatistics::default(),
         }
@@ -1200,6 +1204,22 @@ impl SchedulerShardDir {
     #[inline(always)]
     pub fn has_pending_spawns(&self) -> bool {
         self.has_spawns.load(Ordering::Acquire)
+    }
+
+    /// Queues control work for this scheduler's next drain and wakes it.
+    pub fn post_control(&self, item: crate::trace_registry::ShardControl) {
+        self.control
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(item);
+        self.has_spawns.store(true, Ordering::Release);
+        self.doorbell.notify();
+    }
+
+    /// Takes the queued control work. Call after [`Self::drain_spawns`] found the
+    /// shared `has_spawns` flag raised.
+    pub fn take_control(&self) -> Vec<crate::trace_registry::ShardControl> {
+        core::mem::take(&mut *self.control.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
     pub fn drain_spawns(&self, out: &mut Vec<PendingSpawn, OriginAlloc<Processes>>) {
@@ -1805,6 +1825,10 @@ pub struct PidSlotDirectory {
     local_node_atom: AtomicU32,
     reg_names: Mutex<(HashMap<u32, RawWord>, HashMap<u64, u32>)>,
     system_seq_tracer: RwLock<Option<RawWord>>,
+    /// System monitor, system profile, and trace-session settings.
+    pub trace_registry: Mutex<crate::trace_registry::TraceRegistry>,
+    /// Mirror of the registry's monitor flags for emit sites.
+    pub monitor_flags: crate::trace_registry::MonitorFlags,
     seq_reset_epoch: AtomicU64,
     trace_ts_counter: AtomicU64,
     virtual_clock_ms: AtomicU64,
@@ -1848,6 +1872,8 @@ impl PidSlotDirectory {
             local_node_atom: AtomicU32::new(0),
             reg_names: Mutex::new((HashMap::new(), HashMap::new())),
             system_seq_tracer: RwLock::new(None),
+            trace_registry: Mutex::new(crate::trace_registry::TraceRegistry::default()),
+            monitor_flags: crate::trace_registry::MonitorFlags::default(),
             seq_reset_epoch: AtomicU64::new(1),
             trace_ts_counter: AtomicU64::new(1),
             virtual_clock_ms: AtomicU64::new(0),

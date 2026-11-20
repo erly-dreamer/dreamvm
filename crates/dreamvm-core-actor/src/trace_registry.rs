@@ -1,0 +1,195 @@
+//! Per-VM system monitor, system profile, and trace-session settings
+//! (`erts_trace_session_0`, the session list, and `erts_system_profile*` in
+//! `erts/emulator/beam/erl_bif_trace.c`).
+//!
+//! The registry is the single owner of these settings. Emit sites never lock
+//! it: a profile change reaches each scheduler through its control queue
+//! ([`ShardControl::Profile`]), and the monitor flags that hot paths test are
+//! mirrored in atomics that stay zero while nothing is monitored.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use dreamvm_core_word::RawWord;
+
+use crate::kernel::DetachedTerm;
+
+/// `erlang:system_monitor/2` / `trace:system/3` options of one session
+/// (`struct system_monitor_session`). A limit of `0` is off.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SystemMonitorSpec {
+    pub receiver: Option<RawWord>,
+    pub long_gc: u64,
+    pub long_schedule: u64,
+    pub large_heap: u64,
+    /// `{long_message_queue, {Off, On}}`.
+    pub long_message_queue: Option<(u64, u64)>,
+    pub busy_port: bool,
+    pub busy_dist_port: bool,
+}
+
+/// Timestamp kind of `system_profile/2` events (`erts_system_profile_ts_type`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProfileTimestamp {
+    Now,
+    Monotonic,
+    StrictMonotonic,
+}
+
+/// `erlang:system_profile/2` settings.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SystemProfileSpec {
+    pub receiver: RawWord,
+    pub exclusive: bool,
+    pub scheduler: bool,
+    pub runnable_procs: bool,
+    pub runnable_ports: bool,
+    pub timestamp: ProfileTimestamp,
+}
+
+/// The tracer a dynamic trace session was created with (`erts_term_to_tracer`).
+#[derive(Clone, Debug)]
+pub enum SessionTracer {
+    None,
+    /// A local process or port.
+    Local(RawWord),
+    /// `{TracerModule, TracerState}`.
+    Module(DetachedTerm),
+}
+
+/// One `trace:session_create/3` session.
+#[derive(Debug)]
+pub struct TraceSession {
+    pub name_atom: u32,
+    pub weak_id: i64,
+    /// Id of the reference in the strong handle `{Ref, {Name, WeakId}}`.
+    pub handle_ref: u64,
+    pub tracer: SessionTracer,
+    pub monitor: SystemMonitorSpec,
+}
+
+/// All trace-session-scoped settings of one VM.
+#[derive(Debug, Default)]
+pub struct TraceRegistry {
+    /// The static `legacy` session behind `erlang:system_monitor/0,1,2`.
+    pub legacy_monitor: SystemMonitorSpec,
+    pub profile: Option<SystemProfileSpec>,
+    pub sessions: Vec<TraceSession>,
+    next_weak_id: i64,
+}
+
+impl TraceRegistry {
+    /// Registers a session and returns its weak id.
+    pub fn create_session(
+        &mut self,
+        name_atom: u32,
+        handle_ref: u64,
+        tracer: SessionTracer,
+    ) -> i64 {
+        let weak_id = self.next_weak_id;
+        self.next_weak_id += 1;
+        self.sessions.push(TraceSession {
+            name_atom,
+            weak_id,
+            handle_ref,
+            tracer,
+            monitor: SystemMonitorSpec::default(),
+        });
+        weak_id
+    }
+
+    pub fn session_mut(&mut self, name_atom: u32, weak_id: i64) -> Option<&mut TraceSession> {
+        self.sessions
+            .iter_mut()
+            .find(|s| s.name_atom == name_atom && s.weak_id == weak_id)
+    }
+
+    /// Removes a session; returns whether it was alive (`trace_session_destroy`).
+    pub fn destroy_session(&mut self, name_atom: u32, weak_id: i64) -> bool {
+        let before = self.sessions.len();
+        self.sessions
+            .retain(|s| !(s.name_atom == name_atom && s.weak_id == weak_id));
+        self.sessions.len() != before
+    }
+
+    /// Every receiver of `busy_port` (or `busy_dist_port`) monitor events.
+    pub fn busy_receivers(&self, dist: bool) -> Vec<RawWord> {
+        core::iter::once(&self.legacy_monitor)
+            .chain(self.sessions.iter().map(|s| &s.monitor))
+            .filter(|m| if dist { m.busy_dist_port } else { m.busy_port })
+            .filter_map(|m| m.receiver)
+            .collect()
+    }
+
+    /// The monitor flags hot paths consult, recomputed after every change.
+    pub fn monitor_flags(&self) -> u32 {
+        core::iter::once(&self.legacy_monitor)
+            .chain(self.sessions.iter().map(|s| &s.monitor))
+            .filter(|m| m.receiver.is_some())
+            .fold(0, |acc, m| {
+                acc | if m.busy_port { MONITOR_BUSY_PORT } else { 0 }
+                    | if m.busy_dist_port {
+                        MONITOR_BUSY_DIST_PORT
+                    } else {
+                        0
+                    }
+            })
+    }
+}
+
+/// [`TraceRegistry::monitor_flags`] bit: some session monitors `busy_port`.
+pub const MONITOR_BUSY_PORT: u32 = 1 << 0;
+/// [`TraceRegistry::monitor_flags`] bit: some session monitors `busy_dist_port`.
+pub const MONITOR_BUSY_DIST_PORT: u32 = 1 << 1;
+
+/// Relaxed mirror of [`TraceRegistry::monitor_flags`] for emit sites.
+#[derive(Debug, Default)]
+pub struct MonitorFlags(AtomicU32);
+
+impl MonitorFlags {
+    #[inline(always)]
+    pub fn get(&self) -> u32 {
+        self.0.load(Ordering::Relaxed)
+    }
+
+    pub fn set(&self, flags: u32) {
+        self.0.store(flags, Ordering::Relaxed);
+    }
+}
+
+/// `erlang:trace_delivered/1`'s all-schedulers barrier (`ErtsTraceDeliveredAll`):
+/// each scheduler acknowledges between turns, after the trace messages of every
+/// turn it already ran were routed, and the last one sends the reply.
+#[derive(Debug)]
+pub struct TraceDeliveredBarrier {
+    remaining: AtomicU32,
+    pub requester: RawWord,
+    reply: std::sync::Mutex<Option<DetachedTerm>>,
+}
+
+impl TraceDeliveredBarrier {
+    pub fn new(schedulers: u32, requester: RawWord, reply: DetachedTerm) -> Arc<Self> {
+        Arc::new(Self {
+            remaining: AtomicU32::new(schedulers),
+            requester,
+            reply: std::sync::Mutex::new(Some(reply)),
+        })
+    }
+
+    /// Records one scheduler's acknowledgement; the last returns the reply.
+    pub fn acknowledge(&self) -> Option<DetachedTerm> {
+        if self.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.reply.lock().unwrap_or_else(|e| e.into_inner()).take()
+        } else {
+            None
+        }
+    }
+}
+
+/// Work a scheduler takes from its control queue before its next turn.
+#[derive(Debug)]
+pub enum ShardControl {
+    TraceDelivered(Arc<TraceDeliveredBarrier>),
+    /// The new `system_profile/2` settings (`None` when cleared).
+    Profile(Option<SystemProfileSpec>),
+}

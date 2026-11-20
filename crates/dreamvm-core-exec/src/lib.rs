@@ -19,6 +19,7 @@ pub mod interp;
 pub mod polyglot;
 pub mod programs;
 pub mod runtime;
+pub mod system_trace;
 pub mod trace_ops;
 
 pub use cluster::{

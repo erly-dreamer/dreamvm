@@ -1,0 +1,628 @@
+//! System monitors, system profiles, dynamic trace sessions, and
+//! `erlang:trace_delivered/1` (`erts/emulator/beam/erl_bif_trace.c`).
+//!
+//! Settings live in the VM's [`TraceRegistry`]. This module parses and renders them
+//! exactly as OTP does: `system_monitor_make_list` and `system_profile_get` rebuild
+//! option lists in a fixed order, thresholds are clamped by `term_to_limit`, and a
+//! rejected option list leaves the previous settings untouched.
+
+use dreamvm_core_actor::trace_registry::{
+    ProfileTimestamp, SessionTracer, ShardControl, SystemMonitorSpec, SystemProfileSpec,
+    TraceDeliveredBarrier,
+};
+use dreamvm_core_actor::{DetachedTerm, TurnOutcome, alloc_kernel_ref_id, read_local_ref_id};
+use dreamvm_core_heap::RegionOwner;
+use dreamvm_core_word::{
+    ATOM_BADARG, ATOM_FALSE, ATOM_OK, ATOM_TRUE, ATOM_UNDEFINED, AtomTable, RawWord,
+};
+
+use crate::beam_ops::{
+    alloc_cons_gc, alloc_tuple_gc, raise_bif_error_with_cause, raise_bif_error_with_frame,
+    unpack_proper_list,
+};
+use crate::cluster::{KernelTurnCtx, alloc_local_ref_gc, tuple2_elements as tuple2};
+use crate::interp::InterpTurnEnv;
+
+type BifResult = Result<RawWord, Result<usize, TurnOutcome>>;
+
+/// Evaluates the system monitor, system profile, trace session, and `trace_delivered`
+/// BIFs, or returns `None` for any other function.
+pub fn try_eval(
+    env: &mut InterpTurnEnv<'_, '_>,
+    kctx: &mut KernelTurnCtx<'_>,
+    pc: usize,
+    reds: u32,
+    mod_name: &str,
+    fname: &str,
+    arity: u8,
+) -> Option<BifResult> {
+    let atoms = env.atoms?;
+    let result = match (mod_name, fname, arity) {
+        ("erlang", "trace_delivered", 1) => trace_delivered(env, kctx, pc, reds, atoms),
+        ("erlang", "system_profile", 0) => Ok(profile_term(env, atoms, &current_profile(kctx))),
+        ("erlang", "system_profile", 2) => system_profile(env, kctx, pc, reds, atoms),
+        ("erts_internal", "system_monitor", 1) => system_monitor_get(env, kctx, pc, reds, atoms),
+        ("erts_internal", "system_monitor", 3) => system_monitor_set(env, kctx, pc, reds, atoms),
+        ("erts_internal", "trace_session_create", 3) => session_create(env, kctx, pc, reds, atoms),
+        ("erts_internal", "trace_session_destroy", 1) => {
+            session_destroy(env, kctx, pc, reds, atoms)
+        }
+        _ => return None,
+    };
+    Some(result)
+}
+
+fn badarg(
+    env: &mut InterpTurnEnv<'_, '_>,
+    pc: usize,
+    reds: u32,
+    atoms: &AtomTable,
+    module: &str,
+    fname: &str,
+    args: &[RawWord],
+) -> BifResult {
+    Err(raise_bif_error_with_frame(
+        env,
+        pc,
+        reds,
+        RawWord::atom(ATOM_BADARG),
+        atoms.intern(module),
+        atoms.intern(fname),
+        args,
+        Some("erl_erts_errors"),
+    ))
+}
+
+/// `erlang:trace_delivered/1` (`trace_delivered_1`): a fresh reference, then
+/// `{trace_delivered, Tracee, Ref}` once every scheduler has finished the turns it
+/// was running, so every trace message produced before the call has been routed.
+fn trace_delivered(
+    env: &mut InterpTurnEnv<'_, '_>,
+    kctx: &mut KernelTurnCtx<'_>,
+    pc: usize,
+    reds: u32,
+    atoms: &AtomTable,
+) -> BifResult {
+    let tracee = env.regs[0];
+    if tracee.as_atom() != Some(atoms.intern("all")) && tracee.as_pid().is_none() {
+        return badarg(env, pc, reds, atoms, "erlang", "trace_delivered", &[tracee]);
+    }
+    let ref_w = alloc_local_ref_gc(env, alloc_kernel_ref_id());
+    env.saved_words.push(ref_w);
+    let reply = alloc_tuple_gc(
+        env,
+        &[
+            RawWord::atom(atoms.intern("trace_delivered")),
+            tracee,
+            ref_w,
+        ],
+    );
+    let ref_w = env.saved_words.pop().unwrap_or(ref_w);
+    let reply = DetachedTerm::from_owner(env.heap, reply);
+    let shards = &kctx.dir.shards;
+    let barrier = TraceDeliveredBarrier::new(shards.len() as u32, env.self_pid, reply);
+    for shard in shards {
+        shard.post_control(ShardControl::TraceDelivered(barrier.clone()));
+    }
+    Ok(ref_w)
+}
+
+/// Answers one scheduler's share of a trace-delivered barrier.
+pub fn acknowledge_trace_delivered(
+    dir: &dreamvm_core_actor::PidSlotDirectory,
+    barrier: &TraceDeliveredBarrier,
+) {
+    if let Some(reply) = barrier.acknowledge() {
+        let _ = dir.send_signal(
+            barrier.requester,
+            dreamvm_core_actor::SignalEnvelope::Message {
+                from: barrier.requester,
+                payload: reply,
+            },
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// System monitor
+// ---------------------------------------------------------------------------
+
+/// Which session a `system_monitor` call addresses.
+enum MonitorSession {
+    Legacy,
+    Dynamic { name_atom: u32, weak_id: i64 },
+}
+
+/// `term_to_session`: `legacy`, a strong `{Ref, {Name, WeakId}}` handle, or a weak
+/// `{Name, WeakId}` handle of a live session.
+fn parse_session(
+    env: &InterpTurnEnv<'_, '_>,
+    kctx: &KernelTurnCtx<'_>,
+    atoms: &AtomTable,
+    term: RawWord,
+    allow_legacy: bool,
+) -> Option<MonitorSession> {
+    if allow_legacy && term.as_atom() == Some(atoms.intern("legacy")) {
+        return Some(MonitorSession::Legacy);
+    }
+    let [first, second] = tuple2(env.heap, term)?;
+    let (handle_ref, name, weak) = match (first.as_atom(), second.as_small()) {
+        (Some(name), Some(weak)) => (None, name, weak),
+        _ => {
+            let ref_id = read_local_ref_id(env.heap, first)?;
+            let [name, weak] = tuple2(env.heap, second)?;
+            (Some(ref_id), name.as_atom()?, weak.as_small()?)
+        }
+    };
+    let registry = kctx
+        .dir
+        .trace_registry
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let session = registry
+        .sessions
+        .iter()
+        .find(|s| s.name_atom == name && s.weak_id == weak)?;
+    if handle_ref.is_some_and(|r| r != session.handle_ref) {
+        return None;
+    }
+    Some(MonitorSession::Dynamic {
+        name_atom: name,
+        weak_id: weak,
+    })
+}
+
+fn monitor_spec(kctx: &KernelTurnCtx<'_>, session: &MonitorSession) -> Option<SystemMonitorSpec> {
+    let mut registry = kctx
+        .dir
+        .trace_registry
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    match session {
+        MonitorSession::Legacy => Some(registry.legacy_monitor.clone()),
+        MonitorSession::Dynamic { name_atom, weak_id } => registry
+            .session_mut(*name_atom, *weak_id)
+            .map(|s| s.monitor.clone()),
+    }
+}
+
+/// `erts_internal:system_monitor/1` (`erts_internal_system_monitor_1`).
+fn system_monitor_get(
+    env: &mut InterpTurnEnv<'_, '_>,
+    kctx: &mut KernelTurnCtx<'_>,
+    pc: usize,
+    reds: u32,
+    atoms: &AtomTable,
+) -> BifResult {
+    let arg = env.regs[0];
+    let spec = parse_session(env, kctx, atoms, arg, true).and_then(|s| monitor_spec(kctx, &s));
+    match spec {
+        Some(spec) => Ok(monitor_term(env, atoms, &spec)),
+        None => badarg(
+            env,
+            pc,
+            reds,
+            atoms,
+            "erts_internal",
+            "system_monitor",
+            &[arg],
+        ),
+    }
+}
+
+/// `erts_internal:system_monitor/3` (`system_monitor`): the legacy session takes the
+/// list as its complete new state; a dynamic session applies it as a diff and
+/// reports to its tracer.
+fn system_monitor_set(
+    env: &mut InterpTurnEnv<'_, '_>,
+    kctx: &mut KernelTurnCtx<'_>,
+    pc: usize,
+    reds: u32,
+    atoms: &AtomTable,
+) -> BifResult {
+    let args = [env.regs[0], env.regs[1], env.regs[2]];
+    let [session_w, monitor_pid, list] = args;
+    let fail = |env: &mut InterpTurnEnv<'_, '_>| {
+        badarg(
+            env,
+            pc,
+            reds,
+            atoms,
+            "erts_internal",
+            "system_monitor",
+            &args,
+        )
+    };
+    let Some(session) = parse_session(env, kctx, atoms, session_w, true) else {
+        return fail(env);
+    };
+    let Some(items) = unpack_proper_list(env.heap, list) else {
+        return fail(env);
+    };
+    let Some(prev) = monitor_spec(kctx, &session) else {
+        return fail(env);
+    };
+    let (mut want, reply) = match &session {
+        MonitorSession::Legacy => {
+            let reply = monitor_term(env, atoms, &prev);
+            if monitor_pid == RawWord::atom(ATOM_UNDEFINED) || items.is_empty() {
+                store_monitor(kctx, &session, SystemMonitorSpec::default());
+                return Ok(reply);
+            }
+            if monitor_pid.as_pid().is_none()
+                || (monitor_pid != env.self_pid && !kctx.dir.is_alive(monitor_pid))
+            {
+                return fail(env);
+            }
+            (
+                SystemMonitorSpec {
+                    receiver: Some(monitor_pid),
+                    ..SystemMonitorSpec::default()
+                },
+                reply,
+            )
+        }
+        MonitorSession::Dynamic { name_atom, weak_id } => {
+            let tracer = {
+                let mut registry = kctx
+                    .dir
+                    .trace_registry
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                registry
+                    .session_mut(*name_atom, *weak_id)
+                    .map(|s| s.tracer.clone())
+            };
+            let Some(SessionTracer::Local(tracer)) = tracer else {
+                return fail(env);
+            };
+            if tracer.as_pid().is_none() || monitor_pid.as_atom() != Some(atoms.intern("session")) {
+                return fail(env);
+            }
+            (
+                SystemMonitorSpec {
+                    receiver: Some(tracer),
+                    ..prev
+                },
+                RawWord::atom(ATOM_OK),
+            )
+        }
+    };
+    for item in items {
+        if apply_monitor_option(env.heap, atoms, item, &mut want).is_none() {
+            return fail(env);
+        }
+    }
+    store_monitor(kctx, &session, want);
+    Ok(reply)
+}
+
+fn store_monitor(kctx: &KernelTurnCtx<'_>, session: &MonitorSession, spec: SystemMonitorSpec) {
+    let mut registry = kctx
+        .dir
+        .trace_registry
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    match session {
+        MonitorSession::Legacy => registry.legacy_monitor = spec,
+        MonitorSession::Dynamic { name_atom, weak_id } => {
+            if let Some(s) = registry.session_mut(*name_atom, *weak_id) {
+                s.monitor = spec;
+            }
+        }
+    }
+    kctx.dir.monitor_flags.set(registry.monitor_flags());
+}
+
+/// One element of a system monitor option list. An atom `Opt` means `{Opt, true}`.
+fn apply_monitor_option(
+    heap: &RegionOwner,
+    atoms: &AtomTable,
+    item: RawWord,
+    want: &mut SystemMonitorSpec,
+) -> Option<()> {
+    let (key, value) = match item.as_atom() {
+        Some(key) => (key, RawWord::atom(ATOM_TRUE)),
+        None => {
+            let [key, value] = tuple2(heap, item)?;
+            (key.as_atom()?, value)
+        }
+    };
+    let name = atoms.resolve(key)?;
+    match name.as_str() {
+        "long_gc" => want.long_gc = limit(value, 1)?,
+        "long_schedule" => want.long_schedule = limit(value, 1)?,
+        // 16 Kword is not an unnatural heap size (`system_monitor`).
+        "large_heap" => want.large_heap = limit(value, 16_384)?,
+        "long_message_queue" => {
+            if value == RawWord::atom(ATOM_FALSE) {
+                want.long_message_queue = None;
+            } else {
+                let [off, on] = tuple2(heap, value)?;
+                let off = u64::try_from(off.as_small()?).ok()?;
+                let on = limit(on, 0)?;
+                if on == 0 || off >= on {
+                    return None;
+                }
+                want.long_message_queue = Some((off, on));
+            }
+        }
+        "busy_port" => want.busy_port = boolean(value)?,
+        "busy_dist_port" => want.busy_dist_port = boolean(value)?,
+        _ => return None,
+    }
+    Some(())
+}
+
+/// `term_to_limit`: `false` is off (`0`); an integer is clamped up to `min`.
+fn limit(value: RawWord, min: u64) -> Option<u64> {
+    if value == RawWord::atom(ATOM_FALSE) {
+        return Some(0);
+    }
+    let n = u64::try_from(value.as_small()?).ok()?;
+    Some(n.max(min))
+}
+
+fn boolean(value: RawWord) -> Option<bool> {
+    if value == RawWord::atom(ATOM_TRUE) {
+        Some(true)
+    } else if value == RawWord::atom(ATOM_FALSE) {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// `system_monitor_get`: `undefined`, or `{Receiver, Options}` in OTP's fixed order.
+fn monitor_term(
+    env: &mut InterpTurnEnv<'_, '_>,
+    atoms: &AtomTable,
+    spec: &SystemMonitorSpec,
+) -> RawWord {
+    let Some(receiver) = spec.receiver else {
+        return RawWord::atom(ATOM_UNDEFINED);
+    };
+    let base = env.saved_words.len();
+    env.saved_words.push(RawWord::nil());
+    let push = |env: &mut InterpTurnEnv<'_, '_>, item: RawWord| {
+        let tail = env.saved_words[base];
+        env.saved_words[base] = alloc_cons_gc(env, item, tail);
+    };
+    if let Some((off, on)) = spec.long_message_queue {
+        let inner = alloc_tuple_gc(env, &[small(off), small(on)]);
+        let t = alloc_tuple_gc(
+            env,
+            &[RawWord::atom(atoms.intern("long_message_queue")), inner],
+        );
+        push(env, t);
+    }
+    for (name, value) in [
+        ("long_gc", spec.long_gc),
+        ("long_schedule", spec.long_schedule),
+        ("large_heap", spec.large_heap),
+    ] {
+        if value != 0 {
+            let t = alloc_tuple_gc(env, &[RawWord::atom(atoms.intern(name)), small(value)]);
+            push(env, t);
+        }
+    }
+    if spec.busy_port {
+        push(env, RawWord::atom(atoms.intern("busy_port")));
+    }
+    if spec.busy_dist_port {
+        push(env, RawWord::atom(atoms.intern("busy_dist_port")));
+    }
+    let list = env.saved_words[base];
+    env.saved_words.truncate(base);
+    alloc_tuple_gc(env, &[receiver, list])
+}
+
+// ---------------------------------------------------------------------------
+// System profile
+// ---------------------------------------------------------------------------
+
+fn current_profile(kctx: &KernelTurnCtx<'_>) -> Option<SystemProfileSpec> {
+    kctx.dir
+        .trace_registry
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .profile
+        .clone()
+}
+
+/// `system_profile_get`: `undefined`, or `{Profiler, Options}` with only the four
+/// activity flags, in OTP's fixed order.
+fn profile_term(
+    env: &mut InterpTurnEnv<'_, '_>,
+    atoms: &AtomTable,
+    spec: &Option<SystemProfileSpec>,
+) -> RawWord {
+    let Some(spec) = spec else {
+        return RawWord::atom(ATOM_UNDEFINED);
+    };
+    let mut list = RawWord::nil();
+    for (on, name) in [
+        (spec.runnable_ports, "runnable_ports"),
+        (spec.runnable_procs, "runnable_procs"),
+        (spec.scheduler, "scheduler"),
+        (spec.exclusive, "exclusive"),
+    ] {
+        if on {
+            list = alloc_cons_gc(env, RawWord::atom(atoms.intern(name)), list);
+        }
+    }
+    alloc_tuple_gc(env, &[spec.receiver, list])
+}
+
+/// `erlang:system_profile/2` (`system_profile_2`).
+fn system_profile(
+    env: &mut InterpTurnEnv<'_, '_>,
+    kctx: &mut KernelTurnCtx<'_>,
+    pc: usize,
+    reds: u32,
+    atoms: &AtomTable,
+) -> BifResult {
+    let args = [env.regs[0], env.regs[1]];
+    let [profiler, list] = args;
+    let prev = current_profile(kctx);
+    if profiler == RawWord::atom(ATOM_UNDEFINED) || list.is_nil() {
+        let reply = profile_term(env, atoms, &prev);
+        set_profile(kctx, None);
+        return Ok(reply);
+    }
+    let profiler_alive = if profiler.as_pid().is_some() {
+        profiler == env.self_pid || kctx.dir.is_alive(profiler)
+    } else if profiler.as_port().is_some() {
+        kctx.dir
+            .subsystems()
+            .is_some_and(|s| s.is_port_alive(profiler))
+    } else {
+        false
+    };
+    let items = unpack_proper_list(env.heap, list);
+    let spec = items.filter(|_| profiler_alive).and_then(|items| {
+        let mut spec = SystemProfileSpec {
+            receiver: profiler,
+            exclusive: false,
+            scheduler: false,
+            runnable_procs: false,
+            runnable_ports: false,
+            timestamp: ProfileTimestamp::Now,
+        };
+        for item in items {
+            match atoms.resolve(item.as_atom()?)?.as_str() {
+                "runnable_procs" => spec.runnable_procs = true,
+                "runnable_ports" => spec.runnable_ports = true,
+                "exclusive" => spec.exclusive = true,
+                "scheduler" => spec.scheduler = true,
+                "timestamp" => spec.timestamp = ProfileTimestamp::Now,
+                "monotonic_timestamp" => spec.timestamp = ProfileTimestamp::Monotonic,
+                "strict_monotonic_timestamp" => {
+                    spec.timestamp = ProfileTimestamp::StrictMonotonic;
+                }
+                _ => return None,
+            }
+        }
+        Some(spec)
+    });
+    let Some(spec) = spec else {
+        return badarg(env, pc, reds, atoms, "erlang", "system_profile", &args);
+    };
+    let reply = profile_term(env, atoms, &prev);
+    set_profile(kctx, Some(spec));
+    Ok(reply)
+}
+
+fn set_profile(kctx: &KernelTurnCtx<'_>, spec: Option<SystemProfileSpec>) {
+    kctx.dir
+        .trace_registry
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .profile
+        .clone_from(&spec);
+    for shard in &kctx.dir.shards {
+        shard.post_control(ShardControl::Profile(spec.clone()));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Trace sessions
+// ---------------------------------------------------------------------------
+
+/// `erts_internal:trace_session_create/3` (`trace_session_create`): returns the
+/// strong handle `{Ref, {Name, WeakId}}`.
+fn session_create(
+    env: &mut InterpTurnEnv<'_, '_>,
+    kctx: &mut KernelTurnCtx<'_>,
+    pc: usize,
+    reds: u32,
+    atoms: &AtomTable,
+) -> BifResult {
+    let args = [env.regs[0], env.regs[1], env.regs[2]];
+    let [name, tracer_w, opts] = args;
+    let tracer = if tracer_w == RawWord::atom(ATOM_UNDEFINED) {
+        Some(SessionTracer::None)
+    } else if tracer_w.as_pid().is_some() || tracer_w.as_port().is_some() {
+        Some(SessionTracer::Local(tracer_w))
+    } else {
+        tuple2(env.heap, tracer_w)
+            .filter(|[module, _]| module.as_atom().is_some())
+            .map(|_| SessionTracer::Module(DetachedTerm::from_owner(env.heap, tracer_w)))
+    };
+    let (Some(name_atom), Some(tracer), true) = (name.as_atom(), tracer, opts.is_nil()) else {
+        return badarg(
+            env,
+            pc,
+            reds,
+            atoms,
+            "erts_internal",
+            "trace_session_create",
+            &args,
+        );
+    };
+    let ref_id = alloc_kernel_ref_id();
+    let weak_id = kctx
+        .dir
+        .trace_registry
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .create_session(name_atom, ref_id, tracer);
+    let ref_w = alloc_local_ref_gc(env, ref_id);
+    env.saved_words.push(ref_w);
+    let weak = alloc_tuple_gc(env, &[name, RawWord::small(weak_id)]);
+    let ref_w = env.saved_words.pop().unwrap_or(ref_w);
+    Ok(alloc_tuple_gc(env, &[ref_w, weak]))
+}
+
+/// `erts_internal:trace_session_destroy/1`: `true` if the session was alive,
+/// `false` if it was already destroyed, `badarg` (cause `badopt`) for a non-handle.
+fn session_destroy(
+    env: &mut InterpTurnEnv<'_, '_>,
+    kctx: &mut KernelTurnCtx<'_>,
+    pc: usize,
+    reds: u32,
+    atoms: &AtomTable,
+) -> BifResult {
+    let arg = env.regs[0];
+    let handle = tuple2(env.heap, arg).and_then(|[first, second]| {
+        match (first.as_atom(), second.as_small()) {
+            (Some(name), Some(weak)) => Some((name, weak)),
+            _ => {
+                read_local_ref_id(env.heap, first)?;
+                let [name, weak] = tuple2(env.heap, second)?;
+                Some((name.as_atom()?, weak.as_small()?))
+            }
+        }
+    });
+    let Some((name_atom, weak_id)) = handle else {
+        return Err(raise_bif_error_with_cause(
+            env,
+            pc,
+            reds,
+            RawWord::atom(ATOM_BADARG),
+            atoms.intern("erts_internal"),
+            atoms.intern("trace_session_destroy"),
+            &[arg],
+            Some("erl_erts_errors"),
+            Some("badopt"),
+        ));
+    };
+    let mut registry = kctx
+        .dir
+        .trace_registry
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let destroyed = registry.destroy_session(name_atom, weak_id);
+    kctx.dir.monitor_flags.set(registry.monitor_flags());
+    Ok(RawWord::atom(if destroyed {
+        ATOM_TRUE
+    } else {
+        ATOM_FALSE
+    }))
+}
+
+// ---------------------------------------------------------------------------
+
+fn small(n: u64) -> RawWord {
+    RawWord::small(i64::try_from(n).unwrap_or(i64::MAX))
+}

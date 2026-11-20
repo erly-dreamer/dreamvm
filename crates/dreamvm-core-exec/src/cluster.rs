@@ -9,6 +9,7 @@ use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use dreamvm_core_actor::trace_registry::{ProfileTimestamp, ShardControl};
 use dreamvm_core_actor::{
     ALIAS_PRIORITY_FLAG, ALIAS_REF_FLAG, Actor, ActorStatus, AsyncActorBody, AsyncFutureHome,
     AsyncHandle, AsyncPoll, AsyncTurnCtx, DetachedTerm, ExecutionHome, FiberCoroutine, FlightKind,
@@ -4096,39 +4097,7 @@ fn read_dhandle(heap: &RegionOwner, handle: RawWord) -> Option<(u32, u64)> {
     Some((conn_id, read_local_ref_id(heap, entry)?))
 }
 
-/// The local port number named by a `#Port<0.N>` character list, as
-/// `erlang:list_to_port/1` reads it (`bif.c` `list_to_port_1`).
-///
-/// The `0` is the local node's channel number. A port is numbered below `2^32`
-/// here, so a larger number raises `badarg`, and no other channel is known.
-fn parse_port_text(heap: &RegionOwner, text: RawWord) -> Option<u32> {
-    // OTP copies at most 38 bytes into its parse buffer.
-    const MAX_BYTES: usize = 38;
-    let items = unpack_proper_list(heap, text)?;
-    if items.len() > MAX_BYTES {
-        return None;
-    }
-    let bytes: Vec<u8> = items
-        .iter()
-        .map(|item| item.as_small().and_then(|n| u8::try_from(n).ok()))
-        .collect::<Option<_>>()?;
-    let text = core::str::from_utf8(&bytes).ok()?;
-    let (channel, number) = text
-        .strip_prefix("#Port<")?
-        .strip_suffix('>')?
-        .split_once('.')?;
-    let digits = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
-    if !digits(channel) || !digits(number) {
-        return None;
-    }
-    // Leading zeros are allowed; only channel 0 is this node.
-    if channel.bytes().any(|b| b != b'0') {
-        return None;
-    }
-    number.parse::<u32>().ok()
-}
-
-fn alloc_local_ref_gc(env: &mut InterpTurnEnv<'_, '_>, ref_id: u64) -> RawWord {
+pub(crate) fn alloc_local_ref_gc(env: &mut InterpTurnEnv<'_, '_>, ref_id: u64) -> RawWord {
     if env.heap.young_top + 2 > env.heap.young.len() {
         gc_turn_roots(env, None, 2);
     }
@@ -4676,6 +4645,7 @@ fn eval_one_process_info_item(
     let val_w = if target == env.self_pid {
         match key_str {
             "dictionary" => crate::beam_ops::pdict_get_all(env),
+            "sequential_trace_token" => crate::trace_ops::own_seq_token_word(env, kctx),
             "reductions" => {
                 let spent = kctx.turn_budget.saturating_sub(reds) as u64;
                 RawWord::small(kctx.total_reds_base.saturating_add(spent) as i64)
@@ -5151,8 +5121,9 @@ pub struct SchedulerShard {
     slot_active_pos: Vec<u32>,
     pub active_slot_indices: Vec<u32>,
     pub run_queue: VecDeque<u32>,
-    /// Runnable processes bound to this scheduler while it is offline.
-    offline_bound: Vec<u32>,
+    /// This scheduler's copy of the `system_profile/2` settings, delivered through its
+    /// control queue so emit sites read it without synchronization.
+    profile: Option<dreamvm_core_actor::trace_registry::SystemProfileSpec>,
     pub timer_wheel: LocalTimerWheel,
     pub default_young_cap: usize,
     pub default_old_cap: usize,
@@ -5222,7 +5193,7 @@ impl SchedulerShard {
             slot_active_pos,
             active_slot_indices: Vec::with_capacity(64),
             run_queue: VecDeque::with_capacity(64),
-            offline_bound: Vec::new(),
+            profile: None,
             timer_wheel: LocalTimerWheel::new(now_ms),
             default_young_cap: 233,
             default_old_cap: 0,
@@ -5312,8 +5283,20 @@ impl SchedulerShard {
     }
 
     fn drain_pending_spawns(&mut self) {
+        let shard_dir = &self.dir.shards[self.sched_id as usize];
+        if !shard_dir.has_pending_spawns() {
+            return;
+        }
         self.drain_spawns.clear();
-        self.dir.shards[self.sched_id as usize].drain_spawns(&mut self.drain_spawns);
+        shard_dir.drain_spawns(&mut self.drain_spawns);
+        for item in shard_dir.take_control() {
+            match item {
+                ShardControl::TraceDelivered(barrier) => {
+                    crate::system_trace::acknowledge_trace_delivered(&self.dir, &barrier);
+                }
+                ShardControl::Profile(spec) => self.profile = spec,
+            }
+        }
         if self.drain_spawns.is_empty() {
             return;
         }
@@ -5596,6 +5579,9 @@ impl SchedulerShard {
                 self.sync_pid_slot_telemetry(&actor, slot_idx);
                 self.slots[slot_idx as usize] = Some(actor);
                 self.run_queue.push_back(slot_idx);
+                if self.profile.is_some() {
+                    self.emit_profile_proc(slot_idx, true);
+                }
                 self.drain_signals_for_slot(slot_idx);
             }
             Err(undef_reason) => {
@@ -5847,6 +5833,98 @@ impl SchedulerShard {
         );
     }
 
+    /// Sends `{profile, Pid, active | inactive, Where, Ts}` for a runnable-state edge
+    /// of the process in `slot_idx` (`profile_runnable_proc`, `erl_trace.c`). The
+    /// profiler itself is never profiled. Callers check `self.profile` first.
+    fn emit_profile_proc(&mut self, slot_idx: u32, active: bool) {
+        let Some(spec) = self.profile.as_ref().filter(|p| p.runnable_procs) else {
+            return;
+        };
+        let (receiver, ts_kind) = (spec.receiver, spec.timestamp);
+        // A port profiler receives events as port output, which the port host does
+        // not take from the scheduler; process profilers are served.
+        if receiver.as_pid().is_none() {
+            return;
+        }
+        let status = self
+            .atoms
+            .intern(if active { "active" } else { "inactive" });
+        let profile_a = self.atoms.intern("profile");
+        let Some(Some(actor)) = self.slots.get_mut(slot_idx as usize) else {
+            return;
+        };
+        let pid = actor.hot.pid;
+        if pid == receiver {
+            return;
+        }
+        let mfa = match &actor.exec.home {
+            ExecutionHome::Beam(beam) => {
+                let module = self
+                    .code_server
+                    .get_by_id(beam.active_mod_id)
+                    .unwrap_or(&beam.module);
+                module
+                    .function_containing_pc(actor.hot.pc)
+                    .map(|f| (module.name_atom, f.fun_atom, f.arity))
+            }
+            _ => None,
+        };
+        let heap = &mut actor.exec.heap;
+        ensure_proc_vec_space(&mut heap.young, heap.young_top, 13);
+        let mut top = heap.young_top;
+        let where_w = match mfa {
+            Some((m, f, a)) => {
+                heap.young[top] = RawWord::tuple_header(3);
+                heap.young[top + 1] = RawWord::atom(m);
+                heap.young[top + 2] = RawWord::atom(f);
+                heap.young[top + 3] = RawWord::small(i64::from(a));
+                top += 4;
+                RawWord::direct(TAG_TUPLE, SPACE_YOUNG, top - 4)
+            }
+            None => RawWord::small(0),
+        };
+        let mono_ns = i64::try_from(
+            dreamvm_core_heap::clock::core_monotonic_epoch()
+                .elapsed()
+                .as_nanos(),
+        )
+        .unwrap_or(i64::MAX);
+        let ts_w = match ts_kind {
+            ProfileTimestamp::Monotonic => RawWord::small(mono_ns),
+            ProfileTimestamp::StrictMonotonic => {
+                heap.young[top] = RawWord::tuple_header(2);
+                heap.young[top + 1] = RawWord::small(mono_ns);
+                heap.young[top + 2] = RawWord::small(self.dir.next_trace_ts_seq() as i64);
+                top += 3;
+                RawWord::direct(TAG_TUPLE, SPACE_YOUNG, top - 3)
+            }
+            ProfileTimestamp::Now => {
+                let micros = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_micros());
+                heap.young[top] = RawWord::tuple_header(3);
+                heap.young[top + 1] = RawWord::small((micros / 1_000_000_000_000) as i64);
+                heap.young[top + 2] = RawWord::small(((micros / 1_000_000) % 1_000_000) as i64);
+                heap.young[top + 3] = RawWord::small((micros % 1_000_000) as i64);
+                top += 4;
+                RawWord::direct(TAG_TUPLE, SPACE_YOUNG, top - 4)
+            }
+        };
+        heap.young[top] = RawWord::tuple_header(5);
+        heap.young[top + 1] = RawWord::atom(profile_a);
+        heap.young[top + 2] = pid;
+        heap.young[top + 3] = RawWord::atom(status);
+        heap.young[top + 4] = where_w;
+        heap.young[top + 5] = ts_w;
+        let msg = RawWord::direct(TAG_TUPLE, SPACE_YOUNG, top);
+        heap.young_top = top + 6;
+        actor.hot.young_top = heap.young_top as u32;
+        let payload = DetachedTerm::from_owner(heap, msg);
+        let _ = self
+            .dir
+            .send_signal(receiver, SignalEnvelope::Message { from: pid, payload });
+    }
+
     fn drain_all_signals(&mut self) {
         self.drain_dirty.clear();
         self.dir.shards[self.sched_id as usize].drain_dirty_slots(&mut self.drain_dirty);
@@ -5935,6 +6013,9 @@ impl SchedulerShard {
             }
             if any_woke {
                 self.run_queue.push_back(slot_idx);
+                if self.profile.is_some() {
+                    self.emit_profile_proc(slot_idx, true);
+                }
             }
         }
     }
@@ -6357,6 +6438,14 @@ impl SchedulerShard {
                         self.run_queue.push_back(slot_idx);
                     }
                 }
+                if self.profile.is_some()
+                    && self.slots.get(slot_idx as usize).is_some_and(|a| {
+                        a.as_ref()
+                            .is_some_and(|a| a.hot.status != ActorStatus::Runnable)
+                    })
+                {
+                    self.emit_profile_proc(slot_idx, false);
+                }
                 if let Some(Some(actor)) = self.slots.get(slot_idx as usize) {
                     self.sync_pid_slot_telemetry(actor, slot_idx);
                 }
@@ -6378,6 +6467,14 @@ impl SchedulerShard {
                         actor.hot.status = ActorStatus::Runnable;
                         self.run_queue.push_back(slot_idx);
                     }
+                }
+                if self.profile.is_some()
+                    && self.slots.get(slot_idx as usize).is_some_and(|a| {
+                        a.as_ref()
+                            .is_some_and(|a| a.hot.status != ActorStatus::Runnable)
+                    })
+                {
+                    self.emit_profile_proc(slot_idx, false);
                 }
                 if let Some(Some(actor)) = self.slots.get(slot_idx as usize) {
                     self.sync_pid_slot_telemetry(actor, slot_idx);
@@ -9137,7 +9234,7 @@ fn eval_erts_internal_process_display(
 }
 
 /// The two elements of a 2-tuple, or `None` for any other term.
-fn tuple2_elements(heap: &RegionOwner, w: RawWord) -> Option<[RawWord; 2]> {
+pub(crate) fn tuple2_elements(heap: &RegionOwner, w: RawWord) -> Option<[RawWord; 2]> {
     if w.tag() != TAG_TUPLE {
         return None;
     }

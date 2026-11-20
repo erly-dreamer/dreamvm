@@ -123,6 +123,7 @@ pub mod io_port_driver;
 pub mod kernel;
 pub mod observability;
 pub mod substrate;
+pub mod trace_registry;
 
 pub use substrate::{NODEDOWN_FORWARD_SENTINEL, NODEUP_FORWARD_SENTINEL};
 
