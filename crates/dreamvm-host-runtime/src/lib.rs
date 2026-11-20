@@ -23,7 +23,7 @@ pub mod raw_gen_server;
 pub mod scheduler_topology;
 pub mod sdk;
 
-pub use boot_error::{BeamBootError, BeamBootStage, BootError};
+pub use boot_error::{BeamBootError, BeamBootStage, BootError, BootExecError};
 pub use child_commands::{
     ChildCommandGuard, ChildCommandInstallError, ChildCommandPolicy, ChildCommandPolicyError,
     DREAM_COMPAT_COMMANDS, install_child_commands,

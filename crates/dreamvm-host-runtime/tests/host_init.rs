@@ -54,9 +54,14 @@ fn init_answers_from_the_configured_arguments() {
     assert_eq!(pa, [vec!["/x", "/y"], vec!["/z"]]);
     let missing: Atom = init(&vm, "get_argument", &[OwnedTerm::from_atom(atom("nope"))]);
     assert_eq!(missing, atom("error"));
+    // User flags follow the system flags erlexec would pass.
     let all: Vec<(Atom, Vec<Vec<i64>>)> = init(&vm, "get_arguments", &[]);
-    assert_eq!(all.len(), 4);
-    assert_eq!(all[3], (atom("detached"), Vec::new()));
+    let user: Vec<&Atom> = all[all.len() - 4..].iter().map(|(flag, _)| flag).collect();
+    assert_eq!(
+        user,
+        [&atom("sname"), &atom("pa"), &atom("pa"), &atom("detached")]
+    );
+    assert_eq!(all[all.len() - 1], (atom("detached"), Vec::new()));
     let plain: Vec<Vec<i64>> = init(&vm, "get_plain_arguments", &[]);
     assert_eq!(
         plain.iter().map(|a| text(a)).collect::<Vec<_>>(),
@@ -99,11 +104,27 @@ fn init_stop_halts_the_vm_with_its_status() {
 }
 
 #[test]
-fn an_unconfigured_vm_answers_like_an_empty_argv_init() {
+fn an_unconfigured_vm_answers_like_erl_with_no_arguments() {
     let vm = boot(VmConfig::new());
-    let all: Vec<OwnedTerm> = init(&vm, "get_arguments", &[]);
-    assert!(all.is_empty());
-    let missing: Atom = init(&vm, "get_argument", &[OwnedTerm::from_atom(atom("root"))]);
+    // erlexec passes -root, -bindir, -progname, and -home (when HOME is set);
+    // with no terminal the VM selects DREAM's I/O server as `user`.
+    let all: Vec<(Atom, Vec<Vec<i64>>)> = init(&vm, "get_arguments", &[]);
+    let flags: Vec<&str> = all.iter().map(|(flag, _)| flag.as_str()).collect();
+    let expected: Vec<&str> = if std::env::var_os("HOME").is_some() {
+        vec!["root", "bindir", "progname", "home", "user"]
+    } else {
+        vec!["root", "bindir", "progname", "user"]
+    };
+    assert_eq!(flags, expected);
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP");
+    let (tag, root): (Atom, Vec<Vec<Vec<i64>>>) =
+        init(&vm, "get_argument", &[OwnedTerm::from_atom(atom("root"))]);
+    assert_eq!(tag, atom("ok"));
+    assert_eq!(
+        std::path::Path::new(&text(&root[0][0])).canonicalize().ok(),
+        otp.root().canonicalize().ok()
+    );
+    let missing: Atom = init(&vm, "get_argument", &[OwnedTerm::from_atom(atom("sname"))]);
     assert_eq!(missing, atom("error"));
     let plain: Vec<OwnedTerm> = init(&vm, "get_plain_arguments", &[]);
     assert!(plain.is_empty());

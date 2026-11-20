@@ -1629,7 +1629,10 @@ pub(crate) fn term_to_slab(
 
 /// `term` as an [`OwnedTerm`](dreamvm_nif::core_codec::OwnedTerm) bound to this VM; a term
 /// that cannot be built becomes `badarg`.
-fn owned_term(inner: &CoreNodeInner, term: &EtfTerm) -> dreamvm_nif::core_codec::OwnedTerm {
+pub(crate) fn owned_term(
+    inner: &CoreNodeInner,
+    term: &EtfTerm,
+) -> dreamvm_nif::core_codec::OwnedTerm {
     use dreamvm_nif::core_codec::OwnedTerm;
     term_to_slab(inner, term).map_or_else(
         |_| OwnedTerm::from_atom(Atom::known("badarg")),

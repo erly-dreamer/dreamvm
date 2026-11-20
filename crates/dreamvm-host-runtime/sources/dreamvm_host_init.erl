@@ -9,7 +9,7 @@
 %% `restart/0,1` stop the VM with the halt status, as init halts after
 %% shutdown; there is no in-place restart without a boot script.
 -module(dreamvm_host_init).
--export([start/2]).
+-export([start/2, boot/1, shutdown/1]).
 
 %% Flags: [{Flag :: atom(), [Value :: string()]}] in command-line order.
 %% Plain: [string()] after -extra.
@@ -21,18 +21,37 @@ start(Flags, Plain) ->
         {Init, registered} -> {ok, Init}
     end.
 
+%% Runs a dreamvm_boot_driver script in a boot process that init spawns, as
+%% OTP's do_boot does, while init keeps answering requests. Returns
+%% ok | {error, Reason}.
+boot(Script) ->
+    request({boot, Script}).
+
+%% Shuts the booted kernel processes down the way init does before halting.
+shutdown(Timeout) ->
+    request({shutdown, Timeout}).
+
+request(Request) ->
+    init ! {self(), Request},
+    receive
+        {init, Reply} -> Reply
+    end.
+
 init(Starter, Flags, Plain) ->
     true = register(init, self()),
     process_flag(trap_exit, true),
     Starter ! {self(), registered},
-    loop(#{flags => Flags, plain => Plain}).
+    loop(#{flags => Flags, plain => Plain, kernel => []}).
 
 loop(State) ->
     receive
         {stop, Reason} ->
+            shutdown_kernel(State, infinity),
             %% The host stops the VM, this process included.
             ok = '__dreamvm_host':halt_vm(halt_status(Reason)),
             receive after infinity -> ok end;
+        {boot_done, BootPid, Result} ->
+            loop(boot_done(BootPid, Result, State));
         {'EXIT', _, _} ->
             loop(State);
         {From, Request} when is_pid(From) ->
@@ -66,8 +85,61 @@ handle(From, get_status, State) ->
 handle(From, {notify_when_started, _Pid}, State) ->
     From ! {init, started},
     State;
+handle(From, {boot, Script}, State) ->
+    Init = self(),
+    BootPid = spawn(fun() ->
+                            Result = try dreamvm_boot_driver:run(Script) of
+                                         _ -> ok
+                                     catch
+                                         exit:{boot_failed, Reason} -> {error, Reason}
+                                     end,
+                            Init ! {boot_done, self(), Result}
+                    end),
+    State#{boot => {From, BootPid, Script}};
+handle(From, {shutdown, Timeout}, State) ->
+    Result = shutdown_kernel(State, Timeout),
+    %% As init's kill_all_pids/2 before halt: the VM is ending, so every
+    %% other process goes, including the preloaded-process stand-ins.
+    [exit(Pid, kill) || Pid <- erlang:processes(), Pid =/= self(), Pid =/= From],
+    From ! {init, Result},
+    State#{kernel := []};
 handle(_From, _Request, State) ->
     State.
+
+boot_done(BootPid, Result, #{boot := {From, BootPid, Script}, kernel := Kernel} = State) ->
+    %% The boot process started these and is their parent; kept newest
+    %% first, the order init shuts them down in.
+    Started = [{Name, Pid, BootPid} || {kernel_process, Name, _} <- Script,
+                                       Pid <- [whereis(Name)], is_pid(Pid)],
+    From ! {init, Result},
+    maps:remove(boot, State#{kernel := lists:reverse(Started) ++ Kernel});
+boot_done(_BootPid, _Result, State) ->
+    State.
+
+%% init.erl's shutdown/4 and shutdown_kernel_pid/4: each kernel process but
+%% the logger gets {'EXIT', init, shutdown} and is awaited; the logger is
+%% then killed.
+shutdown_kernel(#{kernel := Kernel}, Timeout) ->
+    Result = lists:foldl(
+               fun({logger, _, _}, Acc) -> Acc;
+                  ({_Name, Pid, BootPid}, ok) -> shutdown_kernel_pid(Pid, BootPid, Timeout);
+                  (_, Acc) -> Acc
+               end, ok, Kernel),
+    [exit(Pid, kill) || {logger, Pid, _} <- Kernel],
+    Result.
+
+%% A kernel process treats {'EXIT', Parent, shutdown} from its boot process
+%% as the order to terminate.
+shutdown_kernel_pid(Pid, BootPid, Timeout) ->
+    Ref = erlang:monitor(process, Pid),
+    Pid ! {'EXIT', BootPid, shutdown},
+    receive
+        {'DOWN', Ref, process, Pid, _} -> ok
+    after Timeout ->
+        erlang:demonitor(Ref, [flush]),
+        exit(Pid, kill),
+        timeout
+    end.
 
 halt_status({stop, Status}) -> Status;
 halt_status(_) -> 0.

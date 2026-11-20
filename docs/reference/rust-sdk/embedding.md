@@ -526,8 +526,12 @@ let vm = Vm::start_blocking(
 ```
 
 `argument` adds one `-flag value...` occurrence; repeated flags keep their
-order, as `erl` does. `plain_arguments` sets what follows `-extra`. Both
-default to empty. No boot script runs, so `init:get_status()` reports
+order, as `erl` does. `plain_arguments` sets what follows `-extra`; it
+defaults to empty. As `erl` does, the VM puts `root`, `bindir`, and
+`progname` first when OTP is on the code path (OTP's code server reads
+`root`), then `home` when `HOME` is set. With no terminal it then selects
+`-user dreamvm_user_io`, DREAM's I/O server, which writes to standard output;
+configure `user` or `nouser` yourself to choose otherwise. No boot script runs, so `init:get_status()` reports
 `{started, started}` from the start. `init:stop/0,1`, `reboot/0`, and
 `restart/0,1` stop the VM at once with the halt status; `Vm::stop` then
 returns `ShutdownOutcome::Halted { status }`. There is no in-place restart.

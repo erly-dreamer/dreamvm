@@ -5234,6 +5234,8 @@ pub struct VmConfig {
     #[cfg(feature = "beam")]
     plain_arguments: Vec<String>,
     #[cfg(feature = "beam")]
+    start_applications: Vec<String>,
+    #[cfg(feature = "beam")]
     runtime_bundle: Option<RuntimeBundle>,
     #[cfg(feature = "beam")]
     app_bundle: Option<ApplicationBundle>,
@@ -5259,6 +5261,8 @@ impl VmConfig {
             init_flags: Vec::new(),
             #[cfg(feature = "beam")]
             plain_arguments: Vec::new(),
+            #[cfg(feature = "beam")]
+            start_applications: Vec::new(),
             #[cfg(feature = "beam")]
             runtime_bundle: None,
             #[cfg(feature = "beam")]
@@ -5397,6 +5401,37 @@ impl VmConfig {
         self
     }
 
+    /// Starts `application` and its dependencies while the VM boots, as
+    /// `application:ensure_all_started/1` does, after `kernel` and `stdlib`.
+    ///
+    /// Its `.app` file must be on the code path. A failed start makes
+    /// [`Vm::start`] return [`BootError::Beam`] at
+    /// [`BeamBootStage::ApplicationBoot`] with the OTP reason. Repeating a name
+    /// is harmless; the first occurrence sets the order.
+    #[cfg(feature = "beam")]
+    #[must_use]
+    pub fn start_application(mut self, application: impl Into<String>) -> Self {
+        let application = application.into();
+        if !self.start_applications.contains(&application) {
+            self.start_applications.push(application);
+        }
+        self
+    }
+
+    /// [`Self::start_application`] for several applications, in order.
+    #[cfg(feature = "beam")]
+    #[must_use]
+    pub fn start_applications<I, S>(mut self, applications: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        for application in applications {
+            self = self.start_application(application);
+        }
+        self
+    }
+
     /// Attaches a packed [`RuntimeBundle`] (`feature = "beam"`).
     #[cfg(feature = "beam")]
     #[must_use]
@@ -5487,6 +5522,52 @@ pub struct LimitError {
     pub max: u64,
 }
 
+/// The flags `erlexec` puts before the user's: `-root`, `-bindir`, and
+/// `-progname`, then `-home` when `HOME` is set. `root` is the installation
+/// whose `lib` holds `kernel`; OTP's code server reads it at startup.
+#[cfg(feature = "beam")]
+fn erlexec_flags(
+    code_path: &CodePath,
+    env: &dreamvm_resources::env_store::EnvStore,
+) -> Vec<(Atom, Vec<String>)> {
+    let mut flags = Vec::new();
+    let root = code_path.get_path().iter().find_map(|dir| {
+        // <root>/lib/kernel-<vsn>/ebin/kernel.app
+        dir.join("kernel.app")
+            .is_file()
+            .then(|| dir.ancestors().nth(3).map(Path::to_path_buf))
+            .flatten()
+    });
+    if let Some(root) = root {
+        let bindir = std::fs::read_dir(&root).ok().and_then(|entries| {
+            entries.flatten().map(|e| e.path()).find(|path| {
+                path.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("erts-"))
+                    && path.join("bin").is_dir()
+            })
+        });
+        flags.push((
+            Atom::known("root"),
+            vec![root.to_string_lossy().into_owned()],
+        ));
+        if let Some(erts) = bindir {
+            flags.push((
+                Atom::known("bindir"),
+                vec![erts.join("bin").to_string_lossy().into_owned()],
+            ));
+        }
+        flags.push((Atom::known("progname"), vec!["erl".to_owned()]));
+    }
+    if let Some(home) = env.get("HOME") {
+        flags.push((
+            Atom::known("home"),
+            vec![home.to_string_lossy().into_owned()],
+        ));
+    }
+    flags
+}
+
 /// Starts and registers the embedded `init` surrogate before any user code
 /// runs; an embedded VM does not boot OTP's own `init`.
 #[cfg(feature = "beam")]
@@ -5526,6 +5607,149 @@ fn start_host_init(
         .map_err(|e| failed(format!("init surrogate pid: {e}")))
 }
 
+/// Starts `kernel`, `stdlib`, and `applications` the way the CLI does without
+/// a boot script: OTP's `application_controller` from `kernel.app`, the logger,
+/// then `application:ensure_all_started/1` for each application, all in one
+/// `dreamvm_boot_driver` process.
+#[cfg(feature = "beam")]
+fn boot_applications(
+    node: &Node,
+    code_path: &CodePath,
+    applications: &[String],
+) -> Result<(), BootError> {
+    use erly_etf::Term as EtfTerm;
+    let beam_error = |error: BeamBootError| BootError::Beam(Box::new(error));
+    let atom = |name: &str| {
+        Atom::from_utf8(name.as_bytes())
+            .map(EtfTerm::Atom)
+            .map_err(|source| beam_error(BeamBootError::invalid_application_name_err(name, source)))
+    };
+    let list = |elements: Vec<EtfTerm>| EtfTerm::List {
+        elements,
+        tail: Box::new(EtfTerm::Nil),
+    };
+    let mfa = |m: &str, f: &str, args: Vec<EtfTerm>| -> Result<EtfTerm, BootError> {
+        Ok(EtfTerm::Tuple(vec![atom(m)?, atom(f)?, list(args)]))
+    };
+    let apply = |m: &str, f: &str, args: Vec<EtfTerm>| -> Result<EtfTerm, BootError> {
+        Ok(EtfTerm::Tuple(vec![atom("apply")?, mfa(m, f, args)?]))
+    };
+
+    let keys = dreamvm_core_code::kernel_app_keys_from_code_path(code_path)
+        .map_err(|e| beam_error(BeamBootError::kernel_application(e)))?;
+    let kernel = dreamvm_core_code::pack_app_descriptor_etf("kernel", &keys)
+        .map_err(|e| beam_error(BeamBootError::kernel_application(e)))?;
+    // The init I/O relay precedes kernel, which starts standard_error and user.
+    let mut script = vec![
+        apply("dreamvm_user_io", "ensure_init_relay", vec![])?,
+        EtfTerm::Tuple(vec![
+            atom("kernel_process")?,
+            atom("application_controller")?,
+            mfa("application_controller", "start", vec![kernel])?,
+        ]),
+    ];
+    for instruction in dreamvm_logging::make_logger_preamble(true) {
+        match instruction {
+            dreamvm_core_code::BootInstruction::KernelProcess(entry) => {
+                script.push(EtfTerm::Tuple(vec![
+                    atom("kernel_process")?,
+                    EtfTerm::Atom(entry.name),
+                    EtfTerm::Tuple(vec![
+                        EtfTerm::Atom(entry.module),
+                        EtfTerm::Atom(entry.function),
+                        list(entry.args),
+                    ]),
+                ]));
+            }
+            dreamvm_core_code::BootInstruction::Apply(entry) => {
+                script.push(EtfTerm::Tuple(vec![
+                    atom("apply")?,
+                    EtfTerm::Tuple(vec![
+                        EtfTerm::Atom(entry.module),
+                        EtfTerm::Atom(entry.function),
+                        list(entry.args),
+                    ]),
+                ]));
+            }
+            _ => {}
+        }
+    }
+    let mut started: Vec<&str> = Vec::new();
+    for application in ["kernel", "stdlib"]
+        .into_iter()
+        .chain(applications.iter().map(String::as_str))
+    {
+        if started.contains(&application) {
+            continue;
+        }
+        started.push(application);
+        script.push(apply(
+            "dreamvm_boot_driver",
+            "ensure_application_started",
+            vec![atom(application)?],
+        )?);
+        if application == "kernel" {
+            // kernel starts the code server; give it this VM's code path.
+            let dirs = code_path
+                .get_path()
+                .iter()
+                .map(|dir| {
+                    list(
+                        dir.to_string_lossy()
+                            .chars()
+                            .map(|c| EtfTerm::Integer(u32::from(c).cast_signed()))
+                            .collect(),
+                    )
+                })
+                .collect();
+            script.push(apply("code", "add_pathsz", vec![list(dirs)])?);
+        }
+    }
+
+    let script = crate::raw_gen_server::owned_term(&node.core.inner, &list(script));
+    let failed = |source: crate::boot_error::BootExecError| {
+        beam_error(BeamBootError::application_boot(source))
+    };
+    // init runs the script, so the kernel processes it starts are init's.
+    let result: OwnedTerm = node
+        .eval_blocking(
+            "dreamvm_host_init",
+            "boot",
+            &[script],
+            Duration::from_secs(60),
+        )
+        .map_err(|e| failed(crate::boot_error::BootExecError::Script(Box::new(e))))?;
+    match result.decode::<(Atom, OwnedTerm)>() {
+        Ok((tag, reason)) if tag.as_str() == "error" => Err(failed(boot_failure(reason))),
+        _ => Ok(()),
+    }
+}
+
+/// Reads the `Reason` of `dreamvm_boot_driver`'s `{boot_failed, Reason}`.
+#[cfg(feature = "beam")]
+fn boot_failure(reason: OwnedTerm) -> crate::boot_error::BootExecError {
+    use crate::boot_error::BootExecError;
+    type Apply = (Atom, Atom, Atom, i64, (Atom, OwnedTerm, OwnedTerm));
+    type Kernel = (Atom, Atom, Atom, Atom, i64, OwnedTerm);
+    if let Ok((_, module, function, arity, (_, cause, _))) = reason.decode::<Apply>()
+        && let Ok(arity) = u32::try_from(arity)
+    {
+        return BootExecError::ApplyFailed {
+            mfa: Mfa::new(module, function, arity),
+            reason: cause,
+        };
+    }
+    if let Ok((_, name, _, _, _, cause)) = reason.decode::<Kernel>() {
+        return BootExecError::KernelProcess {
+            name,
+            reason: cause,
+        };
+    }
+    BootExecError::Script(Box::new(std::io::Error::other(format!(
+        "application boot failed: {reason:?}"
+    ))))
+}
+
 /// Owned embedded DREAM virtual machine.
 pub struct Vm {
     core: Option<CoreVm>,
@@ -5535,6 +5759,9 @@ pub struct Vm {
     /// The embedded `init` surrogate, which outlives every other process.
     #[cfg(feature = "beam")]
     host_init: Option<ProcessHandle>,
+    /// Whether `init` booted OTP applications that it must shut down.
+    #[cfg(feature = "beam")]
+    booted_applications: bool,
     _child_cleanup: Option<ChildCommandGuard>,
 }
 
@@ -5550,8 +5777,9 @@ impl Vm {
         }
 
         #[cfg(feature = "beam")]
+        let mut application_code_path = None;
+        #[cfg(feature = "beam")]
         if !config.force_native_only {
-            let _ = BeamBootStage::ApplicationBoot;
             let mut cp = CodePath::new();
             if let Some(rb) = config.runtime_bundle.take() {
                 rb.install(&mut cp);
@@ -5580,16 +5808,29 @@ impl Vm {
                     cp.add_pathz(lib_dir.clone());
                 }
             }
+            application_code_path = Some(cp.clone());
             config.core = config.core.with_code_path(cp);
         }
 
         #[cfg(feature = "beam")]
         let runs_beam = !config.force_native_only;
         #[cfg(feature = "beam")]
-        let init_arguments = (
-            std::mem::take(&mut config.init_flags),
-            std::mem::take(&mut config.plain_arguments),
-        );
+        let init_arguments = {
+            let mut flags = application_code_path
+                .as_ref()
+                .map_or_else(Vec::new, |cp| erlexec_flags(cp, config.core.env_store()));
+            // There is no terminal: unless told otherwise, kernel's user_sup
+            // starts DREAM's I/O server as `user`, which writes to stdout.
+            if !config
+                .init_flags
+                .iter()
+                .any(|(flag, _)| matches!(flag.as_str(), "user" | "nouser"))
+            {
+                flags.push((Atom::known("user"), vec!["dreamvm_user_io".to_owned()]));
+            }
+            flags.append(&mut config.init_flags);
+            (flags, std::mem::take(&mut config.plain_arguments))
+        };
         let core_vm = if config.force_native_only {
             CoreVm::start_native(config.core)?
         } else {
@@ -5607,9 +5848,19 @@ impl Vm {
         } else {
             None
         };
+        #[cfg(feature = "beam")]
+        let booted_applications = match application_code_path {
+            Some(code_path) if !config.start_applications.is_empty() => {
+                boot_applications(&node, &code_path, &config.start_applications)?;
+                true
+            }
+            _ => false,
+        };
         Ok(Self {
             #[cfg(feature = "beam")]
             host_init,
+            #[cfg(feature = "beam")]
+            booted_applications,
             core: Some(core_vm),
             #[cfg(feature = "beam")]
             _native_children: runs_beam
@@ -5729,9 +5980,20 @@ impl Vm {
             }
         }
 
-        // OTP's init stops last; it traps exits, so it is killed.
+        // OTP's init stops last: it first shuts down the kernel processes
+        // it booted, then it is killed, since it traps exits.
         #[cfg(feature = "beam")]
         if let Some(init) = self.host_init.take() {
+            if graceful && self.booted_applications && self.node.core.inner.halted().is_none() {
+                let timeout = self.node.shutdown_track.drain_timeout;
+                let millis = i64::try_from(timeout.as_millis()).unwrap_or(i64::MAX);
+                let _: Result<OwnedTerm, _> = self.node.eval_blocking(
+                    "dreamvm_host_init",
+                    "shutdown",
+                    &[OwnedTerm::from_i64(millis)],
+                    timeout + Duration::from_secs(1),
+                );
+            }
             let _ = init.exit("kill");
         }
         self._child_cleanup.take();
