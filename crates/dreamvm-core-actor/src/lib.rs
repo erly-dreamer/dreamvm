@@ -902,6 +902,8 @@ pub mod actor_trace_flags {
     pub const TF_TS_STRICT: u32 = 1 << 9;
     /// `return_to`: report where a `local`-pattern traced call returns to.
     pub const TF_RETURN_TO: u32 = 1 << 10;
+    /// `arity`: a `call` event names `{M, F, Arity}` instead of `{M, F, Args}`.
+    pub const TF_ARITY: u32 = 1 << 11;
     pub const TF_TS_MASK: u32 = TF_TS_NOW | TF_TS_MONO | TF_TS_STRICT;
     pub const TF_ACTIVE_MASK: u32 =
         TF_CALL | TF_PROCS | TF_SEND | TF_RECEIVE | TF_GARBAGE_COLLECTION | TF_RUNNING;

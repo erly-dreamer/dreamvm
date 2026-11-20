@@ -13,6 +13,7 @@ use dreamvm_core_actor::{
     },
     unpack_alias_ref_id,
 };
+use dreamvm_core_code::CallCountOp;
 use dreamvm_core_heap::RegionOwner;
 use dreamvm_core_heap::ets_full::CompiledTraceMatchSpec;
 use dreamvm_core_heap::region::ensure_proc_vec_space;
@@ -243,6 +244,15 @@ pub fn run_gc_with_trace(
     }
 }
 
+/// Counts a call of `(m, f, a)` against its `call_count` breakpoint. OTP's
+/// breakpoint sits on the callee, so every process's calls count, traced or not.
+#[inline(always)]
+pub fn count_call(env: &InterpTurnEnv<'_, '_>, m: u32, f: u32, a: u8) {
+    if let Some(cs) = env.code_server {
+        cs.count_call(m, f, a);
+    }
+}
+
 /// Evaluates `TRACE_CALLS` match-spec on function entry and arms `ReturnTraceHook` if requested.
 #[cold]
 #[inline(never)]
@@ -311,12 +321,17 @@ pub fn on_call_traced(
         if let Some(mw) = msg_extra {
             env.saved_words.push(mw);
         }
+        let args_or_arity = if (trace_flags & actor_trace_flags::TF_ARITY) != 0 {
+            RawWord::small(i64::from(arity))
+        } else {
+            args_list_reloc
+        };
         let mfa_tup = alloc_tuple_gc(
             env,
             &[
                 RawWord::atom(mod_atom),
                 RawWord::atom(fun_atom),
-                args_list_reloc,
+                args_or_arity,
             ],
         );
         let msg_reloc = if msg_extra.is_some() {
@@ -1468,7 +1483,8 @@ fn eval_erlang_trace(
                 ));
             }
             match name.as_str() {
-                "call" | "arity" => mask |= actor_trace_flags::TF_CALL,
+                "call" => mask |= actor_trace_flags::TF_CALL,
+                "arity" => mask |= actor_trace_flags::TF_ARITY,
                 "return_to" => mask |= actor_trace_flags::TF_RETURN_TO,
                 "procs" | "exiting" => mask |= actor_trace_flags::TF_PROCS,
                 "send" => mask |= actor_trace_flags::TF_SEND,
@@ -1873,6 +1889,8 @@ fn eval_trace_pattern(
     };
 
     let mut local_scope = false;
+    let mut call_count = false;
+    let mut call_trace = !has_flag_list;
     if has_flag_list {
         let Some(flags) = unpack_proper_list(env.heap, env.regs[2]) else {
             return Err(raise_beam_error(
@@ -1894,11 +1912,15 @@ fn eval_trace_pattern(
                 ));
             };
             match fl_name.as_str() {
-                "local" | "meta" | "call_count" | "call_time" | "call_memory" => {
+                // A `call_count` breakpoint counts calls; it installs no call trace.
+                "call_count" => call_count = true,
+                "local" | "meta" | "call_time" | "call_memory" => {
                     local_scope = true;
+                    call_trace = true;
                 }
                 "global" => {
                     local_scope = false;
+                    call_trace = true;
                 }
                 _ => {
                     return Err(raise_beam_error(
@@ -1963,6 +1985,28 @@ fn eval_trace_pattern(
             RawWord::atom(ATOM_BADARG),
         ));
     };
+
+    if call_count {
+        let op = match ms_w.as_atom().and_then(|id| atoms.resolve(id)).as_deref() {
+            Some("true") => CallCountOp::Start,
+            Some("false") => CallCountOp::Stop,
+            Some("restart") => CallCountOp::Restart,
+            Some("pause") => CallCountOp::Pause,
+            _ => {
+                return Err(raise_beam_error(
+                    env,
+                    pc,
+                    reds,
+                    ATOM_ERROR,
+                    RawWord::atom(ATOM_BADARG),
+                ));
+            }
+        };
+        let matched = cs.set_call_count(mod_pat, fun_pat, arity_pat, op);
+        if !call_trace {
+            return Ok(RawWord::small(matched as i64));
+        }
+    }
 
     let spec_opt: Option<Arc<CompiledTraceMatchSpec>> = if ms_w == RawWord::atom(ATOM_FALSE) {
         None
@@ -2053,6 +2097,7 @@ fn eval_trace_info(
                 // list reads back in the reverse of that order.
                 let pairs = [
                     (actor_trace_flags::TF_RETURN_TO, "return_to"),
+                    (actor_trace_flags::TF_ARITY, "arity"),
                     (
                         actor_trace_flags::TF_GARBAGE_COLLECTION,
                         "garbage_collection",
@@ -2132,6 +2177,48 @@ fn eval_trace_info(
                     RawWord::atom(ATOM_FALSE)
                 };
                 Ok(alloc_tuple_gc(env, &[item, v]))
+            }
+            "call_count" => {
+                let v = cs
+                    .call_count_of(m, f, a)
+                    .map_or(RawWord::atom(ATOM_FALSE), |n| RawWord::small(n as i64));
+                Ok(alloc_tuple_gc(env, &[item, v]))
+            }
+            // Every item in `trace_info/2` order, or `false` when the function has
+            // no trace and no breakpoint (`function_is_traced`, erl_bif_trace.c).
+            "all" => {
+                let count = cs.call_count_of(m, f, a);
+                if traced_opt.is_none() && count.is_none() {
+                    return Ok(alloc_tuple_gc(env, &[item, RawWord::atom(ATOM_FALSE)]));
+                }
+                let traced = match traced_opt {
+                    Some(true) => RawWord::atom(atoms.intern("local")),
+                    Some(false) => RawWord::atom(atoms.intern("global")),
+                    None => RawWord::atom(ATOM_FALSE),
+                };
+                let match_spec = if has_ms {
+                    RawWord::nil()
+                } else {
+                    RawWord::atom(ATOM_FALSE)
+                };
+                let count = count.map_or(RawWord::atom(ATOM_FALSE), |n| RawWord::small(n as i64));
+                let rows = [
+                    ("traced", traced),
+                    ("match_spec", match_spec),
+                    ("meta", RawWord::atom(ATOM_FALSE)),
+                    ("meta_match_spec", RawWord::atom(ATOM_FALSE)),
+                    ("call_memory", RawWord::atom(ATOM_FALSE)),
+                    ("call_time", RawWord::atom(ATOM_FALSE)),
+                    ("call_count", count),
+                ];
+                let mut list = RawWord::nil();
+                for (key, value) in rows.into_iter().rev() {
+                    env.saved_words.push(list);
+                    let row = alloc_tuple_gc(env, &[RawWord::atom(atoms.intern(key)), value]);
+                    let tail = env.saved_words.pop().unwrap_or(RawWord::nil());
+                    list = alloc_cons_gc(env, row, tail);
+                }
+                Ok(alloc_tuple_gc(env, &[item, list]))
             }
             _ => Ok(alloc_tuple_gc(env, &[item, RawWord::atom(ATOM_FALSE)])),
         };

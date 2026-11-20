@@ -1943,6 +1943,27 @@ pub struct TracePatternEntry {
     pub local_scope: bool,
 }
 
+/// What `erlang:trace_pattern(MFA, MatchSpec, [call_count])` does to the matched
+/// functions' call counters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CallCountOp {
+    /// `true`: count from zero.
+    Start,
+    /// `restart`: an active counter counts again from zero.
+    Restart,
+    /// `pause`: an active counter keeps its value and stops counting.
+    Pause,
+    /// `false`: the function is no longer counted.
+    Stop,
+}
+
+/// A function's `call_count` breakpoint (`erts_set_call_count_bif`, `beam_bp.c`).
+#[derive(Debug)]
+struct CallCounter {
+    count: core::sync::atomic::AtomicU64,
+    paused: core::sync::atomic::AtomicBool,
+}
+
 /// 2-generation `(curr, old, pending)` slot for a single module atom.
 #[derive(Clone)]
 pub struct ModuleGenerationSlot {
@@ -2016,6 +2037,8 @@ pub struct CodeServerShared {
     nif_on_load: std::sync::RwLock<Option<NifOnLoadFn>>,
     trace_patterns: std::sync::RwLock<HashMap<(u32, u32, u8), TracePatternEntry>>,
     has_trace_patterns: core::sync::atomic::AtomicBool,
+    call_counters: std::sync::RwLock<HashMap<(u32, u32, u8), CallCounter>>,
+    has_call_counters: core::sync::atomic::AtomicBool,
     autoloader: std::sync::RwLock<Option<BeamAutoloadFn>>,
     failed_autoloads: std::sync::RwLock<std::collections::HashSet<u32>>,
     dynamic_code_paths: std::sync::RwLock<Vec<String>>,
@@ -2176,6 +2199,8 @@ impl CodeServer {
                 nif_on_load: std::sync::RwLock::new(None),
                 trace_patterns: std::sync::RwLock::new(HashMap::new()),
                 has_trace_patterns: core::sync::atomic::AtomicBool::new(false),
+                call_counters: std::sync::RwLock::new(HashMap::new()),
+                has_call_counters: core::sync::atomic::AtomicBool::new(false),
                 autoloader: std::sync::RwLock::new(None),
                 failed_autoloads: std::sync::RwLock::new(std::collections::HashSet::new()),
                 dynamic_code_paths: std::sync::RwLock::new(Vec::new()),
@@ -2660,6 +2685,113 @@ impl CodeServer {
         matched
     }
 
+    /// Applies `op` to the `call_count` breakpoints of every function in a loaded
+    /// `curr` module matching `(mod_pat, fun_pat, arity_pat)`, local or exported,
+    /// returning the number of matched functions.
+    pub fn set_call_count(
+        &self,
+        mod_pat: Option<u32>,
+        fun_pat: Option<u32>,
+        arity_pat: Option<u8>,
+        op: CallCountOp,
+    ) -> usize {
+        let mut counters = self.call_counters.write().unwrap();
+        let mut matched = 0usize;
+        for (&m_atom, slot) in &self.slots {
+            if mod_pat.is_some_and(|mp| mp != m_atom) {
+                continue;
+            }
+            let Some((_, curr_mod)) = slot.curr.as_ref() else {
+                continue;
+            };
+            for f in &*curr_mod.functions {
+                if fun_pat.is_some_and(|fp| fp != f.fun_atom)
+                    || arity_pat.is_some_and(|ap| ap != f.arity)
+                {
+                    continue;
+                }
+                matched += 1;
+                let key = (m_atom, f.fun_atom, f.arity);
+                match op {
+                    CallCountOp::Start => {
+                        counters.insert(
+                            key,
+                            CallCounter {
+                                count: core::sync::atomic::AtomicU64::new(0),
+                                paused: core::sync::atomic::AtomicBool::new(false),
+                            },
+                        );
+                    }
+                    CallCountOp::Restart => {
+                        if let Some(c) = counters.get(&key) {
+                            c.count.store(0, Ordering::Relaxed);
+                            c.paused.store(false, Ordering::Relaxed);
+                        }
+                    }
+                    CallCountOp::Pause => {
+                        if let Some(c) = counters.get(&key) {
+                            c.paused.store(true, Ordering::Relaxed);
+                        }
+                    }
+                    CallCountOp::Stop => {
+                        counters.remove(&key);
+                    }
+                }
+            }
+        }
+        self.has_call_counters
+            .store(!counters.is_empty(), Ordering::Release);
+        matched
+    }
+
+    /// Drops every call-trace pattern and `call_count` breakpoint on `module`.
+    fn forget_breakpoints(&self, module: u32) {
+        let mut patterns = self.trace_patterns.write().unwrap();
+        patterns.retain(|&(m, _, _), _| m != module);
+        self.has_trace_patterns
+            .store(!patterns.is_empty(), Ordering::Release);
+        drop(patterns);
+        let mut counters = self.call_counters.write().unwrap();
+        counters.retain(|&(m, _, _), _| m != module);
+        self.has_call_counters
+            .store(!counters.is_empty(), Ordering::Release);
+    }
+
+    /// Whether any function has a `call_count` breakpoint. Code that counts calls
+    /// runs only in the interpreter while this holds.
+    #[inline(always)]
+    pub fn has_call_counters(&self) -> bool {
+        self.has_call_counters.load(Ordering::Acquire)
+    }
+
+    /// Counts one call of `(mod_atom, fun_atom, arity)` if it has an active
+    /// `call_count` breakpoint, whichever process made the call.
+    #[inline]
+    pub fn count_call(&self, mod_atom: u32, fun_atom: u32, arity: u8) {
+        if !self.has_call_counters() {
+            return;
+        }
+        if let Some(c) = self
+            .call_counters
+            .read()
+            .unwrap()
+            .get(&(mod_atom, fun_atom, arity))
+            && !c.paused.load(Ordering::Relaxed)
+        {
+            c.count.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// `trace_info(MFA, call_count)`: `None` when the function has no breakpoint,
+    /// else its count (a paused counter keeps its value).
+    pub fn call_count_of(&self, mod_atom: u32, fun_atom: u32, arity: u8) -> Option<u64> {
+        self.call_counters
+            .read()
+            .unwrap()
+            .get(&(mod_atom, fun_atom, arity))
+            .map(|c| c.count.load(Ordering::Relaxed))
+    }
+
     #[inline]
     pub fn lookup_trace_pattern(
         &self,
@@ -2896,6 +3028,10 @@ impl CodeServer {
             }
         }
 
+        // Breakpoints belong to the code they were set on: new code starts with
+        // none, before its `on_load` hook runs (`finish_loading` in
+        // beam_bif_load.c clears the module's breakpoints).
+        self.forget_breakpoints(name_atom);
         let mod_id = self.modules_by_id.len() as u32;
         self.relocate_module_literals(&mut module, mod_id);
 
@@ -3080,6 +3216,10 @@ impl CodeServer {
     /// (`undefined`), and `Err(CodeLoadError::NotPurged)` that `old` is still occupied. A module
     /// that was loaded once keeps its entry, so deleting it again after a purge is `Ok(true)`.
     pub fn delete_module(&mut self, name_atom: u32) -> Result<bool, CodeLoadError> {
+        // A refused delete leaves the code, and so its breakpoints, in place.
+        if self.slots.get(&name_atom).is_some_and(|s| s.old.is_none()) {
+            self.forget_breakpoints(name_atom);
+        }
         let Some(slot) = self.slots.get_mut(&name_atom) else {
             return Ok(false);
         };

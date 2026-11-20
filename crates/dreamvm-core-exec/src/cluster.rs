@@ -6967,6 +6967,8 @@ impl SchedulerShard {
             };
             let outcome = if matches!(actor.exec.home, ExecutionHome::Beam(_))
                 && (actor.hot.gates & gate_bits::JIT_EXCLUDE) == 0
+                // Calls are counted at interpreter call seams only.
+                && !self.code_server.has_call_counters()
                 && !active_beam_oversized
                 && let Some(runner) = custom_beam
             {

@@ -3631,6 +3631,11 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
 
     // A traced BIF reports its call at its export entry, before its body runs, as
     // OTP's export breakpoint does. Its `return_from` fires in `finish_bif_call_return`.
+    if env.code_server.is_some_and(|cs| cs.has_call_counters())
+        && is_native_bif_mfa_with_cs(env.atoms, env.code_server, mod_atom, fun_atom, arity)
+    {
+        crate::trace_ops::count_call(env, mod_atom, fun_atom, arity);
+    }
     if let Some(kc) = kctx.as_deref_mut()
         && (*kc.gates & dreamvm_core_actor::gate_bits::TRACE_CALLS) != 0
         && is_native_bif_mfa_with_cs(env.atoms, env.code_server, mod_atom, fun_atom, arity)
@@ -4561,6 +4566,7 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                 saved_count: 0,
             });
         }
+        crate::trace_ops::count_call(env, mod_atom, fun_atom, arity);
         if let Some(kc) = kctx
             && (*kc.gates & dreamvm_core_actor::gate_bits::TRACE_CALLS) != 0
         {
