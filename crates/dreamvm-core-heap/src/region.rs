@@ -883,6 +883,51 @@ impl<'a> HeapMut<'a> {
     }
 }
 
+/// A process's `max_heap_size` setting (`erts_max_heap_size`, `erl_gc.c`), in words.
+/// A `size` of `0` means no limit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MaxHeapSize {
+    pub size: u64,
+    pub kill: bool,
+    pub error_logger: bool,
+    pub include_shared_binaries: bool,
+}
+
+impl MaxHeapSize {
+    /// OTP's `H_MAX_FLAGS`: no limit, kill and log on, shared binaries excluded.
+    pub const DEFAULT: Self = Self {
+        size: 0,
+        kill: true,
+        error_logger: true,
+        include_shared_binaries: false,
+    };
+
+    /// One word, for settings mirrored in an atomic.
+    #[must_use]
+    pub const fn pack(self) -> u64 {
+        (self.size << 3)
+            | (self.kill as u64)
+            | ((self.error_logger as u64) << 1)
+            | ((self.include_shared_binaries as u64) << 2)
+    }
+
+    #[must_use]
+    pub const fn unpack(word: u64) -> Self {
+        Self {
+            size: word >> 3,
+            kill: word & 1 != 0,
+            error_logger: word & 2 != 0,
+            include_shared_binaries: word & 4 != 0,
+        }
+    }
+}
+
+impl Default for MaxHeapSize {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
 /// Generational per-actor memory owner backed by `Vec<RawWord, OriginAlloc<Processes>>`.
 pub struct RegionOwner {
     pub young: ProcWordVec,

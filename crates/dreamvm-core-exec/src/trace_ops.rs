@@ -2793,6 +2793,32 @@ fn eval_system_flag(
             };
             Some(Ok(prev_word))
         }
+        "max_heap_size" => {
+            // `system_flag_2` (`bif.c`): the flags of an integer size come from the
+            // current default, and a nonzero size below `H_MIN_SIZE` is a `badarg`.
+            let current = crate::beam_ops::system_max_heap_size(env);
+            let min_heap = crate::beam_ops::system_min_heap_size(env) as u64;
+            let (Some(new), Some(cs)) = (
+                crate::cluster::parse_max_heap_opt(env, val_w, current)
+                    .filter(|m| m.size == 0 || m.size >= min_heap),
+                env.code_server,
+            ) else {
+                return Some(Err(raise_beam_error(
+                    env,
+                    pc,
+                    reds,
+                    ATOM_ERROR,
+                    RawWord::atom(ATOM_BADARG),
+                )));
+            };
+            let prev = cs
+                .max_heap_size
+                .swap(new.pack(), core::sync::atomic::Ordering::AcqRel);
+            let prev = dreamvm_core_heap::MaxHeapSize::unpack(prev);
+            Some(Ok(crate::beam_ops::alloc_max_heap_size_map(
+                env, atoms, prev,
+            )))
+        }
         // Flags OTP's `system_flag_2` accepts that DREAM has not implemented fall
         // through to the stub, which is a gap. Any other flag is `badarg`.
         flag if OTP_SYSTEM_FLAGS.contains(&flag) => None,

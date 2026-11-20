@@ -35,7 +35,7 @@ use dreamvm_core_heap::hamt::{
 };
 use dreamvm_core_heap::region::{HeapErr, compute_key_tuple_flags};
 use dreamvm_core_heap::term_cmp::{collect_map_pairs, map_get_general, map_key_cmp, term_eq_exact};
-use dreamvm_core_heap::{OriginAlloc, Processes, RegionOwner};
+use dreamvm_core_heap::{MaxHeapSize, OriginAlloc, Processes, RegionOwner};
 use dreamvm_core_word::{
     ATOM_BADARG, ATOM_BADARITH, ATOM_BADARITY, ATOM_BADFUN, ATOM_BADKEY, ATOM_BADMAP,
     ATOM_BADRECORD, ATOM_ERLANG, ATOM_ERROR, ATOM_EXIT, ATOM_EXIT_UPPER, ATOM_FALSE, ATOM_THROW,
@@ -1868,6 +1868,44 @@ pub fn resolve_select_val_jump(
 #[inline(always)]
 pub fn bool_word(b: bool) -> RawWord {
     RawWord::atom(if b { ATOM_TRUE } else { ATOM_FALSE })
+}
+
+/// The system `max_heap_size` default new processes start from.
+pub(crate) fn system_max_heap_size(env: &InterpTurnEnv<'_, '_>) -> MaxHeapSize {
+    env.code_server
+        .map_or(MaxHeapSize::DEFAULT, |cs| cs.system_max_heap_size())
+}
+
+/// The system `min_heap_size` in words (`H_MIN_SIZE`).
+pub(crate) fn system_min_heap_size(env: &InterpTurnEnv<'_, '_>) -> usize {
+    env.code_server.map_or(233, |cs| {
+        cs.min_heap_size.load(core::sync::atomic::Ordering::Acquire)
+    })
+}
+
+/// A `max_heap_size` setting as OTP reports it (`erts_max_heap_size_map`, `erl_gc.c`):
+/// `#{error_logger, include_shared_binaries, kill, size}`.
+pub(crate) fn alloc_max_heap_size_map(
+    env: &mut InterpTurnEnv<'_, '_>,
+    atoms: &AtomTable,
+    setting: MaxHeapSize,
+) -> RawWord {
+    let size = i64::try_from(setting.size).unwrap_or(i64::MAX);
+    alloc_flatmap_gc(
+        env,
+        &[
+            (
+                RawWord::atom(atoms.intern("error_logger")),
+                bool_word(setting.error_logger),
+            ),
+            (
+                RawWord::atom(atoms.intern("include_shared_binaries")),
+                bool_word(setting.include_shared_binaries),
+            ),
+            (RawWord::atom(atoms.intern("kill")), bool_word(setting.kill)),
+            (RawWord::atom(atoms.intern("size")), RawWord::small(size)),
+        ],
+    )
 }
 
 #[inline(always)]
@@ -7659,7 +7697,7 @@ fn eval_system_info(
         "time_warp_mode" => RawWord::atom(atoms.intern("no_time_warp")),
         "time_offset" => RawWord::atom(atoms.intern("final")),
         "heap_type" => RawWord::atom(atoms.intern("private")),
-        "message_queue_data" => RawWord::atom(atoms.intern("off_heap")),
+        "message_queue_data" => RawWord::atom(atoms.intern("on_heap")),
         "multi_scheduling" => RawWord::atom(atoms.intern("enabled")),
         "scheduler_bind_type" => RawWord::atom(atoms.intern("unbound")),
         "system_logger" => {
@@ -7729,30 +7767,49 @@ fn eval_system_info(
                 })),
             ],
         ),
-        "max_heap_size" => {
-            let pairs = [
-                (RawWord::atom(atoms.intern("error_logger")), bool_word(true)),
+        "max_heap_size" => alloc_max_heap_size_map(env, atoms, system_max_heap_size(env)),
+        "garbage_collection" => {
+            // `erl_bif_info.c` builds this list with integer settings only.
+            let load = |f: fn(&dreamvm_core_code::CodeServer) -> i64, default: i64| {
+                env.code_server.map_or(default, f)
+            };
+            let entries = [
+                ("max_heap_size", system_max_heap_size(env).size as i64),
                 (
-                    RawWord::atom(atoms.intern("include_shared_binaries")),
-                    bool_word(false),
+                    "min_bin_vheap_size",
+                    load(
+                        |cs| {
+                            cs.min_bin_vheap_size
+                                .load(core::sync::atomic::Ordering::Acquire)
+                                as i64
+                        },
+                        46_422,
+                    ),
                 ),
-                (RawWord::atom(atoms.intern("kill")), bool_word(true)),
-                (RawWord::atom(atoms.intern("size")), RawWord::small(0)),
+                ("min_heap_size", system_min_heap_size(env) as i64),
+                (
+                    "fullsweep_after",
+                    load(
+                        |cs| {
+                            cs.fullsweep_after
+                                .load(core::sync::atomic::Ordering::Acquire)
+                                as i64
+                        },
+                        65_535,
+                    ),
+                ),
             ];
-            let res = env
-                .heap
-                .with_heap_mut(|h| dreamvm_core_heap::flatmap::alloc_flatmap_pairs_raw(h, &pairs));
-            match res {
-                Some((Ok(mut mw), ov)) => {
-                    if let Some(ov_ref) = ov {
-                        env.saved_words.push(mw);
-                        gc_turn_roots(env, Some(&ov_ref), 0);
-                        mw = env.saved_words.pop().unwrap_or(mw);
-                    }
-                    mw
-                }
-                _ => RawWord::nil(),
+            let mut list = RawWord::nil();
+            for &(key, value) in entries.iter().rev() {
+                env.saved_words.push(list);
+                let t = alloc_tuple_gc(
+                    env,
+                    &[RawWord::atom(atoms.intern(key)), RawWord::small(value)],
+                );
+                let tail = env.saved_words.pop().unwrap_or(RawWord::nil());
+                list = alloc_cons_gc(env, t, tail);
             }
+            list
         }
         "multi_scheduling_blockers"
         | "normal_multi_scheduling_blockers"
@@ -9745,14 +9802,9 @@ pub(crate) fn report_emulator_error(
     let Some(atoms) = env.atoms else {
         return;
     };
-    let configured = env.code_server.map_or(0, |cs| {
-        cs.system_logger.load(core::sync::atomic::Ordering::Acquire)
-    });
-    let logger_atom = atoms.intern("logger");
-    let target = match RawWord(configured) {
-        _ if configured == 0 => kctx.dir.whereis_name(logger_atom),
-        w if w.as_pid().is_some() => Some(w),
-        w => w.as_atom().and_then(|name| kctx.dir.whereis_name(name)),
+    let target = match env.code_server {
+        Some(cs) => crate::emulator_log::system_logger_target(cs, kctx.dir, atoms),
+        None => kctx.dir.whereis_name(atoms.intern("logger")),
     };
     let Some(target) = target else {
         return;

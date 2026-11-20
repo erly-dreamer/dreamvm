@@ -22,7 +22,7 @@ use dreamvm_core_code::{
     Opcode, Reg16, TypeTestKind, WAIT_FOREVER_MS,
 };
 use dreamvm_core_heap::flatmap::map_get_atom;
-use dreamvm_core_heap::{OriginAlloc, OverflowScratch, Processes, RegionOwner};
+use dreamvm_core_heap::{MaxHeapSize, OriginAlloc, OverflowScratch, Processes, RegionOwner};
 use dreamvm_core_word::{
     ATOM_BADARG, ATOM_BADARITH, ATOM_BADMATCH, ATOM_BADRECORD, ATOM_CASE_CLAUSE, ATOM_ERROR,
     ATOM_EXIT, ATOM_IF_CLAUSE, ATOM_INFINITY, ATOM_THROW, ATOM_TRY_CLAUSE, AtomTable,
@@ -1822,11 +1822,31 @@ pub fn exceeds_max_heap_kill(env: &InterpTurnEnv<'_, '_>) -> bool {
         return false;
     }
     let stack_words = env.saved_words.len().saturating_add(env.call_frames.len());
-    let combined_young = env.heap.young.len().max(next_otp_heap_size(
-        env.heap.young_top.saturating_add(stack_words),
-    ));
-    let total = combined_young.saturating_add(env.heap.old_top) as u64;
-    total > cold.max_heap.size
+    max_heap_charged_words(env.heap, stack_words, cold.max_heap) > cold.max_heap.size
+}
+
+/// The total heap size a collection would reach, in words, as the `max_heap_size`
+/// check counts it: the young block (at least the next heap size holding live
+/// young data and the stack) plus the old generation (`erl_gc.c`).
+pub fn max_heap_total_words(heap: &RegionOwner, stack_words: usize) -> usize {
+    heap.young
+        .len()
+        .max(next_otp_heap_size(
+            heap.young_top.saturating_add(stack_words),
+        ))
+        .saturating_add(heap.old_top)
+}
+
+/// [`max_heap_total_words`] plus, with `include_shared_binaries`, the off-heap
+/// binary sizes in words (`has_reached_max_heap_size`, `erl_gc.c`). The heap
+/// tracks those sizes in bytes.
+pub fn max_heap_charged_words(heap: &RegionOwner, stack_words: usize, setting: MaxHeapSize) -> u64 {
+    let mut used = max_heap_total_words(heap, stack_words);
+    if setting.include_shared_binaries {
+        let bin_bytes = heap.bin_vheap_old.saturating_add(heap.bin_vheap_young);
+        used = used.saturating_add(bin_bytes / core::mem::size_of::<RawWord>());
+    }
+    used as u64
 }
 
 #[inline(never)]

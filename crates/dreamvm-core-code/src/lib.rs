@@ -60,7 +60,7 @@ use std::mem::DropGuard;
 use std::sync::Arc;
 
 use dreamvm_core_bif::{Bif1Id, Bif2Id, Bif3Id};
-use dreamvm_core_heap::{Code, OriginAlloc};
+use dreamvm_core_heap::{Code, MaxHeapSize, OriginAlloc};
 use dreamvm_core_word::{
     HDR_BIG_INT, HDR_CLOSURE, HDR_FLATMAP, HDR_FLOAT, HDR_HAMT_NODE, HDR_HEAP_BIN, HDR_KEY_TUPLE,
     HDR_LOCAL_REF, HDR_NATIVE_REC, HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK, HDR_TUPLE, RawWord,
@@ -2013,6 +2013,9 @@ pub struct CodeServerShared {
     pub min_heap_size: core::sync::atomic::AtomicUsize,
     pub min_bin_vheap_size: core::sync::atomic::AtomicUsize,
     pub fullsweep_after: core::sync::atomic::AtomicUsize,
+    /// `erlang:system_flag(max_heap_size, _)`: the [`MaxHeapSize::pack`] default
+    /// for new processes and the base flags of an integer `max_heap_size`.
+    pub max_heap_size: AtomicU64,
     pub system_logger: AtomicU64,
     pub defined_cpu_topology: std::sync::RwLock<Option<cpu_topology::CpuTopology>>,
 }
@@ -2096,6 +2099,15 @@ impl Default for CodeServer {
 }
 
 impl CodeServer {
+    /// The system `max_heap_size` default (`erlang:system_flag(max_heap_size, _)`).
+    #[must_use]
+    pub fn system_max_heap_size(&self) -> MaxHeapSize {
+        MaxHeapSize::unpack(
+            self.max_heap_size
+                .load(core::sync::atomic::Ordering::Acquire),
+        )
+    }
+
     pub fn new() -> Self {
         let global_lit_words = vec![RawWord::nil()];
         let global_lit_arc: Arc<[RawWord]> = Arc::from(global_lit_words.as_slice());
@@ -2149,6 +2161,7 @@ impl CodeServer {
                 min_heap_size: core::sync::atomic::AtomicUsize::new(233),
                 min_bin_vheap_size: core::sync::atomic::AtomicUsize::new(46_422),
                 fullsweep_after: core::sync::atomic::AtomicUsize::new(65_535),
+                max_heap_size: AtomicU64::new(MaxHeapSize::DEFAULT.pack()),
                 system_logger: AtomicU64::new(0),
                 defined_cpu_topology: std::sync::RwLock::new(None),
             }),

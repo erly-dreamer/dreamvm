@@ -135,18 +135,20 @@ pub use homes::{
     ScopedOutbound, ScopedProcessCtx, ServiceCtx, ServiceHome, ServiceHomeObj, ServiceTurnStep,
     SpawnRefusal, SuspendedContinuation, ThreadBridge, ThreadCtx, ThreadHomeHandle,
     ThreadOutboundEffect, ThreadPermit, ThreadTierPool, TypedGenServer, decode_from_owner,
+    rust_panic_exit_reason,
 };
 pub use kernel::{
     ALIAS_ONESHOT_REPLY_FLAG, ALIAS_PRIORITY_FLAG, ALIAS_REF_FLAG, CoreSubsystemHooks,
-    DetachedTerm, MaxHeapSize, NativeKind, NativePending, NativeProcess,
-    PROC_FLAG_NATIVE_KIND_MASK, PROC_FLAG_NATIVE_KIND_SHIFT, PROC_FLAG_NATIVE_PENDING_MASK,
-    PROC_FLAG_NATIVE_PENDING_SHIFT, PROC_FLAG_TRAP_EXIT, PROC_FLAG_WAITING, PendingSpawn, PidSlot,
+    DetachedTerm, MaxHeapSize, NativeKind, NativePending, NativeProcess, PROC_FLAG_NATIVE_KIND_MASK,
+    PROC_FLAG_NATIVE_KIND_SHIFT, PROC_FLAG_NATIVE_PENDING_MASK, PROC_FLAG_NATIVE_PENDING_SHIFT,
+    PROC_FLAG_SUSPENDED, PROC_FLAG_TRAP_EXIT, PROC_FLAG_WAITING, PendingSpawn, PidSlot,
     PidSlotDirectory, ProcessLimit, ProcessSlab, SchedulerDoorbell, SchedulerShardDir,
-    SignalEnvelope, SignalFoldResult, SpawnMemOpts, SpawnTarget, alloc_kernel_ref_id,
-    alloc_local_ref_on_owner, enqueue_down_object_tuple, enqueue_down_ref_tuple,
-    enqueue_exit_tuple, flush_monitor_down_from_mailbox, fold_signal_into_actor,
-    monitor_node_when_not_alive, pack_alias_ref_id, pack_alias_ref_id_ext, pack_proc_flags,
-    read_local_ref_id, unpack_alias_ref_id,
+    SignalEnvelope, SignalFoldResult, SpawnMemOpts, SpawnTarget, SuspendSignal,
+    alloc_kernel_ref_id, alloc_local_ref_on_owner, enqueue_down_object_tuple,
+    enqueue_down_ref_tuple, enqueue_exit_tuple, enqueue_exit_tuple_ext,
+    flush_monitor_down_from_mailbox, fold_signal_into_actor, monitor_node_when_not_alive,
+    pack_alias_ref_id, pack_alias_ref_id_ext, pack_proc_flags, read_local_ref_id,
+    release_suspend_on_exit, send_tagged_reply, unpack_alias_ref_id,
 };
 pub use observability::{FlightEvent, FlightKind, FlightRing, IncidentSnapshot, gate_bits};
 pub use substrate::{
@@ -1280,6 +1282,8 @@ pub struct ColdSuspendedState {
     pub monitor_reply_demonitor: Vec<(u64, RawWord), OriginAlloc<Processes>>,
     pub process_dict: Vec<(RawWord, RawWord), OriginAlloc<Processes>>,
     pub max_heap: kernel::MaxHeapSize,
+    /// `process_flag(message_queue_data, off_heap)`.
+    pub off_heap_message_queue: bool,
     pub min_heap_size: u64,
     pub min_bin_vheap_size: u64,
     pub hibernated: bool,
@@ -1326,6 +1330,7 @@ impl ColdSuspendedState {
                 monitor_reply_demonitor: Vec::new_in(OriginAlloc::new()),
                 process_dict: Vec::new_in(OriginAlloc::new()),
                 max_heap: kernel::MaxHeapSize::DEFAULT,
+                off_heap_message_queue: false,
                 min_heap_size: 233,
                 min_bin_vheap_size: 46_422,
                 hibernated: false,

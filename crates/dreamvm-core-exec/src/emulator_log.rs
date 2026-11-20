@@ -1,0 +1,182 @@
+//! Emulator log events the scheduler raises for a process outside its turn.
+//!
+//! OTP's emulator reports go to the system logger as
+//! `{log, Level, Format, Args, Meta}` with
+//! `Meta = #{error_logger => #{emulator => true, tag => error}, gl, pid, time}`
+//! (`erts_send_error_term_to_logger`, `utils.c`). The process is no longer
+//! running when the scheduler builds them, so the terms are built on a scratch
+//! heap and sent detached.
+
+use dreamvm_core_actor::{Actor, DetachedTerm, ExecutionHome, MaxHeapSize};
+use dreamvm_core_heap::RegionOwner;
+use dreamvm_core_heap::region::ensure_proc_vec_space;
+use dreamvm_core_word::{
+    ATOM_ERROR, ATOM_FALSE, ATOM_TRUE, AtomTable, RawWord, SPACE_YOUNG, TAG_CONS, TAG_TUPLE,
+};
+
+use crate::interp::max_heap_total_words;
+
+/// Builds a term on a private heap.
+struct Scratch {
+    heap: RegionOwner,
+}
+
+impl Scratch {
+    fn new() -> Self {
+        Self {
+            heap: RegionOwner::with_capacity(256, 0),
+        }
+    }
+
+    fn push(&mut self, words: &[RawWord]) -> usize {
+        ensure_proc_vec_space(&mut self.heap.young, self.heap.young_top, words.len());
+        let idx = self.heap.young_top;
+        self.heap.young[idx..idx + words.len()].copy_from_slice(words);
+        self.heap.young_top = idx + words.len();
+        idx
+    }
+
+    fn tuple(&mut self, elems: &[RawWord]) -> RawWord {
+        let idx = self.push(&[RawWord::tuple_header(elems.len())]);
+        self.push(elems);
+        RawWord::direct(TAG_TUPLE, SPACE_YOUNG, idx)
+    }
+
+    fn list(&mut self, items: &[RawWord]) -> RawWord {
+        items.iter().rev().fold(RawWord::nil(), |tail, &head| {
+            RawWord::direct(TAG_CONS, SPACE_YOUNG, self.push(&[head, tail]))
+        })
+    }
+
+    fn charlist(&mut self, text: &str) -> RawWord {
+        let chars: Vec<RawWord> = text
+            .chars()
+            .map(|c| RawWord::small(i64::from(u32::from(c))))
+            .collect();
+        self.list(&chars)
+    }
+
+    fn map(&mut self, pairs: &[(RawWord, RawWord)]) -> RawWord {
+        // Enough room that the builder never spills: header, keys tuple, values.
+        ensure_proc_vec_space(
+            &mut self.heap.young,
+            self.heap.young_top,
+            2 * pairs.len() + 4,
+        );
+        match self
+            .heap
+            .with_heap_mut(|h| dreamvm_core_heap::flatmap::alloc_flatmap_pairs_raw(h, pairs))
+        {
+            Some((Ok(map), None)) => map,
+            _ => RawWord::nil(),
+        }
+    }
+
+    fn detach(mut self, term: RawWord) -> DetachedTerm {
+        DetachedTerm::from_owner(&mut self.heap, term)
+    }
+}
+
+/// `Format` of the `max_heap_size` report (`reached_max_heap_size`, `erl_gc.c`).
+const MAX_HEAP_FORMAT: &str = "     Process:            ~p \
+~n     Context:            maximum heap size reached~n     Max Heap Size:      ~p~n     \
+Total Heap Size:    ~p~n     Kill:               ~p~n     Error Logger:       ~p~n     \
+Message Queue Len:  ~p~n     GC Info:            ~p~n     Stacktrace:         ~p~n";
+
+/// The `{log, error, Format, Args, Meta}` event OTP logs when `actor` exceeds
+/// its `max_heap_size` with `error_logger` set.
+///
+/// The process is reported without a node name, as on a node that is not
+/// alive. Its stacktrace is reported empty.
+pub(crate) fn max_heap_size_report(
+    actor: &Actor,
+    setting: MaxHeapSize,
+    group_leader: RawWord,
+    atoms: &AtomTable,
+) -> DetachedTerm {
+    let heap = &actor.exec.heap;
+    let stack_words = match &actor.exec.home {
+        ExecutionHome::Beam(beam) => beam.saved_words.len() + beam.call_frames.len(),
+        _ => 0,
+    };
+    let total = max_heap_total_words(heap, stack_words);
+    let bin_words = |bytes: usize| bytes / core::mem::size_of::<RawWord>();
+    let gc_info = [
+        ("old_heap_block_size", heap.old.len()),
+        ("heap_block_size", heap.young.len()),
+        ("mbuf_size", 0),
+        ("recent_size", heap.young_mature_limit),
+        ("stack_size", stack_words),
+        ("old_heap_size", heap.old_top),
+        ("heap_size", heap.young_top),
+        ("bin_vheap_size", bin_words(heap.bin_vheap_young)),
+        ("bin_vheap_block_size", bin_words(heap.bin_vheap_limit)),
+        ("bin_old_vheap_size", bin_words(heap.bin_vheap_old)),
+        ("bin_old_vheap_block_size", bin_words(heap.bin_vheap_limit)),
+    ];
+    let small = |n: usize| RawWord::small(i64::try_from(n).unwrap_or(i64::MAX));
+    let flag = |b: bool| RawWord::atom(if b { ATOM_TRUE } else { ATOM_FALSE });
+
+    let mut s = Scratch::new();
+    let info: Vec<RawWord> = gc_info
+        .iter()
+        .map(|&(key, value)| s.tuple(&[RawWord::atom(atoms.intern(key)), small(value)]))
+        .collect();
+    let info = s.list(&info);
+    let queue_len = actor.exec.mailbox.unread_len(actor.hot.msg_head);
+    let args = s.list(&[
+        actor.hot.pid,
+        small(setting.size as usize),
+        small(total),
+        flag(setting.kill),
+        flag(true),
+        small(queue_len),
+        info,
+        RawWord::nil(),
+    ]);
+    let format = s.charlist(MAX_HEAP_FORMAT);
+    let error_logger = s.map(&[
+        (
+            RawWord::atom(atoms.intern("emulator")),
+            RawWord::atom(ATOM_TRUE),
+        ),
+        (
+            RawWord::atom(atoms.intern("tag")),
+            RawWord::atom(ATOM_ERROR),
+        ),
+    ]);
+    let time_us = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_micros()).unwrap_or(i64::MAX));
+    let meta = s.map(&[
+        (RawWord::atom(atoms.intern("error_logger")), error_logger),
+        (RawWord::atom(atoms.intern("gl")), group_leader),
+        (RawWord::atom(atoms.intern("pid")), actor.hot.pid),
+        (RawWord::atom(atoms.intern("time")), RawWord::small(time_us)),
+    ]);
+    let event = s.tuple(&[
+        RawWord::atom(atoms.intern("log")),
+        RawWord::atom(ATOM_ERROR),
+        format,
+        args,
+        meta,
+    ]);
+    s.detach(event)
+}
+
+/// Where emulator log events go: `erlang:system_flag(system_logger, _)`'s pid or
+/// registered name, else the process registered as `logger`.
+pub(crate) fn system_logger_target(
+    code_server: &dreamvm_core_code::CodeServer,
+    dir: &dreamvm_core_actor::PidSlotDirectory,
+    atoms: &AtomTable,
+) -> Option<RawWord> {
+    let configured = code_server
+        .system_logger
+        .load(core::sync::atomic::Ordering::Acquire);
+    match RawWord(configured) {
+        _ if configured == 0 => dir.whereis_name(atoms.intern("logger")),
+        w if w.as_pid().is_some() => Some(w),
+        w => w.as_atom().and_then(|name| dir.whereis_name(name)),
+    }
+}

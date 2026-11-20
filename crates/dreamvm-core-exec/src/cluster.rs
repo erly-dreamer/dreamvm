@@ -25,7 +25,6 @@ use dreamvm_core_code::{
     CLOSURE_FLAG_HAS_MOD_ID, CodeGen, CodeLoadError, CodeModule, CodeServer, FAULT_MAX_HEAP_KILLED,
     FAULT_UNCAUGHT_EXCEPTION, MAX_ARG, NUM_F_REGS,
 };
-use dreamvm_core_heap::flatmap::alloc_flatmap_pairs_raw;
 use dreamvm_core_heap::region::ensure_proc_vec_space;
 use dreamvm_core_heap::term_cmp::collect_map_pairs;
 use dreamvm_core_heap::{OriginAlloc, Processes, RegionOwner};
@@ -2941,6 +2940,7 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
             let mut reply_tag = RawWord::atom(atoms.intern("spawn_reply"));
             let mut mem_opts = SpawnMemOpts::default();
             let mut y_cap = kctx.default_young_cap;
+            let mut min_heap = crate::beam_ops::system_min_heap_size(env);
             let mut bad_opt = false;
             for opt in opts {
                 if let Some(a_id) = opt.as_atom() {
@@ -2994,12 +2994,12 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
                         do_mon = true;
                     }
                     Some("max_heap_size") => {
-                        let Some(max_heap) = parse_max_heap_opt(env, v_w, MaxHeapSize::DEFAULT)
-                        else {
+                        let base = crate::beam_ops::system_max_heap_size(env);
+                        let Some(max_heap) = parse_max_heap_opt(env, v_w, base) else {
                             bad_opt = true;
                             continue;
                         };
-                        mem_opts.max_heap = max_heap;
+                        mem_opts.max_heap = Some(max_heap);
                     }
                     Some("min_bin_vheap_size") => {
                         let Some(w) = v_w.as_small().filter(|&n| n >= 0) else {
@@ -3014,6 +3014,14 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
                             continue;
                         };
                         y_cap = next_otp_heap_size(w as usize);
+                        min_heap = spawn_min_heap_size(env, w as usize);
+                    }
+                    Some("message_queue_data") => {
+                        let Some(off_heap) = parse_message_queue_data(atoms, v_w) else {
+                            bad_opt = true;
+                            continue;
+                        };
+                        mem_opts.off_heap_message_queue = off_heap;
                     }
                     Some("scheduler") => {
                         let Some(n) = parse_bound_scheduler(v_w, kctx.dir.num_schedulers()) else {
@@ -3022,13 +3030,14 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
                         };
                         mem_opts.bound_scheduler = n;
                     }
-                    Some("priority" | "fullsweep_after" | "message_queue_data" | "tag") => {}
+                    Some("priority" | "fullsweep_after" | "tag") => {}
                     _ => {
                         bad_opt = true;
                         continue;
                     }
                 }
             }
+            bad_opt |= !max_heap_fits_min_heap(mem_opts.max_heap, min_heap);
             let req_ref_id = alloc_kernel_ref_id();
             // `erts_internal:spawn_request/4` (`bif.c`) parses every option and answers
             // a bad one asynchronously, honouring `reply` and `reply_tag`.
@@ -3037,7 +3046,8 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
                     env, req_ref_id, reply_tag, reply_mode, badopt,
                 )));
             }
-            let Some((target_sched, child_pid, slot_idx)) = reserve_spawn_pid(kctx.dir, &mem_opts)
+            let Some((target_sched, child_pid, slot_idx)) =
+                reserve_spawn_pid(env, kctx.dir, &mem_opts)
             else {
                 // `erl_create_process` fails an asynchronous request with an
                 // `{Tag, Ref, error, system_limit}` reply unless `reply` suppresses errors.
@@ -3804,7 +3814,7 @@ fn eval_cancel_or_read_timer_bif<'code>(
 /// integer size, or a map whose mandatory `size` is joined by optional boolean
 /// `kill`, `error_logger`, and `include_shared_binaries` overrides of `base`.
 /// Other map keys are ignored.
-fn parse_max_heap_opt(
+pub(crate) fn parse_max_heap_opt(
     env: &InterpTurnEnv<'_, '_>,
     val_w: RawWord,
     base: MaxHeapSize,
@@ -3860,6 +3870,7 @@ fn parse_spawn_opts(
     let mut do_mon = false;
     let mut mem_opts = SpawnMemOpts::default();
     let mut y_cap = default_young_cap;
+    let mut min_heap = crate::beam_ops::system_min_heap_size(env);
     for opt in opts {
         if let Some(a_id) = opt.as_atom() {
             match atoms.resolve(a_id)?.as_str() {
@@ -3883,7 +3894,8 @@ fn parse_spawn_opts(
             .flatten()?;
         match atoms.resolve(kv.0)?.as_str() {
             "max_heap_size" => {
-                mem_opts.max_heap = parse_max_heap_opt(env, kv.1, MaxHeapSize::DEFAULT)?;
+                let base = crate::beam_ops::system_max_heap_size(env);
+                mem_opts.max_heap = Some(parse_max_heap_opt(env, kv.1, base)?);
             }
             "min_bin_vheap_size" => {
                 let w = kv.1.as_small().filter(|&n| n >= 0)? as u64;
@@ -3892,14 +3904,72 @@ fn parse_spawn_opts(
             "min_heap_size" => {
                 let w = kv.1.as_small().filter(|&n| n >= 0)? as usize;
                 y_cap = next_otp_heap_size(w);
+                min_heap = spawn_min_heap_size(env, w);
+            }
+            "message_queue_data" => {
+                mem_opts.off_heap_message_queue = parse_message_queue_data(atoms, kv.1)?;
             }
             "monitor" => do_mon = true,
             "scheduler" => mem_opts.bound_scheduler = parse_bound_scheduler(kv.1, schedulers)?,
-            "priority" | "fullsweep_after" | "message_queue_data" => {}
+            "priority" | "fullsweep_after" => {}
             _ => return None,
         }
     }
-    Some((do_link, do_mon, mem_opts, y_cap))
+    max_heap_fits_min_heap(mem_opts.max_heap, min_heap)
+        .then_some((do_link, do_mon, mem_opts, y_cap))
+}
+
+/// A spawn's `min_heap_size` option as `erts_parse_spawn_opts` (`erl_process.c`)
+/// records it: at least the system minimum, else the next heap size.
+fn spawn_min_heap_size(env: &InterpTurnEnv<'_, '_>, words: usize) -> usize {
+    let system_min = crate::beam_ops::system_min_heap_size(env);
+    if words < system_min {
+        system_min
+    } else {
+        next_otp_heap_size(words)
+    }
+}
+
+/// `erts_parse_spawn_opts` rejects a nonzero `max_heap_size` below the new
+/// process's `min_heap_size`.
+fn max_heap_fits_min_heap(max_heap: Option<MaxHeapSize>, min_heap: usize) -> bool {
+    max_heap.is_none_or(|m| m.size == 0 || m.size >= min_heap as u64)
+}
+
+/// `process_info(_, garbage_collection)`: `{max_heap_size, Map}` followed by the
+/// integer `entries`, in `erl_bif_info.c`'s order.
+fn gc_settings_list(
+    env: &mut InterpTurnEnv<'_, '_>,
+    atoms: &AtomTable,
+    max_heap: MaxHeapSize,
+    entries: &[(u32, i64)],
+) -> RawWord {
+    let mut list = RawWord::nil();
+    for &(ka, v) in entries.iter().rev() {
+        env.saved_words.push(list);
+        let t = alloc_tuple_gc(env, &[RawWord::atom(ka), RawWord::small(v)]);
+        let prev = env.saved_words.pop().unwrap_or(RawWord::nil());
+        list = alloc_cons_gc(env, t, prev);
+    }
+    env.saved_words.push(list);
+    let map = crate::beam_ops::alloc_max_heap_size_map(env, atoms, max_heap);
+    let t = alloc_tuple_gc(env, &[RawWord::atom(atoms.intern("max_heap_size")), map]);
+    let prev = env.saved_words.pop().unwrap_or(RawWord::nil());
+    alloc_cons_gc(env, t, prev)
+}
+
+/// The `message_queue_data` mode atom.
+fn message_queue_data_atom(atoms: &AtomTable, off_heap: bool) -> RawWord {
+    RawWord::atom(atoms.intern(if off_heap { "off_heap" } else { "on_heap" }))
+}
+
+/// `message_queue_data` accepts `on_heap` and `off_heap`; `Some(true)` is `off_heap`.
+fn parse_message_queue_data(atoms: &AtomTable, value: RawWord) -> Option<bool> {
+    match atoms.resolve(value.as_atom()?)?.as_str() {
+        "off_heap" => Some(true),
+        "on_heap" => Some(false),
+        _ => None,
+    }
 }
 
 /// `{scheduler, N}` as `erts_parse_spawn_opts` (`erl_process.c`) accepts it: a small
@@ -3910,15 +3980,30 @@ fn parse_bound_scheduler(value: RawWord, schedulers: usize) -> Option<u16> {
 }
 
 /// Reserves the pid of a new process: on its bound scheduler, or round robin.
+///
+/// The reserved slot publishes the new process's `max_heap_size` and
+/// `message_queue_data` at once, as OTP's synchronous spawn does, so a
+/// `process_info` that races the child's first turn reads its settings.
 #[inline]
 fn reserve_spawn_pid(
+    env: &InterpTurnEnv<'_, '_>,
     dir: &PidSlotDirectory,
     mem_opts: &SpawnMemOpts,
 ) -> Option<(u16, RawWord, u32)> {
-    match mem_opts.bound_scheduler {
+    let reserved = match mem_opts.bound_scheduler {
         0 => dir.try_reserve_pid_round_robin(),
         n => dir.try_reserve_pid_on(n - 1),
+    }?;
+    if let Some(slot) = dir.slot_for_pid(reserved.1) {
+        let max_heap = mem_opts
+            .max_heap
+            .unwrap_or_else(|| crate::beam_ops::system_max_heap_size(env));
+        slot.max_heap_packed
+            .store(max_heap.pack(), Ordering::Release);
+        slot.off_heap_message_queue
+            .store(mem_opts.off_heap_message_queue, Ordering::Release);
     }
+    Some(reserved)
 }
 
 /// The reference `spawn_request` returns for a request that fails before a process
@@ -3995,7 +4080,8 @@ fn spawn_closure_with_opts(
             RawWord::atom(ATOM_BADARG),
         ));
     }
-    let Some((target_sched, child_pid, slot_idx)) = reserve_spawn_pid(kctx.dir, &mem_opts) else {
+    let Some((target_sched, child_pid, slot_idx)) = reserve_spawn_pid(env, kctx.dir, &mem_opts)
+    else {
         return Err(raise_process_table_full(env, kctx, pc, reds));
     };
     let det_fun = DetachedTerm::from_owner(env.heap, fun_w);
@@ -4176,7 +4262,8 @@ fn spawn_mfa_with_opts(
             RawWord::atom(ATOM_BADARG),
         ));
     };
-    let Some((target_sched, child_pid, slot_idx)) = reserve_spawn_pid(kctx.dir, &mem_opts) else {
+    let Some((target_sched, child_pid, slot_idx)) = reserve_spawn_pid(env, kctx.dir, &mem_opts)
+    else {
         return Err(raise_process_table_full(env, kctx, pc, reds));
     };
     let initial_link = if do_link {
@@ -4318,7 +4405,18 @@ fn eval_process_flag(
             Ok(RawWord::small(i64::from(prev)))
         }
         "max_heap_size" => {
-            let Some(new) = parse_max_heap_opt(env, val_w, MaxHeapSize::DEFAULT) else {
+            // `process_flag_2` (`bif.c`): a nonzero size below the process's
+            // `min_heap_size` is a `badarg`.
+            let min_heap = env
+                .cold_suspended
+                .as_ref()
+                .map_or(crate::beam_ops::system_min_heap_size(env), |c| {
+                    c.min_heap_size as usize
+                });
+            let Some(new) =
+                parse_max_heap_opt(env, val_w, crate::beam_ops::system_max_heap_size(env))
+                    .filter(|m| m.size == 0 || m.size >= min_heap as u64)
+            else {
                 return Err(raise_beam_error(
                     env,
                     pc,
@@ -4329,31 +4427,7 @@ fn eval_process_flag(
             };
             let cold = ensure_cold_state(env.cold_suspended);
             let prev = core::mem::replace(&mut cold.max_heap, new);
-            let k_el = RawWord::atom(atoms.intern("error_logger"));
-            let k_kl = RawWord::atom(atoms.intern("kill"));
-            let k_sz = RawWord::atom(atoms.intern("size"));
-            let map_opt = env.heap.with_heap_mut(|h| {
-                alloc_flatmap_pairs_raw(
-                    h,
-                    &[
-                        (k_el, bool_word(prev.error_logger)),
-                        (k_kl, bool_word(prev.kill)),
-                        (k_sz, RawWord::small(prev.size as i64)),
-                    ],
-                )
-            });
-            let prev_map = match map_opt {
-                Some((Ok(mut m_w), ov)) => {
-                    if let Some(ov_ref) = ov {
-                        env.saved_words.push(m_w);
-                        gc_turn_roots(env, Some(&ov_ref), 0);
-                        m_w = env.saved_words.pop().unwrap_or(m_w);
-                    }
-                    m_w
-                }
-                _ => RawWord::nil(),
-            };
-            Ok(prev_map)
+            Ok(crate::beam_ops::alloc_max_heap_size_map(env, atoms, prev))
         }
         "min_bin_vheap_size" => {
             let Some(words) = val_w.as_small().filter(|&n| n >= 0) else {
@@ -4436,7 +4510,7 @@ fn eval_process_flag(
                     RawWord::atom(ATOM_BADARG),
                 ));
             };
-            if !matches!(atoms.resolve(ma).as_deref(), Some("off_heap" | "on_heap")) {
+            let Some(off_heap) = parse_message_queue_data(atoms, RawWord::atom(ma)) else {
                 return Err(raise_beam_error(
                     env,
                     pc,
@@ -4444,8 +4518,15 @@ fn eval_process_flag(
                     ATOM_ERROR,
                     RawWord::atom(ATOM_BADARG),
                 ));
+            };
+            let was_off_heap = env
+                .cold_suspended
+                .as_ref()
+                .is_some_and(|c| c.off_heap_message_queue);
+            if off_heap != was_off_heap {
+                ensure_cold_state(env.cold_suspended).off_heap_message_queue = off_heap;
             }
-            Ok(RawWord::atom(atoms.intern("on_heap")))
+            Ok(message_queue_data_atom(atoms, was_off_heap))
         }
         "sensitive" | "async_dist" => {
             if val_w != RawWord::atom(ATOM_TRUE) && val_w != RawWord::atom(ATOM_FALSE) {
@@ -4691,15 +4772,25 @@ fn eval_one_process_info_item(
                     (atoms.intern("fullsweep_after"), 65535),
                     (atoms.intern("minor_gcs"), env.heap.minor_gc_count as i64),
                 ];
-                let mut list = RawWord::nil();
-                for &(ka, v) in entries.iter().rev() {
-                    env.saved_words.push(list);
-                    let t = alloc_tuple_gc(env, &[RawWord::atom(ka), RawWord::small(v)]);
-                    let prev = env.saved_words.pop().unwrap_or(RawWord::nil());
-                    list = alloc_cons_gc(env, t, prev);
-                }
-                list
+                let max_heap = env
+                    .cold_suspended
+                    .as_ref()
+                    .map_or(MaxHeapSize::DEFAULT, |c| c.max_heap);
+                gc_settings_list(env, atoms, max_heap, &entries)
             }
+            "max_heap_size" => {
+                let max_heap = env
+                    .cold_suspended
+                    .as_ref()
+                    .map_or(MaxHeapSize::DEFAULT, |c| c.max_heap);
+                crate::beam_ops::alloc_max_heap_size_map(env, atoms, max_heap)
+            }
+            "message_queue_data" => message_queue_data_atom(
+                atoms,
+                env.cold_suspended
+                    .as_ref()
+                    .is_some_and(|c| c.off_heap_message_queue),
+            ),
             "binary" => {
                 let infos = env.heap.bins.live_binary_infos();
                 let mut list = RawWord::nil();
@@ -4857,15 +4948,24 @@ fn eval_one_process_info_item(
             }
             "memory" => RawWord::small((slot.total_heap_words.load(Ordering::Acquire) * 8) as i64),
             "garbage_collection" => {
-                let gcs = slot.minor_gc_count.load(Ordering::Acquire) as i64;
-                let t = alloc_tuple_gc(
-                    env,
-                    &[
-                        RawWord::atom(atoms.intern("minor_gcs")),
-                        RawWord::small(gcs),
-                    ],
-                );
-                alloc_cons_gc(env, t, RawWord::nil())
+                let entries = [
+                    (atoms.intern("min_bin_vheap_size"), 46_422),
+                    (atoms.intern("min_heap_size"), 233),
+                    (atoms.intern("fullsweep_after"), 65_535),
+                    (
+                        atoms.intern("minor_gcs"),
+                        slot.minor_gc_count.load(Ordering::Acquire) as i64,
+                    ),
+                ];
+                let max_heap = MaxHeapSize::unpack(slot.max_heap_packed.load(Ordering::Acquire));
+                gc_settings_list(env, atoms, max_heap, &entries)
+            }
+            "max_heap_size" => {
+                let max_heap = MaxHeapSize::unpack(slot.max_heap_packed.load(Ordering::Acquire));
+                crate::beam_ops::alloc_max_heap_size_map(env, atoms, max_heap)
+            }
+            "message_queue_data" => {
+                message_queue_data_atom(atoms, slot.off_heap_message_queue.load(Ordering::Acquire))
             }
             "message_queue_len" => {
                 RawWord::small(slot.msg_queue_len.load(Ordering::Acquire) as i64)
@@ -5572,11 +5672,17 @@ impl SchedulerShard {
                     ensure_cold_state(&mut actor.exec.cold_suspended).bound_scheduler =
                         req.mem_opts.bound_scheduler;
                 }
-                if req.mem_opts.max_heap != MaxHeapSize::DEFAULT
+                let max_heap = req
+                    .mem_opts
+                    .max_heap
+                    .unwrap_or_else(|| self.code_server.system_max_heap_size());
+                if max_heap != MaxHeapSize::DEFAULT
+                    || req.mem_opts.off_heap_message_queue
                     || req.mem_opts.min_bin_vheap_size > 0
                 {
                     let cold = ensure_cold_state(&mut actor.exec.cold_suspended);
-                    cold.max_heap = req.mem_opts.max_heap;
+                    cold.max_heap = max_heap;
+                    cold.off_heap_message_queue = req.mem_opts.off_heap_message_queue;
                     if req.mem_opts.min_bin_vheap_size > 0 {
                         cold.min_bin_vheap_size = req.mem_opts.min_bin_vheap_size;
                         actor.exec.heap.bin_vheap_limit =
@@ -5849,6 +5955,15 @@ impl SchedulerShard {
         ps.proc_flags_bits.store(
             dreamvm_core_actor::pack_proc_flags(actor.hot.trap_exit, waiting, actor.native_state())
                 | suspended_bit,
+            Ordering::Release,
+        );
+        let cold = actor.exec.cold_suspended.as_deref();
+        ps.max_heap_packed.store(
+            cold.map_or(MaxHeapSize::DEFAULT, |c| c.max_heap).pack(),
+            Ordering::Release,
+        );
+        ps.off_heap_message_queue.store(
+            cold.is_some_and(|c| c.off_heap_message_queue),
             Ordering::Release,
         );
     }
@@ -6378,6 +6493,7 @@ impl SchedulerShard {
                 let (uncaught_exc, exit_reason) = if let Some(explicit) = self_term {
                     (Some((ATOM_EXIT, explicit.clone())), explicit)
                 } else if code == FAULT_MAX_HEAP_KILLED {
+                    self.report_max_heap_size_reached(slot_idx);
                     let k = DetachedTerm::immediate(RawWord::atom(self.dir.atom_killed));
                     (Some((ATOM_EXIT, k.clone())), k)
                 } else if let Some(Some(actor)) = self.slots.get_mut(slot_idx as usize) {
@@ -6878,6 +6994,31 @@ impl SchedulerShard {
                 self.instantiate_spawn(req);
             }
         }
+    }
+
+    /// Logs OTP's `maximum heap size reached` report for a process its
+    /// `max_heap_size` kills, when the setting's `error_logger` asks for it.
+    fn report_max_heap_size_reached(&mut self, slot_idx: u32) {
+        let Some(Some(actor)) = self.slots.get(slot_idx as usize) else {
+            return;
+        };
+        let cold = actor.exec.cold_suspended.as_deref();
+        let Some(setting) = cold.map(|c| c.max_heap).filter(|m| m.error_logger) else {
+            return;
+        };
+        let Some(logger) =
+            crate::emulator_log::system_logger_target(&self.code_server, &self.dir, &self.atoms)
+        else {
+            return;
+        };
+        let group_leader = cold
+            .and_then(|c| c.group_leader)
+            .or_else(|| self.dir.whereis_name(self.atoms.intern("user")))
+            .unwrap_or(actor.hot.pid);
+        let from = actor.hot.pid;
+        let payload =
+            crate::emulator_log::max_heap_size_report(actor, setting, group_leader, &self.atoms);
+        self.route_signal(logger, SignalEnvelope::Message { from, payload });
     }
 
     fn terminate_actor(
