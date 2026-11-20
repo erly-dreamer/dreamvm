@@ -548,6 +548,8 @@ pub struct SpawnMemOpts {
     pub max_heap_size: u64,
     pub max_heap_kill: bool,
     pub min_bin_vheap_size: u64,
+    /// `{scheduler, N}`: the 1-based scheduler the process is bound to, `0` unbound.
+    pub bound_scheduler: u16,
 }
 
 pub struct PendingSpawn {
@@ -1699,6 +1701,10 @@ impl PidSlotDirectory {
         let prev = self.online_schedulers();
         let clamped = online.clamp(1, self.shards.len());
         self.online_schedulers.store(clamped, Ordering::Release);
+        // Schedulers coming back online resume the processes bound to them.
+        for shard in &self.shards {
+            shard.doorbell.notify();
+        }
         prev
     }
 
@@ -1741,6 +1747,18 @@ impl PidSlotDirectory {
             return None;
         }
         Some(self.reserve_admitted_pid_on(self.next_round_robin_scheduler()))
+    }
+
+    /// [`Self::try_reserve_pid_round_robin`] for a process bound to scheduler
+    /// `sched_id` (0-based) by `{scheduler, N}`.
+    #[inline]
+    pub fn try_reserve_pid_on(&self, sched_id: u16) -> Option<(u16, RawWord, u32)> {
+        let limit = self.process_limit.load(Ordering::Relaxed) as usize;
+        if self.live_actors.fetch_add(1, Ordering::AcqRel) >= limit {
+            self.live_actors.fetch_sub(1, Ordering::AcqRel);
+            return None;
+        }
+        Some(self.reserve_admitted_pid_on(sched_id))
     }
 
     /// Reserves a pid without consulting the process limit.

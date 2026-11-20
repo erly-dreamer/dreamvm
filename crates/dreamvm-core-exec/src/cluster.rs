@@ -578,9 +578,12 @@ pub fn try_eval_kernel_bif<'code>(
         ("spawn_opt", 2) => {
             let fun_w = env.regs[0];
             let opts_w = env.regs[1];
-            let Some((do_link, do_mon, mem_opts, y_cap)) =
-                parse_spawn_opts(env, opts_w, kctx.default_young_cap)
-            else {
+            let Some((do_link, do_mon, mem_opts, y_cap)) = parse_spawn_opts(
+                env,
+                opts_w,
+                kctx.default_young_cap,
+                kctx.dir.num_schedulers(),
+            ) else {
                 return Some(Err(raise_beam_error(
                     env,
                     pc,
@@ -611,9 +614,12 @@ pub fn try_eval_kernel_bif<'code>(
             ))
         }
         ("spawn_opt", 4) => {
-            let Some((do_link, do_mon, mem_opts, y_cap)) =
-                parse_spawn_opts(env, env.regs[3], kctx.default_young_cap)
-            else {
+            let Some((do_link, do_mon, mem_opts, y_cap)) = parse_spawn_opts(
+                env,
+                env.regs[3],
+                kctx.default_young_cap,
+                kctx.dir.num_schedulers(),
+            ) else {
                 return Some(Err(raise_beam_error(
                     env,
                     pc,
@@ -2505,12 +2511,16 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
             let mut reply_tag = RawWord::atom(atoms.intern("spawn_reply"));
             let mut mem_opts = SpawnMemOpts::default();
             let mut y_cap = kctx.default_young_cap;
+            let mut bad_opt = false;
             for opt in opts {
                 if let Some(a_id) = opt.as_atom() {
                     match atoms.resolve(a_id).as_deref() {
                         Some("link") => do_link = true,
                         Some("monitor") => do_mon = true,
-                        _ => return Some(Ok(RawWord::atom(badopt))),
+                        _ => {
+                            bad_opt = true;
+                            continue;
+                        }
                     }
                     continue;
                 }
@@ -2527,7 +2537,8 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
                     })
                     .flatten();
                 let Some((k_a, v_w)) = kv else {
-                    return Some(Ok(RawWord::atom(badopt)));
+                    bad_opt = true;
+                    continue;
                 };
                 match atoms.resolve(k_a).as_deref() {
                     Some("reply") => {
@@ -2536,7 +2547,10 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
                             Some("no") => 1,
                             Some("error_only") => 2,
                             Some("success_only") => 3,
-                            _ => return Some(Ok(RawWord::atom(badopt))),
+                            _ => {
+                                bad_opt = true;
+                                continue;
+                            }
                         };
                     }
                     Some("reply_tag") => {
@@ -2544,58 +2558,67 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
                     }
                     Some("monitor") => {
                         if unpack_proper_list(env.heap, v_w).is_none() {
-                            return Some(Ok(RawWord::atom(badopt)));
+                            bad_opt = true;
+                            continue;
                         }
                         do_mon = true;
                     }
                     Some("max_heap_size") => {
                         let Some((sz, kl, _)) = parse_max_heap_opt(env, v_w) else {
-                            return Some(Ok(RawWord::atom(badopt)));
+                            bad_opt = true;
+                            continue;
                         };
                         mem_opts.max_heap_size = sz;
                         mem_opts.max_heap_kill = kl;
                     }
                     Some("min_bin_vheap_size") => {
                         let Some(w) = v_w.as_small().filter(|&n| n >= 0) else {
-                            return Some(Ok(RawWord::atom(badopt)));
+                            bad_opt = true;
+                            continue;
                         };
                         mem_opts.min_bin_vheap_size = w as u64;
                     }
                     Some("min_heap_size") => {
                         let Some(w) = v_w.as_small().filter(|&n| n >= 0) else {
-                            return Some(Ok(RawWord::atom(badopt)));
+                            bad_opt = true;
+                            continue;
                         };
                         y_cap = next_otp_heap_size(w as usize);
                     }
+                    Some("scheduler") => {
+                        let Some(n) = parse_bound_scheduler(v_w, kctx.dir.num_schedulers()) else {
+                            bad_opt = true;
+                            continue;
+                        };
+                        mem_opts.bound_scheduler = n;
+                    }
                     Some("priority" | "fullsweep_after" | "message_queue_data" | "tag") => {}
-                    _ => return Some(Ok(RawWord::atom(badopt))),
+                    _ => {
+                        bad_opt = true;
+                        continue;
+                    }
                 }
             }
             let req_ref_id = alloc_kernel_ref_id();
-            let Some((target_sched, child_pid, slot_idx)) = kctx.dir.try_reserve_pid_round_robin()
+            // `erts_internal:spawn_request/4` (`bif.c`) parses every option and answers
+            // a bad one asynchronously, honouring `reply` and `reply_tag`.
+            if bad_opt {
+                return Some(Ok(spawn_request_error_reply(
+                    env, req_ref_id, reply_tag, reply_mode, badopt,
+                )));
+            }
+            let Some((target_sched, child_pid, slot_idx)) = reserve_spawn_pid(kctx.dir, &mem_opts)
             else {
                 // `erl_create_process` fails an asynchronous request with an
                 // `{Tag, Ref, error, system_limit}` reply unless `reply` suppresses errors.
                 crate::beam_ops::report_emulator_error(env, kctx, "Too many processes");
-                env.saved_words.push(reply_tag);
-                let ref_w = alloc_local_ref_gc(env, req_ref_id);
-                let tag_restored = env.saved_words.pop().unwrap_or(reply_tag);
-                if matches!(reply_mode, 0 | 2) {
-                    env.saved_words.push(ref_w);
-                    let msg = alloc_tuple_gc(
-                        env,
-                        &[
-                            tag_restored,
-                            ref_w,
-                            RawWord::atom(ATOM_ERROR),
-                            RawWord::atom(atoms.intern("system_limit")),
-                        ],
-                    );
-                    let ref_restored = env.saved_words.pop().unwrap_or(ref_w);
-                    env.mailbox.push_back(msg);
-                    return Some(Ok(ref_restored));
-                }
-                return Some(Ok(ref_w));
+                return Some(Ok(spawn_request_error_reply(
+                    env,
+                    req_ref_id,
+                    reply_tag,
+                    reply_mode,
+                    atoms.intern("system_limit"),
+                )));
             };
             let initial_link = if do_link {
                 if !kctx.links.contains(&child_pid) {
@@ -3416,6 +3439,7 @@ fn parse_spawn_opts(
     env: &InterpTurnEnv<'_, '_>,
     opts_w: RawWord,
     default_young_cap: usize,
+    schedulers: usize,
 ) -> Option<(bool, bool, SpawnMemOpts, usize)> {
     let opts = unpack_proper_list(env.heap, opts_w)?;
     let atoms = env.atoms?;
@@ -3459,11 +3483,62 @@ fn parse_spawn_opts(
                 y_cap = next_otp_heap_size(w);
             }
             "monitor" => do_mon = true,
+            "scheduler" => mem_opts.bound_scheduler = parse_bound_scheduler(kv.1, schedulers)?,
             "priority" | "fullsweep_after" | "message_queue_data" => {}
             _ => return None,
         }
     }
     Some((do_link, do_mon, mem_opts, y_cap))
+}
+
+/// `{scheduler, N}` as `erts_parse_spawn_opts` (`erl_process.c`) accepts it: a small
+/// integer from 0 (unbound) to the number of schedulers.
+fn parse_bound_scheduler(value: RawWord, schedulers: usize) -> Option<u16> {
+    let n = value.as_small()?;
+    (0..=schedulers as i64).contains(&n).then_some(n as u16)
+}
+
+/// Reserves the pid of a new process: on its bound scheduler, or round robin.
+#[inline]
+fn reserve_spawn_pid(
+    dir: &PidSlotDirectory,
+    mem_opts: &SpawnMemOpts,
+) -> Option<(u16, RawWord, u32)> {
+    match mem_opts.bound_scheduler {
+        0 => dir.try_reserve_pid_round_robin(),
+        n => dir.try_reserve_pid_on(n - 1),
+    }
+}
+
+/// The reference `spawn_request` returns for a request that fails before a process
+/// exists, delivering `{Tag, Ref, error, Reason}` unless `reply` suppresses errors
+/// (`erts_send_local_spawn_reply`, `erl_process.c`).
+fn spawn_request_error_reply(
+    env: &mut InterpTurnEnv<'_, '_>,
+    req_ref_id: u64,
+    reply_tag: RawWord,
+    reply_mode: u8,
+    reason_atom: u32,
+) -> RawWord {
+    env.saved_words.push(reply_tag);
+    let ref_w = alloc_local_ref_gc(env, req_ref_id);
+    let tag = env.saved_words.pop().unwrap_or(reply_tag);
+    if !matches!(reply_mode, 0 | 2) {
+        return ref_w;
+    }
+    env.saved_words.push(ref_w);
+    let msg = alloc_tuple_gc(
+        env,
+        &[
+            tag,
+            ref_w,
+            RawWord::atom(ATOM_ERROR),
+            RawWord::atom(reason_atom),
+        ],
+    );
+    let ref_w = env.saved_words.pop().unwrap_or(ref_w);
+    env.mailbox.push_back(msg);
+    ref_w
 }
 
 /// `erl_create_process` when `alloc_process` finds the process table full: log
@@ -3502,7 +3577,7 @@ fn spawn_closure_with_opts(
             RawWord::atom(ATOM_BADARG),
         ));
     }
-    let Some((target_sched, child_pid, slot_idx)) = kctx.dir.try_reserve_pid_round_robin() else {
+    let Some((target_sched, child_pid, slot_idx)) = reserve_spawn_pid(kctx.dir, &mem_opts) else {
         return Err(raise_process_table_full(env, kctx, pc, reds));
     };
     let det_fun = DetachedTerm::from_owner(env.heap, fun_w);
@@ -3659,7 +3734,7 @@ fn spawn_mfa_with_opts(
             RawWord::atom(ATOM_BADARG),
         ));
     }
-    let Some((target_sched, child_pid, slot_idx)) = kctx.dir.try_reserve_pid_round_robin() else {
+    let Some((target_sched, child_pid, slot_idx)) = reserve_spawn_pid(kctx.dir, &mem_opts) else {
         return Err(raise_process_table_full(env, kctx, pc, reds));
     };
     let initial_link = if do_link {
@@ -3781,6 +3856,23 @@ fn eval_process_flag(
                 }
             }
             Ok(bool_word(prev))
+        }
+        // `process_flag(scheduler, N)` (`bif.c`): 0 unbinds; the reply is the previous
+        // binding. A process runs on the scheduler its pid names, so a binding to
+        // another scheduler is recorded without moving it.
+        "scheduler" => {
+            let Some(n) = parse_bound_scheduler(val_w, kctx.dir.num_schedulers()) else {
+                return Err(raise_beam_error(
+                    env,
+                    pc,
+                    reds,
+                    ATOM_ERROR,
+                    RawWord::atom(ATOM_BADARG),
+                ));
+            };
+            let cold = ensure_cold_state(env.cold_suspended);
+            let prev = core::mem::replace(&mut cold.bound_scheduler, n);
+            Ok(RawWord::small(i64::from(prev)))
         }
         "max_heap_size" => {
             let Some((new_sz, new_kill, new_err_log)) = parse_max_heap_opt(env, val_w) else {
@@ -4612,6 +4704,8 @@ pub struct SchedulerShard {
     slot_active_pos: Vec<u32>,
     pub active_slot_indices: Vec<u32>,
     pub run_queue: VecDeque<u32>,
+    /// Runnable processes bound to this scheduler while it is offline.
+    offline_bound: Vec<u32>,
     pub timer_wheel: LocalTimerWheel,
     pub default_young_cap: usize,
     pub default_old_cap: usize,
@@ -4680,6 +4774,7 @@ impl SchedulerShard {
             slot_active_pos,
             active_slot_indices: Vec::with_capacity(64),
             run_queue: VecDeque::with_capacity(64),
+            offline_bound: Vec::new(),
             timer_wheel: LocalTimerWheel::new(now_ms),
             default_young_cap: 233,
             default_old_cap: 0,
@@ -4714,6 +4809,16 @@ impl SchedulerShard {
     pub fn drain_spawns_and_signals(&mut self) {
         self.drain_pending_spawns();
         self.drain_all_signals();
+        if !self.offline_bound.is_empty() && !self.is_offline() {
+            self.run_queue.extend(self.offline_bound.drain(..));
+        }
+    }
+
+    /// Scheduler 1 is never offline: `erlang:system_flag(schedulers_online, N)` needs
+    /// `N >= 1`.
+    #[inline]
+    fn is_offline(&self) -> bool {
+        self.sched_id != 0 && usize::from(self.sched_id) >= self.dir.online_schedulers()
     }
 
     fn ensure_slot_len(&mut self, slot_idx: u32) {
@@ -4966,6 +5071,10 @@ impl SchedulerShard {
                         actor.hot.reds,
                         req.initial_link.map(|p| p.0).unwrap_or(0),
                     );
+                }
+                if req.mem_opts.bound_scheduler > 0 {
+                    ensure_cold_state(&mut actor.exec.cold_suspended).bound_scheduler =
+                        req.mem_opts.bound_scheduler;
                 }
                 if req.mem_opts.max_heap_size > 0 || req.mem_opts.min_bin_vheap_size > 0 {
                     let cold = ensure_cold_state(&mut actor.exec.cold_suspended);
@@ -5345,6 +5454,19 @@ impl SchedulerShard {
                 return false;
             };
             if actor.hot.status != ActorStatus::Runnable {
+                return false;
+            }
+            // A process bound to an offline scheduler waits for it, as on OTP; unbound
+            // ones keep running because a pid names its scheduler.
+            if self.sched_id != 0
+                && actor
+                    .exec
+                    .cold_suspended
+                    .as_ref()
+                    .is_some_and(|cold| cold.bound_scheduler != 0)
+                && usize::from(self.sched_id) >= self.dir.online_schedulers()
+            {
+                self.offline_bound.push(slot_idx);
                 return false;
             }
             let pid = actor.hot.pid;

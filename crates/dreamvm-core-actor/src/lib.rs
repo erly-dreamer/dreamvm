@@ -1079,6 +1079,8 @@ impl FlushedMonitorSet {
 }
 
 pub struct ColdSuspendedState {
+    /// `process_flag(scheduler, N)` / `{scheduler, N}` binding, `0` when unbound.
+    pub bound_scheduler: u16,
     pub wait_reason: u32,
     pub last_fault_pc: u32,
     pub saved_regs: [RawWord; NUM_X_REGS],
@@ -1113,6 +1115,7 @@ impl ColdSuspendedState {
     pub fn new_empty() -> Box<Self, OriginAlloc<Processes>> {
         Box::new_in(
             Self {
+                bound_scheduler: 0,
                 wait_reason: 0,
                 last_fault_pc: 0,
                 saved_regs: [RawWord::nil(); NUM_X_REGS],

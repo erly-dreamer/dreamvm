@@ -3716,9 +3716,34 @@ fn handle_inbound_beam_spawn_request(
     for w in elems {
         det_args.push(DetachedTerm::from_owner(&mut owner, w));
     }
+    // `erts_parse_spawn_opts` (`erl_process.c`) refuses an option outside its accepted
+    // set, including `{scheduler, N}` beyond the scheduler count, and `dist.c` answers
+    // that with an `error, badopt` spawn reply.
+    let bound_scheduler = match opts.scheduler {
+        None => Some(0),
+        Some(n) => (0..=shared.dir.num_schedulers() as i64)
+            .contains(&n)
+            .then_some(n as u16),
+    };
+    let Some(bound_scheduler) = bound_scheduler.filter(|_| !opts.badopt) else {
+        let _ = core_peer.send_dop_spawn_reply(
+            request_ref,
+            from_slot,
+            from_id_serial,
+            0,
+            Err(shared.atoms.intern("badopt")),
+            &shared.atoms,
+            &shared.nodes,
+        );
+        return;
+    };
     // `dist.c` answers a DOP_SPAWN_REQUEST that `erl_create_process` cannot admit with
     // an `error, system_limit` spawn reply.
-    let Some((sched_id, child_pid, slot_idx)) = shared.dir.try_reserve_pid_round_robin() else {
+    let reserved = match bound_scheduler {
+        0 => shared.dir.try_reserve_pid_round_robin(),
+        n => shared.dir.try_reserve_pid_on(n - 1),
+    };
+    let Some((sched_id, child_pid, slot_idx)) = reserved else {
         let _ = core_peer.send_dop_spawn_reply(
             request_ref,
             from_slot,
@@ -3762,7 +3787,10 @@ fn handle_inbound_beam_spawn_request(
         initial_monitor,
         young_cap: 233,
         old_cap: 0,
-        mem_opts: SpawnMemOpts::default(),
+        mem_opts: SpawnMemOpts {
+            bound_scheduler,
+            ..SpawnMemOpts::default()
+        },
     });
 }
 

@@ -89,6 +89,14 @@ flagged inside a row is tracked in `backlog.md`.
   signal argument instead of the option. Native-BIF exception lowering in
   `dreamvm-core-exec` drops the cause; the BIF already raises it.
 
+- **Rebinding a running process to another scheduler.** `process_flag(scheduler, N)`
+  validates and returns bindings like OTP, and `{scheduler, N}` places a new process
+  on scheduler `N`, but a process runs on the scheduler its pid names. A running
+  process that binds itself to a different scheduler keeps running where it is,
+  so its `erlang:system_info(scheduler_id)` differs from OTP's after the call.
+  Unbound processes on an offline scheduler likewise keep running there, where OTP
+  migrates them; bound ones wait as on OTP.
+
 - **Remote spawn group leader.** OTP gives a child spawned by a
   `DOP_SPAWN_REQUEST` the requester's group leader, so its I/O appears on the
   requester's node, and a request refused at `+P` logs `Too many processes`

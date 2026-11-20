@@ -145,6 +145,8 @@ pub struct CoreDistAtoms {
     pub priority: u32,
     /// `"max_heap_size"`
     pub max_heap_size: u32,
+    /// `"scheduler"`
+    pub scheduler: u32,
     /// `"spawn_reply"`
     pub spawn_reply: u32,
     /// `"low"`
@@ -175,6 +177,7 @@ impl CoreDistAtoms {
             monitor: atoms.intern("monitor"),
             priority: atoms.intern("priority"),
             max_heap_size: atoms.intern("max_heap_size"),
+            scheduler: atoms.intern("scheduler"),
             spawn_reply: atoms.intern("spawn_reply"),
             low: atoms.intern("low"),
             high: atoms.intern("high"),
@@ -282,6 +285,8 @@ pub struct CoreSpawnOpts {
     pub priority_atom: Option<u32>,
     /// Requested `max_heap_size` ceiling.
     pub max_heap_size: Option<u64>,
+    /// Requested `{scheduler, N}`; the receiving VM checks it against its scheduler count.
+    pub scheduler: Option<i64>,
     /// Improper list tail or unrecognized option -> answer `badopt` per `erts_parse_spawn_opts`.
     pub badopt: bool,
 }
@@ -3131,6 +3136,12 @@ fn parse_spawn_opts_iter(
                     && (p == atoms.low || p == atoms.normal || p == atoms.high || p == atoms.max)
                 {
                     opts.priority_atom = Some(p);
+                } else {
+                    opts.badopt = true;
+                }
+            } else if key == atoms.scheduler {
+                if let Some(n) = elems[1].as_small() {
+                    opts.scheduler = Some(n);
                 } else {
                     opts.badopt = true;
                 }
