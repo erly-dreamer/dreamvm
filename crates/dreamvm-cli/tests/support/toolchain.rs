@@ -68,6 +68,73 @@ pub fn erlc(erlc: &Path, out_dir: &Path, sources: &[(&str, &str)]) {
     );
 }
 
+/// Run `erl <vm_args> -noshell -pa <code_dir> -eval <eval>` on the pinned OTP
+/// (`dream == false`) or on `dreamvm erl` (`dream == true`) and return the
+/// bounded run. `eval` must end the node itself (`halt(0)`).
+pub fn run_erl_eval(
+    dream: bool,
+    otp_root: &Path,
+    code_dir: &Path,
+    vm_args: &[&str],
+    eval: &str,
+    env: &[(&str, &Path)],
+) -> super::Run {
+    let mut command = if dream {
+        let mut command = Command::new(dream_bin());
+        command.arg("erl");
+        command
+    } else {
+        Command::new(otp_root.join("bin").join("erl"))
+    };
+    command
+        .args(vm_args)
+        .args(["-noshell", "-pa"])
+        .arg(code_dir)
+        .args(["-eval", eval])
+        .env("DREAM_OTP_ROOT", otp_root)
+        .env("DREAM_LOG", "off")
+        .env("RUST_LOG", "off");
+    for (key, value) in env {
+        command.env(key, value);
+    }
+    super::run_bounded(command, super::scaled(std::time::Duration::from_secs(50)))
+}
+
+/// Run `eval` on pinned OTP and on DREAM and require identical verdict lines
+/// (lines containing `" -> "`). The OTP run must succeed and produce at least
+/// `min_lines` verdicts, so a probe that dies early cannot pass vacuously.
+pub fn assert_erl_eval_matches_otp(
+    label: &str,
+    otp_root: &Path,
+    code_dir: &Path,
+    vm_args: &[&str],
+    eval: &str,
+    env: &[(&str, &Path)],
+    min_lines: usize,
+) {
+    let oracle = run_erl_eval(false, otp_root, code_dir, vm_args, eval, env);
+    assert!(
+        !oracle.timed_out && oracle.code() == 0,
+        "{label}: pinned OTP probe failed: {}",
+        oracle.combined()
+    );
+    let oracle_verdicts = super::verdicts(&oracle.combined(), " -> ");
+    assert!(
+        oracle_verdicts.lines().count() >= min_lines,
+        "{label}: pinned OTP produced too few verdicts:\n{}",
+        oracle.combined()
+    );
+    let dream = run_erl_eval(true, otp_root, code_dir, vm_args, eval, env);
+    assert_eq!(
+        super::verdicts(&dream.combined(), " -> "),
+        oracle_verdicts,
+        "{label}: DREAM must match pinned OTP\n=== DREAM (exit {}) ===\n{}\n=== OTP ===\n{}",
+        dream.code(),
+        dream.combined(),
+        oracle.combined(),
+    );
+}
+
 /// Discover the Elixir installation used by an optional differential test.
 pub fn elixir_root() -> Option<PathBuf> {
     let installation = if let Some(root) = std::env::var_os("DREAM_ELIXIR_ROOT") {
