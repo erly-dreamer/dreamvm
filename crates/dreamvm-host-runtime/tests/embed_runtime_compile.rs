@@ -165,11 +165,14 @@ fn stackful_fiber_typed_service_supervision_and_beam_imports_roundtrip() {
     let (exit_tx, exit_rx) = mpsc::channel();
     let observer = node
         .spawn_process_blocking(
+            // The observer stays alive: the restarted worker links to it, and
+            // linking to a dead process would kill the worker with `noproc`.
             ProcessSpec::fiber(move |fiber| {
-                if let Delivery::Exit { reason_atom, .. } = fiber.recv::<()>() {
-                    let _ = exit_tx.send(reason_atom);
+                loop {
+                    if let Delivery::Exit { reason_atom, .. } = fiber.recv::<()>() {
+                        let _ = exit_tx.send(reason_atom);
+                    }
                 }
-                Ok(())
             })
             .trap_exit(true),
         )

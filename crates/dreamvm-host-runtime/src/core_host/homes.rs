@@ -185,11 +185,15 @@ pub enum CoreSpawnError {
     InitFailed(String),
 }
 
-impl From<dreamvm_core_actor::SpawnRefusal> for CoreSpawnError {
-    fn from(refusal: dreamvm_core_actor::SpawnRefusal) -> Self {
+impl CoreSpawnError {
+    /// A pool's refusal to spawn a process that would be registered as `name`.
+    fn refused(refusal: dreamvm_core_actor::SpawnRefusal, name: Option<&str>) -> Self {
         match refusal {
             dreamvm_core_actor::SpawnRefusal::ProcessLimit => Self::ProcessLimitReached,
             dreamvm_core_actor::SpawnRefusal::ThreadPoolExhausted => Self::ThreadPoolExhausted,
+            dreamvm_core_actor::SpawnRefusal::NameTaken => {
+                Self::NameRegistrationFailed(name.unwrap_or_default().to_owned())
+            }
         }
     }
 }
@@ -3360,6 +3364,11 @@ impl CoreNode {
             }
         }
 
+        // The pools register the name before the body runs.
+        let name_atom = spec
+            .registered_name
+            .as_deref()
+            .map(|name| self.inner.atoms.intern(name));
         let raw_pid = match spec.kind {
             CoreProcessSpecKind::Async(factory) => {
                 let inner_c = Arc::clone(&self.inner);
@@ -3373,7 +3382,7 @@ impl CoreNode {
                         let Some(pool) = guard.as_ref() else {
                             return Err(CoreSpawnError::VmStopped);
                         };
-                        pool.spawn_async_future(move |handle| {
+                        pool.spawn_async_future(name_atom, move |handle| {
                             let cpid = CorePid::from_raw(handle.self_pid())
                                 .unwrap_or_else(|| CorePid::new(0, 1));
                             let owner = inner_c.owners.owner_for(cpid);
@@ -3402,7 +3411,7 @@ impl CoreNode {
                         let Some(pool) = guard.as_ref() else {
                             return Err(CoreSpawnError::VmStopped);
                         };
-                        pool.spawn_async_future(move |handle| {
+                        pool.spawn_async_future(name_atom, move |handle| {
                             let cpid = CorePid::from_raw(handle.self_pid())
                                 .unwrap_or_else(|| CorePid::new(0, 1));
                             let owner = inner_c.owners.owner_for(cpid);
@@ -3438,8 +3447,11 @@ impl CoreNode {
                         let Some(pool) = guard.as_ref() else {
                             return Err(CoreSpawnError::VmStopped);
                         };
-                        let spawned =
-                            pool.spawn_thread(&self.inner.thread_pool, timeout, move |tctx| {
+                        let spawned = pool.spawn_thread(
+                            name_atom,
+                            &self.inner.thread_pool,
+                            timeout,
+                            move |tctx| {
                                 let cpid = CorePid::from_raw(tctx.self_pid())
                                     .unwrap_or_else(|| CorePid::new(0, 1));
                                 let owner = inner_c.owners.owner_for(cpid);
@@ -3466,14 +3478,16 @@ impl CoreNode {
                                         Err(DetachedTerm::immediate(RawWord::atom(panic_atom)))
                                     }
                                 }
-                            });
-                        let (pid, join, _) = spawned?;
-                        self.inner
-                            .thread_joins
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .push(join);
-                        Ok(pid)
+                            },
+                        );
+                        spawned.map(|(pid, join, _)| {
+                            self.inner
+                                .thread_joins
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .push(join);
+                            pid
+                        })
                     }
                     CorePoolBackend::Native(mtx) => {
                         let guard = mtx
@@ -3483,6 +3497,7 @@ impl CoreNode {
                             return Err(CoreSpawnError::VmStopped);
                         };
                         let spawned = pool.spawn_thread(
+                            name_atom,
                             &self.inner.thread_pool,
                             timeout,
                             move |tctx| {
@@ -3504,13 +3519,14 @@ impl CoreNode {
                             },
                             finalizer,
                         );
-                        let (pid, join, _) = spawned?;
-                        self.inner
-                            .thread_joins
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .push(join);
-                        Ok(pid)
+                        spawned.map(|(pid, join, _)| {
+                            self.inner
+                                .thread_joins
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .push(join);
+                            pid
+                        })
                     }
                 }
             }
@@ -3534,7 +3550,7 @@ impl CoreNode {
                         let Some(pool) = guard.as_ref() else {
                             return Err(CoreSpawnError::VmStopped);
                         };
-                        pool.spawn_fiber(BoxedCoro(coro))
+                        pool.spawn_fiber(name_atom, BoxedCoro(coro))
                     }
                     CorePoolBackend::Native(mtx) => {
                         let guard = mtx
@@ -3543,12 +3559,12 @@ impl CoreNode {
                         let Some(pool) = guard.as_ref() else {
                             return Err(CoreSpawnError::VmStopped);
                         };
-                        pool.spawn_fiber(BoxedCoro(coro))
+                        pool.spawn_fiber(name_atom, BoxedCoro(coro))
                     }
                 }
             }
         }
-        .map_err(CoreSpawnError::from)?;
+        .map_err(|refusal| CoreSpawnError::refused(refusal, spec.registered_name.as_deref()))?;
 
         if let Some(parent_raw) = spec.initial_link {
             let _ = self.inner.dir.send_signal(
@@ -3569,17 +3585,6 @@ impl CoreNode {
                         direct_kill: false,
                     },
                 );
-            }
-        }
-
-        if let Some(name) = spec.registered_name {
-            let name_atom = self.inner.atoms.intern(&name);
-            if !self.inner.dir.register_name(name_atom, raw_pid)
-                && (self.inner.dir.is_alive(raw_pid)
-                    || self.inner.dir.whereis_name(name_atom).is_some())
-            {
-                let _ = self.exit_raw(raw_pid, "kill");
-                return Err(CoreSpawnError::NameRegistrationFailed(name));
             }
         }
 

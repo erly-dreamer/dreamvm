@@ -150,10 +150,13 @@ fn cr7_direct_kill_vetoes_parked_native_async_and_fiber_without_resuming_continu
         let fib_parked = Arc::new(AtomicBool::new(false));
         let fib_resumed = Arc::new(AtomicBool::new(false));
         let p_fib = pool
-            .spawn_fiber(ParkedFiberBody {
-                parked: Arc::clone(&fib_parked),
-                post_kill_resumed: Arc::clone(&fib_resumed),
-            })
+            .spawn_fiber(
+                None,
+                ParkedFiberBody {
+                    parked: Arc::clone(&fib_parked),
+                    post_kill_resumed: Arc::clone(&fib_resumed),
+                },
+            )
             .expect("below the process limit");
 
         let fut_parked = Arc::new(AtomicBool::new(false));
@@ -161,7 +164,7 @@ fn cr7_direct_kill_vetoes_parked_native_async_and_fiber_without_resuming_continu
         let fp = Arc::clone(&fut_parked);
         let fr = Arc::clone(&fut_resumed);
         let p_fut = pool
-            .spawn_async_future(move |handle| async move {
+            .spawn_async_future(None, move |handle| async move {
                 fp.store(true, Ordering::SeqCst);
                 let _ = handle.recv().await;
                 fr.store(true, Ordering::SeqCst);

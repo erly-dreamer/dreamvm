@@ -1260,7 +1260,11 @@ impl NativeActorPool {
     }
 
     /// Spawns an `AsyncFutureHome` actor on the pool.
-    pub fn spawn_async_future<F, Fut>(&self, factory: F) -> Result<RawWord, SpawnRefusal>
+    pub fn spawn_async_future<F, Fut>(
+        &self,
+        name: Option<u32>,
+        factory: F,
+    ) -> Result<RawWord, SpawnRefusal>
     where
         F: FnOnce(AsyncHandle) -> Fut,
         Fut: Future<Output = RawWord> + Send + 'static,
@@ -1269,6 +1273,13 @@ impl NativeActorPool {
             .dir
             .try_reserve_pid_round_robin()
             .ok_or(SpawnRefusal::ProcessLimit)?;
+        // Registered before the body can run, as OTP's gen registers before init.
+        if let Some(name) = name
+            && !self.dir.register_name(name, pid)
+        {
+            self.dir.release_pid(pid);
+            return Err(SpawnRefusal::NameTaken);
+        }
         let fh = Box::new(AsyncFutureHome::new(pid, Arc::clone(&self.dir), factory));
         self.dir.shards[sched_id as usize].enqueue_spawn(PendingSpawn {
             pid,
@@ -1308,11 +1319,22 @@ impl NativeActorPool {
     }
 
     /// Spawns a scheduler-pinned `FiberCoroutine` actor on the pool.
-    pub fn spawn_fiber<C: FiberCoroutine>(&self, coro: C) -> Result<RawWord, SpawnRefusal> {
+    pub fn spawn_fiber<C: FiberCoroutine>(
+        &self,
+        name: Option<u32>,
+        coro: C,
+    ) -> Result<RawWord, SpawnRefusal> {
         let (sched_id, pid, slot_idx) = self
             .dir
             .try_reserve_pid_round_robin()
             .ok_or(SpawnRefusal::ProcessLimit)?;
+        // Registered before the body can run, as OTP's gen registers before init.
+        if let Some(name) = name
+            && !self.dir.register_name(name, pid)
+        {
+            self.dir.release_pid(pid);
+            return Err(SpawnRefusal::NameTaken);
+        }
         self.dir.shards[sched_id as usize].enqueue_spawn(PendingSpawn {
             pid,
             slot_idx,
@@ -1331,6 +1353,7 @@ impl NativeActorPool {
     /// strictly after `DrainThreadIdle` completes.
     pub fn spawn_thread<F, Fin>(
         &self,
+        name: Option<u32>,
         tier_pool: &Arc<ThreadTierPool>,
         acquire_timeout: Duration,
         f: F,
@@ -1345,6 +1368,13 @@ impl NativeActorPool {
             .dir
             .try_reserve_pid_round_robin()
             .ok_or(SpawnRefusal::ProcessLimit)?;
+        // Registered before the body can run, as OTP's gen registers before init.
+        if let Some(name) = name
+            && !self.dir.register_name(name, pid)
+        {
+            self.dir.release_pid(pid);
+            return Err(SpawnRefusal::NameTaken);
+        }
         let Some(mut permit) = tier_pool.acquire_timeout(acquire_timeout) else {
             self.dir.release_pid(pid);
             return Err(SpawnRefusal::ThreadPoolExhausted);
