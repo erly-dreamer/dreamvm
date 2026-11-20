@@ -639,8 +639,34 @@ fn poll_native_home_turn(
                         });
                     }
                     AsyncDriverCommand::ApplyBeam {
-                        catch_exceptions, ..
+                        mod_name,
+                        fun_name,
+                        args,
+                        catch_exceptions,
                     } => {
+                        if mod_name == "__dreamvm_host" {
+                            if fun_name == "set_trap_exit"
+                                && let Some(val_det) = args.first()
+                            {
+                                let prev = actor.hot.trap_exit;
+                                let enabled =
+                                    val_det.as_atom() == Some(dreamvm_core_word::ATOM_TRUE);
+                                actor.hot.trap_exit = enabled;
+                                let prev_w = RawWord::atom(if prev {
+                                    dreamvm_core_word::ATOM_TRUE
+                                } else {
+                                    dreamvm_core_word::ATOM_FALSE
+                                });
+                                fh.deliver_apply_outcome(Ok(DetachedTerm::immediate(prev_w)));
+                                continue;
+                            }
+                            if fun_name == "raise_exit"
+                                && let Some(reason_det) = args.first()
+                            {
+                                *self_term_out = Some(reason_det.clone());
+                                return TurnOutcome::fault(FAULT_EXIT);
+                            }
+                        }
                         let undef_atom = atoms.intern("undef");
                         let err_atom = atoms.intern("error");
                         if catch_exceptions {
@@ -756,7 +782,74 @@ fn poll_native_home_turn(
                         TurnOutcome::WAITING_RECV
                     }
                 }
-                FiberStep::ApplyBeam { .. } => {
+                FiberStep::ApplyBeam {
+                    mod_name,
+                    fun_name,
+                    args,
+                    catch_exceptions,
+                } => {
+                    if mod_name == "__dreamvm_host" {
+                        if fun_name == "set_trap_exit"
+                            && let Some(&val) = args.first()
+                        {
+                            let prev = actor.hot.trap_exit;
+                            actor.hot.trap_exit =
+                                val == RawWord::atom(dreamvm_core_word::ATOM_TRUE);
+                            let prev_w = RawWord::atom(if prev {
+                                dreamvm_core_word::ATOM_TRUE
+                            } else {
+                                dreamvm_core_word::ATOM_FALSE
+                            });
+                            let mut outbound2 = Vec::new();
+                            let mut fctx2 = FiberCtx {
+                                self_pid: pid,
+                                heap: &mut actor.exec.heap,
+                                next_message: None,
+                                apply_outcome: Some(dreamvm_core_actor::BoundaryOutcome::Returned(
+                                    prev_w,
+                                )),
+                                outbound: &mut outbound2,
+                            };
+                            let next_step = fib.resume(&mut fctx2);
+                            for (target, payload) in outbound2 {
+                                events.push(LocalTurnEvent::Send { target, payload });
+                            }
+                            return match next_step {
+                                FiberStep::Done(val) => TurnOutcome::completed(val),
+                                _ => TurnOutcome::YIELD,
+                            };
+                        }
+                        if fun_name == "raise_exit"
+                            && let Some(&reason_w) = args.first()
+                        {
+                            *self_term_out =
+                                Some(DetachedTerm::from_owner(&mut actor.exec.heap, reason_w));
+                            return TurnOutcome::fault(FAULT_EXIT);
+                        }
+                    }
+                    if catch_exceptions {
+                        let undef_atom = atoms.intern("undef");
+                        let err_atom = atoms.intern("error");
+                        let mut outbound2 = Vec::new();
+                        let mut fctx2 = FiberCtx {
+                            self_pid: pid,
+                            heap: &mut actor.exec.heap,
+                            next_message: None,
+                            apply_outcome: Some(dreamvm_core_actor::BoundaryOutcome::Caught {
+                                class: RawWord::atom(err_atom),
+                                reason: RawWord::atom(undef_atom),
+                            }),
+                            outbound: &mut outbound2,
+                        };
+                        let next_step = fib.resume(&mut fctx2);
+                        for (target, payload) in outbound2 {
+                            events.push(LocalTurnEvent::Send { target, payload });
+                        }
+                        return match next_step {
+                            FiberStep::Done(val) => TurnOutcome::completed(val),
+                            _ => TurnOutcome::YIELD,
+                        };
+                    }
                     let undef_atom = atoms.intern("undef");
                     *self_term_out = Some(DetachedTerm::immediate(RawWord::atom(undef_atom)));
                     TurnOutcome::fault(FAULT_EXIT)

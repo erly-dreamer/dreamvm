@@ -9,21 +9,12 @@ description = "Runtime integration for embedding DREAM and hosting Rust services
 
 [features]
 default = ["beam"]
-native-processes = [
-    "dreamvm-rust-process/native-processes",
-    "dreamvm-sched/native-processes",
-]
+native-processes = []
 beam = [
     "native-processes",
-    "dep:dreamvm",
-    "dep:dreamvm-code-server",
     "dep:dreamvm-core-code",
     "dep:dreamvm-core-exec",
-    "dep:dreamvm-ets",
-    "dep:dreamvm-interp",
-    "dep:dreamvm-logging",
-    "dep:dreamvm-bif-os-mon",
-    "dep:dreamvm-bif-erlang",
+    "dep:dreamvm-rustler-shim",
     "dep:erly-code-host-core",
     "dep:erly-erpc-host-tokio",
     "dep:erly-file-host-core",
@@ -31,155 +22,45 @@ beam = [
     "dep:erly-io-host-core",
     "dep:erly-pg-host-core",
     "dep:inventory",
-    "dep:tempfile",
     "dreamvm-core-actor/beam",
-    "dreamvm-rust-process/beam",
-    "dreamvm-sched/beam",
 ]
-# Test-only forwarding for active selected scheduler composition tests. The
-# production host runtime does not inspect scheduler internals.
-test-observability = ["beam", "dreamvm/test-observability"]
+test-observability = ["beam"]
 
 [dependencies]
-dreamvm-alloc = { path = "../dreamvm-alloc" }
 dreamvm-core-word = { workspace = true }
 dreamvm-core-heap = { workspace = true }
 dreamvm-core-bif = { workspace = true }
 dreamvm-core-actor = { workspace = true, default-features = false, features = ["native-processes"] }
 dreamvm-core-code = { workspace = true, optional = true }
 dreamvm-core-exec = { workspace = true, optional = true }
-# The VM crate builds a seeded Scheduler. This layer pairs it with a Node and a
-# SchedulerRuntime, which is the machinery behind `Vm::start`. The production
-# edge is downward (layer 8 -> 7); dreamvm's reciprocal dependency is test-only.
-dreamvm = { path = "../dreamvm", optional = true, default-features = false }
-# The RustProcess trait implemented by installed resident host adapters.
-dreamvm-rust-process = { path = "../dreamvm-rust-process", default-features = false }
-# Terms owned by resident and hosted process protocols.
-dreamvm-term = { path = "../dreamvm-term" }
-# VM-scoped atoms shared by resident host adapters.
-dreamvm-atom-table = { path = "../dreamvm-atom-table" }
-# ADR 0015 C3 (file_server_2 drive task):
-# - dreamvm-node-substrate (layer 7): DreamSubstrateTx + HostOp, the push-only
-#   NodeSubstrate the drive task drives (downward edge).
-# - dreamvm-etf (layer 5): etf_to_dream / dream_to_etf at the mailbox boundary.
-# - dreamvm-process (layer 7): PidGenerator the DreamSubstrateTx mints from.
-# - dreamvm-term (already a dep): the RustProcess::handle_message term surface.
-dreamvm-node-substrate = { path = "../dreamvm-node-substrate" }
-dreamvm-etf = { path = "../dreamvm-etf" }
-dreamvm-process = { path = "../dreamvm-process" }
-# The Node handle's typed surface. The codec encodes eval arguments, process
-# handles, and messages, then decodes replies into Rust values. `dreamvm-sched`
-# already depends on it, so the layer-8 -> codec edge is downward and acyclic.
-dreamvm-nif = { path = "../dreamvm-nif" }
-# Node calls use the messaging request/reply vocabulary. Host-side destinations
-# are owned by this crate. `dreamvm-sched` already depends on messaging, so the
-# edge remains downward and acyclic.
-dreamvm-messaging = { path = "../dreamvm-messaging" }
-# Selected fiber terminals retain a destination-scoped ResumeRecipe until the
-# scheduler owns the exact parked resident and complete root inventory.
-dreamvm-error = { path = "../dreamvm-error" }
-# Native registration validation reads OTP's live `ac_tab` through the ETS
-# registry. dreamvm-ets is layer 7; this crate is layer 8, so the edge is
-# downward and acyclic.
-dreamvm-ets = { path = "../dreamvm-ets", optional = true }
-dreamvm-logging = { path = "../dreamvm-logging", optional = true }
-dreamvm-bif-os-mon = { path = "../dreamvm-bif-os-mon", optional = true }
-# The supervised distribution child joins the existing transport request queues.
-# This beam-only edge is downward and leaves native-only consumers unchanged.
-dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang", optional = true }
-# The shared BEAM-triggered connect queue (`connect_queue`): the native
-# net_kernel host parks a `{connect, _, Node}` dial here, drained by the daemon
-# serve loop. Lives in dreamvm-resources (layer 5) so this host (8) and the BIF
-# surface (6) reach the same queue without an upward edge. Downward + acyclic
-# (resources does not name host-runtime) -- verified by `cargo xtask check-layers`.
 dreamvm-resources = { path = "../dreamvm-resources" }
-# The one production host-runtime (8) -> sched (7) edge: `install_file_server_2`
-# boots a SupervisedFileHost into a live Scheduler (new + spawn_rust_process +
-# start + install_rust_host). Downward + acyclic (sched does not name
-# host-runtime) -- verified by `cargo xtask check-layers`. Every other host
-# adapter stays scheduler-agnostic (push-only over the HostOp channel); the
-# install helper is the deliberate exception, since booting a host needs the
-# Scheduler it installs into.
-dreamvm-sched = { path = "../dreamvm-sched", default-features = false }
-# The fiber tier (v0.8 D3): the Fiber handle + FiberFuture::from_body the
-# ProcessSpec::fiber factory wraps a body into.
+dreamvm-nif = { path = "../dreamvm-nif" }
 dreamvm-fiber = { path = "../dreamvm-fiber" }
-# ADR 0015 C4 code-host install: `install_code_host` snapshots the loaded
-# module set (LoadedFilename / source_path) from the Scheduler's CodeServer to
-# build the host's read-only `get_object_code` / `all_loaded` answer table.
-# Layer 7 -> downward from layer 8; no cycle (code-server does not name
-# host-runtime).
-dreamvm-code-server = { path = "../dreamvm-code-server", optional = true }
-dreamvm-interp = { path = "../dreamvm-interp", optional = true }
-# ADR 0015: the substrate-generic pg scope registry DREAM drives directly over
-# DreamSubstrateTx, one registry per scope, each bound to its own resident
-# process (NOT erly-pg-host-tokio; DREAM is the BYO-substrate runtime).
+dreamvm-rustler-shim = { package = "rustler", path = "../dreamvm-rustler-shim", optional = true }
 erly-pg-host-core = { workspace = true, optional = true }
 erly-node-substrate = { workspace = true }
-# v0.8 C1: the substrate-generic gen_server core -- the default service home.
-# DREAM drives this over DreamSubstrateTx (BYO-runtime; not the erly bridges).
 erly-genserver-core = { workspace = true }
-# v0.8 C1 (supervisor half): the OTP supervisor core, driven over DreamSubstrateTx.
 erly-supervisor-host-core = { workspace = true }
-# ADR 0015 C3: the substrate-generic file_server_2 host DREAM drives directly
-# (NOT erly-file-host-tokio/-blocking; DREAM is the BYO-substrate runtime).
 erly-file-host-core = { workspace = true, optional = true }
-# ADR 0015 C7: the substrate-generic read-only code_server query host DREAM
-# drives directly (get_object_code / all_loaded / is_loaded), same BYO rationale
-# as the file host -- DREAM consumes erly-code-host-core, not the bridge crates.
 erly-code-host-core = { workspace = true, optional = true }
-# ADR 0015 C8: the substrate-generic io_protocol group-leader device host DREAM
-# drives directly (the {io_request,...} -> {io_reply,...} device protocol), same
-# BYO rationale as the file / code hosts.
 erly-io-host-core = { workspace = true, optional = true }
-# ADR 0015 C10: the substrate-generic local `global` name registry DREAM drives
-# directly over the seam, the first host that needs the authoritative-read hatch.
 erly-global-host-core = { workspace = true, optional = true }
-# ADR 0015 C9: the substrate-generic erpc:execute_call/4 spawn-request host DREAM
-# drives directly. The tokio variant's substrate-neutral handle_event /
-# drain_results API runs against DreamSubstrateTx (no erly-node-tokio bridge).
 erly-erpc-host-tokio = { workspace = true, optional = true }
 inventory = { workspace = true, optional = true }
-dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }
 erly-etf = { workspace = true }
 erly-symbols = { workspace = true }
-# Runtime handle + channels for the async<->sync bridge.
+tempfile = { workspace = true }
 tokio = { workspace = true }
-# Structured logging: `supervise::spawn_supervised` surfaces a panicked host
-# task via `tracing::error!` (service name + payload) instead of letting it
-# vanish into a dropped JoinHandle.
-tracing = { workspace = true }
-futures-util = { workspace = true }
 thiserror = { workspace = true }
-tempfile = { workspace = true, optional = true }
 
 [dev-dependencies]
-# Exercise the existing explicit-code policy through the public scheduler.
-dreamvm-config = { path = "../dreamvm-config" }
-# Integration tests inspect owned mailbox results without exposing production internals.
-# Scheduler observation preserves native-only tests' engine configuration.
-dreamvm-sched = { path = "../dreamvm-sched", default-features = false, features = ["test-observability"] }
-dreamvm-gc = { path = "../dreamvm-gc" }
 dreamvm-test-toolchain = { path = "../dreamvm-test-toolchain" }
-# Multi-thread runtime so block_on inside spawn() does not deadlock the single
-# worker that also runs the host task.
-tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
-# C3 round-trip test: a real on-disk sandbox root for the file_server_2 host
-# (no mocking; the host runs std::fs against a TempDir).
-tempfile = { workspace = true }
-dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang" }
-dreamvm-bif-macro = { path = "../dreamvm-bif-macro" }
-# ADR 0015 C7 round-trip test: parse + lower the .beam bytes the code host
-# served and run the loaded module, proving the served bytes are runnable
-# bytecode (the "real .beam" leg). Dev-only; the 8->6 edges are downward and
-# exempt from check-layers per ADR 0001.
-dreamvm-loader = { path = "../dreamvm-loader" }
-dreamvm-ir = { path = "../dreamvm-ir" }
 dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
+futures-util = { workspace = true }
 sha2 = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+tempfile = { workspace = true }
 zip = { workspace = true }
-# The process-home typestate contract: home-specific builders must stay absent
-# from specs for other homes.
 trybuild = { workspace = true }
 
 [lints]

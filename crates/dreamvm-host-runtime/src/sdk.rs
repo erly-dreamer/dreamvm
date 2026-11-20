@@ -1,0 +1,4532 @@
+//! Clean-slate public Rust SDK runtime, process homes, typed services, and OTP
+//! supervision built directly over [`crate::core_host`].
+
+use std::collections::VecDeque;
+use std::future::Future;
+use std::marker::PhantomData;
+#[cfg(feature = "beam")]
+use std::path::Path;
+use std::pin::Pin;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
+
+use dreamvm_core_actor::{
+    ALIAS_REF_FLAG, DetachedTerm, ServiceHomeObj, ServiceTurnStep, alloc_local_ref_on_owner,
+};
+use dreamvm_core_bif::nif_rustler_bridge::DetachedTermSlab;
+#[cfg(feature = "beam")]
+use dreamvm_core_code::{
+    ApplicationBundle, CodePath, RuntimeBundle, beam_loader::load_beam_module,
+};
+use dreamvm_core_heap::origin_alloc::{AllocCategory, Binary, Code, Ets, Processes};
+use dreamvm_core_heap::region::{RegionOwner, ensure_proc_vec_space};
+use dreamvm_core_word::{
+    ATOM_NORMAL, HDR_LOCAL_REF, HDR_SUBTAG_MASK, HDR_TUPLE, RawWord, SPACE_YOUNG, TAG_BOXED,
+    TAG_TUPLE, erly_bridge::erly_pid_to_local_raw_word,
+};
+pub use dreamvm_fiber::{
+    DEFAULT_STACK_BYTES, Delivery, DownObject, Fiber, FiberApplyError, FiberCallError,
+    FiberDest as Dest, FiberExit, FiberSendError, RecvTimeout, ReplyTo, classify_delivery_slab,
+};
+use dreamvm_nif::BeamException;
+#[cfg(feature = "beam")]
+use dreamvm_nif::ExceptionClass;
+use dreamvm_nif::Request;
+use dreamvm_nif::core_codec::{
+    BeamDecode, BeamEncode, CoreDecodeError, CoreEncodeError, TurnByteScratch, TurnDecoder,
+    encode_to_detached_slab_with_node,
+};
+use dreamvm_nif::imports::{
+    AsyncImportHost, AsyncProcessImportHost, BeamImportRegistration, BlockingImportHost,
+    BlockingProcessImportHost, ImportArgumentEncoder, ImportError, ImportReply,
+    PrepareProcessImportHost, encode_arg_with_vm_tables,
+};
+use dreamvm_resources::core_resource::{CorePid, CoreResourceOwner};
+use dreamvm_resources::env_store::EnvStore;
+pub use erly_supervisor_host_core::{AutoShutdown, ChildType, Modules, RestartType};
+use erly_symbols::{Atom, Mfa, NodeName, Pid};
+
+#[cfg(feature = "beam")]
+use crate::boot_error::BeamBootStage;
+use crate::boot_error::{BeamBootError, BootError};
+use crate::child_commands::{ChildCommandGuard, ChildCommandPolicy, install_child_commands};
+#[cfg(feature = "beam")]
+use crate::core_host::CoreApplyError;
+use crate::core_host::gen_server::encode_nif_on_owner;
+use crate::core_host::{
+    CoreAsyncCtx, CoreCallError, CoreDest, CoreFiberCoroutine, CoreNode, CoreProcessHandle,
+    CoreProcessSpec, CoreScopedCtx, CoreSendError, CoreShutdownOutcome, CoreSpawnError,
+    CoreThreadCtx, CoreVm, CoreVmConfig,
+};
+use crate::scheduler_topology::SchedulerTopology;
+
+/// Outcome of graceful VM shutdown (`Vm::stop` / `Vm::stop_blocking`).
+pub type ShutdownOutcome = CoreShutdownOutcome;
+
+/// Failure while awaiting VM shutdown on an async executor.
+#[derive(Debug, thiserror::Error)]
+#[error("VM shutdown task failed: {0}")]
+pub struct ShutdownError(#[from] pub tokio::task::JoinError);
+
+/// Construct an [`Atom`] from a validated UTF-8 string slice.
+///
+/// # Panics
+///
+/// Panics if `name` exceeds OTP's 255-character atom length limit.
+#[must_use]
+pub fn atom(name: &str) -> Atom {
+    Atom::from_utf8(name.as_bytes()).expect("valid BEAM atom literal")
+}
+
+/// VM-isolated environment variables (`os:getenv/1` and child-command `PATH`).
+#[derive(Debug)]
+pub struct BeamEnvironment {
+    pub(crate) store: EnvStore,
+}
+
+impl Default for BeamEnvironment {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+impl BeamEnvironment {
+    /// Empty environment with zero inherited host variables.
+    #[must_use]
+    pub fn empty() -> Self {
+        Self {
+            store: EnvStore::from_pairs(std::iter::empty::<(&str, &str)>()),
+        }
+    }
+
+    /// Snapshot of the current host OS process environment.
+    #[must_use]
+    pub fn host_snapshot() -> Self {
+        Self {
+            store: EnvStore::from_host(),
+        }
+    }
+
+    /// Construct from explicit `(key, value)` pairs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BeamEnvironmentError`] if any key is empty or contains `'='` or NUL bytes.
+    pub fn from_pairs<I, K, V>(pairs: I) -> Result<Self, BeamEnvironmentError>
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: Into<String>,
+        V: Into<String>,
+    {
+        let mut vec_pairs = Vec::new();
+        for (k, v) in pairs {
+            let key = k.into();
+            let val = v.into();
+            if key.is_empty() || key.contains('=') || key.contains('\0') || val.contains('\0') {
+                return Err(BeamEnvironmentError { key });
+            }
+            vec_pairs.push((key, val));
+        }
+        Ok(Self {
+            store: EnvStore::from_pairs(vec_pairs),
+        })
+    }
+
+    /// Read an environment variable from this VM environment.
+    #[must_use]
+    pub fn get(&self, key: &str) -> Option<String> {
+        self.store
+            .get(key)
+            .map(|v| v.to_string_lossy().into_owned())
+    }
+}
+
+/// Invalid environment variable key or value supplied to [`BeamEnvironment::from_pairs`].
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("invalid environment entry for key {key:?}")]
+pub struct BeamEnvironmentError {
+    /// Rejected variable key.
+    pub key: String,
+}
+
+// ============================================================================
+// Introspection (`MemoryStats` & `ProcessSummary`)
+// ============================================================================
+
+/// Point-in-time `OriginAlloc` memory counters across runtime categories.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MemoryStats {
+    /// Live bytes in process heaps, mailboxes, and signal queues.
+    pub processes_bytes: usize,
+    /// Peak bytes in process heaps, mailboxes, and signal queues.
+    pub processes_peak_bytes: usize,
+    /// Live bytes in off-heap reference-counted binaries.
+    pub binary_bytes: usize,
+    /// Peak bytes in off-heap reference-counted binaries.
+    pub binary_peak_bytes: usize,
+    /// Live bytes in loaded bytecode and module metadata.
+    pub code_bytes: usize,
+    /// Peak bytes in loaded bytecode and module metadata.
+    pub code_peak_bytes: usize,
+    /// Live bytes in ETS and persistent-term storage.
+    pub ets_bytes: usize,
+    /// Peak bytes in ETS and persistent-term storage.
+    pub ets_peak_bytes: usize,
+}
+
+impl MemoryStats {
+    /// Total live bytes across all tracked categories.
+    #[must_use]
+    pub const fn total_bytes(&self) -> usize {
+        self.processes_bytes
+            .saturating_add(self.binary_bytes)
+            .saturating_add(self.code_bytes)
+            .saturating_add(self.ets_bytes)
+    }
+}
+
+/// Point-in-time summary of a single process slot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProcessSummary {
+    /// Canonical process identity.
+    pub pid: Pid,
+    /// Whether the process is currently alive.
+    pub alive: bool,
+    /// Queued unread messages in its mailbox.
+    pub message_queue_len: u32,
+    /// Total heap words held by the process.
+    pub total_heap_words: u64,
+    /// Minor garbage-collection count.
+    pub minor_gc_count: u64,
+    /// Whether `trap_exit` is enabled.
+    pub trap_exit: bool,
+}
+
+/// Errors produced by process or VM introspection queries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum IntrospectionError {
+    /// Target VM has stopped.
+    #[error("VM is stopped")]
+    VmStopped,
+}
+
+// ============================================================================
+// Errors (`SpawnError`, `EvalError`, `CompileError`)
+// ============================================================================
+
+/// Why spawning a process or service failed.
+#[derive(Clone, PartialEq, Eq, Debug, thiserror::Error)]
+pub enum SpawnError {
+    /// Target VM has stopped.
+    #[error("VM is stopped")]
+    VmStopped,
+    /// Requested registered name is invalid or already bound.
+    #[error("name registration failed for '{0}'")]
+    NameRegistrationFailed(String),
+    /// `ThreadTierPool` ceiling reached; admission rejected immediately (`system_limit`).
+    #[error("OS thread pool saturated at ceiling {ceiling}")]
+    ThreadPoolSaturated {
+        /// Configured thread ceiling.
+        ceiling: usize,
+    },
+    /// Process or service initialization failed before readiness.
+    #[error("initialization failed: {0}")]
+    InitFailed(String),
+    /// Process or service exceeded its configured `init_timeout`.
+    #[error("initialization timed out")]
+    InitTimedOut,
+}
+
+/// Why an isolated `.beam` evaluation (`Node::eval` / `eval_mfa`) failed.
+#[derive(Debug, thiserror::Error)]
+pub enum EvalError {
+    /// Runtime was built or booted without `.beam` execution.
+    #[error("BEAM execution engine is unavailable")]
+    Unavailable,
+    /// Target VM has stopped.
+    #[error("VM is stopped")]
+    VmStopped,
+    /// Target `M:F/A` is not exported.
+    #[error("undef: {module}:{function}/{arity}")]
+    Undef {
+        /// Module name.
+        module: String,
+        /// Function name.
+        function: String,
+        /// Arity.
+        arity: u32,
+    },
+    /// Evaluation deadline elapsed and the runner was cancelled.
+    #[error("evaluation timed out")]
+    Timeout,
+    /// Target function raised an uncaught BEAM exception.
+    #[error("evaluation raised {0}")]
+    Raised(BeamException),
+    /// Argument failed `BeamEncode`.
+    #[error("argument encode error: {0}")]
+    Encode(CoreEncodeError),
+    /// Return value failed `BeamDecode`.
+    #[error("reply decode error: {0}")]
+    Decode(CoreDecodeError),
+}
+
+/// Why compiling Erlang source inside an embedded VM failed.
+#[derive(Debug, thiserror::Error)]
+#[error("Erlang source compilation failed: {detail}")]
+pub struct CompileError {
+    /// Diagnostic detail returned by OTP's scanner/parser/compiler or loader.
+    pub detail: String,
+}
+
+// ============================================================================
+// Process Homes Typestate (`ProcessSpec<H>`, `ProcessHome`, `AsyncCtx`, `ThreadCtx`)
+// ============================================================================
+
+/// Marker types selecting a Rust process execution home on [`ProcessSpec`].
+pub mod home {
+    /// Cooperative async future home (`ProcessSpec::async_task`).
+    pub struct AsyncTask;
+    /// Dedicated bounded OS-thread home (`ProcessSpec::thread`).
+    pub struct Thread;
+    /// Scheduler-pinned stackful coroutine home (`ProcessSpec::fiber`).
+    pub struct Fiber;
+    /// Zero-stack state-machine fiber home (`ProcessSpec::fiber_coroutine`).
+    pub struct RawFiber;
+}
+
+mod private_home {
+    pub trait Sealed {}
+    impl Sealed for super::home::AsyncTask {}
+    impl Sealed for super::home::Thread {}
+    impl Sealed for super::home::Fiber {}
+    impl Sealed for super::home::RawFiber {}
+}
+
+/// Sealed marker trait implemented by [`home`] variants.
+pub trait ProcessHome: private_home::Sealed + Send + 'static {}
+impl ProcessHome for home::AsyncTask {}
+impl ProcessHome for home::Thread {}
+impl ProcessHome for home::Fiber {}
+impl ProcessHome for home::RawFiber {}
+
+type InitGateSender = mpsc::SyncSender<Result<(), FiberExit>>;
+
+#[derive(Clone)]
+struct InitGate(Arc<Mutex<Option<InitGateSender>>>);
+
+impl InitGate {
+    fn new() -> (Self, mpsc::Receiver<Result<(), FiberExit>>) {
+        let (tx, rx) = mpsc::sync_channel(1);
+        (Self(Arc::new(Mutex::new(Some(tx)))), rx)
+    }
+
+    fn noop() -> Self {
+        Self(Arc::new(Mutex::new(None)))
+    }
+
+    fn mark_ready(&self) {
+        if let Some(tx) = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            let _ = tx.send(Ok(()));
+        }
+    }
+
+    fn mark_failed(&self, err: FiberExit) {
+        if let Some(tx) = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            let _ = tx.send(Err(err));
+        }
+    }
+}
+
+struct InitPanicGuard(InitGate);
+
+impl Drop for InitPanicGuard {
+    fn drop(&mut self) {
+        self.0.mark_failed(FiberExit::stop("rust_panic"));
+    }
+}
+
+/// Async process execution context passed to [`ProcessSpec::async_task`].
+#[derive(Clone)]
+pub struct AsyncCtx {
+    inner: CoreAsyncCtx,
+    node: Node,
+    init_gate: InitGate,
+}
+
+impl AsyncCtx {
+    /// Immediate `RawWord` PID of this process.
+    #[inline]
+    #[must_use]
+    pub fn raw_pid(&self) -> RawWord {
+        self.inner.raw_pid()
+    }
+
+    /// Canonical `erly_symbols::Pid` of this process.
+    #[must_use]
+    pub fn self_pid(&self) -> Pid {
+        self.inner.self_pid()
+    }
+
+    /// Process-bound `CoreResourceOwner` capability.
+    #[inline]
+    #[must_use]
+    pub const fn resource_owner(&self) -> &CoreResourceOwner {
+        self.inner.resource_owner()
+    }
+
+    /// Acknowledges initialization readiness to the caller of `spawn_process`.
+    pub fn ready(&mut self) {
+        self.init_gate.mark_ready();
+    }
+
+    /// Awaits and classifies the next mailbox message into [`Delivery<T>`].
+    /// Returns `None` only if the VM shuts down while waiting.
+    pub async fn recv<T>(&mut self) -> Option<Delivery<T>>
+    where
+        T: for<'a> BeamDecode<'a>,
+    {
+        self.init_gate.mark_ready();
+        let det = self.inner.recv_raw().await;
+        let slab = detached_to_slab(&det)?;
+        let n = &self.node.core.inner;
+        Some(classify_delivery_slab(
+            slab,
+            &n.atoms,
+            Some(&n.resources),
+            Some(&n.nodes),
+            &n.node_atom,
+            n.creation,
+        ))
+    }
+
+    /// Awaits and classifies the next mailbox message up to `timeout`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RecvTimeout`] if `timeout` elapses with no message.
+    pub async fn recv_timeout<T>(&mut self, timeout: Duration) -> Result<Delivery<T>, RecvTimeout>
+    where
+        T: for<'a> BeamDecode<'a>,
+    {
+        self.init_gate.mark_ready();
+        let raw_word: RawWord = self
+            .inner
+            .recv_timeout::<RawWord>(timeout)
+            .await
+            .map_err(|_| RecvTimeout)?;
+        let slab = encode_to_detached_slab_with_node(
+            &raw_word,
+            Arc::clone(&self.node.core.inner.atoms),
+            Some(Arc::clone(&self.node.core.inner.resources)),
+            Some(&self.node.core.inner.nodes),
+            &self.node.core.inner.node_atom,
+            self.node.core.inner.creation,
+        )
+        .map_err(|_| RecvTimeout)?;
+        let n = &self.node.core.inner;
+        Ok(classify_delivery_slab(
+            slab,
+            &n.atoms,
+            Some(&n.resources),
+            Some(&n.nodes),
+            &n.node_atom,
+            n.creation,
+        ))
+    }
+
+    /// Suspends asynchronously for `duration`.
+    pub async fn sleep(&self, duration: Duration) {
+        self.init_gate.mark_ready();
+        self.inner.sleep(duration).await;
+    }
+
+    /// Sends a typed fire-and-forget message to `target`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreSendError`] if `target` is dead or encoding fails.
+    pub async fn send<M: BeamEncode>(
+        &self,
+        target: impl Into<CoreDest>,
+        msg: M,
+    ) -> Result<(), CoreSendError> {
+        self.inner.send(target, &msg)
+    }
+
+    /// Replies to a caller from [`Delivery::Call`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreSendError`] if encoding fails or the caller is gone.
+    pub fn reply<R: BeamEncode>(&self, to: ReplyTo, reply: R) -> Result<(), CoreSendError> {
+        self.node.reply(to, reply)
+    }
+
+    /// Performs a Drop-safe OTP `$gen_call` for a [`Request`] type.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreCallError`] on timeout, `noproc`, server exit, self-call, or codec error.
+    pub async fn call<R: Request>(
+        &self,
+        target: impl Into<CoreDest>,
+        req: R,
+        timeout: Duration,
+    ) -> Result<R::Reply, CoreCallError> {
+        self.init_gate.mark_ready();
+        self.inner.call(target, &req, timeout).await
+    }
+
+    /// Invokes a `.beam` `M:F(Args)` on this actor's **own** PID (`SuspendedContinuation`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [` crate::core_host::CoreApplyError`] if BEAM execution is unavailable or codec conversion fails.
+    pub async fn apply<A, Resp>(
+        &self,
+        module: &str,
+        function: &str,
+        args: &[A],
+    ) -> Result<Resp, crate::core_host::CoreApplyError>
+    where
+        A: BeamEncode,
+        Resp: for<'a> BeamDecode<'a>,
+    {
+        self.init_gate.mark_ready();
+        self.inner.apply(module, function, args).await
+    }
+
+    /// Invokes a `.beam` `M:F(Args)` on this actor's **own** PID, catching BEAM exceptions.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::core_host::CoreApplyError`] if BEAM execution is unavailable, target raises, or codecs fail.
+    pub async fn apply_caught<A, Resp>(
+        &self,
+        module: &str,
+        function: &str,
+        args: &[A],
+    ) -> Result<Resp, crate::core_host::CoreApplyError>
+    where
+        A: BeamEncode,
+        Resp: for<'a> BeamDecode<'a>,
+    {
+        self.init_gate.mark_ready();
+        self.inner.apply_caught(module, function, args).await
+    }
+}
+
+/// Dedicated bounded OS-thread execution context passed to [`ProcessSpec::thread`].
+pub struct ThreadCtx<'ctx, 'raw> {
+    inner: &'ctx mut CoreThreadCtx<'raw>,
+    node: Node,
+    init_gate: InitGate,
+}
+
+impl ThreadCtx<'_, '_> {
+    /// Immediate `RawWord` PID of this OS-thread process.
+    #[inline]
+    #[must_use]
+    pub fn raw_pid(&self) -> RawWord {
+        self.inner.raw_pid()
+    }
+
+    /// Canonical `erly_symbols::Pid` of this OS-thread process.
+    #[must_use]
+    pub fn self_pid(&self) -> Pid {
+        self.inner.self_pid()
+    }
+
+    /// Process-bound `CoreResourceOwner` capability.
+    #[inline]
+    #[must_use]
+    pub const fn resource_owner(&self) -> &CoreResourceOwner {
+        self.inner.resource_owner()
+    }
+
+    /// Acknowledges initialization readiness to the caller of `spawn_process`.
+    pub fn ready(&mut self) {
+        self.init_gate.mark_ready();
+    }
+
+    /// Blocks waiting for the next mailbox message, classifying it into [`Delivery<T>`].
+    /// Returns `None` if the actor is terminated or the VM shuts down.
+    pub fn recv<T>(&mut self) -> Option<Delivery<T>>
+    where
+        T: for<'a> BeamDecode<'a>,
+    {
+        self.init_gate.mark_ready();
+        loop {
+            if self.node.core.inner.stopped.load(Ordering::Acquire)
+                || !self.node.core.is_alive_raw(self.inner.raw_pid())
+            {
+                return None;
+            }
+            if let Some(det) = self.inner.recv_raw(Duration::from_millis(50)) {
+                let slab = detached_to_slab(&det)?;
+                let n = &self.node.core.inner;
+                return Some(classify_delivery_slab(
+                    slab,
+                    &n.atoms,
+                    Some(&n.resources),
+                    Some(&n.nodes),
+                    &n.node_atom,
+                    n.creation,
+                ));
+            }
+        }
+    }
+
+    /// Blocks up to `timeout` waiting for the next mailbox message.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RecvTimeout`] on timeout or mailbox closure.
+    pub fn recv_timeout<T>(&mut self, timeout: Duration) -> Result<Delivery<T>, RecvTimeout>
+    where
+        T: for<'a> BeamDecode<'a>,
+    {
+        self.init_gate.mark_ready();
+        let det = self.inner.recv_raw(timeout).ok_or(RecvTimeout)?;
+        let slab = detached_to_slab(&det).ok_or(RecvTimeout)?;
+        let n = &self.node.core.inner;
+        Ok(classify_delivery_slab(
+            slab,
+            &n.atoms,
+            Some(&n.resources),
+            Some(&n.nodes),
+            &n.node_atom,
+            n.creation,
+        ))
+    }
+
+    /// Sends a typed fire-and-forget message to `target`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreSendError`] if `target` is dead or encoding fails.
+    pub fn send<M: BeamEncode>(
+        &mut self,
+        target: impl Into<CoreDest>,
+        msg: M,
+    ) -> Result<(), CoreSendError> {
+        self.inner.send(target, &msg)
+    }
+
+    /// Replies to a caller from [`Delivery::Call`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreSendError`] if encoding fails or the caller is gone.
+    pub fn reply<R: BeamEncode>(&mut self, to: ReplyTo, reply: R) -> Result<(), CoreSendError> {
+        self.node.reply(to, reply)
+    }
+
+    /// Synchronous OTP `$gen_call` for a [`Request`] type.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreCallError`] on timeout, `noproc`, server exit, self-call, or codec error.
+    pub fn call<R: Request>(
+        &mut self,
+        target: impl Into<CoreDest>,
+        req: R,
+        timeout: Duration,
+    ) -> Result<R::Reply, CoreCallError> {
+        self.init_gate.mark_ready();
+        self.inner.call(target, &req, timeout)
+    }
+
+    /// Establishes a bidirectional link with `target`.
+    pub fn link(&self, target: RawWord) {
+        self.inner.link(target);
+    }
+
+    /// Establishes a unidirectional monitor on `target`.
+    #[must_use]
+    pub fn monitor(&self, target: RawWord) -> u64 {
+        self.inner.monitor(target)
+    }
+}
+
+type ProcessSpecBuilderFn =
+    Box<dyn FnOnce(Node, usize, bool, InitGate) -> (CoreProcessSpec, bool) + Send + 'static>;
+
+enum ProcessSpecAction {
+    Build(ProcessSpecBuilderFn),
+}
+
+/// Typestate specification for spawning a Rust process (`async_task`, `thread`, or `fiber`).
+#[must_use = "a process specification does nothing until it is spawned or added to a supervisor"]
+pub struct ProcessSpec<H = home::AsyncTask> {
+    registered_name: Option<String>,
+    initial_link: Option<RawWord>,
+    stack_bytes: usize,
+    trap_exit: bool,
+    init_timeout: Option<Duration>,
+    action: ProcessSpecAction,
+    _home: PhantomData<H>,
+}
+
+impl ProcessSpec<home::AsyncTask> {
+    /// Construct an async future process specification (`home::AsyncTask`).
+    pub fn async_task<F, Fut>(factory: F) -> Self
+    where
+        F: FnOnce(AsyncCtx) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<(), FiberExit>> + Send + 'static,
+    {
+        Self {
+            registered_name: None,
+            initial_link: None,
+            stack_bytes: DEFAULT_STACK_BYTES,
+            trap_exit: false,
+            init_timeout: None,
+            action: ProcessSpecAction::Build(Box::new(
+                move |node, _stack, trap_exit, init_gate| {
+                    let spec = CoreProcessSpec::async_fn(move |core_ctx| async move {
+                        let exit_ctx = core_ctx.clone();
+                        let panic_guard = InitPanicGuard(init_gate.clone());
+                        if trap_exit {
+                            let _ = exit_ctx
+                                .apply_caught::<bool, RawWord>(
+                                    "__dreamvm_host",
+                                    "set_trap_exit",
+                                    &[true],
+                                )
+                                .await;
+                        }
+                        let ctx = AsyncCtx {
+                            inner: core_ctx,
+                            node: node.clone(),
+                            init_gate: init_gate.clone(),
+                        };
+                        match factory(ctx).await {
+                            Ok(()) => {
+                                init_gate.mark_ready();
+                                core::mem::forget(panic_guard);
+                            }
+                            Err(exit) => {
+                                init_gate.mark_failed(exit.clone());
+                                core::mem::forget(panic_guard);
+                                if exit.reason_atom != "normal" {
+                                    let atom_id = node.core.inner.atoms.intern(&exit.reason_atom);
+                                    let _ = exit_ctx
+                                        .apply::<RawWord, RawWord>(
+                                            "__dreamvm_host",
+                                            "raise_exit",
+                                            &[RawWord::atom(atom_id)],
+                                        )
+                                        .await;
+                                }
+                            }
+                        }
+                    });
+                    (spec, true)
+                },
+            )),
+            _home: PhantomData,
+        }
+    }
+}
+
+impl ProcessSpec<home::Thread> {
+    /// Construct a dedicated bounded OS-thread process specification (`home::Thread`).
+    pub fn thread<F>(body: F) -> Self
+    where
+        F: for<'ctx, 'raw> FnOnce(ThreadCtx<'ctx, 'raw>) -> Result<(), FiberExit> + Send + 'static,
+    {
+        Self {
+            registered_name: None,
+            initial_link: None,
+            stack_bytes: DEFAULT_STACK_BYTES,
+            trap_exit: false,
+            init_timeout: None,
+            action: ProcessSpecAction::Build(Box::new(
+                move |node, _stack, _trap_exit, init_gate| {
+                    let spec = CoreProcessSpec::thread(move |raw_tctx| {
+                        let panic_guard = InitPanicGuard(init_gate.clone());
+                        let tctx = ThreadCtx {
+                            inner: raw_tctx,
+                            node,
+                            init_gate: init_gate.clone(),
+                        };
+                        let res = body(tctx);
+                        match &res {
+                            Ok(()) => init_gate.mark_ready(),
+                            Err(exit) => init_gate.mark_failed(exit.clone()),
+                        }
+                        core::mem::forget(panic_guard);
+                        res.map_err(|e| e.reason_atom)
+                    });
+                    (spec, true)
+                },
+            )),
+            _home: PhantomData,
+        }
+    }
+}
+
+impl ProcessSpec<home::Fiber> {
+    /// Construct a straight-line stackful coroutine process specification (`home::Fiber`).
+    pub fn fiber<F>(body: F) -> Self
+    where
+        F: FnOnce(&mut Fiber<'_>) -> Result<(), FiberExit> + Send + 'static,
+    {
+        Self {
+            registered_name: None,
+            initial_link: None,
+            stack_bytes: DEFAULT_STACK_BYTES,
+            trap_exit: false,
+            init_timeout: None,
+            action: ProcessSpecAction::Build(Box::new(
+                move |_node, stack_bytes, trap_exit, init_gate| {
+                    let cb = Box::new(move |res: Result<(), FiberExit>| match res {
+                        Ok(()) => init_gate.mark_ready(),
+                        Err(e) => init_gate.mark_failed(e),
+                    });
+                    let spec = CoreProcessSpec::stackful_fiber_with_init(
+                        stack_bytes,
+                        trap_exit,
+                        Some(cb),
+                        body,
+                    );
+                    (spec, true)
+                },
+            )),
+            _home: PhantomData,
+        }
+    }
+
+    /// Override the coroutine stack size in bytes (available only on `ProcessSpec<home::Fiber>`).
+    pub const fn stack_size(mut self, bytes: usize) -> Self {
+        self.stack_bytes = bytes;
+        self
+    }
+}
+
+impl ProcessSpec<home::RawFiber> {
+    /// Construct a zero-stack state-machine fiber (`CoreFiberCoroutine`).
+    pub fn fiber_coroutine<C: CoreFiberCoroutine>(coro: C) -> Self {
+        Self {
+            registered_name: None,
+            initial_link: None,
+            stack_bytes: 0,
+            trap_exit: false,
+            init_timeout: None,
+            action: ProcessSpecAction::Build(Box::new(move |_node, _stack, _trap, init_gate| {
+                init_gate.mark_ready();
+                (CoreProcessSpec::fiber(coro), false)
+            })),
+            _home: PhantomData,
+        }
+    }
+}
+
+impl<H> ProcessSpec<H> {
+    /// Register `name` atomically when spawning this process.
+    pub fn registered(mut self, name: Atom) -> Self {
+        self.registered_name = Some(name.as_str().to_owned());
+        self
+    }
+
+    /// Register `name` atomically when spawning this process.
+    pub fn named(mut self, name: impl Into<String>) -> Self {
+        self.registered_name = Some(name.into());
+        self
+    }
+
+    /// Enable or disable `trap_exit` on this process.
+    pub const fn trap_exit(mut self, enabled: bool) -> Self {
+        self.trap_exit = enabled;
+        self
+    }
+
+    /// Establish an atomic bidirectional link to `parent` at spawn time.
+    pub fn link_to_parent(mut self, parent: ProcessHandle) -> Self {
+        self.initial_link = Some(parent.raw_pid());
+        self
+    }
+
+    /// Configure an initialization timeout budget.
+    pub const fn init_timeout(mut self, timeout: Duration) -> Self {
+        self.init_timeout = Some(timeout);
+        self
+    }
+
+    fn into_core_spec(
+        self,
+        node: Node,
+        init_gate: InitGate,
+    ) -> (CoreProcessSpec, bool, Option<Duration>) {
+        let ProcessSpecAction::Build(builder) = self.action;
+        let (mut core, wait_init) = builder(node, self.stack_bytes, self.trap_exit, init_gate);
+        if let Some(name) = self.registered_name {
+            core = core.named(name);
+        }
+        if let Some(link_pid) = self.initial_link {
+            core = core.link_to(link_pid);
+        }
+        (core, wait_init, self.init_timeout)
+    }
+}
+
+// ============================================================================
+// Typed Services (`TypedGenServer`, `HandleCall`, `calls!`, `ServiceSpec`)
+// ============================================================================
+
+/// Uninhabited message type for unused `Cast` or `Info` channels on [`TypedGenServer`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoMessage {}
+
+impl BeamEncode for NoMessage {
+    fn encode_beam<S: dreamvm_nif::core_codec::TermSink>(
+        &self,
+        _sink: &mut S,
+    ) -> Result<RawWord, CoreEncodeError> {
+        match *self {}
+    }
+}
+
+impl<'a> BeamDecode<'a> for NoMessage {
+    fn decode_beam<'turn>(
+        _dec: &TurnDecoder<'a, 'turn>,
+        _word: dreamvm_core_word::BrandWord<'turn>,
+    ) -> Result<Self, CoreDecodeError> {
+        Err(CoreDecodeError::WrongType {
+            expected: "NoMessage",
+            actual: "term",
+        })
+    }
+}
+
+/// Initialization context passed to `ServiceSpec::typed_with_init` / `typed_async`.
+pub struct ServiceInitContext<'a> {
+    self_pid: Pid,
+    raw_pid: RawWord,
+    owner: &'a CoreResourceOwner,
+    node: &'a Node,
+}
+
+impl ServiceInitContext<'_> {
+    /// Canonical PID assigned to the initializing service.
+    #[inline]
+    #[must_use]
+    pub const fn self_pid(&self) -> &Pid {
+        &self.self_pid
+    }
+
+    /// Immediate `RawWord` PID assigned to the initializing service.
+    #[inline]
+    #[must_use]
+    pub const fn raw_pid(&self) -> RawWord {
+        self.raw_pid
+    }
+
+    /// Process-bound `CoreResourceOwner` capability.
+    #[inline]
+    #[must_use]
+    pub const fn resource_owner(&self) -> &CoreResourceOwner {
+        self.owner
+    }
+
+    /// Cloneable [`Node`] handle for this VM.
+    #[inline]
+    #[must_use]
+    pub const fn node(&self) -> &Node {
+        self.node
+    }
+}
+
+/// Per-turn callback context passed to [`TypedGenServer`] handlers.
+pub struct ServiceContext<'a> {
+    self_pid: Pid,
+    raw_pid: RawWord,
+    owner: &'a CoreResourceOwner,
+    node: &'a Node,
+    current_from: Option<ReplyTo>,
+}
+
+impl ServiceContext<'_> {
+    /// Canonical PID of this service.
+    #[inline]
+    #[must_use]
+    pub const fn self_pid(&self) -> &Pid {
+        &self.self_pid
+    }
+
+    /// Immediate `RawWord` PID of this service.
+    #[inline]
+    #[must_use]
+    pub const fn raw_pid(&self) -> RawWord {
+        self.raw_pid
+    }
+
+    /// Process-bound `CoreResourceOwner` capability.
+    #[inline]
+    #[must_use]
+    pub const fn resource_owner(&self) -> &CoreResourceOwner {
+        self.owner
+    }
+
+    /// Cloneable [`Node`] handle for this VM.
+    #[inline]
+    #[must_use]
+    pub const fn node(&self) -> &Node {
+        self.node
+    }
+
+    /// Takes the active caller [`ReplyTo`] handle when returning [`TypedCallReply::NoReply`].
+    pub fn take_reply_to(&mut self) -> Option<ReplyTo> {
+        self.current_from.take()
+    }
+}
+
+/// Action returned from [`HandleCall::handle_call`].
+pub enum TypedCallReply<R, S: ?Sized> {
+    /// Send `R` to the caller and keep running.
+    Reply(R),
+    /// Defer replying (use [`ServiceContext::take_reply_to`] + [`Node::reply`]).
+    NoReply,
+    /// Send `reply` to the caller and stop the service with `reason_atom`.
+    StopWithReply {
+        /// Reply value sent before stopping.
+        reply: R,
+        /// OTP exit reason atom string (e.g. `"normal"` or `"shutdown"`).
+        reason_atom: String,
+    },
+    /// Stop the service without replying.
+    Stop {
+        /// OTP exit reason atom string.
+        reason_atom: String,
+        #[doc(hidden)]
+        _marker: PhantomData<fn() -> S>,
+    },
+}
+
+impl<R, S: ?Sized> TypedCallReply<R, S> {
+    /// Reply `reply` and stop the service with `reason`.
+    #[must_use]
+    pub fn stop(reply: R, reason: impl Into<String>) -> Self {
+        Self::StopWithReply {
+            reply,
+            reason_atom: reason.into(),
+        }
+    }
+
+    /// Stop without replying.
+    #[must_use]
+    pub fn stop_noreply(reason: impl Into<String>) -> Self {
+        Self::Stop {
+            reason_atom: reason.into(),
+            _marker: PhantomData,
+        }
+    }
+}
+
+/// Action returned from [`TypedGenServer::handle_cast`] and [`TypedGenServer::handle_info`].
+pub enum TypedAction<S: ?Sized> {
+    /// Keep running.
+    Continue,
+    /// Stop the service with `reason_atom`.
+    Stop {
+        /// OTP exit reason atom string.
+        reason_atom: String,
+        #[doc(hidden)]
+        _marker: PhantomData<fn() -> S>,
+    },
+}
+
+impl<S: ?Sized> TypedAction<S> {
+    /// Stop the service with `reason`.
+    #[must_use]
+    pub fn stop(reason: impl Into<String>) -> Self {
+        Self::Stop {
+            reason_atom: reason.into(),
+            _marker: PhantomData,
+        }
+    }
+}
+
+/// Type-level request list node used by [`calls!`].
+pub struct CallCons<Head, Tail>(PhantomData<(Head, Tail)>);
+
+/// Compose multiple [`Request`] types for [`TypedGenServer::Calls`].
+#[macro_export]
+macro_rules! calls {
+    ($single:ty $(,)?) => {
+        $single
+    };
+    ($head:ty, $($rest:ty),+ $(,)?) => {
+        $crate::CallCons<$head, $crate::calls!($($rest),+)>
+    };
+}
+
+/// Per-request call handler for a [`TypedGenServer`].
+pub trait HandleCall<R: Request>: TypedGenServer {
+    /// Handle one decoded `$gen_call` request of type `R`.
+    fn handle_call(
+        &mut self,
+        request: R,
+        context: &mut ServiceContext<'_>,
+    ) -> TypedCallReply<R::Reply, Self>;
+}
+
+/// Internal dispatch trait over `TypedGenServer::Calls` (`Single` or `CallCons<H, T>`).
+pub trait DispatchTypedCalls<S: TypedGenServer> {
+    /// Attempt to decode `req_bw` and dispatch `S::handle_call`, encoding any synchronous reply.
+    fn try_dispatch<'a, 'turn>(
+        service: &mut S,
+        dec: &TurnDecoder<'a, 'turn>,
+        req_bw: dreamvm_core_word::BrandWord<'turn>,
+        ctx: &mut ServiceContext<'_>,
+    ) -> Option<(Option<DetachedTermSlab>, Option<String>)>;
+}
+
+impl<S, R> DispatchTypedCalls<S> for R
+where
+    S: HandleCall<R>,
+    R: Request + for<'a> BeamDecode<'a>,
+{
+    fn try_dispatch<'a, 'turn>(
+        service: &mut S,
+        dec: &TurnDecoder<'a, 'turn>,
+        req_bw: dreamvm_core_word::BrandWord<'turn>,
+        ctx: &mut ServiceContext<'_>,
+    ) -> Option<(Option<DetachedTermSlab>, Option<String>)> {
+        let req = R::decode_beam(dec, req_bw).ok()?;
+        let n = &ctx.node.core.inner;
+        match <S as HandleCall<R>>::handle_call(service, req, ctx) {
+            TypedCallReply::Reply(rep) => {
+                let slab = encode_to_detached_slab_with_node(
+                    &rep,
+                    Arc::clone(&n.atoms),
+                    Some(Arc::clone(&n.resources)),
+                    Some(&n.nodes),
+                    &n.node_atom,
+                    n.creation,
+                )
+                .ok()?;
+                Some((Some(slab), None))
+            }
+            TypedCallReply::NoReply => Some((None, None)),
+            TypedCallReply::StopWithReply { reply, reason_atom } => {
+                let slab = encode_to_detached_slab_with_node(
+                    &reply,
+                    Arc::clone(&n.atoms),
+                    Some(Arc::clone(&n.resources)),
+                    Some(&n.nodes),
+                    &n.node_atom,
+                    n.creation,
+                )
+                .ok()?;
+                Some((Some(slab), Some(reason_atom)))
+            }
+            TypedCallReply::Stop { reason_atom, .. } => Some((None, Some(reason_atom))),
+        }
+    }
+}
+
+impl<S, Head, Tail> DispatchTypedCalls<S> for CallCons<Head, Tail>
+where
+    S: TypedGenServer,
+    Head: DispatchTypedCalls<S>,
+    Tail: DispatchTypedCalls<S>,
+{
+    fn try_dispatch<'a, 'turn>(
+        service: &mut S,
+        dec: &TurnDecoder<'a, 'turn>,
+        req_bw: dreamvm_core_word::BrandWord<'turn>,
+        ctx: &mut ServiceContext<'_>,
+    ) -> Option<(Option<DetachedTermSlab>, Option<String>)> {
+        Head::try_dispatch(service, dec, req_bw, ctx)
+            .or_else(|| Tail::try_dispatch(service, dec, req_bw, ctx))
+    }
+}
+
+/// Ergonomic typed OTP `gen_server` trait supporting multi-request [`calls!`] dispatch.
+pub trait TypedGenServer: Send + Sized + 'static {
+    /// Supported `$gen_call` request type(s) (`MyReq`, `NoMessage`, or `calls![ReqA, ReqB]`).
+    type Calls: DispatchTypedCalls<Self>;
+    /// Supported `$gen_cast` message type (`NoMessage` when unused).
+    type Cast: for<'a> BeamDecode<'a> + Send;
+    /// Supported plain mailbox message type (`NoMessage` when unused).
+    type Info: for<'a> BeamDecode<'a> + Send;
+
+    /// Handle an asynchronous `$gen_cast` message.
+    fn handle_cast(
+        &mut self,
+        _message: Self::Cast,
+        _context: &mut ServiceContext<'_>,
+    ) -> TypedAction<Self> {
+        TypedAction::Continue
+    }
+
+    /// Handle a plain mailbox info message.
+    fn handle_info(
+        &mut self,
+        _message: Self::Info,
+        _context: &mut ServiceContext<'_>,
+    ) -> TypedAction<Self> {
+        TypedAction::Continue
+    }
+
+    /// Optional teardown hook invoked when the service stops cleanly.
+    fn terminate(self, _reason_atom: &str, _context: &mut ServiceContext<'_>) {}
+}
+
+struct TypedGenServerHome<S: TypedGenServer> {
+    owner: CoreResourceOwner,
+    _owner_down: SharedOwnerDownGuard,
+    state: Option<S>,
+    self_pid: Pid,
+    raw_pid: RawWord,
+    node: Node,
+}
+
+struct SharedOwnerDownGuard {
+    owners: Arc<dreamvm_resources::core_resource::CoreResourceOwnerRegistry>,
+    pid: CorePid,
+}
+
+impl Drop for SharedOwnerDownGuard {
+    fn drop(&mut self) {
+        let _ = self.owners.fire_owner_down(self.pid);
+    }
+}
+
+impl<S: TypedGenServer> Drop for TypedGenServerHome<S> {
+    fn drop(&mut self) {
+        if let Some(st) = self.state.take() {
+            let mut ctx = ServiceContext {
+                self_pid: self.self_pid.clone(),
+                raw_pid: self.raw_pid,
+                owner: &self.owner,
+                node: &self.node,
+                current_from: None,
+            };
+            st.terminate("shutdown", &mut ctx);
+        }
+    }
+}
+
+impl<S: TypedGenServer> ServiceHomeObj for TypedGenServerHome<S> {
+    #[allow(clippy::too_many_lines)]
+    fn step_message(
+        &mut self,
+        self_pid: RawWord,
+        msg: RawWord,
+        atom_gen_call: u32,
+        atom_gen_cast: u32,
+        heap: &mut RegionOwner,
+        outbound: &mut Vec<(RawWord, DetachedTerm)>,
+        alias_outbound: &mut Vec<(u64, DetachedTerm)>,
+    ) -> ServiceTurnStep {
+        let Some(mut service) = self.state.take() else {
+            return ServiceTurnStep::Stop {
+                reason_atom: ATOM_NORMAL,
+            };
+        };
+
+        let n = &self.node.core.inner;
+        let atom_alias = n.atoms.with_read_slice(|s| {
+            s.iter()
+                .enumerate()
+                .skip(1)
+                .find_map(|(i, v)| (v == "alias").then_some(i as u32))
+        });
+
+        enum TurnEvent<C, I> {
+            DispatchedCall {
+                client_raw: RawWord,
+                tag_ref_id: Option<u64>,
+                raw_tag: RawWord,
+                reply_slab: Option<DetachedTermSlab>,
+                stop_reason: Option<String>,
+            },
+            Cast(C),
+            Info(I),
+            Unhandled,
+        }
+
+        let turn_ev: TurnEvent<S::Cast, S::Info> = heap
+            .with_turn_read(msg, |read, bw| {
+                let scratch = TurnByteScratch::new();
+                let dec = TurnDecoder::new(read, &n.atoms, &scratch)
+                    .with_local_node(&n.node_atom, n.creation)
+                    .with_shared_cold_table(&n.resources)
+                    .with_node_table(&n.nodes);
+
+                if msg.tag() == TAG_TUPLE {
+                    let s = read.space_slice(msg.0);
+                    let idx = msg.ptr_index();
+                    if let Some(hdr) = s.get(idx).map(|w| w.0)
+                        && (hdr & HDR_SUBTAG_MASK) == HDR_TUPLE
+                    {
+                        let arity = RawWord::header_payload(hdr);
+                        let first_atom = s.get(idx + 1).and_then(|w| w.as_atom());
+
+                        if arity == 3
+                            && first_atom == Some(atom_gen_call)
+                            && let Some(from_bw) = read.tuple_element_1based(bw, 2)
+                            && let Some(client_bw) = read.tuple_element_1based(from_bw, 1)
+                            && let Some(tag_bw) = read.tuple_element_1based(from_bw, 2)
+                            && let Some(req_bw) = read.tuple_element_1based(bw, 3)
+                            && let Ok(client_pid) = Pid::decode_beam(&dec, client_bw)
+                        {
+                            let tag_ref_id = extract_ref_or_alias(read, tag_bw, atom_alias);
+                            let tag_slab = encode_to_detached_slab_with_node(
+                                &tag_bw.raw(),
+                                Arc::clone(&n.atoms),
+                                Some(Arc::clone(&n.resources)),
+                                Some(&n.nodes),
+                                &n.node_atom,
+                                n.creation,
+                            )
+                            .unwrap_or_else(|_| {
+                                dreamvm_nif::core_codec::encode_to_detached_slab(
+                                    &(),
+                                    Arc::clone(&n.atoms),
+                                    None,
+                                )
+                                .expect("unit slab")
+                            });
+                            let reply_to = ReplyTo {
+                                client_pid,
+                                raw_client: client_bw.raw(),
+                                tag_ref_id,
+                                tag_slab: Box::new(tag_slab),
+                            };
+                            let mut ctx = ServiceContext {
+                                self_pid: self.self_pid.clone(),
+                                raw_pid: self_pid,
+                                owner: &self.owner,
+                                node: &self.node,
+                                current_from: Some(reply_to),
+                            };
+                            if let Some((reply_slab, stop_reason)) =
+                                <S::Calls as DispatchTypedCalls<S>>::try_dispatch(
+                                    &mut service,
+                                    &dec,
+                                    req_bw,
+                                    &mut ctx,
+                                )
+                            {
+                                return TurnEvent::DispatchedCall {
+                                    client_raw: client_bw.raw(),
+                                    tag_ref_id,
+                                    raw_tag: tag_bw.raw(),
+                                    reply_slab,
+                                    stop_reason,
+                                };
+                            }
+                            return TurnEvent::Unhandled;
+                        }
+
+                        if arity == 2
+                            && first_atom == Some(atom_gen_cast)
+                            && let Some(cast_bw) = read.tuple_element_1based(bw, 2)
+                            && let Ok(cmsg) = S::Cast::decode_beam(&dec, cast_bw)
+                        {
+                            return TurnEvent::Cast(cmsg);
+                        }
+                    }
+                }
+
+                if let Ok(imsg) = S::Info::decode_beam(&dec, bw) {
+                    TurnEvent::Info(imsg)
+                } else {
+                    TurnEvent::Unhandled
+                }
+            })
+            .unwrap_or(TurnEvent::Unhandled);
+
+        let mut stop_reason_opt: Option<String> = None;
+        match turn_ev {
+            TurnEvent::DispatchedCall {
+                client_raw,
+                tag_ref_id,
+                raw_tag,
+                reply_slab,
+                stop_reason,
+            } => {
+                if let Some(slab) = reply_slab
+                    && let Some(reply_w) = copy_slab_onto_owner(heap, &slab)
+                {
+                    let tag_w = if let Some(ref_id) = tag_ref_id {
+                        alloc_local_ref_on_owner(heap, ref_id)
+                    } else {
+                        raw_tag
+                    };
+                    ensure_proc_vec_space(&mut heap.young, heap.young_top, 3);
+                    let idx = heap.young_top;
+                    heap.young[idx] = RawWord::tuple_header(2);
+                    heap.young[idx + 1] = tag_w;
+                    heap.young[idx + 2] = reply_w;
+                    heap.young_top = idx + 3;
+                    let tup = RawWord::direct(TAG_TUPLE, SPACE_YOUNG, idx);
+                    let det = DetachedTerm::from_owner(heap, tup);
+                    if let Some(ref_id) = tag_ref_id
+                        && (ref_id & ALIAS_REF_FLAG) != 0
+                    {
+                        alias_outbound.push((ref_id, det));
+                    } else {
+                        outbound.push((client_raw, det));
+                    }
+                }
+                stop_reason_opt = stop_reason;
+            }
+            TurnEvent::Cast(cmsg) => {
+                let mut ctx = ServiceContext {
+                    self_pid: self.self_pid.clone(),
+                    raw_pid: self_pid,
+                    owner: &self.owner,
+                    node: &self.node,
+                    current_from: None,
+                };
+                if let TypedAction::Stop { reason_atom, .. } = service.handle_cast(cmsg, &mut ctx) {
+                    stop_reason_opt = Some(reason_atom);
+                }
+            }
+            TurnEvent::Info(imsg) => {
+                let mut ctx = ServiceContext {
+                    self_pid: self.self_pid.clone(),
+                    raw_pid: self_pid,
+                    owner: &self.owner,
+                    node: &self.node,
+                    current_from: None,
+                };
+                if let TypedAction::Stop { reason_atom, .. } = service.handle_info(imsg, &mut ctx) {
+                    stop_reason_opt = Some(reason_atom);
+                }
+            }
+            TurnEvent::Unhandled => {}
+        }
+
+        if let Some(reason_str) = stop_reason_opt {
+            let mut ctx = ServiceContext {
+                self_pid: self.self_pid.clone(),
+                raw_pid: self_pid,
+                owner: &self.owner,
+                node: &self.node,
+                current_from: None,
+            };
+            service.terminate(&reason_str, &mut ctx);
+            let reason_atom = if reason_str == "normal" {
+                ATOM_NORMAL
+            } else {
+                n.atoms.intern(&reason_str)
+            };
+            ServiceTurnStep::Stop { reason_atom }
+        } else {
+            self.state = Some(service);
+            ServiceTurnStep::YieldMore
+        }
+    }
+
+    fn resume_after_apply(
+        &mut self,
+        _self_pid: RawWord,
+        _outcome: dreamvm_core_actor::BoundaryOutcome,
+        _heap: &mut RegionOwner,
+        _outbound: &mut Vec<(RawWord, DetachedTerm)>,
+        _alias_outbound: &mut Vec<(u64, DetachedTerm)>,
+    ) -> Option<(String, String, Vec<RawWord>, bool)> {
+        None
+    }
+}
+
+type OneShotServiceSpawner = Box<
+    dyn FnOnce(Node, Option<String>, Option<RawWord>) -> Result<ProcessHandle, SpawnError>
+        + Send
+        + 'static,
+>;
+
+/// Single-instance service start description (`Node::spawn_service_once`).
+#[must_use = "a service start description does nothing until it is spawned"]
+pub struct ServiceStart {
+    registered_name: Option<String>,
+    spawner: OneShotServiceSpawner,
+}
+
+impl ServiceStart {
+    /// Construct a one-shot `ServiceStart` from an existing `TypedGenServer` value.
+    pub fn typed<S: TypedGenServer>(service: S) -> Self {
+        Self {
+            registered_name: None,
+            spawner: Box::new(move |node, reg_name, link_to| {
+                spawn_typed_service_inner(&node, reg_name, link_to, move |_ctx| Ok(service))
+            }),
+        }
+    }
+
+    /// Register `name` atomically when spawning this service.
+    pub fn registered(mut self, name: Atom) -> Self {
+        self.registered_name = Some(name.as_str().to_owned());
+        self
+    }
+
+    /// Register `name` atomically when spawning this service.
+    pub fn named(mut self, name: impl Into<String>) -> Self {
+        self.registered_name = Some(name.into());
+        self
+    }
+}
+
+type RepeatableServiceSpawner = Arc<
+    Mutex<
+        dyn FnMut(Node, Option<String>, Option<RawWord>) -> Result<ProcessHandle, SpawnError>
+            + Send
+            + 'static,
+    >,
+>;
+
+/// Repeatable specification for spawning a [`TypedGenServer`] via [`Node::spawn_service`] or [`Child::service`].
+#[derive(Clone)]
+#[must_use = "a service specification does nothing until it is spawned or added to a supervisor"]
+pub struct ServiceSpec {
+    registered_name: Option<String>,
+    spawner: RepeatableServiceSpawner,
+}
+
+impl ServiceSpec {
+    /// Construct a repeatable `ServiceSpec` from a synchronous constructor closure.
+    pub fn typed<S, F>(mut constructor: F) -> Self
+    where
+        S: TypedGenServer,
+        F: FnMut() -> S + Send + 'static,
+    {
+        Self::typed_with_init(move |_ctx| Ok(constructor()))
+    }
+
+    /// Construct a repeatable `ServiceSpec` with access to [`ServiceInitContext`] during initialization.
+    pub fn typed_with_init<S, F>(mut init: F) -> Self
+    where
+        S: TypedGenServer,
+        F: FnMut(&mut ServiceInitContext<'_>) -> Result<S, String> + Send + 'static,
+    {
+        Self {
+            registered_name: None,
+            spawner: Arc::new(Mutex::new(move |node, reg_name, link_to| {
+                spawn_typed_service_inner(&node, reg_name, link_to, &mut init)
+            })),
+        }
+    }
+
+    /// Construct a repeatable `ServiceSpec` with an async initializer closure.
+    pub fn typed_async<S, F>(mut init: F) -> Self
+    where
+        S: TypedGenServer,
+        F: for<'a> FnMut(
+                &'a mut ServiceInitContext<'_>,
+            ) -> Pin<Box<dyn Future<Output = S> + Send + 'a>>
+            + Send
+            + 'static,
+    {
+        Self {
+            registered_name: None,
+            spawner: Arc::new(Mutex::new(move |node, reg_name, link_to| {
+                spawn_typed_service_inner(&node, reg_name, link_to, |ctx| {
+                    let rt = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .map_err(|e| e.to_string())?;
+                    Ok(rt.block_on(init(ctx)))
+                })
+            })),
+        }
+    }
+
+    /// Register `name` atomically when spawning this service.
+    pub fn registered(mut self, name: Atom) -> Self {
+        self.registered_name = Some(name.as_str().to_owned());
+        self
+    }
+
+    /// Register `name` atomically when spawning this service.
+    pub fn named(mut self, name: impl Into<String>) -> Self {
+        self.registered_name = Some(name.into());
+        self
+    }
+
+    pub(crate) fn spawn_with_link(
+        &self,
+        node: Node,
+        override_name: Option<String>,
+        link_to: Option<RawWord>,
+    ) -> Result<ProcessHandle, SpawnError> {
+        let name = override_name.or_else(|| self.registered_name.clone());
+        let mut guard = self
+            .spawner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (*guard)(node, name, link_to)
+    }
+}
+
+fn spawn_typed_service_inner<S, F>(
+    node: &Node,
+    reg_name: Option<String>,
+    initial_link: Option<RawWord>,
+    init: F,
+) -> Result<ProcessHandle, SpawnError>
+where
+    S: TypedGenServer,
+    F: FnOnce(&mut ServiceInitContext<'_>) -> Result<S, String>,
+{
+    let inner = &node.core.inner;
+    if inner.stopped.load(Ordering::Acquire) {
+        return Err(SpawnError::VmStopped);
+    }
+    if let Some(ref name) = reg_name {
+        if name == "undefined" {
+            return Err(SpawnError::NameRegistrationFailed(name.clone()));
+        }
+        if let Some(existing) = node.core.whereis(name)
+            && existing.is_alive()
+        {
+            return Err(SpawnError::NameRegistrationFailed(name.clone()));
+        }
+    }
+
+    let (sched_id, raw_pid, slot_idx) = inner.dir.reserve_pid_round_robin();
+    let self_pid = inner.raw_to_erly_pid(raw_pid);
+    let cpid = CorePid::from_raw(raw_pid).unwrap_or_else(|| CorePid::new(0, 1));
+    let owner = inner.owners.owner_for(cpid);
+
+    let mut init_ctx = ServiceInitContext {
+        self_pid: self_pid.clone(),
+        raw_pid,
+        owner: &owner,
+        node,
+    };
+    let state = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| init(&mut init_ctx)))
+    {
+        Ok(Ok(s)) => s,
+        Ok(Err(reason)) => {
+            inner.dir.release_pid(raw_pid);
+            let _ = inner.owners.fire_owner_down(cpid);
+            return Err(SpawnError::InitFailed(reason));
+        }
+        Err(_) => {
+            inner.dir.release_pid(raw_pid);
+            let _ = inner.owners.fire_owner_down(cpid);
+            return Err(SpawnError::InitFailed("constructor panicked".to_owned()));
+        }
+    };
+
+    if let Some(ref name) = reg_name {
+        let name_atom = inner.atoms.intern(name);
+        if !inner.dir.register_name(name_atom, raw_pid) {
+            inner.dir.release_pid(raw_pid);
+            let _ = inner.owners.fire_owner_down(cpid);
+            return Err(SpawnError::NameRegistrationFailed(name.clone()));
+        }
+    }
+
+    let home = TypedGenServerHome {
+        owner,
+        _owner_down: SharedOwnerDownGuard {
+            owners: Arc::clone(&inner.owners),
+            pid: cpid,
+        },
+        state: Some(state),
+        self_pid,
+        raw_pid,
+        node: node.clone(),
+    };
+
+    inner.dir.shards[sched_id as usize].enqueue_spawn(dreamvm_core_actor::PendingSpawn {
+        pid: raw_pid,
+        slot_idx,
+        target: dreamvm_core_actor::SpawnTarget::RustService(Box::new(home)),
+        initial_link,
+        initial_monitor: None,
+        young_cap: 256,
+        old_cap: 256,
+        mem_opts: dreamvm_core_actor::SpawnMemOpts::default(),
+    });
+    if initial_link.is_none() {
+        node.shutdown_track.record_standalone(raw_pid);
+    }
+
+    Ok(ProcessHandle {
+        core: node.core.handle_for_raw(raw_pid),
+        node: node.clone(),
+    })
+}
+
+// ============================================================================
+// Supervision (`Shutdown`, `SupervisorStrategy`, `Child`, `SupervisorSpec`, `SupervisorHandle`)
+// ============================================================================
+
+/// OTP child shutdown policy for [`Child::shutdown`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shutdown {
+    /// Terminate immediately with untrappable `'kill'`.
+    BrutalKill,
+    /// Send `'shutdown'` and wait up to `Duration` before escalating to `'kill'`.
+    Timeout(Duration),
+    /// Send `'shutdown'` and wait indefinitely (default for nested supervisors).
+    Infinity,
+}
+
+/// OTP restart strategy for Rust-authored [`SupervisorSpec`] trees.
+///
+/// (`simple_one_for_one` is intentionally absent per OTP 29 deprecation.)
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SupervisorStrategy {
+    /// Restart only the terminated child (`one_for_one`).
+    #[default]
+    OneForOne,
+    /// Restart all children when one terminates (`one_for_all`).
+    OneForAll,
+    /// Restart the terminated child and any children started after it (`rest_for_one`).
+    RestForOne,
+}
+
+#[derive(Clone)]
+struct SubtreeTracker {
+    pids: Arc<Mutex<Vec<RawWord>>>,
+    children: Arc<Mutex<Vec<SubtreeTracker>>>,
+}
+
+impl SubtreeTracker {
+    fn new() -> Self {
+        Self {
+            pids: Arc::new(Mutex::new(Vec::new())),
+            children: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    fn record_pid(&self, pid: RawWord) {
+        self.pids
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(pid);
+    }
+
+    fn remove_pid(&self, pid: RawWord) {
+        self.pids
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|&p| p != pid);
+    }
+
+    fn record_sub(&self, sub: SubtreeTracker) {
+        self.children
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(sub);
+    }
+
+    fn brutal_kill_all(&self, node: &Node) {
+        let subs: Vec<SubtreeTracker> = self
+            .children
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .drain(..)
+            .collect();
+        for sub in &subs {
+            sub.brutal_kill_all(node);
+        }
+        let pids: Vec<RawWord> = self
+            .pids
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .drain(..)
+            .collect();
+        for pid in &pids {
+            if node.core.is_alive_raw(*pid) {
+                let _ = node.core.exit_raw(*pid, "kill");
+            }
+        }
+        let deadline = Instant::now() + Duration::from_millis(500);
+        for pid in pids {
+            while node.core.is_alive_raw(pid) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_micros(100));
+            }
+        }
+    }
+}
+
+struct SubtreeDropGuard {
+    tracker: SubtreeTracker,
+    node: Node,
+    disarmed: bool,
+}
+
+impl Drop for SubtreeDropGuard {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            self.tracker.brutal_kill_all(&self.node);
+        }
+    }
+}
+
+struct StartedChildInstance {
+    handle: ProcessHandle,
+    nested_tracker: Option<SubtreeTracker>,
+}
+
+/// Failure starting one supervised child.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum SupervisorChildStartError {
+    /// Child process or service failed to spawn.
+    #[error("{source}")]
+    Spawn {
+        /// Underlying [`SpawnError`].
+        #[source]
+        source: SpawnError,
+    },
+    /// Nested supervisor failed to start.
+    #[error("{0}")]
+    NestedSupervisor(Box<SupervisorStartError>),
+}
+
+/// Failure starting a [`SupervisorSpec`] via [`Node::spawn_supervisor`].
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum SupervisorStartError {
+    /// Target VM has stopped.
+    #[error("VM is stopped")]
+    VmStopped,
+    /// Supervisor's registered name is invalid or already bound.
+    #[error("supervisor name registration failed for '{0}'")]
+    NameRegistrationFailed(String),
+    /// Duplicate child ID in [`SupervisorSpec`].
+    #[error("duplicate child id '{0}'")]
+    DuplicateChildId(Atom),
+    /// An initial child failed to start; earlier children were rolled back in reverse order.
+    #[error("initial child '{id}' failed to start: {source}")]
+    InitialChild {
+        /// Failed child identifier.
+        id: Atom,
+        /// Underlying start failure.
+        #[source]
+        source: SupervisorChildStartError,
+    },
+}
+
+/// Error returned by dynamic [`SupervisorHandle`] child operations.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum SupervisorOperationError {
+    /// Target VM or supervisor has stopped.
+    #[error("supervisor is not running")]
+    SupervisorStopped,
+    /// Child ID already exists in this supervisor.
+    #[error("child '{0}' is already present")]
+    AlreadyPresent(Atom),
+    /// Child ID is already running in this supervisor.
+    #[error("child '{0}' is already running")]
+    AlreadyStarted(Atom),
+    /// Child ID was not found in this supervisor.
+    #[error("child '{0}' not found")]
+    NotFound(Atom),
+    /// Child cannot be deleted or restarted while running.
+    #[error("child '{0}' is currently running")]
+    Running(Atom),
+    /// Starting or restarting the child failed.
+    #[error("child '{id}' failed to start: {source}")]
+    StartFailed {
+        /// Child identifier.
+        id: Atom,
+        /// Underlying start error.
+        #[source]
+        source: SupervisorChildStartError,
+    },
+}
+
+type ChildStarterClosure = Arc<
+    Mutex<
+        dyn FnMut(Node, RawWord) -> Result<StartedChildInstance, SupervisorChildStartError>
+            + Send
+            + 'static,
+    >,
+>;
+
+/// Supervised child specification for [`SupervisorSpec`] and [`SupervisorHandle::start_child`].
+#[derive(Clone)]
+#[must_use = "a child specification does nothing until it is added to or started by a supervisor"]
+pub struct Child {
+    id: Atom,
+    restart: RestartType,
+    shutdown: Shutdown,
+    child_type: ChildType,
+    significant: bool,
+    starter: ChildStarterClosure,
+}
+
+impl Child {
+    /// Supervise a repeatable [`ProcessSpec`] factory.
+    pub fn process<H, F>(id: Atom, mut factory: F) -> Self
+    where
+        H: ProcessHome,
+        F: FnMut() -> ProcessSpec<H> + Send + 'static,
+    {
+        Self {
+            id,
+            restart: RestartType::Permanent,
+            shutdown: Shutdown::Timeout(Duration::from_secs(5)),
+            child_type: ChildType::Worker,
+            significant: false,
+            starter: Arc::new(Mutex::new(move |node: Node, sup_raw_pid: RawWord| {
+                let mut spec = factory();
+                if spec.initial_link.is_none() {
+                    spec.initial_link = Some(sup_raw_pid);
+                } else {
+                    // Preserve user's `link_to_parent` AND link to the supervisor below!
+                }
+                let also_link_sup = spec.initial_link != Some(sup_raw_pid);
+                let handle = node
+                    .spawn_process_inner(spec)
+                    .map_err(|source| SupervisorChildStartError::Spawn { source })?;
+                if also_link_sup {
+                    link_pair_raw(&node, sup_raw_pid, handle.raw_pid());
+                }
+                Ok(StartedChildInstance {
+                    handle,
+                    nested_tracker: None,
+                })
+            })),
+        }
+    }
+
+    /// Supervise a repeatable [`ServiceSpec`].
+    pub fn service(id: Atom, spec: ServiceSpec) -> Self {
+        Self {
+            id,
+            restart: RestartType::Permanent,
+            shutdown: Shutdown::Timeout(Duration::from_secs(5)),
+            child_type: ChildType::Worker,
+            significant: false,
+            starter: Arc::new(Mutex::new(move |node: Node, sup_raw_pid: RawWord| {
+                let handle = spec
+                    .spawn_with_link(node.clone(), None, Some(sup_raw_pid))
+                    .map_err(|source| SupervisorChildStartError::Spawn { source })?;
+                let _ = node.core.inner.dir.send_signal(
+                    sup_raw_pid,
+                    dreamvm_core_actor::SignalEnvelope::Link {
+                        from: handle.raw_pid(),
+                    },
+                );
+                Ok(StartedChildInstance {
+                    handle,
+                    nested_tracker: None,
+                })
+            })),
+        }
+    }
+
+    /// Supervise a nested [`SupervisorSpec`] subtree.
+    pub fn supervisor(id: Atom, spec: SupervisorSpec) -> Self {
+        Self {
+            id,
+            restart: RestartType::Permanent,
+            shutdown: Shutdown::Infinity,
+            child_type: ChildType::Supervisor,
+            significant: false,
+            starter: Arc::new(Mutex::new(move |node: Node, sup_raw_pid: RawWord| {
+                let sup_handle = node
+                    .spawn_supervisor_with_parent(spec.clone(), Some(sup_raw_pid))
+                    .map_err(|e| SupervisorChildStartError::NestedSupervisor(Box::new(e)))?;
+                Ok(StartedChildInstance {
+                    handle: sup_handle.process.clone(),
+                    nested_tracker: Some(sup_handle.tracker),
+                })
+            })),
+        }
+    }
+
+    /// Set the OTP [`RestartType`] (`Permanent`, `Transient`, `Temporary`).
+    pub const fn restart(mut self, restart: RestartType) -> Self {
+        self.restart = restart;
+        self
+    }
+
+    /// Set the OTP [`Shutdown`] policy (`BrutalKill`, `Timeout`, `Infinity`).
+    pub const fn shutdown(mut self, shutdown: Shutdown) -> Self {
+        self.shutdown = shutdown;
+        self
+    }
+
+    /// Mark this child as `significant` for `auto_shutdown`.
+    pub const fn significant(mut self, significant: bool) -> Self {
+        self.significant = significant;
+        self
+    }
+}
+
+/// Rust-authored OTP supervisor specification spawned via [`Node::spawn_supervisor`].
+#[derive(Clone)]
+#[must_use = "a supervisor specification does nothing until it is spawned or nested"]
+pub struct SupervisorSpec {
+    name: Option<Atom>,
+    strategy: SupervisorStrategy,
+    max_restarts: u32,
+    period: Duration,
+    auto_shutdown: AutoShutdown,
+    children: Vec<Child>,
+}
+
+impl Default for SupervisorSpec {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SupervisorSpec {
+    /// Create a default `OneForOne` supervisor (`3` restarts per `5s`).
+    pub const fn new() -> Self {
+        Self {
+            name: None,
+            strategy: SupervisorStrategy::OneForOne,
+            max_restarts: 3,
+            period: Duration::from_secs(5),
+            auto_shutdown: AutoShutdown::Never,
+            children: Vec::new(),
+        }
+    }
+
+    /// Register `name` locally for the supervisor process.
+    pub fn named(mut self, name: Atom) -> Self {
+        self.name = Some(name);
+        self
+    }
+
+    /// Set the [`SupervisorStrategy`].
+    pub const fn strategy(mut self, strategy: SupervisorStrategy) -> Self {
+        self.strategy = strategy;
+        self
+    }
+
+    /// Set the restart intensity (`max_restarts` within `period`).
+    pub const fn intensity(mut self, max_restarts: u32, period: Duration) -> Self {
+        self.max_restarts = max_restarts;
+        self.period = period;
+        self
+    }
+
+    /// Set the OTP [`AutoShutdown`] mode.
+    pub const fn auto_shutdown(mut self, mode: AutoShutdown) -> Self {
+        self.auto_shutdown = mode;
+        self
+    }
+
+    /// Append one supervised [`Child`].
+    pub fn child(mut self, child: Child) -> Self {
+        self.children.push(child);
+        self
+    }
+
+    /// Append an iterator of supervised [`Child`] specifications.
+    pub fn children<I: IntoIterator<Item = Child>>(mut self, iter: I) -> Self {
+        self.children.extend(iter);
+        self
+    }
+}
+
+/// Current runtime state of a supervised child entry.
+#[derive(Clone, Debug)]
+pub enum SupervisorChildStatus {
+    /// Child is currently running at `ProcessHandle`.
+    Running(ProcessHandle),
+    /// Child is stopped while its spec remains retained.
+    Stopped,
+}
+
+/// Snapshot of one child entry returned by [`SupervisorHandle::children`].
+#[derive(Clone, Debug)]
+pub struct SupervisorChild {
+    /// Child identifier.
+    pub id: Atom,
+    /// Current running or stopped status.
+    pub status: SupervisorChildStatus,
+    /// Configured [`RestartType`].
+    pub restart: RestartType,
+    /// Configured [`Shutdown`] policy.
+    pub shutdown: Shutdown,
+    /// Worker or Supervisor [`ChildType`].
+    pub child_type: ChildType,
+    /// Whether this child is marked `significant`.
+    pub significant: bool,
+}
+
+/// Summary counts returned by [`SupervisorHandle::count_children`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SupervisorChildCounts {
+    /// Total retained child specifications.
+    pub specs: usize,
+    /// Currently running children.
+    pub active: usize,
+    /// Retained nested supervisor specs.
+    pub supervisors: usize,
+    /// Retained worker specs.
+    pub workers: usize,
+}
+
+enum SupCommand {
+    StartChild {
+        child: Child,
+        reply: mpsc::SyncSender<Result<ProcessHandle, SupervisorOperationError>>,
+    },
+    TerminateChild {
+        id: Atom,
+        reply: mpsc::SyncSender<Result<(), SupervisorOperationError>>,
+    },
+    RestartChild {
+        id: Atom,
+        reply: mpsc::SyncSender<Result<ProcessHandle, SupervisorOperationError>>,
+    },
+    DeleteChild {
+        id: Atom,
+        reply: mpsc::SyncSender<Result<(), SupervisorOperationError>>,
+    },
+    WhichChildren {
+        reply: mpsc::SyncSender<Vec<SupervisorChild>>,
+    },
+    CountChildren {
+        reply: mpsc::SyncSender<SupervisorChildCounts>,
+    },
+    ShutdownTree {
+        reply: mpsc::SyncSender<()>,
+    },
+}
+
+/// Non-owning handle to a running OTP supervisor process.
+#[derive(Clone)]
+pub struct SupervisorHandle {
+    process: ProcessHandle,
+    cmd_tx: mpsc::Sender<SupCommand>,
+    tracker: SubtreeTracker,
+}
+
+impl std::fmt::Debug for SupervisorHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SupervisorHandle")
+            .field("pid", self.process.pid())
+            .finish()
+    }
+}
+
+impl std::ops::Deref for SupervisorHandle {
+    type Target = ProcessHandle;
+
+    fn deref(&self) -> &Self::Target {
+        &self.process
+    }
+}
+
+impl SupervisorHandle {
+    /// Underlying [`ProcessHandle`] of the supervisor actor.
+    #[inline]
+    #[must_use]
+    pub const fn process(&self) -> &ProcessHandle {
+        &self.process
+    }
+
+    fn send_cmd<T>(
+        &self,
+        make: impl FnOnce(mpsc::SyncSender<T>) -> SupCommand,
+    ) -> Result<T, SupervisorOperationError> {
+        if !self.process.is_alive() {
+            return Err(SupervisorOperationError::SupervisorStopped);
+        }
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.cmd_tx
+            .send(make(tx))
+            .map_err(|_| SupervisorOperationError::SupervisorStopped)?;
+        let _ = self.process.send_blocking(());
+        rx.recv()
+            .map_err(|_| SupervisorOperationError::SupervisorStopped)
+    }
+
+    /// Dynamically adds and starts `child` under this supervisor synchronously.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SupervisorOperationError`] if the supervisor stopped, ID is duplicate, or start fails.
+    pub fn start_child_blocking(
+        &self,
+        child: Child,
+    ) -> Result<ProcessHandle, SupervisorOperationError> {
+        crate::blocking::run(|| self.send_cmd(|reply| SupCommand::StartChild { child, reply })?)
+    }
+
+    /// Async twin of [`Self::start_child_blocking`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SupervisorOperationError`] if the supervisor stopped, ID is duplicate, or start fails.
+    pub async fn start_child(
+        &self,
+        child: Child,
+    ) -> Result<ProcessHandle, SupervisorOperationError> {
+        let sup = self.clone();
+        tokio::task::spawn_blocking(move || sup.start_child_blocking(child))
+            .await
+            .map_err(|_| SupervisorOperationError::SupervisorStopped)?
+    }
+
+    /// Stops a running child while retaining its specification synchronously.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SupervisorOperationError`] if not found or supervisor stopped.
+    pub fn terminate_child_blocking(&self, id: Atom) -> Result<(), SupervisorOperationError> {
+        crate::blocking::run(|| self.send_cmd(|reply| SupCommand::TerminateChild { id, reply })?)
+    }
+
+    /// Async twin of [`Self::terminate_child_blocking`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SupervisorOperationError`] if not found or supervisor stopped.
+    pub async fn terminate_child(&self, id: Atom) -> Result<(), SupervisorOperationError> {
+        let sup = self.clone();
+        tokio::task::spawn_blocking(move || sup.terminate_child_blocking(id))
+            .await
+            .map_err(|_| SupervisorOperationError::SupervisorStopped)?
+    }
+
+    /// Restarts a stopped child specification synchronously.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SupervisorOperationError`] if not found, already running, or restart fails.
+    pub fn restart_child_blocking(
+        &self,
+        id: Atom,
+    ) -> Result<ProcessHandle, SupervisorOperationError> {
+        crate::blocking::run(|| self.send_cmd(|reply| SupCommand::RestartChild { id, reply })?)
+    }
+
+    /// Async twin of [`Self::restart_child_blocking`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SupervisorOperationError`] if not found, already running, or restart fails.
+    pub async fn restart_child(&self, id: Atom) -> Result<ProcessHandle, SupervisorOperationError> {
+        let sup = self.clone();
+        tokio::task::spawn_blocking(move || sup.restart_child_blocking(id))
+            .await
+            .map_err(|_| SupervisorOperationError::SupervisorStopped)?
+    }
+
+    /// Deletes a stopped child specification synchronously.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SupervisorOperationError`] if not found, still running, or supervisor stopped.
+    pub fn delete_child_blocking(&self, id: Atom) -> Result<(), SupervisorOperationError> {
+        crate::blocking::run(|| self.send_cmd(|reply| SupCommand::DeleteChild { id, reply })?)
+    }
+
+    /// Async twin of [`Self::delete_child_blocking`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SupervisorOperationError`] if not found, still running, or supervisor stopped.
+    pub async fn delete_child(&self, id: Atom) -> Result<(), SupervisorOperationError> {
+        let sup = self.clone();
+        tokio::task::spawn_blocking(move || sup.delete_child_blocking(id))
+            .await
+            .map_err(|_| SupervisorOperationError::SupervisorStopped)?
+    }
+
+    /// Lists all child entries in start order synchronously.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SupervisorOperationError::SupervisorStopped`] if the supervisor stopped.
+    pub fn children_blocking(&self) -> Result<Vec<SupervisorChild>, SupervisorOperationError> {
+        crate::blocking::run(|| self.send_cmd(|reply| SupCommand::WhichChildren { reply }))
+    }
+
+    /// Async twin of [`Self::children_blocking`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SupervisorOperationError::SupervisorStopped`] if the supervisor stopped.
+    pub async fn children(&self) -> Result<Vec<SupervisorChild>, SupervisorOperationError> {
+        let sup = self.clone();
+        tokio::task::spawn_blocking(move || sup.children_blocking())
+            .await
+            .map_err(|_| SupervisorOperationError::SupervisorStopped)?
+    }
+
+    /// Counts retained and active children synchronously.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SupervisorOperationError::SupervisorStopped`] if the supervisor stopped.
+    pub fn count_children_blocking(
+        &self,
+    ) -> Result<SupervisorChildCounts, SupervisorOperationError> {
+        crate::blocking::run(|| self.send_cmd(|reply| SupCommand::CountChildren { reply }))
+    }
+
+    /// Async twin of [`Self::count_children_blocking`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SupervisorOperationError::SupervisorStopped`] if the supervisor stopped.
+    pub async fn count_children(&self) -> Result<SupervisorChildCounts, SupervisorOperationError> {
+        let sup = self.clone();
+        tokio::task::spawn_blocking(move || sup.count_children_blocking())
+            .await
+            .map_err(|_| SupervisorOperationError::SupervisorStopped)?
+    }
+}
+
+struct SupEntry {
+    child: Child,
+    running: Option<StartedChildInstance>,
+}
+
+fn link_pair_raw(node: &Node, a: RawWord, b: RawWord) {
+    let _ = node
+        .core
+        .inner
+        .dir
+        .send_signal(a, dreamvm_core_actor::SignalEnvelope::Link { from: b });
+    let _ = node
+        .core
+        .inner
+        .dir
+        .send_signal(b, dreamvm_core_actor::SignalEnvelope::Link { from: a });
+}
+
+fn start_sup_entry(
+    node: &Node,
+    sup_raw_pid: RawWord,
+    tracker: &SubtreeTracker,
+    child: &Child,
+) -> Result<StartedChildInstance, SupervisorChildStartError> {
+    let mut guard = child
+        .starter
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let inst = (*guard)(node.clone(), sup_raw_pid)?;
+    tracker.record_pid(inst.handle.raw_pid());
+    if let Some(ref sub) = inst.nested_tracker {
+        tracker.record_sub(sub.clone());
+    }
+    Ok(inst)
+}
+
+fn shutdown_sup_entry(
+    fiber: &mut Fiber<'_>,
+    node: &Node,
+    tracker: &SubtreeTracker,
+    entry: &mut SupEntry,
+    stashed_exits: &mut VecDeque<(Pid, Option<String>)>,
+) {
+    let Some(inst) = entry.running.take() else {
+        return;
+    };
+    let child_pid = inst.handle.pid().clone();
+    let child_raw = inst.handle.raw_pid();
+    if !node.core.is_alive_raw(child_raw) {
+        tracker.remove_pid(child_raw);
+        return;
+    }
+
+    match entry.child.shutdown {
+        Shutdown::BrutalKill => {
+            if let Some(ref sub) = inst.nested_tracker {
+                sub.brutal_kill_all(node);
+            }
+            let _ = node.core.exit_raw_from(fiber.raw_pid(), child_raw, "kill");
+            wait_for_child_exit_in_fiber(fiber, node, &child_pid, child_raw, None, stashed_exits);
+        }
+        Shutdown::Timeout(dur) => {
+            let _ = node
+                .core
+                .exit_raw_from(fiber.raw_pid(), child_raw, "shutdown");
+            if !wait_for_child_exit_in_fiber(
+                fiber,
+                node,
+                &child_pid,
+                child_raw,
+                Some(dur),
+                stashed_exits,
+            ) {
+                if let Some(ref sub) = inst.nested_tracker {
+                    sub.brutal_kill_all(node);
+                }
+                let _ = node.core.exit_raw_from(fiber.raw_pid(), child_raw, "kill");
+                wait_for_child_exit_in_fiber(
+                    fiber,
+                    node,
+                    &child_pid,
+                    child_raw,
+                    None,
+                    stashed_exits,
+                );
+            }
+        }
+        Shutdown::Infinity => {
+            let _ = node
+                .core
+                .exit_raw_from(fiber.raw_pid(), child_raw, "shutdown");
+            wait_for_child_exit_in_fiber(fiber, node, &child_pid, child_raw, None, stashed_exits);
+        }
+    }
+    // Ensure `PidSlotDirectory` slot release is visible before any name reuse.
+    let settle_dl = Instant::now() + Duration::from_millis(200);
+    while node.core.is_alive_raw(child_raw) && Instant::now() < settle_dl {
+        fiber.sleep(Duration::from_millis(1));
+    }
+    tracker.remove_pid(child_raw);
+}
+
+fn wait_for_child_exit_in_fiber(
+    fiber: &mut Fiber<'_>,
+    node: &Node,
+    target_pid: &Pid,
+    target_raw: RawWord,
+    timeout: Option<Duration>,
+    stashed_exits: &mut VecDeque<(Pid, Option<String>)>,
+) -> bool {
+    if let Some(pos) = stashed_exits.iter().position(|(p, _)| p == target_pid) {
+        stashed_exits.remove(pos);
+        return true;
+    }
+    let deadline = timeout.map(|d| Instant::now() + d);
+    loop {
+        if !node.core.is_alive_raw(target_raw) {
+            // Drain any already-queued EXIT message for `target_pid`.
+            while let Some(del) = fiber.try_recv::<()>() {
+                if let Delivery::Exit {
+                    pid, reason_atom, ..
+                } = del
+                    && &pid != target_pid
+                {
+                    stashed_exits.push_back((pid, reason_atom));
+                }
+            }
+            return true;
+        }
+        let wait_slice = match deadline {
+            Some(dl) => {
+                let rem = dl.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    return false;
+                }
+                rem.min(Duration::from_millis(10))
+            }
+            None => Duration::from_millis(10),
+        };
+        if let Ok(Delivery::Exit {
+            pid, reason_atom, ..
+        }) = fiber.recv_timeout::<()>(wait_slice)
+        {
+            if &pid == target_pid {
+                return true;
+            }
+            stashed_exits.push_back((pid, reason_atom));
+        }
+    }
+}
+
+fn record_restart_within_intensity(
+    history: &mut VecDeque<Instant>,
+    max_restarts: u32,
+    period: Duration,
+) -> bool {
+    let now = Instant::now();
+    while let Some(&front) = history.front() {
+        if now.saturating_duration_since(front) >= period {
+            history.pop_front();
+        } else {
+            break;
+        }
+    }
+    history.push_back(now);
+    history.len() <= (max_restarts as usize)
+}
+
+fn should_restart_child(restart: RestartType, reason_atom: Option<&str>) -> bool {
+    match restart {
+        RestartType::Permanent => true,
+        RestartType::Transient => !matches!(reason_atom, Some("normal" | "shutdown")),
+        RestartType::Temporary => false,
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn run_supervisor_fiber(
+    fiber: &mut Fiber<'_>,
+    node: Node,
+    parent_raw: Option<RawWord>,
+    spec: SupervisorSpec,
+    tracker: SubtreeTracker,
+    cmd_rx: mpsc::Receiver<SupCommand>,
+    startup_tx: mpsc::SyncSender<Result<(), SupervisorStartError>>,
+) -> Result<(), FiberExit> {
+    let mut drop_guard = SubtreeDropGuard {
+        tracker: tracker.clone(),
+        node: node.clone(),
+        disarmed: false,
+    };
+
+    let sup_raw_pid = fiber.raw_pid();
+    let parent_pid = parent_raw.map(|r| node.core.inner.raw_to_erly_pid(r));
+
+    // Check duplicate child IDs up front.
+    for (i, c) in spec.children.iter().enumerate() {
+        if spec.children[..i].iter().any(|prev| prev.id == c.id) {
+            if let Some(ref sup_name) = spec.name
+                && let Some(atom_id) = node.core.inner.atoms.with_read_slice(|s| {
+                    s.iter()
+                        .enumerate()
+                        .skip(1)
+                        .find_map(|(idx, v)| (v == sup_name.as_str()).then_some(idx as u32))
+                })
+            {
+                let _ = node.core.inner.dir.unregister_name(atom_id);
+            }
+            drop_guard.disarmed = true;
+            let _ = startup_tx.send(Err(SupervisorStartError::DuplicateChildId(c.id.clone())));
+            return Ok(());
+        }
+    }
+
+    let mut entries: Vec<SupEntry> = Vec::with_capacity(spec.children.len());
+    let mut stashed_exits: VecDeque<(Pid, Option<String>)> = VecDeque::new();
+
+    // Start initial children in forward order; roll back in reverse order on failure!
+    for child in spec.children {
+        match start_sup_entry(&node, sup_raw_pid, &tracker, &child) {
+            Ok(inst) => {
+                entries.push(SupEntry {
+                    child,
+                    running: Some(inst),
+                });
+            }
+            Err(source) => {
+                let failed_id = child.id;
+                for entry in entries.iter_mut().rev() {
+                    shutdown_sup_entry(fiber, &node, &tracker, entry, &mut stashed_exits);
+                }
+                if let Some(ref sup_name) = spec.name
+                    && let Some(atom_id) = node.core.inner.atoms.with_read_slice(|s| {
+                        s.iter()
+                            .enumerate()
+                            .skip(1)
+                            .find_map(|(idx, v)| (v == sup_name.as_str()).then_some(idx as u32))
+                    })
+                {
+                    let _ = node.core.inner.dir.unregister_name(atom_id);
+                }
+                drop_guard.disarmed = true;
+                let _ = startup_tx.send(Err(SupervisorStartError::InitialChild {
+                    id: failed_id,
+                    source,
+                }));
+                return Ok(());
+            }
+        }
+    }
+
+    let _ = startup_tx.send(Ok(()));
+
+    let mut restart_history: VecDeque<Instant> = VecDeque::new();
+
+    loop {
+        // 1. Drain any pending dynamic `SupervisorHandle` commands.
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            match cmd {
+                SupCommand::StartChild { child, reply } => {
+                    if let Some(existing) = entries.iter().find(|e| e.child.id == child.id) {
+                        let err = if existing.running.is_some() {
+                            SupervisorOperationError::AlreadyStarted(child.id)
+                        } else {
+                            SupervisorOperationError::AlreadyPresent(child.id)
+                        };
+                        let _ = reply.send(Err(err));
+                        continue;
+                    }
+                    match start_sup_entry(&node, sup_raw_pid, &tracker, &child) {
+                        Ok(inst) => {
+                            let h = inst.handle.clone();
+                            entries.push(SupEntry {
+                                child,
+                                running: Some(inst),
+                            });
+                            let _ = reply.send(Ok(h));
+                        }
+                        Err(source) => {
+                            let _ = reply.send(Err(SupervisorOperationError::StartFailed {
+                                id: child.id,
+                                source,
+                            }));
+                        }
+                    }
+                }
+                SupCommand::TerminateChild { id, reply } => {
+                    if let Some(idx) = entries.iter().position(|e| e.child.id == id) {
+                        shutdown_sup_entry(
+                            fiber,
+                            &node,
+                            &tracker,
+                            &mut entries[idx],
+                            &mut stashed_exits,
+                        );
+                        if entries[idx].child.restart == RestartType::Temporary {
+                            entries.remove(idx);
+                        }
+                        let _ = reply.send(Ok(()));
+                    } else {
+                        let _ = reply.send(Err(SupervisorOperationError::NotFound(id)));
+                    }
+                }
+                SupCommand::RestartChild { id, reply } => {
+                    let Some(idx) = entries.iter().position(|e| e.child.id == id) else {
+                        let _ = reply.send(Err(SupervisorOperationError::NotFound(id)));
+                        continue;
+                    };
+                    if entries[idx].running.is_some() {
+                        let _ = reply.send(Err(SupervisorOperationError::Running(id)));
+                        continue;
+                    }
+                    match start_sup_entry(&node, sup_raw_pid, &tracker, &entries[idx].child) {
+                        Ok(inst) => {
+                            let h = inst.handle.clone();
+                            entries[idx].running = Some(inst);
+                            let _ = reply.send(Ok(h));
+                        }
+                        Err(source) => {
+                            let _ = reply
+                                .send(Err(SupervisorOperationError::StartFailed { id, source }));
+                        }
+                    }
+                }
+                SupCommand::DeleteChild { id, reply } => {
+                    let Some(idx) = entries.iter().position(|e| e.child.id == id) else {
+                        let _ = reply.send(Err(SupervisorOperationError::NotFound(id)));
+                        continue;
+                    };
+                    if entries[idx].running.is_some() {
+                        let _ = reply.send(Err(SupervisorOperationError::Running(id)));
+                        continue;
+                    }
+                    entries.remove(idx);
+                    let _ = reply.send(Ok(()));
+                }
+                SupCommand::WhichChildren { reply } => {
+                    let list = entries
+                        .iter()
+                        .map(|e| SupervisorChild {
+                            id: e.child.id.clone(),
+                            status: match &e.running {
+                                Some(inst) => SupervisorChildStatus::Running(inst.handle.clone()),
+                                None => SupervisorChildStatus::Stopped,
+                            },
+                            restart: e.child.restart,
+                            shutdown: e.child.shutdown,
+                            child_type: e.child.child_type,
+                            significant: e.child.significant,
+                        })
+                        .collect();
+                    let _ = reply.send(list);
+                }
+                SupCommand::CountChildren { reply } => {
+                    let mut counts = SupervisorChildCounts {
+                        specs: entries.len(),
+                        ..SupervisorChildCounts::default()
+                    };
+                    for e in &entries {
+                        if e.running.is_some() {
+                            counts.active += 1;
+                        }
+                        match e.child.child_type {
+                            ChildType::Supervisor => counts.supervisors += 1,
+                            ChildType::Worker => counts.workers += 1,
+                        }
+                    }
+                    let _ = reply.send(counts);
+                }
+                SupCommand::ShutdownTree { reply } => {
+                    for entry in entries.iter_mut().rev() {
+                        shutdown_sup_entry(fiber, &node, &tracker, entry, &mut stashed_exits);
+                    }
+                    drop_guard.disarmed = true;
+                    let _ = reply.send(());
+                    return Ok(());
+                }
+            }
+        }
+
+        // 2. Process next stashed or incoming EXIT delivery.
+        let next_exit = if let Some(ev) = stashed_exits.pop_front() {
+            Some(ev)
+        } else {
+            match fiber.recv::<()>() {
+                Delivery::Exit {
+                    pid, reason_atom, ..
+                } => Some((pid, reason_atom)),
+                _ => None,
+            }
+        };
+
+        let Some((exited_pid, reason_atom)) = next_exit else {
+            continue;
+        };
+
+        // Check if our parent supervisor asked us to shut down!
+        if parent_pid.as_ref() == Some(&exited_pid) {
+            for entry in entries.iter_mut().rev() {
+                shutdown_sup_entry(fiber, &node, &tracker, entry, &mut stashed_exits);
+            }
+            drop_guard.disarmed = true;
+            let stop_reason = reason_atom.unwrap_or_else(|| "shutdown".to_owned());
+            if stop_reason == "normal" {
+                return Ok(());
+            }
+            return Err(FiberExit::shutdown(stop_reason));
+        }
+
+        // Find the child entry matching `exited_pid`; ignore unrelated linked processes!
+        let Some(crashed_idx) = entries.iter().position(|e| {
+            e.running
+                .as_ref()
+                .is_some_and(|inst| inst.handle.pid() == &exited_pid)
+        }) else {
+            continue;
+        };
+
+        if let Some(old_inst) = entries[crashed_idx].running.take() {
+            let old_raw = old_inst.handle.raw_pid();
+            let settle_dl = Instant::now() + Duration::from_millis(200);
+            while node.core.is_alive_raw(old_raw) && Instant::now() < settle_dl {
+                fiber.sleep(Duration::from_millis(1));
+            }
+            tracker.remove_pid(old_raw);
+        }
+
+        let restart_policy = entries[crashed_idx].child.restart;
+        let is_significant = entries[crashed_idx].child.significant;
+
+        if !should_restart_child(restart_policy, reason_atom.as_deref()) {
+            if restart_policy == RestartType::Temporary {
+                entries.remove(crashed_idx);
+            }
+            // Check `auto_shutdown` for non-restarting significant child exit!
+            let trigger_auto = match spec.auto_shutdown {
+                AutoShutdown::Never => false,
+                AutoShutdown::AnySignificant => is_significant,
+                AutoShutdown::AllSignificant => {
+                    is_significant
+                        && !entries
+                            .iter()
+                            .any(|e| e.child.significant && e.running.is_some())
+                }
+            };
+            if trigger_auto {
+                for entry in entries.iter_mut().rev() {
+                    shutdown_sup_entry(fiber, &node, &tracker, entry, &mut stashed_exits);
+                }
+                drop_guard.disarmed = true;
+                return Err(FiberExit::shutdown("shutdown"));
+            }
+            continue;
+        }
+
+        // Child requires restart: check intensity first!
+        if !record_restart_within_intensity(&mut restart_history, spec.max_restarts, spec.period) {
+            for entry in entries.iter_mut().rev() {
+                shutdown_sup_entry(fiber, &node, &tracker, entry, &mut stashed_exits);
+            }
+            drop_guard.disarmed = true;
+            return Err(FiberExit::shutdown("shutdown"));
+        }
+
+        // Determine group range to shut down (in reverse) and restart (in forward order).
+        let restart_range: std::ops::Range<usize> = match spec.strategy {
+            SupervisorStrategy::OneForOne => crashed_idx..(crashed_idx + 1),
+            SupervisorStrategy::OneForAll => {
+                for idx in (0..entries.len()).rev() {
+                    if idx != crashed_idx {
+                        shutdown_sup_entry(
+                            fiber,
+                            &node,
+                            &tracker,
+                            &mut entries[idx],
+                            &mut stashed_exits,
+                        );
+                    }
+                }
+                0..entries.len()
+            }
+            SupervisorStrategy::RestForOne => {
+                for idx in ((crashed_idx + 1)..entries.len()).rev() {
+                    shutdown_sup_entry(
+                        fiber,
+                        &node,
+                        &tracker,
+                        &mut entries[idx],
+                        &mut stashed_exits,
+                    );
+                }
+                crashed_idx..entries.len()
+            }
+        };
+
+        // Restart the affected range, retrying against `intensity` if a child start fails!
+        'retry_group: loop {
+            let mut failed_at: Option<usize> = None;
+            for idx in restart_range.clone() {
+                if entries[idx].running.is_some() {
+                    continue;
+                }
+                match start_sup_entry(&node, sup_raw_pid, &tracker, &entries[idx].child) {
+                    Ok(inst) => {
+                        entries[idx].running = Some(inst);
+                    }
+                    Err(_) => {
+                        failed_at = Some(idx);
+                        break;
+                    }
+                }
+            }
+
+            let Some(_fail_idx) = failed_at else {
+                break 'retry_group;
+            };
+
+            // A restart attempt failed: count another restart against intensity!
+            if !record_restart_within_intensity(
+                &mut restart_history,
+                spec.max_restarts,
+                spec.period,
+            ) {
+                for entry in entries.iter_mut().rev() {
+                    shutdown_sup_entry(fiber, &node, &tracker, entry, &mut stashed_exits);
+                }
+                drop_guard.disarmed = true;
+                return Err(FiberExit::shutdown("shutdown"));
+            }
+
+            if matches!(spec.strategy, SupervisorStrategy::OneForAll) {
+                for idx in restart_range.clone().rev() {
+                    shutdown_sup_entry(
+                        fiber,
+                        &node,
+                        &tracker,
+                        &mut entries[idx],
+                        &mut stashed_exits,
+                    );
+                }
+            }
+            fiber.sleep(Duration::from_millis(2));
+        }
+    }
+}
+
+// ============================================================================
+// `ProcessHandle`, `Node`, `VmConfig`, & `Vm`
+// ============================================================================
+
+/// Non-owning handle addressing a spawned process, service, or supervisor.
+#[derive(Clone)]
+pub struct ProcessHandle {
+    pub(crate) core: CoreProcessHandle,
+    pub(crate) node: Node,
+}
+
+impl std::fmt::Debug for ProcessHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProcessHandle")
+            .field("pid", self.core.pid())
+            .finish()
+    }
+}
+
+impl From<&ProcessHandle> for CoreDest {
+    fn from(h: &ProcessHandle) -> Self {
+        Self::RawPid(h.core.raw_pid())
+    }
+}
+
+impl From<ProcessHandle> for CoreDest {
+    fn from(h: ProcessHandle) -> Self {
+        Self::RawPid(h.core.raw_pid())
+    }
+}
+
+impl From<&ProcessHandle> for Dest {
+    fn from(h: &ProcessHandle) -> Self {
+        Self::RawPid(h.core.raw_pid())
+    }
+}
+
+impl From<ProcessHandle> for Dest {
+    fn from(h: ProcessHandle) -> Self {
+        Self::RawPid(h.core.raw_pid())
+    }
+}
+
+impl ProcessHandle {
+    /// Immediate `RawWord` PID.
+    #[inline]
+    #[must_use]
+    pub const fn raw_pid(&self) -> RawWord {
+        self.core.raw_pid()
+    }
+
+    /// Canonical `erly_symbols::Pid`.
+    #[inline]
+    #[must_use]
+    pub const fn pid(&self) -> &Pid {
+        self.core.pid()
+    }
+
+    /// Returns `true` if the target process is currently alive.
+    #[must_use]
+    pub fn is_alive(&self) -> bool {
+        self.core.is_alive()
+    }
+
+    /// Sends a typed fire-and-forget message asynchronously.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreSendError`] if the process is gone or encoding fails.
+    pub async fn send<M: BeamEncode>(&self, msg: M) -> Result<(), CoreSendError> {
+        self.core.send(&msg)
+    }
+
+    /// Sends a typed fire-and-forget message synchronously.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreSendError`] if the process is gone or encoding fails.
+    pub fn send_blocking<M: BeamEncode>(&self, msg: M) -> Result<(), CoreSendError> {
+        self.core.send(&msg)
+    }
+
+    /// Sends an OTP `$gen_cast` asynchronously.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreSendError`] if the process is gone or encoding fails.
+    pub async fn cast<M: BeamEncode>(&self, msg: M) -> Result<(), CoreSendError> {
+        self.core.cast(&msg)
+    }
+
+    /// Sends an OTP `$gen_cast` synchronously.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreSendError`] if the process is gone or encoding fails.
+    pub fn cast_blocking<M: BeamEncode>(&self, msg: M) -> Result<(), CoreSendError> {
+        self.core.cast(&msg)
+    }
+
+    /// Performs an async OTP `$gen_call` for a [`Request`] type.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreCallError`] on timeout, `noproc`, target exit, or codec failure.
+    pub async fn call<R>(&self, req: R, timeout: Duration) -> Result<R::Reply, CoreCallError>
+    where
+        R: Request + Send + 'static,
+        R::Reply: Send + 'static,
+    {
+        let h = self.clone();
+        tokio::task::spawn_blocking(move || h.core.call_blocking(&req, timeout))
+            .await
+            .map_err(|_| CoreCallError::VmStopped)?
+    }
+
+    /// Performs a synchronous host-thread OTP `$gen_call` for a [`Request`] type.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreCallError`] on timeout, `noproc`, target exit, or codec failure.
+    pub fn call_blocking<R: Request>(
+        &self,
+        req: R,
+        timeout: Duration,
+    ) -> Result<R::Reply, CoreCallError> {
+        crate::blocking::run(|| self.core.call_blocking(&req, timeout))
+    }
+
+    /// Waits synchronously up to `timeout` for this process to exit, returning its exit reason atom.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreCallError`] if the VM stops or `timeout` elapses.
+    pub fn wait_timeout_blocking(&self, timeout: Duration) -> Result<Atom, CoreCallError> {
+        crate::blocking::run(|| {
+            let (reason_atom, _slab) = self
+                .node
+                .core
+                .wait_raw_blocking(self.core.raw_pid(), timeout)?;
+            let s = reason_atom.as_deref().unwrap_or("normal");
+            Ok(Atom::from_utf8(s.as_bytes()).unwrap_or_else(|_| Atom::known("normal")))
+        })
+    }
+
+    /// Waits synchronously for this process to exit, returning its exit reason atom (or `"noproc"`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreCallError`] if the VM stops or wait times out.
+    pub fn wait_blocking(&self) -> Result<Atom, CoreCallError> {
+        self.wait_timeout_blocking(Duration::from_secs(10))
+    }
+
+    /// Waits asynchronously up to `timeout` for this process to exit.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreCallError`] if the VM stops or `timeout` elapses.
+    pub async fn wait_timeout(&self, timeout: Duration) -> Result<Atom, CoreCallError> {
+        let h = self.clone();
+        tokio::task::spawn_blocking(move || h.wait_timeout_blocking(timeout))
+            .await
+            .map_err(|_| CoreCallError::VmStopped)?
+    }
+
+    /// Waits asynchronously for this process to exit, returning its exit reason atom.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreCallError`] if the VM stops or wait times out.
+    pub async fn wait(&self) -> Result<Atom, CoreCallError> {
+        self.wait_timeout(Duration::from_secs(10)).await
+    }
+
+    /// Delivers an explicit exit signal (`reason_atom`) to this process.
+    pub fn exit(&self, reason_atom: &str) -> bool {
+        self.core.exit(reason_atom)
+    }
+
+    /// Reads a point-in-time [`ProcessSummary`] for this process (`Ok(None)` if already exited).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IntrospectionError::VmStopped`] if the VM stopped.
+    pub fn summary_blocking(&self) -> Result<Option<ProcessSummary>, IntrospectionError> {
+        let inner = &self.node.core.inner;
+        if inner.stopped.load(Ordering::Acquire) {
+            return Err(IntrospectionError::VmStopped);
+        }
+        let raw = self.core.raw_pid();
+        if !inner.dir.is_alive(raw) {
+            return Ok(None);
+        }
+        let Some((sc, _, slot_idx)) = raw.as_pid() else {
+            return Ok(None);
+        };
+        let Some(slot) = inner
+            .dir
+            .shards
+            .get(sc as usize)
+            .and_then(|sh| sh.slot_arc(slot_idx))
+        else {
+            return Ok(None);
+        };
+        Ok(Some(ProcessSummary {
+            pid: self.core.pid().clone(),
+            alive: true,
+            message_queue_len: slot.msg_queue_len.load(Ordering::Acquire),
+            total_heap_words: slot.total_heap_words.load(Ordering::Acquire),
+            minor_gc_count: slot.minor_gc_count.load(Ordering::Acquire),
+            trap_exit: (slot.proc_flags_bits.load(Ordering::Acquire) & 1) != 0,
+        }))
+    }
+
+    /// Async twin of [`Self::summary_blocking`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IntrospectionError::VmStopped`] if the VM stopped.
+    pub async fn summary(&self) -> Result<Option<ProcessSummary>, IntrospectionError> {
+        self.summary_blocking()
+    }
+}
+
+pub(crate) struct VmShutdownTrack {
+    drain_timeout: Duration,
+    top_supervisors: Mutex<Vec<SupervisorHandle>>,
+    standalone_pids: Mutex<Vec<RawWord>>,
+}
+
+impl VmShutdownTrack {
+    fn new(drain_timeout: Duration) -> Self {
+        Self {
+            drain_timeout,
+            top_supervisors: Mutex::new(Vec::new()),
+            standalone_pids: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn record_standalone(&self, pid: RawWord) {
+        self.standalone_pids
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(pid);
+    }
+
+    fn record_top_supervisor(&self, sup: SupervisorHandle) {
+        self.top_supervisors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(sup);
+    }
+}
+
+/// Cloneable handle into a running [`Vm`].
+#[derive(Clone)]
+pub struct Node {
+    pub(crate) core: CoreNode,
+    pub(crate) max_threads: usize,
+    pub(crate) shutdown_track: Arc<VmShutdownTrack>,
+}
+
+impl std::fmt::Debug for Node {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Node")
+            .field("name", self.core.name())
+            .finish()
+    }
+}
+
+impl Node {
+    /// Underlying [`CoreNode`].
+    #[inline]
+    #[must_use]
+    pub const fn core(&self) -> &CoreNode {
+        &self.core
+    }
+
+    /// Local [`NodeName`].
+    #[inline]
+    #[must_use]
+    pub fn name(&self) -> &NodeName {
+        self.core.name()
+    }
+
+    /// Interns `name` in this VM's atom table and returns its canonical [`Atom`].
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err` if the VM has stopped or `name` exceeds OTP's 255-character atom limit.
+    pub fn intern_atom(&self, name: &str) -> Result<Atom, String> {
+        if self.core.inner.stopped.load(Ordering::Acquire) {
+            return Err("VM is stopped".to_owned());
+        }
+        let atom_val = Atom::from_utf8(name.as_bytes()).map_err(|e| e.to_string())?;
+        let _ = self.core.inner.atoms.intern(name);
+        Ok(atom_val)
+    }
+
+    /// Resolves a locally registered process name.
+    #[must_use]
+    pub fn whereis(&self, name: &str) -> Option<ProcessHandle> {
+        let core = self.core.whereis(name)?;
+        Some(ProcessHandle {
+            core,
+            node: self.clone(),
+        })
+    }
+
+    /// Reads VM-wide `OriginAlloc` [`MemoryStats`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IntrospectionError::VmStopped`] if the VM has stopped.
+    pub fn memory_stats_blocking(&self) -> Result<MemoryStats, IntrospectionError> {
+        if self.core.inner.stopped.load(Ordering::Acquire) {
+            return Err(IntrospectionError::VmStopped);
+        }
+        Ok(MemoryStats {
+            processes_bytes: Processes::live_bytes(),
+            processes_peak_bytes: Processes::peak_bytes(),
+            binary_bytes: Binary::live_bytes(),
+            binary_peak_bytes: Binary::peak_bytes(),
+            code_bytes: Code::live_bytes(),
+            code_peak_bytes: Code::peak_bytes(),
+            ets_bytes: Ets::live_bytes(),
+            ets_peak_bytes: Ets::peak_bytes(),
+        })
+    }
+
+    /// Async twin of [`Self::memory_stats_blocking`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IntrospectionError::VmStopped`] if the VM has stopped.
+    pub async fn memory_stats(&self) -> Result<MemoryStats, IntrospectionError> {
+        self.memory_stats_blocking()
+    }
+
+    /// Sends a typed fire-and-forget message synchronously.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreSendError`] if `target` is dead or encoding fails.
+    pub fn send_blocking<M: BeamEncode>(
+        &self,
+        target: impl Into<CoreDest>,
+        msg: M,
+    ) -> Result<(), CoreSendError> {
+        self.core.send(target, &msg)
+    }
+
+    /// Sends a typed fire-and-forget message asynchronously.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreSendError`] if `target` is dead or encoding fails.
+    pub async fn send<M: BeamEncode>(
+        &self,
+        target: impl Into<CoreDest>,
+        msg: M,
+    ) -> Result<(), CoreSendError> {
+        self.core.send(target, &msg)
+    }
+
+    /// Sends an OTP `$gen_cast` synchronously.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreSendError`] if `target` is dead or encoding fails.
+    pub fn cast_blocking<M: BeamEncode>(
+        &self,
+        target: impl Into<CoreDest>,
+        msg: M,
+    ) -> Result<(), CoreSendError> {
+        self.core.cast(target, &msg)
+    }
+
+    /// Sends an OTP `$gen_cast` asynchronously.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreSendError`] if `target` is dead or encoding fails.
+    pub async fn cast<M: BeamEncode>(
+        &self,
+        target: impl Into<CoreDest>,
+        msg: M,
+    ) -> Result<(), CoreSendError> {
+        self.core.cast(target, &msg)
+    }
+
+    /// Replies to a deferred or manual [`ReplyTo`] handle.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreSendError`] if encoding fails or the caller is gone.
+    pub fn reply<R: BeamEncode>(&self, to: ReplyTo, reply: R) -> Result<(), CoreSendError> {
+        let inner = &self.core.inner;
+        if inner.stopped.load(Ordering::Acquire) {
+            return Err(CoreSendError::VmStopped);
+        }
+        let mut temp = RegionOwner::with_capacity(32, 8);
+        let reply_w = encode_nif_on_owner(&reply, &mut temp, &inner.atoms, Some(&inner.resources))
+            .map_err(CoreSendError::Encode)?;
+        let tag_w = if let Some(ref_id) = to.tag_ref_id {
+            alloc_local_ref_on_owner(&mut temp, ref_id)
+        } else {
+            copy_slab_onto_owner(&mut temp, &to.tag_slab).ok_or(CoreSendError::VmStopped)?
+        };
+        ensure_proc_vec_space(&mut temp.young, temp.young_top, 3);
+        let idx = temp.young_top;
+        temp.young[idx] = RawWord::tuple_header(2);
+        temp.young[idx + 1] = tag_w;
+        temp.young[idx + 2] = reply_w;
+        temp.young_top = idx + 3;
+        let tup = RawWord::direct(TAG_TUPLE, SPACE_YOUNG, idx);
+        let det = DetachedTerm::from_owner(&mut temp, tup);
+        if let Some(ref_id) = to.tag_ref_id
+            && (ref_id & ALIAS_REF_FLAG) != 0
+        {
+            let _ = inner.dir.send_alias_reply(RawWord::nil(), ref_id, det);
+            Ok(())
+        } else {
+            let target_raw = if to.raw_client.as_pid().is_some() {
+                Some(to.raw_client)
+            } else {
+                erly_pid_to_local_raw_word(&to.client_pid, inner.node_atom.as_str(), inner.creation)
+            };
+            let Some(tr) = target_raw else {
+                return Err(CoreSendError::NoProc);
+            };
+            self.core.send_raw_detached(tr, det)
+        }
+    }
+
+    /// Synchronous host-thread sibling of [`Self::reply`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreSendError`] if encoding fails or the caller is gone.
+    pub fn reply_blocking<R: BeamEncode>(
+        &self,
+        to: ReplyTo,
+        reply: R,
+    ) -> Result<(), CoreSendError> {
+        crate::blocking::run(|| self.reply(to, reply))
+    }
+
+    /// Synchronous host-thread OTP `$gen_call` for a [`Request`] type.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreCallError`] on timeout, `noproc`, server exit, or codec failure.
+    pub fn call_blocking<R: Request>(
+        &self,
+        target: impl Into<CoreDest>,
+        req: R,
+        timeout: Duration,
+    ) -> Result<R::Reply, CoreCallError> {
+        let dst = target.into();
+        crate::blocking::run(|| self.core.call_blocking(dst, &req, timeout))
+    }
+
+    /// Async OTP `$gen_call` for a [`Request`] type.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreCallError`] on timeout, `noproc`, server exit, or codec failure.
+    pub async fn call<R>(
+        &self,
+        target: impl Into<CoreDest>,
+        req: R,
+        timeout: Duration,
+    ) -> Result<R::Reply, CoreCallError>
+    where
+        R: Request + Send + 'static,
+        R::Reply: Send + 'static,
+    {
+        let dst = target.into();
+        let node = self.clone();
+        tokio::task::spawn_blocking(move || node.core.call_blocking(dst, &req, timeout))
+            .await
+            .map_err(|_| CoreCallError::VmStopped)?
+    }
+
+    /// Lends a real BEAM `Pid` & mailbox to a caller-stack closure (`!Send + !'static` allowed).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpawnError::VmStopped`] if the VM has stopped.
+    pub fn with_process<F, R>(&self, f: F) -> Result<R, SpawnError>
+    where
+        F: FnOnce(&mut CoreScopedCtx<'_, '_>) -> R,
+    {
+        self.core.with_process(f).map_err(|_| SpawnError::VmStopped)
+    }
+
+    fn map_spawn_error(&self, err: CoreSpawnError) -> SpawnError {
+        match err {
+            CoreSpawnError::VmStopped => SpawnError::VmStopped,
+            CoreSpawnError::NameRegistrationFailed(n) => SpawnError::NameRegistrationFailed(n),
+            CoreSpawnError::ThreadPoolExhausted => SpawnError::ThreadPoolSaturated {
+                ceiling: self.max_threads,
+            },
+            CoreSpawnError::InitFailed(r) => SpawnError::InitFailed(r),
+        }
+    }
+
+    fn spawn_process_inner<H>(&self, spec: ProcessSpec<H>) -> Result<ProcessHandle, SpawnError> {
+        let (init_gate, init_rx) = InitGate::new();
+        let (core_spec, wait_init, init_timeout) = spec.into_core_spec(self.clone(), init_gate);
+        let core = self
+            .core
+            .spawn_process(core_spec)
+            .map_err(|e| self.map_spawn_error(e))?;
+        let raw_pid = core.raw_pid();
+
+        if wait_init {
+            let budget = init_timeout.unwrap_or(Duration::from_secs(5));
+            match init_rx.recv_timeout(budget) {
+                Ok(Ok(())) => {}
+                Ok(Err(exit)) => {
+                    let _ = self.core.exit_raw(raw_pid, "kill");
+                    let settle_dl = Instant::now() + Duration::from_millis(200);
+                    while self.core.is_alive_raw(raw_pid) && Instant::now() < settle_dl {
+                        std::thread::sleep(Duration::from_micros(100));
+                    }
+                    return Err(SpawnError::InitFailed(exit.reason_atom));
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    let _ = self.core.exit_raw(raw_pid, "kill");
+                    let settle_dl = Instant::now() + Duration::from_millis(200);
+                    while self.core.is_alive_raw(raw_pid) && Instant::now() < settle_dl {
+                        std::thread::sleep(Duration::from_micros(100));
+                    }
+                    return Err(SpawnError::InitTimedOut);
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    if self.core.inner.stopped.load(Ordering::Acquire) {
+                        return Err(SpawnError::VmStopped);
+                    }
+                }
+            }
+        }
+
+        self.shutdown_track.record_standalone(raw_pid);
+        Ok(ProcessHandle {
+            core,
+            node: self.clone(),
+        })
+    }
+
+    /// Spawns a [`ProcessSpec`] synchronously.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpawnError`] if admission, initialization, or name registration fails.
+    pub fn spawn_process_blocking<H>(
+        &self,
+        spec: ProcessSpec<H>,
+    ) -> Result<ProcessHandle, SpawnError> {
+        crate::blocking::run(|| self.spawn_process_inner(spec))
+    }
+
+    /// Spawns a [`ProcessSpec`] asynchronously.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpawnError`] if admission, initialization, or name registration fails.
+    pub async fn spawn_process<H>(&self, spec: ProcessSpec<H>) -> Result<ProcessHandle, SpawnError>
+    where
+        H: ProcessHome,
+    {
+        let node = self.clone();
+        tokio::task::spawn_blocking(move || node.spawn_process_inner(spec))
+            .await
+            .map_err(|_| SpawnError::VmStopped)?
+    }
+
+    fn spawn_service_inner(&self, spec: ServiceSpec) -> Result<ProcessHandle, SpawnError> {
+        spec.spawn_with_link(self.clone(), None, None)
+    }
+
+    /// Spawns a [`ServiceSpec`] synchronously.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpawnError`] if initialization or name registration fails.
+    pub fn spawn_service_blocking(&self, spec: ServiceSpec) -> Result<ProcessHandle, SpawnError> {
+        crate::blocking::run(|| self.spawn_service_inner(spec))
+    }
+
+    /// Spawns a [`ServiceSpec`] asynchronously.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpawnError`] if initialization or name registration fails.
+    pub async fn spawn_service(&self, spec: ServiceSpec) -> Result<ProcessHandle, SpawnError> {
+        let node = self.clone();
+        tokio::task::spawn_blocking(move || node.spawn_service_inner(spec))
+            .await
+            .map_err(|_| SpawnError::VmStopped)?
+    }
+
+    /// Spawns a single-instance [`ServiceStart`] synchronously.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpawnError`] if initialization or name registration fails.
+    pub fn spawn_service_once_blocking(
+        &self,
+        start: ServiceStart,
+    ) -> Result<ProcessHandle, SpawnError> {
+        crate::blocking::run(|| (start.spawner)(self.clone(), start.registered_name, None))
+    }
+
+    /// Spawns a single-instance [`ServiceStart`] asynchronously.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpawnError`] if initialization or name registration fails.
+    pub async fn spawn_service_once(
+        &self,
+        start: ServiceStart,
+    ) -> Result<ProcessHandle, SpawnError> {
+        let node = self.clone();
+        tokio::task::spawn_blocking(move || (start.spawner)(node, start.registered_name, None))
+            .await
+            .map_err(|_| SpawnError::VmStopped)?
+    }
+
+    /// Spawns an anonymous [`TypedGenServer`] value directly.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpawnError`] if spawning fails.
+    pub fn spawn_typed_gen_server_blocking<S: TypedGenServer>(
+        &self,
+        service: S,
+    ) -> Result<ProcessHandle, SpawnError> {
+        self.spawn_service_once_blocking(ServiceStart::typed(service))
+    }
+
+    /// Async twin of [`Self::spawn_typed_gen_server_blocking`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpawnError`] if spawning fails.
+    pub async fn spawn_typed_gen_server<S: TypedGenServer>(
+        &self,
+        service: S,
+    ) -> Result<ProcessHandle, SpawnError> {
+        self.spawn_service_once(ServiceStart::typed(service)).await
+    }
+
+    fn spawn_supervisor_with_parent(
+        &self,
+        spec: SupervisorSpec,
+        parent_raw: Option<RawWord>,
+    ) -> Result<SupervisorHandle, SupervisorStartError> {
+        if self.core.inner.stopped.load(Ordering::Acquire) {
+            return Err(SupervisorStartError::VmStopped);
+        }
+        if let Some(ref sup_name) = spec.name {
+            if sup_name.as_str() == "undefined" {
+                return Err(SupervisorStartError::NameRegistrationFailed(
+                    sup_name.as_str().to_owned(),
+                ));
+            }
+            if let Some(existing) = self.core.whereis(sup_name.as_str())
+                && existing.is_alive()
+            {
+                return Err(SupervisorStartError::NameRegistrationFailed(
+                    sup_name.as_str().to_owned(),
+                ));
+            }
+        }
+
+        let tracker = SubtreeTracker::new();
+        let tracker_for_fiber = tracker.clone();
+        let (cmd_tx, cmd_rx) = mpsc::channel::<SupCommand>();
+        let (startup_tx, startup_rx) = mpsc::sync_channel::<Result<(), SupervisorStartError>>(1);
+
+        let sup_name_opt = spec.name.clone();
+        let node_for_fiber = self.clone();
+        let mut proc_spec = ProcessSpec::fiber(move |fiber| {
+            run_supervisor_fiber(
+                fiber,
+                node_for_fiber,
+                parent_raw,
+                spec,
+                tracker_for_fiber,
+                cmd_rx,
+                startup_tx,
+            )
+        })
+        .trap_exit(true)
+        .stack_size(256 * 1024);
+
+        if let Some(name) = sup_name_opt {
+            proc_spec = proc_spec.registered(name);
+        }
+        if let Some(p_raw) = parent_raw {
+            proc_spec.initial_link = Some(p_raw);
+        }
+
+        let (core_spec, _, _) = proc_spec.into_core_spec(self.clone(), InitGate::noop());
+        let core_handle = self.core.spawn_process(core_spec).map_err(|e| match e {
+            CoreSpawnError::VmStopped => SupervisorStartError::VmStopped,
+            CoreSpawnError::NameRegistrationFailed(n) => {
+                SupervisorStartError::NameRegistrationFailed(n)
+            }
+            CoreSpawnError::ThreadPoolExhausted | CoreSpawnError::InitFailed(_) => {
+                SupervisorStartError::VmStopped
+            }
+        })?;
+        let sup_raw_pid = core_handle.raw_pid();
+
+        match startup_rx.recv() {
+            Ok(Ok(())) => {
+                let handle = SupervisorHandle {
+                    process: ProcessHandle {
+                        core: core_handle,
+                        node: self.clone(),
+                    },
+                    cmd_tx,
+                    tracker,
+                };
+                if parent_raw.is_none() {
+                    self.shutdown_track.record_top_supervisor(handle.clone());
+                }
+                Ok(handle)
+            }
+            Ok(Err(err)) => {
+                let settle_dl = Instant::now() + Duration::from_millis(200);
+                while self.core.is_alive_raw(sup_raw_pid) && Instant::now() < settle_dl {
+                    std::thread::sleep(Duration::from_micros(100));
+                }
+                Err(err)
+            }
+            Err(_) => Err(SupervisorStartError::VmStopped),
+        }
+    }
+
+    /// Spawns a [`SupervisorSpec`] synchronously.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SupervisorStartError`] if initial child startup or name registration fails.
+    pub fn spawn_supervisor_blocking(
+        &self,
+        spec: SupervisorSpec,
+    ) -> Result<SupervisorHandle, SupervisorStartError> {
+        crate::blocking::run(|| self.spawn_supervisor_with_parent(spec, None))
+    }
+
+    /// Spawns a [`SupervisorSpec`] asynchronously.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SupervisorStartError`] if initial child startup or name registration fails.
+    pub async fn spawn_supervisor(
+        &self,
+        spec: SupervisorSpec,
+    ) -> Result<SupervisorHandle, SupervisorStartError> {
+        let node = self.clone();
+        tokio::task::spawn_blocking(move || node.spawn_supervisor_with_parent(spec, None))
+            .await
+            .map_err(|_| SupervisorStartError::VmStopped)?
+    }
+
+    /// Loads raw `.beam` module bytes into the running VM (`feature = "beam"`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalError`] if BEAM execution is unavailable or `.beam` validation fails.
+    #[cfg(feature = "beam")]
+    pub fn load_beam_bytes(&self, bytes: &[u8]) -> Result<Atom, EvalError> {
+        let Some(ref cs) = self.core.inner.code_server else {
+            return Err(EvalError::Unavailable);
+        };
+        let code_mod = load_beam_module(bytes, &self.core.inner.atoms).map_err(|e| {
+            EvalError::Raised(BeamException {
+                class: ExceptionClass::Error,
+                reason: format!("{e:?}"),
+                reason_atom: None,
+            })
+        })?;
+        let name_id = code_mod.name_atom;
+        let mod_name = self
+            .core
+            .inner
+            .atoms
+            .resolve(name_id)
+            .unwrap_or_else(|| "unknown".to_owned());
+        cs.enqueue_binary_load(name_id, bytes.to_vec());
+        if let Some(ref lease) = *self
+            .core
+            .inner
+            .rustler_lease
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        {
+            let mut owner = RegionOwner::with_capacity(32, 8);
+            let _ = lease.on_module_load(&mod_name, RawWord::nil(), &mut owner, RawWord::small(0));
+        }
+        Ok(Atom::from_utf8(mod_name.as_bytes()).unwrap_or_else(|_| Atom::known("ok")))
+    }
+
+    /// Evaluates `module:function(args)` on an isolated `.beam` runner synchronously.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalError`] on undef, exception, timeout, or codec error.
+    pub fn eval_blocking<A, Resp>(
+        &self,
+        module: &str,
+        function: &str,
+        args: &[A],
+        timeout: Duration,
+    ) -> Result<Resp, EvalError>
+    where
+        A: BeamEncode,
+        Resp: for<'a> BeamDecode<'a>,
+    {
+        #[cfg(not(feature = "beam"))]
+        {
+            let _ = (module, function, args, timeout);
+            Err(EvalError::Unavailable)
+        }
+        #[cfg(feature = "beam")]
+        {
+            crate::blocking::run(|| {
+                let n = &self.core.inner;
+                let mut slabs = Vec::with_capacity(args.len());
+                for a in args {
+                    slabs.push(
+                        encode_to_detached_slab_with_node(
+                            a,
+                            Arc::clone(&n.atoms),
+                            Some(Arc::clone(&n.resources)),
+                            Some(&n.nodes),
+                            &n.node_atom,
+                            n.creation,
+                        )
+                        .map_err(EvalError::Encode)?,
+                    );
+                }
+                let reply_slab = self
+                    .core
+                    .eval_slab_blocking(module, function, &slabs, timeout)
+                    .map_err(|e| {
+                        map_core_apply_to_eval_error(e, module, function, args.len() as u32)
+                    })?;
+                let scratch = TurnByteScratch::new();
+                reply_slab
+                    .with_turn_read(&[], |read, root| {
+                        let dec = TurnDecoder::new(read, &n.atoms, &scratch)
+                            .with_local_node(&n.node_atom, n.creation)
+                            .with_shared_cold_table(&n.resources)
+                            .with_node_table(&n.nodes);
+                        Resp::decode_beam(&dec, root)
+                    })
+                    .map_err(EvalError::Decode)
+            })
+        }
+    }
+
+    /// Evaluates `module:function(args)` asynchronously on an isolated `.beam` runner.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalError`] on undef, exception, timeout, or codec error.
+    pub async fn eval<A, Resp>(
+        &self,
+        module: &str,
+        function: &str,
+        args: Vec<A>,
+        timeout: Duration,
+    ) -> Result<Resp, EvalError>
+    where
+        A: BeamEncode + Send + 'static,
+        Resp: for<'a> BeamDecode<'a> + Send + 'static,
+    {
+        let node = self.clone();
+        let m = module.to_owned();
+        let f = function.to_owned();
+        tokio::task::spawn_blocking(move || node.eval_blocking(&m, &f, &args, timeout))
+            .await
+            .map_err(|_| EvalError::VmStopped)?
+    }
+
+    /// Evaluates a parsed [`Mfa`] synchronously on an isolated `.beam` runner.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalError`] on arity mismatch, undef, exception, timeout, or codec error.
+    pub fn eval_mfa_blocking<A, Resp>(
+        &self,
+        target: &Mfa,
+        args: &[A],
+        timeout: Duration,
+    ) -> Result<Resp, EvalError>
+    where
+        A: BeamEncode,
+        Resp: for<'a> BeamDecode<'a>,
+    {
+        if args.len() != target.arity as usize {
+            return Err(EvalError::Undef {
+                module: target.module.as_str().to_owned(),
+                function: target.function.as_str().to_owned(),
+                arity: args.len() as u32,
+            });
+        }
+        self.eval_blocking(
+            target.module.as_str(),
+            target.function.as_str(),
+            args,
+            timeout,
+        )
+    }
+
+    /// Async twin of [`Self::eval_mfa_blocking`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalError`] on arity mismatch, undef, exception, timeout, or codec error.
+    pub async fn eval_mfa<A, Resp>(
+        &self,
+        target: &Mfa,
+        args: Vec<A>,
+        timeout: Duration,
+    ) -> Result<Resp, EvalError>
+    where
+        A: BeamEncode + Send + 'static,
+        Resp: for<'a> BeamDecode<'a> + Send + 'static,
+    {
+        if args.len() != target.arity as usize {
+            return Err(EvalError::Undef {
+                module: target.module.as_str().to_owned(),
+                function: target.function.as_str().to_owned(),
+                arity: args.len() as u32,
+            });
+        }
+        self.eval(
+            target.module.as_str(),
+            target.function.as_str(),
+            args,
+            timeout,
+        )
+        .await
+    }
+}
+
+#[cfg(feature = "beam")]
+fn map_core_apply_to_eval_error(
+    err: CoreApplyError,
+    module: &str,
+    function: &str,
+    arity: u32,
+) -> EvalError {
+    match err {
+        CoreApplyError::BeamUnavailable => EvalError::Unavailable,
+        CoreApplyError::VmStopped => EvalError::VmStopped,
+        CoreApplyError::Encode(e) => EvalError::Encode(e),
+        CoreApplyError::Decode(e) => EvalError::Decode(e),
+        CoreApplyError::Caught {
+            class, reason_atom, ..
+        } => {
+            if class == "exit" && reason_atom.as_deref() == Some("timeout") {
+                return EvalError::Timeout;
+            }
+            if class == "error" && reason_atom.as_deref() == Some("undef") {
+                return EvalError::Undef {
+                    module: module.to_owned(),
+                    function: function.to_owned(),
+                    arity,
+                };
+            }
+            let reason = reason_atom
+                .clone()
+                .unwrap_or_else(|| "exception".to_owned());
+            EvalError::Raised(BeamException {
+                class: ExceptionClass::from_class_str(&class),
+                reason,
+                reason_atom,
+            })
+        }
+    }
+}
+
+// ============================================================================
+// `#[beam_module]` Import Host Implementations (`Node`, `AsyncCtx`, `ThreadCtx`)
+// ============================================================================
+
+impl ImportArgumentEncoder for Node {
+    fn encode_import_arg<T: BeamEncode>(&self, value: &T) -> Result<DetachedTermSlab, ImportError> {
+        let n = &self.core.inner;
+        encode_arg_with_vm_tables(
+            value,
+            Arc::clone(&n.atoms),
+            Some(Arc::clone(&n.resources)),
+            Some(&n.nodes),
+            &n.node_atom,
+            n.creation,
+        )
+    }
+}
+
+impl BlockingImportHost for Node {
+    fn invoke_import_blocking(
+        &self,
+        registration: &'static BeamImportRegistration,
+        args: Vec<DetachedTermSlab>,
+        timeout: Duration,
+    ) -> Result<ImportReply, ImportError> {
+        #[cfg(not(feature = "beam"))]
+        {
+            let _ = (registration, args, timeout);
+            Err(ImportError::Unavailable)
+        }
+        #[cfg(feature = "beam")]
+        {
+            crate::blocking::run(|| {
+                let n = &self.core.inner;
+                let slab = self
+                    .core
+                    .eval_slab_blocking(registration.module, registration.function, &args, timeout)
+                    .map_err(|err| {
+                        map_eval_to_import_error(
+                            map_core_apply_to_eval_error(
+                                err,
+                                registration.module,
+                                registration.function,
+                                registration.arity,
+                            ),
+                            registration,
+                        )
+                    })?;
+                Ok(ImportReply {
+                    slab,
+                    atoms: Arc::clone(&n.atoms),
+                    resources: Some(Arc::clone(&n.resources)),
+                    nodes: Some(Arc::clone(&n.nodes)),
+                    local_node: n.node_atom.clone(),
+                    creation: n.creation,
+                })
+            })
+        }
+    }
+}
+
+impl AsyncImportHost for Node {
+    fn invoke_import_async(
+        &self,
+        registration: &'static BeamImportRegistration,
+        args: Vec<DetachedTermSlab>,
+        timeout: Duration,
+    ) -> impl Future<Output = Result<ImportReply, ImportError>> + Send + '_ {
+        let node = self.clone();
+        async move {
+            tokio::task::spawn_blocking(move || {
+                node.invoke_import_blocking(registration, args, timeout)
+            })
+            .await
+            .map_err(|_| ImportError::VmStopped)?
+        }
+    }
+}
+
+impl ImportArgumentEncoder for AsyncCtx {
+    fn encode_import_arg<T: BeamEncode>(&self, value: &T) -> Result<DetachedTermSlab, ImportError> {
+        self.node.encode_import_arg(value)
+    }
+}
+
+impl PrepareProcessImportHost for AsyncCtx {
+    fn check_process_import_available(&self) -> Result<(), ImportError> {
+        #[cfg(feature = "beam")]
+        {
+            if self.node.core.inner.code_server.is_some() {
+                return Ok(());
+            }
+        }
+        Err(ImportError::Unavailable)
+    }
+}
+
+impl AsyncProcessImportHost for AsyncCtx {
+    fn invoke_process_import(
+        &mut self,
+        registration: &'static BeamImportRegistration,
+        args: Vec<DetachedTermSlab>,
+    ) -> impl Future<Output = Result<ImportReply, ImportError>> + Send + '_ {
+        self.init_gate.mark_ready();
+        async move {
+            #[cfg(not(feature = "beam"))]
+            {
+                let _ = (registration, args);
+                Err(ImportError::Unavailable)
+            }
+            #[cfg(feature = "beam")]
+            {
+                let raw_res: Result<RawWord, CoreApplyError> = self
+                    .inner
+                    .apply_caught(registration.module, registration.function, &args)
+                    .await;
+                let n = &self.node.core.inner;
+                match raw_res {
+                    Ok(raw_w) => {
+                        let slab = encode_to_detached_slab_with_node(
+                            &raw_w,
+                            Arc::clone(&n.atoms),
+                            Some(Arc::clone(&n.resources)),
+                            Some(&n.nodes),
+                            &n.node_atom,
+                            n.creation,
+                        )
+                        .map_err(ImportError::Encode)?;
+                        Ok(ImportReply {
+                            slab,
+                            atoms: Arc::clone(&n.atoms),
+                            resources: Some(Arc::clone(&n.resources)),
+                            nodes: Some(Arc::clone(&n.nodes)),
+                            local_node: n.node_atom.clone(),
+                            creation: n.creation,
+                        })
+                    }
+                    Err(e) => Err(map_eval_to_import_error(
+                        map_core_apply_to_eval_error(
+                            e,
+                            registration.module,
+                            registration.function,
+                            registration.arity,
+                        ),
+                        registration,
+                    )),
+                }
+            }
+        }
+    }
+}
+
+impl ImportArgumentEncoder for ThreadCtx<'_, '_> {
+    fn encode_import_arg<T: BeamEncode>(&self, value: &T) -> Result<DetachedTermSlab, ImportError> {
+        self.node.encode_import_arg(value)
+    }
+}
+
+impl PrepareProcessImportHost for ThreadCtx<'_, '_> {
+    fn check_process_import_available(&self) -> Result<(), ImportError> {
+        #[cfg(feature = "beam")]
+        {
+            if self.node.core.inner.code_server.is_some() {
+                return Ok(());
+            }
+        }
+        Err(ImportError::Unavailable)
+    }
+}
+
+impl BlockingProcessImportHost for ThreadCtx<'_, '_> {
+    fn invoke_process_import(
+        &mut self,
+        registration: &'static BeamImportRegistration,
+        args: Vec<DetachedTermSlab>,
+    ) -> Result<ImportReply, ImportError> {
+        self.init_gate.mark_ready();
+        self.node
+            .invoke_import_blocking(registration, args, Duration::from_secs(30))
+    }
+}
+
+#[cfg(feature = "beam")]
+fn map_eval_to_import_error(
+    err: EvalError,
+    registration: &'static BeamImportRegistration,
+) -> ImportError {
+    match err {
+        EvalError::Unavailable => ImportError::Unavailable,
+        EvalError::VmStopped => ImportError::VmStopped,
+        EvalError::Undef { .. } => ImportError::Undef {
+            module: registration.module.to_owned(),
+            function: registration.function.to_owned(),
+            arity: registration.arity,
+        },
+        EvalError::Timeout => ImportError::Timeout,
+        EvalError::Raised(exc) => ImportError::Raised(exc),
+        EvalError::Encode(e) => ImportError::Encode(e),
+        EvalError::Decode(e) => ImportError::Decode(e),
+    }
+}
+
+// ============================================================================
+// `VmConfig` & `Vm`
+// ============================================================================
+
+/// Configuration for starting an embedded [`Vm`].
+pub struct VmConfig {
+    core: CoreVmConfig,
+    force_native_only: bool,
+    child_commands: Option<ChildCommandPolicy>,
+    #[cfg(feature = "beam")]
+    library_dirs: Vec<std::path::PathBuf>,
+    #[cfg(feature = "beam")]
+    runtime_bundle: Option<RuntimeBundle>,
+    #[cfg(feature = "beam")]
+    app_bundle: Option<ApplicationBundle>,
+}
+
+impl Default for VmConfig {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl VmConfig {
+    /// Creates a default `VmConfig`.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            core: CoreVmConfig::new(),
+            force_native_only: false,
+            child_commands: None,
+            #[cfg(feature = "beam")]
+            library_dirs: Vec::new(),
+            #[cfg(feature = "beam")]
+            runtime_bundle: None,
+            #[cfg(feature = "beam")]
+            app_bundle: None,
+        }
+    }
+
+    /// Sets the local node name (e.g. `"app@127.0.0.1"`).
+    #[must_use]
+    pub fn named_node(mut self, name: impl Into<String>) -> Self {
+        self.core = self.core.node_name(name);
+        self
+    }
+
+    /// Sets the local node name.
+    #[must_use]
+    pub fn node_name(mut self, name: impl Into<String>) -> Self {
+        self.core = self.core.node_name(name);
+        self
+    }
+
+    /// Configures scheduler worker count via [`SchedulerTopology`].
+    #[must_use]
+    pub fn scheduler_topology(mut self, topology: SchedulerTopology) -> Self {
+        self.core = self.core.schedulers(topology.total());
+        self
+    }
+
+    /// Sets the number of scheduler threads directly.
+    #[must_use]
+    pub fn schedulers(mut self, count: usize) -> Self {
+        self.core = self.core.schedulers(count);
+        self
+    }
+
+    /// Sets the OS-thread pool ceiling for [`ProcessSpec::thread`].
+    /// Setting `thread_ceiling(n)` also configures non-blocking permit rejection
+    /// when all `n` permits are occupied.
+    #[must_use]
+    pub fn thread_ceiling(mut self, ceiling: usize) -> Self {
+        self.core = self
+            .core
+            .max_threads(ceiling)
+            .thread_acquire_timeout(Duration::ZERO);
+        self
+    }
+
+    /// Sets the graceful shutdown drain timeout.
+    #[must_use]
+    pub fn drain_timeout(mut self, timeout: Duration) -> Self {
+        self.core = self.core.drain_timeout(timeout);
+        self
+    }
+
+    /// Borrows an application-owned Tokio runtime handle (accepted for uniform host integration).
+    #[must_use]
+    pub fn tokio_handle(self, _handle: tokio::runtime::Handle) -> Self {
+        self
+    }
+
+    /// Configures the VM's isolated [`BeamEnvironment`].
+    #[must_use]
+    pub fn beam_environment(mut self, env: BeamEnvironment) -> Self {
+        self.core = self.core.with_env_store(env.store);
+        self
+    }
+
+    /// Configures child-command shim installation policy.
+    #[must_use]
+    pub fn child_command_policy(mut self, policy: ChildCommandPolicy) -> Self {
+        self.child_commands = Some(policy);
+        self
+    }
+
+    /// Forces pure-Rust `NativeActorPool` execution even when `feature = "beam"` is unified.
+    #[must_use]
+    pub const fn native_only(mut self) -> Self {
+        self.force_native_only = true;
+        self
+    }
+
+    /// Pre-loads raw `.beam` module bytes at startup (`feature = "beam"`).
+    #[cfg(feature = "beam")]
+    #[must_use]
+    pub fn with_beam_bytes(mut self, bytes: impl Into<Vec<u8>>) -> Self {
+        self.core = self.core.with_beam_bytes(bytes);
+        self
+    }
+
+    /// Adds an OTP/Elixir `lib` directory (or `.beam` directory) to the VM code path (`feature = "beam"`).
+    #[cfg(feature = "beam")]
+    #[must_use]
+    pub fn library_dir(mut self, dir: impl AsRef<Path>) -> Self {
+        self.library_dirs.push(dir.as_ref().to_path_buf());
+        self
+    }
+
+    /// Attaches a packed [`RuntimeBundle`] (`feature = "beam"`).
+    #[cfg(feature = "beam")]
+    #[must_use]
+    pub fn runtime_bundle(mut self, bundle: RuntimeBundle) -> Self {
+        self.runtime_bundle = Some(bundle);
+        self
+    }
+
+    /// Attaches a packed [`ApplicationBundle`] (`feature = "beam"`).
+    #[cfg(feature = "beam")]
+    #[must_use]
+    pub fn application_bundle(mut self, bundle: ApplicationBundle) -> Self {
+        self.app_bundle = Some(bundle);
+        self
+    }
+}
+
+/// Owned embedded DREAM virtual machine.
+pub struct Vm {
+    core: Option<CoreVm>,
+    node: Node,
+    _child_cleanup: Option<ChildCommandGuard>,
+}
+
+impl Vm {
+    #[cfg_attr(not(feature = "beam"), allow(unused_mut))]
+    fn start_sync(mut config: VmConfig) -> Result<Self, BootError> {
+        let max_threads = config.core.max_threads_limit();
+        let drain_timeout = config.core.drain_timeout_limit();
+        let mut child_cleanup = None;
+        if let Some(ref policy) = config.child_commands {
+            child_cleanup = install_child_commands(config.core.env_store(), policy, false)
+                .map_err(|e| BootError::Beam(BeamBootError::child_commands(e)))?;
+        }
+
+        #[cfg(feature = "beam")]
+        if !config.force_native_only {
+            let _ = BeamBootStage::ApplicationBoot;
+            let mut cp = CodePath::new();
+            if let Some(rb) = config.runtime_bundle.take() {
+                rb.install(&mut cp);
+            }
+            if let Some(ab) = config.app_bundle.take() {
+                ab.install(&mut cp);
+            }
+            for lib_dir in &config.library_dirs {
+                if lib_dir.join("erlang.beam").is_file()
+                    || std::fs::read_dir(lib_dir).is_ok_and(|mut d| {
+                        d.any(|entry| {
+                            entry.is_ok_and(|e| {
+                                e.path().extension().and_then(|s| s.to_str()) == Some("beam")
+                            })
+                        })
+                    })
+                {
+                    cp.add_pathz(lib_dir.clone());
+                } else if let Ok(entries) = std::fs::read_dir(lib_dir) {
+                    for entry in entries.flatten() {
+                        let ebin = entry.path().join("ebin");
+                        if ebin.is_dir() {
+                            cp.add_pathz(ebin);
+                        }
+                    }
+                    cp.add_pathz(lib_dir.clone());
+                }
+            }
+            config.core = config.core.with_code_path(cp);
+        }
+
+        let core_vm = if config.force_native_only {
+            CoreVm::start_native(config.core)?
+        } else {
+            CoreVm::start(config.core)?
+        };
+        let core_node = core_vm.node().clone();
+        let node = Node {
+            core: core_node,
+            max_threads,
+            shutdown_track: Arc::new(VmShutdownTrack::new(drain_timeout)),
+        };
+        Ok(Self {
+            core: Some(core_vm),
+            node,
+            _child_cleanup: child_cleanup,
+        })
+    }
+
+    /// Starts an embedded [`Vm`] synchronously.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BootError`] if configuration or startup fails.
+    pub fn start_blocking(config: VmConfig) -> Result<Self, BootError> {
+        crate::blocking::run(|| Self::start_sync(config))
+    }
+
+    /// Starts an embedded [`Vm`] asynchronously without blocking a Tokio worker.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BootError`] if configuration or startup fails.
+    pub async fn start(config: VmConfig) -> Result<Self, BootError> {
+        tokio::task::spawn_blocking(move || Self::start_sync(config))
+            .await
+            .map_err(|source| {
+                if source.is_cancelled() {
+                    BootError::HostTaskCancelled { source }
+                } else {
+                    BootError::HostTaskPanicked { source }
+                }
+            })?
+    }
+
+    /// Borrows the cloneable [`Node`] handle for this VM.
+    #[inline]
+    #[must_use]
+    pub const fn node(&self) -> &Node {
+        &self.node
+    }
+
+    fn stop_sync(&mut self, graceful: bool) -> ShutdownOutcome {
+        let sups: Vec<SupervisorHandle> = core::mem::take(
+            &mut *self
+                .node
+                .shutdown_track
+                .top_supervisors
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        let standalone: Vec<RawWord> = core::mem::take(
+            &mut *self
+                .node
+                .shutdown_track
+                .standalone_pids
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+
+        let mut sup_timed_out = false;
+        if graceful {
+            let deadline = Instant::now() + self.node.shutdown_track.drain_timeout;
+            for sup in sups.into_iter().rev() {
+                if !sup.process.is_alive() {
+                    continue;
+                }
+                let rem = deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    sup_timed_out = true;
+                    sup.tracker.brutal_kill_all(&self.node);
+                    let _ = self.node.core.exit_raw(sup.process.raw_pid(), "kill");
+                    continue;
+                }
+                let (tx, rx) = mpsc::sync_channel(1);
+                if sup
+                    .cmd_tx
+                    .send(SupCommand::ShutdownTree { reply: tx })
+                    .is_ok()
+                {
+                    let _ = sup.process.send_blocking(());
+                    if rx.recv_timeout(rem).is_err() {
+                        sup_timed_out = true;
+                        sup.tracker.brutal_kill_all(&self.node);
+                        let _ = self.node.core.exit_raw(sup.process.raw_pid(), "kill");
+                    } else {
+                        let settle = Instant::now() + Duration::from_millis(100);
+                        while sup.process.is_alive() && Instant::now() < settle {
+                            std::thread::sleep(Duration::from_micros(100));
+                        }
+                    }
+                }
+            }
+            for pid in &standalone {
+                if self.node.core.is_alive_raw(*pid) {
+                    let _ = self.node.core.exit_raw(*pid, "shutdown");
+                }
+            }
+            let grace = Instant::now() + Duration::from_millis(15);
+            for pid in &standalone {
+                while self.node.core.is_alive_raw(*pid) && Instant::now() < grace {
+                    std::thread::sleep(Duration::from_micros(250));
+                }
+                if self.node.core.is_alive_raw(*pid) {
+                    let _ = self.node.core.exit_raw(*pid, "kill");
+                }
+            }
+        } else {
+            for sup in sups.into_iter().rev() {
+                sup.tracker.brutal_kill_all(&self.node);
+                let _ = self.node.core.exit_raw(sup.process.raw_pid(), "kill");
+            }
+            for pid in &standalone {
+                if self.node.core.is_alive_raw(*pid) {
+                    let _ = self.node.core.exit_raw(*pid, "kill");
+                }
+            }
+        }
+
+        self._child_cleanup.take();
+        if let Some(core) = self.core.take() {
+            if graceful {
+                let out = core.stop();
+                if sup_timed_out {
+                    ShutdownOutcome::TimedOut
+                } else {
+                    out
+                }
+            } else {
+                drop(core);
+                ShutdownOutcome::TimedOut
+            }
+        } else {
+            ShutdownOutcome::Drained
+        }
+    }
+
+    /// Drains and stops the VM synchronously.
+    pub fn stop_blocking(mut self) -> ShutdownOutcome {
+        crate::blocking::run(|| self.stop_sync(true))
+    }
+
+    /// Drains and stops the VM asynchronously without blocking a Tokio worker.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ShutdownError`] only if the background join task fails.
+    pub async fn stop(mut self) -> Result<ShutdownOutcome, ShutdownError> {
+        tokio::task::spawn_blocking(move || self.stop_sync(true))
+            .await
+            .map_err(ShutdownError)
+    }
+}
+
+impl Drop for Vm {
+    fn drop(&mut self) {
+        if self.core.is_some() {
+            let _ = self.stop_sync(false);
+        }
+    }
+}
+
+// ============================================================================
+// `register_service!` Link-Time Native Child Registration (`feature = "beam"`)
+// ============================================================================
+
+/// Function pointer signature decoding initialization terms for [`CompiledNativeChildRegistration`].
+#[cfg(feature = "beam")]
+pub type PrepareRegisteredServiceFn = fn(
+    &DetachedTermSlab,
+    &dreamvm_core_word::AtomTable,
+    &dreamvm_core_heap::cold_resources::SharedColdResourceTable,
+    &dreamvm_core_word::NodeIdentityTable,
+    &Atom,
+    u32,
+) -> Result<ServiceSpec, CoreDecodeError>;
+
+/// Link-time registration entry created by `dreamvm_native::register_service!`.
+#[cfg(feature = "beam")]
+pub struct CompiledNativeChildRegistration {
+    /// Exact type atom name passed to `dreamvm:spawn_native/2,3`.
+    pub name: &'static str,
+    /// Decodes the init term and builds a [`ServiceSpec`].
+    pub prepare: PrepareRegisteredServiceFn,
+}
+
+#[cfg(feature = "beam")]
+inventory::collect!(CompiledNativeChildRegistration);
+
+/// Helper invoked by `dreamvm_native::register_service!` to decode initialization
+/// arguments through [`BeamDecode`] and produce a [`ServiceSpec`].
+///
+/// # Errors
+///
+/// Returns [`CoreDecodeError`] if the argument term does not match `Init`.
+#[cfg(feature = "beam")]
+pub fn prepare_registered_service<Init, F>(
+    slab: &DetachedTermSlab,
+    atoms: &dreamvm_core_word::AtomTable,
+    resources: &dreamvm_core_heap::cold_resources::SharedColdResourceTable,
+    nodes: &dreamvm_core_word::NodeIdentityTable,
+    local_node: &Atom,
+    creation: u32,
+    constructor: F,
+) -> Result<ServiceSpec, CoreDecodeError>
+where
+    Init: for<'a> BeamDecode<'a>,
+    F: Fn(&Init) -> ServiceSpec,
+{
+    let scratch = TurnByteScratch::new();
+    let init_val = slab.with_turn_read(&[], |read, root| {
+        let dec = TurnDecoder::new(read, atoms, &scratch)
+            .with_local_node(local_node, creation)
+            .with_shared_cold_table(resources)
+            .with_node_table(nodes);
+        Init::decode_beam(&dec, root)
+    })?;
+    Ok(constructor(&init_val))
+}
+
+// ============================================================================
+// Internal Helpers
+// ============================================================================
+
+fn detached_to_slab(det: &DetachedTerm) -> Option<DetachedTermSlab> {
+    let mut temp = RegionOwner::with_capacity(32, 8);
+    let w = det.materialize_into(&mut temp);
+    temp.with_heap_mut(|h| DetachedTermSlab::from_heap(h, w).ok())
+        .and_then(|(opt, _)| opt)
+}
+
+fn copy_slab_onto_owner(owner: &mut RegionOwner, slab: &DetachedTermSlab) -> Option<RawWord> {
+    loop {
+        let saved_top = owner.young_top;
+        let saved_vheap = owner.bin_vheap_young;
+        let saved_gc = owner.needs_gc;
+        let out = owner.with_heap_mut(|h| slab.copy_into_heap(h).ok())?;
+        match out {
+            (Some(w), None) => return Some(w),
+            (_, Some(ov)) => {
+                owner.young_top = saved_top;
+                owner.bin_vheap_young = saved_vheap;
+                owner.needs_gc = saved_gc;
+                let needed = owner
+                    .young
+                    .len()
+                    .saturating_sub(saved_top)
+                    .saturating_add(ov.words.len())
+                    .saturating_add(64);
+                ensure_proc_vec_space(&mut owner.young, saved_top, needed);
+            }
+            (None, None) => return None,
+        }
+    }
+}
+
+fn extract_ref_or_alias<'turn>(
+    read: &dreamvm_core_heap::TurnRead<'_, 'turn>,
+    bw: dreamvm_core_word::BrandWord<'turn>,
+    alias_atom: Option<u32>,
+) -> Option<u64> {
+    let raw = bw.raw();
+    if raw.tag() == TAG_BOXED {
+        let rs = read.space_slice(raw.0);
+        let ri = raw.ptr_index();
+        if rs
+            .get(ri)
+            .is_some_and(|h| (h.0 & HDR_SUBTAG_MASK) == HDR_LOCAL_REF)
+        {
+            return rs.get(ri + 1).map(|w| w.0);
+        }
+    } else if raw.tag() == dreamvm_core_word::TAG_CONS
+        && let Some(a_atom) = alias_atom
+        && let Some((head, tail)) = read.as_cons(bw)
+        && head.as_atom() == Some(a_atom)
+    {
+        let candidate = if tail.raw().tag() == dreamvm_core_word::TAG_CONS {
+            read.as_cons(tail).map(|(h2, _)| h2).unwrap_or(tail)
+        } else {
+            tail
+        };
+        if candidate.raw().tag() == TAG_BOXED {
+            let rs = read.space_slice(candidate.raw().0);
+            let ri = candidate.raw().ptr_index();
+            if rs
+                .get(ri)
+                .is_some_and(|h| (h.0 & HDR_SUBTAG_MASK) == HDR_LOCAL_REF)
+            {
+                return rs.get(ri + 1).map(|w| w.0);
+            }
+        }
+    }
+    None
+}

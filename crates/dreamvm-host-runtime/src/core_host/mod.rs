@@ -1,3 +1,5 @@
+#![allow(clippy::missing_errors_doc, clippy::missing_panics_doc)]
+
 //! Next-generation polyglot Rust SDK runtime, process homes, and OTP host
 //! drivers built directly on `dreamvm-core-{word,heap,bif,actor}`,
 //! `dreamvm-core-{code,exec}` (`feature = "beam"`), `dreamvm_nif::core_codec`,

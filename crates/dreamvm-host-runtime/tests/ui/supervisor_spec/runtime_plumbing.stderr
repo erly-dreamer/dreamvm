@@ -14,10 +14,10 @@ error[E0599]: no method named `spec` found for reference `&dreamvm_host_runtime:
   --> tests/ui/supervisor_spec/runtime_plumbing.rs:10:19
    |
 10 |     let _ = child.spec();
-   |                   ^^^^ private field, not a method
+   |                   ^^^^ method not found in `&dreamvm_host_runtime::Child`
 
 error[E0599]: no method named `id` found for struct `dreamvm_host_runtime::Child` in the current scope
   --> tests/ui/supervisor_spec/runtime_plumbing.rs:14:19
    |
 14 |     let _ = child.id(Atom::known("replacement"));
-   |                   ^^ method not found in `dreamvm_host_runtime::Child`
+   |                   ^^ private field, not a method

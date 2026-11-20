@@ -5,19 +5,19 @@ error[E0599]: no associated function or constant named `beam` found for struct `
   |                    ^^^^ associated function or constant not found in `dreamvm_host_runtime::Child`
   |
 note: if you're trying to build a new `dreamvm_host_runtime::Child` consider using one of the following associated functions:
-      dreamvm_host_runtime::Child::service
       dreamvm_host_runtime::Child::process
+      dreamvm_host_runtime::Child::service
       dreamvm_host_runtime::Child::supervisor
- --> src/supervisor_spec.rs
+ --> src/sdk.rs
   |
-  |       pub fn service(id: Atom, spec: ServiceSpec) -> Self {
-  |       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-...
-  | /     pub fn process<H, F>(id: Atom, make_spec: F) -> Self
+  | /     pub fn process<H, F>(id: Atom, mut factory: F) -> Self
   | |     where
   | |         H: ProcessHome,
-  | |         F: Fn() -> ProcessSpec<H> + Send + Sync + 'static,
-  | |__________________________________________________________^
+  | |         F: FnMut() -> ProcessSpec<H> + Send + 'static,
+  | |______________________________________________________^
+...
+  |       pub fn service(id: Atom, spec: ServiceSpec) -> Self {
+  |       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 ...
   |       pub fn supervisor(id: Atom, spec: SupervisorSpec) -> Self {
   |       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

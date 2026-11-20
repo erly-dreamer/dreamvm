@@ -11,11 +11,16 @@
 ///
 /// DREAM scheduler slots and fibers cannot use this escape hatch: their VM
 /// would need the same thread to make progress on the operation being awaited.
+///
+/// # Panics
+///
+/// Panics if called from a DREAM scheduler thread or inside a parked fiber step,
+/// or if called directly on a single-threaded Tokio current-thread runtime.
 #[doc(hidden)]
 #[track_caller]
 pub fn run<R>(operation: impl FnOnce() -> R) -> R {
     assert!(
-        dreamvm_node_substrate::current_native_callback_handle().is_none()
+        !dreamvm_core_bif::scheduler_thread::is_scheduler_thread()
             && !dreamvm_fiber::channel::is_installed(),
         "a blocking DREAM API cannot run on a DREAM scheduler or fiber; use its async or fiber counterpart"
     );
@@ -83,60 +88,21 @@ mod tests {
     }
 
     #[test]
-    fn explicit_multi_thread_blocking_region_is_allowed() {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .enable_all()
-            .build()
-            .expect("build multi-thread runtime");
-
-        runtime.block_on(async {
-            assert_eq!(tokio::task::block_in_place(|| run(|| 42)), 42);
-        });
-    }
-
-    #[test]
-    fn scoped_scheduler_fiber_is_rejected() {
-        dreamvm_fiber::channel::install_scoped(
-            dreamvm_fiber::Resume::Start,
-            dreamvm_messaging::ReplyScope::from_domain(dreamvm_term::VmIdentityDomain::new()),
-        );
+    fn scheduler_fiber_is_rejected() {
+        dreamvm_fiber::channel::install(dreamvm_fiber::FiberResume::Start);
         let outcome = std::panic::catch_unwind(|| run(|| 42));
-        dreamvm_fiber::channel::take_down();
+        let _ = dreamvm_fiber::channel::take_down();
 
         let message = panic_message(outcome.expect_err("a fiber must park instead of blocking"));
         assert!(message.contains("DREAM scheduler or fiber"), "{message}");
     }
 
     #[test]
-    fn unscoped_scheduler_fiber_is_rejected() {
-        dreamvm_fiber::channel::install(dreamvm_fiber::Resume::Start);
-        let outcome = std::panic::catch_unwind(|| run(|| 42));
-        dreamvm_fiber::channel::take_down();
-
-        let message = panic_message(outcome.expect_err("a fiber must park instead of blocking"));
-        assert!(message.contains("DREAM scheduler or fiber"), "{message}");
-    }
-
-    #[test]
-    fn scheduler_slot_is_rejected_before_the_operation_runs() {
-        use std::sync::Arc;
-        use std::sync::atomic::AtomicU64;
-
-        let (host_op_tx, _host_op_rx) = std::sync::mpsc::channel();
-        let handle = dreamvm_node_substrate::NativeCallbackHandle::new(
-            dreamvm_node_substrate::HostOpSender::without_wake_in_domain(
-                host_op_tx,
-                dreamvm_term::VmIdentityDomain::new(),
-            ),
-            Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
-            Arc::new(AtomicU64::new(0)),
-        );
-        dreamvm_node_substrate::set_current_native_callback_handle(handle);
+    fn scheduler_thread_is_rejected_before_the_operation_runs() {
         let ran = std::cell::Cell::new(false);
-        let outcome =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(|| ran.set(true))));
-        dreamvm_node_substrate::clear_current_native_callback_handle();
+        let outcome = dreamvm_core_bif::scheduler_thread::with_scheduler_thread(|| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(|| ran.set(true))))
+        });
 
         assert!(!ran.get(), "the scheduler operation must not begin");
         let message = panic_message(outcome.expect_err("a scheduler slot must not block"));
