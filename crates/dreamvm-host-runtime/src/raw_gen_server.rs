@@ -524,14 +524,14 @@ impl Context<'_> {
     pub fn monitor(&mut self, target: &Pid) -> Result<Ref, EffectError> {
         let inner = self.inner()?;
         let Some(target_raw) =
-            erly_pid_to_local_raw_word(target, inner.node_atom.as_str(), inner.creation)
+            erly_pid_to_local_raw_word(target, inner.node_atom.as_str(), inner.creation())
         else {
             return Err(EffectError::RemoteUnsupported);
         };
         let monitor_ref = alloc_kernel_ref_id();
         let ids = [monitor_ref as u32, (monitor_ref >> 32) as u32, 0];
-        let erly_ref =
-            Ref::new(inner.node_atom.clone(), inner.creation, &ids).expect("three-word reference");
+        let erly_ref = Ref::new(inner.node_atom.clone(), inner.creation(), &ids)
+            .expect("three-word reference");
         self.monitors.insert(monitor_ref, target_raw);
         if !inner.dir.send_signal(
             target_raw,
@@ -590,7 +590,7 @@ impl ImportArgumentEncoder for Context<'_> {
             Some(Arc::clone(&n.resources)),
             Some(&n.nodes),
             &n.node_atom,
-            n.creation,
+            n.creation(),
         )
     }
 }
@@ -1076,8 +1076,11 @@ impl<G: GenServer, H: HibernationMode<G::State>> RawGenServerHome<G, H> {
     }
 
     fn is_parent(&self, pid: &Pid) -> bool {
-        erly_pid_to_local_raw_word(pid, self.inner().node_atom.as_str(), self.inner().creation)
-            == Some(self.parent)
+        erly_pid_to_local_raw_word(
+            pid,
+            self.inner().node_atom.as_str(),
+            self.inner().creation(),
+        ) == Some(self.parent)
             && self.parent != self.raw_pid
     }
 
@@ -1408,7 +1411,7 @@ fn import_reply(
                 resources: Some(Arc::clone(&inner.resources)),
                 nodes: Some(Arc::clone(&inner.nodes)),
                 local_node: inner.node_atom.clone(),
-                creation: inner.creation,
+                creation: inner.creation(),
             })
         }
         BoundaryOutcome::Caught { class, reason } => {
@@ -1455,7 +1458,7 @@ impl CallFrom {
         } else {
             match term_from_heap(heap, inner, self.client) {
                 Ok(EtfTerm::Pid(ref pid)) => pid.clone(),
-                _ => Pid::new(inner.node_atom.clone(), 0, 0, inner.creation),
+                _ => Pid::new(inner.node_atom.clone(), 0, 0, inner.creation()),
             }
         };
         ReplyTo {
@@ -1541,7 +1544,7 @@ fn reply_alias<'turn>(
 // ============================================================================
 
 fn vm_identity(inner: &CoreNodeInner) -> VmIdentity {
-    VmIdentity::new(&inner.atoms, inner.node_atom.as_str(), inner.creation)
+    VmIdentity::new(&inner.atoms, inner.node_atom.as_str(), inner.creation())
 }
 
 pub(crate) fn term_from_heap(
@@ -1643,7 +1646,7 @@ pub(crate) fn owned_term(
                 Some(Arc::clone(&inner.resources)),
                 Some(Arc::clone(&inner.nodes)),
                 inner.node_atom.clone(),
-                inner.creation,
+                inner.creation(),
             )
         },
     )

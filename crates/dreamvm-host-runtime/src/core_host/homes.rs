@@ -8,7 +8,7 @@ use core::task::{Context, Poll};
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -481,7 +481,7 @@ pub(crate) struct HostTimerService {
     atoms: Arc<AtomTable>,
     dir: Arc<PidSlotDirectory>,
     local_node: Atom,
-    creation: u32,
+    creation: Arc<AtomicU32>,
     state: Mutex<HostTimerInner>,
     cvar: Condvar,
     worker: Mutex<Option<JoinHandle<()>>>,
@@ -492,7 +492,7 @@ impl HostTimerService {
         atoms: Arc<AtomTable>,
         dir: Arc<PidSlotDirectory>,
         local_node: Atom,
-        creation: u32,
+        creation: Arc<AtomicU32>,
     ) -> Arc<Self> {
         Arc::new(Self {
             atoms,
@@ -513,8 +513,11 @@ impl HostTimerService {
         match dest {
             FiberDest::RawPid(raw) => self.dir.is_alive(*raw).then_some(*raw),
             FiberDest::Pid(epid) => {
-                let raw =
-                    erly_pid_to_local_raw_word(epid, self.local_node.as_str(), self.creation)?;
+                let raw = erly_pid_to_local_raw_word(
+                    epid,
+                    self.local_node.as_str(),
+                    self.creation.load(Ordering::Acquire),
+                )?;
                 self.dir.is_alive(raw).then_some(raw)
             }
             FiberDest::Named(name) => {
@@ -624,8 +627,12 @@ impl HostTimerService {
         let ref_id = alloc_kernel_ref_id();
         let low = ref_id as u32;
         let mid = (ref_id >> 32) as u32;
-        let timer_ref = ErlRef::new(self.local_node.clone(), self.creation, &[low, mid, 0])
-            .expect("3-word ErlRef");
+        let timer_ref = ErlRef::new(
+            self.local_node.clone(),
+            self.creation.load(Ordering::Acquire),
+            &[low, mid, 0],
+        )
+        .expect("3-word ErlRef");
         let ms = duration_to_ms_ceil(delay);
         let deadline = Instant::now() + Duration::from_millis(ms);
 
@@ -687,8 +694,12 @@ impl FiberTimerProvider for HostTimerService {
         let ref_id = alloc_kernel_ref_id();
         let low = ref_id as u32;
         let mid = (ref_id >> 32) as u32;
-        let timer_ref = ErlRef::new(self.local_node.clone(), self.creation, &[low, mid, 0])
-            .expect("3-word ErlRef");
+        let timer_ref = ErlRef::new(
+            self.local_node.clone(),
+            self.creation.load(Ordering::Acquire),
+            &[low, mid, 0],
+        )
+        .expect("3-word ErlRef");
         let ms = duration_to_ms_ceil(delay);
         let deadline = Instant::now() + Duration::from_millis(ms);
         let mut g = self
@@ -751,7 +762,8 @@ impl FiberTimerProvider for HostTimerService {
 pub(crate) struct CoreNodeInner {
     pub(crate) node_atom: Atom,
     pub(crate) node_name_obj: NodeName,
-    pub(crate) creation: u32,
+    /// Incarnation number; a distribution node can adopt EPMD's after boot.
+    pub(crate) creation_cell: Arc<AtomicU32>,
     pub(crate) atoms: Arc<AtomTable>,
     pub(crate) nodes: Arc<NodeIdentityTable>,
     pub(crate) dir: Arc<PidSlotDirectory>,
@@ -782,11 +794,18 @@ pub(crate) struct CoreNodeInner {
 }
 
 impl CoreNodeInner {
+    /// The local node's incarnation number.
+    #[inline]
+    pub(crate) fn creation(&self) -> u32 {
+        self.creation_cell.load(Ordering::Acquire)
+    }
+
     pub(crate) fn resolve_dest(&self, dest: &CoreDest) -> Option<RawWord> {
         match dest {
             CoreDest::RawPid(raw) => self.dir.is_alive(*raw).then_some(*raw),
             CoreDest::Pid(epid) => {
-                let raw = erly_pid_to_local_raw_word(epid, self.node_atom.as_str(), self.creation)?;
+                let raw =
+                    erly_pid_to_local_raw_word(epid, self.node_atom.as_str(), self.creation())?;
                 self.dir.is_alive(raw).then_some(raw)
             }
             CoreDest::Named(name) => {
@@ -964,15 +983,15 @@ impl CoreNodeInner {
                     Some(Arc::clone(&self.resources)),
                     Some(Arc::clone(&self.nodes)),
                     self.node_atom.clone(),
-                    self.creation,
+                    self.creation(),
                 )
             },
         )
     }
 
     pub(crate) fn raw_to_erly_pid(&self, raw: RawWord) -> ErlPid {
-        local_raw_word_to_erly_pid(raw, &self.node_atom, self.creation)
-            .unwrap_or_else(|_| ErlPid::new(self.node_atom.clone(), 0, 0, self.creation))
+        local_raw_word_to_erly_pid(raw, &self.node_atom, self.creation())
+            .unwrap_or_else(|_| ErlPid::new(self.node_atom.clone(), 0, 0, self.creation()))
     }
 
     fn atom_name(&self, atom_id: u32) -> Option<String> {
@@ -1902,7 +1921,7 @@ impl StackfulFiberDriver {
                 let raw = erly_pid_to_local_raw_word(
                     epid,
                     self.inner.node_atom.as_str(),
-                    self.inner.creation,
+                    self.inner.creation(),
                 )?;
                 self.inner.dir.is_alive(raw).then_some(raw)
             }
@@ -1996,7 +2015,7 @@ impl FiberCoroutine for StackfulFiberDriver {
                 resources: Arc::clone(&self.inner.resources),
                 nodes: Arc::clone(&self.inner.nodes),
                 local_node: self.inner.node_atom.clone(),
-                creation: self.inner.creation,
+                creation: self.inner.creation(),
                 beam_enabled,
                 timers: Some(Arc::clone(&self.inner.timers) as Arc<dyn FiberTimerProvider>),
             });
@@ -2400,7 +2419,7 @@ impl FiberCoroutine for StackfulFiberDriver {
                                     erly_pid_to_local_raw_word(
                                         &to.client_pid,
                                         self.inner.node_atom.as_str(),
-                                        self.inner.creation,
+                                        self.inner.creation(),
                                     )
                                 };
                                 match target_raw {
@@ -2531,7 +2550,7 @@ impl FiberCoroutine for StackfulFiberDriver {
                         let mid = (mon_ref >> 32) as u32;
                         let erly_ref = ErlRef::new(
                             self.inner.node_atom.clone(),
-                            self.inner.creation,
+                            self.inner.creation(),
                             &[low, mid, 0],
                         )
                         .expect("3-word ErlRef");
@@ -3090,7 +3109,7 @@ impl std::fmt::Debug for CoreNode {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CoreNode")
             .field("name", &self.inner.node_name_obj)
-            .field("creation", &self.inner.creation)
+            .field("creation", &self.inner.creation())
             .finish()
     }
 }
@@ -4281,10 +4300,24 @@ pub(crate) struct HostBeamSubsystems {
     rustler_lease: Option<Arc<dyn CoreVmRustlerLease>>,
     atoms: Arc<AtomTable>,
     resources: SharedColdResourceTable,
+    /// An upper layer's hooks, such as distribution, consulted after these.
+    external: std::sync::RwLock<Option<Arc<dyn dreamvm_core_actor::CoreSubsystemHooks>>>,
 }
 
 #[cfg(feature = "beam")]
 impl HostBeamSubsystems {
+    fn with_ext<R>(
+        &self,
+        default: R,
+        f: impl FnOnce(&dyn dreamvm_core_actor::CoreSubsystemHooks) -> R,
+    ) -> R {
+        let guard = self.external.read().unwrap_or_else(|e| e.into_inner());
+        match guard.as_deref() {
+            Some(ext) => f(ext),
+            None => default,
+        }
+    }
+
     fn close_all_on_vm_stop(&self, dir: &PidSlotDirectory) {
         for raw in dir.all_live_pids() {
             let _ = self.ets_registry.notify_owner_exit(raw);
@@ -4321,21 +4354,23 @@ impl HostBeamSubsystems {
 
 #[cfg(feature = "beam")]
 impl dreamvm_core_actor::CoreSubsystemHooks for HostBeamSubsystems {
-    fn on_scheduler_thread_start(&self, _sched_id: u16) {
+    fn on_scheduler_thread_start(&self, sched_id: u16) {
         dreamvm_bif_file::core_file::set_thread_core_file_registry(Some(Arc::clone(
             &self.file_registry,
         )));
         dreamvm_bif_inet::core_inet::set_thread_core_socket_registry(Some(Arc::clone(
             &self.socket_registry,
         )));
+        self.with_ext((), |ext| ext.on_scheduler_thread_start(sched_id));
     }
 
-    fn on_scheduler_thread_stop(&self, _sched_id: u16) {
+    fn on_scheduler_thread_stop(&self, sched_id: u16) {
+        self.with_ext((), |ext| ext.on_scheduler_thread_stop(sched_id));
         dreamvm_bif_file::core_file::set_thread_core_file_registry(None);
         dreamvm_bif_inet::core_inet::set_thread_core_socket_registry(None);
     }
 
-    fn on_actor_exit(&self, dead_pid: RawWord, reason_atom: u32, _reason: &DetachedTerm) {
+    fn on_actor_exit(&self, dead_pid: RawWord, reason_atom: u32, reason: &DetachedTerm) {
         let _ = self.ets_registry.notify_owner_exit(dead_pid);
         let _ = self.file_registry.on_process_exit(dead_pid);
         let _ = self.socket_registry.on_process_exit(dead_pid);
@@ -4345,6 +4380,7 @@ impl dreamvm_core_actor::CoreSubsystemHooks for HostBeamSubsystems {
         }
         let _ =
             dreamvm_resources::core_resource::drain_shared_cold_finalizers_caught(&self.resources);
+        self.with_ext((), |ext| ext.on_actor_exit(dead_pid, reason_atom, reason));
     }
 
     fn open_port(
@@ -4610,6 +4646,271 @@ impl dreamvm_core_actor::CoreSubsystemHooks for HostBeamSubsystems {
         };
         let _ = self.socket_registry.demonitor_socket(id, mon_ref_id);
     }
+
+    fn dist_is_alive(&self) -> bool {
+        self.with_ext(false, |ext| ext.dist_is_alive())
+    }
+
+    fn dist_longnames(&self) -> Option<bool> {
+        self.with_ext(None, |ext| ext.dist_longnames())
+    }
+
+    fn dist_get_net_ticktime(&self) -> u64 {
+        self.with_ext(60, |ext| ext.dist_get_net_ticktime())
+    }
+
+    fn dist_set_net_ticktime(&self, secs: u64) -> &'static str {
+        self.with_ext("ignored", |ext| ext.dist_set_net_ticktime(secs))
+    }
+
+    fn dist_nodes(
+        &self,
+        filter_words: Option<&[RawWord]>,
+        atoms: &AtomTable,
+    ) -> Result<Vec<u32>, u32> {
+        self.with_ext(Ok(Vec::new()), |ext| ext.dist_nodes(filter_words, atoms))
+    }
+
+    fn dist_connect_node(&self, node_atom: u32, atoms: &AtomTable) -> Result<u32, u32> {
+        self.with_ext(Ok(atoms.intern("ignored")), |ext| {
+            ext.dist_connect_node(node_atom, atoms)
+        })
+    }
+
+    fn dist_disconnect_node(&self, node_atom: u32, atoms: &AtomTable) -> Result<u32, u32> {
+        self.with_ext(Ok(atoms.intern("ignored")), |ext| {
+            ext.dist_disconnect_node(node_atom, atoms)
+        })
+    }
+
+    fn dist_monitor_nodes(
+        &self,
+        caller_pid: RawWord,
+        flag: bool,
+        opts: &[RawWord],
+        heap: &RegionOwner,
+        atoms: &AtomTable,
+    ) -> Result<(), u32> {
+        self.with_ext(Ok(()), |ext| {
+            ext.dist_monitor_nodes(caller_pid, flag, opts, heap, atoms)
+        })
+    }
+
+    fn dist_monitor_node(
+        &self,
+        caller_pid: RawWord,
+        node_atom: u32,
+        flag: bool,
+        atoms: &AtomTable,
+    ) -> Result<(), u32> {
+        self.with_ext(
+            dreamvm_core_actor::monitor_node_when_not_alive(node_atom, atoms),
+            |ext| ext.dist_monitor_node(caller_pid, node_atom, flag, atoms),
+        )
+    }
+
+    fn dist_monitor_node_opts(
+        &self,
+        caller_pid: RawWord,
+        node_atom: u32,
+        flag: bool,
+        allow_passive_connect: bool,
+        atoms: &AtomTable,
+    ) -> Result<(), u32> {
+        self.with_ext(
+            dreamvm_core_actor::monitor_node_when_not_alive(node_atom, atoms),
+            |ext| {
+                ext.dist_monitor_node_opts(
+                    caller_pid,
+                    node_atom,
+                    flag,
+                    allow_passive_connect,
+                    atoms,
+                )
+            },
+        )
+    }
+
+    fn dist_send_remote_pid(
+        &self,
+        caller_pid: RawWord,
+        remote_pid_word: RawWord,
+        msg_word: RawWord,
+        noconnect: bool,
+        nosuspend: bool,
+        heap: &mut RegionOwner,
+        atoms: &AtomTable,
+    ) -> Result<&'static str, u32> {
+        let guard = self.external.read().unwrap_or_else(|e| e.into_inner());
+        match guard.as_deref() {
+            Some(ext) => ext.dist_send_remote_pid(
+                caller_pid,
+                remote_pid_word,
+                msg_word,
+                noconnect,
+                nosuspend,
+                heap,
+                atoms,
+            ),
+            None => Ok("ok"),
+        }
+    }
+
+    fn dist_send_remote_alias(
+        &self,
+        caller_pid: RawWord,
+        remote_alias_ref_word: RawWord,
+        msg_word: RawWord,
+        noconnect: bool,
+        nosuspend: bool,
+        heap: &mut RegionOwner,
+        atoms: &AtomTable,
+    ) -> Result<&'static str, u32> {
+        let guard = self.external.read().unwrap_or_else(|e| e.into_inner());
+        match guard.as_deref() {
+            Some(ext) => ext.dist_send_remote_alias(
+                caller_pid,
+                remote_alias_ref_word,
+                msg_word,
+                noconnect,
+                nosuspend,
+                heap,
+                atoms,
+            ),
+            None => Ok("ok"),
+        }
+    }
+
+    fn dist_send_remote_reg(
+        &self,
+        caller_pid: RawWord,
+        reg_atom: u32,
+        node_atom: u32,
+        msg_word: RawWord,
+        noconnect: bool,
+        nosuspend: bool,
+        heap: &mut RegionOwner,
+        atoms: &AtomTable,
+    ) -> Result<&'static str, u32> {
+        let guard = self.external.read().unwrap_or_else(|e| e.into_inner());
+        match guard.as_deref() {
+            Some(ext) => ext.dist_send_remote_reg(
+                caller_pid, reg_atom, node_atom, msg_word, noconnect, nosuspend, heap, atoms,
+            ),
+            None => Ok("ok"),
+        }
+    }
+
+    fn dist_link_remote(
+        &self,
+        caller_pid: RawWord,
+        remote_pid_word: RawWord,
+        trap_exit: bool,
+        heap: &mut RegionOwner,
+        atoms: &AtomTable,
+    ) -> Result<(), u32> {
+        let guard = self.external.read().unwrap_or_else(|e| e.into_inner());
+        match guard.as_deref() {
+            Some(ext) => ext.dist_link_remote(caller_pid, remote_pid_word, trap_exit, heap, atoms),
+            None => Ok(()),
+        }
+    }
+
+    fn dist_unlink_remote(
+        &self,
+        caller_pid: RawWord,
+        remote_pid_word: RawWord,
+        heap: &RegionOwner,
+        atoms: &AtomTable,
+    ) -> Result<(), u32> {
+        self.with_ext(Ok(()), |ext| {
+            ext.dist_unlink_remote(caller_pid, remote_pid_word, heap, atoms)
+        })
+    }
+
+    fn dist_monitor_remote(
+        &self,
+        caller_pid: RawWord,
+        target_word: RawWord,
+        mon_ref_id: u64,
+        heap: &mut RegionOwner,
+        atoms: &AtomTable,
+    ) -> Result<(), u32> {
+        let guard = self.external.read().unwrap_or_else(|e| e.into_inner());
+        match guard.as_deref() {
+            Some(ext) => ext.dist_monitor_remote(caller_pid, target_word, mon_ref_id, heap, atoms),
+            None => Ok(()),
+        }
+    }
+
+    fn dist_demonitor_remote(&self, caller_pid: RawWord, mon_ref_id: u64) {
+        self.with_ext((), |ext| ext.dist_demonitor_remote(caller_pid, mon_ref_id));
+    }
+
+    fn dist_exit_remote(
+        &self,
+        caller_pid: RawWord,
+        remote_pid_word: RawWord,
+        reason_word: RawWord,
+        heap: &mut RegionOwner,
+        atoms: &AtomTable,
+    ) -> Result<(), u32> {
+        let guard = self.external.read().unwrap_or_else(|e| e.into_inner());
+        match guard.as_deref() {
+            Some(ext) => {
+                ext.dist_exit_remote(caller_pid, remote_pid_word, reason_word, heap, atoms)
+            }
+            None => Ok(()),
+        }
+    }
+
+    fn dist_get_cookie(&self, peer_node_atom: Option<u32>, atoms: &AtomTable) -> Result<u32, u32> {
+        self.with_ext(Ok(atoms.intern("nocookie")), |ext| {
+            ext.dist_get_cookie(peer_node_atom, atoms)
+        })
+    }
+
+    fn dist_set_cookie(
+        &self,
+        peer_node_atom: Option<u32>,
+        cookie_atom: u32,
+        atoms: &AtomTable,
+    ) -> Result<(), u32> {
+        self.with_ext(Err(atoms.intern("distribution_not_started")), |ext| {
+            ext.dist_set_cookie(peer_node_atom, cookie_atom, atoms)
+        })
+    }
+
+    fn dist_spawn_request(
+        &self,
+        caller_pid: RawWord,
+        group_leader: RawWord,
+        node_atom: u32,
+        mod_atom: u32,
+        fun_atom: u32,
+        arg_list_word: RawWord,
+        opts_list_word: RawWord,
+        is_spawn_opt: bool,
+        heap: &mut RegionOwner,
+        atoms: &AtomTable,
+    ) -> Result<(u64, bool), u32> {
+        let guard = self.external.read().unwrap_or_else(|e| e.into_inner());
+        match guard.as_deref() {
+            Some(ext) => ext.dist_spawn_request(
+                caller_pid,
+                group_leader,
+                node_atom,
+                mod_atom,
+                fun_atom,
+                arg_list_word,
+                opts_list_word,
+                is_spawn_opt,
+                heap,
+                atoms,
+            ),
+            None => Err(dreamvm_core_word::ATOM_BADARG),
+        }
+    }
 }
 
 /// Shared state of a BEAM VM that [`CoreVm::attach`] hosts Rust processes on.
@@ -4684,6 +4985,15 @@ impl CoreVm {
 
             let mut cs = CodeServer::new();
             cs.printable_range_unicode.store(true, Ordering::Release);
+            // BEAM code reads the node's identity from the code server; an
+            // unnamed VM keeps OTP's `nonode@nohost` with creation 0.
+            if node_atom.as_str() != "nonode@nohost" {
+                cs.set_local_vm_identity(dreamvm_core_heap::etf_wire::VmIdentity::new(
+                    &atoms,
+                    node_atom.as_str(),
+                    config.creation,
+                ));
+            }
             let cp = Arc::new(std::sync::RwLock::new(config.code_path.unwrap_or_default()));
             let initial_dirs: Vec<String> = cp
                 .read()
@@ -4943,6 +5253,7 @@ impl CoreVm {
                 rustler_lease: lease.clone(),
                 atoms: Arc::clone(&atoms),
                 resources: (*shared_resources).clone(),
+                external: std::sync::RwLock::new(None),
             });
             dir.set_subsystems(Some(
                 Arc::clone(&subsystems) as Arc<dyn dreamvm_core_actor::CoreSubsystemHooks>
@@ -4979,16 +5290,17 @@ impl CoreVm {
             )
         };
 
+        let creation_cell = Arc::new(AtomicU32::new(config.creation));
         let timers = HostTimerService::new(
             Arc::clone(&atoms),
             Arc::clone(&dir),
             node_atom.clone(),
-            config.creation,
+            Arc::clone(&creation_cell),
         );
         let inner = Arc::new(CoreNodeInner {
             node_atom,
             node_name_obj,
-            creation: config.creation,
+            creation_cell,
             atoms,
             nodes,
             dir,
@@ -5046,16 +5358,17 @@ impl CoreVm {
         );
         pool.dir.set_process_limit(config.process_limit);
         let dir = Arc::clone(&pool.dir);
+        let creation_cell = Arc::new(AtomicU32::new(config.creation));
         let timers = HostTimerService::new(
             Arc::clone(&atoms),
             Arc::clone(&dir),
             node_atom.clone(),
-            config.creation,
+            Arc::clone(&creation_cell),
         );
         let inner = Arc::new(CoreNodeInner {
             node_atom,
             node_name_obj,
-            creation: config.creation,
+            creation_cell,
             atoms,
             nodes,
             dir,
@@ -5104,16 +5417,17 @@ impl CoreVm {
             .map_err(|_| CoreBootError::InvalidNodeName(vm.node_name.clone()))?;
         let node_name_obj = NodeName::from_atom(node_atom.clone())
             .map_err(|_| CoreBootError::InvalidNodeName(vm.node_name.clone()))?;
+        let creation_cell = Arc::new(AtomicU32::new(vm.creation));
         let timers = HostTimerService::new(
             Arc::clone(&vm.atoms),
             Arc::clone(&vm.dir),
             node_atom.clone(),
-            vm.creation,
+            Arc::clone(&creation_cell),
         );
         let inner = Arc::new(CoreNodeInner {
             node_atom,
             node_name_obj,
-            creation: vm.creation,
+            creation_cell,
             atoms: vm.atoms,
             nodes: vm.nodes,
             dir: vm.dir,
@@ -5147,6 +5461,67 @@ impl CoreVm {
     #[must_use]
     pub const fn node(&self) -> &CoreNode {
         &self.node
+    }
+
+    /// The process directory this VM's schedulers and Rust homes share.
+    #[cfg(feature = "beam")]
+    #[must_use]
+    pub fn dir(&self) -> &Arc<PidSlotDirectory> {
+        &self.node.inner.dir
+    }
+
+    /// The VM's atom table.
+    #[cfg(feature = "beam")]
+    #[must_use]
+    pub fn atoms(&self) -> &Arc<AtomTable> {
+        &self.node.inner.atoms
+    }
+
+    /// The VM's table of remote node identities.
+    #[cfg(feature = "beam")]
+    #[must_use]
+    pub fn nodes(&self) -> &Arc<NodeIdentityTable> {
+        &self.node.inner.nodes
+    }
+
+    /// Adopts the incarnation number a distribution node registered under.
+    ///
+    /// EPMD assigns the creation when the node starts listening, after the VM
+    /// has booted with its name. Pids, ports, and references this VM creates
+    /// afterwards carry the new creation, from Rust and BEAM code alike, as a
+    /// node that goes alive with `net_kernel:start/2` does.
+    #[cfg(feature = "beam")]
+    pub fn adopt_creation(&self, creation: u32) {
+        let inner = &self.node.inner;
+        inner.creation_cell.store(creation, Ordering::Release);
+        if let Some(cs) = &inner.code_server {
+            cs.set_local_vm_identity(dreamvm_core_heap::etf_wire::VmIdentity::new(
+                &inner.atoms,
+                inner.node_atom.as_str(),
+                creation,
+            ));
+        }
+    }
+
+    /// Installs or clears an upper layer's subsystem hooks, such as a
+    /// distribution node's remote send, link, and monitor routing.
+    ///
+    /// These run after the VM's own ETS, file, socket, and port hooks. A VM
+    /// attached to another runtime's schedulers has no hooks of its own and
+    /// ignores this.
+    #[cfg(feature = "beam")]
+    pub fn set_external_subsystem_hooks(
+        &self,
+        hooks: Option<Arc<dyn dreamvm_core_actor::CoreSubsystemHooks>>,
+    ) {
+        let inner = &self.node.inner;
+        if let Some(subsystems) = &inner.subsystems {
+            *subsystems
+                .external
+                .write()
+                .unwrap_or_else(|e| e.into_inner()) = hooks;
+            inner.dir.bump_subsystems_epoch();
+        }
     }
 
     /// Performs a bounded graceful drain and joins all scheduler and `ThreadHome` threads.

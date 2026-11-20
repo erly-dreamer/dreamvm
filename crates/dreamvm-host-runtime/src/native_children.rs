@@ -321,7 +321,7 @@ impl RegisteredStart {
                     &inner.resources,
                     &inner.nodes,
                     &inner.node_atom,
-                    inner.creation,
+                    inner.creation(),
                 )
             }))
         };
@@ -473,7 +473,7 @@ fn start_native_child<'call>(
                 Some(Arc::clone(&inner.resources)),
                 Some(Arc::clone(&inner.nodes)),
                 inner.node_atom.clone(),
-                inner.creation,
+                inner.creation(),
             );
             // A caller that exited no longer waits for the reply.
             let _ = core.send(caller, &(reply_ref, result));

@@ -91,7 +91,7 @@ fn live_node<H: EffectHost>(host: &H) -> Result<&Arc<CoreNodeInner>, ProcessEffe
 }
 
 fn local_raw(inner: &CoreNodeInner, pid: &Pid) -> Result<RawWord, ProcessEffectError> {
-    erly_pid_to_local_raw_word(pid, inner.node_atom.as_str(), inner.creation)
+    erly_pid_to_local_raw_word(pid, inner.node_atom.as_str(), inner.creation())
         .ok_or_else(|| ProcessEffectError::RemoteUnsupported { pid: pid.clone() })
 }
 
@@ -152,7 +152,7 @@ pub(crate) fn monitor<H: EffectHost>(
     let target_raw = local_raw(inner, pid)?;
     let id = dreamvm_core_actor::alloc_kernel_ref_id();
     let words = [id as u32, (id >> 32) as u32, 0];
-    let reference = Ref::new(inner.node_atom.clone(), inner.creation, &words)
+    let reference = Ref::new(inner.node_atom.clone(), inner.creation(), &words)
         .expect("a three-word local reference is valid");
     // A missing target gets an immediate `noproc` DOWN, as in OTP.
     host.push_effect(ProcessEffect::Monitor {

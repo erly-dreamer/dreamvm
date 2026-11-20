@@ -1191,6 +1191,20 @@ generation proof for a spawn-time link.
 admission but before the ready link could commit; the unclaimed child is
 reaped before the error returns.
 
+### Distribution seams
+
+With `beam`, `Vm::core()` lends the owned `CoreVm` to an upper runtime layer
+such as a distribution node. `CoreVm::dir`, `atoms`, and `nodes` expose the
+shared process directory and identity tables that layer routes through. The
+VM boots under its `VmConfig::named_node` name; `CoreVm::adopt_creation`
+takes the incarnation number EPMD assigns when the node starts listening, and
+updates both the Rust side and the code server's `VmIdentity` that BEAM code
+reads. An unnamed VM keeps OTP's `nonode@nohost` with creation 0.
+`CoreVm::set_external_subsystem_hooks` installs one upper-layer
+`CoreSubsystemHooks`: the VM's own hooks chain scheduler start/stop and
+process exits to it, and every `dist_*` call delegates to it. None of these
+appear on `VmConfig` or `Node`. `tests/distribution_seams.rs` covers them.
+
 ### BEAM runtime plumbing
 
 The `beam` feature adds adapters for runtime-owned OTP services:

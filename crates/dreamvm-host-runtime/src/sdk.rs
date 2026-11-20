@@ -620,7 +620,7 @@ impl AsyncCtx {
             Some(&n.resources),
             Some(&n.nodes),
             &n.node_atom,
-            n.creation,
+            n.creation(),
         ))
     }
 
@@ -665,7 +665,7 @@ impl AsyncCtx {
             Some(&n.resources),
             Some(&n.nodes),
             &n.node_atom,
-            n.creation,
+            n.creation(),
         ))
     }
 
@@ -902,7 +902,7 @@ impl ThreadCtx<'_, '_> {
                     Some(&n.resources),
                     Some(&n.nodes),
                     &n.node_atom,
-                    n.creation,
+                    n.creation(),
                 ));
             }
         }
@@ -950,7 +950,7 @@ impl ThreadCtx<'_, '_> {
             Some(&n.resources),
             Some(&n.nodes),
             &n.node_atom,
-            n.creation,
+            n.creation(),
         ))
     }
 
@@ -1622,7 +1622,7 @@ where
                     Some(Arc::clone(&n.resources)),
                     Some(&n.nodes),
                     &n.node_atom,
-                    n.creation,
+                    n.creation(),
                 )
                 .ok()?;
                 Some(CallDispatch {
@@ -1638,7 +1638,7 @@ where
                     Some(Arc::clone(&n.resources)),
                     Some(&n.nodes),
                     &n.node_atom,
-                    n.creation,
+                    n.creation(),
                 )
                 .ok()?;
                 Some(CallDispatch {
@@ -1659,7 +1659,7 @@ where
                     Some(Arc::clone(&n.resources)),
                     Some(&n.nodes),
                     &n.node_atom,
-                    n.creation,
+                    n.creation(),
                 )
                 .ok()?;
                 Some(CallDispatch {
@@ -1974,7 +1974,7 @@ impl<S: TypedGenServer> ServiceHomeObj for TypedGenServerHome<S> {
             .with_turn_read(msg, |read, bw| {
                 let scratch = TurnByteScratch::new();
                 let dec = TurnDecoder::new(read, &n.atoms, &scratch)
-                    .with_local_node(&n.node_atom, n.creation)
+                    .with_local_node(&n.node_atom, n.creation())
                     .with_shared_cold_table(&n.resources)
                     .with_node_table(&n.nodes);
 
@@ -2002,7 +2002,7 @@ impl<S: TypedGenServer> ServiceHomeObj for TypedGenServerHome<S> {
                                 Some(Arc::clone(&n.resources)),
                                 Some(&n.nodes),
                                 &n.node_atom,
-                                n.creation,
+                                n.creation(),
                             )
                             .unwrap_or_else(|_| {
                                 dreamvm_nif::core_codec::encode_to_detached_slab(
@@ -2141,7 +2141,7 @@ impl<S: TypedGenServer> ServiceHomeObj for TypedGenServerHome<S> {
                             Some(Arc::clone(&n.resources)),
                             Some(Arc::clone(&n.nodes)),
                             n.node_atom.clone(),
-                            n.creation,
+                            n.creation(),
                         )
                     })
                     .or_else(|| Some(OwnedTerm::from_atom(Atom::known("bad_call"))));
@@ -2279,7 +2279,7 @@ fn init_failure_reason<E: BeamEncode>(node: &Node, reason: &E) -> OwnedTerm {
         Some(Arc::clone(&n.resources)),
         Some(&n.nodes),
         &n.node_atom,
-        n.creation,
+        n.creation(),
     )
     .map_or_else(
         |_| OwnedTerm::from_atom(Atom::known("badarg")),
@@ -2290,7 +2290,7 @@ fn init_failure_reason<E: BeamEncode>(node: &Node, reason: &E) -> OwnedTerm {
                 Some(Arc::clone(&n.resources)),
                 Some(Arc::clone(&n.nodes)),
                 n.node_atom.clone(),
-                n.creation,
+                n.creation(),
             )
         },
     )
@@ -4234,7 +4234,7 @@ impl Node {
                     dreamvm_core_word::erly_bridge::local_raw_word_to_erly_port(
                         raw,
                         &inner.node_atom,
-                        inner.creation,
+                        inner.creation(),
                     )
                     .ok()?,
                 )
@@ -4324,7 +4324,7 @@ impl Node {
         }
         let id = dreamvm_core_actor::alloc_kernel_ref_id();
         let words = [id as u32, (id >> 32) as u32, 0];
-        Ok(Ref::new(inner.node_atom.clone(), inner.creation, &words)
+        Ok(Ref::new(inner.node_atom.clone(), inner.creation(), &words)
             .expect("a three-word local reference is valid"))
     }
 
@@ -4343,7 +4343,7 @@ impl Node {
         if inner.stopped.load(Ordering::Acquire) {
             return Err(PidScopeError::VmStopped);
         }
-        let raw = erly_pid_to_local_raw_word(pid, inner.node_atom.as_str(), inner.creation)
+        let raw = erly_pid_to_local_raw_word(pid, inner.node_atom.as_str(), inner.creation())
             .ok_or_else(|| PidScopeError::NotLocal { pid: pid.clone() })?;
         Ok(ProcessHandle {
             core: self.core.handle_for_raw(raw),
@@ -4403,7 +4403,7 @@ impl Node {
             Some(&n.resources),
             Some(&n.nodes),
             &n.node_atom,
-            n.creation,
+            n.creation(),
         ))
     }
 
@@ -4509,7 +4509,11 @@ impl Node {
             let target_raw = if to.raw_client.as_pid().is_some() {
                 Some(to.raw_client)
             } else {
-                erly_pid_to_local_raw_word(&to.client_pid, inner.node_atom.as_str(), inner.creation)
+                erly_pid_to_local_raw_word(
+                    &to.client_pid,
+                    inner.node_atom.as_str(),
+                    inner.creation(),
+                )
             };
             let Some(tr) = target_raw else {
                 // A caller on another node cannot be reached; like `gen:reply/2`
@@ -5067,7 +5071,7 @@ impl Node {
                             Some(Arc::clone(&n.resources)),
                             Some(&n.nodes),
                             &n.node_atom,
-                            n.creation,
+                            n.creation(),
                         )
                         .map_err(EvalError::Encode)?,
                     );
@@ -5079,7 +5083,7 @@ impl Node {
                 reply_slab
                     .with_turn_read(&[], |read, root| {
                         let dec = TurnDecoder::new(read, &n.atoms, &scratch)
-                            .with_local_node(&n.node_atom, n.creation)
+                            .with_local_node(&n.node_atom, n.creation())
                             .with_shared_cold_table(&n.resources)
                             .with_node_table(&n.nodes);
                         Resp::decode_beam(&dec, root)
@@ -5091,7 +5095,7 @@ impl Node {
                             Some(Arc::clone(&n.resources)),
                             Some(Arc::clone(&n.nodes)),
                             n.node_atom.clone(),
-                            n.creation,
+                            n.creation(),
                         ),
                         error,
                     })
@@ -5198,7 +5202,7 @@ impl ImportArgumentEncoder for Node {
             Some(Arc::clone(&n.resources)),
             Some(&n.nodes),
             &n.node_atom,
-            n.creation,
+            n.creation(),
         )
     }
 }
@@ -5229,7 +5233,7 @@ impl BlockingImportHost for Node {
                     resources: Some(Arc::clone(&n.resources)),
                     nodes: Some(Arc::clone(&n.nodes)),
                     local_node: n.node_atom.clone(),
-                    creation: n.creation,
+                    creation: n.creation(),
                 })
             })
         }
@@ -5300,7 +5304,7 @@ impl AsyncProcessImportHost for AsyncCtx {
                             Some(Arc::clone(&n.resources)),
                             Some(&n.nodes),
                             &n.node_atom,
-                            n.creation,
+                            n.creation(),
                         )
                         .map_err(ImportError::Encode)?;
                         Ok(ImportReply {
@@ -5309,7 +5313,7 @@ impl AsyncProcessImportHost for AsyncCtx {
                             resources: Some(Arc::clone(&n.resources)),
                             nodes: Some(Arc::clone(&n.nodes)),
                             local_node: n.node_atom.clone(),
-                            creation: n.creation,
+                            creation: n.creation(),
                         })
                     }
                     Err(e) => Err(map_eval_to_import_error(e, registration)),
@@ -6065,6 +6069,19 @@ impl Vm {
     #[must_use]
     pub const fn node(&self) -> &Node {
         &self.node
+    }
+
+    /// The lower [`CoreVm`] this VM owns, for runtime layers such as
+    /// distribution that attach to its process directory and subsystem hooks.
+    ///
+    /// # Panics
+    ///
+    /// Never while the `Vm` is alive: the core is taken only by `stop`, which
+    /// consumes the `Vm`.
+    #[cfg(feature = "beam")]
+    #[must_use]
+    pub fn core(&self) -> &CoreVm {
+        self.core.as_ref().expect("a live Vm owns its CoreVm")
     }
 
     fn stop_sync(&mut self, graceful: bool) -> ShutdownOutcome {
