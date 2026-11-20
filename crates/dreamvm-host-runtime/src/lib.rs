@@ -14,6 +14,7 @@ pub mod errors;
 #[cfg(feature = "beam")]
 mod native_children;
 mod node_dest;
+mod process_effects;
 #[cfg(feature = "beam")]
 pub mod raw_gen_server;
 pub mod scheduler_topology;
@@ -42,11 +43,12 @@ pub use sdk::{
     DownObject, EvalError, Fiber, FiberApplyError, FiberCallError, FiberExit, FiberSendError,
     HandleCall, HibernateAfter, IntoNodeDest, IntoServiceInit, IntoStopReason, IntrospectionError,
     MemoryStats, Modules, MultiCallOutcome, NoMessage, Node, NodeDest, NodeDestError,
-    ProcessHandle, ProcessHome, ProcessSpec, ProcessSummary, RESOLVE_TIMEOUT, RecvTimeout,
-    ReferenceMintError, RegisteredNameOwner, ReplyTo, ResolveError, RestartType, SendError,
-    ServiceContext, ServiceInitContext, ServiceSpec, ServiceStart, Shutdown, ShutdownError,
-    ShutdownOutcome, SpawnError, SupervisorChild, SupervisorChildCounts, SupervisorChildStartError,
-    SupervisorChildStatus, SupervisorHandle, SupervisorOperationError, SupervisorSpec,
-    SupervisorStartError, SupervisorStrategy, ThreadCtx, TypedAction, TypedCallReply,
-    TypedGenServer, TypedHibernate, Vm, VmConfig, WaitError, atom, classify_delivery_slab, home,
+    ProcessEffectError, ProcessHandle, ProcessHome, ProcessMonitor, ProcessSpec, ProcessSummary,
+    RESOLVE_TIMEOUT, RecvTimeout, ReferenceMintError, RegisteredNameOwner, ReplyTo, ResolveError,
+    RestartType, SendError, ServiceContext, ServiceInitContext, ServiceSpec, ServiceStart,
+    Shutdown, ShutdownError, ShutdownOutcome, SpawnError, SupervisorChild, SupervisorChildCounts,
+    SupervisorChildStartError, SupervisorChildStatus, SupervisorHandle, SupervisorOperationError,
+    SupervisorSpec, SupervisorStartError, SupervisorStrategy, ThreadCtx, TypedAction,
+    TypedCallReply, TypedGenServer, TypedHibernate, Vm, VmConfig, WaitError, atom,
+    classify_delivery_slab, home,
 };

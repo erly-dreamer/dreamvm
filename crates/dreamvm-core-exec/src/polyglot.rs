@@ -7,10 +7,11 @@ use core::task::Poll;
 use std::sync::Arc;
 
 use dreamvm_core_actor::{
-    ActivePendingCall, Actor, AsyncDriverCommand, BeamHome, BoundaryOutcome, DetachedTerm,
-    ExecutionHome, FiberCtx, FiberStep, FlightKind, FlightRing, HomeTag, LocalTimerWheel,
-    ScopedOutbound, ServiceTurnStep, SuspendedContinuation, ThreadOutboundEffect, TurnOutcome,
-    alloc_local_ref_on_owner, flush_monitor_down_from_mailbox, gate_bits,
+    ActivePendingCall, Actor, AsyncDriverCommand, BeamHome, BoundaryOutcome, ColdSuspendedState,
+    DetachedTerm, ExecutionHome, FiberCtx, FiberStep, FlightKind, FlightRing, HomeTag,
+    LocalTimerWheel, ProcessEffect, ScopedOutbound, ServiceTurnStep, SuspendedContinuation,
+    ThreadOutboundEffect, TurnOutcome, alloc_local_ref_on_owner, flush_monitor_down_from_mailbox,
+    gate_bits,
 };
 use dreamvm_core_code::{CodeServer, FAULT_UNCAUGHT_EXCEPTION, NUM_X_REGS};
 use dreamvm_core_heap::region::ensure_proc_vec_space;
@@ -82,6 +83,15 @@ pub fn poll_polyglot_home_turn(
                 match cmd {
                     AsyncDriverCommand::Send { target, payload } => {
                         events.push(KernelTurnEvent::Send { target, payload });
+                    }
+                    AsyncDriverCommand::Effect(effect) => {
+                        push_process_effect(
+                            &mut actor.exec.links,
+                            &mut actor.exec.cold_suspended,
+                            effect,
+                            atoms,
+                            events,
+                        );
                     }
                     AsyncDriverCommand::StartCall {
                         target,
@@ -308,27 +318,14 @@ pub fn poll_polyglot_home_turn(
                     ThreadOutboundEffect::Send { target, payload } => {
                         events.push(KernelTurnEvent::Send { target, payload });
                     }
-                    ThreadOutboundEffect::Link { target } => {
-                        if !actor.exec.links.contains(&target) {
-                            actor.exec.links.push(target);
-                        }
-                        events.push(KernelTurnEvent::Link { target });
-                    }
-                    ThreadOutboundEffect::Monitor {
-                        target,
-                        monitor_ref,
-                    } => {
-                        actor
-                            .exec
-                            .cold_suspended
-                            .get_or_insert_with(dreamvm_core_actor::ColdSuspendedState::new_empty)
-                            .outbound_monitors
-                            .push((monitor_ref, target));
-                        events.push(KernelTurnEvent::Monitor {
-                            target,
-                            monitor_ref,
-                            named_target_atom: 0,
-                        });
+                    ThreadOutboundEffect::Effect(effect) => {
+                        push_process_effect(
+                            &mut actor.exec.links,
+                            &mut actor.exec.cold_suspended,
+                            effect,
+                            atoms,
+                            events,
+                        );
                     }
                     ThreadOutboundEffect::FinishedOk(ret_det) => {
                         let ret_w = ret_det.materialize_into(&mut actor.exec.heap);
@@ -364,27 +361,14 @@ pub fn poll_polyglot_home_turn(
                             priority: false,
                         });
                     }
-                    ScopedOutbound::Link { target } => {
-                        if !actor.exec.links.contains(&target) {
-                            actor.exec.links.push(target);
-                        }
-                        events.push(KernelTurnEvent::Link { target });
-                    }
-                    ScopedOutbound::Monitor {
-                        target,
-                        monitor_ref,
-                    } => {
-                        actor
-                            .exec
-                            .cold_suspended
-                            .get_or_insert_with(dreamvm_core_actor::ColdSuspendedState::new_empty)
-                            .outbound_monitors
-                            .push((monitor_ref, target));
-                        events.push(KernelTurnEvent::Monitor {
-                            target,
-                            monitor_ref,
-                            named_target_atom: 0,
-                        });
+                    ScopedOutbound::Effect(effect) => {
+                        push_process_effect(
+                            &mut actor.exec.links,
+                            &mut actor.exec.cold_suspended,
+                            effect,
+                            atoms,
+                            events,
+                        );
                     }
                     ScopedOutbound::CloseNormal(ret_det) => {
                         let ret_w = ret_det.materialize_into(&mut actor.exec.heap);
@@ -427,6 +411,45 @@ pub fn poll_polyglot_home_turn(
     }
 
     outcome
+}
+
+/// Records a Rust home's `effect` on `actor` and queues its signal.
+fn push_process_effect(
+    links: &mut Vec<RawWord, OriginAlloc<Processes>>,
+    cold: &mut Option<Box<ColdSuspendedState, OriginAlloc<Processes>>>,
+    effect: ProcessEffect,
+    atoms: &AtomTable,
+    events: &mut Vec<KernelTurnEvent>,
+) {
+    effect.record(links, cold);
+    events.push(match effect {
+        ProcessEffect::Link { target } => KernelTurnEvent::Link { target },
+        ProcessEffect::Unlink { target } => KernelTurnEvent::Unlink { target },
+        ProcessEffect::Monitor {
+            target,
+            monitor_ref,
+        } => KernelTurnEvent::Monitor {
+            target,
+            monitor_ref,
+            named_target_atom: 0,
+        },
+        ProcessEffect::Demonitor {
+            target,
+            monitor_ref,
+        } => KernelTurnEvent::Demonitor {
+            target,
+            monitor_ref,
+        },
+        ProcessEffect::Exit { target, reason } => {
+            // `exit(Pid, kill)` cannot be trapped.
+            let direct_kill = reason.as_atom() == Some(atoms.intern("kill"));
+            KernelTurnEvent::Exit {
+                target,
+                reason,
+                direct_kill,
+            }
+        }
+    });
 }
 
 #[allow(clippy::too_many_arguments)]

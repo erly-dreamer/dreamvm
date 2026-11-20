@@ -20,10 +20,11 @@ use dreamvm_core_actor::{
     ALIAS_REF_FLAG, ActivePendingCall, Actor, ActorStatus, AsyncDriverCommand, AsyncFutureHome,
     AsyncHandle, ColdSuspendedState, DetachedTerm, ExecutionHome, FiberCoroutine, FiberCtx,
     FiberStep, HomeTag, LocalTimerWheel, MigrationError, PendingSpawn, PidSlotDirectory,
-    ScopedBridge, ScopedOutbound, ScopedProcessCtx, ServiceHome, ServiceHomeObj, ServiceTurnStep,
-    SignalEnvelope, SignalFoldResult, SpawnMemOpts, SpawnTarget, ThreadBridge, ThreadCtx,
-    ThreadOutboundEffect, ThreadTierPool, TimerToken, TurnKind, TurnOutcome, TypedGenServer,
-    alloc_local_ref_on_owner, flush_monitor_down_from_mailbox, fold_signal_into_actor,
+    ProcessEffect, ScopedBridge, ScopedOutbound, ScopedProcessCtx, ServiceHome, ServiceHomeObj,
+    ServiceTurnStep, SignalEnvelope, SignalFoldResult, SpawnMemOpts, SpawnTarget, ThreadBridge,
+    ThreadCtx, ThreadOutboundEffect, ThreadTierPool, TimerToken, TurnKind, TurnOutcome,
+    TypedGenServer, alloc_local_ref_on_owner, flush_monitor_down_from_mailbox,
+    fold_signal_into_actor,
 };
 use dreamvm_core_heap::region::ensure_proc_vec_space;
 use dreamvm_core_heap::{OriginAlloc, Processes};
@@ -55,17 +56,7 @@ enum LocalTurnEvent {
         alias_ref: u64,
         payload: DetachedTerm,
     },
-    Link {
-        target: RawWord,
-    },
-    Monitor {
-        target: RawWord,
-        monitor_ref: u64,
-    },
-    Demonitor {
-        target: RawWord,
-        monitor_ref: u64,
-    },
+    Effect(ProcessEffect),
 }
 
 struct NativeShardState {
@@ -303,6 +294,86 @@ impl NativeShardState {
         }
     }
 
+    /// Sends the signal for a Rust home's link, monitor, or exit `effect`.
+    fn signal_process_effect(&self, actor_pid: RawWord, effect: ProcessEffect) {
+        let noproc = || DetachedTerm::immediate(RawWord::atom(self.dir.atom_noproc));
+        match effect {
+            ProcessEffect::Link { target } => {
+                if !self
+                    .dir
+                    .send_signal(target, SignalEnvelope::Link { from: actor_pid })
+                {
+                    let _ = self.dir.send_signal(
+                        actor_pid,
+                        SignalEnvelope::Exit {
+                            from: target,
+                            reason: noproc(),
+                            linked: true,
+                            direct_kill: false,
+                        },
+                    );
+                }
+            }
+            ProcessEffect::Unlink { target } => {
+                let _ = self.dir.send_signal(
+                    target,
+                    SignalEnvelope::Unlink {
+                        from: actor_pid,
+                        unlink_id: 0,
+                    },
+                );
+            }
+            ProcessEffect::Monitor {
+                target,
+                monitor_ref,
+            } => {
+                if !self.dir.send_signal(
+                    target,
+                    SignalEnvelope::Monitor {
+                        observer: actor_pid,
+                        monitor_ref,
+                        named_target_atom: 0,
+                    },
+                ) {
+                    let _ = self.dir.send_signal(
+                        actor_pid,
+                        SignalEnvelope::Down {
+                            monitor_ref,
+                            dead_pid: target,
+                            named_target_atom: 0,
+                            reason: noproc(),
+                        },
+                    );
+                }
+            }
+            ProcessEffect::Demonitor {
+                target,
+                monitor_ref,
+            } => {
+                let _ = self.dir.send_signal(
+                    target,
+                    SignalEnvelope::Demonitor {
+                        observer: actor_pid,
+                        monitor_ref,
+                    },
+                );
+            }
+            ProcessEffect::Exit { target, reason } => {
+                // `exit(Pid, kill)` cannot be trapped.
+                let direct_kill = reason.as_atom() == Some(self.atoms.intern("kill"));
+                let _ = self.dir.send_signal(
+                    target,
+                    SignalEnvelope::Exit {
+                        from: actor_pid,
+                        reason,
+                        linked: false,
+                        direct_kill,
+                    },
+                );
+            }
+        }
+    }
+
     fn step_one_turn(&mut self) -> bool {
         self.drain_spawns_and_signals();
         let len = self.slots.len();
@@ -341,6 +412,21 @@ impl NativeShardState {
                 &mut events,
                 &mut self_term_out,
             );
+            // Publish `trap_exit` for directory readers such as `link/1`.
+            let trap_bit = u32::from(actor.hot.trap_exit);
+            if let Some((shard, _, slot)) = pid.as_pid()
+                && let Some(published) = self
+                    .dir
+                    .shards
+                    .get(shard as usize)
+                    .and_then(|sh| sh.slot_arc(slot))
+            {
+                if trap_bit != 0 {
+                    published.proc_flags_bits.fetch_or(1, Ordering::Release);
+                } else {
+                    published.proc_flags_bits.fetch_and(!1, Ordering::Release);
+                }
+            }
             (pid, out)
         };
 
@@ -358,59 +444,7 @@ impl NativeShardState {
                 LocalTurnEvent::AliasSend { alias_ref, payload } => {
                     let _ = self.dir.send_alias_reply(actor_pid, alias_ref, payload);
                 }
-                LocalTurnEvent::Link { target } => {
-                    if !self
-                        .dir
-                        .send_signal(target, SignalEnvelope::Link { from: actor_pid })
-                    {
-                        let noproc = DetachedTerm::immediate(RawWord::atom(self.dir.atom_noproc));
-                        let _ = self.dir.send_signal(
-                            actor_pid,
-                            SignalEnvelope::Exit {
-                                from: target,
-                                reason: noproc,
-                                linked: true,
-                                direct_kill: false,
-                            },
-                        );
-                    }
-                }
-                LocalTurnEvent::Monitor {
-                    target,
-                    monitor_ref,
-                } => {
-                    if !self.dir.send_signal(
-                        target,
-                        SignalEnvelope::Monitor {
-                            observer: actor_pid,
-                            monitor_ref,
-                            named_target_atom: 0,
-                        },
-                    ) {
-                        let noproc = DetachedTerm::immediate(RawWord::atom(self.dir.atom_noproc));
-                        let _ = self.dir.send_signal(
-                            actor_pid,
-                            SignalEnvelope::Down {
-                                monitor_ref,
-                                dead_pid: target,
-                                named_target_atom: 0,
-                                reason: noproc,
-                            },
-                        );
-                    }
-                }
-                LocalTurnEvent::Demonitor {
-                    target,
-                    monitor_ref,
-                } => {
-                    let _ = self.dir.send_signal(
-                        target,
-                        SignalEnvelope::Demonitor {
-                            observer: actor_pid,
-                            monitor_ref,
-                        },
-                    );
-                }
+                LocalTurnEvent::Effect(effect) => self.signal_process_effect(actor_pid, effect),
             }
         }
 
@@ -590,6 +624,10 @@ fn poll_native_home_turn(
                     AsyncDriverCommand::Send { target, payload } => {
                         events.push(LocalTurnEvent::Send { target, payload });
                     }
+                    AsyncDriverCommand::Effect(effect) => {
+                        effect.record(&mut actor.exec.links, &mut actor.exec.cold_suspended);
+                        events.push(LocalTurnEvent::Effect(effect));
+                    }
                     AsyncDriverCommand::StartCall {
                         target,
                         req_payload,
@@ -603,10 +641,10 @@ fn poll_native_home_turn(
                             .get_or_insert_with(ColdSuspendedState::new_empty);
                         cold.active_aliases.push(alias_ref);
                         cold.outbound_monitors.push((mon_ref, target));
-                        events.push(LocalTurnEvent::Monitor {
+                        events.push(LocalTurnEvent::Effect(ProcessEffect::Monitor {
                             target,
                             monitor_ref: mon_ref,
-                        });
+                        }));
                         let req_w = req_payload.materialize_into(&mut actor.exec.heap);
                         let alias_w = alloc_local_ref_on_owner(&mut actor.exec.heap, alias_ref);
                         ensure_proc_vec_space(
@@ -872,24 +910,9 @@ fn poll_native_home_turn(
                     ThreadOutboundEffect::Send { target, payload } => {
                         events.push(LocalTurnEvent::Send { target, payload });
                     }
-                    ThreadOutboundEffect::Link { target } => {
-                        if !actor.exec.links.contains(&target) {
-                            actor.exec.links.push(target);
-                        }
-                        events.push(LocalTurnEvent::Link { target });
-                    }
-                    ThreadOutboundEffect::Monitor {
-                        target,
-                        monitor_ref,
-                    } => {
-                        actor
-                            .cold_mut()
-                            .outbound_monitors
-                            .push((monitor_ref, target));
-                        events.push(LocalTurnEvent::Monitor {
-                            target,
-                            monitor_ref,
-                        });
+                    ThreadOutboundEffect::Effect(effect) => {
+                        effect.record(&mut actor.exec.links, &mut actor.exec.cold_suspended);
+                        events.push(LocalTurnEvent::Effect(effect));
                     }
                     ThreadOutboundEffect::FinishedOk(ret_det) => {
                         let ret_w = ret_det.materialize_into(&mut actor.exec.heap);
@@ -920,24 +943,9 @@ fn poll_native_home_turn(
                     ScopedOutbound::AliasSend { alias_ref, payload } => {
                         events.push(LocalTurnEvent::AliasSend { alias_ref, payload });
                     }
-                    ScopedOutbound::Link { target } => {
-                        if !actor.exec.links.contains(&target) {
-                            actor.exec.links.push(target);
-                        }
-                        events.push(LocalTurnEvent::Link { target });
-                    }
-                    ScopedOutbound::Monitor {
-                        target,
-                        monitor_ref,
-                    } => {
-                        actor
-                            .cold_mut()
-                            .outbound_monitors
-                            .push((monitor_ref, target));
-                        events.push(LocalTurnEvent::Monitor {
-                            target,
-                            monitor_ref,
-                        });
+                    ScopedOutbound::Effect(effect) => {
+                        effect.record(&mut actor.exec.links, &mut actor.exec.cold_suspended);
+                        events.push(LocalTurnEvent::Effect(effect));
                     }
                     ScopedOutbound::CloseNormal(ret_det) => {
                         let ret_w = ret_det.materialize_into(&mut actor.exec.heap);
@@ -1071,10 +1079,10 @@ fn try_match_pending_call(
                 c.outbound_monitors.retain(|&(r, _)| r != call.mon_ref);
                 c.flushed_monitors.insert(call.mon_ref);
             }
-            events.push(LocalTurnEvent::Demonitor {
+            events.push(LocalTurnEvent::Effect(ProcessEffect::Demonitor {
                 target: call.target_pid,
                 monitor_ref: call.mon_ref,
-            });
+            }));
             true
         }
         Some(CallMatch::Down { call_idx, reason_w }) => {
@@ -1153,10 +1161,10 @@ fn drain_retired_requests(actor: &mut Actor, events: &mut Vec<LocalTurnEvent>) {
         actor.mark_monitor_flushed(r.mon_ref);
         let _ = flush_monitor_down_from_mailbox(actor, r.mon_ref);
         flush_alias_reply_from_mailbox(actor, r.alias_ref);
-        events.push(LocalTurnEvent::Demonitor {
+        events.push(LocalTurnEvent::Effect(ProcessEffect::Demonitor {
             target: r.target_pid,
             monitor_ref: r.mon_ref,
-        });
+        }));
     }
 }
 

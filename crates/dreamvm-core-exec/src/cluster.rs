@@ -3773,6 +3773,15 @@ fn eval_process_flag(
             };
             let prev = *kctx.trap_exit;
             *kctx.trap_exit = new_bool;
+            // Publish now: a Rust home resuming in this same turn reads it.
+            if let Some(slot) = kctx.dir.slot_for_pid(env.self_pid) {
+                let bit = u32::from(new_bool);
+                if bit != 0 {
+                    slot.proc_flags_bits.fetch_or(1, Ordering::Release);
+                } else {
+                    slot.proc_flags_bits.fetch_and(!1, Ordering::Release);
+                }
+            }
             Ok(bool_word(prev))
         }
         "max_heap_size" => {

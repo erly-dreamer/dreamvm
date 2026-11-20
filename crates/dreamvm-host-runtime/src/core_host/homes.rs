@@ -15,8 +15,8 @@ use std::time::{Duration, Instant};
 
 use dreamvm_core_actor::{
     ALIAS_REF_FLAG, AsyncHandle, DetachedTerm, FiberCoroutine, FiberCtx, FiberStep, MigrationError,
-    PendingRequest, PidSlotDirectory, ScopedProcessCtx, ServiceHomeObj, ThreadCtx, ThreadTierPool,
-    alloc_kernel_ref_id, alloc_local_ref_on_owner,
+    PendingRequest, PidSlotDirectory, ProcessEffect, ScopedProcessCtx, ServiceHomeObj, ThreadCtx,
+    ThreadTierPool, alloc_kernel_ref_id, alloc_local_ref_on_owner,
 };
 use dreamvm_core_bif::nif_rustler_bridge::DetachedTermSlab;
 #[cfg(feature = "beam")]
@@ -950,6 +950,15 @@ pub struct CoreAsyncCtx {
 }
 
 impl CoreAsyncCtx {
+    /// Queues a link, monitor, or exit signal in order with this actor's sends.
+    pub(crate) fn effect(&self, effect: ProcessEffect) {
+        self.handle.effect(effect);
+    }
+
+    pub(crate) const fn node_inner(&self) -> &Arc<CoreNodeInner> {
+        &self.inner
+    }
+
     /// Returns this actor's immediate `RawWord` PID.
     #[inline]
     #[must_use]
@@ -1025,15 +1034,25 @@ impl CoreAsyncCtx {
         decode_from_detached(&det, &self.inner.atoms, Some(&self.inner.resources))
     }
 
-    /// Awaits the next message up to `timeout` backed by `LocalTimerWheel`.
+    /// Awaits the next message up to `timeout` and decodes it.
     pub async fn recv_timeout<M>(&self, timeout: Duration) -> Result<M, CoreRecvTimeoutError>
     where
         M: for<'turn> NifBeamDecode<'turn>,
     {
+        let det = self
+            .recv_raw_timeout(timeout)
+            .await
+            .ok_or(CoreRecvTimeoutError::Timeout)?;
+        decode_from_detached(&det, &self.inner.atoms, Some(&self.inner.resources))
+            .map_err(CoreRecvTimeoutError::Decode)
+    }
+
+    /// Awaits the next message up to `timeout` backed by `LocalTimerWheel`.
+    pub async fn recv_raw_timeout(&self, timeout: Duration) -> Option<DetachedTerm> {
         let ms = duration_to_ms_ceil(timeout);
         let mut recv_fut = Box::pin(self.handle.recv());
         let mut sleep_fut = Box::pin(self.handle.sleep_ms(ms));
-        let det_opt = core::future::poll_fn(|cx| {
+        core::future::poll_fn(|cx| {
             if let Poll::Ready(det) = recv_fut.as_mut().poll(cx) {
                 return Poll::Ready(Some(det));
             }
@@ -1045,12 +1064,7 @@ impl CoreAsyncCtx {
             }
             Poll::Pending
         })
-        .await;
-        let Some(det) = det_opt else {
-            return Err(CoreRecvTimeoutError::Timeout);
-        };
-        decode_from_detached(&det, &self.inner.atoms, Some(&self.inner.resources))
-            .map_err(CoreRecvTimeoutError::Decode)
+        .await
     }
 
     /// Suspends on `LocalTimerWheel` for `duration`.
@@ -1297,14 +1311,13 @@ impl CoreThreadCtx<'_> {
             .map_err(CoreRecvTimeoutError::Decode)
     }
 
-    /// Establishes a bidirectional link with `target`.
-    pub fn link(&self, target: RawWord) {
-        self.raw_ctx.link(target);
+    /// Queues a link, monitor, or exit signal in order with this actor's sends.
+    pub(crate) fn effect(&self, effect: ProcessEffect) {
+        self.raw_ctx.effect(effect);
     }
 
-    /// Establishes a unidirectional process monitor on `target`.
-    pub fn monitor(&self, target: RawWord) -> u64 {
-        self.raw_ctx.monitor(target)
+    pub(crate) const fn node_inner(&self) -> &Arc<CoreNodeInner> {
+        &self.inner
     }
 
     /// Synchronous OTP `$gen_call` from this OS-thread actor, preserving any
@@ -1721,7 +1734,7 @@ fn slab_to_detached_term(slab: &DetachedTermSlab) -> Option<DetachedTerm> {
     Some(DetachedTerm::from_owner(&mut temp, w))
 }
 
-fn detached_term_to_slab(det: &DetachedTerm) -> Option<DetachedTermSlab> {
+pub(crate) fn detached_term_to_slab(det: &DetachedTerm) -> Option<DetachedTermSlab> {
     let mut temp = RegionOwner::with_capacity(32, 8);
     let w = det.materialize_into(&mut temp);
     raw_word_to_slab_on_owner(&mut temp, w)
@@ -2670,16 +2683,6 @@ impl<'scope, 'ctx> CoreScopedCtx<'scope, 'ctx> {
         };
         decode_from_detached(&det, &self.inner.atoms, Some(&self.inner.resources))
             .map_err(CoreRecvTimeoutError::Decode)
-    }
-
-    /// Establishes a link with `target`.
-    pub fn link(&self, target: RawWord) {
-        self.raw_ctx.link(target);
-    }
-
-    /// Establishes a monitor on `target`.
-    pub fn monitor(&self, target: RawWord) -> u64 {
-        self.raw_ctx.monitor(target)
     }
 
     /// Synchronous OTP `$gen_call` using this borrowed process's real `Pid` & mailbox!
@@ -3652,7 +3655,7 @@ impl CoreNode {
         timeout: Option<Duration>,
     ) -> Result<OwnedTerm, WaitError> {
         self.with_process(|ctx| {
-            let mon_ref = ctx.monitor(raw_pid);
+            let mon_ref = ctx.raw_ctx.monitor(raw_pid);
             let deadline = timeout.map(|timeout| Instant::now() + timeout);
             loop {
                 // Without a deadline, wake periodically to notice a VM stop.

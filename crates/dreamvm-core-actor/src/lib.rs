@@ -44,11 +44,11 @@ pub use substrate::{NODEDOWN_FORWARD_SENTINEL, NODEUP_FORWARD_SENTINEL};
 pub use homes::{
     ActivePendingCall, AsyncDriverCommand, AsyncFutureHome, AsyncHandle, BeamApplyRequest,
     BeamDecode, BeamEncode, BoundaryOutcome, CallAction, CastAction, FiberCoroutine, FiberCtx,
-    FiberStep, FlatMapFieldCache, GenCallFrom, MigrationError, PendingRequest, RequestCancelCell,
-    RetiredRequest, ScopedBridge, ScopedHomeHandle, ScopedOutbound, ScopedProcessCtx, ServiceCtx,
-    ServiceHome, ServiceHomeObj, ServiceTurnStep, SuspendedContinuation, ThreadBridge, ThreadCtx,
-    ThreadHomeHandle, ThreadOutboundEffect, ThreadPermit, ThreadTierPool, TypedGenServer,
-    decode_from_owner,
+    FiberStep, FlatMapFieldCache, GenCallFrom, MigrationError, PendingRequest, ProcessEffect,
+    RequestCancelCell, RetiredRequest, ScopedBridge, ScopedHomeHandle, ScopedOutbound,
+    ScopedProcessCtx, ServiceCtx, ServiceHome, ServiceHomeObj, ServiceTurnStep,
+    SuspendedContinuation, ThreadBridge, ThreadCtx, ThreadHomeHandle, ThreadOutboundEffect,
+    ThreadPermit, ThreadTierPool, TypedGenServer, decode_from_owner,
 };
 pub use kernel::{
     ALIAS_ONESHOT_REPLY_FLAG, ALIAS_PRIORITY_FLAG, ALIAS_REF_FLAG, CoreSubsystemHooks,
@@ -1266,6 +1266,38 @@ pub struct Actor {
 
 pub const ACTOR_BYTE_SIZE: usize = core::mem::size_of::<Actor>();
 const _: () = assert!(ACTOR_BYTE_SIZE <= 2048);
+
+impl ProcessEffect {
+    /// Records this link or monitor change in the sending actor's own sets,
+    /// before its driver sends the matching signal.
+    pub fn record(
+        &self,
+        links: &mut Vec<RawWord, OriginAlloc<Processes>>,
+        cold: &mut Option<Box<ColdSuspendedState, OriginAlloc<Processes>>>,
+    ) {
+        match *self {
+            Self::Link { target } => {
+                if !links.contains(&target) {
+                    links.push(target);
+                }
+            }
+            Self::Unlink { target } => links.retain(|&p| p != target),
+            Self::Monitor {
+                target,
+                monitor_ref,
+            } => cold
+                .get_or_insert_with(ColdSuspendedState::new_empty)
+                .outbound_monitors
+                .push((monitor_ref, target)),
+            Self::Demonitor { monitor_ref, .. } => {
+                if let Some(cold) = cold.as_mut() {
+                    cold.outbound_monitors.retain(|&(r, _)| r != monitor_ref);
+                }
+            }
+            Self::Exit { .. } => {}
+        }
+    }
+}
 
 impl Actor {
     #[cfg(feature = "beam")]

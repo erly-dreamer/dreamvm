@@ -1,0 +1,186 @@
+//! Rust process contexts link, monitor, signal, and time like `erlang` BIFs.
+
+use std::sync::mpsc;
+use std::time::Duration;
+
+use dreamvm_host_runtime::{
+    Delivery, DownObject, FiberExit, Node, ProcessEffectError, ProcessHandle, ProcessSpec,
+    ShutdownOutcome, ThreadCtx, Vm, VmConfig, atom,
+};
+use dreamvm_nif::core_codec::OwnedTerm;
+use erly_symbols::{Pid, Ref};
+
+const TIMEOUT: Duration = Duration::from_secs(5);
+
+/// A process that lives until it is killed or told to stop.
+fn idle(node: &Node) -> ProcessHandle {
+    node.spawn_process_blocking(ProcessSpec::thread(|mut ctx| {
+        ctx.ready();
+        while let Some(delivery) = ctx.recv::<OwnedTerm>() {
+            if matches!(delivery, Delivery::Info(ref t) if t.as_atom() == Some(atom("stop"))) {
+                break;
+            }
+        }
+        Ok(())
+    }))
+    .expect("idle process starts")
+}
+
+/// A process that links to `peer`, then idles.
+fn linked_to(node: &Node, peer: Pid) -> Pid {
+    node.spawn_process_blocking(ProcessSpec::thread(move |mut ctx| {
+        ctx.link(&peer).expect("peer is alive");
+        ctx.ready();
+        while ctx.recv::<OwnedTerm>().is_some() {}
+        Ok(())
+    }))
+    .expect("linked process starts")
+    .pid()
+    .clone()
+}
+
+/// The next `DOWN`: its reference, object, and reason atom.
+fn next_down(ctx: &mut ThreadCtx<'_, '_>) -> (Ref, Pid, String) {
+    match ctx.recv_timeout::<OwnedTerm>(TIMEOUT).expect("DOWN arrives") {
+        Delivery::Down {
+            mref,
+            object: DownObject::Pid(pid),
+            reason,
+            ..
+        } => {
+            let reason = reason.as_atom().expect("atom reason").as_str().to_owned();
+            (mref, pid, reason)
+        }
+        other => panic!("expected DOWN, got {other:?}"),
+    }
+}
+
+#[test]
+fn thread_context_links_monitors_exits_and_times() {
+    let vm = Vm::start_blocking(VmConfig::new()).expect("VM boots");
+    let node = vm.node();
+    let gone = idle(node);
+    gone.send_blocking(atom("stop")).expect("stop sent");
+    while gone.is_alive() {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let dead = gone.pid().clone();
+    let victim = idle(node).pid().clone();
+    let peer = idle(node).pid().clone();
+    let partner = linked_to(node, peer.clone());
+
+    let (tx, rx) = mpsc::channel();
+    node.spawn_process_blocking(ProcessSpec::thread(move |mut ctx| {
+        ctx.ready();
+        let result = (|| -> Result<(), String> {
+            // link/1 to a gone process raises noproc in a non-trapping caller.
+            let err = ctx.link(&dead).unwrap_err();
+            if !matches!(err, ProcessEffectError::NoProcess { ref pid } if pid == &dead) {
+                return Err(format!("link to a gone pid: {err:?}"));
+            }
+
+            // A monitor of a gone process gets an immediate noproc DOWN.
+            let gone = ctx.monitor(&dead).map_err(|e| e.to_string())?;
+            let (mref, object, reason) = next_down(&mut ctx);
+            if (&mref, &object, reason.as_str()) != (gone.reference(), &dead, "noproc") {
+                return Err(format!("gone monitor: {mref:?} {object} {reason}"));
+            }
+
+            // exit/2 kills an untrapping victim; the DOWN carries the reason.
+            let watch = ctx.monitor(&victim).map_err(|e| e.to_string())?;
+            ctx.exit(&victim, "boom").map_err(|e| e.to_string())?;
+            let (mref, _, reason) = next_down(&mut ctx);
+            if (&mref, reason.as_str()) != (watch.reference(), "boom") {
+                return Err(format!("victim DOWN: {mref:?} {reason}"));
+            }
+
+            // A linked partner dies with its peer's exit reason.
+            let watch = ctx.monitor(&partner).map_err(|e| e.to_string())?;
+            ctx.exit(&peer, "crash").map_err(|e| e.to_string())?;
+            let (mref, _, reason) = next_down(&mut ctx);
+            if (&mref, reason.as_str()) != (watch.reference(), "crash") {
+                return Err(format!("partner DOWN: {mref:?} {reason}"));
+            }
+
+            // start_timer delivers {timeout, Ref, Msg}; cancel_timer stops a pending one.
+            let me = ctx.self_pid();
+            let pending = ctx
+                .send_after(me.clone(), atom("late"), Duration::from_secs(60))
+                .map_err(|e| e.to_string())?;
+            let left = ctx.read_timer(&pending).map_err(|e| e.to_string())?;
+            if !left.is_some_and(|d| d > Duration::from_secs(50)) {
+                return Err(format!("read_timer: {left:?}"));
+            }
+            let timer = ctx
+                .start_timer(me, atom("tick"), Duration::from_millis(5))
+                .map_err(|e| e.to_string())?;
+            match ctx.recv_timeout::<(OwnedTerm, Ref, OwnedTerm)>(TIMEOUT) {
+                Ok(Delivery::Info((tag, r, msg)))
+                    if tag.as_atom() == Some(atom("timeout"))
+                        && r == timer
+                        && msg.as_atom() == Some(atom("tick")) => {}
+                other => return Err(format!("timer message: {other:?}")),
+            }
+            if ctx
+                .cancel_timer(&pending)
+                .map_err(|e| e.to_string())?
+                .is_none()
+            {
+                return Err("cancel_timer found no pending timer".to_owned());
+            }
+            if ctx
+                .read_timer(&pending)
+                .map_err(|e| e.to_string())?
+                .is_some()
+            {
+                return Err("a cancelled timer is still pending".to_owned());
+            }
+            Ok(())
+        })();
+        let _ = tx.send(result);
+        Ok::<(), FiberExit>(())
+    }))
+    .expect("driver starts");
+
+    rx.recv_timeout(Duration::from_secs(20))
+        .expect("driver reports")
+        .expect("effects behave like OTP");
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+}
+
+#[test]
+fn trapping_async_context_gets_an_exit_message_for_a_gone_linkee() {
+    let vm = Vm::start_blocking(VmConfig::new()).expect("VM boots");
+    let node = vm.node();
+    let gone = idle(node);
+    gone.send_blocking(atom("stop")).expect("stop sent");
+    while gone.is_alive() {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let dead = gone.pid().clone();
+
+    let (tx, rx) = mpsc::channel();
+    node.spawn_process_blocking(
+        ProcessSpec::async_task(move |mut ctx| async move {
+            ctx.ready();
+            let linked = ctx.link(&dead).map_err(|e| e.to_string());
+            let exit = match ctx.recv_timeout::<OwnedTerm>(TIMEOUT).await {
+                Ok(Delivery::Exit { pid, reason, .. }) => Ok((pid, reason.as_atom())),
+                other => Err(format!("expected EXIT, got {other:?}")),
+            };
+            let _ = tx.send((linked, exit));
+            Ok(())
+        })
+        .trap_exit(true),
+    )
+    .expect("async process starts");
+
+    let (linked, exit) = rx.recv_timeout(TIMEOUT * 3).expect("async process reports");
+    linked.expect("a trapping caller links to a gone pid");
+    assert_eq!(
+        exit.expect("EXIT message"),
+        (gone.pid().clone(), Some(atom("noproc")))
+    );
+    drop(gone);
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+}

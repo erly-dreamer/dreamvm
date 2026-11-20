@@ -504,11 +504,39 @@ impl Wake for AsyncTaskWaker {
     }
 }
 
+/// A link, monitor, or exit signal a Rust home asks its driver to send.
+///
+/// It travels in the same queue as the home's messages, so signals from one
+/// process keep their order as OTP requires. The driver also records links and
+/// monitors on the sending actor.
+#[derive(Debug)]
+pub enum ProcessEffect {
+    Link {
+        target: RawWord,
+    },
+    Unlink {
+        target: RawWord,
+    },
+    Monitor {
+        target: RawWord,
+        monitor_ref: u64,
+    },
+    Demonitor {
+        target: RawWord,
+        monitor_ref: u64,
+    },
+    Exit {
+        target: RawWord,
+        reason: DetachedTerm,
+    },
+}
+
 pub enum AsyncDriverCommand {
     Send {
         target: RawWord,
         payload: DetachedTerm,
     },
+    Effect(ProcessEffect),
     StartCall {
         target: RawWord,
         req_payload: DetachedTerm,
@@ -550,6 +578,14 @@ impl AsyncHandle {
             .unwrap()
             .commands
             .push_back(AsyncDriverCommand::Send { target, payload });
+    }
+
+    pub fn effect(&self, effect: ProcessEffect) {
+        self.inner
+            .lock()
+            .unwrap()
+            .commands
+            .push_back(AsyncDriverCommand::Effect(effect));
     }
 
     pub fn recv(&self) -> impl Future<Output = DetachedTerm> + '_ {
@@ -1220,13 +1256,7 @@ pub enum ThreadOutboundEffect {
         target: RawWord,
         payload: DetachedTerm,
     },
-    Link {
-        target: RawWord,
-    },
-    Monitor {
-        target: RawWord,
-        monitor_ref: u64,
-    },
+    Effect(ProcessEffect),
     FinishedOk(DetachedTerm),
     FinishedExit(DetachedTerm),
 }
@@ -1318,27 +1348,26 @@ impl ThreadCtx {
         self.send(target, det);
     }
 
-    pub fn link(&self, target: RawWord) {
+    pub fn effect(&self, effect: ProcessEffect) {
         self.bridge
             .from_thread
             .lock()
             .unwrap()
-            .push_back(ThreadOutboundEffect::Link { target });
+            .push_back(ThreadOutboundEffect::Effect(effect));
         (self.wake_sched)();
     }
 
+    pub fn link(&self, target: RawWord) {
+        self.effect(ProcessEffect::Link { target });
+    }
+
     pub fn monitor(&self, target: RawWord) -> u64 {
-        let mon_ref = alloc_kernel_ref_id();
-        self.bridge
-            .from_thread
-            .lock()
-            .unwrap()
-            .push_back(ThreadOutboundEffect::Monitor {
-                target,
-                monitor_ref: mon_ref,
-            });
-        (self.wake_sched)();
-        mon_ref
+        let monitor_ref = alloc_kernel_ref_id();
+        self.effect(ProcessEffect::Monitor {
+            target,
+            monitor_ref,
+        });
+        monitor_ref
     }
 
     pub fn recv_timeout(&self, timeout: Duration) -> Option<DetachedTerm> {
@@ -1378,13 +1407,7 @@ pub enum ScopedOutbound {
         alias_ref: u64,
         payload: DetachedTerm,
     },
-    Link {
-        target: RawWord,
-    },
-    Monitor {
-        target: RawWord,
-        monitor_ref: u64,
-    },
+    Effect(ProcessEffect),
     CloseNormal(DetachedTerm),
     AbortKilled,
 }
@@ -1480,27 +1503,26 @@ impl<'scope> ScopedProcessCtx<'scope> {
         self.send(target, det);
     }
 
-    pub fn link(&self, target: RawWord) {
+    pub fn effect(&self, effect: ProcessEffect) {
         self.bridge
             .outbound
             .lock()
             .unwrap()
-            .push_back(ScopedOutbound::Link { target });
+            .push_back(ScopedOutbound::Effect(effect));
         (self.wake_sched)();
     }
 
+    pub fn link(&self, target: RawWord) {
+        self.effect(ProcessEffect::Link { target });
+    }
+
     pub fn monitor(&self, target: RawWord) -> u64 {
-        let mon_ref = alloc_kernel_ref_id();
-        self.bridge
-            .outbound
-            .lock()
-            .unwrap()
-            .push_back(ScopedOutbound::Monitor {
-                target,
-                monitor_ref: mon_ref,
-            });
-        (self.wake_sched)();
-        mon_ref
+        let monitor_ref = alloc_kernel_ref_id();
+        self.effect(ProcessEffect::Monitor {
+            target,
+            monitor_ref,
+        });
+        monitor_ref
     }
 
     pub fn recv_timeout(&self, timeout: Duration) -> Option<DetachedTerm> {

@@ -61,6 +61,7 @@ pub use crate::errors::{
     WaitError,
 };
 pub use crate::node_dest::{IntoNodeDest, NodeDest};
+pub use crate::process_effects::{ProcessEffectError, ProcessMonitor};
 
 /// One destination's result from [`Node::multi_call_blocking`].
 #[derive(Debug)]
@@ -523,20 +524,12 @@ impl AsyncCtx {
         T: for<'a> BeamDecode<'a>,
     {
         self.init_gate.mark_ready();
-        let raw_word: RawWord = self
+        let det = self
             .inner
-            .recv_timeout::<RawWord>(timeout)
+            .recv_raw_timeout(timeout)
             .await
-            .map_err(|_| RecvTimeout)?;
-        let slab = encode_to_detached_slab_with_node(
-            &raw_word,
-            Arc::clone(&self.node.core.inner.atoms),
-            Some(Arc::clone(&self.node.core.inner.resources)),
-            Some(&self.node.core.inner.nodes),
-            &self.node.core.inner.node_atom,
-            self.node.core.inner.creation,
-        )
-        .map_err(|_| RecvTimeout)?;
+            .ok_or(RecvTimeout)?;
+        let slab = detached_to_slab(&det).ok_or(RecvTimeout)?;
         let n = &self.node.core.inner;
         Ok(classify_delivery_slab(
             slab,
@@ -608,6 +601,102 @@ impl AsyncCtx {
     {
         self.init_gate.mark_ready();
         self.inner.apply(module, function, args).await
+    }
+
+    /// `link(Pid)`: links this process with `pid`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessEffectError::NoProcess`] if `pid` does not exist and
+    /// this process does not trap exits, as OTP's `link/1` raises `noproc`.
+    pub fn link(&self, pid: &Pid) -> Result<(), ProcessEffectError> {
+        crate::process_effects::link(self, pid)
+    }
+
+    /// `unlink(Pid)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessEffectError`] if the VM stopped or `pid` is remote.
+    pub fn unlink(&self, pid: &Pid) -> Result<(), ProcessEffectError> {
+        crate::process_effects::unlink(self, pid)
+    }
+
+    /// `exit(Pid, Reason)`: sends an exit signal; `kill` cannot be trapped.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessEffectError`] if the VM stopped, `pid` is remote, or
+    /// the reason cannot be encoded.
+    pub fn exit(&self, pid: &Pid, reason: impl IntoStopReason) -> Result<(), ProcessEffectError> {
+        crate::process_effects::exit(self, pid, reason)
+    }
+
+    /// `monitor(process, Pid)`: a monitor whose `DOWN` arrives as
+    /// [`Delivery::Down`], immediately with `noproc` if `pid` is gone.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessEffectError`] if the VM stopped or `pid` is remote.
+    pub fn monitor(&self, pid: &Pid) -> Result<ProcessMonitor, ProcessEffectError> {
+        crate::process_effects::monitor(self, pid)
+    }
+
+    /// `demonitor(Ref)`: removes the monitor. A `DOWN` already in the mailbox stays.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessEffectError::VmStopped`] if the VM stopped.
+    pub fn demonitor(&self, monitor: &ProcessMonitor) -> Result<(), ProcessEffectError> {
+        crate::process_effects::demonitor(self, monitor)
+    }
+
+    /// `erlang:send_after(Time, Dest, Msg)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessEffectError`] if the VM stopped, the destination is
+    /// remote, or `msg` cannot be encoded.
+    pub fn send_after<M: BeamEncode>(
+        &self,
+        to: impl Into<CoreDest>,
+        msg: M,
+        delay: Duration,
+    ) -> Result<Ref, ProcessEffectError> {
+        crate::process_effects::arm_timer(self, to.into(), &msg, delay, false)
+    }
+
+    /// `erlang:start_timer(Time, Dest, Msg)`: delivers `{timeout, TimerRef, Msg}`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessEffectError`] as [`Self::send_after`] does.
+    pub fn start_timer<M: BeamEncode>(
+        &self,
+        to: impl Into<CoreDest>,
+        msg: M,
+        delay: Duration,
+    ) -> Result<Ref, ProcessEffectError> {
+        crate::process_effects::arm_timer(self, to.into(), &msg, delay, true)
+    }
+
+    /// `erlang:cancel_timer(TimerRef)`: the time that was left, or `None` if
+    /// the timer already fired or was cancelled.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessEffectError::ForeignTimer`] for another VM's timer.
+    pub fn cancel_timer(&self, timer: &Ref) -> Result<Option<Duration>, ProcessEffectError> {
+        crate::process_effects::cancel_timer(self, timer)
+    }
+
+    /// `erlang:read_timer(TimerRef)`: the time left, or `None` if the timer is gone.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessEffectError::ForeignTimer`] for another VM's timer.
+    pub fn read_timer(&self, timer: &Ref) -> Result<Option<Duration>, ProcessEffectError> {
+        crate::process_effects::read_timer(self, timer)
     }
 
     /// Invokes a `.beam` `M:F(Args)` on this actor's **own** PID, catching BEAM exceptions.
@@ -751,15 +840,128 @@ impl ThreadCtx<'_, '_> {
         self.inner.call(target, &req, timeout)
     }
 
-    /// Establishes a bidirectional link with `target`.
-    pub fn link(&self, target: RawWord) {
-        self.inner.link(target);
+    /// `link(Pid)`: links this process with `pid`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessEffectError::NoProcess`] if `pid` does not exist and
+    /// this process does not trap exits, as OTP's `link/1` raises `noproc`.
+    pub fn link(&self, pid: &Pid) -> Result<(), ProcessEffectError> {
+        crate::process_effects::link(self, pid)
     }
 
-    /// Establishes a unidirectional monitor on `target`.
-    #[must_use]
-    pub fn monitor(&self, target: RawWord) -> u64 {
-        self.inner.monitor(target)
+    /// `unlink(Pid)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessEffectError`] if the VM stopped or `pid` is remote.
+    pub fn unlink(&self, pid: &Pid) -> Result<(), ProcessEffectError> {
+        crate::process_effects::unlink(self, pid)
+    }
+
+    /// `exit(Pid, Reason)`: sends an exit signal; `kill` cannot be trapped.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessEffectError`] if the VM stopped, `pid` is remote, or
+    /// the reason cannot be encoded.
+    pub fn exit(&self, pid: &Pid, reason: impl IntoStopReason) -> Result<(), ProcessEffectError> {
+        crate::process_effects::exit(self, pid, reason)
+    }
+
+    /// `monitor(process, Pid)`: a monitor whose `DOWN` arrives as
+    /// [`Delivery::Down`], immediately with `noproc` if `pid` is gone.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessEffectError`] if the VM stopped or `pid` is remote.
+    pub fn monitor(&self, pid: &Pid) -> Result<ProcessMonitor, ProcessEffectError> {
+        crate::process_effects::monitor(self, pid)
+    }
+
+    /// `demonitor(Ref)`: removes the monitor. A `DOWN` already in the mailbox stays.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessEffectError::VmStopped`] if the VM stopped.
+    pub fn demonitor(&self, monitor: &ProcessMonitor) -> Result<(), ProcessEffectError> {
+        crate::process_effects::demonitor(self, monitor)
+    }
+
+    /// `erlang:send_after(Time, Dest, Msg)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessEffectError`] if the VM stopped, the destination is
+    /// remote, or `msg` cannot be encoded.
+    pub fn send_after<M: BeamEncode>(
+        &self,
+        to: impl Into<CoreDest>,
+        msg: M,
+        delay: Duration,
+    ) -> Result<Ref, ProcessEffectError> {
+        crate::process_effects::arm_timer(self, to.into(), &msg, delay, false)
+    }
+
+    /// `erlang:start_timer(Time, Dest, Msg)`: delivers `{timeout, TimerRef, Msg}`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessEffectError`] as [`Self::send_after`] does.
+    pub fn start_timer<M: BeamEncode>(
+        &self,
+        to: impl Into<CoreDest>,
+        msg: M,
+        delay: Duration,
+    ) -> Result<Ref, ProcessEffectError> {
+        crate::process_effects::arm_timer(self, to.into(), &msg, delay, true)
+    }
+
+    /// `erlang:cancel_timer(TimerRef)`: the time that was left, or `None` if
+    /// the timer already fired or was cancelled.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessEffectError::ForeignTimer`] for another VM's timer.
+    pub fn cancel_timer(&self, timer: &Ref) -> Result<Option<Duration>, ProcessEffectError> {
+        crate::process_effects::cancel_timer(self, timer)
+    }
+
+    /// `erlang:read_timer(TimerRef)`: the time left, or `None` if the timer is gone.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessEffectError::ForeignTimer`] for another VM's timer.
+    pub fn read_timer(&self, timer: &Ref) -> Result<Option<Duration>, ProcessEffectError> {
+        crate::process_effects::read_timer(self, timer)
+    }
+}
+
+impl crate::process_effects::EffectHost for ThreadCtx<'_, '_> {
+    fn effect_node(&self) -> &Arc<crate::core_host::homes::CoreNodeInner> {
+        self.inner.node_inner()
+    }
+
+    fn effect_self(&self) -> RawWord {
+        self.inner.raw_pid()
+    }
+
+    fn push_effect(&self, effect: dreamvm_core_actor::ProcessEffect) {
+        self.inner.effect(effect);
+    }
+}
+
+impl crate::process_effects::EffectHost for AsyncCtx {
+    fn effect_node(&self) -> &Arc<crate::core_host::homes::CoreNodeInner> {
+        self.inner.node_inner()
+    }
+
+    fn effect_self(&self) -> RawWord {
+        self.inner.raw_pid()
+    }
+
+    fn push_effect(&self, effect: dreamvm_core_actor::ProcessEffect) {
+        self.inner.effect(effect);
     }
 }
 
