@@ -8,7 +8,8 @@ Layer: 9
 distributed node's identity, TCP or TLS listener, EPMD service ownership and
 registration, peer connection pool, simultaneous-connect arbitration,
 `net_ticktime` keepalive/timeout enforcement, `monitor_nodes` subscriptions,
-and in-process full-mesh test clusters.
+the subsystem hooks a distributed VM installs, and in-process full-mesh test
+clusters.
 
 Application code normally accesses distribution through `dreamvm-native`.
 `dreamvm-node` is the Layer-9 runtime coordinator composed by `dreamvm-cli` and
@@ -43,6 +44,23 @@ over [`dreamvm-core-word`](dreamvm-core-word.md),
   accept loop and optional `EpmdLease`, splitting `begin_shutdown` and
   `finish_shutdown` so listeners close before peers and EPMD release.
 
+### VM Distribution Hooks (`vm_hooks`)
+
+`NodeVmHooks` is the upper-layer `CoreSubsystemHooks` set a distributed VM
+installs once: the `erlang` distribution BIFs, remote send/link/monitor/exit
+and spawn routing, `nodes/1,2` and `monitor_nodes` bookkeeping,
+`net_kernel:start/1,2` and `net_kernel:stop/0`, and the VM's `pg` service. It
+runs on any VM that supplies `NodeVmParts` (pid directory, atom table, node
+table, and a `NodeVmIdentity` for the name and creation it runs under), so the
+`dreamvm` CLI and an embedded host-runtime VM share one implementation:
+
+- **Boot node**: a `BootNode` holds a `BoundNode` (listener bound and name
+  registered) that starts accepting when `net_sup` starts `net_kernel`, or on
+  `ensure_boot_accepting` for a boot without `net_sup`.
+- **On-demand node**: a `NodeBringup` qualifies `net_kernel:start` names and
+  starts a `StartedNode` on Tokio from the host's cookie, EPMD, listener, and
+  TLS configuration; a stop restores the replaced identity.
+
 ### EPMD Ownership (`epmd`)
 
 `EpmdLease`, `EpmdStrategy` (`Auto`, `Embedded`, and `External`), and
@@ -72,7 +90,8 @@ in-process full mesh of independent `CoreDreamNode` runtimes sharing one
 
 ## Layering and Verification
 
-`dreamvm-node` (Layer 9) depends downward on `dreamvm-distribution` (Layer 8),
+`dreamvm-node` (Layer 9) depends downward on `dreamvm-distribution` and
+`dreamvm-bif-pg` (Layer 8),
 `dreamvm-core-actor` (Layer 7), `dreamvm-core-heap` (Layer 5),
 `dreamvm-core-word` (Layer 4), `erly-erldist`, `erly-epmd-tokio`,
 `erly-epmd-host-tokio`, `erly-symbols`, `tokio`, and `rustls`.

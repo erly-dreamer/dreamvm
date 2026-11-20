@@ -127,9 +127,11 @@ drive all CLI execution paths over `CoreVm`:
 - Without a node name, `net_kernel:start/1,2` runs OTP's own
   `erl_distribution:start/1`. The VM routes the `net_sup` child start
   `{net_kernel, start_link, [Opts]}` to `dreamvm_net_kernel:start_link/1`, which
-  asks the hooks installed by `core_engine` for a bring-up through
-  `dreamvm_internal:start_distribution/6`. `daemon_cmd::dist_bringup` (shared
-  with the named boot) runs on Tokio and answers the waiting `net_sup`, so no
+  asks the VM's `dreamvm_node::NodeVmHooks` (installed by `core_engine`) for a
+  bring-up through `dreamvm_internal:start_distribution/6`.
+  `daemon_cmd::dist_bringup` implements that bring-up from the CLI's
+  configuration (shared with the named boot); it runs on Tokio and answers the
+  waiting `net_sup`, so no
   scheduler thread blocks. A refused EPMD name, an unusable configuration, or an
   invalid node name ends in `exit(nodistribution)` with OTP's log text. The
   child's termination (`net_kernel:stop/0`) closes the node and restores the
