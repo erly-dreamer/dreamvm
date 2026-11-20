@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use dreamvm::{CoreBootAction, CoreExecOutcome, CoreVm};
@@ -180,13 +180,9 @@ fn run_core_node_inner(
         assemble_core_init_args(&args, effective_vm_args, &otp_root_str)?;
 
     let tokio_handle = runtime.handle().clone();
-    install_signal_handlers(
-        &tokio_handle,
-        config.crashdump.path.clone(),
-        config.crashdump.dump_seconds,
-        config.crashdump.format,
-        None,
-    );
+    if let Some(owner) = vm.os_signals() {
+        set_otp_boot_dispositions(owner)?;
+    }
 
     let mut dist_rt: Option<CoreDistributionRuntime> = None;
     let mut epmd_port_override: Option<u16> = None;
@@ -361,30 +357,7 @@ fn run_core_node_inner(
         daemon_note!("dreamvm daemon: health probe binding on {bind_addr}");
     }
 
-    let boot_sigterm_active = Arc::new(AtomicBool::new(true));
-    let boot_sigterm_watch = {
-        #[cfg(unix)]
-        {
-            use tokio::signal::unix::{SignalKind, signal};
-            let active = Arc::clone(&boot_sigterm_active);
-            let term = runtime.block_on(async { signal(SignalKind::terminate()) });
-            Some(tokio_handle.spawn(async move {
-                let Ok(mut term) = term else {
-                    return;
-                };
-                term.recv().await;
-                if !active.load(Ordering::Acquire) {
-                    return;
-                }
-                daemon_enote!("dreamvm daemon: SIGTERM during boot -- exiting");
-                dreamvm_resources::process_exit::exit(0);
-            }))
-        }
-        #[cfg(not(unix))]
-        {
-            None::<tokio::task::JoinHandle<()>>
-        }
-    };
+    set_sigterm_cancels_boot(true);
 
     // If `-master Node` was supplied, connect before running the boot script.
     if let Some(master) = post_boot_flags
@@ -424,9 +397,6 @@ fn run_core_node_inner(
         startup_flags_follow,
     )? {
         shutdown_dist_rt(runtime, dist_rt.take());
-        if let Some(w) = boot_sigterm_watch {
-            w.abort();
-        }
         return Ok(early_exit);
     }
 
@@ -442,9 +412,6 @@ fn run_core_node_inner(
     )?;
     if let Some(early_exit) = start_apps_exit {
         shutdown_dist_rt(runtime, dist_rt.take());
-        if let Some(w) = boot_sigterm_watch {
-            w.abort();
-        }
         return Ok(early_exit);
     }
 
@@ -508,9 +475,6 @@ fn run_core_node_inner(
             t.abort();
         }
         shutdown_dist_rt(runtime, dist_rt.take());
-        if let Some(w) = boot_sigterm_watch {
-            w.abort();
-        }
         return Ok(early_exit);
     }
 
@@ -541,9 +505,6 @@ fn run_core_node_inner(
                     t.abort();
                 }
                 shutdown_dist_rt(runtime, dist_rt.take());
-                if let Some(w) = boot_sigterm_watch {
-                    w.abort();
-                }
                 return Ok(halt_code_for_exit(code));
             }
             Ok(CoreExecOutcome::Value(_)) => {}
@@ -556,9 +517,6 @@ fn run_core_node_inner(
                     t.abort();
                 }
                 shutdown_dist_rt(runtime, dist_rt.take());
-                if let Some(w) = boot_sigterm_watch {
-                    w.abort();
-                }
                 return Ok(EXIT_EXCEPTION);
             }
             Err(err) => {
@@ -566,9 +524,6 @@ fn run_core_node_inner(
                     t.abort();
                 }
                 shutdown_dist_rt(runtime, dist_rt.take());
-                if let Some(w) = boot_sigterm_watch {
-                    w.abort();
-                }
                 return Err(DaemonError::load(err.to_string()));
             }
         }
@@ -581,31 +536,18 @@ fn run_core_node_inner(
 
     // 9. Steady-state serve loop until `erlang:halt` / `init:stop` or `SIGTERM` / `SIGINT`.
     let stop_flag = Arc::new(AtomicBool::new(false));
-    let mut shutdown_signals = runtime.block_on(async { ShutdownSignals::new() });
-    boot_sigterm_active.store(false, Ordering::Release);
-    if let Some(w) = boot_sigterm_watch {
-        w.abort();
-    }
+    let interrupt = vm
+        .os_signals()
+        .and_then(|owner| trap_interrupt(owner, &stop_flag, vm.dir()));
+    set_sigterm_cancels_boot(false);
     health_ready.set_ready();
     sd_notify_ready();
-
-    let stop_sig = Arc::clone(&stop_flag);
-    let dir_wake = Arc::clone(vm.dir());
-    let sig_handle = tokio_handle.clone();
-    let sig_task = tokio_handle.spawn(async move {
-        shutdown_signals.recv().await;
-        sd_notify_stopping();
-        arm_forced_shutdown_signal(&sig_handle, shutdown_signals);
-        stop_sig.store(true, Ordering::Release);
-        for shard in &dir_wake.shards {
-            shard.doorbell.notify();
-        }
-    });
 
     let halt_res = vm
         .park_daemon_until_halt_or_stop(&stop_flag)
         .map_err(|e| DaemonError::load(e.to_string()))?;
-    sig_task.abort();
+    sd_notify_stopping();
+    drop(interrupt);
     if let Some(t) = seed_task.take() {
         t.abort();
     }

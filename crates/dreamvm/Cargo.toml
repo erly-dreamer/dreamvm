@@ -36,6 +36,7 @@ dreamvm-core-word = { path = "../dreamvm-core-word" }
 dreamvm-ets = { path = "../dreamvm-ets" }
 dreamvm-logging = { path = "../dreamvm-logging" }
 dreamvm-port = { path = "../dreamvm-port" }
+dreamvm-os-signal = { workspace = true }
 dreamvm-resources = { path = "../dreamvm-resources" }
 erly-etf = { workspace = true }
 erly-symbols = { workspace = true }

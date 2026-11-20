@@ -46,11 +46,11 @@ pub(crate) use init_args::{extract_boot_flag, extract_boot_var_flags, inject_scr
 #[cfg(feature = "oom-hook")]
 use signals::oom_hook_fn;
 use signals::{
-    PanicCapture, ShutdownSignals, arm_forced_shutdown_signal, daemon_crash_reason,
-    install_oom_hook,
+    PanicCapture, daemon_crash_reason, install_oom_hook, set_otp_boot_dispositions,
+    set_sigterm_cancels_boot, trap_interrupt,
 };
 pub(crate) use signals::{
-    install_signal_handlers, sd_notify_ready, sd_notify_stopping, write_crashdump_now,
+    sd_notify_ready, sd_notify_stopping, undelivered_os_signal, write_crashdump_now,
 };
 use sys_config::{
     collect_daemon_env_tuples, load_daemon_sys_configs, load_unprepared_file_sys_configs,

@@ -1,96 +1,85 @@
-//! Shutdown signals, OOM and crash dumps, SIGHUP log reopen, and `sd_notify`.
+//! OS signal dispositions, OOM and crash dumps, and `sd_notify`.
+
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::*;
 
-/// Persistent SIGTERM/SIGINT receivers for the orderly-shutdown trigger.
-#[cfg(unix)]
-pub(super) struct ShutdownSignals {
-    term: Option<tokio::signal::unix::Signal>,
-    intr: Option<tokio::signal::unix::Signal>,
-}
+/// Boot dispositions of the signals OTP's emulator manages
+/// (`erts/emulator/sys/unix/sys.c`): `erts_sys_unix_later_init` handles
+/// SIGTERM and SIGUSR1 and ignores SIGCHLD, and `init_break_handler` handles
+/// SIGQUIT. Kernel's `erl_signal_handler` turns the handled ones into
+/// `init:stop/0`, `erlang:halt("Received SIGUSR1")`, and `erlang:halt/0`.
+/// SIGINT belongs to the break path; see [`trap_interrupt`].
+pub(super) fn set_otp_boot_dispositions(
+    owner: &dreamvm_os_signal::OsSignalOwner,
+) -> Result<(), DaemonError> {
+    use dreamvm_os_signal::{Disposition, OsSignal};
 
-#[cfg(unix)]
-impl ShutdownSignals {
-    pub(super) fn new() -> Self {
-        use tokio::signal::unix::{SignalKind, signal};
-
-        Self {
-            term: signal(SignalKind::terminate()).ok(),
-            intr: signal(SignalKind::interrupt()).ok(),
-        }
-    }
-
-    pub(super) async fn recv(&mut self) {
-        match (&mut self.term, &mut self.intr) {
-            (Some(term), Some(intr)) => tokio::select! {
-                _ = term.recv() => {},
-                _ = intr.recv() => {},
-            },
-            (Some(term), None) => {
-                term.recv().await;
-            }
-            (None, Some(intr)) => {
-                intr.recv().await;
-            }
-            (None, None) => {
-                let _ = tokio::signal::ctrl_c().await;
+    for (signal, disposition) in [
+        (OsSignal::Term, Disposition::Handle),
+        (OsSignal::Usr1, Disposition::Handle),
+        (OsSignal::Chld, Disposition::Ignore),
+        (OsSignal::Quit, Disposition::Handle),
+    ] {
+        match owner.set_disposition(signal, disposition) {
+            Ok(()) | Err(dreamvm_os_signal::SetError::Unsupported(_)) => {}
+            Err(error) => {
+                return Err(DaemonError::load(format!(
+                    "cannot set the boot disposition of {}: {error}",
+                    signal.name()
+                )));
             }
         }
     }
+    Ok(())
+}
 
-    /// Receive the next termination signal once graceful shutdown has begun.
-    async fn recv_forced(&mut self) -> i32 {
-        match (&mut self.term, &mut self.intr) {
-            (Some(term), Some(intr)) => tokio::select! {
-                _ = term.recv() => 143,
-                _ = intr.recv() => 130,
-            },
-            (Some(term), None) => {
-                term.recv().await;
-                143
-            }
-            (None, Some(intr)) => {
-                intr.recv().await;
-                130
-            }
-            (None, None) => {
-                let _ = tokio::signal::ctrl_c().await;
-                130
+/// Whether a handled SIGTERM that finds no `erl_signal_server` exits the
+/// daemon. OTP drops such a signal; DREAM's slower boot widens that window,
+/// so until the serve loop starts a SIGTERM cancels the boot instead.
+static SIGTERM_CANCELS_BOOT: AtomicBool = AtomicBool::new(false);
+
+/// Starts or ends the window in which SIGTERM cancels the boot.
+pub(super) fn set_sigterm_cancels_boot(active: bool) {
+    SIGTERM_CANCELS_BOOT.store(active, Ordering::Release);
+}
+
+/// The CLI VM's answer to a handled signal no `erl_signal_server` received.
+pub(crate) fn undelivered_os_signal(signal: dreamvm_os_signal::OsSignal) {
+    if signal == dreamvm_os_signal::OsSignal::Term && SIGTERM_CANCELS_BOOT.load(Ordering::Acquire) {
+        daemon_enote!("dreamvm daemon: SIGTERM during boot -- exiting");
+        dreamvm_resources::process_exit::exit(0);
+    }
+}
+
+/// Traps SIGINT for the serve loop: the first stops the VM in order, and a
+/// second during that shutdown exits at once, as a second break request does
+/// in OTP (`sys.c::break_requested`).
+pub(super) fn trap_interrupt(
+    owner: &dreamvm_os_signal::OsSignalOwner,
+    stop_flag: &Arc<AtomicBool>,
+    dir: &Arc<dreamvm_core_actor::PidSlotDirectory>,
+) -> Option<dreamvm_os_signal::SignalTrap> {
+    let stop_flag = Arc::clone(stop_flag);
+    let dir = Arc::downgrade(dir);
+    let trap = owner.trap(dreamvm_os_signal::OsSignal::Int, move |_| {
+        if stop_flag.swap(true, Ordering::AcqRel) {
+            daemon_enote!("dreamvm daemon: second shutdown signal -- forcing exit");
+            dreamvm_resources::process_exit::exit(130);
+        }
+        if let Some(dir) = dir.upgrade() {
+            for shard in &dir.shards {
+                shard.doorbell.notify();
             }
         }
-    }
-}
-
-#[cfg(not(unix))]
-pub(super) struct ShutdownSignals;
-
-#[cfg(not(unix))]
-impl ShutdownSignals {
-    pub(super) fn new() -> Self {
-        Self
-    }
-
-    pub(super) async fn recv(&mut self) {
-        let _ = tokio::signal::ctrl_c().await;
-    }
-
-    async fn recv_forced(&mut self) -> i32 {
-        let _ = tokio::signal::ctrl_c().await;
-        1
-    }
-}
-
-/// After graceful shutdown has started, make a second termination signal an
-/// immediate operator override.
-pub(super) fn arm_forced_shutdown_signal(
-    handle: &tokio::runtime::Handle,
-    mut signals: ShutdownSignals,
-) {
-    handle.spawn(async move {
-        let code = signals.recv_forced().await;
-        daemon_enote!("dreamvm daemon: second shutdown signal -- forcing exit");
-        dreamvm_resources::process_exit::exit(code);
     });
+    match trap {
+        Ok(trap) => Some(trap),
+        Err(error) => {
+            tracing::warn!("SIGINT shutdown trap not available: {error}");
+            None
+        }
+    }
 }
 
 /// Process-global crashdump path snapshot for the OOM hook.
@@ -354,144 +343,6 @@ pub(crate) fn write_crashdump_now(
             Err(e) => eprintln!("dreamvm: CBOR crashdump write failed: {e}"),
         }
     }
-}
-
-/// Reopen stderr (fd 2) on the same path it currently points to.
-#[cfg(unix)]
-pub(super) fn reopen_stderr_log_fd() -> std::io::Result<bool> {
-    use rustix::fs::{Mode, OFlags, open};
-    use rustix::stdio::dup2_stderr;
-
-    #[cfg(target_os = "linux")]
-    let log_path = {
-        let link = std::fs::read_link("/proc/self/fd/2")?;
-        if !link.is_absolute() {
-            return Ok(false);
-        }
-        let s = link.to_string_lossy();
-        if s.starts_with("socket:") || s.starts_with("pipe:") || s.starts_with("anon_inode:") {
-            return Ok(false);
-        }
-        link
-    };
-    #[cfg(not(target_os = "linux"))]
-    {
-        return Ok(false);
-    }
-
-    {
-        use std::io::Write as _;
-        let _ = std::io::stderr().flush();
-    }
-
-    let new_fd = open(
-        log_path.as_os_str(),
-        OFlags::WRONLY | OFlags::CREATE | OFlags::APPEND,
-        Mode::from_raw_mode(0o644),
-    )?;
-
-    dup2_stderr(new_fd).map_err(std::io::Error::from)?;
-    Ok(true)
-}
-
-/// Install OS-level SIGUSR1 / SIGUSR2 / SIGHUP signal handlers for the daemon's lifetime.
-#[cfg(unix)]
-pub(crate) fn install_signal_handlers(
-    handle: &tokio::runtime::Handle,
-    crashdump_path: Option<std::path::PathBuf>,
-    erl_crash_dump_seconds: Option<u64>,
-    crashdump_format: dreamvm_config::CrashdumpFormat,
-    logging_backend: Option<Arc<dreamvm_logging::Backend>>,
-) {
-    use tokio::signal::unix::{SignalKind, signal};
-
-    let path_usr1 = crashdump_path.clone();
-    let secs_usr1 = erl_crash_dump_seconds;
-    handle.spawn(async move {
-        let mut stream = match signal(SignalKind::user_defined1()) {
-            Ok(s) => s,
-            Err(e) => {
-                tracing::warn!("SIGUSR1 handler not available: {e}");
-                return;
-            }
-        };
-        loop {
-            stream.recv().await;
-            tracing::info!("SIGUSR1 received -- writing crashdump (no VM stop)");
-            write_crashdump_now(
-                "Received SIGUSR1",
-                logging_backend.as_deref(),
-                path_usr1.as_deref(),
-                secs_usr1,
-                crashdump_format,
-            );
-        }
-    });
-
-    handle.spawn(async move {
-        let mut stream = match signal(SignalKind::user_defined2()) {
-            Ok(s) => s,
-            Err(e) => {
-                tracing::warn!("SIGUSR2 handler not available: {e}");
-                return;
-            }
-        };
-        loop {
-            stream.recv().await;
-            tracing::info!(
-                "SIGUSR2 received (heart protocol signal) -- \
-                 heart is not supported, ignoring"
-            );
-        }
-    });
-
-    handle.spawn(async move {
-        let mut stream = match signal(SignalKind::hangup()) {
-            Ok(s) => s,
-            Err(e) => {
-                tracing::warn!("SIGHUP handler not available: {e}");
-                return;
-            }
-        };
-        loop {
-            stream.recv().await;
-            match reopen_stderr_log_fd() {
-                Ok(true) => {
-                    tracing::info!(
-                        "SIGHUP received -- stderr fd reopened on new log file \
-                         (rename-and-create logrotate)"
-                    );
-                }
-                Ok(false) => {
-                    let _ = {
-                        use std::io::Write as _;
-                        std::io::stderr().flush()
-                    };
-                    tracing::info!(
-                        "SIGHUP received -- stderr flushed; \
-                         fd reopen skipped (fd 2 is not a named file, \
-                         or not on Linux)"
-                    );
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        "SIGHUP received -- stderr fd reopen failed: {e}; \
-                         continuing on old fd"
-                    );
-                }
-            }
-        }
-    });
-}
-
-#[cfg(not(unix))]
-pub(crate) fn install_signal_handlers(
-    _handle: &tokio::runtime::Handle,
-    _crashdump_path: Option<std::path::PathBuf>,
-    _erl_crash_dump_seconds: Option<u64>,
-    _crashdump_format: dreamvm_config::CrashdumpFormat,
-    _logging_backend: Option<Arc<dreamvm_logging::Backend>>,
-) {
 }
 
 #[cfg(unix)]

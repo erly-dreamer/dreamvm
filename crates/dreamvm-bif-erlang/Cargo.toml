@@ -24,6 +24,7 @@ dreamvm-core-bif = { workspace = true }
 dreamvm-core-code = { workspace = true }
 dreamvm-core-heap = { workspace = true }
 dreamvm-core-word = { workspace = true }
+dreamvm-os-signal = { workspace = true }
 dreamvm-resources = { path = "../dreamvm-resources" }
 erly-beam-format = { workspace = true }
 erly-symbols = { workspace = true }

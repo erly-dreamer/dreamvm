@@ -38,6 +38,7 @@ pub(crate) fn layer_map() -> HashMap<&'static str, u32> {
         // Layer 4: foundation crates above erly.
         ("dreamvm-alloc", 4),
         ("dreamvm-core-word", 4),
+        ("dreamvm-os-signal", 4),
         // Layer 5: heap, BIF ABI, resources, NIF codec, and ETF wire codec.
         ("dreamvm-core-heap", 5),
         ("dreamvm-core-bif", 5),

@@ -665,36 +665,35 @@ fn impl_os_getpid_0<'call>(
     call.return_built(|b| b.string_charlist(&pid_str))
 }
 
+/// `os:set_signal/2` (`erts/emulator/beam/erl_bif_os.c::os_set_signal_2`).
+///
+/// OTP checks the option first and raises `badarg` with `cause => badopt`,
+/// then raises plain `badarg` for a name `signalterm_to_signum`
+/// (`erts/emulator/sys/unix/sys.c`) does not know. A VM that does not own the
+/// process's OS signals answers as OTP does where `erts_set_signal` reports
+/// no signal support (`erts/emulator/sys/win32/sys.c`): `badarg`.
 fn impl_os_set_signal_2<'call>(
     call: &mut CompatNativeCall<'call>,
     args: CompatBifArgs<'call>,
 ) -> CompatOutcome<'call> {
-    let sig_ok = args.get(0).and_then(|t| t.as_atom_str()).is_some_and(|s| {
-        matches!(
-            s.as_str(),
-            "sighup"
-                | "sigquit"
-                | "sigabrt"
-                | "sigalrm"
-                | "sigterm"
-                | "sigusr1"
-                | "sigusr2"
-                | "sigchld"
-                | "sigstop"
-                | "sigtstp"
-                | "sigcont"
-                | "sigwinch"
-                | "siginfo"
-        )
-    });
-    let opt_ok = args
-        .get(1)
+    use dreamvm_os_signal::{Disposition, OsSignal};
+
+    let disposition = match args.get(1).and_then(|t| t.as_atom_str()).as_deref() {
+        Some("default") => Disposition::Default,
+        Some("ignore") => Disposition::Ignore,
+        Some("handle") => Disposition::Handle,
+        _ => return call.raise(CompatExceptionSpec::BadOption),
+    };
+    let Some(signal) = args
+        .get(0)
         .and_then(|t| t.as_atom_str())
-        .is_some_and(|s| matches!(s.as_str(), "default" | "handle" | "ignore"));
-    if sig_ok && opt_ok {
-        call.return_atom_str("ok")
-    } else {
-        call.raise(CompatExceptionSpec::Badarg)
+        .and_then(|name| OsSignal::from_set_signal_name(&name))
+    else {
+        return call.raise(CompatExceptionSpec::Badarg);
+    };
+    match dreamvm_os_signal::set_signal(signal, disposition) {
+        Ok(()) => call.return_atom_str("ok"),
+        Err(_) => call.raise(CompatExceptionSpec::Badarg),
     }
 }
 

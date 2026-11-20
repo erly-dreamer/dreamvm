@@ -228,6 +228,12 @@ pub enum CoreVmError {
     /// Driving the native JIT backend failed.
     #[error("JIT execution failed: {0}")]
     Jit(String),
+    /// Another VM in this process already owns the process's OS signals.
+    #[error("another VM in this process already owns OS signals")]
+    OsSignalsOwned,
+    /// The OS signal dispatcher could not start.
+    #[error("cannot start the OS signal dispatcher: {0}")]
+    OsSignalDispatcher(std::io::Error),
     /// An invocation exceeded the configured turn cap without completing.
     #[error("execution of {mfa} exceeded max_turns ({max_turns})")]
     TurnLimitExceeded {
@@ -276,6 +282,7 @@ pub struct CoreVm {
     jit_backend: Option<Box<dyn CoreJitBackend>>,
     config: CoreVmConfig,
     kernel_io_ready: bool,
+    os_signals: Option<dreamvm_os_signal::OsSignalOwner>,
 }
 
 impl Default for CoreVm {
@@ -365,6 +372,7 @@ impl CoreVm {
             atoms: Arc::clone(&atoms),
             resources: shared_resources,
             ext_hooks: RwLock::new(None),
+            os_signal_scope: RwLock::new(None),
         });
         dir.set_subsystems(Some(
             Arc::clone(&subsystems) as Arc<dyn dreamvm_core_actor::CoreSubsystemHooks>
@@ -386,6 +394,7 @@ impl CoreVm {
             jit_backend: None,
             config,
             kernel_io_ready: false,
+            os_signals: None,
         }
     }
 
@@ -445,6 +454,65 @@ impl CoreVm {
             .write()
             .unwrap_or_else(|e| e.into_inner()) = hooks;
         self.dir.bump_subsystems_epoch();
+    }
+
+    /// Makes this VM the owner of the process's OS signals.
+    ///
+    /// Afterwards `os:set_signal/2` changes the process's signal dispositions,
+    /// and each signal set to `handle` is sent as `{notify, Signal}` to the
+    /// process registered as `erl_signal_server`, as OTP's signal dispatcher
+    /// does (`erts/emulator/sys/unix/sys.c::signal_notify_requested`). OTP
+    /// drops a signal that arrives while no such process is registered; here
+    /// it goes to `undelivered` instead, which may simply ignore it.
+    /// Every disposition starts as `default`. Without a claim,
+    /// `os:set_signal/2` raises `badarg`, OTP's answer where the runtime
+    /// cannot deliver signals. Dropping the VM releases the claim and restores
+    /// the default action of each signal it changed.
+    ///
+    /// # Errors
+    ///
+    /// [`CoreVmError::OsSignalsOwned`] when another VM in the process holds the
+    /// claim, and [`CoreVmError::OsSignalDispatcher`] when the dispatcher
+    /// thread cannot start.
+    pub fn claim_os_signals(
+        &mut self,
+        undelivered: impl Fn(dreamvm_os_signal::OsSignal) + Send + Sync + 'static,
+    ) -> Result<&dreamvm_os_signal::OsSignalOwner, CoreVmError> {
+        if self.os_signals.is_none() {
+            let dir = Arc::downgrade(&self.dir);
+            let atoms = Arc::clone(&self.atoms);
+            let owner = dreamvm_os_signal::claim(move |signal| {
+                let delivered = dir
+                    .upgrade()
+                    .is_some_and(|dir| notify_erl_signal_server(&dir, &atoms, signal));
+                if !delivered {
+                    undelivered(signal);
+                }
+            })
+            .map_err(|error| match error {
+                dreamvm_os_signal::ClaimError::AlreadyOwned => CoreVmError::OsSignalsOwned,
+                dreamvm_os_signal::ClaimError::Dispatcher(error) => {
+                    CoreVmError::OsSignalDispatcher(error)
+                }
+            })?;
+            *self
+                .subsystems
+                .os_signal_scope
+                .write()
+                .unwrap_or_else(|e| e.into_inner()) = Some(owner.scope());
+            self.dir.bump_subsystems_epoch();
+            self.os_signals = Some(owner);
+        }
+        Ok(self
+            .os_signals
+            .as_ref()
+            .expect("the claim was stored above"))
+    }
+
+    /// The OS signal claim, when [`Self::claim_os_signals`] has succeeded.
+    #[must_use]
+    pub fn os_signals(&self) -> Option<&dreamvm_os_signal::OsSignalOwner> {
+        self.os_signals.as_ref()
     }
 
     /// Enables monotonic wall-clock timer evaluation and doorbell parking for live CLI/daemon runs.
@@ -549,19 +617,22 @@ impl CoreVm {
         );
         let file_reg = Arc::clone(&self.file_registry);
         let sock_reg = Arc::clone(&self.socket_registry);
+        let os_scope = self.subsystems.os_signal_scope();
         let ets_reg = Arc::clone(&self.ets_registry);
         let budget = self.config.reduction_budget;
         let max_turns = self.config.max_turns;
         match &mut self.cluster {
             CoreClusterBackend::Single(sim) => {
-                dreamvm_ets::core_rehost::with_active_core_ets_registry(&ets_reg, || {
-                    dreamvm_bif_file::core_file::with_core_file_registry(file_reg, || {
-                        dreamvm_bif_inet::core_inet::with_core_socket_registry(sock_reg, || {
-                            sim.load_beam_module(code_mod, budget, max_turns)
-                                .map_err(|e| CoreVmError::BeamLoad {
-                                    label: mod_name.clone(),
-                                    detail: format!("{e:?}"),
-                                })
+                dreamvm_os_signal::with_thread_scope(os_scope, || {
+                    dreamvm_ets::core_rehost::with_active_core_ets_registry(&ets_reg, || {
+                        dreamvm_bif_file::core_file::with_core_file_registry(file_reg, || {
+                            dreamvm_bif_inet::core_inet::with_core_socket_registry(sock_reg, || {
+                                sim.load_beam_module(code_mod, budget, max_turns)
+                                    .map_err(|e| CoreVmError::BeamLoad {
+                                        label: mod_name.clone(),
+                                        detail: format!("{e:?}"),
+                                    })
+                            })
                         })
                     })
                 })?;
@@ -862,18 +933,21 @@ impl CoreVm {
         let ets_reg = Arc::clone(&self.ets_registry);
         let file_reg = Arc::clone(&self.file_registry);
         let sock_reg = Arc::clone(&self.socket_registry);
+        let os_scope = self.subsystems.os_signal_scope();
         let budget = self.config.reduction_budget;
         let out = match &mut self.cluster {
             CoreClusterBackend::Single(sim) => {
-                dreamvm_ets::core_rehost::with_active_core_ets_registry(&ets_reg, || {
-                    dreamvm_bif_file::core_file::with_core_file_registry(file_reg, || {
-                        dreamvm_bif_inet::core_inet::with_core_socket_registry(sock_reg, || {
-                            if let Some(jit) = &mut self.jit_backend {
-                                jit.park_cluster_until_halt_or_stop(sim, budget, stop_flag)
-                                    .map_err(CoreVmError::Jit)
-                            } else {
-                                Ok(sim.park_until_halt_or_stop(budget, stop_flag, None))
-                            }
+                dreamvm_os_signal::with_thread_scope(os_scope, || {
+                    dreamvm_ets::core_rehost::with_active_core_ets_registry(&ets_reg, || {
+                        dreamvm_bif_file::core_file::with_core_file_registry(file_reg, || {
+                            dreamvm_bif_inet::core_inet::with_core_socket_registry(sock_reg, || {
+                                if let Some(jit) = &mut self.jit_backend {
+                                    jit.park_cluster_until_halt_or_stop(sim, budget, stop_flag)
+                                        .map_err(CoreVmError::Jit)
+                                } else {
+                                    Ok(sim.park_until_halt_or_stop(budget, stop_flag, None))
+                                }
+                            })
                         })
                     })
                 })
@@ -1065,19 +1139,22 @@ impl CoreVm {
         let ets_reg = Arc::clone(&self.ets_registry);
         let file_reg = Arc::clone(&self.file_registry);
         let sock_reg = Arc::clone(&self.socket_registry);
+        let os_scope = self.subsystems.os_signal_scope();
         let budget = self.config.reduction_budget;
         let max_turns = self.config.max_turns;
         let res = match &mut self.cluster {
             CoreClusterBackend::Single(sim) => {
-                dreamvm_ets::core_rehost::with_active_core_ets_registry(&ets_reg, || {
-                    dreamvm_bif_file::core_file::with_core_file_registry(file_reg, || {
-                        dreamvm_bif_inet::core_inet::with_core_socket_registry(sock_reg, || {
-                            if let Some(jit) = &mut self.jit_backend {
-                                jit.run_cluster_until_quiescent(sim, budget, max_turns)
-                                    .map_err(CoreVmError::Jit)
-                            } else {
-                                Ok(sim.run_until_quiescent(budget, max_turns))
-                            }
+                dreamvm_os_signal::with_thread_scope(os_scope, || {
+                    dreamvm_ets::core_rehost::with_active_core_ets_registry(&ets_reg, || {
+                        dreamvm_bif_file::core_file::with_core_file_registry(file_reg, || {
+                            dreamvm_bif_inet::core_inet::with_core_socket_registry(sock_reg, || {
+                                if let Some(jit) = &mut self.jit_backend {
+                                    jit.run_cluster_until_quiescent(sim, budget, max_turns)
+                                        .map_err(CoreVmError::Jit)
+                                } else {
+                                    Ok(sim.run_until_quiescent(budget, max_turns))
+                                }
+                            })
                         })
                     })
                 })
@@ -2051,6 +2128,37 @@ fn attach_rustler_lease_to_core_vm(
     Some(lease)
 }
 
+/// Sends `{notify, Signal}` to `erl_signal_server`, as
+/// `signal_notify_requested` does in OTP. Returns `false` when no process has
+/// that name.
+///
+/// Runs on the signal dispatcher thread; queueing a message never waits for
+/// a scheduler.
+fn notify_erl_signal_server(
+    dir: &dreamvm_core_actor::PidSlotDirectory,
+    atoms: &AtomTable,
+    signal: dreamvm_os_signal::OsSignal,
+) -> bool {
+    let Some(server) = dir.whereis_name(atoms.intern("erl_signal_server")) else {
+        return false;
+    };
+    let mut owner = RegionOwner::with_capacity(4, 0);
+    let Some(message) = owner.try_alloc_tuple2(
+        RawWord::atom(atoms.intern("notify")),
+        RawWord::atom(atoms.intern(signal.name())),
+    ) else {
+        return false;
+    };
+    let payload = DetachedTerm::from_owner(&mut owner, message);
+    dir.send_signal(
+        server,
+        dreamvm_core_actor::SignalEnvelope::Message {
+            from: RawWord::nil(),
+            payload,
+        },
+    )
+}
+
 struct CoreVmSubsystems {
     dir: std::sync::Weak<dreamvm_core_actor::PidSlotDirectory>,
     ets_registry: Arc<dreamvm_ets::core_rehost::CoreEtsRegistry>,
@@ -2061,9 +2169,18 @@ struct CoreVmSubsystems {
     atoms: Arc<AtomTable>,
     resources: dreamvm_core_heap::cold_resources::SharedColdResourceTable,
     ext_hooks: RwLock<Option<Arc<dyn dreamvm_core_actor::CoreSubsystemHooks>>>,
+    /// Set once this VM claims the process's OS signals.
+    os_signal_scope: RwLock<Option<dreamvm_os_signal::OsSignalScope>>,
 }
 
 impl CoreVmSubsystems {
+    fn os_signal_scope(&self) -> Option<dreamvm_os_signal::OsSignalScope> {
+        self.os_signal_scope
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
     fn map_port_err(&self, err: dreamvm_port::core_port_host::CorePortErr) -> u32 {
         use dreamvm_port::core_port_host::CorePortErr;
         match err {
@@ -2105,6 +2222,7 @@ impl dreamvm_core_actor::CoreSubsystemHooks for CoreVmSubsystems {
         dreamvm_bif_inet::core_inet::set_thread_core_socket_registry(Some(Arc::clone(
             &self.socket_registry,
         )));
+        dreamvm_os_signal::bind_thread_scope(self.os_signal_scope());
         self.with_ext((), |ext| ext.on_scheduler_thread_start(sched_id));
     }
 
@@ -2112,6 +2230,7 @@ impl dreamvm_core_actor::CoreSubsystemHooks for CoreVmSubsystems {
         self.with_ext((), |ext| ext.on_scheduler_thread_stop(sched_id));
         dreamvm_bif_file::core_file::set_thread_core_file_registry(None);
         dreamvm_bif_inet::core_inet::set_thread_core_socket_registry(None);
+        dreamvm_os_signal::bind_thread_scope(None);
     }
 
     fn on_actor_exit(&self, dead_pid: RawWord, reason_atom: u32, reason: &DetachedTerm) {

@@ -7,6 +7,8 @@ members = [
     "crates/xtask",
     # Isolated default-off allocation-origin provider qualification (ADR 0052).
     "crates/dreamvm-alloc",
+    # Process-wide OS signal ownership and delivery (layer 4).
+    "crates/dreamvm-os-signal",
     # Versioned, deterministic, sans-I/O envelope for pre-lowered runtime
     # modules (layer 7). Runtime selection and admission remain downstream.
     "crates/dreamvm-boot-image",
@@ -115,6 +117,7 @@ dreamvm-core-bif = { path = "crates/dreamvm-core-bif", version = "0.8.0-dev" }
 dreamvm-core-code = { path = "crates/dreamvm-core-code", version = "0.8.0-dev" }
 dreamvm-core-actor = { path = "crates/dreamvm-core-actor", version = "0.8.0-dev" }
 dreamvm-core-exec = { path = "crates/dreamvm-core-exec", version = "0.8.0-dev" }
+dreamvm-os-signal = { path = "crates/dreamvm-os-signal", version = "0.8.0-dev" }
 # erly foundation crates consumed via path dependency. DREAM v0.1
 # consumes the pre-concurrency foundation tier only; later milestones
 # add the runtime-tier crates per `~/projects/dreamvm-docs/erly-consumption-map/`.
@@ -256,6 +259,7 @@ erly-pg-host-core = { path = "../erly/crates/erly-pg-host-core" }
 # ADR 0015 C9: erpc spawn-request host (dreamvm-host-runtime). Drives erly's
 # ErpcHost over DreamSubstrateTx; replies route through HostOp::SpawnReply.
 erly-erpc-host-tokio = { path = "../erly/crates/erly-erpc-host-tokio" }
+signal-hook = { version = "0.3", default-features = false, features = ["iterator"] }
 tokio = { version = "1", features = ["net", "rt", "io-util", "time", "sync", "macros", "rt-multi-thread", "fs", "signal"] }
 # v0.5 C4: concurrent multi-peer drive loop. `join_all` awaits a dynamic set of
 # borrowed per-peer poll futures concurrently without spawning (no 'static/Send

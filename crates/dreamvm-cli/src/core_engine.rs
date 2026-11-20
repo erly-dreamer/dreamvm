@@ -118,6 +118,9 @@ pub(crate) fn build_core_vm_configured(
         atom_limit: limits.atom,
     };
     let mut vm = CoreVm::with_config(cfg);
+    // The CLI's VM is the only one in its process, so it owns the OS signals.
+    vm.claim_os_signals(daemon_cmd::undelivered_os_signal)
+        .map_err(|e| format!("failed to claim OS signals: {e}"))?;
     // `dreamvm:spawn_native/2,3`; `install_core_vm_subsystems` attaches its Rust host.
     vm.load_bytes(dreamvm_host_runtime::DREAMVM_MODULE_BEAM, "dreamvm.beam")
         .map_err(|e| format!("failed to load the dreamvm support module: {e}"))?;

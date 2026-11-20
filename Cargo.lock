@@ -1077,6 +1077,7 @@ dependencies = [
  "dreamvm-core-word",
  "dreamvm-ets",
  "dreamvm-logging",
+ "dreamvm-os-signal",
  "dreamvm-port",
  "dreamvm-resources",
  "dreamvm-test-fixtures",
@@ -1203,6 +1204,7 @@ dependencies = [
  "dreamvm-core-code",
  "dreamvm-core-heap",
  "dreamvm-core-word",
+ "dreamvm-os-signal",
  "dreamvm-resources",
  "dreamvm-test-toolchain",
  "erly-beam-format",
@@ -1411,6 +1413,7 @@ dependencies = [
  "dreamvm-host-runtime",
  "dreamvm-logging",
  "dreamvm-node",
+ "dreamvm-os-signal",
  "dreamvm-resources",
  "dreamvm-test-fixtures",
  "dreamvm-test-toolchain",
@@ -1828,6 +1831,13 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tracing",
+]
+
+[[package]]
+name = "dreamvm-os-signal"
+version = "0.8.0-dev"
+dependencies = [
+ "signal-hook",
 ]
 
 [[package]]
