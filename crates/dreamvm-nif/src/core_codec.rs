@@ -35,7 +35,7 @@ use std::sync::{Arc, OnceLock};
 use dreamvm_core_bif::nif_rustler_bridge::{
     DetachedArena, DetachedTermSlab, ResourceTableRef, with_nif_env,
 };
-use dreamvm_core_bif::{BifCtx, BifVal, RegionOwnerBifExt};
+use dreamvm_core_bif::{BifCtx, BifVal, CoreBifEnv, RegionOwnerBifExt};
 use dreamvm_core_heap::bigint::{
     from_i64, from_i128, from_sign_and_limbs, from_u64, from_u128, read_bigint_view,
 };
@@ -1850,6 +1850,39 @@ pub fn encode_to_bif_ctx<'call, T: BeamEncode>(
 ) -> Result<BifVal<'call>, CoreEncodeError> {
     let mut sink = BifCtxSink::new(ctx, atoms);
     sink.encode_val(value)
+}
+
+/// Typed decoding of a `#[bif]` argument, as [`encode_to_bif_ctx`] is typed encoding
+/// of its result.
+///
+/// Bring the trait into scope (`dreamvm_native::bif::BifEnvDecode`) and call
+/// `env.decode::<T>(args[0])` on a [`CoreBifEnv`]. `T` is any owned
+/// [`BeamDecode`] type, including derived structs, enums and nested tuples; the
+/// decoder borrows the caller's heap for the call, so `T` cannot hold `&str` or
+/// `&[u8]` into it. Build a [`TurnDecoder`] over `env.turn_read()` to decode
+/// borrowed payloads instead.
+pub trait BifEnvDecode<'call> {
+    /// Decode `val` as `T`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreDecodeError`] if `val` does not match the shape of `T`.
+    fn decode<T>(&self, val: BifVal<'call>) -> Result<T, CoreDecodeError>
+    where
+        T: for<'a> BeamDecode<'a>;
+}
+
+impl<'call> BifEnvDecode<'call> for CoreBifEnv<'_, 'call, '_> {
+    fn decode<T>(&self, val: BifVal<'call>) -> Result<T, CoreDecodeError>
+    where
+        T: for<'a> BeamDecode<'a>,
+    {
+        let read = self.turn_read();
+        let scratch = TurnByteScratch::new();
+        let decoder =
+            TurnDecoder::new(&read, self.atoms, &scratch).with_shared_cold_table(self.resources);
+        decoder.decode(read.brand(val.raw()))
+    }
 }
 
 /// Encode `value` into `InlineWords` (`<= 32` bytes, `0` heap allocations), returning

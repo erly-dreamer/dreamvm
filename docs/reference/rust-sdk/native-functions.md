@@ -116,7 +116,10 @@ A `BifVal<'call>` is a term handle valid only during this call.
 `BifVal::as_small` reads a small integer and `BifVal::as_atom` an atom's index;
 `env.atoms` resolves that index to its name. Build results with
 `encode_to_bif_ctx(&value, env.ctx, env.atoms)`, which writes any
-[`Encode`](terms-and-codec.md) value onto the caller's heap. Return
+[`Encode`](terms-and-codec.md) value onto the caller's heap. With `BifEnvDecode` in scope,
+`env.decode::<T>(args[0])` decodes an argument into any owned
+[`Decode`](terms-and-codec.md) type, such as a nested tuple or a derived struct,
+and returns a `DecodeError` for the wrong shape. Return
 `BifRet::ok(term)`, or `BifRet::err` with a `BifErr` to raise `badarg`,
 `badarity`, `badmap`, `badkey`, `system_limit`, or `badarith` in the caller.
 Return a `BifErr` for every invalid input. A panic is contained: it raises

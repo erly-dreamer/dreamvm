@@ -315,9 +315,12 @@ pub mod bif {
     //! such as ETS or resources takes a [`CoreBifEnv`] instead. From that
     //! environment, encode a Rust result onto the calling process's heap with
     //! [`encode_to_bif_ctx`](crate::codec::encode_to_bif_ctx)`(&value, env.ctx,
-    //! env.atoms)`. To decode a typed argument, build a
-    //! [`TurnDecoder`](crate::codec::TurnDecoder) over `env.turn_read()` with
-    //! `env.atoms` and a [`TurnByteScratch`](crate::codec::TurnByteScratch).
+    //! env.atoms)`. With [`BifEnvDecode`] in scope, `env.decode::<T>(args[0])`
+    //! decodes an argument into any owned [`Decode`](crate::codec::Decode) type,
+    //! such as a nested tuple or a derived struct. To borrow `&str` or `&[u8]`
+    //! payloads instead, build a [`TurnDecoder`](crate::codec::TurnDecoder)
+    //! over `env.turn_read()` with `env.atoms` and a
+    //! [`TurnByteScratch`](crate::codec::TurnByteScratch).
     //!
     //! ```
     //! use dreamvm_native::bif::{BifCtx, BifRet, BifVal, bif};
@@ -328,6 +331,28 @@ pub mod bif {
     //! }
     //! ```
     //!
+    //! Decode a nested argument and encode the result with the codec:
+    //!
+    //! ```
+    //! use dreamvm_native::bif::{BifEnvDecode, BifErr, BifRet, BifVal, CoreBifEnv, bif};
+    //! use dreamvm_native::codec::encode_to_bif_ctx;
+    //!
+    //! /// `native_example:sum_pair({Label, {A, B}})` answers `A + B`.
+    //! #[bif(module = "native_example", arity = 1)]
+    //! fn sum_pair<'ctx, 'call, 'vm>(
+    //!     env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
+    //!     args: &[BifVal<'call>],
+    //! ) -> BifRet<'call> {
+    //!     let Ok((_label, (a, b))) = env.decode::<(String, (i64, i64))>(args[0]) else {
+    //!         return BifRet::err(BifErr::BadArg);
+    //!     };
+    //!     match encode_to_bif_ctx(&(a + b), env.ctx, env.atoms) {
+    //!         Ok(sum) => BifRet::ok(sum),
+    //!         Err(_) => BifRet::err(BifErr::SystemLimit),
+    //!     }
+    //! }
+    //! ```
+    //!
     //! When keeping an unchanged NIF wrapper module, pass the generated
     //! `*_BIF` constants to [`register_nif_interception`]. The declaration is
     //! checked as an exact function set when the VM starts, so a mistyped
@@ -335,6 +360,7 @@ pub mod bif {
     pub use dreamvm_bif_macro::{bif, bif_module};
     pub use dreamvm_core_bif::{BifCtx, BifErr, BifRet, BifVal, CoreBifEnv};
     pub use dreamvm_core_code::register_nif_interception;
+    pub use dreamvm_nif::core_codec::BifEnvDecode;
 }
 
 pub mod embed {
