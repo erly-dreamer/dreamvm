@@ -24,19 +24,25 @@ CI, and retired scope documentation) are integrated on `feat/wave6-integrated`
 
 Four concrete steps remain to close Wave 6 and merge to `main`:
 
-1. Finish promoting the clean-slate `dreamvm-native` and `dreamvm-test` facades
-   (zero legacy `RegionSet*`, `DecodeCursor`, or `TermRecipe` shims) and update
-   the 12 standalone `examples/*` crates and 11 `tests/external-consumers/*`
-   fixtures.
+1. Finish promoting the clean-slate `dreamvm-native` (`Cargo.toml`, `src/lib.rs`,
+   and `benches/native_boundary.rs`, removing leaked `RegionSet*`, `DecodeCursor`,
+   `TermRecipe`, and `__private::{bif_traits,error,messaging,process,term}`
+   exports) and `dreamvm-test` (`Cargo.toml`, `src/lib.rs`, and `src/cluster.rs`,
+   deleting `src/{live,source_selected,stub}.rs` and `tests/zstd_diff.rs`), then
+   update the 12 standalone `examples/*` crates (dropping unused
+   `dreamvm-atom-table` from `examples/tokenboard/Cargo.toml`), the 11
+   `tests/external-consumers/*` fixtures, and their SDK guides/scopes.
 2. Delete the 20 superseded legacy crate directories (`dreamvm-term`,
    `dreamvm-sched`, `dreamvm-interp`, `dreamvm-process`,
    `dreamvm-jit-cranelift`, `dreamvm-ir`, `dreamvm-gc`, `dreamvm-code-server`,
    `dreamvm-node-substrate`, `dreamvm-native-code`, `dreamvm-native-statepoint`,
    `dreamvm-error`, `dreamvm-bif-traits`, `dreamvm-messaging`, `dreamvm-timer`,
    `dreamvm-loader`, `dreamvm-persistent-term`, `dreamvm-rust-process`,
-   `dreamvm-atom-table`, and `dreamvm-trace`) and remove them plus unused
-   workspace dependencies from the root `Cargo.toml` (retaining re-hosted
-   `dreamvm-fiber`).
+   `dreamvm-atom-table`, and `dreamvm-trace`), remove them plus
+   `crates/dreamvm-loader/fuzz` and unused `[workspace.dependencies]` from the
+   root `Cargo.toml` (retaining re-hosted `dreamvm-fiber`), and drop unused
+   empty `fault-inject`, `socket-exit-bench`, and `test-observability` feature
+   stubs in `dreamvm-{port,bif-inet,bif-erlang}`.
 3. Regenerate `docs/reference/rust-sdk/surface-inventory.md` via
    `cargo xtask surface-inventory --write` and refresh `Cargo.lock`, the three
    `dream.build*.lock` files, and standalone example lockfiles.
