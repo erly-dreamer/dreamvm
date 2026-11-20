@@ -1841,7 +1841,7 @@ impl<S: ?Sized> TypedAction<S> {
     }
 }
 
-/// Type-level request list node used by [`calls!`].
+/// Type-level request list node used by [`calls!`](crate::calls).
 pub struct CallCons<Head, Tail>(PhantomData<(Head, Tail)>);
 
 /// Compose multiple [`Request`] types for [`TypedGenServer::Calls`].
@@ -1988,7 +1988,7 @@ where
     }
 }
 
-/// Ergonomic typed OTP `gen_server` trait supporting multi-request [`calls!`] dispatch.
+/// Ergonomic typed OTP `gen_server` trait supporting multi-request [`calls!`](crate::calls) dispatch.
 pub trait TypedGenServer: Send + Sized + 'static {
     /// Supported `$gen_call` request type(s) (`MyReq`, `NoMessage`, or `calls![ReqA, ReqB]`).
     type Calls: DispatchTypedCalls<Self>;

@@ -37,7 +37,7 @@
 //!
 //! - [`CoreClusterReload`] / [`ClusterReload`]: sans-I/O 2PC state machine for
 //!   coordinator and participant roles, including canary pins and rollback.
-//! - [`encode_core_reload_wire`] and [`decode_core_reload_wire`]: zero-AST
+//! - [`encode_core_reload_msg`] and [`decode_core_reload_msg`]: zero-AST
 //!   ETF v131 wire codec over `dreamvm-core-heap::etf_wire`.
 //! - [`ClusterReloadMsg`], [`encode_message`], and [`decode_message`]:
 //!   source-erased `erly_etf::Term` codec for transport adapters.

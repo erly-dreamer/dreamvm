@@ -2,8 +2,8 @@
 
 //! Assembled virtual machine over the generational `dreamvm-core-*` runtime.
 //!
-//! [`CoreVm`] pairs a multi-scheduler [`SimCluster`] with the two-generation
-//! `dreamvm-core-code` [`CodeServer`], lazy `.beam`
+//! [`CoreVm`] pairs a multi-scheduler [`SimCluster`](dreamvm_core_exec::SimCluster) with the two-generation
+//! `dreamvm-core-code` [`CodeServer`](dreamvm_core_code::CodeServer), lazy `.beam`
 //! autoloading from [`CodePath`] (including embedded OTP and Elixir archives),
 //! non-interactive kernel I/O (`user`, `standard_error`, `init`, `user_drv`),
 //! and optional native compilation via [`CoreJitBackend`].
