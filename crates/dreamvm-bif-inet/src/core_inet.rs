@@ -62,6 +62,8 @@ use crate::socket_nif::option_tables::{
     ip_tos_name, supported_option_names,
 };
 
+mod ancillary;
+
 /// Hard cap on decoded network payload / iovec byte size (`64 MiB`).
 pub const MAX_INET_IO_BYTES: usize = 64 * 1024 * 1024;
 /// Hard cap on list / iovec elements (`1 M`).
@@ -2552,18 +2554,27 @@ pub fn cbif_prim_socket_nif_sendmsg_5<'ctx, 'call, 'vm>(
     let pairs = collect_map_pairs(&read, msg_v.raw());
     let k_iov = RawWord::atom(env.atoms.intern("iov"));
     let k_addr = RawWord::atom(env.atoms.intern("addr"));
+    let k_ctrl = RawWord::atom(env.atoms.intern("ctrl"));
     let mut iov_w = None;
     let mut addr_w = None;
+    let mut ctrl_w = None;
     for (k, v) in pairs {
         if k.0 == k_iov.0 {
             iov_w = Some(v);
         } else if k.0 == k_addr.0 {
             addr_w = Some(v);
+        } else if k.0 == k_ctrl.0 {
+            ctrl_w = Some(v);
         }
     }
     let Some(iov_raw) = iov_w else {
         return BifRet::err(BifErr::BadArg);
     };
+    if let Some(ctrl_raw) = ctrl_w {
+        return send_message_with_control(
+            env, *sock_v, iov_raw, addr_w, ctrl_raw, *flags_v, *ref_v,
+        );
+    }
     let iov_b = env.ctx.brand_raw(iov_raw);
     if let Some(addr_raw) = addr_w {
         let addr_b = env.ctx.brand_raw(addr_raw);
@@ -2573,15 +2584,215 @@ pub fn cbif_prim_socket_nif_sendmsg_5<'ctx, 'call, 'vm>(
     }
 }
 
+/// `sendmsg(2)` carrying a `ctrl` list encoded within `{otp, sndctrlbuf}`.
+fn send_message_with_control<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    sock_v: BifVal<'call>,
+    iov_w: RawWord,
+    addr_w: Option<RawWord>,
+    ctrl_w: RawWord,
+    flags_v: BifVal<'call>,
+    ref_v: BifVal<'call>,
+) -> BifRet<'call> {
+    let (id, res) = match resolve_socket_resource(env.ctx, env.atoms, sock_v.raw()) {
+        Ok(p) => p,
+        Err(ret) => return ret,
+    };
+    let capacity = res
+        .otp_opts
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .sndctrlbuf;
+    let Some(control) =
+        ancillary::encode_send_controls(env, ctrl_w, usize::try_from(capacity).unwrap_or(0))
+    else {
+        let inv = RawWord::atom(env.atoms.intern("invalid"));
+        let cause = RawWord::atom(env.atoms.intern("ctrl"));
+        let tup = alloc_tuple2_raw(env.ctx, inv, cause);
+        return BifRet::ok(env.ctx.brand_raw(tup));
+    };
+    let data = match read_iodata(env.ctx, iov_w, MAX_INET_IO_BYTES) {
+        Ok(d) => d,
+        Err(e) => return BifRet::err(e),
+    };
+    let address = match addr_w
+        .map(|w| decode_sockaddr(env.ctx, env.atoms, w))
+        .transpose()
+    {
+        Ok(a) => a,
+        Err(e) => return BifRet::err(e),
+    };
+    let Some(flags) =
+        read_int_i64(&env.ctx.heap, flags_v.raw()).and_then(|v| i32::try_from(v).ok())
+    else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    let select_ref = parse_select_ref_id(&env.ctx.heap, ref_v.raw());
+    res.counters.write_tries.fetch_add(1, Ordering::Relaxed);
+    let sent = {
+        let guard = res
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(sock) = guard.as_ref() else {
+            return alloc_error_atom(env.ctx, env.atoms, "closed");
+        };
+        crate::raw_sockopt::sendmsg_ordinal(
+            sock.as_raw_fd(),
+            std::slice::from_ref(&data),
+            flags | libc::MSG_NOSIGNAL,
+            address.as_ref(),
+            &control,
+        )
+    };
+    match sent {
+        Ok(n) => {
+            res.counters
+                .write_bytes
+                .fetch_add(n as u64, Ordering::Relaxed);
+            res.counters.write_packets.fetch_add(1, Ordering::Relaxed);
+            if n >= data.len() {
+                BifRet::ok(env.ctx.brand_raw(RawWord::atom(ATOM_OK)))
+            } else {
+                let written = alloc_u64_word(&mut env.ctx.heap, n as u64);
+                alloc_ok_tuple(env.ctx, written)
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => handle_socket_would_block(
+            env,
+            &res,
+            id,
+            CoreIoOp::SendTo,
+            CoreIoInterest::Write,
+            data.len(),
+            select_ref,
+        ),
+        Err(e) => alloc_io_error(env.ctx, env.atoms, &e),
+    }
+}
+
 /// `prim_socket:nif_sendmmsg/4`
 pub fn cbif_prim_socket_nif_sendmmsg_4<'ctx, 'call, 'vm>(
     env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let [_sock_v, _msgs_v, _flags_v, _ref_v] = args else {
+    let [sock_v, msgs_v, flags_v, ref_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    alloc_error_atom(env.ctx, env.atoms, "enotsup")
+    let (id, res) = match resolve_socket_resource(env.ctx, env.atoms, sock_v.raw()) {
+        Ok(p) => p,
+        Err(ret) => return ret,
+    };
+    let Some(flags) =
+        read_int_i64(&env.ctx.heap, flags_v.raw()).and_then(|v| i32::try_from(v).ok())
+    else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    let capacity = usize::try_from(
+        res.otp_opts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .sndctrlbuf,
+    )
+    .unwrap_or(0);
+    let mut messages = Vec::new();
+    let mut cur = msgs_v.raw();
+    while let Some((hd, tl)) = env.ctx.as_cons(env.ctx.brand_raw(cur)) {
+        let msg_w = hd.raw();
+        let Some(iov_w) = map_field(env, msg_w, "iov") else {
+            return BifRet::err(BifErr::BadArg);
+        };
+        let data = match read_iodata(env.ctx, iov_w, MAX_INET_IO_BYTES) {
+            Ok(d) => d,
+            Err(e) => return BifRet::err(e),
+        };
+        let address = match map_field(env, msg_w, "addr")
+            .map(|w| decode_sockaddr(env.ctx, env.atoms, w))
+            .transpose()
+        {
+            Ok(a) => a,
+            Err(e) => return BifRet::err(e),
+        };
+        let control = match map_field(env, msg_w, "ctrl") {
+            None => Vec::new(),
+            Some(ctrl_w) => match ancillary::encode_send_controls(env, ctrl_w, capacity) {
+                Some(control) => control,
+                None => {
+                    let inv = RawWord::atom(env.atoms.intern("invalid"));
+                    let cause = RawWord::atom(env.atoms.intern("ctrl"));
+                    let tup = alloc_tuple2_raw(env.ctx, inv, cause);
+                    return BifRet::ok(env.ctx.brand_raw(tup));
+                }
+            },
+        };
+        messages.push((data, address, control));
+        cur = tl.raw();
+    }
+    if cur != RawWord::NIL {
+        return BifRet::err(BifErr::BadArg);
+    }
+    if messages.is_empty() {
+        return BifRet::ok(env.ctx.brand_raw(RawWord::atom(ATOM_OK)));
+    }
+    let batch: Vec<crate::raw_sockopt::SendMmsgMessage<'_>> = messages
+        .iter()
+        .map(
+            |(data, address, control)| crate::raw_sockopt::SendMmsgMessage {
+                data,
+                address: address.as_ref(),
+                control,
+            },
+        )
+        .collect();
+    let select_ref = parse_select_ref_id(&env.ctx.heap, ref_v.raw());
+    res.counters.write_tries.fetch_add(1, Ordering::Relaxed);
+    let sent = {
+        let guard = res
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(sock) = guard.as_ref() else {
+            return alloc_error_atom(env.ctx, env.atoms, "closed");
+        };
+        crate::raw_sockopt::sendmmsg_ordinal(sock.as_raw_fd(), &batch, flags | libc::MSG_NOSIGNAL)
+    };
+    match sent {
+        Ok(written) => {
+            let mut partial = Vec::new();
+            for (index, (length, (data, _, _))) in written.iter().zip(&messages).enumerate() {
+                res.counters
+                    .write_bytes
+                    .fetch_add(*length as u64, Ordering::Relaxed);
+                res.counters.write_packets.fetch_add(1, Ordering::Relaxed);
+                if *length != data.len() {
+                    let length = alloc_u64_word(&mut env.ctx.heap, *length as u64);
+                    partial.push(alloc_tuple2_raw(
+                        env.ctx,
+                        RawWord::small(index as i64),
+                        length,
+                    ));
+                }
+            }
+            if partial.is_empty() {
+                return BifRet::ok(env.ctx.brand_raw(RawWord::atom(ATOM_OK)));
+            }
+            let list = alloc_list_words(env.ctx, &partial);
+            alloc_ok_tuple(env.ctx, list)
+        }
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+            let total = messages.iter().map(|(data, _, _)| data.len()).sum();
+            handle_socket_would_block(
+                env,
+                &res,
+                id,
+                CoreIoOp::SendTo,
+                CoreIoInterest::Write,
+                total,
+                select_ref,
+            )
+        }
+        Err(e) => alloc_io_error(env.ctx, env.atoms, &e),
+    }
 }
 
 /// `prim_socket:nif_recv/4` (`(SRef, Length, Flags, Ref) -> {ok, Bin} | TrapIo(0x67D) | {error, Reason}`)
@@ -2899,49 +3110,147 @@ pub fn cbif_prim_socket_nif_recvmsg_5<'ctx, 'call, 'vm>(
     env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let [sock_v, buf_sz_v, _ctrl_sz_v, flags_v, ref_v] = args else {
+    let [sock_v, buf_sz_v, ctrl_sz_v, flags_v, ref_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let ret = cbif_prim_socket_nif_recvfrom_safe_4(env, &[*sock_v, *buf_sz_v, *flags_v, *ref_v]);
-    if ret.is_cold_outcome() {
-        return ret;
-    }
-    let Ok(val) = ret.into_result() else {
-        return ret;
-    };
-    let inner_pair = if let Some(tup) = read_tuple(&env.ctx.heap, val.raw())
-        && let [tag, inner] = tup
-        && tag.0 == RawWord::atom(ATOM_OK).0
-        && let Some(inner_tup) = read_tuple(&env.ctx.heap, *inner)
-        && let [addr_w, bin_w] = inner_tup
-    {
-        Some((*addr_w, *bin_w))
-    } else {
-        None
-    };
-    if let Some((addr_w, bin_w)) = inner_pair {
-        let iov = alloc_list_words(env.ctx, &[bin_w]);
-        let pairs = [
-            (RawWord::atom(env.atoms.intern("addr")), addr_w),
-            (RawWord::atom(env.atoms.intern("ctrl")), RawWord::NIL),
-            (RawWord::atom(env.atoms.intern("flags")), RawWord::NIL),
-            (RawWord::atom(env.atoms.intern("iov")), iov),
-        ];
-        let map_w = alloc_map_from_raw_pairs(env.ctx, &pairs);
-        return alloc_ok_tuple(env.ctx, map_w);
-    }
-    BifRet::ok(val)
+    receive_messages(env, *sock_v, None, *buf_sz_v, *ctrl_sz_v, *flags_v, *ref_v)
 }
 
-/// `prim_socket:nif_recvmmsg/6`
+/// `prim_socket:nif_recvmmsg/6` (`(SRef, VLen, BufSz, CtrlSz, Flags, Ref)`)
 pub fn cbif_prim_socket_nif_recvmmsg_6<'ctx, 'call, 'vm>(
     env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let [_s, _v, _b, _c, _f, _r] = args else {
+    let [sock_v, vlen_v, buf_sz_v, ctrl_sz_v, flags_v, ref_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    alloc_error_atom(env.ctx, env.atoms, "enotsup")
+    // OTP bounds the batch by the host's UIO_MAXIOV.
+    let vlen = match read_int_usize_nonneg(&env.ctx.heap, vlen_v.raw(), 1024) {
+        Ok(0) | Err(_) => return BifRet::err(BifErr::BadArg),
+        Ok(vlen) => vlen,
+    };
+    receive_messages(
+        env,
+        *sock_v,
+        Some(vlen),
+        *buf_sz_v,
+        *ctrl_sz_v,
+        *flags_v,
+        *ref_v,
+    )
+}
+
+/// One `recvmsg(2)`, or one `recvmmsg(2)` of up to `batch` messages.
+fn receive_messages<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    sock_v: BifVal<'call>,
+    batch: Option<usize>,
+    buf_sz_v: BifVal<'call>,
+    ctrl_sz_v: BifVal<'call>,
+    flags_v: BifVal<'call>,
+    ref_v: BifVal<'call>,
+) -> BifRet<'call> {
+    let (id, res) = match resolve_socket_resource(env.ctx, env.atoms, sock_v.raw()) {
+        Ok(p) => p,
+        Err(ret) => return ret,
+    };
+    let (buf_sz, ctrl_sz) = match (
+        read_int_usize_nonneg(&env.ctx.heap, buf_sz_v.raw(), MAX_INET_IO_BYTES),
+        read_int_usize_nonneg(&env.ctx.heap, ctrl_sz_v.raw(), MAX_INET_IO_BYTES),
+    ) {
+        (Ok(b), Ok(c)) => (b, c),
+        (Err(e), _) | (_, Err(e)) => return BifRet::err(e),
+    };
+    let Some(flags) =
+        read_int_i64(&env.ctx.heap, flags_v.raw()).and_then(|v| i32::try_from(v).ok())
+    else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    let (buf_sz, ctrl_sz) = {
+        let opts = res
+            .otp_opts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let default_size = match opts.rcvbuf {
+            CoreSocketRcvBuf::Single(size) | CoreSocketRcvBuf::Multi { size, .. } => size,
+        };
+        (
+            if buf_sz == 0 {
+                usize::try_from(default_size).unwrap_or(DEFAULT_RECV_CHUNK_BYTES)
+            } else {
+                buf_sz
+            },
+            if ctrl_sz == 0 {
+                usize::try_from(opts.rcvctrlbuf).unwrap_or(1024)
+            } else {
+                ctrl_sz
+            },
+        )
+    };
+    let poll = atom_eq(env.atoms, ref_v.raw(), "zero");
+    let select_ref = parse_select_ref_id(&env.ctx.heap, ref_v.raw());
+    res.counters.read_tries.fetch_add(1, Ordering::Relaxed);
+    let received = {
+        let guard = res
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(sock) = guard.as_ref() else {
+            return alloc_error_atom(env.ctx, env.atoms, "closed");
+        };
+        let fd = sock.as_raw_fd();
+        match batch {
+            Some(count) => crate::raw_sockopt::recvmmsg_ordinal(fd, count, buf_sz, ctrl_sz, flags),
+            None => {
+                let mut bytes = vec![0u8; buf_sz];
+                crate::raw_sockopt::recvmsg_ordinal(fd, &mut bytes, ctrl_sz, flags).map(|message| {
+                    bytes.truncate(message.count.min(buf_sz));
+                    vec![crate::raw_sockopt::ReceivedBatchMessage { bytes, message }]
+                })
+            }
+        }
+    };
+    match received {
+        Ok(messages)
+            if res.socktype == libc::SOCK_STREAM
+                && messages.first().is_none_or(|m| m.message.count == 0) =>
+        {
+            alloc_error_atom(env.ctx, env.atoms, "closed")
+        }
+        Ok(messages) => {
+            let mut terms = Vec::with_capacity(messages.len());
+            for received in &messages {
+                res.counters
+                    .read_bytes
+                    .fetch_add(received.bytes.len() as u64, Ordering::Relaxed);
+                res.counters.read_packets.fetch_add(1, Ordering::Relaxed);
+                terms.push(ancillary::alloc_received_message(
+                    env,
+                    &received.bytes,
+                    &received.message,
+                ));
+            }
+            let value = match batch {
+                Some(_) => alloc_list_words(env.ctx, &terms),
+                None => terms[0],
+            };
+            alloc_ok_tuple(env.ctx, value)
+        }
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock && poll => BifRet::ok(
+            env.ctx
+                .brand_raw(RawWord::atom(env.atoms.intern("timeout"))),
+        ),
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => handle_socket_would_block(
+            env,
+            &res,
+            id,
+            CoreIoOp::RecvFrom,
+            CoreIoInterest::Read,
+            buf_sz,
+            select_ref,
+        ),
+        Err(e) => alloc_io_error(env.ctx, env.atoms, &e),
+    }
 }
 
 /// `prim_socket:nif_close/1` & `prim_socket:nif_finalize_close/1`
@@ -4681,13 +4990,17 @@ pub fn cbif_prim_socket_nif_cancel_3<'ctx, 'call, 'vm>(
     env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let [sock_v, _op_v, ref_v] = args else {
+    let [sock_v, op_v, ref_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let (id, _res) = match resolve_socket_resource(env.ctx, env.atoms, sock_v.raw()) {
+    let (id, res) = match resolve_socket_resource(env.ctx, env.atoms, sock_v.raw()) {
         Ok(p) => p,
         Err(ret) => return ret,
     };
+    // OTP: `esock_cancel_connect_select` leaves the descriptor unconnected.
+    if atom_eq(env.atoms, op_v.raw(), "connect") {
+        res.clear_write_state(ESOCK_STATE_CONNECTING);
+    }
     if let Some(ref_id) = parse_select_ref_id(&env.ctx.heap, ref_v.raw()) {
         let reg = current_core_socket_registry();
         if reg.cancel_select(id, ref_id) {

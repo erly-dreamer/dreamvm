@@ -135,3 +135,376 @@ pub(crate) fn write_linger_ordinal(fd: i32, onoff: bool, seconds: i32) -> io::Re
         Ok(())
     }
 }
+
+/// One initialized ancillary header and its platform-qualified byte ranges.
+pub(crate) struct ReceivedControlHeader {
+    pub level: i32,
+    pub kind: i32,
+    pub data: std::ops::Range<usize>,
+    pub next: usize,
+}
+
+/// Decode only complete headers, using the host CMSG data and padding ABI.
+/// An absent header ends iteration; malformed bounds are an explicit refusal.
+pub(crate) fn received_control_header(
+    bytes: &[u8],
+    offset: usize,
+) -> Option<Result<ReceivedControlHeader, ()>> {
+    let header = bytes.get(offset..)?;
+    if header.len() < std::mem::size_of::<libc::cmsghdr>() {
+        return None;
+    }
+    // SAFETY: every integer field lies in the complete initialized header.
+    // Field pointers create no references and unaligned reads permit byte
+    // storage, preserving the platform's actual cmsg_len field width.
+    #[allow(clippy::unnecessary_cast)]
+    let (length, level, kind) = unsafe {
+        let pointer = header.as_ptr().cast::<libc::cmsghdr>();
+        (
+            std::ptr::addr_of!((*pointer).cmsg_len).read_unaligned() as usize,
+            std::ptr::addr_of!((*pointer).cmsg_level).read_unaligned(),
+            std::ptr::addr_of!((*pointer).cmsg_type).read_unaligned(),
+        )
+    };
+    // SAFETY: these macros compute integer layout facts only.
+    let data_offset = unsafe { libc::CMSG_LEN(0) } as usize;
+    let Some(end) = offset.checked_add(length) else {
+        return Some(Err(()));
+    };
+    if length < data_offset || end > bytes.len() {
+        return Some(Err(()));
+    }
+    let Ok(payload) = u32::try_from(length - data_offset) else {
+        return Some(Err(()));
+    };
+    // SAFETY: as above, a pure layout computation.
+    let space = unsafe { libc::CMSG_SPACE(payload) } as usize;
+    let Some(next) = offset.checked_add(space).filter(|next| *next > offset) else {
+        return Some(Err(()));
+    };
+    Some(Ok(ReceivedControlHeader {
+        level,
+        kind,
+        data: offset + data_offset..end,
+        next,
+    }))
+}
+
+/// Initialized facts from one received message. Descriptors passed with
+/// `SCM_RIGHTS` stay installed in this OS process and appear only as integers
+/// in `control`, as in OTP.
+pub(crate) struct ReceivedMessage {
+    pub count: usize,
+    /// The source address bytes, truncated to the reported length.
+    pub address: Vec<u8>,
+    pub control: Vec<u8>,
+    pub flags: i32,
+}
+
+fn received_message(
+    address: &std::mem::MaybeUninit<libc::sockaddr_storage>,
+    address_len: libc::socklen_t,
+    mut control: Vec<u8>,
+    control_len: usize,
+    count: usize,
+    flags: i32,
+) -> ReceivedMessage {
+    let capacity = std::mem::size_of::<libc::sockaddr_storage>();
+    let mut bytes = vec![0u8; capacity];
+    // SAFETY: the address storage was zero-initialized before the syscall and
+    // both allocations cover `capacity` bytes.
+    unsafe {
+        std::ptr::copy_nonoverlapping(address.as_ptr().cast::<u8>(), bytes.as_mut_ptr(), capacity);
+    }
+    bytes.truncate((address_len as usize).min(capacity));
+    control.truncate(control_len.min(control.len()));
+    ReceivedMessage {
+        count,
+        address: bytes,
+        control,
+        flags,
+    }
+}
+
+/// Receive one message with its source address and ancillary data.
+pub(crate) fn recvmsg_ordinal(
+    fd: i32,
+    data: &mut [u8],
+    control_capacity: usize,
+    flags: i32,
+) -> io::Result<ReceivedMessage> {
+    let mut control = vec![0u8; control_capacity];
+    let mut address = std::mem::MaybeUninit::<libc::sockaddr_storage>::zeroed();
+    let mut vector = libc::iovec {
+        iov_base: data.as_mut_ptr().cast(),
+        iov_len: data.len(),
+    };
+    // SAFETY: zero is a valid initial msghdr, including all platform padding.
+    let mut message: libc::msghdr = unsafe { std::mem::zeroed() };
+    message.msg_name = address.as_mut_ptr().cast();
+    message.msg_namelen = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+    message.msg_iov = &mut vector;
+    message.msg_iovlen = 1;
+    message.msg_control = control.as_mut_ptr().cast();
+    #[allow(clippy::useless_conversion)]
+    let control_length = control_capacity
+        .try_into()
+        .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+    message.msg_controllen = control_length;
+    // SAFETY: all output buffers are exclusive, initialized, and live through
+    // this synchronous call. The kernel validates fd and retains no pointers.
+    let count = unsafe { libc::recvmsg(fd, &mut message, flags) };
+    if count < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    #[allow(clippy::unnecessary_cast)]
+    let control_len = message.msg_controllen as usize;
+    Ok(received_message(
+        &address,
+        message.msg_namelen,
+        control,
+        control_len,
+        count as usize,
+        message.msg_flags,
+    ))
+}
+
+/// One received message of a `recvmmsg(2)` batch and its data bytes.
+pub(crate) struct ReceivedBatchMessage {
+    pub bytes: Vec<u8>,
+    pub message: ReceivedMessage,
+}
+
+/// Receive up to `count` messages in one `recvmmsg(2)` call. Every buffer is
+/// allocated before the syscall; no timeout is lent to the kernel.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(crate) fn recvmmsg_ordinal(
+    fd: i32,
+    count: usize,
+    data_capacity: usize,
+    control_capacity: usize,
+    flags: i32,
+) -> io::Result<Vec<ReceivedBatchMessage>> {
+    let mut data: Vec<Vec<u8>> = (0..count).map(|_| vec![0u8; data_capacity]).collect();
+    let mut controls: Vec<Vec<u8>> = (0..count).map(|_| vec![0u8; control_capacity]).collect();
+    let mut addresses: Vec<std::mem::MaybeUninit<libc::sockaddr_storage>> = (0..count)
+        .map(|_| std::mem::MaybeUninit::zeroed())
+        .collect();
+    let mut vectors: Vec<libc::iovec> = data
+        .iter_mut()
+        .map(|bytes| libc::iovec {
+            iov_base: bytes.as_mut_ptr().cast(),
+            iov_len: bytes.len(),
+        })
+        .collect();
+    let mut headers = Vec::with_capacity(count);
+    for ((vector, control), address) in vectors.iter_mut().zip(&mut controls).zip(&mut addresses) {
+        // SAFETY: zero initializes every mmsghdr field and platform padding.
+        let mut header: libc::mmsghdr = unsafe { std::mem::zeroed() };
+        header.msg_hdr.msg_name = address.as_mut_ptr().cast();
+        header.msg_hdr.msg_namelen =
+            std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+        header.msg_hdr.msg_iov = vector;
+        header.msg_hdr.msg_iovlen = 1;
+        header.msg_hdr.msg_control = control.as_mut_ptr().cast();
+        header.msg_hdr.msg_controllen = control_capacity;
+        headers.push(header);
+    }
+    let vlen =
+        libc::c_uint::try_from(count).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+    // SAFETY: headers, vectors and every output allocation are initialized and
+    // stay in place until this synchronous syscall returns. The descriptor is
+    // nonblocking and no timeout pointer is passed.
+    let received =
+        unsafe { libc::recvmmsg(fd, headers.as_mut_ptr(), vlen, flags, std::ptr::null_mut()) };
+    if received < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let received = received as usize;
+    Ok(headers
+        .into_iter()
+        .zip(data)
+        .zip(controls)
+        .zip(&addresses)
+        .take(received)
+        .map(|(((header, mut bytes), control), address)| {
+            let count = header.msg_len as usize;
+            bytes.truncate(count.min(data_capacity));
+            ReceivedBatchMessage {
+                bytes,
+                message: received_message(
+                    address,
+                    header.msg_hdr.msg_namelen,
+                    control,
+                    header.msg_hdr.msg_controllen,
+                    count,
+                    header.msg_hdr.msg_flags,
+                ),
+            }
+        })
+        .collect())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+pub(crate) fn recvmmsg_ordinal(
+    _fd: i32,
+    _count: usize,
+    _data_capacity: usize,
+    _control_capacity: usize,
+    _flags: i32,
+) -> io::Result<Vec<ReceivedBatchMessage>> {
+    Err(io::Error::from_raw_os_error(libc::ENOTSUP))
+}
+
+/// One control message to send: its level, type, and initialized payload.
+pub(crate) struct SendControl {
+    pub level: i32,
+    pub kind: i32,
+    pub data: Vec<u8>,
+}
+
+/// Encode the host control ABI within OTP's write-control capacity. `None`
+/// when the encoded controls do not fit.
+pub(crate) fn sendmsg_control(controls: &[SendControl], capacity: usize) -> Option<Vec<u8>> {
+    // SAFETY: CMSG_LEN computes the platform header offset from zero data.
+    let header = unsafe { libc::CMSG_LEN(0) } as usize;
+    let mut bytes = Vec::new();
+    for control in controls {
+        let data_length = u32::try_from(control.data.len()).ok()?;
+        let length = header.checked_add(control.data.len())?;
+        // SAFETY: a pure layout computation on a representable length.
+        let space = unsafe { libc::CMSG_SPACE(data_length) } as usize;
+        let offset = bytes.len();
+        let end = offset.checked_add(space).filter(|end| *end <= capacity)?;
+        bytes.resize(end, 0);
+        #[allow(clippy::useless_conversion)]
+        let native_length: libc::size_t = length.try_into().ok()?;
+        let mut copy_field = |field: usize, value: &[u8]| {
+            bytes[offset + field..offset + field + value.len()].copy_from_slice(value);
+        };
+        copy_field(
+            std::mem::offset_of!(libc::cmsghdr, cmsg_len),
+            &native_length.to_ne_bytes(),
+        );
+        copy_field(
+            std::mem::offset_of!(libc::cmsghdr, cmsg_level),
+            &control.level.to_ne_bytes(),
+        );
+        copy_field(
+            std::mem::offset_of!(libc::cmsghdr, cmsg_type),
+            &control.kind.to_ne_bytes(),
+        );
+        bytes[offset + header..offset + length].copy_from_slice(&control.data);
+    }
+    Some(bytes)
+}
+
+/// Send one message: its IOV chunks, optional destination, and encoded
+/// control bytes.
+pub(crate) fn sendmsg_ordinal(
+    fd: i32,
+    chunks: &[Vec<u8>],
+    flags: i32,
+    address: Option<&socket2::SockAddr>,
+    control: &[u8],
+) -> io::Result<usize> {
+    let mut vectors: Vec<libc::iovec> = chunks
+        .iter()
+        .map(|chunk| libc::iovec {
+            iov_base: chunk.as_ptr().cast_mut().cast(),
+            iov_len: chunk.len(),
+        })
+        .collect();
+    // SAFETY: a zeroed msghdr represents absent optional fields.
+    let mut message: libc::msghdr = unsafe { std::mem::zeroed() };
+    if let Some(address) = address {
+        message.msg_name = address.as_ptr().cast_mut().cast();
+        message.msg_namelen = address.len();
+    }
+    message.msg_iov = vectors.as_mut_ptr();
+    #[allow(clippy::useless_conversion)]
+    let vector_count = vectors
+        .len()
+        .try_into()
+        .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+    message.msg_iovlen = vector_count;
+    if !control.is_empty() {
+        message.msg_control = control.as_ptr().cast_mut().cast();
+        #[allow(clippy::useless_conversion)]
+        let control_length = control
+            .len()
+            .try_into()
+            .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+        message.msg_controllen = control_length;
+    }
+    // SAFETY: every msghdr range is initialized and alive for this synchronous
+    // read-only syscall; the kernel retains no pointer after it returns.
+    let written = unsafe { libc::sendmsg(fd, &message, flags) };
+    if written < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(written as usize)
+    }
+}
+
+/// One message of a `sendmmsg(2)` batch, borrowed for the synchronous call.
+pub(crate) struct SendMmsgMessage<'a> {
+    pub data: &'a [u8],
+    pub address: Option<&'a socket2::SockAddr>,
+    pub control: &'a [u8],
+}
+
+/// Submit one nonblocking batch; the result names the bytes written for each
+/// message the kernel sent.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(crate) fn sendmmsg_ordinal(
+    fd: i32,
+    messages: &[SendMmsgMessage<'_>],
+    flags: i32,
+) -> io::Result<Vec<usize>> {
+    let count = libc::c_uint::try_from(messages.len())
+        .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+    let mut vectors: Vec<libc::iovec> = messages
+        .iter()
+        .map(|message| libc::iovec {
+            iov_base: message.data.as_ptr().cast_mut().cast(),
+            iov_len: message.data.len(),
+        })
+        .collect();
+    let mut headers = Vec::with_capacity(messages.len());
+    for (message, vector) in messages.iter().zip(&mut vectors) {
+        // SAFETY: zero is the C ABI representation of absent optional fields.
+        let mut header: libc::mmsghdr = unsafe { std::mem::zeroed() };
+        if let Some(address) = message.address {
+            header.msg_hdr.msg_name = address.as_ptr().cast_mut().cast();
+            header.msg_hdr.msg_namelen = address.len();
+        }
+        header.msg_hdr.msg_iov = vector;
+        header.msg_hdr.msg_iovlen = 1;
+        if !message.control.is_empty() {
+            header.msg_hdr.msg_control = message.control.as_ptr().cast_mut().cast();
+            header.msg_hdr.msg_controllen = message.control.len();
+        }
+        headers.push(header);
+    }
+    // SAFETY: each header points only into initialized storage that outlives
+    // this synchronous call; the kernel retains no pointer afterwards.
+    let updated = unsafe { libc::sendmmsg(fd, headers.as_mut_ptr(), count, flags) };
+    if updated < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(headers
+        .iter()
+        .take(updated as usize)
+        .map(|header| header.msg_len as usize)
+        .collect())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+pub(crate) fn sendmmsg_ordinal(
+    _fd: i32,
+    _messages: &[SendMmsgMessage<'_>],
+    _flags: i32,
+) -> io::Result<Vec<usize>> {
+    Err(io::Error::from_raw_os_error(libc::ENOTSUP))
+}
