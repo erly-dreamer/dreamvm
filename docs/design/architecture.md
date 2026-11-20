@@ -22,7 +22,7 @@ layers above them rather than redefining the lower tiers.
 
 | Layer | Responsibility | Representative crates |
 | --- | --- | --- |
-| 4 | Tagged words, identity tables, and allocation accounting | `dreamvm-core-word`, `dreamvm-alloc` |
+| 4 | Tagged words, identity tables, allocation accounting, and OS signal ownership | `dreamvm-core-word`, `dreamvm-alloc`, `dreamvm-os-signal` |
 | 5 | Generational process heaps, ETF boundary, typed codecs, and resources | `dreamvm-core-heap`, `dreamvm-etf`, `dreamvm-nif`, `dreamvm-resources` |
 | 6 | BIF ABI, `.beam` loader and code server, and BIF families | `dreamvm-core-bif`, `dreamvm-core-code`, `dreamvm-bif-erlang`, `dreamvm-bif-crypto` |
 | 7 | Actor runtime, bytecode interpreter, fibers, and VM subsystems | `dreamvm-core-actor`, `dreamvm-core-exec`, `dreamvm-fiber`, `dreamvm`, `dreamvm-boot-image`, `dreamvm-ets`, `dreamvm-port`, `dreamvm-config`, `dreamvm-logging` |

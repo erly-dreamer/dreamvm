@@ -83,6 +83,12 @@ flagged inside a row is tracked in `backlog.md`.
 
 ### ADDRESS: parity gaps to close
 
+- **`os:set_signal/2` error_info cause.** An invalid option raises `badarg`,
+  but the error_info lacks OTP's `cause => badopt`
+  (`erl_bif_os.c::os_set_signal_2`), so `erl_kernel_errors` explains the
+  signal argument instead of the option. Native-BIF exception lowering in
+  `dreamvm-core-exec` drops the cause; the BIF already raises it.
+
 - **Remote spawn group leader.** OTP gives a child spawned by a
   `DOP_SPAWN_REQUEST` the requester's group leader, so its I/O appears on the
   requester's node, and a request refused at `+P` logs `Too many processes`
@@ -240,6 +246,21 @@ Not parity gaps, but durable ownership boundaries:
 <a id="intentional-deviations"></a>
 
 ### Intentional deviations: DREAM diverges deliberately
+
+- **OS signals in an embedded VM.** One VM per OS process owns the signal
+  dispositions. In a VM that does not own them, `os:set_signal/2` raises
+  `badarg`, OTP's answer where the runtime has no signal support
+  (`erts/emulator/sys/win32/sys.c::erts_set_signal`). The CLI's VM always
+  owns them; an embedded VM opts in through its configuration.
+- **`ignore` is a caught, dropped signal.** OTP installs `SIG_IGN`. DREAM
+  catches the signal and drops it, so programs started afterwards do not
+  inherit the ignore, and `sigchld` set to `ignore` (OTP's boot setting) does
+  not make the kernel reap children, which DREAM's port and child-process
+  waits rely on. BEAM code observes the same thing in both runtimes: the
+  signal has no effect.
+- **SIGTERM during boot.** OTP drops a SIGTERM that arrives before
+  `erl_signal_server` is registered. DREAM's boot is slower, so until its
+  serve loop starts it exits 0 on such a SIGTERM instead.
 
 BEAM-compat is the rule; these are the consciously-chosen exceptions where DREAM
 does not match OTP because OTP's behaviour is a bug, not intended semantics.

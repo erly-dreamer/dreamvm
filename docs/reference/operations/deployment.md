@@ -61,19 +61,25 @@ checks should also verify that the endpoint becomes reachable.
 
 | Signal | Behavior |
 | --- | --- |
-| `SIGTERM` | Stops accepting new distribution connections, unregisters from EPMD, asks applications to stop, and exits 0 after the drain. |
+| `SIGTERM` | Goes to `erl_signal_server`, where kernel's handler calls `init:stop/0`: applications stop, the node leaves EPMD and distribution, and DREAM exits 0. A daemon that booted no kernel stops the same way without it. |
 | `SIGINT` | Starts the same graceful shutdown when no interactive break menu owns Ctrl-C. |
 | `SIGUSR1` | Writes a best-effort live crashdump without stopping the VM. |
 | `SIGHUP` | Flushes stderr and, on Linux when stderr names a file, reopens it for log rotation. Configuration is not reloaded. |
 | `SIGUSR2` | Reserved for the unimplemented `heart` protocol; logged and ignored. |
+| `SIGQUIT` | Goes to `erl_signal_server`, where kernel's handler halts the node. |
 
-A second `SIGTERM` or `SIGINT` during shutdown forces an immediate non-zero
-exit. This is the operator's escape hatch for a stuck drain. A service manager
-can use `SIGKILL` after its own stop deadline as the final backstop.
+The `SIGUSR1`, `SIGHUP`, and `SIGUSR2` rows are `dreamvm daemon` additions.
+They apply while the signal keeps its default disposition; once an
+application calls `os:set_signal/2` for that signal, the application's choice
+applies instead. `dreamvm erl` and the other launchers behave as OTP's `erl`:
+`SIGUSR1` halts the node, and `SIGHUP` and `SIGUSR2` terminate it.
 
-Before readiness is published, `SIGTERM` is a boot cancellation: DREAM exits
-immediately and does not run the application shutdown drain. Once ready, the
-signal contract in the table applies.
+A second `SIGINT` during shutdown forces an immediate non-zero exit. This is
+the operator's escape hatch for a stuck drain. A service manager can use
+`SIGKILL` after its own stop deadline as the final backstop.
+
+Until `erl_signal_server` is running, `SIGTERM` is a boot cancellation: DREAM
+exits immediately and does not run the application shutdown drain.
 
 `--shutdown-time 30000` puts a 30 second bound on application shutdown. When
 the option is omitted or set to `0`, the kernel application's

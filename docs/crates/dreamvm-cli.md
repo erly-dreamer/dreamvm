@@ -118,10 +118,17 @@ drive all CLI execution paths over `CoreVm`:
   cluster seed nodes, and executes `.boot` scripts, `start_apps`, `.erlang`, and
   `-eval`/`-s`/`-run`/`-S` boot actions before entering the steady-state serve
   loop.
-- Signal tasks handle graceful `SIGTERM`/`SIGINT` shutdown (`sd_notify`
-  `READY=1` and `STOPPING=1`, plus second-signal forced exit), `SIGUSR1` live
-  crashdump emission, `SIGUSR2` heart ignore, and `SIGHUP` stderr log-file
-  reopen for `logrotate`.
+- Every CLI VM claims the process's OS signals through `dreamvm-os-signal`,
+  so `os:set_signal/2` works. The `erl`-family launchers then install OTP's
+  boot dispositions: SIGTERM, SIGUSR1, and SIGQUIT handled through
+  `erl_signal_server`, SIGCHLD ignored, everything else at its default
+  action. A SIGINT trap stops the serve loop in order, and a second SIGINT
+  exits at once. Until the serve loop starts, a SIGTERM that no
+  `erl_signal_server` receives cancels the boot. `dreamvm daemon` adds its
+  operator signals as traps that act only while the signal is still at
+  `default`: SIGUSR1 writes a live crashdump, SIGUSR2 is logged and ignored,
+  SIGHUP reopens a stderr log file, and a ready daemon without a kernel stops
+  in order on SIGTERM. `sd_notify` sends `READY=1` and `STOPPING=1`.
 
 See [On-demand distribution differential](../../crates/dreamvm-cli/tests/dream_net_kernel_start_diff.rs)
 and [Building a mixed Rust and BEAM application](../reference/rust-sdk/assembly.md)

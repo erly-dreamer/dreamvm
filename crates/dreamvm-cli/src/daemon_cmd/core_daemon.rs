@@ -371,7 +371,7 @@ fn run_core_node_inner(
         daemon_note!("dreamvm daemon: health probe binding on {bind_addr}");
     }
 
-    set_sigterm_cancels_boot(true);
+    set_undelivered_sigterm(UndeliveredSigterm::CancelBoot);
 
     // If `-master Node` was supplied, connect before running the boot script.
     if let Some(master) = post_boot_flags
@@ -553,7 +553,14 @@ fn run_core_node_inner(
     let interrupt = vm
         .os_signals()
         .and_then(|owner| trap_interrupt(owner, &stop_flag, vm.dir()));
-    set_sigterm_cancels_boot(false);
+    set_undelivered_sigterm(if daemon {
+        UndeliveredSigterm::Stop {
+            stop_flag: Arc::clone(&stop_flag),
+            dir: Arc::downgrade(vm.dir()),
+        }
+    } else {
+        UndeliveredSigterm::Drop
+    });
     health_ready.set_ready();
     sd_notify_ready();
 

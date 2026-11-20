@@ -93,7 +93,8 @@ query endpoint.
 ## Crashdumps
 
 Crashdumps are enabled by default. An uncaught daemon panic writes a dump, and
-`SIGUSR1` requests a live dump without stopping the VM:
+under `dreamvm daemon`, `SIGUSR1` requests a live dump without stopping the VM
+(the `erl` launchers halt with a dump, as OTP does):
 
 ```console
 $ kill -USR1 "$DREAM_PID"

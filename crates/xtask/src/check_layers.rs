@@ -10,8 +10,9 @@ use cargo_metadata::{DependencyKind, MetadataCommand};
 /// may depend on workspace crates at layer <= N (same-layer DAGs allowed, no
 /// upward dependencies). See ADR 0001.
 ///
-/// Layer 4: foundation: allocation-origin provider (`dreamvm-alloc`) and
-///          tagged immediate/header vocabulary (`dreamvm-core-word`).
+/// Layer 4: foundation: allocation-origin provider (`dreamvm-alloc`),
+///          tagged immediate/header vocabulary (`dreamvm-core-word`), and
+///          process-wide OS signal ownership (`dreamvm-os-signal`).
 /// Layer 5: process/off-heap/ETS/persistent-term memory (`dreamvm-core-heap`),
 ///          single-register BIF ABI (`dreamvm-core-bif`), cold resources
 ///          (`dreamvm-resources`), typed NIF codec (`dreamvm-nif`), and

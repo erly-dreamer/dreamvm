@@ -25,6 +25,8 @@ own.
 
 - [`dreamvm-alloc`](dreamvm-alloc.md): counts each VM's heap allocations by
   memory category for `erlang:memory`.
+- [`dreamvm-os-signal`](dreamvm-os-signal.md): the process-wide owner of OS
+  signal dispositions, its dispatcher thread, and Rust signal traps.
 - [`dreamvm-core-word`](dreamvm-core-word.md) — canonical 64-bit tagged words,
   space tags, boxed headers, VM atom and node-identity tables, and the
   `erly-symbols` identity bridge.

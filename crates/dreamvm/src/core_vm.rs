@@ -456,7 +456,8 @@ impl CoreVm {
         self.dir.bump_subsystems_epoch();
     }
 
-    /// Makes this VM the owner of the process's OS signals.
+    /// Makes this VM the owner of the process's OS signals; see
+    /// [`Self::os_signals`]. Claiming again is a no-op.
     ///
     /// Afterwards `os:set_signal/2` changes the process's signal dispositions,
     /// and each signal set to `handle` is sent as `{notify, Signal}` to the
@@ -477,7 +478,7 @@ impl CoreVm {
     pub fn claim_os_signals(
         &mut self,
         undelivered: impl Fn(dreamvm_os_signal::OsSignal) + Send + Sync + 'static,
-    ) -> Result<&dreamvm_os_signal::OsSignalOwner, CoreVmError> {
+    ) -> Result<(), CoreVmError> {
         if self.os_signals.is_none() {
             let dir = Arc::downgrade(&self.dir);
             let atoms = Arc::clone(&self.atoms);
@@ -503,10 +504,7 @@ impl CoreVm {
             self.dir.bump_subsystems_epoch();
             self.os_signals = Some(owner);
         }
-        Ok(self
-            .os_signals
-            .as_ref()
-            .expect("the claim was stored above"))
+        Ok(())
     }
 
     /// The OS signal claim, when [`Self::claim_os_signals`] has succeeded.

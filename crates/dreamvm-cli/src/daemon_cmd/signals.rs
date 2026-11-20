@@ -153,21 +153,57 @@ pub(super) fn reopen_stderr_log_fd() -> std::io::Result<bool> {
     Ok(true)
 }
 
-/// Whether a handled SIGTERM that finds no `erl_signal_server` exits the
-/// daemon. OTP drops such a signal; DREAM's slower boot widens that window,
-/// so until the serve loop starts a SIGTERM cancels the boot instead.
-static SIGTERM_CANCELS_BOOT: AtomicBool = AtomicBool::new(false);
+/// What a handled SIGTERM does when no `erl_signal_server` receives it.
+///
+/// OTP drops such a signal (`sys.c::signal_notify_requested`), and the `erl`
+/// launchers do too once they serve. DREAM's slower boot widens that window,
+/// so during boot SIGTERM cancels the boot instead. A `dreamvm daemon`
+/// started without a boot script runs no kernel and so no
+/// `erl_signal_server`; once ready it stops in order on SIGTERM.
+pub(super) enum UndeliveredSigterm {
+    /// Drop the signal, as OTP does.
+    Drop,
+    /// Exit 0 without the shutdown drain.
+    CancelBoot,
+    /// Stop the serve loop in order.
+    Stop {
+        stop_flag: Arc<AtomicBool>,
+        dir: std::sync::Weak<dreamvm_core_actor::PidSlotDirectory>,
+    },
+}
 
-/// Starts or ends the window in which SIGTERM cancels the boot.
-pub(super) fn set_sigterm_cancels_boot(active: bool) {
-    SIGTERM_CANCELS_BOOT.store(active, Ordering::Release);
+static UNDELIVERED_SIGTERM: std::sync::Mutex<UndeliveredSigterm> =
+    std::sync::Mutex::new(UndeliveredSigterm::Drop);
+
+/// Sets what an undelivered SIGTERM does from now on.
+pub(super) fn set_undelivered_sigterm(action: UndeliveredSigterm) {
+    *UNDELIVERED_SIGTERM
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = action;
 }
 
 /// The CLI VM's answer to a handled signal no `erl_signal_server` received.
 pub(crate) fn undelivered_os_signal(signal: dreamvm_os_signal::OsSignal) {
-    if signal == dreamvm_os_signal::OsSignal::Term && SIGTERM_CANCELS_BOOT.load(Ordering::Acquire) {
-        daemon_enote!("dreamvm daemon: SIGTERM during boot -- exiting");
-        dreamvm_resources::process_exit::exit(0);
+    if signal != dreamvm_os_signal::OsSignal::Term {
+        return;
+    }
+    let action = UNDELIVERED_SIGTERM
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    match &*action {
+        UndeliveredSigterm::Drop => {}
+        UndeliveredSigterm::CancelBoot => {
+            daemon_enote!("dreamvm daemon: SIGTERM during boot -- exiting");
+            dreamvm_resources::process_exit::exit(0);
+        }
+        UndeliveredSigterm::Stop { stop_flag, dir } => {
+            stop_flag.store(true, Ordering::Release);
+            if let Some(dir) = dir.upgrade() {
+                for shard in &dir.shards {
+                    shard.doorbell.notify();
+                }
+            }
+        }
     }
 }
 
