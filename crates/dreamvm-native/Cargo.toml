@@ -16,12 +16,11 @@ beam = [
     "native-processes",
     "dep:dreamvm-bif-macro",
     "dep:dreamvm-core-code",
-    "dep:dreamvm-node",
     "dreamvm-host-runtime/beam",
 ]
 
 [dependencies]
-# Micro-Core v2 word, heap, and BIF ABI re-exported through hidden macro glue.
+# Core word, heap, and BIF ABI re-exported through hidden macro glue.
 dreamvm-core-word = { workspace = true }
 dreamvm-core-heap = { workspace = true }
 dreamvm-core-bif = { workspace = true }
@@ -31,38 +30,23 @@ dreamvm-nif = { path = "../dreamvm-nif" }
 # `dreamvm-native` explicitly, so dev or target dependencies cannot redirect
 # expansions to an unavailable component crate.
 dreamvm-nif-derive = { path = "../dreamvm-nif-derive" }
-# The messaging vocabulary (Delivery / classify / ReplyTo / Request / Dest).
-dreamvm-messaging = { path = "../dreamvm-messaging" }
-# Lexical NativeCall and BifArgs contracts.
-dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }
 # Facade-owned BIF authoring. The proc macro routes its generated component
 # paths through this crate's hidden `__private` module for external consumers.
 dreamvm-bif-macro = { path = "../dreamvm-bif-macro", optional = true }
-dreamvm-error = { path = "../dreamvm-error" }
-dreamvm-term = { path = "../dreamvm-term" }
 dreamvm-resources = { path = "../dreamvm-resources" }
-dreamvm-process = { path = "../dreamvm-process" }
-# The process homes and application-facing Node spawn APIs (L8, downward).
+# The VM owner, process homes, typed services, and supervision.
 dreamvm-host-runtime = { path = "../dreamvm-host-runtime", default-features = false }
-# Named-node embedding composition. Kept behind `beam` so the native-processes
-# graph remains free of distribution and bytecode runtime dependencies.
-dreamvm-node = { path = "../dreamvm-node", optional = true }
-# The scheduler-fiber process body's handle, deadline, and receive timeout.
+# The scheduler-fiber destination, deadline, and multi-call vocabulary.
 dreamvm-fiber = { path = "../dreamvm-fiber" }
 # Link-time metadata for unchanged NIF wrapper packages. The public facade
 # exposes only the declaration macro; lookup and load policy stay in the VM.
 dreamvm-core-code = { workspace = true, optional = true }
-# The raw ETF GenServer authoring vocabulary.
-# GenCallEnvelope is part of the raw callback signature.
-# The term used by raw ETF callbacks.
-erly-etf = { workspace = true }
-# The identity types the host API speaks (Atom / Pid).
+# The identity types the host API speaks (Atom / Pid / Ref / Port / NodeName).
 erly-symbols = { workspace = true }
 inventory = { workspace = true }
 tokio = { workspace = true }
 
 [dev-dependencies]
-dreamvm-gc = { path = "../dreamvm-gc" }
 # The companion test facade keeps SDK tests on the same application-facing
 # paths as external consumers.
 dreamvm-test = { path = "../dreamvm-test" }
