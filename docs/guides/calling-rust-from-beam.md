@@ -36,6 +36,10 @@ another process, or do asynchronous or blocking work.
 An OTP behaviour can instead retain its state as BEAM terms and call Rust
 functions; see the
 [event handler example](native-functions.md#supply-callbacks-to-an-otp-behaviour).
+A Rust service registered with `dreamvm_native::register_service!` starts from
+BEAM code with `dreamvm:spawn_native(Type, Arguments)` or
+`dreamvm:spawn_native(Type, Arguments, Name)`, which returns `{ok, Pid}`; see
+[Use Erlang and Rust](erlang-with-rust.md).
 Rust can call BEAM functions through typed imports or eval; see
 [Call BEAM code from Rust](calling-beam-from-rust.md).
 

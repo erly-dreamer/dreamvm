@@ -379,10 +379,16 @@ pub mod embed {
     //! [`VmConfig`] selects what each VM actually loads. A fresh config has an
     //! empty code path and is ready for native Rust processes.
     //! [`BootError`] has the same matchable shape in native-only and
-    //! feature-unified builds; [`BootError::Beam`] carries an opaque
-    //! [`BeamBootError`] whose [`BeamBootStage`] classifies the failure.
+    //! feature-unified builds. [`BootError::Runtime`] carries a
+    //! [`SchedulerRuntimeError`]; [`BootError::Beam`] carries an opaque
+    //! [`BeamBootError`] whose [`BeamBootStage`] classifies the failure and
+    //! whose accessors return the typed source, such as a [`BootExecError`]
+    //! or the [`NativeImportTargets`] a loaded module is missing.
     //!
     //! [`core`] holds the lower VM owner that [`Vm`] is built on.
+    pub use dreamvm_host_runtime::boot_error::{
+        BootExecError, NativeImportTargets, SchedulerRuntimeError,
+    };
     #[cfg(feature = "beam")]
     pub use dreamvm_host_runtime::{
         ApplicationBundle, ApplicationBundleError, EmbeddedApplication, EmbeddedArchive,
@@ -639,10 +645,9 @@ pub mod imports {
     //! returns an owned [`ProcessImport<T>`]. Native-only runtimes return
     //! [`ImportError::Unavailable`].
     //!
-    //! Every wrapper returns `Result<T, `[`ImportError`]`>`. The macro also
-    //! registers each target for boot and reload validation: a loaded module
-    //! that is missing an imported export fails boot, and a module that is not
-    //! loaded yet is checked when it loads.
+    //! Every wrapper returns `Result<T, `[`ImportError`]`>`. A target module
+    //! or function that is not exported when the wrapper runs is reported
+    //! then, as [`ImportError::Undef`].
     pub use dreamvm_nif::ImportError;
     pub use dreamvm_nif::imports::ProcessImport;
     pub use dreamvm_nif_derive::native_beam_module as beam_module;
@@ -657,7 +662,7 @@ pub mod resources {
     //! [`macro@resource`] to the state type, then construct it with
     //! [`Resource::new`]. The attribute implements [`NifResource`].
     //! [`OnOwnerDown`] is the cleanup hook that fires when the owning process
-    //! exits. Native process and service contexts expose the
+    //! exits; it receives that process as a [`CorePid`]. Native process and service contexts expose the
     //! [`ResourceOwner`] capability through their `resource_owner` method.
     //! [`ResourceError`] reports closed, poisoned, and mismatched handles.
     //!
@@ -685,6 +690,7 @@ pub mod resources {
         ResourceState,
     };
     pub use dreamvm_nif_derive::native_resource as resource;
+    pub use dreamvm_resources::core_resource::CorePid;
 }
 
 pub mod introspection {

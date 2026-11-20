@@ -22,12 +22,11 @@ the most people, so check them against your plans first.
    implementation or a curated Rust backend. Crypto, password hashing, JSON,
    regex, zlib, and zstd already have first-party surfaces. See
    [Native extension compatibility](#native-extension-compatibility).
-3. **Callback suspension requires owned inputs.** Process-aware `#[bif]`
-   functions can invoke an MFA or owned local/external fun and resume through
-   a one-shot continuation under the original pid. Lexical arguments and
-   process heap borrows cannot cross that suspension. Supported Rustler
-   normal/dirty callbacks retain their run-to-completion contract. See
-   [owned callback calls](../guides/native-functions.md#call-beam-from-a-process-aware-function).
+3. **A `#[bif]` cannot call back into BEAM.** A native function runs to
+   completion on the calling process. Rust that needs to run BEAM code does so
+   from a process instead: `AsyncCtx::apply` and `Fiber::apply` under the
+   process's own pid, or `Node::eval` in an isolated process. See
+   [Native functions](../guides/native-functions.md).
 4. **`native-processes` builds drop most of the BEAM surface.** Turning off the
    default features to get a Rust-only runtime also removes ETS, ports,
    distribution, code loading, and bytecode execution. Budget for that before

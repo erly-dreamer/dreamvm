@@ -126,9 +126,9 @@ report `CallError`; sends and casts report `SendError`. `ProcessHandle::wait*`
 returns the exit reason as an `OwnedTerm` or a `WaitError`.
 
 `register_service!("type_name", constructor)` (with `beam`) publishes a typed
-service factory in the compiled native-child inventory for BEAM
-`dreamvm:spawn_native/3`. That BIF is not currently registered in the
-core runtime, so the inventory has no BEAM caller.
+service factory in the compiled native-child inventory. BEAM code starts it
+with `dreamvm:spawn_native/2,3`, Erlang code in host-runtime's bundled
+`dreamvm` module that calls `__dreamvm_host:start_native_child/4`.
 
 ## Process homes
 

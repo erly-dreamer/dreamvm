@@ -47,18 +47,13 @@ same original-process name resolver before their committed send transaction.
 
 Linked lexical Rust functions and supported Rustler normal/dirty callbacks
 execute through existing provider and exact-generation module-load owners.
-Process-aware callbacks can select an owned same-pid MFA call or an owned
-local or external fun call, then finish in a one-shot Rust continuation after
-the caller is restored. Parked caller frames retain roots and executing code
-generations; cancellation and close retire user-owned outcomes outside the heap
-lease. The [native-function guide](../guides/native-functions.md#call-beam-from-a-process-aware-function)
-explains this owned call boundary.
+`#[bif]` callbacks run to completion; Rust runs BEAM code from a process
+context (`AsyncCtx::apply`, `Fiber::apply`) or through isolated `Node::eval`.
 
-`Node::with_process` supplies a reusable real caller to external async Rust.
-Its body, call inputs and result may borrow non-Send local state on the
-caller's executor; the context remains exclusive. Calls share the original pid,
-dictionary, mailbox and resource owner. Normal return closes that caller; panic, future
-drop and VM stop retire its body under the existing terminal authority.
+`Node::with_process` lends a real process to a synchronous closure on the
+caller's stack. The closure may borrow non-Send local state; its send, call,
+receive, and process-dictionary operations share one pid, and the process
+exits when the closure returns.
 Imported pid scopes remain sending addresses, and isolated eval keeps its own
 caller. Native proc_lib reports collect local, cross-home and visible foreign
 neighbours through their original query owners. Same-pid priority-mail and

@@ -32,11 +32,8 @@ needs pids, mailboxes, links, monitors, or supervision can use
 [native supervision](../../examples/native-supervision/).
 
 `#[bif]` and the supported Rustler shim make linked lexical Rust functions
-callable from BEAM with selected codecs and exact resource ownership.
-A process-aware callback can select an owned same-pid MFA or BEAM fun call,
-then complete through a one-shot Rust continuation. The
-[native function guide](native-functions.md#call-beam-from-a-process-aware-function)
-explains the ownership and suspension rules. The
+callable from BEAM with selected codecs and exact resource ownership. The
+[native function guide](native-functions.md) covers both. The
 [ported-NIF example](../../examples/ported-nif/) builds a linked DREAM
 application and compares its probes with the same source on stock OTP.
 

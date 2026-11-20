@@ -3,20 +3,41 @@
 A supervisor is a process whose only job is starting other processes and
 deciding what to do when they die. It is the piece that turns "this process
 crashed" from an outage into a restart, and DREAM gives native Rust processes
-the same one Erlang has — no BEAM code required.
+the same one Erlang has, with no BEAM code required.
 
 This guide builds a supervisor with one worker, crashes the worker on purpose,
 and watches a replacement take over. The runnable version is the
 [native-supervision example](../../examples/native-supervision/).
 
+The examples share this protocol: a `Run` call answered with `Completed`.
+
+```rust
+use dreamvm_native::prelude::*;
+
+#[derive(Encode, Decode, Request)]
+#[term(tuple)]
+#[reply(Completed)]
+struct Run {
+    value: i64,
+}
+
+#[derive(Debug, Encode, Decode)]
+#[term(tuple)]
+struct Completed {
+    value: i64,
+}
+```
+
 ## Start a supervisor
 
 Supervisor types live in `dreamvm_native::process` rather than the prelude:
 
-```rust
+```rust,no_run
 use dreamvm_native::prelude::*;
-use dreamvm_native::process::{Child, RestartType, Shutdown, SupervisorSpec};
+use dreamvm_native::process::SupervisorSpec;
+use std::time::Duration;
 
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
 let vm = Vm::start_blocking(VmConfig::new())?;
 let node = vm.node().clone();
 
@@ -25,23 +46,31 @@ let supervisor = node.spawn_supervisor_blocking(
         .named(atom("job_supervisor"))
         .intensity(3, Duration::from_secs(60)),
 )?;
+# Ok(()) }
 ```
 
-`intensity(3, 60s)` is the restart budget: more than three restarts inside
-sixty seconds and the supervisor gives up and terminates itself.
+`intensity(3, 60s)` is the restart budget: more than three restarts within
+sixty seconds and the supervisor gives up, stops its children, and exits.
+Without `intensity`, a supervisor allows three restarts in five seconds.
 
 That limit is the point, not a safety valve. Restarting works because it clears
 transient bad state; a process that keeps dying is not suffering from transient
 bad state, and retrying forever would hide a real failure behind an infinite
-loop. Exceeding the intensity escalates the problem to whoever supervises the
+loop. Exceeding the intensity hands the problem to whoever supervises the
 supervisor.
 
-The default strategy is `OneForOne`: restart only the child that failed.
-`.strategy(SupervisorStrategy::OneForAll)` stops every surviving child and
-restarts the whole tree, and `RestForOne` restarts the failed child plus
-everything started after it. These are OTP's strategies with OTP's semantics.
-OTP's retired `simple_one_for_one` is deliberately absent; add and remove
-children through the running supervisor handle instead.
+The default strategy is `SupervisorStrategy::OneForOne`: restart only the
+child that failed. `OneForAll` stops every surviving child and restarts them
+all, and `RestForOne` restarts the failed child plus every child started after
+it. These are OTP's strategies with OTP's semantics. OTP's retired
+`simple_one_for_one` is deliberately absent; add and remove children through
+the running supervisor handle instead.
+
+`SupervisorSpec::auto_shutdown` and `Child::significant` follow OTP's
+`auto_shutdown` rules for children whose exit should stop the supervisor. A
+spec OTP's `supervisor` would reject, such as a duplicate child id, a zero
+restart period, or a permanent significant child, returns a `SpecError` before
+anything starts. `SupervisorSpec::validate` runs the same checks on their own.
 
 ## Define a child
 
@@ -49,161 +78,121 @@ A child specification pairs an identifier with a factory closure. The
 supervisor calls the factory to start the child and calls it again for every
 restart, which is how a restarted process gets clean state.
 
-```rust
-let worker = Child::process(atom("job_worker"), move || {
-    ProcessSpec::async_task(move |mut ctx| async move {
+```rust,no_run
+# use dreamvm_native::prelude::*;
+# #[derive(Encode, Decode, Request)] #[term(tuple)] #[reply(Completed)] struct Run { value: i64 }
+# #[derive(Debug, Encode, Decode)] #[term(tuple)] struct Completed { value: i64 }
+use dreamvm_native::process::{Child, RestartType, Shutdown};
+use std::time::Duration;
+
+# fn main() {
+let worker = Child::process(atom("job_worker"), || {
+    ProcessSpec::async_task(|mut ctx| async move {
         ctx.ready();
+        while let Some(delivery) = ctx.recv::<Run>().await {
+            if let Delivery::Call { msg, from } = delivery {
+                let _ = ctx.reply(from, Completed { value: msg.value * 2 });
 
-        loop {
-            match ctx.recv::<Run>().await {
-                Some(Delivery::Call { msg, from }) => {
-                    let _ = ctx.reply(from, Completed { value: msg.value * 2 });
-
-                    // Crash on purpose, to watch the restart.
-                    return Err(ExitReason::stop(atom("simulated_failure")));
-                }
-                Some(_) => {}
-                None => return Ok(()),
+                // Crash on purpose, to watch the restart.
+                return Err(FiberExit::stop(atom("simulated_failure")));
             }
         }
+        Ok(())
     })
     .registered(atom("job_worker"))
     .init_timeout(Duration::from_secs(1))
 })
 .restart(RestartType::Transient)
 .shutdown(Shutdown::Timeout(Duration::from_secs(5)));
+# let _ = worker;
+# }
 ```
 
 The pieces:
 
-- **`Child::process`** — a worker child. The atom is the child's identifier
+- **`Child::process`**: a worker child. The atom is the child's identifier
   within the supervisor, used later to terminate or delete it.
-- **`.registered(...)`** — registers the process under a name so callers can
+  `Child::service` supervises a `ServiceSpec`, and `Child::supervisor` nests
+  another `SupervisorSpec`.
+- **`.registered(...)`**: registers the process under a name so callers can
   reach it without holding a pid.
-- **`.init_timeout(...)`** — how long the child has to call `ctx.ready()`. A
-  process that hangs during startup fails the spawn instead of looking healthy.
-- **`RestartType::Transient`** — restart on abnormal exit, leave it dead after
-  a normal one. `Permanent` always restarts; `Temporary` never does. These are
-  the OTP restart types with OTP semantics.
-- **`Shutdown::Timeout(...)`** — how long the child gets to clean up when the
-  supervisor stops it, before it is killed.
+- **`.init_timeout(...)`**: how long the child has to acknowledge
+  initialization with `ctx.ready()` or its first receive. A process that hangs
+  during start-up fails the start instead of looking healthy.
+- **`RestartType::Transient`**: restart after an abnormal exit, leave it dead
+  after a normal one. `Permanent`, the default, always restarts; `Temporary`
+  never does. These are OTP's restart types.
+- **`Shutdown::Timeout(...)`**: how long the child gets to clean up when the
+  supervisor stops it, before it is killed. `Shutdown::BrutalKill` kills at
+  once, and `Shutdown::Infinity` waits, as OTP does for nested supervisors.
 
 ## Start it and call it
 
-```rust
+```rust,no_run
+# use dreamvm_native::prelude::*;
+# use dreamvm_native::process::{Child, SupervisorSpec};
+# use std::time::Duration;
+# #[derive(Encode, Decode, Request)] #[term(tuple)] #[reply(Completed)] struct Run { value: i64 }
+# #[derive(Debug, Encode, Decode)] #[term(tuple)] struct Completed { value: i64 }
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+# let vm = Vm::start_blocking(VmConfig::new())?;
+# let node = vm.node().clone();
+# let supervisor = node.spawn_supervisor_blocking(SupervisorSpec::new())?;
+# let worker = Child::process(atom("job_worker"), || ProcessSpec::async_task(|_| async { Ok(()) }));
 let first_worker = supervisor.start_child_blocking(worker)?;
+
+let first = node.call_blocking(atom("job_worker"), Run { value: 21 }, Duration::from_secs(2))?;
+# Ok(()) }
 ```
 
-The process starts, registers `job_worker`, and is ready. Callers reach it by
-name:
-
-```rust
-let first = node.call_blocking(
-    atom("job_worker"),
-    Run { value: 21 },
-    Duration::from_secs(2),
-)?;
-```
+The process starts, registers `job_worker`, and acknowledges that it is ready
+before `start_child_blocking` returns. Callers then reach it by name.
 
 ## Survive the crash
 
-The factory above returns `Err(ExitReason::stop(...))` right after answering
-its first call, so the worker dies as soon as it has done one unit of work.
+The body above returns `Err(FiberExit::stop(...))` right after answering its
+first call, so the worker dies as soon as it has done one unit of work.
 
 Because the child is `Transient` and the exit was abnormal, the supervisor
 calls the factory again. The replacement process gets a new pid, fresh state,
-and the same registered name.
+and the same registered name:
 
-```rust
-// Resolves to the replacement automatically.
-let after_restart = node.call_blocking(
-    atom("job_worker"),
-    Run { value: 11 },
-    Duration::from_secs(2),
-)?;
+```rust,no_run
+# use dreamvm_native::prelude::*;
+# use std::time::Duration;
+# #[derive(Encode, Decode, Request)] #[term(tuple)] #[reply(Completed)] struct Run { value: i64 }
+# #[derive(Debug, Encode, Decode)] #[term(tuple)] struct Completed { value: i64 }
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+# let vm = Vm::start_blocking(VmConfig::new())?;
+# let node = vm.node().clone();
+// Resolves to the replacement.
+let after_restart =
+    node.call_blocking(atom("job_worker"), Run { value: 11 }, Duration::from_secs(2))?;
+# Ok(()) }
 ```
 
 Nothing changes at the call site. This is the payoff of registering a name:
-because the node resolves the name per call, the caller never learns that the
-process it talked to a moment ago no longer exists.
-
-## Inspect native child startup
-
-A native child inherits its parent's group leader before its initializer runs.
-A hosted service or supervisor also starts with a process dictionary
-containing `$ancestors`, headed by the parent's registered name or PID,
-followed by the parent's own ancestry. Interpreted calls from the initializer
-or service callbacks observe that same dictionary and PID.
-
-For a Rust service, `$initial_call` and `process_info(Pid, initial_call)` identify
-`{dreamvm_native, gen_server, 0}`. This tuple describes the native process for
-diagnostics; it does not name a callable BEAM export. Initialization completes
-when the factory returns its service state. Starting the tree waits for that
-acknowledgement, including any BEAM calls awaited by an asynchronous factory.
+the node resolves the name on each call, so the caller never learns that the
+process it talked to a moment ago no longer exists. A call that arrives while
+the replacement is still starting can fail with `CallError::ServerDown`; retry
+it, as you would against an Erlang tree.
 
 ## Keep resources with the service
 
 `ServiceInitContext::resource_owner()` and `ServiceContext::resource_owner()`
-borrow the original service's revocable capability. Use it when creating a
-resource during initialization or a callback:
+lend the service's owner capability. Pass it to `Resource::new_owned` when
+creating a resource during initialization or a callback, so a resource type
+that implements `OnOwnerDown` learns when that service exits.
 
-```rust
-let resource = Resource::new_owned(policy_file, ctx.resource_owner())?;
-```
+The resource's `OnOwnerDown` hook runs for that service's pid when it exits.
+Existing Rust references keep the value alive after that notification; its
+destructor runs when the last reference is dropped. A restarted service has a
+new pid and a new owner capability, even when callers keep using the same name.
 
-The resource receives `OnOwnerDown` for that service's PID when it exits.
-Existing Rust references can keep the resource value alive after notification;
-its destructor runs when the last reference is dropped. A restarted service
-has a new PID and capability, even when callers continue using the same name.
+## Pause a raw service for inspection
 
-An applied BEAM function and its linked Rust callbacks execute under the
-original service's PID and dictionary. A caught error can become a reply;
-an error propagated out of the service's apply terminates that service with
-its ordinary reason. The supervisor then applies its configured restart rule.
-The replacement initializes afresh before the registered service is ready.
-
-An uncaught BEAM exception also reaches the configured OTP logger as a
-structured crash event. A logger handler can match its original identity and diagnostic
-fields:
-
-```erlang
-#{meta := #{pid := Pid, gl := GroupLeader},
-  msg := {report, #{label := {proc_lib, crash}, report := [Info, _]}}} = Event,
-{error_info, {Class, Reason, Stacktrace}} = lists:keyfind(error_info, 1, Info).
-```
-
-The native report includes `pid`, `error_info`, `ancestors`, and a valid
-`initial_call` from the dying process dictionary. It retains the original
-BEAM stack through nested linked Rust callbacks. The neighbour list contains
-`{neighbour, Fields}` reports for nontrapping linked local processes, including
-processes on other scheduler homes. Connected visible foreign neighbours use
-ordinary RPC under the dying process's PID. Collection follows proc_lib's bound
-of fifteen neighbours and omits hidden, disconnected or unavailable targets.
-RPC uses its ordinary infinite timeout; killing the process or closing the VM
-still retires the diagnostic without waiting for a remote reply. OTP's logger
-continues to own filtering, handler dispatch and formatting, and the supervisor
-publishes its ordinary child-termination report separately.
-
-An uncaught apply action propagates its BEAM child's exception to the original
-service root. For a `throw(Reason)`, the report retains
-`{throw, Reason, Stacktrace}`, while monitors observe
-`{{nocatch, Reason}, Stacktrace}`. Use a caught action to handle that exception
-and continue. This differs from throwing a value inside an Erlang
-`gen_server` callback, where OTP treats the throw as a callback return.
-
-`exit(normal)`, `exit(shutdown)` and `exit({shutdown, Detail})` omit this
-crash event. Their original monitor/link reasons and the supervisor's restart
-policy still apply. An external kill follows the signal terminal path rather
-than entering this exception-report producer.
-
-An OTP application that owns the supervisor also owns these Rust children.
-Stopping the application shuts down its services and retires their state
-through the existing service termination hooks.
-
-## Pause a hosted service for inspection
-
-Typed and raw services started through `ServiceSpec` accept `sys:suspend/2`,
-`sys:resume/2` and `sys:get_status/2`. From another process in the same VM:
+Raw `gen_server` services, started with `ServiceSpec::gen_server`, answer OTP's
+`sys` requests. From another process in the same VM:
 
 ```erlang
 try
@@ -214,35 +203,48 @@ after
 end.
 ```
 
-The suspend acknowledgement marks a serialized callback boundary. An active
-callback or applied BEAM child finishes first; a deferred reply does not block
-that boundary. While suspended, ordinary calls, casts and info messages remain
-in the service's original mailbox. System requests and process termination
-still work. Resume continues with the same PID and state, and repeated suspend
-or resume requests are safe.
-
-A system-request timeout does not cancel a command already sent. Keep the
-service PID and arrange to resume it even if inspection fails. See
-[Observing native processes](../reference/rust-sdk/observability.md#pause-and-inspect-a-hosted-service)
-for the status shape and raw custom-hook behavior.
+While suspended, ordinary calls, casts, and info messages wait in the service's
+mailbox and run in arrival order after `sys:resume`. Typed services do not
+answer `sys` requests, so a `sys` call to one waits until its timeout. See the
+`dreamvm_native::process::raw` module for the status shape.
 
 ## Manage children at runtime
 
-Children can be stopped and removed by their identifier:
+Children can be stopped, restarted, and removed by their identifier:
 
-```rust
-// Stop the process, keep its specification for a later restart.
+```rust,no_run
+# use dreamvm_native::prelude::*;
+# use dreamvm_native::process::SupervisorSpec;
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+# let vm = Vm::start_blocking(VmConfig::new())?;
+# let supervisor = vm.node().spawn_supervisor_blocking(SupervisorSpec::new())?;
+// Stop the process and keep its specification for a later restart.
 supervisor.terminate_child_blocking(atom("job_worker"))?;
+let restarted = supervisor.restart_child_blocking(atom("job_worker"))?;
 
-// Drop the specification entirely.
+// Stop it again and drop the specification entirely.
+supervisor.terminate_child_blocking(atom("job_worker"))?;
 supervisor.delete_child_blocking(atom("job_worker"))?;
+
+let counts = supervisor.count_children_blocking()?;
+# let _ = (restarted, counts);
+# Ok(()) }
 ```
+
+These follow OTP's `supervisor:terminate_child/2`, `restart_child/2`,
+`delete_child/2`, `which_children/1` (`children_blocking`), and
+`count_children/1`. Each returns `SupervisorOperationError` with the same
+cases OTP reports, such as `NotFound` and `Running`.
 
 ## Shut down
 
-```rust
+```rust,no_run
+# use dreamvm_native::prelude::*;
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+# let vm = Vm::start_blocking(VmConfig::new())?;
 let shutdown = vm.stop_blocking();
-assert!(matches!(shutdown, ShutdownOutcome::Drained));
+assert_eq!(shutdown, ShutdownOutcome::Drained);
+# Ok(()) }
 ```
 
 Stopping the VM stops supervisors, which stop their children in reverse start
@@ -251,15 +253,24 @@ process exited on its own rather than being abandoned at a deadline.
 
 ## Supervision from BEAM code
 
-A Rust service linked into a DREAM executable can equally be started from an
-ordinary Erlang or Elixir supervision tree — it is a `gen_server` from the BEAM
-side, so it goes in a child spec like any other. See
+A Rust service registered with `register_service!` can be started from an
+ordinary Erlang or Elixir supervision tree. `dreamvm:spawn_native(Type,
+Arguments, Name)` decodes `Arguments` into the service's init type, starts it
+linked to the caller, and returns `{ok, Pid}` once it is initialized, so it
+fits an OTP child spec's `start` entry:
+
+```erlang
+#{id => counter,
+  start => {dreamvm, spawn_native, [counter, {init, 0}, counter]}}
+```
+
+From the BEAM side the service is a `gen_server`. See
 [Elixir with Rust](elixir-with-rust.md) and
 [Erlang with Rust](erlang-with-rust.md).
 
 ## What to read next
 
-- [Errors and process lifecycle](errors-and-lifecycle.md) — the exit reasons
+- [Errors and process lifecycle](errors-and-lifecycle.md): the exit reasons
   restart policies react to.
-- [Native supervision example](../../examples/native-supervision/) — this guide
+- [Native supervision example](../../examples/native-supervision/): this guide
   as a checked program.
