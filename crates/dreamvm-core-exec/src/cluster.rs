@@ -7945,6 +7945,8 @@ impl SchedulerShard {
 
         // Propagate linked exits & `DOWN` signals BEFORE releasing `live_actors` so quiescence
         // observers never see `live_actors == 0` while downstream exit/down signals are in flight!
+        // Liveness ends first, so whoever receives them finds this process dead.
+        self.dir.begin_exit(pid);
         for linked_pid in links {
             let _ = self.dir.send_signal(
                 linked_pid,
@@ -7984,6 +7986,10 @@ impl SchedulerShard {
                         monitor_ref,
                     },
                 );
+            } else if target.as_port().is_some()
+                && let Some(subs) = self.dir.subsystems()
+            {
+                let _ = subs.demonitor_port(target, pid, monitor_ref);
             }
         }
 

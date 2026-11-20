@@ -2719,6 +2719,27 @@ impl PidSlotDirectory {
         (shard.sched_id, pid, slot_idx)
     }
 
+    /// Ends `pid`'s liveness while its slot stays reserved, before its exit and
+    /// `DOWN` signals go out. A receiver of those signals then finds the process not
+    /// alive, as OTP's `ERTS_PSFLG_EXITING` makes `is_process_alive_1`
+    /// (erl_bif_info.c) wait for the termination, and a signal sent from here on
+    /// gets the answer an exited process gives. [`Self::release_pid`] frees the slot.
+    pub fn begin_exit(&self, pid: RawWord) {
+        let Some((sched, generation, slot_idx)) = pid.as_pid() else {
+            return;
+        };
+        let Some(slot) = self
+            .shards
+            .get(sched as usize)
+            .and_then(|shard| shard.slot_arc(slot_idx))
+            .filter(|slot| slot.matches_live(generation))
+        else {
+            return;
+        };
+        let residual = slot.mark_dead();
+        self.answer_signals_after_exit(pid, residual);
+    }
+
     pub fn release_pid(&self, pid: RawWord) {
         self.unregister_pid(pid);
         if let Some((sched, _, _)) = pid.as_pid()

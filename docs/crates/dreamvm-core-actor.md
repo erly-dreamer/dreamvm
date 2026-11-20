@@ -50,7 +50,16 @@ heap, and one causal message/monitor/link/alias contract.
   tuples when `trap_exit` is enabled). A non-linked `normal` exit never
   terminates its receiver. `AliasExit` acts only on an active alias, and
   priority aliases and `link/2` priority links deliver trapped exits as
-  priority messages.
+  priority messages. A `Down`, from a process or a port, reaches the mailbox
+  only while the observer still holds that monitor, so none arrives after
+  `demonitor` returns. Each held monitor is an `OriginMonitor` that keeps the
+  registered name it was created with, for `{Name, Node}` in its `DOWN` and in
+  `process_info(_, monitors)`.
+- **Cross-process `process_info` (`ProcessInfoRequest`, `ProcessInfoReply`).**
+  A request for another BEAM process is a signal the target answers from its
+  own state between turns, ordered after every signal the requester sent it
+  earlier, as OTP's `erts_proc_sig_send_process_info_request` does. A target
+  that has exited answers `undefined`.
 - **Process suspension (`SignalEnvelope::Suspend`, `ActorStatus::Suspended`).**
   Mirrors OTP's suspend monitors. The first hold parks the actor and keeps its
   prior status, pauses its `receive ... after` timer and pid-addressed BIF
@@ -85,7 +94,7 @@ heap, and one causal message/monitor/link/alias contract.
 - **Generational `PortTable` and nonblocking `IoTrapHost` (`io_port_driver`).**
   Manages Erlang ports (`open_port`, `port_command`, `port_control`,
   `port_connect`, `port_close`, bidirectional links, and `erlang:monitor(port,
-  Port)` delivering real boxed `HDR_LOCAL_REF` `'DOWN'` tuples) plus readiness
+  Port | Name)` whose `'DOWN'` carries the port or `{Name, Node}`) plus readiness
   token registration and owner-targeted wakeups for nonblocking socket and file
   I/O traps.
 - **Same-scheduler fast paths and flight recording (`ActorTable`, `observability`).**

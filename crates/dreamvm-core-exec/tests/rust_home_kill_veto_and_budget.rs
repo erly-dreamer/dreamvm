@@ -4,9 +4,10 @@
 //! **CR-7 (`rust_home_kill_veto_and_budget`)**
 //!
 //! 1. Direct `exit(Pid, kill)` (`is_untrappable_kill` / `SLOT_KILLED_BIT`) queued alongside a
-//!    normal message (in both orders: message-then-kill and kill-then-message) terminates a
-//!    parked `NativeAsync` (`AsyncFutureHome` & `AsyncActorBody`) and `NativeCoroutine`
-//!    (`FiberCoroutine`) Rust home with `killed` without executing post-kill continuation code.
+//!    normal message terminates a parked `NativeAsync` (`AsyncFutureHome` & `AsyncActorBody`)
+//!    and `NativeCoroutine` (`FiberCoroutine`) Rust home with `killed` without executing
+//!    post-kill continuation code: in both orders on the deterministic cluster, and with the
+//!    kill first across scheduler threads, where a message sent first may legitimately run.
 //! 2. Message-processing and reduction-bound turns yield fairly at the `2,000`-reduction budget
 //!    boundary across sibling BEAM and Rust actors.
 
@@ -177,10 +178,16 @@ fn cr7_direct_kill_vetoes_parked_native_async_and_fiber_without_resuming_continu
         }
         assert!(fib_parked.load(Ordering::Acquire) && fut_parked.load(Ordering::Acquire));
 
-        assert!(pool.send_external(p_fib, DetachedTerm::immediate(RawWord::small(7))));
+        // The kill goes first. A message sent before it may wake the target on its
+        // own scheduler thread, and OTP lets the target run between two signals'
+        // arrivals ("Signals" in the Erlang reference manual orders them, it does not
+        // make them atomic), so resuming on that message would be BEAM-conformant.
+        // The deterministic cluster above covers message-then-kill, where nothing
+        // runs between the two.
         assert!(pool.exit_external(p_fib, DetachedTerm::immediate(RawWord::atom(atom_kill))));
-        assert!(pool.send_external(p_fut, DetachedTerm::immediate(RawWord::small(8))));
+        let _ = pool.send_external(p_fib, DetachedTerm::immediate(RawWord::small(7)));
         assert!(pool.exit_external(p_fut, DetachedTerm::immediate(RawWord::atom(atom_kill))));
+        let _ = pool.send_external(p_fut, DetachedTerm::immediate(RawWord::small(8)));
 
         assert!(pool.wait_until_idle(Duration::from_secs(5)));
         assert!(!fib_resumed.load(Ordering::SeqCst));
