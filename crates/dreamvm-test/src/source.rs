@@ -57,9 +57,9 @@ impl<'a> SourceCall<'a> {
                 EvalError::Timeout => TestVmError::CallTimeout {
                     timeout: self.timeout,
                 },
-                EvalError::Undef { module: missing, .. } if missing == module => {
-                    TestVmError::ModuleNotOnCodePath(missing)
-                }
+                EvalError::Undef {
+                    module: missing, ..
+                } if missing == module => TestVmError::ModuleNotOnCodePath(missing),
                 other => TestVmError::Eval(other),
             })
     }

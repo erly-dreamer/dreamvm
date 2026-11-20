@@ -1731,13 +1731,14 @@ mod tests {
             Err(dreamvm_test::TestVmError::ReceiveTimeout { timeout })
                 if timeout == Duration::ZERO
         ));
-        vm.kill(vm.sink_pid())
+        vm.kill(&vm.sink_pid())
             .expect("the running scheduler accepts process termination");
-        vm.drain();
-        let after_drain = vm.try_receive::<i64>();
+        // The exit signal is asynchronous; the sink endpoint closes once the
+        // process has exited.
+        let after_kill = vm.receive::<i64>(Duration::from_secs(2));
         assert!(
-            matches!(after_drain, Err(dreamvm_test::TestVmError::SinkStopped)),
-            "killing the sink closes its native bridge: {after_drain:?}"
+            matches!(after_kill, Err(dreamvm_test::TestVmError::SinkStopped)),
+            "killing the sink closes its native bridge: {after_kill:?}"
         );
     }
 

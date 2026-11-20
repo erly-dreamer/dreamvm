@@ -111,17 +111,6 @@ fn fixture_locations(workspace_root: &Path) -> Vec<FixtureLocation> {
                 .join("dreamvm-liveview")
                 .join("fixtures"),
         },
-        FixtureLocation {
-            label: "dreamvm-test",
-            sources_dir: workspace_root
-                .join("crates")
-                .join("dreamvm-test")
-                .join("sources"),
-            fixtures_dir: workspace_root
-                .join("crates")
-                .join("dreamvm-test")
-                .join("fixtures"),
-        },
     ]
 }
 

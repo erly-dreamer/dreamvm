@@ -169,7 +169,8 @@ fn with_otp_lazy_loads_an_otp_callee_or_skips() {
 
     // Sieve of Eratosthenes up to 10 -> [2, 3, 5, 7].
     assert_eq!(
-        vm.decode::<Vec<i64>>(&got).expect("sieve:run/1 returns a proper list"),
+        vm.decode::<Vec<i64>>(&got)
+            .expect("sieve:run/1 returns a proper list"),
         vec![2, 3, 5, 7],
         "sieve:run(10) = [2, 3, 5, 7]"
     );

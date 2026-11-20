@@ -12,7 +12,7 @@ use dreamvm_host_runtime::{
 use dreamvm_nif::{NifResource, OnOwnerDown, Resource};
 use dreamvm_resources::core_resource::CorePid;
 use dreamvm_test::{
-    Decode, Encode, EvalError, LiveVm, OwnedTerm, Pid, Request, SimVm, TestVmError, Vm,
+    Atom, Decode, Encode, EvalError, LiveVm, OwnedTerm, Request, SimVm, TestVmError, Vm,
     assert_deterministic_across_seeds, assert_resource_live_count, assert_resource_live_delta,
     live_resource_count, stub_server,
 };
@@ -49,11 +49,11 @@ fn vm_calls_real_fixtures_and_reports_raised_exceptions() {
     let err = vm
         .call("arith", "div_", &[small(10), small(0)])
         .expect_err("division by zero must raise badarith");
-    let TestVmError::Eval(EvalError::Raised(exception)) = &err else {
+    let TestVmError::Eval(EvalError::Raised { class, reason }) = &err else {
         panic!("expected a raised exception, got {err:?}");
     };
-    assert_eq!(exception.class, dreamvm_nif::ExceptionClass::Error);
-    assert_eq!(exception.reason_atom.as_deref(), Some("badarith"));
+    assert_eq!(*class, dreamvm_nif::ExceptionClass::Error);
+    assert_eq!(reason.decode::<Atom>().unwrap().as_str(), "badarith");
 }
 
 #[derive(Encode, Decode, Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,7 +79,7 @@ impl Request for Notify {
 /// A typed service that reports every call and cast to the test sink.
 struct SinkNotifier {
     prefix: String,
-    sink: Pid,
+    sink: Atom,
 }
 
 impl HandleCall<Notify> for SinkNotifier {
@@ -100,7 +100,11 @@ impl TypedGenServer for SinkNotifier {
     type Cast = String;
     type Info = NoMessage;
 
-    fn handle_cast(&mut self, message: String, context: &mut ServiceContext<'_>) -> TypedAction<Self> {
+    fn handle_cast(
+        &mut self,
+        message: String,
+        context: &mut ServiceContext<'_>,
+    ) -> TypedAction<Self> {
         let _ = context
             .node()
             .send_blocking(&self.sink, format!("{}:{message}", self.prefix));
@@ -145,13 +149,16 @@ fn live_vm_hosts_stubs_services_and_beam_together() {
         .spawn_service_once_blocking(
             ServiceStart::typed(SinkNotifier {
                 prefix: "svc".to_owned(),
-                sink: live.sink_pid(),
+                sink: live.sink(),
             })
             .named("notifier_svc"),
         )
         .expect("the notifier service starts");
 
-    assert_eq!(notifier.call_blocking(Notify { value: 7 }, STEP).unwrap(), 107);
+    assert_eq!(
+        notifier.call_blocking(Notify { value: 7 }, STEP).unwrap(),
+        107
+    );
     let reported: (String, i64) = live.assert_received_within(STEP);
     assert_eq!(reported, ("svc".to_owned(), 7));
 
@@ -210,7 +217,7 @@ impl Request for HandOff {
 /// Allocates an owner-bound resource, ships it to the sink, and stops, so the
 /// resource outlives its owner.
 struct ResourceOwnerService {
-    sink: Pid,
+    sink: Atom,
     owner_down: Arc<AtomicBool>,
 }
 
@@ -249,7 +256,7 @@ fn owner_bound_resource_survives_its_owner_and_is_released_once() {
         let owner = live
             .node()
             .spawn_service_once_blocking(ServiceStart::typed(ResourceOwnerService {
-                sink: live.sink_pid(),
+                sink: live.sink(),
                 owner_down: Arc::clone(&owner_down),
             }))
             .expect("the owning service starts");

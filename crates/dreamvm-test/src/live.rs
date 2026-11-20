@@ -9,8 +9,8 @@ use dreamvm_core_actor::DetachedTerm;
 use dreamvm_core_heap::cold_resources::FinalizerDrainStats;
 use dreamvm_core_word::erly_bridge::erly_pid_to_local_raw_word;
 use dreamvm_host_runtime::{
-    CoreProcessHandle, CoreProcessSpec, HandleCall, NoMessage, Node, ProcessHandle,
-    ServiceContext, ServiceStart, ShutdownOutcome, SpawnError, TypedCallReply, TypedGenServer,
+    CoreProcessHandle, CoreProcessSpec, HandleCall, NoMessage, Node, ProcessHandle, ServiceContext,
+    ServiceStart, ShutdownOutcome, SpawnError, TypedCallReply, TypedGenServer,
     decode_from_detached,
 };
 use dreamvm_nif::{Decode, OwnedTerm, Request};

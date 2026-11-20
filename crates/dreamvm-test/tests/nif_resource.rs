@@ -96,10 +96,13 @@ fn dream_resource_info_dispatches_and_reflects_live_count() {
     let info = vm
         .call("nif_resource_fixture", "resource_info", &[])
         .expect("dreamvm:resource_info/0 dispatches");
-    let by_name: std::collections::HashMap<erly_symbols::Atom, i64> =
-        vm.decode(&info).expect("resource_info/0 returns a map of counts");
+    let by_name: std::collections::HashMap<erly_symbols::Atom, i64> = vm
+        .decode(&info)
+        .expect("resource_info/0 returns a map of counts");
     assert!(
-        by_name.get(&erly_symbols::Atom::known("test_ticket")).is_some_and(|count| *count >= 1),
+        by_name
+            .get(&erly_symbols::Atom::known("test_ticket"))
+            .is_some_and(|count| *count >= 1),
         "the Erlang-side map reports the held Ticket, got {by_name:?}"
     );
 

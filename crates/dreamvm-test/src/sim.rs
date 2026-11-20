@@ -142,7 +142,11 @@ impl SimVm {
 /// # Panics
 ///
 /// Panics when `seeds` is empty or any two runs disagree.
-pub fn assert_deterministic_across_seeds<R, F>(seeds: &[u64], schedulers: usize, mut scenario: F) -> R
+pub fn assert_deterministic_across_seeds<R, F>(
+    seeds: &[u64],
+    schedulers: usize,
+    mut scenario: F,
+) -> R
 where
     R: PartialEq + std::fmt::Debug,
     F: FnMut(&mut SimVm) -> R,
@@ -194,7 +198,10 @@ pub fn assert_resource_live_count<T: NifResource>(expected: usize) {
 /// # Panics
 ///
 /// Panics when the observed change differs.
-pub fn assert_resource_live_delta<T: NifResource, R>(expected_delta: isize, f: impl FnOnce() -> R) -> R {
+pub fn assert_resource_live_delta<T: NifResource, R>(
+    expected_delta: isize,
+    f: impl FnOnce() -> R,
+) -> R {
     let before = live_resource_count::<T>();
     let out = f();
     let after = live_resource_count::<T>();

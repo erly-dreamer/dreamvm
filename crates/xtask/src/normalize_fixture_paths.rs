@@ -61,16 +61,10 @@ const COMPRESSED_TAG: u8 = 80;
 
 const PATH_CHUNK_IDS: &[[u8; 4]] = &[*b"Dbgi", *b"Docs", *b"CInf", *b"Attr"];
 
-const KNOWN_FIXTURES: &[(&str, &str)] = &[
-    (
-        "crates/dreamvm-liveview/fixtures/Elixir.DreamVM.LiveView.Adapter.beam",
-        "crates/dreamvm-liveview/sources/dreamvm_liveview_adapter.ex",
-    ),
-    (
-        "crates/dreamvm-test/fixtures/Elixir.DreamVM.Test.Clock.beam",
-        "crates/dreamvm-test/sources/dream_vm_test_clock.ex",
-    ),
-];
+const KNOWN_FIXTURES: &[(&str, &str)] = &[(
+    "crates/dreamvm-liveview/fixtures/Elixir.DreamVM.LiveView.Adapter.beam",
+    "crates/dreamvm-liveview/sources/dreamvm_liveview_adapter.ex",
+)];
 
 pub fn cmd_normalize_fixture_paths(args: &[String]) -> Result<(), String> {
     let root = workspace_root()?;
@@ -283,14 +277,14 @@ mod tests {
 
     #[test]
     fn is_absolute_source_path_matches_slot_path() {
-        let rel = b"crates/dreamvm-test/sources/dream_vm_test_clock.ex";
-        let abs = b"/home/devuser/projects/dreamvm/.claude/agent-pool/slot-3/crates/dreamvm-test/sources/dream_vm_test_clock.ex";
+        let rel = b"crates/dreamvm-liveview/sources/dreamvm_liveview_adapter.ex";
+        let abs = b"/home/devuser/projects/dreamvm/.claude/agent-pool/slot-3/crates/dreamvm-liveview/sources/dreamvm_liveview_adapter.ex";
         assert!(is_absolute_source_path(abs, rel));
     }
 
     #[test]
     fn is_absolute_source_path_rejects_relative() {
-        let rel = b"crates/dreamvm-test/sources/dream_vm_test_clock.ex";
+        let rel = b"crates/dreamvm-liveview/sources/dreamvm_liveview_adapter.ex";
         assert!(!is_absolute_source_path(rel, rel));
     }
 

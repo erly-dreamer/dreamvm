@@ -26,7 +26,6 @@ fn assert_small(value: &OwnedTerm, expected: i64) {
     assert_eq!(value.as_portable_small(), Some(expected));
 }
 
-
 /// Every test self-skips without a toolchain (the `NoOtpRoot` contract), so the
 /// suite still runs on a box with no OTP.
 macro_rules! vm_or_skip {
@@ -560,10 +559,10 @@ fn elixir_module_definition_needs_an_application_controller() {
             Duration::from_secs(2),
         )
         .expect_err("defmodule needs the :elixir application started");
-    let TestVmError::Eval(EvalError::Raised(exception)) = &err else {
+    let TestVmError::Eval(EvalError::Raised { reason, .. }) = &err else {
         panic!("expected a raised BEAM exception, got: {err:?}");
     };
-    assert_eq!(exception.reason_atom.as_deref(), Some("badarg"));
+    assert_eq!(reason.decode::<Atom>().unwrap().as_str(), "badarg");
 
     // The structured eval error carries no stacktrace, so catch the same
     // failure in Erlang to inspect the frames OTP recorded.

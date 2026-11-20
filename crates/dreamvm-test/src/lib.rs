@@ -154,10 +154,10 @@ pub use sim::{
 };
 pub use source::Compiled;
 
-/// Structured failure from evaluating a function on a running VM.
-pub use dreamvm_host_runtime::EvalError;
 /// Why the embedded runtime refused to start.
 pub use dreamvm_host_runtime::BootError;
+/// Structured failure from evaluating a function on a running VM.
+pub use dreamvm_host_runtime::EvalError;
 /// Outcome of stopping a [`LiveVm`].
 pub use dreamvm_host_runtime::ShutdownOutcome;
 /// Host handles exposed by [`LiveVm`] and [`stub_server`].
@@ -615,7 +615,9 @@ impl Vm {
     /// (the compiler's own diagnostics), or [`TestVmError::ModuleNotOnCodePath`]
     /// on a VM without an OTP code path.
     pub fn compile_erl(&self, source: &str) -> Result<Compiled, TestVmError> {
-        self.with_runtime(|node| source::SourceCall::new(node, DEFAULT_CALL_TIMEOUT).compile_erl(source))
+        self.with_runtime(|node| {
+            source::SourceCall::new(node, DEFAULT_CALL_TIMEOUT).compile_erl(source)
+        })
     }
 
     /// Compile inline Erlang module source and add it to this VM's modules,
