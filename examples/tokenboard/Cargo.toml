@@ -12,7 +12,6 @@ dreamvm-liveview = { path = "../../crates/dreamvm-liveview" }
 
 [dev-dependencies]
 dreamvm-acceptance = { path = "../../crates/dreamvm-acceptance" }
-dreamvm-atom-table = { path = "../../crates/dreamvm-atom-table" }
 dreamvm-distribution = { path = "../../crates/dreamvm-distribution" }
 dreamvm-test-toolchain = { path = "../../crates/dreamvm-test-toolchain" }
 erly-symbols = { path = "../../../erly/crates/erly-symbols" }

@@ -7,7 +7,7 @@
 # `cargo xtask gen-trace-oracle` and rendered in the canonical normalized form
 # both OTP and DREAM produce.
 #
-# The differential test `crates/dreamvm-sched/tests/trace_oracle.rs` replays
+# The differential test `crates/dreamvm-core-jit/tests/trace_oracle_otp29.rs` replays
 # the same scenarios through DREAM, normalizes DREAM's tracer mailbox into the
 # identical canonical form, and asserts equality scenario-by-scenario. This
 # consolidates the per-chunk ad-hoc trace oracles (trace_matchspec_oracle.rs,

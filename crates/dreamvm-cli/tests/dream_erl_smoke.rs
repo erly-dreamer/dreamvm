@@ -40,13 +40,13 @@
 //!
 //! Fixed by emitting `Instruction::NifStartBifIntercept` at IR-lowering
 //! time when the `-nifs` function's `(M,F,A)` resolves to a registered
-//! BIF (`crates/dreamvm-ir/src/lower.rs` + the matching dispatch arm in
-//! `crates/dreamvm-interp/src/lib.rs`).
+//! BIF (in the retired IR lowering and its interpreter dispatch; the
+//! `dreamvm-core-exec` interpreter now owns this path).
 //!
 //! Surgical fix landed in the same commit: `erlang:load_nif/2` now
 //! returns `{error, {reload, prim_tty}}` for the `prim_tty` path so
 //! `prim_tty:load/0`'s case-clause does not crash the user_drv boot at
-//! `crates/dreamvm-interp/src/dispatch/runtime_code_loading.rs::load_nif`.
+//! `erlang:load_nif/2` in the runtime code-loading BIFs.
 //!
 //! ## The last three layers (now green)
 //!

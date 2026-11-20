@@ -1,5 +1,0 @@
-error: lifetime may not live long enough
-  --> tests/ui/root_scan_identity/empty_owner_cannot_escape.rs:12:75
-   |
-12 |             |owner: &mut RegionSetOwner| -> &'static mut RegionSetOwner { owner },
-   |                     - let's call the lifetime of this reference `'1`      ^^^^^ returning this value requires that `'1` must outlive `'static`

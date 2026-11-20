@@ -1,9 +1,0 @@
-# Seeds for failure cases proptest has generated in the past. It is
-# automatically read and these particular cases re-run before any
-# novel cases are generated.
-#
-# It is recommended to check this file in to source control so that
-# everyone who runs the test benefits from these saved cases.
-cc dc9682796c019f2e5659ae115a3f17b3fb46cad25a4eea076c90534b508f724d # shrinks to keys = [List([Small(0)]), Tuple([])]
-cc 44478edbbe0b10d0f7e913146e56a7da298017b9dab55ce39796d786a4e670a2 # shrinks to key = Tuple([])
-cc ec4b0e5c879f6d15133e47f7a1b594de27c664b4e07e550fd64cb46c6c83c29d # shrinks to key = Map([(Tuple([Small(0), List([Small(0), Small(0), Map([(Tuple([Small(0), Small(0)]), Small(0)), (Tuple([Small(1), Small(0)]), Small(0))])])]), Small(0)), (Tuple([Small(1), Map([(Tuple([Small(0), List([Small(0), Small(0)])]), Small(0)), (Tuple([Small(1), Small(0)]), Small(0))])]), Map([(Tuple([Small(0), Small(0)]), Small(0)), (Tuple([Small(1), Small(0)]), Small(0))]))])

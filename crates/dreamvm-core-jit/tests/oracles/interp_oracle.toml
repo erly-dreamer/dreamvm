@@ -1,4 +1,4 @@
-# Differential oracle for dreamvm-interp.
+# Differential oracle for the interpreter (dreamvm-core-exec and dreamvm-core-jit).
 #
 # GENERATED FILE -- do not hand-edit the values. Produced by
 #   cargo xtask gen-interp-oracle

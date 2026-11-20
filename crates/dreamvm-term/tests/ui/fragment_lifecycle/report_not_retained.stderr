@@ -1,5 +1,0 @@
-error[E0599]: no method named `structural_report` found for reference `&dreamvm_term::SealedUniqueFragment` in the current scope
- --> tests/ui/fragment_lifecycle/report_not_retained.rs:4:20
-  |
-4 |     let _ = sealed.structural_report();
-  |                    ^^^^^^^^^^^^^^^^^ method not found in `&dreamvm_term::SealedUniqueFragment`

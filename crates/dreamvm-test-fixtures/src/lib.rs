@@ -222,7 +222,7 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     "cross_module_ho_fun_caller",
     "cross_module_ho_fun_callee",
     // Export-call-cache hot-reload regression trio (see
-    // `dreamvm-sched/tests/export_cache_reload.rs`). `xcache_caller:call_target/0`
+    // `dreamvm-core-code/tests/export_ic_epoch_and_trace_barrier.rs`). `xcache_caller:call_target/0`
     // makes one cross-module `call_ext` into `xcache_target:val/0`, populating the
     // per-callsite export cache. The two target generations are relabeled to
     // `xcache_target` at test time (distinct source module names keep the fixture
@@ -857,8 +857,8 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     // instance of a module across a hot reload must keep `code:soft_purge/1` from
     // succeeding (`false`); once the worker exits, soft_purge succeeds (`true`).
     // This models a Phoenix rolling reload. Driven by
-    // `dreamvm-sched/tests/purge_live_frame_oracle.rs`, which stages the two
-    // generations.
+    // `dreamvm-cli/tests/dream_purge_module_kill_phase_diff.rs`, which stages the
+    // two generations.
     "purge_live_frame",
     "raise_reraise_test",
     // try/after re-raise class preservation: the 2-arg `raise` instruction must

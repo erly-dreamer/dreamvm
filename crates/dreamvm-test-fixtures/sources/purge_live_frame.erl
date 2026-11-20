@@ -17,9 +17,9 @@
 %% `check_process_code`, so soft_purge refuses while a frame is live.
 %%
 %% The scenario is staged by the Rust oracle
-%% (`crates/dreamvm-sched/tests/purge_live_frame_oracle.rs`), which has the
-%% scheduler + code-server handles to load the two generations deterministically.
-%% This module supplies:
+%% (`crates/dreamvm-cli/tests/dream_purge_module_kill_phase_diff.rs`), which
+%% loads the two generations
+%% deterministically. This module supplies:
 %%
 %%   - `bootstrap/0`: spawns `worker/0` via the BEAM `spawn/3` so the worker
 %%     resolves THIS module from the scheduler's dispatch table (the same `Arc`

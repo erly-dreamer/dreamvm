@@ -1,7 +1,7 @@
 #![allow(dead_code)]
 
 //! Dual-Engine `MicroCoreHarness` (`#![forbid(unsafe_code)]` in consuming test crates,
-//! zero `dreamvm-term` dependency) verifying `Interp == Cranelift JIT == OTP 29.0.5`
+//! no legacy term-crate dependency) verifying `Interp == Cranelift JIT == OTP 29.0.5`
 //! and `jit.compiled_module(mod_id).is_some()` (`ADR 0008`).
 
 use std::path::{Path, PathBuf};
@@ -44,11 +44,11 @@ pub fn shared_fixture_bytes(name: &str) -> Vec<u8> {
         .unwrap_or_else(|e| panic!("failed to read fixture {}: {e}", path.display()))
 }
 
-pub fn interp_local_fixture_bytes(name: &str) -> Vec<u8> {
-    let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../dreamvm-interp/tests/fixtures");
+pub fn local_fixture_bytes(name: &str) -> Vec<u8> {
+    let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
     let path = base.join(format!("{name}.beam"));
     std::fs::read(&path)
-        .unwrap_or_else(|e| panic!("failed to read interp fixture {}: {e}", path.display()))
+        .unwrap_or_else(|e| panic!("failed to read local fixture {}: {e}", path.display()))
 }
 
 pub fn bucket_c_fixture_dir() -> PathBuf {
@@ -95,8 +95,8 @@ impl MicroCoreHarness {
         self.load_beam_bytes(&bytes, name);
     }
 
-    pub fn load_interp_local_fixture(&mut self, name: &str) {
-        let bytes = interp_local_fixture_bytes(name);
+    pub fn load_local_fixture(&mut self, name: &str) {
+        let bytes = local_fixture_bytes(name);
         self.load_beam_bytes(&bytes, name);
     }
 
@@ -920,7 +920,7 @@ pub fn raw_word_to_etf_with_code(
 }
 
 // ============================================================================
-// Pure-Rust Term Notation Parser (`erly_etf::Term`, zero `dreamvm-term` dep)
+// Pure-Rust Term Notation Parser (`erly_etf::Term`, no legacy term-crate dep)
 // ============================================================================
 
 pub fn integer_term(value: i64) -> Term {

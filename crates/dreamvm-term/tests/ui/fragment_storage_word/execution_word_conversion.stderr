@@ -1,7 +1,0 @@
-error[E0277]: the trait bound `dreamvm_term::FragmentStorageWord: From<dreamvm_term::ExecutionWord>` is not satisfied
- --> tests/ui/fragment_storage_word/execution_word_conversion.rs:6:44
-  |
-6 |     let _: FragmentStorageWord = execution.into();
-  |                                            ^^^^ the trait `From<dreamvm_term::ExecutionWord>` is not implemented for `dreamvm_term::FragmentStorageWord`
-  |
-  = note: required for `dreamvm_term::ExecutionWord` to implement `Into<dreamvm_term::FragmentStorageWord>`

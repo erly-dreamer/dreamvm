@@ -1,4 +1,4 @@
-//! Pinned-OTP producer for the `dreamvm-messaging` wire transcript.
+//! Pinned-OTP producer for the mailbox wire transcript.
 //!
 //! The escript captures actual messages from `gen`, process monitors,
 //! `gen_server`, `pg`, and `net_kernel`, plus an `undef` exception stack.

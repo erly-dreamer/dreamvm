@@ -1,5 +1,0 @@
-error[E0616]: field `map` of struct `dreamvm_term::PersistentMapStore` is private
- --> tests/ui/persistent_root/persistent_map_store_private.rs:4:19
-  |
-4 |     let _ = store.map;
-  |                   ^^^ private field

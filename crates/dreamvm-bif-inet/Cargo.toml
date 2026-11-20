@@ -7,11 +7,6 @@ publish.workspace = true
 license.workspace = true
 description = "Native Erlang TCP, inet, and socket operations for DREAM"
 
-[features]
-default = []
-test-observability = []
-socket-exit-bench = []
-
 [dependencies]
 dreamvm-core-word = { workspace = true }
 dreamvm-core-heap = { workspace = true }

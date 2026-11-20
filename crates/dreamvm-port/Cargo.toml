@@ -7,11 +7,6 @@ publish.workspace = true
 license.workspace = true
 description = "Erlang ports, external processes, and native port drivers for DREAM"
 
-[features]
-default = []
-# Test-only reserve refusal feature retained for workspace feature resolution.
-fault-inject = []
-
 [dependencies]
 dreamvm-core-actor = { path = "../dreamvm-core-actor", default-features = false, features = ["native-processes"] }
 dreamvm-core-heap = { workspace = true }

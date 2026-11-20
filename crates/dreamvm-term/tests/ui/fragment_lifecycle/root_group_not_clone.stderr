@@ -1,5 +1,0 @@
-error[E0599]: no method named `clone` found for struct `dreamvm_term::RootGroup` in the current scope
- --> tests/ui/fragment_lifecycle/root_group_not_clone.rs:4:30
-  |
-4 |     let _: RootGroup = group.clone();
-  |                              ^^^^^ method not found in `dreamvm_term::RootGroup`

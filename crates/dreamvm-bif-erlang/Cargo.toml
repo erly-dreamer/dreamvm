@@ -9,7 +9,6 @@ description = "DREAM's Erlang, zlib, re, binary, and runtime-support BIF impleme
 
 [features]
 default = []
-test-observability = []
 # Use PCRE2 for pattern features that the default pure-Rust backend cannot
 # represent faithfully, including recursion, subroutine calls, duplicate names,
 # and several newline modes. The safe `pcre2` wrapper contains the FFI; see ADR

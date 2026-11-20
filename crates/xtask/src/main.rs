@@ -49,9 +49,8 @@
 //! - `gen-gc-oracle`     : FULL regenerator for the gc_stress oracle: drive
 //!   each of the 4 entries' `otp_expr` (inlined gc_stress recurrence) through
 //!   the pinned OTP and rewrite the committed gc_stress_oracle.toml. The
-//!   gc_accounting oracle is curated (DREAM-internal structural invariants, not
-//!   OTP-comparable byte-for-byte). The `gen-all-oracles` sweep runs the
-//!   gc_stress regenerator in verify-only mode (ADR 0008).
+//!   `gen-all-oracles` sweep runs the gc_stress regenerator in verify-only
+//!   mode (ADR 0008).
 //! - `gen-lists-oracle`  : FULL regenerator: drive `apply(lists,'F',[Args])`
 //!   per entry through the pinned OTP and rewrite the committed lists:* oracle
 //!   from OTP's actual output. Higher-order entries (`ho_only`) are the curated
@@ -470,9 +469,7 @@ pub(crate) fn usage() {
     eprintln!(
         "  gen-messaging-oracle capture OTP mailbox protocol messages as ETF; --verify checks drift"
     );
-    eprintln!(
-        "  gen-gc-oracle      regenerate gc_stress oracle from pinned OTP (full; gc_accounting curated)"
-    );
+    eprintln!("  gen-gc-oracle      regenerate gc_stress oracle from pinned OTP");
     eprintln!(
         "  gen-lists-oracle   regenerate the lists:* oracle from pinned OTP (full; ho_only curated)"
     );

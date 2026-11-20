@@ -1,18 +1,18 @@
 //! `gen-loader-oracle` subcommand: regenerate the loader's stable
 //! `beam_disasm:file/1` projection from the pinned OTP.
 //!
-//! This oracle deliberately stops at the `dreamvm-loader` assembly boundary.
+//! This oracle deliberately stops at the `dreamvm-core-code` loader assembly boundary.
 //! The lower-level `erly-beam-disasm` oracle compares every instruction and
 //! operand; repeating that adapter here would make the two tests fail for the
 //! same reason. Instead, this projection covers what
-//! `dreamvm_loader::ModuleRepr` assembles from the format and disassembly
+//! the `dreamvm-core-code` loader assembles from the format and disassembly
 //! crates: module identity, ordered exports in OTP's canonical MFA order, the
 //! ordered function table (including entry labels and body sizes), the import
 //! and local tables, module attributes, compile info, and the literal table.
 //!
 //! Terms -- attributes, compile info, literals -- are compared through a
 //! canonical rendering emitted identically by `beam_lib`'s side here and by
-//! `ModuleRepr`'s side in the test. It spells integers in hex and floats as
+//! `CodeModule`'s side in the test. It spells integers in hex and floats as
 //! IEEE-754 bits so neither side has to agree about decimal formatting, and it
 //! never uses Erlang's printable-list heuristic, so `"abc"` and `[97,98,99]`
 //! render the same on both sides because they are the same term.

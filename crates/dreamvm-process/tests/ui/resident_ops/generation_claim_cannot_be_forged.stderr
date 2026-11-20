@@ -1,5 +1,0 @@
-error: cannot construct `dreamvm_process::ResidentGenerationClaim` with struct literal syntax due to private fields
- --> tests/ui/resident_ops/generation_claim_cannot_be_forged.rs:4:18
-  |
-4 |     let _claim = ResidentGenerationClaim {};
-  |                  ^^^^^^^^^^^^^^^^^^^^^^^

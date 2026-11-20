@@ -1,11 +1,11 @@
 #![forbid(unsafe_code)]
 #![allow(missing_docs, clippy::missing_errors_doc, clippy::missing_panics_doc)]
 
-//! Bucket-A `dreamvm-interp/tests/*.rs` pure-BEAM `.beam` differential suites replayed
+//! Bucket-A pure-BEAM (formerly `dreamvm-interp/tests/*.rs`) `.beam` differential suites replayed
 //! across BOTH `dreamvm-core-exec` (Interpreter) and `dreamvm-core-jit` (Cranelift JIT)
 //! against OTP 29.0.5 (`ADR 0008`).
 //!
-//! ## Classification of all 42 `crates/dreamvm-interp/tests/*.rs` files
+//! ## Classification of all 42 retired `dreamvm-interp/tests/*.rs` files
 //!
 //! - `1` oracle manifest suite already covered in `interp_oracle_dual_engine_otp29.rs`
 //!   (`oracle.rs` -> `429 / 429`).
@@ -1709,14 +1709,14 @@ fn suite_11_bs_match_fail_restore_and_suite_12_bs_u64_fastpath() {
 fn suite_13_to_19_closures_cover_and_ets_foldl() {
     let mut h = MicroCoreHarness::new();
     h.load_shared_fixture("foldl_closure_env_test");
-    h.load_interp_local_fixture("call_fun_last_stacktrace");
+    h.load_local_fixture("call_fun_last_stacktrace");
     h.load_shared_fixture("cover_compiled");
     h.load_shared_fixture("debug_line_compiled");
     h.load_shared_fixture("otp/dict");
     h.load_shared_fixture("ets_basic_test");
     h.load_shared_fixture("ets_foldl_deep_acc_test");
     h.load_shared_fixture("ets_foldl_tail_call_resume_test");
-    h.load_interp_local_fixture("top_level_tail_ho_bif");
+    h.load_local_fixture("top_level_tail_ho_bif");
 
     // 13. `foldl_closure_env_test` (both direct and scheduled)
     for sched in [false, true] {
@@ -2082,7 +2082,7 @@ fn suite_20_to_29_process_receive_hamt_and_introspection() {
 #[test]
 fn suite_30_runtime_intercept_reductions() {
     let mut h = MicroCoreHarness::new();
-    h.load_interp_local_fixture("runtime_intercept_reductions");
+    h.load_local_fixture("runtime_intercept_reductions");
 
     let iterations = 100_i64;
     let cmp_res = call_val(

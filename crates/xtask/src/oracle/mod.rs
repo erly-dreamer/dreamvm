@@ -72,11 +72,6 @@
 //!     the gc_stress recurrence (`F = fun F(0,A)->A; F(N,A) when N>0 -> F(N-1,
 //!     A+N*3+3) end, F(N,0)`) and drives it via OTP to author `expected_value`.
 //!     All 4 entries are deterministic (pure arithmetic; no curated entries).
-//!     The gc_accounting oracle (gc_accounting_oracle.toml) remains curated:
-//!     its fields document DREAM-internal structural invariants (minor_gcs
-//!     monotonicity, reduction accounting) and OTP reference data that is NOT
-//!     compared byte-for-byte against DREAM (DREAM's collector and reduction
-//!     granularity differ from OTP's). See gc.rs for the full rationale.
 //!   - `gen-trace-oracle --write` (trace_oracle.toml) -- captures the live
 //!     tracer-message sequence via an embedded escript (audited regeneration).
 //!   - `gen-persistent-term-oracle` (persistent_term_oracle.toml) -- PARTIAL

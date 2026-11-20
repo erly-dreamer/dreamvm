@@ -9,7 +9,7 @@
 //! (pids/refs -> `$pid`/`$ref`; the `{trace_ts,...}` timestamp element ->
 //! `$ts_now` / `$ts_mono` / `$ts_strict` shape placeholders), and compares the
 //! captured sequence against the committed oracle
-//! (`crates/dreamvm-sched/tests/oracles/trace_oracle.toml`).
+//! (`crates/dreamvm-core-jit/tests/oracles/trace_oracle.toml`).
 //!
 //! By default this VERIFIES the committed oracle against the live OTP (the same
 //! spot-check-vs-OTP policy the other `gen-*-oracle` commands follow). Pass
@@ -19,8 +19,8 @@
 //!
 //! The differential half -- replaying the same scenarios through DREAM and
 //! asserting against this same committed oracle -- lives in
-//! `crates/dreamvm-sched/tests/trace_oracle.rs` (run under `cargo test
-//! -p dreamvm-sched`). The two halves share the committed TOML: OTP populates
+//! `crates/dreamvm-core-jit/tests/trace_oracle_otp29.rs` (run under `cargo
+//! test -p dreamvm-core-jit`). The two halves share the committed TOML: OTP populates
 //! it here, DREAM is checked against it there. That is the ADR-0008 trace
 //! differential.
 //!
@@ -152,7 +152,7 @@ pub fn gen_trace_oracle(args: &[String]) -> Result<(), String> {
     eprintln!("gen-trace-oracle: oracle file: {ORACLE_REL}");
     eprintln!(
         "gen-trace-oracle: the DREAM half of the differential is \
-         `cargo test -p dreamvm-sched --test trace_oracle`."
+         `cargo test -p dreamvm-core-jit --test trace_oracle_otp29`."
     );
     Ok(())
 }
@@ -409,7 +409,7 @@ fn trace_fixture_for(name: &str) -> &str {
 /// emits `@scenario`/events/`@end` blocks in the canonical form.
 ///
 /// The normalization + canonical renderer here MUST stay byte-identical to the
-/// DREAM-side renderer in `crates/dreamvm-sched/tests/trace_oracle.rs`.
+/// DREAM-side renderer in `crates/dreamvm-core-jit/tests/trace_oracle_otp29.rs`.
 fn escript_source(fixtures_dir: &Path) -> String {
     let pa = fixtures_dir.display();
     format!(

@@ -3,7 +3,7 @@
 
 //! CR-4: `CodeServer` + `24 B` `ExportIC` per-module epoch scoping and `TraceCodeBarrier`
 //! invalidation across unrelated module loads, target reloads, caller reloads, `delete_module`,
-//! and global trace-pattern barriers (lifted from `dreamvm-interp/src/selected_native_entry.rs`).
+//! and global trace-pattern barriers (lifted from the retired `dreamvm-interp` selected-native-entry tests).
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;

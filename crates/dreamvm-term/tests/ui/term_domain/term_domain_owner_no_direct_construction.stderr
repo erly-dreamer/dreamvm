@@ -1,5 +1,0 @@
-error[E0599]: no associated function or constant named `new` found for struct `dreamvm_term::TermDomainOwner` in the current scope
- --> tests/ui/term_domain/term_domain_owner_no_direct_construction.rs:4:30
-  |
-4 |     let _ = TermDomainOwner::new(VmIdentityDomain::new());
-  |                              ^^^ associated function or constant not found in `dreamvm_term::TermDomainOwner`

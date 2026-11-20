@@ -27,7 +27,7 @@
     %% v0.5 Z3 oracle-coverage pass: sub-byte field extraction + a skip command.
     %% (utf8/float SEGMENT MATCHING is deliberately NOT covered here: OTP emits
     %% those as standalone bs_get_utf8 / bs_get_float2 opcodes, which A1 did not
-    %% model -- see dreamvm-ir/src/lib.rs and lower.rs. Adding them would be new
+    %% model in the retired IR lowering. Adding them would be new
     %% opcode support, an A-tier feature, not a Z3 oracle-coverage entry.)
     ws_header/1,
     skip_first/1

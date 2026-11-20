@@ -13,32 +13,6 @@ use crate::check_bif_duplicates::{
 };
 use crate::workspace::{rust_files_where, workspace_root};
 
-/// Retiring legacy crates excluded from the source scan so `check-compat-matrix`
-/// measures the single-authority `dreamvm-core-*` surface both before and after
-/// `git rm -r`.
-const RETIRING_CRATES: &[&str] = &[
-    "dreamvm-term",
-    "dreamvm-sched",
-    "dreamvm-interp",
-    "dreamvm-process",
-    "dreamvm-jit-cranelift",
-    "dreamvm-ir",
-    "dreamvm-gc",
-    "dreamvm-code-server",
-    "dreamvm-node-substrate",
-    "dreamvm-native-code",
-    "dreamvm-native-statepoint",
-    "dreamvm-error",
-    "dreamvm-bif-traits",
-    "dreamvm-messaging",
-    "dreamvm-timer",
-    "dreamvm-loader",
-    "dreamvm-persistent-term",
-    "dreamvm-rust-process",
-    "dreamvm-atom-table",
-    "dreamvm-trace",
-];
-
 /// Internal modules excluded from the "missing matrix entry" check.
 const INTERNAL_MODULES: &[&str] = &[
     "dreamvm_internal",
@@ -317,7 +291,6 @@ fn should_skip_path(path: &Path) -> bool {
             || s == "dreamvm-test-fixtures"
             || s == "dreamvm-test-toolchain"
             || s == "dreamvm-acceptance"
-            || RETIRING_CRATES.contains(&s.as_ref())
     })
 }
 

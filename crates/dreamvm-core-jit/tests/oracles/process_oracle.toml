@@ -1,4 +1,4 @@
-# Differential oracle for dreamvm-process.
+# Differential oracle for process lifecycle (dreamvm-core-actor).
 #
 # PARTIALLY REGENERATED from the pinned OTP 29.0.5 by
 # `cargo xtask gen-process-oracle` via the `oracle_tag` -> `otp_expr` harness.

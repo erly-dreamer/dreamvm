@@ -42,29 +42,27 @@
 //!                             expected_exception entries (out-of-range index /
 //!                             non-counter ref -> badarg; harness is value-only).
 //!                             The aggregate sweep runs it in verify-only mode)
-//!   dreamvm-interp         -- gen-interp-oracle   (interp_oracle.toml; full
+//!   dreamvm-core-jit       -- gen-interp-oracle   (interp_oracle.toml; full
 //!                             regenerator -- loads each committed .beam fixture
 //!                             and evaluates Fixture:Function(Args). The
 //!                             aggregate sweep runs it in verify-only mode)
-//!   dreamvm-loader         -- gen-loader-oracle   (loader_oracle.toml; full
+//!   dreamvm-core-code      -- gen-loader-oracle   (loader_oracle.toml; full
 //!                             regenerator -- projects module, export, and
 //!                             function metadata through beam_disasm:file/1.
 //!                             The aggregate sweep runs it in verify-only mode)
-//!   dreamvm-process        -- gen-process-oracle  (process_oracle.toml; partial
+//!   dreamvm-core-jit       -- gen-process-oracle  (process_oracle.toml; partial
 //!                             regenerator -- drives each driveable entry's
 //!                             otp_expr (the oracle_tag -> canonical-lifecycle/
 //!                             projection harness) per entry. The aggregate sweep
 //!                             runs it in verify-only mode. The 2 curated status
 //!                             entries are the carve-out -- their ProcessStatus
 //!                             projection is not BEAM-observable from a one-liner)
-//!   dreamvm-sched          -- gen-gc-oracle       (gc_stress_oracle.toml; FULL
+//!   dreamvm-core-exec      -- gen-gc-oracle       (gc_stress_oracle.toml; FULL
 //!                             regenerator for the gc_stress oracle -- drives each
 //!                             of the 4 entries' otp_expr (the gc_stress recurrence
 //!                             inlined) and authors expected_value from OTP. The
-//!                             gc_accounting oracle is curated -- DREAM-internal
-//!                             structural invariants, not OTP-comparable byte-for-
-//!                             byte. The aggregate sweep runs gc-oracle in verify-
-//!                             only mode)
+//!                             aggregate sweep runs gc-oracle in verify-only
+//!                             mode)
 //!   dreamvm-bif-lists      -- gen-lists-oracle    (lists_oracle.toml; full
 //!                             regenerator -- drives `apply(lists,'F',[Args])` per
 //!                             entry. The aggregate sweep runs it in verify-only
@@ -76,13 +74,13 @@
 //!                             per entry. The aggregate sweep runs it in
 //!                             verify-only mode. The 6 ho_skip entries are the
 //!                             curated carve-out -- their fun is not in the TOML)
-//!   dreamvm-persistent-term -- gen-persistent-term-oracle (persistent_term_oracle.toml;
+//!   dreamvm-core-bif       -- gen-persistent-term-oracle (persistent_term_oracle.toml;
 //!                             PARTIAL regenerator -- drives each entry's otp_expr (isolated
 //!                             put/get/erase calls using unique tuple keys) and authors
 //!                             expected_value from OTP. Curated: get0/info0 (global OTP node
 //!                             state) and exception entries (the harness is value-only). The
 //!                             aggregate sweep runs it in verify-only mode)
-//!   dreamvm-code-server    -- gen-code-server-oracle (code_server_oracle.toml;
+//!   dreamvm-core-code      -- gen-code-server-oracle (code_server_oracle.toml;
 //!                             PARTIAL regenerator -- drives the 3 driveable
 //!                             code: BIF entries' otp_expr (which/is_loaded
 //!                             classification projections, never an absolute
@@ -236,7 +234,7 @@ pub fn gen_all_oracles() -> Result<(), String> {
         // verify-only: regenerates gc_stress_oracle.toml in memory from OTP
         // (driving each entry's inlined gc_stress recurrence) and compares
         // byte-for-byte, never writes. `gen-gc-oracle` remains the real (writing)
-        // regenerator. The gc_accounting oracle is curated and not byte-compared.
+        // regenerator.
         ("gen-gc-oracle", "dreamvm-core-exec", verify_gc_oracle),
         // verify-only: regenerates in memory from OTP (driving each entry's
         // apply(lists,'F',[Args])) and compares byte-for-byte, never writes, so

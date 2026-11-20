@@ -1,9 +1,0 @@
-error[E0382]: use of moved value: `group`
- --> tests/ui/persistent_root/fragment_group_consumed_once.rs:5:55
-  |
-3 | fn publish_twice(group: SharedFragmentRootGroup) {
-  |                  ----- move occurs because `group` has type `dreamvm_term::SharedFragmentRootGroup`, which does not implement the `Copy` trait
-4 |     let _first = PersistentRoot::from_fragment_group(group, 0);
-  |                                                      ----- value moved here
-5 |     let _second = PersistentRoot::from_fragment_group(group, 0);
-  |                                                       ^^^^^ value used here after move

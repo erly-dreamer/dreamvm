@@ -1,5 +1,5 @@
 //! `gen-code-server-oracle` subcommand: PARTIAL regenerator for the committed
-//! `dreamvm-code-server` oracle via the shared `otp_expr` harness, with an
+//! `dreamvm-core-code` code-server oracle via the shared `otp_expr` harness, with an
 //! honest curated carve-out for the bulk of the file.
 //!
 //! # Why a PARTIAL regenerator (and not a full one)

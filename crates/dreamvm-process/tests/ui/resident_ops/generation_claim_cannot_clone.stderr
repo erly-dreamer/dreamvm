@@ -1,5 +1,0 @@
-error[E0599]: no method named `clone` found for struct `dreamvm_process::ResidentGenerationClaim` in the current scope
- --> tests/ui/resident_ops/generation_claim_cannot_clone.rs:4:28
-  |
-4 |     let _duplicate = claim.clone();
-  |                            ^^^^^ method not found in `dreamvm_process::ResidentGenerationClaim`

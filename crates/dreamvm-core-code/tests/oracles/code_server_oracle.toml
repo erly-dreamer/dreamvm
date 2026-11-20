@@ -1,4 +1,4 @@
-# Differential oracle for dreamvm-code-server.
+# Differential oracle for the code server (dreamvm-core-code).
 #
 # PARTIAL regenerator (ADR 0008 amendment): the deterministic `code:` BIF
 # subset (the `otp_expr` entries) is authored from the pinned OTP by

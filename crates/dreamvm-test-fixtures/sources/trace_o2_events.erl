@@ -4,7 +4,7 @@
 %% `register`, `link`, `unlink`, `unregister`. A single-tracee, deterministic
 %% workload so the trace message sequence is reproducible (design section 7:
 %% single-order workloads, pids pinned structurally). The O2 differential
-%% oracle (`dreamvm-sched/tests/trace_o2_oracle.rs`) drives this fixture and
+%% oracle (`dreamvm-core-jit/tests/trace_oracle_otp29.rs`) drives this fixture and
 %% asserts the exact sequence -- plus the `{trace_ts, ...}` 5-tuple shape under
 %% the timestamp flags and the `{trace, Pid, in|out, MFA}` scheduler events.
 %%

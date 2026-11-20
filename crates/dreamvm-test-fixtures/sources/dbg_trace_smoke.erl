@@ -38,7 +38,7 @@
 %%   {trace, W, call, {dbg_trace_smoke, step, [-3]}, traced}
 %%   {trace, W, return_from, {dbg_trace_smoke, step, 1}, negative}
 %%
-%% The differential oracle (`dreamvm-sched/tests/dbg_trace_smoke_oracle.rs`)
+%% The differential oracle (`dreamvm-core-jit/tests/trace_oracle_otp29.rs`)
 %% runs this fixture and asserts the collected sequence message-for-message
 %% (pids pinned structurally per the design's oracle strategy, section 7).
 %%
