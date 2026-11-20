@@ -8,105 +8,30 @@ license.workspace = true
 description = "Runtime coordination and process routing for Erlang distribution"
 
 [features]
-test-observability = ["dreamvm-process/test-observability"]
-# Private real-Fiber consumer for scheduler callback-ancestry classification.
-callback-ancestry-consumer = []
+default = []
 
 [dependencies]
-dreamvm-alloc = { path = "../dreamvm-alloc" }
 dreamvm-core-word = { workspace = true }
 dreamvm-core-heap = { workspace = true }
-dreamvm-core-actor = { workspace = true }
-dreamvm-port = { path = "../dreamvm-port" }
-dreamvm-term = { path = "../dreamvm-term" }
-dreamvm-error = { path = "../dreamvm-error" }
+dreamvm-core-actor = { path = "../dreamvm-core-actor", default-features = false, features = ["native-processes"] }
 dreamvm-distribution = { path = "../dreamvm-distribution" }
-dreamvm-process = { path = "../dreamvm-process" }
-dreamvm-atom-table = { path = "../dreamvm-atom-table" }
-dreamvm-resources = { path = "../dreamvm-resources" }
-# Scheduler-facing distribution drive state is parked by the Erlang BIF layer
-# and published back through its per-VM registries.
-dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang" }
-# The coordinator owns the L9 -> L8 peer-lifecycle wiring into the pg host:
-# peer connections trigger discovery and nodedown removes the remote view.
-# Nodes without a pg host leave the handle unset. Downward dep (9 -> 8).
-dreamvm-host-runtime = { path = "../dreamvm-host-runtime" }
-# Custom epmd_module callbacks (register_node/3, port_please/2, ...) enter BEAM
-# through the scheduler's native-callback primitive. NativeCallbackHandle lives
-# in dreamvm-sched (L7); dreamvm-node is L9, so this is a downward dep.
-dreamvm-sched = { path = "../dreamvm-sched" }
-# Dynamic worker activation places the substrate's applied-quiescence marker on
-# the scheduler set's bounded ingress lane. This is a direct layer 9 -> layer 7
-# dependency; node-substrate has no production edge back to dreamvm-node.
-dreamvm-node-substrate = { path = "../dreamvm-node-substrate" }
-erly-node-tokio = { workspace = true }
-# Selected distribution publication builds the sans-io prepared frame types
-# directly before handing them to the Tokio transport adapter.
 erly-erldist = { workspace = true }
-erly-erldist-tokio = { workspace = true }
-# Owns the optional in-process EPMD service behind `EpmdLease`; callers can
-# share one lease across multiple local nodes without managing an `epmd` binary.
 erly-epmd-host-tokio = { workspace = true }
-# `EpmdStrategy::Auto` probes a configured address by speaking NAMES_REQ, so a
-# non-EPMD service holding the port is not mistaken for a daemon.
 erly-epmd-tokio = { workspace = true }
 erly-symbols = { workspace = true }
-# ETF terms carry the epmd_module callback args + results across the
-# native-callback boundary.
-erly-etf = { workspace = true }
 tokio = { workspace = true }
 rustls = { workspace = true }
 tokio-rustls = { workspace = true }
 rustls-pemfile = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
-# Concurrent multi-peer driving in `poll_all` (join_all over per-peer polls).
-futures-util = { workspace = true }
-pin-project-lite = { workspace = true }
 
 [dev-dependencies]
-dreamvm-gc = { path = "../dreamvm-gc" }
-dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }
-dreamvm-code-server = { path = "../dreamvm-code-server" }
-dreamvm-etf = { path = "../dreamvm-etf" }
-dreamvm-test-toolchain = { path = "../dreamvm-test-toolchain" }
-# Shared private-EPMD test harness (EpmdGuard + initiator helpers); replaces
-# the per-crate `tests/common/mod.rs` duplicate that lived alongside this one
-# under dreamvm-distribution.
 dreamvm-test-epmd = { path = "../dreamvm-test-epmd" }
-# For apply_events_to_table in integration tests that drain the dist inbox
-# after calling poll_all.
-dreamvm-distribution = { path = "../dreamvm-distribution" }
-# The pg host/node wiring test exercises host-side BIF dispatch and a
-# supervised host process through the scheduler's RustProcessHost.
-dreamvm-bif-pg = { path = "../dreamvm-bif-pg" }
-dreamvm-rust-process = { path = "../dreamvm-rust-process" }
-# Custom epmd_module integration test: build a real Scheduler, load a
-# my_epmd.beam produced by DREAM's hosted OTP compiler, and drive
-# listen/connect while pumping the scheduler so callbacks resolve on the VM.
-dreamvm-ir = { path = "../dreamvm-ir" }
-dreamvm-loader = { path = "../dreamvm-loader" }
-dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
-# The selected stuck-peer real-socket harness originates its large remote
-# message through the public Fiber::send surface before the node driver claims
-# the scheduler's owned distribution batch.
-dreamvm-fiber = { path = "../dreamvm-fiber", default-features = false }
-dreamvm-messaging = { path = "../dreamvm-messaging" }
-dreamvm-nif = { path = "../dreamvm-nif" }
-erly-etf = { workspace = true }
-erly-genserver-core = { workspace = true }
-erly-node-substrate = { workspace = true }
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "test-util"] }
+dreamvm-test-toolchain = { path = "../dreamvm-test-toolchain" }
+erly-erldist-tokio = { workspace = true }
 tempfile = { workspace = true }
-
-[[bench]]
-name = "dist_send_path"
-harness = false
-
-[[bench]]
-name = "callback_ancestry_cookie"
-harness = false
-required-features = ["callback-ancestry-consumer"]
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "test-util"] }
 
 [lints]
 workspace = true

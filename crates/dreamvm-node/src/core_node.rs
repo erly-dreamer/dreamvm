@@ -1017,6 +1017,8 @@ struct CoreSharedState {
     tick_intensity: AtomicU64,
     max_tx_queue_bytes: AtomicUsize,
     auto_spawn_beam_actors: AtomicBool,
+    has_link_faults: AtomicBool,
+    link_faults: Mutex<crate::link_fault::LinkFaultController>,
 }
 
 impl CoreSharedState {
@@ -1241,6 +1243,8 @@ impl CoreDreamNode {
             tick_intensity: AtomicU64::new(u64::from(DEFAULT_TICK_INTENSITY)),
             max_tx_queue_bytes: AtomicUsize::new(DEFAULT_MAX_TX_QUEUE_BYTES),
             auto_spawn_beam_actors: AtomicBool::new(false),
+            has_link_faults: AtomicBool::new(false),
+            link_faults: Mutex::new(crate::link_fault::LinkFaultController::default()),
         });
         Ok(Self {
             shared,
@@ -1552,6 +1556,75 @@ impl CoreDreamNode {
     pub fn drain_events(&self) -> Vec<CoreNodeEvent> {
         let mut guard = self.shared.events.lock().unwrap_or_else(|e| e.into_inner());
         guard.drain(..).collect()
+    }
+
+    /// Closes the inbound TCP listener and drops any held EPMD registration while
+    /// keeping existing established peer connections alive.
+    pub fn stop_listening(&self) {
+        let _ = self
+            .listener
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        let _ = self
+            .listen_addr
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        let _ = self
+            .epmd_reg
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+    }
+
+    /// Installs or clears an inbound message fault mode for frames arriving from `from`.
+    pub fn set_link_fault(&self, from: NodeName, mode: Option<crate::link_fault::LinkFaultMode>) {
+        let mut guard = self
+            .shared
+            .link_faults
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match mode {
+            Some(fault) => guard.set(from, fault),
+            None => guard.clear(&from),
+        }
+        self.shared
+            .has_link_faults
+            .store(!guard.is_empty(), Ordering::Release);
+    }
+
+    /// Drops the next `count` application messages arriving from `from`.
+    pub fn drop_messages(&self, from: &NodeName, count: usize) {
+        self.set_link_fault(
+            from.clone(),
+            Some(crate::link_fault::LinkFaultMode::Drop { remaining: count }),
+        );
+    }
+
+    /// Delivers the next `count` application messages arriving from `from` twice.
+    pub fn duplicate_messages(&self, from: &NodeName, count: usize) {
+        self.set_link_fault(
+            from.clone(),
+            Some(crate::link_fault::LinkFaultMode::Duplicate { remaining: count }),
+        );
+    }
+
+    /// Buffers inbound application messages from `from` in groups of `window` and
+    /// releases each group in reverse order.
+    pub fn reorder_messages(&self, from: &NodeName, window: usize) {
+        self.set_link_fault(
+            from.clone(),
+            Some(crate::link_fault::LinkFaultMode::Reorder {
+                window,
+                buffer: Vec::new(),
+            }),
+        );
+    }
+
+    /// Removes any inbound message fault installed for `from`.
+    pub fn clear_link_fault(&self, from: &NodeName) {
+        self.set_link_fault(from.clone(), None);
     }
 
     /// Updates `net_ticktime` on future and live peer connections.
@@ -3476,7 +3549,7 @@ fn process_inbound_rx_buf(
         }
         let frame_slice = rx_buf.get(pos..pos + 4 + len).unwrap_or(&[]);
         let body = after_len.get(..len).unwrap_or(&[]);
-        let summary = if len > 0 && body.first() == Some(&b'p') {
+        let wire_slice: &[u8] = if len > 0 && body.first() == Some(&b'p') {
             normalize_passthrough_to_dist_header(
                 body,
                 &shared.atoms,
@@ -3486,21 +3559,36 @@ fn process_inbound_rx_buf(
                 &mut normalized_scratch,
             )
             .map_err(|_| CoreNodeDownCause::BadFrame)?;
-            core_peer
-                .feed_wire_bytes(
-                    &normalized_scratch,
-                    &shared.atoms,
-                    &shared.nodes,
-                    &shared.dir,
-                )
-                .map_err(|_| CoreNodeDownCause::BadFrame)?
+            &normalized_scratch
+        } else {
+            frame_slice
+        };
+        let mut events = if shared.has_link_faults.load(Ordering::Acquire) {
+            let (frames, _, _) = core_peer
+                .extract_wire_frames(wire_slice, &shared.atoms)
+                .map_err(|_| CoreNodeDownCause::BadFrame)?;
+            let transformed = {
+                let mut ctl = shared.link_faults.lock().unwrap_or_else(|e| e.into_inner());
+                ctl.apply(peer_name, frames)
+            };
+            let mut collected = Vec::with_capacity(transformed.len());
+            for frame in transformed {
+                if let Some(ev) = core_peer
+                    .dispatch_wire_frame(frame, &shared.atoms, &shared.nodes, &shared.dir)
+                    .map_err(|_| CoreNodeDownCause::BadFrame)?
+                {
+                    collected.push(ev);
+                }
+            }
+            collected
         } else {
             core_peer
-                .feed_wire_bytes(frame_slice, &shared.atoms, &shared.nodes, &shared.dir)
+                .feed_wire_bytes(wire_slice, &shared.atoms, &shared.nodes, &shared.dir)
                 .map_err(|_| CoreNodeDownCause::BadFrame)?
+                .events
         };
 
-        for ev in summary.events {
+        for ev in events.drain(..) {
             match ev {
                 CoreDistEvent::SpawnRequest {
                     request_ref,

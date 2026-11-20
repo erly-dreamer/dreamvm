@@ -57,8 +57,8 @@ pub enum EpmdStartError {
 
 /// EPMD service ownership for one runtime composition.
 ///
-/// Create a lease before constructing [`crate::DreamNode`], then pass
-/// [`Self::address`] to [`crate::DreamNode::with_epmd`]. An embedded lease must
+/// Create a lease before constructing [`crate::CoreDreamNode`], then pass
+/// [`Self::address`] to [`crate::CoreDreamNode::with_epmd`]. An embedded lease must
 /// remain alive for as long as nodes register through it.
 ///
 /// Dropping the lease signals an embedded daemon to stop. Call

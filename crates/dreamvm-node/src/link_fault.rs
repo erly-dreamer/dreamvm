@@ -1,104 +1,154 @@
+#![forbid(unsafe_code)]
+
 //! Per-link inbound message fault injection for in-process test clusters.
 //!
-//! A [`LinkFaultController`] lives on a [`DreamNode`](crate::DreamNode) and is
-//! consulted in the inbound drive loop ([`DreamNode::poll_all`]). It is empty in
-//! production and carries no cost there; entries are installed only through the
-//! capability-gated test path (`LocalCluster` / `TestCluster`).
+//! A [`LinkFaultController`] lives on a [`CoreDreamNode`](crate::CoreDreamNode)
+//! and is consulted in the inbound receive drain after atom-cache reassembly and
+//! before control/mailbox dispatch. It is empty in production and guarded by an
+//! atomic fast path so normal traffic pays no lock or lookup cost.
 //!
-//! Faults are keyed on the RECEIVER by the SOURCE peer: a receiver installs a
-//! mode for messages arriving *from* a given peer, so `drop a->b` is expressed
-//! as "on b, drop messages from a". Only message-carrying distribution frames
-//! (the SEND family: `Send` / `RegSend` / `SendSender` / `AliasSend` /
-//! `AltactSigSend`) are faulted; control frames (links, monitors, exits, spawn,
-//! ticks, fragments) always pass through untouched and in order, so the
-//! connection's own bookkeeping is never corrupted. The receiver-side model
-//! reorders and drops decoded frames after the wire has delivered them, so it
-//! never desynchronises the byte stream; it simulates "what if b saw these
-//! messages dropped / doubled / out of order".
-//!
-//! Not implemented: time-based `delay`. A wall-clock delay is flaky and a
-//! drive-count delay is a confusing unit; message delay belongs with a virtual
-//! clock that advances time deterministically.
+//! Faults are keyed on the receiver by the source peer (`from`). Only
+//! application message frames (`DOP_SEND`, `DOP_REG_SEND`, `DOP_SEND_TT`,
+//! `DOP_REG_SEND_TT`, `DOP_SEND_SENDER`, `DOP_SEND_SENDER_TT`, `DOP_ALIAS_SEND`,
+//! `DOP_ALIAS_SEND_TT`, and non-exit `DOP_ALTACT_SIG_SEND`) are faulted; control
+//! frames (links, monitors, exits, spawn requests/replies, group-leader updates)
+//! pass through untouched and in order. Because atom-cache updates have already
+//! been applied to each [`CompletedDistFrame`], dropping, duplicating, or
+//! reordering frames never desynchronizes the wire atom cache.
 
 use std::collections::HashMap;
 
-use erly_erldist_tokio::{DistEvent, DistMessage};
+use dreamvm_core_heap::etf_wire::{
+    CompletedDistFrame, TAG_INTEGER_EXT, TAG_LARGE_TUPLE_EXT, TAG_SMALL_INTEGER_EXT,
+    TAG_SMALL_TUPLE_EXT,
+};
+use dreamvm_distribution::core_dist::{
+    ALTACT_FLG_EXIT, DOP_ALIAS_SEND, DOP_ALIAS_SEND_TT, DOP_ALTACT_SIG_SEND, DOP_REG_SEND,
+    DOP_REG_SEND_TT, DOP_SEND, DOP_SEND_SENDER, DOP_SEND_SENDER_TT, DOP_SEND_TT,
+    core_dist_ctrl_opcode_probe,
+};
 use erly_symbols::NodeName;
 
-/// One directed link's inbound message fault.
-#[derive(Debug)]
-pub(crate) enum LinkFaultMode {
-    /// Drop the next `remaining` inbound messages, then pass the rest through.
+/// One directed link's inbound message fault mode.
+#[derive(Debug, Clone)]
+pub enum LinkFaultMode {
+    /// Drop the next `remaining` inbound application messages, then pass the rest through.
     Drop {
         /// Messages still to be dropped.
         remaining: usize,
     },
-    /// Deliver the next `remaining` inbound messages twice.
+    /// Deliver the next `remaining` inbound application messages twice.
     Duplicate {
         /// Messages still to be duplicated.
         remaining: usize,
     },
-    /// Buffer inbound messages until `window` are held, then release that group
-    /// in reverse order. Repeats for each subsequent full window.
+    /// Buffer inbound application messages until `window` are held, then release
+    /// that group in reverse order. Repeats for each subsequent full window.
     Reorder {
-        /// The group size at which the buffer is released reversed.
+        /// Group size at which the buffer is released in reverse order.
         window: usize,
         /// Messages held awaiting a full window.
-        buffer: Vec<DistEvent>,
+        buffer: Vec<CompletedDistFrame>,
     },
 }
 
 /// Per-source-peer inbound message faults installed on one node.
 #[derive(Debug, Default)]
-pub(crate) struct LinkFaultController {
+pub struct LinkFaultController {
     links: HashMap<NodeName, LinkFaultMode>,
 }
 
-/// Whether `message` is an application send (as opposed to a control signal).
-fn is_send(message: &DistMessage) -> bool {
-    matches!(
-        message,
-        DistMessage::Send { .. }
-            | DistMessage::RegSend { .. }
-            | DistMessage::SendSender { .. }
-            | DistMessage::AliasSend { .. }
-            | DistMessage::AltactSigSend { .. }
-    )
+/// Returns `true` when `frame` is an application message send (rather than a
+/// link, monitor, exit, or spawn control signal).
+#[must_use]
+pub fn is_send_frame(frame: &CompletedDistFrame) -> bool {
+    let probe = core_dist_ctrl_opcode_probe(&frame.body);
+    if (probe.hi & 1) == 0 {
+        return false;
+    }
+    let opcode = probe.lo as u8;
+    match opcode {
+        DOP_SEND | DOP_REG_SEND | DOP_SEND_TT | DOP_REG_SEND_TT | DOP_SEND_SENDER
+        | DOP_SEND_SENDER_TT | DOP_ALIAS_SEND | DOP_ALIAS_SEND_TT => true,
+        DOP_ALTACT_SIG_SEND => !altact_frame_has_exit_flag(&frame.body),
+        _ => false,
+    }
 }
 
-/// Whether `event` carries an application message subject to fault injection.
-fn is_message_event(event: &DistEvent) -> bool {
-    matches!(event, DistEvent::Message(message) if is_send(message))
+fn altact_frame_has_exit_flag(body: &[u8]) -> bool {
+    // Control tuple layout: `{37, Flags, FromPid, To[, Token]}`.
+    let elem0_pos = match body.first().copied() {
+        Some(TAG_SMALL_TUPLE_EXT) => {
+            if body.get(1).copied().unwrap_or(0) < 4 {
+                return false;
+            }
+            2usize
+        }
+        Some(TAG_LARGE_TUPLE_EXT) => {
+            let Some(arity_bytes) = body.get(1..5).and_then(|s| s.first_chunk::<4>()) else {
+                return false;
+            };
+            if u32::from_be_bytes(*arity_bytes) < 4 {
+                return false;
+            }
+            5usize
+        }
+        _ => return false,
+    };
+    // Skip element 1 (`37`).
+    let elem1_pos = match body.get(elem0_pos).copied() {
+        Some(TAG_SMALL_INTEGER_EXT) => elem0_pos + 2,
+        Some(TAG_INTEGER_EXT) => elem0_pos + 5,
+        _ => return false,
+    };
+    let flags = match body.get(elem1_pos).copied() {
+        Some(TAG_SMALL_INTEGER_EXT) => u64::from(body.get(elem1_pos + 1).copied().unwrap_or(0)),
+        Some(TAG_INTEGER_EXT) => {
+            let Some(b) = body
+                .get(elem1_pos + 1..elem1_pos + 5)
+                .and_then(|s| s.first_chunk::<4>())
+            else {
+                return false;
+            };
+            i32::from_be_bytes(*b).max(0) as u64
+        }
+        _ => return false,
+    };
+    (flags & ALTACT_FLG_EXIT) != 0
 }
 
 impl LinkFaultController {
-    /// Whether any fault is installed. The drive loop skips the per-peer lookup
-    /// entirely unless this is false.
-    pub(crate) fn is_empty(&self) -> bool {
+    /// Returns `true` when no link faults are currently installed.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
         self.links.is_empty()
     }
 
-    /// Install (replacing any existing) the fault for messages from `from`.
-    pub(crate) fn set(&mut self, from: NodeName, mode: LinkFaultMode) {
+    /// Install (replacing any existing fault) the fault mode for messages from `from`.
+    pub fn set(&mut self, from: NodeName, mode: LinkFaultMode) {
         self.links.insert(from, mode);
     }
 
-    /// Remove the fault for messages from `from`. Any partially buffered reorder
-    /// group is discarded (documented on the test-facing verbs).
-    pub(crate) fn clear(&mut self, from: &NodeName) {
+    /// Remove any fault installed for messages from `from`, discarding any
+    /// partially buffered reorder window.
+    pub fn clear(&mut self, from: &NodeName) {
         self.links.remove(from);
     }
 
-    /// Transform the events just gathered from `from`, applying the installed
-    /// fault to message frames and passing control frames through unchanged.
-    pub(crate) fn apply(&mut self, from: &NodeName, events: Vec<DistEvent>) -> Vec<DistEvent> {
+    /// Transform reassembled frames arriving from `from`, faulting application
+    /// sends while passing control signals through unchanged and in order.
+    pub fn apply(
+        &mut self,
+        from: &NodeName,
+        frames: Vec<CompletedDistFrame>,
+    ) -> Vec<CompletedDistFrame> {
         let Some(mode) = self.links.get_mut(from) else {
-            return events;
+            return frames;
         };
-        let mut out = Vec::with_capacity(events.len());
-        for event in events {
-            if !is_message_event(&event) {
-                out.push(event);
+        let mut out = Vec::with_capacity(frames.len());
+        for frame in frames {
+            if !is_send_frame(&frame) {
+                out.push(frame);
                 continue;
             }
             match mode {
@@ -106,23 +156,25 @@ impl LinkFaultController {
                     if *remaining > 0 {
                         *remaining -= 1;
                     } else {
-                        out.push(event);
+                        out.push(frame);
                     }
                 }
                 LinkFaultMode::Duplicate { remaining } => {
                     if *remaining > 0 {
                         *remaining -= 1;
-                        if let DistEvent::Message(message) = &event {
-                            out.push(DistEvent::Message(Box::new((**message).clone())));
-                        }
+                        out.push(frame.clone());
                     }
-                    out.push(event);
+                    out.push(frame);
                 }
                 LinkFaultMode::Reorder { window, buffer } => {
-                    buffer.push(event);
-                    if buffer.len() >= *window {
-                        while let Some(held) = buffer.pop() {
-                            out.push(held);
+                    if *window <= 1 {
+                        out.push(frame);
+                    } else {
+                        buffer.push(frame);
+                        if buffer.len() >= *window {
+                            while let Some(item) = buffer.pop() {
+                                out.push(item);
+                            }
                         }
                     }
                 }
@@ -134,101 +186,98 @@ impl LinkFaultController {
 
 #[cfg(test)]
 mod tests {
-    use erly_erldist_tokio::{DistEvent, DistMessage};
-    use erly_etf::Term;
-    use erly_symbols::{NodeName, Pid};
+    use super::*;
+    use dreamvm_distribution::core_dist::DOP_LINK;
 
-    use super::{LinkFaultController, LinkFaultMode};
-
-    fn peer() -> NodeName {
-        NodeName::parse("peer@127.0.0.1").unwrap()
+    fn send_frame(marker: u8) -> CompletedDistFrame {
+        // `{2, a, b}` followed by small-int payload `marker`.
+        CompletedDistFrame {
+            attab: Vec::new(),
+            body: vec![
+                TAG_SMALL_TUPLE_EXT,
+                3,
+                TAG_SMALL_INTEGER_EXT,
+                DOP_SEND,
+                TAG_SMALL_INTEGER_EXT,
+                0,
+                TAG_SMALL_INTEGER_EXT,
+                0,
+                TAG_SMALL_INTEGER_EXT,
+                marker,
+            ],
+        }
     }
 
-    /// A `Send` message frame whose integer payload is `n`, so a test can read
-    /// back the delivered order.
-    fn message(n: i32) -> DistEvent {
-        DistEvent::Message(Box::new(DistMessage::Send {
-            to: Pid::new("dream@127.0.0.1".parse().unwrap(), 1, 0, 0),
-            message: Term::Integer(n),
-            trace_token: None,
-        }))
+    fn link_frame(marker: u8) -> CompletedDistFrame {
+        CompletedDistFrame {
+            attab: Vec::new(),
+            body: vec![
+                TAG_SMALL_TUPLE_EXT,
+                3,
+                TAG_SMALL_INTEGER_EXT,
+                DOP_LINK,
+                TAG_SMALL_INTEGER_EXT,
+                marker,
+                TAG_SMALL_INTEGER_EXT,
+                marker,
+            ],
+        }
     }
 
-    /// A control frame (a distribution tick) that must always pass through.
-    fn control() -> DistEvent {
-        DistEvent::Tick
-    }
-
-    /// The integer payloads of the message frames in `events`, in order.
-    fn payloads(events: &[DistEvent]) -> Vec<i32> {
-        events
-            .iter()
-            .filter_map(|event| match event {
-                DistEvent::Message(message) => match message.as_ref() {
-                    DistMessage::Send {
-                        message: Term::Integer(n),
-                        ..
-                    } => Some(*n),
-                    _ => None,
-                },
-                _ => None,
-            })
-            .collect()
-    }
-
-    #[test]
-    fn no_fault_passes_events_unchanged() {
-        let mut controller = LinkFaultController::default();
-        assert!(controller.is_empty());
-        let out = controller.apply(&peer(), vec![message(1), message(2)]);
-        assert_eq!(payloads(&out), [1, 2]);
+    fn peer(name: &str) -> NodeName {
+        NodeName::parse(name).expect("valid node name")
     }
 
     #[test]
-    fn drop_removes_the_next_n_messages_then_passes_the_rest() {
-        let mut controller = LinkFaultController::default();
-        controller.set(peer(), LinkFaultMode::Drop { remaining: 2 });
-        // Split across two batches: the counter persists, control still flows.
-        let first = controller.apply(&peer(), vec![message(1), control()]);
-        assert_eq!(payloads(&first), Vec::<i32>::new());
-        assert_eq!(first.len(), 1, "the control frame still passes through");
-        let second = controller.apply(&peer(), vec![message(2), message(3)]);
-        assert_eq!(payloads(&second), [3]);
+    fn drop_discards_exact_count_and_preserves_controls() {
+        let mut ctl = LinkFaultController::default();
+        let a = peer("a@127.0.0.1");
+        ctl.set(a.clone(), LinkFaultMode::Drop { remaining: 2 });
+
+        let out = ctl.apply(
+            &a,
+            vec![send_frame(1), link_frame(9), send_frame(2), send_frame(3)],
+        );
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].body, link_frame(9).body);
+        assert_eq!(out[1].body, send_frame(3).body);
     }
 
     #[test]
-    fn duplicate_delivers_the_next_n_messages_twice() {
-        let mut controller = LinkFaultController::default();
-        controller.set(peer(), LinkFaultMode::Duplicate { remaining: 1 });
-        let out = controller.apply(&peer(), vec![message(1), message(2)]);
-        assert_eq!(payloads(&out), [1, 1, 2]);
+    fn duplicate_doubles_exact_count_and_leaves_controls_single() {
+        let mut ctl = LinkFaultController::default();
+        let a = peer("a@127.0.0.1");
+        ctl.set(a.clone(), LinkFaultMode::Duplicate { remaining: 1 });
+
+        let out = ctl.apply(&a, vec![link_frame(7), send_frame(1), send_frame(2)]);
+        assert_eq!(out.len(), 4);
+        assert_eq!(out[0].body, link_frame(7).body);
+        assert_eq!(out[1].body, send_frame(1).body);
+        assert_eq!(out[2].body, send_frame(1).body);
+        assert_eq!(out[3].body, send_frame(2).body);
     }
 
     #[test]
-    fn reorder_releases_each_full_window_reversed() {
-        let mut controller = LinkFaultController::default();
-        controller.set(
-            peer(),
+    fn reorder_reverses_each_window_while_controls_pass_immediately() {
+        let mut ctl = LinkFaultController::default();
+        let a = peer("a@127.0.0.1");
+        ctl.set(
+            a.clone(),
             LinkFaultMode::Reorder {
                 window: 3,
                 buffer: Vec::new(),
             },
         );
-        // The first two are held (window not full); a control frame still flows.
-        let held = controller.apply(&peer(), vec![message(1), control(), message(2)]);
-        assert_eq!(payloads(&held), Vec::<i32>::new());
-        assert_eq!(held.len(), 1);
-        // The third completes the window and releases [3, 2, 1].
-        let released = controller.apply(&peer(), vec![message(3)]);
-        assert_eq!(payloads(&released), [3, 2, 1]);
-    }
 
-    #[test]
-    fn clear_removes_the_fault() {
-        let mut controller = LinkFaultController::default();
-        controller.set(peer(), LinkFaultMode::Drop { remaining: 5 });
-        controller.clear(&peer());
-        assert!(controller.is_empty());
-        assert_eq!(payloads(&controller.apply(&peer(), vec![message(9)])), [9]);
+        let first = ctl.apply(&a, vec![send_frame(1), link_frame(8), send_frame(2)]);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].body, link_frame(8).body);
+
+        let second = ctl.apply(&a, vec![send_frame(3)]);
+        let markers: Vec<u8> = second.iter().map(|f| *f.body.last().unwrap()).collect();
+        assert_eq!(markers, vec![3, 2, 1]);
+
+        ctl.clear(&a);
+        assert!(ctl.is_empty());
     }
 }

@@ -17,23 +17,28 @@
 //! use dreamvm_core_heap::etf_wire::{EtfContext, VmIdentity};
 //! use dreamvm_core_heap::region::RegionOwner;
 //! use dreamvm_core_word::{AtomTable, NodeIdentityTable, RawWord};
-//! use dreamvm_etf::{CoreTermToBinaryOpts, binary_to_term_to_heap, term_to_binary};
+//! use dreamvm_etf::{CoreTermToBinaryOpts, binary_to_term_to_heap, term_to_binary_with_opts};
 //!
 //! let atoms = AtomTable::with_bootstrap();
 //! let nodes = NodeIdentityTable::new();
-//! let vm_id = VmIdentity::local_nonode();
-//! let ctx = EtfContext::new(&atoms, &nodes, &vm_id);
-//!
-//! let mut owner = RegionOwner::new();
-//! let bytes = {
-//!     let read = owner.turn_read();
-//!     term_to_binary(&read, RawWord::small_int(42), ctx, CoreTermToBinaryOpts::default())
-//!         .expect("encode small integer")
+//! let local_id = VmIdentity::new(&atoms, "nonode@nohost", 0);
+//! let ctx = EtfContext {
+//!     atoms: &atoms,
+//!     nodes: &nodes,
+//!     local_id: &local_id,
 //! };
-//! let decoded = owner
-//!     .with_heap_mut(|h| binary_to_term_to_heap(&bytes, h, ctx))
-//!     .expect("decode small integer");
-//! assert_eq!(decoded.root, RawWord::small_int(42));
+//!
+//! let mut owner = RegionOwner::with_capacity(1024, 256);
+//! let bytes = owner
+//!     .with_turn_read(RawWord::small(42), |read, root| {
+//!         term_to_binary_with_opts(read, root.raw(), ctx, CoreTermToBinaryOpts::default())
+//!     })
+//!     .expect("turn read")
+//!     .expect("encode small integer");
+//! let (decoded, _) = owner
+//!     .with_heap_mut(|h| binary_to_term_to_heap(&bytes, h, ctx).expect("decode small integer"))
+//!     .expect("heap mut");
+//! assert_eq!(decoded.root, RawWord::small(42));
 //! ```
 
 pub mod core_wire;

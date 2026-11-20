@@ -10,17 +10,32 @@
 //! # Example
 //!
 //! ```
-//! use dreamvm_core_word::RawWord;
+//! use dreamvm_core_heap::region::RegionOwner;
+//! use dreamvm_core_word::{AtomTable, RawWord};
 //! use dreamvm_ets::{AccessMode, CoreEtsCreateOptions, CoreEtsRegistry, TableType};
 //!
+//! let atoms = AtomTable::with_bootstrap();
 //! let registry = CoreEtsRegistry::new();
-//! let owner = RawWord::local_pid(1, 0);
-//! let opts = CoreEtsCreateOptions {
-//!     table_type: TableType::Set,
-//!     access: AccessMode::Public,
-//!     ..CoreEtsCreateOptions::default()
-//! };
-//! let _tid = registry.create_table(owner, None, 10, opts).expect("create table");
+//! let owner = RawWord::pid(1, 0);
+//! let mut region = RegionOwner::with_capacity(1024, 256);
+//! let _ = region
+//!     .with_heap_mut(|h| {
+//!         registry
+//!             .create_table(
+//!                 h,
+//!                 &atoms,
+//!                 owner,
+//!                 atoms.intern("cache"),
+//!                 CoreEtsCreateOptions {
+//!                     table_type: TableType::Set,
+//!                     access: AccessMode::Public,
+//!                     ..CoreEtsCreateOptions::default()
+//!                 },
+//!                 None,
+//!             )
+//!             .expect("create table")
+//!     })
+//!     .expect("heap mut");
 //! assert_eq!(registry.table_count(), 1);
 //! ```
 //!

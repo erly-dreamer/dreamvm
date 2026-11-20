@@ -10,15 +10,19 @@
 //! # Example
 //!
 //! ```
-//! use std::sync::Arc;
 //! use dreamvm_core_actor::PidSlotDirectory;
 //! use dreamvm_core_word::AtomTable;
 //! use dreamvm_port::CorePortHost;
 //!
-//! let atoms = Arc::new(AtomTable::with_bootstrap());
-//! let dir = Arc::new(PidSlotDirectory::new());
-//! let host = CorePortHost::new(atoms, dir, 1024);
-//! assert_eq!(host.table().port_count(), 0);
+//! let atoms = AtomTable::with_bootstrap();
+//! let dir = PidSlotDirectory::new(
+//!     2,
+//!     atoms.intern("kill"),
+//!     atoms.intern("killed"),
+//!     atoms.intern("noproc"),
+//! );
+//! let host = CorePortHost::new(dir, &atoms, 1024, 65_536);
+//! assert!(host.live_ports().is_empty());
 //! ```
 //!
 //! # Background: what a BEAM port is

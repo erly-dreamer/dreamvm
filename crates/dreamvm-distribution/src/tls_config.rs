@@ -198,7 +198,7 @@ impl DistTlsConfig {
     /// rustls config: verify the acceptor's cert against the CA, and (in
     /// `MutualAuth`) present this node's own cert.
     ///
-    /// When `node_name_pin` is `true`, a [`ServerSidePinVerifier`](crate::cn_san_verifier::ServerSidePinVerifier) is injected
+    /// When `node_name_pin` is `true`, [`verify_node_name_pin`](crate::cn_san_verifier::verify_node_name_pin) is injected
     /// as `additional_verifier` so the acceptor's cert CN/SAN is checked
     /// against the expected node host. When `false`, a `tracing::warn!` flags
     /// the reduced security posture.
@@ -249,7 +249,7 @@ impl DistTlsConfig {
     /// rustls config: always present this node's cert, and (in `MutualAuth`)
     /// require + verify the initiator's client cert against the CA.
     ///
-    /// [`ClientSidePinVerifier`](crate::cn_san_verifier::ClientSidePinVerifier) is always installed in `MutualAuth`. rustls
+    /// [`verify_node_name_pin`](crate::cn_san_verifier::verify_node_name_pin) is always installed in `MutualAuth`. rustls
     /// validates the client chain during TLS; after the distribution handshake
     /// establishes the peer name, erly invokes the verifier with the retained
     /// leaf/intermediate chain. When `node_name_pin` is `true`, CN/SAN must

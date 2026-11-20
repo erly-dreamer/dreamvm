@@ -15,18 +15,22 @@
 //!
 //! ```
 //! use dreamvm_core_heap::etf_wire::VmIdentity;
-//! use dreamvm_core_word::NodeSlot;
+//! use dreamvm_core_word::{AtomTable, NodeIdentityTable};
 //! use dreamvm_distribution::CoreDistPeer;
 //! use erly_erldist::DFlags;
 //!
+//! let atoms = AtomTable::with_bootstrap();
+//! let nodes = NodeIdentityTable::new();
+//! let local_id = VmIdentity::new(&atoms, "dream@127.0.0.1", 1);
 //! let peer = CoreDistPeer::new(
-//!     VmIdentity::local_nonode(),
-//!     NodeSlot(1),
+//!     local_id,
+//!     "peer@127.0.0.1",
 //!     1,
 //!     DFlags::default(),
-//!     1,
+//!     &atoms,
+//!     &nodes,
 //! );
-//! assert_eq!(peer.tx_queued_bytes(), 0);
+//! assert_eq!(peer.inflight_fragment_bytes(), 0);
 //! ```
 //!
 //! # Main entry points

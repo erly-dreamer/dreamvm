@@ -1,456 +1,279 @@
-//! Public in-process cluster composition through embedded `Vm` runtimes.
+//! Integration tests for [`LocalCluster`] over [`CoreDreamNode`]: full-mesh
+//! convergence, member `kill`/`restart` under a stable `NodeName`, network
+//! `sever`/`partition`/`heal`, and inbound message fault injection
+//! (`drop_messages`, `duplicate_messages`, `reorder_messages`).
 
-use std::error::Error;
-use std::net::{Ipv4Addr, SocketAddr, TcpListener};
-use std::path::Path;
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use dreamvm_host_runtime::{BeamBootStage, BootError, ShutdownOutcome, VmConfig};
+use dreamvm_core_actor::kernel::{DetachedTerm, PidSlotDirectory, fold_signal_into_actor};
+use dreamvm_core_actor::{Actor, AsyncActorBody, AsyncPoll, AsyncTurnCtx, LocalTimerWheel};
+use dreamvm_core_heap::origin_alloc::OriginAlloc;
+use dreamvm_core_word::{AtomTable, NodeIdentityTable, RawWord};
 use dreamvm_node::{
-    EpmdStrategy, LocalCluster, LocalClusterConfig, LocalClusterMemberError, LocalClusterStartError,
+    CoreNodesKind, EpmdOwnership, LocalCluster, LocalClusterConfig, LocalClusterMemberError,
+    LocalClusterNodeConfig, LocalClusterStartError,
 };
-use erly_symbols::{Atom, NodeName};
+use erly_symbols::NodeName;
 
-const COOKIE: &str = "local_cluster_embed_cookie";
+const COOKIE: &str = "local_cluster_core_cookie";
 
-fn serial_test() -> std::sync::MutexGuard<'static, ()> {
-    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+struct NoopBody;
+
+impl AsyncActorBody for NoopBody {
+    fn poll_turn(&mut self, _ctx: &mut AsyncTurnCtx<'_>) -> AsyncPoll {
+        AsyncPoll::Yield
+    }
 }
 
-fn unused_address() -> SocketAddr {
-    let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
-        .expect("reserve an ephemeral address");
-    listener.local_addr().expect("read ephemeral address")
-}
-
-fn member_config(fixture: &FixtureLibrary) -> VmConfig {
-    VmConfig::new().library_dir(fixture.root())
-}
-
-fn node_name(name: &str) -> NodeName {
+fn nn(name: &str) -> NodeName {
     NodeName::parse(name).expect("valid node name")
 }
 
-#[test]
-fn local_cluster_authenticates_with_an_explicit_empty_cookie() -> Result<(), Box<dyn Error>> {
-    let _serial = serial_test();
-    let fixture = FixtureLibrary::named_boot_probe();
-    let alpha = "empty_alpha@127.0.0.1";
-    let beta = "empty_beta@127.0.0.1";
-    let cluster = LocalCluster::start_blocking(
-        LocalClusterConfig::new("")
-            .node(node_name(alpha), member_config(&fixture))
-            .node(node_name(beta), member_config(&fixture)),
-    )?;
-    await_connected(&cluster, alpha, &[beta]);
-    await_connected(&cluster, beta, &[alpha]);
-    for name in [alpha, beta] {
-        let (observed, alive, cookie, creation, net_kernel): (Atom, bool, Atom, i64, bool) =
-            cluster
-                .node(&node_name(name))
-                .expect("original cluster member")
-                .eval_blocking(
-                    "named_boot_probe",
-                    "identity",
-                    &[] as &[i64],
-                    Duration::from_secs(2),
-                )?;
-        assert_eq!(observed.as_str(), name);
-        assert!(alive && net_kernel && creation > 0);
-        assert_eq!(cookie.as_str(), "");
-    }
-    assert_eq!(
-        cluster.stop_blocking(),
-        vec![
-            (node_name(alpha), ShutdownOutcome::Drained),
-            (node_name(beta), ShutdownOutcome::Drained)
-        ]
-    );
-    Ok(())
+fn pack_local_pid_id_serial(pid: RawWord) -> u64 {
+    let (sched, gen_val, local_id) = pid.as_pid().expect("local pid");
+    let serial = ((u32::from(sched) & 0x3FF) << 14) | (u32::from(gen_val) & 0x3FFF);
+    (u64::from(serial) << 32) | u64::from(local_id)
 }
 
-#[test]
-fn local_cluster_config_debug_redacts_cookie() {
-    let secret = "cluster-debug-output-must-not-contain-this-cookie";
-    let debug = format!(
-        "{:?}",
-        LocalClusterConfig::new(secret)
-            .node(node_name("debug_alpha@127.0.0.1"), VmConfig::new())
-            .node(node_name("debug_beta@127.0.0.1"), VmConfig::new())
-    );
-
-    assert!(
-        !debug.contains(secret),
-        "cookie leaked through Debug: {debug}"
-    );
-    assert!(debug.contains("[REDACTED]"));
-    assert!(debug.contains("debug_alpha@127.0.0.1"));
-    assert!(debug.contains("debug_beta@127.0.0.1"));
-    assert!(debug.contains("tokio_runtime: \"owned\""));
-}
-
-fn connected_nodes(cluster: &LocalCluster, member: &str) -> Vec<String> {
-    let mut nodes = cluster
-        .node(&node_name(member))
-        .expect("cluster member exists")
-        .eval_blocking::<Vec<Atom>, i64>(
-            "named_boot_probe",
-            "connected_nodes",
-            &[],
-            Duration::from_secs(2),
-        )
-        .expect("read connected nodes")
-        .into_iter()
-        .map(|node| node.as_str().to_owned())
-        .collect::<Vec<_>>();
-    nodes.sort();
-    nodes
-}
-
-/// Poll `member`'s peer view until it equals `expected` or a deadline elapses.
-fn await_connected(cluster: &LocalCluster, member: &str, expected: &[&str]) {
-    let mut expected = expected
-        .iter()
-        .map(|peer| (*peer).to_owned())
-        .collect::<Vec<_>>();
-    expected.sort();
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    loop {
-        let observed = connected_nodes(cluster, member);
-        if observed == expected {
-            return;
+async fn recv_small_ints(
+    actor: &mut Actor,
+    dir: &PidSlotDirectory,
+    wheel: &mut LocalTimerWheel,
+    expected_count: usize,
+    timeout: Duration,
+) -> Vec<i64> {
+    let deadline = Instant::now() + timeout;
+    let mut out = Vec::with_capacity(expected_count);
+    let (sched, _, slot_idx) = actor.hot.pid.as_pid().expect("local pid");
+    while out.len() < expected_count && Instant::now() < deadline {
+        let slot = dir.shards[sched as usize].slot_arc(slot_idx).unwrap();
+        let mut drained = Vec::new_in(OriginAlloc::new());
+        slot.drain_into(&mut drained);
+        for sig in drained {
+            let _ = fold_signal_into_actor(actor, sig, dir, wheel);
         }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "{member} never converged: expected {expected:?}, last saw {observed:?}"
-        );
-        std::thread::sleep(Duration::from_millis(50));
+        let mut mh = actor.hot.msg_head;
+        let mut sc = actor.hot.save_cursor;
+        while let Some(msg) = actor.exec.mailbox.pop_front(&mut mh, &mut sc) {
+            out.push(msg.as_small().expect("small int message"));
+        }
+        actor.hot.msg_head = mh;
+        actor.hot.save_cursor = sc;
+        if out.len() < expected_count {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
     }
+    out
 }
 
 #[test]
-fn owned_three_node_cluster_is_a_full_mesh_with_isolated_vm_state() -> Result<(), Box<dyn Error>> {
-    let _serial = serial_test();
-    let fixture = FixtureLibrary::named_boot_probe();
-    let cluster = LocalCluster::start_blocking(
-        LocalClusterConfig::new(COOKIE)
-            .node(node_name("alpha@127.0.0.1"), member_config(&fixture))
-            .node(node_name("beta@127.0.0.1"), member_config(&fixture))
-            .node(node_name("gamma@127.0.0.1"), member_config(&fixture)),
-    )?;
-    assert_eq!(
-        cluster.epmd_ownership(),
-        dreamvm_node::EpmdOwnership::Embedded
-    );
-
-    assert_eq!(
-        connected_nodes(&cluster, "alpha@127.0.0.1"),
-        ["beta@127.0.0.1", "gamma@127.0.0.1"]
-    );
-    assert_eq!(
-        connected_nodes(&cluster, "beta@127.0.0.1"),
-        ["alpha@127.0.0.1", "gamma@127.0.0.1"]
-    );
-    assert_eq!(
-        connected_nodes(&cluster, "gamma@127.0.0.1"),
-        ["alpha@127.0.0.1", "beta@127.0.0.1"]
-    );
-
-    for name in ["alpha@127.0.0.1", "beta@127.0.0.1", "gamma@127.0.0.1"] {
-        assert_eq!(
-            cluster
-                .node(&node_name(name))
-                .expect("cluster member exists")
-                .name()
-                .as_str(),
-            name
-        );
-        let (observed, alive, cookie, creation, net_kernel): (Atom, bool, Atom, i64, bool) =
-            cluster
-                .node(&node_name(name))
-                .expect("cluster member exists")
-                .eval_blocking(
-                    "named_boot_probe",
-                    "identity",
-                    &[] as &[i64],
-                    Duration::from_secs(2),
-                )?;
-        assert_eq!(observed.as_str(), name);
-        assert!(alive);
-        assert_eq!(cookie.as_str(), COOKIE);
-        assert!(creation > 0);
-        assert!(net_kernel);
-    }
-
-    let alpha = cluster
-        .node(&node_name("alpha@127.0.0.1"))
-        .expect("alpha exists");
-    let beta = cluster
-        .node(&node_name("beta@127.0.0.1"))
-        .expect("beta exists");
-    let _: Atom = alpha.eval_blocking(
-        "named_boot_probe",
-        "put_state",
-        &["alpha-state".to_owned()],
-        Duration::from_secs(2),
-    )?;
-    let _: Atom = beta.eval_blocking(
-        "named_boot_probe",
-        "put_state",
-        &["beta-state".to_owned()],
-        Duration::from_secs(2),
-    )?;
-    assert_eq!(
-        alpha.eval_blocking::<String, i64>(
-            "named_boot_probe",
-            "state",
-            &[],
-            Duration::from_secs(2),
-        )?,
-        "alpha-state"
-    );
-    assert_eq!(
-        beta.eval_blocking::<String, i64>(
-            "named_boot_probe",
-            "state",
-            &[],
-            Duration::from_secs(2),
-        )?,
-        "beta-state"
-    );
-
-    let epmd = cluster.epmd_address();
-    let outcomes = cluster.stop_blocking();
-    assert_eq!(
-        outcomes,
-        vec![
-            (node_name("alpha@127.0.0.1"), ShutdownOutcome::Drained),
-            (node_name("beta@127.0.0.1"), ShutdownOutcome::Drained),
-            (node_name("gamma@127.0.0.1"), ShutdownOutcome::Drained),
-        ]
-    );
-    TcpListener::bind(epmd).expect("cluster shutdown released its private EPMD");
-    Ok(())
-}
-
-#[test]
-fn cluster_can_borrow_a_runtime_without_owning_its_shutdown() -> Result<(), Box<dyn Error>> {
-    let _serial = serial_test();
-    let fixture = FixtureLibrary::named_boot_probe();
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()?;
-    let cluster = runtime.block_on(LocalCluster::start(
-        LocalClusterConfig::new(COOKIE)
-            .tokio_handle(runtime.handle().clone())
-            .node(node_name("lent_alpha@127.0.0.1"), member_config(&fixture))
-            .node(node_name("lent_beta@127.0.0.1"), member_config(&fixture)),
-    ))?;
-
-    assert_eq!(
-        connected_nodes(&cluster, "lent_alpha@127.0.0.1"),
-        ["lent_beta@127.0.0.1"]
-    );
-    let outcomes = runtime.block_on(cluster.stop());
-    assert!(
-        outcomes
-            .iter()
-            .all(|(_, outcome)| matches!(outcome, Ok(ShutdownOutcome::Drained)))
-    );
-    assert_eq!(
-        runtime.block_on(async { tokio::spawn(async { 42 }).await.unwrap() }),
-        42,
-        "cluster shutdown leaves the borrowed runtime live"
-    );
-    Ok(())
-}
-
-#[test]
-fn partial_node_boot_failure_rolls_back_vms_and_shared_epmd() {
-    let _serial = serial_test();
-    let epmd = unused_address();
-    let error = LocalCluster::start_blocking(
-        LocalClusterConfig::new(COOKIE)
-            .epmd(EpmdStrategy::Embedded, epmd)
-            .node(node_name("rollback_alpha@127.0.0.1"), VmConfig::new())
-            .node(
-                node_name("rollback_beta@127.0.0.1"),
-                VmConfig::new().start_application("missing_application"),
-            ),
-    )
-    .expect_err("second member boot must fail");
-
-    assert!(matches!(
-        error,
-        LocalClusterStartError::NodeBoot {
-            node,
-            source: BootError::Beam(source),
-        } if node == node_name("rollback_beta@127.0.0.1")
-            && source.stage() == BeamBootStage::KernelApplication
-    ));
-    TcpListener::bind(epmd).expect("rollback released the cluster-owned EPMD");
-}
-
-#[test]
-fn membership_validation_fails_before_runtime_acquisition() {
-    let _serial = serial_test();
+fn validation_rejects_empty_and_duplicate_members() {
     assert!(matches!(
         LocalCluster::start_blocking(LocalClusterConfig::new(COOKIE)),
         Err(LocalClusterStartError::NoMembers)
     ));
+
+    let dup = nn("dup@127.0.0.1");
     assert!(matches!(
         LocalCluster::start_blocking(
             LocalClusterConfig::new(COOKIE)
-                .node(node_name("duplicate@127.0.0.1"), VmConfig::new())
-                .node(node_name("duplicate@127.0.0.1"), VmConfig::new())
+                .node(dup.clone())
+                .node(dup.clone())
         ),
-        Err(LocalClusterStartError::DuplicateNode { node })
-            if node == node_name("duplicate@127.0.0.1")
+        Err(LocalClusterStartError::DuplicateNode { node }) if node == dup
     ));
 }
 
-#[test]
-fn killing_and_restarting_a_member_reforms_the_mesh_under_a_stable_identity() {
-    let _serial = serial_test();
-    let fixture = FixtureLibrary::named_boot_probe();
-    let mut cluster = LocalCluster::start_blocking(
+#[tokio::test]
+async fn three_member_mesh_kill_restart_partition_and_heal() {
+    let a = nn("lc_a@127.0.0.1");
+    let b = nn("lc_b@127.0.0.1");
+    let c = nn("lc_c@127.0.0.1");
+
+    let mut cluster = LocalCluster::start(
         LocalClusterConfig::new(COOKIE)
-            .node(node_name("takeover_a@127.0.0.1"), member_config(&fixture))
-            .node(node_name("takeover_b@127.0.0.1"), member_config(&fixture))
-            .node(node_name("takeover_c@127.0.0.1"), member_config(&fixture)),
+            .node(a.clone())
+            .node(b.clone())
+            .node(c.clone()),
     )
-    .expect("three-node cluster boots as a full mesh");
+    .await
+    .expect("start 3-node cluster");
 
-    // Kill the middle member: its identity is retained, the survivors keep
-    // running, and it drops out of their peer view (nodedown is
-    // eventually-consistent, so poll for it).
-    cluster
-        .kill_blocking(&node_name("takeover_b@127.0.0.1"))
-        .expect("member b is taken down");
-    assert!(!cluster.is_member_running(&node_name("takeover_b@127.0.0.1")));
-    assert!(cluster.node(&node_name("takeover_b@127.0.0.1")).is_none());
-    await_connected(&cluster, "takeover_a@127.0.0.1", &["takeover_c@127.0.0.1"]);
-    await_connected(&cluster, "takeover_c@127.0.0.1", &["takeover_a@127.0.0.1"]);
+    assert_eq!(cluster.epmd_ownership(), EpmdOwnership::Embedded);
+    assert_eq!(cluster.member_names().len(), 3);
 
-    // A double kill is a typed error, not a panic.
+    assert_eq!(
+        cluster
+            .node(&a)
+            .unwrap()
+            .nodes(CoreNodesKind::Visible)
+            .len(),
+        2
+    );
+    assert_eq!(
+        cluster
+            .node(&b)
+            .unwrap()
+            .nodes(CoreNodesKind::Visible)
+            .len(),
+        2
+    );
+    assert_eq!(
+        cluster
+            .node(&c)
+            .unwrap()
+            .nodes(CoreNodesKind::Visible)
+            .len(),
+        2
+    );
+
     assert!(matches!(
-        cluster.kill_blocking(&node_name("takeover_b@127.0.0.1")),
-        Err(LocalClusterMemberError::AlreadyDown { node })
-            if node == node_name("takeover_b@127.0.0.1")
+        cluster.restart(&b).await,
+        Err(LocalClusterMemberError::AlreadyRunning { node }) if node == b
     ));
 
-    // Restart under the same node name; the full mesh reforms. Restart waits
-    // for convergence before returning, so the survivors see b immediately.
-    cluster
-        .restart_blocking(&node_name("takeover_b@127.0.0.1"))
-        .expect("member b restarts and rejoins");
-    assert!(cluster.is_member_running(&node_name("takeover_b@127.0.0.1")));
-    assert_eq!(
-        connected_nodes(&cluster, "takeover_a@127.0.0.1"),
-        ["takeover_b@127.0.0.1", "takeover_c@127.0.0.1"]
-    );
-    assert_eq!(
-        connected_nodes(&cluster, "takeover_b@127.0.0.1"),
-        ["takeover_a@127.0.0.1", "takeover_c@127.0.0.1"]
-    );
-
-    // Restarting a running member is refused.
+    cluster.kill(&b).await.expect("kill b");
+    assert!(!cluster.is_member_running(&b));
     assert!(matches!(
-        cluster.restart_blocking(&node_name("takeover_a@127.0.0.1")),
-        Err(LocalClusterMemberError::AlreadyRunning { node })
-            if node == node_name("takeover_a@127.0.0.1")
+        cluster.kill(&b).await,
+        Err(LocalClusterMemberError::AlreadyDown { node }) if node == b
     ));
 
-    let _ = cluster.stop_blocking();
-}
-
-#[test]
-fn severing_a_link_partitions_it_while_a_bridge_survives_then_heal_reconnects() {
-    let _serial = serial_test();
-    let fixture = FixtureLibrary::named_boot_probe();
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-        .expect("build runtime");
-    // Async cluster over a borrowed runtime; the blocking `connected_nodes`
-    // reads run on this test thread, never inside `block_on`.
-    let mut cluster = runtime
-        .block_on(LocalCluster::start(
-            LocalClusterConfig::new(COOKIE)
-                .tokio_handle(runtime.handle().clone())
-                .node(node_name("sev_a@127.0.0.1"), member_config(&fixture))
-                .node(node_name("sev_b@127.0.0.1"), member_config(&fixture))
-                .node(node_name("sev_c@127.0.0.1"), member_config(&fixture)),
-        ))
-        .expect("three-node cluster boots as a full mesh");
-
-    // Sever a<->b. c bridges and stays connected to both; a and b lose only
-    // each other.
-    runtime
-        .block_on(cluster.sever(&node_name("sev_a@127.0.0.1"), &node_name("sev_b@127.0.0.1")))
-        .expect("a-b link severs");
-    assert_eq!(
-        cluster.severed_links(),
-        vec![(node_name("sev_a@127.0.0.1"), node_name("sev_b@127.0.0.1"))]
-    );
-    await_connected(&cluster, "sev_a@127.0.0.1", &["sev_c@127.0.0.1"]);
-    await_connected(&cluster, "sev_b@127.0.0.1", &["sev_c@127.0.0.1"]);
-    await_connected(
-        &cluster,
-        "sev_c@127.0.0.1",
-        &["sev_a@127.0.0.1", "sev_b@127.0.0.1"],
-    );
-
-    // Heal reconnects the severed link and reforms the full mesh.
-    runtime
-        .block_on(cluster.heal())
-        .expect("the partition heals");
-    assert!(cluster.severed_links().is_empty());
-    await_connected(
-        &cluster,
-        "sev_a@127.0.0.1",
-        &["sev_b@127.0.0.1", "sev_c@127.0.0.1"],
-    );
-    await_connected(
-        &cluster,
-        "sev_b@127.0.0.1",
-        &["sev_a@127.0.0.1", "sev_c@127.0.0.1"],
-    );
-
-    let _ = runtime.block_on(cluster.stop());
-}
-
-struct FixtureLibrary {
-    root: tempfile::TempDir,
-}
-
-impl FixtureLibrary {
-    fn named_boot_probe() -> Self {
-        let root = tempfile::tempdir().expect("create fixture library");
-        let ebin = root.path().join("named_boot_probe-1.0.0").join("ebin");
-        std::fs::create_dir_all(&ebin).expect("create fixture library");
-        std::fs::write(
-            ebin.join("named_boot_probe.beam"),
-            dreamvm_test_fixtures::fixture_bytes("named_boot_probe"),
-        )
-        .expect("write committed identity probe");
-        // is_alive/0 is an Erlang function in the actual preloaded erlang
-        // module, not a native BIF. Declare its pinned wrapper in this minimal
-        // fixture library so the ordinary code-path resolver can load it.
-        for module in ["erlang", "erts_internal"] {
-            std::fs::write(
-                ebin.join(format!("{module}.beam")),
-                dreamvm_test_fixtures::fixture_bytes(&format!("otp/{module}")),
-            )
-            .expect("write committed preloaded wrapper");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if !cluster.node(&a).unwrap().is_connected(&b)
+            && !cluster.node(&c).unwrap().is_connected(&b)
+        {
+            break;
         }
-        Self { root }
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
+    assert!(!cluster.node(&a).unwrap().is_connected(&b));
 
-    fn root(&self) -> &Path {
-        self.root.path()
+    cluster.restart(&b).await.expect("restart b");
+    assert!(cluster.is_member_running(&b));
+    assert!(cluster.node(&a).unwrap().is_connected(&b));
+    assert!(cluster.node(&c).unwrap().is_connected(&b));
+
+    cluster
+        .partition(std::slice::from_ref(&a), &[b.clone(), c.clone()])
+        .await
+        .expect("partition a from b,c");
+    assert_eq!(cluster.severed_links().len(), 2);
+    assert!(cluster.node(&b).unwrap().is_connected(&c));
+
+    cluster.heal().await.expect("heal partition");
+    assert!(cluster.severed_links().is_empty());
+    assert!(cluster.node(&a).unwrap().is_connected(&b));
+    assert!(cluster.node(&a).unwrap().is_connected(&c));
+
+    cluster.stop().await;
+}
+
+#[tokio::test]
+async fn link_fault_drop_duplicate_and_reorder_over_live_tcp() {
+    let a = nn("fault_a@127.0.0.1");
+    let b = nn("fault_b@127.0.0.1");
+
+    let atoms_b = Arc::new(AtomTable::with_bootstrap());
+    let nodes_b = Arc::new(NodeIdentityTable::new());
+    let dir_b = PidSlotDirectory::new(
+        2,
+        atoms_b.intern("kill"),
+        atoms_b.intern("killed"),
+        atoms_b.intern("noproc"),
+    );
+    let (_, recv_pid, _) = dir_b.reserve_pid_on(0);
+    let mut recv_actor = Actor::new_rust_async(recv_pid, Box::new(NoopBody), 2048, 512);
+    let mut wheel_b = LocalTimerWheel::new(1);
+
+    let cluster = LocalCluster::start(LocalClusterConfig::new(COOKIE).node(a.clone()).node_with(
+        b.clone(),
+        LocalClusterNodeConfig::new().tables(atoms_b, nodes_b, Arc::clone(&dir_b)),
+    ))
+    .await
+    .expect("start 2-node fault cluster");
+
+    let node_a = cluster.node(&a).expect("node a");
+    let peer_b_on_a = node_a.peer_handle(&b).expect("peer b handle").peer_slot();
+    let target_id_serial = pack_local_pid_id_serial(recv_pid);
+
+    // 1. Drop first 2 messages, deliver 3rd (`30`).
+    cluster.drop_messages(&a, &b, 2).await.expect("drop 2");
+    for v in [10_i64, 20, 30] {
+        node_a
+            .send_detached_to_pid(
+                &b,
+                peer_b_on_a,
+                target_id_serial,
+                DetachedTerm::Immediate(RawWord::small(v)),
+                None,
+            )
+            .expect("send");
     }
+    let got_drop = recv_small_ints(
+        &mut recv_actor,
+        &dir_b,
+        &mut wheel_b,
+        1,
+        Duration::from_secs(2),
+    )
+    .await;
+    assert_eq!(got_drop, vec![30]);
+
+    // 2. Duplicate next 1 message (`40` -> `[40, 40]`), followed by `50`.
+    cluster
+        .duplicate_messages(&a, &b, 1)
+        .await
+        .expect("duplicate 1");
+    for v in [40_i64, 50] {
+        node_a
+            .send_detached_to_pid(
+                &b,
+                peer_b_on_a,
+                target_id_serial,
+                DetachedTerm::Immediate(RawWord::small(v)),
+                None,
+            )
+            .expect("send");
+    }
+    let got_dup = recv_small_ints(
+        &mut recv_actor,
+        &dir_b,
+        &mut wheel_b,
+        3,
+        Duration::from_secs(2),
+    )
+    .await;
+    assert_eq!(got_dup, vec![40, 40, 50]);
+
+    // 3. Reorder window of 3 (`[1, 2, 3]` -> `[3, 2, 1]`).
+    cluster
+        .reorder_messages(&a, &b, 3)
+        .await
+        .expect("reorder 3");
+    for v in [1_i64, 2, 3] {
+        node_a
+            .send_detached_to_pid(
+                &b,
+                peer_b_on_a,
+                target_id_serial,
+                DetachedTerm::Immediate(RawWord::small(v)),
+                None,
+            )
+            .expect("send");
+    }
+    let got_reord = recv_small_ints(
+        &mut recv_actor,
+        &dir_b,
+        &mut wheel_b,
+        3,
+        Duration::from_secs(2),
+    )
+    .await;
+    assert_eq!(got_reord, vec![3, 2, 1]);
+
+    cluster.clear_link_fault(&a, &b).await.expect("clear fault");
+    cluster.stop().await;
 }
