@@ -1685,14 +1685,83 @@ pub fn try_eval_kernel_bif<'code>(
                 ))),
             }
         }
-        ("exit", 2 | 3) | ("exit_signal", 2 | 3) => Some(eval_send_exit_signal_bif(
-            env,
-            kctx,
-            pc,
-            *reds,
-            fname == "exit",
-            arity,
-        )),
+        ("exit", 2) => {
+            let target = env.regs[0];
+            let reason = env.regs[1];
+            if target.as_port().is_some() {
+                // `erts_deliver_port_exit` (io.c): the port terminates with `Reason`
+                // (`kill` becomes `killed`), `normal` included, and its links and monitors
+                // see that reason.
+                if let (Some(subs), Some(reason_atom)) = (kctx.dir.subsystems(), reason.as_atom()) {
+                    let reason_atom = if reason_atom == kctx.dir.atom_kill {
+                        kctx.dir.atom_killed
+                    } else {
+                        reason_atom
+                    };
+                    let _ = subs.port_exit(target, reason_atom);
+                }
+                return Some(Ok(RawWord::atom(ATOM_TRUE)));
+            }
+            if external_id_kind_of(env.heap, target)
+                == Some(dreamvm_core_heap::etf_wire::EXT_KIND_PID)
+            {
+                if let (Some(subs), Some(atoms)) = (kctx.dir.subsystems(), env.atoms) {
+                    let _ = subs.dist_exit_remote(env.self_pid, target, reason, env.heap, atoms);
+                }
+                return Some(Ok(RawWord::atom(ATOM_TRUE)));
+            }
+            if target.as_pid().is_none() {
+                return Some(Err(raise_beam_error(
+                    env,
+                    pc,
+                    *reds,
+                    ATOM_ERROR,
+                    RawWord::atom(ATOM_BADARG),
+                )));
+            }
+            let is_kill = reason == RawWord::atom(kctx.dir.atom_kill);
+            if target == env.self_pid {
+                if is_kill {
+                    kctx.terminate_self =
+                        Some(DetachedTerm::immediate(RawWord::atom(kctx.dir.atom_killed)));
+                    *env.pc = pc as u32;
+                    *env.reductions_left = *reds;
+                    return Some(Err(Err(TurnOutcome::fault(FAULT_UNCAUGHT_EXCEPTION))));
+                }
+                if *kctx.trap_exit {
+                    let tup = alloc_tuple_gc(
+                        env,
+                        &[
+                            RawWord::atom(dreamvm_core_word::ATOM_EXIT_UPPER),
+                            env.self_pid,
+                            reason,
+                        ],
+                    );
+                    env.mailbox.push_back(tup);
+                    return Some(Ok(RawWord::atom(ATOM_TRUE)));
+                }
+                kctx.terminate_self = Some(DetachedTerm::from_owner(env.heap, reason));
+                *env.pc = pc as u32;
+                *env.reductions_left = *reds;
+                return Some(Err(Err(TurnOutcome::fault(FAULT_UNCAUGHT_EXCEPTION))));
+            }
+
+            if is_kill {
+                kctx.events.push(KernelTurnEvent::Exit {
+                    target,
+                    reason: DetachedTerm::immediate(reason),
+                    direct_kill: true,
+                });
+            } else {
+                let det = DetachedTerm::from_owner(env.heap, reason);
+                kctx.events.push(KernelTurnEvent::Exit {
+                    target,
+                    reason: det,
+                    direct_kill: false,
+                });
+            }
+            Some(Ok(RawWord::atom(ATOM_TRUE)))
+        }
         ("check_process_code", 2) => {
             let target_pid = env.regs[0];
             let Some(mod_atom) = env.regs[1].as_atom() else {
@@ -3498,10 +3567,17 @@ pub fn try_eval_port_bif<'code>(
     arity: u8,
     is_erts_internal: bool,
 ) -> Option<Result<RawWord, Result<usize, TurnOutcome>>> {
-    let port_err = |env: &mut InterpTurnEnv<'_, 'code>, err_atom: u32| {
+    let port_err = |env: &mut InterpTurnEnv<'_, 'code>, mut err_atom: u32| {
         if is_erts_internal {
             Ok(RawWord::atom(err_atom))
         } else {
+            // `erts_internal` answers `badopt` for an invalid option list; the public
+            // wrapper raises it as `badarg` (`badarg_with_cause/2` in `erlang.erl`).
+            if let Some(atoms) = env.atoms
+                && err_atom == atoms.intern("badopt")
+            {
+                err_atom = ATOM_BADARG;
+            }
             // An `erlang:` port BIF fails with its own frame and `erl_erts_errors`
             // `error_info`, which `erl_erts_errors:format_error/2` turns into the
             // "argument N: not a port" message.
@@ -3559,11 +3635,6 @@ pub fn try_eval_port_bif<'code>(
                     }
                     Some(Ok(port_w))
                 }
-                // `erts_internal:open_port/2` answers `badopt`; the public wrapper turns it
-                // into `badarg`.
-                Err(err_a) if !is_erts_internal && err_a == atoms.intern("badopt") => {
-                    Some(port_err(env, ATOM_BADARG))
-                }
                 Err(err_a) => Some(port_err(env, err_a)),
             }
         }
@@ -3571,17 +3642,13 @@ pub fn try_eval_port_bif<'code>(
             let (Some(subs), Some(atoms)) = (kctx.dir.subsystems(), env.atoms) else {
                 return Some(port_err(env, ATOM_BADARG));
             };
-            let port_w = match env.regs[0].as_atom() {
-                Some(a) => match kctx.dir.whereis_name(a).filter(|w| w.as_port().is_some()) {
-                    Some(p) => p,
-                    None => return Some(port_err(env, ATOM_BADARG)),
-                },
-                None => env.regs[0],
-            };
+            // `erts_internal_port_command_3` (erl_bif_port.c) validates in this order: the
+            // option list (`badopt`), the port (`badarg`), `force` against the driver's
+            // soft-busy support (`notsup`), then the iodata (`badarg`).
             let mut flags: u32 = 0;
             if arity == 3 {
                 let Some(opts) = unpack_proper_list(env.heap, env.regs[2]) else {
-                    return Some(port_err(env, ATOM_BADARG));
+                    return Some(port_err(env, atoms.intern("badopt")));
                 };
                 for opt in opts {
                     match opt.as_atom().and_then(|a| atoms.resolve(a)).as_deref() {
@@ -3591,8 +3658,23 @@ pub fn try_eval_port_bif<'code>(
                         Some("nosuspend") => {
                             flags |= dreamvm_core_actor::io_port_driver::PORT_CMD_FLAG_NOSUSPEND;
                         }
-                        _ => return Some(port_err(env, ATOM_BADARG)),
+                        _ => return Some(port_err(env, atoms.intern("badopt"))),
                     }
+                }
+            }
+            let port_w = match env.regs[0].as_atom() {
+                Some(a) => match kctx.dir.whereis_name(a).filter(|w| w.as_port().is_some()) {
+                    Some(p) => p,
+                    None => return Some(port_err(env, ATOM_BADARG)),
+                },
+                None => env.regs[0],
+            };
+            if flags & dreamvm_core_actor::io_port_driver::PORT_CMD_FLAG_FORCE != 0 {
+                if !kctx.dir.is_alive_or_open(port_w) {
+                    return Some(port_err(env, ATOM_BADARG));
+                }
+                if !subs.port_supports_force(port_w) {
+                    return Some(port_err(env, atoms.intern("notsup")));
                 }
             }
             let Some(bytes) = crate::beam_ops::collect_iodata_turn(env.heap, env.regs[1]) else {

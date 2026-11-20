@@ -2445,6 +2445,12 @@ impl dreamvm_core_actor::CoreSubsystemHooks for CoreVmSubsystems {
         res
     }
 
+    fn port_exit(&self, port: RawWord, reason_atom: u32) -> Result<(), u32> {
+        self.port_host
+            .close_port(port, reason_atom)
+            .map_err(|e| self.map_port_err(e))
+    }
+
     fn port_connect(
         &self,
         port: RawWord,
@@ -2465,6 +2471,10 @@ impl dreamvm_core_actor::CoreSubsystemHooks for CoreVmSubsystems {
 
     fn port_control_returns_binary(&self, port: RawWord) -> bool {
         self.port_host.port_control_returns_binary(port)
+    }
+
+    fn port_supports_force(&self, port: RawWord) -> bool {
+        self.port_host.port_supports_force(port)
     }
 
     fn port_call(&self, port: RawWord, cmd: u32, data: &[u8]) -> Result<Vec<u8>, u32> {

@@ -591,6 +591,16 @@ impl OsSpawnPortDriver {
         }
     }
 
+    /// Lets the child outlive its port, as OTP does when output ends: a reaper thread waits
+    /// for it, so closing the port afterwards leaves it running.
+    fn release_to_reaper(&self) {
+        if let Some(mut child) = self.take_child() {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+        }
+    }
+
     fn kill_and_reap(&self) -> Option<ExitStatus> {
         let mut child = self.take_child()?;
         let _ = child.kill();
@@ -1276,6 +1286,12 @@ impl CorePortHost {
         self.table.port_control_returns_binary(port)
     }
 
+    /// Whether `port`'s driver accepts `port_command(Port, Data, [force])`.
+    #[must_use]
+    pub fn port_supports_force(&self, port: RawWord) -> bool {
+        self.table.port_supports_force(port)
+    }
+
     /// Invokes `erlang:port_call/3`.
     ///
     /// # Errors
@@ -1546,6 +1562,20 @@ fn run_os_port_reader_loop(
         return;
     }
 
+    // `driver_report_exit` precedes `driver_failure_eof`, which flushes the partial line
+    // buffer before `eof` or the port's normal exit (`sys_drivers.c` `port_inp_failure`,
+    // `io.c` `driver_failure_term`).
+    if meta.exit_status {
+        let code = driver
+            .wait_for_natural_exit()
+            .map(exit_status_code)
+            .unwrap_or(-1);
+        if !driver.closed.load(Ordering::Acquire) && table.lookup_probe(port).is_alive() {
+            let owner = current_port_owner(&table, port, initial_owner);
+            deliver_exit_status(&trap_host, owner, port, code, atoms.exit_status);
+        }
+    }
+
     for item in framer.flush_eof() {
         if !table.lookup_probe(port).is_alive() {
             break;
@@ -1563,17 +1593,6 @@ fn run_os_port_reader_loop(
         );
     }
 
-    if meta.exit_status {
-        let code = driver
-            .wait_for_natural_exit()
-            .map(exit_status_code)
-            .unwrap_or(-1);
-        if !driver.closed.load(Ordering::Acquire) && table.lookup_probe(port).is_alive() {
-            let owner = current_port_owner(&table, port, initial_owner);
-            deliver_exit_status(&trap_host, owner, port, code, atoms.exit_status);
-        }
-    }
-
     if !driver.closed.load(Ordering::Acquire) && table.lookup_probe(port).is_alive() {
         if meta.eof {
             let owner = current_port_owner(&table, port, initial_owner);
@@ -1582,7 +1601,8 @@ fn run_os_port_reader_loop(
                 let _ = driver.wait_for_natural_exit();
             }
         } else {
-            let _ = driver.wait_for_natural_exit();
+            // End of output closes a port without `eof` at once, even while the child runs.
+            driver.release_to_reaper();
             let _ = table.close_port(port, atoms.normal, trap_host.as_ref());
             if let Ok(mut g) = metas.lock() {
                 g.remove(&port.0);

@@ -1338,6 +1338,18 @@ pub trait CoreSubsystemHooks: Send + Sync {
         Err(ATOM_BADARG)
     }
 
+    /// `erlang:exit(Port, Reason)`: terminates `port` with `reason_atom`, which its links and
+    /// monitors observe. A closed or unknown port is ignored.
+    fn port_exit(&self, port: RawWord, reason_atom: u32) -> Result<(), u32> {
+        Err(ATOM_BADARG)
+    }
+
+    /// Whether `port`'s driver is soft-busy capable (`ERL_DRV_FLAG_SOFT_BUSY`), the only
+    /// drivers that accept `port_command(Port, Data, [force])`.
+    fn port_supports_force(&self, port: RawWord) -> bool {
+        false
+    }
+
     /// `erlang:port_close/1` (`via_msg = false`) or `Port ! {Owner, close}` (`via_msg = true`).
     fn port_close(&self, port: RawWord, caller_pid: RawWord, via_msg: bool) -> Result<(), u32> {
         Err(ATOM_BADARG)

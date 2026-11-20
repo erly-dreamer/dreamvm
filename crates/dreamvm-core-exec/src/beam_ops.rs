@@ -9075,7 +9075,7 @@ pub fn is_native_bif_mfa_with_cs(
 
 fn read_binary_bytes_turn(heap: &RegionOwner, w: RawWord) -> Option<Vec<u8>> {
     heap.with_turn_read(w, |read, bw| {
-        dreamvm_core_heap::binary::read_binary(read, bw).map(|v| v.as_slice().to_vec())
+        dreamvm_core_heap::binary::read_binary_bytes_any_offset(read, bw)
     })
     .flatten()
 }

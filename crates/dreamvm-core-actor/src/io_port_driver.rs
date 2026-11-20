@@ -282,6 +282,12 @@ pub trait PortDriver: Send + Sync {
     fn control_returns_binary(&self) -> bool {
         false
     }
+
+    /// Whether the driver is soft-busy capable (`ERL_DRV_FLAG_SOFT_BUSY`), so a `force`
+    /// command may be queued while the port is busy.
+    fn soft_busy(&self) -> bool {
+        false
+    }
 }
 
 /// Zero-overhead simulated nonblocking TCP socket driver (`tcp_inet`) supporting configurable
@@ -329,6 +335,10 @@ impl TcpSocketSimDriver {
 }
 
 impl PortDriver for TcpSocketSimDriver {
+    fn soft_busy(&self) -> bool {
+        true
+    }
+
     fn driver_name(&self) -> &'static str {
         "tcp_inet"
     }
@@ -470,6 +480,15 @@ impl PortDriverKind {
             Self::TcpSocketSim(d) => d.call(command, data),
             Self::Pipe(d) => d.call(command, data),
             Self::Custom(d) => d.call(command, data),
+        }
+    }
+
+    #[inline]
+    pub fn soft_busy(&self) -> bool {
+        match self {
+            Self::TcpSocketSim(d) => d.soft_busy(),
+            Self::Pipe(d) => d.soft_busy(),
+            Self::Custom(d) => d.soft_busy(),
         }
     }
 
@@ -2494,6 +2513,24 @@ impl PortTable {
             drv
         };
         drv.control(cmd, data).map_err(|_| PortError::BadArg)
+    }
+
+    /// Whether `port`'s driver accepts `port_command(Port, Data, [force])`.
+    pub fn port_supports_force(&self, port: RawWord) -> bool {
+        let Some((sched_home, generation, local_id)) = unpack_local_port(port) else {
+            return false;
+        };
+        let Some(slot) = self.slot_arc(local_id) else {
+            return false;
+        };
+        let inner = lock_mutex(&slot.inner);
+        inner.alive
+            && inner.sched_home == sched_home
+            && inner.generation == generation
+            && inner
+                .driver
+                .as_ref()
+                .is_some_and(|driver| driver.soft_busy())
     }
 
     /// Whether `port_control/3` on `port` answers a binary instead of a byte list.
