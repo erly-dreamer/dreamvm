@@ -113,10 +113,17 @@ shut down still release correctly.
 
 The `dreamvm` CLI installs `Allocator` around its selected backend (jemalloc
 by default), calls `observe_global` before creating any VM, and certifies the
-VM's `VmAccounting`. Embedders that do not install it get no memory query:
-`snapshot` keeps refusing, and `erlang:memory` reports `notsup`. An embedder
-that wants the query must install the allocator, call `observe_global`, and
-certify complete contexts itself.
+VM's `VmAccounting`. An embedder that wants snapshots must install the
+allocator, call `observe_global`, and certify complete contexts itself.
+
+The current runtime does not consume these accounts yet: its scheduler and
+helper threads enter no VM scope, so only boot allocations are charged and
+nothing reads `snapshot`. `erlang:memory/0,1` instead answers from the
+`OriginAlloc` category counters in `dreamvm-core-heap`, the process table,
+and the atom table (`memory_items` in `dreamvm-core-exec`). Joining the
+runtime to `VmAccounting` means entering the VM's context on every VM thread
+and charging each `OriginAlloc` category to its account, the context cut ADR
+0052 describes; until then the CLI's certification covers boot only.
 
 ## Out of scope
 

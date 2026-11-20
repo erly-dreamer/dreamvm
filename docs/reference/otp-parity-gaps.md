@@ -139,11 +139,21 @@ flagged inside a row is tracked in `backlog.md`.
 OTP returns a value or `badarg`. A differential test against pinned OTP closes
 each row; where one already exists it is named.
 
+- **`erlang:memory/0,1` counts.** The items, their order, how they sum, and
+  the `memory/1` errors match OTP. `processes` is process heaps, queues, and
+  the process table, and `processes_used` leaves out the table's vacant slots.
+  `atom` and `atom_used` are the atom table's index structures plus its
+  reserved and used name space. `system` is atom, binary, code, and ETS memory
+  only: VM memory outside those categories, which OTP's `system` includes, is
+  not counted. The category counters are shared by every VM in one OS
+  process, so an embedder running several VMs sees their sum. An improper
+  list argument raises `badarg` where OTP's `erlang.erl` raises
+  `function_clause` from `memory_1/2`.
+
 | Functions | State needed | Existing differential |
 |---|---|---|
 | `term_to_iovec/1,2` segmentation | OTP also returns a binary of 64 bytes or more, when byte-aligned, as its own segment that shares the source's backing; DREAM returns one segment holding the whole encoding. The concatenation is identical. The scattered `local` hash differs from the flat one in OTP only | `dream_local_ext_diff` (its segment-size rows) |
 | `system_flag/2` for `trace_control_word` | the trace control word | `dream_system_flag_surface_diff` covers the other flags |
-| `setnode/2` | making the node alive at runtime (`net_kernel` start), which the distribution bring-up owns | `dream_node_introspection_diff` |
 | `match_spec_test/3` | the ETS and trace match-spec linter with OTP's warning and error text, and the trace-spec runner | `dream_ets_match_spec_nesting_diff` |
 
 `list_to_port/1` and `list_to_ref/1` accept the strings that `port_to_list/1`

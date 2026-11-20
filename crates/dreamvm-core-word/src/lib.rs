@@ -751,6 +751,15 @@ impl Default for AtomLimit {
     }
 }
 
+/// The atom table's memory, from [`AtomTable::memory`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AtomMemory {
+    /// Index structures plus the space reserved for names.
+    pub allocated: usize,
+    /// Index structures plus the name bytes in use.
+    pub used: usize,
+}
+
 /// A new atom did not fit in the atom table.
 ///
 /// OTP's `index_put_entry` (`index.c`) stops the whole emulator with `erts_exit` here.
@@ -869,6 +878,27 @@ impl AtomTable {
     #[must_use]
     pub fn count(&self) -> usize {
         self.inner.read().unwrap().count()
+    }
+
+    /// Bytes behind `erlang:memory(atom)` and `erlang:memory(atom_used)`.
+    ///
+    /// As `erts_memory` (`erl_alloc.c`) counts them, both include the table's
+    /// index structures: the id vector and the name index, at their capacity.
+    /// `allocated` adds the space reserved for names and `used` the name bytes
+    /// in use. Each name is held twice, once per index.
+    #[must_use]
+    pub fn memory(&self) -> AtomMemory {
+        let inner = self.inner.read().unwrap();
+        let tables = inner.by_id.capacity() * core::mem::size_of::<String>()
+            + inner.by_str.capacity() * core::mem::size_of::<(String, u32)>();
+        let names = inner.by_id.iter().chain(inner.by_str.keys());
+        let (reserved, used) = names.fold((0, 0), |(reserved, used), name| {
+            (reserved + name.capacity(), used + name.len())
+        });
+        AtomMemory {
+            allocated: tables + reserved,
+            used: tables + used,
+        }
     }
 
     pub fn resolve(&self, id: u32) -> Option<String> {

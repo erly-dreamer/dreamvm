@@ -3874,6 +3874,13 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                     Err(handler_or_out) => handler_or_out.map(Some),
                 };
             }
+            ("memory", 0 | 1) => {
+                *reds = reds.saturating_sub(1);
+                return match eval_memory(env, kctx.as_deref(), pc, *reds, arity) {
+                    Ok(val) => finish_bif_call_return(env, pc, *reds, val, is_tail, kctx),
+                    Err(handler_or_out) => handler_or_out.map(Some),
+                };
+            }
             ("fun_info", 1 | 2) | ("fun_to_list" | "fun_info_mfa", 1) => {
                 *reds = reds.saturating_sub(1);
                 return match eval_fun_info_or_to_list(env, pc, *reds, fname, arity) {
@@ -6978,6 +6985,7 @@ fn is_erlang_runtime_builtin_export(fname: &str, arity: u8) -> bool {
             | ("load_nif", 2)
             | ("system_info", 1)
             | ("statistics", 1)
+            | ("memory", 0 | 1)
             | ("fun_info", 1 | 2)
             | ("fun_to_list" | "fun_info_mfa", 1)
             | (
@@ -7378,6 +7386,8 @@ fn eval_get_module_info(
                 ("loaded", 0),
                 ("system_info", 1),
                 ("statistics", 1),
+                ("memory", 0),
+                ("memory", 1),
                 ("self", 0),
             ] {
                 let pair = (atoms.intern(fn_name), u32::from(ar));
@@ -7942,6 +7952,110 @@ fn eval_system_info(
         }
     };
     Ok(val)
+}
+
+/// The `erlang:memory/0` items, in OTP's order, in bytes.
+///
+/// `erts_memory` (`erl_alloc.c`) sums the categories: `system` is everything
+/// outside `processes`, with `atom`, `binary`, `code`, and `ets` as parts of
+/// it. `processes` is the memory charged to process heaps and queues plus the
+/// process table; `processes_used` leaves out the table's vacant slots, as
+/// OTP leaves out its fixed-size pools' free entries. `atom` and `atom_used`
+/// are the atom table's [`dreamvm_core_word::AtomMemory`].
+#[must_use]
+pub fn memory_items(
+    dir: &dreamvm_core_actor::PidSlotDirectory,
+    atoms: &AtomTable,
+) -> [(&'static str, u64); 9] {
+    use dreamvm_core_heap::origin_alloc::{AllocCategory as _, Binary, Code, Ets, Processes};
+    let bytes = |n: usize| n as u64;
+    let (table, table_used) = dir.process_table_bytes();
+    let heaps = bytes(Processes::live_bytes());
+    let processes = heaps + bytes(table);
+    let processes_used = heaps + bytes(table_used);
+    let atom = atoms.memory();
+    let binary = bytes(Binary::live_bytes());
+    let code = bytes(Code::live_bytes());
+    let ets = bytes(Ets::live_bytes());
+    let system = bytes(atom.allocated) + binary + code + ets;
+    [
+        ("total", processes + system),
+        ("processes", processes),
+        ("processes_used", processes_used),
+        ("system", system),
+        ("atom", bytes(atom.allocated)),
+        ("atom_used", bytes(atom.used)),
+        ("binary", binary),
+        ("code", code),
+        ("ets", ets),
+    ]
+}
+
+/// `erlang:memory/0,1`: every item, one item by name, or a list of items as
+/// `{Item, Bytes}` pairs. Anything else, an unknown name included, is
+/// `badarg` (`erlang.erl` `memory/1`).
+fn eval_memory(
+    env: &mut InterpTurnEnv<'_, '_>,
+    kctx: Option<&KernelTurnCtx<'_>>,
+    pc: usize,
+    reds: u32,
+    arity: u8,
+) -> Result<RawWord, Result<usize, TurnOutcome>> {
+    let arg = env.regs[0];
+    let (Some(atoms), Some(kc)) = (env.atoms, kctx) else {
+        return Err(raise_beam_error(
+            env,
+            pc,
+            reds,
+            ATOM_ERROR,
+            RawWord::atom(ATOM_BADARG),
+        ));
+    };
+    let items = memory_items(kc.dir, atoms);
+    let value = |name: u32| {
+        let name = atoms.resolve(name)?;
+        let &(_, bytes) = items.iter().find(|(item, _)| *item == name)?;
+        Some(RawWord::small(i64::try_from(bytes).unwrap_or(i64::MAX)))
+    };
+    let pairs: Option<Vec<(RawWord, RawWord)>> = if arity == 0 {
+        Some(
+            items
+                .iter()
+                .map(|&(item, bytes)| {
+                    (
+                        RawWord::atom(atoms.intern(item)),
+                        RawWord::small(i64::try_from(bytes).unwrap_or(i64::MAX)),
+                    )
+                })
+                .collect(),
+        )
+    } else if let Some(name) = arg.as_atom() {
+        if let Some(bytes) = value(name) {
+            return Ok(bytes);
+        }
+        None
+    } else {
+        unpack_proper_list(env.heap, arg).and_then(|names| {
+            names
+                .into_iter()
+                .map(|name| Some((name, value(name.as_atom()?)?)))
+                .collect()
+        })
+    };
+    match pairs {
+        Some(pairs) => Ok(build_kv_tuple_list(env, &pairs)),
+        None => Err(raise_bif_error_with_info(
+            env,
+            pc,
+            reds,
+            RawWord::atom(ATOM_BADARG),
+            atoms.intern("erlang"),
+            atoms.intern("memory"),
+            &[arg],
+            Some("erl_erts_errors"),
+            None,
+        )),
+    }
 }
 
 fn eval_statistics(

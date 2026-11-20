@@ -1310,6 +1310,19 @@ impl SchedulerShardDir {
         core::mem::swap(&mut *guard, out);
     }
 
+    /// This shard's process-table entries in bytes, as `(allocated, used)`:
+    /// every slot, and the slots a live process holds.
+    fn process_table_bytes(&self) -> (usize, usize) {
+        // An entry is the table's `Arc` pointer and its shared allocation:
+        // the two reference counts and the slot.
+        const ENTRY: usize = core::mem::size_of::<Arc<PidSlot>>()
+            + 2 * core::mem::size_of::<usize>()
+            + core::mem::size_of::<PidSlot>();
+        let slots = self.slots.read().unwrap().len();
+        let vacant = self.free_slots.lock().unwrap().len();
+        (slots * ENTRY, slots.saturating_sub(vacant) * ENTRY)
+    }
+
     pub fn reserve_slot(&self) -> (RawWord, u32, Arc<PidSlot>) {
         let popped = self.free_slots.lock().unwrap().pop();
         if let Some((slot_idx, generation)) = popped {
@@ -2603,6 +2616,18 @@ impl PidSlotDirectory {
         ProcessLimit {
             table_size: self.process_limit.load(Ordering::Relaxed),
         }
+    }
+
+    /// The process table's bytes as `(allocated, used)`. Like OTP's
+    /// fixed-size process pool, a slot freed by an exited process stays
+    /// allocated for reuse, so it counts toward `erlang:memory(processes)`
+    /// but not `processes_used`.
+    #[must_use]
+    pub fn process_table_bytes(&self) -> (usize, usize) {
+        self.shards
+            .iter()
+            .map(SchedulerShardDir::process_table_bytes)
+            .fold((0, 0), |(a, u), (sa, su)| (a + sa, u + su))
     }
 
     /// `erlang:system_info(process_count)`, clamped like `erts_ptab_count`.

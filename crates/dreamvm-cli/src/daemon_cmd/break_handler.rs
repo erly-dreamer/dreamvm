@@ -469,10 +469,8 @@ fn port_info(vm: &BreakVm) -> String {
 /// distribution tables, and the allocator sections have no reader here.
 fn info(vm: &BreakVm) -> String {
     let mut out = String::from("=memory\n");
-    for (item, bytes) in dreamvm_bif_erlang::core_bifs::compute_memory_pairs() {
-        if item != "maximum" {
-            let _ = writeln!(out, "{item}: {bytes}");
-        }
+    for (item, bytes) in dreamvm_core_exec::beam_ops::memory_items(&vm.dir, &vm.atoms) {
+        let _ = writeln!(out, "{item}: {bytes}");
     }
     let _ = write!(
         out,

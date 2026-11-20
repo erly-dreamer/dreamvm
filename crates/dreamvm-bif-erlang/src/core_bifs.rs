@@ -21,7 +21,6 @@ use dreamvm_core_bif::compat_v1_shim::{
 use dreamvm_core_bif::nif_rustler_bridge::DetachedTermSlab;
 use dreamvm_core_bif::registry::{CoreBifEnv, CoreBifRegistration};
 use dreamvm_core_bif::{BifRet, BifVal};
-use dreamvm_core_heap::origin_alloc::{AllocCategory as _, Binary, Code, Ets, Processes};
 use dreamvm_core_word::RawWord;
 
 use crate::checksum::{Md5Context, adler32_combine, adler32_update, crc32_bytes, crc32_combine};
@@ -1163,87 +1162,6 @@ fn impl_erlang_display_string_2<'call>(
         let _ = std::io::stdout().flush();
     }
     call.return_atom_str("true")
-}
-
-/// The `erlang:memory/0` items in OTP's order, also printed by the break
-/// menu's `(i)nfo`.
-pub fn compute_memory_pairs() -> [(&'static str, u64); 10] {
-    let procs = Processes::live_bytes() as u64;
-    let bin = Binary::live_bytes() as u64;
-    let code = Code::live_bytes() as u64;
-    let ets = Ets::live_bytes() as u64;
-    let sys = code.saturating_add(ets).saturating_add(bin);
-    let total = procs.saturating_add(sys);
-    let maximum = (Processes::peak_bytes() as u64)
-        .saturating_add(Binary::peak_bytes() as u64)
-        .saturating_add(Code::peak_bytes() as u64)
-        .saturating_add(Ets::peak_bytes() as u64);
-    [
-        ("total", total),
-        ("processes", procs),
-        ("processes_used", procs),
-        ("system", sys),
-        ("atom", 65_536),
-        ("atom_used", 65_536),
-        ("binary", bin),
-        ("code", code),
-        ("ets", ets),
-        ("maximum", maximum),
-    ]
-}
-
-fn impl_erlang_memory_0<'call>(
-    call: &mut CompatNativeCall<'call>,
-    _args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    let pairs = compute_memory_pairs();
-    call.return_built(|b| {
-        let mut list = Vec::with_capacity(pairs.len());
-        for (k, v) in pairs {
-            let ka = b.atom_str(k)?;
-            let vw = b.u64(v)?;
-            list.push(b.tuple(&[ka, vw])?);
-        }
-        b.proper_list(&list)
-    })
-}
-
-fn impl_erlang_memory_1<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    let pairs = compute_memory_pairs();
-    let lookup = |name: &str| pairs.iter().find(|&&(k, _)| k == name).map(|&(_, v)| v);
-    let Some(arg0) = args.get(0) else {
-        return call.raise(CompatExceptionSpec::Badarg);
-    };
-    if let Some(name) = arg0.as_atom_str() {
-        let Some(val) = lookup(&name) else {
-            return call.raise(CompatExceptionSpec::Badarg);
-        };
-        return call.return_u64(val);
-    }
-    let Some(req_keys) = arg0
-        .try_fold_list(Vec::new(), |mut acc, elem| {
-            let name = elem.as_atom_str().ok_or(())?;
-            let val = lookup(&name).ok_or(())?;
-            acc.push((name, val));
-            Ok::<_, ()>(acc)
-        })
-        .ok()
-        .flatten()
-    else {
-        return call.raise(CompatExceptionSpec::Badarg);
-    };
-    call.return_built(|b| {
-        let mut out = Vec::with_capacity(req_keys.len());
-        for (k, v) in &req_keys {
-            let ka = b.atom_str(k)?;
-            let vw = b.u64(*v)?;
-            out.push(b.tuple(&[ka, vw])?);
-        }
-        b.proper_list(&out)
-    })
 }
 
 fn impl_erlang_system_flag_2<'call>(
@@ -4834,24 +4752,6 @@ register_erl_cbif!(
     true
 );
 register_erl_cbif!(
-    cbif_memory_0,
-    impl_erlang_memory_0,
-    "erlang",
-    "memory",
-    0,
-    5,
-    true
-);
-register_erl_cbif!(
-    cbif_memory_1,
-    impl_erlang_memory_1,
-    "erlang",
-    "memory",
-    1,
-    5,
-    true
-);
-register_erl_cbif!(
     cbif_system_flag_2,
     impl_erlang_system_flag_2,
     "erlang",
@@ -5751,8 +5651,6 @@ pub fn core_bif_link_anchor() -> usize {
         cbif_display_1 as *const (),
         cbif_display_string_1 as *const (),
         cbif_display_string_2 as *const (),
-        cbif_memory_0 as *const (),
-        cbif_memory_1 as *const (),
         cbif_system_flag_2 as *const (),
         cbif_code_cov_sup_0 as *const (),
         cbif_code_get_cov_0 as *const (),
