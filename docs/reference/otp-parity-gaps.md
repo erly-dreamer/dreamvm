@@ -87,10 +87,13 @@ flagged inside a row is tracked in `backlog.md`.
   the same table but do not yet count against `process_limit`: their spawn
   path in `dreamvm-host-runtime` still reserves pids without the admission
   check, so they cannot fail with the limit. BEAM spawns do enforce it.
-- **Remote spawn at `+P` is not logged.** A `DOP_SPAWN_REQUEST` refused at the
-  process limit gets OTP's `error, system_limit` reply, but DREAM does not
-  emit the `Too many processes` error report OTP's `erl_create_process` sends
-  to the requester's group leader. Local refusals do log it. When no logger
+- **Remote spawn group leader.** OTP gives a child spawned by a
+  `DOP_SPAWN_REQUEST` the requester's group leader, so its I/O appears on the
+  requester's node, and a request refused at `+P` logs `Too many processes`
+  with that group leader, which OTP's `logger` forwards to the requester's
+  node. DREAM's decoder reads the field but discards it: the child uses a
+  local group leader and the refusal (which still gets OTP's
+  `error, system_limit` reply) logs nothing. Local refusals do log it. When no logger
   process is running, DREAM also drops the local report, where OTP prints
   `(no logger present) unexpected logger message` to stderr.
 

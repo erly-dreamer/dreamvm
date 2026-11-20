@@ -204,7 +204,8 @@ consumer without duplicating canonical identity types (`ADR 0004`).
   [otp-parity-gaps.md](../reference/otp-parity-gaps.md#address-parity-gaps-to-close):
   native-process admission through `PidSlotDirectory::try_reserve_pid_round_robin`
   (then delete the unchecked `reserve_pid_round_robin` callers in
-  `dreamvm-host-runtime`) and the remote-spawn `Too many processes` report. A boot whose `+t` is below what boot needs sometimes
+  `dreamvm-host-runtime`) and the remote-spawn group leader, which both the
+  child's I/O and the `Too many processes` report on refusal need. A boot whose `+t` is below what boot needs sometimes
   hangs instead of reporting the failed boot script; find where.
 
 ### Acceptance and test infrastructure
