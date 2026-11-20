@@ -16,8 +16,8 @@ use dreamvm_fiber::{FiberDest, FiberTimerProvider};
 use dreamvm_nif::core_codec::{BeamEncode, CoreEncodeError};
 use erly_symbols::{Pid, Ref};
 
+use crate::core_host::CoreDest;
 use crate::core_host::homes::{CoreNodeInner, detached_term_to_slab};
-use crate::core_host::{CoreDest, encode_to_detached};
 use crate::sdk::IntoStopReason;
 
 /// A monitor from [`AsyncCtx::monitor`](crate::AsyncCtx::monitor) or
@@ -134,12 +134,9 @@ pub(crate) fn exit<H: EffectHost>(
 ) -> Result<(), ProcessEffectError> {
     let inner = live_node(host)?;
     let target = local_raw(inner, pid)?;
-    let reason = encode_to_detached(
-        &reason.into_stop_reason(),
-        &inner.atoms,
-        Some(&inner.resources),
-    )
-    .map_err(ProcessEffectError::Encode)?;
+    let reason = inner
+        .encode_detached(&reason.into_stop_reason())
+        .map_err(ProcessEffectError::Encode)?;
     host.push_effect(ProcessEffect::Exit { target, reason });
     Ok(())
 }
@@ -195,7 +192,8 @@ pub(crate) fn arm_timer<H: EffectHost, M: BeamEncode>(
         }
         CoreDest::RawPid(raw) => FiberDest::RawPid(raw),
     };
-    let det = encode_to_detached(msg, &inner.atoms, Some(&inner.resources))
+    let det = inner
+        .encode_detached(msg)
         .map_err(ProcessEffectError::Encode)?;
     let slab = detached_term_to_slab(&det).ok_or(ProcessEffectError::VmStopped)?;
     inner

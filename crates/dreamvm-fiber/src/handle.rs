@@ -269,17 +269,9 @@ pub enum FiberCallError {
     /// Fiber attempted to `$gen_call` its own PID (`calling_self`).
     #[error("process attempted to gen_call itself (calling_self)")]
     CallingSelf,
-    /// Target server process or registered name was not alive (`noproc`).
-    #[error("no such live target process (noproc)")]
-    NoProc,
-    /// Target server exited before replying (`{'DOWN', Ref, process, Pid, Reason}`).
-    #[error("target process exited with reason: {reason_atom:?}")]
-    TargetDown {
-        /// Optional atom name if the exit reason was an atom.
-        reason_atom: Option<String>,
-        /// Detached exit reason slab.
-        reason: Box<DetachedTermSlab>,
-    },
+    /// The server was gone or exited before replying: `noproc`, or its exit reason.
+    #[error("server is down: {0:?}")]
+    ServerDown(OwnedTerm),
     /// Call deadline expired before a reply arrived.
     #[error("call timed out")]
     Timeout,
@@ -296,11 +288,7 @@ impl std::fmt::Debug for FiberCallError {
         match self {
             Self::VmStopped => f.write_str("VmStopped"),
             Self::CallingSelf => f.write_str("CallingSelf"),
-            Self::NoProc => f.write_str("NoProc"),
-            Self::TargetDown { reason_atom, .. } => f
-                .debug_struct("TargetDown")
-                .field("reason_atom", reason_atom)
-                .finish_non_exhaustive(),
+            Self::ServerDown(reason) => f.debug_tuple("ServerDown").field(reason).finish(),
             Self::Timeout => f.write_str("Timeout"),
             Self::Encode(e) => f.debug_tuple("Encode").field(e).finish(),
             Self::Decode(e) => f.debug_tuple("Decode").field(e).finish(),
@@ -314,6 +302,21 @@ impl From<Cancelled> for FiberCallError {
     }
 }
 
+/// Rejects a module or function name that cannot be a BEAM atom, as `eval` does.
+fn check_function_names(module: &str, function: &str) -> Result<(), FiberApplyError> {
+    Atom::from_utf8(module.as_bytes()).map_err(|source| FiberApplyError::InvalidModuleName {
+        name: module.to_owned(),
+        source,
+    })?;
+    Atom::from_utf8(function.as_bytes()).map_err(|source| {
+        FiberApplyError::InvalidFunctionName {
+            name: function.to_owned(),
+            source,
+        }
+    })?;
+    Ok(())
+}
+
 /// Errors produced by [`Fiber::apply`], [`Fiber::apply_caught`], [`Fiber::eval`],
 /// and [`Fiber::eval_mfa`].
 #[derive(thiserror::Error)]
@@ -324,6 +327,24 @@ pub enum FiberApplyError {
     /// Target VM or fiber has shut down.
     #[error("VM or process is stopped")]
     VmStopped,
+    /// Module name is not a valid BEAM atom.
+    #[error("invalid module name {name:?}: {source}")]
+    InvalidModuleName {
+        /// Rejected module string.
+        name: String,
+        /// Underlying atom validation failure.
+        #[source]
+        source: erly_symbols::AtomError,
+    },
+    /// Function name is not a valid BEAM atom.
+    #[error("invalid function name {name:?}: {source}")]
+    InvalidFunctionName {
+        /// Rejected function string.
+        name: String,
+        /// Underlying atom validation failure.
+        #[source]
+        source: erly_symbols::AtomError,
+    },
     /// Target `M:F/A` is not exported.
     #[error("undef: {module}:{function}/{arity} is not exported")]
     Undef {
@@ -338,14 +359,12 @@ pub enum FiberApplyError {
     #[error("eval timed out")]
     Timeout,
     /// Target `.beam` function raised an uncaught exception.
-    #[error("caught BEAM exception ({class}:{reason_atom:?})")]
+    #[error("caught BEAM exception ({class}:{reason:?})")]
     Caught {
         /// Exception class (`Error`, `Exit`, or `Throw`).
         class: ExceptionClass,
-        /// Optional atom name when the reason is an atom.
-        reason_atom: Option<String>,
-        /// Detached exception reason slab.
-        reason: Box<DetachedTermSlab>,
+        /// The exact exception reason.
+        reason: OwnedTerm,
     },
     /// Argument failed `BeamEncode`.
     #[error("argument encode error: {0}")]
@@ -371,13 +390,21 @@ impl std::fmt::Debug for FiberApplyError {
                 .field("arity", arity)
                 .finish(),
             Self::Timeout => f.write_str("Timeout"),
-            Self::Caught {
-                class, reason_atom, ..
-            } => f
+            Self::InvalidModuleName { name, source } => f
+                .debug_struct("InvalidModuleName")
+                .field("name", name)
+                .field("source", source)
+                .finish(),
+            Self::InvalidFunctionName { name, source } => f
+                .debug_struct("InvalidFunctionName")
+                .field("name", name)
+                .field("source", source)
+                .finish(),
+            Self::Caught { class, reason } => f
                 .debug_struct("Caught")
                 .field("class", class)
-                .field("reason_atom", reason_atom)
-                .finish_non_exhaustive(),
+                .field("reason", reason)
+                .finish(),
             Self::Encode(e) => f.debug_tuple("Encode").field(e).finish(),
             Self::Decode(e) => f.debug_tuple("Decode").field(e).finish(),
         }
@@ -1123,6 +1150,7 @@ impl<'y> Fiber<'y> {
         if !self.host.beam_enabled {
             return Err(FiberApplyError::BeamUnavailable);
         }
+        check_function_names(module, function)?;
         let mut encoded = Vec::with_capacity(args.len());
         for arg in args {
             encoded.push(self.encode_slab(arg).map_err(FiberApplyError::Encode)?);
@@ -1159,6 +1187,7 @@ impl<'y> Fiber<'y> {
         if !self.host.beam_enabled {
             return Err(FiberApplyError::BeamUnavailable);
         }
+        check_function_names(module, function)?;
         let mut encoded = Vec::with_capacity(args.len());
         for arg in args {
             encoded.push(self.encode_slab(arg).map_err(FiberApplyError::Encode)?);
@@ -1196,6 +1225,7 @@ impl<'y> Fiber<'y> {
         if !self.host.beam_enabled {
             return Err(FiberApplyError::BeamUnavailable);
         }
+        check_function_names(module, function)?;
         let mut encoded = Vec::with_capacity(args.len());
         for arg in args {
             encoded.push(self.encode_slab(arg).map_err(FiberApplyError::Encode)?);
@@ -1328,9 +1358,18 @@ impl<'y> Fiber<'y> {
                 arity,
             },
             FiberApplyError::Timeout => ImportError::Timeout,
-            FiberApplyError::Caught {
-                class, reason_atom, ..
-            } => {
+            FiberApplyError::InvalidModuleName { name, .. } => ImportError::Undef {
+                module: name,
+                function: String::new(),
+                arity: 0,
+            },
+            FiberApplyError::InvalidFunctionName { name, .. } => ImportError::Undef {
+                module: String::new(),
+                function: name,
+                arity: 0,
+            },
+            FiberApplyError::Caught { class, reason } => {
+                let reason_atom = reason.as_atom().map(|atom| atom.as_str().to_owned());
                 if class == ExceptionClass::Error && reason_atom.as_deref() == Some("undef") {
                     return ImportError::Raised(BeamException {
                         class,
@@ -1396,9 +1435,8 @@ impl FiberImportHost for Fiber<'_> {
             Ok(FiberResume::ApplyResult(Ok(slab))) => Ok(self.wrap_import_reply(*slab)),
             Ok(FiberResume::ApplyResult(Err(FiberApplyError::Caught {
                 class: ExceptionClass::Error,
-                ref reason_atom,
-                ..
-            }))) if reason_atom.as_deref() == Some("undef") => Err(ImportError::Undef {
+                ref reason,
+            }))) if reason.as_atom() == Some(Atom::known("undef")) => Err(ImportError::Undef {
                 module: registration.module.to_owned(),
                 function: registration.function.to_owned(),
                 arity: registration.arity,
@@ -1438,9 +1476,8 @@ impl FiberProcessImportHost for Fiber<'_> {
             Ok(FiberResume::ApplyResult(Ok(slab))) => Ok(self.wrap_import_reply(*slab)),
             Ok(FiberResume::ApplyResult(Err(FiberApplyError::Caught {
                 class: ExceptionClass::Error,
-                ref reason_atom,
-                ..
-            }))) if reason_atom.as_deref() == Some("undef") => Err(ImportError::Undef {
+                ref reason,
+            }))) if reason.as_atom() == Some(Atom::known("undef")) => Err(ImportError::Undef {
                 module: registration.module.to_owned(),
                 function: registration.function.to_owned(),
                 arity: registration.arity,

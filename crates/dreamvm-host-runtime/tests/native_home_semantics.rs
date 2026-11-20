@@ -406,3 +406,272 @@ fn a_panic_before_ready_fails_the_spawn_with_rust_panic() {
     }
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
+
+// ---------------------------------------------------------------------------
+// A pid sent from any home decodes as a pid in every other home
+// ---------------------------------------------------------------------------
+
+/// Spawns one echo home.
+type SpawnEcho = Box<dyn FnOnce(&Node) -> ProcessHandle>;
+
+/// Answers `{From, Text}` by sending `Text` back to the pid `From`.
+fn echo_specs() -> Vec<(&'static str, SpawnEcho)> {
+    vec![
+        (
+            "thread",
+            Box::new(|node: &Node| {
+                node.spawn_process_blocking(ProcessSpec::thread(|mut ctx| {
+                    ctx.ready();
+                    while let Some(delivery) = ctx.recv::<(Pid, String)>() {
+                        if let Delivery::Info((from, text)) = delivery {
+                            let _ = ctx.send(from, text);
+                        }
+                    }
+                    Ok(())
+                }))
+                .expect("thread echo")
+            }),
+        ),
+        (
+            "async",
+            Box::new(|node: &Node| {
+                node.spawn_process_blocking(ProcessSpec::async_task(|mut ctx| async move {
+                    ctx.ready();
+                    while let Some(delivery) = ctx.recv::<(Pid, String)>().await {
+                        if let Delivery::Info((from, text)) = delivery {
+                            let _ = ctx.send(from, text).await;
+                        }
+                    }
+                    Ok(())
+                }))
+                .expect("async echo")
+            }),
+        ),
+        (
+            "fiber",
+            Box::new(|node: &Node| {
+                node.spawn_process_blocking(ProcessSpec::fiber(|fiber| {
+                    loop {
+                        if let Delivery::Info((from, text)) = fiber.recv::<(Pid, String)>() {
+                            let _ = fiber.send(from, text);
+                        }
+                    }
+                }))
+                .expect("fiber echo")
+            }),
+        ),
+    ]
+}
+
+/// Sends `{self(), Text}` to each echo from a `kind` home; returns the echoes
+/// whose answer came back.
+fn ping_from(node: &Node, kind: &str, echoes: Vec<Pid>) -> Vec<bool> {
+    let wait = Duration::from_secs(2);
+    let (tx, rx) = mpsc::channel();
+    match kind {
+        "thread" => {
+            node.spawn_process_blocking(ProcessSpec::thread(move |mut ctx| {
+                ctx.ready();
+                let answers = echoes
+                    .iter()
+                    .map(|echo| {
+                        ctx.send(echo.clone(), (ctx.self_pid(), "ping".to_owned()))
+                            .expect("send");
+                        matches!(ctx.recv_timeout::<String>(wait), Ok(Delivery::Info(t)) if t == "ping")
+                    })
+                    .collect::<Vec<_>>();
+                let _ = tx.send(answers);
+                Ok(())
+            }))
+            .expect("thread pinger");
+        }
+        "async" => {
+            node.spawn_process_blocking(ProcessSpec::async_task(move |mut ctx| async move {
+                ctx.ready();
+                let mut answers = Vec::new();
+                for echo in &echoes {
+                    ctx.send(echo.clone(), (ctx.self_pid(), "ping".to_owned()))
+                        .await
+                        .expect("send");
+                    answers.push(matches!(
+                        ctx.recv_timeout::<String>(wait).await,
+                        Ok(Delivery::Info(t)) if t == "ping"
+                    ));
+                }
+                let _ = tx.send(answers);
+                Ok(())
+            }))
+            .expect("async pinger");
+        }
+        "fiber" => {
+            node.spawn_process_blocking(ProcessSpec::fiber(move |fiber| {
+                let mut answers = Vec::new();
+                for echo in &echoes {
+                    let me = fiber.self_pid();
+                    fiber
+                        .send(echo.clone(), (me, "ping".to_owned()))
+                        .expect("send");
+                    answers.push(matches!(
+                        fiber.recv_timeout::<String>(wait),
+                        Ok(Delivery::Info(t)) if t == "ping"
+                    ));
+                }
+                let _ = tx.send(answers);
+                Ok(())
+            }))
+            .expect("fiber pinger");
+        }
+        "with_process" => {
+            let answers = node
+                .with_process(|ctx| {
+                    echoes
+                        .iter()
+                        .map(|echo| {
+                            ctx.send(echo.clone(), &(ctx.self_pid(), "ping".to_owned()))
+                                .expect("send");
+                            ctx.recv_timeout::<String>(wait).is_ok_and(|t| t == "ping")
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .expect("borrowed process");
+            let _ = tx.send(answers);
+        }
+        other => unreachable!("{other}"),
+    }
+    rx.recv_timeout(Duration::from_secs(10))
+        .expect("pinger reports")
+}
+
+#[test]
+fn a_pid_sent_from_any_home_decodes_as_a_pid_in_every_home() {
+    let vm = boot();
+    let node = vm.node();
+    let (names, echoes): (Vec<_>, Vec<_>) = echo_specs()
+        .into_iter()
+        .map(|(name, spawn)| (name, spawn(node).pid().clone()))
+        .unzip();
+    let mut failures = Vec::new();
+    for sender in ["thread", "async", "fiber", "with_process"] {
+        for (echo, answered) in names.iter().zip(ping_from(node, sender, echoes.clone())) {
+            if !answered {
+                failures.push(format!("{sender} -> {echo}"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "pid did not round-trip: {failures:?}");
+}
+
+// ---------------------------------------------------------------------------
+// Handle equality includes the VM
+// ---------------------------------------------------------------------------
+
+#[test]
+// Hash and equality read only the VM pointer and pid, never the handle's
+// interior-mutable VM state.
+#[allow(clippy::mutable_key_type)]
+fn handles_compare_by_vm_and_pid() {
+    let first = boot();
+    let second = boot();
+    let idle = |node: &Node| {
+        node.spawn_process_blocking(ProcessSpec::thread(|mut ctx| {
+            ctx.ready();
+            let _ = ctx.recv::<OwnedTerm>();
+            Ok(())
+        }))
+        .expect("idle process")
+    };
+    let a = idle(first.node());
+    let b = idle(second.node());
+    assert_eq!(a, a.clone());
+    assert_eq!(first.node(), &first.node().clone());
+    assert_ne!(first.node(), second.node());
+    // The two VMs may hand out the same pid value; the handles still differ.
+    assert_ne!(a, b);
+    let set: std::collections::HashSet<ProcessHandle> = [a.clone(), a.clone(), b.clone()].into();
+    assert_eq!(set.len(), 2);
+    for handle in [a, b] {
+        handle.send_blocking(atom("stop")).expect("send");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fiber errors carry exact reasons, as CallError and EvalError do
+// ---------------------------------------------------------------------------
+
+#[test]
+fn fiber_calls_report_server_down_with_the_exit_reason() {
+    let vm = boot();
+    let node = vm.node();
+    let service = node
+        .spawn_service_blocking(ServiceSpec::typed(|| Fragile))
+        .expect("service starts");
+    let (tx, rx) = mpsc::channel();
+    let target = service.pid().clone();
+    node.spawn_process_blocking(ProcessSpec::fiber(move |fiber| {
+        let crashed = fiber.call(target.clone(), Explode, TIMEOUT);
+        let gone = fiber.call(target, Explode, TIMEOUT);
+        let _ = tx.send((crashed, gone));
+        Ok(())
+    }))
+    .expect("fiber starts");
+    let (crashed, gone) = rx.recv_timeout(TIMEOUT).expect("fiber reports");
+    match crashed {
+        Err(dreamvm_host_runtime::FiberCallError::ServerDown(reason)) => {
+            assert_rust_panic(&reason, "call callback panicked");
+        }
+        other => panic!("expected ServerDown, got {other:?}"),
+    }
+    match gone {
+        Err(dreamvm_host_runtime::FiberCallError::ServerDown(reason)) => {
+            assert_eq!(reason.as_atom(), Some(atom("noproc")));
+        }
+        other => panic!("expected ServerDown(noproc), got {other:?}"),
+    }
+}
+
+#[cfg(feature = "beam")]
+#[test]
+fn fiber_apply_errors_carry_the_reason_and_reject_invalid_names() {
+    use dreamvm_host_runtime::FiberApplyError;
+    use dreamvm_nif::ExceptionClass;
+
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP");
+    let vm = Vm::start_blocking(
+        VmConfig::new()
+            .library_dir(otp.root().join("lib"))
+            .with_beam_bytes(dreamvm_test_fixtures::fixture_bytes("typed_stop_contract").to_vec()),
+    )
+    .expect("VM boots with OTP on the code path");
+    let node = vm.node();
+    let (tx, rx) = mpsc::channel();
+    node.spawn_process_blocking(ProcessSpec::fiber(move |fiber| {
+        // Monitoring an unregistered name raises `error:badarg`.
+        let caught = fiber.apply_caught::<_, OwnedTerm>(
+            "typed_stop_contract",
+            "stop_order",
+            &[atom("nobody")],
+        );
+        let long = "m".repeat(300);
+        let bad_module = fiber.apply_caught::<Atom, OwnedTerm>(&long, "f", &[]);
+        let bad_function = fiber.apply_caught::<Atom, OwnedTerm>("erlang", &long, &[]);
+        let _ = tx.send((caught, bad_module, bad_function));
+        Ok(())
+    }))
+    .expect("fiber starts");
+    let (caught, bad_module, bad_function) = rx.recv_timeout(TIMEOUT).expect("fiber reports");
+    match caught {
+        Err(FiberApplyError::Caught { class, reason }) => {
+            assert_eq!(class, ExceptionClass::Error);
+            assert_eq!(reason.as_atom(), Some(atom("badarg")));
+        }
+        other => panic!("expected Caught, got {other:?}"),
+    }
+    assert!(matches!(
+        bad_module,
+        Err(FiberApplyError::InvalidModuleName { .. })
+    ));
+    assert!(matches!(
+        bad_function,
+        Err(FiberApplyError::InvalidFunctionName { .. })
+    ));
+}

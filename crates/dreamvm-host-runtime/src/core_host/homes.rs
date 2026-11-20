@@ -57,7 +57,7 @@ use dreamvm_resources::native_panic::CaughtDispatch;
 use erly_symbols::{Atom, NodeName, Pid as ErlPid, Ref as ErlRef};
 
 use crate::core_host::gen_server::{
-    CoreDeferredReply, CoreTypedService, CoreTypedServiceAdapter, decode_nif_on_owner,
+    CoreDeferredReply, CoreTypedService, CoreTypedServiceAdapter, LocalNode, decode_nif_on_owner,
     encode_nif_on_owner,
 };
 use crate::core_host::native_pool::NativeActorPool;
@@ -72,7 +72,7 @@ pub fn encode_to_detached<T: NifBeamEncode>(
     resources: Option<&SharedColdResourceTable>,
 ) -> Result<DetachedTerm, CoreEncodeError> {
     let mut temp = RegionOwner::with_capacity(16, 8);
-    let root = encode_nif_on_owner(val, &mut temp, atoms, resources)?;
+    let root = encode_nif_on_owner(val, &mut temp, atoms, resources, None)?;
     Ok(DetachedTerm::from_owner(&mut temp, root))
 }
 
@@ -795,10 +795,39 @@ pub(crate) struct CoreNodeInner {
 }
 
 impl CoreNodeInner {
-    /// The local node's incarnation number.
-    #[inline]
-    pub(crate) fn creation(&self) -> u32 {
-        self.creation_cell.load(Ordering::Acquire)
+    /// This VM's identity for the codec, so its own pids, ports and references
+    /// encode as local terms.
+    pub(crate) fn local_node(&self) -> LocalNode<'_> {
+        LocalNode {
+            nodes: &self.nodes,
+            name: self.node_atom.as_str(),
+            creation: self.creation,
+        }
+    }
+
+    /// Encodes `val` onto `owner` as this VM writes terms.
+    pub(crate) fn encode_on<T: NifBeamEncode>(
+        &self,
+        val: &T,
+        owner: &mut RegionOwner,
+    ) -> Result<RawWord, CoreEncodeError> {
+        encode_nif_on_owner(
+            val,
+            owner,
+            &self.atoms,
+            Some(&self.resources),
+            Some(self.local_node()),
+        )
+    }
+
+    /// Encodes `val` into an owned term as this VM writes terms.
+    pub(crate) fn encode_detached<T: NifBeamEncode>(
+        &self,
+        val: &T,
+    ) -> Result<DetachedTerm, CoreEncodeError> {
+        let mut temp = RegionOwner::with_capacity(16, 8);
+        let root = self.encode_on(val, &mut temp)?;
+        Ok(DetachedTerm::from_owner(&mut temp, root))
     }
 
     pub(crate) fn resolve_dest(&self, dest: &CoreDest) -> Option<RawWord> {
@@ -1230,8 +1259,7 @@ impl CoreAsyncCtx {
         let Some(target_raw) = self.inner.send_target(&dst)? else {
             return Ok(());
         };
-        let payload = encode_to_detached(msg, &self.inner.atoms, Some(&self.inner.resources))
-            .map_err(SendError::Encode)?;
+        let payload = self.inner.encode_detached(msg).map_err(SendError::Encode)?;
         self.handle.send(target_raw, payload);
         Ok(())
     }
@@ -1326,17 +1354,16 @@ impl CoreAsyncCtx {
                 _marker: core::marker::PhantomData,
             };
         }
-        let req_payload =
-            match encode_to_detached(req, &self.inner.atoms, Some(&self.inner.resources)) {
-                Ok(p) => p,
-                Err(e) => {
-                    return CoreCallFuture {
-                        ctx: self,
-                        state: CallFutureState::ImmediateErr(Some(CallError::Encode(e))),
-                        _marker: core::marker::PhantomData,
-                    };
-                }
-            };
+        let req_payload = match self.inner.encode_detached(req) {
+            Ok(p) => p,
+            Err(e) => {
+                return CoreCallFuture {
+                    ctx: self,
+                    state: CallFutureState::ImmediateErr(Some(CallError::Encode(e))),
+                    _marker: core::marker::PhantomData,
+                };
+            }
+        };
         let pending = self.handle.call_gen_server(target_raw, req_payload);
         let sleep_fut = Box::pin(self.handle.sleep_ms(duration_to_ms_ceil(timeout)));
         CoreCallFuture {
@@ -1369,10 +1396,7 @@ impl CoreAsyncCtx {
         }
         let mut det_args = Vec::with_capacity(args.len());
         for a in args {
-            det_args.push(
-                encode_to_detached(a, &self.inner.atoms, Some(&self.inner.resources))
-                    .map_err(EvalError::Encode)?,
-            );
+            det_args.push(self.inner.encode_detached(a).map_err(EvalError::Encode)?);
         }
         let det = self.handle.apply_beam(module, function, det_args).await;
         self.inner.decode_reply(&det)
@@ -1401,10 +1425,7 @@ impl CoreAsyncCtx {
         }
         let mut det_args = Vec::with_capacity(args.len());
         for a in args {
-            det_args.push(
-                encode_to_detached(a, &self.inner.atoms, Some(&self.inner.resources))
-                    .map_err(EvalError::Encode)?,
-            );
+            det_args.push(self.inner.encode_detached(a).map_err(EvalError::Encode)?);
         }
         match self
             .handle
@@ -1487,13 +1508,10 @@ impl CoreThreadCtx<'_> {
         let Some(target_raw) = self.inner.send_target(&dst)? else {
             return Ok(());
         };
-        let root = encode_nif_on_owner(
-            msg,
-            &mut self.raw_ctx.local_heap,
-            &self.inner.atoms,
-            Some(&self.inner.resources),
-        )
-        .map_err(SendError::Encode)?;
+        let root = self
+            .inner
+            .encode_on(msg, &mut self.raw_ctx.local_heap)
+            .map_err(SendError::Encode)?;
         let det = DetachedTerm::from_owner(&mut self.raw_ctx.local_heap, root);
         self.raw_ctx.send(target_raw, det);
         Ok(())
@@ -1549,13 +1567,10 @@ impl CoreThreadCtx<'_> {
         }
         let mon_ref = self.raw_ctx.monitor(target_raw);
         let tag_ref_id = alloc_kernel_ref_id();
-        let req_w = encode_nif_on_owner(
-            req,
-            &mut self.raw_ctx.local_heap,
-            &self.inner.atoms,
-            Some(&self.inner.resources),
-        )
-        .map_err(CallError::Encode)?;
+        let req_w = self
+            .inner
+            .encode_on(req, &mut self.raw_ctx.local_heap)
+            .map_err(CallError::Encode)?;
         let tag_w = alloc_local_ref_on_owner(&mut self.raw_ctx.local_heap, tag_ref_id);
         let atom_gen_call = self.inner.atoms.intern("$gen_call");
         ensure_proc_vec_space(
@@ -1764,8 +1779,7 @@ pub use dreamvm_core_actor::{BoundaryOutcome as CoreBoundaryOutcome, FiberStep a
 /// Turn context lent to scheduler-pinned [`CoreFiberCoroutine`] actors.
 pub struct CoreFiberCtx<'ctx, 'heap> {
     raw_ctx: &'ctx mut FiberCtx<'heap>,
-    atoms: &'ctx AtomTable,
-    resources: &'ctx SharedColdResourceTable,
+    inner: &'ctx CoreNodeInner,
     owner: &'ctx CoreResourceOwner,
 }
 
@@ -1805,8 +1819,8 @@ impl CoreFiberCtx<'_, '_> {
         Some(decode_nif_on_owner(
             self.raw_ctx.heap,
             raw,
-            self.atoms,
-            Some(self.resources),
+            &self.inner.atoms,
+            Some(&self.inner.resources),
         ))
     }
 
@@ -1821,7 +1835,7 @@ impl CoreFiberCtx<'_, '_> {
         &mut self,
         val: &T,
     ) -> Result<RawWord, CoreEncodeError> {
-        encode_nif_on_owner(val, self.raw_ctx.heap, self.atoms, Some(self.resources))
+        self.inner.encode_on(val, self.raw_ctx.heap)
     }
 
     /// Decodes a `BeamDecode` value from a `RawWord` on this fiber's `RegionOwner` heap.
@@ -1829,7 +1843,12 @@ impl CoreFiberCtx<'_, '_> {
     where
         T: for<'turn> NifBeamDecode<'turn>,
     {
-        decode_nif_on_owner(self.raw_ctx.heap, word, self.atoms, Some(self.resources))
+        decode_nif_on_owner(
+            self.raw_ctx.heap,
+            word,
+            &self.inner.atoms,
+            Some(&self.inner.resources),
+        )
     }
 
     /// Sends a `BeamEncode` message to `target_pid`.
@@ -1865,9 +1884,7 @@ struct CoreFiberAdapter<C: CoreFiberCoroutine> {
     // drops any `CoreResource` handles held inside its struct!
     cached_owner: Option<(CoreResourceOwner, OwnerDownOnDrop)>,
     coro: C,
-    atoms: Arc<AtomTable>,
-    resources: Arc<SharedColdResourceTable>,
-    owners: Arc<CoreResourceOwnerRegistry>,
+    inner: Arc<CoreNodeInner>,
     finished: Option<RawWord>,
 }
 
@@ -1878,9 +1895,9 @@ impl<C: CoreFiberCoroutine> FiberCoroutine for CoreFiberAdapter<C> {
         }
         if self.cached_owner.is_none() {
             let cpid = CorePid::from_raw(raw_ctx.self_pid).unwrap_or_else(|| CorePid::new(0, 1));
-            let owner = self.owners.owner_for(cpid);
+            let owner = self.inner.owners.owner_for(cpid);
             let guard = OwnerDownOnDrop {
-                owners: Arc::clone(&self.owners),
+                owners: Arc::clone(&self.inner.owners),
                 pid: cpid,
             };
             self.cached_owner = Some((owner, guard));
@@ -1888,8 +1905,7 @@ impl<C: CoreFiberCoroutine> FiberCoroutine for CoreFiberAdapter<C> {
         let (owner_ref, _) = self.cached_owner.as_ref().expect("cached_owner populated");
         let mut ctx = CoreFiberCtx {
             raw_ctx,
-            atoms: &self.atoms,
-            resources: &self.resources,
+            inner: &self.inner,
             owner: owner_ref,
         };
         let step = self.coro.resume(&mut ctx);
@@ -2148,20 +2164,9 @@ impl FiberCoroutine for StackfulFiberDriver {
                         }
                     }
                     Some(SyncCallMatch::Down(reason_det)) => {
-                        let reason_atom =
-                            reason_det.as_atom().and_then(|id| self.inner.atom_name(id));
-                        if reason_atom.as_deref() == Some("noproc") {
-                            self.wait_state = StackfulWaitState::Ready(FiberResume::CallResult(
-                                Err(FiberCallError::NoProc),
-                            ));
-                        } else if let Some(slab) = detached_term_to_slab(&reason_det) {
-                            self.wait_state = StackfulWaitState::Ready(FiberResume::CallResult(
-                                Err(FiberCallError::TargetDown {
-                                    reason_atom,
-                                    reason: Box::new(slab),
-                                }),
-                            ));
-                        }
+                        self.wait_state = StackfulWaitState::Ready(FiberResume::CallResult(Err(
+                            FiberCallError::ServerDown(self.inner.owned_term(&reason_det)),
+                        )));
                     }
                     None => {
                         if let Some(slab) = detached_term_to_slab(&msg_det) {
@@ -2256,22 +2261,11 @@ impl FiberCoroutine for StackfulFiberDriver {
                                     .as_atom()
                                     .and_then(|id| self.inner.atom_name(id))
                                     .unwrap_or_else(|| "error".to_owned());
-                                let reason_atom =
-                                    reason.as_atom().and_then(|id| self.inner.atom_name(id));
-                                let reason_slab = raw_word_to_slab_on_owner(raw_ctx.heap, reason)
-                                    .unwrap_or_else(|| {
-                                        dreamvm_nif::core_codec::encode_to_detached_slab(
-                                            &(),
-                                            Arc::clone(&self.inner.atoms),
-                                            None,
-                                        )
-                                        .expect("unit slab")
-                                    });
+                                let reason = DetachedTerm::from_owner(raw_ctx.heap, reason);
                                 FiberResume::ApplyResult(Err(
                                     dreamvm_fiber::FiberApplyError::Caught {
                                         class: ExceptionClass::from_class_str(&cls_str),
-                                        reason_atom,
-                                        reason: Box::new(reason_slab),
+                                        reason: self.inner.owned_term(&reason),
                                     },
                                 ))
                             } else {
@@ -2331,20 +2325,10 @@ impl FiberCoroutine for StackfulFiberDriver {
                                     },
                                 ))
                             } else {
-                                let slab =
-                                    detached_term_to_slab(&reason_det).unwrap_or_else(|| {
-                                        dreamvm_nif::core_codec::encode_to_detached_slab(
-                                            &(),
-                                            Arc::clone(&self.inner.atoms),
-                                            None,
-                                        )
-                                        .expect("unit slab")
-                                    });
                                 FiberResume::ApplyResult(Err(
                                     dreamvm_fiber::FiberApplyError::Caught {
                                         class: ExceptionClass::from_class_str(&cls_str),
-                                        reason_atom,
-                                        reason: Box::new(slab),
+                                        reason: self.inner.owned_term(&reason_det),
                                     },
                                 ))
                             }
@@ -2511,7 +2495,9 @@ impl FiberCoroutine for StackfulFiberDriver {
                     FiberDesire::Call { dest, req, timeout } => {
                         self.notify_init_ready();
                         let Some(target_raw) = self.resolve_fiber_dest(&dest) else {
-                            next_resume = FiberResume::CallResult(Err(FiberCallError::NoProc));
+                            next_resume = FiberResume::CallResult(Err(FiberCallError::ServerDown(
+                                OwnedTerm::from_atom(Atom::known("noproc")),
+                            )));
                             continue;
                         };
                         if target_raw == raw_ctx.self_pid {
@@ -2527,7 +2513,9 @@ impl FiberCoroutine for StackfulFiberDriver {
                                 named_target_atom: 0,
                             },
                         ) {
-                            next_resume = FiberResume::CallResult(Err(FiberCallError::NoProc));
+                            next_resume = FiberResume::CallResult(Err(FiberCallError::ServerDown(
+                                OwnedTerm::from_atom(Atom::known("noproc")),
+                            )));
                             continue;
                         }
                         let tag_ref_id = alloc_kernel_ref_id();
@@ -2870,8 +2858,7 @@ impl<'scope, 'ctx> CoreScopedCtx<'scope, 'ctx> {
         V: NifBeamEncode,
         Prev: for<'turn> NifBeamDecode<'turn>,
     {
-        let det = encode_to_detached(val, &self.inner.atoms, Some(&self.inner.resources))
-            .map_err(CallError::Encode)?;
+        let det = self.inner.encode_detached(val).map_err(CallError::Encode)?;
         let prev = self.pdict.insert(key.to_owned(), det);
         match prev {
             Some(old) => decode_from_detached(&old, &self.inner.atoms, Some(&self.inner.resources))
@@ -2902,13 +2889,10 @@ impl<'scope, 'ctx> CoreScopedCtx<'scope, 'ctx> {
         let Some(target_raw) = self.inner.send_target(&dst)? else {
             return Ok(());
         };
-        let w = encode_nif_on_owner(
-            msg,
-            &mut self.raw_ctx.heap,
-            &self.inner.atoms,
-            Some(&self.inner.resources),
-        )
-        .map_err(SendError::Encode)?;
+        let w = self
+            .inner
+            .encode_on(msg, &mut self.raw_ctx.heap)
+            .map_err(SendError::Encode)?;
         let det = DetachedTerm::from_owner(&mut self.raw_ctx.heap, w);
         self.raw_ctx.send(target_raw, det);
         Ok(())
@@ -2951,13 +2935,10 @@ impl<'scope, 'ctx> CoreScopedCtx<'scope, 'ctx> {
         }
         let mon_ref = self.raw_ctx.monitor(target_raw);
         let tag_ref_id = alloc_kernel_ref_id();
-        let req_w = encode_nif_on_owner(
-            req,
-            &mut self.raw_ctx.heap,
-            &self.inner.atoms,
-            Some(&self.inner.resources),
-        )
-        .map_err(CallError::Encode)?;
+        let req_w = self
+            .inner
+            .encode_on(req, &mut self.raw_ctx.heap)
+            .map_err(CallError::Encode)?;
         let tag_w = alloc_local_ref_on_owner(&mut self.raw_ctx.heap, tag_ref_id);
         let atom_gen_call = self.inner.atoms.intern("$gen_call");
         ensure_proc_vec_space(&mut self.raw_ctx.heap.young, self.raw_ctx.heap.young_top, 7);
@@ -3105,9 +3086,7 @@ impl CoreProcessSpec {
                 Box::new(CoreFiberAdapter {
                     cached_owner: None,
                     coro,
-                    atoms: Arc::clone(&inner.atoms),
-                    resources: Arc::clone(&inner.resources),
-                    owners: Arc::clone(&inner.owners),
+                    inner,
                     finished: None,
                 })
             })),
@@ -3322,8 +3301,7 @@ impl CoreNode {
         let Some(target_raw) = self.inner.send_target(&dst)? else {
             return Ok(());
         };
-        let payload = encode_to_detached(msg, &self.inner.atoms, Some(&self.inner.resources))
-            .map_err(SendError::Encode)?;
+        let payload = self.inner.encode_detached(msg).map_err(SendError::Encode)?;
         self.inner.send_detached(target_raw, payload)
     }
 
@@ -3341,13 +3319,10 @@ impl CoreNode {
             return Ok(());
         };
         let mut temp = RegionOwner::with_capacity(16, 8);
-        let msg_w = encode_nif_on_owner(
-            msg,
-            &mut temp,
-            &self.inner.atoms,
-            Some(&self.inner.resources),
-        )
-        .map_err(SendError::Encode)?;
+        let msg_w = self
+            .inner
+            .encode_on(msg, &mut temp)
+            .map_err(SendError::Encode)?;
         let cast_atom = self.inner.atoms.intern("$gen_cast");
         ensure_proc_vec_space(&mut temp.young, temp.young_top, 3);
         let idx = temp.young_top;
@@ -3372,21 +3347,30 @@ impl CoreNode {
             return Err(SendError::VmStopped);
         }
         let mut temp = RegionOwner::with_capacity(16, 8);
-        let reply_w = encode_nif_on_owner(
-            reply,
-            &mut temp,
-            &self.inner.atoms,
-            Some(&self.inner.resources),
-        )
-        .map_err(SendError::Encode)?;
-        let det = deferred.from.reply_term(&mut temp, reply_w);
-        match deferred.from.reply_route() {
-            Some(GenReplyRoute::Alias(ref_id)) => {
-                let _ = self.inner.dir.send_alias_reply(RawWord::nil(), ref_id, det);
-                Ok(())
-            }
-            Some(GenReplyRoute::Pid(pid)) => self.inner.send_detached(pid, det),
-            None => Ok(()),
+        let reply_w = self
+            .inner
+            .encode_on(reply, &mut temp)
+            .map_err(SendError::Encode)?;
+        let tag_w = if let Some(ref_id) = deferred.from.tag_ref_id {
+            alloc_local_ref_on_owner(&mut temp, ref_id)
+        } else {
+            deferred.from.raw_tag
+        };
+        ensure_proc_vec_space(&mut temp.young, temp.young_top, 3);
+        let idx = temp.young_top;
+        temp.young[idx] = RawWord::tuple_header(2);
+        temp.young[idx + 1] = tag_w;
+        temp.young[idx + 2] = reply_w;
+        temp.young_top = idx + 3;
+        let tup = RawWord::direct(TAG_TUPLE, SPACE_YOUNG, idx);
+        let det = DetachedTerm::from_owner(&mut temp, tup);
+        if let Some(ref_id) = deferred.from.tag_ref_id
+            && (ref_id & ALIAS_REF_FLAG) != 0
+        {
+            let _ = self.inner.dir.send_alias_reply(RawWord::nil(), ref_id, det);
+            Ok(())
+        } else {
+            self.inner.send_detached(deferred.from.client_pid, det)
         }
     }
 
@@ -3631,12 +3615,7 @@ impl CoreNode {
             .dir
             .try_reserve_pid_round_robin()
             .ok_or(CoreSpawnError::ProcessLimitReached)?;
-        let mut adapter = CoreTypedServiceAdapter::new(
-            state,
-            Arc::clone(&self.inner.atoms),
-            Arc::clone(&self.inner.resources),
-            Arc::clone(&self.inner.owners),
-        );
+        let mut adapter = CoreTypedServiceAdapter::new(state, Arc::clone(&self.inner));
         if let Err(reason) = adapter.run_init(raw_pid) {
             self.inner.dir.release_pid(raw_pid);
             return Err(CoreSpawnError::InitFailed(reason));
@@ -3977,8 +3956,7 @@ impl CoreNode {
     {
         let mut slabs = Vec::with_capacity(args.len());
         for a in args {
-            let det = encode_to_detached(a, &self.inner.atoms, Some(&self.inner.resources))
-                .map_err(EvalError::Encode)?;
+            let det = self.inner.encode_detached(a).map_err(EvalError::Encode)?;
             slabs.push(detached_term_to_slab(&det).ok_or(EvalError::VmStopped)?);
         }
         let reply = self.eval_slab_blocking(module, function, &slabs, timeout)?;

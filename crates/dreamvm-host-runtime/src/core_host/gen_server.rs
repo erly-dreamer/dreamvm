@@ -14,12 +14,14 @@ use dreamvm_core_actor::{
 };
 use dreamvm_core_heap::cold_resources::SharedColdResourceTable;
 use dreamvm_core_heap::region::{HeapMut, RegionOwner, ensure_proc_vec_space};
-use dreamvm_core_word::{AtomTable, HDR_SUBTAG_MASK, HDR_TUPLE, RawWord, TAG_TUPLE};
+use dreamvm_core_word::{
+    AtomTable, HDR_SUBTAG_MASK, HDR_TUPLE, NodeIdentityTable, RawWord, TAG_TUPLE,
+};
 use dreamvm_nif::core_codec::{
     BeamDecode as NifBeamDecode, BeamEncode as NifBeamEncode, CoreDecodeError, CoreEncodeError,
     HeapMutSink, TurnByteScratch, TurnDecoder,
 };
-use dreamvm_resources::core_resource::{CorePid, CoreResourceOwner, CoreResourceOwnerRegistry};
+use dreamvm_resources::core_resource::{CorePid, CoreResourceOwner};
 use erly_etf::Term as EtfTerm;
 use erly_genserver_core::{
     ApplyResult, ContinueApply, GenServer, GenServerError, Timeout, TimeoutTimer, TimerVerdict,
@@ -31,12 +33,26 @@ use erly_node_substrate::{
 };
 use erly_symbols::{Atom, Pid as ErlPid};
 
+use crate::core_host::homes::CoreNodeInner;
+
+/// A VM's node name, creation and node table. The codec needs them to write
+/// the VM's own pids, ports and references as local terms; without them a
+/// local pid would not round-trip as a pid.
+#[derive(Clone, Copy)]
+pub(crate) struct LocalNode<'a> {
+    pub(crate) nodes: &'a NodeIdentityTable,
+    pub(crate) name: &'a Atom,
+    pub(crate) creation: u32,
+}
+
 /// Encodes `val` directly onto `heap` via `dreamvm_nif::core_codec::BeamEncode`.
+/// `node` is the VM's identity; `None` only outside a VM node.
 pub(crate) fn encode_nif_on_owner<T: NifBeamEncode>(
     val: &T,
     owner: &mut RegionOwner,
     atoms: &AtomTable,
     resources: Option<&SharedColdResourceTable>,
+    node: Option<LocalNode<'_>>,
 ) -> Result<RawWord, CoreEncodeError> {
     let saved_young_top = owner.young_top;
     let saved_bin_vheap = owner.bin_vheap_young;
@@ -47,6 +63,11 @@ pub(crate) fn encode_nif_on_owner<T: NifBeamEncode>(
         let mut sink = HeapMutSink::new(h, atoms);
         if let Some(res) = resources {
             sink = sink.with_shared_cold_table(res);
+        }
+        if let Some(node) = node {
+            sink = sink
+                .with_local_node(node.name.as_str(), node.creation)
+                .with_node_table(node.nodes);
         }
         match val.encode_beam(&mut sink) {
             Ok(w) => w,
@@ -76,6 +97,11 @@ pub(crate) fn encode_nif_on_owner<T: NifBeamEncode>(
             if let Some(res) = resources {
                 sink = sink.with_shared_cold_table(res);
             }
+            if let Some(node) = node {
+                sink = sink
+                    .with_local_node(node.name.as_str(), node.creation)
+                    .with_node_table(node.nodes);
+            }
             match val.encode_beam(&mut sink) {
                 Ok(w) => w,
                 Err(e) => {
@@ -98,11 +124,14 @@ pub(crate) fn encode_nif_on_owner<T: NifBeamEncode>(
 }
 
 /// Decodes `T` directly from `word` on `owner` via `dreamvm_nif::core_codec::BeamDecode`.
+/// Decodes `word` on `owner`. `node` is the VM's identity, so its own pids,
+/// ports and references read back as this node's; `None` only outside a VM.
 pub(crate) fn decode_nif_on_owner<T>(
     owner: &RegionOwner,
     word: RawWord,
     atoms: &AtomTable,
     resources: Option<&SharedColdResourceTable>,
+    node: Option<LocalNode<'_>>,
 ) -> Result<T, CoreDecodeError>
 where
     T: for<'turn> NifBeamDecode<'turn>,
@@ -113,6 +142,11 @@ where
             let mut dec = TurnDecoder::new(read, atoms, &scratch);
             if let Some(res) = resources {
                 dec = dec.with_shared_cold_table(res);
+            }
+            if let Some(node) = node {
+                dec = dec
+                    .with_local_node(node.name, node.creation)
+                    .with_node_table(node.nodes);
             }
             T::decode_beam(&dec, bw)
         })
@@ -241,6 +275,7 @@ pub struct CoreServiceCtx<'a> {
     resource_owner: &'a CoreResourceOwner,
     atoms: &'a AtomTable,
     resources: &'a SharedColdResourceTable,
+    node: LocalNode<'a>,
     pub(crate) heap: &'a mut RegionOwner,
     outbound: &'a mut Vec<(RawWord, DetachedTerm)>,
     alias_outbound: &'a mut Vec<(u64, DetachedTerm)>,
@@ -291,7 +326,13 @@ impl<'a> CoreServiceCtx<'a> {
         from: &GenCallFrom,
         reply: &R,
     ) -> Result<(), CoreEncodeError> {
-        let reply_w = encode_nif_on_owner(reply, self.heap, self.atoms, Some(self.resources))?;
+        let reply_w = encode_nif_on_owner(
+            reply,
+            self.heap,
+            self.atoms,
+            Some(self.resources),
+            Some(self.node),
+        )?;
         from.push_reply(self.heap, reply_w, self.outbound, self.alias_outbound);
         Ok(())
     }
@@ -302,7 +343,13 @@ impl<'a> CoreServiceCtx<'a> {
         target_pid: RawWord,
         msg: &M,
     ) -> Result<(), CoreEncodeError> {
-        let w = encode_nif_on_owner(msg, self.heap, self.atoms, Some(self.resources))?;
+        let w = encode_nif_on_owner(
+            msg,
+            self.heap,
+            self.atoms,
+            Some(self.resources),
+            Some(self.node),
+        )?;
         let det = DetachedTerm::from_owner(self.heap, w);
         self.outbound.push((target_pid, det));
         Ok(())
@@ -313,7 +360,13 @@ impl<'a> CoreServiceCtx<'a> {
     where
         T: for<'turn> NifBeamDecode<'turn>,
     {
-        decode_nif_on_owner(self.heap, word, self.atoms, Some(self.resources))
+        decode_nif_on_owner(
+            self.heap,
+            word,
+            self.atoms,
+            Some(self.resources),
+            Some(self.node),
+        )
     }
 
     /// Schedules a same-pid `.beam` `M:F(Args)` call via `SuspendedContinuation`!
@@ -331,6 +384,7 @@ impl<'a> CoreServiceCtx<'a> {
                 self.heap,
                 self.atoms,
                 Some(self.resources),
+                Some(self.node),
             )?);
         }
         *self.pending_apply = Some((
@@ -396,32 +450,23 @@ pub trait CoreTypedService: Send + 'static {
 
 pub(crate) struct CoreTypedServiceAdapter<S: CoreTypedService> {
     state: S,
-    atoms: Arc<AtomTable>,
-    resources: Arc<SharedColdResourceTable>,
-    owners: Arc<CoreResourceOwnerRegistry>,
+    inner: Arc<CoreNodeInner>,
     cached_owner: Option<CoreResourceOwner>,
 }
 
 impl<S: CoreTypedService> CoreTypedServiceAdapter<S> {
-    pub(crate) fn new(
-        state: S,
-        atoms: Arc<AtomTable>,
-        resources: Arc<SharedColdResourceTable>,
-        owners: Arc<CoreResourceOwnerRegistry>,
-    ) -> Self {
+    pub(crate) const fn new(state: S, inner: Arc<CoreNodeInner>) -> Self {
         Self {
             state,
-            atoms,
-            resources,
-            owners,
+            inner,
             cached_owner: None,
         }
     }
 
     pub(crate) fn run_init(&mut self, pid: RawWord) -> Result<(), String> {
         let core_pid = CorePid::from_raw(pid).unwrap_or_else(|| CorePid::new(0, 1));
-        let owner = self.owners.owner_for(core_pid);
-        let mut init_ctx = CoreServiceInitCtx::new(pid, owner.clone(), &self.atoms);
+        let owner = self.inner.owners.owner_for(core_pid);
+        let mut init_ctx = CoreServiceInitCtx::new(pid, owner.clone(), &self.inner.atoms);
         self.state.init(&mut init_ctx)?;
         self.cached_owner = Some(owner);
         Ok(())
@@ -430,7 +475,7 @@ impl<S: CoreTypedService> CoreTypedServiceAdapter<S> {
     fn owner_for(&mut self, pid: RawWord) -> &CoreResourceOwner {
         if self.cached_owner.is_none() {
             let core_pid = CorePid::from_raw(pid).unwrap_or_else(|| CorePid::new(0, 1));
-            self.cached_owner = Some(self.owners.owner_for(core_pid));
+            self.cached_owner = Some(self.inner.owners.owner_for(core_pid));
         }
         self.cached_owner.as_ref().expect("cached_owner populated")
     }
@@ -461,8 +506,8 @@ impl<S: CoreTypedService> ServiceHomeObj for CoreTypedServiceAdapter<S> {
             Cast(Cast),
             Info,
         }
-        let atoms = Arc::clone(&self.atoms);
-        let resources = Arc::clone(&self.resources);
+        let atoms = Arc::clone(&self.inner.atoms);
+        let resources = Arc::clone(&self.inner.resources);
         let parsed: Parsed<S::CallReq, S::CastMsg> = heap
             .with_turn_read(msg, |read, bw| {
                 if msg.tag() != TAG_TUPLE {
@@ -511,8 +556,9 @@ impl<S: CoreTypedService> ServiceHomeObj for CoreTypedServiceAdapter<S> {
         let mut ctx = CoreServiceCtx {
             self_pid,
             resource_owner: owner_ref,
-            atoms: &self.atoms,
-            resources: &self.resources,
+            atoms: &self.inner.atoms,
+            resources: &self.inner.resources,
+            node: self.inner.local_node(),
             heap: &mut *heap,
             outbound,
             alias_outbound,
@@ -523,7 +569,7 @@ impl<S: CoreTypedService> ServiceHomeObj for CoreTypedServiceAdapter<S> {
         // A panicking callback unwinds to the scheduler turn, which exits this
         // process with `{rust_panic, Message}`. A panicking `terminate` still
         // replies first, as gen_server's `after reply(From, Reply)` does.
-        let atoms = &self.atoms;
+        let atoms = &self.inner.atoms;
         let stop = match parsed {
             Parsed::Call(client, tag, req) => {
                 let from = GenCallFrom::detach(ctx.heap, client, tag);
@@ -590,8 +636,9 @@ impl<S: CoreTypedService> ServiceHomeObj for CoreTypedServiceAdapter<S> {
         let mut ctx = CoreServiceCtx {
             self_pid,
             resource_owner: owner_ref,
-            atoms: &self.atoms,
-            resources: &self.resources,
+            atoms: &self.inner.atoms,
+            resources: &self.inner.resources,
+            node: self.inner.local_node(),
             heap,
             outbound,
             alias_outbound,

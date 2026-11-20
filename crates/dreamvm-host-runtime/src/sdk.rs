@@ -49,7 +49,6 @@ use erly_symbols::{Atom, Mfa, NodeName, Pid, Ref};
 use crate::boot_error::BeamBootStage;
 use crate::boot_error::{BeamBootError, BootError};
 use crate::child_commands::{ChildCommandGuard, ChildCommandPolicy, install_child_commands};
-use crate::core_host::gen_server::encode_nif_on_owner;
 use crate::core_host::{
     CoreAsyncCtx, CoreDest, CoreFiberCoroutine, CoreNode, CoreProcessHandle, CoreProcessSpec,
     CoreScopedCtx, CoreShutdownOutcome, CoreSpawnError, CoreThreadCtx, CoreVm, CoreVmConfig,
@@ -2223,11 +2222,7 @@ impl<S: TypedGenServer> ServiceHomeObj for TypedGenServerHome<S> {
             Ok(None) => return ServiceTurnStep::stop_atom(ATOM_NORMAL),
             Err(reason) => {
                 let inner = &self.node.core.inner;
-                return match crate::core_host::encode_to_detached(
-                    &reason,
-                    &inner.atoms,
-                    Some(&inner.resources),
-                ) {
+                return match inner.encode_detached(&reason) {
                     Ok(reason) => ServiceTurnStep::Stop { reason },
                     Err(_) => ServiceTurnStep::stop_atom(inner.atoms.intern("system_limit")),
                 };
@@ -2462,7 +2457,7 @@ impl<S: TypedGenServer> ServiceHomeObj for TypedGenServerHome<S> {
             if reason.as_atom().is_some_and(|a| a.as_str() == "normal") {
                 ServiceTurnStep::stop_atom(ATOM_NORMAL)
             } else {
-                match crate::core_host::encode_to_detached(&reason, &n.atoms, Some(&n.resources)) {
+                match n.encode_detached(&reason) {
                     Ok(reason) => ServiceTurnStep::Stop { reason },
                     Err(_) => ServiceTurnStep::stop_atom(n.atoms.intern("system_limit")),
                 }
@@ -4309,6 +4304,23 @@ impl std::fmt::Debug for ProcessHandle {
     }
 }
 
+/// Handles are equal when they address the same process of the same VM. The
+/// pid alone is not enough: two VMs in one program can hand out equal pids.
+impl PartialEq for ProcessHandle {
+    fn eq(&self, other: &Self) -> bool {
+        self.node == other.node && self.core.raw_pid() == other.core.raw_pid()
+    }
+}
+
+impl Eq for ProcessHandle {}
+
+impl std::hash::Hash for ProcessHandle {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.node.hash(state);
+        self.core.raw_pid().0.hash(state);
+    }
+}
+
 impl From<&ProcessHandle> for CoreDest {
     fn from(h: &ProcessHandle) -> Self {
         Self::RawPid(h.core.raw_pid())
@@ -4555,6 +4567,22 @@ pub struct Node {
     pub(crate) core: CoreNode,
     pub(crate) max_threads: usize,
     pub(crate) shutdown_track: Arc<VmShutdownTrack>,
+}
+
+/// Nodes are equal when they are handles to the same running VM, even when two
+/// VMs share a node name.
+impl PartialEq for Node {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.core.inner, &other.core.inner)
+    }
+}
+
+impl Eq for Node {}
+
+impl std::hash::Hash for Node {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        std::ptr::hash(Arc::as_ptr(&self.core.inner), state);
+    }
 }
 
 impl std::fmt::Debug for Node {
@@ -4874,7 +4902,8 @@ impl Node {
             return Err(SendError::VmStopped);
         }
         let mut temp = RegionOwner::with_capacity(32, 8);
-        let reply_w = encode_nif_on_owner(&reply, &mut temp, &inner.atoms, Some(&inner.resources))
+        let reply_w = inner
+            .encode_on(&reply, &mut temp)
             .map_err(SendError::Encode)?;
         // Echo the caller's exact tag; `gen:call` waits for `{[alias | Mref], Reply}`.
         let tag_w = copy_slab_onto_owner(&mut temp, &to.tag_slab).ok_or(SendError::VmStopped)?;

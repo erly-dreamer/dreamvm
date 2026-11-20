@@ -76,6 +76,33 @@ impl NodeDest {
         }
     }
 
+    /// The registered name and node, for a `{Name, Node}` destination.
+    #[must_use]
+    pub const fn as_name_on_node(&self) -> Option<(&Atom, &NodeName)> {
+        match &self.0 {
+            Repr::NameOnNode(name, node) => Some((name, node)),
+            _ => None,
+        }
+    }
+
+    /// The `global` name, for a `{global, Name}` destination.
+    #[must_use]
+    pub const fn as_global(&self) -> Option<&OwnedTerm> {
+        match &self.0 {
+            Repr::Global(name) => Some(name),
+            _ => None,
+        }
+    }
+
+    /// The registry module and name, for a `{via, Module, Name}` destination.
+    #[must_use]
+    pub const fn as_via(&self) -> Option<(&Atom, &OwnedTerm)> {
+        match &self.0 {
+            Repr::Via(module, name) => Some((module, name)),
+            _ => None,
+        }
+    }
+
     /// Resolves this destination for `node`, evaluating `whereis_name/1` for
     /// `global` and `via` within `timeout`.
     pub(crate) fn resolve(&self, node: &Node, timeout: Duration) -> Result<CoreDest, DestError> {

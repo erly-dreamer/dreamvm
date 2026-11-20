@@ -125,7 +125,7 @@ BEAM runs.
 `apply` lets an uncaught BEAM exception end the process, as it would end an
 Erlang process. `apply_caught` returns it instead, as
 `EvalError::Raised { class, reason }` for an async process or
-`FiberApplyError::Caught` for a fiber. A target that is not exported returns
+`FiberApplyError::Caught { class, reason }` for a fiber. A target that is not exported returns
 `Undef`. A runtime without BEAM execution reports `Unavailable`.
 
 Thread processes have no `apply`. Use an async or fiber process when Rust must

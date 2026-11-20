@@ -234,8 +234,8 @@ let reply = fiber.call(&worker, Add { left: 1, right: 2 }, Duration::from_secs(2
 ```
 
 `Fiber::call` parks the fiber until the reply arrives, monitors the server,
-and reports `FiberCallError::NoProc`, `TargetDown { reason, .. }`, `Timeout`,
-or `CallingSelf`. A timeout removes the pending reply and monitor; the server
+and reports `FiberCallError::ServerDown(reason)` with `noproc` or the server's
+exit reason, `Timeout`, or `CallingSelf`, the same cases as `CallError`. A timeout removes the pending reply and monitor; the server
 keeps any work it already accepted.
 
 ## Choose a destination
