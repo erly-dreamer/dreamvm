@@ -381,3 +381,55 @@ fn initialization_graph_and_failure_reason_round_trip_exactly() {
         "the resource retires once after the service and the failure reason"
     );
 }
+
+/// A BIF registered in the `dreamvm` module next to the loaded `dreamvm`
+/// support module, which exports only `spawn_native/2,3`.
+fn probe_dreamvm_bif<'call>(
+    env: &mut dreamvm_core_bif::registry::CoreBifEnv<'_, 'call, '_>,
+    _args: &[dreamvm_core_bif::BifVal<'call>],
+) -> dreamvm_core_bif::BifRet<'call> {
+    let probed = env.ctx.brand_raw(RawWord::atom(env.atoms.intern("probed")));
+    dreamvm_core_bif::BifRet::ok(probed)
+}
+
+inventory::submit! {
+    dreamvm_core_bif::registry::CoreBifRegistration {
+        module: "dreamvm",
+        function: "native_spawn_probe",
+        arity: 0,
+        base_cost: 1,
+        capability: None,
+        is_public: true,
+        wants_process: false,
+        func: probe_dreamvm_bif,
+        native_impl: env!("CARGO_PKG_NAME"),
+        origin: concat!(module_path!(), "::probe_dreamvm_bif"),
+    }
+}
+
+#[test]
+fn the_dreamvm_module_does_not_shadow_other_dreamvm_bifs() {
+    let vm = boot();
+    let probed: Atom = vm
+        .node()
+        .eval_blocking(
+            "dreamvm",
+            "native_spawn_probe",
+            &[] as &[i64],
+            Duration::from_secs(5),
+        )
+        .expect("a BIF-registered dreamvm function still resolves");
+    assert_eq!(probed, atom("probed"));
+    let outcome: Result<Atom, EvalError> = vm.node().eval_blocking(
+        "dreamvm",
+        "spawn_native",
+        &[
+            atom("no_such_native_type"),
+            atom("init"),
+            atom("no_such_name"),
+        ],
+        Duration::from_secs(5),
+    );
+    assert!(matches!(outcome, Err(EvalError::Raised(_))));
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+}
