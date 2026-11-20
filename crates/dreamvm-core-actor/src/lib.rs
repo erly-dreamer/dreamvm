@@ -130,9 +130,8 @@ pub use substrate::{NODEDOWN_FORWARD_SENTINEL, NODEUP_FORWARD_SENTINEL};
 pub use homes::{
     ActivePendingCall, AsyncDriverCommand, AsyncFutureHome, AsyncHandle, BeamApplyRequest,
     BeamDecode, BeamEncode, BoundaryOutcome, CallAction, CastAction, FiberCoroutine, FiberCtx,
-    FiberStep, FlatMapFieldCache, GenCallFrom, GenReplyRoute, MigrationError, PendingRequest,
-    ProcessEffect, RequestCancelCell, RetiredRequest, ScopedBridge, ScopedHomeHandle,
-    ScopedOutbound, ScopedProcessCtx, ServiceCtx, ServiceHome, ServiceHomeObj, ServiceTurnStep,
+    FiberStep, FlatMapFieldCache, GenCallFrom, MigrationError, PendingRequest, ProcessEffect,
+    RequestCancelCell, RetiredRequest, ServiceCtx, ServiceHome, ServiceHomeObj, ServiceTurnStep,
     SpawnRefusal, SuspendedContinuation, ThreadBridge, ThreadCtx, ThreadHomeHandle,
     ThreadOutboundEffect, ThreadPermit, ThreadTierPool, TypedGenServer, decode_from_owner,
     rust_panic_exit_reason,
@@ -827,7 +826,6 @@ pub enum HomeTag {
     RustService = 2,
     RustFiber = 3,
     RustThread = 4,
-    RustWithProcess = 5,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1422,7 +1420,6 @@ pub enum ExecutionHome {
     RustService(Box<dyn ServiceHomeObj>),
     RustFiber(Box<dyn FiberCoroutine>),
     RustThread(Box<ThreadHomeHandle>),
-    RustScoped(Box<ScopedHomeHandle>),
 }
 
 /// Exact **128-byte** (`2 × 64 B` cache-line-aligned) hot actor prefix.
@@ -1558,7 +1555,6 @@ impl Actor {
             ExecutionHome::RustService(_) => NativeKind::RustService,
             ExecutionHome::RustFiber(_) => NativeKind::RustFiber,
             ExecutionHome::RustThread(_) => NativeKind::RustThread,
-            ExecutionHome::RustScoped(_) => NativeKind::RustScoped,
         };
         let pending = if suspended {
             NativePending::Trap
@@ -2065,9 +2061,7 @@ fn push_home_roots(home: &mut ExecutionHome, roots: &mut Vec<RawWord>) {
         ExecutionHome::RustAsync(body) => roots.extend_from_slice(body.pinned_roots_mut()),
         ExecutionHome::RustFuture(fh) => roots.extend_from_slice(&fh.pinned_roots),
         ExecutionHome::RustFiber(fib) => roots.extend_from_slice(fib.pinned_roots_mut()),
-        ExecutionHome::RustService(_)
-        | ExecutionHome::RustThread(_)
-        | ExecutionHome::RustScoped(_) => {}
+        ExecutionHome::RustService(_) | ExecutionHome::RustThread(_) => {}
     }
 }
 
@@ -2098,9 +2092,7 @@ fn write_back_home_roots(home: &mut ExecutionHome, roots: &[RawWord], cursor: &m
             slice.copy_from_slice(&roots[*cursor..*cursor + n]);
             *cursor += n;
         }
-        ExecutionHome::RustService(_)
-        | ExecutionHome::RustThread(_)
-        | ExecutionHome::RustScoped(_) => {}
+        ExecutionHome::RustService(_) | ExecutionHome::RustThread(_) => {}
     }
 }
 

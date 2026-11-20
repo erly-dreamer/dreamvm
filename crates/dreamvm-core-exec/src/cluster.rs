@@ -13,12 +13,12 @@ use dreamvm_core_actor::trace_registry::{ProfileTimestamp, ShardControl};
 use dreamvm_core_actor::{
     ALIAS_PRIORITY_FLAG, ALIAS_REF_FLAG, Actor, ActorStatus, AsyncActorBody, AsyncFutureHome,
     AsyncHandle, AsyncPoll, AsyncTurnCtx, DetachedTerm, ExecutionHome, FiberCoroutine, FlightKind,
-    FlightRing, HomeTag, LocalTimerWheel, MaxHeapSize, MigrationError, MonitorEntry, OutboundMsg,
-    PendingSpawn, PidSlotDirectory, ScopedBridge, ScopedHomeHandle, ScopedProcessCtx, ServiceHome,
-    ServiceHomeObj, SignalEnvelope, SignalFoldResult, SpawnMemOpts, SpawnRefusal, SpawnTarget,
-    SuspendSignal, ThreadBridge, ThreadCtx, ThreadHomeHandle, ThreadOutboundEffect, ThreadTierPool,
-    TimerToken, TurnOutcome, TurnOutcomeView, TypedGenServer, XRegFile, alloc_kernel_ref_id,
-    fold_signal_into_actor, gate_bits, pack_alias_ref_id_ext, read_local_ref_id, send_tagged_reply,
+    FlightRing, HomeTag, LocalTimerWheel, MigrationError, MonitorEntry, OutboundMsg, PendingSpawn,
+    PidSlotDirectory, ServiceHome, ServiceHomeObj, SignalEnvelope, SignalFoldResult, SpawnMemOpts,
+    SpawnRefusal, SpawnTarget, ThreadBridge, ThreadCtx, ThreadHomeHandle, ThreadOutboundEffect,
+    ThreadTierPool, TimerToken, TurnOutcome, TurnOutcomeView, TypedGenServer, XRegFile,
+    alloc_kernel_ref_id, fold_signal_into_actor, gate_bits, pack_alias_ref_id_ext,
+    read_local_ref_id,
 };
 use dreamvm_core_bif::dist_entries;
 use dreamvm_core_code::{
@@ -5814,13 +5814,6 @@ impl SchedulerShard {
                 req.young_cap,
                 req.old_cap,
             )),
-            SpawnTarget::RustScoped(bridge) => Ok(Actor::new_with_home(
-                req.pid,
-                HomeTag::RustWithProcess,
-                ExecutionHome::RustScoped(Box::new(ScopedHomeHandle { bridge })),
-                req.young_cap,
-                req.old_cap,
-            )),
         };
 
         match built {
@@ -7223,7 +7216,6 @@ impl SchedulerShard {
         }
         match &actor.exec.home {
             ExecutionHome::RustThread(th) => th.bridge.notify_actor_terminated(),
-            ExecutionHome::RustScoped(sc) => sc.bridge.mark_dead(),
             _ => {}
         }
         let pid = actor.hot.pid;
@@ -9072,25 +9064,16 @@ impl MultiSchedulerPool {
         Ok((pid, join, bridge))
     }
 
-    /// Lends a real first-class BEAM `Actor` `Pid` on the pool to a borrowed caller closure
-    /// (`!Send` and `!'static` allowed!). Normal return closes with `:normal`; unwinding or
-    /// dropping `ScopedProcessCtx` early sends `AbortKilled` on MPSC!
-    pub fn with_process<F, R>(&self, f: F) -> R
-    where
-        F: FnOnce(&mut ScopedProcessCtx<'_>) -> R,
-    {
+    /// Spawns an external async home and returns its pid and the handle the
+    /// caller polls its body through (see [`AsyncFutureHome::external`]).
+    pub fn spawn_external(&self) -> (RawWord, AsyncHandle) {
         let (sched_id, pid, slot_idx) = self.dir.reserve_pid_round_robin();
         self.watch_result(pid);
-        let bridge = Arc::new(ScopedBridge::new());
-        let dir_wake = Arc::clone(&self.dir);
-        let wake_fn: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-            let _ = dir_wake.send_signal(pid, SignalEnvelope::PollHome);
-        });
-
+        let (home, handle) = AsyncFutureHome::external(pid, Arc::clone(&self.dir));
         self.dir.shards[sched_id as usize].enqueue_spawn(PendingSpawn {
             pid,
             slot_idx,
-            target: SpawnTarget::RustScoped(Arc::clone(&bridge)),
+            target: SpawnTarget::RustFuture(Box::new(home)),
             initial_link: None,
             initial_monitor: None,
             young_cap: 128,
@@ -9098,13 +9081,7 @@ impl MultiSchedulerPool {
             mem_opts: SpawnMemOpts::default(),
             group_leader: None,
         });
-
-        let mut ctx = ScopedProcessCtx::new(pid, bridge, wake_fn);
-        let out = f(&mut ctx);
-        ctx.finish_cleanly(DetachedTerm::immediate(RawWord::atom(
-            dreamvm_core_word::ATOM_OK,
-        )));
-        out
+        (pid, handle)
     }
 
     pub fn send_external(&self, target_pid: RawWord, payload: DetachedTerm) -> bool {

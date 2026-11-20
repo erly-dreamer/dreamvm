@@ -1,4 +1,4 @@
-//! All 5 polyglot DREAM Rust process homes sharing the unified `128 B` `ActorHot`, `Pid`,
+//! The polyglot DREAM Rust process homes sharing the unified `128 B` `ActorHot`, `Pid`,
 //! `MailboxQueue`, links, monitors, and `OriginAlloc<Processes>` arenas (`#![forbid(unsafe_code)]`):
 //!
 //! 1. **`AsyncFutureHome` (`HomeTag::RustAsync`)**: drives `Future<Output = RawWord> + Send`
@@ -13,8 +13,9 @@
 //! 4. **`ThreadHome` (`HomeTag::RustThread`)**: dedicated off-scheduler OS thread bounded by
 //!    `ThreadTierPool` (releasing permit strictly after `DrainThreadIdle`), communicating via
 //!    `SPACE_DETACHED` `DetachedTerm`s while retaining its `Actor` `Pid`, mailbox, and monitors.
-//! 5. **`ScopedHome` / `with_process` (`HomeTag::RustWithProcess`)**: lends a real `Actor` `Pid`
-//!    to borrowed `!Send` + `!'static` caller closures, sending `kill` on `Drop` if unwound.
+//!
+//! An external `AsyncFutureHome` (`AsyncFutureHome::external`) backs `with_process`: its
+//! body is polled by the caller's executor while the scheduler drives its commands.
 
 use core::future::Future;
 use core::pin::Pin;
@@ -581,8 +582,11 @@ struct ExternalSide {
     /// The caller's waker, woken after each scheduler turn of this home.
     waker: Option<Waker>,
     /// Schedules a turn so the driver drains newly queued commands.
-    poke: Arc<dyn Fn() + Send + Sync>,
+    poke: Waker,
+    /// The body returned; the scheduler-side future completes.
     finished: bool,
+    /// The actor is gone; the body can no longer use its process.
+    closed: bool,
 }
 
 /// Ergonomic handle lent into `Future`-based `AsyncFutureHome` actors.
@@ -602,10 +606,10 @@ impl AsyncHandle {
         let poke = {
             let mut g = self.inner.lock().unwrap();
             g.commands.push_back(command);
-            g.external.as_ref().map(|side| Arc::clone(&side.poke))
+            g.external.as_ref().map(|side| side.poke.clone())
         };
         if let Some(poke) = poke {
-            poke();
+            poke.wake();
         }
     }
 
@@ -617,53 +621,34 @@ impl AsyncHandle {
         self.push_command(AsyncDriverCommand::Effect(effect));
     }
 
-    /// Makes this home external: its body is polled by a caller's executor,
-    /// and `poke` schedules a turn on the actor's scheduler.
-    pub fn make_external(&self, poke: Arc<dyn Fn() + Send + Sync>) {
-        self.inner.lock().unwrap().external = Some(ExternalSide {
-            waker: None,
-            poke,
-            finished: false,
-        });
-    }
-
-    /// Registers the caller's waker; the next scheduler turn of this home wakes it.
+    /// Registers the caller's waker on an external home; the next scheduler
+    /// turn of this home, or its termination, wakes it.
     pub fn set_external_waker(&self, waker: &Waker) {
         if let Some(side) = self.inner.lock().unwrap().external.as_mut() {
             side.waker = Some(waker.clone());
         }
     }
 
-    /// Ends an external home normally once its body has returned.
-    pub fn finish(&self) {
-        let poke = {
-            let mut g = self.inner.lock().unwrap();
-            g.external.as_mut().map(|side| {
-                side.finished = true;
-                Arc::clone(&side.poke)
-            })
-        };
-        if let Some(poke) = poke {
-            poke();
-        }
+    /// Whether the actor behind an external home has terminated.
+    pub fn is_closed(&self) -> bool {
+        self.inner
+            .lock()
+            .unwrap()
+            .external
+            .as_ref()
+            .is_some_and(|side| side.closed)
     }
 
-    /// The scheduler-side future of an external home: ready once [`Self::finish`] ran.
-    pub fn completion(&self) -> impl Future<Output = RawWord> + Send + 'static {
-        let inner = Arc::clone(&self.inner);
-        core::future::poll_fn(move |_cx| {
-            let finished = inner
-                .lock()
-                .unwrap()
-                .external
-                .as_ref()
-                .is_some_and(|side| side.finished);
-            if finished {
-                Poll::Ready(RawWord::atom(dreamvm_core_word::ATOM_OK))
-            } else {
-                Poll::Pending
-            }
-        })
+    /// Ends an external home normally once its body has returned. Commands
+    /// queued before it still run first.
+    pub fn finish(&self) {
+        let poke = self.inner.lock().unwrap().external.as_mut().map(|side| {
+            side.finished = true;
+            side.poke.clone()
+        });
+        if let Some(poke) = poke {
+            poke.wake();
+        }
     }
 
     /// The next mailbox message already delivered to this home, without waiting.
@@ -813,6 +798,55 @@ impl AsyncFutureHome {
         F: FnOnce(AsyncHandle) -> Fut,
         Fut: Future<Output = RawWord> + Send + 'static,
     {
+        Self::build(pid, dir, false, factory)
+    }
+
+    /// A home whose body is polled by a caller's executor through the returned
+    /// handle. The scheduler-side future only waits for [`AsyncHandle::finish`];
+    /// each scheduler turn still runs the body's commands and delivers its
+    /// messages, then wakes the caller.
+    pub fn external(
+        pid: RawWord,
+        dir: Arc<crate::kernel::PidSlotDirectory>,
+    ) -> (Self, AsyncHandle) {
+        let mut caller_handle = None;
+        let home = Self::build(pid, dir, true, |handle| {
+            let shared = Arc::clone(&handle.inner);
+            caller_handle = Some(handle);
+            core::future::poll_fn(move |_cx| {
+                let finished = shared
+                    .lock()
+                    .unwrap()
+                    .external
+                    .as_ref()
+                    .is_some_and(|side| side.finished);
+                if finished {
+                    Poll::Ready(RawWord::atom(dreamvm_core_word::ATOM_OK))
+                } else {
+                    Poll::Pending
+                }
+            })
+        });
+        (
+            home,
+            caller_handle.expect("build passes the handle to its factory"),
+        )
+    }
+
+    fn build<F, Fut>(
+        pid: RawWord,
+        dir: Arc<crate::kernel::PidSlotDirectory>,
+        external: bool,
+        factory: F,
+    ) -> Self
+    where
+        F: FnOnce(AsyncHandle) -> Fut,
+        Fut: Future<Output = RawWord> + Send + 'static,
+    {
+        let waker_state = Arc::new(AsyncTaskWaker {
+            dir,
+            pid: AtomicU64::new(pid.0),
+        });
         let shared = Arc::new(Mutex::new(AsyncSharedMailbox {
             self_pid: pid,
             commands: VecDeque::new(),
@@ -820,7 +854,12 @@ impl AsyncFutureHome {
             waiting_for_msg: false,
             sleep_done: false,
             apply_result: None,
-            external: None,
+            external: external.then(|| ExternalSide {
+                waker: None,
+                poke: Waker::from(Arc::clone(&waker_state)),
+                finished: false,
+                closed: false,
+            }),
         }));
         let retired_sink = Arc::new(Mutex::new(Vec::new()));
         let handle = AsyncHandle {
@@ -830,10 +869,7 @@ impl AsyncFutureHome {
         let fut = Box::pin(factory(handle));
         Self {
             future: fut,
-            waker_state: Arc::new(AsyncTaskWaker {
-                dir,
-                pid: AtomicU64::new(pid.0),
-            }),
+            waker_state,
             shared,
             retired_sink,
             active_calls: Vec::new(),
@@ -890,6 +926,21 @@ impl AsyncFutureHome {
 
     pub fn has_buffered_inbound(&self) -> bool {
         !self.shared.lock().unwrap().inbound_msgs.is_empty()
+    }
+}
+
+impl Drop for AsyncFutureHome {
+    /// The actor is gone: an external body learns its process closed.
+    fn drop(&mut self) {
+        let waker = self.shared.lock().ok().and_then(|mut g| {
+            g.external.as_mut().and_then(|side| {
+                side.closed = true;
+                side.waker.take()
+            })
+        });
+        if let Some(waker) = waker {
+            waker.wake();
+        }
     }
 }
 
@@ -1594,233 +1645,4 @@ impl ThreadCtx {
 
 pub struct ThreadHomeHandle {
     pub bridge: Arc<ThreadBridge>,
-}
-
-// ============================================================================
-// 7. Home 5 — `ScopedHome` (`Node::with_process` Non-`Send` + Non-`'static` Borrow!)
-// ============================================================================
-
-pub enum ScopedOutbound {
-    Send {
-        target: RawWord,
-        payload: DetachedTerm,
-    },
-    AliasSend {
-        alias_ref: u64,
-        payload: DetachedTerm,
-    },
-    Effect(ProcessEffect),
-    CloseNormal(DetachedTerm),
-    AbortKilled,
-}
-
-pub struct ScopedBridge {
-    inbound: Mutex<VecDeque<DetachedTerm>>,
-    inbound_cvar: Condvar,
-    outbound: Mutex<VecDeque<ScopedOutbound>>,
-    actor_dead: AtomicBool,
-}
-
-impl Default for ScopedBridge {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl ScopedBridge {
-    pub fn new() -> Self {
-        Self {
-            inbound: Mutex::new(VecDeque::new()),
-            inbound_cvar: Condvar::new(),
-            outbound: Mutex::new(VecDeque::new()),
-            actor_dead: AtomicBool::new(false),
-        }
-    }
-
-    pub fn push_inbound(&self, msg: DetachedTerm) {
-        self.inbound.lock().unwrap().push_back(msg);
-        self.inbound_cvar.notify_one();
-    }
-
-    pub fn mark_dead(&self) {
-        self.actor_dead.store(true, Ordering::Release);
-        self.inbound_cvar.notify_all();
-    }
-
-    pub fn drain_outbound(&self) -> Vec<ScopedOutbound> {
-        self.outbound.lock().unwrap().drain(..).collect()
-    }
-}
-
-pub struct ScopedHomeHandle {
-    pub bridge: Arc<ScopedBridge>,
-}
-
-/// Caller-thread process context lent to `MultiSchedulerPool::with_process(|ctx| ...)`.
-/// Because `with_process` runs synchronously on the caller's stack frame with an RAII `Drop`
-/// guard, closures passed to `with_process` may freely borrow **non-`Send` (`Rc<RefCell<_>>`)
-/// and non-`'static` (`&mut local`)** state while participating as a first-class BEAM `Pid`!
-pub struct ScopedProcessCtx<'scope> {
-    pid: RawWord,
-    pub heap: RegionOwner,
-    bridge: Arc<ScopedBridge>,
-    wake_sched: Arc<dyn Fn() + Send + Sync>,
-    closed_cleanly: bool,
-    _not_send_marker: core::marker::PhantomData<&'scope mut ()>,
-}
-
-impl<'scope> ScopedProcessCtx<'scope> {
-    pub fn new(
-        pid: RawWord,
-        bridge: Arc<ScopedBridge>,
-        wake_sched: Arc<dyn Fn() + Send + Sync>,
-    ) -> Self {
-        Self {
-            pid,
-            heap: RegionOwner::with_capacity(128, 128),
-            bridge,
-            wake_sched,
-            closed_cleanly: false,
-            _not_send_marker: core::marker::PhantomData,
-        }
-    }
-
-    #[inline(always)]
-    pub fn self_pid(&self) -> RawWord {
-        self.pid
-    }
-
-    pub fn send(&self, target: RawWord, payload: DetachedTerm) {
-        self.bridge
-            .outbound
-            .lock()
-            .unwrap()
-            .push_back(ScopedOutbound::Send { target, payload });
-        (self.wake_sched)();
-    }
-
-    pub fn send_encoded<T: BeamEncode>(&mut self, target: RawWord, val: &T) {
-        let w = val.encode_to_owner(&mut self.heap);
-        let det = DetachedTerm::from_owner(&mut self.heap, w);
-        self.send(target, det);
-    }
-
-    pub fn effect(&self, effect: ProcessEffect) {
-        self.bridge
-            .outbound
-            .lock()
-            .unwrap()
-            .push_back(ScopedOutbound::Effect(effect));
-        (self.wake_sched)();
-    }
-
-    pub fn link(&self, target: RawWord) {
-        self.effect(ProcessEffect::Link { target });
-    }
-
-    pub fn monitor(&self, target: RawWord) -> u64 {
-        let monitor_ref = alloc_kernel_ref_id();
-        self.effect(ProcessEffect::Monitor {
-            target,
-            monitor_ref,
-        });
-        monitor_ref
-    }
-
-    pub fn recv_timeout(&self, timeout: Duration) -> Option<DetachedTerm> {
-        let deadline = Instant::now() + timeout;
-        let mut g = self.bridge.inbound.lock().unwrap();
-        loop {
-            if let Some(msg) = g.pop_front() {
-                return Some(msg);
-            }
-            if self.bridge.actor_dead.load(Ordering::Acquire) {
-                return None;
-            }
-            let rem = deadline.saturating_duration_since(Instant::now());
-            if rem.is_zero() {
-                return None;
-            }
-            let (ng, _) = self.bridge.inbound_cvar.wait_timeout(g, rem).unwrap();
-            g = ng;
-        }
-    }
-
-    pub fn finish_cleanly(&mut self, ret: DetachedTerm) {
-        if !self.closed_cleanly {
-            self.closed_cleanly = true;
-            self.bridge
-                .outbound
-                .lock()
-                .unwrap()
-                .push_back(ScopedOutbound::CloseNormal(ret));
-            (self.wake_sched)();
-        }
-    }
-}
-
-impl Drop for ScopedProcessCtx<'_> {
-    fn drop(&mut self) {
-        if !self.closed_cleanly {
-            self.bridge
-                .outbound
-                .lock()
-                .unwrap()
-                .push_back(ScopedOutbound::AbortKilled);
-            (self.wake_sched)();
-        }
-    }
-}
-
-#[cfg(test)]
-mod gen_call_from_tests {
-    use super::*;
-    use crate::kernel::{alloc_local_ref_on_owner, read_local_ref_id};
-
-    #[test]
-    fn deferred_reply_survives_a_collection_of_the_call_heap() {
-        let mut heap = RegionOwner::with_capacity(64, 64);
-        let client = RawWord::pid(7, 1);
-        let ref_id = alloc_kernel_ref_id();
-        let tag = alloc_local_ref_on_owner(&mut heap, ref_id);
-        let from = GenCallFrom::detach(&mut heap, client, tag);
-        // Local pids and reference tags stay inline: no slab allocation.
-        assert!(matches!(from.client, DetachedTerm::Immediate(_)));
-        assert!(matches!(from.tag, DetachedTerm::InlineWords { .. }));
-        assert_eq!(from.tag_ref_id(), Some(ref_id));
-        assert_eq!(from.client_pid(), Some(client));
-
-        // Nothing roots the original tag, so the collection reclaims it.
-        let _ = heap.collect_minor(&mut [], None);
-        assert_eq!(heap.young_used(), 0);
-
-        let (mut outbound, mut alias_outbound) = (Vec::new(), Vec::new());
-        from.push_reply(
-            &mut heap,
-            RawWord::small(42),
-            &mut outbound,
-            &mut alias_outbound,
-        );
-        assert!(alias_outbound.is_empty());
-        let [(target, reply)] = outbound.as_slice() else {
-            panic!("one reply to the caller pid");
-        };
-        assert_eq!(*target, client);
-        let mut dst = RegionOwner::with_capacity(64, 64);
-        let reply_w = reply.materialize_into(&mut dst);
-        let reply_tag = read_owner_tuple_element(&dst, reply_w, 1);
-        assert_eq!(read_local_ref_id(&dst, reply_tag), Some(ref_id));
-        assert_eq!(
-            read_owner_tuple_element(&dst, reply_w, 2),
-            RawWord::small(42)
-        );
-    }
-
-    fn read_owner_tuple_element(heap: &RegionOwner, tuple: RawWord, pos: usize) -> RawWord {
-        heap.with_turn_read(tuple, |read, bw| {
-            read.tuple_element_1based(bw, pos).map(|e| e.raw())
-        })
-        .flatten()
-        .expect("tuple element")
-    }
 }

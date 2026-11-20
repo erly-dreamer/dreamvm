@@ -1,6 +1,6 @@
-//! Scheduler execution glue for all 5 DREAM polyglot Rust process homes
-//! (`AsyncFutureHome`, `ServiceHome`, `FiberHome`, `ThreadHome`, and `ScopedHome` /
-//! `with_process`), Drop-safe `PendingRequest` retirement, and same-pid Rust -> BEAM
+//! Scheduler execution glue for the DREAM polyglot Rust process homes
+//! (`AsyncFutureHome`, including the external home behind `with_process`, `ServiceHome`,
+//! `FiberHome`, and `ThreadHome`), Drop-safe `PendingRequest` retirement, and same-pid Rust -> BEAM
 //! `SuspendedContinuation` (`apply` / `apply_caught`).
 
 use core::task::Poll;
@@ -10,9 +10,9 @@ use std::sync::Arc;
 use dreamvm_core_actor::{
     ActivePendingCall, Actor, AsyncDriverCommand, BeamHome, BoundaryOutcome, ColdSuspendedState,
     DetachedTerm, ExecutionHome, FiberCtx, FiberStep, FlightKind, FlightRing, HomeTag,
-    LocalTimerWheel, ProcessEffect, ScopedOutbound, ServiceTurnStep, SuspendedContinuation,
-    ThreadOutboundEffect, TurnOutcome, alloc_local_ref_on_owner, flush_monitor_down_from_mailbox,
-    gate_bits, rust_panic_exit_reason,
+    LocalTimerWheel, ProcessEffect, ServiceTurnStep, SuspendedContinuation, ThreadOutboundEffect,
+    TurnOutcome, alloc_local_ref_on_owner, flush_monitor_down_from_mailbox, gate_bits,
+    rust_panic_exit_reason,
 };
 use dreamvm_core_code::{CodeServer, FAULT_UNCAUGHT_EXCEPTION};
 use dreamvm_core_heap::region::ensure_proc_vec_space;
@@ -381,50 +381,6 @@ fn drive_home_turn(
                     }
                     ThreadOutboundEffect::FinishedExit(reason_det) => {
                         *self_term_out = Some(reason_det);
-                        return TurnOutcome::fault(FAULT_UNCAUGHT_EXCEPTION);
-                    }
-                }
-            }
-            TurnOutcome::WAITING_RECV
-        }
-        ExecutionHome::RustScoped(sc) => {
-            while let Some(msg) = actor
-                .exec
-                .mailbox
-                .pop_front(&mut actor.hot.msg_head, &mut actor.hot.save_cursor)
-            {
-                let det = DetachedTerm::from_owner(&mut actor.exec.heap, msg);
-                sc.bridge.push_inbound(det);
-            }
-            let effects = sc.bridge.drain_outbound();
-            for eff in effects {
-                match eff {
-                    ScopedOutbound::Send { target, payload } => {
-                        events.push(KernelTurnEvent::Send { target, payload });
-                    }
-                    ScopedOutbound::AliasSend { alias_ref, payload } => {
-                        events.push(KernelTurnEvent::AliasSend {
-                            alias_ref,
-                            payload,
-                            priority: false,
-                        });
-                    }
-                    ScopedOutbound::Effect(effect) => {
-                        push_process_effect(
-                            &mut actor.exec.links,
-                            &mut actor.exec.cold_suspended,
-                            effect,
-                            atoms,
-                            events,
-                        );
-                    }
-                    ScopedOutbound::CloseNormal(ret_det) => {
-                        let ret_w = ret_det.materialize_into(&mut actor.exec.heap);
-                        return TurnOutcome::completed(ret_w);
-                    }
-                    ScopedOutbound::AbortKilled => {
-                        let killed_atom = atoms.intern("killed");
-                        *self_term_out = Some(DetachedTerm::immediate(RawWord::atom(killed_atom)));
                         return TurnOutcome::fault(FAULT_UNCAUGHT_EXCEPTION);
                     }
                 }

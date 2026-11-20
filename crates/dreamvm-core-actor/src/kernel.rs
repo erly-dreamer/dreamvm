@@ -586,7 +586,6 @@ pub enum SpawnTarget {
     RustService(Box<dyn crate::homes::ServiceHomeObj>),
     RustFiber(Box<dyn crate::homes::FiberCoroutine>),
     RustThread(Arc<crate::homes::ThreadBridge>),
-    RustScoped(Arc<crate::homes::ScopedBridge>),
 }
 
 pub use dreamvm_core_heap::MaxHeapSize;
@@ -635,7 +634,6 @@ pub enum NativeKind {
     RustService = 3,
     RustFiber = 4,
     RustThread = 5,
-    RustScoped = 6,
 }
 
 /// What a native process is parked on, as of its last scheduler turn.
@@ -758,7 +756,6 @@ impl PidSlot {
             3 => NativeKind::RustService,
             4 => NativeKind::RustFiber,
             5 => NativeKind::RustThread,
-            6 => NativeKind::RustScoped,
             _ => return None,
         };
         let pending = match (bits & PROC_FLAG_NATIVE_PENDING_MASK) >> PROC_FLAG_NATIVE_PENDING_SHIFT

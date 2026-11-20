@@ -1,17 +1,20 @@
 #![forbid(unsafe_code)]
 #![allow(missing_docs, clippy::missing_errors_doc, clippy::missing_panics_doc)]
 
+use core::future::Future;
+use core::task::{Context, Poll, Waker};
 use std::cell::RefCell;
 use std::process::Command;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
+use std::task::Wake;
 use std::time::Duration;
 
 use dreamvm_core_actor::{
-    ACTOR_HOT_BYTE_SIZE, BeamDecode, BeamEncode, BoundaryOutcome, CallAction, CastAction,
-    DetachedTerm, FiberCoroutine, FiberCtx, FiberStep, FlatMapFieldCache, FlightEvent, FlightKind,
-    GenCallFrom, MigrationError, ServiceCtx, ThreadTierPool, TypedGenServer, decode_from_owner,
-    gate_bits,
+    ACTOR_HOT_BYTE_SIZE, AsyncHandle, BeamDecode, BeamEncode, BoundaryOutcome, CallAction,
+    CastAction, DetachedTerm, FiberCoroutine, FiberCtx, FiberStep, FlatMapFieldCache, FlightEvent,
+    FlightKind, GenCallFrom, MigrationError, ServiceCtx, ThreadTierPool, TypedGenServer,
+    decode_from_owner, gate_bits,
 };
 use dreamvm_core_code::CodeServer;
 use dreamvm_core_code::beam_loader::load_beam_module;
@@ -111,6 +114,34 @@ impl FiberCoroutine for RootedAccumulatorFiber {
 
     fn pinned_roots_mut(&mut self) -> &mut [RawWord] {
         &mut self.roots
+    }
+}
+
+/// Encodes `value` as a detached message payload.
+fn detached<T: BeamEncode>(value: &T) -> DetachedTerm {
+    let mut heap = RegionOwner::with_capacity(64, 64);
+    let word = value.encode_to_owner(&mut heap);
+    DetachedTerm::from_owner(&mut heap, word)
+}
+
+/// Polls an external home's body on this thread, parking between wakes, as a
+/// caller's executor would.
+fn block_on_external<F: Future>(handle: &AsyncHandle, body: F) -> F::Output {
+    struct Unpark(std::thread::Thread);
+    impl Wake for Unpark {
+        fn wake(self: Arc<Self>) {
+            self.0.unpark();
+        }
+    }
+    let waker = Waker::from(Arc::new(Unpark(std::thread::current())));
+    let mut cx = Context::from_waker(&waker);
+    let mut body = std::pin::pin!(body);
+    loop {
+        handle.set_external_waker(&waker);
+        if let Poll::Ready(out) = body.as_mut().poll(&mut cx) {
+            return out;
+        }
+        std::thread::park();
     }
 }
 
@@ -440,8 +471,8 @@ crash_receiver_loop(Rem) ->
 
     // ------------------------------------------------------------------------
     // Part B: `MultiSchedulerPool` — Home 4 (`ThreadHome` + `ThreadTierPool` Ceiling &
-    //         `DrainThreadIdle`) and Home 5 (`with_process` `!Send` + `!'static` Borrow +
-    //         Drop-Kill Unwind Safety)!
+    //         `DrainThreadIdle`) and an external async home (`with_process`: a
+    //         `!Send` + `!'static` body polled on the caller's thread)!
     // ------------------------------------------------------------------------
     {
         let mut pool = MultiSchedulerPool::new(4, Arc::clone(&cs), Arc::clone(&atoms), 32);
@@ -450,15 +481,17 @@ crash_receiver_loop(Rem) ->
         let atom_ping = atoms.intern("ping");
         let atom_pong = atoms.intern("pong");
 
-        // Home 5 (`with_process`): capture BOTH a `!Send` `Rc<RefCell<Vec<i64>>>` AND a
-        // borrowed `!'static` `&mut stack_counter` while acting as a real BEAM `Pid`!
+        // External async home (`with_process`): its body runs on this thread, so it
+        // borrows a `!Send` `Rc<RefCell<Vec<i64>>>` AND a `!'static` `&mut stack_counter`
+        // while acting as a real BEAM `Pid`.
         let local_rc: Rc<RefCell<Vec<i64>>> = Rc::new(RefCell::new(Vec::new()));
         let mut stack_counter: i64 = 10;
 
-        let scoped_pid_observed = pool.with_process(|ctx| {
-            let my_pid = ctx.self_pid();
+        let (scoped_pid_observed, handle) = pool.spawn_external();
+        block_on_external(&handle, async {
+            let my_pid = handle.self_pid();
 
-            // Spawn a `.beam` echo peer targeting `my_pid` (`ScopedProcessCtx`)!
+            // Spawn a `.beam` echo peer targeting the external home's pid.
             let beam_echo = pool.spawn_beam_mfa(
                 "c12_poly_peer",
                 "echo_back_to_pid",
@@ -467,14 +500,13 @@ crash_receiver_loop(Rem) ->
                     DetachedTerm::immediate(RawWord::small(6)),
                 ],
             );
-            ctx.send_encoded(beam_echo, &(RawWord::atom(atom_ping), 7_i64));
+            handle.send(beam_echo, detached(&(RawWord::atom(atom_ping), 7_i64)));
 
-            let reply = ctx
-                .recv_timeout(Duration::from_secs(2))
-                .expect("with_process must receive pong from .beam peer");
-            let rw = reply.materialize_into(&mut ctx.heap);
+            let mut heap = RegionOwner::with_capacity(64, 64);
+            let reply = handle.recv().await;
+            let rw = reply.materialize_into(&mut heap);
             let (tag, from_peer, prod): (RawWord, RawWord, i64) =
-                decode_from_owner(&ctx.heap, rw).unwrap();
+                decode_from_owner(&heap, rw).unwrap();
             assert_eq!(tag, RawWord::atom(atom_pong));
             assert_eq!(from_peer, beam_echo);
             assert_eq!(prod, 42);
@@ -484,7 +516,7 @@ crash_receiver_loop(Rem) ->
             stack_counter += prod;
 
             // Home 4 (`ThreadHome`): spawn dedicated OS thread under `ThreadTierPool(1)`
-            // exchanging `SPACE_DETACHED` messages with `ScopedProcessCtx`!
+            // exchanging `SPACE_DETACHED` messages with the external home.
             let (thread_pid, thread_join, thread_bridge) = pool
                 .spawn_thread(&tier_pool, Duration::from_secs(2), move |tctx| {
                     let msg = tctx
@@ -497,12 +529,10 @@ crash_receiver_loop(Rem) ->
                 })
                 .expect("ThreadTierPool(1) must grant first permit");
 
-            ctx.send_encoded(thread_pid, &234_i64);
-            let thread_ans = ctx
-                .recv_timeout(Duration::from_secs(2))
-                .expect("with_process must receive reply from ThreadHome");
-            let tw = thread_ans.materialize_into(&mut ctx.heap);
-            let tv: i64 = decode_from_owner(&ctx.heap, tw).unwrap();
+            handle.send(thread_pid, detached(&234_i64));
+            let thread_ans = handle.recv().await;
+            let tw = thread_ans.materialize_into(&mut heap);
+            let tv: i64 = decode_from_owner(&heap, tw).unwrap();
             assert_eq!(tv, 1234);
 
             thread_join.join().unwrap();
@@ -519,31 +549,37 @@ crash_receiver_loop(Rem) ->
             );
 
             local_rc.borrow_mut().push(tv);
-            my_pid
         });
+        handle.finish();
 
         assert_eq!(&*local_rc.borrow(), &[42, 1234]);
         assert_eq!(stack_counter, 52);
 
-        // Verify unwind safety of `with_process`: panicking inside `with_process` triggers `Drop`
-        // (`ScopedOutbound::AbortKilled`), terminating the scoped `Pid` with `:killed`!
-        let mut aborted_pid = RawWord::nil();
-        let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            pool.with_process(|ctx| {
-                aborted_pid = ctx.self_pid();
-                panic!("simulated caller unwind inside with_process");
-            });
-        }));
-        assert!(panic_res.is_err());
+        // Killing the actor behind an external body closes it for the caller.
+        let (killed_pid, killed_handle) = pool.spawn_external();
+        assert!(pool.exit_external(
+            killed_pid,
+            DetachedTerm::immediate(RawWord::atom(atoms.intern("kill")))
+        ));
+        block_on_external(
+            &killed_handle,
+            core::future::poll_fn(|_cx| {
+                if killed_handle.is_closed() {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            }),
+        );
 
         assert!(
             pool.wait_until_idle(Duration::from_secs(5)),
-            "pool must drain both normal and unwound with_process actors cleanly"
+            "pool must drain both finished and killed external homes"
         );
         assert!(!pool.dir.is_alive(scoped_pid_observed));
-        assert!(!pool.dir.is_alive(aborted_pid));
+        assert!(!pool.dir.is_alive(killed_pid));
         assert_eq!(
-            pool.completed_record(aborted_pid)
+            pool.completed_record(killed_pid)
                 .unwrap()
                 .exit_reason
                 .as_atom(),
@@ -556,7 +592,7 @@ crash_receiver_loop(Rem) ->
     assert_eq!(
         Processes::live_bytes(),
         baseline_proc_bytes,
-        "MultiSchedulerPool leaked OriginAlloc<Processes> bytes after ThreadHome + with_process"
+        "MultiSchedulerPool leaked OriginAlloc<Processes> bytes after ThreadHome + external home"
     );
 
     let _ = std::fs::remove_dir_all(&scratch_dir);
