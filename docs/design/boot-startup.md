@@ -53,10 +53,10 @@ Their thread-local cache owners flush and destroy the caches on thread exit.
 
 ## Assessment: CLI boot through OTP `init:boot/1`
 
-Status: Proposed, awaiting a decision. The `dreamvm erl` launcher boots the
-pinned OTP's kernel, but does not run OTP's `init` boot code. The preloaded
-`init.beam` answers queries through `init.erl`'s request wrappers. The
-registered `init` process is DREAM's `dreamvm_user_io` relay.
+Status: Accepted; the cutover follows the order below. The `dreamvm erl`
+launcher boots the pinned OTP's kernel, but does not run OTP's `init` boot
+code. The preloaded `init.beam` answers queries through `init.erl`'s request
+wrappers. The registered `init` process is DREAM's `dreamvm_user_io` relay.
 
 ### What the CLI does today
 
