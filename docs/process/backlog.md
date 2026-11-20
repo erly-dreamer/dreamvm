@@ -69,27 +69,11 @@ instrumentation in the executors. The ignored `planned_*` tests in
 `dream_erl_debugger_diff`, `dream_code_get_debug_info_diff`, and
 `dream_debugger_inspection_diff` are the acceptance tests.
 
-### Record off-heap message queue data and spawn with more than 255 arguments
+### Record off-heap message queue data
 
-- `process_flag(message_queue_data, off_heap)` is not recorded and
-  `process_info(Pid, message_queue_data)` raises `badarg`
-  (`off_heap_mailbox_matches_pinned_otp`, ignored as known-red).
-- `spawn/3,4`, `spawn_link`, `spawn_monitor` and `spawn_opt` with an argument
-  list longer than OTP's `MAX_ARG` (255) raise `badarg`. OTP creates the
-  process, which then exits with `undef` because no function has that arity.
-  `erlang:apply/2,3` already matches OTP (`undef`, `badarity`, or
-  `system_limit` from 1023 arguments).
-
-### Make process tracing deliver events, then trace to ports and sessions
-
-`erlang:trace(Pid, true, [send, 'receive', {tracer, Tracer}])` emits no
-`send`, `receive` or `procs` events on the core runtime even with a pid tracer,
-and a `trace` flag set on another process only takes effect when that process
-next runs. `trace:session_create/3` is undefined, so `dbg:tracer(port, _)`
-crashes. Writing a trace message to a tracer port is wired
-(`KernelTurnEvent::TraceDeliver` encodes the message and writes it to the port),
-and `trace_ip_drv` matches the pinned driver, but the two ignored tests in
-`dream_trace_ip_drv_diff` stay red until tracing itself works.
+`process_flag(message_queue_data, off_heap)` is not recorded and
+`process_info(Pid, message_queue_data)` raises `badarg`
+(`off_heap_mailbox_matches_pinned_otp`, ignored as known-red).
 
 ### Fix port tracing and spawn driver names
 

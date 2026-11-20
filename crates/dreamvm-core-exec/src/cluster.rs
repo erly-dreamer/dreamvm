@@ -2231,15 +2231,6 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
                     RawWord::atom(ATOM_BADARG),
                 )));
             };
-            if raw_args.len() > MAX_ARG {
-                return Some(Err(raise_beam_error(
-                    env,
-                    pc,
-                    reds,
-                    ATOM_ERROR,
-                    RawWord::atom(ATOM_BADARG),
-                )));
-            }
             let Some((target_sched, child_pid, slot_idx)) = kctx.dir.try_reserve_pid_round_robin()
             else {
                 return Some(Err(raise_process_table_full(env, kctx, pc, reds)));
@@ -2633,9 +2624,6 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
             ) else {
                 return Some(Ok(RawWord::atom(ATOM_BADARG)));
             };
-            if raw_args.len() > MAX_ARG {
-                return Some(Ok(RawWord::atom(ATOM_BADARG)));
-            }
             let badopt = atoms.intern("badopt");
             let mut do_link = false;
             let mut do_mon = false;
@@ -3866,15 +3854,6 @@ fn spawn_mfa_with_opts(
             RawWord::atom(ATOM_BADARG),
         ));
     };
-    if raw_args.len() > MAX_ARG {
-        return Err(raise_beam_error(
-            env,
-            pc,
-            reds,
-            ATOM_ERROR,
-            RawWord::atom(ATOM_BADARG),
-        ));
-    }
     let Some((target_sched, child_pid, slot_idx)) = reserve_spawn_pid(kctx.dir, &mem_opts) else {
         return Err(raise_process_table_full(env, kctx, pc, reds));
     };
@@ -5009,18 +4988,82 @@ impl SchedulerShard {
         }
     }
 
+    /// A BEAM child entering `module` at `entry_pc` with `args` in `X0..`.
+    fn new_spawned_beam_actor(
+        &self,
+        req: &PendingSpawn,
+        module: Arc<CodeModule>,
+        active_mod_id: u32,
+        entry_pc: u32,
+        args: &[DetachedTerm],
+    ) -> Actor {
+        let mut actor = Actor::new_beam(req.pid, module, req.young_cap, req.old_cap);
+        actor.exec.heap.lit = self.code_server.global_literals().clone();
+        if let ExecutionHome::Beam(beam) = &mut actor.exec.home {
+            beam.active_mod_id = active_mod_id;
+        }
+        actor.hot.pc = entry_pc;
+        actor.reserve_x_regs(args.len());
+        for (i, det) in args.iter().enumerate() {
+            let w = det.materialize_into(&mut actor.exec.heap);
+            actor.set_reg(i, w);
+        }
+        actor.hot.young_top = actor.exec.heap.young_used() as u32;
+        actor.hot.young_limit = actor.exec.heap.young_capacity() as u32;
+        actor
+    }
+
+    /// A BEAM child that runs `erlang:apply(M, F, Args)`, as every OTP spawn does.
+    fn new_spawned_apply_actor(
+        &self,
+        req: &PendingSpawn,
+        mod_atom: u32,
+        fun_atom: u32,
+        args: &[DetachedTerm],
+    ) -> Actor {
+        let apply = Arc::new(CodeModule::new_ext_call_trampoline(
+            dreamvm_core_word::ATOM_ERLANG,
+            self.atoms.intern("apply"),
+            3,
+        ));
+        let mut actor = self.new_spawned_beam_actor(req, apply, u32::MAX, 0, &[]);
+        let heap = &mut actor.exec.heap;
+        let words: Vec<RawWord> = args.iter().map(|d| d.materialize_into(heap)).collect();
+        // Reserve the cons cells up front so the list is built in place on the young heap.
+        let need = heap.young_top + 2 * words.len();
+        if heap.young.len() < need {
+            heap.young.resize(need, RawWord(0));
+        }
+        let list = heap
+            .with_heap_mut(|h| {
+                words
+                    .iter()
+                    .rev()
+                    .fold(RawWord::nil(), |tail, &head| h.alloc_cons(head, tail))
+            })
+            .and_then(|(list, overflow)| overflow.is_none().then_some(list))
+            .unwrap_or(RawWord::nil());
+        actor.set_reg(0, RawWord::atom(mod_atom));
+        actor.set_reg(1, RawWord::atom(fun_atom));
+        actor.set_reg(2, list);
+        actor.hot.young_top = actor.exec.heap.young_used() as u32;
+        actor.hot.young_limit = actor.exec.heap.young_capacity() as u32;
+        actor
+    }
+
     fn instantiate_spawn(&mut self, req: PendingSpawn) {
         if let SpawnTarget::BeamMfa {
             mod_atom,
             fun_atom,
             args,
         } = &req.target
+            && let Ok(arity) = u8::try_from(args.len())
             && !crate::beam_ops::is_native_bif_mfa_with_cs(
                 Some(&self.atoms),
                 Some(&self.code_server),
                 *mod_atom,
                 *fun_atom,
-                args.len() as u8,
+                arity,
             )
             && (self.code_server.has_autoload_candidate(*mod_atom)
                 || (self.code_server.get_active(*mod_atom).is_none()
@@ -5063,58 +5106,35 @@ impl SchedulerShard {
             SpawnTarget::BeamMfa {
                 mod_atom,
                 fun_atom,
-                args,
+                ref args,
             } => {
-                if crate::beam_ops::is_native_bif_mfa_with_cs(
-                    Some(&self.atoms),
-                    Some(&self.code_server),
-                    mod_atom,
-                    fun_atom,
-                    args.len() as u8,
-                ) {
-                    let tramp = Arc::new(CodeModule::new_ext_call_trampoline(
+                let arity = u8::try_from(args.len()).ok();
+                if let Some(arity) = arity
+                    && crate::beam_ops::is_native_bif_mfa_with_cs(
+                        Some(&self.atoms),
+                        Some(&self.code_server),
                         mod_atom,
                         fun_atom,
-                        args.len() as u8,
+                        arity,
+                    )
+                {
+                    let tramp = Arc::new(CodeModule::new_ext_call_trampoline(
+                        mod_atom, fun_atom, arity,
                     ));
-                    let mut actor = Actor::new_beam(req.pid, tramp, req.young_cap, req.old_cap);
-                    actor.exec.heap.lit = self.code_server.global_literals().clone();
-                    if let ExecutionHome::Beam(beam) = &mut actor.exec.home {
-                        beam.active_mod_id = u32::MAX;
-                    }
-                    actor.hot.pc = 0;
-                    actor.reserve_x_regs(args.len());
-                    for (i, det) in args.iter().enumerate() {
-                        let w = det.materialize_into(&mut actor.exec.heap);
-                        actor.set_reg(i, w);
-                    }
-                    actor.hot.young_top = actor.exec.heap.young_used() as u32;
-                    actor.hot.young_limit = actor.exec.heap.young_capacity() as u32;
-                    Ok(actor)
-                } else if let Some((mod_id, entry_pc)) =
-                    self.code_server
-                        .resolve_export(mod_atom, fun_atom, args.len() as u8)
+                    Ok(self.new_spawned_beam_actor(&req, tramp, u32::MAX, 0, args))
+                } else if let Some(arity) = arity
+                    && let Some((mod_id, entry_pc)) =
+                        self.code_server.resolve_export(mod_atom, fun_atom, arity)
                     && let Some(mod_arc) = self.code_server.get_arc_by_id(mod_id)
                 {
-                    let mut actor =
-                        Actor::new_beam(req.pid, Arc::clone(mod_arc), req.young_cap, req.old_cap);
-                    actor.exec.heap.lit = self.code_server.global_literals().clone();
-                    if let ExecutionHome::Beam(beam) = &mut actor.exec.home {
-                        beam.active_mod_id = mod_id;
-                    }
-                    actor.hot.pc = entry_pc;
-                    actor.reserve_x_regs(args.len());
-                    for (i, det) in args.iter().enumerate() {
-                        let w = det.materialize_into(&mut actor.exec.heap);
-                        actor.set_reg(i, w);
-                    }
-                    actor.hot.young_top = actor.exec.heap.young_used() as u32;
-                    actor.hot.young_limit = actor.exec.heap.young_capacity() as u32;
-                    Ok(actor)
+                    let module = Arc::clone(mod_arc);
+                    Ok(self.new_spawned_beam_actor(&req, module, mod_id, entry_pc, args))
                 } else {
-                    Err(DetachedTerm::immediate(RawWord::atom(
-                        dreamvm_core_word::ATOM_UNDEF,
-                    )))
+                    // OTP's child runs `erlang:apply(M, F, Args)` (`erl_create_process` in
+                    // `erl_process.c` starts it at `beam_run_process`). With no such function,
+                    // or more arguments than any function takes, `apply/3` exits the child
+                    // with `undef`, or `system_limit` for a list too long for the registers.
+                    Ok(self.new_spawned_apply_actor(&req, mod_atom, fun_atom, args))
                 }
             }
             SpawnTarget::BeamClosure { fun, args } => {
