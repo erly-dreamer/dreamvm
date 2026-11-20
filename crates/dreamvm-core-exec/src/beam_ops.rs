@@ -10294,15 +10294,9 @@ fn try_eval_host_boot_bif(
             Some(Ok(RawWord::atom(a)))
         }
         ("code", "ensure_loaded", 1) => {
-            let Some(m_atom) = env.regs[0].as_atom() else {
-                return Some(Err(raise_beam_error(
-                    env,
-                    pc,
-                    *reds,
-                    ATOM_ERROR,
-                    RawWord::atom(ATOM_BADARG),
-                )));
-            };
+            // A non-atom falls through to `code.erl`, whose `is_atom/1` guard owns the
+            // `function_clause` and its frame.
+            let m_atom = env.regs[0].as_atom()?;
             if m_atom == env.module.name_atom || cs.get_active(m_atom).is_some() {
                 let mod_tag = RawWord::atom(atoms.intern("module"));
                 return Some(Ok(alloc_tuple_gc(env, &[mod_tag, RawWord::atom(m_atom)])));
