@@ -1165,7 +1165,9 @@ fn impl_erlang_display_string_2<'call>(
     call.return_atom_str("true")
 }
 
-fn compute_memory_pairs() -> [(&'static str, u64); 10] {
+/// The `erlang:memory/0` items in OTP's order, also printed by the break
+/// menu's `(i)nfo`.
+pub fn compute_memory_pairs() -> [(&'static str, u64); 10] {
     let procs = Processes::live_bytes() as u64;
     let bin = Binary::live_bytes() as u64;
     let code = Code::live_bytes() as u64;

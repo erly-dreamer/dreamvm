@@ -219,9 +219,10 @@ fn do_break(state: &BreakState) {
                 print(&db_info(&state.vm));
                 return;
             }
-            // `info` (erts_memory, atom/module/export/register tables, the
-            // allocators) needs VM-wide tables the break thread cannot read.
-            b'i' => return,
+            b'i' => {
+                print(&info(&state.vm));
+                return;
+            }
             b'l' => {
                 print(&loaded(&state.vm));
                 return;
@@ -459,5 +460,30 @@ fn port_info(vm: &BreakVm) -> String {
             let _ = writeln!(out, "Links: {}", links.join(","));
         }
     }
+    out
+}
+
+/// `break.c::info`, from the counters DREAM keeps: `erts_memory`'s items as
+/// `erlang:memory/0` reports them, and the atom and module tables' limit and
+/// entries. The hash-table statistics, the export, register, fun, node and
+/// distribution tables, and the allocator sections have no reader here.
+fn info(vm: &BreakVm) -> String {
+    let mut out = String::from("=memory\n");
+    for (item, bytes) in dreamvm_bif_erlang::core_bifs::compute_memory_pairs() {
+        if item != "maximum" {
+            let _ = writeln!(out, "{item}: {bytes}");
+        }
+    }
+    let _ = write!(
+        out,
+        "=index_table:atom_tab\nlimit: {}\nentries: {}\n",
+        vm.atoms.limit().reported(),
+        vm.atoms.count()
+    );
+    let _ = write!(
+        out,
+        "=index_table:module_code\nentries: {}\n",
+        vm.code.current().loaded_module_atoms().len()
+    );
     out
 }

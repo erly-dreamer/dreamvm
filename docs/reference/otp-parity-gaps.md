@@ -83,6 +83,14 @@ flagged inside a row is tracked in `backlog.md`.
 
 ### ADDRESS: parity gaps to close
 
+- **Break menu `(i)nfo` sections.** `break.c::info` prints `erts_memory`,
+  then hash- and index-table statistics for the atom, module and export
+  tables, the register, fun, node and distribution tables, and the
+  allocator areas. DREAM prints the `=memory` block (the same values as
+  `erlang:memory/0`) and the atom and module tables' `limit` and `entries`;
+  the hash-table statistics, index `size`, and the remaining tables and
+  allocator sections need readers the VM does not expose.
+
 - **`os:set_signal/2` error_info cause.** An invalid option raises `badarg`,
   but the error_info lacks OTP's `cause => badopt`
   (`erl_bif_os.c::os_set_signal_2`), so `erl_kernel_errors` explains the
@@ -126,17 +134,14 @@ each row; where one already exists it is named.
 
 | Functions | State needed | Existing differential |
 |---|---|---|
-| `external_size/1,2`, `term_to_iovec/1,2` | the encoder that `term_to_binary` uses with the VM's node identity | `dream_external_size_diff`, `dream_local_ext_diff` |
-| `system_flag/2` for `microstate_accounting`, `trace_control_word`, and `internal_cpu_topology` | microstate accounting, the trace control word, and CPU topology updates | `dream_system_flag_surface_diff` covers the other flags |
-| `trace_delivered/1`, `system_monitor/0,2`, `system_profile/0,2` | the trace and system-monitor machinery | `dream_trace_observability_diff`, `dream_intercept_send_trace_diff` |
-| `get_keys/0,1` | the calling process's dictionary | |
-| `link/2`, `exit/3`, `exit_signal/2,3` | process signals with options | `dream_self_exit_signal_diff` |
-| `suspend_process/1,2`, `resume_process/1`, `process_display/2` | process suspension and stack inspection | `dream_pending_spawn_suspend_diff` |
-| `call_on_load_function/1` | the code server's pending `on_load` state | |
-| `setnode/2` | the node identity and distribution entry | `dream_node_introspection_diff` |
-| `list_to_port/1` | the local node creation that ports carry | |
-| `port_get_data/1`, `port_set_data/2` | per-port data in the port host | |
-| `match_spec_test/3` | the ETS and trace match-spec compilers with OTP's warning and error text | `dream_ets_match_spec_nesting_diff` |
+| `term_to_iovec/1,2` segmentation | OTP also returns a binary of 64 bytes or more, when byte-aligned, as its own segment that shares the source's backing; DREAM returns one segment holding the whole encoding. The concatenation is identical. The scattered `local` hash differs from the flat one in OTP only | `dream_local_ext_diff` (its segment-size rows) |
+| `system_flag/2` for `microstate_accounting` and `trace_control_word` | microstate accounting and the trace control word | `dream_system_flag_surface_diff` covers the other flags |
+| `match_spec_test/3` | the ETS and trace match-spec linter with OTP's warning and error text, and the trace-spec runner | `dream_ets_match_spec_nesting_diff` |
+
+`list_to_port/1` and `list_to_ref/1` accept the strings that `port_to_list/1`
+and `ref_to_list/1` print for this node: channel `0`, a port number below
+`2^32`, and the reference parts `ref_to_list/1` prints (28, 18 and 18 bits). OTP also accepts larger numbers
+and other channels' external identifiers.
 
 The sweep also lists missing `erts_internal` exports that no OTP module
 imports (`counters_*`, `ets_raw_*`, `term_type/1`, `term_to_string/1,2`, and
