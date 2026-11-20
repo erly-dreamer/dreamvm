@@ -281,13 +281,10 @@ pub struct CoreSpawnOpts {
     pub link: bool,
     /// Establish an initial monitor (`monitor`).
     pub monitor: bool,
-    /// Requested scheduling priority atom (`low | normal | high | max`).
-    pub priority_atom: Option<u32>,
-    /// Requested `max_heap_size` ceiling.
-    pub max_heap_size: Option<u64>,
-    /// Requested `{scheduler, N}`; the receiving VM checks it against its scheduler count.
+    /// `{scheduler, N}`; the receiver refuses `N` above its scheduler count with `badopt`.
     pub scheduler: Option<i64>,
-    /// Improper list tail or unrecognized option -> answer `badopt` per `erts_parse_spawn_opts`.
+    /// Improper list tail or an option outside OTP's accepted set -> answer `badopt`
+    /// (`erts_parse_spawn_opts`).
     pub badopt: bool,
 }
 
@@ -2358,7 +2355,7 @@ impl CoreDistPeer {
                     .as_small()
                     .and_then(|v| u8::try_from(v).ok())
                     .ok_or(CoreDistErr::InvalidControlTuple("MFA arity"))?;
-                let opts = parse_spawn_opts_iter(&slab, opts_w, self.atoms_id);
+                let opts = parse_spawn_opts_iter(&slab, opts_w, atoms);
                 let arg_w = payload_word.ok_or(CoreDistErr::InvalidControlTuple(
                     "missing DOP_SPAWN_REQUEST arg list",
                 ))?;
@@ -3103,66 +3100,176 @@ fn read_external_ref(slab: &DetachedEtfSlab, word: RawWord) -> Result<RemoteWire
     })
 }
 
+/// The receiver's option check, `erts_parse_spawn_opts/4` called with no reply tag and
+/// `message_opt = 0` (`erl_process.c:12222`, from `dist.c:2930`).
+///
+/// OTP accepts exactly the options below, so `{reply, _}`, `{reply_tag, _}` and anything
+/// unknown answer `badopt`. An improper list is `badopt` too: the parser returns `1` there,
+/// and the `opts_error > 1` guard that would drop the connection never fires.
 fn parse_spawn_opts_iter(
     slab: &DetachedEtfSlab,
     mut cur: RawWord,
-    atoms: CoreDistAtoms,
+    atoms: &AtomTable,
 ) -> CoreSpawnOpts {
     let mut opts = CoreSpawnOpts::default();
+    let name = |w: RawWord| w.as_atom().and_then(|a| atoms.resolve(a));
+    let non_negative_small = |w: RawWord| w.as_small().filter(|&n| n >= 0);
+    let mut min_heap_size = OTP_MIN_HEAP_SIZE;
+    let mut max_heap_size = 0u64;
     while cur.tag() == TAG_CONS {
         let idx = cur.ptr_index();
-        let Some(head) = slab.words.get(idx).copied() else {
+        let (Some(head), Some(tail)) = (
+            slab.words.get(idx).copied(),
+            slab.words.get(idx + 1).copied(),
+        ) else {
             opts.badopt = true;
             return opts;
         };
-        let Some(tail) = slab.words.get(idx + 1).copied() else {
-            opts.badopt = true;
-            return opts;
-        };
-        if let Some(a) = head.as_atom() {
-            if a == atoms.link {
-                opts.link = true;
-            } else if a == atoms.monitor {
-                opts.monitor = true;
-            } else {
-                opts.badopt = true;
-            }
-        } else if let Some(elems) = read_slab_tuple_elems(slab, head)
-            && elems.len() == 2
-            && let Some(key) = elems[0].as_atom()
-        {
-            if key == atoms.priority {
-                if let Some(p) = elems[1].as_atom()
-                    && (p == atoms.low || p == atoms.normal || p == atoms.high || p == atoms.max)
-                {
-                    opts.priority_atom = Some(p);
-                } else {
-                    opts.badopt = true;
-                }
-            } else if key == atoms.scheduler {
-                if let Some(n) = elems[1].as_small() {
-                    opts.scheduler = Some(n);
-                } else {
-                    opts.badopt = true;
-                }
-            } else if key == atoms.max_heap_size {
-                if let Some(sz) = read_slab_u64(slab, elems[1]) {
-                    opts.max_heap_size = Some(sz);
-                } else {
-                    opts.badopt = true;
-                }
-            } else {
-                opts.badopt = true;
-            }
-        } else {
-            opts.badopt = true;
-        }
         cur = tail;
+        if head.is_atom() {
+            match name(head).as_deref() {
+                Some("link") => opts.link = true,
+                Some("monitor") => opts.monitor = true,
+                _ => opts.badopt = true,
+            }
+            continue;
+        }
+        let Some(&[key, val]) = read_slab_tuple_elems(slab, head) else {
+            opts.badopt = true;
+            continue;
+        };
+        let valid = match name(key).as_deref() {
+            Some("priority") => matches!(
+                name(val).as_deref(),
+                Some("low" | "normal" | "high" | "max")
+            ),
+            Some("async_dist") => matches!(name(val).as_deref(), Some("true" | "false")),
+            Some("message_queue_data") => {
+                matches!(name(val).as_deref(), Some("on_heap" | "off_heap"))
+            }
+            Some("min_heap_size") if val.as_small().is_some() => non_negative_small(val)
+                .is_some_and(|n| {
+                    min_heap_size = next_otp_heap_size(n as u64);
+                    true
+                }),
+            Some("max_heap_size") => read_max_heap_size(slab, val, &name).is_some_and(|n| {
+                max_heap_size = n;
+                true
+            }),
+            Some("min_bin_vheap_size" | "fullsweep_after") if val.as_small().is_some() => {
+                non_negative_small(val).is_some()
+            }
+            Some("scheduler") if val.as_small().is_some() => {
+                opts.scheduler = val.as_small();
+                true
+            }
+            Some("link") => slab_list_elems(slab, val).is_some_and(|items| {
+                items
+                    .iter()
+                    .all(|&w| name(w).as_deref() == Some("priority"))
+            }),
+            Some("monitor") => {
+                let valid = slab_list_elems(slab, val)
+                    .is_some_and(|items| items.iter().all(|&w| monitor_opt_valid(slab, w, &name)));
+                if valid {
+                    opts.monitor = true;
+                }
+                valid
+            }
+            _ => false,
+        };
+        if !valid {
+            opts.badopt = true;
+        } else if name(key).as_deref() == Some("link") {
+            opts.link = true;
+        }
     }
-    if cur != RawWord::NIL {
+    if cur != RawWord::NIL || (max_heap_size != 0 && max_heap_size < min_heap_size) {
         opts.badopt = true;
     }
     opts
+}
+
+/// OTP's minimum heap size in words (`H_MIN_SIZE`, the default `min_heap_size`).
+const OTP_MIN_HEAP_SIZE: u64 = 233;
+
+/// `erts_next_heap_size/2`: the first entry of OTP's heap-size sequence that holds `needed`.
+fn next_otp_heap_size(needed: u64) -> u64 {
+    let (mut prev, mut cur) = (142u64, OTP_MIN_HEAP_SIZE);
+    while cur < needed {
+        let Some(next) = prev.checked_add(cur).and_then(|s| s.checked_add(1)) else {
+            return needed;
+        };
+        (prev, cur) = (cur, next);
+    }
+    cur
+}
+
+/// `erts_max_heap_size/3` (`erl_gc.c:3794`): a non-negative size, or a map with a mandatory
+/// `size` and optional boolean `kill`, `error_logger` and `include_shared_binaries`.
+fn read_max_heap_size(
+    slab: &DetachedEtfSlab,
+    val: RawWord,
+    name: &impl Fn(RawWord) -> Option<String>,
+) -> Option<u64> {
+    if let Some(n) = val.as_small() {
+        return u64::try_from(n).ok();
+    }
+    let is_map = val.tag() == TAG_BOXED
+        && slab.words.get(val.ptr_index()).is_some_and(|h| {
+            let sub = h.0 & HDR_SUBTAG_MASK;
+            sub == dreamvm_core_word::HDR_FLATMAP || sub == dreamvm_core_word::HDR_HAMT_NODE
+        });
+    if !is_map {
+        return None;
+    }
+    let read = slab.as_turn_read();
+    let mut size = None;
+    for (k, v) in dreamvm_core_heap::term_cmp::collect_map_pairs(&read, val) {
+        match name(k).as_deref() {
+            Some("size") => size = Some(u64::try_from(v.as_small()?).ok()?),
+            Some("kill" | "error_logger" | "include_shared_binaries") => {
+                if !matches!(name(v).as_deref(), Some("true" | "false")) {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+    }
+    size
+}
+
+/// One element of `erts_monitor_opts/2` (`bif.c:697`).
+fn monitor_opt_valid(
+    slab: &DetachedEtfSlab,
+    w: RawWord,
+    name: &impl Fn(RawWord) -> Option<String>,
+) -> bool {
+    if name(w).as_deref() == Some("priority") {
+        return true;
+    }
+    let Some(&[key, val]) = read_slab_tuple_elems(slab, w) else {
+        return false;
+    };
+    match name(key).as_deref() {
+        Some("alias") => matches!(
+            name(val).as_deref(),
+            Some("explicit_unalias" | "demonitor" | "reply_demonitor")
+        ),
+        Some("tag") => true,
+        _ => false,
+    }
+}
+
+/// The elements of a proper list in `slab`, or `None` for an improper one.
+fn slab_list_elems(slab: &DetachedEtfSlab, mut cur: RawWord) -> Option<Vec<RawWord>> {
+    let mut out = Vec::new();
+    while cur.tag() == TAG_CONS {
+        let idx = cur.ptr_index();
+        out.push(*slab.words.get(idx)?);
+        cur = *slab.words.get(idx + 1)?;
+    }
+    (cur == RawWord::NIL).then_some(out)
 }
 
 fn parse_seq_token(slab: &DetachedEtfSlab, tok_word: RawWord) -> Option<DetachedSeqTraceToken> {

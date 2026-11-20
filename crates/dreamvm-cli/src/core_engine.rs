@@ -1236,85 +1236,103 @@ impl CoreSubsystemHooks for CoreNodeSubsystemHooks {
         };
         let raw_opts = unpack_proper_list_owner(heap, opts_list_word).ok_or(ATOM_BADARG)?;
 
-        let badopt = if is_spawn_opt {
-            ATOM_BADARG
-        } else {
-            atoms.intern("badopt")
-        };
+        // OTP's sender (`erts_internal_dist_spawn_request_4`, `dist.c:5826`) intercepts only
+        // `{reply_tag, _}`, `{reply, _}`, `{monitor, _}` and `{link, _}`, and forwards every
+        // other option VERBATIM: the receiver alone decides what it accepts. The intercepted
+        // tuples are dropped from the wire list, `{monitor, _}` / `{link, _}` reappear as the
+        // bare atoms at its head (`[link, monitor | Rest]`), and an invalid value answers a
+        // local `badopt` spawn reply for `spawn_request` (`badarg` for `spawn_opt`).
         let mut mon_opt = false;
         let mut reply_mode = OutboundSpawnReplyMode::Yes;
         let mut reply_tag_det: Option<DetachedTerm> = None;
         let mut monitor_tag_det: Option<DetachedTerm> = None;
-        let mut wire_opts_words: Vec<RawWord> = Vec::with_capacity(raw_opts.len());
+        let mut add_link = false;
+        let mut add_monitor = false;
+        let mut forwarded: Vec<RawWord> = Vec::with_capacity(raw_opts.len());
+        let mut invalid_value = false;
 
         for opt in raw_opts {
             if let Some(a_id) = opt.as_atom() {
-                match atoms.resolve(a_id).as_deref() {
-                    Some("link") => wire_opts_words.push(opt),
-                    Some("monitor") => {
-                        mon_opt = true;
-                        wire_opts_words.push(opt);
-                    }
-                    _ => return Err(badopt),
+                if atoms.resolve(a_id).as_deref() == Some("monitor") {
+                    mon_opt = true;
                 }
+                forwarded.push(opt);
                 continue;
             }
-            let kv = heap
+            let Some((key, value)) = heap
                 .with_turn_read(opt, |read, bw| {
                     if read.tuple_arity(bw)? != 2 {
                         return None;
                     }
                     Some((
-                        read.tuple_element_1based(bw, 1)?.as_atom()?,
+                        read.tuple_element_1based(bw, 1)?.raw(),
                         read.tuple_element_1based(bw, 2)?.raw(),
                     ))
                 })
                 .flatten()
-                .ok_or(badopt)?;
-            match atoms.resolve(kv.0).as_deref() {
+            else {
+                forwarded.push(opt);
+                continue;
+            };
+            match key.as_atom().and_then(|a| atoms.resolve(a)).as_deref() {
+                Some("reply_tag") => {
+                    if is_spawn_opt {
+                        return Err(ATOM_BADARG);
+                    }
+                    reply_tag_det = Some(DetachedTerm::from_owner(heap, value));
+                }
                 Some("reply") => {
-                    reply_mode = match kv.1.as_atom().and_then(|a| atoms.resolve(a)).as_deref() {
+                    reply_mode = match value.as_atom().and_then(|a| atoms.resolve(a)).as_deref() {
                         Some("yes") => OutboundSpawnReplyMode::Yes,
                         Some("no") => OutboundSpawnReplyMode::No,
                         Some("error_only") => OutboundSpawnReplyMode::ErrorOnly,
                         Some("success_only") => OutboundSpawnReplyMode::SuccessOnly,
-                        _ => return Err(badopt),
-                    };
-                }
-                Some("reply_tag") => {
-                    reply_tag_det = Some(DetachedTerm::from_owner(heap, kv.1));
-                }
-                Some("monitor") => {
-                    let sub_opts = unpack_proper_list_owner(heap, kv.1).ok_or(badopt)?;
-                    for sopt in sub_opts {
-                        if let Some((sk, sv)) = heap
-                            .with_turn_read(sopt, |read, bw| {
-                                if read.tuple_arity(bw)? != 2 {
-                                    return None;
-                                }
-                                Some((
-                                    read.tuple_element_1based(bw, 1)?.as_atom()?,
-                                    read.tuple_element_1based(bw, 2)?.raw(),
-                                ))
-                            })
-                            .flatten()
-                            && atoms.resolve(sk).as_deref() == Some("tag")
-                        {
-                            monitor_tag_det = Some(DetachedTerm::from_owner(heap, sv));
+                        _ if is_spawn_opt => return Err(ATOM_BADARG),
+                        _ => {
+                            invalid_value = true;
+                            break;
                         }
+                    };
+                    if is_spawn_opt {
+                        return Err(ATOM_BADARG);
                     }
-                    mon_opt = true;
-                    wire_opts_words.push(RawWord::atom(atoms.intern("monitor")));
                 }
-                Some(
-                    "priority" | "fullsweep_after" | "min_heap_size" | "min_bin_vheap_size"
-                    | "max_heap_size" | "message_queue_data",
-                ) => {
-                    wire_opts_words.push(opt);
+                Some("monitor") => match parse_monitor_opts(heap, atoms, value) {
+                    Some(tag) => {
+                        if tag.is_some() {
+                            monitor_tag_det = tag;
+                        }
+                        mon_opt = true;
+                        add_monitor = true;
+                    }
+                    None if is_spawn_opt => return Err(ATOM_BADARG),
+                    None => {
+                        invalid_value = true;
+                        break;
+                    }
+                },
+                Some("link") => {
+                    if !link_opts_valid(heap, atoms, value) {
+                        if is_spawn_opt {
+                            return Err(ATOM_BADARG);
+                        }
+                        invalid_value = true;
+                        break;
+                    }
+                    add_link = true;
                 }
-                _ => return Err(badopt),
+                _ => forwarded.push(opt),
             }
         }
+
+        let mut wire_opts_words: Vec<RawWord> = Vec::with_capacity(forwarded.len() + 2);
+        if add_link {
+            wire_opts_words.push(RawWord::atom(atoms.intern("link")));
+        }
+        if add_monitor {
+            wire_opts_words.push(RawWord::atom(atoms.intern("monitor")));
+        }
+        wire_opts_words.extend(forwarded);
 
         let req_ref_id = alloc_kernel_ref_id();
         let args_det = DetachedTerm::from_owner(heap, arg_list_word);
@@ -1360,6 +1378,10 @@ impl CoreSubsystemHooks for CoreNodeSubsystemHooks {
             }
         };
 
+        if invalid_value {
+            send_error_reply(atoms.intern("badopt"));
+            return Ok((req_ref_id, mon_opt));
+        }
         let noconn = atoms.intern("noconnection");
         let Some(node) = self.node() else {
             send_error_reply(noconn);
@@ -1398,6 +1420,56 @@ impl CoreSubsystemHooks for CoreNodeSubsystemHooks {
         }
         Ok((req_ref_id, mon_opt))
     }
+}
+
+/// `erts_monitor_opts/2` (`bif.c:697`): `Some(tag)` for a valid `{monitor, Opts}` list,
+/// `None` when OTP answers `~0`.
+fn parse_monitor_opts(
+    heap: &mut RegionOwner,
+    atoms: &AtomTable,
+    opts: RawWord,
+) -> Option<Option<DetachedTerm>> {
+    let items = unpack_proper_list_owner(heap, opts)?;
+    let mut tag = None;
+    for item in items {
+        if item.as_atom().and_then(|a| atoms.resolve(a)).as_deref() == Some("priority") {
+            continue;
+        }
+        let (key, value) = heap
+            .with_turn_read(item, |read, bw| {
+                if read.tuple_arity(bw)? != 2 {
+                    return None;
+                }
+                Some((
+                    read.tuple_element_1based(bw, 1)?.raw(),
+                    read.tuple_element_1based(bw, 2)?.raw(),
+                ))
+            })
+            .flatten()?;
+        match key.as_atom().and_then(|a| atoms.resolve(a)).as_deref() {
+            Some("alias") => {
+                let mode = value.as_atom().and_then(|a| atoms.resolve(a));
+                if !matches!(
+                    mode.as_deref(),
+                    Some("explicit_unalias" | "demonitor" | "reply_demonitor")
+                ) {
+                    return None;
+                }
+            }
+            Some("tag") => tag = Some(DetachedTerm::from_owner(heap, value)),
+            _ => return None,
+        }
+    }
+    Some(tag)
+}
+
+/// `erts_link_opts/2` (`bif.c:670`): a proper list of `priority` atoms.
+fn link_opts_valid(heap: &mut RegionOwner, atoms: &AtomTable, opts: RawWord) -> bool {
+    unpack_proper_list_owner(heap, opts).is_some_and(|items| {
+        items
+            .iter()
+            .all(|w| w.as_atom().and_then(|a| atoms.resolve(a)).as_deref() == Some("priority"))
+    })
 }
 
 /// Executes `dreamvm run` on [`CoreVm`].

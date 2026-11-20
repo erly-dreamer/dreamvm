@@ -3692,6 +3692,23 @@ fn handle_inbound_beam_spawn_request(
     opts: dreamvm_distribution::core_dist::CoreSpawnOpts,
     arg_list: &DetachedTerm,
 ) {
+    // `erts_parse_spawn_opts` refuses before any process exists (`dist.c:2930`), and its
+    // `{scheduler, N}` bound is this node's scheduler count (`erl_process.c:12361`).
+    let scheduler_out_of_range = opts
+        .scheduler
+        .is_some_and(|n| n < 0 || n > shared.dir.num_schedulers() as i64);
+    if opts.badopt || scheduler_out_of_range {
+        let _ = core_peer.send_dop_spawn_reply(
+            request_ref,
+            from_slot,
+            from_id_serial,
+            0,
+            Err(shared.atoms.intern("badopt")),
+            &shared.atoms,
+            &shared.nodes,
+        );
+        return;
+    }
     let mut owner = dreamvm_core_heap::region::RegionOwner::with_capacity(256, 64);
     let list_w = arg_list.materialize_into(&mut owner);
     let raw_elems: Option<Vec<RawWord>> = owner
