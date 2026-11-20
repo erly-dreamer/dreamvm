@@ -71,24 +71,27 @@ fn assert_caught(result: selected_value::VmRunValue, expected_class: &str, expec
 #[test]
 fn cross_module_apply_propagates_error_to_try_catch() {
     let mut vm = load_pair();
-    let result = selected_value::run_etf(&mut vm, "cross_module_try_caller", "catch_apply_error", &[])
-        .expect("call returns normally");
+    let result =
+        selected_value::run_etf(&mut vm, "cross_module_try_caller", "catch_apply_error", &[])
+            .expect("call returns normally");
     assert_caught(result, "error", "boom");
 }
 
 #[test]
 fn cross_module_apply_propagates_throw_to_try_catch() {
     let mut vm = load_pair();
-    let result = selected_value::run_etf(&mut vm, "cross_module_try_caller", "catch_apply_throw", &[])
-        .expect("call returns normally");
+    let result =
+        selected_value::run_etf(&mut vm, "cross_module_try_caller", "catch_apply_throw", &[])
+            .expect("call returns normally");
     assert_caught(result, "throw", "boom");
 }
 
 #[test]
 fn cross_module_apply_propagates_exit_to_try_catch() {
     let mut vm = load_pair();
-    let result = selected_value::run_etf(&mut vm, "cross_module_try_caller", "catch_apply_exit", &[])
-        .expect("call returns normally");
+    let result =
+        selected_value::run_etf(&mut vm, "cross_module_try_caller", "catch_apply_exit", &[])
+            .expect("call returns normally");
     assert_caught(result, "exit", "boom");
 }
 
@@ -99,8 +102,13 @@ fn cross_module_apply_propagates_case_clause_to_try_catch() {
     // catch. Returns `{caught, error, {case_clause, {error, callback_crashed}}}`
     // on green.
     let mut vm = load_pair();
-    let result = selected_value::run_etf(&mut vm, "cross_module_try_caller", "catch_apply_case_clause", &[])
-        .expect("call returns normally");
+    let result = selected_value::run_etf(
+        &mut vm,
+        "cross_module_try_caller",
+        "catch_apply_case_clause",
+        &[],
+    )
+    .expect("call returns normally");
 
     // The reason here is a compound term, so match the 3-tuple shape and
     // probe the class atom directly rather than reusing assert_caught.

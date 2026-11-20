@@ -59,8 +59,13 @@ fn tail_ho_bif_closure_resumes_in_closure_module() {
     let mut vm = load_pair();
     // min_clock(#{a=>5,b=>9}, #{a=>3,b=>1}) -> #{a=>3,b=>1}; caller returns
     // {maps:get(a,M), maps:get(b,M)} = {3, 1}.
-    let result = selected_value::run_etf(&mut vm, "cross_module_ho_fun_caller", "min_clock_two_keys", &[])
-        .expect("call returns normally");
+    let result = selected_value::run_etf(
+        &mut vm,
+        "cross_module_ho_fun_caller",
+        "min_clock_two_keys",
+        &[],
+    )
+    .expect("call returns normally");
 
     let result = selected_value::into_etf(result);
     let EtfTerm::Tuple(elems) = &result else {

@@ -28,8 +28,13 @@ fn ets_foldl_zero_timeout_callback_returns_each_value() {
     )
     .expect("ets_foldl_receive_park_test.beam must load");
 
-    let result = selected_value::run_etf(&mut vm, "ets_foldl_receive_park_test", "fold_with_after_zero", &[])
-        .expect("the ETS fold callback with receive after zero completes");
+    let result = selected_value::run_etf(
+        &mut vm,
+        "ets_foldl_receive_park_test",
+        "fold_with_after_zero",
+        &[],
+    )
+    .expect("the ETS fold callback with receive after zero completes");
 
     // Expected: [50, 40, 30, 20, 10] as a proper list.
     // ordered_set walks keys 1..5 in ascending order; each [Val | Acc]

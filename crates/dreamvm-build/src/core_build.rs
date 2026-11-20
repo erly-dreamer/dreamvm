@@ -18,7 +18,7 @@ use std::path::{Component, Path, PathBuf};
 use dreamvm_core_code::beam_loader::load_beam_module;
 use dreamvm_core_code::{
     APPLICATION_FILE_MODE, APPLICATION_INDEX_HEADER, ApplicationBundleError,
-     validate_application_archive, validate_application_identity,
+    validate_application_archive, validate_application_identity,
 };
 use dreamvm_core_word::AtomTable;
 use erly_app_resource::{Vsn, from_source_bytes as parse_app_resource};

@@ -125,13 +125,9 @@ fn to_expect(t: &EtfTerm) -> Expect {
     }
 }
 
-fn run_terms(
-    vm: &TestVm,
-    module: &str,
-    function: &str,
-    args: &[Term],
-) -> Result<EtfTerm, String> {
-    selected_value::run_etf(&mut vm.borrow_mut(), module, function, args).map(selected_value::into_etf)
+fn run_terms(vm: &TestVm, module: &str, function: &str, args: &[Term]) -> Result<EtfTerm, String> {
+    selected_value::run_etf(&mut vm.borrow_mut(), module, function, args)
+        .map(selected_value::into_etf)
 }
 
 /// Run an MFA through the scheduler and assert the result matches the OTP

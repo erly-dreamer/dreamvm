@@ -1989,7 +1989,10 @@ mod tests {
     fn canonical_permutations_match_golden_and_lookup_is_bounded() {
         let forward = sample_image_bytes(false);
         let reverse = sample_image_bytes(true);
-        assert_eq!(forward, reverse, "canonical permutations must produce identical bytes");
+        assert_eq!(
+            forward, reverse,
+            "canonical permutations must produce identical bytes"
+        );
 
         let decoded = CoreBootImage::decode(forward.clone(), CoreBootLimits::default()).unwrap();
         assert_eq!(
@@ -2012,19 +2015,30 @@ mod tests {
             EntryPath::new("lib/app/ebin/arith.beam").unwrap(),
         );
         assert_eq!(
-            decoded.lookup(&fac_loc).unwrap().unwrap().metadata().module_name(),
+            decoded
+                .lookup(&fac_loc)
+                .unwrap()
+                .unwrap()
+                .metadata()
+                .module_name(),
             "factorial"
         );
 
         let mut corrupted_bytes = forward;
         let last_idx = corrupted_bytes.len() - 1;
         corrupted_bytes[last_idx] ^= 0x80;
-        let body_digest: [u8; 32] = Sha256::digest(&corrupted_bytes[CORE_BOOT_HEADER_BYTES..]).into();
+        let body_digest: [u8; 32] =
+            Sha256::digest(&corrupted_bytes[CORE_BOOT_HEADER_BYTES..]).into();
         corrupted_bytes[24..56].copy_from_slice(&body_digest);
 
         let corrupted = CoreBootImage::decode(corrupted_bytes, CoreBootLimits::default()).unwrap();
         assert_eq!(
-            corrupted.lookup(&fac_loc).unwrap().unwrap().metadata().module_name(),
+            corrupted
+                .lookup(&fac_loc)
+                .unwrap()
+                .unwrap()
+                .metadata()
+                .module_name(),
             "factorial",
             "lookup of factorial must not fail when sibling arith payload is corrupted"
         );
