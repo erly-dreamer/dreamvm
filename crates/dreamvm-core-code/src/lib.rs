@@ -1508,6 +1508,25 @@ pub enum CodeLoadError {
     NoPendingOnLoad,
 }
 
+/// A generation change a running process requests from the code coordinator, which
+/// serializes it with module loads as ERTS's code-load permission does.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum StagedCodeOp {
+    /// `erlang:delete_module/1` from the process whose pid word is `caller`.
+    Delete { module: u32, caller: u64 },
+}
+
+/// The coordinator's answer to a [`StagedCodeOp`], read back by the requesting process.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CodeOpOutcome {
+    /// `delete_module/1` moved the current generation to old (`true`).
+    Deleted,
+    /// The module was never loaded (`undefined`).
+    NotLoaded,
+    /// An old generation must be purged first (`badarg`).
+    NotPurged,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ExportLookup {
     Resolved {
@@ -1979,6 +1998,9 @@ pub struct CodeServerShared {
     loaded_files: std::sync::RwLock<HashMap<u32, ([u8; 32], LoadedFile)>>,
     staged_binary_loads: std::sync::Mutex<std::collections::VecDeque<(u32, Vec<u8>)>>,
     has_staged_loads: core::sync::atomic::AtomicBool,
+    staged_code_ops: std::sync::Mutex<std::collections::VecDeque<StagedCodeOp>>,
+    has_staged_code_ops: core::sync::atomic::AtomicBool,
+    code_op_outcomes: std::sync::Mutex<HashMap<u64, CodeOpOutcome>>,
     started_apps: std::sync::RwLock<std::collections::HashSet<u32>>,
     init_args: std::sync::RwLock<Vec<(String, Vec<Vec<String>>)>>,
     plain_args: std::sync::RwLock<Vec<String>>,
@@ -2112,6 +2134,9 @@ impl CodeServer {
                 loaded_files: std::sync::RwLock::new(HashMap::new()),
                 staged_binary_loads: std::sync::Mutex::new(std::collections::VecDeque::new()),
                 has_staged_loads: core::sync::atomic::AtomicBool::new(false),
+                staged_code_ops: std::sync::Mutex::new(std::collections::VecDeque::new()),
+                has_staged_code_ops: core::sync::atomic::AtomicBool::new(false),
+                code_op_outcomes: std::sync::Mutex::new(HashMap::new()),
                 started_apps: std::sync::RwLock::new(std::collections::HashSet::new()),
                 init_args: std::sync::RwLock::new(Vec::new()),
                 plain_args: std::sync::RwLock::new(Vec::new()),
@@ -2259,6 +2284,48 @@ impl CodeServer {
     #[inline(always)]
     pub fn has_staged_binary_loads(&self) -> bool {
         self.has_staged_loads.load(Ordering::Acquire)
+    }
+
+    /// Queues a generation change for the code coordinator.
+    pub fn enqueue_code_op(&self, op: StagedCodeOp) {
+        self.staged_code_ops
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push_back(op);
+        self.has_staged_code_ops.store(true, Ordering::Release);
+    }
+
+    #[inline(always)]
+    pub fn has_staged_code_ops(&self) -> bool {
+        self.has_staged_code_ops.load(Ordering::Acquire)
+    }
+
+    pub fn pop_staged_code_op(&self) -> Option<StagedCodeOp> {
+        let mut guard = self
+            .staged_code_ops
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let op = guard.pop_front();
+        if guard.is_empty() {
+            self.has_staged_code_ops.store(false, Ordering::Release);
+        }
+        op
+    }
+
+    /// Records the coordinator's outcome for the process that requested an op.
+    pub fn record_code_op_outcome(&self, caller: u64, outcome: CodeOpOutcome) {
+        self.code_op_outcomes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(caller, outcome);
+    }
+
+    /// Takes the outcome of the calling process's staged op once the coordinator decided it.
+    pub fn take_code_op_outcome(&self, caller: u64) -> Option<CodeOpOutcome> {
+        self.code_op_outcomes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&caller)
     }
 
     pub fn pop_staged_binary_load(&self) -> Option<(u32, Vec<u8>)> {
@@ -2880,19 +2947,29 @@ impl CodeServer {
         catch_frames.iter().any(|cf| cf.mod_id == target_mod_id)
     }
 
-    /// OTP `erlang:delete_module/1`: moves `curr -> old` (`ExportIC` invalidated via `ModuleEpoch`),
-    /// failing with `Err(CodeLoadError::NotPurged)` if `old` is already occupied.
+    /// What [`Self::delete_module`] would answer for `name_atom`, without changing anything.
+    pub fn delete_module_outcome(&self, name_atom: u32) -> CodeOpOutcome {
+        match self.slots.get(&name_atom) {
+            None => CodeOpOutcome::NotLoaded,
+            Some(slot) if slot.old.is_some() => CodeOpOutcome::NotPurged,
+            Some(_) => CodeOpOutcome::Deleted,
+        }
+    }
+
+    /// OTP `erlang:delete_module/1` (`beam_bif_load.c`): moves `curr -> old` (`ExportIC`
+    /// invalidated via `ModuleEpoch`). `Ok(false)` means the module was never loaded
+    /// (`undefined`), and `Err(CodeLoadError::NotPurged)` that `old` is still occupied. A module
+    /// that was loaded once keeps its entry, so deleting it again after a purge is `Ok(true)`.
     pub fn delete_module(&mut self, name_atom: u32) -> Result<bool, CodeLoadError> {
         let Some(slot) = self.slots.get_mut(&name_atom) else {
             return Ok(false);
         };
-        if slot.curr.is_none() {
-            return Ok(false);
-        }
         if slot.old.is_some() {
             return Err(CodeLoadError::NotPurged);
         }
-        let (prev_id, prev_arc) = slot.curr.take().unwrap();
+        let Some((prev_id, prev_arc)) = slot.curr.take() else {
+            return Ok(true);
+        };
         prev_arc
             .flags
             .fetch_or(MODULE_FLAG_OLD_GEN, Ordering::AcqRel);

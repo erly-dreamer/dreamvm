@@ -3844,8 +3844,10 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                     .is_some_and(|cs| cs.old_id_of(mod_a).is_some());
                 return finish_bif_call_return(env, pc, *reds, bool_word(has_old), is_tail, kctx);
             }
+            // OTP `beam_bif_load.c` `delete_module_1`: the code coordinator decides the
+            // outcome and the caller re-executes this call to read it back.
             ("delete_module", 1) => {
-                let Some(_mod_a) = env.regs[0].as_atom() else {
+                let (Some(mod_a), Some(cs)) = (env.regs[0].as_atom(), env.code_server) else {
                     return raise_beam_error(
                         env,
                         pc,
@@ -3855,12 +3857,50 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                     )
                     .map(Some);
                 };
+                let Some(outcome) = cs.take_code_op_outcome(env.self_pid.0) else {
+                    cs.enqueue_code_op(dreamvm_core_code::StagedCodeOp::Delete {
+                        module: mod_a,
+                        caller: env.self_pid.0,
+                    });
+                    *env.pc = pc as u32;
+                    *env.reductions_left = 0;
+                    *reds = 0;
+                    return Err(TurnOutcome {
+                        kind: dreamvm_core_actor::TurnKind::Trap,
+                        payload: dreamvm_core_code::pack_load_binary_trap_payload(mod_a),
+                    });
+                };
                 *reds = reds.saturating_sub(1);
+                let result = match outcome {
+                    dreamvm_core_code::CodeOpOutcome::Deleted => ATOM_TRUE,
+                    dreamvm_core_code::CodeOpOutcome::NotLoaded => ATOM_UNDEFINED,
+                    dreamvm_core_code::CodeOpOutcome::NotPurged => {
+                        let name = env.atoms.and_then(|a| a.resolve(mod_a)).unwrap_or_default();
+                        if let Some(k) = kctx {
+                            report_emulator_error(
+                                env,
+                                k,
+                                &format!(
+                                    "Module {} must be purged before deleting",
+                                    erts_print_atom(&name)
+                                ),
+                            );
+                        }
+                        return raise_beam_error(
+                            env,
+                            pc,
+                            *reds,
+                            ATOM_ERROR,
+                            RawWord::atom(ATOM_BADARG),
+                        )
+                        .map(Some);
+                    }
+                };
                 return finish_bif_call_return(
                     env,
                     pc,
                     *reds,
-                    RawWord::atom(ATOM_UNDEFINED),
+                    RawWord::atom(result),
                     is_tail,
                     kctx,
                 );
@@ -9564,6 +9604,40 @@ fn report_loader_file_error(
     let _ = crate::cluster::emit_beam_send_with_opts(
         env, kctx, target_w, event_tup, false, false, false,
     );
+}
+
+/// An atom as ERTS `%T` prints it (`erl_printf_term.c`): bare when it starts with a Latin-1
+/// lowercase letter and continues with Latin-1 alphanumerics or `_`, otherwise quoted.
+pub(crate) fn erts_print_atom(name: &str) -> String {
+    let lower =
+        |c: char| c.is_ascii_lowercase() || ('\u{df}'..='\u{ff}').contains(&c) && c != '\u{f7}';
+    let upper =
+        |c: char| c.is_ascii_uppercase() || ('\u{c0}'..='\u{de}').contains(&c) && c != '\u{d7}';
+    let mut chars = name.chars();
+    let bare = chars.next().is_some_and(lower)
+        && chars.all(|c| c.is_ascii_digit() || lower(c) || upper(c) || c == '_');
+    if bare {
+        return name.to_owned();
+    }
+    let mut out = String::from("'");
+    for c in name.chars() {
+        match c {
+            '\'' => out.push_str("\\'"),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\u{c}' => out.push_str("\\f"),
+            '\t' => out.push_str("\\t"),
+            '\r' => out.push_str("\\r"),
+            '\u{8}' => out.push_str("\\b"),
+            '\u{b}' => out.push_str("\\v"),
+            c if (c as u32) < 32 || (128..=159).contains(&(c as u32)) => {
+                out.push_str(&format!("\\{:03o}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('\'');
+    out
 }
 
 /// Sends an emulator error event to the system logger, like OTP's

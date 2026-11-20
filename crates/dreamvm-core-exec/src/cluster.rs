@@ -7015,6 +7015,21 @@ impl SimCluster {
             }
         }
 
+        // 2b. Apply staged generation changes in request order, after the loads above.
+        while let Some(dreamvm_core_code::StagedCodeOp::Delete { module, caller }) =
+            self.code_server.pop_staged_code_op()
+        {
+            progressed = true;
+            let outcome = self.code_server.delete_module_outcome(module);
+            if outcome == dreamvm_core_code::CodeOpOutcome::Deleted {
+                let _ = self.mutate_code_server(|cs| cs.delete_module(module));
+            }
+            self.code_server.record_code_op_outcome(caller, outcome);
+            for shard in &mut self.shards {
+                shard.wake_load_binary_waiters(module, false);
+            }
+        }
+
         // 3. Resolve any lazy `.beam` autoload traps and deferred spawns.
         let mut requested_mods: Vec<u32> = Vec::new();
         for shard in &self.shards {
@@ -7829,6 +7844,7 @@ impl MultiSchedulerPool {
                                     && shard.code_server.has_pending_on_load(m))
                             })
                             || shard.code_server.has_staged_binary_loads()
+                            || shard.code_server.has_staged_code_ops()
                             || has_on_loads_c.load(Ordering::Acquire);
 
                         if needs_code_service {
@@ -8479,6 +8495,19 @@ fn pool_service_code_traps(
             }
         }
         broadcast_events.push((1, mod_atom, moved_to_on_load));
+    }
+
+    // 2b. Apply staged generation changes in request order, after the loads above.
+    while let Some(dreamvm_core_code::StagedCodeOp::Delete { module, caller }) =
+        working_cs.pop_staged_code_op()
+    {
+        let outcome = working_cs.delete_module_outcome(module);
+        if outcome == dreamvm_core_code::CodeOpOutcome::Deleted {
+            let _ = Arc::make_mut(&mut working_cs).delete_module(module);
+            cs_mutated = true;
+        }
+        working_cs.record_code_op_outcome(caller, outcome);
+        broadcast_events.push((1, module, false));
     }
 
     // 3. Service local lazy `.beam` autoload traps and deferred spawns.
