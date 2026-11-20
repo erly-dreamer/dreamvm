@@ -195,16 +195,14 @@ pub fn process_specs() {
         let _owner_pid = fiber.resource_owner().pid();
         Ok(())
     });
-    let _named = ProcessSpec::async_task(|_ctx| async { Ok(()) })
-        .registered(atom("native_async"));
+    let _named = ProcessSpec::async_task(|_ctx| async { Ok(()) }).registered(atom("native_async"));
     let _reusable_specs = (
         async_process_spec(),
         thread_process_spec(),
         fiber_process_spec(),
     );
     let _reusable_child = reusable_process_child();
-    let service = ServiceSpec::typed(|| Echo)
-        .registered(atom("native_echo"));
+    let service = ServiceSpec::typed(|| Echo).registered(atom("native_echo"));
     let _child = sdk::process::Child::service(atom("echo_slot"), service);
     let _one_shot = ServiceStart::typed(Echo).registered(atom("one_shot_echo"));
 }
