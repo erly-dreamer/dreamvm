@@ -611,9 +611,8 @@ fn exit_status_precedes_bounded_trailing_line_units() {
 /// child's stdin pipe fills, the port's output queue stays over its high
 /// watermark, and the port stays busy. A writer that honours back-pressure
 /// cannot finish; one that does not, finishes at memory speed. Asserting on the
-/// writer's COMPLETION rather than on a sampled `process_info(W, status)` keeps
-/// this deterministic -- and the status atom itself is a separate, still-open
-/// divergence (DREAM reports `waiting` where OTP reports `suspended`).
+/// writer's COMPLETION keeps this deterministic; the parked writer's status is
+/// read after the wait and must be `suspended`, as in OTP.
 ///
 /// DREAM used to throw the write's parking trap away in the bang-op arm
 /// (`BangOpResult::CommandWritten`), so a flooding writer ran at full speed and
@@ -636,6 +635,7 @@ fn busy_port_suspends_a_bang_op_sender_like_otp() {
          \x20\x20\x20\x20R = receive done -> finished after 1000 -> still_writing end,\n\
          \x20\x20\x20\x20io:format(\"flood=~p~n\", [R]),\n\
          \x20\x20\x20\x20io:format(\"alive=~p~n\", [is_process_alive(W)]),\n\
+         \x20\x20\x20\x20io:format(\"status=~p~n\", [process_info(W, status)]),\n\
          \x20\x20\x20\x20halt(0).\n\
          writer(Parent) ->\n\
          \x20\x20\x20\x20P = open_port({spawn_executable, \"/bin/sleep\"},\n\

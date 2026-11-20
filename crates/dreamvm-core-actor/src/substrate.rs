@@ -41,7 +41,7 @@ use erly_symbols::{Atom, MonitorTarget, NodeName, Pid, Port, Ref};
 use crate::{
     ALIAS_REF_FLAG, Actor, ActorStatus, AsyncActorBody, AsyncPoll, AsyncTurnCtx, DetachedTerm,
     LocalTimerWheel, MonitorEntry, PidSlotDirectory, SignalEnvelope, SignalFoldResult, TimerToken,
-    alloc_kernel_ref_id, alloc_local_ref_on_owner, enqueue_down_object_tuple,
+    alloc_kernel_ref_id, alloc_local_ref_on_owner, enqueue_down_object_tuple_ext,
     fold_signal_into_actor,
 };
 
@@ -1211,11 +1211,13 @@ impl ActorKernel {
                     obs.exec.heap.young_top = idx + 2;
                     RawWord::direct(TAG_BOXED, SPACE_YOUNG, idx)
                 };
-                let _ = enqueue_down_object_tuple(
+                let priority = obs.take_prio_monitor(mon_ref);
+                let _ = enqueue_down_object_tuple_ext(
                     obs,
                     mon_ref,
                     dead_obj,
                     noproc,
+                    priority,
                     &mut self.timer_wheel,
                 );
             }
@@ -1240,11 +1242,13 @@ impl ActorKernel {
                 obs.exec.heap.young[idx + 2] = RawWord::atom(node_atom);
                 obs.exec.heap.young_top = idx + 3;
                 let name_obj = RawWord::direct(TAG_TUPLE, SPACE_YOUNG, idx);
-                let _ = enqueue_down_object_tuple(
+                let priority = obs.take_prio_monitor(mon_ref);
+                let _ = enqueue_down_object_tuple_ext(
                     obs,
                     mon_ref,
                     name_obj,
                     noproc,
+                    priority,
                     &mut self.timer_wheel,
                 );
             }

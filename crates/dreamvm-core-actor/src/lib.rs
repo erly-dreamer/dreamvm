@@ -138,16 +138,15 @@ pub use homes::{
 };
 pub use kernel::{
     ALIAS_ONESHOT_REPLY_FLAG, ALIAS_PRIORITY_FLAG, ALIAS_REF_FLAG, CoreSubsystemHooks,
-    DetachedTerm, MaxHeapSize, MultiScheduling, NativeKind, NativePending, NativeProcess,
-    PROC_FLAG_NATIVE_KIND_MASK, PROC_FLAG_NATIVE_KIND_SHIFT, PROC_FLAG_NATIVE_PENDING_MASK,
-    PROC_FLAG_NATIVE_PENDING_SHIFT, PROC_FLAG_SUSPENDED, PROC_FLAG_TRAP_EXIT, PROC_FLAG_WAITING,
+    DetachedTerm, NativeKind, NativePending, NativeProcess, PROC_FLAG_NATIVE_KIND_MASK,
+    PROC_FLAG_NATIVE_KIND_SHIFT, PROC_FLAG_NATIVE_PENDING_MASK, PROC_FLAG_NATIVE_PENDING_SHIFT,
+    PROC_FLAG_PRIORITY_MESSAGES, PROC_FLAG_SUSPENDED, PROC_FLAG_TRAP_EXIT, PROC_FLAG_WAITING,
     PendingSpawn, PidSlot, PidSlotDirectory, ProcessLimit, ProcessSlab, SchedulerDoorbell,
-    SchedulerShardDir, SignalEnvelope, SignalFoldResult, SpawnMemOpts, SpawnTarget, SuspendSignal,
+    SchedulerShardDir, SignalEnvelope, SignalFoldResult, SpawnMemOpts, SpawnTarget,
     alloc_kernel_ref_id, alloc_local_ref_on_owner, enqueue_down_object_tuple,
-    enqueue_down_ref_tuple, enqueue_exit_tuple, enqueue_exit_tuple_ext,
-    flush_monitor_down_from_mailbox, fold_signal_into_actor, monitor_node_when_not_alive,
-    pack_alias_ref_id, pack_alias_ref_id_ext, pack_proc_flags, read_local_ref_id,
-    release_suspend_on_exit, send_tagged_reply, unpack_alias_ref_id,
+    enqueue_down_ref_tuple, enqueue_exit_tuple, flush_monitor_down_from_mailbox,
+    fold_signal_into_actor, monitor_node_when_not_alive, pack_alias_ref_id, pack_alias_ref_id_ext,
+    pack_proc_flags, read_local_ref_id, unpack_alias_ref_id,
 };
 pub use observability::{FlightEvent, FlightKind, FlightRing, IncidentSnapshot, gate_bits};
 pub use substrate::{
@@ -1275,6 +1274,10 @@ pub struct ColdSuspendedState {
     /// Parked by a `port_command` or `Port !` on a busy port: only the port's resume
     /// signal wakes the process, as `erts_suspend` does, so the command retries then.
     pub parked_on_busy_port: bool,
+    /// Links whose `EXIT` is a priority message (`link/2` with `priority`).
+    pub prio_links: Vec<RawWord, OriginAlloc<Processes>>,
+    /// Monitors whose `DOWN` is a priority message (`monitor/3` with `priority`).
+    pub prio_monitors: Vec<u64, OriginAlloc<Processes>>,
     pub last_fault_pc: u32,
     pub outbound_monitors: Vec<(u64, RawWord), OriginAlloc<Processes>>,
     pub flushed_monitors: FlushedMonitorSet,
@@ -1325,6 +1328,8 @@ impl ColdSuspendedState {
             Self {
                 bound_scheduler: 0,
                 parked_on_busy_port: false,
+                prio_links: Vec::new_in(OriginAlloc::new()),
+                prio_monitors: Vec::new_in(OriginAlloc::new()),
                 last_fault_pc: 0,
                 outbound_monitors: Vec::new_in(OriginAlloc::new()),
                 flushed_monitors: FlushedMonitorSet::new_in_proc(),
@@ -1942,6 +1947,46 @@ impl Actor {
         cold.monitor_reply_demonitor
             .retain(|&(r, _)| r != alias_ref);
         true
+    }
+
+    /// `process_info(Pid, priority_messages)`: whether any priority alias, link or monitor
+    /// is live (`FS_PRIO_MQ`, `erts_proc_sig_prio_item_added`).
+    pub fn priority_messages(&self) -> bool {
+        self.exec.cold_suspended.as_ref().is_some_and(|c| {
+            !c.prio_links.is_empty()
+                || !c.prio_monitors.is_empty()
+                || c.active_aliases
+                    .iter()
+                    .any(|&r| r & ALIAS_PRIORITY_FLAG != 0)
+        })
+    }
+
+    /// Whether `alias_ref` is an active alias of this process.
+    pub fn alias_is_active(&self, alias_ref: u64) -> bool {
+        self.exec
+            .cold_suspended
+            .as_ref()
+            .is_some_and(|c| c.active_aliases.contains(&alias_ref))
+    }
+
+    /// Drops the priority mark of a link that ended; reports whether it had one.
+    pub fn take_prio_link(&mut self, other: RawWord) -> bool {
+        let Some(cold) = self.exec.cold_suspended.as_mut() else {
+            return false;
+        };
+        let before = cold.prio_links.len();
+        cold.prio_links.retain(|&p| p != other);
+        cold.prio_links.len() != before
+    }
+
+    /// Drops the priority mark of a monitor that fired or was removed.
+    pub fn take_prio_monitor(&mut self, monitor_ref: u64) -> bool {
+        let Some(cold) = self.exec.cold_suspended.as_mut() else {
+            return false;
+        };
+        let before = cold.prio_monitors.len();
+        cold.prio_monitors.retain(|&r| r != monitor_ref);
+        cold.prio_monitors.len() != before
     }
 
     pub fn consume_or_check_alias(&mut self, alias_ref: u64) -> (bool, Option<RawWord>) {

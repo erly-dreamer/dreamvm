@@ -29,6 +29,11 @@
 //! The probe drains the mailbox into a list and asserts the resulting *order*,
 //! never a wall-clock duration.
 //!
+//! A second probe covers the other priority sources: `link/2` and `monitor/3` with
+//! `priority`, exit signals sent to a priority alias with `exit_signal/3`,
+//! `process_info(Pid, priority_messages)` for self and another process, and
+//! option validation (`cause => badopt`).
+//!
 //! Skips when the reference OTP installation is unavailable.
 
 mod support;
@@ -100,5 +105,186 @@ fn priority_messages_match_otp() {
         &otp,
         &dream_out,
         "DREAM priority-message queue ordering diverged from OTP 29.0.5",
+    );
+}
+
+/// Priority links, monitors and alias exit signals, with the `priority_messages`
+/// flag that follows them. Each case prints one `tag|term` line.
+const PRIORITY_SOURCES_PROBE: &str = r#"#!/usr/bin/env escript
+%%! -noshell
+main(_) ->
+    process_flag(trap_exit, true),
+    p("flag_initial", fun() -> pm() end),
+
+    %% link/2 priority: the linked process's EXIT jumps the queue.
+    p("link_prio_exit", fun() ->
+        {Pid, Ref} = spawn_opt(fun() -> receive go -> exit(boom) end end, [monitor]),
+        true = link(Pid, [priority]),
+        F1 = pm(),
+        self() ! ordinary,
+        Pid ! go,
+        receive {'DOWN', Ref, process, Pid, boom} -> ok end,
+        timer:sleep(50),
+        {F1, pm(), drain()}
+    end),
+    %% link/1 after link/2 resets the priority.
+    p("link_reset", fun() ->
+        {Pid, Ref} = spawn_opt(fun() -> receive go -> exit(boom) end end, [monitor]),
+        true = link(Pid, [priority]),
+        true = link(Pid),
+        F1 = pm(),
+        self() ! ordinary,
+        Pid ! go,
+        receive {'DOWN', Ref, process, Pid, boom} -> ok end,
+        timer:sleep(50),
+        {F1, drain()}
+    end),
+    %% unlink clears the flag.
+    p("unlink_clears", fun() ->
+        Pid = spawn(fun() -> receive stop -> ok end end),
+        true = link(Pid, [priority]),
+        F1 = pm(),
+        true = unlink(Pid),
+        Pid ! stop,
+        {F1, pm()}
+    end),
+    %% monitor priority.
+    p("monitor_prio", fun() ->
+        {Pid, _} = spawn_opt(fun() -> receive go -> ok end end, [monitor]),
+        Ref = monitor(process, Pid, [priority]),
+        F1 = pm(),
+        flush(),
+        self() ! ordinary,
+        Pid ! go,
+        timer:sleep(100),
+        F2 = pm(),
+        {F1, F2, [element(1, M) || M <- drain_all(), is_tuple(M)], is_reference(Ref)}
+    end),
+    p("monitor_prio_demonitor", fun() ->
+        Pid = spawn(fun() -> receive stop -> ok end end),
+        Ref = monitor(process, Pid, [priority]),
+        F1 = pm(),
+        true = demonitor(Ref),
+        Pid ! stop,
+        {F1, pm()}
+    end),
+    p("monitor_prio_dead", fun() ->
+        Pid = spawn(fun() -> ok end),
+        timer:sleep(50),
+        flush(),
+        self() ! ordinary,
+        Ref = monitor(process, Pid, [priority]),
+        timer:sleep(50),
+        {_, Msgs} = process_info(self(), messages),
+        {is_reference(Ref), [case M of {'DOWN',_,_,_,_} -> down; _ -> M end || M <- Msgs], pm()}
+    end),
+    %% exit signal to a priority alias with the priority option.
+    p("exit_alias_prio", fun() ->
+        flush(),
+        A = alias([priority]),
+        self() ! ordinary,
+        true = exit_signal(A, why, [priority]),
+        timer:sleep(50),
+        R = {pm(), drain()},
+        unalias(A),
+        R
+    end),
+    p("exit_alias_noopt", fun() ->
+        flush(),
+        A = alias([priority]),
+        self() ! ordinary,
+        true = exit_signal(A, why),
+        timer:sleep(50),
+        R = drain(),
+        unalias(A),
+        R
+    end),
+    p("exit_alias_plain_alias", fun() ->
+        flush(),
+        A = alias(),
+        self() ! ordinary,
+        true = exit_signal(A, why, [priority]),
+        timer:sleep(50),
+        drain()
+    end),
+    p("exit_alias_inactive", fun() ->
+        flush(),
+        A = alias(),
+        true = unalias(A),
+        true = exit_signal(A, why),
+        timer:sleep(50),
+        drain()
+    end),
+    p("exit_pid_prio", fun() ->
+        flush(),
+        _ = alias([priority]),
+        self() ! ordinary,
+        true = exit(self(), why2, [priority]),
+        timer:sleep(50),
+        drain()
+    end),
+    p("exit_signal_self_normal", fun() ->
+        flush(),
+        process_flag(trap_exit, false),
+        R = try exit_signal(self(), normal) catch C:E -> {C,E} end,
+        process_flag(trap_exit, true),
+        R
+    end),
+    p("alias_flag", fun() ->
+        flush(),
+        A = alias([priority]),
+        F1 = pm(),
+        true = unalias(A),
+        {F1, pm()}
+    end),
+    p("process_info_other", fun() ->
+        Me = self(),
+        Pid = spawn(fun() -> A = alias([priority]), Me ! {a, A, process_info(self(), priority_messages)}, receive stop -> ok end end),
+        receive {a, _, Own} -> ok end,
+        timer:sleep(20),
+        {Own, process_info(Pid, priority_messages), process_info(Pid, [priority_messages])}
+    end),
+    p("badopt", fun() ->
+        [bad(fun() -> link(self(), O) end) || O <- [[unknown], priority, [priority|x]]]
+        ++ [bad(fun() -> exit(self(), why, O) end) || O <- [[unknown]]]
+        ++ [bad(fun() -> exit_signal(self(), why, O) end) || O <- [[unknown], priority]]
+    end),
+    halt(0).
+
+bad(F) -> try F() catch error:badarg:S -> case hd(S) of {erlang,_,_,I} -> maps:get(cause, proplists:get_value(error_info, I, #{}), none); _ -> nofr end end.
+pm() -> {priority_messages, B} = process_info(self(), priority_messages), B.
+p(Tag, F) -> R = try F() catch C:E -> {C, E} end, io:format("~s|~0p~n", [Tag, R]).
+flush() -> receive _ -> flush() after 0 -> ok end.
+drain() -> [simp(M) || M <- drain_all()].
+simp({'EXIT', P, R}) when is_pid(P) -> {'EXIT', pid, R};
+simp({'DOWN', _, process, _, R}) -> {'DOWN', R};
+simp(M) -> M.
+drain_all() -> receive M -> [M | drain_all()] after 0 -> [] end.
+"#;
+
+/// `link/2`, `monitor/3` and `exit_signal/3` with `priority`, and
+/// `process_info(_, priority_messages)`, must match OTP 29.0.5.
+#[test]
+fn priority_links_monitors_and_exit_signals_match_otp() {
+    let Some(otp_root) = otp_root() else {
+        return;
+    };
+    let script =
+        support::executable_tempfile("priority-sources", ".escript", PRIORITY_SOURCES_PROBE);
+    let otp_out = run_otp_escript(&otp_root, &script, &[]);
+    let dream_out = run_dream_escript(&otp_root, &script, &[]);
+    let otp = result_lines(&otp_out);
+    let dream = result_lines(&dream_out);
+
+    assert!(
+        otp.iter()
+            .any(|l| l == "link_prio_exit|{true,false,[{'EXIT',pid,boom},ordinary]}"),
+        "sanity: OTP 29.0.5 priority-link baseline changed:\n{otp:#?}"
+    );
+    assert_result_lines_match(
+        &dream,
+        &otp,
+        &dream_out,
+        "DREAM priority link/monitor/exit-signal behavior diverged from OTP 29.0.5",
     );
 }

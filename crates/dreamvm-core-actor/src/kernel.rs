@@ -529,15 +529,13 @@ pub enum SignalEnvelope {
     SetGroupLeader {
         leader: DetachedTerm,
     },
-    /// `erlang:suspend_process/2` / `resume_process/1` traffic (`ERTS_MON_TYPE_SUSPEND`
-    /// monitors and `ERTS_SIG_Q_OP_SYNC_SUSPEND`, `erl_process.c` / `erl_proc_sig_queue.c`).
-    Suspend(SuspendSignal),
-    /// `erlang:process_display(Pid, backtrace)` from another process: the target writes
-    /// its stack dump to standard error and replies `{Tag, true}` (an
-    /// `erts_proc_sig_send_rpc_request` running `process_display`, `erl_bif_info.c`).
-    DisplayBacktrace {
-        requester: RawWord,
-        tag: DetachedTerm,
+    /// `exit(Alias, Reason)` / `exit_signal(Alias, Reason, [priority])`: an exit signal sent
+    /// to an alias reaches its owner only while the alias is active.
+    AliasExit {
+        from: RawWord,
+        alias_ref: u64,
+        reason: DetachedTerm,
+        priority: bool,
     },
     PollHome,
 }
@@ -666,6 +664,10 @@ pub struct NativeProcess {
 pub const PROC_FLAG_TRAP_EXIT: u32 = 1 << 0;
 /// Waiting for a message or timer.
 pub const PROC_FLAG_WAITING: u32 = 1 << 1;
+/// A priority alias, link or monitor is live (`process_info(Pid, priority_messages)`).
+pub const PROC_FLAG_PRIORITY_MESSAGES: u32 = 1 << 8;
+/// Parked on a busy port (`process_info(Pid, status)` is `suspended`).
+pub const PROC_FLAG_SUSPENDED: u32 = 1 << 7;
 /// Shift of the [`NativeKind`] field (`0` for a BEAM process).
 pub const PROC_FLAG_NATIVE_KIND_SHIFT: u32 = 2;
 /// Mask of the [`NativeKind`] field.
@@ -686,6 +688,7 @@ const _: () = {
         PROC_FLAG_NATIVE_KIND_MASK,
         PROC_FLAG_NATIVE_PENDING_MASK,
         PROC_FLAG_SUSPENDED,
+        PROC_FLAG_PRIORITY_MESSAGES,
     ];
     let mut seen = 0u32;
     let mut i = 0;
@@ -2571,9 +2574,6 @@ impl PidSlotDirectory {
                 | SignalEnvelope::Exit { .. }
                 | SignalEnvelope::SetGroupLeader { .. }
                 | SignalEnvelope::AliasExit { .. }
-                | SignalEnvelope::Suspend(
-                    SuspendSignal::Demonitor { .. } | SuspendSignal::SuspendeeGone { .. },
-                )
                 | SignalEnvelope::PollHome => {}
             }
         }
@@ -2829,8 +2829,7 @@ impl PidSlotDirectory {
         }
     }
 
-    /// Routes an exit signal addressed to the alias `alias_ref` to its owner's slot.
-    /// Returns `false` when the owner slot is dead (OTP drops the signal silently).
+    /// Routes an exit signal addressed to an alias to the alias owner's slot.
     pub fn send_alias_exit(
         &self,
         from: RawWord,
@@ -2847,24 +2846,17 @@ impl PidSlotDirectory {
         let Some(slot) = shard.slot_arc(slot_idx) else {
             return false;
         };
-        if slot.push_alias_signal(SignalEnvelope::AliasExit {
+        if !slot.push_alias_signal(SignalEnvelope::AliasExit {
             from,
             alias_ref,
             reason,
             priority,
         }) {
-            shard.notify_slot_dirty(&slot, slot_idx);
-            shard.doorbell.notify();
-            if sched != 0
-                && self.use_real_time.load(Ordering::Relaxed)
-                && let Some(first) = self.shards.first()
-            {
-                first.doorbell.notify();
-            }
-            true
-        } else {
-            false
+            return false;
         }
+        shard.notify_slot_dirty(&slot, slot_idx);
+        shard.doorbell.notify();
+        true
     }
 
     #[inline]
@@ -2955,11 +2947,27 @@ pub enum SignalFoldResult {
     Terminate { reason: DetachedTerm },
 }
 
+/// Appends `word` to the mailbox, or inserts it after the last priority message when
+/// `priority` is set.
+fn push_mailbox_word(actor: &mut Actor, word: RawWord, priority: bool) {
+    if priority {
+        actor.exec.mailbox.push_priority(
+            actor.hot.msg_head,
+            &mut actor.hot.prio_save_cursor,
+            &mut actor.hot.save_cursor,
+            word,
+        );
+    } else {
+        actor.exec.mailbox.push_back(word);
+    }
+}
+
 /// Allocates `{'EXIT', from_pid, reason_word}` on `actor.exec.heap` and pushes it into `mailbox`.
 pub fn enqueue_exit_tuple(
     actor: &mut Actor,
     from_pid: RawWord,
     reason_word: RawWord,
+    priority: bool,
     wheel: &mut LocalTimerWheel,
 ) -> bool {
     enqueue_exit_tuple_ext(actor, from_pid, reason_word, false, wheel)
@@ -2983,17 +2991,7 @@ pub fn enqueue_exit_tuple_ext(
     actor.hot.young_top = actor.exec.heap.young_top as u32;
     actor.hot.young_limit = actor.exec.heap.young_capacity() as u32;
     let tup = RawWord::direct(TAG_TUPLE, SPACE_YOUNG, idx);
-    if priority {
-        actor.exec.mailbox.push_priority_with_seq(
-            actor.hot.msg_head,
-            &mut actor.hot.prio_save_cursor,
-            &mut actor.hot.save_cursor,
-            tup,
-            None,
-        );
-    } else {
-        actor.exec.mailbox.push_back(tup);
-    }
+    push_mailbox_word(actor, tup, priority);
     actor.wake_on_message(wheel)
 }
 
@@ -3004,6 +3002,7 @@ pub fn enqueue_down_object_tuple(
     mon_ref_id: u64,
     dead_object_word: RawWord,
     reason_word: RawWord,
+    priority: bool,
     wheel: &mut LocalTimerWheel,
 ) -> bool {
     ensure_proc_vec_space(
@@ -3026,7 +3025,7 @@ pub fn enqueue_down_object_tuple(
     observer.hot.young_top = observer.exec.heap.young_top as u32;
     observer.hot.young_limit = observer.exec.heap.young_capacity() as u32;
     let down_tuple = RawWord::direct(TAG_TUPLE, SPACE_YOUNG, idx);
-    observer.exec.mailbox.push_back(down_tuple);
+    push_mailbox_word(observer, down_tuple, priority);
     observer.wake_on_message(wheel)
 }
 
@@ -3040,7 +3039,7 @@ pub fn enqueue_down_ref_tuple(
     reason_word: RawWord,
     wheel: &mut LocalTimerWheel,
 ) -> bool {
-    enqueue_down_object_tuple(observer, mon_ref_id, dead_pid, reason_word, wheel)
+    enqueue_down_object_tuple(observer, mon_ref_id, dead_pid, reason_word, false, wheel)
 }
 
 /// Scans unread mailbox entries for `{'DOWN', Ref(mon_ref_id), :process, _, _}` and tombstones
@@ -3296,7 +3295,15 @@ pub fn fold_signal_into_actor(
             } else {
                 dead_pid
             };
-            let woke = enqueue_down_object_tuple(actor, monitor_ref, dead_obj, reason_word, wheel);
+            let priority = actor.take_prio_monitor(monitor_ref);
+            let woke = enqueue_down_object_tuple(
+                actor,
+                monitor_ref,
+                dead_obj,
+                reason_word,
+                priority,
+                wheel,
+            );
             SignalFoldResult::KeepRunning { woke }
         }
         SignalEnvelope::Exit {
@@ -3319,7 +3326,7 @@ pub fn fold_signal_into_actor(
                 let priority = actor.take_prio_link(from);
                 if actor.hot.trap_exit {
                     let reason_word = reason.materialize_into(&mut actor.exec.heap);
-                    let woke = enqueue_exit_tuple_ext(actor, from, reason_word, priority, wheel);
+                    let woke = enqueue_exit_tuple(actor, from, reason_word, priority, wheel);
                     return SignalFoldResult::KeepRunning { woke };
                 }
                 if reason.as_atom() == Some(ATOM_NORMAL) {
@@ -3328,10 +3335,16 @@ pub fn fold_signal_into_actor(
                 return SignalFoldResult::Terminate { reason };
             }
 
-            // Explicit `exit_signal(Pid, Reason)` (`linked == false`, `direct_kill == false`).
-            // `normal` never kills here: `exit/2`'s self-suicide quirk
-            // (`ERTS_SIG_LNK_X_FLAG_NORMAL_KILLS`) is applied synchronously by the BIF.
-            fold_explicit_exit(actor, from, reason, false, wheel)
+            // Explicit `erlang:exit(Pid, Reason)` (`linked == false`, `direct_kill == false`)
+            if actor.hot.trap_exit {
+                let reason_word = reason.materialize_into(&mut actor.exec.heap);
+                let woke = enqueue_exit_tuple(actor, from, reason_word, false, wheel);
+                SignalFoldResult::KeepRunning { woke }
+            } else if reason.as_atom() == Some(ATOM_NORMAL) && from != actor.hot.pid {
+                SignalFoldResult::KeepRunning { woke: false }
+            } else {
+                SignalFoldResult::Terminate { reason }
+            }
         }
         SignalEnvelope::AliasExit {
             from,
@@ -3339,13 +3352,20 @@ pub fn fold_signal_into_actor(
             reason,
             priority,
         } => {
-            let active = actor
-                .exec
-                .cold_suspended
-                .as_ref()
-                .is_some_and(|c| c.active_aliases.contains(&alias_ref));
-            if !active {
+            if !actor.alias_is_active(alias_ref) {
                 return SignalFoldResult::KeepRunning { woke: false };
+            }
+            if actor.hot.trap_exit {
+                // Only a priority alias paired with the `priority` option promotes the
+                // `EXIT` message.
+                let priority = priority && (alias_ref & ALIAS_PRIORITY_FLAG) != 0;
+                let reason_word = reason.materialize_into(&mut actor.exec.heap);
+                let woke = enqueue_exit_tuple(actor, from, reason_word, priority, wheel);
+                SignalFoldResult::KeepRunning { woke }
+            } else if reason.as_atom() == Some(ATOM_NORMAL) && from != actor.hot.pid {
+                SignalFoldResult::KeepRunning { woke: false }
+            } else {
+                SignalFoldResult::Terminate { reason }
             }
             if reason.as_atom() == Some(dir.atom_kill) {
                 return SignalFoldResult::Terminate {
