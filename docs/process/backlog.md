@@ -79,10 +79,8 @@ instrumentation in the executors. The ignored `planned_*` tests in
 
 `dream_port_lifecycle_diff` still fails the `traces` probe of the link cohort:
 `erlang:trace(Port, true, [ports, ..])` and `trace_delivered/1` belong to the
-trace re-port. `process_info(Pid, monitored_by)`, `monitors`, `links` and
-`dictionary` for another process are still empty lists; only `messages`
-and `message_queue_len` go to the target as a request signal
-(`SignalEnvelope::ProcessInfo`), which those items can join. The `dream_inet_deliver_port_diff`,
+trace re-port. `process_info(Pid, monitored_by)` and `monitors` for another
+process are still empty lists. The `dream_inet_deliver_port_diff`,
 `dream_inet_reuseport_diff` and `dream_inet_controlling_process_flush_diff`
 probes open sockets through `gen_udp_socket` because DREAM seeds
 `inet_backend = socket`, where OTP defaults to the inet driver.
