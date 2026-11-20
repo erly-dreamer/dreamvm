@@ -8,6 +8,8 @@
 //! Counts 1 and 4 configure schedulers; actual returned scheduler IDs are
 //! observed independently and do not imply balanced placement or saturation.
 //! These rows report complete-operation mean/throughput, not latency tails.
+//! The async and fiber homes are measured; the thread home and typed service
+//! callbacks have no same-pid apply operation.
 use super::*;
 use dreamvm_native::embed::SchedulerTopology;
 
@@ -36,15 +38,15 @@ struct State {
     sibling: Option<Pid>,
 }
 
-fn target(mode: u64, sequence: u64) -> (Atom, Vec<OwnedTerm>) {
+fn target(mode: u64, sequence: u64) -> (&'static str, Vec<OwnedTerm>) {
     match mode {
-        0 => (atom("start"), vec![]),
+        0 => ("start", vec![]),
         1 => (
-            atom("step"),
-            vec![OwnedTerm::portable_small(sequence.try_into().unwrap()).unwrap()],
+            "step",
+            vec![OwnedTerm::from_i64(sequence.try_into().unwrap())],
         ),
-        2 => (atom("stop"), vec![]),
-        3 => (atom("queue_len"), vec![]),
+        2 => ("stop", vec![]),
+        3 => ("queue_len", vec![]),
         _ => unreachable!("bounded mixed benchmark protocol"),
     }
 }
@@ -59,7 +61,7 @@ fn checked(state: &mut State, pid: Pid, request: Request, value: OwnedTerm) -> R
     };
     match request.mode {
         0 => {
-            let sibling = decode_owned::<Pid>(value);
+            let sibling = decode_owned::<Pid>(&value);
             assert_ne!(sibling, pid);
             assert!(state.sibling.replace(sibling).is_none());
         }
@@ -70,7 +72,7 @@ fn checked(state: &mut State, pid: Pid, request: Request, value: OwnedTerm) -> R
                 sequence,
                 (caller_home, sibling_home),
                 (work, progress, checksum),
-            ) = decode_owned::<(Pid, Pid, u64, (u64, u64), (u64, u64, u64))>(value);
+            ) = decode_owned::<(Pid, Pid, u64, (u64, u64), (u64, u64, u64))>(&value);
             assert_eq!(actual, pid);
             assert_eq!(Some(&sibling), state.sibling.as_ref());
             assert_eq!(sequence, request.sequence);
@@ -78,8 +80,8 @@ fn checked(state: &mut State, pid: Pid, request: Request, value: OwnedTerm) -> R
             reply.caller_scheduler = caller_home;
             reply.sibling_scheduler = sibling_home;
         }
-        2 => assert_eq!(decode_owned::<u64>(value), request.sequence),
-        3 => assert_eq!(decode_owned::<u64>(value), 0),
+        2 => assert_eq!(decode_owned::<u64>(&value), request.sequence),
+        3 => assert_eq!(decode_owned::<u64>(&value), 0),
         _ => unreachable!(),
     }
     reply.sibling = state.sibling.as_ref().unwrap().clone();
@@ -88,41 +90,6 @@ fn checked(state: &mut State, pid: Pid, request: Request, value: OwnedTerm) -> R
 
 fn payload(sequence: u64) -> (Atom, u64, Vec<u64>) {
     (atom("boundary_payload"), sequence, (0..64).collect())
-}
-
-struct Service(State);
-impl TypedGenServer for Service {
-    type Calls = Request;
-    type Cast = NoMessage;
-    type Info = NoMessage;
-}
-impl HandleCall<Request> for Service {
-    fn handle_call(
-        &mut self,
-        request: Request,
-        ctx: &mut SvcCtx<'_>,
-    ) -> TypedCallReply<Reply, Self> {
-        let pid = ctx.self_pid().clone();
-        if request.mode == 1 {
-            ctx.send_self(payload(request.sequence)).unwrap();
-        }
-        let (function, args) = target(request.mode, request.sequence);
-        TypedCallReply::apply(
-            atom(MODULE),
-            function,
-            args,
-            move |state: &mut Self, result, context| {
-                assert_eq!(context.self_pid(), &pid);
-                let stop = request.mode == 2;
-                let reply = checked(&mut state.0, pid, request, result.unwrap());
-                if stop {
-                    TypedCallReply::stop(reply, OwnedTerm::portable_atom(atom("normal")))
-                } else {
-                    TypedCallReply::Reply(reply)
-                }
-            },
-        )
-    }
 }
 
 fn start(node: &Node, home: Home) -> ProcessHandle {
@@ -134,37 +101,12 @@ fn start(node: &Node, home: Home) -> ProcessHandle {
                 while let Some(delivery) = ctx.recv::<Request>().await {
                     if let Delivery::Call { msg, from } = delivery {
                         if msg.mode == 1 {
-                            ctx.send(pid.clone(), payload(msg.sequence)).unwrap();
+                            ctx.send(pid.clone(), payload(msg.sequence)).await.unwrap();
                         }
                         let (function, args) = target(msg.mode, msg.sequence);
                         let stop = msg.mode == 2;
-                        let value = ctx.apply(atom(MODULE), function, args).await.unwrap();
+                        let value: OwnedTerm = ctx.apply(MODULE, function, &args).await.unwrap();
                         assert_eq!(ctx.self_pid(), pid);
-                        ctx.reply(from, checked(&mut state, pid.clone(), msg, value))
-                            .unwrap();
-                        if stop {
-                            return Ok(());
-                        }
-                    }
-                }
-                Ok(())
-            }))
-            .unwrap(),
-        Home::Thread => node
-            .spawn_process_blocking(ProcessSpec::thread(|mut ctx| {
-                let pid = ctx.self_pid();
-                let thread = std::thread::current().id();
-                let mut state = State::default();
-                while let Some(delivery) = ctx.recv::<Request>() {
-                    if let Delivery::Call { msg, from } = delivery {
-                        if msg.mode == 1 {
-                            ctx.send(pid.clone(), payload(msg.sequence)).unwrap();
-                        }
-                        let (function, args) = target(msg.mode, msg.sequence);
-                        let stop = msg.mode == 2;
-                        let value = ctx.apply(atom(MODULE), function, args).unwrap();
-                        assert_eq!(ctx.self_pid(), pid);
-                        assert_eq!(std::thread::current().id(), thread);
                         ctx.reply(from, checked(&mut state, pid.clone(), msg, value))
                             .unwrap();
                         if stop {
@@ -188,7 +130,7 @@ fn start(node: &Node, home: Home) -> ProcessHandle {
                             }
                             let (function, args) = target(msg.mode, msg.sequence);
                             let stop = msg.mode == 2;
-                            let value = ctx.apply(atom(MODULE), function, args).unwrap();
+                            let value: OwnedTerm = ctx.apply(MODULE, function, &args).unwrap();
                             assert_eq!(ctx.self_pid(), pid);
                             assert_eq!(std::thread::current().id(), thread);
                             ctx.reply(from, checked(&mut state, pid.clone(), msg, value))
@@ -202,10 +144,9 @@ fn start(node: &Node, home: Home) -> ProcessHandle {
                 .stack_size(128 * 1024),
             )
             .unwrap(),
-        Home::TypedGenServer => node
-            .spawn_service_blocking(ServiceSpec::typed(|| Service(State::default())))
-            .unwrap(),
-        Home::RawGenServer => unreachable!("the mixed consumer uses typed service actions"),
+        Home::TypedGenServer | Home::Thread => {
+            unreachable!("the mixed rows cover the async and fiber homes")
+        }
     }
 }
 
@@ -244,9 +185,6 @@ async fn sample(
 }
 
 pub(super) fn bench(c: &mut Criterion, runtime: &Runtime) {
-    let root = tempfile::tempdir().unwrap();
-    let ebin = root.path().join("mixed/ebin");
-    std::fs::create_dir_all(&ebin).unwrap();
     let project = [MODULE, "convergence_mixed_target"];
     let otp = [
         "erlang",
@@ -256,43 +194,26 @@ pub(super) fn bench(c: &mut Criterion, runtime: &Runtime) {
         "gen",
         "proc_lib",
     ];
-    for name in project {
-        std::fs::write(
-            ebin.join(format!("{name}.beam")),
-            dreamvm_test_fixtures::fixture_bytes(name),
-        )
-        .unwrap();
-    }
-    for name in otp {
-        std::fs::write(
-            ebin.join(format!("{name}.beam")),
-            dreamvm_test_fixtures::otp_fixture_bytes(name).unwrap(),
-        )
-        .unwrap();
-    }
     let mut group = c.benchmark_group("native_boundary_mixed_c4");
     group.throughput(Throughput::Elements(CALLERS as u64));
     for count in [1, 4] {
-        for home in [
-            Home::AsyncTask,
-            Home::Thread,
-            Home::Fiber,
-            Home::TypedGenServer,
-        ] {
-            let vm = Vm::start_blocking(
-                VmConfig::new()
-                    .tokio_handle(runtime.handle().clone())
-                    .scheduler_topology(SchedulerTopology::new(count).unwrap())
-                    .thread_ceiling(CALLERS)
-                    .library_dir(root.path()),
-            )
-            .unwrap();
+        for home in [Home::AsyncTask, Home::Fiber] {
+            let mut config = VmConfig::new()
+                .scheduler_topology(SchedulerTopology::new(count).unwrap())
+                .thread_ceiling(CALLERS);
+            for name in project {
+                config = config.with_beam_bytes(dreamvm_test_fixtures::fixture_bytes(name));
+            }
+            for name in otp {
+                config =
+                    config.with_beam_bytes(dreamvm_test_fixtures::otp_fixture_bytes(name).unwrap());
+            }
+            let vm = Vm::start_blocking(config).unwrap();
             for name in otp.into_iter().chain(project) {
-                drop(
-                    vm.node()
-                        .eval_terms_blocking(name, "module_info", vec![], CALL_TIMEOUT)
-                        .unwrap(),
-                );
+                let _: OwnedTerm = vm
+                    .node()
+                    .eval_blocking(name, "module_info", &[] as &[u64], CALL_TIMEOUT)
+                    .unwrap();
             }
             let handles: Vec<_> = (0..CALLERS).map(|_| start(vm.node(), home)).collect();
             let mut counters = vec![0; CALLERS];
@@ -355,10 +276,7 @@ pub(super) fn bench(c: &mut Criterion, runtime: &Runtime) {
                     .block_on(handle.call(Request { mode: 2, sequence }, CALL_TIMEOUT))
                     .unwrap();
                 let reason = handle.wait_timeout_blocking(CALL_TIMEOUT).unwrap();
-                assert!(matches!(
-                    decode_owned::<Atom>(reason).as_str(),
-                    "normal" | "noproc"
-                ));
+                assert!(matches!(reason.as_str(), "normal" | "noproc"));
             }
             drop(handles);
             assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);

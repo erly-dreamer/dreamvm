@@ -2077,7 +2077,6 @@ dependencies = [
  "erly-symbols",
  "inventory",
  "stats_alloc",
- "tempfile",
  "tokio",
  "trybuild",
 ]

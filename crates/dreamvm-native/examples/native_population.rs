@@ -9,8 +9,9 @@
 //!
 //! Each phase prints and flushes a value-only marker, then waits for one stdin
 //! line so the integrator can sample this child's RSS/PSS externally. Public
-//! MemoryStats reports process counts, occupied heap words and queue lengths;
-//! it excludes Rust allocations, allocator metadata and binary backing. This
+//! MemoryStats reports host-process-wide live bytes per allocation category,
+//! and per-process summaries report heap words and queue lengths; neither
+//! includes Rust allocations or allocator metadata. This
 //! embedded consumer installs no CLI allocator or allocator observer. Capture
 //! release and live-pid disappearance are verified separately from retained
 //! directory and allocator capacity, which external process samples include.
@@ -44,28 +45,6 @@ impl Drop for Capture {
     }
 }
 
-#[cfg(feature = "beam")]
-fn decoded_pid(source: OwnedTerm) -> Pid {
-    use dreamvm_native::codec::{
-        OwnedDecodeCapacityRequest, OwnedDecodeProgress, OwnedDecodeSession,
-    };
-    let mut session = OwnedDecodeSession::<Pid>::new(source);
-    loop {
-        session = match session.resume(32) {
-            OwnedDecodeProgress::Pending { session, .. } => session,
-            OwnedDecodeProgress::NeedCapacity {
-                session,
-                request: OwnedDecodeCapacityRequest::CursorWork(required),
-                ..
-            } => session
-                .reserve_cursor_capacity(required)
-                .unwrap_or_else(|_| panic!("identity decode capacity")),
-            OwnedDecodeProgress::Ready { value, .. } => return value,
-            _ => panic!("identity result decodes as the original pid"),
-        };
-    }
-}
-
 fn checkpoint(
     phase: &str,
     node: &Node,
@@ -74,14 +53,11 @@ fn checkpoint(
     drops: usize,
 ) -> MemoryStats {
     let observed = node.memory_stats_blocking().expect("live VM snapshot");
-    assert_eq!(observed.process_count, processes);
-    assert_eq!(observed.total_message_queue_len, 0);
     println!(
-        "native_population phase={phase} child={} processes={} heap_words={} queue_len={} capture_drops={drops}",
+        "native_population phase={phase} child={} processes={processes} processes_bytes={} total_bytes={} capture_drops={drops}",
         std::process::id(),
-        observed.process_count,
-        observed.total_heap_words,
-        observed.total_message_queue_len
+        observed.processes_bytes,
+        observed.total_bytes(),
     );
     io::stdout().flush().expect("phase marker flushes");
     if interactive {
@@ -98,9 +74,7 @@ fn checkpoint(
 }
 
 struct Report {
-    baseline: MemoryStats,
-    populated: MemoryStats,
-    reclaimed: MemoryStats,
+    populated_heap_words: u64,
     drops: usize,
     shutdown: ShutdownOutcome,
 }
@@ -109,24 +83,14 @@ fn run_population(count: usize, mixed: bool, interactive: bool) -> Report {
     assert!((1..=MAX_POPULATION).contains(&count));
     #[cfg(not(feature = "beam"))]
     assert!(!mixed, "mixed population requires BEAM capability");
-    let config = VmConfig::new()
-        .process_limit(ProcessLimit::new(u32::try_from(count + 64).unwrap()).unwrap());
+    let config = VmConfig::new();
     #[cfg(feature = "beam")]
-    let fixture_root = mixed.then(|| {
-        let root = tempfile::tempdir().expect("on-disk fixture staging");
-        let ebin = root.path().join("population/ebin");
-        std::fs::create_dir_all(&ebin).unwrap();
-        std::fs::write(
-            ebin.join("convergence_apply_identity.beam"),
-            dreamvm_test_fixtures::fixture_bytes("convergence_apply_identity"),
-        )
-        .unwrap();
-        root
-    });
-    #[cfg(feature = "beam")]
-    let config = match fixture_root.as_ref() {
-        Some(root) => config.library_dir(root.path()),
-        None => config,
+    let config = if mixed {
+        config.with_beam_bytes(dreamvm_test_fixtures::fixture_bytes(
+            "convergence_apply_identity",
+        ))
+    } else {
+        config
     };
     let vm = Vm::start_blocking(config).expect("population VM starts");
     #[cfg(feature = "beam")]
@@ -141,14 +105,7 @@ fn run_population(count: usize, mixed: bool, interactive: bool) -> Report {
             )
             .expect("explicit identity code admission outside population");
     }
-    let baseline = vm.node().memory_stats_blocking().unwrap();
-    let baseline = checkpoint(
-        "baseline",
-        vm.node(),
-        baseline.process_count,
-        interactive,
-        0,
-    );
+    checkpoint("baseline", vm.node(), 0, interactive, 0);
     let drops = Arc::new(AtomicUsize::new(0));
     // Capacity is the known population bound, and every sender emits once.
     // No readiness sender or channel allocation remains at the population cut.
@@ -163,15 +120,11 @@ fn run_population(count: usize, mixed: bool, interactive: bool) -> Report {
                     let original = ctx.self_pid();
                     #[cfg(feature = "beam")]
                     if mixed && index % 2 == 0 {
-                        let returned = ctx
-                            .apply(
-                                Atom::from_utf8(b"convergence_apply_identity").unwrap(),
-                                Atom::from_utf8(b"target_self").unwrap(),
-                                vec![],
-                            )
+                        let returned: Pid = ctx
+                            .apply("convergence_apply_identity", "target_self", &[] as &[u64])
                             .await
                             .unwrap();
-                        assert_eq!(decoded_pid(returned), original);
+                        assert_eq!(returned, original);
                     }
                     // Report readiness only after the actual public receive
                     // future is pending, not from the kernel status atom.
@@ -210,24 +163,26 @@ fn run_population(count: usize, mixed: bool, interactive: bool) -> Report {
     }
     drop(ready_rx);
     drop(ready_indices);
+    let mut populated_heap_words = 0;
     for process in &handles {
         let summary = process
             .summary_blocking()
             .unwrap()
             .expect("live receiving process");
-        assert_eq!(summary.pid, process.pid().to_erly());
+        assert_eq!(&summary.pid, process.pid());
+        assert!(summary.alive);
         assert_eq!(summary.message_queue_len, 0);
-        assert_eq!(summary.pending_message_count, 0);
+        populated_heap_words += summary.total_heap_words;
     }
     assert_eq!(drops.load(Ordering::Acquire), 0);
-    let populated = checkpoint(
+    checkpoint(
         if mixed {
             "mixed_receiving"
         } else {
             "rust_receiving"
         },
         vm.node(),
-        baseline.process_count + count,
+        count,
         interactive,
         0,
     );
@@ -240,22 +195,12 @@ fn run_population(count: usize, mixed: bool, interactive: bool) -> Report {
         let reason = process
             .wait_timeout_blocking(DEADLINE)
             .expect("original process retires");
-        let reason = reason
-            .as_portable_atom()
-            .expect("normal or reclaimed process");
         assert!(matches!(reason.as_str(), "normal" | "noproc"));
         assert!(process.summary_blocking().unwrap().is_none());
     }
     drop(handles);
     assert_eq!(drops.load(Ordering::Acquire), count);
-    let reclaimed = checkpoint(
-        "reclaimed_live_vm",
-        vm.node(),
-        baseline.process_count,
-        interactive,
-        count,
-    );
-    assert_eq!(reclaimed.total_heap_words, baseline.total_heap_words);
+    checkpoint("reclaimed_live_vm", vm.node(), 0, interactive, count);
     let shutdown = vm.stop_blocking();
     assert_eq!(shutdown, ShutdownOutcome::Drained);
     println!(
@@ -263,9 +208,7 @@ fn run_population(count: usize, mixed: bool, interactive: bool) -> Report {
         drops.load(Ordering::Acquire)
     );
     Report {
-        baseline,
-        populated,
-        reclaimed,
+        populated_heap_words,
         drops: drops.load(Ordering::Acquire),
         shutdown,
     }
@@ -289,14 +232,9 @@ fn main() {
         }
     }
     let report = run_population(count, mixed, true);
-    assert_eq!(
-        report.populated.process_count,
-        report.baseline.process_count + count
-    );
-    assert_eq!(
-        report.reclaimed.process_count,
-        report.baseline.process_count
-    );
+    if !mixed {
+        assert_eq!(report.populated_heap_words, 0);
+    }
     assert_eq!(report.drops, count);
     assert_eq!(report.shutdown, ShutdownOutcome::Drained);
 }
@@ -308,18 +246,10 @@ mod tests {
         let report = run_population(64, mixed, false);
         if !mixed {
             assert_eq!(
-                report.populated.total_heap_words, report.baseline.total_heap_words,
+                report.populated_heap_words, 0,
                 "plain receiving Rust homes construct no BEAM dictionary terms"
             );
         }
-        assert_eq!(
-            report.populated.process_count,
-            report.baseline.process_count + 64
-        );
-        assert_eq!(
-            report.reclaimed.process_count,
-            report.baseline.process_count
-        );
         assert_eq!(report.drops, 64);
         assert_eq!(report.shutdown, ShutdownOutcome::Drained);
     }

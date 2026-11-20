@@ -274,7 +274,9 @@ pub mod codec {
         TurnDecoder, encode_inline_or_slab, encode_to_bif_ctx, encode_to_detached_slab,
         encode_to_inline_words,
     };
-    pub use dreamvm_nif::{BeamException, BigInt, ByteList, Bytes, ConvError, ExceptionClass, OwnedTerm};
+    pub use dreamvm_nif::{
+        BeamException, BigInt, ByteList, Bytes, ConvError, ExceptionClass, OwnedTerm,
+    };
     pub use dreamvm_nif_derive::{NativeDecode as Decode, NativeEncode as Encode};
 }
 
@@ -485,12 +487,12 @@ pub mod process {
         AsyncCtx, AutoShutdown, CallCons, Child, ChildType, CompileError, CoreApplyError,
         CoreCallError, CoreDest, CoreFiberCoroutine, CoreFiberCtx, CoreFiberStep, CoreNode,
         CoreScopedCtx, CoreSendError, DEFAULT_STACK_BYTES, DispatchTypedCalls, EvalError, Fiber,
-        FiberApplyError, FiberCallError, FiberExit, FiberSendError, HandleCall, Modules,
-        NoMessage, Node, ProcessHandle, ProcessHome, ProcessSpec, RecvTimeout, RestartType,
-        ServiceContext, ServiceInitContext, ServiceSpec, ServiceStart, Shutdown, SpawnError,
-        SupervisorChild, SupervisorChildCounts, SupervisorChildStartError, SupervisorChildStatus,
-        SupervisorHandle, SupervisorOperationError, SupervisorSpec, SupervisorStartError,
-        SupervisorStrategy, ThreadCtx, TypedAction, TypedCallReply, TypedGenServer, calls,
+        FiberApplyError, FiberCallError, FiberExit, FiberSendError, HandleCall, Modules, NoMessage,
+        Node, ProcessHandle, ProcessHome, ProcessSpec, RecvTimeout, RestartType, ServiceContext,
+        ServiceInitContext, ServiceSpec, ServiceStart, Shutdown, SpawnError, SupervisorChild,
+        SupervisorChildCounts, SupervisorChildStartError, SupervisorChildStatus, SupervisorHandle,
+        SupervisorOperationError, SupervisorSpec, SupervisorStartError, SupervisorStrategy,
+        ThreadCtx, TypedAction, TypedCallReply, TypedGenServer, calls,
     };
     pub use erly_symbols::{Atom, AtomError, Mfa, MfaParseError, NodeName, Pid, Port, Ref};
 
