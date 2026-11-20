@@ -44,7 +44,7 @@
 //! names the encoding follows `string_as_bin`.
 
 /// Parse bytes into source-free packet roles before either terminal builds.
-pub(crate) fn parse_packet(ptype: PacketType, bytes: &[u8], opts: &Options) -> PacketValue {
+pub fn parse_packet(ptype: PacketType, bytes: &[u8], opts: &Options) -> PacketValue {
     match ptype {
         PacketType::Raw => parse_raw(bytes),
         PacketType::Sized1 => parse_sized(bytes, 1, opts),
@@ -75,26 +75,38 @@ pub(crate) fn parse_packet(ptype: PacketType, bytes: &[u8], opts: &Options) -> P
 /// OTP source: `erl_bif_port.c:1517-1547`. `packet_size` caps body length
 /// (`max_plen`), `line_length` truncates over-long lines (`trunc_len`), and
 /// `line_delimiter` overrides the `\n` line terminator (only valid for `line`).
-pub(crate) struct Options {
+pub struct Options {
     /// `max_plen`: packet body length cap. `None` = no limit (OTP `0`).
-    pub(crate) packet_size: Option<usize>,
+    pub packet_size: Option<usize>,
     /// `trunc_len`: line truncation length. `None` = no limit (OTP `0`).
-    pub(crate) line_length: Option<usize>,
+    pub line_length: Option<usize>,
     /// `delimiter`: line terminator byte. Defaults to `\n`.
-    pub(crate) delimiter: u8,
+    pub delimiter: u8,
 }
 
 /// Detached packet-result tree shared by the raw and resident terminals.
 ///
 /// HTTP byte strings use a flat byte-list role, so a long valid header does
 /// not create a recursive owning cons chain before destination admission.
-pub(crate) enum PacketValue {
+pub enum PacketValue {
+    /// An atom.
     Atom(erly_symbols::Atom),
+    /// An integer.
     Integer(i64),
+    /// A fresh binary.
     Binary(Vec<u8>),
-    InputRange { start: usize, len: usize },
+    /// A sub-binary of the parsed input.
+    InputRange {
+        /// Offset into the input.
+        start: usize,
+        /// Length in bytes.
+        len: usize,
+    },
+    /// A list of byte integers.
     ByteList(Vec<u8>),
+    /// A tuple.
     Tuple(Vec<Self>),
+    /// `[]`.
     Nil,
 }
 
@@ -148,7 +160,8 @@ impl PacketValue {
 /// The SSL/TLS packet form uses the same OTP packet callback as HTTP and is
 /// exercised directly by `decode_packet_SUITE`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PacketType {
+#[allow(missing_docs)]
+pub enum PacketType {
     Raw,      // 0 or `raw`
     Sized1,   // 1
     Sized2,   // 2
@@ -167,7 +180,8 @@ pub(crate) enum PacketType {
 }
 
 impl PacketType {
-    pub(crate) fn from_atom(s: &str) -> Option<Self> {
+    /// The packet type an atom names.
+    pub fn from_atom(s: &str) -> Option<Self> {
         match s {
             "raw" => Some(Self::Raw),
             "line" => Some(Self::Line),
@@ -185,7 +199,8 @@ impl PacketType {
         }
     }
 
-    pub(crate) fn from_int(i: i64) -> Option<Self> {
+    /// The packet type an integer names.
+    pub fn from_int(i: i64) -> Option<Self> {
         match i {
             0 => Some(Self::Raw),
             1 => Some(Self::Sized1),

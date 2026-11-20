@@ -1,0 +1,141 @@
+//! One `poll(2)` thread that drives every inet port's readiness and timeouts.
+//!
+//! Each iteration asks every registered port what it waits for, polls those
+//! descriptors with the nearest timeout, and hands readiness and expiry back to
+//! the port. Control calls wake the thread through a pipe after changing what
+//! a port waits for.
+
+use std::collections::HashMap;
+use std::os::fd::OwnedFd;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::Instant;
+
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
+
+use super::InetPort;
+
+/// What a port currently waits for.
+pub(crate) struct Interest {
+    /// The socket to poll, with `readable` / `writable` interest.
+    pub(crate) socket: Option<(Arc<OwnedFd>, bool, bool)>,
+    /// The earliest pending timeout.
+    pub(crate) deadline: Option<Instant>,
+}
+
+/// Readiness the reactor observed for one port.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Ready {
+    pub(crate) readable: bool,
+    pub(crate) writable: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct Reactor {
+    ports: Mutex<HashMap<u64, Weak<InetPort>>>,
+    wake_tx: OnceLock<OwnedFd>,
+}
+
+impl Reactor {
+    /// Registers `port` under its port word, starting the thread on first use.
+    pub(crate) fn register(self: &Arc<Self>, key: u64, port: &Arc<InetPort>) {
+        lock(&self.ports).insert(key, Arc::downgrade(port));
+        self.start();
+        self.wake();
+    }
+
+    pub(crate) fn deregister(&self, key: u64) {
+        lock(&self.ports).remove(&key);
+        self.wake();
+    }
+
+    /// Makes the thread re-read every port's interest.
+    pub(crate) fn wake(&self) {
+        if let Some(tx) = self.wake_tx.get() {
+            let _ = rustix::io::write(tx, &[1]);
+        }
+    }
+
+    fn start(self: &Arc<Self>) {
+        if self.wake_tx.get().is_some() {
+            return;
+        }
+        let Ok((rx, tx)) = rustix::pipe::pipe_with(
+            rustix::pipe::PipeFlags::CLOEXEC | rustix::pipe::PipeFlags::NONBLOCK,
+        ) else {
+            return;
+        };
+        if self.wake_tx.set(tx).is_err() {
+            return;
+        }
+        let reactor = Arc::downgrade(self);
+        let _ = std::thread::Builder::new()
+            .name("dreamvm-inet-poll".to_owned())
+            .spawn(move || run(&reactor, &rx));
+    }
+}
+
+fn run(reactor: &Weak<Reactor>, wake_rx: &OwnedFd) {
+    let mut drain = [0u8; 64];
+    loop {
+        while matches!(rustix::io::read(wake_rx, &mut drain), Ok(n) if n > 0) {}
+        let Some(this) = reactor.upgrade() else {
+            return;
+        };
+        let ports: Vec<Arc<InetPort>> = lock(&this.ports)
+            .values()
+            .filter_map(Weak::upgrade)
+            .collect();
+        drop(this);
+
+        let interests: Vec<Interest> = ports.iter().map(|p| p.interest()).collect();
+        let deadline = interests.iter().filter_map(|i| i.deadline).min();
+        let mut fds = vec![PollFd::new(wake_rx, PollFlags::IN)];
+        let mut polled = Vec::new();
+        for (idx, interest) in interests.iter().enumerate() {
+            if let Some((socket, read, write)) = &interest.socket {
+                let mut flags = PollFlags::empty();
+                if *read {
+                    flags |= PollFlags::IN;
+                }
+                if *write {
+                    flags |= PollFlags::OUT;
+                }
+                if !flags.is_empty() {
+                    fds.push(PollFd::new(socket.as_ref(), flags));
+                    polled.push(idx);
+                }
+            }
+        }
+        let timeout = deadline.map(|d| {
+            let wait = d.saturating_duration_since(Instant::now());
+            Timespec {
+                tv_sec: i64::try_from(wait.as_secs()).unwrap_or(i64::MAX),
+                tv_nsec: i64::from(wait.subsec_nanos()),
+            }
+        });
+        if let Err(err) = poll(&mut fds, timeout.as_ref())
+            && err != rustix::io::Errno::INTR
+        {
+            return;
+        }
+        let mut ready = vec![Ready::default(); ports.len()];
+        for (fd, &idx) in fds.iter().skip(1).zip(&polled) {
+            let rev = fd.revents();
+            let failed = rev.intersects(PollFlags::ERR | PollFlags::HUP | PollFlags::NVAL);
+            ready[idx] = Ready {
+                readable: failed || rev.contains(PollFlags::IN),
+                writable: failed || rev.contains(PollFlags::OUT),
+            };
+        }
+        drop(fds);
+        drop(interests);
+        let now = Instant::now();
+        for (port, ready) in ports.iter().zip(ready) {
+            port.on_event(ready, now);
+        }
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}

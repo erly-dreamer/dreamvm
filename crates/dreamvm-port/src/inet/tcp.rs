@@ -1,0 +1,996 @@
+//! `tcp_inet`: connect, listen, accept, receive with packet framing, and the
+//! output queue with its watermarks (`tcp_inet_ctl`, `tcp_inet_commandv`,
+//! `tcp_inet_input`, `tcp_inet_output`).
+
+use std::sync::Arc;
+use std::time::Instant;
+
+use dreamvm_bif_erlang::decode_packet::{Options, PacketType, PacketValue, parse_packet};
+use dreamvm_core_actor::io_port_driver::PortConfig;
+use dreamvm_core_word::RawWord;
+use rustix::io::Errno;
+use rustix::net::{RecvFlags, SendFlags, Shutdown, SocketFlags};
+
+use super::opts::{Active, SetTail, pb};
+use super::{
+    AsyncOp, Caller, Ctx, Desc, F_ACC, F_BUSY, F_CON, InetProto, STATE_ACCEPTING, STATE_CLOSED,
+    STATE_CONNECTED, STATE_CONNECTING, STATE_LISTENING, STATE_MULTI_ACCEPTING, STATE_OPEN, Term,
+    addr, be32, deadline_after, error, errno_reply, ok, req,
+};
+use crate::inet::reactor::Ready;
+
+/// `TCP_MAX_PACKET_SIZE`.
+const MAX_PACKET: usize = 64 * 1024 * 1024;
+
+// Packet types beyond `pb` (`TCP_PB_*`).
+const PB_ASN1: u8 = 4;
+const PB_RM: u8 = 5;
+const PB_CDR: u8 = 6;
+const PB_FCGI: u8 = 7;
+const PB_LINE: u8 = 8;
+const PB_TPKT: u8 = 9;
+const PB_HTTP: u8 = 10;
+const PB_HTTPH: u8 = 11;
+const PB_SSL_TLS: u8 = 12;
+const PB_HTTP_BIN: u8 = 13;
+const PB_HTTPH_BIN: u8 = 14;
+
+/// One framed packet at the head of the input buffer.
+struct Packet {
+    /// Bytes it occupies, header included.
+    len: usize,
+    /// The bytes delivered as data (`packet_get_body`).
+    body: Vec<u8>,
+    /// The parsed term for `http*` and `ssl_tls` packets.
+    parsed: Option<Term>,
+}
+
+/// What a send did with its reply.
+enum Sent {
+    /// Reply `ok` now.
+    Ok,
+    /// The port went busy; the reply waits for the queue to drain.
+    Blocked,
+    /// The reply was already sent.
+    Replied,
+}
+
+impl Desc {
+    pub(super) fn tcp_ctl(&mut self, cx: &mut Ctx<'_>, cmd: u32, data: &[u8]) -> Vec<u8> {
+        match cmd {
+            req::OPEN => self.open(data),
+            req::CLOSE => {
+                self.tcp_close_check(cx);
+                self.tcp_desc_close();
+                ok(&[])
+            }
+            req::LISTEN => self.listen(data),
+            req::CONNECT => self.connect(cx, data),
+            req::ACCEPT => self.accept(cx, data),
+            req::TCP_RECV => self.recv_request(cx, data),
+            req::TCP_UNRECV => {
+                if !self.is_connected() {
+                    return error("enotconn");
+                }
+                let mut input = data.to_vec();
+                input.append(&mut self.input);
+                self.input = input;
+                if self.opts.active != Active::Passive {
+                    self.tcp_deliver(cx);
+                }
+                ok(&[])
+            }
+            req::TCP_SHUTDOWN => self.shutdown(cx, data),
+            _ => self.inet_ctl(cx, cmd, data),
+        }
+    }
+
+    fn listen(&mut self, data: &[u8]) -> Vec<u8> {
+        if self.state == STATE_CLOSED || !self.is_open() {
+            return error("exbadport");
+        }
+        let [hi, lo] = *data else {
+            return error("einval");
+        };
+        let Some(fd) = &self.socket else {
+            return error("exbadport");
+        };
+        match rustix::net::listen(fd.as_ref(), i32::from(u16::from_be_bytes([hi, lo]))) {
+            Ok(()) => {
+                self.state = STATE_LISTENING;
+                ok(&[])
+            }
+            Err(e) => errno_reply(e),
+        }
+    }
+
+    fn connect(&mut self, cx: &Ctx<'_>, data: &[u8]) -> Vec<u8> {
+        if !self.is_open() {
+            return error("exbadport");
+        }
+        if self.is_connected() {
+            return error("eisconn");
+        }
+        if self.state & F_CON != 0 || data.len() < 6 {
+            return error("einval");
+        }
+        let Some(tmo) = be32(data) else {
+            return error("einval");
+        };
+        let target = match addr::decode(self.socket_family(), &data[4..]) {
+            Ok((a, _)) => a,
+            Err(e) => return error(e),
+        };
+        let Some(fd) = self.socket.clone() else {
+            return error("exbadport");
+        };
+        match rustix::net::connect(fd.as_ref(), &target) {
+            Ok(()) => {
+                self.state = STATE_CONNECTED;
+                ok(&[])
+            }
+            Err(Errno::INPROGRESS) => {
+                self.state = STATE_CONNECTING;
+                let id = self.next_id();
+                self.op = Some(AsyncOp {
+                    id,
+                    caller: cx.caller,
+                    deadline: deadline_after(tmo),
+                    len: 0,
+                });
+                ok(&id.to_be_bytes())
+            }
+            Err(e) => errno_reply(e),
+        }
+    }
+
+    fn accept(&mut self, cx: &mut Ctx<'_>, data: &[u8]) -> Vec<u8> {
+        let listening = matches!(
+            self.state,
+            STATE_LISTENING | STATE_ACCEPTING | STATE_MULTI_ACCEPTING
+        );
+        let (Some(tmo), true, true) = (be32(data), data.len() == 4, listening) else {
+            return error("einval");
+        };
+        let caller = cx.caller;
+        if self.state == STATE_LISTENING {
+            let Some(fd) = self.socket.clone() else {
+                return error("einval");
+            };
+            match rustix::net::accept_with(fd.as_ref(), SocketFlags::NONBLOCK | SocketFlags::CLOEXEC)
+            {
+                Ok(conn) => {
+                    let id = self.next_id();
+                    let op = AsyncOp {
+                        id,
+                        caller,
+                        deadline: None,
+                        len: 0,
+                    };
+                    match self.spawn_accepted(cx, conn, caller) {
+                        Some(port) => cx.async_ok(op, Term::Word(port)),
+                        None => return error("system_limit"),
+                    }
+                    ok(&id.to_be_bytes())
+                }
+                Err(Errno::AGAIN) => {
+                    let id = self.queue_accept(caller, tmo);
+                    self.state = STATE_ACCEPTING;
+                    ok(&id.to_be_bytes())
+                }
+                Err(e) => errno_reply(e),
+            }
+        } else {
+            let id = self.queue_accept(caller, tmo);
+            self.state = STATE_MULTI_ACCEPTING;
+            ok(&id.to_be_bytes())
+        }
+    }
+
+    fn queue_accept(&mut self, caller: RawWord, tmo: u32) -> u16 {
+        let id = self.next_id();
+        self.accepts.push_back(AsyncOp {
+            id,
+            caller,
+            deadline: deadline_after(tmo),
+            len: 0,
+        });
+        id
+    }
+
+    /// Opens the port for an accepted connection, owned by and linked to `owner`
+    /// (`tcp_inet_copy`). Accepted sockets start passive.
+    fn spawn_accepted(
+        &self,
+        cx: &Ctx<'_>,
+        conn: std::os::fd::OwnedFd,
+        owner: RawWord,
+    ) -> Option<RawWord> {
+        let mut desc = Desc::new(InetProto::Tcp);
+        desc.socket = Some(Arc::new(conn));
+        desc.family = self.family;
+        desc.state = STATE_CONNECTED;
+        desc.opts = self.opts.inherited();
+        let home = owner.as_pid().map_or(0, |(home, _, _)| home);
+        // Accepted ports are not opened with `binary` port I/O.
+        cx.host
+            .open_desc(desc, home, owner, false, PortConfig::default())
+            .ok()
+    }
+
+    fn recv_request(&mut self, cx: &mut Ctx<'_>, data: &[u8]) -> Vec<u8> {
+        if !self.is_connected() {
+            if self.close.delayed_close_recv {
+                self.close.delayed_close_recv = false;
+                self.close.delayed_close_send = false;
+                if self.close.delayed_econnreset {
+                    self.close.delayed_econnreset = false;
+                    return error("econnreset");
+                }
+                return error("closed");
+            }
+            return error("enotconn");
+        }
+        if self.opts.active != Active::Passive || data.len() != 8 {
+            return error("einval");
+        }
+        let (Some(tmo), Some(n)) = (be32(data), be32(&data[4..])) else {
+            return error("einval");
+        };
+        let n = n as usize;
+        if self.opts.htype != pb::RAW && n != 0 {
+            return error("einval");
+        }
+        if n > MAX_PACKET {
+            return error("enomem");
+        }
+        let id = self.next_id();
+        if self.op.is_some() {
+            return error("ealready");
+        }
+        self.op = Some(AsyncOp {
+            id,
+            caller: cx.caller,
+            deadline: None,
+            len: n,
+        });
+        let delivered = self.tcp_recv(cx);
+        if delivered == 0
+            && let Some(op) = self.op.as_mut()
+            && op.id == id
+        {
+            if tmo == 0 {
+                let op = *op;
+                self.op = None;
+                cx.async_error(op, cx.atoms().timeout);
+            } else {
+                op.deadline = deadline_after(tmo);
+            }
+        }
+        ok(&id.to_be_bytes())
+    }
+
+    fn shutdown(&mut self, cx: &mut Ctx<'_>, data: &[u8]) -> Vec<u8> {
+        if !self.is_connected() {
+            return error("enotconn");
+        }
+        let how = match *data {
+            [0] => Shutdown::Read,
+            [1] => Shutdown::Write,
+            [2] => Shutdown::Both,
+            _ => return error("einval"),
+        };
+        if how != Shutdown::Read && self.output_len > 0 {
+            self.close.pending_shutdown = Some(how);
+            return ok(&[]);
+        }
+        let _ = cx;
+        let Some(fd) = &self.socket else {
+            return error("enotconn");
+        };
+        match rustix::net::shutdown(fd.as_ref(), how) {
+            Ok(()) => ok(&[]),
+            Err(e) => {
+                if how != Shutdown::Read {
+                    self.close.shutdown_wr_done = true;
+                }
+                errno_reply(e)
+            }
+        }
+    }
+
+    /// Acts on what SETOPTS changed: start reading, or deliver what is buffered.
+    pub(super) fn after_setopts(&mut self, cx: &mut Ctx<'_>, tail: SetTail) {
+        if self.opts.active != Active::Passive {
+            self.read_closed = false;
+            if self.state == STATE_CLOSED {
+                if self.close.delayed_econnreset {
+                    self.close.delayed_econnreset = false;
+                    self.tcp_error_message(cx, Errno::CONNRESET);
+                }
+                self.tcp_closed_message(cx);
+                if self.opts.exitf {
+                    cx.exit_port(cx.atoms().normal);
+                }
+                return;
+            }
+        }
+        match tail {
+            SetTail::Recv => {
+                self.tcp_recv(cx);
+            }
+            SetTail::Deliver => {
+                self.tcp_deliver(cx);
+            }
+            SetTail::Nothing => {}
+        }
+    }
+
+    /// `(read, write)` interest for the reactor.
+    pub(super) fn tcp_wants(&self) -> (bool, bool) {
+        if self.state == STATE_CONNECTING {
+            return (false, true);
+        }
+        if self.state & F_ACC != 0 {
+            return (!self.accepts.is_empty(), false);
+        }
+        if !self.is_connected() {
+            return (false, false);
+        }
+        let read = !self.read_closed && (self.opts.active != Active::Passive || self.op.is_some());
+        (read, self.output_len > 0)
+    }
+
+    pub(super) fn tcp_event(&mut self, cx: &mut Ctx<'_>, ready: Ready, now: Instant) {
+        if self.state == STATE_CONNECTING {
+            if ready.writable {
+                self.connect_done(cx);
+            } else if self.op.is_some_and(|op| op.deadline.is_some_and(|d| d <= now)) {
+                let op = self.op.take();
+                self.tcp_desc_close();
+                if let Some(op) = op {
+                    cx.async_error(op, cx.atoms().timeout);
+                }
+            }
+            return;
+        }
+        if self.state & F_ACC != 0 {
+            self.accept_event(cx, ready, now);
+            return;
+        }
+        if !self.is_connected() {
+            return;
+        }
+        if ready.writable && self.output_len > 0 {
+            self.tcp_output(cx);
+        }
+        if ready.readable && self.is_connected() {
+            self.tcp_recv(cx);
+        }
+        if let Some(op) = self.op
+            && op.deadline.is_some_and(|d| d <= now)
+        {
+            self.op = None;
+            cx.async_error(op, cx.atoms().timeout);
+        }
+        if self.send_deadline.is_some_and(|d| d <= now) {
+            self.send_timeout(cx);
+        }
+    }
+
+    fn connect_done(&mut self, cx: &mut Ctx<'_>) {
+        let Some(op) = self.op.take() else {
+            return;
+        };
+        let result = self
+            .socket
+            .as_ref()
+            .map_or(Ok(Err(Errno::BADF)), |fd| rustix::net::sockopt::socket_error(fd.as_ref()));
+        match result {
+            Ok(Ok(())) => {
+                self.state = STATE_CONNECTED;
+                cx.async_reply(op, Term::Atom(cx.atoms().ok));
+            }
+            Ok(Err(e)) | Err(e) => {
+                self.state = STATE_OPEN;
+                let reason = cx.errno_atom(e);
+                cx.async_error(op, reason);
+            }
+        }
+    }
+
+    fn accept_event(&mut self, cx: &mut Ctx<'_>, ready: Ready, now: Instant) {
+        // A waiter whose process died is dropped silently (`tcp_inet_process_exit`).
+        self.accepts.retain(|op| cx.is_alive(op.caller));
+        if ready.readable
+            && let Some(fd) = self.socket.clone()
+        {
+            while let Some(&op) = self.accepts.front() {
+                match rustix::net::accept_with(
+                    fd.as_ref(),
+                    SocketFlags::NONBLOCK | SocketFlags::CLOEXEC,
+                ) {
+                    Ok(conn) => {
+                        self.accepts.pop_front();
+                        match self.spawn_accepted(cx, conn, op.caller) {
+                            Some(port) => cx.async_ok(op, Term::Word(port)),
+                            None => cx.async_error(op, cx.atom("system_limit")),
+                        }
+                    }
+                    Err(Errno::AGAIN | Errno::INTR) => break,
+                    Err(e) => {
+                        self.accepts.pop_front();
+                        let reason = cx.errno_atom(e);
+                        cx.async_error(op, reason);
+                        break;
+                    }
+                }
+            }
+        }
+        let expired: Vec<AsyncOp> = self
+            .accepts
+            .iter()
+            .filter(|op| op.deadline.is_some_and(|d| d <= now))
+            .copied()
+            .collect();
+        self.accepts
+            .retain(|op| !op.deadline.is_some_and(|d| d <= now));
+        for op in expired {
+            cx.async_error(op, cx.atoms().timeout);
+        }
+        if self.accepts.is_empty() {
+            self.state = STATE_LISTENING;
+        }
+    }
+
+    /// `tcp_recv`: reads once if the buffer holds no complete packet, then delivers.
+    /// Returns the number of packets delivered.
+    fn tcp_recv(&mut self, cx: &mut Ctx<'_>) -> usize {
+        let delivered = self.tcp_deliver(cx);
+        if delivered > 0 || !self.is_connected() || !self.wants_input() {
+            return delivered;
+        }
+        let Some(fd) = self.socket.clone() else {
+            return 0;
+        };
+        let want = self.read_size();
+        let start = self.input.len();
+        self.input.resize(start + want, 0);
+        let result = rustix::net::recv(fd.as_ref(), &mut self.input[start..], RecvFlags::empty());
+        match result {
+            Ok((0, _)) => {
+                self.input.truncate(start);
+                self.recv_closed(cx);
+                0
+            }
+            Ok((n, _)) => {
+                self.input.truncate(start + n);
+                self.tcp_deliver(cx)
+            }
+            Err(e) => {
+                self.input.truncate(start);
+                match e {
+                    Errno::AGAIN | Errno::INTR => 0,
+                    Errno::CONNRESET if !self.opts.show_econnreset => {
+                        self.recv_closed(cx);
+                        0
+                    }
+                    e => {
+                        self.recv_error(cx, e);
+                        0
+                    }
+                }
+            }
+        }
+    }
+
+    /// Whether anyone takes delivered packets now.
+    fn wants_input(&self) -> bool {
+        self.opts.active != Active::Passive || self.op.is_some()
+    }
+
+    fn read_size(&self) -> usize {
+        let request = self.op.map_or(0, |op| op.len);
+        let missing = request.saturating_sub(self.input.len());
+        self.opts.bufsz.max(missing).max(1)
+    }
+
+    /// `tcp_deliver`: delivers complete packets, one at a time while passive.
+    fn tcp_deliver(&mut self, cx: &mut Ctx<'_>) -> usize {
+        let mut count = 0;
+        while self.wants_input() {
+            let request = if self.opts.active == Active::Passive {
+                self.op.map_or(0, |op| op.len)
+            } else {
+                0
+            };
+            let packet = match self.next_packet(cx, request) {
+                Ok(Some(packet)) => packet,
+                Ok(None) => break,
+                Err(()) => {
+                    self.recv_error(cx, Errno::MSGSIZE);
+                    break;
+                }
+            };
+            self.input.drain(..packet.len);
+            self.stats.input(packet.len);
+            self.reply_data(cx, packet);
+            count += 1;
+            if self.opts.active == Active::Passive {
+                break;
+            }
+        }
+        count
+    }
+
+    /// The packet at the head of the buffer, `None` if it is incomplete.
+    fn next_packet(&mut self, cx: &Ctx<'_>, request: usize) -> Result<Option<Packet>, ()> {
+        if self.input.is_empty() {
+            return Ok(None);
+        }
+        let htype = self.opts.htype;
+        if request > 0 || htype == pb::RAW {
+            let len = if request > 0 { request } else { self.input.len() };
+            if self.input.len() < len {
+                return Ok(None);
+            }
+            let body = self.input[..len].to_vec();
+            return Ok(Some(Packet {
+                len,
+                body,
+                parsed: None,
+            }));
+        }
+        let ptype = match (htype, self.http_state) {
+            (pb::ONE, _) => PacketType::Sized1,
+            (pb::TWO, _) => PacketType::Sized2,
+            (pb::FOUR, _) => PacketType::Sized4,
+            (PB_ASN1, _) => PacketType::Asn1,
+            (PB_RM, _) => PacketType::SunRm,
+            (PB_CDR, _) => PacketType::Cdr,
+            (PB_FCGI, _) => PacketType::Fcgi,
+            (PB_LINE, _) => PacketType::Line,
+            (PB_TPKT, _) => PacketType::Tpkt,
+            (PB_SSL_TLS, _) => PacketType::SslTls,
+            (PB_HTTP, false) => PacketType::Http,
+            (PB_HTTP | PB_HTTPH, _) => PacketType::Httph,
+            (PB_HTTP_BIN, false) => PacketType::HttpBin,
+            (PB_HTTP_BIN | PB_HTTPH_BIN, _) => PacketType::HttphBin,
+            _ => return Err(()),
+        };
+        let opts = Options {
+            packet_size: (self.opts.psize != 0).then_some(self.opts.psize as usize),
+            line_length: (htype == PB_LINE).then_some(self.opts.bufsz),
+            delimiter: self.opts.delimiter,
+        };
+        let input = &self.input;
+        let PacketValue::Tuple(parts) = parse_packet(ptype, input, &opts) else {
+            return Err(());
+        };
+        let mut parts = parts.into_iter();
+        let tag = parts.next();
+        let is = |v: &Option<PacketValue>, name: &str| {
+            matches!(v, Some(PacketValue::Atom(a)) if a.as_str() == name)
+        };
+        if is(&tag, "more") {
+            let cap = self.opts.bufsz.max(self.opts.psize as usize);
+            let unknown = !matches!(parts.next(), Some(PacketValue::Integer(_)));
+            return if unknown && self.input.len() >= cap {
+                Err(())
+            } else {
+                Ok(None)
+            };
+        }
+        if !is(&tag, "ok") {
+            return Err(());
+        }
+        let (Some(value), Some(rest)) = (parts.next(), parts.next()) else {
+            return Err(());
+        };
+        let rest_len = match rest {
+            PacketValue::InputRange { len, .. } => len,
+            PacketValue::Binary(b) => b.len(),
+            _ => return Err(()),
+        };
+        let len = input.len() - rest_len;
+        let head = &input[..len];
+        let body = match htype {
+            pb::ONE => head[1..].to_vec(),
+            pb::TWO => head[2..].to_vec(),
+            pb::FOUR => head[4..].to_vec(),
+            PB_FCGI => head[..len - usize::from(head[6])].to_vec(),
+            _ => head.to_vec(),
+        };
+        let parsed = match htype {
+            PB_HTTP | PB_HTTPH | PB_HTTP_BIN | PB_HTTPH_BIN | PB_SSL_TLS => {
+                Some(packet_term(cx, input, value))
+            }
+            _ => None,
+        };
+        if let Some(Term::Tuple(items)) = &parsed
+            && matches!(items.first(), Some(Term::Atom(a)) if *a == cx.atom("http_request") || *a == cx.atom("http_response"))
+        {
+            self.http_state = true;
+        }
+        if parsed == Some(Term::Atom(cx.atom("http_eoh"))) {
+            self.http_state = false;
+        }
+        Ok(Some(Packet { len, body, parsed }))
+    }
+
+    /// `tcp_reply_data`: one packet to the owner or the receive caller.
+    fn reply_data(&mut self, cx: &mut Ctx<'_>, packet: Packet) {
+        if !self.opts.deliver_term {
+            self.port_data(cx, &packet.body);
+        } else if let Some(parsed) = packet.parsed {
+            let value = self.with_socket(cx, parsed);
+            if self.opts.active == Active::Passive {
+                if let Some(op) = self.op.take() {
+                    cx.async_ok(op, value);
+                }
+            } else if matches!(&value, Term::Tuple(items) if matches!(items.first(), Some(Term::Atom(a)) if *a == cx.atom("ssl_tls")))
+            {
+                cx.to_owner(value);
+            } else {
+                cx.tagged(cx.atom("http"), vec![value]);
+            }
+        } else if self.opts.active == Active::Passive {
+            if let Some(op) = self.op.take() {
+                let data = self.data_term(&packet.body);
+                cx.async_ok(op, data);
+            }
+            return;
+        } else {
+            let data = self.data_term(&packet.body);
+            cx.tagged(cx.atoms().tcp, vec![data]);
+        }
+        self.check_active_to_passive(cx);
+    }
+
+    /// `{ssl_tls, S, Type, Vsn, Bin}` names the socket where `decode_packet` has `[]`.
+    fn with_socket(&self, cx: &Ctx<'_>, value: Term) -> Term {
+        match value {
+            Term::Tuple(mut items)
+                if matches!(items.first(), Some(Term::Atom(a)) if *a == cx.atom("ssl_tls")) =>
+            {
+                if let Some(slot) = items.get_mut(1) {
+                    *slot = cx.port_term();
+                }
+                Term::Tuple(items)
+            }
+            other => other,
+        }
+    }
+
+    /// Handles a `port_command`: `<<TagSize:16, Tag/binary, Data/binary>>`.
+    pub(super) fn tcp_command(&mut self, cx: &mut Ctx<'_>, data: &[u8]) {
+        let Some((caller, payload)) = split_reply_tag(cx, data) else {
+            cx.fail_port(cx.atom("einval"));
+            return;
+        };
+        if !self.is_connected() {
+            let reason = if self.close.delayed_close_send && self.close.delayed_econnreset {
+                "econnreset"
+            } else if self.close.delayed_close_send {
+                self.close.delayed_close_send = false;
+                "closed"
+            } else {
+                "enotconn"
+            };
+            cx.inet_reply_error(caller, cx.atom(reason));
+            return;
+        }
+        self.caller = Some(caller);
+        if self.close.pending_shutdown.is_some() {
+            self.send_error(cx, Errno::PIPE);
+            return;
+        }
+        match self.tcp_sendv(cx, payload) {
+            Sent::Ok => {
+                self.caller = None;
+                cx.inet_reply_ok(caller);
+            }
+            Sent::Blocked => {}
+            Sent::Replied => self.caller = None,
+        }
+    }
+
+    fn tcp_sendv(&mut self, cx: &mut Ctx<'_>, payload: &[u8]) -> Sent {
+        let len = payload.len();
+        let header: Vec<u8> = match self.opts.htype {
+            pb::ONE => vec![len as u8],
+            pb::TWO => (len as u16).to_be_bytes().to_vec(),
+            pb::FOUR => (len as u32).to_be_bytes().to_vec(),
+            _ => Vec::new(),
+        };
+        self.stats.output(len + header.len());
+        let mut bytes = header;
+        bytes.extend_from_slice(payload);
+        if self.output_len > 0 {
+            self.enqueue(bytes);
+            if self.output_len >= self.opts.high {
+                if self.opts.send_timeout == Some(0) {
+                    if let Some(caller) = self.caller {
+                        cx.inet_reply_error(caller, cx.atoms().timeout);
+                    }
+                    return Sent::Replied;
+                }
+                self.busy = true;
+                self.state |= F_BUSY;
+                self.send_deadline = self.opts.send_timeout.and_then(deadline_after);
+                return Sent::Blocked;
+            }
+            return Sent::Ok;
+        }
+        if len == 0 {
+            return Sent::Ok;
+        }
+        if self.opts.delay_send {
+            self.enqueue(bytes);
+            return Sent::Ok;
+        }
+        let Some(fd) = self.socket.clone() else {
+            return Sent::Ok;
+        };
+        match rustix::net::send(fd.as_ref(), &bytes, SendFlags::NOSIGNAL) {
+            Ok(n) if n == bytes.len() => Sent::Ok,
+            Ok(n) => {
+                bytes.drain(..n);
+                self.enqueue(bytes);
+                Sent::Ok
+            }
+            Err(Errno::AGAIN | Errno::INTR) => {
+                self.enqueue(bytes);
+                Sent::Ok
+            }
+            Err(e) => {
+                self.send_error(cx, e);
+                Sent::Replied
+            }
+        }
+    }
+
+    fn enqueue(&mut self, bytes: Vec<u8>) {
+        self.output_len += bytes.len();
+        self.output.push_back(bytes);
+    }
+
+    /// `tcp_inet_output`: writes queued bytes when the socket is writable.
+    fn tcp_output(&mut self, cx: &mut Ctx<'_>) {
+        let Some(fd) = self.socket.clone() else {
+            return;
+        };
+        while let Some(front) = self.output.front() {
+            let chunk_len = front.len() - self.output_offset;
+            let sent = rustix::net::send(fd.as_ref(), &front[self.output_offset..], SendFlags::NOSIGNAL);
+            match sent {
+                Ok(n) => {
+                    self.output_len -= n;
+                    if n == chunk_len {
+                        self.output.pop_front();
+                        self.output_offset = 0;
+                    } else {
+                        self.output_offset += n;
+                    }
+                    if self.busy && self.output_len <= self.opts.low {
+                        self.unbusy(cx);
+                        if let Some(caller) = self.caller.take() {
+                            cx.inet_reply_ok(caller);
+                        }
+                    }
+                    if n < chunk_len {
+                        break;
+                    }
+                }
+                Err(Errno::AGAIN | Errno::INTR) => break,
+                Err(e) => {
+                    self.send_error(cx, e);
+                    return;
+                }
+            }
+        }
+        if self.output_len == 0 {
+            for pid in std::mem::take(&mut self.subscribers) {
+                let msg = Term::Tuple(vec![Term::Atom(cx.atoms().empty_out_q), cx.port_term()]);
+                cx.to_pid(pid, msg);
+            }
+            if let Some(how) = self.close.pending_shutdown.take() {
+                if let Err(e) = rustix::net::shutdown(fd.as_ref(), how) {
+                    self.close.shutdown_wr_done = true;
+                    self.send_error(cx, e);
+                }
+            }
+        }
+    }
+
+    fn unbusy(&mut self, cx: &mut Ctx<'_>) {
+        self.busy = false;
+        self.state &= !F_BUSY;
+        self.send_deadline = None;
+        cx.unbusy = true;
+    }
+
+    /// `tcp_inet_send_timeout`.
+    fn send_timeout(&mut self, cx: &mut Ctx<'_>) {
+        self.unbusy(cx);
+        if let Some(caller) = self.caller.take() {
+            cx.inet_reply_error(caller, cx.atoms().timeout);
+        }
+        if self.opts.send_timeout_close {
+            if self.opts.active != Active::Passive {
+                self.tcp_closed_message(cx);
+                if self.opts.exitf {
+                    cx.exit_port(cx.atoms().normal);
+                    return;
+                }
+            }
+            self.tcp_desc_close();
+        }
+    }
+
+    /// `tcp_send_error` / `tcp_send_or_shutdown_error`.
+    fn send_error(&mut self, cx: &mut Ctx<'_>, err: Errno) {
+        let err = if err == Errno::PIPE && !self.close.shutdown_wr_done {
+            Errno::CONNRESET
+        } else {
+            err
+        };
+        let show = err == Errno::CONNRESET && self.opts.show_econnreset;
+        if self.busy {
+            self.unbusy(cx);
+        }
+        if self.opts.active != Active::Passive {
+            let reason = if show {
+                self.tcp_error_message(cx, err);
+                cx.errno_atom(err)
+            } else {
+                cx.atoms().closed
+            };
+            self.tcp_closed_message(cx);
+            if let Some(caller) = self.caller.take() {
+                cx.inet_reply_error(caller, reason);
+            }
+            if self.opts.exitf {
+                cx.exit_port(cx.atoms().normal);
+            } else {
+                self.tcp_desc_close();
+            }
+        } else {
+            self.tcp_close_check(cx);
+            match self.caller.take() {
+                Some(caller) if caller.pid.as_pid().is_some() => {
+                    let reason = if show {
+                        cx.errno_atom(err)
+                    } else {
+                        cx.atoms().closed
+                    };
+                    cx.inet_reply_error(caller, reason);
+                }
+                _ => self.close.delayed_close_send = true,
+            }
+            self.tcp_desc_close();
+            self.close.delayed_close_recv = true;
+            if show {
+                self.close.delayed_econnreset = true;
+            }
+        }
+    }
+
+    /// `tcp_recv_closed`: the peer closed the connection.
+    fn recv_closed(&mut self, cx: &mut Ctx<'_>) {
+        self.recv_failed(cx, None);
+    }
+
+    /// `tcp_recv_error`.
+    fn recv_error(&mut self, cx: &mut Ctx<'_>, err: Errno) {
+        self.recv_failed(cx, Some(err));
+    }
+
+    fn recv_failed(&mut self, cx: &mut Ctx<'_>, err: Option<Errno>) {
+        if self.busy {
+            self.clear_output();
+            self.unbusy(cx);
+            if let Some(caller) = self.caller.take() {
+                cx.inet_reply_error(caller, cx.atoms().closed);
+            }
+        } else if err.is_none() {
+            self.close.delayed_close_send = true;
+        }
+        self.input.clear();
+        if self.opts.active == Active::Passive {
+            if self.opts.exitf {
+                self.tcp_desc_close();
+            } else {
+                self.read_closed = true;
+            }
+            if let Some(op) = self.op.take() {
+                let reason = err.map_or(cx.atoms().closed, |e| cx.errno_atom(e));
+                cx.async_error(op, reason);
+            }
+        } else {
+            if let Some(e) = err {
+                self.tcp_error_message(cx, e);
+            }
+            self.tcp_closed_message(cx);
+            if self.opts.exitf {
+                let reason = err.map_or(cx.atoms().normal, |e| cx.errno_atom(e));
+                cx.exit_port(reason);
+            } else {
+                self.read_closed = true;
+            }
+        }
+    }
+
+    fn tcp_closed_message(&mut self, cx: &mut Ctx<'_>) {
+        if !self.close.close_sent {
+            self.close.close_sent = true;
+            cx.tagged(cx.atoms().tcp_closed, Vec::new());
+        }
+    }
+
+    fn tcp_error_message(&self, cx: &mut Ctx<'_>, err: Errno) {
+        let reason = cx.errno_atom(err);
+        cx.tagged(cx.atoms().tcp_error, vec![Term::Atom(reason)]);
+    }
+
+    /// `tcp_close_check`: every pending operation gets `{error, closed}`.
+    pub(super) fn tcp_close_check(&mut self, cx: &mut Ctx<'_>) {
+        let closed = cx.atoms().closed;
+        if self.state & F_ACC != 0 {
+            self.state = STATE_LISTENING;
+            for op in std::mem::take(&mut self.accepts) {
+                cx.async_error(op, closed);
+            }
+        } else if let Some(op) = self.op.take() {
+            cx.async_error(op, closed);
+        }
+    }
+
+    /// `tcp_desc_close`.
+    fn tcp_desc_close(&mut self) {
+        self.input.clear();
+        self.clear_output();
+        self.close_socket();
+    }
+}
+
+/// Splits the reply tag `prim_inet` puts before the data of a local caller. `None`
+/// when the tag is cut short, which fails the port with `einval`.
+pub(super) fn split_reply_tag<'d>(cx: &Ctx<'_>, data: &'d [u8]) -> Option<(Caller, &'d [u8])> {
+    if cx.caller.as_pid().is_none() {
+        return Some((
+            Caller {
+                pid: cx.caller,
+                tag: None,
+            },
+            data,
+        ));
+    }
+    let (size, rest) = data.split_first_chunk::<2>()?;
+    let (tag, payload) = rest.split_at_checked(usize::from(u16::from_be_bytes(*size)))?;
+    Some((
+        Caller {
+            pid: cx.caller,
+            tag: super::term::local_ref_from_ext(tag),
+        },
+        payload,
+    ))
+}
+
+
+/// A `decode_packet` value as a message term; ranges index `input`.
+fn packet_term(cx: &Ctx<'_>, input: &[u8], value: PacketValue) -> Term {
+    match value {
+        PacketValue::Atom(a) => Term::Atom(cx.atom(a.as_str())),
+        PacketValue::Integer(n) => Term::Int(n),
+        PacketValue::Binary(b) => Term::Bin(b),
+        PacketValue::InputRange { start, len } => {
+            Term::Bin(input.get(start..start + len).unwrap_or_default().to_vec())
+        }
+        PacketValue::ByteList(b) => Term::string(&b),
+        PacketValue::Tuple(items) => {
+            Term::Tuple(items.into_iter().map(|v| packet_term(cx, input, v)).collect())
+        }
+        PacketValue::Nil => Term::Nil,
+    }
+}

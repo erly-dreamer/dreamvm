@@ -1,0 +1,991 @@
+//! OTP's linked-in `tcp_inet` and `udp_inet` drivers, the classic backend of
+//! `gen_tcp`, `gen_udp` and `inet`.
+//!
+//! `prim_inet` opens the port with `open_port({spawn_driver, "tcp_inet"}, [binary])`
+//! and drives it with `port_control(Port, Request + 16#03f1a300, Data)`, which
+//! answers `[1 | Reply]` or `[0 | ErrnoName]`. Connect, accept and receive answer
+//! `[1, Ref:16]` and complete later with `{inet_async, S, Ref, Status}` to the
+//! caller. Data is sent with `port_command/2,3` behind a reference tag that the
+//! driver echoes in `{inet_reply, S, Status, Ref}`.
+//!
+//! Each port keeps its descriptor (`Desc`) under one lock. Work that must not run
+//! under that lock (messages, closing the port, clearing the busy state) is
+//! collected in a [`Ctx`] and applied after it is released. One `poll(2)` thread
+//! ([`reactor`]) reports readiness and timeouts to every port.
+//!
+//! `inet_drv.c` and `prim_inet.erl` of the pinned OTP are the authority for every
+//! byte and message shape here.
+
+mod addr;
+mod opts;
+mod reactor;
+mod tcp;
+mod term;
+mod udp;
+
+use std::collections::VecDeque;
+use std::os::fd::OwnedFd;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
+
+use dreamvm_core_actor::io_port_driver::{
+    DirectoryIoTrapHost, PortConfig, PortDriver, PortDriverKind, PortError, PortTable,
+    SyncWriteOutcome,
+};
+use dreamvm_core_word::{AtomTable, RawWord};
+use rustix::net::SocketAddrAny;
+
+use addr::Family;
+use opts::Opts;
+use reactor::{Interest, Reactor, Ready};
+use term::Term;
+
+/// `ERTS_INET_DRV_CONTROL_MAGIC_NUMBER`, added to every request code.
+const CONTROL_MAGIC: u32 = 0x03f1_a300;
+
+/// Request codes (`inet_int.hrl`).
+mod req {
+    pub(super) const OPEN: u32 = 1;
+    pub(super) const CLOSE: u32 = 2;
+    pub(super) const CONNECT: u32 = 3;
+    pub(super) const PEER: u32 = 4;
+    pub(super) const NAME: u32 = 5;
+    pub(super) const BIND: u32 = 6;
+    pub(super) const SETOPTS: u32 = 7;
+    pub(super) const GETOPTS: u32 = 8;
+    pub(super) const GETSTAT: u32 = 11;
+    pub(super) const GETHOSTNAME: u32 = 12;
+    pub(super) const GETFD: u32 = 14;
+    pub(super) const GETTYPE: u32 = 15;
+    pub(super) const GETSTATUS: u32 = 16;
+    pub(super) const SETNAME: u32 = 19;
+    pub(super) const SETPEER: u32 = 20;
+    pub(super) const SUBSCRIBE: u32 = 24;
+    pub(super) const ACCEPT: u32 = 26;
+    pub(super) const LISTEN: u32 = 27;
+    pub(super) const GETLADDRS: u32 = 29;
+    pub(super) const GETPADDRS: u32 = 30;
+    pub(super) const TCP_RECV: u32 = 42;
+    pub(super) const TCP_UNRECV: u32 = 43;
+    pub(super) const TCP_SHUTDOWN: u32 = 44;
+    pub(super) const PACKET_RECV: u32 = 60;
+}
+
+// Descriptor state bits and states (`inet_drv.c`).
+const F_OPEN: u32 = 0x0001;
+const F_ACTIVE: u32 = 0x0004;
+const F_LISTEN: u32 = 0x0008;
+const F_CON: u32 = 0x0010;
+const F_ACC: u32 = 0x0020;
+const F_BUSY: u32 = 0x0080;
+const F_MULTI_CLIENT: u32 = 0x0100;
+const STATE_CLOSED: u32 = 0;
+const STATE_OPEN: u32 = F_OPEN;
+const STATE_CONNECTED: u32 = F_ACTIVE | F_OPEN;
+const STATE_LISTENING: u32 = F_LISTEN | F_OPEN;
+const STATE_CONNECTING: u32 = F_CON | F_OPEN;
+const STATE_ACCEPTING: u32 = F_ACC | STATE_LISTENING;
+const STATE_MULTI_ACCEPTING: u32 = STATE_ACCEPTING | F_MULTI_CLIENT;
+
+/// `INET_INFINITY`: a request timeout that never fires.
+const INFINITY: u32 = u32::MAX;
+
+/// Which driver a port runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InetProto {
+    /// `tcp_inet`.
+    Tcp,
+    /// `udp_inet`.
+    Udp,
+}
+
+impl InetProto {
+    /// The driver name `open_port` resolves.
+    #[must_use]
+    pub const fn driver_name(self) -> &'static str {
+        match self {
+            Self::Tcp => "tcp_inet",
+            Self::Udp => "udp_inet",
+        }
+    }
+}
+
+/// Atoms the driver's messages use on every path.
+struct Atoms {
+    ok: u32,
+    error: u32,
+    inet_async: u32,
+    inet_reply: u32,
+    tcp: u32,
+    tcp_closed: u32,
+    tcp_error: u32,
+    tcp_passive: u32,
+    udp: u32,
+    udp_error: u32,
+    udp_passive: u32,
+    data: u32,
+    closed: u32,
+    timeout: u32,
+    empty_out_q: u32,
+    local: u32,
+    normal: u32,
+}
+
+/// What every inet port shares: the port table it lives in, the process directory
+/// its messages go to, the atom table and the readiness thread.
+pub struct InetHost {
+    table: Arc<PortTable>,
+    trap: Arc<DirectoryIoTrapHost>,
+    atom_table: Arc<AtomTable>,
+    atoms: Atoms,
+    reactor: Arc<Reactor>,
+}
+
+impl InetHost {
+    /// Creates the host for ports in `table` that deliver through `trap`.
+    #[must_use]
+    pub fn new(
+        table: Arc<PortTable>,
+        trap: Arc<DirectoryIoTrapHost>,
+        atom_table: Arc<AtomTable>,
+    ) -> Self {
+        let a = |name: &str| atom_table.intern(name);
+        let atoms = Atoms {
+            ok: a("ok"),
+            error: a("error"),
+            inet_async: a("inet_async"),
+            inet_reply: a("inet_reply"),
+            tcp: a("tcp"),
+            tcp_closed: a("tcp_closed"),
+            tcp_error: a("tcp_error"),
+            tcp_passive: a("tcp_passive"),
+            udp: a("udp"),
+            udp_error: a("udp_error"),
+            udp_passive: a("udp_passive"),
+            data: a("data"),
+            closed: a("closed"),
+            timeout: a("timeout"),
+            empty_out_q: a("empty_out_q"),
+            local: a("local"),
+            normal: a("normal"),
+        };
+        Self {
+            table,
+            trap,
+            atom_table,
+            atoms,
+            reactor: Arc::new(Reactor::default()),
+        }
+    }
+
+    fn atom(&self, name: &str) -> u32 {
+        self.atom_table.intern(name)
+    }
+
+    /// Opens a `tcp_inet` or `udp_inet` port owned by `owner`. `binary_io` is the
+    /// port's own `binary` flag, which only `{deliver, port}` output observes.
+    ///
+    /// # Errors
+    /// Returns the [`PortTable`] error when no port slot is free.
+    pub fn open(
+        self: &Arc<Self>,
+        proto: InetProto,
+        sched_home: u16,
+        owner: RawWord,
+        binary_io: bool,
+        config: PortConfig,
+    ) -> Result<RawWord, PortError> {
+        self.open_desc(Desc::new(proto), sched_home, owner, binary_io, config)
+    }
+
+    fn open_desc(
+        self: &Arc<Self>,
+        desc: Desc,
+        sched_home: u16,
+        owner: RawWord,
+        binary_io: bool,
+        config: PortConfig,
+    ) -> Result<RawWord, PortError> {
+        let inet = Arc::new(InetPort {
+            host: Arc::clone(self),
+            port: OnceLock::new(),
+            binary_io,
+            desc: Mutex::new(desc),
+        });
+        let port = self.table.open_port(
+            sched_home,
+            owner,
+            PortDriverKind::Custom(Box::new(InetDriver(Arc::clone(&inet)))),
+            config,
+            self.trap.as_ref(),
+        )?;
+        let _ = inet.port.set(port);
+        self.reactor.register(port.0, &inet);
+        Ok(port)
+    }
+}
+
+/// One inet port: its descriptor and the context to deliver from it.
+pub(crate) struct InetPort {
+    host: Arc<InetHost>,
+    port: OnceLock<RawWord>,
+    binary_io: bool,
+    desc: Mutex<Desc>,
+}
+
+/// The `PortDriver` the port table holds for an inet port.
+struct InetDriver(Arc<InetPort>);
+
+/// A process waiting for an `inet_async` reply.
+#[derive(Clone, Copy, Debug)]
+struct AsyncOp {
+    id: u16,
+    caller: RawWord,
+    deadline: Option<Instant>,
+    /// For a receive: the byte count asked for (`0` = one packet).
+    len: usize,
+}
+
+/// The sender a pending `inet_reply` goes to, and the reference it echoes.
+#[derive(Clone, Copy, Debug)]
+struct Caller {
+    pid: RawWord,
+    tag: Option<[u32; 3]>,
+}
+
+/// `inet_input_count` / `inet_output_count` statistics.
+#[derive(Clone, Copy, Debug, Default)]
+struct Stats {
+    recv_cnt: u64,
+    recv_max: u64,
+    recv_avg: f64,
+    recv_dvi: f64,
+    recv_oct: u64,
+    send_cnt: u64,
+    send_max: u64,
+    send_avg: f64,
+    send_oct: u64,
+}
+
+impl Stats {
+    fn input(&mut self, len: usize) {
+        let len = len as u64;
+        let n = self.recv_cnt.wrapping_add(1).max(1);
+        self.recv_oct = self.recv_oct.wrapping_add(len);
+        let avg = self.recv_avg + (len as f64 - self.recv_avg) / n as f64;
+        self.recv_avg = avg;
+        self.recv_max = self.recv_max.max(len);
+        self.recv_dvi += ((len as f64 - avg) - self.recv_dvi) / n as f64;
+        self.recv_cnt = n;
+    }
+
+    fn output(&mut self, len: usize) {
+        let len = len as u64;
+        let n = self.send_cnt.wrapping_add(1).max(1);
+        self.send_oct = self.send_oct.wrapping_add(len);
+        self.send_avg += (len as f64 - self.send_avg) / n as f64;
+        self.send_max = self.send_max.max(len);
+        self.send_cnt = n;
+    }
+}
+
+/// `tcp_add_flags` that remember a close for the next operation.
+#[derive(Clone, Copy, Debug, Default)]
+struct CloseFlags {
+    /// `{tcp_closed, S}` was sent (it is sent once).
+    close_sent: bool,
+    delayed_close_recv: bool,
+    delayed_close_send: bool,
+    delayed_econnreset: bool,
+    shutdown_wr_done: bool,
+    /// A `shutdown(write | read_write)` waiting for the output queue to drain.
+    pending_shutdown: Option<rustix::net::Shutdown>,
+}
+
+/// The driver descriptor (`inet_descriptor` + `tcp_descriptor` / `udp_descriptor`).
+struct Desc {
+    proto: InetProto,
+    socket: Option<Arc<OwnedFd>>,
+    family: Option<Family>,
+    state: u32,
+    opts: Opts,
+    op_ref: u16,
+    /// The one queued connect / receive (`INET_MAX_ASYNC = 1`).
+    op: Option<AsyncOp>,
+    /// Waiting accepts, in arrival order.
+    accepts: VecDeque<AsyncOp>,
+    /// TCP bytes read and not yet delivered.
+    input: Vec<u8>,
+    /// `http_state`: inside an HTTP header block.
+    http_state: bool,
+    /// TCP output not yet written; the front chunk may be partly written.
+    output: VecDeque<Vec<u8>>,
+    output_offset: usize,
+    output_len: usize,
+    /// The sender of the command being handled, or of the blocked one.
+    caller: Option<Caller>,
+    /// The port is busy because output crossed the high watermark.
+    busy: bool,
+    send_deadline: Option<Instant>,
+    /// Processes waiting for `{empty_out_q, S}`.
+    subscribers: Vec<RawWord>,
+    stats: Stats,
+    close: CloseFlags,
+    /// Reads stopped (`desc_close_read`) while the socket stays connected.
+    read_closed: bool,
+    fake_name: Option<SocketAddrAny>,
+    fake_peer: Option<SocketAddrAny>,
+    /// UDP: the connected peer.
+    remote: Option<SocketAddrAny>,
+    /// UDP: the port timer a receive arms (`driver_set_timer`).
+    timer: Option<Instant>,
+    /// Work a port command could not do while the port table held the port:
+    /// closing the port, or leaving the busy state.
+    deferred_exit: Option<Exit>,
+    deferred_unbusy: bool,
+}
+
+/// How the driver ends its port.
+#[derive(Clone, Debug)]
+struct Exit {
+    reason: Term,
+    /// `driver_exit` unlinks the connected process first; `driver_failure` does not.
+    unlink_owner: bool,
+}
+
+impl Desc {
+    fn new(proto: InetProto) -> Self {
+        Self {
+            proto,
+            socket: None,
+            family: None,
+            state: STATE_CLOSED,
+            opts: Opts::new(proto),
+            op_ref: 0,
+            op: None,
+            accepts: VecDeque::new(),
+            input: Vec::new(),
+            http_state: false,
+            output: VecDeque::new(),
+            output_offset: 0,
+            output_len: 0,
+            caller: None,
+            busy: false,
+            send_deadline: None,
+            subscribers: Vec::new(),
+            stats: Stats::default(),
+            close: CloseFlags::default(),
+            read_closed: false,
+            fake_name: None,
+            fake_peer: None,
+            remote: None,
+            timer: None,
+            deferred_exit: None,
+            deferred_unbusy: false,
+        }
+    }
+
+    fn is_open(&self) -> bool {
+        self.state & F_OPEN != 0
+    }
+
+    fn is_connected(&self) -> bool {
+        self.state & STATE_CONNECTED == STATE_CONNECTED
+    }
+
+    fn next_id(&mut self) -> u16 {
+        let id = self.op_ref;
+        self.op_ref = self.op_ref.wrapping_add(1);
+        id
+    }
+
+    /// `erl_inet_close`: drops the descriptor.
+    fn close_socket(&mut self) {
+        self.socket = None;
+        self.state = STATE_CLOSED;
+    }
+
+    fn socket_family(&self) -> Option<Family> {
+        self.family
+    }
+
+    /// The requests both drivers share (`inet_ctl`).
+    fn inet_ctl(&mut self, cx: &mut Ctx<'_>, cmd: u32, data: &[u8]) -> Vec<u8> {
+        match cmd {
+            req::GETSTAT => self.getstat(data),
+            req::SUBSCRIBE => self.subscribe(cx, data),
+            req::GETOPTS => match opts::get(self, data) {
+                Some(reply) => reply,
+                None => error("einval"),
+            },
+            req::SETOPTS => match opts::set(self, cx, data) {
+                Some(tail) => {
+                    match self.proto {
+                        InetProto::Tcp => self.after_setopts(cx, tail),
+                        InetProto::Udp if self.opts.active == opts::Active::Passive => {
+                            self.timer = None;
+                        }
+                        InetProto::Udp => {}
+                    }
+                    ok(&[])
+                }
+                None => error("einval"),
+            },
+            req::GETSTATUS => ok(&self.state.to_be_bytes()),
+            req::GETTYPE => self.gettype(),
+            req::GETFD => match &self.socket {
+                Some(fd) if self.is_open() => {
+                    ok(&std::os::fd::AsRawFd::as_raw_fd(fd.as_ref()).to_be_bytes())
+                }
+                _ => error("einval"),
+            },
+            req::GETHOSTNAME => {
+                if data.is_empty() {
+                    ok(rustix::system::uname().nodename().to_bytes())
+                } else {
+                    error("einval")
+                }
+            }
+            req::PEER => self.peer(),
+            req::NAME => self.name(),
+            req::SETPEER | req::SETNAME => {
+                let fake = if data.is_empty() {
+                    None
+                } else if data.len() < 2 {
+                    return error("einval");
+                } else {
+                    match addr::decode(self.socket_family(), data) {
+                        Ok((addr, _)) => Some(addr),
+                        Err(e) => return error(e),
+                    }
+                };
+                if cmd == req::SETPEER {
+                    self.fake_peer = fake;
+                } else {
+                    self.fake_name = fake;
+                }
+                ok(&[])
+            }
+            req::GETLADDRS | req::GETPADDRS => self.local_or_peer_addrs(cmd, data),
+            req::BIND => self.bind(data),
+            _ => error("exbadport"),
+        }
+    }
+
+    fn getstat(&self, data: &[u8]) -> Vec<u8> {
+        let s = &self.stats;
+        let mut out = vec![REP_OK];
+        for &code in data {
+            out.push(code);
+            let value: u64 = match code {
+                1 => s.recv_cnt,
+                2 => s.recv_max,
+                3 => s.recv_avg as u64,
+                4 => s.recv_dvi.abs() as u64,
+                5 => s.send_cnt,
+                6 => s.send_max,
+                7 => s.send_avg as u64,
+                8 => self.output_len as u64,
+                9 | 10 => {
+                    let oct = if code == 9 { s.recv_oct } else { s.send_oct };
+                    out.extend_from_slice(&oct.to_be_bytes());
+                    continue;
+                }
+                _ => return error("einval"),
+            };
+            out.extend_from_slice(&(value as u32).to_be_bytes());
+        }
+        out
+    }
+
+    fn subscribe(&mut self, cx: &Ctx<'_>, data: &[u8]) -> Vec<u8> {
+        let mut out = vec![REP_OK];
+        for &code in data {
+            if code != 1 {
+                return error("einval");
+            }
+            out.push(1);
+            out.extend_from_slice(&(self.output_len as u32).to_be_bytes());
+            if self.output_len > 0 && cx.caller.as_pid().is_some() {
+                self.subscribers.push(cx.caller);
+            }
+        }
+        out
+    }
+
+    fn gettype(&self) -> Vec<u8> {
+        let (Some(family), true) = (self.family, self.is_open()) else {
+            return error("einval");
+        };
+        let kind: u32 = match self.proto {
+            InetProto::Tcp => 1,
+            InetProto::Udp => 2,
+        };
+        let mut out = vec![REP_OK];
+        out.extend_from_slice(&u32::from(family.code()).to_be_bytes());
+        out.extend_from_slice(&kind.to_be_bytes());
+        out
+    }
+
+    fn peer(&self) -> Vec<u8> {
+        if self.state & F_ACTIVE == 0 {
+            return error("enotconn");
+        }
+        if let Some(fake) = &self.fake_peer {
+            return addr_reply(fake);
+        }
+        let Some(fd) = &self.socket else {
+            return error("ebadf");
+        };
+        match rustix::net::getpeername(fd.as_ref()) {
+            Ok(Some(peer)) => addr_reply(&peer),
+            Ok(None) => error("einval"),
+            Err(e) => errno_reply(e),
+        }
+    }
+
+    fn name(&self) -> Vec<u8> {
+        if let Some(fake) = &self.fake_name {
+            return addr_reply(fake);
+        }
+        let Some(fd) = &self.socket else {
+            return error("ebadf");
+        };
+        match rustix::net::getsockname(fd.as_ref()) {
+            Ok(name) => addr_reply(&name),
+            Err(e) => errno_reply(e),
+        }
+    }
+
+    fn local_or_peer_addrs(&self, cmd: u32, data: &[u8]) -> Vec<u8> {
+        if data.len() != 4 {
+            return error("einval");
+        }
+        let (Some(fd), true) = (&self.socket, self.is_open()) else {
+            return error("exbadport");
+        };
+        let found = if cmd == req::GETLADDRS {
+            rustix::net::getsockname(fd.as_ref()).map(Some)
+        } else {
+            rustix::net::getpeername(fd.as_ref())
+        };
+        match found {
+            Ok(Some(a)) => {
+                let mut out = vec![REP_OK];
+                if addr::encode(&a, &mut out).is_none() {
+                    return error("einval");
+                }
+                out
+            }
+            Ok(None) => ok(&[]),
+            Err(e) => errno_reply(e),
+        }
+    }
+
+    fn bind(&mut self, data: &[u8]) -> Vec<u8> {
+        if data.len() < 2 {
+            return error("einval");
+        }
+        if self.state != STATE_OPEN {
+            return error("exbadport");
+        }
+        let Some(fd) = self.socket.clone() else {
+            return error("exbadport");
+        };
+        let addr = match addr::decode(self.socket_family(), data) {
+            Ok((addr, _)) => addr,
+            Err(e) => return error(e),
+        };
+        if let Err(e) = rustix::net::bind(fd.as_ref(), &addr) {
+            return errno_reply(e);
+        }
+        let port = match rustix::net::getsockname(fd.as_ref()) {
+            Ok(name) => port_of(&name),
+            Err(e) => return errno_reply(e),
+        };
+        ok(&port.to_be_bytes())
+    }
+
+    /// Creates the socket for `OPEN`: `[Family, Type, Protocol]`.
+    fn open(&mut self, data: &[u8]) -> Vec<u8> {
+        let [af, kind, proto] = *data else {
+            return error("einval");
+        };
+        let Some(family) = Family::from_code(af) else {
+            return error("eafnosupport");
+        };
+        let (want_kind, sock_type, protocols): (u8, _, &[u8]) = match self.proto {
+            InetProto::Tcp => (1, rustix::net::SocketType::STREAM, &[0, 1, 4]),
+            InetProto::Udp => (2, rustix::net::SocketType::DGRAM, &[0, 2]),
+        };
+        if kind != want_kind {
+            return error("einval");
+        }
+        if !protocols.contains(&proto) {
+            return error("eprotonosupport");
+        }
+        if self.state != STATE_CLOSED {
+            return error("exbadseq");
+        }
+        let protocol = match (family, proto) {
+            (Family::Local, _) | (_, 0) => None,
+            (_, 1) => Some(rustix::net::ipproto::TCP),
+            (_, 2) => Some(rustix::net::ipproto::UDP),
+            _ => rustix::net::Protocol::from_raw(
+                std::num::NonZeroU32::new(262).unwrap_or(std::num::NonZeroU32::MIN).into(),
+            )
+            .into(),
+        };
+        let flags = rustix::net::SocketFlags::NONBLOCK | rustix::net::SocketFlags::CLOEXEC;
+        match rustix::net::socket_with(family.os(), sock_type, flags, protocol) {
+            Ok(fd) => {
+                self.socket = Some(Arc::new(fd));
+                self.family = Some(family);
+                self.state = STATE_OPEN;
+                ok(&[])
+            }
+            Err(e) => errno_reply(e),
+        }
+    }
+
+    /// What the reactor should wait for.
+    fn interest(&self) -> Interest {
+        let (read, write) = match self.proto {
+            InetProto::Tcp => self.tcp_wants(),
+            InetProto::Udp => (self.udp_wants_read(), false),
+        };
+        let deadlines = [
+            self.timer,
+            self.op.and_then(|op| op.deadline),
+            self.accepts.iter().filter_map(|op| op.deadline).min(),
+            self.send_deadline,
+        ];
+        Interest {
+            socket: self.socket.clone().map(|fd| (fd, read, write)),
+            deadline: deadlines.into_iter().flatten().min(),
+        }
+    }
+
+    /// Readiness and timeouts from the reactor.
+    fn on_event(&mut self, cx: &mut Ctx<'_>, ready: Ready, now: Instant) {
+        match self.proto {
+            InetProto::Tcp => self.tcp_event(cx, ready, now),
+            InetProto::Udp => self.udp_event(cx, ready, now),
+        }
+    }
+
+    /// `{inet_async, S, Ref, {error, closed}}` to every queued operation (port stop).
+    fn stop(&mut self, cx: &mut Ctx<'_>) {
+        if self.proto == InetProto::Tcp {
+            self.tcp_close_check(cx);
+        } else if let Some(op) = self.op.take() {
+            cx.async_error(op, cx.atoms().closed);
+        }
+        self.input.clear();
+        self.clear_output();
+        self.close_socket();
+    }
+
+    fn clear_output(&mut self) {
+        self.output.clear();
+        self.output_offset = 0;
+        self.output_len = 0;
+    }
+}
+
+/// Deferred work collected under a port's lock.
+struct Ctx<'a> {
+    host: &'a Arc<InetHost>,
+    port: RawWord,
+    binary_io: bool,
+    /// The process running the current control call or command.
+    caller: RawWord,
+    sends: Vec<(Option<RawWord>, Term)>,
+    exit: Option<Exit>,
+    unbusy: bool,
+}
+
+impl<'a> Ctx<'a> {
+    fn atoms(&self) -> &'a Atoms {
+        &self.host.atoms
+    }
+
+    fn atom(&self, name: &str) -> u32 {
+        self.host.atom(name)
+    }
+
+    /// A message to the port's connected process.
+    fn to_owner(&mut self, term: Term) {
+        self.sends.push((None, term));
+    }
+
+    fn to_pid(&mut self, pid: RawWord, term: Term) {
+        self.sends.push((Some(pid), term));
+    }
+
+    fn port_term(&self) -> Term {
+        Term::Word(self.port)
+    }
+
+    fn tagged(&mut self, tag: u32, rest: Vec<Term>) {
+        let mut items = vec![Term::Atom(tag), self.port_term()];
+        items.extend(rest);
+        self.to_owner(Term::Tuple(items));
+    }
+
+    fn error_term(&self, reason: u32) -> Term {
+        Term::Tuple(vec![Term::Atom(self.atoms().error), Term::Atom(reason)])
+    }
+
+    fn errno_atom(&self, errno: rustix::io::Errno) -> u32 {
+        self.atom(&errno_str(errno))
+    }
+
+    /// `{inet_async, S, Ref, Status}` to `op`'s caller.
+    fn async_reply(&mut self, op: AsyncOp, status: Term) {
+        let msg = Term::Tuple(vec![
+            Term::Atom(self.atoms().inet_async),
+            self.port_term(),
+            Term::Int(i64::from(op.id)),
+            status,
+        ]);
+        self.to_pid(op.caller, msg);
+    }
+
+    fn async_ok(&mut self, op: AsyncOp, value: Term) {
+        let status = Term::Tuple(vec![Term::Atom(self.atoms().ok), value]);
+        self.async_reply(op, status);
+    }
+
+    fn async_error(&mut self, op: AsyncOp, reason: u32) {
+        let status = self.error_term(reason);
+        self.async_reply(op, status);
+    }
+
+    /// `{inet_reply, S, Status, Ref}` to `caller`, if it sent a reference.
+    fn inet_reply(&mut self, caller: Caller, status: Term) {
+        let Some(tag) = caller.tag else {
+            return;
+        };
+        let msg = Term::Tuple(vec![
+            Term::Atom(self.atoms().inet_reply),
+            self.port_term(),
+            status,
+            Term::Ref(tag),
+        ]);
+        self.to_pid(caller.pid, msg);
+    }
+
+    fn inet_reply_ok(&mut self, caller: Caller) {
+        self.inet_reply(caller, Term::Atom(self.atoms().ok));
+    }
+
+    fn inet_reply_error(&mut self, caller: Caller, reason: u32) {
+        let status = self.error_term(reason);
+        self.inet_reply(caller, status);
+    }
+
+    /// `driver_exit(Port, Reason)`: the connected process is unlinked first, so
+    /// only other links see the exit.
+    fn exit_port(&mut self, reason: u32) {
+        self.exit = Some(Exit {
+            reason: Term::Atom(reason),
+            unlink_owner: true,
+        });
+    }
+
+    /// `driver_failure_posix`: the port exits with `reason`, links included.
+    fn fail_port(&mut self, reason: u32) {
+        self.exit = Some(Exit {
+            reason: Term::Atom(reason),
+            unlink_owner: false,
+        });
+    }
+
+    fn is_alive(&self, pid: RawWord) -> bool {
+        self.host.trap.dir.is_alive(pid)
+    }
+}
+
+impl InetPort {
+    fn port(&self) -> RawWord {
+        self.port.get().copied().unwrap_or(RawWord::NIL)
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Desc> {
+        self.desc
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Runs `f` on the descriptor, then applies its deferred work. `in_table` is set
+    /// while the port table holds this port's slot (`port_command`), where closing
+    /// the port or leaving the busy state must wait for the reactor.
+    fn with<R>(
+        &self,
+        caller: RawWord,
+        in_table: bool,
+        f: impl FnOnce(&mut Desc, &mut Ctx<'_>) -> R,
+    ) -> R {
+        let mut cx = Ctx {
+            host: &self.host,
+            port: self.port(),
+            binary_io: self.binary_io,
+            caller,
+            sends: Vec::new(),
+            exit: None,
+            unbusy: false,
+        };
+        let (result, deferred) = {
+            let mut desc = self.lock();
+            let result = f(&mut desc, &mut cx);
+            if in_table {
+                if let Some(exit) = cx.exit.take() {
+                    desc.deferred_exit = Some(exit);
+                }
+                desc.deferred_unbusy |= core::mem::take(&mut cx.unbusy);
+            } else {
+                cx.exit = cx.exit.take().or_else(|| desc.deferred_exit.take());
+                cx.unbusy |= core::mem::take(&mut desc.deferred_unbusy);
+            }
+            (result, in_table && (desc.deferred_exit.is_some() || desc.deferred_unbusy))
+        };
+        self.apply(cx);
+        if deferred {
+            self.host.reactor.wake();
+        }
+        result
+    }
+
+    fn apply(&self, cx: Ctx<'_>) {
+        let host = &self.host;
+        let port = cx.port;
+        let owner = RawWord(host.table.lookup_probe(port).connected_owner);
+        for (to, msg) in &cx.sends {
+            let _ = term::send(&host.trap.dir, to.unwrap_or(owner), port, msg);
+        }
+        if cx.unbusy {
+            host.table.set_port_busy(port, false, host.trap.as_ref());
+        }
+        if let Some(exit) = cx.exit {
+            if exit.unlink_owner && owner.as_pid().is_some() {
+                let _ = host.table.unlink_port(port, owner, host.trap.as_ref());
+            }
+            let reason = term::detach(&exit.reason);
+            let _ = host
+                .table
+                .close_port_with_reason(port, &reason, host.trap.as_ref());
+        }
+    }
+
+    pub(crate) fn interest(&self) -> Interest {
+        self.lock().interest()
+    }
+
+    pub(crate) fn on_event(&self, ready: Ready, now: Instant) {
+        self.with(RawWord::NIL, false, |desc, cx| desc.on_event(cx, ready, now));
+    }
+}
+
+impl PortDriver for InetDriver {
+    fn driver_name(&self) -> &'static str {
+        self.0.lock().proto.driver_name()
+    }
+
+    fn try_write_now(&self, data: &[u8]) -> SyncWriteOutcome {
+        self.command_from(RawWord::NIL, data)
+    }
+
+    fn command_from(&self, caller: RawWord, data: &[u8]) -> SyncWriteOutcome {
+        self.0.with(caller, true, |desc, cx| match desc.proto {
+            InetProto::Tcp => desc.tcp_command(cx, data),
+            InetProto::Udp => desc.udp_command(cx, data),
+        });
+        SyncWriteOutcome::Completed
+    }
+
+    fn output_busy(&self) -> bool {
+        self.0.lock().busy
+    }
+
+    fn control(&self, command: u32, data: &[u8]) -> Result<Vec<u8>, u32> {
+        self.control_from(RawWord::NIL, command, data)
+    }
+
+    fn control_from(&self, caller: RawWord, command: u32, data: &[u8]) -> Result<Vec<u8>, u32> {
+        let cmd = command.wrapping_sub(CONTROL_MAGIC);
+        let reply = self.0.with(caller, false, |desc, cx| match desc.proto {
+            InetProto::Tcp => desc.tcp_ctl(cx, cmd, data),
+            InetProto::Udp => desc.udp_ctl(cx, cmd, data),
+        });
+        self.0.host.reactor.wake();
+        Ok(reply)
+    }
+
+    fn call(&self, _command: u32, _data: &[u8]) -> Result<Vec<u8>, u32> {
+        Err(dreamvm_core_word::ATOM_BADARG)
+    }
+
+    fn close(&self) {
+        let port = self.0.port();
+        self.0.with(RawWord::NIL, false, |desc, cx| {
+            desc.stop(cx);
+            // The port is gone: nothing deferred can apply to it any more.
+            cx.exit = None;
+            cx.unbusy = false;
+        });
+        self.0.host.reactor.deregister(port.0);
+    }
+
+    fn soft_busy(&self) -> bool {
+        true
+    }
+}
+
+const REP_ERROR: u8 = 0;
+const REP_OK: u8 = 1;
+
+fn ok(payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(1 + payload.len());
+    out.push(REP_OK);
+    out.extend_from_slice(payload);
+    out
+}
+
+fn error(name: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(1 + name.len());
+    out.push(REP_ERROR);
+    out.extend_from_slice(name.as_bytes());
+    out
+}
+
+/// `erl_errno_id`: the lowercase errno name.
+fn errno_str(errno: rustix::io::Errno) -> String {
+    let code = errno.raw_os_error();
+    crate::errno::errno_name(code).map_or_else(|| format!("errno_{code}"), str::to_owned)
+}
+
+fn errno_reply(errno: rustix::io::Errno) -> Vec<u8> {
+    error(&errno_str(errno))
+}
+
+fn addr_reply(a: &SocketAddrAny) -> Vec<u8> {
+    let mut out = vec![REP_OK];
+    match addr::encode(a, &mut out) {
+        Some(()) => out,
+        None => error("einval"),
+    }
+}
+
+fn port_of(a: &SocketAddrAny) -> u16 {
+    std::net::SocketAddr::try_from(a.clone()).map_or(0, |s| s.port())
+}
+
+fn be32(data: &[u8]) -> Option<u32> {
+    data.first_chunk::<4>().map(|b| u32::from_be_bytes(*b))
+}
+
+/// A request timeout in milliseconds as a deadline (`None` for infinity).
+fn deadline_after(ms: u32) -> Option<Instant> {
+    (ms != INFINITY).then(|| Instant::now() + Duration::from_millis(u64::from(ms)))
+}

@@ -4172,14 +4172,7 @@ pub fn try_eval_port_bif<'code>(
             let Some(bytes) = crate::beam_ops::collect_iodata_turn(env.heap, env.regs[2]) else {
                 return Some(port_err(env, ATOM_BADARG));
             };
-            let res = subs.port_control(
-                port_w,
-                env.self_pid,
-                cmd,
-                &bytes,
-                &mut crate::trace_ops::port_traces(kctx),
-            );
-            match res {
+            match subs.port_control(port_w, env.self_pid, cmd, &bytes) {
                 Ok(out_bytes) if subs.port_control_returns_binary(port_w) => {
                     match crate::beam_ops::alloc_binary_gc(env, &out_bytes) {
                         Ok(bin) => Some(Ok(bin)),

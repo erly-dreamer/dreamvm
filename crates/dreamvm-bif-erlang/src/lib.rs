@@ -20,7 +20,8 @@ use dreamvm_core_bif::canonical_bifs;
 mod checksum;
 #[doc(hidden)]
 pub mod core_bifs;
-mod decode_packet;
+/// The `erlang:decode_packet/3` grammar, shared with the inet port driver's framing.
+pub mod decode_packet;
 mod dist_ctrl;
 mod dreamvm_info;
 mod local_zone;

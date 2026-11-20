@@ -14,7 +14,7 @@
 //! use dreamvm_core_word::AtomTable;
 //! use dreamvm_port::CorePortHost;
 //!
-//! let atoms = AtomTable::with_bootstrap();
+//! let atoms = std::sync::Arc::new(AtomTable::with_bootstrap());
 //! let dir = PidSlotDirectory::new(
 //!     2,
 //!     atoms.intern("kill"),
@@ -49,12 +49,14 @@
 
 pub mod core_port_host;
 pub mod errno;
+mod inet;
 pub mod ram_file;
 pub mod read_framing;
 pub mod trace_ip;
 
 pub use core_port_host::*;
 pub use errno::errno_name;
+pub use inet::{InetHost, InetProto};
 pub use ram_file::{RamFilePort, RamFilePrepareError, RamReply, RamReplyHead};
 pub use read_framing::{OsReadFraming, PacketMode, PortMessage, PreparedReadStep};
 pub use trace_ip::{TraceIpDriver, TraceIpStartError};

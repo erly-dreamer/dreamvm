@@ -2561,13 +2561,12 @@ impl dreamvm_core_actor::CoreSubsystemHooks for CoreVmSubsystems {
     fn port_control(
         &self,
         port: RawWord,
-        caller_pid: RawWord,
+        caller: RawWord,
         cmd: u32,
         data: &[u8],
-        traces: &mut dyn PortTraceSink,
     ) -> Result<Vec<u8>, u32> {
         self.port_host
-            .port_control(port, caller_pid, cmd, data, traces)
+            .port_control(port, caller, cmd, data)
             .map_err(|e| self.map_port_err(e))
     }
 

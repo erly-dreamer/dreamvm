@@ -19,6 +19,7 @@ use std::os::fd::AsFd;
 #[cfg(unix)]
 use std::os::unix::process::ExitStatusExt;
 
+use crate::inet::{InetHost, InetProto};
 use crate::ram_file::{RamFilePort, RamReply};
 use crate::trace_ip::TraceIpDriver;
 use dreamvm_core_actor::io_port_driver::{
@@ -282,6 +283,8 @@ pub enum CorePortOpenName {
     /// Linked-in `runtime_tools` trace port (`trace_ip_drv`), backing `dbg:trace_port(ip, _)`.
     /// Carries the full open command (`"trace_ip_drv <Port> <QueueSize> <Flags>"`).
     TraceIp(String),
+    /// Linked-in classic socket driver (`tcp_inet` / `udp_inet`), backing `prim_inet`.
+    Inet(InetProto),
 }
 
 impl CorePortOpenName {
@@ -839,13 +842,15 @@ pub struct CorePortHost {
     ram_files: Mutex<HashMap<u64, Weak<Mutex<RamFilePort>>>>,
     /// The VM's environment table, which every spawned child starts from.
     environment: Arc<EnvStore>,
+    /// The `tcp_inet` / `udp_inet` drivers' shared state.
+    inet: Arc<InetHost>,
 }
 
 impl CorePortHost {
     /// Creates a new `CorePortHost` wired onto `dir` (`PidSlotDirectory`) and `atoms`.
     pub fn new(
         dir: Arc<PidSlotDirectory>,
-        atoms: &AtomTable,
+        atoms: &Arc<AtomTable>,
         max_ports: usize,
         max_buffer_bytes: usize,
     ) -> Self {
@@ -857,6 +862,11 @@ impl CorePortHost {
             port_atoms.closed,
         ));
         let trap_host = Arc::new(DirectoryIoTrapHost::new(dir, port_atoms.as_port_atom_ids()));
+        let inet = Arc::new(InetHost::new(
+            Arc::clone(&table),
+            Arc::clone(&trap_host),
+            Arc::clone(atoms),
+        ));
         Self {
             table,
             trap_host,
@@ -866,6 +876,7 @@ impl CorePortHost {
             data: Mutex::new(HashMap::new()),
             ram_files: Mutex::new(HashMap::new()),
             environment: Arc::new(EnvStore::from_host()),
+            inet,
         }
     }
 
@@ -1027,6 +1038,11 @@ impl CorePortHost {
                 )?;
                 self.record_meta(port, command, None, &opts);
                 lock_poisoned(&self.ram_files).insert(port.0, Arc::downgrade(&state));
+                Ok(port)
+            }
+            CorePortOpenName::Inet(proto) => {
+                let port = self.inet.open(proto, sched_home, owner_pid, opts.binary_mode, table_cfg)?;
+                self.record_meta(port, proto.driver_name().to_owned(), None, &opts);
                 Ok(port)
             }
             CorePortOpenName::TraceIp(command) => {
@@ -1556,15 +1572,12 @@ impl CorePortHost {
     pub fn port_control(
         &self,
         port: RawWord,
-        caller_pid: RawWord,
+        caller: RawWord,
         command: u32,
         data: &[u8],
         traces: &mut dyn PortTraceSink,
     ) -> Result<Vec<u8>, CorePortErr> {
-        Ok(self.in_call(traces, |host| {
-            self.table
-                .port_control(port, caller_pid, command, data, host)
-        })?)
+        Ok(self.table.port_control(port, caller, command, data)?)
     }
 
     /// Whether `erlang:port_control/3` on `port` answers a binary instead of a byte list.
@@ -2512,6 +2525,8 @@ fn resolve_linked_in_driver(command: &str) -> Option<CorePortOpenName> {
     match command.split(' ').next()? {
         "ram_file_drv" => Some(CorePortOpenName::RamFile(command.to_owned())),
         "trace_ip_drv" => Some(CorePortOpenName::TraceIp(command.to_owned())),
+        "tcp_inet" => Some(CorePortOpenName::Inet(InetProto::Tcp)),
+        "udp_inet" => Some(CorePortOpenName::Inet(InetProto::Udp)),
         _ => None,
     }
 }

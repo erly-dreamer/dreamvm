@@ -86,7 +86,7 @@ fn discover_otp() -> Option<OtpInstallation> {
 
 #[test]
 fn os_spawn_executable_packet2_exit_status_and_port_lifecycle() {
-    let atoms = AtomTable::with_bootstrap();
+    let atoms = Arc::new(AtomTable::with_bootstrap());
     let dir = PidSlotDirectory::new(
         2,
         atoms.intern("kill"),
@@ -119,7 +119,7 @@ fn os_spawn_executable_packet2_exit_status_and_port_lifecycle() {
 
     assert!(host.lookup_probe(port).is_alive());
     let os_pid_bytes = host
-        .port_control(port, owner_pid, CORE_PORT_CTRL_OS_PID, &[], &mut Vec::new())
+        .port_control(port, owner_pid, CORE_PORT_CTRL_OS_PID, &[])
         .expect("query os_pid via port_control");
     assert_eq!(os_pid_bytes.len(), 4);
     assert!(u32::from_be_bytes(os_pid_bytes.try_into().unwrap()) > 0);
@@ -181,14 +181,8 @@ fn os_spawn_executable_packet2_exit_status_and_port_lifecycle() {
     assert_eq!(info.output_bytes, 30);
 
     // Close stdin via `port_control(CORE_PORT_CTRL_CLOSE_STDIN)` so `cat` sees EOF and exits 7!
-    host.port_control(
-        port,
-        owner_pid,
-        CORE_PORT_CTRL_CLOSE_STDIN,
-        &[],
-        &mut Vec::new(),
-    )
-    .expect("close stdin");
+    host.port_control(port, owner_pid, CORE_PORT_CTRL_CLOSE_STDIN, &[])
+        .expect("close stdin");
 
     let tail_msgs = wait_for_msgs(&mut owner, &dir, &mut wheel, 2, Duration::from_secs(3));
     assert!(
@@ -247,7 +241,7 @@ fn os_spawn_executable_packet2_exit_status_and_port_lifecycle() {
 
 #[test]
 fn os_spawn_line_stderr_to_stdout_eof_nouse_stdio_and_closed_msg() {
-    let atoms = AtomTable::with_bootstrap();
+    let atoms = Arc::new(AtomTable::with_bootstrap());
     let dir = PidSlotDirectory::new(
         2,
         atoms.intern("kill"),
@@ -354,7 +348,7 @@ fn os_spawn_line_stderr_to_stdout_eof_nouse_stdio_and_closed_msg() {
 
 #[test]
 fn parse_open_port_raw_terms_and_otp_differential() {
-    let atoms = AtomTable::with_bootstrap();
+    let atoms = Arc::new(AtomTable::with_bootstrap());
     let dir = PidSlotDirectory::new(
         1,
         atoms.intern("kill"),
@@ -448,7 +442,7 @@ fn parse_open_port_raw_terms_and_otp_differential() {
 
 #[test]
 fn otp_differential_line_bare_cr_crlf_eof_and_list_vs_binary_and_env_false() {
-    let atoms = AtomTable::with_bootstrap();
+    let atoms = Arc::new(AtomTable::with_bootstrap());
     let dir = PidSlotDirectory::new(
         2,
         atoms.intern("kill"),
@@ -589,7 +583,7 @@ fn otp_differential_line_bare_cr_crlf_eof_and_list_vs_binary_and_env_false() {
 
 #[test]
 fn packet_4_split_coalesced_reads_and_oversize_packet_cap() {
-    let atoms = AtomTable::with_bootstrap();
+    let atoms = Arc::new(AtomTable::with_bootstrap());
     let dir = PidSlotDirectory::new(
         2,
         atoms.intern("kill"),
@@ -658,8 +652,8 @@ fn packet_4_split_coalesced_reads_and_oversize_packet_cap() {
 }
 
 #[test]
-fn in_only_ebadf_out_only_stay_open_and_closed_children_reaped() {
-    let atoms = AtomTable::with_bootstrap();
+fn in_only_ebadf_out_only_stay_open_and_kill_wait_zero_zombies() {
+    let atoms = Arc::new(AtomTable::with_bootstrap());
     let dir = PidSlotDirectory::new(
         2,
         atoms.intern("kill"),
@@ -734,14 +728,8 @@ fn in_only_ebadf_out_only_stay_open_and_closed_children_reaped() {
         .unwrap(),
         PortCmdResult::SyncOk
     );
-    host.port_control(
-        out_port,
-        owner_pid,
-        CORE_PORT_CTRL_CLOSE_STDIN,
-        &[],
-        &mut Vec::new(),
-    )
-    .unwrap();
+    host.port_control(out_port, owner_pid, CORE_PORT_CTRL_CLOSE_STDIN, &[])
+        .unwrap();
     let out_msgs = wait_for_msgs(&mut owner, &dir, &mut wheel, 2, Duration::from_secs(2));
     assert_eq!(out_msgs.len(), 2); // {Port, {exit_status, 0}} + {'EXIT', Port, normal}
 
@@ -761,13 +749,7 @@ fn in_only_ebadf_out_only_stay_open_and_closed_children_reaped() {
             )
             .expect("spawn /bin/sleep 60");
         let pid_bytes = host
-            .port_control(
-                sleep_port,
-                owner_pid,
-                CORE_PORT_CTRL_OS_PID,
-                &[],
-                &mut Vec::new(),
-            )
+            .port_control(sleep_port, owner_pid, CORE_PORT_CTRL_OS_PID, &[])
             .unwrap();
         let os_pid = u32::from_be_bytes(pid_bytes.try_into().unwrap());
         #[cfg(target_os = "linux")]

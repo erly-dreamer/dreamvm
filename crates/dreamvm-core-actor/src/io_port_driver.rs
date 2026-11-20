@@ -297,6 +297,26 @@ pub trait PortDriver: Send + Sync {
     fn soft_busy(&self) -> bool {
         false
     }
+
+    /// `port_control/3` from `caller`, for drivers that answer the calling process later
+    /// (`driver_caller` in OTP). Defaults to [`Self::control`].
+    fn control_from(&self, caller: RawWord, command: u32, data: &[u8]) -> Result<Vec<u8>, u32> {
+        let _ = caller;
+        self.control(command, data)
+    }
+
+    /// `port_command/2,3` from `caller`. Defaults to [`Self::try_write_now`].
+    fn command_from(&self, caller: RawWord, data: &[u8]) -> SyncWriteOutcome {
+        let _ = caller;
+        self.try_write_now(data)
+    }
+
+    /// Whether a driver that queues output itself has crossed its high watermark
+    /// (`set_busy_port(Port, 1)`). The table asks after each accepted command; the driver
+    /// clears the state with [`PortTable::set_port_busy`].
+    fn output_busy(&self) -> bool {
+        false
+    }
 }
 
 /// Zero-overhead simulated nonblocking TCP socket driver (`tcp_inet`) supporting configurable
@@ -480,6 +500,35 @@ impl PortDriverKind {
             Self::TcpSocketSim(d) => d.control(command, data),
             Self::Pipe(d) => d.control(command, data),
             Self::Custom(d) => d.control(command, data),
+        }
+    }
+
+    #[inline]
+    pub fn control_from(
+        &self,
+        caller: RawWord,
+        command: u32,
+        data: &[u8],
+    ) -> Result<Vec<u8>, u32> {
+        match self {
+            Self::Custom(d) => d.control_from(caller, command, data),
+            _ => self.control(command, data),
+        }
+    }
+
+    #[inline]
+    pub fn command_from(&self, caller: RawWord, data: &[u8]) -> SyncWriteOutcome {
+        match self {
+            Self::Custom(d) => d.command_from(caller, data),
+            _ => self.try_write_now(data),
+        }
+    }
+
+    #[inline]
+    pub fn output_busy(&self) -> bool {
+        match self {
+            Self::Custom(d) => d.output_busy(),
+            _ => false,
         }
     }
 
@@ -2253,14 +2302,15 @@ impl PortTable {
         send_sync_inet_reply: &mut bool,
         close_reason: &mut Option<u32>,
     ) -> Result<PortCmdResult, PortError> {
-        let write_res = match inner.driver.as_ref() {
-            Some(drv) => drv.try_write_now(data),
+        let (write_res, busy) = match inner.driver.as_ref() {
+            Some(drv) => (drv.command_from(caller_pid, data), drv.output_busy()),
             None => return Err(PortError::BadArg),
         };
         match write_res {
             SyncWriteOutcome::Completed => {
                 inner.output_bytes = inner.output_bytes.saturating_add(data.len() as u64);
                 inner.output_msgs = inner.output_msgs.saturating_add(1);
+                inner.busy |= busy;
                 slot.sync_probe(inner);
                 *send_sync_inet_reply = wants_inet_reply;
                 Ok(PortCmdResult::SyncOk)
@@ -3071,22 +3121,6 @@ impl PortTable {
         caller: RawWord,
         cmd: u32,
         data: &[u8],
-        host: &dyn IoTrapHost,
-    ) -> Result<Vec<u8>, PortError> {
-        self.driver_control(port, caller, cmd, data, host)
-    }
-
-    /// `erts_port_control` (`io.c`): a traced port reports the request as
-    /// `'receive'` `{Caller, {control, {Cmd, Data}}}` and its reply as `send`
-    /// `{Port, {control, Reply}}` to the caller. (No driver DREAM implements has
-    /// OTP's `call` callback, so `port_call/3` reports nothing.)
-    fn driver_control(
-        &self,
-        port: RawWord,
-        caller: RawWord,
-        cmd: u32,
-        data: &[u8],
-        host: &dyn IoTrapHost,
     ) -> Result<Vec<u8>, PortError> {
         let Some((generation, local_id)) = unpack_local_port(port) else {
             return Err(PortError::BadArg);
@@ -3104,26 +3138,36 @@ impl PortTable {
             };
             (drv, inner.tracers.clone())
         };
-        trace_receive(host, port, &tracers, caller, || {
-            port_trace::tuple_term(&[
-                port_trace::word(RawWord::atom(ATOM_CONTROL)),
-                port_trace::tuple_term(&[
-                    port_trace::word(RawWord::small(i64::from(cmd))),
-                    port_trace::binary_term(data),
-                ]),
-            ])
-        });
-        let reply = drv.control(cmd, data).map_err(|_| PortError::BadArg)?;
-        trace_send(host, port, &tracers, caller, || {
-            port_trace::tuple_term(&[
-                port_trace::word(port),
-                port_trace::tuple_term(&[
-                    port_trace::word(RawWord::atom(ATOM_CONTROL)),
-                    port_trace::binary_term(&reply),
-                ]),
-            ])
-        });
-        Ok(reply)
+        drv.control_from(caller, cmd, data)
+            .map_err(|_| PortError::BadArg)
+    }
+
+    /// Sets or clears `port`'s busy state for a driver that queues its own output
+    /// (`set_busy_port/2`). Clearing it resumes the processes suspended on the port.
+    pub fn set_port_busy(&self, port: RawWord, busy: bool, host: &dyn IoTrapHost) {
+        let Some((generation, local_id)) = unpack_local_port(port) else {
+            return;
+        };
+        let Some(slot) = self.slot_arc(local_id) else {
+            return;
+        };
+        let waiters: Vec<u64> = {
+            let mut inner = lock_mutex(&slot.inner);
+            if !inner.alive || inner.generation != generation {
+                return;
+            }
+            inner.busy = busy;
+            let waiters = if busy {
+                Vec::new()
+            } else {
+                inner.busy_waiters.drain(..).collect()
+            };
+            slot.sync_probe(&inner);
+            waiters
+        };
+        for waiter in waiters {
+            host.resume_busy_waiter(RawWord(waiter), port);
+        }
     }
 
     /// Whether `port`'s driver accepts `port_command(Port, Data, [force])`.

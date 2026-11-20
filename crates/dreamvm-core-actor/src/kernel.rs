@@ -1716,14 +1716,13 @@ pub trait CoreSubsystemHooks: Send + Sync {
         Err(ATOM_BADARG)
     }
 
-    /// `erlang:port_control/3` / `erts_internal:port_control/3`.
+    /// `erlang:port_control/3` / `erts_internal:port_control/3` from `caller`.
     fn port_control(
         &self,
         port: RawWord,
-        caller_pid: RawWord,
+        caller: RawWord,
         cmd: u32,
         data: &[u8],
-        traces: &mut dyn PortTraceSink,
     ) -> Result<Vec<u8>, u32> {
         Err(ATOM_BADARG)
     }
