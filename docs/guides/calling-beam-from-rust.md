@@ -83,6 +83,7 @@ as compiled `.beam` bytes (`VmConfig::with_beam_bytes` at boot,
 # fn main() -> Result<(), Box<dyn std::error::Error>> {
 # let vm = Vm::start_blocking(VmConfig::new())?;
 # let node = vm.node();
+// Needs OTP's stdlib and compiler applications on the code path.
 let module = node.compile_and_load_blocking(
     "-module(greet).\n-export([hello/1]).\nhello(Name) -> <<\"hello \", Name/binary>>.\n",
     Duration::from_secs(10),
@@ -275,6 +276,7 @@ If a dynamic target is reused, parse it once:
 # fn main() -> Result<(), Box<dyn std::error::Error>> {
 # let vm = Vm::start_blocking(VmConfig::new())?;
 # let node = vm.node();
+// Needs the compiled Elixir module on the code path.
 let target: Mfa = "'Elixir.CallingBeam.Orders':total/2".parse()?;
 let total: Total = node.eval_mfa_blocking(&target, &[1_000_i64, 150], Duration::from_secs(2))?;
 # Ok(()) }

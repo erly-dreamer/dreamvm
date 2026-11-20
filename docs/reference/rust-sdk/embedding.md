@@ -152,6 +152,7 @@ use std::time::Duration;
 use dreamvm_native::prelude::*;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // The path names a host OTP installation.
     let vm = Vm::start_blocking(
         VmConfig::new().library_dir("/usr/lib/erlang/lib"),
     )?;
