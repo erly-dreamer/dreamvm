@@ -7,13 +7,14 @@ It walks through four things in order:
 2. calling a module of your own through a typed import, so the call site has an
    ordinary Rust signature;
 3. making that same call from each of the three Rust process homes, then
-   using `AsyncCtx::call` and a serialized typed service action for requests;
+   using `AsyncCtx::call` and a service that forwards a request with a
+   deferred reply;
 4. seeing what each kind of failure looks like as a typed Rust value.
 
-The `Enum.join/2` call combines a Rust list and a string separator using
-`EncodeSource` arguments. DREAM builds each argument in the receiving
-VM and returns an `OwnedTerm`; an `OwnedDecodeSession<String>` reads that reply
-in bounded slices without borrowing a process heap.
+The `Enum.join/2` call combines a Rust list and a string separator. Arguments
+of different Rust types are each encoded to an `OwnedTerm` first, so one
+`eval_blocking` call can carry both, and the reply decodes straight into a
+`String`.
 
 [Embedded rules](../embedded-rules/) also shows BEAM code calling a linked
 Rust function while Async and Thread callers keep their original pid, mailbox
@@ -21,9 +22,10 @@ and dictionary. Most real applications do both; it and
 [embedded Elixir](../embedded-elixir/) show the round trip.
 
 The process-owned service call uses the caller's pid and mailbox with a
-monitor-alias request. The existing retained service also handles a request by
-suspending its callback, calling the counter under its own pid, and resuming
-with the result. Both operations use the same request contract. Their timeouts
+monitor-alias request. The retained service forwards the same request without
+blocking its mailbox: it takes the caller's reply handle, returns
+`TypedCallReply::NoReply`, and answers through `Node::reply` once the counter
+has replied. Both operations use the same request contract. Their timeouts
 start after registry resolution and cover admission, send, and reply waiting.
 Timeout or dropping an admitted wait cleans up the request while keeping the
 caller alive; the target service continues accepted work. Thread bodies use
@@ -65,7 +67,7 @@ Expected output:
    scheduler fiber  = Total { cents: 850 }
    Node::eval_mfa   = Total { cents: 850 }
    process service call = 42, same pid = true
-   serialized service action request = 42
+   deferred service reply = 42
    nested retained reply = session 7, opaque map size 41, retained fun = true
 4. what failure looks like
    raised     -> ImportError::Raised(error)
@@ -107,7 +109,7 @@ section is a function named after what it teaches.
 Two details are worth pausing on:
 
 - `VmConfig::new()` starts with an **empty BEAM code path**. It can execute
-  bytecode but has no modules to execute. `library_dirs` is what makes `lists`,
+  bytecode but has no modules to execute. `library_dir` is what makes `lists`,
   `Elixir.String`, and the rest reachable. A distributable binary swaps the
   filesystem roots for `RuntimeBundle::elixir` or is assembled with
   `dreamvm build`; the call sites do not change.

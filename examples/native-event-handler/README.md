@@ -25,6 +25,11 @@ returns `{ok, State}`, `handle_event/2` returns `{ok, NewState}`, and
 actual event-manager PID. Normal removal calls `terminate/2` and returns that
 same PID and final count.
 
+Each callback is a `CoreBifEnv` `#[bif]`. It reads the integer state and atom
+arguments directly from their `BifVal` words, takes the event-manager PID from
+`env.self_pid` (the calling process), and encodes its result tuple onto the
+caller's heap with `encode_to_bif_ctx`.
+
 The second handler raises `error:badarg`. OTP removes only that handler,
 passes its caught exception and original state to `terminate/2`, and keeps
 the manager alive. A small Rust termination counter verifies that the error

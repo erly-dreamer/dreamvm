@@ -64,7 +64,7 @@ const EXPECTED: &str = "\
    scheduler fiber  = Total { cents: 850 }
    Node::eval_mfa   = Total { cents: 850 }
    process service call = 42, same pid = true
-   serialized service action request = 42
+   deferred service reply = 42
    nested retained reply = session 7, opaque map size 41, retained fun = true
 4. what failure looks like
    raised     -> ImportError::Raised(error)
