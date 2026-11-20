@@ -2520,7 +2520,7 @@ impl<S: TypedGenServer> ServiceHomeObj for TypedGenServerHome<S> {
                 client_raw: RawWord,
                 tag_ref_id: Option<u64>,
                 raw_tag: RawWord,
-                dispatched: CallDispatch<S>,
+                dispatched: Box<CallDispatch<S>>,
                 /// The reply route the callback did not take.
                 reply_to: Option<ReplyTo>,
             },
@@ -2610,7 +2610,7 @@ impl<S: TypedGenServer> ServiceHomeObj for TypedGenServerHome<S> {
                                     client_raw: client_bw.raw(),
                                     tag_ref_id,
                                     raw_tag: tag_bw.raw(),
-                                    dispatched,
+                                    dispatched: Box::new(dispatched),
                                     reply_to: ctx.current_from.take(),
                                 };
                             }
@@ -2652,7 +2652,7 @@ impl<S: TypedGenServer> ServiceHomeObj for TypedGenServerHome<S> {
                 raw_tag,
                 dispatched,
                 reply_to,
-            } => result.absorb_call(dispatched, reply_to, |slab| {
+            } => result.absorb_call(*dispatched, reply_to, |slab| {
                 // The reply echoes the caller's exact tag; OTP's
                 // `gen:call` matches `{[alias | Mref], Reply}`, not `Mref`.
                 let reply_w = copy_slab_onto_owner(heap, &slab)?;
