@@ -564,6 +564,12 @@ pub enum AsyncDriverCommand {
         catch_exceptions: bool,
     },
     SleepMs(u64),
+    /// Reads, or with a value replaces, `key` in the process dictionary; the
+    /// previous value comes back to the body.
+    Pdict {
+        key: RawWord,
+        value: Option<DetachedTerm>,
+    },
 }
 
 struct AsyncSharedMailbox {
@@ -573,6 +579,8 @@ struct AsyncSharedMailbox {
     waiting_for_msg: bool,
     sleep_done: bool,
     apply_result: Option<Result<DetachedTerm, (RawWord, DetachedTerm)>>,
+    /// The previous value from the last [`AsyncDriverCommand::Pdict`].
+    pdict_result: Option<Option<DetachedTerm>>,
     /// Set when the body runs on a caller's executor rather than the scheduler.
     external: Option<ExternalSide>,
 }
@@ -706,6 +714,27 @@ impl AsyncHandle {
             cell: Arc::clone(&cell),
         });
         PendingRequest { cell }
+    }
+
+    /// Reads `key` in this process's dictionary, first replacing its value
+    /// when `value` is given, and resolves to the previous value.
+    pub fn pdict(
+        &self,
+        key: RawWord,
+        value: Option<DetachedTerm>,
+    ) -> impl Future<Output = Option<DetachedTerm>> + '_ {
+        let mut command = Some(AsyncDriverCommand::Pdict { key, value });
+        core::future::poll_fn(move |_cx| {
+            if let Some(command) = command.take() {
+                self.inner.lock().unwrap().pdict_result = None;
+                self.push_command(command);
+                return Poll::Pending;
+            }
+            match self.inner.lock().unwrap().pdict_result.take() {
+                Some(previous) => Poll::Ready(previous),
+                None => Poll::Pending,
+            }
+        })
     }
 
     /// Invokes a `.beam` `M:F(Args)` on the **exact same `Pid`** via `SuspendedContinuation`!
@@ -854,6 +883,7 @@ impl AsyncFutureHome {
             waiting_for_msg: false,
             sleep_done: false,
             apply_result: None,
+            pdict_result: None,
             external: external.then(|| ExternalSide {
                 waker: None,
                 poke: Waker::from(Arc::clone(&waker_state)),
@@ -904,6 +934,11 @@ impl AsyncFutureHome {
 
     pub fn deliver_apply_outcome(&mut self, res: Result<DetachedTerm, (RawWord, DetachedTerm)>) {
         self.shared.lock().unwrap().apply_result = Some(res);
+    }
+
+    /// Completes the body's pending [`AsyncHandle::pdict`] with the previous value.
+    pub fn deliver_pdict_value(&mut self, previous: Option<DetachedTerm>) {
+        self.shared.lock().unwrap().pdict_result = Some(previous);
     }
 
     pub fn notify_timer_fired(&mut self) {
@@ -1645,4 +1680,57 @@ impl ThreadCtx {
 
 pub struct ThreadHomeHandle {
     pub bridge: Arc<ThreadBridge>,
+}
+
+#[cfg(test)]
+mod gen_call_from_tests {
+    use super::*;
+    use crate::kernel::{alloc_local_ref_on_owner, read_local_ref_id};
+
+    #[test]
+    fn deferred_reply_survives_a_collection_of_the_call_heap() {
+        let mut heap = RegionOwner::with_capacity(64, 64);
+        let client = RawWord::pid(7, 1);
+        let ref_id = alloc_kernel_ref_id();
+        let tag = alloc_local_ref_on_owner(&mut heap, ref_id);
+        let from = GenCallFrom::detach(&mut heap, client, tag);
+        // Local pids and reference tags stay inline: no slab allocation.
+        assert!(matches!(from.client, DetachedTerm::Immediate(_)));
+        assert!(matches!(from.tag, DetachedTerm::InlineWords { .. }));
+        assert_eq!(from.tag_ref_id(), Some(ref_id));
+        assert_eq!(from.client_pid(), Some(client));
+
+        // Nothing roots the original tag, so the collection reclaims it.
+        let _ = heap.collect_minor(&mut [], None);
+        assert_eq!(heap.young_used(), 0);
+
+        let (mut outbound, mut alias_outbound) = (Vec::new(), Vec::new());
+        from.push_reply(
+            &mut heap,
+            RawWord::small(42),
+            &mut outbound,
+            &mut alias_outbound,
+        );
+        assert!(alias_outbound.is_empty());
+        let [(target, reply)] = outbound.as_slice() else {
+            panic!("one reply to the caller pid");
+        };
+        assert_eq!(*target, client);
+        let mut dst = RegionOwner::with_capacity(64, 64);
+        let reply_w = reply.materialize_into(&mut dst);
+        let reply_tag = read_owner_tuple_element(&dst, reply_w, 1);
+        assert_eq!(read_local_ref_id(&dst, reply_tag), Some(ref_id));
+        assert_eq!(
+            read_owner_tuple_element(&dst, reply_w, 2),
+            RawWord::small(42)
+        );
+    }
+
+    fn read_owner_tuple_element(heap: &RegionOwner, tuple: RawWord, pos: usize) -> RawWord {
+        heap.with_turn_read(tuple, |read, bw| {
+            read.tuple_element_1based(bw, pos).map(|e| e.raw())
+        })
+        .flatten()
+        .expect("tuple element")
+    }
 }

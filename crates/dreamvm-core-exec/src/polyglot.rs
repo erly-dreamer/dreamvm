@@ -124,6 +124,7 @@ fn drive_home_turn(
             let poll_res = fh.poll_future();
             let cmds = fh.drain_commands();
             let mut scheduled_timer: Option<u64> = None;
+            let mut pdict_answered = false;
             for cmd in cmds {
                 match cmd {
                     AsyncDriverCommand::Send { target, payload } => {
@@ -210,6 +211,16 @@ fn drive_home_turn(
                         let tok = timer_wheel.schedule(ms, pid.0);
                         scheduled_timer = Some(tok.0);
                     }
+                    AsyncDriverCommand::Pdict { key, value } => {
+                        let previous = dreamvm_core_actor::exchange_pdict_entry(
+                            &mut actor.exec.cold_suspended,
+                            &mut actor.exec.heap,
+                            key,
+                            value,
+                        );
+                        fh.deliver_pdict_value(previous);
+                        pdict_answered = true;
+                    }
                 }
             }
 
@@ -219,7 +230,7 @@ fn drive_home_turn(
             match poll_res {
                 Poll::Ready(ret_val) => TurnOutcome::completed(ret_val),
                 Poll::Pending => {
-                    if apply_req.is_some() {
+                    if apply_req.is_some() || (pdict_answered && !fh.is_external()) {
                         TurnOutcome::YIELD
                     } else if let Some(tok_raw) = scheduled_timer {
                         TurnOutcome::waiting_timer(tok_raw)
@@ -437,7 +448,7 @@ fn drive_home_turn(
 fn collect_native_home_young(actor: &mut Actor) {
     if !matches!(
         actor.exec.home,
-        ExecutionHome::RustService(_) | ExecutionHome::RustThread(_) | ExecutionHome::RustScoped(_)
+        ExecutionHome::RustService(_) | ExecutionHome::RustThread(_)
     ) {
         return;
     }

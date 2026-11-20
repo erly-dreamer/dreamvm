@@ -1,6 +1,7 @@
 //! Unified Next-Gen VM (`CoreVm` / `CoreVmBuilder` / `CoreNode`) and all 5
 //! same-PID polyglot Rust process homes (`CoreAsyncCtx`, `CoreThreadCtx`,
-//! `CoreFiberCtx`, `CoreTypedService`, and `CoreNode::with_process`).
+//! `CoreFiberCtx`, `CoreTypedService`, and the external `CoreAsyncCtx` of
+//! `with_process`).
 
 use core::future::Future;
 use core::pin::Pin;
@@ -15,10 +16,9 @@ use std::time::{Duration, Instant};
 
 use dreamvm_core_actor::{
     ALIAS_REF_FLAG, AsyncFutureHome, AsyncHandle, DetachedTerm, FiberCoroutine, FiberCtx,
-    FiberStep, GenReplyRoute, MigrationError, PendingRequest, PendingSpawn, PidSlotDirectory,
-    ProcessEffect, ScopedProcessCtx, ServiceHomeObj, SpawnMemOpts, SpawnTarget, ThreadBridge,
-    ThreadCtx, ThreadOutboundEffect, ThreadTierPool, alloc_kernel_ref_id, alloc_local_ref_on_owner,
-    rust_panic_exit_reason,
+    FiberStep, MigrationError, PendingRequest, PendingSpawn, PidSlotDirectory, ProcessEffect,
+    ServiceHomeObj, SpawnMemOpts, SpawnTarget, ThreadBridge, ThreadCtx, ThreadOutboundEffect,
+    ThreadTierPool, alloc_kernel_ref_id, alloc_local_ref_on_owner, rust_panic_exit_reason,
 };
 use dreamvm_core_bif::nif_rustler_bridge::DetachedTermSlab;
 #[cfg(feature = "beam")]
@@ -1222,6 +1222,39 @@ impl CoreAsyncCtx {
     #[must_use]
     pub const fn resource_owner(&self) -> &CoreResourceOwner {
         &self.owner
+    }
+
+    /// `put(Key, Value)` with the atom `key` in this process's dictionary, the
+    /// one BEAM code applied on this pid reads; returns the previous value.
+    pub async fn pdict_put<V, Prev>(&self, key: &str, val: &V) -> Result<Option<Prev>, CallError>
+    where
+        V: NifBeamEncode,
+        Prev: for<'turn> NifBeamDecode<'turn>,
+    {
+        let value = encode_to_detached(val, &self.inner.atoms, Some(&self.inner.resources))
+            .map_err(CallError::Encode)?;
+        let key = RawWord::atom(self.inner.atoms.intern(key));
+        match self.handle.pdict(key, Some(value)).await {
+            Some(old) => decode_from_detached(&old, &self.inner.atoms, Some(&self.inner.resources))
+                .map(Some)
+                .map_err(|e| CallError::decode(self.inner.owned_term(&old), e)),
+            None => Ok(None),
+        }
+    }
+
+    /// `get(Key)` for the atom `key` in this process's dictionary.
+    pub async fn pdict_get<V>(&self, key: &str) -> Result<Option<V>, CoreDecodeError>
+    where
+        V: for<'turn> NifBeamDecode<'turn>,
+    {
+        // A key never interned was never put.
+        let Some(atom) = lookup_atom_existing(&self.inner.atoms, key) else {
+            return Ok(None);
+        };
+        let Some(det) = self.handle.pdict(RawWord::atom(atom), None).await else {
+            return Ok(None);
+        };
+        decode_from_detached(&det, &self.inner.atoms, Some(&self.inner.resources)).map(Some)
     }
 
     /// Registers `name` for this actor in `PidSlotDirectory`.
@@ -2822,175 +2855,36 @@ impl FiberCoroutine for StackfulFiberDriver {
 }
 
 // ============================================================================
-// Home 5: `CoreScopedCtx` (`CoreNode::with_process`, `!Send + !'static`)
+// Home 5: an external `CoreAsyncCtx` (`with_process`)
 // ============================================================================
 
-/// Caller-stack process context lent to [`CoreNode::with_process`].
-///
-/// Deliberately `!Send` (`PhantomData<&'scope mut ()>`): closures passed to
-/// `with_process` run on the caller's stack/executor and may freely borrow
-/// `!Send` (`Rc<RefCell<_>>`) and `!'static` (`&mut local`) values while
-/// operating as a real BEAM `Pid` with its own mailbox, process dictionary,
-/// links/monitors, and `CoreResourceOwner`.
-pub struct CoreScopedCtx<'scope, 'ctx> {
-    raw_ctx: &'ctx mut ScopedProcessCtx<'scope>,
-    inner: &'ctx Arc<CoreNodeInner>,
-    owner: CoreResourceOwner,
-    pdict: HashMap<String, DetachedTerm>,
-    unread_stash: VecDeque<DetachedTerm>,
+/// Why a body lent a process by [`CoreNode::with_external_process`] returned no value.
+pub(crate) enum CoreScopeEnd {
+    /// The process could not be spawned.
+    Spawn(CoreSpawnError),
+    /// The process terminated, for example from an exit signal, before the body returned.
+    Closed,
+    /// The body panicked; the process was killed.
+    Panicked(Box<dyn std::any::Any + Send>),
 }
 
-impl<'scope, 'ctx> CoreScopedCtx<'scope, 'ctx> {
-    /// Returns the borrowed process's immediate `RawWord` PID.
-    #[inline(always)]
-    #[must_use]
-    pub fn raw_pid(&self) -> RawWord {
-        self.raw_ctx.self_pid()
-    }
+/// Ends an external process: normally once its body returned, otherwise with
+/// `exit(self(), kill)` when the body panicked or its future was dropped.
+struct ExternalScopeGuard {
+    handle: AsyncHandle,
+    kill: RawWord,
+    finished: bool,
+}
 
-    /// Returns the borrowed process's canonical `erly_symbols::Pid`.
-    #[must_use]
-    pub fn self_pid(&self) -> ErlPid {
-        self.inner.raw_to_erly_pid(self.raw_ctx.self_pid())
-    }
-
-    /// Borrows this scope's `CoreResourceOwner` capability; any resource bound
-    /// to it fires `on_owner_down` when `with_process` returns, panics, or drops.
-    #[inline(always)]
-    #[must_use]
-    pub const fn resource_owner(&self) -> &CoreResourceOwner {
-        &self.owner
-    }
-
-    /// Stores a typed value in this scoped process's process dictionary, returning
-    /// the previous value if present.
-    pub fn pdict_put<V, Prev>(&mut self, key: &str, val: &V) -> Result<Option<Prev>, CallError>
-    where
-        V: NifBeamEncode,
-        Prev: for<'turn> NifBeamDecode<'turn>,
-    {
-        let det = self.inner.encode_detached(val).map_err(CallError::Encode)?;
-        let prev = self.pdict.insert(key.to_owned(), det);
-        match prev {
-            Some(old) => decode_from_detached(&old, &self.inner.atoms, Some(&self.inner.resources))
-                .map(Some)
-                .map_err(|e| CallError::decode(self.inner.owned_term(&old), e)),
-            None => Ok(None),
-        }
-    }
-
-    /// Reads a typed value from this scoped process's process dictionary.
-    pub fn pdict_get<V>(&self, key: &str) -> Result<Option<V>, CoreDecodeError>
-    where
-        V: for<'turn> NifBeamDecode<'turn>,
-    {
-        let Some(det) = self.pdict.get(key) else {
-            return Ok(None);
-        };
-        decode_from_detached(det, &self.inner.atoms, Some(&self.inner.resources)).map(Some)
-    }
-
-    /// Sends a typed `BeamEncode` message to `target`.
-    pub fn send<M: NifBeamEncode>(
-        &mut self,
-        target: impl Into<CoreDest>,
-        msg: &M,
-    ) -> Result<(), SendError> {
-        let dst = target.into();
-        let Some(target_raw) = self.inner.send_target(&dst)? else {
-            return Ok(());
-        };
-        let w = self
-            .inner
-            .encode_on(msg, &mut self.raw_ctx.heap)
-            .map_err(SendError::Encode)?;
-        let det = DetachedTerm::from_owner(&mut self.raw_ctx.heap, w);
-        self.raw_ctx.send(target_raw, det);
-        Ok(())
-    }
-
-    /// Receives a typed `BeamDecode` message within `timeout`.
-    pub fn recv_timeout<M>(&mut self, timeout: Duration) -> Result<M, CoreRecvTimeoutError>
-    where
-        M: for<'turn> NifBeamDecode<'turn>,
-    {
-        let det_opt = if let Some(stashed) = self.unread_stash.pop_front() {
-            Some(stashed)
-        } else {
-            self.raw_ctx.recv_timeout(timeout)
-        };
-        let Some(det) = det_opt else {
-            return Err(CoreRecvTimeoutError::Timeout);
-        };
-        decode_from_detached(&det, &self.inner.atoms, Some(&self.inner.resources))
-            .map_err(CoreRecvTimeoutError::Decode)
-    }
-
-    /// Synchronous OTP `$gen_call` using this borrowed process's real `Pid` & mailbox!
-    pub fn call<Req, Resp>(
-        &mut self,
-        target: impl Into<CoreDest>,
-        req: &Req,
-        timeout: Duration,
-    ) -> Result<Resp, CallError>
-    where
-        Req: NifBeamEncode,
-        Resp: for<'turn> NifBeamDecode<'turn>,
-    {
-        let dst = target.into();
-        let Some(target_raw) = self.inner.resolve_dest(&dst) else {
-            return Err(CallError::noproc());
-        };
-        if target_raw == self.raw_ctx.self_pid() {
-            return Err(CallError::CallingSelf);
-        }
-        let mon_ref = self.raw_ctx.monitor(target_raw);
-        let tag_ref_id = alloc_kernel_ref_id();
-        let req_w = self
-            .inner
-            .encode_on(req, &mut self.raw_ctx.heap)
-            .map_err(CallError::Encode)?;
-        let tag_w = alloc_local_ref_on_owner(&mut self.raw_ctx.heap, tag_ref_id);
-        let atom_gen_call = self.inner.atoms.intern("$gen_call");
-        ensure_proc_vec_space(&mut self.raw_ctx.heap.young, self.raw_ctx.heap.young_top, 7);
-        let from_idx = self.raw_ctx.heap.young_top;
-        self.raw_ctx.heap.young[from_idx] = RawWord::tuple_header(2);
-        self.raw_ctx.heap.young[from_idx + 1] = self.raw_ctx.self_pid();
-        self.raw_ctx.heap.young[from_idx + 2] = tag_w;
-        let from_tup = RawWord::direct(TAG_TUPLE, SPACE_YOUNG, from_idx);
-        let call_idx = from_idx + 3;
-        self.raw_ctx.heap.young[call_idx] = RawWord::tuple_header(3);
-        self.raw_ctx.heap.young[call_idx + 1] = RawWord::atom(atom_gen_call);
-        self.raw_ctx.heap.young[call_idx + 2] = from_tup;
-        self.raw_ctx.heap.young[call_idx + 3] = req_w;
-        self.raw_ctx.heap.young_top = call_idx + 4;
-        let env_tup = RawWord::direct(TAG_TUPLE, SPACE_YOUNG, call_idx);
-        let env_det = DetachedTerm::from_owner(&mut self.raw_ctx.heap, env_tup);
-        self.raw_ctx.send(target_raw, env_det);
-
-        let deadline = Instant::now() + timeout;
-        loop {
-            let rem = deadline.saturating_duration_since(Instant::now());
-            if rem.is_zero() {
-                return Err(CallError::Timeout);
-            }
-            let Some(msg_det) = self.raw_ctx.recv_timeout(rem) else {
-                return Err(CallError::Timeout);
-            };
-            match match_sync_call_msg(&mut self.raw_ctx.heap, &msg_det, tag_ref_id, mon_ref) {
-                Some(SyncCallMatch::Reply(reply_det)) => {
-                    return decode_from_detached(
-                        &reply_det,
-                        &self.inner.atoms,
-                        Some(&self.inner.resources),
-                    )
-                    .map_err(|e| CallError::decode(self.inner.owned_term(&reply_det), e));
-                }
-                Some(SyncCallMatch::Down(reason_det)) => {
-                    return Err(CallError::ServerDown(self.inner.owned_term(&reason_det)));
-                }
-                None => self.unread_stash.push_back(msg_det),
-            }
+impl Drop for ExternalScopeGuard {
+    fn drop(&mut self) {
+        if self.finished {
+            self.handle.finish();
+        } else if !self.handle.is_closed() {
+            self.handle.effect(ProcessEffect::Exit {
+                target: self.handle.self_pid(),
+                reason: DetachedTerm::immediate(self.kill),
+            });
         }
     }
 }
@@ -3713,122 +3607,79 @@ impl CoreNode {
         })
     }
 
-    /// Lends a reusable real `Actor` `Pid`, mailbox, process dictionary, and
-    /// `CoreResourceOwner` to a caller-stack closure (`!Send + !'static` allowed!).
+    /// Runs `body` on the caller's executor as a real process: its context has
+    /// this process's pid, mailbox, process dictionary, and resource owner,
+    /// while the scheduler only runs the commands the body issues.
     ///
-    /// Normal return closes the actor with `:normal` and fires `on_owner_down`;
-    /// panicking or dropping early emits `AbortKilled` and fires `on_owner_down`
-    /// before resuming unwind!
-    pub fn with_process<F, R>(&self, f: F) -> Result<R, CoreSpawnError>
-    where
-        F: FnOnce(&mut CoreScopedCtx<'_, '_>) -> R,
-    {
+    /// The process exits `normal` once the body returns, and is killed when the
+    /// body panics or this future is dropped first. Its resource owner goes
+    /// down in every case.
+    pub(crate) async fn with_external_process<Fut: Future>(
+        &self,
+        body: impl FnOnce(CoreAsyncCtx) -> Fut,
+    ) -> Result<Fut::Output, CoreScopeEnd> {
         if self.inner.stopped.load(Ordering::Acquire) {
-            return Err(CoreSpawnError::VmStopped);
+            return Err(CoreScopeEnd::Spawn(CoreSpawnError::VmStopped));
         }
-        let inner_ref = &self.inner;
-        let run_scoped = |raw_ctx: &mut ScopedProcessCtx<'_>| -> R {
-            let cpid = CorePid::from_raw(raw_ctx.self_pid()).unwrap_or_else(|| CorePid::new(0, 1));
-            let owner = inner_ref.owners.owner_for(cpid);
-            let _owner_guard = OwnerDownOnDrop {
-                owners: Arc::clone(&inner_ref.owners),
-                pid: cpid,
-            };
-            let mut scoped = CoreScopedCtx {
-                raw_ctx,
-                inner: inner_ref,
-                owner,
-                pdict: HashMap::new(),
-                unread_stash: VecDeque::new(),
-            };
-            f(&mut scoped)
+        let dir = &self.inner.dir;
+        let (sched_id, raw_pid, slot_idx) = dir
+            .try_reserve_pid_round_robin()
+            .ok_or(CoreScopeEnd::Spawn(CoreSpawnError::ProcessLimitReached))?;
+        let (home, handle) = AsyncFutureHome::external(raw_pid, Arc::clone(dir));
+        let cpid = CorePid::from_raw(raw_pid).unwrap_or_else(|| CorePid::new(0, 1));
+        let _owner_down = OwnerDownOnDrop {
+            owners: Arc::clone(&self.inner.owners),
+            pid: cpid,
         };
-
-        let unwind_res = match &self.inner.backend {
-            #[cfg(feature = "beam")]
-            CorePoolBackend::Beam(mtx) => {
-                let pool_guard = mtx
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let Some(pool) = pool_guard.as_ref() else {
-                    return Err(CoreSpawnError::VmStopped);
-                };
-                let (sched_id, pid, slot_idx) = pool
-                    .dir
-                    .try_reserve_pid_round_robin()
-                    .ok_or(CoreSpawnError::ProcessLimitReached)?;
-                let bridge = Arc::new(dreamvm_core_actor::ScopedBridge::new());
-                let dir_wake = Arc::clone(&pool.dir);
-                let wake_fn: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-                    let _ = dir_wake.send_signal(pid, dreamvm_core_actor::SignalEnvelope::PollHome);
-                });
-                pool.dir.shards[sched_id as usize].enqueue_spawn(
-                    dreamvm_core_actor::PendingSpawn {
-                        pid,
-                        slot_idx,
-                        target: dreamvm_core_actor::SpawnTarget::RustScoped(Arc::clone(&bridge)),
-                        initial_link: None,
-                        initial_monitor: None,
-                        young_cap: 128,
-                        old_cap: 128,
-                        mem_opts: dreamvm_core_actor::SpawnMemOpts::default(),
-                        group_leader: None,
-                    },
-                );
-                drop(pool_guard);
-                let mut raw_ctx = ScopedProcessCtx::new(pid, bridge, wake_fn);
-                let res = catch_unwind(AssertUnwindSafe(|| run_scoped(&mut raw_ctx)));
-                if res.is_ok() {
-                    raw_ctx.finish_cleanly(DetachedTerm::immediate(RawWord::atom(ATOM_OK)));
-                }
-                res
-            }
-            CorePoolBackend::Native(mtx) => {
-                let pool_guard = mtx
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let Some(pool) = pool_guard.as_ref() else {
-                    return Err(CoreSpawnError::VmStopped);
-                };
-                let (sched_id, pid, slot_idx) = pool
-                    .dir
-                    .try_reserve_pid_round_robin()
-                    .ok_or(CoreSpawnError::ProcessLimitReached)?;
-                let bridge = Arc::new(dreamvm_core_actor::ScopedBridge::new());
-                let dir_wake = Arc::clone(&pool.dir);
-                let wake_fn: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-                    let _ = dir_wake.send_signal(pid, dreamvm_core_actor::SignalEnvelope::PollHome);
-                });
-                pool.dir.shards[sched_id as usize].enqueue_spawn(
-                    dreamvm_core_actor::PendingSpawn {
-                        pid,
-                        slot_idx,
-                        target: dreamvm_core_actor::SpawnTarget::RustScoped(Arc::clone(&bridge)),
-                        initial_link: None,
-                        initial_monitor: None,
-                        young_cap: 128,
-                        old_cap: 128,
-                        mem_opts: dreamvm_core_actor::SpawnMemOpts::default(),
-                        group_leader: None,
-                    },
-                );
-                drop(pool_guard);
-                let mut raw_ctx = ScopedProcessCtx::new(pid, bridge, wake_fn);
-                let res = catch_unwind(AssertUnwindSafe(|| run_scoped(&mut raw_ctx)));
-                if res.is_ok() {
-                    raw_ctx.finish_cleanly(DetachedTerm::immediate(RawWord::atom(ATOM_OK)));
-                }
-                res
-            }
+        let mut guard = ExternalScopeGuard {
+            handle: handle.clone(),
+            kill: RawWord::atom(self.inner.atoms.intern("kill")),
+            finished: false,
         };
-
-        match unwind_res {
-            Ok(val) => Ok(val),
-            Err(payload) => resume_unwind(payload),
-        }
+        dir.shards[sched_id as usize].enqueue_spawn(PendingSpawn {
+            pid: raw_pid,
+            slot_idx,
+            target: SpawnTarget::RustFuture(Box::new(home)),
+            initial_link: None,
+            initial_monitor: None,
+            young_cap: 256,
+            old_cap: 256,
+            mem_opts: SpawnMemOpts::default(),
+            group_leader: None,
+        });
+        let ctx = CoreAsyncCtx {
+            handle: handle.clone(),
+            inner: Arc::clone(&self.inner),
+            owner: self.inner.owners.owner_for(cpid),
+        };
+        let mut body = EnterTokio {
+            handle: self.inner.tokio.clone(),
+            future: Box::pin(body(ctx)),
+        };
+        let out = core::future::poll_fn(|cx| {
+            // Registered before polling, so a turn that delivers to the body
+            // during this poll still wakes it.
+            handle.set_external_waker(cx.waker());
+            if handle.is_closed() {
+                return Poll::Ready(Err(CoreScopeEnd::Closed));
+            }
+            match catch_unwind(AssertUnwindSafe(|| Pin::new(&mut body).poll(cx))) {
+                Ok(Poll::Ready(out)) => Poll::Ready(Ok(out)),
+                Ok(Poll::Pending) => Poll::Pending,
+                Err(payload) => Poll::Ready(Err(CoreScopeEnd::Panicked(payload))),
+            }
+        })
+        .await;
+        // The body's future drops before the guard ends the process.
+        drop(body);
+        guard.finished = out.is_ok();
+        drop(guard);
+        out
     }
 
-    /// Synchronous host-thread OTP `$gen_call` executed via [`Self::with_process`].
+    /// Synchronous host-thread OTP `$gen_call` from a process lent to this call.
+    ///
+    /// Host threads only: it blocks on the VM's Tokio handle.
     pub fn call_blocking<Req, Resp>(
         &self,
         target: impl Into<CoreDest>,
@@ -3840,42 +3691,58 @@ impl CoreNode {
         Resp: for<'turn> NifBeamDecode<'turn>,
     {
         let dst = target.into();
-        self.with_process(|ctx| ctx.call(dst, req, timeout))
-            .map_err(|_| CallError::VmStopped)?
+        let call =
+            self.with_external_process(|ctx| async move { ctx.call(dst, req, timeout).await });
+        match self.inner.tokio.block_on(call) {
+            Ok(result) => result,
+            Err(CoreScopeEnd::Panicked(payload)) => resume_unwind(payload),
+            Err(CoreScopeEnd::Spawn(_) | CoreScopeEnd::Closed) => Err(CallError::VmStopped),
+        }
     }
 
     /// Waits for `raw_pid` to exit, up to `timeout` when one is given, and
     /// returns its exit reason; `noproc` when it is already gone.
+    ///
+    /// Host threads only: it blocks on the VM's Tokio handle.
     pub fn wait_raw_blocking(
         &self,
         raw_pid: RawWord,
         timeout: Option<Duration>,
     ) -> Result<OwnedTerm, WaitError> {
-        self.with_process(|ctx| {
-            let mon_ref = ctx.raw_ctx.monitor(raw_pid);
+        let wait = self.with_external_process(|ctx| async move {
+            let mon_ref = alloc_kernel_ref_id();
+            ctx.effect(ProcessEffect::Monitor {
+                target: raw_pid,
+                monitor_ref: mon_ref,
+            });
             let deadline = timeout.map(|timeout| Instant::now() + timeout);
+            let mut heap = RegionOwner::with_capacity(64, 64);
             loop {
-                // Without a deadline, wake periodically to notice a VM stop.
-                let slice = deadline.map_or(Duration::from_millis(250), |deadline| {
-                    deadline.saturating_duration_since(Instant::now())
-                });
-                if slice.is_zero() {
-                    return Err(WaitError::Timeout);
-                }
-                let Some(msg_det) = ctx.raw_ctx.recv_timeout(slice) else {
-                    if self.inner.stopped.load(Ordering::Acquire) {
-                        return Err(WaitError::VmStopped);
+                let msg_det = match deadline {
+                    Some(deadline) => {
+                        let left = deadline.saturating_duration_since(Instant::now());
+                        if left.is_zero() {
+                            return Err(WaitError::Timeout);
+                        }
+                        let Some(msg_det) = ctx.recv_raw_timeout(left).await else {
+                            return Err(WaitError::Timeout);
+                        };
+                        msg_det
                     }
-                    continue;
+                    None => ctx.recv_raw().await,
                 };
                 if let Some(SyncCallMatch::Down(reason)) =
-                    match_sync_call_msg(&mut ctx.raw_ctx.heap, &msg_det, u64::MAX, mon_ref)
+                    match_sync_call_msg(&mut heap, &msg_det, u64::MAX, mon_ref)
                 {
-                    return Ok(self.inner.owned_term(&reason));
+                    return Ok(ctx.inner.owned_term(&reason));
                 }
             }
-        })
-        .map_err(|_| WaitError::VmStopped)?
+        });
+        match self.inner.tokio.block_on(wait) {
+            Ok(result) => result,
+            Err(CoreScopeEnd::Panicked(payload)) => resume_unwind(payload),
+            Err(CoreScopeEnd::Spawn(_) | CoreScopeEnd::Closed) => Err(WaitError::VmStopped),
+        }
     }
 
     /// Evaluates pre-encoded `DetachedTermSlab` arguments on an isolated `.beam` runner actor.

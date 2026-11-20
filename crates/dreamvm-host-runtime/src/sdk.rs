@@ -52,7 +52,7 @@ use crate::boot_error::{BeamBootError, BootError};
 use crate::child_commands::{ChildCommandGuard, ChildCommandPolicy, install_child_commands};
 use crate::core_host::{
     CoreAsyncCtx, CoreDest, CoreFiberCoroutine, CoreNode, CoreProcessHandle, CoreProcessSpec,
-    CoreScopedCtx, CoreShutdownOutcome, CoreSpawnError, CoreThreadCtx, CoreVm, CoreVmConfig,
+    CoreScopeEnd, CoreShutdownOutcome, CoreSpawnError, CoreThreadCtx, CoreVm, CoreVmConfig,
 };
 pub use crate::errors::{
     AtomInternError, CallError, NodeDestError, PidScopeError, ReferenceMintError, ResolveError,
@@ -381,6 +381,21 @@ pub enum SpawnError {
         /// Configured initialization budget.
         timeout: Duration,
     },
+}
+
+/// Why [`Node::with_process`] returned no value from its body.
+#[derive(Clone, Debug, thiserror::Error)]
+pub enum ProcessScopeError {
+    /// The process could not be spawned.
+    #[error(transparent)]
+    Spawn(#[from] SpawnError),
+    /// The process ended before the body returned, for example from an exit
+    /// signal or VM shutdown; the body was dropped.
+    #[error("the process ended before its body returned")]
+    Closed,
+    /// The body panicked; the process was killed.
+    #[error("the body panicked: {0}")]
+    Panicked(String),
 }
 
 /// Existing owner of a conflicting locally registered name.
@@ -797,6 +812,34 @@ impl AsyncCtx {
     pub async fn sleep(&self, duration: Duration) {
         self.init_gate.mark_ready();
         self.inner.sleep(duration).await;
+    }
+
+    /// `put(Key, Value)` with the atom `key` in this process's dictionary,
+    /// the same dictionary BEAM code applied on this pid reads with `get/1`.
+    /// Returns the previous value.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CallError`] if `val` cannot be encoded or the previous value
+    /// does not decode as `Prev`.
+    pub async fn pdict_put<V, Prev>(&self, key: &str, val: &V) -> Result<Option<Prev>, CallError>
+    where
+        V: BeamEncode,
+        Prev: for<'a> BeamDecode<'a>,
+    {
+        self.inner.pdict_put(key, val).await
+    }
+
+    /// `get(Key)` for the atom `key` in this process's dictionary.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreDecodeError`] if the stored value does not decode as `V`.
+    pub async fn pdict_get<V>(&self, key: &str) -> Result<Option<V>, CoreDecodeError>
+    where
+        V: for<'a> BeamDecode<'a>,
+    {
+        self.inner.pdict_get(key).await
     }
 
     /// Sends a typed fire-and-forget message to `target`.
@@ -5083,18 +5126,42 @@ impl Node {
             .unwrap_or_else(|panic| std::panic::resume_unwind(panic.into_panic()))
     }
 
-    /// Lends a real BEAM `Pid` & mailbox to a caller-stack closure (`!Send + !'static` allowed).
+    /// Runs `body` as a real process on the caller's executor and returns its
+    /// value.
+    ///
+    /// The body gets an [`AsyncCtx`] with its own pid, mailbox, process
+    /// dictionary, and resource owner. It need not be `Send` or `'static`: it
+    /// may borrow locals and hold `Rc` values, because the caller's task polls
+    /// it directly. The process exits `normal` when the body returns, and is
+    /// killed when the body panics or the returned future is dropped first.
     ///
     /// # Errors
     ///
-    /// Returns [`SpawnError::VmStopped`] if the VM has stopped.
-    pub fn with_process<F, R>(&self, f: F) -> Result<R, SpawnError>
+    /// Returns [`ProcessScopeError::Spawn`] when the process cannot start,
+    /// [`ProcessScopeError::Closed`] when it ends before the body returns, and
+    /// [`ProcessScopeError::Panicked`] when the body panics.
+    pub async fn with_process<F, R>(&self, body: F) -> Result<R, ProcessScopeError>
     where
-        F: FnOnce(&mut CoreScopedCtx<'_, '_>) -> R,
+        F: AsyncFnOnce(&mut AsyncCtx) -> R,
     {
+        let node = self.clone();
         self.core
-            .with_process(f)
-            .map_err(|e| self.map_spawn_error(e))
+            .with_external_process(|inner| async move {
+                let mut ctx = AsyncCtx {
+                    inner,
+                    node,
+                    init_gate: InitGate::noop(),
+                };
+                body(&mut ctx).await
+            })
+            .await
+            .map_err(|end| match end {
+                CoreScopeEnd::Spawn(err) => ProcessScopeError::Spawn(self.map_spawn_error(err)),
+                CoreScopeEnd::Closed => ProcessScopeError::Closed,
+                CoreScopeEnd::Panicked(payload) => {
+                    ProcessScopeError::Panicked(panic_message(&*payload))
+                }
+            })
     }
 
     fn map_spawn_error(&self, err: CoreSpawnError) -> SpawnError {

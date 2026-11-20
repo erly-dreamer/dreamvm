@@ -3,8 +3,9 @@
 //! `OriginAlloc<Processes>`).
 //!
 //! Compiles in both `native-processes` (zero BEAM bytecode/JIT/code-server
-//! dependencies) and `beam` builds, driving all 5 polyglot Rust process homes
-//! (`RustFuture`, `RustService`, `RustFiber`, `RustThread`, and `RustScoped`)
+//! dependencies) and `beam` builds, driving the polyglot Rust process homes
+//! (`RustFuture`, including external `with_process` bodies, `RustService`,
+//! `RustFiber`, and `RustThread`)
 //! with deterministic `CoreResourceOwnerRegistry` owner-down sweeps.
 
 use core::task::Poll;
@@ -18,10 +19,10 @@ use std::time::{Duration, Instant};
 use dreamvm_core_actor::{
     ALIAS_REF_FLAG, ActivePendingCall, Actor, ActorStatus, AsyncDriverCommand, ColdSuspendedState,
     DetachedTerm, ExecutionHome, FiberCtx, FiberStep, HomeTag, LocalTimerWheel, MigrationError,
-    PROC_FLAG_TRAP_EXIT, PendingSpawn, PidSlotDirectory, ProcessEffect, ScopedOutbound,
-    ServiceTurnStep, SignalEnvelope, SignalFoldResult, SpawnTarget, ThreadOutboundEffect,
-    TimerToken, TurnKind, TurnOutcome, alloc_local_ref_on_owner, flush_monitor_down_from_mailbox,
-    fold_signal_into_actor, rust_panic_exit_reason,
+    PendingSpawn, PidSlotDirectory, ProcessEffect, ServiceTurnStep, SignalEnvelope,
+    SignalFoldResult, SpawnTarget, ThreadOutboundEffect, TimerToken, TurnKind, TurnOutcome,
+    alloc_local_ref_on_owner, flush_monitor_down_from_mailbox, fold_signal_into_actor,
+    rust_panic_exit_reason,
 };
 use dreamvm_core_heap::region::ensure_proc_vec_space;
 use dreamvm_core_heap::{OriginAlloc, Processes};
@@ -198,9 +199,7 @@ impl NativeShardState {
                             if woke
                                 || matches!(
                                     actor.exec.home,
-                                    ExecutionHome::RustFuture(_)
-                                        | ExecutionHome::RustThread(_)
-                                        | ExecutionHome::RustScoped(_)
+                                    ExecutionHome::RustFuture(_) | ExecutionHome::RustThread(_)
                                 )
                             {
                                 actor.hot.status = ActorStatus::Runnable;
@@ -256,15 +255,6 @@ impl NativeShardState {
                 req.pid,
                 HomeTag::RustThread,
                 ExecutionHome::RustThread(Box::new(dreamvm_core_actor::ThreadHomeHandle {
-                    bridge,
-                })),
-                req.young_cap,
-                req.old_cap,
-            ),
-            SpawnTarget::RustScoped(bridge) => Actor::new_with_home(
-                req.pid,
-                HomeTag::RustWithProcess,
-                ExecutionHome::RustScoped(Box::new(dreamvm_core_actor::ScopedHomeHandle {
                     bridge,
                 })),
                 req.young_cap,
@@ -521,7 +511,6 @@ impl NativeShardState {
         }
         match &actor.exec.home {
             ExecutionHome::RustThread(th) => th.bridge.notify_actor_terminated(),
-            ExecutionHome::RustScoped(sc) => sc.bridge.mark_dead(),
             _ => {}
         }
         if let Some(core_pid) = CorePid::from_raw(actor_pid) {
@@ -654,6 +643,7 @@ fn drive_home_turn(
             let poll_res = fh.poll_future();
             let cmds = fh.drain_commands();
             let mut scheduled_timer: Option<u64> = None;
+            let mut pdict_answered = false;
             for cmd in cmds {
                 match cmd {
                     AsyncDriverCommand::Send { target, payload } => {
@@ -757,6 +747,16 @@ fn drive_home_turn(
                         let tok = timer_wheel.schedule(ms, pid.0);
                         scheduled_timer = Some(tok.0);
                     }
+                    AsyncDriverCommand::Pdict { key, value } => {
+                        let previous = dreamvm_core_actor::exchange_pdict_entry(
+                            &mut actor.exec.cold_suspended,
+                            &mut actor.exec.heap,
+                            key,
+                            value,
+                        );
+                        fh.deliver_pdict_value(previous);
+                        pdict_answered = true;
+                    }
                 }
             }
             // An external body polls on its caller's executor; it consumes the
@@ -765,7 +765,9 @@ fn drive_home_turn(
             match poll_res {
                 Poll::Ready(ret_val) => TurnOutcome::completed(ret_val),
                 Poll::Pending => {
-                    if let Some(tok_raw) = scheduled_timer {
+                    if pdict_answered && !fh.is_external() {
+                        TurnOutcome::YIELD
+                    } else if let Some(tok_raw) = scheduled_timer {
                         TurnOutcome::waiting_timer(tok_raw)
                     } else if fh.has_buffered_inbound() && !fh.is_external() {
                         TurnOutcome::YIELD
@@ -958,40 +960,6 @@ fn drive_home_turn(
                     }
                     ThreadOutboundEffect::FinishedExit(reason_det) => {
                         *self_term_out = Some(reason_det);
-                        return TurnOutcome::fault(FAULT_EXIT);
-                    }
-                }
-            }
-            TurnOutcome::WAITING_RECV
-        }
-        ExecutionHome::RustScoped(sc) => {
-            while let Some(msg) = actor
-                .exec
-                .mailbox
-                .pop_front(&mut actor.hot.msg_head, &mut actor.hot.save_cursor)
-            {
-                let det = DetachedTerm::from_owner(&mut actor.exec.heap, msg);
-                sc.bridge.push_inbound(det);
-            }
-            for eff in sc.bridge.drain_outbound() {
-                match eff {
-                    ScopedOutbound::Send { target, payload } => {
-                        events.push(LocalTurnEvent::Send { target, payload });
-                    }
-                    ScopedOutbound::AliasSend { alias_ref, payload } => {
-                        events.push(LocalTurnEvent::AliasSend { alias_ref, payload });
-                    }
-                    ScopedOutbound::Effect(effect) => {
-                        effect.record(&mut actor.exec.links, &mut actor.exec.cold_suspended);
-                        events.push(LocalTurnEvent::Effect(effect));
-                    }
-                    ScopedOutbound::CloseNormal(ret_det) => {
-                        let ret_w = ret_det.materialize_into(&mut actor.exec.heap);
-                        return TurnOutcome::completed(ret_w);
-                    }
-                    ScopedOutbound::AbortKilled => {
-                        let killed_atom = atoms.intern("killed");
-                        *self_term_out = Some(DetachedTerm::immediate(RawWord::atom(killed_atom)));
                         return TurnOutcome::fault(FAULT_EXIT);
                     }
                 }

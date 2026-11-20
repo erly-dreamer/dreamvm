@@ -130,11 +130,11 @@ pub use substrate::{NODEDOWN_FORWARD_SENTINEL, NODEUP_FORWARD_SENTINEL};
 pub use homes::{
     ActivePendingCall, AsyncDriverCommand, AsyncFutureHome, AsyncHandle, BeamApplyRequest,
     BeamDecode, BeamEncode, BoundaryOutcome, CallAction, CastAction, FiberCoroutine, FiberCtx,
-    FiberStep, FlatMapFieldCache, GenCallFrom, MigrationError, PendingRequest, ProcessEffect,
-    RequestCancelCell, RetiredRequest, ServiceCtx, ServiceHome, ServiceHomeObj, ServiceTurnStep,
-    SpawnRefusal, SuspendedContinuation, ThreadBridge, ThreadCtx, ThreadHomeHandle,
-    ThreadOutboundEffect, ThreadPermit, ThreadTierPool, TypedGenServer, decode_from_owner,
-    rust_panic_exit_reason,
+    FiberStep, FlatMapFieldCache, GenCallFrom, GenReplyRoute, MigrationError, PendingRequest,
+    ProcessEffect, RequestCancelCell, RetiredRequest, ServiceCtx, ServiceHome, ServiceHomeObj,
+    ServiceTurnStep, SpawnRefusal, SuspendedContinuation, ThreadBridge, ThreadCtx,
+    ThreadHomeHandle, ThreadOutboundEffect, ThreadPermit, ThreadTierPool, TypedGenServer,
+    decode_from_owner, rust_panic_exit_reason,
 };
 pub use kernel::{
     ALIAS_ONESHOT_REPLY_FLAG, ALIAS_PRIORITY_FLAG, ALIAS_REF_FLAG, CoreSubsystemHooks,
@@ -1467,6 +1467,29 @@ pub struct ActorColdExec {
     pub cold_suspended: Option<Box<ColdSuspendedState, OriginAlloc<Processes>>>,
     pub home: ExecutionHome,
     pub exit_reason: u32,
+}
+
+/// `get(Key)`, or `put(Key, Value)` when `value` is given, on a process
+/// dictionary for an immediate `key` such as an atom; returns the previous value.
+pub fn exchange_pdict_entry(
+    cold: &mut Option<Box<ColdSuspendedState, OriginAlloc<Processes>>>,
+    heap: &mut RegionOwner,
+    key: RawWord,
+    value: Option<DetachedTerm>,
+) -> Option<DetachedTerm> {
+    let dict = &mut cold
+        .get_or_insert_with(ColdSuspendedState::new_empty)
+        .process_dict;
+    let slot = dict.iter().position(|&(k, _)| k == key);
+    let previous = slot.map(|idx| dict[idx].1);
+    if let Some(value) = value {
+        let word = value.materialize_into(heap);
+        match slot {
+            Some(idx) => dict[idx].1 = word,
+            None => dict.push((key, word)),
+        }
+    }
+    previous.map(|word| DetachedTerm::from_owner(heap, word))
 }
 
 fn empty_x_ext() -> XExt {
