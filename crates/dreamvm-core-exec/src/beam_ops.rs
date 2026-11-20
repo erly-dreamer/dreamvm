@@ -6293,13 +6293,15 @@ fn parse_core_term_to_binary_opts(
 ///
 /// `measure_only` is `erlang:external_size/1,2`: the size is that of the
 /// uncompressed form, so a `compressed` option is validated and then ignored.
+/// `iovec` also reports the payloads `term_to_iovec` references.
 fn encode_term_bytes(
     env: &mut InterpTurnEnv<'_, '_>,
     atoms: &AtomTable,
     arity: u8,
     args_raw: &[RawWord],
     measure_only: bool,
-) -> Result<Vec<u8>, (BifErr, RawWord)> {
+    iovec: bool,
+) -> Result<dreamvm_etf::core_wire::CoreIovecEncoding, (BifErr, RawWord)> {
     let self_pid = env.self_pid;
     let cur_mod = env.module;
     let cs_opt = env.code_server;
@@ -6367,10 +6369,31 @@ fn encode_term_bytes(
             nodes: nodes_ref,
             local_id: &local_vm_id,
         };
-        dreamvm_etf::core_wire::term_to_binary_with_funs(read, term, etf_ctx, opts, Some(&resolver))
+        if iovec {
+            dreamvm_etf::core_wire::term_to_iovec_with_funs(
+                read,
+                term,
+                etf_ctx,
+                opts,
+                Some(&resolver),
+            )
+        } else {
+            dreamvm_etf::core_wire::term_to_binary_with_funs(
+                read,
+                term,
+                etf_ctx,
+                opts,
+                Some(&resolver),
+            )
+            .map(|bytes| dreamvm_etf::core_wire::CoreIovecEncoding {
+                bytes,
+                referenced: Vec::new(),
+                prefix_len: 0,
+            })
+        }
     });
     match encoded_res {
-        Some(Ok(bytes)) => Ok(bytes),
+        Some(Ok(encoding)) => Ok(encoding),
         Some(Err(dreamvm_etf::core_wire::CoreEtfErr::SystemLimit)) => {
             Err((BifErr::SystemLimit, RawWord::nil()))
         }
@@ -6386,7 +6409,7 @@ fn eval_external_size(
     arity: u8,
     args_raw: &[RawWord],
 ) -> Result<RawWord, (BifErr, RawWord)> {
-    let bytes = encode_term_bytes(env, atoms, arity, args_raw, true)?;
+    let bytes = encode_term_bytes(env, atoms, arity, args_raw, true, false)?.bytes;
     i64::try_from(bytes.len())
         .ok()
         .filter(|size| *size <= dreamvm_core_word::SMALL_MAX)
@@ -6394,17 +6417,99 @@ fn eval_external_size(
         .ok_or((BifErr::SystemLimit, RawWord::nil()))
 }
 
-/// `erlang:term_to_iovec/1,2`: the encoding as an iovec, here always one
-/// segment. OTP also splits out large binaries so the iovec shares their
-/// backing; the concatenation of the segments is the same either way.
+/// `erlang:term_to_iovec/1,2`: the encoding as a list of binaries
+/// (`external.c`, `term_to_iovec_2`).
+///
+/// A byte-aligned off-heap binary of more than 64 bytes is an element of its
+/// own: the source term itself, so the iovec shares its backing. Everything
+/// else is copied into one buffer that the remaining elements are windows of.
+/// A `local` encoding keeps its 6-byte prefix (`131, 121, Hash`) as the first
+/// element. A compressed encoding is a single element.
 fn eval_term_to_iovec(
     env: &mut InterpTurnEnv<'_, '_>,
     atoms: &AtomTable,
     arity: u8,
     args_raw: &[RawWord],
 ) -> Result<RawWord, (BifErr, RawWord)> {
-    let encoded = eval_term_to_binary_with_funs(env, atoms, arity, args_raw)?;
-    Ok(alloc_cons_gc(env, encoded, RawWord::nil()))
+    use dreamvm_core_heap::binary::{alloc_shared_refc_bin_raw, alloc_sub_bin_raw};
+
+    let encoding = encode_term_bytes(env, atoms, arity, args_raw, false, true)?;
+    let bytes = &encoding.bytes;
+
+    // `(start, end)` of the copied stretches, with the referenced sources
+    // between them, in order.
+    enum Piece {
+        Copy(usize, usize),
+        Reference(RawWord),
+    }
+    let mut pieces = Vec::new();
+    let mut at = 0;
+    if encoding.prefix_len > 0 {
+        pieces.push(Piece::Copy(0, encoding.prefix_len));
+        at = encoding.prefix_len;
+    }
+    for mark in &encoding.referenced {
+        if mark.start > at {
+            pieces.push(Piece::Copy(at, mark.start));
+        }
+        pieces.push(Piece::Reference(mark.source));
+        at = mark.start + mark.len;
+    }
+    if at < bytes.len() {
+        pieces.push(Piece::Copy(at, bytes.len()));
+    }
+
+    let copied: Vec<u8> = pieces
+        .iter()
+        .filter_map(|piece| match piece {
+            Piece::Copy(start, end) => Some(&bytes[*start..*end]),
+            Piece::Reference(_) => None,
+        })
+        .flatten()
+        .copied()
+        .collect();
+
+    let built = env.heap.with_heap_mut(|heap| {
+        // One off-heap buffer, of any size, backs every copied element, as in OTP.
+        let backing = (!copied.is_empty()).then(|| {
+            alloc_shared_refc_bin_raw(
+                heap,
+                std::sync::Arc::new(dreamvm_core_heap::region::alloc_tracked_bin_box(&copied)),
+            )
+        });
+        let mut elements = Vec::with_capacity(pieces.len());
+        let mut offset = 0;
+        for piece in &pieces {
+            elements.push(match piece {
+                Piece::Reference(source) => *source,
+                Piece::Copy(start, end) => {
+                    let len = end - start;
+                    let word = match backing {
+                        Some(backing) => {
+                            alloc_sub_bin_raw(heap, 0, 0, backing, offset, len).unwrap_or(backing)
+                        }
+                        None => alloc_binary_raw(heap, &bytes[*start..*end]),
+                    };
+                    offset += len;
+                    word
+                }
+            });
+        }
+        let mut list = RawWord::nil();
+        for element in elements.into_iter().rev() {
+            list = heap.alloc_cons(element, list);
+        }
+        list
+    });
+    let Some((mut list, overflow)) = built else {
+        return Err((BifErr::BadArg, RawWord::nil()));
+    };
+    if let Some(overflow) = overflow {
+        env.saved_words.push(list);
+        gc_turn_roots(env, Some(&overflow), 0);
+        list = env.saved_words.pop().unwrap_or(list);
+    }
+    Ok(list)
 }
 
 fn eval_term_to_binary_with_funs(
@@ -6413,7 +6518,7 @@ fn eval_term_to_binary_with_funs(
     arity: u8,
     args_raw: &[RawWord],
 ) -> Result<RawWord, (BifErr, RawWord)> {
-    let bytes = encode_term_bytes(env, atoms, arity, args_raw, false)?;
+    let bytes = encode_term_bytes(env, atoms, arity, args_raw, false, false)?.bytes;
     let (mut val, overflow) = env
         .heap
         .with_heap_mut(|h| dreamvm_core_heap::binary::alloc_binary_raw(h, &bytes))

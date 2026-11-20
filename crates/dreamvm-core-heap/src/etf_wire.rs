@@ -1864,6 +1864,7 @@ fn encode_term_body_with_cache(
                                 out.extend_from_slice(&len32.to_be_bytes());
                                 if let Some(exact) = slice.get(..byte_len) {
                                     out.extend_from_slice(exact);
+                                    note_iovec_payload(src, w, out.len() - byte_len, byte_len);
                                 }
                             } else {
                                 let byte_len = bin.bit_len.div_ceil(8);
@@ -2237,6 +2238,86 @@ fn encode_bigint_limbs(
         out.extend_from_slice(slice);
     }
     Ok(())
+}
+
+/// A binary payload an iovec encoding references instead of copying.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IovecMark {
+    /// Offset of the payload's first byte in the encoded buffer.
+    pub start: usize,
+    /// Payload length in bytes.
+    pub len: usize,
+    /// The binary term the payload is.
+    pub source: RawWord,
+}
+
+/// Smallest payload `term_to_iovec` references rather than copies: OTP's
+/// `ERL_ONHEAP_BIN_LIMIT`, so only binaries that live off-heap qualify.
+const IOVEC_REFERENCE_MIN_BYTES: usize = 64;
+
+thread_local! {
+    static IOVEC_MARKS: core::cell::RefCell<Option<Vec<IovecMark>>> =
+        const { core::cell::RefCell::new(None) };
+}
+
+/// Runs `encode` and returns, with its result, the byte-aligned binary payloads
+/// it wrote that an iovec can reference (`term_to_iovec`). Outside this call the
+/// encoders record nothing.
+pub fn collect_iovec_marks<R>(encode: impl FnOnce() -> R) -> (R, Vec<IovecMark>) {
+    IOVEC_MARKS.with(|marks| *marks.borrow_mut() = Some(Vec::new()));
+    let result = encode();
+    let marks = IOVEC_MARKS
+        .with(|marks| marks.borrow_mut().take())
+        .unwrap_or_default();
+    (result, marks)
+}
+
+/// Moves every mark recorded so far by `delta` bytes, for an encoder that
+/// copies its buffer behind a longer prefix.
+pub fn shift_iovec_marks(delta: usize) {
+    IOVEC_MARKS.with(|marks| {
+        if let Some(marks) = marks.borrow_mut().as_mut() {
+            for mark in marks {
+                mark.start += delta;
+            }
+        }
+    });
+}
+
+/// The payloads recorded so far by the running collection.
+pub fn iovec_marks() -> Vec<IovecMark> {
+    IOVEC_MARKS.with(|marks| marks.borrow().clone().unwrap_or_default())
+}
+
+/// Records binary `word`'s payload, just written at `start..start + len`, when an
+/// iovec can reference it: a collection is running, the payload is larger than
+/// an on-heap binary and starts on a byte boundary of its off-heap backing.
+pub fn note_iovec_payload(src: &impl RawWordSource, word: RawWord, start: usize, len: usize) {
+    if len <= IOVEC_REFERENCE_MIN_BYTES {
+        return;
+    }
+    IOVEC_MARKS.with(|marks| {
+        let mut marks = marks.borrow_mut();
+        let Some(marks) = marks.as_mut() else { return };
+        let Some(tail) = src.read_tail(word, TAG_BOXED) else {
+            return;
+        };
+        let Some(hdr) = tail.first().map(|w| w.0) else {
+            return;
+        };
+        let aligned = match hdr & HDR_SUBTAG_MASK {
+            HDR_REFC_BIN => true,
+            HDR_SUB_BIN => RawWord::sub_bin_rem_bits(hdr).1 == 0,
+            _ => false,
+        };
+        if aligned {
+            marks.push(IovecMark {
+                start,
+                len,
+                source: word,
+            });
+        }
+    });
 }
 
 /// Bits of a local port's wire number: id (32), generation (14), home scheduler (10).

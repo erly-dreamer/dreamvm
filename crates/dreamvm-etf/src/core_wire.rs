@@ -13,16 +13,17 @@ use std::io::Read;
 use dreamvm_core_heap::etf_wire::{
     DetachedEtfSlab, ETF_VERSION_MAGIC, EXT_KIND_PID, EXT_KIND_PORT, EXT_KIND_REF,
     EXT_REF_NODE_SLOT_MASK, EtfContext, EtfDecodeErr, EtfDecodeOpts, EtfEncodeErr, EtfEncodeOpts,
-    LocalFunWireMeta, MAX_ATOM_CHARACTERS, MAX_BIGINT_BYTES, MAX_ETF_BYTES, MAX_ETF_CONTAINERS,
-    MAX_REF_IDS, RawWordSource, ResolveLocalFunFn, ScalarPair, TAG_ATOM_EXT, TAG_ATOM_UTF8_EXT,
-    TAG_BINARY_EXT, TAG_BIT_BINARY_EXT, TAG_EXPORT_EXT, TAG_FLOAT_EXT, TAG_INTEGER_EXT,
-    TAG_LARGE_BIG_EXT, TAG_LARGE_TUPLE_EXT, TAG_LIST_EXT, TAG_MAP_EXT, TAG_NEW_FLOAT_EXT,
-    TAG_NEW_FUN_EXT, TAG_NEW_PID_EXT, TAG_NEW_PORT_EXT, TAG_NEW_REFERENCE_EXT,
+    IovecMark, LocalFunWireMeta, MAX_ATOM_CHARACTERS, MAX_BIGINT_BYTES, MAX_ETF_BYTES,
+    MAX_ETF_CONTAINERS, MAX_REF_IDS, RawWordSource, ResolveLocalFunFn, ScalarPair, TAG_ATOM_EXT,
+    TAG_ATOM_UTF8_EXT, TAG_BINARY_EXT, TAG_BIT_BINARY_EXT, TAG_EXPORT_EXT, TAG_FLOAT_EXT,
+    TAG_INTEGER_EXT, TAG_LARGE_BIG_EXT, TAG_LARGE_TUPLE_EXT, TAG_LIST_EXT, TAG_MAP_EXT,
+    TAG_NEW_FLOAT_EXT, TAG_NEW_FUN_EXT, TAG_NEW_PID_EXT, TAG_NEW_PORT_EXT, TAG_NEW_REFERENCE_EXT,
     TAG_NEWER_REFERENCE_EXT, TAG_NIL_EXT, TAG_PID_EXT, TAG_PORT_EXT, TAG_RECORD_EXT,
     TAG_REFERENCE_EXT, TAG_SMALL_ATOM_EXT, TAG_SMALL_ATOM_UTF8_EXT, TAG_SMALL_BIG_EXT,
     TAG_SMALL_INTEGER_EXT, TAG_SMALL_TUPLE_EXT, TAG_STRING_EXT, TAG_V4_PORT_EXT,
-    collect_map_pairs_iter, decode_etf_fast_probe, decode_etf_v131_to_detached,
-    decode_etf_v131_to_heap, encode_etf_fast_probe, encode_etf_v131_with_funs, etf_map_key_cmp,
+    collect_iovec_marks, collect_map_pairs_iter, decode_etf_fast_probe,
+    decode_etf_v131_to_detached, decode_etf_v131_to_heap, encode_etf_fast_probe,
+    encode_etf_v131_with_funs, etf_map_key_cmp, iovec_marks, note_iovec_payload, shift_iovec_marks,
 };
 use dreamvm_core_heap::region::{HeapMut, pack_bytes_le_into_proc_vec};
 use dreamvm_core_word::{
@@ -247,6 +248,58 @@ pub fn term_to_binary_with_opts(
     term_to_binary_with_funs(src, root, ctx, opts, None)
 }
 
+/// Length of the last iovec piece of a `local` body when the body's final
+/// partial 12-byte block spans more than that piece, else `None` (the flat hash).
+///
+/// The pieces are the stretches between referenced payloads and the payloads
+/// themselves, after the `LOCAL_EXT` prefix (which ends at `body_start`).
+fn last_iovec_fragment(body_len: usize, body_start: usize, marks: &[IovecMark]) -> Option<usize> {
+    let last_piece = marks.last().map(|mark| {
+        let end = mark.start + mark.len - body_start;
+        if end < body_len {
+            body_len - end
+        } else {
+            mark.len
+        }
+    })?;
+    let partial_block = body_len % 12;
+    (partial_block > last_piece).then_some(last_piece)
+}
+
+/// A `term_to_iovec` encoding: the bytes `term_to_binary` would produce, and the
+/// binary payloads inside them that an iovec references instead of copying.
+#[derive(Debug)]
+pub struct CoreIovecEncoding {
+    /// The complete encoding.
+    pub bytes: Vec<u8>,
+    /// Payloads to reference from their source binaries, in encoding order.
+    pub referenced: Vec<IovecMark>,
+    /// Bytes that form the `LOCAL_EXT` prefix (`131, 121, Hash`): 6, or 0.
+    pub prefix_len: usize,
+}
+
+/// Encodes like [`term_to_binary_with_funs`] and also reports the payloads an
+/// iovec can reference. A compressed encoding is one block, so none are reported.
+///
+/// # Errors
+/// Returns [`CoreEtfErr`] under the conditions of [`term_to_binary_with_funs`].
+pub fn term_to_iovec_with_funs(
+    src: &impl RawWordSource,
+    root: RawWord,
+    ctx: EtfContext<'_>,
+    opts: CoreTermToBinaryOpts,
+    resolve_fun: Option<ResolveLocalFunFn<'_>>,
+) -> Result<CoreIovecEncoding, CoreEtfErr> {
+    let (bytes, referenced) =
+        collect_iovec_marks(|| term_to_binary_with_funs(src, root, ctx, opts, resolve_fun));
+    let compressed = matches!(opts.compressed, Some(level) if level > 0);
+    Ok(CoreIovecEncoding {
+        bytes: bytes?,
+        referenced: if compressed { Vec::new() } else { referenced },
+        prefix_len: if opts.local && !compressed { 6 } else { 0 },
+    })
+}
+
 /// Encodes `root` from `src` (`TurnRead` or `&HeapMut`) with OTP `term_to_binary/2` options
 /// and an optional native BEAM closure resolver (`resolve_fun`).
 ///
@@ -308,6 +361,9 @@ pub fn term_to_binary_with_funs(
                 )?;
                 if opts.local {
                     let encoded_body = encoded.get(1..).ok_or(CoreEtfErr::BadArg)?;
+                    // The version byte is dropped and the 6-byte `LOCAL_EXT` prefix
+                    // added: payload offsets move by `6 - 1`.
+                    shift_iovec_marks(body_start - 1);
                     out.extend_from_slice(encoded_body);
                 } else {
                     out = encoded;
@@ -334,7 +390,15 @@ pub fn term_to_binary_with_funs(
         let inner_body = out.get(body_start..).ok_or(CoreEtfErr::BadArg)?;
         let mut hasher = SelectedBlockHash::new(opts.local_hash_seed, inner_body.len());
         hasher.push(inner_body);
-        let digest = hasher.finish().ok_or(CoreEtfErr::BadArg)?;
+        // OTP hashes an iovec's pieces with `erts_iov_block_hash`, which differs
+        // from the flat hash when the last partial 12-byte block spans pieces.
+        let digest = hasher
+            .finish_with_last_iov_segment_len(last_iovec_fragment(
+                inner_body.len(),
+                body_start,
+                &iovec_marks(),
+            ))
+            .ok_or(CoreEtfErr::BadArg)?;
         if let Some(hash_slot) = out.get_mut(2..6) {
             hash_slot.copy_from_slice(&digest.to_be_bytes());
         }
@@ -1350,7 +1414,12 @@ fn encode_term_body_core(
                             encode_bigint_v1(is_neg, limbs, out)?;
                         }
                         HDR_HEAP_BIN | HDR_REFC_BIN | HDR_SUB_BIN => {
+                            let written = out.len();
                             encode_bitstring_v1(src, w, out)?;
+                            if out.get(written) == Some(&TAG_BINARY_EXT) {
+                                // `BINARY_EXT`, a 4-byte length, then the payload.
+                                note_iovec_payload(src, w, written + 5, out.len() - written - 5);
+                            }
                         }
                         HDR_FLATMAP | HDR_HAMT_NODE => {
                             let mut pairs =

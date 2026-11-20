@@ -225,6 +225,27 @@ const PROBE_BODY: &str = r##"
                  binary_to_term(iolist_to_binary(erlang:term_to_iovec(T, [local]))) =:= T}
             end || T <- Terms]
        end)),
+    %% the segment list and, for `local`, whether the iovec's hash is the flat one
+    Pr("term_to_iovec_segments",
+       Try(fun() ->
+           Back = binary:copy(<<"abcdefghijklmnop">>, 300),
+           Part = binary:part(Back, 0, 4096),
+           Part2 = binary:part(Back, 10, 4000),
+           Whole = binary:copy(<<"x">>, 1000),
+           Small = binary:copy(<<"y">>, 64),
+           Terms = [Whole, {Whole, 1}, {a, Whole}, Part, {Part, 1}, Part2, {Whole, Whole},
+                    {Part, Part2, a}, {Small, Whole}, <<1:3>>, {Part, <<5:3>>}, [Whole | Part]],
+           [begin
+                Flat = term_to_binary(T, [local]),
+                Iov = erlang:term_to_iovec(T, [local]),
+                <<_:2/binary, FlatHash:32, FlatBody/binary>> = Flat,
+                <<_:2/binary, IovHash:32, IovBody/binary>> = iolist_to_binary(Iov),
+                {[byte_size(S) || S <- erlang:term_to_iovec(T)],
+                 [byte_size(S) || S <- Iov],
+                 [binary:referenced_byte_size(S) || S <- Iov],
+                 FlatBody =:= IovBody, FlatHash =:= IovHash}
+            end || T <- Terms]
+       end)),
     [Pr("term_to_iovec_bad_" ++ Tag, Try(fun() -> erlang:term_to_iovec(a, Opts) end))
      || {Tag, Opts} <- [{"atom", [bogus]}, {"iovec", [iovec]}, {"level", [{compressed, 10}]},
                         {"version", [{minor_version, 3}]}, {"improper", [compressed | x]},
