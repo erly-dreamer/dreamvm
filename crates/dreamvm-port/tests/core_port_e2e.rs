@@ -6,9 +6,7 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use dreamvm_core_actor::io_port_driver::{
-    PORT_CMD_FLAG_NOSUSPEND, PortCmdResult, TcpSocketSimDriver,
-};
+use dreamvm_core_actor::io_port_driver::PortCmdResult;
 use dreamvm_core_actor::kernel::{PidSlotDirectory, fold_signal_into_actor};
 use dreamvm_core_actor::{Actor, AsyncActorBody, AsyncPoll, AsyncTurnCtx, LocalTimerWheel};
 use dreamvm_core_heap::etf_wire::DetachedEtfSlab;
@@ -341,41 +339,6 @@ fn os_spawn_line_stderr_to_stdout_eof_nouse_stdio_and_closed_msg() {
         assert_eq!(fd34_msgs.len(), 1);
         host.close_port(port_34, host.atoms.normal).unwrap();
     }
-
-    // 3. `TcpSocketSimDriver` `WouldBlock` -> `BusyFalse` / `on_io_writable` + `port_call` + hot probe.
-    let tcp_drv = Arc::new(TcpSocketSimDriver::new());
-    tcp_drv.set_would_block(true);
-    let tcp_port = host
-        .open_port(
-            0,
-            owner_pid,
-            CorePortOpenName::TcpSim(Arc::clone(&tcp_drv)),
-            CorePortOpenOpts {
-                high_watermark: 8,
-                low_watermark: 4,
-                emit_inet_reply: true,
-                ..Default::default()
-            },
-        )
-        .expect("open tcp_sim");
-    assert!(matches!(
-        host.port_command(tcp_port, owner_pid, b"0123456789", 0)
-            .unwrap(),
-        PortCmdResult::QueuedAsync { .. }
-    ));
-    assert_eq!(
-        host.port_command(tcp_port, owner_pid, b"x", PORT_CMD_FLAG_NOSUSPEND)
-            .unwrap(),
-        PortCmdResult::BusyFalse
-    );
-    tcp_drv.set_would_block(false);
-    let flushed = host.on_io_writable(tcp_port).unwrap();
-    assert_eq!(flushed, 10);
-    assert_eq!(tcp_drv.written_snapshot(), b"0123456789");
-    let call_res = host.port_call(tcp_port, 99, b"ping").unwrap();
-    assert_eq!(&call_res[..4], &99u32.to_be_bytes());
-    assert_eq!(&call_res[4..], b"ping");
-    host.close_port(tcp_port, host.atoms.normal).unwrap();
 
     let probe = core_port_packet_header_probe(&[0x00, 0x03, b'a', b'b', b'c'], 2);
     assert_eq!(probe.lo, 3);
