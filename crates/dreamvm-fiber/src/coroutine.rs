@@ -24,16 +24,48 @@ use std::cell::RefCell;
 use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, OnceLock};
 use std::thread::ThreadId;
+use std::time::Duration;
 
 use corosensei::stack::DefaultStack;
 use corosensei::{Coroutine, CoroutineResult};
+use dreamvm_core_bif::nif_rustler_bridge::DetachedTermSlab;
 use dreamvm_core_heap::cold_resources::SharedColdResourceTable;
 use dreamvm_core_word::{AtomTable, NodeIdentityTable, RawWord};
 use dreamvm_resources::core_resource::CoreResourceOwner;
-use erly_symbols::{Atom, Pid as ErlPid};
+use erly_symbols::{Atom, Pid as ErlPid, Ref as ErlRef};
 
 use crate::channel::{self, FiberDesire, FiberResume};
-use crate::handle::Fiber;
+use crate::handle::{Fiber, FiberDest, FiberSendError};
+
+/// Host-supplied one-shot timer service (`send_after`, `start_timer`, `read_timer`, `cancel_timer`).
+pub trait FiberTimerProvider: Send + Sync {
+    /// Arm a one-shot timer delivering `payload` (or `{timeout, Ref, payload}`) after `delay`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FiberSendError`] if the VM has stopped or `payload` cannot be wrapped.
+    fn arm_timer(
+        &self,
+        dest: FiberDest,
+        delay: Duration,
+        payload: DetachedTermSlab,
+        wrap_timeout_tuple: bool,
+    ) -> Result<ErlRef, FiberSendError>;
+
+    /// Return remaining duration on `timer_ref`, or `Ok(None)` if already fired or cancelled.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FiberSendError::VmStopped`] if the VM has stopped.
+    fn read_timer(&self, timer_ref: &ErlRef) -> Result<Option<Duration>, FiberSendError>;
+
+    /// Cancel `timer_ref`, returning its remaining duration or `Ok(None)` if already expired.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FiberSendError::VmStopped`] if the VM has stopped.
+    fn cancel_timer(&self, timer_ref: &ErlRef) -> Result<Option<Duration>, FiberSendError>;
+}
 
 /// Default coroutine stack size: 1 MiB.
 pub const DEFAULT_STACK_BYTES: usize = 1024 * 1024;
@@ -93,6 +125,8 @@ pub struct FiberHostContext {
     pub creation: u32,
     /// Whether the `.beam` execution engine is enabled on this VM.
     pub beam_enabled: bool,
+    /// Optional host timer provider (`send_after`, `start_timer`, `read_timer`, `cancel_timer`).
+    pub timers: Option<Arc<dyn FiberTimerProvider>>,
 }
 
 impl std::fmt::Debug for FiberHostContext {
@@ -102,6 +136,44 @@ impl std::fmt::Debug for FiberHostContext {
             .field("local_node", &self.local_node)
             .field("beam_enabled", &self.beam_enabled)
             .finish_non_exhaustive()
+    }
+}
+
+/// Accepted exit-reason types for [`FiberExit::stop`] and [`FiberExit::shutdown`].
+pub trait IntoFiberExitReason {
+    /// Convert into an exit reason atom name.
+    fn into_fiber_exit_reason(self) -> String;
+}
+
+impl IntoFiberExitReason for &str {
+    fn into_fiber_exit_reason(self) -> String {
+        self.to_owned()
+    }
+}
+
+impl IntoFiberExitReason for String {
+    fn into_fiber_exit_reason(self) -> String {
+        self
+    }
+}
+
+impl IntoFiberExitReason for Atom {
+    fn into_fiber_exit_reason(self) -> String {
+        self.as_str().to_owned()
+    }
+}
+
+impl IntoFiberExitReason for &Atom {
+    fn into_fiber_exit_reason(self) -> String {
+        self.as_str().to_owned()
+    }
+}
+
+impl IntoFiberExitReason for dreamvm_nif::core_codec::OwnedTerm {
+    fn into_fiber_exit_reason(self) -> String {
+        self.as_portable_atom()
+            .map(|a| a.as_str().to_owned())
+            .unwrap_or_else(|| "stopped".to_owned())
     }
 }
 
@@ -124,8 +196,8 @@ impl FiberExit {
 
     /// Orderly OTP shutdown exit (`:shutdown`).
     #[must_use]
-    pub fn shutdown(detail: impl Into<String>) -> Self {
-        let s = detail.into();
+    pub fn shutdown(detail: impl IntoFiberExitReason) -> Self {
+        let s = detail.into_fiber_exit_reason();
         Self {
             reason_atom: if s.is_empty() {
                 "shutdown".to_owned()
@@ -135,11 +207,11 @@ impl FiberExit {
         }
     }
 
-    /// Abnormal stop with an explicit reason atom string.
+    /// Abnormal stop with an explicit reason (`&str`, `String`, `Atom`, or `OwnedTerm`).
     #[must_use]
-    pub fn stop(reason: impl Into<String>) -> Self {
+    pub fn stop(reason: impl IntoFiberExitReason) -> Self {
         Self {
-            reason_atom: reason.into(),
+            reason_atom: reason.into_fiber_exit_reason(),
         }
     }
 }

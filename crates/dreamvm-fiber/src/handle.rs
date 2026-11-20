@@ -13,8 +13,8 @@ use dreamvm_core_word::{
     RawWord, TAG_BOXED, TAG_CONS, TAG_TUPLE,
 };
 use dreamvm_nif::core_codec::{
-    BeamDecode, BeamEncode, CoreDecodeError, CoreEncodeError, TurnByteScratch, TurnDecoder,
-    encode_to_detached_slab_with_node,
+    BeamDecode, BeamEncode, CoreDecodeError, CoreEncodeError, OwnedTerm, TurnByteScratch,
+    TurnDecoder, encode_to_detached_slab_with_node,
 };
 use dreamvm_nif::imports::{
     BeamImportRegistration, FiberImportHost, FiberProcessImportHost, ImportArgumentEncoder,
@@ -142,7 +142,7 @@ pub enum Delivery<T> {
         /// Optional exit reason atom name (e.g. `"normal"`, `"shutdown"`, `"killed"`).
         reason_atom: Option<String>,
         /// Exact detached exit reason term.
-        reason: Box<DetachedTermSlab>,
+        reason: OwnedTerm,
     },
     /// Process monitor notification `{'DOWN', Ref, process, Object, Reason}`.
     Down {
@@ -153,10 +153,10 @@ pub enum Delivery<T> {
         /// Optional exit reason atom name.
         reason_atom: Option<String>,
         /// Exact detached exit reason term.
-        reason: Box<DetachedTermSlab>,
+        reason: OwnedTerm,
     },
     /// Message that did not match `T` or any recognized system envelope.
-    Foreign(Box<DetachedTermSlab>),
+    Foreign(OwnedTerm),
 }
 
 impl<T: std::fmt::Debug> std::fmt::Debug for Delivery<T> {
@@ -189,6 +189,46 @@ impl<T: std::fmt::Debug> std::fmt::Debug for Delivery<T> {
                 .finish_non_exhaustive(),
             Self::Foreign(_) => f.write_str("Foreign(..)"),
         }
+    }
+}
+
+/// Timeout deadline accepted by fiber wait operations (`Duration` or `infinity`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FiberTimeout {
+    /// Bounded wait deadline.
+    After(Duration),
+    /// Wait indefinitely.
+    Infinity,
+}
+
+impl FiberTimeout {
+    /// Construct an unbounded (`infinity`) fiber timeout.
+    #[must_use]
+    pub const fn infinity() -> Self {
+        Self::Infinity
+    }
+}
+
+impl From<Duration> for FiberTimeout {
+    fn from(d: Duration) -> Self {
+        Self::After(d)
+    }
+}
+
+/// Ordered per-peer outcome from fiber multi-call operations.
+#[derive(Debug)]
+pub struct FiberMultiCallOutcome<T> {
+    /// Target peer PID.
+    pub pid: ErlPid,
+    /// Decoded reply or fiber call error.
+    pub result: Result<T, FiberCallError>,
+}
+
+impl<T> FiberMultiCallOutcome<T> {
+    /// Decompose into `(pid, result)`.
+    #[must_use]
+    pub fn into_parts(self) -> (ErlPid, Result<T, FiberCallError>) {
+        (self.pid, self.result)
     }
 }
 
@@ -446,15 +486,26 @@ fn atom_name_of(atoms: &AtomTable, id: u32) -> Option<String> {
 #[allow(clippy::too_many_lines)]
 pub fn classify_delivery_slab<T>(
     slab: DetachedTermSlab,
-    atoms: &AtomTable,
-    resources: Option<&SharedColdResourceTable>,
-    nodes: Option<&NodeIdentityTable>,
+    atoms: &Arc<AtomTable>,
+    resources: Option<&Arc<SharedColdResourceTable>>,
+    nodes: Option<&Arc<NodeIdentityTable>>,
     local_node: &Atom,
     creation: u32,
 ) -> Delivery<T>
 where
     T: for<'a> BeamDecode<'a>,
 {
+    let wrap_owned = |s: DetachedTermSlab| -> OwnedTerm {
+        OwnedTerm::from_vm_slab(
+            s,
+            Arc::clone(atoms),
+            resources.cloned(),
+            nodes.cloned(),
+            local_node.clone(),
+            creation,
+        )
+    };
+
     let atom_gen_call = lookup_existing_atom(atoms, "$gen_call");
     let atom_gen_cast = lookup_existing_atom(atoms, "$gen_cast");
     let atom_exit = lookup_existing_atom(atoms, "EXIT");
@@ -463,7 +514,7 @@ where
 
     let mut temp = RegionOwner::with_capacity(32, 8);
     let Some(root_raw) = materialize_slab_into_owner(&mut temp, &slab) else {
-        return Delivery::Foreign(Box::new(slab));
+        return Delivery::Foreign(wrap_owned(slab));
     };
 
     enum RawClass<M> {
@@ -492,12 +543,14 @@ where
 
     let classified = temp.with_turn_read(root_raw, |read, bw| {
         let scratch = TurnByteScratch::new();
-        let mut dec = TurnDecoder::new(read, atoms, &scratch).with_local_node(local_node, creation);
+        let mut dec = TurnDecoder::new(read, atoms, &scratch)
+            .with_local_node(local_node, creation)
+            .with_vm_arcs(atoms, resources, nodes);
         if let Some(res) = resources {
-            dec = dec.with_shared_cold_table(res);
+            dec = dec.with_shared_cold_table(res.as_ref());
         }
         if let Some(nt) = nodes {
-            dec = dec.with_node_table(nt);
+            dec = dec.with_node_table(nt.as_ref());
         }
 
         if bw.raw().tag() == TAG_TUPLE {
@@ -613,7 +666,7 @@ where
                     },
                 }
             } else {
-                Delivery::Foreign(Box::new(slab))
+                Delivery::Foreign(wrap_owned(slab))
             }
         }
         Some(RawClass::Cast(msg)) => Delivery::Cast(msg),
@@ -626,10 +679,10 @@ where
                 Delivery::Exit {
                     pid,
                     reason_atom,
-                    reason: Box::new(reason),
+                    reason: wrap_owned(reason),
                 }
             } else {
-                Delivery::Foreign(Box::new(slab))
+                Delivery::Foreign(wrap_owned(slab))
             }
         }
         Some(RawClass::Down {
@@ -643,14 +696,14 @@ where
                     mref,
                     object,
                     reason_atom,
-                    reason: Box::new(reason),
+                    reason: wrap_owned(reason),
                 }
             } else {
-                Delivery::Foreign(Box::new(slab))
+                Delivery::Foreign(wrap_owned(slab))
             }
         }
         Some(RawClass::Info(msg)) => Delivery::Info(msg),
-        Some(RawClass::Foreign) | None => Delivery::Foreign(Box::new(slab)),
+        Some(RawClass::Foreign) | None => Delivery::Foreign(wrap_owned(slab)),
     }
 }
 
@@ -746,7 +799,12 @@ impl<'y> Fiber<'y> {
             let dec = TurnDecoder::new(read, &self.host.atoms, &scratch)
                 .with_local_node(&self.host.local_node, self.host.creation)
                 .with_shared_cold_table(&self.host.resources)
-                .with_node_table(&self.host.nodes);
+                .with_node_table(&self.host.nodes)
+                .with_vm_arcs(
+                    &self.host.atoms,
+                    Some(&self.host.resources),
+                    Some(&self.host.nodes),
+                );
             T::decode_beam(&dec, root)
         })
     }
@@ -1162,6 +1220,76 @@ impl<'y> Fiber<'y> {
             args,
             timeout,
         )
+    }
+
+    /// Evaluates a parsed [`Mfa`] with open [`OwnedTerm`] arguments on a crash-isolated runner.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FiberApplyError`] on arity mismatch, timeout, raised exception, or codec failure.
+    pub fn eval_terms_mfa(
+        &mut self,
+        target: &Mfa,
+        args: Vec<OwnedTerm>,
+        timeout: Duration,
+    ) -> Result<OwnedTerm, FiberApplyError> {
+        self.eval_mfa(target, &args, timeout)
+    }
+
+    /// Arms a one-shot timer delivering `msg` to `dest` after `delay` (`erlang:send_after/3`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FiberSendError`] if encoding fails or the VM stopped.
+    pub fn send_after<M: BeamEncode>(
+        &mut self,
+        dest: impl Into<FiberDest>,
+        delay: Duration,
+        msg: M,
+    ) -> Result<ErlRef, FiberSendError> {
+        self.check_live()?;
+        let timers = self.host.timers.as_ref().ok_or(FiberSendError::VmStopped)?;
+        let payload = self.encode_slab(&msg).map_err(FiberSendError::Encode)?;
+        timers.arm_timer(dest.into(), delay, payload, false)
+    }
+
+    /// Arms a one-shot timer delivering `{timeout, TimerRef, msg}` to `dest` after `delay` (`erlang:start_timer/3`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FiberSendError`] if encoding fails or the VM stopped.
+    pub fn start_timer<M: BeamEncode>(
+        &mut self,
+        dest: impl Into<FiberDest>,
+        delay: Duration,
+        msg: M,
+    ) -> Result<ErlRef, FiberSendError> {
+        self.check_live()?;
+        let timers = self.host.timers.as_ref().ok_or(FiberSendError::VmStopped)?;
+        let payload = self.encode_slab(&msg).map_err(FiberSendError::Encode)?;
+        timers.arm_timer(dest.into(), delay, payload, true)
+    }
+
+    /// Reads the remaining duration of `timer_ref` (`Ok(None)` if already fired or cancelled).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FiberSendError::VmStopped`] if the VM stopped.
+    pub fn read_timer(&mut self, timer_ref: &ErlRef) -> Result<Option<Duration>, FiberSendError> {
+        self.check_live()?;
+        let timers = self.host.timers.as_ref().ok_or(FiberSendError::VmStopped)?;
+        timers.read_timer(timer_ref)
+    }
+
+    /// Cancels `timer_ref`, returning its remaining duration (`Ok(None)` if already fired or cancelled).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FiberSendError::VmStopped`] if the VM stopped.
+    pub fn cancel_timer(&mut self, timer_ref: &ErlRef) -> Result<Option<Duration>, FiberSendError> {
+        self.check_live()?;
+        let timers = self.host.timers.as_ref().ok_or(FiberSendError::VmStopped)?;
+        timers.cancel_timer(timer_ref)
     }
 
     fn apply_error_to_import_error(&self, err: FiberApplyError) -> ImportError {

@@ -2719,11 +2719,39 @@ impl OwnedTerm {
         Self::encode(&atom).expect("Atom is already validated <= 255 characters")
     }
 
+    /// Construct a portable [`OwnedTerm`] holding `atom`.
+    #[inline]
+    #[must_use]
+    pub fn portable_atom(atom: Atom) -> Self {
+        Self::from_atom(atom)
+    }
+
+    /// Construct a portable [`OwnedTerm`] holding a small integer when `value` fits in 60 bits.
+    #[inline]
+    #[must_use]
+    pub fn portable_small(value: i64) -> Option<Self> {
+        Self::small(value)
+    }
+
     /// Borrow the underlying [`DetachedTermSlab`].
     #[inline]
     #[must_use]
     pub fn slab(&self) -> &DetachedTermSlab {
         &self.inner.slab
+    }
+
+    /// Borrow the cached root [`Atom`] when this [`OwnedTerm`] holds an atom.
+    #[inline]
+    #[must_use]
+    pub fn as_portable_atom(&self) -> Option<&Atom> {
+        self.inner.root_atom_cache.as_ref()
+    }
+
+    /// Inspect as a small `i64` when the root term is an immediate small integer.
+    #[inline]
+    #[must_use]
+    pub fn as_portable_small(&self) -> Option<i64> {
+        self.inner.slab.root.as_small()
     }
 
     /// Inspect as an [`Atom`] when the root term is an atom.

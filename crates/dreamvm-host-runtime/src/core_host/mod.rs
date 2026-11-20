@@ -5,6 +5,8 @@
 //! `dreamvm-core-{code,exec}` (`feature = "beam"`), `dreamvm_nif::core_codec`,
 //! and `dreamvm_core_actor::substrate`.
 
+#[cfg(feature = "beam")]
+pub(crate) mod boot_beams;
 pub mod gen_server;
 pub mod homes;
 pub mod native_pool;

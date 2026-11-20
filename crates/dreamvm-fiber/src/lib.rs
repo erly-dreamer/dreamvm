@@ -26,9 +26,9 @@ pub mod handle;
 pub use channel::{FiberDesire, FiberResume, MAX_TEARDOWN_VERBS};
 pub use coroutine::{
     DEFAULT_STACK_BYTES, FiberBuild, FiberExit, FiberHostContext, FiberStepOutcome, FiberTerminal,
-    PinnedCoroutine,
+    FiberTimerProvider, IntoFiberExitReason, PinnedCoroutine,
 };
 pub use handle::{
-    Delivery, DownObject, Fiber, FiberApplyError, FiberCallError, FiberDest, FiberSendError,
-    RecvTimeout, ReplyTo, classify_delivery_slab,
+    Delivery, DownObject, Fiber, FiberApplyError, FiberCallError, FiberDest, FiberMultiCallOutcome,
+    FiberSendError, FiberTimeout, RecvTimeout, ReplyTo, classify_delivery_slab,
 };

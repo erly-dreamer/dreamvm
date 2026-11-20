@@ -42,7 +42,7 @@ use dreamvm_core_word::{
 };
 use dreamvm_fiber::{
     FiberBuild, FiberCallError, FiberDesire, FiberDest, FiberExit, FiberHostContext, FiberResume,
-    FiberSendError, FiberStepOutcome, FiberTerminal, PinnedCoroutine,
+    FiberSendError, FiberStepOutcome, FiberTerminal, FiberTimerProvider, PinnedCoroutine,
 };
 use dreamvm_nif::ExceptionClass;
 use dreamvm_nif::core_codec::{
@@ -399,48 +399,9 @@ pub(crate) enum CorePoolBackend {
 }
 
 #[cfg(feature = "beam")]
-const HOST_SYS_BEAM: &[u8] = &[
-    0x46, 0x4f, 0x52, 0x31, 0x00, 0x00, 0x02, 0x74, 0x42, 0x45, 0x41, 0x4d, 0x41, 0x74, 0x55, 0x38,
-    0x00, 0x00, 0x00, 0x6b, 0xff, 0xff, 0xff, 0xf7, 0xe0, 0x5f, 0x5f, 0x64, 0x72, 0x65, 0x61, 0x6d,
-    0x76, 0x6d, 0x5f, 0x68, 0x6f, 0x73, 0x74, 0xd0, 0x73, 0x65, 0x74, 0x5f, 0x74, 0x72, 0x61, 0x70,
-    0x5f, 0x65, 0x78, 0x69, 0x74, 0x90, 0x74, 0x72, 0x61, 0x70, 0x5f, 0x65, 0x78, 0x69, 0x74, 0x60,
-    0x65, 0x72, 0x6c, 0x61, 0x6e, 0x67, 0xc0, 0x70, 0x72, 0x6f, 0x63, 0x65, 0x73, 0x73, 0x5f, 0x66,
-    0x6c, 0x61, 0x67, 0xa0, 0x72, 0x61, 0x69, 0x73, 0x65, 0x5f, 0x65, 0x78, 0x69, 0x74, 0x40, 0x65,
-    0x78, 0x69, 0x74, 0xb0, 0x6d, 0x6f, 0x64, 0x75, 0x6c, 0x65, 0x5f, 0x69, 0x6e, 0x66, 0x6f, 0xf0,
-    0x67, 0x65, 0x74, 0x5f, 0x6d, 0x6f, 0x64, 0x75, 0x6c, 0x65, 0x5f, 0x69, 0x6e, 0x66, 0x6f, 0x00,
-    0x43, 0x6f, 0x64, 0x65, 0x00, 0x00, 0x00, 0x5c, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00,
-    0x00, 0x00, 0x00, 0xb5, 0x00, 0x00, 0x00, 0x09, 0x00, 0x00, 0x00, 0x04, 0x01, 0x10, 0x99, 0x10,
-    0x02, 0x12, 0x22, 0x10, 0x01, 0x20, 0x40, 0x03, 0x13, 0x40, 0x32, 0x03, 0x99, 0x20, 0x4e, 0x20,
-    0x00, 0x01, 0x30, 0x99, 0x30, 0x02, 0x12, 0x62, 0x10, 0x01, 0x40, 0x99, 0x40, 0x4e, 0x10, 0x10,
-    0x01, 0x50, 0x99, 0x00, 0x02, 0x12, 0x82, 0x00, 0x01, 0x60, 0x40, 0x12, 0x03, 0x4e, 0x10, 0x20,
-    0x01, 0x70, 0x99, 0x00, 0x02, 0x12, 0x82, 0x10, 0x01, 0x80, 0x40, 0x03, 0x13, 0x40, 0x12, 0x03,
-    0x4e, 0x20, 0x30, 0x03, 0x53, 0x74, 0x72, 0x54, 0x00, 0x00, 0x00, 0x00, 0x49, 0x6d, 0x70, 0x54,
-    0x00, 0x00, 0x00, 0x34, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x05,
-    0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x07, 0x00, 0x00, 0x00, 0x01,
-    0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x09, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x04,
-    0x00, 0x00, 0x00, 0x09, 0x00, 0x00, 0x00, 0x02, 0x45, 0x78, 0x70, 0x54, 0x00, 0x00, 0x00, 0x34,
-    0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x08,
-    0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00, 0x06,
-    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x01,
-    0x00, 0x00, 0x00, 0x02, 0x4d, 0x65, 0x74, 0x61, 0x00, 0x00, 0x00, 0x2d, 0x83, 0x6c, 0x00, 0x00,
-    0x00, 0x01, 0x68, 0x02, 0x77, 0x10, 0x65, 0x6e, 0x61, 0x62, 0x6c, 0x65, 0x64, 0x5f, 0x66, 0x65,
-    0x61, 0x74, 0x75, 0x72, 0x65, 0x73, 0x6c, 0x00, 0x00, 0x00, 0x01, 0x77, 0x0a, 0x6d, 0x61, 0x79,
-    0x62, 0x65, 0x5f, 0x65, 0x78, 0x70, 0x72, 0x6a, 0x6a, 0x00, 0x00, 0x00, 0x4c, 0x6f, 0x63, 0x54,
-    0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x41, 0x74, 0x74, 0x72, 0x00, 0x00, 0x00, 0x27,
-    0x83, 0x6c, 0x00, 0x00, 0x00, 0x01, 0x68, 0x02, 0x77, 0x03, 0x76, 0x73, 0x6e, 0x6c, 0x00, 0x00,
-    0x00, 0x01, 0x6e, 0x10, 0x00, 0x5f, 0xf5, 0x84, 0x50, 0xa1, 0x23, 0x2c, 0x1c, 0x0f, 0xc9, 0xc3,
-    0x47, 0xa3, 0x79, 0x3c, 0x8f, 0x6a, 0x6a, 0x00, 0x43, 0x49, 0x6e, 0x66, 0x00, 0x00, 0x00, 0x1b,
-    0x83, 0x6c, 0x00, 0x00, 0x00, 0x01, 0x68, 0x02, 0x77, 0x07, 0x76, 0x65, 0x72, 0x73, 0x69, 0x6f,
-    0x6e, 0x6b, 0x00, 0x06, 0x31, 0x30, 0x2e, 0x30, 0x2e, 0x33, 0x6a, 0x00, 0x44, 0x62, 0x67, 0x69,
-    0x00, 0x00, 0x00, 0x42, 0x83, 0x68, 0x03, 0x77, 0x0d, 0x64, 0x65, 0x62, 0x75, 0x67, 0x5f, 0x69,
-    0x6e, 0x66, 0x6f, 0x5f, 0x76, 0x31, 0x77, 0x11, 0x65, 0x72, 0x6c, 0x5f, 0x61, 0x62, 0x73, 0x74,
-    0x72, 0x61, 0x63, 0x74, 0x5f, 0x63, 0x6f, 0x64, 0x65, 0x68, 0x02, 0x77, 0x04, 0x6e, 0x6f, 0x6e,
-    0x65, 0x6c, 0x00, 0x00, 0x00, 0x01, 0x77, 0x0d, 0x64, 0x65, 0x74, 0x65, 0x72, 0x6d, 0x69, 0x6e,
-    0x69, 0x73, 0x74, 0x69, 0x63, 0x6a, 0x00, 0x00, 0x4c, 0x69, 0x6e, 0x65, 0x00, 0x00, 0x00, 0x18,
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00, 0x04,
-    0x00, 0x00, 0x00, 0x00, 0x41, 0x51, 0x71, 0x81, 0x54, 0x79, 0x70, 0x65, 0x00, 0x00, 0x00, 0x0a,
-    0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x01, 0x1f, 0xff, 0x00, 0x00,
-];
+use crate::core_host::boot_beams::{
+    DREAMVM_BOOT_DRIVER_BEAM, DREAMVM_USER_IO_BEAM, HOST_DREAMVM_SHIM_BEAM, HOST_SYS_BEAM,
+};
 
 struct FiberWakeInner {
     stopped: bool,
@@ -556,6 +517,298 @@ impl FiberWakeQueue {
     }
 }
 
+struct ActiveHostTimer {
+    deadline: Instant,
+    dest: FiberDest,
+    payload: DetachedTermSlab,
+    wrap_timeout_tuple: bool,
+    timer_ref: ErlRef,
+}
+
+struct HostTimerInner {
+    stopped: bool,
+    deadlines: BinaryHeap<Reverse<(Instant, u64)>>,
+    active: HashMap<u64, ActiveHostTimer>,
+}
+
+pub(crate) struct HostTimerService {
+    atoms: Arc<AtomTable>,
+    dir: Arc<PidSlotDirectory>,
+    local_node: Atom,
+    creation: u32,
+    state: Mutex<HostTimerInner>,
+    cvar: Condvar,
+    worker: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl HostTimerService {
+    fn new(
+        atoms: Arc<AtomTable>,
+        dir: Arc<PidSlotDirectory>,
+        local_node: Atom,
+        creation: u32,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            atoms,
+            dir,
+            local_node,
+            creation,
+            state: Mutex::new(HostTimerInner {
+                stopped: false,
+                deadlines: BinaryHeap::new(),
+                active: HashMap::new(),
+            }),
+            cvar: Condvar::new(),
+            worker: Mutex::new(None),
+        })
+    }
+
+    fn resolve_dest(&self, dest: &FiberDest) -> Option<RawWord> {
+        match dest {
+            FiberDest::RawPid(raw) => self.dir.is_alive(*raw).then_some(*raw),
+            FiberDest::Pid(epid) => {
+                let raw = erly_pid_to_local_raw_word(epid, self.local_node.as_str(), self.creation)?;
+                self.dir.is_alive(raw).then_some(raw)
+            }
+            FiberDest::Named(name) => {
+                let atom_id = lookup_atom_existing(&self.atoms, name)?;
+                self.dir.whereis_name(atom_id)
+            }
+        }
+    }
+
+    fn ref_key(timer_ref: &ErlRef) -> u64 {
+        let ids = timer_ref.ids();
+        let low = u64::from(ids.first().copied().unwrap_or(0));
+        let mid = u64::from(ids.get(1).copied().unwrap_or(0));
+        low | (mid << 32)
+    }
+
+    fn ensure_worker(self: &Arc<Self>) {
+        let mut w_guard = self
+            .worker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if w_guard.is_none() {
+            let svc = Arc::clone(self);
+            let join = std::thread::Builder::new()
+                .name("dream-host-timers".to_owned())
+                .spawn(move || svc.run_loop())
+                .expect("spawn dream-host-timers thread");
+            *w_guard = Some(join);
+        }
+    }
+
+    fn deliver_fired(&self, entry: ActiveHostTimer) {
+        let Some(target_raw) = self.resolve_dest(&entry.dest) else {
+            return;
+        };
+        let mut temp = RegionOwner::with_capacity(32, 8);
+        let Some(msg_w) = slab_to_raw_word_on_owner(&mut temp, &entry.payload) else {
+            return;
+        };
+        let final_w = if entry.wrap_timeout_tuple {
+            let ref_id = Self::ref_key(&entry.timer_ref);
+            let ref_w = alloc_local_ref_on_owner(&mut temp, ref_id);
+            let timeout_atom = self.atoms.intern("timeout");
+            ensure_proc_vec_space(&mut temp.young, temp.young_top, 4);
+            let idx = temp.young_top;
+            temp.young[idx] = RawWord::tuple_header(3);
+            temp.young[idx + 1] = RawWord::atom(timeout_atom);
+            temp.young[idx + 2] = ref_w;
+            temp.young[idx + 3] = msg_w;
+            temp.young_top = idx + 4;
+            RawWord::direct(TAG_TUPLE, SPACE_YOUNG, idx)
+        } else {
+            msg_w
+        };
+        let det = DetachedTerm::from_owner(&mut temp, final_w);
+        let _ = self.dir.send_signal(
+            target_raw,
+            dreamvm_core_actor::SignalEnvelope::Message {
+                from: RawWord::nil(),
+                payload: det,
+            },
+        );
+    }
+
+    fn run_loop(&self) {
+        let mut g = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while !g.stopped {
+            let now = Instant::now();
+            if let Some(&Reverse((when, ref_id))) = g.deadlines.peek() {
+                if when <= now {
+                    g.deadlines.pop();
+                    if let Some(entry) = g.active.remove(&ref_id) {
+                        drop(g);
+                        self.deliver_fired(entry);
+                        g = self
+                            .state
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    }
+                } else {
+                    let wait = when.saturating_duration_since(now);
+                    let (ng, _) = self
+                        .cvar
+                        .wait_timeout(g, wait)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    g = ng;
+                }
+            } else {
+                g = self
+                    .cvar
+                    .wait(g)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+        }
+    }
+
+    pub(crate) fn arm_for_host(
+        self: &Arc<Self>,
+        dest: FiberDest,
+        delay: Duration,
+        payload: DetachedTermSlab,
+        wrap_timeout_tuple: bool,
+    ) -> Result<ErlRef, FiberSendError> {
+        let ref_id = alloc_kernel_ref_id();
+        let low = ref_id as u32;
+        let mid = (ref_id >> 32) as u32;
+        let timer_ref = ErlRef::new(self.local_node.clone(), self.creation, &[low, mid, 0])
+            .expect("3-word ErlRef");
+        let ms = duration_to_ms_ceil(delay);
+        let deadline = Instant::now() + Duration::from_millis(ms);
+
+        self.ensure_worker();
+        let mut g = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if g.stopped {
+            return Err(FiberSendError::VmStopped);
+        }
+        g.active.insert(
+            ref_id,
+            ActiveHostTimer {
+                deadline,
+                dest,
+                payload,
+                wrap_timeout_tuple,
+                timer_ref: timer_ref.clone(),
+            },
+        );
+        g.deadlines.push(Reverse((deadline, ref_id)));
+        self.cvar.notify_one();
+        Ok(timer_ref)
+    }
+
+    fn shutdown_and_join(&self) {
+        {
+            let mut g = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            g.stopped = true;
+            g.deadlines.clear();
+            g.active.clear();
+            self.cvar.notify_all();
+        }
+        if let Some(join) = self
+            .worker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            let _ = join.join();
+        }
+    }
+}
+
+impl FiberTimerProvider for HostTimerService {
+    fn arm_timer(
+        &self,
+        dest: FiberDest,
+        delay: Duration,
+        payload: DetachedTermSlab,
+        wrap_timeout_tuple: bool,
+    ) -> Result<ErlRef, FiberSendError> {
+        // Re-wrap in temporary Arc-equivalent call path using `state` directly;
+        // worker is guaranteed started before first fiber timer or lazily here.
+        let ref_id = alloc_kernel_ref_id();
+        let low = ref_id as u32;
+        let mid = (ref_id >> 32) as u32;
+        let timer_ref = ErlRef::new(self.local_node.clone(), self.creation, &[low, mid, 0])
+            .expect("3-word ErlRef");
+        let ms = duration_to_ms_ceil(delay);
+        let deadline = Instant::now() + Duration::from_millis(ms);
+        let mut g = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if g.stopped {
+            return Err(FiberSendError::VmStopped);
+        }
+        g.active.insert(
+            ref_id,
+            ActiveHostTimer {
+                deadline,
+                dest,
+                payload,
+                wrap_timeout_tuple,
+                timer_ref: timer_ref.clone(),
+            },
+        );
+        g.deadlines.push(Reverse((deadline, ref_id)));
+        self.cvar.notify_one();
+        Ok(timer_ref)
+    }
+
+    fn read_timer(&self, timer_ref: &ErlRef) -> Result<Option<Duration>, FiberSendError> {
+        let g = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if g.stopped {
+            return Err(FiberSendError::VmStopped);
+        }
+        let key = Self::ref_key(timer_ref);
+        let Some(entry) = g.active.get(&key) else {
+            return Ok(None);
+        };
+        Ok(Some(entry.deadline.saturating_duration_since(Instant::now())))
+    }
+
+    fn cancel_timer(&self, timer_ref: &ErlRef) -> Result<Option<Duration>, FiberSendError> {
+        let mut g = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if g.stopped {
+            return Err(FiberSendError::VmStopped);
+        }
+        let key = Self::ref_key(timer_ref);
+        let Some(entry) = g.active.remove(&key) else {
+            return Ok(None);
+        };
+        Ok(Some(entry.deadline.saturating_duration_since(Instant::now())))
+    }
+}
+
+#[cfg(feature = "beam")]
+static HOST_VM_BY_ATOMS: std::sync::LazyLock<
+    std::sync::RwLock<HashMap<usize, std::sync::Weak<CoreNodeInner>>>,
+> = std::sync::LazyLock::new(|| std::sync::RwLock::new(HashMap::new()));
+
+#[cfg(feature = "beam")]
+pub(crate) fn lookup_host_vm_by_atoms(atoms: &AtomTable) -> Option<Arc<CoreNodeInner>> {
+    let key = core::ptr::from_ref(atoms) as usize;
+    let map = HOST_VM_BY_ATOMS.read().unwrap_or_else(|e| e.into_inner());
+    map.get(&key).and_then(std::sync::Weak::upgrade)
+}
+
 pub(crate) struct CoreNodeInner {
     pub(crate) node_atom: Atom,
     pub(crate) node_name_obj: NodeName,
@@ -570,14 +823,19 @@ pub(crate) struct CoreNodeInner {
     pub(crate) thread_acquire_timeout: Duration,
     pub(crate) stopped: AtomicBool,
     pub(crate) wake_queue: Arc<FiberWakeQueue>,
+    pub(crate) timers: Arc<HostTimerService>,
     #[cfg(feature = "beam")]
     pub(crate) code_server: Option<Arc<CodeServer>>,
     #[cfg(feature = "beam")]
     pub(crate) code_path: Option<Arc<std::sync::RwLock<CodePath>>>,
     #[cfg(feature = "beam")]
     pub(crate) rustler_lease: Mutex<Option<Arc<dyn CoreVmRustlerLease>>>,
+    #[cfg(feature = "beam")]
+    pub(crate) _ets_guard: Option<dreamvm_ets::core_rehost::CoreEtsBindingGuard>,
+    #[cfg(feature = "beam")]
+    pub(crate) subsystems: Option<Arc<HostBeamSubsystems>>,
     pub(crate) backend: CorePoolBackend,
-    thread_joins: Mutex<Vec<JoinHandle<()>>>,
+    pub(crate) thread_joins: Mutex<Vec<JoinHandle<()>>>,
 }
 
 impl CoreNodeInner {
@@ -901,23 +1159,25 @@ impl CoreAsyncCtx {
         Resp: for<'turn> NifBeamDecode<'turn>,
     {
         #[cfg(not(feature = "beam"))]
-        {
-            let _ = (module, function, args);
-            Err(CoreApplyError::BeamUnavailable)
+        if module != "__dreamvm_host" {
+            let _ = (function, args);
+            return Err(CoreApplyError::BeamUnavailable);
         }
         #[cfg(feature = "beam")]
-        {
-            let mut det_args = Vec::with_capacity(args.len());
-            for a in args {
-                det_args.push(
-                    encode_to_detached(a, &self.inner.atoms, Some(&self.inner.resources))
-                        .map_err(CoreApplyError::Encode)?,
-                );
-            }
-            let det = self.handle.apply_beam(module, function, det_args).await;
-            decode_from_detached(&det, &self.inner.atoms, Some(&self.inner.resources))
-                .map_err(CoreApplyError::Decode)
+        if module != "__dreamvm_host" && matches!(self.inner.backend, CorePoolBackend::Native(_)) {
+            let _ = (function, args);
+            return Err(CoreApplyError::BeamUnavailable);
         }
+        let mut det_args = Vec::with_capacity(args.len());
+        for a in args {
+            det_args.push(
+                encode_to_detached(a, &self.inner.atoms, Some(&self.inner.resources))
+                    .map_err(CoreApplyError::Encode)?,
+            );
+        }
+        let det = self.handle.apply_beam(module, function, det_args).await;
+        decode_from_detached(&det, &self.inner.atoms, Some(&self.inner.resources))
+            .map_err(CoreApplyError::Decode)
     }
 
     /// Invokes a `.beam` `M:F(Args)` on the **exact same `Pid`**, catching BEAM exceptions!
@@ -932,40 +1192,40 @@ impl CoreAsyncCtx {
         Resp: for<'turn> NifBeamDecode<'turn>,
     {
         #[cfg(not(feature = "beam"))]
-        {
-            let _ = (module, function, args);
-            Err(CoreApplyError::BeamUnavailable)
+        if module != "__dreamvm_host" {
+            let _ = (function, args);
+            return Err(CoreApplyError::BeamUnavailable);
         }
         #[cfg(feature = "beam")]
+        if module != "__dreamvm_host" && matches!(self.inner.backend, CorePoolBackend::Native(_)) {
+            let _ = (function, args);
+            return Err(CoreApplyError::BeamUnavailable);
+        }
+        let mut det_args = Vec::with_capacity(args.len());
+        for a in args {
+            det_args.push(
+                encode_to_detached(a, &self.inner.atoms, Some(&self.inner.resources))
+                    .map_err(CoreApplyError::Encode)?,
+            );
+        }
+        match self
+            .handle
+            .apply_beam_caught(module, function, det_args)
+            .await
         {
-            let mut det_args = Vec::with_capacity(args.len());
-            for a in args {
-                det_args.push(
-                    encode_to_detached(a, &self.inner.atoms, Some(&self.inner.resources))
-                        .map_err(CoreApplyError::Encode)?,
-                );
-            }
-            match self
-                .handle
-                .apply_beam_caught(module, function, det_args)
-                .await
-            {
-                Ok(det) => {
-                    decode_from_detached(&det, &self.inner.atoms, Some(&self.inner.resources))
-                        .map_err(CoreApplyError::Decode)
-                }
-                Err((class_w, reason_det)) => {
-                    let class = class_w
-                        .as_atom()
-                        .and_then(|id| self.inner.atom_name(id))
-                        .unwrap_or_else(|| "error".to_owned());
-                    let reason_atom = reason_det.as_atom().and_then(|id| self.inner.atom_name(id));
-                    Err(CoreApplyError::Caught {
-                        class,
-                        reason_atom,
-                        reason: reason_det,
-                    })
-                }
+            Ok(det) => decode_from_detached(&det, &self.inner.atoms, Some(&self.inner.resources))
+                .map_err(CoreApplyError::Decode),
+            Err((class_w, reason_det)) => {
+                let class = class_w
+                    .as_atom()
+                    .and_then(|id| self.inner.atom_name(id))
+                    .unwrap_or_else(|| "error".to_owned());
+                let reason_atom = reason_det.as_atom().and_then(|id| self.inner.atom_name(id));
+                Err(CoreApplyError::Caught {
+                    class,
+                    reason_atom,
+                    reason: reason_det,
+                })
             }
         }
     }
@@ -1603,6 +1863,7 @@ impl FiberCoroutine for StackfulFiberDriver {
                     false
                 }
             };
+            self.inner.timers.ensure_worker();
             self.coro.set_host_context(FiberHostContext {
                 raw_pid: raw_ctx.self_pid,
                 self_pid: self.inner.raw_to_erly_pid(raw_ctx.self_pid),
@@ -1613,6 +1874,7 @@ impl FiberCoroutine for StackfulFiberDriver {
                 local_node: self.inner.node_atom.clone(),
                 creation: self.inner.creation,
                 beam_enabled,
+                timers: Some(Arc::clone(&self.inner.timers) as Arc<dyn FiberTimerProvider>),
             });
             let guard = OwnerDownOnDrop {
                 owners: Arc::clone(&self.inner.owners),
@@ -3851,6 +4113,503 @@ impl CoreVmBuilder {
     }
 }
 
+#[cfg(feature = "beam")]
+fn retain_host_beam_bifs() -> usize {
+    dreamvm_core_bif::persistent_term_bifs::core_bif_link_anchor()
+        + dreamvm_logging::core_bif_link_anchor()
+        + dreamvm_bif_lists::core_bif_link_anchor()
+        + dreamvm_bif_maps::core_bif_link_anchor()
+        + dreamvm_bif_crypto::core_bif_link_anchor()
+        + dreamvm_bif_erlang::core_bif_link_anchor()
+        + dreamvm_ets::core_bif_link_anchor()
+        + dreamvm_bif_file::core_bif_link_anchor()
+        + dreamvm_bif_inet::core_bif_link_anchor()
+        + crate::sdk::host_spawn_native_bif_link_anchor()
+}
+
+#[cfg(feature = "beam")]
+fn seed_host_persistent_terms(cs: &CodeServer, atoms: &AtomTable) {
+    let mut owner = RegionOwner::with_literals(128, 32, Arc::clone(cs.global_literals()));
+    let pairs: [((&str, Option<&str>), (&str, Option<&str>)); 3] = [
+        (("kernel", Some("inet_backend")), ("socket", None)),
+        (("erl_prim_loader", None), ("efile", Some("undefined"))),
+        (("dreamvm_user_io", Some("encoding")), ("unicode", None)),
+    ];
+    for ((k1, k2), (v1, v2)) in pairs {
+        let kw = if let Some(k2_str) = k2 {
+            let a1 = RawWord::atom(atoms.intern(k1));
+            let a2 = RawWord::atom(atoms.intern(k2_str));
+            owner
+                .with_heap_mut(|h| h.overflow_mut().alloc_tuple(&[a1, a2]))
+                .map(|(mut tw, ov)| {
+                    if ov.is_some() {
+                        owner.collect_minor(core::slice::from_mut(&mut tw), ov.as_ref());
+                    }
+                    tw
+                })
+                .unwrap_or(RawWord::nil())
+        } else {
+            RawWord::atom(atoms.intern(k1))
+        };
+        let vw = if let Some(v2_str) = v2 {
+            let a1 = RawWord::atom(atoms.intern(v1));
+            let a2 = RawWord::atom(atoms.intern(v2_str));
+            owner
+                .with_heap_mut(|h| h.overflow_mut().alloc_tuple(&[a1, a2]))
+                .map(|(mut tw, ov)| {
+                    if ov.is_some() {
+                        owner.collect_minor(core::slice::from_mut(&mut tw), ov.as_ref());
+                    }
+                    tw
+                })
+                .unwrap_or(RawWord::nil())
+        } else {
+            RawWord::atom(atoms.intern(v1))
+        };
+        let _ = owner.with_heap_mut(|h| cs.persistent_terms.put(h, kw, vw));
+    }
+}
+
+#[cfg(feature = "beam")]
+pub(crate) struct HostBeamSubsystems {
+    ets_registry: Arc<dreamvm_ets::core_rehost::CoreEtsRegistry>,
+    file_registry: Arc<dreamvm_bif_file::core_file::CoreFileRegistry>,
+    socket_registry: Arc<dreamvm_bif_inet::core_inet::CoreSocketRegistry>,
+    port_host: Arc<dreamvm_port::core_port_host::CorePortHost>,
+    rustler_lease: Option<Arc<dyn CoreVmRustlerLease>>,
+    atoms: Arc<AtomTable>,
+    resources: SharedColdResourceTable,
+    ext_hooks: std::sync::RwLock<Option<Arc<dyn dreamvm_core_actor::CoreSubsystemHooks>>>,
+}
+
+#[cfg(feature = "beam")]
+impl HostBeamSubsystems {
+    pub(crate) fn set_ext_hooks(
+        &self,
+        dir: &PidSlotDirectory,
+        hooks: Option<Arc<dyn dreamvm_core_actor::CoreSubsystemHooks>>,
+    ) {
+        *self.ext_hooks.write().unwrap_or_else(|e| e.into_inner()) = hooks;
+        dir.bump_subsystems_epoch();
+    }
+
+    fn close_all_on_vm_stop(&self, dir: &PidSlotDirectory) {
+        for shard in &dir.shards {
+            let max_slots = shard.high_water_slots();
+            for slot_idx in 0..max_slots {
+                if let Some(slot) = shard.slot_arc(slot_idx) {
+                    let raw = slot.current_pid();
+                    if raw.as_pid().is_some() {
+                        let _ = self.ets_registry.notify_owner_exit(raw);
+                        let _ = self.file_registry.on_process_exit(raw);
+                        let _ = self.socket_registry.on_process_exit(raw);
+                        let _ = self.port_host.on_linked_process_exit(raw, ATOM_NORMAL);
+                    }
+                }
+            }
+        }
+        for port in self.port_host.live_ports() {
+            let _ = self.port_host.close_port(port, ATOM_NORMAL);
+        }
+        let _ = self.socket_registry.cold_table().drain_finalizers();
+    }
+
+    fn map_port_err(&self, err: dreamvm_port::core_port_host::CorePortErr) -> u32 {
+        use dreamvm_port::core_port_host::CorePortErr;
+        match err {
+            CorePortErr::BadArg
+            | CorePortErr::NotOwner
+            | CorePortErr::Closed
+            | CorePortErr::NoProc => dreamvm_core_word::ATOM_BADARG,
+            CorePortErr::BadOpt => self.atoms.intern("badopt"),
+            CorePortErr::SystemLimit => self.atoms.intern("system_limit"),
+            CorePortErr::Io(io_err) => {
+                let name = match io_err.kind() {
+                    std::io::ErrorKind::NotFound => "enoent",
+                    std::io::ErrorKind::PermissionDenied => "eacces",
+                    _ => "einval",
+                };
+                self.atoms.intern(name)
+            }
+        }
+    }
+
+    fn with_ext<R>(
+        &self,
+        default: R,
+        f: impl FnOnce(&dyn dreamvm_core_actor::CoreSubsystemHooks) -> R,
+    ) -> R {
+        let guard = self.ext_hooks.read().unwrap_or_else(|e| e.into_inner());
+        match guard.as_deref() {
+            Some(ext) => f(ext),
+            None => default,
+        }
+    }
+}
+
+#[cfg(feature = "beam")]
+impl dreamvm_core_actor::CoreSubsystemHooks for HostBeamSubsystems {
+    fn on_scheduler_thread_start(&self, sched_id: u16) {
+        dreamvm_bif_file::core_file::set_thread_core_file_registry(Some(Arc::clone(
+            &self.file_registry,
+        )));
+        dreamvm_bif_inet::core_inet::set_thread_core_socket_registry(Some(Arc::clone(
+            &self.socket_registry,
+        )));
+        self.with_ext((), |ext| ext.on_scheduler_thread_start(sched_id));
+    }
+
+    fn on_scheduler_thread_stop(&self, sched_id: u16) {
+        self.with_ext((), |ext| ext.on_scheduler_thread_stop(sched_id));
+        dreamvm_bif_file::core_file::set_thread_core_file_registry(None);
+        dreamvm_bif_inet::core_inet::set_thread_core_socket_registry(None);
+    }
+
+    fn on_actor_exit(&self, dead_pid: RawWord, reason_atom: u32, reason: &DetachedTerm) {
+        let _ = self.ets_registry.notify_owner_exit(dead_pid);
+        let _ = self.file_registry.on_process_exit(dead_pid);
+        let _ = self.socket_registry.on_process_exit(dead_pid);
+        let _ = self.port_host.on_linked_process_exit(dead_pid, reason_atom);
+        if let Some(lease) = &self.rustler_lease {
+            lease.on_actor_exit(dead_pid);
+        }
+        let _ =
+            dreamvm_resources::core_resource::drain_shared_cold_finalizers_caught(&self.resources);
+        self.with_ext((), |ext| ext.on_actor_exit(dead_pid, reason_atom, reason));
+    }
+
+    fn open_port(
+        &self,
+        sched_home: u16,
+        caller_pid: RawWord,
+        heap: &mut RegionOwner,
+        atoms: &AtomTable,
+        name_w: RawWord,
+        opts_w: RawWord,
+    ) -> Result<RawWord, u32> {
+        let res = heap
+            .with_turn_read(name_w, |read, _| {
+                self.port_host
+                    .open_port_raw(sched_home, caller_pid, read, name_w, opts_w, atoms)
+            })
+            .ok_or(dreamvm_core_word::ATOM_BADARG)?;
+        res.map_err(|e| self.map_port_err(e))
+    }
+
+    fn port_command(
+        &self,
+        port: RawWord,
+        caller_pid: RawWord,
+        data: &[u8],
+        flags: u32,
+    ) -> Result<bool, u32> {
+        use dreamvm_core_actor::io_port_driver::PortCmdResult;
+        match self.port_host.port_command(port, caller_pid, data, flags) {
+            Ok(
+                PortCmdResult::SyncOk
+                | PortCmdResult::QueuedAsync { .. }
+                | PortCmdResult::BusySuspend,
+            ) => Ok(true),
+            Ok(PortCmdResult::BusyFalse) => Ok(false),
+            Err(e) => Err(self.map_port_err(e)),
+        }
+    }
+
+    fn port_close(&self, port: RawWord, caller_pid: RawWord, via_msg: bool) -> Result<(), u32> {
+        if via_msg {
+            self.port_host
+                .port_close_msg(port, caller_pid)
+                .map_err(|e| self.map_port_err(e))
+        } else {
+            self.port_host
+                .close_port(port, ATOM_NORMAL)
+                .map_err(|e| self.map_port_err(e))
+        }
+    }
+
+    fn port_connect(
+        &self,
+        port: RawWord,
+        caller_pid: RawWord,
+        new_owner: RawWord,
+        _via_msg: bool,
+    ) -> Result<(), u32> {
+        self.port_host
+            .connect_owner(port, caller_pid, new_owner)
+            .map_err(|e| self.map_port_err(e))
+    }
+
+    fn port_control(&self, port: RawWord, cmd: u32, data: &[u8]) -> Result<Vec<u8>, u32> {
+        self.port_host
+            .port_control(port, cmd, data)
+            .map_err(|e| self.map_port_err(e))
+    }
+
+    fn port_call(&self, port: RawWord, cmd: u32, data: &[u8]) -> Result<Vec<u8>, u32> {
+        self.port_host
+            .port_call(port, cmd, data)
+            .map_err(|e| self.map_port_err(e))
+    }
+
+    fn port_info(
+        &self,
+        port: RawWord,
+        item_atom: Option<u32>,
+        heap: &mut RegionOwner,
+        atoms: &AtomTable,
+    ) -> Result<RawWord, u32> {
+        let Some(info) = self.port_host.port_info(port) else {
+            return Ok(RawWord::atom(dreamvm_core_word::ATOM_UNDEFINED));
+        };
+        let (name_label, os_pid) = self
+            .port_host
+            .port_name_and_os_pid(port)
+            .unwrap_or_else(|| ("port".to_owned(), None));
+        let charlist = |h: &mut RegionOwner, s: &str| -> RawWord {
+            let mut cur = RawWord::nil();
+            for &b in s.as_bytes().iter().rev() {
+                cur = h
+                    .with_heap_mut(|hm| hm.overflow_mut().alloc_cons(RawWord::small(i64::from(b)), cur))
+                    .map(|(mut w, ov)| {
+                        if ov.is_some() {
+                            h.collect_minor(core::slice::from_mut(&mut w), ov.as_ref());
+                        }
+                        w
+                    })
+                    .unwrap_or(RawWord::nil());
+            }
+            cur
+        };
+        let tup2 = |h: &mut RegionOwner, k: &str, vw: RawWord| -> RawWord {
+            let kw = RawWord::atom(atoms.intern(k));
+            h.with_heap_mut(|hm| hm.overflow_mut().alloc_tuple(&[kw, vw]))
+                .map(|(mut w, ov)| {
+                    if ov.is_some() {
+                        h.collect_minor(core::slice::from_mut(&mut w), ov.as_ref());
+                    }
+                    w
+                })
+                .unwrap_or(RawWord::nil())
+        };
+        let build_links = |h: &mut RegionOwner| -> RawWord {
+            let mut cur = RawWord::nil();
+            for &p in info.links.iter().rev() {
+                cur = h
+                    .with_heap_mut(|hm| hm.overflow_mut().alloc_cons(p, cur))
+                    .map(|(mut w, ov)| {
+                        if ov.is_some() {
+                            h.collect_minor(core::slice::from_mut(&mut w), ov.as_ref());
+                        }
+                        w
+                    })
+                    .unwrap_or(RawWord::nil());
+            }
+            cur
+        };
+        if let Some(ia) = item_atom {
+            let item_str = atoms.resolve(ia).ok_or(dreamvm_core_word::ATOM_BADARG)?;
+            return match item_str.as_str() {
+                "name" => {
+                    let v = charlist(heap, &name_label);
+                    Ok(tup2(heap, "name", v))
+                }
+                "id" => Ok(tup2(heap, "id", RawWord::small(info.local_id as i64))),
+                "connected" => Ok(tup2(heap, "connected", info.connected_owner)),
+                "links" => {
+                    let v = build_links(heap);
+                    Ok(tup2(heap, "links", v))
+                }
+                "registered_name" => Ok(RawWord::nil()),
+                "input" => Ok(tup2(heap, "input", RawWord::small(info.input_bytes as i64))),
+                "output" => Ok(tup2(heap, "output", RawWord::small(info.output_bytes as i64))),
+                "queue_size" => Ok(tup2(
+                    heap,
+                    "queue_size",
+                    RawWord::small(info.pending_output_bytes as i64),
+                )),
+                "os_pid" => {
+                    let v = match os_pid {
+                        Some(pid) => RawWord::small(i64::from(pid)),
+                        None => RawWord::atom(dreamvm_core_word::ATOM_UNDEFINED),
+                    };
+                    Ok(tup2(heap, "os_pid", v))
+                }
+                "memory" => Ok(tup2(heap, "memory", RawWord::small(64))),
+                "monitors" => Ok(tup2(heap, "monitors", RawWord::nil())),
+                "locking" => Ok(tup2(heap, "locking", RawWord::atom(ATOM_FALSE))),
+                _ => Err(dreamvm_core_word::ATOM_BADARG),
+            };
+        }
+        let n_v = charlist(heap, &name_label);
+        let l_v = build_links(heap);
+        let os_v = match os_pid {
+            Some(pid) => RawWord::small(i64::from(pid)),
+            None => RawWord::atom(dreamvm_core_word::ATOM_UNDEFINED),
+        };
+        let items = [
+            tup2(heap, "name", n_v),
+            tup2(heap, "links", l_v),
+            tup2(heap, "id", RawWord::small(info.local_id as i64)),
+            tup2(heap, "connected", info.connected_owner),
+            tup2(heap, "input", RawWord::small(info.input_bytes as i64)),
+            tup2(heap, "output", RawWord::small(info.output_bytes as i64)),
+            tup2(heap, "os_pid", os_v),
+        ];
+        let mut cur = RawWord::nil();
+        for &it in items.iter().rev() {
+            cur = heap
+                .with_heap_mut(|hm| hm.overflow_mut().alloc_cons(it, cur))
+                .map(|(mut w, ov)| {
+                    if ov.is_some() {
+                        heap.collect_minor(core::slice::from_mut(&mut w), ov.as_ref());
+                    }
+                    w
+                })
+                .unwrap_or(RawWord::nil());
+        }
+        Ok(cur)
+    }
+
+    fn live_ports(&self) -> Vec<RawWord> {
+        self.port_host.live_ports()
+    }
+
+    fn link_port(&self, port: RawWord, pid: RawWord) -> Result<(), u32> {
+        self.port_host
+            .link_port(port, pid)
+            .map_err(|e| self.map_port_err(e))
+    }
+
+    fn unlink_port(&self, port: RawWord, pid: RawWord) -> Result<(), u32> {
+        self.port_host
+            .unlink_port(port, pid)
+            .map_err(|e| self.map_port_err(e))
+    }
+
+    fn monitor_port(&self, port: RawWord, watcher_pid: RawWord, mon_ref_id: u64) -> bool {
+        self.port_host.monitor_port(port, watcher_pid, mon_ref_id)
+    }
+
+    fn demonitor_port(&self, port: RawWord, watcher_pid: RawWord, mon_ref_id: u64) -> bool {
+        self.port_host.demonitor_port(port, watcher_pid, mon_ref_id)
+    }
+
+    fn monitor_socket(
+        &self,
+        sock_word: RawWord,
+        watcher_pid: RawWord,
+        mon_ref_id: u64,
+        heap: &mut RegionOwner,
+        atoms: &AtomTable,
+    ) -> Result<(u32, u32), u32> {
+        let dollar_socket = atoms.intern("$socket");
+        let id = heap
+            .with_turn_read(sock_word, |read, _| {
+                let handle_w = if sock_word.tag() == TAG_TUPLE {
+                    let s = read.space_slice(sock_word.0);
+                    let idx = sock_word.ptr_index();
+                    let hdr = dreamvm_core_word::HeaderWord(s.get(idx)?.0);
+                    if hdr.payload() != 2 || s.get(idx + 1)?.as_atom() != Some(dollar_socket) {
+                        return None;
+                    }
+                    *s.get(idx + 2)?
+                } else {
+                    sock_word
+                };
+                dreamvm_core_heap::cold_resources::read_cold_handle(read, read.brand(handle_w))
+            })
+            .flatten()
+            .ok_or(dreamvm_core_word::ATOM_BADARG)?;
+        let _ = self
+            .socket_registry
+            .monitor_socket(id, watcher_pid, mon_ref_id);
+        Ok((id.slot_idx, id.generation))
+    }
+
+    fn demonitor_socket(&self, sock_handle: (u32, u32), mon_ref_id: u64) {
+        let id = dreamvm_core_heap::cold_resources::ColdHandleId {
+            kind: dreamvm_core_heap::cold_resources::ColdKind::Resource,
+            slot_idx: sock_handle.0,
+            generation: sock_handle.1,
+        };
+        let _ = self.socket_registry.demonitor_socket(id, mon_ref_id);
+    }
+
+    fn dist_is_alive(&self) -> bool {
+        self.with_ext(false, |ext| ext.dist_is_alive())
+    }
+
+    fn dist_longnames(&self) -> Option<bool> {
+        self.with_ext(None, |ext| ext.dist_longnames())
+    }
+
+    fn dist_get_net_ticktime(&self) -> u64 {
+        self.with_ext(60, |ext| ext.dist_get_net_ticktime())
+    }
+
+    fn dist_set_net_ticktime(&self, secs: u64) -> &'static str {
+        self.with_ext("ignored", |ext| ext.dist_set_net_ticktime(secs))
+    }
+
+    fn dist_nodes(
+        &self,
+        filter_words: Option<&[RawWord]>,
+        atoms: &AtomTable,
+    ) -> Result<Vec<u32>, u32> {
+        self.with_ext(Ok(Vec::new()), |ext| ext.dist_nodes(filter_words, atoms))
+    }
+
+    fn dist_connect_node(&self, node_atom: u32, atoms: &AtomTable) -> Result<u32, u32> {
+        self.with_ext(Ok(atoms.intern("ignored")), |ext| {
+            ext.dist_connect_node(node_atom, atoms)
+        })
+    }
+
+    fn dist_disconnect_node(&self, node_atom: u32, atoms: &AtomTable) -> Result<u32, u32> {
+        self.with_ext(Ok(atoms.intern("ignored")), |ext| {
+            ext.dist_disconnect_node(node_atom, atoms)
+        })
+    }
+
+    fn dist_monitor_nodes(
+        &self,
+        caller_pid: RawWord,
+        flag: bool,
+        opts: &[RawWord],
+        heap: &RegionOwner,
+        atoms: &AtomTable,
+    ) -> Result<(), u32> {
+        self.with_ext(Ok(()), |ext| {
+            ext.dist_monitor_nodes(caller_pid, flag, opts, heap, atoms)
+        })
+    }
+
+    fn dist_monitor_node(
+        &self,
+        caller_pid: RawWord,
+        node_atom: u32,
+        flag: bool,
+        atoms: &AtomTable,
+    ) -> Result<(), u32> {
+        self.with_ext(Err(atoms.intern("notalive")), |ext| {
+            ext.dist_monitor_node(caller_pid, node_atom, flag, atoms)
+        })
+    }
+
+    fn dist_monitor_node_opts(
+        &self,
+        caller_pid: RawWord,
+        node_atom: u32,
+        flag: bool,
+        allow_passive_connect: bool,
+        atoms: &AtomTable,
+    ) -> Result<(), u32> {
+        self.with_ext(Err(atoms.intern("notalive")), |ext| {
+            ext.dist_monitor_node_opts(caller_pid, node_atom, flag, allow_passive_connect, atoms)
+        })
+    }
+}
+
 /// Persistent owner of a Next-Gen DREAM virtual machine (`MultiSchedulerPool`
 /// when `beam` is enabled, or pure-Rust `NativeActorPool` in `native-processes` mode).
 pub struct CoreVm {
@@ -3880,11 +4639,12 @@ impl CoreVm {
         let wake_queue = FiberWakeQueue::new();
 
         #[cfg(feature = "beam")]
-        let (dir, resources, cs_arc, cp_arc, rustler_lease, backend) = {
-            // Ensure `dreamvm-rustler-shim`'s inventory adapter is linked.
+        let (dir, resources, cs_arc, cp_arc, rustler_lease, ets_guard, subsystems_opt, backend) = {
+            let _ = retain_host_beam_bifs();
             dreamvm_rustler_shim::__private::retain_rustler_runtime_adapter();
 
             let mut cs = CodeServer::new();
+            cs.printable_range_unicode.store(true, Ordering::Release);
             let cp = Arc::new(std::sync::RwLock::new(config.code_path.unwrap_or_default()));
             let initial_dirs: Vec<String> = cp
                 .read()
@@ -3894,29 +4654,203 @@ impl CoreVm {
                 .map(|p| p.to_string_lossy().into_owned())
                 .collect();
             install_host_code_path_hooks(&mut cs, &cp);
+            seed_host_persistent_terms(&cs, &atoms);
             for d in initial_dirs {
                 cs.add_dynamic_code_path(d, false);
             }
 
-            if let Ok(sys_mod) = load_beam_module(HOST_SYS_BEAM, &atoms) {
-                let _ = cs.register_module(sys_mod);
+            for support_beam in [
+                HOST_SYS_BEAM,
+                HOST_DREAMVM_SHIM_BEAM,
+                DREAMVM_USER_IO_BEAM,
+                DREAMVM_BOOT_DRIVER_BEAM,
+                dreamvm_logging::DREAMVM_LOG_HANDLER_BEAM,
+            ] {
+                if let Ok(m) = load_beam_module(support_beam, &atoms) {
+                    let _ = cs.register_module(m);
+                }
             }
             for beam_bytes in &config.beam_modules {
                 let code_mod =
                     load_beam_module(beam_bytes, &atoms).map_err(CoreBootError::BeamLoad)?;
                 let _ = cs.register_module(code_mod);
             }
+
             let shared_resources = Arc::new(cs.resources.clone());
+            let shared_lits = Arc::clone(cs.global_literals());
+            let ets_registry = Arc::new(dreamvm_ets::core_rehost::CoreEtsRegistry::with_atoms(
+                Arc::clone(&atoms),
+            ));
+            let ets_guard = dreamvm_ets::core_rehost::bind_core_ets_registry(
+                &cs.ets,
+                Arc::clone(&ets_registry),
+            );
             let cs_arc = Arc::new(cs);
+            let sched_count = config.num_schedulers.max(1);
             let pool = MultiSchedulerPool::new(
-                config.num_schedulers,
+                sched_count,
                 Arc::clone(&cs_arc),
                 Arc::clone(&atoms),
                 config.reduction_budget,
             );
             pool.dir
                 .set_local_node_atom(atoms.intern(node_atom.as_str()));
+            pool.dir.enable_real_time_clock();
             let dir = Arc::clone(&pool.dir);
+
+            // ETS host hooks (`give_away` / `heir` transfer messages).
+            {
+                let dir_alive = Arc::clone(&dir);
+                let dir_transfer = Arc::clone(&dir);
+                let atoms_transfer = Arc::clone(&atoms);
+                let lits_transfer = Arc::clone(&shared_lits);
+                let dir_self = Arc::clone(&dir);
+                let lits_self = Arc::clone(&shared_lits);
+                ets_registry.set_host_hooks(dreamvm_ets::core_rehost::CoreEtsHostHooks {
+                    is_alive: Some(Arc::new(move |pid| dir_alive.is_alive(pid))),
+                    on_transfer: Some(Arc::new(move |transfer| {
+                        let mut owner =
+                            RegionOwner::with_literals(256, 64, Arc::clone(&lits_transfer));
+                        let Some((mut msg_w, ov)) = owner.with_heap_mut(|heap| {
+                            transfer.build_transfer_message_in_heap(heap, &atoms_transfer)
+                        }) else {
+                            return;
+                        };
+                        if ov.is_some() {
+                            owner.collect_minor(core::slice::from_mut(&mut msg_w), ov.as_ref());
+                        }
+                        let payload = DetachedTerm::from_owner(&mut owner, msg_w);
+                        let _ = dir_transfer.send_signal(
+                            transfer.recipient,
+                            dreamvm_core_actor::SignalEnvelope::Message {
+                                from: transfer.previous_owner,
+                                payload,
+                            },
+                        );
+                    })),
+                    on_self_message: Some(Arc::new(move |target_pid, row| {
+                        let mut owner = RegionOwner::with_literals(256, 64, Arc::clone(&lits_self));
+                        let Some((mut msg_w, ov)) =
+                            owner.with_heap_mut(|heap| row.copy_to_heap(heap, row.root))
+                        else {
+                            return;
+                        };
+                        if ov.is_some() {
+                            owner.collect_minor(core::slice::from_mut(&mut msg_w), ov.as_ref());
+                        }
+                        let payload = DetachedTerm::from_owner(&mut owner, msg_w);
+                        let _ = dir_self.send_signal(
+                            target_pid,
+                            dreamvm_core_actor::SignalEnvelope::Message {
+                                from: target_pid,
+                                payload,
+                            },
+                        );
+                    })),
+                    scheduler_count: sched_count,
+                });
+            }
+
+            // File virtual FS hooks (embedded archive reads/stats).
+            let file_registry = Arc::new(dreamvm_bif_file::core_file::CoreFileRegistry::new());
+            {
+                let cp1 = Arc::clone(&cp);
+                let cp2 = Arc::clone(&cp);
+                let cp3 = Arc::clone(&cp);
+                let cp4 = Arc::clone(&cp);
+                let cp5 = Arc::clone(&cp);
+                file_registry.set_virtual_fs(dreamvm_bif_file::core_file::CoreVirtualFsHooks {
+                    owns: Some(Arc::new(move |path| {
+                        cp1.read()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .embedded_owns(path)
+                    })),
+                    read_file: Some(Arc::new(move |path| {
+                        cp2.read()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .read_loader_virtual_file(path)
+                    })),
+                    stat_file: Some(Arc::new(move |path| {
+                        let meta = cp3
+                            .read()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .embedded_metadata(path)?;
+                        Some((
+                            meta.size,
+                            meta.file_type == EmbeddedFileType::Directory,
+                            meta.mode,
+                        ))
+                    })),
+                    list_dir: Some(Arc::new(move |path| {
+                        cp4.read()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .loader_virtual_list_dir(path)
+                    })),
+                    materialize_file: Some(Arc::new(move |path| {
+                        cp5.read()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .materialize_embedded_file(path)
+                    })),
+                });
+            }
+
+            // Socket notification sink.
+            let socket_registry = Arc::new(dreamvm_bif_inet::core_inet::CoreSocketRegistry::new());
+            {
+                let dir_sink = Arc::clone(&dir);
+                let atoms_sink = Arc::clone(&atoms);
+                let lits_sink = Arc::clone(&shared_lits);
+                socket_registry.set_notification_sink(Some(Arc::new(move |note| {
+                    let (target_pid, from_pid) = match note {
+                        dreamvm_bif_inet::core_inet::CoreSocketNotification::Select {
+                            target_pid,
+                            ..
+                        }
+                        | dreamvm_bif_inet::core_inet::CoreSocketNotification::Abort {
+                            target_pid,
+                            ..
+                        }
+                        | dreamvm_bif_inet::core_inet::CoreSocketNotification::Down {
+                            target_pid,
+                            ..
+                        } => (target_pid, RawWord::nil()),
+                        dreamvm_bif_inet::core_inet::CoreSocketNotification::Registry {
+                            from_pid,
+                            ..
+                        } => {
+                            let reg_atom = atoms_sink.intern("socket_registry");
+                            let Some(reg_pid) = dir_sink.whereis_name(reg_atom) else {
+                                return;
+                            };
+                            (reg_pid, from_pid)
+                        }
+                    };
+                    let mut owner = RegionOwner::with_literals(128, 32, Arc::clone(&lits_sink));
+                    let msg_w = dreamvm_bif_inet::core_inet::build_socket_notification_on_owner(
+                        &mut owner,
+                        &atoms_sink,
+                        note,
+                    );
+                    if msg_w != RawWord::NIL {
+                        let payload = DetachedTerm::from_owner(&mut owner, msg_w);
+                        let _ = dir_sink.send_signal(
+                            target_pid,
+                            dreamvm_core_actor::SignalEnvelope::Message {
+                                from: from_pid,
+                                payload,
+                            },
+                        );
+                    }
+                })));
+            }
+
+            // Port host.
+            let port_host = Arc::new(dreamvm_port::core_port_host::CorePortHost::new(
+                Arc::clone(&dir),
+                &atoms,
+                65_536,
+                64 * 1024 * 1024,
+            ));
 
             let dir_alive = Arc::clone(&dir);
             let dir_whereis = Arc::clone(&dir);
@@ -3959,12 +4893,28 @@ impl CoreVm {
                 ));
             }
 
+            let subsystems = Arc::new(HostBeamSubsystems {
+                ets_registry,
+                file_registry,
+                socket_registry,
+                port_host,
+                rustler_lease: lease.clone(),
+                atoms: Arc::clone(&atoms),
+                resources: (*shared_resources).clone(),
+                ext_hooks: std::sync::RwLock::new(None),
+            });
+            dir.set_subsystems(Some(
+                Arc::clone(&subsystems) as Arc<dyn dreamvm_core_actor::CoreSubsystemHooks>
+            ));
+
             (
                 dir,
                 shared_resources,
                 Some(cs_arc),
                 Some(cp),
                 lease,
+                Some(ets_guard),
+                Some(subsystems),
                 CorePoolBackend::Beam(Mutex::new(Some(pool))),
             )
         };
@@ -3987,6 +4937,12 @@ impl CoreVm {
             )
         };
 
+        let timers = HostTimerService::new(
+            Arc::clone(&atoms),
+            Arc::clone(&dir),
+            node_atom.clone(),
+            config.creation,
+        );
         let inner = Arc::new(CoreNodeInner {
             node_atom,
             node_name_obj,
@@ -4001,15 +4957,28 @@ impl CoreVm {
             thread_acquire_timeout: config.thread_acquire_timeout,
             stopped: AtomicBool::new(false),
             wake_queue,
+            timers,
             #[cfg(feature = "beam")]
             code_server: cs_arc,
             #[cfg(feature = "beam")]
             code_path: cp_arc,
             #[cfg(feature = "beam")]
             rustler_lease: Mutex::new(rustler_lease),
+            #[cfg(feature = "beam")]
+            _ets_guard: ets_guard,
+            #[cfg(feature = "beam")]
+            subsystems: subsystems_opt,
             backend,
             thread_joins: Mutex::new(Vec::new()),
         });
+        #[cfg(feature = "beam")]
+        {
+            let key = Arc::as_ptr(&inner.atoms) as usize;
+            HOST_VM_BY_ATOMS
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(key, Arc::downgrade(&inner));
+        }
 
         Ok(Self {
             node: CoreNode { inner },
@@ -4039,6 +5008,12 @@ impl CoreVm {
             node_atom.as_str(),
         );
         let dir = Arc::clone(&pool.dir);
+        let timers = HostTimerService::new(
+            Arc::clone(&atoms),
+            Arc::clone(&dir),
+            node_atom.clone(),
+            config.creation,
+        );
         let inner = Arc::new(CoreNodeInner {
             node_atom,
             node_name_obj,
@@ -4053,12 +5028,17 @@ impl CoreVm {
             thread_acquire_timeout: config.thread_acquire_timeout,
             stopped: AtomicBool::new(false),
             wake_queue,
+            timers,
             #[cfg(feature = "beam")]
             code_server: None,
             #[cfg(feature = "beam")]
             code_path: None,
             #[cfg(feature = "beam")]
             rustler_lease: Mutex::new(None),
+            #[cfg(feature = "beam")]
+            _ets_guard: None,
+            #[cfg(feature = "beam")]
+            subsystems: None,
             backend: CorePoolBackend::Native(Mutex::new(Some(pool))),
             thread_joins: Mutex::new(Vec::new()),
         });
@@ -4083,6 +5063,14 @@ impl CoreVm {
     fn shutdown_inner(&mut self, wait_idle: bool) -> CoreShutdownOutcome {
         if self.node.inner.stopped.swap(true, Ordering::AcqRel) {
             return CoreShutdownOutcome::Drained;
+        }
+        #[cfg(feature = "beam")]
+        {
+            let key = Arc::as_ptr(&self.node.inner.atoms) as usize;
+            HOST_VM_BY_ATOMS
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&key);
         }
         let drained = match &self.node.inner.backend {
             #[cfg(feature = "beam")]
@@ -4121,7 +5109,13 @@ impl CoreVm {
                 }
             }
         };
+        #[cfg(feature = "beam")]
+        if let Some(ref subs) = self.node.inner.subsystems {
+            subs.close_all_on_vm_stop(&self.node.inner.dir);
+        }
+        self.node.inner.dir.set_subsystems(None);
         self.node.inner.wake_queue.shutdown_and_join();
+        self.node.inner.timers.shutdown_and_join();
         self.node.inner.owners.stop_vm();
         let joins: Vec<JoinHandle<()>> = core::mem::take(
             &mut *self

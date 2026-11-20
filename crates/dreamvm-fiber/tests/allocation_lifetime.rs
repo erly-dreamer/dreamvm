@@ -37,6 +37,7 @@ fn make_host_ctx() -> (FiberHostContext, Arc<CoreResourceOwnerRegistry>) {
         local_node,
         creation: 1,
         beam_enabled: false,
+        timers: None,
     };
     (ctx, owners)
 }
