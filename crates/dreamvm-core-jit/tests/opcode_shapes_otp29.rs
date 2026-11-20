@@ -323,8 +323,8 @@ fn put_record_construction_and_update_match_otp29() {
     assert_matches_otp("put_record_test", "put_record_test.erl", &cases);
 }
 
-/// Functions of arity 100 (argument passing, local and remote calls), and `apply` and
-/// `spawn` beyond the 255-argument limit.
+/// Functions of arity 100 (argument passing, local and remote calls), and `apply`,
+/// `spawn` and `hibernate` beyond the 255-argument limit.
 #[test]
 fn arity_above_the_x_register_file_matches_otp29() {
     let ones: Vec<String> = (1..=100).map(|n| n.to_string()).collect();
@@ -346,6 +346,9 @@ fn arity_above_the_x_register_file_matches_otp29() {
         case("spawn_beyond_max_arg", "link, 300"),
         case("spawn_beyond_max_arg", "plain, 300"),
         case("spawn_undef_reason", ""),
+        case("hibernate_beyond_max_arg", "3"),
+        case("hibernate_beyond_max_arg", "256"),
+        case("hibernate_beyond_max_arg", "257"),
     ];
     assert_matches_otp("high_arity", "high_arity.erl", &cases);
 }

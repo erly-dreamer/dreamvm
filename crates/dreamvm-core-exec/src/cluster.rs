@@ -5507,27 +5507,41 @@ fn eval_hibernate<'code>(
             RawWord::atom(ATOM_BADARG),
         ));
     };
-    if args.len() > MAX_ARG {
-        return Err(raise_beam_error(
+    // `hibernate_3` (`bif.c`) counts at most `MAX_ARG + 1` elements, so one more argument
+    // than any function takes still hibernates; a longer list is `system_limit`.
+    if args.len() > MAX_ARG + 1 {
+        let (r0, r1, r2) = (env.regs[0], env.regs[1], env.regs[2]);
+        let reason = RawWord::atom(env.atoms.map_or(ATOM_BADARG, |a| a.intern("system_limit")));
+        let hibernate = env.atoms.map_or(ATOM_UNDEFINED, |a| a.intern("hibernate"));
+        return Err(crate::beam_ops::raise_bif_error_with_frame(
             env,
             pc,
             reds,
-            ATOM_ERROR,
-            RawWord::atom(ATOM_BADARG),
+            reason,
+            dreamvm_core_word::ATOM_ERLANG,
+            hibernate,
+            &[r0, r1, r2],
+            Some("erl_erts_errors"),
         ));
     }
-    let resolved: Option<(u32, &'code CodeModule, u32)> = if let Some(cs) = env.code_server {
-        cs.resolve_export(m_atom, f_atom, args.len() as u8)
-            .and_then(|(mid, epc)| cs.get_by_id(mid).map(|m| (mid, m, epc)))
-    } else if m_atom == env.module.name_atom {
-        env.module
-            .find_export(f_atom, args.len() as u8)
-            .map(|epc| (*env.active_mod_id, env.module, epc))
-    } else {
-        None
+    let resolve = |m: u32, f: u32, arity: usize| -> Option<(u32, &'code CodeModule, u32)> {
+        let arity = u8::try_from(arity).ok()?;
+        if let Some(cs) = env.code_server {
+            cs.resolve_export(m, f, arity)
+                .and_then(|(mid, epc)| cs.get_by_id(mid).map(|module| (mid, module, epc)))
+        } else if m == env.module.name_atom {
+            env.module
+                .find_export(f, arity)
+                .map(|epc| (*env.active_mod_id, env.module, epc))
+        } else {
+            None
+        }
     };
-    let Some((target_mod_id, target_mod, entry_pc)) = resolved else {
-        if let Some(cs) = env.code_server
+    let mut resolved = resolve(m_atom, f_atom, args.len());
+    let mut args = args;
+    if resolved.is_none() {
+        if args.len() <= MAX_ARG
+            && let Some(cs) = env.code_server
             && cs.has_autoload_candidate(m_atom)
         {
             *env.pc = pc as u32;
@@ -5537,6 +5551,15 @@ fn eval_hibernate<'code>(
                 payload: dreamvm_core_code::pack_autoload_trap_payload(m_atom),
             }));
         }
+        // OTP resumes a hibernated process with `erlang:apply(M, F, Args)`
+        // (`beam_run_process`), so a missing function is only `undef` once it wakes.
+        let apply = env.atoms.map(|a| a.intern("apply"));
+        resolved = apply.and_then(|apply| resolve(dreamvm_core_word::ATOM_ERLANG, apply, 3));
+        if resolved.is_some() {
+            args = vec![env.regs[0], env.regs[1], env.regs[2]];
+        }
+    }
+    let Some((target_mod_id, target_mod, entry_pc)) = resolved else {
         return Err(raise_beam_error(
             env,
             pc,
