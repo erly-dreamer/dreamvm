@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Test BEAM modules and native services inside an embedded DREAM VM.
 //!
 //! Add `dreamvm-test` to `[dev-dependencies]` to load BEAM fixtures, call
@@ -37,26 +39,26 @@
 //! needs: loading `.beam` modules, applying an exported function and driving it
 //! to completion, evaluating short Erlang or Elixir snippets, starting typed
 //! test servers, and asserting on delivered messages. It runs the production
-//! scheduler, mailbox, registration, messaging, and codec paths, so a green
-//! test exercises the same runtime an application embeds. There is no mock VM
-//! and no second wire format.
+//! scheduler, mailbox, registration, and codec paths, so a green test exercises
+//! the same runtime an application embeds. There is no mock VM and no second
+//! wire format.
 //!
 //! # Main entry points
 //!
-//! - [`Vm`] loads modules and completes one `module:function/arity` call at a
-//!   time. Each call receives a fresh scheduler, so processes spawned during one
-//!   call do not survive to the next.
-//! - [`LiveVm`] keeps one scheduler alive across operations, for tests that need
+//! - [`Vm`] collects modules and a code path, then completes one
+//!   `module:function/arity` call at a time. Each call starts a fresh runtime,
+//!   so processes spawned during one call do not survive to the next.
+//! - [`LiveVm`] keeps one runtime alive across operations, for tests that need
 //!   persistent processes, registered names, message assertions, or inline code
 //!   that calls a native service.
 //! - [`stub_server`] installs a typed closure as a registered gen-server using
 //!   the normal runtime paths.
-//! - [`Vm::call`] / [`Vm::decode`] drive an exported function and decode its
-//!   result; [`Vm::load_beam`] / [`Vm::load_erl`] add a module from committed
-//!   bytes or inline Erlang source.
+//! - [`SimVm`] runs modules on seed-deterministic simulated schedulers with
+//!   virtual time; [`assert_deterministic_across_seeds`] checks that a scenario
+//!   does not depend on scheduling.
 //! - [`replay`] applies a committed TOML oracle to one loaded function.
-//! - [`TestCluster`] boots a hermetic in-process full mesh of DREAM VMs for
-//!   distribution and failover tests.
+//! - [`TestCluster`] boots a hermetic in-process full mesh of distribution
+//!   nodes for membership, partition, and message-fault tests.
 //!
 //! # Compile short Erlang test glue
 //!
@@ -86,7 +88,7 @@
 //! # Replay reference results
 //!
 //! [`replay`] applies every entry in a committed TOML oracle to one loaded
-//! function and compares the result or exception:
+//! function and compares the exact result or exception:
 //!
 //! ```no_run
 //! use dreamvm_test::{Vm, replay};
@@ -110,13 +112,12 @@
 //! # Related crates
 //!
 //! - `dreamvm-native` is the public embedding facade an application depends on
-//!   at runtime; `dreamvm-test` wraps the same VM for the test side.
+//!   at runtime; `dreamvm-test` wraps the same runtime for the test side.
 //! - [`test`] (from `dreamvm-test-macro`) supplies the `#[dreamvm_test::test]`
-//!   attribute for the no-OTP stateless case.
-//! - [`OwnedTerm`] carries call inputs and results independently of the
-//!   process heap. The [`Encode`] /
-//!   [`Decode`] / [`Request`] derives use the same conversion as application
-//!   code.
+//!   attribute for the no-OTP case.
+//! - [`OwnedTerm`] carries call inputs and results independently of any process
+//!   heap. The [`Encode`] / [`Decode`] / [`Request`] derives use the same
+//!   conversion as application code.
 //!
 //! # Runtime stance and limitations
 //!
@@ -129,75 +130,52 @@
 //! modes make modules available but do not boot the OTP application controller
 //! or supervision trees.
 //!
-//! Call deadlines are cooperative. [`Vm::call_with_timeout`] cannot preempt a
-//! native operation that blocks inside one scheduler slot; keep a test-runner
-//! timeout as a final bound for native code under test. [`Vm`] has no
-//! deterministic virtual clock; use [`LiveVm::start_with_virtual_clock`] to
-//! drive time deterministically.
-//!
-//! The default feature selects DREAM's production term authority. Installed
-//! OTP and Elixir trees are runtime test inputs, and the explicit-root
-//! constructors make that choice local to a VM.
+//! Call deadlines are cooperative. A native operation that blocks inside one
+//! scheduler slot cannot be preempted; keep a test-runner timeout as a final
+//! bound for native code under test. Only [`SimVm`] has virtual time.
 
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
-use dreamvm_code_server::{CodePath, CodePathSources};
+use dreamvm_core_code::{CodePath, CodePathSources};
 
 mod cluster;
-pub mod core_test;
 mod live;
-
-#[path = "source_selected.rs"]
+mod sim;
 mod source;
-mod stub;
 
 pub use cluster::{TestCapability, TestCluster, TestClusterConfig, TestClusterError};
+/// Cluster members and their configuration, as [`TestCluster`] exposes them.
+pub use dreamvm_node::{CoreDreamNode, CoreNodesKind, LocalClusterNodeConfig};
+pub use live::{LiveVm, StubServerError, stub_server};
+pub use sim::{
+    SimVm, assert_deterministic_across_seeds, assert_resource_live_count,
+    assert_resource_live_delta, live_resource_count,
+};
+pub use source::Compiled;
 
-pub use dreamvm::VmError;
-
-/// Structured failure from an eval performed through [`LiveVm`].
+/// Structured failure from evaluating a function on a running VM.
 pub use dreamvm_host_runtime::EvalError;
-/// Per-member VM configuration for [`TestClusterConfig::node_with`].
-pub use dreamvm_host_runtime::VmConfig;
+/// Why the embedded runtime refused to start.
+pub use dreamvm_host_runtime::BootError;
+/// Outcome of stopping a [`LiveVm`].
+pub use dreamvm_host_runtime::ShutdownOutcome;
 /// Host handles exposed by [`LiveVm`] and [`stub_server`].
 pub use dreamvm_host_runtime::{Node, ProcessHandle};
-/// Associate a typed request with the reply its server returns.
-pub use dreamvm_messaging::traits::Request;
-/// The selected destination-neutral encode recipe.
-pub use dreamvm_nif::EncodeRecipe;
-/// Process-independent value returned by selected VM calls.
+/// Process-independent BEAM value used for call inputs and results.
 pub use dreamvm_nif::OwnedTerm;
-/// Codec traits used by the test facade.
-pub use dreamvm_nif::{ConvError, Decode, Encode};
-
-/// VM-bound process identity returned by [`LiveVm::sink_pid`].
-pub use dreamvm_term::Pid;
+/// Codec traits and derives, and the request-to-reply association used by
+/// typed servers.
+pub use dreamvm_nif::{Decode, DecodeError, Encode, EncodeError, Request};
 /// Structured TOML error returned when an oracle file cannot be decoded.
 pub use dreamvm_test_harness::OracleParseError;
 /// The `#[dreamvm_test::test]` attribute (see [`Vm::boot_test`]).
 pub use dreamvm_test_macro::test;
-/// Atom and node-name identities used by the test facade.
-pub use erly_symbols::{Atom, NodeName};
-/// A persistent VM for process and message tests.
-pub use live::LiveVm;
-/// A module compiled from inline Erlang source.
-pub use source::Compiled;
-pub use stub::{StubServerError, stub_server};
+/// Atom, pid, and node-name identities used by the test facade.
+pub use erly_symbols::{Atom, NodeName, Pid};
 
-/// The `DreamVM.Test.Clock` Elixir companion source. Committed alongside its
-/// compiled fixture; every call is a runtime remote call to the `dreamvm_test`
-/// native module, so it compiles with the pinned `elixirc` alone (no Hex
-/// dependency).
-pub const CLOCK_COMPANION_EX: &str = include_str!("../sources/dream_vm_test_clock.ex");
-
-/// The compiled `DreamVM.Test.Clock` companion module. Load it into a
-/// clock-capable VM (`erlang:load_module/2` / `code:load_binary/3`) to drive
-/// virtual time from BEAM-side tests through `'Elixir.DreamVM.Test.Clock'`.
-pub const CLOCK_COMPANION_BEAM: &[u8] =
-    include_bytes!("../fixtures/Elixir.DreamVM.Test.Clock.beam");
-
-/// The companion's module name as BEAM code addresses it.
-pub const CLOCK_COMPANION_MODULE: &str = "Elixir.DreamVM.Test.Clock";
+/// Deadline applied by [`Vm::call`] and the stateless inline-source helpers.
+const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(60);
 
 // ---------------------------------------------------------------------------
 // Errors
@@ -209,56 +187,86 @@ pub const CLOCK_COMPANION_MODULE: &str = "Elixir.DreamVM.Test.Clock";
 /// differs from its oracle is an assertion failure and panics.
 #[derive(Debug, thiserror::Error)]
 pub enum TestVmError {
-    /// The canonical-stack test VM startup thread could not be created.
-    #[error("could not start the test VM construction thread: {0}")]
-    StartupThread(#[source] std::io::Error),
+    /// The embedded runtime could not start.
+    #[error("the test VM could not start: {0}")]
+    Boot(#[source] Box<BootError>),
 
-    /// The wrapped VM rejected a load or call.
-    #[error("VM error: {0}")]
-    Vm(#[from] VmError),
+    /// A `.beam` file could not be read.
+    #[error("could not read a .beam file: {0}")]
+    BeamRead(#[source] std::io::Error),
+
+    /// A `.beam` image failed validation or its `-on_load` hook failed.
+    #[error("could not load a .beam module: {0}")]
+    BeamLoad(String),
+
+    /// A call raised, named a missing function, or could not cross the codec.
+    #[error("eval error: {0}")]
+    Eval(#[from] EvalError),
+
+    /// A deadline-bearing call did not finish in time.
+    #[error("VM call did not finish within {timeout:?}")]
+    CallTimeout {
+        /// The deadline the caller supplied.
+        timeout: Duration,
+    },
+
+    /// A [`SimVm`] entry raised an exception.
+    #[error("simulated call raised {class}:{reason}")]
+    Raised {
+        /// Exception class: `error`, `exit`, or `throw`.
+        class: String,
+        /// The reason atom, or a rendering of a compound reason.
+        reason: String,
+    },
+
+    /// A [`SimVm`] entry had not returned within its turn budget.
+    #[error("simulated call {module}:{function} did not finish within {max_turns} turns")]
+    SimDidNotFinish {
+        /// Entry module.
+        module: String,
+        /// Entry function.
+        function: String,
+        /// The caller's turn budget.
+        max_turns: usize,
+    },
+
+    /// A process the facade needs could not start.
+    #[error("could not start test process {0}")]
+    Spawn(String),
+
+    /// A Rust value could not be encoded as a BEAM term.
+    #[error("encode error: {0}")]
+    Encode(#[from] EncodeError),
 
     /// A term did not match the requested Rust type.
     #[error("decode error: {0}")]
-    Decode(#[from] ConvError),
+    Decode(#[from] DecodeError),
 
-    /// A selected owned term could not be projected or decoded.
+    /// A name is not a valid BEAM atom.
+    #[error("invalid atom name: {0}")]
+    InvalidAtomName(#[from] erly_symbols::AtomError),
 
-    #[error("owned term decode error: {0:?}")]
-    OwnedDecode(dreamvm_nif::OwnedDecodeRejection),
-
-    /// A portable term could not be projected from a selected owner.
-
-    #[error("portable term conversion: {0}")]
-    Etf(#[from] dreamvm_etf::EtfError),
-
-    /// No message reached a [`LiveVm`] sink before the caller's deadline.
+    /// No message reached the [`LiveVm`] sink before the caller's deadline.
     #[error("no sink message arrived within {timeout:?}")]
     ReceiveTimeout {
         /// The deadline supplied to [`LiveVm::receive`].
-        timeout: std::time::Duration,
+        timeout: Duration,
     },
 
     /// The [`LiveVm`] message sink has stopped.
     #[error("the LiveVm message sink has stopped")]
     SinkStopped,
 
-    /// A deadline-bearing VM call did not finish in time.
-    #[error("VM call did not finish within {timeout:?}")]
-    CallTimeout {
-        /// The deadline supplied to [`Vm::call_with_timeout`].
-        timeout: std::time::Duration,
-    },
+    /// The pid does not belong to this VM.
+    #[error("{0:?} is not a local process of this VM")]
+    NotLocalPid(Pid),
 
-    /// A scheduler stopped before accepting or completing an operation.
+    /// The VM stopped before accepting an operation.
     #[error("the VM scheduler has stopped")]
     SchedulerStopped,
 
-    /// The persistent scheduler runtime could not start.
-    #[error("the VM scheduler runtime could not start: {0}")]
-    RuntimeStart(#[from] dreamvm_host_runtime::SchedulerRuntimeError),
-
-    /// [`Vm::with_otp`] found no OTP install: `DREAM_OTP_ROOT` is
-    /// unset and no usable `erl` answered `code:root_dir()` on `PATH`.
+    /// [`Vm::with_otp`] found no OTP install: `DREAM_OTP_ROOT` is unset and no
+    /// usable `erl` answered `code:root_dir()` on `PATH`.
     #[error(
         "no OTP installation found: set DREAM_OTP_ROOT=<path> to an OTP root, \
          or put a working `erl` on PATH"
@@ -279,8 +287,8 @@ pub enum TestVmError {
         root: PathBuf,
     },
 
-    /// [`Vm::with_elixir`] found no Elixir install: `DREAM_ELIXIR_ROOT`
-    /// is unset and no usable `elixir` answered on `PATH`.
+    /// [`Vm::with_elixir`] found no Elixir install: `DREAM_ELIXIR_ROOT` is
+    /// unset and no usable `elixir` answered on `PATH`.
     #[error(
         "no Elixir installation found: set DREAM_ELIXIR_ROOT=<path> to an Elixir \
          root, or put a working `elixir` on PATH"
@@ -293,18 +301,24 @@ pub enum TestVmError {
 
     /// Filesystem error reading an oracle file.
     #[error("oracle IO error: {0}")]
-    OracleIo(#[from] std::io::Error),
+    OracleIo(#[source] std::io::Error),
 
     /// The oracle file failed to parse as the committed TOML format.
     #[error("oracle parse error: {0}")]
     OracleParse(#[from] OracleParseError),
 
-    /// An eval against a running VM failed. The structured error keeps raised
-    /// exception class, reason, and stacktrace available to the test.
-    #[error("eval error: {0}")]
-    Eval(#[from] EvalError),
+    /// An oracle entry's argument could not be parsed as a term.
+    #[error("oracle entry {entry:?}: cannot parse argument {arg:?}: {msg}")]
+    OracleArg {
+        /// The offending entry's `name`.
+        entry: String,
+        /// The raw argument text that failed to parse.
+        arg: String,
+        /// The parser's message.
+        msg: String,
+    },
 
-    /// Inline Erlang source did not scan / parse. The message is the reporting
+    /// Inline Erlang source did not scan or parse. The message is the reporting
     /// OTP module's own `format_error/1` text, prefixed with the location.
     #[error("erlang syntax error: {0}")]
     ErlSyntax(String),
@@ -314,33 +328,25 @@ pub enum TestVmError {
     #[error("erlang compile error:\n{0}")]
     ErlCompile(String),
 
-    /// `erl_eval:exprs/2` returned an unexpected shape.
+    /// An evaluation returned an unexpected shape.
     #[error("erlang eval error: {0}")]
     ErlEval(String),
 
-    /// An OTP module the inline-source pipeline needs (`erl_scan`, `erl_parse`,
-    /// `compile`, `erl_eval`) is not reachable on this VM's code path. Use
-    /// [`Vm::with_otp`] / [`Vm::with_otp_root`] rather than [`Vm::new`].
+    /// An OTP module the inline-source helpers need (`erl_scan`, `erl_parse`,
+    /// `compile`, `erl_eval`, or `'Elixir.Code'`) is not on this VM's code
+    /// path. Use [`Vm::with_otp`] or [`Vm::with_elixir`] rather than
+    /// [`Vm::new`].
     #[error(
         "module {0} is not on the VM's code path: the inline-source helpers need \
          an OTP code path (use Vm::with_otp / Vm::with_otp_root)"
     )]
     ModuleNotOnCodePath(String),
+}
 
-    /// A module source existed on the code path but could not be read.
-    #[error("could not read module source: {0}")]
-    ModuleSourceRead(#[from] dreamvm_code_server::ModuleReadError),
-
-    /// An oracle entry's argument could not be parsed as a term.
-    #[error("oracle entry {entry:?}: cannot parse argument {arg:?}: {msg}")]
-    OracleArg {
-        /// The offending entry's `name`.
-        entry: String,
-        /// The raw arg string that failed to parse.
-        arg: String,
-        /// The parser's message.
-        msg: String,
-    },
+impl From<BootError> for TestVmError {
+    fn from(error: BootError) -> Self {
+        Self::Boot(Box::new(error))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -349,54 +355,27 @@ pub enum TestVmError {
 
 /// An embedded VM for module calls and inline source tests.
 ///
-/// Load a `.beam` module or inline Erlang source, then call one of its exported
-/// functions. Each [`Vm::call`] uses a fresh scheduler; use [`LiveVm`] when
-/// processes must remain alive between operations.
+/// A `Vm` holds the modules and code path a test configures. Each
+/// [`Vm::call`] starts a fresh runtime with those modules, applies one function,
+/// and stops the runtime again, so calls cannot observe each other's processes.
+/// Use [`LiveVm`] when processes must remain alive between operations, and
+/// [`LiveVm::start`] to carry this configuration into one.
+#[derive(Clone, Default)]
 pub struct Vm {
-    inner: dreamvm::Vm,
-    /// The configured code path, kept so the inline-source helpers
-    /// can pull their OTP entry modules (`erl_scan`, `compile`, ...) off it.
-    /// Module bytes and their source filename are resolved together through
-    /// `CodePath::resolve_module`.
-    code_path: CodePath,
-    /// Entry modules already pre-loaded by [`Vm::ensure_entry_module`].
-    entry_modules: std::collections::HashSet<String>,
-}
-
-impl Default for Vm {
-    fn default() -> Self {
-        Self::new()
-    }
+    modules: Vec<Vec<u8>>,
+    library_dirs: Vec<PathBuf>,
 }
 
 impl Vm {
-    /// Create a VM with an empty module registry and no OTP code path.
+    /// Create a VM with no modules and no OTP code path.
     ///
     /// Use this for self-contained bytecode. Calls into modules such as
     /// `lists`, `gen_server`, or `proc_lib` fail because they cannot be
     /// resolved. Use [`Vm::with_otp`] when the module under test calls OTP.
     /// [`Default::default`] is equivalent.
+    #[must_use]
     pub fn new() -> Self {
-        Self {
-            inner: dreamvm::Vm::new(),
-            code_path: CodePath::default(),
-            entry_modules: std::collections::HashSet::new(),
-        }
-    }
-
-    /// Enable or disable Erlang debugger support for subsequent calls.
-    ///
-    /// Debugger support is disabled by default, matching OTP without `+D`.
-    /// Configure it before building schedulers or running BEAM calls. Existing
-    /// schedulers retain their own configured registry setting.
-    ///
-    pub fn configure_debugger(&mut self, enabled: bool) {
-        self.inner.configure_debugger(enabled);
-    }
-
-    /// Enable or disable Erlang debugger line breakpoint instrumentation for subsequent module loads.
-    pub fn configure_debugger_line_breakpoints(&mut self, enabled: bool) {
-        self.inner.configure_debugger_line_breakpoints(enabled);
+        Self::default()
     }
 
     /// Create a VM whose code path can resolve installed OTP modules.
@@ -418,8 +397,29 @@ impl Vm {
     /// controller, kernel supervision tree, or a boot script. Tests must start
     /// any OTP process they expect to be running.
     pub fn with_otp() -> Result<Self, TestVmError> {
-        let root = otp_root()?;
-        Self::with_otp_root(root)
+        Self::with_otp_root(otp_root()?)
+    }
+
+    /// Create a VM whose OTP code path comes from an explicit `root`'s
+    /// `lib/*/ebin` directories.
+    ///
+    /// This has the same module-resolution behavior as [`Vm::with_otp`] but
+    /// skips environment and `PATH` discovery.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TestVmError::EmptyOtpRoot`] when `root` has no `lib/*/ebin`
+    /// directories.
+    pub fn with_otp_root(root: impl AsRef<Path>) -> Result<Self, TestVmError> {
+        let root = root.as_ref();
+        let otp_lib = root.join("lib");
+        if code_path(std::slice::from_ref(&otp_lib)).is_empty() {
+            return Err(TestVmError::EmptyOtpRoot(root.to_path_buf()));
+        }
+        Ok(Self {
+            modules: Vec::new(),
+            library_dirs: vec![otp_lib],
+        })
     }
 
     /// Create a VM whose code path can resolve installed OTP and Elixir modules.
@@ -431,21 +431,20 @@ impl Vm {
     /// # Errors
     ///
     /// Returns [`TestVmError::NoOtpRoot`] when OTP discovery fails,
-    /// [`TestVmError::NoElixirRoot`] when Elixir discovery fails,
-    /// [`TestVmError::EmptyOtpRoot`] when the selected OTP root has no usable
-    /// code directories, or [`TestVmError::EmptyElixirRoot`] when the selected
-    /// Elixir root has no `lib/elixir/ebin` directory.
+    /// [`TestVmError::NoElixirRoot`] when Elixir discovery fails, or the errors
+    /// of [`Vm::with_elixir_roots`].
     pub fn with_elixir() -> Result<Self, TestVmError> {
         let otp = otp_root()?;
-        let elixir = resolve_elixir_root().ok_or(TestVmError::NoElixirRoot)?;
-        Self::with_elixir_roots(otp, elixir)
+        let elixir = dreamvm_test_toolchain::ElixirInstallation::discover()
+            .map_err(|_| TestVmError::NoElixirRoot)?;
+        Self::with_elixir_roots(otp, elixir.root())
     }
 
     /// Create a VM using explicit OTP and Elixir installation roots.
     ///
     /// `otp_root` must contain OTP applications below `lib`, and `elixir_root`
     /// must contain `lib/elixir/ebin`. No environment variables, executable
-    /// lookup, or subprocesses are used. This makes the selected toolchain
+    /// lookup, or subprocesses are used. This keeps the selected toolchain
     /// stable when tests run in parallel or under a build-system sandbox.
     ///
     /// This configures module resolution only. It does not start the
@@ -456,9 +455,9 @@ impl Vm {
     /// ```no_run
     /// use dreamvm_test::Vm;
     ///
-    /// let mut vm = Vm::with_elixir_roots("/opt/otp", "/opt/elixir")?;
+    /// let vm = Vm::with_elixir_roots("/opt/otp", "/opt/elixir")?;
     /// let value = vm.eval_ex("Enum.sum([20, 22])")?;
-    /// assert_eq!(vm.decode::<i64>(&value).unwrap(), 42);
+    /// assert_eq!(vm.decode::<i64>(&value)?, 42);
     /// # Ok::<(), dreamvm_test::TestVmError>(())
     /// ```
     ///
@@ -471,103 +470,54 @@ impl Vm {
         otp_root: impl AsRef<Path>,
         elixir_root: impl AsRef<Path>,
     ) -> Result<Self, TestVmError> {
-        let otp_root = otp_root.as_ref();
+        let mut vm = Self::with_otp_root(otp_root)?;
         let elixir_root = elixir_root.as_ref();
-
-        // ERL_LIBS is a `:`-separated list of LIBRARY dirs (each holding
-        // `<app>/ebin` children) -- the code server's own rule, so OTP and Elixir
-        // ride the same path with no second lookup rule.
-        let otp_lib = otp_root.join("lib");
-        let path = code_path_from_library_dirs(&[otp_lib.clone(), elixir_root.join("lib")]);
-        if !path.get_path().iter().any(|p| p.starts_with(&otp_lib))
-            && code_path_from_library_dirs(&[otp_lib]).is_empty()
-        {
-            return Err(TestVmError::EmptyOtpRoot(otp_root.to_path_buf()));
-        }
         if !elixir_root.join("lib/elixir/ebin").is_dir() {
             return Err(TestVmError::EmptyElixirRoot(elixir_root.to_path_buf()));
         }
-        let mut inner = dreamvm::Vm::new();
-        inner.configure_code_path(path.clone());
-        Ok(Self {
-            inner,
-            code_path: path,
-            entry_modules: std::collections::HashSet::new(),
-        })
+        vm.library_dirs.push(elixir_root.join("lib"));
+        Ok(vm)
     }
 
-    /// Create a VM whose OTP code path comes from an explicit `root`'s
-    /// `lib/*/ebin` directories.
-    ///
-    /// This has the same module-resolution behavior as [`Vm::with_otp`] but
-    /// skips environment and `PATH` discovery.
+    /// Read a `.beam` file and add it to the modules every call starts with.
     ///
     /// # Errors
     ///
-    /// Returns [`TestVmError::EmptyOtpRoot`] when `root` has no
-    /// `lib/*/ebin` directories.
-    pub fn with_otp_root(root: impl AsRef<Path>) -> Result<Self, TestVmError> {
-        let root = root.as_ref();
-        // Reuse the code server's ERL_LIBS rule: each library dir's `<app>/ebin`
-        // children that exist on disk are added (code_server's
-        // get_user_lib_dirs_1/1). `<root>/lib` is exactly such a library dir.
-        let path = code_path_from_library_dirs(&[root.join("lib")]);
-        if path.is_empty() {
-            return Err(TestVmError::EmptyOtpRoot(root.to_path_buf()));
-        }
-        let mut inner = dreamvm::Vm::new();
-        inner.configure_code_path(path.clone());
-        Ok(Self {
-            inner,
-            code_path: path,
-            entry_modules: std::collections::HashSet::new(),
-        })
-    }
-
-    /// Load a `.beam` file from the filesystem into the module registry.
-    ///
-    /// # Errors
-    ///
-    /// [`TestVmError::Vm`] wrapping the underlying [`VmError`] (bad bytes, IR
-    /// lowering failure).
+    /// [`TestVmError::BeamRead`] when the file cannot be read and
+    /// [`TestVmError::BeamLoad`] when it is not a valid module.
     pub fn load(&mut self, path: impl AsRef<Path>) -> Result<(), TestVmError> {
-        self.inner.load(path).map_err(TestVmError::from)
+        let bytes = std::fs::read(path).map_err(TestVmError::BeamRead)?;
+        self.load_beam(&bytes)
     }
 
-    /// Load a `.beam` image from raw bytes (e.g. `include_bytes!` or a committed
-    /// fixture) into the module registry.
+    /// Validate a `.beam` image and add it to the modules every call starts
+    /// with.
     ///
     /// NIF wrapper modules are accepted. Their `load_nif/2` call is handled by
-    /// DREAM and exported wrapper functions can dispatch to registered native
+    /// DREAM and exported wrapper functions dispatch to registered native
     /// implementations.
     ///
     /// # Errors
     ///
-    /// [`TestVmError::Vm`] wrapping the underlying [`VmError`].
+    /// [`TestVmError::BeamLoad`] when `bytes` is not a valid module.
     pub fn load_beam(&mut self, bytes: &[u8]) -> Result<(), TestVmError> {
-        self.inner.load_bytes(bytes).map_err(TestVmError::from)
+        let atoms = dreamvm_core_word::AtomTable::with_bootstrap();
+        dreamvm_core_code::beam_loader::load_beam_module(bytes, &atoms)
+            .map_err(|error| TestVmError::BeamLoad(format!("{error:?}")))?;
+        self.modules.push(bytes.to_vec());
+        Ok(())
     }
 
-    /// Grant a construction-time test capability to the persistent scheduler
-    /// this VM seeds. Empty by default, so a plain VM carries no
-    /// capability-gated surface. `"clock"` admits the `dreamvm_test` clock verbs
-    /// and installs the virtual clock; `"doubles"` admits `dreamvm_test:rust/2`.
-    /// Call before [`LiveVm::start`]; [`LiveVm::start_with_virtual_clock`]
-    /// enables `"clock"` for you.
-    pub fn enable_test_capability(&mut self, tag: &'static str) {
-        self.inner.enable_test_capability(tag);
-    }
-
-    /// Decode one selected process-independent owned result.
-    ///
-    /// The bounded decoder retains the exact owner until conversion finishes.
+    /// Decode a call result as a Rust value.
     ///
     /// # Errors
     ///
-    /// Returns [`TestVmError::Decode`] for a typed shape mismatch or
-    /// [`TestVmError::OwnedDecode`] for projection and capacity failures.
-    pub fn decode<T: Decode>(&self, term: &OwnedTerm) -> Result<T, TestVmError> {
-        live::decode_sink_message(term.clone())
+    /// Returns [`TestVmError::Decode`] when the term does not match `T`.
+    pub fn decode<T>(&self, term: &OwnedTerm) -> Result<T, TestVmError>
+    where
+        T: for<'a> Decode<'a>,
+    {
+        Ok(term.decode()?)
     }
 
     /// Create a minimal VM, pass it to `f`, and return the closure's result.
@@ -579,228 +529,105 @@ impl Vm {
     /// The generated VM uses [`Vm::new`] and therefore has no OTP code path.
     /// Write a normal `#[test]` and call [`Vm::with_otp`] when OTP is required.
     pub fn boot_test<R>(f: impl FnOnce(&mut Vm) -> R) -> R {
-        let mut vm = Vm::new();
-        f(&mut vm)
+        f(&mut Vm::new())
     }
 
-    /// Apply an exported `module:function` with owned arguments and return a
-    /// process-independent owned result.
+    /// Apply an exported `module:function` and return its result.
     ///
-    /// The call may spawn processes, send messages, and receive. DREAM drives
-    /// the scheduler until the entry process returns or fails.
+    /// The call runs in a fresh runtime with this VM's modules and code path.
+    /// It may spawn processes, send messages, and receive; the runtime stops
+    /// when the entry returns. The call is bounded by a 60 second deadline;
+    /// use [`Vm::call_with_timeout`] to choose another.
     ///
-    /// This method has no per-call deadline. A non-returning entry keeps the
-    /// call running until the test runner stops it. Use
-    /// [`Vm::call_with_timeout`] when the test needs a bounded call.
-    ///
-    /// The entry `module` must already be loaded (via [`Vm::load`] /
-    /// [`Vm::load_beam`]); lazy-load from the OTP code path covers *callees*
-    /// reached during execution, not the entry module itself. To evaluate a
-    /// bare OTP expression, use [`Vm::eval_erl`].
+    /// A module on the code path is loaded on first reference, including the
+    /// entry module itself.
     ///
     /// # Errors
     ///
-    /// [`TestVmError::Vm`] wrapping [`VmError::UnknownModule`],
-    /// [`VmError::UnknownFunction`], or [`VmError::CallError`] (an uncaught
-    /// exception).
+    /// [`TestVmError::Eval`] when the entry is undefined, raises, or a value
+    /// cannot cross the codec; [`TestVmError::CallTimeout`] when the deadline
+    /// elapses; [`TestVmError::Boot`] when the runtime cannot start.
     pub fn call(
         &self,
         module: &str,
         function: &str,
-
         args: &[OwnedTerm],
-    ) -> Result<dreamvm::VmRunValue, TestVmError> {
-        self.inner
-            .run_scheduled(module, function, args)
-            .map_err(TestVmError::from)
-    }
-
-    /// Apply a loaded entry with portable ETF values as arguments.
-    ///
-    /// This is useful for fixture tests that construct binaries, tuples, or
-    /// lists in Rust. The selected scheduler validates each portable value and
-    /// installs it into the entry process before execution. The result is an
-    /// exact [`OwnedTerm`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`TestVmError::Vm`] when the entry or an argument cannot be
-    /// admitted, or when the BEAM process raises.
-    pub fn call_etf(
-        &self,
-        module: &str,
-        function: &str,
-        args: &[erly_etf::Term],
     ) -> Result<OwnedTerm, TestVmError> {
-        self.inner
-            .run_scheduled_etf(module, function, args)
-            .map_err(TestVmError::from)
+        self.call_with_timeout(module, function, args, DEFAULT_CALL_TIMEOUT)
     }
 
     /// Apply an exported `module:function` with a deadline.
     ///
-    /// The call runs on a fresh scheduler runtime. `timeout` starts before that
-    /// runtime is constructed and covers eval ingress, execution, and the reply
-    /// wait. When the budget elapses, DREAM cancels the transient eval process,
-    /// stops and joins the scheduler, and begins releasing its owned async
-    /// runtime before returning [`TestVmError::CallTimeout`]. The scheduler and
-    /// its VM process state cannot continue behind a later assertion on this
-    /// `Vm`.
+    /// `timeout` starts before the runtime is constructed and covers startup,
+    /// execution, and the reply wait. When it elapses, DREAM cancels the call,
+    /// stops the runtime, and returns [`TestVmError::CallTimeout`]. Nothing
+    /// from the call keeps running behind a later assertion.
     ///
-    /// The deadline is cooperative. BEAM code is checked at scheduler slot
-    /// boundaries, but scheduler startup, a native operation that blocks inside
-    /// one slot, and teardown can delay the return beyond `timeout`. Native work
-    /// already handed to an OS thread or an uncancellable blocking pool follows
-    /// that facility's cancellation contract. This method never detaches a
-    /// still-running scheduler to make the deadline appear exact.
-    ///
-    /// Unlike [`Vm::call`], the deadline-bearing path uses the persistent eval
-    /// boundary internally. A module available on the configured code path may
-    /// therefore be loaded as the entry module; modules loaded explicitly on
-    /// this `Vm` remain available as usual. Fresh scheduler construction runs
-    /// on its canonical BEAM stack before returning the runtime handle.
-    /// The selected runtime accepts and returns [`OwnedTerm`] values at this
-    /// boundary.
+    /// The deadline is cooperative: BEAM code is checked at scheduler slot
+    /// boundaries, but a native operation that blocks inside one slot and
+    /// runtime teardown can delay the return beyond `timeout`.
     ///
     /// # Errors
     ///
-    /// Returns [`TestVmError::CallTimeout`] when the deadline elapses,
-    /// [`TestVmError::Eval`] when the entry raises or cannot be dispatched, or
-    /// [`TestVmError::SchedulerStopped`] if the fresh scheduler stops before it
-    /// can report an outcome.
-    /// Returns [`TestVmError::StartupThread`] if its construction thread cannot
-    /// be created, [`TestVmError::Vm`] for module activation failure, or
-    /// [`TestVmError::RuntimeStart`] if the runtime cannot be initialized.
-    ///
-    /// # Panics
-    ///
-    /// Panics on Tokio's current-thread runtime or a DREAM scheduler/fiber.
-    /// Multi-thread Tokio callers hand their worker off while this blocking
-    /// helper runs. Async callers may use `tokio::task::spawn_blocking`.
+    /// As [`Vm::call`].
     pub fn call_with_timeout(
         &self,
         module: &str,
         function: &str,
-
         args: &[OwnedTerm],
-        timeout: std::time::Duration,
-    ) -> Result<dreamvm::VmRunValue, TestVmError> {
-        let started = std::time::Instant::now();
-        // Only exact constructor failures cross this thread boundary. The
-        // interpreter's control errors remain on their original execution owner.
-        enum StartupFailure {
-            Activation(dreamvm_sched::PortableModuleBatchActivationError),
-            Runtime(dreamvm_host_runtime::SchedulerRuntimeError),
-        }
-        let runtime = dreamvm_host_runtime::blocking::run(|| {
-            let caller_runtime = tokio::runtime::Handle::try_current().ok();
-            std::thread::scope(|scope| {
-                let startup = std::thread::Builder::new()
-                    .name("dreamvm-test-call-startup".to_owned())
-                    .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
-                    .spawn_scoped(scope, move || {
-                        let _entered = caller_runtime.as_ref().map(|handle| handle.enter());
-                        let scheduler = self.inner.build_persistent_scheduler().map_err(
-                            |error| match error {
-                                dreamvm::VmError::ModuleActivation(error) => {
-                                    StartupFailure::Activation(error)
-                                }
-                                _ => unreachable!(
-                                    "scheduler construction only rejects module activation"
-                                ),
-                            },
-                        )?;
-                        dreamvm_host_runtime::SchedulerRuntime::spawn(scheduler)
-                            .map_err(StartupFailure::Runtime)
-                    })
-                    .map_err(TestVmError::StartupThread)?;
-                let result = match startup.join() {
-                    Ok(result) => result,
-                    Err(incident) => std::panic::resume_unwind(incident),
-                };
-                result.map_err(|error| match error {
-                    StartupFailure::Activation(error) => TestVmError::Vm(error.into()),
-                    StartupFailure::Runtime(error) => TestVmError::RuntimeStart(error),
+        timeout: Duration,
+    ) -> Result<OwnedTerm, TestVmError> {
+        let deadline = Instant::now() + timeout;
+        self.with_runtime(|node| {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            node.eval_blocking(module, function, args, remaining)
+                .map_err(|error| match error {
+                    EvalError::Timeout => TestVmError::CallTimeout { timeout },
+                    other => TestVmError::Eval(other),
                 })
-            })
-        })?;
-
-        let args = args.to_vec();
-        let remaining = timeout.saturating_sub(started.elapsed());
-        let result = runtime
-            .node()
-            .eval_terms_blocking(module, function, args, remaining);
-
-        // `SchedulerRuntime::drop` sets the stop flag and joins the scheduler
-        // thread before releasing its owned Tokio runtime. Do this before
-        // exposing the outcome so a timeout never leaves this scheduler or its
-        // VM process table executing behind the next assertion. Work already
-        // handed to an external thread follows that thread's own cancellation
-        // contract; stopping the VM cannot preempt arbitrary host code.
-        drop(runtime);
-
-        match result {
-            Ok(term) => Ok(term),
-            Err(EvalError::Timeout) => Err(TestVmError::CallTimeout { timeout }),
-            Err(EvalError::VmStopped) => Err(TestVmError::SchedulerStopped),
-            Err(error) => Err(TestVmError::Eval(error)),
-        }
+        })
     }
 
     // -----------------------------------------------------------------------
-    // Inline Erlang source
+    // Inline source
     // -----------------------------------------------------------------------
 
     /// Compile an Erlang module with OTP compiler modules running inside DREAM.
     ///
     /// ```no_run
     /// # use dreamvm_test::Vm;
-    /// let mut vm = Vm::with_otp().unwrap();
-    /// let m = vm.compile_erl("-module(probe).\n-export([go/0]).\ngo() -> ok.\n").unwrap();
-    /// assert_eq!(m.module, "probe");
+    /// let vm = Vm::with_otp()?;
+    /// let compiled = vm.compile_erl("-module(probe).\n-export([go/0]).\ngo() -> ok.\n")?;
+    /// assert_eq!(compiled.module, "probe");
+    /// # Ok::<(), dreamvm_test::TestVmError>(())
     /// ```
     ///
-    /// Use [`Vm::load_erl`] when you want it loaded as well (the usual case).
+    /// Use [`Vm::load_erl`] to compile and add the module in one step.
     ///
     /// Code compiled by the VM under test is not an independent compatibility
     /// reference. Do not use these bytes as a differential oracle or as a
     /// replacement for committed `.beam` fixtures produced by the pinned OTP
     /// toolchain.
     ///
-    /// Requires an OTP code path ([`Vm::with_otp`] /
-    /// [`Vm::with_otp_root`]).
-    ///
     /// # Errors
     ///
-    /// [`TestVmError::ErlSyntax`] (scan/parse), [`TestVmError::ErlCompile`]
-    /// (the compiler's own diagnostics), or
-    /// [`TestVmError::ModuleNotOnCodePath`] on a VM without an OTP code path.
-    pub fn compile_erl(&mut self, src: &str) -> Result<Compiled, TestVmError> {
-        source::compile_erl(self, src)
+    /// [`TestVmError::ErlSyntax`] (scan or parse), [`TestVmError::ErlCompile`]
+    /// (the compiler's own diagnostics), or [`TestVmError::ModuleNotOnCodePath`]
+    /// on a VM without an OTP code path.
+    pub fn compile_erl(&self, source: &str) -> Result<Compiled, TestVmError> {
+        self.with_runtime(|node| source::SourceCall::new(node, DEFAULT_CALL_TIMEOUT).compile_erl(source))
     }
 
-    /// [`Vm::compile_erl`] + [`Vm::load_beam`]: compile inline Erlang module
-    /// source and load it into this VM, ready to [`call`](Vm::call).
-    ///
-    /// ```no_run
-    /// # use dreamvm_test::{OwnedTerm, Vm};
-    /// let mut vm = Vm::with_otp().unwrap();
-    /// vm.load_erl("-module(adder).\n-export([add/2]).\nadd(A, B) -> A + B.\n").unwrap();
-    /// let sum = vm.call(
-    ///     "adder",
-    ///     "add",
-    ///     &[OwnedTerm::portable_small(2).unwrap(), OwnedTerm::portable_small(3).unwrap()],
-    /// ).unwrap();
-    /// assert_eq!(vm.decode::<i64>(&sum).unwrap(), 5);
-    /// ```
+    /// Compile inline Erlang module source and add it to this VM's modules,
+    /// ready to [`call`](Vm::call).
     ///
     /// # Errors
     ///
-    /// As [`Vm::compile_erl`], plus [`TestVmError::Vm`] if the freshly compiled
-    /// image fails to load.
-    pub fn load_erl(&mut self, src: &str) -> Result<Compiled, TestVmError> {
-        let compiled = self.compile_erl(src)?;
-        self.inner.load_bytes(&compiled.bytes)?;
+    /// As [`Vm::compile_erl`], plus [`TestVmError::BeamLoad`] if the compiled
+    /// image fails validation.
+    pub fn load_erl(&mut self, source: &str) -> Result<Compiled, TestVmError> {
+        let compiled = self.compile_erl(source)?;
+        self.load_beam(&compiled.bytes)?;
         Ok(compiled)
     }
 
@@ -809,9 +636,10 @@ impl Vm {
     ///
     /// ```no_run
     /// # use dreamvm_test::Vm;
-    /// let mut vm = Vm::with_otp().unwrap();
-    /// let v = vm.eval_erl("lists:sum([1, 2, 3]).").unwrap();
-    /// assert_eq!(vm.decode::<i64>(&v).unwrap(), 6);
+    /// let vm = Vm::with_otp()?;
+    /// let sum = vm.eval_erl("lists:sum([1, 2, 3]).")?;
+    /// assert_eq!(vm.decode::<i64>(&sum)?, 6);
+    /// # Ok::<(), dreamvm_test::TestVmError>(())
     /// ```
     ///
     /// Eval runs a tree-walking interpreter on top of the VM and is intended
@@ -820,44 +648,44 @@ impl Vm {
     /// # Errors
     ///
     /// [`TestVmError::ErlSyntax`], [`TestVmError::ErlEval`], or
-    /// [`TestVmError::Vm`] if the expression raised.
-    pub fn eval_erl(&mut self, src: &str) -> Result<dreamvm::VmRunValue, TestVmError> {
-        source::eval_erl(self, src, &[])
+    /// [`TestVmError::Eval`] if the expression raised.
+    pub fn eval_erl(&self, source: &str) -> Result<OwnedTerm, TestVmError> {
+        self.eval_erl_with(source, &[])
     }
 
-    /// [`Vm::eval_erl`] with Rust-supplied variables pre-bound, so a test can
-    /// hand a term it already holds (a pid, a big payload) straight to the
-    /// inline snippet instead of spelling it as source text.
+    /// [`Vm::eval_erl`] with Rust-supplied variables bound, so a test can hand
+    /// a value it already holds straight to the snippet.
     ///
     /// ```no_run
     /// # use dreamvm_test::{OwnedTerm, Vm};
-    /// let mut vm = Vm::with_otp().unwrap();
-    /// let v = vm
-    ///     .eval_erl_with("X + 1.", &[("X", OwnedTerm::portable_small(41).unwrap())])
-    ///     .unwrap();
-    /// assert_eq!(vm.decode::<i64>(&v).unwrap(), 42);
+    /// let vm = Vm::with_otp()?;
+    /// let value = vm.eval_erl_with("X + 1.", &[("X", OwnedTerm::portable_small(41).unwrap())])?;
+    /// assert_eq!(vm.decode::<i64>(&value)?, 42);
+    /// # Ok::<(), dreamvm_test::TestVmError>(())
     /// ```
     ///
     /// # Errors
     ///
     /// As [`Vm::eval_erl`].
     pub fn eval_erl_with(
-        &mut self,
-        src: &str,
-
+        &self,
+        source: &str,
         bindings: &[(&str, OwnedTerm)],
-    ) -> Result<dreamvm::VmRunValue, TestVmError> {
-        source::eval_erl(self, src, bindings)
+    ) -> Result<OwnedTerm, TestVmError> {
+        self.with_runtime(|node| {
+            source::SourceCall::new(node, DEFAULT_CALL_TIMEOUT).eval_erl(source, bindings)
+        })
     }
 
     /// Evaluate an Elixir expression through the installed
-    /// `Code.eval_string/2`. Requires [`Vm::with_elixir`].
+    /// `Code.eval_string/2`. Requires an Elixir code path.
     ///
     /// ```no_run
     /// # use dreamvm_test::Vm;
-    /// let mut vm = Vm::with_elixir().unwrap();
-    /// let value = vm.eval_ex("Enum.sum([1, 2, 3])").unwrap();
-    /// assert_eq!(vm.decode::<i64>(&value).unwrap(), 6);
+    /// let vm = Vm::with_elixir()?;
+    /// let value = vm.eval_ex("Enum.sum([1, 2, 3])")?;
+    /// assert_eq!(vm.decode::<i64>(&value)?, 6);
+    /// # Ok::<(), dreamvm_test::TestVmError>(())
     /// ```
     ///
     /// # Limitations
@@ -866,108 +694,79 @@ impl Vm {
     /// definitions do not: `defmodule` and `Code.compile_string/1` require the
     /// `elixir_config` ETS table created when the `:elixir` application starts,
     /// while this constructor only configures a code path. There is therefore
-    /// no Elixir equivalent of [`Vm::load_erl`] yet.
-    ///
-    /// Like [`Vm::eval_erl`], this is intended for short test expressions, not
-    /// benchmarks.
+    /// no Elixir equivalent of [`Vm::load_erl`].
     ///
     /// # Errors
     ///
-    /// [`TestVmError::ErlEval`] on an unexpected shape, [`TestVmError::Vm`] if
+    /// [`TestVmError::ErlEval`] on an unexpected shape, [`TestVmError::Eval`] if
     /// the snippet raised (Elixir's own `CompileError` for bad syntax).
-    pub fn eval_ex(&mut self, src: &str) -> Result<dreamvm::VmRunValue, TestVmError> {
-        source::eval_ex(self, src, &[])
+    pub fn eval_ex(&self, source: &str) -> Result<OwnedTerm, TestVmError> {
+        self.eval_ex_with(source, &[])
     }
 
-    /// [`Vm::eval_ex`] with Rust-supplied variables pre-bound (the `Code.eval_string/2`
-    /// binding keyword list).
-    ///
-    /// ```no_run
-    /// # use dreamvm_test::{OwnedTerm, Vm};
-    /// let mut vm = Vm::with_elixir().unwrap();
-    /// let v = vm.eval_ex_with("x + 2", &[("x", OwnedTerm::portable_small(40).unwrap())]).unwrap();
-    /// assert_eq!(vm.decode::<i64>(&v).unwrap(), 42);
-    /// ```
+    /// [`Vm::eval_ex`] with Rust-supplied variables bound (the
+    /// `Code.eval_string/2` binding keyword list).
     ///
     /// # Errors
     ///
     /// As [`Vm::eval_ex`].
     pub fn eval_ex_with(
-        &mut self,
-        src: &str,
-
+        &self,
+        source: &str,
         bindings: &[(&str, OwnedTerm)],
-    ) -> Result<dreamvm::VmRunValue, TestVmError> {
-        source::eval_ex(self, src, bindings)
+    ) -> Result<OwnedTerm, TestVmError> {
+        self.with_runtime(|node| {
+            source::SourceCall::new(node, DEFAULT_CALL_TIMEOUT).eval_ex(source, bindings)
+        })
     }
 
-    /// Pass the configured VM into the persistent test runtime.
-    pub(crate) fn into_inner(self) -> dreamvm::Vm {
-        self.inner
-    }
-
-    /// Pre-load an OTP module so it can be a `run_scheduled` ENTRY module.
-    ///
-    /// The scheduler's lazy code-load covers CALLEES, not the entry module, so
-    /// the inline-source pipeline (whose entries are `erl_scan` / `erl_parse` /
-    /// `compile` / `erl_eval`) must put them in the registry itself. Bytes come
-    /// from [`CodePath::resolve_module`] -- the code server's own lookup, not
-    /// a second discovery path.
-    fn ensure_entry_module(&mut self, module: &str) -> Result<(), TestVmError> {
-        if self.entry_modules.contains(module) {
-            return Ok(());
+    /// The runtime configuration this VM's modules and code path describe.
+    pub(crate) fn runtime_config(&self) -> dreamvm_host_runtime::VmConfig {
+        let mut config = dreamvm_host_runtime::VmConfig::new();
+        for dir in &self.library_dirs {
+            config = config.library_dir(dir);
         }
-        let atom: erly_symbols::Atom = module
-            .parse()
-            .map_err(|_| TestVmError::ModuleNotOnCodePath(module.to_string()))?;
-        let resolved = self
-            .code_path
-            .resolve_module(&atom)?
-            .ok_or_else(|| TestVmError::ModuleNotOnCodePath(module.to_string()))?;
-        self.inner.load_bytes(&resolved.bytes)?;
-        self.entry_modules.insert(module.to_string());
-        Ok(())
+        for bytes in &self.modules {
+            config = config.with_beam_bytes(bytes.clone());
+        }
+        config
+    }
+
+    /// Run `f` against a fresh runtime, then stop the runtime.
+    fn with_runtime<T>(
+        &self,
+        f: impl FnOnce(&Node) -> Result<T, TestVmError>,
+    ) -> Result<T, TestVmError> {
+        let runtime = dreamvm_host_runtime::Vm::start_blocking(self.runtime_config())?;
+        let result = f(runtime.node());
+        let _ = runtime.stop_blocking();
+        result
     }
 }
 
-fn code_path_from_library_dirs(library_dirs: &[PathBuf]) -> CodePath {
+/// The code path the OTP library directories in `library_dirs` produce, using
+/// the code server's own `ERL_LIBS` rule.
+fn code_path(library_dirs: &[PathBuf]) -> CodePath {
     CodePath::from_sources(&CodePathSources {
         library_dirs: library_dirs.to_vec(),
         ..Default::default()
     })
 }
 
-impl source::TermCall for Vm {
-    fn call_terms(
-        &mut self,
-        module: &str,
-        function: &str,
-        args: Vec<source::SourceArg>,
-    ) -> Result<OwnedTerm, TestVmError> {
-        self.ensure_entry_module(module)?;
-        let args = args
-            .into_iter()
-            .map(source::SourceArg::into_etf)
-            .collect::<Result<Vec<_>, _>>()?;
-        self.inner
-            .run_scheduled_etf(module, function, &args)
-            .map_err(TestVmError::from)
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Oracle replay
 // ---------------------------------------------------------------------------
 
-/// Replay a committed differential oracle against a [`Vm`].
+/// Replay a committed differential oracle against a [`Vm`]'s modules.
 ///
 /// The TOML file contains a `[provenance]` table and `[[entries]]`. Each entry
 /// provides `args` plus either `expected_value` or `expected_exception`.
-/// Arguments are applied to the supplied `module:function` and compared with
-/// the expected result.
+/// Arguments are applied to the supplied `module:function` and the exact result
+/// term, or the exception class and reason, is compared with the entry.
 ///
 /// The oracle format does not store its module or function, so callers provide
-/// both once for the entire file.
+/// both once for the entire file. All entries run in one VM with `vm`'s
+/// modules and code path.
 ///
 /// This function reads and applies an existing oracle. It does not invoke OTP
 /// or compare the recorded provenance with a toolchain pin; generation and
@@ -988,8 +787,9 @@ impl source::TermCall for Vm {
 /// # Errors
 ///
 /// Returns [`TestVmError::OracleIo`] when the file cannot be read,
-/// [`TestVmError::OracleParse`] when its TOML is invalid, or
-/// [`TestVmError::OracleArg`] when an argument cannot be parsed.
+/// [`TestVmError::OracleParse`] when its TOML is invalid,
+/// [`TestVmError::OracleArg`] when an argument cannot be parsed, or
+/// [`TestVmError::BeamLoad`] when a module cannot be loaded.
 ///
 /// # Panics
 ///
@@ -1001,35 +801,43 @@ pub fn replay(
     function: &str,
     oracle_path: impl AsRef<Path>,
 ) -> Result<(), TestVmError> {
+    use dreamvm_test_harness::HarnessError;
+
     let oracle = dreamvm_test_harness::load_oracle(oracle_path).map_err(|error| match error {
-        dreamvm_test_harness::HarnessError::OracleIo(source) => TestVmError::OracleIo(source),
-        dreamvm_test_harness::HarnessError::OracleParse(source) => TestVmError::OracleParse(source),
-        dreamvm_test_harness::HarnessError::FixtureNotFound(_)
-        | dreamvm_test_harness::HarnessError::VmError(_) => {
+        HarnessError::OracleIo(source) => TestVmError::OracleIo(source),
+        HarnessError::OracleParse(source) => TestVmError::OracleParse(source),
+        HarnessError::FixtureNotFound(_) | HarnessError::VmError(_) => {
             unreachable!("load_oracle only reads and decodes an oracle file")
         }
     })?;
 
+    let mut replay_vm = dreamvm::Vm::new();
+    replay_vm.configure_code_path(code_path(&vm.library_dirs));
+    for bytes in &vm.modules {
+        replay_vm
+            .load_bytes(bytes, "staged module")
+            .map_err(|error| TestVmError::BeamLoad(error.to_string()))?;
+    }
+
     for entry in &oracle.entries {
-        let mut args: Vec<erly_etf::Term> = Vec::with_capacity(entry.args.len());
-        for raw in &entry.args {
-            let term = dreamvm_test_harness::parse_term_notation(raw).map_err(|e| {
-                TestVmError::OracleArg {
-                    entry: entry.name.clone(),
-                    arg: raw.clone(),
-                    msg: e.to_string(),
-                }
-            })?;
-            args.push(term);
-        }
-
-        // Wrap the result in the harness's CallResult so the single canonical
-        // assertion path (value / exception-class / reason) does the checking.
-
-        let result = vm.inner.run_scheduled_etf(module, function, &args);
-        let call_result = dreamvm_test_harness::CallResult { result };
-
-        dreamvm_test_harness::assert_matches_oracle(call_result, entry);
+        let args = entry
+            .args
+            .iter()
+            .map(|raw| {
+                dreamvm_test_harness::parse_term_notation(raw).map_err(|error| {
+                    TestVmError::OracleArg {
+                        entry: entry.name.clone(),
+                        arg: raw.clone(),
+                        msg: error.to_string(),
+                    }
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let result = replay_vm.run_scheduled_etf(module, function, &args);
+        dreamvm_test_harness::assert_matches_oracle(
+            dreamvm_test_harness::CallResult { result },
+            entry,
+        );
     }
 
     Ok(())
@@ -1050,7 +858,6 @@ pub fn replay(
 ///
 /// Returns [`TestVmError::NoOtpRoot`] when neither source identifies a usable
 /// OTP installation.
-///
 pub fn otp_root() -> Result<PathBuf, TestVmError> {
     dreamvm_test_toolchain::OtpInstallation::discover()
         .map(|installation| installation.root().to_path_buf())
@@ -1067,7 +874,6 @@ pub fn otp_root() -> Result<PathBuf, TestVmError> {
 ///
 /// Returns [`TestVmError::NoOtpRoot`] when no OTP installation is available,
 /// or [`TestVmError::NoOtpApplication`] when the named application is absent.
-///
 pub fn otp_app_ebin(app: &str) -> Result<PathBuf, TestVmError> {
     let root = otp_root()?;
     let installation = dreamvm_test_toolchain::OtpInstallation::from_root(&root)
@@ -1078,12 +884,4 @@ pub fn otp_app_ebin(app: &str) -> Result<PathBuf, TestVmError> {
             app: app.to_owned(),
             root,
         })
-}
-
-/// Resolve the Elixir installation root: `DREAM_ELIXIR_ROOT` first, else the
-/// `elixir` on `PATH`.
-fn resolve_elixir_root() -> Option<PathBuf> {
-    dreamvm_test_toolchain::ElixirInstallation::discover()
-        .ok()
-        .map(|installation| installation.root().to_path_buf())
 }

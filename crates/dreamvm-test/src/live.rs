@@ -1,111 +1,55 @@
-//! Persistent test VM support.
-//!
-//! [`LiveVm`] keeps a scheduler running across test operations. It installs a
-//! native sink process that forwards received terms to the asserting thread,
-//! allowing synchronous message assertions without reading process state from
-//! outside the scheduler.
-//!
-//! - [`LiveVm::sink`] is the name tests send to (`node.send(vm.sink(), &msg)`).
-//! - [`LiveVm::receive`] and [`LiveVm::try_receive`] provide typed results.
-//! - [`LiveVm::assert_received`] / [`LiveVm::assert_no_message`] are assertion
-//!   sugar for tests that need a running VM.
-//! - [`LiveVm::drain`] fences accepted VM ingress and waits for finite runnable
-//!   scheduler work and native mailbox delivery to quiesce.
-//! - [`LiveVm::kill`] terminates a local pid.
+//! A persistent embedded VM for process, service, and message tests.
 
+use std::marker::PhantomData;
 use std::path::Path;
-use std::sync::mpsc::{Receiver as StdReceiver, Sender as StdSender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
 use std::time::Duration;
 
-use dreamvm_host_runtime::{ClockCapabilityError, Node, SchedulerRuntime, TestClock};
+use dreamvm_core_actor::DetachedTerm;
+use dreamvm_core_heap::cold_resources::FinalizerDrainStats;
+use dreamvm_core_word::erly_bridge::erly_pid_to_local_raw_word;
+use dreamvm_host_runtime::{
+    CoreProcessHandle, CoreProcessSpec, HandleCall, NoMessage, Node, ProcessHandle,
+    ServiceContext, ServiceStart, ShutdownOutcome, SpawnError, TypedCallReply, TypedGenServer,
+    decode_from_detached,
+};
+use dreamvm_nif::{Decode, OwnedTerm, Request};
+use dreamvm_resources::core_resource::drain_shared_cold_finalizers_caught;
+use erly_symbols::{Atom, AtomError, Pid};
 
-use dreamvm_nif::{Decode, OwnedTerm};
+use crate::source::{Compiled, SourceCall};
+use crate::{TestVmError, Vm};
 
-use dreamvm_nif::{OwnedDecodeCapacityRequest, OwnedDecodeProgress, OwnedDecodeSession};
-
-use dreamvm_node_substrate::HostOpSender;
-
-use dreamvm_node_substrate::SelectedNativeExitSource;
-use dreamvm_process::SpawnOpts;
-use dreamvm_rust_process::RustProcess;
-use dreamvm_sched::RootRustHostConfig;
-
-use dreamvm_term::{AtomIndex, Pid as DreamPid};
-use erly_symbols::Atom;
-
-/// The registered name of the facade's message sink.
+/// Registered name of the native process that collects messages for
+/// [`LiveVm::receive`].
 const SINK_NAME: &str = "dreamvm_test_sink";
 
-/// Default wait used by [`LiveVm::assert_received`].
+/// Deadline used by [`LiveVm::assert_received`].
 const DEFAULT_RECEIVE_TIMEOUT: Duration = Duration::from_secs(1);
 
-/// A native process that forwards every message it receives to a channel the
-/// facade drains. The selected owner crosses the channel without a resident
-/// process word.
-struct MessageSink {
-    tx: StdSender<SinkTerm>,
-}
-
-type SinkTerm = OwnedTerm;
-
-impl RustProcess for MessageSink {
-    fn handle_message_owned(&mut self, msg: OwnedTerm) {
-        let _ = self.tx.send(msg);
-    }
-}
-
-pub(crate) fn decode_sink_message<T: Decode>(term: SinkTerm) -> Result<T, crate::TestVmError> {
-    let mut session = OwnedDecodeSession::<T>::new(term);
-    loop {
-        match session.resume(64) {
-            OwnedDecodeProgress::Pending {
-                session: pending, ..
-            } => session = pending,
-            OwnedDecodeProgress::NeedCapacity {
-                session: pending,
-                request: OwnedDecodeCapacityRequest::CursorWork(required),
-                ..
-            } => {
-                session = pending
-                    .reserve_cursor_capacity(required)
-                    .map_err(|_failure| {
-                        crate::TestVmError::OwnedDecode(dreamvm_nif::OwnedDecodeRejection::Storage)
-                    })?;
-            }
-            OwnedDecodeProgress::NeedCapacity { .. } => {
-                return Err(crate::TestVmError::OwnedDecode(
-                    dreamvm_nif::OwnedDecodeRejection::Storage,
-                ));
-            }
-            OwnedDecodeProgress::Ready { value, .. } => return Ok(value),
-            OwnedDecodeProgress::Failed {
-                rejection: dreamvm_nif::OwnedDecodeRejection::Typed(error),
-                ..
-            } => return Err(crate::TestVmError::Decode(error)),
-            OwnedDecodeProgress::Failed { rejection, .. } => {
-                return Err(crate::TestVmError::OwnedDecode(rejection));
-            }
-        }
-    }
-}
-
-/// A persistent DREAM VM for process, protocol, and message tests.
+/// A persistent VM for process and message tests.
 ///
-/// Unlike [`Vm`](crate::Vm), one scheduler remains alive across operations, so
-/// registered services and process state survive between calls. Use
-/// [`Self::node`] for application-facing calls and sends, [`crate::stub_server`]
-/// for a small typed dependency, and the sink methods for message assertions.
-/// Dropping the value stops and joins the scheduler runtime.
+/// Processes, registered names, loaded modules, and services stay alive until
+/// the `LiveVm` is dropped or [stopped](LiveVm::stop). Each `LiveVm` starts a
+/// native sink process registered as `dreamvm_test_sink`; BEAM code and Rust
+/// services send to it, and the test reads those messages back with
+/// [`LiveVm::receive`] and the assertion helpers.
+///
+/// ```no_run
+/// use std::time::Duration;
+/// use dreamvm_test::LiveVm;
+///
+/// let vm = LiveVm::new();
+/// vm.node().send_blocking(vm.sink(), 42_i64)?;
+/// assert_eq!(vm.assert_received::<i64>(), 42);
+/// vm.assert_no_message(Duration::from_millis(20));
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub struct LiveVm {
-    vm: SchedulerRuntime,
-    sink_rx: StdReceiver<SinkTerm>,
-    sink_name: Atom,
-    sink_pid: DreamPid,
-    host_op_tx: HostOpSender,
-    /// The clock handle, `Some` only when this VM was started
-    /// virtual-clock capable. Captured before the scheduler moves onto its
-    /// thread so [`Self::clock`] answers without touching the running scheduler.
-    test_clock: Option<TestClock>,
+    sink_rx: Receiver<DetachedTerm>,
+    sink: CoreProcessHandle,
+    node: Node,
+    vm: Option<dreamvm_host_runtime::Vm>,
 }
 
 impl Default for LiveVm {
@@ -115,638 +59,431 @@ impl Default for LiveVm {
 }
 
 impl LiveVm {
-    /// Create a persistent VM with no loaded modules or OTP code path.
-    ///
-    /// This is sufficient for native services and [`Node`] operations.
-    /// [`Default::default`] is equivalent.
+    /// Start a persistent VM with no preloaded modules and no OTP code path.
     ///
     /// # Panics
     ///
-    /// Panics if the empty VM unexpectedly has a module-activation failure, if
-    /// the scheduler cannot admit the facade's required message-sink process,
-    /// or if the scheduler runtime thread cannot be started. These conditions
-    /// violate the construction invariants of an empty test VM.
+    /// Panics if the runtime cannot start. Use
+    /// [`LiveVm::start`]`(`[`Vm::new`]`())` to receive the failure as a value.
+    #[must_use]
     pub fn new() -> Self {
-        Self::start(crate::Vm::new()).expect("an empty test VM has no portable activation input")
+        Self::start(Vm::new()).unwrap_or_else(|error| panic!("start test VM: {error}"))
     }
 
-    /// Create a persistent VM whose code path can resolve installed OTP modules.
-    ///
-    /// Discovery follows [`Vm::with_otp`](crate::Vm::with_otp):
-    /// `DREAM_OTP_ROOT`, then `erl` on `PATH`.
-    ///
-    /// Inline eval autoloads its entry modules from the code path.
+    /// Start a persistent VM whose code path resolves installed OTP modules.
     ///
     /// # Errors
     ///
-    /// Returns [`TestVmError::NoOtpRoot`](crate::TestVmError::NoOtpRoot) when
-    /// discovery fails or
-    /// [`TestVmError::EmptyOtpRoot`](crate::TestVmError::EmptyOtpRoot) when the
-    /// selected root contains no usable code directories.
-    pub fn with_otp() -> Result<Self, crate::TestVmError> {
-        Self::start(crate::Vm::with_otp()?)
+    /// As [`Vm::with_otp`] and [`LiveVm::start`].
+    pub fn with_otp() -> Result<Self, TestVmError> {
+        Self::start(Vm::with_otp()?)
     }
 
-    /// Create a persistent VM whose OTP code path comes from an explicit
-    /// installation root.
-    ///
-    /// This is the persistent counterpart to [`crate::Vm::with_otp_root`]. It
-    /// avoids environment and `PATH` discovery, which is useful for hermetic
-    /// tests and toolchain-managed builds.
+    /// Start a persistent VM over an explicit OTP installation root.
     ///
     /// # Errors
     ///
-    /// Returns [`TestVmError::EmptyOtpRoot`](crate::TestVmError::EmptyOtpRoot)
-    /// when `root` contains no usable OTP code directories.
-    pub fn with_otp_root(root: impl AsRef<Path>) -> Result<Self, crate::TestVmError> {
-        Self::start(crate::Vm::with_otp_root(root)?)
+    /// As [`Vm::with_otp_root`] and [`LiveVm::start`].
+    pub fn with_otp_root(root: impl AsRef<Path>) -> Result<Self, TestVmError> {
+        Self::start(Vm::with_otp_root(root)?)
     }
 
-    /// Create a persistent VM whose code path can resolve installed OTP and
-    /// Elixir modules.
+    /// Start a persistent VM whose code path resolves installed OTP and Elixir
+    /// modules.
     ///
     /// # Errors
     ///
-    /// Returns the discovery errors documented by [`crate::Vm::with_elixir`].
-    pub fn with_elixir() -> Result<Self, crate::TestVmError> {
-        Self::start(crate::Vm::with_elixir()?)
+    /// As [`Vm::with_elixir`] and [`LiveVm::start`].
+    pub fn with_elixir() -> Result<Self, TestVmError> {
+        Self::start(Vm::with_elixir()?)
     }
 
-    /// Create a persistent VM using explicit OTP and Elixir installation roots.
-    ///
-    /// This is the persistent counterpart to [`crate::Vm::with_elixir_roots`].
-    /// It does not consult environment variables or `PATH`.
+    /// Start a persistent VM over explicit OTP and Elixir installation roots.
     ///
     /// # Errors
     ///
-    /// Returns the explicit-root errors documented by
-    /// [`crate::Vm::with_elixir_roots`].
+    /// As [`Vm::with_elixir_roots`] and [`LiveVm::start`].
     pub fn with_elixir_roots(
         otp_root: impl AsRef<Path>,
         elixir_root: impl AsRef<Path>,
-    ) -> Result<Self, crate::TestVmError> {
-        Self::start(crate::Vm::with_elixir_roots(otp_root, elixir_root)?)
+    ) -> Result<Self, TestVmError> {
+        Self::start(Vm::with_elixir_roots(otp_root, elixir_root)?)
     }
 
-    /// Start a persistent runtime from a configured test [`Vm`](crate::Vm).
-    ///
-    /// Use this when a [`Vm`](crate::Vm) already has an explicit runtime root or
-    /// loaded modules. Those modules remain available in the running VM:
-    ///
-    /// ```no_run
-    /// use std::time::Duration;
-    /// use dreamvm_test::{LiveVm, Vm};
-    ///
-    /// let mut configured = Vm::new();
-    /// let beam = std::fs::read("tests/fixtures/counter.beam")?;
-    /// configured.load_beam(&beam)?;
-    /// let live = LiveVm::start(configured)?;
-    /// let value: i64 = live.node().eval_blocking(
-    ///     "counter",
-    ///     "value",
-    ///     &[] as &[i64],
-    ///     Duration::from_secs(1),
-    /// )?;
-    /// assert_eq!(value, 0);
-    /// # Ok::<(), Box<dyn std::error::Error>>(())
-    /// ```
+    /// Start a persistent VM with the modules and code path configured on `vm`.
     ///
     /// # Errors
     ///
-    /// Returns [`TestVmError::Vm`](crate::TestVmError::Vm) when the configured
-    /// module batch cannot be activated atomically, or
-    /// [`TestVmError::StartupThread`](crate::TestVmError::StartupThread) when
-    /// its canonical-stack construction thread cannot be created.
-    pub fn start(vm: crate::Vm) -> Result<Self, crate::TestVmError> {
-        Self::start_configured(vm, false)
-    }
-
-    /// Start a persistent runtime from a configured test [`Vm`](crate::Vm) with
-    /// the virtual-clock test capability granted.
-    ///
-    /// [`Self::clock`] then returns a [`TestClock`] whose freeze/advance/unfreeze
-    /// verbs drive this VM's virtual time, so a `receive ... after` deadline (or
-    /// any `erlang:monotonic_time` / `os:system_time` read) advances only when
-    /// the test says so. A 30-second timeout can be tested in microseconds,
-    /// deterministically. The default [`Self::start`] and the plain constructors
-    /// leave the capability off, so production-shaped VMs read the real clock.
-    ///
-    /// ```no_run
-    /// use std::time::Duration;
-    /// use dreamvm_test::{LiveVm, Vm};
-    ///
-    /// let live = LiveVm::start_with_virtual_clock(Vm::with_otp()?)?;
-    /// let clock = live.clock().expect("virtual-clock capable");
-    /// clock.freeze();
-    /// clock.advance(Duration::from_secs(30));
-    /// # Ok::<(), Box<dyn std::error::Error>>(())
-    /// ```
-    ///
-    /// # Errors
-    ///
-    /// Returns [`TestVmError::Vm`](crate::TestVmError::Vm) when the configured
-    /// module batch cannot be activated atomically, or
-    /// [`TestVmError::StartupThread`](crate::TestVmError::StartupThread) when
-    /// its canonical-stack construction thread cannot be created.
-    pub fn start_with_virtual_clock(vm: crate::Vm) -> Result<Self, crate::TestVmError> {
-        // ADR 0036: the `clock` construction capability both admits the
-        // `dreamvm_test` clock verbs into the BIF table and installs the virtual
-        // clock. `start_scheduler` then captures the handle via `test_clock`.
-        Self::start_configured(vm, true)
-    }
-
-    fn start_configured(vm: crate::Vm, virtual_clock: bool) -> Result<Self, crate::TestVmError> {
-        let caller_runtime = tokio::runtime::Handle::try_current().ok();
-        let startup = std::thread::Builder::new()
-            .name("dreamvm-test-startup".to_owned())
-            .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
-            .spawn(
-                move || -> Result<Self, dreamvm_sched::PortableModuleBatchActivationError> {
-                    let _entered = caller_runtime.as_ref().map(|handle| handle.enter());
-                    let mut inner = vm.into_inner();
-                    if virtual_clock {
-                        inner.enable_test_capability("clock");
+    /// Returns [`TestVmError::Boot`] when the runtime or a staged module cannot
+    /// start, and [`TestVmError::Spawn`] when the message sink cannot register.
+    pub fn start(vm: Vm) -> Result<Self, TestVmError> {
+        let runtime = dreamvm_host_runtime::Vm::start_blocking(vm.runtime_config())
+            .map_err(|error| TestVmError::Boot(Box::new(error)))?;
+        let node = runtime.node().clone();
+        let (tx, sink_rx) = mpsc::channel();
+        let sink = node
+            .core()
+            .spawn_process(
+                CoreProcessSpec::async_fn(move |ctx| async move {
+                    loop {
+                        if tx.send(ctx.recv_raw().await).is_err() {
+                            break;
+                        }
                     }
-                    let scheduler =
-                        inner
-                            .build_persistent_scheduler()
-                            .map_err(|error| match error {
-                                dreamvm::VmError::ModuleActivation(error) => error,
-                                _ => unreachable!(
-                                    "scheduler construction only rejects module activation"
-                                ),
-                            })?;
-                    Ok(Self::start_scheduler(scheduler))
-                },
+                })
+                .named(SINK_NAME),
             )
-            .map_err(crate::TestVmError::StartupThread)?;
-        match startup.join() {
-            Ok(result) => result.map_err(|error| crate::TestVmError::Vm(error.into())),
-            Err(incident) => std::panic::resume_unwind(incident),
-        }
-    }
-
-    fn start_scheduler(mut scheduler: dreamvm_sched::Scheduler) -> Self {
-        // Install the sink BEFORE the scheduler moves onto its thread: mint its
-        // pid, register its name, and wire it to be driven each slot.
-        let (sink_tx, sink_rx) = std::sync::mpsc::channel();
-        let sink_pid = scheduler
-            .admit_root_rust_host(
-                MessageSink { tx: sink_tx },
-                RootRustHostConfig::new(SpawnOpts::default(), "test"),
-            )
-            .expect("live test VM process capacity");
-        let sink_name = SINK_NAME.parse::<Atom>().expect("valid atom");
-        let _ = scheduler.register_name(AtomIndex::pack(sink_name.clone(), 0, 0), sink_pid.clone());
-
-        // The kill path reaches the live scheduler off-thread through its
-        // host-operation channel.
-        let host_op_tx = scheduler.host_op_sender();
-        // Pillar-3: capture the clock control handle when this VM was built
-        // virtual-clock capable (ADR 0036: the `clock` construction capability
-        // installed it during seed build). `test_clock` is `Ok` iff capable.
-        let test_clock = scheduler.test_clock().ok();
-
-        let vm = SchedulerRuntime::spawn(scheduler).expect("test scheduler runtime starts");
-        Self {
-            vm,
+            .map_err(|error| TestVmError::Spawn(format!("{SINK_NAME}: {error}")))?;
+        Ok(Self {
             sink_rx,
-            sink_name,
-            sink_pid,
-            host_op_tx,
-            test_clock,
+            sink,
+            node,
+            vm: Some(runtime),
+        })
+    }
+
+    /// The node handle for sending, calling, spawning processes, starting
+    /// services, and evaluating loaded functions.
+    #[must_use]
+    pub fn node(&self) -> &Node {
+        &self.node
+    }
+
+    /// The registered name of the message sink.
+    #[must_use]
+    pub fn sink(&self) -> Atom {
+        Atom::known(SINK_NAME)
+    }
+
+    /// The pid of the message sink.
+    #[must_use]
+    pub fn sink_pid(&self) -> Pid {
+        self.sink.pid().clone()
+    }
+
+    /// Wait up to `timeout` for the next sink message and decode it as `T`.
+    ///
+    /// # Errors
+    ///
+    /// [`TestVmError::ReceiveTimeout`] when nothing arrives in time,
+    /// [`TestVmError::SinkStopped`] when the sink process has exited, and
+    /// [`TestVmError::Decode`] when the message does not match `T`.
+    pub fn receive<T>(&self, timeout: Duration) -> Result<T, TestVmError>
+    where
+        T: for<'a> Decode<'a>,
+    {
+        match self.sink_rx.recv_timeout(timeout) {
+            Ok(message) => self.decode_message(&message),
+            Err(RecvTimeoutError::Timeout) => Err(TestVmError::ReceiveTimeout { timeout }),
+            Err(RecvTimeoutError::Disconnected) => Err(TestVmError::SinkStopped),
         }
     }
 
-    /// The [`TestClock`] for this VM.
+    /// Take a sink message that has already arrived, without waiting.
     ///
-    /// Freeze, advance, or unfreeze this VM's virtual time to test timeouts
-    /// deterministically. Available only when the VM was started with
-    /// [`Self::start_with_virtual_clock`]; the plain constructors leave the
-    /// capability off and this returns [`ClockCapabilityError`].
+    /// Returns `Ok(None)` only when the sink is alive and currently empty.
     ///
     /// # Errors
     ///
-    /// Returns [`ClockCapabilityError`] when this VM lacks the virtual-clock
-    /// capability.
-    pub fn clock(&self) -> Result<TestClock, ClockCapabilityError> {
-        self.test_clock.clone().ok_or(ClockCapabilityError)
+    /// [`TestVmError::SinkStopped`] when the sink process has exited and
+    /// [`TestVmError::Decode`] when the message does not match `T`.
+    pub fn try_receive<T>(&self) -> Result<Option<T>, TestVmError>
+    where
+        T: for<'a> Decode<'a>,
+    {
+        match self.sink_rx.try_recv() {
+            Ok(message) => self.decode_message(&message).map(Some),
+            Err(TryRecvError::Empty) => Ok(None),
+            Err(TryRecvError::Disconnected) => Err(TestVmError::SinkStopped),
+        }
     }
 
-    /// The [`Node`] handle into the running VM.
-    pub fn node(&self) -> &Node {
-        self.vm.node()
-    }
-
-    /// Return the assertion sink's pid.
-    pub fn sink_pid(&self) -> DreamPid {
-        self.sink_pid.clone()
-    }
-
-    /// Return the registered destination used by the message assertions.
-    pub fn sink(&self) -> Atom {
-        self.sink_name.clone()
-    }
-
-    /// Consume work accepted by this test VM before the call and wait until
-    /// finite runnable scheduler work and native mailbox delivery quiesce.
-    ///
-    /// `LiveVm` currently owns one scheduler. The same ingress marker also has
-    /// an applied-quiescence contract when a runtime is wired as a scheduler
-    /// set. Parked processes, future timers, and long-lived idle services do not
-    /// hold the barrier open.
+    /// Assert that a sink message of type `T` arrives within one second.
     ///
     /// # Panics
     ///
-    /// Panics when the scheduler stops before acknowledging the barrier.
-    pub fn drain(&self) {
-        assert!(
-            self.vm.quiesce(),
-            "LiveVm::drain: scheduler stopped before acknowledging quiescence"
-        );
-    }
-
-    /// Receive the next sink message and decode it as `T`.
-    ///
-    /// This is the fallible counterpart to [`Self::assert_received`]. Use it
-    /// when a test needs to inspect timeout, shutdown, or conversion failures.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`TestVmError::ReceiveTimeout`](crate::TestVmError::ReceiveTimeout)
-    /// when `timeout` elapses,
-    /// [`TestVmError::SinkStopped`](crate::TestVmError::SinkStopped) when the
-    /// sink has stopped, or [`TestVmError::Decode`](crate::TestVmError::Decode)
-    /// when the message does not match `T`.
-    pub fn receive<T: Decode>(&self, timeout: Duration) -> Result<T, crate::TestVmError> {
-        let term = self
-            .sink_rx
-            .recv_timeout(timeout)
-            .map_err(|error| match error {
-                std::sync::mpsc::RecvTimeoutError::Timeout => {
-                    crate::TestVmError::ReceiveTimeout { timeout }
-                }
-                std::sync::mpsc::RecvTimeoutError::Disconnected => crate::TestVmError::SinkStopped,
-            })?;
-        decode_sink_message(term)
-    }
-
-    /// Receive the next sink message and decode it as `T`.
-    ///
-    /// # Panics
-    ///
-    /// Panics when no message arrives within one second, the sink has stopped,
-    /// or the term cannot be decoded as `T`. Use [`Self::assert_received_within`]
-    /// to choose another deadline or [`Self::receive`] to inspect the error.
-    pub fn assert_received<T: Decode>(&self) -> T {
+    /// Panics with the typed failure when no message arrives or it does not
+    /// decode as `T`.
+    #[must_use]
+    pub fn assert_received<T>(&self) -> T
+    where
+        T: for<'a> Decode<'a>,
+    {
         self.assert_received_within(DEFAULT_RECEIVE_TIMEOUT)
     }
 
-    /// Receive the next sink message before `timeout` and decode it as `T`.
+    /// Assert that a sink message of type `T` arrives within `timeout`.
     ///
     /// # Panics
     ///
-    /// Panics with the structured [`TestVmError`](crate::TestVmError) message
-    /// when the deadline elapses, the sink has stopped, or decoding fails.
-    pub fn assert_received_within<T: Decode>(&self, timeout: Duration) -> T {
+    /// Panics with the typed failure when no message arrives or it does not
+    /// decode as `T`.
+    #[must_use]
+    pub fn assert_received_within<T>(&self, timeout: Duration) -> T
+    where
+        T: for<'a> Decode<'a>,
+    {
         self.receive(timeout)
-            .unwrap_or_else(|error| panic!("LiveVm::assert_received: {error}"))
+            .unwrap_or_else(|error| panic!("expected a sink message within {timeout:?}: {error}"))
     }
 
-    /// Decode and return the next pending sink message.
+    /// Assert that no sink message arrives during `window`.
     ///
-    /// Returns `Ok(None)` when no message is pending. A stopped sink is an
-    /// error, so an empty mailbox cannot be confused with a stopped VM. Call
-    /// [`Self::drain`] first when a delivery may still be in flight.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`TestVmError::SinkStopped`](crate::TestVmError::SinkStopped)
-    /// when the sink has stopped or
-    /// [`TestVmError::Decode`](crate::TestVmError::Decode) when a pending
-    /// message does not match `T`.
-    pub fn try_receive<T: Decode>(&self) -> Result<Option<T>, crate::TestVmError> {
-        let term = match self.sink_rx.try_recv() {
-            Ok(term) => term,
-            Err(std::sync::mpsc::TryRecvError::Empty) => return Ok(None),
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                return Err(crate::TestVmError::SinkStopped);
-            }
-        };
-        decode_sink_message(term).map(Some)
-    }
-
-    /// Assert that the sink has no pending message.
-    ///
-    /// Call [`Self::drain`] first when a delivery may still be in flight.
+    /// A stopped sink counts as quiet. Choose a window long enough for any
+    /// delivery the test expects to rule out.
     ///
     /// # Panics
     ///
-    /// Panics when a message is pending or the sink has stopped.
-    pub fn assert_no_message(&self) {
-        match self.sink_rx.try_recv() {
-            Err(std::sync::mpsc::TryRecvError::Empty) => {}
-            Ok(term) => panic!("assert_no_message: an unexpected message arrived: {term:?}"),
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                panic!("assert_no_message: the sink is gone (VM shut down)")
-            }
+    /// Panics when a message arrives before `window` elapses.
+    pub fn assert_no_message(&self, window: Duration) {
+        if self.sink_rx.recv_timeout(window).is_ok() {
+            panic!("a sink message arrived during the {window:?} quiet window");
         }
     }
 
-    /// Request normal termination of a local `pid`.
+    /// Send an exit signal with reason `kill` to a local process.
     ///
-    /// The request is asynchronous. Call [`Self::drain`] before asserting on
-    /// process cleanup.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`TestVmError::SchedulerStopped`](crate::TestVmError::SchedulerStopped)
-    /// when the scheduler can no longer accept the request.
-    pub fn kill(&self, pid: DreamPid) -> Result<(), crate::TestVmError> {
-        request_termination(&self.host_op_tx, pid)
-    }
-
-    // -----------------------------------------------------------------------
-    // Inline source against the persistent VM
-    // -----------------------------------------------------------------------
-
-    /// Evaluate an Erlang expression sequence inside the running VM.
-    ///
-    /// ```no_run
-    /// # use std::time::Duration;
-    /// # use dreamvm_test::LiveVm;
-    /// # let vm = LiveVm::with_otp().unwrap();
-    /// // ... a native Rust gen_server is registered as `adder` ...
-    /// let sum = vm
-    ///     .eval_erl(
-    ///         "gen_server:call(adder, {add, 2, 40}).",
-    ///         Duration::from_secs(1),
-    ///     )
-    ///     .unwrap();
-    /// ```
-    ///
-    /// Requires an OTP code path ([`LiveVm::with_otp`] or
-    /// [`LiveVm::with_otp_root`]).
-    ///
-    /// `timeout` covers parsing and every VM call needed to evaluate the
-    /// expression.
-    ///
-    /// This is intended for short test expressions, not benchmarks. See
-    /// [`Vm::eval_erl`](crate::Vm::eval_erl).
+    /// The signal is asynchronous; the process may still be exiting when this
+    /// returns.
     ///
     /// # Errors
     ///
-    /// [`TestVmError::ErlSyntax`](crate::TestVmError::ErlSyntax) /
-    /// [`TestVmError::ErlEval`](crate::TestVmError::ErlEval), or
-    /// [`TestVmError::Eval`](crate::TestVmError::Eval) if the expression raised.
-    pub fn eval_erl(
-        &self,
-        src: &str,
-        timeout: Duration,
-    ) -> Result<dreamvm::VmRunValue, crate::TestVmError> {
-        crate::source::eval_erl(&mut LiveCall::new(self, timeout), src, &[])
+    /// [`TestVmError::NotLocalPid`] when `pid` does not belong to this VM, and
+    /// [`TestVmError::SchedulerStopped`] when the VM can no longer accept the
+    /// signal.
+    pub fn kill(&self, pid: &Pid) -> Result<(), TestVmError> {
+        if pid.node() != self.node.name() {
+            return Err(TestVmError::NotLocalPid(pid.clone()));
+        }
+        let raw = erly_pid_to_local_raw_word(pid, pid.node().as_str(), pid.creation())
+            .ok_or_else(|| TestVmError::NotLocalPid(pid.clone()))?;
+        if self.node.core().exit_raw(raw, "kill") {
+            Ok(())
+        } else {
+            Err(TestVmError::SchedulerStopped)
+        }
     }
 
-    /// [`LiveVm::eval_erl`] with Rust-supplied variables pre-bound (hand the
-    /// snippet a pid or a payload term you already hold).
+    /// Load a `.beam` image into the running VM and return its module name.
+    ///
+    /// # Errors
+    ///
+    /// [`TestVmError::Eval`] when the image fails validation or the VM stopped.
+    pub fn load_beam(&self, bytes: &[u8]) -> Result<Atom, TestVmError> {
+        Ok(self.node.load_beam_bytes(bytes)?)
+    }
+
+    /// Compile inline Erlang module source inside this VM and load it.
+    ///
+    /// All compiler stages share `timeout`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Vm::compile_erl`], plus [`TestVmError::CallTimeout`] and
+    /// [`TestVmError::Eval`] when the image cannot be loaded.
+    pub fn load_erl(&self, source: &str, timeout: Duration) -> Result<Compiled, TestVmError> {
+        let compiled = SourceCall::new(&self.node, timeout).compile_erl(source)?;
+        self.load_beam(&compiled.bytes)?;
+        Ok(compiled)
+    }
+
+    /// Evaluate an Erlang expression sequence inside this VM, so it can call
+    /// registered processes and native services.
+    ///
+    /// # Errors
+    ///
+    /// As [`Vm::eval_erl`], plus [`TestVmError::CallTimeout`].
+    pub fn eval_erl(&self, source: &str, timeout: Duration) -> Result<OwnedTerm, TestVmError> {
+        self.eval_erl_with(source, &[], timeout)
+    }
+
+    /// [`LiveVm::eval_erl`] with Rust-supplied variables bound.
     ///
     /// # Errors
     ///
     /// As [`LiveVm::eval_erl`].
     pub fn eval_erl_with(
         &self,
-        src: &str,
-
+        source: &str,
         bindings: &[(&str, OwnedTerm)],
         timeout: Duration,
-    ) -> Result<dreamvm::VmRunValue, crate::TestVmError> {
-        crate::source::eval_erl(&mut LiveCall::new(self, timeout), src, bindings)
+    ) -> Result<OwnedTerm, TestVmError> {
+        SourceCall::new(&self.node, timeout).eval_erl(source, bindings)
     }
 
-    /// Evaluate an Elixir expression inside the running VM.
-    ///
-    /// ```no_run
-    /// # use std::time::Duration;
-    /// # use dreamvm_test::LiveVm;
-    /// # let vm = LiveVm::with_elixir().unwrap();
-    /// let sum = vm
-    ///     .eval_ex(
-    ///         "GenServer.call(:adder, {:add, 2, 40})",
-    ///         Duration::from_secs(1),
-    ///     )
-    ///     .unwrap();
-    /// ```
-    ///
-    /// Requires [`LiveVm::with_elixir`]. Expressions only; see
-    /// [`Vm::eval_ex`](crate::Vm::eval_ex) for the `defmodule` limitation.
-    /// `timeout` covers parsing and every VM call needed to evaluate the
-    /// expression.
+    /// Evaluate an Elixir expression inside this VM.
     ///
     /// # Errors
     ///
-    /// [`TestVmError::ErlEval`](crate::TestVmError::ErlEval) /
-    /// [`TestVmError::Eval`](crate::TestVmError::Eval).
-    pub fn eval_ex(
-        &self,
-        src: &str,
-        timeout: Duration,
-    ) -> Result<dreamvm::VmRunValue, crate::TestVmError> {
-        crate::source::eval_ex(&mut LiveCall::new(self, timeout), src, &[])
+    /// As [`Vm::eval_ex`], plus [`TestVmError::CallTimeout`].
+    pub fn eval_ex(&self, source: &str, timeout: Duration) -> Result<OwnedTerm, TestVmError> {
+        self.eval_ex_with(source, &[], timeout)
     }
 
-    /// [`LiveVm::eval_ex`] with Rust-supplied variables pre-bound.
+    /// [`LiveVm::eval_ex`] with Rust-supplied variables bound.
     ///
     /// # Errors
     ///
     /// As [`LiveVm::eval_ex`].
     pub fn eval_ex_with(
         &self,
-        src: &str,
-
+        source: &str,
         bindings: &[(&str, OwnedTerm)],
         timeout: Duration,
-    ) -> Result<dreamvm::VmRunValue, crate::TestVmError> {
-        crate::source::eval_ex(&mut LiveCall::new(self, timeout), src, bindings)
+    ) -> Result<OwnedTerm, TestVmError> {
+        SourceCall::new(&self.node, timeout).eval_ex(source, bindings)
     }
 
-    /// Compile an Erlang module and load it into the running VM.
+    /// Run the destructors of resources whose last handle has been dropped.
     ///
-    /// The compiler modules run inside DREAM. The resulting module is loaded
-    /// with `erlang:load_module/2` and is immediately available to live
-    /// processes and [`LiveVm::eval_erl`].
-    /// `timeout` is shared by the complete compile-and-load operation.
-    ///
-    /// # Errors
-    ///
-    /// [`TestVmError::ErlSyntax`](crate::TestVmError::ErlSyntax) /
-    /// [`TestVmError::ErlCompile`](crate::TestVmError::ErlCompile), or
-    /// [`TestVmError::Eval`](crate::TestVmError::Eval) if the load was rejected.
-    pub fn load_erl(
-        &self,
-        src: &str,
-        timeout: Duration,
-    ) -> Result<crate::Compiled, crate::TestVmError> {
-        let mut call = LiveCall::new(self, timeout);
-        let compiled = crate::source::compile_erl(&mut call, src)?;
-        crate::source::load_module(&mut call, &compiled)?;
-        Ok(compiled)
+    /// Call this before asserting a resource count after dropping handles.
+    pub fn drain_resource_finalizers(&self) -> FinalizerDrainStats {
+        drain_shared_cold_finalizers_caught(self.node.core().resource_table())
+    }
+
+    /// Stop the VM, draining its processes, and report how shutdown ended.
+    #[must_use]
+    pub fn stop(mut self) -> ShutdownOutcome {
+        let _ = self.sink.exit("kill");
+        match self.vm.take() {
+            Some(vm) => vm.stop_blocking(),
+            None => ShutdownOutcome::Drained,
+        }
+    }
+
+    fn decode_message<T>(&self, message: &DetachedTerm) -> Result<T, TestVmError>
+    where
+        T: for<'a> Decode<'a>,
+    {
+        let core = self.node.core();
+        Ok(decode_from_detached(
+            message,
+            core.atoms(),
+            Some(core.resource_table()),
+        )?)
     }
 }
 
-fn request_termination(host_op_tx: &HostOpSender, pid: DreamPid) -> Result<(), crate::TestVmError> {
-    host_op_tx
-        .send_selected_native_exit_source(pid, SelectedNativeExitSource::normal())
-        .map_err(|_| crate::TestVmError::SchedulerStopped)
-}
-
-/// `TermCall` over a live VM. Each apply runs in a transient process through
-/// `Node::eval_terms_blocking`. Entry modules autoload from the code path.
-struct LiveCall<'a> {
-    vm: &'a LiveVm,
-    started: std::time::Instant,
-    timeout: Duration,
-}
-
-impl<'a> LiveCall<'a> {
-    fn new(vm: &'a LiveVm, timeout: Duration) -> Self {
-        Self {
-            vm,
-            started: std::time::Instant::now(),
-            timeout,
+impl Drop for LiveVm {
+    fn drop(&mut self) {
+        if let Some(vm) = self.vm.take() {
+            let _ = self.sink.exit("kill");
+            let _ = vm.stop_blocking();
         }
     }
 }
 
-impl crate::source::TermCall for LiveCall<'_> {
-    fn call_terms(
-        &mut self,
-        module: &str,
-        function: &str,
-        args: Vec<crate::source::SourceArg>,
-    ) -> Result<OwnedTerm, crate::TestVmError> {
-        let remaining = self.timeout.saturating_sub(self.started.elapsed());
-        // Each argument has the same local encoder type, while its payload
-        // retains the distinct syntax or exact owned role required by OTP.
-        let args = args
-            .into_iter()
-            .map(|arg| dreamvm_nif::EncodeSource::from_owned(crate::source::SourceEncode(arg)))
-            .collect::<Vec<_>>();
-        self.vm
-            .node()
-            .eval_selected_sources_blocking(module, function, args, remaining)
-            .map_err(crate::TestVmError::Eval)
-    }
+/// Why [`stub_server`] could not start a server.
+#[derive(Debug, thiserror::Error)]
+pub enum StubServerError {
+    /// The registered name exceeds the BEAM atom length limit.
+    #[error("invalid stub server name: {source}")]
+    InvalidName {
+        /// The atom validation failure.
+        #[source]
+        source: AtomError,
+    },
+
+    /// DREAM could not register or start the server.
+    #[error("could not start stub server {name:?}: {source}")]
+    Spawn {
+        /// The requested registered name.
+        name: String,
+        /// The runtime spawn failure.
+        #[source]
+        source: SpawnError,
+    },
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use dreamvm_atom_table::AtomTable;
-    use dreamvm_bif_erlang::BifTable;
-
-    use dreamvm_sched::Scheduler;
-
-    struct SlowHost {
-        started: Option<std::sync::mpsc::Sender<()>>,
-    }
-
-    impl RustProcess for SlowHost {
-        fn handle_message_owned(&mut self, _msg: OwnedTerm) {
-            if let Some(started) = self.started.take() {
-                let _ = started.send(());
-            }
-            std::thread::sleep(Duration::from_millis(200));
-        }
-    }
-
-    #[test]
-    fn drain_waits_for_an_accepted_delivery_behind_saturated_host_work() {
-        let mut scheduler =
-            Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
-        let (started_tx, started_rx) = std::sync::mpsc::channel();
-        let slow_pid = scheduler
-            .admit_root_rust_host(
-                SlowHost {
-                    started: Some(started_tx),
-                },
-                RootRustHostConfig::new(SpawnOpts::default(), "test_slow"),
-            )
-            .expect("test process capacity");
-
-        let vm = LiveVm::start_scheduler(scheduler);
-        let node = vm.node().clone();
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()
-            .expect("runtime builds");
-
-        rt.block_on(
-            node.send(
-                node.try_assume_pid_scope(slow_pid.to_erly())
-                    .expect("spawned PID belongs to this VM"),
-                "occupy scheduler".to_owned(),
-            ),
+/// Start a typed test server in `vm` under the registered `name`.
+///
+/// Calls use the normal gen-server mailbox, registration, monitor, and reply
+/// paths; only the callback is reduced to a closure. `R` is the same
+/// [`Request`] type application services use, so its reply type determines both
+/// the closure result and what [`ProcessHandle::call_blocking`] decodes. BEAM
+/// code reaches the server with `gen_server:call(Name, Request)`.
+///
+/// The closure may keep state between calls. It runs on the VM's service task
+/// and must therefore be `Send + 'static`.
+///
+/// ```no_run
+/// use dreamvm_test::{Decode, Encode, LiveVm, Request, stub_server};
+///
+/// #[derive(Decode, Encode)]
+/// struct Double(i64);
+///
+/// impl Request for Double {
+///     type Reply = i64;
+/// }
+///
+/// let vm = LiveVm::new();
+/// let doubler = stub_server::<Double>(&vm, "doubler", |request| request.0 * 2)?;
+///
+/// assert_eq!(
+///     doubler.call_blocking(Double(21), std::time::Duration::from_secs(2))?,
+///     42
+/// );
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+///
+/// # Errors
+///
+/// [`StubServerError::InvalidName`] when `name` is too long for a BEAM atom,
+/// and [`StubServerError::Spawn`] when the VM has stopped or the name is
+/// already registered.
+pub fn stub_server<R>(
+    vm: &LiveVm,
+    name: &str,
+    handler: impl FnMut(R) -> R::Reply + Send + 'static,
+) -> Result<ProcessHandle, StubServerError>
+where
+    R: Request + for<'a> Decode<'a> + Send + 'static,
+    R::Reply: Send + 'static,
+{
+    let atom = name
+        .parse::<Atom>()
+        .map_err(|source| StubServerError::InvalidName { source })?;
+    vm.node()
+        .spawn_service_once_blocking(
+            ServiceStart::typed(Stub::<R, _> {
+                handler,
+                request: PhantomData,
+            })
+            .registered(atom),
         )
-        .expect("slow-host send accepted");
-        started_rx
-            .recv_timeout(Duration::from_secs(1))
-            .expect("slow host entered its saturated work");
-        rt.block_on(node.send(vm.sink(), &42_i64))
-            .expect("sink delivery accepted before the barrier");
+        .map_err(|source| StubServerError::Spawn {
+            name: name.to_owned(),
+            source,
+        })
+}
 
-        vm.drain();
-        assert_eq!(
-            vm.try_receive::<i64>().expect("sink remains connected"),
-            Some(42),
-            "drain must not return while an accepted sink delivery is blocked behind host work"
-        );
+struct Stub<R, F> {
+    handler: F,
+    request: PhantomData<fn(R)>,
+}
+
+impl<R, F> HandleCall<R> for Stub<R, F>
+where
+    R: Request + for<'a> Decode<'a> + Send + 'static,
+    R::Reply: Send + 'static,
+    F: FnMut(R) -> R::Reply + Send + 'static,
+{
+    fn handle_call(
+        &mut self,
+        request: R,
+        _context: &mut ServiceContext<'_>,
+    ) -> TypedCallReply<R::Reply, Self> {
+        TypedCallReply::Reply((self.handler)(request))
     }
+}
 
-    #[test]
-    fn drain_repeatedly_fences_an_immediate_idle_vm_send() {
-        let scheduler =
-            Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
-        let vm = LiveVm::start_scheduler(scheduler);
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()
-            .expect("runtime builds");
-
-        for value in 0_i64..256 {
-            rt.block_on(vm.node().send(vm.sink(), value))
-                .expect("idle-VM sink send accepted before fence");
-            vm.drain();
-            assert_eq!(
-                vm.try_receive::<i64>().expect("sink remains connected"),
-                Some(value),
-                "fence returned before accepted send {value} was delivered"
-            );
-        }
-    }
-
-    #[test]
-    fn termination_reports_a_stopped_scheduler() {
-        let vm = LiveVm::new();
-        let host_op_tx = vm.host_op_tx.clone();
-        let pid = vm.sink_pid();
-        drop(vm);
-
-        assert!(matches!(
-            request_termination(&host_op_tx, pid),
-            Err(crate::TestVmError::SchedulerStopped)
-        ));
-    }
-
-    #[test]
-    fn try_receive_reports_a_disconnected_sink() {
-        let mut vm = LiveVm::new();
-        let (sink_tx, sink_rx) = std::sync::mpsc::channel();
-        drop(sink_tx);
-        vm.sink_rx = sink_rx;
-
-        assert!(matches!(
-            vm.try_receive::<i64>(),
-            Err(crate::TestVmError::SinkStopped)
-        ));
-    }
+impl<R, F> TypedGenServer for Stub<R, F>
+where
+    R: Request + for<'a> Decode<'a> + Send + 'static,
+    R::Reply: Send + 'static,
+    F: FnMut(R) -> R::Reply + Send + 'static,
+{
+    type Calls = R;
+    type Cast = NoMessage;
+    type Info = NoMessage;
 }

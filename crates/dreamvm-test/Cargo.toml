@@ -8,20 +8,16 @@ license.workspace = true
 description = "Test BEAM modules and native services inside an embedded DREAM VM"
 
 [dependencies]
+# The core VM that replays committed oracles with exact portable terms.
 dreamvm = { path = "../dreamvm", default-features = false }
-dreamvm-code-server = { path = "../dreamvm-code-server" }
 dreamvm-core-word = { workspace = true }
 dreamvm-core-heap = { workspace = true }
-dreamvm-core-bif = { workspace = true }
 dreamvm-core-actor = { workspace = true }
 dreamvm-core-code = { workspace = true }
-dreamvm-core-exec = { workspace = true }
 # The production codec. Re-exporting its traits lets a test use the same term
 # boundary without adding the component crate separately.
 dreamvm-nif = { path = "../dreamvm-nif" }
 dreamvm-resources = { path = "../dreamvm-resources" }
-# The request/reply association used by `stub_server::<R>`.
-dreamvm-messaging = { path = "../dreamvm-messaging" }
 # The `#[dreamvm_test::test]` attribute (re-exported as `dreamvm_test::test`).
 dreamvm-test-macro = { path = "../dreamvm-test-macro" }
 # Owns the committed-oracle format, term parser, and assertion behavior.
@@ -29,44 +25,23 @@ dreamvm-test-harness = { path = "../dreamvm-test-harness", default-features = fa
 # Shared OTP discovery is a leaf so low-level crates can use the same rule
 # without depending back on this facade.
 dreamvm-test-toolchain = { path = "../dreamvm-test-toolchain" }
-# The persistent test facade uses the runtime driver, a native message sink,
-# and the scheduler's host-operation channel. Test-support crates are excluded
-# from the production layer graph.
+# The embedded runtime, node handle, typed services, and native processes that
+# `Vm` and `LiveVm` drive. Test-support crates are excluded from the production
+# layer graph.
 dreamvm-host-runtime = { path = "../dreamvm-host-runtime" }
 # The in-process cluster substrate (LocalCluster + member kill/restart) that
 # `TestCluster` wraps. dreamvm-test is a layer-excluded test facade, so this
-# dependency on the layer-9 node coordinator does not violate the layer graph.
+# dependency on the node coordinator does not violate the layer graph.
 dreamvm-node = { path = "../dreamvm-node" }
-dreamvm-sched = { path = "../dreamvm-sched" }
-dreamvm-rust-process = { path = "../dreamvm-rust-process" }
-dreamvm-node-substrate = { path = "../dreamvm-node-substrate" }
-dreamvm-process = { path = "../dreamvm-process" }
-dreamvm-term = { path = "../dreamvm-term" }
-# The Rust-double registration surface (RustDoubleRegistration + the
-# register_rust_double! macro) for testing-experience pillar 9, re-exported so a
-# test crate registers doubles without naming dreamvm-error directly.
-dreamvm-error = { path = "../dreamvm-error" }
-dreamvm-etf = { path = "../dreamvm-etf" }
 erly-etf = { workspace = true }
-num-bigint = { workspace = true }
 erly-symbols = { workspace = true }
 thiserror = { workspace = true }
 
-# Preserve the caller's runtime context during canonical-stack construction.
-tokio = { workspace = true, features = ["rt-multi-thread"] }
-
 [dev-dependencies]
-# Inspect the canonical detached exception in real bytecode differential tests.
-dreamvm-interp = { path = "../dreamvm-interp" }
-dreamvm-atom-table = { path = "../dreamvm-atom-table" }
-dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang" }
-# Committed .beam bytes (factorial) for the crate's own integration test.
+# Committed .beam bytes (factorial, arith, ...) for the crate's own tests.
 dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
-# The LiveVm integration test drives async `Node::send` calls.
+# Cluster tests drive the async `TestCluster` surface.
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
-# The TestCluster dogfood stages the committed cluster probe fixture under a
-# temporary `ebin` so each member can load it from its code path.
-tempfile = { workspace = true }
 
 [lints]
 workspace = true

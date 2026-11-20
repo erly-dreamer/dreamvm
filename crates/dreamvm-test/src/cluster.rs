@@ -2,9 +2,9 @@
 //!
 //! [`TestCluster`] is the Rust-facing per-test wrapper over
 //! [`dreamvm_node::LocalCluster`]. It boots a startup-verified in-process full
-//! mesh of independent DREAM VMs, runs closures against individual members,
-//! kills and restarts members under a stable node identity, and tears the whole
-//! thing down on drop.
+//! mesh of independent distribution nodes, runs closures against individual
+//! members, kills and restarts members under a stable node identity, injects
+//! link and message faults, and tears the whole thing down on drop.
 //!
 //! ```no_run
 //! # async fn demo() -> Result<(), dreamvm_test::TestClusterError> {
@@ -27,18 +27,20 @@
 //! production VM composition that never opted in. The capability is decided at
 //! construction and checked on every hook, never inferred from live VM state.
 //!
-//! # Scheduler-owned effects
+//! # Members
 //!
-//! Every hook observes a member through its host-runtime [`Node`] handle, whose
-//! operations cross the scheduler-owned host-op and query channels. There is no
-//! off-thread process-table read and no behind-the-owner mailbox mutation;
-//! state is observed at slot boundaries where it is coherent.
+//! Each member is a [`CoreDreamNode`]: a distribution endpoint with its own
+//! atom table, node identity table, and pid directory. [`TestCluster::on`]
+//! hands a closure that node, so a test can read `nodes()`, monitor nodes, or
+//! send to a remote pid. Bind a VM's tables with
+//! [`LocalClusterNodeConfig::tables`] to give a member a process directory the
+//! test also owns.
 
 use std::future::Future;
 
-use dreamvm_host_runtime::{Node, VmConfig};
 use dreamvm_node::{
-    LocalCluster, LocalClusterConfig, LocalClusterMemberError, LocalClusterStartError,
+    CoreDreamNode, LocalCluster, LocalClusterConfig, LocalClusterMemberError,
+    LocalClusterNodeConfig, LocalClusterStartError,
 };
 use erly_symbols::NodeName;
 
@@ -69,9 +71,8 @@ pub enum TestClusterError {
     /// A cluster must declare at least one member.
     #[error("a test cluster requires at least one member")]
     NoMembers,
-    /// The whole-cluster startup failed. Boxed: the underlying error carries a
-    /// `BootError`, which is large enough to bloat every `Result` in this module
-    /// (`clippy::result_large_err`).
+    /// The whole-cluster startup failed. Boxed to keep every `Result` in this
+    /// module small.
     #[error("test cluster could not start: {0}")]
     Start(#[source] Box<LocalClusterStartError>),
     /// A single-member kill, restart, or link operation failed. Boxed for the
@@ -112,12 +113,13 @@ impl From<LocalClusterMemberError> for TestClusterError {
 ///
 /// Use [`TestCluster::start`] for the common case (loopback members, default
 /// cookie, test capability on). Use this builder to set a custom cookie, attach
-/// a per-member [`VmConfig`] (code path, applications, process limits), or model
-/// a production VM composition by turning the test capability off.
+/// a per-member [`LocalClusterNodeConfig`] (visibility, tick time, TLS, bound
+/// tables), or model a production composition by turning the test capability
+/// off.
 pub struct TestClusterConfig {
     cookie: String,
     capability: bool,
-    members: Vec<(String, VmConfig)>,
+    members: Vec<(String, LocalClusterNodeConfig)>,
 }
 
 impl TestClusterConfig {
@@ -149,18 +151,17 @@ impl TestClusterConfig {
         self
     }
 
-    /// Add a member with a default [`VmConfig`]. A bare name such as `"a"` is
-    /// resolved to `a@127.0.0.1`.
+    /// Add a visible member with default settings. A bare name such as `"a"`
+    /// is resolved to `a@127.0.0.1`.
     #[must_use]
     pub fn node(self, name: impl Into<String>) -> Self {
-        self.node_with(name, VmConfig::new())
+        self.node_with(name, LocalClusterNodeConfig::new())
     }
 
-    /// Add a member with an explicit [`VmConfig`] (code path, applications,
-    /// process limits). The cluster supplies its Tokio handle and named
-    /// distribution service; any VM-local services already attached remain.
+    /// Add a member with an explicit [`LocalClusterNodeConfig`]. The cluster
+    /// supplies the cookie, EPMD lease, and loopback listener.
     #[must_use]
-    pub fn node_with(mut self, name: impl Into<String>, config: VmConfig) -> Self {
+    pub fn node_with(mut self, name: impl Into<String>, config: LocalClusterNodeConfig) -> Self {
         self.members.push((name.into(), config));
         self
     }
@@ -178,10 +179,10 @@ impl TestClusterConfig {
         }
         let mut names = Vec::with_capacity(self.members.len());
         let mut config = LocalClusterConfig::new(self.cookie);
-        for (given, vm_config) in self.members {
+        for (given, member) in self.members {
             let name = resolve_name(&given)?;
             names.push(name.clone());
-            config = config.node(name, vm_config);
+            config = config.node_with(name, member);
         }
         let inner = LocalCluster::start(config).await?;
         Ok(TestCluster {
@@ -198,12 +199,13 @@ impl Default for TestClusterConfig {
     }
 }
 
-/// A hermetic in-process cluster of independent DREAM VMs for one test.
+/// A hermetic in-process cluster of independent distribution nodes for one
+/// test.
 ///
 /// Construction boots a startup-verified full mesh: every member observes every
 /// other member before [`TestCluster::start`] returns. Each cluster owns its own
-/// VMs and a private EPMD lease on an OS-assigned loopback port, so parallel
-/// (`async: true`) tests never share ports and teardown is automatic on drop.
+/// nodes and a private EPMD lease on an OS-assigned loopback port, so parallel
+/// tests never share ports and teardown is automatic on drop.
 pub struct TestCluster {
     inner: LocalCluster,
     names: Vec<NodeName>,
@@ -252,7 +254,7 @@ impl TestCluster {
         &self.names
     }
 
-    /// Whether the named member currently has a running VM.
+    /// Whether the named member is currently running.
     ///
     /// Returns `false` for an unknown name and for a member killed but not yet
     /// restarted.
@@ -261,11 +263,9 @@ impl TestCluster {
         resolve_name(node).is_ok_and(|name| self.inner.is_member_running(&name))
     }
 
-    /// Run `f` against one member's [`Node`] handle and return its result.
+    /// Run `f` against one member's [`CoreDreamNode`] and return its result.
     ///
-    /// The closure receives the member's host-runtime handle and returns a
-    /// future; all its effects cross the scheduler-owned host-op and query
-    /// channels, so the observation is coherent at slot boundaries. This is the
+    /// The closure receives the member's node and returns a future. This is the
     /// Rust analogue of `Cluster.on(c, :a, fn -> ... end)`: run work in the
     /// context of a member and get the value back.
     ///
@@ -282,7 +282,7 @@ impl TestCluster {
         f: F,
     ) -> Result<R, TestClusterError>
     where
-        F: FnOnce(&'cluster Node) -> Fut,
+        F: FnOnce(&'cluster CoreDreamNode) -> Fut,
         Fut: Future<Output = R>,
     {
         self.require_capability()?;
@@ -292,9 +292,9 @@ impl TestCluster {
 
     /// Take one member down while keeping its identity for a later restart.
     ///
-    /// The member's VM is gracefully stopped, so its peers observe an ordinary
-    /// `nodedown` and its node name is released for a same-identity restart
-    /// (local takeover). The cluster's other members keep running.
+    /// The member is gracefully shut down, so its peers observe an ordinary
+    /// `nodedown` and its node name is released for a same-identity restart.
+    /// The cluster's other members keep running.
     ///
     /// # Errors
     ///
@@ -468,7 +468,7 @@ impl TestCluster {
         self.capability.ok_or(TestClusterError::CapabilityRequired)
     }
 
-    fn running_node(&self, node: &str) -> Result<&Node, TestClusterError> {
+    fn running_node(&self, node: &str) -> Result<&CoreDreamNode, TestClusterError> {
         let name = resolve_name(node)?;
         if !self.names.contains(&name) {
             return Err(TestClusterError::UnknownMember { node: name });
