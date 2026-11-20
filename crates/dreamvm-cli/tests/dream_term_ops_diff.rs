@@ -173,6 +173,34 @@ const PROBE_BODY: &str = r##"
            port_close(P),
            R
        end)),
+    %% ports opened from processes on different schedulers: printing,
+    %% list_to_port, term order (by port number) and ETF all agree
+    Pr("ports_from_many_processes",
+       Try(fun() ->
+           Self = self(),
+           Ports = [begin
+                        spawn(fun() ->
+                            Opened = open_port({spawn_executable, "/bin/cat"}, [binary]),
+                            Self ! {opened, I, Opened},
+                            receive stop -> ok end
+                        end),
+                        receive {opened, I, Port} -> Port end
+                    end || I <- lists:seq(1, 8)],
+           Number = fun(P) ->
+                        "#Port<0." ++ N = erlang:port_to_list(P),
+                        list_to_integer(lists:droplast(N))
+                    end,
+           Result = {[erlang:list_to_port(erlang:port_to_list(P)) || P <- Ports] =:= Ports,
+                     lists:all(fun(P) ->
+                                   lists:flatten(io_lib:format("~p", [P])) =:= erlang:port_to_list(P)
+                               end, Ports),
+                     lists:sort(Ports) =:= lists:sort(fun(A, B) -> Number(A) =< Number(B) end, Ports),
+                     lists:all(fun({A, B}) -> (A < B) =:= (Number(A) < Number(B)) end,
+                               [{A, B} || A <- Ports, B <- Ports]),
+                     [binary_to_term(term_to_binary(P)) || P <- Ports] =:= Ports},
+           [port_close(P) || P <- Ports],
+           Result
+       end)),
     %% a `local` encoding names this node as NIL: pid, port and reference sizes
     Pr("external_size_local_identities",
        Try(fun() ->
