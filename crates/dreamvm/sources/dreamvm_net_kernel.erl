@@ -1,42 +1,20 @@
 %% DREAM net_kernel surrogate.
 %%
-%% OTP's `net_kernel` is a gen_server registered under the name `net_kernel`
-%% that every distributed Erlang node runs.  DREAM owns its own native Rust
-%% distribution layer and withholds `-name`/`-sname` from `init` flags so OTP's
-%% `net_kernel` never starts (it would try to start `prim_inet`-backed TCP
-%% distribution, which DREAM stubs out deliberately -- see B-DIST in daemon_cmd).
+%% OTP's `net_kernel` is the gen_server registered as `net_kernel` that every
+%% distributed node runs. It drives distribution through `inet_tcp_dist` and
+%% `prim_inet` ports. DREAM terminates distribution in Rust (`CoreDreamNode`), so
+%% this module takes `net_kernel`'s place as the `net_kernel` child of OTP's own
+%% `net_sup` (`lib/kernel/src/erl_distribution.erl:98`). The VM routes that one
+%% child start, `net_kernel:start_link/1`, to `start_link/1` below, both for a
+%% `-sname`/`-name` boot and for `net_kernel:start/1,2`; the rest of
+%% `net_kernel` stays OTP code.
 %%
-%% The consequence: pure-OTP code that targets the registered name `net_kernel`
-%% directly -- notably `net_adm:ping/1` -- fails to find it, returns `pang` for
-%% live peers, and violates BEAM compatibility.
-%%
-%% `net_adm:ping(Node)` (OTP `lib/kernel/src/net_adm.erl:101`):
-%%
-%%   ping(Node) when is_atom(Node) ->
-%%       case catch gen:call({net_kernel, Node},
-%%                           '$gen_call',
-%%                           {is_auth, node()},
-%%                           infinity) of
-%%           {ok, yes} -> pong;
-%%           _ ->
-%%               erlang:disconnect_node(Node),
-%%               pang
-%%       end.
-%%
-%% It sends a `gen_server:call`-shaped message `{is_auth, CallerNode}` to the
-%% registered process `net_kernel` on the remote peer and expects the reply
-%% `yes` (`lib/kernel/src/net_kernel.erl:1229`):
-%%
-%%   handle_call({is_auth, _Node}, From, State) ->
-%%       async_reply({reply, yes, State}, From);
-%%
-%% This shim registers under the name `net_kernel` and handles that query plus
-%% the connection and state calls DREAM's native distribution path needs. Other
-%% calls return `{error, unsupported}`; other messages are discarded. The shim
-%% is started as a `KernelProcess`
-%% by the daemon boot path when the node has a name (i.e. runs distributed),
-%% immediately before the dist listener binds, so incoming `is_auth` queries
-%% can be answered as soon as the first peer dials.
+%% Pure-OTP code reaches the registered name directly. Notably
+%% `net_adm:ping/1` (`lib/kernel/src/net_adm.erl:101`) sends `{is_auth, Node}`
+%% as a `gen_server:call` and expects `yes` (`net_kernel.erl:1229`). The
+%% surrogate answers that query plus the connection and state calls the native
+%% distribution path needs. Other calls return `{error, unsupported}`; other
+%% messages are discarded.
 %%
 %% OTP source references:
 %%   `lib/kernel/src/net_adm.erl:101` -- `ping/1`

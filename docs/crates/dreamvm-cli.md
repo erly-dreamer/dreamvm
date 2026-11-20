@@ -114,21 +114,28 @@ drive all CLI execution paths over `CoreVm`:
   `core_daemon` qualifies bare hostnames via `dreamvm_bif_inet::resolver_identity`,
   acquires an embedded or external `EpmdLease` (unless `ERL_DIST_PORT` bypasses
   EPMD), binds `CoreDreamNode` (TCP or mutual/server TLS) and
-  `CoreDistributionRuntime`, registers `dreamvm_net_kernel`, dials configured
-  cluster seed nodes, and executes `.boot` scripts, `start_apps`, `.erlang`, and
-  `-eval`/`-s`/`-run`/`-S` boot actions before entering the steady-state serve
-  loop.
-- Every CLI VM claims the process's OS signals through `dreamvm-os-signal`,
-  so `os:set_signal/2` works. The `erl`-family launchers then install OTP's
-  boot dispositions: SIGTERM, SIGUSR1, and SIGQUIT handled through
-  `erl_signal_server`, SIGCHLD ignored, everything else at its default
-  action. A SIGINT trap stops the serve loop in order, and a second SIGINT
-  exits at once. Until the serve loop starts, a SIGTERM that no
-  `erl_signal_server` receives cancels the boot. `dreamvm daemon` adds its
-  operator signals as traps that act only while the signal is still at
-  `default`: SIGUSR1 writes a live crashdump, SIGUSR2 is logged and ignored,
-  SIGHUP reopens a stderr log file, and a ready daemon without a kernel stops
-  in order on SIGTERM. `sd_notify` sends `READY=1` and `STOPPING=1`.
+  `CoreDistributionRuntime`, dials configured cluster seed nodes, and executes
+  `.boot` scripts, `start_apps`, `.erlang`, and `-eval`/`-s`/`-run`/`-S` boot
+  actions before entering the steady-state serve loop. The kernel environment's
+  `net_ticktime` and `net_tickintensity` are completed as
+  `net_kernel:make_init_opts/1` does. The name stays visible to `kernel_sup`, so
+  OTP's `erl_distribution` builds the real `net_sup` (`erl_epmd`, `auth`,
+  `net_kernel`); its `net_kernel` child is the `dreamvm_net_kernel` surrogate,
+  which attaches to the node already running.
+- Without a node name, `net_kernel:start/1,2` runs OTP's own
+  `erl_distribution:start/1`. The VM routes the `net_sup` child start
+  `{net_kernel, start_link, [Opts]}` to `dreamvm_net_kernel:start_link/1`, which
+  asks the hooks installed by `core_engine` for a bring-up through
+  `dreamvm_internal:start_distribution/6`. `daemon_cmd::dist_bringup` (shared
+  with the named boot) runs on Tokio and answers the waiting `net_sup`, so no
+  scheduler thread blocks. A refused EPMD name, an unusable configuration, or an
+  invalid node name ends in `exit(nodistribution)` with OTP's log text. The
+  child's termination (`net_kernel:stop/0`) closes the node and restores the
+  previous identity.
+- Signal tasks handle graceful `SIGTERM`/`SIGINT` shutdown (`sd_notify`
+  `READY=1` and `STOPPING=1`, plus second-signal forced exit), `SIGUSR1` live
+  crashdump emission, `SIGUSR2` heart ignore, and `SIGHUP` stderr log-file
+  reopen for `logrotate`.
 
 See [On-demand distribution differential](../../crates/dreamvm-cli/tests/dream_net_kernel_start_diff.rs)
 and [Building a mixed Rust and BEAM application](../reference/rust-sdk/assembly.md)
