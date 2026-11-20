@@ -968,6 +968,7 @@ dependencies = [
  "dreamvm-core-actor",
  "dreamvm-core-heap",
  "dreamvm-core-word",
+ "dreamvm-resources",
  "rustix",
 ]
 

@@ -1479,6 +1479,20 @@ impl CallFrom {
     }
 }
 
+/// `{system, From, Request}` from `sys`: the reply handle and the request.
+/// Typed services answer `sys` through this and raw's reply path.
+pub(crate) fn system_request(
+    heap: &mut RegionOwner,
+    node: &Node,
+    msg: RawWord,
+) -> Option<(ReplyTo, EtfTerm)> {
+    let inner = &node.core.inner;
+    let system = inner.atoms.intern("system");
+    let (_, from, request) = call_parts(heap, inner, msg, system, system)?;
+    let request = term_from_heap(heap, inner, request).ok()?;
+    Some((from.into_reply_to(heap, node), request))
+}
+
 fn call_parts(
     heap: &RegionOwner,
     inner: &CoreNodeInner,

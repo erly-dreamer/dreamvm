@@ -1093,3 +1093,44 @@ fn node_destinations_compare_by_what_they_name() {
         [global("db"), global("db"), NodeDest::local_name(atom("db"))].into();
     assert_eq!(set.len(), 2);
 }
+
+// ---------------------------------------------------------------------------
+// A spawn-time link exists before the child runs, as with spawn_link
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_child_that_exits_at_once_still_signals_its_link_parent() {
+    let vm = boot();
+    let node = vm.node();
+    let (tx, rx) = mpsc::channel();
+    let parent = node
+        .spawn_process_blocking(
+            ProcessSpec::thread(move |mut ctx| {
+                ctx.ready();
+                while let Some(delivery) = ctx.recv::<OwnedTerm>() {
+                    if let Delivery::Exit { pid, .. } = delivery {
+                        let _ = tx.send(pid);
+                    }
+                }
+                Ok(())
+            })
+            .trap_exit(true),
+        )
+        .expect("trapping parent");
+    for _ in 0..20 {
+        let (pid_tx, pid_rx) = mpsc::channel();
+        let _ = node.spawn_process_blocking(
+            ProcessSpec::thread(move |ctx| {
+                let _ = pid_tx.send(ctx.self_pid());
+                Err(dreamvm_host_runtime::FiberExit::stop("early"))
+            })
+            .link_to_parent(parent.clone()),
+        );
+        let child = pid_rx.recv_timeout(TIMEOUT).expect("child ran");
+        assert_eq!(
+            rx.recv_timeout(TIMEOUT),
+            Ok(child),
+            "the parent sees the exit"
+        );
+    }
+}

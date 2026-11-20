@@ -3237,6 +3237,28 @@ impl std::fmt::Debug for CoreNode {
     }
 }
 
+/// Links a process being spawned to `parent` before it can run, as
+/// `spawn_link/1` does: the parent's side now, the child's at install from
+/// `PendingSpawn::initial_link`. A parent that is already gone sends the child
+/// `{'EXIT', Parent, noproc}`, as `link/1` to a dead process does; returns
+/// whether the link was made.
+pub(crate) fn link_at_spawn(dir: &PidSlotDirectory, parent: RawWord, child: RawWord) -> bool {
+    use dreamvm_core_actor::SignalEnvelope;
+    if dir.send_signal(parent, SignalEnvelope::Link { from: child }) {
+        return true;
+    }
+    let _ = dir.send_signal(
+        child,
+        SignalEnvelope::Exit {
+            from: parent,
+            reason: DetachedTerm::immediate(RawWord::atom(dir.atom_noproc)),
+            linked: true,
+            direct_kill: false,
+        },
+    );
+    false
+}
+
 impl CoreNode {
     /// Returns the node's [`NodeName`].
     #[inline(always)]
@@ -3518,11 +3540,14 @@ impl CoreNode {
                 (SpawnTarget::RustFiber(Box::new(coro)), 64, 128)
             }
         };
+        let initial_link = spec
+            .initial_link
+            .and_then(|parent| link_at_spawn(dir, parent, raw_pid).then_some(parent));
         dir.shards[sched_id as usize].enqueue_spawn(PendingSpawn {
             pid: raw_pid,
             slot_idx,
             target,
-            initial_link: None,
+            initial_link,
             initial_monitor: None,
             young_cap,
             old_cap,
@@ -3532,28 +3557,6 @@ impl CoreNode {
             },
             group_leader: None,
         });
-
-        if let Some(parent_raw) = spec.initial_link {
-            let _ = dir.send_signal(
-                raw_pid,
-                dreamvm_core_actor::SignalEnvelope::Link { from: parent_raw },
-            );
-            if !dir.send_signal(
-                parent_raw,
-                dreamvm_core_actor::SignalEnvelope::Link { from: raw_pid },
-            ) {
-                let noproc = DetachedTerm::immediate(RawWord::atom(dir.atom_noproc));
-                let _ = dir.send_signal(
-                    raw_pid,
-                    dreamvm_core_actor::SignalEnvelope::Exit {
-                        from: parent_raw,
-                        reason: noproc,
-                        linked: true,
-                        direct_kill: false,
-                    },
-                );
-            }
-        }
 
         Ok(CoreProcessHandle {
             raw_pid,

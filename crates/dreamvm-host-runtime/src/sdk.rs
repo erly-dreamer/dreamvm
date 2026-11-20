@@ -2126,6 +2126,10 @@ pub trait TypedHibernate: TypedGenServer {
 /// Internal message that re-checks an idle typed service for hibernation.
 const TYPED_HIBERNATE_TICK: &str = "$dreamvm_typed_hibernate";
 const TYPED_TIMEOUT_TICK: &str = "$dreamvm_typed_timeout";
+/// The callback module `sys:get_status/1` names for a typed Rust service.
+const NATIVE_SERVICE_MODULE: &str = "dreamvm_native_service";
+/// What `sys` shows of a typed service's Rust state.
+const OPAQUE_STATE: &str = "$opaque";
 
 type DormantState = Box<dyn std::any::Any + Send>;
 
@@ -2177,117 +2181,21 @@ struct TypedGenServerHome<S: TypedGenServer> {
     monitors: crate::process_effects::ServiceMonitors,
     /// The armed receive timeout's tick generation; `0` when none is armed.
     timeout_generation: i64,
-    /// The callback continuation waiting on a same-pid import.
-    pending_import: Option<PendingTypedImport<S>>,
-}
-
-/// A typed callback's same-pid import in flight.
-struct PendingTypedImport<S> {
-    registration: &'static BeamImportRegistration,
-    resume: PendingResume<S>,
-}
-
-enum PendingResume<S> {
-    /// A call's continuation, with the reply route it still holds.
-    Call {
-        reply_to: Option<ReplyTo>,
-        resume: TypedResume<S, Option<CallDispatch<S>>>,
-    },
-    Action(TypedResume<S, TypedAction<S>>),
-}
-
-/// What one callback asked the service to do next.
-struct TurnResult<S> {
-    stop: Option<OwnedTerm>,
-    hibernate: bool,
-    timeout: Option<Duration>,
-    /// `(tag ref id, client, {Tag, Reply})` for a call reply.
-    reply: Option<(Option<u64>, RawWord, DetachedTerm)>,
-    /// An import to run first, with its arguments.
-    import: Option<(PendingTypedImport<S>, Vec<DetachedTermSlab>)>,
-}
-
-impl<S> TurnResult<S> {
-    const fn new() -> Self {
-        Self {
-            stop: None,
-            hibernate: false,
-            timeout: None,
-            reply: None,
-            import: None,
-        }
-    }
-
-    /// Records a cast, info, timeout, or resumed callback's action.
-    fn absorb(&mut self, action: TypedAction<S>) {
-        match action {
-            TypedAction::Continue => {}
-            TypedAction::Hibernate => self.hibernate = true,
-            TypedAction::Timeout { after } => self.timeout = Some(after),
-            TypedAction::Stop { reason, .. } => self.stop = Some(reason),
-            TypedAction::Import(import) => {
-                self.import = Some((
-                    PendingTypedImport {
-                        registration: import.registration,
-                        resume: PendingResume::Action(import.resume),
-                    },
-                    import.arguments,
-                ));
-            }
-        }
-    }
-
-    /// Records a dispatched call; `reply` builds its `{Tag, Reply}` message.
-    fn absorb_call(
-        &mut self,
-        dispatched: CallDispatch<S>,
-        reply_to: Option<ReplyTo>,
-        reply: impl FnOnce(DetachedTermSlab) -> Option<(Option<u64>, RawWord, DetachedTerm)>,
-    ) {
-        self.hibernate = dispatched.hibernate;
-        self.timeout = dispatched.timeout;
-        self.stop = dispatched.stop;
-        self.reply = dispatched.reply.and_then(reply);
-        if let Some(import) = dispatched.import {
-            self.import = Some((
-                PendingTypedImport {
-                    registration: import.registration,
-                    resume: PendingResume::Call {
-                        reply_to,
-                        resume: import.resume,
-                    },
-                },
-                import.arguments,
-            ));
-        }
-    }
-}
-
-/// The local pid word a deferred reply to `to` goes to; `None` off-node.
-fn reply_client(inner: &crate::homes::CoreNodeInner, to: &ReplyTo) -> Option<RawWord> {
-    if to.raw_client.as_pid().is_some() {
-        Some(to.raw_client)
-    } else {
-        erly_pid_to_local_raw_word(&to.client_pid, inner.node_atom.as_str(), inner.creation())
-    }
-}
-
-/// `{Tag, Reply}` on `heap`, detached for sending.
-fn reply_message(heap: &mut RegionOwner, tag: RawWord, reply: RawWord) -> DetachedTerm {
-    ensure_proc_vec_space(&mut heap.young, heap.young_top, 3);
-    let idx = heap.young_top;
-    heap.young[idx] = RawWord::tuple_header(2);
-    heap.young[idx + 1] = tag;
-    heap.young[idx + 2] = reply;
-    heap.young_top = idx + 3;
-    let tup = RawWord::direct(TAG_TUPLE, SPACE_YOUNG, idx);
-    DetachedTerm::from_owner(heap, tup)
+    /// The armed receive timeout, re-armed after a `sys` request.
+    timeout_after: Option<Duration>,
+    /// The linked starter, which `sys:get_status/1` reports as the parent.
+    parent: Option<RawWord>,
+    /// Suspended by `sys:suspend/1`: only `sys` requests are handled.
+    suspended: bool,
+    /// Messages that arrived while suspended, in arrival order.
+    deferred: VecDeque<DetachedTerm>,
 }
 
 impl<S: TypedGenServer> TypedGenServerHome<S> {
     /// Arms the receive timeout: its tick arrives after `after` unless a
     /// message comes first and cancels it.
     fn arm_timeout(&mut self, after: Duration) {
+        self.timeout_after = Some(after);
         self.timeout_generation = self.timeout_generation.wrapping_add(1).max(1);
         let inner = &self.node.core.inner;
         if let Ok(tick) = dreamvm_nif::core_codec::encode_to_detached_slab(
@@ -2301,6 +2209,145 @@ impl<S: TypedGenServer> TypedGenServerHome<S> {
                 tick,
                 false,
             );
+        }
+    }
+
+    /// `sys:handle_system_msg/6` for a typed service (`sys.erl` `do_cmd`). The
+    /// callback module is `dreamvm_native_service` and its state is opaque.
+    fn system(
+        &mut self,
+        from: crate::raw_gen_server::ReplyTo,
+        request: crate::raw_gen_server::EtfTerm,
+    ) -> ServiceTurnStep {
+        use crate::raw_gen_server::{EtfTerm, SystemMessage};
+        let atom = |name: &str| EtfTerm::Atom(Atom::known(name));
+        let reply = match erly_node_substrate::classify_system_message(request.clone()) {
+            SystemMessage::Suspend => {
+                self.suspended = true;
+                atom("ok")
+            }
+            SystemMessage::Resume => {
+                self.suspended = false;
+                atom("ok")
+            }
+            SystemMessage::GetStatus => self.sys_status(),
+            SystemMessage::GetState => EtfTerm::Tuple(vec![atom("ok"), atom(OPAQUE_STATE)]),
+            // A BEAM fun cannot see or rebuild Rust state.
+            SystemMessage::ReplaceState(_) => EtfTerm::Tuple(vec![
+                atom("error"),
+                EtfTerm::Tuple(vec![
+                    atom("callback_failed"),
+                    EtfTerm::Tuple(vec![
+                        atom(NATIVE_SERVICE_MODULE),
+                        atom("system_replace_state"),
+                    ]),
+                    EtfTerm::Tuple(vec![atom("error"), atom("notsup")]),
+                ]),
+            ]),
+            // Rust code is not upgraded in place; the state carries over.
+            SystemMessage::ChangeCode { .. } if self.suspended => atom("ok"),
+            SystemMessage::Debug(_) => atom("unknown_debug"),
+            SystemMessage::Terminate { reason } => {
+                let _ = from.reply(atom("ok"));
+                return self.sys_terminate(&reason);
+            }
+            _ => EtfTerm::Tuple(vec![
+                atom("error"),
+                EtfTerm::Tuple(vec![atom("unknown_system_msg"), request]),
+            ]),
+        };
+        let _ = from.reply(reply);
+        // `system_continue` re-enters the loop with the same timeout.
+        if !self.suspended
+            && let Some(after) = self.timeout_after
+        {
+            self.arm_timeout(after);
+        }
+        ServiceTurnStep::YieldMore
+    }
+
+    /// `{status, Pid, {module, Mod}, [PDict, SysState, Parent, Debug, Misc]}`
+    /// (`sys.erl` `get_status/5`).
+    fn sys_status(&self) -> crate::raw_gen_server::EtfTerm {
+        use crate::raw_gen_server::EtfTerm;
+        let inner = &self.node.core.inner;
+        let atom = |name: &str| EtfTerm::Atom(Atom::known(name));
+        let parent = self.parent.map_or_else(
+            || atom("undefined"),
+            |pid| EtfTerm::Pid(inner.raw_to_erly_pid(pid)),
+        );
+        let list = |elements: Vec<EtfTerm>| EtfTerm::List {
+            elements,
+            tail: Box::new(EtfTerm::Nil),
+        };
+        // What `proc_lib` records for a `gen_server`: its initial call and
+        // ancestors. The service home does not see the actor's own dictionary.
+        let ancestors = self
+            .parent
+            .map(|pid| EtfTerm::Pid(inner.raw_to_erly_pid(pid)))
+            .into_iter()
+            .collect::<Vec<_>>();
+        let initial_call = EtfTerm::Tuple(vec![
+            atom(NATIVE_SERVICE_MODULE),
+            atom("init"),
+            EtfTerm::SmallInteger(1),
+        ]);
+        let pdict = list(vec![
+            EtfTerm::Tuple(vec![atom("$initial_call"), initial_call]),
+            EtfTerm::Tuple(vec![
+                atom("$ancestors"),
+                if ancestors.is_empty() {
+                    EtfTerm::Nil
+                } else {
+                    list(ancestors)
+                },
+            ]),
+        ]);
+        EtfTerm::Tuple(vec![
+            atom("status"),
+            EtfTerm::Pid(inner.raw_to_erly_pid(self.raw_pid)),
+            EtfTerm::Tuple(vec![atom("module"), atom(NATIVE_SERVICE_MODULE)]),
+            EtfTerm::List {
+                elements: vec![
+                    pdict,
+                    atom(if self.suspended {
+                        "suspended"
+                    } else {
+                        "running"
+                    }),
+                    parent,
+                    EtfTerm::Nil,
+                    atom(OPAQUE_STATE),
+                ],
+                tail: Box::new(EtfTerm::Nil),
+            },
+        ])
+    }
+
+    /// `sys:terminate/2`: `terminate` runs, then the service exits with `reason`.
+    fn sys_terminate(&mut self, reason: &crate::raw_gen_server::EtfTerm) -> ServiceTurnStep {
+        let inner = Arc::clone(&self.node.core.inner);
+        let reason = crate::raw_gen_server::owned_term(&inner, reason);
+        if let Ok(Some(service)) = self.take_service() {
+            let mut ctx = ServiceContext {
+                self_pid: self.self_pid.clone(),
+                raw_pid: self.raw_pid,
+                owner: &self.owner,
+                node: &self.node,
+                monitors: &self.monitors,
+                current_from: None,
+            };
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                service.terminate(reason.clone(), &mut ctx);
+            }));
+        }
+        if reason.as_atom().is_some_and(|a| a.as_str() == "normal") {
+            ServiceTurnStep::stop_atom(ATOM_NORMAL)
+        } else {
+            match inner.encode_detached(&reason) {
+                Ok(reason) => ServiceTurnStep::Stop { reason },
+                Err(_) => ServiceTurnStep::stop_atom(inner.atoms.intern("system_limit")),
+            }
         }
     }
 
@@ -2324,11 +2371,13 @@ impl<S: TypedGenServer> TypedGenServerHome<S> {
                 let fired = generation == self.timeout_generation && generation != 0;
                 if fired {
                     self.timeout_generation = 0;
+                    self.timeout_after = None;
                 }
                 Some(fired)
             }
             None => {
                 self.timeout_generation = 0;
+                self.timeout_after = None;
                 None
             }
         }
@@ -2446,9 +2495,10 @@ impl<S: TypedGenServer> Drop for TypedGenServerHome<S> {
     }
 }
 
-impl<S: TypedGenServer> ServiceHomeObj for TypedGenServerHome<S> {
-    #[allow(clippy::too_many_lines)]
-    fn step_message(
+impl<S: TypedGenServer> TypedGenServerHome<S> {
+    /// One message, with [`ServiceHomeObj::step_message`]'s arguments.
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+    fn step_one(
         &mut self,
         self_pid: RawWord,
         msg: RawWord,
@@ -2460,6 +2510,16 @@ impl<S: TypedGenServer> ServiceHomeObj for TypedGenServerHome<S> {
     ) -> ServiceTurnStep {
         self.monitors.forget_down(heap, msg);
         if self.idle_tick(msg) {
+            return ServiceTurnStep::YieldMore;
+        }
+        if msg.tag() == TAG_TUPLE
+            && let Some((from, request)) =
+                crate::raw_gen_server::system_request(heap, &self.node, msg)
+        {
+            return self.system(from, request);
+        }
+        if self.suspended {
+            self.deferred.push_back(DetachedTerm::from_owner(heap, msg));
             return ServiceTurnStep::YieldMore;
         }
         let timed_out = match self.timeout_tick(heap, msg) {
@@ -2830,6 +2890,46 @@ impl<S: TypedGenServer> TypedGenServerHome<S> {
             }
             ServiceTurnStep::YieldMore
         }
+    }
+}
+
+impl<S: TypedGenServer> ServiceHomeObj for TypedGenServerHome<S> {
+    fn step_message(
+        &mut self,
+        self_pid: RawWord,
+        msg: RawWord,
+        atom_gen_call: u32,
+        atom_gen_cast: u32,
+        heap: &mut RegionOwner,
+        outbound: &mut Vec<(RawWord, DetachedTerm)>,
+        alias_outbound: &mut Vec<(u64, DetachedTerm)>,
+    ) -> ServiceTurnStep {
+        let mut step = self.step_one(
+            self_pid,
+            msg,
+            atom_gen_call,
+            atom_gen_cast,
+            heap,
+            outbound,
+            alias_outbound,
+        );
+        // After `sys:resume`, messages that arrived while suspended run in order.
+        while matches!(step, ServiceTurnStep::YieldMore) && !self.suspended {
+            let Some(deferred) = self.deferred.pop_front() else {
+                break;
+            };
+            let deferred = deferred.materialize_into(heap);
+            step = self.step_one(
+                self_pid,
+                deferred,
+                atom_gen_call,
+                atom_gen_cast,
+                heap,
+                outbound,
+                alias_outbound,
+            );
+        }
+        step
     }
 }
 
@@ -3234,6 +3334,7 @@ where
     S: TypedGenServer,
     F: FnOnce(&mut ServiceInitContext<'_>) -> Result<S, SpawnError>,
 {
+    let parent = placement.link;
     spawn_service_home(node, placement, |seat| {
         let mut init_ctx = ServiceInitContext {
             self_pid: seat.self_pid.clone(),
@@ -3253,7 +3354,10 @@ where
             node: node.clone(),
             monitors: crate::process_effects::ServiceMonitors::default(),
             timeout_generation: 0,
-            pending_import: None,
+            timeout_after: None,
+            parent,
+            suspended: false,
+            deferred: VecDeque::new(),
         };
         home.arm_hibernate_check();
         Ok(Box::new(home))
@@ -3338,6 +3442,9 @@ where
         }
     };
 
+    let initial_link = initial_link.and_then(|parent| {
+        crate::core_host::homes::link_at_spawn(&inner.dir, parent, raw_pid).then_some(parent)
+    });
     inner.dir.shards[sched_id as usize].enqueue_spawn(dreamvm_core_actor::PendingSpawn {
         pid: raw_pid,
         slot_idx,

@@ -183,6 +183,14 @@ ready. The spawn call returns after the factory returns its state; a factory
 that fails or panics returns `SpawnError::InitFailed` or
 `SpawnError::FactoryPanicked` to the spawner.
 
+Typed services answer `sys` as an OTP `gen_server` does. `sys:suspend/1`
+holds ordinary messages until `sys:resume/1`, which handles them in arrival
+order; `sys:terminate/2` replies `ok`, runs `terminate`, and exits. The callback
+module `sys:get_status/1` reports is `dreamvm_native_service`, and the Rust
+state shows as `'$opaque'`, which is also what `sys:get_state/1` returns.
+`sys:replace_state/2` fails, because a BEAM fun cannot rebuild Rust state, and
+`sys` debug requests answer `unknown_debug`.
+
 Use the raw `gen_server` API in `dreamvm_native::process::raw` instead when
 callbacks should see arbitrary Erlang terms rather than typed values. It
 implements OTP's callback, timeout, `{continue, Term}`, and `sys` message

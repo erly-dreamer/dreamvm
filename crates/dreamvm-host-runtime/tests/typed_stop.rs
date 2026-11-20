@@ -312,3 +312,127 @@ fn a_panicking_typed_call_fails_a_stock_gen_server_call_like_an_otp_crash() {
     );
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
+
+// ---------------------------------------------------------------------------
+// `sys` requests reach a typed service as they reach a gen_server
+// ---------------------------------------------------------------------------
+
+/// Counts casts and replies with the count.
+struct Tally {
+    count: i64,
+}
+
+/// `count`: the number of casts handled so far.
+struct Count;
+
+impl BeamEncode for Count {
+    fn encode_beam<S: TermSink>(&self, sink: &mut S) -> Result<RawWord, CoreEncodeError> {
+        atom("count").encode_beam(sink)
+    }
+}
+
+impl<'a> BeamDecode<'a> for Count {
+    fn decode_beam<'turn>(
+        dec: &TurnDecoder<'a, 'turn>,
+        word: dreamvm_core_word::BrandWord<'turn>,
+    ) -> Result<Self, CoreDecodeError> {
+        match Atom::decode_beam(dec, word)? {
+            name if name.as_str() == "count" => Ok(Self),
+            _ => Err(CoreDecodeError::WrongType {
+                expected: "count",
+                actual: "atom",
+            }),
+        }
+    }
+}
+
+impl Request for Count {
+    type Reply = i64;
+}
+
+impl TypedGenServer for Tally {
+    type Calls = Count;
+    type Cast = Atom;
+    type Info = NoMessage;
+
+    fn handle_cast(
+        &mut self,
+        _cast: Atom,
+        _context: &mut ServiceContext<'_>,
+    ) -> dreamvm_host_runtime::TypedAction<Self> {
+        self.count += 1;
+        dreamvm_host_runtime::TypedAction::Continue
+    }
+}
+
+impl HandleCall<Count> for Tally {
+    fn handle_call(&mut self, _: Count, _: &mut ServiceContext<'_>) -> TypedCallReply<i64, Self> {
+        TypedCallReply::Reply(self.count)
+    }
+}
+
+fn sys<R: for<'a> BeamDecode<'a>>(
+    node: &dreamvm_host_runtime::Node,
+    function: &str,
+    args: &[OwnedTerm],
+) -> R {
+    node.eval_blocking("sys", function, args, Duration::from_secs(10))
+        .unwrap_or_else(|e| panic!("sys:{function} answers: {e}"))
+}
+
+#[test]
+fn typed_services_answer_sys_like_a_gen_server() {
+    let vm = boot();
+    let node = vm.node();
+    let service = node
+        .spawn_service_blocking(ServiceSpec::typed(|| Tally { count: 0 }).named("tally"))
+        .expect("typed service starts");
+    let name = OwnedTerm::from_atom(atom("tally"));
+
+    let ok: Atom = sys(node, "suspend", std::slice::from_ref(&name));
+    assert_eq!(ok, atom("ok"));
+    // While suspended, ordinary messages wait (sys.erl suspend_loop).
+    service.cast_blocking(atom("bump")).expect("cast");
+    let status: (Atom, Pid, (Atom, Atom), Vec<OwnedTerm>) =
+        sys(node, "get_status", std::slice::from_ref(&name));
+    assert_eq!(status.0, atom("status"));
+    assert_eq!(&status.1, service.pid());
+    assert_eq!(status.2, (atom("module"), atom("dreamvm_native_service")));
+    let [pdict, sys_state, parent, debug, misc] =
+        <[OwnedTerm; 5]>::try_from(status.3).expect("[PDict, SysState, Parent, Debug, Misc]");
+    assert!(!pdict.decode::<Vec<OwnedTerm>>().expect("PDict").is_empty());
+    assert_eq!(
+        [sys_state, parent, misc].map(|term| term.as_atom()),
+        [
+            Some(atom("suspended")),
+            Some(atom("undefined")),
+            Some(atom("$opaque"))
+        ]
+    );
+    assert!(debug.decode::<Vec<OwnedTerm>>().expect("Debug").is_empty());
+    let state: Atom = sys(node, "get_state", std::slice::from_ref(&name));
+    assert_eq!(state, atom("$opaque"));
+
+    let ok: Atom = sys(node, "resume", std::slice::from_ref(&name));
+    assert_eq!(ok, atom("ok"));
+    assert_eq!(
+        service
+            .call_blocking(Count, Duration::from_secs(5))
+            .expect("call"),
+        1
+    );
+
+    let ok: Atom = sys(
+        node,
+        "terminate",
+        &[name, OwnedTerm::from_atom(atom("normal"))],
+    );
+    assert_eq!(ok, atom("ok"));
+    // The reply precedes the exit (sys.erl handle_system_msg); a call after it
+    // sees the service down.
+    assert!(matches!(
+        service.call_blocking(Count, Duration::from_secs(5)),
+        Err(dreamvm_host_runtime::CallError::ServerDown(_))
+    ));
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+}

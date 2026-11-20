@@ -114,7 +114,11 @@ fn a_raw_gen_server_runs_hibernates_and_refuses_beam_imports_without_beam() {
     assert_eq!(ask("ping"), atom("pong"));
     assert_eq!(ask("nap"), atom("zzz"));
     assert_eq!(ask("ping"), atom("pong"));
-    assert_eq!(RESUMES.load(Ordering::SeqCst), 1, "the nap's state came back");
+    assert_eq!(
+        RESUMES.load(Ordering::SeqCst),
+        1,
+        "the nap's state came back"
+    );
     assert_eq!(ask("import"), atom("unavailable"));
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
