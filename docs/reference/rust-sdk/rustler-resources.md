@@ -243,7 +243,10 @@ running.
 
 Rustler's environment-taking `destructor` callback is supported. It runs once
 on a scheduler after the final Rust/BEAM owner releases the resource, immediately
-before ordinary Rust `Drop`:
+before ordinary Rust `Drop`. Every place that holds the resource term is an
+owner: a process heap, a message waiting in a mailbox, an ETS row, a
+`persistent_term` value, and a Rust `ResourceArc`. When garbage collection or a
+process exit drops the last one, the destructor follows, as on OTP:
 
 ```rust
 struct Session {
@@ -333,6 +336,9 @@ fn stop_watching(
 # rustler::init!("Elixir.DocExample");
 # fn main() {}
 ```
+
+A resource that is being destroyed receives no `down` callback: once its last
+owner is gone, its destructor removes its monitors instead, as OTP does.
 
 Each successful `monitor` call returns a distinct, copyable token, even for the
 same resource and target. Copying or dropping the token does not remove the

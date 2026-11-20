@@ -58,6 +58,8 @@ defmodule PortedNif.Native do
   def scheduler_thread_dirty_child(), do: :erlang.nif_error(:nif_not_loaded)
   def rustler_logger_emit(_value), do: :erlang.nif_error(:nif_not_loaded)
   def resource_destructor_new(_receiver), do: :erlang.nif_error(:nif_not_loaded)
+  def gc_counted_new(), do: :erlang.nif_error(:nif_not_loaded)
+  def gc_counted_destroyed(), do: :erlang.nif_error(:nif_not_loaded)
 
   def watched_buffer_open(_receiver, _target, _initial, _bytes),
     do: :erlang.nif_error(:nif_not_loaded)

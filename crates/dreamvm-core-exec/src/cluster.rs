@@ -1130,6 +1130,20 @@ fn eval_send_exit_signal_bif(
     }
 }
 
+/// Runs pending resource finalizers through the host's hook (which also runs native
+/// destructor callbacks), or directly when no host hooks are installed.
+fn drain_resource_finalizers(
+    dir: &PidSlotDirectory,
+    resources: &dreamvm_core_heap::cold_resources::SharedColdResourceTable,
+) {
+    dreamvm_core_bif::scheduler_thread::with_scheduler_thread(|| match dir.subsystems() {
+        Some(subs) => subs.drain_resource_finalizers(resources),
+        None => {
+            let _ = resources.drain_finalizers();
+        }
+    });
+}
+
 fn fold_self_alias_signal(
     env: &mut InterpTurnEnv<'_, '_>,
     kept: &mut Vec<KernelTurnEvent>,
@@ -9504,10 +9518,7 @@ impl MultiSchedulerPool {
                         }
 
                         if shard.code_server.resources.pending_count() > 0 {
-                            let _ =
-                                dreamvm_core_bif::scheduler_thread::with_scheduler_thread(|| {
-                                    shard.code_server.resources.drain_finalizers()
-                                });
+                            drain_resource_finalizers(&dir_c, &shard.code_server.resources);
                         }
 
                         let now_ms = dir_c.current_clock_ms();
@@ -9575,10 +9586,7 @@ impl MultiSchedulerPool {
                         }
 
                         if shard.code_server.resources.pending_count() > 0 {
-                            let _ =
-                                dreamvm_core_bif::scheduler_thread::with_scheduler_thread(|| {
-                                    shard.code_server.resources.drain_finalizers()
-                                });
+                            drain_resource_finalizers(&dir_c, &shard.code_server.resources);
                         }
 
                         let now_ms = dir_c.current_clock_ms();

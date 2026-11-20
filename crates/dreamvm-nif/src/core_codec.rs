@@ -42,7 +42,7 @@ use dreamvm_core_heap::bigint::{
 use dreamvm_core_heap::binary::{BinView, ON_HEAP_BIN_LIMIT, alloc_binary_raw, read_binary};
 use dreamvm_core_heap::cold_resources::{
     ColdHandleId, ColdRef, ColdResourceTable, SharedColdResourceTable, alloc_cold_handle_in_heap,
-    alloc_untracked_cold_handle_in_heap,
+    alloc_untracked_cold_handle_in_heap, decode_cold_handle,
 };
 use dreamvm_core_heap::compare::beam_eq_exact_in_heap;
 use dreamvm_core_heap::flatmap::{MAX_FLATMAP_ARITY, alloc_flatmap_pairs_raw, find_atom_key_fast};
@@ -723,6 +723,14 @@ impl<'a, 'turn> TurnDecoder<'a, 'turn> {
     #[must_use]
     pub const fn scratch(&self) -> &'a TurnByteScratch {
         self.scratch
+    }
+
+    /// The shared cold table this decoder resolves handles through, if any.
+    fn shared_cold_table(&self) -> Option<&'a SharedColdResourceTable> {
+        match self.resources {
+            ColdTableRef::Shared(table) => Some(table),
+            _ => self.resources_arc.map(Arc::as_ref),
+        }
     }
 
     /// Return the configured cold resource table view.
@@ -2977,9 +2985,12 @@ fn remap_node_slot(
     Ok(to.intern(&name, creation))
 }
 
+/// Copies `root` out of a read-only view into a self-contained slab. A `TurnRead` carries no
+/// custody, so the slab takes custody of each live cold handle from `cold_table`.
 fn copy_turn_read_to_slab(
     read: &TurnRead<'_, '_>,
     root: RawWord,
+    cold_table: Option<&SharedColdResourceTable>,
     mut remap: Option<&mut dyn TermRemap>,
 ) -> Result<DetachedTermSlab, CoreEncodeError> {
     let mut owner = RegionOwner::with_capacity(32, 8);
@@ -3035,6 +3046,11 @@ fn copy_turn_read_to_slab(
             let obj = src_slice
                 .get(idx..idx + layout.total_words)
                 .ok_or(CoreEncodeError::SystemLimit)?;
+            if let Some(table) = cold_table
+                && let Some(cold) = decode_cold_handle(obj).and_then(|id| table.custody(id))
+            {
+                owner.cold.insert(cold);
+            }
             ensure_proc_vec_space(&mut owner.young, owner.young_top, layout.total_words);
             let dst = owner.young_top;
             owner.young[dst..dst + layout.total_words].copy_from_slice(obj);
@@ -3198,7 +3214,12 @@ impl BeamEncode for OwnedTerm {
                 atoms,
                 nodes,
             };
-            copy_turn_read_to_slab(read, root.raw(), Some(&mut remap))
+            copy_turn_read_to_slab(
+                read,
+                root.raw(),
+                self.inner.resources.as_deref(),
+                Some(&mut remap),
+            )
         })?;
         sink.write_detached_slab(&remapped)
     }
@@ -3231,7 +3252,8 @@ impl<'a> BeamDecode<'a> for OwnedTerm {
                 let mut remap = DecodeRemap { atoms: None, nodes };
                 let remap = (nodes.is_some()).then_some(&mut remap as &mut dyn TermRemap);
                 (
-                    copy_turn_read_to_slab(dec.read, word.raw(), remap).map_err(system_limit)?,
+                    copy_turn_read_to_slab(dec.read, word.raw(), dec.shared_cold_table(), remap)
+                        .map_err(system_limit)?,
                     Arc::clone(atoms),
                     false,
                 )
@@ -3242,8 +3264,13 @@ impl<'a> BeamDecode<'a> for OwnedTerm {
                     atoms: Some((dec.atoms, &own)),
                     nodes,
                 };
-                let slab = copy_turn_read_to_slab(dec.read, word.raw(), Some(&mut remap))
-                    .map_err(system_limit)?;
+                let slab = copy_turn_read_to_slab(
+                    dec.read,
+                    word.raw(),
+                    dec.shared_cold_table(),
+                    Some(&mut remap),
+                )
+                .map_err(system_limit)?;
                 (slab, own, true)
             }
         };

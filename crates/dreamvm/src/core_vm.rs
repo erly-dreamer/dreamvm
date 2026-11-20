@@ -2424,6 +2424,18 @@ impl dreamvm_core_actor::CoreSubsystemHooks for CoreVmSubsystems {
         self.port_host.deliver_port_notices(notices);
     }
 
+    fn drain_resource_finalizers(
+        &self,
+        table: &dreamvm_core_heap::cold_resources::SharedColdResourceTable,
+    ) {
+        // The Rustler domain drains the same table, then runs the destructor callbacks the
+        // finalized holders queued.
+        if let Some(lease) = &self.rustler_lease {
+            lease.drain_finalizers(usize::MAX);
+        }
+        let _ = table.drain_finalizers();
+    }
+
     fn on_actor_exit(&self, dead_pid: RawWord, reason_atom: u32, reason: &DetachedTerm) {
         let _ = self.ets_registry.notify_owner_exit(dead_pid);
         let _ = self.file_registry.on_process_exit(dead_pid);

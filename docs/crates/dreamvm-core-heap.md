@@ -60,9 +60,25 @@ zero-AST streaming External Term Format (`etf_wire`) wire encoding and decoding.
 - **Cold resources and `SPACE_DETACHED` ETS (`cold_resources`, `ets`, `ets_full`).**
   `ColdResourceTable` and `SharedColdResourceTable` manage generational
   `HDR_COLD_HANDLE` slots for `ResourceArc<T>` (`KeepGuard` deferred
-  finalization), `ResourceMonitor` notifications, and magic-reference payloads,
+  finalization), `ResourceMonitor` registrations, and magic-reference payloads,
   with `catch_unwind`-contained `PendingFinalizerQueue` and call-scoped
-  `BytePinSlab`. `ets` provides a 16-shard `ShardedEtsSet`, and `ets_full`
+  `BytePinSlab`.
+- **Cold-handle custody (`cold_resources`, `region`, `ets_full`, `etf_wire`).**
+  A shared-table slot lives while some `ColdRef` names it; the slot keeps only a
+  `Weak`, and the last `ColdRef` drop retires it and queues its destructor for a
+  scheduler to drain (OTP `nif_resource_dtor_prologue`). Each `RegionOwner`
+  owns a `ColdCustodyTable` (reached through `HeapMut::cold`) with one carrier
+  per handle, marked, promoted, and swept by minor and full GC with the
+  off-heap binary rules, and dropped with the heap. `alloc_cold_handle_in_heap`
+  registers the carrier; `alloc_untracked_cold_handle_in_heap` is only for
+  unshared tables that retire explicitly. `copy_term_from`, `DetachedRow`
+  (ETS rows and `persistent_term` snapshots, `cold_refs`), `DetachedEtfSlab`,
+  and a table `ResourceArc` carry custody. ETF decode resolves an encoded cold
+  handle through `EtfContext::cold_table` only while the slot generation is
+  alive and yields a plain reference otherwise (`erts_magic_ref_lookup_bin`).
+  An explicit `retire_handle` followed by the last custody drop retires once.
+  A finalized resource's monitors are returned as `demonitored`, not fired.
+- **ETS engines.** `ets` provides a 16-shard `ShardedEtsSet`, and `ets_full`
   implements all four OTP table modes (`Set`, `OrderedSet`, `Bag`,
   `DuplicateBag`) in `SPACE_DETACHED` `DetachedRow` slabs with `update_element`,
   `update_counter`, key-bound `OrderedSet` continuations, and the
@@ -114,3 +130,6 @@ Synchronous and sans-I/O.
   OTP 29 total/arithmetic term ordering differentials against `erl`.
 - `tests/cold_resources_and_ets_otp29.rs`: `ColdResourceTable`, 4-mode ETS,
   `update_counter`, and `DirectMatchSpec` differential parity against OTP 29.
+- `tests/cold_custody.rs`: last-custody retirement, explicit retire then custody
+  drop retiring once, minor/promotion/full GC sweeps, heap drop, heap-to-heap,
+  detached-row and read-back carriers, and Rust-holder identity.

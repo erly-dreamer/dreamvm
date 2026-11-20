@@ -407,6 +407,12 @@ impl CoreResourceDomain {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         for entry in fired {
+            // OTP's `erts_fire_nif_monitor` (`erl_nif.c`) runs `down` only while the resource's
+            // reference count is above zero; a resource whose last term and holder are gone is
+            // dying, and its destructor deletes the monitor instead.
+            if !self.table.is_live(entry.monitor.handle) {
+                continue;
+            }
             if let Some(holder) = entry.weak_holder.upgrade() {
                 queue.push_back(PendingCoreResourceCallback::Down {
                     holder,

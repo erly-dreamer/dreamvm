@@ -338,6 +338,9 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     // `dreamvm:resource_info` observability BIFs so the native dispatch route is
     // exercised end to end (ADR 0025).
     "nif_resource_fixture",
+    // Processes that allocate atomics and counters arrays and exit, for the
+    // cold-handle leak bound. Source: sources/cold_handle_churn.erl. OTP 29.0.5.
+    "cold_handle_churn",
     // on_load execution fixtures.
     "on_load_ok",
     "on_load_fail",

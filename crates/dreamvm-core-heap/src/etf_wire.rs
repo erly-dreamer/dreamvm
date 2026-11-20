@@ -2529,7 +2529,6 @@ impl HeapRollbackCheckpoint {
 ///
 /// `cold_table` is this VM's resource table: an encoded cold handle decodes to the handle while
 /// the table keeps it alive, and to a plain reference otherwise (see `local_ref_words`).
-#[allow(clippy::too_many_arguments)]
 pub fn decode_etf_v131_to_heap(
     bytes: &[u8],
     heap: &mut HeapMut<'_>,

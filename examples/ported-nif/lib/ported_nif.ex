@@ -1002,6 +1002,120 @@ defmodule PortedNif do
   end
 
   @doc false
+  # A resource lives while any term names it: a process heap, a message in a
+  # receiver's queue, an ETS row, or a persistent_term value. When the last one
+  # lets go its destructor runs once. Each step allocates in a helper function so
+  # no stale register or stack slot of the caller keeps the resource.
+  def rustler_resource_gc_probe do
+    base = Native.gc_counted_destroyed()
+
+    :ok = drop_gc_counted()
+    true = :erlang.garbage_collect()
+    gc = released_once?(base + 1)
+
+    caller = self()
+
+    receiver =
+      spawn(fn ->
+        receive do
+          :go ->
+            receive do
+              {:gc_counted, _resource} -> :ok
+            end
+
+            true = :erlang.garbage_collect()
+            send(caller, :gc_counted_received)
+
+            receive do
+              :stop -> :ok
+            end
+        end
+      end)
+
+    :ok = send_gc_counted(receiver)
+    true = :erlang.garbage_collect()
+    message_kept = kept?(base + 1)
+    send(receiver, :go)
+
+    receive do
+      :gc_counted_received -> :ok
+    after
+      5_000 -> raise "gc_counted receiver did not report"
+    end
+
+    message = {message_kept, released_once?(base + 2)}
+    send(receiver, :stop)
+
+    table = :ets.new(:ported_nif_gc_counted, [:set, :public])
+    :ok = insert_gc_counted(table)
+    true = :erlang.garbage_collect()
+    ets_kept = kept?(base + 2)
+    true = :ets.delete(table, :resource)
+    ets = {ets_kept, released_once?(base + 3)}
+    true = :ets.delete(table)
+
+    :ok = put_gc_counted()
+    true = :erlang.garbage_collect()
+    persistent_kept = kept?(base + 3)
+    true = :persistent_term.erase({__MODULE__, :gc_counted})
+    persistent_term = {persistent_kept, released_once?(base + 4)}
+
+    outcome = {:resource_gc, gc, message, ets, persistent_term}
+    expected = {:resource_gc, true, {true, true}, {true, true}, {true, true}}
+    ^expected = outcome
+    outcome
+  end
+
+  defp drop_gc_counted do
+    _ = Native.gc_counted_new()
+    :ok
+  end
+
+  defp send_gc_counted(pid) do
+    send(pid, {:gc_counted, Native.gc_counted_new()})
+    :ok
+  end
+
+  defp insert_gc_counted(table) do
+    true = :ets.insert(table, {:resource, Native.gc_counted_new()})
+    :ok
+  end
+
+  defp put_gc_counted do
+    :persistent_term.put({__MODULE__, :gc_counted}, Native.gc_counted_new())
+  end
+
+  # Destructors run asynchronously after the last reference goes, so a held
+  # resource is checked after a settling delay: the count must not move.
+  defp kept?(destroyed_so_far) do
+    Process.sleep(100)
+    Native.gc_counted_destroyed() == destroyed_so_far
+  end
+
+  defp released_once?(expected) do
+    if await_gc_counted(expected, System.monotonic_time(:millisecond) + 5_000) do
+      Process.sleep(50)
+      Native.gc_counted_destroyed() == expected
+    else
+      false
+    end
+  end
+
+  defp await_gc_counted(expected, deadline) do
+    cond do
+      Native.gc_counted_destroyed() >= expected ->
+        true
+
+      System.monotonic_time(:millisecond) > deadline ->
+        false
+
+      true ->
+        Process.sleep(5)
+        await_gc_counted(expected, deadline)
+    end
+  end
+
+  @doc false
   def rustler_stateful_resource_probe do
     caller = self()
 

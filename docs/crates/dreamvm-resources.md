@@ -349,6 +349,10 @@ The system allocation is not traced as part of a process heap. The term GC only
 owns a `ResourceRef`; dropping the last reference releases the Rust allocation.
 This makes resource ownership independent of moving process arenas while still
 letting BEAM garbage collection determine the natural lifetime of a handle.
+`alloc_in_shared_cold_table` returns the slot's `ColdRef` custody: the slot lives
+while a process heap, message slab, ETS row, `persistent_term` value, or
+`ColdResourceArc<T>` names it, and the last release retires it and queues the
+finalizer (see `dreamvm-core-heap`, cold-handle custody).
 
 `ResourceError::Poisoned` is a defined dead-resource state. If a callback
 panics while holding the value lock, later access is refused and `is_closed`

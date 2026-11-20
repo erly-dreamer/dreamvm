@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize,
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
-use dreamvm_core_heap::cold_resources::{ColdRef, cold_handle_key};
+use dreamvm_core_heap::cold_resources::{ColdRef, SharedColdResourceTable, cold_handle_key};
 use dreamvm_core_heap::region::ensure_proc_vec_space;
 use dreamvm_core_heap::{
     OriginAlloc, ProcWordVec, Processes, RegionOwner, TrackedBinBox, decode_header_layout,
@@ -1576,6 +1576,12 @@ pub trait CoreSubsystemHooks: Send + Sync {
     fn deliver_port_notices(&self, notices: Vec<PortNotice>) {}
 
     fn on_actor_exit(&self, dead_pid: RawWord, reason_atom: u32, reason: &DetachedTerm) {}
+
+    /// Runs the VM resource table's pending finalizers on a scheduler thread. A host with
+    /// native resource callbacks (Rustler destructors) also runs those here.
+    fn drain_resource_finalizers(&self, table: &SharedColdResourceTable) {
+        let _ = table.drain_finalizers();
+    }
 
     /// `erlang:open_port/2` / `erts_internal:open_port/2`.
     fn open_port(

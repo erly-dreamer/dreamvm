@@ -50,6 +50,8 @@ static LOAD_PROCESS_ENV_OK: AtomicBool = AtomicBool::new(false);
 // 0 = callback not called, 1 = scheduler context, 2 = unmanaged context.
 // A boolean could not distinguish an omitted callback from a false result.
 static LOAD_THREAD_CONTEXT: AtomicUsize = AtomicUsize::new(0);
+/// Destructor runs of [`GcCountedResource`], read back by `gc_counted_destroyed/0`.
+static GC_COUNTED_DESTROYED: AtomicUsize = AtomicUsize::new(0);
 
 #[derive(Debug, PartialEq, Deserialize, Serialize)]
 #[serde(rename = "Elixir.PortedNif.SerdeProfile")]
@@ -126,6 +128,16 @@ impl rustler::Resource for DestructorResource {
                 (etf_ok, resource_etf_ok),
             ),
         );
+    }
+}
+
+/// A resource whose only observable effect is counting its destructor runs.
+struct GcCountedResource;
+
+#[rustler::resource_impl(name = "ported-nif-gc-counted")]
+impl rustler::Resource for GcCountedResource {
+    fn destructor(self, _env: rustler::Env<'_>) {
+        GC_COUNTED_DESTROYED.fetch_add(1, Ordering::SeqCst);
     }
 }
 
@@ -338,6 +350,16 @@ fn rustler_logger_emit(value: i64) -> bool {
 #[rustler::nif]
 fn resource_destructor_new(receiver: LocalPid) -> rustler::ResourceArc<DestructorResource> {
     rustler::ResourceArc::new(DestructorResource { receiver })
+}
+
+#[rustler::nif]
+fn gc_counted_new() -> rustler::ResourceArc<GcCountedResource> {
+    rustler::ResourceArc::new(GcCountedResource)
+}
+
+#[rustler::nif]
+fn gc_counted_destroyed() -> usize {
+    GC_COUNTED_DESTROYED.load(Ordering::SeqCst)
 }
 
 #[rustler::nif]

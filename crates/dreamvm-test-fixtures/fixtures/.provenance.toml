@@ -7,8 +7,8 @@
 
 otp_version      = "29.0.5"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-11-20T23:01:40Z"
-git_commit       = "e909b1baa495af179ffa4f3644211b7c30adf1b4"
+generated_at     = "2026-11-20T23:28:27Z"
+git_commit       = "fac3fc38c4c4d1816b4864fe1ce938cc2488e672"
 
 [sources]
 "Elixir.PortedNif.Native" = "1d813b6a87122fa084460f3cacef53e729acc262e76c5ce50aac164c48077a9e"
@@ -38,6 +38,7 @@ callext_bif_loop = "be00c703e56d8fff05d8c9fd3f522da2ff925665fed7c6eb87c36b2ae45d
 cfg_reload_cb = "1e702703f12277c61cedeba9cb760878b11cfb05ebece32c8065206afe97df6a"
 cfg_reload_driver = "d16991d20e145b924ebf1b3928ddf71ca1373ad1a866fcbf51777c75ae63b455"
 classic_descriptor_lifecycle = "2e551a855d060d7cabc34c382a3d68ae03a1145c37533448cb76dc132432a273"
+cold_handle_churn = "5b46d3983d098434fe7d1b706b7fce2733ecadc0ce5a1d178fb245c2e19fda39"
 compare = "2989c46d88902c5480a0baf33741a9c9d162676a7e829f0154bf05cd6a87492c"
 compressed_loader = "2bba2239e6696ad23c0c75f4bb6e8f04d224398159e477474e82e3f491997b6f"
 cons_ops_test = "adf4f6247abd68212ed0c739949838dfe87557ad924e00740c1398cffe97ec7c"

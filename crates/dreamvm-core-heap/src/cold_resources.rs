@@ -125,6 +125,12 @@ pub fn read_cold_handle<'turn>(
     decode_cold_handle_words(pair[0], pair[1])
 }
 
+/// The handle of the cold-handle object starting at `obj[0]`, if it is one.
+#[inline]
+pub fn decode_cold_handle(obj: &[RawWord]) -> Option<ColdHandleId> {
+    decode_cold_handle_words(*obj.first()?, *obj.get(1)?)
+}
+
 #[inline(always)]
 const fn decode_cold_handle_words(hdr_w: RawWord, slot_w: RawWord) -> Option<ColdHandleId> {
     let hdr = hdr_w.0;
@@ -1192,6 +1198,18 @@ impl SharedColdResourceTable {
 
     pub fn alloc_magic_ref(&self, payload: MagicRefPayload) -> ColdRef {
         self.alloc_with(|shard| shard.alloc_magic_ref(payload))
+    }
+
+    /// Whether some custody still keeps the handle `id` alive: a term, a detached carrier, or a
+    /// Rust holder. This is OTP's "reference count above zero" for a resource.
+    pub fn is_live(&self, id: ColdHandleId) -> bool {
+        let (shard_idx, local_slot) = Self::decode_slot(id.slot_idx);
+        self.inner.shards[shard_idx]
+            .0
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .custody_of(local_slot, id.generation, id.kind)
+            .is_some_and(|weak| weak.strong_count() > 0)
     }
 
     /// A new custody of the live handle `id`, or `None` once it retired (its generation moved on

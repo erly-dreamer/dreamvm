@@ -159,7 +159,7 @@ pub(crate) fn cmd_check_rustler_oracle(args: &[String]) -> Result<(), String> {
     // Keep scheduler-owned resource lifecycle proofs separate from the value
     // corpus: they are asynchronous output, not return-value codecs.
     // This second invocation reuses the already-built stock shared library.
-    let resource_lifecycle_oracle_expr = "Application.ensure_all_started(:ported_nif); destructor = PortedNif.rustler_resource_destructor_probe(); stateful = PortedNif.rustler_stateful_resource_probe(); IO.puts(\"PORTED_NIF_RESOURCE_DESTRUCTOR=\" <> Base.encode64(:erlang.term_to_binary(destructor))); IO.puts(\"PORTED_NIF_STATEFUL_RESOURCE=\" <> Base.encode64(:erlang.term_to_binary(stateful)))";
+    let resource_lifecycle_oracle_expr = "Application.ensure_all_started(:ported_nif); destructor = PortedNif.rustler_resource_destructor_probe(); stateful = PortedNif.rustler_stateful_resource_probe(); gc = PortedNif.rustler_resource_gc_probe(); IO.puts(\"PORTED_NIF_RESOURCE_DESTRUCTOR=\" <> Base.encode64(:erlang.term_to_binary(destructor))); IO.puts(\"PORTED_NIF_STATEFUL_RESOURCE=\" <> Base.encode64(:erlang.term_to_binary(stateful))); IO.puts(\"PORTED_NIF_RESOURCE_GC=\" <> Base.encode64(:erlang.term_to_binary(gc)))";
     let resource_lifecycle_oracle = Command::new("mise")
         .current_dir(&example)
         .env("MIX_ENV", "dev")
@@ -187,8 +187,10 @@ pub(crate) fn cmd_check_rustler_oracle(args: &[String]) -> Result<(), String> {
     let mut stock_resource_lines = stock_resource_lifecycle.lines();
     let stock_resource_destructor = stock_resource_lines.next().unwrap_or_default();
     let stock_stateful_resource = stock_resource_lines.next().unwrap_or_default();
+    let stock_resource_gc = stock_resource_lines.next().unwrap_or_default();
     if !stock_resource_destructor.starts_with("PORTED_NIF_RESOURCE_DESTRUCTOR=")
         || !stock_stateful_resource.starts_with("PORTED_NIF_STATEFUL_RESOURCE=")
+        || !stock_resource_gc.starts_with("PORTED_NIF_RESOURCE_GC=")
         || stock_resource_lines.next().is_some()
     {
         return Err(format!(

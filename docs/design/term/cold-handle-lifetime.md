@@ -1,6 +1,6 @@
 # Cold handle lifetime
 
-Status: proposed design note, awaiting review before implementation.
+Status: Accepted; implemented.
 
 ## Problem
 
@@ -76,8 +76,12 @@ holds the handle id and the table:
   reference.
 - **Last drop.** The last `ColdRef` drop calls the table's `retire` for that
   id.
-- **Rust holders.** If `keep_count > 0` the existing `deferred_on_keep_drop`
-  path parks the entry until the last `KeepGuard` drops.
+- **Rust holders.** A table `ResourceArc` carries a `ColdRef` too, so a Rust
+  holder keeps the slot and the handle's identity alive like a term does, as
+  `enif_keep_resource` shares the resource's one reference count in OTP.
+  `keep_count` still matters after an explicit `retire_handle` (file and
+  socket close): the existing `deferred_on_keep_drop` path parks the entry
+  until the last `KeepGuard` drops.
 - **Retirement.** It bumps the slot generation, frees the slot, and queues
   the destructor on the `PendingFinalizerQueue`.
 
@@ -104,8 +108,11 @@ adding a per-process index to it.
 Every path that puts a handle word into a process heap must register a
 carrier in that heap's table:
 
-- **Allocation in a BIF or NIF.** The compat frame's `kept_handles` becomes
-  this registration rather than a frame-local keepalive.
+- **Allocation in a BIF or NIF.** `alloc_cold_handle_in_heap` takes the
+  `ColdRef` and registers it; `alloc_untracked_cold_handle_in_heap` remains
+  only for unshared test tables. The compat frame still keeps its holders
+  until the call ends, so an explicit retire mid-call defers the destructor,
+  but the heap registration is what keeps the term alive afterwards.
 - **Message delivery.** The slab's carriers move in.
 - **Reading an ETS row or `persistent_term` value.** One clone per handle.
 - **`binary_to_term`.** See below.
@@ -114,19 +121,24 @@ A heap that already holds an entry for the id keeps one carrier.
 
 ### Carriers outside process heaps
 
-- **Message slabs.** `ProcessSlab` gains a `ColdRefVec` beside `ProcBinVec`.
+- **Message slabs.** `ProcessSlab` gains `cold_refs` beside `shared_bins`.
   Freezing a message already walks its nodes for refc binaries; the same walk
-  collects a clone for each distinct cold handle. Delivery moves the
+  collects a clone for each distinct cold handle, and a handle box no longer
+  takes the inline-words shortcut. Delivery (`materialize_owned`) moves the
   carriers into the receiver's custody table, with no increment. Only
-  `ProcessSlab::clone` (multi-delivery) increments.
+  `ProcessSlab::clone` (multi-delivery) and the borrowing
+  `materialize_into` increment.
 - **ETS rows.** `DetachedRow` gains a cold carrier list beside `shared_bins`.
   Insert clones from the source heap, and delete or overwrite drops.
 - **`persistent_term`.** Snapshots are `DetachedRow`s, so they inherit the
   row carriers. A replaced or erased term drops its carriers when its
   snapshot drops. OTP's delayed literal-area release is an existing
   `persistent_term` concern, not new here.
-- **Native and Rust holders.** These keep using `ResourceArc` and
-  `keep_count`.
+- **Rustler and native slabs.** `DetachedTermSlab` and the `OwnedEnv` arena
+  carry custody the same way, so a Rustler message or saved term keeps its
+  resources alive.
+- **Other holders.** An armed `prim_tty` select and a socket notification hold
+  a `ColdRef` for the handle their message names.
 
 ### ETF and the magic-reference marker
 
@@ -135,7 +147,8 @@ Encoding keeps today's form: a local `NEWER_REFERENCE_EXT` with `id0 = slot`,
 `term_to_binary` of a magic reference, the encoding holds no carrier.
 
 Decoding (`etf_wire.rs` `local_ref_words`) stops trusting the marker on its
-own:
+own. The table arrives through `EtfContext::cold_table` or the decode
+functions' `cold_table` argument; `binary_to_term` passes the VM table:
 
 - **Live slot.** The decoder looks the slot up. When the generation matches
   and the `Weak` upgrades, it registers the upgraded `ColdRef` in the
@@ -165,6 +178,19 @@ with no counts, avoids the per-handle increment but needs a stop-the-world
 or snapshot protocol across schedulers. That costs more and is less
 readable than mirroring the binary custody that already exists.
 
+### Destructors, monitors, and draining
+
+The scheduler loop drains pending finalizers through the
+`CoreSubsystemHooks::drain_resource_finalizers` hook, so a host with a Rustler
+domain also runs the destructor callbacks the finalized holders queue.
+
+OTP's `run_resource_dtor` (`erl_nif.c`) marks a dying resource's monitors and
+deletes each through `dtor_demonitor` (`erts_proc_sig_send_demonitor`) without
+calling `down`, and `erts_fire_nif_monitor` calls `down` only while the
+resource's reference count is above zero. DREAM matches both: a finalized
+resource reports its monitors as `demonitored`, and a process exit queues `down`
+only while the resource's slot is still live.
+
 ## Validation
 
 - `dream_atomics_success_diff`'s retired case. This adds no new test, only
@@ -178,9 +204,18 @@ readable than mirroring the binary custody that already exists.
 - Existing file and inet explicit-close tests: an explicit `retire_handle`
   followed by the last custody drop must retire once, not twice.
 
-## Open questions for review
+The Rustler oracle's `rustler_resource_gc_probe` covers the destructor cases,
+and `dreamvm-test`'s `cold_handle_leak_bound` the leak bound.
 
-- Native (host-runtime) process heaps need the same custody table if they
-  can hold BEAM terms naming handles.
-- Whether `ResourceMonitor` down notifications fire on retirement, as
-  `enif_monitor_process` resources expect, or stay owner-exit only.
+## Remaining boundaries
+
+- **Native process homes.** They are `RegionOwner`s, so they carry the same
+  custody table and GC sweep without extra work.
+- **Distribution.** Distribution decodes pass no table, so a cold handle that
+  left this node and comes back decodes to a plain reference. Passing the VM
+  table needs the distribution controller to hold it.
+- **File and socket tables.** `prim_file` and `prim_socket` keep their own
+  tables. A dropped handle retires on its last custody, but its finalizer
+  drains on that registry's next close or owner exit rather than on the
+  scheduler loop, and ETF decode resolves only VM-table handles. Moving the
+  registries onto the VM table removes both limits.
