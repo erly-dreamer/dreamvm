@@ -201,7 +201,7 @@ fn tracked_render_and_event_outcome_use_elixir_nil() {
     let dreamvm_native::imports::ImportError::Raised(exception) = error else {
         panic!("unexpected error: {error:?}");
     };
-    assert_eq!(exception.to_string(), "error:'badarg'");
+    assert_eq!(exception.to_string(), "error:badarg");
     let (reply, updates, pushes) = tracked_view::handle_event_blocking(
         vm.node(),
         "scalar_range".into(),
@@ -319,7 +319,7 @@ fn unknown_info_is_ignored_but_declared_invalid_payload_is_not() {
         exception.class,
         dreamvm_native::codec::ExceptionClass::Error
     );
-    assert_eq!(exception.to_string(), "error:'badarg'");
+    assert_eq!(exception.to_string(), "error:badarg");
     let dynamics = view::render_dynamics_blocking(
         vm.node(),
         "scalar_range".into(),

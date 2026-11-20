@@ -63,7 +63,7 @@ fn sdk_component_path(component: SdkComponent, target: ExpansionTarget) -> Token
         let facade = native_facade_path();
         return match component {
             SdkComponent::Nif => quote!(#facade::__private::nif),
-            SdkComponent::Messaging => quote!(#facade::__private::messaging),
+            SdkComponent::Messaging => quote!(#facade::__private::nif::__private),
             SdkComponent::Resources => quote!(#facade::__private::resources),
         };
     }

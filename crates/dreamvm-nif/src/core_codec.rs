@@ -48,7 +48,8 @@ use dreamvm_core_heap::flatmap::{MAX_FLATMAP_ARITY, alloc_flatmap_pairs_raw, fin
 use dreamvm_core_heap::hamt::{alloc_empty_hamt_raw, hamt_insert_raw};
 use dreamvm_core_heap::origin_alloc::{Binary, OriginAlloc};
 use dreamvm_core_heap::region::{
-    HeapMut, OffHeapBinTable, RegionOwner, TurnRead, pack_bytes_le_into_slice,
+    HeapMut, OffHeapBinTable, RegionOwner, TurnRead, compute_key_tuple_flags,
+    decode_header_layout, ensure_proc_vec_space, pack_bytes_le_into_slice,
 };
 use dreamvm_core_heap::term_cmp::{collect_map_pairs, map_get_general};
 use dreamvm_core_word::erly_bridge::{
@@ -598,9 +599,12 @@ pub enum ColdTableRef<'a> {
 pub struct TurnDecoder<'a, 'turn> {
     read: &'a TurnRead<'a, 'turn>,
     atoms: &'a AtomTable,
+    atoms_arc: Option<&'a Arc<AtomTable>>,
     scratch: &'a TurnByteScratch,
     resources: ColdTableRef<'a>,
+    resources_arc: Option<&'a Arc<SharedColdResourceTable>>,
     nodes: Option<&'a NodeIdentityTable>,
+    nodes_arc: Option<&'a Arc<NodeIdentityTable>>,
     local_node: Option<&'a Atom>,
     local_creation: u32,
     vm_atom_domain: u32,
@@ -618,13 +622,31 @@ impl<'a, 'turn> TurnDecoder<'a, 'turn> {
         Self {
             read,
             atoms,
+            atoms_arc: None,
             scratch,
             resources: ColdTableRef::None,
+            resources_arc: None,
             nodes: None,
+            nodes_arc: None,
             local_node: None,
             local_creation: 0,
             vm_atom_domain: 0,
         }
+    }
+
+    /// Attach VM-owned `Arc` handles so decoded [`OwnedTerm`] values retain full VM table context.
+    #[inline(always)]
+    #[must_use]
+    pub const fn with_vm_arcs(
+        mut self,
+        atoms: &'a Arc<AtomTable>,
+        resources: Option<&'a Arc<SharedColdResourceTable>>,
+        nodes: Option<&'a Arc<NodeIdentityTable>>,
+    ) -> Self {
+        self.atoms_arc = Some(atoms);
+        self.resources_arc = resources;
+        self.nodes_arc = nodes;
+        self
     }
 
     /// Attach a [`ColdResourceTable`] for decoding [`CoreResource<T>`].
@@ -2582,6 +2604,392 @@ impl<'a> BeamDecode<'a> for ErlyRef {
 impl BeamEncode for DetachedTermSlab {
     fn encode_beam<S: TermSink>(&self, sink: &mut S) -> Result<RawWord, CoreEncodeError> {
         sink.write_detached_slab(self)
+    }
+}
+
+/// Process-independent detached BEAM term (`Send + Sync + Clone`), retaining any
+/// off-heap binaries, resources, closures, and VM identity tables needed for
+/// zero-AST re-injection or deferred typed decoding.
+#[derive(Clone)]
+pub struct OwnedTerm {
+    inner: Arc<OwnedTermInner>,
+}
+
+struct OwnedTermInner {
+    slab: DetachedTermSlab,
+    atoms: Option<Arc<AtomTable>>,
+    resources: Option<Arc<SharedColdResourceTable>>,
+    nodes: Option<Arc<NodeIdentityTable>>,
+    local_node: Atom,
+    creation: u32,
+    off_vm_atoms: bool,
+    root_atom_cache: Option<Atom>,
+}
+
+impl fmt::Debug for OwnedTerm {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut s = f.debug_struct("OwnedTerm");
+        if let Some(atom) = self.as_atom() {
+            s.field("atom", &atom);
+        } else if let Some(n) = self.as_i64() {
+            s.field("integer", &n);
+        } else {
+            s.field("root", &self.inner.slab.root);
+        }
+        s.finish()
+    }
+}
+
+impl OwnedTerm {
+    /// Construct an [`OwnedTerm`] from a VM-produced [`DetachedTermSlab`] and its owning VM tables.
+    #[must_use]
+    pub fn from_vm_slab(
+        slab: DetachedTermSlab,
+        atoms: Arc<AtomTable>,
+        resources: Option<Arc<SharedColdResourceTable>>,
+        nodes: Option<Arc<NodeIdentityTable>>,
+        local_node: Atom,
+        creation: u32,
+    ) -> Self {
+        let root_atom_cache = slab
+            .root
+            .as_atom()
+            .and_then(|id| atoms.resolve(id))
+            .and_then(|s| Atom::from_utf8(s.as_bytes()).ok());
+        Self {
+            inner: Arc::new(OwnedTermInner {
+                slab,
+                atoms: Some(atoms),
+                resources,
+                nodes,
+                local_node,
+                creation,
+                off_vm_atoms: false,
+                root_atom_cache,
+            }),
+        }
+    }
+
+    /// Encode any [`BeamEncode`] value into an off-VM [`OwnedTerm`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreEncodeError`] if `value` fails validation (such as a non-finite float).
+    pub fn encode<T: BeamEncode>(value: &T) -> Result<Self, CoreEncodeError> {
+        let atoms = Arc::new(AtomTable::with_bootstrap());
+        let slab = encode_to_detached_slab(value, Arc::clone(&atoms), None)?;
+        let root_atom_cache = slab
+            .root
+            .as_atom()
+            .and_then(|id| atoms.resolve(id))
+            .and_then(|s| Atom::from_utf8(s.as_bytes()).ok());
+        Ok(Self {
+            inner: Arc::new(OwnedTermInner {
+                slab,
+                atoms: Some(atoms),
+                resources: None,
+                nodes: None,
+                local_node: default_local_node_atom().clone(),
+                creation: 0,
+                off_vm_atoms: true,
+                root_atom_cache,
+            }),
+        })
+    }
+
+    /// Construct an [`OwnedTerm`] holding a signed 64-bit integer.
+    #[allow(clippy::missing_panics_doc)]
+    #[must_use]
+    pub fn from_i64(value: i64) -> Self {
+        Self::encode(&value).expect("i64 encoding into OwnedTerm is infallible")
+    }
+
+    /// Construct an [`OwnedTerm`] holding a 60-bit immediate small integer if `value` fits.
+    #[must_use]
+    pub fn small(value: i64) -> Option<Self> {
+        let min = -(1_i64 << 59);
+        let max = (1_i64 << 59) - 1;
+        (min..=max).contains(&value).then(|| Self::from_i64(value))
+    }
+
+    /// Construct an [`OwnedTerm`] holding `atom`.
+    #[allow(clippy::missing_panics_doc)]
+    #[must_use]
+    pub fn from_atom(atom: Atom) -> Self {
+        Self::encode(&atom).expect("Atom is already validated <= 255 characters")
+    }
+
+    /// Borrow the underlying [`DetachedTermSlab`].
+    #[inline]
+    #[must_use]
+    pub fn slab(&self) -> &DetachedTermSlab {
+        &self.inner.slab
+    }
+
+    /// Inspect as an [`Atom`] when the root term is an atom.
+    #[must_use]
+    pub fn as_atom(&self) -> Option<Atom> {
+        if let Some(ref cached) = self.inner.root_atom_cache {
+            return Some(cached.clone());
+        }
+        let id = self.inner.slab.root.as_atom()?;
+        if let Some(ref atoms) = self.inner.atoms
+            && let Some(name) = atoms.resolve(id)
+        {
+            return Atom::from_utf8(name.as_bytes()).ok();
+        }
+        match id {
+            ATOM_OK => Some(Atom::known("ok")),
+            ATOM_ERROR => Some(Atom::known("error")),
+            ATOM_TRUE => Some(Atom::known("true")),
+            ATOM_FALSE => Some(Atom::known("false")),
+            ATOM_UNDEFINED => Some(Atom::known("undefined")),
+            _ => None,
+        }
+    }
+
+    /// Inspect as an `i64` when the root term is an integer within `i64` range.
+    #[must_use]
+    pub fn as_i64(&self) -> Option<i64> {
+        if let Some(small) = self.inner.slab.root.as_small() {
+            return Some(small);
+        }
+        self.decode::<i64>().ok()
+    }
+
+    /// Decode this [`OwnedTerm`] into `T` using its retained VM tables (or a bootstrap
+    /// atom table for off-VM terms).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreDecodeError`] if the term shape does not match `T`.
+    pub fn decode<T>(&self) -> Result<T, CoreDecodeError>
+    where
+        T: for<'a> BeamDecode<'a>,
+    {
+        static FALLBACK_ATOMS: OnceLock<Arc<AtomTable>> = OnceLock::new();
+        let atoms_arc = self
+            .inner
+            .atoms
+            .as_ref()
+            .unwrap_or_else(|| FALLBACK_ATOMS.get_or_init(|| Arc::new(AtomTable::with_bootstrap())));
+        self.decode_with_tables(
+            atoms_arc,
+            self.inner.resources.as_ref(),
+            self.inner.nodes.as_ref(),
+            &self.inner.local_node,
+            self.inner.creation,
+        )
+    }
+
+    /// Decode this [`OwnedTerm`] into `T` supplying explicit VM tables as fallback when
+    /// the term was produced without VM `Arc` handles.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreDecodeError`] if the term shape does not match `T`.
+    pub fn decode_with_tables<T>(
+        &self,
+        fallback_atoms: &Arc<AtomTable>,
+        fallback_resources: Option<&Arc<SharedColdResourceTable>>,
+        fallback_nodes: Option<&Arc<NodeIdentityTable>>,
+        local_node: &Atom,
+        creation: u32,
+    ) -> Result<T, CoreDecodeError>
+    where
+        T: for<'a> BeamDecode<'a>,
+    {
+        let atoms = self.inner.atoms.as_ref().unwrap_or(fallback_atoms);
+        let resources = self.inner.resources.as_ref().or(fallback_resources);
+        let nodes = self.inner.nodes.as_ref().or(fallback_nodes);
+        let scratch = TurnByteScratch::new();
+        self.inner.slab.with_turn_read(&[], |read, root| {
+            let mut dec = TurnDecoder::new(read, atoms, &scratch)
+                .with_local_node(local_node, creation)
+                .with_vm_arcs(atoms, resources, nodes);
+            if let Some(res) = resources {
+                dec = dec.with_shared_cold_table(res.as_ref());
+            }
+            if let Some(nds) = nodes {
+                dec = dec.with_node_table(nds.as_ref());
+            }
+            T::decode_beam(&dec, root)
+        })
+    }
+}
+
+fn copy_turn_read_to_slab(
+    read: &TurnRead<'_, '_>,
+    root: RawWord,
+    mut remap_atom: Option<&mut dyn FnMut(u32) -> Result<RawWord, CoreEncodeError>>,
+) -> Result<DetachedTermSlab, CoreEncodeError> {
+    let mut owner = RegionOwner::with_capacity(32, 8);
+    if !root.is_direct_ptr() {
+        let final_root = if let (Some(atom_id), Some(remap)) = (root.as_atom(), remap_atom.as_mut())
+        {
+            remap(atom_id)?
+        } else {
+            root
+        };
+        return owner
+            .with_heap_mut(|h| DetachedTermSlab::from_heap(h, final_root).ok())
+            .and_then(|(opt, _)| opt)
+            .ok_or(CoreEncodeError::SystemLimit);
+    }
+
+    let mut memo: HashMap<(u8, usize), RawWord> = HashMap::new();
+    let mut fixup_ranges: Vec<(usize, usize, bool)> = Vec::new();
+
+    let alloc_shallow = |w: RawWord,
+                         owner: &mut RegionOwner,
+                         memo: &mut HashMap<(u8, usize), RawWord>,
+                         fixup_ranges: &mut Vec<(usize, usize, bool)>|
+     -> Result<RawWord, CoreEncodeError> {
+        if !w.is_direct_ptr() {
+            return Ok(w);
+        }
+        let tag = w.tag();
+        let space = ((w.0 >> 3) & 3) as u8;
+        let idx = w.ptr_index();
+        if let Some(&existing) = memo.get(&(space, idx)) {
+            return Ok(existing);
+        }
+        let src_slice = read.space_slice(w.0);
+        if tag == TAG_CONS {
+            let pair = src_slice
+                .get(idx..idx + 2)
+                .ok_or(CoreEncodeError::SystemLimit)?;
+            ensure_proc_vec_space(&mut owner.young, owner.young_top, 2);
+            let dst = owner.young_top;
+            owner.young[dst] = pair[0];
+            owner.young[dst + 1] = pair[1];
+            owner.young_top = dst + 2;
+            let new_w = RawWord::direct(TAG_CONS, dreamvm_core_word::SPACE_YOUNG, dst);
+            memo.insert((space, idx), new_w);
+            fixup_ranges.push((dst, 2, false));
+            Ok(new_w)
+        } else {
+            let hdr = src_slice
+                .get(idx)
+                .ok_or(CoreEncodeError::SystemLimit)?
+                .0;
+            let layout = decode_header_layout(hdr).ok_or(CoreEncodeError::SystemLimit)?;
+            let obj = src_slice
+                .get(idx..idx + layout.total_words)
+                .ok_or(CoreEncodeError::SystemLimit)?;
+            ensure_proc_vec_space(&mut owner.young, owner.young_top, layout.total_words);
+            let dst = owner.young_top;
+            owner.young[dst..dst + layout.total_words].copy_from_slice(obj);
+            owner.young_top = dst + layout.total_words;
+            if layout.marks_refc_bin {
+                let byte_len = RawWord::header_payload(hdr);
+                let src_bin_id = obj.get(1).ok_or(CoreEncodeError::SystemLimit)?.0 as u32;
+                let bytes = read
+                    .bins()
+                    .get_slice(src_bin_id, byte_len)
+                    .ok_or(CoreEncodeError::SystemLimit)?;
+                let new_bin_id = owner.bins.alloc_shared_bytes(bytes);
+                owner.young[dst + 1] = RawWord(u64::from(new_bin_id));
+            }
+            let new_w = RawWord::direct(tag, dreamvm_core_word::SPACE_YOUNG, dst);
+            memo.insert((space, idx), new_w);
+            let is_key_tuple = (hdr & HDR_SUBTAG_MASK) == HDR_KEY_TUPLE;
+            if layout.traced_end > layout.traced_start {
+                fixup_ranges.push((
+                    dst + layout.traced_start,
+                    layout.traced_end - layout.traced_start,
+                    is_key_tuple,
+                ));
+            }
+            Ok(new_w)
+        }
+    };
+
+    let dst_root = alloc_shallow(root, &mut owner, &mut memo, &mut fixup_ranges)?;
+    let mut cursor = 0;
+    while cursor < fixup_ranges.len() {
+        let (start, count, is_key_tuple) = fixup_ranges[cursor];
+        cursor += 1;
+        for pos in start..start + count {
+            let child = owner.young[pos];
+            let rewritten = if child.is_direct_ptr() {
+                alloc_shallow(child, &mut owner, &mut memo, &mut fixup_ranges)?
+            } else if let (Some(atom_id), Some(remap)) = (child.as_atom(), remap_atom.as_mut()) {
+                remap(atom_id)?
+            } else {
+                child
+            };
+            owner.young[pos] = rewritten;
+        }
+        if is_key_tuple && remap_atom.is_some() {
+            let flags = compute_key_tuple_flags(&owner.young[start..start + count]);
+            owner.young[start - 1] = RawWord::key_tuple_header(count, flags);
+        }
+    }
+
+    owner
+        .with_heap_mut(|h| DetachedTermSlab::from_heap(h, dst_root).ok())
+        .and_then(|(opt, _)| opt)
+        .ok_or(CoreEncodeError::SystemLimit)
+}
+
+impl BeamEncode for OwnedTerm {
+    fn encode_beam<S: TermSink>(&self, sink: &mut S) -> Result<RawWord, CoreEncodeError> {
+        if !self.inner.off_vm_atoms {
+            return sink.write_detached_slab(&self.inner.slab);
+        }
+        let Some(ref src_atoms) = self.inner.atoms else {
+            return sink.write_detached_slab(&self.inner.slab);
+        };
+        if self.inner.slab.words.is_empty() {
+            if let Some(atom_id) = self.inner.slab.root.as_atom() {
+                let name = src_atoms
+                    .resolve(atom_id)
+                    .ok_or(CoreEncodeError::SystemLimit)?;
+                return sink.intern_atom_str(&name);
+            }
+            return sink.write_detached_slab(&self.inner.slab);
+        }
+        let remapped = self.inner.slab.with_turn_read(&[], |read, root| {
+            let mut remap = |atom_id: u32| -> Result<RawWord, CoreEncodeError> {
+                let name = src_atoms
+                    .resolve(atom_id)
+                    .ok_or(CoreEncodeError::SystemLimit)?;
+                sink.intern_atom_str(&name)
+            };
+            copy_turn_read_to_slab(read, root.raw(), Some(&mut remap))
+        })?;
+        sink.write_detached_slab(&remapped)
+    }
+}
+
+impl<'a> BeamDecode<'a> for OwnedTerm {
+    fn decode_beam<'turn>(
+        dec: &TurnDecoder<'a, 'turn>,
+        word: BrandWord<'turn>,
+    ) -> Result<Self, CoreDecodeError> {
+        let slab = copy_turn_read_to_slab(dec.read, word.raw(), None)
+            .map_err(|_| CoreDecodeError::WrongType {
+                expected: "valid term",
+                actual: "system_limit",
+            })?;
+        let root_atom_cache = word
+            .as_atom()
+            .and_then(|id| dec.atoms.resolve(id))
+            .and_then(|s| Atom::from_utf8(s.as_bytes()).ok());
+        let (local_node, creation) = dec.effective_local_node();
+        Ok(Self {
+            inner: Arc::new(OwnedTermInner {
+                slab,
+                atoms: dec.atoms_arc.cloned(),
+                resources: dec.resources_arc.cloned(),
+                nodes: dec.nodes_arc.cloned(),
+                local_node: local_node.clone(),
+                creation,
+                off_vm_atoms: false,
+                root_atom_cache,
+            }),
+        })
     }
 }
 

@@ -38,8 +38,6 @@
 #![forbid(unsafe_code)]
 
 mod dispatch;
-
-dreamvm_native::bif::bif_module!("dreamvm_liveview");
 pub mod html;
 
 use dreamvm_native::__private::core_bif::CoreBifEnv;
@@ -60,8 +58,7 @@ use dreamvm_native::__private::nif::core_codec::{
     BeamDecode as CoreBeamDecode, BeamEncode as CoreBeamEncode, BifCtxSink, FlatMapFieldCache,
     TurnByteScratch, TurnDecoder,
 };
-use dreamvm_native::bif::{BifArgs, MapValueRef};
-use dreamvm_native::prelude::{Pid, atom};
+use dreamvm_native::prelude::Pid;
 
 pub use dispatch::{core_liveview_handle_event_probe, lookup_core_liveview_bif};
 pub use dreamvm_liveview_macro::{Assigns, LiveEvent, heex};
@@ -137,13 +134,7 @@ impl std::error::Error for ViewError {}
 
 /// Decode one scalar while its original term remains borrowed.
 pub trait Field: Sized {
-    /// Read a declared field without retaining its process term.
-    ///
-    /// # Errors
-    /// Returns `InvalidField` for an incompatible scalar value.
-    fn read(value: MapValueRef<'_>) -> Result<Self, ViewError>;
-
-    /// Read a declared field directly from a Next-Gen `TurnRead` without closure hops.
+    /// Read a declared field directly from a `TurnRead` without closure hops.
     #[doc(hidden)]
     fn read_core<'a, 'turn>(
         _read: &'a TurnRead<'a, 'turn>,
@@ -175,13 +166,6 @@ pub trait Field: Sized {
 }
 
 impl Field for i64 {
-    fn read(value: MapValueRef<'_>) -> Result<Self, ViewError> {
-        value
-            .as_i64()
-            .map_err(|_| ViewError::ProjectionRefused)?
-            .ok_or(ViewError::InvalidField)
-    }
-
     fn read_core<'a, 'turn>(
         read: &'a TurnRead<'a, 'turn>,
         word: BrandWord<'turn>,
@@ -222,17 +206,6 @@ impl Field for i64 {
 }
 
 impl Field for String {
-    fn read(value: MapValueRef<'_>) -> Result<Self, ViewError> {
-        value
-            .with_binary_bytes(|bytes| {
-                std::str::from_utf8(bytes)
-                    .map(str::to_owned)
-                    .map_err(|_| ViewError::InvalidField)
-            })
-            .map_err(|_| ViewError::ProjectionRefused)?
-            .ok_or(ViewError::InvalidField)?
-    }
-
     fn read_core<'a, 'turn>(
         read: &'a TurnRead<'a, 'turn>,
         word: BrandWord<'turn>,
@@ -265,19 +238,6 @@ impl Field for String {
 }
 
 impl Field for bool {
-    fn read(value: MapValueRef<'_>) -> Result<Self, ViewError> {
-        match value
-            .as_atom()
-            .map_err(|_| ViewError::ProjectionRefused)?
-            .as_ref()
-            .map(|atom| atom.as_str())
-        {
-            Some("true") => Ok(true),
-            Some("false") => Ok(false),
-            _ => Err(ViewError::InvalidField),
-        }
-    }
-
     fn read_core<'a, 'turn>(
         _read: &'a TurnRead<'a, 'turn>,
         word: BrandWord<'turn>,
@@ -876,30 +836,16 @@ fn hamt_lookup_binary_bounded<'a>(
     }
 }
 
-#[derive(Clone, Copy)]
-enum PayloadInner<'call> {
-    Legacy { args: BifArgs<'call>, index: usize },
-    Core(CorePayload<'call>),
-}
-
 /// Borrowed argument map. Only declared fields are projected and decoded.
 #[derive(Clone, Copy)]
 pub struct Payload<'call> {
-    inner: PayloadInner<'call>,
+    core: CorePayload<'call>,
 }
 impl<'call> Payload<'call> {
-    pub(crate) fn new(args: BifArgs<'call>, index: usize) -> Self {
-        Self {
-            inner: PayloadInner::Legacy { args, index },
-        }
-    }
-
-    /// Wraps a Next-Gen [`CorePayload`] into a [`Payload`].
+    /// Wraps a [`CorePayload`] into a [`Payload`].
     #[must_use]
     pub const fn from_core(core: CorePayload<'call>) -> Self {
-        Self {
-            inner: PayloadInner::Core(core),
-        }
+        Self { core }
     }
 
     /// Decode a string-keyed client event, params, or session field.
@@ -907,16 +853,7 @@ impl<'call> Payload<'call> {
     /// # Errors
     /// Returns a conversion error for a missing, incompatible or refused field.
     pub fn get<T: Field>(self, key: &str) -> Result<T, ViewError> {
-        match self.inner {
-            PayloadInner::Legacy { args, index } => args
-                .with_term_ref(index, |map| {
-                    map.with_binary_map_value(key.as_bytes(), MAX_MAP_PAIRS, T::read)
-                })
-                .map_err(|_| ViewError::ProjectionRefused)?
-                .map_err(|_| ViewError::ProjectionRefused)?
-                .ok_or(ViewError::InvalidField)?,
-            PayloadInner::Core(core) => core.get(key),
-        }
+        self.core.get(key)
     }
 
     /// Decode an atom-keyed socket assign.
@@ -924,19 +861,8 @@ impl<'call> Payload<'call> {
     /// # Errors
     /// Returns a conversion error for a missing, incompatible or refused field.
     pub fn assign<T: Field>(self, key: &'static str) -> Result<T, ViewError> {
-        match self.inner {
-            PayloadInner::Legacy { args, index } => args
-                .with_term_ref(index, |map| {
-                    map.with_atom_map_value(&atom(key), MAX_MAP_PAIRS, T::read)
-                })
-                .map_err(|_| ViewError::ProjectionRefused)?
-                .map_err(|_| ViewError::ProjectionRefused)?
-                .ok_or(ViewError::InvalidField)?,
-            PayloadInner::Core(core) => {
-                let cache = FlatMapFieldCache::new();
-                core.assign_cached(key, &cache)
-            }
-        }
+        let cache = FlatMapFieldCache::new();
+        self.core.assign_cached(key, &cache)
     }
 
     #[doc(hidden)]
@@ -945,38 +871,11 @@ impl<'call> Payload<'call> {
         key: &'static str,
         cache: &FlatMapFieldCache,
     ) -> Result<T, ViewError> {
-        match self.inner {
-            PayloadInner::Legacy { .. } => self.assign(key),
-            PayloadInner::Core(core) => core.assign_cached(key, cache),
-        }
+        self.core.assign_cached(key, cache)
     }
 
     pub(crate) fn changed(self, key: &'static str) -> Result<bool, ViewError> {
-        match self.inner {
-            PayloadInner::Legacy { args, index } => args
-                .with_term_ref(index, |map| {
-                    map.with_atom_map_value(&atom("__changed__"), MAX_MAP_PAIRS, |changes| {
-                        if changes
-                            .as_atom()
-                            .map_err(|_| ViewError::ProjectionRefused)?
-                            .is_some_and(|value| value.as_str() == "nil")
-                        {
-                            return Ok(true);
-                        }
-                        if !changes.is_map().map_err(|_| ViewError::ProjectionRefused)? {
-                            return Err(ViewError::InvalidField);
-                        }
-                        changes
-                            .with_atom_map_value(&atom(key), MAX_MAP_PAIRS, |_| true)
-                            .map_err(|_| ViewError::ProjectionRefused)
-                            .map(|changed| changed.unwrap_or(false))
-                    })
-                    .map_err(|_| ViewError::ProjectionRefused)?
-                    .unwrap_or(Ok(true))
-                })
-                .map_err(|_| ViewError::ProjectionRefused)?,
-            PayloadInner::Core(core) => core.changed(key),
-        }
+        self.core.changed(key)
     }
 }
 

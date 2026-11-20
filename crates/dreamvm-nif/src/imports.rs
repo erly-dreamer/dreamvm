@@ -143,7 +143,8 @@ where
         .slab
         .with_turn_read(&[], |read, root| {
             let mut dec = TurnDecoder::new(read, &reply.atoms, &scratch)
-                .with_local_node(&reply.local_node, reply.creation);
+                .with_local_node(&reply.local_node, reply.creation)
+                .with_vm_arcs(&reply.atoms, reply.resources.as_ref(), reply.nodes.as_ref());
             if let Some(ref res) = reply.resources {
                 dec = dec.with_shared_cold_table(res.as_ref());
             }
