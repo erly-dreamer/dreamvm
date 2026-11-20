@@ -62,12 +62,14 @@ The function has no BEAM module. Either name one for the whole crate with
 `bif_module!("my_module");`, or set it on the individual function with a
 `module = "my_module"` key in its `#[bif(...)]` attribute.
 
-### A `#[bif]` rejects `wants_env`
+### A `#[bif]` reports an unknown key
 
-`wants_env` is not an attribute key. A `#[bif]` takes `NativeCall` and `BifArgs`
-(or the `wants_process` form), and a function with an environment-shaped
-signature does not compile. A dirty BIF cannot take `wants_process` because it
-does not run where that context is valid.
+The attribute accepts `module`, `name`, `arity`, `cost`, `capability`,
+`visibility`, `wants_process`, and `charge_owner`; anything else fails with
+`unknown #[bif] key`. `schedule` is rejected on purpose: dirty scheduling is
+requested on `CoreBifEnv` from inside the callback. A stateless callback takes
+`&mut BifCtx` and `&[BifVal]`; one that needs ETS, resources, or other VM
+services takes a `CoreBifEnv` instead.
 
 ### A type will not encode or decode
 
@@ -76,9 +78,9 @@ every field inside it. If a field is a `Vec<u8>` that should be a binary, use
 `Bytes` — `Vec<u8>` encodes as a list of integers, which is valid but rarely
 what you meant.
 
-### `ExitReason::stop` is not found
+### `FiberExit` is not found
 
-`stop` and `shutdown` come from the `ExitReasonExt` trait. It is in the
+Process bodies return `Result<(), FiberExit>`, and `FiberExit` is in the
 prelude, so `use dreamvm_native::prelude::*;` is usually the fix.
 
 ## Assembling an application
@@ -115,13 +117,18 @@ re-resolving. Use it in CI for the same reason you use `cargo build --locked`.
 ### `Vm::start` fails or the VM has no BEAM code
 
 `VmConfig::new()` starts with an *empty* code path. A BEAM-capable build still
-has to be told where the libraries are and what to start:
+has to be told where the libraries are:
 
 ```rust
-let config = VmConfig::new()
-    .library_dirs([otp_root.join("lib")])
-    .start_application("kernel");
+# use dreamvm_native::prelude::*;
+# let otp_root = std::path::PathBuf::from("/opt/otp");
+let config = VmConfig::new().library_dir(otp_root.join("lib"));
+# let _ = config;
 ```
+
+An application that must be running before your code starts is named with
+`VmConfig::start_application`, which starts it and its dependencies during
+boot, as `application:ensure_all_started/1` does.
 
 If the application should not need BEAM code at all, use the native-only
 feature set and skip this.
@@ -179,11 +186,19 @@ side and a map on the other.
 This is a normal thing to receive, not necessarily a bug: any process may send
 any term to any mailbox.
 
-### A destination is reported as unroutable
+### A `global` or `via` destination fails to resolve
 
-A native-only runtime has no BEAM resolver for `global` or `via` destinations.
-Call APIs return `ProcessCallError::Unavailable` for those destinations. Direct
-pids and registered names still work.
+These destinations resolve by running the registry's `whereis_name/1` in BEAM
+code. A native-only runtime has no BEAM engine, so a call or send returns
+`CallError::Resolve` or `SendError::Resolve` wrapping
+`ResolveError::Eval { source, .. }` with `EvalError::Unavailable` as its
+source. A registry that answers `undefined` returns `ResolveError::NotPid`.
+Direct pids and registered names work in every runtime.
+
+### A `{Name, Node}` destination returns `RemoteUnsupported`
+
+The VM has no distribution, so only its own node name is reachable.
+`NodeDestError::RemoteUnsupported` names the registered name and node.
 
 ## Running a node
 
@@ -196,8 +211,9 @@ anything.
 
 ### Rust panics do not crash the VM
 
-Working as intended. A panic in a native process is caught and converted into a
-`{rust_panic, Message}` exit signal; that process dies and the VM keeps
+Working as intended. A panic in a native process is caught and converted into
+an exit: reason `rust_panic` for an async or thread process and
+`{rust_panic, Message}` for a fiber. That process dies and the VM keeps
 running. Look for the exit in your logs or supervisor reports rather than
 expecting a process abort. See
 [Errors and process lifecycle](errors-and-lifecycle.md).

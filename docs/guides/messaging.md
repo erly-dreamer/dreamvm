@@ -47,14 +47,19 @@ fn example(worker: &ProcessHandle) -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-Every call takes a `Duration`. The callee may have crashed, may be saturated,
-or may live on a node that has just gone away.
+Every call takes a `Duration`. The callee may have crashed or may be
+saturated; the timeout bounds how long you wait to find out.
 
 On the receiving side, a call arrives as `Delivery::Call { msg, from }`. The
 `from` handle is the capability to answer, and replying consumes it, so the
 type system rules out replying twice:
 
 ```rust
+# use dreamvm_native::prelude::*;
+# #[derive(Clone, Decode, Encode, Request)]
+# #[term(tuple)]
+# #[reply(i64)]
+# struct Add { left: i64, right: i64 }
 let spec = ProcessSpec::async_task(move |mut ctx| async move {
     ctx.ready();
     while let Some(delivery) = ctx.recv::<Add>().await {
@@ -64,6 +69,7 @@ let spec = ProcessSpec::async_task(move |mut ctx| async move {
     }
     Ok(())
 });
+# let _ = spec;
 ```
 
 ## Casts
@@ -72,6 +78,7 @@ Use a cast when there is nothing useful to wait for, or when the reply will
 come back later as its own message.
 
 ```rust
+# use dreamvm_native::prelude::*;
 #[derive(Clone, Decode, Encode)]
 #[term(tuple)]
 struct SetValue(i64);
@@ -83,7 +90,7 @@ fn send_cast(worker: &ProcessHandle) -> Result<(), Box<dyn std::error::Error>> {
 ```
 
 `cast_blocking` returns once the VM has queued the message. Success means the
-message was delivered to a mailbox, not that anything has processed it — the
+message is on its way to the mailbox, not that anything has processed it — the
 same guarantee Erlang's `!` gives.
 
 ## Info messages
@@ -95,11 +102,10 @@ about `gen_server`, or when you are receiving timer and system messages.
 BEAM code can choose a process's mailbox storage with
 `process_flag(message_queue_data, on_heap)` or `off_heap`. The choice affects
 how queued messages participate in the process heap and garbage collection;
-it does not change their order or the terms received. Changing to `off_heap`
-also moves earlier queued messages through an ordered conversion. Native
-process homes start with off-heap mailbox storage.
+it does not change their order or the terms received.
 
 ```rust
+# use dreamvm_native::prelude::*;
 fn send_info(worker: &ProcessHandle) -> Result<(), Box<dyn std::error::Error>> {
     worker.send_blocking("ping")?;
     Ok(())
@@ -112,6 +118,7 @@ fn send_info(worker: &ProcessHandle) -> Result<(), Box<dyn std::error::Error>> {
 `Delivery<T>`:
 
 ```rust
+# use dreamvm_native::prelude::*;
 let spec = ProcessSpec::async_task(move |mut ctx| async move {
     ctx.ready();
     while let Some(delivery) = ctx.recv::<String>().await {
@@ -123,11 +130,11 @@ let spec = ProcessSpec::async_task(move |mut ctx| async move {
     }
     Ok(())
 });
+# let _ = spec;
 ```
 
-The variants cover calls, casts, info, `Delivery::Down` from a monitor,
-`Delivery::Exit` from a trapped link, and — when the process opts into them —
-OS signals, node up/down events, and `pg` group changes.
+The variants cover calls, casts, info, `Delivery::Down` from a monitor, and
+`Delivery::Exit` from a trapped link.
 
 `Delivery::Foreign` is the variant to plan for. The BEAM is dynamically typed
 and any process may send any term to any mailbox, so a message matching neither
@@ -144,6 +151,12 @@ You do not always hold a handle. A process registered under an atom name can be
 reached through the node, which resolves the name at send time:
 
 ```rust
+# use dreamvm_native::prelude::*;
+# use std::time::Duration;
+# #[derive(Clone, Decode, Encode, Request)]
+# #[term(tuple)]
+# #[reply(i64)]
+# struct Add { left: i64, right: i64 }
 fn call_by_name(node: &Node) -> Result<i64, Box<dyn std::error::Error>> {
     let answer = node.call_blocking(
         atom("math_service"),
@@ -163,8 +176,9 @@ name rather than pass a handle around.
 Every operation shown here has both forms: `call`/`call_blocking`,
 `cast`/`cast_blocking`, `send`/`send_blocking`. Use the `async` form inside a
 Tokio task or an async process, and the `_blocking` form from a thread process
-or ordinary synchronous Rust. Calling a `_blocking` method from inside an async
-task stalls that executor thread.
+or ordinary synchronous Rust. A `_blocking` method parks its thread: on a
+multi-thread Tokio worker it pauses the rest of that task, and on a
+current-thread runtime, a DREAM scheduler thread, or a fiber it panics.
 
 ## What to read next
 

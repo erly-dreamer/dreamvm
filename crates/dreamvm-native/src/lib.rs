@@ -523,7 +523,7 @@ pub mod process {
     pub use crate::fixed_atom::atom;
     #[cfg(feature = "beam")]
     pub use crate::register_service;
-    pub use dreamvm_fiber::{FiberDest, FiberMultiCallOutcome, FiberTimeout};
+    pub use dreamvm_fiber::FiberDest;
     pub use dreamvm_host_runtime::{
         AsyncCtx, AtomInternError, AutoShutdown, CallCons, CallError, Child, ChildType,
         CompileError, CompileStage, CoreDest, CoreFiberCoroutine, CoreFiberCtx, CoreFiberStep,
