@@ -3218,10 +3218,8 @@ fn execute_setopt_target<'call>(
                     } else if let Some(n) = read_int_i64(&env.ctx.heap, val_w).filter(|&v| v > 0) {
                         Some(CoreSocketRcvBuf::Single(n))
                     } else if let Some([cnt_w, sz_w]) = read_tuple(&env.ctx.heap, val_w)
-                        && let Some(count) =
-                            read_int_i64(&env.ctx.heap, *cnt_w).filter(|&v| v > 0)
-                        && let Some(size) =
-                            read_int_i64(&env.ctx.heap, *sz_w).filter(|&v| v > 0)
+                        && let Some(count) = read_int_i64(&env.ctx.heap, *cnt_w).filter(|&v| v > 0)
+                        && let Some(size) = read_int_i64(&env.ctx.heap, *sz_w).filter(|&v| v > 0)
                     {
                         Some(CoreSocketRcvBuf::Multi { count, size })
                     } else {
@@ -3311,11 +3309,8 @@ fn execute_setopt_target<'call>(
                     if from_nif {
                         let inv = RawWord::atom(env.atoms.intern("invalid"));
                         let otp_so = RawWord::atom(env.atoms.intern("otp_socket_option"));
-                        let inner = alloc_tuple2_raw(
-                            env.ctx,
-                            otp_so,
-                            RawWord::small(i64::from(code)),
-                        );
+                        let inner =
+                            alloc_tuple2_raw(env.ctx, otp_so, RawWord::small(i64::from(code)));
                         let reason = alloc_tuple2_raw(env.ctx, inv, inner);
                         // OTP esock_setopt_otp raises error:{invalid, {otp_socket_option, Opt}}.
                         return raise_cold_raw(ExcClass::Error, reason);
