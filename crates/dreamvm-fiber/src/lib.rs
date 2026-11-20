@@ -26,12 +26,12 @@ pub mod handle;
 
 pub use channel::{FiberDesire, FiberResume, MAX_TEARDOWN_VERBS};
 pub use coroutine::{
-    DEFAULT_STACK_BYTES, FiberBuild, FiberExit, FiberHostContext, FiberStepOutcome, FiberTerminal,
-    FiberTimerProvider, IntoFiberExitReason, PinnedCoroutine,
+    DEFAULT_STACK_BYTES, FiberBuild, FiberExit, FiberHostContext, FiberSignalTrapper,
+    FiberStepOutcome, FiberTerminal, FiberTimerProvider, IntoFiberExitReason, PinnedCoroutine,
 };
 pub use effects::{IntoStopReason, ProcessEffectError};
 pub use handle::{
     Delivery, DownObject, Fiber, FiberApplyError, FiberCallError, FiberDest, FiberMultiCallOutcome,
     FiberSendError, FiberTimeout, NodeDownReason, NodeInfo, NodeType, RecvTimeout, ReplyTo,
-    SIGNAL_TAG, classify_delivery_slab,
+    SIGNAL_TAG, TrapSignalError, classify_delivery_slab,
 };

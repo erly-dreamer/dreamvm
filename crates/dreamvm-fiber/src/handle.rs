@@ -506,6 +506,34 @@ fn check_function_names(module: &str, function: &str) -> Result<(), FiberApplyEr
     Ok(())
 }
 
+/// Why a process could not trap an OS signal.
+#[derive(Debug, thiserror::Error)]
+pub enum TrapSignalError {
+    /// This VM does not own the process's OS signals (`VmConfig::os_signals`).
+    #[error("this VM does not own the process's OS signals")]
+    NotOwner,
+    /// No process can catch the signal (`SIGSTOP`).
+    #[error("{0:?} cannot be caught")]
+    Uncatchable(dreamvm_os_signal::OsSignal),
+    /// This system cannot manage the signal.
+    #[error("{0:?} is not supported here")]
+    Unsupported(dreamvm_os_signal::OsSignal),
+    /// The operating system refused the handler.
+    #[error("cannot install the signal handler: {0}")]
+    Install(#[source] std::io::Error),
+}
+
+impl From<dreamvm_os_signal::SetError> for TrapSignalError {
+    fn from(error: dreamvm_os_signal::SetError) -> Self {
+        match error {
+            dreamvm_os_signal::SetError::NotOwner => Self::NotOwner,
+            dreamvm_os_signal::SetError::Uncatchable(signal) => Self::Uncatchable(signal),
+            dreamvm_os_signal::SetError::Unsupported(signal) => Self::Unsupported(signal),
+            dreamvm_os_signal::SetError::Install(error) => Self::Install(error),
+        }
+    }
+}
+
 /// Errors produced by [`Fiber::apply`], [`Fiber::apply_caught`], [`Fiber::eval`],
 /// and [`Fiber::eval_mfa`].
 #[derive(thiserror::Error)]
@@ -998,6 +1026,23 @@ impl<'y> Fiber<'y> {
     #[must_use]
     pub const fn raw_pid(&self) -> RawWord {
         self.host.raw_pid
+    }
+
+    /// Traps `signal` for this process: each occurrence arrives as
+    /// [`Delivery::Signal`] until the process exits. Trapping it again changes
+    /// nothing. A trapped signal never takes its default action.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TrapSignalError::NotOwner`] unless the VM owns the OS signals,
+    /// and [`TrapSignalError::Uncatchable`] for SIGSTOP.
+    pub fn trap_signal(&self, signal: dreamvm_os_signal::OsSignal) -> Result<(), TrapSignalError> {
+        let signals = self
+            .host
+            .signals
+            .as_ref()
+            .ok_or(TrapSignalError::NotOwner)?;
+        Ok(signals.trap_signal(self.host.raw_pid, signal)?)
     }
 
     /// Returns this fiber's canonical `erly_symbols::Pid`, with the node's

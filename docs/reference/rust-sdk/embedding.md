@@ -612,7 +612,7 @@ let trap = vm.node().trap_signal(OsSignal::Term, |_| {
 A trapped signal never takes its default action, so the observer acts in its
 place; it runs on the signal dispatcher thread and must return promptly.
 Dropping the returned `SignalTrap` removes the trap. `trap_signal_stream`
-offers the same as a stream. An async or thread process can call
+offers the same as a stream. An async, thread, or fiber process can call
 `trap_signal(signal)` on its context to receive each occurrence as
 `Delivery::Signal` until the process exits.
 

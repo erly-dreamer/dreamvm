@@ -37,6 +37,7 @@ fn make_host_ctx() -> (FiberHostContext, Arc<CoreResourceOwnerRegistry>) {
         creation: Arc::new(std::sync::atomic::AtomicU32::new(0)),
         beam_enabled: false,
         timers: None,
+        signals: None,
     };
     (ctx, owners)
 }

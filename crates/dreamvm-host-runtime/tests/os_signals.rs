@@ -128,3 +128,50 @@ fn a_process_traps_a_signal_into_its_mailbox() {
     drop(handle);
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
+
+/// Runs in its own process under nextest, so it owns the signals alone.
+#[test]
+fn a_fiber_traps_a_signal_into_its_mailbox() {
+    let vm = Vm::start_blocking(VmConfig::new().os_signals(true)).expect("owning VM boots");
+    let (tx, rx) = mpsc::channel();
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let handle = vm
+        .node()
+        .spawn_process_blocking(ProcessSpec::fiber(move |fiber| {
+            fiber.trap_signal(OsSignal::Winch).expect("SIGWINCH traps");
+            fiber
+                .trap_signal(OsSignal::Winch)
+                .expect("trapping again changes nothing");
+            let _ = ready_tx.send(());
+            if let Ok(Delivery::Signal(signal)) = fiber.recv_timeout::<OwnedTerm>(TIMEOUT) {
+                let _ = tx.send(signal);
+            }
+            Ok(())
+        }))
+        .expect("fiber starts");
+    ready_rx.recv_timeout(TIMEOUT).expect("trap installed");
+    raise("WINCH");
+    assert_eq!(rx.recv_timeout(TIMEOUT), Ok(OsSignal::Winch));
+    while handle.is_alive() {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    drop(handle);
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+}
+
+#[test]
+fn a_fiber_on_a_vm_without_signals_cannot_trap() {
+    let vm = Vm::start_blocking(VmConfig::new()).expect("VM boots");
+    let (tx, rx) = mpsc::channel();
+    vm.node()
+        .spawn_process_blocking(ProcessSpec::fiber(move |fiber| {
+            let _ = tx.send(matches!(
+                fiber.trap_signal(OsSignal::Winch),
+                Err(TrapSignalError::NotOwner)
+            ));
+            Ok(())
+        }))
+        .expect("fiber starts");
+    assert_eq!(rx.recv_timeout(TIMEOUT), Ok(true));
+    let _ = vm.stop_blocking();
+}

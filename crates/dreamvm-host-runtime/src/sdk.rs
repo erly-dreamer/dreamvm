@@ -26,7 +26,7 @@ use dreamvm_core_word::{
 pub use dreamvm_fiber::{
     DEFAULT_STACK_BYTES, Delivery, DownObject, Fiber, FiberApplyError, FiberCallError,
     FiberDest as Dest, FiberExit, FiberSendError, NodeDownReason, NodeInfo, NodeType, RecvTimeout,
-    ReplyTo, classify_delivery_slab,
+    ReplyTo, TrapSignalError, classify_delivery_slab,
 };
 #[cfg(feature = "beam")]
 use dreamvm_nif::BeamException;
@@ -73,34 +73,6 @@ pub enum TryRecvError {
 }
 
 pub use dreamvm_os_signal::{OsSignal, SignalTrap};
-
-/// Why [`Node::trap_signal`] did not install a trap.
-#[derive(Debug, thiserror::Error)]
-pub enum TrapSignalError {
-    /// This VM does not own the process's OS signals; see [`VmConfig::os_signals`].
-    #[error("this VM does not own the process's OS signals")]
-    NotOwner,
-    /// No process can catch the signal (`SIGSTOP`).
-    #[error("{0:?} cannot be caught")]
-    Uncatchable(OsSignal),
-    /// This system cannot manage the signal.
-    #[error("{0:?} is not supported here")]
-    Unsupported(OsSignal),
-    /// The operating system refused the handler.
-    #[error("cannot install the signal handler: {0}")]
-    Install(#[source] std::io::Error),
-}
-
-impl From<dreamvm_os_signal::SetError> for TrapSignalError {
-    fn from(error: dreamvm_os_signal::SetError) -> Self {
-        match error {
-            dreamvm_os_signal::SetError::NotOwner => Self::NotOwner,
-            dreamvm_os_signal::SetError::Uncatchable(signal) => Self::Uncatchable(signal),
-            dreamvm_os_signal::SetError::Unsupported(signal) => Self::Unsupported(signal),
-            dreamvm_os_signal::SetError::Install(error) => Self::Install(error),
-        }
-    }
-}
 
 /// Signals from [`Node::trap_signal_stream`]; dropping it removes the trap.
 pub struct SignalStream {

@@ -1799,6 +1799,19 @@ impl CoreThreadCtx<'_> {
     }
 }
 
+/// Traps OS signals for fibers through their VM.
+struct FiberSignals(Arc<CoreNodeInner>);
+
+impl dreamvm_fiber::FiberSignalTrapper for FiberSignals {
+    fn trap_signal(
+        &self,
+        pid: RawWord,
+        signal: dreamvm_os_signal::OsSignal,
+    ) -> Result<(), dreamvm_os_signal::SetError> {
+        self.0.trap_signal_for(pid, signal)
+    }
+}
+
 /// OS signals trapped by processes: each trap lives until its process exits.
 pub(crate) type ProcessSignalTraps = Arc<
     Mutex<
@@ -2266,6 +2279,7 @@ impl FiberCoroutine for StackfulFiberDriver {
                 creation: Arc::clone(&self.inner.creation_cell),
                 beam_enabled,
                 timers: Some(Arc::clone(&self.inner.timers) as Arc<dyn FiberTimerProvider>),
+                signals: Some(Arc::new(FiberSignals(Arc::clone(&self.inner)))),
             });
             let guard = OwnerDownOnDrop {
                 owners: Arc::clone(&self.inner.owners),

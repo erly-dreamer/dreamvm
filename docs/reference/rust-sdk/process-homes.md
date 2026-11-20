@@ -433,7 +433,7 @@ timers. Their deliveries keep BEAM behavior, such as an immediate
 already gone. `trap_exit(true)` on a spec turns linked exits into
 `Delivery::Exit` messages for every home, from the body's first instruction. A
 registered name on a spec also resolves before the body starts.
-On a VM that owns the OS signals, an async or thread context's
+On a VM that owns the OS signals, an async, thread, or fiber context's
 `trap_signal(signal)` delivers each occurrence as `Delivery::Signal` until the
 process exits.
 

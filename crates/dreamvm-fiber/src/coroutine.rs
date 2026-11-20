@@ -126,6 +126,24 @@ pub struct FiberHostContext {
     pub beam_enabled: bool,
     /// Optional host timer provider (`send_after`, `start_timer`, `read_timer`, `cancel_timer`).
     pub timers: Option<Arc<dyn FiberTimerProvider>>,
+    /// Optional host OS-signal trapping (`Fiber::trap_signal`).
+    pub signals: Option<Arc<dyn FiberSignalTrapper>>,
+}
+
+/// Host hook trapping OS signals for a fiber's process on a VM that owns them.
+pub trait FiberSignalTrapper: Send + Sync {
+    /// Traps `signal` for `pid` until it exits; each occurrence arrives as a
+    /// signal delivery.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`dreamvm_os_signal::SetError`] when the VM does not own the
+    /// signals or cannot trap `signal`.
+    fn trap_signal(
+        &self,
+        pid: RawWord,
+        signal: dreamvm_os_signal::OsSignal,
+    ) -> Result<(), dreamvm_os_signal::SetError>;
 }
 
 impl FiberHostContext {
