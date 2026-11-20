@@ -588,6 +588,11 @@ impl AsyncHandle {
             .push_back(AsyncDriverCommand::Effect(effect));
     }
 
+    /// The next mailbox message already delivered to this home, without waiting.
+    pub fn try_recv(&self) -> Option<DetachedTerm> {
+        self.inner.lock().unwrap().inbound_msgs.pop_front()
+    }
+
     pub fn recv(&self) -> impl Future<Output = DetachedTerm> + '_ {
         core::future::poll_fn(|_cx| {
             let mut g = self.inner.lock().unwrap();

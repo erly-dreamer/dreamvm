@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use dreamvm_host_runtime::{
     Delivery, DownObject, FiberExit, Node, ProcessEffectError, ProcessHandle, ProcessSpec,
-    ShutdownOutcome, ThreadCtx, Vm, VmConfig, atom,
+    ShutdownOutcome, ThreadCtx, TryRecvError, Vm, VmConfig, atom,
 };
 use dreamvm_nif::core_codec::OwnedTerm;
 use erly_symbols::{Pid, Ref};
@@ -41,7 +41,10 @@ fn linked_to(node: &Node, peer: Pid) -> Pid {
 
 /// The next `DOWN`: its reference, object, and reason atom.
 fn next_down(ctx: &mut ThreadCtx<'_, '_>) -> (Ref, Pid, String) {
-    match ctx.recv_timeout::<OwnedTerm>(TIMEOUT).expect("DOWN arrives") {
+    match ctx
+        .recv_timeout::<OwnedTerm>(TIMEOUT)
+        .expect("DOWN arrives")
+    {
         Delivery::Down {
             mref,
             object: DownObject::Pid(pid),
@@ -182,5 +185,38 @@ fn trapping_async_context_gets_an_exit_message_for_a_gone_linkee() {
         (gone.pid().clone(), Some(atom("noproc")))
     );
     drop(gone);
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+}
+
+#[test]
+fn try_recv_reports_an_empty_mailbox_without_waiting() {
+    let vm = Vm::start_blocking(VmConfig::new()).expect("VM boots");
+    let node = vm.node();
+    let (tx, rx) = mpsc::channel();
+    node.spawn_process_blocking(ProcessSpec::thread(move |mut ctx| {
+        ctx.ready();
+        let empty = ctx.try_recv::<OwnedTerm>().err();
+        let me = ctx.self_pid();
+        ctx.send(me, atom("ping")).expect("self send");
+        let deadline = std::time::Instant::now() + TIMEOUT;
+        let got = loop {
+            match ctx.try_recv::<OwnedTerm>() {
+                Err(TryRecvError::Empty) if std::time::Instant::now() < deadline => {
+                    std::thread::yield_now();
+                }
+                other => {
+                    break other.map(
+                        |d| matches!(d, Delivery::Info(t) if t.as_atom() == Some(atom("ping"))),
+                    );
+                }
+            }
+        };
+        let _ = tx.send((empty, got));
+        Ok(())
+    }))
+    .expect("process starts");
+    let (empty, got) = rx.recv_timeout(TIMEOUT).expect("process reports");
+    assert_eq!(empty, Some(TryRecvError::Empty));
+    assert_eq!(got, Ok(true));
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }

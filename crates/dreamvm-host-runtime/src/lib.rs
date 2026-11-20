@@ -48,7 +48,7 @@ pub use sdk::{
     RestartType, SendError, ServiceContext, ServiceInitContext, ServiceSpec, ServiceStart,
     Shutdown, ShutdownError, ShutdownOutcome, SpawnError, SupervisorChild, SupervisorChildCounts,
     SupervisorChildStartError, SupervisorChildStatus, SupervisorHandle, SupervisorOperationError,
-    SupervisorSpec, SupervisorStartError, SupervisorStrategy, ThreadCtx, TypedAction,
+    SupervisorSpec, SupervisorStartError, SupervisorStrategy, ThreadCtx, TryRecvError, TypedAction,
     TypedCallReply, TypedGenServer, TypedHibernate, Vm, VmConfig, WaitError, atom,
     classify_delivery_slab, home,
 };

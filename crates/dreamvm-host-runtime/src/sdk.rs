@@ -63,6 +63,17 @@ pub use crate::errors::{
 pub use crate::node_dest::{IntoNodeDest, NodeDest};
 pub use crate::process_effects::{ProcessEffectError, ProcessMonitor};
 
+/// Why a non-blocking receive returned no message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum TryRecvError {
+    /// No message is waiting.
+    #[error("mailbox is empty")]
+    Empty,
+    /// The process or its VM has stopped.
+    #[error("mailbox is closed")]
+    Closed,
+}
+
 /// One destination's result from [`Node::multi_call_blocking`].
 #[derive(Debug)]
 pub struct MultiCallOutcome<T> {
@@ -514,6 +525,24 @@ impl AsyncCtx {
         ))
     }
 
+    /// Takes the next mailbox message without waiting.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TryRecvError::Empty`] when no message is waiting, or
+    /// [`TryRecvError::Closed`] once the VM has stopped.
+    pub fn try_recv<T>(&mut self) -> Result<Delivery<T>, TryRecvError>
+    where
+        T: for<'a> BeamDecode<'a>,
+    {
+        self.init_gate.mark_ready();
+        if self.node.core.inner.stopped.load(Ordering::Acquire) {
+            return Err(TryRecvError::Closed);
+        }
+        let det = self.inner.try_recv_raw().ok_or(TryRecvError::Empty)?;
+        self.node.classify(&det).ok_or(TryRecvError::Closed)
+    }
+
     /// Awaits and classifies the next mailbox message up to `timeout`.
     ///
     /// # Errors
@@ -777,6 +806,29 @@ impl ThreadCtx<'_, '_> {
                     n.creation,
                 ));
             }
+        }
+    }
+
+    /// Takes the next mailbox message without waiting.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TryRecvError::Empty`] when no message is waiting, or
+    /// [`TryRecvError::Closed`] once this process or the VM has stopped.
+    pub fn try_recv<T>(&mut self) -> Result<Delivery<T>, TryRecvError>
+    where
+        T: for<'a> BeamDecode<'a>,
+    {
+        self.init_gate.mark_ready();
+        if let Some(det) = self.inner.recv_raw(Duration::ZERO) {
+            return self.node.classify(&det).ok_or(TryRecvError::Closed);
+        }
+        if self.node.core.inner.stopped.load(Ordering::Acquire)
+            || !self.node.core.is_alive_raw(self.inner.raw_pid())
+        {
+            Err(TryRecvError::Closed)
+        } else {
+            Err(TryRecvError::Empty)
         }
     }
 
@@ -4099,6 +4151,22 @@ impl Node {
     /// Returns [`IntrospectionError::VmStopped`] if the VM has stopped.
     pub async fn memory_stats(&self) -> Result<MemoryStats, IntrospectionError> {
         self.memory_stats_blocking()
+    }
+
+    /// Classifies a mailbox message into a [`Delivery`].
+    fn classify<T>(&self, det: &DetachedTerm) -> Option<Delivery<T>>
+    where
+        T: for<'a> BeamDecode<'a>,
+    {
+        let n = &self.core.inner;
+        Some(classify_delivery_slab(
+            detached_to_slab(det)?,
+            &n.atoms,
+            Some(&n.resources),
+            Some(&n.nodes),
+            &n.node_atom,
+            n.creation,
+        ))
     }
 
     /// Resolves `to` for a send: a `global`/`via` lookup gets [`RESOLVE_TIMEOUT`].

@@ -1025,6 +1025,11 @@ impl CoreAsyncCtx {
         self.handle.recv().await
     }
 
+    /// The next message already in this actor's mailbox, without waiting.
+    pub fn try_recv_raw(&self) -> Option<DetachedTerm> {
+        self.handle.try_recv()
+    }
+
     /// Awaits and decodes the next message from this actor's mailbox.
     pub async fn recv<M>(&self) -> Result<M, CoreDecodeError>
     where
