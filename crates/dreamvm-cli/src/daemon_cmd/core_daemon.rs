@@ -1,27 +1,27 @@
 //! `CoreVm` sole-authority daemon and `erl` runtime driver.
 
 use std::collections::HashMap;
-use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use dreamvm::{CoreBootAction, CoreExecOutcome, CoreVm};
-use dreamvm_config::{BootMode, DistTlsVerify, VmConfig};
+use dreamvm_config::{BootMode, VmConfig};
 use dreamvm_core_code::{
     ApplyEntry, BootInstruction, BootScript, CodePath, CodePathSources, EMBEDDED_OTP_ROOT,
     EmbeddedArchive, KernelProcessEntry, RuntimeBundle, kernel_app_keys_from_code_path,
     pack_app_descriptor_etf, parse_boot_script, vm_args_code_dirs,
 };
 use dreamvm_node::EpmdOwnership;
-use dreamvm_node::core_node::{CoreDistributionRuntime, CoreDreamNode, CoreTlsConfig};
+use dreamvm_node::core_node::CoreDistributionRuntime;
 use erly_etf::Term as EtfTerm;
 use erly_symbols::{Atom, NodeName};
 
+use super::dist_bringup::{DistBringup, DistOptions, DistStartError};
 use super::*;
 use crate::core_engine::{
-    CoreEngineMode, CoreVmLimits, build_core_vm_configured, install_core_vm_subsystems,
+    CoreDistAttachment, CoreEngineMode, build_core_vm_configured, install_core_vm_subsystems,
 };
 
 #[allow(clippy::too_many_arguments)]
@@ -219,149 +219,60 @@ fn run_core_node_inner(
     let mut dist_rt: Option<CoreDistributionRuntime> = None;
     let mut epmd_port_override: Option<u16> = None;
 
-    if let Some(ref qualified_name) = config.node {
-        if config.dist.erl_dist_port.is_none() && config.dist.effective_epmd_module() != "erl_epmd"
-        {
-            return Err(DaemonError::usage(format!(
-                "selected pg startup with custom BEAM epmd_module {} is not \
-                 supported by configured distribution; use erl_epmd or ERL_DIST_PORT",
-                config.dist.effective_epmd_module()
-            )));
-        }
-        let cookie = resolve_configured_cookie(&config)?;
-        let local_name = NodeName::parse(qualified_name)
-            .map_err(|e| DaemonError::usage(format!("invalid node configuration: {e}")))?;
-
-        let configured_epmd_addr = config
-            .dist
-            .epmd
-            .unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 4369)));
-        let epmd_lease = if config.dist.erl_dist_port.is_some() {
-            None
-        } else {
-            Some(runtime.block_on(acquire_epmd(config.dist.epmd_mode, configured_epmd_addr))?)
+    if config.node.is_some()
+        && config.dist.erl_dist_port.is_none()
+        && config.dist.effective_epmd_module() != "erl_epmd"
+    {
+        return Err(DaemonError::usage(format!(
+            "selected pg startup with custom BEAM epmd_module {} is not \
+             supported by configured distribution; use erl_epmd or ERL_DIST_PORT",
+            config.dist.effective_epmd_module()
+        )));
+    }
+    let bringup = DistBringup::new(
+        config.clone(),
+        args.listen_port,
+        peer_cookies,
+        Arc::clone(vm.atoms()),
+        Arc::clone(&vm.code_server().nodes),
+        Arc::clone(vm.dir()),
+    );
+    let hooks = if let Some(ref qualified_name) = config.node {
+        let net_ticktime = match dreamvm_config::kernel_env_value(&env_tuples, "net_ticktime") {
+            Some(EtfTerm::Integer(nt)) if *nt > 0 => Some(Duration::from_secs(*nt as u64)),
+            Some(EtfTerm::SmallInteger(nt)) if *nt > 0 => Some(Duration::from_secs(u64::from(*nt))),
+            _ => None,
         };
-        let epmd_addr = epmd_lease
-            .as_ref()
-            .map(EpmdLease::address)
-            .unwrap_or(configured_epmd_addr);
-        if epmd_addr.port() != 4369 {
-            epmd_port_override = Some(epmd_addr.port());
+        let started = runtime
+            .block_on(bringup.start(DistOptions {
+                qualified_name: qualified_name.clone(),
+                hidden: is_hidden,
+                net_ticktime,
+                tick_intensity: None,
+            }))
+            .map_err(DistStartError::into_daemon_error)?;
+        if started.epmd_addr.port() != 4369 {
+            epmd_port_override = Some(started.epmd_addr.port());
         }
-
-        let mut node = CoreDreamNode::start(
-            local_name,
-            cookie,
-            Arc::clone(vm.atoms()),
-            Arc::clone(&vm.code_server().nodes),
-            Arc::clone(vm.dir()),
-        )
-        .map_err(|e| DaemonError::usage(format!("invalid node configuration: {e}")))?
-        .with_epmd(epmd_addr)
-        .with_visibility(!is_hidden);
-
-        if let Some(fixed_port) = config.dist.erl_dist_port {
-            node = node.with_erl_dist_port(fixed_port);
-        }
-        if let Some(EtfTerm::Integer(nt)) =
-            dreamvm_config::kernel_env_value(&env_tuples, "net_ticktime")
-            && *nt > 0
-        {
-            node = node.with_net_ticktime(Duration::from_secs(*nt as u64));
-        } else if let Some(EtfTerm::SmallInteger(nt)) =
-            dreamvm_config::kernel_env_value(&env_tuples, "net_ticktime")
-            && *nt > 0
-        {
-            node = node.with_net_ticktime(Duration::from_secs(u64::from(*nt)));
-        }
-        if let Some(tls_params) = &config.dist.tls {
-            let core_tls = match tls_params.verify {
-                DistTlsVerify::MutualAuth => {
-                    CoreTlsConfig::mutual_auth(&tls_params.cert, &tls_params.key, &tls_params.ca)
-                }
-                DistTlsVerify::ServerAuth => {
-                    CoreTlsConfig::server_auth(&tls_params.cert, &tls_params.key, &tls_params.ca)
-                }
-            };
-            node = node.with_tls(core_tls);
-        }
-        for (peer_str, peer_cookie) in &peer_cookies {
-            if let Ok(peer_name) = NodeName::parse(peer_str) {
-                node.set_peer_cookie(&peer_name, peer_cookie.clone());
-            }
-        }
-        node.enable_auto_beam_spawn();
-
-        let epmd_is_embedded = epmd_lease
-            .as_ref()
-            .is_some_and(|lease| lease.ownership() == EpmdOwnership::Embedded);
-        let node_arc = Arc::new(node);
-        let format_listen_err = |e: dreamvm_node::core_node::CoreNodeError| match e {
-            dreamvm_node::core_node::CoreNodeError::Epmd(msg) => DaemonError::load(format!(
-                "dist listen failed: EPMD registration failed: {msg}"
-            )),
-            other => DaemonError::load(format!("dist listen failed: {other}")),
-        };
-        let bound = runtime.block_on(async {
-            if let Some(port) = config.dist.erl_dist_port.or(args.listen_port) {
-                node_arc
-                    .listen(SocketAddr::from(([0, 0, 0, 0], port)))
-                    .await
-                    .map_err(format_listen_err)
-            } else if let Some((lo, hi)) = config.dist.port_range {
-                let mut last_err = None;
-                for p in lo..=hi {
-                    match node_arc.listen(SocketAddr::from(([0, 0, 0, 0], p))).await {
-                        Ok(addr) => return Ok(addr),
-                        Err(e) => last_err = Some(e),
-                    }
-                }
-                Err(DaemonError::load(format!(
-                    "dist listen failed across port range {lo}..={hi}: {}",
-                    last_err
-                        .map(|e| e.to_string())
-                        .unwrap_or_else(|| "empty range".to_owned())
-                )))
-            } else {
-                node_arc
-                    .listen(SocketAddr::from(([0, 0, 0, 0], 0)))
-                    .await
-                    .map_err(format_listen_err)
-            }
-        })?;
-
-        let started_rt = runtime
-            .block_on(async {
-                CoreDistributionRuntime::start_arc(Arc::clone(&node_arc), epmd_lease)
-            })
-            .map_err(|e| DaemonError::load(format!("dist runtime startup failed: {e}")))?;
-        if let Some(fixed_port) = config.dist.erl_dist_port {
-            daemon_note!(
-                "dreamvm daemon: {qualified_name} listening on dist port {bound} \
-                 (ERL_DIST_PORT={fixed_port}; EPMD bypassed -- peers connect directly)"
-            );
-        } else {
-            let epmd_kind = if epmd_is_embedded {
-                "embedded EPMD"
-            } else {
-                "external EPMD"
-            };
-            daemon_note!(
-                "dreamvm daemon: {qualified_name} listening on dist port {bound}, \
-                 registered with {epmd_kind} at {epmd_addr}"
-            );
-        }
-        vm.set_local_node_identity(qualified_name, node_arc.creation());
-        let _pg = install_core_vm_subsystems(
+        daemon_note!("{}", started.listening_note(&config));
+        vm.set_local_node_identity(qualified_name, started.node.creation());
+        let hooks = install_core_vm_subsystems(
             &vm,
-            Some(Arc::clone(&node_arc)),
-            Some(config.node_name_mode.is_long()),
+            CoreDistAttachment::Static {
+                node: Arc::clone(&started.node),
+                longnames: config.node_name_mode.is_long(),
+            },
             Some(tokio_handle.clone()),
         );
-        dist_rt = Some(started_rt);
+        dist_rt = Some(started.runtime);
+        hooks
     } else {
-        let _pg = install_core_vm_subsystems(&vm, None, None, Some(tokio_handle.clone()));
-    }
+        install_core_vm_subsystems(
+            &vm,
+            CoreDistAttachment::OnDemand(Arc::new(bringup)),
+            Some(tokio_handle.clone()),
+        )
+    };
 
     let mut boot_flags = boot_init_flags;
     let mut post_boot_flags = final_init_flags;
@@ -606,6 +517,7 @@ fn run_core_node_inner(
         None => EXIT_SUCCESS,
     };
 
+    runtime.block_on(hooks.finish_on_demand_shutdown());
     if let Some(rt_dist) = dist_rt.take() {
         let epmd_shutdown_note = if rt_dist
             .epmd_lease()

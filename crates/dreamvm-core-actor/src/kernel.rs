@@ -1287,6 +1287,22 @@ pub struct ScheduledBifTimer {
     pub payload: DetachedTerm,
 }
 
+/// The completed `net_kernel` start options handed to [`CoreSubsystemHooks::dist_start`]
+/// (`net_kernel:make_init_opts/1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CoreDistStartRequest {
+    /// The `name` option: a bare name or `Name@Host`.
+    pub name_atom: u32,
+    /// `name_domain =:= longnames`.
+    pub longnames: bool,
+    /// `net_ticktime`, in milliseconds and already a multiple of `tick_intensity`.
+    pub net_ticktime_ms: u64,
+    /// `net_tickintensity` (`4..=1000`).
+    pub tick_intensity: u32,
+    /// `hidden`.
+    pub hidden: bool,
+}
+
 /// Pluggable VM-wide runtime subsystem hooks (ports, socket monitors, distribution,
 /// OS-scheduler thread TLS bindings, and actor-exit resource cleanup) installed on
 /// [`PidSlotDirectory`] without introducing Tokio or upper-layer dependencies into `dreamvm-core-*`.
@@ -1722,6 +1738,34 @@ pub trait CoreSubsystemHooks: Send + Sync {
         }
         let _ = (peer_node_atom, cookie_atom);
         Err(atoms.intern("distribution_not_started"))
+    }
+
+    /// Starts distribution for `net_kernel:start/1,2` without blocking the caller's scheduler.
+    ///
+    /// On `Ok(())` the owner later sends `{Ref, ok}` or `{Ref, {error, Reason}}` to
+    /// `caller_pid`, where `Ref` is the local reference with id `reply_ref_id`. An `Err`
+    /// atom means no bring-up was attempted and no reply follows.
+    fn dist_start(
+        &self,
+        caller_pid: RawWord,
+        reply_ref_id: u64,
+        request: CoreDistStartRequest,
+        atoms: &AtomTable,
+    ) -> Result<(), u32> {
+        if let Some(delegate) = self.dist_delegate() {
+            return delegate.dist_start(caller_pid, reply_ref_id, request, atoms);
+        }
+        let _ = (caller_pid, reply_ref_id, request);
+        Err(atoms.intern("not_supported"))
+    }
+
+    /// Tears down distribution that [`Self::dist_start`] brought up and restores the
+    /// `nonode@nohost` identity. Returns `false` when no such distribution is running.
+    fn dist_stop(&self) -> bool {
+        if let Some(delegate) = self.dist_delegate() {
+            return delegate.dist_stop();
+        }
+        false
     }
 
     /// `erts_internal:dist_spawn_request(Node, {M, F, A}, Opts, Type)`.

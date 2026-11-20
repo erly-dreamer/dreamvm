@@ -3263,6 +3263,38 @@ pub fn dispatch_mfa_dynamic<'code>(
     dispatch_mfa_dynamic_with_kernel(env, pc, reds, mod_atom, fun_atom, arity, is_tail, None)
 }
 
+/// Routes the `net_kernel` child of a dynamically started `net_sup` to its native owner.
+///
+/// `net_kernel:start/1,2` runs OTP's `erl_distribution:start/1`, whose supervisor applies
+/// the child start `{net_kernel, start_link, [Opts]}` (`erl_distribution.erl:98`). DREAM
+/// terminates distribution in Rust, so that one start runs `dreamvm_net_kernel:start_link/1`,
+/// which brings the native transport up and registers the `net_kernel` surrogate. Every
+/// other call, including the rest of `net_kernel`, keeps its target.
+#[inline]
+fn native_net_kernel_child(
+    atoms: Option<&AtomTable>,
+    mod_atom: u32,
+    fun_atom: u32,
+    arity: u8,
+) -> u32 {
+    if arity != 1 {
+        return mod_atom;
+    }
+    let Some(atoms) = atoms else {
+        return mod_atom;
+    };
+    let is_child_start = atoms
+        .with_pair_str(mod_atom, fun_atom, |m, f| {
+            m == "net_kernel" && f == "start_link"
+        })
+        .unwrap_or(false);
+    if is_child_start {
+        atoms.intern("dreamvm_net_kernel")
+    } else {
+        mod_atom
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn dispatch_mfa_dynamic_with_kernel<'code>(
     env: &mut InterpTurnEnv<'_, 'code>,
@@ -3462,17 +3494,8 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
     bif_ic: Option<&BifIC>,
     mut kctx: Option<&mut KernelTurnCtx<'_>>,
 ) -> Result<Option<usize>, TurnOutcome> {
-    let arity_u = arity as usize;
-
-    // A traced BIF reports its call at its export entry, before its body runs, as
-    // OTP's export breakpoint does. Its `return_from` fires in `finish_bif_call_return`.
-    if let Some(kc) = kctx.as_deref_mut()
-        && (*kc.gates & dreamvm_core_actor::gate_bits::TRACE_CALLS) != 0
-        && is_native_bif_mfa_with_cs(env.atoms, env.code_server, mod_atom, fun_atom, arity)
-    {
-        let depth = env.call_frames.len() as u32 + 1;
-        crate::trace_ops::on_call_traced(env, kc, mod_atom, fun_atom, arity, true, depth);
-    }
+    let arity_u = (arity as usize).min(NUM_X_REGS);
+    let mod_atom = native_net_kernel_child(env.atoms, mod_atom, fun_atom, arity);
 
     // Fast path: `16 B` `BifIC` already resolved to a `CoreBifRegistry` slot (`O(1)` atomic load,
     // zero string/HashMap lookups!).

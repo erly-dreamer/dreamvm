@@ -392,6 +392,18 @@ pub enum CoreNodeError {
     CoreDist(#[from] CoreDistErr),
 }
 
+impl CoreNodeError {
+    /// EPMD refused to register the node name, OTP's `{error, duplicate_name}`
+    /// (`erl_epmd:wait_for_reg_reply/2`).
+    #[must_use]
+    pub fn is_duplicate_name(&self) -> bool {
+        matches!(
+            self,
+            Self::Epmd(EpmdTokioError::RegistrationRejected { .. })
+        )
+    }
+}
+
 /// Direction in which a peer connection was established.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CorePeerDirection {

@@ -2475,6 +2475,82 @@ pub fn try_eval_auth_or_dreamvm_internal_bif<'code>(
             };
             Some(Ok(RawWord::atom(res_a)))
         }
+        // `dreamvm_net_kernel:start_link/1` (the native `net_kernel` child of a dynamically
+        // started `net_sup`): `start_distribution(Name, NameDomain, NetTicktimeMs,
+        // TickIntensity, Hidden, Ref)` returns `ok` at once; the distribution owner later
+        // answers `{Ref, ok | {error, Reason}}`.
+        ("dreamvm_internal", "start_distribution", 6) => {
+            let longnames = match env.regs[1].as_atom() {
+                Some(a) if atoms.resolve(a).as_deref() == Some("longnames") => Some(true),
+                Some(a) if atoms.resolve(a).as_deref() == Some("shortnames") => Some(false),
+                _ => None,
+            };
+            let hidden = if env.regs[4] == RawWord::atom(ATOM_TRUE) {
+                Some(true)
+            } else if env.regs[4] == RawWord::atom(ATOM_FALSE) {
+                Some(false)
+            } else {
+                None
+            };
+            let request = match (
+                env.regs[0].as_atom(),
+                longnames,
+                env.regs[2].as_small().filter(|&ms| ms > 0),
+                env.regs[3].as_small().filter(|&n| (1..=1000).contains(&n)),
+                hidden,
+                extract_local_ref_id(env.heap, env.regs[5]),
+            ) {
+                (
+                    Some(name_atom),
+                    Some(longnames),
+                    Some(ms),
+                    Some(n),
+                    Some(hidden),
+                    Some(ref_id),
+                ) => Some((
+                    dreamvm_core_actor::kernel::CoreDistStartRequest {
+                        name_atom,
+                        longnames,
+                        net_ticktime_ms: ms as u64,
+                        tick_intensity: n as u32,
+                        hidden,
+                    },
+                    ref_id,
+                )),
+                _ => None,
+            };
+            let Some((request, ref_id)) = request else {
+                return Some(Err(raise_beam_error(
+                    env,
+                    pc,
+                    reds,
+                    ATOM_ERROR,
+                    RawWord::atom(ATOM_BADARG),
+                )));
+            };
+            let started = match kctx.dir.subsystems() {
+                Some(subs) => subs.dist_start(env.self_pid, ref_id, request, atoms),
+                None => Err(atoms.intern("not_supported")),
+            };
+            Some(match started {
+                Ok(()) => Ok(RawWord::atom(ATOM_OK)),
+                Err(reason) => Err(raise_beam_error(
+                    env,
+                    pc,
+                    reds,
+                    ATOM_ERROR,
+                    RawWord::atom(reason),
+                )),
+            })
+        }
+        ("dreamvm_internal", "stop_distribution", 0) => {
+            let stopped = kctx.dir.subsystems().is_some_and(|s| s.dist_stop());
+            Some(Ok(RawWord::atom(if stopped {
+                ATOM_TRUE
+            } else {
+                ATOM_FALSE
+            })))
+        }
         ("dreamvm_internal", "get_net_ticktime", 0) => {
             let secs = kctx
                 .dir

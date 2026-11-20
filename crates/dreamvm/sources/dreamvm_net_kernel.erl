@@ -47,7 +47,7 @@
 
 -behaviour(gen_server).
 
--export([start_link/0]).
+-export([start_link/0, start_link/1]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2,
          code_change/3]).
 
@@ -57,10 +57,150 @@
 %% We use the same name so `whereis(net_kernel)` resolves to this process and
 %% the dist-message router can deliver `{is_auth, _}` gen_server calls to it.
 start_link() ->
-    gen_server:start_link({local, net_kernel}, ?MODULE, [], []).
+    gen_server:start_link({local, net_kernel}, ?MODULE, static, []).
 
-init([]) ->
-    {ok, []}.
+%% start_link/1 -- the `net_kernel` child of a dynamically started `net_sup`.
+%%
+%% `net_kernel:start/1,2` runs OTP's own `erl_distribution:start/1`, whose
+%% `net_sup` child list ends with `{net_kernel, start_link, [Opts]}`
+%% (`lib/kernel/src/erl_distribution.erl:98`). The VM routes that one call
+%% here, so the loaded OTP supervisors stay in charge of the lifecycle and
+%% only the transport underneath them is native.
+%%
+%% The options are completed exactly as `net_kernel:make_init_opts/1` does
+%% (`lib/kernel/src/net_kernel.erl:922`), then handed to the native
+%% distribution owner, which binds the listener, registers with EPMD and
+%% publishes the node identity before it answers `{Ref, Result}`. The return
+%% values follow `net_kernel:start_link/1` (`net_kernel.erl:911`): `{ok, Pid}`,
+%% or `exit(nodistribution)` when the bring-up fails.
+start_link(Opts) when is_map(Opts) ->
+    #{name := Name,
+      name_domain := NameDomain,
+      net_ticktime := NetTicktime,
+      net_tickintensity := NetTickIntensity,
+      dist_listen := DistListen,
+      hidden := Hidden} = make_init_opts(Opts),
+    Ref = make_ref(),
+    Started =
+        case DistListen of
+            true ->
+                ok = dreamvm_internal:start_distribution(
+                       Name, NameDomain, NetTicktime, NetTickIntensity,
+                       Hidden, Ref),
+                receive {Ref, Result} -> Result end;
+            false ->
+                %% OTP's `start_protos_no_listen/4` path (and the dynamic
+                %% `undefined` node name it serves) has no native owner.
+                {error, dist_listen_false_not_supported}
+        end,
+    case Started of
+        ok ->
+            case gen_server:start_link({local, net_kernel}, ?MODULE, dynamic, []) of
+                {ok, Pid} ->
+                    {ok, Pid};
+                {error, {already_started, Pid}} ->
+                    {ok, Pid};
+                _Error ->
+                    _ = dreamvm_internal:stop_distribution(),
+                    exit(nodistribution)
+            end;
+        {error, {duplicate_name, Node}} ->
+            %% `start_protos_listen/6` and `proto_error/3` with `CleanHalt = false`
+            %% (`net_kernel.erl:2680`, `net_kernel.erl:2706`).
+            error_logger:info_msg("Protocol 'inet_tcp': the name " ++ atom_to_list(Node) ++
+                                      " seems to be in use by another Erlang node\n"),
+            exit(nodistribution);
+        {error, Reason} ->
+            %% `register_error/3` with `CleanHalt = false` (`net_kernel.erl:2699`).
+            error_logger:info_msg(
+              "Protocol 'inet_tcp': " ++
+                  lists:flatten(io_lib:format("register/listen error: ~p", [Reason])) ++
+                  "\n"),
+            exit(nodistribution)
+    end.
+
+make_init_opts(Opts) ->
+    NTT1 = case maps:find(net_ticktime, Opts) of
+               {ok, NTT0} ->
+                   NTT0 * 1000;
+               error ->
+                   case application:get_env(kernel, net_ticktime) of
+                       {ok, NTT0} when is_integer(NTT0), NTT0 < 1 ->
+                           1000;
+                       {ok, NTT0} when is_integer(NTT0) ->
+                           NTT0 * 1000;
+                       _ ->
+                           60000
+                   end
+           end,
+    NTI = case maps:find(net_tickintensity, Opts) of
+              {ok, NTI0} ->
+                  NTI0;
+              error ->
+                  case application:get_env(kernel, net_tickintensity) of
+                      {ok, NTI0} when is_integer(NTI0), NTI0 < 4 ->
+                          4;
+                      {ok, NTI0} when is_integer(NTI0), NTI0 > 1000 ->
+                          1000;
+                      {ok, NTI0} when is_integer(NTI0) ->
+                          NTI0;
+                      _ ->
+                          4
+                  end
+          end,
+    NTT = if NTT1 rem NTI =:= 0 -> NTT1;
+             true -> ((NTT1 div NTI) + 1) * NTI
+          end,
+    ND = maps:get(name_domain, Opts, longnames),
+    DL = case lists:splitwith(fun(C) -> C =/= $@ end,
+                              atom_to_list(maps:get(name, Opts))) of
+             {"undefined", _} ->
+                 false;
+             _ ->
+                 case maps:find(dist_listen, Opts) of
+                     error -> dist_listen_argument();
+                     {ok, false} -> false;
+                     _ -> true
+                 end
+         end,
+    H = case DL of
+            false ->
+                true;
+            true ->
+                case maps:find(hidden, Opts) of
+                    error -> hidden_argument();
+                    {ok, true} -> true;
+                    _ -> false
+                end
+        end,
+    Opts#{net_ticktime => NTT,
+          net_tickintensity => NTI,
+          name_domain => ND,
+          dist_listen => DL,
+          hidden => H}.
+
+dist_listen_argument() ->
+    case init:get_argument(dist_listen) of
+        {ok, [["false" | _] | _]} -> false;
+        _ -> true
+    end.
+
+hidden_argument() ->
+    case init:get_argument(hidden) of
+        {ok, [[] | _]} -> true;
+        {ok, [["true" | _] | _]} -> true;
+        _ -> false
+    end.
+
+%% The state records which owner started distribution: `static` for a
+%% `-sname`/`-name` boot, `dynamic` for `net_kernel:start/1,2`. Only the
+%% dynamic owner tears the native transport down when `net_sup` stops it.
+init(Owner) ->
+    case Owner of
+        dynamic -> process_flag(trap_exit, true);
+        static -> ok
+    end,
+    {ok, Owner}.
 
 %% The single call this shim exists to handle: `net_adm:ping/1` sends
 %% `{is_auth, CallerNode}` as a `gen_server:call` to `{net_kernel, PeerNode}`.
@@ -141,6 +281,9 @@ handle_cast(_Msg, State) ->
 handle_info(_Msg, State) ->
     {noreply, State}.
 
+terminate(_Reason, dynamic) ->
+    _ = dreamvm_internal:stop_distribution(),
+    ok;
 terminate(_Reason, _State) ->
     ok.
 

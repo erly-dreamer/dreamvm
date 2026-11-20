@@ -11,24 +11,27 @@ use std::time::Duration;
 
 use dreamvm::{CoreExecOutcome, CoreJitBackend, CoreVm, CoreVmConfig, CoreVmError};
 use dreamvm_bif_pg::core_pg::{CorePgService, set_current_core_pg_service};
+use dreamvm_core_actor::kernel::CoreDistStartRequest;
 use dreamvm_core_actor::{
     CoreSubsystemHooks, DetachedTerm, PidSlotDirectory, SignalEnvelope, alloc_kernel_ref_id,
 };
-use dreamvm_core_code::{CodePath, RuntimeBundle};
-use dreamvm_core_heap::etf_wire::{EXT_KIND_PID, EXT_KIND_REF};
+use dreamvm_core_code::{CodePath, CodeServer, RuntimeBundle};
+use dreamvm_core_heap::etf_wire::{EXT_KIND_PID, EXT_KIND_REF, VmIdentity};
 use dreamvm_core_heap::region::RegionOwner;
 use dreamvm_core_word::{
-    ATOM_BADARG, ATOM_DOWN, ATOM_ERROR, ATOM_EXIT_UPPER, ATOM_PROCESS, AtomTable, HDR_EXTERNAL_ID,
-    HDR_SUBTAG_MASK, HeaderWord, NodeIdentityTable, NodeSlot, RawWord, SPACE_YOUNG, TAG_BOXED,
-    TAG_CONS, TAG_MASK,
+    ATOM_BADARG, ATOM_DOWN, ATOM_ERROR, ATOM_EXIT_UPPER, ATOM_OK, ATOM_PROCESS, AtomTable,
+    HDR_EXTERNAL_ID, HDR_SUBTAG_MASK, HeaderWord, NodeIdentityTable, NodeSlot, RawWord,
+    SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_MASK,
 };
 use dreamvm_distribution::core_dist::{CoreMonitorTarget, OutboundSpawnReplyMode, RemoteWireRef};
 use dreamvm_host_runtime::{AttachedVm, NativeChildAttachment, VmNativeChildren};
 use dreamvm_node::core_node::{
-    CoreDreamNode, CoreMonitorNodesOpts, CoreNodeError, CoreNodeTypeOpt, CoreNodesKind,
+    CoreDistributionRuntime, CoreDreamNode, CoreMonitorNodesOpts, CoreNodeError, CoreNodeTypeOpt,
+    CoreNodesKind,
 };
 use erly_symbols::NodeName;
 
+use crate::daemon_cmd::{DistBringup, DistOptions, DistStartError, StartedDist};
 use crate::{EXIT_EXCEPTION, EXIT_INTERNAL, EXIT_LOAD_ERROR, EXIT_SUCCESS, RunTarget, daemon_cmd};
 
 /// Execution tier selected for [`CoreVm`].
@@ -205,16 +208,40 @@ fn parse_schedulers_from_tokens_and_env(tokens: &[String], default_single: bool)
     }
 }
 
-/// Installs [`CorePgService`], optional [`CoreDreamNode`] distribution hooks, and the
+/// How the installed hooks reach a distribution node.
+pub(crate) enum CoreDistAttachment {
+    /// Not distributed, and `net_kernel:start/1,2` cannot start a node (`dreamvm run`).
+    Unavailable,
+    /// A `-sname`/`-name` boot node, fixed for the VM's lifetime.
+    Static {
+        node: Arc<CoreDreamNode>,
+        longnames: bool,
+    },
+    /// Not distributed yet; `net_kernel:start/1,2` starts a node from this configuration.
+    OnDemand(Arc<DistBringup>),
+}
+
+/// Installs [`CorePgService`], the [`CoreDreamNode`] distribution hooks, and the
 /// `dreamvm:spawn_native/2,3` host for registered Rust children and native `os_mon`
 /// workers onto `vm`.
 pub(crate) fn install_core_vm_subsystems(
     vm: &CoreVm,
-    node: Option<Arc<CoreDreamNode>>,
-    longnames: Option<bool>,
+    attachment: CoreDistAttachment,
     tokio_handle: Option<tokio::runtime::Handle>,
-) -> Arc<CorePgService> {
-    let (node_name, creation) = match &node {
+) -> Arc<CoreNodeSubsystemHooks> {
+    let (state, bringup) = match attachment {
+        CoreDistAttachment::Unavailable => (DistState::default(), None),
+        CoreDistAttachment::Static { node, longnames } => (
+            DistState {
+                node: Some(node),
+                longnames: Some(longnames),
+                ..DistState::default()
+            },
+            None,
+        ),
+        CoreDistAttachment::OnDemand(bringup) => (DistState::default(), Some(bringup)),
+    };
+    let (node_name, creation) = match &state.node {
         Some(n) => (n.local_name().as_str().to_owned(), n.creation()),
         None => ("nonode@nohost".to_owned(), 0),
     };
@@ -248,25 +275,27 @@ pub(crate) fn install_core_vm_subsystems(
     let hooks = Arc::new(CoreNodeSubsystemHooks {
         dir: Arc::clone(vm.dir()),
         pg_service: Arc::clone(&pg_service),
-        node,
-        longnames,
+        dist: Arc::new(DistSlot {
+            state: Mutex::new(state),
+            bringup,
+            dir: Arc::clone(vm.dir()),
+            code_server: vm.code_server(),
+            atoms: Arc::clone(vm.atoms()),
+        }),
         tokio_handle,
         nodes_table,
         remote_monitors: Mutex::new(HashMap::new()),
         next_unlink_id: AtomicU64::new(1),
         _native_children: native_children,
     });
-    if vm.install_external_subsystem_hooks(hooks).is_err() {
-        unreachable!("a VM's subsystem hooks are installed once, when it boots");
-    }
-    pg_service
+    vm.set_external_subsystem_hooks(Some(Arc::clone(&hooks) as Arc<dyn CoreSubsystemHooks>));
+    hooks
 }
 
-struct CoreNodeSubsystemHooks {
+pub(crate) struct CoreNodeSubsystemHooks {
     dir: Arc<PidSlotDirectory>,
     pg_service: Arc<CorePgService>,
-    node: Option<Arc<CoreDreamNode>>,
-    longnames: Option<bool>,
+    dist: Arc<DistSlot>,
     tokio_handle: Option<tokio::runtime::Handle>,
     nodes_table: Arc<NodeIdentityTable>,
     remote_monitors: Mutex<HashMap<u64, (NodeName, CoreMonitorTarget)>>,
@@ -275,9 +304,169 @@ struct CoreNodeSubsystemHooks {
     _native_children: NativeChildAttachment,
 }
 
+/// The node this VM currently runs as.
+///
+/// A boot node is fixed when the hooks are installed. With an on-demand
+/// configuration, `net_kernel:start/1,2` publishes a node here and the
+/// `net_kernel` child's termination withdraws it again.
+struct DistSlot {
+    state: Mutex<DistState>,
+    bringup: Option<Arc<DistBringup>>,
+    dir: Arc<PidSlotDirectory>,
+    code_server: Arc<CodeServer>,
+    atoms: Arc<AtomTable>,
+}
+
+#[derive(Default)]
+struct DistState {
+    node: Option<Arc<CoreDreamNode>>,
+    longnames: Option<bool>,
+    /// The accept loop and EPMD lease of an on-demand node.
+    runtime: Option<CoreDistributionRuntime>,
+    /// An on-demand bring-up is in flight.
+    starting: bool,
+    /// The identity an on-demand node replaced, restored when it stops.
+    replaced_identity: Option<(u32, VmIdentity)>,
+}
+
+impl DistSlot {
+    fn node(&self) -> Option<Arc<CoreDreamNode>> {
+        lock_dist(&self.state).node.clone()
+    }
+
+    fn longnames(&self) -> Option<bool> {
+        lock_dist(&self.state).longnames
+    }
+
+    /// Answers `{Ref, Result}` to the `dreamvm_net_kernel` caller.
+    fn reply(&self, caller_pid: RawWord, ref_id: u64, result: DistReply) {
+        let atoms = &self.atoms;
+        let payload = build_detached_tuple_on_fresh_owner(|owner| {
+            let result_w = match result {
+                DistReply::Ok => RawWord::atom(ATOM_OK),
+                DistReply::DuplicateName(node_atom) => {
+                    let reason = alloc_tuple_on_owner(
+                        owner,
+                        &[
+                            RawWord::atom(atoms.intern("duplicate_name")),
+                            RawWord::atom(node_atom),
+                        ],
+                    );
+                    alloc_tuple_on_owner(owner, &[RawWord::atom(ATOM_ERROR), reason])
+                }
+                DistReply::InfoMsg(text) => {
+                    let text_w = alloc_charlist_on_owner(owner, text.as_bytes());
+                    let reason = alloc_tuple_on_owner(
+                        owner,
+                        &[RawWord::atom(atoms.intern("info_msg")), text_w],
+                    );
+                    alloc_tuple_on_owner(owner, &[RawWord::atom(ATOM_ERROR), reason])
+                }
+                DistReply::Failed(text) => {
+                    let text_w = alloc_charlist_on_owner(owner, text.as_bytes());
+                    alloc_tuple_on_owner(owner, &[RawWord::atom(ATOM_ERROR), text_w])
+                }
+            };
+            let ref_w = alloc_local_ref_on_owner(owner, ref_id);
+            alloc_tuple_on_owner(owner, &[ref_w, result_w])
+        });
+        let _ = self.dir.send_signal(
+            caller_pid,
+            SignalEnvelope::Message {
+                from: RawWord::nil(),
+                payload,
+            },
+        );
+    }
+
+    /// Publishes `started` as this VM's node, or reports why there is none.
+    fn finish_start(
+        &self,
+        caller_pid: RawWord,
+        ref_id: u64,
+        longnames: bool,
+        started: Result<StartedDist, DistStartError>,
+        requested_node: &str,
+    ) {
+        let mut state = lock_dist(&self.state);
+        state.starting = false;
+        let started = match started {
+            Ok(started) => started,
+            Err(error) => {
+                drop(state);
+                let reply = if error.is_duplicate_name() {
+                    DistReply::DuplicateName(self.atoms.intern(requested_node))
+                } else {
+                    let text = error.message();
+                    tracing::warn!("net_kernel:start distribution bring-up failed: {text}");
+                    DistReply::Failed(text)
+                };
+                self.reply(caller_pid, ref_id, reply);
+                return;
+            }
+        };
+        if let Some(bringup) = &self.bringup {
+            tracing::info!("{}", started.listening_note(bringup.config()));
+        }
+        let name = started.node.local_name().as_str().to_owned();
+        state.replaced_identity = Some((
+            self.dir.local_node_atom(),
+            self.code_server.local_vm_identity(),
+        ));
+        self.dir.set_local_node_atom(self.atoms.intern(&name));
+        self.code_server.set_local_vm_identity(VmIdentity::new(
+            &self.atoms,
+            &name,
+            started.node.creation(),
+        ));
+        state.node = Some(started.node);
+        state.longnames = Some(longnames);
+        state.runtime = Some(started.runtime);
+        drop(state);
+        self.reply(caller_pid, ref_id, DistReply::Ok);
+    }
+}
+
+/// What `net_kernel:start/1,2` hears back from the distribution owner.
+enum DistReply {
+    Ok,
+    /// EPMD refused the name.
+    DuplicateName(u32),
+    /// The name was refused with this `error_logger:info_msg/1` text.
+    InfoMsg(&'static str),
+    /// The bring-up failed for this reason.
+    Failed(String),
+}
+
+fn lock_dist(state: &Mutex<DistState>) -> std::sync::MutexGuard<'_, DistState> {
+    state.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn alloc_charlist_on_owner(owner: &mut RegionOwner, bytes: &[u8]) -> RawWord {
+    let mut list = RawWord::NIL;
+    for &b in bytes.iter().rev() {
+        list = alloc_cons_on_owner(owner, RawWord::small(i64::from(b)), list);
+    }
+    list
+}
+
+impl CoreNodeSubsystemHooks {
+    fn node(&self) -> Option<Arc<CoreDreamNode>> {
+        self.dist.node()
+    }
+
+    /// Ends an on-demand node still running when the VM exits.
+    pub(crate) async fn finish_on_demand_shutdown(&self) {
+        let runtime = lock_dist(&self.dist.state).runtime.take();
+        if let Some(runtime) = runtime {
+            runtime.finish_shutdown().await;
+        }
+    }
+}
+
 impl CoreNodeSubsystemHooks {
     fn ensure_connected(&self, peer: &NodeName, noconnect: bool) -> bool {
-        let Some(ref node) = self.node else {
+        let Some(node) = self.node() else {
             return false;
         };
         if node.is_connected(peer) {
@@ -413,27 +602,26 @@ impl CoreSubsystemHooks for CoreNodeSubsystemHooks {
 
     fn on_actor_exit(&self, dead_pid: RawWord, _reason_atom: u32, reason: &DetachedTerm) {
         self.pg_service.on_process_exit(dead_pid);
-        if let Some(ref node) = self.node {
+        if let Some(node) = self.node() {
             node.notify_local_process_exit(dead_pid, reason.clone());
         }
     }
 
     fn dist_is_alive(&self) -> bool {
-        self.node.is_some()
+        self.node().is_some()
     }
 
     fn dist_longnames(&self) -> Option<bool> {
-        self.longnames
+        self.dist.longnames()
     }
 
     fn dist_get_net_ticktime(&self) -> u64 {
-        self.node
-            .as_ref()
+        self.node()
             .map_or(60, |n| n.net_ticktime().as_secs().max(1))
     }
 
     fn dist_set_net_ticktime(&self, secs: u64) -> &'static str {
-        let (Some(node), Some(rt)) = (&self.node, &self.tokio_handle) else {
+        let (Some(node), Some(rt)) = (self.node(), &self.tokio_handle) else {
             return "ignored";
         };
         let clamped = secs.max(1);
@@ -468,7 +656,7 @@ impl CoreSubsystemHooks for CoreNodeSubsystemHooks {
                 v
             }
         };
-        if let Some(ref node) = self.node {
+        if let Some(node) = self.node() {
             Ok(node
                 .nodes_list(&kinds)
                 .into_iter()
@@ -493,7 +681,7 @@ impl CoreSubsystemHooks for CoreNodeSubsystemHooks {
     }
 
     fn dist_connect_node(&self, node_atom: u32, atoms: &AtomTable) -> Result<u32, u32> {
-        let (Some(node), Some(rt)) = (&self.node, &self.tokio_handle) else {
+        let (Some(node), Some(rt)) = (self.node(), &self.tokio_handle) else {
             return Ok(atoms.intern("ignored"));
         };
         let Some(name_str) = atoms.resolve(node_atom) else {
@@ -510,7 +698,7 @@ impl CoreSubsystemHooks for CoreNodeSubsystemHooks {
     }
 
     fn dist_disconnect_node(&self, node_atom: u32, atoms: &AtomTable) -> Result<u32, u32> {
-        let (Some(node), Some(rt)) = (&self.node, &self.tokio_handle) else {
+        let (Some(node), Some(rt)) = (self.node(), &self.tokio_handle) else {
             return Ok(atoms.intern("ignored"));
         };
         let Some(name_str) = atoms.resolve(node_atom) else {
@@ -570,7 +758,7 @@ impl CoreSubsystemHooks for CoreNodeSubsystemHooks {
                 _ => return Err(ATOM_BADARG),
             }
         }
-        if let Some(ref node) = self.node {
+        if let Some(node) = self.node() {
             let _ = node.monitor_nodes(caller_pid, flag, parsed);
         }
         Ok(())
@@ -594,7 +782,7 @@ impl CoreSubsystemHooks for CoreNodeSubsystemHooks {
         allow_passive_connect: bool,
         atoms: &AtomTable,
     ) -> Result<(), u32> {
-        let (Some(node), Some(rt)) = (&self.node, &self.tokio_handle) else {
+        let (Some(node), Some(rt)) = (self.node(), &self.tokio_handle) else {
             return dreamvm_core_actor::monitor_node_when_not_alive(node_atom, atoms);
         };
         let Some(name_str) = atoms.resolve(node_atom) else {
@@ -641,7 +829,7 @@ impl CoreSubsystemHooks for CoreNodeSubsystemHooks {
         heap: &mut RegionOwner,
         _atoms: &AtomTable,
     ) -> Result<&'static str, u32> {
-        let Some(ref node) = self.node else {
+        let Some(node) = self.node() else {
             return Ok(if noconnect { "noconnect" } else { "ok" });
         };
         let (to_slot, remote_id_serial) =
@@ -670,7 +858,7 @@ impl CoreSubsystemHooks for CoreNodeSubsystemHooks {
         heap: &mut RegionOwner,
         _atoms: &AtomTable,
     ) -> Result<&'static str, u32> {
-        let Some(ref node) = self.node else {
+        let Some(node) = self.node() else {
             return Ok(if noconnect { "noconnect" } else { "ok" });
         };
         let wire_ref = read_ext_ref_from_owner(heap, remote_alias_ref_word).ok_or(ATOM_BADARG)?;
@@ -699,7 +887,7 @@ impl CoreSubsystemHooks for CoreNodeSubsystemHooks {
         heap: &mut RegionOwner,
         atoms: &AtomTable,
     ) -> Result<&'static str, u32> {
-        let Some(ref node) = self.node else {
+        let Some(node) = self.node() else {
             return Ok(if noconnect { "noconnect" } else { "ok" });
         };
         let Some(name_str) = atoms.resolve(node_atom) else {
@@ -727,7 +915,7 @@ impl CoreSubsystemHooks for CoreNodeSubsystemHooks {
         heap: &mut RegionOwner,
         atoms: &AtomTable,
     ) -> Result<(), u32> {
-        let Some(ref node) = self.node else {
+        let Some(node) = self.node() else {
             return Err(ATOM_BADARG);
         };
         let (to_slot, remote_id_serial) =
@@ -771,7 +959,7 @@ impl CoreSubsystemHooks for CoreNodeSubsystemHooks {
         heap: &RegionOwner,
         _atoms: &AtomTable,
     ) -> Result<(), u32> {
-        let Some(ref node) = self.node else {
+        let Some(node) = self.node() else {
             return Ok(());
         };
         let Some((to_slot, remote_id_serial)) = read_ext_pid_from_owner(heap, remote_pid_word)
@@ -796,7 +984,7 @@ impl CoreSubsystemHooks for CoreNodeSubsystemHooks {
         heap: &mut RegionOwner,
         atoms: &AtomTable,
     ) -> Result<(), u32> {
-        let Some(ref node) = self.node else {
+        let Some(node) = self.node() else {
             return Err(ATOM_BADARG);
         };
         let noconn = atoms.intern("noconnection");
@@ -894,7 +1082,7 @@ impl CoreSubsystemHooks for CoreNodeSubsystemHooks {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&mon_ref_id);
-        if let (Some(node), Some((peer, target))) = (&self.node, entry) {
+        if let (Some(node), Some((peer, target))) = (self.node(), entry) {
             let _ = node.demonitor_p(&peer, caller_pid, target, mon_ref_id);
         }
     }
@@ -907,7 +1095,7 @@ impl CoreSubsystemHooks for CoreNodeSubsystemHooks {
         heap: &mut RegionOwner,
         _atoms: &AtomTable,
     ) -> Result<(), u32> {
-        let Some(ref node) = self.node else {
+        let Some(node) = self.node() else {
             return Err(ATOM_BADARG);
         };
         let (to_slot, remote_id_serial) =
@@ -923,7 +1111,7 @@ impl CoreSubsystemHooks for CoreNodeSubsystemHooks {
     }
 
     fn dist_get_cookie(&self, peer_node_atom: Option<u32>, atoms: &AtomTable) -> Result<u32, u32> {
-        let Some(ref node) = self.node else {
+        let Some(node) = self.node() else {
             return Ok(atoms.intern("nocookie"));
         };
         let cookie_str = match peer_node_atom {
@@ -942,7 +1130,7 @@ impl CoreSubsystemHooks for CoreNodeSubsystemHooks {
         cookie_atom: u32,
         atoms: &AtomTable,
     ) -> Result<(), u32> {
-        let Some(ref node) = self.node else {
+        let Some(node) = self.node() else {
             return Err(atoms.intern("distribution_not_started"));
         };
         let cookie_str = atoms.resolve(cookie_atom).ok_or(ATOM_BADARG)?;
@@ -958,6 +1146,75 @@ impl CoreSubsystemHooks for CoreNodeSubsystemHooks {
             }
         }
         Ok(())
+    }
+
+    fn dist_start(
+        &self,
+        caller_pid: RawWord,
+        reply_ref_id: u64,
+        request: CoreDistStartRequest,
+        atoms: &AtomTable,
+    ) -> Result<(), u32> {
+        let (Some(bringup), Some(rt)) = (&self.dist.bringup, &self.tokio_handle) else {
+            return Err(atoms.intern("not_supported"));
+        };
+        let name = atoms.resolve(request.name_atom).ok_or(ATOM_BADARG)?;
+        let qualified_name = match DistBringup::qualify(&name, request.longnames) {
+            Ok(qualified) => qualified,
+            Err(text) => {
+                self.dist
+                    .reply(caller_pid, reply_ref_id, DistReply::InfoMsg(text));
+                return Ok(());
+            }
+        };
+        {
+            let mut state = lock_dist(&self.dist.state);
+            if state.node.is_some() || state.starting {
+                return Err(atoms.intern("already_started"));
+            }
+            state.starting = true;
+        }
+        let slot = Arc::clone(&self.dist);
+        let bringup = Arc::clone(bringup);
+        rt.spawn(async move {
+            let started = bringup
+                .start(DistOptions {
+                    qualified_name: qualified_name.clone(),
+                    hidden: request.hidden,
+                    net_ticktime: Some(Duration::from_millis(request.net_ticktime_ms)),
+                    tick_intensity: Some(request.tick_intensity),
+                })
+                .await;
+            slot.finish_start(
+                caller_pid,
+                reply_ref_id,
+                request.longnames,
+                started,
+                &qualified_name,
+            );
+        });
+        Ok(())
+    }
+
+    fn dist_stop(&self) -> bool {
+        let Some(rt) = &self.tokio_handle else {
+            return false;
+        };
+        let (node, runtime, replaced) = {
+            let mut state = lock_dist(&self.dist.state);
+            let Some(runtime) = state.runtime.take() else {
+                return false;
+            };
+            state.longnames = None;
+            (state.node.take(), runtime, state.replaced_identity.take())
+        };
+        if let Some((node_atom, identity)) = replaced {
+            self.dist.dir.set_local_node_atom(node_atom);
+            self.dist.code_server.set_local_vm_identity(identity);
+        }
+        drop(node);
+        rt.spawn(runtime.finish_shutdown());
+        true
     }
 
     fn dist_spawn_request(
@@ -1104,7 +1361,7 @@ impl CoreSubsystemHooks for CoreNodeSubsystemHooks {
         };
 
         let noconn = atoms.intern("noconnection");
-        let Some(ref node) = self.node else {
+        let Some(node) = self.node() else {
             send_error_reply(noconn);
             return Ok((req_ref_id, mon_opt));
         };
@@ -1212,21 +1469,15 @@ fn run_cmd_on_core_vm_inner(
     }
 
     let (sched_total, sched_online) = parse_schedulers_from_tokens_and_env(&[], true);
-    let mut vm = match build_core_vm_configured(
-        mode,
-        sched_total,
-        sched_online,
-        default_unicode_io(),
-        CoreVmLimits::default(),
-        std::sync::Arc::new(dreamvm_resources::env_store::EnvStore::from_host()),
-    ) {
-        Ok(v) => v,
-        Err(err) => {
-            eprintln!("error: {err}");
-            return ExitCode::from(EXIT_INTERNAL);
-        }
-    };
-    let _pg = install_core_vm_subsystems(&vm, None, None, None);
+    let mut vm =
+        match build_core_vm_configured(mode, sched_total, sched_online, default_unicode_io()) {
+            Ok(v) => v,
+            Err(err) => {
+                eprintln!("error: {err}");
+                return ExitCode::from(EXIT_INTERNAL);
+            }
+        };
+    let _hooks = install_core_vm_subsystems(&vm, CoreDistAttachment::Unavailable, None);
     vm.configure_code_path(code_path.clone());
 
     let load_res = match run_target {
