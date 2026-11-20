@@ -60,8 +60,7 @@ fn a_failing_init_is_reported_as_init_failed_not_a_timeout() {
                 .child(ready_worker("ok"))
                 .child(failing),
         )
-        .err()
-        .expect("the second child fails its init");
+        .expect_err("the second child fails its init");
     let SpecError::InitialChild {
         id,
         source:
@@ -88,8 +87,7 @@ fn readiness_waits_are_bounded_by_the_init_timeout() {
     let error = vm
         .node()
         .spawn_supervisor_blocking(SupervisorSpec::new().child(stuck))
-        .err()
-        .expect("the child never reports ready");
+        .expect_err("the child never reports ready");
     assert!(
         matches!(
             &error,
