@@ -15,14 +15,17 @@ use sdk::codec::{
     encode_to_bif_ctx,
 };
 use sdk::embed::{
-    ApplicationBundle, ApplicationBundleError, BeamEnvironment, BeamEnvironmentError, BootError,
-    ChildCommandInstallError, ChildCommandPolicyError, EmbeddedApplication, LimitError,
-    RuntimeArchiveError, RuntimeBundle, RuntimeBundleError, SchedulerTopology,
-    SchedulerTopologyError,
+    AppKeysLoadError, ApplicationBundle, ApplicationBundleError, BeamBootErrorNodeExt,
+    BeamEnvironment, BeamEnvironmentError, BootError, BootExecError, ChildCommandInstallError,
+    ChildCommandPolicyError, EmbeddedApplication, EpmdOwnership, EpmdStartError, EpmdStrategy,
+    LimitError, LocalClusterConfig, LocalClusterStartError, NamedNodeBootError, NamedNodeConfig,
+    NativeImportTargets, NodeCoordError, RuntimeArchiveError, RuntimeBundle, RuntimeBundleError,
+    SchedulerRuntimeError, SchedulerTopology, SchedulerTopologyError, SpawnLimitError,
+    VmConfigNodeExt,
 };
 use sdk::imports::{ImportError, beam_module};
 use sdk::introspection::{IntrospectionError, MemoryStats, ProcessSummary};
-use sdk::messaging::ReplyTo;
+use sdk::messaging::{NodeDownReason, NodeInfo, ReplyTo, Sig};
 use sdk::prelude::*;
 use sdk::process::raw::{Action, Call, CallReply, EffectError, EtfTerm, GenServer};
 use sdk::process::{
@@ -33,7 +36,7 @@ use sdk::process::{
     SupervisorChildStartError, SupervisorOperationError, ThreadCtx, TryRecvError, WaitError, atom,
 };
 use sdk::resources::{
-    NifResource, OnOwnerDown, Resource, ResourceError, ResourceOwner, ResourceOwnerError,
+    CorePid, NifResource, OnOwnerDown, Resource, ResourceError, ResourceOwner, ResourceOwnerError,
     ResourceState, resource,
 };
 
@@ -312,7 +315,164 @@ pub fn configure_library_dirs() -> VmConfig {
 
 /// Embedded node identity is configurable through the one-dependency SDK.
 pub fn configure_named_node() -> VmConfig {
-    VmConfig::new().named_node("consumer@127.0.0.1")
+    VmConfig::new().named_node(
+        NamedNodeConfig::new(
+            NodeName::parse("consumer@127.0.0.1").expect("valid node name"),
+            "consumer-cookie",
+        )
+        .epmd(
+            EpmdStrategy::External,
+            std::net::SocketAddr::from(([127, 0, 0, 1], 4369)),
+        ),
+    )
+}
+
+/// Subscribe from each public process home without reaching through the SDK.
+pub fn trap_winch_async(ctx: &mut AsyncCtx) -> Result<(), ProcessEffectError> {
+    ctx.trap_signal(Sig::Winch)
+}
+
+/// Subscribe a thread process to window-change signals.
+pub fn trap_winch_thread(ctx: &mut ThreadCtx) -> Result<(), ProcessEffectError> {
+    ctx.trap_signal(Sig::Winch)
+}
+
+/// Subscribe a fiber process to window-change signals.
+pub fn trap_winch_fiber(fiber: &mut Fiber<'_>) -> Result<(), ProcessEffectError> {
+    fiber.trap_signal(Sig::Winch)
+}
+
+/// A full-mesh local cluster is configurable through the one-dependency SDK.
+pub fn configure_local_cluster() -> LocalClusterConfig {
+    LocalClusterConfig::new("consumer-cluster-cookie")
+        .node(
+            NodeName::parse("consumer_a@127.0.0.1").expect("valid node name"),
+            VmConfig::new(),
+        )
+        .node(
+            NodeName::parse("consumer_b@127.0.0.1").expect("valid node name"),
+            VmConfig::new(),
+        )
+}
+
+/// Distribution ownership returned by a running cluster stays inspectable
+/// without depending on the node implementation crate.
+pub fn classify_epmd_ownership(ownership: EpmdOwnership) -> &'static str {
+    match ownership {
+        EpmdOwnership::Embedded => "embedded",
+        EpmdOwnership::External => "external",
+    }
+}
+
+/// Retain the structured EPMD source behind cluster startup.
+pub fn local_cluster_epmd_source(error: &LocalClusterStartError) -> Option<&EpmdStartError> {
+    match error {
+        LocalClusterStartError::Epmd { source } => Some(source),
+        _ => None,
+    }
+}
+
+/// Retain the coordinator source and endpoint context behind a failed mesh dial.
+pub fn local_cluster_connect_source(
+    error: &LocalClusterStartError,
+) -> Option<(&str, &str, &NodeCoordError)> {
+    match error {
+        LocalClusterStartError::Connect { from, to, source } => {
+            Some((from.as_str(), to.as_str(), source))
+        }
+        _ => None,
+    }
+}
+
+/// Named-node process admission remains a typed, matchable startup failure.
+pub fn named_node_process_limit(error: &NamedNodeBootError) -> Option<&SpawnLimitError> {
+    match error {
+        NamedNodeBootError::ProcessLimit(source) => Some(source),
+        _ => None,
+    }
+}
+
+/// Named-node EPMD and coordinator failures preserve their concrete sources.
+pub fn named_node_distribution_source(error: &NamedNodeBootError) -> &'static str {
+    match error {
+        NamedNodeBootError::Epmd(source) => match source {
+            EpmdStartError::Bind { .. } => "epmd_bind",
+            EpmdStartError::LocalAddress { .. } => "epmd_local_address",
+        },
+        NamedNodeBootError::Node(source) => match source {
+            NodeCoordError::ConnectFailed { .. } => "connect_failed",
+            NodeCoordError::NoConnection { .. } => "no_connection",
+            _ => "node",
+        },
+        _ => "other",
+    }
+}
+
+/// Borrow an open node-down reason that the SDK does not classify.
+pub fn unknown_node_down_reason(info: &NodeInfo) -> Option<&OwnedTerm> {
+    match &info.reason {
+        Some(NodeDownReason::Foreign(reason)) => Some(reason),
+        _ => None,
+    }
+}
+
+/// Prove boot validation exposes a typed, inspectable target collection.
+pub fn missing_native_imports(error: &BootError) -> Option<&NativeImportTargets> {
+    match error {
+        BootError::Beam(source) => source.missing_native_imports(),
+        _ => None,
+    }
+}
+
+/// Borrow the first missing native import reported during boot validation.
+pub fn first_missing_native_import(error: &BootError) -> Option<&Mfa> {
+    missing_native_imports(error)?.iter().next()
+}
+
+/// Prove an embedded application's BEAM failure remains an inspectable term.
+pub fn application_boot_reason(error: &BootError) -> Option<&OwnedTerm> {
+    let source = match error {
+        BootError::Beam(source) => source.as_application_boot_source()?,
+        _ => return None,
+    };
+    match source {
+        BootExecError::ApplyFailed { reason, .. } | BootExecError::KernelProcess { reason, .. } => {
+            Some(reason)
+        }
+        _ => None,
+    }
+}
+
+/// Recover the typed kernel application metadata failure behind boot.
+pub fn kernel_application_source(error: &BootError) -> Option<&AppKeysLoadError> {
+    match error {
+        BootError::Beam(source) => source.as_kernel_application_source(),
+        _ => None,
+    }
+}
+
+/// Recover the scheduler infrastructure failure through the one-crate facade.
+pub fn runtime_boot_source(error: &BootError) -> Option<&SchedulerRuntimeError> {
+    match error {
+        BootError::Runtime { source } => Some(source),
+        _ => None,
+    }
+}
+
+/// The boot-script packaging failure stays reachable as a source chain; its
+/// concrete type is deliberately not part of the facade (2026-07 contract
+/// review, decision 2).
+pub fn boot_script_source(error: &BootExecError) -> Option<&(dyn std::error::Error + 'static)> {
+    match error {
+        BootExecError::Script(source) => Some(source.as_ref()),
+        _ => None,
+    }
+}
+
+/// Prove a named-node boot failure is reachable by type from `Vm::start`'s
+/// error without a caller-side downcast (2026-07 contract review, decision 1).
+pub fn named_node_boot_source(error: &sdk::embed::BeamBootError) -> Option<&NamedNodeBootError> {
+    error.as_named_node_source()
 }
 
 /// Typed request carrying a sequence through the SDK service fixture.
@@ -711,7 +871,7 @@ pub async fn application_pool_size(
 pub struct Cache;
 
 impl OnOwnerDown for Cache {
-    fn on_owner_down(&self, _owner: &Pid) {}
+    fn on_owner_down(&self, _owner: CorePid) {}
 }
 
 /// Allocate a cache resource owned by the supplied capability.
@@ -876,33 +1036,41 @@ pub fn assert_public_error_contracts() {
     fn assert_error<E: std::error::Error>() {}
 
     assert_error::<ApplicationBundleError>();
+    assert_error::<AppKeysLoadError>();
     assert_error::<AtomError>();
     assert_error::<AtomInternError>();
     assert_error::<BeamEnvironmentError>();
     assert_error::<BeamException>();
     assert_error::<BootError>();
+    assert_error::<BootExecError>();
     assert_error::<CallError>();
     assert_error::<ChildCommandInstallError>();
     assert_error::<ChildCommandPolicyError>();
     assert_error::<CompileError>();
     assert_error::<ConvError>();
     assert_error::<EvalError>();
+    assert_error::<EpmdStartError>();
     assert_error::<FiberApplyError>();
     assert_error::<FiberCallError>();
     assert_error::<ImportError>();
     assert_error::<IntrospectionError>();
     assert_error::<LimitError>();
     assert_error::<MfaParseError>();
+    assert_error::<LocalClusterStartError>();
     assert_error::<NodeDestError>();
+    assert_error::<NodeCoordError>();
+    assert_error::<NamedNodeBootError>();
     assert_error::<ProcessEffectError>();
     assert_error::<RecvTimeout>();
     assert_error::<ResolveError>();
     assert_error::<ResourceError>();
     assert_error::<RuntimeArchiveError>();
     assert_error::<RuntimeBundleError>();
+    assert_error::<SchedulerRuntimeError>();
     assert_error::<SendError>();
     assert_error::<ShutdownError>();
     assert_error::<SpawnError>();
+    assert_error::<SpawnLimitError>();
     assert_error::<SpecError>();
     assert_error::<SupervisorChildStartError>();
     assert_error::<SupervisorOperationError>();
@@ -1216,8 +1384,12 @@ mod tests {
         index_node_destinations,
     };
     use sdk::codec::DecodeError;
-    use sdk::embed::{ApplicationBundle, BootError, RuntimeArchiveError, RuntimeBundle};
+    use sdk::embed::{
+        ApplicationBundle, BootError, EpmdOwnership, LocalClusterStartError, NamedNodeBootError,
+        NodeCoordError, RuntimeArchiveError, RuntimeBundle, SchedulerRuntimeError, SpawnLimitError,
+    };
     use sdk::imports::ImportError;
+    use sdk::messaging::{NodeDownReason, NodeInfo};
     use sdk::prelude::*;
     use sdk::process::{
         AtomError, AtomInternError, CallError, EvalError, FiberCallError, NodeDest, NodeDestError,
@@ -1632,6 +1804,18 @@ mod tests {
 
         assert!(EvalError::VmStopped.source().is_none());
 
+        let boot = BootError::Runtime {
+            source: SchedulerRuntimeError::SchedulerBootStopped,
+        };
+        assert!(matches!(
+            crate::runtime_boot_source(&boot),
+            Some(SchedulerRuntimeError::SchedulerBootStopped)
+        ));
+        assert!(
+            boot.source()
+                .is_some_and(|error| error.is::<SchedulerRuntimeError>())
+        );
+
         let invalid_name = EvalError::InvalidFunctionName {
             name: "f".repeat(256),
             source: AtomError::TooLong,
@@ -1692,6 +1876,48 @@ mod tests {
     }
 
     #[test]
+    fn embedded_distribution_results_are_matchable_through_the_facade() {
+        assert_eq!(
+            crate::classify_epmd_ownership(EpmdOwnership::Embedded),
+            "embedded"
+        );
+        assert_eq!(
+            crate::classify_epmd_ownership(EpmdOwnership::External),
+            "external"
+        );
+
+        let cluster_error = LocalClusterStartError::Connect {
+            from: NodeName::parse("a@127.0.0.1").expect("valid node name"),
+            to: NodeName::parse("b@127.0.0.1").expect("valid node name"),
+            source: NodeCoordError::ConnectFailed {
+                peer: NodeName::parse("b@127.0.0.1").expect("valid node name"),
+                reason: "refused".to_owned(),
+            },
+        };
+        let (from, to, source) = crate::local_cluster_connect_source(&cluster_error)
+            .expect("connect source remains visible");
+        assert_eq!((from, to), ("a@127.0.0.1", "b@127.0.0.1"));
+        assert!(matches!(
+            source,
+            NodeCoordError::ConnectFailed { peer, reason }
+                if peer.as_str() == "b@127.0.0.1" && reason == "refused"
+        ));
+        assert!(
+            cluster_error
+                .source()
+                .is_some_and(|error| error.is::<NodeCoordError>())
+        );
+
+        let process_limit = NamedNodeBootError::ProcessLimit(SpawnLimitError);
+        assert!(crate::named_node_process_limit(&process_limit).is_some());
+        assert!(
+            process_limit
+                .source()
+                .is_some_and(|error| error.is::<SpawnLimitError>())
+        );
+    }
+
+    #[test]
     fn arbitrary_beam_values_share_one_owned_facade() {
         let value = || OwnedTerm::portable_small(42).expect("portable scalar");
         let via = NodeDest::via(atom("registry"), OwnedTerm::portable_atom(atom("service")));
@@ -1699,6 +1925,14 @@ mod tests {
         let foreign = Delivery::<Ping>::Foreign(value());
         assert_eq!(
             crate::detached_delivery_value(&foreign).and_then(OwnedTerm::as_portable_small),
+            Some(42)
+        );
+        let info = NodeInfo {
+            reason: Some(NodeDownReason::Foreign(value())),
+            ..NodeInfo::default()
+        };
+        assert_eq!(
+            crate::unknown_node_down_reason(&info).and_then(OwnedTerm::as_portable_small),
             Some(42)
         );
         let down = FiberCallError::ServerDown(value());
