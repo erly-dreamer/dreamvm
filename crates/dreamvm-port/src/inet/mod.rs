@@ -223,6 +223,7 @@ impl InetHost {
         config: PortConfig,
     ) -> Result<RawWord, PortError> {
         let inet = Arc::new(InetPort {
+            proto: desc.proto,
             host: Arc::clone(self),
             port: OnceLock::new(),
             binary_io,
@@ -243,6 +244,7 @@ impl InetHost {
 
 /// One inet port: its descriptor and the context to deliver from it.
 pub(crate) struct InetPort {
+    proto: InetProto,
     host: Arc<InetHost>,
     port: OnceLock<RawWord>,
     binary_io: bool,
@@ -351,10 +353,16 @@ struct Desc {
     read_closed: bool,
     fake_name: Option<SocketAddrAny>,
     fake_peer: Option<SocketAddrAny>,
+    /// The descriptor the reactor polls (`desc->event` while selected).
+    selected: Option<Arc<OwnedFd>>,
+    /// Sockets a later `FDOPEN` replaced; OTP never closes them.
+    replaced: Vec<Arc<OwnedFd>>,
     /// The descriptor number `FDOPEN` was given, which `GETFD` reports.
     donor_fd: Option<i32>,
     /// `IGNOREFD`: readiness is not watched and sends only queue.
     ignored: bool,
+    /// The port exited and is writing out its queue before it closes.
+    flushing: bool,
     /// UDP: the connected peer.
     remote: Option<SocketAddrAny>,
     /// UDP: the port timer a receive arms (`driver_set_timer`).
@@ -398,8 +406,11 @@ impl Desc {
             read_closed: false,
             fake_name: None,
             fake_peer: None,
+            selected: None,
+            replaced: Vec::new(),
             donor_fd: None,
             ignored: false,
+            flushing: false,
             remote: None,
             timer: None,
             deferred_exit: None,
@@ -421,10 +432,14 @@ impl Desc {
         id
     }
 
-    /// `erl_inet_close`: drops the descriptor.
+    /// `erl_inet_close`: drops the descriptor and its subscribers. A descriptor
+    /// from `FDOPEN` (`prebound`) is not closed: it keeps its socket and state.
     fn close_socket(&mut self) {
-        self.socket = None;
-        self.state = STATE_CLOSED;
+        self.subscribers.clear();
+        if self.donor_fd.is_none() {
+            self.socket = None;
+            self.state = STATE_CLOSED;
+        }
     }
 
     fn socket_family(&self) -> Option<Family> {
@@ -722,18 +737,32 @@ impl Desc {
         if self.proto == InetProto::Tcp && matches!(rustix::net::getpeername(&fd), Ok(Some(_))) {
             self.state = STATE_CONNECTED;
         }
-        self.socket = Some(Arc::new(fd));
+        // The driver overwrites its socket without closing it.
+        if let Some(old) = self.socket.replace(Arc::new(fd)) {
+            self.replaced.push(old);
+        }
         self.family = Some(family);
         self.donor_fd = Some(raw);
         ok(&[])
     }
 
     /// What the reactor should wait for.
-    fn interest(&self) -> Interest {
+    ///
+    /// The descriptor polled is the one that was current when the port started
+    /// waiting, and stays so until it stops waiting: OTP's driver keeps its select
+    /// registration across an `FDOPEN` that replaces the socket.
+    fn interest(&mut self) -> Interest {
         let (read, write) = match self.proto {
             InetProto::Tcp => self.tcp_wants(),
             InetProto::Udp => (self.udp_wants_read(), false),
         };
+        // Queued output keeps its write selection even while the state does not
+        // let it be written (`FD_WRITE` stays in the event mask).
+        if !(read || write || self.output_len > 0) || self.socket.is_none() {
+            self.selected = None;
+        } else if self.selected.is_none() {
+            self.selected.clone_from(&self.socket);
+        }
         let deadlines = [
             self.timer,
             self.op.and_then(|op| op.deadline),
@@ -741,7 +770,7 @@ impl Desc {
             self.send_deadline,
         ];
         Interest {
-            socket: self.socket.clone().map(|fd| (fd, read, write)),
+            socket: self.selected.clone().map(|fd| (fd, read, write)),
             deadline: deadlines.into_iter().flatten().min(),
         }
     }
@@ -783,6 +812,8 @@ struct Ctx<'a> {
     sends: Vec<(Option<RawWord>, Term)>,
     exit: Option<Exit>,
     unbusy: bool,
+    /// The flushing port's queue is empty: end it.
+    finish_close: bool,
 }
 
 impl<'a> Ctx<'a> {
@@ -915,10 +946,15 @@ impl InetPort {
             sends: Vec::new(),
             exit: None,
             unbusy: false,
+            finish_close: false,
         };
         let (result, deferred) = {
             let mut desc = self.lock();
             let result = f(&mut desc, &mut cx);
+            if desc.flushing && desc.output_len == 0 {
+                desc.flushing = false;
+                cx.finish_close = true;
+            }
             if in_table {
                 if let Some(exit) = cx.exit.take() {
                     desc.deferred_exit = Some(exit);
@@ -947,6 +983,9 @@ impl InetPort {
         if cx.unbusy {
             host.table.set_port_busy(port, false, host.trap.as_ref());
         }
+        if cx.finish_close {
+            host.table.finish_close(port);
+        }
         if let Some(exit) = cx.exit {
             if exit.unlink_owner && owner.as_pid().is_some() {
                 let _ = host.table.unlink_port(port, owner, host.trap.as_ref());
@@ -969,7 +1008,7 @@ impl InetPort {
 
 impl PortDriver for InetDriver {
     fn driver_name(&self) -> &'static str {
-        self.0.lock().proto.driver_name()
+        self.0.proto.driver_name()
     }
 
     fn try_write_now(&self, data: &[u8]) -> SyncWriteOutcome {
@@ -981,6 +1020,8 @@ impl PortDriver for InetDriver {
             InetProto::Tcp => desc.tcp_command(cx, data),
             InetProto::Udp => desc.udp_command(cx, data),
         });
+        // Queued output or a send timeout changes what the reactor waits for.
+        self.0.host.reactor.wake();
         SyncWriteOutcome::Completed
     }
 
@@ -990,6 +1031,18 @@ impl PortDriver for InetDriver {
 
     fn queue_size(&self) -> Option<usize> {
         Some(self.0.lock().output_len)
+    }
+
+    /// `tcp_inet_flush`: queued output on a connected socket is written out before
+    /// the port closes, unless `{linger, {true, 0}}` discards it.
+    fn flush(&self) -> bool {
+        let mut desc = self.0.lock();
+        desc.flushing = desc.proto == InetProto::Tcp
+            && desc.output_len > 0
+            && desc.is_connected()
+            && !desc.ignored
+            && !desc.opts.linger_zero;
+        desc.flushing
     }
 
     fn control(&self, command: u32, data: &[u8]) -> Result<Vec<u8>, u32> {

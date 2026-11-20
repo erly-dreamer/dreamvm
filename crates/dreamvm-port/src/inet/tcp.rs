@@ -328,14 +328,20 @@ impl Desc {
 
     /// `(read, write)` interest for the reactor.
     pub(super) fn tcp_wants(&self) -> (bool, bool) {
+        if self.ignored {
+            return (false, false);
+        }
         if self.state == STATE_CONNECTING {
             return (false, true);
         }
         if self.state & F_ACC != 0 {
             return (!self.accepts.is_empty(), false);
         }
-        if !self.is_connected() || self.ignored {
+        if !self.is_connected() {
             return (false, false);
+        }
+        if self.flushing {
+            return (false, self.output_len > 0);
         }
         let read = !self.read_closed && (self.opts.active != Active::Passive || self.op.is_some());
         (read, self.output_len > 0)
@@ -352,26 +358,21 @@ impl Desc {
                     cx.async_error(op, cx.atoms().timeout);
                 }
             }
-            return;
-        }
-        if self.state & F_ACC != 0 {
+        } else if self.state & F_ACC != 0 {
             self.accept_event(cx, ready, now);
-            return;
-        }
-        if !self.is_connected() {
-            return;
-        }
-        if ready.writable && self.output_len > 0 {
-            self.tcp_output(cx);
-        }
-        if ready.readable && self.is_connected() {
-            self.tcp_recv(cx);
-        }
-        if let Some(op) = self.op
-            && op.deadline.is_some_and(|d| d <= now)
-        {
-            self.op = None;
-            cx.async_error(op, cx.atoms().timeout);
+        } else if self.is_connected() {
+            if ready.writable && self.output_len > 0 {
+                self.tcp_output(cx);
+            }
+            if ready.readable && self.is_connected() {
+                self.tcp_recv(cx);
+            }
+            if let Some(op) = self.op
+                && op.deadline.is_some_and(|d| d <= now)
+            {
+                self.op = None;
+                cx.async_error(op, cx.atoms().timeout);
+            }
         }
         if self.send_deadline.is_some_and(|d| d <= now) {
             self.send_timeout(cx);
@@ -447,7 +448,7 @@ impl Desc {
     /// Returns the number of packets delivered.
     fn tcp_recv(&mut self, cx: &mut Ctx<'_>) -> usize {
         let delivered = self.tcp_deliver(cx);
-        if delivered > 0 || !self.is_connected() || !self.wants_input() {
+        if delivered > 0 || !self.is_connected() || !self.wants_input() || self.ignored {
             return delivered;
         }
         let Some(fd) = self.socket.clone() else {

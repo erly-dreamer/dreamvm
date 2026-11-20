@@ -323,6 +323,13 @@ pub trait PortDriver: Send + Sync {
     fn queue_size(&self) -> Option<usize> {
         None
     }
+
+    /// The port is exiting (any reason but `kill`) with output still queued. A driver
+    /// that keeps writing it returns `true` and calls [`PortTable::finish_close`] once
+    /// the queue is empty (`flush` callback); the default discards it.
+    fn flush(&self) -> bool {
+        false
+    }
 }
 
 /// Zero-overhead simulated nonblocking TCP socket driver (`tcp_inet`) supporting configurable
@@ -543,6 +550,14 @@ impl PortDriverKind {
         match self {
             Self::Custom(d) => d.queue_size(),
             _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn flush(&self) -> bool {
+        match self {
+            Self::Custom(d) => d.flush(),
+            _ => false,
         }
     }
 
@@ -1530,6 +1545,9 @@ struct PortMonitor {
 
 struct PortSlotInner {
     alive: bool,
+    /// Exited but still flushing its driver's output (`ERTS_PORT_SFLG_CLOSING`): the
+    /// port is listed and answers `port_info`, and nothing else reaches it.
+    closing: bool,
     sched_home: u16,
     generation: u16,
     local_id: u32,
@@ -1572,6 +1590,7 @@ impl PortSlot {
             probe_owner: AtomicU64::new(0),
             inner: Mutex::new(PortSlotInner {
                 alive: false,
+                closing: false,
                 sched_home: 0,
                 generation: 1,
                 local_id,
@@ -1673,7 +1692,7 @@ impl PortTable {
         let mut out = Vec::new();
         for slot in slots {
             let inner = lock_mutex(&slot.inner);
-            if inner.alive {
+            if inner.alive || inner.closing {
                 out.push(pack_local_port(inner.generation, inner.local_id));
             }
         }
@@ -1684,7 +1703,7 @@ impl PortTable {
         let (generation, local_id) = unpack_local_port(port)?;
         let slot = self.slot_arc(local_id)?;
         let inner = lock_mutex(&slot.inner);
-        if !inner.alive || inner.generation != generation {
+        if !(inner.alive || inner.closing) || inner.generation != generation {
             return None;
         }
         inner.driver.as_ref().map(|d| d.driver_name())
@@ -1884,6 +1903,7 @@ impl PortTable {
             inner.packet_format = config.packet_format;
             inner.emit_inet_reply = config.emit_inet_reply;
             inner.active_write_ticket = None;
+            inner.closing = false;
             inner.driver = Some(Arc::new(driver));
             inner.tracers = tracers;
             slot_arc.sync_probe(&inner);
@@ -1916,6 +1936,51 @@ impl PortTable {
         reason: &DetachedTerm,
         host: &dyn IoTrapHost,
     ) -> Result<(), PortError> {
+        self.terminate(port, reason, true, host)
+    }
+
+    /// `exit(Port, kill)`: closes `port` at once with `reason`, discarding queued output.
+    pub fn kill_port(
+        &self,
+        port: RawWord,
+        reason: &DetachedTerm,
+        host: &dyn IoTrapHost,
+    ) -> Result<(), PortError> {
+        self.terminate(port, reason, false, host)
+    }
+
+    /// Ends a port that [`PortDriver::flush`] kept closing, once its output is written.
+    pub fn finish_close(&self, port: RawWord) {
+        let Some((generation, local_id)) = unpack_local_port(port) else {
+            return;
+        };
+        let Some(slot) = self.slot_arc(local_id) else {
+            return;
+        };
+        let (driver, next_gen) = {
+            let mut inner = lock_mutex(&slot.inner);
+            if !inner.closing || inner.generation != generation {
+                return;
+            }
+            inner.closing = false;
+            let next_gen = next_non_zero_gen(inner.generation);
+            inner.generation = next_gen;
+            slot.sync_probe(&inner);
+            (inner.driver.take(), next_gen)
+        };
+        write_rw(&self.dir).free_slots.push((local_id, next_gen));
+        if let Some(drv) = driver {
+            drv.close();
+        }
+    }
+
+    fn terminate(
+        &self,
+        port: RawWord,
+        reason: &DetachedTerm,
+        flush: bool,
+        host: &dyn IoTrapHost,
+    ) -> Result<(), PortError> {
         let Some((generation, local_id)) = unpack_local_port(port) else {
             return Err(PortError::BadArg);
         };
@@ -1930,8 +1995,12 @@ impl PortTable {
                 return Err(PortError::BadArg);
             }
             inner.alive = false;
-            let tracers = core::mem::take(&mut inner.tracers);
-            let next_gen = next_non_zero_gen(inner.generation);
+            inner.closing = flush && inner.driver.as_ref().is_some_and(|d| d.flush());
+            let next_gen = if inner.closing {
+                inner.generation
+            } else {
+                next_non_zero_gen(inner.generation)
+            };
             inner.generation = next_gen;
             inner.busy = false;
             inner.pending_output_bytes = 0;
@@ -1941,7 +2010,11 @@ impl PortTable {
             let links = core::mem::take(&mut inner.links);
             let monitors = core::mem::take(&mut inner.monitors);
             let waiters: Vec<u64> = inner.busy_waiters.drain(..).collect();
-            let driver = inner.driver.take();
+            let driver = if inner.closing {
+                None
+            } else {
+                inner.driver.take()
+            };
             let ticket = inner.active_write_ticket.take();
             let owner_pid = RawWord(inner.connected_owner);
             slot.sync_probe(&inner);
@@ -1950,7 +2023,9 @@ impl PortTable {
             )
         };
 
-        write_rw(&self.dir).free_slots.push((local_id, next_gen));
+        if driver.is_some() {
+            write_rw(&self.dir).free_slots.push((local_id, next_gen));
+        }
 
         if let Some(drv) = driver {
             drv.close();
@@ -3105,7 +3180,7 @@ impl PortTable {
         let (generation, local_id) = unpack_local_port(port)?;
         let slot = self.slot_arc(local_id)?;
         let inner = lock_mutex(&slot.inner);
-        if !inner.alive || inner.generation != generation {
+        if !(inner.alive || inner.closing) || inner.generation != generation {
             return None;
         }
         Some(PortInfo {

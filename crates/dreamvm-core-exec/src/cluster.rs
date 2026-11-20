@@ -1148,20 +1148,10 @@ fn eval_send_exit_signal_bif(
         return Ok(RawWord::atom(ATOM_TRUE));
     }
     if target.as_port().is_some() {
-        // `erts_deliver_port_exit` (io.c): the port terminates with `Reason` (`kill` becomes
-        // `killed`), `normal` included, and its links and monitors see that reason.
+        // `erts_deliver_port_exit` (io.c): the port terminates with `Reason`, `normal`
+        // included; the port host turns `kill` into an immediate `killed`.
         if let Some(subs) = kctx.dir.subsystems() {
-            let reason = if is_kill {
-                DetachedTerm::immediate(RawWord::atom(kctx.dir.atom_killed))
-            } else {
-                DetachedTerm::from_owner(env.heap, reason)
-            };
-            let _ = subs.port_exit(
-                target,
-                env.self_pid,
-                &reason,
-                &mut crate::trace_ops::port_traces(kctx),
-            );
+            let _ = subs.port_exit(target, &DetachedTerm::from_owner(env.heap, reason));
         }
         return Ok(RawWord::atom(ATOM_TRUE));
     }

@@ -1490,16 +1490,18 @@ impl CorePortHost {
     ///
     /// # Errors
     /// Returns [`CorePortErr`] if `port` is invalid or already closed.
-    pub fn exit_port(
-        &self,
-        port: RawWord,
-        caller_pid: RawWord,
-        reason: &DetachedTerm,
-        traces: &mut dyn PortTraceSink,
-    ) -> Result<(), CorePortErr> {
-        self.in_call(traces, |host| {
-            self.table.exit_port(port, caller_pid, reason, host)
-        })?;
+    pub fn exit_port(&self, port: RawWord, reason: &DetachedTerm) -> Result<(), CorePortErr> {
+        // `erts_deliver_port_exit`: `kill` ends the port at once as `killed`; any other
+        // reason lets its driver flush queued output first.
+        let dir = &self.trap_host.dir;
+        if reason.as_atom() == Some(dir.atom_kill) {
+            let killed = DetachedTerm::immediate(RawWord::atom(dir.atom_killed));
+            self.table
+                .kill_port(port, &killed, self.trap_host.as_ref())?;
+        } else {
+            self.table
+                .close_port_with_reason(port, reason, self.trap_host.as_ref())?;
+        }
         if let Ok(mut g) = self.metas.lock() {
             g.remove(&port.0);
         }
@@ -1612,9 +1614,8 @@ impl CorePortHost {
 
     /// Returns `(name_label, os_pid)` metadata for a live port (`port_info(Port, name | os_pid)`).
     pub fn port_name_and_os_pid(&self, port: RawWord) -> Option<(String, Option<u32>)> {
-        if !self.table.lookup_probe(port).is_alive() {
-            return None;
-        }
+        // A closing port still answers `port_info` while it flushes.
+        self.table.port_info(port)?;
         if let Ok(g) = self.metas.lock()
             && let Some(m) = g.get(&port.0)
         {
