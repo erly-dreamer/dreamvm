@@ -82,7 +82,36 @@ flagged inside a row is tracked in `backlog.md`.
 
 ### ADDRESS: parity gaps to close
 
-No open rows.
+`cargo xtask bif-gap-sweep` found these `erlang` functions, which pinned OTP
+has and `dreamvm` lacks. Each raises `error:undefined` from the
+`erlang.beam` stub where OTP returns a value or `badarg`. Each needs state that
+the runtime crates own. A differential test against pinned OTP closes each row;
+where one already exists it is named.
+
+| Functions | State needed | Existing differential |
+|---|---|---|
+| `external_size/1,2`, `term_to_iovec/1,2` | the encoder that `term_to_binary` uses with the VM's node identity | `dream_external_size_diff`, `dream_local_ext_diff` |
+| `system_flag/2` | the BIF falls through to the stub for flags and argument shapes it does not handle; OTP raises `badarg` | |
+| `trace_delivered/1`, `system_monitor/0,2`, `system_profile/0,2` | the trace and system-monitor machinery | `dream_trace_observability_diff`, `dream_intercept_send_trace_diff` |
+| `get_keys/0,1` | the calling process's dictionary | |
+| `link/2`, `exit/3`, `exit_signal/2,3` | process signals with options | `dream_self_exit_signal_diff` |
+| `suspend_process/1,2`, `resume_process/1`, `process_display/2` | process suspension and stack inspection | `dream_pending_spawn_suspend_diff` |
+| `call_on_load_function/1` | the code server's pending `on_load` state | |
+| `setnode/2` | the node identity and distribution entry | `dream_node_introspection_diff` |
+| `list_to_port/1` | the local node creation that ports carry | |
+| `port_get_data/1`, `port_set_data/2` | per-port data in the port host | |
+| `match_spec_test/3` | the ETS and trace match-spec compilers with OTP's warning and error text | `dream_ets_match_spec_nesting_diff` |
+
+The sweep also lists missing `erts_internal` exports that no OTP module
+imports (`counters_*`, `ets_raw_*`, `trace*`, `term_type/1`,
+`term_to_string/1,2`, and similar). They are emulator plumbing, not part of
+the standard surface, and the sweep does not count them.
+
+`dreamvm:native_info/0,1`, `dreamvm:blocking_pool_info/0` and
+`dreamvm_native:get_state/1,2` are DREAM extensions that the observability
+guide and the compatibility matrix document and the runtime does not yet
+serve. `native_info` needs the runtime to record which processes are native.
+`blocking_pool_info` has no producer for its in-flight count.
 
 ### VERIFY: behavior still to prove
 

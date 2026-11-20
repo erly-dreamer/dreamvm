@@ -16,6 +16,9 @@
 //!    value); one that does not exist raises `undef`, or `undefined` from the
 //!    `erlang.beam` stub.
 //! 3. Reports every candidate that exists on OTP but is missing on `dreamvm`.
+//!    A missing `erlang` function, or one an OTP module imports, is a *gap*.
+//!    A missing export of another stub module that no OTP module imports is
+//!    private emulator plumbing, listed separately and not counted.
 //!
 //! The run is a live differential, not a read of a registry: the runtime serves
 //! natives through link-time registrations, dispatch intercepts, and
@@ -26,7 +29,7 @@
 //! ## Result
 //!
 //! The count of *standard-OTP successes that fail on DREAM* is the number of
-//! reported gaps. Keep it at zero: the command exits non-zero otherwise.
+//! gaps. Keep it at zero: the command exits non-zero otherwise.
 //!
 //! ## Environment
 //!
@@ -132,6 +135,15 @@ struct Gap {
     callers: BTreeSet<String>,
 }
 
+impl Gap {
+    /// Standard OTP can reach the function: it is an `erlang` function, or
+    /// some OTP module imports it. Anything else is emulator plumbing that
+    /// only `erts_internal` and the `prim_*` modules' own callers touch.
+    fn is_standard(&self) -> bool {
+        self.mfa.0 == "erlang" || !self.callers.is_empty()
+    }
+}
+
 /// Entry point for the `bif-gap-sweep` xtask subcommand.
 pub fn cmd_bif_gap_sweep() -> Result<(), String> {
     let otp = OtpInstallation::discover().map_err(|error| error.to_string())?;
@@ -161,13 +173,17 @@ pub fn cmd_bif_gap_sweep() -> Result<(), String> {
         command
     })?;
 
-    let gaps = find_gaps(&candidates, &otp_outcomes, &dream_outcomes);
+    let (gaps, private): (Vec<Gap>, Vec<Gap>) =
+        find_gaps(&candidates, &otp_outcomes, &dream_outcomes)
+            .into_iter()
+            .partition(Gap::is_standard);
     let report = render_report(
         otp.root(),
         beam_count,
         import_count,
         candidates.len(),
         &gaps,
+        &private,
         &dream_outcomes,
     );
     print!("{report}");
@@ -432,6 +448,7 @@ fn render_report(
     import_count: usize,
     candidate_count: usize,
     gaps: &[Gap],
+    private: &[Gap],
     dream: &[Outcome],
 ) -> String {
     let mut by_module: BTreeMap<&str, Vec<&Gap>> = BTreeMap::new();
@@ -495,14 +512,28 @@ fn render_report(
         }
         out.push('\n');
     }
+    if !private.is_empty() {
+        let _ = writeln!(
+            out,
+            "## Missing emulator plumbing (not counted)\n\n\
+             Exports of the stub modules that no OTP module imports:\n"
+        );
+        for gap in private {
+            let (module, function, arity) = &gap.mfa;
+            let _ = writeln!(out, "  - {module}:{function}/{arity}");
+        }
+        out.push('\n');
+    }
     let skipped = dream.iter().filter(|o| **o == Outcome::Skipped).count();
     let _ = writeln!(out, "## Summary\n");
     let _ = writeln!(
         out,
         "{} standard-OTP success(es) fail on DREAM across {} modules; \
+         {} private stub export(s) are also missing; \
          {skipped} candidate(s) are never called (`NOT_PROBED`).",
         gaps.len(),
-        modules.len()
+        modules.len(),
+        private.len()
     );
     out
 }
@@ -609,10 +640,28 @@ mod tests {
             20,
             5,
             &gaps,
+            &[],
             &[Outcome::Skipped, Outcome::Undef],
         );
         assert!(report.find("`many`").unwrap() < report.find("`few`").unwrap());
         assert!(report.contains("2 standard-OTP success(es) fail on DREAM across 2 modules"));
         assert!(report.contains("1 candidate(s) are never called"));
+    }
+
+    #[test]
+    fn only_importable_functions_count_as_gaps() {
+        let gap = |module: &str, callers: &[&str]| Gap {
+            mfa: mfa(module, "f", 1),
+            otp: "ok".to_owned(),
+            dream: Outcome::Undef,
+            callers: callers.iter().map(|c| (*c).to_owned()).collect(),
+        };
+        assert!(
+            gap("erlang", &[]).is_standard(),
+            "every erlang export counts"
+        );
+        assert!(gap("erts_internal", &["kernel"]).is_standard());
+        assert!(!gap("erts_internal", &[]).is_standard());
+        assert!(!gap("prim_file", &[]).is_standard());
     }
 }

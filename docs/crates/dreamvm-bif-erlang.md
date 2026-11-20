@@ -21,11 +21,32 @@ all `CoreBifRegistration` slices via `dreamvm_bif_erlang::core_bif_link_anchor()
   entries backed by `CompatNativeCall` and `SharedColdResourceTable` handles for
   `erlang` (`decode_packet/3`, `md5*`, `crc32*`, `adler32*`, `universaltime*`,
   `localtime*`, `posixtime*`, `system_time`, `monotonic_time`, `time_offset`,
-  `convert_time_unit`, `unique_integer`, `fun_info`, `external_size`, `iolist_*`,
+  `convert_time_unit`, `unique_integer`, `fun_info`, `iolist_*`,
   and runtime introspection leaves), `erts_internal`, `code` (chunk/module
   inspection via `erly-beam-format` and `dreamvm-core-code`), `os` (`getenv`,
   `putenv`, `unsetenv`, `getpid`, `type`, `version`, `system_time`, `timestamp`,
   `cmd`), `re`, `zlib`, `atomics`, `counters`, and `prim_buffer`.
+- **`src/stateless.rs`**: the `stateless_bif!` macro that registers a compat
+  stateless function as a `CoreBifRegistration` and declares the entry point a
+  link anchor retains. The three modules below use it.
+- **`src/dist_ctrl.rs`**: `erlang:dist_ctrl_input_handler/2`,
+  `dist_ctrl_get_data/1`, `dist_ctrl_get_data_notification/1`,
+  `dist_ctrl_get_opt/2`, `dist_ctrl_set_opt/3`, `dist_ctrl_put_data/2` and
+  `dist_get_stat/1`. DREAM terminates distribution in Rust, so no Erlang
+  process is a dist controller and no dist handle resolves; each function
+  raises what OTP's `dist.c` raises for an unresolved handle (`notsup` or
+  `badarg`, see the table in the module docs).
+- **`src/dreamvm_info.rs`**: `dreamvm:build_info/0` and
+  `dreamvm:resource_info/0,1`, projections of the process-wide
+  `dreamvm-resources` registries (the provenance a `dreamvm build` executable
+  stamps, and the `#[resource]` type counts). Every VM in the process answers
+  identically. `dreamvm:native_info/0,1` and `dreamvm:blocking_pool_info/0`
+  need per-VM state and belong with the runtime.
+- **`src/term_conversions.rs`**: pure `erlang` term operations that need only
+  the caller's heap: `append_element/2`, `insert_element/3`,
+  `delete_element/2`, `append/2`, `subtract/2` and `list_to_ref/1`.
+  `list_to_ref/1` accepts the `#Ref<0.A.B.C>` strings `ref_to_list/1` prints
+  (three parts below 2^18); other strings raise `badarg`.
 - **`src/canonical_bifs.rs`**: exports `CANONICAL_BIFS` and `is_canonical_bif`,
   the sorted OTP 29 `bif.tab` membership table used to distinguish C-implemented
   built-ins (`erlang:is_builtin/3`) from Erlang-implemented stdlib functions.
@@ -92,6 +113,8 @@ all non-zlib modules. `Cargo.toml` sets `unsafe_code = "deny"` and opens
   `dreamvm-core-bif` (layer 5), and `dreamvm-core-code` (layer 6): term words,
   region heaps, cold resource handles, `CoreBifRegistration`, and loaded module
   metadata.
+- `dreamvm-resources`: the build-provenance and resource-type registries behind
+  `dreamvm:build_info/0` and `dreamvm:resource_info/0,1`.
 - `erly-beam-format` and `erly-symbols`: `.beam` chunk inspection and canonical
   atoms.
 - `adler`, `crc32fast`, `chrono`, `fancy-regex`, `flate2`, `libz-sys`, `libc`,
@@ -102,7 +125,11 @@ all non-zlib modules. `Cargo.toml` sets `unsafe_code = "deny"` and opens
 - Unit and oracle tests in `re_selected.rs` (`tests/oracles/re_oracle.toml`),
   `re.rs`, `re_pcre2.rs`, `zlib_deflate_ffi.rs`, `zlib_inflate_ffi.rs`,
   `checksum.rs`, `prim_tty.rs`, `os_info.rs`, `time_calendar.rs`, and
-  `canonical_bifs.rs`.
+  `canonical_bifs.rs`, and `term_conversions.rs`.
+- CLI differentials against pinned OTP: `dream_dist_bif_diff` (`dist_ctrl_*`) and
+  `dream_term_ops_diff` (the pure term operations). `dream_dreamvm_info` (CLI
+  VM) and the `dreamvm_info` host-runtime test (SDK VM) cover the `dreamvm:*`
+  functions, which have no OTP counterpart.
 - Dual-engine OTP 29 differential suites in `dreamvm-core-jit`
   (`wave4_peripheral_bifs_otp29`, `interp_oracle_dual_engine_otp29`) and CLI
   differentials (`dream_compression_pkg_diff`, `dream_file_compressed_diff`,

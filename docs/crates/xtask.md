@@ -124,6 +124,25 @@ Layer + integrity gates (wired into `just gate`):
   alike, so it surfaces as a stale report that regenerating does not clear.
   Wired into `just gate`.
 
+Native-function coverage (not part of `just gate`):
+
+- `bif-gap-sweep`: call every native function that pinned OTP's own modules
+  import on both the pinned OTP and the `dreamvm` binary, and fail when one
+  exists on OTP and not on DREAM. The candidates are the imports that no
+  `.beam` on disk exports, the imports of `erlang`, and every export of the
+  stub modules whose bodies the emulator replaces (`erlang`, `erts_internal`,
+  `atomics`, `counters`, `persistent_term`, `prim_*`, `zlib`, `erl_tracer`).
+  Each candidate is called once per runtime in an isolated process with a
+  reference for every argument: a function that exists answers `badarg` or a
+  value, one that does not raises `undef` or the `erlang.beam` stub's
+  `undefined`. The sweep therefore compares presence, not behavior; the
+  per-function differential tests own behavior. A missing `erlang` function or
+  one that an OTP module imports is a gap and the count of gaps must stay at
+  zero. Other missing stub exports that no OTP module imports are listed but
+  not counted. The command uses `DREAMVM_BIN` when set and otherwise builds
+  `dreamvm-cli`. A probe that takes an emulator down only loses its own result:
+  the driver resumes after it.
+
 External consumer and oracle gates:
 
 - `check-sdk-consumer`: compile and test the public Rust facade from
