@@ -677,28 +677,6 @@ impl MailboxQueue {
     }
 
     #[inline(always)]
-    /// Removes every unread message `matches` accepts, keeping the rest in
-    /// order; returns how many it removed.
-    pub fn remove_unread_where(
-        &mut self,
-        msg_head: &mut u32,
-        mut matches: impl FnMut(RawWord) -> bool,
-    ) -> usize {
-        let head = *msg_head as usize;
-        let found: Vec<usize> = (head..self.entries.len())
-            .filter(|&idx| {
-                let word = self.entries[idx];
-                word != MAILBOX_TOMBSTONE && matches(word)
-            })
-            .collect();
-        // Last first, so each earlier index still names its message.
-        for &idx in found.iter().rev() {
-            let mut cursor = (idx - *msg_head as usize) as u32;
-            self.remove_at_cursor(msg_head, &mut cursor);
-        }
-        found.len()
-    }
-
     pub fn remove_at_cursor(&mut self, msg_head: &mut u32, save_cursor: &mut u32) {
         let mut dummy_prio = 0u16;
         self.remove_at_cursor_with_prio(msg_head, save_cursor, &mut dummy_prio);

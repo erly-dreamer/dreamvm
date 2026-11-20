@@ -2021,14 +2021,8 @@ fn pg_demonitor_impl<'call>(
     // OTP 29 `pg:demonitor/1,2` (`pg.erl:350` + `data_publisher:flush_join_leave_messages`)
     // always returns `ok` (even if already demonitored or unknown `Ref`) and flushes any
     // pending `{Ref, join | leave, Group, Pids}` messages from the caller's inbox.
-    let mon_ref_id = ref_to_u64(&ref_);
     match service.execute_demonitor(&scope, env.self_pid, ref_) {
-        Ok(_) => {
-            // Signals not yet delivered were swept above; the interpreter
-            // sweeps the caller's mailbox once this BIF returns.
-            dreamvm_core_bif::registry::request_pg_notification_flush(mon_ref_id);
-            BifRet::ok(BifVal::atom(ATOM_OK))
-        }
+        Ok(_) => BifRet::ok(BifVal::atom(ATOM_OK)),
         Err(e) => BifRet::err(e),
     }
 }

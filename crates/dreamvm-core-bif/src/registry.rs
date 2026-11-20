@@ -853,24 +853,6 @@ pub fn take_extra_reductions() -> u32 {
     EXTRA_REDUCTIONS.replace(0)
 }
 
-thread_local! {
-    /// A `pg` monitor reference whose queued notifications the caller drops.
-    static PG_NOTIFICATION_FLUSH: core::cell::Cell<Option<u64>> = const { core::cell::Cell::new(None) };
-}
-
-/// Asks the interpreter running this BIF to drop the caller's queued
-/// `{Ref, join | leave, Group, Pids}` notifications for the local reference
-/// `ref_id` once the BIF returns, as `pg:demonitor/1,2` ends with `flush/1`.
-pub fn request_pg_notification_flush(ref_id: u64) {
-    PG_NOTIFICATION_FLUSH.set(Some(ref_id));
-}
-
-/// Returns, and clears, the flush the BIF call just made requested.
-#[inline(always)]
-pub fn take_pg_notification_flush() -> Option<u64> {
-    PG_NOTIFICATION_FLUSH.take()
-}
-
 /// The size `len(argN)` names in a `#[bif(cost = "...")]` expression: a list's cons
 /// cells, a binary's bytes, a tuple's arity, a map's pairs, and `1` for any other
 /// term, so an unexpected argument costs a base unit instead of failing the call.

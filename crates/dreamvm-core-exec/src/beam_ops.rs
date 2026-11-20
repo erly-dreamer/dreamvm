@@ -1081,50 +1081,6 @@ fn eval_core_bif_slot(
     }
 }
 
-/// Drops the caller's queued `{Ref, join | leave, Group, Pids}` notifications
-/// for the local reference `ref_id`, as `pg:demonitor/1,2`'s `flush/1` does
-/// (`pg.erl`). This turn's own sends are folded in first, since OTP's mailbox
-/// already holds them.
-pub fn flush_pg_notifications(
-    env: &mut InterpTurnEnv<'_, '_>,
-    kctx: Option<&mut KernelTurnCtx<'_>>,
-    ref_id: u64,
-) {
-    let Some(atoms) = env.atoms else {
-        return;
-    };
-    if let Some(kc) = kctx {
-        let _ = crate::cluster::flush_self_turn_signals(env, kc, false);
-    }
-    let verbs = [
-        RawWord::atom(atoms.intern("join")),
-        RawWord::atom(atoms.intern("leave")),
-    ];
-    let heap = &*env.heap;
-    env.mailbox.remove_unread_where(env.msg_head, |msg| {
-        msg.tag() == TAG_TUPLE
-            && heap
-                .with_turn_read(msg, |read, bw| {
-                    let s = read.space_slice(msg.0);
-                    if RawWord::header_payload(s.get(msg.ptr_index())?.0) != 4
-                        || !verbs.contains(&read.tuple_element_1based(bw, 2)?.raw())
-                    {
-                        return Some(false);
-                    }
-                    let tag = read.tuple_element_1based(bw, 1)?.raw();
-                    Some(read_local_ref_id(heap, tag) == Some(ref_id))
-                })
-                .flatten()
-                .unwrap_or(false)
-    });
-}
-
-/// The `pg` notification flush the BIF call just made requested, if any.
-#[inline(always)]
-pub fn take_pg_notification_flush() -> Option<u64> {
-    dreamvm_core_bif::registry::take_pg_notification_flush()
-}
-
 /// Reductions beyond the first the BIF call just made charges (`#[bif(cost)]`).
 #[inline(always)]
 pub fn take_bif_extra_reductions() -> u32 {
@@ -3391,11 +3347,8 @@ fn finish_bif_call_return(
     reds: u32,
     mut val: RawWord,
     is_tail: bool,
-    mut kctx: Option<&mut KernelTurnCtx<'_>>,
+    kctx: Option<&mut KernelTurnCtx<'_>>,
 ) -> Result<Option<usize>, TurnOutcome> {
-    if let Some(ref_id) = take_pg_notification_flush() {
-        flush_pg_notifications(env, kctx.as_deref_mut(), ref_id);
-    }
     if is_tail {
         let cur_depth = env.call_frames.len() as u32;
         if let Some(kc) = kctx
