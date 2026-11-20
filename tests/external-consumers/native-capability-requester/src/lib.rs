@@ -20,19 +20,14 @@ use sdk::process::{
 pub fn classify_atom_intern_error(error: &AtomInternError) -> &'static str {
     match error {
         AtomInternError::VmStopped => "vm_stopped",
-        AtomInternError::Rejected { .. } => "rejected",
+        AtomInternError::NameTooLong => "name_too_long",
+        AtomInternError::TableFull { .. } => "table_full",
     }
 }
 
 /// Build a native-only configuration through the renamed public facade.
 pub fn config() -> VmConfig {
-    VmConfig::new()
-        .atom_limit(AtomLimit::new(65_536).expect("valid SDK atom limit"))
-        .pending_work_limits(
-            PendingWorkLimits::new()
-                .try_with_pending_messages(1_024)
-                .expect("valid SDK limit"),
-        )
+    VmConfig::new().atom_limit(AtomLimit::new(65_536).expect("valid SDK atom limit"))
 }
 
 /// Classify every call failure without depending on which additive SDK
@@ -40,15 +35,14 @@ pub fn config() -> VmConfig {
 pub fn classify_call_error(error: &CallError) -> &'static str {
     match error {
         CallError::VmStopped => "vm_stopped",
-        CallError::CodecUnavailable => "codec_unavailable",
+        CallError::CallingSelf => "calling_self",
         CallError::Timeout => "timeout",
         CallError::ServerDown(_) => "server_down",
+        CallError::Encode(_) => "encode",
         CallError::Decode { .. } => "decode",
         CallError::DecodeRejected { .. } => "decode_rejected",
-        CallError::InvalidReply(_) => "invalid_reply",
         CallError::Resolve(_) => "resolve",
         CallError::Destination(_) => "destination",
-        CallError::Apply(_) => "apply",
     }
 }
 
@@ -56,9 +50,10 @@ pub fn classify_call_error(error: &CallError) -> &'static str {
 pub fn classify_send_error(error: &SendError) -> &'static str {
     match error {
         SendError::VmStopped => "vm_stopped",
+        SendError::NotRegistered { .. } => "not_registered",
+        SendError::Encode(_) => "encode",
         SendError::Resolve(_) => "resolve",
         SendError::Destination(_) => "destination",
-        SendError::Transfer => "transfer",
     }
 }
 
@@ -201,12 +196,7 @@ pub fn process_specs() {
         Ok(())
     });
     let _named = ProcessSpec::async_task(|_ctx| async { Ok(()) })
-        .registered(atom("native_async"))
-        .pending_work_limits(
-            PendingWorkLimits::new()
-                .try_with_pending_signals(64)
-                .expect("valid SDK limit"),
-        );
+        .registered(atom("native_async"));
     let _reusable_specs = (
         async_process_spec(),
         thread_process_spec(),
@@ -214,12 +204,7 @@ pub fn process_specs() {
     );
     let _reusable_child = reusable_process_child();
     let service = ServiceSpec::typed(|| Echo)
-        .registered(atom("native_echo"))
-        .pending_work_limits(
-            PendingWorkLimits::new()
-                .try_with_pending_messages(128)
-                .expect("valid SDK limit"),
-        );
+        .registered(atom("native_echo"));
     let _child = sdk::process::Child::service(atom("echo_slot"), service);
     let _one_shot = ServiceStart::typed(Echo).registered(atom("one_shot_echo"));
 }
@@ -233,7 +218,6 @@ mod process_imports {
 
 #[cfg(test)]
 mod tests {
-    use std::error::Error;
     use std::sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -243,9 +227,9 @@ mod tests {
 
     use sdk::process::raw::{Action, Call, CallReply, EtfTerm, GenServer, Hibernate};
     use sdk::process::{
-        AtomTableError, CallError, Child, HibernateAfter, NodeDestError, RegisteredNameOwner,
-        SpawnError, SpecError, SupervisorChildStartError, SupervisorChildStatus, SupervisorHandle,
-        SupervisorSpec, SupervisorStartError, TypedHibernate,
+        CallError, Child, HibernateAfter, NodeDestError, RegisteredNameOwner, SpawnError,
+        SpecError, SupervisorChildStartError, SupervisorChildStatus, SupervisorHandle,
+        SupervisorSpec, TypedHibernate,
     };
 
     use super::*;
@@ -550,18 +534,7 @@ mod tests {
         let rejection = node
             .intern_atom(&"a".repeat(256))
             .expect_err("an overlong dynamic atom is rejected");
-        assert!(matches!(
-            &rejection,
-            AtomInternError::Rejected {
-                source: AtomTableError::NameTooLong { len: 256, max: 255 }
-            }
-        ));
-        assert!(
-            rejection
-                .source()
-                .is_some_and(|source| source.is::<AtomTableError>()),
-            "the host error retains AtomTableError as its typed source"
-        );
+        assert!(matches!(rejection, AtomInternError::NameTooLong));
 
         assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
         assert!(matches!(
@@ -693,14 +666,12 @@ mod tests {
             .expect_err("the supervised child cannot take an occupied name");
         assert!(matches!(
             error,
-            SpecError::StartFailed {
-                source: SupervisorStartError::InitialChild {
-                    id,
-                    source: SupervisorChildStartError::Spawn {
-                        source: SpawnError::AlreadyStarted {
-                            name,
-                            existing: RegisteredNameOwner::Pid(pid),
-                        },
+            SpecError::InitialChild {
+                id,
+                source: SupervisorChildStartError::Spawn {
+                    source: SpawnError::AlreadyStarted {
+                        name,
+                        existing: RegisteredNameOwner::Pid(pid),
                     },
                 },
             } if id == child_id && name == service_name && pid == *existing.pid()
@@ -930,21 +901,15 @@ mod tests {
         });
         let absent = departed.pid().clone();
         vm.node()
-            .spawn_process_blocking(ProcessSpec::async_task(move |mut ctx| async move {
-                ctx.unlink(absent)
-                    .await
+            .spawn_process_blocking(ProcessSpec::async_task(move |ctx| async move {
+                ctx.unlink(&absent)
                     .expect("unlinking an absent peer succeeds");
-                ctx.unlink(target_pid.clone())
-                    .await
+                ctx.unlink(&target_pid)
                     .expect("unlinking a never-linked live peer succeeds");
 
-                ctx.link(target_pid.clone()).await.expect("link live peer");
-                ctx.unlink(target_pid.clone())
-                    .await
-                    .expect("unlink live peer");
-                ctx.unlink(target_pid)
-                    .await
-                    .expect("repeating unlink succeeds");
+                ctx.link(&target_pid).expect("link live peer");
+                ctx.unlink(&target_pid).expect("unlink live peer");
+                ctx.unlink(&target_pid).expect("repeating unlink succeeds");
                 Ok(())
             }))
             .expect("run unlink assertions");
@@ -958,11 +923,11 @@ mod tests {
         let _reference = node.spawn_process_blocking(ProcessSpec::fiber(move |fiber| {
             // Eval is an independent public isolated driver, available in
             // both feature compositions. Do not infer dependency features.
-            let beam = match fiber.eval::<u64, _>(
+            let beam = match fiber.eval::<Vec<u64>, u64>(
                 "erlang", "length", &[vec![1_u64, 2, 3]], Duration::from_secs(5),
             ) {
                 Ok(3) => true,
-                Err(sdk::process::FiberEvalError::Unavailable) => false,
+                Err(sdk::process::FiberApplyError::BeamUnavailable) => false,
                 result => panic!("builtin reference driver must return length 3 or typed Unavailable: {result:?}"),
             };
             done.send(beam).unwrap();
@@ -993,7 +958,7 @@ mod tests {
             .spawn_process_blocking(ProcessSpec::async_task(move |mut context| async move {
                 let values = vec![1_u64, 2, 3];
                 assert_generated_length(process_imports::length(&mut context, values).await, beam);
-                context.send(context.self_pid(), 17_u64).unwrap();
+                context.send(context.self_pid(), 17_u64).await.unwrap();
                 assert!(matches!(
                     context.recv::<u64>().await,
                     Some(Delivery::Info(17))
@@ -1045,12 +1010,11 @@ mod tests {
     }
     struct FaultyImportSource(Arc<AtomicUsize>);
     impl Encode for FaultyImportSource {
-        fn encode<'build>(
+        fn encode_beam<S: sdk::codec::TermSink>(
             &self,
-            context: &mut sdk::codec::EncodeContext<'build, '_>,
-        ) -> Result<sdk::codec::BuiltTerm<'build>, sdk::codec::RegionSetTermBuildRejection>
-        {
-            Encode::encode(&7_u64, context)
+            sink: &mut S,
+        ) -> Result<sdk::codec::RawWord, sdk::codec::EncodeError> {
+            7_u64.encode_beam(sink)
         }
     }
     impl Drop for FaultyImportSource {
@@ -1088,17 +1052,12 @@ mod tests {
         let observer = vm
             .node()
             .spawn_process_blocking(ProcessSpec::async_task(move |mut context| async move {
-                let _monitor = context.monitor(target).await.unwrap();
+                let _monitor = context.monitor(&target).unwrap();
                 context.ready();
                 armed.send(()).unwrap();
                 while let Some(delivery) = context.recv::<()>().await {
                     if let Delivery::Down { reason: source, .. } = delivery {
-                        let decoded = sdk::codec::OwnedDecodeSession::<Atom>::drive(source, 64)
-                            .map(|(source, value)| {
-                                drop(source);
-                                value
-                            });
-                        reason.send(decoded).unwrap();
+                        reason.send(source.decode::<Atom>()).unwrap();
                         break;
                     }
                 }
@@ -1110,9 +1069,7 @@ mod tests {
         let value = reason_rx
             .recv_timeout(Duration::from_secs(5))
             .unwrap()
-            .unwrap_or_else(|(source, rejection)| {
-                panic!("monitor reason decode was refused: {rejection:?}; source {source:?}")
-            });
+            .unwrap_or_else(|error| panic!("monitor reason decode was refused: {error}"));
         assert_eq!(value, atom("system_limit"));
         assert_eq!(drops.load(Ordering::Relaxed), 2);
         drop((process, observer));
