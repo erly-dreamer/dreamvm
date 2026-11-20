@@ -8,6 +8,7 @@ pub mod blocking;
 pub mod boot_error;
 pub mod child_commands;
 pub mod core_host;
+pub mod errors;
 #[cfg(feature = "beam")]
 mod native_children;
 #[cfg(feature = "beam")]

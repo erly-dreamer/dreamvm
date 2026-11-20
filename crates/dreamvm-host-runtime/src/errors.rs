@@ -1,0 +1,145 @@
+//! Errors from calling, sending to, and waiting on processes.
+//!
+//! These mirror what OTP code observes: a call to a process that is gone ends
+//! with the process's exit reason (`noproc` when it never existed), a send to
+//! a dead pid is silently dropped, and a send to an unregistered name fails.
+
+use dreamvm_nif::core_codec::{CoreDecodeError, CoreEncodeError, OwnedTerm};
+use erly_symbols::{Atom, NodeName, Pid};
+
+/// Why a `gen_server:call`-style request failed.
+#[derive(Debug, thiserror::Error)]
+pub enum CallError {
+    /// The VM stopped before the call completed.
+    #[error("VM is stopped")]
+    VmStopped,
+    /// A process called itself (OTP exits with `calling_self`).
+    #[error("process called itself")]
+    CallingSelf,
+    /// No reply arrived before the deadline; the reply alias and monitor are retired.
+    #[error("call timed out")]
+    Timeout,
+    /// The server was gone or exited before replying: `noproc`, or its exit reason.
+    #[error("server is down: {0:?}")]
+    ServerDown(OwnedTerm),
+    /// The request could not be encoded.
+    #[error("request encode error: {0}")]
+    Encode(#[source] CoreEncodeError),
+    /// The reply does not have the shape the request expects; the reply is kept.
+    #[error("reply decode error: {error}")]
+    Decode {
+        /// The reply term.
+        source: OwnedTerm,
+        /// Why it did not decode.
+        #[source]
+        error: CoreDecodeError,
+    },
+    /// The reply has the right shape but a part of it could not be projected,
+    /// such as a resource of the wrong type; the reply is kept.
+    #[error("reply decode rejected: {error}")]
+    DecodeRejected {
+        /// The reply term.
+        source: OwnedTerm,
+        /// Why it was rejected.
+        #[source]
+        error: CoreDecodeError,
+    },
+    /// A `global` or `via` destination did not resolve.
+    #[error(transparent)]
+    Resolve(#[from] ResolveError),
+    /// The destination cannot be used from this node.
+    #[error(transparent)]
+    Destination(#[from] NodeDestError),
+}
+
+impl CallError {
+    /// The server never existed or already exited before the call (`noproc`).
+    pub(crate) fn noproc() -> Self {
+        Self::ServerDown(OwnedTerm::from_atom(Atom::known("noproc")))
+    }
+
+    /// Classifies a reply decode failure.
+    pub(crate) fn decode(source: OwnedTerm, error: CoreDecodeError) -> Self {
+        if matches!(error, CoreDecodeError::Resource(_)) {
+            Self::DecodeRejected { source, error }
+        } else {
+            Self::Decode { source, error }
+        }
+    }
+}
+
+/// Why a send or cast failed. A send to a dead pid succeeds, as in OTP.
+#[derive(Debug, thiserror::Error)]
+pub enum SendError {
+    /// The VM has stopped.
+    #[error("VM is stopped")]
+    VmStopped,
+    /// No process is registered under the name (OTP's `badarg` for `Name ! Msg`).
+    #[error("no process is registered as {name}")]
+    NotRegistered {
+        /// The unregistered name.
+        name: Atom,
+    },
+    /// The message could not be encoded.
+    #[error("message encode error: {0}")]
+    Encode(#[source] CoreEncodeError),
+    /// A `global` or `via` destination did not resolve.
+    #[error(transparent)]
+    Resolve(#[from] ResolveError),
+    /// The destination cannot be used from this node.
+    #[error(transparent)]
+    Destination(#[from] NodeDestError),
+}
+
+/// Why waiting for a process to exit failed.
+#[derive(Debug, thiserror::Error)]
+pub enum WaitError {
+    /// The VM stopped before the exit reason arrived.
+    #[error("VM is stopped")]
+    VmStopped,
+    /// The process was still running at the deadline; it keeps running.
+    #[error("wait timed out")]
+    Timeout,
+}
+
+/// Why a `global` or `via` destination did not resolve.
+#[derive(Debug, thiserror::Error)]
+pub enum ResolveError {
+    /// `Module:whereis_name/1` could not run or raised.
+    #[error("{module}:whereis_name/1 failed: {source}")]
+    Eval {
+        /// The registry module.
+        module: Atom,
+        /// The evaluation failure.
+        #[source]
+        source: Box<crate::sdk::EvalError>,
+    },
+    /// `Module:whereis_name/1` returned something other than a pid
+    /// (`undefined` when nothing is registered).
+    #[error("{module}:whereis_name/1 returned no pid: {returned:?}")]
+    NotPid {
+        /// The registry module.
+        module: Atom,
+        /// What it returned.
+        returned: OwnedTerm,
+    },
+}
+
+/// Why a destination cannot be used from this node.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum NodeDestError {
+    /// The process handle belongs to another VM's node.
+    #[error("process handle {pid} belongs to another VM")]
+    ForeignProcessHandle {
+        /// The handle's pid.
+        pid: Pid,
+    },
+    /// The name is registered on another node and this VM has no distribution.
+    #[error("{name} on {node} needs distribution")]
+    RemoteUnsupported {
+        /// The registered name.
+        name: Atom,
+        /// Its node.
+        node: NodeName,
+    },
+}

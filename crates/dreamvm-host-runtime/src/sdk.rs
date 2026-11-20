@@ -55,10 +55,11 @@ use crate::child_commands::{ChildCommandGuard, ChildCommandPolicy, install_child
 use crate::core_host::CoreApplyError;
 use crate::core_host::gen_server::encode_nif_on_owner;
 use crate::core_host::{
-    CoreAsyncCtx, CoreCallError, CoreDest, CoreFiberCoroutine, CoreNode, CoreProcessHandle,
-    CoreProcessSpec, CoreScopedCtx, CoreSendError, CoreShutdownOutcome, CoreSpawnError,
-    CoreThreadCtx, CoreVm, CoreVmConfig,
+    CoreAsyncCtx, CoreDest, CoreFiberCoroutine, CoreNode, CoreProcessHandle, CoreProcessSpec,
+    CoreScopedCtx, CoreSendError, CoreShutdownOutcome, CoreSpawnError, CoreThreadCtx, CoreVm,
+    CoreVmConfig,
 };
+pub use crate::errors::{CallError, NodeDestError, ResolveError, SendError, WaitError};
 use crate::scheduler_topology::SchedulerTopology;
 
 /// Outcome of graceful VM shutdown (`Vm::stop` / `Vm::stop_blocking`).
@@ -550,13 +551,13 @@ impl AsyncCtx {
     ///
     /// # Errors
     ///
-    /// Returns [`CoreCallError`] on timeout, `noproc`, server exit, self-call, or codec error.
+    /// Returns [`CallError`] on timeout, `noproc`, server exit, self-call, or codec error.
     pub async fn call<R: Request>(
         &self,
         target: impl Into<CoreDest>,
         req: R,
         timeout: Duration,
-    ) -> Result<R::Reply, CoreCallError> {
+    ) -> Result<R::Reply, CallError> {
         self.init_gate.mark_ready();
         self.inner.call(target, &req, timeout).await
     }
@@ -710,13 +711,13 @@ impl ThreadCtx<'_, '_> {
     ///
     /// # Errors
     ///
-    /// Returns [`CoreCallError`] on timeout, `noproc`, server exit, self-call, or codec error.
+    /// Returns [`CallError`] on timeout, `noproc`, server exit, self-call, or codec error.
     pub fn call<R: Request>(
         &mut self,
         target: impl Into<CoreDest>,
         req: R,
         timeout: Duration,
-    ) -> Result<R::Reply, CoreCallError> {
+    ) -> Result<R::Reply, CallError> {
         self.init_gate.mark_ready();
         self.inner.call(target, &req, timeout)
     }
@@ -3555,8 +3556,8 @@ impl ProcessHandle {
     ///
     /// # Errors
     ///
-    /// Returns [`CoreCallError`] on timeout, `noproc`, target exit, or codec failure.
-    pub async fn call<R>(&self, req: R, timeout: Duration) -> Result<R::Reply, CoreCallError>
+    /// Returns [`CallError`] on timeout, `noproc`, target exit, or codec failure.
+    pub async fn call<R>(&self, req: R, timeout: Duration) -> Result<R::Reply, CallError>
     where
         R: Request + Send + 'static,
         R::Reply: Send + 'static,
@@ -3564,19 +3565,19 @@ impl ProcessHandle {
         let h = self.clone();
         tokio::task::spawn_blocking(move || h.core.call_blocking(&req, timeout))
             .await
-            .map_err(|_| CoreCallError::VmStopped)?
+            .map_err(|_| CallError::VmStopped)?
     }
 
     /// Performs a synchronous host-thread OTP `$gen_call` for a [`Request`] type.
     ///
     /// # Errors
     ///
-    /// Returns [`CoreCallError`] on timeout, `noproc`, target exit, or codec failure.
+    /// Returns [`CallError`] on timeout, `noproc`, target exit, or codec failure.
     pub fn call_blocking<R: Request>(
         &self,
         req: R,
         timeout: Duration,
-    ) -> Result<R::Reply, CoreCallError> {
+    ) -> Result<R::Reply, CallError> {
         crate::blocking::run(|| self.core.call_blocking(&req, timeout))
     }
 
@@ -3584,8 +3585,8 @@ impl ProcessHandle {
     ///
     /// # Errors
     ///
-    /// Returns [`CoreCallError`] if the VM stops or `timeout` elapses.
-    pub fn wait_timeout_blocking(&self, timeout: Duration) -> Result<Atom, CoreCallError> {
+    /// Returns [`CallError`] if the VM stops or `timeout` elapses.
+    pub fn wait_timeout_blocking(&self, timeout: Duration) -> Result<Atom, CallError> {
         crate::blocking::run(|| {
             let (reason_atom, _slab) = self
                 .node
@@ -3600,8 +3601,8 @@ impl ProcessHandle {
     ///
     /// # Errors
     ///
-    /// Returns [`CoreCallError`] if the VM stops or wait times out.
-    pub fn wait_blocking(&self) -> Result<Atom, CoreCallError> {
+    /// Returns [`CallError`] if the VM stops or wait times out.
+    pub fn wait_blocking(&self) -> Result<Atom, CallError> {
         self.wait_timeout_blocking(Duration::from_secs(10))
     }
 
@@ -3609,20 +3610,20 @@ impl ProcessHandle {
     ///
     /// # Errors
     ///
-    /// Returns [`CoreCallError`] if the VM stops or `timeout` elapses.
-    pub async fn wait_timeout(&self, timeout: Duration) -> Result<Atom, CoreCallError> {
+    /// Returns [`CallError`] if the VM stops or `timeout` elapses.
+    pub async fn wait_timeout(&self, timeout: Duration) -> Result<Atom, CallError> {
         let h = self.clone();
         tokio::task::spawn_blocking(move || h.wait_timeout_blocking(timeout))
             .await
-            .map_err(|_| CoreCallError::VmStopped)?
+            .map_err(|_| CallError::VmStopped)?
     }
 
     /// Waits asynchronously for this process to exit, returning its exit reason atom.
     ///
     /// # Errors
     ///
-    /// Returns [`CoreCallError`] if the VM stops or wait times out.
-    pub async fn wait(&self) -> Result<Atom, CoreCallError> {
+    /// Returns [`CallError`] if the VM stops or wait times out.
+    pub async fn wait(&self) -> Result<Atom, CallError> {
         self.wait_timeout(Duration::from_secs(10)).await
     }
 
@@ -3955,13 +3956,13 @@ impl Node {
     ///
     /// # Errors
     ///
-    /// Returns [`CoreCallError`] on timeout, `noproc`, server exit, or codec failure.
+    /// Returns [`CallError`] on timeout, `noproc`, server exit, or codec failure.
     pub fn call_blocking<R: Request>(
         &self,
         target: impl Into<CoreDest>,
         req: R,
         timeout: Duration,
-    ) -> Result<R::Reply, CoreCallError> {
+    ) -> Result<R::Reply, CallError> {
         let dst = target.into();
         crate::blocking::run(|| self.core.call_blocking(dst, &req, timeout))
     }
@@ -3970,13 +3971,13 @@ impl Node {
     ///
     /// # Errors
     ///
-    /// Returns [`CoreCallError`] on timeout, `noproc`, server exit, or codec failure.
+    /// Returns [`CallError`] on timeout, `noproc`, server exit, or codec failure.
     pub async fn call<R>(
         &self,
         target: impl Into<CoreDest>,
         req: R,
         timeout: Duration,
-    ) -> Result<R::Reply, CoreCallError>
+    ) -> Result<R::Reply, CallError>
     where
         R: Request + Send + 'static,
         R::Reply: Send + 'static,
@@ -3985,7 +3986,7 @@ impl Node {
         let node = self.clone();
         tokio::task::spawn_blocking(move || node.core.call_blocking(dst, &req, timeout))
             .await
-            .map_err(|_| CoreCallError::VmStopped)?
+            .map_err(|_| CallError::VmStopped)?
     }
 
     /// Lends a real BEAM `Pid` & mailbox to a caller-stack closure (`!Send + !'static` allowed).

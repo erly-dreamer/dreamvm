@@ -27,11 +27,12 @@ use dreamvm_core_actor::substrate::{ActorKernel, DirectNodeSubstrate};
 use dreamvm_core_actor::{GenCallFrom, MigrationError};
 use dreamvm_core_word::RawWord;
 use dreamvm_host_runtime::core_host::{
-    CoreAsyncCtx, CoreCallError, CoreCallReply, CoreCastAction, CoreDeferredReply, CoreDest,
-    CoreFiberCoroutine, CoreFiberCtx, CoreFiberStep, CoreProcessSpec, CoreRawGenServerDriver,
-    CoreRecvTimeoutError, CoreServiceCtx, CoreServiceInitCtx, CoreShutdownOutcome, CoreSpawnError,
-    CoreSupervisedChild, CoreSupervisorHost, CoreTypedService, CoreVm, CoreVmConfig,
+    CoreAsyncCtx, CoreCallReply, CoreCastAction, CoreDeferredReply, CoreDest, CoreFiberCoroutine,
+    CoreFiberCtx, CoreFiberStep, CoreProcessSpec, CoreRawGenServerDriver, CoreRecvTimeoutError,
+    CoreServiceCtx, CoreServiceInitCtx, CoreShutdownOutcome, CoreSpawnError, CoreSupervisedChild,
+    CoreSupervisorHost, CoreTypedService, CoreVm, CoreVmConfig,
 };
+use dreamvm_host_runtime::errors::CallError;
 use dreamvm_nif::{BeamDecode, BeamEncode};
 use dreamvm_resources::NifResource;
 use dreamvm_resources::core_resource::{CoreOnOwnerDown, CorePid, CoreResource};
@@ -155,24 +156,24 @@ fn core_async_home_send_call_timeout_and_drop_safe_cancel() {
                     assert_eq!(ctx.whereis("async_caller_reg"), Some(ctx.self_pid()));
 
                     // Self-call must reject immediately with `CallingSelf`.
-                    let self_err: Result<i64, CoreCallError> = ctx
+                    let self_err: Result<i64, CallError> = ctx
                         .call(
                             CoreDest::RawPid(ctx.raw_pid()),
                             &1_i64,
                             Duration::from_millis(50),
                         )
                         .await;
-                    assert!(matches!(self_err, Err(CoreCallError::CallingSelf)));
+                    assert!(matches!(self_err, Err(CallError::CallingSelf)));
 
                     // Dead / unknown named target must reject with `NoProc`.
-                    let noproc_err: Result<i64, CoreCallError> = ctx
+                    let noproc_err: Result<i64, CallError> = ctx
                         .call(
                             CoreDest::Named("missing_target".to_owned()),
                             &1_i64,
                             Duration::from_millis(50),
                         )
                         .await;
-                    assert!(matches!(noproc_err, Err(CoreCallError::NoProc)));
+                    assert!(matches!(noproc_err, Err(CallError::ServerDown(ref reason)) if reason.as_atom().is_some_and(|a| a.as_str() == "noproc")));
 
                     // Normal `$gen_call` succeeds and decodes typed reply.
                     let sum: i64 = ctx
@@ -187,14 +188,14 @@ fn core_async_home_send_call_timeout_and_drop_safe_cancel() {
 
                     // Deferred slow call (`-999` makes `EchoAddService` defer without replying):
                     // First test `LocalTimerWheel` call timeout!
-                    let timeout_err: Result<i64, CoreCallError> = ctx
+                    let timeout_err: Result<i64, CallError> = ctx
                         .call(
                             CoreDest::RawPid(echo_pid),
                             &-999_i64,
                             Duration::from_millis(20),
                         )
                         .await;
-                    assert!(matches!(timeout_err, Err(CoreCallError::Timeout)));
+                    assert!(matches!(timeout_err, Err(CallError::Timeout)));
 
                     // Now test explicit early Drop of `CoreCallFuture` BEFORE timeout or reply:
                     // poll once to arm `PendingRequest` and send `{'$gen_call', ...}`, then drop!

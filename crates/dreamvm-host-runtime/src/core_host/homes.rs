@@ -47,6 +47,7 @@ use dreamvm_fiber::{
 use dreamvm_nif::ExceptionClass;
 use dreamvm_nif::core_codec::{
     BeamDecode as NifBeamDecode, BeamEncode as NifBeamEncode, CoreDecodeError, CoreEncodeError,
+    OwnedTerm,
 };
 use dreamvm_resources::core_resource::{CorePid, CoreResourceOwner, CoreResourceOwnerRegistry};
 use dreamvm_resources::env_store::EnvStore;
@@ -57,6 +58,7 @@ use crate::core_host::gen_server::{
     encode_nif_on_owner,
 };
 use crate::core_host::native_pool::NativeActorPool;
+use crate::errors::CallError;
 
 /// Encodes any `dreamvm_nif::core_codec::BeamEncode` value into an actor-transferable
 /// [`DetachedTerm`].
@@ -164,37 +166,6 @@ pub enum CoreRecvTimeoutError {
     Closed,
     /// Received term failed `BeamDecode`.
     #[error("decode error: {0}")]
-    Decode(CoreDecodeError),
-}
-
-/// Errors produced by typed `$gen_call` invocations across `CoreNode` and process homes.
-#[derive(Clone, Debug, thiserror::Error)]
-pub enum CoreCallError {
-    /// Target VM has stopped.
-    #[error("VM is stopped")]
-    VmStopped,
-    /// Actor attempted to `$gen_call` its own `Pid` (`calling_self`).
-    #[error("process attempted to gen_call itself (calling_self)")]
-    CallingSelf,
-    /// Target process was not alive or registered name did not resolve (`noproc`).
-    #[error("no such live target process (noproc)")]
-    NoProc,
-    /// Target process exited before replying (`{'DOWN', Ref, process, Pid, Reason}`).
-    #[error("target process exited with reason: {reason_atom:?}")]
-    TargetDown {
-        /// Optional atom name if the exit reason was an atom.
-        reason_atom: Option<String>,
-        /// Raw detached exit reason term.
-        reason: DetachedTerm,
-    },
-    /// Call deadline expired; reply alias & monitor were retired cleanly.
-    #[error("call timed out")]
-    Timeout,
-    /// Request failed `BeamEncode`.
-    #[error("request encode error: {0}")]
-    Encode(CoreEncodeError),
-    /// Reply failed `BeamDecode`.
-    #[error("reply decode error: {0}")]
     Decode(CoreDecodeError),
 }
 
@@ -370,11 +341,7 @@ impl CoreProcessHandle {
     }
 
     /// Performs a synchronous host-thread OTP `$gen_call` against this process.
-    pub fn call_blocking<Req, Resp>(
-        &self,
-        req: &Req,
-        timeout: Duration,
-    ) -> Result<Resp, CoreCallError>
+    pub fn call_blocking<Req, Resp>(&self, req: &Req, timeout: Duration) -> Result<Resp, CallError>
     where
         Req: NifBeamEncode,
         Resp: for<'turn> NifBeamDecode<'turn>,
@@ -844,6 +811,23 @@ impl CoreNodeInner {
         }
     }
 
+    /// `term` as an [`OwnedTerm`] bound to this VM's tables.
+    pub(crate) fn owned_term(&self, term: &DetachedTerm) -> OwnedTerm {
+        detached_term_to_slab(term).map_or_else(
+            || OwnedTerm::from_atom(Atom::known("system_limit")),
+            |slab| {
+                OwnedTerm::from_vm_slab(
+                    slab,
+                    Arc::clone(&self.atoms),
+                    Some(Arc::clone(&self.resources)),
+                    Some(Arc::clone(&self.nodes)),
+                    self.node_atom.clone(),
+                    self.creation,
+                )
+            },
+        )
+    }
+
     pub(crate) fn raw_to_erly_pid(&self, raw: RawWord) -> ErlPid {
         local_raw_word_to_erly_pid(raw, &self.node_atom, self.creation)
             .unwrap_or_else(|_| ErlPid::new(self.node_atom.clone(), 0, 0, self.creation))
@@ -909,7 +893,7 @@ pub struct CoreCallFuture<'a, Resp> {
 }
 
 enum CallFutureState<'a> {
-    ImmediateErr(Option<CoreCallError>),
+    ImmediateErr(Option<CallError>),
     InFlight {
         pending: PendingRequest,
         sleep_fut: Pin<Box<dyn Future<Output = ()> + Send + 'a>>,
@@ -921,13 +905,13 @@ impl<Resp> Future for CoreCallFuture<'_, Resp>
 where
     Resp: for<'turn> NifBeamDecode<'turn>,
 {
-    type Output = Result<Resp, CoreCallError>;
+    type Output = Result<Resp, CallError>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
         match &mut this.state {
             CallFutureState::ImmediateErr(err) => {
-                let out = err.take().unwrap_or(CoreCallError::NoProc);
+                let out = err.take().unwrap_or_else(CallError::noproc);
                 this.state = CallFutureState::Done;
                 Poll::Ready(Err(out))
             }
@@ -941,27 +925,17 @@ where
                                 &this.ctx.inner.atoms,
                                 Some(&this.ctx.inner.resources),
                             )
-                            .map_err(CoreCallError::Decode),
+                            .map_err(|e| CallError::decode(this.ctx.inner.owned_term(&det), e)),
                         ),
-                        Err(down_reason) => {
-                            let reason_atom = down_reason
-                                .as_atom()
-                                .and_then(|id| this.ctx.inner.atom_name(id));
-                            if reason_atom.as_deref() == Some("noproc") {
-                                Poll::Ready(Err(CoreCallError::NoProc))
-                            } else {
-                                Poll::Ready(Err(CoreCallError::TargetDown {
-                                    reason_atom,
-                                    reason: down_reason,
-                                }))
-                            }
-                        }
+                        Err(down_reason) => Poll::Ready(Err(CallError::ServerDown(
+                            this.ctx.inner.owned_term(&down_reason),
+                        ))),
                     };
                 }
                 if sleep_fut.as_mut().poll(cx).is_ready() {
                     // Dropping `InFlight` drops `PendingRequest`, queueing `RetiredRequest`!
                     this.state = CallFutureState::Done;
-                    return Poll::Ready(Err(CoreCallError::Timeout));
+                    return Poll::Ready(Err(CallError::Timeout));
                 }
                 Poll::Pending
             }
@@ -1103,7 +1077,7 @@ impl CoreAsyncCtx {
         if self.inner.stopped.load(Ordering::Acquire) {
             return CoreCallFuture {
                 ctx: self,
-                state: CallFutureState::ImmediateErr(Some(CoreCallError::VmStopped)),
+                state: CallFutureState::ImmediateErr(Some(CallError::VmStopped)),
                 _marker: core::marker::PhantomData,
             };
         }
@@ -1111,14 +1085,14 @@ impl CoreAsyncCtx {
         let Some(target_raw) = self.inner.resolve_dest(&dst) else {
             return CoreCallFuture {
                 ctx: self,
-                state: CallFutureState::ImmediateErr(Some(CoreCallError::NoProc)),
+                state: CallFutureState::ImmediateErr(Some(CallError::noproc())),
                 _marker: core::marker::PhantomData,
             };
         };
         if target_raw == self.handle.self_pid() {
             return CoreCallFuture {
                 ctx: self,
-                state: CallFutureState::ImmediateErr(Some(CoreCallError::CallingSelf)),
+                state: CallFutureState::ImmediateErr(Some(CallError::CallingSelf)),
                 _marker: core::marker::PhantomData,
             };
         }
@@ -1128,7 +1102,7 @@ impl CoreAsyncCtx {
                 Err(e) => {
                     return CoreCallFuture {
                         ctx: self,
-                        state: CallFutureState::ImmediateErr(Some(CoreCallError::Encode(e))),
+                        state: CallFutureState::ImmediateErr(Some(CallError::Encode(e))),
                         _marker: core::marker::PhantomData,
                     };
                 }
@@ -1345,17 +1319,17 @@ impl CoreThreadCtx<'_> {
         target: impl Into<CoreDest>,
         req: &Req,
         timeout: Duration,
-    ) -> Result<Resp, CoreCallError>
+    ) -> Result<Resp, CallError>
     where
         Req: NifBeamEncode,
         Resp: for<'turn> NifBeamDecode<'turn>,
     {
         let dst = target.into();
         let Some(target_raw) = self.inner.resolve_dest(&dst) else {
-            return Err(CoreCallError::NoProc);
+            return Err(CallError::noproc());
         };
         if target_raw == self.raw_ctx.self_pid() {
-            return Err(CoreCallError::CallingSelf);
+            return Err(CallError::CallingSelf);
         }
         let mon_ref = self.raw_ctx.monitor(target_raw);
         let tag_ref_id = alloc_kernel_ref_id();
@@ -1365,7 +1339,7 @@ impl CoreThreadCtx<'_> {
             &self.inner.atoms,
             Some(&self.inner.resources),
         )
-        .map_err(CoreCallError::Encode)?;
+        .map_err(CallError::Encode)?;
         let tag_w = alloc_local_ref_on_owner(&mut self.raw_ctx.local_heap, tag_ref_id);
         let atom_gen_call = self.inner.atoms.intern("$gen_call");
         ensure_proc_vec_space(
@@ -1392,10 +1366,10 @@ impl CoreThreadCtx<'_> {
         loop {
             let rem = deadline.saturating_duration_since(Instant::now());
             if rem.is_zero() {
-                return Err(CoreCallError::Timeout);
+                return Err(CallError::Timeout);
             }
             let Some(msg_det) = self.raw_ctx.recv_timeout(rem) else {
-                return Err(CoreCallError::Timeout);
+                return Err(CallError::Timeout);
             };
             let matched =
                 match_sync_call_msg(&mut self.raw_ctx.local_heap, &msg_det, tag_ref_id, mon_ref);
@@ -1406,17 +1380,10 @@ impl CoreThreadCtx<'_> {
                         &self.inner.atoms,
                         Some(&self.inner.resources),
                     )
-                    .map_err(CoreCallError::Decode);
+                    .map_err(|e| CallError::decode(self.inner.owned_term(&reply_det), e));
                 }
                 Some(SyncCallMatch::Down(reason_det)) => {
-                    let reason_atom = reason_det.as_atom().and_then(|id| self.inner.atom_name(id));
-                    if reason_atom.as_deref() == Some("noproc") {
-                        return Err(CoreCallError::NoProc);
-                    }
-                    return Err(CoreCallError::TargetDown {
-                        reason_atom,
-                        reason: reason_det,
-                    });
+                    return Err(CallError::ServerDown(self.inner.owned_term(&reason_det)));
                 }
                 None => self.unread_stash.push_back(msg_det),
             }
@@ -2644,18 +2611,18 @@ impl<'scope, 'ctx> CoreScopedCtx<'scope, 'ctx> {
 
     /// Stores a typed value in this scoped process's process dictionary, returning
     /// the previous value if present.
-    pub fn pdict_put<V, Prev>(&mut self, key: &str, val: &V) -> Result<Option<Prev>, CoreCallError>
+    pub fn pdict_put<V, Prev>(&mut self, key: &str, val: &V) -> Result<Option<Prev>, CallError>
     where
         V: NifBeamEncode,
         Prev: for<'turn> NifBeamDecode<'turn>,
     {
         let det = encode_to_detached(val, &self.inner.atoms, Some(&self.inner.resources))
-            .map_err(CoreCallError::Encode)?;
+            .map_err(CallError::Encode)?;
         let prev = self.pdict.insert(key.to_owned(), det);
         match prev {
             Some(old) => decode_from_detached(&old, &self.inner.atoms, Some(&self.inner.resources))
                 .map(Some)
-                .map_err(CoreCallError::Decode),
+                .map_err(|e| CallError::decode(self.inner.owned_term(&old), e)),
             None => Ok(None),
         }
     }
@@ -2726,17 +2693,17 @@ impl<'scope, 'ctx> CoreScopedCtx<'scope, 'ctx> {
         target: impl Into<CoreDest>,
         req: &Req,
         timeout: Duration,
-    ) -> Result<Resp, CoreCallError>
+    ) -> Result<Resp, CallError>
     where
         Req: NifBeamEncode,
         Resp: for<'turn> NifBeamDecode<'turn>,
     {
         let dst = target.into();
         let Some(target_raw) = self.inner.resolve_dest(&dst) else {
-            return Err(CoreCallError::NoProc);
+            return Err(CallError::noproc());
         };
         if target_raw == self.raw_ctx.self_pid() {
-            return Err(CoreCallError::CallingSelf);
+            return Err(CallError::CallingSelf);
         }
         let mon_ref = self.raw_ctx.monitor(target_raw);
         let tag_ref_id = alloc_kernel_ref_id();
@@ -2746,7 +2713,7 @@ impl<'scope, 'ctx> CoreScopedCtx<'scope, 'ctx> {
             &self.inner.atoms,
             Some(&self.inner.resources),
         )
-        .map_err(CoreCallError::Encode)?;
+        .map_err(CallError::Encode)?;
         let tag_w = alloc_local_ref_on_owner(&mut self.raw_ctx.heap, tag_ref_id);
         let atom_gen_call = self.inner.atoms.intern("$gen_call");
         ensure_proc_vec_space(&mut self.raw_ctx.heap.young, self.raw_ctx.heap.young_top, 7);
@@ -2769,10 +2736,10 @@ impl<'scope, 'ctx> CoreScopedCtx<'scope, 'ctx> {
         loop {
             let rem = deadline.saturating_duration_since(Instant::now());
             if rem.is_zero() {
-                return Err(CoreCallError::Timeout);
+                return Err(CallError::Timeout);
             }
             let Some(msg_det) = self.raw_ctx.recv_timeout(rem) else {
-                return Err(CoreCallError::Timeout);
+                return Err(CallError::Timeout);
             };
             match match_sync_call_msg(&mut self.raw_ctx.heap, &msg_det, tag_ref_id, mon_ref) {
                 Some(SyncCallMatch::Reply(reply_det)) => {
@@ -2781,17 +2748,10 @@ impl<'scope, 'ctx> CoreScopedCtx<'scope, 'ctx> {
                         &self.inner.atoms,
                         Some(&self.inner.resources),
                     )
-                    .map_err(CoreCallError::Decode);
+                    .map_err(|e| CallError::decode(self.inner.owned_term(&reply_det), e));
                 }
                 Some(SyncCallMatch::Down(reason_det)) => {
-                    let reason_atom = reason_det.as_atom().and_then(|id| self.inner.atom_name(id));
-                    if reason_atom.as_deref() == Some("noproc") {
-                        return Err(CoreCallError::NoProc);
-                    }
-                    return Err(CoreCallError::TargetDown {
-                        reason_atom,
-                        reason: reason_det,
-                    });
+                    return Err(CallError::ServerDown(self.inner.owned_term(&reason_det)));
                 }
                 None => self.unread_stash.push_back(msg_det),
             }
@@ -3679,14 +3639,14 @@ impl CoreNode {
         target: impl Into<CoreDest>,
         req: &Req,
         timeout: Duration,
-    ) -> Result<Resp, CoreCallError>
+    ) -> Result<Resp, CallError>
     where
         Req: NifBeamEncode,
         Resp: for<'turn> NifBeamDecode<'turn>,
     {
         let dst = target.into();
         self.with_process(|ctx| ctx.call(dst, req, timeout))
-            .map_err(|_| CoreCallError::VmStopped)?
+            .map_err(|_| CallError::VmStopped)?
     }
 
     /// Waits for `raw_pid` to exit up to `timeout`, returning `(reason_atom, reason_slab)`.
@@ -3695,29 +3655,28 @@ impl CoreNode {
         &self,
         raw_pid: RawWord,
         timeout: Duration,
-    ) -> Result<(Option<String>, DetachedTermSlab), CoreCallError> {
+    ) -> Result<(Option<String>, DetachedTermSlab), CallError> {
         self.with_process(|ctx| {
             let mon_ref = ctx.monitor(raw_pid);
             let deadline = Instant::now() + timeout;
             loop {
                 let rem = deadline.saturating_duration_since(Instant::now());
                 if rem.is_zero() {
-                    return Err(CoreCallError::Timeout);
+                    return Err(CallError::Timeout);
                 }
                 let Some(msg_det) = ctx.raw_ctx.recv_timeout(rem) else {
-                    return Err(CoreCallError::Timeout);
+                    return Err(CallError::Timeout);
                 };
                 if let Some(SyncCallMatch::Down(reason_det)) =
                     match_sync_call_msg(&mut ctx.raw_ctx.heap, &msg_det, u64::MAX, mon_ref)
                 {
                     let reason_atom = reason_det.as_atom().and_then(|id| self.inner.atom_name(id));
-                    let slab =
-                        detached_term_to_slab(&reason_det).ok_or(CoreCallError::VmStopped)?;
+                    let slab = detached_term_to_slab(&reason_det).ok_or(CallError::VmStopped)?;
                     return Ok((reason_atom, slab));
                 }
             }
         })
-        .map_err(|_| CoreCallError::VmStopped)?
+        .map_err(|_| CallError::VmStopped)?
     }
 
     /// Evaluates pre-encoded `DetachedTermSlab` arguments on an isolated `.beam` runner actor.
