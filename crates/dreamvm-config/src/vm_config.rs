@@ -703,9 +703,8 @@ pub struct SchedulerConfig {
 
     /// `+P <N>`, maximum number of simultaneously existing processes.
     ///
-    /// OTP default: 262 144 (2^18). The `erl` default is actually 1 048 576
-    /// (2^20) but DREAM's process table starts at 262 144 unless the operator
-    /// raises it. Range: 1 024 to 134 217 727 (2^7 to 2^27).
+    /// `None` keeps the default of 1 048 576. Range: 1 024 to 134 217 727; the
+    /// VM rounds the value up to a power of two.
     pub max_processes: Option<u64>,
 
     /// `+e <N>`, maximum number of ETS tables.
@@ -1039,8 +1038,8 @@ pub struct VmFlags {
 
     /// `+P <N>`, maximum number of simultaneously existing processes.
     ///
-    /// OTP default: 1 048 576 (2^20). The OTP range is 1 024 to 134 217 727
-    /// (2^7 to 2^27); `erl` rounds up to the next power-of-two minus one.
+    /// OTP default: 1 048 576. The OTP range is 1 024 to 134 217 727; the VM
+    /// rounds the value up to a power of two.
     pub max_processes: Option<u64>,
 
     /// `+Q <N>`, maximum number of simultaneously existing ports.
@@ -1063,8 +1062,8 @@ pub struct VmFlags {
 
     /// `+t <N>`, atom table capacity.
     ///
-    /// OTP default: 1 048 576. DREAM's `AtomTable` uses a hard cap; this
-    /// field lets the operator raise it (pre-boot only).
+    /// OTP default: 1 048 576. The CLI checks the OTP range (8 192 to
+    /// 2 147 483 647) and fixes the limit before boot.
     pub atom_table_size: Option<u64>,
 
     /// `+A <N>`, async thread pool size.

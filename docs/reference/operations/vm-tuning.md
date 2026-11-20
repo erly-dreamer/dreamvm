@@ -59,12 +59,28 @@ own table implementation. Malformed split or glued capacity values, such as
 
 **Support: HONORED**
 
-OTP semantics: sets the maximum number of simultaneously existing Erlang
-processes. OTP default: 1 048 576 (2^20). Valid range: 1 024 to 134 217 727
-(2^7 to 2^27); OTP rounds up to the next power-of-two boundary minus one.
+Sets the maximum number of processes that can exist at once. The default is
+1 048 576. Valid values are 1 024 to 134 217 727; anything else stops startup.
+The VM rounds the value up to the next power of two, and
+`erlang:system_info(process_limit)` reports the rounded value (`+P 1025`
+reports 2048). The one exception is the maximum: `+P 134217727` reports
+134 217 727.
 
-DREAM: parsed and wired into the process-admission cap. The stored value is
-readable via `erlang:system_info(process_limit)`.
+When the table is full, every spawn fails the way OTP's does:
+
+- `spawn`, `spawn_link`, `spawn_monitor`, and `spawn_opt`, local or with
+  `node()` as the target, raise `error:system_limit`. No link or monitor is
+  created.
+- `spawn_request` returns its reference, then delivers
+  `{Tag, Ref, error, system_limit}` unless `{reply, no}` or
+  `{reply, success_only}` suppresses it.
+- A spawn request from another node gets an `error, system_limit` spawn reply,
+  and the connection stays up.
+- Each refused local spawn logs a `Too many processes` error report through
+  `logger`.
+
+The VM keeps running. Spawning succeeds again once processes exit.
+`erlang:system_info(process_count)` never reports more than the limit.
 
 **vm.args**
 
@@ -221,17 +237,29 @@ channel needs scheduling headroom separate from user-process work).
 
 **Support: HONORED**
 
-OTP semantics: the maximum number of atoms the atom table can hold. OTP
-default: 1 048 576. Atoms are never garbage-collected; exhausting the table
-is fatal (`system_limit` exception on `binary_to_atom/2` and friends).
+Sets the maximum number of atoms. The default is 1 048 576. Valid values are
+8 192 to 2 147 483 647; anything else stops startup with
+`bad atom table size N`. `erlang:system_info(atom_limit)` reports the value
+unchanged. The table actually holds the value rounded up to a multiple of
+1 024, as OTP's does: with `+t 20000`, `atom_count` can reach 20 480.
 
-DREAM: parsed and wired into the atom table's hard cap at boot (pre-
-boot only; changing the cap after the table is initialised has no effect).
-Values outside `8 192..=16 777 216` are rejected. Without an explicit `+t`, a
-cgroup memory advisory may select a smaller default before construction. It
-uses the smallest finite `memory.max` among the process's cgroup and its
-visible ancestors, stopping at the cgroup mount boundary.
-Readable via `erlang:system_info(atom_limit)`.
+Atoms are never garbage-collected. When the table is full, OTP stops the whole
+emulator (`no more index entries in atom_tab`). DREAM deliberately keeps
+running instead (see
+[intentional deviations](../otp-parity-gaps.md#intentional-deviations)):
+
+- `list_to_atom/1`, `binary_to_atom/1,2`, and `binary_to_term/1,2` raise
+  `error:system_limit` in the process that asked for a new atom.
+- Loading a module that names a new atom fails: `code:load_binary/3` returns
+  `{error, system_limit}`, and a call that would autoload the module fails
+  with `undef`.
+- Atoms that already exist keep resolving, and `list_to_existing_atom/1` and
+  `binary_to_existing_atom/1,2` behave as usual.
+
+The limit is fixed at startup. A standard boot needs roughly 10 000 atoms, so
+values near the minimum make startup fail on both VMs: OTP exits with
+`no more index entries in atom_tab`, and DREAM reports that the boot script
+failed.
 
 **vm.args**
 

@@ -41,6 +41,15 @@ heap, and one causal message/monitor/link/alias contract.
   `AliasReply`, `Link`, `Unlink`, `Monitor`, `Demonitor`, `Down`, and `Exit`
   signals in FIFO causal order (converting exits into `{'EXIT', From, Reason}`
   tuples when `trap_exit` is enabled).
+- **Process limit (`ProcessLimit`).** The directory owns the `+P` table size
+  with OTP's validation, power-of-two rounding, and `process_limit` /
+  `process_count` reporting. `try_reserve_pid_round_robin` is the only
+  admission point for BEAM-visible spawns: one relaxed load and compare beside
+  the existing live-count increment, undone when the table is full. The
+  unchecked `reserve_pid_round_robin` / `reserve_pid_on` serve VM-owned
+  processes (boot roots, `-on_load` owners) and test fixtures; native Rust
+  process homes in `dreamvm-host-runtime` still use them until they report the
+  limit.
 - **Selective-receive mailbox and timer wheel (`MailboxQueue`, `LocalTimerWheel`).**
   `OriginAlloc<Processes>` mailbox queue with `MAILBOX_TOMBSTONE` removal and
   4-slot `RecvMarkerSlot` (`recv_mark` / `recv_set`) cursors, paired with a

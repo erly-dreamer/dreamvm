@@ -192,6 +192,15 @@ consumer without duplicating canonical identity types (`ADR 0004`).
   tracer, and options, use monotonic weak identity and true Erlang reference
   semantics for strong handles, and scope handles explicitly per VM.
 
+- **Runtime limit follow-ons.** Close the `+P`/`+t` rows under ADDRESS in
+  [otp-parity-gaps.md](../reference/otp-parity-gaps.md#address-parity-gaps-to-close):
+  native-process admission through `PidSlotDirectory::try_reserve_pid_round_robin`
+  (then delete the unchecked `reserve_pid_round_robin` callers in
+  `dreamvm-host-runtime`), the remote-spawn `Too many processes` report, Rustler
+  atom creation through `AtomTable::try_intern`, and the launcher's exit status
+  for rejected `+P`/`+t`. A boot whose `+t` is below what boot needs sometimes
+  hangs instead of reporting the failed boot script; find where.
+
 ### Acceptance and test infrastructure
 
 - **Parallelize `just acceptance`.** Isolate EPMD ports, node names, TCP ports,

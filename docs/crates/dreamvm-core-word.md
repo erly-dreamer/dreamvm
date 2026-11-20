@@ -36,6 +36,10 @@ buffers, scheduler, I/O, or bytecode decoder.
   scope. `unwrap_infallible` consumes `Result<T, !>` using Rust's never type.
 - **VM-global identity tables.** `AtomTable` pre-populates bootstrap atoms
   `1..=27` (`ATOM_OK` through `ATOM_UNDEFINED`) with O(1) slice and hash lookup.
+  `AtomLimit` carries the `+t` limit with OTP's validation and page-rounded
+  capacity. `try_intern` creates atoms named by BEAM code or external input and
+  fails with `AtomTableFull` at capacity; `intern` creates VM-defined names
+  without the check. Looking up an existing atom costs the same on both paths.
   `NodeIdentityTable` maps remote `(node_name, creation)` pairs to compact
   `NodeSlot(u32)` handles without allocating cold slots.
 - **Canonical `erly-symbols` bridge (`erly_bridge`, [ADR 0004](../decisions/0004-identity-types-live-once.md)).**
@@ -72,10 +76,9 @@ buffers, scheduler, I/O, or bytecode decoder.
 
 ### Deferred (with engineering reason)
 
-- **Atom garbage collection and configurable atom-table limits.** Current
-  `AtomTable` is append-only; adding a VM-wide atom limit and sweep policy
-  depends on integrating the root VM configuration and multi-module code purge
-  registry across `dreamvm-core-code`.
+- **Atom garbage collection.** `AtomTable` is append-only, as OTP's is; a
+  sweep policy would depend on the multi-module code purge registry across
+  `dreamvm-core-code` and has no consumer.
 
 ## Runtime stance
 

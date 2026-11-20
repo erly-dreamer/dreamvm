@@ -19,8 +19,7 @@ owns two related inputs:
 The crate is synchronous and mostly sans-I/O. Callers read `dream.toml` and
 pass its text to `DreamToml::parse`. The CLI owns `vm.args` and `sys.config`
 file loading, descriptor handling, and include expansion using `erly-config`.
-This crate reads the installed `RELEASES` registry, the host file, and cgroup
-resource limits.
+This crate reads the installed `RELEASES` registry and the host file.
 
 ## VM configuration
 
@@ -87,14 +86,6 @@ fallback, `-nocookie` selects the literal `nocookie` cookie atom; it does not
 select the empty atom. Cookie values from `dream.toml` and the environment
 retain the same absence-versus-empty distinction through ordinary precedence.
 An empty `~/.erlang.cookie` file remains invalid.
-
-### Resource advisories
-
-`read_memory_limit` reads the smallest finite cgroup v2 memory limit in the
-process's visible ancestor hierarchy when available.
-`advisory_max_processes` and `advisory_atom_table_size` provide conservative
-defaults for small containers. Explicit operator limits win over these
-advisories.
 
 ## OTP launcher compatibility
 
@@ -238,7 +229,7 @@ startup.
 ## Tests
 
 Tests use real `dream.toml`, `vm.args`, `sys.config`, `.app`, and `RELEASES`
-text. Cgroup tests create actual file trees; configuration
+text. Configuration
 include tests belong to the CLI that owns loading. OTP-observable
 flag ranges and shapes are checked against the `mise.toml`-pinned OTP source;
 application-environment behavior is covered with the real OTP controller in

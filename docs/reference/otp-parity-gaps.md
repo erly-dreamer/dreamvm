@@ -21,8 +21,9 @@ OTP pin: **29.0.5**.
 > `error:system_limit` before allocating. When dynamic atom creation reaches
 > the configured `+t` atom-table cap, OTP 29.0.5 aborts the entire emulator via
 > `erts_exit(ERTS_DUMP_EXIT, "no more index entries in atom_tab ...")` whereas
-> DREAM raises catchable `error:system_limit` in the creating process (or drops
-> the peer connection on inbound distribution decode) and stays up. When a
+> DREAM raises catchable `error:system_limit` in the creating process (fails the
+> module load, or drops the peer connection on inbound distribution decode) and
+> stays up. When a
 > message match specification clears a process's last active trace flag without
 > `{message, false}`, OTP 29.0.5 dereferences a freed/NULL tracer ref in
 > `trace_send_session` / `trace_receive_session` and crashes with `SIGSEGV`;
@@ -81,6 +82,24 @@ Every known live deviation follows, grouped by classification. Follow-on work
 flagged inside a row is tracked in `backlog.md`.
 
 ### ADDRESS: parity gaps to close
+
+- **Native processes and the `+P` limit.** Native Rust processes take pids from
+  the same table but do not yet count against `process_limit`: their spawn
+  path in `dreamvm-host-runtime` still reserves pids without the admission
+  check, so they cannot fail with the limit. BEAM spawns do enforce it.
+- **Remote spawn at `+P` is not logged.** A `DOP_SPAWN_REQUEST` refused at the
+  process limit gets OTP's `error, system_limit` reply, but DREAM does not
+  emit the `Too many processes` error report OTP's `erl_create_process` sends
+  to the requester's group leader. Local refusals do log it. When no logger
+  process is running, DREAM also drops the local report, where OTP prints
+  `(no logger present) unexpected logger message` to stderr.
+- **Native-code atoms bypass `+t`.** Atoms created from native code through
+  the Rustler bridge (`enif_make_atom` and friends) are not checked against
+  the atom limit, so they can grow `atom_count` past it.
+- **Startup flag rejection exit status.** `dreamvm erl` refuses an
+  out-of-range `+P` or `+t` like `erl` does, but exits with status 2 (DREAM's
+  argument-error status) where `erl` exits with status 1 after
+  `bad number of processes` or `bad atom table size`.
 
 `cargo xtask bif-gap-sweep` found these `erlang` functions, which pinned OTP
 has and `dreamvm` lacks. Each raises `error:undefined` from the
@@ -287,21 +306,25 @@ actually returns.
   ignores the arity field and DREAM does too.
 
 - Atom-table cap exhaustion raises catchable `error:system_limit` rather than
-  aborting the emulator. When dynamic atom creation (`list_to_atom/1`,
-  `binary_to_atom/1,2`, `binary_to_term/1,2`) would push the table past the `+t`
-  limit, pinned OTP 29.0.5 terminates the entire emulator via `erts_exit`
-  (`erts/emulator/beam/index.c::index_put_entry`), writing a crash dump and killing
-  every process on the node. DREAM checks the atom-table cap first and returns
-  `AtomTableError::CapExceeded` (`crates/dreamvm-atom-table/src/lib.rs:216-223`),
-  which runtime callers translate into a catchable `error:system_limit`
-  in the creating process (or `DistError::AtomCapExceeded` connection drop on
-  inbound distribution decode) while the VM and all sibling processes keep
-  running. This choice reflects DREAM's resilience posture
-  (`docs/stewardship/resilience.md`, `docs/crates/dreamvm-atom-table.md:60-64`) and
-  the multi-VM model where aborting the OS process would tear down unrelated
-  in-process VMs and host services. Pinned by unit tests in
-  `crates/dreamvm-atom-table/src/lib.rs` (`cap_exceeded_returns_error`) and
-  distribution tests in `crates/dreamvm-distribution/src/router.rs`.
+  aborting the emulator. Both VMs hold the same number of atoms: the `+t` value
+  rounded up to whole 1024-entry index pages (`+t 20000` holds 20 480). Creating
+  one more makes pinned OTP 29.0.5 terminate the entire emulator via `erts_exit`
+  (`erts/emulator/beam/index.c::index_put_entry`), writing a crash dump and
+  killing every process on the node. DREAM's `AtomTable::try_intern`
+  (`dreamvm-core-word`) refuses the atom instead, and its callers report the
+  failure where it arose: `list_to_atom/1`, `binary_to_atom/1,2`, and
+  `binary_to_term/1,2` raise `error:system_limit` in the creating process;
+  `erlang:prepare_loading/2` and `code:load_binary/3` return
+  `{error, system_limit}` and a failed autoload surfaces as `undef`; an inbound
+  distribution frame that needs a new atom takes its connection down as a bad
+  frame. The VM and all sibling processes keep running, and existing atoms keep
+  resolving. This choice reflects DREAM's resilience posture
+  (`docs/stewardship/resilience.md`) and the embedded model, where aborting the
+  OS process would tear down unrelated host services. Atoms the VM itself names
+  bypass the cap, as OTP creates its equivalents at boot. Atoms made by native
+  code (`enif_make_atom` through the Rustler bridge) also bypass it today. The
+  differential `crates/dreamvm-cli/tests/dream_atom_limit_diff.rs` proves the
+  shared capacity, OTP's abort, and DREAM's surviving behaviour.
 
 - `dreamvm_net_kernel` answers unhandled `gen_server` calls with `{error, unsupported}`
   immediately instead of timing out. OTP's `net_kernel` handles its known request
