@@ -126,11 +126,10 @@ imports (`counters_*`, `ets_raw_*`, `trace*`, `term_type/1`,
 `term_to_string/1,2`, and similar). They are emulator plumbing, not part of
 the standard surface, and the sweep does not count them.
 
-`dreamvm:native_info/0,1`, `dreamvm:blocking_pool_info/0` and
-`dreamvm_native:get_state/1,2` are DREAM extensions that the observability
-guide and the compatibility matrix document and the runtime does not yet
-serve. `native_info` needs the runtime to record which processes are native.
-`blocking_pool_info` has no producer for its in-flight count.
+`dreamvm:native_info/0,1` and `dreamvm_native:get_state/1,2` are DREAM
+extensions that the observability guide and the compatibility matrix document
+and the runtime does not yet serve. `native_info` needs the runtime to record
+which processes are native.
 
 ### VERIFY: behavior still to prove
 

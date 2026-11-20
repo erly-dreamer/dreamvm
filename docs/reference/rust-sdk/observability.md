@@ -223,18 +223,21 @@ VM-bound owner registries. A closed allocation remains counted until its last
 typed or erased handle is dropped. Use this surface to watch host-process-wide
 allocation leaks; it cannot attribute a resource to one VM or BEAM process.
 
-`dreamvm:blocking_pool_info/0` reports DREAM work currently executing on Tokio
-blocking-pool threads:
+`dreamvm:blocking_pool_info/0` reports the OS threads the VM's thread-home
+processes hold:
 
 ```erlang
 #{in_flight := InFlight, pool_size := PoolSize} =
     dreamvm:blocking_pool_info().
 ```
 
-`in_flight` does not include async socket waits or unrelated host tasks.
-`pool_size` is an integer when DREAM configured the runtime and knows its
-ceiling. It is `unknown` for a host-supplied or shared runtime unless the host
-provided a trustworthy limit.
+Work that may block an OS thread runs in a thread-home process, and each one
+holds a permit of the VM's thread pool until its body returns. `in_flight` is
+the number of permits in use and `pool_size` is the pool's ceiling (the
+`thread_ceiling` setting), so `in_flight == pool_size` means the next thread-home
+spawn is refused or waits. Async tasks, fibers and BEAM processes take no
+permit. `pool_size` is `unknown` and `in_flight` is `0` when no host runtime
+serves the VM, because such a VM has no thread homes.
 
 `dreamvm:build_info/0` identifies the inputs to an executable assembled by
 `dreamvm build`:

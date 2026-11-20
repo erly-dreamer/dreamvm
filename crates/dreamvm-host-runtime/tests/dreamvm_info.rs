@@ -8,9 +8,10 @@
 #![cfg(feature = "beam")]
 
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc;
 use std::time::Duration;
 
-use dreamvm_host_runtime::{ShutdownOutcome, Vm, VmConfig};
+use dreamvm_host_runtime::{Delivery, ProcessSpec, ShutdownOutcome, Vm, VmConfig};
 use dreamvm_resources::{ApplicationBuildInfo, BuildInfo, NativeCrate, ResourceTypeInfo};
 
 static LIVE_PROBE_A: AtomicUsize = AtomicUsize::new(0);
@@ -31,6 +32,10 @@ inventory::submit! {
 const TIMEOUT: Duration = Duration::from_secs(5);
 
 fn boot() -> Vm {
+    boot_with(VmConfig::new())
+}
+
+fn boot_with(config: VmConfig) -> Vm {
     dreamvm_resources::set_build_info(BuildInfo {
         runtime_profile: "otp".into(),
         otp_archive_sha256: Some("otp-sha".into()),
@@ -51,8 +56,7 @@ fn boot() -> Vm {
         }],
     });
     Vm::start_blocking(
-        VmConfig::new()
-            .with_beam_bytes(include_bytes!("../fixtures/dreamvm_info_contract.beam").to_vec()),
+        config.with_beam_bytes(include_bytes!("../fixtures/dreamvm_info_contract.beam").to_vec()),
     )
     .expect("VM boots with the info contract fixture")
 }
@@ -79,5 +83,49 @@ fn resource_info_reports_live_counts_by_label() {
     assert_eq!(probe(&vm, "resource_info"), "ok");
     assert_eq!(probe(&vm, "resource_info_one"), "ok");
     assert_eq!(probe(&vm, "resource_info_badarg"), "ok");
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+}
+
+fn pool_info(vm: &Vm) -> (i64, i64) {
+    vm.node()
+        .eval_blocking(
+            "dreamvm_info_contract",
+            "blocking_pool_info",
+            &[] as &[i64],
+            TIMEOUT,
+        )
+        .expect("probe runs")
+}
+
+#[test]
+fn blocking_pool_info_counts_the_thread_homes_that_hold_permits() {
+    let vm = boot_with(VmConfig::new().thread_ceiling(3));
+    assert_eq!(pool_info(&vm), (0, 3), "an idle VM holds no permit");
+
+    // A Thread home holds its permit until its body returns.
+    let (ready_tx, ready) = mpsc::channel();
+    let holder = vm
+        .node()
+        .spawn_process_blocking(ProcessSpec::thread(move |mut ctx| {
+            ctx.ready();
+            let _ = ready_tx.send(());
+            while !matches!(ctx.recv::<String>(), Some(Delivery::Info(stop)) if stop == "stop") {}
+            Ok(())
+        }))
+        .expect("thread home starts");
+    ready.recv_timeout(TIMEOUT).expect("thread home is running");
+    assert_eq!(pool_info(&vm), (1, 3));
+
+    holder
+        .send_blocking("stop".to_owned())
+        .expect("stop the thread home");
+    let deadline = std::time::Instant::now() + TIMEOUT;
+    while pool_info(&vm).0 != 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the permit is released"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }

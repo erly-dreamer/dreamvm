@@ -1,5 +1,13 @@
 # dreamvm-host-runtime
 
+`dreamvm:blocking_pool_info/0` (`src/blocking_pool_info.rs`) reports the VM's
+`ThreadTierPool` permits in use and its ceiling. Every thread-home process holds
+one permit while its OS thread lives, so the pool is the producer and no
+separate in-flight counter exists. The BIF finds the VM's `Node` through the
+same per-VM native-child host registry that `dreamvm:spawn_native/2,3` uses.
+`crates/dreamvm-host-runtime/tests/dreamvm_info.rs` covers it with a held and a
+released thread home.
+
 Compiled typed-service registrations use the existing immutable native-child
 inventory. The public facade macro supplies a constructor borrowing decoded
 initialization arguments and returning `ServiceSpec`; the private adapter

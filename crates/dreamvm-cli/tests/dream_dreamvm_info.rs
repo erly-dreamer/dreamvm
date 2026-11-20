@@ -1,4 +1,5 @@
-//! `dreamvm:build_info/0` and `dreamvm:resource_info/0,1` on the `dreamvm`
+//! `dreamvm:build_info/0`, `dreamvm:resource_info/0,1` and
+//! `dreamvm:blocking_pool_info/0` on the `dreamvm`
 //! command-line VM.
 //!
 //! The `dreamvm` namespace is a DREAM extension, so there is no OTP oracle: the
@@ -29,6 +30,10 @@ const PROBE_BODY: &str = r#"
     Pr("resources_is_map", is_map(dreamvm:resource_info())),
     Pr("unregistered", dreamvm:resource_info(no_such_resource_type)),
     Pr("non_atom", Try(fun() -> dreamvm:resource_info("no_such") end)),
+    Pool = dreamvm:blocking_pool_info(),
+    Pr("blocking_pool",
+       {lists:sort(maps:keys(Pool)), is_integer(maps:get(in_flight, Pool)),
+        is_integer(maps:get(pool_size, Pool))}),
     Pr("spawn_native_exported",
        lists:member({spawn_native, 2}, dreamvm:module_info(exports))),
     halt(0).
@@ -66,6 +71,7 @@ fn dreamvm_info_functions_answer_on_the_cli_vm() {
         "resources_is_map=true",
         "unregistered=undefined",
         "non_atom={error,badarg}",
+        "blocking_pool={[in_flight,pool_size],true,true}",
         "spawn_native_exported=true",
     ]
     .join("\n");

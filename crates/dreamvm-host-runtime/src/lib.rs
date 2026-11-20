@@ -5,6 +5,8 @@
 //! and OTP supervision) as first-class BEAM actors.
 
 pub mod blocking;
+#[cfg(feature = "beam")]
+mod blocking_pool_info;
 pub mod boot_error;
 pub mod child_commands;
 pub mod core_host;

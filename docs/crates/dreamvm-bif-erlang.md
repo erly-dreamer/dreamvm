@@ -41,8 +41,8 @@ all `CoreBifRegistration` slices via `dreamvm_bif_erlang::core_bif_link_anchor()
   `dreamvm:resource_info/0,1`, projections of the process-wide
   `dreamvm-resources` registries (the provenance a `dreamvm build` executable
   stamps, and the `#[resource]` type counts). Every VM in the process answers
-  identically. `dreamvm:native_info/0,1` and `dreamvm:blocking_pool_info/0`
-  need per-VM state and belong with the runtime.
+  identically. `dreamvm:native_info/0,1` needs per-VM state and belongs with
+  the runtime; `dreamvm:blocking_pool_info/0` lives in `dreamvm-host-runtime`.
 - **`src/term_conversions.rs`**: pure `erlang` term operations that need only
   the caller's heap: `append_element/2`, `insert_element/3`,
   `delete_element/2`, `append/2`, `subtract/2` and `list_to_ref/1`.

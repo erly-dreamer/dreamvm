@@ -1,12 +1,13 @@
 %% Contract probes for the `dreamvm:*` observability functions that read
-%% process-wide registries (`build_info/0`, `resource_info/0,1`).
+%% process-wide registries (`build_info/0`, `resource_info/0,1`) and the VM's
+%% thread pool (`blocking_pool_info/0`).
 %%
 %% Each probe returns <<"ok">>, or prints the term it found and returns a
 %% mismatch marker. The host-runtime test stamps
 %% the build provenance and registers the resource types these probes expect.
 -module(dreamvm_info_contract).
 -export([build_info/0, build_info_dynamic/0, resource_info/0,
-         resource_info_one/0, resource_info_badarg/0]).
+         resource_info_one/0, resource_info_badarg/0, blocking_pool_info/0]).
 
 build_info() ->
     check_build_info(dreamvm:build_info()).
@@ -51,6 +52,14 @@ resource_info_one() ->
           dreamvm:resource_info(info_idle),
           dreamvm:resource_info(unregistered)} of
         {7, 0, undefined} -> <<"ok">>;
+        Other -> render(Other)
+    end.
+
+%% `{InFlight, PoolSize}` of the VM's Thread-home pool.
+blocking_pool_info() ->
+    case dreamvm:blocking_pool_info() of
+        #{in_flight := InFlight, pool_size := PoolSize} = Info when map_size(Info) =:= 2 ->
+            {InFlight, PoolSize};
         Other -> render(Other)
     end.
 

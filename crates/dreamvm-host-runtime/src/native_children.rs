@@ -128,7 +128,7 @@ pub struct VmNativeChildren {
 /// The `Node` that `dreamvm:spawn_native/2,3` starts children on for one VM.
 pub(crate) struct NativeChildHost {
     key: usize,
-    node: Node,
+    pub(crate) node: Node,
     vm_children: Option<VmNativeChildren>,
 }
 
@@ -168,7 +168,7 @@ impl NativeChildHost {
         host
     }
 
-    fn for_vm(atoms: &AtomTable) -> Option<Arc<Self>> {
+    pub(crate) fn for_vm(atoms: &AtomTable) -> Option<Arc<Self>> {
         HOSTS
             .read()
             .unwrap_or_else(PoisonError::into_inner)
@@ -508,4 +508,5 @@ inventory::submit! {
 /// Keeps the `'__dreamvm_host':start_native_child/4` registration linked into every VM that uses this crate.
 pub(crate) fn native_child_bif_link_anchor() -> usize {
     core::hint::black_box([cbif_start_native_child_4 as *const ()]).len()
+        + crate::blocking_pool_info::link_anchor()
 }
