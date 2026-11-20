@@ -3071,9 +3071,6 @@ pub fn try_eval_port_bif<'code>(
     }
 }
 
-static NEXT_BIF_TIMER_REF: core::sync::atomic::AtomicU64 =
-    core::sync::atomic::AtomicU64::new(1 << 32);
-
 fn extract_local_ref_id(heap: &RegionOwner, w: RawWord) -> Option<u64> {
     if w.tag() != TAG_BOXED {
         return None;
@@ -3202,7 +3199,7 @@ fn eval_start_or_send_timer_bif<'code>(
         ));
     }
     let delay_ms = raw_time.max(0) as u64;
-    let ref_id = NEXT_BIF_TIMER_REF.fetch_add(1, Ordering::Relaxed);
+    let ref_id = dreamvm_core_word::alloc_ref_id();
 
     env.saved_words.push(dest_w);
     env.saved_words.push(msg_w);

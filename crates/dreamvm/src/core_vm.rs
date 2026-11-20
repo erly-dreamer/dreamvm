@@ -1291,7 +1291,10 @@ fn alloc_etf_in_heap(heap: &mut HeapMut<'_>, atoms: &AtomTable, term: &EtfTerm) 
         EtfTerm::Pid(p) => RawWord::local_pid(0, (p.serial() & 0x3FFF) as u16, p.id()),
         EtfTerm::Port(p) => RawWord::port(p.id() as u32, (p.creation() & 0x3FFF) as u16),
         EtfTerm::Reference(r) => {
-            let id0 = u64::from(r.ids().first().copied().unwrap_or(1));
+            // The VM-to-host direction writes the 64-bit id as its low and high words.
+            let ids = r.ids();
+            let id0 = u64::from(ids.first().copied().unwrap_or(1))
+                | (u64::from(ids.get(1).copied().unwrap_or(0)) << 32);
             let top = heap.young_top;
             if let Some(end) = top.checked_add(2)
                 && let Some(dst) = heap.young.get_mut(top..end)

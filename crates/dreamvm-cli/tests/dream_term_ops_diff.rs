@@ -69,6 +69,14 @@ const PROBE_BODY: &str = r##"
     %% list_to_ref/1: a printed reference round-trips; malformed text is badarg.
     Pr("list_to_ref_round_trip",
        Try(fun() -> R = make_ref(), R =:= erlang:list_to_ref(erlang:ref_to_list(R)) end)),
+    %% Every kind of local reference reads back to itself, aliases included.
+    Pr("list_to_ref_round_trip_kinds",
+       Try(fun() ->
+               Kinds = [make_ref(), alias(), alias([reply]),
+                        monitor(process, self()),
+                        erlang:start_timer(60000, self(), tick)],
+               [R =:= erlang:list_to_ref(erlang:ref_to_list(R)) || R <- Kinds]
+           end)),
     Pr("list_to_ref_is_ref",
        Try(fun() -> is_reference(erlang:list_to_ref("#Ref<0.1.2.3>")) end)),
     Pr("list_to_ref_prints_back",

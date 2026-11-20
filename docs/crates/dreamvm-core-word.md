@@ -40,6 +40,13 @@ buffers, scheduler, I/O, or bytecode decoder.
   capacity. `try_intern` creates atoms named by BEAM code or external input and
   fails with `AtomTableFull` at capacity; `intern` creates VM-defined names
   without the check. Looking up an existing atom costs the same on both paths.
+- **Local reference ids (`local_ref`).** `alloc_ref_id` is the only source of
+  local reference ids: `make_ref/0`, monitors, timers, aliases, call tags, and
+  host and NIF references all draw from it, so ids are unique within the OS
+  process. Each thread takes 4096-id blocks from one process-wide counter, so
+  schedulers mint without a shared atomic, the property OTP gets from its
+  per-scheduler counters. Ids stay below `2^54`; alias and ETS-table flag bits
+  sit above that range.
   `NodeIdentityTable` maps remote `(node_name, creation)` pairs to compact
   `NodeSlot(u32)` handles without allocating cold slots.
 - **Canonical `erly-symbols` bridge (`erly_bridge`, [ADR 0004](../decisions/0004-identity-types-live-once.md)).**
