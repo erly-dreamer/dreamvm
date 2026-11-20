@@ -464,6 +464,8 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     // Run-queue statistics shapes and invariants.
     // Run-queue statistics shapes and invariants for run_queue_oracle.rs.
     "dist_spawn_placement_probe",
+    // Remote pids, ports and references through compiled guards and BIFs.
+    "remote_identity_probe",
     // system_monitor long_schedule hook: set 0ms threshold, busy-loop, assert msg.
     // OTP `beam_common.c:347` `check_monitor_long_schedule`.
     "system_monitor_long_schedule",

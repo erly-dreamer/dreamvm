@@ -115,7 +115,7 @@ impl DistBringup {
             NodeNameMode::Short
         };
         let qualified = match name.split_once('@') {
-            Some((_, host)) if host.is_empty() => return Err(INVALID),
+            Some((_, "")) => return Err(INVALID),
             Some(_) => {
                 if dreamvm_config::node_name_contradicts_domain(name, mode) {
                     return Err(INVALID);

@@ -3228,10 +3228,10 @@ fn read_max_heap_size(
     for (k, v) in dreamvm_core_heap::term_cmp::collect_map_pairs(&read, val) {
         match name(k).as_deref() {
             Some("size") => size = Some(u64::try_from(v.as_small()?).ok()?),
-            Some("kill" | "error_logger" | "include_shared_binaries") => {
-                if !matches!(name(v).as_deref(), Some("true" | "false")) {
-                    return None;
-                }
+            Some("kill" | "error_logger" | "include_shared_binaries")
+                if !matches!(name(v).as_deref(), Some("true" | "false")) =>
+            {
+                return None;
             }
             _ => {}
         }
