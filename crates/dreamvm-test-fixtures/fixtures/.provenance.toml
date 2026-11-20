@@ -7,8 +7,8 @@
 
 otp_version      = "29.0.5"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-11-20T19:25:57Z"
-git_commit       = "3e29e49745a8f58630e10cc557fd81eb650e5225"
+generated_at     = "2026-11-20T20:16:06Z"
+git_commit       = "41755b66fdd55df5a499ab1c9a4ae23c8a8d65e7"
 
 [sources]
 "Elixir.PortedNif.Native" = "1d813b6a87122fa084460f3cacef53e729acc262e76c5ce50aac164c48077a9e"
@@ -132,6 +132,7 @@ json_differential = "c05050020f9b6ac79d9c69090adf609e07af396d0acdd5cb44721df9a66
 json_encode2_decode3 = "66f81d920622c5c74d423de7c4112eb3c84e84e334a3f6b9fcf4eb261f0cf356"
 jump_test = "0e9891a048c8dd2e8c876b012fa81c0d203d8692628ee38b3658665598e8c67a"
 kill_uncatchable_in_receive = "af3ac07d48610a03061966240f605615133dfbdedb91144ccc4c53d448e760ff"
+late_reply_contract = "8ef746ddae5b17bc284c4a0dbcb3d0c78b0bab68e6af89e492b8910b3267bee1"
 linked_rustler_loader = "d9f65600040cb2781c51464ba874695dcfe0e3423c052cebb16b48c41c7b9d04"
 linked_rustler_probe = "ac3ea6d438d9d544b38fb28af7695c07dcaea2d39d0ba4b0c21779e182829cdb"
 linked_rustler_probe_unloaded = "c9043f62cbf61383ed9b7793fbbd497f42d3abaa6d5f51ad2e503ad08a229b6f"

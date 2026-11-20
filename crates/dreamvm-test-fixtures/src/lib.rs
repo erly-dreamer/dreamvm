@@ -160,6 +160,8 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     "raw_gen_server_contract",
     // BEAM-side observer of typed service stop reasons and unknown calls.
     "typed_stop_contract",
+    // BEAM-side gen_server:call caller for deferred and late typed-service replies.
+    "late_reply_contract",
     "node_eval_probe",
     // Cross-node message-order collector for the pillar-2 link-fault dogfood.
     "global",

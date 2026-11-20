@@ -5336,6 +5336,12 @@ impl CompletedRecords {
         self.watched.insert(pid.0);
     }
 
+    /// Whether the host observes `pid`'s exit.
+    #[must_use]
+    pub fn is_watched(&self, pid: RawWord) -> bool {
+        self.watched.contains(&pid.0)
+    }
+
     fn record(&mut self, pid: RawWord, record: CompletedActorRecord) {
         if self.watched.remove(&pid.0) {
             self.done.insert(pid.0, record);
@@ -7176,6 +7182,15 @@ impl SchedulerShard {
             return;
         };
         let pid = actor.hot.pid;
+        // A host that observes the exit, such as `Node::eval`'s runner, receives
+        // the exception itself; for it the exception is caught, not uncaught.
+        if self
+            .results
+            .as_ref()
+            .is_some_and(|r| r.lock().unwrap_or_else(|e| e.into_inner()).is_watched(pid))
+        {
+            return;
+        }
         let group_leader = actor
             .exec
             .cold_suspended

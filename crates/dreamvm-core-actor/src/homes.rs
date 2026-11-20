@@ -31,8 +31,7 @@ use dreamvm_core_heap::region::ensure_proc_vec_space;
 use dreamvm_core_heap::{RegionOwner, TurnRead};
 use dreamvm_core_word::{
     ATOM_ERROR, ATOM_FALSE, ATOM_OK, ATOM_TRUE, BrandWord, HDR_FLATMAP, HDR_KEY_TUPLE,
-    HDR_LOCAL_REF, HDR_SUBTAG_MASK, HDR_TUPLE, RawWord, SPACE_YOUNG, TAG_BOXED, TAG_CONS,
-    TAG_TUPLE,
+    HDR_SUBTAG_MASK, HDR_TUPLE, RawWord, SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_TUPLE,
 };
 
 use crate::kernel::{DetachedTerm, alloc_kernel_ref_id, pack_alias_ref_id};
@@ -998,18 +997,10 @@ pub struct GenCallFrom {
 impl GenCallFrom {
     /// Copies the `{ClientPid, Tag}` words read from a message in the current turn.
     pub fn detach(heap: &mut RegionOwner, client: RawWord, tag: RawWord) -> Self {
-        let tag = DetachedTerm::from_owner(heap, tag);
-        let tag_ref_id = match &tag {
-            DetachedTerm::InlineWords { root, words, .. }
-                if root.tag() == TAG_BOXED && (words[0].0 & HDR_SUBTAG_MASK) == HDR_LOCAL_REF =>
-            {
-                Some(words[1].0)
-            }
-            _ => None,
-        };
+        let tag_ref_id = gen_call_tag_ref_id(heap, tag);
         Self {
             client: DetachedTerm::from_owner(heap, client),
-            tag,
+            tag: DetachedTerm::from_owner(heap, tag),
             tag_ref_id,
         }
     }
@@ -1071,6 +1062,31 @@ impl GenCallFrom {
             GenReplyRoute::Pid(pid) => outbound.push((pid, det)),
         }
     }
+}
+
+/// The reference a `$gen_call` tag carries: the tag itself, or the `Ref` of
+/// `[alias | Ref]` and `[[alias | Ref] | _]`, the shapes `gen:reply/2` answers
+/// through the alias (`gen.erl`).
+fn gen_call_tag_ref_id(heap: &RegionOwner, tag: RawWord) -> Option<u64> {
+    if let Some(ref_id) = crate::kernel::read_local_ref_id(heap, tag) {
+        return Some(ref_id);
+    }
+    let head_tail = |w: RawWord| {
+        heap.with_turn_read(w, |read, bw| {
+            read.as_cons(bw).map(|(h, t)| (h.raw(), t.raw()))
+        })
+        .flatten()
+    };
+    let (head, tail) = head_tail(tag)?;
+    let (head, tail) = if head.tag() == TAG_CONS {
+        head_tail(head)?
+    } else {
+        (head, tail)
+    };
+    // `alias` is the only head `gen` writes; an alias reference is enough to
+    // route through it.
+    head.as_atom()?;
+    crate::kernel::read_local_ref_id(heap, tail).filter(|id| id & crate::ALIAS_REF_FLAG != 0)
 }
 
 /// Destination of a `$gen_call` reply.
@@ -1724,6 +1740,38 @@ mod gen_call_from_tests {
             read_owner_tuple_element(&dst, reply_w, 2),
             RawWord::small(42)
         );
+    }
+
+    fn cons(heap: &mut RegionOwner, head: RawWord, tail: RawWord) -> RawWord {
+        ensure_proc_vec_space(&mut heap.young, heap.young_top, 2);
+        let idx = heap.young_top;
+        heap.young[idx] = head;
+        heap.young[idx + 1] = tail;
+        heap.young_top = idx + 2;
+        RawWord::direct(TAG_CONS, SPACE_YOUNG, idx)
+    }
+
+    #[test]
+    fn otp_alias_tags_reply_through_the_alias() {
+        let mut heap = RegionOwner::with_capacity(64, 64);
+        let client = RawWord::pid(7, 1);
+        let alias_id = alloc_kernel_ref_id() | crate::ALIAS_REF_FLAG;
+        let alias_atom = RawWord::atom(1);
+        // `[alias | Ref]` from `gen:call` with a timeout.
+        let alias_ref = alloc_local_ref_on_owner(&mut heap, alias_id);
+        let tag = cons(&mut heap, alias_atom, alias_ref);
+        let from = GenCallFrom::detach(&mut heap, client, tag);
+        assert_eq!(from.reply_route(), Some(GenReplyRoute::Alias(alias_id)));
+        // `[[alias | Ref] | Extra]` from `gen:send_request/4` collections.
+        let inner = cons(&mut heap, alias_atom, alias_ref);
+        let nested = cons(&mut heap, inner, RawWord::nil());
+        let from = GenCallFrom::detach(&mut heap, client, nested);
+        assert_eq!(from.reply_route(), Some(GenReplyRoute::Alias(alias_id)));
+        // A cons around a plain reference still answers the pid.
+        let plain_ref = alloc_local_ref_on_owner(&mut heap, alloc_kernel_ref_id());
+        let other = cons(&mut heap, alias_atom, plain_ref);
+        let from = GenCallFrom::detach(&mut heap, client, other);
+        assert_eq!(from.reply_route(), Some(GenReplyRoute::Pid(client)));
     }
 
     fn read_owner_tuple_element(heap: &RegionOwner, tuple: RawWord, pos: usize) -> RawWord {

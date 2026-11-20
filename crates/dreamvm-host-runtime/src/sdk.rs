@@ -2341,8 +2341,10 @@ impl<S: TypedGenServer> ServiceHomeObj for TypedGenServerHome<S> {
                 heap.with_heap_mut(|h| DetachedTermSlab::from_heap(h, tag).ok())
                     .and_then(|(slab, _)| slab)
             });
-        let turn_ev: TurnEvent<S::Cast, S::Info> = heap
-            .with_turn_read(msg, |read, bw| {
+        let turn_ev: TurnEvent<S::Cast, S::Info> = if timed_out {
+            TurnEvent::Timeout
+        } else {
+            heap.with_turn_read(msg, |read, bw| {
                 let scratch = TurnByteScratch::new();
                 let dec = TurnDecoder::new(read, &n.atoms, &scratch)
                     .with_local_node(&n.node_atom, n.creation())
@@ -6866,13 +6868,17 @@ fn extract_ref_or_alias<'turn>(
     } else if raw.tag() == dreamvm_core_word::TAG_CONS
         && let Some(a_atom) = alias_atom
         && let Some((head, tail)) = read.as_cons(bw)
-        && head.as_atom() == Some(a_atom)
     {
-        let candidate = if tail.raw().tag() == dreamvm_core_word::TAG_CONS {
-            read.as_cons(tail).map(|(h2, _)| h2).unwrap_or(tail)
+        // `gen:reply/2` answers `[alias | Ref]` and `[[alias | Ref] | _]`
+        // through the alias (`gen.erl`).
+        let (head, candidate) = if head.raw().tag() == dreamvm_core_word::TAG_CONS {
+            read.as_cons(head)?
         } else {
-            tail
+            (head, tail)
         };
+        if head.as_atom() != Some(a_atom) {
+            return None;
+        }
         if candidate.raw().tag() == TAG_BOXED {
             let rs = read.space_slice(candidate.raw().0);
             let ri = candidate.raw().ptr_index();
