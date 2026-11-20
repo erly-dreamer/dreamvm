@@ -439,6 +439,7 @@ fn start_native_child<'call>(
             old_cap: 256,
             mem_opts: SpawnMemOpts::default(),
             group_leader: None,
+            trace: Vec::new(),
         });
         let child = env.ctx.brand_raw(child);
         return ok_tuple(env, child);

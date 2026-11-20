@@ -2835,6 +2835,7 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
                 old_cap: kctx.default_old_cap,
                 mem_opts: SpawnMemOpts::default(),
                 group_leader: parent_group_leader(env),
+                trace: spawn_trace(env, false),
             });
             Some(Ok(child_pid))
         }
@@ -3460,6 +3461,7 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
                 old_cap: kctx.default_old_cap,
                 mem_opts,
                 group_leader: parent_group_leader(env),
+                trace: spawn_trace(env, initial_link.is_some()),
             });
             env.saved_words.push(reply_tag);
             let ref_w = alloc_local_ref_gc(env, req_ref_id);
@@ -4566,6 +4568,7 @@ fn spawn_closure_with_opts(
         old_cap: kctx.default_old_cap,
         mem_opts,
         group_leader: parent_group_leader(env),
+        trace: spawn_trace(env, initial_link.is_some()),
     });
     if let Some(atoms) = env.atoms
         && ((*kctx.gates & gate_bits::SEQ_CAUSAL) != 0
@@ -4754,6 +4757,7 @@ fn spawn_mfa_with_opts(
         old_cap: kctx.default_old_cap,
         mem_opts,
         group_leader: parent_group_leader(env),
+        trace: spawn_trace(env, initial_link.is_some()),
     });
     if (*kctx.gates & gate_bits::SEQ_CAUSAL) != 0
         || env
@@ -5614,6 +5618,18 @@ fn eval_one_process_info_item(
     Some(alloc_tuple_gc(env, &[RawWord::atom(key_atom), val_w]))
 }
 
+/// The tracers a child the running process spawns now starts with.
+fn spawn_trace(
+    env: &mut InterpTurnEnv<'_, '_>,
+    linked: bool,
+) -> Vec<dreamvm_core_actor::InheritedTracer> {
+    env.cold_suspended
+        .as_deref_mut()
+        .map_or_else(Vec::new, |cold| {
+            dreamvm_core_actor::take_spawn_trace(cold, linked)
+        })
+}
+
 /// Queues `{'DOWN', Ref, Kind, {Name, Node}, noproc}` for a monitor whose name
 /// resolved to nothing of that kind (`monitor_2` in bif.c), returning `Ref`.
 fn enqueue_named_noproc_down(
@@ -6403,6 +6419,14 @@ impl SchedulerShard {
                 }
                 if let Some(leader) = &req.group_leader {
                     actor.set_group_leader(leader);
+                }
+                if !req.trace.is_empty() {
+                    let cold = ensure_cold_state(&mut actor.exec.cold_suspended);
+                    dreamvm_core_actor::apply_inherited_trace(
+                        &mut actor.hot.gates,
+                        cold,
+                        &req.trace,
+                    );
                 }
                 if let Some(lp) = req.initial_link
                     && !actor.exec.links.contains(&lp)
@@ -8293,6 +8317,7 @@ impl SimCluster {
             old_cap: 0,
             mem_opts: SpawnMemOpts::default(),
             group_leader: None,
+            trace: Vec::new(),
         });
         pid
     }
@@ -8310,6 +8335,7 @@ impl SimCluster {
             old_cap: 256,
             mem_opts: SpawnMemOpts::default(),
             group_leader: None,
+            trace: Vec::new(),
         });
         pid
     }
@@ -8332,6 +8358,7 @@ impl SimCluster {
             old_cap: 256,
             mem_opts: SpawnMemOpts::default(),
             group_leader: None,
+            trace: Vec::new(),
         });
         pid
     }
@@ -8350,6 +8377,7 @@ impl SimCluster {
             old_cap: 256,
             mem_opts: SpawnMemOpts::default(),
             group_leader: None,
+            trace: Vec::new(),
         });
         pid
     }
@@ -8367,6 +8395,7 @@ impl SimCluster {
             old_cap: 128,
             mem_opts: SpawnMemOpts::default(),
             group_leader: None,
+            trace: Vec::new(),
         });
         pid
     }
@@ -9529,6 +9558,7 @@ impl MultiSchedulerPool {
                             old_cap: 0,
                             mem_opts: SpawnMemOpts::default(),
                             group_leader: None,
+                            trace: Vec::new(),
                         });
                         Some(owner_pid)
                     }
@@ -9614,6 +9644,7 @@ impl MultiSchedulerPool {
             old_cap: 0,
             mem_opts: SpawnMemOpts::default(),
             group_leader: None,
+            trace: Vec::new(),
         });
         pid
     }
@@ -9631,6 +9662,7 @@ impl MultiSchedulerPool {
             old_cap: 256,
             mem_opts: SpawnMemOpts::default(),
             group_leader: None,
+            trace: Vec::new(),
         });
         pid
     }
@@ -9656,6 +9688,7 @@ impl MultiSchedulerPool {
             old_cap: 256,
             mem_opts: SpawnMemOpts::default(),
             group_leader: None,
+            trace: Vec::new(),
         });
         Ok(pid)
     }
@@ -9677,6 +9710,7 @@ impl MultiSchedulerPool {
             old_cap: 256,
             mem_opts: SpawnMemOpts::default(),
             group_leader: None,
+            trace: Vec::new(),
         });
         Ok(pid)
     }
@@ -9697,6 +9731,7 @@ impl MultiSchedulerPool {
             old_cap: 128,
             mem_opts: SpawnMemOpts::default(),
             group_leader: None,
+            trace: Vec::new(),
         });
         Ok(pid)
     }
@@ -9738,6 +9773,7 @@ impl MultiSchedulerPool {
             old_cap: 128,
             mem_opts: SpawnMemOpts::default(),
             group_leader: None,
+            trace: Vec::new(),
         });
 
         let bridge_thread = Arc::clone(&bridge);
@@ -9782,6 +9818,7 @@ impl MultiSchedulerPool {
             old_cap: 128,
             mem_opts: SpawnMemOpts::default(),
             group_leader: None,
+            trace: Vec::new(),
         });
         (pid, handle)
     }
@@ -10075,6 +10112,7 @@ fn pool_service_code_traps(
             old_cap: 0,
             mem_opts: SpawnMemOpts::default(),
             group_leader: None,
+            trace: Vec::new(),
         });
     }
 

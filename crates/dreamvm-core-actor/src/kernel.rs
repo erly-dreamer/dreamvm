@@ -516,16 +516,6 @@ pub enum SignalEnvelope {
         linked: bool,
         direct_kill: bool,
     },
-    /// The `'DOWN'` of a port monitor: the same signal as [`SignalEnvelope::Down`] with the
-    /// object type `port` (`kind_atom`) and the port itself as the object, or `{Name, Node}`
-    /// for a monitor created by registered name (`named_target_atom != 0`).
-    PortDown {
-        monitor_ref: u64,
-        port: RawWord,
-        kind_atom: u32,
-        named_target_atom: u32,
-        reason: DetachedTerm,
-    },
     /// `exit_signal/2,3` addressed to a process alias (`send_exit_signal_bif`'s
     /// `is_internal_ref` arm). The receiver acts only while the alias is active, and
     /// converts a trapped exit into a priority message only for a priority alias
@@ -648,6 +638,8 @@ pub struct PendingSpawn {
     /// The child's group leader: its parent's (`erl_create_process` copies
     /// `parent->group_leader`), or `None` when the spawner has none.
     pub group_leader: Option<DetachedTerm>,
+    /// The tracers the child starts with ([`crate::take_spawn_trace`]).
+    pub trace: Vec<crate::InheritedTracer>,
 }
 
 const SLOT_GEN_MASK: u32 = 0x3FFF;
@@ -1623,18 +1615,6 @@ pub trait CoreSubsystemHooks: Send + Sync {
     }
 
     /// `erlang:demonitor(Ref)` for a port monitor.
-    /// `erlang:monitor(port, Name)`: [`Self::monitor_port`] on the port registered as
-    /// `named_atom`, whose `'DOWN'` object is `{Name, Node}`.
-    fn monitor_named_port(
-        &self,
-        port: RawWord,
-        watcher_pid: RawWord,
-        mon_ref_id: u64,
-        named_atom: u32,
-    ) -> bool {
-        self.monitor_port(port, watcher_pid, mon_ref_id)
-    }
-
     fn demonitor_port(&self, port: RawWord, watcher_pid: RawWord, mon_ref_id: u64) -> bool {
         false
     }
@@ -2839,7 +2819,6 @@ impl PidSlotDirectory {
                 | SignalEnvelope::Unlink { .. }
                 | SignalEnvelope::Demonitor { .. }
                 | SignalEnvelope::Down { .. }
-                | SignalEnvelope::PortDown { .. }
                 | SignalEnvelope::Exit { .. }
                 | SignalEnvelope::SetGroupLeader { .. }
                 | SignalEnvelope::AliasExit { .. }
@@ -3284,13 +3263,11 @@ pub fn enqueue_exit_tuple_ext(
     actor.wake_on_message(wheel)
 }
 
-/// Allocates a real `HDR_LOCAL_REF` + `{'DOWN', Ref, Kind, dead_object_word, reason_word}`
-/// 5-tuple on `observer.exec.heap` and pushes it into `mailbox`. `kind` is the
-/// `process` or `port` atom.
+/// Allocates a real `HDR_LOCAL_REF` + `{'DOWN', Ref, :process, dead_object_word, reason_word}`
+/// 5-tuple on `observer.exec.heap` and pushes it into `mailbox`.
 pub fn enqueue_down_object_tuple(
     observer: &mut Actor,
     mon_ref_id: u64,
-    kind: u32,
     dead_object_word: RawWord,
     reason_word: RawWord,
     wheel: &mut LocalTimerWheel,
@@ -3346,7 +3323,7 @@ pub fn enqueue_down_typed_tuple(
     let elems = [
         RawWord::atom(ATOM_DOWN),
         ref_word,
-        RawWord::atom(kind),
+        RawWord::atom(kind_atom),
         dead_object_word,
         reason_word,
     ];
@@ -3380,14 +3357,7 @@ pub fn enqueue_down_ref_tuple(
     reason_word: RawWord,
     wheel: &mut LocalTimerWheel,
 ) -> bool {
-    enqueue_down_object_tuple(
-        observer,
-        mon_ref_id,
-        ATOM_PROCESS,
-        dead_pid,
-        reason_word,
-        wheel,
-    )
+    enqueue_down_object_tuple(observer, mon_ref_id, dead_pid, reason_word, wheel)
 }
 
 /// Scans unread mailbox entries for `{'DOWN', Ref(mon_ref_id), :process, _, _}` and tombstones
@@ -3649,8 +3619,16 @@ pub fn fold_signal_into_actor(
             } else {
                 ATOM_PROCESS
             };
-            let woke =
-                enqueue_down_object_tuple(actor, monitor_ref, kind, dead_obj, reason_word, wheel);
+            let priority = actor.take_prio_monitor(monitor_ref);
+            let woke = enqueue_down_typed_tuple(
+                actor,
+                monitor_ref,
+                kind,
+                dead_obj,
+                reason_word,
+                priority,
+                wheel,
+            );
             SignalFoldResult::KeepRunning { woke }
         }
         SignalEnvelope::Exit {

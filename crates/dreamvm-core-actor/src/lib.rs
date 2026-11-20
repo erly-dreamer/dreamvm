@@ -138,13 +138,14 @@ pub use homes::{
 };
 pub use kernel::{
     ALIAS_ONESHOT_REPLY_FLAG, ALIAS_PRIORITY_FLAG, ALIAS_REF_FLAG, CoreSubsystemHooks,
-    DetachedTerm, MaxHeapSize, NativeKind, NativePending, NativeProcess,
+    DetachedTerm, MaxHeapSize, MultiScheduling, NativeKind, NativePending, NativeProcess,
     PROC_FLAG_NATIVE_KIND_MASK, PROC_FLAG_NATIVE_KIND_SHIFT, PROC_FLAG_NATIVE_PENDING_MASK,
-    PROC_FLAG_NATIVE_PENDING_SHIFT, PROC_FLAG_SUSPENDED, PROC_FLAG_TRAP_EXIT, PROC_FLAG_WAITING,
-    PendingSpawn, PidSlot, PidSlotDirectory, ProcessLimit, ProcessSlab, SchedulerDoorbell,
-    SchedulerShardDir, SignalEnvelope, SignalFoldResult, SpawnMemOpts, SpawnTarget, SuspendSignal,
-    alloc_kernel_ref_id, alloc_local_ref_on_owner, enqueue_down_object_tuple,
-    enqueue_down_ref_tuple, enqueue_exit_tuple, enqueue_exit_tuple_ext,
+    PROC_FLAG_NATIVE_PENDING_SHIFT, PROC_FLAG_PRIORITY_MESSAGES, PROC_FLAG_SUSPENDED,
+    PROC_FLAG_TRAP_EXIT, PROC_FLAG_WAITING, PendingSpawn, PidSlot, PidSlotDirectory, ProcessLimit,
+    ProcessSlab, SchedulerDoorbell, SchedulerShardDir, SignalEnvelope, SignalFoldResult,
+    SpawnMemOpts, SpawnTarget, SuspendSignal, alloc_kernel_ref_id, alloc_local_ref_on_owner,
+    enqueue_down_object_tuple, enqueue_down_object_tuple_ext, enqueue_down_ref_tuple,
+    enqueue_down_typed_tuple, enqueue_exit_tuple, enqueue_exit_tuple_ext,
     flush_monitor_down_from_mailbox, fold_signal_into_actor, monitor_node_when_not_alive,
     pack_alias_ref_id, pack_alias_ref_id_ext, pack_proc_flags, read_local_ref_id,
     release_suspend_on_exit, send_tagged_reply, unpack_alias_ref_id,
@@ -835,6 +836,82 @@ pub struct OutboundMsg {
     pub payload: RawWord,
 }
 
+/// One session's flags and tracer that a spawned child starts with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InheritedTracer {
+    /// `None` for the legacy `erlang:trace/3` session.
+    pub session: Option<i64>,
+    pub flags: u32,
+    pub tracer: RawWord,
+}
+
+/// The tracers a child spawned now inherits from its parent's `cold` state, as
+/// `erl_create_process` (erl_process.c) copies them: every session whose flags
+/// include `set_on_spawn` or `set_on_first_spawn`, or, for a linked spawn,
+/// `set_on_link` or `set_on_first_link`. A "first" flag is spent: the parent and
+/// the child both lose that pair of flags.
+pub fn take_spawn_trace(cold: &mut ColdSuspendedState, linked: bool) -> Vec<InheritedTracer> {
+    use actor_trace_flags::{
+        TF_SET_ON_FIRST_LINK, TF_SET_ON_FIRST_SPAWN, TF_SET_ON_LINK, TF_SET_ON_SPAWN,
+    };
+    let inherit = |flags: &mut u32| -> Option<u32> {
+        let on_spawn = *flags & (TF_SET_ON_SPAWN | TF_SET_ON_FIRST_SPAWN) != 0;
+        let on_link = linked && *flags & (TF_SET_ON_LINK | TF_SET_ON_FIRST_LINK) != 0;
+        if !on_spawn && !on_link {
+            return None;
+        }
+        let mut child = *flags;
+        if *flags & TF_SET_ON_FIRST_SPAWN != 0 {
+            child &= !(TF_SET_ON_FIRST_SPAWN | TF_SET_ON_SPAWN);
+            *flags &= !(TF_SET_ON_FIRST_SPAWN | TF_SET_ON_SPAWN);
+        }
+        if linked && *flags & TF_SET_ON_FIRST_LINK != 0 {
+            child &= !(TF_SET_ON_FIRST_LINK | TF_SET_ON_LINK);
+            *flags &= !(TF_SET_ON_FIRST_LINK | TF_SET_ON_LINK);
+        }
+        Some(child)
+    };
+    let mut out = Vec::new();
+    if let Some(tracer) = cold.tracer_pid
+        && let Some(flags) = inherit(&mut cold.trace_flags)
+    {
+        out.push(InheritedTracer {
+            session: None,
+            flags,
+            tracer,
+        });
+    }
+    for t in cold.session_tracers.iter_mut() {
+        if let Some(flags) = inherit(&mut t.flags) {
+            out.push(InheritedTracer {
+                session: Some(t.session),
+                flags,
+                tracer: t.tracer,
+            });
+        }
+    }
+    out
+}
+
+/// Starts a freshly spawned process with the tracers it inherited.
+pub fn apply_inherited_trace(
+    gates: &mut u32,
+    cold: &mut ColdSuspendedState,
+    trace: &[InheritedTracer],
+) {
+    for t in trace {
+        apply_trace_flags(
+            gates,
+            cold,
+            t.session,
+            true,
+            t.flags,
+            Some(t.tracer),
+            t.tracer,
+        );
+    }
+}
+
 /// A `gc_{minor,major}_{start,end}` trace event a collection recorded: the
 /// tracer, its flags, the event tag atom, and the `Info` values in the order the
 /// tracing code lists their keys.
@@ -907,6 +984,7 @@ pub mod actor_trace_flags {
     pub const TF_RECEIVE: u32 = 1 << 3;
     pub const TF_GARBAGE_COLLECTION: u32 = 1 << 4;
     pub const TF_RUNNING: u32 = 1 << 5;
+    /// `set_on_spawn`: every child this process spawns inherits its flags.
     pub const TF_SET_ON_SPAWN: u32 = 1 << 6;
     pub const TF_TS_NOW: u32 = 1 << 7;
     pub const TF_TS_MONO: u32 = 1 << 8;
@@ -915,6 +993,16 @@ pub mod actor_trace_flags {
     pub const TF_RETURN_TO: u32 = 1 << 10;
     /// `arity`: a `call` event names `{M, F, Arity}` instead of `{M, F, Args}`.
     pub const TF_ARITY: u32 = 1 << 11;
+    /// `set_on_first_spawn`: the next child inherits the flags, then this
+    /// process and that child drop both spawn-inheritance flags.
+    pub const TF_SET_ON_FIRST_SPAWN: u32 = 1 << 12;
+    /// `set_on_link`: a child spawned linked inherits the flags.
+    pub const TF_SET_ON_LINK: u32 = 1 << 13;
+    /// `set_on_first_link`: as `set_on_link`, once.
+    pub const TF_SET_ON_FIRST_LINK: u32 = 1 << 14;
+    /// The four spawn- and link-inheritance flags.
+    pub const TF_INHERIT_MASK: u32 =
+        TF_SET_ON_SPAWN | TF_SET_ON_FIRST_SPAWN | TF_SET_ON_LINK | TF_SET_ON_FIRST_LINK;
     pub const TF_TS_MASK: u32 = TF_TS_NOW | TF_TS_MONO | TF_TS_STRICT;
     pub const TF_ACTIVE_MASK: u32 =
         TF_CALL | TF_PROCS | TF_SEND | TF_RECEIVE | TF_GARBAGE_COLLECTION | TF_RUNNING;

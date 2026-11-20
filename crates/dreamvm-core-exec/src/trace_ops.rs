@@ -1534,9 +1534,10 @@ fn eval_erlang_trace(
                 "receive" => mask |= actor_trace_flags::TF_RECEIVE,
                 "garbage_collection" => mask |= actor_trace_flags::TF_GARBAGE_COLLECTION,
                 "running" | "running_procs" => mask |= actor_trace_flags::TF_RUNNING,
-                "set_on_spawn" | "set_on_first_spawn" | "set_on_link" | "set_on_first_link" => {
-                    mask |= actor_trace_flags::TF_SET_ON_SPAWN;
-                }
+                "set_on_spawn" => mask |= actor_trace_flags::TF_SET_ON_SPAWN,
+                "set_on_first_spawn" => mask |= actor_trace_flags::TF_SET_ON_FIRST_SPAWN,
+                "set_on_link" => mask |= actor_trace_flags::TF_SET_ON_LINK,
+                "set_on_first_link" => mask |= actor_trace_flags::TF_SET_ON_FIRST_LINK,
                 "timestamp" => {
                     mask = (mask & !actor_trace_flags::TF_TS_MASK) | actor_trace_flags::TF_TS_NOW;
                 }
@@ -1549,7 +1550,7 @@ fn eval_erlang_trace(
                 }
                 "all" => {
                     mask |= actor_trace_flags::TF_ACTIVE_MASK
-                        | actor_trace_flags::TF_SET_ON_SPAWN
+                        | actor_trace_flags::TF_INHERIT_MASK
                         | actor_trace_flags::TF_TS_NOW;
                 }
                 "silent" | "ports" | "running_ports" | "scheduler_id" => {}
@@ -2146,6 +2147,12 @@ fn eval_trace_info(
                         "garbage_collection",
                     ),
                     (actor_trace_flags::TF_RUNNING, "running"),
+                    (actor_trace_flags::TF_SET_ON_FIRST_LINK, "set_on_first_link"),
+                    (actor_trace_flags::TF_SET_ON_LINK, "set_on_link"),
+                    (
+                        actor_trace_flags::TF_SET_ON_FIRST_SPAWN,
+                        "set_on_first_spawn",
+                    ),
                     (actor_trace_flags::TF_PROCS, "procs"),
                     (actor_trace_flags::TF_CALL, "call"),
                     (actor_trace_flags::TF_SET_ON_SPAWN, "set_on_spawn"),

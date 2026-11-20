@@ -656,7 +656,7 @@ fn clear_session_on_all_processes(
     weak_id: i64,
 ) {
     use dreamvm_core_actor::actor_trace_flags as tf;
-    let all = tf::TF_ACTIVE_MASK | tf::TF_SET_ON_SPAWN | tf::TF_RETURN_TO | tf::TF_TS_MASK;
+    let all = tf::TF_ACTIVE_MASK | tf::TF_INHERIT_MASK | tf::TF_RETURN_TO | tf::TF_TS_MASK;
     for pid in kctx.dir.all_live_pids() {
         if pid == env.self_pid {
             let cold = crate::beam_ops::ensure_cold_state(env.cold_suspended);

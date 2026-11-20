@@ -3868,6 +3868,7 @@ fn handle_inbound_beam_spawn_request(
         // The child runs under the requester's group leader (`so.group_leader`, `dist.c`),
         // so its I/O goes back to the requesting node.
         group_leader: Some(group_leader),
+        trace: Vec::new(),
     });
 }
 
