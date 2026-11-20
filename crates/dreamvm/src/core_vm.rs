@@ -54,7 +54,6 @@ pub fn retain_core_bif_registrations() -> usize {
         + dreamvm_ets::core_bif_link_anchor()
         + dreamvm_bif_file::core_bif_link_anchor()
         + dreamvm_bif_inet::core_bif_link_anchor()
-        + core_spawn_native_bif_link_anchor()
 }
 
 /// Optional native execution backend injected by upper-layer consumers (such as `dreamvm-cli`).
@@ -544,22 +543,18 @@ impl CoreVm {
         let file_reg = Arc::clone(&self.file_registry);
         let sock_reg = Arc::clone(&self.socket_registry);
         let ets_reg = Arc::clone(&self.ets_registry);
-        let dir_ref = Arc::clone(&self.dir);
-        let atoms_ref = Arc::clone(&self.atoms);
         let budget = self.config.reduction_budget;
         let max_turns = self.config.max_turns;
         match &mut self.cluster {
             CoreClusterBackend::Single(sim) => {
-                with_core_spawn_host(&dir_ref, &atoms_ref, || {
-                    dreamvm_ets::core_rehost::with_active_core_ets_registry(&ets_reg, || {
-                        dreamvm_bif_file::core_file::with_core_file_registry(file_reg, || {
-                            dreamvm_bif_inet::core_inet::with_core_socket_registry(sock_reg, || {
-                                sim.load_beam_module(code_mod, budget, max_turns)
-                                    .map_err(|e| CoreVmError::BeamLoad {
-                                        label: mod_name.clone(),
-                                        detail: format!("{e:?}"),
-                                    })
-                            })
+                dreamvm_ets::core_rehost::with_active_core_ets_registry(&ets_reg, || {
+                    dreamvm_bif_file::core_file::with_core_file_registry(file_reg, || {
+                        dreamvm_bif_inet::core_inet::with_core_socket_registry(sock_reg, || {
+                            sim.load_beam_module(code_mod, budget, max_turns)
+                                .map_err(|e| CoreVmError::BeamLoad {
+                                    label: mod_name.clone(),
+                                    detail: format!("{e:?}"),
+                                })
                         })
                     })
                 })?;
@@ -840,11 +835,9 @@ impl CoreVm {
         let ets_reg = Arc::clone(&self.ets_registry);
         let file_reg = Arc::clone(&self.file_registry);
         let sock_reg = Arc::clone(&self.socket_registry);
-        let dir_ref = Arc::clone(&self.dir);
-        let atoms_ref = Arc::clone(&self.atoms);
         let budget = self.config.reduction_budget;
         let out = match &mut self.cluster {
-            CoreClusterBackend::Single(sim) => with_core_spawn_host(&dir_ref, &atoms_ref, || {
+            CoreClusterBackend::Single(sim) => {
                 dreamvm_ets::core_rehost::with_active_core_ets_registry(&ets_reg, || {
                     dreamvm_bif_file::core_file::with_core_file_registry(file_reg, || {
                         dreamvm_bif_inet::core_inet::with_core_socket_registry(sock_reg, || {
@@ -857,7 +850,7 @@ impl CoreVm {
                         })
                     })
                 })
-            }),
+            }
             CoreClusterBackend::Multi(pool) => Ok(pool.park_until_halt_or_stop(stop_flag)),
         };
         self.drain_resource_finalizers();
@@ -1045,12 +1038,10 @@ impl CoreVm {
         let ets_reg = Arc::clone(&self.ets_registry);
         let file_reg = Arc::clone(&self.file_registry);
         let sock_reg = Arc::clone(&self.socket_registry);
-        let dir_ref = Arc::clone(&self.dir);
-        let atoms_ref = Arc::clone(&self.atoms);
         let budget = self.config.reduction_budget;
         let max_turns = self.config.max_turns;
         let res = match &mut self.cluster {
-            CoreClusterBackend::Single(sim) => with_core_spawn_host(&dir_ref, &atoms_ref, || {
+            CoreClusterBackend::Single(sim) => {
                 dreamvm_ets::core_rehost::with_active_core_ets_registry(&ets_reg, || {
                     dreamvm_bif_file::core_file::with_core_file_registry(file_reg, || {
                         dreamvm_bif_inet::core_inet::with_core_socket_registry(sock_reg, || {
@@ -1063,7 +1054,7 @@ impl CoreVm {
                         })
                     })
                 })
-            }),
+            }
             CoreClusterBackend::Multi(_) => Ok(0),
         };
         self.drain_resource_finalizers();
@@ -2078,10 +2069,6 @@ impl CoreVmSubsystems {
 
 impl dreamvm_core_actor::CoreSubsystemHooks for CoreVmSubsystems {
     fn on_scheduler_thread_start(&self, sched_id: u16) {
-        set_thread_core_spawn_host(Some((
-            std::sync::Weak::clone(&self.dir),
-            Arc::clone(&self.atoms),
-        )));
         dreamvm_bif_file::core_file::set_thread_core_file_registry(Some(Arc::clone(
             &self.file_registry,
         )));
@@ -2095,7 +2082,6 @@ impl dreamvm_core_actor::CoreSubsystemHooks for CoreVmSubsystems {
         self.with_ext((), |ext| ext.on_scheduler_thread_stop(sched_id));
         dreamvm_bif_file::core_file::set_thread_core_file_registry(None);
         dreamvm_bif_inet::core_inet::set_thread_core_socket_registry(None);
-        set_thread_core_spawn_host(None);
     }
 
     fn on_actor_exit(&self, dead_pid: RawWord, reason_atom: u32, reason: &DetachedTerm) {
@@ -2656,57 +2642,34 @@ impl dreamvm_core_actor::CoreSubsystemHooks for CoreVmSubsystems {
 }
 
 // ============================================================================
-// `dreamvm:spawn_native/2,3` & Native `os_mon` (`cpu_sup`, `memsup`, `disksup`)
+// Native `os_mon` workers (`cpu_sup`, `memsup`, `disksup`) for `dreamvm:spawn_native/2,3`
 // ============================================================================
 
-thread_local! {
-    static THREAD_CORE_SPAWN_HOST: core::cell::RefCell<
-        Option<(std::sync::Weak<dreamvm_core_actor::PidSlotDirectory>, Arc<AtomTable>)>,
-    > = const { core::cell::RefCell::new(None) };
-}
+/// Native child types for the `os_mon` workers this VM implements in Rust.
+///
+/// `dreamvm:spawn_native/2,3` starts each type through [`os_mon_native_child`];
+/// `os_mon:init/1` names them in its supervisor child specifications.
+pub const OS_MON_NATIVE_CHILD_TYPES: [&str; 3] = [
+    "dreamvm_os_mon_cpu_sup",
+    "dreamvm_os_mon_memsup",
+    "dreamvm_os_mon_disksup",
+];
 
-fn set_thread_core_spawn_host(
-    host: Option<(
-        std::sync::Weak<dreamvm_core_actor::PidSlotDirectory>,
-        Arc<AtomTable>,
-    )>,
-) {
-    THREAD_CORE_SPAWN_HOST.with(|cell| {
-        *cell.borrow_mut() = host;
-    });
-}
-
-fn with_core_spawn_host<R>(
-    dir: &Arc<dreamvm_core_actor::PidSlotDirectory>,
+/// Builds the native `os_mon` worker for `type_name`.
+///
+/// Returns `None` when `type_name` is not one of [`OS_MON_NATIVE_CHILD_TYPES`].
+#[must_use]
+pub fn os_mon_native_child(
+    type_name: &str,
     atoms: &Arc<AtomTable>,
-    f: impl FnOnce() -> R,
-) -> R {
-    struct RestoreGuard(
-        Option<(
-            std::sync::Weak<dreamvm_core_actor::PidSlotDirectory>,
-            Arc<AtomTable>,
-        )>,
-    );
-    impl Drop for RestoreGuard {
-        fn drop(&mut self) {
-            set_thread_core_spawn_host(self.0.take());
-        }
-    }
-    let prev = THREAD_CORE_SPAWN_HOST.with(|cell| {
-        cell.borrow_mut()
-            .replace((Arc::downgrade(dir), Arc::clone(atoms)))
-    });
-    let _guard = RestoreGuard(prev);
-    f()
-}
-
-fn current_core_spawn_host() -> Option<(Arc<dreamvm_core_actor::PidSlotDirectory>, Arc<AtomTable>)>
-{
-    THREAD_CORE_SPAWN_HOST.with(|cell| {
-        let borrow = cell.borrow();
-        let (weak, atoms) = borrow.as_ref()?;
-        Some((weak.upgrade()?, Arc::clone(atoms)))
-    })
+) -> Option<Box<dyn dreamvm_core_actor::ServiceHomeObj>> {
+    let kind = match type_name {
+        "dreamvm_os_mon_cpu_sup" => CoreOsMonKind::Cpu,
+        "dreamvm_os_mon_memsup" => CoreOsMonKind::Mem,
+        "dreamvm_os_mon_disksup" => CoreOsMonKind::Disk,
+        _ => return None,
+    };
+    Some(Box::new(CoreOsMonService::new(kind, Arc::clone(atoms))))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3170,139 +3133,6 @@ impl dreamvm_core_actor::homes::ServiceHomeObj for CoreOsMonService {
     ) -> Option<(String, String, Vec<RawWord>, bool)> {
         None
     }
-}
-
-fn spawn_core_native_child<'call>(
-    env: &mut dreamvm_core_bif::registry::CoreBifEnv<'_, 'call, '_>,
-    type_raw: RawWord,
-    _args_raw: RawWord,
-    name_raw: RawWord,
-) -> dreamvm_core_bif::BifRet<'call> {
-    use dreamvm_core_bif::{BifErr, BifRet};
-    let (Some(type_atom), Some(name_atom)) = (type_raw.as_atom(), name_raw.as_atom()) else {
-        return BifRet::err(BifErr::BadArg);
-    };
-    let Some(type_name) = env.atoms.resolve(type_atom) else {
-        return BifRet::err(BifErr::BadArg);
-    };
-    let kind = match type_name.as_str() {
-        "dreamvm_os_mon_cpu_sup" => CoreOsMonKind::Cpu,
-        "dreamvm_os_mon_memsup" => CoreOsMonKind::Mem,
-        "dreamvm_os_mon_disksup" => CoreOsMonKind::Disk,
-        _ => {
-            let unk = env
-                .ctx
-                .brand_raw(RawWord::atom(env.atoms.intern("unknown_native_child")));
-            let inner = env.ctx.tuple2(unk, env.ctx.brand_raw(type_raw));
-            let err_a = env.ctx.brand_raw(RawWord::atom(ATOM_ERROR));
-            return BifRet::ok(env.ctx.tuple2(err_a, inner));
-        }
-    };
-    let Some((dir, atoms)) = current_core_spawn_host() else {
-        return BifRet::err(BifErr::SystemLimit);
-    };
-    if let Some(existing_pid) = dir.whereis_name(name_atom) {
-        let alr = env
-            .ctx
-            .brand_raw(RawWord::atom(env.atoms.intern("already_started")));
-        let inner = env.ctx.tuple2(alr, env.ctx.brand_raw(existing_pid));
-        let err_a = env.ctx.brand_raw(RawWord::atom(ATOM_ERROR));
-        return BifRet::ok(env.ctx.tuple2(err_a, inner));
-    }
-    let (sched_id, child_pid, slot_idx) = dir.reserve_pid_round_robin();
-    if !dir.register_name(name_atom, child_pid) {
-        dir.release_pid(child_pid);
-        if let Some(existing_pid) = dir.whereis_name(name_atom) {
-            let alr = env
-                .ctx
-                .brand_raw(RawWord::atom(env.atoms.intern("already_started")));
-            let inner = env.ctx.tuple2(alr, env.ctx.brand_raw(existing_pid));
-            let err_a = env.ctx.brand_raw(RawWord::atom(ATOM_ERROR));
-            return BifRet::ok(env.ctx.tuple2(err_a, inner));
-        }
-        return BifRet::err(BifErr::BadArg);
-    }
-    let initial_link = if env.self_pid.as_pid().is_some() {
-        let _ = dir.send_signal(
-            env.self_pid,
-            dreamvm_core_actor::SignalEnvelope::Link { from: child_pid },
-        );
-        Some(env.self_pid)
-    } else {
-        None
-    };
-    dir.shards[sched_id as usize].enqueue_spawn(dreamvm_core_actor::PendingSpawn {
-        pid: child_pid,
-        slot_idx,
-        target: dreamvm_core_actor::SpawnTarget::RustService(Box::new(CoreOsMonService::new(
-            kind, atoms,
-        ))),
-        initial_link,
-        initial_monitor: None,
-        young_cap: 256,
-        old_cap: 256,
-        mem_opts: dreamvm_core_actor::SpawnMemOpts::default(),
-    });
-    let ok_a = env.ctx.brand_raw(RawWord::atom(dreamvm_core_word::ATOM_OK));
-    BifRet::ok(env.ctx.tuple2(ok_a, env.ctx.brand_raw(child_pid)))
-}
-
-fn cbif_dreamvm_spawn_native_2<'call>(
-    env: &mut dreamvm_core_bif::registry::CoreBifEnv<'_, 'call, '_>,
-    args: &[dreamvm_core_bif::BifVal<'call>],
-) -> dreamvm_core_bif::BifRet<'call> {
-    let [type_v, args_v] = args else {
-        return dreamvm_core_bif::BifRet::err(dreamvm_core_bif::BifErr::BadArity);
-    };
-    spawn_core_native_child(env, type_v.raw(), args_v.raw(), type_v.raw())
-}
-
-fn cbif_dreamvm_spawn_native_3<'call>(
-    env: &mut dreamvm_core_bif::registry::CoreBifEnv<'_, 'call, '_>,
-    args: &[dreamvm_core_bif::BifVal<'call>],
-) -> dreamvm_core_bif::BifRet<'call> {
-    let [type_v, args_v, name_v] = args else {
-        return dreamvm_core_bif::BifRet::err(dreamvm_core_bif::BifErr::BadArity);
-    };
-    spawn_core_native_child(env, type_v.raw(), args_v.raw(), name_v.raw())
-}
-
-inventory::submit! {
-    dreamvm_core_bif::registry::CoreBifRegistration {
-        module: "dreamvm",
-        function: "spawn_native",
-        arity: 2,
-        base_cost: 5,
-        capability: None,
-        is_public: true,
-        wants_process: true,
-        func: cbif_dreamvm_spawn_native_2,
-        native_impl: env!("CARGO_PKG_NAME"),
-        origin: concat!(module_path!(), "::cbif_dreamvm_spawn_native_2"),
-    }
-}
-
-inventory::submit! {
-    dreamvm_core_bif::registry::CoreBifRegistration {
-        module: "dreamvm",
-        function: "spawn_native",
-        arity: 3,
-        base_cost: 5,
-        capability: None,
-        is_public: true,
-        wants_process: true,
-        func: cbif_dreamvm_spawn_native_3,
-        native_impl: env!("CARGO_PKG_NAME"),
-        origin: concat!(module_path!(), "::cbif_dreamvm_spawn_native_3"),
-    }
-}
-
-fn core_spawn_native_bif_link_anchor() -> usize {
-    let fns = [
-        cbif_dreamvm_spawn_native_2 as *const (),
-        cbif_dreamvm_spawn_native_3 as *const (),
-    ];
-    core::hint::black_box(fns).len()
 }
 
 fn build_core_boot_script_etf(

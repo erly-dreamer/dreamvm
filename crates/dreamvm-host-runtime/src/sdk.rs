@@ -3106,6 +3106,15 @@ impl std::fmt::Debug for Node {
 }
 
 impl Node {
+    #[cfg(feature = "beam")]
+    pub(crate) fn from_core(core: CoreNode, max_threads: usize, drain_timeout: Duration) -> Self {
+        Self {
+            core,
+            max_threads,
+            shutdown_track: Arc::new(VmShutdownTrack::new(drain_timeout)),
+        }
+    }
+
     /// Underlying [`CoreNode`].
     #[inline]
     #[must_use]
@@ -4179,6 +4188,8 @@ impl VmConfig {
 pub struct Vm {
     core: Option<CoreVm>,
     node: Node,
+    #[cfg(feature = "beam")]
+    _native_children: Option<Arc<crate::native_children::NativeChildHost>>,
     _child_cleanup: Option<ChildCommandGuard>,
 }
 
@@ -4227,6 +4238,8 @@ impl Vm {
             config.core = config.core.with_code_path(cp);
         }
 
+        #[cfg(feature = "beam")]
+        let runs_beam = !config.force_native_only;
         let core_vm = if config.force_native_only {
             CoreVm::start_native(config.core)?
         } else {
@@ -4240,6 +4253,9 @@ impl Vm {
         };
         Ok(Self {
             core: Some(core_vm),
+            #[cfg(feature = "beam")]
+            _native_children: runs_beam
+                .then(|| crate::native_children::NativeChildHost::register(node.clone(), None)),
             node,
             _child_cleanup: child_cleanup,
         })
@@ -4396,64 +4412,6 @@ impl Drop for Vm {
             let _ = self.stop_sync(false);
         }
     }
-}
-
-// ============================================================================
-// `register_service!` Link-Time Native Child Registration (`feature = "beam"`)
-// ============================================================================
-
-/// Function pointer signature decoding initialization terms for [`CompiledNativeChildRegistration`].
-#[cfg(feature = "beam")]
-pub type PrepareRegisteredServiceFn = fn(
-    &DetachedTermSlab,
-    &dreamvm_core_word::AtomTable,
-    &dreamvm_core_heap::cold_resources::SharedColdResourceTable,
-    &dreamvm_core_word::NodeIdentityTable,
-    &Atom,
-    u32,
-) -> Result<ServiceSpec, CoreDecodeError>;
-
-/// Link-time registration entry created by `dreamvm_native::register_service!`.
-#[cfg(feature = "beam")]
-pub struct CompiledNativeChildRegistration {
-    /// Exact type atom name passed to `dreamvm:spawn_native/2,3`.
-    pub name: &'static str,
-    /// Decodes the init term and builds a [`ServiceSpec`].
-    pub prepare: PrepareRegisteredServiceFn,
-}
-
-#[cfg(feature = "beam")]
-inventory::collect!(CompiledNativeChildRegistration);
-
-/// Helper invoked by `dreamvm_native::register_service!` to decode initialization
-/// arguments through [`BeamDecode`] and produce a [`ServiceSpec`].
-///
-/// # Errors
-///
-/// Returns [`CoreDecodeError`] if the argument term does not match `Init`.
-#[cfg(feature = "beam")]
-pub fn prepare_registered_service<Init, F>(
-    slab: &DetachedTermSlab,
-    atoms: &dreamvm_core_word::AtomTable,
-    resources: &dreamvm_core_heap::cold_resources::SharedColdResourceTable,
-    nodes: &dreamvm_core_word::NodeIdentityTable,
-    local_node: &Atom,
-    creation: u32,
-    constructor: F,
-) -> Result<ServiceSpec, CoreDecodeError>
-where
-    Init: for<'a> BeamDecode<'a>,
-    F: Fn(&Init) -> ServiceSpec,
-{
-    let scratch = TurnByteScratch::new();
-    let init_val = slab.with_turn_read(&[], |read, root| {
-        let dec = TurnDecoder::new(read, atoms, &scratch)
-            .with_local_node(local_node, creation)
-            .with_shared_cold_table(resources)
-            .with_node_table(nodes);
-        Init::decode_beam(&dec, root)
-    })?;
-    Ok(constructor(&init_val))
 }
 
 // ============================================================================

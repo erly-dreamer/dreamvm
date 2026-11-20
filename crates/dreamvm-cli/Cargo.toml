@@ -35,7 +35,8 @@ dreamvm-core-heap = { path = "../dreamvm-core-heap" }
 dreamvm-core-jit = { path = "../dreamvm-core-jit" }
 dreamvm-core-word = { path = "../dreamvm-core-word" }
 dreamvm-distribution = { path = "../dreamvm-distribution" }
-dreamvm-host-runtime = { path = "../dreamvm-host-runtime", default-features = false }
+# `beam` supplies the `dreamvm:spawn_native/2,3` host for registered Rust children.
+dreamvm-host-runtime = { path = "../dreamvm-host-runtime", default-features = false, features = ["beam"] }
 dreamvm-logging = { path = "../dreamvm-logging" }
 dreamvm-node = { path = "../dreamvm-node" }
 dreamvm-resources = { path = "../dreamvm-resources" }

@@ -69,7 +69,7 @@ use std::sync::OnceLock;
 #[cfg(feature = "runtime")]
 pub use dreamvm::core_vm::{CoreExecOutcome, CoreVmError};
 #[cfg(feature = "runtime")]
-use dreamvm::core_vm::{CoreVm, CoreVmConfig};
+use dreamvm::core_vm::CoreVm;
 pub use erly_etf::Term;
 /// Structured TOML error returned when an oracle file cannot be decoded.
 pub use toml::de::Error as OracleParseError;
@@ -163,7 +163,7 @@ impl Harness {
     /// Panics if a baseline OTP fixture fails to load.
     pub fn new() -> Self {
         init_tracing();
-        let mut vm = CoreVm::new(CoreVmConfig::default());
+        let mut vm = CoreVm::new();
         vm.load_bytes(
             dreamvm_test_fixtures::fixture_bytes("otp/erlang"),
             "otp/erlang.beam",

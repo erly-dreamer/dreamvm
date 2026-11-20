@@ -8,6 +8,8 @@ pub mod blocking;
 pub mod boot_error;
 pub mod child_commands;
 pub mod core_host;
+#[cfg(feature = "beam")]
+mod native_children;
 pub mod scheduler_topology;
 pub mod sdk;
 
@@ -36,4 +38,7 @@ pub use sdk::{
     TypedGenServer, Vm, VmConfig, atom, classify_delivery_slab, home,
 };
 #[cfg(feature = "beam")]
-pub use sdk::{CompiledNativeChildRegistration, prepare_registered_service};
+pub use native_children::{
+    CompiledNativeChildRegistration, NativeChildAttachment, PrepareRegisteredServiceFn,
+    VmNativeChildren, prepare_registered_service,
+};

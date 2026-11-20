@@ -797,18 +797,6 @@ impl FiberTimerProvider for HostTimerService {
     }
 }
 
-#[cfg(feature = "beam")]
-static HOST_VM_BY_ATOMS: std::sync::LazyLock<
-    std::sync::RwLock<HashMap<usize, std::sync::Weak<CoreNodeInner>>>,
-> = std::sync::LazyLock::new(|| std::sync::RwLock::new(HashMap::new()));
-
-#[cfg(feature = "beam")]
-pub(crate) fn lookup_host_vm_by_atoms(atoms: &AtomTable) -> Option<Arc<CoreNodeInner>> {
-    let key = core::ptr::from_ref(atoms) as usize;
-    let map = HOST_VM_BY_ATOMS.read().unwrap_or_else(|e| e.into_inner());
-    map.get(&key).and_then(std::sync::Weak::upgrade)
-}
-
 pub(crate) struct CoreNodeInner {
     pub(crate) node_atom: Atom,
     pub(crate) node_name_obj: NodeName,
@@ -4124,7 +4112,7 @@ fn retain_host_beam_bifs() -> usize {
         + dreamvm_ets::core_bif_link_anchor()
         + dreamvm_bif_file::core_bif_link_anchor()
         + dreamvm_bif_inet::core_bif_link_anchor()
-        + crate::sdk::host_spawn_native_bif_link_anchor()
+        + crate::native_children::spawn_native_bif_link_anchor()
 }
 
 #[cfg(feature = "beam")]
@@ -4194,19 +4182,11 @@ impl HostBeamSubsystems {
     }
 
     fn close_all_on_vm_stop(&self, dir: &PidSlotDirectory) {
-        for shard in &dir.shards {
-            let max_slots = shard.high_water_slots();
-            for slot_idx in 0..max_slots {
-                if let Some(slot) = shard.slot_arc(slot_idx) {
-                    let raw = slot.current_pid();
-                    if raw.as_pid().is_some() {
-                        let _ = self.ets_registry.notify_owner_exit(raw);
-                        let _ = self.file_registry.on_process_exit(raw);
-                        let _ = self.socket_registry.on_process_exit(raw);
-                        let _ = self.port_host.on_linked_process_exit(raw, ATOM_NORMAL);
-                    }
-                }
-            }
+        for raw in dir.all_live_pids() {
+            let _ = self.ets_registry.notify_owner_exit(raw);
+            let _ = self.file_registry.on_process_exit(raw);
+            let _ = self.socket_registry.on_process_exit(raw);
+            let _ = self.port_host.on_linked_process_exit(raw, ATOM_NORMAL);
         }
         for port in self.port_host.live_ports() {
             let _ = self.port_host.close_port(port, ATOM_NORMAL);
@@ -4610,6 +4590,23 @@ impl dreamvm_core_actor::CoreSubsystemHooks for HostBeamSubsystems {
     }
 }
 
+/// Shared state of a BEAM VM that [`CoreVm::attach`] hosts Rust processes on.
+#[cfg(feature = "beam")]
+pub struct AttachedVm {
+    /// Local node name, such as `nonode@nohost`.
+    pub node_name: String,
+    /// Local node creation.
+    pub creation: u32,
+    /// The VM's process directory.
+    pub dir: Arc<PidSlotDirectory>,
+    /// The VM's atom table.
+    pub atoms: Arc<AtomTable>,
+    /// The VM's external node identity table.
+    pub nodes: Arc<NodeIdentityTable>,
+    /// The VM's cold resource table.
+    pub resources: SharedColdResourceTable,
+}
+
 /// Persistent owner of a Next-Gen DREAM virtual machine (`MultiSchedulerPool`
 /// when `beam` is enabled, or pure-Rust `NativeActorPool` in `native-processes` mode).
 pub struct CoreVm {
@@ -4971,15 +4968,6 @@ impl CoreVm {
             backend,
             thread_joins: Mutex::new(Vec::new()),
         });
-        #[cfg(feature = "beam")]
-        {
-            let key = Arc::as_ptr(&inner.atoms) as usize;
-            HOST_VM_BY_ATOMS
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(key, Arc::downgrade(&inner));
-        }
-
         Ok(Self {
             node: CoreNode { inner },
             drain_timeout: config.drain_timeout,
@@ -5048,6 +5036,55 @@ impl CoreVm {
         })
     }
 
+    /// Hosts Rust processes on a BEAM VM whose schedulers another runtime owns.
+    ///
+    /// The returned [`CoreVm`] shares `vm`'s process directory, atoms, node
+    /// table, and resources, so its Rust processes are ordinary peers of that
+    /// VM's BEAM processes. Stopping it stops only its own timers, thread homes,
+    /// and resource owners; the owning runtime keeps its schedulers and BEAM
+    /// subsystems.
+    #[cfg(feature = "beam")]
+    pub fn attach(vm: AttachedVm) -> Result<Self, CoreBootError> {
+        let config = CoreVmConfig::new();
+        let node_atom = Atom::from_utf8(vm.node_name.as_bytes())
+            .map_err(|_| CoreBootError::InvalidNodeName(vm.node_name.clone()))?;
+        let node_name_obj = NodeName::from_atom(node_atom.clone())
+            .map_err(|_| CoreBootError::InvalidNodeName(vm.node_name.clone()))?;
+        let timers = HostTimerService::new(
+            Arc::clone(&vm.atoms),
+            Arc::clone(&vm.dir),
+            node_atom.clone(),
+            vm.creation,
+        );
+        let inner = Arc::new(CoreNodeInner {
+            node_atom,
+            node_name_obj,
+            creation: vm.creation,
+            atoms: vm.atoms,
+            nodes: vm.nodes,
+            dir: vm.dir,
+            resources: Arc::new(vm.resources),
+            owners: Arc::new(CoreResourceOwnerRegistry::new()),
+            env_store: Arc::new(config.env_store),
+            thread_pool: ThreadTierPool::new(config.max_threads),
+            thread_acquire_timeout: config.thread_acquire_timeout,
+            stopped: AtomicBool::new(false),
+            wake_queue: FiberWakeQueue::new(),
+            timers,
+            code_server: None,
+            code_path: None,
+            rustler_lease: Mutex::new(None),
+            _ets_guard: None,
+            subsystems: None,
+            backend: CorePoolBackend::Beam(Mutex::new(None)),
+            thread_joins: Mutex::new(Vec::new()),
+        });
+        Ok(Self {
+            node: CoreNode { inner },
+            drain_timeout: config.drain_timeout,
+        })
+    }
+
     /// Borrows the cloneable [`CoreNode`] handle for this VM.
     #[inline(always)]
     #[must_use]
@@ -5063,14 +5100,6 @@ impl CoreVm {
     fn shutdown_inner(&mut self, wait_idle: bool) -> CoreShutdownOutcome {
         if self.node.inner.stopped.swap(true, Ordering::AcqRel) {
             return CoreShutdownOutcome::Drained;
-        }
-        #[cfg(feature = "beam")]
-        {
-            let key = Arc::as_ptr(&self.node.inner.atoms) as usize;
-            HOST_VM_BY_ATOMS
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&key);
         }
         let drained = match &self.node.inner.backend {
             #[cfg(feature = "beam")]
@@ -5109,11 +5138,13 @@ impl CoreVm {
                 }
             }
         };
+        // Only a VM that installed its BEAM subsystems clears them; an attached
+        // host leaves the owning runtime's subsystems in place.
         #[cfg(feature = "beam")]
         if let Some(ref subs) = self.node.inner.subsystems {
             subs.close_all_on_vm_stop(&self.node.inner.dir);
+            self.node.inner.dir.set_subsystems(None);
         }
-        self.node.inner.dir.set_subsystems(None);
         self.node.inner.wake_queue.shutdown_and_join();
         self.node.inner.timers.shutdown_and_join();
         self.node.inner.owners.stop_vm();

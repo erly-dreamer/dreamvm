@@ -1,0 +1,160 @@
+//! BEAM code starts registered Rust services through `dreamvm:spawn_native/2,3`.
+//!
+//! The committed `native_spawn_contract` bytecode calls the public BIFs; this
+//! test binary links the `typed_planner` registration it expects.
+
+#![cfg(feature = "beam")]
+
+use std::time::Duration;
+
+use dreamvm_core_word::RawWord;
+use dreamvm_host_runtime::{
+    CompiledNativeChildRegistration, EvalError, HandleCall, ServiceContext, ServiceSpec,
+    ShutdownOutcome, TypedCallReply, TypedGenServer, Vm, VmConfig, atom,
+    prepare_registered_service,
+};
+use dreamvm_nif::Request;
+use dreamvm_nif::core_codec::{
+    BeamDecode, BeamEncode, CoreDecodeError, CoreEncodeError, TermSink, TurnDecoder,
+};
+use erly_symbols::Atom;
+
+/// `gen_server:call(Planner, ping)` returns the planner's initial value.
+struct Ping;
+
+impl BeamEncode for Ping {
+    fn encode_beam<S: TermSink>(&self, sink: &mut S) -> Result<RawWord, CoreEncodeError> {
+        atom("ping").encode_beam(sink)
+    }
+}
+
+impl<'a> BeamDecode<'a> for Ping {
+    fn decode_beam<'turn>(
+        dec: &TurnDecoder<'a, 'turn>,
+        word: dreamvm_core_word::BrandWord<'turn>,
+    ) -> Result<Self, CoreDecodeError> {
+        match Atom::decode_beam(dec, word)? {
+            name if name.as_str() == "ping" => Ok(Self),
+            _ => Err(CoreDecodeError::WrongType {
+                expected: "ping",
+                actual: "atom",
+            }),
+        }
+    }
+}
+
+impl Request for Ping {
+    type Reply = i64;
+}
+
+struct Planner {
+    value: i64,
+}
+
+impl TypedGenServer for Planner {
+    type Calls = Ping;
+    type Cast = dreamvm_host_runtime::NoMessage;
+    type Info = dreamvm_host_runtime::NoMessage;
+}
+
+impl HandleCall<Ping> for Planner {
+    fn handle_call(&mut self, _: Ping, _: &mut ServiceContext<'_>) -> TypedCallReply<i64, Self> {
+        TypedCallReply::Reply(self.value)
+    }
+}
+
+fn planner(value: &i64) -> ServiceSpec {
+    let value = *value;
+    ServiceSpec::typed_with_init(move |_| {
+        if value < 0 {
+            Err("negative_plan".to_owned())
+        } else {
+            Ok(Planner { value })
+        }
+    })
+}
+
+inventory::submit! {
+    CompiledNativeChildRegistration {
+        name: "typed_planner",
+        prepare: |arguments, atoms, resources, nodes, local_node, creation| {
+            prepare_registered_service(
+                arguments, atoms, resources, nodes, local_node, creation, planner,
+            )
+        },
+    }
+}
+
+fn boot() -> Vm {
+    Vm::start_blocking(VmConfig::new().with_beam_bytes(
+        dreamvm_test_fixtures::fixture_bytes("native_spawn_contract").to_vec(),
+    ))
+    .expect("VM boots with the contract fixture")
+}
+
+#[test]
+fn beam_starts_registered_rust_service_and_observes_start_failures() {
+    let vm = boot();
+    let node = vm.node();
+
+    let (started, constructor_error, constructor_cleanup, decode_error, decode_cleanup): (
+        bool,
+        (Atom, String),
+        Atom,
+        (Atom, Atom),
+        Atom,
+    ) = node
+        .eval_blocking(
+            "native_spawn_contract",
+            "run",
+            &[] as &[i64],
+            Duration::from_secs(5),
+        )
+        .expect("contract runs");
+    assert!(started, "spawn_native/2 returns {{ok, Pid}}");
+    assert_eq!(constructor_error, (atom("error"), "negative_plan".to_owned()));
+    assert_eq!(constructor_cleanup, atom("undefined"));
+    assert_eq!(decode_error, (atom("error"), atom("badarg")));
+    assert_eq!(decode_cleanup, atom("undefined"));
+
+    // spawn_native/2 registers the child under its type name, and the child
+    // outlives the caller's normal exit.
+    let value = node
+        .call_blocking("typed_planner", Ping, Duration::from_secs(5))
+        .expect("the registered service answers");
+    assert_eq!(value, 7);
+
+    // A BEAM-started child belongs to its BEAM owner, not to `Vm::stop`.
+    let planner = node.whereis("typed_planner").expect("still registered");
+    assert!(planner.exit("shutdown"));
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+}
+
+#[test]
+fn unknown_native_type_raises_and_registers_nothing() {
+    let vm = boot();
+    let outcome: Result<Atom, EvalError> = vm.node().eval_blocking(
+        "dreamvm",
+        "spawn_native",
+        &[atom("no_such_native_type"), atom("init"), atom("no_such_name")],
+        Duration::from_secs(5),
+    );
+    // The eval boundary reports only the class and whether the reason is an
+    // atom; the `{unknown_native_type, Type, KnownTypes}` tuple stays in BEAM.
+    let Err(EvalError::Raised(exception)) = outcome else {
+        panic!("an unknown type raises, got {outcome:?}");
+    };
+    assert_eq!(exception.class.as_str(), "error");
+    assert_eq!(exception.reason_atom, None, "the reason is a tuple");
+    let unregistered: Atom = vm
+        .node()
+        .eval_blocking(
+            "erlang",
+            "whereis",
+            &[atom("no_such_name")],
+            Duration::from_secs(5),
+        )
+        .expect("whereis answers");
+    assert_eq!(unregistered, atom("undefined"));
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+}

@@ -18,7 +18,7 @@ pub use gen_server::{
     CoreServiceInitCtx, CoreTypedService, classify_mailbox_etf_event,
 };
 #[cfg(feature = "beam")]
-pub use homes::CoreSimVm;
+pub use homes::{AttachedVm, CoreSimVm};
 pub use homes::{
     CoreApplyError, CoreAsyncCtx, CoreBootError, CoreBoundaryOutcome, CoreCallError,
     CoreCallFuture, CoreDest, CoreFiberCoroutine, CoreFiberCtx, CoreFiberStep, CoreNode,

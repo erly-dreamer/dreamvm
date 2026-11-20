@@ -22,6 +22,7 @@ use dreamvm_core_word::{
     HDR_SUBTAG_MASK, HeaderWord, NodeIdentityTable, NodeSlot, RawWord, SPACE_YOUNG, TAG_BOXED,
     TAG_CONS, TAG_MASK,
 };
+use dreamvm_host_runtime::{AttachedVm, NativeChildAttachment, VmNativeChildren};
 use dreamvm_distribution::core_dist::{CoreMonitorTarget, OutboundSpawnReplyMode, RemoteWireRef};
 use dreamvm_node::core_node::{
     CoreDreamNode, CoreMonitorNodesOpts, CoreNodeError, CoreNodeTypeOpt, CoreNodesKind,
@@ -180,7 +181,9 @@ fn parse_schedulers_from_tokens_and_env(tokens: &[String], default_single: bool)
     }
 }
 
-/// Installs [`CorePgService`] and optional [`CoreDreamNode`] distribution hooks onto `vm`.
+/// Installs [`CorePgService`], optional [`CoreDreamNode`] distribution hooks, and the
+/// `dreamvm:spawn_native/2,3` host for registered Rust children and native `os_mon`
+/// workers onto `vm`.
 pub(crate) fn install_core_vm_subsystems(
     vm: &CoreVm,
     node: Option<Arc<CoreDreamNode>>,
@@ -201,6 +204,23 @@ pub(crate) fn install_core_vm_subsystems(
     ));
     let _ = set_current_core_pg_service(Some(Arc::clone(&pg_service)));
 
+    // The name and creation come from `CoreDreamNode`, so attaching cannot fail.
+    let native_children = NativeChildAttachment::attach(
+        AttachedVm {
+            node_name,
+            creation,
+            dir: Arc::clone(vm.dir()),
+            atoms: Arc::clone(vm.atoms()),
+            nodes: Arc::clone(&nodes_table),
+            resources: vm.code_server().resources.clone(),
+        },
+        VmNativeChildren {
+            types: &dreamvm::OS_MON_NATIVE_CHILD_TYPES,
+            start: dreamvm::os_mon_native_child,
+        },
+    )
+    .expect("a CoreDreamNode name is a valid node name");
+
     let hooks = Arc::new(CoreNodeSubsystemHooks {
         dir: Arc::clone(vm.dir()),
         pg_service: Arc::clone(&pg_service),
@@ -210,6 +230,7 @@ pub(crate) fn install_core_vm_subsystems(
         nodes_table,
         remote_monitors: Mutex::new(HashMap::new()),
         next_unlink_id: AtomicU64::new(1),
+        _native_children: native_children,
     });
     vm.set_external_subsystem_hooks(Some(hooks));
     pg_service
@@ -224,6 +245,8 @@ struct CoreNodeSubsystemHooks {
     nodes_table: Arc<NodeIdentityTable>,
     remote_monitors: Mutex<HashMap<u64, (NodeName, CoreMonitorTarget)>>,
     next_unlink_id: AtomicU64,
+    /// Lives exactly as long as these hooks stay installed on the VM.
+    _native_children: NativeChildAttachment,
 }
 
 impl CoreNodeSubsystemHooks {
@@ -346,7 +369,7 @@ fn alloc_local_ref_on_owner(owner: &mut RegionOwner, ref_id: u64) -> RawWord {
 
 fn alloc_tuple_on_owner(owner: &mut RegionOwner, elems: &[RawWord]) -> RawWord {
     if elems.is_empty() {
-        return RawWord::empty_tuple();
+        return RawWord::EMPTY_TUPLE;
     }
     ensure_young_words(owner, 1 + elems.len());
     owner.try_alloc_tuple(elems).unwrap_or(RawWord::NIL)
