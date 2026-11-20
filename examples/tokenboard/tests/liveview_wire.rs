@@ -9,11 +9,8 @@ use dreamvm_acceptance::pki::ClusterPki;
 use dreamvm_test_toolchain::{ElixirInstallation, OtpInstallation};
 use serde_json::{Value, json};
 
-// Reuse the acceptance socket implementation, not a second WebSocket parser.
-const COOKIE: &str = "tokenboard_wire_unused_dist_cookie";
-#[allow(dead_code)]
-#[path = "../../../crates/dreamvm-acceptance/tests/harness/tls_client.rs"]
-mod tls_client;
+// Reuse the acceptance HTTPS and WebSocket client, not a second parser.
+use dreamvm_acceptance::{https as tls_client, ws::WsOpcode};
 
 struct Server {
     child: Child,
@@ -92,7 +89,7 @@ fn unescape(text: &str) -> String {
         .replace("&amp;", "&")
 }
 async fn frame(
-    ws: &mut tls_client::WsClient,
+    ws: &mut dreamvm_acceptance::ws::WsClient,
     reference: Option<&str>,
     event: &str,
     deadline: Instant,
@@ -117,7 +114,7 @@ async fn frame(
     panic!("missing {event} for {reference:?}")
 }
 async fn event(
-    ws: &mut tls_client::WsClient,
+    ws: &mut dreamvm_acceptance::ws::WsClient,
     topic: &str,
     r: &str,
     name: &str,
@@ -275,11 +272,11 @@ async fn exercise(
         format!("CHANNEL_RETIRED={owner}")
     );
     // The channel must already be gone before transport cleanup can stop it.
-    ws.send_frame(tls_client::WsOpcode::Close, &[])
+    ws.send_frame(WsOpcode::Close, &[])
         .await
         .unwrap();
     let closed = ws.read_frame(Duration::from_secs(5)).await.unwrap();
-    assert_eq!(closed.opcode, tls_client::WsOpcode::Close);
+    assert_eq!(closed.opcode, WsOpcode::Close);
     drop(ws);
     server.command("quit");
     server.line(

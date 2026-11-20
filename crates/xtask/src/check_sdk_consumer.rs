@@ -401,20 +401,11 @@ pub(crate) fn cmd_check_sdk_consumer() -> Result<(), String> {
                 ("dreamvm-liveview".to_owned(), DependencyKind::Normal),
                 ("dreamvm-acceptance".to_owned(), DependencyKind::Development),
                 (
-                    "dreamvm-distribution".to_owned(),
-                    DependencyKind::Development,
-                ),
-                (
                     "dreamvm-test-toolchain".to_owned(),
                     DependencyKind::Development,
                 ),
-                ("erly-symbols".to_owned(), DependencyKind::Development),
-                ("rustls".to_owned(), DependencyKind::Development),
-                ("rustls-pemfile".to_owned(), DependencyKind::Development),
                 ("tokio".to_owned(), DependencyKind::Development),
-                ("tokio-rustls".to_owned(), DependencyKind::Development),
                 ("serde_json".to_owned(), DependencyKind::Development),
-                ("tempfile".to_owned(), DependencyKind::Development),
             ]),
         ),
         (

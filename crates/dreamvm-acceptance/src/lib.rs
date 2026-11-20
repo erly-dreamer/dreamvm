@@ -21,6 +21,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod https;
 pub mod pki;
 pub mod port;
 pub mod prerequisite;

@@ -12,18 +12,6 @@ dreamvm-liveview = { path = "../../crates/dreamvm-liveview" }
 
 [dev-dependencies]
 dreamvm-acceptance = { path = "../../crates/dreamvm-acceptance" }
-# The shared acceptance TLS harness (included by tests/liveview_wire.rs) dials
-# a DREAM node through these core crates. They are test-harness plumbing only:
-# applications should depend on dreamvm-native, not on core crates.
-dreamvm-core-actor = { path = "../../crates/dreamvm-core-actor" }
-dreamvm-core-word = { path = "../../crates/dreamvm-core-word" }
-dreamvm-node = { path = "../../crates/dreamvm-node" }
-dreamvm-distribution = { path = "../../crates/dreamvm-distribution" }
 dreamvm-test-toolchain = { path = "../../crates/dreamvm-test-toolchain" }
-erly-symbols = { path = "../../../erly/crates/erly-symbols" }
-rustls = { version = "0.23", features = ["ring"] }
-rustls-pemfile = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "time"] }
-tokio-rustls = "0.26"
 serde_json = "1"
-tempfile = "3"
