@@ -6,7 +6,7 @@ pub struct Legal {
 }
 
 fn assert_encode<T: Encode>() {}
-fn assert_decode<T: Decode>() {}
+fn assert_decode<T: for<'a> Decode<'a>>() {}
 
 fn main() {
     assert_encode::<Legal>();

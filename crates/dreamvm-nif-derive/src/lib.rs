@@ -1,88 +1,29 @@
 //! Derive macros and attributes for the typed Rust and BEAM boundary.
 //!
-//! Generate canonical `Encode` and `Decode` implementations for Rust
-//! structs and enums, plus typed request bindings, NIF resource types, BEAM
-//! module imports. Each macro resolves its
-//! generated runtime paths through `dreamvm-native` when the consumer depends
-//! on the SDK facade, or through the matching component crate for direct
-//! consumers, and preserves Cargo dependency renames.
+//! Generates direct `Encode` (`BeamEncode`) and `Decode` (`BeamDecode`)
+//! implementations for Rust structs and enums, plus typed `Request` bindings,
+//! `#[resource]` registrations, and `#[beam_module]` imports. Each macro
+//! resolves its generated runtime paths through `dreamvm-native` when invoked
+//! from the SDK facade or through `dreamvm-nif` / `dreamvm-resources` for
+//! direct component consumers, preserving Cargo dependency renames.
 //!
 //! # Quick start
 //!
 //! ```ignore
-//! use dreamvm_native::{Decode, Encode};
+//! use dreamvm_native::prelude::*;
 //!
-//! // A named struct encodes to a BEAM map keyed by snake-case field names.
 //! #[derive(Encode, Decode)]
 //! struct Config {
 //!     pool_size: u32,
-//!     // an absent key decodes to None
 //!     label: Option<String>,
 //! }
 //!
-//! // Unit variants encode to atoms; variants with fields encode to tagged
-//! // tuples.
 //! #[derive(Encode, Decode)]
 //! enum Reply {
 //!     ok,
 //!     error { reason: String },
 //! }
 //! ```
-//!
-//! # Wire shapes
-//!
-//! BEAM interchange favors maps for records and tagged tuples for tagged
-//! unions. The derives pick a shape from the Rust type and the `#[term(...)]`
-//! attributes:
-//!
-//! - A named struct encodes to a BEAM map keyed by the canonical snake-case
-//!   field name. `#[term(tuple)]` or `#[term(tag = "name")]` selects a tagged
-//!   tuple `{tag, f0, f1, ...}` instead.
-//! - A tuple struct encodes to a tagged tuple whose tag defaults to the
-//!   snake-case type name.
-//! - An enum unit variant encodes to an atom. A variant with fields encodes to
-//!   a tagged tuple `{tag, ...}`; a named variant defaults to `{tag, #{...}}`
-//!   unless `#[term(tuple)]` makes its fields positional.
-//!
-//! Field and variant names follow canonical snake case: acronym runs stay
-//! together (`TCPReady` becomes `tcp_ready`) and raw-identifier prefixes are
-//! stripped (`r#type` becomes `type`). `#[term(rename = "...")]` emits an
-//! explicit name verbatim. `#[term(default)]` lets a map field fall back to
-//! `Default` when its key is absent. `#[term(byte_list)]` confirms that a
-//! `Vec<u8>` field carries an integer list rather than a binary; a direct
-//! `Vec<u8>` boundary type is rejected so the shape is never ambiguous.
-//! `#[beam_module]` uses `ByteList` for that integer-list
-//! shape and `Bytes` for a binary, with the same rejection rule.
-//!
-//! Generated decoders compare atom names by value without interning input, and
-//! reject duplicate map keys and duplicate variant tags when the Rust type
-//! compiles.
-//!
-//! # Main entry points
-//!
-//! - [`Encode`] / [`Decode`]: derive the term codec for a
-//!   struct or enum.
-//! - [`Request`]: mark a type as a typed synchronous request paired with
-//!   `#[reply(Type)]`.
-//! - [`resource`]: register a NIF resource type for `dreamvm:resource_info`.
-//! - [`beam_module`]: generate typed Rust calls into a BEAM module's functions.
-//!
-//! # Related crates
-//!
-//! - `dreamvm-nif` defines the `Encode` and `Decode`
-//!   traits the derives implement.
-//! - `dreamvm-resources` defines the `NifResource` trait the `#[resource]`
-//!   attribute implements.
-//! - `dreamvm-messaging` defines the `Request` trait the `Request` derive
-//!   implements.
-//! - `dreamvm-native` is the SDK facade. Application crates depend on it and
-//!   the macros route generated paths through its hidden re-exports.
-//!
-//! # Stance
-//!
-//! This is a procedural-macro crate. It emits trait implementations and
-//! inventory registrations that resolve against the consumer's chosen crate
-//! set, and contributes no runtime code of its own.
 
 mod beam_codec;
 
@@ -117,9 +58,6 @@ fn native_facade_path() -> TokenStream2 {
         .unwrap_or_else(|_| quote!(::dreamvm_native))
 }
 
-/// Resolve a generated-code path through `dreamvm-native` when the caller uses
-/// the SDK facade, falling back to the component crate for direct consumers.
-/// `proc-macro-crate` also preserves Cargo dependency renames.
 fn sdk_component_path(component: SdkComponent, target: ExpansionTarget) -> TokenStream2 {
     if matches!(target, ExpansionTarget::NativeFacade) {
         let facade = native_facade_path();
@@ -130,15 +68,16 @@ fn sdk_component_path(component: SdkComponent, target: ExpansionTarget) -> Token
         };
     }
 
-    let direct = match component {
+    match component {
         SdkComponent::Nif => crate_name("dreamvm-nif")
-            .ok()
-            .map(|found| found_crate_path(found, "dreamvm_nif")),
-        SdkComponent::Messaging => crate_name("dreamvm-messaging")
-            .ok()
-            .map(|found| found_crate_path(found, "dreamvm_messaging")),
-        // `#[resource]` is re-exported by dreamvm-nif, which owns the supported
-        // component facade for resources.
+            .map(|found| found_crate_path(found, "dreamvm_nif"))
+            .unwrap_or_else(|_| quote!(::dreamvm_nif)),
+        SdkComponent::Messaging => crate_name("dreamvm-nif")
+            .map(|found| {
+                let nif = found_crate_path(found, "dreamvm_nif");
+                quote!(#nif::__private)
+            })
+            .unwrap_or_else(|_| quote!(::dreamvm_nif::__private)),
         SdkComponent::Resources => crate_name("dreamvm-nif")
             .ok()
             .map(|found| {
@@ -149,29 +88,13 @@ fn sdk_component_path(component: SdkComponent, target: ExpansionTarget) -> Token
                 crate_name("dreamvm-resources")
                     .ok()
                     .map(|found| found_crate_path(found, "dreamvm_resources"))
-            }),
-    };
-    if let Some(direct) = direct {
-        return direct;
+            })
+            .unwrap_or_else(|| quote!(::dreamvm_resources)),
     }
-
-    let (package, canonical) = match component {
-        SdkComponent::Nif => ("dreamvm-nif", "dreamvm_nif"),
-        SdkComponent::Messaging => ("dreamvm-messaging", "dreamvm_messaging"),
-        SdkComponent::Resources => ("dreamvm-resources", "dreamvm_resources"),
-    };
-    crate_name(package)
-        .map(|found| found_crate_path(found, canonical))
-        .unwrap_or_else(|_| {
-            let ident = Ident::new(canonical, Span::call_site());
-            quote!(::#ident)
-        })
 }
 
 fn found_crate_path(found: FoundCrate, canonical: &str) -> TokenStream2 {
     let name = match found {
-        // Integration tests of a package are separate crates, so `crate` is
-        // wrong there. Each component crate exposes its canonical self alias.
         FoundCrate::Itself => canonical.to_owned(),
         FoundCrate::Name(name) => name,
     };
@@ -189,8 +112,6 @@ struct TermAttrs {
     byte_list: bool,
 }
 
-/// OTP's atom length cap. The runtime converts every emitted wire name with
-/// `Atom::known`, which panics past it, so the macros reject longer names.
 const MAX_ATOM_CHARACTERS: usize = 255;
 
 fn check_atom_length(name: &str, spanned: &impl quote::ToTokens) -> syn::Result<()> {
@@ -365,14 +286,14 @@ fn validate_term_attribute_locations(input: &DeriveInput) -> syn::Result<()> {
 fn validate_field_attribute_locations(fields: &Fields, tuple_shaped: bool) -> syn::Result<()> {
     for field in fields {
         let attrs = parse_term_attrs(&field.attrs)?;
-        let contains_vec_u8 = contains_vec_u8(&field.ty);
-        if contains_vec_u8 && !attrs.byte_list {
+        let has_vec_u8 = contains_vec_u8(&field.ty);
+        if has_vec_u8 && !attrs.byte_list {
             return Err(syn::Error::new_spanned(
                 field,
                 "`Vec<u8>` has BEAM list semantics, not binary semantics; use `Bytes` for binary data, or add `#[term(byte_list)]` if the list shape is intentional",
             ));
         }
-        if attrs.byte_list && !contains_vec_u8 {
+        if attrs.byte_list && !has_vec_u8 {
             return Err(syn::Error::new_spanned(
                 field,
                 "`#[term(byte_list)]` only applies to a field containing `Vec<u8>`",
@@ -448,16 +369,10 @@ fn is_vec_u8(path: &syn::TypePath) -> bool {
         && element.path.segments[0].ident == "u8"
 }
 
-/// The Rust spelling without a raw-identifier prefix.
 fn rust_identifier(ident: &Ident) -> String {
     ident.unraw().to_string()
 }
 
-/// The canonical BEAM name inferred from a Rust identifier.
-///
-/// Raw identifiers name the underlying word (`r#type` -> `type`), while
-/// acronym runs stay together (`TCPReady` -> `tcp_ready`). Explicit wire-name
-/// attributes bypass this conversion.
 fn inferred_wire_name(ident: &Ident) -> String {
     rust_identifier(ident).to_snake_case()
 }
@@ -468,9 +383,6 @@ fn checked_wire_name(ident: &Ident) -> syn::Result<String> {
     Ok(name)
 }
 
-/// The inner type of a surface `Option<..>`, else `None`. Map decode treats an
-/// absent field of this type as `None`, distinct from a present value; map
-/// encoding omits the key when the field is `None`.
 fn option_inner(ty: &Type) -> Option<&Type> {
     let Type::Path(tp) = ty else { return None };
     let seg = tp.path.segments.last()?;
@@ -486,7 +398,6 @@ fn option_inner(ty: &Type) -> Option<&Type> {
     })
 }
 
-/// Visit every field carried by a struct or enum.
 fn visit_fields(
     data: &Data,
     mut visit: impl FnMut(&syn::Field) -> syn::Result<()>,
@@ -509,13 +420,6 @@ fn visit_fields(
     Ok(())
 }
 
-/// Add the codec bound required by every field that crosses the wire.
-///
-/// Bounds belong on field types rather than every generic parameter. This
-/// accepts wrappers such as `Wire<T>: Encode` whose implementation does not
-/// require `T: Encode`, while still inferring the ordinary `Envelope<T>` bound.
-/// Map-shaped `Option<T>` fields encode and decode their inner value directly,
-/// so their bound is attached to `T`.
 fn bound_codec_fields(
     generics: &mut syn::Generics,
     data: &Data,
@@ -564,13 +468,6 @@ fn bound_codec_fields(
     Ok(())
 }
 
-/// Return the largest field subtrees that contain generic parameters without
-/// also containing the type whose implementation is being generated.
-///
-/// A bound such as `Vec<Tree<T>>: Encode` asks the trait solver to prove the
-/// implementation it is currently selecting. Descending through that field
-/// instead lets `(T, Tree<T>)` contribute `T: Encode` while the recursive
-/// subtree contributes no redundant bound.
 fn codec_bound_types(ty: &Type, deriving: &Ident, type_params: &[Ident]) -> Vec<Type> {
     let mut collector = CodecBoundCollector {
         deriving,
@@ -677,15 +574,34 @@ fn is_recursive_type_path(path: &syn::TypePath, deriving: &Ident) -> bool {
     }
 }
 
-/// True when a struct's shape is the tagged-tuple (record) form rather than the
-/// map default: named fields with `#[term(tuple)]` or `#[term(tag = "...")]`,
-/// or any tuple struct.
 fn is_tuple_shaped(container: &TermAttrs, fields: &Fields) -> bool {
     !matches!(fields, Fields::Named(_)) || container.tuple || container.tag.is_some()
 }
 
-/// Derive `BeamEncode`: write this type directly into any zero-AST `TermSink`.
-/// Supports the same `#[term(...)]` container, field, and variant attributes as [`Encode`].
+// ===========================================================================
+// #[derive(Encode, Decode, BeamEncode, BeamDecode)]
+// ===========================================================================
+
+/// Derive `Encode`: write this type directly into any `TermSink`.
+#[proc_macro_derive(Encode, attributes(term))]
+pub fn derive_encode(input: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(input as DeriveInput);
+    beam_codec::expand_beam_encode(input, ExpansionTarget::Component)
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
+
+#[doc(hidden)]
+#[allow(non_snake_case)]
+#[proc_macro_derive(NativeEncode, attributes(term))]
+pub fn derive_native_encode(input: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(input as DeriveInput);
+    beam_codec::expand_beam_encode(input, ExpansionTarget::NativeFacade)
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
+
+/// Derive `BeamEncode`: alias of [`Encode`].
 #[proc_macro_derive(BeamEncode, attributes(term))]
 pub fn derive_beam_encode(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
@@ -704,9 +620,26 @@ pub fn derive_native_beam_encode(input: TokenStream) -> TokenStream {
         .into()
 }
 
-/// Derive `BeamDecode`: decode this type directly from a `'turn`-branded
-/// `TurnDecoder` with `FlatMapFieldCache` 1-slot IC and zero-copy borrowed
-/// `&'a str` / `&'a [u8]` support.
+/// Derive `Decode`: decode this type directly from a `'turn`-branded `TurnDecoder`.
+#[proc_macro_derive(Decode, attributes(term))]
+pub fn derive_decode(input: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(input as DeriveInput);
+    beam_codec::expand_beam_decode(input, ExpansionTarget::Component)
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
+
+#[doc(hidden)]
+#[allow(non_snake_case)]
+#[proc_macro_derive(NativeDecode, attributes(term))]
+pub fn derive_native_decode(input: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(input as DeriveInput);
+    beam_codec::expand_beam_decode(input, ExpansionTarget::NativeFacade)
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
+
+/// Derive `BeamDecode`: alias of [`Decode`].
 #[proc_macro_derive(BeamDecode, attributes(term))]
 pub fn derive_beam_decode(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
@@ -726,1282 +659,10 @@ pub fn derive_native_beam_decode(input: TokenStream) -> TokenStream {
 }
 
 // ===========================================================================
-// #[derive(Encode)]
+// #[derive(Request)] + #[reply(Type)]
 // ===========================================================================
 
-/// Derive `Encode`: encode this type into the term sink. See the crate docs for
-/// the container/field/variant `#[term(...)]` options.
-#[proc_macro_derive(Encode, attributes(term))]
-pub fn derive_encode(input: TokenStream) -> TokenStream {
-    let input = parse_macro_input!(input as DeriveInput);
-    expand_encode(input, ExpansionTarget::Component)
-        .unwrap_or_else(syn::Error::into_compile_error)
-        .into()
-}
-
-#[doc(hidden)]
-#[allow(non_snake_case)]
-#[proc_macro_derive(NativeEncode, attributes(term))]
-pub fn derive_native_encode(input: TokenStream) -> TokenStream {
-    let input = parse_macro_input!(input as DeriveInput);
-    expand_encode(input, ExpansionTarget::NativeFacade)
-        .unwrap_or_else(syn::Error::into_compile_error)
-        .into()
-}
-
-fn expand_encode(input: DeriveInput, target: ExpansionTarget) -> syn::Result<TokenStream2> {
-    validate_term_attribute_locations(&input)?;
-    let ident = &input.ident;
-    let container = parse_term_attrs(&input.attrs)?;
-    let nif_path = sdk_component_path(SdkComponent::Nif, target);
-
-    let mut generics = input.generics.clone();
-    bound_codec_fields(
-        &mut generics,
-        &input.data,
-        ident,
-        &quote!(dreamvm_nif::Encode),
-        false,
-    )?;
-    let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
-
-    if matches!(input.data, Data::Union(_)) {
-        return Err(syn::Error::new(
-            input.span(),
-            "Encode cannot be derived for unions",
-        ));
-    }
-    let selected_count = selected_encode_role_count_body(&input.data)?;
-    let selected_body = match &input.data {
-        Data::Struct(data) => selected_encode_struct_body(&container, ident, &data.fields)?,
-        Data::Enum(data) => selected_encode_enum_body(data)?,
-        Data::Union(_) => unreachable!("unions were rejected above"),
-    };
-
-    Ok(quote! {
-        const _: () = {
-            #[allow(unused_imports)]
-            use #nif_path as dreamvm_nif;
-
-
-                    impl #impl_generics dreamvm_nif::Encode for #ident #ty_generics #where_clause {
-                        fn owned_role_count(&self) -> usize {
-                            #selected_count
-                        }
-
-                        fn encode<'__dreamvm_build>(
-                            &self,
-                            __context: &mut dreamvm_nif::EncodeContext<'__dreamvm_build, '_>,
-                        ) -> ::core::result::Result<
-                            dreamvm_nif::__private::BuiltTerm<'__dreamvm_build>,
-                            dreamvm_nif::__private::RegionSetTermBuildRejection,
-                        > {
-                            #selected_body
-                        }
-                    }
-
-        };
-    })
-}
-
-fn selected_encode_role_count_body(data: &Data) -> syn::Result<TokenStream2> {
-    match data {
-        Data::Struct(data) => {
-            let counts = data.fields.iter().enumerate().map(|(index, field)| {
-                let access = match &field.ident {
-                    Some(ident) => quote!(&self.#ident),
-                    None => {
-                        let index = syn::Index::from(index);
-                        quote!(&self.#index)
-                    }
-                };
-                quote!(dreamvm_nif::Encode::owned_role_count(#access))
-            });
-            Ok(quote!(0usize #(.saturating_add(#counts))*))
-        }
-        Data::Enum(data) => {
-            let arms = data.variants.iter().map(|variant| {
-                let ident = &variant.ident;
-                match &variant.fields {
-                    Fields::Unit => quote!(Self::#ident => 0usize),
-                    Fields::Unnamed(fields) => {
-                        let bindings = (0..fields.unnamed.len())
-                            .map(|index| format_ident!("__field_{index}"))
-                            .collect::<Vec<_>>();
-                        quote! {
-                            Self::#ident(#(#bindings),*) =>
-                                0usize #(.saturating_add(
-                                    dreamvm_nif::Encode::owned_role_count(#bindings)
-                                ))*
-                        }
-                    }
-                    Fields::Named(fields) => {
-                        let bindings = fields
-                            .named
-                            .iter()
-                            .map(|field| field.ident.as_ref().expect("named field"))
-                            .collect::<Vec<_>>();
-                        quote! {
-                            Self::#ident { #(#bindings),* } =>
-                                0usize #(.saturating_add(
-                                    dreamvm_nif::Encode::owned_role_count(#bindings)
-                                ))*
-                        }
-                    }
-                }
-            });
-            Ok(quote!(match self { #(#arms),* }))
-        }
-        Data::Union(_) => Err(syn::Error::new(Span::call_site(), "union encode")),
-    }
-}
-
-fn selected_encode_struct_body(
-    container: &TermAttrs,
-    ident: &Ident,
-    fields: &Fields,
-) -> syn::Result<TokenStream2> {
-    if is_tuple_shaped(container, fields) {
-        let tag = match &container.tag {
-            Some(tag) => tag.clone(),
-            None => checked_wire_name(ident)?,
-        };
-        let values = fields.iter().enumerate().map(|(index, field)| {
-            let access = match &field.ident {
-                Some(ident) => quote!(&self.#ident),
-                None => {
-                    let index = syn::Index::from(index);
-                    quote!(&self.#index)
-                }
-            };
-            quote!(dreamvm_nif::Encode::encode(#access, __context)?)
-        });
-        Ok(quote! {
-            let __tag = {
-                static __TAG: ::std::sync::LazyLock<dreamvm_nif::__private::Atom> =
-                    ::std::sync::LazyLock::new(|| dreamvm_nif::__private::known_atom(#tag));
-                __context.atom((*__TAG).clone())?
-            };
-            let __fields = [__tag, #(#values),*];
-            __context.tuple(&__fields)
-        })
-    } else {
-        let Fields::Named(named) = fields else {
-            unreachable!("non-tuple-shaped structs always have named fields")
-        };
-        validate_unique_map_fields(&named.named)?;
-        let mut field_entries = Vec::new();
-        for field in &named.named {
-            let id = field.ident.as_ref().expect("named field");
-            let attrs = parse_term_attrs(&field.attrs)?;
-            let key = match attrs.rename {
-                Some(key) => key,
-                None => checked_wire_name(id)?,
-            };
-            field_entries.push((key, field, quote!(&self.#id)));
-        }
-        field_entries.sort_by(|left, right| left.0.cmp(&right.0));
-        let pushes = field_entries
-            .into_iter()
-            .map(|(key, field, value)| selected_map_pair_push(field, &key, value))
-            .collect::<Vec<_>>();
-        Ok(quote! {
-            let mut __pairs = ::std::vec::Vec::new();
-            #(#pushes)*
-            __context.ordered_atom_map(&__pairs)
-        })
-    }
-}
-
-/// Push one named field into an encode-side map. `value` is a reference to the
-/// field. An `Option` field omits its key when `None`: the decoder reads a
-/// present key as the inner value, so `nil` would not round-trip.
-fn selected_map_pair_push(field: &syn::Field, key: &str, value: TokenStream2) -> TokenStream2 {
-    let key_atom = quote! {
-        {
-            static __KEY: ::std::sync::LazyLock<dreamvm_nif::__private::Atom> =
-                ::std::sync::LazyLock::new(|| dreamvm_nif::__private::known_atom(#key));
-            (*__KEY).clone()
-        }
-    };
-    if option_inner(&field.ty).is_some() {
-        quote! {
-            if let ::core::option::Option::Some(__value) = #value {
-                __pairs.push((
-                    #key_atom,
-                    dreamvm_nif::Encode::encode(__value, __context)?,
-                ));
-            }
-        }
-    } else {
-        quote! {
-            __pairs.push((
-                #key_atom,
-                dreamvm_nif::Encode::encode(#value, __context)?,
-            ));
-        }
-    }
-}
-
-fn selected_encode_enum_body(data: &syn::DataEnum) -> syn::Result<TokenStream2> {
-    let mut arms = Vec::new();
-    for variant in &data.variants {
-        let ident = &variant.ident;
-        let attrs = parse_term_attrs(&variant.attrs)?;
-        let tag = match attrs.rename {
-            Some(rename) => rename,
-            None => checked_wire_name(ident)?,
-        };
-        match &variant.fields {
-            Fields::Unit => arms.push(quote! {
-                Self::#ident => {
-                    static __TAG: ::std::sync::LazyLock<dreamvm_nif::__private::Atom> =
-                        ::std::sync::LazyLock::new(|| dreamvm_nif::__private::known_atom(#tag));
-                    __context.atom((*__TAG).clone())
-                }
-            }),
-            Fields::Unnamed(fields) => {
-                let bindings = (0..fields.unnamed.len())
-                    .map(|index| format_ident!("__field_{index}"))
-                    .collect::<Vec<_>>();
-                let values = bindings
-                    .iter()
-                    .map(|binding| quote!(dreamvm_nif::Encode::encode(#binding, __context)?));
-                arms.push(quote! {
-                    Self::#ident(#(#bindings),*) => {
-                        static __TAG: ::std::sync::LazyLock<dreamvm_nif::__private::Atom> =
-                            ::std::sync::LazyLock::new(|| dreamvm_nif::__private::known_atom(#tag));
-                        let __tag = __context.atom((*__TAG).clone())?;
-                        let __fields = [__tag, #(#values),*];
-                        __context.tuple(&__fields)
-                    }
-                });
-            }
-            Fields::Named(fields) if attrs.tuple => {
-                let bindings = fields
-                    .named
-                    .iter()
-                    .map(|field| field.ident.as_ref().expect("named field"))
-                    .collect::<Vec<_>>();
-                let values = bindings
-                    .iter()
-                    .map(|binding| quote!(dreamvm_nif::Encode::encode(#binding, __context)?));
-                arms.push(quote! {
-                    Self::#ident { #(#bindings),* } => {
-                        static __TAG: ::std::sync::LazyLock<dreamvm_nif::__private::Atom> =
-                            ::std::sync::LazyLock::new(|| dreamvm_nif::__private::known_atom(#tag));
-                        let __tag = __context.atom((*__TAG).clone())?;
-                        let __fields = [__tag, #(#values),*];
-                        __context.tuple(&__fields)
-                    }
-                });
-            }
-            Fields::Named(fields) => {
-                validate_unique_map_fields(&fields.named)?;
-                let bindings = fields
-                    .named
-                    .iter()
-                    .map(|field| field.ident.as_ref().expect("named field"))
-                    .collect::<Vec<_>>();
-                let mut field_entries = Vec::new();
-                for field in &fields.named {
-                    let field_id = field.ident.as_ref().expect("named field");
-                    let field_attrs = parse_term_attrs(&field.attrs)?;
-                    let key = match field_attrs.rename {
-                        Some(rename) => rename,
-                        None => checked_wire_name(field_id)?,
-                    };
-                    field_entries.push((key, field, quote!(#field_id)));
-                }
-                field_entries.sort_by(|left, right| left.0.cmp(&right.0));
-                let pushes = field_entries
-                    .into_iter()
-                    .map(|(key, field, value)| selected_map_pair_push(field, &key, value))
-                    .collect::<Vec<_>>();
-                arms.push(quote! {
-                    Self::#ident { #(#bindings),* } => {
-                        let mut __pairs = ::std::vec::Vec::new();
-                        #(#pushes)*
-                        let __payload = __context.ordered_atom_map(&__pairs)?;
-                        static __TAG: ::std::sync::LazyLock<dreamvm_nif::__private::Atom> =
-                            ::std::sync::LazyLock::new(|| dreamvm_nif::__private::known_atom(#tag));
-                        let __tag = __context.atom((*__TAG).clone())?;
-                        __context.tuple(&[__tag, __payload])
-                    }
-                });
-            }
-        }
-    }
-    Ok(quote!(match self { #(#arms)* }))
-}
-
-// #[derive(Decode)]
-// ===========================================================================
-
-/// Derive `dreamvm_nif::Decode` for an owned Rust value.
-#[proc_macro_derive(Decode, attributes(term))]
-pub fn derive_decode(input: TokenStream) -> TokenStream {
-    let input = parse_macro_input!(input as DeriveInput);
-    expand_decode(input, ExpansionTarget::Component)
-        .unwrap_or_else(syn::Error::into_compile_error)
-        .into()
-}
-
-#[doc(hidden)]
-#[allow(non_snake_case)]
-#[proc_macro_derive(NativeDecode, attributes(term))]
-pub fn derive_native_decode(input: TokenStream) -> TokenStream {
-    let input = parse_macro_input!(input as DeriveInput);
-    expand_decode(input, ExpansionTarget::NativeFacade)
-        .unwrap_or_else(syn::Error::into_compile_error)
-        .into()
-}
-
-fn expand_decode(input: DeriveInput, target: ExpansionTarget) -> syn::Result<TokenStream2> {
-    validate_term_attribute_locations(&input)?;
-    let ident = &input.ident;
-    let container = parse_term_attrs(&input.attrs)?;
-    let nif_path = sdk_component_path(SdkComponent::Nif, target);
-    let mut generics = input.generics.clone();
-    bound_codec_fields(
-        &mut generics,
-        &input.data,
-        ident,
-        &quote!(dreamvm_nif::Decode),
-        true,
-    )?;
-    let (impl_generics, _, where_clause) = generics.split_for_impl();
-    let (_, ty_generics, _) = input.generics.split_for_impl();
-    let implementation = match &input.data {
-        Data::Struct(data) if is_tuple_shaped(&container, &data.fields) => {
-            selected_decode_tuple_struct_impl(
-                &container,
-                ident,
-                &input.vis,
-                &data.fields,
-                quote!(#impl_generics),
-                quote!(#ty_generics),
-                quote!(#where_clause),
-            )?
-        }
-        Data::Struct(data) => selected_decode_map_struct_impl(
-            ident,
-            &input.vis,
-            &data.fields,
-            quote!(#impl_generics),
-            quote!(#ty_generics),
-            quote!(#where_clause),
-            quote!(),
-        )?,
-        Data::Enum(data) => selected_decode_enum_impl(
-            data,
-            ident,
-            &input.vis,
-            quote!(#impl_generics),
-            quote!(#ty_generics),
-            quote!(#where_clause),
-        )?,
-        Data::Union(_) => {
-            return Err(syn::Error::new(
-                input.span(),
-                "Decode cannot be derived for unions",
-            ));
-        }
-    };
-    Ok(quote! {
-        const _: () = {
-            #[allow(unused_imports)]
-            use #nif_path as dreamvm_nif;
-            #implementation
-        };
-    })
-}
-
-fn rebind_selected_payload_self(tokens: TokenStream2, enclosing: &TokenStream2) -> TokenStream2 {
-    tokens
-        .into_iter()
-        .flat_map(|token| match token {
-            proc_macro2::TokenTree::Ident(ident) if ident == "Self" => enclosing.clone(),
-            proc_macro2::TokenTree::Group(group) => {
-                let mut rebound = proc_macro2::Group::new(
-                    group.delimiter(),
-                    rebind_selected_payload_self(group.stream(), enclosing),
-                );
-                rebound.set_span(group.span());
-                TokenStream2::from(proc_macro2::TokenTree::Group(rebound))
-            }
-            other => TokenStream2::from(other),
-        })
-        .collect()
-}
-
-fn selected_decode_enum_impl(
-    data: &syn::DataEnum,
-    ident: &Ident,
-    visibility: &Visibility,
-    impl_generics: TokenStream2,
-    ty_generics: TokenStream2,
-    where_clause: TokenStream2,
-) -> syn::Result<TokenStream2> {
-    validate_unique_variant_tags(&data.variants)?;
-    let state_ident = format_ident!("__DreamvmEnumDecodeStateFor{}", ident);
-    let mut payload_definitions = Vec::new();
-    let mut state_variants = Vec::new();
-    let mut atom_arms = Vec::new();
-    let mut tuple_arms = Vec::new();
-    let mut resume_arms = Vec::new();
-    let mut accepted = Vec::new();
-
-    for variant in &data.variants {
-        let variant_ident = &variant.ident;
-        let attrs = parse_term_attrs(&variant.attrs)?;
-        let tag = match attrs.rename {
-            Some(rename) => rename,
-            None => checked_wire_name(variant_ident)?,
-        };
-        accepted.push(tag.clone());
-        match &variant.fields {
-            Fields::Unit => {
-                atom_arms.push(quote! {
-                    #tag => {
-                        __cursor.consume();
-                        *__state = #state_ident::Terminal;
-                        return dreamvm_nif::DecodeProgress::Ready {
-                            value: Self::#variant_ident,
-                            work_charged: __work_charged + 1,
-                        };
-                    }
-                });
-            }
-            Fields::Unnamed(fields) => {
-                let field_types = fields
-                    .unnamed
-                    .iter()
-                    .map(|field| &field.ty)
-                    .collect::<Vec<_>>();
-                let tuple_type = quote!((#(#field_types,)*));
-                let bindings = (0..field_types.len())
-                    .map(|index| format_ident!("__field_{index}"))
-                    .collect::<Vec<_>>();
-                state_variants.push(
-                    quote!(#variant_ident(<#tuple_type as dreamvm_nif::DecodeTupleFields>::State),),
-                );
-                let expected = field_types.len() + 1;
-                tuple_arms.push(quote! {
-                    #tag => {
-                        if *__arity != #expected {
-                            return dreamvm_nif::DecodeProgress::Failed {
-                                error: dreamvm_nif::ConvError::wrong_type(
-                                    concat!("tuple tagged ", #tag),
-                                    "tuple with different arity",
-                                ),
-                                work_charged: __work_charged + 1,
-                            };
-                        }
-                        __cursor.consume();
-                        *__state = #state_ident::#variant_ident(
-                            <#tuple_type as dreamvm_nif::DecodeTupleFields>::begin_tuple_fields(),
-                        );
-                        __work_charged += 1;
-                        continue;
-                    }
-                });
-                resume_arms.push(quote! {
-                    #state_ident::#variant_ident(__child) => {
-                        return <#tuple_type as dreamvm_nif::DecodeTupleFields>::resume_tuple_fields(
-                            __child,
-                            __cursor,
-                            __work_budget - __work_charged,
-                        )
-                        .with_work_offset(__work_charged)
-                        .and_then_ready(|(#(#bindings,)*), work_charged| {
-                            dreamvm_nif::DecodeProgress::Ready {
-                                value: Self::#variant_ident(#(#bindings),*),
-                                work_charged,
-                            }
-                        })
-                    }
-                });
-            }
-            Fields::Named(fields) if attrs.tuple => {
-                let field_types = fields
-                    .named
-                    .iter()
-                    .map(|field| &field.ty)
-                    .collect::<Vec<_>>();
-                let field_names = fields
-                    .named
-                    .iter()
-                    .map(|field| field.ident.as_ref().expect("named enum field"))
-                    .collect::<Vec<_>>();
-                let bindings = (0..field_types.len())
-                    .map(|index| format_ident!("__field_{index}"))
-                    .collect::<Vec<_>>();
-                let tuple_type = quote!((#(#field_types,)*));
-                state_variants.push(
-                    quote!(#variant_ident(<#tuple_type as dreamvm_nif::DecodeTupleFields>::State),),
-                );
-                let expected = field_types.len() + 1;
-                tuple_arms.push(quote! {
-                    #tag => {
-                        if *__arity != #expected {
-                            return dreamvm_nif::DecodeProgress::Failed {
-                                error: dreamvm_nif::ConvError::wrong_type(
-                                    concat!("tuple tagged ", #tag),
-                                    "tuple with different arity",
-                                ),
-                                work_charged: __work_charged + 1,
-                            };
-                        }
-                        __cursor.consume();
-                        *__state = #state_ident::#variant_ident(
-                            <#tuple_type as dreamvm_nif::DecodeTupleFields>::begin_tuple_fields(),
-                        );
-                        __work_charged += 1;
-                        continue;
-                    }
-                });
-                resume_arms.push(quote! {
-                    #state_ident::#variant_ident(__child) => {
-                        return <#tuple_type as dreamvm_nif::DecodeTupleFields>::resume_tuple_fields(
-                            __child,
-                            __cursor,
-                            __work_budget - __work_charged,
-                        )
-                        .with_work_offset(__work_charged)
-                        .and_then_ready(|(#(#bindings,)*), work_charged| {
-                            dreamvm_nif::DecodeProgress::Ready {
-                                value: Self::#variant_ident { #(#field_names: #bindings),* },
-                                work_charged,
-                            }
-                        })
-                    }
-                });
-            }
-            Fields::Named(fields) => {
-                let payload_ident = format_ident!("__DreamvmPayload{}{}", ident, variant_ident);
-                let mut payload_fields = variant.fields.clone();
-                for field in &mut payload_fields {
-                    let ty = &field.ty;
-                    field.ty = syn::parse2(rebind_selected_payload_self(
-                        quote!(#ty),
-                        &quote!(#ident #ty_generics),
-                    ))?;
-                }
-                let field_names = fields
-                    .named
-                    .iter()
-                    .map(|field| field.ident.as_ref().expect("named enum field"))
-                    .collect::<Vec<_>>();
-                let syn::Fields::Named(payload_named) = &payload_fields else {
-                    unreachable!("named enum variant payload remains named")
-                };
-                let payload_names = payload_named
-                    .named
-                    .iter()
-                    .map(|field| field.ident.as_ref().expect("named payload field"))
-                    .collect::<Vec<_>>();
-                let field_types = payload_named
-                    .named
-                    .iter()
-                    .map(|field| &field.ty)
-                    .collect::<Vec<_>>();
-                let payload_impl = selected_decode_map_struct_impl(
-                    &payload_ident,
-                    visibility,
-                    &payload_fields,
-                    impl_generics.clone(),
-                    ty_generics.clone(),
-                    where_clause.clone(),
-                    quote!(__enum_marker: ::core::marker::PhantomData,),
-                )?;
-                payload_definitions.push(quote! {
-                    #[doc(hidden)]
-                    #visibility struct #payload_ident #impl_generics #where_clause {
-                        #(#payload_names: #field_types,)*
-                        __enum_marker: ::core::marker::PhantomData<fn() -> #ident #ty_generics>,
-                    }
-                    #payload_impl
-                });
-                let payload_tuple = quote!((#payload_ident #ty_generics,));
-                state_variants.push(quote!(#variant_ident(<#payload_tuple as dreamvm_nif::DecodeTupleFields>::State),));
-                tuple_arms.push(quote! {
-                    #tag => {
-                        if *__arity != 2 {
-                            return dreamvm_nif::DecodeProgress::Failed {
-                                error: dreamvm_nif::ConvError::wrong_type(
-                                    concat!("tuple tagged ", #tag),
-                                    "tuple with different arity",
-                                ),
-                                work_charged: __work_charged + 1,
-                            };
-                        }
-                        __cursor.consume();
-                        *__state = #state_ident::#variant_ident(
-                            <#payload_tuple as dreamvm_nif::DecodeTupleFields>::begin_tuple_fields(),
-                        );
-                        __work_charged += 1;
-                        continue;
-                    }
-                });
-                resume_arms.push(quote! {
-                    #state_ident::#variant_ident(__child) => {
-                        return <#payload_tuple as dreamvm_nif::DecodeTupleFields>::resume_tuple_fields(
-                            __child,
-                            __cursor,
-                            __work_budget - __work_charged,
-                        )
-                        .with_work_offset(__work_charged)
-                        .and_then_ready(|(__payload,), work_charged| {
-                            dreamvm_nif::DecodeProgress::Ready {
-                                value: Self::#variant_ident { #(#field_names: __payload.#field_names),* },
-                                work_charged,
-                            }
-                        })
-                    }
-                });
-            }
-        }
-    }
-
-    Ok(quote! {
-        #(#payload_definitions)*
-        #[doc(hidden)]
-        #visibility enum #state_ident #impl_generics #where_clause {
-            Start,
-            TupleTag(usize),
-            Terminal,
-            #(#state_variants)*
-        }
-
-        impl #impl_generics dreamvm_nif::Decode for #ident #ty_generics #where_clause {
-            type State = #state_ident #ty_generics;
-
-            fn begin_decode() -> Self::State { #state_ident::Start }
-
-            fn resume_decode(
-                __state: &mut Self::State,
-                __cursor: &mut dreamvm_nif::DecodeCursor,
-                __work_budget: usize,
-            ) -> dreamvm_nif::DecodeProgress<Self> {
-                let mut __work_charged = 0usize;
-                while __work_charged < __work_budget {
-                    match __state {
-                        #state_ident::Start => {
-                            let __pull = __cursor.next(false);
-                            match __pull {
-                                dreamvm_nif::DecodeCursorProgress::Value { .. } => {}
-                                dreamvm_nif::DecodeCursorProgress::Pending { work_charged } => return dreamvm_nif::DecodeProgress::Pending { work_charged: __work_charged + work_charged },
-                                dreamvm_nif::DecodeCursorProgress::NeedCapacity { work_charged, required } => return dreamvm_nif::DecodeProgress::NeedCursorCapacity { work_charged: __work_charged + work_charged, required },
-                                dreamvm_nif::DecodeCursorProgress::Failed { rejection, work_charged } => return dreamvm_nif::DecodeProgress::Rejected { rejection, work_charged: __work_charged + work_charged },
-                                dreamvm_nif::DecodeCursorProgress::Ready { work_charged } => return dreamvm_nif::DecodeProgress::Rejected { rejection: dreamvm_nif::OwnedDecodeRejection::Projection, work_charged: __work_charged + work_charged },
-                            }
-                            let __event = __cursor.current().expect("enum root event").event();
-                            match __event {
-                                dreamvm_nif::DecodeEvent::Atom(__tag) => {
-                                    let __tag_name = __tag.as_str().to_owned();
-                                    match __tag_name.as_str() {
-                                    #(#atom_arms)*
-                                    _ => {
-                                        __cursor.consume();
-                                        return dreamvm_nif::DecodeProgress::Failed {
-                                            error: dreamvm_nif::ConvError::wrong_type(
-                                                concat!("one of variants: ", #(#accepted, ", ",)*),
-                                                "unknown variant",
-                                            ),
-                                            work_charged: __work_charged + 1,
-                                        };
-                                    }
-                                    }
-                                }
-                                dreamvm_nif::DecodeEvent::BeginTuple { arity } => {
-                                    let __arity = *arity;
-                                    __cursor.consume();
-                                    *__state = #state_ident::TupleTag(__arity);
-                                    __work_charged += 1;
-                                }
-                                other => {
-                                    let __observed = match other {
-                                        dreamvm_nif::DecodeEvent::Resource => "resource",
-                                        dreamvm_nif::DecodeEvent::Small(_) => "integer",
-                                        dreamvm_nif::DecodeEvent::Nil => "nil",
-                                        dreamvm_nif::DecodeEvent::Float(_) => "float",
-                                        dreamvm_nif::DecodeEvent::BeginBinary { .. } => "binary",
-                                        dreamvm_nif::DecodeEvent::BeginCons => "list",
-                                        dreamvm_nif::DecodeEvent::BeginMap { .. } => "map",
-                                        dreamvm_nif::DecodeEvent::BeginFun(_) => "fun",
-                                        dreamvm_nif::DecodeEvent::Pid(_) => "pid",
-                                        dreamvm_nif::DecodeEvent::Port(_) => "port",
-                                        dreamvm_nif::DecodeEvent::Reference(_) => "reference",
-                                        _ => "other term",
-                                    };
-                                    __cursor.consume();
-                                    return dreamvm_nif::DecodeProgress::Failed {
-                                        error: dreamvm_nif::ConvError::wrong_type("enum atom or tagged tuple", __observed),
-                                        work_charged: __work_charged + 1,
-                                    };
-                                }
-                            }
-                        }
-                        #state_ident::TupleTag(__arity) => {
-                            let __pull = __cursor.next(false);
-                            match __pull {
-                                dreamvm_nif::DecodeCursorProgress::Value { .. } => {}
-                                dreamvm_nif::DecodeCursorProgress::Pending { work_charged } => return dreamvm_nif::DecodeProgress::Pending { work_charged: __work_charged + work_charged },
-                                dreamvm_nif::DecodeCursorProgress::NeedCapacity { work_charged, required } => return dreamvm_nif::DecodeProgress::NeedCursorCapacity { work_charged: __work_charged + work_charged, required },
-                                dreamvm_nif::DecodeCursorProgress::Failed { rejection, work_charged } => return dreamvm_nif::DecodeProgress::Rejected { rejection, work_charged: __work_charged + work_charged },
-                                dreamvm_nif::DecodeCursorProgress::Ready { work_charged } => return dreamvm_nif::DecodeProgress::Rejected { rejection: dreamvm_nif::OwnedDecodeRejection::Projection, work_charged: __work_charged + work_charged },
-                            }
-                            let __event = __cursor.current().expect("enum tag event").event();
-                            let dreamvm_nif::DecodeEvent::Atom(__tag) = __event else {
-                                __cursor.consume();
-                                return dreamvm_nif::DecodeProgress::Failed {
-                                    error: dreamvm_nif::ConvError::wrong_type("enum tuple atom tag", "non-atom tag"),
-                                    work_charged: __work_charged + 1,
-                                };
-                            };
-                            let __tag_name = __tag.as_str().to_owned();
-                            match __tag_name.as_str() {
-                                #(#tuple_arms)*
-                                _ => {
-                                    __cursor.consume();
-                                    return dreamvm_nif::DecodeProgress::Failed {
-                                        error: dreamvm_nif::ConvError::wrong_type(
-                                            concat!("one of variants: ", #(#accepted, ", ",)*),
-                                            "unknown tuple tag",
-                                        ),
-                                        work_charged: __work_charged + 1,
-                                    };
-                                }
-                            }
-                        }
-                        #(#resume_arms)*
-                        #state_ident::Terminal => return dreamvm_nif::DecodeProgress::Pending { work_charged: __work_charged },
-                    }
-                }
-                dreamvm_nif::DecodeProgress::Pending { work_charged: __work_charged }
-            }
-        }
-    })
-}
-
-fn selected_decode_tuple_struct_impl(
-    container: &TermAttrs,
-    ident: &Ident,
-    visibility: &Visibility,
-    fields: &Fields,
-    impl_generics: TokenStream2,
-    ty_generics: TokenStream2,
-    where_clause: TokenStream2,
-) -> syn::Result<TokenStream2> {
-    let tag = match &container.tag {
-        Some(tag) => tag.clone(),
-        None => checked_wire_name(ident)?,
-    };
-    let state_ident = format_ident!(
-        "__DreamvmTupleStructDecodeStateFor{}",
-        ident.to_string().trim_start_matches('_'),
-    );
-    let field_types = fields.iter().map(|field| &field.ty).collect::<Vec<_>>();
-    let tuple_type =
-        rebind_selected_payload_self(quote!((#(#field_types,)*)), &quote!(#ident #ty_generics));
-    let expected_arity = field_types.len() + 1;
-    let value_bindings = (0..fields.len())
-        .map(|index| format_ident!("__value_{index}"))
-        .collect::<Vec<_>>();
-    let constructor = match fields {
-        Fields::Named(named) => {
-            let fields = named
-                .named
-                .iter()
-                .zip(&value_bindings)
-                .map(|(field, value)| {
-                    let name = field.ident.as_ref().expect("named field");
-                    quote!(#name: #value)
-                });
-            quote!(Self { #(#fields),* })
-        }
-        Fields::Unnamed(_) => quote!(Self(#(#value_bindings),*)),
-        Fields::Unit => quote!(Self),
-    };
-    Ok(quote! {
-        #[doc(hidden)]
-        #visibility enum #state_ident #impl_generics #where_clause {
-            Start,
-            TupleTag(usize),
-            Payload(<#tuple_type as dreamvm_nif::DecodeTupleFields>::State),
-        }
-
-        impl #impl_generics dreamvm_nif::Decode for #ident #ty_generics #where_clause {
-            type State = #state_ident #ty_generics;
-
-            fn begin_decode() -> Self::State {
-                #state_ident::Start
-            }
-
-            fn resume_decode(
-                __state: &mut Self::State,
-                __cursor: &mut dreamvm_nif::DecodeCursor,
-                __work_budget: usize,
-            ) -> dreamvm_nif::DecodeProgress<Self> {
-                let mut __work_charged = 0usize;
-                while __work_charged < __work_budget {
-                    match __state {
-                        #state_ident::Start => {
-                            match __cursor.next(false) {
-                                dreamvm_nif::DecodeCursorProgress::Value { .. } => {}
-                                dreamvm_nif::DecodeCursorProgress::Pending { work_charged } => {
-                                    return dreamvm_nif::DecodeProgress::Pending {
-                                        work_charged: __work_charged + work_charged,
-                                    };
-                                }
-                                dreamvm_nif::DecodeCursorProgress::NeedCapacity {
-                                    work_charged,
-                                    required,
-                                } => {
-                                    return dreamvm_nif::DecodeProgress::NeedCursorCapacity {
-                                        work_charged: __work_charged + work_charged,
-                                        required,
-                                    };
-                                }
-                                dreamvm_nif::DecodeCursorProgress::Failed {
-                                    rejection,
-                                    work_charged,
-                                } => {
-                                    return dreamvm_nif::DecodeProgress::Rejected {
-                                        rejection,
-                                        work_charged: __work_charged + work_charged,
-                                    };
-                                }
-                                dreamvm_nif::DecodeCursorProgress::Ready { work_charged } => {
-                                    return dreamvm_nif::DecodeProgress::Rejected {
-                                        rejection: dreamvm_nif::OwnedDecodeRejection::Projection,
-                                        work_charged: __work_charged + work_charged,
-                                    };
-                                }
-                            }
-                            let __event = __cursor.current().expect("tuple struct root event").event();
-                            match __event {
-                                dreamvm_nif::DecodeEvent::BeginTuple { arity } => {
-                                    let __arity = *arity;
-                                    __cursor.consume();
-                                    *__state = #state_ident::TupleTag(__arity);
-                                    __work_charged += 1;
-                                }
-                                other => {
-                                    let __observed = match other {
-                                        dreamvm_nif::DecodeEvent::Resource => "resource",
-                                        dreamvm_nif::DecodeEvent::Small(_) => "integer",
-                                        dreamvm_nif::DecodeEvent::Nil => "nil",
-                                        dreamvm_nif::DecodeEvent::Float(_) => "float",
-                                        dreamvm_nif::DecodeEvent::BeginBinary { .. } => "binary",
-                                        dreamvm_nif::DecodeEvent::BeginCons => "list",
-                                        dreamvm_nif::DecodeEvent::BeginMap { .. } => "map",
-                                        dreamvm_nif::DecodeEvent::BeginFun(_) => "fun",
-                                        dreamvm_nif::DecodeEvent::Atom(_) => "atom",
-                                        dreamvm_nif::DecodeEvent::Pid(_) => "pid",
-                                        dreamvm_nif::DecodeEvent::Port(_) => "port",
-                                        dreamvm_nif::DecodeEvent::Reference(_) => "reference",
-                                        _ => "other term",
-                                    };
-                                    __cursor.consume();
-                                    return dreamvm_nif::DecodeProgress::Failed {
-                                        error: dreamvm_nif::ConvError::wrong_type(
-                                            concat!("tuple tagged ", #tag),
-                                            __observed,
-                                        ),
-                                        work_charged: __work_charged + 1,
-                                    };
-                                }
-                            }
-                        }
-                        #state_ident::TupleTag(__arity) => {
-                            if *__arity != #expected_arity {
-                                return dreamvm_nif::DecodeProgress::Failed {
-                                    error: dreamvm_nif::ConvError::wrong_type(
-                                        concat!("tuple tagged ", #tag),
-                                        "tuple with different arity",
-                                    ),
-                                    work_charged: __work_charged,
-                                };
-                            }
-                            match __cursor.next(false) {
-                                dreamvm_nif::DecodeCursorProgress::Value { .. } => {}
-                                dreamvm_nif::DecodeCursorProgress::Pending { work_charged } => {
-                                    return dreamvm_nif::DecodeProgress::Pending {
-                                        work_charged: __work_charged + work_charged,
-                                    };
-                                }
-                                dreamvm_nif::DecodeCursorProgress::NeedCapacity {
-                                    work_charged,
-                                    required,
-                                } => {
-                                    return dreamvm_nif::DecodeProgress::NeedCursorCapacity {
-                                        work_charged: __work_charged + work_charged,
-                                        required,
-                                    };
-                                }
-                                dreamvm_nif::DecodeCursorProgress::Failed {
-                                    rejection,
-                                    work_charged,
-                                } => {
-                                    return dreamvm_nif::DecodeProgress::Rejected {
-                                        rejection,
-                                        work_charged: __work_charged + work_charged,
-                                    };
-                                }
-                                dreamvm_nif::DecodeCursorProgress::Ready { work_charged } => {
-                                    return dreamvm_nif::DecodeProgress::Rejected {
-                                        rejection: dreamvm_nif::OwnedDecodeRejection::Projection,
-                                        work_charged: __work_charged + work_charged,
-                                    };
-                                }
-                            }
-                            let __event = __cursor.current().expect("tuple struct tag event").event();
-                            let dreamvm_nif::DecodeEvent::Atom(__tag) = __event else {
-                                __cursor.consume();
-                                return dreamvm_nif::DecodeProgress::Failed {
-                                    error: dreamvm_nif::ConvError::wrong_type(
-                                        "tuple atom tag",
-                                        "non-atom tag",
-                                    ),
-                                    work_charged: __work_charged + 1,
-                                };
-                            };
-                            if __tag.as_str() != #tag {
-                                __cursor.consume();
-                                return dreamvm_nif::DecodeProgress::Failed {
-                                    error: dreamvm_nif::ConvError::wrong_type(
-                                        concat!("tuple tagged ", #tag),
-                                        "different tuple tag",
-                                    ),
-                                    work_charged: __work_charged + 1,
-                                };
-                            }
-                            __cursor.consume();
-                            *__state = #state_ident::Payload(
-                                <#tuple_type as dreamvm_nif::DecodeTupleFields>::begin_tuple_fields(),
-                            );
-                            __work_charged += 1;
-                        }
-                        #state_ident::Payload(__payload) => {
-                            return <#tuple_type as dreamvm_nif::DecodeTupleFields>::resume_tuple_fields(
-                                __payload,
-                                __cursor,
-                                __work_budget - __work_charged,
-                            )
-                            .with_work_offset(__work_charged)
-                            .and_then_ready(|(#(#value_bindings,)*), work_charged| {
-                                dreamvm_nif::DecodeProgress::Ready {
-                                    value: #constructor,
-                                    work_charged,
-                                }
-                            });
-                        }
-                    }
-                }
-                dreamvm_nif::DecodeProgress::Pending {
-                    work_charged: __work_charged,
-                }
-            }
-        }
-    })
-}
-
-fn selected_decode_map_struct_impl(
-    ident: &Ident,
-    visibility: &Visibility,
-    fields: &Fields,
-    impl_generics: TokenStream2,
-    ty_generics: TokenStream2,
-    where_clause: TokenStream2,
-    extra_value_fields: TokenStream2,
-) -> syn::Result<TokenStream2> {
-    let Fields::Named(named) = fields else {
-        unreachable!("map-shaped structs always have named fields")
-    };
-    validate_unique_map_fields(&named.named)?;
-    let state_ident = format_ident!(
-        "__DreamvmMapDecodeStateFor{}",
-        ident.to_string().trim_start_matches('_'),
-    );
-    let field_count = named.named.len();
-    let mut wire_names = Vec::new();
-    let mut field_types = Vec::new();
-    let mut field_idents = Vec::new();
-    let mut field_steps = Vec::new();
-    let mut missing_steps = Vec::new();
-
-    for (index, field) in named.named.iter().enumerate() {
-        let tuple_index = syn::Index::from(index);
-        let field_ident = field.ident.as_ref().expect("named field");
-        let attrs = parse_term_attrs(&field.attrs)?;
-        let wire_name = match attrs.rename {
-            Some(rename) => rename,
-            None => checked_wire_name(field_ident)?,
-        };
-        let optional = option_inner(&field.ty).is_some();
-        let field_ty = field.ty.clone();
-        wire_names.push(wire_name.clone());
-        field_types.push(field_ty.clone());
-        field_idents.push(field_ident.clone());
-
-        if optional {
-            missing_steps.push(quote! {
-                if __state.values.#tuple_index.is_none() {
-                    __state.values.#tuple_index = ::core::option::Option::Some(
-                        ::core::option::Option::None,
-                    );
-                }
-            });
-        } else if attrs.default {
-            missing_steps.push(quote! {
-                if __state.values.#tuple_index.is_none() {
-                    __state.values.#tuple_index = ::core::option::Option::Some(
-                        ::core::default::Default::default(),
-                    );
-                }
-            });
-        } else {
-            missing_steps.push(quote! {
-                if __state.values.#tuple_index.is_none() {
-                    return dreamvm_nif::DecodeProgress::Failed {
-                        error: dreamvm_nif::ConvError::wrong_type(
-                            concat!("map field ", #wire_name),
-                            "missing key",
-                        ),
-                        work_charged: __work_charged,
-                    };
-                }
-            });
-        }
-
-        field_steps.push(quote! {
-            if __state.active == ::core::option::Option::Some(#index) {
-                if __state.states.#tuple_index.is_none() {
-                    __state.states.#tuple_index = ::core::option::Option::Some(
-                        <#field_ty as dreamvm_nif::Decode>::begin_decode(),
-                    );
-                }
-                let __remaining = __work_budget - __work_charged;
-                match <#field_ty as dreamvm_nif::Decode>::resume_decode(
-                    __state.states.#tuple_index.as_mut().expect("selected map field state"),
-                    __cursor,
-                    __remaining,
-                )
-                .into_ready_or::<Self>(__work_charged)
-                {
-                    ::core::result::Result::Ok((value, work_charged)) => {
-                        __work_charged = work_charged;
-                        __state.values.#tuple_index = ::core::option::Option::Some(value);
-                        __state.states.#tuple_index = ::core::option::Option::None;
-                        __state.active = ::core::option::Option::None;
-                        __state.map.finish_value();
-                        continue;
-                    }
-                    ::core::result::Result::Err(progress) => return progress,
-                }
-            }
-        });
-    }
-
-    let scan_arms = wire_names
-        .iter()
-        .enumerate()
-        .map(|(index, wire_name)| quote!(#wire_name => ::core::option::Option::Some(#index),));
-    let value_fields = field_idents.iter().enumerate().map(|(index, field_ident)| {
-        let tuple_index = syn::Index::from(index);
-        quote!(#field_ident: __state.values.#tuple_index.take().expect("decoded map field"))
-    });
-    let state_tuple = if field_count == 0 {
-        quote!(())
-    } else {
-        quote!((#(::core::option::Option<<#field_types as dreamvm_nif::Decode>::State>,)*))
-    };
-    let value_tuple = if field_count == 0 {
-        quote!(())
-    } else {
-        quote!((#(::core::option::Option<#field_types>,)*))
-    };
-    let state_init = if field_count == 0 {
-        quote!(())
-    } else {
-        quote!((#(::core::option::Option::<
-            <#field_types as dreamvm_nif::Decode>::State
-        >::None,)*))
-    };
-    let value_init = if field_count == 0 {
-        quote!(())
-    } else {
-        quote!((#(::core::option::Option::<#field_types>::None,)*))
-    };
-
-    Ok(quote! {
-        #[doc(hidden)]
-        #visibility struct #state_ident #impl_generics #where_clause {
-            marker: ::core::marker::PhantomData<fn() -> #ident #ty_generics>,
-            map: dreamvm_nif::DecodeMapFieldCursor,
-            active: ::core::option::Option<usize>,
-            skip: ::core::option::Option<dreamvm_nif::DecodeSkipState>,
-            seen: [bool; #field_count],
-            states: #state_tuple,
-            values: #value_tuple,
-        }
-
-        impl #impl_generics dreamvm_nif::Decode for #ident #ty_generics #where_clause {
-            type State = #state_ident #ty_generics;
-
-            fn begin_decode() -> Self::State {
-                #state_ident {
-                    marker: ::core::marker::PhantomData,
-                    map: dreamvm_nif::DecodeMapFieldCursor::default(),
-                    active: ::core::option::Option::None,
-                    skip: ::core::option::Option::None,
-                    seen: [false; #field_count],
-                    states: #state_init,
-                    values: #value_init,
-                }
-            }
-
-            fn resume_decode(
-                __state: &mut Self::State,
-                __cursor: &mut dreamvm_nif::DecodeCursor,
-                __work_budget: usize,
-            ) -> dreamvm_nif::DecodeProgress<Self> {
-                let mut __work_charged = 0usize;
-                while __work_charged < __work_budget {
-                    #(#field_steps)*
-
-                    if __state.active == ::core::option::Option::Some(#field_count) {
-                        if __state.skip.is_none() {
-                            __state.skip = ::core::option::Option::Some(
-                                dreamvm_nif::DecodeSkipState::default(),
-                            );
-                        }
-                        match __cursor.skip_value(
-                            __state.skip.as_mut().expect("unknown map value skip state"),
-                            __work_budget - __work_charged,
-                        ) {
-                            dreamvm_nif::DecodeCursorProgress::Ready { work_charged } => {
-                                __work_charged += work_charged;
-                                __state.skip = ::core::option::Option::None;
-                                __state.active = ::core::option::Option::None;
-                                __state.map.finish_value();
-                                continue;
-                            }
-                            dreamvm_nif::DecodeCursorProgress::Pending { work_charged } => {
-                                return dreamvm_nif::DecodeProgress::Pending {
-                                    work_charged: __work_charged + work_charged,
-                                };
-                            }
-                            dreamvm_nif::DecodeCursorProgress::NeedCapacity { work_charged, required } => {
-                                return dreamvm_nif::DecodeProgress::NeedCursorCapacity {
-                                    work_charged: __work_charged + work_charged,
-                                    required,
-                                };
-                            }
-                            dreamvm_nif::DecodeCursorProgress::Failed { rejection, work_charged } => {
-                                return dreamvm_nif::DecodeProgress::Rejected {
-                                    rejection,
-                                    work_charged: __work_charged + work_charged,
-                                };
-                            }
-                            dreamvm_nif::DecodeCursorProgress::Value { .. } => unreachable!("skip consumes its value"),
-                        }
-                    }
-
-                    match __state.map.next_key(
-                        __cursor,
-                        __work_budget - __work_charged,
-                    ) {
-                        dreamvm_nif::DecodeMapFieldProgress::Key { atom, work_charged } => {
-                            __work_charged += work_charged;
-                            let __field = match atom.as_str() {
-                                #(#scan_arms)*
-                                _ => ::core::option::Option::None,
-                            };
-                            match __field {
-                                ::core::option::Option::None => {
-                                    __state.active = ::core::option::Option::Some(#field_count);
-                                }
-                                ::core::option::Option::Some(__index) => {
-                                    if __state.seen[__index] {
-                                        __state.active = ::core::option::Option::Some(#field_count + 1);
-                                    } else {
-                                        __state.seen[__index] = true;
-                                        __state.active = ::core::option::Option::Some(__index);
-                                    }
-                                }
-                            }
-                            if __state.active == ::core::option::Option::Some(#field_count + 1) {
-                                return dreamvm_nif::DecodeProgress::Failed {
-                                    error: dreamvm_nif::ConvError::wrong_type(
-                                        "unique map keys",
-                                        "duplicate field key",
-                                    ),
-                                    work_charged: __work_charged,
-                                };
-                            }
-                        }
-                        dreamvm_nif::DecodeMapFieldProgress::Ready { work_charged } => {
-                            __work_charged += work_charged;
-                            #(#missing_steps)*
-                            return dreamvm_nif::DecodeProgress::Ready {
-                                value: Self { #(#value_fields,)* #extra_value_fields },
-                                work_charged: __work_charged,
-                            };
-                        }
-                        dreamvm_nif::DecodeMapFieldProgress::Pending { work_charged } => {
-                            return dreamvm_nif::DecodeProgress::Pending {
-                                work_charged: __work_charged + work_charged,
-                            };
-                        }
-                        dreamvm_nif::DecodeMapFieldProgress::NeedCapacity { work_charged, required } => {
-                            return dreamvm_nif::DecodeProgress::NeedCursorCapacity {
-                                work_charged: __work_charged + work_charged,
-                                required,
-                            };
-                        }
-                        dreamvm_nif::DecodeMapFieldProgress::Failed { error, work_charged } => {
-                            return dreamvm_nif::DecodeProgress::Failed {
-                                error,
-                                work_charged: __work_charged + work_charged,
-                            };
-                        }
-                        dreamvm_nif::DecodeMapFieldProgress::Rejected { rejection, work_charged } => {
-                            return dreamvm_nif::DecodeProgress::Rejected {
-                                rejection,
-                                work_charged: __work_charged + work_charged,
-                            };
-                        }
-                    }
-                }
-                dreamvm_nif::DecodeProgress::Pending {
-                    work_charged: __work_charged,
-                }
-            }
-        }
-    })
-}
-
-// #[derive(Request)] + #[reply(Type)] -- the typed-request marker.
-// ===========================================================================
-
-/// Derive `dreamvm_messaging::Request`: mark a type as a typed synchronous
-/// request whose reply is the `#[reply(Type)]` type.
-///
-/// ```ignore
-/// #[derive(Encode)]
-/// #[reply(Pong)]
-/// struct Ping { seq: u32 }
-/// // expands to: impl Request for Ping { type Reply = Pong; }
-/// ```
-///
-/// `Request` itself requires `Self: Encode` and `Reply: Encode + Decode`; those
-/// bounds are the author's own derives, and this macro only writes the
-/// associated-type binding. Generated code resolves through `dreamvm-native`
-/// when the derive comes from the SDK facade, or through `dreamvm-messaging`
-/// for callers using the component crate directly.
+/// Derive `Request`: associate a typed synchronous request with its `#[reply(Type)]`.
 #[proc_macro_derive(Request, attributes(reply))]
 pub fn derive_request(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
@@ -2024,7 +685,6 @@ fn expand_request(input: DeriveInput, target: ExpansionTarget) -> syn::Result<To
     let ident = &input.ident;
     let messaging_path = sdk_component_path(SdkComponent::Messaging, target);
 
-    // Exactly one `#[reply(Type)]` names the associated reply type.
     let mut reply_ty: Option<Type> = None;
     for attr in &input.attrs {
         if !attr.path().is_ident("reply") {
@@ -2050,9 +710,9 @@ fn expand_request(input: DeriveInput, target: ExpansionTarget) -> syn::Result<To
     Ok(quote! {
         const _: () = {
             #[allow(unused_imports)]
-            use #messaging_path as dreamvm_messaging;
+            use #messaging_path as __dreamvm_request_mod;
 
-            impl #impl_generics dreamvm_messaging::Request for #ident #ty_generics #where_clause {
+            impl #impl_generics __dreamvm_request_mod::Request for #ident #ty_generics #where_clause {
                 type Reply = #reply_ty;
             }
         };
@@ -2063,28 +723,7 @@ fn expand_request(input: DeriveInput, target: ExpansionTarget) -> syn::Result<To
 // #[resource] / #[resource(name = "...")]
 // ===========================================================================
 
-/// `#[resource]` / `#[resource(name = "...")]`: mark a type as a NIF resource
-/// so it is counted by `dreamvm:resource_info`.
-///
-/// Generates the [`NifResource`] impl (the reported name, defaulting to the
-/// canonical snake case of the type ident; override with `name = "..."`, plus a
-/// private host-process-wide, per-type live-instance counter) and submits a
-/// `ResourceTypeInfo` so the type shows up in `dreamvm:resource_info/0` even at
-/// zero live instances. It does **not** touch the type definition and does
-/// **not** generate owner-down behaviour: a resource that must clean up when
-/// its owner exits implements the separate [`OnOwnerDown`] trait by hand (its
-/// body is application logic, not boilerplate), captures a `ResourceOwner` in
-/// its native call, and passes that capability to `Resource::new_owned`.
-///
-/// The resource name is an observability label, not Rust type identity. If
-/// separately linked types use the same label, `dreamvm:resource_info` adds
-/// their counts.
-///
-/// Generated code resolves through `dreamvm-native` when the attribute comes
-/// from the SDK facade and through `dreamvm-nif` for component-crate users.
-///
-/// [`NifResource`]: ../dreamvm_resources/trait.NifResource.html
-/// [`OnOwnerDown`]: ../dreamvm_resources/trait.OnOwnerDown.html
+/// Mark a concrete Rust type as a counted NIF resource (`dreamvm:resource_info`).
 #[proc_macro_attribute]
 pub fn resource(attr: TokenStream, item: TokenStream) -> TokenStream {
     let input = parse_macro_input!(item as DeriveInput);
@@ -2111,9 +750,6 @@ fn expand_resource(
 ) -> syn::Result<proc_macro2::TokenStream> {
     let ident = &input.ident;
 
-    // `#[resource]` types are opaque owned state -- generics would make the
-    // per-type static counter ill-defined (which monomorphization owns it?), so
-    // reject them with a clear message rather than emitting broken code.
     if !input.generics.params.is_empty() {
         return Err(syn::Error::new(
             input.generics.span(),
@@ -2121,7 +757,6 @@ fn expand_resource(
         ));
     }
 
-    // Parse the optional `name = "..."`; otherwise use the canonical inferred name.
     let mut name: Option<String> = None;
     if !args.is_empty() {
         let parser = syn::meta::parser(|meta| {
@@ -2141,7 +776,6 @@ fn expand_resource(
     let resources_path = sdk_component_path(SdkComponent::Resources, target);
 
     Ok(quote! {
-        // Re-emit the type unchanged.
         #input
 
         const _: () = {
@@ -2170,24 +804,9 @@ fn expand_resource(
 }
 
 // ===========================================================================
-// #[beam_module("Elixir.Mod")] + isolated or process-owned imports
+// #[beam_module("Elixir.Mod")] + #[import] / #[import(process)]
 // ===========================================================================
-//
-// Turns a body-less Rust module of signatures into typed calls into a BEAM
-// MFA (`docs/reference/rust-sdk/imports.md`):
-//
-// - Imports ALWAYS return `Result<T, ImportError>`. The declared return type is
-//   the BEAM function's success value; a Rust `Result<T, E>` declaration is
-//   rejected because there is no universal BEAM business-error wire shape.
-// - Module and function visibility are preserved. Documentation attributes are
-//   copied to the generated module and wrappers; implementation registrations
-//   stay private.
-// - The body is extern-style items (body-less `fn` declarations), so it parses
-//   via `ForeignItemFn` (the foreign-item machinery), not as a normal module.
-// - Explicit process imports use exclusive original-process contexts; plain
-//   imports use isolated evaluation. Inline imports are unavailable.
 
-/// The attribute-macro input: `[pub] mod NAME { <ForeignItemFn>* }`.
 struct BeamModule {
     attrs: Vec<syn::Attribute>,
     vis: Visibility,
@@ -2259,9 +878,6 @@ fn validate_module_string(lit: &LitStr) -> syn::Result<()> {
     }
 }
 
-/// An Elixir module (`Elixir.Foo.Bar`, each segment upper-initial) or a
-/// lowercase Erlang atom (`my_mod`, `a@b`). The atoms are minted host-side, so a
-/// malformed name is caught at compile time, not at the first call.
 fn is_valid_module(s: &str) -> bool {
     if s.is_empty() || s.contains(char::is_whitespace) {
         return false;
@@ -2281,7 +897,6 @@ fn is_valid_module(s: &str) -> bool {
         && cs.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '@')
 }
 
-/// Parse isolated or process-owned imports.
 fn parse_import_attr(attr: &syn::Attribute) -> syn::Result<bool> {
     let mut process = false;
     if matches!(attr.meta, syn::Meta::Path(_)) {
@@ -2338,10 +953,6 @@ fn reject_ambiguous_byte_list(ty: &Type, boundary: &str, direction: &str) -> syn
     Ok(())
 }
 
-/// Return the imported function's success type. A declared `Result<T, E>` is
-/// ambiguous at the BEAM boundary: `{:ok, value}` / `{:error, reason}` is a
-/// convention, not a VM-wide contract, so callers must model such replies as a
-/// concrete decodable enum instead.
 fn import_return_type(ret: &ReturnType) -> syn::Result<TokenStream2> {
     match ret {
         ReturnType::Default => Ok(quote!(())),
@@ -2364,19 +975,6 @@ fn import_return_type(ret: &ReturnType) -> syn::Result<TokenStream2> {
 }
 
 /// Generate typed Rust calls for a BEAM module.
-///
-/// Each plain `#[import]` declaration generates an asynchronous function with
-/// the declared name, a `<name>_blocking` function, and a `<name>_fiber`
-/// function. All three take a timeout and run on an isolated BEAM process
-/// through their respective host context.
-/// `#[import(process)]` generates an async function for an exclusive Async or
-/// service initialization context and a `_blocking` function for Thread. It
-/// seals arguments before returning a future and runs under the original PID,
-/// without a timeout argument. `#[import(inline)]` is unavailable.
-/// Every generated function returns `Result<DeclaredType, ImportError>`.
-///
-/// The macro also registers every declared MFA for boot and reload validation.
-/// Module and function visibility are preserved, along with rustdoc comments.
 #[proc_macro_attribute]
 pub fn beam_module(attr: TokenStream, item: TokenStream) -> TokenStream {
     let lit = parse_macro_input!(attr as LitStr);
@@ -2396,8 +994,6 @@ pub fn native_beam_module(attr: TokenStream, item: TokenStream) -> TokenStream {
         .into()
 }
 
-// Generated sources retire before the returned future captures only the sealed
-// recipe. This preserves borrowed non-Send inputs and a Send execution future.
 fn process_import_wrapper(
     function: &ForeignItemFn,
     registration: &Ident,
@@ -2427,108 +1023,76 @@ fn process_import_wrapper(
         .collect();
     let declarations: Vec<_> = arguments.iter().map(|arg| quote!(#arg)).collect();
     let patterns: Vec<_> = arguments.iter().map(|arg| &arg.pat).collect();
-    let types: Vec<_> = (0..arguments.len())
-        .map(|index| format_ident!("__A{index}"))
+    let encode_steps: Vec<_> = patterns
+        .iter()
+        .map(|pat| {
+            quote! {
+                dreamvm_nif::imports::ImportArgumentEncoder::encode_import_arg(&*host, &#pat)?
+            }
+        })
         .collect();
-    let fields: Vec<_> = (0..arguments.len())
-        .map(|index| format_ident!("argument_{index}"))
-        .collect();
-    let count = arguments.len();
-    let owner = format_ident!("__ProcessArguments_{}", name.unraw());
-    let generics = if types.is_empty() {
-        quote!()
-    } else {
-        quote!(<#(#types),*>)
-    };
-    let encode_generics = if types.is_empty() {
-        quote!()
-    } else {
-        quote!(<#(#types: dreamvm_nif::Encode),*>)
-    };
-    let construct = quote!(#owner { #(#fields: Some(#patterns)),* });
+    let drop_steps: Vec<_> = patterns.iter().map(|pat| quote!(drop(#pat);)).collect();
+
     quote! {
-        // Retain the exact Rust spelling to avoid generated-name collisions.
-        #[allow(non_camel_case_types)]
-        struct #owner #generics { #(#fields: Option<#types>),* }
-
-        impl #encode_generics dreamvm_nif::Encode for #owner #generics {
-            fn owned_role_count(&self) -> usize {
-                0usize #(.saturating_add(dreamvm_nif::Encode::owned_role_count(
-                    self.#fields.as_ref().expect("one original import argument")
-                )))*
-            }
-            fn encode<'__build>(
-                &self,
-                context: &mut dreamvm_nif::EncodeContext<'__build, '_>,
-            ) -> Result<dreamvm_nif::__private::BuiltTerm<'__build>, dreamvm_nif::__private::RegionSetTermBuildRejection> {
-                let values: [dreamvm_nif::__private::BuiltTerm<'__build>; #count] = [#(dreamvm_nif::Encode::encode(
-                    self.#fields.as_ref().expect("one original import argument"), context
-                )?),*];
-                let mut tail = context.nil()?;
-                for value in values.into_iter().rev() { tail = context.cons(value, tail)?; }
-                Ok(tail)
-            }
-        }
-        impl #encode_generics dreamvm_nif::imports::ProcessImportArguments for #owner #generics {
-            fn retire(mut self) -> ::std::thread::Result<()> {
-                let retirements: [::std::thread::Result<()>; #count] = [#(
-                    ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| drop(self.#fields.take())))
-                ),*];
-                let mut incident = None;
-                for retirement in retirements {
-                    if let Err(later) = retirement {
-                        if incident.is_none() { incident = Some(later); }
-                        else { dreamvm_nif::imports::retire_process_import_value(later); }
-                    }
-                }
-                match incident { Some(incident) => Err(incident), None => Ok(()) }
-            }
-        }
-        impl #generics Drop for #owner #generics {
-            fn drop(&mut self) {
-                #(dreamvm_nif::imports::retire_process_import_value(self.#fields.take());)*
-            }
-        }
-
-        #[doc = "Prepare this typed call during a serialized callback. The returned owner retains no callback borrow and can enter its existing Apply action."]
+        #[doc = "Prepare this typed call during a serialized callback without retaining any callback borrow."]
         #visibility fn #prepare_name<__H: dreamvm_nif::imports::PrepareProcessImportHost>(
             host: &mut __H, #(#declarations),*
-        ) -> Result<dreamvm_nif::imports::ProcessImport<#result>, dreamvm_nif::ImportError> {
-            let arguments = dreamvm_nif::imports::PrepareProcessImportHost::prepare_process_import(host, &#registration, #construct)?;
-            Ok(dreamvm_nif::imports::ProcessImport::new(&#registration, arguments))
+        ) -> ::core::result::Result<dreamvm_nif::imports::ProcessImport<#result>, dreamvm_nif::ImportError> {
+            dreamvm_nif::imports::PrepareProcessImportHost::check_process_import_available(&*host)?;
+            let __args = ::std::vec![ #(#encode_steps),* ];
+            #(#drop_steps)*
+            ::core::result::Result::Ok(dreamvm_nif::imports::ProcessImport::new(&#registration, __args))
         }
 
         #(#docs)*
-        #[doc = "Run under the exclusive process context. Arguments encode and retire before the returned future is polled. Dropping an active call cancels its original process."]
+        #[doc = "Run under the exclusive process context. Arguments encode and drop before the returned future is polled."]
         #visibility fn #name<'__process, __H: dreamvm_nif::imports::AsyncProcessImportHost>(
             host: &'__process mut __H, #(#declarations),*
-        ) -> impl ::core::future::Future<Output = Result<#result, dreamvm_nif::ImportError>> + Send + '__process + use<'__process, __H> {
-            let prepared = dreamvm_nif::imports::PrepareProcessImportHost::prepare_process_import(host, &#registration, #construct)
-                .map(dreamvm_nif::imports::PreparedProcessImport::new);
+        ) -> impl ::core::future::Future<Output = ::core::result::Result<#result, dreamvm_nif::ImportError>> + Send + '__process + use<'__process, __H> {
+            let __prepared = (|| -> ::core::result::Result<::std::vec::Vec<_>, dreamvm_nif::ImportError> {
+                dreamvm_nif::imports::PrepareProcessImportHost::check_process_import_available(&*host)?;
+                ::core::result::Result::Ok(::std::vec![ #(#encode_steps),* ])
+            })();
+            #(#drop_steps)*
             async move {
-                let value = dreamvm_nif::imports::AsyncProcessImportHost::invoke_process_import(host, &#registration, prepared?.into_recipe()).await?;
-                dreamvm_nif::imports::decode_process_import(value)
+                let __reply = dreamvm_nif::imports::AsyncProcessImportHost::invoke_process_import(
+                    host,
+                    &#registration,
+                    __prepared?,
+                ).await?;
+                dreamvm_nif::imports::decode_import_reply(&__reply)
             }
         }
 
-        #[doc = "Run under the exclusive thread context, retaining its original OS thread. There is no isolated helper or per-import timeout."]
+        #[doc = "Run under the exclusive thread context, retaining its original OS thread."]
         #visibility fn #blocking_name<__H: dreamvm_nif::imports::BlockingProcessImportHost>(
             host: &mut __H, #(#declarations),*
-        ) -> Result<#result, dreamvm_nif::ImportError> {
-            let arguments = dreamvm_nif::imports::PrepareProcessImportHost::prepare_process_import(host, &#registration, #construct)?;
-            let value = dreamvm_nif::imports::BlockingProcessImportHost::invoke_process_import(host, &#registration, arguments)?;
-            dreamvm_nif::imports::decode_process_import(value)
+        ) -> ::core::result::Result<#result, dreamvm_nif::ImportError> {
+            dreamvm_nif::imports::PrepareProcessImportHost::check_process_import_available(&*host)?;
+            let __args = ::std::vec![ #(#encode_steps),* ];
+            #(#drop_steps)*
+            let __reply = dreamvm_nif::imports::BlockingProcessImportHost::invoke_process_import(
+                host,
+                &#registration,
+                __args,
+            )?;
+            dreamvm_nif::imports::decode_import_reply(&__reply)
         }
 
-        #[doc = "Run under the exclusive cooperative Fiber context. Arguments retire before suspension; execution uses the original process and scheduler thread."]
+        #[doc = "Run under the exclusive cooperative Fiber context."]
         #visibility fn #fiber_name<__H: dreamvm_nif::imports::FiberProcessImportHost>(
             host: &mut __H, #(#declarations),*
-        ) -> Result<#result, dreamvm_nif::ImportError> {
-            let arguments = dreamvm_nif::imports::PrepareProcessImportHost::prepare_process_import(host, &#registration, #construct)?;
-            let value = dreamvm_nif::imports::FiberProcessImportHost::invoke_process_import(host, &#registration, arguments)?;
-            dreamvm_nif::imports::decode_process_import(value)
+        ) -> ::core::result::Result<#result, dreamvm_nif::ImportError> {
+            dreamvm_nif::imports::PrepareProcessImportHost::check_process_import_available(&*host)?;
+            let __args = ::std::vec![ #(#encode_steps),* ];
+            #(#drop_steps)*
+            let __reply = dreamvm_nif::imports::FiberProcessImportHost::invoke_process_import(
+                host,
+                &#registration,
+                __args,
+            )?;
+            dreamvm_nif::imports::decode_import_reply(&__reply)
         }
-
     }
 }
 
@@ -2590,21 +1154,19 @@ fn expand_beam_module(
         let blocking_fn_name = format_ident!("{}_blocking", rust_fn_name);
         let fiber_fn_name = format_ident!("{}_fiber", rust_fn_name);
         let prepare_fn_name = format_ident!("{}_prepare", rust_fn_name);
+        for generated_name in [&blocking_fn_name]
+            .into_iter()
+            .chain(::core::iter::once(&fiber_fn_name))
+            .chain(process.then_some(&prepare_fn_name))
         {
-            for generated_name in [&blocking_fn_name]
-                .into_iter()
-                .chain(::core::iter::once(&fiber_fn_name))
-                .chain(process.then_some(&prepare_fn_name))
-            {
-                if declared_names.contains(&generated_name.to_string()) {
-                    return Err(syn::Error::new_spanned(
-                        fn_name,
-                        format!(
-                            "cannot generate `{generated_name}` for `{fn_name}` because the module \
-                             already declares that name"
-                        ),
-                    ));
-                }
+            if declared_names.contains(&generated_name.to_string()) {
+                return Err(syn::Error::new_spanned(
+                    fn_name,
+                    format!(
+                        "cannot generate `{generated_name}` for `{fn_name}` because the module \
+                         already declares that name"
+                    ),
+                ));
             }
         }
         let fn_vis = &f.vis;
@@ -2638,24 +1200,20 @@ fn expand_beam_module(
                 quote!( #pat: #ty )
             })
             .collect();
-        let selected_arg_sources: Vec<_> = args
-            .iter()
-            .map(|pt| {
-                let pat = &pt.pat;
-                quote! { dreamvm_nif::EncodeSource::from_owned(#pat) }
-            })
-            .collect();
-        let selected_arg_recipes: Vec<_> = args
+        let encode_steps: Vec<_> = args
             .iter()
             .map(|pt| {
                 let pat = &pt.pat;
                 quote! {
-                    dreamvm_nif::EncodeRecipe::try_from_owned(#pat)
-                        .map_err(|failure| {
-                            drop(failure);
-                            dreamvm_nif::ImportError::EncodingUnavailable
-                        })?
+                    dreamvm_nif::imports::ImportArgumentEncoder::encode_import_arg(&*host, &#pat)?
                 }
+            })
+            .collect();
+        let drop_steps: Vec<_> = args
+            .iter()
+            .map(|pt| {
+                let pat = &pt.pat;
+                quote!(drop(#pat);)
             })
             .collect();
 
@@ -2685,83 +1243,74 @@ fn expand_beam_module(
             let blocking_arg_decls = arg_decls.clone();
             let fiber_arg_decls = arg_decls.clone();
             quote! {
-
                 #(#fn_docs)*
                 #[doc = ""]
-                #[doc = "The timeout bounds VM execution and the reply wait. Dropping the future cancels the isolated helper process."]
+                #[doc = "The timeout bounds VM execution and the reply wait."]
                 #fn_vis async fn #fn_name<__H: dreamvm_nif::imports::AsyncImportHost>(
                     host: &__H,
                     #(#arg_decls,)*
                     __timeout: ::core::time::Duration,
                 ) -> ::core::result::Result<#ok_ty, dreamvm_nif::ImportError> {
-                    let __args: ::std::vec::Vec<dreamvm_nif::EncodeSource> =
-                        ::std::vec![ #(#selected_arg_sources),* ];
-                    dreamvm_nif::imports::invoke_and_decode_async(
+                    let __args = ::std::vec![ #(#encode_steps),* ];
+                    #(#drop_steps)*
+                    let __reply = dreamvm_nif::imports::AsyncImportHost::invoke_import_async(
                         host,
                         &#reg_name,
                         __args,
                         __timeout,
-                    ).await
+                    ).await?;
+                    dreamvm_nif::imports::decode_import_reply(&__reply)
                 }
 
-                #[doc = concat!("Call [`", stringify!(#fn_name),
-                    "`] from a blocking OS thread.")]
-                #[doc = ""]
-                #[doc = "The timeout bounds VM execution and the reply wait. Ordinary OS threads and `tokio::task::spawn_blocking` are supported. A direct call from a multi-thread Tokio task hands off its worker; a current-thread runtime or DREAM scheduler/fiber panics. Prefer the async or fiber wrapper in those contexts."]
+                #[doc = concat!("Call [`", stringify!(#fn_name), "`] from a blocking OS thread.")]
                 #fn_vis fn #blocking_fn_name<__H: dreamvm_nif::imports::BlockingImportHost>(
                     host: &__H,
                     #(#blocking_arg_decls,)*
                     __timeout: ::core::time::Duration,
                 ) -> ::core::result::Result<#ok_ty, dreamvm_nif::ImportError> {
-                    let __args: ::std::vec::Vec<dreamvm_nif::EncodeSource> =
-                        ::std::vec![ #(#selected_arg_sources),* ];
-                    dreamvm_nif::imports::invoke_and_decode(
+                    let __args = ::std::vec![ #(#encode_steps),* ];
+                    #(#drop_steps)*
+                    let __reply = dreamvm_nif::imports::BlockingImportHost::invoke_import_blocking(
                         host,
                         &#reg_name,
                         __args,
                         __timeout,
-                    )
+                    )?;
+                    dreamvm_nif::imports::decode_import_reply(&__reply)
                 }
 
-                #[doc = concat!("Call [`", stringify!(#fn_name),
-                    "`] from a scheduler fiber on an isolated BEAM process.")]
-                #[doc = ""]
-                #[doc = "The fiber parks until the call returns or its timeout expires. Exiting the fiber cancels the helper process."]
+                #[doc = concat!("Call [`", stringify!(#fn_name), "`] from a scheduler fiber on an isolated BEAM process.")]
                 #fn_vis fn #fiber_fn_name<__H: dreamvm_nif::imports::FiberImportHost>(
                     host: &mut __H,
                     #(#fiber_arg_decls,)*
                     __timeout: ::core::time::Duration,
                 ) -> ::core::result::Result<#ok_ty, dreamvm_nif::ImportError> {
-                    let __args: ::std::vec::Vec<dreamvm_nif::EncodeRecipe> =
-                        ::std::vec![ #(#selected_arg_recipes),* ];
-                    dreamvm_nif::imports::invoke_and_decode_fiber(
+                    let __args = ::std::vec![ #(#encode_steps),* ];
+                    #(#drop_steps)*
+                    let __reply = dreamvm_nif::imports::FiberImportHost::invoke_import_fiber(
                         host,
                         &#reg_name,
                         __args,
                         __timeout,
-                    )
+                    )?;
+                    dreamvm_nif::imports::decode_import_reply(&__reply)
                 }
-
             }
         };
 
-        {
-            items.push(quote! {
-                #[allow(non_upper_case_globals)]
-                static #reg_name: dreamvm_nif::imports::BeamImportRegistration = #reg_init;
+        items.push(quote! {
+            #[allow(non_upper_case_globals)]
+            static #reg_name: dreamvm_nif::imports::BeamImportRegistration = #reg_init;
 
-                dreamvm_nif::inventory::submit! { #reg_init }
+            dreamvm_nif::inventory::submit! { #reg_init }
 
-                #wrapper
-            });
-        }
+            #wrapper
+        });
     }
 
     Ok(quote! {
         #(#mod_attrs)*
         #mod_vis mod #mod_name {
-            // Import the caller-scope types (Policy, RulesError, ..) the import
-            // signatures name.
             #[allow(unused_imports)]
             use super::*;
             #[allow(unused_imports)]

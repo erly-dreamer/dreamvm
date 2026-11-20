@@ -51,18 +51,33 @@ use dreamvm_core_heap::region::{
     HeapMut, OffHeapBinTable, RegionOwner, TurnRead, pack_bytes_le_into_slice,
 };
 use dreamvm_core_heap::term_cmp::{collect_map_pairs, map_get_general};
-use dreamvm_core_word::erly_bridge::{BridgeError, intern_atom_checked, resolve_erly_atom};
+use dreamvm_core_word::erly_bridge::{
+    BridgeError, erly_pid_to_identity, erly_port_to_identity, erly_ref_to_identity,
+    identity_to_erly_pid, identity_to_erly_port, identity_to_erly_ref, intern_atom_checked,
+    resolve_erly_atom,
+};
 use dreamvm_core_word::{
     ATOM_ERROR, ATOM_FALSE, ATOM_OK, ATOM_TRUE, ATOM_UNDEFINED, AtomTable, BrandWord,
-    EMPTY_TUPLE_RAW, HDR_FLATMAP, HDR_HAMT_NODE, HDR_KEY_TUPLE, HDR_SUBTAG_MASK, RawWord,
-    SMALL_MAX, SMALL_MIN, SPACE_DETACHED, SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_MASK, TAG_TUPLE,
+    EMPTY_TUPLE_RAW, HDR_FLATMAP, HDR_HAMT_NODE, HDR_KEY_TUPLE, HDR_SUBTAG_MASK, NodeIdentityTable,
+    RawWord, SMALL_MAX, SMALL_MIN, SPACE_DETACHED, SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_MASK,
+    TAG_TUPLE,
 };
 use dreamvm_resources::core_resource::{CorePid, CoreResource};
-use dreamvm_resources::{Resource, ResourceError, ResourceState};
-use erly_symbols::Atom;
+use dreamvm_resources::{ResourceError, ResourceState};
+use erly_symbols::{Atom, Pid as ErlyPid, Port as ErlyPort, Ref as ErlyRef};
 use num_bigint::{BigInt, Sign};
 
-use crate::types::Bytes;
+use crate::types::{ByteList, Bytes};
+
+fn fallback_node_table() -> &'static NodeIdentityTable {
+    static FALLBACK_NODES: OnceLock<NodeIdentityTable> = OnceLock::new();
+    FALLBACK_NODES.get_or_init(NodeIdentityTable::new)
+}
+
+fn default_local_node_atom() -> &'static Atom {
+    static NONODE: OnceLock<Atom> = OnceLock::new();
+    NONODE.get_or_init(|| Atom::known("nonode@nohost"))
+}
 
 const SCRATCH_SMALL_SLOTS: usize = 32;
 const SCRATCH_LARGE_SLOTS: usize = 16;
@@ -585,6 +600,9 @@ pub struct TurnDecoder<'a, 'turn> {
     atoms: &'a AtomTable,
     scratch: &'a TurnByteScratch,
     resources: ColdTableRef<'a>,
+    nodes: Option<&'a NodeIdentityTable>,
+    local_node: Option<&'a Atom>,
+    local_creation: u32,
     vm_atom_domain: u32,
 }
 
@@ -602,11 +620,14 @@ impl<'a, 'turn> TurnDecoder<'a, 'turn> {
             atoms,
             scratch,
             resources: ColdTableRef::None,
+            nodes: None,
+            local_node: None,
+            local_creation: 0,
             vm_atom_domain: 0,
         }
     }
 
-    /// Attach a [`ColdResourceTable`] for decoding [`CoreResource<T>`] and [`Resource<T>`].
+    /// Attach a [`ColdResourceTable`] for decoding [`CoreResource<T>`].
     #[inline(always)]
     #[must_use]
     pub const fn with_cold_table(mut self, table: &'a ColdResourceTable) -> Self {
@@ -614,12 +635,42 @@ impl<'a, 'turn> TurnDecoder<'a, 'turn> {
         self
     }
 
-    /// Attach a [`SharedColdResourceTable`] for decoding [`CoreResource<T>`] and [`Resource<T>`].
+    /// Attach a [`SharedColdResourceTable`] for decoding [`CoreResource<T>`].
     #[inline(always)]
     #[must_use]
     pub const fn with_shared_cold_table(mut self, table: &'a SharedColdResourceTable) -> Self {
         self.resources = ColdTableRef::Shared(table);
         self
+    }
+
+    /// Attach the VM's local node name and creation for decoding local identities.
+    #[inline(always)]
+    #[must_use]
+    pub const fn with_local_node(mut self, local_node: &'a Atom, creation: u32) -> Self {
+        self.local_node = Some(local_node);
+        self.local_creation = creation;
+        self
+    }
+
+    /// Attach a [`NodeIdentityTable`] for decoding external identities.
+    #[inline(always)]
+    #[must_use]
+    pub const fn with_node_table(mut self, nodes: &'a NodeIdentityTable) -> Self {
+        self.nodes = Some(nodes);
+        self
+    }
+
+    #[inline(always)]
+    fn effective_local_node(&self) -> (&Atom, u32) {
+        (
+            self.local_node.unwrap_or_else(|| default_local_node_atom()),
+            self.local_creation,
+        )
+    }
+
+    #[inline(always)]
+    fn effective_nodes(&self) -> &NodeIdentityTable {
+        self.nodes.unwrap_or_else(|| fallback_node_table())
     }
 
     /// Set a non-zero VM atom-table domain ID enabling single-load [`CachedAtomKey`] hits.
@@ -801,6 +852,43 @@ pub trait TermSink {
         0
     }
 
+    /// Local node name for identity encoding (`"nonode@nohost"` by default).
+    #[inline(always)]
+    fn local_node_str(&self) -> &str {
+        "nonode@nohost"
+    }
+
+    /// Local node creation for identity encoding (`0` by default).
+    #[inline(always)]
+    fn local_creation(&self) -> u32 {
+        0
+    }
+
+    /// Node identity table for encoding remote `Pid` / `Port` / `Ref` values.
+    #[inline(always)]
+    fn node_table(&self) -> &NodeIdentityTable {
+        fallback_node_table()
+    }
+
+    /// Allocate a `TAG_BOXED` multi-word sequence (such as `HDR_LOCAL_REF` or `HDR_EXTERNAL_ID`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreEncodeError`] if sink capacity is exceeded.
+    fn write_boxed_words(&mut self, words: &[RawWord]) -> Result<RawWord, CoreEncodeError>;
+
+    /// Materialize a pre-encoded [`DetachedTermSlab`] into this sink.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreEncodeError`] if the sink cannot materialize detached slabs.
+    fn write_detached_slab(
+        &mut self,
+        _slab: &DetachedTermSlab,
+    ) -> Result<RawWord, CoreEncodeError> {
+        Err(CoreEncodeError::InlineCapacityExceeded)
+    }
+
     /// Intern a compile-time [`CachedAtomKey`] into an immediate atom [`RawWord`].
     ///
     /// # Errors
@@ -956,6 +1044,9 @@ pub struct HeapMutSink<'a, 'h> {
     heap: &'a mut HeapMut<'h>,
     atoms: &'a AtomTable,
     resources: ColdTableMut<'a>,
+    nodes: Option<&'a NodeIdentityTable>,
+    local_node: Option<&'a str>,
+    local_creation: u32,
     vm_atom_domain: u32,
 }
 
@@ -968,6 +1059,9 @@ impl<'a, 'h> HeapMutSink<'a, 'h> {
             heap,
             atoms,
             resources: ColdTableMut::None,
+            nodes: None,
+            local_node: None,
+            local_creation: 0,
             vm_atom_domain: 0,
         }
     }
@@ -988,6 +1082,23 @@ impl<'a, 'h> HeapMutSink<'a, 'h> {
         self
     }
 
+    /// Attach the VM's local node name and creation.
+    #[inline(always)]
+    #[must_use]
+    pub fn with_local_node(mut self, local_node: &'a str, creation: u32) -> Self {
+        self.local_node = Some(local_node);
+        self.local_creation = creation;
+        self
+    }
+
+    /// Attach a [`NodeIdentityTable`].
+    #[inline(always)]
+    #[must_use]
+    pub fn with_node_table(mut self, nodes: &'a NodeIdentityTable) -> Self {
+        self.nodes = Some(nodes);
+        self
+    }
+
     /// Set the VM atom-table domain ID (`0` when unset).
     #[inline(always)]
     #[must_use]
@@ -995,6 +1106,21 @@ impl<'a, 'h> HeapMutSink<'a, 'h> {
         self.vm_atom_domain = domain;
         self
     }
+}
+
+fn alloc_boxed_words_in_heap(heap: &mut HeapMut<'_>, words: &[RawWord]) -> RawWord {
+    let top = heap.young_top;
+    if let Some(end) = top.checked_add(words.len())
+        && let Some(dst) = heap.young.get_mut(top..end)
+    {
+        dst.copy_from_slice(words);
+        heap.young_top = end;
+        return RawWord::direct(TAG_BOXED, SPACE_YOUNG, top);
+    }
+    let ov = heap.overflow_mut();
+    let idx = ov.words.len();
+    ov.words.extend_from_slice(words);
+    RawWord::direct(TAG_BOXED, SPACE_DETACHED, idx)
 }
 
 impl TermSink for HeapMutSink<'_, '_> {
@@ -1006,6 +1132,32 @@ impl TermSink for HeapMutSink<'_, '_> {
     #[inline(always)]
     fn vm_atom_domain(&self) -> u32 {
         self.vm_atom_domain
+    }
+
+    #[inline(always)]
+    fn local_node_str(&self) -> &str {
+        self.local_node.unwrap_or("nonode@nohost")
+    }
+
+    #[inline(always)]
+    fn local_creation(&self) -> u32 {
+        self.local_creation
+    }
+
+    #[inline(always)]
+    fn node_table(&self) -> &NodeIdentityTable {
+        self.nodes.unwrap_or_else(|| fallback_node_table())
+    }
+
+    #[inline]
+    fn write_boxed_words(&mut self, words: &[RawWord]) -> Result<RawWord, CoreEncodeError> {
+        Ok(alloc_boxed_words_in_heap(self.heap, words))
+    }
+
+    #[inline]
+    fn write_detached_slab(&mut self, slab: &DetachedTermSlab) -> Result<RawWord, CoreEncodeError> {
+        slab.copy_into_heap(self.heap)
+            .map_err(|_| CoreEncodeError::SystemLimit)
     }
 
     #[inline(always)]
@@ -1094,6 +1246,9 @@ pub struct BifCtxSink<'a, 'call> {
     ctx: &'a mut BifCtx<'call>,
     atoms: &'a AtomTable,
     resources: ColdTableMut<'a>,
+    nodes: Option<&'a NodeIdentityTable>,
+    local_node: Option<&'a str>,
+    local_creation: u32,
     vm_atom_domain: u32,
 }
 
@@ -1106,6 +1261,9 @@ impl<'a, 'call> BifCtxSink<'a, 'call> {
             ctx,
             atoms,
             resources: ColdTableMut::None,
+            nodes: None,
+            local_node: None,
+            local_creation: 0,
             vm_atom_domain: 0,
         }
     }
@@ -1123,6 +1281,23 @@ impl<'a, 'call> BifCtxSink<'a, 'call> {
     #[must_use]
     pub fn with_shared_cold_table(mut self, table: &'a SharedColdResourceTable) -> Self {
         self.resources = ColdTableMut::Shared(table);
+        self
+    }
+
+    /// Attach the VM's local node name and creation.
+    #[inline(always)]
+    #[must_use]
+    pub fn with_local_node(mut self, local_node: &'a str, creation: u32) -> Self {
+        self.local_node = Some(local_node);
+        self.local_creation = creation;
+        self
+    }
+
+    /// Attach a [`NodeIdentityTable`].
+    #[inline(always)]
+    #[must_use]
+    pub fn with_node_table(mut self, nodes: &'a NodeIdentityTable) -> Self {
+        self.nodes = Some(nodes);
         self
     }
 
@@ -1150,6 +1325,32 @@ impl TermSink for BifCtxSink<'_, '_> {
     #[inline(always)]
     fn vm_atom_domain(&self) -> u32 {
         self.vm_atom_domain
+    }
+
+    #[inline(always)]
+    fn local_node_str(&self) -> &str {
+        self.local_node.unwrap_or("nonode@nohost")
+    }
+
+    #[inline(always)]
+    fn local_creation(&self) -> u32 {
+        self.local_creation
+    }
+
+    #[inline(always)]
+    fn node_table(&self) -> &NodeIdentityTable {
+        self.nodes.unwrap_or_else(|| fallback_node_table())
+    }
+
+    #[inline]
+    fn write_boxed_words(&mut self, words: &[RawWord]) -> Result<RawWord, CoreEncodeError> {
+        Ok(alloc_boxed_words_in_heap(&mut self.ctx.heap, words))
+    }
+
+    #[inline]
+    fn write_detached_slab(&mut self, slab: &DetachedTermSlab) -> Result<RawWord, CoreEncodeError> {
+        slab.copy_into_heap(&mut self.ctx.heap)
+            .map_err(|_| CoreEncodeError::SystemLimit)
     }
 
     #[inline(always)]
@@ -1562,6 +1763,12 @@ impl TermSink for InlineWordsSink<'_> {
     ) -> Result<RawWord, CoreEncodeError> {
         Err(CoreEncodeError::InlineCapacityExceeded)
     }
+
+    fn write_boxed_words(&mut self, words: &[RawWord]) -> Result<RawWord, CoreEncodeError> {
+        let (base, dst) = self.alloc_slice(words.len())?;
+        dst.copy_from_slice(words);
+        Ok(RawWord::direct(TAG_BOXED, SPACE_DETACHED, base))
+    }
 }
 
 /// Off-scheduler payload produced by [`encode_inline_or_slab`]: zero-allocation
@@ -1641,15 +1848,18 @@ pub fn encode_to_inline_words<T: BeamEncode>(
 }
 
 /// Encode `value` directly into a self-contained `SPACE_DETACHED` [`DetachedTermSlab`]
-/// with zero `PreparedTermBuildPlan` or `OwnedTerm` staging.
+/// with explicit node identity context.
 ///
 /// # Errors
 ///
 /// Returns [`CoreEncodeError`] if encoding or detached extraction fails.
-pub fn encode_to_detached_slab<T: BeamEncode>(
+pub fn encode_to_detached_slab_with_node<T: BeamEncode>(
     value: &T,
     atoms: Arc<AtomTable>,
     resources: Option<Arc<SharedColdResourceTable>>,
+    nodes: Option<&NodeIdentityTable>,
+    local_node: &Atom,
+    creation: u32,
 ) -> Result<DetachedTermSlab, CoreEncodeError> {
     let mut region = RegionOwner::with_capacity(128, 0);
     let mut arena = match resources.clone() {
@@ -1659,9 +1869,13 @@ pub fn encode_to_detached_slab<T: BeamEncode>(
     let (saved_res, _) = region
         .with_bif_ctx(|ctx| -> Result<_, CoreEncodeError> {
             let raw = {
-                let mut sink = BifCtxSink::new(ctx, &atoms);
+                let mut sink =
+                    BifCtxSink::new(ctx, &atoms).with_local_node(local_node.as_str(), creation);
                 if let Some(ref shared) = resources {
                     sink = sink.with_shared_cold_table(shared.as_ref());
+                }
+                if let Some(n) = nodes {
+                    sink = sink.with_node_table(n);
                 }
                 value.encode_beam(&mut sink)?
             };
@@ -1680,6 +1894,19 @@ pub fn encode_to_detached_slab<T: BeamEncode>(
     arena
         .extract_detached(&saved)
         .map_err(|_| CoreEncodeError::SystemLimit)
+}
+
+/// Encode `value` directly into a self-contained `SPACE_DETACHED` [`DetachedTermSlab`].
+///
+/// # Errors
+///
+/// Returns [`CoreEncodeError`] if encoding or detached extraction fails.
+pub fn encode_to_detached_slab<T: BeamEncode>(
+    value: &T,
+    atoms: Arc<AtomTable>,
+    resources: Option<Arc<SharedColdResourceTable>>,
+) -> Result<DetachedTermSlab, CoreEncodeError> {
+    encode_to_detached_slab_with_node(value, atoms, resources, None, default_local_node_atom(), 0)
 }
 
 /// Encode `value` into zero-allocation [`InlineWords`] (`<= 32` bytes) when
@@ -2199,6 +2426,165 @@ impl<'a> BeamDecode<'a> for CorePid {
     }
 }
 
+impl BeamEncode for ByteList {
+    fn encode_beam<S: TermSink>(&self, sink: &mut S) -> Result<RawWord, CoreEncodeError> {
+        let mut acc = RawWord::nil();
+        for &byte in self.0.iter().rev() {
+            acc = sink.write_cons(RawWord::small(i64::from(byte)), acc)?;
+        }
+        Ok(acc)
+    }
+}
+
+impl<'a> BeamDecode<'a> for ByteList {
+    fn decode_beam<'turn>(
+        dec: &TurnDecoder<'a, 'turn>,
+        word: BrandWord<'turn>,
+    ) -> Result<Self, CoreDecodeError> {
+        Vec::<u8>::decode_beam(dec, word).map(ByteList)
+    }
+}
+
+impl BeamEncode for ErlyPid {
+    #[inline]
+    fn encode_beam<S: TermSink>(&self, sink: &mut S) -> Result<RawWord, CoreEncodeError> {
+        let encoded = erly_pid_to_identity(
+            sink.node_table(),
+            sink.local_node_str(),
+            sink.local_creation(),
+            self,
+        );
+        if let Some(imm) = encoded.as_immediate() {
+            sink.write_immediate(imm)
+        } else {
+            sink.write_boxed_words(encoded.as_words())
+        }
+    }
+}
+
+impl<'a> BeamDecode<'a> for ErlyPid {
+    #[inline]
+    fn decode_beam<'turn>(
+        dec: &TurnDecoder<'a, 'turn>,
+        word: BrandWord<'turn>,
+    ) -> Result<Self, CoreDecodeError> {
+        let (local_node, creation) = dec.effective_local_node();
+        let raw = word.raw();
+        if raw.as_pid().is_some() {
+            return identity_to_erly_pid(dec.effective_nodes(), local_node, creation, &[raw])
+                .map_err(|_| CoreDecodeError::WrongType {
+                    expected: "pid",
+                    actual: describe_word_kind(dec.read, word),
+                });
+        }
+        if (raw.0 & TAG_MASK) == TAG_BOXED {
+            let slice = dec.read.space_slice(raw.0);
+            if let Some(words) = slice.get(raw.ptr_index()..)
+                && let Ok(pid) =
+                    identity_to_erly_pid(dec.effective_nodes(), local_node, creation, words)
+            {
+                return Ok(pid);
+            }
+        }
+        Err(CoreDecodeError::WrongType {
+            expected: "pid",
+            actual: describe_word_kind(dec.read, word),
+        })
+    }
+}
+
+impl BeamEncode for ErlyPort {
+    #[inline]
+    fn encode_beam<S: TermSink>(&self, sink: &mut S) -> Result<RawWord, CoreEncodeError> {
+        let encoded = erly_port_to_identity(
+            sink.node_table(),
+            sink.local_node_str(),
+            sink.local_creation(),
+            self,
+        );
+        if let Some(imm) = encoded.as_immediate() {
+            sink.write_immediate(imm)
+        } else {
+            sink.write_boxed_words(encoded.as_words())
+        }
+    }
+}
+
+impl<'a> BeamDecode<'a> for ErlyPort {
+    #[inline]
+    fn decode_beam<'turn>(
+        dec: &TurnDecoder<'a, 'turn>,
+        word: BrandWord<'turn>,
+    ) -> Result<Self, CoreDecodeError> {
+        let (local_node, creation) = dec.effective_local_node();
+        let raw = word.raw();
+        if raw.as_port().is_some() {
+            return identity_to_erly_port(dec.effective_nodes(), local_node, creation, &[raw])
+                .map_err(|_| CoreDecodeError::WrongType {
+                    expected: "port",
+                    actual: describe_word_kind(dec.read, word),
+                });
+        }
+        if (raw.0 & TAG_MASK) == TAG_BOXED {
+            let slice = dec.read.space_slice(raw.0);
+            if let Some(words) = slice.get(raw.ptr_index()..)
+                && let Ok(port) =
+                    identity_to_erly_port(dec.effective_nodes(), local_node, creation, words)
+            {
+                return Ok(port);
+            }
+        }
+        Err(CoreDecodeError::WrongType {
+            expected: "port",
+            actual: describe_word_kind(dec.read, word),
+        })
+    }
+}
+
+impl BeamEncode for ErlyRef {
+    #[inline]
+    fn encode_beam<S: TermSink>(&self, sink: &mut S) -> Result<RawWord, CoreEncodeError> {
+        let encoded = erly_ref_to_identity(
+            sink.node_table(),
+            sink.local_node_str(),
+            sink.local_creation(),
+            self,
+        )
+        .map_err(|_| CoreEncodeError::SystemLimit)?;
+        sink.write_boxed_words(encoded.as_words())
+    }
+}
+
+impl<'a> BeamDecode<'a> for ErlyRef {
+    #[inline]
+    fn decode_beam<'turn>(
+        dec: &TurnDecoder<'a, 'turn>,
+        word: BrandWord<'turn>,
+    ) -> Result<Self, CoreDecodeError> {
+        let (local_node, creation) = dec.effective_local_node();
+        let raw = word.raw();
+        if (raw.0 & TAG_MASK) == TAG_BOXED {
+            let slice = dec.read.space_slice(raw.0);
+            if let Some(words) = slice.get(raw.ptr_index()..)
+                && let Ok(r) =
+                    identity_to_erly_ref(dec.effective_nodes(), local_node, creation, words)
+            {
+                return Ok(r);
+            }
+        }
+        Err(CoreDecodeError::WrongType {
+            expected: "reference",
+            actual: describe_word_kind(dec.read, word),
+        })
+    }
+}
+
+impl BeamEncode for DetachedTermSlab {
+    fn encode_beam<S: TermSink>(&self, sink: &mut S) -> Result<RawWord, CoreEncodeError> {
+        sink.write_detached_slab(self)
+    }
+}
+
 impl<T: ResourceState> BeamEncode for CoreResource<T> {
     fn encode_beam<S: TermSink>(&self, sink: &mut S) -> Result<RawWord, CoreEncodeError> {
         sink.write_cold_resource(
@@ -2222,34 +2608,6 @@ impl<'a, T: ResourceState> BeamDecode<'a> for CoreResource<T> {
         match dec.resources {
             ColdTableRef::Borrowed(tbl) => Ok(CoreResource::<T>::from_cold_table(tbl, id)?),
             ColdTableRef::Shared(tbl) => Ok(CoreResource::<T>::from_shared_cold_table(tbl, id)?),
-            ColdTableRef::None => Err(CoreDecodeError::Resource(ResourceError::AlreadyClosed)),
-        }
-    }
-}
-
-impl<T: ResourceState> BeamEncode for Resource<T> {
-    fn encode_beam<S: TermSink>(&self, sink: &mut S) -> Result<RawWord, CoreEncodeError> {
-        sink.write_cold_resource(
-            |tbl| self.alloc_in_cold_table(tbl),
-            |shared| self.alloc_in_shared_cold_table(shared),
-        )
-    }
-}
-
-impl<'a, T: ResourceState> BeamDecode<'a> for Resource<T> {
-    fn decode_beam<'turn>(
-        dec: &TurnDecoder<'a, 'turn>,
-        word: BrandWord<'turn>,
-    ) -> Result<Self, CoreDecodeError> {
-        let id = dreamvm_core_heap::cold_resources::read_cold_handle(dec.read, word).ok_or_else(
-            || CoreDecodeError::WrongType {
-                expected: "resource",
-                actual: describe_word_kind(dec.read, word),
-            },
-        )?;
-        match dec.resources {
-            ColdTableRef::Borrowed(tbl) => Ok(Resource::<T>::from_cold_table(tbl, id)?),
-            ColdTableRef::Shared(tbl) => Ok(Resource::<T>::from_shared_cold_table(tbl, id)?),
             ColdTableRef::None => Err(CoreDecodeError::Resource(ResourceError::AlreadyClosed)),
         }
     }
@@ -2368,6 +2726,19 @@ impl<T: BeamEncode, const N: usize> BeamEncode for [T; N] {
             acc = sink.write_cons(w, acc)?;
         }
         Ok(acc)
+    }
+}
+
+impl<'a, T: BeamDecode<'a>, const N: usize> BeamDecode<'a> for [T; N] {
+    fn decode_beam<'turn>(
+        dec: &TurnDecoder<'a, 'turn>,
+        word: BrandWord<'turn>,
+    ) -> Result<Self, CoreDecodeError> {
+        let vec = Vec::<T>::decode_beam(dec, word)?;
+        vec.try_into().map_err(|_| CoreDecodeError::WrongType {
+            expected: "fixed-length list",
+            actual: "list of different length",
+        })
     }
 }
 

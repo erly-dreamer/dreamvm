@@ -1,49 +1,26 @@
-//! Typed calls from Rust into BEAM modules.
-//!
-//! `#[beam_module]` turns body-less Rust declarations into typed calls to BEAM
-//! module/function/arity targets. Plain imports generate blocking and async
-//! isolated calls. `#[import(process)]` uses an exclusive Async, Thread, Fiber
-//! or service initialization context and keeps the original PID. Every wrapper
-//! returns `Result<T, ImportError>` because the boundary can fail even when the
-//! target's success value is otherwise infallible.
-//!
-//! This module is the runtime the generated code lands on:
-//!
-//! - [`BeamImportRegistration`]: the compile-time target record
-//!   each import emits as a `static` and submits to an [`inventory`] set, so the
-//!   whole registered import surface is walkable at boot without a global mutex
-//!   or an init call.
-//! - [`BlockingImportHost`], [`AsyncImportHost`], and [`FiberImportHost`] are
-//!   the execution-specific seams used by generated
-//!   wrappers. Applications pass a public host such as `Node` or `Fiber`;
-//!   process imports take an exclusive native process context. Applications
-//!   do not implement these term-level traits.
-//! - [`NativeImportState`]: one VM's boot/reload diagnostics and strict-mode
-//!   posture. The link-time registration inventory remains process-wide and
-//!   immutable; mutable validation results never do.
+//! Typed calls from Rust into BEAM modules (`#[beam_module]`).
 
+use core::marker::PhantomData;
 use std::future::Future;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crate::{
-    BeamException, ConvError, DecodeCursor, DecodeCursorProgress, DecodeEvent, ExceptionClass,
+use dreamvm_core_bif::nif_rustler_bridge::DetachedTermSlab;
+use dreamvm_core_heap::cold_resources::SharedColdResourceTable;
+use dreamvm_core_word::{AtomTable, NodeIdentityTable};
+use erly_symbols::Atom;
+
+use crate::core_codec::{
+    BeamDecode, BeamEncode, CoreDecodeError, CoreEncodeError, TurnByteScratch, TurnDecoder,
+    encode_to_detached_slab_with_node,
 };
-use crate::{
-    Decode, DecodeProgress, DecodeSkipState, EncodeRecipe, EncodeSource, OwnedDecodeRejection,
-    OwnedDecodeSession, OwnedTerm,
-};
+use crate::types::BeamException;
 
 /// Why a typed import did not produce its value.
-///
-/// This type describes the call boundary, not an application's reply protocol.
-/// A BEAM function that returns tagged success and error tuples should decode
-/// those tuples into a Rust enum; see [`macro@crate::beam_module`].
 #[derive(Debug)]
 pub enum ImportError {
-    /// The target `M:F/A` does not exist: a stale reload dropped the export,
-    /// or it was never exported. Surfaces the BEAM `undef` shape.
+    /// The target `M:F/A` is not exported.
     Undef {
         /// Target module.
         module: String,
@@ -52,42 +29,25 @@ pub enum ImportError {
         /// Target arity.
         arity: u32,
     },
-    /// The imported MFA raised. Class, reason, and stacktrace are preserved as
-    /// BEAM values rather than flattened into a diagnostic string.
+    /// The imported MFA raised an uncaught BEAM exception.
     Raised(BeamException),
     /// The caller-supplied timeout elapsed before a reply arrived.
     Timeout,
-    /// The selected process context belongs to a runtime without a BEAM
-    /// engine, so it cannot execute an imported MFA.
+    /// The runtime does not include a BEAM execution engine (`feature = "beam"` disabled).
     Unavailable,
-    /// A selected argument could not be sealed into a destination-owned
-    /// encoding recipe.
-    EncodingUnavailable,
-    /// The reply arrived but did not match the requested Rust type. The exact
-    /// source remains available for inspection or retry.
-    Decode {
-        /// Exact reply source, available for inspection or another decode.
-        source: OwnedTerm,
-        /// Typed shape or value-conversion error.
-        error: ConvError,
-    },
-    /// The source cursor could not safely project the exact reply.
-    DecodeRejected {
-        /// Exact reply source, retained after cursor refusal.
-        source: OwnedTerm,
-        /// Projection or storage refusal from the checked source cursor.
-        rejection: OwnedDecodeRejection,
-    },
+    /// Encoding an import argument failed.
+    Encode(CoreEncodeError),
+    /// Decoding the import reply failed.
+    Decode(CoreDecodeError),
     /// The call could not be dispatched onto the VM.
     Dispatch {
-        /// The runtime's dispatch error.
+        /// Underlying runtime dispatch error.
         source: Box<dyn std::error::Error + Send + Sync>,
     },
     /// The VM stopped before the imported call completed.
     VmStopped,
-    /// The runtime returned a reply with an invalid transport shape. The
-    /// complete unexpected reply is retained for inspection.
-    InvalidReply(OwnedTerm),
+    /// The runtime returned an invalid reply envelope.
+    InvalidReply,
 }
 
 impl std::fmt::Display for ImportError {
@@ -100,21 +60,14 @@ impl std::fmt::Display for ImportError {
             } => write!(f, "undef: {module}:{function}/{arity} is not exported"),
             Self::Raised(exception) => write!(f, "import raised {exception}"),
             Self::Timeout => f.write_str("import timed out"),
-            Self::Unavailable => f.write_str(
-                "import requires a BEAM-enabled runtime; this build selected \
-                 `native-processes` without the default `beam` feature on \
-                 `dreamvm-native`",
-            ),
-            Self::EncodingUnavailable => {
-                f.write_str("import argument encoding could not be prepared")
+            Self::Unavailable => {
+                f.write_str("import requires a BEAM-enabled runtime (`feature = \"beam\"`)")
             }
-            Self::Decode { error, .. } => write!(f, "import reply decode failed: {error}"),
-            Self::DecodeRejected { rejection, .. } => {
-                write!(f, "import reply could not be projected: {rejection:?}")
-            }
+            Self::Encode(err) => write!(f, "import argument encode failed: {err}"),
+            Self::Decode(err) => write!(f, "import reply decode failed: {err}"),
             Self::Dispatch { source } => write!(f, "import dispatch failed: {source}"),
             Self::VmStopped => f.write_str("VM stopped before import completed"),
-            Self::InvalidReply(reply) => write!(f, "invalid import reply: {reply:?}"),
+            Self::InvalidReply => f.write_str("invalid import reply"),
         }
     }
 }
@@ -123,745 +76,273 @@ impl std::error::Error for ImportError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Raised(exception) => Some(exception),
-            Self::Decode { error, .. } => Some(error),
+            Self::Encode(err) => Some(err),
+            Self::Decode(err) => Some(err),
             Self::Dispatch { source } => Some(source.as_ref()),
             _ => None,
         }
     }
 }
 
-// ---------------------------------------------------------------------------
-// BeamImportRegistration + the inventory set
-// ---------------------------------------------------------------------------
-
-/// The compile-time MFA registration of one import.
-///
-/// The `#[import]` macro emits one private static referenced by its wrapper and
-/// submits a copy to [`inventory`]. Boot and reload validation walk the
-/// registered surface without an init call. Execution mode belongs to the
-/// generated wrapper and its exclusive context, not this target record.
-///
-/// `module` / `function` are the atoms the BEAM side is addressed by, minted
-/// host-side (never from decoded input).
+/// Compile-time MFA registration emitted by `#[beam_module]`.
 #[derive(Debug, Clone, Copy)]
 pub struct BeamImportRegistration {
-    /// The target module: `"Elixir.Skutter.Rules"` or a lowercase Erlang atom.
+    /// Target module name (`"Elixir.Foo"` or lowercase Erlang atom).
     pub module: &'static str,
-    /// The target function name.
+    /// Target function name.
     pub function: &'static str,
-    /// The target arity.
+    /// Target arity.
     pub arity: u32,
 }
 
 inventory::collect!(BeamImportRegistration);
 
-/// Iterate every registered import (`#[beam_module]` / `#[import]`), in
-/// unspecified order. The walk boot / reload validation and `native_info`
-/// introspection run over.
+/// Iterate every registered import (`#[beam_module]` / `#[import]`).
 pub fn registered_imports() -> impl Iterator<Item = &'static BeamImportRegistration> {
     inventory::iter::<BeamImportRegistration>.into_iter()
 }
 
-// ---------------------------------------------------------------------------
-// Import hosts -- execution-mode-specific invoke seams
-// ---------------------------------------------------------------------------
-
-/// Generated argument owner for a process import.
-///
-/// Encoding borrows every field before its independent retirement. An unused
-/// owner also contains field destructors without submitting a process effect.
-#[doc(hidden)]
-pub trait ProcessImportArguments: crate::Encode {
-    /// Retire all original fields, retaining the first destructor incident.
-    fn retire(self) -> std::thread::Result<()>;
+/// Self-contained reply slab returned by an import host together with the VM
+/// tables needed to decode atoms, resources, and identities.
+pub struct ImportReply {
+    /// Detached reply term slab.
+    pub slab: DetachedTermSlab,
+    /// Target VM atom table.
+    pub atoms: Arc<AtomTable>,
+    /// Optional target VM shared cold resource table.
+    pub resources: Option<Arc<SharedColdResourceTable>>,
+    /// Optional target VM node identity table.
+    pub nodes: Option<Arc<NodeIdentityTable>>,
+    /// Target VM local node atom.
+    pub local_node: Atom,
+    /// Target VM creation number.
+    pub creation: u32,
 }
 
-/// Retire an unused generated field or a later destructor incident.
-#[doc(hidden)]
-pub fn retire_process_import_value<T>(value: T) {
-    if let Err(incident) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(value))) {
-        crate::encode::contain_selected_encode_panic(incident);
+impl std::fmt::Debug for ImportReply {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ImportReply")
+            .field("local_node", &self.local_node)
+            .field("creation", &self.creation)
+            .finish_non_exhaustive()
     }
 }
 
-/// Refusal from sealing original-process arguments outside an execution loan.
-#[doc(hidden)]
-pub enum ProcessImportPreparationError {
-    /// This runtime has no BEAM execution provider.
-    Unavailable,
-    /// The argument encoder cannot represent its input.
-    Arguments,
-    /// Original recipe storage could not admit the arguments.
-    Resources,
-    /// The original encoder or independent source retirement panicked.
-    Incident(Box<dyn std::any::Any + Send>),
-}
-
-/// Seal borrowed inputs and retire each source before any process suspension.
-/// A missing domain reports unavailable after retiring the original inputs.
+/// Decode a typed return value `R` from an [`ImportReply`].
 ///
-/// # Panics
+/// # Errors
 ///
-/// Panics if successful internal sealing loses its original recipe.
+/// Returns [`ImportError::Decode`] if the reply term does not match `R`.
 #[doc(hidden)]
-pub fn prepare_process_import_arguments<A: ProcessImportArguments>(
-    source: A,
-    domain: Option<&dreamvm_term::VmIdentityDomain>,
-) -> Result<crate::EncodeRecipeTransfer, ProcessImportPreparationError> {
-    use ProcessImportPreparationError as Failure;
-    let (recipe, roles, rejection, mut incident) = match domain {
-        Some(domain) => match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            crate::EncodeRecipe::try_from_borrowed_in(&source, domain)
-        })) {
-            Ok(Ok(recipe)) => (Some(recipe), Vec::new(), None, None),
-            Ok(Err(failure)) => {
-                let (roles, rejection, incident) = failure.into_parts();
-                let rejection = rejection.map(|failure| match failure {
-                    crate::EncodeRejection::Storage
-                    | crate::EncodeRejection::Plan(
-                        dreamvm_term::RegionSetTermBuildRejection::Allocation
-                        | dreamvm_term::RegionSetTermBuildRejection::Capacity,
-                    ) => Failure::Resources,
-                    _ => Failure::Arguments,
-                });
-                (None, roles, rejection, incident)
+pub fn decode_import_reply<R>(reply: &ImportReply) -> Result<R, ImportError>
+where
+    R: for<'a> BeamDecode<'a>,
+{
+    let scratch = TurnByteScratch::new();
+    reply
+        .slab
+        .with_turn_read(&[], |read, root| {
+            let mut dec = TurnDecoder::new(read, &reply.atoms, &scratch)
+                .with_local_node(&reply.local_node, reply.creation);
+            if let Some(ref res) = reply.resources {
+                dec = dec.with_shared_cold_table(res.as_ref());
             }
-            Err(incident) => (None, Vec::new(), None, Some(incident)),
-        },
-        None => (None, Vec::new(), Some(Failure::Unavailable), None),
-    };
-    let retirement =
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| source.retire())) {
-            Ok(retirement) => retirement,
-            Err(incident) => Err(incident),
-        };
-    for retirement in std::iter::once(retirement).chain(
-        roles
-            .into_iter()
-            .map(|role| std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(role)))),
-    ) {
-        if let Err(later) = retirement {
-            if incident.is_none() {
-                incident = Some(later);
-            } else {
-                retire_process_import_value(later);
+            if let Some(ref nodes) = reply.nodes {
+                dec = dec.with_node_table(nodes.as_ref());
             }
-        }
-    }
-    if let Some(incident) = incident {
-        if let Some(recipe) = recipe {
-            drop(PreparedProcessImport::new(recipe.into_transfer()));
-        }
-        return Err(Failure::Incident(incident));
-    }
-    if let Some(rejection) = rejection {
-        return Err(rejection);
-    }
-    Ok(recipe
-        .expect("successful original argument encoding retains its recipe")
-        .into_transfer())
+            R::decode_beam(&dec, root)
+        })
+        .map_err(ImportError::Decode)
 }
 
-/// Exact prepared import custody before its execution future is polled.
-#[doc(hidden)]
-pub struct PreparedProcessImport(Option<crate::EncodeRecipeTransfer>);
-
-impl PreparedProcessImport {
-    /// Retain the original recipe without granting an execution scope.
-    pub fn new(recipe: crate::EncodeRecipeTransfer) -> Self {
-        Self(Some(recipe))
-    }
-
-    /// Move the original recipe into the existing endpoint exactly once.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the internal move-only recipe custody is missing.
-    pub fn into_recipe(mut self) -> crate::EncodeRecipeTransfer {
-        self.0.take().expect("one original prepared process import")
-    }
-}
-
-impl Drop for PreparedProcessImport {
-    fn drop(&mut self) {
-        if let Some(recipe) = self.0.take() {
-            let (roles, plan) = recipe.restore().into_parts();
-            for role in roles {
-                retire_process_import_value(role);
-            }
-            retire_process_import_value(plan);
-        }
-    }
-}
-
-/// One typed call prepared in an exclusive original-process context.
-///
-/// A serialized service consumes this value in its state-aware Apply action.
-/// Preparation retains no borrowed callback context. Dropping an unused call
-/// releases its arguments without executing BEAM.
+/// Prepared same-PID service import retaining encoded arguments without borrowing
+/// the caller's callback context or local sources.
 pub struct ProcessImport<T> {
     registration: &'static BeamImportRegistration,
-    arguments: PreparedProcessImport,
-    result: std::marker::PhantomData<fn() -> T>,
+    arguments: Vec<DetachedTermSlab>,
+    _marker: PhantomData<fn() -> T>,
+}
+
+impl<T> std::fmt::Debug for ProcessImport<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProcessImport")
+            .field("registration", &self.registration)
+            .field("arity", &self.arguments.len())
+            .finish()
+    }
 }
 
 impl<T> ProcessImport<T> {
-    /// Retain the generated target and its original argument recipe.
+    /// Construct a prepared process import from encoded argument slabs.
     #[doc(hidden)]
-    pub fn new(
+    #[must_use]
+    pub const fn new(
         registration: &'static BeamImportRegistration,
-        arguments: crate::EncodeRecipeTransfer,
+        arguments: Vec<DetachedTermSlab>,
     ) -> Self {
         Self {
             registration,
-            arguments: PreparedProcessImport::new(arguments),
-            result: std::marker::PhantomData,
+            arguments,
+            _marker: PhantomData,
         }
     }
 
-    /// Transfer the exact original recipe into its existing Apply action.
-    #[doc(hidden)]
-    pub fn into_parts(self) -> (&'static BeamImportRegistration, crate::EncodeRecipeTransfer) {
-        (self.registration, self.arguments.into_recipe())
+    /// Borrow the target MFA registration.
+    #[must_use]
+    pub const fn registration(&self) -> &'static BeamImportRegistration {
+        self.registration
+    }
+
+    /// Consume into `(registration, arguments)`.
+    #[must_use]
+    pub fn into_parts(self) -> (&'static BeamImportRegistration, Vec<DetachedTermSlab>) {
+        (self.registration, self.arguments)
     }
 }
 
-/// Exclusive preparation endpoint shared by generated process imports.
-#[doc(hidden)]
-pub trait PrepareProcessImportHost {
-    /// Seal and retire borrowed arguments before returning their owned recipe.
-    fn prepare_process_import<A: ProcessImportArguments>(
-        &mut self,
-        reg: &BeamImportRegistration,
-        arguments: A,
-    ) -> Result<crate::EncodeRecipeTransfer, ImportError>;
+/// Encodes one borrowed import argument into a VM-bound [`DetachedTermSlab`].
+pub trait ImportArgumentEncoder {
+    /// Encode `value` using this host's VM atom, resource, and node tables.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ImportError`] if BEAM imports are unavailable or encoding fails.
+    fn encode_import_arg<T: BeamEncode>(&self, value: &T) -> Result<DetachedTermSlab, ImportError>;
 }
 
-/// Exclusive asynchronous process endpoint used by generated process imports.
-#[doc(hidden)]
-pub trait AsyncProcessImportHost: PrepareProcessImportHost + Send {
-    /// Invoke the original process with its already sealed argument list.
-    fn invoke_process_import(
-        &mut self,
-        reg: &'static BeamImportRegistration,
-        arguments: crate::EncodeRecipeTransfer,
-    ) -> impl Future<Output = Result<OwnedTerm, ImportError>> + Send + '_;
-}
-
-/// Exclusive thread endpoint used by generated process imports.
-#[doc(hidden)]
-pub trait BlockingProcessImportHost: PrepareProcessImportHost {
-    /// Invoke the original process on its original OS thread.
-    fn invoke_process_import(
-        &mut self,
-        reg: &BeamImportRegistration,
-        arguments: crate::EncodeRecipeTransfer,
-    ) -> Result<OwnedTerm, ImportError>;
-}
-
-/// Exclusive cooperative endpoint used by generated process imports.
-#[doc(hidden)]
-pub trait FiberProcessImportHost: PrepareProcessImportHost {
-    /// Park and resume the original coroutine through its process apply.
-    fn invoke_process_import(
-        &mut self,
-        reg: &BeamImportRegistration,
-        arguments: crate::EncodeRecipeTransfer,
-    ) -> Result<OwnedTerm, ImportError>;
-}
-
-/// Decode an original-process import result using the existing owned decoder.
-#[doc(hidden)]
-pub fn decode_process_import<T: Decode>(source: OwnedTerm) -> Result<T, ImportError> {
-    decode_owned(source)
-}
-
-/// The blocking, isolated-eval seam used by generated plain imports.
+/// Helper for `ImportArgumentEncoder` implementations holding VM tables.
 ///
-/// This is a generated-code implementation detail. Application code calls the
-/// typed wrapper with a `Node`; it does not implement this trait.
-#[doc(hidden)]
-pub trait BlockingImportHost {
-    /// Run one selected isolated import from Send-safe typed sources.
-    fn invoke_import(
-        &self,
-        reg: &BeamImportRegistration,
-        args: Vec<EncodeSource>,
-        timeout: Duration,
-    ) -> Result<OwnedTerm, ImportError>;
+/// # Errors
+///
+/// Returns [`ImportError::Encode`] if `value` fails to encode.
+pub fn encode_arg_with_vm_tables<T: BeamEncode>(
+    value: &T,
+    atoms: Arc<AtomTable>,
+    resources: Option<Arc<SharedColdResourceTable>>,
+    nodes: Option<&NodeIdentityTable>,
+    local_node: &Atom,
+    creation: u32,
+) -> Result<DetachedTermSlab, ImportError> {
+    encode_to_detached_slab_with_node(value, atoms, resources, nodes, local_node, creation)
+        .map_err(ImportError::Encode)
 }
 
-/// The asynchronous, isolated-eval seam used by generated `*_async` wrappers.
-#[doc(hidden)]
-pub trait AsyncImportHost {
-    /// Run one selected isolated import from Send-safe typed sources.
+/// Blocking isolated-process import host (`Node`).
+pub trait BlockingImportHost: ImportArgumentEncoder {
+    /// Invoke `registration` on an isolated BEAM process with `timeout`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ImportError`] on undef, exception, timeout, or VM shutdown.
+    fn invoke_import_blocking(
+        &self,
+        registration: &'static BeamImportRegistration,
+        args: Vec<DetachedTermSlab>,
+        timeout: Duration,
+    ) -> Result<ImportReply, ImportError>;
+}
+
+/// Async isolated-process import host (`Node`).
+pub trait AsyncImportHost: ImportArgumentEncoder {
+    /// Invoke `registration` asynchronously on an isolated BEAM process with `timeout`.
     fn invoke_import_async(
         &self,
-        reg: &'static BeamImportRegistration,
-        args: Vec<EncodeSource>,
+        registration: &'static BeamImportRegistration,
+        args: Vec<DetachedTermSlab>,
         timeout: Duration,
-    ) -> impl Future<Output = Result<OwnedTerm, ImportError>> + Send + '_;
+    ) -> impl Future<Output = Result<ImportReply, ImportError>> + Send + '_;
 }
 
-/// The scheduler-fiber isolated-eval seam used by generated `*_fiber`
-/// wrappers.
-#[doc(hidden)]
-pub trait FiberImportHost {
-    /// Run one selected isolated import from destination-owned recipes.
+/// Cooperative fiber isolated-process import host (`Fiber`).
+pub trait FiberImportHost: ImportArgumentEncoder {
+    /// Invoke `registration` from a fiber on an isolated BEAM process with `timeout`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ImportError`] on undef, exception, timeout, or VM shutdown.
     fn invoke_import_fiber(
         &mut self,
-        reg: &BeamImportRegistration,
-        args: Vec<EncodeRecipe>,
+        registration: &'static BeamImportRegistration,
+        args: Vec<DetachedTermSlab>,
         timeout: Duration,
-    ) -> Result<OwnedTerm, ImportError>;
+    ) -> Result<ImportReply, ImportError>;
 }
 
-/// Invoke a selected blocking import and decode its exact owned result.
-#[doc(hidden)]
-pub fn invoke_and_decode<T: Decode, H: BlockingImportHost>(
-    host: &H,
-    reg: &BeamImportRegistration,
-    args: Vec<EncodeSource>,
-    timeout: Duration,
-) -> Result<T, ImportError> {
-    let outcome = host.invoke_import(reg, args, timeout)?;
-    decode_owned(outcome)
-}
-
-/// Invoke a selected asynchronous import and decode its exact owned result.
-#[doc(hidden)]
-pub async fn invoke_and_decode_async<T: Decode, H: AsyncImportHost>(
-    host: &H,
-    reg: &'static BeamImportRegistration,
-    args: Vec<EncodeSource>,
-    timeout: Duration,
-) -> Result<T, ImportError> {
-    let outcome = host.invoke_import_async(reg, args, timeout).await?;
-    decode_owned(outcome)
-}
-
-/// Invoke a selected fiber import and decode its exact owned result.
-#[doc(hidden)]
-pub fn invoke_and_decode_fiber<T: Decode, H: FiberImportHost>(
-    host: &mut H,
-    reg: &BeamImportRegistration,
-    args: Vec<EncodeRecipe>,
-    timeout: Duration,
-) -> Result<T, ImportError> {
-    let outcome = host.invoke_import_fiber(reg, args, timeout)?;
-    decode_owned(outcome)
-}
-
-fn decode_owned<T: Decode>(source: OwnedTerm) -> Result<T, ImportError> {
-    match OwnedDecodeSession::<T>::drive(source, 256) {
-        Ok((source, value)) => {
-            drop(source);
-            Ok(value)
-        }
-        Err((source, rejection)) => Err(match rejection {
-            OwnedDecodeRejection::Typed(error) => ImportError::Decode { source, error },
-            rejection => ImportError::DecodeRejected { source, rejection },
-        }),
+/// Exclusive process context capable of preparing same-PID `#[import(process)]` calls.
+pub trait PrepareProcessImportHost: ImportArgumentEncoder {
+    /// Verify that this runtime supports BEAM execution before encoding arguments.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ImportError::Unavailable`] when BEAM execution is disabled.
+    fn check_process_import_available(&self) -> Result<(), ImportError> {
+        Ok(())
     }
 }
 
-struct IsUndef(bool);
-
-impl Decode for IsUndef {
-    type State = ();
-
-    fn begin_decode() -> Self::State {}
-
-    fn resume_decode(
-        _state: &mut Self::State,
-        cursor: &mut DecodeCursor,
-        work_budget: usize,
-    ) -> DecodeProgress<Self> {
-        if work_budget == 0 {
-            return DecodeProgress::Pending { work_charged: 0 };
-        }
-        let progress = cursor.next(false);
-        match progress {
-            DecodeCursorProgress::Pending { work_charged } => {
-                return DecodeProgress::Pending { work_charged };
-            }
-            DecodeCursorProgress::NeedCapacity {
-                work_charged,
-                required,
-            } => {
-                return DecodeProgress::NeedCursorCapacity {
-                    work_charged,
-                    required,
-                };
-            }
-            DecodeCursorProgress::Failed {
-                rejection,
-                work_charged,
-            } => {
-                return DecodeProgress::Rejected {
-                    rejection,
-                    work_charged,
-                };
-            }
-            DecodeCursorProgress::Ready { work_charged } => {
-                return DecodeProgress::Rejected {
-                    rejection: OwnedDecodeRejection::Projection,
-                    work_charged,
-                };
-            }
-            DecodeCursorProgress::Value { .. } => {}
-        }
-        let value = matches!(
-            cursor.current().map(|value| value.event()),
-            Some(DecodeEvent::Atom(atom)) if atom.as_str() == "undef"
-        );
-        cursor.consume();
-        DecodeProgress::Ready {
-            value: Self(value),
-            work_charged: 1,
-        }
-    }
+/// Async same-PID `#[import(process)]` host (`AsyncProcessContext`, `ServiceInitContext`).
+pub trait AsyncProcessImportHost: PrepareProcessImportHost + Send {
+    /// Execute `registration` under the caller's own PID.
+    fn invoke_process_import(
+        &mut self,
+        registration: &'static BeamImportRegistration,
+        args: Vec<DetachedTermSlab>,
+    ) -> impl Future<Output = Result<ImportReply, ImportError>> + Send + '_;
 }
 
-#[derive(Default)]
-struct FirstFrameDecodeState {
-    phase: u8,
-    after_skip: u8,
-    skip: Option<DecodeSkipState>,
-    list_depth: u32,
-    list_count: u32,
-    frame: FirstFrame,
+/// Blocking OS-thread same-PID `#[import(process)]` host (`ThreadProcessContext`).
+pub trait BlockingProcessImportHost: PrepareProcessImportHost {
+    /// Execute `registration` under the caller's own PID on its OS thread.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ImportError`] on undef, exception, or VM shutdown.
+    fn invoke_process_import(
+        &mut self,
+        registration: &'static BeamImportRegistration,
+        args: Vec<DetachedTermSlab>,
+    ) -> Result<ImportReply, ImportError>;
 }
 
-#[derive(Default)]
-struct FirstFrame {
-    module: Option<erly_symbols::Atom>,
-    function: Option<erly_symbols::Atom>,
-    arity: Option<u32>,
-}
-
-impl Decode for FirstFrame {
-    type State = FirstFrameDecodeState;
-
-    fn begin_decode() -> Self::State {
-        FirstFrameDecodeState::default()
-    }
-
-    fn resume_decode(
-        state: &mut Self::State,
-        cursor: &mut DecodeCursor,
-        work_budget: usize,
-    ) -> DecodeProgress<Self> {
-        if work_budget == 0 || state.phase == 9 {
-            return DecodeProgress::Pending { work_charged: 0 };
-        }
-        let mut charged = 0;
-        while charged < work_budget {
-            if state.phase == 20 {
-                let skip = state.skip.get_or_insert_with(DecodeSkipState::default);
-                match cursor.skip_value(skip, work_budget - charged) {
-                    DecodeCursorProgress::Ready { work_charged } => {
-                        charged += work_charged;
-                        state.skip = None;
-                        state.phase = state.after_skip;
-                        if state.phase == 9 {
-                            return finish_first_frame(state, charged);
-                        }
-                    }
-                    DecodeCursorProgress::Pending { work_charged } => {
-                        return DecodeProgress::Pending {
-                            work_charged: charged + work_charged,
-                        };
-                    }
-                    DecodeCursorProgress::NeedCapacity {
-                        work_charged,
-                        required,
-                    } => {
-                        return DecodeProgress::NeedCursorCapacity {
-                            work_charged: charged + work_charged,
-                            required,
-                        };
-                    }
-                    DecodeCursorProgress::Failed {
-                        rejection,
-                        work_charged,
-                    } => {
-                        return DecodeProgress::Rejected {
-                            rejection,
-                            work_charged: charged + work_charged,
-                        };
-                    }
-                    DecodeCursorProgress::Value { .. } => unreachable!("skip consumes one value"),
-                }
-                continue;
-            }
-
-            let progress = cursor.next(false);
-            match progress {
-                DecodeCursorProgress::Pending { work_charged } => {
-                    return DecodeProgress::Pending {
-                        work_charged: charged + work_charged,
-                    };
-                }
-                DecodeCursorProgress::NeedCapacity {
-                    work_charged,
-                    required,
-                } => {
-                    return DecodeProgress::NeedCursorCapacity {
-                        work_charged: charged + work_charged,
-                        required,
-                    };
-                }
-                DecodeCursorProgress::Failed {
-                    rejection,
-                    work_charged,
-                } => {
-                    return DecodeProgress::Rejected {
-                        rejection,
-                        work_charged: charged + work_charged,
-                    };
-                }
-                DecodeCursorProgress::Ready { work_charged } => {
-                    return DecodeProgress::Rejected {
-                        rejection: OwnedDecodeRejection::Projection,
-                        work_charged: charged + work_charged,
-                    };
-                }
-                DecodeCursorProgress::Value { .. } => {}
-            }
-            let event = cursor.current().expect("first-frame event").event();
-            match state.phase {
-                0 => match event {
-                    DecodeEvent::BeginCons => {
-                        cursor.consume();
-                        state.phase = 1;
-                        charged += 1;
-                    }
-                    _ => {
-                        cursor.consume();
-                        return finish_first_frame(state, charged + 1);
-                    }
-                },
-                1 => match event {
-                    DecodeEvent::BeginTuple { arity } if *arity >= 3 => {
-                        cursor.consume();
-                        state.phase = 2;
-                        charged += 1;
-                    }
-                    _ => {
-                        cursor.consume();
-                        return finish_first_frame(state, charged + 1);
-                    }
-                },
-                2 | 3 => match event {
-                    DecodeEvent::Atom(atom) => {
-                        let atom = atom.clone();
-                        cursor.consume();
-                        if state.phase == 2 {
-                            state.frame.module = Some(atom);
-                        } else {
-                            state.frame.function = Some(atom);
-                        }
-                        state.phase += 1;
-                        charged += 1;
-                    }
-                    _ => {
-                        charged += 1;
-                        state.after_skip = state.phase + 1;
-                        state.phase = 20;
-                    }
-                },
-                4 => match event {
-                    DecodeEvent::Small(value) => {
-                        state.frame.arity = u32::try_from(*value).ok();
-                        cursor.consume();
-                        return finish_first_frame(state, charged + 1);
-                    }
-                    DecodeEvent::Nil => {
-                        state.frame.arity = Some(0);
-                        cursor.consume();
-                        return finish_first_frame(state, charged + 1);
-                    }
-                    DecodeEvent::BeginCons => {
-                        cursor.consume();
-                        state.list_depth = 1;
-                        state.list_count = 1;
-                        state.phase = 5;
-                        charged += 1;
-                    }
-                    _ => {
-                        charged += 1;
-                        state.after_skip = 9;
-                        state.phase = 20;
-                    }
-                },
-                5 => match cursor.skip_value(
-                    state.skip.get_or_insert_with(DecodeSkipState::default),
-                    work_budget - charged,
-                ) {
-                    DecodeCursorProgress::Ready { work_charged } => {
-                        charged += work_charged;
-                        state.skip = None;
-                        state.phase = 6;
-                    }
-                    DecodeCursorProgress::Pending { work_charged } => {
-                        return DecodeProgress::Pending {
-                            work_charged: charged + work_charged,
-                        };
-                    }
-                    DecodeCursorProgress::NeedCapacity {
-                        work_charged,
-                        required,
-                    } => {
-                        return DecodeProgress::NeedCursorCapacity {
-                            work_charged: charged + work_charged,
-                            required,
-                        };
-                    }
-                    DecodeCursorProgress::Failed {
-                        rejection,
-                        work_charged,
-                    } => {
-                        return DecodeProgress::Rejected {
-                            rejection,
-                            work_charged: charged + work_charged,
-                        };
-                    }
-                    DecodeCursorProgress::Value { .. } => unreachable!("skip consumes one value"),
-                },
-                6 => match event {
-                    DecodeEvent::BeginCons => {
-                        let Some(depth) = state.list_depth.checked_add(1) else {
-                            return finish_first_frame(state, charged);
-                        };
-                        let Some(count) = state.list_count.checked_add(1) else {
-                            return finish_first_frame(state, charged);
-                        };
-                        state.list_depth = depth;
-                        state.list_count = count;
-                        cursor.consume();
-                        state.phase = 5;
-                        charged += 1;
-                    }
-                    DecodeEvent::Nil => {
-                        cursor.consume();
-                        state.phase = 7;
-                        charged += 1;
-                    }
-                    _ => return finish_first_frame(state, charged),
-                },
-                7 => match event {
-                    DecodeEvent::End => {
-                        cursor.consume();
-                        state.list_depth -= 1;
-                        charged += 1;
-                        if state.list_depth == 0 {
-                            state.frame.arity = Some(state.list_count);
-                            return finish_first_frame(state, charged);
-                        }
-                    }
-                    _ => return finish_first_frame(state, charged),
-                },
-                _ => unreachable!("first-frame decoder phase is constructed internally"),
-            }
-        }
-        DecodeProgress::Pending {
-            work_charged: charged,
-        }
-    }
-}
-
-fn finish_first_frame(
-    state: &mut FirstFrameDecodeState,
-    work_charged: usize,
-) -> DecodeProgress<FirstFrame> {
-    state.phase = 9;
-    DecodeProgress::Ready {
-        value: std::mem::take(&mut state.frame),
-        work_charged,
-    }
-}
-
-fn decode_shape<T: Decode>(source: OwnedTerm) -> (OwnedTerm, Option<T>) {
-    match OwnedDecodeSession::<T>::drive(source, 256) {
-        Ok((source, value)) => (source, Some(value)),
-        Err((source, _)) => (source, None),
-    }
-}
-
-/// Classify one selected raised import while preserving both exact owners.
-#[doc(hidden)]
-pub fn raised_import_error(exception: BeamException, reg: &BeamImportRegistration) -> ImportError {
-    let BeamException {
-        class,
-        reason,
-        stacktrace,
-    } = exception;
-    let (reason, is_undef) = decode_shape::<IsUndef>(reason);
-    let (stacktrace, frame) = decode_shape::<FirstFrame>(stacktrace);
-    let names_target = class == ExceptionClass::Error
-        && is_undef.is_some_and(|value| value.0)
-        && frame.is_some_and(|frame| {
-            frame
-                .module
-                .as_ref()
-                .is_some_and(|atom| atom.as_str() == reg.module)
-                && frame
-                    .function
-                    .as_ref()
-                    .is_some_and(|atom| atom.as_str() == reg.function)
-                && frame.arity == Some(reg.arity)
-        });
-    if names_target {
-        drop(reason);
-        drop(stacktrace);
-        ImportError::Undef {
-            module: reg.module.to_string(),
-            function: reg.function.to_string(),
-            arity: reg.arity,
-        }
-    } else {
-        ImportError::Raised(BeamException {
-            class,
-            reason,
-            stacktrace,
-        })
-    }
+/// Cooperative fiber same-PID `#[import(process)]` host (`Fiber`).
+pub trait FiberProcessImportHost: PrepareProcessImportHost {
+    /// Execute `registration` under the fiber's own PID.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ImportError`] on undef, exception, or VM shutdown.
+    fn invoke_process_import(
+        &mut self,
+        registration: &'static BeamImportRegistration,
+        args: Vec<DetachedTermSlab>,
+    ) -> Result<ImportReply, ImportError>;
 }
 
 // ---------------------------------------------------------------------------
 // Boot + reload validation
 // ---------------------------------------------------------------------------
 
-/// Whether an import's target `M:F/A` is currently satisfiable, as reported by
-/// the caller's export oracle (the code server).
+/// Whether an import's target `M:F/A` is currently satisfiable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImportTargetStatus {
-    /// The module is loaded and exports `F/A`. The import is satisfied.
+    /// The module is loaded and exports `F/A`.
     Ok,
-    /// The module is loaded but does not export `F/A` (absent or wrong arity).
-    /// This fails boot and identifies a target removed by a later reload.
+    /// The module is loaded but does not export `F/A`.
     MissingExport,
-    /// The module is not loaded yet. Not an error at boot (OTP validates lazily
-    /// at first load); warn and re-check when the module lands.
+    /// The module is not loaded yet.
     ModuleNotLoaded,
 }
 
-/// The outcome of [`NativeImportState::validate_registered_imports`].
+/// Outcome of [`NativeImportState::validate_registered_imports`].
 #[derive(Debug, Default, Clone)]
 pub struct ImportBootReport {
-    /// Imports whose module is loaded but whose `F/A` is missing. A non-empty
-    /// list fails boot with every missing export reported together.
+    /// Imports whose module is loaded but whose `F/A` is missing.
     pub missing: Vec<&'static BeamImportRegistration>,
-    /// Imports whose module is not loaded yet: warn, and validate at first load.
+    /// Imports whose module is not loaded yet.
     pub deferred: Vec<&'static BeamImportRegistration>,
 }
 
-/// A strict import-validation failure for one module load.
-///
-/// The attempted module generation is not made visible. `missing` names every
-/// linked Rust import that generation would break, giving loaders enough
-/// structure to render an actionable error or build a BEAM error term.
+/// Strict import-validation failure for one module load.
 #[derive(Debug, Clone)]
 pub struct StrictImportViolation {
     /// Module whose attempted generation failed validation.
@@ -890,10 +371,6 @@ impl std::fmt::Display for StrictImportViolation {
 impl std::error::Error for StrictImportViolation {}
 
 /// Mutable native-import diagnostics owned by one VM.
-///
-/// Registration records are immutable link-time inventory entries. This state
-/// stores only the VM-dependent result of checking those records against one
-/// code server, plus that VM's strict reload posture.
 pub struct NativeImportState {
     dangling: Mutex<Vec<&'static BeamImportRegistration>>,
     strict: AtomicBool,
@@ -901,6 +378,7 @@ pub struct NativeImportState {
 
 impl NativeImportState {
     /// Construct empty diagnostics with an explicit strict-mode posture.
+    #[must_use]
     pub fn new(strict: bool) -> Self {
         Self {
             dangling: Mutex::new(Vec::new()),
@@ -912,9 +390,7 @@ impl NativeImportState {
     ///
     /// # Panics
     ///
-    /// Panics if the internal `dangling` mutex is poisoned, i.e. another
-    /// thread holding it panicked earlier. This method never panics while
-    /// holding the lock itself.
+    /// Panics if the internal mutex is poisoned.
     pub fn validate_registered_imports(
         &self,
         oracle: impl Fn(&str, &str, u32) -> ImportTargetStatus,
@@ -956,17 +432,9 @@ impl NativeImportState {
 
     /// Validate an attempted module generation under this VM's strict posture.
     ///
-    /// Strict rejection leaves existing diagnostics unchanged because the old
-    /// generation remains active. Warn-mode accepts the generation and updates
-    /// diagnostics to describe it.
-    ///
     /// # Errors
     ///
-    /// Returns `Err(StrictImportViolation)` when [`Self::strict_imports`] is
-    /// `true` and `oracle` reports at least one import registered against
-    /// `module` as [`ImportTargetStatus::MissingExport`]; the violation
-    /// lists every such import. In warn mode (`strict_imports() == false`)
-    /// this never errors, even when imports are missing.
+    /// Returns [`StrictImportViolation`] when strict mode is active and exports are missing.
     pub fn validate_module_reload(
         &self,
         module: &str,
@@ -979,15 +447,9 @@ impl NativeImportState {
 
     /// Check an attempted generation without changing diagnostics.
     ///
-    /// Batch loaders use this for every member before committing any member,
-    /// then call [`Self::record_module_reload`] after the batch is accepted.
-    ///
     /// # Errors
     ///
-    /// Returns `Err(StrictImportViolation)` when [`Self::strict_imports`] is
-    /// `true` and `oracle` reports at least one import registered against
-    /// `module` as [`ImportTargetStatus::MissingExport`]; the violation
-    /// lists every such import. In warn mode this never errors.
+    /// Returns [`StrictImportViolation`] when strict mode is active and exports are missing.
     pub fn check_module_reload(
         &self,
         module: &str,
@@ -1016,9 +478,8 @@ impl NativeImportState {
     ///
     /// # Panics
     ///
-    /// Panics if the internal `dangling` mutex is poisoned, i.e. another
-    /// thread holding it panicked earlier. This method never panics while
-    /// holding the lock itself.
+    /// Panics if the internal mutex is poisoned.
+    #[must_use]
     pub fn dangling_imports(&self) -> Vec<&'static BeamImportRegistration> {
         self.dangling
             .lock()
@@ -1029,12 +490,12 @@ impl NativeImportState {
     /// Copy this VM's dangling registrations for a diagnostic observation.
     ///
     /// # Errors
-    /// Returns an allocation refusal before copying any registration when the
-    /// complete snapshot cannot be admitted.
+    ///
+    /// Returns [`std::collections::TryReserveError`] on allocation refusal.
     ///
     /// # Panics
     ///
-    /// Panics if this VM's native import publication lock is poisoned.
+    /// Panics if the internal mutex is poisoned.
     pub fn try_dangling_imports(
         &self,
     ) -> Result<Vec<&'static BeamImportRegistration>, std::collections::TryReserveError> {
@@ -1051,6 +512,7 @@ impl NativeImportState {
     }
 
     /// Whether this VM refuses a module generation that breaks a linked import.
+    #[must_use]
     pub fn strict_imports(&self) -> bool {
         self.strict.load(Ordering::Relaxed)
     }
@@ -1073,22 +535,13 @@ impl Default for NativeImportState {
 }
 
 impl ImportBootReport {
-    /// Whether boot should fail: at least one target in a loaded module is
-    /// missing.
+    /// Whether boot should fail: at least one target in a loaded module is missing.
+    #[must_use]
     pub fn should_fail_boot(&self) -> bool {
         !self.missing.is_empty()
     }
 }
 
-/// Validate every registered import against `oracle` at boot (existence +
-/// arity). `oracle(module, function, arity)` reports the target's current
-/// status; the caller (which owns the code server) supplies it so this layer
-/// needs no upward dependency.
-///
-/// A `missing` (loaded-but-absent) target populates the dangling table AND the
-/// report's `missing` list (boot fails); a `deferred` (module-not-loaded) target
-/// is warned and re-checked at its first load. On return the dangling table
-/// reflects exactly the loaded-but-missing set.
 fn missing_for_module(
     module: &str,
     oracle: impl Fn(&str, &str, u32) -> ImportTargetStatus,
@@ -1098,11 +551,10 @@ fn missing_for_module(
         if reg.module != module {
             continue;
         }
-        let missing = matches!(
+        if matches!(
             oracle(reg.module, reg.function, reg.arity),
             ImportTargetStatus::MissingExport
-        );
-        if missing {
+        ) {
             now_dangling.push(reg);
         }
     }
@@ -1113,8 +565,6 @@ fn missing_for_module(
 mod tests {
     use super::*;
 
-    // A hand-built registration set standing in for what the macro submits, so
-    // the validator logic is testable without a compiled `#[beam_module]`.
     const RULES_POLICY: BeamImportRegistration = BeamImportRegistration {
         module: "Elixir.Skutter.Rules",
         function: "corridor_policy",
@@ -1152,15 +602,11 @@ mod tests {
 
     #[test]
     fn boot_fails_on_a_loaded_but_missing_target() {
-        // `Elixir.Skutter.Rules` is loaded but dropped `corridor_policy/1`.
         let report = validate(set(), |m, f, a| match (m, f, a) {
             ("Elixir.Skutter.Rules", "corridor_policy", 1) => ImportTargetStatus::MissingExport,
             _ => ImportTargetStatus::Ok,
         });
-        assert!(
-            report.should_fail_boot(),
-            "a loaded-but-missing target must fail boot"
-        );
+        assert!(report.should_fail_boot());
         assert_eq!(report.missing.len(), 1);
         assert_eq!(report.missing[0].function, "corridor_policy");
     }
@@ -1177,7 +623,6 @@ mod tests {
 
     #[test]
     fn boot_defers_a_not_yet_loaded_module() {
-        // `arith` is not loaded yet, so validation is deferred rather than failed.
         let report = validate(set(), |m, _, _| {
             if m == "arith" {
                 ImportTargetStatus::ModuleNotLoaded
@@ -1192,7 +637,6 @@ mod tests {
 
     #[test]
     fn wrong_arity_is_a_missing_export() {
-        // The oracle keys on arity, so a wrong-arity target is MissingExport.
         let report = validate(vec![&ARITH_ADD], |_, _, a| {
             if a == 2 {
                 ImportTargetStatus::MissingExport

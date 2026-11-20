@@ -6,7 +6,7 @@ pub enum Supported<T> {
     Other { enabled: bool },
 }
 
-fn assert_decode<T: Decode>() {}
+fn assert_decode<T: for<'a> Decode<'a>>() {}
 
 fn main() {
     assert_decode::<Supported<u64>>();

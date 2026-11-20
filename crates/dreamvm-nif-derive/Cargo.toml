@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
-description = "Derive macros for DREAM's Rust-to-BEAM codec, messaging, resources, imports, and application config"
+description = "Derive macros for DREAM's Rust-to-BEAM codec, messaging, resources, and imports"
 
 [lib]
 proc-macro = true
@@ -19,8 +19,7 @@ heck = { workspace = true }
 
 [dev-dependencies]
 dreamvm-nif = { path = "../dreamvm-nif" }
-dreamvm-gc = { path = "../dreamvm-gc" }
-dreamvm-term = { path = "../dreamvm-term" }
+dreamvm-core-word = { workspace = true }
 
 [lints]
 workspace = true

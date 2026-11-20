@@ -8,8 +8,6 @@ license.workspace = true
 description = "Typed owned value codec for the native boundary"
 
 [features]
-# The default derives are compile-time only. Disable default features when a
-# lower-level consumer needs only the hand-written scalar codec.
 default = ["derive"]
 derive = ["dep:dreamvm-nif-derive"]
 
@@ -17,22 +15,14 @@ derive = ["dep:dreamvm-nif-derive"]
 dreamvm-core-word = { workspace = true }
 dreamvm-core-heap = { workspace = true }
 dreamvm-core-bif = { workspace = true }
-dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }
-dreamvm-term = { path = "../dreamvm-term" }
-dreamvm-error = { path = "../dreamvm-error" }
-# Typed resource conversion and the resource-author surface live together here.
 dreamvm-resources = { path = "../dreamvm-resources" }
 dreamvm-nif-derive = { path = "../dreamvm-nif-derive", optional = true }
 erly-symbols = { workspace = true }
 num-bigint = { workspace = true }
 num-traits = { workspace = true }
-# Import and resource macros submit immutable registration records at link time.
 inventory = { workspace = true }
 
 [dev-dependencies]
-# Selected codec tests materialize semantic plans in one real process heap.
-dreamvm-gc = { path = "../dreamvm-gc" }
-# Compile-fail snapshots keep derive diagnostics useful to application authors.
 trybuild = { workspace = true }
 
 [lints]

@@ -1,71 +1,64 @@
-//! Fundamental vocabulary and error types for NIF codecs.
+//! Fundamental vocabulary, byte wrappers, request trait, and error types for NIF codecs.
 
-use dreamvm_error::Class as ExceptionClass;
-use dreamvm_term::OwnedTerm;
+/// BEAM exception class raised by an evaluated or imported function.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum ExceptionClass {
+    /// Runtime error (`erlang:error/1,2`).
+    Error,
+    /// Process exit (`erlang:exit/1`).
+    Exit,
+    /// Non-local return (`erlang:throw/1`).
+    Throw,
+}
+
+impl ExceptionClass {
+    /// Canonical lowercase OTP class atom name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Error => "error",
+            Self::Exit => "exit",
+            Self::Throw => "throw",
+        }
+    }
+
+    /// Parse `"error"`, `"exit"`, or `"throw"` (defaulting unknown strings to `Error`).
+    #[must_use]
+    pub fn from_class_str(s: &str) -> Self {
+        match s {
+            "exit" => Self::Exit,
+            "throw" => Self::Throw,
+            _ => Self::Error,
+        }
+    }
+}
+
+impl std::fmt::Display for ExceptionClass {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
 
 /// A BEAM exception owned independently of the process that raised it.
-///
-/// Display prints the exception class and a human-readable semantic reason.
-/// Formatting is bounded and reports truncation or unavailable projection
-/// explicitly. Lists may use cons notation; opaque identities use the canonical
-/// identity types' diagnostic notation. The exact reason and stacktrace remain
-/// available independently of this display.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BeamException {
     /// Whether the runner raised an `error`, `exit`, or `throw`.
     pub class: ExceptionClass,
-    /// Exact canonical exception reason.
-    pub reason: OwnedTerm,
-    /// Exact canonical stacktrace supplied by the runner.
-    pub stacktrace: OwnedTerm,
+    /// Human-readable or atom name of the raised reason.
+    pub reason: String,
+    /// Optional atom name when the raised reason is an atom.
+    pub reason_atom: Option<String>,
 }
 
 impl std::fmt::Display for BeamException {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "{}:", self.class.as_str())?;
-        crate::exception_format::reason(&self.reason, formatter)
+        write!(formatter, "{}:{}", self.class.as_str(), self.reason)
     }
 }
 
 impl std::error::Error for BeamException {}
 
-/// Write a bounded human-readable diagnostic over an immutable owned reason.
-///
-/// This uses the same limits and unavailable markers as [`BeamException`]'s
-/// display. It preserves the source and does not export resource identities.
-///
-/// # Errors
-/// Returns the destination formatter's error if writing the diagnostic fails.
-#[doc(hidden)]
-pub fn format_owned_reason(
-    reason: &OwnedTerm,
-    formatter: &mut std::fmt::Formatter<'_>,
-) -> std::fmt::Result {
-    crate::exception_format::reason(reason, formatter)
-}
-
-/// Runtime helpers used by selected derive expansions.
-#[doc(hidden)]
-pub mod __private {
-    /// Resource derives use the defining crate through this stable path.
-    pub use dreamvm_resources as resources;
-    pub use dreamvm_term::{BuiltTerm, RegionSetTermBuildRejection};
-    pub use erly_symbols::Atom;
-
-    pub use crate::core_codec::{
-        BeamDecode, BeamEncode, CachedAtomKey, CoreDecodeError, CoreEncodeError, FlatMapFieldCache,
-        TermSink, TurnDecoder,
-    };
-    pub use dreamvm_core_word::{BrandWord, RawWord};
-
-    /// Construct one compile-time-bounded protocol atom.
-    #[must_use]
-    pub fn known_atom(name: &'static str) -> Atom {
-        Atom::known(name)
-    }
-}
-
-/// Typed selected codec failure.
+/// Typed shape mismatch failure.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConvError {
     expected: &'static str,
@@ -73,9 +66,10 @@ pub struct ConvError {
 }
 
 impl ConvError {
-    /// Build one selected shape mismatch without exposing a resident view.
+    /// Construct a shape mismatch error.
     #[doc(hidden)]
-    pub fn wrong_type(expected: &'static str, observed: &'static str) -> Self {
+    #[must_use]
+    pub const fn wrong_type(expected: &'static str, observed: &'static str) -> Self {
         Self { expected, observed }
     }
 }
@@ -92,7 +86,7 @@ impl std::fmt::Display for ConvError {
 
 impl std::error::Error for ConvError {}
 
-/// Owned byte buffer encoded as a BEAM binary.
+/// Owned byte buffer encoded as a BEAM binary (`<<...>>`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub struct Bytes(pub(crate) Vec<u8>);
 
@@ -122,6 +116,12 @@ impl From<Vec<u8>> for Bytes {
     }
 }
 
+impl From<&[u8]> for Bytes {
+    fn from(value: &[u8]) -> Self {
+        Self(value.to_vec())
+    }
+}
+
 impl std::ops::Deref for Bytes {
     type Target = [u8];
 
@@ -133,5 +133,64 @@ impl std::ops::Deref for Bytes {
 impl std::borrow::Borrow<[u8]> for Bytes {
     fn borrow(&self) -> &[u8] {
         self.as_slice()
+    }
+}
+
+/// Intentional list of byte integers (`[0..=255]`) across a BEAM boundary,
+/// distinct from [`Bytes`] (`<<...>>` binary).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
+pub struct ByteList(pub Vec<u8>);
+
+impl ByteList {
+    /// Borrow the byte slice.
+    #[must_use]
+    pub fn as_slice(&self) -> &[u8] {
+        &self.0
+    }
+
+    /// Consume into the inner `Vec<u8>`.
+    #[must_use]
+    pub fn into_vec(self) -> Vec<u8> {
+        self.0
+    }
+}
+
+impl From<Vec<u8>> for ByteList {
+    fn from(value: Vec<u8>) -> Self {
+        Self(value)
+    }
+}
+
+impl std::ops::Deref for ByteList {
+    type Target = [u8];
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+/// Associates a typed synchronous `$gen_call` request with its reply type.
+pub trait Request: crate::core_codec::BeamEncode {
+    /// Reply value returned to callers for this request.
+    type Reply: crate::core_codec::BeamEncode + for<'a> crate::core_codec::BeamDecode<'a>;
+}
+
+/// Runtime helpers used by `dreamvm-nif-derive` expansions.
+#[doc(hidden)]
+pub mod __private {
+    pub use dreamvm_core_word::{BrandWord, RawWord};
+    pub use dreamvm_resources as resources;
+    pub use erly_symbols::Atom;
+
+    pub use crate::core_codec::{
+        BeamDecode, BeamEncode, CachedAtomKey, CoreDecodeError, CoreEncodeError, FlatMapFieldCache,
+        TermSink, TurnDecoder,
+    };
+    pub use crate::types::Request;
+
+    /// Construct one compile-time-bounded protocol atom.
+    #[must_use]
+    pub fn known_atom(name: &'static str) -> Atom {
+        Atom::known(name)
     }
 }
