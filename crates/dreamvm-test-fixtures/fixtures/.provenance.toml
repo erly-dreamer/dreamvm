@@ -7,8 +7,8 @@
 
 otp_version      = "29.0.5"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-11-20T07:15:08Z"
-git_commit       = "cb88bbe95a167fda821271837942164de91b24da"
+generated_at     = "2026-11-20T07:26:49Z"
+git_commit       = "8a8493c6d27d3e00577df825039cc1733438b314"
 
 [sources]
 "Elixir.PortedNif.Native" = "1d813b6a87122fa084460f3cacef53e729acc262e76c5ce50aac164c48077a9e"
@@ -527,6 +527,7 @@ trim_test = "299b18911d74a6176a94361d2a635ff6ed33b1fd7e4b174805a5fddd24992ee0"
 trivial_SUITE = "b2275937436fa98545f1792079244aaaadf9691dba06b18cd430735cf646888b"
 try_after_reraise_class = "a2fda2bf5addbcafbea081d421d35176be68a0f851a3da4a882431e63fc4bf9d"
 try_catch_test = "896530565da4ceed5c8897029f12ceea19753bc3eae9ee0e23924b0eb7bd19a5"
+typed_stop_contract = "dd616e7e439e051ac5a3d32c50ea4664ca1259fa32c83405dd2c41d2948299d4"
 unicode_conv_wrapper = "bff248a64242f3021f8f7dc9942eb3dd95e4217f166213460a4f9c958cbb21cd"
 unlink_ack_protocol = "636d6d7bd5c853f098ff63d4794af7d73707743b7a797e9db03af91bebae8ee7"
 unlink_kill_sever = "ea595c95ea7ed3541ac4da8643ecd431f5f800614b17d523d97e238a0b502b6c"

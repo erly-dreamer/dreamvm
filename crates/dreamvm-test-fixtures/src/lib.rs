@@ -274,6 +274,8 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     "native_spawn_contract",
     // BEAM-side gen_server/sys driver for the Rust raw gen_server contract.
     "raw_gen_server_contract",
+    // BEAM-side observer of typed service stop reasons and unknown calls.
+    "typed_stop_contract",
     "native_sys_service",
     "net_kernel_value_probe",
     "node_eval_probe",

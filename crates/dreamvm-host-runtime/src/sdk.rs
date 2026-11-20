@@ -1073,17 +1073,17 @@ pub enum TypedCallReply<R, S: ?Sized> {
     ReplyHibernate(R),
     /// Defer replying (use [`ServiceContext::take_reply_to`] + [`Node::reply`]).
     NoReply,
-    /// Send `reply` to the caller and stop the service with `reason_atom`.
+    /// `{stop, Reason, Reply, State}`: `terminate` runs, then `reply` is sent.
     StopWithReply {
-        /// Reply value sent before stopping.
+        /// Reply value.
         reply: R,
-        /// OTP exit reason atom string (e.g. `"normal"` or `"shutdown"`).
-        reason_atom: String,
+        /// Exit reason.
+        reason: OwnedTerm,
     },
-    /// Stop the service without replying.
+    /// `{stop, Reason, State}` without a reply.
     Stop {
-        /// OTP exit reason atom string.
-        reason_atom: String,
+        /// Exit reason.
+        reason: OwnedTerm,
         #[doc(hidden)]
         _marker: PhantomData<fn() -> S>,
     },
@@ -1092,20 +1092,61 @@ pub enum TypedCallReply<R, S: ?Sized> {
 impl<R, S: ?Sized> TypedCallReply<R, S> {
     /// Reply `reply` and stop the service with `reason`.
     #[must_use]
-    pub fn stop(reply: R, reason: impl Into<String>) -> Self {
+    pub fn stop(reply: R, reason: impl IntoStopReason) -> Self {
         Self::StopWithReply {
             reply,
-            reason_atom: reason.into(),
+            reason: reason.into_stop_reason(),
         }
     }
 
     /// Stop without replying.
     #[must_use]
-    pub fn stop_noreply(reason: impl Into<String>) -> Self {
+    pub fn stop_noreply(reason: impl IntoStopReason) -> Self {
         Self::Stop {
-            reason_atom: reason.into(),
+            reason: reason.into_stop_reason(),
             _marker: PhantomData,
         }
+    }
+}
+
+/// A service exit reason: an [`OwnedTerm`], or an atom given as [`Atom`] or text.
+pub trait IntoStopReason {
+    /// The reason as a term.
+    fn into_stop_reason(self) -> OwnedTerm;
+}
+
+impl IntoStopReason for OwnedTerm {
+    fn into_stop_reason(self) -> OwnedTerm {
+        self
+    }
+}
+
+impl IntoStopReason for Atom {
+    fn into_stop_reason(self) -> OwnedTerm {
+        OwnedTerm::from_atom(self)
+    }
+}
+
+impl IntoStopReason for &Atom {
+    fn into_stop_reason(self) -> OwnedTerm {
+        OwnedTerm::from_atom(self.clone())
+    }
+}
+
+/// The atom named `self`.
+///
+/// # Panics
+///
+/// Panics when `self` is longer than an atom allows, like [`Atom::known`].
+impl IntoStopReason for &str {
+    fn into_stop_reason(self) -> OwnedTerm {
+        OwnedTerm::from_atom(Atom::known(self))
+    }
+}
+
+impl IntoStopReason for String {
+    fn into_stop_reason(self) -> OwnedTerm {
+        self.as_str().into_stop_reason()
     }
 }
 
@@ -1115,10 +1156,10 @@ pub enum TypedAction<S: ?Sized> {
     Continue,
     /// Keep running, hibernating first (`{noreply, State, hibernate}`).
     Hibernate,
-    /// Stop the service with `reason_atom`.
+    /// `{stop, Reason, State}`.
     Stop {
-        /// OTP exit reason atom string.
-        reason_atom: String,
+        /// Exit reason.
+        reason: OwnedTerm,
         #[doc(hidden)]
         _marker: PhantomData<fn() -> S>,
     },
@@ -1127,9 +1168,9 @@ pub enum TypedAction<S: ?Sized> {
 impl<S: ?Sized> TypedAction<S> {
     /// Stop the service with `reason`.
     #[must_use]
-    pub fn stop(reason: impl Into<String>) -> Self {
+    pub fn stop(reason: impl IntoStopReason) -> Self {
         Self::Stop {
-            reason_atom: reason.into(),
+            reason: reason.into_stop_reason(),
             _marker: PhantomData,
         }
     }
@@ -1173,7 +1214,7 @@ pub trait DispatchTypedCalls<S: TypedGenServer> {
 /// What one dispatched typed call produced.
 pub struct CallDispatch {
     reply: Option<DetachedTermSlab>,
-    stop: Option<String>,
+    stop: Option<OwnedTerm>,
     hibernate: bool,
 }
 
@@ -1228,7 +1269,7 @@ where
                 stop: None,
                 hibernate: false,
             }),
-            TypedCallReply::StopWithReply { reply, reason_atom } => {
+            TypedCallReply::StopWithReply { reply, reason } => {
                 let slab = encode_to_detached_slab_with_node(
                     &reply,
                     Arc::clone(&n.atoms),
@@ -1240,13 +1281,13 @@ where
                 .ok()?;
                 Some(CallDispatch {
                     reply: Some(slab),
-                    stop: Some(reason_atom),
+                    stop: Some(reason),
                     hibernate: false,
                 })
             }
-            TypedCallReply::Stop { reason_atom, .. } => Some(CallDispatch {
+            TypedCallReply::Stop { reason, .. } => Some(CallDispatch {
                 reply: None,
-                stop: Some(reason_atom),
+                stop: Some(reason),
                 hibernate: false,
             }),
         }
@@ -1310,7 +1351,7 @@ pub trait TypedGenServer: Send + Sized + 'static {
     }
 
     /// Optional teardown hook invoked when the service stops cleanly.
-    fn terminate(self, _reason_atom: &str, _context: &mut ServiceContext<'_>) {}
+    fn terminate(self, _reason: OwnedTerm, _context: &mut ServiceContext<'_>) {}
 }
 
 /// A typed service whose state can be compacted while it waits.
@@ -1488,7 +1529,7 @@ impl<S: TypedGenServer> Drop for TypedGenServerHome<S> {
                 node: &self.node,
                 current_from: None,
             };
-            st.terminate("shutdown", &mut ctx);
+            st.terminate(OwnedTerm::from_atom(Atom::known("shutdown")), &mut ctx);
         }
     }
 }
@@ -1502,8 +1543,8 @@ impl<S: TypedGenServer> ServiceHomeObj for TypedGenServerHome<S> {
         atom_gen_call: u32,
         atom_gen_cast: u32,
         heap: &mut RegionOwner,
-        outbound: &mut Vec<(RawWord, DetachedTerm)>,
-        alias_outbound: &mut Vec<(u64, DetachedTerm)>,
+        _outbound: &mut Vec<(RawWord, DetachedTerm)>,
+        _alias_outbound: &mut Vec<(u64, DetachedTerm)>,
     ) -> ServiceTurnStep {
         if self.idle_tick(msg) {
             return ServiceTurnStep::YieldMore;
@@ -1541,6 +1582,8 @@ impl<S: TypedGenServer> ServiceHomeObj for TypedGenServerHome<S> {
             },
             Cast(C),
             Info(I),
+            /// A call no request type accepts; carries its request term.
+            UnknownCall(RawWord),
             Unhandled,
         }
 
@@ -1614,7 +1657,7 @@ impl<S: TypedGenServer> ServiceHomeObj for TypedGenServerHome<S> {
                                     dispatched,
                                 };
                             }
-                            return TurnEvent::Unhandled;
+                            return TurnEvent::UnknownCall(req_bw.raw());
                         }
 
                         if arity == 2
@@ -1635,7 +1678,7 @@ impl<S: TypedGenServer> ServiceHomeObj for TypedGenServerHome<S> {
             })
             .unwrap_or(TurnEvent::Unhandled);
 
-        let mut stop_reason_opt: Option<String> = None;
+        let mut stop_reason_opt: Option<OwnedTerm> = None;
         let mut hibernate = false;
         match turn_ev {
             TurnEvent::DispatchedCall {
@@ -1649,11 +1692,9 @@ impl<S: TypedGenServer> ServiceHomeObj for TypedGenServerHome<S> {
                 if let Some(slab) = dispatched.reply
                     && let Some(reply_w) = copy_slab_onto_owner(heap, &slab)
                 {
-                    let tag_w = if let Some(ref_id) = tag_ref_id {
-                        alloc_local_ref_on_owner(heap, ref_id)
-                    } else {
-                        raw_tag
-                    };
+                    // The reply echoes the caller's exact tag; OTP's
+                    // `gen:call` matches `{[alias | Mref], Reply}`, not `Mref`.
+                    let tag_w = raw_tag;
                     ensure_proc_vec_space(&mut heap.young, heap.young_top, 3);
                     let idx = heap.young_top;
                     heap.young[idx] = RawWord::tuple_header(2);
@@ -1662,12 +1703,14 @@ impl<S: TypedGenServer> ServiceHomeObj for TypedGenServerHome<S> {
                     heap.young_top = idx + 3;
                     let tup = RawWord::direct(TAG_TUPLE, SPACE_YOUNG, idx);
                     let det = DetachedTerm::from_owner(heap, tup);
+                    // Deliver now: a stop-with-reply must reach the caller
+                    // before the exit does, as in OTP.
                     if let Some(ref_id) = tag_ref_id
                         && (ref_id & ALIAS_REF_FLAG) != 0
                     {
-                        alias_outbound.push((ref_id, det));
+                        let _ = n.dir.send_alias_reply(RawWord::nil(), ref_id, det);
                     } else {
-                        outbound.push((client_raw, det));
+                        let _ = n.send_detached(client_raw, det);
                     }
                 }
                 stop_reason_opt = stop_reason;
@@ -1683,7 +1726,7 @@ impl<S: TypedGenServer> ServiceHomeObj for TypedGenServerHome<S> {
                 match service.handle_cast(cmsg, &mut ctx) {
                     TypedAction::Continue => {}
                     TypedAction::Hibernate => hibernate = true,
-                    TypedAction::Stop { reason_atom, .. } => stop_reason_opt = Some(reason_atom),
+                    TypedAction::Stop { reason, .. } => stop_reason_opt = Some(reason),
                 }
             }
             TurnEvent::Info(imsg) => {
@@ -1697,13 +1740,33 @@ impl<S: TypedGenServer> ServiceHomeObj for TypedGenServerHome<S> {
                 match service.handle_info(imsg, &mut ctx) {
                     TypedAction::Continue => {}
                     TypedAction::Hibernate => hibernate = true,
-                    TypedAction::Stop { reason_atom, .. } => stop_reason_opt = Some(reason_atom),
+                    TypedAction::Stop { reason, .. } => stop_reason_opt = Some(reason),
                 }
+            }
+            // OTP crashes a server whose handle_call has no clause for a
+            // request; a typed service stops with `{bad_call, Request}`.
+            TurnEvent::UnknownCall(request) => {
+                let bad_call = RawWord::atom(n.atoms.intern("bad_call"));
+                let reason = alloc_tuple_on_owner(heap, &[bad_call, request]);
+                stop_reason_opt = heap
+                    .with_heap_mut(|h| DetachedTermSlab::from_heap(h, reason).ok())
+                    .and_then(|(slab, _)| slab)
+                    .map(|slab| {
+                        OwnedTerm::from_vm_slab(
+                            slab,
+                            Arc::clone(&n.atoms),
+                            Some(Arc::clone(&n.resources)),
+                            Some(Arc::clone(&n.nodes)),
+                            n.node_atom.clone(),
+                            n.creation,
+                        )
+                    })
+                    .or_else(|| Some(OwnedTerm::from_atom(Atom::known("bad_call"))));
             }
             TurnEvent::Unhandled => {}
         }
 
-        if let Some(reason_str) = stop_reason_opt {
+        if let Some(reason) = stop_reason_opt {
             let mut ctx = ServiceContext {
                 self_pid: self.self_pid.clone(),
                 raw_pid: self_pid,
@@ -1711,13 +1774,15 @@ impl<S: TypedGenServer> ServiceHomeObj for TypedGenServerHome<S> {
                 node: &self.node,
                 current_from: None,
             };
-            service.terminate(&reason_str, &mut ctx);
-            let reason_atom = if reason_str == "normal" {
-                ATOM_NORMAL
+            service.terminate(reason.clone(), &mut ctx);
+            if reason.as_atom().is_some_and(|a| a.as_str() == "normal") {
+                ServiceTurnStep::stop_atom(ATOM_NORMAL)
             } else {
-                n.atoms.intern(&reason_str)
-            };
-            ServiceTurnStep::stop_atom(reason_atom)
+                match crate::core_host::encode_to_detached(&reason, &n.atoms, Some(&n.resources)) {
+                    Ok(reason) => ServiceTurnStep::Stop { reason },
+                    Err(_) => ServiceTurnStep::stop_atom(n.atoms.intern("system_limit")),
+                }
+            }
         } else {
             self.park(service, hibernate);
             ServiceTurnStep::YieldMore
@@ -5046,6 +5111,16 @@ fn detached_to_slab(det: &DetachedTerm) -> Option<DetachedTermSlab> {
     let w = det.materialize_into(&mut temp);
     temp.with_heap_mut(|h| DetachedTermSlab::from_heap(h, w).ok())
         .and_then(|(opt, _)| opt)
+}
+
+/// Allocates the tuple `elems` on `owner`'s young heap.
+fn alloc_tuple_on_owner(owner: &mut RegionOwner, elems: &[RawWord]) -> RawWord {
+    ensure_proc_vec_space(&mut owner.young, owner.young_top, elems.len() + 1);
+    let idx = owner.young_top;
+    owner.young[idx] = RawWord::tuple_header(elems.len());
+    owner.young[idx + 1..idx + 1 + elems.len()].copy_from_slice(elems);
+    owner.young_top = idx + 1 + elems.len();
+    RawWord::direct(TAG_TUPLE, SPACE_YOUNG, idx)
 }
 
 pub(crate) fn copy_slab_onto_owner(
