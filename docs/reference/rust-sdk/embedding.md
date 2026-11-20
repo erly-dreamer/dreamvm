@@ -216,12 +216,41 @@ start another VM. The [interop testing example](../../../examples/interop-testin
 uses this path for a small module created during a test.
 
 Adding modules to the code path does not start the applications that own them.
-`VmConfig::start_application("elixir")` names an application the VM should
-boot before `Vm::start` returns. It uses OTP's
-`application:ensure_all_started/1`, so declared dependencies start first, and
-repeated calls keep the first requested order. If a configured application
-cannot start, `Vm::start` returns `BootError::Beam` with stage
-`BeamBootStage::ApplicationBoot` instead of a usable VM.
+Name the applications the VM should boot before `Vm::start` returns:
+
+```rust,no_run
+use std::time::Duration;
+use dreamvm_native::prelude::*;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // The paths name host OTP and Elixir installations.
+    let vm = Vm::start_blocking(
+        VmConfig::new()
+            .library_dir("/usr/lib/erlang/lib")
+            .library_dir("/usr/lib/elixir/lib")
+            .start_application("elixir"),
+    )?;
+
+    let compiled: OwnedTerm = vm.node().eval_blocking(
+        "Elixir.Code",
+        "compile_string",
+        &["defmodule Sample do\n  def answer, do: 42\nend".to_owned()],
+        Duration::from_secs(10),
+    )?;
+    drop(compiled);
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+    Ok(())
+}
+```
+
+Boot starts `kernel` and `stdlib` through OTP's application controller, then
+each requested application with `application:ensure_all_started/1`, so
+declared dependencies start first. `start_applications([...])` names several
+at once; repeating a name keeps its first position. If an application cannot
+start, `Vm::start` returns `BootError::Beam` at `BeamBootStage::ApplicationBoot`
+whose `as_application_boot_source()` is a `BootExecError` carrying the OTP
+reason term. `Vm::stop` shuts those applications down in reverse order, as
+`init` does, before stopping the VM.
 
 The checked [embedded Elixir example](../../../examples/embedded-elixir) takes
 this filesystem-backed development path through a complete application. It
@@ -256,7 +285,9 @@ fn config(
     )?;
     let applications = ApplicationBundle::new([application])?;
     let runtime = RuntimeBundle::otp(otp_zip, applications)?;
-    Ok(VmConfig::new().runtime_bundle(runtime))
+    Ok(VmConfig::new()
+        .runtime_bundle(runtime)
+        .start_application("my_app"))
 }
 ```
 
