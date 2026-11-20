@@ -386,6 +386,10 @@ pub mod embed {
     //! or the [`NativeImportTargets`] a loaded module is missing.
     //!
     //! [`core`] holds the lower VM owner that [`Vm`] is built on.
+    /// Why the `kernel` application's keys could not be loaded, from
+    /// [`BeamBootError::as_kernel_application_source`].
+    #[cfg(feature = "beam")]
+    pub use dreamvm_core_code::AppKeysLoadError;
     pub use dreamvm_host_runtime::boot_error::{
         BootExecError, NativeImportTargets, SchedulerRuntimeError,
     };

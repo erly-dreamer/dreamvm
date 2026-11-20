@@ -83,3 +83,13 @@ The exact Phoenix contract and callback result shapes live in
 [the design](../design/rust-liveview.md). Real WebSocket consumers use the
 application's locked Phoenix code; Rust template and event tests qualify
 escaping, field decoding and change tracking separately.
+
+## Verification
+
+```console
+cargo nextest run -p dreamvm-liveview
+cargo test -p dreamvm-liveview --doc doc_pages
+```
+
+The `doc_pages` doctest compiles the `rust` blocks in the
+[Phoenix LiveView guide](../guides/phoenix-liveview.md).

@@ -14,6 +14,7 @@ The [Tokenboard example](../../examples/tokenboard/) supplies typed scalar
 assigns and enum events through `dreamvm-liveview`:
 
 ```rust
+# use dreamvm_liveview::{Assigns, LiveEvent};
 #[derive(Assigns)]
 struct CounterAssigns {
     count: i64,
@@ -27,6 +28,7 @@ enum CounterEvent {
     Rename { label: String },
     Push,
 }
+# fn main() {}
 ```
 
 Implement `LiveView::mount`, `handle_event`, and optionally `handle_info`, then

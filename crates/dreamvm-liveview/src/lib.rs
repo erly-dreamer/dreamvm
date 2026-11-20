@@ -1232,3 +1232,14 @@ pub const ADAPTER_EX: &str = include_str!("../sources/dreamvm_liveview_adapter.e
 pub const ADAPTER_BEAM: &[u8] = include_bytes!("../fixtures/Elixir.DreamVM.LiveView.Adapter.beam");
 /// BEAM module name for the generic adapter.
 pub const ADAPTER_MODULE: &str = "Elixir.DreamVM.LiveView.Adapter";
+
+/// Compiles the Rust snippets in the Phoenix LiveView guide.
+///
+/// The page becomes one item whose documentation is the page, so rustdoc runs
+/// every `rust` block as a doctest. Filter it with
+/// `cargo test -p dreamvm-liveview --doc doc_pages`.
+#[cfg(doctest)]
+mod doc_pages {
+    #[doc = include_str!("../../../docs/guides/phoenix-liveview.md")]
+    pub struct GuidePhoenixLiveView;
+}
