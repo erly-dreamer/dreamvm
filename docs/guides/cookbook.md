@@ -1,38 +1,44 @@
 # Rust process recipes
 
 These small patterns cover mailbox work that appears in many native services.
-They assume `use dreamvm_native::prelude::*;` and a running `Vm`. Recipes
-that need mailbox internals, fiber deadlines, or supervision policy import
-those specialist names from `messaging` or `process`. Start with [Coming from
-Rust](../guides/coming-from-rust.md) if the process homes or typed message codec are
-new to you.
+They assume `use dreamvm_native::prelude::*;` and a running `Vm`. Recipes that
+need supervision or receive errors import those names from `process`. Start
+with [Coming from Rust](../guides/coming-from-rust.md) if the process homes or
+typed message codec are new to you.
 
 ## Keep a message for the next protocol phase
 
 Async and thread receives take the head of the mailbox. If a service has a
-short, explicit phase change, it can retain raw messages that belong to the
-next phase and classify them later:
+short, explicit phase change, it can keep messages that belong to the next
+phase and decode them later:
 
-```rust,ignore
-use std::collections::VecDeque;
-use dreamvm_native::messaging::{KernelMask, classify};
+```rust
+# use std::collections::VecDeque;
+# use dreamvm_native::prelude::*;
+# #[derive(Decode)]
+# enum Handshake { Ready }
+# #[derive(Decode)]
+# enum Command { Work(u64) }
+# fn handle_running_message(_: Command) {}
+let worker = ProcessSpec::async_task(|mut ctx| async move {
+    let mut later = VecDeque::<OwnedTerm>::new();
 
-let mut later = VecDeque::<OwnedTerm>::new();
-
-while let Some(delivery) = ctx.recv::<Handshake>().await {
-    match delivery {
-        Delivery::Info(Handshake::Ready) => break,
-        Delivery::Foreign(term) => later.push_back(term),
-        Delivery::Call { from, .. } => {
-            let _ = ctx.reply(from, HandshakeReply::NotReady);
+    while let Some(delivery) = ctx.recv::<Handshake>().await {
+        match delivery {
+            Delivery::Info(Handshake::Ready) => break,
+            Delivery::Foreign(term) => later.push_back(term),
+            _ => {}
         }
-        _ => {}
     }
-}
 
-while let Some(term) = later.pop_front() {
-    handle_running_message(classify::<Command>(term, KernelMask::EMPTY));
-}
+    while let Some(term) = later.pop_front() {
+        if let Ok(command) = term.decode::<Command>() {
+            handle_running_message(command);
+        }
+    }
+    Ok(())
+});
+# let _ = worker;
 ```
 
 `Delivery` owns its data, and `Foreign` keeps the original term intact, so the
@@ -44,97 +50,132 @@ Do not silently stash a decoded `Call`. It owns the caller's `ReplyTo`, and the
 caller may time out while the request waits. Reply with a useful protocol
 result, process the call now, or make delayed service explicit.
 
-Fibers can avoid a manual stash when waiting for one of several known reply,
-monitor, or timer references:
-
-```rust,ignore
-use std::time::Duration;
-
-let delivery = fiber.recv_refs::<Command>(&pending_refs, Duration::from_millis(500))?;
-```
-
-Other mailbox entries remain in place. Prefer `Fiber::call` for one request;
-it owns the reply reference, monitor, deadline, and cleanup.
-
 ## Drain messages that are already queued
 
-`AsyncCtx::probe().await` asks the resident owner to inspect eligible mail.
-`ThreadCtx::probe` blocks its admitted thread for the same owner roundtrip.
-Neither waits for a later arrival. These are useful after an explicit stop
-command when the service promises to finish work
-that has already reached its mailbox:
+`try_recv` takes the next message without waiting. It is useful after an
+explicit stop command when the service promises to finish work that has
+already reached its mailbox:
 
-```rust,ignore
-use dreamvm_native::process::TryRecvError;
-
-loop {
-    match ctx.probe::<Command>().await {
-        Ok(delivery) => finish_queued(delivery),
-        Err(TryRecvError::Empty) => break,
-        Err(TryRecvError::Closed) => return Ok(()),
+```rust
+# use dreamvm_native::prelude::*;
+# use dreamvm_native::process::TryRecvError;
+# #[derive(Decode)]
+# enum Command { Work(u64) }
+# fn finish_queued(_: Delivery<Command>) {}
+let worker = ProcessSpec::async_task(|mut ctx| async move {
+    // ... after the stop command arrives:
+    loop {
+        match ctx.try_recv::<Command>() {
+            Ok(delivery) => finish_queued(delivery),
+            Err(TryRecvError::Empty) => break,
+            Err(TryRecvError::Closed) => return Ok(()),
+        }
     }
-}
+    Ok(())
+});
+# let _ = worker;
 ```
 
 An empty result is only a snapshot. A sender can enqueue another message after
 the drain finishes. Define the cutoff in the protocol, for example by stopping
-new producers before sending the stop command. Do not poll a probe or `try_recv` in a busy
-loop while waiting for future work; return to `recv` instead.
+new producers before sending the stop command. Do not poll `try_recv` in a busy
+loop while waiting for future work; return to `recv` instead. `ThreadCtx` has
+the same `try_recv`.
 
-Fibers expose the same nonblocking idea without a closed state:
+A fiber's `try_recv` returns `None` when nothing is queued:
 
-```rust,ignore
-while let Some(delivery) = fiber.try_recv::<Command>() {
-    finish_queued(delivery);
-}
+```rust
+# use dreamvm_native::prelude::*;
+# #[derive(Decode)]
+# enum Command { Work(u64) }
+# fn finish_queued(_: Delivery<Command>) {}
+let worker = ProcessSpec::fiber(|fiber| {
+    while let Some(delivery) = fiber.try_recv::<Command>() {
+        finish_queued(delivery);
+    }
+    Ok(())
+});
+# let _ = worker;
 ```
 
 ## Reply after work leaves the process
 
-Reply through the process context when possible. It preserves the process as
-the sender for tracing and sequential-trace propagation:
+Reply through the process context when the answer is ready in the same body:
 
-```rust,ignore
-let _ = ctx.reply(from, answer);
+```rust
+# use dreamvm_native::prelude::*;
+# #[derive(Decode, Encode, Request)]
+# #[term(tuple)]
+# #[reply(u64)]
+# struct Lookup { key: u64 }
+let worker = ProcessSpec::async_task(|mut ctx| async move {
+    while let Some(delivery) = ctx.recv::<Lookup>().await {
+        if let Delivery::Call { msg, from } = delivery {
+            let _ = ctx.reply(from, msg.key * 2);
+        }
+    }
+    Ok(())
+});
+# let _ = worker;
 ```
 
-If work must continue in a detached task, move the single-use `ReplyTo` into
-that task and reply through a cloned `Node`:
+A typed service that must finish the work elsewhere returns
+`TypedCallReply::NoReply`, takes the single-use `ReplyTo` from its context, and
+answers later through a `Node`:
 
-```rust,ignore
-let reply_node = node.clone();
-
-if let Some(Delivery::Call { msg, from }) = ctx.recv::<Lookup>().await {
-    let reply_node = reply_node.clone();
-    tokio::spawn(async move {
-        let answer = fetch(msg).await;
-        let _ = reply_node.reply(from, answer).await;
-    });
+```rust
+# use dreamvm_native::prelude::*;
+# #[derive(Decode, Encode, Request)]
+# #[term(tuple)]
+# #[reply(u64)]
+# struct Lookup { key: u64 }
+# async fn fetch(request: Lookup) -> u64 { request.key }
+# struct Directory;
+# impl TypedGenServer for Directory {
+#     type Calls = Lookup;
+#     type Cast = NoMessage;
+#     type Info = NoMessage;
+# }
+impl HandleCall<Lookup> for Directory {
+    fn handle_call(
+        &mut self,
+        request: Lookup,
+        context: &mut ServiceContext<'_>,
+    ) -> TypedCallReply<u64, Self> {
+        if let Some(from) = context.take_reply_to() {
+            let node = context.node().clone();
+            tokio::spawn(async move {
+                let answer = fetch(request).await;
+                let _ = node.reply(from, answer);
+            });
+        }
+        TypedCallReply::NoReply
+    }
 }
 ```
 
-A caller that has timed out has already cancelled its alias, so the late reply
-is dropped instead of becoming mailbox garbage. `Node::reply` also rejects a
-capability received by another VM, which matters when several unnamed VMs have
-overlapping local pid and reference values. The reply waits for bounded VM
-ingress capacity; dropping it before ingress accepts the operation sends
-nothing. The detached task is outside the process's failure boundary: if it
-panics or is cancelled, no reply is sent. For a `TypedGenServer`, prefer
-`TypedCallReply::defer`; DREAM then owns this pattern and keeps the service
-responsive while the future runs. A deferred future is service-owned: its
-panic exits the service with `{rust_panic, Message}`, and service or VM shutdown
-cancels it. Use the manual `Node::reply` form only when detached failure
-semantics are deliberate.
+A caller that has timed out has already retired its reply alias, so a late
+reply is dropped instead of becoming mailbox garbage. The detached task is
+outside the service's failure boundary: if it panics or is cancelled, no reply
+is sent, and the caller sees `CallError::Timeout`.
 
 ## Supervise a typed service
 
 A supervisor needs a recipe it can run again, not a service value it can only
 move once. Return fresh state from the child factory:
 
-```rust,ignore
-use dreamvm_native::process::{Child, ServiceSpec, SupervisorSpec};
+```rust
+# use dreamvm_native::prelude::*;
+# struct Counter { value: u64 }
+# impl TypedGenServer for Counter {
+#     type Calls = NoMessage;
+#     type Cast = NoMessage;
+#     type Info = NoMessage;
+# }
+use dreamvm_native::process::{Child, SupervisorSpec};
 use std::time::Duration;
 
+# async fn start(node: &Node) -> Result<(), Box<dyn std::error::Error>> {
 let counter = Child::service(
     // The supervisor's id and the process's registered name serve different
     // jobs, so they do not have to match.
@@ -150,11 +191,14 @@ let supervisor = node
             .child(counter),
     )
     .await?;
+# let _ = supervisor;
+# Ok(())
+# }
 ```
 
 Leave `.registered(...)` off the `ServiceSpec` when the child only needs the
-VM-scoped handle returned by `SupervisorHandle::children`. If the service
-implements `TypedHibernate`, use `ServiceSpec::hibernating_typed` and pass its
+handle returned by `SupervisorHandle::children`. If the service implements
+`TypedHibernate`, use `ServiceSpec::hibernating_typed` and pass its
 `HibernateAfter` policy. The factory runs for the first child and every
 restart. Factories run briefly on a VM scheduler thread, so use them to
 assemble state from ready values rather than to wait on network or filesystem
@@ -162,7 +206,7 @@ work.
 
 For a raw `GenServer` that implements `Hibernate`, use
 `ServiceSpec::hibernating_gen_server` inside `Child::service`. It runs `G::init`
-for every replacement and preserves the same `HibernateAfter` policy across
+for every replacement and keeps the same `HibernateAfter` policy across
 restarts.
 
 ## Supervise a restartable process home
@@ -170,17 +214,23 @@ restarts.
 A supervisor child is a factory, not one `ProcessSpec`. Each restart needs a
 fresh process body because the body closure is consumed when it starts:
 
-```rust,ignore
+```rust
+# use dreamvm_native::prelude::*;
+# #[derive(Decode)]
+# enum Command { Work(u64) }
+# fn handle(_: Delivery<Command>) -> Result<(), FiberExit> { Ok(()) }
 use dreamvm_native::process::{Child, RestartType, Shutdown, SupervisorSpec};
 use std::time::Duration;
 
+# async fn start(node: &Node) -> Result<(), Box<dyn std::error::Error>> {
 let worker = Child::process(atom("worker"), || {
     ProcessSpec::async_task(|mut ctx| async move {
         while let Some(delivery) = ctx.recv::<Command>().await {
-            handle(delivery, &ctx)?;
+            handle(delivery)?;
         }
         Ok(())
-    }).registered(atom("worker"))
+    })
+    .registered(atom("worker"))
     .init_timeout(Duration::from_secs(1))
 })
 .restart(RestartType::Transient)
@@ -194,6 +244,9 @@ let supervisor = node
             .child(worker),
     )
     .await?;
+# let _ = supervisor;
+# Ok(())
+# }
 ```
 
 `Transient` restarts after an abnormal exit, but not after `normal`, `shutdown`,
@@ -212,13 +265,19 @@ links, thread admission, and all three homes in a Rust-only runtime.
 `spawn_supervisor` returns a `SupervisorHandle`. It behaves like the
 supervisor's process handle and also owns the named-child controls:
 
-```rust,ignore
+```rust
+# use dreamvm_native::prelude::*;
+# use dreamvm_native::process::{AsyncProcessSpec, Child, SupervisorHandle};
+# fn report_worker() -> AsyncProcessSpec {
+#     ProcessSpec::async_task(|_ctx| async { Ok(()) })
+# }
+# async fn manage(supervisor: &SupervisorHandle) -> Result<(), Box<dyn std::error::Error>> {
 let worker_id = atom("report_worker");
 let worker = supervisor
-    .start_child(Child::process(worker_id.clone(), || report_worker()))
+    .start_child(Child::process(worker_id.clone(), report_worker))
     .await?;
 
-// The snapshot contains a VM-scoped ProcessHandle for every running child.
+// The snapshot contains a ProcessHandle for every running child.
 let children = supervisor.children().await?;
 
 supervisor.terminate_child(worker_id.clone()).await?;
@@ -227,20 +286,20 @@ assert_ne!(worker.pid(), replacement.pid());
 
 supervisor.terminate_child(worker_id.clone()).await?;
 supervisor.delete_child(worker_id).await?;
+# let _ = children;
+# Ok(())
+# }
 ```
 
 Termination waits for the shutdown policy to settle. A non-temporary child
 keeps its specification in the stopped state, so it can be restarted or
 deleted. A temporary child removes itself when terminated. Delete rejects a
-running child; this makes an accidental loss of supervision state visible.
+running child, which makes an accidental loss of supervision state visible.
 
 The blocking methods have the same names with a `_blocking` suffix. They run
 directly on ordinary threads and in `tokio::task::spawn_blocking`. A direct
 multi-thread Tokio call hands its worker off, but prefer the async method so the
-rest of the task can continue; a current-thread runtime panics. Once the
-supervisor has accepted a state-changing async command, dropping that future
-does not undo the operation. Read `children()` when cancelled application work
-needs to reconcile its view.
+rest of the task can continue; a current-thread runtime panics.
 
 ## Continue from here
 

@@ -1,9 +1,9 @@
 # OTP applications
 
 DREAM's tooling asks you about applications in several places — `dreamvm daemon
---start my_app`, `[[applications]]` in a build manifest, `#[app_env]` reading
-"the live OTP application environment", `VmConfig::start_application`. If you
-come from Rust, none of that has an obvious referent.
+--start my_app`, `[[applications]]` in a build manifest,
+`VmConfig::start_application`. If you come from Rust, none of that has an
+obvious referent.
 
 An *application* is OTP's unit of packaging and startup. This page explains
 what that means and where it shows up in DREAM.
@@ -53,18 +53,9 @@ Each application carries its own configuration namespace, set from
 defaults, and read at runtime.
 
 The important property is that it is *live*: a value changed while the node
-runs is visible to the next read. DREAM's `#[app_env]` generates typed readers
-over exactly this: it is reading VM state, not a compile-time constant.
-
-```rust
-#[app_env("my_app")]
-mod config {
-    #[env]
-    pub fn increment_scale() -> u64;
-}
-```
-
-See [Native functions](native-functions.md) for the surrounding BIF.
+runs is visible to the next read. Rust code reads it the way BEAM code does,
+for example with `node.eval("application", "get_env", ...)`: it is reading VM
+state, not a compile-time constant.
 
 ## Where applications show up in DREAM
 

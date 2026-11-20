@@ -20,9 +20,12 @@ A `#[bif]` is charged 1 reduction by default. When the work scales with an
 argument, say so:
 
 ```rust
-#[bif(cost = "len(arg1) / 16 + 1")]
-fn process_list(values: Vec<i64>) -> u64 {
-    // ...
+use dreamvm_native::bif::{BifCtx, BifRet, BifVal, bif};
+
+#[bif(module = "my_lists", arity = 1, cost = "len(arg1) / 16 + 1")]
+fn process_list<'call>(_ctx: &mut BifCtx<'call>, args: &[BifVal<'call>]) -> BifRet<'call> {
+    // ... walk the list in args[0] ...
+    BifRet::ok(args[0])
 }
 ```
 
@@ -31,8 +34,8 @@ proportional work is what keeps it from starving the scheduler; leaving it off
 for a genuinely constant function is correct.
 
 Declared cost is not preemption — it is the body cooperating. Work that
-cannot be bounded at all should leave the scheduler instead: a dirty BIF
-(`#[bif(schedule = "dirty_cpu")]`) or a thread process. See
+cannot be bounded at all should leave the scheduler instead: `#[bif]` has no
+dirty-scheduler option, so move it to an async or thread process. See
 [Environment and suspension](env-and-suspend.md).
 
 ## Process home tradeoffs
@@ -62,7 +65,7 @@ is to everything else, as tail latency.
 
 If work must block, or takes longer than roughly a millisecond:
 
-1. Move it to a thread process or a dirty BIF, or
+1. Move it to a thread process, or
 2. break it into bounded chunks with declared reduction costs between them.
 
 ## Message shape

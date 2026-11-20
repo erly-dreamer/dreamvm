@@ -29,11 +29,23 @@ So the option you reach for depends on which build you are in:
 The default answer, and the one that works everywhere: give the state to a
 process and let everyone else ask it.
 
-```rust
+```rust,no_run
+# use dreamvm_native::prelude::*;
+# struct RouteTable;
+# impl RouteTable { fn load() -> Self { RouteTable } }
+# impl TypedGenServer for RouteTable {
+#     type Calls = NoMessage;
+#     type Cast = NoMessage;
+#     type Info = NoMessage;
+# }
+# use dreamvm_native::process::SpawnError;
+# fn start(node: &Node) -> Result<(), SpawnError> {
 node.spawn_service_blocking(
     ServiceSpec::typed(|| RouteTable::load())
         .registered(atom("route_table")),
 )?;
+# Ok(())
+# }
 ```
 
 Readers call it by name, so a supervisor restart is invisible to them. The
@@ -57,11 +69,18 @@ sees.
 From Rust, reach it the same way you reach any BEAM function — a typed import:
 
 ```rust
+# use dreamvm_native::prelude::*;
+# use dreamvm_native::codec::Bytes;
+# use dreamvm_native::imports::beam_module;
+# #[derive(Decode)]
+# #[term(tuple)]
+# pub struct Row { key: Bytes, hits: u64 }
 #[beam_module("ets")]
 mod ets {
     #[import]
     pub fn lookup(table: Atom, key: Bytes) -> Vec<Row>;
 }
+# fn main() {}
 ```
 
 This is a normal BEAM call with a normal deadline, so it is cheaper than a
