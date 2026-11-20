@@ -1,5 +1,5 @@
-//! `dreamvm:build_info/0`, `dreamvm:resource_info/0,1` and
-//! `dreamvm:blocking_pool_info/0` on the `dreamvm`
+//! `dreamvm:build_info/0`, `dreamvm:resource_info/0,1`,
+//! `dreamvm:blocking_pool_info/0` and `dreamvm:native_info/0,1` on the `dreamvm`
 //! command-line VM.
 //!
 //! The `dreamvm` namespace is a DREAM extension, so there is no OTP oracle: the
@@ -34,6 +34,10 @@ const PROBE_BODY: &str = r#"
     Pr("blocking_pool",
        {lists:sort(maps:keys(Pool)), is_integer(maps:get(in_flight, Pool)),
         is_integer(maps:get(pool_size, Pool))}),
+    {Natives, Cont} = dreamvm:native_info(),
+    Pr("native_info_page", {is_list(Natives), Cont =:= '$end_of_natives' orelse is_tuple(Cont)}),
+    Pr("native_info_beam_pid", dreamvm:native_info(self())),
+    Pr("native_info_bad", Try(fun() -> dreamvm:native_info(not_a_pid) end)),
     Pr("spawn_native_exported",
        lists:member({spawn_native, 2}, dreamvm:module_info(exports))),
     halt(0).
@@ -72,6 +76,9 @@ fn dreamvm_info_functions_answer_on_the_cli_vm() {
         "unregistered=undefined",
         "non_atom={error,badarg}",
         "blocking_pool={[in_flight,pool_size],true,true}",
+        "native_info_page={true,true}",
+        "native_info_beam_pid=undefined",
+        "native_info_bad={error,badarg}",
         "spawn_native_exported=true",
     ]
     .join("\n");

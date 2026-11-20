@@ -129,3 +129,69 @@ fn blocking_pool_info_counts_the_thread_homes_that_hold_permits() {
     }
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
+
+fn probe_with<A: dreamvm_nif::core_codec::BeamEncode>(vm: &Vm, function: &str, arg: &A) -> String {
+    vm.node()
+        .eval_blocking(
+            "dreamvm_info_contract",
+            function,
+            std::slice::from_ref(arg),
+            TIMEOUT,
+        )
+        .expect("probe runs")
+}
+
+#[test]
+fn native_info_describes_native_processes() {
+    let vm = boot();
+    let node = vm.node();
+    let (ready_tx, ready) = mpsc::channel();
+    let mut fibers = Vec::new();
+    // Enough fibers to need a second page, plus one thread home.
+    for _ in 0..300 {
+        let ready_tx = ready_tx.clone();
+        fibers.push(
+            node.spawn_process_blocking(ProcessSpec::fiber(move |fiber| {
+                let _ = ready_tx.send(());
+                // Any delivery releases the fiber.
+                let _ = fiber.recv::<String>();
+                Ok(())
+            }))
+            .expect("fiber starts"),
+        );
+    }
+    let thread = node
+        .spawn_process_blocking(ProcessSpec::thread(move |mut ctx| {
+            ctx.ready();
+            while !matches!(ctx.recv::<String>(), Some(Delivery::Info(stop)) if stop == "stop") {}
+            Ok(())
+        }))
+        .expect("thread home starts");
+    for _ in 0..300 {
+        ready.recv_timeout(TIMEOUT).expect("fiber is running");
+    }
+
+    let results = [
+        probe_with(&vm, "native_info_fiber", fibers[0].pid()),
+        probe_with(&vm, "native_info_fiber", fibers[299].pid()),
+        probe_with(&vm, "native_info_thread", thread.pid()),
+        probe_with(&vm, "native_info_paging", &301_i64),
+        probe(&vm, "native_info_beam"),
+        probe(&vm, "native_info_badarg"),
+    ];
+
+    // Release every native process before asserting: a failed assertion would
+    // otherwise leave them running and hang the VM's drop.
+    for fiber in &fibers {
+        let _ = fiber.send_blocking("stop".to_owned());
+    }
+    let _ = thread.send_blocking("stop".to_owned());
+    // Let every native process finish before the VM stops.
+    let deadline = std::time::Instant::now() + TIMEOUT;
+    while probe(&vm, "native_info_idle") != "ok" && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let stopped = vm.stop_blocking();
+    assert_eq!(results, ["ok"; 6]);
+    assert_eq!(stopped, ShutdownOutcome::Drained);
+}

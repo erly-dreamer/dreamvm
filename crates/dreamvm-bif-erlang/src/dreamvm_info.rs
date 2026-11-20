@@ -73,6 +73,9 @@ fn native_entries<'call>(
     b.proper_list(&entries)
 }
 
+/// `dreamvm:build_info/0`: the provenance a `dreamvm build` executable stamped.
+///
+/// stability: experimental
 fn impl_dreamvm_build_info_0<'call>(
     call: &mut CompatNativeCall<'call>,
     _args: CompatBifArgs<'call>,
@@ -136,6 +139,9 @@ fn impl_dreamvm_build_info_0<'call>(
     })
 }
 
+/// `dreamvm:resource_info/0`: live counts per registered resource label.
+///
+/// stability: candidate
 fn impl_dreamvm_resource_info_0<'call>(
     call: &mut CompatNativeCall<'call>,
     _args: CompatBifArgs<'call>,
@@ -150,6 +156,9 @@ fn impl_dreamvm_resource_info_0<'call>(
     })
 }
 
+/// `dreamvm:resource_info/1`: one label's live count, or `undefined`.
+///
+/// stability: candidate
 fn impl_dreamvm_resource_info_1<'call>(
     call: &mut CompatNativeCall<'call>,
     args: CompatBifArgs<'call>,

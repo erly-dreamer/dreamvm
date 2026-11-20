@@ -17,7 +17,7 @@ see [BEAM compatibility](../beam-compat-matrix.md).
 | `experimental` | Still growing. Expect the shape to move; pin a version if you depend on it. |
 | `internal` | Reachable VM plumbing that is not a supported application API. |
 
-## The BEAM-visible surface (0 verbs)
+## The BEAM-visible surface (12 verbs)
 
 These DREAM-specific functions are additive to OTP, so they have no OTP
 analogue for differential testing. Public Erlang-visible extensions use a
@@ -25,8 +25,20 @@ analogue for differential testing. Public Erlang-visible extensions use a
 
 | Verb | Tier | Owning subsystem |
 | --- | --- | --- |
+| `dreamvm:blocking_pool_info/0` | `experimental` | `dreamvm-host-runtime` |
+| `dreamvm:build_info/0` | `experimental` | `dreamvm-bif-erlang` |
+| `dreamvm:native_info/0` | `experimental` | `dreamvm-host-runtime` |
+| `dreamvm:native_info/1` | `experimental` | `dreamvm-host-runtime` |
+| `dreamvm:resource_info/0` | `candidate` | `dreamvm-bif-erlang` |
+| `dreamvm:resource_info/1` | `candidate` | `dreamvm-bif-erlang` |
+| `dreamvm_internal:emit_log_event/1` | `internal` | `dreamvm-logging` |
+| `dreamvm_liveview:handle_event/4` | `internal` | `dreamvm-liveview` |
+| `dreamvm_liveview:handle_info/3` | `internal` | `dreamvm-liveview` |
+| `dreamvm_liveview:mount/4` | `internal` | `dreamvm-liveview` |
+| `dreamvm_liveview:render_dynamics/3` | `internal` | `dreamvm-liveview` |
+| `dreamvm_liveview:template/1` | `internal` | `dreamvm-liveview` |
 
-## The Rust SDK surface: `dreamvm-native` (194 items, 11 modules)
+## The Rust SDK surface: `dreamvm-native` (195 items, 11 modules)
 
 `dreamvm-native` assembles its application API from re-exports, so the
 crate an item comes from is the subsystem that owns it. Doc-hidden
@@ -116,10 +128,11 @@ The named modules below remain the complete facade.
 | `bif_module` | `dreamvm-bif-macro` |
 | `register_nif_interception` | `dreamvm-core-code` |
 
-### `dreamvm_native::embed` (tier `experimental`, 30 items)
+### `dreamvm_native::embed` (tier `experimental`, 31 items)
 
 | Item | Owning subsystem |
 | --- | --- |
+| `AppKeysLoadError` | `dreamvm-core-code` |
 | `ApplicationBundle` | `dreamvm-host-runtime` |
 | `ApplicationBundleError` | `dreamvm-host-runtime` |
 | `AtomLimit` | `dreamvm-host-runtime` |

@@ -83,6 +83,30 @@ flagged inside a row is tracked in `backlog.md`.
 
 ### ADDRESS: parity gaps to close
 
+- **`os:set_signal/2` error_info cause.** An invalid option raises `badarg`,
+  but the error_info lacks OTP's `cause => badopt`
+  (`erl_bif_os.c::os_set_signal_2`), so `erl_kernel_errors` explains the
+  signal argument instead of the option. Native-BIF exception lowering in
+  `dreamvm-core-exec` drops the cause; the BIF already raises it.
+
+- **Rebinding a running process to another scheduler.** `process_flag(scheduler, N)`
+  validates and returns bindings like OTP, and `{scheduler, N}` places a new process
+  on scheduler `N`, but a process runs on the scheduler its pid names. A running
+  process that binds itself to a different scheduler keeps running where it is,
+  so its `erlang:system_info(scheduler_id)` differs from OTP's after the call.
+  Unbound processes on an offline scheduler likewise keep running there, where OTP
+  migrates them; bound ones wait as on OTP.
+
+- **Remote spawn group leader.** OTP gives a child spawned by a
+  `DOP_SPAWN_REQUEST` the requester's group leader, so its I/O appears on the
+  requester's node, and a request refused at `+P` logs `Too many processes`
+  with that group leader, which OTP's `logger` forwards to the requester's
+  node. DREAM's decoder reads the field but discards it: the child uses a
+  local group leader and the refusal (which still gets OTP's
+  `error, system_limit` reply) logs nothing. Local refusals do log it. When no logger
+  process is running, DREAM also drops the local report, where OTP prints
+  `(no logger present) unexpected logger message` to stderr.
+
 `cargo xtask bif-gap-sweep` lists the `erlang` functions that pinned OTP has and
 `dreamvm` lacks. Each raises `error:undefined` from the `erlang.beam` stub where
 OTP returns a value or `badarg`. A differential test against pinned OTP closes
@@ -100,7 +124,7 @@ each row; where one already exists it is named.
 
 `list_to_port/1` and `list_to_ref/1` accept the strings that `port_to_list/1`
 and `ref_to_list/1` print for this node: channel `0`, a port number below
-`2^32`, and three reference parts below `2^18`. OTP also accepts larger numbers
+`2^32`, and the reference parts `ref_to_list/1` prints (28, 18 and 18 bits). OTP also accepts larger numbers
 and other channels' external identifiers.
 
 The sweep also lists missing `erts_internal` exports that no OTP module
@@ -108,9 +132,8 @@ imports (`counters_*`, `ets_raw_*`, `trace*`, `term_type/1`,
 `term_to_string/1,2`, and similar). They are emulator plumbing, not part of
 the standard surface, and the sweep does not count them.
 
-`dreamvm:native_info/0,1` is a DREAM extension that the observability guide
-documents and the runtime does not yet serve: it needs the runtime to record
-which processes are native.
+`dreamvm:native_info/1` reports `unknown` for `dangling_imports` and `nif_interceptions`,
+because the runtime records neither; the observability reference lists the fields.
 
 ### VERIFY: behavior still to prove
 

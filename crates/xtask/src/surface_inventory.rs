@@ -111,6 +111,7 @@ pub fn cmd_surface_inventory(write: bool) -> Result<(), String> {
     let root = workspace_root()?;
 
     let mut verbs = scan_beam_verbs(&root)?;
+    verbs.extend(scan_registered_verbs(&root)?);
     deduplicate_beam_verbs(&mut verbs)?;
     cross_check_against_registry(&verbs)?;
 
@@ -192,6 +193,189 @@ fn scan_beam_verbs(root: &Path) -> Result<Vec<BeamVerb>, String> {
         }
     }
     Ok(verbs)
+}
+
+// ---------------------------------------------------------------------------
+// Source 1b: registrations that are not `#[bif]` attributes.
+// ---------------------------------------------------------------------------
+
+/// Verbs registered through `CoreBifRegistration` rather than `#[bif]`.
+///
+/// Two spellings exist, and both name the function that implements the verb.
+/// The implementation's rustdoc carries the `stability:` tier:
+///
+/// - `register_bif!(entry, implementation, "module", "function", arity)` (and
+///   the crate-local `stateless_bif!` with the same arguments), and
+/// - a hand-written `inventory::submit! { CoreBifRegistration { module, function,
+///   arity, func, .. } }`.
+fn scan_registered_verbs(root: &Path) -> Result<Vec<BeamVerb>, String> {
+    let mut verbs = Vec::new();
+    for file in rust_files_where(&root.join("crates"), |text| {
+        text.contains("\"dream")
+            && (text.contains("register_bif!(")
+                || text.contains("stateless_bif!(")
+                || text.contains("CoreBifRegistration {"))
+    })? {
+        // Test registrations are probes, not surface.
+        if file.components().any(|c| c.as_os_str() == "tests") {
+            continue;
+        }
+        let text = std::fs::read_to_string(&file)
+            .map_err(|e| format!("reading {}: {e}", file.display()))?;
+        let parsed: syn::File =
+            syn::parse_file(&text).map_err(|e| format!("parsing {}: {e}", file.display()))?;
+        let home = crate_name_of(&file, root)?;
+        let tiers = fn_tiers(&parsed.items);
+        collect_registered(&parsed.items, &tiers, &home, &file, &mut verbs)?;
+    }
+    Ok(verbs)
+}
+
+/// `fn` name -> its documented tier, over every function in `items`.
+fn fn_tiers(items: &[syn::Item]) -> BTreeMap<String, String> {
+    let mut tiers = BTreeMap::new();
+    for item in items {
+        match item {
+            syn::Item::Fn(f) => {
+                if let Some(tier) = doc_tier(&f.attrs) {
+                    tiers.insert(f.sig.ident.to_string(), tier);
+                }
+            }
+            syn::Item::Mod(m) => {
+                if let Some((_, inner)) = &m.content {
+                    tiers.extend(fn_tiers(inner));
+                }
+            }
+            _ => {}
+        }
+    }
+    tiers
+}
+
+fn collect_registered(
+    items: &[syn::Item],
+    tiers: &BTreeMap<String, String>,
+    home: &str,
+    file: &Path,
+    out: &mut Vec<BeamVerb>,
+) -> Result<(), String> {
+    for item in items {
+        match item {
+            syn::Item::Mod(m) => {
+                if let Some((_, inner)) = &m.content {
+                    collect_registered(inner, tiers, home, file, out)?;
+                }
+            }
+            syn::Item::Macro(m) => {
+                let Some(name) = m.mac.path.segments.last().map(|s| s.ident.to_string()) else {
+                    continue;
+                };
+                let found = match name.as_str() {
+                    "register_bif" | "stateless_bif" => macro_registration(&m.mac.tokens),
+                    "submit" => struct_registration(&m.mac.tokens),
+                    _ => None,
+                };
+                let Some((module, function, arity, implementation)) = found else {
+                    continue;
+                };
+                if !module.starts_with("dream") {
+                    continue;
+                }
+                let tier = tiers.get(&implementation).cloned().ok_or_else(|| {
+                    format!(
+                        "{}: `{module}:{function}/{arity}` is implemented by `{implementation}`, \
+                         which has no `stability:` tag in its rustdoc.\n\
+                         Every first-party BEAM verb carries a tier (acceptance gate 4). \
+                         Add a doc line, e.g. `/// stability: experimental`. Tiers: {}.",
+                        file.display(),
+                        TIERS.join(" | ")
+                    )
+                })?;
+                out.push(BeamVerb {
+                    module,
+                    function,
+                    arity,
+                    tier,
+                    home: home.to_owned(),
+                });
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn str_lit(expr: &syn::Expr) -> Option<String> {
+    match expr {
+        syn::Expr::Lit(syn::ExprLit {
+            lit: syn::Lit::Str(s),
+            ..
+        }) => Some(s.value()),
+        _ => None,
+    }
+}
+
+fn int_lit(expr: &syn::Expr) -> Option<u32> {
+    match expr {
+        syn::Expr::Lit(syn::ExprLit {
+            lit: syn::Lit::Int(i),
+            ..
+        }) => i.base10_parse().ok(),
+        _ => None,
+    }
+}
+
+fn last_ident(expr: &syn::Expr) -> Option<String> {
+    match expr {
+        syn::Expr::Path(p) => p.path.segments.last().map(|s| s.ident.to_string()),
+        _ => None,
+    }
+}
+
+/// `(module, function, arity, implementation)` of `register_bif!(entry, implementation,
+/// "module", "function", arity)`.
+fn macro_registration(tokens: &proc_macro2::TokenStream) -> Option<(String, String, u32, String)> {
+    let args = syn::punctuated::Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated
+        .parse2(tokens.clone())
+        .ok()?;
+    let args: Vec<&syn::Expr> = args.iter().collect();
+    Some((
+        str_lit(args.get(2)?)?,
+        str_lit(args.get(3)?)?,
+        int_lit(args.get(4)?)?,
+        last_ident(args.get(1)?)?,
+    ))
+}
+
+/// The same four facts from `CoreBifRegistration { module: .., function: .., arity: ..,
+/// func: .. }`. A registration that is not public is not a surface.
+fn struct_registration(tokens: &proc_macro2::TokenStream) -> Option<(String, String, u32, String)> {
+    let syn::Expr::Struct(registration) = syn::parse2::<syn::Expr>(tokens.clone()).ok()? else {
+        return None;
+    };
+    if registration.path.segments.last()?.ident != "CoreBifRegistration" {
+        return None;
+    }
+    let field = |name: &str| {
+        registration.fields.iter().find_map(|f| match &f.member {
+            syn::Member::Named(id) if id == name => Some(&f.expr),
+            _ => None,
+        })
+    };
+    if let Some(syn::Expr::Lit(syn::ExprLit {
+        lit: syn::Lit::Bool(public),
+        ..
+    })) = field("is_public")
+        && !public.value
+    {
+        return None;
+    }
+    Some((
+        str_lit(field("module")?)?,
+        str_lit(field("function")?)?,
+        int_lit(field("arity")?)?,
+        last_ident(field("func")?)?,
+    ))
 }
 
 fn line_is_top_level_dream_bif_attr(line: &str) -> bool {
@@ -767,6 +951,40 @@ fn crate_name_of(file: &Path, root: &Path) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn registration_macros_name_module_function_arity_and_implementation() {
+        let tokens: proc_macro2::TokenStream =
+            "entry, crate::imp::native_info_1, \"dreamvm\", \"native_info\", 1"
+                .parse()
+                .unwrap();
+        assert_eq!(
+            macro_registration(&tokens),
+            Some((
+                "dreamvm".to_owned(),
+                "native_info".to_owned(),
+                1,
+                "native_info_1".to_owned()
+            ))
+        );
+    }
+
+    #[test]
+    fn struct_registrations_read_the_public_fields_and_skip_private_ones() {
+        let public: proc_macro2::TokenStream = "CoreBifRegistration { module: \"dreamvm\", \
+            function: \"x\", arity: 0, is_public: true, func: cbif_x, origin: concat!(\"a\") }"
+            .parse()
+            .unwrap();
+        assert_eq!(
+            struct_registration(&public),
+            Some(("dreamvm".to_owned(), "x".to_owned(), 0, "cbif_x".to_owned()))
+        );
+        let private: proc_macro2::TokenStream = "CoreBifRegistration { module: \"dreamvm\", \
+            function: \"x\", arity: 0, is_public: false, func: cbif_x }"
+            .parse()
+            .unwrap();
+        assert_eq!(struct_registration(&private), None);
+    }
 
     #[test]
     fn top_level_bif_prefilter_ignores_nested_test_attributes() {

@@ -38,6 +38,7 @@ dreamvm-test-toolchain = { path = "../dreamvm-test-toolchain" }
 # `surface-inventory` and `check-bif-duplicates` parse `#[bif]` attributes,
 # `stability:` rustdoc tags, and the SDK re-export tree.
 syn = { workspace = true }
+proc-macro2 = { workspace = true }
 quote = { workspace = true }
 
 tempfile = { workspace = true }

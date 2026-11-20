@@ -306,6 +306,9 @@ fn encode_pushes_core<'call>(
 // Direct v2 `CoreBifRegistration` Entry Points (`8 B` `BifRet<'call>` in `%rax`)
 // ============================================================================
 
+/// `dreamvm_liveview:template`, called by the shipped Phoenix adapter.
+///
+/// stability: internal
 fn cbif_liveview_template<'ctx, 'call, 'vm>(
     env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
     args: &[BifVal<'call>],
@@ -330,6 +333,9 @@ fn cbif_liveview_template<'ctx, 'call, 'vm>(
     BifRet::ok(BifVal::from_raw_unchecked_call(tup))
 }
 
+/// `dreamvm_liveview:mount`, called by the shipped Phoenix adapter.
+///
+/// stability: internal
 fn cbif_liveview_mount<'ctx, 'call, 'vm>(
     env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
     args: &[BifVal<'call>],
@@ -357,6 +363,9 @@ fn cbif_liveview_mount<'ctx, 'call, 'vm>(
     BifRet::ok(BifVal::from_raw_unchecked_call(tup))
 }
 
+/// `dreamvm_liveview:handle_event`, called by the shipped Phoenix adapter.
+///
+/// stability: internal
 fn cbif_liveview_handle_event<'ctx, 'call, 'vm>(
     env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
     args: &[BifVal<'call>],
@@ -397,6 +406,9 @@ fn cbif_liveview_handle_event<'ctx, 'call, 'vm>(
     BifRet::ok(BifVal::from_raw_unchecked_call(tup))
 }
 
+/// `dreamvm_liveview:handle_info`, called by the shipped Phoenix adapter.
+///
+/// stability: internal
 fn cbif_liveview_handle_info<'ctx, 'call, 'vm>(
     env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
     args: &[BifVal<'call>],
@@ -434,6 +446,9 @@ fn cbif_liveview_handle_info<'ctx, 'call, 'vm>(
     BifRet::ok(BifVal::from_raw_unchecked_call(tup))
 }
 
+/// `dreamvm_liveview:render_dynamics`, called by the shipped Phoenix adapter.
+///
+/// stability: internal
 fn cbif_liveview_render_dynamics<'ctx, 'call, 'vm>(
     env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
     args: &[BifVal<'call>],

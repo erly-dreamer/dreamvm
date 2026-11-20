@@ -7,6 +7,9 @@ use dreamvm_core_word::{ATOM_OK, RawWord};
 
 use crate::{WarningMapMode, backend, event};
 
+/// `dreamvm_internal:emit_log_event/1`: forwards an ETF-encoded log event.
+///
+/// stability: internal
 fn cbif_emit_log_event<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],

@@ -45,6 +45,9 @@ fn blocking_pool_info<'call>(
     })
 }
 
+/// `dreamvm:blocking_pool_info/0`: thread-home permits in use and the pool ceiling.
+///
+/// stability: experimental
 fn cbif_blocking_pool_info_0<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],

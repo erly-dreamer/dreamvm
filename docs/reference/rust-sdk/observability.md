@@ -3,7 +3,7 @@
 Native Rust processes are ordinary BEAM processes for messaging, links,
 monitors, supervision, and tracing. Start with the usual BEAM tools. Use the
 `dreamvm` module when you need information that has no OTP equivalent, such as
-resource counts, the thread pool, or the build manifest.
+native process types, resource counts, the thread pool, or the build manifest.
 
 The examples on this page use Erlang syntax. Elixir code can call the same
 functions as `:erlang.process_info/2`, `:sys.get_status/2`, and
@@ -142,6 +142,62 @@ checkpoint and be absent from the history; light BIF calls, sends and receive
 scans reach the checkpoint before their recorded entry. Static apply and yield
 instructions do not add an outer MFA, while dynamically calling those exports
 records the actual named call.
+
+## Read the native process view
+
+`dreamvm:native_info/0` enumerates native pids in pages:
+
+```erlang
+{Page, Continuation} = dreamvm:native_info().
+%% Page = [{Pid, Type}, ...]
+```
+
+Each page contains at most 256 entries, in scheduler and slot order.
+`Continuation` is `'$end_of_natives'` when the walk is complete. Otherwise
+pass the opaque value back to `native_info/1`:
+
+```erlang
+{NextPage, NextContinuation} = dreamvm:native_info(Continuation).
+```
+
+The enumeration is live rather than snapshot-based. Each continuation reads
+current resident state again. If native processes start or stop during a
+multi-page walk, restart the walk when an exact current set matters.
+
+Pass a pid to `native_info/1` for the native-only fields:
+
+```erlang
+#{
+    type := Type,
+    home := Home,
+    crate := Crate,
+    rust_memory := RustMemory,
+    pending := Pending,
+    resources := Resources,
+    dangling_imports := DanglingImports,
+    nif_interceptions := NifInterceptions
+} = dreamvm:native_info(Pid).
+```
+
+The fields are:
+
+| Field | Meaning |
+| --- | --- |
+| `type` | The registered native process type. A native process that was not started by type name reports its home: `async` (async task or future), `gen_server` (typed or raw service), `fiber`, `thread` or `scoped`. |
+| `home` | `scheduler` for fibers; `host_runtime` for the other native homes. |
+| `crate` | The DREAM tier crate and version, or `unknown` when the type is not recognized. This is not the application crate that defined the service. |
+| `rust_memory` | `unknown`; DREAM does not attribute system-heap memory to individual processes yet. |
+| `pending` | `none`, `trap`, or `await`, derived from the current park state. |
+| `resources` | `unknown`; registered resources have host-process-wide label counts, not per-process attribution. |
+| `dangling_imports` | `unknown`; the runtime does not record imports whose target disappeared after a reload. |
+| `nif_interceptions` | `unknown`; the runtime does not record which NIF packages `load_nif/2` was observed loading. |
+
+A dead pid or an ordinary BEAM pid returns `undefined`. Any argument that is
+neither a pid nor a continuation raises `badarg`.
+
+`native_info/0` and continuation calls scan resident state. The result is
+bounded, but the scan is O(number of processes). A pid lookup is O(1), plus
+the small registered import and interception lists included in its result.
 
 ## Check resources, blocking work, and build provenance
 
