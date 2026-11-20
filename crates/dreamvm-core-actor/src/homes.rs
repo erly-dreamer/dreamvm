@@ -572,6 +572,17 @@ struct AsyncSharedMailbox {
     waiting_for_msg: bool,
     sleep_done: bool,
     apply_result: Option<Result<DetachedTerm, (RawWord, DetachedTerm)>>,
+    /// Set when the body runs on a caller's executor rather than the scheduler.
+    external: Option<ExternalSide>,
+}
+
+/// The caller's side of an externally polled async home.
+struct ExternalSide {
+    /// The caller's waker, woken after each scheduler turn of this home.
+    waker: Option<Waker>,
+    /// Schedules a turn so the driver drains newly queued commands.
+    poke: Arc<dyn Fn() + Send + Sync>,
+    finished: bool,
 }
 
 /// Ergonomic handle lent into `Future`-based `AsyncFutureHome` actors.
@@ -586,20 +597,73 @@ impl AsyncHandle {
         self.inner.lock().unwrap().self_pid
     }
 
+    /// Queues `command` for the driver; an external home also asks for a turn.
+    fn push_command(&self, command: AsyncDriverCommand) {
+        let poke = {
+            let mut g = self.inner.lock().unwrap();
+            g.commands.push_back(command);
+            g.external.as_ref().map(|side| Arc::clone(&side.poke))
+        };
+        if let Some(poke) = poke {
+            poke();
+        }
+    }
+
     pub fn send(&self, target: RawWord, payload: DetachedTerm) {
-        self.inner
-            .lock()
-            .unwrap()
-            .commands
-            .push_back(AsyncDriverCommand::Send { target, payload });
+        self.push_command(AsyncDriverCommand::Send { target, payload });
     }
 
     pub fn effect(&self, effect: ProcessEffect) {
-        self.inner
-            .lock()
-            .unwrap()
-            .commands
-            .push_back(AsyncDriverCommand::Effect(effect));
+        self.push_command(AsyncDriverCommand::Effect(effect));
+    }
+
+    /// Makes this home external: its body is polled by a caller's executor,
+    /// and `poke` schedules a turn on the actor's scheduler.
+    pub fn make_external(&self, poke: Arc<dyn Fn() + Send + Sync>) {
+        self.inner.lock().unwrap().external = Some(ExternalSide {
+            waker: None,
+            poke,
+            finished: false,
+        });
+    }
+
+    /// Registers the caller's waker; the next scheduler turn of this home wakes it.
+    pub fn set_external_waker(&self, waker: &Waker) {
+        if let Some(side) = self.inner.lock().unwrap().external.as_mut() {
+            side.waker = Some(waker.clone());
+        }
+    }
+
+    /// Ends an external home normally once its body has returned.
+    pub fn finish(&self) {
+        let poke = {
+            let mut g = self.inner.lock().unwrap();
+            g.external.as_mut().map(|side| {
+                side.finished = true;
+                Arc::clone(&side.poke)
+            })
+        };
+        if let Some(poke) = poke {
+            poke();
+        }
+    }
+
+    /// The scheduler-side future of an external home: ready once [`Self::finish`] ran.
+    pub fn completion(&self) -> impl Future<Output = RawWord> + Send + 'static {
+        let inner = Arc::clone(&self.inner);
+        core::future::poll_fn(move |_cx| {
+            let finished = inner
+                .lock()
+                .unwrap()
+                .external
+                .as_ref()
+                .is_some_and(|side| side.finished);
+            if finished {
+                Poll::Ready(RawWord::atom(dreamvm_core_word::ATOM_OK))
+            } else {
+                Poll::Pending
+            }
+        })
     }
 
     /// The next mailbox message already delivered to this home, without waiting.
@@ -623,13 +687,14 @@ impl AsyncHandle {
     pub fn sleep_ms(&self, delay_ms: u64) -> impl Future<Output = ()> + '_ {
         let mut armed = false;
         core::future::poll_fn(move |_cx| {
-            let mut g = self.inner.lock().unwrap();
             if !armed {
                 armed = true;
-                g.sleep_done = false;
-                g.commands.push_back(AsyncDriverCommand::SleepMs(delay_ms));
-                Poll::Pending
-            } else if g.sleep_done {
+                self.inner.lock().unwrap().sleep_done = false;
+                self.push_command(AsyncDriverCommand::SleepMs(delay_ms));
+                return Poll::Pending;
+            }
+            let mut g = self.inner.lock().unwrap();
+            if g.sleep_done {
                 g.sleep_done = false;
                 Poll::Ready(())
             } else {
@@ -641,8 +706,7 @@ impl AsyncHandle {
     /// Starts an OTP `$gen_call` (`{'$gen_call', {self(), AliasRef}, req}`) backed by a
     /// Drop-safe `PendingRequest` (`monitor` + one-shot `alias`).
     pub fn call_gen_server(&self, target: RawWord, req_payload: DetachedTerm) -> PendingRequest {
-        let mut g = self.inner.lock().unwrap();
-        let (sched_id, _, slot_idx) = g.self_pid.as_pid().unwrap_or((0, 1, 0));
+        let (sched_id, _, slot_idx) = self.self_pid().as_pid().unwrap_or((0, 1, 0));
         let cell = Arc::new(RequestCancelCell {
             state: AtomicU8::new(REQ_STATE_ACTIVE),
             alias_ref: pack_alias_ref_id(sched_id, slot_idx, true),
@@ -651,7 +715,7 @@ impl AsyncHandle {
             reply_slot: Mutex::new(None),
             retired_sink: Arc::clone(&self.retired_sink),
         });
-        g.commands.push_back(AsyncDriverCommand::StartCall {
+        self.push_command(AsyncDriverCommand::StartCall {
             target,
             req_payload,
             cell: Arc::clone(&cell),
@@ -670,18 +734,19 @@ impl AsyncHandle {
         let fun_s = fun_name.to_owned();
         let mut started = false;
         core::future::poll_fn(move |_cx| {
-            let mut g = self.inner.lock().unwrap();
             if !started {
                 started = true;
-                g.apply_result = None;
-                g.commands.push_back(AsyncDriverCommand::ApplyBeam {
+                self.inner.lock().unwrap().apply_result = None;
+                self.push_command(AsyncDriverCommand::ApplyBeam {
                     mod_name: mod_s.clone(),
                     fun_name: fun_s.clone(),
                     args: args.clone(),
                     catch_exceptions: false,
                 });
-                Poll::Pending
-            } else if let Some(res) = g.apply_result.take() {
+                return Poll::Pending;
+            }
+            let mut g = self.inner.lock().unwrap();
+            if let Some(res) = g.apply_result.take() {
                 match res {
                     Ok(v) => Poll::Ready(v),
                     Err((_, reason)) => Poll::Ready(reason),
@@ -703,18 +768,19 @@ impl AsyncHandle {
         let fun_s = fun_name.to_owned();
         let mut started = false;
         core::future::poll_fn(move |_cx| {
-            let mut g = self.inner.lock().unwrap();
             if !started {
                 started = true;
-                g.apply_result = None;
-                g.commands.push_back(AsyncDriverCommand::ApplyBeam {
+                self.inner.lock().unwrap().apply_result = None;
+                self.push_command(AsyncDriverCommand::ApplyBeam {
                     mod_name: mod_s.clone(),
                     fun_name: fun_s.clone(),
                     args: args.clone(),
                     catch_exceptions: true,
                 });
-                Poll::Pending
-            } else if let Some(res) = g.apply_result.take() {
+                return Poll::Pending;
+            }
+            let mut g = self.inner.lock().unwrap();
+            if let Some(res) = g.apply_result.take() {
                 Poll::Ready(res)
             } else {
                 Poll::Pending
@@ -754,6 +820,7 @@ impl AsyncFutureHome {
             waiting_for_msg: false,
             sleep_done: false,
             apply_result: None,
+            external: None,
         }));
         let retired_sink = Arc::new(Mutex::new(Vec::new()));
         let handle = AsyncHandle {
@@ -771,6 +838,26 @@ impl AsyncFutureHome {
             retired_sink,
             active_calls: Vec::new(),
             pinned_roots: Vec::new(),
+        }
+    }
+
+    /// Whether a caller's executor, not the scheduler, polls this home's body.
+    pub fn is_external(&self) -> bool {
+        self.shared.lock().unwrap().external.is_some()
+    }
+
+    /// Wakes the caller polling an external body, after a scheduler turn
+    /// delivered messages or completions to it.
+    pub fn wake_external(&self) {
+        let waker = self
+            .shared
+            .lock()
+            .unwrap()
+            .external
+            .as_mut()
+            .and_then(|side| side.waker.take());
+        if let Some(waker) = waker {
+            waker.wake();
         }
     }
 

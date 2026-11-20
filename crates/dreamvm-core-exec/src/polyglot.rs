@@ -213,6 +213,9 @@ fn drive_home_turn(
                 }
             }
 
+            // An external body polls on its caller's executor; it consumes the
+            // messages and completions delivered in this turn.
+            fh.wake_external();
             match poll_res {
                 Poll::Ready(ret_val) => TurnOutcome::completed(ret_val),
                 Poll::Pending => {
@@ -220,7 +223,7 @@ fn drive_home_turn(
                         TurnOutcome::YIELD
                     } else if let Some(tok_raw) = scheduled_timer {
                         TurnOutcome::waiting_timer(tok_raw)
-                    } else if fh.has_buffered_inbound() {
+                    } else if fh.has_buffered_inbound() && !fh.is_external() {
                         TurnOutcome::YIELD
                     } else {
                         TurnOutcome::WAITING_RECV
