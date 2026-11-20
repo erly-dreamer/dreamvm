@@ -317,8 +317,9 @@ process.send_blocking(atom("hello"))?;
 
 `try_assume_pid_scope` only imports the address; it does not check that the
 process is alive. A pid of another node, or of an earlier run of this one,
-returns `PidScopeError::NotLocal`. Send a pid to BEAM code with
-`handle.pid().clone()`.
+returns `PidScopeError::NotLocal`. `handle.pid()` returns the pid to send to BEAM
+code. It is built from the node's current identity each time, so it stays valid
+after the node registers with EPMD.
 
 Inside a process, async and thread contexts take any `Into<CoreDest>`: a
 `ProcessHandle`, a `Pid`, or a registered name as an `Atom` or `&str`. A fiber

@@ -39,7 +39,7 @@ fn exit_reason(
     trigger: impl FnOnce(&mut ThreadCtx<'_, '_>, &Pid) + Send + 'static,
 ) -> OwnedTerm {
     let (tx, rx) = mpsc::channel();
-    let pid = target.pid().clone();
+    let pid = target.pid();
     node.spawn_process_blocking(ProcessSpec::thread(move |mut ctx| {
         let _monitor = ctx.monitor(&pid).expect("target is alive");
         ctx.ready();
@@ -321,7 +321,7 @@ fn registered_names_resolve_from_the_first_instruction() {
     let thread_home = node
         .spawn_process_blocking(
             ProcessSpec::thread(move |mut ctx| {
-                let own = thread_node.whereis("named_thread").map(|h| h.pid().clone());
+                let own = thread_node.whereis("named_thread").map(|h| h.pid());
                 let _ = thread_tx.send(own == Some(ctx.self_pid()));
                 ctx.ready();
                 Ok(())
@@ -333,7 +333,7 @@ fn registered_names_resolve_from_the_first_instruction() {
     let async_home = node
         .spawn_process_blocking(
             ProcessSpec::async_task(move |mut ctx| async move {
-                let own = async_node.whereis("named_async").map(|h| h.pid().clone());
+                let own = async_node.whereis("named_async").map(|h| h.pid());
                 let _ = tx.send(own == Some(ctx.self_pid()));
                 ctx.ready();
                 Ok(())
@@ -400,7 +400,7 @@ fn a_panic_before_ready_fails_the_spawn_with_rust_panic() {
             }
             other => panic!(
                 "expected InitFailed(rust_panic), got {:?}",
-                other.map(|h| h.pid().clone())
+                other.map(|h| h.pid())
             ),
         }
     }
@@ -556,7 +556,7 @@ fn a_pid_sent_from_any_home_decodes_as_a_pid_in_every_home() {
     let node = vm.node();
     let (names, echoes): (Vec<_>, Vec<_>) = echo_specs()
         .into_iter()
-        .map(|(name, spawn)| (name, spawn(node).pid().clone()))
+        .map(|(name, spawn)| (name, spawn(node).pid()))
         .unzip();
     let mut failures = Vec::new();
     for sender in ["thread", "async", "fiber", "with_process"] {
@@ -614,7 +614,7 @@ fn fiber_calls_report_server_down_with_the_exit_reason() {
         .spawn_service_blocking(ServiceSpec::typed(|| Fragile))
         .expect("service starts");
     let (tx, rx) = mpsc::channel();
-    let target = service.pid().clone();
+    let target = service.pid();
     node.spawn_process_blocking(ProcessSpec::fiber(move |fiber| {
         let crashed = fiber.call(target.clone(), Explode, TIMEOUT);
         let gone = fiber.call(target, Explode, TIMEOUT);
@@ -785,7 +785,7 @@ fn typed_services_monitor_and_demonitor() {
         watcher
             .cast_blocking(Watch {
                 keep,
-                pid: target.pid().clone(),
+                pid: target.pid(),
             })
             .expect("cast");
         handled.recv_timeout(TIMEOUT).expect("cast handled");
@@ -794,17 +794,17 @@ fn typed_services_monitor_and_demonitor() {
     dropped.send_blocking(atom("stop")).expect("send");
     watched.send_blocking(atom("stop")).expect("send");
     let (pid, known, reason) = rx.recv_timeout(TIMEOUT).expect("DOWN");
-    assert_eq!((&pid, known), (watched.pid(), true));
+    assert_eq!((pid, known), (watched.pid(), true));
     assert_eq!(reason.as_atom(), Some(atom("normal")));
     // A gone target answers at once with `noproc`.
     watcher
         .cast_blocking(Watch {
             keep: true,
-            pid: watched.pid().clone(),
+            pid: watched.pid(),
         })
         .expect("cast");
     let (pid, known, reason) = rx.recv_timeout(TIMEOUT).expect("noproc DOWN");
-    assert_eq!((&pid, known), (watched.pid(), true));
+    assert_eq!((pid, known), (watched.pid(), true));
     assert_eq!(reason.as_atom(), Some(atom("noproc")));
     assert!(
         rx.recv_timeout(Duration::from_millis(100)).is_err(),
@@ -1006,7 +1006,7 @@ fn node_and_pg_events_classify_into_typed_deliveries() {
     }
 
     let monitor = node.make_ref().expect("reference");
-    let member = receiver.pid().clone();
+    let member = receiver.pid();
     receiver
         .send_blocking((
             monitor.clone(),
@@ -1057,7 +1057,7 @@ fn a_fiber_exits_a_process_with_a_term_reason() {
             .trap_exit(true),
         )
         .expect("trapping process");
-    let target = trapping.pid().clone();
+    let target = trapping.pid();
     let (done_tx, done_rx) = mpsc::channel();
     node.spawn_process_blocking(ProcessSpec::fiber(move |fiber| {
         let reason = OwnedTerm::encode(&(atom("shutdown"), 42_i64)).expect("reason");

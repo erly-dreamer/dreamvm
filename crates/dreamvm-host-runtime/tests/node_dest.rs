@@ -191,7 +191,7 @@ fn a_pid_from_a_message_scopes_to_a_handle_without_a_liveness_check() {
     let handle = node
         .spawn_service_blocking(ServiceSpec::typed(|| Echoer))
         .expect("service starts");
-    let scoped = node.try_assume_pid_scope(handle.pid()).expect("local pid");
+    let scoped = node.try_assume_pid_scope(&handle.pid()).expect("local pid");
     assert_eq!(
         node.call_blocking(&scoped, Echo, Duration::from_secs(5))
             .unwrap(),

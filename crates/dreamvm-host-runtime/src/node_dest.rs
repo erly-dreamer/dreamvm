@@ -116,9 +116,7 @@ impl NodeDest {
                     Ok(CoreDest::RawPid(handle.core.raw_pid()))
                 } else {
                     Err(DestError::Destination(
-                        NodeDestError::ForeignProcessHandle {
-                            pid: handle.pid().clone(),
-                        },
+                        NodeDestError::ForeignProcessHandle { pid: handle.pid() },
                     ))
                 }
             }

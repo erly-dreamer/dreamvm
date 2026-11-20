@@ -120,7 +120,7 @@ handling without `async`/`await` spreading through your call graph.
 # let vm = Vm::start_blocking(VmConfig::new())?;
 # let node = vm.node();
 # let doubler = node.spawn_process_blocking(ProcessSpec::fiber(|_| Ok(())))?;
-# let doubler = doubler.pid().clone();
+# let doubler = doubler.pid();
 let fiber_proc = node.spawn_process_blocking(ProcessSpec::fiber(move |fiber| {
     // These look blocking, but they park the fiber and leave the
     // scheduler thread free.

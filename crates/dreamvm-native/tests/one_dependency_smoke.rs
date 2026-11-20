@@ -106,7 +106,7 @@ mod end_to_end {
                 .expect("read total"),
             Total { value: 42 }
         );
-        let _: &Pid = counter.pid();
+        let _: Pid = counter.pid();
     }
 
     #[test]

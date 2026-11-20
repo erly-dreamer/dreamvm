@@ -125,7 +125,7 @@ fn stackful_fiber_typed_service_supervision_and_beam_imports_roundtrip() {
     // 2. Spawn straight-line stackful `ProcessSpec::fiber` holding `!Send` `Rc<Cell<i64>>`
     //    across `call`, `sleep`, `recv`, and `_fiber` import!
     let (done_tx, done_rx) = mpsc::channel();
-    let counter_pid = counter.pid().clone();
+    let counter_pid = counter.pid();
     let fiber_handle = node
         .spawn_process_blocking(
             ProcessSpec::fiber(move |fiber| {

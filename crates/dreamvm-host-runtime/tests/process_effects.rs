@@ -67,9 +67,9 @@ fn thread_context_links_monitors_exits_and_times() {
     while gone.is_alive() {
         std::thread::sleep(Duration::from_millis(1));
     }
-    let dead = gone.pid().clone();
-    let victim = idle(node).pid().clone();
-    let peer = idle(node).pid().clone();
+    let dead = gone.pid();
+    let victim = idle(node).pid();
+    let peer = idle(node).pid();
     let partner = linked_to(node, peer.clone());
 
     let (tx, rx) = mpsc::channel();
@@ -160,7 +160,7 @@ fn trapping_async_context_gets_an_exit_message_for_a_gone_linkee() {
     while gone.is_alive() {
         std::thread::sleep(Duration::from_millis(1));
     }
-    let dead = gone.pid().clone();
+    let dead = gone.pid();
 
     let (tx, rx) = mpsc::channel();
     node.spawn_process_blocking(
@@ -182,7 +182,7 @@ fn trapping_async_context_gets_an_exit_message_for_a_gone_linkee() {
     linked.expect("a trapping caller links to a gone pid");
     assert_eq!(
         exit.expect("EXIT message"),
-        (gone.pid().clone(), Some(atom("noproc")))
+        (gone.pid(), Some(atom("noproc")))
     );
     drop(gone);
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);

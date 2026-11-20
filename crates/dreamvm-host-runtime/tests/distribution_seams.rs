@@ -176,3 +176,35 @@ fn every_home_reads_the_adopted_creation_live() {
     }
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
+
+/// A handle kept from before the node registers with EPMD names its process
+/// with the adopted creation, so the pid it returns still reaches it.
+#[test]
+fn a_handle_kept_across_adopt_creation_returns_a_live_pid() {
+    use dreamvm_host_runtime::{Delivery, atom};
+    use std::sync::mpsc;
+
+    let vm = Vm::start_blocking(VmConfig::new().named_node("kept@127.0.0.1")).expect("VM boots");
+    let node = vm.node();
+    let (tx, rx) = mpsc::channel();
+    let kept = node
+        .spawn_process_blocking(ProcessSpec::thread(move |mut ctx| {
+            ctx.ready();
+            if let Some(Delivery::Info(msg)) = ctx.recv::<OwnedTerm>() {
+                let _ = tx.send(msg.as_atom());
+            }
+            Ok(())
+        }))
+        .expect("process starts");
+    vm.core().adopt_creation(0x0dd_ba11);
+    let pid = kept.pid();
+    assert_eq!(pid.creation(), 0x0dd_ba11);
+    node.spawn_process_blocking(ProcessSpec::thread(move |mut ctx| {
+        ctx.send(pid, atom("found")).expect("the pid resolves");
+        ctx.ready();
+        Ok(())
+    }))
+    .expect("sender starts");
+    assert_eq!(rx.recv_timeout(TIMEOUT), Ok(Some(atom("found"))));
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+}

@@ -172,9 +172,9 @@ fn native_info_describes_native_processes() {
     }
 
     let results = [
-        probe_with(&vm, "native_info_fiber", fibers[0].pid()),
-        probe_with(&vm, "native_info_fiber", fibers[299].pid()),
-        probe_with(&vm, "native_info_thread", thread.pid()),
+        probe_with(&vm, "native_info_fiber", &fibers[0].pid()),
+        probe_with(&vm, "native_info_fiber", &fibers[299].pid()),
+        probe_with(&vm, "native_info_thread", &thread.pid()),
         probe_with(&vm, "native_info_paging", &301_i64),
         probe(&vm, "native_info_beam"),
         probe(&vm, "native_info_badarg"),

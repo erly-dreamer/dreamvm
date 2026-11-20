@@ -169,7 +169,7 @@ fn run_population(count: usize, mixed: bool, interactive: bool) -> Report {
             .summary_blocking()
             .unwrap()
             .expect("live receiving process");
-        assert_eq!(&summary.pid, process.pid());
+        assert_eq!(summary.pid, process.pid());
         assert!(summary.alive);
         assert_eq!(summary.message_queue_len, 0);
         populated_heap_words += summary.total_heap_words;

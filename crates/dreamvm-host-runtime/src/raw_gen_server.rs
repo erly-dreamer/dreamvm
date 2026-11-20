@@ -380,7 +380,6 @@ impl<S: Send + 'static> Action<S> {
 
 /// Process capabilities available to a raw callback.
 pub struct Context<'a> {
-    self_pid: &'a Pid,
     raw_pid: RawWord,
     owner: &'a CoreResourceOwner,
     node: &'a Node,
@@ -391,7 +390,7 @@ impl Context<'_> {
     /// This service's pid.
     #[must_use]
     pub fn self_pid(&self) -> Pid {
-        self.self_pid.clone()
+        self.node.core.inner.raw_to_erly_pid(self.raw_pid)
     }
 
     /// The resource owner bound to this process.
@@ -796,7 +795,6 @@ pub(crate) struct RawGenServerHome<G: GenServer, H: HibernationMode<G::State>> {
     owner: CoreResourceOwner,
     _owner_down: SharedOwnerDownGuard,
     slot: Slot<G::State, H::Dormant>,
-    self_pid: Pid,
     raw_pid: RawWord,
     node: Node,
     parent: RawWord,
@@ -834,7 +832,6 @@ impl<G: GenServer, H: HibernationMode<G::State>> RawGenServerHome<G, H> {
             owner: seat.owner,
             _owner_down: seat.owner_down,
             slot: Slot::Active(state),
-            self_pid: seat.self_pid,
             raw_pid: seat.raw_pid,
             node: node.clone(),
             parent: parent.unwrap_or(seat.raw_pid),
@@ -928,7 +925,6 @@ impl<G: GenServer, H: HibernationMode<G::State>> RawGenServerHome<G, H> {
     /// Runs `f` with a callback context, turning a panic into `{rust_panic, Message}`.
     fn callback<R>(&mut self, f: impl FnOnce(&mut Context<'_>) -> R) -> Result<R, ServiceTurnStep> {
         let mut ctx = Context {
-            self_pid: &self.self_pid,
             raw_pid: self.raw_pid,
             owner: &self.owner,
             node: &self.node,
@@ -1164,7 +1160,7 @@ impl<G: GenServer, H: HibernationMode<G::State>> RawGenServerHome<G, H> {
             .dir
             .registered_name_of(self.raw_pid)
             .and_then(|id| inner.atoms.resolve(id))
-            .unwrap_or_else(|| self.self_pid.to_string());
+            .unwrap_or_else(|| inner.raw_to_erly_pid(self.raw_pid).to_string());
         let header = charlist(&format!("Status for generic server {name}"));
         let data = EtfTerm::List {
             elements: vec![
@@ -1183,7 +1179,7 @@ impl<G: GenServer, H: HibernationMode<G::State>> RawGenServerHome<G, H> {
         };
         EtfTerm::Tuple(vec![
             atom("status"),
-            EtfTerm::Pid(self.self_pid.clone()),
+            EtfTerm::Pid(inner.raw_to_erly_pid(self.raw_pid)),
             EtfTerm::Tuple(vec![atom("module"), atom("gen_server")]),
             EtfTerm::List {
                 elements: vec![EtfTerm::Nil, sys_state, parent, EtfTerm::Nil, misc],

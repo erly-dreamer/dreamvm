@@ -205,9 +205,9 @@ and the same registered name:
 # let vm = Vm::start_blocking(VmConfig::new())?;
 # let node = vm.node().clone();
 # let supervisor = node.spawn_supervisor_blocking(SupervisorSpec::new().child(job_worker()))?;
-# let crashed = node.whereis("job_worker").expect("worker registered").pid().clone();
+# let crashed = node.whereis("job_worker").expect("worker registered").pid();
 # let first = node.call_blocking(atom("job_worker"), Run { value: 21 }, Duration::from_secs(2))?;
-# while node.whereis("job_worker").is_none_or(|h| h.pid() == &crashed) {
+# while node.whereis("job_worker").is_none_or(|h| h.pid() == crashed) {
 #     std::thread::sleep(Duration::from_millis(5));
 # }
 # let _ = supervisor;

@@ -293,14 +293,14 @@ impl TypedGenServer for Counter {
 /// Registry resolution and the request run under the original Rust process.
 fn call_service_as_process(node: &Node) -> Result<(), Error> {
     let counter = node.spawn_service_blocking(ServiceSpec::typed(|| Counter))?;
-    let target = counter.pid().clone();
+    let target = counter.pid();
     let retained = node.spawn_service_blocking(ServiceSpec::typed({
         let counter = counter.clone();
         move || RetainingService {
             counter: counter.clone(),
         }
     }))?;
-    let retained_pid = retained.pid().clone();
+    let retained_pid = retained.pid();
     let (done, completed) = mpsc::channel();
     let process =
         node.spawn_process_blocking(ProcessSpec::async_task(move |ctx| async move {
@@ -316,7 +316,7 @@ fn call_service_as_process(node: &Node) -> Result<(), Error> {
             Ok(())
         }))?;
     let (caller, count, delegated) = completed.recv_timeout(scaled(REPLY_TIMEOUT))?;
-    assert_eq!(&caller, process.pid());
+    assert_eq!(caller, process.pid());
     assert_eq!(count, 42);
     assert_eq!(delegated, 42);
     println!("   process service call = {count}, same pid = true");

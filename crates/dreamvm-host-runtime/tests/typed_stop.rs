@@ -396,7 +396,7 @@ fn typed_services_answer_sys_like_a_gen_server() {
     let status: (Atom, Pid, (Atom, Atom), Vec<OwnedTerm>) =
         sys(node, "get_status", std::slice::from_ref(&name));
     assert_eq!(status.0, atom("status"));
-    assert_eq!(&status.1, service.pid());
+    assert_eq!(status.1, service.pid());
     assert_eq!(status.2, (atom("module"), atom("dreamvm_native_service")));
     let [pdict, sys_state, parent, debug, misc] =
         <[OwnedTerm; 5]>::try_from(status.3).expect("[PDict, SysState, Parent, Debug, Misc]");

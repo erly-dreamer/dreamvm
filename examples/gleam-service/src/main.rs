@@ -41,7 +41,7 @@ impl TypedGenServer for Counter {
     type Cast = NoMessage;
     type Info = NoMessage;
     fn terminate(self, _reason: OwnedTerm, context: &mut ServiceContext<'_>) {
-        assert_eq!(&self.owner, context.self_pid());
+        assert_eq!(self.owner, context.self_pid());
         TERMINATIONS.fetch_add(1, Ordering::SeqCst);
     }
 }
@@ -51,7 +51,7 @@ impl HandleCall<CounterCall> for Counter {
         request: CounterCall,
         context: &mut ServiceContext<'_>,
     ) -> TypedCallReply<Snapshot, Self> {
-        assert_eq!(&self.owner, context.self_pid());
+        assert_eq!(self.owner, context.self_pid());
         assert_eq!(context.resource_owner().pid().raw(), context.raw_pid());
         let CounterCall::Add(amount) = request;
         self.count += amount;

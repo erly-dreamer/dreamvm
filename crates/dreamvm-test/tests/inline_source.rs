@@ -353,7 +353,7 @@ fn inline_erlang_gen_server_calls_a_native_rust_server() {
         .eval_erl("erlang:whereis(adder).", Duration::from_secs(2))
         .expect("the native server is registered in the live VM");
     assert_eq!(
-        registered.decode::<Pid>().ok().as_ref(),
+        registered.decode::<Pid>().ok(),
         Some(_adder.pid()),
         "registered adder pid: {registered:?}"
     );

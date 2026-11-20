@@ -1558,7 +1558,6 @@ impl<'a> BeamDecode<'a> for NoMessage {
 
 /// Initialization context passed to `ServiceSpec::typed_with_init` / `typed_async`.
 pub struct ServiceInitContext<'a> {
-    self_pid: Pid,
     raw_pid: RawWord,
     owner: &'a CoreResourceOwner,
     node: &'a Node,
@@ -1589,8 +1588,8 @@ impl ServiceInitContext<'_> {
     /// Canonical PID assigned to the initializing service.
     #[inline]
     #[must_use]
-    pub const fn self_pid(&self) -> &Pid {
-        &self.self_pid
+    pub fn self_pid(&self) -> Pid {
+        self.node.core.inner.raw_to_erly_pid(self.raw_pid)
     }
 
     /// Immediate `RawWord` PID assigned to the initializing service.
@@ -1617,7 +1616,6 @@ impl ServiceInitContext<'_> {
 
 /// Per-turn callback context passed to [`TypedGenServer`] handlers.
 pub struct ServiceContext<'a> {
-    self_pid: Pid,
     raw_pid: RawWord,
     owner: &'a CoreResourceOwner,
     node: &'a Node,
@@ -1629,8 +1627,8 @@ impl ServiceContext<'_> {
     /// Canonical PID of this service.
     #[inline]
     #[must_use]
-    pub const fn self_pid(&self) -> &Pid {
-        &self.self_pid
+    pub fn self_pid(&self) -> Pid {
+        self.node.core.inner.raw_to_erly_pid(self.raw_pid)
     }
 
     /// Immediate `RawWord` PID of this service.
@@ -2175,7 +2173,6 @@ struct TypedGenServerHome<S: TypedGenServer> {
     state: TypedSlot<S>,
     hibernation: Option<TypedHibernation<S>>,
     last_activity: Instant,
-    self_pid: Pid,
     raw_pid: RawWord,
     node: Node,
     monitors: crate::process_effects::ServiceMonitors,
@@ -2189,6 +2186,111 @@ struct TypedGenServerHome<S: TypedGenServer> {
     suspended: bool,
     /// Messages that arrived while suspended, in arrival order.
     deferred: VecDeque<DetachedTerm>,
+    /// The callback continuation waiting on a same-pid import.
+    pending_import: Option<PendingTypedImport<S>>,
+}
+
+/// A typed callback's same-pid import in flight.
+struct PendingTypedImport<S> {
+    registration: &'static BeamImportRegistration,
+    resume: PendingResume<S>,
+}
+
+enum PendingResume<S> {
+    /// A call's continuation, with the reply route it still holds.
+    Call {
+        reply_to: Option<ReplyTo>,
+        resume: TypedResume<S, Option<CallDispatch<S>>>,
+    },
+    Action(TypedResume<S, TypedAction<S>>),
+}
+
+/// What one callback asked the service to do next.
+struct TurnResult<S> {
+    stop: Option<OwnedTerm>,
+    hibernate: bool,
+    timeout: Option<Duration>,
+    /// `(tag ref id, client, {Tag, Reply})` for a call reply.
+    reply: Option<(Option<u64>, RawWord, DetachedTerm)>,
+    /// An import to run first, with its arguments.
+    import: Option<(PendingTypedImport<S>, Vec<DetachedTermSlab>)>,
+}
+
+impl<S> TurnResult<S> {
+    const fn new() -> Self {
+        Self {
+            stop: None,
+            hibernate: false,
+            timeout: None,
+            reply: None,
+            import: None,
+        }
+    }
+
+    /// Records a cast, info, timeout, or resumed callback's action.
+    fn absorb(&mut self, action: TypedAction<S>) {
+        match action {
+            TypedAction::Continue => {}
+            TypedAction::Hibernate => self.hibernate = true,
+            TypedAction::Timeout { after } => self.timeout = Some(after),
+            TypedAction::Stop { reason, .. } => self.stop = Some(reason),
+            TypedAction::Import(import) => {
+                self.import = Some((
+                    PendingTypedImport {
+                        registration: import.registration,
+                        resume: PendingResume::Action(import.resume),
+                    },
+                    import.arguments,
+                ));
+            }
+        }
+    }
+
+    /// Records a dispatched call; `reply` builds its `{Tag, Reply}` message.
+    fn absorb_call(
+        &mut self,
+        dispatched: CallDispatch<S>,
+        reply_to: Option<ReplyTo>,
+        reply: impl FnOnce(DetachedTermSlab) -> Option<(Option<u64>, RawWord, DetachedTerm)>,
+    ) {
+        self.hibernate = dispatched.hibernate;
+        self.timeout = dispatched.timeout;
+        self.stop = dispatched.stop;
+        self.reply = dispatched.reply.and_then(reply);
+        if let Some(import) = dispatched.import {
+            self.import = Some((
+                PendingTypedImport {
+                    registration: import.registration,
+                    resume: PendingResume::Call {
+                        reply_to,
+                        resume: import.resume,
+                    },
+                },
+                import.arguments,
+            ));
+        }
+    }
+}
+
+/// The local pid word a deferred reply to `to` goes to; `None` off-node.
+fn reply_client(inner: &crate::homes::CoreNodeInner, to: &ReplyTo) -> Option<RawWord> {
+    if to.raw_client.as_pid().is_some() {
+        Some(to.raw_client)
+    } else {
+        erly_pid_to_local_raw_word(&to.client_pid, inner.node_atom.as_str(), inner.creation())
+    }
+}
+
+/// `{Tag, Reply}` on `heap`, detached for sending.
+fn reply_message(heap: &mut RegionOwner, tag: RawWord, reply: RawWord) -> DetachedTerm {
+    ensure_proc_vec_space(&mut heap.young, heap.young_top, 3);
+    let idx = heap.young_top;
+    heap.young[idx] = RawWord::tuple_header(2);
+    heap.young[idx + 1] = tag;
+    heap.young[idx + 2] = reply;
+    heap.young_top = idx + 3;
+    let tup = RawWord::direct(TAG_TUPLE, SPACE_YOUNG, idx);
+    DetachedTerm::from_owner(heap, tup)
 }
 
 impl<S: TypedGenServer> TypedGenServerHome<S> {
@@ -2330,7 +2432,6 @@ impl<S: TypedGenServer> TypedGenServerHome<S> {
         let reason = crate::raw_gen_server::owned_term(&inner, reason);
         if let Ok(Some(service)) = self.take_service() {
             let mut ctx = ServiceContext {
-                self_pid: self.self_pid.clone(),
                 raw_pid: self.raw_pid,
                 owner: &self.owner,
                 node: &self.node,
@@ -2478,7 +2579,6 @@ impl<S: TypedGenServer> Drop for TypedGenServerHome<S> {
     fn drop(&mut self) {
         if let TypedSlot::Active(st) = std::mem::replace(&mut self.state, TypedSlot::Gone) {
             let mut ctx = ServiceContext {
-                self_pid: self.self_pid.clone(),
                 raw_pid: self.raw_pid,
                 owner: &self.owner,
                 node: &self.node,
@@ -2568,7 +2668,7 @@ impl<S: TypedGenServer> TypedGenServerHome<S> {
         // The reply tag, held before the read below borrows the heap.
         let mut call_tag =
             gen_call_tag(heap, msg, atom_gen_call).map(|tag| DetachedTerm::from_owner(heap, tag));
-        let turn_ev: TurnEvent<S::Cast, S::Info> = if timed_out {
+        let turn_ev: TurnEvent<S, S::Cast, S::Info> = if timed_out {
             TurnEvent::Timeout
         } else {
             heap.with_turn_read(msg, |read, bw| {
@@ -2612,7 +2712,6 @@ impl<S: TypedGenServer> TypedGenServerHome<S> {
                                     .unwrap_or(DetachedTerm::immediate(tag_bw.raw())),
                             };
                             let mut ctx = ServiceContext {
-                                self_pid: self.self_pid.clone(),
                                 raw_pid: self_pid,
                                 owner: &self.owner,
                                 node: &self.node,
@@ -2659,7 +2758,6 @@ impl<S: TypedGenServer> TypedGenServerHome<S> {
 
         let mut result = TurnResult::new();
         let mut ctx = ServiceContext {
-            self_pid: self.self_pid.clone(),
             raw_pid: self_pid,
             owner: &self.owner,
             node: &self.node,
@@ -2707,79 +2805,6 @@ impl<S: TypedGenServer> TypedGenServerHome<S> {
                     .or_else(|| Some(OwnedTerm::from_atom(Atom::known("bad_call"))));
             }
             TurnEvent::Unhandled => {}
-        }
-        self.finish_turn(service, result, heap, self_pid)
-    }
-
-    /// Continues the callback waiting on a same-pid import with its result.
-    fn resume_after_apply(
-        &mut self,
-        self_pid: RawWord,
-        outcome: dreamvm_core_actor::BoundaryOutcome,
-        heap: &mut RegionOwner,
-        _outbound: &mut Vec<(RawWord, DetachedTerm)>,
-        _alias_outbound: &mut Vec<(u64, DetachedTerm)>,
-    ) -> ServiceTurnStep {
-        let Some(pending) = self.pending_import.take() else {
-            return ServiceTurnStep::YieldMore;
-        };
-        let mut service = match self.take_service() {
-            Ok(Some(service)) => service,
-            Ok(None) => return ServiceTurnStep::stop_atom(ATOM_NORMAL),
-            Err(reason) => return self.stop_step(&reason),
-        };
-        let inner = Arc::clone(&self.node.core.inner);
-        // Without BEAM execution no import can be prepared, so none is pending.
-        #[cfg(feature = "beam")]
-        let reply =
-            crate::raw_gen_server::import_reply(heap, &inner, pending.registration, outcome);
-        #[cfg(not(feature = "beam"))]
-        let reply = {
-            let _ = outcome;
-            Err(ImportError::Unavailable)
-        };
-        let mut result = TurnResult::new();
-        match pending.resume {
-            PendingResume::Call { reply_to, resume } => {
-                let mut ctx = ServiceContext {
-                    self_pid: self.self_pid.clone(),
-                    raw_pid: self_pid,
-                    owner: &self.owner,
-                    node: &self.node,
-                    monitors: &self.monitors,
-                    current_from: reply_to,
-                };
-                let dispatched = resume(&mut service, reply, &mut ctx);
-                let reply_to = ctx.current_from.take();
-                match dispatched {
-                    Some(dispatched) => {
-                        // The resumed reply echoes the tag the call arrived with.
-                        let route = reply_to.as_ref().and_then(|to| {
-                            let tag_w = copy_slab_onto_owner(heap, &to.tag_slab)?;
-                            Some((to.tag_ref_id, tag_w, reply_client(&inner, to)))
-                        });
-                        result.absorb_call(dispatched, reply_to, |slab| {
-                            let (tag_ref_id, tag_w, client) = route?;
-                            let reply_w = copy_slab_onto_owner(heap, &slab)?;
-                            let client_raw = client.unwrap_or(RawWord::nil());
-                            Some((tag_ref_id, client_raw, reply_message(heap, tag_w, reply_w)))
-                        });
-                    }
-                    // The resumed reply did not encode, as an unknown call stops.
-                    None => result.stop = Some(OwnedTerm::from_atom(Atom::known("bad_call"))),
-                }
-            }
-            PendingResume::Action(resume) => {
-                let mut ctx = ServiceContext {
-                    self_pid: self.self_pid.clone(),
-                    raw_pid: self_pid,
-                    owner: &self.owner,
-                    node: &self.node,
-                    monitors: &self.monitors,
-                    current_from: None,
-                };
-                result.absorb(resume(&mut service, reply, &mut ctx));
-            }
         }
         self.finish_turn(service, result, heap, self_pid)
     }
@@ -2845,7 +2870,6 @@ impl<S: TypedGenServer> TypedGenServerHome<S> {
         };
         if let Some(reason) = stop_reason_opt {
             let mut ctx = ServiceContext {
-                self_pid: self.self_pid.clone(),
                 raw_pid: self_pid,
                 owner: &self.owner,
                 node: &self.node,
@@ -2919,6 +2943,77 @@ impl<S: TypedGenServer> ServiceHomeObj for TypedGenServerHome<S> {
             );
         }
         step
+    }
+
+    /// Continues the callback waiting on a same-pid import with its result.
+    fn resume_after_apply(
+        &mut self,
+        self_pid: RawWord,
+        outcome: dreamvm_core_actor::BoundaryOutcome,
+        heap: &mut RegionOwner,
+        _outbound: &mut Vec<(RawWord, DetachedTerm)>,
+        _alias_outbound: &mut Vec<(u64, DetachedTerm)>,
+    ) -> ServiceTurnStep {
+        let Some(pending) = self.pending_import.take() else {
+            return ServiceTurnStep::YieldMore;
+        };
+        let mut service = match self.take_service() {
+            Ok(Some(service)) => service,
+            Ok(None) => return ServiceTurnStep::stop_atom(ATOM_NORMAL),
+            Err(reason) => return self.stop_step(&reason),
+        };
+        let inner = Arc::clone(&self.node.core.inner);
+        // Without BEAM execution no import can be prepared, so none is pending.
+        #[cfg(feature = "beam")]
+        let reply =
+            crate::raw_gen_server::import_reply(heap, &inner, pending.registration, outcome);
+        #[cfg(not(feature = "beam"))]
+        let reply = {
+            let _ = outcome;
+            Err(ImportError::Unavailable)
+        };
+        let mut result = TurnResult::new();
+        match pending.resume {
+            PendingResume::Call { reply_to, resume } => {
+                let mut ctx = ServiceContext {
+                    raw_pid: self_pid,
+                    owner: &self.owner,
+                    node: &self.node,
+                    monitors: &self.monitors,
+                    current_from: reply_to,
+                };
+                let dispatched = resume(&mut service, reply, &mut ctx);
+                let reply_to = ctx.current_from.take();
+                match dispatched {
+                    Some(dispatched) => {
+                        // The resumed reply echoes the tag the call arrived with.
+                        let route = reply_to.as_ref().map(|to| {
+                            let tag_w = to.tag.materialize_into(heap);
+                            (to.tag_ref_id, tag_w, reply_client(&inner, to))
+                        });
+                        result.absorb_call(dispatched, reply_to, |slab| {
+                            let (tag_ref_id, tag_w, client) = route?;
+                            let reply_w = copy_slab_onto_owner(heap, &slab)?;
+                            let client_raw = client.unwrap_or(RawWord::nil());
+                            Some((tag_ref_id, client_raw, reply_message(heap, tag_w, reply_w)))
+                        });
+                    }
+                    // The resumed reply did not encode, as an unknown call stops.
+                    None => result.stop = Some(OwnedTerm::from_atom(Atom::known("bad_call"))),
+                }
+            }
+            PendingResume::Action(resume) => {
+                let mut ctx = ServiceContext {
+                    raw_pid: self_pid,
+                    owner: &self.owner,
+                    node: &self.node,
+                    monitors: &self.monitors,
+                    current_from: None,
+                };
+                result.absorb(resume(&mut service, reply, &mut ctx));
+            }
+        }
+        self.finish_turn(service, result, heap, self_pid)
     }
 }
 
@@ -3326,7 +3421,6 @@ where
     let parent = placement.link;
     spawn_service_home(node, placement, |seat| {
         let mut init_ctx = ServiceInitContext {
-            self_pid: seat.self_pid.clone(),
             raw_pid: seat.raw_pid,
             owner: &seat.owner,
             node,
@@ -3338,11 +3432,11 @@ where
             state: TypedSlot::Active(state),
             hibernation,
             last_activity: Instant::now(),
-            self_pid: seat.self_pid,
             raw_pid: seat.raw_pid,
             node: node.clone(),
             monitors: crate::process_effects::ServiceMonitors::default(),
             timeout_generation: 0,
+            pending_import: None,
             timeout_after: None,
             parent,
             suspended: false,
@@ -3356,7 +3450,6 @@ where
 /// A reserved, named but not yet running service process.
 pub(crate) struct ServiceSeat {
     pub(crate) raw_pid: RawWord,
-    pub(crate) self_pid: Pid,
     pub(crate) owner: CoreResourceOwner,
     /// Fires the owner's down notification when the service home is dropped.
     pub(crate) owner_down: SharedOwnerDownGuard,
@@ -3409,7 +3502,6 @@ where
     let cpid = CorePid::from_raw(raw_pid).unwrap_or_else(|| CorePid::new(0, 1));
     let seat = ServiceSeat {
         raw_pid,
-        self_pid: inner.raw_to_erly_pid(raw_pid),
         owner: inner.owners.owner_for(cpid),
         owner_down: SharedOwnerDownGuard {
             owners: Arc::clone(&inner.owners),
@@ -3971,7 +4063,7 @@ pub struct SupervisorHandle {
 impl std::fmt::Debug for SupervisorHandle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SupervisorHandle")
-            .field("pid", self.process.pid())
+            .field("pid", &self.process.pid())
             .finish()
     }
 }
@@ -4193,7 +4285,7 @@ fn shutdown_sup_entry(
     let Some(inst) = entry.running.take() else {
         return;
     };
-    let child_pid = inst.handle.pid().clone();
+    let child_pid = inst.handle.pid();
     let child_raw = inst.handle.raw_pid();
     if !node.core.is_alive_raw(child_raw) {
         tracker.remove_pid(child_raw);
@@ -4589,7 +4681,7 @@ fn run_supervisor_fiber(
         let Some(crashed_idx) = entries.iter().position(|e| {
             e.running
                 .as_ref()
-                .is_some_and(|inst| inst.handle.pid() == &exited_pid)
+                .is_some_and(|inst| inst.handle.pid() == exited_pid)
         }) else {
             continue;
         };
@@ -4758,7 +4850,7 @@ pub struct ProcessHandle {
 impl std::fmt::Debug for ProcessHandle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ProcessHandle")
-            .field("pid", self.core.pid())
+            .field("pid", &self.core.pid())
             .finish()
     }
 }
@@ -4812,10 +4904,11 @@ impl ProcessHandle {
         self.core.raw_pid()
     }
 
-    /// Canonical `erly_symbols::Pid`.
+    /// Canonical `erly_symbols::Pid`. It carries the node's current
+    /// creation, so it stays valid after the node registers with EPMD.
     #[inline]
     #[must_use]
-    pub const fn pid(&self) -> &Pid {
+    pub fn pid(&self) -> Pid {
         self.core.pid()
     }
 
@@ -4969,7 +5062,7 @@ impl ProcessHandle {
             return Ok(None);
         };
         Ok(Some(ProcessSummary {
-            pid: self.core.pid().clone(),
+            pid: self.core.pid(),
             alive: true,
             message_queue_len: slot.msg_queue_len.load(Ordering::Acquire),
             total_heap_words: slot.total_heap_words.load(Ordering::Acquire),

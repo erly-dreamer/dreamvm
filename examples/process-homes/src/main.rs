@@ -65,7 +65,7 @@ fn run_job(input: u64) -> Result<RunReport, Box<dyn std::error::Error>> {
             }
         }
     }))?;
-    let echo_pid = echo.pid().clone();
+    let echo_pid = echo.pid();
     let (fiber_call_tx, fiber_call_rx) = mpsc::channel();
     let fiber_call = node.spawn_process_blocking(ProcessSpec::fiber(move |fiber| {
         let result = fiber

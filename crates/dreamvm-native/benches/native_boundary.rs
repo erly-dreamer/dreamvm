@@ -389,7 +389,7 @@ mod same_pid_apply {
                 .samples
                 .recv_timeout(Duration::from_secs(30))
                 .expect("bounded same-pid sample completes");
-            assert_eq!(&sample.pid, self.handle.pid());
+            assert_eq!(sample.pid, self.handle.pid());
             sample.elapsed
         }
 

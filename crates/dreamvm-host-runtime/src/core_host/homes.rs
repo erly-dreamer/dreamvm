@@ -276,14 +276,13 @@ impl From<&Atom> for CoreDest {
 #[derive(Clone)]
 pub struct CoreProcessHandle {
     raw_pid: RawWord,
-    erly_pid: ErlPid,
     node: CoreNode,
 }
 
 impl std::fmt::Debug for CoreProcessHandle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CoreProcessHandle")
-            .field("pid", &self.erly_pid)
+            .field("pid", &self.pid())
             .finish()
     }
 }
@@ -296,11 +295,13 @@ impl CoreProcessHandle {
         self.raw_pid
     }
 
-    /// Returns the canonical `erly_symbols::Pid`.
-    #[inline(always)]
+    /// Returns the canonical `erly_symbols::Pid`, with the node's current
+    /// creation: a handle kept from before the node registered with EPMD
+    /// names the process as it is now.
+    #[inline]
     #[must_use]
-    pub const fn pid(&self) -> &ErlPid {
-        &self.erly_pid
+    pub fn pid(&self) -> ErlPid {
+        self.node.inner.raw_to_erly_pid(self.raw_pid)
     }
 
     /// Returns `true` if the target process is currently alive.
@@ -3338,7 +3339,6 @@ impl CoreNode {
         let raw_pid = self.inner.dir.whereis_name(atom_id)?;
         Some(CoreProcessHandle {
             raw_pid,
-            erly_pid: self.inner.raw_to_erly_pid(raw_pid),
             node: self.clone(),
         })
     }
@@ -3346,7 +3346,6 @@ impl CoreNode {
     pub(crate) fn handle_for_raw(&self, raw_pid: RawWord) -> CoreProcessHandle {
         CoreProcessHandle {
             raw_pid,
-            erly_pid: self.inner.raw_to_erly_pid(raw_pid),
             node: self.clone(),
         }
     }
@@ -3560,7 +3559,6 @@ impl CoreNode {
 
         Ok(CoreProcessHandle {
             raw_pid,
-            erly_pid: self.inner.raw_to_erly_pid(raw_pid),
             node: self.clone(),
         })
     }
@@ -3749,7 +3747,6 @@ impl CoreNode {
 
         Ok(CoreProcessHandle {
             raw_pid,
-            erly_pid: self.inner.raw_to_erly_pid(raw_pid),
             node: self.clone(),
         })
     }

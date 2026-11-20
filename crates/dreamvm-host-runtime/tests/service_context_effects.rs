@@ -119,7 +119,7 @@ fn service_callbacks_queue_messages_timers_and_monitors() {
     while gone.is_alive() {
         std::thread::sleep(Duration::from_millis(1));
     }
-    let watch = OwnedTerm::encode(&(atom("watch"), gone.pid().clone())).expect("watch term");
+    let watch = OwnedTerm::encode(&(atom("watch"), gone.pid())).expect("watch term");
     node.cast_blocking(atom("recorder"), watch).expect("cast");
     let seen = wait_for_log(&vm, atom("recorder"), 4);
     assert!(seen.contains(&atom("echoed")), "{seen:?}");

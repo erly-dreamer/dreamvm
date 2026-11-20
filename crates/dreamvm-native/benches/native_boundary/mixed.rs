@@ -168,7 +168,7 @@ async fn sample(
                     .call(Request { mode: 1, sequence }, CALL_TIMEOUT)
                     .await
                     .unwrap();
-                assert_eq!(reply.pid, *handle.pid());
+                assert_eq!(reply.pid, handle.pid());
                 assert_eq!(reply.sequence, sequence);
                 assert!((1..=schedulers).contains(&reply.caller_scheduler));
                 assert!((1..=schedulers).contains(&reply.sibling_scheduler));
@@ -227,7 +227,7 @@ pub(super) fn bench(c: &mut Criterion, runtime: &Runtime) {
                         CALL_TIMEOUT,
                     ))
                     .unwrap();
-                assert_eq!(started.pid, *handle.pid());
+                assert_eq!(started.pid, handle.pid());
             }
             // Untimed complete operation exposes actual placement and warms
             // each process. Scheduler count alone is not placement evidence.

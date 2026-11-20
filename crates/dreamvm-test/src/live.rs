@@ -159,7 +159,7 @@ impl LiveVm {
     /// The pid of the message sink.
     #[must_use]
     pub fn sink_pid(&self) -> Pid {
-        self.sink.pid().clone()
+        self.sink.pid()
     }
 
     /// Wait up to `timeout` for the next sink message and decode it as `T`.

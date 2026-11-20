@@ -31,10 +31,7 @@ fn each_home_is_registered_before_its_body_reports() {
     )
     .expect("thread starts");
     let first = rx.recv_timeout(TIMEOUT).expect("thread reports");
-    assert_eq!(
-        node.whereis("early_thread").map(|h| h.pid().clone()),
-        Some(first)
-    );
+    assert_eq!(node.whereis("early_thread").map(|h| h.pid()), Some(first));
 
     let async_tx = tx.clone();
     node.spawn_process_blocking(
@@ -48,10 +45,7 @@ fn each_home_is_registered_before_its_body_reports() {
     )
     .expect("async task starts");
     let first = rx.recv_timeout(TIMEOUT).expect("async task reports");
-    assert_eq!(
-        node.whereis("early_async").map(|h| h.pid().clone()),
-        Some(first)
-    );
+    assert_eq!(node.whereis("early_async").map(|h| h.pid()), Some(first));
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
 
@@ -87,7 +81,7 @@ fn a_restarted_registered_child_is_reachable_by_name_when_it_reports() {
 
     for _ in 0..10 {
         let reported = rx.recv_timeout(TIMEOUT).expect("worker reports");
-        let named = node.whereis("named_worker").map(|h| h.pid().clone());
+        let named = node.whereis("named_worker").map(|h| h.pid());
         assert_eq!(named, Some(reported), "registered before it reported");
         node.send_blocking("named_worker", atom("crash"))
             .expect("the registered name resolves");
