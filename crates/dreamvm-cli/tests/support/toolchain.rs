@@ -126,6 +126,12 @@ pub fn assert_erl_eval_matches_otp(
     );
     let dream = run_erl_eval(true, otp_root, code_dir, vm_args, eval, env);
     assert_eq!(
+        dream.code(),
+        oracle.code(),
+        "{label}: DREAM exit status differs from pinned OTP\n{}",
+        dream.combined()
+    );
+    assert_eq!(
         super::verdicts(&dream.combined(), " -> "),
         oracle_verdicts,
         "{label}: DREAM must match pinned OTP\n=== DREAM (exit {}) ===\n{}\n=== OTP ===\n{}",
