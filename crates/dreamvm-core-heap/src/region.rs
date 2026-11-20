@@ -524,8 +524,14 @@ pub fn decode_header_layout(hdr: u64) -> Option<HeaderLayout> {
             traced_end: 3 + payload,
             marks_refc_bin: false,
         }),
-        HDR_FLOAT | HDR_LOCAL_REF | HDR_EXTERNAL_ID | HDR_COLD_HANDLE => Some(HeaderLayout {
+        HDR_FLOAT | HDR_LOCAL_REF | HDR_COLD_HANDLE => Some(HeaderLayout {
             total_words: 2,
+            traced_start: 0,
+            traced_end: 0,
+            marks_refc_bin: false,
+        }),
+        HDR_EXTERNAL_ID => Some(HeaderLayout {
+            total_words: dreamvm_core_word::erly_bridge::external_id_words(hdr),
             traced_start: 0,
             traced_end: 0,
             marks_refc_bin: false,

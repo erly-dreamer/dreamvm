@@ -55,7 +55,9 @@ pub const BIF_SLOT_ERL_SPECIAL_MIN: u64 = 0x7FFF_0000;
 const BIF_SLOT_ERL_T2B: usize = 0x7FFF_0001;
 const BIF_SLOT_ERL_B2T: usize = 0x7FFF_0002;
 const BIF_SLOT_ERL_BIN2ATOM: usize = 0x7FFF_0003;
-const BIF_SLOT_ERL_ID_TO_LIST: usize = 0x7FFF_0004;
+const BIF_SLOT_ERL_EXTSIZE: usize = 0x7FFF_0004;
+const BIF_SLOT_ERL_T2IOV: usize = 0x7FFF_0005;
+const BIF_SLOT_ERL_ID_TO_LIST: usize = 0x7FFF_0006;
 
 #[inline(always)]
 fn is_erlang_atom(atoms: &AtomTable, atom_id: u32) -> bool {
@@ -3493,7 +3495,17 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
     bif_ic: Option<&BifIC>,
     mut kctx: Option<&mut KernelTurnCtx<'_>>,
 ) -> Result<Option<usize>, TurnOutcome> {
-    let arity_u = (arity as usize).min(NUM_X_REGS);
+    let arity_u = arity as usize;
+
+    // A traced BIF reports its call at its export entry, before its body runs, as
+    // OTP's export breakpoint does. Its `return_from` fires in `finish_bif_call_return`.
+    if let Some(kc) = kctx.as_deref_mut()
+        && (*kc.gates & dreamvm_core_actor::gate_bits::TRACE_CALLS) != 0
+        && is_native_bif_mfa_with_cs(env.atoms, env.code_server, mod_atom, fun_atom, arity)
+    {
+        let depth = env.call_frames.len() as u32 + 1;
+        crate::trace_ops::on_call_traced(env, kc, mod_atom, fun_atom, arity, true, depth);
+    }
 
     // Fast path: `16 B` `BifIC` already resolved to a `CoreBifRegistry` slot (`O(1)` atomic load,
     // zero string/HashMap lookups!).
@@ -6491,41 +6503,47 @@ fn format_external_identity(
     if external_id_kind(env.heap, arg)? != want {
         return None;
     }
-    let (hdr, w1) = env
+    let (hdr, w1, ref_parts) = env
         .heap
         .with_turn_read(arg, |read, _| {
-            let tail = read
-                .space_slice(arg.0)
-                .get(arg.ptr_index()..arg.ptr_index() + 2)?;
-            Some((dreamvm_core_word::HeaderWord(tail[0].0), tail[1].0))
+            let tail = read.space_slice(arg.0).get(arg.ptr_index()..)?;
+            Some((
+                dreamvm_core_word::HeaderWord(tail.first()?.0),
+                tail.get(1)?.0,
+                dreamvm_core_word::erly_bridge::external_ref_parts(tail),
+            ))
         })
         .flatten()?;
-    let payload = hdr.payload() as u64;
-    let slot = if want == dreamvm_core_word::erly_bridge::EXT_ID_KIND_REF {
-        payload & dreamvm_core_heap::etf_wire::EXT_REF_NODE_SLOT_MASK
-    } else {
-        payload
+    let slot = match ref_parts {
+        Some((slot, _, _)) => slot,
+        None => dreamvm_core_word::NodeSlot(hdr.payload() as u32),
     };
-    let (node_name, _creation) = env
-        .code_server?
-        .nodes
-        .resolve(dreamvm_core_word::NodeSlot(slot as u32))?;
+    let (node_name, _creation) = env.code_server?.nodes.resolve(slot)?;
     let channel = atoms.intern(&node_name);
-    Some(match want {
-        dreamvm_core_word::erly_bridge::EXT_ID_KIND_PID => {
+    Some(match (want, ref_parts) {
+        (dreamvm_core_word::erly_bridge::EXT_ID_KIND_PID, _) => {
             format!("<{channel}.{}.{}>", w1 as u32, w1 >> 32)
         }
-        dreamvm_core_word::erly_bridge::EXT_ID_KIND_PORT => format!("#Port<{channel}.{w1}>"),
-        _ => format!(
-            "#Ref<{channel}.{}.{}.{}>",
-            payload >> 17,
-            w1 >> 32,
-            w1 as u32
-        ),
+        (dreamvm_core_word::erly_bridge::EXT_ID_KIND_PORT, _) => format!("#Port<{channel}.{w1}>"),
+        (_, Some((_, ids, len))) => {
+            let mut text = format!("#Ref<{channel}");
+            for id in ids.iter().take(len).rev() {
+                text.push_str(&format!(".{id}"));
+            }
+            text.push('>');
+            text
+        }
+        _ => return None,
     })
 }
 
-fn eval_term_to_binary_with_funs(
+/// Encodes `args_raw[0]` with the options in `args_raw[1]` (when `arity == 2`) as
+/// `erlang:term_to_binary/1,2` does, under the VM's node identity.
+///
+/// `measure_only` is `erlang:external_size/1,2`: the size is that of the
+/// uncompressed form, so a `compressed` option is validated and then ignored.
+/// `iovec` also reports the payloads `term_to_iovec` references.
+fn encode_term_bytes(
     env: &mut InterpTurnEnv<'_, '_>,
     atoms: &AtomTable,
     arity: u8,

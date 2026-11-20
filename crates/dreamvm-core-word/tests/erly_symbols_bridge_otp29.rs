@@ -378,3 +378,31 @@ fn mfa_bridge_roundtrips_and_validates_arity() {
         Err(BridgeError::ExpectedSmallArity)
     );
 }
+
+/// OTP pid references (aliases) carry five ids; the wide layout keeps all of them,
+/// and references equal by OTP's rule (missing ids are zero) decode to equal parts.
+#[test]
+fn external_reference_layouts_keep_every_id_and_compare_by_value() {
+    use dreamvm_core_word::NodeSlot;
+    use dreamvm_core_word::erly_bridge::{
+        external_id_words, external_ref_parts, external_ref_words,
+    };
+
+    let slot = NodeSlot(7);
+    let alias = [0x0001_0283, 0xA644_6F95, 0xA318_0001, 157_072, 0];
+    let wide = external_ref_words(slot, &alias).unwrap();
+    assert_eq!(wide.as_words().len(), 4);
+    assert_eq!(external_id_words(wide.as_words()[0].0), 4);
+    assert_eq!(external_ref_parts(wide.as_words()), Some((slot, alias, 5)));
+
+    let three = external_ref_words(slot, &alias[..3]).unwrap();
+    assert_eq!(three.as_words().len(), 2);
+    assert_eq!(external_id_words(three.as_words()[0].0), 2);
+    let (s3, ids3, len3) = external_ref_parts(three.as_words()).unwrap();
+    assert_eq!((s3, len3), (slot, 3));
+    assert_eq!(ids3, [alias[0], alias[1], alias[2], 0, 0]);
+
+    // A five-id reference whose extra ids are zero equals its three-id form.
+    let padded = external_ref_words(slot, &[alias[0], alias[1], alias[2], 0, 0]).unwrap();
+    assert_eq!(external_ref_parts(padded.as_words()).unwrap().1, ids3);
+}

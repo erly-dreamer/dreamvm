@@ -566,10 +566,10 @@ fn all_dop_control_opcodes_and_alias_spawn_unlink_roundtrip() {
     // 4. `DOP_ALIAS_SEND (33)` delivering `AliasReply` directly to `actor_a`!
     let alias_id = pack_alias_ref_id(0, slot_a, false);
     actor_a.register_alias(alias_id);
-    let alias_remote_ref = RemoteWireRef {
-        node_slot: peer_b.peer_slot,
-        ids: [alias_id as u32, (alias_id >> 32) as u32, 0],
-    };
+    let alias_remote_ref = RemoteWireRef::new3(
+        peer_b.peer_slot,
+        [alias_id as u32, (alias_id >> 32) as u32, 0],
+    );
     peer_b
         .send_dop_alias_send(
             &slab_empty.as_turn_read(),

@@ -597,7 +597,12 @@ fn beam_eq_exact_generic<
                             return false;
                         }
                     }
-                    (HDR_EXTERNAL_ID, HDR_EXTERNAL_ID) | (HDR_COLD_HANDLE, HDR_COLD_HANDLE) => {
+                    (HDR_EXTERNAL_ID, HDR_EXTERNAL_ID) => {
+                        if !crate::etf_wire::external_ids_equal(ta, tb) {
+                            return false;
+                        }
+                    }
+                    (HDR_COLD_HANDLE, HDR_COLD_HANDLE) => {
                         if ha.0 != hb.0 || ta.get(1) != tb.get(1) {
                             return false;
                         }
@@ -896,6 +901,7 @@ fn cmp_references<'a, 'b, SA: CompareSource<'a>, SB: CompareSource<'b>>(
         }
         (HDR_LOCAL_REF, _) => Ordering::Less,
         (_, HDR_LOCAL_REF) => Ordering::Greater,
+        _ if crate::etf_wire::external_ids_equal(ta, tb) => Ordering::Equal,
         _ => ha.0.cmp(&hb.0).then_with(|| {
             ta.get(1)
                 .map_or(0, |w| w.0)

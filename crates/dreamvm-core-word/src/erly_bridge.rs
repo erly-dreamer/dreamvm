@@ -38,6 +38,86 @@ const EXT_REF_FLAG_WIDE: u8 = 1 << 5;
 const MAX_PACKED_LOCAL_PID_SERIAL: u32 = 0x00FF_FFFF;
 const MAX_PACKED_LOCAL_PORT_ID: u64 = (1_u64 << 46) - 1;
 
+/// Total words (header included) of a boxed `HDR_EXTERNAL_ID` object with header `hdr`.
+///
+/// Pids, ports and references of up to three ids take two words. A reference with
+/// four or five ids (an OTP pid reference, such as an alias) uses the wide layout:
+/// the header, then the ids two per word.
+#[inline]
+#[must_use]
+pub const fn external_id_words(hdr: u64) -> usize {
+    let flags = HeaderWord(hdr).flags();
+    if flags & EXT_ID_KIND_MASK == EXT_ID_KIND_REF && flags & EXT_REF_FLAG_WIDE != 0 {
+        let len = ((flags >> EXT_REF_LEN_SHIFT) & EXT_REF_LEN_MASK) as usize;
+        1 + len.div_ceil(2)
+    } else {
+        2
+    }
+}
+
+/// The node slot and ids (zero-padded to five) of an external reference in either
+/// layout, with its id count. `None` for anything that is not one.
+#[must_use]
+pub fn external_ref_parts(words: &[RawWord]) -> Option<(NodeSlot, [u32; REF_MAX_IDS], usize)> {
+    let hdr = HeaderWord(words.first()?.0);
+    if hdr.subtag_raw() != HDR_EXTERNAL_ID || hdr.flags() & EXT_ID_KIND_MASK != EXT_ID_KIND_REF {
+        return None;
+    }
+    let flags = hdr.flags();
+    let len_field = usize::from((flags >> EXT_REF_LEN_SHIFT) & EXT_REF_LEN_MASK);
+    let mut ids = [0u32; REF_MAX_IDS];
+    let w1 = words.get(1)?.0;
+    ids[0] = w1 as u32;
+    ids[1] = (w1 >> 32) as u32;
+    if flags & EXT_REF_FLAG_WIDE != 0 {
+        if len_field == 0 || len_field > REF_MAX_IDS {
+            return None;
+        }
+        if len_field > 2 {
+            let w2 = words.get(2)?.0;
+            ids[2] = w2 as u32;
+            ids[3] = (w2 >> 32) as u32;
+        }
+        if len_field > 4 {
+            ids[4] = words.get(3)?.0 as u32;
+        }
+        return Some((NodeSlot(hdr.payload() as u32), ids, len_field));
+    }
+    let payload = hdr.payload() as u64;
+    ids[2] = (payload >> 17) as u32;
+    // The compact layout from `dreamvm-core-heap` carries no length (three ids).
+    let len = if len_field == 0 { 3 } else { len_field.min(3) };
+    Some((
+        NodeSlot((payload & EXT_REF_NODE_SLOT_MASK) as u32),
+        ids,
+        len,
+    ))
+}
+
+/// The words of an external reference to `slot` with `ids`: the compact two-word
+/// layout when three ids and the slot fit, the wide layout otherwise.
+///
+/// # Errors
+///
+/// Returns [`BridgeError::InvalidRefLen`] when `ids` is empty or longer than five.
+pub fn external_ref_words(slot: NodeSlot, ids: &[u32]) -> Result<EncodedIdentity, BridgeError> {
+    let len = ids.len();
+    if len == 0 || len > REF_MAX_IDS {
+        return Err(BridgeError::InvalidRefLen);
+    }
+    if len <= 3 && u64::from(slot.0) <= EXT_REF_NODE_SLOT_MASK {
+        let id = |i: usize| ids.get(i).copied().unwrap_or(0);
+        let flags = EXT_ID_KIND_REF | ((len as u8) << EXT_REF_LEN_SHIFT);
+        let payload = (u64::from(id(2)) << 17) | u64::from(slot.0);
+        let hdr = RawWord(HeaderWord::new(HeaderSubtag::ExternalId, flags, payload).0);
+        let w1 = RawWord((u64::from(id(1)) << 32) | u64::from(id(0)));
+        return Ok(EncodedIdentity::boxed2(hdr, w1));
+    }
+    let flags = EXT_ID_KIND_REF | EXT_REF_FLAG_WIDE | ((len as u8) << EXT_REF_LEN_SHIFT);
+    let hdr = RawWord(HeaderWord::new(HeaderSubtag::ExternalId, flags, u64::from(slot.0)).0);
+    pack_wide_ref_ids(hdr, ids)
+}
+
 /// Errors returned by lossless `RawWord` / table conversions against `erly-symbols`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 #[repr(u8)]

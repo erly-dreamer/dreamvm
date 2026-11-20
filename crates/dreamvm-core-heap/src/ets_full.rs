@@ -794,6 +794,17 @@ fn hash_term_exact_slow<'a, S: TermSource<'a>>(src: S, root: RawWord) -> u64 {
                                 acc = mix_hash(acc, 0x2EF0_0001);
                                 acc = mix_hash(acc, id);
                             }
+                            HDR_EXTERNAL_ID
+                                if let Some((slot, ids, _)) =
+                                    dreamvm_core_word::erly_bridge::external_ref_parts(tail) =>
+                            {
+                                // Equal references hash alike whichever layout holds them.
+                                acc = mix_hash(acc, 0x2EF0_0002);
+                                acc = mix_hash(acc, u64::from(slot.0));
+                                for id in ids {
+                                    acc = mix_hash(acc, u64::from(id));
+                                }
+                            }
                             HDR_EXTERNAL_ID | HDR_COLD_HANDLE => {
                                 let w1 = tail.get(1).map_or(0, |w| w.0);
                                 acc = mix_hash(acc, hdr);

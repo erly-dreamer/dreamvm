@@ -16,7 +16,7 @@ use dreamvm_core_actor::{
     CoreSubsystemHooks, DetachedTerm, PidSlotDirectory, SignalEnvelope, alloc_kernel_ref_id,
 };
 use dreamvm_core_code::{CodePath, CodeServer, RuntimeBundle};
-use dreamvm_core_heap::etf_wire::{EXT_KIND_PID, EXT_KIND_REF, VmIdentity};
+use dreamvm_core_heap::etf_wire::{EXT_KIND_PID, VmIdentity};
 use dreamvm_core_heap::region::RegionOwner;
 use dreamvm_core_word::{
     ATOM_BADARG, ATOM_DOWN, ATOM_ERROR, ATOM_EXIT_UPPER, ATOM_OK, ATOM_PROCESS, AtomTable,
@@ -287,7 +287,12 @@ pub(crate) fn install_core_vm_subsystems(
         next_unlink_id: AtomicU64::new(1),
         _native_children: native_children,
     });
-    vm.set_external_subsystem_hooks(Some(Arc::clone(&hooks) as Arc<dyn CoreSubsystemHooks>));
+    if vm
+        .install_external_subsystem_hooks(Arc::clone(&hooks) as Arc<dyn CoreSubsystemHooks>)
+        .is_err()
+    {
+        unreachable!("a VM's subsystem hooks are installed once, when it boots");
+    }
     hooks
 }
 
@@ -564,23 +569,7 @@ fn read_ext_ref_from_owner(owner: &RegionOwner, word: RawWord) -> Option<RemoteW
     owner
         .with_turn_read(word, |read, _| {
             let idx = (word.0 >> 5) as usize;
-            let tail = read.space_slice(word.0).get(idx..idx + 2)?;
-            let hdr = tail.first()?.0;
-            if (hdr & HDR_SUBTAG_MASK) != HDR_EXTERNAL_ID
-                || (HeaderWord(hdr).flags() & 0b11) != EXT_KIND_REF
-            {
-                return None;
-            }
-            let w1 = tail.get(1)?.0;
-            let payload = RawWord::header_payload(hdr) as u64;
-            let slot = NodeSlot((payload & 0x1_FFFF) as u32);
-            let id0 = w1 as u32;
-            let id1 = (w1 >> 32) as u32;
-            let id2 = (payload >> 17) as u32;
-            Some(RemoteWireRef {
-                node_slot: slot,
-                ids: [id0, id1, id2],
-            })
+            RemoteWireRef::from_words(read.space_slice(word.0).get(idx..)?)
         })
         .flatten()
 }
@@ -1675,14 +1664,20 @@ fn run_cmd_on_core_vm_inner(
     }
 
     let (sched_total, sched_online) = parse_schedulers_from_tokens_and_env(&[], true);
-    let mut vm =
-        match build_core_vm_configured(mode, sched_total, sched_online, default_unicode_io()) {
-            Ok(v) => v,
-            Err(err) => {
-                eprintln!("error: {err}");
-                return ExitCode::from(EXIT_INTERNAL);
-            }
-        };
+    let mut vm = match build_core_vm_configured(
+        mode,
+        sched_total,
+        sched_online,
+        default_unicode_io(),
+        CoreVmLimits::default(),
+        std::sync::Arc::new(dreamvm_resources::env_store::EnvStore::from_host()),
+    ) {
+        Ok(v) => v,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::from(EXIT_INTERNAL);
+        }
+    };
     let _hooks = install_core_vm_subsystems(&vm, CoreDistAttachment::Unavailable, None);
     vm.configure_code_path(code_path.clone());
 

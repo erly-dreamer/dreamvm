@@ -18,11 +18,10 @@ use dreamvm_core_actor::kernel::{
 };
 use dreamvm_core_heap::etf_wire::{
     CompletedDistFrame, DIST_FRAG_CONT_TAG, DIST_FRAG_HEADER_TAG, DIST_FRAGMENT_SIZE,
-    DetachedEtfSlab, ETF_VERSION_MAGIC, EXT_KIND_PID, EXT_KIND_REF, EXT_REF_NODE_SLOT_MASK,
-    EtfContext, EtfDecodeErr, EtfDecodeOpts, EtfEncodeErr, EtfEncodeOpts, FragmentFramer,
-    FragmentReassembler, MAX_ETF_BYTES, RawWordSource, ScalarPair, TAG_INTEGER_EXT,
-    TAG_LARGE_TUPLE_EXT, TAG_SMALL_INTEGER_EXT, TAG_SMALL_TUPLE_EXT, VmIdentity,
-    decode_dist_body_to_detached,
+    DetachedEtfSlab, ETF_VERSION_MAGIC, EXT_KIND_PID, EtfContext, EtfDecodeErr, EtfDecodeOpts,
+    EtfEncodeErr, EtfEncodeOpts, FragmentFramer, FragmentReassembler, MAX_ETF_BYTES, RawWordSource,
+    ScalarPair, TAG_INTEGER_EXT, TAG_LARGE_TUPLE_EXT, TAG_SMALL_INTEGER_EXT, TAG_SMALL_TUPLE_EXT,
+    VmIdentity, decode_dist_body_to_detached,
 };
 use dreamvm_core_heap::origin_alloc::OriginAlloc;
 use dreamvm_core_heap::region::{BinBacking, TurnRead, alloc_tracked_bin_box};
@@ -145,8 +144,6 @@ pub struct CoreDistAtoms {
     pub priority: u32,
     /// `"max_heap_size"`
     pub max_heap_size: u32,
-    /// `"scheduler"`
-    pub scheduler: u32,
     /// `"spawn_reply"`
     pub spawn_reply: u32,
     /// `"low"`
@@ -177,7 +174,6 @@ impl CoreDistAtoms {
             monitor: atoms.intern("monitor"),
             priority: atoms.intern("priority"),
             max_heap_size: atoms.intern("max_heap_size"),
-            scheduler: atoms.intern("scheduler"),
             spawn_reply: atoms.intern("spawn_reply"),
             low: atoms.intern("low"),
             high: atoms.intern("high"),
@@ -265,13 +261,58 @@ pub enum CoreMonitorTarget {
     },
 }
 
-/// Remote 96-bit reference identity carried in `DOP_MONITOR_P` / `DOP_SPAWN_REQUEST` / `DOP_ALIAS_SEND`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+/// Remote reference identity carried in `DOP_MONITOR_P` / `DOP_SPAWN_REQUEST` /
+/// `DOP_ALIAS_SEND`: up to five 32-bit ids, as OTP pid references (aliases) carry.
+///
+/// Equality and hashing ignore `len`: missing ids equal zero, as OTP compares
+/// references (`erts/emulator/beam/utils.c` `ref_common`). `len` only keeps the
+/// wire form the peer sent.
+#[derive(Clone, Copy, Debug)]
 pub struct RemoteWireRef {
     /// `NodeSlot` of the originating remote node.
     pub node_slot: NodeSlot,
-    /// Three 32-bit reference words `[id0, id1, id2]`.
-    pub ids: [u32; 3],
+    /// The reference ids `[id0, ..]`, zero beyond `len`.
+    pub ids: [u32; 5],
+    /// How many ids the reference carries on the wire (`1..=5`).
+    pub len: u8,
+}
+
+impl RemoteWireRef {
+    /// A three-id reference, the form OTP gives ordinary references.
+    #[must_use]
+    pub const fn new3(node_slot: NodeSlot, ids: [u32; 3]) -> Self {
+        Self {
+            node_slot,
+            ids: [ids[0], ids[1], ids[2], 0, 0],
+            len: 3,
+        }
+    }
+
+    /// Reads an external reference object (header first) in either heap layout.
+    #[must_use]
+    pub fn from_words(words: &[RawWord]) -> Option<Self> {
+        let (node_slot, ids, len) = dreamvm_core_word::erly_bridge::external_ref_parts(words)?;
+        Some(Self {
+            node_slot,
+            ids,
+            len: len as u8,
+        })
+    }
+}
+
+impl PartialEq for RemoteWireRef {
+    fn eq(&self, other: &Self) -> bool {
+        self.node_slot == other.node_slot && self.ids == other.ids
+    }
+}
+
+impl Eq for RemoteWireRef {}
+
+impl core::hash::Hash for RemoteWireRef {
+    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+        self.node_slot.hash(state);
+        self.ids.hash(state);
+    }
 }
 
 /// Decoded spawn options parsed iteratively from a `DOP_SPAWN_REQUEST` options list (`0` AST).
@@ -2971,15 +3012,14 @@ fn alloc_external_ref_into_slab(
     slab: &mut DetachedEtfSlab,
     remote_ref: RemoteWireRef,
 ) -> Result<RawWord, CoreDistErr> {
-    if u64::from(remote_ref.node_slot.0) > EXT_REF_NODE_SLOT_MASK {
-        return Err(CoreDistErr::Encode(EtfEncodeErr::SystemLimit));
-    }
-    let payload = (u64::from(remote_ref.ids[2]) << 17) | u64::from(remote_ref.node_slot.0);
-    let w1 = (u64::from(remote_ref.ids[1]) << 32) | u64::from(remote_ref.ids[0]);
+    let ids = remote_ref
+        .ids
+        .get(..usize::from(remote_ref.len.clamp(1, 5)))
+        .unwrap_or(&remote_ref.ids);
+    let encoded = dreamvm_core_word::erly_bridge::external_ref_words(remote_ref.node_slot, ids)
+        .map_err(|_| CoreDistErr::Encode(EtfEncodeErr::SystemLimit))?;
     let idx = slab.words.len();
-    let hdr = RawWord(HeaderWord::new(HeaderSubtag::ExternalId, EXT_KIND_REF, payload).0);
-    slab.words.push(hdr);
-    slab.words.push(RawWord(w1));
+    slab.words.extend_from_slice(encoded.as_words());
     Ok(RawWord::direct(TAG_BOXED, SPACE_DETACHED, idx))
 }
 
@@ -3079,35 +3119,12 @@ fn read_external_ref(slab: &DetachedEtfSlab, word: RawWord) -> Result<RemoteWire
     if word.tag() != TAG_BOXED {
         return Err(CoreDistErr::InvalidControlTuple("expected external ref"));
     }
-    let idx = word.ptr_index();
-    let hdr = slab
-        .words
-        .get(idx)
-        .ok_or(CoreDistErr::InvalidControlTuple("missing external ref hdr"))?
-        .0;
-    if (hdr & HDR_SUBTAG_MASK) != HDR_EXTERNAL_ID
-        || (HeaderWord(hdr).flags() & 0b11) != EXT_KIND_REF
-    {
-        return Err(CoreDistErr::InvalidControlTuple(
-            "expected HDR_EXTERNAL_ID ref",
-        ));
-    }
-    let w1 = slab
-        .words
-        .get(idx + 1)
+    slab.words
+        .get(word.ptr_index()..)
+        .and_then(RemoteWireRef::from_words)
         .ok_or(CoreDistErr::InvalidControlTuple(
-            "missing external ref payload",
-        ))?
-        .0;
-    let payload = RawWord::header_payload(hdr) as u64;
-    let slot = NodeSlot((payload & EXT_REF_NODE_SLOT_MASK) as u32);
-    let id0 = w1 as u32;
-    let id1 = (w1 >> 32) as u32;
-    let id2 = (payload >> 17) as u32;
-    Ok(RemoteWireRef {
-        node_slot: slot,
-        ids: [id0, id1, id2],
-    })
+            "expected HDR_EXTERNAL_ID ref",
+        ))
 }
 
 /// The receiver's option check, `erts_parse_spawn_opts/4` called with no reply tag and

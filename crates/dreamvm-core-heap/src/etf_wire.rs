@@ -923,7 +923,7 @@ pub fn etf_term_eq_exact(src: &impl RawWordSource, a_root: RawWord, b_root: RawW
                 return false;
             }
             if sa == sb && sa == HDR_EXTERNAL_ID {
-                if ha == hb && ta.get(1) == tb.get(1) {
+                if external_ids_equal(ta, tb) {
                     continue;
                 }
                 return false;
@@ -1074,11 +1074,29 @@ fn cmp_atom_ids(atoms: Option<&AtomTable>, ia: u32, ib: u32) -> Ordering {
     }
 }
 
+/// Equality of two `HDR_EXTERNAL_ID` objects given from their headers on.
+///
+/// Pids and ports compare their two words. References compare node and ids, with
+/// missing ids equal to zero, as OTP's `eq` does (`erts/emulator/beam/utils.c`
+/// `ref_common`), whichever layout either side uses.
+pub fn external_ids_equal(ta: &[RawWord], tb: &[RawWord]) -> bool {
+    match (
+        dreamvm_core_word::erly_bridge::external_ref_parts(ta),
+        dreamvm_core_word::erly_bridge::external_ref_parts(tb),
+    ) {
+        (Some((sa, ia, _)), Some((sb, ib, _))) => sa == sb && ia == ib,
+        (None, None) => ta.first() == tb.first() && ta.get(1) == tb.get(1),
+        _ => false,
+    }
+}
+
 fn read_ref_cmp_tuple(
     src: &impl RawWordSource,
     w: RawWord,
     ctx: Option<EtfContext<'_>>,
-) -> Option<(NodeCmpKey, [u32; 3])> {
+) -> Option<(NodeCmpKey, [u32; 5])> {
+    // OTP orders references by node, then by their ids zero-padded and compared from
+    // the highest index down (`erts/emulator/beam/utils.c` `ref_common`).
     let tail = src.read_tail(w, TAG_BOXED)?;
     let hdr = tail.first()?.0;
     let w1 = tail.get(1)?.0;
@@ -1087,21 +1105,20 @@ fn read_ref_cmp_tuple(
             let id0 = w1 as u32;
             let id1 = (w1 >> 32) as u32;
             let id2 = RawWord::header_payload(hdr) as u32;
-            Some((resolve_node_cmp_key_local(ctx), [id2, id1, id0]))
+            Some((resolve_node_cmp_key_local(ctx), [0, 0, id2, id1, id0]))
         }
         HDR_COLD_HANDLE => {
             let id0 = w1 as u32;
             let id1 = u32::from(HeaderWord(hdr).flags());
             let id2 = 0x8000_0000 | (RawWord::header_payload(hdr) as u32 & 0x7FFF_FFFF);
-            Some((resolve_node_cmp_key_local(ctx), [id2, id1, id0]))
+            Some((resolve_node_cmp_key_local(ctx), [0, 0, id2, id1, id0]))
         }
-        HDR_EXTERNAL_ID if (HeaderWord(hdr).flags() & 0b11) == EXT_KIND_REF => {
-            let payload = RawWord::header_payload(hdr) as u64;
-            let slot = NodeSlot((payload & EXT_REF_NODE_SLOT_MASK) as u32);
-            let id0 = w1 as u32;
-            let id1 = (w1 >> 32) as u32;
-            let id2 = (payload >> 17) as u32;
-            Some((resolve_node_cmp_key_slot(ctx, slot), [id2, id1, id0]))
+        HDR_EXTERNAL_ID => {
+            let (slot, ids, _) = dreamvm_core_word::erly_bridge::external_ref_parts(tail)?;
+            Some((
+                resolve_node_cmp_key_slot(ctx, slot),
+                [ids[4], ids[3], ids[2], ids[1], ids[0]],
+            ))
         }
         _ => None,
     }
@@ -1980,15 +1997,14 @@ fn encode_term_body_with_cache(
                                     out.extend_from_slice(&creation.to_be_bytes());
                                 }
                                 EXT_KIND_REF => {
-                                    let slot = NodeSlot((payload & EXT_REF_NODE_SLOT_MASK) as u32);
+                                    let (slot, ids, len) =
+                                        dreamvm_core_word::erly_bridge::external_ref_parts(tail)
+                                            .ok_or(EtfEncodeErr::BadTerm)?;
                                     let (node_name, creation) = nodes
                                         .resolve(slot)
                                         .ok_or(EtfEncodeErr::UnknownNode(slot.0))?;
-                                    let id0 = word1 as u32;
-                                    let id1 = (word1 >> 32) as u32;
-                                    let id2 = (payload >> 17) as u32;
                                     out.push(TAG_NEWER_REFERENCE_EXT);
-                                    out.extend_from_slice(&3u16.to_be_bytes());
+                                    out.extend_from_slice(&(len as u16).to_be_bytes());
                                     encode_node_name(
                                         &node_name,
                                         atoms,
@@ -1996,9 +2012,9 @@ fn encode_term_body_with_cache(
                                         out,
                                     )?;
                                     out.extend_from_slice(&creation.to_be_bytes());
-                                    out.extend_from_slice(&id0.to_be_bytes());
-                                    out.extend_from_slice(&id1.to_be_bytes());
-                                    out.extend_from_slice(&id2.to_be_bytes());
+                                    for id in ids.iter().take(len) {
+                                        out.extend_from_slice(&id.to_be_bytes());
+                                    }
                                 }
                                 _ => return Err(EtfEncodeErr::BadTerm),
                             }
@@ -2656,6 +2672,8 @@ trait DecodeArena: RawWordSource {
     fn alloc_sub_bin_bits(&mut self, orig: RawWord, byte_len: usize, tail_bits: u8) -> RawWord;
     fn alloc_local_ref(&mut self, id0: u32, id1: u32, id2: u32) -> RawWord;
     fn alloc_external_id(&mut self, kind: u8, payload: u64, word1: u64) -> RawWord;
+    /// Allocates a boxed object whose header and body are `words`.
+    fn alloc_boxed_words(&mut self, words: &[RawWord]) -> RawWord;
     fn alloc_export_fun(&mut self, m_atom: u32, f_atom: u32, arity: u8) -> RawWord;
     #[allow(clippy::too_many_arguments)]
     fn alloc_wire_fun(
@@ -2810,6 +2828,21 @@ impl DecodeArena for HeapMutArena<'_, '_> {
         let idx = ov.words.len();
         ov.words.push(hdr);
         ov.words.push(w1);
+        RawWord::overflow_ref(TAG_BOXED, idx)
+    }
+
+    fn alloc_boxed_words(&mut self, words: &[RawWord]) -> RawWord {
+        let top = self.heap.young_top;
+        if let Some(end) = top.checked_add(words.len())
+            && let Some(dst) = self.heap.young.get_mut(top..end)
+        {
+            dst.copy_from_slice(words);
+            self.heap.young_top = end;
+            return RawWord::direct(TAG_BOXED, SPACE_YOUNG, top);
+        }
+        let ov = self.heap.overflow_mut();
+        let idx = ov.words.len();
+        ov.words.extend_from_slice(words);
         RawWord::overflow_ref(TAG_BOXED, idx)
     }
 
@@ -3078,6 +3111,10 @@ impl DecodeArena for DetachedSlabArena<'_> {
     fn alloc_external_id(&mut self, kind: u8, payload: u64, word1: u64) -> RawWord {
         let hdr = RawWord(HeaderWord::new(HeaderSubtag::ExternalId, kind & 0b11, payload).0);
         self.slab.alloc_obj(TAG_BOXED, &[hdr, RawWord(word1)])
+    }
+
+    fn alloc_boxed_words(&mut self, words: &[RawWord]) -> RawWord {
+        self.slab.alloc_obj(TAG_BOXED, words)
     }
 
     fn alloc_export_fun(&mut self, m_atom: u32, f_atom: u32, arity: u8) -> RawWord {
@@ -3756,12 +3793,10 @@ fn decode_term_body_with_arena(
                     local_id,
                     opts.safe,
                 )? {
-                    if u64::from(slot.0) > EXT_REF_NODE_SLOT_MASK {
-                        return Err(EtfDecodeErr::SystemLimit);
-                    }
-                    let payload = (u64::from(ids[2]) << 17) | u64::from(slot.0);
-                    let w1 = (u64::from(ids[1]) << 32) | u64::from(ids[0]);
-                    Some(arena.alloc_external_id(EXT_KIND_REF, payload, w1))
+                    let ids = ids.get(..id_count).ok_or(EtfDecodeErr::BadArg)?;
+                    let encoded = dreamvm_core_word::erly_bridge::external_ref_words(slot, ids)
+                        .map_err(|_| EtfDecodeErr::BadArg)?;
+                    Some(arena.alloc_boxed_words(encoded.as_words()))
                 } else {
                     Some(arena.alloc_local_ref(ids[0], ids[1], ids[2]))
                 }
