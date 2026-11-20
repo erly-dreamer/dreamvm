@@ -1695,12 +1695,18 @@ fn encode_sockaddr(ctx: &mut BifCtx<'_>, atoms: &AtomTable, sa: &SockAddr) -> Ra
         return alloc_map_from_raw_pairs(ctx, &pairs);
     }
     #[cfg(unix)]
-    if let Some(unix) = sa.as_unix()
-        && let Some(path) = unix.as_pathname()
-    {
+    if i32::from(sa.family()) == libc::AF_UNIX {
         use std::os::unix::ffi::OsStrExt;
-        let bytes = path.as_os_str().as_bytes();
-        let path_w = alloc_binary_raw(&mut ctx.heap, bytes);
+        // A Linux abstract name keeps its leading NUL; an unnamed endpoint,
+        // such as an unbound peer, is the empty path (esock_encode_sockaddr_un).
+        let bytes = if let Some(name) = sa.as_abstract_namespace() {
+            [&[0u8][..], name].concat()
+        } else if let Some(path) = sa.as_pathname() {
+            path.as_os_str().as_bytes().to_vec()
+        } else {
+            Vec::new()
+        };
+        let path_w = alloc_binary_raw(&mut ctx.heap, &bytes);
         let pairs = [
             (
                 RawWord::atom(atoms.intern("family")),
@@ -2765,29 +2771,27 @@ pub fn cbif_prim_socket_nif_shutdown_2<'ctx, 'call, 'vm>(
         Ok(id) => id,
         Err(e) => return BifRet::err(e),
     };
-    let how = if let Some(how_name) = atom_name_owned(env.atoms, how_v.raw()) {
-        match how_name.as_str() {
-            "read" => Shutdown::Read,
-            "write" => Shutdown::Write,
-            "read_write" => Shutdown::Both,
-            _ => return BifRet::err(BifErr::BadArg),
-        }
-    } else if let Some(code) = read_int_i64(&env.ctx.heap, how_v.raw()) {
-        match code {
-            0 => Shutdown::Read,
-            1 => Shutdown::Write,
-            2 => Shutdown::Both,
-            _ => return BifRet::err(BifErr::BadArg),
-        }
-    } else {
-        return BifRet::err(BifErr::BadArg);
-    };
+    // A bare reference is not a socket; a closed socket keeps its identity.
     let reg = current_core_socket_registry();
-    let Some(res) = reg.get_socket(id) else {
-        if reg.get_closed_info(id).is_some() {
-            return alloc_error_atom(env.ctx, env.atoms, "closed");
-        }
+    let res = reg.get_socket(id);
+    if res.is_none() && reg.get_closed_info(id).is_none() {
         return BifRet::err(BifErr::BadArg);
+    }
+    let how = match atom_name_owned(env.atoms, how_v.raw()).as_deref() {
+        Some("read") => Shutdown::Read,
+        Some("write") => Shutdown::Write,
+        Some("read_write") => Shutdown::Both,
+        // esock_decode_shutdown_how: error:{invalid, {how, How}}.
+        _ => {
+            let invalid = RawWord::atom(env.atoms.intern("invalid"));
+            let how_tag = RawWord::atom(env.atoms.intern("how"));
+            let detail = alloc_tuple2_raw(env.ctx, how_tag, how_v.raw());
+            let reason = alloc_tuple2_raw(env.ctx, invalid, detail);
+            return raise_cold_raw(ExcClass::Error, reason);
+        }
+    };
+    let Some(res) = res else {
+        return alloc_error_atom(env.ctx, env.atoms, "closed");
     };
     let guard = res
         .inner
@@ -3864,7 +3868,11 @@ pub fn cbif_prim_socket_nif_info_0<'ctx, 'call, 'vm>(
         .filter(|limit| *limit > 0)
         .unwrap_or(1024);
     let false_w = RawWord::atom(env.atoms.intern("false"));
-    let true_w = RawWord::atom(env.atoms.intern("true"));
+    // The default `use_registry/1` set for sockets opened from now on.
+    let use_registry = current_core_socket_registry()
+        .default_use_registry
+        .load(Ordering::Acquire);
+    let use_registry_w = RawWord::atom(env.atoms.intern(if use_registry { "true" } else { "false" }));
     let pairs = [
         (RawWord::atom(env.atoms.intern("counters")), counters_w),
         (RawWord::atom(env.atoms.intern("debug")), false_w),
@@ -3876,7 +3884,7 @@ pub fn cbif_prim_socket_nif_info_0<'ctx, 'call, 'vm>(
         ),
         (RawWord::atom(env.atoms.intern("iow")), false_w),
         (RawWord::atom(env.atoms.intern("socket_debug")), false_w),
-        (RawWord::atom(env.atoms.intern("use_registry")), true_w),
+        (RawWord::atom(env.atoms.intern("use_registry")), use_registry_w),
     ];
     let map_w = alloc_map_from_raw_pairs(env.ctx, &pairs);
     BifRet::ok(env.ctx.brand_raw(map_w))
