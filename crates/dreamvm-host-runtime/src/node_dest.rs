@@ -15,10 +15,14 @@ use crate::errors::{CallError, NodeDestError, ResolveError, SendError};
 use crate::sdk::{Node, ProcessHandle, SupervisorHandle};
 
 /// A call, send, or cast destination.
-#[derive(Clone, Debug)]
+///
+/// Destinations are equal when they name the same thing: the same process of
+/// the same VM, or equal names, where a `global` or `via` name compares as
+/// `=:=`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct NodeDest(Repr);
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum Repr {
     Process(ProcessHandle),
     LocalName(Atom),

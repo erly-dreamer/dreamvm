@@ -226,6 +226,12 @@ struct Job {
 }
 ```
 
+Two `OwnedTerm`s are equal exactly when the terms are `=:=` in Erlang: atoms
+compare by name, `1` differs from `1.0`, `0.0` differs from `-0.0`, and maps
+compare by their entries in any order. `OwnedTerm` also implements `Hash`
+consistently, so it can key a `HashMap`. A term with no external form, such as
+a local fun, equals only itself.
+
 Dynamic atoms use `Node::intern_atom`, and fresh references use
 `Node::make_ref`. `Ref` implements `Encode`, so a reference can be a
 correlation tag:

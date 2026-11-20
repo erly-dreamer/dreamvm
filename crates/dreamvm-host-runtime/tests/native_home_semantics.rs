@@ -1075,3 +1075,21 @@ fn a_fiber_exits_a_process_with_a_term_reason() {
         (atom("shutdown"), 42)
     );
 }
+
+#[test]
+#[allow(clippy::mutable_key_type)]
+fn node_destinations_compare_by_what_they_name() {
+    use dreamvm_host_runtime::NodeDest;
+    let global = |name: &str| NodeDest::global(OwnedTerm::from_atom(atom(name)));
+    assert_eq!(global("db"), global("db"));
+    assert_ne!(global("db"), global("cache"));
+    let tuple_name = OwnedTerm::encode(&(atom("db"), 1_i64)).expect("name");
+    assert_eq!(
+        NodeDest::via(atom("registry"), tuple_name.clone()),
+        NodeDest::via(atom("registry"), tuple_name)
+    );
+    assert_ne!(NodeDest::local_name(atom("db")), global("db"));
+    let set: std::collections::HashSet<NodeDest> =
+        [global("db"), global("db"), NodeDest::local_name(atom("db"))].into();
+    assert_eq!(set.len(), 2);
+}

@@ -2659,6 +2659,33 @@ struct OwnedTermInner {
     root_atom_cache: Option<Atom>,
 }
 
+/// Exact term equality, `=:=`: atoms compare by text, whichever atom table
+/// holds them; `1 =/= 1.0`; `0.0 =/= -0.0` (OTP 27 and later); maps compare
+/// by their key/value sets; pids, ports and references by node, creation and
+/// identifiers. These are the rules of `eq()` in OTP's `erl_utils.h`.
+///
+/// The comparison uses each term's `term_to_binary(Term, [deterministic])`
+/// encoding, which is equal exactly when the terms are `=:=`. A term that has
+/// no external encoding here, such as a local fun, equals only itself.
+impl PartialEq for OwnedTerm {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+            || matches!(
+                (self.canonical_bytes(), other.canonical_bytes()),
+                (Some(a), Some(b)) if a == b
+            )
+    }
+}
+
+impl Eq for OwnedTerm {}
+
+/// Consistent with `=:=`: equal terms hash their equal canonical encodings.
+impl std::hash::Hash for OwnedTerm {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.canonical_bytes().hash(state);
+    }
+}
+
 impl fmt::Debug for OwnedTerm {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut s = f.debug_struct("OwnedTerm");
@@ -2839,6 +2866,39 @@ impl OwnedTerm {
             &self.inner.local_node,
             self.inner.creation,
         )
+    }
+
+    /// `term_to_binary(Term, [deterministic])`: atoms as text, map keys in
+    /// term order, the smallest integer form, and exact float bits.
+    fn canonical_bytes(&self) -> Option<Vec<u8>> {
+        static FALLBACK_ATOMS: OnceLock<Arc<AtomTable>> = OnceLock::new();
+        let atoms = self.inner.atoms.as_ref().unwrap_or_else(|| {
+            FALLBACK_ATOMS.get_or_init(|| Arc::new(AtomTable::with_bootstrap()))
+        });
+        let nodes = self
+            .inner
+            .nodes
+            .as_deref()
+            .unwrap_or_else(|| fallback_node_table());
+        let local = dreamvm_core_heap::etf_wire::VmIdentity::new(
+            atoms,
+            self.inner.local_node.as_str(),
+            self.inner.creation,
+        );
+        self.inner.slab.with_turn_read(&[], |read, root| {
+            dreamvm_core_heap::etf_wire::encode_etf_v131(
+                read,
+                root.raw(),
+                atoms,
+                nodes,
+                &local,
+                dreamvm_core_heap::etf_wire::EtfEncodeOpts {
+                    deterministic: true,
+                    local: false,
+                },
+            )
+            .ok()
+        })
     }
 
     /// Decode this [`OwnedTerm`] into `T` supplying explicit VM tables as fallback when
