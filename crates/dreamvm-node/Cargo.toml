@@ -15,6 +15,7 @@ dreamvm-core-word = { workspace = true }
 dreamvm-core-heap = { workspace = true }
 dreamvm-core-actor = { path = "../dreamvm-core-actor", default-features = false, features = ["native-processes"] }
 dreamvm-distribution = { path = "../dreamvm-distribution" }
+dreamvm-bif-pg = { path = "../dreamvm-bif-pg", default-features = false }
 erly-erldist = { workspace = true }
 erly-epmd-host-tokio = { workspace = true }
 erly-epmd-tokio = { workspace = true }

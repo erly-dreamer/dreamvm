@@ -2,15 +2,16 @@
 //! `net_kernel:start/1,2`.
 //!
 //! Both paths bind the listener and register with EPMD (or use `ERL_DIST_PORT`)
-//! through [`DistBringup::bind`], then start accepting with [`BoundDist::accept`].
+//! through [`DistBringup::bind`], then start accepting with [`BoundNode::accept`].
 //! The boot path binds before any BEAM code, so `-master` can dial out, but
 //! accepts only when kernel's `net_sup` starts its `net_kernel` child: as in OTP,
 //! no peer reaches the node before `net_kernel` exists. The dynamic path does both
 //! on the Tokio runtime while the `net_sup` process that asked waits for the answer.
 
+use std::future::Future;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::Arc;
-use std::time::Duration;
 
 use dreamvm_config::{DistTlsVerify, NodeNameMode, VmConfig};
 use dreamvm_core_actor::PidSlotDirectory;
@@ -18,10 +19,10 @@ use dreamvm_core_code::CLOSURE_FLAG_HAS_MOD_ID;
 use dreamvm_core_exec::CodeServerView;
 use dreamvm_core_heap::etf_wire::{LocalFunWireMeta, SharedLocalFunResolver};
 use dreamvm_core_word::{AtomTable, NodeIdentityTable};
-use dreamvm_node::core_node::{
-    CoreDistributionRuntime, CoreDreamNode, CoreNodeError, CoreTlsConfig,
+use dreamvm_node::core_node::{CoreDreamNode, CoreNodeError, CoreTlsConfig};
+use dreamvm_node::{
+    BoundNode, EpmdLease, EpmdOwnership, NodeBringup, NodeStartError, NodeStartOptions, StartedNode,
 };
-use dreamvm_node::{EpmdLease, EpmdOwnership};
 use erly_symbols::NodeName;
 
 use super::{DaemonError, acquire_epmd, host_part_for_bare_name, resolve_configured_cookie};
@@ -37,29 +38,7 @@ pub(crate) struct DistBringup {
     code_server: CodeServerView,
 }
 
-/// The per-start choices: the boot flags, or the completed `net_kernel` options.
-pub(crate) struct DistOptions {
-    pub(crate) qualified_name: String,
-    pub(crate) hidden: bool,
-    pub(crate) net_ticktime: Option<Duration>,
-    pub(crate) tick_intensity: Option<u32>,
-}
-
-/// A node whose listener is bound and whose name is registered, not yet accepting.
-pub(crate) struct BoundDist {
-    pub(crate) node: Arc<CoreDreamNode>,
-    epmd_lease: Option<EpmdLease>,
-    bound: SocketAddr,
-    pub(crate) epmd_addr: SocketAddr,
-}
-
-/// A node that is listening and accepting connections.
-pub(crate) struct StartedDist {
-    pub(crate) node: Arc<CoreDreamNode>,
-    pub(crate) runtime: CoreDistributionRuntime,
-}
-
-/// Why [`DistBringup::start`] produced no node.
+/// Why [`DistBringup::bind`] produced no node.
 #[allow(private_interfaces)]
 pub(crate) enum DistStartError {
     /// The cookie, EPMD, or node configuration was unusable.
@@ -112,10 +91,6 @@ impl DistBringup {
         }
     }
 
-    pub(crate) fn config(&self) -> &VmConfig {
-        &self.config
-    }
-
     /// Qualifies a `net_kernel:start` name the way `net_kernel:create_name/3` does
     /// (`lib/kernel/src/net_kernel.erl:2404`).
     ///
@@ -151,7 +126,7 @@ impl DistBringup {
     }
 
     /// Binds the listener and registers the name, without accepting connections yet.
-    pub(crate) async fn bind(&self, opts: DistOptions) -> Result<BoundDist, DistStartError> {
+    pub(crate) async fn bind(&self, opts: NodeStartOptions) -> Result<BoundNode, DistStartError> {
         let config = &self.config;
         let cookie = resolve_configured_cookie(config).map_err(DistStartError::Config)?;
         let local_name = NodeName::parse(&opts.qualified_name).map_err(|e| {
@@ -195,12 +170,9 @@ impl DistBringup {
         if let Some(fixed_port) = config.dist.erl_dist_port {
             node = node.with_erl_dist_port(fixed_port);
         }
-        if let Some(net_ticktime) = opts.net_ticktime {
-            node = node.with_net_ticktime(net_ticktime);
-        }
-        if let Some(tick_intensity) = opts.tick_intensity {
-            node = node.with_tick_intensity(tick_intensity);
-        }
+        node = node
+            .with_net_ticktime(opts.net_ticktime)
+            .with_tick_intensity(opts.tick_intensity);
         if let Some(tls_params) = &config.dist.tls {
             let core_tls = match tls_params.verify {
                 DistTlsVerify::MutualAuth => {
@@ -223,12 +195,7 @@ impl DistBringup {
 
         let node = Arc::new(node);
         let bound = self.listen(&node).await?;
-        Ok(BoundDist {
-            node,
-            epmd_lease,
-            bound,
-            epmd_addr,
-        })
+        Ok(BoundNode::new(node, epmd_lease, bound, epmd_addr))
     }
 
     /// Local funs travel as `NEW_FUN_EXT` with their defining module's lambda metadata
@@ -306,44 +273,54 @@ impl DistBringup {
     }
 }
 
-impl BoundDist {
-    /// Starts the accept loop. Must run inside the Tokio runtime.
-    pub(crate) fn accept(self) -> Result<StartedDist, DistStartError> {
-        let runtime = CoreDistributionRuntime::start_arc(Arc::clone(&self.node), self.epmd_lease)
-            .map_err(|e| {
-            DistStartError::Config(DaemonError::load(format!(
-                "dist runtime startup failed: {e}"
-            )))
-        })?;
-        Ok(StartedDist {
-            node: self.node,
-            runtime,
-        })
+/// The operator note printed once the node is bound.
+pub(crate) fn listening_note(bound: &BoundNode, config: &VmConfig) -> String {
+    let name = bound.node().local_name();
+    let addr = bound.listen_addr();
+    if let Some(fixed_port) = config.dist.erl_dist_port {
+        return format!(
+            "dreamvm daemon: {name} listening on dist port {addr} \
+             (ERL_DIST_PORT={fixed_port}; EPMD bypassed -- peers connect directly)"
+        );
+    }
+    let epmd_kind = if bound.epmd_ownership() == Some(EpmdOwnership::Embedded) {
+        "embedded EPMD"
+    } else {
+        "external EPMD"
+    };
+    format!(
+        "dreamvm daemon: {name} listening on dist port {addr}, \
+         registered with {epmd_kind} at {}",
+        bound.epmd_addr()
+    )
+}
+
+/// The reason `net_kernel:start` reports when the accept loop cannot start.
+pub(crate) fn accept_failure(error: CoreNodeError) -> String {
+    format!("dist runtime startup failed: {error}")
+}
+
+impl NodeBringup for DistBringup {
+    fn qualify(&self, name: &str, longnames: bool) -> Result<String, &'static str> {
+        Self::qualify(name, longnames)
     }
 
-    /// The operator note printed once the node is bound.
-    pub(crate) fn listening_note(&self, config: &VmConfig) -> String {
-        let name = self.node.local_name();
-        let bound = self.bound;
-        if let Some(fixed_port) = config.dist.erl_dist_port {
-            return format!(
-                "dreamvm daemon: {name} listening on dist port {bound} \
-                 (ERL_DIST_PORT={fixed_port}; EPMD bypassed -- peers connect directly)"
-            );
-        }
-        let epmd_kind = if self
-            .epmd_lease
-            .as_ref()
-            .is_some_and(|lease| lease.ownership() == EpmdOwnership::Embedded)
-        {
-            "embedded EPMD"
-        } else {
-            "external EPMD"
-        };
-        format!(
-            "dreamvm daemon: {name} listening on dist port {bound}, \
-             registered with {epmd_kind} at {}",
-            self.epmd_addr
-        )
+    fn start(
+        &self,
+        options: NodeStartOptions,
+    ) -> Pin<Box<dyn Future<Output = Result<StartedNode, NodeStartError>> + Send + '_>> {
+        Box::pin(async move {
+            let bound = self.bind(options).await.map_err(|error| {
+                if error.is_duplicate_name() {
+                    NodeStartError::DuplicateName
+                } else {
+                    NodeStartError::Failed(error.message())
+                }
+            })?;
+            tracing::info!("{}", listening_note(&bound, &self.config));
+            bound
+                .accept()
+                .map_err(|error| NodeStartError::Failed(accept_failure(error)))
+        })
     }
 }

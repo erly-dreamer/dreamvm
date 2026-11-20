@@ -13,14 +13,15 @@ use dreamvm_core_code::{
     EmbeddedArchive, KernelProcessEntry, RuntimeBundle, kernel_app_keys_from_code_path,
     pack_app_descriptor_etf, parse_boot_script, vm_args_code_dirs,
 };
+use dreamvm_node::{NodeStartOptions, NodeVmHooks};
 use erly_etf::Term as EtfTerm;
 use erly_symbols::{Atom, NodeName};
 
-use super::dist_bringup::{DistBringup, DistOptions, DistStartError};
+use super::dist_bringup::{DistBringup, DistStartError, accept_failure, listening_note};
 use super::*;
 use crate::core_engine::{
-    CoreDistAttachment, CoreEngineMode, CoreNodeSubsystemHooks, CoreVmLimits,
-    build_core_vm_configured, install_core_vm_subsystems,
+    CoreDistAttachment, CoreEngineMode, CoreVmLimits, build_core_vm_configured,
+    install_core_vm_subsystems,
 };
 
 #[allow(clippy::too_many_arguments)]
@@ -239,23 +240,24 @@ fn run_core_node_inner(
     let hooks = if let Some(ref qualified_name) = config.node {
         let (net_ticktime, tick_intensity) = kernel_tick_options(&env_tuples);
         let bound = runtime
-            .block_on(bringup.bind(DistOptions {
+            .block_on(bringup.bind(NodeStartOptions {
                 qualified_name: qualified_name.clone(),
                 hidden: is_hidden,
-                net_ticktime: Some(net_ticktime),
-                tick_intensity: Some(tick_intensity),
+                net_ticktime,
+                tick_intensity,
             }))
             .map_err(DistStartError::into_daemon_error)?;
-        if bound.epmd_addr.port() != 4369 {
-            epmd_port_override = Some(bound.epmd_addr.port());
+        if bound.epmd_addr().port() != 4369 {
+            epmd_port_override = Some(bound.epmd_addr().port());
         }
-        daemon_note!("{}", bound.listening_note(&config));
-        vm.set_local_node_identity(qualified_name, bound.node.creation());
+        daemon_note!("{}", listening_note(&bound, &config));
+        vm.set_local_node_identity(qualified_name, bound.node().creation());
         install_core_vm_subsystems(
             &vm,
             CoreDistAttachment::Boot {
                 bound,
                 longnames: config.node_name_mode.is_long(),
+                bringup: Arc::new(bringup),
             },
             Some(tokio_handle.clone()),
         )
@@ -303,7 +305,7 @@ fn run_core_node_inner(
         .and_then(|g| g.first())
         .cloned()
     {
-        let Some(node_ref) = hooks.node() else {
+        let Some(node_ref) = hooks.node.node() else {
             return Err(DaemonError::usage(format!(
                 "erl -master {master} requires -name or -sname"
             )));
@@ -331,7 +333,7 @@ fn run_core_node_inner(
         &bundle,
         startup_flags_follow,
     )? {
-        shutdown_dist(runtime, &hooks);
+        shutdown_dist(runtime, &hooks.node);
         return Ok(early_exit);
     }
 
@@ -346,7 +348,7 @@ fn run_core_node_inner(
         startup_flags_follow,
     )?;
     if let Some(early_exit) = start_apps_exit {
-        shutdown_dist(runtime, &hooks);
+        shutdown_dist(runtime, &hooks.node);
         return Ok(early_exit);
     }
 
@@ -355,7 +357,7 @@ fn run_core_node_inner(
 
     // 4. Start `dreamvm_net_kernel` surrogate + dial cluster seeds + deferred distributed apps.
     let mut seed_task: Option<tokio::task::JoinHandle<()>> = None;
-    if let Some(node) = hooks.node() {
+    if let Some(node) = hooks.node.node() {
         // A boot whose `net_sup` never started the `net_kernel` child: register the
         // surrogate and accept now, so the node is reachable at all.
         let nk_atom = vm.atoms().intern("net_kernel");
@@ -364,7 +366,10 @@ fn run_core_node_inner(
         }
         {
             let _enter = tokio_handle.enter();
-            hooks.ensure_boot_accepting().map_err(DaemonError::load)?;
+            hooks
+                .node
+                .ensure_boot_accepting()
+                .map_err(|e| DaemonError::load(accept_failure(e)))?;
         }
 
         let seeds: Vec<NodeName> = config
@@ -415,7 +420,7 @@ fn run_core_node_inner(
         if let Some(t) = seed_task.take() {
             t.abort();
         }
-        shutdown_dist(runtime, &hooks);
+        shutdown_dist(runtime, &hooks.node);
         return Ok(early_exit);
     }
 
@@ -428,7 +433,7 @@ fn run_core_node_inner(
         if let Some(t) = seed_task.take() {
             t.abort();
         }
-        shutdown_dist(runtime, &hooks);
+        shutdown_dist(runtime, &hooks.node);
         return Ok(halt_code_for_exit(&vm, code));
     }
 
@@ -458,7 +463,7 @@ fn run_core_node_inner(
                 if let Some(t) = seed_task.take() {
                     t.abort();
                 }
-                shutdown_dist(runtime, &hooks);
+                shutdown_dist(runtime, &hooks.node);
                 return Ok(halt_code_for_exit(&vm, code));
             }
             Ok(CoreExecOutcome::Value(_)) => {}
@@ -470,14 +475,14 @@ fn run_core_node_inner(
                 if let Some(t) = seed_task.take() {
                     t.abort();
                 }
-                shutdown_dist(runtime, &hooks);
+                shutdown_dist(runtime, &hooks.node);
                 return Ok(EXIT_EXCEPTION);
             }
             Err(err) => {
                 if let Some(t) = seed_task.take() {
                     t.abort();
                 }
-                shutdown_dist(runtime, &hooks);
+                shutdown_dist(runtime, &hooks.node);
                 return Err(DaemonError::load(err.to_string()));
             }
         }
@@ -515,7 +520,7 @@ fn run_core_node_inner(
         None => EXIT_SUCCESS,
     };
 
-    if let Some(embedded) = runtime.block_on(hooks.finish_shutdown()) {
+    if let Some(embedded) = runtime.block_on(hooks.node.finish_shutdown()) {
         let epmd_shutdown_note = if embedded {
             " + embedded EPMD stopped"
         } else {
@@ -559,7 +564,7 @@ fn kernel_tick_options(env_tuples: &[EnvTuple]) -> (Duration, u32) {
     (Duration::from_millis(ticktime_ms), intensity)
 }
 
-fn shutdown_dist(runtime: &tokio::runtime::Runtime, hooks: &CoreNodeSubsystemHooks) {
+fn shutdown_dist(runtime: &tokio::runtime::Runtime, hooks: &NodeVmHooks) {
     let _ = runtime.block_on(hooks.finish_shutdown());
 }
 

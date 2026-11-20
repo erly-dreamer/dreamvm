@@ -68,6 +68,7 @@ pub mod cluster;
 pub mod core_node;
 pub mod epmd;
 pub mod link_fault;
+pub mod vm_hooks;
 
 pub use cluster::{
     LocalCluster, LocalClusterConfig, LocalClusterMemberError, LocalClusterNodeConfig,
@@ -76,3 +77,7 @@ pub use cluster::{
 pub use core_node::*;
 pub use epmd::{EpmdLease, EpmdOwnership, EpmdStartError, EpmdStrategy};
 pub use link_fault::{LinkFaultController, LinkFaultMode};
+pub use vm_hooks::{
+    BootNode, BoundNode, NodeBringup, NodeStartError, NodeStartOptions, NodeVmHooks,
+    NodeVmIdentity, NodeVmParts, StartedNode,
+};

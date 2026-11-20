@@ -1826,6 +1826,7 @@ dependencies = [
 name = "dreamvm-node"
 version = "0.8.0-dev"
 dependencies = [
+ "dreamvm-bif-pg",
  "dreamvm-core-actor",
  "dreamvm-core-heap",
  "dreamvm-core-word",
