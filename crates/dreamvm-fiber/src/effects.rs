@@ -1,6 +1,7 @@
-//! Exit reasons and errors shared by every Rust process context's links,
-//! monitors, exit signals, and timers.
+//! Exit reasons, monitors, and errors shared by every Rust process context's
+//! links, monitors, exit signals, and timers.
 
+use dreamvm_core_word::RawWord;
 use dreamvm_nif::core_codec::{CoreEncodeError, OwnedTerm};
 use erly_symbols::{Atom, Pid, Ref};
 
@@ -70,4 +71,56 @@ pub enum ProcessEffectError {
     /// The timer message or exit reason could not be encoded.
     #[error("encode error: {0}")]
     Encode(#[source] CoreEncodeError),
+}
+
+/// A monitor from a process context's `monitor`.
+///
+/// Its [`reference`](Self::reference) is the `Ref` in the
+/// `{'DOWN', Ref, process, Pid, Reason}` message the process receives.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ProcessMonitor {
+    reference: Ref,
+    target: Pid,
+    id: u64,
+    target_raw: RawWord,
+}
+
+impl ProcessMonitor {
+    /// A monitor of `target` (`target_raw` on this VM) under kernel reference `id`.
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn new(reference: Ref, target: Pid, id: u64, target_raw: RawWord) -> Self {
+        Self {
+            reference,
+            target,
+            id,
+            target_raw,
+        }
+    }
+
+    /// The monitor reference.
+    #[must_use]
+    pub const fn reference(&self) -> &Ref {
+        &self.reference
+    }
+
+    /// The monitored process.
+    #[must_use]
+    pub const fn target(&self) -> &Pid {
+        &self.target
+    }
+
+    /// The kernel reference id behind [`Self::reference`].
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// The monitored process's pid word on this VM.
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn target_raw(&self) -> RawWord {
+        self.target_raw
+    }
 }

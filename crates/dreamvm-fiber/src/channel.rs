@@ -5,7 +5,6 @@ use std::cell::{Cell, RefCell};
 use std::time::{Duration, Instant};
 
 use dreamvm_core_bif::nif_rustler_bridge::DetachedTermSlab;
-use erly_symbols::Ref as ErlRef;
 
 use crate::handle::{FiberApplyError, FiberCallError, FiberDest, FiberSendError, ReplyTo};
 
@@ -60,23 +59,23 @@ pub enum FiberDesire {
     },
     /// Bidirectional process link.
     Link {
-        /// Target process or local registered name.
-        dest: FiberDest,
+        /// The process to link.
+        target: erly_symbols::Pid,
     },
     /// Remove a bidirectional process link.
     Unlink {
-        /// Target process or local registered name.
-        dest: FiberDest,
+        /// The linked process.
+        target: erly_symbols::Pid,
     },
     /// Establish a unidirectional process monitor.
     Monitor {
-        /// Target process or local registered name.
-        dest: FiberDest,
+        /// The process to monitor.
+        target: erly_symbols::Pid,
     },
     /// Remove a process monitor.
     Demonitor {
-        /// Monitor reference returned by `Fiber::monitor`.
-        mref: ErlRef,
+        /// The monitor `Fiber::monitor` returned.
+        monitor: crate::effects::ProcessMonitor,
     },
     /// Send a direct exit signal to `dest`.
     Exit {
@@ -135,10 +134,13 @@ impl std::fmt::Debug for FiberDesire {
                 .field("dest", dest)
                 .field("timeout", timeout)
                 .finish(),
-            Self::Link { dest } => f.debug_struct("Link").field("dest", dest).finish(),
-            Self::Unlink { dest } => f.debug_struct("Unlink").field("dest", dest).finish(),
-            Self::Monitor { dest } => f.debug_struct("Monitor").field("dest", dest).finish(),
-            Self::Demonitor { mref } => f.debug_struct("Demonitor").field("mref", mref).finish(),
+            Self::Link { target } => f.debug_struct("Link").field("target", target).finish(),
+            Self::Unlink { target } => f.debug_struct("Unlink").field("target", target).finish(),
+            Self::Monitor { target } => f.debug_struct("Monitor").field("target", target).finish(),
+            Self::Demonitor { monitor } => f
+                .debug_struct("Demonitor")
+                .field("monitor", monitor)
+                .finish(),
             Self::Exit { target, .. } => f
                 .debug_struct("Exit")
                 .field("target", target)
@@ -188,14 +190,14 @@ pub enum FiberResume {
     TimedOut,
     /// `sleep` deadline elapsed.
     Slept,
-    /// Completion of `Send`, `Cast`, `Reply`, `Link`, or `Unlink`.
+    /// Completion of `Send`, `Cast`, or `Reply`.
     SendResult(Result<(), FiberSendError>),
-    /// Completion of `Exit`.
+    /// Completion of `Link`, `Unlink`, `Demonitor`, or `Exit`.
     EffectResult(Result<(), crate::effects::ProcessEffectError>),
     /// Completion of a cooperative `$gen_call`.
     CallResult(Result<Box<DetachedTermSlab>, FiberCallError>),
     /// Completion of `Monitor`.
-    Monitored(Result<ErlRef, FiberSendError>),
+    Monitored(Result<crate::effects::ProcessMonitor, crate::effects::ProcessEffectError>),
     /// Completion of a unit effect (`Demonitor`, `TrapExit`).
     EffectDone,
     /// Completion of `Register`.

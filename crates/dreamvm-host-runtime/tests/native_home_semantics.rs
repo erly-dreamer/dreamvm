@@ -1165,3 +1165,70 @@ fn a_typed_call_from_a_remote_caller_drops_its_reply_and_the_service_continues()
         atom("armed")
     );
 }
+
+// ---------------------------------------------------------------------------
+// Fibers have the async and thread contexts' effect surface
+// ---------------------------------------------------------------------------
+
+#[test]
+fn fibers_link_monitor_and_time_like_the_other_contexts() {
+    use dreamvm_host_runtime::ProcessEffectError;
+
+    let vm = boot();
+    let node = vm.node();
+    let gone = node
+        .spawn_process_blocking(ProcessSpec::thread(|mut ctx| {
+            ctx.ready();
+            Ok(())
+        }))
+        .expect("short-lived process");
+    let gone_pid = gone.pid();
+    let watched = node
+        .spawn_process_blocking(ProcessSpec::thread(|mut ctx| {
+            ctx.ready();
+            let _ = ctx.recv::<OwnedTerm>();
+            Ok(())
+        }))
+        .expect("watched process");
+    let watched_pid = watched.pid();
+    // A timer reference from a VM with another node name.
+    let other =
+        Vm::start_blocking(VmConfig::new().named_node("other@127.0.0.1")).expect("VM boots");
+    let foreign_timer = other.node().make_ref().expect("another VM's reference");
+    let (tx, rx) = mpsc::channel();
+    node.spawn_process_blocking(ProcessSpec::fiber(move |fiber| {
+        // Wait until the short-lived process is gone.
+        let probe = fiber.monitor(&gone_pid).expect("monitor");
+        let _ = fiber.recv::<OwnedTerm>();
+        fiber.demonitor(&probe).expect("demonitor");
+        let dead_link = fiber.link(&gone_pid);
+        let monitor = fiber.monitor(&watched_pid).expect("monitor");
+        fiber.send(watched_pid.clone(), atom("stop")).expect("send");
+        let down = match fiber.recv::<OwnedTerm>() {
+            Delivery::Down {
+                mref, reason_atom, ..
+            } => Some((mref == *monitor.reference(), reason_atom)),
+            _ => None,
+        };
+        let me = fiber.self_pid();
+        let timer = fiber
+            .send_after(me, atom("later"), Duration::from_secs(60))
+            .expect("send_after");
+        let left = fiber.cancel_timer(&timer).expect("cancel_timer");
+        let foreign = fiber.read_timer(&foreign_timer);
+        let _ = tx.send((dead_link, down, left.is_some(), foreign));
+        Ok(())
+    }))
+    .expect("fiber starts");
+    let (dead_link, down, cancelled, foreign) = rx.recv_timeout(TIMEOUT).expect("fiber reports");
+    assert!(
+        matches!(dead_link, Err(ProcessEffectError::NoProcess { .. })),
+        "{dead_link:?}"
+    );
+    assert_eq!(down, Some((true, Some("normal".to_owned()))));
+    assert!(cancelled, "a pending timer cancels with time left");
+    assert!(
+        matches!(foreign, Err(ProcessEffectError::ForeignTimer(_))),
+        "{foreign:?}"
+    );
+}

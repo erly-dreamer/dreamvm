@@ -18,34 +18,7 @@ use erly_symbols::{Pid, Ref};
 
 use crate::core_host::CoreDest;
 use crate::core_host::homes::{CoreNodeInner, detached_term_to_slab};
-pub use dreamvm_fiber::{IntoStopReason, ProcessEffectError};
-
-/// A monitor from [`AsyncCtx::monitor`](crate::AsyncCtx::monitor) or
-/// [`ThreadCtx::monitor`](crate::ThreadCtx::monitor).
-///
-/// Its [`reference`](Self::reference) is the `Ref` in the
-/// `{'DOWN', Ref, process, Pid, Reason}` message the process receives.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct ProcessMonitor {
-    reference: Ref,
-    target: Pid,
-    id: u64,
-    target_raw: RawWord,
-}
-
-impl ProcessMonitor {
-    /// The monitor reference.
-    #[must_use]
-    pub const fn reference(&self) -> &Ref {
-        &self.reference
-    }
-
-    /// The monitored process.
-    #[must_use]
-    pub const fn target(&self) -> &Pid {
-        &self.target
-    }
-}
+pub use dreamvm_fiber::{IntoStopReason, ProcessEffectError, ProcessMonitor};
 
 /// A Rust process context that can queue process effects.
 pub(crate) trait EffectHost {
@@ -129,12 +102,7 @@ pub(crate) fn monitor<H: EffectHost>(
         target: target_raw,
         monitor_ref: id,
     });
-    Ok(ProcessMonitor {
-        reference,
-        target: pid.clone(),
-        id,
-        target_raw,
-    })
+    Ok(ProcessMonitor::new(reference, pid.clone(), id, target_raw))
 }
 
 pub(crate) fn demonitor<H: EffectHost>(
@@ -143,8 +111,8 @@ pub(crate) fn demonitor<H: EffectHost>(
 ) -> Result<(), ProcessEffectError> {
     live_node(host)?;
     host.push_effect(ProcessEffect::Demonitor {
-        target: monitor.target_raw,
-        monitor_ref: monitor.id,
+        target: monitor.target_raw(),
+        monitor_ref: monitor.id(),
     });
     Ok(())
 }

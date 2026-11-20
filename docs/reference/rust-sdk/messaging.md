@@ -381,7 +381,8 @@ node.spawn_process_blocking(worker)?;
 Without `trap_exit(true)`, an abnormal linked exit stops the process.
 Processes that monitor a native process receive the usual `DOWN` when it exits.
 
-Async and thread contexts link, unlink, monitor, and demonitor at run time.
+Async and thread contexts and fibers link, unlink, monitor, and demonitor at
+run time, with the same `ProcessMonitor` and `ProcessEffectError` types.
 A typed service's `ServiceContext` monitors and demonitors the same way; its
 monitors end when the service exits.
 These methods queue the effect in the same order as the process's messages and

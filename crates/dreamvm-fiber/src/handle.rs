@@ -26,8 +26,8 @@ use dreamvm_resources::core_resource::CoreResourceOwner;
 use erly_symbols::{Atom, Mfa, NodeName, Pid as ErlPid, Ref as ErlRef};
 
 use crate::channel::{self, FiberDesire, FiberResume};
-use crate::coroutine::FiberHostContext;
-use crate::effects::{IntoStopReason, ProcessEffectError};
+use crate::coroutine::{FiberHostContext, FiberTimerProvider};
+use crate::effects::{IntoStopReason, ProcessEffectError, ProcessMonitor};
 
 struct Cancelled;
 struct FiberCancelled;
@@ -1300,47 +1300,65 @@ impl<'y> Fiber<'y> {
         }
     }
 
-    /// Establishes a bidirectional process link with `dest`.
+    /// `link(Pid)`: links this fiber's process with `pid`.
     ///
     /// # Errors
     ///
-    /// Returns [`FiberSendError`] if `dest` cannot be resolved or the VM stopped.
-    pub fn link(&mut self, dest: impl Into<FiberDest>) -> Result<(), FiberSendError> {
-        match self.park(FiberDesire::Link { dest: dest.into() })? {
-            FiberResume::SendResult(res) => res,
-            _ => unwind_cancelled(),
-        }
+    /// Returns [`ProcessEffectError::NoProcess`] if `pid` does not exist and
+    /// this process does not trap exits, as OTP's `link/1` raises `noproc`; a
+    /// trapping process receives `{'EXIT', Pid, noproc}` instead.
+    /// [`ProcessEffectError::RemoteUnsupported`] for a pid on another node.
+    pub fn link(&mut self, pid: &ErlPid) -> Result<(), ProcessEffectError> {
+        self.effect(FiberDesire::Link {
+            target: pid.clone(),
+        })
     }
 
-    /// Removes a bidirectional process link with `dest`.
+    /// `unlink(Pid)`: removes a link with `pid`.
     ///
     /// # Errors
     ///
-    /// Returns [`FiberSendError`] if `dest` cannot be resolved or the VM stopped.
-    pub fn unlink(&mut self, dest: impl Into<FiberDest>) -> Result<(), FiberSendError> {
-        match self.park(FiberDesire::Unlink { dest: dest.into() })? {
-            FiberResume::SendResult(res) => res,
-            _ => unwind_cancelled(),
-        }
+    /// Returns [`ProcessEffectError`] if the VM stopped or `pid` is remote.
+    pub fn unlink(&mut self, pid: &ErlPid) -> Result<(), ProcessEffectError> {
+        self.effect(FiberDesire::Unlink {
+            target: pid.clone(),
+        })
     }
 
-    /// Establishes a unidirectional process monitor on `dest`.
+    /// `monitor(process, Pid)`: the `DOWN` arrives as `Delivery::Down`, or at
+    /// once with `noproc` when `pid` is already gone.
     ///
     /// # Errors
     ///
-    /// Returns [`FiberSendError`] if the VM stopped.
-    pub fn monitor(&mut self, dest: impl Into<FiberDest>) -> Result<ErlRef, FiberSendError> {
-        match self.park(FiberDesire::Monitor { dest: dest.into() })? {
-            FiberResume::Monitored(res) => res,
-            _ => unwind_cancelled(),
+    /// Returns [`ProcessEffectError`] if the VM stopped or `pid` is remote.
+    pub fn monitor(&mut self, pid: &ErlPid) -> Result<ProcessMonitor, ProcessEffectError> {
+        match self.park(FiberDesire::Monitor {
+            target: pid.clone(),
+        }) {
+            Ok(FiberResume::Monitored(res)) => res,
+            Ok(_) => unwind_cancelled(),
+            Err(Cancelled) => Err(ProcessEffectError::VmStopped),
         }
     }
 
-    /// Removes an active process monitor.
-    pub fn demonitor(&mut self, mref: &ErlRef) {
-        if let Ok(FiberResume::EffectDone) =
-            self.park(FiberDesire::Demonitor { mref: mref.clone() })
-        {}
+    /// `demonitor(Ref)`: removes the monitor. A `DOWN` already in the mailbox stays.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessEffectError::VmStopped`] if the VM stopped.
+    pub fn demonitor(&mut self, monitor: &ProcessMonitor) -> Result<(), ProcessEffectError> {
+        self.effect(FiberDesire::Demonitor {
+            monitor: monitor.clone(),
+        })
+    }
+
+    /// Parks on a link, unlink, demonitor or exit effect.
+    fn effect(&mut self, desire: FiberDesire) -> Result<(), ProcessEffectError> {
+        match self.park(desire) {
+            Ok(FiberResume::EffectResult(res)) => res,
+            Ok(_) => unwind_cancelled(),
+            Err(Cancelled) => Err(ProcessEffectError::VmStopped),
+        }
     }
 
     /// `exit(Pid, Reason)`: sends an exit signal. `kill` cannot be trapped;
@@ -1358,14 +1376,10 @@ impl<'y> Fiber<'y> {
         let reason = self
             .encode_slab(&reason.into_stop_reason())
             .map_err(ProcessEffectError::Encode)?;
-        match self.park(FiberDesire::Exit {
+        self.effect(FiberDesire::Exit {
             target: pid.clone(),
             reason: Box::new(reason),
-        }) {
-            Ok(FiberResume::EffectResult(res)) => res,
-            Ok(_) => unwind_cancelled(),
-            Err(Cancelled) => Err(ProcessEffectError::VmStopped),
-        }
+        })
     }
 
     /// Enables or disables `trap_exit` on this fiber's own process.
@@ -1550,60 +1564,98 @@ impl<'y> Fiber<'y> {
         self.eval_mfa(target, &args, timeout)
     }
 
-    /// Arms a one-shot timer delivering `msg` to `dest` after `delay` (`erlang:send_after/3`).
+    /// `erlang:send_after(Time, Dest, Msg)`.
     ///
     /// # Errors
     ///
-    /// Returns [`FiberSendError`] if encoding fails or the VM stopped.
+    /// Returns [`ProcessEffectError`] if the VM stopped, the destination is
+    /// remote, or `msg` cannot be encoded.
     pub fn send_after<M: BeamEncode>(
         &mut self,
         dest: impl Into<FiberDest>,
         msg: M,
         delay: Duration,
-    ) -> Result<ErlRef, FiberSendError> {
-        self.check_live()?;
-        let timers = self.host.timers.as_ref().ok_or(FiberSendError::VmStopped)?;
-        let payload = self.encode_slab(&msg).map_err(FiberSendError::Encode)?;
-        timers.arm_timer(dest.into(), delay, payload, false)
+    ) -> Result<ErlRef, ProcessEffectError> {
+        self.arm_timer(dest.into(), &msg, delay, false)
     }
 
-    /// Arms a one-shot timer delivering `{timeout, TimerRef, msg}` to `dest` after `delay` (`erlang:start_timer/3`).
+    /// `erlang:start_timer(Time, Dest, Msg)`: delivers `{timeout, TimerRef, Msg}`.
     ///
     /// # Errors
     ///
-    /// Returns [`FiberSendError`] if encoding fails or the VM stopped.
+    /// Returns [`ProcessEffectError`] as [`Self::send_after`] does.
     pub fn start_timer<M: BeamEncode>(
         &mut self,
         dest: impl Into<FiberDest>,
         msg: M,
         delay: Duration,
-    ) -> Result<ErlRef, FiberSendError> {
-        self.check_live()?;
-        let timers = self.host.timers.as_ref().ok_or(FiberSendError::VmStopped)?;
-        let payload = self.encode_slab(&msg).map_err(FiberSendError::Encode)?;
-        timers.arm_timer(dest.into(), delay, payload, true)
+    ) -> Result<ErlRef, ProcessEffectError> {
+        self.arm_timer(dest.into(), &msg, delay, true)
     }
 
-    /// Reads the remaining duration of `timer_ref` (`Ok(None)` if already fired or cancelled).
+    /// `erlang:read_timer(TimerRef)`: the time left, or `None` if the timer
+    /// already fired or was cancelled.
     ///
     /// # Errors
     ///
-    /// Returns [`FiberSendError::VmStopped`] if the VM stopped.
-    pub fn read_timer(&mut self, timer_ref: &ErlRef) -> Result<Option<Duration>, FiberSendError> {
-        self.check_live()?;
-        let timers = self.host.timers.as_ref().ok_or(FiberSendError::VmStopped)?;
-        timers.read_timer(timer_ref)
+    /// Returns [`ProcessEffectError::ForeignTimer`] for another VM's timer.
+    pub fn read_timer(&mut self, timer: &ErlRef) -> Result<Option<Duration>, ProcessEffectError> {
+        self.own_timers(timer)?
+            .read_timer(timer)
+            .map_err(|_| ProcessEffectError::VmStopped)
     }
 
-    /// Cancels `timer_ref`, returning its remaining duration (`Ok(None)` if already fired or cancelled).
+    /// `erlang:cancel_timer(TimerRef)`: the time that was left, or `None` if
+    /// the timer already fired or was cancelled.
     ///
     /// # Errors
     ///
-    /// Returns [`FiberSendError::VmStopped`] if the VM stopped.
-    pub fn cancel_timer(&mut self, timer_ref: &ErlRef) -> Result<Option<Duration>, FiberSendError> {
-        self.check_live()?;
-        let timers = self.host.timers.as_ref().ok_or(FiberSendError::VmStopped)?;
-        timers.cancel_timer(timer_ref)
+    /// Returns [`ProcessEffectError::ForeignTimer`] for another VM's timer.
+    pub fn cancel_timer(&mut self, timer: &ErlRef) -> Result<Option<Duration>, ProcessEffectError> {
+        self.own_timers(timer)?
+            .cancel_timer(timer)
+            .map_err(|_| ProcessEffectError::VmStopped)
+    }
+
+    fn arm_timer<M: BeamEncode>(
+        &self,
+        dest: FiberDest,
+        msg: &M,
+        delay: Duration,
+        wrap_timeout_tuple: bool,
+    ) -> Result<ErlRef, ProcessEffectError> {
+        self.check_live()
+            .map_err(|_| ProcessEffectError::VmStopped)?;
+        if let FiberDest::Pid(pid) = &dest
+            && pid.node() != &self.host.local_node
+        {
+            return Err(ProcessEffectError::RemoteUnsupported { pid: pid.clone() });
+        }
+        let timers = self
+            .host
+            .timers
+            .as_ref()
+            .ok_or(ProcessEffectError::VmStopped)?;
+        let payload = self.encode_slab(msg).map_err(ProcessEffectError::Encode)?;
+        timers
+            .arm_timer(dest, delay, payload, wrap_timeout_tuple)
+            .map_err(|_| ProcessEffectError::VmStopped)
+    }
+
+    /// The VM's timers, when `timer` is one of them.
+    fn own_timers(
+        &self,
+        timer: &ErlRef,
+    ) -> Result<&Arc<dyn FiberTimerProvider>, ProcessEffectError> {
+        self.check_live()
+            .map_err(|_| ProcessEffectError::VmStopped)?;
+        if timer.node() != &self.host.local_node {
+            return Err(ProcessEffectError::ForeignTimer(timer.clone()));
+        }
+        self.host
+            .timers
+            .as_ref()
+            .ok_or(ProcessEffectError::VmStopped)
     }
 
     fn apply_error_to_import_error(&self, err: FiberApplyError) -> ImportError {
