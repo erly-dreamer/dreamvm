@@ -17,14 +17,13 @@ pub use gen_server::{
     CoreCallReply, CoreCastAction, CoreDeferredReply, CoreRawGenServerDriver, CoreServiceCtx,
     CoreServiceInitCtx, CoreTypedService, classify_mailbox_etf_event,
 };
-pub(crate) use homes::CoreScopeEnd;
 #[cfg(feature = "beam")]
 pub use homes::{AttachedVm, CoreSimVm};
 pub use homes::{
     CoreAsyncCtx, CoreBootError, CoreBoundaryOutcome, CoreCallFuture, CoreDest, CoreFiberCoroutine,
     CoreFiberCtx, CoreFiberStep, CoreNode, CoreProcessHandle, CoreProcessSpec,
-    CoreRecvTimeoutError, CoreRegisterError, CoreShutdownOutcome, CoreSpawnError, CoreThreadCtx,
-    CoreVm, CoreVmBuilder, CoreVmConfig, decode_from_detached, encode_to_detached,
+    CoreRecvTimeoutError, CoreRegisterError, CoreScopeError, CoreShutdownOutcome, CoreSpawnError,
+    CoreThreadCtx, CoreVm, CoreVmBuilder, CoreVmConfig, decode_from_detached, encode_to_detached,
 };
 pub use native_pool::{NativeActorPool, NativeCompletedRecord};
 #[cfg(feature = "beam")]

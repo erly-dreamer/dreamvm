@@ -52,7 +52,7 @@ use crate::boot_error::{BeamBootError, BootError};
 use crate::child_commands::{ChildCommandGuard, ChildCommandPolicy, install_child_commands};
 use crate::core_host::{
     CoreAsyncCtx, CoreDest, CoreFiberCoroutine, CoreNode, CoreProcessHandle, CoreProcessSpec,
-    CoreScopeEnd, CoreShutdownOutcome, CoreSpawnError, CoreThreadCtx, CoreVm, CoreVmConfig,
+    CoreScopeError, CoreShutdownOutcome, CoreSpawnError, CoreThreadCtx, CoreVm, CoreVmConfig,
 };
 pub use crate::errors::{
     AtomInternError, CallError, NodeDestError, PidScopeError, ReferenceMintError, ResolveError,
@@ -1633,6 +1633,62 @@ impl ServiceContext<'_> {
         self.current_from.take()
     }
 
+    /// `erlang:send(To, Msg)`; a message to a dead pid is dropped.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SendError`] for an unregistered name or an unencodable message.
+    pub fn send<M: BeamEncode>(&self, to: impl Into<CoreDest>, msg: M) -> Result<(), SendError> {
+        self.node.core.send(to, &msg)
+    }
+
+    /// Sends `msg` to this service; it arrives after the current callback.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SendError`] if `msg` cannot be encoded or the VM stopped.
+    pub fn send_self<M: BeamEncode>(&self, msg: M) -> Result<(), SendError> {
+        self.node.core.send(CoreDest::RawPid(self.raw_pid), &msg)
+    }
+
+    /// `erlang:send_after(Time, Dest, Msg)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessEffectError`] if the VM stopped, the destination is
+    /// remote, or `msg` cannot be encoded.
+    pub fn send_after<M: BeamEncode>(
+        &self,
+        to: impl Into<CoreDest>,
+        msg: M,
+        delay: Duration,
+    ) -> Result<Ref, ProcessEffectError> {
+        crate::process_effects::arm_timer(self, to.into(), &msg, delay, false)
+    }
+
+    /// `erlang:start_timer(Time, Dest, Msg)`: delivers `{timeout, TimerRef, Msg}`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessEffectError`] as [`Self::send_after`] does.
+    pub fn start_timer<M: BeamEncode>(
+        &self,
+        to: impl Into<CoreDest>,
+        msg: M,
+        delay: Duration,
+    ) -> Result<Ref, ProcessEffectError> {
+        crate::process_effects::arm_timer(self, to.into(), &msg, delay, true)
+    }
+
+    /// `erlang:cancel_timer(TimerRef)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessEffectError::ForeignTimer`] for another VM's timer.
+    pub fn cancel_timer(&self, timer: &Ref) -> Result<Option<Duration>, ProcessEffectError> {
+        crate::process_effects::cancel_timer(self, timer)
+    }
+
     /// `erlang:monitor(process, Pid)`: the service receives
     /// `{'DOWN', Ref, process, Pid, Reason}` when `pid` exits, or at once with
     /// `noproc` when it is already gone. The monitor ends when the service
@@ -1858,7 +1914,7 @@ where
                     Some(Arc::clone(&n.resources)),
                     Some(&n.nodes),
                     &n.node_atom,
-                    n.creation,
+                    n.creation(),
                 )
                 .ok()?;
                 Some(CallDispatch {
@@ -5146,9 +5202,9 @@ impl Node {
     {
         let node = self.clone();
         self.core
-            .with_external_process(|inner| async move {
+            .with_process(async move |inner| {
                 let mut ctx = AsyncCtx {
-                    inner,
+                    inner: inner.clone(),
                     node,
                     init_gate: InitGate::noop(),
                 };
@@ -5156,9 +5212,9 @@ impl Node {
             })
             .await
             .map_err(|end| match end {
-                CoreScopeEnd::Spawn(err) => ProcessScopeError::Spawn(self.map_spawn_error(err)),
-                CoreScopeEnd::Closed => ProcessScopeError::Closed,
-                CoreScopeEnd::Panicked(payload) => {
+                CoreScopeError::Spawn(err) => ProcessScopeError::Spawn(self.map_spawn_error(err)),
+                CoreScopeError::Closed => ProcessScopeError::Closed,
+                CoreScopeError::Panicked(payload) => {
                     ProcessScopeError::Panicked(panic_message(&*payload))
                 }
             })

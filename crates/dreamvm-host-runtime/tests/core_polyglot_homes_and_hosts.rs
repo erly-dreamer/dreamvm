@@ -31,8 +31,8 @@ use dreamvm_host_runtime::EvalError;
 use dreamvm_host_runtime::core_host::{
     CoreAsyncCtx, CoreCallReply, CoreCastAction, CoreDeferredReply, CoreDest, CoreFiberCoroutine,
     CoreFiberCtx, CoreFiberStep, CoreProcessSpec, CoreRawGenServerDriver, CoreRecvTimeoutError,
-    CoreServiceCtx, CoreServiceInitCtx, CoreShutdownOutcome, CoreSpawnError, CoreSupervisedChild,
-    CoreSupervisorHost, CoreTypedService, CoreVm, CoreVmConfig,
+    CoreScopeError, CoreServiceCtx, CoreServiceInitCtx, CoreShutdownOutcome, CoreSpawnError,
+    CoreSupervisedChild, CoreSupervisorHost, CoreTypedService, CoreVm, CoreVmConfig,
 };
 use dreamvm_host_runtime::errors::CallError;
 use dreamvm_nif::{BeamDecode, BeamEncode};
@@ -713,6 +713,11 @@ fn core_raw_gen_server_driver_over_direct_and_queued_substrates() {
 
 #[test]
 fn core_with_process_non_send_borrow_pdict_and_panic_cleanup() {
+    // The caller's own executor polls the body, so it may hold `!Send` state.
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
     for vm in boot_native_and_default_vms(|| {
         CoreVmConfig::new()
             .node_name("scoped_test@localhost")
@@ -732,8 +737,8 @@ fn core_with_process_non_send_borrow_pdict_and_panic_cleanup() {
         let normal_owner_down_c = Arc::clone(&normal_owner_down);
         let mut kept_normal_res: Option<CoreResource<TrackedOwnerHandle>> = None;
 
-        let scoped_out = node
-            .with_process(|scope| {
+        let scoped_out = rt
+            .block_on(node.with_process(async |scope| {
                 let res = CoreResource::new_owned(
                     TrackedOwnerHandle {
                         hits: normal_owner_down_c,
@@ -746,12 +751,27 @@ fn core_with_process_non_send_borrow_pdict_and_panic_cleanup() {
                 assert!(
                     scope
                         .pdict_put::<i64, i64>("cursor", &55_i64)
+                        .await
                         .expect("pdict put")
                         .is_none()
                 );
                 assert_eq!(
-                    scope.pdict_get::<i64>("cursor").expect("pdict get"),
+                    scope
+                        .pdict_put::<i64, i64>("cursor", &56_i64)
+                        .await
+                        .expect("pdict replace"),
                     Some(55)
+                );
+                assert_eq!(
+                    scope.pdict_get::<i64>("cursor").await.expect("pdict get"),
+                    Some(56)
+                );
+                assert_eq!(
+                    scope
+                        .pdict_get::<i64>("never_put_key")
+                        .await
+                        .expect("pdict get"),
+                    None
                 );
 
                 scope
@@ -759,9 +779,10 @@ fn core_with_process_non_send_borrow_pdict_and_panic_cleanup() {
                     .expect("self send");
                 let self_msg: i64 = scope
                     .recv_timeout(Duration::from_millis(100))
+                    .await
                     .expect("recv self msg");
                 assert!(matches!(
-                    scope.recv_timeout::<i64>(Duration::from_millis(10)),
+                    scope.recv_timeout::<i64>(Duration::from_millis(10)).await,
                     Err(CoreRecvTimeoutError::Timeout)
                 ));
 
@@ -771,11 +792,12 @@ fn core_with_process_non_send_borrow_pdict_and_panic_cleanup() {
                         &self_msg,
                         Duration::from_millis(200),
                     )
+                    .await
                     .expect("scoped call");
                 local_rc.borrow_mut().push(reply);
                 stack_acc += reply;
                 stack_acc
-            })
+            }))
             .expect("with_process normal completion");
 
         assert_eq!(scoped_out, 219);
@@ -783,26 +805,30 @@ fn core_with_process_non_send_borrow_pdict_and_panic_cleanup() {
         assert_eq!(normal_owner_down.load(Ordering::Acquire), 1);
         drop(kept_normal_res);
 
-        // Caught panic inside `with_process` MUST still fire `CoreOnOwnerDown` and release PID!
+        // A panic inside `with_process` MUST still fire `CoreOnOwnerDown` and release the PID.
         let panic_owner_down = Arc::new(AtomicUsize::new(0));
         let panic_owner_down_c = Arc::clone(&panic_owner_down);
         let mut kept_panic_res: Option<CoreResource<TrackedOwnerHandle>> = None;
         let mut leaked_raw_pid = RawWord::nil();
-        let unwind_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            node.with_process(|scope| {
-                leaked_raw_pid = scope.raw_pid();
-                let res = CoreResource::new_owned(
-                    TrackedOwnerHandle {
-                        hits: panic_owner_down_c,
-                    },
-                    scope.resource_owner(),
-                )
-                .expect("owned resource before panic");
-                kept_panic_res = Some(res);
-                panic!("intentional scoped panic");
-            })
+        let outcome = rt.block_on(node.with_process(async |scope| {
+            leaked_raw_pid = scope.raw_pid();
+            let res = CoreResource::new_owned(
+                TrackedOwnerHandle {
+                    hits: panic_owner_down_c,
+                },
+                scope.resource_owner(),
+            )
+            .expect("owned resource before panic");
+            kept_panic_res = Some(res);
+            panic!("intentional scoped panic");
         }));
-        assert!(unwind_res.is_err());
+        let Err(CoreScopeError::Panicked(payload)) = outcome else {
+            panic!("a panicking body reports Panicked");
+        };
+        assert_eq!(
+            payload.downcast_ref::<&str>(),
+            Some(&"intentional scoped panic")
+        );
         assert_eq!(panic_owner_down.load(Ordering::Acquire), 1);
         for _ in 0..25 {
             if !node.is_alive_raw(leaked_raw_pid) {
@@ -1529,21 +1555,17 @@ impl CoreTypedService for FragileCoreService {
 fn core_typed_service_panics_exit_with_rust_panic_message() {
     for vm in boot_native_and_default_vms(|| CoreVmConfig::new().schedulers(2)) {
         let node = vm.node().clone();
-        let outcomes = node
-            .with_process(|scope| {
-                let mut call = |req: i64| {
-                    let svc = node
-                        .spawn_service(FragileCoreService, None)
-                        .expect("spawn fragile core service");
-                    scope.call::<i64, i64>(
-                        CoreDest::RawPid(svc.raw_pid()),
-                        &req,
-                        Duration::from_secs(5),
-                    )
-                };
-                (call(1), call(2), call(3))
-            })
-            .expect("borrowed process");
+        let call = |req: i64| {
+            let svc = node
+                .spawn_service(FragileCoreService, None)
+                .expect("spawn fragile core service");
+            node.call_blocking::<i64, i64>(
+                CoreDest::RawPid(svc.raw_pid()),
+                &req,
+                Duration::from_secs(5),
+            )
+        };
+        let outcomes = (call(1), call(2), call(3));
         let panic_reason = |result: Result<i64, CallError>| match result {
             Err(CallError::ServerDown(reason)) => reason
                 .decode::<(Atom, String)>()

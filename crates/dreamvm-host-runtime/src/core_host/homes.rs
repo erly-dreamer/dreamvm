@@ -2858,13 +2858,17 @@ impl FiberCoroutine for StackfulFiberDriver {
 // Home 5: an external `CoreAsyncCtx` (`with_process`)
 // ============================================================================
 
-/// Why a body lent a process by [`CoreNode::with_external_process`] returned no value.
-pub(crate) enum CoreScopeEnd {
+/// Why [`CoreNode::with_process`] returned no value from its body.
+#[derive(Debug, thiserror::Error)]
+pub enum CoreScopeError {
     /// The process could not be spawned.
-    Spawn(CoreSpawnError),
+    #[error(transparent)]
+    Spawn(#[from] CoreSpawnError),
     /// The process terminated, for example from an exit signal, before the body returned.
+    #[error("the process ended before its body returned")]
     Closed,
-    /// The body panicked; the process was killed.
+    /// The body panicked with this payload; the process was killed.
+    #[error("the body panicked")]
     Panicked(Box<dyn std::any::Any + Send>),
 }
 
@@ -3614,17 +3618,17 @@ impl CoreNode {
     /// The process exits `normal` once the body returns, and is killed when the
     /// body panics or this future is dropped first. Its resource owner goes
     /// down in every case.
-    pub(crate) async fn with_external_process<Fut: Future>(
-        &self,
-        body: impl FnOnce(CoreAsyncCtx) -> Fut,
-    ) -> Result<Fut::Output, CoreScopeEnd> {
+    pub async fn with_process<F, R>(&self, body: F) -> Result<R, CoreScopeError>
+    where
+        F: AsyncFnOnce(&CoreAsyncCtx) -> R,
+    {
         if self.inner.stopped.load(Ordering::Acquire) {
-            return Err(CoreScopeEnd::Spawn(CoreSpawnError::VmStopped));
+            return Err(CoreScopeError::Spawn(CoreSpawnError::VmStopped));
         }
         let dir = &self.inner.dir;
         let (sched_id, raw_pid, slot_idx) = dir
             .try_reserve_pid_round_robin()
-            .ok_or(CoreScopeEnd::Spawn(CoreSpawnError::ProcessLimitReached))?;
+            .ok_or(CoreScopeError::Spawn(CoreSpawnError::ProcessLimitReached))?;
         let (home, handle) = AsyncFutureHome::external(raw_pid, Arc::clone(dir));
         let cpid = CorePid::from_raw(raw_pid).unwrap_or_else(|| CorePid::new(0, 1));
         let _owner_down = OwnerDownOnDrop {
@@ -3654,19 +3658,19 @@ impl CoreNode {
         };
         let mut body = EnterTokio {
             handle: self.inner.tokio.clone(),
-            future: Box::pin(body(ctx)),
+            future: Box::pin(body(&ctx)),
         };
         let out = core::future::poll_fn(|cx| {
             // Registered before polling, so a turn that delivers to the body
             // during this poll still wakes it.
             handle.set_external_waker(cx.waker());
             if handle.is_closed() {
-                return Poll::Ready(Err(CoreScopeEnd::Closed));
+                return Poll::Ready(Err(CoreScopeError::Closed));
             }
             match catch_unwind(AssertUnwindSafe(|| Pin::new(&mut body).poll(cx))) {
                 Ok(Poll::Ready(out)) => Poll::Ready(Ok(out)),
                 Ok(Poll::Pending) => Poll::Pending,
-                Err(payload) => Poll::Ready(Err(CoreScopeEnd::Panicked(payload))),
+                Err(payload) => Poll::Ready(Err(CoreScopeError::Panicked(payload))),
             }
         })
         .await;
@@ -3691,12 +3695,11 @@ impl CoreNode {
         Resp: for<'turn> NifBeamDecode<'turn>,
     {
         let dst = target.into();
-        let call =
-            self.with_external_process(|ctx| async move { ctx.call(dst, req, timeout).await });
+        let call = self.with_process(async move |ctx| ctx.call(dst, req, timeout).await);
         match self.inner.tokio.block_on(call) {
             Ok(result) => result,
-            Err(CoreScopeEnd::Panicked(payload)) => resume_unwind(payload),
-            Err(CoreScopeEnd::Spawn(_) | CoreScopeEnd::Closed) => Err(CallError::VmStopped),
+            Err(CoreScopeError::Panicked(payload)) => resume_unwind(payload),
+            Err(CoreScopeError::Spawn(_) | CoreScopeError::Closed) => Err(CallError::VmStopped),
         }
     }
 
@@ -3709,7 +3712,7 @@ impl CoreNode {
         raw_pid: RawWord,
         timeout: Option<Duration>,
     ) -> Result<OwnedTerm, WaitError> {
-        let wait = self.with_external_process(|ctx| async move {
+        let wait = self.with_process(async move |ctx| {
             let mon_ref = alloc_kernel_ref_id();
             ctx.effect(ProcessEffect::Monitor {
                 target: raw_pid,
@@ -3740,8 +3743,8 @@ impl CoreNode {
         });
         match self.inner.tokio.block_on(wait) {
             Ok(result) => result,
-            Err(CoreScopeEnd::Panicked(payload)) => resume_unwind(payload),
-            Err(CoreScopeEnd::Spawn(_) | CoreScopeEnd::Closed) => Err(WaitError::VmStopped),
+            Err(CoreScopeError::Panicked(payload)) => resume_unwind(payload),
+            Err(CoreScopeError::Spawn(_) | CoreScopeError::Closed) => Err(WaitError::VmStopped),
         }
     }
 
