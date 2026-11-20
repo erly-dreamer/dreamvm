@@ -805,6 +805,12 @@ pub extern "C" fn rt_call_ext(
                     let lit_ptr = ctx.rust_env.exec.heap.lit.as_ptr();
                     ctx.space_ptrs = [young_ptr, old_ptr, lit_ptr, young_ptr];
                     ctx.cached_refc_bin_id = u64::MAX;
+                    if let Some(ref_id) = dreamvm_core_exec::beam_ops::take_pg_notification_flush()
+                    {
+                        with_synced_env(actor, ctx, |env, kctx| {
+                            dreamvm_core_exec::beam_ops::flush_pg_notifications(env, kctx, ref_id);
+                        });
+                    }
                     actor.reds = actor.reds.saturating_sub(
                         1 + dreamvm_core_exec::beam_ops::take_bif_extra_reductions(),
                     );
@@ -816,11 +822,16 @@ pub extern "C" fn rt_call_ext(
                 }
                 dreamvm_core_exec::beam_ops::FastJitBifOutcome::Overflow(val, ov) => {
                     actor.young_top = ctx.rust_env.exec.heap.young_top as u32;
-                    let relocated = with_synced_env(actor, ctx, |env, _| {
+                    let relocated = with_synced_env(actor, ctx, |env, kctx| {
                         let mut w = val;
                         env.saved_words.push(w);
                         dreamvm_core_exec::interp::gc_turn_roots(env, Some(&ov), 0);
                         w = env.saved_words.pop().unwrap_or(w);
+                        if let Some(ref_id) =
+                            dreamvm_core_exec::beam_ops::take_pg_notification_flush()
+                        {
+                            dreamvm_core_exec::beam_ops::flush_pg_notifications(env, kctx, ref_id);
+                        }
                         *env.reductions_left = env.reductions_left.saturating_sub(
                             1 + dreamvm_core_exec::beam_ops::take_bif_extra_reductions(),
                         );
