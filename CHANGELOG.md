@@ -11,6 +11,15 @@ documentation, test-suite improvements, and the attributed performance
 residuals carried by the v0.7 tag. See `docs/process/plan.md`,
 `docs/process/backlog.md`, and `docs/design/roadmap.md`.
 
+`erlang:halt/1,2` follow OTP. `halt("Slogan")` prints the slogan, writes an
+Erlang crash dump to `ERL_CRASH_DUMP` (default `erl_crash.dump`; skipped when
+`ERL_CRASH_DUMP_SECONDS=0`), and exits 1; it used to exit 1 silently. A status
+above 255 is truncated as the operating system does instead of raising `badarg`,
+`{flush_timeout, 0}` exits 255, and invalid options raise `badarg` with
+`cause => badopt`. A custom `-user` module now starts before `.erlang` and
+`-eval`, and a raw `{Pid, get_plain_arguments}` request to `init` is answered
+with binaries, as OTP's `init` does.
+
 A monitor or link on a process that has already exited now answers with
 `noproc` only after the messages that process sent the caller before exiting,
 as OTP orders it. The `'DOWN'` (or trapped `'EXIT'`) used to go straight into
