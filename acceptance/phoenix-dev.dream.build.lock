@@ -1390,6 +1390,7 @@ name = "dreamvm-fiber"
 version = "0.8.0-dev"
 dependencies = [
  "corosensei",
+ "dreamvm-core-actor",
  "dreamvm-core-bif",
  "dreamvm-core-heap",
  "dreamvm-core-word",
