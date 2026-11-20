@@ -237,6 +237,9 @@ fn argument_errors(vm: Vm, otp_root: &Path) -> String {
 /// signal name (`erl_bif_os.c::os_set_signal_2`). `sigint` and, without
 /// SIGINFO, `siginfo` are not names `signalterm_to_signum` knows; `sigstop`
 /// is accepted although no process can catch it.
+///
+/// Known red until native-BIF exception lowering carries the `badopt` cause
+/// into the error_info map; everything else in the output already matches.
 #[test]
 fn set_signal_argument_errors_match_otp() {
     let Some(otp_root) = otp_root() else {

@@ -343,6 +343,33 @@ pub(crate) fn impl_tty_window_size_1<'call>(
     })
 }
 
+/// Where `write_nif/2` sends a VM's terminal output: `(is_stderr, bytes)`.
+pub type TtyOutput = Arc<dyn Fn(bool, &[u8]) + Send + Sync>;
+
+thread_local! {
+    static THREAD_OUTPUT: std::cell::RefCell<Option<TtyOutput>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Binds the output of the VM running on this thread and returns the previous
+/// binding. A thread with none writes straight to its standard streams.
+pub fn bind_thread_output(output: Option<TtyOutput>) -> Option<TtyOutput> {
+    THREAD_OUTPUT.with(|cell| std::mem::replace(&mut *cell.borrow_mut(), output))
+}
+
+/// Runs `f` with `output` bound to this thread, then restores the previous
+/// binding, also on unwind.
+pub fn with_thread_output<R>(output: Option<TtyOutput>, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<TtyOutput>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            bind_thread_output(self.0.take());
+        }
+    }
+    let _restore = Restore(bind_thread_output(output));
+    f()
+}
+
 pub(crate) fn impl_write_nif_2<'call>(
     call: &mut CompatNativeCall<'call>,
     args: CompatBifArgs<'call>,
@@ -353,6 +380,10 @@ pub(crate) fn impl_write_nif_2<'call>(
     let Some(bytes) = args.get(1).and_then(crate::core_bifs::flatten_iodata_ref) else {
         return badarg(call);
     };
+    if let Some(output) = THREAD_OUTPUT.with(|cell| cell.borrow().clone()) {
+        output(tty.out == StdStream::Err, &bytes);
+        return call.return_atom_str("ok");
+    }
     let mut rest: &[u8] = &bytes;
     while !rest.is_empty() {
         match rustix::io::write(tty.out.borrowed(), rest) {

@@ -31,9 +31,9 @@ the delivery callback that turns a signal into a message.
   run its code (`bind_thread_scope` on scheduler start and stop,
   `with_thread_scope` around a single-threaded drive). `set_signal` acts for
   the owner bound to the calling thread and fails with `SetError::NotOwner`
-  on a thread whose VM does not own the signals. `os:set_signal/2` raises
-  `badarg` there, OTP's answer where `erts_set_signal` has no signal support
-  (`erts/emulator/sys/win32/sys.c`).
+  on a thread whose VM does not own the signals. `os:set_signal/2` answers
+  `ok` there and changes nothing, since OTP never raises for a valid signal on
+  Unix; that VM receives no signals.
 - **Dispatch.** One `dream-os-signals` thread receives signals through
   `signal-hook`'s iterator and runs the delivery callback and observers. A
   callback must not block: it queues work and returns.

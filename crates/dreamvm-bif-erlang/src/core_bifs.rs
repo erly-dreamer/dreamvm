@@ -829,9 +829,11 @@ fn impl_os_getpid_0<'call>(
 ///
 /// OTP checks the option first and raises `badarg` with `cause => badopt`,
 /// then raises plain `badarg` for a name `signalterm_to_signum`
-/// (`erts/emulator/sys/unix/sys.c`) does not know. A VM that does not own the
-/// process's OS signals answers as OTP does where `erts_set_signal` reports
-/// no signal support (`erts/emulator/sys/win32/sys.c`): `badarg`.
+/// (`erts/emulator/sys/unix/sys.c`) does not know.
+///
+/// A VM that does not own the process's OS signals answers `ok` and changes
+/// nothing: OTP never raises for a valid signal on Unix, and OTP's own
+/// `prim_tty_sighandler` relies on that. Such a VM receives no signals.
 fn impl_os_set_signal_2<'call>(
     call: &mut CompatNativeCall<'call>,
     args: CompatBifArgs<'call>,
@@ -852,7 +854,7 @@ fn impl_os_set_signal_2<'call>(
         return call.raise(CompatExceptionSpec::Badarg);
     };
     match dreamvm_os_signal::set_signal(signal, disposition) {
-        Ok(()) => call.return_atom_str("ok"),
+        Ok(()) | Err(dreamvm_os_signal::SetError::NotOwner) => call.return_atom_str("ok"),
         Err(_) => call.raise(CompatExceptionSpec::Badarg),
     }
 }

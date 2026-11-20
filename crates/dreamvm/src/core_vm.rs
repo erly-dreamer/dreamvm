@@ -374,6 +374,10 @@ impl CoreVm {
             resources: shared_resources,
             ext_hooks: std::sync::OnceLock::new(),
             os_signal_scope: RwLock::new(None),
+            tty_output: {
+                let cs = Arc::clone(&shared_cs);
+                Arc::new(move |is_stderr, bytes: &[u8]| cs.write_host_output(is_stderr, bytes))
+            },
         });
         dir.set_subsystems(Some(
             Arc::clone(&subsystems) as Arc<dyn dreamvm_core_actor::CoreSubsystemHooks>
@@ -469,8 +473,8 @@ impl CoreVm {
     /// drops a signal that arrives while no such process is registered; here
     /// it goes to `undelivered` instead, which may simply ignore it.
     /// Every disposition starts as `default`. Without a claim,
-    /// `os:set_signal/2` raises `badarg`, OTP's answer where the runtime
-    /// cannot deliver signals. Dropping the VM releases the claim and restores
+    /// `os:set_signal/2` answers `ok` and changes nothing, so the VM receives
+    /// no signals. Dropping the VM releases the claim and restores
     /// the default action of each signal it changed.
     ///
     /// # Errors
@@ -619,23 +623,40 @@ impl CoreVm {
         let file_reg = Arc::clone(&self.file_registry);
         let sock_reg = Arc::clone(&self.socket_registry);
         let os_scope = self.subsystems.os_signal_scope();
+        let tty_output = Arc::clone(&self.subsystems.tty_output);
         let ets_reg = Arc::clone(&self.ets_registry);
         let budget = self.config.reduction_budget;
         let max_turns = self.config.max_turns;
         match &mut self.cluster {
             CoreClusterBackend::Single(sim) => {
                 dreamvm_os_signal::with_thread_scope(os_scope, || {
-                    dreamvm_ets::core_rehost::with_active_core_ets_registry(&ets_reg, || {
-                        dreamvm_bif_file::core_file::with_core_file_registry(file_reg, || {
-                            dreamvm_bif_inet::core_inet::with_core_socket_registry(sock_reg, || {
-                                sim.load_beam_module(code_mod, budget, max_turns)
-                                    .map_err(|e| CoreVmError::BeamLoad {
-                                        label: mod_name.clone(),
-                                        detail: format!("{e:?}"),
-                                    })
-                            })
-                        })
-                    })
+                    dreamvm_bif_erlang::prim_tty_nif::with_thread_output(
+                        Some(Arc::clone(&tty_output)),
+                        || {
+                            dreamvm_ets::core_rehost::with_active_core_ets_registry(
+                                &ets_reg,
+                                || {
+                                    dreamvm_bif_file::core_file::with_core_file_registry(
+                                        file_reg,
+                                        || {
+                                            dreamvm_bif_inet::core_inet::with_core_socket_registry(
+                                                sock_reg,
+                                                || {
+                                                    sim.load_beam_module(
+                                                        code_mod, budget, max_turns,
+                                                    )
+                                                    .map_err(|e| CoreVmError::BeamLoad {
+                                                        label: mod_name.clone(),
+                                                        detail: format!("{e:?}"),
+                                                    })
+                                                },
+                                            )
+                                        },
+                                    )
+                                },
+                            )
+                        },
+                    )
                 })?;
             }
             CoreClusterBackend::Multi(pool) => {
@@ -935,22 +956,41 @@ impl CoreVm {
         let file_reg = Arc::clone(&self.file_registry);
         let sock_reg = Arc::clone(&self.socket_registry);
         let os_scope = self.subsystems.os_signal_scope();
+        let tty_output = Arc::clone(&self.subsystems.tty_output);
         let budget = self.config.reduction_budget;
         let out = match &mut self.cluster {
             CoreClusterBackend::Single(sim) => {
                 dreamvm_os_signal::with_thread_scope(os_scope, || {
-                    dreamvm_ets::core_rehost::with_active_core_ets_registry(&ets_reg, || {
-                        dreamvm_bif_file::core_file::with_core_file_registry(file_reg, || {
-                            dreamvm_bif_inet::core_inet::with_core_socket_registry(sock_reg, || {
-                                if let Some(jit) = &mut self.jit_backend {
-                                    jit.park_cluster_until_halt_or_stop(sim, budget, stop_flag)
-                                        .map_err(CoreVmError::Jit)
-                                } else {
-                                    Ok(sim.park_until_halt_or_stop(budget, stop_flag, None))
-                                }
-                            })
-                        })
-                    })
+                    dreamvm_bif_erlang::prim_tty_nif::with_thread_output(
+                        Some(Arc::clone(&tty_output)),
+                        || {
+                            dreamvm_ets::core_rehost::with_active_core_ets_registry(
+                                &ets_reg,
+                                || {
+                                    dreamvm_bif_file::core_file::with_core_file_registry(
+                                        file_reg,
+                                        || {
+                                            dreamvm_bif_inet::core_inet::with_core_socket_registry(
+                                                sock_reg,
+                                                || {
+                                                    if let Some(jit) = &mut self.jit_backend {
+                                                        jit.park_cluster_until_halt_or_stop(
+                                                            sim, budget, stop_flag,
+                                                        )
+                                                        .map_err(CoreVmError::Jit)
+                                                    } else {
+                                                        Ok(sim.park_until_halt_or_stop(
+                                                            budget, stop_flag, None,
+                                                        ))
+                                                    }
+                                                },
+                                            )
+                                        },
+                                    )
+                                },
+                            )
+                        },
+                    )
                 })
             }
             CoreClusterBackend::Multi(pool) => Ok(pool.park_until_halt_or_stop(stop_flag)),
@@ -1141,23 +1181,41 @@ impl CoreVm {
         let file_reg = Arc::clone(&self.file_registry);
         let sock_reg = Arc::clone(&self.socket_registry);
         let os_scope = self.subsystems.os_signal_scope();
+        let tty_output = Arc::clone(&self.subsystems.tty_output);
         let budget = self.config.reduction_budget;
         let max_turns = self.config.max_turns;
         let res = match &mut self.cluster {
             CoreClusterBackend::Single(sim) => {
                 dreamvm_os_signal::with_thread_scope(os_scope, || {
-                    dreamvm_ets::core_rehost::with_active_core_ets_registry(&ets_reg, || {
-                        dreamvm_bif_file::core_file::with_core_file_registry(file_reg, || {
-                            dreamvm_bif_inet::core_inet::with_core_socket_registry(sock_reg, || {
-                                if let Some(jit) = &mut self.jit_backend {
-                                    jit.run_cluster_until_quiescent(sim, budget, max_turns)
-                                        .map_err(CoreVmError::Jit)
-                                } else {
-                                    Ok(sim.run_until_quiescent(budget, max_turns))
-                                }
-                            })
-                        })
-                    })
+                    dreamvm_bif_erlang::prim_tty_nif::with_thread_output(
+                        Some(Arc::clone(&tty_output)),
+                        || {
+                            dreamvm_ets::core_rehost::with_active_core_ets_registry(
+                                &ets_reg,
+                                || {
+                                    dreamvm_bif_file::core_file::with_core_file_registry(
+                                        file_reg,
+                                        || {
+                                            dreamvm_bif_inet::core_inet::with_core_socket_registry(
+                                                sock_reg,
+                                                || {
+                                                    if let Some(jit) = &mut self.jit_backend {
+                                                        jit.run_cluster_until_quiescent(
+                                                            sim, budget, max_turns,
+                                                        )
+                                                        .map_err(CoreVmError::Jit)
+                                                    } else {
+                                                        Ok(sim
+                                                            .run_until_quiescent(budget, max_turns))
+                                                    }
+                                                },
+                                            )
+                                        },
+                                    )
+                                },
+                            )
+                        },
+                    )
                 })
             }
             CoreClusterBackend::Multi(_) => Ok(0),
@@ -2214,6 +2272,8 @@ struct CoreVmSubsystems {
     ext_hooks: std::sync::OnceLock<Arc<dyn dreamvm_core_actor::CoreSubsystemHooks>>,
     /// Set once this VM claims the process's OS signals.
     os_signal_scope: RwLock<Option<dreamvm_os_signal::OsSignalScope>>,
+    /// Where `prim_tty:write_nif/2` sends this VM's output: its host writer.
+    tty_output: dreamvm_bif_erlang::prim_tty_nif::TtyOutput,
 }
 
 impl CoreVmSubsystems {
@@ -2265,6 +2325,7 @@ impl dreamvm_core_actor::CoreSubsystemHooks for CoreVmSubsystems {
             &self.socket_registry,
         )));
         dreamvm_os_signal::bind_thread_scope(self.os_signal_scope());
+        dreamvm_bif_erlang::prim_tty_nif::bind_thread_output(Some(Arc::clone(&self.tty_output)));
         self.with_ext((), |ext| ext.on_scheduler_thread_start(sched_id));
     }
 
@@ -2273,6 +2334,7 @@ impl dreamvm_core_actor::CoreSubsystemHooks for CoreVmSubsystems {
         dreamvm_bif_file::core_file::set_thread_core_file_registry(None);
         dreamvm_bif_inet::core_inet::set_thread_core_socket_registry(None);
         dreamvm_os_signal::bind_thread_scope(None);
+        dreamvm_bif_erlang::prim_tty_nif::bind_thread_output(None);
     }
 
     fn on_actor_exit(&self, dead_pid: RawWord, reason_atom: u32, reason: &DetachedTerm) {

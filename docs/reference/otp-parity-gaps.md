@@ -256,10 +256,10 @@ Not parity gaps, but durable ownership boundaries:
 ### Intentional deviations: DREAM diverges deliberately
 
 - **OS signals in an embedded VM.** One VM per OS process owns the signal
-  dispositions. In a VM that does not own them, `os:set_signal/2` raises
-  `badarg`, OTP's answer where the runtime has no signal support
-  (`erts/emulator/sys/win32/sys.c::erts_set_signal`). The CLI's VM always
-  owns them; an embedded VM opts in through its configuration.
+  dispositions. In a VM that does not own them, `os:set_signal/2` answers
+  `ok`, as OTP does for any valid signal on Unix, but changes nothing: that
+  VM's `erl_signal_server` never receives signals. The CLI's VM always owns
+  them; an embedded VM opts in through its configuration.
 - **`ignore` is a caught, dropped signal.** OTP installs `SIG_IGN`. DREAM
   catches the signal and drops it, so programs started afterwards do not
   inherit the ignore, and `sigchld` set to `ignore` (OTP's boot setting) does
