@@ -117,6 +117,13 @@ flagged inside a row is tracked in `backlog.md`.
   `dream_max_heap_size_mailbox_diff` fail until the collector charges what
   OTP charges.
 
+- **Same-pid apply with more than 255 arguments.** A Rust home's `apply` or
+  `apply_caught` resolves like `erlang:apply/3` and raises `undef` for 256 to
+  1022 arguments and `system_limit` beyond, as `beam_common.c::apply` does. OTP
+  reaches that `undef` through `error_handler:undefined_function/3`, so it
+  first autoloads the module and an uncaught one carries `[{M, F, Args, []}]`;
+  DREAM raises the bare reason without loading the module.
+
 - **`setnode/2` without a transport.** OTP's `setnode/2` names a node that has
   a registered `net_kernel` but is not yet alive, with no listener behind it
   (the state `net_kernel:start_protos_no_listen/4` uses). DREAM's distribution

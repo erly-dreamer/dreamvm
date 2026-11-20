@@ -14,12 +14,12 @@ use dreamvm_core_actor::{
     TurnOutcome, alloc_local_ref_on_owner, flush_monitor_down_from_mailbox, gate_bits,
     rust_panic_exit_reason,
 };
-use dreamvm_core_code::{CodeServer, FAULT_UNCAUGHT_EXCEPTION};
+use dreamvm_core_code::{CodeModule, CodeServer, FAULT_UNCAUGHT_EXCEPTION};
 use dreamvm_core_heap::region::ensure_proc_vec_space;
 use dreamvm_core_heap::{OriginAlloc, Processes};
 use dreamvm_core_word::{
-    ATOM_DOWN, ATOM_ERROR, ATOM_UNDEF, AtomTable, HDR_LOCAL_REF, HDR_SUBTAG_MASK, HDR_TUPLE,
-    RawWord, SPACE_YOUNG, TAG_BOXED, TAG_TUPLE,
+    ATOM_DOWN, ATOM_ERROR, AtomTable, HDR_LOCAL_REF, HDR_SUBTAG_MASK, HDR_TUPLE, RawWord,
+    SPACE_YOUNG, TAG_BOXED, TAG_TUPLE,
 };
 use dreamvm_resources::native_panic::CaughtDispatch;
 
@@ -323,17 +323,27 @@ fn drive_home_turn(
             }
         }
         ExecutionHome::RustFiber(fib) => {
-            let next_msg = actor
+            // A fiber resuming from a same-pid apply takes its outcome, not mail.
+            let apply_outcome = actor
                 .exec
-                .mailbox
-                .pop_front(&mut actor.hot.msg_head, &mut actor.hot.save_cursor);
+                .cold_suspended
+                .as_mut()
+                .and_then(|cold| cold.pending_fiber_outcome.take());
+            let next_msg = if apply_outcome.is_some() {
+                None
+            } else {
+                actor
+                    .exec
+                    .mailbox
+                    .pop_front(&mut actor.hot.msg_head, &mut actor.hot.save_cursor)
+            };
             let mut outbound = Vec::new();
             let step = {
                 let mut fctx = FiberCtx {
                     self_pid: pid,
                     heap: &mut actor.exec.heap,
                     next_message: next_msg,
-                    apply_outcome: None,
+                    apply_outcome,
                     outbound: &mut outbound,
                 };
                 fib.resume(&mut fctx)
@@ -520,26 +530,36 @@ fn enter_same_pid_beam_apply(
 ) -> TurnOutcome {
     let mod_atom = atoms.intern(mod_name);
     let fun_atom = atoms.intern(fun_name);
-    let Some((mod_id, entry_pc)) = code_server.resolve_export(mod_atom, fun_atom, args.len() as u8)
-    else {
+    // No function takes more than `MAX_ARG` (255) arguments, so OTP's `apply`
+    // (`beam_common.c`) raises `undef` for a longer list, or `system_limit` once
+    // the list outgrows the `MAX_REG - 1` (1023) argument registers.
+    let Ok(arity) = u8::try_from(args.len()) else {
+        let reason = RawWord::atom(atoms.intern(if args.len() < 1023 {
+            "undef"
+        } else {
+            "system_limit"
+        }));
         if catch_exceptions {
             deliver_boundary_to_current_home(
                 actor,
                 BoundaryOutcome::Caught {
                     class: RawWord::atom(ATOM_ERROR),
-                    reason: RawWord::atom(ATOM_UNDEF),
+                    reason,
                 },
                 &mut Vec::new(),
             );
             return TurnOutcome::YIELD;
         }
-        *self_term_out = Some(DetachedTerm::immediate(RawWord::atom(ATOM_UNDEF)));
+        *self_term_out = Some(DetachedTerm::immediate(reason));
         return TurnOutcome::fault(FAULT_UNCAUGHT_EXCEPTION);
     };
-    let Some(mod_arc) = code_server.get_arc_by_id(mod_id) else {
-        *self_term_out = Some(DetachedTerm::immediate(RawWord::atom(ATOM_UNDEF)));
-        return TurnOutcome::fault(FAULT_UNCAUGHT_EXCEPTION);
-    };
+    // A one-call module runs `M:F(Args)` through the interpreter's external
+    // call, so a same-pid apply resolves as `erlang:apply/3` does: loaded
+    // exports, BIF exports, `error_handler` autoload, and `undef` otherwise.
+    let mod_arc = Arc::new(CodeModule::new_ext_call_trampoline(
+        mod_atom, fun_atom, arity,
+    ));
+    let (mod_id, entry_pc) = (u32::MAX, 0);
 
     if (actor.hot.gates & gate_bits::FLIGHT_ACTIVE_MASK) != 0 {
         flight_ring.record(
@@ -556,7 +576,7 @@ fn enter_same_pid_beam_apply(
         Vec::with_capacity_in(mod_arc.ic_count, OriginAlloc::new());
     ic_table.resize(mod_arc.ic_count, 0u32);
     let beam_home = BeamHome {
-        module: Arc::clone(mod_arc),
+        module: mod_arc,
         active_mod_id: mod_id,
         ic_table,
         call_frames: Vec::new_in(OriginAlloc::new()),
@@ -709,20 +729,8 @@ fn deliver_boundary_to_current_home(
                 });
             }
         }
-        ExecutionHome::RustFiber(fib) => {
-            let mut outbound = Vec::new();
-            let mut fctx = FiberCtx {
-                self_pid: pid,
-                heap: &mut actor.exec.heap,
-                next_message: None,
-                apply_outcome: Some(boundary),
-                outbound: &mut outbound,
-            };
-            let _ = fib.resume(&mut fctx);
-            for (target, payload) in outbound {
-                events.push(KernelTurnEvent::Send { target, payload });
-            }
-        }
+        // The fiber takes it on its next turn, which also runs the step it returns.
+        ExecutionHome::RustFiber(_) => actor.cold_mut().pending_fiber_outcome = Some(boundary),
         _ => {}
     }
 }

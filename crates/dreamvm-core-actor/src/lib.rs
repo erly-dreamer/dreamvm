@@ -1313,6 +1313,8 @@ pub struct ColdSuspendedState {
     /// What a Rust service asked for when it resumed after a same-pid BEAM apply;
     /// it runs before the service's next mailbox message.
     pub pending_service_step: Option<crate::homes::ServiceTurnStep>,
+    /// A same-pid apply's outcome, handed to the fiber on its next turn.
+    pub pending_fiber_outcome: Option<crate::homes::BoundaryOutcome>,
 }
 
 impl ColdSuspendedState {
@@ -1350,6 +1352,7 @@ impl ColdSuspendedState {
                 suspend_prior_status: ActorStatus::Runnable,
                 suspend_timer_left: None,
                 pending_service_step: None,
+                pending_fiber_outcome: None,
             },
             OriginAlloc::new(),
         )
@@ -1823,10 +1826,12 @@ impl Actor {
                 seq_label_slot = Some(roots.len());
                 roots.push(tok.label);
             }
-            // A remote group leader is a boxed external pid on this heap.
-            if let Some(gl) = cold.group_leader {
-                gl_slot = Some(roots.len());
-                roots.push(gl);
+            match cold.pending_fiber_outcome {
+                Some(crate::homes::BoundaryOutcome::Returned(w)) => roots.push(w),
+                Some(crate::homes::BoundaryOutcome::Caught { class, reason }) => {
+                    roots.extend([class, reason]);
+                }
+                None => {}
             }
         }
 
@@ -1860,6 +1865,14 @@ impl Actor {
             }
             if let (Some(slot_idx), Some(tok)) = (seq_label_slot, cold.seq_token.as_mut()) {
                 tok.label = roots[slot_idx];
+                dcur = slot_idx + 1;
+            }
+            match cold.pending_fiber_outcome.as_mut() {
+                Some(crate::homes::BoundaryOutcome::Returned(w)) => *w = roots[dcur],
+                Some(crate::homes::BoundaryOutcome::Caught { class, reason }) => {
+                    (*class, *reason) = (roots[dcur], roots[dcur + 1]);
+                }
+                None => {}
             }
             if let Some(slot_idx) = gl_slot {
                 cold.group_leader = Some(roots[slot_idx]);
