@@ -595,7 +595,6 @@ impl<S: CoreTypedService> ServiceHomeObj for CoreTypedServiceAdapter<S> {
                 }
             },
         };
-        drop(ctx);
 
         match stop {
             Some(Ok(reason_atom)) => ServiceTurnStep::stop_atom(reason_atom),
