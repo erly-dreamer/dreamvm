@@ -830,7 +830,7 @@ pub(crate) struct CoreNodeInner {
 }
 
 impl CoreNodeInner {
-    fn resolve_dest(&self, dest: &CoreDest) -> Option<RawWord> {
+    pub(crate) fn resolve_dest(&self, dest: &CoreDest) -> Option<RawWord> {
         match dest {
             CoreDest::RawPid(raw) => self.dir.is_alive(*raw).then_some(*raw),
             CoreDest::Pid(epid) => {
@@ -868,7 +868,11 @@ impl CoreNodeInner {
         );
     }
 
-    fn send_detached(&self, target: RawWord, payload: DetachedTerm) -> Result<(), CoreSendError> {
+    pub(crate) fn send_detached(
+        &self,
+        target: RawWord,
+        payload: DetachedTerm,
+    ) -> Result<(), CoreSendError> {
         if self.stopped.load(Ordering::Acquire) {
             return Err(CoreSendError::VmStopped);
         }

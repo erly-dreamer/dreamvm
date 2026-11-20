@@ -860,24 +860,27 @@ named-node configuration built on this lower-layer seam.
 
 ### Services and supervision
 
-The raw `ServiceSpec::gen_server` path exposes the ETF-level
-`raw_gen_server::GenServer` callbacks and adapts them onto the shared
-`erly-genserver-core` lifecycle. It supports ordinary gen_call, cast, info,
-continuation, timeout, system-message, link, monitor, and termination behavior.
-For a stop-with-reply result, DREAM runs `terminate` first and always attempts
-the promised reply, matching OTP's `try ... after` ordering. A termination
-panic then resumes so monitors, links, and supervisors observe the callback
-failure rather than the requested stop reason.
-An orderly exit keeps the process in `Exiting` while `terminate` runs. Cleanup
-sends, timer cancellation, the promised reply, and the final completion use one
-FIFO host-effect lane; only completion removes the pid and publishes links or
-monitors. Successful termination publishes completion; a termination panic
-leaves the same close armed for the task watcher to replace its final reason.
-Both notifications retain the admission generation, including resident service
-composition after the live PID directory entry has entered Closing.
-Untrappable kill cancels the shared drive task without invoking
-`terminate`; it preserves `killed` for links and monitors. Contained-panic
-paths still tear down immediately.
+The raw `ServiceSpec::gen_server` path (`raw_gen_server.rs`) exposes the
+ETF-level `raw_gen_server::GenServer` callbacks with `erly-genserver-core`'s
+`Timeout`, `SystemMessage`, and `SysReply` vocabulary, driven by a Rust service
+home that follows `gen_server.erl`. `init/1` runs after name registration and
+before the spawn returns; `init_continue` runs before the first message.
+Replies and actions carry OTP's timeout, hibernate, and continue shapes; a
+receive timeout delivers `timeout` unless another message arrives first, and a
+system message restarts it. `sys:suspend/1` defers ordinary messages until
+`sys:resume/1`, which handles them in arrival order. `sys:get_status/1`
+answers `{status, Pid, {module, gen_server}, Items}`; the Rust state has no
+term form, so the status omits OTP's `{"State", State}` item unless the
+service's `handle_sys` answers. `sys:terminate/2` runs `terminate` and exits.
+With `trap_exit`, `{'EXIT', Parent, Reason}` from the starting process stops
+the service. `{stop, Reason, Reply, State}` runs `terminate` before sending
+the reply, matching OTP's `try ... after` ordering, and every stop exits with
+its full reason term. A panicking callback exits with `{rust_panic,
+Message}`. `Context` sends, sets and cancels timers, monitors, and makes
+same-pid `.beam` imports whose resume callbacks may stop or import again.
+`ServiceSpec::hibernating_gen_server` adds `Hibernate`: a hibernate action or
+an idle `HibernateAfter::After` deadline swaps in the dormant state, and the
+next message resumes it.
 `ServiceSpec::typed` describes codec-driven request, cast, and info protocols
 without changing that lifecycle. Both paths share the receive, timeout,
 hibernation, system-message, and shutdown drivers.

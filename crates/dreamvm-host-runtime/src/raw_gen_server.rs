@@ -1,6 +1,28 @@
-//! ETF-level `raw::GenServer` and `raw::Hibernate` callbacks over `ServiceHomeObj`.
+//! ETF-level OTP `gen_server` callbacks for Rust services (`ServiceSpec::gen_server`).
+//!
+//! A raw service sees every request, cast, and info message as an
+//! [`EtfTerm`] and answers with the OTP `gen_server` return shapes: replies,
+//! receive timeouts, `{continue, Term}`, hibernation, and stops with any reason
+//! term. The callback, timeout, continue, and system-message vocabulary is
+//! `erly-genserver-core`'s; this module drives it over a DREAM process home.
+//!
+//! The driver follows `gen_server.erl`:
+//!
+//! - `init/1` runs before `ServiceSpec::gen_server` returns, after the name is
+//!   registered; `init_continue` runs before the first mailbox message.
+//! - A receive timeout delivers `timeout` to `handle_info` unless another
+//!   message arrives first; a system message restarts the same timeout.
+//! - `sys:suspend/1` defers ordinary messages until `sys:resume/1`, then
+//!   handles them in arrival order. `sys:get_status/1` answers with the
+//!   `{status, Pid, {module, gen_server}, Items}` shape; the Rust state has no
+//!   term form, so the status omits OTP's `{"State", State}` data item unless
+//!   [`GenServer::handle_sys`] answers. `sys:terminate/2` runs `terminate` and
+//!   exits with its reason. Other ignored system requests receive no reply.
+//! - With [`GenServer::trap_exit`], `{'EXIT', Parent, Reason}` from the
+//!   starting process runs `terminate` and exits with `Reason`.
+//! - A panicking callback exits the process with `{rust_panic, Message}`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::marker::PhantomData;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
@@ -8,7 +30,7 @@ use std::time::{Duration, Instant};
 
 use dreamvm_core_actor::{
     ALIAS_REF_FLAG, BoundaryOutcome, DetachedTerm, ServiceHomeObj, ServiceTurnStep,
-    alloc_kernel_ref_id, alloc_local_ref_on_owner,
+    alloc_kernel_ref_id,
 };
 use dreamvm_core_bif::nif_rustler_bridge::DetachedTermSlab;
 use dreamvm_core_heap::etf_wire::{
@@ -16,88 +38,75 @@ use dreamvm_core_heap::etf_wire::{
 };
 use dreamvm_core_heap::region::{RegionOwner, ensure_proc_vec_space};
 use dreamvm_core_word::{
-    ATOM_NORMAL, HDR_LOCAL_REF, HDR_SUBTAG_MASK, HDR_TUPLE, RawWord, SPACE_YOUNG, TAG_BOXED,
-    TAG_TUPLE, erly_bridge::erly_pid_to_local_raw_word,
+    ATOM_NORMAL, HDR_LOCAL_REF, HDR_SUBTAG_MASK, HDR_TUPLE, RawWord, TAG_BOXED, TAG_TUPLE,
+    erly_bridge::erly_pid_to_local_raw_word,
 };
-use dreamvm_nif::ExceptionClass;
+use dreamvm_fiber::{FiberDest, FiberTimerProvider};
 use dreamvm_nif::imports::{
     BeamImportRegistration, ImportArgumentEncoder, ImportError, ImportReply,
-    PrepareProcessImportHost, ProcessImport, encode_arg_with_vm_tables,
+    PrepareProcessImportHost, ProcessImport, decode_import_reply, encode_arg_with_vm_tables,
 };
-use dreamvm_resources::core_resource::{CorePid, CoreResourceOwner};
+use dreamvm_nif::{BeamException, ExceptionClass};
+use dreamvm_resources::core_resource::CoreResourceOwner;
 pub use erly_etf::Term as EtfTerm;
-use erly_symbols::{Atom, Pid as ErlPid, Ref as ErlRef};
+pub use erly_genserver_core::{SysReply, SystemMessage, Timeout};
+use erly_symbols::{Atom, Pid, Ref};
 
-use crate::sdk::{HibernateAfter, Node};
+use crate::core_host::CoreDest;
+use crate::core_host::homes::CoreNodeInner;
+use crate::sdk::{HibernateAfter, Node, ServiceSeat, SharedOwnerDownGuard, panic_message};
 
-/// Timeout directive returned by raw `GenServer` callbacks.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Timeout {
-    /// Wait indefinitely for the next mailbox message.
-    Infinity,
-    /// Deliver a `timeout` info message after `Duration` of inactivity.
-    After(Duration),
-}
+// ============================================================================
+// Errors
+// ============================================================================
 
-/// System message variants inspected by raw `GenServer` callbacks.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum SystemMessage {
-    /// `:sys.get_state`
-    GetState,
-    /// `:sys.get_status`
-    GetStatus,
-    /// `:sys.suspend`
-    Suspend,
-    /// `:sys.resume`
-    Resume,
-}
-
-/// Reply returned to an OTP `:sys` system message.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum SysReply {
-    /// Reply `:ok`.
-    Ok,
-    /// Reply an explicit ETF term.
-    Term(EtfTerm),
-}
-
-/// Term conversion failure at the ETF `raw` service boundary.
+/// A term crossed the ETF callback boundary in a shape the other side cannot hold.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-#[error("ETF conversion error: {0}")]
-pub struct TermConversionError(pub String);
+#[error("term conversion failed: {0}")]
+pub struct TermConversionError(String);
 
-/// Failure replying through a consumed [`ReplyTo`] handle.
-#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-pub enum ReplyError {
-    /// Target VM has stopped.
-    #[error("VM is stopped")]
-    VmStopped,
-    /// Target caller process is no longer alive.
-    #[error("caller process is gone")]
-    NoProcess,
-    /// Reply ETF term could not be encoded onto the VM heap.
-    #[error("{0}")]
-    Conversion(#[from] TermConversionError),
-}
-
-/// Failure performing a process effect from a raw callback [`Context`].
+/// Failure performing a process effect from a [`Context`].
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum EffectError {
-    /// Target VM has stopped.
+    /// The VM has stopped.
     #[error("VM is stopped")]
     VmStopped,
-    /// Target process is not alive or belongs to an unsupported remote node.
-    #[error("target process is unavailable")]
-    NoProcess,
+    /// The destination is neither a local pid nor a registered name.
+    #[error("invalid destination {0:?}")]
+    InvalidDestination(EtfTerm),
+    /// The destination is a process on another node.
+    #[error("remote destinations require distribution")]
+    RemoteUnsupported,
+    /// The timer reference was not created by this VM.
+    #[error("timer {0:?} does not belong to this VM")]
+    ForeignTimer(Ref),
+    /// The message could not be placed on a process heap.
+    #[error(transparent)]
+    TermConversion(#[from] TermConversionError),
 }
 
-/// Consuming caller reply capability inside [`Call`].
+/// Failure replying through a consumed [`ReplyTo`].
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum ReplyError {
+    /// The VM has stopped.
+    #[error("VM is stopped")]
+    VmStopped,
+    /// The reply could not be placed on a process heap.
+    #[error(transparent)]
+    TermConversion(#[from] TermConversionError),
+}
+
+// ============================================================================
+// Calls and replies
+// ============================================================================
+
+/// The capability to answer one `gen_server:call`, kept with its exact tag.
 pub struct ReplyTo {
-    pub(crate) client_raw: RawWord,
-    pub(crate) client_pid: ErlPid,
-    pub(crate) tag_ref_id: Option<u64>,
-    pub(crate) raw_tag_etf: EtfTerm,
-    pub(crate) node: Node,
+    client: RawWord,
+    client_pid: Pid,
+    alias: Option<u64>,
+    tag: DetachedTerm,
+    node: Node,
 }
 
 impl std::fmt::Debug for ReplyTo {
@@ -109,314 +118,459 @@ impl std::fmt::Debug for ReplyTo {
 }
 
 impl ReplyTo {
-    /// Send `reply` directly to the waiting `$gen_call` caller.
+    /// The calling process.
+    #[must_use]
+    pub const fn client_pid(&self) -> &Pid {
+        &self.client_pid
+    }
+
+    /// Sends `{Tag, value}` to the caller, through its reply alias when it has one.
+    ///
+    /// A caller that already gave up is not an error.
     ///
     /// # Errors
     ///
-    /// Returns [`ReplyError`] if the VM stopped or encoding fails.
-    pub fn reply(self, reply: EtfTerm) -> Result<(), ReplyError> {
+    /// Returns [`ReplyError`] if the VM stopped or `value` cannot be built.
+    pub fn reply(self, value: EtfTerm) -> Result<(), ReplyError> {
         let inner = &self.node.core.inner;
         if inner.stopped.load(std::sync::atomic::Ordering::Acquire) {
             return Err(ReplyError::VmStopped);
         }
         let mut temp = RegionOwner::with_capacity(64, 16);
-        let reply_w = etf_to_raw_word(&mut temp, &inner.atoms, &inner.node_atom, inner.creation, &reply)
-            .map_err(ReplyError::Conversion)?;
-        let tag_w = if let Some(ref_id) = self.tag_ref_id {
-            alloc_local_ref_on_owner(&mut temp, ref_id)
-        } else {
-            etf_to_raw_word(
-                &mut temp,
-                &inner.atoms,
-                &inner.node_atom,
-                inner.creation,
-                &self.raw_tag_etf,
-            )
-            .map_err(ReplyError::Conversion)?
-        };
-        ensure_proc_vec_space(&mut temp.young, temp.young_top, 3);
-        let idx = temp.young_top;
-        temp.young[idx] = RawWord::tuple_header(2);
-        temp.young[idx + 1] = tag_w;
-        temp.young[idx + 2] = reply_w;
-        temp.young_top = idx + 3;
-        let tup = RawWord::direct(TAG_TUPLE, SPACE_YOUNG, idx);
-        let det = DetachedTerm::from_owner(&mut temp, tup);
-        if let Some(ref_id) = self.tag_ref_id
-            && (ref_id & ALIAS_REF_FLAG) != 0
-        {
-            let _ = inner.dir.send_alias_reply(RawWord::nil(), ref_id, det);
-            Ok(())
-        } else {
-            let target = if self.client_raw.as_pid().is_some() {
-                Some(self.client_raw)
-            } else {
-                erly_pid_to_local_raw_word(
-                    &self.client_pid,
-                    inner.node_atom.as_str(),
-                    inner.creation,
-                )
-            };
-            let Some(t) = target else {
-                return Err(ReplyError::NoProcess);
-            };
-            self.node
-                .core
-                .send_raw_detached(t, det)
-                .map_err(|_| ReplyError::NoProcess)
+        let reply = term_into_heap(&mut temp, inner, &value)?;
+        let tag = self.tag.materialize_into(&mut temp);
+        let message = alloc_tuple(&mut temp, &[tag, reply]);
+        let message = DetachedTerm::from_owner(&mut temp, message);
+        match self.alias {
+            Some(alias) if alias & ALIAS_REF_FLAG != 0 => {
+                let _ = inner.dir.send_alias_reply(RawWord::nil(), alias, message);
+            }
+            _ => {
+                let _ = inner.send_detached(self.client, message);
+            }
         }
+        Ok(())
     }
 }
 
-/// Decoded `$gen_call` envelope delivered to [`GenServer::handle_call`].
+/// One `gen_server:call` request with its reply capability.
 #[derive(Debug)]
 pub struct Call {
-    /// Decoded request term.
+    /// The request term.
     pub request: EtfTerm,
-    /// Caller reply handle.
+    /// The caller's reply capability.
     pub from: ReplyTo,
 }
 
 impl Call {
-    /// Reply `reply` synchronously and continue with `state`.
-    #[must_use]
+    /// `{reply, Reply, State}`.
     pub fn reply<S>(self, reply: EtfTerm, state: S) -> CallReply<S> {
         CallReply::Reply {
             from: self.from,
             reply,
             state,
-            timeout: Timeout::Infinity,
         }
     }
 
-    /// Reply `reply` synchronously and stop with `reason`.
-    #[must_use]
-    pub fn stop_with_reply<S>(self, reason: EtfTerm, reply: EtfTerm, state: S) -> CallReply<S> {
-        CallReply::StopWithReply {
+    /// `{reply, Reply, State, Timeout}` with a receive timeout of `after_ms`.
+    pub fn reply_timeout<S>(self, reply: EtfTerm, state: S, after_ms: u64) -> CallReply<S> {
+        CallReply::ReplyTimeout {
             from: self.from,
-            reason,
+            reply,
+            state,
+            after_ms,
+        }
+    }
+
+    /// `{reply, Reply, State, hibernate}`.
+    pub fn reply_hibernate<S>(self, reply: EtfTerm, state: S) -> CallReply<S> {
+        CallReply::ReplyHibernate {
+            from: self.from,
             reply,
             state,
         }
     }
+
+    /// `{stop, Reason, Reply, State}`: `terminate` runs before the reply is sent.
+    pub fn stop<S>(self, reply: EtfTerm, reason: EtfTerm, state: S) -> CallReply<S> {
+        CallReply::StopWithReply {
+            from: self.from,
+            reply,
+            reason,
+            state,
+        }
+    }
+
+    /// Splits the call into its request and reply capability, for a later
+    /// [`ReplyTo::reply`] after `{noreply, State}`.
+    #[must_use]
+    pub fn into_parts(self) -> (EtfTerm, ReplyTo) {
+        (self.request, self.from)
+    }
 }
 
-/// Prepared same-PID `.beam` import continuation for [`CallReply::import`].
-pub struct CallApply<S> {
-    pub(crate) state: S,
-    pub(crate) registration: &'static BeamImportRegistration,
-    pub(crate) args: Vec<DetachedTermSlab>,
-    pub(crate) resume:
-        Box<dyn FnOnce(S, Result<ImportReply, ImportError>, &mut Context<'_>) -> CallReply<S> + Send>,
+/// A suspended same-pid `.beam` call made from a callback.
+pub struct Apply<S, R> {
+    state: S,
+    registration: &'static BeamImportRegistration,
+    arguments: Vec<DetachedTermSlab>,
+    resume: ImportResume<S, R>,
 }
 
-/// Prepared same-PID `.beam` import continuation for [`Action::import`].
-pub struct ActionApply<S> {
-    pub(crate) state: S,
-    pub(crate) registration: &'static BeamImportRegistration,
-    pub(crate) args: Vec<DetachedTermSlab>,
-    pub(crate) resume:
-        Box<dyn FnOnce(S, Result<ImportReply, ImportError>, &mut Context<'_>) -> Action<S> + Send>,
-}
+type ImportResume<S, R> =
+    Box<dyn FnOnce(S, Result<ImportReply, ImportError>, &mut Context<'_>) -> R + Send>;
 
-/// Return action from [`GenServer::handle_call`].
+/// [`GenServer::handle_call`] result.
 pub enum CallReply<S> {
-    /// Send `reply` to `from` and keep running with `state`.
+    /// `{reply, Reply, State}`.
     Reply {
-        /// Caller handle.
+        /// Caller to answer.
         from: ReplyTo,
         /// Reply term.
         reply: EtfTerm,
-        /// Updated state.
+        /// Next state.
         state: S,
-        /// Optional inactivity timeout.
-        timeout: Timeout,
     },
-    /// Defer replying and keep running with `state`.
+    /// `{reply, Reply, State, Timeout}`.
+    ReplyTimeout {
+        /// Caller to answer.
+        from: ReplyTo,
+        /// Reply term.
+        reply: EtfTerm,
+        /// Next state.
+        state: S,
+        /// Receive timeout in milliseconds.
+        after_ms: u64,
+    },
+    /// `{reply, Reply, State, hibernate}`.
+    ReplyHibernate {
+        /// Caller to answer.
+        from: ReplyTo,
+        /// Reply term.
+        reply: EtfTerm,
+        /// Next state.
+        state: S,
+    },
+    /// `{noreply, State}`; reply later through [`Call::into_parts`].
     NoReply {
-        /// Updated state.
+        /// Next state.
         state: S,
-        /// Optional inactivity timeout.
-        timeout: Timeout,
     },
-    /// Send `reply` to `from` and stop with `reason`.
+    /// `{noreply, State, Timeout}`.
+    NoReplyTimeout {
+        /// Next state.
+        state: S,
+        /// Receive timeout in milliseconds.
+        after_ms: u64,
+    },
+    /// `{stop, Reason, Reply, State}`.
     StopWithReply {
-        /// Caller handle.
+        /// Caller to answer after `terminate`.
         from: ReplyTo,
-        /// Stop reason term.
-        reason: EtfTerm,
         /// Reply term.
         reply: EtfTerm,
-        /// Final state passed to `terminate`.
-        state: S,
-    },
-    /// Stop without replying.
-    Stop {
-        /// Stop reason term.
+        /// Exit reason.
         reason: EtfTerm,
-        /// Final state passed to `terminate`.
+        /// Final state for `terminate`.
         state: S,
     },
-    /// Execute a prepared same-PID `.beam` import and resume in `CallApply`.
-    Import(CallApply<S>),
+    /// `{stop, Reason, State}` without a reply.
+    Stop {
+        /// Exit reason.
+        reason: EtfTerm,
+        /// Final state for `terminate`.
+        state: S,
+    },
+    /// Call `.beam` code in this process and continue in the resume callback.
+    Import(Apply<S, CallReply<S>>),
 }
 
 impl<S: Send + 'static> CallReply<S> {
-    /// Suspend on a prepared same-PID [`ProcessImport<T>`] and resume with `f` when it completes.
-    pub fn import<T, F>(state: S, import: ProcessImport<T>, f: F) -> Self
+    /// Runs `import` in this process, then continues with `resume`.
+    pub fn import<T, F>(state: S, import: ProcessImport<T>, resume: F) -> Self
     where
-        T: Send + 'static,
+        T: for<'a> dreamvm_nif::core_codec::BeamDecode<'a> + 'static,
         F: FnOnce(S, Result<T, ImportError>, &mut Context<'_>) -> Self + Send + 'static,
     {
-        let (registration, args, decode_fn) = import.into_parts();
-        Self::Import(CallApply {
+        let (registration, arguments) = import.into_parts();
+        Self::Import(Apply {
             state,
             registration,
-            args,
-            resume: Box::new(move |st, raw_res, ctx| {
-                let typed_res = raw_res.and_then(decode_fn);
-                f(st, typed_res, ctx)
+            arguments,
+            resume: Box::new(move |state, reply, ctx| {
+                resume(state, reply.and_then(|r| decode_import_reply(&r)), ctx)
             }),
         })
     }
 }
 
-/// Return action from [`GenServer::handle_cast`] and [`GenServer::handle_info`].
+/// [`GenServer::handle_cast`], [`GenServer::handle_info`], and
+/// [`GenServer::handle_continue`] result.
 pub enum Action<S> {
-    /// Keep running with `state`.
+    /// `{noreply, State}`.
     Continue {
-        /// Updated state.
+        /// Next state.
         state: S,
     },
-    /// Keep running with `state` and arm an inactivity `timeout`.
+    /// `{noreply, State, Timeout}`.
     ContinueTimeout {
-        /// Updated state.
+        /// Next state.
         state: S,
-        /// Inactivity timeout.
-        timeout: Duration,
+        /// Receive timeout in milliseconds.
+        after_ms: u64,
     },
-    /// Stop with `reason`.
+    /// `{noreply, State, hibernate}`.
+    Hibernate {
+        /// Next state.
+        state: S,
+    },
+    /// `{noreply, State, {continue, Continue}}`.
+    ContinueWith {
+        /// Next state.
+        state: S,
+        /// Term passed to `handle_continue` before the next message.
+        continue_term: EtfTerm,
+    },
+    /// `{stop, Reason, State}`.
     Stop {
-        /// Stop reason term.
+        /// Exit reason.
         reason: EtfTerm,
-        /// Final state passed to `terminate`.
+        /// Final state for `terminate`.
         state: S,
     },
-    /// Execute a prepared same-PID `.beam` import and resume in `ActionApply`.
-    Import(ActionApply<S>),
+    /// Call `.beam` code in this process and continue in the resume callback.
+    Import(Apply<S, Action<S>>),
 }
 
 impl<S: Send + 'static> Action<S> {
-    /// Suspend on a prepared same-PID [`ProcessImport<T>`] and resume with `f` when it completes.
-    pub fn import<T, F>(state: S, import: ProcessImport<T>, f: F) -> Self
+    /// Runs `import` in this process, then continues with `resume`.
+    pub fn import<T, F>(state: S, import: ProcessImport<T>, resume: F) -> Self
     where
-        T: Send + 'static,
+        T: for<'a> dreamvm_nif::core_codec::BeamDecode<'a> + 'static,
         F: FnOnce(S, Result<T, ImportError>, &mut Context<'_>) -> Self + Send + 'static,
     {
-        let (registration, args, decode_fn) = import.into_parts();
-        Self::Import(ActionApply {
+        let (registration, arguments) = import.into_parts();
+        Self::Import(Apply {
             state,
             registration,
-            args,
-            resume: Box::new(move |st, raw_res, ctx| {
-                let typed_res = raw_res.and_then(decode_fn);
-                f(st, typed_res, ctx)
+            arguments,
+            resume: Box::new(move |state, reply, ctx| {
+                resume(state, reply.and_then(|r| decode_import_reply(&r)), ctx)
             }),
         })
     }
 }
 
-/// Execution context passed to [`GenServer`] callbacks.
+// ============================================================================
+// Callback context
+// ============================================================================
+
+/// Process capabilities available to a raw callback.
 pub struct Context<'a> {
-    pub(crate) self_pid: ErlPid,
-    pub(crate) raw_pid: RawWord,
-    pub(crate) owner: &'a CoreResourceOwner,
-    pub(crate) node: &'a Node,
-    pub(crate) monitors: &'a mut HashMap<u64, RawWord>,
+    self_pid: &'a Pid,
+    raw_pid: RawWord,
+    owner: &'a CoreResourceOwner,
+    node: &'a Node,
+    monitors: &'a mut HashMap<u64, RawWord>,
 }
 
 impl Context<'_> {
-    /// Canonical `ErlPid` of this service.
+    /// This service's pid.
     #[must_use]
-    pub fn self_pid(&self) -> ErlPid {
+    pub fn self_pid(&self) -> Pid {
         self.self_pid.clone()
     }
 
-    /// Process-bound `CoreResourceOwner` capability.
+    /// The resource owner bound to this process.
     #[must_use]
     pub const fn resource_owner(&self) -> &CoreResourceOwner {
         self.owner
     }
 
-    /// Cloneable [`Node`] handle.
+    /// The node this service runs on.
     #[must_use]
     pub const fn node(&self) -> &Node {
         self.node
     }
 
-    /// Monitor a local process, returning the canonical [`ErlRef`] delivered in `DOWN` tuples.
+    fn inner(&self) -> Result<Arc<CoreNodeInner>, EffectError> {
+        let inner = &self.node.core.inner;
+        if inner.stopped.load(std::sync::atomic::Ordering::Acquire) {
+            Err(EffectError::VmStopped)
+        } else {
+            Ok(Arc::clone(inner))
+        }
+    }
+
+    fn destination(&self, destination: &EtfTerm) -> Result<CoreDest, EffectError> {
+        let inner = self.inner()?;
+        match destination {
+            EtfTerm::Atom(name) => Ok(CoreDest::Named(name.as_str().to_owned())),
+            EtfTerm::Pid(pid) if pid.node() == &inner.node_atom => Ok(CoreDest::Pid(pid.clone())),
+            EtfTerm::Pid(_) => Err(EffectError::RemoteUnsupported),
+            other => Err(EffectError::InvalidDestination(other.clone())),
+        }
+    }
+
+    /// `erlang:send(Destination, Message)` to a local pid or registered name.
+    ///
+    /// Like OTP, a dead pid or an unregistered name drops the message.
     ///
     /// # Errors
     ///
-    /// Returns [`EffectError`] if the VM stopped or `target` belongs to a foreign node.
-    pub fn monitor(&mut self, target: ErlPid) -> Result<ErlRef, EffectError> {
-        let n = &self.node.core.inner;
-        if n.stopped.load(std::sync::atomic::Ordering::Acquire) {
-            return Err(EffectError::VmStopped);
+    /// Returns [`EffectError`] for a remote, invalid, or unbuildable send.
+    pub fn send(&mut self, destination: &EtfTerm, message: &EtfTerm) -> Result<(), EffectError> {
+        let dest = self.destination(destination)?;
+        let inner = self.inner()?;
+        let payload = term_to_detached(&inner, message)?;
+        if let Some(target) = inner.resolve_dest(&dest) {
+            let _ = inner.send_detached(target, payload);
         }
-        let Some(target_raw) =
-            erly_pid_to_local_raw_word(&target, n.node_atom.as_str(), n.creation)
-        else {
-            return Err(EffectError::NoProcess);
+        Ok(())
+    }
+
+    /// Sends `message` to this service.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EffectError`] if the VM stopped or `message` cannot be built.
+    pub fn send_self(&mut self, message: &EtfTerm) -> Result<(), EffectError> {
+        let inner = self.inner()?;
+        let payload = term_to_detached(&inner, message)?;
+        let _ = inner.send_detached(self.raw_pid, payload);
+        Ok(())
+    }
+
+    fn arm(
+        &mut self,
+        destination: &EtfTerm,
+        message: &EtfTerm,
+        after_ms: u64,
+        wrap_timeout_tuple: bool,
+    ) -> Result<Ref, EffectError> {
+        let dest = match self.destination(destination)? {
+            CoreDest::Named(name) => FiberDest::Named(name),
+            CoreDest::Pid(pid) => FiberDest::Pid(pid),
+            CoreDest::RawPid(raw) => FiberDest::RawPid(raw),
         };
-        let mon_ref = alloc_kernel_ref_id();
-        let low = mon_ref as u32;
-        let mid = (mon_ref >> 32) as u32;
+        let inner = self.inner()?;
+        let payload = term_to_slab(&inner, message)?;
+        inner
+            .timers
+            .arm_for_host(
+                dest,
+                Duration::from_millis(after_ms),
+                payload,
+                wrap_timeout_tuple,
+            )
+            .map_err(|_| EffectError::VmStopped)
+    }
+
+    /// `erlang:send_after(Time, Destination, Message)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EffectError`] for a remote, invalid, or unbuildable send.
+    pub fn send_after(
+        &mut self,
+        destination: &EtfTerm,
+        message: &EtfTerm,
+        after_ms: u64,
+    ) -> Result<Ref, EffectError> {
+        self.arm(destination, message, after_ms, false)
+    }
+
+    /// `erlang:start_timer(Time, Destination, Message)`: delivers
+    /// `{timeout, TimerRef, Message}`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EffectError`] for a remote, invalid, or unbuildable send.
+    pub fn start_timer(
+        &mut self,
+        destination: &EtfTerm,
+        message: &EtfTerm,
+        after_ms: u64,
+    ) -> Result<Ref, EffectError> {
+        self.arm(destination, message, after_ms, true)
+    }
+
+    /// `erlang:cancel_timer(TimerRef)`: the time that was left, or `None`
+    /// when the timer already fired or was cancelled.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EffectError::ForeignTimer`] for a timer from another VM.
+    pub fn cancel_timer(&mut self, timer: &Ref) -> Result<Option<Duration>, EffectError> {
+        let inner = self.inner()?;
+        if timer.node() != &inner.node_atom {
+            return Err(EffectError::ForeignTimer(timer.clone()));
+        }
+        inner
+            .timers
+            .cancel_timer(timer)
+            .map_err(|_| EffectError::VmStopped)
+    }
+
+    /// `erlang:monitor(process, Target)` for a local pid.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EffectError`] if the VM stopped or `target` is remote.
+    ///
+    /// # Panics
+    ///
+    /// Never in practice: a three-word local reference is always valid.
+    pub fn monitor(&mut self, target: &Pid) -> Result<Ref, EffectError> {
+        let inner = self.inner()?;
+        let Some(target_raw) =
+            erly_pid_to_local_raw_word(target, inner.node_atom.as_str(), inner.creation)
+        else {
+            return Err(EffectError::RemoteUnsupported);
+        };
+        let monitor_ref = alloc_kernel_ref_id();
+        let ids = [monitor_ref as u32, (monitor_ref >> 32) as u32, 0];
         let erly_ref =
-            ErlRef::new(n.node_atom.clone(), n.creation, &[low, mid, 0]).expect("3-word ErlRef");
-        self.monitors.insert(mon_ref, target_raw);
-        if !n.dir.send_signal(
+            Ref::new(inner.node_atom.clone(), inner.creation, &ids).expect("three-word reference");
+        self.monitors.insert(monitor_ref, target_raw);
+        if !inner.dir.send_signal(
             target_raw,
             dreamvm_core_actor::SignalEnvelope::Monitor {
                 observer: self.raw_pid,
-                monitor_ref: mon_ref,
+                monitor_ref,
                 named_target_atom: 0,
             },
         ) {
-            let noproc = DetachedTerm::immediate(RawWord::atom(n.dir.atom_noproc));
-            let _ = n.dir.send_signal(
+            // OTP delivers an immediate `noproc` DOWN for a dead target.
+            let _ = inner.dir.send_signal(
                 self.raw_pid,
                 dreamvm_core_actor::SignalEnvelope::Down {
-                    monitor_ref: mon_ref,
+                    monitor_ref,
                     dead_pid: target_raw,
                     named_target_atom: 0,
-                    reason: noproc,
+                    reason: DetachedTerm::immediate(RawWord::atom(inner.dir.atom_noproc)),
                 },
             );
         }
         Ok(erly_ref)
     }
 
-    /// Demonitor a previously created monitor reference.
+    /// `erlang:demonitor(MonitorRef)`.
     ///
     /// # Errors
     ///
-    /// Returns [`EffectError::VmStopped`] if the VM has stopped.
-    pub fn demonitor(&mut self, monitor: &ErlRef) -> Result<(), EffectError> {
-        let n = &self.node.core.inner;
-        if n.stopped.load(std::sync::atomic::Ordering::Acquire) {
-            return Err(EffectError::VmStopped);
-        }
+    /// Returns [`EffectError::VmStopped`] if the VM stopped.
+    pub fn demonitor(&mut self, monitor: &Ref) -> Result<(), EffectError> {
+        let inner = self.inner()?;
         let ids = monitor.ids();
-        let low = u64::from(ids.first().copied().unwrap_or(0));
-        let mid = u64::from(ids.get(1).copied().unwrap_or(0));
-        let mon_ref = low | (mid << 32);
-        if let Some(target_raw) = self.monitors.remove(&mon_ref) {
-            let _ = n.dir.send_signal(
-                target_raw,
+        let monitor_ref = u64::from(ids.first().copied().unwrap_or(0))
+            | (u64::from(ids.get(1).copied().unwrap_or(0)) << 32);
+        if let Some(target) = self.monitors.remove(&monitor_ref) {
+            let _ = inner.dir.send_signal(
+                target,
                 dreamvm_core_actor::SignalEnvelope::Demonitor {
                     observer: self.raw_pid,
-                    monitor_ref: mon_ref,
+                    monitor_ref,
                 },
             );
         }
@@ -443,654 +597,1100 @@ impl ImportArgumentEncoder for Context<'_> {
 
 impl PrepareProcessImportHost for Context<'_> {
     fn check_process_import_available(&self) -> Result<(), ImportError> {
-        #[cfg(feature = "beam")]
-        {
-            if self.node.core.inner.code_server.is_some() {
-                return Ok(());
-            }
+        if self.node.core.inner.code_server.is_some() {
+            Ok(())
+        } else {
+            Err(ImportError::Unavailable)
         }
-        Err(ImportError::Unavailable)
     }
 }
 
-/// ETF-level OTP `gen_server` trait (`ServiceSpec::gen_server`).
-pub trait GenServer: Send + Sync + 'static {
-    /// Owned server state.
+// ============================================================================
+// Callbacks
+// ============================================================================
+
+/// An OTP `gen_server` whose callbacks exchange [`EtfTerm`]s.
+pub trait GenServer: Send + 'static {
+    /// State owned by one service process.
     type State: Send + 'static;
 
-    /// Initialize state from `args`.
+    /// `init/1`: the initial state, or the startup failure reason.
     ///
     /// # Errors
     ///
-    /// Returning `Err(reason)` aborts service startup with `reason`.
+    /// `Err(reason)` aborts startup; the spawn returns
+    /// `SpawnError::InitFailed` with `reason`.
     fn init(args: EtfTerm) -> Result<Self::State, EtfTerm>;
 
-    /// Handle a synchronous `$gen_call`.
-    fn handle_call(state: Self::State, call: Call, context: &mut Context<'_>) -> CallReply<Self::State>;
+    /// The receive timeout `init/1` returns (`{ok, State, Timeout}`).
+    fn init_timeout(_state: &Self::State) -> Timeout {
+        Timeout::Infinity
+    }
 
-    /// Handle an asynchronous `$gen_cast`.
+    /// The continue term `init/1` returns (`{ok, State, {continue, Continue}}`).
+    fn init_continue(_state: &Self::State) -> Option<EtfTerm> {
+        None
+    }
+
+    /// `handle_continue/2`. The default stops with `{bad_continue, Continue}`.
+    fn handle_continue(
+        state: Self::State,
+        continue_term: EtfTerm,
+        _context: &mut Context<'_>,
+    ) -> Action<Self::State> {
+        Action::Stop {
+            reason: EtfTerm::Tuple(vec![
+                EtfTerm::Atom(Atom::known("bad_continue")),
+                continue_term,
+            ]),
+            state,
+        }
+    }
+
+    /// `handle_call/3`.
+    fn handle_call(
+        state: Self::State,
+        call: Call,
+        context: &mut Context<'_>,
+    ) -> CallReply<Self::State>;
+
+    /// `handle_cast/2`, with the `$gen_cast` envelope removed.
     fn handle_cast(
         state: Self::State,
         message: EtfTerm,
         context: &mut Context<'_>,
     ) -> Action<Self::State>;
 
-    /// Handle a plain mailbox message.
+    /// `handle_info/2`, including `timeout` after a receive timeout.
     fn handle_info(
         state: Self::State,
         message: EtfTerm,
         context: &mut Context<'_>,
     ) -> Action<Self::State>;
 
-    /// Optional teardown callback invoked when stopping cleanly.
-    fn terminate(_reason: EtfTerm, _state: Self::State) {}
+    /// Answers a `sys` request. Returning `Ignore` keeps the driver's default
+    /// for suspend, resume, status, and terminate; other requests get no reply.
+    fn handle_sys(
+        state: Self::State,
+        _message: &SystemMessage,
+        _context: &mut Context<'_>,
+    ) -> SysReply<Self::State> {
+        SysReply::Ignore { state }
+    }
+
+    /// Whether linked exits arrive as `{'EXIT', From, Reason}` messages.
+    fn trap_exit() -> bool {
+        false
+    }
+
+    /// `terminate/2`, run before an orderly stop.
+    fn terminate(_reason: &EtfTerm, _state: Self::State, _context: &mut Context<'_>) {}
 }
 
-/// Idle state compaction hook for [`crate::ServiceSpec::hibernating_gen_server`].
+/// A raw service whose working state can be compacted while it waits.
 pub trait Hibernate: GenServer {
-    /// Compacted dormant state representation.
+    /// The cheaper state kept while the service sleeps.
     type Dormant: Send + 'static;
 
-    /// Compact active `state` when entering hibernation.
+    /// Replaces the working state with its dormant form.
     fn hibernate(state: Self::State) -> Self::Dormant;
 
-    /// Restore active `Self::State` before dispatching the next message.
+    /// Rebuilds the working state before the next message.
     ///
     /// # Errors
     ///
-    /// Returning `Err(reason)` stops the service with `reason`.
+    /// `Err(reason)` exits the service with `reason`.
     fn resume(dormant: Self::Dormant) -> Result<Self::State, EtfTerm>;
 }
 
-pub(crate) trait RawHibernateOps<S>: Send + 'static {
+/// Hibernation support selected at construction.
+pub(crate) trait HibernationMode<S>: Send + 'static {
     type Dormant: Send + 'static;
-    fn can_hibernate() -> bool;
+    const ENABLED: bool;
     fn hibernate(state: S) -> Self::Dormant;
     fn resume(dormant: Self::Dormant) -> Result<S, EtfTerm>;
 }
 
-pub(crate) struct NoRawHibernate;
-impl<S: Send + 'static> RawHibernateOps<S> for NoRawHibernate {
-    type Dormant = ();
-    fn can_hibernate() -> bool {
-        false
+/// A raw service without [`Hibernate`]: hibernate actions keep the state.
+pub(crate) struct NoHibernation;
+
+impl<S: Send + 'static> HibernationMode<S> for NoHibernation {
+    type Dormant = S;
+    const ENABLED: bool = false;
+    fn hibernate(state: S) -> S {
+        state
     }
-    fn hibernate(_state: S) -> Self::Dormant {}
-    fn resume((): Self::Dormant) -> Result<S, EtfTerm> {
-        unreachable!("NoRawHibernate never hibernates")
+    fn resume(dormant: S) -> Result<S, EtfTerm> {
+        Ok(dormant)
     }
 }
 
-pub(crate) struct WithRawHibernate<G>(PhantomData<G>);
-impl<G: Hibernate> RawHibernateOps<G::State> for WithRawHibernate<G> {
+pub(crate) struct WithHibernation<G>(PhantomData<G>);
+
+impl<G: Hibernate> HibernationMode<G::State> for WithHibernation<G> {
     type Dormant = G::Dormant;
-    fn can_hibernate() -> bool {
-        true
-    }
-    fn hibernate(state: G::State) -> Self::Dormant {
+    const ENABLED: bool = true;
+    fn hibernate(state: G::State) -> G::Dormant {
         G::hibernate(state)
     }
-    fn resume(dormant: Self::Dormant) -> Result<G::State, EtfTerm> {
+    fn resume(dormant: G::Dormant) -> Result<G::State, EtfTerm> {
         G::resume(dormant)
     }
 }
 
-enum RawStateSlot<S, D> {
+// ============================================================================
+// Driver
+// ============================================================================
+
+/// Internal message re-arming the idle hibernation check.
+const HIBERNATE_TICK: &str = "$dreamvm_gen_hibernate";
+/// Internal `{Tag, Generation}` receive-timeout message.
+const TIMEOUT_TICK: &str = "$dreamvm_gen_timeout";
+/// Internal message that runs `init_continue` before the first real message.
+const CONTINUE_TICK: &str = "$dreamvm_gen_continue";
+
+enum Slot<S, D> {
     Active(S),
     Dormant(D),
-    Empty,
+    Gone,
 }
 
-enum PendingRawImport<S> {
-    Call {
-        state: S,
-        registration: &'static BeamImportRegistration,
-        resume: Box<
-            dyn FnOnce(S, Result<ImportReply, ImportError>, &mut Context<'_>) -> CallReply<S> + Send,
-        >,
-    },
-    Action {
-        state: S,
-        registration: &'static BeamImportRegistration,
-        resume: Box<
-            dyn FnOnce(S, Result<ImportReply, ImportError>, &mut Context<'_>) -> Action<S> + Send,
-        >,
-    },
+enum PendingApply<S> {
+    Call(
+        ImportResume<S, CallReply<S>>,
+        &'static BeamImportRegistration,
+    ),
+    Action(ImportResume<S, Action<S>>, &'static BeamImportRegistration),
 }
 
-pub(crate) const HIBERNATE_TICK_ATOM: &str = "$dreamvm_hibernate_check";
+enum Message {
+    Call(Call),
+    Cast(EtfTerm),
+    System(ReplyTo, EtfTerm),
+    Exit { from: Pid, reason: EtfTerm },
+    Info(EtfTerm),
+}
 
-pub(crate) struct RawGenServerHome<G: GenServer, H: RawHibernateOps<G::State>> {
-    pub(crate) owner: CoreResourceOwner,
-    pub(crate) _owner_down: super::sdk::SharedOwnerDownGuard,
-    slot: RawStateSlot<G::State, H::Dormant>,
-    pub(crate) self_pid: ErlPid,
-    pub(crate) raw_pid: RawWord,
-    pub(crate) node: Node,
-    pub(crate) hibernate_policy: HibernateAfter,
+pub(crate) struct RawGenServerHome<G: GenServer, H: HibernationMode<G::State>> {
+    owner: CoreResourceOwner,
+    _owner_down: SharedOwnerDownGuard,
+    slot: Slot<G::State, H::Dormant>,
+    self_pid: Pid,
+    raw_pid: RawWord,
+    node: Node,
+    parent: RawWord,
+    hibernate_after: HibernateAfter,
     last_activity: Instant,
     monitors: HashMap<u64, RawWord>,
-    pending_import: Option<PendingRawImport<G::State>>,
-    _marker: PhantomData<(G, H)>,
+    pending_apply: Option<PendingApply<G::State>>,
+    /// Arguments of the apply the last step requested.
+    apply_arguments: Vec<DetachedTermSlab>,
+    init_continue: Option<EtfTerm>,
+    /// Generation of the armed receive timeout; 0 when none is armed.
+    timeout_generation: u64,
+    /// The receive timeout to re-arm after a system message.
+    timeout_ms: Option<u64>,
+    suspended: bool,
+    deferred: VecDeque<DetachedTerm>,
+    _marker: PhantomData<G>,
 }
 
-impl<G: GenServer, H: RawHibernateOps<G::State>> RawGenServerHome<G, H> {
-    pub(crate) fn new(
-        owner: CoreResourceOwner,
-        owner_down: super::sdk::SharedOwnerDownGuard,
-        initial: G::State,
-        self_pid: ErlPid,
-        raw_pid: RawWord,
-        node: Node,
-        hibernate_policy: HibernateAfter,
-    ) -> Self {
-        let home = Self {
-            owner,
-            _owner_down: owner_down,
-            slot: RawStateSlot::Active(initial),
-            self_pid,
-            raw_pid,
-            node,
-            hibernate_policy,
+impl<G: GenServer, H: HibernationMode<G::State>> RawGenServerHome<G, H> {
+    /// Runs `G::init` for `seat` and builds its home; `parent` is the linked starter.
+    pub(crate) fn start(
+        node: &Node,
+        seat: ServiceSeat,
+        args: EtfTerm,
+        hibernate_after: HibernateAfter,
+        parent: Option<RawWord>,
+    ) -> Result<Self, crate::sdk::SpawnError> {
+        let state = G::init(args).map_err(|reason| crate::sdk::SpawnError::InitFailed {
+            reason: owned_term(&node.core.inner, &reason),
+        })?;
+        let init_timeout = G::init_timeout(&state);
+        let init_continue = G::init_continue(&state);
+        let mut home = Self {
+            owner: seat.owner,
+            _owner_down: seat.owner_down,
+            slot: Slot::Active(state),
+            self_pid: seat.self_pid,
+            raw_pid: seat.raw_pid,
+            node: node.clone(),
+            parent: parent.unwrap_or(seat.raw_pid),
+            hibernate_after,
             last_activity: Instant::now(),
             monitors: HashMap::new(),
-            pending_import: None,
+            pending_apply: None,
+            apply_arguments: Vec::new(),
+            init_continue,
+            timeout_generation: 0,
+            timeout_ms: None,
+            suspended: false,
+            deferred: VecDeque::new(),
             _marker: PhantomData,
         };
-        home.schedule_hibernate_tick();
-        home
+        if home.init_continue.is_some() {
+            // OTP runs the continue before any message; wake the process for it.
+            home.send_internal(&EtfTerm::Atom(Atom::known(CONTINUE_TICK)));
+        } else if let Timeout::After { after_ms } = init_timeout {
+            home.arm_timeout(after_ms);
+        }
+        home.arm_hibernate_check();
+        Ok(home)
     }
 
-    fn schedule_hibernate_tick(&self) {
-        if H::can_hibernate()
-            && let HibernateAfter::After(dur) = self.hibernate_policy
+    fn inner(&self) -> &CoreNodeInner {
+        &self.node.core.inner
+    }
+
+    fn send_internal(&self, message: &EtfTerm) {
+        if let Ok(payload) = term_to_detached(self.inner(), message) {
+            let _ = self.inner().send_detached(self.raw_pid, payload);
+        }
+    }
+
+    fn arm_timeout(&mut self, after_ms: u64) {
+        self.timeout_generation = alloc_kernel_ref_id();
+        self.timeout_ms = Some(after_ms);
+        let tick = EtfTerm::Tuple(vec![
+            EtfTerm::Atom(Atom::known(TIMEOUT_TICK)),
+            integer_term(self.timeout_generation),
+        ]);
+        let inner = &self.node.core.inner;
+        if let Ok(payload) = term_to_slab(inner, &tick) {
+            let _ = inner.timers.arm_for_host(
+                FiberDest::RawPid(self.raw_pid),
+                Duration::from_millis(after_ms),
+                payload,
+                false,
+            );
+        }
+    }
+
+    fn cancel_timeout(&mut self) {
+        self.timeout_generation = 0;
+        self.timeout_ms = None;
+    }
+
+    fn arm_hibernate_check(&self) {
+        if H::ENABLED
+            && let HibernateAfter::After(idle) = self.hibernate_after
         {
-            let n = &self.node.core.inner;
-            if let Ok(slab) = dreamvm_nif::core_codec::encode_to_detached_slab(
-                &Atom::from_utf8(HIBERNATE_TICK_ATOM.as_bytes()).expect("valid atom"),
-                Arc::clone(&n.atoms),
-                None,
-            ) {
-                let _ = n.timers.arm_for_host(
-                    dreamvm_fiber::FiberDest::RawPid(self.raw_pid),
-                    dur,
-                    slab,
+            let inner = &self.node.core.inner;
+            if let Ok(payload) = term_to_slab(inner, &EtfTerm::Atom(Atom::known(HIBERNATE_TICK))) {
+                let _ = inner.timers.arm_for_host(
+                    FiberDest::RawPid(self.raw_pid),
+                    idle,
+                    payload,
                     false,
                 );
             }
         }
     }
 
-    fn take_active_state(&mut self) -> Result<Option<G::State>, EtfTerm> {
-        match core::mem::replace(&mut self.slot, RawStateSlot::Empty) {
-            RawStateSlot::Active(s) => Ok(Some(s)),
-            RawStateSlot::Dormant(d) => H::resume(d).map(Some),
-            RawStateSlot::Empty => Ok(None),
+    fn take_state(&mut self) -> Result<G::State, EtfTerm> {
+        match std::mem::replace(&mut self.slot, Slot::Gone) {
+            Slot::Active(state) => Ok(state),
+            Slot::Dormant(dormant) => H::resume(dormant),
+            Slot::Gone => Err(EtfTerm::Atom(Atom::known("normal"))),
         }
     }
 
-    fn apply_call_reply(
-        &mut self,
-        reply: CallReply<G::State>,
-        heap: &mut RegionOwner,
-    ) -> ServiceTurnStep {
-        match reply {
-            CallReply::Reply {
-                from,
-                reply,
-                state,
-                ..
-            } => {
-                let _ = from.reply(reply);
-                self.slot = RawStateSlot::Active(state);
-                self.last_activity = Instant::now();
-                self.schedule_hibernate_tick();
-                ServiceTurnStep::YieldMore
-            }
-            CallReply::NoReply { state, .. } => {
-                self.slot = RawStateSlot::Active(state);
-                self.last_activity = Instant::now();
-                self.schedule_hibernate_tick();
-                ServiceTurnStep::YieldMore
-            }
-            CallReply::StopWithReply {
-                from,
-                reason,
-                reply,
-                state,
-            } => {
-                let _ = from.reply(reply);
-                let _ = catch_unwind(AssertUnwindSafe(|| G::terminate(reason.clone(), state)));
-                ServiceTurnStep::Stop {
-                    reason_atom: etf_reason_atom(&self.node.core.inner.atoms, &reason),
-                }
-            }
-            CallReply::Stop { reason, state } => {
-                let _ = catch_unwind(AssertUnwindSafe(|| G::terminate(reason.clone(), state)));
-                ServiceTurnStep::Stop {
-                    reason_atom: etf_reason_atom(&self.node.core.inner.atoms, &reason),
-                }
-            }
-            CallReply::Import(imp) => {
-                let mut raw_args = Vec::with_capacity(imp.args.len());
-                for slab in &imp.args {
-                    if let Some(w) = super::sdk::copy_slab_onto_owner(heap, slab) {
-                        raw_args.push(w);
-                    }
-                }
-                let mod_name = imp.registration.module.to_owned();
-                let fun_name = imp.registration.function.to_owned();
-                self.pending_import = Some(PendingRawImport::Call {
-                    state: imp.state,
-                    registration: imp.registration,
-                    resume: imp.resume,
-                });
-                ServiceTurnStep::ApplyBeam {
-                    mod_name,
-                    fun_name,
-                    args: raw_args,
-                    catch_exceptions: true,
-                }
-            }
-        }
-    }
-
-    fn apply_action(&mut self, act: Action<G::State>, heap: &mut RegionOwner) -> ServiceTurnStep {
-        match act {
-            Action::Continue { state } | Action::ContinueTimeout { state, .. } => {
-                self.slot = RawStateSlot::Active(state);
-                self.last_activity = Instant::now();
-                self.schedule_hibernate_tick();
-                ServiceTurnStep::YieldMore
-            }
-            Action::Stop { reason, state } => {
-                let _ = catch_unwind(AssertUnwindSafe(|| G::terminate(reason.clone(), state)));
-                ServiceTurnStep::Stop {
-                    reason_atom: etf_reason_atom(&self.node.core.inner.atoms, &reason),
-                }
-            }
-            Action::Import(imp) => {
-                let mut raw_args = Vec::with_capacity(imp.args.len());
-                for slab in &imp.args {
-                    if let Some(w) = super::sdk::copy_slab_onto_owner(heap, slab) {
-                        raw_args.push(w);
-                    }
-                }
-                let mod_name = imp.registration.module.to_owned();
-                let fun_name = imp.registration.function.to_owned();
-                self.pending_import = Some(PendingRawImport::Action {
-                    state: imp.state,
-                    registration: imp.registration,
-                    resume: imp.resume,
-                });
-                ServiceTurnStep::ApplyBeam {
-                    mod_name,
-                    fun_name,
-                    args: raw_args,
-                    catch_exceptions: true,
-                }
-            }
-        }
-    }
-}
-
-impl<G: GenServer, H: RawHibernateOps<G::State>> ServiceHomeObj for RawGenServerHome<G, H> {
-    fn step_message(
-        &mut self,
-        self_pid: RawWord,
-        msg: RawWord,
-        atom_gen_call: u32,
-        atom_gen_cast: u32,
-        heap: &mut RegionOwner,
-        _outbound: &mut Vec<(RawWord, DetachedTerm)>,
-        _alias_outbound: &mut Vec<(u64, DetachedTerm)>,
-    ) -> ServiceTurnStep {
-        let n = &self.node.core.inner;
-        if let Some(atom_id) = msg.as_atom()
-            && n.atoms.resolve(atom_id).as_deref() == Some(HIBERNATE_TICK_ATOM)
-        {
-            if H::can_hibernate()
-                && let HibernateAfter::After(dur) = self.hibernate_policy
-            {
-                if self.last_activity.elapsed() >= dur {
-                    if let RawStateSlot::Active(st) =
-                        core::mem::replace(&mut self.slot, RawStateSlot::Empty)
-                    {
-                        self.slot = RawStateSlot::Dormant(H::hibernate(st));
-                    }
-                } else {
-                    self.schedule_hibernate_tick();
-                }
-            }
-            return ServiceTurnStep::YieldMore;
-        }
-
-        let state = match self.take_active_state() {
-            Ok(Some(s)) => s,
-            Ok(None) => {
-                return ServiceTurnStep::Stop {
-                    reason_atom: ATOM_NORMAL,
-                };
-            }
-            Err(reason) => {
-                return ServiceTurnStep::Stop {
-                    reason_atom: etf_reason_atom(&n.atoms, &reason),
-                };
-            }
+    fn hibernate(&mut self, state: G::State) {
+        self.slot = if H::ENABLED {
+            Slot::Dormant(H::hibernate(state))
+        } else {
+            Slot::Active(state)
         };
+    }
 
-        let atom_alias = n.atoms.with_read_slice(|s| {
-            s.iter()
-                .enumerate()
-                .skip(1)
-                .find_map(|(i, v)| (v == "alias").then_some(i as u32))
-        });
-
-        // Inspect `$gen_call` / `$gen_cast` / plain info!
-        let mut raw_call_parts: Option<(RawWord, Option<u64>, RawWord, RawWord)> = None;
-        let mut raw_cast_w: Option<RawWord> = None;
-        if msg.tag() == TAG_TUPLE {
-            let _ = heap.with_turn_read(msg, |read, bw| {
-                let s = read.space_slice(msg.0);
-                let idx = msg.ptr_index();
-                if let Some(hdr) = s.get(idx).map(|w| w.0)
-                    && (hdr & HDR_SUBTAG_MASK) == HDR_TUPLE
-                {
-                    let arity = RawWord::header_payload(hdr);
-                    let first_atom = s.get(idx + 1).and_then(|w| w.as_atom());
-                    if arity == 3
-                        && first_atom == Some(atom_gen_call)
-                        && let Some(from_bw) = read.tuple_element_1based(bw, 2)
-                        && let Some(client_bw) = read.tuple_element_1based(from_bw, 1)
-                        && let Some(tag_bw) = read.tuple_element_1based(from_bw, 2)
-                        && let Some(req_bw) = read.tuple_element_1based(bw, 3)
-                    {
-                        let tag_ref_id = extract_ref_or_alias_raw(read, tag_bw, atom_alias);
-                        raw_call_parts =
-                            Some((client_bw.raw(), tag_ref_id, tag_bw.raw(), req_bw.raw()));
-                    } else if arity == 2
-                        && first_atom == Some(atom_gen_cast)
-                        && let Some(c_bw) = read.tuple_element_1based(bw, 2)
-                    {
-                        raw_cast_w = Some(c_bw.raw());
-                    }
-                }
-            });
-        }
-
-        if let Some((client_raw, tag_ref_id, tag_w, req_w)) = raw_call_parts {
-            let req_etf = raw_word_to_etf(heap, &n.atoms, &n.nodes, &n.node_atom, n.creation, req_w)
-                .unwrap_or(EtfTerm::Nil);
-            let tag_etf = raw_word_to_etf(heap, &n.atoms, &n.nodes, &n.node_atom, n.creation, tag_w)
-                .unwrap_or(EtfTerm::Nil);
-            let client_pid = if client_raw.as_pid().is_some() {
-                n.raw_to_erly_pid(client_raw)
-            } else {
-                match raw_word_to_etf(heap, &n.atoms, &n.nodes, &n.node_atom, n.creation, client_raw)
-                {
-                    Ok(EtfTerm::Pid(p)) => p,
-                    _ => ErlPid::new(n.node_atom.clone(), 0, 0, n.creation),
-                }
-            };
-            let call = Call {
-                request: req_etf,
-                from: ReplyTo {
-                    client_raw,
-                    client_pid,
-                    tag_ref_id,
-                    raw_tag_etf: tag_etf,
-                    node: self.node.clone(),
-                },
-            };
-            let mut ctx = Context {
-                self_pid: self.self_pid.clone(),
-                raw_pid: self_pid,
-                owner: &self.owner,
-                node: &self.node,
-                monitors: &mut self.monitors,
-            };
-            let rep = G::handle_call(state, call, &mut ctx);
-            return self.apply_call_reply(rep, heap);
-        }
-
-        if let Some(cw) = raw_cast_w {
-            let cast_etf = raw_word_to_etf(heap, &n.atoms, &n.nodes, &n.node_atom, n.creation, cw)
-                .unwrap_or(EtfTerm::Nil);
-            let mut ctx = Context {
-                self_pid: self.self_pid.clone(),
-                raw_pid: self_pid,
-                owner: &self.owner,
-                node: &self.node,
-                monitors: &mut self.monitors,
-            };
-            let act = G::handle_cast(state, cast_etf, &mut ctx);
-            return self.apply_action(act, heap);
-        }
-
-        let info_etf = raw_word_to_etf(heap, &n.atoms, &n.nodes, &n.node_atom, n.creation, msg)
-            .unwrap_or(EtfTerm::Nil);
+    /// Runs `f` with a callback context, turning a panic into `{rust_panic, Message}`.
+    fn callback<R>(&mut self, f: impl FnOnce(&mut Context<'_>) -> R) -> Result<R, ServiceTurnStep> {
         let mut ctx = Context {
-            self_pid: self.self_pid.clone(),
-            raw_pid: self_pid,
+            self_pid: &self.self_pid,
+            raw_pid: self.raw_pid,
             owner: &self.owner,
             node: &self.node,
             monitors: &mut self.monitors,
         };
-        let act = G::handle_info(state, info_etf, &mut ctx);
-        self.apply_action(act, heap)
+        catch_unwind(AssertUnwindSafe(|| f(&mut ctx))).map_err(|incident| {
+            let reason = EtfTerm::Tuple(vec![
+                EtfTerm::Atom(Atom::known("rust_panic")),
+                EtfTerm::Binary(panic_message(incident.as_ref()).into_bytes()),
+            ]);
+            self.exit_step(&reason)
+        })
+    }
+
+    fn exit_step(&self, reason: &EtfTerm) -> ServiceTurnStep {
+        if matches!(reason, EtfTerm::Atom(a) if a.as_str() == "normal") {
+            return ServiceTurnStep::stop_atom(ATOM_NORMAL);
+        }
+        match term_to_detached(self.inner(), reason) {
+            Ok(reason) => ServiceTurnStep::Stop { reason },
+            Err(_) => ServiceTurnStep::stop_atom(self.inner().atoms.intern("system_limit")),
+        }
+    }
+
+    fn stop(&mut self, reason: &EtfTerm, state: G::State) -> ServiceTurnStep {
+        match self.callback(|ctx| G::terminate(reason, state, ctx)) {
+            Ok(()) => self.exit_step(reason),
+            Err(panicked) => panicked,
+        }
+    }
+
+    fn after_callback(&mut self, state: G::State, after_ms: Option<u64>) -> ServiceTurnStep {
+        self.slot = Slot::Active(state);
+        self.last_activity = Instant::now();
+        match after_ms {
+            Some(after_ms) => self.arm_timeout(after_ms),
+            None => self.cancel_timeout(),
+        }
+        ServiceTurnStep::YieldMore
+    }
+
+    fn apply_call_reply(&mut self, reply: CallReply<G::State>) -> ServiceTurnStep {
+        match reply {
+            CallReply::Reply { from, reply, state } => {
+                let _ = from.reply(reply);
+                self.after_callback(state, None)
+            }
+            CallReply::ReplyTimeout {
+                from,
+                reply,
+                state,
+                after_ms,
+            } => {
+                let _ = from.reply(reply);
+                self.after_callback(state, Some(after_ms))
+            }
+            CallReply::ReplyHibernate { from, reply, state } => {
+                let _ = from.reply(reply);
+                self.cancel_timeout();
+                self.hibernate(state);
+                ServiceTurnStep::YieldMore
+            }
+            CallReply::NoReply { state } => self.after_callback(state, None),
+            CallReply::NoReplyTimeout { state, after_ms } => {
+                self.after_callback(state, Some(after_ms))
+            }
+            CallReply::StopWithReply {
+                from,
+                reply,
+                reason,
+                state,
+            } => {
+                // OTP's `try terminate(...) after reply(...)` ordering.
+                let step = self.stop(&reason, state);
+                let _ = from.reply(reply);
+                step
+            }
+            CallReply::Stop { reason, state } => self.stop(&reason, state),
+            CallReply::Import(apply) => {
+                let Apply {
+                    state,
+                    registration,
+                    arguments,
+                    resume,
+                } = apply;
+                self.slot = Slot::Active(state);
+                self.pending_apply = Some(PendingApply::Call(resume, registration));
+                self.apply_arguments = arguments;
+                apply_step(registration)
+            }
+        }
+    }
+
+    fn apply_action(&mut self, action: Action<G::State>) -> ServiceTurnStep {
+        let mut action = action;
+        loop {
+            return match action {
+                Action::Continue { state } => self.after_callback(state, None),
+                Action::ContinueTimeout { state, after_ms } => {
+                    self.after_callback(state, Some(after_ms))
+                }
+                Action::Hibernate { state } => {
+                    self.cancel_timeout();
+                    self.hibernate(state);
+                    ServiceTurnStep::YieldMore
+                }
+                Action::ContinueWith {
+                    state,
+                    continue_term,
+                } => match self.callback(|ctx| G::handle_continue(state, continue_term, ctx)) {
+                    Ok(next) => {
+                        action = next;
+                        continue;
+                    }
+                    Err(panicked) => panicked,
+                },
+                Action::Stop { reason, state } => self.stop(&reason, state),
+                Action::Import(apply) => {
+                    let Apply {
+                        state,
+                        registration,
+                        arguments,
+                        resume,
+                    } = apply;
+                    self.slot = Slot::Active(state);
+                    self.pending_apply = Some(PendingApply::Action(resume, registration));
+                    self.apply_arguments = arguments;
+                    apply_step(registration)
+                }
+            };
+        }
+    }
+
+    fn dispatch(&mut self, message: Message) -> ServiceTurnStep {
+        let state = match self.take_state() {
+            Ok(state) => state,
+            Err(reason) => return self.exit_step(&reason),
+        };
+        match message {
+            Message::Call(call) => match self.callback(|ctx| G::handle_call(state, call, ctx)) {
+                Ok(reply) => self.apply_call_reply(reply),
+                Err(panicked) => panicked,
+            },
+            Message::Cast(cast) => match self.callback(|ctx| G::handle_cast(state, cast, ctx)) {
+                Ok(action) => self.apply_action(action),
+                Err(panicked) => panicked,
+            },
+            Message::Exit { from, reason } if self.is_parent(&from) => self.stop(&reason, state),
+            Message::Exit { from, reason } => {
+                let info = EtfTerm::Tuple(vec![
+                    EtfTerm::Atom(Atom::known("EXIT")),
+                    EtfTerm::Pid(from),
+                    reason,
+                ]);
+                match self.callback(|ctx| G::handle_info(state, info, ctx)) {
+                    Ok(action) => self.apply_action(action),
+                    Err(panicked) => panicked,
+                }
+            }
+            Message::Info(info) => match self.callback(|ctx| G::handle_info(state, info, ctx)) {
+                Ok(action) => self.apply_action(action),
+                Err(panicked) => panicked,
+            },
+            Message::System(from, request) => self.system(state, from, request),
+        }
+    }
+
+    fn is_parent(&self, pid: &Pid) -> bool {
+        erly_pid_to_local_raw_word(pid, self.inner().node_atom.as_str(), self.inner().creation)
+            == Some(self.parent)
+            && self.parent != self.raw_pid
+    }
+
+    /// `sys:handle_system_msg/6` for a gen_server: the callback first, then the defaults.
+    fn system(&mut self, state: G::State, from: ReplyTo, request: EtfTerm) -> ServiceTurnStep {
+        let message = erly_node_substrate::classify_system_message(request);
+        let reply = match self.callback(|ctx| G::handle_sys(state, &message, ctx)) {
+            Ok(reply) => reply,
+            Err(panicked) => return panicked,
+        };
+        let (state, answered) = match reply {
+            SysReply::Reply { reply_term, state } => {
+                let _ = from.reply(reply_term);
+                (state, None)
+            }
+            SysReply::Ignore { state } => (state, Some(from)),
+        };
+        match message {
+            SystemMessage::Suspend => {
+                self.suspended = true;
+                if let Some(from) = answered {
+                    let _ = from.reply(EtfTerm::Atom(Atom::known("ok")));
+                }
+            }
+            SystemMessage::Resume => {
+                self.suspended = false;
+                if let Some(from) = answered {
+                    let _ = from.reply(EtfTerm::Atom(Atom::known("ok")));
+                }
+            }
+            SystemMessage::GetStatus => {
+                if let Some(from) = answered {
+                    let _ = from.reply(self.status());
+                }
+            }
+            SystemMessage::Terminate { reason } if answered.is_some() => {
+                return self.stop(&reason, state);
+            }
+            _ => {}
+        }
+        self.slot = Slot::Active(state);
+        // `system_continue` re-enters the loop with the same timeout.
+        if let Some(after_ms) = self.timeout_ms {
+            self.arm_timeout(after_ms);
+        }
+        ServiceTurnStep::YieldMore
+    }
+
+    /// The `sys:get_status/1` answer (`sys.erl` `do_get_status`, gen_server `format_status/2`).
+    fn status(&self) -> EtfTerm {
+        let inner = self.inner();
+        let atom = |name: &str| EtfTerm::Atom(Atom::known(name));
+        let sys_state = atom(if self.suspended {
+            "suspended"
+        } else {
+            "running"
+        });
+        let parent = EtfTerm::Pid(inner.raw_to_erly_pid(self.parent));
+        let name = inner
+            .dir
+            .registered_name_of(self.raw_pid)
+            .and_then(|id| inner.atoms.resolve(id))
+            .unwrap_or_else(|| self.self_pid.to_string());
+        let header = charlist(&format!("Status for generic server {name}"));
+        let data = EtfTerm::List {
+            elements: vec![
+                EtfTerm::Tuple(vec![charlist("Status"), sys_state.clone()]),
+                EtfTerm::Tuple(vec![charlist("Parent"), parent.clone()]),
+                EtfTerm::Tuple(vec![charlist("Logged events"), EtfTerm::Nil]),
+            ],
+            tail: Box::new(EtfTerm::Nil),
+        };
+        let misc = EtfTerm::List {
+            elements: vec![
+                EtfTerm::Tuple(vec![atom("header"), header]),
+                EtfTerm::Tuple(vec![atom("data"), data]),
+            ],
+            tail: Box::new(EtfTerm::Nil),
+        };
+        EtfTerm::Tuple(vec![
+            atom("status"),
+            EtfTerm::Pid(self.self_pid.clone()),
+            EtfTerm::Tuple(vec![atom("module"), atom("gen_server")]),
+            EtfTerm::List {
+                elements: vec![EtfTerm::Nil, sys_state, parent, EtfTerm::Nil, misc],
+                tail: Box::new(EtfTerm::Nil),
+            },
+        ])
+    }
+
+    /// Classifies one mailbox message; `None` for an internal tick to drop.
+    fn classify(&mut self, heap: &mut RegionOwner, msg: RawWord, gen_call: u32) -> Option<Message> {
+        let inner = Arc::clone(&self.node.core.inner);
+        let term = term_from_heap(heap, &inner, msg).ok()?;
+        match &term {
+            EtfTerm::Atom(a) if a.as_str() == HIBERNATE_TICK => {
+                if self.last_activity.elapsed()
+                    >= match self.hibernate_after {
+                        HibernateAfter::After(idle) => idle,
+                        HibernateAfter::Never => Duration::MAX,
+                    }
+                {
+                    if let Slot::Active(state) = std::mem::replace(&mut self.slot, Slot::Gone) {
+                        self.hibernate(state);
+                    }
+                } else {
+                    self.arm_hibernate_check();
+                }
+                return None;
+            }
+            EtfTerm::Atom(a) if a.as_str() == CONTINUE_TICK => return None,
+            EtfTerm::Tuple(elems)
+                if elems.len() == 2
+                    && matches!(&elems[0], EtfTerm::Atom(a) if a.as_str() == TIMEOUT_TICK) =>
+            {
+                if term_u64(&elems[1]) != Some(self.timeout_generation) || self.suspended {
+                    return None;
+                }
+                self.cancel_timeout();
+                return Some(Message::Info(EtfTerm::Atom(Atom::known("timeout"))));
+            }
+            _ => {}
+        }
+        let system = inner.atoms.intern("system");
+        if let Some((tag_atom, from, request)) = call_parts(heap, &inner, msg, gen_call, system) {
+            let request = term_from_heap(heap, &inner, request).ok()?;
+            let from = from.into_reply_to(heap, &self.node);
+            return Some(if tag_atom == system {
+                Message::System(from, request)
+            } else {
+                Message::Call(Call { request, from })
+            });
+        }
+        if let EtfTerm::Tuple(elems) = &term {
+            match elems.as_slice() {
+                [EtfTerm::Atom(tag), cast] if tag.as_str() == "$gen_cast" => {
+                    return Some(Message::Cast(cast.clone()));
+                }
+                [EtfTerm::Atom(tag), EtfTerm::Pid(from), reason]
+                    if G::trap_exit() && tag.as_str() == "EXIT" =>
+                {
+                    return Some(Message::Exit {
+                        from: from.clone(),
+                        reason: reason.clone(),
+                    });
+                }
+                _ => {}
+            }
+        }
+        Some(Message::Info(term))
+    }
+
+    fn run_init_continue(&mut self) -> Option<ServiceTurnStep> {
+        let continue_term = self.init_continue.take()?;
+        let state = match self.take_state() {
+            Ok(state) => state,
+            Err(reason) => return Some(self.exit_step(&reason)),
+        };
+        let action = Action::ContinueWith {
+            state,
+            continue_term,
+        };
+        let step = self.apply_action(action);
+        Some(step)
+    }
+
+    /// Places a requested apply's arguments on the process heap.
+    fn finish_step(&mut self, heap: &mut RegionOwner, step: ServiceTurnStep) -> ServiceTurnStep {
+        match step {
+            ServiceTurnStep::ApplyBeam {
+                mod_name,
+                fun_name,
+                catch_exceptions,
+                ..
+            } => {
+                let mut args = Vec::with_capacity(self.apply_arguments.len());
+                for slab in std::mem::take(&mut self.apply_arguments) {
+                    match crate::sdk::copy_slab_onto_owner(heap, &slab) {
+                        Some(word) => args.push(word),
+                        None => {
+                            return ServiceTurnStep::stop_atom(
+                                self.inner().atoms.intern("system_limit"),
+                            );
+                        }
+                    }
+                }
+                ServiceTurnStep::ApplyBeam {
+                    mod_name,
+                    fun_name,
+                    args,
+                    catch_exceptions,
+                }
+            }
+            other => other,
+        }
+    }
+
+    /// Handles deferred messages after `sys:resume`, in arrival order.
+    fn drain_deferred(
+        &mut self,
+        heap: &mut RegionOwner,
+        gen_call: u32,
+        step: ServiceTurnStep,
+    ) -> ServiceTurnStep {
+        let mut step = step;
+        while matches!(step, ServiceTurnStep::YieldMore) && !self.suspended {
+            let Some(deferred) = self.deferred.pop_front() else {
+                break;
+            };
+            let msg = deferred.materialize_into(heap);
+            step = self.handle(heap, msg, gen_call);
+        }
+        step
+    }
+
+    fn handle(&mut self, heap: &mut RegionOwner, msg: RawWord, gen_call: u32) -> ServiceTurnStep {
+        let Some(message) = self.classify(heap, msg, gen_call) else {
+            return ServiceTurnStep::YieldMore;
+        };
+        if self.suspended && !matches!(message, Message::System(..)) {
+            self.deferred.push_back(DetachedTerm::from_owner(heap, msg));
+            return ServiceTurnStep::YieldMore;
+        }
+        if !matches!(message, Message::System(..)) {
+            self.cancel_timeout();
+        }
+        self.dispatch(message)
+    }
+}
+
+impl<G: GenServer, H: HibernationMode<G::State>> ServiceHomeObj for RawGenServerHome<G, H> {
+    fn step_message(
+        &mut self,
+        _self_pid: RawWord,
+        msg: RawWord,
+        atom_gen_call: u32,
+        _atom_gen_cast: u32,
+        heap: &mut RegionOwner,
+        _outbound: &mut Vec<(RawWord, DetachedTerm)>,
+        _alias_outbound: &mut Vec<(u64, DetachedTerm)>,
+    ) -> ServiceTurnStep {
+        if let Some(step) = self.run_init_continue() {
+            // The wake-up message itself is the internal continue tick.
+            let step = if matches!(step, ServiceTurnStep::YieldMore) {
+                self.handle(heap, msg, atom_gen_call)
+            } else {
+                step
+            };
+            let step = self.drain_deferred(heap, atom_gen_call, step);
+            return self.finish_step(heap, step);
+        }
+        let step = self.handle(heap, msg, atom_gen_call);
+        let step = self.drain_deferred(heap, atom_gen_call, step);
+        self.finish_step(heap, step)
     }
 
     fn resume_after_apply(
         &mut self,
-        self_pid: RawWord,
+        _self_pid: RawWord,
         outcome: BoundaryOutcome,
         heap: &mut RegionOwner,
         _outbound: &mut Vec<(RawWord, DetachedTerm)>,
         _alias_outbound: &mut Vec<(u64, DetachedTerm)>,
-    ) -> Option<(String, String, Vec<RawWord>, bool)> {
-        let pending = self.pending_import.take()?;
-        let n = &self.node.core.inner;
-        let make_res = |reg: &'static BeamImportRegistration| -> Result<ImportReply, ImportError> {
-            match outcome {
-                BoundaryOutcome::Returned(w) => {
-                    let slab = heap
-                        .with_heap_mut(|h| DetachedTermSlab::from_heap(h, w).ok())
-                        .and_then(|(opt, _)| opt)
-                        .ok_or(ImportError::VmStopped)?;
-                    Ok(ImportReply {
-                        slab,
-                        atoms: Arc::clone(&n.atoms),
-                        resources: Some(Arc::clone(&n.resources)),
-                        nodes: Some(Arc::clone(&n.nodes)),
-                        local_node: n.node_atom.clone(),
-                        creation: n.creation,
-                    })
-                }
-                BoundaryOutcome::Caught { class, reason } => {
-                    let cls_str = class
-                        .as_atom()
-                        .and_then(|id| n.atoms.resolve(id))
-                        .unwrap_or_else(|| "error".to_owned());
-                    let reason_atom = reason.as_atom().and_then(|id| n.atoms.resolve(id));
-                    if cls_str == "error" && reason_atom.as_deref() == Some("undef") {
-                        Err(ImportError::Undef {
-                            module: reg.module.to_owned(),
-                            function: reg.function.to_owned(),
-                            arity: reg.arity,
-                        })
-                    } else {
-                        Err(ImportError::Raised(dreamvm_nif::BeamException {
-                            class: ExceptionClass::from_class_str(&cls_str),
-                            reason: reason_atom.clone().unwrap_or_else(|| "exception".to_owned()),
-                            reason_atom,
-                        }))
-                    }
-                }
-            }
+    ) -> ServiceTurnStep {
+        let Some(pending) = self.pending_apply.take() else {
+            return ServiceTurnStep::YieldMore;
         };
-
+        let state = match self.take_state() {
+            Ok(state) => state,
+            Err(reason) => return self.exit_step(&reason),
+        };
+        let inner = Arc::clone(&self.node.core.inner);
+        let reply = |registration: &'static BeamImportRegistration| {
+            import_reply(heap, &inner, registration, outcome)
+        };
         let step = match pending {
-            PendingRawImport::Call {
-                state,
-                registration,
-                resume,
-            } => {
-                let res = make_res(registration);
-                let mut ctx = Context {
-                    self_pid: self.self_pid.clone(),
-                    raw_pid: self_pid,
-                    owner: &self.owner,
-                    node: &self.node,
-                    monitors: &mut self.monitors,
-                };
-                let rep = resume(state, res, &mut ctx);
-                self.apply_call_reply(rep, heap)
+            PendingApply::Call(resume, registration) => {
+                let result = reply(registration);
+                match self.callback(|ctx| resume(state, result, ctx)) {
+                    Ok(next) => self.apply_call_reply(next),
+                    Err(panicked) => panicked,
+                }
             }
-            PendingRawImport::Action {
-                state,
-                registration,
-                resume,
-            } => {
-                let res = make_res(registration);
-                let mut ctx = Context {
-                    self_pid: self.self_pid.clone(),
-                    raw_pid: self_pid,
-                    owner: &self.owner,
-                    node: &self.node,
-                    monitors: &mut self.monitors,
-                };
-                let act = resume(state, res, &mut ctx);
-                self.apply_action(act, heap)
+            PendingApply::Action(resume, registration) => {
+                let result = reply(registration);
+                match self.callback(|ctx| resume(state, result, ctx)) {
+                    Ok(next) => self.apply_action(next),
+                    Err(panicked) => panicked,
+                }
             }
         };
+        let gen_call = inner.atoms.intern("$gen_call");
+        let step = self.drain_deferred(heap, gen_call, step);
+        self.finish_step(heap, step)
+    }
 
-        if let ServiceTurnStep::ApplyBeam {
-            mod_name,
-            fun_name,
-            args,
-            catch_exceptions,
-        } = step
-        {
-            Some((mod_name, fun_name, args, catch_exceptions))
-        } else {
-            None
+    fn trap_exit(&self) -> bool {
+        G::trap_exit()
+    }
+}
+
+/// An apply request; [`RawGenServerHome::finish_step`] places its arguments
+/// on the process heap.
+fn apply_step(registration: &'static BeamImportRegistration) -> ServiceTurnStep {
+    ServiceTurnStep::ApplyBeam {
+        mod_name: registration.module.to_owned(),
+        fun_name: registration.function.to_owned(),
+        args: Vec::new(),
+        catch_exceptions: true,
+    }
+}
+
+fn import_reply(
+    heap: &mut RegionOwner,
+    inner: &CoreNodeInner,
+    registration: &'static BeamImportRegistration,
+    outcome: BoundaryOutcome,
+) -> Result<ImportReply, ImportError> {
+    match outcome {
+        BoundaryOutcome::Returned(word) => {
+            let slab = heap
+                .with_heap_mut(|h| DetachedTermSlab::from_heap(h, word).ok())
+                .and_then(|(slab, _)| slab)
+                .ok_or(ImportError::VmStopped)?;
+            Ok(ImportReply {
+                slab,
+                atoms: Arc::clone(&inner.atoms),
+                resources: Some(Arc::clone(&inner.resources)),
+                nodes: Some(Arc::clone(&inner.nodes)),
+                local_node: inner.node_atom.clone(),
+                creation: inner.creation,
+            })
+        }
+        BoundaryOutcome::Caught { class, reason } => {
+            let class = class
+                .as_atom()
+                .and_then(|id| inner.atoms.resolve(id))
+                .unwrap_or_else(|| "error".to_owned());
+            let reason_atom = reason.as_atom().and_then(|id| inner.atoms.resolve(id));
+            if class == "error" && reason_atom.as_deref() == Some("undef") {
+                Err(ImportError::Undef {
+                    module: registration.module.to_owned(),
+                    function: registration.function.to_owned(),
+                    arity: registration.arity,
+                })
+            } else {
+                Err(ImportError::Raised(BeamException {
+                    class: ExceptionClass::from_class_str(&class),
+                    reason: reason_atom
+                        .clone()
+                        .unwrap_or_else(|| "exception".to_owned()),
+                    reason_atom,
+                }))
+            }
         }
     }
 }
 
-fn etf_reason_atom(atoms: &dreamvm_core_word::AtomTable, reason: &EtfTerm) -> u32 {
-    match reason {
-        EtfTerm::Atom(a) if a.as_str() == "normal" => ATOM_NORMAL,
-        EtfTerm::Atom(a) => atoms.intern(a.as_str()),
-        _ => atoms.intern("shutdown"),
+// ============================================================================
+// Message shapes
+// ============================================================================
+
+/// `{Tag, From, Request}` with `Tag` `'$gen_call'` or `system` and `From = {Pid, ReplyTag}`.
+struct CallFrom {
+    client: RawWord,
+    alias: Option<u64>,
+    tag: RawWord,
+}
+
+impl CallFrom {
+    fn into_reply_to(self, heap: &mut RegionOwner, node: &Node) -> ReplyTo {
+        let inner = &node.core.inner;
+        let client_pid = if self.client.as_pid().is_some() {
+            inner.raw_to_erly_pid(self.client)
+        } else {
+            match term_from_heap(heap, inner, self.client) {
+                Ok(EtfTerm::Pid(ref pid)) => pid.clone(),
+                _ => Pid::new(inner.node_atom.clone(), 0, 0, inner.creation),
+            }
+        };
+        ReplyTo {
+            client: self.client,
+            client_pid,
+            alias: self.alias,
+            tag: DetachedTerm::from_owner(heap, self.tag),
+            node: node.clone(),
+        }
     }
 }
 
-pub(crate) fn raw_word_to_etf(
-    owner: &RegionOwner,
-    atoms: &dreamvm_core_word::AtomTable,
-    nodes: &dreamvm_core_word::NodeIdentityTable,
-    local_node: &Atom,
-    creation: u32,
+fn call_parts(
+    heap: &RegionOwner,
+    inner: &CoreNodeInner,
+    msg: RawWord,
+    gen_call: u32,
+    system: u32,
+) -> Option<(u32, CallFrom, RawWord)> {
+    if msg.tag() != TAG_TUPLE {
+        return None;
+    }
+    let alias = inner.atoms.intern("alias");
+    heap.with_turn_read(msg, |read, bw| {
+        let words = read.space_slice(msg.0);
+        let idx = msg.ptr_index();
+        let header = words.get(idx)?.0;
+        if (header & HDR_SUBTAG_MASK) != HDR_TUPLE || RawWord::header_payload(header) != 3 {
+            return None;
+        }
+        let tag_atom = words.get(idx + 1)?.as_atom()?;
+        if tag_atom != gen_call && tag_atom != system {
+            return None;
+        }
+        let from = read.tuple_element_1based(bw, 2)?;
+        let client = read.tuple_element_1based(from, 1)?;
+        let tag = read.tuple_element_1based(from, 2)?;
+        let request = read.tuple_element_1based(bw, 3)?;
+        Some((
+            tag_atom,
+            CallFrom {
+                client: client.raw(),
+                alias: reply_alias(read, tag, alias),
+                tag: tag.raw(),
+            },
+            request.raw(),
+        ))
+    })
+    .flatten()
+}
+
+/// The reference id of a bare `Mref` tag or an `[alias | Mref]` tag.
+fn reply_alias<'turn>(
+    read: &dreamvm_core_heap::TurnRead<'_, 'turn>,
+    tag: dreamvm_core_word::BrandWord<'turn>,
+    alias_atom: u32,
+) -> Option<u64> {
+    let local_ref = |word: dreamvm_core_word::BrandWord<'turn>| {
+        let raw = word.raw();
+        if raw.tag() != TAG_BOXED {
+            return None;
+        }
+        let words = read.space_slice(raw.0);
+        let idx = raw.ptr_index();
+        words
+            .get(idx)
+            .filter(|h| (h.0 & HDR_SUBTAG_MASK) == HDR_LOCAL_REF)?;
+        words.get(idx + 1).map(|w| w.0)
+    };
+    if let Some(id) = local_ref(tag) {
+        return Some(id);
+    }
+    let (head, tail) = read.as_cons(tag)?;
+    if head.as_atom() != Some(alias_atom) {
+        return None;
+    }
+    let candidate = read.as_cons(tail).map_or(tail, |(head, _)| head);
+    local_ref(candidate)
+}
+
+// ============================================================================
+// Term conversion
+// ============================================================================
+
+fn vm_identity(inner: &CoreNodeInner) -> VmIdentity {
+    VmIdentity::new(&inner.atoms, inner.node_atom.as_str(), inner.creation)
+}
+
+pub(crate) fn term_from_heap(
+    heap: &RegionOwner,
+    inner: &CoreNodeInner,
     word: RawWord,
 ) -> Result<EtfTerm, TermConversionError> {
-    let vm_id = VmIdentity {
-        local_node_name: local_node.as_str().to_owned(),
-        local_creation: creation,
-    };
-    let opts = EtfEncodeOpts::default();
-    let bytes = owner
-        .with_turn_read(word, |read, bw| {
-            encode_etf_v131(read, bw, atoms, Some(nodes), &vm_id, &opts)
+    let identity = vm_identity(inner);
+    let bytes = heap
+        .with_turn_read(word, |read, _| {
+            encode_etf_v131(
+                read,
+                word,
+                &inner.atoms,
+                &inner.nodes,
+                &identity,
+                EtfEncodeOpts::default(),
+            )
         })
-        .ok_or_else(|| TermConversionError("failed to enter TurnRead".to_owned()))?
+        .ok_or_else(|| TermConversionError("heap unavailable".to_owned()))?
         .map_err(|e| TermConversionError(format!("{e:?}")))?;
-    erly_etf::decode_term(&bytes).map_err(|e| TermConversionError(e.to_string()))
+    erly_etf::decode_with_prefix(&bytes).map_err(|e| TermConversionError(e.to_string()))
 }
 
-pub(crate) fn etf_to_raw_word(
-    owner: &mut RegionOwner,
-    atoms: &dreamvm_core_word::AtomTable,
-    local_node: &Atom,
-    creation: u32,
+pub(crate) fn term_into_heap(
+    heap: &mut RegionOwner,
+    inner: &CoreNodeInner,
     term: &EtfTerm,
 ) -> Result<RawWord, TermConversionError> {
-    let bytes = erly_etf::encode_term(term).map_err(|e| TermConversionError(e.to_string()))?;
-    let vm_id = VmIdentity {
-        local_node_name: local_node.as_str().to_owned(),
-        local_creation: creation,
-    };
-    let opts = EtfDecodeOpts::default();
+    let bytes = erly_etf::encode_with_prefix(term);
+    let identity = vm_identity(inner);
     loop {
-        let saved_top = owner.young_top;
-        let saved_vheap = owner.bin_vheap_young;
-        let saved_gc = owner.needs_gc;
-        let mut dec_err = None;
-        let out = owner.with_heap_mut(|h| match decode_etf_v131_to_heap(&bytes, h, atoms, None, &vm_id, &opts) {
-            Ok(w) => w,
-            Err(e) => {
-                dec_err = Some(e);
-                RawWord::nil()
+        let (top, vheap, needs_gc) = (heap.young_top, heap.bin_vheap_young, heap.needs_gc);
+        let decoded = heap
+            .with_heap_mut(|h| {
+                decode_etf_v131_to_heap(
+                    &bytes,
+                    h,
+                    &inner.atoms,
+                    &inner.nodes,
+                    &identity,
+                    EtfDecodeOpts::default(),
+                )
+            })
+            .ok_or_else(|| TermConversionError("heap unavailable".to_owned()))?;
+        match decoded {
+            (Ok(decoded), None) => return Ok(decoded.root),
+            (Err(e), _) => return Err(TermConversionError(format!("{e:?}"))),
+            (Ok(_), Some(overflow)) => {
+                // Rewind and grow the young heap, then decode again.
+                heap.young_top = top;
+                heap.bin_vheap_young = vheap;
+                heap.needs_gc = needs_gc;
+                let needed = heap
+                    .young
+                    .len()
+                    .saturating_sub(top)
+                    .saturating_add(overflow.words.len())
+                    .saturating_add(64);
+                ensure_proc_vec_space(&mut heap.young, top, needed);
             }
-        });
-        if let Some(e) = dec_err {
-            return Err(TermConversionError(format!("{e:?}")));
-        }
-        let Some((w, ov)) = out else {
-            return Err(TermConversionError("heap unavailable".to_owned()));
-        };
-        if let Some(scratch) = ov {
-            owner.young_top = saved_top;
-            owner.bin_vheap_young = saved_vheap;
-            owner.needs_gc = saved_gc;
-            let needed = owner
-                .young
-                .len()
-                .saturating_sub(saved_top)
-                .saturating_add(scratch.words.len())
-                .saturating_add(64);
-            ensure_proc_vec_space(&mut owner.young, saved_top, needed);
-        } else {
-            return Ok(w);
         }
     }
 }
 
-fn extract_ref_or_alias_raw<'turn>(
-    read: &dreamvm_core_heap::TurnRead<'_, 'turn>,
-    bw: dreamvm_core_word::BrandWord<'turn>,
-    alias_atom: Option<u32>,
-) -> Option<u64> {
-    let raw = bw.raw();
-    if raw.tag() == TAG_BOXED {
-        let rs = read.space_slice(raw.0);
-        let ri = raw.ptr_index();
-        if rs
-            .get(ri)
-            .is_some_and(|h| (h.0 & HDR_SUBTAG_MASK) == HDR_LOCAL_REF)
-        {
-            return rs.get(ri + 1).map(|w| w.0);
-        }
-    } else if raw.tag() == dreamvm_core_word::TAG_CONS
-        && let Some(a_atom) = alias_atom
-        && let Some((head, tail)) = read.as_cons(bw)
-        && head.as_atom() == Some(a_atom)
-    {
-        let candidate = if tail.raw().tag() == dreamvm_core_word::TAG_CONS {
-            read.as_cons(tail).map(|(h2, _)| h2).unwrap_or(tail)
-        } else {
-            tail
-        };
-        if candidate.raw().tag() == TAG_BOXED {
-            let rs = read.space_slice(candidate.raw().0);
-            let ri = candidate.raw().ptr_index();
-            if rs
-                .get(ri)
-                .is_some_and(|h| (h.0 & HDR_SUBTAG_MASK) == HDR_LOCAL_REF)
-            {
-                return rs.get(ri + 1).map(|w| w.0);
-            }
-        }
+fn term_to_detached(
+    inner: &CoreNodeInner,
+    term: &EtfTerm,
+) -> Result<DetachedTerm, TermConversionError> {
+    let mut temp = RegionOwner::with_capacity(64, 16);
+    let word = term_into_heap(&mut temp, inner, term)?;
+    Ok(DetachedTerm::from_owner(&mut temp, word))
+}
+
+pub(crate) fn term_to_slab(
+    inner: &CoreNodeInner,
+    term: &EtfTerm,
+) -> Result<DetachedTermSlab, TermConversionError> {
+    let mut temp = RegionOwner::with_capacity(64, 16);
+    let word = term_into_heap(&mut temp, inner, term)?;
+    temp.with_heap_mut(|h| DetachedTermSlab::from_heap(h, word).ok())
+        .and_then(|(slab, _)| slab)
+        .ok_or_else(|| TermConversionError("term does not detach".to_owned()))
+}
+
+/// `term` as an [`OwnedTerm`](dreamvm_nif::core_codec::OwnedTerm) bound to this VM; a term
+/// that cannot be built becomes `badarg`.
+fn owned_term(inner: &CoreNodeInner, term: &EtfTerm) -> dreamvm_nif::core_codec::OwnedTerm {
+    use dreamvm_nif::core_codec::OwnedTerm;
+    term_to_slab(inner, term).map_or_else(
+        |_| OwnedTerm::from_atom(Atom::known("badarg")),
+        |slab| {
+            OwnedTerm::from_vm_slab(
+                slab,
+                Arc::clone(&inner.atoms),
+                Some(Arc::clone(&inner.resources)),
+                Some(Arc::clone(&inner.nodes)),
+                inner.node_atom.clone(),
+                inner.creation,
+            )
+        },
+    )
+}
+
+fn alloc_tuple(heap: &mut RegionOwner, elems: &[RawWord]) -> RawWord {
+    ensure_proc_vec_space(&mut heap.young, heap.young_top, elems.len() + 1);
+    let idx = heap.young_top;
+    heap.young[idx] = RawWord::tuple_header(elems.len());
+    heap.young[idx + 1..idx + 1 + elems.len()].copy_from_slice(elems);
+    heap.young_top = idx + 1 + elems.len();
+    RawWord::direct(TAG_TUPLE, dreamvm_core_word::SPACE_YOUNG, idx)
+}
+
+fn charlist(text: &str) -> EtfTerm {
+    EtfTerm::List {
+        elements: text
+            .chars()
+            .map(|c| integer_term(u64::from(u32::from(c))))
+            .collect(),
+        tail: Box::new(EtfTerm::Nil),
     }
-    None
+}
+
+fn integer_term(value: u64) -> EtfTerm {
+    match u8::try_from(value) {
+        Ok(small) => EtfTerm::SmallInteger(small),
+        Err(_) => match i32::try_from(value) {
+            Ok(int) => EtfTerm::Integer(int),
+            Err(_) => {
+                let bytes = value.to_le_bytes();
+                let used = bytes.iter().rposition(|&b| b != 0).map_or(1, |i| i + 1);
+                EtfTerm::BigInt(erly_etf::BigInt {
+                    sign: erly_etf::Sign::Positive,
+                    digits: bytes[..used].to_vec(),
+                })
+            }
+        },
+    }
+}
+
+fn term_u64(term: &EtfTerm) -> Option<u64> {
+    match term {
+        EtfTerm::SmallInteger(v) => Some(u64::from(*v)),
+        EtfTerm::Integer(v) => u64::try_from(*v).ok(),
+        EtfTerm::BigInt(big) if big.sign == erly_etf::Sign::Positive && big.digits.len() <= 8 => {
+            let mut bytes = [0u8; 8];
+            bytes[..big.digits.len()].copy_from_slice(&big.digits);
+            Some(u64::from_le_bytes(bytes))
+        }
+        _ => None,
+    }
 }

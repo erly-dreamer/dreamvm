@@ -1267,7 +1267,7 @@ struct TypedGenServerHome<S: TypedGenServer> {
     node: Node,
 }
 
-struct SharedOwnerDownGuard {
+pub(crate) struct SharedOwnerDownGuard {
     owners: Arc<dreamvm_resources::core_resource::CoreResourceOwnerRegistry>,
     pid: CorePid,
 }
@@ -1551,6 +1551,16 @@ type RepeatableServiceSpawner = Arc<
     >,
 >;
 
+/// When an idle hibernating service compacts its state.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HibernateAfter {
+    /// Only on an explicit hibernate action.
+    #[default]
+    Never,
+    /// After this long without a message, as well as on a hibernate action.
+    After(Duration),
+}
+
 /// Repeatable specification for spawning a [`TypedGenServer`] via [`Node::spawn_service`] or [`Child::service`].
 #[derive(Clone)]
 #[must_use = "a service specification does nothing until it is spawned or added to a supervisor"]
@@ -1683,6 +1693,49 @@ impl ServiceSpec {
         }
     }
 
+    /// A raw OTP `gen_server` started with `init_args`; see [`crate::raw_gen_server`].
+    #[cfg(feature = "beam")]
+    pub fn gen_server<G: crate::raw_gen_server::GenServer>(
+        init_args: crate::raw_gen_server::EtfTerm,
+    ) -> Self {
+        Self::raw::<G, crate::raw_gen_server::NoHibernation>(init_args, HibernateAfter::Never)
+    }
+
+    /// A raw `gen_server` that compacts its state through
+    /// [`Hibernate`](crate::raw_gen_server::Hibernate) on a hibernate action or
+    /// after `hibernate_after` without messages.
+    #[cfg(feature = "beam")]
+    pub fn hibernating_gen_server<G: crate::raw_gen_server::Hibernate>(
+        init_args: crate::raw_gen_server::EtfTerm,
+        hibernate_after: HibernateAfter,
+    ) -> Self {
+        Self::raw::<G, crate::raw_gen_server::WithHibernation<G>>(init_args, hibernate_after)
+    }
+
+    #[cfg(feature = "beam")]
+    fn raw<G, H>(init_args: crate::raw_gen_server::EtfTerm, hibernate_after: HibernateAfter) -> Self
+    where
+        G: crate::raw_gen_server::GenServer,
+        H: crate::raw_gen_server::HibernationMode<G::State>,
+    {
+        Self {
+            registered_name: None,
+            spawner: Arc::new(Mutex::new(move |node: Node, reg_name, link_to| {
+                let args = init_args.clone();
+                spawn_service_home(&node, reg_name, link_to, |seat| {
+                    let home = crate::raw_gen_server::RawGenServerHome::<G, H>::start(
+                        &node,
+                        seat,
+                        args,
+                        hibernate_after,
+                        link_to,
+                    )?;
+                    Ok(Box::new(home) as Box<dyn ServiceHomeObj>)
+                })
+            })),
+        }
+    }
+
     /// Register `name` atomically when spawning this service.
     pub fn registered(mut self, name: Atom) -> Self {
         self.registered_name = Some(name.as_str().to_owned());
@@ -1720,64 +1773,88 @@ where
     S: TypedGenServer,
     F: FnOnce(&mut ServiceInitContext<'_>) -> Result<S, OwnedTerm>,
 {
+    spawn_service_home(node, reg_name, initial_link, |seat| {
+        let mut init_ctx = ServiceInitContext {
+            self_pid: seat.self_pid.clone(),
+            raw_pid: seat.raw_pid,
+            owner: &seat.owner,
+            node,
+        };
+        let state = init(&mut init_ctx).map_err(|reason| SpawnError::InitFailed { reason })?;
+        Ok(Box::new(TypedGenServerHome {
+            owner: seat.owner,
+            _owner_down: seat.owner_down,
+            state: Some(state),
+            self_pid: seat.self_pid,
+            raw_pid: seat.raw_pid,
+            node: node.clone(),
+        }))
+    })
+}
+
+/// A reserved, named but not yet running service process.
+pub(crate) struct ServiceSeat {
+    pub(crate) raw_pid: RawWord,
+    pub(crate) self_pid: Pid,
+    pub(crate) owner: CoreResourceOwner,
+    /// Fires the owner's down notification when the service home is dropped.
+    pub(crate) owner_down: SharedOwnerDownGuard,
+}
+
+/// Reserves a pid, registers `reg_name` before `build` runs (as OTP's
+/// `gen:start` does), and starts the service home `build` returns.
+///
+/// A failed or panicking `build` releases the pid and its name; dropping the
+/// unused seat fires its owner's down notification.
+pub(crate) fn spawn_service_home<F>(
+    node: &Node,
+    reg_name: Option<String>,
+    initial_link: Option<RawWord>,
+    build: F,
+) -> Result<ProcessHandle, SpawnError>
+where
+    F: FnOnce(ServiceSeat) -> Result<Box<dyn ServiceHomeObj>, SpawnError>,
+{
     let inner = &node.core.inner;
     if inner.stopped.load(Ordering::Acquire) {
         return Err(SpawnError::VmStopped);
     }
     let (sched_id, raw_pid, slot_idx) = inner.dir.reserve_pid_round_robin();
-    // Like OTP's `gen:start`, the name belongs to the new process before its
-    // initializer runs.
     if let Some(ref name) = reg_name
         && let Err(conflict) = node.register_reserved(name, raw_pid)
     {
         inner.dir.release_pid(raw_pid);
         return Err(conflict);
     }
-    let self_pid = inner.raw_to_erly_pid(raw_pid);
     let cpid = CorePid::from_raw(raw_pid).unwrap_or_else(|| CorePid::new(0, 1));
-    let owner = inner.owners.owner_for(cpid);
-
-    let mut init_ctx = ServiceInitContext {
-        self_pid: self_pid.clone(),
+    let seat = ServiceSeat {
         raw_pid,
-        owner: &owner,
-        node,
+        self_pid: inner.raw_to_erly_pid(raw_pid),
+        owner: inner.owners.owner_for(cpid),
+        owner_down: SharedOwnerDownGuard {
+            owners: Arc::clone(&inner.owners),
+            pid: cpid,
+        },
     };
-    let state = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| init(&mut init_ctx)))
-    {
-        Ok(Ok(s)) => s,
-        Ok(Err(reason)) => {
+    let home = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| build(seat))) {
+        Ok(Ok(home)) => home,
+        Ok(Err(error)) => {
             // Releasing the pid also frees its registered name.
             inner.dir.release_pid(raw_pid);
-            let _ = inner.owners.fire_owner_down(cpid);
-            return Err(SpawnError::InitFailed { reason });
+            return Err(error);
         }
         Err(incident) => {
-            // Releasing the pid also frees its registered name.
             inner.dir.release_pid(raw_pid);
-            let _ = inner.owners.fire_owner_down(cpid);
             return Err(SpawnError::FactoryPanicked {
                 message: panic_message(incident.as_ref()),
             });
         }
     };
 
-    let home = TypedGenServerHome {
-        owner,
-        _owner_down: SharedOwnerDownGuard {
-            owners: Arc::clone(&inner.owners),
-            pid: cpid,
-        },
-        state: Some(state),
-        self_pid,
-        raw_pid,
-        node: node.clone(),
-    };
-
     inner.dir.shards[sched_id as usize].enqueue_spawn(dreamvm_core_actor::PendingSpawn {
         pid: raw_pid,
         slot_idx,
-        target: dreamvm_core_actor::SpawnTarget::RustService(Box::new(home)),
+        target: dreamvm_core_actor::SpawnTarget::RustService(home),
         initial_link,
         initial_monitor: None,
         young_cap: 256,
@@ -4624,7 +4701,10 @@ fn detached_to_slab(det: &DetachedTerm) -> Option<DetachedTermSlab> {
         .and_then(|(opt, _)| opt)
 }
 
-fn copy_slab_onto_owner(owner: &mut RegionOwner, slab: &DetachedTermSlab) -> Option<RawWord> {
+pub(crate) fn copy_slab_onto_owner(
+    owner: &mut RegionOwner,
+    slab: &DetachedTermSlab,
+) -> Option<RawWord> {
     loop {
         let saved_top = owner.young_top;
         let saved_vheap = owner.bin_vheap_young;
