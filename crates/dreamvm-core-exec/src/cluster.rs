@@ -14,10 +14,11 @@ use dreamvm_core_actor::{
     AsyncHandle, AsyncPoll, AsyncTurnCtx, DetachedTerm, ExecutionHome, FiberCoroutine, FlightKind,
     FlightRing, HomeTag, LocalTimerWheel, MigrationError, MonitorEntry, OutboundMsg, PendingSpawn,
     PidSlotDirectory, ScopedBridge, ScopedHomeHandle, ScopedProcessCtx, ServiceHome,
-    ServiceHomeObj, SignalEnvelope, SignalFoldResult, SpawnMemOpts, SpawnRefusal, SpawnTarget,
-    ThreadBridge, ThreadCtx, ThreadHomeHandle, ThreadOutboundEffect, ThreadTierPool, TimerToken,
-    TurnOutcome, TurnOutcomeView, TypedGenServer, XRegFile, alloc_kernel_ref_id,
-    fold_signal_into_actor, gate_bits, pack_alias_ref_id_ext, read_local_ref_id,
+    ServiceHomeObj, SignalEnvelope, SignalFoldResult, SpawnMemOpts, SpawnTarget, ThreadBridge,
+    ThreadCtx, ThreadHomeHandle, ThreadOutboundEffect, ThreadTierPool, TimerToken, TurnOutcome,
+    TurnOutcomeView, TypedGenServer, alloc_kernel_ref_id, enqueue_down_object_tuple,
+    enqueue_exit_tuple_ext, fold_signal_into_actor, gate_bits, pack_alias_ref_id_ext,
+    read_local_ref_id,
 };
 use dreamvm_core_bif::dist_entries;
 use dreamvm_core_code::{
@@ -37,7 +38,7 @@ use dreamvm_core_word::{
 
 use crate::beam_ops::{
     alloc_cons_gc, alloc_tuple_gc, bool_word, ensure_cold_state, raise_beam_error,
-    raise_bif_error_with_frame, raise_bif_error_with_info, tuple_arity_of, unpack_proper_list,
+    raise_bif_error_with_cause, raise_bif_error_with_frame, unpack_proper_list,
 };
 use crate::interp::{
     InterpTurnEnv, exceeds_max_heap_kill, gc_turn_roots, gc_turn_roots_full, next_otp_heap_size,
@@ -97,6 +98,11 @@ pub enum KernelTurnEvent {
         target: RawWord,
         reason: DetachedTerm,
         direct_kill: bool,
+    },
+    AliasExit {
+        alias_ref: u64,
+        reason: DetachedTerm,
+        priority: bool,
     },
     PortExit {
         target: RawWord,
@@ -421,18 +427,84 @@ pub fn emit_beam_send_with_opts(
     Err(ATOM_BADARG)
 }
 
-/// Folds any pending self-targeted `Send` / `AliasSend` signals emitted earlier in the current
-/// turn into `env.mailbox` (`erts_proc_sig_fetch` equivalent for `BLoopRec` inner-queue misses
-/// and `process_info(self(), messages | message_queue_len)`).
-pub fn flush_self_turn_signals(env: &mut InterpTurnEnv<'_, '_>, kctx: &mut KernelTurnCtx<'_>) {
+/// Folds any pending self-targeted `Send` / `AliasSend` / exit signals emitted earlier in the
+/// current turn into `env.mailbox` (`erts_proc_sig_fetch` equivalent for `BLoopRec` inner-queue
+/// misses and `process_info(self(), messages | message_queue_len)`).
+///
+/// A self-targeted exit signal that terminates the process returns its exit reason. With
+/// `allow_terminate == false` (introspection, which must not kill its caller) folding stops at
+/// such a signal and it stays queued, with every later event, in its original order.
+pub fn flush_self_turn_signals(
+    env: &mut InterpTurnEnv<'_, '_>,
+    kctx: &mut KernelTurnCtx<'_>,
+    allow_terminate: bool,
+) -> Option<DetachedTerm> {
     if kctx.events.is_empty() {
-        return;
+        return None;
     }
     let self_pid = env.self_pid;
     let self_slot = self_pid.as_pid().map(|(sc, _, sl)| (sc, sl));
     let old_events = core::mem::take(kctx.events);
     let mut kept = Vec::with_capacity(old_events.len());
-    for ev in old_events {
+    let mut terminate: Option<DetachedTerm> = None;
+    let mut iter = old_events.into_iter();
+    while let Some(ev) = iter.next() {
+        if terminate.is_some() {
+            kept.push(ev);
+            continue;
+        }
+        let self_exit = match &ev {
+            KernelTurnEvent::Exit {
+                target,
+                reason,
+                direct_kill,
+            } if *target == self_pid => Some(fold_self_exit_verdict(
+                env,
+                kctx,
+                reason,
+                *direct_kill,
+                None,
+            )),
+            KernelTurnEvent::AliasExit {
+                alias_ref,
+                reason,
+                priority,
+            } if dreamvm_core_actor::unpack_alias_ref_id(*alias_ref)
+                .is_some_and(|(sc, sl, _)| Some((sc, sl)) == self_slot) =>
+            {
+                Some(fold_self_exit_verdict(
+                    env,
+                    kctx,
+                    reason,
+                    false,
+                    Some((*alias_ref, *priority)),
+                ))
+            }
+            _ => None,
+        };
+        if let Some(verdict) = self_exit {
+            match verdict {
+                SelfExitVerdict::Ignore => {}
+                SelfExitVerdict::Message { priority } => {
+                    let reason = match ev {
+                        KernelTurnEvent::Exit { reason, .. }
+                        | KernelTurnEvent::AliasExit { reason, .. } => reason,
+                        _ => unreachable!("self exit verdicts come from exit events"),
+                    };
+                    push_self_exit_message(env, reason, priority);
+                }
+                SelfExitVerdict::Terminate(reason) => {
+                    if allow_terminate {
+                        terminate = Some(reason);
+                    } else {
+                        kept.push(ev);
+                        kept.extend(iter.by_ref());
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
         match ev {
             KernelTurnEvent::Send { target, payload } if target == self_pid => {
                 let msg_w = payload.materialize_into(env.heap);
@@ -476,6 +548,305 @@ pub fn flush_self_turn_signals(env: &mut InterpTurnEnv<'_, '_>, kctx: &mut Kerne
         }
     }
     *kctx.events = kept;
+    terminate
+}
+
+/// How a self-addressed exit signal folds (`handle_exit_signal` with `normal_kills == 0`).
+enum SelfExitVerdict {
+    Ignore,
+    Message { priority: bool },
+    Terminate(DetachedTerm),
+}
+
+fn fold_self_exit_verdict(
+    env: &InterpTurnEnv<'_, '_>,
+    kctx: &KernelTurnCtx<'_>,
+    reason: &DetachedTerm,
+    direct_kill: bool,
+    alias: Option<(u64, bool)>,
+) -> SelfExitVerdict {
+    let mut priority = false;
+    if let Some((alias_ref, prio_opt)) = alias {
+        let active = env
+            .cold_suspended
+            .as_ref()
+            .is_some_and(|c| c.active_aliases.contains(&alias_ref));
+        if !active {
+            return SelfExitVerdict::Ignore;
+        }
+        priority = prio_opt && (alias_ref & ALIAS_PRIORITY_FLAG) != 0;
+    }
+    if direct_kill || reason.as_atom() == Some(kctx.dir.atom_kill) {
+        return SelfExitVerdict::Terminate(DetachedTerm::immediate(RawWord::atom(
+            kctx.dir.atom_killed,
+        )));
+    }
+    if *kctx.trap_exit {
+        SelfExitVerdict::Message { priority }
+    } else if reason.as_atom() == Some(ATOM_NORMAL) {
+        SelfExitVerdict::Ignore
+    } else {
+        SelfExitVerdict::Terminate(reason.clone())
+    }
+}
+
+fn push_self_exit_message(env: &mut InterpTurnEnv<'_, '_>, reason: DetachedTerm, priority: bool) {
+    let reason_w = reason.materialize_into(env.heap);
+    let tup = alloc_tuple_gc(
+        env,
+        &[
+            RawWord::atom(dreamvm_core_word::ATOM_EXIT_UPPER),
+            env.self_pid,
+            reason_w,
+        ],
+    );
+    if priority {
+        env.mailbox.push_priority_with_seq(
+            *env.msg_head,
+            env.prio_save_cursor,
+            env.save_cursor,
+            tup,
+            None,
+        );
+    } else {
+        env.mailbox.push_back(tup);
+    }
+}
+
+/// Clears `link/2`'s `priority` flag on the caller's link to `other`.
+fn take_turn_prio_link(env: &mut InterpTurnEnv<'_, '_>, other: RawWord) {
+    if let Some(cold) = env.cold_suspended.as_mut() {
+        cold.prio_links.retain(|&p| p != other);
+    }
+}
+
+/// Parses a `[priority]` option list (`erts_link_opts`, `send_exit_signal_bif`). Returns
+/// `Some(priority)` for a proper list of `priority` atoms and `None` (OTP's `badopt`) otherwise.
+fn parse_priority_opts(env: &InterpTurnEnv<'_, '_>, opts: RawWord) -> Option<bool> {
+    let items = unpack_proper_list(env.heap, opts)?;
+    let priority_atom = env.atoms?.intern("priority");
+    let mut priority = false;
+    for item in items {
+        if item.as_atom() != Some(priority_atom) {
+            return None;
+        }
+        priority = true;
+    }
+    Some(priority)
+}
+
+/// `erlang:link/1,2` (`link_opt`, `erts/emulator/beam/bif.c`).
+fn eval_link_bif(
+    env: &mut InterpTurnEnv<'_, '_>,
+    kctx: &mut KernelTurnCtx<'_>,
+    pc: usize,
+    reds: u32,
+    arity: u8,
+) -> Result<RawWord, Result<usize, TurnOutcome>> {
+    let target = env.regs[0];
+    let opts = if arity == 2 {
+        env.regs[1]
+    } else {
+        RawWord::nil()
+    };
+    let args = [target, opts];
+    let args = &args[..arity as usize];
+    let erl_a = env.atoms.map_or(0, |a| a.intern("erlang"));
+    let lnk_a = env.atoms.map_or(0, |a| a.intern("link"));
+    // `link_opt` reports the attempt to a `procs` tracer before validating anything.
+    crate::trace_ops::emit_proc_trace_event(env, kctx, "link", target);
+    let Some(priority) = parse_priority_opts(env, opts) else {
+        return Err(raise_bif_error_with_cause(
+            env,
+            pc,
+            reds,
+            RawWord::atom(ATOM_BADARG),
+            erl_a,
+            lnk_a,
+            args,
+            Some("erl_erts_errors"),
+            Some("badopt"),
+        ));
+    };
+    let set_prio = |env: &mut InterpTurnEnv<'_, '_>| {
+        if priority {
+            let cold = ensure_cold_state(env.cold_suspended);
+            if !cold.prio_links.contains(&target) {
+                cold.prio_links.push(target);
+            }
+        } else {
+            take_turn_prio_link(env, target);
+        }
+    };
+    if target.as_port().is_some() {
+        let res = kctx
+            .dir
+            .subsystems()
+            .map_or(Err(ATOM_BADARG), |s| s.link_port(target, env.self_pid));
+        return match res {
+            Ok(()) => {
+                set_prio(env);
+                Ok(RawWord::atom(ATOM_TRUE))
+            }
+            Err(err_a) => Err(raise_bif_error_with_frame(
+                env,
+                pc,
+                reds,
+                RawWord::atom(err_a),
+                erl_a,
+                lnk_a,
+                args,
+                Some("erl_erts_errors"),
+            )),
+        };
+    }
+    if external_id_kind_of(env.heap, target) == Some(dreamvm_core_heap::etf_wire::EXT_KIND_PID) {
+        if let (Some(subs), Some(atoms)) = (kctx.dir.subsystems(), env.atoms)
+            && let Err(err_a) =
+                subs.dist_link_remote(env.self_pid, target, *kctx.trap_exit, env.heap, atoms)
+        {
+            return Err(raise_beam_error(
+                env,
+                pc,
+                reds,
+                ATOM_ERROR,
+                RawWord::atom(err_a),
+            ));
+        }
+        set_prio(env);
+        return Ok(RawWord::atom(ATOM_TRUE));
+    }
+    if target.as_pid().is_none() {
+        return Err(raise_bif_error_with_frame(
+            env,
+            pc,
+            reds,
+            RawWord::atom(ATOM_BADARG),
+            erl_a,
+            lnk_a,
+            args,
+            Some("erl_erts_errors"),
+        ));
+    }
+    if target == env.self_pid {
+        return Ok(RawWord::atom(ATOM_TRUE));
+    }
+    if !kctx.dir.is_alive(target) && !*kctx.trap_exit {
+        return Err(raise_bif_error_with_frame(
+            env,
+            pc,
+            reds,
+            RawWord::atom(kctx.dir.atom_noproc),
+            erl_a,
+            lnk_a,
+            args,
+            Some("erl_erts_errors"),
+        ));
+    }
+    set_prio(env);
+    if !kctx.links.contains(&target) {
+        kctx.links.push(target);
+        kctx.events.push(KernelTurnEvent::Link { target });
+    }
+    Ok(RawWord::atom(ATOM_TRUE))
+}
+
+/// `erlang:exit/2,3` and `erlang:exit_signal/2,3` (`send_exit_signal_bif`,
+/// `erts/emulator/beam/bif.c`). `exit2` selects `exit/2,3`'s self-suicide quirk: a process
+/// sending `normal` (while not trapping) or `kill` to itself terminates before the BIF returns.
+fn eval_send_exit_signal_bif(
+    env: &mut InterpTurnEnv<'_, '_>,
+    kctx: &mut KernelTurnCtx<'_>,
+    pc: usize,
+    reds: u32,
+    exit2: bool,
+    arity: u8,
+) -> Result<RawWord, Result<usize, TurnOutcome>> {
+    let target = env.regs[0];
+    let reason = env.regs[1];
+    let opts = if arity == 3 {
+        env.regs[2]
+    } else {
+        RawWord::nil()
+    };
+    let args = [target, reason, opts];
+    let args = &args[..arity as usize];
+    let erl_a = env.atoms.map_or(0, |a| a.intern("erlang"));
+    let fun_a = env
+        .atoms
+        .map_or(0, |a| a.intern(if exit2 { "exit" } else { "exit_signal" }));
+    let Some(priority) = parse_priority_opts(env, opts) else {
+        return Err(raise_bif_error_with_cause(
+            env,
+            pc,
+            reds,
+            RawWord::atom(ATOM_BADARG),
+            erl_a,
+            fun_a,
+            args,
+            Some("erl_erts_errors"),
+            Some("badopt"),
+        ));
+    };
+    let is_kill = reason == RawWord::atom(kctx.dir.atom_kill);
+    if target.as_pid().is_some() {
+        if target == env.self_pid && exit2 && (is_kill || !*kctx.trap_exit) {
+            kctx.terminate_self = Some(if is_kill {
+                DetachedTerm::immediate(RawWord::atom(kctx.dir.atom_killed))
+            } else {
+                DetachedTerm::from_owner(env.heap, reason)
+            });
+            *env.pc = pc as u32;
+            *env.reductions_left = reds;
+            return Err(Err(TurnOutcome::fault(FAULT_UNCAUGHT_EXCEPTION)));
+        }
+        kctx.events.push(KernelTurnEvent::Exit {
+            target,
+            reason: DetachedTerm::from_owner(env.heap, reason),
+            direct_kill: is_kill,
+        });
+        return Ok(RawWord::atom(ATOM_TRUE));
+    }
+    if let Some(ref_id) = read_local_ref_id(env.heap, target) {
+        // Only an active alias reacts; any other local reference names no process.
+        if (ref_id & ALIAS_REF_FLAG) != 0 {
+            kctx.events.push(KernelTurnEvent::AliasExit {
+                alias_ref: ref_id,
+                reason: DetachedTerm::from_owner(env.heap, reason),
+                priority,
+            });
+        }
+        return Ok(RawWord::atom(ATOM_TRUE));
+    }
+    if target.as_port().is_some() {
+        if let Some(subs) = kctx.dir.subsystems()
+            && reason != RawWord::atom(ATOM_NORMAL)
+        {
+            let _ = subs.port_close(target, env.self_pid, false);
+        }
+        return Ok(RawWord::atom(ATOM_TRUE));
+    }
+    match external_id_kind_of(env.heap, target) {
+        Some(dreamvm_core_heap::etf_wire::EXT_KIND_PID) => {
+            if let (Some(subs), Some(atoms)) = (kctx.dir.subsystems(), env.atoms) {
+                let _ = subs.dist_exit_remote(env.self_pid, target, reason, env.heap, atoms);
+            }
+            Ok(RawWord::atom(ATOM_TRUE))
+        }
+        // A remote alias: delivery over distribution belongs to the dist exit path, which
+        // carries pid targets only. OTP answers `true` either way.
+        Some(dreamvm_core_heap::etf_wire::EXT_KIND_REF) => Ok(RawWord::atom(ATOM_TRUE)),
+        _ => Err(raise_bif_error_with_frame(
+            env,
+            pc,
+            reds,
+            RawWord::atom(ATOM_BADARG),
+            erl_a,
+            fun_a,
+            args,
+            Some("erl_erts_errors"),
+        )),
+    }
 }
 
 fn fold_self_alias_signal(
@@ -670,90 +1041,7 @@ pub fn try_eval_kernel_bif<'code>(
                 y_cap,
             ))
         }
-        ("link", 1) => {
-            let target = env.regs[0];
-            if target.as_port().is_some() {
-                let res = kctx
-                    .dir
-                    .subsystems()
-                    .map_or(Err(ATOM_BADARG), |s| s.link_port(target, env.self_pid));
-                return match res {
-                    Ok(()) => Some(Ok(RawWord::atom(ATOM_TRUE))),
-                    Err(err_a) => {
-                        let erl_a = env.atoms.map_or(0, |a| a.intern("erlang"));
-                        let lnk_a = env.atoms.map_or(0, |a| a.intern("link"));
-                        Some(Err(raise_bif_error_with_frame(
-                            env,
-                            pc,
-                            *reds,
-                            RawWord::atom(err_a),
-                            erl_a,
-                            lnk_a,
-                            &[target],
-                            Some("erl_erts_errors"),
-                        )))
-                    }
-                };
-            }
-            if external_id_kind_of(env.heap, target)
-                == Some(dreamvm_core_heap::etf_wire::EXT_KIND_PID)
-            {
-                if let (Some(subs), Some(atoms)) = (kctx.dir.subsystems(), env.atoms)
-                    && let Err(err_a) = subs.dist_link_remote(
-                        env.self_pid,
-                        target,
-                        *kctx.trap_exit,
-                        env.heap,
-                        atoms,
-                    )
-                {
-                    return Some(Err(raise_beam_error(
-                        env,
-                        pc,
-                        *reds,
-                        ATOM_ERROR,
-                        RawWord::atom(err_a),
-                    )));
-                }
-                return Some(Ok(RawWord::atom(ATOM_TRUE)));
-            }
-            if target.as_pid().is_none() {
-                let erl_a = env.atoms.map_or(0, |a| a.intern("erlang"));
-                let lnk_a = env.atoms.map_or(0, |a| a.intern("link"));
-                return Some(Err(raise_bif_error_with_frame(
-                    env,
-                    pc,
-                    *reds,
-                    RawWord::atom(ATOM_BADARG),
-                    erl_a,
-                    lnk_a,
-                    &[target],
-                    Some("erl_erts_errors"),
-                )));
-            }
-            if target != env.self_pid {
-                if !kctx.dir.is_alive(target) && !*kctx.trap_exit {
-                    let erl_a = env.atoms.map_or(0, |a| a.intern("erlang"));
-                    let lnk_a = env.atoms.map_or(0, |a| a.intern("link"));
-                    return Some(Err(raise_bif_error_with_frame(
-                        env,
-                        pc,
-                        *reds,
-                        RawWord::atom(kctx.dir.atom_noproc),
-                        erl_a,
-                        lnk_a,
-                        &[target],
-                        Some("erl_erts_errors"),
-                    )));
-                }
-                if !kctx.links.contains(&target) {
-                    kctx.links.push(target);
-                }
-                crate::trace_ops::emit_proc_trace_event(env, kctx, "link", target);
-                kctx.events.push(KernelTurnEvent::Link { target });
-            }
-            Some(Ok(RawWord::atom(ATOM_TRUE)))
-        }
+        ("link", 1 | 2) => Some(eval_link_bif(env, kctx, pc, *reds, arity)),
         ("unlink", 1) => {
             let target = env.regs[0];
             if target.as_port().is_some() {
@@ -781,6 +1069,7 @@ pub fn try_eval_kernel_bif<'code>(
             }
             if target != env.self_pid {
                 kctx.links.retain(|&p| p != target);
+                take_turn_prio_link(env, target);
                 crate::trace_ops::emit_proc_trace_event(env, kctx, "unlink", target);
                 kctx.events.push(KernelTurnEvent::Unlink { target });
             }
@@ -1344,77 +1633,14 @@ pub fn try_eval_kernel_bif<'code>(
                 ))),
             }
         }
-        ("exit", 2) => {
-            let target = env.regs[0];
-            let reason = env.regs[1];
-            if target.as_port().is_some() {
-                if let Some(subs) = kctx.dir.subsystems()
-                    && reason != RawWord::atom(ATOM_NORMAL)
-                {
-                    let _ = subs.port_close(target, env.self_pid, false);
-                }
-                return Some(Ok(RawWord::atom(ATOM_TRUE)));
-            }
-            if external_id_kind_of(env.heap, target)
-                == Some(dreamvm_core_heap::etf_wire::EXT_KIND_PID)
-            {
-                if let (Some(subs), Some(atoms)) = (kctx.dir.subsystems(), env.atoms) {
-                    let _ = subs.dist_exit_remote(env.self_pid, target, reason, env.heap, atoms);
-                }
-                return Some(Ok(RawWord::atom(ATOM_TRUE)));
-            }
-            if target.as_pid().is_none() {
-                return Some(Err(raise_beam_error(
-                    env,
-                    pc,
-                    *reds,
-                    ATOM_ERROR,
-                    RawWord::atom(ATOM_BADARG),
-                )));
-            }
-            let is_kill = reason == RawWord::atom(kctx.dir.atom_kill);
-            if target == env.self_pid {
-                if is_kill {
-                    kctx.terminate_self =
-                        Some(DetachedTerm::immediate(RawWord::atom(kctx.dir.atom_killed)));
-                    *env.pc = pc as u32;
-                    *env.reductions_left = *reds;
-                    return Some(Err(Err(TurnOutcome::fault(FAULT_UNCAUGHT_EXCEPTION))));
-                }
-                if *kctx.trap_exit {
-                    let tup = alloc_tuple_gc(
-                        env,
-                        &[
-                            RawWord::atom(dreamvm_core_word::ATOM_EXIT_UPPER),
-                            env.self_pid,
-                            reason,
-                        ],
-                    );
-                    env.mailbox.push_back(tup);
-                    return Some(Ok(RawWord::atom(ATOM_TRUE)));
-                }
-                kctx.terminate_self = Some(DetachedTerm::from_owner(env.heap, reason));
-                *env.pc = pc as u32;
-                *env.reductions_left = *reds;
-                return Some(Err(Err(TurnOutcome::fault(FAULT_UNCAUGHT_EXCEPTION))));
-            }
-
-            if is_kill {
-                kctx.events.push(KernelTurnEvent::Exit {
-                    target,
-                    reason: DetachedTerm::immediate(reason),
-                    direct_kill: true,
-                });
-            } else {
-                let det = DetachedTerm::from_owner(env.heap, reason);
-                kctx.events.push(KernelTurnEvent::Exit {
-                    target,
-                    reason: det,
-                    direct_kill: false,
-                });
-            }
-            Some(Ok(RawWord::atom(ATOM_TRUE)))
-        }
+        ("exit", 2 | 3) | ("exit_signal", 2 | 3) => Some(eval_send_exit_signal_bif(
+            env,
+            kctx,
+            pc,
+            *reds,
+            fname == "exit",
+            arity,
+        )),
         ("check_process_code", 2) => {
             let target_pid = env.regs[0];
             let Some(mod_atom) = env.regs[1].as_atom() else {
@@ -4508,11 +4734,11 @@ fn eval_one_process_info_item(
                 }
             }
             "message_queue_len" => {
-                flush_self_turn_signals(env, kctx);
+                flush_self_turn_signals(env, kctx, false);
                 RawWord::small(env.mailbox.unread_len(*env.msg_head) as i64)
             }
             "messages" => {
-                flush_self_turn_signals(env, kctx);
+                flush_self_turn_signals(env, kctx, false);
                 let mut msgs = Vec::new();
                 let mut cur = 0u32;
                 while let Some(m) = env.mailbox.peek_at_cursor(*env.msg_head, &mut cur) {
@@ -6254,17 +6480,29 @@ impl SchedulerShard {
                     // that process, queued behind the signals it sent the caller before exiting.
                     if let Some(Some(caller)) = self.slots.get_mut(sender_slot as usize) {
                         caller.exec.links.retain(|&p| p != target);
-                        let _ = self.dir.send_signal(
-                            from_pid,
-                            SignalEnvelope::Exit {
-                                from: target,
-                                reason: DetachedTerm::immediate(RawWord::atom(
-                                    self.dir.atom_noproc,
-                                )),
-                                linked: false,
-                                direct_kill: false,
-                            },
-                        );
+                        let priority = caller.take_prio_link(target);
+                        if caller.hot.trap_exit {
+                            let r_w = RawWord::atom(self.dir.atom_noproc);
+                            if enqueue_exit_tuple_ext(
+                                caller,
+                                target,
+                                r_w,
+                                priority,
+                                &mut self.timer_wheel,
+                            ) {
+                                self.run_queue.push_back(sender_slot);
+                            }
+                        } else {
+                            let _ = self.dir.send_signal(
+                                from_pid,
+                                SignalEnvelope::Exit {
+                                    from: target,
+                                    reason: noproc,
+                                    linked: false,
+                                    direct_kill: false,
+                                },
+                            );
+                        }
                     }
                 }
             }
@@ -6330,6 +6568,15 @@ impl SchedulerShard {
                         direct_kill,
                     },
                 );
+            }
+            KernelTurnEvent::AliasExit {
+                alias_ref,
+                reason,
+                priority,
+            } => {
+                let _ = self
+                    .dir
+                    .send_alias_exit(from_pid, alias_ref, reason, priority);
             }
             KernelTurnEvent::PortExit {
                 target,

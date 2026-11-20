@@ -2118,7 +2118,7 @@ pub fn raise_bif_error_with_frame(
     args_slice: &[RawWord],
     err_mod_name: Option<&str>,
 ) -> Result<usize, TurnOutcome> {
-    raise_bif_error_with_info(
+    raise_bif_error_with_cause(
         env,
         pc,
         reds,
@@ -2131,10 +2131,11 @@ pub fn raise_bif_error_with_frame(
     )
 }
 
-/// [`raise_bif_error_with_frame`] whose `error_info` map also carries `cause => Cause`, as
-/// ERTS reports a BIF that sets `fvalue` (for example `badopt`).
+/// [`raise_bif_error_with_frame`] whose `error_info` map also carries OTP's
+/// `cause` key (`badarg_with_cause/2` and `EXF_HAS_EXT_INFO` BIF failures), as in
+/// `{error_info, #{cause => badopt, module => erl_erts_errors}}`.
 #[allow(clippy::too_many_arguments)]
-pub fn raise_bif_error_with_info(
+pub fn raise_bif_error_with_cause(
     env: &mut InterpTurnEnv<'_, '_>,
     pc: usize,
     reds: u32,
@@ -2172,16 +2173,31 @@ pub fn raise_bif_error_with_info(
         let module_atom = RawWord::atom(atoms.intern("module"));
         let em_atom = RawWord::atom(atoms.intern(em_name));
         let error_info_atom = RawWord::atom(atoms.intern("error_info"));
-        let mut pairs = vec![(module_atom, em_atom)];
-        if let Some(cause) = cause {
-            pairs.push((
+        let cause_pair = cause.map(|c| {
+            (
                 RawWord::atom(atoms.intern("cause")),
-                RawWord::atom(atoms.intern(cause)),
-            ));
-        }
-        let map_opt = env
-            .heap
-            .with_heap_mut(|h| dreamvm_core_heap::flatmap::alloc_flatmap_pairs_raw(h, &pairs));
+                RawWord::atom(atoms.intern(c)),
+            )
+        });
+        let map_opt = env.heap.with_heap_mut(|h| match cause_pair {
+            // `cause` sorts before `module` in term order. The pair allocator orders atoms
+            // by table index, which depends on intern order, so name-ordered keys go
+            // straight into the key tuple.
+            Some((cause_key, cause_val)) => {
+                let keys = [cause_key, module_atom];
+                let flags = dreamvm_core_heap::region::compute_key_tuple_flags(&keys);
+                let key_tuple = h.overflow_mut().alloc_key_tuple(flags, &keys);
+                dreamvm_core_heap::flatmap::alloc_flatmap_with_descriptor_raw(
+                    h,
+                    flags,
+                    key_tuple,
+                    &[cause_val, em_atom],
+                )
+            }
+            None => {
+                dreamvm_core_heap::flatmap::alloc_flatmap_pairs_raw(h, &[(module_atom, em_atom)])
+            }
+        });
         let info_map = match map_opt {
             Some((Ok(mut m_w), ov)) => {
                 if let Some(ov_ref) = ov {
@@ -6771,7 +6787,8 @@ fn is_erlang_runtime_builtin_export(fname: &str, arity: u8) -> bool {
             | ("nif_error", 1 | 2)
             | ("raise", 3)
             | ("throw", 1)
-            | ("exit", 1 | 2)
+            | ("exit", 1..=3)
+            | ("exit_signal", 2 | 3)
             | ("put", 2)
             | ("get", 0 | 1)
             | ("get_keys", 0 | 1)
@@ -6804,7 +6821,7 @@ fn is_erlang_runtime_builtin_export(fname: &str, arity: u8) -> bool {
             | ("spawn_link", 1 | 3)
             | ("spawn_monitor", 1 | 3)
             | ("spawn_opt", 2 | 4)
-            | ("link", 1)
+            | ("link", 1 | 2)
             | ("unlink", 1)
             | ("monitor", 2 | 3)
             | ("demonitor", 1 | 2)

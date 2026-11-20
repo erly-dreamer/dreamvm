@@ -7,8 +7,8 @@
 
 otp_version      = "29.0.5"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-11-20T17:51:46Z"
-git_commit       = "ec570b8f54d8a337e9d44a1a6a4b65e49b678341"
+generated_at     = "2026-11-20T07:54:02Z"
+git_commit       = "36fc969381590ee4f7c320d2f37c2880124c18ff"
 
 [sources]
 "Elixir.PortedNif.Native" = "1d813b6a87122fa084460f3cacef53e729acc262e76c5ce50aac164c48077a9e"
@@ -170,6 +170,15 @@ ping_pong_bench = "fb52bd404e6c49981dc492cbf0f25d6e6202303df8ede2c2f962d25b6bad9
 port_driver_callbacks_probe = "8e1e28ccb8a0c8c385f0bd9b0418c749ee06484e67a64a8aad702dcdb5f0b7a0"
 proc_info_self_my_info = "1c37b576a37e67d5554721c9bde5e82e630307530245e1d3f5f7ce229e993087"
 process_edge_parity_probe = "49f06cc189543a11321467669b6d16688ca49878bd55ec047f357ef4f885c5ee"
+process_exit_signal_options = "2138f0b04234c049dd0df45382ce86abe014a218be7210f54ccc1ea389dc7937"
+process_flag_heap_policy = "af76eb136ef20d0c31166381e632e378676f526e74522c90f2af6dc1da514b7a"
+process_flag_selected = "06226a1ce0abf53219b5fa5e2a6e34f2f079b731091edaea1882c716360dad5f"
+process_info_blocked_states = "c0d2cb2b43509496e5856c30835f7a0216eccc3d5dc05e65b9bcfbe4367d2eb7"
+process_info_cross_list = "c17399b8557ca7b5382211ce2b0dc7d3199240faf8db8e04f1768d7cba44e818"
+process_info_cross_o4b = "006cdd8892ac5c62dc1ab87a4213a97f099f3bcdf3a93f8c9eb75812a3f9e183"
+process_info_cross_o4c = "0a4c024d53fe98f1c1a151292f477c09b80f897ceef7d71783a978aafad16d6e"
+process_info_cross_stacktrace = "08ea3a16bd97dc9b37af7ef5e95ebfdcb831500d81efd61febc2b856c533a7ae"
+process_info_selected_transport = "ecdbbee52e48fccd1d44c9906971fba4a9260c8138622b09a94034d939bfcf90"
 process_info_self_list_dict = "df82af04039b62d0a6c192a8d3e3629d47a5f6f9e6572be610be2d3dbd88cfb3"
 purge_live_frame = "6a080d0957419d2aabd24cc620a69953d2078f3be5a8d2d71630b31662c58ca8"
 r3_relup_app = "031e2e6c321566e3e8cf21eb5a08c3f39c4a263aefeb483c8155ae87886f4238"

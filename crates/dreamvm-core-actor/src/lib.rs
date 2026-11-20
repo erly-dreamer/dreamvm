@@ -137,15 +137,12 @@ pub use homes::{
 };
 pub use kernel::{
     ALIAS_ONESHOT_REPLY_FLAG, ALIAS_PRIORITY_FLAG, ALIAS_REF_FLAG, CoreSubsystemHooks,
-    DetachedTerm, NativeKind, NativePending, NativeProcess, PROC_FLAG_NATIVE_KIND_MASK,
-    PROC_FLAG_NATIVE_KIND_SHIFT, PROC_FLAG_NATIVE_PENDING_MASK, PROC_FLAG_NATIVE_PENDING_SHIFT,
-    PROC_FLAG_TRAP_EXIT, PROC_FLAG_WAITING, PendingSpawn, PidSlot, PidSlotDirectory, ProcessLimit,
-    ProcessSlab, SchedulerDoorbell, SchedulerShardDir, SignalEnvelope, SignalFoldResult,
-    SpawnMemOpts, SpawnTarget, alloc_kernel_ref_id, alloc_local_ref_on_owner,
-    enqueue_down_object_tuple, enqueue_down_ref_tuple, enqueue_exit_tuple,
+    DetachedTerm, PendingSpawn, PidSlot, PidSlotDirectory, ProcessLimit, ProcessSlab,
+    SchedulerDoorbell, SchedulerShardDir, SignalEnvelope, SignalFoldResult, SpawnMemOpts,
+    SpawnTarget, alloc_kernel_ref_id, alloc_local_ref_on_owner, enqueue_down_object_tuple,
+    enqueue_down_ref_tuple, enqueue_exit_tuple, enqueue_exit_tuple_ext,
     flush_monitor_down_from_mailbox, fold_signal_into_actor, monitor_node_when_not_alive,
-    pack_alias_ref_id, pack_alias_ref_id_ext, pack_proc_flags, read_local_ref_id,
-    unpack_alias_ref_id,
+    pack_alias_ref_id, pack_alias_ref_id_ext, read_local_ref_id, unpack_alias_ref_id,
 };
 pub use observability::{FlightEvent, FlightKind, FlightRing, IncidentSnapshot, gate_bits};
 pub use substrate::{
@@ -1190,6 +1187,9 @@ pub struct ColdSuspendedState {
     pub seq_token: Option<ActorSeqToken>,
     pub group_leader: Option<RawWord>,
     pub error_handler: Option<u32>,
+    /// Links created with `link/2`'s `priority` option (`ERTS_ML_FLG_PRIO_ML`): a
+    /// trapped exit arriving over one of them becomes a priority message.
+    pub prio_links: Vec<RawWord, OriginAlloc<Processes>>,
     /// What a Rust service asked for when it resumed after a same-pid BEAM apply;
     /// it runs before the service's next mailbox message.
     pub pending_service_step: Option<crate::homes::ServiceTurnStep>,
@@ -1224,6 +1224,7 @@ impl ColdSuspendedState {
                 seq_token: None,
                 group_leader: None,
                 error_handler: None,
+                prio_links: Vec::new_in(OriginAlloc::new()),
                 pending_service_step: None,
             },
             OriginAlloc::new(),
@@ -1791,6 +1792,19 @@ impl Actor {
             }
         }
         (true, auto_demon_target)
+    }
+
+    /// Removes `other` from the priority-link set, returning whether the link to it
+    /// carried `link/2`'s `priority` option.
+    pub fn take_prio_link(&mut self, other: RawWord) -> bool {
+        let Some(cold) = self.exec.cold_suspended.as_mut() else {
+            return false;
+        };
+        let Some(pos) = cold.prio_links.iter().position(|&p| p == other) else {
+            return false;
+        };
+        cold.prio_links.swap_remove(pos);
+        true
     }
 
     pub fn set_exit_term(&mut self, term: DetachedTerm) {

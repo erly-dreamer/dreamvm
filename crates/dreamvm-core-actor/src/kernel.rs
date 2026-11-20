@@ -513,6 +513,16 @@ pub enum SignalEnvelope {
         linked: bool,
         direct_kill: bool,
     },
+    /// `exit_signal/2,3` addressed to a process alias (`send_exit_signal_bif`'s
+    /// `is_internal_ref` arm). The receiver acts only while the alias is active, and
+    /// converts a trapped exit into a priority message only for a priority alias
+    /// with the `priority` option (`handle_exit_signal`, `ERTS_SIG_ALTACT_SIG_X_ALIAS`).
+    AliasExit {
+        from: RawWord,
+        alias_ref: u64,
+        reason: DetachedTerm,
+        priority: bool,
+    },
     SetGroupLeader {
         leader: DetachedTerm,
     },
@@ -2418,6 +2428,44 @@ impl PidSlotDirectory {
         }
     }
 
+    /// Routes an exit signal addressed to the alias `alias_ref` to its owner's slot.
+    /// Returns `false` when the owner slot is dead (OTP drops the signal silently).
+    pub fn send_alias_exit(
+        &self,
+        from: RawWord,
+        alias_ref: u64,
+        reason: DetachedTerm,
+        priority: bool,
+    ) -> bool {
+        let Some((sched, slot_idx, _)) = unpack_alias_ref_id(alias_ref) else {
+            return false;
+        };
+        let Some(shard) = self.shards.get(sched as usize) else {
+            return false;
+        };
+        let Some(slot) = shard.slot_arc(slot_idx) else {
+            return false;
+        };
+        if slot.push_alias_signal(SignalEnvelope::AliasExit {
+            from,
+            alias_ref,
+            reason,
+            priority,
+        }) {
+            shard.notify_slot_dirty(&slot, slot_idx);
+            shard.doorbell.notify();
+            if sched != 0
+                && self.use_real_time.load(Ordering::Relaxed)
+                && let Some(first) = self.shards.first()
+            {
+                first.doorbell.notify();
+            }
+            true
+        } else {
+            false
+        }
+    }
+
     #[inline]
     pub fn slot_for_pid(&self, pid: RawWord) -> Option<Arc<PidSlot>> {
         let (sched, generation, slot_idx) = pid.as_pid()?;
@@ -2513,6 +2561,18 @@ pub fn enqueue_exit_tuple(
     reason_word: RawWord,
     wheel: &mut LocalTimerWheel,
 ) -> bool {
+    enqueue_exit_tuple_ext(actor, from_pid, reason_word, false, wheel)
+}
+
+/// [`enqueue_exit_tuple`] that inserts the `{'EXIT', From, Reason}` message into the
+/// priority section of the mailbox when `priority` is set (`insert_prepared_prio_msg`).
+pub fn enqueue_exit_tuple_ext(
+    actor: &mut Actor,
+    from_pid: RawWord,
+    reason_word: RawWord,
+    priority: bool,
+    wheel: &mut LocalTimerWheel,
+) -> bool {
     let elems = [RawWord::atom(ATOM_EXIT_UPPER), from_pid, reason_word];
     ensure_proc_vec_space(&mut actor.exec.heap.young, actor.exec.heap.young_top, 4);
     let idx = actor.exec.heap.young_top;
@@ -2522,7 +2582,17 @@ pub fn enqueue_exit_tuple(
     actor.hot.young_top = actor.exec.heap.young_top as u32;
     actor.hot.young_limit = actor.exec.heap.young_capacity() as u32;
     let tup = RawWord::direct(TAG_TUPLE, SPACE_YOUNG, idx);
-    actor.exec.mailbox.push_back(tup);
+    if priority {
+        actor.exec.mailbox.push_priority_with_seq(
+            actor.hot.msg_head,
+            &mut actor.hot.prio_save_cursor,
+            &mut actor.hot.save_cursor,
+            tup,
+            None,
+        );
+    } else {
+        actor.exec.mailbox.push_back(tup);
+    }
     actor.wake_on_message(wheel)
 }
 
@@ -2622,6 +2692,27 @@ pub fn flush_monitor_down_from_mailbox(actor: &mut Actor, mon_ref_id: u64) -> bo
         }
     }
     flushed
+}
+
+/// Applies a trappable, non-linked exit signal: a trapping receiver gets
+/// `{'EXIT', From, Reason}`, `normal` is ignored, and any other reason terminates
+/// (`handle_exit_signal`, `erl_proc_sig_queue.c`).
+fn fold_explicit_exit(
+    actor: &mut Actor,
+    from: RawWord,
+    reason: DetachedTerm,
+    priority: bool,
+    wheel: &mut LocalTimerWheel,
+) -> SignalFoldResult {
+    if actor.hot.trap_exit {
+        let reason_word = reason.materialize_into(&mut actor.exec.heap);
+        let woke = enqueue_exit_tuple_ext(actor, from, reason_word, priority, wheel);
+        SignalFoldResult::KeepRunning { woke }
+    } else if reason.as_atom() == Some(ATOM_NORMAL) {
+        SignalFoldResult::KeepRunning { woke: false }
+    } else {
+        SignalFoldResult::Terminate { reason }
+    }
 }
 
 /// Folds one inbound `SignalEnvelope` into `actor` in exact OTP arrival order.
@@ -2753,6 +2844,7 @@ pub fn fold_signal_into_actor(
         }
         SignalEnvelope::Unlink { from, .. } => {
             actor.exec.links.retain(|&p| p != from);
+            actor.take_prio_link(from);
             SignalFoldResult::KeepRunning { woke: false }
         }
         SignalEnvelope::Monitor {
@@ -2821,9 +2913,10 @@ pub fn fold_signal_into_actor(
                     return SignalFoldResult::KeepRunning { woke: false };
                 };
                 actor.exec.links.swap_remove(pos);
+                let priority = actor.take_prio_link(from);
                 if actor.hot.trap_exit {
                     let reason_word = reason.materialize_into(&mut actor.exec.heap);
-                    let woke = enqueue_exit_tuple(actor, from, reason_word, wheel);
+                    let woke = enqueue_exit_tuple_ext(actor, from, reason_word, priority, wheel);
                     return SignalFoldResult::KeepRunning { woke };
                 }
                 if reason.as_atom() == Some(ATOM_NORMAL) {
@@ -2832,16 +2925,32 @@ pub fn fold_signal_into_actor(
                 return SignalFoldResult::Terminate { reason };
             }
 
-            // Explicit `erlang:exit(Pid, Reason)` (`linked == false`, `direct_kill == false`)
-            if actor.hot.trap_exit {
-                let reason_word = reason.materialize_into(&mut actor.exec.heap);
-                let woke = enqueue_exit_tuple(actor, from, reason_word, wheel);
-                SignalFoldResult::KeepRunning { woke }
-            } else if reason.as_atom() == Some(ATOM_NORMAL) && from != actor.hot.pid {
-                SignalFoldResult::KeepRunning { woke: false }
-            } else {
-                SignalFoldResult::Terminate { reason }
+            // Explicit `exit_signal(Pid, Reason)` (`linked == false`, `direct_kill == false`).
+            // `normal` never kills here: `exit/2`'s self-suicide quirk
+            // (`ERTS_SIG_LNK_X_FLAG_NORMAL_KILLS`) is applied synchronously by the BIF.
+            fold_explicit_exit(actor, from, reason, false, wheel)
+        }
+        SignalEnvelope::AliasExit {
+            from,
+            alias_ref,
+            reason,
+            priority,
+        } => {
+            let active = actor
+                .exec
+                .cold_suspended
+                .as_ref()
+                .is_some_and(|c| c.active_aliases.contains(&alias_ref));
+            if !active {
+                return SignalFoldResult::KeepRunning { woke: false };
             }
+            if reason.as_atom() == Some(dir.atom_kill) {
+                return SignalFoldResult::Terminate {
+                    reason: DetachedTerm::immediate(RawWord::atom(dir.atom_killed)),
+                };
+            }
+            let priority = priority && (alias_ref & ALIAS_PRIORITY_FLAG) != 0;
+            fold_explicit_exit(actor, from, reason, priority, wheel)
         }
         SignalEnvelope::SetGroupLeader { leader } => {
             actor.set_group_leader(&leader);

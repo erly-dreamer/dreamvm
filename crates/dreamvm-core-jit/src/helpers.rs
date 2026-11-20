@@ -1549,7 +1549,14 @@ pub extern "C" fn rt_exec_complex(
                 if peeked.is_none()
                     && let Some(kc) = kctx
                 {
-                    flush_self_turn_signals(env, kc);
+                    if let Some(reason) = flush_self_turn_signals(env, kc, true) {
+                        kc.terminate_self = Some(reason);
+                        *env.pc = pc as u32;
+                        *env.reductions_left = reds;
+                        return Err(TurnOutcome::fault(
+                            dreamvm_core_code::FAULT_UNCAUGHT_EXCEPTION,
+                        ));
+                    }
                     peeked = env.mailbox.peek_at_cursor(*env.msg_head, env.save_cursor);
                 }
                 if let Some(msg) = peeked {

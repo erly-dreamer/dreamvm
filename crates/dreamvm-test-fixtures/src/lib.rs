@@ -386,6 +386,10 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     // returns but before the child's first slot survives task activation, keeps
     // the child off the run queue, and clears only on `resume_process/1`.
     "pending_spawn_suspend",
+    // `exit_signal/2,3`, `exit/3`, and `link/2`: self-sent signals handled at the
+    // next receive, priority aliases and links, procs trace order, and badopt
+    // error shapes. Source: sources/process_exit_signal_options.erl.
+    "process_exit_signal_options",
     // `max_heap_size` charges an on-heap mailbox the way OTP does: queued words
     // count once in young usage, and the check adds the prospective new heap
     // block on top, so a parked receiver dies once roughly twice its queued
