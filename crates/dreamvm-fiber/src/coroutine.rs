@@ -32,7 +32,7 @@ use dreamvm_core_bif::nif_rustler_bridge::DetachedTermSlab;
 use dreamvm_core_heap::cold_resources::SharedColdResourceTable;
 use dreamvm_core_word::{AtomTable, NodeIdentityTable, RawWord};
 use dreamvm_resources::core_resource::CoreResourceOwner;
-use erly_symbols::{Atom, Pid as ErlPid, Ref as ErlRef};
+use erly_symbols::{Atom, Ref as ErlRef};
 
 use crate::channel::{self, FiberDesire, FiberResume};
 use crate::handle::{Fiber, FiberDest, FiberSendError};
@@ -109,8 +109,6 @@ fn recycle_stack(stack_bytes: usize, stack: DefaultStack) {
 pub struct FiberHostContext {
     /// Immediate `RawWord` PID of this fiber actor.
     pub raw_pid: RawWord,
-    /// Canonical `erly_symbols::Pid` of this fiber actor.
-    pub self_pid: ErlPid,
     /// Process-bound `CoreResourceOwner` capability.
     pub resource_owner: CoreResourceOwner,
     /// VM atom table.
@@ -121,18 +119,27 @@ pub struct FiberHostContext {
     pub nodes: Arc<NodeIdentityTable>,
     /// Local node atom.
     pub local_node: Atom,
-    /// Local node creation number.
-    pub creation: u32,
+    /// The local node's live creation; it changes when the node registers
+    /// with EPMD, so every pid, port and reference reads it at use.
+    pub creation: Arc<std::sync::atomic::AtomicU32>,
     /// Whether the `.beam` execution engine is enabled on this VM.
     pub beam_enabled: bool,
     /// Optional host timer provider (`send_after`, `start_timer`, `read_timer`, `cancel_timer`).
     pub timers: Option<Arc<dyn FiberTimerProvider>>,
 }
 
+impl FiberHostContext {
+    /// The local node's creation now.
+    #[must_use]
+    pub fn creation(&self) -> u32 {
+        self.creation.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
 impl std::fmt::Debug for FiberHostContext {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("FiberHostContext")
-            .field("self_pid", &self.self_pid)
+            .field("raw_pid", &self.raw_pid)
             .field("local_node", &self.local_node)
             .field("beam_enabled", &self.beam_enabled)
             .finish_non_exhaustive()

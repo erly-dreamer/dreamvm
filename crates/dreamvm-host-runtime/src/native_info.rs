@@ -39,7 +39,6 @@ const fn kind_type(kind: NativeKind) -> &'static str {
         NativeKind::RustService => "gen_server",
         NativeKind::RustFiber => "fiber",
         NativeKind::RustThread => "thread",
-        NativeKind::RustScoped => "scoped",
     }
 }
 

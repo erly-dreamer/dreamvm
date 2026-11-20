@@ -110,3 +110,69 @@ fn installed_subsystem_hooks_see_process_exits_and_install_once() {
     );
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
+
+/// Each home's own pid after the VM adopts its EPMD creation, and that pid
+/// after a round trip through an echo, carry the adopted creation, including
+/// for a fiber that started before the change. The echo is addressed by name:
+/// a `Pid` value taken before the change names the previous incarnation.
+#[test]
+fn every_home_reads_the_adopted_creation_live() {
+    use dreamvm_host_runtime::{Delivery, atom};
+    use erly_symbols::Pid;
+    use std::sync::mpsc;
+
+    let vm = Vm::start_blocking(VmConfig::new().named_node("live@127.0.0.1")).expect("VM boots");
+    let node = vm.node();
+    let _echo = node
+        .spawn_process_blocking(
+            ProcessSpec::thread(|mut ctx| {
+                ctx.ready();
+                while let Some(delivery) = ctx.recv::<(Pid, Pid)>() {
+                    if let Delivery::Info((reply_to, pid)) = delivery {
+                        let _ = ctx.send(reply_to, pid);
+                    }
+                }
+                Ok(())
+            })
+            .named("echo"),
+        )
+        .expect("echo");
+    let (tx, rx) = mpsc::channel();
+
+    let fiber_tx = tx.clone();
+    let fiber = node
+        .spawn_process_blocking(ProcessSpec::fiber(move |fiber| {
+            let _ = fiber.recv::<OwnedTerm>();
+            let me = fiber.self_pid();
+            fiber.send("echo", (me.clone(), me.clone())).expect("send");
+            let echoed = match fiber.recv::<Pid>() {
+                Delivery::Info(pid) => Some(pid),
+                _ => None,
+            };
+            let _ = fiber_tx.send(("fiber", me, echoed));
+            Ok(())
+        }))
+        .expect("fiber");
+
+    vm.core().adopt_creation(0x0bad_cafe);
+    fiber.send_blocking(atom("go")).expect("wake the fiber");
+    node.spawn_process_blocking(ProcessSpec::thread(move |mut ctx| {
+        ctx.ready();
+        let me = ctx.self_pid();
+        ctx.send("echo", (me.clone(), me.clone())).expect("send");
+        let echoed = match ctx.recv::<Pid>() {
+            Some(Delivery::Info(pid)) => Some(pid),
+            _ => None,
+        };
+        let _ = tx.send(("thread", me, echoed));
+        Ok(())
+    }))
+    .expect("thread");
+
+    for _ in 0..2 {
+        let (home, me, echoed) = rx.recv_timeout(TIMEOUT).expect("home reports");
+        assert_eq!(me.creation(), 0x0bad_cafe, "{home} self_pid");
+        assert_eq!(echoed.as_ref(), Some(&me), "{home} pid round trip");
+    }
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+}

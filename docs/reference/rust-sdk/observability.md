@@ -183,7 +183,7 @@ The fields are:
 
 | Field | Meaning |
 | --- | --- |
-| `type` | The registered native process type. A native process that was not started by type name reports its home: `async` (async task or future), `gen_server` (typed or raw service), `fiber`, `thread` or `scoped`. |
+| `type` | The registered native process type. A native process that was not started by type name reports its home: `async` (async task, future, or `Node::with_process` body), `gen_server` (typed or raw service), `fiber` or `thread`. |
 | `home` | `scheduler` for fibers; `host_runtime` for the other native homes. |
 | `crate` | The DREAM tier crate and version, or `unknown` when the type is not recognized. This is not the application crate that defined the service. |
 | `rust_memory` | `unknown`; DREAM does not attribute system-heap memory to individual processes yet. |

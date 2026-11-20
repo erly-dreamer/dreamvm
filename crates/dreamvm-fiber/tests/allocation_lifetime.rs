@@ -15,7 +15,7 @@ use dreamvm_fiber::{
 };
 use dreamvm_nif::core_codec::encode_to_detached_slab;
 use dreamvm_resources::core_resource::{CorePid, CoreResourceOwnerRegistry};
-use erly_symbols::{Atom, Pid as ErlPid};
+use erly_symbols::Atom;
 
 #[global_allocator]
 static GLOBAL: Allocator<std::alloc::System> = Allocator::system();
@@ -29,13 +29,12 @@ fn make_host_ctx() -> (FiberHostContext, Arc<CoreResourceOwnerRegistry>) {
     let local_node = Atom::known("nonode@nohost");
     let ctx = FiberHostContext {
         raw_pid: cpid.raw(),
-        self_pid: ErlPid::new(local_node.clone(), 1, 0, 1),
         resource_owner: owners.owner_for(cpid),
         atoms,
         resources,
         nodes,
         local_node,
-        creation: 1,
+        creation: Arc::new(std::sync::atomic::AtomicU32::new(0)),
         beam_enabled: false,
         timers: None,
     };

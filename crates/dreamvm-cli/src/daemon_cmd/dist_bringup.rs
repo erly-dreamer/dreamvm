@@ -9,12 +9,13 @@
 //! on the Tokio runtime while the `net_sup` process that asked waits for the answer.
 
 use std::net::SocketAddr;
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 use std::time::Duration;
 
 use dreamvm_config::{DistTlsVerify, NodeNameMode, VmConfig};
 use dreamvm_core_actor::PidSlotDirectory;
-use dreamvm_core_code::{CLOSURE_FLAG_HAS_MOD_ID, CodeServer};
+use dreamvm_core_code::CLOSURE_FLAG_HAS_MOD_ID;
+use dreamvm_core_exec::CodeServerView;
 use dreamvm_core_heap::etf_wire::{LocalFunWireMeta, SharedLocalFunResolver};
 use dreamvm_core_word::{AtomTable, NodeIdentityTable};
 use dreamvm_node::core_node::{
@@ -33,7 +34,7 @@ pub(crate) struct DistBringup {
     atoms: Arc<AtomTable>,
     nodes: Arc<NodeIdentityTable>,
     dir: Arc<PidSlotDirectory>,
-    code_servers: Arc<RwLock<Arc<CodeServer>>>,
+    code_server: CodeServerView,
 }
 
 /// The per-start choices: the boot flags, or the completed `net_kernel` options.
@@ -98,7 +99,7 @@ impl DistBringup {
         atoms: Arc<AtomTable>,
         nodes: Arc<NodeIdentityTable>,
         dir: Arc<PidSlotDirectory>,
-        code_servers: Arc<RwLock<Arc<CodeServer>>>,
+        code_server: CodeServerView,
     ) -> Self {
         Self {
             config,
@@ -107,7 +108,7 @@ impl DistBringup {
             atoms,
             nodes,
             dir,
-            code_servers,
+            code_server,
         }
     }
 
@@ -234,11 +235,11 @@ impl DistBringup {
     /// and, since OTP 27, the sending node's `init` process as creator
     /// (`erts/emulator/beam/external.c:3974`).
     fn local_fun_resolver(&self) -> SharedLocalFunResolver {
-        let code_servers = Arc::clone(&self.code_servers);
+        let code_server_view = self.code_server.clone();
         let dir = Arc::clone(&self.dir);
         let init_atom = self.atoms.intern("init");
         Arc::new(move |flags: u8, packed: u64| {
-            let code_server = Arc::clone(&code_servers.read().unwrap_or_else(|e| e.into_inner()));
+            let code_server = code_server_view.current();
             let lam_idx = (packed >> 32) as usize;
             let module = if (flags & CLOSURE_FLAG_HAS_MOD_ID) != 0 {
                 code_server.get_by_id(packed as u32)?
@@ -260,13 +261,12 @@ impl DistBringup {
 
     /// The process `erlang:system_logger/1` names: the registered `logger` by default.
     fn system_logger(&self) -> dreamvm_node::core_node::SystemLoggerFn {
-        let code_servers = Arc::clone(&self.code_servers);
+        let code_server = self.code_server.clone();
         let dir = Arc::clone(&self.dir);
         let logger_atom = self.atoms.intern("logger");
         Arc::new(move || {
-            let configured = code_servers
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
+            let configured = code_server
+                .current()
                 .system_logger
                 .load(std::sync::atomic::Ordering::Acquire);
             match dreamvm_core_word::RawWord(configured) {
