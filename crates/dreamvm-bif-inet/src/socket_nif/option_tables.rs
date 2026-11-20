@@ -700,3 +700,87 @@ pub(crate) fn supported_option_names(level: &str) -> Vec<&'static str> {
     names.sort_unstable();
     names
 }
+
+/// OTP's `mtu_discover` names and their `IPV6_PMTUDISC_*` values.
+pub(crate) const IPV6_MTU_DISCOVER_MODES: &[(&str, i32)] = &[
+    ("want", libc::IPV6_PMTUDISC_WANT),
+    ("dont", libc::IPV6_PMTUDISC_DONT),
+    ("do", libc::IPV6_PMTUDISC_DO),
+    ("probe", libc::IPV6_PMTUDISC_PROBE),
+];
+
+/// OTP's `mtu_discover` names and their `IP_PMTUDISC_*` values.
+///
+/// OTP: `decode_ip_pmtudisc` / `encode_ip_pmtudisc` in `prim_socket_nif.c`.
+/// The IPv4 and IPv6 constants happen to share their numeric values on Linux,
+/// but they are distinct option namespaces, so each level names its own.
+pub(crate) const IP_MTU_DISCOVER_MODES: &[(&str, i32)] = &[
+    ("want", libc::IP_PMTUDISC_WANT),
+    ("dont", libc::IP_PMTUDISC_DONT),
+    ("do", libc::IP_PMTUDISC_DO),
+    ("probe", libc::IP_PMTUDISC_PROBE),
+];
+
+pub(crate) const IP_TOS_DSCP_CODES: &[(&str, i32)] = &[
+    ("cs0", 0),
+    ("le", 1),
+    ("cs1", 8),
+    ("af11", 10),
+    ("af12", 12),
+    ("af13", 14),
+    ("cs2", 16),
+    ("af21", 18),
+    ("af22", 20),
+    ("af23", 22),
+    ("cs3", 24),
+    ("af31", 26),
+    ("af32", 28),
+    ("af33", 30),
+    ("cs4", 32),
+    ("af41", 34),
+    ("af42", 36),
+    ("af43", 38),
+    ("cs5", 40),
+    ("voice_admit", 44),
+    ("nqb", 45),
+    ("ef", 46),
+    ("cs6", 48),
+    ("cs7", 56),
+];
+
+pub(crate) const IP_TOS_LEGACY_CODES: &[(&str, i32)] = &[
+    ("default", 0),
+    ("mincost", 1),
+    ("reliability", 2),
+    ("throughput", 4),
+    ("lowdelay", 8),
+];
+
+// OTP aliases these constants to DSCP CS values, while applying a five-bit
+// precedence shift. Preserve that observable mapping rather than normalizing
+// the names to three-bit ordinals (prim_socket_nif.c::decode_iptos_tos_value).
+pub(crate) const IP_TOS_PRECEDENCE_CODES: &[(&str, i32)] = &[
+    ("routine", 0),
+    ("priority", 8),
+    ("immediate", 16),
+    ("flash", 24),
+    ("flashoverride", 32),
+    ("critical_ecp", 40),
+    ("internetcontrol", 48),
+    ("netcontrol", 56),
+];
+
+pub(crate) fn ip_tos_code(codes: &[(&str, i32)], name: &str) -> Option<i32> {
+    codes
+        .iter()
+        .find_map(|(candidate, value)| (*candidate == name).then_some(*value))
+}
+
+pub(crate) fn ip_tos_name(
+    codes: &'static [(&'static str, i32)],
+    value: i32,
+) -> Option<&'static str> {
+    codes
+        .iter()
+        .find_map(|(name, candidate)| (*candidate == value).then_some(*name))
+}

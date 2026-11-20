@@ -2146,6 +2146,8 @@ fn install_socket_notification_sink(
     atoms: &Arc<AtomTable>,
     shared_lits: &Arc<[RawWord]>,
 ) {
+    let dir_live = Arc::clone(dir);
+    socket_registry.set_process_liveness(Some(Arc::new(move |pid| dir_live.is_alive(pid))));
     let dir_sink = Arc::clone(dir);
     let atoms_sink = Arc::clone(atoms);
     let lits_sink = Arc::clone(shared_lits);
