@@ -7,7 +7,7 @@
 //! Key invariants:
 //! - `#![forbid(unsafe_code)]`, zero `Box<dyn Future>`, zero Tokio runtime dependency.
 //! - Generational `IMM_PORT_TAG` (`0x19`) local port encoding:
-//!   `(sched_home: 10, gen: 14, local_id: 32)` with ABA-safe non-zero `14`-bit slot generation.
+//!   `(gen: 14, local_id: 32)` with ABA-safe non-zero `14`-bit slot generation.
 //! - Explicit `SystemLimit` caps (`MAX_PORTS`, `MAX_PORT_BUFFER_BYTES`) checked before allocation.
 //! - Synchronous fast-path `port_command` completes inline (`0` trap, `0` future, immediate
 //!   `{inet_reply, Port, ok}` delivery) when `pending_output_bytes == 0` and `try_write_now`
@@ -26,8 +26,7 @@ use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuar
 use dreamvm_core_heap::region::alloc_tracked_bin_box;
 use dreamvm_core_heap::{OriginAlloc, Processes, RegionOwner};
 use dreamvm_core_word::{
-    ATOM_ERROR, ATOM_NORMAL, ATOM_OK, IMM_BYTE_MASK, IMM_PORT_TAG, RawWord, SPACE_DETACHED,
-    TAG_BOXED, TAG_TUPLE,
+    ATOM_ERROR, ATOM_NORMAL, ATOM_OK, RawWord, SPACE_DETACHED, TAG_BOXED, TAG_TUPLE,
 };
 
 use crate::Actor;
@@ -80,28 +79,22 @@ fn write_rw<T>(rw: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
     }
 }
 
-/// Packs `(sched_home: 10, gen: 14, local_id: 32)` into a `64`-bit `RawWord` with
-/// `IMM_PORT_TAG = 0x19`.
+/// Packs `(gen: 14, local_id: 32)` into a `64`-bit `RawWord` with `IMM_PORT_TAG = 0x19`.
+///
+/// A port word names a slot, not a scheduler: the home scheduler is slot state, so a
+/// port decoded from the wire (whose number carries only the id and generation, as
+/// in OTP) is the same word as the one that was encoded.
 #[inline(always)]
-pub const fn pack_local_port(sched_home: u16, generation: u16, local_id: u32) -> RawWord {
-    RawWord(
-        (((sched_home as u64) & 0x3FF) << 54)
-            | (((generation as u64) & 0x3FFF) << 40)
-            | ((local_id as u64) << 8)
-            | IMM_PORT_TAG,
-    )
+pub const fn pack_local_port(generation: u16, local_id: u32) -> RawWord {
+    RawWord::port(local_id, generation)
 }
 
-/// Unpacks `(sched_home: u16, generation: u16, local_id: u32)` from an `IMM_PORT_TAG` `RawWord`.
+/// Unpacks `(gen: u16, local_id: u32)` from an `IMM_PORT_TAG` `RawWord`.
 #[inline(always)]
-pub const fn unpack_local_port(word: RawWord) -> Option<(u16, u16, u32)> {
-    if (word.0 & IMM_BYTE_MASK) == IMM_PORT_TAG {
-        let local_id = ((word.0 >> 8) & 0xFFFF_FFFF) as u32;
-        let generation = ((word.0 >> 40) & 0x3FFF) as u16;
-        let sched_home = ((word.0 >> 54) & 0x3FF) as u16;
-        Some((sched_home, generation, local_id))
-    } else {
-        None
+pub const fn unpack_local_port(word: RawWord) -> Option<(u16, u32)> {
+    match word.as_port() {
+        Some((local_id, generation)) => Some((generation, local_id)),
+        None => None,
     }
 }
 
@@ -1250,21 +1243,17 @@ impl PortTable {
         for slot in slots {
             let inner = lock_mutex(&slot.inner);
             if inner.alive {
-                out.push(pack_local_port(
-                    inner.sched_home,
-                    inner.generation,
-                    inner.local_id,
-                ));
+                out.push(pack_local_port(inner.generation, inner.local_id));
             }
         }
         out
     }
 
     pub fn port_driver_name(&self, port: RawWord) -> Option<&'static str> {
-        let (sched_home, generation, local_id) = unpack_local_port(port)?;
+        let (generation, local_id) = unpack_local_port(port)?;
         let slot = self.slot_arc(local_id)?;
         let inner = lock_mutex(&slot.inner);
-        if !inner.alive || inner.sched_home != sched_home || inner.generation != generation {
+        if !inner.alive || inner.generation != generation {
             return None;
         }
         inner.driver.as_ref().map(|d| d.driver_name())
@@ -1278,7 +1267,7 @@ impl PortTable {
     /// Lock-free `16 B` `(rax, rdx)` register-returned port probe (`0` `sret`, `0` bounds panic).
     #[inline(never)]
     pub fn lookup_probe(&self, port: RawWord) -> PortProbeResult {
-        let Some((sched_home, generation, local_id)) = unpack_local_port(port) else {
+        let Some((generation, local_id)) = unpack_local_port(port) else {
             return PortProbeResult::NOT_FOUND;
         };
         let slot = {
@@ -1292,9 +1281,8 @@ impl PortTable {
         if (meta >> 63) == 0 {
             return PortProbeResult::NOT_FOUND;
         }
-        let slot_home = ((meta >> 52) & 0x3FF) as u16;
         let slot_gen = ((meta >> 38) & 0x3FFF) as u16;
-        if slot_home != (sched_home & SCHED_MASK) || slot_gen != (generation & GEN_MASK) {
+        if slot_gen != (generation & GEN_MASK) {
             return PortProbeResult::NOT_FOUND;
         }
         let owner = slot.probe_owner.load(Ordering::Acquire);
@@ -1313,14 +1301,14 @@ impl PortTable {
         data: &[u8],
         flags: u32,
     ) -> PortSyncProbeResult {
-        let Some((sched_home, generation, local_id)) = unpack_local_port(port) else {
+        let Some((generation, local_id)) = unpack_local_port(port) else {
             return PortSyncProbeResult::pack(4, 0, 0);
         };
         let Some(slot) = self.slot_arc(local_id) else {
             return PortSyncProbeResult::pack(4, 0, 0);
         };
         let mut inner = lock_mutex(&slot.inner);
-        if !inner.alive || inner.sched_home != sched_home || inner.generation != generation {
+        if !inner.alive || inner.generation != generation {
             return PortSyncProbeResult::pack(4, 0, 0);
         }
         if inner.pending_output_bytes.saturating_add(data.len()) > self.max_buffer_bytes {
@@ -1436,7 +1424,7 @@ impl PortTable {
             }
         };
 
-        let port = pack_local_port(sched_home, generation, local_id);
+        let port = pack_local_port(generation, local_id);
         {
             let mut inner = lock_mutex(&slot_arc.inner);
             inner.alive = true;
@@ -1479,16 +1467,17 @@ impl PortTable {
         reason_atom: u32,
         host: &dyn IoTrapHost,
     ) -> Result<(), PortError> {
-        let Some((sched_home, generation, local_id)) = unpack_local_port(port) else {
+        let Some((generation, local_id)) = unpack_local_port(port) else {
             return Err(PortError::BadArg);
         };
         let Some(slot) = self.slot_arc(local_id) else {
             return Err(PortError::BadArg);
         };
 
-        let (next_gen, links, monitors, waiters, driver, ticket, owner_pid) = {
+        let (next_gen, links, monitors, waiters, driver, ticket, owner_pid, sched_home) = {
             let mut inner = lock_mutex(&slot.inner);
-            if !inner.alive || inner.sched_home != sched_home || inner.generation != generation {
+            let sched_home = inner.sched_home;
+            if !inner.alive || inner.generation != generation {
                 return Err(PortError::BadArg);
             }
             inner.alive = false;
@@ -1507,7 +1496,7 @@ impl PortTable {
             let owner_pid = RawWord(inner.connected_owner);
             slot.sync_probe(&inner);
             (
-                next_gen, links, monitors, waiters, driver, ticket, owner_pid,
+                next_gen, links, monitors, waiters, driver, ticket, owner_pid, sched_home,
             )
         };
 
@@ -1542,16 +1531,17 @@ impl PortTable {
         atom_closed: u32,
         host: &dyn IoTrapHost,
     ) -> Result<(), PortError> {
-        let Some((sched_home, generation, local_id)) = unpack_local_port(port) else {
+        let Some((generation, local_id)) = unpack_local_port(port) else {
             return Err(PortError::BadArg);
         };
         let Some(slot) = self.slot_arc(local_id) else {
             return Err(PortError::BadArg);
         };
 
-        let (next_gen, links, monitors, waiters, driver, ticket, owner_pid) = {
+        let (next_gen, links, monitors, waiters, driver, ticket, owner_pid, sched_home) = {
             let mut inner = lock_mutex(&slot.inner);
-            if !inner.alive || inner.sched_home != sched_home || inner.generation != generation {
+            let sched_home = inner.sched_home;
+            if !inner.alive || inner.generation != generation {
                 return Err(PortError::BadArg);
             }
             if inner.connected_owner != caller_pid.0 {
@@ -1573,7 +1563,7 @@ impl PortTable {
             let owner_pid = RawWord(inner.connected_owner);
             slot.sync_probe(&inner);
             (
-                next_gen, links, monitors, waiters, driver, ticket, owner_pid,
+                next_gen, links, monitors, waiters, driver, ticket, owner_pid, sched_home,
             )
         };
 
@@ -1629,7 +1619,7 @@ impl PortTable {
                 if !is_owner && reason_atom == ATOM_NORMAL {
                     continue;
                 }
-                let port = pack_local_port(inner.sched_home, inner.generation, inner.local_id);
+                let port = pack_local_port(inner.generation, inner.local_id);
                 let sched_home = inner.sched_home;
                 let local_id = inner.local_id;
                 inner.alive = false;
@@ -1703,7 +1693,7 @@ impl PortTable {
         flags: u32,
         host: &dyn IoTrapHost,
     ) -> Result<PortCmdResult, PortError> {
-        let Some((sched_home, generation, local_id)) = unpack_local_port(port) else {
+        let Some((generation, local_id)) = unpack_local_port(port) else {
             return Err(PortError::BadArg);
         };
         let Some(slot) = self.slot_arc(local_id) else {
@@ -1715,7 +1705,8 @@ impl PortTable {
         let mut send_sync_inet_reply = false;
         let outcome = {
             let mut inner = lock_mutex(&slot.inner);
-            if !inner.alive || inner.sched_home != sched_home || inner.generation != generation {
+            let sched_home = inner.sched_home;
+            if !inner.alive || inner.generation != generation {
                 return Err(PortError::BadArg);
             }
             if inner.pending_output_bytes.saturating_add(data.len()) > self.max_buffer_bytes {
@@ -1942,7 +1933,7 @@ impl PortTable {
     /// resuming FIFO `busy_waiters` once `pending_output_bytes == 0 || pending_output_bytes < low_watermark`,
     /// and waking **only** the owner's `sched_home` doorbell upon trap completion.
     pub fn on_io_writable(&self, port: RawWord, host: &dyn IoTrapHost) -> Result<usize, PortError> {
-        let Some((sched_home, generation, local_id)) = unpack_local_port(port) else {
+        let Some((generation, local_id)) = unpack_local_port(port) else {
             return Err(PortError::BadArg);
         };
         let Some(slot) = self.slot_arc(local_id) else {
@@ -1957,7 +1948,8 @@ impl PortTable {
 
         {
             let mut inner = lock_mutex(&slot.inner);
-            if !inner.alive || inner.sched_home != sched_home || inner.generation != generation {
+            let sched_home = inner.sched_home;
+            if !inner.alive || inner.generation != generation {
                 return Err(PortError::BadArg);
             }
             while let (Some(front), Some(drv)) =
@@ -2047,7 +2039,7 @@ impl PortTable {
         new_owner_pid: RawWord,
         host: &dyn IoTrapHost,
     ) -> Result<(), PortError> {
-        let Some((sched_home, generation, local_id)) = unpack_local_port(port) else {
+        let Some((generation, local_id)) = unpack_local_port(port) else {
             return Err(PortError::BadArg);
         };
         let Some((new_owner_home, _, _)) = new_owner_pid.as_pid() else {
@@ -2059,7 +2051,7 @@ impl PortTable {
 
         let (newly_linked, staged_packets, format, had_active) = {
             let mut inner = lock_mutex(&slot.inner);
-            if !inner.alive || inner.sched_home != sched_home || inner.generation != generation {
+            if !inner.alive || inner.generation != generation {
                 return Err(PortError::BadArg);
             }
             if inner.connected_owner != caller_pid.0 {
@@ -2102,7 +2094,7 @@ impl PortTable {
         atom_connected: u32,
         host: &dyn IoTrapHost,
     ) -> Result<(), PortError> {
-        let Some((sched_home, generation, local_id)) = unpack_local_port(port) else {
+        let Some((generation, local_id)) = unpack_local_port(port) else {
             return Err(PortError::BadArg);
         };
         let Some((new_owner_home, _, _)) = new_owner_pid.as_pid() else {
@@ -2114,7 +2106,7 @@ impl PortTable {
 
         let (staged_packets, format, had_active) = {
             let mut inner = lock_mutex(&slot.inner);
-            if !inner.alive || inner.sched_home != sched_home || inner.generation != generation {
+            if !inner.alive || inner.generation != generation {
                 return Err(PortError::BadArg);
             }
             if inner.connected_owner != caller_pid.0 {
@@ -2146,7 +2138,7 @@ impl PortTable {
         mode: ActiveMode,
         host: &dyn IoTrapHost,
     ) -> Result<(), PortError> {
-        let Some((sched_home, generation, local_id)) = unpack_local_port(port) else {
+        let Some((generation, local_id)) = unpack_local_port(port) else {
             return Err(PortError::BadArg);
         };
         let Some(slot) = self.slot_arc(local_id) else {
@@ -2155,7 +2147,8 @@ impl PortTable {
 
         let (owner_pid, owner_home, had_buffered, staged_packets, format) = {
             let mut inner = lock_mutex(&slot.inner);
-            if !inner.alive || inner.sched_home != sched_home || inner.generation != generation {
+            let sched_home = inner.sched_home;
+            if !inner.alive || inner.generation != generation {
                 return Err(PortError::BadArg);
             }
             if inner.connected_owner != caller_pid.0 {
@@ -2189,7 +2182,7 @@ impl PortTable {
         data: &[u8],
         host: &dyn IoTrapHost,
     ) -> Result<(), PortError> {
-        let Some((sched_home, generation, local_id)) = unpack_local_port(port) else {
+        let Some((generation, local_id)) = unpack_local_port(port) else {
             return Err(PortError::BadArg);
         };
         let Some(slot) = self.slot_arc(local_id) else {
@@ -2198,7 +2191,7 @@ impl PortTable {
 
         let (owner_pid, format, prior_packets, send_direct) = {
             let mut inner = lock_mutex(&slot.inner);
-            if !inner.alive || inner.sched_home != sched_home || inner.generation != generation {
+            if !inner.alive || inner.generation != generation {
                 return Err(PortError::BadArg);
             }
             if inner.inbound_bytes.saturating_add(data.len()) > self.max_buffer_bytes {
@@ -2293,14 +2286,14 @@ impl PortTable {
         port: RawWord,
         caller_pid: RawWord,
     ) -> Result<Option<Vec<u8>>, PortError> {
-        let Some((sched_home, generation, local_id)) = unpack_local_port(port) else {
+        let Some((generation, local_id)) = unpack_local_port(port) else {
             return Err(PortError::BadArg);
         };
         let Some(slot) = self.slot_arc(local_id) else {
             return Err(PortError::BadArg);
         };
         let mut inner = lock_mutex(&slot.inner);
-        if !inner.alive || inner.sched_home != sched_home || inner.generation != generation {
+        if !inner.alive || inner.generation != generation {
             return Err(PortError::BadArg);
         }
         if inner.connected_owner != caller_pid.0 {
@@ -2322,7 +2315,7 @@ impl PortTable {
         pid: RawWord,
         host: &dyn IoTrapHost,
     ) -> Result<(), PortError> {
-        let Some((sched_home, generation, local_id)) = unpack_local_port(port) else {
+        let Some((generation, local_id)) = unpack_local_port(port) else {
             return Err(PortError::BadArg);
         };
         if pid.as_pid().is_none() {
@@ -2335,7 +2328,7 @@ impl PortTable {
         };
         {
             let mut inner = lock_mutex(&slot.inner);
-            if !inner.alive || inner.sched_home != sched_home || inner.generation != generation {
+            if !inner.alive || inner.generation != generation {
                 drop(inner);
                 host.deliver_port_link(pid, port);
                 host.deliver_port_exit(pid, port, self.atom_noproc);
@@ -2356,7 +2349,7 @@ impl PortTable {
         pid: RawWord,
         host: &dyn IoTrapHost,
     ) -> Result<(), PortError> {
-        let Some((sched_home, generation, local_id)) = unpack_local_port(port) else {
+        let Some((generation, local_id)) = unpack_local_port(port) else {
             return Err(PortError::BadArg);
         };
         if pid.as_pid().is_none() {
@@ -2364,7 +2357,7 @@ impl PortTable {
         }
         if let Some(slot) = self.slot_arc(local_id) {
             let mut inner = lock_mutex(&slot.inner);
-            if inner.alive && inner.sched_home == sched_home && inner.generation == generation {
+            if inner.alive && inner.generation == generation {
                 inner.links.retain(|&p| p != pid.0);
             }
         }
@@ -2381,7 +2374,7 @@ impl PortTable {
         mon_ref_id: u64,
         host: &dyn IoTrapHost,
     ) -> bool {
-        let Some((sched_home, generation, local_id)) = unpack_local_port(port) else {
+        let Some((generation, local_id)) = unpack_local_port(port) else {
             host.deliver_port_down(watcher_pid, mon_ref_id, port, self.atom_noproc);
             return false;
         };
@@ -2391,7 +2384,7 @@ impl PortTable {
         };
         {
             let mut inner = lock_mutex(&slot.inner);
-            if !inner.alive || inner.sched_home != sched_home || inner.generation != generation {
+            if !inner.alive || inner.generation != generation {
                 drop(inner);
                 host.deliver_port_down(watcher_pid, mon_ref_id, port, self.atom_noproc);
                 return false;
@@ -2417,14 +2410,14 @@ impl PortTable {
     }
 
     pub fn demonitor_port(&self, port: RawWord, watcher_pid: RawWord, mon_ref_id: u64) -> bool {
-        let Some((sched_home, generation, local_id)) = unpack_local_port(port) else {
+        let Some((generation, local_id)) = unpack_local_port(port) else {
             return false;
         };
         let Some(slot) = self.slot_arc(local_id) else {
             return false;
         };
         let mut inner = lock_mutex(&slot.inner);
-        if !inner.alive || inner.sched_home != sched_home || inner.generation != generation {
+        if !inner.alive || inner.generation != generation {
             return false;
         }
         let before = inner.monitors.len();
@@ -2456,10 +2449,10 @@ impl PortTable {
     }
 
     pub fn port_info(&self, port: RawWord) -> Option<PortInfo> {
-        let (sched_home, generation, local_id) = unpack_local_port(port)?;
+        let (generation, local_id) = unpack_local_port(port)?;
         let slot = self.slot_arc(local_id)?;
         let inner = lock_mutex(&slot.inner);
-        if !inner.alive || inner.sched_home != sched_home || inner.generation != generation {
+        if !inner.alive || inner.generation != generation {
             return None;
         }
         Some(PortInfo {
@@ -2484,7 +2477,7 @@ impl PortTable {
     }
 
     pub fn port_control(&self, port: RawWord, cmd: u32, data: &[u8]) -> Result<Vec<u8>, PortError> {
-        let Some((sched_home, generation, local_id)) = unpack_local_port(port) else {
+        let Some((generation, local_id)) = unpack_local_port(port) else {
             return Err(PortError::BadArg);
         };
         let Some(slot) = self.slot_arc(local_id) else {
@@ -2492,7 +2485,7 @@ impl PortTable {
         };
         let drv = {
             let inner = lock_mutex(&slot.inner);
-            if !inner.alive || inner.sched_home != sched_home || inner.generation != generation {
+            if !inner.alive || inner.generation != generation {
                 return Err(PortError::BadArg);
             }
             let Some(drv) = inner.driver.as_ref().map(Arc::clone) else {
@@ -2505,7 +2498,7 @@ impl PortTable {
 
     /// Whether `port_control/3` on `port` answers a binary instead of a byte list.
     pub fn port_control_returns_binary(&self, port: RawWord) -> bool {
-        let Some((sched_home, generation, local_id)) = unpack_local_port(port) else {
+        let Some((generation, local_id)) = unpack_local_port(port) else {
             return false;
         };
         let Some(slot) = self.slot_arc(local_id) else {
@@ -2513,7 +2506,6 @@ impl PortTable {
         };
         let inner = lock_mutex(&slot.inner);
         inner.alive
-            && inner.sched_home == sched_home
             && inner.generation == generation
             && inner
                 .driver
@@ -2522,7 +2514,7 @@ impl PortTable {
     }
 
     pub fn port_call(&self, port: RawWord, cmd: u32, data: &[u8]) -> Result<Vec<u8>, PortError> {
-        let Some((sched_home, generation, local_id)) = unpack_local_port(port) else {
+        let Some((generation, local_id)) = unpack_local_port(port) else {
             return Err(PortError::BadArg);
         };
         let Some(slot) = self.slot_arc(local_id) else {
@@ -2530,7 +2522,7 @@ impl PortTable {
         };
         let drv = {
             let inner = lock_mutex(&slot.inner);
-            if !inner.alive || inner.sched_home != sched_home || inner.generation != generation {
+            if !inner.alive || inner.generation != generation {
                 return Err(PortError::BadArg);
             }
             let Some(drv) = inner.driver.as_ref().map(Arc::clone) else {

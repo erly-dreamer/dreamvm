@@ -226,8 +226,7 @@ fn cr5_rapid_spawn_exit_reuse_isolates_stale_pid_and_port_generations() {
         let port = table
             .open_port(0, owner, drv, PortConfig::default(), &host)
             .unwrap();
-        let (home, generation, local_id) = unpack_local_port(port).unwrap();
-        assert_eq!(home, 0);
+        let (generation, local_id) = unpack_local_port(port).unwrap();
         assert_eq!(local_id, 0, "LIFO freelist must reuse slot 0");
         assert_ne!(generation, 0, "14-bit port generation must never be 0");
         assert!(table.lookup_probe(port).is_alive());
@@ -817,9 +816,9 @@ fn io_port_driver_differential_otp29_port_monitor_connect_close_nosuspend() {
     );
     table.close_port(busy_port, atoms.normal, &host).unwrap();
 
-    // Ensure `pack_local_port` preserves all 3 bitfields cleanly.
-    let packed = pack_local_port(513, 12_345, 0xCAFE_BABE);
-    assert_eq!(unpack_local_port(packed), Some((513, 12_345, 0xCAFE_BABE)));
+    // Ensure `pack_local_port` preserves both bitfields cleanly.
+    let packed = pack_local_port(12_345, 0xCAFE_BABE);
+    assert_eq!(unpack_local_port(packed), Some((12_345, 0xCAFE_BABE)));
 }
 
 struct IdleBody;

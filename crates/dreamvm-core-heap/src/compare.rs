@@ -905,15 +905,10 @@ fn cmp_references<'a, 'b, SA: CompareSource<'a>, SB: CompareSource<'b>>(
 }
 
 /// Sort key of a local port: its number first, as OTP orders ports by number,
-/// then the generation and home scheduler that tell reuses of a number apart.
-/// (The word itself puts the home scheduler in its top bits.)
+/// then the generation that tells reuses of a number apart.
 #[inline]
-fn local_port_key(word: RawWord) -> Option<(u32, u16, u16)> {
-    if (word.0 & IMM_BYTE_MASK) != IMM_PORT_TAG {
-        return None;
-    }
-    let (id, generation) = word.as_port()?;
-    Some((id, generation, ((word.0 >> 54) & 0x3FF) as u16))
+fn local_port_key(word: RawWord) -> Option<(u32, u16)> {
+    word.as_port()
 }
 
 #[inline]

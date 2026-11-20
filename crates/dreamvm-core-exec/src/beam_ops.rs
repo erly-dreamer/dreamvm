@@ -6431,7 +6431,9 @@ fn eval_term_to_iovec(
     arity: u8,
     args_raw: &[RawWord],
 ) -> Result<RawWord, (BifErr, RawWord)> {
-    use dreamvm_core_heap::binary::{alloc_shared_refc_bin_raw, alloc_sub_bin_raw};
+    use dreamvm_core_heap::binary::{
+        alloc_binary_raw, alloc_shared_refc_bin_raw, alloc_sub_bin_raw,
+    };
 
     let encoding = encode_term_bytes(env, atoms, arity, args_raw, false, true)?;
     let bytes = &encoding.bytes;

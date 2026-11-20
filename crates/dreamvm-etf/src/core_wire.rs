@@ -1337,11 +1337,8 @@ fn encode_term_body_core(
                 if let Some((local_port_id, generation)) = w.as_port() {
                     out.push(TAG_V4_PORT_EXT);
                     let creation = encode_local_node_core(ctx, opts.local, minor_version, out)?;
-                    let port_id_u64 = dreamvm_core_heap::etf_wire::local_port_number(
-                        w,
-                        generation,
-                        local_port_id,
-                    );
+                    let port_id_u64 =
+                        dreamvm_core_heap::etf_wire::local_port_number(generation, local_port_id);
                     out.extend_from_slice(&port_id_u64.to_be_bytes());
                     out.extend_from_slice(&creation.to_be_bytes());
                     continue;

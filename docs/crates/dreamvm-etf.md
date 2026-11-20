@@ -28,8 +28,10 @@ AST.
   and `local` (`LOCAL_EXT`, `tag 121`) lookup2 block hashing via
   `SelectedBlockHash`. A `local` body writes this VM's pids, ports and
   references with a `NIL` node and creation 0, and the decoder accepts that
-  form only inside `LOCAL_EXT`. A local port's wire number is its id, its
-  generation and its home scheduler, so a decoded port is the port it came from.
+  form only inside `LOCAL_EXT`. A local port's wire number is its id and
+  generation only, as in OTP, so an OTP peer sees small numbers that order like
+  ours; the port's home scheduler is slot state in the port table, not part of
+  the word, so a decoded port is the port it came from.
 - `binary_to_term_to_heap` and `binary_to_term_to_heap_with_opts`: decode
   version-131 ETF bytes directly onto a destination `HeapMut`, returning
   `CoreDecodedTerm { root, bytes_consumed }` for both plain `binary_to_term/1`

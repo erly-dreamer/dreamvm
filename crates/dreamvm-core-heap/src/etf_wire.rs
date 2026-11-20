@@ -1785,7 +1785,7 @@ fn encode_term_body_with_cache(
                         dist_cache.as_deref_mut(),
                         out,
                     )?;
-                    let port_id_u64 = local_port_number(w, generation, local_port_id);
+                    let port_id_u64 = local_port_number(generation, local_port_id);
                     out.extend_from_slice(&port_id_u64.to_be_bytes());
                     out.extend_from_slice(&creation.to_be_bytes());
                     continue;
@@ -2320,14 +2320,14 @@ pub fn note_iovec_payload(src: &impl RawWordSource, word: RawWord, start: usize,
     });
 }
 
-/// Bits of a local port's wire number: id (32), generation (14), home scheduler (10).
-const LOCAL_PORT_NUMBER_BITS: u32 = 56;
+/// Bits of a local port's wire number: id (32) and generation (14), as OTP numbers
+/// a port, so a peer sees small numbers that order like ours.
+const LOCAL_PORT_NUMBER_BITS: u32 = 46;
 
-/// The wire number of local port `word`: its id, generation and home scheduler
-/// (bits 54..64 of the word), so the decoded port is the same word.
-pub fn local_port_number(word: RawWord, generation: u16, local_port_id: u32) -> u64 {
-    let sched_home = (word.0 >> 54) & 0x3FF;
-    (sched_home << 46) | (u64::from(generation & 0x3FFF) << 32) | u64::from(local_port_id)
+/// The wire number of local port `generation`/`local_port_id`. The port's home
+/// scheduler is slot state, not part of the number or the word.
+pub fn local_port_number(generation: u16, local_port_id: u32) -> u64 {
+    (u64::from(generation & 0x3FFF) << 32) | u64::from(local_port_id)
 }
 
 /// Writes this VM's node for a local pid, port or reference and returns the
@@ -3713,10 +3713,7 @@ fn decode_term_body_with_arena(
                     Some(arena.alloc_external_id(EXT_KIND_PORT, u64::from(slot.0), port_id))
                 } else if (port_id >> LOCAL_PORT_NUMBER_BITS) == 0 {
                     let generation = ((port_id >> 32) & 0x3FFF) as u16;
-                    let sched_home = (port_id >> 46) & 0x3FF;
-                    Some(RawWord(
-                        RawWord::port(port_id as u32, generation).0 | (sched_home << 54),
-                    ))
+                    Some(RawWord::port(port_id as u32, generation))
                 } else {
                     let slot = if opts.safe {
                         lookup_node_readonly(nodes, &node_name, creation)
