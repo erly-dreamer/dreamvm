@@ -19,9 +19,9 @@ use std::time::{Duration, Instant};
 use dreamvm_core_actor::{
     ALIAS_REF_FLAG, ActivePendingCall, Actor, ActorStatus, AsyncDriverCommand, ColdSuspendedState,
     DetachedTerm, ExecutionHome, FiberCtx, FiberStep, HomeTag, LocalTimerWheel, MigrationError,
-    PendingSpawn, PidSlotDirectory, ProcessEffect, ServiceTurnStep, SignalEnvelope,
-    SignalFoldResult, SpawnTarget, ThreadOutboundEffect, TimerToken, TurnKind, TurnOutcome,
-    alloc_local_ref_on_owner, flush_monitor_down_from_mailbox, fold_signal_into_actor,
+    PROC_FLAG_TRAP_EXIT, PendingSpawn, PidSlotDirectory, ProcessEffect, ServiceTurnStep,
+    SignalEnvelope, SignalFoldResult, SpawnTarget, ThreadOutboundEffect, TimerToken, TurnKind,
+    TurnOutcome, alloc_local_ref_on_owner, flush_monitor_down_from_mailbox, fold_signal_into_actor,
     rust_panic_exit_reason,
 };
 use dreamvm_core_heap::region::ensure_proc_vec_space;
@@ -509,9 +509,8 @@ impl NativeShardState {
             let _ = self.timer_wheel.cancel(actor.hot.active_timer);
             actor.hot.active_timer = TimerToken::NONE;
         }
-        match &actor.exec.home {
-            ExecutionHome::RustThread(th) => th.bridge.notify_actor_terminated(),
-            _ => {}
+        if let ExecutionHome::RustThread(th) = &actor.exec.home {
+            th.bridge.notify_actor_terminated();
         }
         if let Some(core_pid) = CorePid::from_raw(actor_pid) {
             let _ = self.owners.fire_owner_down(core_pid);

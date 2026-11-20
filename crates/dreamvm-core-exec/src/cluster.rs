@@ -13,12 +13,12 @@ use dreamvm_core_actor::trace_registry::{ProfileTimestamp, ShardControl};
 use dreamvm_core_actor::{
     ALIAS_PRIORITY_FLAG, ALIAS_REF_FLAG, Actor, ActorStatus, AsyncActorBody, AsyncFutureHome,
     AsyncHandle, AsyncPoll, AsyncTurnCtx, DetachedTerm, ExecutionHome, FiberCoroutine, FlightKind,
-    FlightRing, HomeTag, LocalTimerWheel, MigrationError, MonitorEntry, OutboundMsg, PendingSpawn,
-    PidSlotDirectory, ServiceHome, ServiceHomeObj, SignalEnvelope, SignalFoldResult, SpawnMemOpts,
-    SpawnRefusal, SpawnTarget, ThreadBridge, ThreadCtx, ThreadHomeHandle, ThreadOutboundEffect,
-    ThreadTierPool, TimerToken, TurnOutcome, TurnOutcomeView, TypedGenServer, XRegFile,
-    alloc_kernel_ref_id, fold_signal_into_actor, gate_bits, pack_alias_ref_id_ext,
-    read_local_ref_id,
+    FlightRing, HomeTag, LocalTimerWheel, MaxHeapSize, MigrationError, MonitorEntry, OutboundMsg,
+    PendingSpawn, PidSlotDirectory, ServiceHome, ServiceHomeObj, SignalEnvelope, SignalFoldResult,
+    SpawnMemOpts, SpawnRefusal, SpawnTarget, SuspendSignal, ThreadBridge, ThreadCtx,
+    ThreadHomeHandle, ThreadOutboundEffect, ThreadTierPool, TimerToken, TurnOutcome,
+    TurnOutcomeView, TypedGenServer, XRegFile, alloc_kernel_ref_id, fold_signal_into_actor,
+    gate_bits, pack_alias_ref_id_ext, read_local_ref_id, send_tagged_reply,
 };
 use dreamvm_core_bif::dist_entries;
 use dreamvm_core_code::{
@@ -7214,9 +7214,8 @@ impl SchedulerShard {
                 reason.as_atom().unwrap_or(0) as u64,
             );
         }
-        match &actor.exec.home {
-            ExecutionHome::RustThread(th) => th.bridge.notify_actor_terminated(),
-            _ => {}
+        if let ExecutionHome::RustThread(th) = &actor.exec.home {
+            th.bridge.notify_actor_terminated();
         }
         let pid = actor.hot.pid;
         // The name is free before linked processes see the exit.
