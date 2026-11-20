@@ -5611,11 +5611,7 @@ impl CoreVm {
                 code.clone(),
                 Arc::clone(&inner.creation_cell),
             ),
-            local_fun_resolver: crate::distribution::local_fun_resolver(
-                code.clone(),
-                Arc::clone(&inner.dir),
-                &inner.atoms,
-            ),
+            local_fun_resolver: crate::distribution::local_fun_resolver(code.clone()),
             system_logger: crate::distribution::system_logger(
                 code,
                 Arc::clone(&inner.dir),

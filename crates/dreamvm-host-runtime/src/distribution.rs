@@ -13,7 +13,9 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use dreamvm_core_actor::PidSlotDirectory;
 use dreamvm_core_code::CLOSURE_FLAG_HAS_MOD_ID;
 use dreamvm_core_exec::cluster::CodeServerView;
-use dreamvm_core_heap::etf_wire::{LocalFunWireMeta, SharedLocalFunResolver, VmIdentity};
+use dreamvm_core_heap::etf_wire::{
+    LocalFunEncoder, LocalFunWireMeta, SharedLocalFunResolver, VmIdentity,
+};
 use dreamvm_core_word::{AtomTable, NodeIdentityTable, RawWord};
 
 /// Finds the process `erlang:system_logger/1` names.
@@ -77,18 +79,19 @@ impl VmIdentityCell {
     }
 }
 
-/// Describes a local fun for the wire: its defining module's lambda metadata
-/// and, since OTP 27, the sending node's `init` as creator
+/// Local funs travel as `NEW_FUN_EXT` with their defining module's lambda
+/// metadata and, since OTP 27, the sending node's `init` process as creator
 /// (`erts/emulator/beam/external.c`).
 #[must_use]
-pub fn local_fun_resolver(
-    code: CodeServerView,
-    dir: Arc<PidSlotDirectory>,
-    atoms: &AtomTable,
-) -> SharedLocalFunResolver {
-    let init_atom = atoms.intern("init");
-    Arc::new(move |flags: u8, packed: u64| {
-        let code_server = code.current();
+pub fn local_fun_resolver(code: CodeServerView) -> SharedLocalFunResolver {
+    Arc::new(VmLocalFuns(code))
+}
+
+struct VmLocalFuns(CodeServerView);
+
+impl LocalFunEncoder for VmLocalFuns {
+    fn lambda(&self, flags: u8, packed: u64) -> Option<LocalFunWireMeta> {
+        let code_server = self.0.current();
         let lam_idx = (packed >> 32) as usize;
         let module = if (flags & CLOSURE_FLAG_HAS_MOD_ID) != 0 {
             code_server.get_by_id(packed as u32)?
@@ -103,9 +106,12 @@ pub fn local_fun_resolver(
             index: lam.index,
             old_index: lam.old_index as i32,
             old_uniq: lam.old_uniq as i32,
-            creator_pid: dir.whereis_name(init_atom)?,
         })
-    })
+    }
+
+    fn creator(&self) -> Option<RawWord> {
+        self.0.current().boot_init.get().copied()
+    }
 }
 
 /// The process `erlang:system_logger/1` names: the registered `logger` unless
