@@ -50,11 +50,15 @@ via `dreamvm_bif_inet::core_bif_link_anchor()`.
 - **`src/socket_nif/` (`capability.rs`, `errno.rs`, `option_tables.rs`)**: owns
   `socket:supports/0,1,2` capability tables, POSIX `errno` atom mapping, and
   `prim_socket` compact `(level, opt)` protocol/option tables.
-- **`src/socket_ioctl.rs` and `src/sctp_sys.rs`**: pure safe constant and flag
-  tables (`IOCTL_REQUESTS`, `IOCTL_FLAGS`, and `IPPROTO_SCTP` option numbers).
+- **`src/socket_ioctl.rs` and `src/sctp_sys.rs`**: safe `ioctl` request and flag
+  tables (`IOCTL_REQUESTS`, `IOCTL_FLAGS`) with the interface request logic
+  over `raw_sockopt`'s syscalls, and `IPPROTO_SCTP` option numbers.
+- **`src/core_inet/ioctl.rs`**: `prim_socket:nif_ioctl/2,3,4`, decoding
+  interface names, addresses, and flag maps and encoding OTP's results.
 - **`src/raw_sockopt.rs` and `src/net_nif.rs`**: narrow ADR 0021 FFI seams for
   raw `setsockopt`/`getsockopt` byte buffers, `recvmsg`/`recvmmsg`/`sendmsg`/
-  `sendmmsg` with control-message headers, and POSIX `getnameinfo`,
+  `sendmmsg` with control-message headers, interface `ioctl` requests, and
+  POSIX `getnameinfo`,
   `getservbyname`, `getservbyport`, and `getifaddrs` queries.
 
 ## Compatibility notes
@@ -72,9 +76,10 @@ semantics:
   `{tcp_passive | udp_passive, Socket}`.
 - Packet framing enforces `packet_size` and `line_length` bounds before payload
   allocation, returning `{error, emsgsize}` on oversize frames.
-- Adopting arbitrary raw integer file descriptors without a safe owned handle is
-  declined (`{error, enotsup}`) under `core_inet.rs`'s `#![forbid(unsafe_code)]`
-  invariant.
+- `socket:open(FD, Opts)` adopts a caller descriptor: by default a fresh
+  duplicate the socket owns, or with `dup => false` the caller's own
+  descriptor, which closing the socket leaves open. Domain, type, and protocol
+  come from the descriptor, falling back to `Opts`.
 
 ## Unsafe code
 
@@ -84,8 +89,10 @@ only in two necessary-FFI modules (ADR 0021):
 - `src/raw_sockopt.rs`: arbitrary-payload `setsockopt(2)` and `getsockopt(2)`
   calls using `BorrowedFd` ordinals and bounded byte slices, and the
   `recvmsg(2)`, `recvmmsg(2)`, `sendmsg(2)`, and `sendmmsg(2)` calls with their
-  `cmsghdr` layout. Descriptors received with `SCM_RIGHTS` stay open and appear
-  only as integers in `ctrl` data, as in OTP;
+  `cmsghdr` layout, `ioctl(2)` with `struct ifreq`, `int`, and
+  `struct ifconf` arguments, and the `dup` and non-owning wrap of a
+  caller-supplied descriptor number for `socket:open/2`. Descriptors received with `SCM_RIGHTS` stay open
+  and appear only as integers in `ctrl` data, as in OTP;
 - `src/net_nif.rs`: POSIX `getnameinfo(3)`, `getservbyname(3)`,
   `getservbyport(3)`, `if_nameindex(3)`, and `getifaddrs(3)` calls behind safe
   owned Rust return values.

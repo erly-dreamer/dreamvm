@@ -508,3 +508,126 @@ pub(crate) fn sendmmsg_ordinal(
 ) -> io::Result<Vec<usize>> {
     Err(io::Error::from_raw_os_error(libc::ENOTSUP))
 }
+
+/// `IFNAMSIZ`: the fixed interface-name field width in `struct ifreq`.
+pub(crate) const IF_NAME_SIZE: usize = 16;
+
+/// The `struct ifreq` union is 24 bytes (`struct ifmap` is its widest member)
+/// and 8-byte aligned, so `sizeof(struct ifreq) == 40`.
+pub(crate) const IF_REQ_UNION_SIZE: usize = 24;
+
+/// `struct ifreq` as its name field and opaque union bytes; each request reads
+/// or writes the prefix of `data` its own `ifr_*` member occupies.
+#[repr(C, align(8))]
+#[derive(Clone, Copy)]
+pub(crate) struct IfReq {
+    pub name: [u8; IF_NAME_SIZE],
+    pub data: [u8; IF_REQ_UNION_SIZE],
+}
+
+/// One `ioctl(2)` whose argument is a `struct ifreq`.
+pub(crate) fn ioctl_ifreq(fd: i32, request: libc::c_ulong, req: &mut IfReq) -> io::Result<()> {
+    // SAFETY: `IfReq` has the platform ifreq size and alignment, and the
+    // exclusive borrow covers the whole synchronous call. The kernel validates
+    // the descriptor and writes at most the structure.
+    let ret = unsafe { libc::ioctl(fd, request as _, std::ptr::from_mut(req)) };
+    if ret < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// One `ioctl(2)` whose argument is a single `int` the kernel fills in.
+pub(crate) fn ioctl_int(fd: i32, request: libc::c_ulong) -> io::Result<libc::c_int> {
+    let mut value: libc::c_int = 0;
+    // SAFETY: `value` is a live, initialized `c_int` the kernel overwrites.
+    let ret = unsafe { libc::ioctl(fd, request as _, std::ptr::from_mut(&mut value)) };
+    if ret < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(value)
+}
+
+/// `struct ifconf`: the interface-list buffer descriptor for `SIOCGIFCONF`.
+#[repr(C)]
+struct IfConf {
+    len: libc::c_int,
+    buf: *mut libc::c_char,
+}
+
+/// The kernel's interface list as `(name, sockaddr)` records, growing the
+/// buffer until it stops filling, as OTP's `essio_ioctl_gifconf` does.
+pub(crate) fn ioctl_ifconf(fd: i32) -> io::Result<Vec<(Vec<u8>, [u8; 16])>> {
+    let record = std::mem::size_of::<IfReq>();
+    let mut buflen = 100 * record;
+    let mut filled = 0usize;
+    let mut buffer;
+    loop {
+        buffer = vec![0u8; buflen];
+        let mut conf = IfConf {
+            len: libc::c_int::try_from(buflen)
+                .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?,
+            buf: buffer.as_mut_ptr().cast(),
+        };
+        // SAFETY: `IfConf` has `struct ifconf`'s layout and `buf` points to
+        // `len` initialized bytes that outlive the call; the kernel writes
+        // whole `struct ifreq` records into it and reports the bytes used.
+        let ret = unsafe { libc::ioctl(fd, libc::SIOCGIFCONF as _, std::ptr::from_mut(&mut conf)) };
+        if ret < 0 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::EINVAL) || filled != 0 {
+                return Err(error);
+            }
+        } else {
+            let used = usize::try_from(conf.len).unwrap_or(0);
+            if used == filled {
+                break;
+            }
+            filled = used;
+        }
+        buflen += 10 * record;
+    }
+    Ok(buffer[..filled.min(buffer.len())]
+        .chunks_exact(record)
+        .map(|chunk| {
+            let name = &chunk[..IF_NAME_SIZE];
+            let end = name.iter().position(|b| *b == 0).unwrap_or(IF_NAME_SIZE);
+            let mut sockaddr = [0u8; 16];
+            sockaddr.copy_from_slice(&chunk[IF_NAME_SIZE..IF_NAME_SIZE + 16]);
+            (name[..end].to_vec(), sockaddr)
+        })
+        .collect())
+}
+
+/// Read an `int` socket option from a caller-supplied descriptor number.
+pub(crate) fn raw_getsockopt_int_ordinal(fd: i32, level: i32, optname: i32) -> io::Result<i32> {
+    let mut bytes = [0u8; std::mem::size_of::<libc::c_int>()];
+    raw_getsockopt_into_ordinal(fd, level, optname, &mut bytes)?;
+    Ok(i32::from_ne_bytes(bytes))
+}
+
+/// Duplicate a caller-supplied descriptor number into an owned descriptor,
+/// as OTP's default `socket:open(FD, #{dup => true})` does.
+pub(crate) fn duplicate_descriptor(fd: i32) -> io::Result<std::os::fd::OwnedFd> {
+    use std::os::fd::FromRawFd;
+    // SAFETY: `fcntl(F_DUPFD_CLOEXEC)` only reads the descriptor number; the
+    // kernel validates it.
+    let duplicate = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
+    if duplicate < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the successful fcntl installed `duplicate` for this process and
+    // nothing else owns it.
+    Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(duplicate) })
+}
+
+/// Wrap a caller-supplied descriptor number for `socket:open(FD, #{dup =>
+/// false})`. The caller keeps ownership: the wrapper must be released with
+/// `IntoRawFd::into_raw_fd`, never dropped, so the descriptor stays open.
+pub(crate) fn adopt_borrowed_descriptor(fd: i32) -> socket2::Socket {
+    use std::os::fd::FromRawFd;
+    // SAFETY: the socket host never closes this wrapper's descriptor; it is
+    // given back with `into_raw_fd` on close and drop. The kernel validates the
+    // number on every use.
+    unsafe { socket2::Socket::from_raw_fd(fd) }
+}

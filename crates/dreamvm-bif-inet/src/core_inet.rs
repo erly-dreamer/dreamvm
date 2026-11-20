@@ -63,6 +63,11 @@ use crate::socket_nif::option_tables::{
 };
 
 mod ancillary;
+mod ioctl;
+
+pub use ioctl::{
+    cbif_prim_socket_nif_ioctl_2, cbif_prim_socket_nif_ioctl_3, cbif_prim_socket_nif_ioctl_4,
+};
 
 /// Hard cap on decoded network payload / iovec byte size (`64 MiB`).
 pub const MAX_INET_IO_BYTES: usize = 64 * 1024 * 1024;
@@ -442,6 +447,9 @@ pub struct CoreSocketResource {
     selects: Mutex<Vec<CorePendingSelect>>,
     monitors: Mutex<Vec<(RawWord, u64)>>,
     otp_opts: Mutex<CoreSocketOtpOpts>,
+    /// Set when the descriptor belongs to the caller (`socket:open(FD, #{dup
+    /// => false})`): closing this socket leaves the descriptor open.
+    borrowed_descriptor: AtomicBool,
     /// The duplicated file of an ongoing `sendfile`, kept across selects.
     sendfile_source: Mutex<Option<std::os::fd::OwnedFd>>,
     /// Per-socket counters.
@@ -482,6 +490,7 @@ impl CoreSocketResource {
                 select_read: false,
                 meta: None,
             }),
+            borrowed_descriptor: AtomicBool::new(false),
             sendfile_source: Mutex::new(None),
             counters: CoreSocketCounters::default(),
         }
@@ -584,8 +593,19 @@ impl CoreSocketResource {
         };
         let was_open = taken.is_some();
         self.decrement_open_once();
-        drop(taken);
+        self.release_descriptor(taken);
         (was_open, pending_selects, pending_monitors)
+    }
+
+    /// Closes an owned descriptor; gives a borrowed one back without closing it.
+    fn release_descriptor(&self, sock: Option<Socket>) {
+        if let Some(sock) = sock {
+            if self.borrowed_descriptor.load(Ordering::Acquire) {
+                let _ = std::os::fd::IntoRawFd::into_raw_fd(sock);
+            } else {
+                drop(sock);
+            }
+        }
     }
 
     /// Closes and drops the underlying `socket2::Socket` strictly outside the mutex guard (Guardrail #11).
@@ -603,7 +623,7 @@ impl Drop for CoreSocketResource {
             .get_mut()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
-        drop(taken);
+        self.release_descriptor(taken);
     }
 }
 
@@ -2017,16 +2037,113 @@ pub fn cbif_prim_socket_nif_open_4<'ctx, 'call, 'vm>(
     }
 }
 
-/// `prim_socket:nif_open/2` (`(FD, Opts)`)
+/// `prim_socket:nif_open/2` (`(FD, Opts)`): adopt a caller descriptor, a
+/// fresh duplicate by default or the caller's own with `dup => false`.
+/// Domain, type, and protocol come from the descriptor, falling back to the
+/// options. OTP: `nif_open` / `essio_open_with_fd`.
 pub fn cbif_prim_socket_nif_open_2<'ctx, 'call, 'vm>(
     env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let [_fd_v, _opts_v] = args else {
+    let [fd_v, opts_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    // Adopting raw integer fds without unsafe FromRawFd is declined in `#![forbid(unsafe_code)]`.
-    alloc_error_atom(env.ctx, env.atoms, "enotsup")
+    let Some(fd) = read_int_i64(&env.ctx.heap, fd_v.raw()).and_then(|v| i32::try_from(v).ok())
+    else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    let opts_w = opts_v.raw();
+    if !is_map_word(env, opts_w) {
+        return BifRet::err(BifErr::BadArg);
+    }
+    let reg = current_core_socket_registry();
+    let bool_option = |name: &str, default: bool| {
+        map_field(env, opts_w, name)
+            .and_then(read_bool)
+            .unwrap_or(default)
+    };
+    let duplicate = bool_option("dup", true);
+    let use_registry = bool_option(
+        "use_registry",
+        reg.default_use_registry.load(Ordering::Acquire),
+    );
+    let host = |opt| crate::raw_sockopt::raw_getsockopt_int_ordinal(fd, libc::SOL_SOCKET, opt).ok();
+    let option_atom =
+        |name: &str| map_field(env, opts_w, name).and_then(|w| atom_name_owned(env.atoms, w));
+    let domain = host(libc::SO_DOMAIN)
+        .filter(|d| matches!(*d, libc::AF_INET | libc::AF_INET6 | libc::AF_UNIX))
+        .or_else(|| match option_atom("domain").as_deref() {
+            Some("inet") => Some(libc::AF_INET),
+            Some("inet6") => Some(libc::AF_INET6),
+            Some("local") => Some(libc::AF_UNIX),
+            _ => None,
+        });
+    let Some(domain) = domain else {
+        return alloc_invalid_setopt(env.ctx, env.atoms, true, "domain");
+    };
+    let socktype = host(libc::SO_TYPE)
+        .filter(|t| {
+            matches!(
+                *t,
+                libc::SOCK_STREAM | libc::SOCK_DGRAM | libc::SOCK_SEQPACKET | libc::SOCK_RAW
+            )
+        })
+        .or_else(|| match option_atom("type").as_deref() {
+            Some("stream") => Some(libc::SOCK_STREAM),
+            Some("dgram") => Some(libc::SOCK_DGRAM),
+            Some("seqpacket") => Some(libc::SOCK_SEQPACKET),
+            Some("raw") => Some(libc::SOCK_RAW),
+            _ => None,
+        });
+    let Some(socktype) = socktype else {
+        return alloc_invalid_setopt(env.ctx, env.atoms, true, "type");
+    };
+    let protocol = host(libc::SO_PROTOCOL)
+        .or_else(|| {
+            map_field(env, opts_w, "protocol")
+                .and_then(|w| read_int_i64(&env.ctx.heap, w))
+                .and_then(|v| i32::try_from(v).ok())
+        })
+        .unwrap_or(0);
+    let sock = if duplicate {
+        match crate::raw_sockopt::duplicate_descriptor(fd) {
+            Ok(owned) => Socket::from(owned),
+            Err(e) => return alloc_io_error(env.ctx, env.atoms, &e),
+        }
+    } else {
+        let sock = crate::raw_sockopt::adopt_borrowed_descriptor(fd);
+        if let Err(e) = sock.set_nonblocking(true) {
+            let _ = std::os::fd::IntoRawFd::into_raw_fd(sock);
+            return alloc_io_error(env.ctx, env.atoms, &e);
+        }
+        sock
+    };
+    // OTP's `essio_open_with_fd` restores CONNECTED only; BOUND and LISTENING
+    // follow this handle's own bind and listen calls.
+    let connected = sock.peer_addr().is_ok();
+    let id = reg.insert_socket(sock, domain, socktype, protocol, env.self_pid);
+    if let Some(created) = reg.get_socket(id) {
+        created
+            .borrowed_descriptor
+            .store(!duplicate, Ordering::Release);
+        created
+            .otp_opts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .use_registry = use_registry;
+        if connected {
+            created.set_write_state(ESOCK_STATE_CONNECTED);
+        }
+    }
+    if use_registry {
+        reg.emit_notifications(&[CoreSocketNotification::Registry {
+            add: true,
+            sock: id,
+            from_pid: env.self_pid,
+        }]);
+    }
+    let h = alloc_socket_handle_word(env.ctx, id);
+    alloc_ok_tuple(env.ctx, h)
 }
 
 /// `prim_socket:nif_bind/2` (`(SRef, SockAddr) -> ok | {error, Reason}`)
@@ -2464,6 +2581,18 @@ pub fn cbif_prim_socket_nif_sendv_3<'ctx, 'call, 'vm>(
     let [sock_v, iov_v, ref_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
+    // OTP's `enif_inspect_iovec` admits only a proper list of binaries.
+    let mut cur = iov_v.raw();
+    while let Some((hd, tl)) = env.ctx.as_cons(env.ctx.brand_raw(cur)) {
+        if read_bin_bytes(&env.ctx.heap, hd.raw()).is_none() {
+            cur = RawWord::atom(ATOM_FALSE);
+            break;
+        }
+        cur = tl.raw();
+    }
+    if cur != RawWord::NIL {
+        return alloc_invalid_setopt(env.ctx, env.atoms, true, "iov");
+    }
     let flags_w = env.ctx.brand_raw(RawWord::NIL);
     cbif_prim_socket_nif_send_4(env, &[*sock_v, *iov_v, flags_w, *ref_v])
 }
@@ -2737,7 +2866,7 @@ pub fn cbif_prim_socket_nif_sendmmsg_4<'ctx, 'call, 'vm>(
             .transpose()
         {
             Ok(a) => a,
-            Err(e) => return BifRet::err(e),
+            Err(_) => return alloc_invalid_setopt(env.ctx, env.atoms, true, "addr"),
         };
         let control = match map_field(env, msg_w, "ctrl") {
             None => Vec::new(),
@@ -3982,7 +4111,12 @@ fn execute_setopt_target<'call>(
             {
                 n.to_ne_bytes().to_vec()
             } else {
-                return alloc_invalid_setopt(env.ctx, env.atoms, from_nif, "value");
+                // OTP `esock_setopt_native` answers `{error, {invalid, value}}`.
+                return if from_nif {
+                    alloc_error_invalid(env, "value")
+                } else {
+                    alloc_error_atom(env.ctx, env.atoms, "einval")
+                };
             };
             let guard = res
                 .inner
@@ -4315,12 +4449,19 @@ fn execute_getopt_target<'call>(
         }
         ResolvedOptTarget::Raw { level, opt } => {
             let spec_w = native_spec_w.unwrap_or(RawWord::atom(env.atoms.intern("integer")));
-            let want_len = if let Some(n) = read_int_i64(&env.ctx.heap, spec_w) {
-                usize::try_from(n).unwrap_or(4).clamp(1, 4096)
+            // OTP `esock_getopt_native`: a size, `integer`, `boolean`, or a
+            // binary that is both the input value and the buffer size.
+            let spec_bin = read_bin_bytes(&env.ctx.heap, spec_w);
+            let mut buf = if let Some(n) = read_int_i64(&env.ctx.heap, spec_w) {
+                vec![0u8; usize::try_from(n).unwrap_or(4).clamp(1, 4096)]
+            } else if let Some(bin) = spec_bin {
+                bin
+            } else if atom_eq(env.atoms, spec_w, "integer") || atom_eq(env.atoms, spec_w, "boolean")
+            {
+                vec![0u8; 4]
             } else {
-                4
+                return alloc_invalid_setopt(env.ctx, env.atoms, true, "value");
             };
-            let mut buf = vec![0u8; want_len];
             let got_len = {
                 let guard = res
                     .inner
@@ -5562,7 +5703,7 @@ fn sendfile_chunk(
     Err(io::Error::from(io::ErrorKind::Unsupported))
 }
 
-/// `prim_socket:nif_peeloff/2` & `nif_ioctl/2,3,4`
+/// `prim_socket:nif_peeloff/2`
 pub fn cbif_prim_socket_enotsup<'ctx, 'call, 'vm>(
     env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
     _args: &[BifVal<'call>],
@@ -6761,7 +6902,7 @@ declare_core_inet_bifs!(
         2,
         2,
         false,
-        cbif_prim_socket_enotsup
+        cbif_prim_socket_nif_ioctl_2
     ),
     (
         "prim_socket",
@@ -6769,7 +6910,7 @@ declare_core_inet_bifs!(
         3,
         2,
         false,
-        cbif_prim_socket_enotsup
+        cbif_prim_socket_nif_ioctl_3
     ),
     (
         "prim_socket",
@@ -6777,7 +6918,7 @@ declare_core_inet_bifs!(
         4,
         2,
         false,
-        cbif_prim_socket_enotsup
+        cbif_prim_socket_nif_ioctl_4
     ),
     (
         "prim_net",
