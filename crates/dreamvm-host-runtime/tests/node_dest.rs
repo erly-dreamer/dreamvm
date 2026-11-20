@@ -207,3 +207,54 @@ fn a_pid_from_a_message_scopes_to_a_handle_without_a_liveness_check() {
     drop((handle, scoped));
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
+
+#[test]
+fn supervisor_specs_follow_otp_validation() {
+    use dreamvm_host_runtime::{
+        AutoShutdown, Child, ProcessSpec, RestartType, SpecError, SupervisorSpec,
+    };
+    let worker = |id: &str| Child::process(atom(id), || ProcessSpec::thread(|_| Ok(())));
+    let vm = Vm::start_blocking(VmConfig::new()).expect("VM boots");
+    let node = vm.node();
+
+    let zero_period = SupervisorSpec::new()
+        .intensity(1, Duration::ZERO)
+        .child(worker("a"));
+    assert!(matches!(
+        node.spawn_supervisor_blocking(zero_period),
+        Err(SpecError::InvalidRestartPeriod)
+    ));
+
+    let significant = worker("s")
+        .restart(RestartType::Transient)
+        .significant(true);
+    let never = SupervisorSpec::new().child(significant);
+    assert!(matches!(
+        never.validate(),
+        Err(SpecError::SignificantRequiresAutoShutdown { ref id }) if id == &atom("s")
+    ));
+
+    let permanent = SupervisorSpec::new()
+        .auto_shutdown(AutoShutdown::AnySignificant)
+        .child(
+            worker("p")
+                .restart(RestartType::Permanent)
+                .significant(true),
+        );
+    assert!(matches!(
+        permanent.validate(),
+        Err(SpecError::SignificantChildCannotBePermanent { ref id }) if id == &atom("p")
+    ));
+
+    let duplicate = SupervisorSpec::new()
+        .named(atom("dup_sup"))
+        .child(worker("x"))
+        .child(worker("x"));
+    assert!(matches!(
+        node.spawn_supervisor_blocking(duplicate),
+        Err(SpecError::DuplicateChildId(ref id)) if id == &atom("x")
+    ));
+    // A rejected spec releases its registered name, as OTP's supervisor does.
+    assert!(node.whereis("dup_sup").is_none());
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+}

@@ -46,9 +46,9 @@ pub use sdk::{
     PidScopeError, ProcessEffectError, ProcessHandle, ProcessHome, ProcessMonitor, ProcessSpec,
     ProcessSummary, RESOLVE_TIMEOUT, RecvTimeout, ReferenceMintError, RegisteredNameOwner, ReplyTo,
     ResolveError, RestartType, SendError, ServiceContext, ServiceInitContext, ServiceSpec,
-    ServiceStart, Shutdown, ShutdownError, ShutdownOutcome, SpawnError, SupervisorChild,
+    ServiceStart, Shutdown, ShutdownError, ShutdownOutcome, SpawnError, SpecError, SupervisorChild,
     SupervisorChildCounts, SupervisorChildStartError, SupervisorChildStatus, SupervisorHandle,
-    SupervisorOperationError, SupervisorSpec, SupervisorStartError, SupervisorStrategy, ThreadCtx,
-    TryRecvError, TypedAction, TypedCallReply, TypedGenServer, TypedHibernate, Vm, VmConfig,
-    WaitError, atom, classify_delivery_slab, home,
+    SupervisorOperationError, SupervisorSpec, SupervisorStrategy, ThreadCtx, TryRecvError,
+    TypedAction, TypedCallReply, TypedGenServer, TypedHibernate, Vm, VmConfig, WaitError, atom,
+    classify_delivery_slab, home,
 };

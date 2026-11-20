@@ -2695,21 +2695,38 @@ pub enum SupervisorChildStartError {
     },
     /// Nested supervisor failed to start.
     #[error("{0}")]
-    NestedSupervisor(Box<SupervisorStartError>),
+    NestedSupervisor(Box<SpecError>),
 }
 
 /// Failure starting a [`SupervisorSpec`] via [`Node::spawn_supervisor`].
 #[derive(Clone, Debug, thiserror::Error)]
-pub enum SupervisorStartError {
+pub enum SpecError {
     /// Target VM has stopped.
     #[error("VM is stopped")]
     VmStopped,
     /// Supervisor's registered name is invalid or already bound.
     #[error("supervisor name registration failed for '{0}'")]
     NameRegistrationFailed(String),
-    /// Duplicate child ID in [`SupervisorSpec`].
+    /// Duplicate child ID in [`SupervisorSpec`] (OTP's `duplicate_child_name`).
     #[error("duplicate child id '{0}'")]
     DuplicateChildId(Atom),
+    /// The restart period is zero (OTP's `{invalid_period, 0}`).
+    #[error("restart period must be positive")]
+    InvalidRestartPeriod,
+    /// A significant child under `auto_shutdown => never` (OTP's
+    /// `{bad_combination, [{auto_shutdown, never}, {significant, true}]}`).
+    #[error("child '{id}' is significant but auto_shutdown is never")]
+    SignificantRequiresAutoShutdown {
+        /// The child.
+        id: Atom,
+    },
+    /// A significant child that restarts permanently (OTP's
+    /// `{bad_combination, [{restart, permanent}, {significant, true}]}`).
+    #[error("child '{id}' is significant and permanent")]
+    SignificantChildCannotBePermanent {
+        /// The child.
+        id: Atom,
+    },
     /// An initial child failed to start; earlier children were rolled back in reverse order.
     #[error("initial child '{id}' failed to start: {source}")]
     InitialChild {
@@ -2880,6 +2897,37 @@ pub struct SupervisorSpec {
     period: Duration,
     auto_shutdown: AutoShutdown,
     children: Vec<Child>,
+}
+
+impl SupervisorSpec {
+    /// Checks the rules OTP's `supervisor` applies before starting children.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first rule the spec breaks, in OTP's checking order.
+    pub fn validate(&self) -> Result<(), SpecError> {
+        if self.period.is_zero() {
+            return Err(SpecError::InvalidRestartPeriod);
+        }
+        for (i, child) in self.children.iter().enumerate() {
+            if child.significant {
+                if self.auto_shutdown == AutoShutdown::Never {
+                    return Err(SpecError::SignificantRequiresAutoShutdown {
+                        id: child.id.clone(),
+                    });
+                }
+                if child.restart == RestartType::Permanent {
+                    return Err(SpecError::SignificantChildCannotBePermanent {
+                        id: child.id.clone(),
+                    });
+                }
+            }
+            if self.children[..i].iter().any(|prev| prev.id == child.id) {
+                return Err(SpecError::DuplicateChildId(child.id.clone()));
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Default for SupervisorSpec {
@@ -3376,7 +3424,7 @@ fn run_supervisor_fiber(
     spec: SupervisorSpec,
     tracker: SubtreeTracker,
     cmd_rx: mpsc::Receiver<SupCommand>,
-    startup_tx: mpsc::SyncSender<Result<(), SupervisorStartError>>,
+    startup_tx: mpsc::SyncSender<Result<(), SpecError>>,
 ) -> Result<(), FiberExit> {
     let mut drop_guard = SubtreeDropGuard {
         tracker: tracker.clone(),
@@ -3387,23 +3435,22 @@ fn run_supervisor_fiber(
     let sup_raw_pid = fiber.raw_pid();
     let parent_pid = parent_raw.map(|r| node.core.inner.raw_to_erly_pid(r));
 
-    // Check duplicate child IDs up front.
-    for (i, c) in spec.children.iter().enumerate() {
-        if spec.children[..i].iter().any(|prev| prev.id == c.id) {
-            if let Some(ref sup_name) = spec.name
-                && let Some(atom_id) = node.core.inner.atoms.with_read_slice(|s| {
-                    s.iter()
-                        .enumerate()
-                        .skip(1)
-                        .find_map(|(idx, v)| (v == sup_name.as_str()).then_some(idx as u32))
-                })
-            {
-                let _ = node.core.inner.dir.unregister_name(atom_id);
-            }
-            drop_guard.disarmed = true;
-            let _ = startup_tx.send(Err(SupervisorStartError::DuplicateChildId(c.id.clone())));
-            return Ok(());
+    // Validate like OTP's supervisor init: the name is already registered,
+    // and a rejected spec releases it.
+    if let Err(error) = spec.validate() {
+        if let Some(ref sup_name) = spec.name
+            && let Some(atom_id) = node.core.inner.atoms.with_read_slice(|s| {
+                s.iter()
+                    .enumerate()
+                    .skip(1)
+                    .find_map(|(idx, v)| (v == sup_name.as_str()).then_some(idx as u32))
+            })
+        {
+            let _ = node.core.inner.dir.unregister_name(atom_id);
         }
+        drop_guard.disarmed = true;
+        let _ = startup_tx.send(Err(error));
+        return Ok(());
     }
 
     let mut entries: Vec<SupEntry> = Vec::with_capacity(spec.children.len());
@@ -3434,7 +3481,7 @@ fn run_supervisor_fiber(
                     let _ = node.core.inner.dir.unregister_name(atom_id);
                 }
                 drop_guard.disarmed = true;
-                let _ = startup_tx.send(Err(SupervisorStartError::InitialChild {
+                let _ = startup_tx.send(Err(SpecError::InitialChild {
                     id: failed_id,
                     source,
                 }));
@@ -4624,20 +4671,20 @@ impl Node {
         &self,
         spec: SupervisorSpec,
         parent_raw: Option<RawWord>,
-    ) -> Result<SupervisorHandle, SupervisorStartError> {
+    ) -> Result<SupervisorHandle, SpecError> {
         if self.core.inner.stopped.load(Ordering::Acquire) {
-            return Err(SupervisorStartError::VmStopped);
+            return Err(SpecError::VmStopped);
         }
         if let Some(ref sup_name) = spec.name {
             if sup_name.as_str() == "undefined" {
-                return Err(SupervisorStartError::NameRegistrationFailed(
+                return Err(SpecError::NameRegistrationFailed(
                     sup_name.as_str().to_owned(),
                 ));
             }
             if let Some(existing) = self.core.whereis(sup_name.as_str())
                 && existing.is_alive()
             {
-                return Err(SupervisorStartError::NameRegistrationFailed(
+                return Err(SpecError::NameRegistrationFailed(
                     sup_name.as_str().to_owned(),
                 ));
             }
@@ -4646,7 +4693,7 @@ impl Node {
         let tracker = SubtreeTracker::new();
         let tracker_for_fiber = tracker.clone();
         let (cmd_tx, cmd_rx) = mpsc::channel::<SupCommand>();
-        let (startup_tx, startup_rx) = mpsc::sync_channel::<Result<(), SupervisorStartError>>(1);
+        let (startup_tx, startup_rx) = mpsc::sync_channel::<Result<(), SpecError>>(1);
 
         let sup_name_opt = spec.name.clone();
         let node_for_fiber = self.clone();
@@ -4673,12 +4720,10 @@ impl Node {
 
         let (core_spec, _, _) = proc_spec.into_core_spec(self.clone(), InitGate::noop());
         let core_handle = self.core.spawn_process(core_spec).map_err(|e| match e {
-            CoreSpawnError::VmStopped => SupervisorStartError::VmStopped,
-            CoreSpawnError::NameRegistrationFailed(n) => {
-                SupervisorStartError::NameRegistrationFailed(n)
-            }
+            CoreSpawnError::VmStopped => SpecError::VmStopped,
+            CoreSpawnError::NameRegistrationFailed(n) => SpecError::NameRegistrationFailed(n),
             CoreSpawnError::ThreadPoolExhausted | CoreSpawnError::InitFailed(_) => {
-                SupervisorStartError::VmStopped
+                SpecError::VmStopped
             }
         })?;
         let sup_raw_pid = core_handle.raw_pid();
@@ -4705,7 +4750,7 @@ impl Node {
                 }
                 Err(err)
             }
-            Err(_) => Err(SupervisorStartError::VmStopped),
+            Err(_) => Err(SpecError::VmStopped),
         }
     }
 
@@ -4713,11 +4758,11 @@ impl Node {
     ///
     /// # Errors
     ///
-    /// Returns [`SupervisorStartError`] if initial child startup or name registration fails.
+    /// Returns [`SpecError`] if initial child startup or name registration fails.
     pub fn spawn_supervisor_blocking(
         &self,
         spec: SupervisorSpec,
-    ) -> Result<SupervisorHandle, SupervisorStartError> {
+    ) -> Result<SupervisorHandle, SpecError> {
         crate::blocking::run(|| self.spawn_supervisor_with_parent(spec, None))
     }
 
@@ -4725,15 +4770,15 @@ impl Node {
     ///
     /// # Errors
     ///
-    /// Returns [`SupervisorStartError`] if initial child startup or name registration fails.
+    /// Returns [`SpecError`] if initial child startup or name registration fails.
     pub async fn spawn_supervisor(
         &self,
         spec: SupervisorSpec,
-    ) -> Result<SupervisorHandle, SupervisorStartError> {
+    ) -> Result<SupervisorHandle, SpecError> {
         let node = self.clone();
         tokio::task::spawn_blocking(move || node.spawn_supervisor_with_parent(spec, None))
             .await
-            .map_err(|_| SupervisorStartError::VmStopped)?
+            .map_err(|_| SpecError::VmStopped)?
     }
 
     /// Loads raw `.beam` module bytes into the running VM (`feature = "beam"`).
