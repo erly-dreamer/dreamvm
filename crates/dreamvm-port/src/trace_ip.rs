@@ -1,0 +1,445 @@
+//! In-VM `trace_ip_drv`, the `runtime_tools` trace port behind
+//! `dbg:trace_port(ip, Port)`.
+//!
+//! The driver (`lib/runtime_tools/c_src/trace_ip_drv.c`) listens on a TCP port
+//! and forwards each trace message the VM writes to it to one connected
+//! client as a frame `<<Op:8, Size:32, Term/binary>>`: `Op` 0 carries a
+//! term in external format, and `Op` 1 reports that `Size` messages were
+//! dropped because the bounded queue was full. A client that is not yet
+//! connected either misses messages or, with the `fill always` flag, finds
+//! them queued on connect.
+//!
+//! Start arguments are `"trace_ip_drv <Port> <QueueSize> <Flags>"` (parsed
+//! like `sscanf`). `Flags` bit 1 selects drop-oldest, which the C driver
+//! defines but never reads, and bit 2 fills the queue when nobody is
+//! listening. `port_control(Port, $p, [])` answers `<<0, ListenPort:16>>`.
+//!
+//! The queue is a ring of `QueueSize + 1` slots with the C driver's exact
+//! overflow rule: when two slots remain a drop frame replaces the next
+//! message, and further messages only raise its count.
+
+use std::collections::HashSet;
+use std::io::{Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::Duration;
+
+use dreamvm_core_actor::io_port_driver::{PortDriver, SyncWriteOutcome};
+
+const FLAG_FILL_ALWAYS: u32 = 2;
+const FLAG_LISTEN_PORT: u32 = 4;
+const OP_BINARY: u8 = 0;
+const OP_DROP: u8 = 1;
+/// The driver's `trace_ip_control` command byte for "get listen port" (`$p`).
+const CONTROL_LISTEN_PORT: u32 = b'p' as u32;
+const POLL_INTERVAL: Duration = Duration::from_millis(2);
+
+/// Listen ports of every open `trace_ip_drv` port; a second open of the same port fails.
+fn ports_in_use() -> &'static Mutex<HashSet<u16>> {
+    static PORTS: OnceLock<Mutex<HashSet<u16>>> = OnceLock::new();
+    PORTS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// One queued frame: the five header bytes then the term, and how much has been sent.
+struct Message {
+    bin: Vec<u8>,
+    written: usize,
+}
+
+impl Message {
+    fn new(data_len: usize, op: u8, number: u32) -> Self {
+        let mut bin = vec![0u8; data_len + 5];
+        bin[0] = op;
+        bin[1..5].copy_from_slice(&number.to_be_bytes());
+        Self { bin, written: 0 }
+    }
+}
+
+struct Inner {
+    flags: u32,
+    /// Ring capacity, `QueueSize + 1`.
+    capacity: usize,
+    queue: Vec<Option<Message>>,
+    start: usize,
+    stop: usize,
+    client: Option<TcpStream>,
+    closed: bool,
+}
+
+impl Inner {
+    fn wrap(&self, index: usize) -> usize {
+        if index == self.capacity { 0 } else { index }
+    }
+
+    /// `enque_message` in `trace_ip_drv.c`.
+    fn enqueue(&mut self, data: &[u8], already_written: usize) {
+        let diff = self.stop as isize - self.start as isize;
+        let cap = self.capacity as isize;
+        if diff == -1 || diff == cap - 1 {
+            if let Some(top) = self.queue[self.stop].as_mut() {
+                let count = u32::from_be_bytes([top.bin[1], top.bin[2], top.bin[3], top.bin[4]]);
+                top.bin[1..5].copy_from_slice(&count.wrapping_add(1).to_be_bytes());
+            }
+        } else if diff == -2 || diff == cap - 2 {
+            self.stop = self.wrap(self.stop + 1);
+            self.queue[self.stop] = Some(Message::new(0, OP_DROP, 1));
+        } else {
+            if self.queue[self.stop].is_some() {
+                self.stop = self.wrap(self.stop + 1);
+            }
+            let mut message = Message::new(data.len(), OP_BINARY, data.len() as u32);
+            message.bin[5..].copy_from_slice(data);
+            message.written = already_written;
+            self.queue[self.stop] = Some(message);
+        }
+    }
+
+    fn clean_queue(&mut self) {
+        self.queue.iter_mut().for_each(|slot| *slot = None);
+        self.start = 0;
+        self.stop = 0;
+    }
+
+    /// `close_client`: back to listening; unless filling always, the queue is dropped.
+    fn close_client(&mut self) {
+        if let Some(client) = self.client.take() {
+            let _ = client.shutdown(Shutdown::Both);
+        }
+        self.flags |= FLAG_LISTEN_PORT;
+        if self.flags & FLAG_FILL_ALWAYS == 0 {
+            self.clean_queue();
+        }
+    }
+
+    /// `write_until_done`: bytes sent before the socket would block, or `None` on error.
+    fn write_until_done(&mut self, buf: &[u8]) -> Option<usize> {
+        let client = self.client.as_mut()?;
+        let mut sent = 0;
+        while sent < buf.len() {
+            match client.write(&buf[sent..]) {
+                Ok(0) => return None,
+                Ok(n) => sent += n,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => return None,
+            }
+        }
+        Some(sent)
+    }
+
+    /// `trace_ip_ready_output`: send queued frames until the socket would block.
+    fn flush(&mut self) {
+        loop {
+            let Some(message) = self.queue[self.start].as_ref() else {
+                return;
+            };
+            let pending = message.bin[message.written..].to_vec();
+            let Some(sent) = self.write_until_done(&pending) else {
+                self.close_client();
+                return;
+            };
+            if sent < pending.len() {
+                if let Some(message) = self.queue[self.start].as_mut() {
+                    message.written += sent;
+                }
+                return;
+            }
+            self.queue[self.start] = None;
+            if self.start == self.stop {
+                return;
+            }
+            self.start = self.wrap(self.start + 1);
+        }
+    }
+
+    /// `trywrite`: the header, then the term; the bytes sent, or `None` after closing the client.
+    fn try_write(&mut self, data: &[u8]) -> Option<usize> {
+        let mut header = [0u8; 5];
+        header[0] = OP_BINARY;
+        header[1..5].copy_from_slice(&(data.len() as u32).to_be_bytes());
+        let Some(sent) = self.write_until_done(&header) else {
+            self.close_client();
+            return None;
+        };
+        if sent < 5 {
+            return Some(sent);
+        }
+        let Some(body) = self.write_until_done(data) else {
+            self.close_client();
+            return None;
+        };
+        Some(body + 5)
+    }
+
+    /// `trace_ip_output`: one message written by the VM.
+    fn output(&mut self, data: &[u8]) {
+        if self.flags & FLAG_LISTEN_PORT != 0 {
+            if self.flags & FLAG_FILL_ALWAYS != 0 {
+                self.enqueue(data, 0);
+            }
+            return;
+        }
+        if self.queue[self.start].is_some() {
+            self.flush();
+        }
+        if self.queue[self.start].is_none() {
+            if let Some(written) = self.try_write(data)
+                && written < data.len() + 5
+            {
+                self.enqueue(data, written);
+            }
+            return;
+        }
+        self.enqueue(data, 0);
+    }
+}
+
+struct Shared {
+    inner: Mutex<Inner>,
+    listen_port: u16,
+    stopped: AtomicBool,
+}
+
+/// The `trace_ip_drv` driver instance behind one port.
+pub struct TraceIpDriver {
+    shared: Arc<Shared>,
+}
+
+/// Why `trace_ip_drv` refused to start (`ERL_DRV_ERROR_GENERAL`, `einval` to the caller).
+#[derive(Debug)]
+pub struct TraceIpStartError;
+
+/// `sscanf("%d %d %d")` over the arguments after the driver name.
+fn scan_start_args(command: &str) -> Option<(i32, i32, i32)> {
+    let rest = command.strip_prefix("trace_ip_drv")?;
+    let mut numbers = [0i32; 3];
+    let mut cursor = rest;
+    for slot in &mut numbers {
+        let trimmed = cursor.trim_start();
+        let end = trimmed
+            .char_indices()
+            .find(|&(i, c)| !(c.is_ascii_digit() || (i == 0 && (c == '-' || c == '+'))))
+            .map_or(trimmed.len(), |(i, _)| i);
+        *slot = trimmed[..end].parse().ok()?;
+        cursor = &trimmed[end..];
+    }
+    Some((numbers[0], numbers[1], numbers[2]))
+}
+
+impl TraceIpDriver {
+    /// Starts the driver for the open-port command `command`
+    /// (`"trace_ip_drv <Port> <QueueSize> <Flags>"`).
+    ///
+    /// # Errors
+    /// Returns [`TraceIpStartError`] for malformed arguments, a flag value above 3, a
+    /// negative port or queue size, a listen port another `trace_ip_drv` port holds, or
+    /// when the TCP listener cannot be bound.
+    pub fn start(command: &str) -> Result<Self, TraceIpStartError> {
+        let (port_number, queue_size, flags) = scan_start_args(command).ok_or(TraceIpStartError)?;
+        if !(0..=3).contains(&flags) || port_number < 0 || queue_size < 0 {
+            return Err(TraceIpStartError);
+        }
+        let port_number = u16::try_from(port_number).map_err(|_| TraceIpStartError)?;
+        if port_number != 0 && lock(ports_in_use()).contains(&port_number) {
+            return Err(TraceIpStartError);
+        }
+        let listener = bind_listener(port_number).map_err(|_| TraceIpStartError)?;
+        listener
+            .set_nonblocking(true)
+            .map_err(|_| TraceIpStartError)?;
+        let listen_port = listener.local_addr().map_err(|_| TraceIpStartError)?.port();
+        if !lock(ports_in_use()).insert(listen_port) {
+            return Err(TraceIpStartError);
+        }
+        let capacity = queue_size as usize + 1;
+        let shared = Arc::new(Shared {
+            inner: Mutex::new(Inner {
+                flags: flags as u32 | FLAG_LISTEN_PORT,
+                capacity,
+                queue: (0..capacity).map(|_| None).collect(),
+                start: 0,
+                stop: 0,
+                client: None,
+                closed: false,
+            }),
+            listen_port,
+            stopped: AtomicBool::new(false),
+        });
+        let worker = Arc::clone(&shared);
+        std::thread::Builder::new()
+            .name("trace_ip_drv".to_owned())
+            .spawn(move || serve(&worker, &listener))
+            .map_err(|_| {
+                lock(ports_in_use()).remove(&listen_port);
+                TraceIpStartError
+            })?;
+        Ok(Self { shared })
+    }
+
+    /// The TCP port the driver listens on.
+    #[must_use]
+    pub fn listen_port(&self) -> u16 {
+        self.shared.listen_port
+    }
+}
+
+fn bind_listener(port: u16) -> std::io::Result<TcpListener> {
+    // The C driver sets `SO_REUSEADDR`; `std` does so for listeners on Unix.
+    TcpListener::bind(("0.0.0.0", port))
+}
+
+/// Accepts the one client (extra connections are accepted and dropped), flushes the
+/// queue as the socket drains, and notices the client closing.
+fn serve(shared: &Shared, listener: &TcpListener) {
+    let mut scratch = [0u8; 128];
+    while !shared.stopped.load(Ordering::Acquire) {
+        {
+            let mut inner = lock(&shared.inner);
+            if inner.closed {
+                break;
+            }
+            if let Ok((stream, _)) = listener.accept() {
+                if inner.client.is_some() {
+                    drop(stream);
+                } else if stream.set_nonblocking(true).is_ok() {
+                    inner.client = Some(stream);
+                    inner.flags &= !FLAG_LISTEN_PORT;
+                    if inner.queue[inner.start].is_some() {
+                        inner.flush();
+                    }
+                }
+            }
+            if inner.client.is_some() {
+                if inner.queue[inner.start].is_some() {
+                    inner.flush();
+                }
+                let closed = match inner.client.as_mut().map(|c| c.read(&mut scratch)) {
+                    Some(Ok(0)) => true,
+                    Some(Err(e))
+                        if !matches!(
+                            e.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                        ) =>
+                    {
+                        false
+                    }
+                    _ => false,
+                };
+                if closed {
+                    inner.close_client();
+                }
+            }
+        }
+        std::thread::sleep(POLL_INTERVAL);
+    }
+    lock(ports_in_use()).remove(&shared.listen_port);
+}
+
+impl PortDriver for TraceIpDriver {
+    fn driver_name(&self) -> &'static str {
+        "trace_ip_drv"
+    }
+
+    fn try_write_now(&self, data: &[u8]) -> SyncWriteOutcome {
+        let mut inner = lock(&self.shared.inner);
+        if inner.closed {
+            return SyncWriteOutcome::Closed(0);
+        }
+        inner.output(data);
+        SyncWriteOutcome::Completed
+    }
+
+    fn control(&self, command: u32, _data: &[u8]) -> Result<Vec<u8>, u32> {
+        if command == CONTROL_LISTEN_PORT {
+            let port = self.shared.listen_port.to_be_bytes();
+            Ok(vec![0, port[0], port[1]])
+        } else {
+            Err(1)
+        }
+    }
+
+    fn call(&self, _command: u32, _data: &[u8]) -> Result<Vec<u8>, u32> {
+        Err(1)
+    }
+
+    fn control_returns_binary(&self) -> bool {
+        true
+    }
+
+    fn close(&self) {
+        let mut inner = lock(&self.shared.inner);
+        inner.closed = true;
+        inner.flags = 0;
+        if let Some(client) = inner.client.take() {
+            let _ = client.shutdown(Shutdown::Both);
+        }
+        inner.clean_queue();
+        self.shared.stopped.store(true, Ordering::Release);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn start_arguments_scan_like_sscanf() {
+        assert_eq!(
+            scan_start_args("trace_ip_drv 4711 200 2"),
+            Some((4711, 200, 2))
+        );
+        assert_eq!(
+            scan_start_args("trace_ip_drv   0 10 0 trailing"),
+            Some((0, 10, 0))
+        );
+        assert_eq!(scan_start_args("trace_ip_drv -1 5 1"), Some((-1, 5, 1)));
+        assert_eq!(scan_start_args("trace_ip_drv 1 2"), None);
+        assert_eq!(scan_start_args("trace_ip_drv x y z"), None);
+        assert_eq!(scan_start_args("other 1 2 3"), None);
+    }
+
+    #[test]
+    fn invalid_arguments_and_duplicate_ports_do_not_start() {
+        assert!(TraceIpDriver::start("trace_ip_drv 0 10 9").is_err());
+        assert!(TraceIpDriver::start("trace_ip_drv 0 -1 0").is_err());
+        assert!(TraceIpDriver::start("trace_ip_drv -5 1 0").is_err());
+        assert!(TraceIpDriver::start("trace_ip_drv").is_err());
+        let first = TraceIpDriver::start("trace_ip_drv 0 4 2").expect("start");
+        let again = format!("trace_ip_drv {} 4 2", first.listen_port());
+        assert!(TraceIpDriver::start(&again).is_err());
+        first.close();
+    }
+
+    #[test]
+    fn queue_overflow_collapses_into_a_drop_frame() {
+        let mut inner = Inner {
+            flags: FLAG_FILL_ALWAYS | FLAG_LISTEN_PORT,
+            capacity: 4,
+            queue: (0..4).map(|_| None).collect(),
+            start: 0,
+            stop: 0,
+            client: None,
+            closed: false,
+        };
+        for n in 0..10u8 {
+            inner.output(&[n]);
+        }
+        let frames: Vec<Vec<u8>> = inner
+            .queue
+            .iter()
+            .flatten()
+            .map(|m| m.bin.clone())
+            .collect();
+        // Ring of 4: three real messages, then a drop frame counting the other seven.
+        assert_eq!(frames.len(), 4);
+        assert_eq!(frames[0], vec![0, 0, 0, 0, 1, 0]);
+        assert_eq!(frames[1], vec![0, 0, 0, 0, 1, 1]);
+        assert_eq!(frames[2], vec![0, 0, 0, 0, 1, 2]);
+        assert_eq!(frames[3], vec![1, 0, 0, 0, 7]);
+    }
+}

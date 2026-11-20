@@ -3023,6 +3023,12 @@ pub fn try_eval_port_bif<'code>(
                 return Some(port_err(env, ATOM_BADARG));
             };
             match subs.port_control(port_w, cmd, &bytes) {
+                Ok(out_bytes) if subs.port_control_returns_binary(port_w) => {
+                    match crate::beam_ops::alloc_binary_gc(env, &out_bytes) {
+                        Ok(bin) => Some(Ok(bin)),
+                        Err(outcome) => Some(Err(Err(outcome))),
+                    }
+                }
                 Ok(out_bytes) => {
                     let mut list = RawWord::nil();
                     for &b in out_bytes.iter().rev() {

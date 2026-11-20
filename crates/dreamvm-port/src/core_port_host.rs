@@ -20,6 +20,7 @@ use std::os::fd::AsFd;
 use std::os::unix::process::ExitStatusExt;
 
 use crate::ram_file::{RamFilePort, RamReply};
+use crate::trace_ip::TraceIpDriver;
 use dreamvm_core_actor::io_port_driver::{
     ActiveMode, DEFAULT_HIGH_WATERMARK, DEFAULT_LOW_WATERMARK, DirectoryIoTrapHost, IoTrapHost,
     PipeDriver, PortAtomIds, PortCmdResult, PortConfig as CoreActorPortConfig, PortDriver,
@@ -265,7 +266,11 @@ pub enum CorePortOpenName {
     /// Nonblocking simulated TCP socket driver (`tcp_inet`).
     TcpSim(Arc<TcpSocketSimDriver>),
     /// Linked-in in-memory file driver (`ram_file_drv`), backing `file:open(Data, [ram, ...])`.
-    RamFile,
+    /// Carries the full open command, which is also the port's `name`.
+    RamFile(String),
+    /// Linked-in `runtime_tools` trace port (`trace_ip_drv`), backing `dbg:trace_port(ip, _)`.
+    /// Carries the full open command (`"trace_ip_drv <Port> <QueueSize> <Flags>"`).
+    TraceIp(String),
 }
 
 /// Options governing [`CorePortHost::open_port`] (`open_port/2`).
@@ -836,7 +841,7 @@ impl CorePortHost {
                 self.record_meta(port, "tcp_inet".to_owned(), None, &opts);
                 Ok(port)
             }
-            CorePortOpenName::RamFile => {
+            CorePortOpenName::RamFile(command) => {
                 let state = Arc::new(Mutex::new(RamFilePort::new(opts.binary_mode)));
                 let port = self.table.open_port(
                     sched_home,
@@ -847,8 +852,22 @@ impl CorePortHost {
                     table_cfg,
                     self.trap_host.as_ref(),
                 )?;
-                self.record_meta(port, "ram_file_drv".to_owned(), None, &opts);
+                self.record_meta(port, command, None, &opts);
                 lock_poisoned(&self.ram_files).insert(port.0, Arc::downgrade(&state));
+                Ok(port)
+            }
+            CorePortOpenName::TraceIp(command) => {
+                let driver = TraceIpDriver::start(&command).map_err(|_| {
+                    CorePortErr::Io(std::io::Error::from(std::io::ErrorKind::InvalidInput))
+                })?;
+                let port = self.table.open_port(
+                    sched_home,
+                    owner_pid,
+                    PortDriverKind::Custom(Box::new(driver)),
+                    table_cfg,
+                    self.trap_host.as_ref(),
+                )?;
+                self.record_meta(port, command, None, &opts);
                 Ok(port)
             }
             CorePortOpenName::Spawn(cmd_str) => {
@@ -1256,6 +1275,12 @@ impl CorePortHost {
         data: &[u8],
     ) -> Result<Vec<u8>, CorePortErr> {
         Ok(self.table.port_control(port, command, data)?)
+    }
+
+    /// Whether `erlang:port_control/3` on `port` answers a binary instead of a byte list.
+    #[must_use]
+    pub fn port_control_returns_binary(&self, port: RawWord) -> bool {
+        self.table.port_control_returns_binary(port)
     }
 
     /// Invokes `erlang:port_call/3`.
@@ -2020,7 +2045,8 @@ pub fn parse_core_open_port_args(
         }
         // A `{spawn, Name}` whose first word names a linked-in driver opens that driver.
         match cmd_str.split(' ').next() {
-            Some("ram_file_drv") => CorePortOpenName::RamFile,
+            Some("ram_file_drv") => CorePortOpenName::RamFile(cmd_str),
+            Some("trace_ip_drv") => CorePortOpenName::TraceIp(cmd_str),
             _ => CorePortOpenName::Spawn(cmd_str),
         }
     } else if kind_atom == port_atoms.spawn_executable {
@@ -2031,7 +2057,7 @@ pub fn parse_core_open_port_args(
         }
         match cmd_str.as_str() {
             "pipe_drv" => CorePortOpenName::Pipe,
-            "ram_file_drv" => CorePortOpenName::RamFile,
+            "ram_file_drv" => CorePortOpenName::RamFile(cmd_str),
             "tcp_inet" => CorePortOpenName::TcpSim(Arc::new(TcpSocketSimDriver::new())),
             _ => return Err(CorePortErr::BadArg),
         }

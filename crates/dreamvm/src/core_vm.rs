@@ -2358,6 +2358,10 @@ impl dreamvm_core_actor::CoreSubsystemHooks for CoreVmSubsystems {
             .map_err(|e| self.map_port_err(e))
     }
 
+    fn port_control_returns_binary(&self, port: RawWord) -> bool {
+        self.port_host.port_control_returns_binary(port)
+    }
+
     fn port_call(&self, port: RawWord, cmd: u32, data: &[u8]) -> Result<Vec<u8>, u32> {
         self.port_host
             .port_call(port, cmd, data)

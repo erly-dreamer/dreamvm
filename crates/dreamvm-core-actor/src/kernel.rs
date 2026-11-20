@@ -1089,6 +1089,12 @@ pub trait CoreSubsystemHooks: Send + Sync {
         Err(ATOM_BADARG)
     }
 
+    /// Whether `erlang:port_control/3` on `port` answers a binary (the driver set
+    /// `PORT_CONTROL_FLAG_BINARY`) instead of the default byte list.
+    fn port_control_returns_binary(&self, port: RawWord) -> bool {
+        false
+    }
+
     /// `erlang:port_call/3` / `erts_internal:port_call/3`.
     fn port_call(&self, port: RawWord, cmd: u32, data: &[u8]) -> Result<Vec<u8>, u32> {
         Err(ATOM_BADARG)

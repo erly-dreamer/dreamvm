@@ -283,6 +283,12 @@ pub trait PortDriver: Send + Sync {
     fn control(&self, command: u32, data: &[u8]) -> Result<Vec<u8>, u32>;
     fn call(&self, command: u32, data: &[u8]) -> Result<Vec<u8>, u32>;
     fn close(&self);
+
+    /// Whether `port_control/3` answers a binary (the driver set
+    /// `PORT_CONTROL_FLAG_BINARY`) rather than the default byte list.
+    fn control_returns_binary(&self) -> bool {
+        false
+    }
 }
 
 /// Zero-overhead simulated nonblocking TCP socket driver (`tcp_inet`) supporting configurable
@@ -471,6 +477,15 @@ impl PortDriverKind {
             Self::TcpSocketSim(d) => d.call(command, data),
             Self::Pipe(d) => d.call(command, data),
             Self::Custom(d) => d.call(command, data),
+        }
+    }
+
+    #[inline]
+    pub fn control_returns_binary(&self) -> bool {
+        match self {
+            Self::TcpSocketSim(d) => d.control_returns_binary(),
+            Self::Pipe(d) => d.control_returns_binary(),
+            Self::Custom(d) => d.control_returns_binary(),
         }
     }
 
@@ -2486,6 +2501,24 @@ impl PortTable {
             drv
         };
         drv.control(cmd, data).map_err(|_| PortError::BadArg)
+    }
+
+    /// Whether `port_control/3` on `port` answers a binary instead of a byte list.
+    pub fn port_control_returns_binary(&self, port: RawWord) -> bool {
+        let Some((sched_home, generation, local_id)) = unpack_local_port(port) else {
+            return false;
+        };
+        let Some(slot) = self.slot_arc(local_id) else {
+            return false;
+        };
+        let inner = lock_mutex(&slot.inner);
+        inner.alive
+            && inner.sched_home == sched_home
+            && inner.generation == generation
+            && inner
+                .driver
+                .as_ref()
+                .is_some_and(|driver| driver.control_returns_binary())
     }
 
     pub fn port_call(&self, port: RawWord, cmd: u32, data: &[u8]) -> Result<Vec<u8>, PortError> {

@@ -61,9 +61,11 @@ raw() ->
     Q = erlang:open_port({spawn_driver, "ram_file_drv"}, [binary]),
     line("driver_open", cmd(Q, <<1, 3:32, "xyz">>)),
     line("driver_get", cmd(Q, <<30>>)),
+    line("driver_name", erlang:port_info(Q, name)),
     true = erlang:port_close(Q),
     R = erlang:open_port({spawn, "ram_file_drv with arguments"}, [binary]),
     line("spawn_with_args", cmd(R, <<1, 1:32, "q">>)),
+    line("spawn_with_args_name", erlang:port_info(R, name)),
     true = erlang:port_close(R),
     line("no_such_driver", guarded(fun() -> erlang:open_port({spawn_driver, "no_such_drv"}, []) end)),
     line("both_flags", guarded(fun() ->
