@@ -1022,6 +1022,9 @@ struct CoreSharedState {
     cookies: RwLock<CoreCookieTable>,
     peers: Mutex<BTreeMap<NodeName, PeerPoolEntry>>,
     pending_outbound_dials: Mutex<BTreeMap<NodeName, u64>>,
+    /// One connection attempt per peer at a time: a caller that finds one in
+    /// flight waits for it, as OTP callers wait on a pending dist entry.
+    connect_attempts: Mutex<BTreeMap<NodeName, Arc<tokio::sync::Mutex<()>>>>,
     next_dial_id: AtomicU64,
     peer_admitted_notify: Notify,
     known_nodes: Mutex<BTreeSet<NodeName>>,
@@ -1265,6 +1268,7 @@ impl CoreDreamNode {
             cookies: RwLock::new(CoreCookieTable::new(cookie)),
             peers: Mutex::new(BTreeMap::new()),
             pending_outbound_dials: Mutex::new(BTreeMap::new()),
+            connect_attempts: Mutex::new(BTreeMap::new()),
             next_dial_id: AtomicU64::new(1),
             peer_admitted_notify: Notify::new(),
             known_nodes: Mutex::new(BTreeSet::new()),
@@ -1816,6 +1820,23 @@ impl CoreDreamNode {
     /// Returns [`CoreNodeError`] if EPMD resolution, TCP/TLS connect, or handshake fails.
     pub async fn connect_node(&self, peer: &NodeName) -> Result<bool, CoreNodeError> {
         if *peer == self.shared.local_name || self.is_connected(peer) {
+            return Ok(true);
+        }
+        let attempt = Arc::clone(
+            self.shared
+                .connect_attempts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .entry(peer.clone())
+                .or_default(),
+        );
+        let Ok(_attempt) = attempt.try_lock() else {
+            // A second dial would race the first into the peer's acceptor, which
+            // keeps the later connection and drops the earlier one.
+            drop(attempt.lock().await);
+            return Ok(self.is_connected(peer));
+        };
+        if self.is_connected(peer) {
             return Ok(true);
         }
         {
