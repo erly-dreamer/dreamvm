@@ -2096,14 +2096,29 @@ pub fn raise_beam_error(
     class_atom: u32,
     reason: RawWord,
 ) -> Result<usize, TurnOutcome> {
-    if class_atom == ATOM_ERROR
-        && let Some((m, f, arity)) = env.raising_bif.take()
-    {
-        let args = env.regs[..arity as usize].to_vec();
-        let module = error_info_module_for(env.atoms, m, reason);
-        return raise_bif_error_with_info(env, pc, reds, reason, m, f, &args, module, None);
+    if class_atom == ATOM_ERROR && env.raising_bif.is_some() {
+        return raise_bif_cause(env, pc, reds, reason, None);
     }
     raise_or_unwind(env, pc, reds, class_atom, reason, None)
+}
+
+/// Raises `error:Reason` from the running kernel BIF ([`InterpTurnEnv::raising_bif`])
+/// with `cause` in its `error_info`, as a BIF that sets `EXF_HAS_EXT_INFO` reports
+/// it, so the formatter can name the offending argument. Without a running kernel
+/// BIF it raises plainly.
+pub fn raise_bif_cause(
+    env: &mut InterpTurnEnv<'_, '_>,
+    pc: usize,
+    reds: u32,
+    reason: RawWord,
+    cause: Option<&str>,
+) -> Result<usize, TurnOutcome> {
+    let Some((m, f, arity)) = env.raising_bif.take() else {
+        return raise_or_unwind(env, pc, reds, ATOM_ERROR, reason, None);
+    };
+    let args = env.regs[..arity as usize].to_vec();
+    let module = error_info_module_for(env.atoms, m, reason);
+    raise_bif_error_with_info(env, pc, reds, reason, m, f, &args, module, cause)
 }
 
 #[inline]
@@ -4309,6 +4324,23 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
         {
             *reds = reds.saturating_sub(1);
             return match rres {
+                Ok(val) => finish_bif_call_return(env, pc, *reds, val, is_tail, kctx),
+                Err(handler_or_out) => handler_or_out.map(Some),
+            };
+        }
+        if mname == "erts_debug"
+            && let Some(kc) = kctx.as_deref_mut()
+            && let Some(is_res) = crate::trace_ops::try_eval_internal_state_bif(
+                env,
+                kc,
+                pc,
+                *reds,
+                fname.as_str(),
+                arity,
+            )
+        {
+            *reds = reds.saturating_sub(1);
+            return match is_res {
                 Ok(val) => finish_bif_call_return(env, pc, *reds, val, is_tail, kctx),
                 Err(handler_or_out) => handler_or_out.map(Some),
             };

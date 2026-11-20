@@ -18,13 +18,13 @@ use dreamvm_core_heap::RegionOwner;
 use dreamvm_core_heap::ets_full::CompiledTraceMatchSpec;
 use dreamvm_core_heap::region::ensure_proc_vec_space;
 use dreamvm_core_word::{
-    ATOM_BADARG, ATOM_ERROR, ATOM_FALSE, ATOM_OK, ATOM_TRUE, ATOM_UNDEFINED, AtomTable, RawWord,
-    SPACE_YOUNG, TAG_CONS, TAG_TUPLE,
+    ATOM_BADARG, ATOM_ERROR, ATOM_FALSE, ATOM_OK, ATOM_TRUE, ATOM_UNDEF, ATOM_UNDEFINED, AtomTable,
+    RawWord, SPACE_YOUNG, TAG_CONS, TAG_TUPLE,
 };
 
 use crate::beam_ops::{
     alloc_cons_gc, alloc_tuple_gc, bool_word, ensure_cold_state, eq_exact, raise_beam_error,
-    raise_bif_error_with_frame, unpack_proper_list,
+    raise_bif_cause, raise_bif_error_with_frame, unpack_proper_list,
 };
 use crate::cluster::{KernelTurnCtx, KernelTurnEvent};
 use crate::interp::{InterpTurnEnv, exceeds_max_heap_kill, gc_turn_roots, gc_turn_roots_full};
@@ -1934,45 +1934,48 @@ fn eval_trace_pattern(
 
     let mut local_scope = false;
     let mut call_count = false;
-    let mut call_trace = !has_flag_list;
+    let mut call_trace = false;
+    let (mut saw_local, mut saw_global) = (false, false);
     if has_flag_list {
         let Some(flags) = unpack_proper_list(env.heap, env.regs[2]) else {
-            return Err(raise_beam_error(
+            return Err(raise_bif_cause(
                 env,
                 pc,
                 reds,
-                ATOM_ERROR,
                 RawWord::atom(ATOM_BADARG),
+                Some("badopt"),
             ));
         };
         for fl in flags {
             let Some(fl_name) = fl.as_atom().and_then(|id| atoms.resolve(id)) else {
-                return Err(raise_beam_error(
+                return Err(raise_bif_cause(
                     env,
                     pc,
                     reds,
-                    ATOM_ERROR,
                     RawWord::atom(ATOM_BADARG),
+                    Some("badopt"),
                 ));
             };
             match fl_name.as_str() {
                 // A `call_count` breakpoint counts calls; it installs no call trace.
                 "call_count" => call_count = true,
                 "local" | "meta" | "call_time" | "call_memory" => {
+                    saw_local |= fl_name.as_str() == "local";
                     local_scope = true;
                     call_trace = true;
                 }
                 "global" => {
+                    saw_global = true;
                     local_scope = false;
                     call_trace = true;
                 }
                 _ => {
-                    return Err(raise_beam_error(
+                    return Err(raise_bif_cause(
                         env,
                         pc,
                         reds,
-                        ATOM_ERROR,
                         RawWord::atom(ATOM_BADARG),
+                        Some("badopt"),
                     ));
                 }
             }
@@ -1985,6 +1988,72 @@ fn eval_trace_pattern(
     {
         return Ok(RawWord::small(0));
     }
+
+    // `global` excludes `local` (`erts_internal_trace_pattern`). Without a
+    // breakpoint flag the pattern is a call trace, `global` by default.
+    if saw_local && saw_global {
+        return Err(raise_bif_cause(
+            env,
+            pc,
+            reds,
+            RawWord::atom(ATOM_BADARG),
+            Some("badopt"),
+        ));
+    }
+    let call_trace = call_trace || !call_count;
+    // OTP checks the option list, then the match specification, then the MFA
+    // (`erts_internal_trace_pattern`, erl_bif_trace.c).
+    let count_op = if call_count {
+        match ms_w.as_atom().and_then(|id| atoms.resolve(id)).as_deref() {
+            Some("true") => Some(CallCountOp::Start),
+            Some("false") => Some(CallCountOp::Stop),
+            Some("restart") => Some(CallCountOp::Restart),
+            Some("pause") => Some(CallCountOp::Pause),
+            _ => {
+                return Err(raise_bif_cause(
+                    env,
+                    pc,
+                    reds,
+                    RawWord::atom(ATOM_BADARG),
+                    Some("call_count"),
+                ));
+            }
+        }
+    } else {
+        None
+    };
+
+    let spec_opt: Option<Arc<CompiledTraceMatchSpec>> =
+        if !call_trace || ms_w == RawWord::atom(ATOM_FALSE) {
+            None
+        } else if ms_w == RawWord::atom(ATOM_TRUE) {
+            Some(Arc::new(CompiledTraceMatchSpec::compile_all_true()))
+        } else if ms_w.as_atom().and_then(|id| atoms.resolve(id)).as_deref() == Some("restart")
+            || ms_w.as_atom().and_then(|id| atoms.resolve(id)).as_deref() == Some("pause")
+        {
+            return Ok(RawWord::small(0));
+        } else {
+            let compiled = env
+                .heap
+                .with_heap_mut(|h| CompiledTraceMatchSpec::compile_from_heap(h, atoms, ms_w));
+            match compiled {
+                Some((Ok(spec), ov)) => {
+                    if let Some(ov_ref) = ov {
+                        gc_turn_roots(env, Some(&ov_ref), 0);
+                    }
+                    Some(Arc::new(spec))
+                }
+                _ => {
+                    return Err(raise_bif_cause(
+                        env,
+                        pc,
+                        reds,
+                        RawWord::atom(ATOM_BADARG),
+                        Some("match_spec"),
+                    ));
+                }
+            }
+        };
 
     let parsed_mfa = env
         .heap
@@ -2030,58 +2099,12 @@ fn eval_trace_pattern(
         ));
     };
 
-    if call_count {
-        let op = match ms_w.as_atom().and_then(|id| atoms.resolve(id)).as_deref() {
-            Some("true") => CallCountOp::Start,
-            Some("false") => CallCountOp::Stop,
-            Some("restart") => CallCountOp::Restart,
-            Some("pause") => CallCountOp::Pause,
-            _ => {
-                return Err(raise_beam_error(
-                    env,
-                    pc,
-                    reds,
-                    ATOM_ERROR,
-                    RawWord::atom(ATOM_BADARG),
-                ));
-            }
-        };
+    if let Some(op) = count_op {
         let matched = cs.set_call_count(mod_pat, fun_pat, arity_pat, op);
         if !call_trace {
             return Ok(RawWord::small(matched as i64));
         }
     }
-
-    let spec_opt: Option<Arc<CompiledTraceMatchSpec>> = if ms_w == RawWord::atom(ATOM_FALSE) {
-        None
-    } else if ms_w == RawWord::atom(ATOM_TRUE) {
-        Some(Arc::new(CompiledTraceMatchSpec::compile_all_true()))
-    } else if ms_w.as_atom().and_then(|id| atoms.resolve(id)).as_deref() == Some("restart")
-        || ms_w.as_atom().and_then(|id| atoms.resolve(id)).as_deref() == Some("pause")
-    {
-        return Ok(RawWord::small(0));
-    } else {
-        let compiled = env
-            .heap
-            .with_heap_mut(|h| CompiledTraceMatchSpec::compile_from_heap(h, atoms, ms_w));
-        match compiled {
-            Some((Ok(spec), ov)) => {
-                if let Some(ov_ref) = ov {
-                    gc_turn_roots(env, Some(&ov_ref), 0);
-                }
-                Some(Arc::new(spec))
-            }
-            _ => {
-                return Err(raise_beam_error(
-                    env,
-                    pc,
-                    reds,
-                    ATOM_ERROR,
-                    RawWord::atom(ATOM_BADARG),
-                ));
-            }
-        }
-    };
 
     let matched = cs.set_trace_pattern(mod_pat, fun_pat, arity_pat, local_scope, spec_opt);
     Ok(RawWord::small(matched as i64))
@@ -2295,15 +2318,15 @@ fn eval_trace_info(
         };
     }
 
-    Err(raise_beam_error(
+    // Neither a pid, a port, nor an MFA: `badopt` names the tracee argument.
+    Err(raise_bif_cause(
         env,
         pc,
         reds,
-        ATOM_ERROR,
         RawWord::atom(ATOM_BADARG),
+        Some("badopt"),
     ))
 }
-
 fn eval_seq_trace(
     env: &mut InterpTurnEnv<'_, '_>,
     kctx: &mut KernelTurnCtx<'_>,

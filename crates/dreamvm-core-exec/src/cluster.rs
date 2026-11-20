@@ -1140,12 +1140,12 @@ pub fn try_eval_kernel_bif<'code>(
                 kctx.default_young_cap,
                 kctx.dir.num_schedulers(),
             ) else {
-                return Some(Err(raise_beam_error(
+                return Some(Err(crate::beam_ops::raise_bif_cause(
                     env,
                     pc,
                     *reds,
-                    ATOM_ERROR,
                     RawWord::atom(ATOM_BADARG),
+                    Some("badopt"),
                 )));
             };
             Some(spawn_closure_with_opts(
@@ -1176,12 +1176,12 @@ pub fn try_eval_kernel_bif<'code>(
                 kctx.default_young_cap,
                 kctx.dir.num_schedulers(),
             ) else {
-                return Some(Err(raise_beam_error(
+                return Some(Err(crate::beam_ops::raise_bif_cause(
                     env,
                     pc,
                     *reds,
-                    ATOM_ERROR,
                     RawWord::atom(ATOM_BADARG),
+                    Some("badopt"),
                 )));
             };
             Some(spawn_mfa_with_opts(
@@ -1283,7 +1283,7 @@ pub fn try_eval_kernel_bif<'code>(
                 let mon_ref_id = alloc_kernel_ref_id();
                 let Some(port) = port else {
                     return Some(Ok(enqueue_named_noproc_down(
-                        env, kctx, mon_ref_id, ATOM_PORT, name,
+                        env, kctx, mon_ref_id, ATOM_PORT, name, false,
                     )));
                 };
                 if let Some(subs) = kctx.dir.subsystems()
@@ -1334,24 +1334,24 @@ pub fn try_eval_kernel_bif<'code>(
                 }
             }
             if kind != RawWord::atom(ATOM_PROCESS) {
-                return Some(Err(raise_beam_error(
+                return Some(Err(crate::beam_ops::raise_bif_cause(
                     env,
                     pc,
                     *reds,
-                    ATOM_ERROR,
                     RawWord::atom(ATOM_BADARG),
+                    Some("badtype"),
                 )));
             }
             let mut alias_mode: u8 = 0; // 0 = none, 1 = explicit_unalias, 2 = demonitor, 3 = reply_demonitor
             let mut alias_prio = false;
             if arity == 3 {
                 let Some(opts) = unpack_proper_list(env.heap, env.regs[2]) else {
-                    return Some(Err(raise_beam_error(
+                    return Some(Err(crate::beam_ops::raise_bif_cause(
                         env,
                         pc,
                         *reds,
-                        ATOM_ERROR,
                         RawWord::atom(ATOM_BADARG),
+                        Some("badopt"),
                     )));
                 };
                 for opt in opts {
@@ -1363,12 +1363,12 @@ pub fn try_eval_kernel_bif<'code>(
                             alias_prio = true;
                             continue;
                         }
-                        return Some(Err(raise_beam_error(
+                        return Some(Err(crate::beam_ops::raise_bif_cause(
                             env,
                             pc,
                             *reds,
-                            ATOM_ERROR,
                             RawWord::atom(ATOM_BADARG),
+                            Some("badopt"),
                         )));
                     }
                     let kv = env
@@ -1383,12 +1383,12 @@ pub fn try_eval_kernel_bif<'code>(
                         })
                         .flatten();
                     let Some((k_atom, v_word)) = kv else {
-                        return Some(Err(raise_beam_error(
+                        return Some(Err(crate::beam_ops::raise_bif_cause(
                             env,
                             pc,
                             *reds,
-                            ATOM_ERROR,
                             RawWord::atom(ATOM_BADARG),
+                            Some("badopt"),
                         )));
                     };
                     let k_str = env.atoms.and_then(|a| a.resolve(k_atom));
@@ -1402,24 +1402,24 @@ pub fn try_eval_kernel_bif<'code>(
                                 Some("demonitor") => 2,
                                 Some("reply_demonitor") => 3,
                                 _ => {
-                                    return Some(Err(raise_beam_error(
+                                    return Some(Err(crate::beam_ops::raise_bif_cause(
                                         env,
                                         pc,
                                         *reds,
-                                        ATOM_ERROR,
                                         RawWord::atom(ATOM_BADARG),
+                                        Some("badopt"),
                                     )));
                                 }
                             };
                         }
                         Some("tag") => {}
                         _ => {
-                            return Some(Err(raise_beam_error(
+                            return Some(Err(crate::beam_ops::raise_bif_cause(
                                 env,
                                 pc,
                                 *reds,
-                                ATOM_ERROR,
                                 RawWord::atom(ATOM_BADARG),
+                                Some("badopt"),
                             )));
                         }
                     }
@@ -1613,6 +1613,7 @@ pub fn try_eval_kernel_bif<'code>(
                     mon_ref_id,
                     ATOM_PROCESS,
                     named_target_atom,
+                    alias_prio,
                 )));
             }
             let ref_w = alloc_local_ref_gc(env, mon_ref_id);
@@ -5443,7 +5444,7 @@ fn eval_one_process_info_item(
                     .and_then(|c| c.error_handler)
                     .unwrap_or_else(|| atoms.intern("error_handler")),
             ),
-            "monitors" => process_info_monitors(env, kctx, atoms),
+            "monitors" => process_info_monitors(env, kctx),
             "monitored_by" => {
                 let mut list = RawWord::nil();
                 for m in kctx.monitored_by {
@@ -5630,13 +5631,15 @@ fn spawn_trace(
 }
 
 /// Queues `{'DOWN', Ref, Kind, {Name, Node}, noproc}` for a monitor whose name
-/// resolved to nothing of that kind (`monitor_2` in bif.c), returning `Ref`.
+/// resolved to nothing of that kind (`monitor_2` in bif.c), returning `Ref`. A
+/// `priority` monitor's DOWN goes to the priority section of the mailbox.
 fn enqueue_named_noproc_down(
     env: &mut InterpTurnEnv<'_, '_>,
     kctx: &KernelTurnCtx<'_>,
     mon_ref_id: u64,
     kind: u32,
     name: u32,
+    priority: bool,
 ) -> RawWord {
     let name_obj = alloc_tuple_gc(
         env,
@@ -5661,8 +5664,13 @@ fn enqueue_named_noproc_down(
     env.heap.young[top + 6] = name_obj;
     env.heap.young[top + 7] = RawWord::atom(kctx.dir.atom_noproc);
     env.heap.young_top = top + 8;
-    env.mailbox
-        .push_back(RawWord::direct(TAG_TUPLE, SPACE_YOUNG, top + 2));
+    let down = RawWord::direct(TAG_TUPLE, SPACE_YOUNG, top + 2);
+    if priority {
+        env.mailbox
+            .push_priority(*env.msg_head, env.prio_save_cursor, env.save_cursor, down);
+    } else {
+        env.mailbox.push_back(down);
+    }
     ref_w
 }
 
@@ -5670,11 +5678,7 @@ fn enqueue_named_noproc_down(
 /// holds, or `{process | port, {Name, Node}}` for one created by registered name
 /// (`ERTS_PI_IX_MONITORS` in erl_bif_info.c), newest first. Socket and remote
 /// monitors are not listed.
-fn process_info_monitors(
-    env: &mut InterpTurnEnv<'_, '_>,
-    kctx: &KernelTurnCtx<'_>,
-    atoms: &AtomTable,
-) -> RawWord {
+fn process_info_monitors(env: &mut InterpTurnEnv<'_, '_>, kctx: &KernelTurnCtx<'_>) -> RawWord {
     let held: Vec<OriginMonitor> = env
         .cold_suspended
         .as_ref()
@@ -5686,7 +5690,7 @@ fn process_info_monitors(
                 .collect()
         })
         .unwrap_or_default();
-    let port_atom = RawWord::atom(atoms.intern("port"));
+    let port_atom = RawWord::atom(ATOM_PORT);
     let mut list = RawWord::nil();
     for m in held {
         let kind = if m.target.as_port().is_some() {
@@ -10444,9 +10448,16 @@ struct ProcessInfoScope<'s> {
 /// `badarg`. The process's registers, stack, and position are left as they were.
 fn answer_process_info(actor: &mut Actor, ask: ProcessInfoAsk, scope: ProcessInfoScope<'_>) {
     let pid = actor.hot.pid;
-    // Between turns the process is not running: report what OTP's signal handler sees.
+    // Between turns the process is not running: report what OTP's signal handler sees. A
+    // sender parked on a busy port is suspended, as OTP suspends it until the port drains.
+    let parked_on_port = actor
+        .exec
+        .cold_suspended
+        .as_ref()
+        .is_some_and(|c| c.parked_on_busy_port);
     let self_status = match actor.hot.status {
         ActorStatus::Suspended => "suspended",
+        _ if parked_on_port => "suspended",
         ActorStatus::WaitingRecv | ActorStatus::WaitingTimer => "waiting",
         _ => "runnable",
     };

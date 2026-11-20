@@ -19,12 +19,7 @@ use support::{dream_bin, otp_root, tempdir};
 fn read_file_info_access_matches_pinned_otp() {
     let Some(otp) = otp_root() else { return };
     let dir = tempdir("file-info-access");
-    for (name, mode) in [
-        ("ro", 0o444),
-        ("rw", 0o644),
-        ("wo", 0o222),
-        ("none", 0o000),
-    ] {
+    for (name, mode) in [("ro", 0o444), ("rw", 0o644), ("wo", 0o222), ("none", 0o000)] {
         let path = dir.join(name);
         std::fs::write(&path, b"x").expect("write probe file");
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode))
