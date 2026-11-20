@@ -13,8 +13,8 @@ use dreamvm_core_actor::trace_registry::{ProfileTimestamp, ShardControl};
 use dreamvm_core_actor::{
     ALIAS_PRIORITY_FLAG, ALIAS_REF_FLAG, Actor, ActorStatus, AsyncActorBody, AsyncFutureHome,
     AsyncHandle, AsyncPoll, AsyncTurnCtx, DetachedTerm, ExecutionHome, FiberCoroutine, FlightKind,
-    FlightRing, HomeTag, LocalTimerWheel, MigrationError, MonitorEntry, OutboundMsg, PendingSpawn,
-    PidSlotDirectory, ScopedBridge, ScopedHomeHandle, ScopedProcessCtx, ServiceHome,
+    FlightRing, HomeTag, LocalTimerWheel, MaxHeapSize, MigrationError, MonitorEntry, OutboundMsg,
+    PendingSpawn, PidSlotDirectory, ScopedBridge, ScopedHomeHandle, ScopedProcessCtx, ServiceHome,
     ServiceHomeObj, SignalEnvelope, SignalFoldResult, SpawnMemOpts, SpawnRefusal, SpawnTarget,
     SuspendSignal, ThreadBridge, ThreadCtx, ThreadHomeHandle, ThreadOutboundEffect, ThreadTierPool,
     TimerToken, TurnOutcome, TurnOutcomeView, TypedGenServer, XRegFile, alloc_kernel_ref_id,
@@ -2994,12 +2994,12 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
                         do_mon = true;
                     }
                     Some("max_heap_size") => {
-                        let Some((sz, kl, _)) = parse_max_heap_opt(env, v_w) else {
+                        let Some(max_heap) = parse_max_heap_opt(env, v_w, MaxHeapSize::DEFAULT)
+                        else {
                             bad_opt = true;
                             continue;
                         };
-                        mem_opts.max_heap_size = sz;
-                        mem_opts.max_heap_kill = kl;
+                        mem_opts.max_heap = max_heap;
                     }
                     Some("min_bin_vheap_size") => {
                         let Some(w) = v_w.as_small().filter(|&n| n >= 0) else {
@@ -3800,42 +3800,50 @@ fn eval_cancel_or_read_timer_bif<'code>(
     Ok(res_w)
 }
 
-fn parse_max_heap_opt(env: &InterpTurnEnv<'_, '_>, val_w: RawWord) -> Option<(u64, bool, bool)> {
-    if let Some(sz) = val_w.as_small().filter(|&n| n >= 0) {
-        return Some((sz as u64, true, true));
+/// Parses a `max_heap_size` value like `erts_max_heap_size` (`erl_gc.c`): an
+/// integer size, or a map whose mandatory `size` is joined by optional boolean
+/// `kill`, `error_logger`, and `include_shared_binaries` overrides of `base`.
+/// Other map keys are ignored.
+fn parse_max_heap_opt(
+    env: &InterpTurnEnv<'_, '_>,
+    val_w: RawWord,
+    base: MaxHeapSize,
+) -> Option<MaxHeapSize> {
+    if let Some(sz) = val_w.as_small() {
+        return u64::try_from(sz)
+            .ok()
+            .map(|size| MaxHeapSize { size, ..base });
     }
     let atoms = env.atoms?;
     env.heap
         .with_turn_read(val_w, |read, _| {
-            let pairs = collect_map_pairs(read, val_w);
-            if pairs.is_empty() {
-                return None;
-            }
-            let mut size = 0u64;
-            let mut kill = true;
-            let mut error_logger = true;
-            for (k, v) in pairs {
-                let k_str = atoms.resolve(k.as_atom()?)?;
-                match k_str.as_str() {
-                    "size" => size = v.as_small().filter(|&n| n >= 0)? as u64,
-                    "kill" => {
-                        if v == RawWord::atom(ATOM_TRUE) {
-                            kill = true;
-                        } else if v == RawWord::atom(ATOM_FALSE) {
-                            kill = false;
-                        } else {
-                            return None;
-                        }
+            // A non-map reads as no pairs and fails the mandatory `size`.
+            let mut size = None;
+            let mut setting = base;
+            for (k, v) in collect_map_pairs(read, val_w) {
+                let Some(key) = k.as_atom().and_then(|a| atoms.resolve(a)) else {
+                    continue;
+                };
+                let flag = match key.as_str() {
+                    "size" => {
+                        size = Some(v.as_small().and_then(|n| u64::try_from(n).ok())?);
+                        continue;
                     }
-                    "error_logger" | "include_shared_binaries" => {
-                        if k_str.as_str() == "error_logger" {
-                            error_logger = v == RawWord::atom(ATOM_TRUE);
-                        }
-                    }
+                    "kill" => &mut setting.kill,
+                    "error_logger" => &mut setting.error_logger,
+                    "include_shared_binaries" => &mut setting.include_shared_binaries,
+                    _ => continue,
+                };
+                *flag = match v {
+                    w if w == RawWord::atom(ATOM_TRUE) => true,
+                    w if w == RawWord::atom(ATOM_FALSE) => false,
                     _ => return None,
-                }
+                };
             }
-            Some((size, kill, error_logger))
+            Some(MaxHeapSize {
+                size: size?,
+                ..setting
+            })
         })
         .flatten()
 }
@@ -3875,9 +3883,7 @@ fn parse_spawn_opts(
             .flatten()?;
         match atoms.resolve(kv.0)?.as_str() {
             "max_heap_size" => {
-                let (sz, kl, _) = parse_max_heap_opt(env, kv.1)?;
-                mem_opts.max_heap_size = sz;
-                mem_opts.max_heap_kill = kl;
+                mem_opts.max_heap = parse_max_heap_opt(env, kv.1, MaxHeapSize::DEFAULT)?;
             }
             "min_bin_vheap_size" => {
                 let w = kv.1.as_small().filter(|&n| n >= 0)? as u64;
@@ -4312,7 +4318,7 @@ fn eval_process_flag(
             Ok(RawWord::small(i64::from(prev)))
         }
         "max_heap_size" => {
-            let Some((new_sz, new_kill, new_err_log)) = parse_max_heap_opt(env, val_w) else {
+            let Some(new) = parse_max_heap_opt(env, val_w, MaxHeapSize::DEFAULT) else {
                 return Err(raise_beam_error(
                     env,
                     pc,
@@ -4322,12 +4328,7 @@ fn eval_process_flag(
                 ));
             };
             let cold = ensure_cold_state(env.cold_suspended);
-            let prev_sz = cold.max_heap_size;
-            let prev_kill = cold.max_heap_kill;
-            let prev_err = cold.max_heap_error_logger;
-            cold.max_heap_size = new_sz;
-            cold.max_heap_kill = new_kill;
-            cold.max_heap_error_logger = new_err_log;
+            let prev = core::mem::replace(&mut cold.max_heap, new);
             let k_el = RawWord::atom(atoms.intern("error_logger"));
             let k_kl = RawWord::atom(atoms.intern("kill"));
             let k_sz = RawWord::atom(atoms.intern("size"));
@@ -4335,9 +4336,9 @@ fn eval_process_flag(
                 alloc_flatmap_pairs_raw(
                     h,
                     &[
-                        (k_el, bool_word(prev_err)),
-                        (k_kl, bool_word(prev_kill)),
-                        (k_sz, RawWord::small(prev_sz as i64)),
+                        (k_el, bool_word(prev.error_logger)),
+                        (k_kl, bool_word(prev.kill)),
+                        (k_sz, RawWord::small(prev.size as i64)),
                     ],
                 )
             });
@@ -5571,12 +5572,11 @@ impl SchedulerShard {
                     ensure_cold_state(&mut actor.exec.cold_suspended).bound_scheduler =
                         req.mem_opts.bound_scheduler;
                 }
-                if req.mem_opts.max_heap_size > 0 || req.mem_opts.min_bin_vheap_size > 0 {
+                if req.mem_opts.max_heap != MaxHeapSize::DEFAULT
+                    || req.mem_opts.min_bin_vheap_size > 0
+                {
                     let cold = ensure_cold_state(&mut actor.exec.cold_suspended);
-                    if req.mem_opts.max_heap_size > 0 {
-                        cold.max_heap_size = req.mem_opts.max_heap_size;
-                        cold.max_heap_kill = req.mem_opts.max_heap_kill;
-                    }
+                    cold.max_heap = req.mem_opts.max_heap;
                     if req.mem_opts.min_bin_vheap_size > 0 {
                         cold.min_bin_vheap_size = req.mem_opts.min_bin_vheap_size;
                         actor.exec.heap.bin_vheap_limit =

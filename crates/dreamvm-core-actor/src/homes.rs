@@ -34,9 +34,7 @@ use dreamvm_core_word::{
     TAG_TUPLE,
 };
 
-use crate::kernel::{
-    DetachedTerm, alloc_kernel_ref_id, alloc_local_ref_on_owner, pack_alias_ref_id,
-};
+use crate::kernel::{DetachedTerm, alloc_kernel_ref_id, pack_alias_ref_id};
 use crate::{ExecutionHome, HomeTag};
 
 // ============================================================================
@@ -814,12 +812,103 @@ impl AsyncFutureHome {
 // 4. Home 2 — `ServiceHome<S: TypedGenServer>` (OTP `$gen_call` / `$gen_cast`)
 // ============================================================================
 
-/// Caller reply handle decoded from `{'$gen_call', {ClientPid, TagRef}, Req}`.
-#[derive(Clone, Copy, Debug)]
+/// Caller reply handle decoded from `{'$gen_call', {ClientPid, Tag}, Req}`.
+///
+/// The handle owns copies of `ClientPid` and `Tag`, so a service may keep it
+/// past the turn that received the call (a deferred reply) and across heap
+/// collections. Local pids and reference tags stay inline with no allocation.
+#[derive(Clone, Debug)]
 pub struct GenCallFrom {
-    pub client_pid: RawWord,
-    pub tag_ref_id: Option<u64>,
-    pub raw_tag: RawWord,
+    client: DetachedTerm,
+    tag: DetachedTerm,
+    tag_ref_id: Option<u64>,
+}
+
+impl GenCallFrom {
+    /// Copies the `{ClientPid, Tag}` words read from a message in the current turn.
+    pub fn detach(heap: &mut RegionOwner, client: RawWord, tag: RawWord) -> Self {
+        let tag = DetachedTerm::from_owner(heap, tag);
+        let tag_ref_id = match &tag {
+            DetachedTerm::InlineWords { root, words, .. }
+                if root.tag() == TAG_BOXED && (words[0].0 & HDR_SUBTAG_MASK) == HDR_LOCAL_REF =>
+            {
+                Some(words[1].0)
+            }
+            _ => None,
+        };
+        Self {
+            client: DetachedTerm::from_owner(heap, client),
+            tag,
+            tag_ref_id,
+        }
+    }
+
+    /// The caller's pid word when it is a local (immediate) pid.
+    #[must_use]
+    pub fn client_pid(&self) -> Option<RawWord> {
+        match self.client {
+            DetachedTerm::Immediate(w) if w.as_pid().is_some() => Some(w),
+            _ => None,
+        }
+    }
+
+    /// The reference id when `Tag` is a local reference.
+    #[must_use]
+    pub const fn tag_ref_id(&self) -> Option<u64> {
+        self.tag_ref_id
+    }
+
+    /// Copies `{Tag, Reply}` off `heap`; `reply` is a word on `heap` from the
+    /// current turn.
+    pub fn reply_term(&self, heap: &mut RegionOwner, reply: RawWord) -> DetachedTerm {
+        let tag_w = self.tag.materialize_into(heap);
+        ensure_proc_vec_space(&mut heap.young, heap.young_top, 3);
+        let idx = heap.young_top;
+        heap.young[idx] = RawWord::tuple_header(2);
+        heap.young[idx + 1] = tag_w;
+        heap.young[idx + 2] = reply;
+        heap.young_top = idx + 3;
+        DetachedTerm::from_owner(heap, RawWord::direct(TAG_TUPLE, SPACE_YOUNG, idx))
+    }
+
+    /// Where the reply goes: the caller's reply alias when `Tag` is an active
+    /// alias reference, so an expired caller never receives it, else its pid.
+    #[must_use]
+    pub fn reply_route(&self) -> Option<GenReplyRoute> {
+        match self.tag_ref_id {
+            Some(ref_id) if (ref_id & crate::ALIAS_REF_FLAG) != 0 => {
+                Some(GenReplyRoute::Alias(ref_id))
+            }
+            _ => self.client_pid().map(GenReplyRoute::Pid),
+        }
+    }
+
+    /// Queues `{Tag, Reply}` on the turn's outbound lists by [`Self::reply_route`].
+    pub fn push_reply(
+        &self,
+        heap: &mut RegionOwner,
+        reply: RawWord,
+        outbound: &mut Vec<(RawWord, DetachedTerm)>,
+        alias_outbound: &mut Vec<(u64, DetachedTerm)>,
+    ) {
+        let Some(route) = self.reply_route() else {
+            return;
+        };
+        let det = self.reply_term(heap, reply);
+        match route {
+            GenReplyRoute::Alias(ref_id) => alias_outbound.push((ref_id, det)),
+            GenReplyRoute::Pid(pid) => outbound.push((pid, det)),
+        }
+    }
+}
+
+/// Destination of a `$gen_call` reply.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GenReplyRoute {
+    /// The caller's reply alias reference id.
+    Alias(u64),
+    /// The caller's local pid.
+    Pid(RawWord),
 }
 
 pub enum CallAction<R> {
@@ -844,28 +933,9 @@ pub struct ServiceCtx<'a> {
 
 impl<'a> ServiceCtx<'a> {
     /// Replies to a deferred or active OTP `$gen_call` (`{Tag, Reply}`) via alias or pid!
-    pub fn reply<R: BeamEncode>(&mut self, from: GenCallFrom, reply: &R) {
+    pub fn reply<R: BeamEncode>(&mut self, from: &GenCallFrom, reply: &R) {
         let reply_w = reply.encode_to_owner(self.heap);
-        let tag_w = if let Some(ref_id) = from.tag_ref_id {
-            alloc_local_ref_on_owner(self.heap, ref_id)
-        } else {
-            from.raw_tag
-        };
-        ensure_proc_vec_space(&mut self.heap.young, self.heap.young_top, 3);
-        let idx = self.heap.young_top;
-        self.heap.young[idx] = RawWord::tuple_header(2);
-        self.heap.young[idx + 1] = tag_w;
-        self.heap.young[idx + 2] = reply_w;
-        self.heap.young_top = idx + 3;
-        let tup = RawWord::direct(TAG_TUPLE, SPACE_YOUNG, idx);
-        let det = DetachedTerm::from_owner(self.heap, tup);
-        if let Some(ref_id) = from.tag_ref_id
-            && (ref_id & crate::ALIAS_REF_FLAG) != 0
-        {
-            self.alias_outbound.push((ref_id, det));
-        } else {
-            self.outbound.push((from.client_pid, det));
-        }
+        from.push_reply(self.heap, reply_w, self.outbound, self.alias_outbound);
     }
 
     pub fn send<M: BeamEncode>(&mut self, target_pid: RawWord, msg: &M) {
@@ -896,9 +966,10 @@ pub trait TypedGenServer: Send + 'static {
     type CallReply: BeamEncode;
     type CastMsg: for<'a, 'turn> BeamDecode<'a, 'turn>;
 
+    /// Handles a call. Clone `from` to keep it for a deferred reply.
     fn handle_call(
         &mut self,
-        from: GenCallFrom,
+        from: &GenCallFrom,
         req: Self::CallReq,
         ctx: &mut ServiceCtx<'_>,
     ) -> CallAction<Self::CallReply>;
@@ -1030,7 +1101,7 @@ impl<S: TypedGenServer> ServiceHomeObj for ServiceHome<S> {
     ) -> ServiceTurnStep {
         // Inspect envelope header (`{'$gen_call', {ClientPid, Tag}, Req}` or `{'$gen_cast', Msg}`).
         enum ParsedEnvelope<Req, Cast> {
-            Call(GenCallFrom, Req),
+            Call(RawWord, RawWord, Req),
             Cast(Cast),
             Info,
         }
@@ -1057,28 +1128,7 @@ impl<S: TypedGenServer> ServiceHomeObj for ServiceHome<S> {
                     && let Some(req_bw) = read.tuple_element_1based(bw, 3)
                     && let Some(decoded_req) = S::CallReq::decode_from_turn(read, req_bw)
                 {
-                    let ref_id = if tag_bw.raw().tag() == TAG_BOXED {
-                        let rs = read.space_slice(tag_bw.raw().0);
-                        let ri = tag_bw.raw().ptr_index();
-                        if rs
-                            .get(ri)
-                            .is_some_and(|h| (h.0 & HDR_SUBTAG_MASK) == HDR_LOCAL_REF)
-                        {
-                            rs.get(ri + 1).map(|w| w.0)
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    };
-                    return ParsedEnvelope::Call(
-                        GenCallFrom {
-                            client_pid: client_bw.raw(),
-                            tag_ref_id: ref_id,
-                            raw_tag: tag_bw.raw(),
-                        },
-                        decoded_req,
-                    );
+                    return ParsedEnvelope::Call(client_bw.raw(), tag_bw.raw(), decoded_req);
                 }
                 if arity == 2
                     && tag_atom == Some(atom_gen_cast)
@@ -1102,19 +1152,22 @@ impl<S: TypedGenServer> ServiceHomeObj for ServiceHome<S> {
         };
 
         let stop_reason = match parsed {
-            ParsedEnvelope::Call(from, req) => match self.state.handle_call(from, req, &mut ctx) {
-                CallAction::Reply(rep) => {
-                    ctx.reply(from, &rep);
-                    None
-                }
-                CallAction::Defer => None,
-                CallAction::Stop { reason_atom, reply } => {
-                    if let Some(rep) = reply {
-                        ctx.reply(from, &rep);
+            ParsedEnvelope::Call(client, tag, req) => {
+                let from = GenCallFrom::detach(ctx.heap, client, tag);
+                match self.state.handle_call(&from, req, &mut ctx) {
+                    CallAction::Reply(rep) => {
+                        ctx.reply(&from, &rep);
+                        None
                     }
-                    Some(reason_atom)
+                    CallAction::Defer => None,
+                    CallAction::Stop { reason_atom, reply } => {
+                        if let Some(rep) = reply {
+                            ctx.reply(&from, &rep);
+                        }
+                        Some(reason_atom)
+                    }
                 }
-            },
+            }
             ParsedEnvelope::Cast(cmsg) => match self.state.handle_cast(cmsg, &mut ctx) {
                 CastAction::Continue => None,
                 CastAction::Stop { reason_atom } => Some(reason_atom),
@@ -1622,5 +1675,58 @@ impl Drop for ScopedProcessCtx<'_> {
                 .push_back(ScopedOutbound::AbortKilled);
             (self.wake_sched)();
         }
+    }
+}
+
+#[cfg(test)]
+mod gen_call_from_tests {
+    use super::*;
+    use crate::kernel::{alloc_local_ref_on_owner, read_local_ref_id};
+
+    #[test]
+    fn deferred_reply_survives_a_collection_of_the_call_heap() {
+        let mut heap = RegionOwner::with_capacity(64, 64);
+        let client = RawWord::pid(7, 1);
+        let ref_id = alloc_kernel_ref_id();
+        let tag = alloc_local_ref_on_owner(&mut heap, ref_id);
+        let from = GenCallFrom::detach(&mut heap, client, tag);
+        // Local pids and reference tags stay inline: no slab allocation.
+        assert!(matches!(from.client, DetachedTerm::Immediate(_)));
+        assert!(matches!(from.tag, DetachedTerm::InlineWords { .. }));
+        assert_eq!(from.tag_ref_id(), Some(ref_id));
+        assert_eq!(from.client_pid(), Some(client));
+
+        // Nothing roots the original tag, so the collection reclaims it.
+        let _ = heap.collect_minor(&mut [], None);
+        assert_eq!(heap.young_used(), 0);
+
+        let (mut outbound, mut alias_outbound) = (Vec::new(), Vec::new());
+        from.push_reply(
+            &mut heap,
+            RawWord::small(42),
+            &mut outbound,
+            &mut alias_outbound,
+        );
+        assert!(alias_outbound.is_empty());
+        let [(target, reply)] = outbound.as_slice() else {
+            panic!("one reply to the caller pid");
+        };
+        assert_eq!(*target, client);
+        let mut dst = RegionOwner::with_capacity(64, 64);
+        let reply_w = reply.materialize_into(&mut dst);
+        let reply_tag = read_owner_tuple_element(&dst, reply_w, 1);
+        assert_eq!(read_local_ref_id(&dst, reply_tag), Some(ref_id));
+        assert_eq!(
+            read_owner_tuple_element(&dst, reply_w, 2),
+            RawWord::small(42)
+        );
+    }
+
+    fn read_owner_tuple_element(heap: &RegionOwner, tuple: RawWord, pos: usize) -> RawWord {
+        heap.with_turn_read(tuple, |read, bw| {
+            read.tuple_element_1based(bw, pos).map(|e| e.raw())
+        })
+        .flatten()
+        .expect("tuple element")
     }
 }

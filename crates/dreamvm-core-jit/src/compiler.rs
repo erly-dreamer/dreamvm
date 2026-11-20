@@ -4409,7 +4409,7 @@ impl JitEngine {
                                 .exec
                                 .cold_suspended
                                 .as_ref()
-                                .is_some_and(|c| c.max_heap_size > 0)
+                                .is_some_and(|c| c.max_heap.size > 0)
                         {
                             0
                         } else {
@@ -4445,7 +4445,7 @@ impl JitEngine {
                         .exec
                         .cold_suspended
                         .as_ref()
-                        .is_some_and(|c| c.max_heap_size > 0)
+                        .is_some_and(|c| c.max_heap.size > 0)
                 {
                     0
                 } else {
@@ -4679,7 +4679,7 @@ impl JitEngine {
                             .exec
                             .cold_suspended
                             .as_ref()
-                            .is_some_and(|c| c.max_heap_size > 0)
+                            .is_some_and(|c| c.max_heap.size > 0)
                     {
                         0
                     } else {
@@ -4933,7 +4933,7 @@ impl SharedJitEngine {
                                 .exec
                                 .cold_suspended
                                 .as_ref()
-                                .is_some_and(|c| c.max_heap_size > 0)
+                                .is_some_and(|c| c.max_heap.size > 0)
                         {
                             0
                         } else {

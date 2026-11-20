@@ -1818,7 +1818,7 @@ pub fn exceeds_max_heap_kill(env: &InterpTurnEnv<'_, '_>) -> bool {
     let Some(cold) = env.cold_suspended.as_ref() else {
         return false;
     };
-    if cold.max_heap_size == 0 || !cold.max_heap_kill {
+    if cold.max_heap.size == 0 || !cold.max_heap.kill {
         return false;
     }
     let stack_words = env.saved_words.len().saturating_add(env.call_frames.len());
@@ -1826,7 +1826,7 @@ pub fn exceeds_max_heap_kill(env: &InterpTurnEnv<'_, '_>) -> bool {
         env.heap.young_top.saturating_add(stack_words),
     ));
     let total = combined_young.saturating_add(env.heap.old_top) as u64;
-    total > cold.max_heap_size
+    total > cold.max_heap.size
 }
 
 #[inline(never)]

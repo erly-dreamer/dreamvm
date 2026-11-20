@@ -9,15 +9,12 @@ use std::sync::Arc;
 
 use dreamvm_core_actor::substrate::{CoreMailbox, CoreSubstrateError};
 use dreamvm_core_actor::{
-    ALIAS_REF_FLAG, BoundaryOutcome, DetachedTerm, GenCallFrom, ServiceHomeObj, ServiceTurnStep,
-    alloc_local_ref_on_owner, rust_panic_exit_reason,
+    BoundaryOutcome, DetachedTerm, GenCallFrom, ServiceHomeObj, ServiceTurnStep,
+    rust_panic_exit_reason,
 };
 use dreamvm_core_heap::cold_resources::SharedColdResourceTable;
 use dreamvm_core_heap::region::{HeapMut, RegionOwner, ensure_proc_vec_space};
-use dreamvm_core_word::{
-    AtomTable, HDR_LOCAL_REF, HDR_SUBTAG_MASK, HDR_TUPLE, RawWord, SPACE_YOUNG, TAG_BOXED,
-    TAG_TUPLE,
-};
+use dreamvm_core_word::{AtomTable, HDR_SUBTAG_MASK, HDR_TUPLE, RawWord, TAG_TUPLE};
 use dreamvm_nif::core_codec::{
     BeamDecode as NifBeamDecode, BeamEncode as NifBeamEncode, CoreDecodeError, CoreEncodeError,
     HeapMutSink, TurnByteScratch, TurnDecoder,
@@ -185,11 +182,11 @@ impl CoreDeferredReply {
         Self { from }
     }
 
-    /// Returns the caller's immediate `RawWord` PID.
+    /// Returns the caller's pid word when the caller is a local process.
     #[inline(always)]
     #[must_use]
-    pub const fn caller_raw_pid(&self) -> RawWord {
-        self.from.client_pid
+    pub fn caller_raw_pid(&self) -> Option<RawWord> {
+        self.from.client_pid()
     }
 }
 
@@ -286,35 +283,16 @@ impl<'a> CoreServiceCtx<'a> {
         deferred: CoreDeferredReply,
         reply: &R,
     ) -> Result<(), CoreEncodeError> {
-        self.send_gen_reply(deferred.from, reply)
+        self.send_gen_reply(&deferred.from, reply)
     }
 
     pub(crate) fn send_gen_reply<R: NifBeamEncode>(
         &mut self,
-        from: GenCallFrom,
+        from: &GenCallFrom,
         reply: &R,
     ) -> Result<(), CoreEncodeError> {
         let reply_w = encode_nif_on_owner(reply, self.heap, self.atoms, Some(self.resources))?;
-        let tag_w = if let Some(ref_id) = from.tag_ref_id {
-            alloc_local_ref_on_owner(self.heap, ref_id)
-        } else {
-            from.raw_tag
-        };
-        ensure_proc_vec_space(&mut self.heap.young, self.heap.young_top, 3);
-        let idx = self.heap.young_top;
-        self.heap.young[idx] = RawWord::tuple_header(2);
-        self.heap.young[idx + 1] = tag_w;
-        self.heap.young[idx + 2] = reply_w;
-        self.heap.young_top = idx + 3;
-        let tup = RawWord::direct(TAG_TUPLE, SPACE_YOUNG, idx);
-        let det = DetachedTerm::from_owner(self.heap, tup);
-        if let Some(ref_id) = from.tag_ref_id
-            && (ref_id & ALIAS_REF_FLAG) != 0
-        {
-            self.alias_outbound.push((ref_id, det));
-        } else {
-            self.outbound.push((from.client_pid, det));
-        }
+        from.push_reply(self.heap, reply_w, self.outbound, self.alias_outbound);
         Ok(())
     }
 
@@ -479,7 +457,7 @@ impl<S: CoreTypedService> ServiceHomeObj for CoreTypedServiceAdapter<S> {
         alias_outbound: &mut Vec<(u64, DetachedTerm)>,
     ) -> ServiceTurnStep {
         enum Parsed<Req, Cast> {
-            Call(GenCallFrom, Req),
+            Call(RawWord, RawWord, Req),
             Cast(Cast),
             Info,
         }
@@ -511,28 +489,7 @@ impl<S: CoreTypedService> ServiceHomeObj for CoreTypedServiceAdapter<S> {
                     && let Some(req_bw) = read.tuple_element_1based(bw, 3)
                     && let Ok(decoded_req) = S::CallReq::decode_beam(&dec, req_bw)
                 {
-                    let ref_id = if tag_bw.raw().tag() == TAG_BOXED {
-                        let rs = read.space_slice(tag_bw.raw().0);
-                        let ri = tag_bw.raw().ptr_index();
-                        if rs
-                            .get(ri)
-                            .is_some_and(|h| (h.0 & HDR_SUBTAG_MASK) == HDR_LOCAL_REF)
-                        {
-                            rs.get(ri + 1).map(|w| w.0)
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    };
-                    return Parsed::Call(
-                        GenCallFrom {
-                            client_pid: client_bw.raw(),
-                            tag_ref_id: ref_id,
-                            raw_tag: tag_bw.raw(),
-                        },
-                        decoded_req,
-                    );
+                    return Parsed::Call(client_bw.raw(), tag_bw.raw(), decoded_req);
                 }
                 if arity == 2
                     && tag_atom == Some(atom_gen_cast)
@@ -568,20 +525,23 @@ impl<S: CoreTypedService> ServiceHomeObj for CoreTypedServiceAdapter<S> {
         // replies first, as gen_server's `after reply(From, Reply)` does.
         let atoms = &self.atoms;
         let stop = match parsed {
-            Parsed::Call(from, req) => match self.state.handle_call(from, req, &mut ctx) {
-                CoreCallReply::Reply(rep) => {
-                    let _ = ctx.send_gen_reply(from, &rep);
-                    None
-                }
-                CoreCallReply::Defer => None,
-                CoreCallReply::Stop { reason, reply } => {
-                    let stopped = terminate_caught(&mut self.state, atoms, &reason);
-                    if let Some(rep) = reply {
-                        let _ = ctx.send_gen_reply(from, &rep);
+            Parsed::Call(client, tag, req) => {
+                let from = GenCallFrom::detach(ctx.heap, client, tag);
+                match self.state.handle_call(from.clone(), req, &mut ctx) {
+                    CoreCallReply::Reply(rep) => {
+                        let _ = ctx.send_gen_reply(&from, &rep);
+                        None
                     }
-                    Some(stopped)
+                    CoreCallReply::Defer => None,
+                    CoreCallReply::Stop { reason, reply } => {
+                        let stopped = terminate_caught(&mut self.state, atoms, &reason);
+                        if let Some(rep) = reply {
+                            let _ = ctx.send_gen_reply(&from, &rep);
+                        }
+                        Some(stopped)
+                    }
                 }
-            },
+            }
             Parsed::Cast(cmsg) => match self.state.handle_cast(cmsg, &mut ctx) {
                 CoreCastAction::Continue => None,
                 CoreCastAction::Stop { reason } => {

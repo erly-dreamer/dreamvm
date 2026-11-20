@@ -15,9 +15,9 @@ use std::time::{Duration, Instant};
 
 use dreamvm_core_actor::{
     ALIAS_REF_FLAG, AsyncFutureHome, AsyncHandle, DetachedTerm, FiberCoroutine, FiberCtx,
-    FiberStep, MigrationError, PendingRequest, PendingSpawn, PidSlotDirectory, ProcessEffect,
-    ScopedProcessCtx, ServiceHomeObj, SpawnMemOpts, SpawnTarget, ThreadBridge, ThreadCtx,
-    ThreadOutboundEffect, ThreadTierPool, alloc_kernel_ref_id, alloc_local_ref_on_owner,
+    FiberStep, GenReplyRoute, MigrationError, PendingRequest, PendingSpawn, PidSlotDirectory,
+    ProcessEffect, ScopedProcessCtx, ServiceHomeObj, SpawnMemOpts, SpawnTarget, ThreadBridge,
+    ThreadCtx, ThreadOutboundEffect, ThreadTierPool, alloc_kernel_ref_id, alloc_local_ref_on_owner,
     rust_panic_exit_reason,
 };
 use dreamvm_core_bif::nif_rustler_bridge::DetachedTermSlab;
@@ -3379,26 +3379,14 @@ impl CoreNode {
             Some(&self.inner.resources),
         )
         .map_err(SendError::Encode)?;
-        let tag_w = if let Some(ref_id) = deferred.from.tag_ref_id {
-            alloc_local_ref_on_owner(&mut temp, ref_id)
-        } else {
-            deferred.from.raw_tag
-        };
-        ensure_proc_vec_space(&mut temp.young, temp.young_top, 3);
-        let idx = temp.young_top;
-        temp.young[idx] = RawWord::tuple_header(2);
-        temp.young[idx + 1] = tag_w;
-        temp.young[idx + 2] = reply_w;
-        temp.young_top = idx + 3;
-        let tup = RawWord::direct(TAG_TUPLE, SPACE_YOUNG, idx);
-        let det = DetachedTerm::from_owner(&mut temp, tup);
-        if let Some(ref_id) = deferred.from.tag_ref_id
-            && (ref_id & ALIAS_REF_FLAG) != 0
-        {
-            let _ = self.inner.dir.send_alias_reply(RawWord::nil(), ref_id, det);
-            Ok(())
-        } else {
-            self.inner.send_detached(deferred.from.client_pid, det)
+        let det = deferred.from.reply_term(&mut temp, reply_w);
+        match deferred.from.reply_route() {
+            Some(GenReplyRoute::Alias(ref_id)) => {
+                let _ = self.inner.dir.send_alias_reply(RawWord::nil(), ref_id, det);
+                Ok(())
+            }
+            Some(GenReplyRoute::Pid(pid)) => self.inner.send_detached(pid, det),
+            None => Ok(()),
         }
     }
 

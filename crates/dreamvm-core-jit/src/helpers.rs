@@ -459,7 +459,7 @@ impl<'turn, 'code> JitTurnCtx<'turn, 'code> {
                     .exec
                     .cold_suspended
                     .as_ref()
-                    .is_some_and(|c| c.max_heap_size > 0);
+                    .is_some_and(|c| c.max_heap.size > 0);
             self.y_stack_len = if force_slow {
                 0
             } else {
@@ -566,7 +566,7 @@ fn with_synced_env<R>(
                 .exec
                 .cold_suspended
                 .as_ref()
-                .is_some_and(|c| c.max_heap_size > 0);
+                .is_some_and(|c| c.max_heap.size > 0);
         actor.young_limit = if force_slow {
             0
         } else {
@@ -770,7 +770,7 @@ pub extern "C" fn rt_call_ext(
             .exec
             .cold_suspended
             .as_ref()
-            .is_none_or(|c| c.max_heap_size == 0)
+            .is_none_or(|c| c.max_heap.size == 0)
         && let Some(&ext) = ctx.rust_env.module.ext_calls.get(ext_idx)
         && ext.arity <= 6
         && let Some(bic) = ctx.rust_env.module.bif_ics.get(ext.bif_ic_idx as usize)

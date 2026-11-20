@@ -36,14 +36,14 @@ impl TypedGenServer for CounterService {
 
     fn handle_call(
         &mut self,
-        from: GenCallFrom,
+        from: &GenCallFrom,
         req: Self::CallReq,
         _ctx: &mut ServiceCtx<'_>,
     ) -> CallAction<Self::CallReply> {
         let (_tag, delta) = req;
         if delta == -999 {
             // Defer reply until a subsequent `$gen_cast` arrives!
-            self.deferred_caller = Some(from);
+            self.deferred_caller = Some(from.clone());
             return CallAction::Defer;
         }
         self.total += delta;
@@ -53,7 +53,7 @@ impl TypedGenServer for CounterService {
     fn handle_cast(&mut self, bonus: Self::CastMsg, ctx: &mut ServiceCtx<'_>) -> CastAction {
         self.total += bonus;
         if let Some(waiter) = self.deferred_caller.take() {
-            ctx.reply(waiter, &(RawWord::atom(ATOM_OK), self.total));
+            ctx.reply(&waiter, &(RawWord::atom(ATOM_OK), self.total));
         }
         CastAction::Continue
     }

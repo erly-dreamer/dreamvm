@@ -28,7 +28,12 @@ impl TypedGenServer for IdleService {
     type CallReply = i64;
     type CastMsg = i64;
 
-    fn handle_call(&mut self, _: GenCallFrom, req: i64, _: &mut ServiceCtx<'_>) -> CallAction<i64> {
+    fn handle_call(
+        &mut self,
+        _: &GenCallFrom,
+        req: i64,
+        _: &mut ServiceCtx<'_>,
+    ) -> CallAction<i64> {
         CallAction::Reply(req)
     }
 
