@@ -98,11 +98,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     CONNECTED.set(observed).expect("single demo observer");
     let vm = Vm::start_blocking(
         VmConfig::new()
-            .library_dirs([
-                root("DREAM_OTP_ROOT")?.join("lib"),
-                root("DREAM_ELIXIR_ROOT")?.join("lib"),
-                root("TOKENBOARD_BEAM_ROOT")?.join("lib"),
-            ])
+            .library_dir(root("DREAM_OTP_ROOT")?.join("lib"))
+            .library_dir(root("DREAM_ELIXIR_ROOT")?.join("lib"))
+            .library_dir(root("TOKENBOARD_BEAM_ROOT")?.join("lib"))
             .start_application("tokenboard"),
     )?;
     println!("READY");
@@ -123,12 +121,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "pid" => println!("CHANNEL_PID={pid}"),
             "tick" => {
                 vm.node()
-                    .try_assume_pid_scope(pid.to_erly())?
+                    .try_assume_pid_scope(pid)?
                     .send_blocking(atom("tick"))?;
                 println!("TICK_SENT={pid}");
             }
             "retired" => {
-                let address = vm.node().try_assume_pid_scope(pid.to_erly())?;
+                let address = vm.node().try_assume_pid_scope(pid)?;
                 let deadline = Instant::now() + Duration::from_secs(5);
                 while address.summary_blocking()?.is_some() {
                     if Instant::now() >= deadline {

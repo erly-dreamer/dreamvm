@@ -3,9 +3,8 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use dreamvm_native::bif::{
-    BifArgs, ExceptionSpec, NativeCall, NativeOutcome, ProcessBifContext, bif, bif_module,
-};
+use dreamvm_native::bif::{BifErr, BifRet, BifVal, CoreBifEnv, bif, bif_module};
+use dreamvm_native::codec::{Encode, RawWord, encode_to_bif_ctx};
 use dreamvm_native::imports::beam_module;
 use dreamvm_native::prelude::*;
 
@@ -15,125 +14,101 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 static ERROR_TERMINATIONS: AtomicUsize = AtomicUsize::new(0);
 bif_module!("native_event_handler");
 
-fn count(args: BifArgs<'_>, index: usize) -> Option<i64> {
-    args.with_term_ref(index, |value| value.as_small())
-        .ok()
-        .flatten()
-        .filter(|value| *value >= 0)
+/// The handler state: a non-negative small integer.
+fn count(args: &[BifVal<'_>], index: usize) -> Option<i64> {
+    args[index].as_small().filter(|value| *value >= 0)
 }
-fn is_atom(args: BifArgs<'_>, index: usize, expected: &str) -> bool {
-    args.with_term_ref(index, |value| value.as_atom())
-        .ok()
-        .and_then(Result::ok)
-        .flatten()
-        .is_some_and(|atom| atom.as_str() == expected)
+
+/// Whether argument `index` is the atom `expected`.
+fn is_atom(env: &CoreBifEnv<'_, '_, '_>, args: &[BifVal<'_>], index: usize, expected: &str) -> bool {
+    args[index]
+        .as_atom()
+        .and_then(|id| env.atoms.with_str(id, |name| name == expected))
+        .unwrap_or(false)
+}
+
+/// Build `value` on the calling process heap and return it.
+fn reply<'call, T: Encode>(env: &mut CoreBifEnv<'_, 'call, '_>, value: &T) -> BifRet<'call> {
+    match encode_to_bif_ctx(value, env.ctx, env.atoms) {
+        Ok(term) => BifRet::ok(term),
+        Err(_) => BifRet::err(BifErr::SystemLimit),
+    }
 }
 
 #[bif(arity = 1)]
-fn init<'call>(call: &mut NativeCall<'call>, args: BifArgs<'call>) -> NativeOutcome<'call> {
-    if count(args, 0).is_none() {
-        return call.raise(ExceptionSpec::Badarg).expect("one terminal");
-    }
-    call.return_built(args, &[0], |builder| {
-        let ok = builder.atom(atom("ok"))?;
-        let state = builder.argument(0)?;
-        let result = builder.tuple(&[ok, state])?;
-        builder.select(result)
-    })
-    .expect("return initial handler state")
-}
-
-#[bif(arity = 2)]
-fn handle_event<'call>(call: &mut NativeCall<'call>, args: BifArgs<'call>) -> NativeOutcome<'call> {
-    let Some(next) = count(args, 1).and_then(|value| value.checked_add(1)) else {
-        return call.raise(ExceptionSpec::Badarg).expect("one terminal");
+fn init<'ctx, 'call, 'vm>(
+    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let Some(state) = count(args, 0) else {
+        return BifRet::err(BifErr::BadArg);
     };
-    if !is_atom(args, 0, "increment") {
-        return call.raise(ExceptionSpec::Badarg).expect("one terminal");
-    }
-    call.return_built(args, &[], |builder| {
-        let ok = builder.atom(atom("ok"))?;
-        let state = builder.small(next)?;
-        let result = builder.tuple(&[ok, state])?;
-        builder.select(result)
-    })
-    .expect("return next handler state")
-}
-
-#[bif(arity = 2, wants_process = true)]
-fn handle_call<'call>(
-    pid: &Pid,
-    call: &mut NativeCall<'call>,
-    args: BifArgs<'call>,
-    _: &mut ProcessBifContext<'_>,
-) -> NativeOutcome<'call> {
-    if !is_atom(args, 0, "inspect") || count(args, 1).is_none() {
-        return call.raise(ExceptionSpec::Badarg).expect("one terminal");
-    }
-    call.return_built(args, &[1], |builder| {
-        let ok = builder.atom(atom("ok"))?;
-        let pid = builder.pid(pid.clone())?;
-        let state = builder.argument(0)?;
-        let reply = builder.tuple(&[pid, state])?;
-        let result = builder.tuple(&[ok, reply, state])?;
-        builder.select(result)
-    })
-    .expect("reply as the original event manager")
+    reply(env, &(atom("ok"), state))
 }
 
 #[bif(arity = 2)]
-fn handle_info<'call>(call: &mut NativeCall<'call>, args: BifArgs<'call>) -> NativeOutcome<'call> {
-    call.return_built(args, &[1], |builder| {
-        let ok = builder.atom(atom("ok"))?;
-        let state = builder.argument(0)?;
-        let result = builder.tuple(&[ok, state])?;
-        builder.select(result)
-    })
-    .expect("preserve handler state")
-}
-
-// OTP gen_event constructs {error, {'EXIT', {Reason, Stack}}}. Read the
-// callback's reason without copying or traversing its stack.
-fn is_caught_badarg(args: BifArgs<'_>) -> bool {
-    args.with_term_ref(0, |termination| {
-        let caught = termination.with_tuple_element(1, |caught| {
-            let exception = caught.with_tuple_element(1, |exception| {
-                let reason = exception.with_tuple_element(0, |reason| {
-                    matches!(reason.as_atom(), Ok(Some(atom)) if atom.as_str() == "badarg")
-                });
-                reason.ok().flatten() == Some(true)
-            });
-            exception.ok().flatten() == Some(true)
-        });
-        caught.ok().flatten() == Some(true)
-    })
-    .unwrap_or(false)
-}
-
-#[bif(arity = 2, wants_process = true)]
-fn terminate<'call>(
-    pid: &Pid,
-    call: &mut NativeCall<'call>,
-    args: BifArgs<'call>,
-    _: &mut ProcessBifContext<'_>,
-) -> NativeOutcome<'call> {
-    let normal = is_atom(args, 0, "normal");
-    let caught_badarg = is_caught_badarg(args);
-    if (!normal && !caught_badarg) || (caught_badarg && count(args, 1) != Some(0)) {
-        return call.raise(ExceptionSpec::Badarg).expect("one terminal");
+fn handle_event<'ctx, 'call, 'vm>(
+    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let Some(next) = count(args, 1).and_then(|value| value.checked_add(1)) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    if !is_atom(env, args, 0, "increment") {
+        return BifRet::err(BifErr::BadArg);
     }
-    let outcome = call
-        .return_built(args, &[1], |builder| {
-            let pid = builder.pid(pid.clone())?;
-            let state = builder.argument(0)?;
-            let result = builder.tuple(&[pid, state])?;
-            builder.select(result)
-        })
-        .expect("return final original handler state");
-    if caught_badarg {
+    reply(env, &(atom("ok"), next))
+}
+
+/// `env.self_pid` is the calling process: the original gen_event manager.
+#[bif(arity = 2)]
+fn handle_call<'ctx, 'call, 'vm>(
+    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let Some(state) = count(args, 1) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    if !is_atom(env, args, 0, "inspect") {
+        return BifRet::err(BifErr::BadArg);
+    }
+    let manager: RawWord = env.self_pid;
+    reply(env, &(atom("ok"), (manager, state), state))
+}
+
+#[bif(arity = 2)]
+fn handle_info<'ctx, 'call, 'vm>(
+    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let Some(state) = count(args, 1) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    reply(env, &(atom("ok"), state))
+}
+
+// OTP gen_event calls terminate with `normal` on delete_handler/3 and with
+// `{error, {'EXIT', {Reason, Stack}}}` after a callback raised. The argument
+// slice carries the reason as a term word; a boxed (non-atom) reason is that
+// error tuple.
+#[bif(arity = 2)]
+fn terminate<'ctx, 'call, 'vm>(
+    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let normal = is_atom(env, args, 0, "normal");
+    let caught_error = args[0].as_atom().is_none() && args[0].as_small().is_none();
+    let Some(state) = count(args, 1) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    if (!normal && !caught_error) || (caught_error && state != 0) {
+        return BifRet::err(BifErr::BadArg);
+    }
+    if caught_error {
         ERROR_TERMINATIONS.fetch_add(1, Ordering::SeqCst);
     }
-    outcome
+    let manager: RawWord = env.self_pid;
+    reply(env, &(manager, state))
 }
 
 #[beam_module("gen_event")]
@@ -165,7 +140,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let otp_root =
         std::env::var_os("DREAM_OTP_ROOT").ok_or("set DREAM_OTP_ROOT to `mise where erlang`")?;
     let vm = Vm::start_blocking(
-        VmConfig::new().library_dirs([std::path::PathBuf::from(otp_root).join("lib")]),
+        VmConfig::new().library_dir(std::path::PathBuf::from(otp_root).join("lib")),
     )?;
     let node = vm.node();
     let (ok, manager) = event_manager::start_blocking(node, TIMEOUT)?;

@@ -12,6 +12,10 @@ dreamvm-liveview = { path = "../../crates/dreamvm-liveview" }
 
 [dev-dependencies]
 dreamvm-acceptance = { path = "../../crates/dreamvm-acceptance" }
+# The shared TLS harness module dials a DREAM node directly.
+dreamvm-core-actor = { path = "../../crates/dreamvm-core-actor" }
+dreamvm-core-word = { path = "../../crates/dreamvm-core-word" }
+dreamvm-node = { path = "../../crates/dreamvm-node" }
 dreamvm-distribution = { path = "../../crates/dreamvm-distribution" }
 dreamvm-test-toolchain = { path = "../../crates/dreamvm-test-toolchain" }
 erly-symbols = { path = "../../../erly/crates/erly-symbols" }
