@@ -343,6 +343,9 @@ pub mod embed {
     //! [`Vm::start`] boots a VM from a [`VmConfig`]. The builder configures the
     //! node name, scheduler topology, OS-thread ceiling, shutdown drain timeout,
     //! the VM's isolated [`BeamEnvironment`], and its [`ChildCommandPolicy`].
+    //! [`ProcessLimit`] and [`AtomLimit`] bound live processes and atoms with
+    //! the ranges `erl +P` and `erl +t` accept; a value outside them is a
+    //! [`LimitError`].
     //! BEAM-capable builds also accept runtime and application bundles,
     //! library directories, and raw `.beam` bytes. [`Vm::node`] returns its
     //! [`Node`](crate::process::Node) handle, and [`Vm::stop`] runs the bounded
@@ -381,9 +384,10 @@ pub mod embed {
         EmbeddedFileType, RuntimeArchiveError, RuntimeBundle, RuntimeBundleError, RuntimeProfile,
     };
     pub use dreamvm_host_runtime::{
-        BeamBootError, BeamBootStage, BeamEnvironment, BeamEnvironmentError, BootError,
-        ChildCommandInstallError, ChildCommandPolicy, ChildCommandPolicyError, MAX_SCHEDULERS,
-        SchedulerTopology, SchedulerTopologyError, ShutdownError, ShutdownOutcome, Vm, VmConfig,
+        AtomLimit, BeamBootError, BeamBootStage, BeamEnvironment, BeamEnvironmentError, BootError,
+        ChildCommandInstallError, ChildCommandPolicy, ChildCommandPolicyError, LimitError,
+        MAX_SCHEDULERS, ProcessLimit, SchedulerTopology, SchedulerTopologyError, ShutdownError,
+        ShutdownOutcome, Vm, VmConfig,
     };
 
     /// The lower VM owner beneath [`Vm`](super::Vm).
@@ -703,7 +707,9 @@ pub mod introspection {
 /// `experimental`); both may change before 1.0.
 pub mod prelude {
     pub use crate::codec::{Bytes, Decode, Encode, OwnedTerm};
-    pub use crate::embed::{ShutdownError, ShutdownOutcome, Vm, VmConfig};
+    pub use crate::embed::{
+        AtomLimit, LimitError, ProcessLimit, ShutdownError, ShutdownOutcome, Vm, VmConfig,
+    };
     pub use crate::messaging::{Delivery, DownObject, Request};
     pub use crate::process::{
         Atom, FiberExit, HandleCall, NoMessage, Node, NodeName, Pid, ProcessHandle, ProcessSpec,
