@@ -24,11 +24,8 @@
 //! from the unresolved handle).
 
 use dreamvm_core_bif::compat_v1_shim::{
-    CompatBifArgs, CompatExceptionSpec, CompatNativeCall, CompatOutcome, CompatV1BifKind,
-    dispatch_v1_as_core_bif,
+    CompatBifArgs, CompatExceptionSpec, CompatNativeCall, CompatOutcome,
 };
-use dreamvm_core_bif::registry::{CoreBifEnv, CoreBifRegistration};
-use dreamvm_core_bif::{BifRet, BifVal};
 
 /// Declares one `erlang:$name/$arity` BIF that raises `$spec` for every call.
 macro_rules! unresolved_dist_handle {
@@ -43,26 +40,10 @@ macro_rules! unresolved_dist_handle {
                 call.raise($spec)
             }
 
-            pub(super) fn entry<'call>(
-                env: &mut CoreBifEnv<'_, 'call, '_>,
-                args: &[BifVal<'call>],
-            ) -> BifRet<'call> {
-                dispatch_v1_as_core_bif(env, args, CompatV1BifKind::Stateless(raise), None)
-            }
+            stateless_bif!(entry, raise, "erlang", $name, $arity);
 
-            inventory::submit! {
-                CoreBifRegistration {
-                    module: "erlang",
-                    function: $name,
-                    arity: $arity,
-                    base_cost: 1,
-                    capability: None,
-                    is_public: true,
-                    wants_process: false,
-                    func: entry,
-                    native_impl: env!("CARGO_PKG_NAME"),
-                    origin: concat!(module_path!(), "::entry"),
-                }
+            pub(super) fn retained() -> *const () {
+                entry as *const ()
             }
         }
     };
@@ -91,13 +72,13 @@ unresolved_dist_handle!(get_stat, "dist_get_stat", 1, CompatExceptionSpec::Badar
 /// Link anchor retaining the `dist_ctrl_*` registrations in the assembled VM.
 pub(crate) fn link_anchor() -> usize {
     let entries = [
-        input_handler::entry as *const (),
-        get_data::entry as *const (),
-        get_data_notification::entry as *const (),
-        get_opt::entry as *const (),
-        set_opt::entry as *const (),
-        put_data::entry as *const (),
-        get_stat::entry as *const (),
+        input_handler::retained(),
+        get_data::retained(),
+        get_data_notification::retained(),
+        get_opt::retained(),
+        set_opt::retained(),
+        put_data::retained(),
+        get_stat::retained(),
     ];
     core::hint::black_box(entries).len()
 }

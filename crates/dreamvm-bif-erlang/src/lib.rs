@@ -12,12 +12,16 @@
 //! by `SharedColdResourceTable` handles, while [`prim_tty`] maintains the
 //! process-global cooked `termios` save/restore invariant across VM exit paths.
 
+#[macro_use]
+mod stateless;
+
 mod canonical_bifs;
 mod checksum;
 #[doc(hidden)]
 pub mod core_bifs;
 mod decode_packet;
 mod dist_ctrl;
+mod dreamvm_info;
 mod os_info;
 pub mod prim_tty;
 mod re;
