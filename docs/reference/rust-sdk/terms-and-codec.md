@@ -30,6 +30,7 @@ Named structs default to maps. Maps are the forgiving choice for configuration
 and protocols that may gain fields over time:
 
 ```rust
+# use dreamvm_native::prelude::*;
 #[derive(Encode, Decode)]
 struct User {
     id: u64,
@@ -50,6 +51,7 @@ same map key, so a rename cannot silently overwrite another field.
 Use a tagged tuple when the protocol has a fixed, record-like layout:
 
 ```rust
+# use dreamvm_native::prelude::*;
 #[derive(Encode, Decode)]
 #[term(tag = "point")]
 struct Point {
@@ -67,6 +69,7 @@ checked before decoding the fields.
 Enums use familiar Erlang message shapes:
 
 ```rust
+# use dreamvm_native::prelude::*;
 #[derive(Encode, Decode)]
 enum Command {
     Stop,
@@ -144,13 +147,18 @@ rule applies only to derived structs and named enum payloads.
 `Vec<u8>` is a list of integers, not a binary. Use `Bytes` for an owned binary:
 
 ```rust
+# use dreamvm_native::prelude::*;
 let payload = Bytes::from(vec![0x44, 0x52, 0x45, 0x41, 0x4d]);
+# let _ = payload;
 ```
 
-An intentional byte list uses `Vec<u8>`. Derived protocol fields acknowledge
-that shape with `#[term(byte_list)]`:
+A derived field of type `Vec<u8>` is a compile error unless it says which shape
+it means: `Bytes` for a binary, or `#[term(byte_list)]` when the protocol
+really is a list of byte integers. Outside a derive, `ByteList` is the explicit
+byte-list type:
 
 ```rust
+# use dreamvm_native::prelude::*;
 #[derive(Encode, Decode)]
 struct Payload {
     body: Bytes,
@@ -159,15 +167,8 @@ struct Payload {
 }
 ```
 
-Use the field acknowledgement shown above for `Vec<u8>`. Without `#[term(byte_list)]`, deriving `Encode` or `Decode` for a field
-that contains `Vec<u8>` reports the binary/list distinction at compile time.
-The marker only acknowledges the list shape; it does not provide another
-binary codec. Nested forms such as `Option<Vec<u8>>` require the same
-acknowledgement.
-
-Typed import signatures reject bare `Vec<u8>` to catch binary/list mistakes.
-Use an acknowledged protocol field or the explicit owned-value call interface
-when a BEAM function requires an integer byte list.
+Nested forms such as `Option<Vec<u8>>` need the same acknowledgement, and
+typed import signatures reject a bare `Vec<u8>` for the same reason.
 
 Read `Bytes` through `as_slice()` or dereferencing. Use `into_vec()` to take
 ownership. `Bytes` implements `Borrow<[u8]>`, so a map or set keyed by it can
@@ -182,86 +183,97 @@ let labels = HashMap::from([(Bytes::from(b"ready".to_vec()), "ready")]);
 assert_eq!(labels.get(b"ready".as_slice()), Some(&"ready"));
 ```
 
-Use `String` for an owned UTF-8 binary. Decoding `Bytes` or `String` produces
-Rust-owned storage. `Decode` returns owned values; borrowed string, slice, and
-term-view derives are not part of the native codec surface.
-
-Encoding stages a destination-neutral recipe. The destination scheduler
-installs it under its own heap and root authority. Moving a Rust value into a
-call or send retains it until that admission; this does not promise that its
-payload avoids copying during encoding or installation.
+Use `String` for an owned UTF-8 binary. Decoding `Bytes` or `String` copies the
+binary into Rust-owned storage. A `&str` or `&[u8]` borrows the binary
+instead, for code that reads the value during one decode, such as a manual
+`Decode` implementation.
 
 ## Keep an arbitrary term
 
-`OwnedTerm` retains an immutable value whose shape you do not need to decode.
-It can outlive a call or cross a thread boundary. Clone it explicitly when you
-need to retain a value while handing another owner to a runtime operation.
-Same-VM binary and resource backing can remain shared.
+`OwnedTerm` holds a BEAM value whose shape you do not need to decode. It owns
+its data, so it can outlive a call or cross a thread boundary. Decoding an
+`OwnedTerm` field copies that subterm out of the message. Ask for one directly
+as an evaluation result, and inspect it later with `as_atom`, `as_i64`, or
+`decode::<T>()`:
 
-Typed replies and messages normally use `Decode` to produce application
-values. An owned BEAM result can instead be obtained with
-`Node::eval_terms_blocking`, or its asynchronous `Node::eval_terms`
-counterpart. These APIs retain the result's exact VM provenance. `OwnedTerm`
-also implements `Decode`, so a derived protocol can keep an open payload
-beside typed fields:
+```rust,no_run
+# use std::time::Duration;
+# use dreamvm_native::prelude::*;
+# fn demo(node: &Node) -> Result<(), Box<dyn std::error::Error>> {
+let result: OwnedTerm = node.eval_blocking(
+    "erlang",
+    "list_to_tuple",
+    &[vec![atom("ok"), atom("ready")]],
+    Duration::from_secs(2),
+)?;
+let (status, value): (Atom, Atom) = result.decode()?;
+# let _ = (status, value);
+# Ok(())
+# }
+```
+
+`OwnedTerm` also implements `Encode` and `Decode`, so a derived protocol can
+keep an open payload beside typed fields, and a received term can be sent on
+unchanged:
 
 ```rust
-use dreamvm_native::prelude::*;
-use dreamvm_native::resources::Resource;
-
-// Session is a registered resource type in this VM.
+# use dreamvm_native::prelude::*;
 #[derive(Encode, Decode)]
 #[term(tuple)]
 struct Job {
     id: u64,
-    session: Resource<Session>,
     payload: OwnedTerm,
 }
 ```
 
-The decoder reads the tuple or map structure it needs and retains the exact
-source for `Resource<T>` and `OwnedTerm` fields. Opaque payloads can contain
-maps, funs, binaries, resources, or any other owned term. This is local
-in-VM ownership, not portable ETF serialization of a native resource. A
-resource still must belong to the destination VM when encoded.
-
-Retaining a field keeps its original immutable backing. A small compound
-opaque field can therefore keep a large sibling binary or resource alive
-until the last retained field is dropped. Inline values such as small
-integers and atoms are portable and do not keep that backing alive. Decoding
-does not copy every selected field to release unrelated siblings sooner; use
-an explicit bounded copy only when an application needs that lifetime
-tradeoff. `OwnedTerm` is not a process heap view.
-
-Consume a retained value through `ProcessHandle::send_owned` or
-`Node::send_owned`. Cancellation before ingress or a rejected send retires the
-submitted owner; a successful send transfers it into queued work. Keep a clone
-only when the application needs another owner.
-
-For a manual codec, `Encode::encode` stages values through
-`EncodeContext` and returns `BuiltTerm`. A custom `Decode` implementation
-advances a `DecodeCursor` over the exact source under the runtime's work
-budget. It can retain the current `OwnedTerm` or skip an unknown subtree
-without decoding its descendants. `TermDocument` remains available when an
-application explicitly needs a portable, source-free host representation.
-Derives and native API verbs normally handle these mechanisms for application
-code.
-
 Dynamic atoms use `Node::intern_atom`, and fresh references use
-`Node::make_ref`. A returned reference retains its VM identity and implements
-`Encode`, so it can be a correlation tag:
+`Node::make_ref`. `Ref` implements `Encode`, so a reference can be a
+correlation tag:
 
-```rust,ignore
+```rust,no_run
+# use dreamvm_native::prelude::*;
+# async fn tag(node: &Node, worker: &ProcessHandle) -> Result<(), Box<dyn std::error::Error>> {
 let tag = node.make_ref()?;
 worker.send(tag).await?;
+# Ok(())
+# }
 ```
 
-The `Node` supplies VM ownership explicitly. There is no ambient term
-construction environment.
+## Implement the codec by hand
 
-The native codec currently has no `IoData` or `ByteList` wrapper. Normalize
-mixed iodata in BEAM before requesting a `Bytes` result, or use an explicitly
-modeled protocol. This does not limit ordinary BEAM iodata operations.
+Most types derive both traits. A manual implementation writes into a
+`TermSink` and reads from a `TurnDecoder` lent for one decoding turn; both use
+the codec's own error types:
+
+```rust
+use dreamvm_native::codec::{
+    BrandWord, Decode, DecodeError, Encode, EncodeError, RawWord, TermSink, TurnDecoder,
+};
+
+/// Milliseconds on the wire, `std::time::Duration` in Rust.
+struct Millis(std::time::Duration);
+
+impl Encode for Millis {
+    fn encode_beam<S: TermSink>(&self, sink: &mut S) -> Result<RawWord, EncodeError> {
+        let millis = u64::try_from(self.0.as_millis()).unwrap_or(u64::MAX);
+        sink.write_u64(millis)
+    }
+}
+
+impl<'a> Decode<'a> for Millis {
+    fn decode_beam<'turn>(
+        decoder: &TurnDecoder<'a, 'turn>,
+        word: BrandWord<'turn>,
+    ) -> Result<Self, DecodeError> {
+        let millis: u64 = decoder.decode(word)?;
+        Ok(Millis(std::time::Duration::from_millis(millis)))
+    }
+}
+```
+
+The sink also writes atoms, binaries, tuples, lists, and maps; the decoder
+reads tuple elements, list cells, and map fields, and decodes any nested
+`Decode` value.
 
 ## Share Rust state with a resource
 
@@ -270,7 +282,6 @@ Encoding, decoding, or cloning a `Resource<T>` shares one reference-counted
 allocation; it does not clone `T`.
 
 ```rust
-use dreamvm_native::prelude::*;
 use dreamvm_native::resources::{Resource, ResourceError, resource};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -285,91 +296,66 @@ fn increment(counter: &Resource<SharedCounter>) -> Result<u64, ResourceError> {
 fn make_counter() -> Resource<SharedCounter> {
     Resource::new(SharedCounter(AtomicU64::new(0)))
 }
+# let counter = make_counter();
+# assert_eq!(increment(&counter), Ok(1));
 ```
 
 `#[resource]` implements the type registration and host-process-wide
-live-instance counter. Create a registered resource with `Resource::new`. A
-type that implements `OnOwnerDown` can bind its cleanup hook to the current
-BEAM process explicitly.
+live-instance counter. The resource name is a diagnostic label. If two linked
+Rust types choose the same name, their live counts are added; it does not make
+the types mutually decodable.
 
-The resource name is a diagnostic label. If two linked Rust types choose the
-same name, their live counts are added; it does not make the types mutually
-decodable.
+A type that implements `OnOwnerDown` can bind its cleanup hook to a process,
+which runs when that process exits:
 
 ```rust
 use dreamvm_native::prelude::*;
 use dreamvm_native::resources::{
-    OnOwnerDown, Resource, ResourceOwner, ResourceOwnerError, resource,
+    CorePid, OnOwnerDown, Resource, ResourceOwner, ResourceOwnerError, resource,
 };
 
 #[resource(name = "session")]
 struct Session;
 
 impl OnOwnerDown for Session {
-    fn on_owner_down(&self, _owner: &Pid) {
+    fn on_owner_down(&self, _owner: CorePid) {
         // Release state associated with the process here.
     }
 }
 
-fn open_session_from_bif() -> Result<Resource<Session>, ResourceOwnerError> {
-    let owner = ResourceOwner::current()?;
-    Resource::new_owned(Session, &owner)
+fn open_session(owner: &ResourceOwner) -> Result<Resource<Session>, ResourceOwnerError> {
+    Resource::new_owned(Session, owner)
 }
 ```
 
-`ResourceOwner` carries both the pid and its VM scope. Capture it in a
-synchronous BIF or intercepted native call, then move it into async work if
-construction finishes later. Capture fails outside an interpreter process
-slot. Native async, thread, and fiber bodies instead clone the capability from
-`ctx.resource_owner()` or `fiber.resource_owner()`. Registration fails if the
-process exits or its VM stops after capture. None of these cases silently
-creates an untracked resource. Use `track_owner(&new_owner)` for an explicit
-ownership handoff.
+Native process and service contexts lend their owner through
+`resource_owner()`. Registration fails if the process has exited or its VM has
+stopped; none of these cases silently creates an untracked resource. Use
+`track_owner(&new_owner)` for an explicit ownership handoff.
 
 Use `with_value` or `with_value_mut` to access the state. They hold the
 resource's mutex while the closure runs, so do not block or re-enter the same
-resource from that closure. `close` borrows the handle, drops the state once,
-and makes every shared handle observe the closed state. The handle remains
-available as a tombstone for `is_closed` or fallible access. Decoding as the
-wrong `Resource<T>` type returns a conversion error.
+resource from that closure. `close` drops the state once and makes every
+shared handle observe the closed state; the handle remains available for
+`is_closed` or fallible access. Decoding as the wrong `Resource<T>` type
+returns a decode error.
 
-Resources are local handles, not serialized values. ETF encoding and Erlang
-distribution reject resource terms. Send portable data or a pid/reference
-protocol when another node needs to interact with the resource.
-
-Typed decoding supports `Resource<T>` at the root or nested inside derived
-structs, lists, maps, and tuples. An opaque `OwnedTerm` field
-can retain nested resource terms without projecting their Rust type. Lexical
-native BIFs project arguments through
-`BifArgs` and `NativeCall`; they do not generate typed Rust argument conversion.
-See [Native functions](native-functions.md).
+Resources are local handles, not serialized values. Send portable data or a
+pid or reference protocol when other code needs to interact with the resource
+from outside the VM.
 
 ## Conversion failures
 
-Typed decode failures contain `ConvError`, whose display reports a compact
-expected/observed mismatch, for example:
+A failed typed decode is a `DecodeError`: `WrongType { expected, actual }`,
+`MissingField`, `DuplicateField`, `OutOfRange`, or `Resource` for a handle of
+another type or a closed one. Operations that decode a reply keep the term
+that failed, so the caller can inspect it or try another type without
+repeating the operation: `CallError::Decode { source, error }` and
+`EvalError::Decode { source, error }` carry the reply as an `OwnedTerm`.
 
-```text
-expected map, observed binary
-```
-
-The current type has no public error-kind or nested path API. The expected and
-observed strings are private; do not parse display text as a stable protocol.
-Use the owning operation's error enum to distinguish conversion from dispatch,
-VM shutdown or a BEAM exception.
-
-For explicit decoding, `OwnedDecodeSession<T>` retains the exact source across
-pending, capacity and failure outcomes. Its synchronous `drive` helper returns
-`(OwnedTerm, T)` on success or `(OwnedTerm, OwnedDecodeRejection)` on failure,
-so the caller can inspect or decode the same result without replaying BEAM
-code. The helper drives bounded steps synchronously; it does not yield the
-host thread. Typed call, eval, Fiber, and import errors retain the exact failed
-result in their `source` field. A caller can inspect or try a different
-decoder without repeating an effectful operation.
-
-Rustler-compatible NIF argument decode failures become `error:badarg`.
-DREAM-native lexical functions validate projected arguments and select their
-exception through the call context; see [Native functions](native-functions.md).
+Rustler-compatible NIF argument decode failures become `error:badarg`. A
+`#[bif]` callback decodes its own arguments and chooses its exception; see
+[Native functions](native-functions.md).
 
 ## Atom safety
 
