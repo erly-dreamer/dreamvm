@@ -11,6 +11,8 @@ pub mod boot_error;
 pub mod child_commands;
 pub mod compile;
 pub mod core_host;
+#[cfg(feature = "beam")]
+pub mod distribution;
 pub mod errors;
 #[cfg(feature = "beam")]
 mod native_children;

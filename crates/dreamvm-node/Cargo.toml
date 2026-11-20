@@ -15,6 +15,8 @@ dreamvm-core-word = { workspace = true }
 dreamvm-core-heap = { workspace = true }
 dreamvm-core-actor = { path = "../dreamvm-core-actor", default-features = false, features = ["native-processes"] }
 dreamvm-distribution = { path = "../dreamvm-distribution" }
+# The embedded VM a `NamedVm` runs as a node.
+dreamvm-host-runtime = { path = "../dreamvm-host-runtime" }
 dreamvm-bif-pg = { path = "../dreamvm-bif-pg", default-features = false }
 erly-erldist = { workspace = true }
 erly-epmd-host-tokio = { workspace = true }
@@ -28,6 +30,7 @@ thiserror = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+dreamvm-nif = { path = "../dreamvm-nif" }
 dreamvm-test-epmd = { path = "../dreamvm-test-epmd" }
 dreamvm-test-toolchain = { path = "../dreamvm-test-toolchain" }
 erly-erldist-tokio = { workspace = true }

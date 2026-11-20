@@ -1832,6 +1832,8 @@ dependencies = [
  "dreamvm-core-heap",
  "dreamvm-core-word",
  "dreamvm-distribution",
+ "dreamvm-host-runtime",
+ "dreamvm-nif",
  "dreamvm-test-epmd",
  "dreamvm-test-toolchain",
  "erly-epmd-host-tokio",

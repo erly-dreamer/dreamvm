@@ -66,6 +66,7 @@
 
 pub mod cluster;
 pub mod core_node;
+pub mod embedded;
 pub mod epmd;
 pub mod link_fault;
 pub mod vm_hooks;

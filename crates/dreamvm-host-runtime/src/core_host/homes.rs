@@ -5466,6 +5466,43 @@ impl CoreVm {
         }
     }
 
+    /// The pieces a distribution layer attaches to this VM with, or `None` for
+    /// a VM attached to another runtime's schedulers.
+    #[cfg(feature = "beam")]
+    #[must_use]
+    pub fn distribution_parts(&self) -> Option<crate::distribution::DistributionParts> {
+        let inner = &self.node.inner;
+        let CorePoolBackend::Beam(pool) = &inner.backend else {
+            return None;
+        };
+        let code = pool
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()?
+            .code_server_view();
+        Some(crate::distribution::DistributionParts {
+            dir: Arc::clone(&inner.dir),
+            atoms: Arc::clone(&inner.atoms),
+            nodes: Arc::clone(&inner.nodes),
+            identity: crate::distribution::VmIdentityCell::new(
+                Arc::clone(&inner.dir),
+                code.clone(),
+                Arc::clone(&inner.creation_cell),
+            ),
+            local_fun_resolver: crate::distribution::local_fun_resolver(
+                code.clone(),
+                Arc::clone(&inner.dir),
+                &inner.atoms,
+            ),
+            system_logger: crate::distribution::system_logger(
+                code,
+                Arc::clone(&inner.dir),
+                &inner.atoms,
+            ),
+            tokio: inner.tokio.clone(),
+        })
+    }
+
     /// Installs an upper layer's subsystem hooks, such as a distribution
     /// node's remote send, link, and monitor routing, for the rest of this
     /// VM's life.
