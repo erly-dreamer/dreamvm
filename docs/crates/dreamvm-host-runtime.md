@@ -1021,7 +1021,11 @@ works with direct `Node::spawn_process` calls and restart-safe
 
 Every home has a pid, mailbox, links, monitors, exit reason, optional
 registration through `.registered(name)`, and the shared `link_to_parent`,
-`trap_exit`, and `init_timeout` options. Async and
+`trap_exit`, and `init_timeout` options. `CoreNode::spawn_process` reserves the
+pid, registers the name, and records `trap_exit` in the spawn request before
+the home is installed, so both hold from the body's first instruction, as
+`proc_lib` registers before `init`. An exiting process frees its name before its
+exit signals go out, so a supervisor restarting on `EXIT` can reuse it. Async and
 thread bodies acknowledge initialization with `ready()` or their first
 receive; fibers use the corresponding receive handshake. A failed or timed-out
 initialization fails the spawn rather than leaving an unowned process behind.

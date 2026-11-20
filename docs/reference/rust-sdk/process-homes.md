@@ -357,7 +357,7 @@ identity and lifecycle:
   homes;
 - a body's return value, a stop action, a panic, a link, or VM shutdown decides
   the exit reason. A body returning `Ok(())` exits `normal`, `Err(FiberExit)`
-  exits with its reason, and a panic exits with a `rust_panic` reason;
+  exits with its reason, and a panic exits with `{rust_panic, Message}`;
 - dropping a `ProcessHandle` does not stop the process;
 - `ProcessHandle::wait` observes the exit reason without owning the process;
 - a call deadline ends the caller's wait, not the target process.
@@ -367,7 +367,8 @@ The receive-loop contexts link, unlink, monitor (returning a
 timers. Their deliveries keep BEAM behavior, such as an immediate
 `{'DOWN', Ref, process, Pid, noproc}` for a monitor on a process that is
 already gone. `trap_exit(true)` on a spec turns linked exits into
-`Delivery::Exit` messages.
+`Delivery::Exit` messages for every home, from the body's first instruction. A
+registered name on a spec also resolves before the body starts.
 
 Bodies must respond to teardown. Async and thread receives return `None` once
 the process is being removed. DREAM cannot interrupt a thread blocked in

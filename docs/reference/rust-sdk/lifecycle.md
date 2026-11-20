@@ -251,8 +251,9 @@ message with `TypedAction`:
 | `TypedAction::stop(reason)` | `{stop, Reason, State}` |
 
 A stop reason is an `OwnedTerm`, an `Atom`, or text naming an atom. It is passed
-to `terminate` and becomes the process exit reason. A stop with a reply delivers
-the reply to the caller before the service exits. A stop without a reply leaves
+to `terminate` and becomes the process exit reason. A stop with a reply runs
+`terminate` first, then delivers the reply, then exits, as OTP's `gen_server`
+does: anything `terminate` sends reaches the caller before the reply. A stop without a reply leaves
 the caller waiting only until its monitor reports `ServerDown(reason)`.
 
 To answer later, return `TypedCallReply::NoReply`, take the capability with
@@ -329,10 +330,10 @@ Rust services, process homes, and nested Rust supervisors. Put BEAM
 DREAM catches unwinding panics at its native process boundaries:
 
 - A BIF panic raises `error:rust_panic` in the calling BEAM process.
-- An async or thread process panic exits that process with reason
-  `rust_panic`.
-- A fiber panic exits it with `{rust_panic, Message}`, where `Message` is a
-  UTF-8 binary capped at 256 bytes.
+- A typed service, async, thread, or fiber panic exits that process with
+  `{rust_panic, Message}`, where `Message` is a UTF-8 binary capped at 256
+  bytes. A pending call to a service that panics fails with that reason. A
+  panicking `terminate` still sends a stop-with-reply's reply first.
 - A panic before initialization is acknowledged returns
   `SpawnError::InitFailed` with reason `rust_panic`.
 

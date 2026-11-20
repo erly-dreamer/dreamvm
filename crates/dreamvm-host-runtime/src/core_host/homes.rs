@@ -188,19 +188,6 @@ pub enum CoreSpawnError {
     InitFailed(String),
 }
 
-impl CoreSpawnError {
-    /// A pool's refusal to spawn a process that would be registered as `name`.
-    fn refused(refusal: dreamvm_core_actor::SpawnRefusal, name: Option<&str>) -> Self {
-        match refusal {
-            dreamvm_core_actor::SpawnRefusal::ProcessLimit => Self::ProcessLimitReached,
-            dreamvm_core_actor::SpawnRefusal::ThreadPoolExhausted => Self::ThreadPoolExhausted,
-            dreamvm_core_actor::SpawnRefusal::NameTaken => {
-                Self::NameRegistrationFailed(name.unwrap_or_default().to_owned())
-            }
-        }
-    }
-}
-
 /// Errors produced by `CoreProcessCtx::register`.
 #[derive(Clone, PartialEq, Eq, Debug, thiserror::Error)]
 pub enum CoreRegisterError {
@@ -1972,7 +1959,7 @@ impl StackfulFiberDriver {
             }
             FiberTerminal::Panicked(msg) => {
                 if let Some(cb) = self.on_init.take() {
-                    cb(Err(FiberExit::stop(msg.clone())));
+                    cb(Err(FiberExit::stop("rust_panic")));
                 }
                 let tag = RawWord::atom(self.inner.atoms.intern("rust_panic"));
                 let msg_bytes = msg.into_bytes();
@@ -3364,7 +3351,7 @@ impl CoreNode {
         let (target, young_cap, old_cap) = match spec.kind {
             CoreProcessSpecKind::Async(factory) => {
                 let inner = Arc::clone(&self.inner);
-                let home = AsyncFutureHome::new(raw_pid, move |handle| {
+                let home = AsyncFutureHome::new(raw_pid, Arc::clone(dir), move |handle| {
                     let cpid =
                         CorePid::from_raw(handle.self_pid()).unwrap_or_else(|| CorePid::new(0, 1));
                     let owner = inner.owners.owner_for(cpid);
@@ -3372,14 +3359,18 @@ impl CoreNode {
                         owners: Arc::clone(&inner.owners),
                         pid: cpid,
                     };
+                    let tokio = inner.tokio.clone();
                     let ctx = CoreAsyncCtx {
                         handle,
                         inner,
                         owner,
                     };
-                    async move {
-                        let _keep = drop_guard;
-                        factory(ctx).await
+                    EnterTokio {
+                        handle: tokio,
+                        future: Box::pin(async move {
+                            let _keep = drop_guard;
+                            factory(ctx).await
+                        }),
                     }
                 });
                 (SpawnTarget::RustFuture(Box::new(home)), 256, 256)
@@ -3474,6 +3465,7 @@ impl CoreNode {
         let join = std::thread::Builder::new()
             .name(format!("dream-thread-home-{}", pid.0))
             .spawn(move || {
+                let _tokio = inner.tokio.enter();
                 let mut tctx = ThreadCtx::new(pid, Arc::clone(&thread_bridge), wake);
                 let cpid = CorePid::from_raw(pid).unwrap_or_else(|| CorePid::new(0, 1));
                 let owner_down = OwnerDownOnDrop {

@@ -9,7 +9,8 @@ use std::time::Duration;
 
 use dreamvm_host_runtime::{
     CallError, Delivery, HandleCall, NoMessage, Node, ProcessHandle, ProcessSpec, ServiceContext,
-    ServiceSpec, ShutdownOutcome, ThreadCtx, TypedCallReply, TypedGenServer, Vm, VmConfig, atom,
+    ServiceSpec, ShutdownOutcome, SpawnError, ThreadCtx, TypedCallReply, TypedGenServer, Vm,
+    VmConfig, atom,
 };
 use dreamvm_nif::Request;
 use dreamvm_nif::core_codec::{
@@ -378,5 +379,30 @@ fn fiber_timers_take_destination_message_then_delay() {
         rx.recv_timeout(TIMEOUT).expect("fiber reports"),
         Some((atom("bare"), atom("timeout"), true, atom("wrapped")))
     );
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+}
+
+#[test]
+fn a_panic_before_ready_fails_the_spawn_with_rust_panic() {
+    let vm = boot();
+    let node = vm.node();
+    let failures = [
+        node.spawn_process_blocking(ProcessSpec::async_task(|_ctx| async move {
+            panic!("async init panicked")
+        })),
+        node.spawn_process_blocking(ProcessSpec::thread(|_ctx| panic!("thread init panicked"))),
+        node.spawn_process_blocking(ProcessSpec::fiber(|_fiber| panic!("fiber init panicked"))),
+    ];
+    for failure in failures {
+        match failure {
+            Err(SpawnError::InitFailed { reason }) => {
+                assert_eq!(reason.as_atom(), Some(atom("rust_panic")));
+            }
+            other => panic!(
+                "expected InitFailed(rust_panic), got {:?}",
+                other.map(|h| h.pid().clone())
+            ),
+        }
+    }
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }

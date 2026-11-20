@@ -13,9 +13,9 @@ the process or has to be caught by hand with `catch_unwind`. In DREAM, a panic
 inside a native process is contained the same way a crash in an Erlang process
 is.
 
-DREAM catches the unwind and turns it into an exit: reason `rust_panic` for an
-async or thread process, and `{rust_panic, Message}` for a fiber. That process
-stops; the VM keeps running; anything linked to or monitoring the process
+DREAM catches the unwind and turns it into an exit with reason
+`{rust_panic, Message}`, whether the panic happened in a typed service, an
+async, thread, or fiber process. That process stops; the VM keeps running; anything linked to or monitoring the process
 observes the exit and can act on it. A supervisor sees
 an abnormal exit and restarts a fresh process from its factory closure.
 

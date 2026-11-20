@@ -212,9 +212,8 @@ anything.
 ### Rust panics do not crash the VM
 
 Working as intended. A panic in a native process is caught and converted into
-an exit: reason `rust_panic` for an async or thread process and
-`{rust_panic, Message}` for a fiber. That process dies and the VM keeps
-running. Look for the exit in your logs or supervisor reports rather than
+an exit with reason `{rust_panic, Message}` in every process home. That process
+dies and the VM keeps running. Look for the exit in your logs or supervisor reports rather than
 expecting a process abort. See
 [Errors and process lifecycle](errors-and-lifecycle.md).
 
