@@ -401,15 +401,15 @@ pub mod embed {
         ShutdownOutcome, Vm, VmConfig,
     };
 
-    /// The lower VM owner beneath [`Vm`](super::Vm).
-    ///
-    /// **Stability: experimental.**
-    ///
-    /// [`CoreVm`] boots from a [`CoreVmConfig`] or [`CoreVmBuilder`] and hands
-    /// out a [`CoreNode`](crate::process::CoreNode) instead of the typed
-    /// [`Node`](crate::process::Node). Prefer [`Vm`](super::Vm) unless a test
-    /// or runtime integration needs that lower layer directly.
     pub mod core {
+        //! The lower VM owner beneath [`Vm`](super::Vm).
+        //!
+        //! **Stability: experimental.**
+        //!
+        //! [`CoreVm`] boots from a [`CoreVmConfig`] or [`CoreVmBuilder`] and hands
+        //! out a [`CoreNode`](crate::process::CoreNode) instead of the typed
+        //! [`Node`](crate::process::Node). Prefer [`Vm`](super::Vm) unless a test
+        //! or runtime integration needs that lower layer directly.
         #[cfg(feature = "beam")]
         pub use dreamvm_host_runtime::CoreSimVm;
         pub use dreamvm_host_runtime::{CoreBootError, CoreVm, CoreVmBuilder, CoreVmConfig};
@@ -559,44 +559,44 @@ pub mod process {
     /// A specification for a stackless state-machine fiber.
     pub type CoroutineProcessSpec = ProcessSpec<dreamvm_host_runtime::home::RawFiber>;
 
-    /// OTP `gen_server` callbacks over raw Erlang terms.
-    ///
-    /// **Stability: experimental.**
-    ///
-    /// Implement [`GenServer`] and start it with
-    /// [`ServiceSpec::gen_server`](super::ServiceSpec::gen_server) when the
-    /// protocol is easier to express as arbitrary terms than as typed
-    /// [`codec`](crate::codec) values, for example when porting an Erlang
-    /// module's callbacks. Every request, cast, and info message arrives as an
-    /// [`EtfTerm`], and each callback answers with the OTP return shapes:
-    /// replies, receive [`Timeout`]s, `{continue, Term}`, hibernation, and
-    /// stops with any reason term. `sys:suspend/1`, `sys:resume/1`,
-    /// `sys:get_status/1`, and `sys:terminate/2` behave as they do for an
-    /// Erlang `gen_server`. [`Hibernate`] with
-    /// [`ServiceSpec::hibernating_gen_server`](super::ServiceSpec::hibernating_gen_server)
-    /// swaps the working state for a smaller dormant form while the service
-    /// waits.
-    ///
-    /// Prefer [`TypedGenServer`](super::TypedGenServer) for a protocol defined
-    /// in Rust.
     #[cfg(feature = "beam")]
     pub mod raw {
+        //! OTP `gen_server` callbacks over raw Erlang terms.
+        //!
+        //! **Stability: experimental.**
+        //!
+        //! Implement [`GenServer`] and start it with
+        //! [`ServiceSpec::gen_server`](super::ServiceSpec::gen_server) when the
+        //! protocol is easier to express as arbitrary terms than as typed
+        //! [`codec`](crate::codec) values, for example when porting an Erlang
+        //! module's callbacks. Every request, cast, and info message arrives as an
+        //! [`EtfTerm`], and each callback answers with the OTP return shapes:
+        //! replies, receive [`Timeout`]s, `{continue, Term}`, hibernation, and
+        //! stops with any reason term. `sys:suspend/1`, `sys:resume/1`,
+        //! `sys:get_status/1`, and `sys:terminate/2` behave as they do for an
+        //! Erlang `gen_server`. [`Hibernate`] with
+        //! [`ServiceSpec::hibernating_gen_server`](super::ServiceSpec::hibernating_gen_server)
+        //! swaps the working state for a smaller dormant form while the service
+        //! waits.
+        //!
+        //! Prefer [`TypedGenServer`](super::TypedGenServer) for a protocol defined
+        //! in Rust.
         pub use dreamvm_host_runtime::raw_gen_server::{
             Action, Apply, Call, CallReply, Context, EffectError, EtfTerm, GenServer, Hibernate,
             ReplyError, ReplyTo, SysReply, SystemMessage, TermConversionError, Timeout,
         };
     }
 
-    /// The lower process layer reached through [`Node::core`](super::Node::core).
-    ///
-    /// **Stability: experimental.**
-    ///
-    /// [`CoreNode`](super::CoreNode) spawns a [`CoreProcessSpec`] or a
-    /// [`CoreTypedService`] and returns a [`CoreProcessHandle`]. These types
-    /// expose raw pid words and the gen_call reply tag ([`GenCallFrom`]).
-    /// Prefer the typed [`Node`](super::Node) API unless a runtime integration
-    /// needs this layer.
     pub mod core {
+        //! The lower process layer reached through [`Node::core`](super::Node::core).
+        //!
+        //! **Stability: experimental.**
+        //!
+        //! [`CoreNode`](super::CoreNode) spawns a [`CoreProcessSpec`] or a
+        //! [`CoreTypedService`] and returns a [`CoreProcessHandle`]. These types
+        //! expose raw pid words and the gen_call reply tag ([`GenCallFrom`]).
+        //! Prefer the typed [`Node`](super::Node) API unless a runtime integration
+        //! needs this layer.
         pub use dreamvm_host_runtime::{
             CoreAsyncCtx, CoreBoundaryOutcome, CoreCallFuture, CoreCallReply, CoreCastAction,
             CoreDeferredReply, CoreProcessHandle, CoreProcessSpec, CoreRecvTimeoutError,

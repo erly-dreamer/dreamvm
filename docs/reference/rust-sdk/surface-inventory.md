@@ -26,18 +26,19 @@ analogue for differential testing. Public Erlang-visible extensions use a
 | Verb | Tier | Owning subsystem |
 | --- | --- | --- |
 
-## The Rust SDK surface: `dreamvm-native` (188 items, 11 modules)
+## The Rust SDK surface: `dreamvm-native` (194 items, 11 modules)
 
 `dreamvm-native` assembles its application API from re-exports, so the
 crate an item comes from is the subsystem that owns it. Doc-hidden
 macro plumbing is not part of this inventory.
 
-`use dreamvm_native::prelude::*` names 28 common-path items.
+`use dreamvm_native::prelude::*` names 31 common-path items.
 The named modules below remain the complete facade.
 
-### Curated prelude (28 items)
+### Curated prelude (31 items)
 
 - `Atom`
+- `AtomLimit`
 - `Bytes`
 - `Decode`
 - `Delivery`
@@ -45,12 +46,14 @@ The named modules below remain the complete facade.
 - `Encode`
 - `FiberExit`
 - `HandleCall`
+- `LimitError`
 - `NoMessage`
 - `Node`
 - `NodeName`
 - `OwnedTerm`
 - `Pid`
 - `ProcessHandle`
+- `ProcessLimit`
 - `ProcessSpec`
 - `Request`
 - `ServiceContext`
@@ -66,7 +69,7 @@ The named modules below remain the complete facade.
 - `atom`
 - `calls`
 
-### `dreamvm_native::codec` (tier `candidate`, 19 items)
+### `dreamvm_native::codec` (tier `candidate`, 20 items)
 
 | Item | Owning subsystem |
 | --- | --- |
@@ -87,6 +90,7 @@ The named modules below remain the complete facade.
 | `OwnedTerm` | `dreamvm-nif` |
 | `RawWord` | `dreamvm-core-word` |
 | `TermSink` | `dreamvm-nif` |
+| `TurnByteScratch` | `dreamvm-nif` |
 | `TurnDecoder` | `dreamvm-nif` |
 | `encode_to_bif_ctx` | `dreamvm-nif` |
 
@@ -112,28 +116,34 @@ The named modules below remain the complete facade.
 | `bif_module` | `dreamvm-bif-macro` |
 | `register_nif_interception` | `dreamvm-core-code` |
 
-### `dreamvm_native::embed` (tier `experimental`, 24 items)
+### `dreamvm_native::embed` (tier `experimental`, 30 items)
 
 | Item | Owning subsystem |
 | --- | --- |
 | `ApplicationBundle` | `dreamvm-host-runtime` |
 | `ApplicationBundleError` | `dreamvm-host-runtime` |
+| `AtomLimit` | `dreamvm-host-runtime` |
 | `BeamBootError` | `dreamvm-host-runtime` |
 | `BeamBootStage` | `dreamvm-host-runtime` |
 | `BeamEnvironment` | `dreamvm-host-runtime` |
 | `BeamEnvironmentError` | `dreamvm-host-runtime` |
 | `BootError` | `dreamvm-host-runtime` |
+| `BootExecError` | `dreamvm-host-runtime` |
 | `ChildCommandInstallError` | `dreamvm-host-runtime` |
 | `ChildCommandPolicy` | `dreamvm-host-runtime` |
 | `ChildCommandPolicyError` | `dreamvm-host-runtime` |
 | `EmbeddedApplication` | `dreamvm-host-runtime` |
 | `EmbeddedArchive` | `dreamvm-host-runtime` |
 | `EmbeddedFileType` | `dreamvm-host-runtime` |
+| `LimitError` | `dreamvm-host-runtime` |
 | `MAX_SCHEDULERS` | `dreamvm-host-runtime` |
+| `NativeImportTargets` | `dreamvm-host-runtime` |
+| `ProcessLimit` | `dreamvm-host-runtime` |
 | `RuntimeArchiveError` | `dreamvm-host-runtime` |
 | `RuntimeBundle` | `dreamvm-host-runtime` |
 | `RuntimeBundleError` | `dreamvm-host-runtime` |
 | `RuntimeProfile` | `dreamvm-host-runtime` |
+| `SchedulerRuntimeError` | `dreamvm-host-runtime` |
 | `SchedulerTopology` | `dreamvm-host-runtime` |
 | `SchedulerTopologyError` | `dreamvm-host-runtime` |
 | `ShutdownError` | `dreamvm-host-runtime` |
@@ -151,7 +161,7 @@ The named modules below remain the complete facade.
 | `CoreVmBuilder` | `dreamvm-host-runtime` |
 | `CoreVmConfig` | `dreamvm-host-runtime` |
 
-### `dreamvm_native::process` (tier `experimental`, 83 items)
+### `dreamvm_native::process` (tier `experimental`, 81 items)
 
 | Item | Owning subsystem |
 | --- | --- |
@@ -180,9 +190,7 @@ The named modules below remain the complete facade.
 | `FiberCallError` | `dreamvm-host-runtime` |
 | `FiberDest` | `dreamvm-fiber` |
 | `FiberExit` | `dreamvm-host-runtime` |
-| `FiberMultiCallOutcome` | `dreamvm-fiber` |
 | `FiberSendError` | `dreamvm-host-runtime` |
-| `FiberTimeout` | `dreamvm-fiber` |
 | `HandleCall` | `dreamvm-host-runtime` |
 | `HibernateAfter` | `dreamvm-host-runtime` |
 | `IntoNodeDest` | `dreamvm-host-runtime` |
@@ -239,7 +247,7 @@ The named modules below remain the complete facade.
 | `calls` | `dreamvm-host-runtime` |
 | `register_service` | `dreamvm-native` |
 
-### `dreamvm_native::process::raw_gen_server` (tier `experimental`, 15 items)
+### `dreamvm_native::process::raw` (tier `experimental`, 15 items)
 
 | Item | Owning subsystem |
 | --- | --- |
@@ -288,10 +296,11 @@ The named modules below remain the complete facade.
 | `ProcessImport` | `dreamvm-nif` |
 | `beam_module` | `dreamvm-nif-derive` |
 
-### `dreamvm_native::resources` (tier `experimental`, 8 items)
+### `dreamvm_native::resources` (tier `experimental`, 9 items)
 
 | Item | Owning subsystem |
 | --- | --- |
+| `CorePid` | `dreamvm-resources` |
 | `NifResource` | `dreamvm-nif` |
 | `OnOwnerDown` | `dreamvm-nif` |
 | `Resource` | `dreamvm-nif` |
