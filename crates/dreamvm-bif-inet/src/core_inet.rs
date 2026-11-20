@@ -16,7 +16,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::CString;
-use std::io::{self, Read};
+use std::io;
 use std::net::{
     IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, SocketAddrV4, SocketAddrV6, ToSocketAddrs,
 };
@@ -24,7 +24,7 @@ use std::os::fd::{AsFd, AsRawFd};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, RwLock, Weak};
 
-use dreamvm_core_bif::compat_v1_shim::CompatOutcome;
+use dreamvm_core_bif::compat_v1_shim::{CompatOutcome, ExcClass, raise_cold_raw};
 use dreamvm_core_bif::{
     BifCtx, BifErr, BifRet, BifVal, CoreBifEntry, CoreBifEnv, CoreBifRegistration,
     RegionOwnerBifExt,
@@ -3317,7 +3317,8 @@ fn execute_setopt_target<'call>(
                             RawWord::small(i64::from(code)),
                         );
                         let reason = alloc_tuple2_raw(env.ctx, inv, inner);
-                        return BifRet::err(BifErr::CustomTerm(env.ctx.brand_raw(reason)));
+                        // OTP esock_setopt_otp raises error:{invalid, {otp_socket_option, Opt}}.
+                        return raise_cold_raw(ExcClass::Error, reason);
                     }
                     return alloc_error_atom(env.ctx, env.atoms, "einval");
                 }
