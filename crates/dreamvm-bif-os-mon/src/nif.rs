@@ -7,11 +7,7 @@
 //! registered BIF callbacks; the public metric functions remain ordinary
 //! OTP bytecode and reach these helpers through the workers.
 
-use dreamvm_bif_traits::{
-    BifArgs, ExceptionSpec, NativeBuild, NativeBuilt, NativeCall, NativeOutcome,
-};
 use dreamvm_resources::os_monitor::OsMonitorConfig;
-use dreamvm_term::RegionSetTermBuildRejection;
 use erly_etf::{EtfFloat, Term as EtfTerm};
 use erly_symbols::Atom;
 use num_bigint::{BigInt, Sign};
@@ -349,131 +345,6 @@ pub fn memsup_memory_data_tuple(worst: EtfTerm) -> EtfTerm {
         }
         None => EtfTerm::Tuple(vec![integer_term(0), integer_term(0), atom("undefined")]),
     }
-}
-
-// ===========================================================================
-// os_mon -- native service supervisor bridge (O-6)
-// ===========================================================================
-
-/// `os_mon:init([]) -> {ok, {SupFlags, ChildSpecs}}` is the supervisor
-/// callback OTP's `os_mon:start/2` invokes via
-/// `supervisor:start_link({local, os_mon_sup}, os_mon, [])`.
-///
-/// On unmodified OTP/Linux this returns child specs for the `cpu_sup`,
-/// `disksup`, and `memsup` gen_servers. Each child's `init/1` opens an os_mon
-/// C port: `cpu_sup` spawns the `cpu_sup` port program, `memsup` the
-/// `memsup` port program, and `disksup` does
-/// `open_port({spawn, "sh -s disksup 2>&1"}, [stream])` via
-/// `disksup:start_portprogram/0`. DREAM ships none of those ports, so every
-/// child `init/1` crashes (`disksup` raises `badarg` on the port open), and
-/// `os_mon:start/2` fails with `{shutdown, {failed_to_start_child, ...}}`.
-///
-/// DREAM replaces those port-backed workers with native Rust gen_servers. The
-/// child specs use `dreamvm:spawn_native/3`, retain the familiar registered
-/// names, and remain ordinary permanent children of `os_mon_sup`. The
-/// enabled set follows `start_disksup`, `start_memsup`, and `start_cpu_sup`
-/// from the application environment; their Linux defaults are all `true`.
-///
-/// The single argument is the supervisor init argument `[]` that
-/// `os_mon:start/2` passes, so there is no callback-specific data to decode
-/// here.
-#[dreamvm_bif_macro::bif(module = "os_mon", name = "init", arity = 1, cost = 1)]
-pub fn bif_os_mon_init_1<'call>(
-    call: &mut NativeCall<'call>,
-    args: BifArgs<'call>,
-) -> NativeOutcome<'call> {
-    let valid = args.with_term_ref(0, |value| value.is_nil());
-    match valid {
-        Ok(true) => {}
-        Ok(false) => return selected_raise(call, ExceptionSpec::FunctionClause),
-        Err(_) => return selected_raise(call, ExceptionSpec::RustPanic),
-    }
-    let enabled = dreamvm_resources::vm_settings::with_current_os_monitor(|state| {
-        (
-            state.start_disksup(),
-            state.start_memsup(),
-            state.start_cpu_sup(),
-        )
-    });
-    call.return_built(args, &[], move |builder| {
-        let one_for_one = builder.atom(Atom::known("one_for_one"))?;
-        let four = builder.small(4)?;
-        let hour = builder.small(3600)?;
-        let flags = builder.tuple(&[one_for_one, four, hour])?;
-        let mut children = builder.nil()?;
-        // Cons in reverse so the published order matches OTP's disksup,
-        // memsup, cpu_sup child order.
-        for (is_enabled, service, native_type) in [
-            (enabled.2, "cpu_sup", "dreamvm_os_mon_cpu_sup"),
-            (enabled.1, "memsup", "dreamvm_os_mon_memsup"),
-            (enabled.0, "disksup", "dreamvm_os_mon_disksup"),
-        ] {
-            if is_enabled {
-                let child = native_os_mon_child(builder, service, native_type)?;
-                children = builder.cons(child, children)?;
-            }
-        }
-        let supervisor = builder.tuple(&[flags, children])?;
-        let ok = builder.atom(Atom::known("ok"))?;
-        let result = builder.tuple(&[ok, supervisor])?;
-        builder.select(result)
-    })
-    .unwrap_or_else(|_| selected_raise(call, ExceptionSpec::SystemLimit))
-}
-
-fn native_os_mon_child<'build>(
-    builder: &mut NativeBuild<'_, 'build>,
-    service: &'static str,
-    native_type: &'static str,
-) -> Result<NativeBuilt<'build>, RegionSetTermBuildRejection> {
-    let service_atom = Atom::known(service);
-    let native_atom = builder.atom(Atom::known(native_type))?;
-    let nil = builder.nil()?;
-    let name = builder.atom(service_atom.clone())?;
-    let start_args = build_list(builder, &[native_atom, nil, name])?;
-    let dreamvm = builder.atom(Atom::known("dreamvm"))?;
-    let spawn_native = builder.atom(Atom::known("spawn_native"))?;
-    let start = builder.tuple(&[dreamvm, spawn_native, start_args])?;
-    let service_name = builder.atom(service_atom.clone())?;
-    let permanent = builder.atom(Atom::known("permanent"))?;
-    let timeout = builder.small(2_000)?;
-    let worker = builder.atom(Atom::known("worker"))?;
-    let module = builder.atom(service_atom)?;
-    let modules = build_list(builder, &[module])?;
-    builder.tuple(&[service_name, start, permanent, timeout, worker, modules])
-}
-
-fn build_list<'build>(
-    builder: &mut NativeBuild<'_, 'build>,
-    values: &[NativeBuilt<'build>],
-) -> Result<NativeBuilt<'build>, RegionSetTermBuildRejection> {
-    let mut list = builder.nil()?;
-    for value in values.iter().rev() {
-        list = builder.cons(*value, list)?;
-    }
-    Ok(list)
-}
-
-fn selected_raise<'call>(
-    call: &mut NativeCall<'call>,
-    reason: ExceptionSpec,
-) -> NativeOutcome<'call> {
-    call.raise(reason)
-        .expect("os_mon lexical rejection leaves one exception terminal available")
-}
-
-/// `os_mon:stop/1` marks the native configuration service inactive.
-#[dreamvm_bif_macro::bif(module = "os_mon", name = "stop", arity = 1, cost = 1)]
-pub fn bif_os_mon_stop_1<'call>(
-    call: &mut NativeCall<'call>,
-    args: BifArgs<'call>,
-) -> NativeOutcome<'call> {
-    let terminal = match call.return_atom(args, Atom::known("ok")) {
-        Ok(terminal) => terminal,
-        Err(_) => return selected_raise(call, ExceptionSpec::SystemLimit),
-    };
-    dreamvm_resources::vm_settings::with_current_os_monitor(|state| state.stop_config());
-    terminal
 }
 
 /// Read the host `/proc/meminfo`, or `None` if non-Linux / unreadable.

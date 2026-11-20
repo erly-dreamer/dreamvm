@@ -2,37 +2,24 @@
 //!
 //! The committed `maps_advanced_diff.beam` fixture exercises OTP's `maps`
 //! module and returns tagged results. Each assertion uses the value produced
-//! by the same fixture on the pinned OTP. The selected VM result is projected
-//! to portable ETF before comparison.
-//!
-//! ## What the fixture normalises
-//!
-//! Map-valued results are normalized in the fixture with
-//! `lists:sort(maps:to_list(M))` so the comparison is independent of DREAM's
-//! internal iteration order, which OTP leaves unspecified.
-//!
-//! The `groups_from_list` per-group element ordering is the EXCEPTION: it is
-//! specified (insertion order preserved) and asserted directly (unsorted) via
-//! the `g2_order_preserved` probe. The `kv_zip_*` probes assert the specified
-//! contract that `keys`/`values`/`to_list` agree with each other on order.
+//! by the same fixture on the pinned OTP.
 
-use dreamvm_test_harness::{Harness, parse_term_notation};
+use std::sync::Arc;
+
+use dreamvm_core_code::CodeServer;
+use dreamvm_core_code::beam_loader::load_beam_module;
+use dreamvm_core_exec::beam_ops::{BeamExecResult, execute_beam_mfa};
+use dreamvm_core_heap::etf_wire::{EtfEncodeOpts, VmIdentity, encode_etf_v131};
+use dreamvm_core_word::{AtomTable, NodeIdentityTable};
+use dreamvm_test_harness::parse_term_notation;
 use erly_etf::Term;
 
-/// The expected `{Tag, ExpectedTermNotation}` pairs, captured from OTP 29.0.5
-/// by driving `maps_advanced_diff:run/0` through the pinned escript.
-///
-/// Each `ExpectedTermNotation` is parsed via `parse_term_notation`, so the
-/// strings are in DREAM's term notation (which matches OTP `~w` output for the
-/// shapes used here). The one map-valued expectation (`g2_order_preserved`)
-/// has no notation form and is checked separately in the test body.
 const OTP_EXPECTED: &[(&str, &str)] = &[
     ("merge_compound_large", "true"),
     ("flat_merge_physical_order", "true"),
     ("constructor_nested_hybrid", "true"),
     ("from_list_reverse_duplicates", "true"),
     ("g2_even_odd", "[{0, [2, 4, 6]}, {1, [1, 3, 5, 7]}]"),
-    // g2_order_preserved handled separately (map literal, no notation form).
     ("g3_squares", "[{0, [4, 16]}, {1, [1, 9, 25]}]"),
     ("from_keys", "[{a, 0}, {b, 0}, {c, 0}]"),
     ("intersect", "[{2, 200}, {3, 300}]"),
@@ -66,34 +53,57 @@ const OTP_EXPECTED: &[(&str, &str)] = &[
     ("get_badkey", "{badkey, 99}"),
     ("get_badmap", "{badmap, notamap}"),
     ("update_with_3_badkey", "{badkey, 99}"),
-    // Combiner arg-order under asymmetric map sizes: V1 from Map1, V2 from
-    // Map2, regardless of which map is larger / iterated.
     ("merge_with_big_small_k5", "{50, 500}"),
     ("intersect_with_big_small_k5", "{50, 500}"),
     ("intersect_with_small_big_k5", "{500, 50}"),
-    // g3_order_preserved handled separately (map literal, no notation form).
     ("with_none", "[]"),
 ];
 
-/// Drive `maps_advanced_diff:run/0` and decode its `{Tag, Result}` proplist
-/// into a `Vec<(String, Term)>` keyed by the tag atom name.
 fn run_battery() -> Vec<(String, Term)> {
-    let mut harness = Harness::new();
-    harness
-        .load_fixture("maps_advanced_diff")
-        .expect("maps_advanced_diff fixture must load");
+    let _ = dreamvm_bif_maps::core_bif_link_anchor()
+        + dreamvm_bif_lists::core_bif_link_anchor()
+        + dreamvm_bif_erlang::core_bif_link_anchor();
 
-    let call = harness.run_scheduled_etf("maps_advanced_diff", "run", &[]);
-    if call.result.is_err() {
-        let (class, _, reason, stacktrace) = call.expect_exception().into_parts();
-        panic!(
-            "maps fixture raised {class:?}: reason={:?}, stacktrace={:?}",
-            dreamvm_etf::owned_to_etf(reason),
-            dreamvm_etf::owned_to_etf(stacktrace),
+    let atoms = Arc::new(AtomTable::with_bootstrap());
+    let mut cs = CodeServer::new();
+    for baseline in ["otp/erlang", "otp/lists", "otp/maps", "otp/ets"] {
+        let bytes = dreamvm_test_fixtures::fixture_bytes(baseline);
+        cs.register_module(
+            load_beam_module(bytes, &atoms)
+                .unwrap_or_else(|e| panic!("{baseline}.beam must load: {e:?}")),
         );
     }
-    let result = call.expect_ok();
-    let result = dreamvm_etf::owned_to_etf(result).expect("run/0 has an ETF projection");
+    let fixture_bytes = dreamvm_test_fixtures::fixture_bytes("maps_advanced_diff");
+    cs.register_module(
+        load_beam_module(fixture_bytes, &atoms).expect("maps_advanced_diff fixture must load"),
+    );
+
+    let cs = Arc::new(cs);
+    let exec = execute_beam_mfa(&cs, &atoms, "maps_advanced_diff", "run", &[], 200_000, 0)
+        .expect("maps_advanced_diff:run/0 exported");
+    let BeamExecResult::Ok { actor, value } = exec else {
+        panic!("maps_advanced_diff:run/0 failed: {exec:?}");
+    };
+
+    let nodes = NodeIdentityTable::new();
+    let local_id = VmIdentity::new(&atoms, "nonode@nohost", 0);
+    let etf_bytes = actor
+        .exec
+        .heap
+        .with_turn_read(value, |read, _| {
+            encode_etf_v131(
+                read,
+                value,
+                &atoms,
+                &nodes,
+                &local_id,
+                EtfEncodeOpts::default(),
+            )
+            .expect("encode run/0 result to ETF")
+        })
+        .expect("turn read");
+    let result = erly_etf::decode_with_prefix(&etf_bytes).expect("decode ETF");
+
     let Term::List { elements, tail } = &result else {
         panic!("run/0 must return a nonempty proper list, got {result:?}");
     };
@@ -116,15 +126,10 @@ fn run_battery() -> Vec<(String, Term)> {
         .collect()
 }
 
-/// Every advanced-maps probe matches OTP 29.0.5's output for the identical
-/// expression. A mismatch is a real BEAM-compat divergence.
 #[test]
 fn maps_advanced_diff_matches_otp_29() {
     let battery = run_battery();
 
-    // Sanity: the fixture must produce exactly the probes we pin. Two extra
-    // probes -- g2_order_preserved and g3_order_preserved -- are map literals
-    // checked below (no term-notation form), hence +2.
     assert_eq!(
         battery.len(),
         OTP_EXPECTED.len() + 2,
@@ -152,18 +157,10 @@ fn maps_advanced_diff_matches_otp_29() {
         );
     }
 
-    // groups_from_list preserves element order WITHIN each group (the
-    // specified, load-bearing contract). Both probes group [5,3,1,4,2] under a
-    // single key `k`; the group's list must be in input order, NOT sorted.
-    //   g2 (groups_from_list/2): `#{k => [5,3,1,4,2]}`.
-    //   g3 (groups_from_list/3, value-fun X*2): `#{k => [10,6,2,8,4]}`.
     assert_single_group(lookup("g2_order_preserved"), "[5, 3, 1, 4, 2]");
     assert_single_group(lookup("g3_order_preserved"), "[10, 6, 2, 8, 4]");
 }
 
-/// Assert a `groups_from_list` result is a single-key map `#{k => List}` whose
-/// group list (in DREAM order) equals `expected_list` (in OTP order) -- i.e.
-/// the per-group element order is preserved, not sorted.
 fn assert_single_group(groups: &Term, expected_list: &str) {
     let Term::Map(pairs) = groups else {
         panic!("groups_from_list result must be a map, got {groups:?}");

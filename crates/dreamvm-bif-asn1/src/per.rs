@@ -36,70 +36,8 @@
 //! rightmost bits of that byte still unassigned (`1..=8`); bits fill from the
 //! most-significant end.
 
-use crate::{
-    selected_access_failure, selected_error_code, selected_iolist_failure,
-    selected_terminal_failure,
-};
-use dreamvm_bif_traits::{BifArgs, NativeCall, NativeOutcome};
-
-use crate::iolist::{SelectedIolistFailure, flatten_iolist_ref};
-
-/// The integer error code `encode_per_complete` surfaces in the
-/// `{error, Code}` tuple on a malformed instruction stream.
-///
-/// On a malformed stream the NIF emits `{error, '1'}`, where `'1'` is the
-/// ASCII character literal, i.e. 49. The allocation-failure branch that OTP
-/// uses to produce `{error, 0}` cannot occur in DREAM's allocating `Vec`
-/// model, so the observable error code is always 49. The exported function is
-/// the NIF itself, so this is returned as a normal value rather than an exit.
-const PER_ASN1_ERROR_CODE: i64 = '1' as i64;
-
-/// Selected lexical `asn1rt_nif:encode_per_complete/1` implementation.
-
-#[dreamvm_bif_macro::bif(
-    module = "asn1rt_nif",
-    name = "encode_per_complete",
-    arity = 1,
-    cost = 10
-)]
-pub fn encode_per_complete_selected<'call>(
-    call: &mut NativeCall<'call>,
-    args: BifArgs<'call>,
-) -> NativeOutcome<'call> {
-    let outcome = args.with_term_ref(0, |term| {
-        match term.with_binary_bytes(|bytes| {
-            if bytes.is_empty() {
-                Ok(Vec::new())
-            } else {
-                per_complete(bytes)
-            }
-        }) {
-            Ok(Some(result)) => Ok(result),
-            Ok(None) => match flatten_iolist_ref(term) {
-                Ok(bytes) => {
-                    if bytes.is_empty() {
-                        Ok(Ok(Vec::new()))
-                    } else {
-                        Ok(per_complete(&bytes))
-                    }
-                }
-                Err(failure) => Err(failure),
-            },
-            Err(rejection) => Err(SelectedIolistFailure::Projection(rejection)),
-        }
-    });
-    let output = match outcome {
-        Ok(Ok(Ok(output))) => output,
-        Ok(Ok(Err(()))) => return selected_error_code(call, args, PER_ASN1_ERROR_CODE),
-        Ok(Err(failure)) => return selected_iolist_failure(call, failure),
-        Err(failure) => return selected_access_failure(call, failure),
-    };
-    call.return_binary(args, output)
-        .unwrap_or_else(|failure| selected_terminal_failure(call, failure))
-}
-
 // ---------------------------------------------------------------------------
-// Bit writer -- direct port of the C `ptr`/`unused` model.
+// Bit writer: direct port of the C `ptr`/`unused` model.
 // ---------------------------------------------------------------------------
 
 /// Output accumulator mirroring the C NIF's `ptr`/`unused` pair.

@@ -37,7 +37,6 @@
 use std::collections::HashMap;
 
 use dreamvm_resources::Resource;
-use dreamvm_term::Pid;
 use zstd::zstd_safe::{self, CCtx, CDict, CParameter, DCtx, DDict, DParameter, Strategy, zstd_sys};
 
 macro_rules! selected_nif_resource {
@@ -295,34 +294,22 @@ fn decode_value(kind: &CKind, value: &ParamValue) -> Result<i32, ParamError> {
 /// `compress_stream_nif`, and reset/closed by the matching NIFs.
 pub(crate) struct CompressCtx {
     cctx: CCtx<'static>,
-    /// The process that created the context (`enif_self` in `init_compress_nif`).
-    /// `Some` under the multi-process scheduler; `None` off a scheduler slot
-    /// (unit tests). Used for the `not_on_controlling_process` guard.
-    owner: Option<Pid>,
-    /// Parameters explicitly set, by canonical key -> stored int. Backs
-    /// `get_compress_parameter_nif` (set values read back; unset keys fall to the
-    /// `CPARAMS` default).
+    /// Parameters explicitly set, by canonical key -> stored int.
     params: HashMap<&'static str, i32>,
     /// A referenced `CDict` (`ZSTD_CCtx_refCDict`) pinned alive for as long as
-    /// the context may use it. This is the moving-collector-safe analog of OTP
-    /// copying the dict term into `ctx->dict`.
+    /// the context may use it.
     pinned_dict: Option<Resource<CompressDict>>,
 }
 
 selected_nif_resource!(CompressCtx, "zstd_compress_context");
 
 impl CompressCtx {
-    pub(crate) fn new(owner: Option<Pid>) -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             cctx: CCtx::create(),
-            owner,
             params: HashMap::new(),
             pinned_dict: None,
         }
-    }
-
-    pub(crate) fn owner(&self) -> Option<&Pid> {
-        self.owner.as_ref()
     }
 
     pub(crate) fn set_pledged_src_size(&mut self, size: u64) -> Result<(), ZstdError> {
@@ -412,9 +399,7 @@ impl CompressCtx {
 /// `{decompress, Ref}`.
 pub(crate) struct DecompressCtx {
     dctx: DCtx<'static>,
-    owner: Option<Pid>,
-    /// `windowLogMax` if set, for `get_decompress_parameter_nif`. The only
-    /// gettable decompression parameter.
+    /// `windowLogMax` if set, for `get_decompress_parameter_nif`.
     window_log_max: Option<i32>,
     pinned_dict: Option<Resource<DecompressDict>>,
 }
@@ -422,17 +407,12 @@ pub(crate) struct DecompressCtx {
 selected_nif_resource!(DecompressCtx, "zstd_decompress_context");
 
 impl DecompressCtx {
-    pub(crate) fn new(owner: Option<Pid>) -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             dctx: DCtx::create(),
-            owner,
             window_log_max: None,
             pinned_dict: None,
         }
-    }
-
-    pub(crate) fn owner(&self) -> Option<&Pid> {
-        self.owner.as_ref()
     }
 
     pub(crate) fn set_parameter(
@@ -675,7 +655,7 @@ mod tests {
     /// Drive a streaming compress of `data` end-to-end (the `codec_loop` an OTP
     /// `zstd:compress/2` runs), returning the concatenated frame.
     fn stream_compress(data: &[u8], level: i32) -> Vec<u8> {
-        let mut ctx = CompressCtx::new(None);
+        let mut ctx = CompressCtx::new();
         if level != DEFAULT_LEVEL {
             ctx.set_parameter("compressionLevel", &ParamValue::Int(i64::from(level)))
                 .expect("set level");
@@ -686,7 +666,7 @@ mod tests {
 
     /// Drive a streaming decompress of a complete `frame`.
     fn stream_decompress(frame: &[u8]) -> Vec<u8> {
-        let mut ctx = DecompressCtx::new(None);
+        let mut ctx = DecompressCtx::new();
         drive_stream(|d, dir| ctx.stream(d, dir), frame)
     }
 
@@ -763,7 +743,7 @@ mod tests {
 
     #[test]
     fn get_parameter_reads_back_defaults_and_sets() {
-        let mut ctx = CompressCtx::new(None);
+        let mut ctx = CompressCtx::new();
         assert!(matches!(
             ctx.get_parameter("compressionLevel"),
             Ok(ParamGet::Int(3))
@@ -808,7 +788,7 @@ mod tests {
         // windowLog + strategy + checksum + LDM: an aggressively-parameterised
         // frame still round-trips (params affect ratio, not correctness).
         let data: Vec<u8> = (0..200_000u32).map(|i| (i % 97) as u8).collect();
-        let mut ctx = CompressCtx::new(None);
+        let mut ctx = CompressCtx::new();
         ctx.set_parameter("windowLog", &ParamValue::Int(20))
             .unwrap();
         ctx.set_parameter("strategy", &ParamValue::Atom("btultra2".into()))
@@ -836,7 +816,7 @@ mod tests {
         assert_eq!(cdict_id(&cdict), dict_id_from_dict(&dict_bytes));
 
         let cdict_res = Resource::new(cdict);
-        let mut cctx = CompressCtx::new(None);
+        let mut cctx = CompressCtx::new();
         cctx.ref_cdict(&cdict_res).expect("ref cdict");
         cctx.set_pledged_src_size(data.len() as u64).unwrap();
         let frame = drive_stream(|d, dir| cctx.stream(d, dir), &data);
@@ -845,7 +825,7 @@ mod tests {
         assert_eq!(dict_id_from_frame(&frame), cdict_id_res(&cdict_res));
 
         let ddict_res = Resource::new(ddict);
-        let mut dctx = DecompressCtx::new(None);
+        let mut dctx = DecompressCtx::new();
         dctx.ref_ddict(&ddict_res).expect("ref ddict");
         assert_eq!(drive_stream(|d, dir| dctx.stream(d, dir), &frame), data);
     }
@@ -856,7 +836,7 @@ mod tests {
         let data = b"common-prefix-shared-across-records-payload-42".to_vec();
 
         let cdict = Resource::new(create_cdict(&dict_bytes, DEFAULT_LEVEL).expect("cdict"));
-        let mut cctx = CompressCtx::new(None);
+        let mut cctx = CompressCtx::new();
         cctx.ref_cdict(&cdict).expect("ref cdict");
         cctx.stream(b"hello", EndDirective::Continue)
             .expect("start a frame");
@@ -873,12 +853,12 @@ mod tests {
     fn failed_mid_stream_decompress_dictionary_load_keeps_the_ddict_pinned() {
         let dict_bytes = b"common-prefix-shared-across-records-".repeat(32);
         let data = b"common-prefix-shared-across-records-payload-42".to_vec();
-        let mut plain = CompressCtx::new(None);
+        let mut plain = CompressCtx::new();
         plain.set_pledged_src_size(data.len() as u64).unwrap();
         let frame = drive_stream(|d, dir| plain.stream(d, dir), &data);
 
         let ddict = Resource::new(create_ddict(&dict_bytes).expect("ddict"));
-        let mut dctx = DecompressCtx::new(None);
+        let mut dctx = DecompressCtx::new();
         dctx.ref_ddict(&ddict).expect("ref ddict");
         dctx.stream(&frame[..frame.len() / 2], EndDirective::Continue)
             .expect("start a frame");

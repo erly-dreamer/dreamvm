@@ -2307,6 +2307,13 @@ declare_core_pg_bifs!(
     ("which_local_groups", 1, 2, cbif_pg_which_local_groups_1),
 );
 
+/// Retain all `dreamvm-bif-pg` `CoreBifRegistration` entries in the linked binary.
+#[doc(hidden)]
+#[must_use]
+pub fn core_bif_link_anchor() -> usize {
+    core::hint::black_box(CORE_PG_BIF_TABLE).len()
+}
+
 /// Static zero-`dyn` lookup & dispatch facade over [`CORE_PG_BIF_TABLE`].
 pub struct CorePgBifRegistry;
 

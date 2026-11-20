@@ -8,40 +8,18 @@ license.workspace = true
 description = "Native implementation of OTP zstd NIF primitives for DREAM"
 
 [dependencies]
-dreamvm-term = { path = "../dreamvm-term" }
-dreamvm-error = { path = "../dreamvm-error" }
-dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }
-dreamvm-bif-macro = { path = "../dreamvm-bif-macro" }
 dreamvm-core-bif = { workspace = true }
 dreamvm-core-heap = { workspace = true }
 dreamvm-core-word = { workspace = true }
 dreamvm-resources = { path = "../dreamvm-resources" }
-erly-symbols = { workspace = true }
 inventory = { workspace = true }
-tokio = { workspace = true }
-num-traits = { workspace = true }
-# C-backed libzstd bindings. No mature pure-Rust *encoder* exists (ruzstd is
-# decode-only), so compress requires the C library; using it for decompress too
-# keeps one mature codec + one API. FFI is isolated to `backend.rs` per the
-# ADR 0021 necessary-FFI carve-out (same posture as dreamvm-bif-crypto's `ring`).
 zstd = { workspace = true }
 
-# The workspace default is `unsafe_code = "forbid"`. This crate needs one small
-# audited FFI block for `ZSTD_getFrameHeader`, which `zstd_safe` does not wrap,
-# for `zstd:get_frame_header/1` (ADR 0021 necessary-FFI, module-isolated to
-# `backend.rs`, outside perf-unsafe / ADR 0009). `forbid` cannot be locally
-# overridden, so (mirroring `dreamvm-bif-erlang`) inline the workspace lint set
-# with `unsafe_code = "deny"` and open it for the single function with
-# `#[allow(unsafe_code)]`. Keep in sync with `[workspace.lints.rust]`.
 [lints.rust]
 unsafe_code = "deny"
 missing_docs = "warn"
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(acceptance)', 'cfg(acceptance_strict_perf)', 'cfg(loom)'] }
 
-# A crate with its own [lints.rust] table does not carry `[lints]
-# workspace = true`, so it inherits nothing from [workspace.lints.clippy]
-# either. Restate the doc-comment lints here explicitly; keep in sync with
-# the workspace root.
 [lints.clippy]
 missing_errors_doc = "warn"
 missing_panics_doc = "warn"

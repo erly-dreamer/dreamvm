@@ -86,7 +86,7 @@ pub mod disksup;
 pub mod dispatch;
 
 #[doc(hidden)]
-pub use core_bifs::core_bif_link_anchor;
+pub use core_bifs::*;
 pub mod nif;
 pub mod proc;
 pub mod util;
@@ -107,14 +107,3 @@ pub use proc::{
     read_meminfo, read_proc_stat, sunify,
 };
 pub use util::{UtilResult, UtilValue, sample_snapshot as sample_util_snapshot, util_rel};
-
-/// Retain the selected `os_mon` application callbacks in the final binary.
-#[doc(hidden)]
-#[must_use]
-pub fn selected_stateless_bif_link_anchor() -> usize {
-    let providers = [
-        nif::bif_os_mon_init_1_shim as *const (),
-        nif::bif_os_mon_stop_1_shim as *const (),
-    ];
-    core::hint::black_box(providers).len()
-}

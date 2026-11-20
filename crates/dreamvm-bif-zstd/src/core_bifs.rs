@@ -267,7 +267,7 @@ fn cbif_init_compress<'call>(
     }
     let id = env.resources.alloc_resource(CoreCompressRes {
         owner_pid: env.self_pid,
-        inner: Mutex::new(Some(CompressCtx::new(None))),
+        inner: Mutex::new(Some(CompressCtx::new())),
     });
     let w = alloc_cold_handle_in_heap(&mut env.ctx.heap, id);
     BifRet::ok(BifVal::from_raw_unchecked_call(w))
@@ -282,7 +282,7 @@ fn cbif_init_decompress<'call>(
     }
     let id = env.resources.alloc_resource(CoreDecompressRes {
         owner_pid: env.self_pid,
-        inner: Mutex::new(Some(DecompressCtx::new(None))),
+        inner: Mutex::new(Some(DecompressCtx::new())),
     });
     let w = alloc_cold_handle_in_heap(&mut env.ctx.heap, id);
     BifRet::ok(BifVal::from_raw_unchecked_call(w))

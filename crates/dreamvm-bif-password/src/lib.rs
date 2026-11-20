@@ -38,22 +38,19 @@
 //! - [`hash_bcrypt`] / [`verify_bcrypt`]: bcrypt in `$2b$` format.
 //! - [`hash_scrypt`] / [`verify_scrypt`]: scrypt in PHC string format.
 //! - [`PasswordError`]: error type returned by the direct functions.
-//! - [`nif`]: lexical BIF providers for the intercepted
+//! - `core_bifs`: `CoreBifRegistration` entries for the intercepted
 //!   `Elixir.Bcrypt.Base` and `Elixir.Argon2.Base` kernels.
 //!
 //! ## Related crates
 //!
-//! - `dreamvm-bif-erlang`: sibling lexical BIF providers.
+//! - `dreamvm-bif-erlang`: sibling BIF providers.
 //! - `dreamvm-bif-crypto`: sibling BIF crate for the `:crypto` NIF kernels.
 //!
 //! ## Runtime stance
 //!
 //! The direct hashing functions are plain synchronous Rust with no I/O beyond
 //! OS entropy for salt generation; callers choose their own threading policy.
-//! The package-facing BIFs ([`nif`]) run expensive hash and verify calls as
-//! blocking native traps so they do not occupy a BEAM scheduler, while
-//! formatting-only calls stay synchronous. Verification uses constant-time
-//! comparison from the underlying crates.
+//! Verification uses constant-time comparison from the underlying crates.
 //!
 //! scrypt is a Rust API only; DREAM does not provide a BEAM NIF-stub contract
 //! for it. PBKDF2 is not part of this crate; `:pbkdf2_elixir` is pure Elixir
@@ -63,31 +60,16 @@ pub mod argon2id;
 pub mod bcrypt;
 #[doc(hidden)]
 pub mod core_bifs;
+#[doc(hidden)]
 pub mod nif;
 pub mod scrypt;
 
 #[doc(hidden)]
-pub use core_bifs::core_bif_link_anchor;
+pub use core_bifs::*;
 
 pub use argon2id::{Argon2idParams, hash_argon2id, verify_argon2id};
 pub use bcrypt::{hash_bcrypt, verify_bcrypt};
 pub use scrypt::{ScryptParams, hash_scrypt, verify_scrypt};
-
-/// Retain selected password NIF providers in the final binary.
-#[doc(hidden)]
-#[must_use]
-pub fn selected_stateless_bif_link_anchor() -> usize {
-    let providers = [
-        nif::bif_bcrypt_gensalt_nif_3_shim as *const (),
-        nif::bif_bcrypt_hash_nif_2_shim as *const (),
-        nif::bif_bcrypt_checkpass_nif_2_shim as *const (),
-        nif::bif_argon2_hash_nif_10_shim as *const (),
-        nif::bif_argon2_verify_nif_3_shim as *const (),
-        nif::bif_argon2_error_nif_1_shim as *const (),
-        nif::bif_argon2_encodedlen_nif_6_shim as *const (),
-    ];
-    core::hint::black_box(providers).len()
-}
 
 /// Fail with `HashFailed` unless `bytes` of working memory can be reserved.
 ///

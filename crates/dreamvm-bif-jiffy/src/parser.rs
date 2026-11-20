@@ -61,39 +61,6 @@ pub(crate) enum ArenaStep {
     Finished,
 }
 
-/// One JSON value that is not a container.
-#[derive(Debug, PartialEq)]
-pub(crate) enum Scalar {
-    Null,
-    True,
-    False,
-    /// Unescaped, UTF-8 validated string body.
-    String(Vec<u8>),
-    /// Integer that fits a signed 64-bit machine word.
-    Int(i64),
-    /// Decimal text, sign included, of an integer beyond 64 bits.
-    BigInt(Vec<u8>),
-    Float(f64),
-    /// Number text whose value is not a finite double (jiffy `bigdbl`).
-    OutOfRange(Vec<u8>),
-}
-
-#[derive(Debug, PartialEq)]
-pub(crate) enum Event {
-    Scalar(Scalar),
-    /// An object member name; its value is the next completed value.
-    Key(Vec<u8>),
-    CloseArray {
-        len: usize,
-    },
-    CloseObject {
-        pairs: usize,
-        /// With `dedupe_keys`, which of the pairs survive (the last
-        /// occurrence of every key); `None` when no key repeats.
-        keep: Option<Vec<bool>>,
-    },
-}
-
 #[derive(Debug, PartialEq)]
 pub(crate) enum Failure {
     /// Malformed document; `position` is jiffy's 1-based byte position.
@@ -102,15 +69,6 @@ pub(crate) enum Failure {
         kind: &'static str,
     },
     Allocation,
-}
-
-#[derive(Debug, PartialEq)]
-pub(crate) enum Step {
-    Event(Event),
-    /// The caller's byte budget is spent; call again to continue.
-    Yield,
-    /// No more input is consumed; call [`Parser::finish`].
-    Finished,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -128,8 +86,6 @@ pub(crate) struct Parser {
     stack: Vec<State>,
     /// Elements collected so far by each open container (keys count).
     counts: Vec<usize>,
-    /// With `dedupe_keys`, the member names of each open container.
-    names: Option<Vec<Vec<Vec<u8>>>>,
     /// Arena-backed member names for `step_arena` when `dedupe_keys` is set.
     arena_names: Option<Vec<Vec<StringSlice>>>,
     pos: usize,
@@ -184,29 +140,13 @@ fn push_all(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), Failure> {
 }
 
 impl Parser {
-    pub(crate) fn new(dedupe_keys: bool) -> Self {
-        Self {
-            stack: vec![State::Value],
-            counts: vec![0],
-            names: dedupe_keys.then(|| vec![Vec::new()]),
-            arena_names: None,
-            pos: 0,
-        }
-    }
-
     pub(crate) fn new_arena(dedupe_keys: bool) -> Self {
         Self {
             stack: vec![State::Value],
             counts: vec![0],
-            names: None,
             arena_names: dedupe_keys.then(|| vec![Vec::new()]),
             pos: 0,
         }
-    }
-
-    /// Bytes consumed so far.
-    pub(crate) fn position(&self) -> usize {
-        self.pos
     }
 
     fn current(&self) -> Option<State> {
@@ -231,10 +171,6 @@ impl Parser {
         self.stack.push(container);
         self.stack.push(first);
         self.counts.push(0);
-        if let Some(names) = &mut self.names {
-            names.try_reserve(1).map_err(|_| Failure::Allocation)?;
-            names.push(Vec::new());
-        }
         if let Some(names) = &mut self.arena_names {
             names.try_reserve(1).map_err(|_| Failure::Allocation)?;
             names.push(Vec::new());
@@ -263,9 +199,6 @@ impl Parser {
     }
 
     fn close_container(&mut self) -> usize {
-        if let Some(names) = &mut self.names {
-            names.pop();
-        }
         if let Some(names) = &mut self.arena_names {
             names.pop();
         }
@@ -519,223 +452,6 @@ impl Parser {
         }
     }
 
-    /// Advance to the next event, or stop at `yield_at` / end of input.
-    pub(crate) fn step(&mut self, input: &[u8], yield_at: usize) -> Result<Step, Failure> {
-        let len = input.len();
-        while self.pos < len {
-            if self.pos >= yield_at {
-                return Ok(Step::Yield);
-            }
-            let byte = input[self.pos];
-            let Some(state) = self.current() else {
-                return Err(self.fault("invalid_internal_state"));
-            };
-            match state {
-                State::Value => {
-                    if let Some(event) = self.value(input, byte)? {
-                        return Ok(Step::Event(event));
-                    }
-                }
-                State::Key => {
-                    if let Some(event) = self.key(input, byte)? {
-                        return Ok(Step::Event(event));
-                    }
-                }
-                State::Colon => match byte {
-                    b if is_json_space(b) => self.pos = skip_whitespace(input, self.pos + 1),
-                    b':' => {
-                        self.stack.pop();
-                        self.push(State::Value)?;
-                        self.pos += 1;
-                    }
-                    _ => return Err(self.fault("invalid_json")),
-                },
-                State::Comma => {
-                    if let Some(event) = self.comma(input, byte)? {
-                        return Ok(Step::Event(event));
-                    }
-                }
-                State::Done => {
-                    if is_json_space(byte) {
-                        self.pos = skip_whitespace(input, self.pos + 1);
-                    } else {
-                        return Ok(Step::Finished);
-                    }
-                }
-                State::Object | State::Array => {
-                    return Err(self.fault("invalid_internal_state"));
-                }
-            }
-        }
-        Ok(Step::Finished)
-    }
-
-    fn value(&mut self, input: &[u8], byte: u8) -> Result<Option<Event>, Failure> {
-        let scalar = match byte {
-            b if is_json_space(b) => {
-                self.pos = skip_whitespace(input, self.pos + 1);
-                return Ok(None);
-            }
-            b'n' => self.literal(input, b"null", Scalar::Null, 3)?,
-            b't' => self.literal(input, b"true", Scalar::True, 3)?,
-            b'f' => self.literal(input, b"false", Scalar::False, 4)?,
-            b'"' => match self.string(input) {
-                Ok(bytes) => {
-                    self.stack.pop();
-                    Scalar::String(bytes)
-                }
-                Err(None) => return Err(self.fault("invalid_string")),
-                Err(Some(failure)) => return Err(failure),
-            },
-            b'-' | b'0'..=b'9' => {
-                let scalar = self.number(input)?;
-                self.stack.pop();
-                scalar
-            }
-            b'{' => {
-                self.open(State::Object, State::Key)?;
-                self.pos += 1;
-                return Ok(None);
-            }
-            b'[' => {
-                self.open(State::Array, State::Value)?;
-                self.pos += 1;
-                return Ok(None);
-            }
-            b']' => {
-                if self.counts.last().copied().unwrap_or(0) != 0 {
-                    return Err(self.fault("invalid_json"));
-                }
-                self.stack.pop();
-                if !self.pop_expecting(State::Array) {
-                    return Err(self.fault("invalid_json"));
-                }
-                self.stack.pop();
-                let len = self.close_container();
-                self.pos += 1;
-                self.value_completed()?;
-                return Ok(Some(Event::CloseArray { len }));
-            }
-            _ => return Err(self.fault("invalid_json")),
-        };
-        self.value_completed()?;
-        Ok(Some(Event::Scalar(scalar)))
-    }
-
-    fn literal(
-        &mut self,
-        input: &[u8],
-        word: &'static [u8],
-        scalar: Scalar,
-        lookahead: usize,
-    ) -> Result<Scalar, Failure> {
-        if self.pos + lookahead >= input.len() || &input[self.pos..self.pos + word.len()] != word {
-            return Err(self.fault("invalid_literal"));
-        }
-        self.stack.pop();
-        self.pos += word.len();
-        Ok(scalar)
-    }
-
-    fn key(&mut self, input: &[u8], byte: u8) -> Result<Option<Event>, Failure> {
-        match byte {
-            b if is_json_space(b) => {
-                self.pos = skip_whitespace(input, self.pos + 1);
-                Ok(None)
-            }
-            b'"' => {
-                let name = match self.string(input) {
-                    Ok(name) => name,
-                    Err(None) => return Err(self.fault("invalid_string")),
-                    Err(Some(failure)) => return Err(failure),
-                };
-                if let Some(frame) = self.names.as_mut().and_then(|names| names.last_mut()) {
-                    let mut copy = Vec::new();
-                    push_all(&mut copy, &name)?;
-                    frame.try_reserve(1).map_err(|_| Failure::Allocation)?;
-                    frame.push(copy);
-                }
-                self.stack.pop();
-                self.push(State::Colon)?;
-                if let Some(count) = self.counts.last_mut() {
-                    *count += 1;
-                }
-                Ok(Some(Event::Key(name)))
-            }
-            b'}' => {
-                if self.counts.last().copied().unwrap_or(0) != 0 {
-                    return Err(self.fault("invalid_json"));
-                }
-                self.stack.pop();
-                self.stack.pop();
-                self.stack.pop();
-                self.close_container();
-                self.pos += 1;
-                self.value_completed()?;
-                Ok(Some(Event::CloseObject {
-                    pairs: 0,
-                    keep: None,
-                }))
-            }
-            _ => Err(self.fault("invalid_json")),
-        }
-    }
-
-    fn comma(&mut self, input: &[u8], byte: u8) -> Result<Option<Event>, Failure> {
-        match byte {
-            b if is_json_space(b) => {
-                self.pos = skip_whitespace(input, self.pos + 1);
-                Ok(None)
-            }
-            b',' => {
-                self.stack.pop();
-                match self.current() {
-                    Some(State::Object) => self.push(State::Key)?,
-                    Some(State::Array) => self.push(State::Value)?,
-                    _ => return Err(self.fault("internal_error")),
-                }
-                self.pos += 1;
-                Ok(None)
-            }
-            b'}' => {
-                self.stack.pop();
-                if !self.pop_expecting(State::Object) {
-                    return Err(self.fault("invalid_json"));
-                }
-                self.stack.pop();
-                let names = self.names.as_mut().and_then(Vec::pop);
-                let elements = self.counts.pop().unwrap_or(0);
-                let pairs = elements / 2;
-                let keep = names.map(|names| keep_last_occurrences(&names));
-                self.pos += 1;
-                self.value_completed()?;
-                Ok(Some(Event::CloseObject {
-                    pairs,
-                    keep: keep.flatten(),
-                }))
-            }
-            b']' => {
-                self.stack.pop();
-                if !self.pop_expecting(State::Array) {
-                    return Err(self.fault("invalid_json"));
-                }
-                self.stack.pop();
-                let len = self.close_container();
-                self.pos += 1;
-                self.value_completed()?;
-                Ok(Some(Event::CloseArray { len }))
-            }
-            _ => Err(self.fault("invalid_json")),
-        }
-    }
-
-    /// Port of `dec_string`. `Err(None)` is an invalid string at `self.pos`.
-    fn string(&mut self, input: &[u8]) -> Result<Vec<u8>, Option<Failure>> {
-        let mut out = Vec::new();
-        self.string_into(input, &mut out)?;
-        Ok(out)
-    }
-
     fn string_into(&mut self, input: &[u8], out: &mut Vec<u8>) -> Result<(), Option<Failure>> {
         let len = input.len();
         let mut i = self.pos + 1;
@@ -835,17 +551,6 @@ impl Parser {
         };
         self.pos = i;
         result
-    }
-
-    /// Port of `dec_number` over jiffy's RFC 8259 number grammar.
-    fn number(&mut self, input: &[u8]) -> Result<Scalar, Failure> {
-        let (text, parsed) = self.scan_number(input)?;
-        Ok(match parsed {
-            ParsedNumber::Int(value) => Scalar::Int(value),
-            ParsedNumber::BigInt => Scalar::BigInt(copy_text(text)?),
-            ParsedNumber::Float(value) => Scalar::Float(value),
-            ParsedNumber::OutOfRange => Scalar::OutOfRange(copy_text(text)?),
-        })
     }
 
     fn scan_number<'a>(&mut self, input: &'a [u8]) -> Result<(&'a [u8], ParsedNumber), Failure> {
@@ -990,27 +695,6 @@ fn push_slice(arena: &mut Vec<u8>, text: &[u8]) -> Result<StringSlice, Failure> 
     Ok(StringSlice { start, len })
 }
 
-fn copy_text(text: &[u8]) -> Result<Vec<u8>, Failure> {
-    let mut copy = Vec::new();
-    push_all(&mut copy, text)?;
-    Ok(copy)
-}
-
-/// Mark the last occurrence of every name; `None` when all names are unique.
-fn keep_last_occurrences(names: &[Vec<u8>]) -> Option<Vec<bool>> {
-    let mut seen = HashSet::with_capacity(names.len());
-    let mut keep = vec![false; names.len()];
-    let mut dropped = false;
-    for (index, name) in names.iter().enumerate().rev() {
-        if seen.insert(name.as_slice()) {
-            keep[index] = true;
-        } else {
-            dropped = true;
-        }
-    }
-    dropped.then_some(keep)
-}
-
 fn keep_last_occurrences_arena(names: &[StringSlice], arena: &[u8]) -> Option<Vec<bool>> {
     let mut seen = HashSet::with_capacity(names.len());
     let mut keep = vec![false; names.len()];
@@ -1024,6 +708,3 @@ fn keep_last_occurrences_arena(names: &[StringSlice], arena: &[u8]) -> Option<Ve
     }
     dropped.then_some(keep)
 }
-
-#[cfg(test)]
-mod tests;
