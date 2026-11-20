@@ -994,6 +994,23 @@ pub fn native_beam_module(attr: TokenStream, item: TokenStream) -> TokenStream {
         .into()
 }
 
+/// Retires every argument before the call can suspend, on the success and the
+/// early-error paths alike. Each one is retired even if an earlier argument's
+/// `Drop` panics; the first panic is re-raised afterwards, so a second one
+/// cannot abort the process mid-unwind.
+fn retire_import_arguments<'a>(
+    patterns: impl Iterator<Item = &'a Box<syn::Pat>>,
+) -> proc_macro2::TokenStream {
+    let steps = patterns.map(
+        |pat| quote!(dreamvm_nif::imports::retire_import_argument(#pat, &mut __retire_panic);),
+    );
+    quote! {
+        let mut __retire_panic = ::core::option::Option::None;
+        #(#steps)*
+        dreamvm_nif::imports::finish_import_retirement(__retire_panic);
+    }
+}
+
 fn process_import_wrapper(
     function: &ForeignItemFn,
     registration: &Ident,
@@ -1031,21 +1048,19 @@ fn process_import_wrapper(
             }
         })
         .collect();
-    // Moving each argument into a scoped binding retires it here, before the
-    // call can suspend, without a `drop` call on types that need no drop.
-    let drop_steps: Vec<_> = patterns
-        .iter()
-        .map(|pat| quote!({ let _retired = #pat; }))
-        .collect();
+    let drop_steps = retire_import_arguments(patterns.iter().copied());
 
     quote! {
         #[doc = "Prepare this typed call during a serialized callback without retaining any callback borrow."]
         #visibility fn #prepare_name<__H: dreamvm_nif::imports::PrepareProcessImportHost>(
             host: &mut __H, #(#declarations),*
         ) -> ::core::result::Result<dreamvm_nif::imports::ProcessImport<#result>, dreamvm_nif::ImportError> {
-            dreamvm_nif::imports::PrepareProcessImportHost::check_process_import_available(&*host)?;
-            let __args = ::std::vec![ #(#encode_steps),* ];
-            #(#drop_steps)*
+            let __args = (|| -> ::core::result::Result<::std::vec::Vec<_>, dreamvm_nif::ImportError> {
+                dreamvm_nif::imports::PrepareProcessImportHost::check_process_import_available(&*host)?;
+                ::core::result::Result::Ok(::std::vec![ #(#encode_steps),* ])
+            })();
+            #drop_steps
+            let __args = __args?;
             ::core::result::Result::Ok(dreamvm_nif::imports::ProcessImport::new(&#registration, __args))
         }
 
@@ -1058,7 +1073,7 @@ fn process_import_wrapper(
                 dreamvm_nif::imports::PrepareProcessImportHost::check_process_import_available(&*host)?;
                 ::core::result::Result::Ok(::std::vec![ #(#encode_steps),* ])
             })();
-            #(#drop_steps)*
+            #drop_steps
             async move {
                 let __reply = dreamvm_nif::imports::AsyncProcessImportHost::invoke_process_import(
                     host,
@@ -1073,9 +1088,12 @@ fn process_import_wrapper(
         #visibility fn #blocking_name<__H: dreamvm_nif::imports::BlockingProcessImportHost>(
             host: &mut __H, #(#declarations),*
         ) -> ::core::result::Result<#result, dreamvm_nif::ImportError> {
-            dreamvm_nif::imports::PrepareProcessImportHost::check_process_import_available(&*host)?;
-            let __args = ::std::vec![ #(#encode_steps),* ];
-            #(#drop_steps)*
+            let __args = (|| -> ::core::result::Result<::std::vec::Vec<_>, dreamvm_nif::ImportError> {
+                dreamvm_nif::imports::PrepareProcessImportHost::check_process_import_available(&*host)?;
+                ::core::result::Result::Ok(::std::vec![ #(#encode_steps),* ])
+            })();
+            #drop_steps
+            let __args = __args?;
             let __reply = dreamvm_nif::imports::BlockingProcessImportHost::invoke_process_import(
                 host,
                 &#registration,
@@ -1088,9 +1106,12 @@ fn process_import_wrapper(
         #visibility fn #fiber_name<__H: dreamvm_nif::imports::FiberProcessImportHost>(
             host: &mut __H, #(#declarations),*
         ) -> ::core::result::Result<#result, dreamvm_nif::ImportError> {
-            dreamvm_nif::imports::PrepareProcessImportHost::check_process_import_available(&*host)?;
-            let __args = ::std::vec![ #(#encode_steps),* ];
-            #(#drop_steps)*
+            let __args = (|| -> ::core::result::Result<::std::vec::Vec<_>, dreamvm_nif::ImportError> {
+                dreamvm_nif::imports::PrepareProcessImportHost::check_process_import_available(&*host)?;
+                ::core::result::Result::Ok(::std::vec![ #(#encode_steps),* ])
+            })();
+            #drop_steps
+            let __args = __args?;
             let __reply = dreamvm_nif::imports::FiberProcessImportHost::invoke_process_import(
                 host,
                 &#registration,
@@ -1214,13 +1235,7 @@ fn expand_beam_module(
                 }
             })
             .collect();
-        let drop_steps: Vec<_> = args
-            .iter()
-            .map(|pt| {
-                let pat = &pt.pat;
-                quote!({ let _retired = #pat; })
-            })
-            .collect();
+        let drop_steps = retire_import_arguments(args.iter().map(|pt| &pt.pat));
 
         let ok_ty = import_return_type(&f.sig.output)?;
         if let ReturnType::Type(_, ty) = &f.sig.output {
@@ -1256,8 +1271,11 @@ fn expand_beam_module(
                     #(#arg_decls,)*
                     __timeout: ::core::time::Duration,
                 ) -> ::core::result::Result<#ok_ty, dreamvm_nif::ImportError> {
-                    let __args = ::std::vec![ #(#encode_steps),* ];
-                    #(#drop_steps)*
+                    let __args = (|| -> ::core::result::Result<::std::vec::Vec<_>, dreamvm_nif::ImportError> {
+                        ::core::result::Result::Ok(::std::vec![ #(#encode_steps),* ])
+                    })();
+                    #drop_steps
+                    let __args = __args?;
                     let __reply = dreamvm_nif::imports::AsyncImportHost::invoke_import_async(
                         host,
                         &#reg_name,
@@ -1273,8 +1291,11 @@ fn expand_beam_module(
                     #(#blocking_arg_decls,)*
                     __timeout: ::core::time::Duration,
                 ) -> ::core::result::Result<#ok_ty, dreamvm_nif::ImportError> {
-                    let __args = ::std::vec![ #(#encode_steps),* ];
-                    #(#drop_steps)*
+                    let __args = (|| -> ::core::result::Result<::std::vec::Vec<_>, dreamvm_nif::ImportError> {
+                        ::core::result::Result::Ok(::std::vec![ #(#encode_steps),* ])
+                    })();
+                    #drop_steps
+                    let __args = __args?;
                     let __reply = dreamvm_nif::imports::BlockingImportHost::invoke_import_blocking(
                         host,
                         &#reg_name,
@@ -1290,8 +1311,11 @@ fn expand_beam_module(
                     #(#fiber_arg_decls,)*
                     __timeout: ::core::time::Duration,
                 ) -> ::core::result::Result<#ok_ty, dreamvm_nif::ImportError> {
-                    let __args = ::std::vec![ #(#encode_steps),* ];
-                    #(#drop_steps)*
+                    let __args = (|| -> ::core::result::Result<::std::vec::Vec<_>, dreamvm_nif::ImportError> {
+                        ::core::result::Result::Ok(::std::vec![ #(#encode_steps),* ])
+                    })();
+                    #drop_steps
+                    let __args = __args?;
                     let __reply = dreamvm_nif::imports::FiberImportHost::invoke_import_fiber(
                         host,
                         &#reg_name,

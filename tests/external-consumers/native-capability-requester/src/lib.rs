@@ -86,6 +86,8 @@ pub enum BootFailureKind {
     HostTaskPanicked,
     /// The native runtime fails to start.
     Runtime,
+    /// Another VM in this process already owns the OS signals.
+    OsSignals,
     /// A BEAM-capable startup fails.
     Beam,
 }
@@ -98,6 +100,7 @@ pub fn classify_boot_error(error: &BootError) -> BootFailureKind {
         BootError::HostTaskCancelled { .. } => BootFailureKind::HostTaskCancelled,
         BootError::HostTaskPanicked { .. } => BootFailureKind::HostTaskPanicked,
         BootError::Runtime { .. } => BootFailureKind::Runtime,
+        BootError::OsSignals(_) => BootFailureKind::OsSignals,
         BootError::Beam(_) => BootFailureKind::Beam,
     }
 }
@@ -270,7 +273,7 @@ mod tests {
                 ProcessSpec::fiber(move |fiber| {
                     let own = fiber.self_pid();
                     let bare = fiber
-                        .send_after(own.clone(), Duration::from_secs(60), 17_i64)
+                        .send_after(own.clone(), 17_i64, Duration::from_secs(60))
                         .expect("the local bare timer arms");
                     assert!(
                         fiber
@@ -292,7 +295,7 @@ mod tests {
                     );
 
                     let wrapped = fiber
-                        .start_timer(own, Duration::from_secs(60), 29_i64)
+                        .start_timer(own, 29_i64, Duration::from_secs(60))
                         .expect("the local wrapped timer arms");
                     assert!(
                         fiber
@@ -672,7 +675,7 @@ mod tests {
                         existing: RegisteredNameOwner::Pid(pid),
                     },
                 },
-            } if id == child_id && name == service_name && pid == *existing.pid()
+            } if id == child_id && name == service_name && pid == existing.pid()
         ));
         assert_eq!(
             factory_runs.load(Ordering::SeqCst),
@@ -792,7 +795,7 @@ mod tests {
             SpawnError::AlreadyStarted {
                 name,
                 existing: RegisteredNameOwner::Pid(pid),
-            } if name == atom("echo") && pid == *second_echo.pid()
+            } if name == atom("echo") && pid == second_echo.pid()
         ));
 
         let process_destination = NodeDest::process(first_echo.clone());
@@ -868,7 +871,7 @@ mod tests {
             SpawnError::AlreadyStarted {
                 name: conflicting,
                 existing: RegisteredNameOwner::Pid(pid),
-            } if conflicting == name && pid == *first.pid()
+            } if conflicting == name && pid == first.pid()
         ));
         assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
     }
@@ -1001,9 +1004,9 @@ mod tests {
             received.recv_timeout(Duration::from_secs(5)).unwrap(),
         ];
         assert_ne!(asynchronous.pid(), threaded.pid());
-        assert!(completed.contains(asynchronous.pid()));
-        assert!(completed.contains(threaded.pid()));
-        assert!(completed.contains(cooperative.pid()));
+        assert!(completed.contains(&asynchronous.pid()));
+        assert!(completed.contains(&threaded.pid()));
+        assert!(completed.contains(&cooperative.pid()));
         assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
     }
     struct FaultyImportSource(Arc<AtomicUsize>);
@@ -1028,7 +1031,7 @@ mod tests {
     }
 
     #[test]
-    fn native_fiber_import_source_fault_keeps_original_system_limit() {
+    fn native_fiber_import_source_fault_retires_every_source_and_exits_with_the_panic() {
         let vm = Vm::start_blocking(config()).unwrap();
         let drops = Arc::new(AtomicUsize::new(0));
         let sources = drops.clone();
@@ -1044,7 +1047,7 @@ mod tests {
                 panic!("original terminal must not resume a failed import");
             }))
             .unwrap();
-        let target = process.pid().clone();
+        let target = process.pid();
         let (armed, armed_rx) = std::sync::mpsc::channel();
         let (reason, reason_rx) = std::sync::mpsc::channel();
         let observer = vm
@@ -1055,7 +1058,7 @@ mod tests {
                 armed.send(()).unwrap();
                 while let Some(delivery) = context.recv::<()>().await {
                     if let Delivery::Down { reason: source, .. } = delivery {
-                        reason.send(source.decode::<Atom>()).unwrap();
+                        reason.send(source.decode::<(Atom, String)>()).unwrap();
                         break;
                     }
                 }
@@ -1068,7 +1071,15 @@ mod tests {
             .recv_timeout(Duration::from_secs(5))
             .unwrap()
             .unwrap_or_else(|error| panic!("monitor reason decode was refused: {error}"));
-        assert_eq!(value, atom("system_limit"));
+        // Both sources are retired before the first panic is re-raised, and
+        // the fiber exits with that panic as `{rust_panic, Message}`.
+        assert_eq!(
+            value,
+            (
+                atom("rust_panic"),
+                "native Fiber import source retirement".to_owned()
+            )
+        );
         assert_eq!(drops.load(Ordering::Relaxed), 2);
         drop((process, observer));
         assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
@@ -1127,12 +1138,12 @@ mod tests {
                 typed
                     .call_blocking(ImportCapability { beam }, Duration::from_secs(5))
                     .unwrap(),
-                *typed.pid()
+                typed.pid()
             );
             assert_eq!(
                 raw.call_blocking(ImportCapability { beam }, Duration::from_secs(5))
                     .unwrap(),
-                *raw.pid()
+                raw.pid()
             );
         }
         assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);

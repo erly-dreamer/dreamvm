@@ -562,6 +562,32 @@ fn missing_for_module(
     now_dangling
 }
 
+/// Retires one encoded import argument for generated import wrappers.
+///
+/// A panicking `Drop` is held in `first_panic` instead of unwinding, so the
+/// wrapper can retire every argument and then re-raise the first panic with
+/// [`finish_import_retirement`].
+#[doc(hidden)]
+pub fn retire_import_argument<T>(
+    value: T,
+    first_panic: &mut Option<Box<dyn std::any::Any + Send>>,
+) {
+    let retired = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let _retired = value;
+    }));
+    if let Err(payload) = retired {
+        first_panic.get_or_insert(payload);
+    }
+}
+
+/// Re-raises the first panic [`retire_import_argument`] held, if any.
+#[doc(hidden)]
+pub fn finish_import_retirement(first_panic: Option<Box<dyn std::any::Any + Send>>) {
+    if let Some(payload) = first_panic {
+        std::panic::resume_unwind(payload);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

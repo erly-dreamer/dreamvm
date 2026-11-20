@@ -25,8 +25,9 @@ use sdk::embed::{
 };
 use sdk::imports::{ImportError, beam_module};
 use sdk::introspection::{IntrospectionError, MemoryStats, ProcessSummary};
-use sdk::messaging::{NodeDownReason, NodeInfo, ReplyTo, Sig};
+use sdk::messaging::{NodeDownReason, ReplyTo};
 use sdk::prelude::*;
+use sdk::process::{OsSignal, TrapSignalError};
 use sdk::process::raw::{Action, Call, CallReply, EffectError, EtfTerm, GenServer};
 use sdk::process::{
     AsyncCtx, AtomError, AtomInternError, CallError, Child, CompileError, CompileStage, EvalError,
@@ -125,7 +126,7 @@ pub fn typed_callback_monitor(
     context: &mut SvcCtx<'_>,
     target: Pid,
 ) -> Result<ProcessMonitor, ProcessEffectError> {
-    let monitor = context.monitor(target)?;
+    let monitor = context.monitor(&target)?;
     context.demonitor(&monitor)?;
     Ok(monitor)
 }
@@ -328,18 +329,18 @@ pub fn configure_named_node() -> VmConfig {
 }
 
 /// Subscribe from each public process home without reaching through the SDK.
-pub fn trap_winch_async(ctx: &mut AsyncCtx) -> Result<(), ProcessEffectError> {
-    ctx.trap_signal(Sig::Winch)
+pub fn trap_winch_async(ctx: &mut AsyncCtx) -> Result<(), TrapSignalError> {
+    ctx.trap_signal(OsSignal::Winch)
 }
 
 /// Subscribe a thread process to window-change signals.
-pub fn trap_winch_thread(ctx: &mut ThreadCtx) -> Result<(), ProcessEffectError> {
-    ctx.trap_signal(Sig::Winch)
+pub fn trap_winch_thread(ctx: &mut ThreadCtx) -> Result<(), TrapSignalError> {
+    ctx.trap_signal(OsSignal::Winch)
 }
 
 /// Subscribe a fiber process to window-change signals.
-pub fn trap_winch_fiber(fiber: &mut Fiber<'_>) -> Result<(), ProcessEffectError> {
-    fiber.trap_signal(Sig::Winch)
+pub fn trap_winch_fiber(fiber: &mut Fiber<'_>) -> Result<(), TrapSignalError> {
+    fiber.trap_signal(OsSignal::Winch)
 }
 
 /// A full-mesh local cluster is configurable through the one-dependency SDK.
@@ -409,9 +410,9 @@ pub fn named_node_distribution_source(error: &NamedNodeBootError) -> &'static st
 }
 
 /// Borrow an open node-down reason that the SDK does not classify.
-pub fn unknown_node_down_reason(info: &NodeInfo) -> Option<&OwnedTerm> {
-    match &info.reason {
-        Some(NodeDownReason::Foreign(reason)) => Some(reason),
+pub fn unknown_node_down_reason(reason: Option<&NodeDownReason>) -> Option<&OwnedTerm> {
+    match reason {
+        Some(NodeDownReason::Other(reason)) => Some(reason),
         _ => None,
     }
 }
@@ -734,25 +735,6 @@ pub fn call_from_thread_with_borrowed_input(
         },
         std::time::Duration::from_secs(2),
     )
-}
-
-/// An initializer releases its borrowed source before retaining a Send future.
-pub fn call_from_init_with_borrowed_input<'ctx>(
-    context: &'ctx mut sdk::process::ServiceInitContext,
-    target: Pid,
-) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(Pid, u64), CallError>> + Send + 'ctx>>
-{
-    let values = vec![20, 22];
-    let call = context.call(
-        target,
-        BorrowedServiceRequest {
-            values: &values,
-            local: std::rc::Rc::new(()),
-        },
-        std::time::Duration::from_secs(2),
-    );
-    drop(values);
-    call
 }
 
 /// Await a generated typed import without blocking a Tokio worker.
@@ -1389,7 +1371,7 @@ mod tests {
         NodeCoordError, RuntimeArchiveError, RuntimeBundle, SchedulerRuntimeError, SpawnLimitError,
     };
     use sdk::imports::ImportError;
-    use sdk::messaging::{NodeDownReason, NodeInfo};
+    use sdk::messaging::NodeDownReason;
     use sdk::prelude::*;
     use sdk::process::{
         AtomError, AtomInternError, CallError, EvalError, FiberCallError, NodeDest, NodeDestError,
@@ -1927,12 +1909,9 @@ mod tests {
             crate::detached_delivery_value(&foreign).and_then(OwnedTerm::as_portable_small),
             Some(42)
         );
-        let info = NodeInfo {
-            reason: Some(NodeDownReason::Foreign(value())),
-            ..NodeInfo::default()
-        };
+        let reason = NodeDownReason::Other(value());
         assert_eq!(
-            crate::unknown_node_down_reason(&info).and_then(OwnedTerm::as_portable_small),
+            crate::unknown_node_down_reason(Some(&reason)).and_then(OwnedTerm::as_portable_small),
             Some(42)
         );
         let down = FiberCallError::ServerDown(value());
