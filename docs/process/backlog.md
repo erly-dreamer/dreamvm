@@ -280,6 +280,14 @@ performance or optional-ecosystem work**, never to defer pinned-OTP parity
 - **Older-toolchain (`N-1`) OTP support, conditional.** Support an older OTP
   stdlib/bytecode target only with an independently resolved peer toolchain,
   dedicated corpus, and live differential matrix.
+- **BEAM-facing test veneer revival.** Trigger: a BEAM-side test suite needs
+  `dreamvm_test:*` clock control or Rust doubles. Prerequisites: capability-gated
+  BIF presence in the core BIF table, so the module stays absent on a
+  production VM
+  ([ADR 0036](../decisions/0036-biftable-capability-axis.md)), and
+  freeze/advance control over a live VM's kernel clock in
+  `dreamvm-core-actor` / `dreamvm-core-exec`. The retired design is kept in
+  [beam-test-veneer.md](../design/testing/beam-test-veneer.md).
 - **Stable OOM hook.** Enable the allocator OOM hook once Rust's
   `alloc_error_hook` stabilizes.
 
