@@ -4,9 +4,9 @@ use std::time::Duration;
 
 use dreamvm_core_word::RawWord;
 use dreamvm_host_runtime::{
-    CallError, HandleCall, NoMessage, NodeDest, NodeDestError, ResolveError, SendError,
-    ServiceContext, ServiceSpec, ShutdownOutcome, TypedCallReply, TypedGenServer, Vm, VmConfig,
-    WaitError, atom,
+    AtomInternError, CallError, HandleCall, NoMessage, NodeDest, NodeDestError, ReferenceMintError,
+    ResolveError, SendError, ServiceContext, ServiceSpec, ShutdownOutcome, TypedCallReply,
+    TypedGenServer, Vm, VmConfig, WaitError, atom,
 };
 use dreamvm_nif::Request;
 use dreamvm_nif::core_codec::{
@@ -137,4 +137,49 @@ fn destinations_follow_otp_naming() {
     drop(handle);
     assert_eq!(other.stop_blocking(), ShutdownOutcome::Drained);
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+}
+
+#[test]
+fn multi_call_keeps_input_order_and_isolates_failures() {
+    let vm = Vm::start_blocking(VmConfig::new()).expect("VM boots");
+    let node = vm.node();
+    let handle = node
+        .spawn_service_blocking(ServiceSpec::typed(|| Echoer).named("multi_echoer"))
+        .expect("service starts");
+
+    let dests = [
+        NodeDest::process(handle.clone()),
+        NodeDest::local_name(atom("nobody_here")),
+        NodeDest::local_name(atom("multi_echoer")),
+    ];
+    let outcomes = node.multi_call_blocking(dests, Echo, Duration::from_secs(5));
+    assert_eq!(outcomes.len(), 3);
+    assert!(outcomes[0].destination().as_process().is_some());
+    assert_eq!(outcomes[0].result().as_ref().unwrap(), &atom("pong"));
+    let (missing, result) = outcomes.into_iter().nth(1).unwrap().into_parts();
+    assert_eq!(missing.as_local_name(), Some(&atom("nobody_here")));
+    assert!(is_noproc(&result.unwrap_err()));
+
+    assert!(handle.exit("shutdown"));
+    drop(handle);
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+}
+
+#[test]
+fn refs_are_unique_and_atom_names_are_bounded() {
+    let vm = Vm::start_blocking(VmConfig::new()).expect("VM boots");
+    let node = vm.node().clone();
+    let first = node.make_ref().expect("ref");
+    let second = node.make_ref().expect("ref");
+    assert_ne!(first, second);
+    assert_eq!(first.node(), node.name().as_atom());
+
+    assert_eq!(node.intern_atom("fresh_atom").unwrap(), atom("fresh_atom"));
+    assert_eq!(
+        node.intern_atom(&"a".repeat(256)),
+        Err(AtomInternError::NameTooLong)
+    );
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+    assert_eq!(node.make_ref(), Err(ReferenceMintError::VmStopped));
+    assert_eq!(node.intern_atom("late"), Err(AtomInternError::VmStopped));
 }

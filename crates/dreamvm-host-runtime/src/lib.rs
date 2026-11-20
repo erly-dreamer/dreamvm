@@ -35,16 +35,16 @@ pub use native_children::{
 };
 pub use scheduler_topology::{MAX_SCHEDULERS, SchedulerTopology, SchedulerTopologyError};
 pub use sdk::{
-    AsyncCtx, AutoShutdown, BeamEnvironment, BeamEnvironmentError, CallCons, CallError, Child,
-    ChildType, DEFAULT_STACK_BYTES, Delivery, Dest, DispatchTypedCalls, DownObject, EvalError,
-    Fiber, FiberApplyError, FiberCallError, FiberExit, FiberSendError, HandleCall, HibernateAfter,
-    IntoNodeDest, IntoServiceInit, IntoStopReason, IntrospectionError, MemoryStats, Modules,
-    NoMessage, Node, NodeDest, NodeDestError, ProcessHandle, ProcessHome, ProcessSpec,
-    ProcessSummary, RESOLVE_TIMEOUT, RecvTimeout, RegisteredNameOwner, ReplyTo, ResolveError,
-    RestartType, SendError, ServiceContext, ServiceInitContext, ServiceSpec, ServiceStart,
-    Shutdown, ShutdownError, ShutdownOutcome, SpawnError, SupervisorChild, SupervisorChildCounts,
-    SupervisorChildStartError, SupervisorChildStatus, SupervisorHandle, SupervisorOperationError,
-    SupervisorSpec, SupervisorStartError, SupervisorStrategy, ThreadCtx, TypedAction,
-    TypedCallReply, TypedGenServer, TypedHibernate, Vm, VmConfig, WaitError, atom,
-    classify_delivery_slab, home,
+    AsyncCtx, AtomInternError, AutoShutdown, BeamEnvironment, BeamEnvironmentError, CallCons,
+    CallError, Child, ChildType, DEFAULT_STACK_BYTES, Delivery, Dest, DispatchTypedCalls,
+    DownObject, EvalError, Fiber, FiberApplyError, FiberCallError, FiberExit, FiberSendError,
+    HandleCall, HibernateAfter, IntoNodeDest, IntoServiceInit, IntoStopReason, IntrospectionError,
+    MemoryStats, Modules, MultiCallOutcome, NoMessage, Node, NodeDest, NodeDestError,
+    ProcessHandle, ProcessHome, ProcessSpec, ProcessSummary, RESOLVE_TIMEOUT, RecvTimeout,
+    ReferenceMintError, RegisteredNameOwner, ReplyTo, ResolveError, RestartType, SendError,
+    ServiceContext, ServiceInitContext, ServiceSpec, ServiceStart, Shutdown, ShutdownError,
+    ShutdownOutcome, SpawnError, SupervisorChild, SupervisorChildCounts, SupervisorChildStartError,
+    SupervisorChildStatus, SupervisorHandle, SupervisorOperationError, SupervisorSpec,
+    SupervisorStartError, SupervisorStrategy, ThreadCtx, TypedAction, TypedCallReply,
+    TypedGenServer, TypedHibernate, Vm, VmConfig, WaitError, atom, classify_delivery_slab, home,
 };

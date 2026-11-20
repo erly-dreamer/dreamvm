@@ -143,3 +143,28 @@ pub enum NodeDestError {
         node: NodeName,
     },
 }
+
+/// Why [`Node::intern_atom`](crate::Node::intern_atom) did not create an atom.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum AtomInternError {
+    /// The VM has stopped.
+    #[error("VM is stopped")]
+    VmStopped,
+    /// The name is longer than OTP's 255-character atom limit.
+    #[error("atom name exceeds 255 characters")]
+    NameTooLong,
+    /// The atom table is full; BEAM code gets `system_limit` here.
+    #[error("atom table is full ({limit} atoms)")]
+    TableFull {
+        /// The configured atom limit.
+        limit: u32,
+    },
+}
+
+/// Why [`Node::make_ref`](crate::Node::make_ref) did not mint a reference.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum ReferenceMintError {
+    /// The VM has stopped.
+    #[error("VM is stopped")]
+    VmStopped,
+}

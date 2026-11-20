@@ -43,7 +43,7 @@ use dreamvm_nif::imports::{
 use dreamvm_resources::core_resource::{CorePid, CoreResourceOwner};
 use dreamvm_resources::env_store::EnvStore;
 pub use erly_supervisor_host_core::{AutoShutdown, ChildType, Modules, RestartType};
-use erly_symbols::{Atom, Mfa, NodeName, Pid};
+use erly_symbols::{Atom, Mfa, NodeName, Pid, Ref};
 
 #[cfg(feature = "beam")]
 use crate::boot_error::BeamBootStage;
@@ -56,8 +56,36 @@ use crate::core_host::{
     CoreAsyncCtx, CoreDest, CoreFiberCoroutine, CoreNode, CoreProcessHandle, CoreProcessSpec,
     CoreScopedCtx, CoreShutdownOutcome, CoreSpawnError, CoreThreadCtx, CoreVm, CoreVmConfig,
 };
-pub use crate::errors::{CallError, NodeDestError, ResolveError, SendError, WaitError};
+pub use crate::errors::{
+    AtomInternError, CallError, NodeDestError, ReferenceMintError, ResolveError, SendError,
+    WaitError,
+};
 pub use crate::node_dest::{IntoNodeDest, NodeDest};
+
+/// One destination's result from [`Node::multi_call_blocking`].
+#[derive(Debug)]
+pub struct MultiCallOutcome<T> {
+    destination: NodeDest,
+    result: Result<T, CallError>,
+}
+
+impl<T> MultiCallOutcome<T> {
+    /// The destination this outcome belongs to.
+    #[must_use]
+    pub const fn destination(&self) -> &NodeDest {
+        &self.destination
+    }
+
+    /// The reply, or why the call failed.
+    pub const fn result(&self) -> &Result<T, CallError> {
+        &self.result
+    }
+
+    /// The destination and its result.
+    pub fn into_parts(self) -> (NodeDest, Result<T, CallError>) {
+        (self.destination, self.result)
+    }
+}
 
 /// How long a send waits for a `global` or `via` destination to resolve.
 pub const RESOLVE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -3792,18 +3820,43 @@ impl Node {
         self.core.name()
     }
 
-    /// Interns `name` in this VM's atom table and returns its canonical [`Atom`].
+    /// `erlang:binary_to_atom(Name, utf8)`: interns `name` in this VM's atom table.
     ///
     /// # Errors
     ///
-    /// Returns `Err` if the VM has stopped or `name` exceeds OTP's 255-character atom limit.
-    pub fn intern_atom(&self, name: &str) -> Result<Atom, String> {
+    /// Returns [`AtomInternError`] if the name is over 255 characters, the atom
+    /// table is full, or the VM has stopped.
+    pub fn intern_atom(&self, name: &str) -> Result<Atom, AtomInternError> {
         if self.core.inner.stopped.load(Ordering::Acquire) {
-            return Err("VM is stopped".to_owned());
+            return Err(AtomInternError::VmStopped);
         }
-        let atom_val = Atom::from_utf8(name.as_bytes()).map_err(|e| e.to_string())?;
-        let _ = self.core.inner.atoms.intern(name);
-        Ok(atom_val)
+        let atom = Atom::from_utf8(name.as_bytes()).map_err(|_| AtomInternError::NameTooLong)?;
+        self.core
+            .inner
+            .atoms
+            .try_intern(name)
+            .map_err(|full| AtomInternError::TableFull { limit: full.limit })?;
+        Ok(atom)
+    }
+
+    /// `erlang:make_ref()`: a reference unique on this node.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ReferenceMintError::VmStopped`] if the VM has stopped.
+    ///
+    /// # Panics
+    ///
+    /// Never: a three-word local reference is always valid.
+    pub fn make_ref(&self) -> Result<Ref, ReferenceMintError> {
+        let inner = &self.core.inner;
+        if inner.stopped.load(Ordering::Acquire) {
+            return Err(ReferenceMintError::VmStopped);
+        }
+        let id = dreamvm_core_actor::alloc_kernel_ref_id();
+        let words = [id as u32, (id >> 32) as u32, 0];
+        Ok(Ref::new(inner.node_atom.clone(), inner.creation, &words)
+            .expect("a three-word local reference is valid"))
     }
 
     /// Resolves a locally registered process name.
@@ -3982,12 +4035,20 @@ impl Node {
         req: R,
         timeout: Duration,
     ) -> Result<R::Reply, CallError> {
-        crate::blocking::run(|| {
-            let deadline = Instant::now() + timeout;
-            let dest = to.into_node_dest().resolve(self, timeout)?;
-            let left = deadline.saturating_duration_since(Instant::now());
-            self.core.call_blocking(dest, &req, left)
-        })
+        crate::blocking::run(|| self.call_dest(&to.into_node_dest(), &req, timeout))
+    }
+
+    /// Resolves `to` and calls it, all within `timeout`.
+    fn call_dest<R: Request>(
+        &self,
+        to: &NodeDest,
+        req: &R,
+        timeout: Duration,
+    ) -> Result<R::Reply, CallError> {
+        let deadline = Instant::now() + timeout;
+        let dest = to.resolve(self, timeout)?;
+        let left = deadline.saturating_duration_since(Instant::now());
+        self.core.call_blocking(dest, req, left)
     }
 
     /// Async [`Self::call_blocking`].
@@ -4010,6 +4071,81 @@ impl Node {
         tokio::task::spawn_blocking(move || node.call_blocking(to, req, timeout))
             .await
             .map_err(|_| CallError::VmStopped)?
+    }
+
+    /// Calls every destination concurrently under one shared deadline and
+    /// returns one outcome per destination, in input order.
+    ///
+    /// Unlike `gen_server:multi_call/4`, which takes one name on many nodes,
+    /// each destination here is independent; a failure affects only its own
+    /// outcome.
+    pub fn multi_call_blocking<R, D>(
+        &self,
+        dests: impl IntoIterator<Item = D>,
+        req: R,
+        timeout: Duration,
+    ) -> Vec<MultiCallOutcome<R::Reply>>
+    where
+        R: Request + Sync,
+        R::Reply: Send,
+        D: IntoNodeDest,
+    {
+        let dests: Vec<NodeDest> = dests
+            .into_iter()
+            .map(IntoNodeDest::into_node_dest)
+            .collect();
+        let deadline = Instant::now() + timeout;
+        let results: Vec<_> = crate::blocking::run(|| {
+            std::thread::scope(|scope| {
+                let calls: Vec<_> = dests
+                    .iter()
+                    .map(|dest| {
+                        let req = &req;
+                        scope.spawn(move || {
+                            let left = deadline.saturating_duration_since(Instant::now());
+                            self.call_dest(dest, req, left)
+                        })
+                    })
+                    .collect();
+                calls
+                    .into_iter()
+                    .map(|call| {
+                        call.join()
+                            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                    })
+                    .collect()
+            })
+        });
+        dests
+            .into_iter()
+            .zip(results)
+            .map(|(destination, result)| MultiCallOutcome {
+                destination,
+                result,
+            })
+            .collect()
+    }
+
+    /// Async [`Self::multi_call_blocking`].
+    pub async fn multi_call<R, D>(
+        &self,
+        dests: impl IntoIterator<Item = D>,
+        req: R,
+        timeout: Duration,
+    ) -> Vec<MultiCallOutcome<R::Reply>>
+    where
+        R: Request + Send + Sync + 'static,
+        R::Reply: Send + 'static,
+        D: IntoNodeDest,
+    {
+        let node = self.clone();
+        let dests: Vec<NodeDest> = dests
+            .into_iter()
+            .map(IntoNodeDest::into_node_dest)
+            .collect();
+        tokio::task::spawn_blocking(move || node.multi_call_blocking(dests, req, timeout))
+            .await
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic.into_panic()))
     }
 
     /// Lends a real BEAM `Pid` & mailbox to a caller-stack closure (`!Send + !'static` allowed).
