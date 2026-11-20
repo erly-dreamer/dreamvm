@@ -1,4 +1,4 @@
-//! `dreamvm-core-*` (`DREAMVM_ENGINE=core|core-jit|core-interp`) daemon & `erl` runtime driver.
+//! `CoreVm` sole-authority daemon and `erl` runtime driver.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -11,8 +11,8 @@ use dreamvm::{CoreBootAction, CoreExecOutcome, CoreVm};
 use dreamvm_config::{BootMode, DistTlsVerify, VmConfig};
 use dreamvm_core_code::{
     ApplyEntry, BootInstruction, BootScript, CodePath, CodePathSources, EMBEDDED_OTP_ROOT,
-    KernelProcessEntry, RuntimeBundle, kernel_app_keys_from_code_path, pack_app_descriptor_etf,
-    parse_boot_script, vm_args_code_dirs,
+    EmbeddedArchive, KernelProcessEntry, RuntimeBundle, kernel_app_keys_from_code_path,
+    pack_app_descriptor_etf, parse_boot_script, vm_args_code_dirs,
 };
 use dreamvm_node::EpmdOwnership;
 use dreamvm_node::core_node::{CoreDistributionRuntime, CoreDreamNode, CoreTlsConfig};
@@ -173,6 +173,14 @@ fn run_core_node_inner(
         assemble_core_init_args(&args, effective_vm_args, &otp_root_str)?;
 
     let tokio_handle = runtime.handle().clone();
+    install_signal_handlers(
+        &tokio_handle,
+        config.crashdump.path.clone(),
+        config.crashdump.dump_seconds,
+        config.crashdump.format,
+        None,
+    );
+
     let mut dist_rt: Option<CoreDistributionRuntime> = None;
     let mut epmd_port_override: Option<u16> = None;
 
@@ -253,12 +261,18 @@ fn run_core_node_inner(
             .as_ref()
             .is_some_and(|lease| lease.ownership() == EpmdOwnership::Embedded);
         let node_arc = Arc::new(node);
+        let format_listen_err = |e: dreamvm_node::core_node::CoreNodeError| match e {
+            dreamvm_node::core_node::CoreNodeError::Epmd(msg) => DaemonError::load(format!(
+                "dist listen failed: EPMD registration failed: {msg}"
+            )),
+            other => DaemonError::load(format!("dist listen failed: {other}")),
+        };
         let bound = runtime.block_on(async {
             if let Some(port) = config.dist.erl_dist_port.or(args.listen_port) {
                 node_arc
                     .listen(SocketAddr::from(([0, 0, 0, 0], port)))
                     .await
-                    .map_err(|e| DaemonError::load(format!("dist listen failed: {e}")))
+                    .map_err(format_listen_err)
             } else if let Some((lo, hi)) = config.dist.port_range {
                 let mut last_err = None;
                 for p in lo..=hi {
@@ -277,7 +291,7 @@ fn run_core_node_inner(
                 node_arc
                     .listen(SocketAddr::from(([0, 0, 0, 0], 0)))
                     .await
-                    .map_err(|e| DaemonError::load(format!("dist listen failed: {e}")))
+                    .map_err(format_listen_err)
             }
         })?;
 
@@ -356,7 +370,6 @@ fn run_core_node_inner(
                     return;
                 }
                 daemon_enote!("dreamvm daemon: SIGTERM during boot -- exiting");
-                dreamvm_bif_erlang::prim_tty::force_restore_tty();
                 dreamvm_resources::process_exit::exit(0);
             }))
         }
@@ -504,8 +517,8 @@ fn run_core_node_inner(
     }
 
     // 7. `-eval` / `-s` / `-run` / `-S` command-line boot actions.
-    let shim_entries = shim::collect_shim_entries(&args, effective_vm_args)?;
-    let shim_mfas = shim::shim_entries_to_mfas(&shim_entries)?;
+    let shim_entries = collect_shim_entries(&args, effective_vm_args)?;
+    let shim_mfas = shim_entries_to_mfas(&shim_entries)?;
     if !shim_mfas.is_empty() {
         let actions: Vec<CoreBootAction> = shim_mfas
             .into_iter()
@@ -571,8 +584,11 @@ fn run_core_node_inner(
 
     let stop_sig = Arc::clone(&stop_flag);
     let dir_wake = Arc::clone(vm.dir());
+    let sig_handle = tokio_handle.clone();
     let sig_task = tokio_handle.spawn(async move {
         shutdown_signals.recv().await;
+        sd_notify_stopping();
+        arm_forced_shutdown_signal(&sig_handle, shutdown_signals);
         stop_sig.store(true, Ordering::Release);
         for shard in &dir_wake.shards {
             shard.doorbell.notify();
@@ -691,7 +707,7 @@ fn build_core_daemon_code_path(
     } else if needs_otp_libs {
         resolve_otp_source(args, bundle)
             .ok()
-            .or_else(|| code_path::discover_otp_root_auto().map(OtpSource::OnDisk))
+            .or_else(|| discover_otp_root_auto().map(OtpSource::OnDisk))
     } else {
         None
     };
@@ -974,10 +990,10 @@ fn run_core_boot_script(
     let mut script = parse_boot_script(&bytes)
         .map_err(|e| DaemonError::load(format!("{}: {e}", path.display())))?;
 
-    let seed = boot::env_seed_instructions(env_tuples)?;
-    let _ = boot::splice_env_seed_after_ac(&mut script, seed);
+    let seed = env_seed_instructions(env_tuples)?;
+    let _ = splice_env_seed_after_ac(&mut script, seed);
 
-    let root_dir = boot::derive_boot_root_dir(&path);
+    let root_dir = derive_boot_root_dir(&path);
     let boot_vars: HashMap<String, PathBuf> = args
         .boot_var
         .as_chunks::<2>()
@@ -1035,8 +1051,11 @@ fn run_core_start_apps(
             apps.push(a.clone());
         }
     }
+    if apps.is_empty() && args.shell && !boot_script_ran {
+        apps.push("kernel".to_owned());
+    }
 
-    let distributed = boot::distributed_app_names(env_tuples);
+    let distributed = distributed_app_names(env_tuples);
     let deferred: Vec<String> = apps
         .iter()
         .filter(|a| distributed.contains(*a))
@@ -1057,21 +1076,19 @@ fn run_core_start_apps(
     let mut instructions: Vec<BootInstruction> = Vec::new();
     let mut started_synthetic_ac = false;
 
-    if !boot_script_ran {
-        if let Ok(keys) = kernel_app_keys_from_code_path(code_path) {
-            started_synthetic_ac = true;
-            if !apps.iter().any(|a| a == "kernel") {
-                apps.insert(0, "kernel".to_owned());
-            }
-            let packed = pack_app_descriptor_etf("kernel", &keys)
-                .map_err(|e| DaemonError::load(e.to_string()))?;
-            instructions.push(BootInstruction::KernelProcess(KernelProcessEntry {
-                name: Atom::from_utf8(b"application_controller").expect("static atom"),
-                module: Atom::from_utf8(b"application_controller").expect("static atom"),
-                function: Atom::from_utf8(b"start").expect("static atom"),
-                args: vec![packed],
-            }));
+    if !boot_script_ran && let Ok(keys) = kernel_app_keys_from_code_path(code_path) {
+        started_synthetic_ac = true;
+        if !apps.iter().any(|a| a == "kernel") {
+            apps.insert(0, "kernel".to_owned());
         }
+        let packed = pack_app_descriptor_etf("kernel", &keys)
+            .map_err(|e| DaemonError::load(e.to_string()))?;
+        instructions.push(BootInstruction::KernelProcess(KernelProcessEntry {
+            name: Atom::from_utf8(b"application_controller").expect("static atom"),
+            module: Atom::from_utf8(b"application_controller").expect("static atom"),
+            function: Atom::from_utf8(b"start").expect("static atom"),
+            args: vec![packed],
+        }));
     }
 
     let is_kernel_distributed = |app_name: &str, key: &EtfTerm| {
@@ -1086,12 +1103,12 @@ fn run_core_start_apps(
         if has_distributed && is_kernel_distributed(app_name, key_etf) {
             continue;
         }
-        instructions.push(boot::env_insert_instruction(app_name, key_etf, val_etf)?);
+        instructions.push(env_insert_instruction(app_name, key_etf, val_etf)?);
     }
 
-    instructions.extend(dreamvm_logging::make_logger_preamble(!boot_script_ran));
-    if let Some(level) = boot::logger_level_from_env_tuples(env_tuples) {
-        instructions.push(boot::logger_primary_level_instruction(level));
+    instructions.extend(make_logger_preamble(!boot_script_ran));
+    if let Some(level) = logger_level_from_env_tuples(env_tuples) {
+        instructions.push(logger_primary_level_instruction(level));
     }
 
     for app in &apps {
@@ -1136,7 +1153,7 @@ fn run_core_start_apps(
     if has_distributed {
         for (app_name, key_etf, val_etf) in env_tuples {
             if is_kernel_distributed(app_name, key_etf) {
-                instructions.push(boot::env_insert_instruction(app_name, key_etf, val_etf)?);
+                instructions.push(env_insert_instruction(app_name, key_etf, val_etf)?);
             }
         }
         instructions.push(BootInstruction::KernelProcess(KernelProcessEntry {
@@ -1222,4 +1239,791 @@ fn run_core_deferred_distributed_apps(
             erly_dialect::Dialect::Erlang.term(&reason)
         ))),
     }
+}
+
+// ---------------------------------------------------------------------------
+// Pure OTP code-path, boot, VM-flag, and launcher shim helpers
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+pub(super) enum OtpSource {
+    OnDisk(PathBuf),
+    Embedded(EmbeddedArchive),
+}
+
+pub(super) fn is_app_ebin(path: &Path, app: &str) -> bool {
+    if path.file_name() != Some(std::ffi::OsStr::new("ebin")) {
+        return false;
+    }
+    let Some(dir) = path
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+    else {
+        return false;
+    };
+    dir == app
+        || dir
+            .strip_prefix(app)
+            .is_some_and(|rest| rest.starts_with('-'))
+}
+
+pub(super) fn extract_root_from_args(args: &DaemonArgs) -> Result<Option<String>, DaemonError> {
+    if let Some(root) = args.otp_root.as_deref() {
+        return Ok(Some(root.to_owned()));
+    }
+    let flags = args.effective_flags(args.vm_args.as_deref())?;
+    if let Some(dir) = flags
+        .inline
+        .flags
+        .iter()
+        .rev()
+        .filter(|f| f.name == "-root")
+        .find_map(|f| f.args.first().cloned())
+    {
+        return Ok(Some(dir));
+    }
+    if let Some(dir) = flags.vm_args.as_ref().and_then(|parsed| {
+        parsed
+            .flags
+            .iter()
+            .rev()
+            .filter(|f| f.name == "-root")
+            .find_map(|f| f.args.first().cloned())
+    }) {
+        return Ok(Some(dir));
+    }
+    Ok(None)
+}
+
+pub(super) fn resolve_otp_source(
+    args: &DaemonArgs,
+    bundle: &RuntimeBundle,
+) -> Result<OtpSource, DaemonError> {
+    let explicit_storage = extract_root_from_args(args)?;
+    let explicit = args.otp_root.as_deref().or_else(|| {
+        explicit_storage
+            .as_deref()
+            .filter(|r| Path::new(r).join("bin").is_dir() || Path::new(r).join("lib").is_dir())
+    });
+    resolve_otp_source_opt(explicit, bundle)
+}
+
+pub(super) fn resolve_otp_source_opt(
+    otp_root: Option<&str>,
+    bundle: &RuntimeBundle,
+) -> Result<OtpSource, DaemonError> {
+    if let Some(raw) = otp_root {
+        if raw == "auto" {
+            return discover_otp_root_auto()
+                .map(OtpSource::OnDisk)
+                .ok_or_else(|| {
+                    DaemonError::usage(
+                        "--otp-root auto: no OTP install discovered (no working `erl` on PATH \
+                         answering code:root_dir())"
+                            .to_string(),
+                    )
+                });
+        }
+        let p = PathBuf::from(raw);
+        if p.is_dir() {
+            return Ok(OtpSource::OnDisk(p));
+        }
+        return Err(DaemonError::usage(format!(
+            "--otp-root {raw}: not a directory (and not the literal `auto`)"
+        )));
+    }
+
+    if let Ok(root) = std::env::var("DREAM_OTP_ROOT") {
+        let p = PathBuf::from(&root);
+        if p.is_dir() {
+            return Ok(OtpSource::OnDisk(p));
+        }
+        return Err(DaemonError::usage(format!(
+            "DREAM_OTP_ROOT is set but is not a directory: {root}"
+        )));
+    }
+
+    if let Some(embedded) = bundle.otp_archive().cloned() {
+        return Ok(OtpSource::Embedded(embedded));
+    }
+
+    Err(DaemonError::usage(
+        "this build has no embedded OTP; set DREAM_OTP_ROOT=<path>, pass \
+         --otp-root <path>, or pass --otp-root auto to discover an OTP install \
+         via the `erl` on PATH"
+            .to_string(),
+    ))
+}
+
+pub(super) fn otp_lib_ebins_on_disk(root: &Path) -> Option<Vec<PathBuf>> {
+    let mut ebins: Vec<PathBuf> = std::fs::read_dir(root.join("lib"))
+        .ok()?
+        .filter_map(|e| e.ok())
+        .map(|e| e.path().join("ebin"))
+        .filter(|p| p.is_dir())
+        .collect();
+    if ebins.is_empty() {
+        return None;
+    }
+    ebins.sort();
+    Some(ebins)
+}
+
+pub(super) fn append_embedded_elixir_paths(entries: &mut Vec<PathBuf>, bundle: &RuntimeBundle) {
+    let Some(elixir) = bundle.elixir_archive() else {
+        return;
+    };
+    for ebin in elixir.lib_ebin_dirs() {
+        if !entries.contains(&ebin) {
+            entries.push(ebin);
+        }
+    }
+}
+
+pub(crate) fn augment_run_code_path_with_otp_libs(
+    code_path: &mut CodePath,
+    bundle: &RuntimeBundle,
+) {
+    if code_path
+        .get_path()
+        .iter()
+        .any(|p| is_app_ebin(p, "kernel"))
+    {
+        return;
+    }
+    match resolve_otp_source_opt(None, bundle) {
+        Ok(OtpSource::OnDisk(root)) => {
+            if let Some(ebins) = otp_lib_ebins_on_disk(&root) {
+                code_path.add_paths(ebins);
+            }
+        }
+        Ok(OtpSource::Embedded(embedded)) => {
+            code_path.add_paths(embedded.lib_ebin_dirs());
+            code_path.add_embedded_archive(embedded);
+        }
+        Err(_) => {}
+    }
+}
+
+pub(super) fn discover_otp_root_auto() -> Option<PathBuf> {
+    let me = std::env::current_exe().and_then(|p| p.canonicalize()).ok();
+    for erl in path_candidates("erl") {
+        if let (Ok(resolved), Some(me)) = (erl.canonicalize(), me.as_ref())
+            && resolved == *me
+        {
+            continue;
+        }
+
+        let Ok(out) = std::process::Command::new(&erl)
+            .args([
+                "-noshell",
+                "-boot",
+                "no_dot_erlang",
+                "-eval",
+                r#"io:format("~s", [code:root_dir()]), halt(0)."#,
+            ])
+            .env("DREAMVM_OTP_DISCOVERY", "1")
+            .output()
+        else {
+            continue;
+        };
+        if !out.status.success() {
+            continue;
+        }
+        let Ok(stdout) = String::from_utf8(out.stdout) else {
+            continue;
+        };
+        let root = PathBuf::from(stdout.trim());
+        if root.is_dir() {
+            return Some(root);
+        }
+    }
+    None
+}
+
+pub(crate) fn path_candidates(name: &str) -> Vec<PathBuf> {
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return Vec::new();
+    };
+    std::env::split_paths(&path_var)
+        .map(|dir| dir.join(name))
+        .filter(|candidate| candidate.is_file())
+        .collect()
+}
+
+pub(super) fn erl_flags_has_eval_or_run(tokens: &[String]) -> bool {
+    tokens
+        .iter()
+        .take_while(|t| t.as_str() != "-extra")
+        .any(|t| matches!(t.as_str(), "-eval" | "-run" | "-s" | "-S" | "++S"))
+}
+
+pub(super) fn erl_flags_have_custom_user(tokens: &[String]) -> bool {
+    tokens
+        .iter()
+        .take_while(|t| !matches!(t.as_str(), "-extra" | "++S"))
+        .any(|t| t.as_str() == "-user")
+}
+
+pub(super) fn erl_flags_have_peer_user(tokens: &[String]) -> bool {
+    let flags = &tokens[..tokens
+        .iter()
+        .position(|token| matches!(token.as_str(), "-extra" | "++S"))
+        .unwrap_or(tokens.len())];
+    flags
+        .windows(2)
+        .any(|pair| pair[0] == "-user" && pair[1] == PEER_USER_MODULE)
+}
+
+fn env_insert_instruction(
+    app_name: &str,
+    key_etf: &EtfTerm,
+    val_etf: &EtfTerm,
+) -> Result<BootInstruction, DaemonError> {
+    let ac_tab_atom = EtfTerm::Atom(Atom::from_utf8(b"ac_tab").expect("static atom"));
+    let env_tuple = EtfTerm::Tuple(vec![
+        EtfTerm::Atom(Atom::from_utf8(b"env").expect("static atom")),
+        EtfTerm::Atom(Atom::from_utf8(app_name.as_bytes()).map_err(|e| {
+            DaemonError::usage(format!("invalid app name in env tuple {app_name:?}: {e}"))
+        })?),
+        key_etf.clone(),
+    ]);
+    let object = EtfTerm::Tuple(vec![env_tuple, val_etf.clone()]);
+    Ok(BootInstruction::Apply(ApplyEntry {
+        module: Atom::from_utf8(b"ets").expect("static atom"),
+        function: Atom::from_utf8(b"insert").expect("static atom"),
+        args: vec![ac_tab_atom, object],
+    }))
+}
+
+fn env_seed_instructions(env_tuples: &[EnvTuple]) -> Result<Vec<BootInstruction>, DaemonError> {
+    let mut out = Vec::new();
+    for (app_name, key_etf, val_etf) in env_tuples {
+        out.push(env_insert_instruction(app_name, key_etf, val_etf)?);
+    }
+    if let Some(level) = logger_level_from_env_tuples(env_tuples) {
+        out.push(logger_primary_level_instruction(level));
+    }
+    Ok(out)
+}
+
+fn logger_level_from_env_tuples(env_tuples: &[EnvTuple]) -> Option<Atom> {
+    let (_, _, value) = env_tuples.iter().rev().find(|(app, key, _)| {
+        app == "kernel" && matches!(key, EtfTerm::Atom(atom) if atom.as_str() == "logger_level")
+    })?;
+    match value {
+        EtfTerm::Atom(level)
+            if dreamvm_logging::Threshold::from_atom_name(level.as_str()).is_some() =>
+        {
+            Some(level.clone())
+        }
+        _ => None,
+    }
+}
+
+fn logger_primary_level_instruction(level: Atom) -> BootInstruction {
+    BootInstruction::Apply(ApplyEntry {
+        module: Atom::from_utf8(b"logger").expect("static atom"),
+        function: Atom::from_utf8(b"set_primary_config").expect("static atom"),
+        args: vec![
+            EtfTerm::Atom(Atom::from_utf8(b"level").expect("static atom")),
+            EtfTerm::Atom(level),
+        ],
+    })
+}
+
+fn make_logger_preamble(include_logger_server: bool) -> Vec<BootInstruction> {
+    let atom = |s: &[u8]| Atom::from_utf8(s).expect("static atom name is valid utf8");
+    let mut out = Vec::with_capacity(2);
+    if include_logger_server {
+        out.push(BootInstruction::KernelProcess(KernelProcessEntry {
+            name: atom(b"logger"),
+            module: atom(b"logger_server"),
+            function: atom(b"start_link"),
+            args: vec![],
+        }));
+    }
+    out.push(BootInstruction::Apply(ApplyEntry {
+        module: atom(b"logger"),
+        function: atom(b"add_handler"),
+        args: vec![
+            EtfTerm::Atom(atom(b"dream_ring_buffer")),
+            EtfTerm::Atom(atom(b"dreamvm_log_handler")),
+            EtfTerm::Map(vec![]),
+        ],
+    }));
+    out
+}
+
+fn splice_env_seed_after_ac(script: &mut BootScript, seed: Vec<BootInstruction>) -> bool {
+    if seed.is_empty() {
+        return false;
+    }
+    let ac_pos = script.instructions.iter().position(|instr| {
+        matches!(
+            instr,
+            BootInstruction::KernelProcess(e) if e.name.as_str() == "application_controller"
+        )
+    });
+    let Some(pos) = ac_pos else {
+        return false;
+    };
+    let tail = script.instructions.split_off(pos + 1);
+    script.instructions.extend(seed);
+    script.instructions.extend(tail);
+    true
+}
+
+fn derive_boot_root_dir(boot_path: &Path) -> Option<PathBuf> {
+    let vsn_dir = boot_path.parent()?;
+    let releases_or_bin = vsn_dir.parent()?;
+    if releases_or_bin.file_name().is_some_and(|n| n == "releases") {
+        return releases_or_bin.parent().map(Path::to_path_buf);
+    }
+    if vsn_dir.file_name().is_some_and(|n| n == "bin") {
+        return Some(releases_or_bin.to_path_buf());
+    }
+    None
+}
+
+fn distributed_app_names(env_tuples: &[EnvTuple]) -> Vec<String> {
+    let value = env_tuples.iter().rev().find_map(|(app, key, val)| {
+        (app == "kernel" && matches!(key, EtfTerm::Atom(a) if a.as_str() == "distributed"))
+            .then_some(val)
+    });
+    let Some(EtfTerm::List { elements, .. }) = value else {
+        return Vec::new();
+    };
+    elements
+        .iter()
+        .filter_map(|entry| match entry {
+            EtfTerm::Tuple(t) => match t.first() {
+                Some(EtfTerm::Atom(a)) => Some(a.as_str().to_owned()),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct SchedulerCounts {
+    pub(super) total: usize,
+    pub(super) online: usize,
+}
+
+pub(super) fn resolve_scheduler_counts_with_percentages(
+    scheduler_count: Option<i32>,
+    scheduler_online_count: Option<i32>,
+    percentages: Option<(u32, u32)>,
+) -> Result<SchedulerCounts, DaemonError> {
+    const DEBUG_TEST_PIN: usize = 2;
+
+    let env_count = std::env::var("DREAM_SCHEDULERS")
+        .ok()
+        .and_then(|v| v.trim().parse::<i32>().ok());
+    let no_test_pin = std::env::var_os("DREAM_SCHEDULERS_NO_TEST_PIN").is_some();
+    let host_default = if cfg!(debug_assertions)
+        && !no_test_pin
+        && scheduler_count.is_none()
+        && scheduler_online_count.is_none()
+        && env_count.is_none()
+    {
+        DEBUG_TEST_PIN
+    } else {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .max(1)
+    };
+
+    let total_spec = scheduler_count.or(env_count);
+    let resolve_half = |label: &str, spec: Option<i32>| -> Result<usize, DaemonError> {
+        let resolved = match spec {
+            None | Some(0) => host_default as i64,
+            Some(n) if n > 0 => n as i64,
+            Some(n) => host_default as i64 + n as i64,
+        };
+        if !(1..=1024).contains(&resolved) {
+            return Err(DaemonError::usage(format!(
+                "+S: resolved {label} count must be between 1 and 1024, got {resolved}"
+            )));
+        }
+        Ok(resolved as usize)
+    };
+
+    let mut total = resolve_half("scheduler", total_spec)?;
+    let mut online = match scheduler_online_count {
+        Some(spec) => resolve_half("online scheduler", Some(spec))?,
+        None => host_default.min(total),
+    };
+
+    if let Some((p_tot, p_onln)) = percentages {
+        total = (total * p_tot as usize / 100).max(1);
+        online = (online * p_onln as usize / 100).max(1);
+        if total > 1024 {
+            return Err(DaemonError::usage(format!(
+                "+SP: resolved scheduler count ({total}) cannot exceed 1024"
+            )));
+        }
+    }
+
+    if online > total {
+        return Err(DaemonError::usage(format!(
+            "+S: online scheduler count ({online}) cannot exceed total schedulers ({total})"
+        )));
+    }
+
+    Ok(SchedulerCounts { total, online })
+}
+
+pub(super) fn resolve_dirty_cpu_scheduler_counts(
+    normal_total: usize,
+    normal_online: usize,
+    dirty_cpu: Option<i32>,
+    dirty_cpu_online: Option<i32>,
+    percentages: Option<(u32, u32)>,
+) -> Result<(usize, usize), DaemonError> {
+    let mut total = match dirty_cpu {
+        None | Some(0) => normal_total,
+        Some(n) if n > 0 => n as usize,
+        Some(n) => {
+            let offset = normal_total as i64 + n as i64;
+            if offset < 1 {
+                return Err(DaemonError::usage(format!(
+                    "+SDcpu: dirty CPU scheduler count ({offset}) must be at least 1"
+                )));
+            }
+            offset as usize
+        }
+    };
+    if !(1..=1024).contains(&total) {
+        return Err(DaemonError::usage(format!(
+            "+SDcpu: dirty CPU scheduler count ({total}) must be between 1 and 1024"
+        )));
+    }
+    let mut online = match dirty_cpu_online {
+        Some(0) => normal_online,
+        Some(n) if n > 0 => n as usize,
+        Some(n) => {
+            let offset = normal_online as i64 + n as i64;
+            if offset < 1 {
+                return Err(DaemonError::usage(format!(
+                    "+SDcpu: dirty CPU scheduler online count ({offset}) must be at least 1"
+                )));
+            }
+            offset as usize
+        }
+        None if dirty_cpu.is_some() => total.min(normal_online),
+        None => normal_online,
+    };
+    if !(1..=1024).contains(&online) {
+        return Err(DaemonError::usage(format!(
+            "+SDcpu: dirty CPU scheduler online count ({online}) must be between 1 and 1024"
+        )));
+    }
+    if online > total {
+        return Err(DaemonError::usage(format!(
+            "+SDcpu: dirty CPU scheduler online count ({online}) cannot exceed total dirty CPU schedulers ({total})"
+        )));
+    }
+
+    if let Some((p_tot, p_onln)) = percentages {
+        total = (total * p_tot as usize / 100).max(1);
+        online = (online * p_onln as usize / 100).max(1);
+        if online > total {
+            return Err(DaemonError::usage(format!(
+                "+SDPcpu: dirty CPU scheduler online count ({online}) cannot exceed total dirty CPU schedulers ({total})"
+            )));
+        }
+    }
+
+    total = total.min(normal_total).max(1);
+    online = online.min(normal_online).min(total).max(1);
+    Ok((total, online))
+}
+
+pub(super) fn extract_async_threads(
+    args: &DaemonArgs,
+    effective_vm_args: Option<&Path>,
+) -> Result<Option<u32>, DaemonError> {
+    use dreamvm_config::parse_vm_flags;
+
+    let flags = args.effective_flags(effective_vm_args)?;
+    let synthetic = flags.combined_runtime_vm_args();
+    let (vm_flags, _) = parse_vm_flags(&synthetic);
+    Ok(vm_flags.async_threads)
+}
+
+pub(super) fn resolved_async_threads(
+    args: &DaemonArgs,
+    effective_vm_args: Option<&Path>,
+) -> Result<usize, DaemonError> {
+    if let Some(requested) = extract_async_threads(args, effective_vm_args)? {
+        if !(1..=1024).contains(&requested) {
+            return Err(DaemonError::usage(format!(
+                "bad number of async threads {requested} (+A accepts 1..1024)"
+            )));
+        }
+        return Ok(requested as usize);
+    }
+    let overlay = args.beam_env_set.iter().rev().find_map(|entry| {
+        entry
+            .split_once('=')
+            .and_then(|(key, value)| (key == "ERL_THREAD_POOL_SIZE").then_some(value))
+    });
+    let inherited = if args.beam_env == BeamEnvMode::Inherit {
+        std::env::var("ERL_THREAD_POOL_SIZE").ok()
+    } else {
+        None
+    };
+    let configured = overlay.or(inherited.as_deref());
+    Ok(configured.map_or(1, otp_async_threads_from_env))
+}
+
+fn otp_async_threads_from_env(value: &str) -> usize {
+    let mut bytes = value.trim_ascii_start().bytes();
+    let first = bytes.next();
+    let negative = first == Some(b'-');
+    let digits = match first {
+        Some(b'-' | b'+') => bytes,
+        Some(_) => value.trim_ascii_start().bytes(),
+        None => return 1,
+    };
+    let mut count = 0usize;
+    let mut saw_digit = false;
+    for digit in digits.take_while(u8::is_ascii_digit) {
+        saw_digit = true;
+        count = count
+            .saturating_mul(10)
+            .saturating_add(usize::from(digit - b'0'));
+    }
+    if negative || !saw_digit {
+        1
+    } else {
+        count.clamp(1, 1024)
+    }
+}
+
+/// Validate pre-boot `+`-prefixed VM flags (`+t` atom capacity and unknown `+` flags).
+pub(super) fn validate_preboot_vm_flags(
+    args: &DaemonArgs,
+    effective_vm_args: Option<&Path>,
+) -> Result<(), DaemonError> {
+    use dreamvm_config::{parse_vm_flags_checked, report_unrecognized_vm_flags};
+
+    const MIN_ATOM_TABLE_SIZE: u64 = 8_192;
+    const MAX_ATOM_TABLE_SIZE: u64 = 16_777_216;
+
+    let flags = args.effective_flags(effective_vm_args)?;
+    let synthetic = flags.combined_runtime_vm_args();
+    let (vm_flags, unknown) = parse_vm_flags_checked(&synthetic)
+        .map_err(|error| DaemonError::usage(error.to_string()))?;
+    report_unrecognized_vm_flags(&unknown).map_err(|e| DaemonError::usage(e.to_string()))?;
+
+    let memory_limit = dreamvm_config::read_memory_limit();
+    let requested = vm_flags
+        .atom_table_size
+        .unwrap_or_else(|| dreamvm_config::advisory_atom_table_size(memory_limit));
+    if !(MIN_ATOM_TABLE_SIZE..=MAX_ATOM_TABLE_SIZE).contains(&requested) {
+        return Err(DaemonError::usage(format!(
+            "bad atom table size {requested}; expected {MIN_ATOM_TABLE_SIZE}..={MAX_ATOM_TABLE_SIZE}"
+        )));
+    }
+    Ok(())
+}
+
+type ShimMfa = (Atom, Atom, Vec<EtfTerm>);
+
+fn startup_flags_follow(
+    args: &DaemonArgs,
+    effective_vm_args: Option<&Path>,
+) -> Result<bool, DaemonError> {
+    let entries = collect_shim_entries(args, effective_vm_args)?;
+    Ok(!shim_entries_to_mfas(&entries)?.is_empty())
+}
+
+fn collect_shim_entries(
+    args: &DaemonArgs,
+    effective_vm_args: Option<&Path>,
+) -> Result<Vec<(String, Vec<String>)>, DaemonError> {
+    let mut s_entries: Vec<(String, Vec<String>)> = Vec::new();
+    let flags = args.effective_flags(effective_vm_args)?;
+    if let Some(parsed) = &flags.vm_args {
+        for flag in &parsed.flags {
+            if matches!(
+                flag.name.as_str(),
+                "-s" | "-run" | "-S" | "-eval" | "-noshell"
+            ) {
+                s_entries.push((flag.name.clone(), flag.args.clone()));
+            }
+        }
+    }
+    for flag in &flags.inline.flags {
+        if matches!(
+            flag.name.as_str(),
+            "-s" | "-run" | "++S" | "-eval" | "-noshell"
+        ) {
+            let kind = if flag.name == "++S" { "-S" } else { &flag.name };
+            s_entries.push((kind.to_owned(), flag.args.clone()));
+        }
+    }
+    Ok(s_entries)
+}
+
+fn shim_entries_to_mfas(entries: &[(String, Vec<String>)]) -> Result<Vec<ShimMfa>, DaemonError> {
+    let mut mfas = Vec::new();
+    for (flag, raw_args) in entries {
+        match flag.as_str() {
+            "-noshell" => {}
+            "-eval" => {
+                let expr = raw_args.join(" ");
+                let expr_atom =
+                    Atom::from_utf8(b"dreamvm_boot_driver").expect("dreamvm_boot_driver is ascii");
+                let eval_atom = Atom::from_utf8(b"eval").expect("eval is ascii");
+                mfas.push((
+                    expr_atom,
+                    eval_atom,
+                    vec![EtfTerm::Binary(expr.into_bytes())],
+                ));
+            }
+            "-s" => mfas.extend(s_flag_to_mfa(raw_args)?),
+            "-run" => mfas.extend(run_flag_to_mfa(raw_args)?),
+            "-S" => mfas.push(terminal_s_flag_to_mfa(raw_args)?),
+            _ => {}
+        }
+    }
+    Ok(mfas)
+}
+
+fn shim_atom(flag: &str, token: &str) -> Result<Atom, DaemonError> {
+    Atom::from_utf8(token.as_bytes()).map_err(|error| {
+        DaemonError::usage(format!(
+            "{flag} argument {token:?} is not a valid atom: {error}"
+        ))
+    })
+}
+
+fn s_flag_to_mfa(raw_args: &[String]) -> Result<Option<ShimMfa>, DaemonError> {
+    if raw_args.is_empty() {
+        return Ok(None);
+    }
+    let module = shim_atom("-s", &raw_args[0])?;
+    let function = match raw_args.get(1) {
+        Some(name) => shim_atom("-s", name)?,
+        None => Atom::from_utf8(b"start").expect("static atom"),
+    };
+    let extra: &[String] = raw_args.get(2..).unwrap_or(&[]);
+    if extra.is_empty() {
+        Ok(Some((module, function, vec![])))
+    } else {
+        let atom_list: Vec<EtfTerm> = extra
+            .iter()
+            .map(|s| shim_atom("-s", s).map(EtfTerm::Atom))
+            .collect::<Result<_, _>>()?;
+        let arg = EtfTerm::List {
+            elements: atom_list,
+            tail: Box::new(EtfTerm::Nil),
+        };
+        Ok(Some((module, function, vec![arg])))
+    }
+}
+
+fn run_flag_to_mfa(raw_args: &[String]) -> Result<Option<ShimMfa>, DaemonError> {
+    if raw_args.is_empty() {
+        return Ok(None);
+    }
+    let module = shim_atom("-run", &raw_args[0])?;
+    let function = match raw_args.get(1) {
+        Some(name) => shim_atom("-run", name)?,
+        None => Atom::from_utf8(b"start").expect("static atom"),
+    };
+    let args: Vec<EtfTerm> = if raw_args.len() >= 3 {
+        let arg_strings: Vec<EtfTerm> = raw_args
+            .get(2..)
+            .unwrap_or(&[])
+            .iter()
+            .map(|value| etf_charlist(value))
+            .collect();
+        vec![EtfTerm::List {
+            elements: arg_strings,
+            tail: Box::new(EtfTerm::Nil),
+        }]
+    } else {
+        vec![]
+    };
+    Ok(Some((module, function, args)))
+}
+
+fn etf_charlist(value: &str) -> EtfTerm {
+    EtfTerm::List {
+        elements: value
+            .chars()
+            .map(|codepoint| {
+                let codepoint = codepoint as u32;
+                if codepoint <= u8::MAX as u32 {
+                    EtfTerm::SmallInteger(codepoint as u8)
+                } else {
+                    EtfTerm::Integer(codepoint as i32)
+                }
+            })
+            .collect(),
+        tail: Box::new(EtfTerm::Nil),
+    }
+}
+
+fn terminal_s_flag_to_mfa(raw_args: &[String]) -> Result<ShimMfa, DaemonError> {
+    let Some(module) = raw_args.first() else {
+        return Err(DaemonError::usage(
+            "the -S option must be followed by at least a module to start, such as \
+             `-S Module` or `-S Module Function` to start with a function",
+        ));
+    };
+    let module = shim_atom("-S", module)?;
+    let function = match raw_args.get(1) {
+        Some(name) => shim_atom("-S", name)?,
+        None => Atom::from_utf8(b"start").expect("static atom"),
+    };
+    let elements = raw_args
+        .get(2..)
+        .unwrap_or(&[])
+        .iter()
+        .map(|value| {
+            let value = if value == "\\--" {
+                "--"
+            } else {
+                value.as_str()
+            };
+            etf_charlist(value)
+        })
+        .collect();
+
+    Ok((
+        module,
+        function,
+        vec![EtfTerm::List {
+            elements,
+            tail: Box::new(EtfTerm::Nil),
+        }],
+    ))
+}
+
+fn selected_custom_user<'a>(
+    flags: impl DoubleEndedIterator<Item = (&'a str, &'a [String])> + Clone,
+) -> Option<&'a str> {
+    let detached = flags.clone().any(|(name, _)| name == "detached");
+    flags
+        .rev()
+        .find_map(|(name, values)| match (name, values) {
+            ("user", [module]) => Some(Some(module.as_str())),
+            ("oldshell", []) if !detached => Some(None),
+            ("nouser" | "noshell" | "noinput", []) | ("master", [_]) => Some(None),
+            _ => None,
+        })
+        .flatten()
+}
+
+pub(crate) fn halt_code_for_exit(code: i32) -> u8 {
+    if code < 0 { 1 } else { code as u8 }
 }

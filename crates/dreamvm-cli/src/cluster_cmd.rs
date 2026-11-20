@@ -30,9 +30,9 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use clap::{Args, Subcommand};
-use dreamvm_atom_table::AtomTable;
-use dreamvm_node::DreamNode;
-use dreamvm_process::ProcessTable;
+use dreamvm_core_actor::PidSlotDirectory;
+use dreamvm_core_word::{AtomTable, NodeIdentityTable};
+use dreamvm_node::core_node::{CoreDreamNode, CoreNodesKind};
 use erly_erldist_tokio::{ConnectOptions, DFlag, DFlags, HandshakeIdentity, HandshakeRole};
 use erly_etf::Term;
 use erly_rpc::{LocalCaller, Rpc, RpcEnvelope};
@@ -216,13 +216,17 @@ fn connect_options(epmd_address: Option<&str>) -> Result<ConnectOptions, u8> {
 }
 
 /// Build a transient hidden prober node and dial the peer. Returns the
-/// connected `DreamNode` + its `ProcessTable` on success, or an exit code on a
-/// usage / connect failure.
-async fn dial(args: &ProbeArgs) -> Result<(DreamNode, ProcessTable), u8> {
-    // RPC helper -- prober is a transient hidden node; atoms are ephemeral and
-    // never shared with the daemon scheduler. No need to thread the canonical table.
-    let atoms = Arc::new(AtomTable::default());
-    let proc_table = ProcessTable::new(Arc::clone(&atoms));
+/// connected `CoreDreamNode` on success, or an exit code on a usage / connect
+/// failure.
+async fn dial(args: &ProbeArgs) -> Result<CoreDreamNode, u8> {
+    let atoms = Arc::new(AtomTable::with_bootstrap());
+    let nodes = Arc::new(NodeIdentityTable::new());
+    let dir = PidSlotDirectory::new(
+        1,
+        atoms.intern("kill"),
+        atoms.intern("killed"),
+        atoms.intern("noproc"),
+    );
     let epmd_addr = parse_epmd_address(args.dial.epmd_address.as_deref())?;
     let local_name = match NodeName::parse(&args.name) {
         Ok(name) => name,
@@ -238,15 +242,19 @@ async fn dial(args: &ProbeArgs) -> Result<(DreamNode, ProcessTable), u8> {
             return Err(EXIT_USAGE);
         }
     };
-    let mut node = match DreamNode::with_epmd(local_name, &args.dial.cookie, atoms, epmd_addr) {
-        Ok(n) => n,
+    let node = match CoreDreamNode::start(local_name, &args.dial.cookie, atoms, nodes, dir) {
+        Ok(n) => n.with_epmd(epmd_addr).with_visibility(false),
         Err(e) => {
             eprintln!("error: invalid prober node name {:?}: {e}", args.name);
             return Err(EXIT_USAGE);
         }
     };
-    match node.connect(&peer_name).await {
-        Ok(()) => Ok((node, proc_table)),
+    match node.connect_node(&peer_name).await {
+        Ok(true) => Ok(node),
+        Ok(false) => {
+            eprintln!("error: could not reach {}", args.peer);
+            Err(EXIT_EXCEPTION)
+        }
         Err(e) => {
             eprintln!("error: could not reach {}: {e}", args.peer);
             Err(EXIT_EXCEPTION)
@@ -257,9 +265,10 @@ async fn dial(args: &ProbeArgs) -> Result<(DreamNode, ProcessTable), u8> {
 /// `cluster ping`: `pong` if the handshake succeeded, `pang` otherwise.
 async fn probe_ping(args: ProbeArgs) -> u8 {
     match dial(&args).await {
-        Ok((mut node, _)) => {
+        Ok(node) => {
             println!("pong");
-            node.disconnect(&NodeName::parse(&args.peer).expect("dial validated peer name"))
+            let _ = node
+                .disconnect_node(&NodeName::parse(&args.peer).expect("dial validated peer name"))
                 .await;
             EXIT_SUCCESS
         }
@@ -276,15 +285,12 @@ async fn probe_ping(args: ProbeArgs) -> u8 {
 /// `cluster nodes`: list the node names the connection enumerates.
 async fn probe_nodes(args: ProbeArgs) -> u8 {
     match dial(&args).await {
-        Ok((mut node, _)) => {
-            // From the prober's vantage the connected set is the peer it dialed
-            // (plus any the handshake surfaced). Honest about what is wired: we
-            // report the pool this connection produced, not a claim about the
-            // peer's own full cluster view.
-            for name in node.nodes_connected() {
+        Ok(node) => {
+            for name in node.nodes_list(&[CoreNodesKind::Connected]) {
                 println!("{name}");
             }
-            node.disconnect(&NodeName::parse(&args.peer).expect("dial validated peer name"))
+            let _ = node
+                .disconnect_node(&NodeName::parse(&args.peer).expect("dial validated peer name"))
                 .await;
             EXIT_SUCCESS
         }

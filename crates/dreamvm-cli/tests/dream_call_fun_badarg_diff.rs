@@ -12,9 +12,6 @@ use support::{otp_root, tempdir};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use dreamvm_bif_erlang::BifTable;
-use dreamvm_ir::{Instruction, lower};
-
 const PROBE_SRC: &str = r#"-module(dream_call_fun_badarg_probe).
 -export([main/0, generic_tail/2, generic_non_tail/2,
          generic2_tail/3, generic2_non_tail/3,
@@ -93,44 +90,6 @@ fn compile(erlc: &Path, out_dir: &Path) -> PathBuf {
     out_dir.join("dream_call_fun_badarg_probe.beam")
 }
 
-fn assert_opcode_shapes(beam: &Path) {
-    let bytes = std::fs::read(beam).expect("read compiled call-fun badarg probe");
-    let repr = dreamvm_loader::parse_beam(&bytes).expect("parse call-fun badarg probe");
-    let module = lower(&repr, &BifTable::new()).expect("lower call-fun badarg probe");
-    for (name, present) in [
-        (
-            "CallFun",
-            module
-                .instructions
-                .iter()
-                .any(|instruction| matches!(instruction, Instruction::CallFun { .. })),
-        ),
-        (
-            "CallFunLast",
-            module
-                .instructions
-                .iter()
-                .any(|instruction| matches!(instruction, Instruction::CallFunLast { .. })),
-        ),
-        (
-            "CallFun2",
-            module
-                .instructions
-                .iter()
-                .any(|instruction| matches!(instruction, Instruction::CallFun2 { .. })),
-        ),
-        (
-            "CallFun2Last",
-            module
-                .instructions
-                .iter()
-                .any(|instruction| matches!(instruction, Instruction::CallFun2Last { .. })),
-        ),
-    ] {
-        assert!(present, "the real probe must retain {name}");
-    }
-}
-
 fn command(binary: PathBuf, dream: bool, otp_root: &Path, dir: &Path) -> Command {
     let mut command = Command::new(binary);
     if dream {
@@ -167,8 +126,7 @@ fn call_fun_badarg_frames_match_pinned_otp() {
         return;
     };
     let dir = tempdir("call-fun-badarg");
-    let beam = compile(&otp_root.join("bin").join("erlc"), &dir);
-    assert_opcode_shapes(&beam);
+    let _beam = compile(&otp_root.join("bin").join("erlc"), &dir);
 
     let oracle = run(command(
         otp_root.join("bin").join("erl"),

@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! CLI adapter for the generational `dreamvm-core-*` runtime (`DREAMVM_ENGINE`).
+//! CLI runtime execution adapter over [`CoreVm`] (`ADR 0048` single runtime authority).
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -34,7 +34,7 @@ use crate::{
     parse_elixir_launcher_args,
 };
 
-/// Selected execution mode for `dreamvm-core-*` when `DREAMVM_ENGINE` opts in.
+/// Execution tier selected for [`CoreVm`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CoreEngineMode {
     /// Bytecode interpreter over `dreamvm-core-exec`.
@@ -43,15 +43,12 @@ pub(crate) enum CoreEngineMode {
     Jit,
 }
 
-/// Inspects `DREAMVM_ENGINE` to determine whether this CLI invocation runs on [`CoreVm`].
-///
-/// Unset or `"legacy"` / `"v1"` keeps the existing scheduler path active until the Wave 6 cutover.
-pub(crate) fn selected_mode() -> Option<CoreEngineMode> {
-    let raw = std::env::var("DREAMVM_ENGINE").ok()?;
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "core" | "core-jit" | "jit" => Some(CoreEngineMode::Jit),
-        "core-interp" | "interp" => Some(CoreEngineMode::Interp),
-        _ => None,
+/// Returns the canonical execution tier for this target architecture.
+pub(crate) const fn default_engine_mode() -> CoreEngineMode {
+    if cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
+        CoreEngineMode::Jit
+    } else {
+        CoreEngineMode::Interp
     }
 }
 
@@ -1238,11 +1235,12 @@ fn run_cmd_on_core_vm_inner(
 
     match vm.run_scheduled_etf(module, function, args) {
         Ok(CoreExecOutcome::Value(result)) => {
-            match vm.format_term_pretty(&result) {
-                Ok(Some(rendered)) => println!("{rendered}"),
-                Ok(None) | Err(_) => {
-                    println!("{}", erly_dialect::Dialect::Erlang.term(&result));
-                }
+            if let Some(rendered) =
+                crate::result_format::pretty_format_result(&mut vm, &result, bundle.otp_archive())
+            {
+                print!("{rendered}");
+            } else {
+                println!("{}", erly_dialect::Dialect::Erlang.term(&result));
             }
             ExitCode::from(EXIT_SUCCESS)
         }

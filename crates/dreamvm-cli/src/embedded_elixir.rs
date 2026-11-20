@@ -3,8 +3,8 @@
 //! `build.rs` packs the pinned Elixir `lib/{elixir,eex,ex_unit,iex,logger,mix}`
 //! tree into `$OUT_DIR/embedded_elixir.zip` when the `embedded-elixir` feature
 //! is ON. This module `include_bytes!`s that blob and hands it to the
-//! code-server as an [`EmbeddedArchive`](dreamvm_code_server::EmbeddedArchive) served
-//! under [`EMBEDDED_ELIXIR_ROOT`](dreamvm_code_server::EMBEDDED_ELIXIR_ROOT), so
+//! code path as an [`EmbeddedArchive`](dreamvm_core_code::EmbeddedArchive) served
+//! under [`EMBEDDED_ELIXIR_ROOT`](dreamvm_core_code::EMBEDDED_ELIXIR_ROOT), so
 //! `elixir`/`iex`/`mix` resolve their stdlib with no Elixir install on disk.
 //!
 //! Elixir ships as a set of OTP applications under the same `lib/<app>/ebin`
@@ -16,7 +16,7 @@
 //! back to an on-disk Elixir root (or fail with a clear message).
 
 #[cfg(feature = "embedded-elixir")]
-use dreamvm_code_server::{EMBEDDED_ELIXIR_ROOT, EmbeddedArchive};
+use dreamvm_core_code::{EMBEDDED_ELIXIR_ROOT, EmbeddedArchive};
 
 /// The packed Elixir blob, embedded at build time (deflate ZIP).
 #[cfg(feature = "embedded-elixir")]
@@ -66,6 +66,6 @@ pub(crate) fn embedded_elixir() -> Option<EmbeddedArchive> {
 
 /// No embedded Elixir: this build dropped the feature.
 #[cfg(not(feature = "embedded-elixir"))]
-pub(crate) fn embedded_elixir() -> Option<dreamvm_code_server::EmbeddedArchive> {
+pub(crate) fn embedded_elixir() -> Option<dreamvm_core_code::EmbeddedArchive> {
     None
 }

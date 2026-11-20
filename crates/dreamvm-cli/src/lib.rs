@@ -24,19 +24,19 @@
 //! # Main entry points
 //!
 //! - [`run`] runs the stock `dreamvm` executable.
+//! - [`run_with_bundle`] runs an assembled executable with its embedded [`RuntimeBundle`].
 //! - [`dispatch_compat_tool_with_bundle`] routes an OTP or Elixir tool selected
 //!   by `argv[0]` when the executable is started through a compatibility entry.
 //! - [`compiled_runtime_bundle`] binds a runtime profile to the OTP and Elixir
 //!   archives compiled into this executable.
 //! - [`register_build_info`] stamps build provenance for `dreamvm:build_info/0`.
-//! - [`build_bif_table`] returns the BIF table the shipped binary runs.
 //!
 //! # Related crates
 //!
 //! Application authoring belongs in `dreamvm-native`; direct VM embedding
 //! belongs in the `dreamvm` crate. Configuration parsing and precedence live
 //! in `dreamvm-config`, and runtime archive handling lives in
-//! `dreamvm-code-server`.
+//! `dreamvm-core-code`.
 //!
 //! # Runtime stance
 //!
@@ -78,16 +78,13 @@ use clap::{Parser, Subcommand};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-mod native_costs;
 mod rustler_compatibility;
-
-use dreamvm_code_server::RuntimeBundleError;
 
 // Build-info stamping, re-exported so a `dreamvm build`-generated bin crate
 // depends only on `dreamvm-cli` (not `dreamvm-resources` directly) to record
 // its provenance before `run()`. See `build_cmd` + `docs/reference/rust-sdk/assembly.md`.
-pub use dreamvm_code_server::{
-    ApplicationBundle, EmbeddedApplication, RuntimeBundle, RuntimeProfile,
+pub use dreamvm_core_code::{
+    ApplicationBundle, EmbeddedApplication, RuntimeBundle, RuntimeBundleError, RuntimeProfile,
 };
 pub use dreamvm_resources::{ApplicationBuildInfo, BuildInfo, NativeCrate};
 
@@ -98,17 +95,6 @@ pub use dreamvm_resources::{ApplicationBuildInfo, BuildInfo, NativeCrate};
 /// reports a non-generated build.
 pub fn register_build_info(info: BuildInfo) {
     dreamvm_resources::set_build_info(info);
-}
-
-/// The BIF table the shipped binary runs: the VM library's first-party table.
-///
-/// Native crates belong to generated assembly binaries. `dreamvm build` emits
-/// one that depends on `dreamvm-cli` plus the manifest's native crates, keeps
-/// those crates linked with `use <crate> as _;`, stamps [`BuildInfo`], and calls
-/// [`run`]. The stock CLI intentionally links none, matching its unstamped
-/// `dreamvm:build_info/0` response.
-pub fn build_bif_table() -> dreamvm_bif_erlang::BifTable {
-    dreamvm::build_bif_table()
 }
 
 // ---------------------------------------------------------------------------
@@ -263,22 +249,12 @@ fn escript_erl_flags(user_args: Vec<String>) -> Vec<String> {
     flags
 }
 
-fn run_as_escript_with_native_text_plan(
-    user_args: Vec<String>,
-    bundle: RuntimeBundle,
-    native_text_plan_input: Option<dreamvm_native_code::VmNativeTextPlanInput>,
-) -> ExitCode {
+fn run_as_escript(user_args: Vec<String>, bundle: RuntimeBundle) -> ExitCode {
     if split_escript_args(&user_args).is_none() {
         eprintln!("escript: Missing filename\n");
         return ExitCode::FAILURE;
     }
-    daemon_cmd::run_as_erl_tool_with_bundle_and_native_text_plan(
-        "escript",
-        escript_erl_flags(user_args),
-        bundle,
-        native_text_plan_input,
-        false,
-    )
+    daemon_cmd::run_as_erl_tool_with_bundle("escript", escript_erl_flags(user_args), bundle, false)
 }
 
 fn split_escript_args(user_args: &[String]) -> Option<(Vec<String>, String, Vec<String>)> {
@@ -899,7 +875,7 @@ fn elixir_root_flags(has_embedded_elixir: bool) -> Vec<String> {
     // embedded root uses no `bin/..` shim: archive entries are keyed `lib/...`,
     // which `Path::strip_prefix` matches only against a clean `<root>/lib`.
     if has_embedded_elixir {
-        let lib = Path::new(dreamvm_code_server::EMBEDDED_ELIXIR_ROOT).join("lib");
+        let lib = Path::new(dreamvm_core_code::EMBEDDED_ELIXIR_ROOT).join("lib");
         return elixir_root_flag_pair(&lib);
     }
 
@@ -1306,8 +1282,6 @@ pub(crate) mod core_engine;
 mod erl_call_cmd;
 #[cfg(unix)]
 mod pipe_to;
-#[cfg(feature = "test-observability")]
-mod runtime_observation;
 // The `daemon` node-runner subcommand (v0.5 Z1): the long-lived process G1
 // spawns x3 to form a cluster.
 mod daemon_cmd;
@@ -1553,16 +1527,8 @@ fn default_runtime_bundle() -> RuntimeBundle {
     } else {
         RuntimeProfile::Minimal
     };
-    let mut bundle = compiled_runtime_bundle(profile, ApplicationBundle::empty())
-        .expect("compiled runtime features must match their selected profile");
-    if std::env::var_os("DREAMVM_INTERNAL_ENABLE_OTP_BOOT_IMAGE").is_some()
-        && let Some(image) = crate::embedded_otp::embedded_otp_boot_image()
-    {
-        bundle = bundle
-            .with_otp_boot_image(image, dreamvm_interp::pinned_otp_version())
-            .expect("the internal boot-image comparison requires an OTP runtime profile");
-    }
-    bundle
+    compiled_runtime_bundle(profile, ApplicationBundle::empty())
+        .expect("compiled runtime features must match their selected profile")
 }
 
 /// Run the command-line application using the default runtime bundle.
@@ -1570,11 +1536,12 @@ pub fn run() -> ExitCode {
     run_with_bundle_provider(RuntimeBundleProvider::LazyDefault(None))
 }
 
+/// Run an assembled executable with its explicit [`RuntimeBundle`].
+pub fn run_with_bundle(bundle: RuntimeBundle) -> ExitCode {
+    run_with_bundle_provider(RuntimeBundleProvider::Supplied(bundle))
+}
+
 /// Bind a profile to the runtime archives compiled into this executable.
-///
-/// The deterministic sibling BootImage is carried for maintainer comparison,
-/// but production bundles use the raw-archive path and do not attach it
-/// automatically.
 ///
 /// # Errors
 ///
@@ -1607,117 +1574,6 @@ pub fn compiled_runtime_bundle(
 /// `ChildCommandPolicy::with_current_executable` remain the application's
 /// responsibility.
 pub fn dispatch_compat_tool_with_bundle(bundle: &RuntimeBundle) -> Option<ExitCode> {
-    dispatch_compat_tool_with_bundle_and_native_text_plan(bundle, None)
-}
-
-fn dispatch_named_erl_tool(
-    tool: &str,
-    user_args: Vec<String>,
-    bundle: &RuntimeBundle,
-    native_text_plan_input: Option<dreamvm_native_code::VmNativeTextPlanInput>,
-) -> ExitCode {
-    let elixir_cli_startup = daemon_cmd::elixir_cli_startup_eligible(tool, &user_args);
-    match tool {
-        "erlc" => daemon_cmd::run_as_erl_tool_with_bundle_and_native_text_plan(
-            "erlc",
-            erlc_erl_flags(user_args),
-            bundle.clone(),
-            native_text_plan_input,
-            elixir_cli_startup,
-        ),
-        "escript" => {
-            run_as_escript_with_native_text_plan(user_args, bundle.clone(), native_text_plan_input)
-        }
-        "ct_run" => daemon_cmd::run_as_erl_tool_with_bundle_and_native_text_plan(
-            "ct_run",
-            ct_run_erl_flags(user_args),
-            bundle.clone(),
-            native_text_plan_input,
-            elixir_cli_startup,
-        ),
-        "dialyzer" => daemon_cmd::run_as_erl_tool_with_bundle_and_native_text_plan(
-            "dialyzer",
-            dialyzer_erl_flags(user_args),
-            bundle.clone(),
-            native_text_plan_input,
-            elixir_cli_startup,
-        ),
-        "typer" => daemon_cmd::run_as_erl_tool_with_bundle_and_native_text_plan(
-            "typer",
-            typer_erl_flags(user_args),
-            bundle.clone(),
-            native_text_plan_input,
-            elixir_cli_startup,
-        ),
-        "elixir" => {
-            if let Some(mode) = core_engine::selected_mode()
-                && let Some(exit) =
-                    core_engine::try_run_elixir_on_core_vm("elixir", &user_args, bundle, mode)
-            {
-                return exit;
-            }
-            let flags = elixir_erl_flags_for_bundle(user_args, bundle);
-            daemon_cmd::run_as_erl_tool_with_bundle_and_native_text_plan(
-                "elixir",
-                flags,
-                bundle.clone(),
-                native_text_plan_input,
-                elixir_cli_startup,
-            )
-        }
-        "elixirc" => {
-            if let Some(mode) = core_engine::selected_mode()
-                && let Some(exit) =
-                    core_engine::try_run_elixir_on_core_vm("elixirc", &user_args, bundle, mode)
-            {
-                return exit;
-            }
-            let flags = elixirc_erl_flags_for_bundle(user_args, bundle);
-            daemon_cmd::run_as_erl_tool_with_bundle_and_native_text_plan(
-                "elixirc",
-                flags,
-                bundle.clone(),
-                native_text_plan_input,
-                elixir_cli_startup,
-            )
-        }
-        "iex" => {
-            let flags = iex_erl_flags_for_bundle(user_args, bundle);
-            daemon_cmd::run_as_erl_tool_with_bundle_and_native_text_plan(
-                "iex",
-                flags,
-                bundle.clone(),
-                native_text_plan_input,
-                elixir_cli_startup,
-            )
-        }
-        "mix" => {
-            if let Some(mode) = core_engine::selected_mode()
-                && let Some(exit) =
-                    core_engine::try_run_elixir_on_core_vm("mix", &user_args, bundle, mode)
-            {
-                return exit;
-            }
-            let flags = mix_erl_flags_for_bundle(user_args, bundle);
-            daemon_cmd::run_as_erl_tool_with_bundle_and_native_text_plan(
-                "mix",
-                flags,
-                bundle.clone(),
-                native_text_plan_input,
-                elixir_cli_startup,
-            )
-        }
-        _ => unreachable!("unsupported named erl tool: {tool}"),
-    }
-}
-
-fn dispatch_compat_tool_with_bundle_and_native_text_plan(
-    bundle: &RuntimeBundle,
-    native_text_plan_input: Option<dreamvm_native_code::VmNativeTextPlanInput>,
-) -> Option<ExitCode> {
-    // A custom Rust application may expose compatibility entries by calling
-    // this helper without going through `run`. Its re-executed pipe
-    // supervisor must therefore be recognized here, before argv[0] dispatch.
     #[cfg(unix)]
     if let Some(exit) = pipe_to::maybe_run_internal_supervisor() {
         return Some(exit);
@@ -1742,25 +1598,17 @@ fn dispatch_compat_tool_with_bundle_and_native_text_plan(
     }
     let exit = match tool {
         tool if OTP_SHIM_NAMES.contains(&tool) => {
-            // Discovery uses the public `erl` name. Refuse to recurse if the
-            // lookup resolved back to this multi-call executable.
             if std::env::var_os("DREAMVM_OTP_DISCOVERY").is_some() {
                 eprintln!(
                     "dreamvm: erl on PATH resolves to dreamvm itself; cannot use it for OTP discovery"
                 );
                 ExitCode::FAILURE
             } else {
-                daemon_cmd::run_as_erl_tool_with_bundle_and_native_text_plan(
-                    "erl",
-                    user_args,
-                    bundle.clone(),
-                    native_text_plan_input.clone(),
-                    false,
-                )
+                daemon_cmd::run_as_erl_tool_with_bundle("erl", user_args, bundle.clone(), false)
             }
         }
         "erlc" | "escript" | "ct_run" | "dialyzer" | "typer" | "elixir" | "elixirc" | "iex"
-        | "mix" => dispatch_named_erl_tool(tool, user_args, bundle, native_text_plan_input.clone()),
+        | "mix" => dispatch_named_erl_tool(tool, user_args, bundle),
         #[cfg(unix)]
         "run_erl" => pipe_to::run_run_erl(&user_args),
         #[cfg(unix)]
@@ -1771,20 +1619,97 @@ fn dispatch_compat_tool_with_bundle_and_native_text_plan(
             ExitCode::FAILURE
         }
         "heart" => heart_cmd::run(&user_args),
-        // `erl_call` interpolates argv[0] into every usage line, so the entry
-        // needs the name it was invoked by, not just its arguments.
         "erl_call" => erl_call_cmd::run(&argv0, &user_args),
         _ => unreachable!("compatibility command set and dispatcher must agree"),
     };
     Some(exit)
 }
 
+fn dispatch_named_erl_tool(tool: &str, user_args: Vec<String>, bundle: &RuntimeBundle) -> ExitCode {
+    let elixir_cli_startup = daemon_cmd::elixir_cli_startup_eligible(tool, &user_args);
+    let mode = core_engine::default_engine_mode();
+    match tool {
+        "erlc" => daemon_cmd::run_as_erl_tool_with_bundle(
+            "erlc",
+            erlc_erl_flags(user_args),
+            bundle.clone(),
+            elixir_cli_startup,
+        ),
+        "escript" => run_as_escript(user_args, bundle.clone()),
+        "ct_run" => daemon_cmd::run_as_erl_tool_with_bundle(
+            "ct_run",
+            ct_run_erl_flags(user_args),
+            bundle.clone(),
+            elixir_cli_startup,
+        ),
+        "dialyzer" => daemon_cmd::run_as_erl_tool_with_bundle(
+            "dialyzer",
+            dialyzer_erl_flags(user_args),
+            bundle.clone(),
+            elixir_cli_startup,
+        ),
+        "typer" => daemon_cmd::run_as_erl_tool_with_bundle(
+            "typer",
+            typer_erl_flags(user_args),
+            bundle.clone(),
+            elixir_cli_startup,
+        ),
+        "elixir" => {
+            if let Some(exit) =
+                core_engine::try_run_elixir_on_core_vm("elixir", &user_args, bundle, mode)
+            {
+                return exit;
+            }
+            let flags = elixir_erl_flags_for_bundle(user_args, bundle);
+            daemon_cmd::run_as_erl_tool_with_bundle(
+                "elixir",
+                flags,
+                bundle.clone(),
+                elixir_cli_startup,
+            )
+        }
+        "elixirc" => {
+            if let Some(exit) =
+                core_engine::try_run_elixir_on_core_vm("elixirc", &user_args, bundle, mode)
+            {
+                return exit;
+            }
+            let flags = elixirc_erl_flags_for_bundle(user_args, bundle);
+            daemon_cmd::run_as_erl_tool_with_bundle(
+                "elixirc",
+                flags,
+                bundle.clone(),
+                elixir_cli_startup,
+            )
+        }
+        "iex" => {
+            let flags = iex_erl_flags_for_bundle(user_args, bundle);
+            daemon_cmd::run_as_erl_tool_with_bundle(
+                "iex",
+                flags,
+                bundle.clone(),
+                elixir_cli_startup,
+            )
+        }
+        "mix" => {
+            if let Some(exit) =
+                core_engine::try_run_elixir_on_core_vm("mix", &user_args, bundle, mode)
+            {
+                return exit;
+            }
+            let flags = mix_erl_flags_for_bundle(user_args, bundle);
+            daemon_cmd::run_as_erl_tool_with_bundle(
+                "mix",
+                flags,
+                bundle.clone(),
+                elixir_cli_startup,
+            )
+        }
+        _ => unreachable!("unsupported named erl tool: {tool}"),
+    }
+}
+
 fn initialize_runtime_support() {
-    // The stock CLI and `dreamvm build` outputs own their process composition,
-    // so Rust crates using the `log` facade should participate in the same
-    // per-VM logging pipeline as BEAM code. Respect an embedding application
-    // that installed a global logger before entering the CLI helpers: Rust's
-    // `log` facade permits exactly one process-wide logger.
     static LOG_BRIDGE: std::sync::Once = std::sync::Once::new();
     LOG_BRIDGE.call_once(|| {
         if dreamvm_logging::install_log_bridge(dreamvm_logging::DreamLogBridge::for_current_vm())
@@ -1797,108 +1722,17 @@ fn initialize_runtime_support() {
 
 /// Run the command-line application with an immutable runtime payload.
 enum RuntimeBundleProvider {
-    Supplied(
-        RuntimeBundle,
-        Option<dreamvm_native_code::VmNativeTextPlanInput>,
-    ),
-    LazyDefault(
-        Option<(
-            RuntimeBundle,
-            Option<dreamvm_native_code::VmNativeTextPlanInput>,
-        )>,
-    ),
+    Supplied(RuntimeBundle),
+    LazyDefault(Option<RuntimeBundle>),
 }
 
 impl RuntimeBundleProvider {
-    fn resolve(
-        &mut self,
-    ) -> (
-        RuntimeBundle,
-        Option<dreamvm_native_code::VmNativeTextPlanInput>,
-    ) {
+    fn resolve(&mut self) -> RuntimeBundle {
         match self {
-            Self::Supplied(bundle, input) => (bundle.clone(), input.clone()),
-            Self::LazyDefault(slot) => {
-                let (bundle, input) = slot.get_or_insert_with(|| {
-                    let bundle = default_runtime_bundle();
-                    let input =
-                        dreamvm_jit_cranelift::execution_word_jit_is_compiled().then(|| {
-                            let provenance = bundle.provenance();
-                            dreamvm_native_code::VmNativeTextPlanInput::from_runtime(
-                                dreamvm_native_code::PartialRuntimeIdentity::new(
-                                    dreamvm_interp::pinned_otp_version(),
-                                    provenance.profile().as_str(),
-                                    provenance
-                                        .runtime_archives()
-                                        .iter()
-                                        .map(|(name, digest)| {
-                                            (
-                                                name.clone(),
-                                                dreamvm_native_code::Fingerprint::new(*digest),
-                                            )
-                                        })
-                                        .collect(),
-                                    native_text_runtime_features(),
-                                ),
-                            )
-                        });
-                    (bundle, input)
-                });
-                (bundle.clone(), input.clone())
-            }
+            Self::Supplied(bundle) => bundle.clone(),
+            Self::LazyDefault(slot) => slot.get_or_insert_with(default_runtime_bundle).clone(),
         }
     }
-}
-
-/// Run a generated executable with its exact retained runtime expectation.
-///
-/// The live bundle supplies profile and archive provenance. Actual
-/// capabilities, helpers, and the final BIF table are joined only when each VM
-/// is assembled. An inexact join leaves that VM without a native-text plan.
-#[doc(hidden)]
-pub fn run_with_bundle_and_runtime_identity(
-    bundle: RuntimeBundle,
-    expected: dreamvm_native_code::RuntimeIdentity,
-) -> ExitCode {
-    let input = native_text_plan_input_for_bundle(&bundle, expected);
-    run_with_bundle_provider(RuntimeBundleProvider::Supplied(bundle, Some(input)))
-}
-
-fn native_text_plan_input_for_bundle(
-    bundle: &RuntimeBundle,
-    expected: dreamvm_native_code::RuntimeIdentity,
-) -> dreamvm_native_code::VmNativeTextPlanInput {
-    let provenance = bundle.provenance();
-    let runtime_archives = provenance
-        .runtime_archives()
-        .iter()
-        .map(|(name, digest)| (name.clone(), dreamvm_native_code::Fingerprint::new(*digest)))
-        .collect();
-    dreamvm_native_code::VmNativeTextPlanExpectation::new(expected, native_text_runtime_features())
-        .bind_runtime(
-            dreamvm_interp::pinned_otp_version(),
-            provenance.profile().as_str(),
-            runtime_archives,
-        )
-}
-
-fn native_text_runtime_features() -> std::collections::BTreeSet<String> {
-    [
-        ("alloc-jemalloc", cfg!(feature = "alloc-jemalloc")),
-        ("alloc-mimalloc", cfg!(feature = "alloc-mimalloc")),
-        ("embedded-elixir", cfg!(feature = "embedded-elixir")),
-        ("embedded-otp", cfg!(feature = "embedded-otp")),
-        ("test-observability", cfg!(feature = "test-observability")),
-        ("unsafe-jit", cfg!(feature = "unsafe-jit")),
-        (
-            "execution-word-jit",
-            dreamvm_jit_cranelift::execution_word_jit_is_compiled(),
-        ),
-    ]
-    .into_iter()
-    .filter(|(_, enabled)| *enabled)
-    .map(|(feature, _)| feature.to_owned())
-    .collect()
 }
 
 fn run_with_bundle_provider(mut provider: RuntimeBundleProvider) -> ExitCode {
@@ -1907,9 +1741,6 @@ fn run_with_bundle_provider(mut provider: RuntimeBundleProvider) -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    // Generated applications enter this shared body with an exact runtime
-    // expectation, so they need to recognize the same private
-    // producer-supervisor mode as the stock binary.
     if let Some(exit) = build_cmd::maybe_run_internal_producer_supervisor() {
         return exit;
     }
@@ -1922,11 +1753,8 @@ fn run_with_bundle_provider(mut provider: RuntimeBundleProvider) -> ExitCode {
     if let Some(argv0) = std::env::args().next() {
         let tool = argv0_basename(&argv0);
         if link_cmd::COMPAT_BASENAMES.contains(&tool) {
-            let (bundle, native_text_plan_input) = provider.resolve();
-            if let Some(exit) = dispatch_compat_tool_with_bundle_and_native_text_plan(
-                &bundle,
-                native_text_plan_input,
-            ) {
+            let bundle = provider.resolve();
+            if let Some(exit) = dispatch_compat_tool_with_bundle(&bundle) {
                 return exit;
             }
         }
@@ -1936,30 +1764,13 @@ fn run_with_bundle_provider(mut provider: RuntimeBundleProvider) -> ExitCode {
         return exit;
     }
 
-    // Initialize the process-wide tracing and optional JIT hooks before a
-    // normal CLI command can start BEAM work.
     initialize_runtime_support();
 
-    // OTP re-executing this binary AS THE EMULATOR (argv[0] is `dreamvm`, not a
-    // shim basename): `peer:exec/1` and `slave:mk_cmd/5` both resolve
-    // `progname` on PATH and hand the result emulator flags. That argv has no
-    // clap subcommand token, so without this it falls into clap parsing and
-    // exits with a usage error -- the child never reports back and the caller
-    // times out. Route it through the same bundle-aware OTP-flag parser the
-    // `erl` shim uses, so the child sees the composed executable's application.
-    // See `is_emulator_self_exec` for why the gate is inert for DREAM's own
-    // subcommands and for `--help`/`--version`.
     {
         let args: Vec<String> = std::env::args().skip(1).collect();
         if is_emulator_self_exec(&args) {
-            let (bundle, native_text_plan_input) = provider.resolve();
-            return daemon_cmd::run_as_erl_tool_with_bundle_and_native_text_plan(
-                "erl",
-                args,
-                bundle,
-                native_text_plan_input,
-                false,
-            );
+            let bundle = provider.resolve();
+            return daemon_cmd::run_as_erl_tool_with_bundle("erl", args, bundle, false);
         }
     }
 
@@ -1974,7 +1785,7 @@ fn run_with_bundle_provider(mut provider: RuntimeBundleProvider) -> ExitCode {
             config,
             log_level,
         } => {
-            let (bundle, native_text_plan_input) = provider.resolve();
+            let bundle = provider.resolve();
             cmd_run(
                 beam_file,
                 &mfa,
@@ -1982,18 +1793,17 @@ fn run_with_bundle_provider(mut provider: RuntimeBundleProvider) -> ExitCode {
                 RunCodeSources { pa, pz, bundle },
                 config,
                 log_level,
-                native_text_plan_input,
             )
         }
         Command::Inspect { what } => cmd_inspect(what),
         Command::Crashdump(args) => crashdump_cmd::run(&args.file),
         Command::Daemon(args) => {
-            let (bundle, native_text_plan_input) = provider.resolve();
-            daemon_cmd::run_with_bundle_and_native_text_plan(args, bundle, native_text_plan_input)
+            let bundle = provider.resolve();
+            daemon_cmd::run_with_bundle(args, bundle)
         }
         Command::Cluster(args) => cluster_cmd::run(args),
         Command::Doctor(args) => {
-            let (bundle, _) = provider.resolve();
+            let bundle = provider.resolve();
             doctor_cmd::run(args, &bundle)
         }
         Command::Erl(args) => {
@@ -2001,58 +1811,53 @@ fn run_with_bundle_provider(mut provider: RuntimeBundleProvider) -> ExitCode {
                 Ok(pair) => pair,
                 Err(code) => return code,
             };
-            let (bundle, native_text_plan_input) = provider.resolve();
-            daemon_cmd::run_with_bundle_and_launch_state_and_native_text_plan(
-                args,
-                launch_state,
-                bundle,
-                native_text_plan_input,
-            )
+            let bundle = provider.resolve();
+            daemon_cmd::run_with_bundle_and_launch_state(args, launch_state, bundle)
         }
         Command::Erlc { args } => {
-            let (bundle, native_text_plan_input) = provider.resolve();
-            dispatch_named_erl_tool("erlc", args, &bundle, native_text_plan_input)
+            let bundle = provider.resolve();
+            dispatch_named_erl_tool("erlc", args, &bundle)
         }
         Command::Escript { args } => {
-            let (bundle, native_text_plan_input) = provider.resolve();
-            dispatch_named_erl_tool("escript", args, &bundle, native_text_plan_input)
+            let bundle = provider.resolve();
+            dispatch_named_erl_tool("escript", args, &bundle)
         }
         Command::CtRun { args } => {
-            let (bundle, native_text_plan_input) = provider.resolve();
-            dispatch_named_erl_tool("ct_run", args, &bundle, native_text_plan_input)
+            let bundle = provider.resolve();
+            dispatch_named_erl_tool("ct_run", args, &bundle)
         }
         Command::Dialyzer { args } => {
-            let (bundle, native_text_plan_input) = provider.resolve();
-            dispatch_named_erl_tool("dialyzer", args, &bundle, native_text_plan_input)
+            let bundle = provider.resolve();
+            dispatch_named_erl_tool("dialyzer", args, &bundle)
         }
         Command::Typer { args } => {
-            let (bundle, native_text_plan_input) = provider.resolve();
-            dispatch_named_erl_tool("typer", args, &bundle, native_text_plan_input)
+            let bundle = provider.resolve();
+            dispatch_named_erl_tool("typer", args, &bundle)
         }
         Command::Elixir { args } => {
             if let Some(exit) = maybe_launch_pipe_to("elixir", &args) {
                 return exit;
             }
-            let (bundle, native_text_plan_input) = provider.resolve();
-            dispatch_named_erl_tool("elixir", args, &bundle, native_text_plan_input)
+            let bundle = provider.resolve();
+            dispatch_named_erl_tool("elixir", args, &bundle)
         }
         Command::Elixirc { args } => {
             if let Some(exit) = maybe_launch_pipe_to("elixirc", &args) {
                 return exit;
             }
-            let (bundle, native_text_plan_input) = provider.resolve();
-            dispatch_named_erl_tool("elixirc", args, &bundle, native_text_plan_input)
+            let bundle = provider.resolve();
+            dispatch_named_erl_tool("elixirc", args, &bundle)
         }
         Command::Iex { args } => {
             if let Some(exit) = maybe_launch_pipe_to("iex", &args) {
                 return exit;
             }
-            let (bundle, native_text_plan_input) = provider.resolve();
-            dispatch_named_erl_tool("iex", args, &bundle, native_text_plan_input)
+            let bundle = provider.resolve();
+            dispatch_named_erl_tool("iex", args, &bundle)
         }
         Command::Mix { args } => {
-            let (bundle, native_text_plan_input) = provider.resolve();
-            dispatch_named_erl_tool("mix", args, &bundle, native_text_plan_input)
+            let bundle = provider.resolve();
+            dispatch_named_erl_tool("mix", args, &bundle)
         }
         Command::Link(args) => link_cmd::run(&args),
         Command::Build(args) => build_cmd::run(args),
@@ -2279,8 +2084,8 @@ fn split_elements(source: &str) -> Result<Vec<&str>, String> {
 fn build_code_path(
     pa: Vec<PathBuf>,
     dream_toml_paths: Vec<PathBuf>,
-) -> dreamvm_code_server::CodePath {
-    use dreamvm_code_server::{CodePath, CodePathSources};
+) -> dreamvm_core_code::CodePath {
+    use dreamvm_core_code::{CodePath, CodePathSources};
     let sources = CodePathSources {
         pa,
         erl_libs: std::env::var_os("ERL_LIBS"),
@@ -2365,7 +2170,7 @@ pub(crate) fn logging_file_target(
 /// wins. Returns `None` if neither resolves.
 fn resolve_run_target(
     arg: &Path,
-    path: &dreamvm_code_server::CodePath,
+    path: &dreamvm_core_code::CodePath,
 ) -> Option<(RunTarget, PathBuf)> {
     if arg.is_file() {
         return Some((RunTarget::File, arg.to_path_buf()));
@@ -2378,12 +2183,7 @@ fn resolve_run_target(
 }
 
 /// How `dreamvm run`'s positional argument resolved.
-///
-/// The module name is carried out of [`resolve_run_target`] rather than
-/// re-derived from the path at the load site: the atom conversion can fail
-/// (over-long or non-UTF-8 file stem) and there is exactly one place where
-/// that failure is a clean miss.
-enum RunTarget {
+pub(crate) enum RunTarget {
     /// The argument named a `.beam` file on disk.
     File,
     /// The argument named a module resolved through the code path; the
@@ -2404,7 +2204,6 @@ fn cmd_run(
     code_sources: RunCodeSources,
     config: Option<PathBuf>,
     log_level: Option<String>,
-    native_text_plan_input: Option<dreamvm_native_code::VmNativeTextPlanInput>,
 ) -> ExitCode {
     // 0. Resolve VM config (dream.toml + env + flags) and configure logging.
     //    The dream.toml [code] paths join the code search path below.
@@ -2519,172 +2318,18 @@ fn cmd_run(
         }
     };
 
-    // 5. Load and run.
-    if let Some(mode) = core_engine::selected_mode() {
-        return core_engine::run_cmd_on_core_vm(
-            &run_target,
-            &resolved,
-            &module,
-            &function,
-            arity,
-            &args,
-            code_path,
-            &code_sources.bundle,
-            mode,
-        );
-    }
-    // Observed first, so a jemalloc provider has set up its arenas before the
-    // VM leases its origins.
-    let observation = match GLOBAL.observe_global() {
-        Ok(observation) => observation,
-        Err(_) => {
-            eprintln!("error: cannot observe the installed allocation provider");
-            return ExitCode::FAILURE;
-        }
-    };
-    let memory_accounting = dreamvm_alloc::VmAccounting::new();
-    memory_accounting.certify_complete_contexts(observation);
-    let _run_accounting = memory_accounting
-        .context(dreamvm_alloc::AllocationCategory::Other)
-        .enter();
-    let mut vm = dreamvm::Vm::with_atom_limit_and_accounting(
-        dreamvm::AtomLimit::default(),
-        memory_accounting,
-    );
-    if let Some(input) = native_text_plan_input {
-        vm.configure_native_code_service(
-            input,
-            dreamvm_jit_cranelift::runtime_native_code_service_factory(),
-        );
-    }
-    if let Some(threshold) = dreamvm_logging::Threshold::from_atom_name(&vm_config.logging.level) {
-        vm.configure_logging(vm_config.logging.ring_capacity, threshold);
-    }
-
-    let load_result = match &run_target {
-        RunTarget::File => vm.load(&resolved),
-        RunTarget::Module(target_module) => {
-            let module_name = target_module.as_str();
-            match code_path.resolve_module(target_module) {
-                Ok(Some(resolved)) => vm.load_bytes(&resolved.bytes),
-                Ok(None) => {
-                    eprintln!("error: bundled module {module_name:?} disappeared during load");
-                    return ExitCode::from(EXIT_LOAD_ERROR);
-                }
-                Err(error) => {
-                    eprintln!("error: could not read bundled module {module_name:?}: {error}");
-                    return ExitCode::from(EXIT_LOAD_ERROR);
-                }
-            }
-        }
-    };
-    if let Err(e) = load_result {
-        eprintln!("error: load failed for {}: {e}", resolved.display());
-        return ExitCode::from(EXIT_LOAD_ERROR);
-    }
-
-    // Install the code search path so the scheduler's D1b auto-load hook can
-    // resolve cross-module calls at runtime (e.g. g1_counter -> gen_server ->
-    // gen -> proc_lib).  The path is already built above from --pa/--pz/
-    // ERL_LIBS/dream.toml; wiring it here enables the same lazy loading the
-    // daemon uses, without any structural changes to the boot path.
-    vm.configure_code_path(code_path);
-
-    // Bootstrap the ordinary BEAM I/O servers in the same private scheduler
-    // before admitting the CLI entry. Its user group leader is installed before
-    // publication and is inherited by children, just as in launcher boot.
-    let run_result = vm.run_scheduled_etf_with_kernel_io(&module, &function, &args);
-
-    match run_result {
-        Ok(result) => match dreamvm_etf::owned_to_etf(result) {
-            Ok(result) => {
-                if let Some(rendered) = result_format::pretty_format_result(
-                    &mut vm,
-                    &result,
-                    code_sources.bundle.otp_archive(),
-                ) {
-                    print!("{rendered}");
-                } else {
-                    println!("{}", erly_dialect::Dialect::Erlang.term(&result));
-                }
-                ExitCode::from(EXIT_SUCCESS)
-            }
-            Err(error) => {
-                eprintln!("error: cannot format selected result: {error}");
-                ExitCode::from(EXIT_INTERNAL)
-            }
-        },
-        Err(dreamvm::VmError::UnknownModule(name)) => {
-            eprintln!("error: no module named {name:?} was loaded");
-            ExitCode::from(EXIT_LOAD_ERROR)
-        }
-        Err(dreamvm::VmError::UnknownFunction {
-            module,
-            function,
-            arity,
-        }) => {
-            eprintln!("error: {module}:{function}/{arity} is not exported");
-            ExitCode::from(EXIT_LOAD_ERROR)
-        }
-        Err(dreamvm::VmError::CallError(interp_err)) => {
-            use dreamvm_interp::InterpError;
-            match *interp_err {
-                InterpError::OwnedUncaughtException(exc) => {
-                    let (class, _, reason, stacktrace) = exc.into_parts();
-                    match (
-                        dreamvm_etf::owned_to_etf(reason),
-                        dreamvm_etf::owned_to_etf(stacktrace),
-                    ) {
-                        (Ok(reason), Ok(stacktrace)) => eprintln!(
-                            "error: runtime exception: {class:?}:{}\n{}",
-                            erly_dialect::Dialect::Erlang.term(&reason),
-                            erly_dialect::Dialect::Erlang.term(&stacktrace),
-                        ),
-                        (reason, stacktrace) => eprintln!(
-                            "error: runtime exception: {class:?}; cannot format \
-                             detached exception roles: {reason:?}, {stacktrace:?}"
-                        ),
-                    }
-                    ExitCode::from(EXIT_EXCEPTION)
-                }
-                other => {
-                    eprintln!("error: interpreter fault: {other}");
-                    ExitCode::from(EXIT_INTERNAL)
-                }
-            }
-        }
-        Err(dreamvm::VmError::LoadError(e)) => {
-            eprintln!("error: load error: {e}");
-            ExitCode::from(EXIT_LOAD_ERROR)
-        }
-        Err(dreamvm::VmError::IrError(e)) => {
-            eprintln!("error: IR lowering error: {e}");
-            ExitCode::from(EXIT_INTERNAL)
-        }
-        Err(dreamvm::VmError::ClockInitialization(error)) => {
-            eprintln!("error: runtime clock initialization failed: {error}");
-            ExitCode::from(EXIT_INTERNAL)
-        }
-        Err(dreamvm::VmError::HaltRequested(code)) => {
-            ExitCode::from(daemon_cmd::halt_code_for_exit(code))
-        }
-        Err(dreamvm::VmError::SchedulerError(msg)) => {
-            eprintln!("error: scheduler fault: {msg}");
-            ExitCode::from(EXIT_INTERNAL)
-        }
-        Err(dreamvm::VmError::AtomTableError(e)) => {
-            eprintln!("error: {e}");
-            ExitCode::from(EXIT_INTERNAL)
-        }
-        Err(dreamvm::VmError::ModuleActivation(e)) => {
-            eprintln!("error: module activation failed: {e}");
-            ExitCode::from(EXIT_LOAD_ERROR)
-        }
-        Err(dreamvm::VmError::DirectSpawn(e)) => {
-            eprintln!("error: scheduler entry admission failed: {e}");
-            ExitCode::from(EXIT_INTERNAL)
-        }
-    }
+    // 5. Load and run on the sole runtime authority (`CoreVm`).
+    core_engine::run_cmd_on_core_vm(
+        &run_target,
+        &resolved,
+        &module,
+        &function,
+        arity,
+        &args,
+        code_path,
+        &code_sources.bundle,
+        core_engine::default_engine_mode(),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -2693,13 +2338,15 @@ fn cmd_run(
 
 fn cmd_inspect(what: InspectWhat) -> ExitCode {
     match what {
-        InspectWhat::NativeCosts { json } => match native_costs::write_report(json) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(error) => {
-                eprintln!("error: {error}");
-                ExitCode::from(EXIT_INTERNAL)
+        InspectWhat::NativeCosts { json } => {
+            match rustler_compatibility::write_native_costs_report(json) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => {
+                    eprintln!("error: {error}");
+                    ExitCode::from(EXIT_INTERNAL)
+                }
             }
-        },
+        }
         InspectWhat::RustlerCompatibility { json } => {
             match rustler_compatibility::write_report(json) {
                 Ok(()) => ExitCode::SUCCESS,
@@ -2715,33 +2362,62 @@ fn cmd_inspect(what: InspectWhat) -> ExitCode {
     }
 }
 
+fn read_beam_container_bytes(beam_file: &Path) -> Result<Vec<u8>, String> {
+    let raw = std::fs::read(beam_file).map_err(|e| e.to_string())?;
+    if raw.starts_with(b"\x1f\x8b") {
+        use std::io::Read as _;
+        let mut decoder = flate2::read::MultiGzDecoder::new(raw.as_slice());
+        let mut out = Vec::new();
+        decoder.read_to_end(&mut out).map_err(|e| e.to_string())?;
+        Ok(out)
+    } else {
+        Ok(raw)
+    }
+}
+
 fn cmd_inspect_chunks(beam_file: PathBuf) -> ExitCode {
     if !beam_file.exists() {
         eprintln!("error: file not found: {}", beam_file.display());
         return ExitCode::from(EXIT_LOAD_ERROR);
     }
-    match dreamvm_loader::load_beam(&beam_file) {
-        Ok(module_repr) => {
-            println!("Module: {}", module_repr.name.as_str());
-            println!("Atoms: {} atoms (AtU8/Atom chunk)", module_repr.atoms.len());
-            println!("Code: {} functions", module_repr.functions.len());
-            println!("ExpT: {} exports", module_repr.exports.len());
-            println!("ImpT: {} imports", module_repr.imports.len());
-            if !module_repr.locals.is_empty() {
-                println!("LocT: {} locals", module_repr.locals.len());
+    let container = match read_beam_container_bytes(&beam_file) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::from(EXIT_LOAD_ERROR);
+        }
+    };
+    let parsed = match erly_beam_format::ParsedBeam::parse(&container) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::from(EXIT_LOAD_ERROR);
+        }
+    };
+    let atoms = dreamvm_core_word::AtomTable::with_bootstrap();
+    match dreamvm_core_code::beam_loader::load_beam_module(&container, &atoms) {
+        Ok(module) => {
+            let name = atoms.resolve(module.name_atom).unwrap_or_default();
+            println!("Module: {name}");
+            println!("Atoms: {} atoms (AtU8/Atom chunk)", parsed.atoms().len());
+            println!("Code: {} functions", module.functions.len());
+            println!("ExpT: {} exports", module.exports_table.len());
+            println!("ImpT: {} imports", module.imports_table.len());
+            if !module.locals_table.is_empty() {
+                println!("LocT: {} locals", module.locals_table.len());
             }
-            if !module_repr.literal_image.is_empty() {
-                println!("LitT: {} literals", module_repr.literal_image.len());
+            if !module.lit_table_roots.is_empty() {
+                println!("LitT: {} literals", module.lit_table_roots.len());
             }
-            if module_repr.line_table.is_some() {
+            if parsed.chunk(b"Line").is_some() {
                 println!("Line: present");
             }
-            if module_repr.attributes.is_some() {
+            if parsed.chunk(b"Attr").is_some() {
                 println!("Attr: present");
             }
             println!(
                 "MD5: {}",
-                module_repr
+                module
                     .md5
                     .iter()
                     .map(|b| format!("{b:02x}"))
@@ -2750,7 +2426,7 @@ fn cmd_inspect_chunks(beam_file: PathBuf) -> ExitCode {
             ExitCode::from(EXIT_SUCCESS)
         }
         Err(e) => {
-            eprintln!("error: {e}");
+            eprintln!("error: {e:?}");
             ExitCode::from(EXIT_LOAD_ERROR)
         }
     }
@@ -2761,10 +2437,20 @@ fn cmd_inspect_atoms(beam_file: PathBuf) -> ExitCode {
         eprintln!("error: file not found: {}", beam_file.display());
         return ExitCode::from(EXIT_LOAD_ERROR);
     }
-    match dreamvm_loader::load_beam(&beam_file) {
-        Ok(module_repr) => {
-            for (i, atom) in module_repr.atoms.iter().enumerate() {
-                // Wire index is 1-based.
+    let container = match read_beam_container_bytes(&beam_file) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::from(EXIT_LOAD_ERROR);
+        }
+    };
+    match erly_beam_format::ParsedBeam::parse(&container) {
+        Ok(parsed) => {
+            if parsed.atom_encoding() == erly_beam_format::AtomEncoding::Latin1Obsolete {
+                eprintln!("error: obsolete Latin-1 Atom chunk");
+                return ExitCode::from(EXIT_LOAD_ERROR);
+            }
+            for (i, atom) in parsed.atoms().iter().enumerate() {
                 println!("{}: {}", i + 1, atom.as_str());
             }
             ExitCode::from(EXIT_SUCCESS)
@@ -2790,73 +2476,54 @@ fn cmd_inspect_ir(beam_file: PathBuf, mfa: &str) -> ExitCode {
         }
     };
 
-    let module_repr = match dreamvm_loader::load_beam(&beam_file) {
-        Ok(r) => r,
+    let raw = match std::fs::read(&beam_file) {
+        Ok(b) => b,
         Err(e) => {
             eprintln!("error: {e}");
             return ExitCode::from(EXIT_LOAD_ERROR);
         }
     };
 
-    // Use the full merged BIF table so IR lowering recognises every native BIF,
-    // not just the built-in `erlang:*` set. Inspection retains the portable
-    // module atom image and creates no VM atom or execution authority.
-    let bif_table = build_bif_table();
-
-    let dream_module = match dreamvm_ir::lower(&module_repr, &bif_table) {
+    let atoms = dreamvm_core_word::AtomTable::with_bootstrap();
+    let module = match dreamvm_core_code::beam_loader::load_beam_module(&raw, &atoms) {
         Ok(m) => m,
         Err(e) => {
-            eprintln!("error: IR lowering failed: {e}");
-            return ExitCode::from(EXIT_INTERNAL);
-        }
-    };
-
-    let func_ir = dream_module.functions.iter().find(|f| {
-        f.arity == arity
-            && dream_module
-                .atom(f.name)
-                .is_some_and(|name| name.as_str() == function_name)
-    });
-
-    let func_ir = match func_ir {
-        Some(f) => f,
-        None => {
-            eprintln!(
-                "error: {module_name}:{function_name}/{arity} not found in {}",
-                beam_file.display()
-            );
+            eprintln!("error: {e:?}");
             return ExitCode::from(EXIT_LOAD_ERROR);
         }
     };
 
+    let func = module.functions.iter().find(|f| {
+        u32::from(f.arity) == arity
+            && atoms
+                .resolve(f.fun_atom)
+                .is_some_and(|name| name == function_name)
+    });
+
+    let Some(func) = func else {
+        eprintln!(
+            "error: {module_name}:{function_name}/{arity} not found in {}",
+            beam_file.display()
+        );
+        return ExitCode::from(EXIT_LOAD_ERROR);
+    };
+
     println!("{module_name}:{function_name}/{arity}:");
 
-    let entry_offset = dream_module
-        .label_offsets
-        .get(&func_ir.entry)
-        .copied()
-        .unwrap_or(0);
-
-    // Print until the next function's entry or end of instructions.
-    let next_func_offset = dream_module
+    let entry_offset = func.entry_pc as usize;
+    let next_func_offset = module
         .functions
         .iter()
-        .filter_map(|f| {
-            if f.entry != func_ir.entry {
-                dream_module.label_offsets.get(&f.entry).copied()
-            } else {
-                None
-            }
-        })
+        .map(|f| f.func_info_pc.min(f.entry_pc) as usize)
         .filter(|&off| off > entry_offset)
         .min()
-        .unwrap_or(dream_module.instructions.len());
+        .unwrap_or(module.insns.len());
 
-    for (i, instr) in dream_module.instructions[entry_offset..next_func_offset]
+    for (i, insn) in module.insns[entry_offset..next_func_offset]
         .iter()
         .enumerate()
     {
-        println!("  {:4}: {instr:?}", entry_offset + i);
+        println!("  {:4}: {insn:?}", entry_offset + i);
     }
 
     ExitCode::from(EXIT_SUCCESS)
@@ -2887,74 +2554,6 @@ mod unit_tests {
         assert!(!minimal.has_otp());
         assert!(!minimal.has_elixir());
         assert!(!minimal.has_otp_boot_image());
-    }
-
-    #[test]
-    fn generated_native_text_input_joins_bundle_and_actual_bif_provenance() {
-        let bundle = RuntimeBundle::minimal(ApplicationBundle::empty());
-        let table = build_bif_table();
-        let expected = dreamvm_native_code::RuntimeIdentity {
-            otp_release: dreamvm_interp::pinned_otp_version().to_owned(),
-            runtime_profile: "minimal".to_owned(),
-            runtime_archives: std::collections::BTreeMap::new(),
-            features: native_text_runtime_features(),
-            capabilities: std::collections::BTreeSet::new(),
-            helper_abi: dreamvm_native_code::helper_abi_fingerprint(),
-            bif_abi: dreamvm_native_code::Fingerprint::new(
-                *table
-                    .abi_fingerprint()
-                    .expect("assembled CLI BIF table is dense")
-                    .as_bytes(),
-            ),
-        };
-        let input = native_text_plan_input_for_bundle(&bundle, expected.clone());
-        let plan = input
-            .finalize(
-                std::collections::BTreeSet::new(),
-                dreamvm_native_code::helper_abi_fingerprint(),
-                expected.bif_abi,
-            )
-            .expect("exact bundle and actual ABI facts finalize");
-
-        assert_eq!(plan.runtime(), &expected);
-        assert_eq!(
-            plan.limits(),
-            dreamvm_native_code::VmNativeTextLimits::production()
-        );
-
-        let mut inexact = expected;
-        inexact.runtime_profile = "otp".to_owned();
-        let error = native_text_plan_input_for_bundle(&bundle, inexact)
-            .finalize(
-                std::collections::BTreeSet::new(),
-                dreamvm_native_code::helper_abi_fingerprint(),
-                plan.runtime().bif_abi,
-            )
-            .expect_err("inexact generated profile leaves no plan");
-        assert_eq!(
-            error,
-            dreamvm_native_code::VmNativeTextPlanError::RuntimeMismatch {
-                dimension: dreamvm_native_code::ArtifactDimensionKind::RuntimeProfile,
-            }
-        );
-
-        let mut inexact = plan.runtime().clone();
-        inexact
-            .features
-            .insert("fabricated-generated-feature".to_owned());
-        let error = native_text_plan_input_for_bundle(&bundle, inexact)
-            .finalize(
-                std::collections::BTreeSet::new(),
-                dreamvm_native_code::helper_abi_fingerprint(),
-                plan.runtime().bif_abi,
-            )
-            .expect_err("generated features are compared with live compile facts");
-        assert_eq!(
-            error,
-            dreamvm_native_code::VmNativeTextPlanError::RuntimeMismatch {
-                dimension: dreamvm_native_code::ArtifactDimensionKind::RuntimeFeatures,
-            }
-        );
     }
 
     // -- argv[0] basename extraction --
@@ -3686,7 +3285,7 @@ mod unit_tests {
         assert!(
             flags
                 .iter()
-                .all(|flag| !flag.contains(dreamvm_code_server::EMBEDDED_ELIXIR_ROOT)),
+                .all(|flag| !flag.contains(dreamvm_core_code::EMBEDDED_ELIXIR_ROOT)),
             "minimal launcher leaked the compiled Elixir archive: {flags:?}"
         );
     }
@@ -4358,17 +3957,19 @@ mod unit_tests {
 
     #[test]
     fn inspect_ir_lowering_retains_portable_function_identity() {
-        let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("factorial"))
-            .expect("the committed factorial fixture parses");
-        let module = dreamvm_ir::lower(&repr, &build_bif_table())
-            .expect("the fixture lowers into a portable module image");
+        let atoms = dreamvm_core_word::AtomTable::with_bootstrap();
+        let module = dreamvm_core_code::beam_loader::load_beam_module(
+            dreamvm_test_fixtures::fixture_bytes("factorial"),
+            &atoms,
+        )
+        .expect("the fixture lowers into a CodeModule");
 
-        assert_eq!(module.module_name().as_str(), "factorial");
+        assert_eq!(
+            atoms.resolve(module.name_atom).as_deref(),
+            Some("factorial")
+        );
         assert!(module.functions.iter().any(|function| {
-            function.arity == 1
-                && module
-                    .atom(function.name)
-                    .is_some_and(|name| name.as_str() == "fact")
+            function.arity == 1 && atoms.resolve(function.fun_atom).as_deref() == Some("fact")
         }));
     }
 }

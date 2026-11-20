@@ -66,10 +66,7 @@ impl Check {
 }
 
 /// Run all doctor checks. Returns exit code (0 = all pass, 1 = some fail).
-pub fn run(
-    args: DoctorArgs,
-    bundle: &dreamvm_code_server::RuntimeBundle,
-) -> std::process::ExitCode {
+pub fn run(args: DoctorArgs, bundle: &dreamvm_core_code::RuntimeBundle) -> std::process::ExitCode {
     let checks = vec![
         check_runtime_profile(bundle),
         check_runtime_overrides(),
@@ -122,8 +119,8 @@ pub fn run(
 // Individual checks
 // ---------------------------------------------------------------------------
 
-fn check_runtime_profile(bundle: &dreamvm_code_server::RuntimeBundle) -> Check {
-    use dreamvm_code_server::RuntimeProfile;
+fn check_runtime_profile(bundle: &dreamvm_core_code::RuntimeBundle) -> Check {
+    use dreamvm_core_code::RuntimeProfile;
 
     match bundle.profile() {
         RuntimeProfile::Minimal => Check::pass(
@@ -226,7 +223,7 @@ fn check_runtime_override_paths(
 }
 
 fn check_build_provenance(
-    bundle: &dreamvm_code_server::RuntimeBundle,
+    bundle: &dreamvm_core_code::RuntimeBundle,
     build_info: Option<&dreamvm_resources::BuildInfo>,
 ) -> Check {
     let Some(build_info) = build_info else {
@@ -665,8 +662,8 @@ mod tests {
     #[test]
     fn embedded_profile_reports_the_validated_runtime_archives() {
         let bundle = crate::compiled_runtime_bundle(
-            dreamvm_code_server::RuntimeProfile::Elixir,
-            dreamvm_code_server::ApplicationBundle::empty(),
+            dreamvm_core_code::RuntimeProfile::Elixir,
+            dreamvm_core_code::ApplicationBundle::empty(),
         )
         .expect("default test build embeds OTP and Elixir");
 
@@ -699,8 +696,8 @@ mod tests {
 
     #[test]
     fn assembled_provenance_must_match_the_selected_profile() {
-        let bundle = dreamvm_code_server::RuntimeBundle::minimal(
-            dreamvm_code_server::ApplicationBundle::empty(),
+        let bundle = dreamvm_core_code::RuntimeBundle::minimal(
+            dreamvm_core_code::ApplicationBundle::empty(),
         );
         let info = dreamvm_resources::BuildInfo {
             runtime_profile: "minimal".into(),
@@ -741,8 +738,8 @@ mod tests {
     #[test]
     fn assembled_provenance_verifies_the_exact_compiled_archives() {
         let bundle = crate::compiled_runtime_bundle(
-            dreamvm_code_server::RuntimeProfile::Elixir,
-            dreamvm_code_server::ApplicationBundle::empty(),
+            dreamvm_core_code::RuntimeProfile::Elixir,
+            dreamvm_core_code::ApplicationBundle::empty(),
         )
         .expect("default test build embeds OTP and Elixir");
         let otp_sha256 = bundle.otp_archive().unwrap().sha256();

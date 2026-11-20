@@ -157,7 +157,7 @@ pub(crate) struct RuntimeSection {
     pub profile: ManifestRuntimeProfile,
 }
 
-/// Strict manifest spelling for [`dreamvm_code_server::RuntimeProfile`].
+/// Strict manifest spelling for [`dreamvm_core_code::RuntimeProfile`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum ManifestRuntimeProfile {
@@ -170,11 +170,11 @@ pub(crate) enum ManifestRuntimeProfile {
 }
 
 impl ManifestRuntimeProfile {
-    fn runtime_profile(self) -> dreamvm_code_server::RuntimeProfile {
+    fn runtime_profile(self) -> dreamvm_core_code::RuntimeProfile {
         match self {
-            Self::Minimal => dreamvm_code_server::RuntimeProfile::Minimal,
-            Self::Otp => dreamvm_code_server::RuntimeProfile::Otp,
-            Self::Elixir => dreamvm_code_server::RuntimeProfile::Elixir,
+            Self::Minimal => dreamvm_core_code::RuntimeProfile::Minimal,
+            Self::Otp => dreamvm_core_code::RuntimeProfile::Otp,
+            Self::Elixir => dreamvm_core_code::RuntimeProfile::Elixir,
         }
     }
 }
@@ -399,10 +399,6 @@ pub(crate) enum BuildError {
     /// graph.
     #[error("dream.build.toml [[beam_projects]]: {0}")]
     BadProducer(String),
-    /// A generated-project static native artifact could not be produced or
-    /// materialized exactly.
-    #[error("generated AOT artifact assembly: {0}")]
-    AotArtifact(String),
     /// The build environment forces `panic = "abort"`, which breaks the native
     /// panic contract (a Rust panic must unwind to the catch at the call
     /// boundary, not abort the whole VM).
@@ -709,9 +705,7 @@ fn cli_dep_line(profile: ManifestRuntimeProfile) -> String {
         .collect::<Vec<_>>()
         .join(", ");
     format!(
-        "dreamvm-cli = {{ version = \"={}\", path = \".dreamvm/source/dreamvm/crates/dreamvm-cli\", default-features = false, features = [{features}] }}\n\
-         dreamvm-native-code = {{ version = \"={}\", path = \".dreamvm/source/dreamvm/crates/dreamvm-native-code\" }}\n",
-        cli_version(),
+        "dreamvm-cli = {{ version = \"={}\", path = \".dreamvm/source/dreamvm/crates/dreamvm-cli\", default-features = false, features = [{features}] }}\n",
         cli_version(),
     )
 }
@@ -865,7 +859,6 @@ fn materialize_runtime_archives(
         crate_dir,
         profile,
         crate::embedded_otp::embedded_otp_zip(),
-        crate::embedded_otp::embedded_otp_boot_image(),
         crate::embedded_elixir::embedded_elixir_zip(),
     )
 }
@@ -874,7 +867,6 @@ fn materialize_runtime_archives_from(
     crate_dir: &Path,
     profile: ManifestRuntimeProfile,
     otp_archive: Option<&[u8]>,
-    otp_boot_image: Option<&[u8]>,
     elixir_archive: Option<&[u8]>,
 ) -> Result<MaterializedRuntimeArchives, String> {
     let runtime_dir = crate_dir.join(".dreamvm/runtime");
@@ -886,23 +878,15 @@ fn materialize_runtime_archives_from(
     })?;
 
     let otp_path = runtime_dir.join("otp.zip");
-    let otp_boot_image_path = runtime_dir.join("otp.boot-image");
     let elixir_path = runtime_dir.join("elixir.zip");
     let provenance = match profile {
         ManifestRuntimeProfile::Minimal => {
             remove_generated_file(&otp_path)?;
-            remove_generated_file(&otp_boot_image_path)?;
             remove_generated_file(&elixir_path)?;
             MaterializedRuntimeArchives::default()
         }
         ManifestRuntimeProfile::Otp => {
             let otp_sha256 = write_carried_archive(&otp_path, otp_archive, "OTP", "embedded-otp")?;
-            write_carried_archive(
-                &otp_boot_image_path,
-                otp_boot_image,
-                "OTP boot image",
-                "embedded-otp",
-            )?;
             remove_generated_file(&elixir_path)?;
             MaterializedRuntimeArchives {
                 otp_sha256: Some(otp_sha256),
@@ -911,12 +895,6 @@ fn materialize_runtime_archives_from(
         }
         ManifestRuntimeProfile::Elixir => {
             let otp_sha256 = write_carried_archive(&otp_path, otp_archive, "OTP", "embedded-otp")?;
-            write_carried_archive(
-                &otp_boot_image_path,
-                otp_boot_image,
-                "OTP boot image",
-                "embedded-otp",
-            )?;
             let elixir_sha256 =
                 write_carried_archive(&elixir_path, elixir_archive, "Elixir", "embedded-elixir")?;
             MaterializedRuntimeArchives {
@@ -943,9 +921,6 @@ fn materialize_runtime_archives_from(
     ) {
         config.push_str(
             "DREAM_EMBED_OTP_ARCHIVE = { value = \".dreamvm/runtime/otp.zip\", relative = true, force = true }\n",
-        );
-        config.push_str(
-            "DREAM_EMBED_OTP_BOOT_IMAGE = { value = \".dreamvm/runtime/otp.boot-image\", relative = true, force = true }\n",
         );
     }
     if profile == ManifestRuntimeProfile::Elixir {
@@ -1150,7 +1125,7 @@ pub(crate) fn generate_main_rs(
         ManifestRuntimeProfile::Elixir => "Elixir",
     };
     let run_call = format!(
-        "{applications};\n    let bundle = dreamvm_cli::compiled_runtime_bundle(\n        dreamvm_cli::RuntimeProfile::{profile},\n        applications,\n    ).expect(\"generated runtime profile must match compiled archives\");\n    dreamvm_cli::run_with_bundle_and_runtime_identity(bundle, runtime_identity)"
+        "{applications};\n    let bundle = dreamvm_cli::compiled_runtime_bundle(\n        dreamvm_cli::RuntimeProfile::{profile},\n        applications,\n    ).expect(\"generated runtime profile must match compiled archives\");\n    dreamvm_cli::run_with_bundle(bundle)"
     );
     let application_bundle_sha256 = match application_bundle_sha256 {
         Some(digest) => format!("Some({digest:?}.to_string())"),
@@ -1170,13 +1145,8 @@ pub(crate) fn generate_main_rs(
         "//! GENERATED by `dreamvm build` -- do not edit.\n\
          //! Regenerate from dream.build.toml. See docs/reference/rust-sdk/assembly.md.\n\
          \n\
-         mod aot {{\n\
-         \x20   include!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/.dreamvm/aot/catalog.rs\"));\n\
-         }}\n\
-         \n\
          {uses}\n\
          fn main() -> std::process::ExitCode {{\n\
-         \x20   let runtime_identity = aot::runtime_identity();\n\
          \x20   dreamvm_cli::register_build_info(dreamvm_cli::BuildInfo {{\n\
          \x20       runtime_profile: {runtime_profile:?}.to_string(),\n\
          \x20       otp_archive_sha256: {otp_archive_sha256},\n\
@@ -1461,16 +1431,6 @@ fn generate_and_build(
             return Err(EXIT_BUILD_FAILED);
         }
     };
-    // Bundled bytecode runs through the selected interpreter. Materialize an
-    // empty catalog because application modules have no native entries here.
-    if let Err(error) = materialize_static_application_artifacts(
-        crate_dir.path(),
-        effective_manifest.runtime.profile,
-        &runtime_archives,
-    ) {
-        eprintln!("dreamvm build: {error}");
-        return Err(EXIT_BUILD_FAILED);
-    }
     write_file(
         &crate_dir.path().join("build.rs"),
         generate_static_build_rs().as_bytes(),
@@ -1839,139 +1799,6 @@ fn materialize_application_bundle(
     })
 }
 
-fn materialize_static_application_artifacts(
-    crate_dir: &Path,
-    profile: ManifestRuntimeProfile,
-    runtime_archives: &MaterializedRuntimeArchives,
-) -> Result<bool, BuildError> {
-    let artifact_root = crate_dir.join(".dreamvm/aot");
-    std::fs::create_dir_all(&artifact_root).map_err(|error| {
-        BuildError::AotArtifact(format!(
-            "cannot create artifact directory {}: {error}",
-            artifact_root.display()
-        ))
-    })?;
-    let catalog_path = artifact_root.join("catalog.rs");
-    let runtime = static_artifact_runtime_identity(profile, runtime_archives)?;
-    let catalog = generate_static_artifact_catalog(&runtime);
-    write_bytes_if_changed(&catalog_path, catalog.as_bytes()).map_err(|error| {
-        BuildError::AotArtifact(format!(
-            "cannot write static catalog {}: {error}",
-            catalog_path.display()
-        ))
-    })
-}
-
-fn static_artifact_runtime_identity(
-    profile: ManifestRuntimeProfile,
-    archives: &MaterializedRuntimeArchives,
-) -> Result<dreamvm_native_code::RuntimeIdentity, BuildError> {
-    let bif_table = crate::build_bif_table();
-    let mut runtime_archives = std::collections::BTreeMap::new();
-    if let Some(digest) = archives.otp_sha256.as_deref() {
-        runtime_archives.insert("otp".to_owned(), parse_artifact_fingerprint("OTP", digest)?);
-    }
-    if let Some(digest) = archives.elixir_sha256.as_deref() {
-        runtime_archives.insert(
-            "elixir".to_owned(),
-            parse_artifact_fingerprint("Elixir", digest)?,
-        );
-    }
-    let features = generated_runtime_features(profile)
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
-    Ok(dreamvm_native_code::RuntimeIdentity {
-        otp_release: dreamvm_config::pinned_otp_version().to_owned(),
-        runtime_profile: profile.runtime_profile().as_str().to_owned(),
-        runtime_archives,
-        features,
-        capabilities: std::collections::BTreeSet::new(),
-        helper_abi: dreamvm_native_code::helper_abi_fingerprint(),
-        bif_abi: dreamvm_jit_cranelift::static_bif_abi_fingerprint(&bif_table)
-            .map_err(|error| BuildError::AotArtifact(error.to_string()))?,
-    })
-}
-
-fn parse_artifact_fingerprint(
-    label: &str,
-    digest: &str,
-) -> Result<dreamvm_native_code::Fingerprint, BuildError> {
-    if digest.len() != 64 {
-        return Err(BuildError::AotArtifact(format!(
-            "{label} archive digest has {} hexadecimal characters, expected 64",
-            digest.len()
-        )));
-    }
-    let mut bytes = [0_u8; 32];
-    for (index, byte) in bytes.iter_mut().enumerate() {
-        let offset = index * 2;
-        *byte = u8::from_str_radix(&digest[offset..offset + 2], 16).map_err(|_| {
-            BuildError::AotArtifact(format!(
-                "{label} archive digest contains non-hexadecimal bytes"
-            ))
-        })?;
-    }
-    Ok(dreamvm_native_code::Fingerprint::new(bytes))
-}
-
-fn generate_static_artifact_catalog(runtime: &dreamvm_native_code::RuntimeIdentity) -> String {
-    let mut source = String::from("// GENERATED by `dreamvm build`.\n");
-    source.push_str(
-        "#[allow(dead_code)]\n\
-         pub(crate) const DREAM_STATIC_RUNTIME_ARCHIVE: &str = \"catalog.rs\";\n\n\
-         #[allow(dead_code)]\n\
-         pub(crate) fn runtime_identity() -> dreamvm_native_code::RuntimeIdentity {\n\
-         \x20   let runtime_archives = std::collections::BTreeMap::from([\n",
-    );
-    for (name, fingerprint) in &runtime.runtime_archives {
-        source.push_str(&format!(
-            "\x20       ({name:?}.to_owned(), dreamvm_native_code::Fingerprint::new({})),\n",
-            rust_byte_array(fingerprint.as_bytes()),
-        ));
-    }
-    source.push_str("    ]);\n    let features = std::collections::BTreeSet::from([\n");
-    for feature in &runtime.features {
-        source.push_str(&format!("\x20       {feature:?}.to_owned(),\n"));
-    }
-    source.push_str("    ]);\n    let capabilities = std::collections::BTreeSet::from([\n");
-    for capability in &runtime.capabilities {
-        source.push_str(&format!("\x20       {capability:?}.to_owned(),\n"));
-    }
-    source.push_str("    ]);\n");
-    source.push_str(&format!(
-        "    dreamvm_native_code::RuntimeIdentity {{\n\
-         \x20       otp_release: {:?}.to_owned(),\n\
-         \x20       runtime_profile: {:?}.to_owned(),\n\
-         \x20       runtime_archives,\n\
-         \x20       features,\n\
-         \x20       capabilities,\n\
-         \x20       helper_abi: dreamvm_native_code::Fingerprint::new({}),\n\
-         \x20       bif_abi: dreamvm_native_code::Fingerprint::new({}),\n\
-         \x20   }}\n\
-         }}\n",
-        runtime.otp_release,
-        runtime.runtime_profile,
-        rust_byte_array(runtime.helper_abi.as_bytes()),
-        rust_byte_array(runtime.bif_abi.as_bytes()),
-    ));
-    source
-}
-
-fn rust_byte_array(bytes: &[u8; 32]) -> String {
-    use std::fmt::Write as _;
-
-    let mut source = String::from("[");
-    for (index, byte) in bytes.iter().enumerate() {
-        if index != 0 {
-            source.push_str(", ");
-        }
-        let _ = write!(source, "0x{byte:02x}");
-    }
-    source.push(']');
-    source
-}
-
 fn remove_generated_directory(path: &Path) -> Result<(), BuildError> {
     match remove_generated_entry(path) {
         Ok(()) => Ok(()),
@@ -2030,7 +1857,7 @@ fn validate_application_resource(
     let resource_path = root.join("ebin").join(format!("{}.app", application.name));
     let bytes = read_bounded_file(
         &resource_path,
-        dreamvm_code_server::MAX_APP_RESOURCE_BYTES as u64,
+        dreamvm_core_code::MAX_APP_RESOURCE_BYTES as u64,
         ".app resource limit",
     )
     .map_err(|error| {
@@ -3616,7 +3443,6 @@ mod tests {
             temp.path(),
             ManifestRuntimeProfile::Elixir,
             Some(b"exact-otp-archive"),
-            Some(b"exact-otp-boot-image"),
             Some(b"exact-elixir-archive"),
         )
         .unwrap();
@@ -3626,19 +3452,14 @@ mod tests {
             b"exact-otp-archive"
         );
         assert_eq!(
-            std::fs::read(temp.path().join(".dreamvm/runtime/otp.boot-image")).unwrap(),
-            b"exact-otp-boot-image"
-        );
-        assert_eq!(
             std::fs::read(temp.path().join(".dreamvm/runtime/elixir.zip")).unwrap(),
             b"exact-elixir-archive"
         );
         let config = std::fs::read_to_string(temp.path().join(".cargo/config.toml")).unwrap();
         assert!(config.contains("DREAM_EMBED_OTP_ARCHIVE"));
-        assert!(config.contains("DREAM_EMBED_OTP_BOOT_IMAGE"));
         assert!(config.contains("DREAM_EMBED_ELIXIR_ARCHIVE"));
-        assert_eq!(config.matches("relative = true").count(), 3);
-        assert_eq!(config.matches("force = true").count(), 3);
+        assert_eq!(config.matches("relative = true").count(), 2);
+        assert_eq!(config.matches("force = true").count(), 2);
         assert_eq!(
             provenance.otp_sha256.as_deref(),
             Some(sha256_hex(b"exact-otp-archive").as_str())
@@ -3653,43 +3474,25 @@ mod tests {
             ManifestRuntimeProfile::Minimal,
             None,
             None,
-            None,
         )
         .unwrap();
         assert_eq!(minimal, MaterializedRuntimeArchives::default());
         assert!(!temp.path().join(".dreamvm/runtime/otp.zip").exists());
-        assert!(!temp.path().join(".dreamvm/runtime/otp.boot-image").exists());
         assert!(!temp.path().join(".dreamvm/runtime/elixir.zip").exists());
         let config = std::fs::read_to_string(temp.path().join(".cargo/config.toml")).unwrap();
         assert!(!config.contains("DREAM_EMBED_OTP_ARCHIVE"));
-        assert!(!config.contains("DREAM_EMBED_OTP_BOOT_IMAGE"));
         assert!(!config.contains("DREAM_EMBED_ELIXIR_ARCHIVE"));
     }
 
     #[test]
     fn selected_runtime_requires_a_distribution_that_carries_it() {
         let temp = cargo_test_tempdir().expect("tempdir");
-        let error = materialize_runtime_archives_from(
-            temp.path(),
-            ManifestRuntimeProfile::Otp,
-            None,
-            None,
-            None,
-        )
-        .unwrap_err();
+        let error =
+            materialize_runtime_archives_from(temp.path(), ManifestRuntimeProfile::Otp, None, None)
+                .unwrap_err();
 
         assert!(error.contains("selected runtime needs OTP"));
         assert!(error.contains("built without `embedded-otp`"));
-
-        let error = materialize_runtime_archives_from(
-            temp.path(),
-            ManifestRuntimeProfile::Otp,
-            Some(b"exact-otp-archive"),
-            None,
-            None,
-        )
-        .unwrap_err();
-        assert!(error.contains("selected runtime needs OTP boot image"));
     }
 
     /// Exercise the ejected project as an external Cargo consumer. The source
@@ -3715,12 +3518,6 @@ mod tests {
         let runtime_archives =
             materialize_runtime_archives(&generated, ManifestRuntimeProfile::Otp)
                 .expect("carry the distribution OTP archive");
-        materialize_static_application_artifacts(
-            &generated,
-            ManifestRuntimeProfile::Otp,
-            &runtime_archives,
-        )
-        .expect("generate an empty static link plan");
         std::fs::write(generated.join("build.rs"), generate_static_build_rs())
             .expect("generated build script");
         let bundled_dream = generated.join(".dreamvm/source/dreamvm");
@@ -3765,12 +3562,6 @@ mod tests {
         copy_dir(&original_app, &copied_app);
         std::fs::remove_dir_all(&original_app).expect("remove generator-side application");
         let copied_otp = std::fs::read(copied.join(".dreamvm/runtime/otp.zip")).unwrap();
-        let copied_image = std::fs::read(copied.join(".dreamvm/runtime/otp.boot-image")).unwrap();
-        assert_eq!(
-            copied_image,
-            crate::embedded_otp::embedded_otp_boot_image()
-                .expect("distribution carries its paired OTP boot image")
-        );
         assert_eq!(
             runtime_archives.otp_sha256.as_deref(),
             Some(sha256_hex(&copied_otp).as_str()),
@@ -3801,10 +3592,6 @@ mod tests {
             .env(
                 "DREAM_EMBED_OTP_ARCHIVE",
                 copied.join("wrong-ambient-otp.zip"),
-            )
-            .env(
-                "DREAM_EMBED_OTP_BOOT_IMAGE",
-                copied.join("wrong-ambient-otp.boot-image"),
             )
             .output()
             .expect("run cargo check on copied project");
@@ -3860,9 +3647,7 @@ mod tests {
         ));
         // Delegation to the shared entry point closes the generated main.
         assert!(main.contains("RuntimeProfile::Elixir"));
-        assert!(main.contains(
-            "dreamvm_cli::run_with_bundle_and_runtime_identity(bundle, runtime_identity)"
-        ));
+        assert!(main.contains("dreamvm_cli::run_with_bundle(bundle)"));
         assert!(main.contains("runtime_profile: \"elixir\".to_string()"));
     }
 
@@ -3890,7 +3675,7 @@ mod tests {
         assert_eq!(first, second, "host timestamps must not affect the archive");
         let first_sha = sha256_hex(&first);
         let payload =
-            dreamvm_code_server::EmbeddedApplication::from_zip_bytes("probe", "1.0.0", first)
+            dreamvm_core_code::EmbeddedApplication::from_zip_bytes("probe", "1.0.0", first)
                 .unwrap();
         assert_eq!(payload.name(), "probe");
         assert_eq!(payload.version(), "1.0.0");
@@ -3927,58 +3712,6 @@ mod tests {
         );
         assert!(main.contains(&format!("sha256: {changed_sha:?}.to_string()")));
         assert!(main.contains("application_bundle_sha256: Some(\"bundle-sha\".to_string())"));
-    }
-
-    #[test]
-    fn generated_project_materializes_exact_static_artifacts_fail_closed() {
-        let dir = cargo_test_tempdir().unwrap();
-        let generated = dir.path().join("generated");
-        let runtime_archives = MaterializedRuntimeArchives::default();
-
-        let changed = materialize_static_application_artifacts(
-            &generated,
-            ManifestRuntimeProfile::Minimal,
-            &runtime_archives,
-        )
-        .unwrap();
-        assert!(changed);
-
-        let artifact_root = generated.join(".dreamvm/aot");
-        let catalog_path = artifact_root.join("catalog.rs");
-        assert!(catalog_path.is_file());
-        assert!(!artifact_root.join("provenance.bin").exists());
-        assert!(!artifact_root.join("link-plan.txt").exists());
-        assert!(!artifact_root.join("objects").exists());
-        assert!(!artifact_root.join("manifests").exists());
-
-        let catalog = std::fs::read_to_string(&catalog_path).unwrap();
-        assert!(
-            catalog
-                .contains("pub(crate) const DREAM_STATIC_RUNTIME_ARCHIVE: &str = \"catalog.rs\";")
-        );
-        let runtime =
-            static_artifact_runtime_identity(ManifestRuntimeProfile::Minimal, &runtime_archives)
-                .unwrap();
-        assert_eq!(catalog, generate_static_artifact_catalog(&runtime));
-
-        let mtime_before = std::fs::metadata(&catalog_path)
-            .unwrap()
-            .modified()
-            .unwrap();
-
-        let changed_second = materialize_static_application_artifacts(
-            &generated,
-            ManifestRuntimeProfile::Minimal,
-            &runtime_archives,
-        )
-        .unwrap();
-        assert!(!changed_second);
-
-        let mtime_after = std::fs::metadata(&catalog_path)
-            .unwrap()
-            .modified()
-            .unwrap();
-        assert_eq!(mtime_before, mtime_after);
     }
 
     #[test]
@@ -4171,7 +3904,7 @@ mod tests {
         std::fs::create_dir_all(dir.path().join("ebin")).unwrap();
         let oversized = std::fs::File::create(dir.path().join("ebin/huge.beam")).unwrap();
         oversized
-            .set_len(dreamvm_code_server::MAX_APPLICATION_FILE_BYTES + 1)
+            .set_len(dreamvm_core_code::MAX_APPLICATION_FILE_BYTES + 1)
             .unwrap();
         let application = ApplicationSection {
             name: "probe".to_string(),
@@ -4192,7 +3925,7 @@ mod tests {
         std::fs::create_dir_all(dir.path().join("ebin")).unwrap();
         let resource = std::fs::File::create(dir.path().join("ebin/probe.app")).unwrap();
         resource
-            .set_len(dreamvm_code_server::MAX_APP_RESOURCE_BYTES as u64 + 1)
+            .set_len(dreamvm_core_code::MAX_APP_RESOURCE_BYTES as u64 + 1)
             .unwrap();
         let application = ApplicationSection {
             name: "probe".to_string(),

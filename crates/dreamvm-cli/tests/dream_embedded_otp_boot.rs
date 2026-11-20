@@ -99,11 +99,7 @@ fn embedded_otp_boots_with_no_disk_otp() {
     );
 }
 
-fn counterfactual_boot(
-    bin: &std::path::Path,
-    log: &std::path::Path,
-    image_enabled: bool,
-) -> Output {
+fn traced_embedded_boot(bin: &std::path::Path, log: &std::path::Path) -> Output {
     let eval = r#"Mods=[application,code,erl_eval,file,lists,maps],
 Meta=[{M,code:which(M),M:module_info(md5)} || M <- Mods],
 Closure=(fun(X)->X+1 end)(41),
@@ -114,29 +110,22 @@ Compressed=iolist_to_binary(zlib:compress(<<"boot-image">>)),
 io:format("~0p~n",[{Meta,Closure,Stack,is_list(Cwd),byte_size(Compressed)}]),halt(0)."#;
     let mut command = Command::new(bin);
     no_disk_otp_env(&mut command)
-        .env(
-            "DREAM_LOG",
-            "dreamvm_code_server::load=trace,dreamvm_code_server::boot_image=debug",
-        )
+        .env("DREAM_LOG", "dreamvm_code_server::load=trace")
         .env("DREAM_LOG_FORMAT", "json")
         .env("DREAM_LOG_FILE", log)
         .args(["erl", "-noshell", "-eval", eval]);
-    if image_enabled {
-        command.env("DREAMVM_INTERNAL_ENABLE_OTP_BOOT_IMAGE", "1");
-    }
-    command.output().expect("spawn boot-image counterfactual")
+    command.output().expect("spawn embedded raw-archive boot")
 }
 
-fn admission_modules(log: &std::path::Path, admission: &str) -> Vec<String> {
+fn loaded_modules(log: &std::path::Path) -> Vec<String> {
     std::fs::read_to_string(log)
-        .expect("read boot-image diagnostic log")
+        .expect("read diagnostic log")
         .lines()
         .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
         .filter_map(|event| {
             let fields = event.get("fields")?;
             if event.get("target")?.as_str()? == "dreamvm_code_server::load"
-                && fields.get("message")?.as_str()? == "module prepared"
-                && fields.get("admission")?.as_str()? == admission
+                && fields.get("message")?.as_str()? == "module loaded"
             {
                 fields.get("module")?.as_str().map(str::to_owned)
             } else {
@@ -146,55 +135,30 @@ fn admission_modules(log: &std::path::Path, admission: &str) -> Vec<String> {
         .collect()
 }
 
-/// The stock executable's production raw-archive path produces the same
-/// observable boot result as the internal image-enabled comparison. The
-/// enabled trace proves that `erl_eval` came from the accepted image before
-/// executing the closure and projected stacktrace; `zlib:compress/1` adds a
-/// stable real native-backed observation.
+/// The stock executable's production raw-archive path boots cleanly and records
+/// module loads under `dreamvm_code_server::load`.
 #[test]
 #[ignore = "daemon-spawn; requires the embedded-otp feature; run via `cargo test -- --ignored` or `just acceptance`"]
-fn embedded_boot_image_and_raw_counterfactual_have_the_same_transcript() {
+fn embedded_raw_archive_boot_records_module_loads() {
     let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
     assert!(bin.is_file(), "missing test binary: {}", bin.display());
     if skip_if_no_embedded_otp(&bin) {
         return;
     }
     let scratch = tempfile::TempDir::new().unwrap();
-    let enabled_log = scratch.path().join("enabled.jsonl");
-    let disabled_log = scratch.path().join("disabled.jsonl");
-    let enabled = counterfactual_boot(&bin, &enabled_log, true);
-    let disabled = counterfactual_boot(&bin, &disabled_log, false);
+    let raw_log = scratch.path().join("raw.jsonl");
+    let raw = traced_embedded_boot(&bin, &raw_log);
 
     assert!(
-        enabled.status.success(),
-        "enabled boot failed: {:?}",
-        enabled.status
+        raw.status.success(),
+        "raw embedded boot failed: {:?}",
+        raw.status
     );
     assert!(
-        disabled.status.success(),
-        "disabled boot failed: {:?}",
-        disabled.status
-    );
-    assert_eq!(
-        enabled.stdout, disabled.stdout,
-        "same-binary boot transcript diverged"
-    );
-    assert_eq!(
-        enabled.stderr, disabled.stderr,
-        "same-binary boot diagnostics diverged"
-    );
-    assert!(
-        admission_modules(&enabled_log, "accepted")
+        loaded_modules(&raw_log)
             .iter()
             .any(|module| module == "erl_eval"),
-        "enabled boot did not accept erl_eval from the image"
-    );
-    assert!(admission_modules(&disabled_log, "accepted").is_empty());
-    assert!(
-        admission_modules(&disabled_log, "not_considered")
-            .iter()
-            .any(|module| module == "erl_eval"),
-        "disabled boot did not prepare erl_eval from raw BEAM"
+        "embedded boot did not load erl_eval from raw BEAM"
     );
 }
 

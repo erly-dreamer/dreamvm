@@ -1,4 +1,5 @@
 //! Testable support for the `dreamvm-cli` build script's runtime archives.
+#![allow(dead_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;

@@ -1,7 +1,7 @@
 //! Format command results through the VM's real OTP pretty printer.
 
-use dreamvm::Vm;
-use dreamvm_code_server::{CodePath, CodePathSources};
+use dreamvm::{CoreExecOutcome, Vm};
+use dreamvm_core_code::{CodePath, CodePathSources, EmbeddedArchive};
 use erly_etf::Term;
 
 /// Run `io_lib:format("~p~n", [Result])` after the user entry returns, taking a
@@ -13,7 +13,7 @@ use erly_etf::Term;
 pub(crate) fn pretty_format_result(
     vm: &mut Vm,
     result: &Term,
-    embedded_otp: Option<&dreamvm_code_server::EmbeddedArchive>,
+    embedded_otp: Option<&EmbeddedArchive>,
 ) -> Option<String> {
     if embedded_otp.is_some()
         && let Some(fast) = try_format_trivial_otp_pretty(result)
@@ -26,16 +26,17 @@ pub(crate) fn pretty_format_result(
 fn pretty_format_result_via_io_lib(
     vm: &mut Vm,
     result: &Term,
-    embedded_otp: Option<&dreamvm_code_server::EmbeddedArchive>,
+    embedded_otp: Option<&EmbeddedArchive>,
 ) -> Option<String> {
-    let embedded = embedded_otp?.clone();
-    let mut code_path = CodePath::from_sources(&CodePathSources::default());
-    code_path.set_path(embedded.lib_ebin_dirs());
-    code_path.add_embedded_archive(embedded);
-    let io_lib = erly_symbols::Atom::known("io_lib");
-    let io_lib_bytes = code_path.resolve_module(&io_lib).ok().flatten()?.bytes;
-    vm.configure_code_path(code_path);
-    vm.load_bytes(&io_lib_bytes).ok()?;
+    if vm.check_module_export("io_lib", "format", 2).is_err() {
+        let embedded = embedded_otp?.clone();
+        let mut code_path = CodePath::from_sources(&CodePathSources::default());
+        code_path.set_path(embedded.lib_ebin_dirs());
+        code_path.add_embedded_archive(embedded);
+        vm.configure_code_path(code_path);
+        vm.ensure_kernel_io().ok()?;
+        vm.check_module_export("io_lib", "format", 2).ok()?;
+    }
     let args = [
         Term::List {
             elements: "~p~n".bytes().map(Term::SmallInteger).collect(),
@@ -46,8 +47,10 @@ fn pretty_format_result_via_io_lib(
             tail: Box::new(Term::Nil),
         },
     ];
-    let rendered = vm.run_scheduled_etf("io_lib", "format", &args).ok()?;
-    let rendered = dreamvm_etf::owned_to_etf(rendered).ok()?;
+    let CoreExecOutcome::Value(rendered) = vm.run_scheduled_etf("io_lib", "format", &args).ok()?
+    else {
+        return None;
+    };
     flatten_chardata(&rendered)
 }
 

@@ -62,8 +62,6 @@
 
 use std::path::{Path, PathBuf};
 
-#[path = "boot_image_producer.rs"]
-mod boot_image_producer;
 #[path = "build_support.rs"]
 mod build_support;
 
@@ -73,7 +71,6 @@ fn main() {
     // Re-run when this script, the pins, or the license dirs change.
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=build_support.rs");
-    println!("cargo:rerun-if-changed=boot_image_producer.rs");
     println!("cargo:rerun-if-changed=../../mise.toml");
     println!("cargo:rerun-if-changed=../../licenses/otp");
     println!("cargo:rerun-if-changed=../../licenses/elixir");
@@ -134,8 +131,6 @@ const OTP: EmbedConfig = EmbedConfig {
     kind: "embedded-otp",
 };
 
-const OTP_BOOT_IMAGE_NAME: &str = "embedded_boot_image.bin";
-
 const ELIXIR: EmbedConfig = EmbedConfig {
     zip_name: "embedded_elixir.zip",
     stamp_name: "embedded_elixir.stamp",
@@ -146,14 +141,12 @@ const ELIXIR: EmbedConfig = EmbedConfig {
 /// Pack the OTP tree when `embedded-otp` is on, else write a placeholder.
 fn embed_otp() {
     println!("cargo:rerun-if-env-changed=DREAM_EMBED_OTP_ARCHIVE");
-    println!("cargo:rerun-if-env-changed=DREAM_EMBED_OTP_BOOT_IMAGE");
     println!("cargo:rerun-if-env-changed=DREAM_EMBED_OTP_ZIP_POLICY");
     println!("cargo:rerun-if-env-changed=DREAM_OTP_ROOT");
     println!("cargo:rerun-if-env-changed=DREAM_EMBED_OTP_ROOT");
 
     if std::env::var_os("CARGO_FEATURE_EMBEDDED_OTP").is_none() {
         write_placeholder(&OTP);
-        write_otp_boot_image_placeholder();
         return;
     }
 
@@ -165,7 +158,6 @@ fn embed_otp() {
 
     if let Some(path) = configured_archive("DREAM_EMBED_OTP_ARCHIVE") {
         install_archive(&OTP, &path, requested_policy);
-        finalize_embedded_otp_boot_image();
         return;
     }
 
@@ -202,52 +194,6 @@ fn embed_otp() {
     }
 
     write_embed(&OTP, &root, &version, policy);
-    finalize_embedded_otp_boot_image();
-}
-
-/// Install or generate the sibling image only after the exact ZIP is finalized.
-fn finalize_embedded_otp_boot_image() {
-    let out_dir = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR set by cargo"));
-    let archive_path = out_dir.join(OTP.zip_name);
-    let archive = std::fs::read(&archive_path)
-        .unwrap_or_else(|error| panic!("read finalized {}: {error}", archive_path.display()));
-    let image = if let Some(path) = configured_archive("DREAM_EMBED_OTP_BOOT_IMAGE") {
-        println!("cargo:rerun-if-changed={}", path.display());
-        let bytes = std::fs::read(&path).unwrap_or_else(|error| {
-            panic!(
-                "dreamvm-cli: cannot read configured OTP boot image {}: {error}",
-                path.display()
-            )
-        });
-        boot_image_producer::verify_otp_boot_image(&archive, &bytes).unwrap_or_else(|error| {
-            panic!(
-                "dreamvm-cli: configured OTP boot image {} does not match {}: {error}",
-                path.display(),
-                archive_path.display()
-            )
-        });
-        bytes
-    } else {
-        let bifs = dreamvm::build_bif_table();
-        boot_image_producer::produce_otp_boot_image(&archive, &bifs).unwrap_or_else(|error| {
-            panic!("dreamvm-cli: failed to produce OTP boot image: {error}")
-        })
-    };
-    let module_count = build_support::select_otp_boot_image_source(&archive)
-        .unwrap_or_else(|error| {
-            panic!("dreamvm-cli: failed to count OTP boot image modules: {error}")
-        })
-        .modules
-        .len();
-    println!("cargo:rustc-env=DREAM_EMBED_OTP_BOOT_IMAGE_MODULES={module_count}");
-    let image_path = out_dir.join(OTP_BOOT_IMAGE_NAME);
-    write_if_changed(&image_path, &image);
-    emit_size_note("embedded-boot-image", &image_path);
-}
-
-fn write_otp_boot_image_placeholder() {
-    let out_dir = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR set by cargo"));
-    write_if_changed(&out_dir.join(OTP_BOOT_IMAGE_NAME), &[]);
 }
 
 /// Pack the Elixir stdlib when `embedded-elixir` is on, else write a
@@ -657,7 +603,7 @@ fn pinned_tool_version(key: &str) -> Option<String> {
 fn build_script_hash() -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    for name in ["build.rs", "build_support.rs", "boot_image_producer.rs"] {
+    for name in ["build.rs", "build_support.rs"] {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(name);
         std::fs::read(&path).unwrap_or_default().hash(&mut hasher);
     }

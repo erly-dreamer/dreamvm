@@ -50,7 +50,7 @@ fn dream_beamfile_module_md5_matches_pinned_otp() {
     let script = dir.join("probe.escript");
     std::fs::write(&script, PROBE).expect("write module md5 BEAM probe");
     let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../dreamvm-interp/tests/fixtures/runtime_intercept_reductions.beam");
+        .join("../dreamvm-test-fixtures/fixtures/factorial.beam");
     let fixture = fixture.to_str().expect("fixture path is UTF-8");
 
     let otp = run_otp_escript(&otp_root, &script, &[fixture]);

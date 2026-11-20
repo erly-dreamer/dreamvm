@@ -731,9 +731,11 @@ impl CoreVm {
         {
             let mut cp = self.code_path.write().unwrap_or_else(|e| e.into_inner());
             for dir in dirs {
-                let dir_str = dir.to_string_lossy().into_owned();
-                cp.add_pathz(dir);
-                self.shared_cs.add_dynamic_code_path(dir_str, false);
+                if !cp.get_path().iter().any(|p| p == &dir) {
+                    let dir_str = dir.to_string_lossy().into_owned();
+                    cp.add_pathz(dir);
+                    self.shared_cs.add_dynamic_code_path(dir_str, false);
+                }
             }
         }
 
@@ -1144,18 +1146,15 @@ fn install_code_path_hooks(cs: &mut CodeServer, code_path: &Arc<RwLock<CodePath>
         }
         // 2. Fall back to full `CodePath::resolve_module` (including `.ez` and primary archives).
         let atom = Atom::from_utf8(mod_name.as_bytes()).ok()?;
-        cp.resolve_module(&atom)
-            .ok()
-            .flatten()
-            .map(|resolved| {
-                tracing::trace!(
-                    target: "dreamvm_code_server::load",
-                    module = %mod_name,
-                    admission = "not_considered",
-                    "module prepared"
-                );
-                resolved.bytes
-            })
+        cp.resolve_module(&atom).ok().flatten().map(|resolved| {
+            tracing::trace!(
+                target: "dreamvm_code_server::load",
+                module = %mod_name,
+                admission = "not_considered",
+                "module prepared"
+            );
+            resolved.bytes
+        })
     }));
 
     let cp_read = Arc::clone(code_path);

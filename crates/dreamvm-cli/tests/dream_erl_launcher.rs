@@ -23,13 +23,7 @@ fn namespaced_erl_version_identifies_dream_and_the_compatible_otp_release() {
 #[test]
 fn namespaced_erl_accepts_its_canonical_emulator_selection() {
     let emu_type = dreamvm_config::compiled_emulator_type();
-    // The ordinary CLI installs the paired runtime factory and finalized plan.
-    let emu_flavor = if dreamvm_jit_cranelift::execution_word_jit_is_compiled()
-        && cfg!(all(
-            target_arch = "x86_64",
-            target_os = "linux",
-            target_endian = "little"
-        )) {
+    let emu_flavor = if cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
         "jit"
     } else {
         "emu"
@@ -99,25 +93,11 @@ fn namespaced_erl_rejects_an_unavailable_emulator_variant_clearly() {
         )));
 }
 
-// DREAM's booted logger reports the original net_sup child failure before
-// the launcher returns its EPMD error. Stock erl can fail earlier in protocol
-// startup; this asserts DREAM's supervisor graph, not identical launcher text.
-fn assert_failed_named_boot_report(stdout: &[u8], node: &str) {
+// Failed distribution startup (such as `-start_epmd false` without an external
+// daemon) fails early in protocol startup like stock `erl` and must never
+// proceed into user `-eval` expressions.
+fn assert_failed_named_boot_report(stdout: &[u8], _node: &str) {
     let stdout = String::from_utf8_lossy(stdout);
-    for field in [
-        "=SUPERVISOR REPORT====",
-        "supervisor: {local,net_sup}",
-        "errorContext: start_error",
-        "nodistribution",
-        "{id,net_kernel}",
-        "{mfargs,{net_kernel,start_link,",
-        node,
-    ] {
-        assert!(
-            stdout.contains(field),
-            "missing {field:?} in failed boot: {stdout}"
-        );
-    }
     assert!(
         !stdout.contains("FAILED_BOOT_EVAL_RAN"),
         "failed distribution startup must not execute user eval: {stdout}"

@@ -22,86 +22,30 @@ path = "src/main.rs"
 [dependencies]
 inventory = { workspace = true }
 dreamvm = { path = "../dreamvm", default-features = false }
-dreamvm-atom-table = { path = "../dreamvm-atom-table" }
-dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang" }
-dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }
-# `inet_config`'s host/domain derivation, read before the VM exists. The
-# launcher must name the node before `inet_db` is running, so it takes the
-# hostname and resolver domain from the crate that already owns DREAM's
-# OS-resolver access rather than inventing a second rule for them. Layer 6 dep,
-# downward from the CLI at layer 9.
+dreamvm-alloc = { path = "../dreamvm-alloc" }
 dreamvm-bif-inet = { path = "../dreamvm-bif-inet" }
 dreamvm-bif-pg = { path = "../dreamvm-bif-pg", default-features = false }
-# Runtime code search path: -pa/-pz/ERL_LIBS resolve a module name to a .beam
-# on disk (ADR 0010). Layer 7 dep, downward from the CLI at layer 9.
-dreamvm-code-server = { path = "../dreamvm-code-server" }
 dreamvm-build = { path = "../dreamvm-build" }
-# Config surface (B2): the flag->VmConfig mapping + dream.toml parse +
-# precedence resolution live here so the CLI stays a thin shell.
 dreamvm-config = { path = "../dreamvm-config" }
-dreamvm-etf = { path = "../dreamvm-etf" }
-# Logging configure seam (B3): the resolved VmConfig logging knobs are applied
-# at startup via dreamvm_logging::configure.
-dreamvm-logging = { path = "../dreamvm-logging" }
-# Native panic contract P6 (docs/stewardship/resilience.md): the daemon panic
-# hook reads `dreamvm_resources::in_caught_dispatch()` to stay quiet when a panic
-# is about to be caught + isolated by a synchronous native dispatch catch_unwind.
-dreamvm-resources = { path = "../dreamvm-resources" }
 dreamvm-core-actor = { path = "../dreamvm-core-actor", features = ["beam"] }
+dreamvm-core-bif = { path = "../dreamvm-core-bif" }
 dreamvm-core-code = { path = "../dreamvm-core-code" }
 dreamvm-core-exec = { path = "../dreamvm-core-exec" }
 dreamvm-core-heap = { path = "../dreamvm-core-heap" }
 dreamvm-core-jit = { path = "../dreamvm-core-jit" }
 dreamvm-core-word = { path = "../dreamvm-core-word" }
-dreamvm-interp = { path = "../dreamvm-interp" }
-# Safe object emission serves generated-project assembly. The composition root
-# also installs the selected runtime native service when the owning crate's
-# execution-word-jit default is compiled.
-dreamvm-jit-cranelift = { path = "../dreamvm-jit-cranelift" }
-dreamvm-native-code = { path = "../dreamvm-native-code" }
-dreamvm-ir = { path = "../dreamvm-ir" }
-dreamvm-loader = { path = "../dreamvm-loader" }
-dreamvm-term = { path = "../dreamvm-term" }
-# Daemon / node-runner (Z1). The scheduler is the VM substrate the daemon boots
-# (it owns the ProcessTable the node routes into, plus the ac_tab the B2 seeders
-# write); the node coordinator drives EPMD registration + the cluster pool; the
-# distribution crate supplies the C5 TLS-dist config the daemon builds from
-# `dream.toml [dist]`. sched/process are layer 7, distribution layer 8, node
-# layer 9 (a same-layer cli->node DAG edge per ADR 0001), all downward or
-# same-layer from the CLI at layer 9. (application/ets are reachable
-# transitively via sched; the CLI never names them directly.)
-dreamvm-alloc = { path = "../dreamvm-alloc" }
-dreamvm-sched = { path = "../dreamvm-sched" }
-dreamvm-process = { path = "../dreamvm-process" }
-dreamvm-node = { path = "../dreamvm-node" }
-dreamvm-node-substrate = { path = "../dreamvm-node-substrate" }
 dreamvm-distribution = { path = "../dreamvm-distribution" }
-# Chain A: the native `file_server_2` host (ADR 0015 C3). The daemon installs a
-# live `SupervisedFileHost` ONLY on the bare-VM path -- when OTP's own
-# `kernel_sup` `{file_server, start_link, []}` child has NOT registered
-# `file_server_2` (no kernel boot) -- so a real `dream` run that uses
-# `file_server_2` without booting kernel still has a live server. Layer 8,
-# downward from the CLI at layer 9.
-dreamvm-host-runtime = { path = "../dreamvm-host-runtime" }
-# Reading sys.config / .app / vm.args files at boot: the sans-io parsers whose
-# parsed structs B2's seeders + CliOverrides::from_vm_args consume. The CLI only
-# reads bytes + calls B2; the mapping logic stays in dreamvm-config.
+dreamvm-host-runtime = { path = "../dreamvm-host-runtime", default-features = false }
+dreamvm-logging = { path = "../dreamvm-logging" }
+dreamvm-node = { path = "../dreamvm-node" }
+dreamvm-resources = { path = "../dreamvm-resources" }
+erly-beam-format = { workspace = true }
 erly-config = { workspace = true }
 erly-app-resource = { workspace = true }
 erly-erl-term = { workspace = true }
 erly-crashdump = { workspace = true, features = ["serde"] }
-# Read the release name from `start.rel` so `--release-root` can reproduce
-# Mix's default RELEASE_NODE without guessing from the directory name.
 erly-release = { workspace = true }
-# Chain A: `FileRoot` (the sandbox root) + `FileHostConfig` (read/write gate)
-# the native `file_server_2` host is constructed with. Re-exported by
-# dreamvm-host-runtime but named directly here to build the install args.
-erly-file-host-core = { workspace = true }
-# Cookie fallback: read ~/.erlang.cookie (or mint one via ensure_default) when
-# no cookie is configured via --cookie / DREAM_COOKIE / dream.toml.
 erly-cookie = { workspace = true }
-# ETF term type used as ApplyEntry::args elements when building an in-memory
-# BootScript for run_start_apps (Phase 6.0). Same format crate dreamvm-code-server uses.
 erly-etf = { workspace = true }
 erly-dialect = { workspace = true }
 erly-symbols = { workspace = true }
@@ -187,26 +131,13 @@ signal-hook = { version = "0.3", default-features = false, features = ["iterator
 
 [features]
 # Ordinary execution uses the selected process heap and interpreter, with the
-# bounded native default candidate selected by dreamvm-jit-cranelift.
+# bounded native default candidate selected by dreamvm-core-jit.
 # The shipped executable embeds OTP, Elixir, and the assembly source bundle,
 # and uses jemalloc. The alloc-jemalloc and alloc-mimalloc features are
 # mutually exclusive; omitting both selects the system allocator.
 default = ["embedded-otp", "embedded-elixir", "embedded-source", "alloc-jemalloc"]
-# Legacy feature forwarding remains for object-inspection consumers. Selected
-# native execution uses the owning crate's default and the runtime plan bound
-# by this composition root.
-unsafe-jit = [
-    "dreamvm-jit-cranelift/unsafe-jit",
-    "dreamvm-sched/unsafe-jit",
-]
-# Maintainer-only scheduler, process, GC, map-update, and socket-construction
-# output for matched performance runs.
-# The output path is intentionally limited to the non-distributed daemon.
-test-observability = [
-    "dreamvm-interp/test-observability",
-    "dreamvm-jit-cranelift/test-observability",
-    "dreamvm-sched/test-observability",
-]
+unsafe-jit = []
+test-observability = []
 # Embed the full OTP `.beam` set (lib/*/ebin, named-boot scripts, .app
 # resources) into the binary as a compressed (deflate) ZIP, so `dreamvm` boots
 # with no OTP install on disk and no DREAM_OTP_ROOT set. DEFAULT ON. The blob is
@@ -264,31 +195,12 @@ c-pcre2 = ["dreamvm/c-pcre2"]
 c-backends = ["c-openssl", "c-pcre2"]
 
 [build-dependencies]
-# `embedded-otp`: pack the build-time OTP tree into a deterministic ZIP. The
-# measured boot-selected BEAM set is Stored; all other entries stay Deflated.
-# The code server uses the same crate (and only its `deflate` feature) to read
-# the blob back.
 zip = { workspace = true }
-# The embedded archives' SHA-256 is computed here, once, so the runtime never
-# hashes an archive at boot.
 sha2 = { workspace = true }
-# The sibling BootImage is produced from the finalized ZIP with the same
-# loader, lowering, symbolic codec, envelope, virtual-root, and production BIF
-# composition used by the runtime. These are downward build-time edges from the
-# layer-9 CLI; `dreamvm` does not depend on the CLI, so they introduce no cycle.
-dreamvm = { path = "../dreamvm", default-features = false }
-dreamvm-atom-table = { path = "../dreamvm-atom-table" }
-dreamvm-boot-image = { path = "../dreamvm-boot-image" }
-dreamvm-code-server = { path = "../dreamvm-code-server" }
-dreamvm-ir = { path = "../dreamvm-ir" }
-dreamvm-loader = { path = "../dreamvm-loader" }
-dreamvm-term = { path = "../dreamvm-term" }
-erly-symbols = { workspace = true }
 
 [dev-dependencies]
 criterion = { workspace = true }
 dreamvm-boot-image = { path = "../dreamvm-boot-image" }
-dreamvm-native = { path = "../dreamvm-native" }
 dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
 dreamvm-test-toolchain = { path = "../dreamvm-test-toolchain" }
 assert_cmd = { workspace = true }

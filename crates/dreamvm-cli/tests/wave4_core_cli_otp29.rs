@@ -1,8 +1,7 @@
 #![forbid(unsafe_code)]
 
 //! End-to-end differential verification for `dreamvm-cli` over `CoreVm` (`dreamvm-core-*`)
-//! across both the bytecode interpreter (`DREAMVM_ENGINE=core-interp`) and Cranelift W^X JIT
-//! (`DREAMVM_ENGINE=core-jit`) against stock OTP 29.0.5 and Elixir 1.20.3.
+//! against stock OTP 29.0.5 and Elixir 1.20.3.
 
 mod support;
 
@@ -108,16 +107,13 @@ fn wave4_cli_run_executes_compiled_beam_on_core_interp() {
     assert_eq!(otp_run.code(), 0, "OTP failed: {}", otp_run.stderr);
 
     let mut dream_cmd = Command::new(dream_bin());
-    dream_cmd
-        .env("DREAMVM_ENGINE", "core-interp")
-        .env("DREAM_OTP_ROOT", otp_dir)
-        .args([
-            "run",
-            &beam_path.to_string_lossy(),
-            "wave4_probe:compute/2",
-            "12",
-            "[3,5,7]",
-        ]);
+    dream_cmd.env("DREAM_OTP_ROOT", otp_dir).args([
+        "run",
+        &beam_path.to_string_lossy(),
+        "wave4_probe:compute/2",
+        "12",
+        "[3,5,7]",
+    ]);
     let dream_run = run_cmd(dream_cmd, 20);
     assert_eq!(
         dream_run.code(),
@@ -147,23 +143,20 @@ fn wave4_cli_run_executes_compiled_beam_on_core_jit() {
     assert_eq!(otp_run.code(), 0, "OTP failed: {}", otp_run.stderr);
 
     let mut dream_cmd = Command::new(dream_bin());
-    dream_cmd
-        .env("DREAMVM_ENGINE", "core-jit")
-        .env("DREAM_OTP_ROOT", otp_dir)
-        .args([
-            "run",
-            "wave4_probe",
-            "wave4_probe:compute/2",
-            "12",
-            "[3,5,7]",
-            "--pa",
-            &dir.to_string_lossy(),
-        ]);
-    let dream_run = run_cmd(dream_cmd, 25);
+    dream_cmd.env("DREAM_OTP_ROOT", otp_dir).args([
+        "run",
+        "wave4_probe",
+        "wave4_probe:compute/2",
+        "12",
+        "[3,5,7]",
+        "--pa",
+        &dir.to_string_lossy(),
+    ]);
+    let dream_run = run_cmd(dream_cmd, 20);
     assert_eq!(
         dream_run.code(),
         0,
-        "dreamvm run (core-jit) failed: {}",
+        "dreamvm run failed: {}",
         dream_run.stderr
     );
     assert_eq!(dream_run.stdout, otp_run.stdout);
@@ -179,21 +172,22 @@ fn wave4_cli_erl_noshell_eval_matches_otp29_on_core_interp() {
     let otp_run = run_cmd(otp_cmd, 15);
     assert_eq!(otp_run.code(), 0, "OTP erl failed: {}", otp_run.stderr);
 
-    for engine in ["core-interp", "core-jit"] {
-        let mut dream_cmd = Command::new(dream_bin());
-        dream_cmd
-            .env("DREAMVM_ENGINE", engine)
-            .env("DREAM_OTP_ROOT", otp_dir)
-            .args(["erl", "--", "-noshell", "-eval", ERL_EVAL_PROBE]);
-        let dream_run = run_cmd(dream_cmd, 20);
-        assert_eq!(
-            dream_run.code(),
-            0,
-            "dreamvm erl ({engine}) failed: {}",
-            dream_run.stderr
-        );
-        assert_eq!(dream_run.stdout, otp_run.stdout, "engine={engine}");
-    }
+    let mut dream_cmd = Command::new(dream_bin());
+    dream_cmd.env("DREAM_OTP_ROOT", otp_dir).args([
+        "erl",
+        "--",
+        "-noshell",
+        "-eval",
+        ERL_EVAL_PROBE,
+    ]);
+    let dream_run = run_cmd(dream_cmd, 20);
+    assert_eq!(
+        dream_run.code(),
+        0,
+        "dreamvm erl failed: {}",
+        dream_run.stderr
+    );
+    assert_eq!(dream_run.stdout, otp_run.stdout);
 }
 
 #[test]
@@ -223,31 +217,28 @@ fn wave4_cli_erl_noshell_eval_and_s_flag_match_otp29_on_core_jit() {
     assert_eq!(otp_run.code(), 0, "OTP erl -s failed: {}", otp_run.stderr);
 
     let mut dream_cmd = Command::new(dream_bin());
-    dream_cmd
-        .env("DREAMVM_ENGINE", "core-jit")
-        .env("DREAM_OTP_ROOT", otp_dir)
-        .args([
-            "erl",
-            "--",
-            "-noshell",
-            "-pa",
-            &dir.to_string_lossy(),
-            "-eval",
-            "io:format(\"pre=1~n\").",
-            "-s",
-            "wave4_probe",
-            "cli_entry",
-            "alpha",
-            "beta",
-            "-extra",
-            "--flag",
-            "plain_val",
-        ]);
-    let dream_run = run_cmd(dream_cmd, 25);
+    dream_cmd.env("DREAM_OTP_ROOT", otp_dir).args([
+        "erl",
+        "--",
+        "-noshell",
+        "-pa",
+        &dir.to_string_lossy(),
+        "-eval",
+        "io:format(\"pre=1~n\").",
+        "-s",
+        "wave4_probe",
+        "cli_entry",
+        "alpha",
+        "beta",
+        "-extra",
+        "--flag",
+        "plain_val",
+    ]);
+    let dream_run = run_cmd(dream_cmd, 20);
     assert_eq!(
         dream_run.code(),
         0,
-        "dreamvm erl (core-jit) failed: {}",
+        "dreamvm erl failed: {}",
         dream_run.stderr
     );
     assert_eq!(dream_run.stdout, otp_run.stdout);
@@ -275,15 +266,14 @@ fn wave4_cli_elixir_boots_and_compiles_defmodule_on_core_interp() {
     let mut dream_cmd = Command::new(dream_bin());
     dream_cmd
         .env("PATH", &path_env)
-        .env("DREAMVM_ENGINE", "core-interp")
         .env("DREAM_OTP_ROOT", otp_dir)
         .env("DREAM_ELIXIR_ROOT", &ex_dir)
         .args(["elixir", "-e", ELIXIR_EXPR_PROBE, "--", "arg1", "arg2"]);
-    let dream_run = run_cmd(dream_cmd, 25);
+    let dream_run = run_cmd(dream_cmd, 20);
     assert_eq!(
         dream_run.code(),
         0,
-        "dreamvm elixir (core-interp) failed:\nstdout: {}\nstderr: {}",
+        "dreamvm elixir failed:\nstdout: {}\nstderr: {}",
         dream_run.stdout,
         dream_run.stderr
     );
@@ -317,17 +307,16 @@ fn wave4_cli_elixir_script_executes_on_core_jit() {
     let mut dream_cmd = Command::new(dream_bin());
     dream_cmd
         .env("PATH", &path_env)
-        .env("DREAMVM_ENGINE", "core-jit")
         .env("DREAM_OTP_ROOT", otp_dir)
         .env("DREAM_ELIXIR_ROOT", &ex_dir)
         .arg("elixir")
         .arg(&script_path)
         .args(["jit_a", "jit_b"]);
-    let dream_run = run_cmd(dream_cmd, 30);
+    let dream_run = run_cmd(dream_cmd, 20);
     assert_eq!(
         dream_run.code(),
         0,
-        "dreamvm elixir (core-jit) failed:\nstdout: {}\nstderr: {}",
+        "dreamvm elixir failed:\nstdout: {}\nstderr: {}",
         dream_run.stdout,
         dream_run.stderr
     );

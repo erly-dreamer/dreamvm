@@ -155,7 +155,7 @@ fn discover_application(
     let resource_path = app_resources[0].path();
     let bytes = read_bounded_file(
         &resource_path,
-        dreamvm_code_server::MAX_APP_RESOURCE_BYTES as u64,
+        dreamvm_core_code::MAX_APP_RESOURCE_BYTES as u64,
         ".app resource limit",
     )
     .map_err(|error| {

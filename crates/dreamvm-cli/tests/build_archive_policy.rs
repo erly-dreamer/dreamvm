@@ -2,8 +2,6 @@
 
 #![allow(missing_docs)]
 
-#[path = "../boot_image_producer.rs"]
-mod boot_image_producer;
 #[path = "../build_support.rs"]
 mod build_support;
 
@@ -293,14 +291,14 @@ fn hybrid_stores_exact_script_primload_set_and_preserves_every_byte_and_order() 
         hybrid_entries.len() as u64
     );
 
-    let bundle = dreamvm_code_server::RuntimeBundle::otp(
+    let bundle = dreamvm_core_code::RuntimeBundle::otp(
         hybrid,
-        dreamvm_code_server::ApplicationBundle::empty(),
+        dreamvm_core_code::ApplicationBundle::empty(),
     )
     .expect("runtime validation must accept the hybrid methods");
     let archive = bundle.otp_archive().unwrap();
     let kernel_ebin =
-        Path::new(dreamvm_code_server::EMBEDDED_OTP_ROOT).join("lib/kernel-dynamic/ebin");
+        Path::new(dreamvm_core_code::EMBEDDED_OTP_ROOT).join("lib/kernel-dynamic/ebin");
     assert_eq!(
         archive.read_module_bytes(&kernel_ebin, "alpha").as_deref(),
         Some(b"alpha beam".as_slice())
@@ -431,126 +429,13 @@ fn boot_image_selector_derives_the_sorted_exact_primload_set() {
     assert_eq!(selected.modules[1].bytes, factorial);
 }
 
-#[test]
-fn boot_image_generation_is_deterministic_and_records_exact_source_identity() {
-    use dreamvm_boot_image::{ArchiveSha256, BootImage, DecodeLimits, SchemaVersions};
-    use dreamvm_ir::{RelocatableDecodeLimits, prepare_relocatable_module};
-    use dreamvm_loader::{BeamSourceIdentity, RawBeamSha256, parse_beam};
-
-    let factorial = dreamvm_test_fixtures::fixture_bytes("factorial");
-    let arith = dreamvm_test_fixtures::fixture_bytes("arith");
-    let archive = real_boot_archive(
-        &["factorial", "arith"],
-        &[("factorial", factorial), ("arith", arith)],
-    );
-    let bifs = dreamvm::build_bif_table();
-    let first = boot_image_producer::produce_otp_boot_image(&archive, &bifs).unwrap();
-    let second = boot_image_producer::produce_otp_boot_image(&archive, &bifs).unwrap();
-    assert_eq!(first, second);
-    boot_image_producer::verify_otp_boot_image(&archive, &first).unwrap();
-
-    let image = BootImage::decode(first.clone(), DecodeLimits::default()).unwrap();
-    assert_eq!(image.header().schemas, SchemaVersions::CURRENT);
-    assert_eq!(image.header().otp_release, "29.0.5");
-    assert_eq!(image.sources().len(), 1);
-    assert_eq!(
-        image.sources()[0].archive_sha256(),
-        ArchiveSha256::digest(&archive)
-    );
-    assert_eq!(
-        image.sources()[0].locator().virtual_root().as_str(),
-        dreamvm_code_server::EMBEDDED_OTP_ROOT
-    );
-
-    let expected = [("arith", arith), ("factorial", factorial)];
-    let modules: Vec<_> = image.modules().collect();
-    assert_eq!(modules.len(), expected.len());
-    for (metadata, (name, raw)) in modules.into_iter().zip(expected) {
-        let repr = parse_beam(raw).unwrap();
-        assert_eq!(metadata.loaded(), &repr.loaded_info());
-        assert_eq!(metadata.type_chunk_version(), repr.type_chunk_version);
-        assert_eq!(metadata.raw_beam_sha256(), RawBeamSha256::digest(raw));
-        assert_eq!(
-            metadata.locator().entry().as_str(),
-            format!("lib/kernel-1/ebin/{name}.beam")
-        );
-        assert!(!metadata.atom_plan().is_empty());
-
-        let selected = image.lookup(metadata.locator()).unwrap().unwrap();
-        let prepared = prepare_relocatable_module(
-            selected.payload(),
-            &bifs,
-            BeamSourceIdentity::RawBeam(metadata.raw_beam_sha256()),
-            dreamvm_ir::type_chunk_version_trusted(metadata.type_chunk_version()),
-            RelocatableDecodeLimits::default(),
-        )
-        .unwrap();
-        assert_eq!(prepared.loaded_info(), metadata.loaded());
-        assert_eq!(prepared.atom_plan(), metadata.atom_plan());
-    }
-
-    let mut corrupt = first.clone();
-    let last = corrupt.len() - 1;
-    corrupt[last] ^= 0x01;
-    assert!(
-        boot_image_producer::verify_otp_boot_image(&archive, &corrupt)
-            .unwrap_err()
-            .contains("decode")
-    );
-
-    let different_archive = real_boot_archive(
-        &["factorial", "arith"],
-        &[("factorial", factorial), ("arith", factorial)],
-    );
-    assert!(
-        boot_image_producer::verify_otp_boot_image(&different_archive, &first)
-            .unwrap_err()
-            .contains("source identity")
-    );
-
-    let complete = BootImage::decode(first, DecodeLimits::default()).unwrap();
-    let metadata = complete.modules().next().unwrap();
-    let payload = complete
-        .lookup(metadata.locator())
-        .unwrap()
-        .unwrap()
-        .payload()
-        .to_vec();
-    let partial = BootImage::build(
-        complete.header().clone(),
-        complete.sources().to_vec(),
-        vec![dreamvm_boot_image::ModuleInput {
-            source: metadata.source().clone(),
-            entry: metadata.locator().entry().clone(),
-            raw_beam_sha256: metadata.raw_beam_sha256(),
-            loaded: metadata.loaded().clone(),
-            type_chunk_version: metadata.type_chunk_version(),
-            atom_plan: metadata.atom_plan().clone(),
-            payload,
-        }],
-        DecodeLimits::default(),
-    )
-    .unwrap();
-    assert!(
-        boot_image_producer::verify_otp_boot_image(&archive, partial.canonical_bytes())
-            .unwrap_err()
-            .contains("expected the 2-module no-dot set")
-    );
-}
-
 #[cfg(feature = "embedded-otp")]
 #[test]
 fn real_build_script_artifacts_are_exact_and_reproducible() {
-    use dreamvm_boot_image::{ArchiveSha256, BootImage, DecodeLimits, SchemaVersions};
-    use dreamvm_loader::{RawBeamSha256, parse_beam};
-
     let out_dir = Path::new(env!("OUT_DIR"));
     let archive = std::fs::read(out_dir.join("embedded_otp.zip")).unwrap();
-    let image_bytes = std::fs::read(out_dir.join("embedded_boot_image.bin")).unwrap();
     let selected = build_support::select_otp_boot_image_source(&archive).unwrap();
     let stats = build_support::inspect_archive(&archive).unwrap();
-    let image = BootImage::decode(image_bytes.clone(), DecodeLimits::default()).unwrap();
-    boot_image_producer::verify_otp_boot_image(&archive, &image_bytes).unwrap();
 
     assert_eq!(
         option_env!("DREAM_EMBED_OTP_ZIP_POLICY"),
@@ -563,168 +448,4 @@ fn real_build_script_artifacts_are_exact_and_reproducible() {
     );
     assert_eq!(selected.modules.len(), 202);
     assert_eq!(stats.stored.entries, 202);
-
-    assert_eq!(image.canonical_bytes(), image_bytes);
-    assert_eq!(image.header().schemas, SchemaVersions::CURRENT);
-    assert_eq!(image.header().otp_release, selected.otp_release);
-    assert_eq!(image.sources().len(), 1);
-    assert_eq!(
-        image.sources()[0].archive_sha256(),
-        ArchiveSha256::digest(&archive)
-    );
-
-    let modules: Vec<_> = image.modules().collect();
-    assert_eq!(modules.len(), selected.modules.len());
-    for (metadata, source) in modules.into_iter().zip(&selected.modules) {
-        let repr = parse_beam(&source.bytes).unwrap();
-        assert_eq!(metadata.locator().entry().as_str(), source.entry);
-        assert_eq!(
-            metadata.raw_beam_sha256(),
-            RawBeamSha256::digest(&source.bytes)
-        );
-        assert_eq!(metadata.loaded(), &repr.loaded_info());
-        assert_eq!(metadata.type_chunk_version(), repr.type_chunk_version);
-        assert!(!metadata.atom_plan().is_empty());
-    }
-
-    let regenerated =
-        boot_image_producer::produce_otp_boot_image(&archive, &dreamvm::build_bif_table()).unwrap();
-    assert_eq!(regenerated, image_bytes);
-}
-
-#[cfg(feature = "embedded-otp")]
-#[test]
-fn produced_image_is_admitted_only_when_explicitly_attached() {
-    use dreamvm_code_server::{
-        ApplicationBundle, BootImageAdmission, CodePath, RuntimeProfile, prepare_resolved_module,
-    };
-
-    let archive = std::fs::read(Path::new(env!("OUT_DIR")).join("embedded_otp.zip")).unwrap();
-    let selected = build_support::select_otp_boot_image_source(&archive).unwrap();
-    let source = selected.modules.first().expect("nonempty no-dot boot set");
-    let module_name = Path::new(&source.entry)
-        .file_stem()
-        .and_then(std::ffi::OsStr::to_str)
-        .expect("canonical UTF-8 BEAM entry");
-    let module = erly_symbols::Atom::from_utf8(module_name.as_bytes()).unwrap();
-    let profile = if cfg!(feature = "embedded-elixir") {
-        RuntimeProfile::Elixir
-    } else {
-        RuntimeProfile::Otp
-    };
-    let bifs = dreamvm_cli::build_bif_table();
-
-    let production =
-        dreamvm_cli::compiled_runtime_bundle(profile, ApplicationBundle::empty()).unwrap();
-    assert!(!production.has_otp_boot_image());
-    let mut production_path = CodePath::new();
-    production.install(&mut production_path);
-    let production_resolved = production_path.resolve_module(&module).unwrap().unwrap();
-    assert_eq!(production_resolved.bytes, source.bytes);
-    let production_prepared =
-        prepare_resolved_module(&module, &production_resolved, &bifs).unwrap();
-    assert!(matches!(
-        production_prepared.admission,
-        BootImageAdmission::NotConsidered
-    ));
-
-    let image_bytes =
-        std::fs::read(Path::new(env!("OUT_DIR")).join("embedded_boot_image.bin")).unwrap();
-    let comparison = dreamvm_cli::compiled_runtime_bundle(profile, ApplicationBundle::empty())
-        .unwrap()
-        .with_otp_boot_image(image_bytes, dreamvm_config::pinned_otp_version())
-        .unwrap();
-    let mut comparison_path = CodePath::new();
-    comparison.install(&mut comparison_path);
-    let comparison_resolved = comparison_path.resolve_module(&module).unwrap().unwrap();
-    let comparison_prepared =
-        prepare_resolved_module(&module, &comparison_resolved, &bifs).unwrap();
-    assert!(matches!(
-        comparison_prepared.admission,
-        BootImageAdmission::Accepted
-    ));
-}
-
-struct NoBifs;
-
-impl dreamvm_term::BifResolver for NoBifs {
-    fn resolve_bif(
-        &self,
-        _module: &erly_symbols::Atom,
-        _function: &erly_symbols::Atom,
-        _arity: u32,
-    ) -> Option<dreamvm_term::BifRef> {
-        None
-    }
-}
-
-impl dreamvm_term::BifSymbolizer for NoBifs {
-    fn symbolize_bif(&self, _bif: dreamvm_term::BifRef) -> Option<erly_symbols::Mfa> {
-        None
-    }
-}
-
-struct Unsymbolizable(dreamvm_bif_erlang::BifTable);
-
-impl dreamvm_term::BifResolver for Unsymbolizable {
-    fn resolve_bif(
-        &self,
-        module: &erly_symbols::Atom,
-        function: &erly_symbols::Atom,
-        arity: u32,
-    ) -> Option<dreamvm_term::BifRef> {
-        dreamvm_term::BifResolver::resolve_bif(&self.0, module, function, arity)
-    }
-
-    fn resolve_static_bif(
-        &self,
-        module: &erly_symbols::Atom,
-        function: &erly_symbols::Atom,
-        arity: u32,
-    ) -> Option<dreamvm_term::BifRef> {
-        dreamvm_term::BifResolver::resolve_static_bif(&self.0, module, function, arity)
-    }
-
-    fn resolve_process_bif_index(
-        &self,
-        module: &erly_symbols::Atom,
-        function: &erly_symbols::Atom,
-        arity: u32,
-    ) -> Option<u32> {
-        dreamvm_term::BifResolver::resolve_process_bif_index(&self.0, module, function, arity)
-    }
-}
-
-impl dreamvm_term::BifSymbolizer for Unsymbolizable {
-    fn symbolize_bif(&self, _bif: dreamvm_term::BifRef) -> Option<erly_symbols::Mfa> {
-        None
-    }
-}
-
-#[test]
-fn boot_image_generation_fails_loud_for_every_selected_module_phase() {
-    let factorial = dreamvm_test_fixtures::fixture_bytes("factorial");
-    let bifs = dreamvm::build_bif_table();
-
-    let missing = real_boot_archive(&["factorial"], &[]);
-    let error = boot_image_producer::produce_otp_boot_image(&missing, &bifs).unwrap_err();
-    assert!(error.contains("missing files"));
-
-    let malformed = real_boot_archive(&["factorial"], &[("factorial", b"not a BEAM")]);
-    let error = boot_image_producer::produce_otp_boot_image(&malformed, &bifs).unwrap_err();
-    assert!(error.contains("cannot parse selected boot module"));
-    assert!(error.contains("factorial.beam"));
-
-    let valid = real_boot_archive(&["factorial"], &[("factorial", factorial)]);
-    let error = boot_image_producer::produce_otp_boot_image(&valid, &NoBifs).unwrap_err();
-    assert!(error.contains("cannot lower selected boot module"));
-    assert!(error.contains("factorial.beam"));
-
-    let error = boot_image_producer::produce_otp_boot_image(
-        &valid,
-        &Unsymbolizable(dreamvm::build_bif_table()),
-    )
-    .unwrap_err();
-    assert!(error.contains("cannot encode selected boot module"));
-    assert!(error.contains("factorial.beam"));
 }

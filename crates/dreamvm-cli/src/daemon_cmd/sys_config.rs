@@ -245,7 +245,7 @@ fn read_config_descriptor(descriptor: i32) -> Result<Vec<u8>, DaemonError> {
 pub(super) fn read_sys_config_include(
     raw: &str,
     base_dir: &Path,
-    embedded: Option<&dreamvm_code_server::EmbeddedArchive>,
+    embedded: Option<&dreamvm_core_code::EmbeddedArchive>,
 ) -> std::io::Result<Vec<u8>> {
     let relative = otp_config_path(raw);
     let preferred = base_dir.join(&relative);
@@ -264,7 +264,7 @@ pub(super) fn parse_loaded_sys_config(
     bytes: &[u8],
     display: String,
     include_dir: &Path,
-    embedded: Option<&dreamvm_code_server::EmbeddedArchive>,
+    embedded: Option<&dreamvm_core_code::EmbeddedArchive>,
     descriptor: Option<i32>,
 ) -> Result<LoadedSysConfig, DaemonError> {
     let descriptor_source = descriptor.is_some();
@@ -276,7 +276,6 @@ pub(super) fn parse_loaded_sys_config(
             DaemonError::usage(message)
         }
     })?;
-    let configfd_cache = descriptor.map(|fd| (fd, sys_config_to_etf(&config)));
     let config = config
         .resolved_with(|path| read_sys_config_include(path, include_dir, embedded))
         .map_err(|error| {
@@ -287,50 +286,13 @@ pub(super) fn parse_loaded_sys_config(
                 DaemonError::usage(message)
             }
         })?;
-    Ok(LoadedSysConfig {
-        display,
-        config,
-        configfd_cache,
-    })
-}
-
-pub(super) fn sys_config_to_etf(config: &erly_config::SysConfig) -> erly_etf::Term {
-    use erly_config::SysConfigEntry;
-    use erly_etf::Term;
-
-    let entries = config
-        .entries
-        .iter()
-        .map(|entry| match entry {
-            SysConfigEntry::App { name, env } => {
-                let env = env
-                    .iter()
-                    .map(|(key, value)| Term::Tuple(vec![Term::Atom(key.clone()), value.clone()]))
-                    .collect();
-                Term::Tuple(vec![
-                    Term::Atom(name.clone()),
-                    Term::List {
-                        elements: env,
-                        tail: Box::new(Term::Nil),
-                    },
-                ])
-            }
-            SysConfigEntry::Include { path } => Term::List {
-                elements: path.chars().map(|ch| Term::Integer(ch as i32)).collect(),
-                tail: Box::new(Term::Nil),
-            },
-        })
-        .collect();
-    Term::List {
-        elements: entries,
-        tail: Box::new(Term::Nil),
-    }
+    Ok(LoadedSysConfig { display, config })
 }
 
 pub(super) fn configfd_boot_context(
     args: &DaemonArgs,
-    bundle: &dreamvm_code_server::RuntimeBundle,
-) -> Result<(PathBuf, Option<dreamvm_code_server::EmbeddedArchive>), DaemonError> {
+    bundle: &dreamvm_core_code::RuntimeBundle,
+) -> Result<(PathBuf, Option<dreamvm_core_code::EmbeddedArchive>), DaemonError> {
     if let Some(path) = args.boot.as_deref()
         && path.is_file()
     {
@@ -367,7 +329,7 @@ pub(super) fn configfd_boot_context(
 pub(super) fn load_daemon_sys_configs(
     args: &DaemonArgs,
     release_layout: Option<&crate::release_layout::ReleaseLayout>,
-    bundle: &dreamvm_code_server::RuntimeBundle,
+    bundle: &dreamvm_core_code::RuntimeBundle,
 ) -> Result<Vec<LoadedSysConfig>, DaemonError> {
     let sources = daemon_sys_config_sources(args, release_layout)?;
     let needs_descriptor = sources

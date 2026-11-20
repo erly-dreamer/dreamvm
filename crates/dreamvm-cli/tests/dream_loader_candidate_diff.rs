@@ -731,10 +731,21 @@ fn local_native_record_creation_requires_its_definition_before_loading() {
     otp.require_canonical_beam().expect("canonical C BEAM");
     let scratch = tempfile::tempdir().expect("on-disk record loader scratch");
     let original = dreamvm_test_fixtures::fixture_bytes("native_records");
-    let module = dreamvm_loader::parse_beam(original).expect("valid record definitions");
-    let first_name = &module.records[0].name;
-    let atom_operand = |name: &erly_symbols::Atom| {
-        let index = module.atoms.iter().position(|atom| atom == name).unwrap() + 1;
+    let parsed = erly_beam_format::ParsedBeam::parse(original).expect("valid BEAM container");
+    let atoms = dreamvm_core_word::AtomTable::with_bootstrap();
+    let module = dreamvm_core_code::beam_loader::load_beam_module(original, &atoms)
+        .expect("valid record definitions");
+    let first_name = atoms
+        .resolve(module.record_defs[0].name_atom)
+        .expect("first record name");
+    let mod_name = atoms.resolve(module.name_atom).expect("module name");
+    let atom_operand = |name: &str| {
+        let index = parsed
+            .atoms()
+            .iter()
+            .position(|atom| atom.as_str() == name)
+            .unwrap()
+            + 1;
         assert!(index < 2048);
         if index < 16 {
             vec![((index as u8) << 4) | 2]
@@ -742,8 +753,8 @@ fn local_native_record_creation_requires_its_definition_before_loading() {
             vec![(((index >> 8) as u8) << 5) | 10, index as u8]
         }
     };
-    let old_name = atom_operand(first_name);
-    let new_name = atom_operand(&module.name);
+    let old_name = atom_operand(&first_name);
+    let new_name = atom_operand(&mod_name);
     let chunks = fixture_chunks(original);
     std::fs::write(scratch.path().join("original.beam"), original).unwrap();
     for name in ["missing", "empty", "unrelated"] {

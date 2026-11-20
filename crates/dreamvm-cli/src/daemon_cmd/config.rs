@@ -672,23 +672,6 @@ pub(super) fn effective_sys_config_logger_level(
     }
 }
 
-/// Qualify the original clock with immutable boot policy before scheduler creation.
-pub(super) fn prepare_vm_clock(
-    args: &DaemonArgs,
-    effective_vm_args: Option<&Path>,
-) -> Result<Arc<dreamvm_bif_erlang::vm_registries::VmClock>, DaemonError> {
-    let clock_flags = collect_vm_args_flags(args, effective_vm_args)?;
-    let clock_mode = match clock_flags.time_warp_mode.map(|mode| mode.as_atom_name()) {
-        Some("no_time_warp") => dreamvm_bif_erlang::vm_registries::TimeWarpMode::No,
-        Some("single_time_warp") => dreamvm_bif_erlang::vm_registries::TimeWarpMode::Single,
-        _ => dreamvm_bif_erlang::vm_registries::TimeWarpMode::Multi,
-    };
-    Ok(Arc::new(
-        dreamvm_bif_erlang::vm_registries::VmClock::new(clock_mode)
-            .map_err(|error| DaemonError::load(error.to_string()))?,
-    ))
-}
-
 /// Collect all `+`-prefixed VM-capacity flags from the `--vm-args` file and
 /// any inline `--` erl-flags, returning a parsed [`VmFlags`].
 ///

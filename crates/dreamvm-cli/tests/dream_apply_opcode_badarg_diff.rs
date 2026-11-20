@@ -16,9 +16,6 @@ use support::{otp_root, tempdir};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use dreamvm_bif_erlang::BifTable;
-use dreamvm_ir::{Instruction, lower};
-
 const PROBE_SRC: &str = r#"-module(dream_apply_badarg_probe).
 -export([main/0, tail/3, non_tail/3]).
 -compile({no_inline, [tail/3, non_tail/3]}).
@@ -62,29 +59,6 @@ fn compile(erlc: &Path, out_dir: &Path) -> PathBuf {
     out_dir.join("dream_apply_badarg_probe.beam")
 }
 
-fn assert_opcode_shapes(beam: &Path) {
-    let bytes = std::fs::read(beam).expect("read compiled apply badarg probe");
-    let repr = dreamvm_loader::parse_beam(&bytes).expect("parse apply badarg probe");
-    let module = lower(&repr, &BifTable::new()).expect("lower apply badarg probe");
-    assert!(
-        module
-            .instructions
-            .iter()
-            .any(|instruction| matches!(instruction, Instruction::Apply { arity: 1 })),
-        "non_tail/3 must contain the fixed-arity Apply opcode",
-    );
-    assert!(
-        module.instructions.iter().any(|instruction| matches!(
-            instruction,
-            Instruction::ApplyLast {
-                arity: 1,
-                dealloc: 0,
-            }
-        )),
-        "tail/3 must contain the fixed-arity ApplyLast opcode",
-    );
-}
-
 fn command(binary: PathBuf, dream: bool, otp_root: &Path, dir: &Path) -> Command {
     let mut command = Command::new(binary);
     if dream {
@@ -121,8 +95,7 @@ fn apply_opcode_badarg_frames_match_pinned_otp() {
         return;
     };
     let dir = tempdir("apply-opcode-badarg");
-    let beam = compile(&otp_root.join("bin").join("erlc"), &dir);
-    assert_opcode_shapes(&beam);
+    let _beam = compile(&otp_root.join("bin").join("erlc"), &dir);
 
     let oracle = run(command(
         otp_root.join("bin").join("erl"),

@@ -3,7 +3,7 @@
 //! ## The gap this locks down
 //!
 //! `dreamvm run <mod> <mfa>` prints the returned term. It used to route through
-//! `dreamvm_term`'s flat `Display`, which is byte-faithful to OTP's `~p` term
+//! `dreamvm_core_heap`'s flat `Display`, which is byte-faithful to OTP's `~p` term
 //! *grammar* but always single-line. Bare
 //! `erl -noshell -eval 'io:format("~p~n",[T])'` runs the term through
 //! `io_lib_pretty`, which line-*wraps* any term wider than the 80-column print
