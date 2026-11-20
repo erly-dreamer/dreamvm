@@ -84,8 +84,10 @@ home:
 - `process::core`: the lower `CoreNode` process layer reached through
   `Node::core`: `CoreProcessSpec`, `CoreProcessHandle`, `CoreTypedService`,
   their contexts and replies, and `GenCallFrom`.
-- `embed`: `Vm`, `VmConfig`, `ShutdownOutcome`, `BootError`, scheduler
-  topology, `ProcessLimit`, `AtomLimit`, `LimitError`, `BeamEnvironment`,
+- `embed`: `Vm`, `VmConfig`, `ShutdownOutcome`, `BootError` with its
+  `SchedulerRuntimeError`, `BeamBootError`, `BootExecError`, and
+  `NativeImportTargets` sources, scheduler topology, `ProcessLimit`,
+  `AtomLimit`, `LimitError`, `BeamEnvironment`,
   child-command policy, and (with `beam`) the runtime and application bundle
   types.
 - `embed::core`: the lower `CoreVm` owner, its config and builder, and (with
@@ -93,8 +95,8 @@ home:
 - `bif` (with `beam`): `#[bif]`, `bif_module!`, `BifCtx`, `BifVal`, `BifRet`,
   `BifErr`, `CoreBifEnv`, and `register_nif_interception!`.
 - `imports`: `#[beam_module]`, `ImportError`, `ProcessImport`.
-- `resources`: `Resource`, `#[resource]`, `NifResource`, `OnOwnerDown`,
-  `ResourceOwner`, and their errors.
+- `resources`: `Resource`, `#[resource]`, `NifResource`, `OnOwnerDown` and the
+  `CorePid` it receives, `ResourceOwner`, and their errors.
 - `introspection`: `MemoryStats`, `ProcessSummary`, `IntrospectionError`.
 
 Module docs label each group `candidate` or `experimental`. The generated
@@ -225,6 +227,12 @@ Tests:
 - `completed_call_allocations` (with `beam`) bounds retained allocations per
   completed typed call.
 - `facade_boundary_ui` keeps runtime assembly seams off the public types.
+- The `doc_pages` doctest module (with `beam`) includes each SDK reference page
+  and guide whose snippets use only the facade and Tokio, so `cargo test -p
+  dreamvm-native --doc` compiles or runs every `rust` block on those pages.
+  Pages whose snippets need `rustler`, `dreamvm-test`, or `dreamvm-build` are
+  not included, because those dev-dependencies would unify `beam` into the
+  native-only lint.
 
 ## Boundary benchmark
 
