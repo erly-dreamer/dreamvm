@@ -2,10 +2,8 @@
 
 Status: Current.
 
-DREAM follows OTP's mailbox contribution to `max_heap_size` by default.
-Operators may also enable a DREAM-specific message-count limit when keeping the
-VM alive is more important than allowing an individual mailbox to grow without
-bound.
+DREAM follows OTP's mailbox contribution to `max_heap_size`. Like OTP, it puts
+no limit on the number of queued messages or in-transit signals.
 
 ## OTP behavior
 
@@ -29,8 +27,7 @@ The watermark is an observation, not a cap.
 
 ## DREAM's default
 
-With no DREAM-specific cap configured, mailbox length is unbounded just as it
-is in OTP. OTP's `max_heap_size` check charges young usage (queued on-heap
+Mailbox length is unbounded, as it is in OTP. OTP's `max_heap_size` check charges young usage (queued on-heap
 message words counted once, per `erl_gc.c::young_gen_usage`) plus the
 prospective new heap block the collection would allocate, so C BEAM kills a
 mailbox-flooded process once roughly twice its queued words exceed the limit.
@@ -52,66 +49,17 @@ settings and uses OTP's `killed` exit reason when it terminates the process.
 The scheduler owns this accounting and runtime policy;
 `dreamvm-process::Inbox` owns message storage and receive order.
 
-## Optional hard cap
+## Queue-length caps
 
-An application can set a VM-wide message-count cap in `dream.toml`:
-
-```toml
-[resilience]
-max_message_queue_len = 100_000
-```
-
-An absent value or `0` disables the cap. Any positive value `N` arms it. When
-a process's pending-message count reaches `N`, DREAM terminates that process
-at its next scheduler boundary with the trappable reason
-`{message_queue_overflow, N}`. Normal process teardown handles links,
-monitors, ports, ETS tables, and other owned resources.
-
-DREAM does not drop or reorder messages to enforce the limit, and it does not
-punish the sender. Those choices preserve mailbox ordering and keep failure in
-the BEAM process model. The distinct exit reason also prevents an operator
-from mistaking the DREAM-only cap for an OTP `max_heap_size` action.
-
-The cap defaults to off because every positive default would change the
-behavior of some valid OTP workload. Configuring it is an explicit resilience
-choice, not an OTP compatibility setting.
-
-## Policy boundary
-
-Sibling scheduler tables share one live, checked pending-work-default store for
-the VM; separate VMs receive separate stores. `SpawnOpts` may carry process-local
-pending-message or pending-signal constraints. Effective policy takes the
-tighter finite value at each level, so a local value can never exempt a process
-from the VM bound. This algebra also keeps spawn admission independent of live
-default changes. Processes without local constraints inherit the VM policy
-without allocating rare state.
-
-`ProcessSummary::message_queue_len` retains BEAM's meaning: messages currently
-in the inner mailbox. `pending_message_count` is the resilience view. It also
-includes cross-scheduler staging and messages forwarded to async, thread,
-gen_server, supervisor, and runtime-host channels until the receiving body
-takes them. `pending_signal_count` applies the same rule before signals are
-folded or handled. Bytecode processes and every native process home enforce
-their effective limits against these complete counts.
-
-A message-count cap is useful for both on-heap and off-heap queues, but it is
-not a byte limit. On-heap byte growth is covered by `max_heap_size`; an
-off-heap byte cap would be a separate DREAM extension and needs its own user
-contract before implementation. Sender backpressure remains an application
-protocol concern, matching OTP's normal `!` semantics.
+DREAM has no message-count or signal-count cap. A count cap would be an opt-in
+DREAM extension: every positive default changes the behaviour of some valid
+OTP workload. It is recorded as triggered work in
+[the backlog](../../process/backlog.md) for an embedder that needs bounded
+mailboxes. On-heap byte growth is covered by `max_heap_size`; sender
+backpressure remains an application protocol concern, matching OTP's normal
+`!` semantics.
 
 ## Verification
-
-The scheduler integration suite covers these behaviors:
-
-- a configured cap terminates the owner with
-  `{message_queue_overflow, N}`;
-- a disabled cap matches the pinned OTP result for the same flood;
-- a queue below the cap preserves FIFO and selective-receive behavior;
-- async and thread bridges remain visible after the VM inbox has drained;
-- a supervised replacement starts with fresh generation-local accounting;
-- the same typed overflow reason is observed in BEAM-capable and native-only
-  feature modes.
 
 Four selected real-fixture tests pin the representation-neutral boundary:
 
@@ -125,6 +73,3 @@ Four selected real-fixture tests pin the representation-neutral boundary:
 - `selected_off_heap_mailbox_shared_binary_is_excluded_from_max_heap` proves
   that `include_shared_binaries` does not re-charge binary payload reachable
   exclusively from the off-heap mailbox.
-
-Configuration tests verify that absent and zero values disable the cap and
-positive values reach the scheduler unchanged.

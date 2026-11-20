@@ -182,8 +182,8 @@ a legacy crate:
   foreign `ProcessHandle` by its raw pid;
 - `ThreadCtx::apply`, typed-service apply and deferred replies, and
   `send_owned`;
-- OTP application start (`VmConfig::start_application`), atom, process and
-  pending-work limits, named-node and local-cluster composition, and
+- OTP application start (`VmConfig::start_application`), atom and process
+  limits, named-node and local-cluster composition, and
   multi-call;
 - process-count and heap-word totals in `MemoryStats`, which now reports
   host-process-wide live bytes per allocation category.

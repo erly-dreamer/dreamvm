@@ -861,12 +861,6 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     // An off-heap mailbox does not contribute to `max_heap_size`, so the
     // same flood survives. OTP `erl_message.c:667-686` (off-heap, never folded).
     "max_heap_size_offheap_mailbox",
-    // Additive max_message_queue_len cap. Cap armed -> consumer dies with
-    // `{message_queue_overflow, N}`; cap off -> drains in FIFO order (== C BEAM).
-    "mailbox_cap_overflow",
-    // With the cap armed but mailbox kept under it, FIFO and selective-receive
-    // semantics are untouched (the cap is a kill backstop, not a mailbox mutation).
-    "mailbox_cap_fifo_intact",
     // statistics(gc|io) and system_profile shapes.
     // statistics(garbage_collection | io) and system_profile/2 shapes for the
     // differential oracle in statistics_profile_oracle.rs.

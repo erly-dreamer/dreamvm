@@ -569,10 +569,9 @@ must retain the same admission. Each `Vm` owns an independent limit, so one
 embedded VM cannot consume another's allowance.
 
 The default matches OTP's `1_048_576` process ceiling. `ProcessLimit::new`
-checks the finite `1..=134_217_727` runtime domain before VM construction.
-Rust embedders may deliberately choose a value below the OTP launcher's
-`+P 1024` minimum; this SDK setting is a per-VM resource policy rather than a
-launcher-argument parser.
+accepts the same `1_024..=134_217_727` range as `erl +P` and, like `erl`,
+rounds the value up to a power of two: `ProcessLimit::new(100_000)` admits
+131 072 processes, and `erlang:system_info(process_limit)` reports 131 072.
 
 ## Bound the VM atom count
 
@@ -588,43 +587,16 @@ let vm = Vm::start_blocking(
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
-The checked range is `8_192..=16_777_216`, and the default is `1_048_576`.
-BEAM modules, dynamically created BEAM atoms, and `Node::intern_atom` consume
-the same allowance across every scheduler worker. Each `Vm` has its own
+The checked range is `8_192..=2_147_483_647`, the same as `erl +t`, and the
+default is `1_048_576`. As in OTP, the table holds the value rounded up to a
+multiple of 1 024. BEAM modules, dynamically created BEAM atoms, and
+`Node::intern_atom` consume the same allowance across every scheduler worker.
+When the table is full, a BEAM call that would create an atom raises
+`error:system_limit` and loading a module that needs one fails; the VM keeps
+running, where OTP would stop the emulator. Each `Vm` has its own
 admission count. Co-resident VMs still share DREAM's process-wide packed atom
 identity registry, so an atom limit is a resilience bound rather than a
 security boundary.
-
-## Bound VM queues
-
-An embedder can add VM-wide backstops for mailbox and in-transit signal growth:
-
-```rust
-use dreamvm_native::prelude::*;
-
-let vm = Vm::start_blocking(
-    VmConfig::new().pending_work_limits(
-        PendingWorkLimits::new()
-            .try_with_pending_messages(10_000)?
-            .try_with_pending_signals(20_000)?,
-    ),
-)?;
-# assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
-# Ok::<(), Box<dyn std::error::Error>>(())
-```
-
-Absent limits mean unbounded and preserve ordinary OTP behavior. Reaching a
-finite pending-message limit exits the process with
-`{message_queue_overflow, Limit}`; reaching the signal limit exits it with
-`{signal_queue_overflow, Limit}`. Entries below the limit are not dropped or
-reordered.
-
-The settings apply to bytecode processes and every native process home,
-including native-only VMs. Pending-message accounting remains attached to the
-process while a delivery is forwarded into a Rust channel. These bounds protect
-against accidental queue growth, but they do not isolate hostile code from the
-rest of the host process. Use an OS process or container when a security or
-crash boundary matters.
 
 ## Shut down explicitly
 

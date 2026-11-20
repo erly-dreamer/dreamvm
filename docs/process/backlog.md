@@ -227,6 +227,11 @@ consumer without duplicating canonical identity types (`ADR 0004`).
   host kernel lacks loaded `sctp` modules or pinned OTP lacks `HAVE_SCTP`
   (`libsctp` / `netinet/sctp.h`); full SCTP qualification requires both host
   kernel module support and an SCTP-enabled OTP build.
+- **Requester exit before a linked remote spawn reply.** Add a two-node
+  differential where the requester of a `spawn_request` with `link` or
+  `monitor` exits before the reply arrives. OTP's `dist.c` resolves the
+  orphaned relationship when the reply lands; check that DREAM's pending
+  outbound spawn state does the same for the child and leaves nothing behind.
 - **Wire-level improper distributed spawn `Opts`.** Conforming OTP senders
   reject improper `Opts` lists in the caller (`badarg`), so the receiver's
   `badopt` defense against non-conforming peers stays unit-tested unless a
@@ -252,6 +257,12 @@ A dependency, workload, or measurement trigger is legitimate **only for
 performance or optional-ecosystem work**, never to defer pinned-OTP parity
 (which belongs in [`otp-parity-gaps.md`](../reference/otp-parity-gaps.md)).
 
+- **Opt-in mailbox and signal-queue caps.** Trigger: an embedder needs bounded
+  mailboxes. Off by default (OTP has no count cap), a per-VM and per-process
+  limit would exit the owner with `{message_queue_overflow, N}` or
+  `{signal_queue_overflow, N}` at the receiving scheduler's signal-fold
+  boundary, without dropping or reordering entries; see
+  [mailbox memory and queue limits](../design/otp-surface/mailbox-oom-resilience.md).
 - **SLH-DSA.** Add the 12 FIPS 205 families when a stable safe-Rust backend is
   available without introducing raw `openssl-sys` FFI.
 - **Native authoring diagnostics and reviewed BIF cost overlays.** Improve

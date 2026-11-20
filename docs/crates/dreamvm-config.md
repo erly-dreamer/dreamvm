@@ -47,7 +47,6 @@ The current `dream.toml` sections are:
   size-based rotation;
 - `[crashdump]` enablement, path, time budget, and output format;
 - `[scheduler]` scheduler count, process limit, and ETS-table limit;
-- `[resilience]` optional mailbox and signal-queue caps;
 - `[dist]` listen-port range, EPMD address and ownership mode, and
   distribution TLS material;
 - `[cluster] seed_nodes`;

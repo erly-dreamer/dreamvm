@@ -697,9 +697,8 @@ the resident async inbox until owner commit, and thread or hosted-service
 channels until the body receives them.
 They are resilience bounds, not hostile-tenant isolation.
 
-Native-only startup passes `VmConfig`'s checked process ceiling and compact
-pending-work defaults into one `ProcessKernel` constructor. BEAM startup passes
-those policies plus the distributed-spawn cleanup budget through
+Native-only startup passes `VmConfig`'s checked process ceiling into one
+`ProcessKernel` constructor. BEAM startup passes the same policy through
 `SchedulerSeed` into scheduler construction. Both paths install their checked
 values before the runtime thread starts and before `Node` publication. Host
 runtime does not acquire `ProcessState` or `ResidentStore` or call a
@@ -965,8 +964,7 @@ hibernate action. Typed services opt in with `TypedHibernate` and start through
 
 `ServiceSpec` is the reusable application-facing start description for raw and
 typed services. Its constructors select typed or raw callbacks and optional
-hibernation; `.registered(name)` and `.pending_work_limits(limits)` carry the
-remaining process policy. The same value starts directly through
+hibernation; `.registered(name)` carries the remaining process policy. The same value starts directly through
 `Node::spawn_service` or under `Child::service(id, spec)`, so a supervisor child
 id stays independent of process registration. A typed factory may return the
 service directly or `Result<T, E>` where `E: Encode`. The selected term-owner
@@ -997,7 +995,7 @@ factories and raw `GenServer::init` callbacks still run on a scheduler thread
 and must remain short and nonblocking.
 
 `ServiceStart` is the move-only counterpart for an already-constructed typed
-value. It carries optional registration, hibernation, and pending-work policy
+value. It carries optional registration and hibernation policy
 through `Node::spawn_service_once`, but is deliberately not accepted by
 `Child::service`: a supervisor needs a reusable factory for replacement state.
 The anonymous `Node::spawn_typed_gen_server` pair remains as compact one-shot
@@ -1015,7 +1013,6 @@ homes receive fresh state while retaining their configured policy.
 allows zero restarts but requires the period to be a positive whole number of
 seconds; validation reports `SpecError::InvalidRestartPeriod` before DREAM
 lowers that duration to OTP's integer-seconds representation.
-`SupervisorSpec::pending_work_limits` applies only to the supervisor process.
 Each child keeps the policy from its own `ServiceSpec` or `ProcessSpec` across
 initial start, dynamic start, nested lowering, and restart.
 Application code starts these trees through `Node::spawn_supervisor`; scheduler
@@ -1075,7 +1072,7 @@ works with direct `Node::spawn_process` calls and restart-safe
 
 Every home has a pid, mailbox, links, monitors, exit reason, optional
 registration through `.registered(name)`, and the shared `link_to_parent`,
-`trap_exit`, `init_timeout`, and `pending_work_limits` options. Async and
+`trap_exit`, and `init_timeout` options. Async and
 thread bodies acknowledge initialization with `ready()` or their first
 receive; fibers use the corresponding receive handshake. A failed or timed-out
 initialization fails the spawn rather than leaving an unowned process behind.
@@ -1087,9 +1084,6 @@ reserving the child. The owner validates the generation again when committing
 the link after initialization and before exposing a successful spawn result.
 Restart and dynamic-child factories repeat that check for every fresh
 `ProcessSpec`.
-VM defaults and process-local pending-work limits compose by taking the lower
-finite threshold for messages and signals. A supervised replacement reapplies
-the local value with fresh generation-local accounting.
 Async contexts expose `probe().await` for exact inspection at an owner turn;
 thread contexts retain immediate `try_recv`. Both distinguish empty from closed.
 Fibers provide `try_recv` without a closed state because their mailbox is
@@ -1548,7 +1542,7 @@ runtime remains the embedder's responsibility.
   observation and the final thread join. A hard wall-clock shutdown bound
   requires a separate process boundary; the in-process runtime cannot safely
   kill an arbitrary Rust stack.
-- Pending-work limits have VM defaults and per-process overrides. Rust-owned
+- Mailboxes and in-transit signal queues are unbounded, as in OTP. Rust-owned
   memory and off-scheduler work remain outside BEAM heap and reduction
   accounting and need separate attribution and preemption designs.
 - Host-runtime does not own distribution policy. `dreamvm-node` adds public
