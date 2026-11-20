@@ -7159,6 +7159,22 @@ fn eval_system_info(
         | "dynamic_trace"
         | "dynamic_trace_probes"
         | "sequential_tracer" => bool_word(false),
+        "os_monotonic_time_source" => {
+            let now = dreamvm_core_heap::clock::core_monotonic_epoch()
+                .elapsed()
+                .as_nanos();
+            os_time_source_gc(env, atoms, "CLOCK_MONOTONIC", true, now)
+        }
+        "os_system_time_source" => {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+            os_time_source_gc(env, atoms, "CLOCK_REALTIME", false, now)
+        }
+        // Erlang monotonic time counts native nanoseconds from the VM's clock
+        // epoch, so it starts at zero and ends at the largest native value.
+        "start_time" => RawWord::small(0),
+        "end_time" => alloc_i64_gc(env, i64::MAX),
         "time_warp_mode" => RawWord::atom(atoms.intern("no_time_warp")),
         "time_offset" => RawWord::atom(atoms.intern("final")),
         "heap_type" => RawWord::atom(atoms.intern("private")),
@@ -8887,6 +8903,41 @@ fn alloc_flatmap_gc(env: &mut InterpTurnEnv<'_, '_>, pairs: &[(RawWord, RawWord)
         }
         _ => RawWord::nil(),
     }
+}
+
+/// `system_info(os_monotonic_time_source | os_system_time_source)`: the
+/// `clock_gettime` clock behind each time, at nanosecond resolution. Only the
+/// monotonic source reports `used_resolution` and `extended`, as in ERTS.
+fn os_time_source_gc(
+    env: &mut InterpTurnEnv<'_, '_>,
+    atoms: &AtomTable,
+    clock_id: &str,
+    monotonic: bool,
+    now_ns: u128,
+) -> RawWord {
+    let atom = |name: &str| RawWord::atom(atoms.intern(name));
+    let resolution = RawWord::small(1_000_000_000);
+    let mut fields = vec![
+        (atom("function"), atom("clock_gettime")),
+        (atom("clock_id"), atom(clock_id)),
+        (atom("resolution"), resolution),
+    ];
+    if monotonic {
+        fields.push((atom("used_resolution"), resolution));
+        fields.push((atom("extended"), atom("no")));
+    }
+    fields.push((atom("parallel"), atom("yes")));
+    let time = alloc_i64_gc(env, i64::try_from(now_ns).unwrap_or(i64::MAX));
+    let time = alloc_tuple_gc(env, &[atom("time"), time]);
+    let mut list = alloc_cons_gc(env, time, RawWord::nil());
+    for (key, value) in fields.into_iter().rev() {
+        // Every key and value here is an immediate; only the list can move.
+        env.saved_words.push(list);
+        let pair = alloc_tuple_gc(env, &[key, value]);
+        list = env.saved_words.pop().unwrap_or(RawWord::nil());
+        list = alloc_cons_gc(env, pair, list);
+    }
+    list
 }
 
 fn alloc_i64_gc(env: &mut InterpTurnEnv<'_, '_>, val: i64) -> RawWord {

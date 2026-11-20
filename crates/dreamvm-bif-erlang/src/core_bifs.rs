@@ -169,28 +169,106 @@ fn read_c_int_arg(term: CompatTermRef<'_>) -> Option<c_int> {
 
 const NS_PER_SEC: i128 = 1_000_000_000;
 
-fn parse_time_unit(term: CompatTermRef<'_>) -> Option<i128> {
+/// A positive time unit in parts per second: a small integer or the
+/// magnitude limbs of a bignum unit, which OTP accepts like any other integer.
+enum TimeUnitHz {
+    Small(i128),
+    Big(Vec<u64>),
+}
+
+fn parse_time_unit(term: CompatTermRef<'_>) -> Option<TimeUnitHz> {
     if let Some(name) = term.as_atom_str() {
         return match name.as_str() {
-            "second" | "seconds" => Some(1),
-            "millisecond" | "milli_seconds" => Some(1_000),
-            "microsecond" | "micro_seconds" => Some(1_000_000),
-            "nanosecond" | "nano_seconds" | "native" | "perf_counter" => Some(NS_PER_SEC),
+            "second" | "seconds" => Some(TimeUnitHz::Small(1)),
+            "millisecond" | "milli_seconds" => Some(TimeUnitHz::Small(1_000)),
+            "microsecond" | "micro_seconds" => Some(TimeUnitHz::Small(1_000_000)),
+            "nanosecond" | "nano_seconds" | "native" | "perf_counter" => {
+                Some(TimeUnitHz::Small(NS_PER_SEC))
+            }
             _ => None,
         };
     }
-    let hz = term.as_i64()?;
-    if hz > 0 { Some(i128::from(hz)) } else { None }
+    if let Some(hz) = term.as_i64() {
+        return (hz > 0).then_some(TimeUnitHz::Small(i128::from(hz)));
+    }
+    match term.as_integer_sign_magnitude()? {
+        (false, limbs) if !limbs.is_empty() => Some(TimeUnitHz::Big(limbs)),
+        _ => None,
+    }
 }
 
-fn scale_ns_to_unit(ns: i128, unit_hz: i128) -> i64 {
-    if unit_hz == NS_PER_SEC {
-        return ns as i64;
+/// `floor(ns * unit / 10^9)`, the conversion OTP applies from native
+/// nanoseconds, as sign and magnitude limbs.
+fn scale_ns_to_unit(ns: i64, unit: &TimeUnitHz) -> (bool, Vec<u64>) {
+    let mut product = match unit {
+        TimeUnitHz::Small(hz) => {
+            let hz = *hz as u128;
+            vec![hz as u64, (hz >> 64) as u64]
+        }
+        TimeUnitHz::Big(limbs) => limbs.clone(),
+    };
+    limbs_mul_small(&mut product, ns.unsigned_abs());
+    let rem = limbs_div_small(&mut product, NS_PER_SEC as u64);
+    let negative = ns < 0;
+    if negative && rem != 0 {
+        limbs_add_small(&mut product, 1);
     }
-    // OTP floor-toward-minus-infinity integer conversion:
-    let num = ns * unit_hz;
-    let q = num.div_euclid(NS_PER_SEC);
-    q as i64
+    while product.last() == Some(&0) {
+        product.pop();
+    }
+    (negative && !product.is_empty(), product)
+}
+
+fn limbs_mul_small(limbs: &mut Vec<u64>, factor: u64) {
+    let mut carry = 0_u128;
+    for limb in limbs.iter_mut() {
+        let wide = u128::from(*limb) * u128::from(factor) + carry;
+        *limb = wide as u64;
+        carry = wide >> 64;
+    }
+    if carry != 0 {
+        limbs.push(carry as u64);
+    }
+}
+
+fn limbs_div_small(limbs: &mut [u64], divisor: u64) -> u64 {
+    let mut rem = 0_u128;
+    for limb in limbs.iter_mut().rev() {
+        let wide = (rem << 64) | u128::from(*limb);
+        *limb = (wide / u128::from(divisor)) as u64;
+        rem = wide % u128::from(divisor);
+    }
+    rem as u64
+}
+
+fn limbs_add_small(limbs: &mut Vec<u64>, addend: u64) {
+    let mut carry = addend;
+    for limb in limbs.iter_mut() {
+        let (sum, overflow) = limb.overflowing_add(carry);
+        *limb = sum;
+        if !overflow {
+            return;
+        }
+        carry = 1;
+    }
+    limbs.push(carry);
+}
+
+/// Return `ns` converted to `unit`, as a small integer when it fits.
+fn return_scaled_time<'call>(
+    call: &mut CompatNativeCall<'call>,
+    ns: i64,
+    unit: &TimeUnitHz,
+) -> CompatOutcome<'call> {
+    let (negative, limbs) = scale_ns_to_unit(ns, unit);
+    match limbs.as_slice() {
+        [] => call.return_i64(0),
+        [magnitude] if *magnitude <= i64::MAX as u64 => {
+            let value = *magnitude as i64;
+            call.return_i64(if negative { -value } else { value })
+        }
+        _ => call.return_built(|b| b.bigint_from_limbs(negative, &limbs)),
+    }
 }
 
 fn monotonic_ns() -> i128 {
@@ -220,7 +298,7 @@ fn impl_erlang_monotonic_time_1<'call>(
     let Some(unit) = args.get(0).and_then(parse_time_unit) else {
         return call.raise(CompatExceptionSpec::Badarg);
     };
-    call.return_i64(scale_ns_to_unit(monotonic_ns(), unit))
+    return_scaled_time(call, monotonic_ns() as i64, &unit)
 }
 
 fn impl_erlang_system_time_0<'call>(
@@ -237,7 +315,7 @@ fn impl_erlang_system_time_1<'call>(
     let Some(unit) = args.get(0).and_then(parse_time_unit) else {
         return call.raise(CompatExceptionSpec::Badarg);
     };
-    call.return_i64(scale_ns_to_unit(system_ns(), unit))
+    return_scaled_time(call, system_ns() as i64, &unit)
 }
 
 fn impl_erlang_time_offset_0<'call>(
@@ -254,24 +332,7 @@ fn impl_erlang_time_offset_1<'call>(
     let Some(unit) = args.get(0).and_then(parse_time_unit) else {
         return call.raise(CompatExceptionSpec::Badarg);
     };
-    call.return_i64(scale_ns_to_unit(system_ns() - monotonic_ns(), unit))
-}
-
-fn impl_erlang_convert_time_unit_3<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    let Some(time_val) = args.get(0).and_then(|t| t.as_i64()) else {
-        return call.raise(CompatExceptionSpec::Badarg);
-    };
-    let Some(from_u) = args.get(1).and_then(parse_time_unit) else {
-        return call.raise(CompatExceptionSpec::Badarg);
-    };
-    let Some(to_u) = args.get(2).and_then(parse_time_unit) else {
-        return call.raise(CompatExceptionSpec::Badarg);
-    };
-    let res = (i128::from(time_val) * to_u).div_euclid(from_u) as i64;
-    call.return_i64(res)
+    return_scaled_time(call, (system_ns() - monotonic_ns()) as i64, &unit)
 }
 
 fn impl_erts_internal_time_unit_0<'call>(
@@ -397,10 +458,117 @@ fn parse_datetime_arg(term: CompatTermRef<'_>) -> Option<(i64, u32, u32, u32, u3
     let h = u32::try_from(tm.tuple_element(0)?.as_i64()?).ok()?;
     let mi = u32::try_from(tm.tuple_element(1)?.as_i64()?).ok()?;
     let s = u32::try_from(tm.tuple_element(2)?.as_i64()?).ok()?;
-    if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || h > 23 || mi > 59 || s > 59 {
+    if !(1..=12).contains(&mo) || d < 1 || d > days_in_month(y, mo) || h > 23 || mi > 59 || s > 59 {
         return None;
     }
     Some((y, mo, d, h, mi, s))
+}
+
+fn days_in_month(year: i64, month: u32) -> u32 {
+    match month {
+        2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+}
+
+/// Years ERTS's `local_to_univ` and `univ_to_local` accept: from the earliest
+/// year every platform's `mktime` handles up to `INT_MAX - 1`.
+const LOCAL_YEARS: std::ops::RangeInclusive<i64> = 1902..=(i32::MAX as i64 - 1);
+
+/// Map a year onto the same day of the Gregorian 400-year cycle within the
+/// range the time-zone database covers. Weekdays and leap years repeat every
+/// 400 years and far-future dates follow the zone's recurring rule, as with
+/// the C library's 64-bit `mktime` and `localtime_r`.
+fn cycle_shift(year: i64) -> (i32, i64) {
+    if year < 2400 {
+        return (year as i32, 0);
+    }
+    let shift = (year - 2000).div_euclid(400) * 400;
+    ((year - shift) as i32, shift)
+}
+
+fn naive_datetime(
+    year: i32,
+    mo: u32,
+    d: u32,
+    h: u32,
+    mi: u32,
+    s: u32,
+) -> Option<chrono::NaiveDateTime> {
+    chrono::NaiveDate::from_ymd_opt(year, mo, d)?.and_hms_opt(h, mi, s)
+}
+
+fn local_offset_at(utc: chrono::NaiveDateTime) -> i64 {
+    i64::from(Local.offset_from_utc_datetime(&utc).local_minus_utc())
+}
+
+/// The zone's standard and daylight offsets during `year`, in seconds east of
+/// UTC: the two offsets in force in January and in July.
+fn standard_and_daylight_offsets(year: i32) -> Option<(i64, i64)> {
+    let january = local_offset_at(naive_datetime(year, 1, 1, 0, 0, 0)?);
+    let july = local_offset_at(naive_datetime(year, 7, 1, 0, 0, 0)?);
+    Some((january.min(july), january.max(july)))
+}
+
+/// Whether the zone observes daylight time this year, the C library's
+/// `daylight` flag that makes `mktime` honour a DST hint.
+fn zone_has_daylight_time() -> bool {
+    standard_and_daylight_offsets(Utc::now().year()).is_some_and(|(std, dst)| std != dst)
+}
+
+fn split_datetime(dt: chrono::NaiveDateTime, shift: i64) -> (i64, u32, u32, u32, u32, u32) {
+    (
+        i64::from(dt.year()) + shift,
+        dt.month(),
+        dt.day(),
+        dt.hour(),
+        dt.minute(),
+        dt.second(),
+    )
+}
+
+/// ERTS `local_to_univ`: `mktime` with `tm_isdst` set from the hint. A hint
+/// selects the zone's daylight or standard offset; without one, a skipped
+/// local time takes the standard offset in force before the change and a
+/// repeated local time takes its first occurrence.
+fn local_to_universal(
+    (y, mo, d, h, mi, s): (i64, u32, u32, u32, u32, u32),
+    isdst: Option<bool>,
+) -> Option<(i64, u32, u32, u32, u32, u32)> {
+    if !LOCAL_YEARS.contains(&y) {
+        return None;
+    }
+    let (year, shift) = cycle_shift(y);
+    let local = naive_datetime(year, mo, d, h, mi, s)?;
+    let isdst = isdst.filter(|_| zone_has_daylight_time());
+    let (standard, daylight) = standard_and_daylight_offsets(year)?;
+    let offset = match isdst {
+        Some(true) => daylight,
+        Some(false) => standard,
+        None => match Local.from_local_datetime(&local) {
+            chrono::LocalResult::Single(t) | chrono::LocalResult::Ambiguous(t, _) => {
+                i64::from(t.offset().local_minus_utc())
+            }
+            chrono::LocalResult::None => standard,
+        },
+    };
+    let utc = local.checked_sub_signed(chrono::TimeDelta::seconds(offset))?;
+    Some(split_datetime(utc, shift))
+}
+
+/// ERTS `univ_to_local`: `localtime_r` of the universal time.
+fn universal_to_local(
+    (y, mo, d, h, mi, s): (i64, u32, u32, u32, u32, u32),
+) -> Option<(i64, u32, u32, u32, u32, u32)> {
+    if !LOCAL_YEARS.contains(&y) {
+        return None;
+    }
+    let (year, shift) = cycle_shift(y);
+    let utc = naive_datetime(year, mo, d, h, mi, s)?;
+    let local = utc.checked_add_signed(chrono::TimeDelta::seconds(local_offset_at(utc)))?;
+    Some(split_datetime(local, shift))
 }
 
 fn impl_erlang_date_0<'call>(
@@ -496,64 +664,49 @@ fn impl_erlang_universaltime_to_localtime_1<'call>(
     call: &mut CompatNativeCall<'call>,
     args: CompatBifArgs<'call>,
 ) -> CompatOutcome<'call> {
-    let Some((y, mo, d, h, mi, s)) = args.get(0).and_then(parse_datetime_arg) else {
+    let Some((y, mo, d, h, mi, s)) = args
+        .get(0)
+        .and_then(parse_datetime_arg)
+        .and_then(universal_to_local)
+    else {
         return call.raise(CompatExceptionSpec::Badarg);
     };
-    let posix = calendar_to_posix(y, mo, d, h, mi, s);
-    let Some(loc) = Local.timestamp_opt(posix, 0).single() else {
-        return call.raise(CompatExceptionSpec::Badarg);
-    };
-    build_datetime(
-        call,
-        i64::from(loc.year()),
-        loc.month(),
-        loc.day(),
-        loc.hour(),
-        loc.minute(),
-        loc.second(),
-    )
+    build_datetime(call, y, mo, d, h, mi, s)
 }
 
 fn impl_erlang_localtime_to_universaltime_1<'call>(
     call: &mut CompatNativeCall<'call>,
     args: CompatBifArgs<'call>,
 ) -> CompatOutcome<'call> {
-    let Some((y, mo, d, h, mi, s)) = args.get(0).and_then(parse_datetime_arg) else {
-        return call.raise(CompatExceptionSpec::Badarg);
-    };
-    let Some(y32) = i32::try_from(y).ok() else {
-        return call.raise(CompatExceptionSpec::Badarg);
-    };
-    let Some(naive) =
-        chrono::NaiveDate::from_ymd_opt(y32, mo, d).and_then(|nd| nd.and_hms_opt(h, mi, s))
-    else {
-        return call.raise(CompatExceptionSpec::Badarg);
-    };
-    let Some(loc) = Local.from_local_datetime(&naive).earliest() else {
-        return call.raise(CompatExceptionSpec::Badarg);
-    };
-    let utc = loc.with_timezone(&Utc);
-    build_datetime(
-        call,
-        i64::from(utc.year()),
-        utc.month(),
-        utc.day(),
-        utc.hour(),
-        utc.minute(),
-        utc.second(),
-    )
+    local_to_universaltime(call, args, None)
 }
 
 fn impl_erlang_localtime_to_universaltime_2<'call>(
     call: &mut CompatNativeCall<'call>,
     args: CompatBifArgs<'call>,
 ) -> CompatOutcome<'call> {
-    match args.get(1).and_then(|t| t.as_atom_str()).as_deref() {
-        Some("true" | "false" | "undefined") => {
-            impl_erlang_localtime_to_universaltime_1(call, args)
-        }
-        _ => call.raise(CompatExceptionSpec::Badarg),
-    }
+    let isdst = match args.get(1).and_then(|t| t.as_atom_str()).as_deref() {
+        Some("true") => Some(true),
+        Some("false") => Some(false),
+        Some("undefined") => None,
+        _ => return call.raise(CompatExceptionSpec::Badarg),
+    };
+    local_to_universaltime(call, args, isdst)
+}
+
+fn local_to_universaltime<'call>(
+    call: &mut CompatNativeCall<'call>,
+    args: CompatBifArgs<'call>,
+    isdst: Option<bool>,
+) -> CompatOutcome<'call> {
+    let Some((y, mo, d, h, mi, s)) = args
+        .get(0)
+        .and_then(parse_datetime_arg)
+        .and_then(|local| local_to_universal(local, isdst))
+    else {
+        return call.raise(CompatExceptionSpec::Badarg);
+    };
+    build_datetime(call, y, mo, d, h, mi, s)
 }
 
 // ============================================================================
@@ -4153,15 +4306,6 @@ register_erl_cbif!(
     true
 );
 register_erl_cbif!(
-    cbif_convert_time_unit_3,
-    impl_erlang_convert_time_unit_3,
-    "erlang",
-    "convert_time_unit",
-    3,
-    1,
-    true
-);
-register_erl_cbif!(
     cbif_erts_time_unit_0,
     impl_erts_internal_time_unit_0,
     "erts_internal",
@@ -5367,7 +5511,6 @@ pub fn core_bif_link_anchor() -> usize {
         cbif_system_time_1 as *const (),
         cbif_time_offset_0 as *const (),
         cbif_time_offset_1 as *const (),
-        cbif_convert_time_unit_3 as *const (),
         cbif_erts_time_unit_0 as *const (),
         cbif_erts_perf_unit_0 as *const (),
         cbif_unique_integer_0 as *const (),
