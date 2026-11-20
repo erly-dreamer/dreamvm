@@ -233,8 +233,9 @@ The context also sends (`send`), calls typed services under this process's pid
 signals, and arms timers. Do not call a `*_blocking` `Node` method from the
 body; use its async sibling.
 
-With the `beam` feature, `ctx.apply(module, function, &args).await` runs an
-exported BEAM function under this process's pid, mailbox, and process
+With the `beam` feature, `ctx.apply(module, function, &args).await` calls
+`module:function(Args)` as `erlang:apply/3` would (a loaded or BIF export, or a
+module autoloaded from the code path) under this process's pid, mailbox, and process
 dictionary, then resumes the Rust body with the decoded result. An uncaught
 BEAM exception from `apply` ends the process. `apply_caught` returns it as
 `EvalError::Raised { class, reason }` instead. A runtime without BEAM

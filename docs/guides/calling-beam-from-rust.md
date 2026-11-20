@@ -99,8 +99,10 @@ reports the stage in a `CompileError`. See
 
 ## Call BEAM as your Rust process
 
-An async or fiber process can run an exported BEAM function under its own
-identity. BEAM observes the original pid, mailbox, and process dictionary, and
+An async or fiber process can call `Module:Function(Args)` under its own
+identity. The call resolves as `erlang:apply/3` does: a loaded export, a BIF
+such as `erlang:abs/1`, or a module that the code path autoloads on first use.
+BEAM observes the original pid, mailbox, and process dictionary, and
 the Rust body resumes with the decoded result:
 
 ```rust

@@ -1343,7 +1343,10 @@ impl<'y> Fiber<'y> {
         }
     }
 
-    /// Invokes a `.beam` `M:F(Args)` on this fiber's **own** PID (`SuspendedContinuation`).
+    /// Calls `M:F(Args)` as this fiber: the same pid, mailbox, and process dictionary.
+    ///
+    /// It resolves as `erlang:apply/3` does: a loaded or BIF export, or a module
+    /// autoloaded from the code path.
     ///
     /// # Errors
     ///
@@ -1380,7 +1383,10 @@ impl<'y> Fiber<'y> {
         }
     }
 
-    /// Invokes a `.beam` `M:F(Args)` on this fiber's **own** PID, catching BEAM exceptions.
+    /// Calls `M:F(Args)` as this fiber, catching BEAM exceptions.
+    ///
+    /// It resolves as `erlang:apply/3` does: a loaded or BIF export, or a module
+    /// autoloaded from the code path.
     ///
     /// # Errors
     ///

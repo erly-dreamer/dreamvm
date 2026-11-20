@@ -879,7 +879,10 @@ impl AsyncCtx {
         self.inner.call(target, &req, timeout).await
     }
 
-    /// Invokes a `.beam` `M:F(Args)` on this actor's **own** PID (`SuspendedContinuation`).
+    /// Calls `M:F(Args)` as this process: the same pid, mailbox, and process dictionary.
+    ///
+    /// It resolves as `erlang:apply/3` does: a loaded or BIF export, or a module
+    /// autoloaded from the code path.
     ///
     /// # Errors
     ///
@@ -994,7 +997,10 @@ impl AsyncCtx {
         crate::process_effects::read_timer(self, timer)
     }
 
-    /// Invokes a `.beam` `M:F(Args)` on this actor's **own** PID, catching BEAM exceptions.
+    /// Calls `M:F(Args)` as this process, catching BEAM exceptions.
+    ///
+    /// It resolves as `erlang:apply/3` does: a loaded or BIF export, or a module
+    /// autoloaded from the code path.
     ///
     /// # Errors
     ///
