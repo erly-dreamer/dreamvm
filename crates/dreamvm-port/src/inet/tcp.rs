@@ -334,7 +334,7 @@ impl Desc {
         if self.state & F_ACC != 0 {
             return (!self.accepts.is_empty(), false);
         }
-        if !self.is_connected() {
+        if !self.is_connected() || self.ignored {
             return (false, false);
         }
         let read = !self.read_closed && (self.opts.active != Active::Passive || self.op.is_some());
@@ -725,7 +725,7 @@ impl Desc {
         if len == 0 {
             return Sent::Ok;
         }
-        if self.opts.delay_send {
+        if self.opts.delay_send || self.ignored {
             self.enqueue(bytes);
             return Sent::Ok;
         }

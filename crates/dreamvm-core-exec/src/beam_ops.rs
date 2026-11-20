@@ -11648,3 +11648,13 @@ fn try_eval_host_boot_bif(
         _ => None,
     }
 }
+
+/// Whether signals sent to `pid` wait in its signal queue. `loop_rec` at the end of
+/// the message queue yields so the scheduler takes them in first, as OTP's receive
+/// does before it gives up on an empty queue (`erts_proc_sig_receive_helper`). A
+/// message a port delivered during the caller's own `port_control/3` is then seen by
+/// an `after 0` that follows.
+pub fn has_unreceived_signals(kctx: Option<&crate::cluster::KernelTurnCtx<'_>>, pid: RawWord) -> bool {
+    kctx.and_then(|k| k.dir.slot_for_pid(pid))
+        .is_some_and(|slot| slot.has_pending_signals())
+}

@@ -4484,8 +4484,7 @@ type AtomOrPair<'a> = (&'a str, Option<&'a str>);
 #[cfg(feature = "beam")]
 fn seed_host_persistent_terms(cs: &CodeServer, atoms: &AtomTable) {
     let mut owner = RegionOwner::with_literals(128, 32, Arc::clone(cs.global_literals()));
-    let pairs: [(AtomOrPair<'_>, AtomOrPair<'_>); 3] = [
-        (("kernel", Some("inet_backend")), ("socket", None)),
+    let pairs: [(AtomOrPair<'_>, AtomOrPair<'_>); 2] = [
         (("erl_prim_loader", None), ("efile", Some("undefined"))),
         (("dreamvm_user_io", Some("encoding")), ("unicode", None)),
     ];

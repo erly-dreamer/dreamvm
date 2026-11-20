@@ -55,6 +55,7 @@ mod req {
     pub(super) const GETOPTS: u32 = 8;
     pub(super) const GETSTAT: u32 = 11;
     pub(super) const GETHOSTNAME: u32 = 12;
+    pub(super) const FDOPEN: u32 = 13;
     pub(super) const GETFD: u32 = 14;
     pub(super) const GETTYPE: u32 = 15;
     pub(super) const GETSTATUS: u32 = 16;
@@ -63,6 +64,7 @@ mod req {
     pub(super) const SUBSCRIBE: u32 = 24;
     pub(super) const ACCEPT: u32 = 26;
     pub(super) const LISTEN: u32 = 27;
+    pub(super) const IGNOREFD: u32 = 28;
     pub(super) const GETLADDRS: u32 = 29;
     pub(super) const GETPADDRS: u32 = 30;
     pub(super) const TCP_RECV: u32 = 42;
@@ -139,6 +141,9 @@ pub struct InetHost {
     atom_table: Arc<AtomTable>,
     atoms: Atoms,
     reactor: Arc<Reactor>,
+    /// A pidfd for this process, through which `FDOPEN` duplicates a descriptor
+    /// it is handed by number.
+    own_pidfd: OnceLock<Option<OwnedFd>>,
 }
 
 impl InetHost {
@@ -175,7 +180,18 @@ impl InetHost {
             atom_table,
             atoms,
             reactor: Arc::new(Reactor::default()),
+            own_pidfd: OnceLock::new(),
         }
+    }
+
+    /// Duplicates this process's descriptor `raw` (`pidfd_getfd`).
+    fn dup_own_fd(&self, raw: i32) -> rustix::io::Result<OwnedFd> {
+        use rustix::process::{PidfdFlags, PidfdGetfdFlags, getpid, pidfd_getfd, pidfd_open};
+        let pidfd = self
+            .own_pidfd
+            .get_or_init(|| pidfd_open(getpid(), PidfdFlags::empty()).ok());
+        let pidfd = pidfd.as_ref().ok_or(rustix::io::Errno::NOSYS)?;
+        pidfd_getfd(pidfd, raw, PidfdGetfdFlags::empty())
     }
 
     fn atom(&self, name: &str) -> u32 {
@@ -335,6 +351,10 @@ struct Desc {
     read_closed: bool,
     fake_name: Option<SocketAddrAny>,
     fake_peer: Option<SocketAddrAny>,
+    /// The descriptor number `FDOPEN` was given, which `GETFD` reports.
+    donor_fd: Option<i32>,
+    /// `IGNOREFD`: readiness is not watched and sends only queue.
+    ignored: bool,
     /// UDP: the connected peer.
     remote: Option<SocketAddrAny>,
     /// UDP: the port timer a receive arms (`driver_set_timer`).
@@ -378,6 +398,8 @@ impl Desc {
             read_closed: false,
             fake_name: None,
             fake_peer: None,
+            donor_fd: None,
+            ignored: false,
             remote: None,
             timer: None,
             deferred_exit: None,
@@ -435,10 +457,25 @@ impl Desc {
             req::GETTYPE => self.gettype(),
             req::GETFD => match &self.socket {
                 Some(fd) if self.is_open() => {
-                    ok(&std::os::fd::AsRawFd::as_raw_fd(fd.as_ref()).to_be_bytes())
+                    let raw = self
+                        .donor_fd
+                        .unwrap_or_else(|| std::os::fd::AsRawFd::as_raw_fd(fd.as_ref()));
+                    ok(&raw.to_be_bytes())
                 }
                 _ => error("einval"),
             },
+            req::FDOPEN => self.fdopen(cx, data),
+            req::IGNOREFD => {
+                if !self.is_connected() {
+                    return error("enotconn");
+                }
+                match (self.proto, data, self.ignored) {
+                    (InetProto::Tcp, [1], false) => self.ignored = true,
+                    (InetProto::Tcp, [0], true) => self.ignored = false,
+                    _ => return error("einval"),
+                }
+                ok(&[])
+            }
             req::GETHOSTNAME => {
                 if data.is_empty() {
                     ok(rustix::system::uname().nodename().to_bytes())
@@ -646,6 +683,49 @@ impl Desc {
             }
             Err(e) => errno_reply(e),
         }
+    }
+
+    /// `FDOPEN`: `[Family, Type, Fd:32]` or `[Family, Type, Fd:32, Bound:32]`. The port
+    /// works on its own duplicate of the descriptor and never closes the donor's
+    /// (`prebound`); `GETFD` keeps answering the donor's number.
+    fn fdopen(&mut self, cx: &Ctx<'_>, data: &[u8]) -> Vec<u8> {
+        if data.len() != 6 && data.len() != 10 {
+            return error("einval");
+        }
+        let Some(family) = Family::from_code(data[0]) else {
+            return error("eafnosupport");
+        };
+        let want_kind = match self.proto {
+            InetProto::Tcp => 1,
+            InetProto::Udp => 2,
+        };
+        if data[1] != want_kind {
+            return error("einval");
+        }
+        let Some(raw) = be32(&data[2..]).map(|fd| fd as i32) else {
+            return error("einval");
+        };
+        let bound = data.len() == 6 || be32(&data[6..]).is_some_and(|b| b != 0);
+        let fd = match cx.host.dup_own_fd(raw) {
+            Ok(fd) => fd,
+            Err(e) => return errno_reply(e),
+        };
+        if bound {
+            match rustix::net::getsockname(&fd) {
+                Ok(name) if name.address_family() == family.os() => {}
+                Ok(_) => return error("einval"),
+                Err(e) => return errno_reply(e),
+            }
+        }
+        let _ = rustix::io::ioctl_fionbio(&fd, true);
+        self.state = STATE_OPEN;
+        if self.proto == InetProto::Tcp && matches!(rustix::net::getpeername(&fd), Ok(Some(_))) {
+            self.state = STATE_CONNECTED;
+        }
+        self.socket = Some(Arc::new(fd));
+        self.family = Some(family);
+        self.donor_fd = Some(raw);
+        ok(&[])
     }
 
     /// What the reactor should wait for.
@@ -906,6 +986,10 @@ impl PortDriver for InetDriver {
 
     fn output_busy(&self) -> bool {
         self.0.lock().busy
+    }
+
+    fn queue_size(&self) -> Option<usize> {
+        Some(self.0.lock().output_len)
     }
 
     fn control(&self, command: u32, data: &[u8]) -> Result<Vec<u8>, u32> {

@@ -1643,6 +1643,13 @@ pub fn run_turn_with_kernel(
                     }
                     peeked = env.mailbox.peek_at_cursor(*env.msg_head, env.save_cursor);
                 }
+                if peeked.is_none()
+                    && crate::beam_ops::has_unreceived_signals(kctx.as_deref(), env.self_pid)
+                {
+                    *env.pc = pc as u32;
+                    *env.reductions_left = reds;
+                    return TurnOutcome::YIELD;
+                }
                 if let Some(msg) = peeked {
                     write_reg16(env.regs, env.saved_words, insn.reg_a16(), msg);
                     pc += 1;

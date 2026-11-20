@@ -1558,6 +1558,11 @@ pub extern "C" fn rt_exec_complex(
             }
             x if x == Opcode::BLoopRec as u8 => {
                 let mut peeked = env.mailbox.peek_at_cursor(*env.msg_head, env.save_cursor);
+                let unreceived = peeked.is_none()
+                    && dreamvm_core_exec::beam_ops::has_unreceived_signals(
+                        kctx.as_deref(),
+                        env.self_pid,
+                    );
                 if peeked.is_none()
                     && let Some(kc) = kctx
                 {
@@ -1570,6 +1575,11 @@ pub extern "C" fn rt_exec_complex(
                         ));
                     }
                     peeked = env.mailbox.peek_at_cursor(*env.msg_head, env.save_cursor);
+                }
+                if peeked.is_none() && unreceived {
+                    *env.pc = pc as u32;
+                    *env.reductions_left = reds;
+                    return Err(TurnOutcome::YIELD);
                 }
                 if let Some(msg) = peeked {
                     write_reg16(env.regs, env.saved_words, insn.reg_a16(), msg);

@@ -317,6 +317,12 @@ pub trait PortDriver: Send + Sync {
     fn output_busy(&self) -> bool {
         false
     }
+
+    /// Bytes a driver that queues output itself still holds (`driver_sizeq`), which
+    /// `port_info(Port, queue_size)` reports instead of the table's queue.
+    fn queue_size(&self) -> Option<usize> {
+        None
+    }
 }
 
 /// Zero-overhead simulated nonblocking TCP socket driver (`tcp_inet`) supporting configurable
@@ -529,6 +535,14 @@ impl PortDriverKind {
         match self {
             Self::Custom(d) => d.output_busy(),
             _ => false,
+        }
+    }
+
+    #[inline]
+    pub fn queue_size(&self) -> Option<usize> {
+        match self {
+            Self::Custom(d) => d.queue_size(),
+            _ => None,
         }
     }
 
@@ -3106,7 +3120,11 @@ impl PortTable {
             output_bytes: inner.output_bytes,
             input_msgs: inner.input_msgs,
             output_msgs: inner.output_msgs,
-            pending_output_bytes: inner.pending_output_bytes,
+            pending_output_bytes: inner
+                .driver
+                .as_ref()
+                .and_then(|d| d.queue_size())
+                .unwrap_or(inner.pending_output_bytes),
             high_watermark: inner.high_watermark,
             low_watermark: inner.low_watermark,
             busy: inner.busy,

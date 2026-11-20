@@ -1997,15 +1997,6 @@ fn seed_core_boot_persistent_terms(cs: &CodeServer, atoms: &AtomTable) {
     let mut owner = RegionOwner::with_literals(128, 32, Arc::clone(cs.global_literals()));
     let pairs = [
         (
-            EtfTerm::Tuple(vec![
-                EtfTerm::Atom(Atom::known("kernel")),
-                EtfTerm::Atom(
-                    Atom::from_utf8(b"inet_backend").unwrap_or_else(|_| Atom::known("undefined")),
-                ),
-            ]),
-            EtfTerm::Atom(Atom::from_utf8(b"socket").unwrap_or_else(|_| Atom::known("undefined"))),
-        ),
-        (
             EtfTerm::Atom(
                 Atom::from_utf8(b"erl_prim_loader").unwrap_or_else(|_| Atom::known("undefined")),
             ),
