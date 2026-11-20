@@ -52,8 +52,8 @@ struct KnownAnswer {
 
 fn roundtrip_decode<In: Encode, Out: for<'a> Decode<'a>>(payload: &In) -> Out {
     let atoms = Arc::new(AtomTable::with_bootstrap());
-    let slab =
-        encode_to_detached_slab(payload, Arc::clone(&atoms), None).expect("encode to detached slab");
+    let slab = encode_to_detached_slab(payload, Arc::clone(&atoms), None)
+        .expect("encode to detached slab");
     let scratch = TurnByteScratch::new();
     slab.with_turn_read(&[], |read, root| {
         TurnDecoder::new(read, &atoms, &scratch).decode(root)

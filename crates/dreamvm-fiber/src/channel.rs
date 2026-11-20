@@ -1,454 +1,318 @@
-//! The ambient per-poll fiber channel (the resume protocol's transport).
-//!
-//! The poller, which holds `&mut Process`, installs this thread-local channel
-//! around each fiber poll. A suspending method reads its completion payload,
-//! records its next request, and yields. The future never touches the process;
-//! after a pending poll, the scheduler applies the request to process state.
-//!
-//! Plain `thread_local` + `RefCell`: fibers poll at slot cadence, so there
-//! is no perf case for raw pointers here, and the slot is empty except
-//! inside a fiber poll on the owning scheduler thread.
+//! Ambient per-step fiber channel between a stackful [`Fiber`](crate::Fiber) body
+//! and its scheduler-pinned host driver.
 
 use std::cell::{Cell, RefCell};
+use std::time::{Duration, Instant};
 
-use dreamvm_messaging::{
-    ProcessApplyArguments, ProcessApplyResult, ProcessApplyTarget, ReplyScope, Sig,
-};
-use dreamvm_nif::ExceptionClass;
+use dreamvm_core_bif::nif_rustler_bridge::DetachedTermSlab;
+use erly_symbols::Ref as ErlRef;
 
-use dreamvm_nif::EncodeRecipe;
+use crate::handle::{FiberApplyError, FiberCallError, FiberDest, FiberSendError, ReplyTo};
 
-use dreamvm_term::OwnedTerm;
+/// Maximum number of fiber verbs permitted during a teardown unwind if user
+/// code catches cancellation in a loop.
+pub const MAX_TEARDOWN_VERBS: usize = 32;
 
-use dreamvm_term::{Pid, Ref};
-use erly_symbols::{Atom, NodeName};
-
-/// The result the scheduler provides when resuming a parked fiber operation.
-#[derive(Debug)]
-pub enum Resume {
-    /// One owner-managed same-process request completed after cleanup.
-    ProcessRequest(Result<OwnedTerm, dreamvm_messaging::ProcessCallError>),
-    /// Input-ordered fan-out results after all admitted siblings retired.
-    ProcessRequests(Vec<(Pid, Result<OwnedTerm, dreamvm_messaging::ProcessCallError>)>),
-    /// Fan-out storage was refused before any destination was published.
-    ProcessRequestsUnavailable,
-    /// First poll: no verb is parked; the body (or its next segment) just runs.
-    Start,
-    /// The exact child startup transaction committed Ready and released this
-    /// fiber's cold startup park.
-    StartupReleased,
-    /// A mailbox await resolved: the message the scheduler's slot-entry
-    /// `take_matching` removed from the inbox, already detached (the fiber
-    /// tier spawns with `message_queue_data = off_heap`).
-    Message(OwnedTerm),
-    /// A deadline-bearing await expired with no match.
-    TimedOut,
-    /// A timer (`sleep`) fired.
-    TimerFired,
-    /// A non-value VM effect (`send`) completed: the fiber resumes and
-    /// continues (the effect-surface counterpart of `Message`, carrying no
-    /// payload). The effect took place scheduler-side while the fiber was
-    /// parked.
-    EffectDone,
-    /// A destination needed BEAM resolution, but this runtime has no BEAM
-    /// engine or the resolver did not return a pid.
-    EffectUnroutable,
-    /// A lifecycle target did not exist when the effect was applied.
-    EffectNoProcess,
-    /// The runtime cannot route this lifecycle effect to a remote process.
-    EffectRemoteUnsupported,
-    /// This runtime has no OS-signal delivery service.
-    EffectSignalUnsupported,
-    /// A demonitor completed; `true` means the monitor was active.
-    Demonitored(bool),
-    /// A timer was armed, carrying the reference the owning scheduler's wheel
-    /// minted for it.
-    TimerArmed(Ref),
-    /// A timer read or cancel completed with its remaining milliseconds.
-    TimerAccess(Option<u64>),
-    /// Node monitoring was armed, with the subscribe-then-snapshot view.
-    NodeSnapshot(Vec<NodeName>),
-    /// A crash-isolated BEAM eval returned normally.
-    EvalReturn(OwnedTerm),
-    /// A crash-isolated BEAM eval raised, preserving its exception parts.
-    EvalRaised {
-        /// Whether the runner raised an `error`, `exit`, or `throw`.
-        class: ExceptionClass,
-
-        /// Exact canonical owned exception reason.
-        reason: OwnedTerm,
-
-        /// Exact canonical owned stacktrace.
-        stacktrace: OwnedTerm,
+/// Request recorded by a suspending [`Fiber`](crate::Fiber) method before
+/// yielding to the scheduler driver.
+pub enum FiberDesire {
+    /// Wait for the next mailbox message, optionally bounded by `deadline`.
+    Recv {
+        /// Monotonic wall-clock deadline, or `None` for an unbounded wait.
+        deadline: Option<Instant>,
     },
-    /// The eval deadline elapsed and the transient runner was cancelled.
-    EvalTimedOut,
-    /// This runtime has no BEAM engine in which to run the requested MFA.
-    EvalUnavailable,
-    /// Detached application terminal, published after original fiber restoration.
-    ApplyResult(ProcessApplyResult),
-    /// A `self_pid` query resolved: the fiber's own pid, which the poller knows
-    /// (it polls by pid). Cached on the `Fiber` after the first query.
-    SelfPid(Pid),
-    /// The runtime does not provide the routing mechanism required by the call
-    /// destination (for example, a remote name in a native-only process kernel).
-    CallUnroutable,
-}
-
-/// When an armed timer should fire.
-///
-/// The two arms are OTP's `{abs, false}` (the default) and `{abs, true}` options
-/// to `erlang:start_timer/4` and `erlang:send_after/4`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TimerDeadline {
-    /// Fire `ms` milliseconds after the scheduler applies the arm request.
-    After(u64),
-    /// Fire at this absolute point on the VM monotonic millisecond clock, the
-    /// clock `erlang:monotonic_time(millisecond)` reports. A deadline already
-    /// past fires at the next expiry sweep.
-    At(u64),
-}
-
-/// What a suspending method asks the poller to arm before parking. The poller
-/// applies it while holding `&mut Process`.
-///
-/// The two mailbox forms have intentionally different behavior:
-///
-/// - [`MailboxAny`](Self::MailboxAny): the plain `receive Msg -> Msg end`,
-///   taking the head of the queue regardless of shape. `Inbox::try_receive`
-///   provides this head-of-queue FIFO behavior.
-/// - [`MailboxRefs`](Self::MailboxRefs): `recv_refs`, the gen_call reply
-///   await, taking the first message carrying one of `refs` at the fixed OTP
-///   reply position. This uses `MailboxAwait::take_matching`; the fiber
-///   boundary unwraps its `{ok, Msg}` result.
-#[derive(Debug)]
-pub enum Desire {
-    /// Admit one cancellable service request under this original process.
-    Request {
-        /// Resolved destination; registry execution precedes this operation.
-        server: dreamvm_messaging::Dest,
-        /// Original request encoded once on the coroutine's own stack.
-        req: EncodeRecipe,
-        /// One post-resolution deadline covering admission, send and reply.
-        deadline: Option<std::time::Instant>,
+    /// Non-blocking mailbox poll returning `FiberResume::MaybeMessage`.
+    TryRecv,
+    /// Cooperative timer park until `deadline`.
+    Sleep {
+        /// Monotonic deadline at which to resume.
+        deadline: Instant,
     },
-    /// Scatter one encoded request with independent correlation per input.
-    Requests {
-        /// Servers in caller order, including duplicates.
-        servers: Vec<Pid>,
-        /// One original encoded request shared by the admitted sends.
-        req: EncodeRecipe,
-        /// One deadline for the complete fan-out.
-        deadline: Option<std::time::Instant>,
-    },
-    /// Park the scheduler-owned fiber behind its exact child startup terminal.
-    ///
-    /// Unlike a timer or mailbox wait, this cold construction-only park is
-    /// released only by the generation-qualified child transaction. The
-    /// coroutine-drop resume deliberately carries no payload back into a
-    /// second fiber verb.
-    #[doc(hidden)]
-    StartupTerminal,
-    /// Yield one source-free selected decode slice. The exact session remains
-    /// on the coroutine stack and no resident process state is touched.
-    DecodeYield,
-    /// Park on the mailbox until any message arrives (head of queue).
-    MailboxAny {
-        /// Relative timeout in monotonic milliseconds, or `None` for an
-        /// `infinity` `recv`. `Some(ms)` is a `recv_timeout` resolving to
-        /// [`Resume::TimedOut`].
-        deadline_ms: Option<u64>,
-    },
-    /// Park until a message carrying one of `refs` at the fixed reply position
-    /// arrives (`recv_refs`, the gen_call reply await). `deadline_ms` is a
-    /// relative timeout resolving to [`Resume::TimedOut`].
-    MailboxRefs {
-        /// The watched refs, by equality at the fixed OTP reply positions.
-        refs: Vec<Ref>,
-        /// Relative timeout in monotonic milliseconds, or `None` for `infinity`.
-        deadline_ms: Option<u64>,
-    },
-    /// Park until the timer fires (`sleep`).
-    SleepMs(u64),
-    /// `self_pid`: ask the poller (which knows the pid it polls by) for this
-    /// fiber's own pid. Resolves to [`Resume::SelfPid`] on the next poll.
-    SelfPid,
-    /// `pg_monitor` setup: arm the process's PG kernel-mask bit so subsequent
-    /// `{Ref, join|leave, Group, Pids}` deltas classify as
-    /// `Delivery::PgJoin`/`PgLeave`. Resolves to
-    /// [`Resume::EffectDone`]; the `{subscribe, ..}` gen_call rides a separate
-    /// [`Request`](Self::Request) after it (so deltas from subscription onward
-    /// are already recognised).
-    ArmPgMask,
-    /// Subscribe this process to node-up and node-down deliveries and return
-    /// the connected-node snapshot observed after subscription.
-    MonitorNodes,
-    /// Subscribe this process to typed deliveries for one OS signal.
-    TrapSignal {
-        /// The signal to route to this process.
-        signal: Sig,
-    },
-    /// Select original orderly system_limit after a contained source incident.
-    /// The owning scheduler retires the coroutine without resuming it.
-    #[doc(hidden)]
-    SystemLimit,
-    /// Enter interpreted BEAM under this fiber's original process identity.
-    Apply {
-        /// Loaded MFA or owned fun, resolved by ordinary interpreter dispatch.
-        target: ProcessApplyTarget,
-        /// Detached arguments retained through admission and suspension.
-        arguments: ProcessApplyArguments,
-        /// Whether an exception returns to this original continuation.
-        caught: bool,
-    },
-    /// Run an MFA in a crash-isolated transient BEAM process.
-    Eval {
-        /// Target module.
-        module: Atom,
-        /// Target function.
-        function: Atom,
-
-        /// Destination-owned argument recipes retained across the suspension.
-        args: Vec<EncodeRecipe>,
-        /// Relative deadline in monotonic milliseconds.
-        deadline_ms: u64,
-    },
-    /// `send`: hand a fire-and-forget message out. The poller routes `dest` (a
-    /// pid, process alias, local registered-name atom, or `{Name, Node}` term)
-    /// through the resident owner's normal routing and delivers `msg` under its
-    /// `&mut Scheduler`, then resumes with [`Resume::EffectDone`]. Both terms
-    /// are already encoded by the verb.
+    /// Fire-and-forget message send.
     Send {
-        /// Canonical selected destination.
-        dest: dreamvm_messaging::Dest,
-
-        /// Destination-owned message recipe.
-        msg: EncodeRecipe,
+        /// Target process or local registered name.
+        dest: FiberDest,
+        /// Detached encoded message payload.
+        payload: Box<DetachedTermSlab>,
     },
-    /// Establish a bidirectional link to a pid.
+    /// Fire-and-forget OTP `{'$gen_cast', Msg}` send.
+    Cast {
+        /// Target process or local registered name.
+        dest: FiberDest,
+        /// Detached encoded cast payload.
+        payload: Box<DetachedTermSlab>,
+    },
+    /// Reply to a received `$gen_call` envelope.
+    Reply {
+        /// Caller routing tag from [`Delivery::Call`](crate::Delivery::Call).
+        to: ReplyTo,
+        /// Detached encoded reply payload.
+        payload: Box<DetachedTermSlab>,
+    },
+    /// Synchronous-style cooperative OTP `$gen_call` request.
+    Call {
+        /// Target server process or local registered name.
+        dest: FiberDest,
+        /// Detached encoded request payload.
+        req: Box<DetachedTermSlab>,
+        /// Timeout covering resolution, send, and reply wait.
+        timeout: Duration,
+    },
+    /// Bidirectional process link.
     Link {
-        /// The peer pid.
-        target: Pid,
+        /// Target process or local registered name.
+        dest: FiberDest,
     },
-    /// Remove a link to a pid. This is idempotent when the link or peer
-    /// no longer exists.
+    /// Remove a bidirectional process link.
     Unlink {
-        /// The peer pid.
-        target: Pid,
+        /// Target process or local registered name.
+        dest: FiberDest,
     },
-    /// Send a direct `exit/2` signal to a pid.
-    Exit {
-        /// The process receiving the signal.
-        target: Pid,
-
-        /// Destination-owned exit-reason recipe.
-        reason: EncodeRecipe,
-    },
-    /// Establish a process monitor under an already-minted ref.
+    /// Establish a unidirectional process monitor.
     Monitor {
-        /// The target pid.
-        target: Pid,
-        /// The monitor ref minted by the fiber.
-        ref_: Ref,
+        /// Target process or local registered name.
+        dest: FiberDest,
     },
     /// Remove a process monitor.
     Demonitor {
-        /// The monitor ref to remove.
-        ref_: Ref,
+        /// Monitor reference returned by `Fiber::monitor`.
+        mref: ErlRef,
     },
-    /// Arm a one-shot timer.
-    ///
-    /// The owning scheduler's [`TimerWheel`](dreamvm_timer::TimerWheel) mints
-    /// the reference and returns it as [`Resume::TimerArmed`]. The fiber cannot
-    /// mint it itself: OTP stamps the arming scheduler's one-based thread id
-    /// into the reference's second id word, and only the wheel knows which
-    /// scheduler it belongs to. A reference minted without that stamp reads back
-    /// as "no arming home", so a `cancel_timer` or `read_timer` issued from BEAM
-    /// code on a sibling scheduler would look in the wrong wheel and report the
-    /// timer already gone.
-    ArmTimer {
-        /// Canonical selected timer destination.
-        dest: dreamvm_messaging::Dest,
-        /// When the timer should fire.
-        when: TimerDeadline,
+    /// Send a direct exit signal to `dest`.
+    Exit {
+        /// Target process or local registered name.
+        dest: FiberDest,
+        /// Exit reason atom name.
+        reason_atom: String,
+    },
+    /// Enable or disable `trap_exit` on this fiber's own process.
+    TrapExit {
+        /// Whether linked exit signals arrive as `Delivery::Exit` messages.
+        enabled: bool,
+    },
+    /// Register a local process name for this fiber's own PID.
+    Register {
+        /// Local process name.
+        name: String,
+    },
+    /// Execute a `.beam` `M:F(Args)` on this fiber's **own** PID (`SuspendedContinuation`).
+    ApplyBeam {
+        /// Target module name.
+        module: String,
+        /// Target function name.
+        function: String,
+        /// Encoded argument slabs.
+        args: Vec<DetachedTermSlab>,
+        /// Whether BEAM exceptions return as `Err(FiberApplyError::Caught)` rather than exiting.
+        catch_exceptions: bool,
+    },
+    /// Execute a `.beam` `M:F(Args)` on a crash-isolated runner actor with `timeout`.
+    EvalIsolated {
+        /// Target module name.
+        module: String,
+        /// Target function name.
+        function: String,
+        /// Encoded argument slabs.
+        args: Vec<DetachedTermSlab>,
+        /// Bounded execution timeout.
+        timeout: Duration,
+    },
+}
 
-        /// Destination-owned timer payload recipe.
-        msg: EncodeRecipe,
-        /// Whether to deliver `{timeout, Ref, Msg}` instead of bare `Msg`.
-        wrapped: bool,
-    },
-    /// Read or cancel a one-shot timer.
-    AccessTimer {
-        /// Timer identity to inspect.
-        ref_: Ref,
-        /// `true` cancels; `false` only reads.
-        cancel: bool,
-    },
-    /// Resolve `module:whereis_name(name)` as the original process. Return its
-    /// caught apply result so the coroutine can continue its send or call.
-    /// The payload and any timeout remain on the original parked stack.
-    ResolveName {
-        /// `global` or the module from a `{via, Module, Name}` destination.
-        module: Atom,
-        /// Destination-owned name recipe passed to `whereis_name/1`.
-        name: EncodeRecipe,
-    },
+impl std::fmt::Debug for FiberDesire {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Recv { deadline } => f.debug_struct("Recv").field("deadline", deadline).finish(),
+            Self::TryRecv => f.write_str("TryRecv"),
+            Self::Sleep { deadline } => {
+                f.debug_struct("Sleep").field("deadline", deadline).finish()
+            }
+            Self::Send { dest, .. } => f.debug_struct("Send").field("dest", dest).finish(),
+            Self::Cast { dest, .. } => f.debug_struct("Cast").field("dest", dest).finish(),
+            Self::Reply { to, .. } => f.debug_struct("Reply").field("to", to).finish(),
+            Self::Call { dest, timeout, .. } => f
+                .debug_struct("Call")
+                .field("dest", dest)
+                .field("timeout", timeout)
+                .finish(),
+            Self::Link { dest } => f.debug_struct("Link").field("dest", dest).finish(),
+            Self::Unlink { dest } => f.debug_struct("Unlink").field("dest", dest).finish(),
+            Self::Monitor { dest } => f.debug_struct("Monitor").field("dest", dest).finish(),
+            Self::Demonitor { mref } => f.debug_struct("Demonitor").field("mref", mref).finish(),
+            Self::Exit { dest, reason_atom } => f
+                .debug_struct("Exit")
+                .field("dest", dest)
+                .field("reason_atom", reason_atom)
+                .finish(),
+            Self::TrapExit { enabled } => f
+                .debug_struct("TrapExit")
+                .field("enabled", enabled)
+                .finish(),
+            Self::Register { name } => f.debug_struct("Register").field("name", name).finish(),
+            Self::ApplyBeam {
+                module,
+                function,
+                args,
+                catch_exceptions,
+            } => f
+                .debug_struct("ApplyBeam")
+                .field("module", module)
+                .field("function", function)
+                .field("arity", &args.len())
+                .field("catch_exceptions", catch_exceptions)
+                .finish(),
+            Self::EvalIsolated {
+                module,
+                function,
+                args,
+                timeout,
+            } => f
+                .debug_struct("EvalIsolated")
+                .field("module", module)
+                .field("function", function)
+                .field("arity", &args.len())
+                .field("timeout", timeout)
+                .finish(),
+        }
+    }
+}
+
+/// Completion payload supplied by the scheduler driver when resuming a parked fiber.
+pub enum FiberResume {
+    /// Initial coroutine entry before any verb has parked.
+    Start,
+    /// Mailbox message popped from the actor's inbox.
+    Message(Box<DetachedTermSlab>),
+    /// Result of a non-blocking `TryRecv` check.
+    MaybeMessage(Option<Box<DetachedTermSlab>>),
+    /// Finite `recv_timeout` deadline elapsed with no message.
+    TimedOut,
+    /// `sleep` deadline elapsed.
+    Slept,
+    /// Completion of `Send`, `Cast`, `Reply`, `Link`, `Unlink`, or `Exit`.
+    SendResult(Result<(), FiberSendError>),
+    /// Completion of a cooperative `$gen_call`.
+    CallResult(Result<Box<DetachedTermSlab>, FiberCallError>),
+    /// Completion of `Monitor`.
+    Monitored(Result<ErlRef, FiberSendError>),
+    /// Completion of a unit effect (`Demonitor`, `TrapExit`).
+    EffectDone,
+    /// Completion of `Register`.
+    Registered(Result<(), String>),
+    /// Completion of `ApplyBeam` or `EvalIsolated`.
+    ApplyResult(Result<Box<DetachedTermSlab>, FiberApplyError>),
+}
+
+impl std::fmt::Debug for FiberResume {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Start => f.write_str("Start"),
+            Self::Message(_) => f.write_str("Message(..)"),
+            Self::MaybeMessage(Some(_)) => f.write_str("MaybeMessage(Some(..))"),
+            Self::MaybeMessage(None) => f.write_str("MaybeMessage(None)"),
+            Self::TimedOut => f.write_str("TimedOut"),
+            Self::Slept => f.write_str("Slept"),
+            Self::SendResult(r) => f.debug_tuple("SendResult").field(r).finish(),
+            Self::CallResult(Ok(_)) => f.write_str("CallResult(Ok(..))"),
+            Self::CallResult(Err(e)) => {
+                f.debug_tuple("CallResult").field(&Err::<(), _>(e)).finish()
+            }
+            Self::Monitored(r) => f.debug_tuple("Monitored").field(r).finish(),
+            Self::EffectDone => f.write_str("EffectDone"),
+            Self::Registered(r) => f.debug_tuple("Registered").field(r).finish(),
+            Self::ApplyResult(Ok(_)) => f.write_str("ApplyResult(Ok(..))"),
+            Self::ApplyResult(Err(e)) => f
+                .debug_tuple("ApplyResult")
+                .field(&Err::<(), _>(e))
+                .finish(),
+        }
+    }
+}
+
+struct ChannelState {
+    resume: Option<FiberResume>,
+    desire: Option<FiberDesire>,
 }
 
 thread_local! {
-    /// The per-poll slot. `None` outside a fiber poll; `Some` only between
-    /// the poller's install and clear on the owning scheduler thread.
     static FIBER_CHANNEL: RefCell<Option<ChannelState>> = const { RefCell::new(None) };
-    /// Verbs executed during fiber teardown outside an installed channel.
     static TEARDOWN_VERB_COUNT: Cell<usize> = const { Cell::new(0) };
 }
 
-#[derive(Debug)]
-struct ChannelState {
-    resume: Option<Resume>,
-    desire: Option<Desire>,
-    reply_scope: Option<ReplyScope>,
-    self_pid: Option<Pid>,
-}
-
-/// Poller side: install the channel with the resume payload for this poll.
-///
-/// Call immediately before polling a fiber-carrying trap, on the owning
-/// scheduler thread.
+/// Install the per-step channel with `resume` on the owning scheduler thread.
 ///
 /// # Panics
 ///
-/// Panics if a channel is already installed. Nested fiber polls cannot happen
-/// by construction: one scheduler thread polls one trap at a time.
-pub fn install(resume: Resume) {
-    install_inner(resume, None, None);
-}
-
-/// Poller side: install a production fiber channel bound to one VM.
-#[doc(hidden)]
-pub fn install_scoped(resume: Resume, reply_scope: ReplyScope) {
-    install_inner(resume, Some(reply_scope), None);
-}
-
-/// Poller side: install a production fiber channel bound to one VM and fiber
-/// pid so [`Fiber::self_pid`](crate::Fiber::self_pid) resolves synchronously.
-#[doc(hidden)]
-pub fn install_scoped_with_pid(resume: Resume, reply_scope: ReplyScope, pid: Pid) {
-    install_inner(resume, Some(reply_scope), Some(pid));
-}
-
-fn install_inner(resume: Resume, reply_scope: Option<ReplyScope>, self_pid: Option<Pid>) {
+/// Panics if a fiber channel is already installed on the current thread.
+pub fn install(resume: FiberResume) {
     FIBER_CHANNEL.with(|c| {
         let mut slot = c.borrow_mut();
         assert!(
             slot.is_none(),
-            "fiber channel already installed: nested fiber polls are impossible \
-             by construction (one scheduler thread, one trap poll at a time)"
+            "fiber channel already installed on current scheduler thread"
         );
         *slot = Some(ChannelState {
             resume: Some(resume),
             desire: None,
-            reply_scope,
-            self_pid,
         });
     });
 }
 
-/// Whether the current thread is polling a DREAM fiber.
-///
-/// Coroutine destruction resumes suspended stacks once without a scheduler
-/// poll. Construction-only cleanup fences use this probe to return through
-/// that terminal resume without attempting another fiber verb.
-#[doc(hidden)]
+/// Tear down the channel after one coroutine step, returning any recorded [`FiberDesire`].
+#[must_use]
+pub fn take_down() -> Option<FiberDesire> {
+    FIBER_CHANNEL.with(|c| c.borrow_mut().take().and_then(|s| s.desire))
+}
+
+/// Returns `true` when the current thread is inside an active fiber step.
 #[must_use]
 pub fn is_installed() -> bool {
     FIBER_CHANNEL.with(|c| c.borrow().is_some())
 }
 
-/// Verb side: clone the VM identity installed for this poll.
-#[doc(hidden)]
-pub fn reply_scope() -> Option<ReplyScope> {
-    FIBER_CHANNEL.with(|c| {
-        c.borrow()
-            .as_ref()
-            .and_then(|state| state.reply_scope.clone())
-    })
-}
-
-/// Verb side: clone this fiber's owning pid installed for this poll, if any.
-#[doc(hidden)]
-#[must_use]
-pub fn self_pid() -> Option<Pid> {
-    FIBER_CHANNEL.with(|c| c.borrow().as_ref().and_then(|state| state.self_pid.clone()))
-}
-
-/// Poller side: tear the channel down after the poll, returning the park
-/// desire the verb wrote (if the poll returned `Pending`). Always call in a
-/// matched pair with [`install`], including on the panic path (the caller
-/// wraps the poll in `catch_unwind` and clears in both arms).
-pub fn take_down() -> Option<Desire> {
-    FIBER_CHANNEL.with(|c| c.borrow_mut().take().and_then(|s| s.desire))
-}
-
-/// Verb side: take this resume's completion payload.
-///
-/// Called inside the poll, on the coroutine stack. Public so the `Fiber`
-/// handle and the crate integration tests share one surface.
+/// Take the current step's [`FiberResume`] payload from inside the coroutine.
 ///
 /// # Panics
 ///
-/// Panics outside an installed channel, or if the resume payload was already
-/// taken this poll. A suspend verb running outside a fiber poll is a wiring
-/// bug, never user error.
-pub fn take_resume() -> Resume {
+/// Panics if called outside an installed channel or more than once per step.
+pub fn take_resume() -> FiberResume {
     FIBER_CHANNEL.with(|c| {
-        let mut slot = c.borrow_mut();
-        let state = slot
+        c.borrow_mut()
             .as_mut()
-            .expect("fiber verb ran outside an installed fiber channel");
-        state
+            .expect("take_resume called outside an installed fiber channel")
             .resume
             .take()
-            .expect("resume payload already taken this poll")
+            .expect("fiber resume payload already taken")
     })
 }
 
-/// Maximum number of fiber verbs allowed during teardown before the fiber is
-/// considered to be caught in a cancellation-swallowing loop.
-pub(crate) const MAX_TEARDOWN_VERBS: usize = 32;
-
-/// Replace the teardown verb counter and return the previous value.
-pub(crate) fn replace_teardown_counter(new: usize) -> usize {
-    TEARDOWN_VERB_COUNT.with(|c| c.replace(new))
-}
-
-/// Increment the teardown verb counter and return whether the teardown limit
-/// has been exceeded.
-pub(crate) fn step_teardown_verbs() -> bool {
-    TEARDOWN_VERB_COUNT.with(|c| {
-        let count = c.get().saturating_add(1);
-        c.set(count);
-        count > MAX_TEARDOWN_VERBS
-    })
-}
-
-/// Verb side: record the park desire for the poller to apply, then the verb
-/// yields.
+/// Record the [`FiberDesire`] for the current step before suspending the coroutine.
 ///
 /// # Panics
 ///
-/// Panics outside an installed channel (a wiring bug), or if a desire was
-/// already recorded this poll. One park per poll by construction.
-pub fn record_desire(desire: Desire) {
+/// Panics if called outside an installed channel or if a desire was already recorded.
+pub fn record_desire(desire: FiberDesire) {
     FIBER_CHANNEL.with(|c| {
-        let mut slot = c.borrow_mut();
-        let state = slot
+        let mut borrow = c.borrow_mut();
+        let state = borrow
             .as_mut()
-            .expect("fiber verb ran outside an installed fiber channel");
+            .expect("record_desire called outside an installed fiber channel");
         assert!(
             state.desire.is_none(),
-            "a park desire was already recorded this poll (one park per poll)"
+            "fiber recorded more than one desire in a single step"
         );
         state.desire = Some(desire);
     });
+}
+
+pub(crate) fn replace_teardown_counter(next: usize) -> usize {
+    TEARDOWN_VERB_COUNT.with(|count| count.replace(next))
+}
+
+pub(crate) fn step_teardown_verbs() -> bool {
+    TEARDOWN_VERB_COUNT.with(|count| {
+        let next = count.get().saturating_add(1);
+        count.set(next);
+        next > MAX_TEARDOWN_VERBS
+    })
 }

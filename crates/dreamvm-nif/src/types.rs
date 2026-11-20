@@ -175,6 +175,10 @@ pub trait Request: crate::core_codec::BeamEncode {
     type Reply: crate::core_codec::BeamEncode + for<'a> crate::core_codec::BeamDecode<'a>;
 }
 
+impl<T: Request + ?Sized> Request for &T {
+    type Reply = T::Reply;
+}
+
 /// Runtime helpers used by `dreamvm-nif-derive` expansions.
 #[doc(hidden)]
 pub mod __private {

@@ -8,36 +8,21 @@ license.workspace = true
 description = "Stackful Rust process fibers integrated with DREAM's scheduler"
 
 [dependencies]
-# The stackful coroutine primitive (pin vendored from the verified spike).
 corosensei = "0.3.4"
-# The canonical identity types (Atom) the bootstrap BIF builds error reasons
-# from -- wrapped, never forked (ADR 0004).
 erly-symbols = { workspace = true }
-# Layer 4 (downward): canonical detached terms and identities.
-dreamvm-term = { path = "../dreamvm-term" }
-# Layer 5 (same-layer DAG): Exception + NativeOutcome (the trap outcome type).
-dreamvm-error = { path = "../dreamvm-error" }
-# Lexical stateless BIF ABI for the one-shot fiber bootstrap.
-dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }
-# Layer 5 (same-layer DAG): the SHIPPED bounded {rust_panic, Msg} reason
-# builder (256B cap) the poll's catch_unwind arm uses.
+dreamvm-core-word = { path = "../dreamvm-core-word" }
+dreamvm-core-heap = { path = "../dreamvm-core-heap" }
+dreamvm-core-bif = { path = "../dreamvm-core-bif" }
 dreamvm-resources = { path = "../dreamvm-resources" }
-# Layer 5 (same-layer DAG): the messaging vocabulary the Fiber recv verbs
-# deliver -- Delivery<T> + classify (the OTP envelope unwrapped once).
-dreamvm-messaging = { path = "../dreamvm-messaging" }
-# Layer 5 (same-layer DAG): the typed-decode bound the recv verbs are generic
-# over (Delivery<T: Decode>).
 dreamvm-nif = { path = "../dreamvm-nif" }
-# Layer 5 (same-layer DAG): the VM monotonic clock `Fiber::monotonic_time_ms`
-# reports, which is the clock the absolute-deadline timer verbs take.
-dreamvm-timer = { path = "../dreamvm-timer" }
+thiserror = { workspace = true }
 
 # The workspace default is `unsafe_code = "forbid"`. This crate carries ONE
-# audited `unsafe impl Send` (ADR 0033, `src/future.rs` module docs: the R5
-# pin + home-thread drops, debug thread-stamped), so -- like dreamvm-term's
-# kernels -- it inlines the workspace rust lints and relaxes `unsafe_code`
-# to "deny", letting that one module `#[allow]` it. No other module may.
-# Keep in sync with `[workspace.lints.rust]` in the root Cargo.toml.
+# audited `unsafe impl Send` (ADR 0033, `src/coroutine.rs` module docs:
+# scheduler-pinned corosensei coroutine + wrong-thread drop containment), so it
+# inlines the workspace rust lints and sets `unsafe_code = "deny"`, allowing
+# that single module (`#[allow(unsafe_code)] pub mod coroutine;` in `lib.rs`)
+# and forbidding unsafe everywhere else.
 [lints.rust]
 unsafe_code = "deny"
 missing_docs = "warn"
@@ -47,13 +32,9 @@ unexpected_cfgs = { level = "warn", check-cfg = [
     'cfg(loom)',
 ] }
 
-# `[lints.rust]` above opts this crate out of `[lints] workspace = true`
-# entirely, so `[workspace.lints.clippy]` needs the same manual mirror. Keep
-# in sync with `[workspace.lints.clippy]` in the root Cargo.toml.
 [lints.clippy]
 missing_errors_doc = "warn"
 missing_panics_doc = "warn"
 
 [dev-dependencies]
 dreamvm-alloc = { path = "../dreamvm-alloc" }
-futures-util = { version = "0.3", default-features = false, features = ["std"] }

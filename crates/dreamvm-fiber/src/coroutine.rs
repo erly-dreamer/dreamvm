@@ -1,0 +1,377 @@
+//! Scheduler-pinned stackful coroutine wrapper (`ADR 0033`).
+//!
+//! # Safety
+//!
+//! A `corosensei::Coroutine` is `!Send` because a suspended stackful body may
+//! hold thread-affine `!Send` values (such as `Rc`) across suspension points,
+//! whereas the VM spawn queue transfers an unstarted coroutine from the spawner
+//! to its owning scheduler shard. [`PinnedCoroutine`] provides the crate's sole
+//! audited `unsafe impl Send` under three invariants:
+//!
+//! 1. An unstarted coroutine has no live user stack frames and records its
+//!    owning [`ThreadId`] on the first [`PinnedCoroutine::step`] call.
+//! 2. Once started, a fiber actor is pinned (`MigrationError::PinnedFiberSystemLimit`)
+//!    and every [`PinnedCoroutine::step`] enforces a release-build `ThreadId`
+//!    equality check before touching the coroutine.
+//! 3. Normal teardown drops the fiber on its owning scheduler thread, resuming
+//!    outside an installed channel so stack destructors unwind cleanly and the
+//!    `DefaultStack` returns to the inline thread-local pool. If safe external
+//!    code ever drops a started `PinnedCoroutine` on a different thread, `Drop`
+//!    deliberately leaks the coroutine stack rather than running `!Send`
+//!    destructors on the wrong thread.
+
+use std::cell::RefCell;
+use std::panic::AssertUnwindSafe;
+use std::sync::{Arc, OnceLock};
+use std::thread::ThreadId;
+
+use corosensei::stack::DefaultStack;
+use corosensei::{Coroutine, CoroutineResult};
+use dreamvm_core_heap::cold_resources::SharedColdResourceTable;
+use dreamvm_core_word::{AtomTable, NodeIdentityTable, RawWord};
+use dreamvm_resources::core_resource::CoreResourceOwner;
+use erly_symbols::{Atom, Pid as ErlPid};
+
+use crate::channel::{self, FiberDesire, FiberResume};
+use crate::handle::Fiber;
+
+/// Default coroutine stack size: 1 MiB.
+pub const DEFAULT_STACK_BYTES: usize = 1024 * 1024;
+
+/// Maximum number of `DEFAULT_STACK_BYTES` stacks cached per scheduler thread.
+const DEFAULT_STACK_POOL_CAP: usize = 8;
+
+thread_local! {
+    // Inline fixed-size array so the thread-local cache never retains a heap
+    // `Vec` allocation charged to whichever VM first recycled a stack on this thread.
+    static DEFAULT_STACK_POOL: RefCell<[Option<DefaultStack>; DEFAULT_STACK_POOL_CAP]> =
+        const { RefCell::new([const { None }; DEFAULT_STACK_POOL_CAP]) };
+}
+
+fn take_or_alloc_stack(stack_bytes: usize) -> std::io::Result<DefaultStack> {
+    if stack_bytes == DEFAULT_STACK_BYTES
+        && let Some(stack) = DEFAULT_STACK_POOL
+            .with(|pool| pool.borrow_mut().iter_mut().rev().find_map(Option::take))
+    {
+        return Ok(stack);
+    }
+    DefaultStack::new(stack_bytes)
+}
+
+fn recycle_stack(stack_bytes: usize, stack: DefaultStack) {
+    if stack_bytes != DEFAULT_STACK_BYTES {
+        drop(stack);
+        return;
+    }
+    let _ = DEFAULT_STACK_POOL.try_with(|pool| {
+        if let Ok(mut pool) = pool.try_borrow_mut()
+            && let Some(slot) = pool.iter_mut().find(|slot| slot.is_none())
+        {
+            *slot = Some(stack);
+        }
+    });
+}
+
+/// Host VM context installed once before a [`PinnedCoroutine`]'s first step.
+#[derive(Clone)]
+pub struct FiberHostContext {
+    /// Immediate `RawWord` PID of this fiber actor.
+    pub raw_pid: RawWord,
+    /// Canonical `erly_symbols::Pid` of this fiber actor.
+    pub self_pid: ErlPid,
+    /// Process-bound `CoreResourceOwner` capability.
+    pub resource_owner: CoreResourceOwner,
+    /// VM atom table.
+    pub atoms: Arc<AtomTable>,
+    /// VM shared cold resource table.
+    pub resources: Arc<SharedColdResourceTable>,
+    /// VM node identity table.
+    pub nodes: Arc<NodeIdentityTable>,
+    /// Local node atom.
+    pub local_node: Atom,
+    /// Local node creation number.
+    pub creation: u32,
+    /// Whether the `.beam` execution engine is enabled on this VM.
+    pub beam_enabled: bool,
+}
+
+impl std::fmt::Debug for FiberHostContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FiberHostContext")
+            .field("self_pid", &self.self_pid)
+            .field("local_node", &self.local_node)
+            .field("beam_enabled", &self.beam_enabled)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Explicit exit reason returned by a straight-line fiber closure (`Err(FiberExit)`).
+#[derive(Clone, PartialEq, Eq, Debug, thiserror::Error)]
+#[error("fiber exited with reason '{reason_atom}'")]
+pub struct FiberExit {
+    /// Canonical exit reason atom name (e.g. `"normal"`, `"shutdown"`, or custom stop reason).
+    pub reason_atom: String,
+}
+
+impl FiberExit {
+    /// Normal OTP process exit (`:normal`).
+    #[must_use]
+    pub fn normal() -> Self {
+        Self {
+            reason_atom: "normal".to_owned(),
+        }
+    }
+
+    /// Orderly OTP shutdown exit (`:shutdown`).
+    #[must_use]
+    pub fn shutdown(detail: impl Into<String>) -> Self {
+        let s = detail.into();
+        Self {
+            reason_atom: if s.is_empty() {
+                "shutdown".to_owned()
+            } else {
+                s
+            },
+        }
+    }
+
+    /// Abnormal stop with an explicit reason atom string.
+    #[must_use]
+    pub fn stop(reason: impl Into<String>) -> Self {
+        Self {
+            reason_atom: reason.into(),
+        }
+    }
+}
+
+impl From<&str> for FiberExit {
+    fn from(s: &str) -> Self {
+        Self::stop(s)
+    }
+}
+
+impl From<String> for FiberExit {
+    fn from(s: String) -> Self {
+        Self::stop(s)
+    }
+}
+
+impl From<Atom> for FiberExit {
+    fn from(a: Atom) -> Self {
+        Self::stop(a.as_str())
+    }
+}
+
+/// Terminal outcome of a completed [`PinnedCoroutine`].
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum FiberTerminal {
+    /// Body returned `Ok(())` or `Err(FiberExit::normal())`.
+    Normal,
+    /// Body returned `Err(FiberExit)` with a non-normal reason.
+    Stopped(String),
+    /// Body panicked or violated the yield protocol; carries bounded panic text.
+    Panicked(String),
+}
+
+/// Outcome of a single [`PinnedCoroutine::step`] invocation.
+#[derive(Debug)]
+pub enum FiberStepOutcome {
+    /// Fiber recorded `desire` and cooperatively suspended its stack.
+    Yielded(Box<FiberDesire>),
+    /// Fiber finished with `terminal`.
+    Completed(FiberTerminal),
+}
+
+/// Construction parameters for [`PinnedCoroutine::from_body`].
+#[derive(Debug, Clone)]
+pub struct FiberBuild {
+    /// Diagnostic label used in thread-pinning assertions.
+    pub label: String,
+    /// Coroutine stack size in bytes (defaults to [`DEFAULT_STACK_BYTES`]).
+    pub stack_bytes: usize,
+}
+
+impl Default for FiberBuild {
+    fn default() -> Self {
+        Self {
+            label: "fiber".to_owned(),
+            stack_bytes: DEFAULT_STACK_BYTES,
+        }
+    }
+}
+
+/// Scheduler-pinned stackful coroutine (`ADR 0033`).
+pub struct PinnedCoroutine {
+    coroutine: Option<Coroutine<(), (), FiberTerminal>>,
+    stack_bytes: usize,
+    pinned_to: Option<ThreadId>,
+    label: String,
+    host_slot: Arc<OnceLock<FiberHostContext>>,
+}
+
+// SAFETY: See module-level safety proof (`ADR 0033`). Unstarted coroutines carry
+// only `Send + 'static` captures; `assert_pinned_thread` enforces single-thread
+// execution in release builds once started; wrong-thread `Drop` leaks the stack
+// rather than running thread-affine destructors off-thread.
+unsafe impl Send for PinnedCoroutine {}
+
+const _: () = {
+    const fn assert_unpin<T: Unpin>() {}
+    assert_unpin::<PinnedCoroutine>();
+};
+
+impl PinnedCoroutine {
+    /// Construct a stackful coroutine from a straight-line [`Fiber`] closure.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`std::io::Error`] only if OS stack mapping allocation fails.
+    pub fn from_body<F>(build: FiberBuild, body: F) -> std::io::Result<Self>
+    where
+        F: FnOnce(&mut Fiber<'_>) -> Result<(), FiberExit> + Send + 'static,
+    {
+        let stack_bytes = build.stack_bytes.max(64 * 1024);
+        let stack = take_or_alloc_stack(stack_bytes)?;
+        let host_slot = Arc::new(OnceLock::<FiberHostContext>::new());
+        let body_host_slot = Arc::clone(&host_slot);
+        let coroutine = Coroutine::with_stack(stack, move |yielder, ()| {
+            let _ = channel::take_resume();
+            let Some(host) = body_host_slot.get().cloned() else {
+                return FiberTerminal::Panicked(
+                    "FiberHostContext missing on first step".to_owned(),
+                );
+            };
+            let mut fiber = Fiber::new(yielder, host);
+            match body(&mut fiber) {
+                Ok(()) => FiberTerminal::Normal,
+                Err(exit) if exit.reason_atom == "normal" => FiberTerminal::Normal,
+                Err(exit) => FiberTerminal::Stopped(exit.reason_atom),
+            }
+        });
+        Ok(Self {
+            coroutine: Some(coroutine),
+            stack_bytes,
+            pinned_to: None,
+            label: build.label,
+            host_slot,
+        })
+    }
+
+    /// Install the [`FiberHostContext`] once before the first [`Self::step`].
+    pub fn set_host_context(&self, ctx: FiberHostContext) {
+        let _ = self.host_slot.set(ctx);
+    }
+
+    /// Returns `true` if [`Self::set_host_context`] has already been called.
+    #[must_use]
+    pub fn has_host_context(&self) -> bool {
+        self.host_slot.get().is_some()
+    }
+
+    #[inline]
+    fn assert_pinned_thread(&mut self, site: &str) {
+        let here = std::thread::current().id();
+        match self.pinned_to {
+            None => self.pinned_to = Some(here),
+            Some(pinned) => assert!(
+                pinned == here,
+                "fiber '{}' {} on thread {:?} but is pinned to {:?}",
+                self.label,
+                site,
+                here,
+                pinned,
+            ),
+        }
+    }
+
+    /// Resume the coroutine for one cooperative step on its pinned scheduler thread.
+    ///
+    /// # Panics
+    ///
+    /// Panics if [`Self::set_host_context`] was not called before the first step,
+    /// or if called from a thread other than the thread that first stepped this fiber.
+    pub fn step(&mut self, resume: FiberResume) -> FiberStepOutcome {
+        assert!(
+            self.host_slot.get().is_some(),
+            "FiberHostContext must be set before stepping PinnedCoroutine"
+        );
+        self.assert_pinned_thread("stepped");
+
+        channel::install(resume);
+        let resumed = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            self.coroutine
+                .as_mut()
+                .expect("live PinnedCoroutine retains its coroutine")
+                .resume(())
+        }));
+        let desire = channel::take_down();
+
+        match resumed {
+            Ok(CoroutineResult::Yield(())) => match desire {
+                Some(d) => FiberStepOutcome::Yielded(Box::new(d)),
+                None => FiberStepOutcome::Completed(FiberTerminal::Panicked(
+                    "fiber suspended without a park desire".to_owned(),
+                )),
+            },
+            Ok(CoroutineResult::Return(terminal)) => FiberStepOutcome::Completed(terminal),
+            Err(payload) => {
+                let raw_msg = payload
+                    .downcast_ref::<&str>()
+                    .copied()
+                    .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                    .unwrap_or("non-string panic payload");
+                let bounded =
+                    dreamvm_resources::native_panic::truncate_panic_message(raw_msg).to_owned();
+                FiberStepOutcome::Completed(FiberTerminal::Panicked(bounded))
+            }
+        }
+    }
+}
+
+impl Drop for PinnedCoroutine {
+    fn drop(&mut self) {
+        let Some(mut coroutine) = self.coroutine.take() else {
+            return;
+        };
+
+        // Wrong-thread drop containment (`ADR 0033`): never run `!Send` stack
+        // destructors on a foreign thread.
+        if let Some(pinned) = self.pinned_to
+            && pinned != std::thread::current().id()
+        {
+            std::mem::forget(coroutine);
+            return;
+        }
+
+        if !coroutine.started() {
+            coroutine.force_unwind();
+            recycle_stack(self.stack_bytes, coroutine.into_stack());
+            return;
+        }
+        if coroutine.done() {
+            recycle_stack(self.stack_bytes, coroutine.into_stack());
+            return;
+        }
+
+        // Same-thread cancellation unwind: resume outside an installed channel
+        // so `Fiber` park points unwind the stack cleanly and recycle `DefaultStack`.
+        struct TeardownGuard(usize);
+        impl Drop for TeardownGuard {
+            fn drop(&mut self) {
+                channel::replace_teardown_counter(self.0);
+            }
+        }
+        let _guard = TeardownGuard(channel::replace_teardown_counter(0));
+
+        let _ = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            let result = coroutine.resume(());
+            drop(result);
+        }));
+
+        if !coroutine.done() {
+            std::mem::forget(coroutine);
+        } else {
+            recycle_stack(self.stack_bytes, coroutine.into_stack());
+        }
+    }
+}
