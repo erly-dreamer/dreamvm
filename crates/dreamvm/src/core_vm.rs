@@ -620,6 +620,7 @@ impl CoreVm {
                 self.load_bytes(bytes, label)?;
             }
         }
+        self.preload_otp_modules()?;
 
         // Seed `{dreamvm_user_io, encoding} => unicode | latin1` into `persistent_term`
         // so `dreamvm_user_io:default_opts/0` selects the configured stream encoding.
@@ -643,6 +644,25 @@ impl CoreVm {
         let kw = etf_to_raw_word_on_owner(&mut owner, atoms, &key_etf);
         let vw = etf_to_raw_word_on_owner(&mut owner, atoms, &val_etf);
         let _ = owner.with_heap_mut(|h| self.shared_cs.persistent_terms.put(h, kw, vw));
+        Ok(())
+    }
+
+    /// Loads OTP's preloaded modules from the code path before any BEAM code runs, as
+    /// the emulator does with `erts/preloaded/ebin`. Lazy loading would park the first
+    /// caller of each module on an autoload trap and reorder scheduling around it.
+    /// Without an OTP code path the modules are left to autoload.
+    fn preload_otp_modules(&mut self) -> Result<(), CoreVmError> {
+        let cs = self.code_server();
+        for &name in dreamvm_core_code::OTP_PRELOADED_MODULES {
+            let mod_atom = self.atoms.intern(name);
+            if cs.active_id_of(mod_atom).is_some() {
+                continue;
+            }
+            let Some(bytes) = cs.fetch_autoload_bytes(mod_atom, name) else {
+                continue;
+            };
+            self.load_bytes(&bytes, &format!("{name}.beam"))?;
+        }
         Ok(())
     }
 
@@ -3548,5 +3568,26 @@ mod tests {
         let text = String::from_utf8_lossy(&captured.lock().unwrap()).into_owned();
         assert_eq!(eval_out, CoreExecOutcome::Halted(0), "output={text}");
         assert_eq!(text, "apps=[stdlib,kernel]\n");
+    }
+
+    /// OTP's preloaded modules are resident before any BEAM code runs, as with the
+    /// emulator's `erts/preloaded/ebin`, rather than waiting for a first caller to
+    /// trap on autoload.
+    #[test]
+    fn boot_support_preloads_every_otp_preloaded_module() {
+        let mut vm = CoreVm::with_config(CoreVmConfig {
+            schedulers: 1,
+            ..CoreVmConfig::default()
+        });
+        vm.configure_code_path(otp_code_path());
+        vm.preload_boot_support_modules()
+            .expect("boot support modules load");
+        let cs = vm.code_server();
+        let missing: Vec<&str> = dreamvm_core_code::OTP_PRELOADED_MODULES
+            .iter()
+            .copied()
+            .filter(|name| cs.active_id_of(vm.atoms().intern(name)).is_none())
+            .collect();
+        assert!(missing.is_empty(), "not preloaded: {missing:?}");
     }
 }

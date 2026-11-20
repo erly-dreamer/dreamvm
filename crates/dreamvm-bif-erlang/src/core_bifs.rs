@@ -3928,33 +3928,9 @@ fn impl_erlang_pre_loaded_0<'call>(
     call: &mut CompatNativeCall<'call>,
     _args: CompatBifArgs<'call>,
 ) -> CompatOutcome<'call> {
-    const PRELOADED: &[&str] = &[
-        "persistent_term",
-        "counters",
-        "atomics",
-        "erts_dirty_process_signal_handler",
-        "erts_trace_cleaner",
-        "erts_literal_area_collector",
-        "erl_tracer",
-        "erts_internal",
-        "erlang",
-        "erl_prim_loader",
-        "prim_zip",
-        "prim_net",
-        "prim_socket",
-        "socket_registry",
-        "zlib",
-        "prim_file",
-        "prim_inet",
-        "prim_eval",
-        "prim_buffer",
-        "init",
-        "erl_init",
-        "erts_code_purger",
-    ];
     call.return_built(|b| {
-        let mut items = Vec::with_capacity(PRELOADED.len());
-        for &name in PRELOADED {
+        let mut items = Vec::with_capacity(dreamvm_core_code::OTP_PRELOADED_MODULES.len());
+        for &name in dreamvm_core_code::OTP_PRELOADED_MODULES {
             items.push(b.atom_str(name)?);
         }
         b.proper_list(&items)

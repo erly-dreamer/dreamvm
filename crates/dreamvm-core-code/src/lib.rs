@@ -1416,6 +1416,34 @@ pub const fn unpack_autoload_trap_payload(payload: u64) -> Option<u32> {
     }
 }
 
+/// OTP's preloaded modules, in `erlang:pre_loaded/0` order: the contents of
+/// `erts/preloaded/ebin` that the emulator loads before `init` starts, which
+/// `code:is_loaded/1` reports as `{file, preloaded}`.
+pub const OTP_PRELOADED_MODULES: &[&str] = &[
+    "persistent_term",
+    "counters",
+    "atomics",
+    "erts_dirty_process_signal_handler",
+    "erts_trace_cleaner",
+    "erts_literal_area_collector",
+    "erl_tracer",
+    "erts_internal",
+    "erlang",
+    "erl_prim_loader",
+    "prim_zip",
+    "prim_net",
+    "prim_socket",
+    "socket_registry",
+    "zlib",
+    "prim_file",
+    "prim_inet",
+    "prim_eval",
+    "prim_buffer",
+    "init",
+    "erl_init",
+    "erts_code_purger",
+];
+
 #[inline(always)]
 pub const fn pack_halt_trap_payload(status: i32) -> u64 {
     ((TRAP_HALT_MAGIC as u64) << 32) | ((status as u32) as u64)

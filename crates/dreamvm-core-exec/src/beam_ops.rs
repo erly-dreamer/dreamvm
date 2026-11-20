@@ -3702,7 +3702,7 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                 *reds = reds.saturating_sub(1);
                 let mut list = RawWord::nil();
                 if let Some(atoms) = env.atoms {
-                    for &name in OTP29_PRELOADED_MODULES.iter().rev() {
+                    for &name in dreamvm_core_code::OTP_PRELOADED_MODULES.iter().rev() {
                         let a = RawWord::atom(atoms.intern(name));
                         env.saved_words.push(list);
                         let prev = env.saved_words.pop().unwrap_or(RawWord::nil());
@@ -6391,34 +6391,9 @@ fn eval_load_nif(
     Ok(alloc_tuple_gc(env, &[RawWord::atom(ATOM_ERROR), inner]))
 }
 
-const OTP29_PRELOADED_MODULES: &[&str] = &[
-    "persistent_term",
-    "counters",
-    "atomics",
-    "erts_dirty_process_signal_handler",
-    "erts_trace_cleaner",
-    "erts_literal_area_collector",
-    "erl_tracer",
-    "erts_internal",
-    "erlang",
-    "erl_prim_loader",
-    "prim_zip",
-    "prim_net",
-    "prim_socket",
-    "socket_registry",
-    "zlib",
-    "prim_file",
-    "prim_inet",
-    "prim_eval",
-    "prim_buffer",
-    "init",
-    "erl_init",
-    "erts_code_purger",
-];
-
 #[inline]
 fn is_preloaded_module_name(name: &str) -> bool {
-    OTP29_PRELOADED_MODULES.contains(&name)
+    dreamvm_core_code::OTP_PRELOADED_MODULES.contains(&name)
 }
 
 fn is_erlang_runtime_builtin_export(fname: &str, arity: u8) -> bool {
@@ -6615,7 +6590,7 @@ fn eval_erlang_loaded(env: &mut InterpTurnEnv<'_, '_>) -> RawWord {
     let mut mod_atoms: Vec<u32> = env
         .code_server
         .map_or_else(|| vec![env.module.name_atom], |cs| cs.loaded_module_atoms());
-    for &pre in OTP29_PRELOADED_MODULES {
+    for &pre in dreamvm_core_code::OTP_PRELOADED_MODULES {
         let a = atoms.intern(pre);
         if !mod_atoms.contains(&a) {
             mod_atoms.push(a);
