@@ -615,12 +615,15 @@ fn packet_4_split_coalesced_reads_and_oversize_packet_cap() {
     assert_eq!(msgs.len(), 3); // 2 data frames + {'EXIT', Port, normal}
 
     // 2. Malicious `{packet, 4}` header declaring `0x1000_0000` (`256 MiB` > `4096` cap)
-    // must immediately abort, kill the child, and close the port with `{'EXIT', Port, ebadf}`!
+    // must immediately abort and close the port with `{'EXIT', Port, ebadf}`!
     let bomb_port = host
         .open_port(
             0,
             owner_pid,
-            CorePortOpenName::Spawn("printf '\\020\\000\\000\\000'; sleep 30".to_owned()),
+            CorePortOpenName::Spawn(
+                // The child outlives its port; keep it off the test's stderr.
+                "printf '\\020\\000\\000\\000'; exec sleep 30 2>/dev/null".to_owned(),
+            ),
             CorePortOpenOpts {
                 framing: CorePortFraming::Packet(4),
                 binary_mode: true,
@@ -647,7 +650,7 @@ fn packet_4_split_coalesced_reads_and_oversize_packet_cap() {
 }
 
 #[test]
-fn in_only_ebadf_out_only_stay_open_and_kill_wait_zero_zombies() {
+fn in_only_ebadf_out_only_stay_open_and_closed_children_reaped() {
     let atoms = AtomTable::with_bootstrap();
     let dir = PidSlotDirectory::new(
         2,
@@ -666,7 +669,7 @@ fn in_only_ebadf_out_only_stay_open_and_kill_wait_zero_zombies() {
         .open_port(
             0,
             owner_pid,
-            CorePortOpenName::Spawn("sleep 30".to_owned()),
+            CorePortOpenName::Spawn("exec sleep 30 2>/dev/null".to_owned()),
             CorePortOpenOpts {
                 read: true,
                 write: false,
@@ -722,8 +725,9 @@ fn in_only_ebadf_out_only_stay_open_and_kill_wait_zero_zombies() {
     let out_msgs = wait_for_msgs(&mut owner, &dir, &mut wheel, 2, Duration::from_secs(2));
     assert_eq!(out_msgs.len(), 2); // {Port, {exit_status, 0}} + {'EXIT', Port, normal}
 
-    // 3. `close_port` AND `on_linked_process_exit` MUST `kill` + `wait` long-lived children (`sleep 60`)
-    // leaving ZERO running or zombie `/proc/<os_pid>` entries!
+    // 3. `close_port` and `on_linked_process_exit` close the pipes and leave a
+    // long-lived child (`sleep 60`) running, as OTP's spawn driver `stop` does
+    // (`sys_drivers.c`). Once the child exits it is reaped: no zombie remains.
     for via_owner_exit in [false, true] {
         let sleep_port = host
             .open_port(
@@ -764,13 +768,25 @@ fn in_only_ebadf_out_only_stay_open_and_kill_wait_zero_zombies() {
         #[cfg(target_os = "linux")]
         {
             let proc_path = format!("/proc/{os_pid}");
+            let stat = || std::fs::read_to_string(format!("{proc_path}/stat")).ok();
+            std::thread::sleep(Duration::from_millis(200));
+            let state = stat().and_then(|s| s.rsplit(") ").next()?.chars().next());
+            assert!(
+                matches!(state, Some('S' | 'R')),
+                "child pid {os_pid} outlives its closed port, as in OTP (state {state:?})"
+            );
+            let killed = std::process::Command::new("kill")
+                .arg(os_pid.to_string())
+                .status()
+                .expect("run kill");
+            assert!(killed.success());
             let deadline = Instant::now() + Duration::from_secs(2);
             while std::path::Path::new(&proc_path).exists() && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(5));
             }
             assert!(
                 !std::path::Path::new(&proc_path).exists(),
-                "child pid {os_pid} must be killed and reaped (zero zombies!)"
+                "child pid {os_pid} is reaped once it exits (no zombie)"
             );
         }
     }

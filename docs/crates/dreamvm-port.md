@@ -35,6 +35,9 @@ execution and in-VM linked-in drivers over
     `{packet, 1 | 2 | 4}`, and `line` / `{line, Max}`) and deliver `{Port, {data, ...}}`,
     `{Port, eof}`, `{Port, {exit_status, N}}`, `{Port, closed}`, and port exit
     signals directly into `PidSlotDirectory` as `SignalEnvelope`s.
+  - Closing a spawned port, by `port_close/1`, its owner's exit, or a driver
+    failure, closes the pipes and leaves the child running, as the OTP spawn
+    driver's `stop` does; a reaper thread collects it when it exits.
   - Enforces `+Q` port ceilings, `busy_limits_port` hysteresis watermarks
     (`nosuspend` vs caller suspension/resumption), `port_command/2,3`,
     `port_control/3`, `port_close/1`, `port_connect/2`, `port_info/1,2`,

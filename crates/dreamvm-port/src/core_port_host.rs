@@ -586,8 +586,9 @@ impl OsSpawnPortDriver {
         }
     }
 
-    /// Lets the child outlive its port, as OTP does when output ends: a reaper thread waits
-    /// for it, so closing the port afterwards leaves it running.
+    /// Lets the child outlive its port, as OTP does: the spawn driver's `stop`
+    /// only closes the pipes (`sys_drivers.c`), so the child sees end of input
+    /// and runs on. A reaper thread waits for it so no zombie remains.
     fn release_to_reaper(&self) {
         if let Some(mut child) = self.take_child() {
             std::thread::spawn(move || {
@@ -596,17 +597,12 @@ impl OsSpawnPortDriver {
         }
     }
 
-    fn kill_and_reap(&self) -> Option<ExitStatus> {
-        let mut child = self.take_child()?;
-        let _ = child.kill();
-        child.wait().ok()
-    }
-
     fn wait_for_natural_exit(&self) -> Option<ExitStatus> {
         let mut backoff_ms = 1u64;
         loop {
             if self.closed.load(Ordering::Acquire) {
-                return self.kill_and_reap();
+                self.release_to_reaper();
+                return None;
             }
             let polled = {
                 let mut guard = match self.child.lock() {
@@ -694,8 +690,7 @@ impl PortDriver for OsSpawnPortDriver {
             };
             *guard = None;
         }
-        // Kill and reap child process outside `stdin` / `child` locks so zero zombies remain!
-        let _ = self.kill_and_reap();
+        self.release_to_reaper();
     }
 }
 
@@ -1587,7 +1582,7 @@ fn run_os_port_reader_loop(
     }
 
     if framing_err {
-        let _ = driver.kill_and_reap();
+        driver.release_to_reaper();
         let _ = table.close_port(port, atoms.ebadf, trap_host.as_ref());
         if let Ok(mut g) = metas.lock() {
             g.remove(&port.0);
@@ -1596,7 +1591,7 @@ fn run_os_port_reader_loop(
     }
 
     if driver.closed.load(Ordering::Acquire) || !table.lookup_probe(port).is_alive() {
-        let _ = driver.kill_and_reap();
+        driver.release_to_reaper();
         if let Ok(mut g) = metas.lock() {
             g.remove(&port.0);
         }
