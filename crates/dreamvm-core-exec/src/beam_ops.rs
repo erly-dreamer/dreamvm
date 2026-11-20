@@ -133,7 +133,6 @@ fn classify_host_intercept(
             "erl_prim_loader" => Some(is_host_boot_bif_name("erl_prim_loader", fname, arity)),
             "init" => Some(is_host_boot_bif_name("init", fname, arity)),
             "io" => Some(arity == 0 && fname == "printable_range"),
-            "prim_tty" => Some(is_host_boot_bif_name("prim_tty", fname, arity)),
             "net_kernel" => Some(matches!(
                 (fname, arity),
                 ("dflag_unicode_io", 1)
@@ -3089,7 +3088,7 @@ pub fn eval_nif_start_with_kernel(
     reds: &mut u32,
     func_idx: usize,
     bif_ic_idx: usize,
-    mut kctx: Option<&mut KernelTurnCtx<'_>>,
+    kctx: Option<&mut KernelTurnCtx<'_>>,
 ) -> Result<Option<usize>, TurnOutcome> {
     let Some(atoms) = env.atoms else {
         return Ok(Some(pc + 1));
@@ -3115,18 +3114,6 @@ pub fn eval_nif_start_with_kernel(
         CoreBifRegistry::resolve_nif_stub_atoms(atoms, mod_atom, fun_atom, arity)
     };
     let Some(slot) = slot_opt else {
-        if let (Some(mname), Some(fname)) = (atoms.resolve(mod_atom), atoms.resolve(fun_atom))
-            && mname == "prim_tty"
-            && let Some(hres) =
-                try_eval_host_boot_bif(env, kctx.as_deref_mut(), pc, reds, &mname, &fname, arity)
-        {
-            *reds = reds.saturating_sub(1);
-            return match hres {
-                Ok(val) => finish_bif_call_return(env, pc, *reds, val, true, kctx),
-                Err(Ok(handler_pc)) => Ok(Some(handler_pc)),
-                Err(Err(turn_out)) => Err(turn_out),
-            };
-        }
         return Ok(Some(pc + 1));
     };
 
@@ -8113,31 +8100,6 @@ fn is_host_boot_bif_name(mname: &str, fname: &str, arity: u8) -> bool {
             | ("init", "make_permanent", 2)
             | ("net_kernel", "dflag_unicode_io", 1)
             | ("io", "printable_range", 0)
-            | ("prim_tty", "isatty", 1)
-            | ("prim_tty", "tty_create", 1)
-            | (
-                "prim_tty",
-                "tty_init" | "tty_select" | "tty_is_open" | "write_nif",
-                2
-            )
-            | (
-                "prim_tty",
-                "setlocale" | "tty_encoding" | "tty_window_size",
-                1
-            )
-            | ("prim_tty", "read_nif", 3)
-            | ("prim_tty", "isprint" | "wcwidth" | "wcswidth", 1)
-            | (
-                "prim_tty",
-                "sizeof_wchar" | "setupterm_nif" | "tinfo_nif",
-                0
-            )
-            | (
-                "prim_tty",
-                "tigetnum_nif" | "tigetflag_nif" | "tigetstr_nif",
-                1
-            )
-            | ("prim_tty", "tputs_nif", 2)
             | ("code", "ensure_loaded", 1)
             | ("code", "ensure_modules_loaded", 1)
             | ("code", "is_loaded", 1)
@@ -9432,240 +9394,6 @@ fn try_eval_host_boot_bif(
             let a = atoms.intern(if use_unicode { "unicode" } else { "latin1" });
             Some(Ok(RawWord::atom(a)))
         }
-        ("prim_tty", "isatty", 1) => {
-            if eval_type_test(env.heap, TypeTestKind::Reference, env.regs[0]) {
-                return Some(Ok(RawWord::atom(ATOM_FALSE)));
-            }
-            let Some(fd_atom) = env.regs[0].as_atom() else {
-                return Some(Err(raise_beam_error(
-                    env,
-                    pc,
-                    *reds,
-                    ATOM_ERROR,
-                    RawWord::atom(ATOM_BADARG),
-                )));
-            };
-            if !matches!(
-                atoms.resolve(fd_atom).as_deref(),
-                Some("stdin" | "stdout" | "stderr")
-            ) {
-                return Some(Err(raise_beam_error(
-                    env,
-                    pc,
-                    *reds,
-                    ATOM_ERROR,
-                    RawWord::atom(ATOM_BADARG),
-                )));
-            }
-            Some(Ok(RawWord::atom(ATOM_FALSE)))
-        }
-        ("prim_tty", "tty_create", 1) => {
-            let is_stderr = match env.regs[0]
-                .as_atom()
-                .and_then(|a| atoms.resolve(a))
-                .as_deref()
-            {
-                Some("stderr") => true,
-                Some("stdout") => false,
-                _ => {
-                    return Some(Err(raise_beam_error(
-                        env,
-                        pc,
-                        *reds,
-                        ATOM_ERROR,
-                        RawWord::atom(ATOM_BADARG),
-                    )));
-                }
-            };
-            let ref_id = 0x0054_5459_0000_0000_u64 | if is_stderr { 2 } else { 1 };
-            let ref_w = dreamvm_core_actor::alloc_local_ref_on_owner(env.heap, ref_id);
-            env.saved_words.push(ref_w);
-            let rw = env.saved_words.pop().unwrap_or(ref_w);
-            Some(Ok(alloc_tuple_gc(
-                env,
-                &[RawWord::atom(dreamvm_core_word::ATOM_OK), rw],
-            )))
-        }
-        ("prim_tty", "tty_init", 2) => Some(Ok(RawWord::atom(dreamvm_core_word::ATOM_OK))),
-        ("prim_tty", "setlocale", 1) => {
-            let use_unicode = cs
-                .printable_range_unicode
-                .load(core::sync::atomic::Ordering::Acquire);
-            Some(Ok(bool_word(use_unicode)))
-        }
-        ("prim_tty", "tty_encoding", 1) => {
-            let use_unicode = cs
-                .printable_range_unicode
-                .load(core::sync::atomic::Ordering::Acquire);
-            let enc = atoms.intern(if use_unicode { "utf8" } else { "latin1" });
-            Some(Ok(RawWord::atom(enc)))
-        }
-        ("prim_tty", "tty_is_open", 2) => Some(Ok(RawWord::atom(ATOM_TRUE))),
-        ("prim_tty", "tty_window_size", 1) => {
-            let enotsup = RawWord::atom(atoms.intern("enotsup"));
-            Some(Ok(alloc_tuple_gc(
-                env,
-                &[RawWord::atom(ATOM_ERROR), enotsup],
-            )))
-        }
-        ("prim_tty", "tty_select", 2) => {
-            let tty_w = env.regs[0];
-            let rref_w = env.regs[1];
-            env.saved_words.push(tty_w);
-            env.saved_words.push(rref_w);
-            let sel_tag = RawWord::atom(atoms.intern("select"));
-            let ready_tag = RawWord::atom(atoms.intern("ready_input"));
-            let rr = env.saved_words.pop().unwrap_or(rref_w);
-            let tt = env.saved_words.pop().unwrap_or(tty_w);
-            let msg = alloc_tuple_gc(env, &[sel_tag, tt, rr, ready_tag]);
-            env.mailbox.push_back(msg);
-            Some(Ok(RawWord::atom(dreamvm_core_word::ATOM_OK)))
-        }
-        ("prim_tty", "write_nif", 2) => {
-            let ref_id = env
-                .heap
-                .with_turn_read(env.regs[0], |read, _| {
-                    let s = read.space_slice(env.regs[0].0);
-                    let idx = env.regs[0].ptr_index();
-                    let hdr = s.get(idx)?.0;
-                    ((hdr & HDR_SUBTAG_MASK) == HDR_LOCAL_REF)
-                        .then(|| s.get(idx + 1).map(|w| w.0))
-                        .flatten()
-                })
-                .flatten()
-                .unwrap_or(1);
-            let is_stderr = (ref_id & 0xFF) == 2;
-            let Some(bytes) = collect_iodata_turn(env.heap, env.regs[1]) else {
-                return Some(Err(raise_beam_error(
-                    env,
-                    pc,
-                    *reds,
-                    ATOM_ERROR,
-                    RawWord::atom(ATOM_BADARG),
-                )));
-            };
-            cs.write_host_output(is_stderr, &bytes);
-            Some(Ok(RawWord::atom(dreamvm_core_word::ATOM_OK)))
-        }
-        ("prim_tty", "read_nif", 3) => {
-            use std::io::Read;
-            let max_n = env.regs[2]
-                .as_small()
-                .map(|n| n.clamp(1, 1024) as usize)
-                .unwrap_or(1024);
-            let mut buf = vec![0u8; max_n];
-            match std::io::stdin().read(&mut buf) {
-                Ok(0) | Err(_) => {
-                    let closed = RawWord::atom(atoms.intern("closed"));
-                    Some(Ok(alloc_tuple_gc(
-                        env,
-                        &[RawWord::atom(ATOM_ERROR), closed],
-                    )))
-                }
-                Ok(n) => {
-                    let tty_w = env.regs[0];
-                    let rref_w = env.regs[1];
-                    env.saved_words.push(tty_w);
-                    env.saved_words.push(rref_w);
-                    let bin_w = match alloc_binary_gc(env, &buf[..n]) {
-                        Ok(w) => w,
-                        Err(out) => {
-                            let _ = env.saved_words.pop();
-                            let _ = env.saved_words.pop();
-                            return Some(Err(Err(out)));
-                        }
-                    };
-                    env.saved_words.push(bin_w);
-                    let sel_tag = RawWord::atom(atoms.intern("select"));
-                    let ready_tag = RawWord::atom(atoms.intern("ready_input"));
-                    let bw = env.saved_words.pop().unwrap_or(bin_w);
-                    let rr = env.saved_words.pop().unwrap_or(rref_w);
-                    let tt = env.saved_words.pop().unwrap_or(tty_w);
-                    env.saved_words.push(bw);
-                    let msg = alloc_tuple_gc(env, &[sel_tag, tt, rr, ready_tag]);
-                    env.mailbox.push_back(msg);
-                    let bw_restored = env.saved_words.pop().unwrap_or(bw);
-                    Some(Ok(alloc_tuple_gc(
-                        env,
-                        &[RawWord::atom(dreamvm_core_word::ATOM_OK), bw_restored],
-                    )))
-                }
-            }
-        }
-        ("prim_tty", "sizeof_wchar", 0) => Some(Ok(RawWord::small(4))),
-        ("prim_tty", "isprint", 1) => {
-            let Some(cp) = env.regs[0].as_small() else {
-                return Some(Err(raise_beam_error(
-                    env,
-                    pc,
-                    *reds,
-                    ATOM_ERROR,
-                    RawWord::atom(ATOM_BADARG),
-                )));
-            };
-            let printable = (0x20..=0x7E).contains(&cp)
-                || (cp >= 0xA0
-                    && u32::try_from(cp)
-                        .ok()
-                        .and_then(char::from_u32)
-                        .is_some_and(|ch| !ch.is_control()));
-            Some(Ok(bool_word(printable)))
-        }
-        ("prim_tty", "wcwidth", 1) => {
-            let Some(cp) = env.regs[0].as_small() else {
-                return Some(Err(raise_beam_error(
-                    env,
-                    pc,
-                    *reds,
-                    ATOM_ERROR,
-                    RawWord::atom(ATOM_BADARG),
-                )));
-            };
-            if cp == 0 {
-                return Some(Ok(RawWord::small(0)));
-            }
-            let printable = (0x20..=0x7E).contains(&cp)
-                || (cp >= 0xA0
-                    && u32::try_from(cp)
-                        .ok()
-                        .and_then(char::from_u32)
-                        .is_some_and(|ch| !ch.is_control()));
-            if printable {
-                Some(Ok(RawWord::small(1)))
-            } else {
-                let np = RawWord::atom(atoms.intern("not_printable"));
-                Some(Ok(alloc_tuple_gc(env, &[RawWord::atom(ATOM_ERROR), np])))
-            }
-        }
-        ("prim_tty", "wcswidth", 1) => {
-            let Some(bytes) = collect_iodata_turn(env.heap, env.regs[0]) else {
-                return Some(Err(raise_beam_error(
-                    env,
-                    pc,
-                    *reds,
-                    ATOM_ERROR,
-                    RawWord::atom(ATOM_BADARG),
-                )));
-            };
-            let cols = (bytes.len() / 4) as i64;
-            Some(Ok(alloc_tuple_gc(
-                env,
-                &[
-                    RawWord::atom(dreamvm_core_word::ATOM_OK),
-                    RawWord::small(cols),
-                ],
-            )))
-        }
-        ("prim_tty", "setupterm_nif" | "tinfo_nif", 0)
-        | ("prim_tty", "tigetnum_nif" | "tigetstr_nif", 1)
-        | ("prim_tty", "tputs_nif", 2) => {
-            let enotsup = RawWord::atom(atoms.intern("enotsup"));
-            Some(Ok(alloc_tuple_gc(
-                env,
-                &[RawWord::atom(ATOM_ERROR), enotsup],
-            )))
-        }
-        ("prim_tty", "tigetflag_nif", 1) => Some(Ok(RawWord::atom(ATOM_FALSE))),
         ("code", "ensure_loaded", 1) => {
             let Some(m_atom) = env.regs[0].as_atom() else {
                 return Some(Err(raise_beam_error(
