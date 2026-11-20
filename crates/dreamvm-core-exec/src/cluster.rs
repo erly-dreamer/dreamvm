@@ -6672,6 +6672,12 @@ impl SchedulerShard {
                 } else {
                     (None, DetachedTerm::immediate(RawWord::small(code as i64)))
                 };
+                // `terminate_proc` (`beam_common.c`) logs an uncaught error or throw,
+                // never an exit.
+                if matches!(uncaught_exc, Some((class, _)) if class == ATOM_ERROR || class == ATOM_THROW)
+                {
+                    self.report_uncaught_exception(slot_idx, &exit_reason);
+                }
                 self.terminate_actor(slot_idx, None, uncaught_exc, exit_reason);
             }
             TurnOutcomeView::Yield => {
@@ -7156,6 +7162,40 @@ impl SchedulerShard {
                 self.instantiate_spawn(req);
             }
         }
+    }
+
+    /// Logs OTP's `Error in process ... with exit value` report for a process
+    /// dying of an uncaught exception with `exit_value`.
+    fn report_uncaught_exception(&mut self, slot_idx: u32, exit_value: &DetachedTerm) {
+        let Some(Some(actor)) = self.slots.get(slot_idx as usize) else {
+            return;
+        };
+        let Some(logger) =
+            crate::emulator_log::system_logger_target(&self.code_server, &self.dir, &self.atoms)
+        else {
+            return;
+        };
+        let pid = actor.hot.pid;
+        let group_leader = actor
+            .exec
+            .cold_suspended
+            .as_deref()
+            .and_then(|c| c.group_leader)
+            .or_else(|| self.dir.whereis_name(self.atoms.intern("user")))
+            .unwrap_or(pid);
+        let node = self
+            .dir
+            .subsystems()
+            .is_some_and(|s| s.dist_is_alive())
+            .then(|| RawWord::atom(self.dir.local_node_atom()));
+        let payload = crate::emulator_log::uncaught_exception_report(
+            pid,
+            exit_value,
+            node,
+            group_leader,
+            &self.atoms,
+        );
+        self.route_signal(logger, SignalEnvelope::Message { from: pid, payload });
     }
 
     /// Logs OTP's `maximum heap size reached` report for a process its

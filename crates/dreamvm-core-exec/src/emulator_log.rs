@@ -135,33 +135,74 @@ pub(crate) fn max_heap_size_report(
         RawWord::nil(),
     ]);
     let format = s.charlist(MAX_HEAP_FORMAT);
-    let error_logger = s.map(&[
-        (
-            RawWord::atom(atoms.intern("emulator")),
-            RawWord::atom(ATOM_TRUE),
-        ),
-        (
-            RawWord::atom(atoms.intern("tag")),
-            RawWord::atom(ATOM_ERROR),
-        ),
-    ]);
-    let time_us = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| i64::try_from(d.as_micros()).unwrap_or(i64::MAX));
-    let meta = s.map(&[
-        (RawWord::atom(atoms.intern("error_logger")), error_logger),
-        (RawWord::atom(atoms.intern("gl")), group_leader),
-        (RawWord::atom(atoms.intern("pid")), actor.hot.pid),
-        (RawWord::atom(atoms.intern("time")), RawWord::small(time_us)),
-    ]);
-    let event = s.tuple(&[
-        RawWord::atom(atoms.intern("log")),
-        RawWord::atom(ATOM_ERROR),
-        format,
-        args,
-        meta,
-    ]);
+    let event = s.error_event(atoms, format, args, group_leader, actor.hot.pid);
     s.detach(event)
+}
+
+/// The `{log, error, Format, Args, Meta}` event OTP logs when `pid` dies of an
+/// uncaught error or throw with `exit_value` (`terminate_proc`, `beam_common.c`).
+/// `node` names the node when it is alive.
+pub(crate) fn uncaught_exception_report(
+    pid: RawWord,
+    exit_value: &DetachedTerm,
+    node: Option<RawWord>,
+    group_leader: RawWord,
+    atoms: &AtomTable,
+) -> DetachedTerm {
+    let mut s = Scratch::new();
+    let value = exit_value.materialize_into(&mut s.heap);
+    let (format, args) = match node {
+        Some(node) => (
+            "Error in process ~p on node ~p with exit value:~n~p~n",
+            s.list(&[pid, node, value]),
+        ),
+        None => (
+            "Error in process ~p with exit value:~n~p~n",
+            s.list(&[pid, value]),
+        ),
+    };
+    let format = s.charlist(format);
+    let event = s.error_event(atoms, format, args, group_leader, pid);
+    s.detach(event)
+}
+
+impl Scratch {
+    /// `{log, error, Format, Args, Meta}` with the emulator's error metadata.
+    fn error_event(
+        &mut self,
+        atoms: &AtomTable,
+        format: RawWord,
+        args: RawWord,
+        group_leader: RawWord,
+        pid: RawWord,
+    ) -> RawWord {
+        let error_logger = self.map(&[
+            (
+                RawWord::atom(atoms.intern("emulator")),
+                RawWord::atom(ATOM_TRUE),
+            ),
+            (
+                RawWord::atom(atoms.intern("tag")),
+                RawWord::atom(ATOM_ERROR),
+            ),
+        ]);
+        let time_us = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| i64::try_from(d.as_micros()).unwrap_or(i64::MAX));
+        let meta = self.map(&[
+            (RawWord::atom(atoms.intern("error_logger")), error_logger),
+            (RawWord::atom(atoms.intern("gl")), group_leader),
+            (RawWord::atom(atoms.intern("pid")), pid),
+            (RawWord::atom(atoms.intern("time")), RawWord::small(time_us)),
+        ]);
+        self.tuple(&[
+            RawWord::atom(atoms.intern("log")),
+            RawWord::atom(ATOM_ERROR),
+            format,
+            args,
+            meta,
+        ])
+    }
 }
 
 /// Where emulator log events go: `erlang:system_flag(system_logger, _)`'s pid or
