@@ -32,7 +32,8 @@ use dreamvm_core_bif::{
 use dreamvm_core_heap::bigint::{from_i64, from_u64, to_i64_in_heap};
 use dreamvm_core_heap::binary::{alloc_binary_raw, read_binary};
 use dreamvm_core_heap::cold_resources::{
-    ColdHandleId, SharedColdResourceTable, alloc_cold_handle_in_heap, read_cold_handle_in_heap,
+    ColdHandleId, ColdRef, SharedColdResourceTable, alloc_cold_handle_in_heap,
+    alloc_untracked_cold_handle_in_heap, read_cold_handle_in_heap,
 };
 use dreamvm_core_heap::flatmap::alloc_flatmap_pairs_raw;
 use dreamvm_core_heap::region::{HeapMut, RegionOwner, TurnRead};
@@ -322,9 +323,12 @@ fn alloc_local_ref_in_heap(heap: &mut HeapMut<'_>, ref_id: u64) -> RawWord {
 
 /// Materializes a [`CoreSocketNotification`] onto `owner` (`SPACE_YOUNG`) with real boxed
 /// `HDR_COLD_HANDLE` and `HDR_LOCAL_REF` words, ready for `DetachedTerm::from_owner` (`ProcessSlab`).
+/// `table` is the socket registry's [`CoreSocketRegistry::cold_table`]: the message keeps a live
+/// socket alive, as OTP's notification term references the socket resource.
 pub fn build_socket_notification_on_owner(
     owner: &mut RegionOwner,
     atoms: &AtomTable,
+    table: &SharedColdResourceTable,
     note: CoreSocketNotification,
 ) -> RawWord {
     let Some((mut root, ov)) = owner.with_bif_ctx(|ctx| {
@@ -335,7 +339,10 @@ pub fn build_socket_notification_on_owner(
             | CoreSocketNotification::Down { sock, .. }
             | CoreSocketNotification::Registry { sock, .. } => sock,
         };
-        let handle_w = alloc_cold_handle_in_heap(&mut ctx.heap, sock_id);
+        let handle_w = match table.custody(sock_id) {
+            Some(cold) => alloc_cold_handle_in_heap(&mut ctx.heap, &cold),
+            None => alloc_untracked_cold_handle_in_heap(&mut ctx.heap, sock_id),
+        };
         let sock_tup = alloc_tuple2_raw(ctx, dollar_socket, handle_w);
         match note {
             CoreSocketNotification::Select { select_ref, .. } => {
@@ -895,7 +902,7 @@ impl CoreSocketRegistry {
         socktype: i32,
         protocol: i32,
         owner_pid: RawWord,
-    ) -> ColdHandleId {
+    ) -> ColdRef {
         self.open_count.fetch_add(1, Ordering::Relaxed);
         self.total_opened.fetch_add(1, Ordering::Relaxed);
         let res = Arc::new(CoreSocketResource::new(
@@ -906,13 +913,14 @@ impl CoreSocketRegistry {
             owner_pid,
             Arc::clone(&self.open_count),
         ));
-        let (id, _arc) = self.table.alloc_resource_arc(res, None);
+        let (cold, _arc) = self.table.alloc_resource_arc(res, None);
+        let id = cold.id();
         let mut guard = self
             .live_ids
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.insert((id.slot_idx, id.generation), (id, owner_pid));
-        id
+        cold
     }
 
     fn get_socket(&self, id: ColdHandleId) -> Option<Arc<CoreSocketResource>> {
@@ -1742,8 +1750,8 @@ fn resolve_socket_resource<'call>(
     Err(BifRet::err(BifErr::BadArg))
 }
 
-fn alloc_socket_handle_word(ctx: &mut BifCtx<'_>, id: ColdHandleId) -> RawWord {
-    alloc_cold_handle_in_heap(&mut ctx.heap, id)
+fn alloc_socket_handle_word(ctx: &mut BifCtx<'_>, cold: &ColdRef) -> RawWord {
+    alloc_cold_handle_in_heap(&mut ctx.heap, cold)
 }
 
 fn parse_select_ref_id(heap: &HeapMut<'_>, w: RawWord) -> Option<u64> {
@@ -2158,7 +2166,8 @@ pub fn cbif_prim_socket_nif_open_4<'ctx, 'call, 'vm>(
                     }
                 }
             }
-            let id = reg.insert_socket(sock, dom_raw, typ_raw, proto_raw, env.self_pid);
+            let cold = reg.insert_socket(sock, dom_raw, typ_raw, proto_raw, env.self_pid);
+            let id = cold.id();
             if let Some(created) = reg.get_socket(id) {
                 created
                     .otp_opts
@@ -2173,7 +2182,7 @@ pub fn cbif_prim_socket_nif_open_4<'ctx, 'call, 'vm>(
                     from_pid: env.self_pid,
                 }]);
             }
-            let h = alloc_socket_handle_word(env.ctx, id);
+            let h = alloc_socket_handle_word(env.ctx, &cold);
             alloc_ok_tuple(env.ctx, h)
         }
         Err(e) => alloc_io_error(env.ctx, env.atoms, &e),
@@ -2264,7 +2273,8 @@ pub fn cbif_prim_socket_nif_open_2<'ctx, 'call, 'vm>(
     // OTP's `essio_open_with_fd` restores CONNECTED only; BOUND and LISTENING
     // follow this handle's own bind and listen calls.
     let connected = sock.peer_addr().is_ok();
-    let id = reg.insert_socket(sock, domain, socktype, protocol, env.self_pid);
+    let cold = reg.insert_socket(sock, domain, socktype, protocol, env.self_pid);
+    let id = cold.id();
     if let Some(created) = reg.get_socket(id) {
         let _ = created.from_fd.set(CoreSocketFromFd {
             fd,
@@ -2286,7 +2296,7 @@ pub fn cbif_prim_socket_nif_open_2<'ctx, 'call, 'vm>(
             from_pid: env.self_pid,
         }]);
     }
-    let h = alloc_socket_handle_word(env.ctx, id);
+    let h = alloc_socket_handle_word(env.ctx, &cold);
     alloc_ok_tuple(env.ctx, h)
 }
 
@@ -2495,13 +2505,14 @@ fn cbif_prim_socket_nif_accept_2_now<'ctx, 'call, 'vm>(
                 )
             };
             let reg = current_core_socket_registry();
-            let child_id = reg.insert_socket(
+            let child = reg.insert_socket(
                 conn_sock,
                 res.domain,
                 res.socktype,
                 res.protocol,
                 env.self_pid,
             );
+            let child_id = child.id();
             if let Some(child_res) = reg.get_socket(child_id) {
                 child_res.set_write_state(ESOCK_STATE_CONNECTED);
                 let mut co = child_res
@@ -2523,7 +2534,7 @@ fn cbif_prim_socket_nif_accept_2_now<'ctx, 'call, 'vm>(
                     from_pid: env.self_pid,
                 }]);
             }
-            let h = alloc_socket_handle_word(env.ctx, child_id);
+            let h = alloc_socket_handle_word(env.ctx, &child);
             alloc_ok_tuple(env.ctx, h)
         }
         Err(e) if e.kind() == io::ErrorKind::WouldBlock => {

@@ -6845,6 +6845,7 @@ fn encode_term_bytes(
             atoms,
             nodes: nodes_ref,
             local_id: &local_vm_id,
+            cold_table: None,
         };
         if iovec {
             dreamvm_etf::core_wire::term_to_iovec_with_funs(
@@ -7059,6 +7060,7 @@ fn eval_binary_to_term_core(
                 atoms,
                 nodes: nodes_ref,
                 local_id: &local_vm_id,
+                cold_table: env.code_server.map(|cs| &cs.resources),
             };
             dreamvm_etf::core_wire::binary_to_term_to_heap_with_opts(&bytes, h, etf_ctx, opts)
         })
@@ -9704,7 +9706,7 @@ fn eval_prepare_loading_bif(
     let raw_sha256 = loaded.raw_sha256;
     let has_on_load = loaded.on_load_entry_pc.is_some();
     drop(loaded);
-    let handle_id = cs.resources.alloc_resource(PreparedBeamCold {
+    let handle = cs.resources.alloc_resource(PreparedBeamCold {
         mod_atom,
         raw_sha256,
         has_on_load,
@@ -9716,9 +9718,7 @@ fn eval_prepare_loading_bif(
     }
     let (w, ov) = env
         .heap
-        .with_heap_mut(|h| {
-            dreamvm_core_heap::cold_resources::alloc_cold_handle_in_heap(h, handle_id)
-        })
+        .with_heap_mut(|h| dreamvm_core_heap::cold_resources::alloc_cold_handle_in_heap(h, &handle))
         .ok_or_else(|| raise_beam_error(env, pc, reds, ATOM_ERROR, RawWord::atom(ATOM_BADARG)))?;
     let mut out = w;
     if ov.is_some() {

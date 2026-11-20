@@ -4335,6 +4335,7 @@ fn normalize_passthrough_to_dist_header(
             atoms,
             nodes,
             local_id,
+            None,
             EtfDecodeOpts {
                 safe,
                 used: true,
@@ -5036,6 +5037,7 @@ mod tests {
             atoms: &atoms,
             nodes: &nodes,
             local_id: &local_id,
+            cold_table: None,
         };
         let ctrl_etf = dreamvm_core_heap::etf_wire::encode_etf_v131(
             &slab.as_turn_read(),

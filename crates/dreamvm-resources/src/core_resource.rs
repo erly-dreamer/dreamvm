@@ -26,9 +26,9 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use dreamvm_core_heap::cold_resources::{
-    ColdHandleId, ColdKind, ColdResourceTable, FinalizerDrainStats, ResourceArc as HeapResourceArc,
-    ResourceMonitor, SharedColdResourceTable, alloc_cold_handle_in_heap, read_cold_handle,
-    read_cold_handle_in_heap,
+    ColdHandleId, ColdKind, ColdRef, ColdResourceTable, FinalizerDrainStats,
+    ResourceArc as HeapResourceArc, ResourceMonitor, SharedColdResourceTable,
+    alloc_untracked_cold_handle_in_heap, read_cold_handle, read_cold_handle_in_heap,
 };
 use dreamvm_core_heap::region::{HeapMut, TurnRead};
 use dreamvm_core_word::erly_bridge::{LocalPidParts, raw_word_to_local_pid};
@@ -940,12 +940,15 @@ impl<T: ResourceState> CoreResource<T> {
         id
     }
 
-    /// Insert a strong handle into a [`SharedColdResourceTable`].
-    pub fn alloc_in_shared_cold_table(&self, table: &SharedColdResourceTable) -> ColdHandleId {
+    /// Insert a strong handle into a [`SharedColdResourceTable`], returning the slot's custody.
+    ///
+    /// The slot lives while some custody does: a term holding the handle, or a
+    /// [`ColdResourceArc<T>`]. Dropping the last one retires the slot and queues its finalizer.
+    pub fn alloc_in_shared_cold_table(&self, table: &SharedColdResourceTable) -> ColdRef {
         let cloned = Arc::clone(&self.inner);
-        let (id, keep) = table.alloc_resource_arc(cloned, Some(Box::new(run_inner_dtor::<T>)));
+        let (cold, keep) = table.alloc_resource_arc(cloned, Some(Box::new(run_inner_dtor::<T>)));
         drop(keep);
-        id
+        cold
     }
 
     /// Insert into `table` AND return an active [`ColdResourceArc<T>`] keep-ref
@@ -966,8 +969,9 @@ impl<T: ResourceState> CoreResource<T> {
         table: &SharedColdResourceTable,
     ) -> (ColdHandleId, ColdResourceArc<T>) {
         let cloned = Arc::clone(&self.inner);
-        let (id, keep_arc) = table.alloc_resource_arc(cloned, Some(Box::new(run_inner_dtor::<T>)));
-        (id, ColdResourceArc { keep_arc })
+        let (cold, keep_arc) =
+            table.alloc_resource_arc(cloned, Some(Box::new(run_inner_dtor::<T>)));
+        (cold.id(), ColdResourceArc { keep_arc })
     }
 
     /// Allocate a slot in `table` and write its 2-word `HDR_COLD_HANDLE` boxed
@@ -978,7 +982,7 @@ impl<T: ResourceState> CoreResource<T> {
         table: &mut ColdResourceTable,
     ) -> (ColdHandleId, RawWord) {
         let id = self.alloc_in_cold_table(table);
-        let raw = alloc_cold_handle_in_heap(heap, id);
+        let raw = alloc_untracked_cold_handle_in_heap(heap, id);
         (id, raw)
     }
 

@@ -802,6 +802,7 @@ impl CoreDistPeer {
             atoms,
             nodes,
             local_id: &self.local_id,
+            cold_table: None,
         }
     }
 
@@ -1561,6 +1562,7 @@ impl CoreDistPeer {
             atoms,
             nodes,
             local_id: &self.local_id,
+            cold_table: None,
         };
         let frames = self.framer.encode_dist_frames(
             &ctrl_slab.as_turn_read(),
@@ -1585,6 +1587,7 @@ impl CoreDistPeer {
             atoms,
             nodes,
             local_id: &self.local_id,
+            cold_table: None,
         };
         // Since `ctrl_slab` starts with reserved word 0 and holds only `SPACE_DETACHED` words
         // with indices >= 1, if `payload` is immediate we can encode directly against `ctrl_slab`!
@@ -1661,6 +1664,7 @@ impl CoreDistPeer {
                 atoms,
                 nodes,
                 local_id: &self.local_id,
+                cold_table: None,
             };
             let frames = self.framer.encode_dist_frames(
                 &merged,

@@ -142,6 +142,9 @@ pub struct EtfContext<'a> {
     pub atoms: &'a AtomTable,
     pub nodes: &'a NodeIdentityTable,
     pub local_id: &'a VmIdentity,
+    /// This VM's resource table. A decode resolves encoded cold handles through it; without
+    /// it they decode to plain references (see `local_ref_words`).
+    pub cold_table: Option<&'a SharedColdResourceTable>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1662,6 +1665,7 @@ pub fn encode_etf_v131_with_funs(
         atoms,
         nodes,
         local_id,
+        cold_table: None,
     };
     encode_term_body_with_cache(src, root, ctx, opts, None, resolve_fun, &mut out)?;
     Ok(out)
@@ -1681,6 +1685,7 @@ pub fn encode_etf_v131_into(
         atoms,
         nodes,
         local_id,
+        cold_table: None,
     };
     encode_term_body_with_cache(src, root, ctx, opts, None, None, out)
 }
@@ -1721,6 +1726,7 @@ fn encode_term_body_with_cache(
         atoms,
         nodes,
         local_id,
+        cold_table: _,
     } = ctx;
     let mut stack = vec![EncodeWork::Term(root)];
 
@@ -2627,11 +2633,9 @@ pub fn decode_dist_body_to_heap(
 ) -> Result<(RawWord, Option<RawWord>), EtfDecodeErr> {
     let ckpt = HeapRollbackCheckpoint::capture(heap);
     let res = (|| {
-        // Distribution decodes have no resource table: a cold handle that left this node and
-        // came back decodes to a plain reference.
         let mut arena = HeapMutArena {
             heap,
-            cold_table: None,
+            cold_table: ctx.cold_table,
         };
         let (ctrl, used) = decode_term_body_with_arena(
             body,
@@ -2674,10 +2678,9 @@ pub fn decode_dist_body_to_detached(
     opts: EtfDecodeOpts,
 ) -> Result<(DetachedEtfSlab, RawWord, Option<RawWord>), EtfDecodeErr> {
     let mut slab = DetachedEtfSlab::new();
-    // No resource table, as in `decode_dist_body_to_heap`.
     let mut arena = DetachedSlabArena {
         slab: &mut slab,
-        cold_table: None,
+        cold_table: ctx.cold_table,
     };
     let (ctrl, used) = decode_term_body_with_arena(
         body,
@@ -4117,6 +4120,7 @@ fn decode_term_body_with_arena(
                             atoms,
                             nodes,
                             local_id,
+                            cold_table: None,
                         };
                         val = finalize_decoded_map(arena, ctx, &mut pairs)?;
                     } else {

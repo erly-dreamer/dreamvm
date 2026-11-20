@@ -470,6 +470,7 @@ pub fn binary_to_term_to_heap_with_opts(
             ctx.atoms,
             ctx.nodes,
             ctx.local_id,
+            ctx.cold_table,
             decode_opts,
         )?;
         Ok(CoreDecodedTerm {
@@ -521,6 +522,7 @@ pub fn binary_to_term_to_detached_with_opts(
             ctx.atoms,
             ctx.nodes,
             ctx.local_id,
+            ctx.cold_table,
             decode_opts,
         )?;
         let root = slab.root;

@@ -542,7 +542,7 @@ pub fn decode_core_reload_msg_with_opts(
         max_containers: 4096,
         local: false,
     };
-    let (slab, _) = decode_etf_v131_to_detached(bytes, atoms, &nodes, &local_id, opts)
+    let (slab, _) = decode_etf_v131_to_detached(bytes, atoms, &nodes, &local_id, None, opts)
         .map_err(CoreReloadCodecError::EtfDecode)?;
     let tr = slab.as_turn_read();
     let elems =

@@ -765,6 +765,7 @@ fn detached_slab_origin_alloc_zero_byte_leak_check() {
         atoms: &atoms,
         nodes: &nodes,
         local_id: &id,
+        cold_table: None,
     };
 
     let mut owner = RegionOwner::with_capacity(1024, 256);

@@ -265,11 +265,11 @@ fn cbif_init_compress<'call>(
     if !args.is_empty() {
         return BifRet::err(BifErr::BadArity);
     }
-    let id = env.resources.alloc_resource(CoreCompressRes {
+    let cold = env.resources.alloc_resource(CoreCompressRes {
         owner_pid: env.self_pid,
         inner: Mutex::new(Some(CompressCtx::new())),
     });
-    let w = alloc_cold_handle_in_heap(&mut env.ctx.heap, id);
+    let w = alloc_cold_handle_in_heap(&mut env.ctx.heap, &cold);
     BifRet::ok(BifVal::from_raw_unchecked_call(w))
 }
 
@@ -280,11 +280,11 @@ fn cbif_init_decompress<'call>(
     if !args.is_empty() {
         return BifRet::err(BifErr::BadArity);
     }
-    let id = env.resources.alloc_resource(CoreDecompressRes {
+    let cold = env.resources.alloc_resource(CoreDecompressRes {
         owner_pid: env.self_pid,
         inner: Mutex::new(Some(DecompressCtx::new())),
     });
-    let w = alloc_cold_handle_in_heap(&mut env.ctx.heap, id);
+    let w = alloc_cold_handle_in_heap(&mut env.ctx.heap, &cold);
     BifRet::ok(BifVal::from_raw_unchecked_call(w))
 }
 
@@ -641,10 +641,10 @@ fn cbif_create_cdict<'call>(
     };
     match backend::create_cdict(&bytes, level) {
         Some(dict) => {
-            let id = env
+            let cold = env
                 .resources
                 .alloc_resource(CoreCDictRes(Resource::new(dict)));
-            let w = alloc_cold_handle_in_heap(&mut env.ctx.heap, id);
+            let w = alloc_cold_handle_in_heap(&mut env.ctx.heap, &cold);
             BifRet::ok(BifVal::from_raw_unchecked_call(w))
         }
         None => {
@@ -667,10 +667,10 @@ fn cbif_create_ddict<'call>(
     };
     match backend::create_ddict(&bytes) {
         Some(dict) => {
-            let id = env
+            let cold = env
                 .resources
                 .alloc_resource(CoreDDictRes(Resource::new(dict)));
-            let w = alloc_cold_handle_in_heap(&mut env.ctx.heap, id);
+            let w = alloc_cold_handle_in_heap(&mut env.ctx.heap, &cold);
             BifRet::ok(BifVal::from_raw_unchecked_call(w))
         }
         None => {

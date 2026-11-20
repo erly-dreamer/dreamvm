@@ -18,7 +18,7 @@ use dreamvm_core_bif::compat_v1_shim::{
     CompatBifArgs, CompatBuilt, CompatExceptionSpec, CompatNativeCall, CompatOutcome,
     CompatProcessCtx, CompatTermRef,
 };
-use dreamvm_core_heap::cold_resources::ColdHandleId;
+use dreamvm_core_heap::cold_resources::ColdRef;
 use dreamvm_core_word::RawWord;
 use rustix::termios::{
     self, InputModes, LocalModes, OptionalActions, OutputModes, SpecialCodeIndex, Termios,
@@ -62,8 +62,9 @@ fn tty_arg(arg: Option<CompatTermRef<'_>>) -> Option<Arc<TtyResource>> {
 }
 
 /// The tty resource's handle, which the select message carries back.
-fn tty_handle(arg: Option<CompatTermRef<'_>>) -> Option<ColdHandleId> {
-    arg?.get_resource::<TtyResource>()?.handle()
+/// The tty resource's custody, which an armed select holds until it delivers.
+fn tty_handle(arg: Option<CompatTermRef<'_>>) -> Option<ColdRef> {
+    arg?.get_resource::<TtyResource>()?.cold_ref().cloned()
 }
 
 fn std_stream(arg: Option<CompatTermRef<'_>>) -> Option<Option<StdStream>> {
@@ -757,12 +758,12 @@ pub(crate) fn impl_tinfo_nif_0<'call>(
 // ---------------------------------------------------------------------------
 
 /// One armed read-readiness request.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct TtySelect {
     /// The process `tty_select/2` or `read_nif/3` ran in.
     pub target_pid: RawWord,
-    /// The tty resource's handle; the message carries the same term.
-    pub tty: ColdHandleId,
+    /// The tty resource's custody; the message carries the same handle term.
+    pub tty: ColdRef,
     /// The `HDR_LOCAL_REF` id of the select reference.
     pub select_ref: u64,
 }

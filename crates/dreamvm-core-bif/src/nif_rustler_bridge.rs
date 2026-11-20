@@ -24,8 +24,9 @@ use dreamvm_core_heap::binary::{
     ON_HEAP_BIN_LIMIT, alloc_binary_raw, sub_binary_slice_raw, sub_bitstring_slice_raw,
 };
 use dreamvm_core_heap::cold_resources::{
-    ColdHandleId, ColdKind, ColdResourceTable, ResourceArc, ResourceDtor, SharedColdResourceTable,
-    alloc_cold_handle_in_heap, read_cold_handle_in_heap,
+    ColdCustodyTable, ColdHandleId, ColdKind, ColdRef, ColdResourceTable, ResourceArc,
+    ResourceDtor, SharedColdResourceTable, alloc_cold_handle_in_heap,
+    alloc_untracked_cold_handle_in_heap, read_cold_handle_in_heap,
 };
 use dreamvm_core_heap::compare::{
     beam_cmp_in_heap_with_atom_table, beam_eq_arith_in_heap, beam_eq_exact_in_heap,
@@ -357,7 +358,10 @@ impl<'a> ResourceTableRef<'a> {
     ) -> Option<(ColdHandleId, ResourceArc<T>)> {
         match self {
             Self::BorrowedMut(tbl) => Some(tbl.alloc_resource_arc(arc, dtor)),
-            Self::Shared(tbl) => Some(tbl.alloc_resource_arc(arc, dtor)),
+            Self::Shared(tbl) => {
+                let (cold, holder) = tbl.alloc_resource_arc(arc, dtor);
+                Some((cold.id(), holder))
+            }
             Self::None | Self::Borrowed(_) => None,
         }
     }
@@ -624,6 +628,7 @@ pub fn with_nif_env<'call, R>(
         old: ctx.heap.old,
         lit: ctx.heap.lit,
         bins: ctx.heap.bins,
+        cold: ctx.heap.cold,
         bin_vheap_young: *bin_vheap_slot,
         bin_vheap_limit: ctx.heap.bin_vheap_limit,
         needs_gc: *needs_gc_slot,
@@ -2248,6 +2253,8 @@ impl SavedTerm {
 pub struct DetachedTermSlab {
     pub words: ProcWordVec,
     pub bins: OffHeapBinTable,
+    /// Custody of the cold handles in `words`; a heap the slab is copied into takes its own.
+    pub cold_refs: Vec<ColdRef>,
     pub root: RawWord,
     kept_handles: Option<KeptHandleMap>,
 }
@@ -2258,6 +2265,7 @@ impl DetachedTermSlab {
         let mut slab = Self {
             words: Vec::new_in(OriginAlloc::new()),
             bins: OffHeapBinTable::new(),
+            cold_refs: Vec::new(),
             root: RawWord::nil(),
             kept_handles: None,
         };
@@ -2315,6 +2323,7 @@ pub struct DetachedArena {
     old: ProcWordVec,
     lit: Arc<[RawWord]>,
     bins: OffHeapBinTable,
+    cold: ColdCustodyTable,
     bin_vheap_young: usize,
     bin_vheap_limit: usize,
     needs_gc: bool,
@@ -2345,6 +2354,7 @@ impl DetachedArena {
             old: Vec::new_in(OriginAlloc::new()),
             lit: Arc::from([RawWord::nil()]),
             bins: OffHeapBinTable::new(),
+            cold: ColdCustodyTable::new(),
             bin_vheap_young: 0,
             bin_vheap_limit: DEFAULT_BIN_VHEAP_LIMIT,
             needs_gc: false,
@@ -2395,6 +2405,7 @@ impl DetachedArena {
             old: self.old.as_mut_slice(),
             lit: &self.lit,
             bins: &mut self.bins,
+            cold: &mut self.cold,
             bin_vheap_young: *bin_vheap_slot,
             bin_vheap_limit: self.bin_vheap_limit,
             needs_gc: *needs_gc_slot,
@@ -2453,6 +2464,7 @@ impl DetachedArena {
             old: self.old.as_mut_slice(),
             lit: &self.lit,
             bins: &mut self.bins,
+            cold: &mut self.cold,
             bin_vheap_young: *bin_vheap_slot,
             bin_vheap_limit: self.bin_vheap_limit,
             needs_gc: *needs_gc_slot,
@@ -2516,6 +2528,7 @@ impl DetachedArena {
         let mut slab = DetachedTermSlab {
             words: Vec::new_in(OriginAlloc::new()),
             bins: OffHeapBinTable::new(),
+            cold_refs: Vec::new(),
             root: RawWord::nil(),
             kept_handles: None,
         };
@@ -2530,6 +2543,7 @@ impl DetachedArena {
         self.words = Vec::new_in(OriginAlloc::new());
         self.old = Vec::new_in(OriginAlloc::new());
         self.bins = OffHeapBinTable::new();
+        self.cold = ColdCustodyTable::new();
         self.overflow = None;
         self.young_top = 0;
         self.bin_vheap_young = 0;
@@ -2614,6 +2628,19 @@ impl CopySrc<'_, '_> {
         }
     }
 
+    /// Calls `f` with each custody the source holds for `(slot_idx, generation)`.
+    fn each_cold_carrier(&self, slot_idx: u32, generation: u32, f: &mut dyn FnMut(&ColdRef)) {
+        match self {
+            Self::State(heap, _) => heap.cold.carriers(slot_idx, generation).for_each(f),
+            Self::Arena(arena) => arena.cold.carriers(slot_idx, generation).for_each(f),
+            Self::Slab(slab) => slab
+                .cold_refs
+                .iter()
+                .filter(|c| c.id().slot_idx == slot_idx && c.id().generation == generation)
+                .for_each(f),
+        }
+    }
+
     fn kept_handle(&self, slot_idx: u32, generation: u32) -> Option<Arc<dyn Any + Send + Sync>> {
         match self {
             Self::State(_, kept) => (*kept)?.get(&(slot_idx, generation)).cloned(),
@@ -2662,6 +2689,17 @@ impl CopyDst<'_, '_> {
                 slab.words.push(RawWord::refc_bin_header(byte_len));
                 slab.words.push(RawWord(bin_id as u64));
                 RawWord::direct(TAG_BOXED, SPACE_DETACHED, idx)
+            }
+        }
+    }
+
+    fn retain_cold(&mut self, cold: &ColdRef) {
+        match self {
+            Self::Heap(heap, _) => heap.cold.insert_clone(cold),
+            Self::Slab(slab) => {
+                if !slab.cold_refs.iter().any(|c| c.same_custody(cold)) {
+                    slab.cold_refs.push(cold.clone());
+                }
             }
         }
     }
@@ -2803,6 +2841,7 @@ fn copy_dag_iterative(
                 {
                     let gen_id = RawWord::header_payload(hdr) as u32;
                     let slot_idx = slot_w.0 as u32;
+                    src.each_cold_carrier(slot_idx, gen_id, &mut |cold| dst.retain_cold(cold));
                     if let Some(keep) = src.kept_handle(slot_idx, gen_id) {
                         dst.retain_kept(slot_idx, gen_id, keep);
                     }
@@ -3511,12 +3550,40 @@ where
     }
 }
 
+/// Writes the handle of `res` (slot `id`) into `heap`, which takes custody when `res` carries it.
+fn write_resource_handle<T: Any + Send + Sync + 'static>(
+    heap: &mut HeapMut<'_>,
+    id: ColdHandleId,
+    res: &ResourceArc<T>,
+) -> RawWord {
+    match res.cold_ref() {
+        Some(cold) => alloc_cold_handle_in_heap(heap, cold),
+        None => alloc_untracked_cold_handle_in_heap(heap, id),
+    }
+}
+
 impl<T: Any + Send + Sync + 'static> Encoder for ResourceArc<T> {
     fn encode<'a>(&self, env: Env<'a>) -> NifTerm<'a> {
         let mut st = env.0.state.borrow_mut();
-        if let Some(id) = self.handle() {
+        // A shared-table slot keeps its identity while it is alive; one that already retired
+        // gets a fresh slot below.
+        let cold = self
+            .cold_ref()
+            .cloned()
+            .or_else(|| match (&st.resources, self.handle()) {
+                (ResourceTableRef::Shared(tbl), Some(id)) => tbl.custody(id),
+                _ => None,
+            });
+        if let Some(cold) = cold {
+            st.retain_resource_arc(cold.id(), self);
+            let raw = alloc_cold_handle_in_heap(&mut st.heap, &cold);
+            return NifTerm { env, raw };
+        }
+        if let Some(id) = self.handle()
+            && !matches!(st.resources, ResourceTableRef::Shared(_))
+        {
             st.retain_resource_arc(id, self);
-            let raw = alloc_cold_handle_in_heap(&mut st.heap, id);
+            let raw = alloc_untracked_cold_handle_in_heap(&mut st.heap, id);
             return NifTerm { env, raw };
         }
         if let Some((id, registered)) = st
@@ -3524,7 +3591,7 @@ impl<T: Any + Send + Sync + 'static> Encoder for ResourceArc<T> {
             .alloc_resource_arc(Arc::clone(self.as_arc()), None)
         {
             st.retain_resource_arc(id, &registered);
-            let raw = alloc_cold_handle_in_heap(&mut st.heap, id);
+            let raw = write_resource_handle(&mut st.heap, id, &registered);
             return NifTerm { env, raw };
         }
         drop(st);

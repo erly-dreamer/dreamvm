@@ -765,11 +765,15 @@ impl<'a> Env<'a> {
             used: true,
             ..EtfDecodeOpts::default()
         };
+        let domain = self.0.ctx.borrow().domain;
+        let cold_table = domain.map(|d| d.table.as_ref());
         let (etf_slab, consumed) =
-            decode_etf_v131_to_detached(data, self.0.atoms, &nodes, &vm_id, opts).ok()?;
+            decode_etf_v131_to_detached(data, self.0.atoms, &nodes, &vm_id, cold_table, opts)
+                .ok()?;
         let mut converted = Self::empty_detached_slab(self.0.atoms);
         converted.words = etf_slab.words;
         converted.bins = etf_slab.bins;
+        converted.cold_refs = etf_slab.cold_refs;
         converted.root = etf_slab.root;
         let raw = self.0.bridge.import_slab(&converted).ok()?;
         Some((Term { env: self, raw }, consumed))

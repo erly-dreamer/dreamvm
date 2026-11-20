@@ -425,6 +425,7 @@ impl CoreIdentityBridge {
                     &self.atoms,
                     &self.nodes,
                     &self.vm_identity,
+                    None,
                     EtfDecodeOpts::default(),
                 )
             })

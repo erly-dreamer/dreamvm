@@ -1068,6 +1068,7 @@ fn dist_header_out_atom_cache_interleaved_fragments_and_zero_origin_leak() {
             atoms: &atoms,
             nodes: &nodes,
             local_id: &local_id,
+            cold_table: None,
         };
 
         // Choose two atoms that collide modulo `ATOM_CACHE_HASH_MOD = 2039`!
@@ -1778,6 +1779,7 @@ fn regression_atom_255_cap_unsplit_dist_ctrl_probe_bounds_rollback_and_safe_high
         atoms: &atoms,
         nodes: &nodes,
         local_id: &local_id,
+        cold_table: None,
     };
 
     // 1. MINOR-1: MAX_ATOM_CHARACTERS = 255 on UTF-8, Latin-1 ATOM_EXT, and DIST_HEADER long_atoms

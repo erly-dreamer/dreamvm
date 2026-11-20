@@ -34,7 +34,7 @@ use dreamvm_core_heap::bigint::{
 use dreamvm_core_heap::binary::alloc_binary_raw;
 use dreamvm_core_heap::cold_resources::{
     ColdHandleId, ColdKind, ColdResourceTable, MagicRefPayload, ResourceArc, ResourceDtor,
-    alloc_cold_handle_in_heap, read_cold_handle_in_heap,
+    alloc_cold_handle_in_heap, alloc_untracked_cold_handle_in_heap, read_cold_handle_in_heap,
 };
 use dreamvm_core_heap::compare::{
     beam_cmp_in_heap_with_atom_table, beam_eq_arith_in_heap, beam_eq_exact_in_heap,
@@ -700,6 +700,33 @@ struct CompatFrameState<'call> {
 }
 
 impl CompatFrameState<'_> {
+    /// Allocates a resource slot holding `arc` and writes its handle into this frame's heap.
+    /// The heap takes custody of a shared-table slot; an unshared table's holder stays in
+    /// the frame.
+    fn alloc_resource_handle<T: Any + Send + Sync + 'static>(
+        &mut self,
+        arc: Arc<T>,
+        dtor: Option<ResourceDtor>,
+    ) -> Result<(RawWord, ResourceArc<T>), CompatBuildErr> {
+        match &mut self.resources {
+            ResourceTableRef::Shared(tbl) => {
+                let (cold, holder) = tbl.alloc_resource_arc(arc, dtor);
+                Ok((alloc_cold_handle_in_heap(&mut self.heap, &cold), holder))
+            }
+            ResourceTableRef::BorrowedMut(tbl) => {
+                let (id, holder) = tbl.alloc_resource_arc(arc, dtor);
+                self.retain_resource_arc(id, &holder);
+                Ok((
+                    alloc_untracked_cold_handle_in_heap(&mut self.heap, id),
+                    holder,
+                ))
+            }
+            ResourceTableRef::None | ResourceTableRef::Borrowed(_) => {
+                Err(CompatBuildErr::NoResourceTable)
+            }
+        }
+    }
+
     fn retain_resource_arc<T: Any + Send + Sync + 'static>(
         &mut self,
         id: ColdHandleId,
@@ -2455,15 +2482,7 @@ impl<'call> CompatNativeBuild<'_, 'call> {
         value: T,
     ) -> Result<CompatBuilt<'call>, CompatBuildErr> {
         let mut st = self.frame.state.borrow_mut();
-        let (id, res_arc) = match &mut st.resources {
-            ResourceTableRef::BorrowedMut(tbl) => tbl.alloc_resource_arc(Arc::new(value), None),
-            ResourceTableRef::Shared(tbl) => tbl.alloc_resource_arc(Arc::new(value), None),
-            ResourceTableRef::None | ResourceTableRef::Borrowed(_) => {
-                return Err(CompatBuildErr::NoResourceTable);
-            }
-        };
-        st.retain_resource_arc(id, &res_arc);
-        let raw = alloc_cold_handle_in_heap(&mut st.heap, id);
+        let (raw, _holder) = st.alloc_resource_handle(Arc::new(value), None)?;
         Ok(CompatBuilt(BifVal::from_raw_unchecked_call(raw)))
     }
 
@@ -2473,20 +2492,7 @@ impl<'call> CompatNativeBuild<'_, 'call> {
         dtor: impl FnOnce(&dyn Any) + Send + 'static,
     ) -> Result<CompatBuilt<'call>, CompatBuildErr> {
         let mut st = self.frame.state.borrow_mut();
-        let boxed_dtor: ResourceDtor = Box::new(dtor);
-        let (id, res_arc) = match &mut st.resources {
-            ResourceTableRef::BorrowedMut(tbl) => {
-                tbl.alloc_resource_arc(Arc::new(value), Some(boxed_dtor))
-            }
-            ResourceTableRef::Shared(tbl) => {
-                tbl.alloc_resource_arc(Arc::new(value), Some(boxed_dtor))
-            }
-            ResourceTableRef::None | ResourceTableRef::Borrowed(_) => {
-                return Err(CompatBuildErr::NoResourceTable);
-            }
-        };
-        st.retain_resource_arc(id, &res_arc);
-        let raw = alloc_cold_handle_in_heap(&mut st.heap, id);
+        let (raw, _holder) = st.alloc_resource_handle(Arc::new(value), Some(Box::new(dtor)))?;
         Ok(CompatBuilt(BifVal::from_raw_unchecked_call(raw)))
     }
 
@@ -2496,43 +2502,38 @@ impl<'call> CompatNativeBuild<'_, 'call> {
         dtor: Option<ResourceDtor>,
     ) -> Result<(CompatBuilt<'call>, ResourceArc<T>), CompatBuildErr> {
         let mut st = self.frame.state.borrow_mut();
-        let (id, res_arc) = match &mut st.resources {
-            ResourceTableRef::BorrowedMut(tbl) => tbl.alloc_resource_arc(arc, dtor),
-            ResourceTableRef::Shared(tbl) => tbl.alloc_resource_arc(arc, dtor),
-            ResourceTableRef::None | ResourceTableRef::Borrowed(_) => {
-                return Err(CompatBuildErr::NoResourceTable);
-            }
-        };
-        st.retain_resource_arc(id, &res_arc);
-        let raw = alloc_cold_handle_in_heap(&mut st.heap, id);
-        Ok((CompatBuilt(BifVal::from_raw_unchecked_call(raw)), res_arc))
+        let (raw, holder) = st.alloc_resource_handle(arc, dtor)?;
+        Ok((CompatBuilt(BifVal::from_raw_unchecked_call(raw)), holder))
     }
 
     /// Embeds an already-allocated [`ResourceArc`] onto the heap, preserving its `ColdHandleId`
-    /// (`=:=` handle identity) and retaining its `KeepGuard` for this call frame's lifetime.
+    /// (`=:=` handle identity) while its slot is live. The heap takes custody of a shared-table
+    /// slot; an unshared table's holder stays retained for this call frame's lifetime.
     pub fn existing_resource<T: Any + Send + Sync + 'static>(
         &mut self,
         res: &ResourceArc<T>,
     ) -> Result<CompatBuilt<'call>, CompatBuildErr> {
         let mut st = self.frame.state.borrow_mut();
-        if let Some(id) = res.handle()
-            && id.kind == ColdKind::Resource
-        {
-            st.retain_resource_arc(id, res);
-            let raw = alloc_cold_handle_in_heap(&mut st.heap, id);
+        let live = res.handle().filter(|id| id.kind == ColdKind::Resource);
+        let cold = res
+            .cold_ref()
+            .cloned()
+            .or_else(|| match (&st.resources, live) {
+                (ResourceTableRef::Shared(tbl), Some(id)) => tbl.custody(id),
+                _ => None,
+            });
+        if let Some(cold) = cold {
+            let raw = alloc_cold_handle_in_heap(&mut st.heap, &cold);
             return Ok(CompatBuilt(BifVal::from_raw_unchecked_call(raw)));
         }
-        let (id, new_arc) = match &mut st.resources {
-            ResourceTableRef::BorrowedMut(tbl) => {
-                tbl.alloc_resource_arc(Arc::clone(res.as_arc()), None)
-            }
-            ResourceTableRef::Shared(tbl) => tbl.alloc_resource_arc(Arc::clone(res.as_arc()), None),
-            ResourceTableRef::None | ResourceTableRef::Borrowed(_) => {
-                return Err(CompatBuildErr::NoResourceTable);
-            }
-        };
-        st.retain_resource_arc(id, &new_arc);
-        let raw = alloc_cold_handle_in_heap(&mut st.heap, id);
+        if let Some(id) = live
+            && !matches!(st.resources, ResourceTableRef::Shared(_))
+        {
+            st.retain_resource_arc(id, res);
+            let raw = alloc_untracked_cold_handle_in_heap(&mut st.heap, id);
+            return Ok(CompatBuilt(BifVal::from_raw_unchecked_call(raw)));
+        }
+        let (raw, _holder) = st.alloc_resource_handle(Arc::clone(res.as_arc()), None)?;
         Ok(CompatBuilt(BifVal::from_raw_unchecked_call(raw)))
     }
 
@@ -2542,15 +2543,21 @@ impl<'call> CompatNativeBuild<'_, 'call> {
     ) -> Result<CompatBuilt<'call>, CompatBuildErr> {
         let mut st = self.frame.state.borrow_mut();
         let kept_copy = payload.clone();
-        let id = match &mut st.resources {
-            ResourceTableRef::BorrowedMut(tbl) => tbl.alloc_magic_ref(payload),
-            ResourceTableRef::Shared(tbl) => tbl.alloc_magic_ref(payload),
+        let raw = match &mut st.resources {
+            ResourceTableRef::BorrowedMut(tbl) => {
+                let id = tbl.alloc_magic_ref(payload);
+                st.retain_magic_payload(id, &kept_copy);
+                alloc_untracked_cold_handle_in_heap(&mut st.heap, id)
+            }
+            ResourceTableRef::Shared(tbl) => {
+                let cold = tbl.alloc_magic_ref(payload);
+                st.retain_magic_payload(cold.id(), &kept_copy);
+                alloc_cold_handle_in_heap(&mut st.heap, &cold)
+            }
             ResourceTableRef::None | ResourceTableRef::Borrowed(_) => {
                 return Err(CompatBuildErr::NoResourceTable);
             }
         };
-        st.retain_magic_payload(id, &kept_copy);
-        let raw = alloc_cold_handle_in_heap(&mut st.heap, id);
         Ok(CompatBuilt(BifVal::from_raw_unchecked_call(raw)))
     }
 
@@ -3773,6 +3780,7 @@ fn with_compat_call_many_args<'call, R>(
         old: ctx.heap.old,
         lit: ctx.heap.lit,
         bins: ctx.heap.bins,
+        cold: ctx.heap.cold,
         bin_vheap_young: *bin_vheap_slot,
         bin_vheap_limit: ctx.heap.bin_vheap_limit,
         needs_gc: *needs_gc_slot,
@@ -3838,6 +3846,7 @@ pub fn with_compat_call<'call, R>(
         old: ctx.heap.old,
         lit: ctx.heap.lit,
         bins: ctx.heap.bins,
+        cold: ctx.heap.cold,
         bin_vheap_young: *bin_vheap_slot,
         bin_vheap_limit: ctx.heap.bin_vheap_limit,
         needs_gc: *needs_gc_slot,
@@ -4457,6 +4466,7 @@ fn cross_frame_cmp_slow(a: CompatTermRef<'_>, b: CompatTermRef<'_>, exact: bool)
         old: &mut [],
         lit: &scratch.lit,
         bins: &mut scratch.bins,
+        cold: &mut scratch.cold,
         bin_vheap_young: 0,
         bin_vheap_limit: scratch.bin_vheap_limit,
         needs_gc: false,
@@ -4511,6 +4521,7 @@ fn cross_frame_eq_slow(a: CompatTermRef<'_>, b: CompatTermRef<'_>, exact: bool) 
         old: &mut [],
         lit: &scratch.lit,
         bins: &mut scratch.bins,
+        cold: &mut scratch.cold,
         bin_vheap_young: 0,
         bin_vheap_limit: scratch.bin_vheap_limit,
         needs_gc: false,
@@ -4622,10 +4633,14 @@ fn copy_dag_between_heaps_ext(
                     continue;
                 }
                 if (hdr & HDR_SUBTAG_MASK) == HDR_COLD_HANDLE
-                    && let Some(out_ids) = cold_ids_out.as_deref_mut()
                     && let Some(id) = read_cold_handle_in_heap(src, w)
                 {
-                    out_ids.push(id);
+                    for cold in src.cold.carriers(id.slot_idx, id.generation) {
+                        dst.cold.insert_clone(cold);
+                    }
+                    if let Some(out_ids) = cold_ids_out.as_deref_mut() {
+                        out_ids.push(id);
+                    }
                 }
                 let layout = decode_layout_ext(hdr).ok_or(CompatBuildErr::BadArg)?;
                 let obj_words = tail
@@ -5038,6 +5053,7 @@ impl RegionOwnerCompatExt for RegionOwner {
             old,
             lit: &self.lit,
             bins: &mut self.bins,
+            cold: &mut self.cold,
             bin_vheap_young: self.bin_vheap_young,
             bin_vheap_limit: self.bin_vheap_limit,
             needs_gc: self.needs_gc,

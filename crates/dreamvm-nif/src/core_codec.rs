@@ -41,7 +41,8 @@ use dreamvm_core_heap::bigint::{
 };
 use dreamvm_core_heap::binary::{BinView, ON_HEAP_BIN_LIMIT, alloc_binary_raw, read_binary};
 use dreamvm_core_heap::cold_resources::{
-    ColdHandleId, ColdResourceTable, SharedColdResourceTable, alloc_cold_handle_in_heap,
+    ColdHandleId, ColdRef, ColdResourceTable, SharedColdResourceTable, alloc_cold_handle_in_heap,
+    alloc_untracked_cold_handle_in_heap,
 };
 use dreamvm_core_heap::compare::beam_eq_exact_in_heap;
 use dreamvm_core_heap::flatmap::{MAX_FLATMAP_ARITY, alloc_flatmap_pairs_raw, find_atom_key_fast};
@@ -1027,7 +1028,7 @@ pub trait TermSink {
     fn write_cold_resource(
         &mut self,
         alloc_excl: impl FnOnce(&mut ColdResourceTable) -> ColdHandleId,
-        alloc_shared: impl FnOnce(&SharedColdResourceTable) -> ColdHandleId,
+        alloc_shared: impl FnOnce(&SharedColdResourceTable) -> ColdRef,
     ) -> Result<RawWord, CoreEncodeError>;
 }
 
@@ -1252,14 +1253,18 @@ impl TermSink for HeapMutSink<'_, '_> {
     fn write_cold_resource(
         &mut self,
         alloc_excl: impl FnOnce(&mut ColdResourceTable) -> ColdHandleId,
-        alloc_shared: impl FnOnce(&SharedColdResourceTable) -> ColdHandleId,
+        alloc_shared: impl FnOnce(&SharedColdResourceTable) -> ColdRef,
     ) -> Result<RawWord, CoreEncodeError> {
-        let id = match &mut self.resources {
-            ColdTableMut::Exclusive(tbl) => alloc_excl(tbl),
-            ColdTableMut::Shared(tbl) => alloc_shared(tbl),
-            ColdTableMut::None => return Err(CoreEncodeError::MissingResourceTable),
-        };
-        Ok(alloc_cold_handle_in_heap(self.heap, id))
+        match &mut self.resources {
+            ColdTableMut::Exclusive(tbl) => {
+                let id = alloc_excl(tbl);
+                Ok(alloc_untracked_cold_handle_in_heap(self.heap, id))
+            }
+            ColdTableMut::Shared(tbl) => {
+                Ok(alloc_cold_handle_in_heap(self.heap, &alloc_shared(tbl)))
+            }
+            ColdTableMut::None => Err(CoreEncodeError::MissingResourceTable),
+        }
     }
 }
 
@@ -1445,14 +1450,19 @@ impl TermSink for BifCtxSink<'_, '_> {
     fn write_cold_resource(
         &mut self,
         alloc_excl: impl FnOnce(&mut ColdResourceTable) -> ColdHandleId,
-        alloc_shared: impl FnOnce(&SharedColdResourceTable) -> ColdHandleId,
+        alloc_shared: impl FnOnce(&SharedColdResourceTable) -> ColdRef,
     ) -> Result<RawWord, CoreEncodeError> {
-        let id = match &mut self.resources {
-            ColdTableMut::Exclusive(tbl) => alloc_excl(tbl),
-            ColdTableMut::Shared(tbl) => alloc_shared(tbl),
-            ColdTableMut::None => return Err(CoreEncodeError::MissingResourceTable),
-        };
-        Ok(alloc_cold_handle_in_heap(&mut self.ctx.heap, id))
+        match &mut self.resources {
+            ColdTableMut::Exclusive(tbl) => {
+                let id = alloc_excl(tbl);
+                Ok(alloc_untracked_cold_handle_in_heap(&mut self.ctx.heap, id))
+            }
+            ColdTableMut::Shared(tbl) => Ok(alloc_cold_handle_in_heap(
+                &mut self.ctx.heap,
+                &alloc_shared(tbl),
+            )),
+            ColdTableMut::None => Err(CoreEncodeError::MissingResourceTable),
+        }
     }
 }
 
@@ -1781,7 +1791,7 @@ impl TermSink for InlineWordsSink<'_> {
     fn write_cold_resource(
         &mut self,
         _alloc_excl: impl FnOnce(&mut ColdResourceTable) -> ColdHandleId,
-        _alloc_shared: impl FnOnce(&SharedColdResourceTable) -> ColdHandleId,
+        _alloc_shared: impl FnOnce(&SharedColdResourceTable) -> ColdRef,
     ) -> Result<RawWord, CoreEncodeError> {
         Err(CoreEncodeError::InlineCapacityExceeded)
     }

@@ -2013,6 +2013,7 @@ fn binary_to_term_impl<'call>(
             env.atoms,
             &env.ets.nodes,
             &local_id,
+            Some(env.resources),
             inner_opts,
         ) {
             Ok(decoded) if decoded.bytes_consumed == inflated.len() => {
@@ -2035,6 +2036,7 @@ fn binary_to_term_impl<'call>(
         env.atoms,
         &env.ets.nodes,
         &local_id,
+        Some(env.resources),
         dec_opts,
     ) {
         Ok(decoded) => {

@@ -34,7 +34,8 @@ use dreamvm_core_bif::{
 use dreamvm_core_heap::bigint::{from_i64, from_u64, to_i64_in_heap};
 use dreamvm_core_heap::binary::{alloc_binary_raw, read_binary};
 use dreamvm_core_heap::cold_resources::{
-    ColdHandleId, SharedColdResourceTable, alloc_cold_handle_in_heap, read_cold_handle_in_heap,
+    ColdHandleId, ColdRef, SharedColdResourceTable, alloc_cold_handle_in_heap,
+    read_cold_handle_in_heap,
 };
 use dreamvm_core_heap::region::HeapMut;
 use dreamvm_core_word::{
@@ -397,7 +398,7 @@ impl CoreFileRegistry {
         owner_pid: RawWord,
         read_access: bool,
         write_access: bool,
-    ) -> ColdHandleId {
+    ) -> ColdRef {
         self.open_count.fetch_add(1, Ordering::Relaxed);
         self.total_opened.fetch_add(1, Ordering::Relaxed);
         let res = Arc::new(CoreFileResource::new(
@@ -407,15 +408,15 @@ impl CoreFileRegistry {
             read_access,
             write_access,
         ));
-        let (id, _arc) = self.table.alloc_resource_arc(res, None);
+        let (cold, _arc) = self.table.alloc_resource_arc(res, None);
         if owner_pid != RawWord::NIL {
             let mut owners = self
                 .owners
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            owners.entry(owner_pid.0).or_default().push(id);
+            owners.entry(owner_pid.0).or_default().push(cold.id());
         }
-        id
+        cold
     }
 
     /// Duplicates the descriptor of the open file `id` names, for a socket
@@ -1656,8 +1657,8 @@ fn cbif_prim_file_open_common<'ctx, 'call, 'vm>(
     match open_os_file(&path, modes) {
         Ok(file) => {
             let reg = current_core_file_registry();
-            let id = reg.insert_file(file, env.self_pid, modes.read, modes.write);
-            let handle_w = alloc_cold_handle_in_heap(&mut env.ctx.heap, id);
+            let cold = reg.insert_file(file, env.self_pid, modes.read, modes.write);
+            let handle_w = alloc_cold_handle_in_heap(&mut env.ctx.heap, &cold);
             if native_binary_only {
                 alloc_ok_tuple(env.ctx, handle_w)
             } else {

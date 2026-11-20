@@ -285,6 +285,7 @@ impl RegionOwnerBifExt for RegionOwner {
                 old,
                 lit: &self.lit,
                 bins: &mut self.bins,
+                cold: &mut self.cold,
                 bin_vheap_young: self.bin_vheap_young,
                 bin_vheap_limit: self.bin_vheap_limit,
                 needs_gc: self.needs_gc,

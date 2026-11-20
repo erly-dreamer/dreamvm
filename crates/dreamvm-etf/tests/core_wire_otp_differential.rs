@@ -80,6 +80,7 @@ fn otp_differential_compressed_and_minor_version_and_deterministic() {
         atoms: &atoms,
         nodes: &nodes,
         local_id: &local_id,
+        cold_table: None,
     };
 
     // Build a repeatable structured term that compresses well under zlib tag 80:
@@ -260,6 +261,7 @@ fn local_used_safe_and_zip_bomb_protection() {
         atoms: &atoms,
         nodes: &nodes,
         local_id: &local_id,
+        cold_table: None,
     };
 
     let mut owner = RegionOwner::with_capacity(1024, 256);
@@ -361,6 +363,7 @@ fn local_used_safe_and_zip_bomb_protection() {
         atoms: &foreign_atoms,
         nodes: &nodes,
         local_id: &local_id,
+        cold_table: None,
     };
     let foreign_bytes =
         term_to_binary(&slab_src.as_turn_read(), foreign_atom, foreign_ctx).unwrap();
@@ -437,6 +440,7 @@ fn otp_differential_compressed_levels_used_tail_and_lying_declared_len() {
         atoms: &atoms,
         nodes: &nodes,
         local_id: &local_id,
+        cold_table: None,
     };
 
     let mut owner = RegionOwner::with_capacity(4096, 1024);
@@ -573,6 +577,7 @@ fn otp_differential_safe_all_atom_positions_and_known_node_unseen_creation() {
         atoms: &atoms,
         nodes: &nodes,
         local_id: &local_id,
+        cold_table: None,
     };
     let safe_opts = CoreBinaryToTermOpts {
         safe: true,
@@ -681,6 +686,7 @@ fn otp_differential_overflow_ptr_bigints_and_local_vs_wide_ext_refs() {
         atoms: &atoms,
         nodes: &nodes,
         local_id: &local_id,
+        cold_table: None,
     };
 
     // 1. Build an OTP wire payload with a 96-bit local reference (`id2 = 16#000399AA != 0`),

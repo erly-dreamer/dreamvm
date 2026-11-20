@@ -26,6 +26,7 @@
 //!     atoms: &atoms,
 //!     nodes: &nodes,
 //!     local_id: &local_id,
+//!     cold_table: None,
 //! };
 //!
 //! let mut owner = RegionOwner::with_capacity(1024, 256);

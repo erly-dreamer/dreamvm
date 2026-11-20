@@ -1637,6 +1637,7 @@ pub(crate) fn term_into_heap(
                     &inner.atoms,
                     &inner.nodes,
                     &identity,
+                    Some(&inner.resources),
                     EtfDecodeOpts::default(),
                 )
             })

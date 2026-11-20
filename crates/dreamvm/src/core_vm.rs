@@ -2123,7 +2123,7 @@ fn install_tty_select_sink(
         };
         let mut owner = RegionOwner::with_capacity(16, 0);
         let Some((tty, _)) = owner.with_bif_ctx(|ctx| {
-            dreamvm_core_heap::cold_resources::alloc_cold_handle_in_heap(&mut ctx.heap, ready.tty)
+            dreamvm_core_heap::cold_resources::alloc_cold_handle_in_heap(&mut ctx.heap, &ready.tty)
         }) else {
             return;
         };
@@ -2158,6 +2158,7 @@ fn install_socket_notification_sink(
     let dir_sink = Arc::clone(dir);
     let atoms_sink = Arc::clone(atoms);
     let lits_sink = Arc::clone(shared_lits);
+    let socket_table = socket_registry.cold_table().clone();
     socket_registry.set_notification_sink(Some(Arc::new(move |note| {
         let (target_pid, from_pid) = match note {
             dreamvm_bif_inet::core_inet::CoreSocketNotification::Select { target_pid, .. }
@@ -2177,6 +2178,7 @@ fn install_socket_notification_sink(
         let msg_w = dreamvm_bif_inet::core_inet::build_socket_notification_on_owner(
             &mut owner,
             &atoms_sink,
+            &socket_table,
             note,
         );
         if msg_w != RawWord::NIL {
