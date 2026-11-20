@@ -19,6 +19,11 @@ process and the VM keeps running; it used to unwind the scheduler thread. A
 port's wire number is its id and generation only, as in OTP; the home
 scheduler used to occupy high bits an OTP peer never sees.
 
+`file:read_file_info/1,2` reports a host file's access as OTP does, from
+`access(2)` rather than the mode's owner bits, so a file the caller cannot write
+reads `read`. Files inside an embedded application or OTP archive report
+`undefined` times through every interface, including `erl_prim_loader`.
+
 `erlang:halt/1,2` follow OTP. `halt("Slogan")` prints the slogan, writes an
 Erlang crash dump to `ERL_CRASH_DUMP` (default `erl_crash.dump`; skipped when
 `ERL_CRASH_DUMP_SECONDS=0`), and exits 1; it used to exit 1 silently. A status

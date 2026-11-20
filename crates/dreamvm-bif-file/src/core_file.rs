@@ -1028,18 +1028,9 @@ fn parse_open_modes(
     Ok(modes)
 }
 
-fn virtual_file_info(size: u64, is_dir: bool, mode: u32, fmt: FileTimeFormat) -> FileInfo {
-    let ts = match fmt {
-        FileTimeFormat::Posix => FileTime::Posix { seconds: 0 },
-        FileTimeFormat::Local | FileTimeFormat::Universal => FileTime::Calendar {
-            year: 1970,
-            month: 1,
-            day: 1,
-            hour: 0,
-            minute: 0,
-            second: 0,
-        },
-    };
+/// An embedded archive entry has no timestamps (bundles are immutable and carry none), so
+/// every time field is `undefined` whatever time format was asked for.
+fn virtual_file_info(size: u64, is_dir: bool, mode: u32) -> FileInfo {
     FileInfo {
         size: Some(size),
         file_type: Some(if is_dir {
@@ -1048,9 +1039,9 @@ fn virtual_file_info(size: u64, is_dir: bool, mode: u32, fmt: FileTimeFormat) ->
             FileType::Regular
         }),
         access: Some(Access::Read),
-        atime: Some(ts.clone()),
-        mtime: Some(ts.clone()),
-        ctime: Some(ts),
+        atime: None,
+        mtime: None,
+        ctime: None,
         mode: Some(mode),
         links: Some(1),
         major_device: Some(0),
@@ -1082,6 +1073,22 @@ fn read_file_with_virtual(path: &Path) -> Result<Vec<u8>, PosixError> {
     fs_ops::read_file(path)
 }
 
+/// The caller's access to a host file as OTP's `efile_read_info` (`unix_prim_file.c`) reports
+/// it: `access(2)` with `R_OK` and `W_OK`, not the owner bits of the mode.
+#[cfg(unix)]
+fn host_access(path: &Path) -> Access {
+    use rustix::fs::{Access as Mode, access};
+    match (
+        access(path, Mode::READ_OK).is_ok(),
+        access(path, Mode::WRITE_OK).is_ok(),
+    ) {
+        (true, true) => Access::ReadWrite,
+        (true, false) => Access::Read,
+        (false, true) => Access::Write,
+        (false, false) => Access::None,
+    }
+}
+
 fn read_info_with_virtual(
     path: &Path,
     fmt: FileTimeFormat,
@@ -1091,26 +1098,31 @@ fn read_info_with_virtual(
     if let Some(sf) = &hooks.stat_file
         && let Some((size, is_dir, mode)) = sf(path)
     {
-        return Ok(virtual_file_info(size, is_dir, mode, fmt));
+        return Ok(virtual_file_info(size, is_dir, mode));
     }
     if let Some(rf) = &hooks.read_file
         && let Some(bytes) = rf(path)
     {
-        return Ok(virtual_file_info(bytes.len() as u64, false, 0o100444, fmt));
+        return Ok(virtual_file_info(bytes.len() as u64, false, 0o100444));
     }
     if let Some(ld) = &hooks.list_dir
         && let Some(Some(_)) = ld(path)
     {
-        return Ok(virtual_file_info(0, true, 0o040555, fmt));
+        return Ok(virtual_file_info(0, true, 0o040555));
     }
     if hooks.owns.as_ref().is_some_and(|owns| owns(path)) {
         return Err(PosixError::Enoent);
     }
-    if follow {
-        fs_ops::read_file_info(path, fmt)
+    let mut info = if follow {
+        fs_ops::read_file_info(path, fmt)?
     } else {
-        fs_ops::read_link_info(path, fmt)
+        fs_ops::read_link_info(path, fmt)?
+    };
+    #[cfg(unix)]
+    {
+        info.access = Some(host_access(path));
     }
+    Ok(info)
 }
 
 fn list_dir_with_virtual(path: &Path) -> Result<Vec<Vec<u8>>, PosixError> {

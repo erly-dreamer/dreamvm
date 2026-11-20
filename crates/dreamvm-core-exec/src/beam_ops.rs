@@ -9039,7 +9039,6 @@ fn is_host_boot_bif_name(mname: &str, fname: &str, arity: u8) -> bool {
             | ("erl_prim_loader", "get_path", 0)
             | ("erl_prim_loader", "set_path", 1)
             | ("erl_prim_loader", "get_file", 1)
-            | ("erl_prim_loader", "read_link_info", 1)
             | ("erl_prim_loader", "set_primary_archive", 4)
             | ("application", "load", 1 | 2)
             | ("application", "get_env", 2 | 3)
@@ -9055,11 +9054,6 @@ fn is_host_boot_bif_name(mname: &str, fname: &str, arity: u8) -> bool {
             | ("file", "get_cwd", 0)
             | ("file" | "prim_file", "read_file", 1 | 2)
             | ("file" | "prim_file", "write_file", 2 | 3)
-            | (
-                "file" | "prim_file",
-                "read_file_info" | "read_link_info",
-                1 | 2
-            )
             | ("file" | "prim_file", "open", 2)
             | ("file" | "prim_file", "list_dir" | "list_dir_all", 1)
             | ("file" | "prim_file", "delete" | "make_dir" | "del_dir", 1)
@@ -10815,70 +10809,6 @@ fn try_eval_host_boot_bif(
                 ],
             )))
         }
-        ("erl_prim_loader", "read_link_info", 1) => {
-            let Some(path) = decode_filename_string(env.heap, Some(atoms), env.regs[0]) else {
-                return Some(Ok(RawWord::atom(ATOM_ERROR)));
-            };
-            if let Some((vsize, is_dir, vmode)) = cs.stat_virtual_file(&path) {
-                let ftype = if is_dir { "directory" } else { "regular" };
-                let zero_dt = alloc_tuple_gc(
-                    env,
-                    &[RawWord::small(1970), RawWord::small(1), RawWord::small(1)],
-                );
-                env.saved_words.push(zero_dt);
-                let zero_tm = alloc_tuple_gc(
-                    env,
-                    &[RawWord::small(0), RawWord::small(0), RawWord::small(0)],
-                );
-                let z_dt = env.saved_words.pop().unwrap_or(zero_dt);
-                let dt_tup = alloc_tuple_gc(env, &[z_dt, zero_tm]);
-                env.saved_words.push(dt_tup);
-                let dt = env.saved_words.pop().unwrap_or(dt_tup);
-                let info_tup = alloc_tuple_gc(
-                    env,
-                    &[
-                        RawWord::atom(atoms.intern("file_info")),
-                        RawWord::small(i64::try_from(vsize).unwrap_or(i64::MAX >> 4)),
-                        RawWord::atom(atoms.intern(ftype)),
-                        RawWord::atom(atoms.intern("read")),
-                        dt,
-                        dt,
-                        dt,
-                        RawWord::small(i64::from(vmode)),
-                        RawWord::small(1),
-                        RawWord::small(0),
-                        RawWord::small(0),
-                        RawWord::small(0),
-                        RawWord::small(0),
-                        RawWord::small(0),
-                    ],
-                );
-                return Some(Ok(alloc_tuple_gc(
-                    env,
-                    &[RawWord::atom(dreamvm_core_word::ATOM_OK), info_tup],
-                )));
-            }
-            if std::fs::symlink_metadata(&path).is_ok() {
-                // Delegate to `CoreBifRegistry` `erl_prim_loader:read_file_info/1` shape via `prim_file`
-                if let Some(slot) =
-                    CoreBifRegistry::resolve_by_names("erl_prim_loader", "read_file_info", 1)
-                {
-                    let args_one = [env.regs[0]];
-                    if let Some(Ok(val)) =
-                        try_eval_core_bif_ic(env, env.module.name_atom, 0, 1, &args_one, None)
-                            .or_else(|| {
-                                let m_a = atoms.intern("erl_prim_loader");
-                                let f_a = atoms.intern("read_file_info");
-                                let _ = slot;
-                                try_eval_core_bif_ic(env, m_a, f_a, 1, &args_one, None)
-                            })
-                    {
-                        return Some(Ok(val));
-                    }
-                }
-            }
-            Some(Ok(RawWord::atom(ATOM_ERROR)))
-        }
         ("code", "get_mode", 0) => Some(Ok(RawWord::atom(atoms.intern("interactive")))),
         ("code", "root_dir" | "lib_dir", 0) => {
             let root = cs
@@ -11212,118 +11142,6 @@ fn try_eval_host_boot_bif(
                         std::io::ErrorKind::NotFound => "enoent",
                         std::io::ErrorKind::PermissionDenied => "eacces",
                         std::io::ErrorKind::IsADirectory => "eisdir",
-                        _ => "eio",
-                    };
-                    let err_atom = RawWord::atom(atoms.intern(code));
-                    Some(Ok(alloc_tuple_gc(
-                        env,
-                        &[RawWord::atom(ATOM_ERROR), err_atom],
-                    )))
-                }
-            }
-        }
-        ("file" | "prim_file", "read_file_info" | "read_link_info", 1 | 2) => {
-            let Some(path) = decode_filename_string(env.heap, Some(atoms), env.regs[0]) else {
-                return Some(Err(raise_beam_error(
-                    env,
-                    pc,
-                    *reds,
-                    ATOM_ERROR,
-                    RawWord::atom(ATOM_BADARG),
-                )));
-            };
-            if let Some((vsize, is_dir, vmode)) = cs.stat_virtual_file(&path) {
-                let ftype = if is_dir { "directory" } else { "regular" };
-                let info_tup = alloc_tuple_gc(
-                    env,
-                    &[
-                        RawWord::atom(atoms.intern("file_info")),
-                        RawWord::small(i64::try_from(vsize).unwrap_or(i64::MAX >> 4)),
-                        RawWord::atom(atoms.intern(ftype)),
-                        RawWord::atom(atoms.intern("read")),
-                        RawWord::small(0),
-                        RawWord::small(0),
-                        RawWord::small(0),
-                        RawWord::small(i64::from(vmode)),
-                        RawWord::small(1),
-                        RawWord::small(0),
-                        RawWord::small(0),
-                        RawWord::small(0),
-                        RawWord::small(0),
-                        RawWord::small(0),
-                    ],
-                );
-                return Some(Ok(alloc_tuple_gc(
-                    env,
-                    &[RawWord::atom(dreamvm_core_word::ATOM_OK), info_tup],
-                )));
-            }
-            let meta_res = if fname == "read_link_info" {
-                std::fs::symlink_metadata(&path)
-            } else {
-                std::fs::metadata(&path)
-            };
-            match meta_res {
-                Ok(meta) => {
-                    let size = i64::try_from(meta.len()).unwrap_or(i64::MAX >> 4);
-                    let ftype = if meta.file_type().is_symlink() {
-                        "symlink"
-                    } else if meta.is_dir() {
-                        "directory"
-                    } else if meta.is_file() {
-                        "regular"
-                    } else {
-                        "other"
-                    };
-                    let access = if meta.permissions().readonly() {
-                        "read"
-                    } else {
-                        "read_write"
-                    };
-                    let mtime_secs = meta
-                        .modified()
-                        .ok()
-                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                        .map_or(0i64, |d| i64::try_from(d.as_secs()).unwrap_or(0));
-                    let mode: i64 = {
-                        #[cfg(unix)]
-                        {
-                            use std::os::unix::fs::PermissionsExt as _;
-                            i64::from(meta.permissions().mode())
-                        }
-                        #[cfg(not(unix))]
-                        {
-                            0o644
-                        }
-                    };
-                    let info_tup = alloc_tuple_gc(
-                        env,
-                        &[
-                            RawWord::atom(atoms.intern("file_info")),
-                            RawWord::small(size),
-                            RawWord::atom(atoms.intern(ftype)),
-                            RawWord::atom(atoms.intern(access)),
-                            RawWord::small(mtime_secs),
-                            RawWord::small(mtime_secs),
-                            RawWord::small(mtime_secs),
-                            RawWord::small(mode),
-                            RawWord::small(1),
-                            RawWord::small(0),
-                            RawWord::small(0),
-                            RawWord::small(0),
-                            RawWord::small(0),
-                            RawWord::small(0),
-                        ],
-                    );
-                    Some(Ok(alloc_tuple_gc(
-                        env,
-                        &[RawWord::atom(dreamvm_core_word::ATOM_OK), info_tup],
-                    )))
-                }
-                Err(err) => {
-                    let code = match err.kind() {
-                        std::io::ErrorKind::NotFound => "enoent",
-                        std::io::ErrorKind::PermissionDenied => "eacces",
                         _ => "eio",
                     };
                     let err_atom = RawWord::atom(atoms.intern(code));

@@ -55,6 +55,9 @@ retain static BIF registrations via `dreamvm_bif_file::core_bif_link_anchor()`.
 - **Virtual/embedded archive files**: read-only `open`, `read`, `pread`, `seek`,
   `read_file`, `list_dir`, and `read_file_info` seamlessly serve embedded
   application archive entries (`write`/`append` return `{error, eacces}`).
+  An entry reports access `read` and `undefined` times in every time format,
+  since bundles carry no timestamps. A host file's access comes from
+  `access(2)`, as OTP's `efile_read_info` reports it.
 - **Boot loader leaves**: `erl_prim_loader:read_file/1`, `get_file/1`,
   `list_dir/1`, `read_file_info/1`, and `get_cwd/0` returning OTP's bare `error`
   atom on host failure.
