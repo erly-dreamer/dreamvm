@@ -33,7 +33,7 @@ pub use scheduler_topology::{MAX_SCHEDULERS, SchedulerTopology, SchedulerTopolog
 pub use sdk::{
     AsyncCtx, AutoShutdown, BeamEnvironment, BeamEnvironmentError, CallCons, Child, ChildType,
     CompileError, DEFAULT_STACK_BYTES, Delivery, Dest, DispatchTypedCalls, DownObject, EvalError,
-    Fiber, FiberApplyError, FiberCallError, FiberExit, FiberSendError, HandleCall,
+    Fiber, FiberApplyError, FiberCallError, FiberExit, FiberSendError, HandleCall, IntoServiceInit,
     IntrospectionError, MemoryStats, Modules, NoMessage, Node, ProcessHandle, ProcessHome,
     ProcessSpec, ProcessSummary, RecvTimeout, ReplyTo, RestartType, ServiceContext,
     ServiceInitContext, ServiceSpec, ServiceStart, Shutdown, ShutdownError, ShutdownOutcome,

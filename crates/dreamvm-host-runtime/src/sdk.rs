@@ -34,8 +34,8 @@ use dreamvm_nif::BeamException;
 use dreamvm_nif::ExceptionClass;
 use dreamvm_nif::Request;
 use dreamvm_nif::core_codec::{
-    BeamDecode, BeamEncode, CoreDecodeError, CoreEncodeError, TurnByteScratch, TurnDecoder,
-    encode_to_detached_slab_with_node,
+    BeamDecode, BeamEncode, CoreDecodeError, CoreEncodeError, OwnedTerm, TurnByteScratch,
+    TurnDecoder, encode_to_detached_slab_with_node,
 };
 use dreamvm_nif::imports::{
     AsyncImportHost, AsyncProcessImportHost, BeamImportRegistration, BlockingImportHost,
@@ -216,7 +216,7 @@ pub enum IntrospectionError {
 // ============================================================================
 
 /// Why spawning a process or service failed.
-#[derive(Clone, PartialEq, Eq, Debug, thiserror::Error)]
+#[derive(Clone, Debug, thiserror::Error)]
 pub enum SpawnError {
     /// Target VM has stopped.
     #[error("VM is stopped")]
@@ -231,8 +231,17 @@ pub enum SpawnError {
         ceiling: usize,
     },
     /// Process or service initialization failed before readiness.
-    #[error("initialization failed: {0}")]
-    InitFailed(String),
+    #[error("initialization failed: {reason:?}")]
+    InitFailed {
+        /// The exact reason term the initializer returned.
+        reason: OwnedTerm,
+    },
+    /// A service initializer panicked before readiness.
+    #[error("initializer panicked: {message}")]
+    FactoryPanicked {
+        /// The panic message, truncated to the BEAM panic-message bound.
+        message: String,
+    },
     /// Process or service exceeded its configured `init_timeout`.
     #[error("initialization timed out")]
     InitTimedOut,
@@ -1499,37 +1508,108 @@ pub struct ServiceSpec {
     spawner: RepeatableServiceSpawner,
 }
 
+/// What a service initializer returns: the service, or `Result<S, E>`.
+///
+/// An `Err` becomes [`SpawnError::InitFailed`] with the encoded `E` as its exact
+/// reason term, which `dreamvm:spawn_native/2,3` returns as `{error, Reason}`.
+pub trait IntoServiceInit<S> {
+    /// Converts the initializer's output into the service or its reason term,
+    /// encoded against `node`'s VM.
+    fn into_service_init(self, node: &Node) -> Result<S, OwnedTerm>;
+}
+
+impl<S: TypedGenServer> IntoServiceInit<S> for S {
+    fn into_service_init(self, _node: &Node) -> Result<S, OwnedTerm> {
+        Ok(self)
+    }
+}
+
+impl<S: TypedGenServer, E: BeamEncode> IntoServiceInit<S> for Result<S, E> {
+    fn into_service_init(self, node: &Node) -> Result<S, OwnedTerm> {
+        self.map_err(|reason| init_failure_reason(node, &reason))
+    }
+}
+
+/// Encodes an initialization failure reason with `node`'s VM tables; a reason
+/// that cannot be encoded (such as a non-finite float) reports `badarg`.
+fn init_failure_reason<E: BeamEncode>(node: &Node, reason: &E) -> OwnedTerm {
+    let n = &node.core.inner;
+    encode_to_detached_slab_with_node(
+        reason,
+        Arc::clone(&n.atoms),
+        Some(Arc::clone(&n.resources)),
+        Some(&n.nodes),
+        &n.node_atom,
+        n.creation,
+    )
+    .map_or_else(
+        |_| OwnedTerm::from_atom(Atom::known("badarg")),
+        |slab| {
+            OwnedTerm::from_vm_slab(
+                slab,
+                Arc::clone(&n.atoms),
+                Some(Arc::clone(&n.resources)),
+                Some(Arc::clone(&n.nodes)),
+                n.node_atom.clone(),
+                n.creation,
+            )
+        },
+    )
+}
+
+/// The message of a caught panic, truncated to the BEAM panic-message bound.
+pub(crate) fn panic_message(incident: &(dyn std::any::Any + Send)) -> String {
+    let message = incident
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| incident.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("non-string panic payload");
+    dreamvm_resources::native_panic::truncate_panic_message(message).to_owned()
+}
+
 impl ServiceSpec {
     /// Construct a repeatable `ServiceSpec` from a synchronous constructor closure.
-    pub fn typed<S, F>(mut constructor: F) -> Self
+    ///
+    /// The constructor returns the service or `Result<S, E>`; see [`IntoServiceInit`].
+    pub fn typed<S, O, F>(mut constructor: F) -> Self
     where
         S: TypedGenServer,
-        F: FnMut() -> S + Send + 'static,
+        O: IntoServiceInit<S>,
+        F: FnMut() -> O + Send + 'static,
     {
-        Self::typed_with_init(move |_ctx| Ok(constructor()))
+        Self::typed_with_init(move |_ctx| constructor())
     }
 
     /// Construct a repeatable `ServiceSpec` with access to [`ServiceInitContext`] during initialization.
-    pub fn typed_with_init<S, F>(mut init: F) -> Self
+    ///
+    /// The initializer returns the service or `Result<S, E>`; see [`IntoServiceInit`].
+    pub fn typed_with_init<S, O, F>(mut init: F) -> Self
     where
         S: TypedGenServer,
-        F: FnMut(&mut ServiceInitContext<'_>) -> Result<S, String> + Send + 'static,
+        O: IntoServiceInit<S>,
+        F: FnMut(&mut ServiceInitContext<'_>) -> O + Send + 'static,
     {
         Self {
             registered_name: None,
             spawner: Arc::new(Mutex::new(move |node, reg_name, link_to| {
-                spawn_typed_service_inner(&node, reg_name, link_to, &mut init)
+                spawn_typed_service_inner(&node, reg_name, link_to, |ctx| {
+                    let output = init(ctx);
+                    output.into_service_init(ctx.node)
+                })
             })),
         }
     }
 
     /// Construct a repeatable `ServiceSpec` with an async initializer closure.
-    pub fn typed_async<S, F>(mut init: F) -> Self
+    ///
+    /// The future resolves to the service or `Result<S, E>`; see [`IntoServiceInit`].
+    pub fn typed_async<S, O, F>(mut init: F) -> Self
     where
         S: TypedGenServer,
+        O: IntoServiceInit<S>,
         F: for<'a> FnMut(
                 &'a mut ServiceInitContext<'_>,
-            ) -> Pin<Box<dyn Future<Output = S> + Send + 'a>>
+            ) -> Pin<Box<dyn Future<Output = O> + Send + 'a>>
             + Send
             + 'static,
     {
@@ -1540,8 +1620,9 @@ impl ServiceSpec {
                     let rt = tokio::runtime::Builder::new_current_thread()
                         .enable_all()
                         .build()
-                        .map_err(|e| e.to_string())?;
-                    Ok(rt.block_on(init(ctx)))
+                        .map_err(|e| init_failure_reason(ctx.node, &e.to_string()))?;
+                    let output = rt.block_on(init(ctx));
+                    output.into_service_init(ctx.node)
                 })
             })),
         }
@@ -1582,7 +1663,7 @@ fn spawn_typed_service_inner<S, F>(
 ) -> Result<ProcessHandle, SpawnError>
 where
     S: TypedGenServer,
-    F: FnOnce(&mut ServiceInitContext<'_>) -> Result<S, String>,
+    F: FnOnce(&mut ServiceInitContext<'_>) -> Result<S, OwnedTerm>,
 {
     let inner = &node.core.inner;
     if inner.stopped.load(Ordering::Acquire) {
@@ -1616,12 +1697,14 @@ where
         Ok(Err(reason)) => {
             inner.dir.release_pid(raw_pid);
             let _ = inner.owners.fire_owner_down(cpid);
-            return Err(SpawnError::InitFailed(reason));
+            return Err(SpawnError::InitFailed { reason });
         }
-        Err(_) => {
+        Err(incident) => {
             inner.dir.release_pid(raw_pid);
             let _ = inner.owners.fire_owner_down(cpid);
-            return Err(SpawnError::InitFailed("constructor panicked".to_owned()));
+            return Err(SpawnError::FactoryPanicked {
+                message: panic_message(incident.as_ref()),
+            });
         }
     };
 
@@ -1780,7 +1863,7 @@ struct StartedChildInstance {
 }
 
 /// Failure starting one supervised child.
-#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[derive(Clone, Debug, thiserror::Error)]
 pub enum SupervisorChildStartError {
     /// Child process or service failed to spawn.
     #[error("{source}")]
@@ -1795,7 +1878,7 @@ pub enum SupervisorChildStartError {
 }
 
 /// Failure starting a [`SupervisorSpec`] via [`Node::spawn_supervisor`].
-#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[derive(Clone, Debug, thiserror::Error)]
 pub enum SupervisorStartError {
     /// Target VM has stopped.
     #[error("VM is stopped")]
@@ -1818,7 +1901,7 @@ pub enum SupervisorStartError {
 }
 
 /// Error returned by dynamic [`SupervisorHandle`] child operations.
-#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[derive(Clone, Debug, thiserror::Error)]
 pub enum SupervisorOperationError {
     /// Target VM or supervisor has stopped.
     #[error("supervisor is not running")]
@@ -3348,7 +3431,9 @@ impl Node {
             CoreSpawnError::ThreadPoolExhausted => SpawnError::ThreadPoolSaturated {
                 ceiling: self.max_threads,
             },
-            CoreSpawnError::InitFailed(r) => SpawnError::InitFailed(r),
+            CoreSpawnError::InitFailed(reason) => SpawnError::InitFailed {
+                reason: init_failure_reason(self, &reason),
+            },
         }
     }
 
@@ -3371,7 +3456,11 @@ impl Node {
                     while self.core.is_alive_raw(raw_pid) && Instant::now() < settle_dl {
                         std::thread::sleep(Duration::from_micros(100));
                     }
-                    return Err(SpawnError::InitFailed(exit.reason_atom));
+                    let reason = Atom::from_utf8(exit.reason_atom.as_bytes()).map_or_else(
+                        |_| init_failure_reason(self, &exit.reason_atom),
+                        OwnedTerm::from_atom,
+                    );
+                    return Err(SpawnError::InitFailed { reason });
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     let _ = self.core.exit_raw(raw_pid, "kill");

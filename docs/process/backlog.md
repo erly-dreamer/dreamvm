@@ -84,11 +84,6 @@ known limitations live in
   peripheral BIFs (`crypto`, `zstd`, `jiffy`, `asn1`, `zlib`, `re`) from the
   transitional `CompatCallFrame` adapter to direct `BifCtx` kernels, and ensure
   long single-turn operations trap cooperatively with bounded per-turn budgets.
-- **BEAM-started native child initialization.** `dreamvm:spawn_native/2,3`
-  reports a service initialization failure as a binary of its text, because
-  `ServiceSpec` initializers fail with a `String`. Restore the former
-  term-valued reason; the `native_spawn_contract` fixture's
-  `native_graph_contract/1` is the ready differential.
 - **Attached native child hosts.** `NativeChildAttachment` fixes the node name
   and creation when it attaches, so a later `net_kernel:start` leaves Rust
   services encoding pids with the old identity. Its attached `CoreVm` has no

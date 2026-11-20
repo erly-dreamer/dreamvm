@@ -1403,13 +1403,13 @@ service under `Name` and sends `{Ref, Result}` to the caller. The caller waits
 in `receive`; no scheduler blocks on Rust decoding or initialization. The child
 links to the caller, and a caller that exited meanwhile leaves the child with
 `noproc`. A rejected argument returns `{error, badarg}`, a panicking
-registration `{error, {rust_panic, Message}}`, an initialization failure
-`{error, Reason}` with the reason text as a binary, and a VM without a host
-`{error, notsup}`. Two registrations, or a registration and a VM-provided type,
-that claim one type name panic when the index is first built. This is Rust host
-interoperability; it does not enable generated AOT or JIT execution.
-Rust-authored services and process homes also start through their `Node` and
-supervision APIs.
+registration or initializer `{error, {rust_panic, Message}}`, an initialization
+failure `{error, Reason}` with the initializer's exact reason term (see
+`IntoServiceInit`), and a VM without a host `{error, notsup}`. Two
+registrations, or a registration and a VM-provided type, that claim one type
+name panic when the index is first built. This is Rust host interoperability;
+it does not enable generated AOT or JIT execution. Rust-authored services and
+process homes also start through their `Node` and supervision APIs.
 
 ## Ownership and lifecycle invariants
 

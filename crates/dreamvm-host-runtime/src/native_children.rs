@@ -40,11 +40,11 @@ use dreamvm_nif::core_codec::{
     BeamDecode, BeamEncode, CoreDecodeError, CoreEncodeError, OwnedTerm, TermSink, TurnByteScratch,
     TurnDecoder,
 };
-use dreamvm_resources::native_panic::{CaughtDispatch, truncate_panic_message};
+use dreamvm_resources::native_panic::CaughtDispatch;
 use erly_symbols::Atom;
 
 use crate::core_host::{AttachedVm, CoreBootError, CoreVm, CoreVmConfig};
-use crate::sdk::{Node, ServiceSpec, SpawnError};
+use crate::sdk::{Node, ServiceSpec, SpawnError, panic_message};
 
 /// Function pointer signature decoding initialization terms for [`CompiledNativeChildRegistration`].
 pub type PrepareRegisteredServiceFn = fn(
@@ -255,15 +255,6 @@ fn already_started<'call>(env: &mut CoreBifEnv<'_, 'call, '_>, owner: RawWord) -
     error_tuple(env, reason)
 }
 
-fn panic_message(incident: &(dyn std::any::Any + Send)) -> String {
-    let message = incident
-        .downcast_ref::<&str>()
-        .copied()
-        .or_else(|| incident.downcast_ref::<String>().map(String::as_str))
-        .unwrap_or("non-string panic payload");
-    truncate_panic_message(message).to_owned()
-}
-
 /// `{raise, {unknown_native_type, Type, KnownTypes}}`; the Erlang caller raises it.
 fn unknown_native_type<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
@@ -289,7 +280,7 @@ enum StartFailure {
     Atom(&'static str),
     AlreadyStarted(RawWord),
     RustPanic(String),
-    Text(String),
+    Reason(OwnedTerm),
 }
 
 impl BeamEncode for StartFailure {
@@ -302,7 +293,7 @@ impl BeamEncode for StartFailure {
             Self::RustPanic(message) => {
                 (Atom::known("rust_panic"), message.as_bytes()).encode_beam(sink)
             }
-            Self::Text(text) => text.as_bytes().encode_beam(sink),
+            Self::Reason(reason) => reason.encode_beam(sink),
         }
     }
 }
@@ -370,7 +361,10 @@ impl RegisteredStart {
                 Err(StartFailure::Atom("system_limit"))
             }
             Ok(Err(SpawnError::InitTimedOut)) => Err(StartFailure::Atom("timeout")),
-            Ok(Err(SpawnError::InitFailed(reason))) => Err(StartFailure::Text(reason)),
+            Ok(Err(SpawnError::InitFailed { reason })) => Err(StartFailure::Reason(reason)),
+            Ok(Err(SpawnError::FactoryPanicked { message })) => {
+                Err(StartFailure::RustPanic(message))
+            }
             Err(incident) => Err(StartFailure::RustPanic(panic_message(incident.as_ref()))),
         }
     }

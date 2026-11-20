@@ -5,6 +5,8 @@
 
 #![cfg(feature = "beam")]
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use dreamvm_core_word::RawWord;
@@ -15,8 +17,9 @@ use dreamvm_host_runtime::{
 };
 use dreamvm_nif::Request;
 use dreamvm_nif::core_codec::{
-    BeamDecode, BeamEncode, CoreDecodeError, CoreEncodeError, TermSink, TurnDecoder,
+    BeamDecode, BeamEncode, CoreDecodeError, CoreEncodeError, OwnedTerm, TermSink, TurnDecoder,
 };
+use dreamvm_resources::core_resource::CoreResource;
 use erly_symbols::Atom;
 
 /// `gen_server:call(Planner, ping)` returns the planner's initial value.
@@ -93,7 +96,7 @@ fn slow_planner(_: &Atom) -> ServiceSpec {
     ServiceSpec::typed_with_init(move |_| {
         let release = SLOW_RELEASE.lock().unwrap().take().expect("one slow start");
         release.recv().expect("the test releases initialization");
-        Ok(Planner { value: 0 })
+        Planner { value: 0 }
     })
 }
 
@@ -105,6 +108,98 @@ inventory::submit! {
                 arguments, atoms, resources, nodes, local_node, creation, slow_planner,
             )
         },
+    }
+}
+
+/// `gen_server:call(Service, get)` returns the service's initialization graph.
+struct Get;
+
+impl BeamEncode for Get {
+    fn encode_beam<S: TermSink>(&self, sink: &mut S) -> Result<RawWord, CoreEncodeError> {
+        atom("get").encode_beam(sink)
+    }
+}
+
+impl<'a> BeamDecode<'a> for Get {
+    fn decode_beam<'turn>(
+        dec: &TurnDecoder<'a, 'turn>,
+        word: dreamvm_core_word::BrandWord<'turn>,
+    ) -> Result<Self, CoreDecodeError> {
+        match Atom::decode_beam(dec, word)? {
+            name if name.as_str() == "get" => Ok(Self),
+            _ => Err(CoreDecodeError::WrongType {
+                expected: "get",
+                actual: "atom",
+            }),
+        }
+    }
+}
+
+impl Request for Get {
+    type Reply = OwnedTerm;
+}
+
+struct GraphService {
+    graph: OwnedTerm,
+}
+
+impl TypedGenServer for GraphService {
+    type Calls = Get;
+    type Cast = dreamvm_host_runtime::NoMessage;
+    type Info = dreamvm_host_runtime::NoMessage;
+}
+
+impl HandleCall<Get> for GraphService {
+    fn handle_call(
+        &mut self,
+        _: Get,
+        _: &mut ServiceContext<'_>,
+    ) -> TypedCallReply<OwnedTerm, Self> {
+        TypedCallReply::Reply(self.graph.clone())
+    }
+}
+
+fn graph_service(graph: &OwnedTerm) -> ServiceSpec {
+    let graph = graph.clone();
+    ServiceSpec::typed(move || GraphService {
+        graph: graph.clone(),
+    })
+}
+
+fn graph_rejection(graph: &OwnedTerm) -> ServiceSpec {
+    let graph = graph.clone();
+    ServiceSpec::typed(move || Err::<GraphService, _>((atom("rejected"), graph.clone())))
+}
+
+inventory::submit! {
+    CompiledNativeChildRegistration {
+        name: "native_graph_service",
+        prepare: |arguments, atoms, resources, nodes, local_node, creation| {
+            prepare_registered_service(
+                arguments, atoms, resources, nodes, local_node, creation, graph_service,
+            )
+        },
+    }
+}
+
+inventory::submit! {
+    CompiledNativeChildRegistration {
+        name: "native_graph_rejection",
+        prepare: |arguments, atoms, resources, nodes, local_node, creation| {
+            prepare_registered_service(
+                arguments, atoms, resources, nodes, local_node, creation, graph_rejection,
+            )
+        },
+    }
+}
+
+struct GraphResource {
+    drops: Arc<AtomicUsize>,
+}
+
+impl Drop for GraphResource {
+    fn drop(&mut self) {
+        self.drops.fetch_add(1, Ordering::SeqCst);
     }
 }
 
@@ -195,12 +290,11 @@ fn unknown_native_type_raises_and_registers_nothing() {
 fn initialization_runs_off_the_calling_scheduler() {
     let (release, released) = std::sync::mpsc::channel();
     *SLOW_RELEASE.lock().unwrap() = Some(released);
-    let vm = Vm::start_blocking(
-        VmConfig::new().schedulers(1).with_beam_bytes(
+    let vm =
+        Vm::start_blocking(VmConfig::new().schedulers(1).with_beam_bytes(
             dreamvm_test_fixtures::fixture_bytes("native_spawn_contract").to_vec(),
-        ),
-    )
-    .expect("single-scheduler VM boots");
+        ))
+        .expect("single-scheduler VM boots");
     let node = vm.node().clone();
     let starter = std::thread::spawn(move || {
         let started: (Atom, RawWord) = node
@@ -218,7 +312,10 @@ fn initialization_runs_off_the_calling_scheduler() {
     // only scheduler: the caller waits in `receive`, not inside the BIF.
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     while SLOW_RELEASE.lock().unwrap().is_some() {
-        assert!(std::time::Instant::now() < deadline, "initialization starts");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "initialization starts"
+        );
         std::thread::yield_now();
     }
     let owner: Atom = vm
@@ -233,7 +330,54 @@ fn initialization_runs_off_the_calling_scheduler() {
     assert_eq!(owner, atom("undefined"));
     release.send(()).expect("initializer waits");
     assert_eq!(starter.join().expect("starter"), atom("ok"));
-    let planner = vm.node().whereis("slow_planner").expect("registered after init");
+    let planner = vm
+        .node()
+        .whereis("slow_planner")
+        .expect("registered after init");
     assert!(planner.exit("shutdown"));
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+}
+
+#[test]
+fn initialization_graph_and_failure_reason_round_trip_exactly() {
+    let vm = boot();
+    let drops = Arc::new(AtomicUsize::new(0));
+    let resource = CoreResource::new_unregistered(GraphResource {
+        drops: Arc::clone(&drops),
+    });
+    // The contract passes a map holding the resource, a closure, nested
+    // references and a large binary through both registrations. It checks the
+    // live service returns the identical graph, the rejection reason is
+    // `{rejected, Graph}`, the failed name stays free, an occupied name is
+    // `already_started`, and an unknown type raises with the caller's frame.
+    let observed: bool = vm
+        .node()
+        .eval_blocking(
+            "native_spawn_contract",
+            "native_graph_contract",
+            std::slice::from_ref(&resource),
+            Duration::from_secs(5),
+        )
+        .expect("graph contract runs");
+    assert!(observed);
+    assert_eq!(
+        drops.load(Ordering::SeqCst),
+        0,
+        "the resource is still shared"
+    );
+
+    // A process handle keeps its VM's tables alive, so release it before the VM.
+    let live = vm
+        .node()
+        .whereis("native_graph_live")
+        .expect("live graph service");
+    assert!(live.exit("shutdown"));
+    drop(live);
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+    drop(resource);
+    assert_eq!(
+        drops.load(Ordering::SeqCst),
+        1,
+        "the resource retires once after the service and the failure reason"
+    );
 }
