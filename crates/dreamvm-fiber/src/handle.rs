@@ -1243,8 +1243,8 @@ impl<'y> Fiber<'y> {
     pub fn send_after<M: BeamEncode>(
         &mut self,
         dest: impl Into<FiberDest>,
-        delay: Duration,
         msg: M,
+        delay: Duration,
     ) -> Result<ErlRef, FiberSendError> {
         self.check_live()?;
         let timers = self.host.timers.as_ref().ok_or(FiberSendError::VmStopped)?;
@@ -1260,8 +1260,8 @@ impl<'y> Fiber<'y> {
     pub fn start_timer<M: BeamEncode>(
         &mut self,
         dest: impl Into<FiberDest>,
-        delay: Duration,
         msg: M,
+        delay: Duration,
     ) -> Result<ErlRef, FiberSendError> {
         self.check_live()?;
         let timers = self.host.timers.as_ref().ok_or(FiberSendError::VmStopped)?;

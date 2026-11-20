@@ -405,7 +405,8 @@ the target exited.
 ## Schedule messages with timers
 
 Async contexts, thread contexts, and fibers share the BEAM timer operations,
-backed by the VM's timer wheel:
+backed by the VM's timer wheel. Each arms with the destination, the message,
+then the delay:
 
 - `send_after` delivers the bare message after a delay, like
   `erlang:send_after/3`;

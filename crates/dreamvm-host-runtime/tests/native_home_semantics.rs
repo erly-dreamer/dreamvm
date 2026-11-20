@@ -15,7 +15,7 @@ use dreamvm_nif::Request;
 use dreamvm_nif::core_codec::{
     BeamDecode, BeamEncode, CoreDecodeError, CoreEncodeError, OwnedTerm, TermSink, TurnDecoder,
 };
-use erly_symbols::{Atom, Pid};
+use erly_symbols::{Atom, Pid, Ref};
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -343,5 +343,40 @@ fn registered_names_resolve_from_the_first_instruction() {
     assert_eq!(rx.recv_timeout(TIMEOUT), Ok(true));
     assert_eq!(rx.recv_timeout(TIMEOUT), Ok(true));
     drop((thread_home, async_home));
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+}
+
+// ---------------------------------------------------------------------------
+// One timer argument order across homes
+// ---------------------------------------------------------------------------
+
+#[test]
+fn fiber_timers_take_destination_message_then_delay() {
+    let vm = boot();
+    let node = vm.node();
+    let (tx, rx) = mpsc::channel();
+    node.spawn_process_blocking(ProcessSpec::fiber(move |fiber| {
+        let me = fiber.self_pid();
+        fiber
+            .send_after(me.clone(), atom("bare"), Duration::from_millis(5))
+            .expect("send_after arms");
+        let timer = fiber
+            .start_timer(me, atom("wrapped"), Duration::from_millis(10))
+            .expect("start_timer arms");
+        let bare = fiber.recv::<Atom>();
+        let wrapped = fiber.recv::<(Atom, Ref, Atom)>();
+        let _ = tx.send(match (bare, wrapped) {
+            (Delivery::Info(bare), Delivery::Info((timeout, tref, msg))) => {
+                Some((bare, timeout, tref == timer, msg))
+            }
+            _ => None,
+        });
+        Ok(())
+    }))
+    .expect("fiber starts");
+    assert_eq!(
+        rx.recv_timeout(TIMEOUT).expect("fiber reports"),
+        Some((atom("bare"), atom("timeout"), true, atom("wrapped")))
+    );
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
