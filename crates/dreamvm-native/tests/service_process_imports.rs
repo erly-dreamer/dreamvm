@@ -173,7 +173,7 @@ fn an_uncaught_exception_from_a_thread_apply_ends_the_process() {
             Ok(())
         }))
         .expect("applier starts");
-    let target = applier.pid().clone();
+    let target = applier.pid();
     let (down_tx, down_rx) = mpsc::channel();
     vm.node()
         .spawn_process_blocking(ProcessSpec::thread(move |mut ctx| {

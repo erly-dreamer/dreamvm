@@ -140,14 +140,14 @@ impl TypedGenServer for Heartbeat {
     type Info = Tick;
 
     fn handle_cast(&mut self, _: Start, context: &mut ServiceContext<'_>) -> TypedAction<Self> {
-        let me = context.self_pid().clone();
+        let me = context.self_pid();
         let _ = context.send_after(me, Tick, Duration::from_secs(1));
         TypedAction::Continue
     }
 
     fn handle_info(&mut self, _: Tick, context: &mut ServiceContext<'_>) -> TypedAction<Self> {
         self.beats += 1;
-        let me = context.self_pid().clone();
+        let me = context.self_pid();
         let _ = context.send_after(me, Tick, Duration::from_secs(1));
         TypedAction::Continue
     }
@@ -355,9 +355,10 @@ scheduler runs other processes meanwhile. Ordinary blocking I/O,
 scheduler thread and every process queued on it. Put blocking work in a thread
 process and async work in an async process.
 
-A fiber reports call failures as `FiberCallError`, send, link, monitor, and
-timer failures as `FiberSendError`, and BEAM apply failures as
-`FiberApplyError`. `Fiber::eval` runs an isolated BEAM call with its own
+A fiber reports call failures as `FiberCallError`, send failures as
+`FiberSendError`, link, monitor, exit, and timer failures as
+`ProcessEffectError`, as async and thread processes do, and BEAM apply
+failures as `FiberApplyError`. `Fiber::eval` runs an isolated BEAM call with its own
 process and deadline. The fiber is ready, for the spawn's initialization wait,
 at its first receive, sleep, call, or apply.
 

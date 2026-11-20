@@ -56,7 +56,7 @@ fn async_task_call_receives_a_deferred_reply_from_another_thread() {
             delay: Duration::ZERO,
         }))
         .expect("spawn deferring service");
-    let target = service.pid().clone();
+    let target = service.pid();
     let (done, answered) = mpsc::channel();
     node.spawn_process_blocking(ProcessSpec::async_task(move |ctx| async move {
         let reply = ctx.call(target, Ask { value: 42 }, TIMEOUT).await;

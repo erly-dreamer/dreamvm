@@ -417,8 +417,9 @@ These follow `erlang:link/1`, `unlink/1`, `monitor/2`, and `demonitor/1`:
 - Unlinking an absent link succeeds.
 - `demonitor` does not flush a `DOWN` that is already queued.
 
-A fiber has the same operations, returning `FiberSendError` and identifying
-its monitor by the returned `Ref`. This VM has no distribution, so a pid of
+A fiber has the same operations with the same results: `link(&pid)`,
+`monitor(&pid)` returning a `ProcessMonitor`, and timers, all reporting
+`ProcessEffectError`. This VM has no distribution, so a pid of
 another node returns `ProcessEffectError::RemoteUnsupported`, and every
 operation returns `ProcessEffectError::VmStopped` once the VM has stopped.
 

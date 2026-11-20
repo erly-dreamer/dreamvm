@@ -1989,6 +1989,40 @@ impl std::borrow::BorrowMut<[u8]> for OwnedBinary {
     }
 }
 
+/// Collects bytes into a binary sized from the iterator's hint, growing by half
+/// again when the hint is short and shrinking to the bytes received, as Rustler
+/// 0.37.4 does.
+///
+/// # Panics
+///
+/// Panics when the binary cannot be allocated or grows past the NIF binary
+/// ceiling, matching Rustler's `"Allocation failed"` behaviour.
+impl FromIterator<u8> for OwnedBinary {
+    fn from_iter<T: IntoIterator<Item = u8>>(iter: T) -> Self {
+        let mut iter = iter.into_iter();
+        let (lower, upper) = iter.size_hint();
+        let mut bin = Self::new(upper.unwrap_or(lower)).expect("Allocation failed");
+        let mut len = 0;
+        loop {
+            match iter.next() {
+                None => {
+                    if bin.len() != len {
+                        bin.realloc_or_copy(len);
+                    }
+                    return bin;
+                }
+                Some(byte) => {
+                    if bin.len() <= len {
+                        bin.realloc_or_copy(len + len / 2 + 1);
+                    }
+                    bin.as_mut_slice()[len] = byte;
+                    len += 1;
+                }
+            }
+        }
+    }
+}
+
 impl PartialEq for OwnedBinary {
     #[inline]
     fn eq(&self, other: &Self) -> bool {

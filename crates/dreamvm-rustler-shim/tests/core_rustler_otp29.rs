@@ -1208,3 +1208,29 @@ fn big_integer_round_trips_and_matches_otp29_term_to_binary() {
         })
         .expect("with_bif_ctx");
 }
+
+/// `OwnedBinary: FromIterator<u8>` collects exactly the yielded bytes, whether
+/// the size hint is exact, too small, or too large.
+#[test]
+fn owned_binary_collects_bytes_like_rustler() {
+    let exact: OwnedBinary = (0u8..=200).collect();
+    assert_eq!(exact.as_slice(), (0u8..=200).collect::<Vec<_>>().as_slice());
+
+    // `filter` reports a lower bound of 0, so the binary grows as bytes arrive.
+    let grown: OwnedBinary = (0u8..=255).filter(|b| b % 3 == 0).collect();
+    assert_eq!(
+        grown.as_slice(),
+        (0u8..=255)
+            .filter(|b| b % 3 == 0)
+            .collect::<Vec<_>>()
+            .as_slice()
+    );
+
+    // `take_while` reports an upper bound larger than what it yields, so the
+    // binary shrinks to the bytes received.
+    let shrunk: OwnedBinary = (0u8..100).take_while(|b| *b < 10).collect();
+    assert_eq!(shrunk.as_slice(), (0u8..10).collect::<Vec<_>>().as_slice());
+
+    let empty: OwnedBinary = std::iter::empty().collect();
+    assert!(empty.as_slice().is_empty());
+}

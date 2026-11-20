@@ -544,8 +544,10 @@ pub mod process {
     //! preconstructed value starts once through [`ServiceStart::typed`] and
     //! [`Node::spawn_service_once`]. [`TypedHibernate`] with
     //! [`HibernateAfter`] lets an idle service keep a smaller dormant state.
-    //! With the `beam` feature, the `raw` module hosts `gen_server` callbacks
-    //! that exchange raw Erlang terms.
+    //! A callback that needs a BEAM function's result returns
+    //! `TypedCallReply::import` or `TypedAction::import`, carrying a
+    //! [`TypedImport`], and resumes with the result once the call completes.
+    //! [`raw`] hosts `gen_server` callbacks that exchange raw Erlang terms.
     //!
     //! [`Atom`], [`NodeName`], [`Pid`], [`Port`], [`Ref`], and [`Mfa`] are the
     //! canonical identity types the host API speaks. Use [`atom`] for a name
@@ -594,7 +596,7 @@ pub mod process {
         SpecError, SupervisorChild, SupervisorChildCounts, SupervisorChildStartError,
         SupervisorChildStatus, SupervisorHandle, SupervisorOperationError, SupervisorSpec,
         SupervisorStrategy, ThreadCtx, TryRecvError, TypedAction, TypedCallReply, TypedGenServer,
-        TypedHibernate, WaitError, calls,
+        TypedHibernate, TypedImport, WaitError, calls,
     };
     pub use dreamvm_host_runtime::{OsSignal, SignalStream, SignalTrap, TrapSignalError};
     pub use erly_symbols::{Atom, AtomError, Mfa, MfaParseError, NodeName, Pid, Port, Ref};

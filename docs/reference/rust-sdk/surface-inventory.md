@@ -38,7 +38,7 @@ analogue for differential testing. Public Erlang-visible extensions use a
 | `dreamvm_liveview:render_dynamics/3` | `internal` | `dreamvm-liveview` |
 | `dreamvm_liveview:template/1` | `internal` | `dreamvm-liveview` |
 
-## The Rust SDK surface: `dreamvm-native` (204 items, 11 modules)
+## The Rust SDK surface: `dreamvm-native` (205 items, 11 modules)
 
 `dreamvm-native` assembles its application API from re-exports, so the
 crate an item comes from is the subsystem that owns it. Doc-hidden
@@ -178,7 +178,7 @@ The named modules below remain the complete facade.
 | `CoreVmBuilder` | `dreamvm-host-runtime` |
 | `CoreVmConfig` | `dreamvm-host-runtime` |
 
-### `dreamvm_native::process` (tier `experimental`, 85 items)
+### `dreamvm_native::process` (tier `experimental`, 86 items)
 
 | Item | Owning subsystem |
 | --- | --- |
@@ -263,6 +263,7 @@ The named modules below remain the complete facade.
 | `TypedCallReply` | `dreamvm-host-runtime` |
 | `TypedGenServer` | `dreamvm-host-runtime` |
 | `TypedHibernate` | `dreamvm-host-runtime` |
+| `TypedImport` | `dreamvm-host-runtime` |
 | `WaitError` | `dreamvm-host-runtime` |
 | `atom` | `dreamvm-native` |
 | `calls` | `dreamvm-host-runtime` |

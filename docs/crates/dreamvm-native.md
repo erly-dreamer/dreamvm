@@ -82,7 +82,7 @@ home:
   the OS-signal trap vocabulary (`OsSignal`, `SignalTrap`, `SignalStream`,
   `TrapSignalError`),
   `CoreDest`, the canonical identity types, and the `atom` constructor.
-- `process::raw` (with `beam`): the raw-term OTP `gen_server`
+- `process::raw`: the raw-term OTP `gen_server`
   callbacks behind `ServiceSpec::gen_server` and `hibernating_gen_server`.
 - `process::core`: the lower `CoreNode` process layer reached through
   `Node::core`: `CoreProcessSpec`, `CoreProcessHandle`, `CoreTypedService`,
