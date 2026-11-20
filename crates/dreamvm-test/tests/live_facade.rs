@@ -6,7 +6,7 @@
 //! dropped inside an async context. Async `Node::send` calls are driven through
 //! a local runtime's `block_on` rather than an `#[tokio::test]` body.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use dreamvm_test::{LiveVm, TestVmError, Vm};
 use tokio::runtime::Runtime;
@@ -31,9 +31,8 @@ fn assert_received_reads_a_message_and_assert_no_message_confirms_quiet() {
     let got: i64 = vm.assert_received();
     assert_eq!(got, 42);
 
-    // After the drain quiesces, nothing else is pending.
-    vm.drain();
-    vm.assert_no_message();
+    // Nothing else is pending.
+    vm.assert_no_message(Duration::from_millis(50));
 
     // A second message round-trips independently.
     rt.block_on(node.send(vm.sink(), &7_i64))
@@ -98,21 +97,27 @@ fn kill_removes_a_process_so_messages_no_longer_reach_it() {
 
     // Kill the sink process. Its registered name is freed on exit and its
     // native endpoint closes, so the facade reports a stopped sink rather than
-    // confusing process death with an empty live mailbox.
-    vm.kill(vm.sink_pid()).expect("request sink termination");
-    vm.drain();
-    assert!(matches!(
-        vm.try_receive::<i64>(),
-        Err(TestVmError::SinkStopped)
-    ));
+    // confusing process death with an empty live mailbox. The exit signal is
+    // asynchronous, so wait for the endpoint to close.
+    vm.kill(&vm.sink_pid()).expect("request sink termination");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match vm.try_receive::<i64>() {
+            Err(TestVmError::SinkStopped) => break,
+            Ok(None) if Instant::now() < deadline => std::thread::yield_now(),
+            other => panic!("the killed sink must report SinkStopped, got {other:?}"),
+        }
+    }
 
-    // A subsequent fire-and-forget send to the now-unregistered name is still
-    // accepted at ingress, but it cannot revive or deliver to the dead sink.
-    rt.block_on(node.send(vm.sink(), &2_i64))
-        .expect("send to dead");
-    vm.drain();
+    // The registered name is gone, so a later send cannot revive or deliver to
+    // the dead sink.
+    let _ = rt.block_on(node.send(vm.sink(), &2_i64));
     assert!(
         matches!(vm.try_receive::<i64>(), Err(TestVmError::SinkStopped)),
         "a send to a killed process must not revive its native endpoint"
+    );
+    assert!(
+        node.whereis("dreamvm_test_sink").is_none(),
+        "the killed sink's registered name is released"
     );
 }

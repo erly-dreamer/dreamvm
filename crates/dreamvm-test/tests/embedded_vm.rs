@@ -6,7 +6,9 @@
 use std::error::Error;
 use std::time::{Duration, Instant};
 
-use dreamvm_test::{OracleParseError, OwnedTerm, TestVmError, Vm, otp_app_ebin, otp_root, replay};
+use dreamvm_test::{
+    EvalError, OracleParseError, OwnedTerm, TestVmError, Vm, otp_app_ebin, otp_root, replay,
+};
 
 fn small(value: i64) -> OwnedTerm {
     OwnedTerm::portable_small(value).expect("test value is a portable small integer")
@@ -90,7 +92,7 @@ fn invalid_oracle_retains_its_parser_source() {
     );
 }
 
-/// An unknown module surfaces as a typed `VmError`, not a panic.
+/// An unknown module surfaces as a typed `undef`, not a panic.
 #[test]
 fn calling_an_unloaded_module_is_a_typed_error() {
     let vm = Vm::default();
@@ -98,8 +100,12 @@ fn calling_an_unloaded_module_is_a_typed_error() {
         .call("no_such_module_xyz", "go", &[])
         .expect_err("an unloaded module must be an error");
     assert!(
-        matches!(err, TestVmError::Vm(_)),
-        "expected a wrapped VmError, got {err:?}"
+        matches!(
+            &err,
+            TestVmError::Eval(EvalError::Undef { module, function, arity: 0 })
+                if module == "no_such_module_xyz" && function == "go"
+        ),
+        "expected a typed undef, got {err:?}"
     );
 }
 
@@ -130,7 +136,7 @@ fn bounded_call_stops_a_non_returning_entry_and_leaves_the_vm_reusable() {
             &[small(20), small(22)],
             Duration::from_secs(1),
         )
-        .expect("the same facade must start a clean scheduler after timeout");
+        .expect("the same facade must start a clean runtime after timeout");
     assert_eq!(vm.decode::<i64>(&result).unwrap(), 42);
 }
 
@@ -161,14 +167,10 @@ fn with_otp_lazy_loads_an_otp_callee_or_skips() {
         .call("sieve", "run", &[small(10)])
         .expect("sieve:run(10) must succeed once lists:seq lazy-loads from OTP");
 
-    // Sieve of Eratosthenes up to 10 -> [2, 3, 5, 7]. Compare against the parsed
-    // literal (the same harness parser replay uses) rather than building
-    // cons cells by hand.
-    let expected =
-        dreamvm_test_harness::parse_term_notation("[2, 3, 5, 7]").expect("literal list must parse");
+    // Sieve of Eratosthenes up to 10 -> [2, 3, 5, 7].
     assert_eq!(
-        dreamvm_etf::owned_to_etf(got).unwrap(),
-        expected,
+        vm.decode::<Vec<i64>>(&got).expect("sieve:run/1 returns a proper list"),
+        vec![2, 3, 5, 7],
         "sieve:run(10) = [2, 3, 5, 7]"
     );
 }

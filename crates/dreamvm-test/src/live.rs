@@ -252,7 +252,7 @@ impl LiveVm {
     /// [`TestVmError::SchedulerStopped`] when the VM can no longer accept the
     /// signal.
     pub fn kill(&self, pid: &Pid) -> Result<(), TestVmError> {
-        if pid.node() != self.node.name() {
+        if pid.node().as_str() != self.node.name().as_str() {
             return Err(TestVmError::NotLocalPid(pid.clone()));
         }
         let raw = erly_pid_to_local_raw_word(pid, pid.node().as_str(), pid.creation())

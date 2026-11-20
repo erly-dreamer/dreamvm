@@ -10,7 +10,9 @@ use std::time::Duration;
 
 use dreamvm_nif::{Decode, Encode};
 use dreamvm_test::{LiveVm, OwnedTerm, Vm};
-use erly_etf::Term as EtfTerm;
+use std::collections::HashMap;
+
+use dreamvm_test::Atom;
 
 #[derive(Clone, Debug, PartialEq, Decode, Encode)]
 struct Point {
@@ -53,12 +55,9 @@ fn scalar_and_binary_round_trip_through_echo() {
     let n: i64 = vm.decode(&result).expect("decode i64");
     assert_eq!(n, 1_234_567_890);
 
+    let binary = OwnedTerm::encode(&"hello nif".to_owned()).expect("encode a binary");
     let got = vm
-        .call_etf(
-            "nif_convert_fixture",
-            "echo",
-            &[EtfTerm::Binary(b"hello nif".to_vec())],
-        )
+        .call("nif_convert_fixture", "echo", &[binary])
         .expect("echo/1");
     assert_eq!(
         vm.decode::<String>(&got).expect("decode string"),
@@ -83,13 +82,8 @@ fn derived_decode_reads_a_vm_constructed_map() {
             ],
         )
         .expect("make_point/2");
-    assert!(
-        matches!(
-            dreamvm_etf::owned_to_etf(map.clone()).unwrap(),
-            EtfTerm::Map(_)
-        ),
-        "Erlang built a map"
-    );
+    let fields: HashMap<Atom, i64> = vm.decode(&map).expect("Erlang built a map");
+    assert_eq!(fields.len(), 2, "the map has exactly the x and y keys");
 
     let point: Point = vm.decode(&map).expect("derive decodes the VM map");
     assert_eq!(point, Point { x: 3, y: 4 });

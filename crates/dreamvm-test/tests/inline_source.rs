@@ -15,9 +15,8 @@
 use std::time::Duration;
 
 use dreamvm_test::{
-    Decode, Encode, EvalError, LiveVm, OwnedTerm, Request, TestVmError, Vm, stub_server,
+    Atom, Decode, Encode, EvalError, LiveVm, OwnedTerm, Pid, Request, TestVmError, Vm, stub_server,
 };
-use erly_etf::Term as EtfTerm;
 
 fn small(value: i64) -> OwnedTerm {
     OwnedTerm::portable_small(value).expect("test integer is portable")
@@ -27,9 +26,6 @@ fn assert_small(value: &OwnedTerm, expected: i64) {
     assert_eq!(value.as_portable_small(), Some(expected));
 }
 
-fn as_etf(value: &OwnedTerm) -> EtfTerm {
-    dreamvm_etf::owned_to_etf(value.clone()).expect("test result is portable")
-}
 
 /// Every test self-skips without a toolchain (the `NoOtpRoot` contract), so the
 /// suite still runs on a box with no OTP.
@@ -88,7 +84,7 @@ fn dream_compiles_and_runs_inline_erlang() {
 /// both sides.
 #[test]
 fn in_vm_compile_matches_c_beam_byte_for_byte() {
-    let mut vm = vm_or_skip!();
+    let vm = vm_or_skip!();
 
     let ours = vm.compile_erl(ADDER).expect("in-VM compile");
     let theirs = c_beam_compile_forms(ADDER);
@@ -168,7 +164,7 @@ fn c_beam_compile_forms(src: &str) -> Vec<u8> {
 
 #[test]
 fn a_compile_error_comes_back_as_otps_own_diagnostic() {
-    let mut vm = vm_or_skip!();
+    let vm = vm_or_skip!();
 
     // An unbound variable: valid syntax, rejected by `erl_lint` inside
     // `compile:forms/2` -- so this exercises the COMPILER's diagnostic path,
@@ -209,7 +205,7 @@ fn a_compile_error_comes_back_as_otps_own_diagnostic() {
 
 #[test]
 fn dream_evaluates_inline_erlang_expressions() {
-    let mut vm = vm_or_skip!();
+    let vm = vm_or_skip!();
 
     // Against OTP modules lazily loaded from the code path.
     let sum = vm.eval_erl("lists:sum([1, 2, 3, 4]).").expect("eval");
@@ -242,7 +238,7 @@ fn dream_evaluates_inline_erlang_expressions() {
 
 #[test]
 fn keyfind_small_integer_lossy_float_matches_otp() {
-    let mut vm = vm_or_skip!();
+    let vm = vm_or_skip!();
     // OTP's is_small(Key) fast path in keyfind/keysearch/keymember casts 60-bit
     // small-integer keys to double, matching floats where `Key == Float` in Erlang is false.
     let expr = "SmallKey = 9007199254740993, \
@@ -310,8 +306,7 @@ fn inline_erlang_calls_a_native_rust_gen_server_on_a_live_vm() {
         )
         .expect("inline send to the native process");
 
-    vm.drain();
-    let (tag, n): (erly_symbols::Atom, i64) = vm.assert_received();
+    let (tag, n): (Atom, i64) = vm.assert_received();
     assert_eq!((tag.as_str(), n), ("hello", 42));
 
     // ... and the reverse direction: a Rust-held pid handed INTO the snippet.
@@ -322,8 +317,9 @@ fn inline_erlang_calls_a_native_rust_gen_server_on_a_live_vm() {
             Duration::from_secs(2),
         )
         .expect("whereis");
-    assert!(
-        matches!(as_etf(&pid_term), EtfTerm::Pid(_)),
+    assert_eq!(
+        pid_term.decode::<Pid>().ok(),
+        Some(vm.sink_pid()),
         "whereis(sink) should resolve the native process's pid, got {pid_term:?}"
     );
 }
@@ -357,8 +353,9 @@ fn inline_erlang_gen_server_calls_a_native_rust_server() {
     let registered = vm
         .eval_erl("erlang:whereis(adder).", Duration::from_secs(2))
         .expect("the native server is registered in the live VM");
-    assert!(
-        matches!(as_etf(&registered), EtfTerm::Pid(_)),
+    assert_eq!(
+        registered.decode::<Pid>().ok().as_ref(),
+        Some(_adder.pid()),
         "registered adder pid: {registered:?}"
     );
 
@@ -420,7 +417,7 @@ fn erlang_load_module_returns_the_module_tuple() {
     };
 
     // Compile without loading, then drive OTP's own erlang.erl load path.
-    let mut plain = vm_or_skip!();
+    let plain = vm_or_skip!();
     let compiled = plain.compile_erl(ADDER).expect("compile");
 
     let binary = compiled
@@ -440,13 +437,10 @@ fn erlang_load_module_returns_the_module_tuple() {
         .expect("erlang:load_module/2 must not raise");
 
     // C BEAM: `{module, adder}`.
-    let portable = as_etf(&loaded);
-    let EtfTerm::Tuple(elems) = &portable else {
-        panic!("expected {{module, adder}}, got {loaded:?}");
-    };
-    assert_eq!(elems.len(), 2);
-    assert_eq!(elems[0], EtfTerm::Atom("module".parse().unwrap()));
-    assert_eq!(elems[1], EtfTerm::Atom("adder".parse().unwrap()));
+    let (tag, module): (Atom, Atom) = loaded
+        .decode()
+        .unwrap_or_else(|_| panic!("expected {{module, adder}}, got {loaded:?}"));
+    assert_eq!((tag.as_str(), module.as_str()), ("module", "adder"));
 
     // And the module is genuinely callable afterwards.
     assert_small(
@@ -460,7 +454,7 @@ fn erlang_load_module_returns_the_module_tuple() {
 /// mysterious `undef`.
 #[test]
 fn inline_source_without_otp_says_so() {
-    let mut vm = Vm::new();
+    let vm = Vm::new();
     let err = vm.compile_erl(ADDER).expect_err("no OTP on the code path");
     assert!(
         matches!(err, TestVmError::ModuleNotOnCodePath(ref m) if m == "erl_scan"),
@@ -489,7 +483,7 @@ fn explicit_elixir_roots_evaluate_without_facade_discovery() {
         return;
     };
 
-    let mut vm = Vm::with_elixir_roots(otp, elixir).expect("explicit toolchain roots");
+    let vm = Vm::with_elixir_roots(otp, elixir).expect("explicit toolchain roots");
     assert_small(&vm.eval_ex("Enum.sum([20, 22])").expect("Elixir eval"), 42);
 }
 
@@ -499,7 +493,7 @@ fn explicit_elixir_roots_evaluate_without_facade_discovery() {
 /// `Enum`, bindings, string interpolation, a real pid.
 #[test]
 fn dream_evaluates_inline_elixir_expressions() {
-    let mut vm = match Vm::with_elixir() {
+    let vm = match Vm::with_elixir() {
         Ok(vm) => vm,
         Err(TestVmError::NoOtpRoot) | Err(TestVmError::NoElixirRoot) => {
             eprintln!("SKIP: no OTP/Elixir toolchain");
@@ -516,10 +510,8 @@ fn dream_evaluates_inline_elixir_expressions() {
         42,
     );
     // String interpolation -- the Elixir compiler's own quoted-expr machinery.
-    assert_eq!(
-        as_etf(&vm.eval_ex(r#""a#{1 + 1}b""#).expect("interpolation")),
-        EtfTerm::Binary(b"a2b".to_vec())
-    );
+    let text = vm.eval_ex(r#""a#{1 + 1}b""#).expect("interpolation");
+    assert_eq!(vm.decode::<String>(&text).expect("an Elixir binary"), "a2b");
 }
 
 /// Inline Elixir calls the same ordinary typed stub from `GenServer.call/2`.
@@ -571,20 +563,30 @@ fn elixir_module_definition_needs_an_application_controller() {
     let TestVmError::Eval(EvalError::Raised(exception)) = &err else {
         panic!("expected a raised BEAM exception, got: {err:?}");
     };
-    let reason = exception.reason.as_portable_atom().expect("atom reason");
-    assert_eq!(reason.as_str(), "badarg");
-    let stacktrace = as_etf(&exception.stacktrace);
-    let EtfTerm::List { elements, tail } = &stacktrace else {
-        panic!("expected captured stack frames, got: {stacktrace:?}");
-    };
-    assert_eq!(tail.as_ref(), &EtfTerm::Nil);
+    assert_eq!(exception.reason_atom.as_deref(), Some("badarg"));
+
+    // The structured eval error carries no stacktrace, so catch the same
+    // failure in Erlang to inspect the frames OTP recorded.
+    let caught = vm
+        .eval_erl_with(
+            "try 'Elixir.Code':eval_string(Src, []) \
+             catch Class:Reason:Stack -> {Class, Reason, Stack} end.",
+            &[(
+                "Src",
+                OwnedTerm::encode(&"defmodule Probe do\n  def go, do: :ok\nend".to_owned())
+                    .unwrap(),
+            )],
+            Duration::from_secs(5),
+        )
+        .expect("the caught failure is a value");
+    let (class, reason, stack): (Atom, Atom, Vec<OwnedTerm>) = caught
+        .decode()
+        .unwrap_or_else(|_| panic!("expected {{Class, Reason, Stack}}, got {caught:?}"));
+    assert_eq!((class.as_str(), reason.as_str()), ("error", "badarg"));
     assert!(
-        elements.iter().any(|frame| matches!(
-            frame,
-            EtfTerm::Tuple(fields)
-                if matches!(fields.first(), Some(EtfTerm::Atom(module))
-                    if module.as_str() == "elixir_config")
-        )),
-        "expected the stacktrace to identify the missing elixir_config table: {stacktrace:?}"
+        stack.iter().any(|frame| frame
+            .decode::<(Atom, OwnedTerm, OwnedTerm, OwnedTerm)>()
+            .is_ok_and(|(module, _, _, _)| module.as_str() == "elixir_config")),
+        "expected the stacktrace to identify the missing elixir_config table: {stack:?}"
     );
 }

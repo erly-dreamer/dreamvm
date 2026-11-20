@@ -1,139 +1,46 @@
-//! Pillar 1 dogfood: the `partition_heal` acceptance scenario, re-expressed
-//! over [`TestCluster`].
+//! The `partition_heal` acceptance scenario, re-expressed over [`TestCluster`].
 //!
-//! `crates/dreamvm-acceptance/tests/partition_heal.rs` proves, at the raw
-//! `DreamNode` level with hand-driven polling and a private EPMD, that a member
-//! leaving the mesh is observed by the survivors (`nodedown`, drops out of
-//! `nodes()`) and that it rejoins under the same node identity when it comes
-//! back (`nodeup`, reappears in `nodes()`). This test proves the same shape
-//! through the wrapper: a startup-verified full mesh, a member kill that the
-//! survivors observe, and a restart that reforms the mesh under a stable node
-//! name -- with none of the manual listener/accept/poll ceremony.
+//! `crates/dreamvm-acceptance/tests/partition_heal.rs` proves, with
+//! hand-driven polling, that a member leaving the mesh is observed by the
+//! survivors (it drops out of `nodes()`) and that it rejoins under the same
+//! node identity when it comes back. These tests prove the same shape through
+//! the wrapper: a startup-verified full mesh, a member kill that the survivors
+//! observe, a restart that reforms the mesh under a stable node name, and a
+//! severed link healed again, with none of the manual listener, accept, and
+//! poll ceremony.
 //!
-//! It runs fully in-process against an embedded EPMD on an OS-assigned loopback
-//! port, so it needs no external `epmd` and is safe to run in parallel with
-//! sibling clusters. Collector fault tests add the pinned OTP library path
-//! for the genuine `erlang:spawn/1` closure wrapper.
+//! Every cluster runs fully in-process against an embedded EPMD on an
+//! OS-assigned loopback port, so it needs no external `epmd` and is safe to run
+//! in parallel with sibling clusters. Frame-level fault semantics (drop,
+//! duplicate, reorder) are proven against delivered messages in
+//! `crates/dreamvm-node/tests/local_cluster_embed.rs`; here the fault verbs are
+//! checked for name resolution and capability gating.
 
-use std::path::Path;
 use std::time::Duration;
 
-use dreamvm_test::{Atom, TestCluster, TestClusterError, VmConfig};
+use dreamvm_test::{CoreNodesKind, TestCluster, TestClusterError};
 
-const OP_TIMEOUT: Duration = Duration::from_secs(5);
 const CONVERGE_DEADLINE: Duration = Duration::from_secs(10);
 const CONVERGE_POLL: Duration = Duration::from_millis(50);
 
-/// A temporary OTP library directory holding the committed `named_boot_probe`
-/// fixture, so each member VM can load `named_boot_probe:connected_nodes/0` off
-/// its code path. The `.beam` is compiled from
-/// `crates/dreamvm-test-fixtures/sources/named_boot_probe.erl` by the pinned OTP
-/// toolchain -- real BEAM code, not a mock.
-struct ProbeLibrary {
-    root: tempfile::TempDir,
-}
-
-impl ProbeLibrary {
-    fn stage() -> Self {
-        let root = tempfile::tempdir().expect("create probe library");
-        let ebin = root.path().join("named_boot_probe-1.0.0").join("ebin");
-        std::fs::create_dir_all(&ebin).expect("create probe ebin");
-        for module in ["named_boot_probe", "msg_probe"] {
-            std::fs::write(
-                ebin.join(format!("{module}.beam")),
-                dreamvm_test_fixtures::fixture_bytes(module),
-            )
-            .expect("write committed cluster probe");
-        }
-        Self { root }
-    }
-
-    fn member_config(&self) -> VmConfig {
-        VmConfig::new().library_dir(self.root())
-    }
-
-    fn root(&self) -> &Path {
-        self.root.path()
-    }
-}
-
-/// The visible peers `node` currently reports through `named_boot_probe:`
-/// `connected_nodes/0` (`nodes()`), as short strings, sorted. Read by running a
-/// closure on the member through its scheduler-owned eval path.
+/// The visible peers `node` currently reports (`nodes()`), sorted.
 async fn connected(cluster: &TestCluster, node: &str) -> Vec<String> {
-    let mut peers = cluster
-        .on(node, |handle| async move {
-            handle
-                .eval::<Vec<Atom>, i64>("named_boot_probe", "connected_nodes", &[], OP_TIMEOUT)
-                .await
+    let mut peers: Vec<String> = cluster
+        .on(node, |member| async move {
+            member
+                .nodes(CoreNodesKind::Visible)
+                .into_iter()
+                .map(|peer| peer.as_str().to_owned())
+                .collect()
         })
         .await
-        .expect("on() reaches a running member")
-        .expect("connected_nodes/0 evaluates on the member");
+        .expect("on() reaches a running member");
     peers.sort();
     peers
-        .into_iter()
-        .map(|peer| peer.as_str().to_owned())
-        .collect()
 }
 
-/// Start the `msg_probe` collector on `node`.
-async fn start_collector(cluster: &TestCluster, node: &str) {
-    cluster
-        .on(node, |handle| async move {
-            handle
-                .eval::<Atom, i64>("msg_probe", "start", &[], OP_TIMEOUT)
-                .await
-        })
-        .await
-        .expect("on() reaches the collector node")
-        .expect("msg_probe:start/0 registers the collector");
-}
-
-/// Send integers `1..=n` from `node` to its peer's collector.
-async fn send_n(cluster: &TestCluster, node: &str, n: i64) {
-    cluster
-        .on(node, |handle| async move {
-            handle
-                .eval::<Atom, i64>("msg_probe", "send_n", &[n], OP_TIMEOUT)
-                .await
-        })
-        .await
-        .expect("on() reaches the sender node")
-        .expect("msg_probe:send_n/1 sends to the peer");
-}
-
-/// Poll `node`'s collector until the recorded receive order equals `expected`.
-async fn await_collected(cluster: &TestCluster, node: &str, expected: &[i64]) {
-    let deadline = std::time::Instant::now() + CONVERGE_DEADLINE;
-    loop {
-        let collected = cluster
-            .on(node, |handle| async move {
-                handle
-                    .eval::<Vec<i64>, i64>("msg_probe", "collected", &[], OP_TIMEOUT)
-                    .await
-            })
-            .await
-            .expect("on() reaches the collector node")
-            .expect("msg_probe:collected/0 returns the recorded order");
-        if collected == expected {
-            return;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "{node} collector never reached {expected:?}, last saw {collected:?}"
-        );
-        tokio::time::sleep(CONVERGE_POLL).await;
-    }
-}
-
-/// Poll `node`'s peer view until it equals `expected` or the deadline elapses.
+/// Poll `node`'s view until its visible peers equal `expected`.
 async fn await_view(cluster: &TestCluster, node: &str, expected: &[&str]) {
-    let mut expected = expected
-        .iter()
-        .map(|peer| (*peer).to_owned())
-        .collect::<Vec<_>>();
-    expected.sort();
     let deadline = std::time::Instant::now() + CONVERGE_DEADLINE;
     loop {
         let observed = connected(cluster, node).await;
@@ -150,12 +57,7 @@ async fn await_view(cluster: &TestCluster, node: &str, expected: &[&str]) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn kill_and_restart_reforms_the_mesh_under_a_stable_identity() {
-    let probe = ProbeLibrary::stage();
-    let mut cluster = TestCluster::config()
-        .node_with("a", probe.member_config())
-        .node_with("b", probe.member_config())
-        .node_with("c", probe.member_config())
-        .start()
+    let mut cluster = TestCluster::start(["a", "b", "c"])
         .await
         .expect("three-node cluster starts as a full mesh");
 
@@ -173,8 +75,7 @@ async fn kill_and_restart_reforms_the_mesh_under_a_stable_identity() {
         ["a@127.0.0.1", "b@127.0.0.1"]
     );
 
-    // Kill b. The survivors observe it leave the mesh (partition_heal proof #1:
-    // nodedown -> drops from nodes()). b itself is down.
+    // Kill b. The survivors observe it leave the mesh. b itself is down.
     cluster.kill("b").await.expect("b is killed");
     assert!(!cluster.is_running("b"));
     await_view(&cluster, "a", &["c@127.0.0.1"]).await;
@@ -182,16 +83,20 @@ async fn kill_and_restart_reforms_the_mesh_under_a_stable_identity() {
 
     // A hook against the downed member is a typed error, not a torn read.
     let down = cluster
-        .on("b", |handle| async move { handle.name() })
+        .on("b", |member| async move { member.local_name().clone() })
         .await
         .expect_err("b is down");
     assert!(matches!(down, TestClusterError::MemberDown { .. }));
 
-    // Restart b under the same node name (local takeover). The mesh reforms:
-    // survivors observe it rejoin (partition_heal proofs #4/#5: nodeup ->
-    // reappears in nodes() with the same identity).
+    // Restart b under the same node name. The mesh reforms: survivors observe
+    // it rejoin with the same identity.
     cluster.restart("b").await.expect("b restarts and rejoins");
     assert!(cluster.is_running("b"));
+    let name = cluster
+        .on("b", |member| async move { member.local_name().clone() })
+        .await
+        .expect("b is running again");
+    assert_eq!(name.as_str(), "b@127.0.0.1");
     await_view(&cluster, "a", &["b@127.0.0.1", "c@127.0.0.1"]).await;
     await_view(&cluster, "b", &["a@127.0.0.1", "c@127.0.0.1"]).await;
     await_view(&cluster, "c", &["a@127.0.0.1", "b@127.0.0.1"]).await;
@@ -199,28 +104,16 @@ async fn kill_and_restart_reforms_the_mesh_under_a_stable_identity() {
     cluster.stop().await;
 }
 
-/// Pillar 2 dogfood: `partition_heal`'s proof shape via link-level fault
-/// injection. `crates/dreamvm-acceptance/tests/partition_heal.rs` proves, over a
-/// raw-`DreamNode` mutual-TLS mesh with hand-driven accept/poll loops, that
-/// severing one link (n1-n2) delivers `nodedown` to the survivors while a third
-/// node stays connected to both, and that healing delivers `nodeup`. This proves
-/// the same shape through `TestCluster::sever`/`heal` -- both nodes stay alive,
-/// only the link goes away -- with none of the ceremony.
+/// Severing one link removes only that link: both nodes stay alive and a third
+/// member bridging the two stays connected to both. Healing restores the mesh.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sever_and_heal_partitions_one_link_leaving_the_bridge() {
-    let probe = ProbeLibrary::stage();
-    let mut cluster = TestCluster::config()
-        .node_with("a", probe.member_config())
-        .node_with("b", probe.member_config())
-        .node_with("c", probe.member_config())
-        .start()
+    let mut cluster = TestCluster::start(["a", "b", "c"])
         .await
         .expect("three-node cluster starts as a full mesh");
 
     await_view(&cluster, "a", &["b@127.0.0.1", "c@127.0.0.1"]).await;
 
-    // Sever a<->b. c bridges: it stays connected to both. Both a and b remain
-    // alive; only the link is gone (partition_heal proofs #1/#5/#6).
     cluster.sever("a", "b").await.expect("a-b link severs");
     let severed = cluster.severed_links();
     assert_eq!(severed.len(), 1);
@@ -233,8 +126,6 @@ async fn sever_and_heal_partitions_one_link_leaving_the_bridge() {
     await_view(&cluster, "b", &["c@127.0.0.1"]).await;
     await_view(&cluster, "c", &["a@127.0.0.1", "b@127.0.0.1"]).await;
 
-    // Heal reconnects the severed link; both ends observe nodeup and the full
-    // mesh is restored (partition_heal proofs #8/#9).
     cluster.heal().await.expect("the partition heals");
     assert!(cluster.severed_links().is_empty());
     await_view(&cluster, "a", &["b@127.0.0.1", "c@127.0.0.1"]).await;
@@ -244,59 +135,34 @@ async fn sever_and_heal_partitions_one_link_leaving_the_bridge() {
     cluster.stop().await;
 }
 
-/// Pillar 2 dogfood: frame-level message drop. `a` sends five messages to a
-/// collector on `b`; with the first two dropped, `b` records only [3, 4, 5]. The
-/// link stays up throughout (control frames are never faulted).
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn dropped_messages_never_reach_the_collector() {
-    let probe = ProbeLibrary::stage();
-    let otp = dreamvm_test_toolchain::OtpInstallation::discover()
-        .expect("the collector closure uses the pinned erlang spawn/1 wrapper");
-    let config = probe.member_config().library_dir(otp.root().join("lib"));
-    let mut cluster = TestCluster::config()
-        .node_with("a", config.clone())
-        .node_with("b", config)
-        .start()
+/// The message-fault verbs resolve bare names and install on a running member
+/// without disturbing the link.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn message_faults_install_without_dropping_the_link() {
+    let mut cluster = TestCluster::start(["a", "b"])
         .await
         .expect("two-node cluster starts");
 
-    start_collector(&cluster, "b").await;
     cluster
         .drop_messages("a", "b", 2)
         .await
-        .expect("install the drop fault on b for messages from a");
-    send_n(&cluster, "a", 5).await;
-    await_collected(&cluster, "b", &[3, 4, 5]).await;
-
-    // The link is still healthy: a and b still see each other.
-    await_view(&cluster, "a", &["b@127.0.0.1"]).await;
-
-    cluster.stop().await;
-}
-
-/// Pillar 2 dogfood: frame-level message reorder. `a` sends three messages to a
-/// collector on `b`; a reorder window of three makes `b` record them reversed,
-/// [3, 2, 1].
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn reordered_messages_arrive_in_reverse_window_order() {
-    let probe = ProbeLibrary::stage();
-    let otp = dreamvm_test_toolchain::OtpInstallation::discover()
-        .expect("the collector closure uses the pinned erlang spawn/1 wrapper");
-    let config = probe.member_config().library_dir(otp.root().join("lib"));
-    let mut cluster = TestCluster::config()
-        .node_with("a", config.clone())
-        .node_with("b", config)
-        .start()
+        .expect("install a drop fault on b for messages from a");
+    cluster
+        .duplicate_messages("a", "b", 1)
         .await
-        .expect("two-node cluster starts");
-
-    start_collector(&cluster, "b").await;
+        .expect("replace it with a duplicate fault");
     cluster
         .reorder_messages("a", "b", 3)
         .await
-        .expect("install the reorder fault on b for messages from a");
-    send_n(&cluster, "a", 3).await;
-    await_collected(&cluster, "b", &[3, 2, 1]).await;
+        .expect("replace it with a reorder fault");
+    cluster
+        .clear_link_fault("a", "b")
+        .await
+        .expect("clear the fault");
+
+    // Only messages are faulted, so the link is still healthy.
+    await_view(&cluster, "a", &["b@127.0.0.1"]).await;
+    await_view(&cluster, "b", &["a@127.0.0.1"]).await;
 
     cluster.stop().await;
 }
@@ -314,7 +180,7 @@ async fn a_capability_off_cluster_refuses_every_hook() {
     assert!(!cluster.has_test_capability());
 
     let on_err = cluster
-        .on("solo", |handle| async move { handle.name() })
+        .on("solo", |member| async move { member.local_name().clone() })
         .await
         .expect_err("on() is gated");
     assert!(matches!(on_err, TestClusterError::CapabilityRequired));

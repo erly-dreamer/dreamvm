@@ -58,7 +58,10 @@ fn selected_resource_round_trips_through_bytecode_and_decodes_typed() {
         )
         .expect("echo/1 preserves the selected resource owner");
     assert_eq!(echoed.with_value(|value| value.seat).unwrap(), 42);
-    assert!(echoed.as_resource_ref().ptr_eq(&ticket.as_resource_ref()));
+    // Same allocation: a write through the echoed handle is visible through
+    // the original one.
+    echoed.with_value_mut(|value| value.seat = 43).unwrap();
+    assert_eq!(ticket.with_value(|value| value.seat).unwrap(), 43);
 }
 
 /// A different resource type cannot decode the exact returned allocation.
@@ -70,7 +73,7 @@ fn selected_wrong_typed_decode_of_resource_term_fails() {
 
     let vm = loaded_live_vm();
     let ticket = Resource::new(Ticket { seat: 1 });
-    let result = vm.node().eval_blocking::<Resource<Other>, _>(
+    let result = vm.node().eval_blocking::<_, Resource<Other>>(
         "nif_resource_fixture",
         "echo",
         &[ticket],
@@ -93,12 +96,11 @@ fn dream_resource_info_dispatches_and_reflects_live_count() {
     let info = vm
         .call("nif_resource_fixture", "resource_info", &[])
         .expect("dreamvm:resource_info/0 dispatches");
+    let by_name: std::collections::HashMap<erly_symbols::Atom, i64> =
+        vm.decode(&info).expect("resource_info/0 returns a map of counts");
     assert!(
-        matches!(
-            dreamvm_etf::owned_to_etf(info).unwrap(),
-            erly_etf::Term::Map(_)
-        ),
-        "resource_info/0 returns a map"
+        by_name.get(&erly_symbols::Atom::known("test_ticket")).is_some_and(|count| *count >= 1),
+        "the Erlang-side map reports the held Ticket, got {by_name:?}"
     );
 
     // The Rust-side reader agrees the type is registered with a live instance;
