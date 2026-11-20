@@ -7399,6 +7399,8 @@ pub struct SimCluster {
     active_on_loads: Vec<(u32, RawWord)>,
     halt_status: Option<i32>,
     target_actor: Option<RawWord>,
+    /// The latest `code_server`, for readers outside the cluster turn loop.
+    published_cs: Arc<RwLock<Arc<CodeServer>>>,
 }
 
 impl SimCluster {
@@ -7442,6 +7444,7 @@ impl SimCluster {
             })
             .collect();
         Self {
+            published_cs: Arc::new(RwLock::new(Arc::clone(&code_server))),
             code_server,
             atoms,
             dir,
@@ -8097,7 +8100,14 @@ impl SimCluster {
         for shard in &mut self.shards {
             shard.code_server = Arc::clone(&self.code_server);
         }
+        *self.published_cs.write().unwrap_or_else(|e| e.into_inner()) =
+            Arc::clone(&self.code_server);
         out
+    }
+
+    /// A cell that always holds the latest `CodeServer`, for readers on other threads.
+    pub fn code_server_cell(&self) -> Arc<RwLock<Arc<CodeServer>>> {
+        Arc::clone(&self.published_cs)
     }
 
     /// Stages a `CodeModule` into `CodeServer`:
@@ -8660,6 +8670,11 @@ impl MultiSchedulerPool {
     /// Returns a snapshot of the most recently published `CodeServer`.
     pub fn latest_code_server(&self) -> Arc<CodeServer> {
         Arc::clone(&self.latest_cs.read().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// A cell that always holds the latest `CodeServer`, for readers on other threads.
+    pub fn code_server_cell(&self) -> Arc<RwLock<Arc<CodeServer>>> {
+        Arc::clone(&self.latest_cs)
     }
 
     /// Mutates the shared `CodeServer` snapshot and publishes the new version to all workers.

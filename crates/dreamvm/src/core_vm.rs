@@ -425,6 +425,16 @@ impl CoreVm {
         &self.atoms
     }
 
+    /// Returns a cell that always holds the latest [`CodeServer`], for readers that run
+    /// outside the scheduler turn loop (such as distribution encoders).
+    #[must_use]
+    pub fn code_server_cell(&self) -> Arc<std::sync::RwLock<Arc<CodeServer>>> {
+        match &self.cluster {
+            CoreClusterBackend::Single(sim) => sim.code_server_cell(),
+            CoreClusterBackend::Multi(pool) => pool.code_server_cell(),
+        }
+    }
+
     /// Returns the latest [`CodeServer`] snapshot.
     #[must_use]
     pub fn code_server(&self) -> Arc<CodeServer> {

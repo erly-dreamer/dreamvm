@@ -1029,6 +1029,8 @@ struct CoreSharedState {
     tick_intensity: AtomicU64,
     max_tx_queue_bytes: AtomicUsize,
     auto_spawn_beam_actors: AtomicBool,
+    /// The VM's local-closure resolver, handed to every connection's encoder.
+    local_funs: std::sync::RwLock<Option<dreamvm_core_heap::etf_wire::SharedLocalFunResolver>>,
     has_link_faults: AtomicBool,
     link_faults: Mutex<crate::link_fault::LinkFaultController>,
 }
@@ -1255,6 +1257,7 @@ impl CoreDreamNode {
             tick_intensity: AtomicU64::new(u64::from(DEFAULT_TICK_INTENSITY)),
             max_tx_queue_bytes: AtomicUsize::new(DEFAULT_MAX_TX_QUEUE_BYTES),
             auto_spawn_beam_actors: AtomicBool::new(false),
+            local_funs: std::sync::RwLock::new(None),
             has_link_faults: AtomicBool::new(false),
             link_faults: Mutex::new(crate::link_fault::LinkFaultController::default()),
         });
@@ -1426,6 +1429,20 @@ impl CoreDreamNode {
             .net_ticktime
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Lets connections encode local funs, which need the defining module's lambda
+    /// metadata from the VM's code server (`NEW_FUN_EXT`). Without a resolver such a
+    /// term cannot cross the wire.
+    pub fn set_local_fun_resolver(
+        &self,
+        resolver: dreamvm_core_heap::etf_wire::SharedLocalFunResolver,
+    ) {
+        *self
+            .shared
+            .local_funs
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(resolver);
     }
 
     /// Enables automatic execution of inbound `DOP_SPAWN_REQUEST` packets (`erpc:call`, `rpc:call`,
@@ -3097,7 +3114,7 @@ fn admit_connected_peer(
         },
     }
 
-    let core_peer = CoreDistPeer::new(
+    let mut core_peer = CoreDistPeer::new(
         shared.vm_identity(),
         peer_name.as_str(),
         peer_creation,
@@ -3105,6 +3122,11 @@ fn admit_connected_peer(
         &shared.atoms,
         &shared.nodes,
     );
+    core_peer.framer.local_funs = shared
+        .local_funs
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
     let peer_slot = core_peer.peer_slot;
     let conn_id = shared.next_conn_id.fetch_add(1, Ordering::AcqRel);
     let wire_tx_bytes = Arc::new(AtomicUsize::new(0));

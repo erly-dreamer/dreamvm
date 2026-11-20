@@ -1595,6 +1595,10 @@ pub struct LocalFunWireMeta {
 
 pub type ResolveLocalFunFn<'a> = &'a dyn Fn(u8, u64) -> Option<LocalFunWireMeta>;
 
+/// A VM-wide [`ResolveLocalFunFn`] that distribution encoders keep per connection.
+pub type SharedLocalFunResolver =
+    std::sync::Arc<dyn Fn(u8, u64) -> Option<LocalFunWireMeta> + Send + Sync>;
+
 /// Encodes any `RawWord` graph from `TurnRead<'_, '_>` or `&HeapMut<'_>` (including
 /// `TAG_OVERFLOW`) into ETF v131 bytes using an explicit work-stack (`0` recursion).
 pub fn encode_etf_v131(
@@ -4644,6 +4648,9 @@ pub struct FragmentFramer {
     pub out_cache: OutAtomCache,
     pub next_seq_id: u64,
     pub fragment_size: usize,
+    /// Resolves local closures to `NEW_FUN_EXT` metadata; without it a local fun in a
+    /// control message or payload is unencodable.
+    pub local_funs: Option<SharedLocalFunResolver>,
     scratch: AttabScratch,
 }
 
@@ -4663,6 +4670,7 @@ impl FragmentFramer {
             out_cache: OutAtomCache::new(),
             next_seq_id: 1,
             fragment_size: fragment_size.max(256),
+            local_funs: None,
             scratch: AttabScratch::new(),
         }
     }
@@ -4691,7 +4699,11 @@ impl FragmentFramer {
             scratch: &mut self.scratch,
             max_hdr_cache_bytes,
         };
-        encode_term_body_with_cache(src, ctrl, ctx, opts, Some(dc), None, &mut body)?;
+        let local_funs = self.local_funs.clone();
+        let resolve_fun = local_funs
+            .as_deref()
+            .map(|f| f as &dyn Fn(u8, u64) -> Option<LocalFunWireMeta>);
+        encode_term_body_with_cache(src, ctrl, ctx, opts, Some(dc), resolve_fun, &mut body)?;
         let ctrl_len = body.len();
         if let Some(pay) = payload {
             let dc2 = DistCacheEncoder {
@@ -4699,7 +4711,7 @@ impl FragmentFramer {
                 scratch: &mut self.scratch,
                 max_hdr_cache_bytes,
             };
-            encode_term_body_with_cache(src, pay, ctx, opts, Some(dc2), None, &mut body)?;
+            encode_term_body_with_cache(src, pay, ctx, opts, Some(dc2), resolve_fun, &mut body)?;
         }
 
         let mut cache_hdr = Vec::with_capacity(self.scratch.estimated_cache_hdr_bytes());

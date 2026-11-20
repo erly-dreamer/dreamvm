@@ -236,6 +236,7 @@ fn run_core_node_inner(
         Arc::clone(vm.atoms()),
         Arc::clone(&vm.code_server().nodes),
         Arc::clone(vm.dir()),
+        vm.code_server_cell(),
     );
     let hooks = if let Some(ref qualified_name) = config.node {
         let (net_ticktime, tick_intensity) = kernel_tick_options(&env_tuples);

@@ -7,11 +7,13 @@
 //! while the `net_sup` process that asked for it waits for the answer.
 
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use dreamvm_config::{DistTlsVerify, NodeNameMode, VmConfig};
 use dreamvm_core_actor::PidSlotDirectory;
+use dreamvm_core_code::{CLOSURE_FLAG_HAS_MOD_ID, CodeServer};
+use dreamvm_core_heap::etf_wire::{LocalFunWireMeta, SharedLocalFunResolver};
 use dreamvm_core_word::{AtomTable, NodeIdentityTable};
 use dreamvm_node::core_node::{
     CoreDistributionRuntime, CoreDreamNode, CoreNodeError, CoreTlsConfig,
@@ -29,6 +31,7 @@ pub(crate) struct DistBringup {
     atoms: Arc<AtomTable>,
     nodes: Arc<NodeIdentityTable>,
     dir: Arc<PidSlotDirectory>,
+    code_servers: Arc<RwLock<Arc<CodeServer>>>,
 }
 
 /// The per-start choices: the boot flags, or the completed `net_kernel` options.
@@ -87,6 +90,7 @@ impl DistBringup {
         atoms: Arc<AtomTable>,
         nodes: Arc<NodeIdentityTable>,
         dir: Arc<PidSlotDirectory>,
+        code_servers: Arc<RwLock<Arc<CodeServer>>>,
     ) -> Self {
         Self {
             config,
@@ -95,6 +99,7 @@ impl DistBringup {
             atoms,
             nodes,
             dir,
+            code_servers,
         }
     }
 
@@ -204,6 +209,7 @@ impl DistBringup {
             }
         }
         node.enable_auto_beam_spawn();
+        node.set_local_fun_resolver(self.local_fun_resolver());
 
         let node = Arc::new(node);
         let bound = self.listen(&node).await?;
@@ -218,6 +224,34 @@ impl DistBringup {
             runtime,
             bound,
             epmd_addr,
+        })
+    }
+
+    /// Local funs travel as `NEW_FUN_EXT` with their defining module's lambda metadata
+    /// and, since OTP 27, the sending node's `init` process as creator
+    /// (`erts/emulator/beam/external.c:3974`).
+    fn local_fun_resolver(&self) -> SharedLocalFunResolver {
+        let code_servers = Arc::clone(&self.code_servers);
+        let dir = Arc::clone(&self.dir);
+        let init_atom = self.atoms.intern("init");
+        Arc::new(move |flags: u8, packed: u64| {
+            let code_server = Arc::clone(&code_servers.read().unwrap_or_else(|e| e.into_inner()));
+            let lam_idx = (packed >> 32) as usize;
+            let module = if (flags & CLOSURE_FLAG_HAS_MOD_ID) != 0 {
+                code_server.get_by_id(packed as u32)?
+            } else {
+                code_server.get_by_id(code_server.active_id_of(packed as u32)?)?
+            };
+            let lam = module.lambdas.get(lam_idx)?;
+            Some(LocalFunWireMeta {
+                mod_atom: module.name_atom,
+                arity: lam.arity,
+                uniq: module.md5,
+                index: lam.index,
+                old_index: lam.old_index as i32,
+                old_uniq: lam.old_uniq as i32,
+                creator_pid: dir.whereis_name(init_atom)?,
+            })
         })
     }
 
