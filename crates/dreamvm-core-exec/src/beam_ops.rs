@@ -952,6 +952,12 @@ pub enum CoreBifFailure {
     /// A dirty NIF job is running for this call: park, then re-run the call.
     /// Only a NIF stub (`nif_start`) reaches a dirty NIF.
     AwaitDirty,
+    /// The BIF continues as a call of the export `mfa` with the elements of the
+    /// `args` tuple (OTP's `BIF_TRAP`). Only an external call reaches a trapping BIF.
+    Trap {
+        mfa: (u32, u32, u8),
+        args: RawWord,
+    },
 }
 
 impl core::fmt::Debug for CoreBifFailure {
@@ -1195,6 +1201,11 @@ fn eval_core_bif_slot(
                 match *cold {
                     BifColdOutcome::NotHandled => return None,
                     BifColdOutcome::AwaitDirty => return Some(Err(CoreBifFailure::AwaitDirty)),
+                    BifColdOutcome::Trap { target, args } => {
+                        let (m, f, a) = target.mfa();
+                        let mfa = (atoms.intern(m), atoms.intern(f), a);
+                        return Some(Err(CoreBifFailure::Trap { mfa, args }));
+                    }
                     BifColdOutcome::Exception {
                         class,
                         reason_detached_or_raw,
@@ -1276,6 +1287,13 @@ fn eval_core_bif_slot(
             }))
         }
         Err(CoreBifFailure::AwaitDirty) => Some(Err(CoreBifFailure::AwaitDirty)),
+        Err(CoreBifFailure::Trap { mfa, mut args }) => {
+            if let Some(ov) = overflow {
+                env.heap
+                    .absorb_overflow(ov, heap_start, core::slice::from_mut(&mut args));
+            }
+            Some(Err(CoreBifFailure::Trap { mfa, args }))
+        }
     }
 }
 
@@ -1363,7 +1381,8 @@ pub fn try_eval_jit_core_bif_fast(
                     return Some(Err(CoreBifFailure::Fast(BifErr::BadArg, RawWord::nil())));
                 };
                 match *cold {
-                    BifColdOutcome::NotHandled => return None,
+                    // The interpreter's call path re-runs the BIF and enters its trap.
+                    BifColdOutcome::NotHandled | BifColdOutcome::Trap { .. } => return None,
                     BifColdOutcome::AwaitDirty => {
                         unreachable!("a dirty NIF is reached only through its NIF stub")
                     }
@@ -1436,10 +1455,7 @@ pub fn finish_jit_core_bif_failure(
                 gc_turn_roots(env, Some(&ov), 0);
                 *reason = env.saved_words.pop().unwrap_or(*reason);
             }
-            CoreBifFailure::Yield(_) => {
-                unreachable!("the fast path leaves a yielding BIF to the general call path")
-            }
-            CoreBifFailure::AwaitDirty => {}
+            CoreBifFailure::AwaitDirty | CoreBifFailure::Trap { .. } => {}
         }
     }
     *env.reductions_left = env.reductions_left.saturating_sub(1);
@@ -1637,6 +1653,9 @@ pub fn eval_bif_site_with_kernel(
             }
             Err(CoreBifFailure::AwaitDirty) => {
                 unreachable!("a dirty NIF is reached only through its NIF stub")
+            }
+            Err(CoreBifFailure::Trap { .. }) => {
+                unreachable!("a trapping BIF is reached only through an external call")
             }
         };
     }
@@ -4226,6 +4245,9 @@ fn raise_core_bif_failure(
         CoreBifFailure::AwaitDirty => {
             unreachable!("a dirty NIF is reached only through its NIF stub")
         }
+        CoreBifFailure::Trap { .. } => {
+            unreachable!("an external call enters a trap before raising a failure")
+        }
         CoreBifFailure::Fast(err, culprit) => {
             let cause = dreamvm_core_bif::registry::take_error_cause();
             let base = env.saved_words.len();
@@ -4276,6 +4298,35 @@ fn raise_core_bif_failure(
             }
         }
     }
+}
+
+/// Enters the export a BIF trapped to (OTP's `BIF_TRAP`) from the BIF's own call
+/// site, with the elements of `args` as its arguments.
+fn enter_bif_trap<'code>(
+    env: &mut InterpTurnEnv<'_, 'code>,
+    pc: usize,
+    reds: &mut u32,
+    (mod_atom, fun_atom, arity): (u32, u32, u8),
+    args: RawWord,
+    is_tail: bool,
+    kctx: Option<&mut KernelTurnCtx<'_>>,
+) -> Result<Option<usize>, TurnOutcome> {
+    let n = usize::from(arity);
+    let mut elements = [RawWord::nil(); 3];
+    let read = env.heap.with_turn_read(args, |read, _| {
+        let base = args.ptr_index() + 1;
+        let tail = read.space_slice(args.0).get(base..base + n)?;
+        elements[..n].copy_from_slice(tail);
+        Some(())
+    });
+    assert!(
+        n <= elements.len() && read.flatten().is_some(),
+        "a BIF trap's arguments are a tuple of the export's arity"
+    );
+    env.regs[..n].copy_from_slice(&elements[..n]);
+    dispatch_mfa_with_ic_kernel(
+        env, pc, reds, mod_atom, fun_atom, arity, is_tail, None, kctx,
+    )
 }
 
 /// Trap payload of a process parked on its own running dirty NIF job.
@@ -4343,6 +4394,9 @@ pub fn eval_nif_start_with_kernel(
                 kind: dreamvm_core_actor::TurnKind::Trap,
                 payload: DIRTY_NIF_WAIT_TRAP,
             })
+        }
+        Err(CoreBifFailure::Trap { mfa, args }) => {
+            enter_bif_trap(env, pc, reds, mfa, args, true, kctx)
         }
         Ok(val) => {
             if exceeds_max_heap_kill(env) {
@@ -4447,6 +4501,9 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                 Err(CoreBifFailure::Yield(bif)) => {
                     let mfa = (mod_atom, fun_atom, arity);
                     park_or_finish_yielding_bif(env, pc, reds, mfa, is_tail, bif, kctx)
+                }
+                Err(CoreBifFailure::Trap { mfa, args }) => {
+                    enter_bif_trap(env, pc, reds, mfa, args, is_tail, kctx)
                 }
                 Err(failure) => raise_core_bif_failure(
                     env, pc, *reds, failure, mod_atom, fun_atom, args_slice, arity_u,
@@ -5496,6 +5553,9 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                 Err(CoreBifFailure::Yield(bif)) => {
                     let mfa = (mod_atom, fun_atom, arity);
                     park_or_finish_yielding_bif(env, pc, reds, mfa, is_tail, bif, kctx)
+                }
+                Err(CoreBifFailure::Trap { mfa, args }) => {
+                    enter_bif_trap(env, pc, reds, mfa, args, is_tail, kctx)
                 }
                 Err(failure) => raise_core_bif_failure(
                     env,

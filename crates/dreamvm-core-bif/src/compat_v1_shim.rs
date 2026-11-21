@@ -484,6 +484,24 @@ pub trait CoreYieldingBif: Send + 'static {
     }
 }
 
+/// An Erlang export a BIF continues into, as OTP's `BIF_TRAP` does: the call
+/// becomes a call of that export from the same call site, which a call trace and
+/// `process_info(Pid, last_calls)` observe.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CoreBifTrap {
+    /// `re:grun/3`, `re.erl`'s global matching loop (`grun_trap_exportp`).
+    ReGrun,
+}
+
+impl CoreBifTrap {
+    #[must_use]
+    pub const fn mfa(self) -> (&'static str, &'static str, u8) {
+        match self {
+            Self::ReGrun => ("re", "grun", 3),
+        }
+    }
+}
+
 /// Cold control-transfer payload stored in `CompatCallFrame::cold_outcome` only when
 /// `%rax` returns the `((COLD_ERR_CODE as u64) << 8) | 0x7D` (`0x77D`) sentinel.
 pub enum BifColdOutcome {
@@ -500,6 +518,12 @@ pub enum BifColdOutcome {
     },
     /// [`decline_call`]: run the function's Erlang definition instead.
     NotHandled,
+    /// [`CompatNativeCall::trap`]: call `target` with the elements of the `args`
+    /// tuple instead of returning.
+    Trap {
+        target: CoreBifTrap,
+        args: RawWord,
+    },
     /// The call started a dirty NIF job off the scheduler. The caller parks until
     /// the job signals completion, then the same call runs again to take its result.
     AwaitDirty,
@@ -521,9 +545,8 @@ impl fmt::Debug for BifColdOutcome {
                 .field("spec", spec)
                 .finish(),
             Self::NotHandled => f.write_str("NotHandled"),
-            Self::Yield { roots, .. } => {
-                write!(f, "Yield(<CoreYieldingBif>, {} roots)", roots.len())
-            }
+            Self::Trap { target, .. } => f.debug_struct("Trap").field("target", target).finish(),
+            Self::Yield(_) => f.write_str("Yield(<CoreYieldingBif>)"),
             Self::AwaitDirty => f.write_str("AwaitDirty"),
         }
     }
@@ -3258,6 +3281,24 @@ impl<'call> CompatNativeCall<'call> {
             culprit_idx: None,
             spec: Some(CompatExceptionSpec::UserRaise),
         })
+    }
+
+    /// Continues the call as a call of `target` with `args` (OTP's `BIF_TRAP`).
+    #[cold]
+    #[inline(never)]
+    pub fn trap(
+        &mut self,
+        target: CoreBifTrap,
+        args: &[CompatBuilt<'call>],
+    ) -> CompatOutcome<'call> {
+        debug_assert_eq!(args.len(), usize::from(target.mfa().2));
+        match self.builder().tuple(args) {
+            Ok(args) => self.frame.set_cold_outcome(BifColdOutcome::Trap {
+                target,
+                args: args.raw(),
+            }),
+            Err(_) => self.raise(CompatExceptionSpec::SystemLimit),
+        }
     }
 
     #[cold]
