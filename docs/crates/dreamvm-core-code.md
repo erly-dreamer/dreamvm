@@ -62,7 +62,10 @@ and `pending` `on_load` module lifecycles inside `CodeServer`.
   an active stub. `make_export_stub` is `erts_export_get_or_make_stub`: a stub
   for an `M:F/A` nothing exports is staged, as OTP places it in the staging
   export table, and the next code change (a load, `on_load` commit, delete, or
-  purge) makes it active. Loading stages a stub for each import. Trusted
+  purge) makes it active. Loading stages a stub for each import. No entry is
+  ever removed, as in `export.c`: when a `curr` generation is replaced or
+  deleted, its exports stay entries, so a `safe` decode still names an export
+  of deleted, purged, or reloaded-without-it code. Trusted
   `binary_to_term` decodes, including a Rustler NIF's, `erlang:make_fun/3`, and
   a distribution message carrying the fun make stubs, and a `safe`
   decode admits only an active entry or a public BIF, so a fresh `safe` decode

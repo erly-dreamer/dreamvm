@@ -2314,9 +2314,10 @@ pub struct CodeServer {
     pending_on_load_count: usize,
     /// The literal pool snapshot that resolves every module this version holds.
     global_lit_arc: Arc<[RawWord]>,
-    /// Export stubs of the active code: `M:F/A` entries no loaded module exports, which a
-    /// trusted decode or a loaded module's imports created (`export.c` stub entries).
-    /// Shared between versions until a code change adds to it.
+    /// Export entries of the active code beyond the current exports: `M:F/A` stubs a
+    /// trusted decode or a loaded module's imports created, and the exports of
+    /// generations that are no longer current (`export.c` keeps every entry). Shared
+    /// between versions until a code change adds to it.
     active_export_stubs: Arc<std::collections::HashSet<(u32, u32, u8)>>,
     pub shared: Arc<CodeServerShared>,
 }
@@ -2360,6 +2361,24 @@ fn retire_generation(
             .unwrap_or_else(|e| e.into_inner())
             .insert(mod_id, Arc::new(retired));
     }
+}
+
+/// Keeps the exports of `module`, the outgoing current generation of `name_atom`, as
+/// export entries. OTP never removes an export entry (`export.c` has no delete):
+/// deleting, reloading without an export, or purging leaves the entry, so safe
+/// decoding (`erts_active_export_entry`) still names it.
+fn retain_export_entries(
+    entries: &mut Arc<std::collections::HashSet<(u32, u32, u8)>>,
+    name_atom: u32,
+    module: &CodeModule,
+) {
+    let entries = Arc::make_mut(entries);
+    entries.extend(
+        module
+            .exports
+            .keys()
+            .map(|&(fun_atom, arity)| (name_atom, fun_atom, arity)),
+    );
 }
 
 impl CodeServer {
@@ -3502,6 +3521,7 @@ impl CodeServer {
             if let Some(ge) = self.shared.mod_gen_epochs.get(prev_id as usize) {
                 ge.store(0, Ordering::Release);
             }
+            retain_export_entries(&mut self.active_export_stubs, name_atom, &prev_arc);
             slot.old = Some((prev_id, prev_arc));
         }
         slot.curr = Some((pend_id, Arc::clone(&pend_arc)));
@@ -3660,6 +3680,7 @@ impl CodeServer {
         if let Some(ge) = self.shared.mod_gen_epochs.get(prev_id as usize) {
             ge.store(0, Ordering::Release);
         }
+        retain_export_entries(&mut self.active_export_stubs, name_atom, &prev_arc);
         slot.old = Some((prev_id, prev_arc));
         slot.epoch.bump();
         Self::sync_slot_gen_epochs(slot, &self.shared.mod_gen_epochs);
