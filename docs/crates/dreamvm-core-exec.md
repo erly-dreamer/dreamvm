@@ -38,7 +38,17 @@ execution across all five polyglot Rust process homes (`polyglot`) with
   `MultiSchedulerPool` drives `N` OS scheduler threads over `PidSlotDirectory`,
   `SignalEnvelope`, `DetachedTerm`, and `SchedulerDoorbell`, preserving causal
   per-sender signal ordering (`Send`, `AliasSend`, `Link`, `Unlink`, `Monitor`,
-  `Demonitor`, `Exit`) and `max_heap_size` enforcement. `SimCluster` and
+  `Demonitor`, `Exit`) and `max_heap_size` enforcement. A garbage-collection
+  request from another process runs on the target between its turns through the
+  same collector as its own collections.
+- **Collection policy (`interp::gc_turn_roots`).** Ports `erl_gc.c`'s
+  `garbage_collect`: minor or full by `GEN_GCS`, a minor that falls back to a
+  full sweep when the old heap cannot take the mature data or the old binary
+  virtual heap is full, OTP's young and old block sizes, binary virtual heap
+  resizing, and the `max_heap_size` check inside the collection (a kill
+  refuses the collection; `gc_max_heap_size` traces the would-be block sizes).
+  Heap checks count the stack, which OTP keeps in the heap block, and a received
+  message whose fragments outgrow the free block collects. `SimCluster` and
   `SchedulerRuntime<SimDriver>` provide single-seed deterministic virtual-clock
   execution that advances across `LocalTimerWheel` epochs in zero wall-clock
   sleep time.

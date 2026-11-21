@@ -41,13 +41,38 @@ zero-AST streaming External Term Format (`etf_wire`) wire encoding and decoding.
   OTP keeps in ETS.
 - **Generational region ownership and Cheney GC (`region`).** `RegionOwner`
   holds contiguous `Young`, `Old`, and shared `Literal` (`Arc<[RawWord]>`)
-  spaces; it adopts a literal snapshot only if longer than its own
-  (`adopt_literals`), and neither minor nor full collection copies a
-  `SPACE_LITERAL` word, `OffHeapBinTable`, and `bin_vheap` accounting. `HeapMut` uses
+  spaces, `OffHeapBinTable`, and `bin_vheap` accounting. It adopts a literal
+  snapshot only if longer than its own (`adopt_literals`), and neither minor
+  nor full collection copies a `SPACE_LITERAL` word. `OverflowScratch` is
+  a BIF's spill for results that outgrow the young space mid-call; its
+  `TAG_OVERFLOW` words are readable only through that call's `HeapMut` and a
+  collection materializes them, so it is not a heap fragment. `HeapMut` uses
   `std::mem::DropGuard` transactional young allocation with mid-turn
   `OverflowScratch` fallback (`TAG_OVERFLOW`), `TurnRead<'a, 'turn>` branded
   read views, and 4-phase Cheney copying Minor GC (`collect_minor`) with
   survivor promotion and non-recursive DAG relocation.
+- **Heap block and heap fragments (`region`).** `RegionOwner.young` is the
+  process's heap block (OTP `HEAP_SIZE`, `heap_block_words`) followed by its
+  heap fragments (`MBUF_SIZE`, `fragment_words`); `young_top` bumps over both,
+  so `heap_top_words` is `HTOP - HEAP_START`. In OTP's layout the stack sits at
+  the block's end, so a caller passes its stack words: `heap_free_words` is the
+  free space below them and `heap_lacks` applies the emulator's heap check
+  (`emit_gc_test`: fewer than need plus `S_RESERVED`, 4 words in the
+  `[jit:ns]` build, free). Outside a collection the block never grows:
+  `reserve_young` / `alloc_young` place data on the block when it fits and
+  otherwise in a new fragment (`HAlloc` falling back to `erts_heap_alloc`),
+  and `reserve_message` places a message copy on the heap only when more than
+  its size is free below the stack and `S_REDZONE` (`HEAP_LIMIT`,
+  `erts_try_alloc_message_on_heap`). A collection absorbs every fragment into
+  a block of exactly the size its caller picks; hibernation compacts to the live
+  data plus the reserve and stack (`collect_hibernate`). `young_mark` /
+  `rewind_young` discard scratch built on the heap, such as a reply OTP builds
+  off the process's heap. Each off-heap binary charges its size in whole words
+  (`vheap_charge`), and `next_vheap_size` resizes the young
+  (`bin_vheap_limit`) and old (`bin_old_vheap_limit`) binary virtual heaps from
+  `BIN_VH_MIN_SIZE` (`DEFAULT_BIN_VHEAP_LIMIT`). The collection policy itself
+  (when to collect, block sizes, `max_heap_size`) lives in
+  `dreamvm-core-exec`'s `gc_turn_roots`.
 - **FlatMaps and HAMTs (`flatmap`, `hamt`).** OTP's flatmap layout
   (`<= 32` entries): a `HDR_FLATMAP` header carrying the key flags, the keys as
   an ordinary tuple (`{}` when empty), then the values. Every update that keeps

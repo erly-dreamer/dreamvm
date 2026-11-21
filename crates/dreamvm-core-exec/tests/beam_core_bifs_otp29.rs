@@ -263,6 +263,8 @@ ets_suite(Seed) ->
 
         for (idx, &fun_name) in exports.iter().enumerate() {
             // Run with tight `young_cap = 32` to stress Minor GC + `OverflowScratch` promotion!
+            // Like an OTP process it starts without an old heap: its first minor
+            // collection with mature data sizes one (`minor_collection`).
             let (actor, val) = unwrap_ok(execute_beam_mfa(
                 &server,
                 &atoms,
@@ -270,7 +272,7 @@ ets_suite(Seed) ->
                 fun_name,
                 &[RawWord::small(7)],
                 32,
-                128,
+                0,
             ));
             assert_eq!(
                 val.as_small(),

@@ -70,6 +70,9 @@ fn deep_sieve_recursion_under_scheduler_does_not_overflow_the_stack() {
         .stack_size(run_stack_bytes())
         .spawn(move || {
             let mut vm = Vm::new();
+            // `lists:seq/2` runs from OTP's lists.beam.
+            vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("otp/lists"), "lists")
+                .expect("otp/lists must load");
             vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("sieve"), "sieve")
                 .expect("sieve.beam must load");
             let result = selected_value::run_i64(&mut vm, "sieve", "run", &[n])
