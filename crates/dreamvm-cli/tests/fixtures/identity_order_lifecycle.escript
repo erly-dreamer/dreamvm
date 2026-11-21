@@ -40,6 +40,10 @@ main(_) ->
         TDeleteE = new_ordered_set(P, E),
         TCache = new_ordered_set(P, E),
         TChunk = new_ordered_set(P, E),
+        TSelect = new_ordered_set(P, E),
+        true = ets:insert(TSelect, [{{range, 1}, first}, {{range, 2}, second}]),
+        TRounds = new_ordered_set(P, E),
+        true = ets:insert(TRounds, [{{range, N}, N} || N <- lists:seq(1, 1000)]),
         TCounterCache = ets:new(identity_counter_cache, [ordered_set]),
         true = ets:insert(TCounterCache, [{P, 0}, {E, 0}]),
         Mnesia = new_mnesia_tables(P, E),
@@ -60,6 +64,7 @@ main(_) ->
              ordered_set_mutations(TUpdateP, TUpdateE,
                                    TDeleteP, TDeleteE, P, E),
              ordered_chunk_stack(TChunk, P, E),
+             ordered_select_stack(TSelect, TRounds, P, E),
              global_registry_state(main, Registry, P, E),
              global_registry_mutations(Registry, P, E),
              mnesia_state(maps:get(main, Mnesia), P, E),
@@ -473,6 +478,32 @@ ordered_chunk_stack(T, P, E) ->
      Last, Rev, RevNextE, RevRest,
      FirstAgain, Match, MatchPrevE}.
 
+%% A full select/2, select_count/2 or match_object/2 over a partly bound key
+%% walks back from beside the key's range (find_next_from_pb_key) and stops at
+%% the first key below it, leaving the static stack on the path to the object
+%% before that one (db_select_tree_common, db_select_count_tree_common and
+%% traverse_backwards in erl_db_tree.c). The table was built while E ordered
+%% before P, so the walk below the {range, _} keys stops at P with the stack on
+%% E, and with P now ordered first next/prev of E answer from that stack.
+%% After 1000 objects OTP traps and resumes without the end condition
+%% (db_select_continue_tree), so a range of exactly 1000 keys walks on off the
+%% table's start and leaves the stack empty: next/prev of E search afresh.
+ordered_select_stack(T, TRounds, P, E) ->
+    K = fun(Key) -> project_key(Key, P, E) end,
+    Head = {{range, '_'}, '_'},
+    Selected = project_rows(ets:select(T, [{Head, [], ['$_']}]), P, E),
+    SelectNextE = K(ets:next(T, E)),
+    Counted = ets:select_count(T, [{Head, [], [true]}]),
+    CountPrevE = K(ets:prev(T, E)),
+    Matched = project_rows(ets:match_object(T, Head), P, E),
+    MatchNextE = K(ets:next(T, E)),
+    RoundsSelected = length(ets:select(TRounds, [{Head, [], ['$_']}])),
+    RoundsNextE = K(ets:next(TRounds, E)),
+    RoundsCounted = ets:select_count(TRounds, [{Head, [], [true]}]),
+    RoundsPrevE = K(ets:prev(TRounds, E)),
+    {Selected, SelectNextE, Counted, CountPrevE, Matched, MatchNextE,
+     {RoundsSelected, RoundsNextE, RoundsCounted, RoundsPrevE}}.
+
 chunk('$end_of_table', _P, _E) ->
     {end_of_table, '$end_of_table'};
 chunk({Rows, Cont}, P, E) ->
@@ -506,5 +537,7 @@ project_key(K, P, _E) when K =:= P ->
     internal;
 project_key(K, _P, E) when K =:= E ->
     external;
+project_key({range, _} = K, _P, _E) ->
+    K;
 project_key(K, _P, _E) ->
     erlang:error({unexpected_identity_key, K}).
