@@ -24,10 +24,11 @@ mod term;
 mod udp;
 
 use std::collections::{HashMap, VecDeque};
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsFd, OwnedFd};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
+use dreamvm_bif_inet::inet_drv_ctl;
 use dreamvm_core_actor::io_port_driver::{
     DirectoryIoTrapHost, PortConfig, PortDriver, PortDriverKind, PortError, PortTable,
     SyncWriteOutcome,
@@ -59,9 +60,15 @@ mod req {
     pub(super) const GETFD: u32 = 14;
     pub(super) const GETTYPE: u32 = 15;
     pub(super) const GETSTATUS: u32 = 16;
+    pub(super) const GETSERVBYNAME: u32 = 17;
+    pub(super) const GETSERVBYPORT: u32 = 18;
     pub(super) const SETNAME: u32 = 19;
     pub(super) const SETPEER: u32 = 20;
+    pub(super) const GETIFLIST: u32 = 21;
+    pub(super) const IFGET: u32 = 22;
+    pub(super) const IFSET: u32 = 23;
     pub(super) const SUBSCRIBE: u32 = 24;
+    pub(super) const GETIFADDRS: u32 = 25;
     pub(super) const ACCEPT: u32 = 26;
     pub(super) const LISTEN: u32 = 27;
     pub(super) const IGNOREFD: u32 = 28;
@@ -614,6 +621,20 @@ impl Desc {
                     ok(rustix::system::uname().nodename().to_bytes())
                 } else {
                     error("einval")
+                }
+            }
+            req::GETSERVBYNAME => reply(inet_drv_ctl::getservbyname(data)),
+            req::GETSERVBYPORT => reply(inet_drv_ctl::getservbyport(data)),
+            req::GETIFLIST | req::GETIFADDRS | req::IFGET | req::IFSET => {
+                let Some(fd) = self.socket.as_ref().filter(|_| self.is_open()) else {
+                    return error("exbadport");
+                };
+                let fd = fd.as_fd();
+                match cmd {
+                    req::GETIFLIST => reply(inet_drv_ctl::getiflist(fd)),
+                    req::GETIFADDRS => reply(inet_drv_ctl::getifaddrs()),
+                    req::IFGET => reply(inet_drv_ctl::ifget(fd, data)),
+                    _ => reply(inet_drv_ctl::ifset(fd, data).map(|()| Vec::new())),
                 }
             }
             req::PEER => self.peer(),
@@ -1230,6 +1251,17 @@ fn ok(payload: &[u8]) -> Vec<u8> {
     out.push(REP_OK);
     out.extend_from_slice(payload);
     out
+}
+
+/// A host request's reply: its payload, or the errno it failed with.
+fn reply(result: std::io::Result<impl AsRef<[u8]>>) -> Vec<u8> {
+    match result {
+        Ok(payload) => ok(payload.as_ref()),
+        Err(e) => {
+            let errno = rustix::io::Errno::from_io_error(&e).unwrap_or(rustix::io::Errno::IO);
+            error(&errno_str(errno))
+        }
+    }
 }
 
 fn error(name: &str) -> Vec<u8> {

@@ -14,14 +14,13 @@
 //! discard the owner and send nothing, so a trapping owner blocked until the
 //! `receive` timed out.
 //!
-//! ## `inet:getifaddrs/0` (bug: Ref-shaped socket vs `is_port` guard)
+//! ## `inet:getifaddrs/0`
 //!
-//! DREAM sockets are `Resource` handles, so the default `inet` backend's
-//! `prim_inet:getifaddrs(Socket)` (`prim_inet.erl:1108`, guards `is_port`)
-//! raises a `function_clause`. DREAM shadows `inet:getifaddrs/0` with a native
-//! `getifaddrs(3)` walk. Both DREAM and OTP enumerate the SAME host, so the full
-//! `{ok, [{Ifname, Ifopts}]}` term -- interface names, flags, and the host's
-//! actual addresses -- is compared exactly.
+//! OTP's own `inet:getifaddrs/0` opens a `udp_inet` port and sends it
+//! `INET_REQ_GETIFADDRS` (`prim_inet:getifaddrs/1`), which DREAM's driver
+//! answers from `getifaddrs(3)`. Both DREAM and OTP enumerate the SAME host, so
+//! the full `{ok, [{Ifname, Ifopts}]}` term -- interface names, flags, and the
+//! host's actual addresses -- is compared exactly.
 //!
 //! ## Load robustness: the `getifaddrs` host-state window
 //!
@@ -34,7 +33,7 @@
 //! `preferred_lft` ~260s), Wi-Fi interfaces flap `up`/`running`, and addresses
 //! are added/removed by the OS. When such a change lands in the widening gap
 //! between the OTP capture and the DREAM capture, the raw `getifaddrs` line
-//! differs even though DREAM's shim is byte-correct -- it faithfully reports the
+//! differs even though DREAM's driver is byte-correct -- it faithfully reports the
 //! host at ITS capture instant, which is simply a later instant than OTP's. This
 //! is a host race, not a DREAM divergence and not an internal probe timeout
 //! (proven: mutating `lo`'s address set between the two captures diverges ONLY

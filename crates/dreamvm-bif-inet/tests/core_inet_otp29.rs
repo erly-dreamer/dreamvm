@@ -670,7 +670,7 @@ fn core_inet_otp29_select_abort_down_slab_gc_and_wrapper_fidelity() {
             assert_eq!(pproto, RawWord::atom(atoms.intern("tcp")));
         }
 
-        // `nif_supports/0`, `nif_supports/1`, `supports/1`, `supports/2`, `inet:getifaddrs/0`, `prim_net:getifaddrs/1`
+        // `nif_supports/0`, `nif_supports/1`, `supports/1`, `supports/2`, `prim_net:getifaddrs/1`
         let (_, sup0) = call_with_pid(
             &mut owner,
             pid_owner,
@@ -709,17 +709,6 @@ fn core_inet_otp29_select_abort_down_slab_gc_and_wrapper_fidelity() {
             },
         );
         assert_eq!(psup_opt.tag(), TAG_CONS);
-
-        let (_, if0) = call_with_pid(
-            &mut owner,
-            pid_owner,
-            ("inet", "getifaddrs", 0),
-            &|_| vec![],
-        );
-        let if_list = owner.young[if0.ptr_index() + 2];
-        assert_eq!(if_list.tag(), TAG_CONS);
-        let first_if = owner.young[if_list.ptr_index()];
-        assert_eq!(first_if.tag(), TAG_TUPLE);
 
         // Bind + listen
         let (_, b_res) = call_with_pid(

@@ -15,9 +15,11 @@
 //! [`resolver_identity`] derives the OS hostname and resolver domain in
 //! `inet_config:init/0` order for node-name startup.
 
-mod address;
 /// Micro-Core networking BIF registrations and cold socket handles.
 pub mod core_inet;
+/// Host service and interface requests of the `tcp_inet` and `udp_inet`
+/// port drivers.
+pub mod inet_drv_ctl;
 mod net_nif;
 mod raw_sockopt;
 pub use raw_sockopt::{

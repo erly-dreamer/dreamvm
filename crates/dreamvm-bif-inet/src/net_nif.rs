@@ -1,10 +1,10 @@
 //! POSIX network-information FFI helpers for `prim_net` and `inet` (`core_inet`).
 #![allow(unsafe_code)]
 
-use std::ffi::CString;
+use std::ffi::{CStr, CString};
 use std::sync::{Mutex, OnceLock};
 
-fn errno_name(errno: i32) -> &'static str {
+pub(crate) fn errno_name(errno: i32) -> &'static str {
     match errno {
         libc::ENODEV => "enodev",
         libc::ENXIO => "enxio",
@@ -158,11 +158,13 @@ fn servent_lock() -> &'static Mutex<()> {
     LOCK.get_or_init(|| Mutex::new(()))
 }
 
-fn getservbyname_lookup(name: *const libc::c_char, proto: *const libc::c_char) -> Option<u16> {
+/// `getservbyname(3)`; a `None` protocol matches any.
+pub(crate) fn getservbyname_lookup(name: &CStr, proto: Option<&CStr>) -> Option<u16> {
     let _guard = servent_lock().lock().expect("servent lock");
     // SAFETY: `name`/`proto` outlive the call; the lock serializes the shared
     // static `servent` buffer across threads.
-    let srv = unsafe { libc::getservbyname(name, proto) };
+    let srv =
+        unsafe { libc::getservbyname(name.as_ptr(), proto.map_or(std::ptr::null(), CStr::as_ptr)) };
     if srv.is_null() {
         return None;
     }
@@ -170,17 +172,23 @@ fn getservbyname_lookup(name: *const libc::c_char, proto: *const libc::c_char) -
     Some(u16::from_be(port as u16))
 }
 
-enum ServiceNameLookup {
+pub(crate) enum ServiceNameLookup {
     Name(Vec<u8>),
     Missing,
     SystemLimit,
 }
 
-fn getservbyport_lookup(port: libc::c_int, proto: *const libc::c_char) -> ServiceNameLookup {
+/// `getservbyport(3)` for a host-order `port`; a `None` protocol matches any.
+pub(crate) fn getservbyport_lookup(port: u16, proto: Option<&CStr>) -> ServiceNameLookup {
     let _guard = servent_lock().lock().expect("servent lock");
     // SAFETY: `proto` outlives the call; the lock serializes the shared static
     // `servent` buffer while the returned name is copied out.
-    let srv = unsafe { libc::getservbyport(port, proto) };
+    let srv = unsafe {
+        libc::getservbyport(
+            libc::c_int::from(port.to_be()),
+            proto.map_or(std::ptr::null(), CStr::as_ptr),
+        )
+    };
     if srv.is_null() {
         return ServiceNameLookup::Missing;
     }
@@ -203,10 +211,7 @@ pub(crate) fn inet_drv_getservbyname(name: &[u8], proto: &[u8]) -> Option<u16> {
     } else {
         Some(CString::new(proto).ok()?)
     };
-    getservbyname_lookup(
-        c_name.as_ptr(),
-        c_proto.as_ref().map_or(std::ptr::null(), |p| p.as_ptr()),
-    )
+    getservbyname_lookup(&c_name, c_proto.as_deref())
 }
 
 pub(crate) fn inet_drv_getservbyport(port: u16, proto: &[u8]) -> Option<Vec<u8>> {
@@ -218,10 +223,7 @@ pub(crate) fn inet_drv_getservbyport(port: u16, proto: &[u8]) -> Option<Vec<u8>>
     } else {
         Some(CString::new(proto).ok()?)
     };
-    match getservbyport_lookup(
-        port.to_be() as libc::c_int,
-        c_proto.as_ref().map_or(std::ptr::null(), |p| p.as_ptr()),
-    ) {
+    match getservbyport_lookup(port, c_proto.as_deref()) {
         ServiceNameLookup::Name(bytes) => Some(bytes),
         _ => None,
     }
@@ -325,7 +327,7 @@ pub(crate) enum SelectedIfaddr {
 
 pub(crate) enum SelectedIfaddrsHost {
     Entries(Vec<SelectedIfaddrEntry>),
-    Error(&'static str),
+    Error(std::io::Error),
     SystemLimit,
 }
 
@@ -381,8 +383,7 @@ pub(crate) fn selected_getifaddrs_host() -> SelectedIfaddrsHost {
     let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
     // SAFETY: getifaddrs fills one owned list, guarded by SelectedIfaddrsList.
     if unsafe { libc::getifaddrs(&mut head) } != 0 {
-        // SAFETY: errno is thread-local and read immediately after the syscall.
-        return SelectedIfaddrsHost::Error(errno_name(unsafe { *libc::__errno_location() }));
+        return SelectedIfaddrsHost::Error(std::io::Error::last_os_error());
     }
     let list = SelectedIfaddrsList(head);
     let mut entries = Vec::new();

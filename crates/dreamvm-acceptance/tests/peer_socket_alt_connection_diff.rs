@@ -20,8 +20,8 @@
 //! `function_clause`s and the origin's peer gen_server terminates -- the
 //! `peer:start_link` call fails where OTP returns `{ok, Pid, Node}`. DREAM
 //! shadows `inet_db:register_socket/2` to accept its socket shape (same class of
-//! fix as `inet:getifaddrs/0` / `inet:monitor/1`, which `function_clause` on a
-//! DREAM socket Resource for the same `is_port` reason).
+//! fix as `inet:monitor/1`, which `function_clause`s on a DREAM socket Resource
+//! for the same `is_port` reason).
 //!
 //! # What this proves (when green)
 //!

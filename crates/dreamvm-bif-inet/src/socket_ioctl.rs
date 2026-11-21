@@ -224,7 +224,7 @@ pub(crate) enum IoctlWrite {
 
 /// A zeroed request naming `interface`, truncated to `IFNAMSIZ - 1` bytes as
 /// OTP's `IOCTL_GET_REQUEST3_DECL` does.
-fn named_request(interface: &[u8]) -> IfReq {
+pub(crate) fn named_request(interface: &[u8]) -> IfReq {
     let mut req = IfReq {
         name: [0; IF_NAME_SIZE],
         data: [0; IF_REQ_UNION_SIZE],

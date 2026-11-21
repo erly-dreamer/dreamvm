@@ -17,9 +17,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::CString;
 use std::io;
-use std::net::{
-    IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, SocketAddrV4, SocketAddrV6, ToSocketAddrs,
-};
+use std::net::{Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::os::fd::{AsFd, AsRawFd};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, RwLock, Weak};
@@ -47,9 +45,9 @@ use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 
 use crate::net_nif::{
     AddrInfoOwned, SelectedIfNamesHost, SelectedIfaddr, SelectedIfaddrsHost, SockAddrOwned,
-    eai_reason, getaddrinfo_blocking, host_if_index2name, host_if_name2index, hostname_bytes,
-    inet_drv_getservbyname, inet_drv_getservbyport, selected_getifaddrs_host, selected_hatype_name,
-    selected_if_names_host, selected_pkttype_name,
+    eai_reason, errno_name, getaddrinfo_blocking, host_if_index2name, host_if_name2index,
+    hostname_bytes, inet_drv_getservbyname, inet_drv_getservbyport, selected_getifaddrs_host,
+    selected_hatype_name, selected_if_names_host, selected_pkttype_name,
 };
 use crate::raw_sockopt::{raw_getsockopt_into, raw_setsockopt, write_linger_ordinal};
 use crate::socket_nif::capability::{
@@ -6438,7 +6436,7 @@ fn encode_selected_ifaddr(
     }
 }
 
-/// `prim_net:getifaddrs/1` & `nif_getifaddrs/1` & `inet:getifaddrs/0`
+/// `prim_net:getifaddrs/1` & `nif_getifaddrs/1`
 pub fn cbif_prim_net_getifaddrs_1<'ctx, 'call, 'vm>(
     env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
     args: &[BifVal<'call>],
@@ -6475,7 +6473,11 @@ pub fn cbif_prim_net_getifaddrs_1<'ctx, 'call, 'vm>(
             let list_w = alloc_list_words(env.ctx, &items);
             alloc_ok_tuple(env.ctx, list_w)
         }
-        SelectedIfaddrsHost::Error(reason) => alloc_error_atom(env.ctx, env.atoms, reason),
+        SelectedIfaddrsHost::Error(error) => alloc_error_atom(
+            env.ctx,
+            env.atoms,
+            errno_name(error.raw_os_error().unwrap_or(libc::EINVAL)),
+        ),
         SelectedIfaddrsHost::SystemLimit => BifRet::err(BifErr::SystemLimit),
     }
 }
@@ -6536,377 +6538,6 @@ pub fn cbif_gen_tcp_recv<'ctx, 'call, 'vm>(
 // ---------------------------------------------------------------------------
 // Static CoreBifEntry table, CoreInetBifRegistry & CoreBifRegistration
 // ---------------------------------------------------------------------------
-
-fn encode_inet_addr_tuple(ctx: &mut BifCtx<'_>, addr: SelectedIfaddr) -> Option<RawWord> {
-    match addr {
-        SelectedIfaddr::Inet(SockAddrOwned::V4 { octets, .. }) => {
-            let [a, b, c, d] = octets;
-            Some(
-                ctx.tuple(&[
-                    ctx.brand_raw(RawWord::small(i64::from(a))),
-                    ctx.brand_raw(RawWord::small(i64::from(b))),
-                    ctx.brand_raw(RawWord::small(i64::from(c))),
-                    ctx.brand_raw(RawWord::small(i64::from(d))),
-                ])
-                .raw(),
-            )
-        }
-        SelectedIfaddr::Inet(SockAddrOwned::V6 { segs, .. }) => Some(
-            ctx.tuple(&[
-                ctx.brand_raw(RawWord::small(i64::from(segs[0]))),
-                ctx.brand_raw(RawWord::small(i64::from(segs[1]))),
-                ctx.brand_raw(RawWord::small(i64::from(segs[2]))),
-                ctx.brand_raw(RawWord::small(i64::from(segs[3]))),
-                ctx.brand_raw(RawWord::small(i64::from(segs[4]))),
-                ctx.brand_raw(RawWord::small(i64::from(segs[5]))),
-                ctx.brand_raw(RawWord::small(i64::from(segs[6]))),
-                ctx.brand_raw(RawWord::small(i64::from(segs[7]))),
-            ])
-            .raw(),
-        ),
-        SelectedIfaddr::Inet(SockAddrOwned::Other) | SelectedIfaddr::Packet { .. } => None,
-    }
-}
-
-/// `inet:getifaddrs/0` -> `{ok, [{Ifname, Ifopts}]} | {error, Reason}`
-pub fn cbif_inet_getifaddrs_0<'ctx, 'call, 'vm>(
-    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
-    args: &[BifVal<'call>],
-) -> BifRet<'call> {
-    if !args.is_empty() {
-        return BifRet::err(BifErr::BadArity);
-    }
-    match selected_getifaddrs_host() {
-        SelectedIfaddrsHost::Entries(entries) => {
-            struct IfaceGroup {
-                name: Vec<u8>,
-                flags: libc::c_uint,
-                addr_opts: Vec<RawWord>,
-                hwaddrs: Vec<RawWord>,
-            }
-            let mut groups: Vec<IfaceGroup> = Vec::new();
-            let mut positions: HashMap<Vec<u8>, usize> = HashMap::new();
-            for entry in entries {
-                let idx = if let Some(&pos) = positions.get(&entry.name) {
-                    pos
-                } else {
-                    let pos = groups.len();
-                    positions.insert(entry.name.clone(), pos);
-                    groups.push(IfaceGroup {
-                        name: entry.name,
-                        flags: entry.flags,
-                        addr_opts: Vec::new(),
-                        hwaddrs: Vec::new(),
-                    });
-                    pos
-                };
-                if let Some(SelectedIfaddr::Packet { addr, .. }) = entry.addr {
-                    if !addr.is_empty()
-                        && let Ok(hw_list) = alloc_charlist(env.ctx, &addr)
-                    {
-                        let hw_opt = alloc_tuple2_raw(
-                            env.ctx,
-                            RawWord::atom(env.atoms.intern("hwaddr")),
-                            hw_list,
-                        );
-                        if let Some(g) = groups.get_mut(idx) {
-                            g.hwaddrs.push(hw_opt);
-                        }
-                    }
-                    continue;
-                }
-                if let Some(a) = entry.addr
-                    && let Some(aw) = encode_inet_addr_tuple(env.ctx, a)
-                {
-                    let opt =
-                        alloc_tuple2_raw(env.ctx, RawWord::atom(env.atoms.intern("addr")), aw);
-                    if let Some(g) = groups.get_mut(idx) {
-                        g.addr_opts.push(opt);
-                    }
-                }
-                if let Some(nm) = entry.netmask
-                    && let Some(nw) = encode_inet_addr_tuple(env.ctx, nm)
-                {
-                    let opt =
-                        alloc_tuple2_raw(env.ctx, RawWord::atom(env.atoms.intern("netmask")), nw);
-                    if let Some(g) = groups.get_mut(idx) {
-                        g.addr_opts.push(opt);
-                    }
-                }
-                if let Some((tag, pa)) = entry.peer
-                    && let Some(pw) = encode_inet_addr_tuple(env.ctx, pa)
-                {
-                    let opt = alloc_tuple2_raw(env.ctx, RawWord::atom(env.atoms.intern(tag)), pw);
-                    if let Some(g) = groups.get_mut(idx) {
-                        g.addr_opts.push(opt);
-                    }
-                }
-            }
-            let mut out = Vec::with_capacity(groups.len());
-            for g in groups {
-                let name_w = match alloc_charlist(env.ctx, &g.name) {
-                    Ok(w) => w,
-                    Err(e) => return BifRet::err(e),
-                };
-                let f = g.flags as i32;
-                let mut flag_atoms = Vec::with_capacity(6);
-                if f & libc::IFF_UP != 0 {
-                    flag_atoms.push(RawWord::atom(env.atoms.intern("up")));
-                }
-                if f & libc::IFF_BROADCAST != 0 {
-                    flag_atoms.push(RawWord::atom(env.atoms.intern("broadcast")));
-                }
-                if f & libc::IFF_LOOPBACK != 0 {
-                    flag_atoms.push(RawWord::atom(env.atoms.intern("loopback")));
-                }
-                if f & libc::IFF_POINTOPOINT != 0 {
-                    flag_atoms.push(RawWord::atom(env.atoms.intern("pointtopoint")));
-                }
-                if f & libc::IFF_UP != 0 {
-                    flag_atoms.push(RawWord::atom(env.atoms.intern("running")));
-                }
-                if f & libc::IFF_MULTICAST != 0 {
-                    flag_atoms.push(RawWord::atom(env.atoms.intern("multicast")));
-                }
-                let flags_list = alloc_list_words(env.ctx, &flag_atoms);
-                let flags_opt = alloc_tuple2_raw(
-                    env.ctx,
-                    RawWord::atom(env.atoms.intern("flags")),
-                    flags_list,
-                );
-                let mut opts = Vec::with_capacity(1 + g.addr_opts.len() + g.hwaddrs.len());
-                opts.push(flags_opt);
-                opts.extend_from_slice(&g.addr_opts);
-                opts.extend_from_slice(&g.hwaddrs);
-                let opts_list = alloc_list_words(env.ctx, &opts);
-                out.push(alloc_tuple2_raw(env.ctx, name_w, opts_list));
-            }
-            let list_w = alloc_list_words(env.ctx, &out);
-            alloc_ok_tuple(env.ctx, list_w)
-        }
-        SelectedIfaddrsHost::Error(reason) => alloc_error_atom(env.ctx, env.atoms, reason),
-        SelectedIfaddrsHost::SystemLimit => BifRet::err(BifErr::SystemLimit),
-    }
-}
-
-enum CoreForwardHost {
-    Direct(IpAddr),
-    Name(String),
-    Invalid,
-}
-
-fn parse_core_ip_tuple(ctx: &BifCtx<'_>, w: RawWord) -> Option<IpAddr> {
-    let elems = read_tuple(&ctx.heap, w)?;
-    match elems.len() {
-        4 => {
-            let mut octets = [0u8; 4];
-            for (dst, &ew) in octets.iter_mut().zip(elems.iter()) {
-                let n = read_int_i64(&ctx.heap, ew)?;
-                *dst = u8::try_from(n).ok()?;
-            }
-            Some(IpAddr::V4(Ipv4Addr::from(octets)))
-        }
-        8 => {
-            let mut segs = [0u16; 8];
-            for (dst, &ew) in segs.iter_mut().zip(elems.iter()) {
-                let n = read_int_i64(&ctx.heap, ew)?;
-                *dst = u16::try_from(n).ok()?;
-            }
-            Some(IpAddr::V6(Ipv6Addr::from(segs)))
-        }
-        _ => None,
-    }
-}
-
-fn decode_core_forward_host(
-    ctx: &BifCtx<'_>,
-    atoms: &AtomTable,
-    host_w: RawWord,
-) -> Result<CoreForwardHost, BifErr> {
-    if read_tuple(&ctx.heap, host_w).is_some() {
-        return Ok(parse_core_ip_tuple(ctx, host_w)
-            .map_or(CoreForwardHost::Invalid, CoreForwardHost::Direct));
-    }
-    if let Some(name) = atom_name_owned(atoms, host_w) {
-        if !name.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
-            return Ok(CoreForwardHost::Invalid);
-        }
-        return Ok(CoreForwardHost::Name(name));
-    }
-    if host_w.0 == NIL_RAW {
-        return Ok(CoreForwardHost::Name(String::new()));
-    }
-    if ctx.as_cons(ctx.brand_raw(host_w)).is_none() {
-        return Ok(CoreForwardHost::Invalid);
-    }
-    let mut bytes = Vec::new();
-    let mut cur = host_w;
-    let mut steps = 0usize;
-    while cur.0 != NIL_RAW {
-        if steps > MAX_INET_LIST_ELEMS {
-            return Err(BifErr::SystemLimit);
-        }
-        steps += 1;
-        let Some((hd, tl)) = ctx.as_cons(ctx.brand_raw(cur)) else {
-            return Ok(CoreForwardHost::Invalid);
-        };
-        let Some(b) = hd.raw().as_small() else {
-            return Ok(CoreForwardHost::Invalid);
-        };
-        if !(0x21..=0x7e).contains(&b) {
-            return Ok(CoreForwardHost::Invalid);
-        }
-        bytes.push(b as u8);
-        cur = tl.raw();
-    }
-    Ok(CoreForwardHost::Name(
-        String::from_utf8(bytes).unwrap_or_default(),
-    ))
-}
-
-fn encode_ip_addr_tuple_raw(ctx: &mut BifCtx<'_>, ip: IpAddr) -> RawWord {
-    match ip {
-        IpAddr::V4(v4) => {
-            let o = v4.octets();
-            ctx.tuple(&[
-                ctx.brand_raw(RawWord::small(i64::from(o[0]))),
-                ctx.brand_raw(RawWord::small(i64::from(o[1]))),
-                ctx.brand_raw(RawWord::small(i64::from(o[2]))),
-                ctx.brand_raw(RawWord::small(i64::from(o[3]))),
-            ])
-            .raw()
-        }
-        IpAddr::V6(v6) => {
-            let s = v6.segments();
-            ctx.tuple(&[
-                ctx.brand_raw(RawWord::small(i64::from(s[0]))),
-                ctx.brand_raw(RawWord::small(i64::from(s[1]))),
-                ctx.brand_raw(RawWord::small(i64::from(s[2]))),
-                ctx.brand_raw(RawWord::small(i64::from(s[3]))),
-                ctx.brand_raw(RawWord::small(i64::from(s[4]))),
-                ctx.brand_raw(RawWord::small(i64::from(s[5]))),
-                ctx.brand_raw(RawWord::small(i64::from(s[6]))),
-                ctx.brand_raw(RawWord::small(i64::from(s[7]))),
-            ])
-            .raw()
-        }
-    }
-}
-
-fn cbif_inet_getaddrs_common<'ctx, 'call, 'vm>(
-    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
-    host_w: RawWord,
-    family_w: RawWord,
-    first_only: bool,
-) -> BifRet<'call> {
-    let host = match decode_core_forward_host(env.ctx, env.atoms, host_w) {
-        Ok(h) => h,
-        Err(e) => return BifRet::err(e),
-    };
-    let want_v6 = match atom_name_owned(env.atoms, family_w).as_deref() {
-        Some("inet") => Some(false),
-        Some("inet6") => Some(true),
-        _ => None,
-    };
-    match host {
-        CoreForwardHost::Invalid => alloc_error_atom(env.ctx, env.atoms, "einval"),
-        CoreForwardHost::Direct(ip) => {
-            if want_v6 != Some(ip.is_ipv6()) {
-                return alloc_error_atom(env.ctx, env.atoms, "eafnosupport");
-            }
-            let tup = encode_ip_addr_tuple_raw(env.ctx, ip);
-            let val = if first_only {
-                tup
-            } else {
-                alloc_list_words(env.ctx, &[tup])
-            };
-            alloc_ok_tuple(env.ctx, val)
-        }
-        CoreForwardHost::Name(name) => {
-            let Some(want_v6) = want_v6 else {
-                return alloc_error_atom(env.ctx, env.atoms, "einval");
-            };
-            let literal = if want_v6 {
-                name.parse::<Ipv6Addr>().ok().map(IpAddr::V6)
-            } else {
-                crate::address::parse_ipv4_relaxed(&name).map(IpAddr::V4)
-            };
-            if let Some(ip) = literal {
-                let tup = encode_ip_addr_tuple_raw(env.ctx, ip);
-                let val = if first_only {
-                    tup
-                } else {
-                    alloc_list_words(env.ctx, &[tup])
-                };
-                return alloc_ok_tuple(env.ctx, val);
-            }
-            let Ok(iter) = (name.as_str(), 0u16).to_socket_addrs() else {
-                return alloc_error_atom(env.ctx, env.atoms, "nxdomain");
-            };
-            let addrs: Vec<IpAddr> = iter
-                .map(|sa| sa.ip())
-                .filter(|ip| ip.is_ipv6() == want_v6)
-                .collect();
-            let Some(&first) = addrs.first() else {
-                return alloc_error_atom(env.ctx, env.atoms, "nxdomain");
-            };
-            let val = if first_only {
-                encode_ip_addr_tuple_raw(env.ctx, first)
-            } else {
-                let words: Vec<RawWord> = addrs
-                    .into_iter()
-                    .map(|ip| encode_ip_addr_tuple_raw(env.ctx, ip))
-                    .collect();
-                alloc_list_words(env.ctx, &words)
-            };
-            alloc_ok_tuple(env.ctx, val)
-        }
-    }
-}
-
-/// `inet:getaddr/2`
-pub fn cbif_inet_getaddr_2<'ctx, 'call, 'vm>(
-    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
-    args: &[BifVal<'call>],
-) -> BifRet<'call> {
-    let [host_v, fam_v] = args else {
-        return BifRet::err(BifErr::BadArity);
-    };
-    cbif_inet_getaddrs_common(env, host_v.raw(), fam_v.raw(), true)
-}
-
-/// `inet:getaddrs/2`
-pub fn cbif_inet_getaddrs_2<'ctx, 'call, 'vm>(
-    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
-    args: &[BifVal<'call>],
-) -> BifRet<'call> {
-    let [host_v, fam_v] = args else {
-        return BifRet::err(BifErr::BadArity);
-    };
-    cbif_inet_getaddrs_common(env, host_v.raw(), fam_v.raw(), false)
-}
-
-/// `inet:getaddr_tm/3`
-pub fn cbif_inet_getaddr_tm_3<'ctx, 'call, 'vm>(
-    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
-    args: &[BifVal<'call>],
-) -> BifRet<'call> {
-    let [host_v, fam_v, _tm_v] = args else {
-        return BifRet::err(BifErr::BadArity);
-    };
-    cbif_inet_getaddrs_common(env, host_v.raw(), fam_v.raw(), true)
-}
-
-/// `inet:getaddrs_tm/3`
-pub fn cbif_inet_getaddrs_tm_3<'ctx, 'call, 'vm>(
-    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
-    args: &[BifVal<'call>],
-) -> BifRet<'call> {
-    let [host_v, fam_v, _tm_v] = args else {
-        return BifRet::err(BifErr::BadArity);
-    };
-    cbif_inet_getaddrs_common(env, host_v.raw(), fam_v.raw(), false)
-}
 
 /// Retains `dreamvm-bif-inet`'s `CoreBifRegistration` inventory slice across static linking.
 #[doc(hidden)]
@@ -7401,35 +7032,6 @@ declare_core_inet_bifs!(
         false,
         cbif_prim_socket_enotsup
     ),
-    (
-        "inet",
-        "gethostname",
-        0,
-        2,
-        true,
-        cbif_prim_net_gethostname_0
-    ),
-    ("inet", "getifaddrs", 0, 4, true, cbif_inet_getifaddrs_0),
-    (
-        "inet",
-        "getservbyname",
-        2,
-        3,
-        true,
-        cbif_prim_net_getservbyname_2
-    ),
-    (
-        "inet",
-        "getservbyport",
-        2,
-        3,
-        true,
-        cbif_prim_net_getservbyport_2
-    ),
-    ("inet", "getaddr", 2, 10, true, cbif_inet_getaddr_2),
-    ("inet", "getaddrs", 2, 10, true, cbif_inet_getaddrs_2),
-    ("inet", "getaddr_tm", 3, 10, true, cbif_inet_getaddr_tm_3),
-    ("inet", "getaddrs_tm", 3, 10, true, cbif_inet_getaddrs_tm_3),
     ],
     table_only: [
     ("prim_socket", "on_load", 0, 1, false, cbif_prim_on_load),
