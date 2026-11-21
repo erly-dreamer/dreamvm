@@ -804,8 +804,8 @@ pub fn run_turn_with_kernel(
                 pc += 1;
             }
             x if x == Opcode::BTestHeap as u8 => {
-                let heap_need = insn.a16() as usize;
-                let live = insn.b16() as usize;
+                let heap_need = insn.imm_u32() as usize;
+                let live = insn.a16() as usize;
                 if env.heap_lacks(heap_need) {
                     env.clear_x_regs_from(live);
                     gc_turn_roots(env, None, heap_need);

@@ -2445,8 +2445,17 @@ impl<'m> LowerState<'m> {
             }
             x if x == Opcode::BTestHeap as u8 => {
                 self.inline_fast_ops += 1;
-                let heap_need = insn.a16() as u32;
-                let live_plus_one = (insn.b16() as u64) + 1;
+                let heap_need = insn.imm_u32();
+                let live_plus_one = u64::from(insn.a16()) + 1;
+                // The inline check adds the need to a 32-bit young top, so a need too
+                // large for that sum goes straight to the collector's own check.
+                if heap_need > u32::from(u16::MAX) {
+                    let hn_v = bx.ins().iconst(types::I64, i64::from(heap_need));
+                    let live_v = bx.ins().iconst(types::I64, live_plus_one as i64);
+                    let r = self.emit_callout(bx, OFF_H_GC_ALLOC, hn_v, live_v);
+                    self.emit_check_sentinel(bx, r, None);
+                    return false;
+                }
                 let cur_ytop = bx.use_var(self.var_young_top);
                 let stack = self.emit_stack_words(bx);
                 let used = bx.ins().iadd(cur_ytop, stack);

@@ -59,13 +59,26 @@ pub enum BeamLoadError {
         arity: u64,
     },
     LabelNotFound(u32),
+    /// A label defined twice (`asm_load.c`: "label %d defined more than once").
+    DuplicateLabel(u32),
+    /// A label number at or above the `Code` header's label count.
+    LabelOutOfRange {
+        label: u32,
+        count: u32,
+    },
     LiteralPoolOverflow,
     PcOverflow,
     MalformedOperand {
         op: &'static str,
         detail: &'static str,
     },
-    UnsupportedBigIntLiteral,
+    /// A value OTP's loader accepts but DREAM's instruction encoding cannot hold,
+    /// such as a stack frame of more than 65535 words. The load fails instead of
+    /// truncating the value.
+    ImplementationLimit {
+        op: &'static str,
+        what: &'static str,
+    },
     RecordChunk(&'static str),
     MissingLocalRecordDefinition(String),
     DebugInfoChunk(crate::debug_info::DebugInfoChunkError),
@@ -225,13 +238,23 @@ pub fn load_beam_module_with(
     let mod_atom = atoms.intern(disasm.module.as_str());
 
     // Pass 1: Compute exact 1-word-per-PC addresses for every `label` in the module.
+    // Each label is below the `Code` header's count and defined once (`asm_load.c`).
+    let label_count = code_header_label_count(&parsed)?;
     let mut label_to_pc: HashMap<u32, u32> = HashMap::new();
     let mut scan_pc: u32 = 0;
     for func in &disasm.functions {
         for insn in &func.instructions {
             if insn.op.name == "label" {
                 let lbl = extract_u32(insn.args.first(), "label", "id")?;
-                label_to_pc.insert(lbl, scan_pc);
+                if lbl >= label_count {
+                    return Err(BeamLoadError::LabelOutOfRange {
+                        label: lbl,
+                        count: label_count,
+                    });
+                }
+                if label_to_pc.insert(lbl, scan_pc).is_some() {
+                    return Err(BeamLoadError::DuplicateLabel(lbl));
+                }
             } else {
                 let count = insn_word_count(insn, options)?;
                 scan_pc = scan_pc
@@ -528,6 +551,19 @@ fn is_debug_line_marker(insn: &DisasmInsn) -> bool {
 }
 
 /// Exact number of `Insn` words emitted for a single `erly_beam_disasm::Instruction`.
+/// The label count of the `Code` chunk header, which the disassembler has validated.
+fn code_header_label_count(parsed: &ParsedBeam) -> Result<u32, BeamLoadError> {
+    parsed
+        .chunk(b"Code")
+        .and_then(|code| code.data.get(12..16))
+        .and_then(|word| word.try_into().ok())
+        .map(u32::from_be_bytes)
+        .ok_or(BeamLoadError::MalformedOperand {
+            op: "label",
+            detail: "Code header without a label count",
+        })
+}
+
 fn insn_word_count(insn: &DisasmInsn, options: LoadOptions) -> Result<usize, BeamLoadError> {
     match insn.op.name {
         // An instrumented line marker is `BDebugLine`, the `erts_internal:breakpoint/4`
@@ -550,6 +586,14 @@ fn insn_word_count(insn: &DisasmInsn, options: LoadOptions) -> Result<usize, Bea
         "apply_last" => {
             let dealloc = extract_u32(insn.args.get(1), "apply_last", "dealloc")?;
             Ok(if dealloc > 0 { 2 } else { 1 })
+        }
+        "allocate_heap" | "allocate_heap_zero" => {
+            let heap_need = extract_alloc_words(insn.args.get(1), insn.op.name)?;
+            Ok(if heap_need > u32::from(u16::MAX) {
+                2
+            } else {
+                1
+            })
         }
         "bs_match" => {
             let Some(Operand::List(items)) = insn.args.get(2) else {
@@ -1410,38 +1454,62 @@ impl<'a> LowerCtx<'a> {
             }
 
             "allocate" | "allocate_zero" => {
-                let need = extract_u32(args.first(), op, "stack_need")? as u16;
-                let live = extract_u32(args.get(1), op, "live")? as u16;
+                let need = u16_field(
+                    extract_u32(args.first(), op, "stack_need")?,
+                    op,
+                    "stack need",
+                )?;
+                let live = u16_field(extract_u32(args.get(1), op, "live")?, op, "live")?;
                 self.insns
                     .push(Insn::pack_rrr(Opcode::BAllocate, 0, need, 0, live));
             }
 
             "allocate_heap" | "allocate_heap_zero" => {
-                let need = extract_u32(args.first(), op, "stack_need")? as u16;
-                let heap_need = extract_alloc_words(args.get(1), op)? as u16;
-                let live = extract_u32(args.get(2), op, "live")? as u16;
-                self.insns
-                    .push(Insn::pack_rrr(Opcode::BAllocate, 0, need, heap_need, live));
+                let need = u16_field(
+                    extract_u32(args.first(), op, "stack_need")?,
+                    op,
+                    "stack need",
+                )?;
+                let heap_need = extract_alloc_words(args.get(1), op)?;
+                let live = u16_field(extract_u32(args.get(2), op, "live")?, op, "live")?;
+                match u16::try_from(heap_need) {
+                    Ok(heap_need) => {
+                        self.insns
+                            .push(Insn::pack_rrr(Opcode::BAllocate, 0, need, heap_need, live))
+                    }
+                    // The frame, then a heap test for a need too large to share its word
+                    // (`insn_word_count` counts both).
+                    Err(_) => {
+                        self.insns
+                            .push(Insn::pack_rrr(Opcode::BAllocate, 0, need, 0, live));
+                        self.insns
+                            .push(Insn::pack_ri32(Opcode::BTestHeap, 0, live, heap_need));
+                    }
+                }
             }
 
             "deallocate" => {
-                let n = extract_u32(args.first(), op, "n")? as u16;
+                let n = u16_field(extract_u32(args.first(), op, "n")?, op, "stack words")?;
                 self.insns
                     .push(Insn::pack_rrr(Opcode::BDeallocate, 0, n, 0, 0));
             }
 
             "trim" => {
-                let words = extract_u32(args.first(), op, "words")? as u16;
-                let rem = extract_u32(args.get(1), op, "remaining")? as u16;
+                let words = u16_field(extract_u32(args.first(), op, "words")?, op, "stack words")?;
+                let rem = u16_field(
+                    extract_u32(args.get(1), op, "remaining")?,
+                    op,
+                    "stack words",
+                )?;
                 self.insns
                     .push(Insn::pack_rrr(Opcode::BTrim, 0, words, rem, 0));
             }
 
             "test_heap" => {
-                let heap_need = extract_alloc_words(args.first(), op)? as u16;
-                let live = extract_u32(args.get(1), op, "live")? as u16;
+                let heap_need = extract_alloc_words(args.first(), op)?;
+                let live = u16_field(extract_u32(args.get(1), op, "live")?, op, "live")?;
                 self.insns
-                    .push(Insn::pack_rrr(Opcode::BTestHeap, 0, heap_need, live, 0));
+                    .push(Insn::pack_ri32(Opcode::BTestHeap, 0, live, heap_need));
             }
 
             "init_yregs" => {
@@ -1654,7 +1722,7 @@ impl<'a> LowerCtx<'a> {
                     });
                 };
                 let mut pairs = Vec::with_capacity(items.len() / 2);
-                for [arity_op, lbl_op] in items.as_chunks::<2>().0 {
+                for [arity_op, lbl_op] in operand_pairs(items, op)? {
                     let arity = extract_u32(Some(arity_op), op, "arity")?;
                     let lbl = extract_label(Some(lbl_op), op)?;
                     pairs.push((arity, self.resolve_label(lbl)?));
@@ -1744,7 +1812,7 @@ impl<'a> LowerCtx<'a> {
                     });
                 };
                 let mut updates = Vec::with_capacity(items.len() / 2);
-                for [off_op, val_item] in items.as_chunks::<2>().0 {
+                for [off_op, val_item] in operand_pairs(items, op)? {
                     let offset_1based = extract_u32(Some(off_op), op, "offset")?;
                     let val_op = self.lower_operand_ref(val_item, op)?;
                     updates.push((offset_1based, val_op));
@@ -2045,7 +2113,7 @@ impl<'a> LowerCtx<'a> {
                 let mut entries = Vec::with_capacity(items.len() / 2);
                 let mut all_static_keys = Vec::with_capacity(items.len() / 2);
                 let mut static_ok = true;
-                for [k_item, v_item] in items.as_chunks::<2>().0 {
+                for [k_item, v_item] in operand_pairs(items, op)? {
                     let k_op = self.lower_operand_ref(k_item, op)?;
                     let v_op = self.lower_operand_ref(v_item, op)?;
                     let ic_idx = self.maybe_alloc_map_key_ic(k_op);
@@ -2098,7 +2166,7 @@ impl<'a> LowerCtx<'a> {
                     });
                 };
                 let mut entries = Vec::with_capacity(items.len() / 2);
-                for [k_item, dst_item] in items.as_chunks::<2>().0 {
+                for [k_item, dst_item] in operand_pairs(items, op)? {
                     let k_op = self.lower_operand_ref(k_item, op)?;
                     let dst_reg = Self::unwrap_reg(dst_item, op)?;
                     let ic_idx = self.maybe_alloc_map_key_ic(k_op);
@@ -2562,7 +2630,7 @@ impl<'a> LowerCtx<'a> {
                     });
                 };
                 let mut updates = Vec::with_capacity(items.len() / 2);
-                for [f_op, v_op] in items.as_chunks::<2>().0 {
+                for [f_op, v_op] in operand_pairs(items, op)? {
                     let f_atom = self.extract_atom_id(Some(f_op), op)?;
                     let v = self.lower_operand_ref(v_op, op)?;
                     updates.push((f_atom, v));
@@ -2590,7 +2658,7 @@ impl<'a> LowerCtx<'a> {
                     });
                 };
                 let mut elems = Vec::with_capacity(items.len() / 2);
-                for [f_op, d_op] in items.as_chunks::<2>().0 {
+                for [f_op, d_op] in operand_pairs(items, op)? {
                     let f_atom = self.extract_atom_id(Some(f_op), op)?;
                     let dst = Self::unwrap_reg(d_op, op)?;
                     elems.push((f_atom, dst));
@@ -3178,10 +3246,10 @@ impl<'a> LowerCtx<'a> {
         let mut min_small = i64::MAX;
         let mut max_small = i64::MIN;
 
-        for [key_op, lbl_op] in items.as_chunks::<2>().0 {
+        for [key_op, lbl_op] in operand_pairs(items, "select_val")? {
             let lbl = extract_label(Some(lbl_op), "select_val")?;
             let target_pc = self.resolve_label(lbl)?;
-            if let Ok(key_word) = self.operand_to_immediate_key(key_op) {
+            if let Some(key_word) = self.operand_to_immediate_key(key_op)? {
                 if let Some(s) = key_word.as_small() {
                     min_small = min_small.min(s);
                     max_small = max_small.max(s);
@@ -3197,7 +3265,7 @@ impl<'a> LowerCtx<'a> {
 
         if !all_imm {
             let mut lit_pairs: Vec<(Op16, u32)> = Vec::with_capacity(items.len() / 2);
-            for [key_op, lbl_op] in items.as_chunks::<2>().0 {
+            for [key_op, lbl_op] in operand_pairs(items, "select_val")? {
                 let op16 = self.lower_operand_ref(key_op, "select_val")?;
                 let lbl = extract_label(Some(lbl_op), "select_val")?;
                 let target_pc = self.resolve_label(lbl)?;
@@ -3225,36 +3293,32 @@ impl<'a> LowerCtx<'a> {
         Ok(JumpTableDesc::sorted_word(pairs, fail_pc))
     }
 
-    fn operand_to_immediate_key(&self, op: &Operand) -> Result<RawWord, BeamLoadError> {
-        match op {
-            Operand::Integer(v) => {
-                RawWord::try_from_i64(*v).ok_or(BeamLoadError::UnsupportedBigIntLiteral)
-            }
-            Operand::BigInteger(b) => Ok(RawWord::small(try_bigint_to_i61(b)?)),
-            Operand::Char(c) => Ok(RawWord::small(*c as i64)),
-            Operand::Atom(None) => Ok(RawWord::nil()),
-            Operand::Atom(Some(a)) => Ok(RawWord::atom(self.atoms.intern(a.as_str()))),
+    /// The immediate word a `select_val` key is, or `None` for a key the table must
+    /// compare as a literal: a big integer, or a compound literal the literal path
+    /// then validates.
+    fn operand_to_immediate_key(&self, op: &Operand) -> Result<Option<RawWord>, BeamLoadError> {
+        let small = |v: i64| RawWord::try_from_i64(v);
+        Ok(match op {
+            Operand::Integer(v) => small(*v),
+            Operand::BigInteger(b) => small_bigint(b).map(RawWord::small),
+            Operand::Char(c) => Some(RawWord::small(*c as i64)),
+            Operand::Atom(None) => Some(RawWord::nil()),
+            Operand::Atom(Some(a)) => Some(RawWord::atom(self.atoms.intern(a.as_str()))),
             Operand::Literal { value, .. } => match value {
-                Term::SmallInteger(u) => Ok(RawWord::small(*u as i64)),
-                Term::Integer(i) => Ok(RawWord::small(*i as i64)),
-                Term::BigInt(b) => Ok(RawWord::small(try_bigint_to_i61(b)?)),
-                Term::Atom(a) => self
-                    .atoms
-                    .try_intern(a.as_str())
-                    .map(RawWord::atom)
-                    .map_err(BeamLoadError::AtomTableFull),
-                Term::Nil => Ok(RawWord::nil()),
-                Term::Tuple(e) if e.is_empty() => Ok(RawWord::EMPTY_TUPLE),
-                _ => Err(BeamLoadError::MalformedOperand {
-                    op: "select_val",
-                    detail: "non-immediate select_val literal key",
-                }),
+                Term::SmallInteger(u) => Some(RawWord::small(i64::from(*u))),
+                Term::Integer(i) => small(i64::from(*i)),
+                Term::BigInt(b) => small_bigint(b).map(RawWord::small),
+                Term::Atom(a) => Some(RawWord::atom(
+                    self.atoms
+                        .try_intern(a.as_str())
+                        .map_err(BeamLoadError::AtomTableFull)?,
+                )),
+                Term::Nil => Some(RawWord::nil()),
+                Term::Tuple(e) if e.is_empty() => Some(RawWord::EMPTY_TUPLE),
+                _ => None,
             },
-            _ => Err(BeamLoadError::MalformedOperand {
-                op: "select_val",
-                detail: "non-immediate select_val key",
-            }),
-        }
+            _ => None,
+        })
     }
 
     fn extract_ext_func(
@@ -3524,9 +3588,10 @@ fn extract_freg(arg: Option<&Operand>, op: &'static str) -> Result<usize, BeamLo
     Ok(fr)
 }
 
-fn try_bigint_to_i61(big: &erly_etf::BigInt) -> Result<i64, BeamLoadError> {
+/// The value of a big-integer operand that fits a small integer, or `None`.
+fn small_bigint(big: &erly_etf::BigInt) -> Option<i64> {
     if big.digits.len() > 8 {
-        return Err(BeamLoadError::UnsupportedBigIntLiteral);
+        return None;
     }
     let mut mag: u128 = 0;
     for (i, &d) in big.digits.iter().enumerate() {
@@ -3536,10 +3601,8 @@ fn try_bigint_to_i61(big: &erly_etf::BigInt) -> Result<i64, BeamLoadError> {
         Sign::Positive => mag as i128,
         Sign::Negative => -(mag as i128),
     };
-    if val < (dreamvm_core_word::SMALL_MIN as i128) || val > (SMALL_MAX as i128) {
-        return Err(BeamLoadError::UnsupportedBigIntLiteral);
-    }
-    Ok(val as i64)
+    (val >= (dreamvm_core_word::SMALL_MIN as i128) && val <= (SMALL_MAX as i128))
+        .then_some(val as i64)
 }
 
 fn extract_u32(
@@ -3581,25 +3644,62 @@ fn extract_label(arg: Option<&Operand>, op: &'static str) -> Result<u32, BeamLoa
     }
 }
 
+/// The heap words an allocation operand reserves, validated as OTP's
+/// `marshal_allocation_list` (`beam_file.c`) does: at most three entries, each count
+/// below `i32::MAX / 3`, and a total, weighted by OTP's 2-word floats and funs, of at
+/// most `i32::MAX`. The words returned use DREAM's own float and fun sizes.
 fn extract_alloc_words(arg: Option<&Operand>, op: &'static str) -> Result<u32, BeamLoadError> {
+    const LIMIT: u64 = i32::MAX as u64;
+    let malformed = |detail| BeamLoadError::MalformedOperand { op, detail };
     match arg {
-        Some(Operand::U(v)) => Ok((*v).min(u16::MAX as u64) as u32),
+        Some(Operand::U(v)) => u32::try_from(*v).map_err(|_| malformed("heap need above u32")),
         Some(Operand::AllocList(entries)) => {
-            let mut total: u64 = 0;
-            for Alloc { kind, value } in entries {
-                let words = match kind {
-                    AllocKind::Words => *value,
-                    AllocKind::Floats => value.saturating_mul(2),
-                    AllocKind::Funs => value.saturating_mul(4),
-                };
-                total = total.saturating_add(words);
+            if entries.len() > 3 {
+                return Err(malformed("allocation list longer than three entries"));
             }
-            Ok(total.min(u16::MAX as u64) as u32)
+            let (mut otp_total, mut words): (u64, u64) = (0, 0);
+            for Alloc { kind, value } in entries {
+                // `MAX(FLOAT_SIZE_OBJECT, ERL_FUN_SIZE + 1)` is 3 on a 64-bit emulator.
+                if *value > LIMIT / 3 {
+                    return Err(malformed("allocation count out of range"));
+                }
+                let (otp_size, dream_size) = match kind {
+                    AllocKind::Words => (1, 1),
+                    AllocKind::Floats => (2, 2),
+                    AllocKind::Funs => (2, 4),
+                };
+                otp_total += otp_size * value;
+                if otp_total > LIMIT {
+                    return Err(malformed("allocation list total out of range"));
+                }
+                words += dream_size * value;
+            }
+            u32::try_from(words).map_err(|_| malformed("allocation list total out of range"))
         }
-        _ => Err(BeamLoadError::MalformedOperand {
+        _ => Err(malformed("expected U or AllocList")),
+    }
+}
+
+/// A 16-bit instruction field, or [`BeamLoadError::ImplementationLimit`] for a value
+/// OTP accepts that the field cannot hold.
+fn u16_field(value: u32, op: &'static str, what: &'static str) -> Result<u16, BeamLoadError> {
+    u16::try_from(value).map_err(|_| BeamLoadError::ImplementationLimit { op, what })
+}
+
+/// `items` as operand pairs, or [`BeamLoadError::MalformedOperand`] when one is left
+/// over: OTP's loader finds no instruction for an odd-length pair list.
+fn operand_pairs<'a>(
+    items: &'a [Operand],
+    op: &'static str,
+) -> Result<&'a [[Operand; 2]], BeamLoadError> {
+    let (pairs, rest) = items.as_chunks::<2>();
+    if rest.is_empty() {
+        Ok(pairs)
+    } else {
+        Err(BeamLoadError::MalformedOperand {
             op,
-            detail: "expected U or AllocList",
-        }),
+            detail: "odd-length pair list",
+        })
     }
 }
 

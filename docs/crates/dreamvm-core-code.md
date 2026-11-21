@@ -23,7 +23,15 @@ and `pending` `on_load` module lifecycles inside `CodeServer`.
   registers below `MAX_X_REGS` (`1024`, OTP `MAX_REG`) and arities up to
   `MAX_ARG` (`255`), and it records each module's `x_regs_needed`: the
   registers its code and arities can touch, which bounds the live register
-  window of a process running it.
+  window of a process running it. It rejects what OTP's loader rejects, with a
+  typed `BeamLoadError` and never a panic: allocation lists outside
+  `marshal_allocation_list`'s bounds, a label defined twice or at or above the
+  `Code` header's count, odd-length pair lists, and a record created without
+  its local definition. A `test_heap` need keeps its full 32 bits; an
+  `allocate_heap` need above 16 bits lowers to the frame and a separate heap
+  test. A value OTP accepts that a 16-bit instruction field cannot hold, such
+  as a stack frame above 65535 words, is `ImplementationLimit` rather than a
+  truncated value.
 - **Runtime bundles, code search paths, and OTP boot scripts (`bundle`).**
   Owns `CodePath`, `CodePathSources`, `RuntimeBundle`, `RuntimeProfile`,
   `ApplicationBundle`, `EmbeddedApplication`, `EmbeddedArchive`, `.ez` archive
@@ -139,5 +147,10 @@ in-memory code registration.
   through `load_beam_module` and verifies exports, literals, and lowered code.
 - `tests/adversarial_beam_resilience.rs`: verifies typed error rejection
   (`BeamLoadError`) on truncated, malformed, and out-of-range `.beam` inputs.
+- `tests/malformed_beam_rejection.rs`: assembles one-instruction modules and
+  verifies each loader rejection path: allocation lists, instruction-field
+  limits, odd pair lists, registers, labels, arities, unknown opcodes, FunT
+  rows (and their duplicate folding), missing record definitions, and
+  malformed `Recs` chunks.
 - `tests/code_origin_accounting.rs`: verifies `OriginAlloc<Code>` live-byte
   accounting and zero-leak cleanup on drop.
