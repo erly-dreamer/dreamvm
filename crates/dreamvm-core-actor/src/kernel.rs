@@ -408,7 +408,7 @@ impl DetachedTerm {
     }
 
     /// Materializes `self` onto `dst.young`, returning the relocated `RawWord` on `dst`.
-    /// `dst` takes its own custody of any cold handle; see [`Self::materialize_owned`].
+    /// `dst` takes its own custody of any cold handle, as a delivered message's copy does.
     pub fn materialize_into(&self, dst: &mut RegionOwner) -> RawWord {
         match self {
             Self::Immediate(w) => *w,
