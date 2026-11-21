@@ -239,7 +239,7 @@ fn plaintext_prober_against_tls_daemon_is_pang() {
     };
     let _ =
         epmd_names::wait_all_registered(&NODE_NAMES, cluster.epmd_port, Duration::from_secs(15));
-    let bin = dream_cli_bin().expect("release binary present (start_cluster succeeded)");
+    let bin = dream_cli_bin();
 
     // A plaintext `cluster ping` cannot reach a TLS-only daemon registered with a
     // PRIVATE epmd: the prober uses `DreamNode::start` (plaintext, default epmd
