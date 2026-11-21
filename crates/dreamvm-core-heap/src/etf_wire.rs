@@ -3031,6 +3031,10 @@ impl DecodeArena for HeapMutArena<'_, '_> {
     fn alloc_local_ref(&mut self, id0: u32, id1: u32, id2: u32) -> RawWord {
         let (hdr, word1, cold) = local_ref_words(id0, id1, id2, self.cold_table);
         if let Some(cold) = cold {
+            // A recovered magic reference charges its binary as at birth (`dec_term`).
+            if cold.orig_size() != 0 {
+                self.heap.note_refc_bin_young(cold.orig_size());
+            }
             self.heap.cold.insert(cold);
         }
         let top = self.heap.young_top;
