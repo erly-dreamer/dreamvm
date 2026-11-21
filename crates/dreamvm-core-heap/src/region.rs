@@ -1045,6 +1045,13 @@ impl RegionOwner {
         self.allocated_before_gc + self.young_top.saturating_sub(self.young_high_water) as u64
     }
 
+    /// Adds `words` (or with a negative count, takes them away) to what
+    /// [`Self::allocated_words`] reports, for an operation whose heap
+    /// allocation on OTP differs from DREAM's.
+    pub fn adjust_allocated_words(&mut self, words: i64) {
+        self.allocated_before_gc = self.allocated_before_gc.saturating_add_signed(words);
+    }
+
     /// Counts the words allocated since the previous collection as one leaves
     /// `survivors` words on `young`.
     fn note_collected_allocation(&mut self, survivors: usize) {

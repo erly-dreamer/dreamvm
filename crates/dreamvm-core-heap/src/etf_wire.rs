@@ -213,6 +213,7 @@ pub enum EtfDecodeErr {
 /// Read-only view over either a `TurnRead<'_, '_>` (Young/Old/Literal/Detached)
 /// or an active `&HeapMut<'_>` (Young/Old/Literal + `TAG_OVERFLOW` scratch).
 mod otp_hash;
+pub use otp_hash::{is_otp_immediate_term, otp_pdict_hash};
 pub(crate) use otp_hash::{otp_binary_key_hash, otp_immediate_key_hash, otp_map_hash};
 
 pub trait RawWordSource {

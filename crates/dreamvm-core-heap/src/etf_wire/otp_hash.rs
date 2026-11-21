@@ -93,6 +93,26 @@ pub(crate) fn otp_immediate_key_hash(key: RawWord) -> Option<u64> {
     is_otp_immediate(key).then(|| ihash_mix64(otp_immediate(key)))
 }
 
+/// Whether OTP stores `w` as an immediate, taking no heap words.
+pub fn is_otp_immediate_term(w: RawWord) -> bool {
+    is_otp_immediate(w)
+}
+
+/// The hash OTP's process dictionary places `key` by (`MAKE_HASH`,
+/// erl_process_dict.c): a small integer's value bits, an atom's table index,
+/// and `erts_internal_hash` of anything else.
+pub fn otp_pdict_hash(src: &impl RawWordSource, key: RawWord) -> u64 {
+    if is_otp_immediate(key) {
+        if let Some(v) = key.as_small() {
+            return (v as u64) & ((1 << 60) - 1);
+        }
+        if let Some(id) = key.as_atom() {
+            return u64::from(id.wrapping_sub(1));
+        }
+    }
+    otp_map_hash(src, key)
+}
+
 /// [`otp_map_hash`] of a byte-aligned binary key with these bytes.
 pub(crate) fn otp_binary_key_hash(bytes: &[u8]) -> u64 {
     let mut hasher = InternalHash::default();
