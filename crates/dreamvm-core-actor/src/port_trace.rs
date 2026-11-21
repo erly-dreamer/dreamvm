@@ -16,7 +16,7 @@ use dreamvm_core_word::{RawWord, SPACE_DETACHED, SPACE_YOUNG, TAG_TUPLE, static_
 use crate::io_port_driver::{
     DirectoryIoTrapHost, IoTrapHost, IoTrapTicket, PortPacketFormat, build_bytes_into_slab,
 };
-use crate::kernel::{DetachedTerm, PidSlotDirectory, ProcessSlab};
+use crate::kernel::{ColdCarriers, DetachedTerm, PidSlotDirectory, ProcessSlab};
 use crate::{TraceTs, alloc_trace_ts};
 
 /// The `F_TRACE_*` bits a port's tracer entry tests (OTP `erl_process.h`), the
@@ -238,7 +238,7 @@ pub fn binary_term(bytes: &[u8]) -> DetachedTerm {
     DetachedTerm::Slab(ProcessSlab {
         words,
         shared_bins,
-        cold_refs: Vec::new_in(OriginAlloc::new()),
+        cold_refs: ColdCarriers::default(),
         root,
     })
 }

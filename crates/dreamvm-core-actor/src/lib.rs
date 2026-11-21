@@ -138,18 +138,19 @@ pub use homes::{
     TypedGenServer, decode_from_owner, rust_panic_exit_reason,
 };
 pub use kernel::{
-    ALIAS_ONESHOT_REPLY_FLAG, ALIAS_PRIORITY_FLAG, ALIAS_REF_FLAG, CoreSubsystemHooks,
-    DetachedTerm, MaxHeapSize, MultiScheduling, NativeKind, NativePending, NativeProcess,
-    PROC_FLAG_NATIVE_KIND_MASK, PROC_FLAG_NATIVE_KIND_SHIFT, PROC_FLAG_NATIVE_PENDING_MASK,
-    PROC_FLAG_NATIVE_PENDING_SHIFT, PROC_FLAG_PRIORITY_MESSAGES, PROC_FLAG_SUSPENDED,
-    PROC_FLAG_TRAP_EXIT, PROC_FLAG_WAITING, PendingSpawn, PidSlot, PidSlotDirectory, ProcessLimit,
-    ProcessSlab, SchedulerDoorbell, SchedulerShardDir, SignalEnvelope, SignalFoldResult,
-    SpawnMemOpts, SpawnTarget, SuspendSignal, alloc_kernel_ref_id, alloc_local_ref_on_owner,
-    enqueue_down_object_tuple, enqueue_down_object_tuple_ext, enqueue_down_ref_tuple,
-    enqueue_down_typed_tuple, enqueue_exit_tuple, enqueue_exit_tuple_ext,
-    flush_monitor_down_from_mailbox, fold_signal_into_actor, monitor_node_when_not_alive,
-    pack_alias_ref_id, pack_alias_ref_id_ext, pack_proc_flags, read_local_ref_id,
-    release_suspend_on_exit, send_tagged_reply, unpack_alias_ref_id,
+    ALIAS_ONESHOT_REPLY_FLAG, ALIAS_PRIORITY_FLAG, ALIAS_REF_FLAG, ColdCarriers,
+    CoreSubsystemHooks, DetachedTerm, MaxHeapSize, MultiScheduling, NativeKind, NativePending,
+    NativeProcess, PROC_FLAG_NATIVE_KIND_MASK, PROC_FLAG_NATIVE_KIND_SHIFT,
+    PROC_FLAG_NATIVE_PENDING_MASK, PROC_FLAG_NATIVE_PENDING_SHIFT, PROC_FLAG_PRIORITY_MESSAGES,
+    PROC_FLAG_SUSPENDED, PROC_FLAG_TRAP_EXIT, PROC_FLAG_WAITING, PendingSpawn, PidSlot,
+    PidSlotDirectory, ProcessLimit, ProcessSlab, SchedulerDoorbell, SchedulerShardDir,
+    SignalEnvelope, SignalFoldResult, SpawnMemOpts, SpawnTarget, SuspendSignal,
+    alloc_kernel_ref_id, alloc_local_ref_on_owner, enqueue_down_object_tuple,
+    enqueue_down_object_tuple_ext, enqueue_down_ref_tuple, enqueue_down_typed_tuple,
+    enqueue_exit_tuple, enqueue_exit_tuple_ext, flush_monitor_down_from_mailbox,
+    fold_signal_into_actor, monitor_node_when_not_alive, pack_alias_ref_id, pack_alias_ref_id_ext,
+    pack_proc_flags, read_local_ref_id, release_suspend_on_exit, send_tagged_reply,
+    unpack_alias_ref_id,
 };
 pub use observability::{FlightEvent, FlightKind, FlightRing, IncidentSnapshot, gate_bits};
 pub use substrate::{

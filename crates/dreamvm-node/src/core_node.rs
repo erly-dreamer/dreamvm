@@ -25,8 +25,8 @@ use std::time::{Duration, Instant};
 use dreamvm_core_actor::DetachedSeqTraceToken;
 use dreamvm_core_actor::MonitorEntry;
 use dreamvm_core_actor::kernel::{
-    DetachedTerm, PendingSpawn, PidSlotDirectory, ProcBinVec, ProcessSlab, SignalEnvelope,
-    SpawnMemOpts, SpawnTarget,
+    ColdCarriers, DetachedTerm, PendingSpawn, PidSlotDirectory, ProcBinVec, ProcessSlab,
+    SignalEnvelope, SpawnMemOpts, SpawnTarget,
 };
 use dreamvm_core_heap::etf_wire::{
     DIST_HEADER_TAG, DetachedEtfSlab, EXT_KIND_PID, EtfDecodeErr, EtfDecodeOpts, EtfEncodeErr,
@@ -4974,7 +4974,7 @@ fn build_node_lifecycle_term(
         words: slab.words,
         shared_bins,
         root,
-        cold_refs: Vec::new_in(OriginAlloc::new()),
+        cold_refs: ColdCarriers::default(),
     })
 }
 

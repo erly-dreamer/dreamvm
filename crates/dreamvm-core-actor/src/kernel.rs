@@ -143,14 +143,57 @@ pub fn alloc_local_ref_on_owner(owner: &mut RegionOwner, ref_id: u64) -> RawWord
 
 pub type ProcBinVec = Vec<Arc<TrackedBinBox>, OriginAlloc<Processes>>;
 /// Custody of the cold handles a message slab carries, one per distinct handle.
-pub type ProcColdVec = Vec<ColdRef, OriginAlloc<Processes>>;
+///
+/// Most messages carry no handle, so the list lives behind one pointer that stays
+/// empty for them and keeps [`ProcessSlab`] small.
+#[derive(Clone, Default)]
+#[expect(
+    clippy::box_collection,
+    reason = "one pointer instead of an inline Vec in every message"
+)]
+pub struct ColdCarriers(Option<Box<Vec<ColdRef, OriginAlloc<Processes>>>>);
+
+impl ColdCarriers {
+    /// Adds a carrier for `cold` unless the list already holds one for its handle.
+    pub fn push_unique(&mut self, cold: &ColdRef) {
+        let list = self
+            .0
+            .get_or_insert_with(|| Box::new(Vec::new_in(OriginAlloc::new())));
+        if !list.iter().any(|c| c.same_custody(cold)) {
+            list.push(cold.clone());
+        }
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &ColdRef> {
+        self.0.iter().flat_map(|list| list.iter())
+    }
+}
+
+impl IntoIterator for ColdCarriers {
+    type Item = ColdRef;
+    type IntoIter =
+        core::iter::Flatten<core::option::IntoIter<Vec<ColdRef, OriginAlloc<Processes>>>>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.map(|list| *list).into_iter().flatten()
+    }
+}
+
+/// Collects carriers that are already one per distinct handle.
+impl FromIterator<ColdRef> for ColdCarriers {
+    fn from_iter<I: IntoIterator<Item = ColdRef>>(iter: I) -> Self {
+        let mut list = Vec::new_in(OriginAlloc::new());
+        list.extend(iter);
+        Self((!list.is_empty()).then(|| Box::new(list)))
+    }
+}
 
 /// Self-contained heap-independent term packet accounted under `OriginAlloc<Processes>`.
 pub struct ProcessSlab {
     pub words: ProcWordVec,
     pub shared_bins: ProcBinVec,
     /// Keeps the slab's cold handles alive in flight; delivery moves them into the receiver.
-    pub cold_refs: ProcColdVec,
+    pub cold_refs: ColdCarriers,
     pub root: RawWord,
 }
 
@@ -163,13 +206,10 @@ impl Clone for ProcessSlab {
         for b in &self.shared_bins {
             shared_bins.push(Arc::clone(b));
         }
-        let mut cold_refs: ProcColdVec =
-            Vec::with_capacity_in(self.cold_refs.len(), OriginAlloc::new());
-        cold_refs.extend(self.cold_refs.iter().cloned());
         Self {
             words,
             shared_bins,
-            cold_refs,
+            cold_refs: self.cold_refs.clone(),
             root: self.root,
         }
     }
@@ -200,6 +240,9 @@ pub enum DetachedTerm {
     },
     Slab(ProcessSlab),
 }
+
+// Every message carries one; a handle-free message pays one empty pointer for custody.
+const _: () = assert!(core::mem::size_of::<DetachedTerm>() == 64);
 
 impl DetachedTerm {
     #[inline(always)]
@@ -270,7 +313,7 @@ impl DetachedTerm {
 
         let mut words: ProcWordVec = Vec::with_capacity_in(16, OriginAlloc::new());
         let mut shared_bins: ProcBinVec = Vec::new_in(OriginAlloc::new());
-        let mut cold_refs: ProcColdVec = Vec::new_in(OriginAlloc::new());
+        let mut cold_refs = ColdCarriers::default();
         let mut memo: HashMap<u64, RawWord> = HashMap::new();
         let root = copy_owner_to_slab_rec(
             src,
@@ -303,7 +346,7 @@ impl DetachedTerm {
             }
             Self::Slab(slab) => {
                 let mut memo: HashMap<u64, RawWord> = HashMap::new();
-                for cold in &slab.cold_refs {
+                for cold in slab.cold_refs.iter() {
                     dst.cold.insert_clone(cold);
                 }
                 copy_slab_to_owner_rec(dst, slab, slab.root, &mut memo)
@@ -353,7 +396,7 @@ fn copy_owner_to_slab_rec(
     word: RawWord,
     words: &mut ProcWordVec,
     shared_bins: &mut ProcBinVec,
-    cold_refs: &mut ProcColdVec,
+    cold_refs: &mut ColdCarriers,
     memo: &mut HashMap<u64, RawWord>,
 ) -> RawWord {
     if !word.is_direct_ptr() {
@@ -407,9 +450,7 @@ fn copy_owner_to_slab_rec(
         && let Some((slot, generation)) = cold_handle_key(&[hdr, read_owner_word(src, word, 1)])
     {
         for cold in src.cold.carriers(slot, generation) {
-            if !cold_refs.iter().any(|c| c.same_custody(cold)) {
-                cold_refs.push(cold.clone());
-            }
+            cold_refs.push_unique(cold);
         }
     }
     let mut staged: ProcWordVec = Vec::with_capacity_in(layout.total_words, OriginAlloc::new());

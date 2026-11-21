@@ -31,7 +31,7 @@ use dreamvm_core_word::{
 
 use crate::Actor;
 use crate::kernel::{
-    DetachedTerm, PidSlotDirectory, ProcBinVec, ProcessSlab, SignalEnvelope,
+    ColdCarriers, DetachedTerm, PidSlotDirectory, ProcBinVec, ProcessSlab, SignalEnvelope,
     flush_monitor_down_from_mailbox, read_local_ref_id,
 };
 use crate::port_trace::{self, PortTraceEvent, PortTracer};
@@ -759,7 +759,7 @@ impl IoTrapHost for DirectoryIoTrapHost {
                 words,
                 shared_bins: Vec::new_in(OriginAlloc::new()),
                 root: RawWord::direct(TAG_TUPLE, SPACE_DETACHED, outer_idx),
-                cold_refs: Vec::new_in(OriginAlloc::new()),
+                cold_refs: ColdCarriers::default(),
             })
         };
         let _ = self.send_signal_counted(
@@ -807,7 +807,7 @@ impl IoTrapHost for DirectoryIoTrapHost {
             words,
             shared_bins,
             root: RawWord::direct(TAG_TUPLE, SPACE_DETACHED, root_idx),
-            cold_refs: Vec::new_in(OriginAlloc::new()),
+            cold_refs: ColdCarriers::default(),
         });
         let _ = self.send_signal_counted(
             target_pid,
