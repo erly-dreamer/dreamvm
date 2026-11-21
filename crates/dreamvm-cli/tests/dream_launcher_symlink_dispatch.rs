@@ -69,27 +69,63 @@ fn erl_symlink_env_flag_is_visible_to_beam() {
     assert_eq!(String::from_utf8_lossy(&out.stdout), "from-erl-flag\n");
 }
 
-/// CB-4f (Elixir follow-up): a recognised + accepted Elixir CLI flag set must
-/// NOT raise -- the classifier only fails loud for the genuinely-unimplemented
-/// surface. `-e` (passthrough to the `:elixir` CLI) plus `-S` (which ends the
-/// Elixir-level scan, handing the task tail to the CLI) must reach the daemon's
-/// boot path, not a usage error. SIGTERM-clean proves the wiring.
+/// An accepted Elixir CLI flag set reaches the boot path rather than a usage error:
+/// `-S mix` ends the Elixir-level scan, so a flag-looking token in the task tail is
+/// Mix's to judge. Pinned Elixir's Mix rejects `--pipe-to` and exits 1, and the
+/// `elixir` symlink must answer exactly as it does.
 #[cfg(unix)]
 #[test]
 fn elixir_symlink_accepted_cli_flags_do_not_raise() {
-    // `-S mix` ends the Elixir-level classification at `-S`; a flag-looking
-    // token in the task tail must not trip the classifier.
-    let (status, _stdout, stderr) =
-        symlink_dispatch_then_sigterm("elixir", &["-S", "mix", "--pipe-to"]);
+    let Some((dream, elixir)) = symlink_and_pinned_elixir("elixir", &["-S", "mix", "--pipe-to"])
+    else {
+        return;
+    };
     assert!(
-        status.success(),
-        "accepted Elixir CLI flags must boot + exit 0 on SIGTERM, got {status:?}\n\
-         stderr: {stderr}"
+        !dream.stderr.contains("not yet supported"),
+        "the -S task tail must not raise the compat gap, got:\n{}",
+        dream.stderr
     );
-    assert!(
-        !stderr.contains("not yet supported"),
-        "the -S task tail must not raise the compat gap, got:\n{stderr}"
+    assert_eq!(
+        dream.status.code(),
+        elixir.status.code(),
+        "{}",
+        dream.stderr
     );
+    assert_eq!(dream.stderr, elixir.stderr);
+}
+
+/// Runs the `name` symlink of `dreamvm` and pinned Elixir's own `name` with `args`.
+#[cfg(unix)]
+fn symlink_and_pinned_elixir(
+    name: &str,
+    args: &[&str],
+) -> Option<(support::cli::CapturedOutput, support::cli::CapturedOutput)> {
+    use std::time::Duration;
+    let (Some(otp), Some(elixir)) = (support::otp_root(), support::elixir_root()) else {
+        eprintln!("skip: requires the mise-pinned Erlang and Elixir");
+        return None;
+    };
+    let tmp = tempfile::TempDir::new().expect("create tempdir");
+    let link = tmp.path().join(name);
+    std::os::unix::fs::symlink(assert_cmd::cargo::cargo_bin("dreamvm"), &link)
+        .expect("create symlink");
+    let path = std::env::join_paths([otp.join("bin"), elixir.join("bin")].into_iter().chain(
+        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
+    ))
+    .expect("join PATH");
+    let mut dream = std::process::Command::new(&link);
+    dream
+        .args(args)
+        .current_dir(tmp.path())
+        .env("DREAM_OTP_ROOT", &otp)
+        .env("RUST_LOG", "off")
+        .env("DREAM_LOG", "off");
+    let mut pinned = std::process::Command::new(elixir.join("bin").join(name));
+    pinned.args(args).current_dir(tmp.path()).env("PATH", path);
+    Some((
+        command_output_with_timeout(dream, Duration::from_secs(60), name),
+        command_output_with_timeout(pinned, Duration::from_secs(60), name),
+    ))
 }
 
 /// `iex` symlink routes through the same OTP-compat path as `erl`.
@@ -107,21 +143,22 @@ fn iex_symlink_otp_compat_dispatch_accepts_noshell() {
     );
 }
 
-/// The `mix` symlink dispatches through `mix_erl_flags`, not clap.
-///
-/// When the binary is symlinked as `mix`, argv[0]-aware dispatch must route
-/// to `mix_erl_flags` -- i.e. direct `Mix.CLI.main()` evaluation -- rather
-/// than handing argv to clap (which would reject `-noshell` as an unrecognised
-/// argument and exit 2). It proves that `-noshell` reaches the OTP flag parser,
-/// the daemon starts, and exits cleanly on SIGTERM.
+/// The `mix` symlink dispatches through `mix_erl_flags`, not clap, which would
+/// reject `-noshell` as an unrecognised argument and exit 2. Pinned Elixir's Mix takes
+/// `-noshell` as a task argument and exits 1, and the symlink must answer the same.
 #[cfg(unix)]
 #[test]
 fn mix_symlink_otp_compat_dispatch_accepts_noshell() {
-    let (status, _stdout, _stderr) = symlink_dispatch_then_sigterm("mix", &["-noshell"]);
-    assert!(
-        status.success(),
-        "mix -noshell must exit 0 on SIGTERM, got {status:?}"
+    let Some((dream, elixir)) = symlink_and_pinned_elixir("mix", &["-noshell"]) else {
+        return;
+    };
+    assert_eq!(
+        dream.status.code(),
+        elixir.status.code(),
+        "{}",
+        dream.stderr
     );
+    assert_eq!(dream.stderr, elixir.stderr);
 }
 
 /// CB-4c: a user's shell must resolve `erl` to DREAM's compat symlink when the
