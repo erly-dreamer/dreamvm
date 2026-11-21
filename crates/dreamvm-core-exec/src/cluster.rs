@@ -8261,7 +8261,9 @@ impl SchedulerShard {
         match built {
             Ok(mut actor) => {
                 actor.hot.gates |= self.default_gates.load(Ordering::Relaxed);
-                actor.hot.trap_exit = req.mem_opts.trap_exit;
+                // A Rust service that traps exits does so from its start, as a
+                // gen_server that sets the flag in `init`.
+                actor.hot.trap_exit |= req.mem_opts.trap_exit;
                 if (actor.hot.gates & gate_bits::FLIGHT_ACTIVE_MASK) != 0 {
                     self.flight_ring.record(
                         self.sched_id,

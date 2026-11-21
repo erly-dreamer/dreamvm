@@ -2160,10 +2160,22 @@ pub trait TypedGenServer: Send + Sized + 'static {
         TypedAction::Continue
     }
 
-    /// Runs when a callback stops the service or `sys:terminate/2` does. An
-    /// exit signal, such as a supervisor's `shutdown` or a `kill`, ends the
-    /// service without it, as it ends a `gen_server` that does not trap exits.
+    /// Runs when a callback stops the service or `sys:terminate/2` does, and
+    /// when the parent's exit signal arrives at a service that traps exits.
+    /// Without [`TypedGenServer::trap_exit`], an exit signal such as a
+    /// supervisor's `shutdown` ends the service without it, as it ends a
+    /// `gen_server` that does not trap exits. A `kill` never runs it.
     fn terminate(self, _reason: OwnedTerm, _context: &mut ServiceContext<'_>) {}
+
+    /// Whether the service traps exits, as a `gen_server` does after
+    /// `process_flag(trap_exit, true)` in its `init`. The exit signal of the
+    /// process that started it then stops it with that reason, running
+    /// [`TypedGenServer::terminate`] first; a linked process's exit arrives as
+    /// the info message `{'EXIT', Pid, Reason}`.
+    #[must_use]
+    fn trap_exit() -> bool {
+        false
+    }
 }
 
 /// A typed service whose state can be compacted while it waits.
@@ -2780,9 +2792,18 @@ impl<S: TypedGenServer> TypedGenServerHome<S> {
             UnknownCall(RawWord),
             /// The receive timeout elapsed.
             Timeout,
+            /// `{'EXIT', Parent, Reason}` at a service that traps exits.
+            ParentExit(OwnedTerm),
             Unhandled,
         }
 
+        // gen_server stops on its parent's `EXIT` once it traps exits
+        // (`decode_msg/9` in gen_server.erl).
+        let parent_exit = S::trap_exit()
+            .then_some(self.parent)
+            .flatten()
+            .filter(|&parent| parent != self_pid)
+            .map(|parent| (parent, n.atoms.intern("EXIT")));
         // The reply tag, held before the read below borrows the heap.
         let mut call_tag =
             gen_call_tag(heap, msg, atom_gen_call).map(|tag| DetachedTerm::from_owner(heap, tag));
@@ -2863,6 +2884,16 @@ impl<S: TypedGenServer> TypedGenServerHome<S> {
                         {
                             return TurnEvent::Cast(cmsg);
                         }
+
+                        if arity == 3
+                            && let Some((parent, atom_exit)) = parent_exit
+                            && first_atom == Some(atom_exit)
+                            && s.get(idx + 2) == Some(&parent)
+                            && let Some(reason_bw) = read.tuple_element_1based(bw, 3)
+                            && let Ok(reason) = OwnedTerm::decode_beam(&dec, reason_bw)
+                        {
+                            return TurnEvent::ParentExit(reason);
+                        }
                     }
                 }
 
@@ -2924,6 +2955,7 @@ impl<S: TypedGenServer> TypedGenServerHome<S> {
                     })
                     .or_else(|| Some(OwnedTerm::from_atom(Atom::known("bad_call"))));
             }
+            TurnEvent::ParentExit(reason) => result.stop = Some(reason),
             TurnEvent::Unhandled => {}
         }
         self.finish_turn(service, result, heap, self_pid, &handled)
@@ -3049,6 +3081,10 @@ impl<S: TypedGenServer> TypedGenServerHome<S> {
 }
 
 impl<S: TypedGenServer> ServiceHomeObj for TypedGenServerHome<S> {
+    fn trap_exit(&self) -> bool {
+        S::trap_exit()
+    }
+
     fn take_flushed_monitors(&mut self) -> Vec<u64> {
         self.monitors.take_flushed()
     }

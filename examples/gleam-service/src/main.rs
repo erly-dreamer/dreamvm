@@ -40,6 +40,11 @@ impl TypedGenServer for Counter {
     type Calls = CounterCall;
     type Cast = NoMessage;
     type Info = NoMessage;
+    // Trap exits, as a gen_server that wants `terminate` on its supervisor's
+    // `shutdown` sets `process_flag(trap_exit, true)` in `init`.
+    fn trap_exit() -> bool {
+        true
+    }
     fn terminate(self, _reason: OwnedTerm, context: &mut ServiceContext<'_>) {
         assert_eq!(self.owner, context.self_pid());
         TERMINATIONS.fetch_add(1, Ordering::SeqCst);

@@ -31,7 +31,9 @@ Gleam uses a small Erlang bridge to call `gen_server:call/2`. Its requests and
 replies match the Rust service's enum codecs. The example checks the original
 service PID across state changes, then stops the OTP application and observes
 Rust termination and state destruction while the VM and host handle remain
-alive. Rust service state belongs to that service; the Gleam caller keeps its
+alive. The counter's `TypedGenServer::trap_exit` returns `true`: as with a
+gen_server, a supervisor's `shutdown` runs `terminate` only in a service that
+traps exits. Rust service state belongs to that service; the Gleam caller keeps its
 own PID and process dictionary.
 
 ## Package Gleam code

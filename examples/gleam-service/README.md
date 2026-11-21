@@ -3,8 +3,10 @@
 The Gleam client starts an ordinary OTP application. Its supervisor starts a
 registered Rust counter through `dreamvm:spawn_native/3`. Repeated
 `gen_server:call/2` requests return the same service PID and updated count.
-Stopping the application terminates and drops the Rust state before the VM
-stops.
+The counter traps exits, so stopping the application runs its `terminate`
+and drops the Rust state before the VM stops, as the supervisor's `shutdown`
+ends a gen_server that traps exits. Without `trap_exit`, the shutdown would
+end it without `terminate`, again as in OTP.
 
 From the repository root, with the pinned Gleam and Erlang tools installed:
 

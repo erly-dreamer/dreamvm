@@ -126,6 +126,10 @@ The pieces:
 - **`Shutdown::Timeout(...)`**: how long the child gets to clean up when the
   supervisor stops it, before it is killed. `Shutdown::BrutalKill` kills at
   once, and `Shutdown::Infinity` waits, as OTP does for nested supervisors.
+  The supervisor stops a child with the exit signal `shutdown`. As with a
+  gen_server, a typed service runs `TypedGenServer::terminate` on that signal
+  only when its `TypedGenServer::trap_exit` returns `true`; otherwise the
+  signal ends it at once and its state just drops.
 
 ## Start it and call it
 

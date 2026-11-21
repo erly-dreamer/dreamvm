@@ -5,6 +5,7 @@
 -module(typed_stop_contract).
 -behaviour(gen_server).
 -export([unknown_call/1, stop_reason/2, stop_order/1, call_crash/2, start_reference/1]).
+-export([parent_shutdown/1, start_linked_reference/1, native_parent_shutdown/1]).
 -export([init/1, handle_call/3, handle_cast/2, terminate/2]).
 
 %% An unhandled request stops the server with {bad_call, Request}, the reason
@@ -57,12 +58,46 @@ call_crash(Name, Request) ->
         (catch gen_server:call(Name, Request)),
     {CallReason, down(Ref)}.
 
+%% A server whose parent exits with `shutdown`. gen_server.erl runs terminate
+%% on its parent's `EXIT` only once it traps exits (`decode_msg/9`); without
+%% trap_exit the exit signal ends it at once. `Start(Observer)` starts the
+%% server linked to its caller; its terminate tells `Observer`, so the
+%% observer's mailbox after the server's DOWN shows whether terminate ran.
+parent_shutdown(Start) ->
+    Self = self(),
+    Parent = spawn(fun() ->
+                           {ok, Pid} = Start(Self),
+                           Self ! {server, self(), Pid},
+                           receive stop -> exit(shutdown) end
+                   end),
+    Pid = receive {server, Parent, P} -> P end,
+    Ref = erlang:monitor(process, Pid),
+    Parent ! stop,
+    Down = receive
+        {'DOWN', Ref, process, Pid, Reason} -> Reason
+    after 2000 -> no_down
+    end,
+    {Down, arrivals(none, [])}.
+
+%% Starts the stock server linked to its caller, trapping exits when
+%% `TrapExit` is true.
+start_linked_reference(TrapExit) ->
+    fun(Observer) -> gen_server:start_link(?MODULE, {linked, TrapExit, Observer}, []) end.
+
+%% `parent_shutdown/1` for the Rust service the test registered as `Type`,
+%% which `dreamvm:spawn_native/2` links to its caller.
+native_parent_shutdown(Type) ->
+    parent_shutdown(fun(Observer) -> dreamvm:spawn_native(Type, Observer) end).
+
 %% The stock OTP server the Rust service is compared against.
 start_reference(Name) ->
     {ok, _} = gen_server:start({local, Name}, ?MODULE, [], []),
     ok.
 
-init([]) -> {ok, no_observer}.
+init([]) -> {ok, no_observer};
+init({linked, TrapExit, Observer}) ->
+    process_flag(trap_exit, TrapExit),
+    {ok, Observer}.
 
 handle_call({finish, Observer}, _From, _State) -> {stop, normal, stopped, Observer};
 handle_call(explode, _From, _State) -> exit({rust_panic, <<"call callback panicked">>}).

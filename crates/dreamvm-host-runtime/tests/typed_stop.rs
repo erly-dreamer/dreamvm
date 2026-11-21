@@ -6,8 +6,9 @@ use std::time::Duration;
 
 use dreamvm_core_word::RawWord;
 use dreamvm_host_runtime::{
-    HandleCall, NoMessage, ServiceContext, ServiceSpec, ShutdownOutcome, TypedCallReply,
-    TypedGenServer, Vm, VmConfig, atom,
+    CompiledNativeChildRegistration, HandleCall, NoMessage, ServiceContext, ServiceSpec,
+    ShutdownOutcome, TypedCallReply, TypedGenServer, Vm, VmConfig, atom,
+    prepare_registered_service,
 };
 use dreamvm_nif::Request;
 use dreamvm_nif::core_codec::{
@@ -231,6 +232,94 @@ fn typed_stop_with_reply_terminates_before_replying_like_otp() {
         ),
         "DREAM matches {OTP_STOP_ORDER}"
     );
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+}
+
+/// Started by `dreamvm:spawn_native/2` with the pid its `terminate` tells;
+/// traps exits when `TRAP` is true.
+struct ParentLinked<const TRAP: bool> {
+    observer: Pid,
+}
+
+impl<const TRAP: bool> TypedGenServer for ParentLinked<TRAP> {
+    type Calls = NoMessage;
+    type Cast = NoMessage;
+    type Info = NoMessage;
+
+    fn trap_exit() -> bool {
+        TRAP
+    }
+
+    fn terminate(self, _reason: OwnedTerm, context: &mut ServiceContext<'_>) {
+        context
+            .node()
+            .core()
+            .send(self.observer, &atom("terminated"))
+            .expect("observer is alive");
+    }
+}
+
+fn parent_linked<const TRAP: bool>(observer: &Pid) -> ServiceSpec {
+    let observer = observer.clone();
+    ServiceSpec::typed(move || ParentLinked::<TRAP> {
+        observer: observer.clone(),
+    })
+}
+
+inventory::submit! {
+    CompiledNativeChildRegistration {
+        name: "parent_exit_trapping",
+        prepare: |arguments, atoms, resources, nodes, local_node, creation| {
+            prepare_registered_service(
+                arguments, atoms, resources, nodes, local_node, creation, parent_linked::<true>,
+            )
+        },
+    }
+}
+
+inventory::submit! {
+    CompiledNativeChildRegistration {
+        name: "parent_exit_plain",
+        prepare: |arguments, atoms, resources, nodes, local_node, creation| {
+            prepare_registered_service(
+                arguments, atoms, resources, nodes, local_node, creation, parent_linked::<false>,
+            )
+        },
+    }
+}
+
+/// A parent's `shutdown` runs `terminate` only in a server that traps exits:
+/// gen_server.erl stops on `{'EXIT', Parent, Reason}` through terminate, and
+/// without trap_exit the exit signal ends the process at once.
+#[test]
+fn a_parent_shutdown_runs_terminate_only_when_the_service_traps_exits_like_otp() {
+    for (trap, expected) in [(true, "{shutdown,[terminated]}"), (false, "{shutdown,[]}")] {
+        assert_eq!(
+            otp_reference(&format!(
+                "typed_stop_contract:parent_shutdown(\
+                 typed_stop_contract:start_linked_reference({trap}))"
+            )),
+            expected,
+            "OTP reference with trap_exit {trap}"
+        );
+    }
+
+    let vm = boot();
+    for (service, expected) in [
+        ("parent_exit_trapping", vec![atom("terminated")]),
+        ("parent_exit_plain", vec![]),
+    ] {
+        let observed: (Atom, Vec<Atom>) = vm
+            .node()
+            .eval_blocking(
+                "typed_stop_contract",
+                "native_parent_shutdown",
+                &[atom(service)],
+                Duration::from_secs(10),
+            )
+            .expect("contract runs");
+        assert_eq!(observed, (atom("shutdown"), expected), "{service}");
+    }
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
 

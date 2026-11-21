@@ -11,7 +11,7 @@ use dreamvm_host_runtime::{
 };
 use dreamvm_nif::Request;
 use dreamvm_nif::core_codec::{
-    BeamDecode, BeamEncode, CoreDecodeError, CoreEncodeError, OwnedTerm, TermSink, TurnDecoder,
+    BeamDecode, BeamEncode, CoreDecodeError, CoreEncodeError, TermSink, TurnDecoder,
 };
 use erly_symbols::Atom;
 
@@ -73,10 +73,19 @@ fn calls_evals_receives_timers_and_waits_accept_duration_max() {
             .expect("node call"),
         2
     );
-    let node_name: Atom = node
-        .eval_blocking("erlang", "node", &[] as &[OwnedTerm], FOREVER)
-        .expect("eval");
-    assert_eq!(node_name.as_str(), "nonode@nohost");
+    // Evaluating BEAM code needs the `beam` feature.
+    #[cfg(feature = "beam")]
+    {
+        let node_name: Atom = node
+            .eval_blocking(
+                "erlang",
+                "node",
+                &[] as &[dreamvm_nif::core_codec::OwnedTerm],
+                FOREVER,
+            )
+            .expect("eval");
+        assert_eq!(node_name.as_str(), "nonode@nohost");
+    }
 
     // A thread process's call, and a fiber's receive and timer.
     let (tx, rx) = mpsc::channel();
