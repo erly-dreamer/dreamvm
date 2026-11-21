@@ -1,0 +1,13 @@
+error: duplicate #[bif] key `charge_owner`
+ --> tests/compile_fail/duplicate_charge_owner.rs:6:58
+  |
+6 | #[bif(module = "test", arity = 1, charge_owner = "body", charge_owner = "continuation")]
+  |                                                          ^^^^^^^^^^^^
+
+warning: unused imports: `BifCtx`, `BifRet`, and `BifVal`
+ --> tests/compile_fail/duplicate_charge_owner.rs:4:24
+  |
+4 | use dreamvm_core_bif::{BifCtx, BifRet, BifVal};
+  |                        ^^^^^^  ^^^^^^  ^^^^^^
+  |
+  = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default

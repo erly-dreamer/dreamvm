@@ -1,0 +1,13 @@
+error: unknown #[bif] key `trapping`
+ --> tests/compile_fail/unknown_key.rs:6:61
+  |
+6 | #[bif(module = "erlang", name = "abs", arity = 1, cost = 1, trapping = true)]
+  |                                                             ^^^^^^^^
+
+warning: unused imports: `BifCtx`, `BifRet`, and `BifVal`
+ --> tests/compile_fail/unknown_key.rs:4:24
+  |
+4 | use dreamvm_core_bif::{BifCtx, BifRet, BifVal};
+  |                        ^^^^^^  ^^^^^^  ^^^^^^
+  |
+  = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
