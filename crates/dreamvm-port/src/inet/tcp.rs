@@ -1,7 +1,8 @@
-//! `tcp_inet`: connect, listen, accept, receive with packet framing, and the
-//! output queue with its watermarks (`tcp_inet_ctl`, `tcp_inet_commandv`,
-//! `tcp_inet_input`, `tcp_inet_output`).
+//! `tcp_inet`: connect, listen, accept, receive with packet framing, the output
+//! queue with its watermarks, and `sendfile` (`tcp_inet_ctl`, `tcp_inet_commandv`,
+//! `tcp_inet_input`, `tcp_inet_output`, `tcp_inet_sendfile`).
 
+use std::os::fd::OwnedFd;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -46,6 +47,21 @@ struct Packet {
     parsed: Option<Term>,
 }
 
+/// `SENDFILE_CHUNK_SIZE`: the most one `sendfile(2)` call is asked to send.
+const SENDFILE_CHUNK: u64 = (1 << 30) - 1;
+
+/// `desc->sendfile`: a file the port sends from a descriptor it was handed.
+pub(super) struct Sendfile {
+    /// The port's own duplicate of the descriptor; dropping it closes it.
+    file: OwnedFd,
+    /// Bytes queued when the transfer began, which are written before the file.
+    ioq_skip: usize,
+    offset: u64,
+    /// Bytes still to send; the transfer also ends at the end of the file.
+    length: u64,
+    sent: u64,
+}
+
 /// What a send did with its reply.
 enum Sent {
     /// Reply `ok` now.
@@ -82,6 +98,7 @@ impl Desc {
                 ok(&[])
             }
             req::TCP_SHUTDOWN => self.shutdown(cx, data),
+            req::TCP_SENDFILE => self.sendfile_request(cx, data),
             _ => self.inet_ctl(cx, cmd, data),
         }
     }
@@ -227,12 +244,7 @@ impl Desc {
 
     /// Opens the port for an accepted connection, owned by and linked to `owner`
     /// (`tcp_inet_copy`). Accepted sockets start passive.
-    fn spawn_accepted(
-        &self,
-        cx: &Ctx<'_>,
-        conn: std::os::fd::OwnedFd,
-        owner: RawWord,
-    ) -> Option<RawWord> {
+    fn spawn_accepted(&self, cx: &Ctx<'_>, conn: OwnedFd, owner: RawWord) -> Option<RawWord> {
         let mut desc = Desc::new(InetProto::Tcp);
         desc.socket = Some(Arc::new(conn));
         desc.family = self.family;
@@ -334,6 +346,45 @@ impl Desc {
         }
     }
 
+    /// `TCP_REQ_SENDFILE`: `<<Fd:32/native, Offset:64, Length:64>>`, with `Fd` a
+    /// descriptor of this OS process. The port sends from its own duplicate and
+    /// reports to the connected process with `{sendfile, S, Result}`.
+    fn sendfile_request(&mut self, cx: &mut Ctx<'_>, data: &[u8]) -> Vec<u8> {
+        let request = data.split_first_chunk::<4>().and_then(|(fd, rest)| {
+            let (offset, length) = rest.split_first_chunk::<8>()?;
+            let length: &[u8; 8] = length.try_into().ok()?;
+            Some((
+                i32::from_ne_bytes(*fd),
+                u64::from_be_bytes(*offset),
+                u64::from_be_bytes(*length),
+            ))
+        });
+        let Some((raw, offset, length)) = request else {
+            return error("einval");
+        };
+        if !self.is_connected() {
+            return error("enotconn");
+        }
+        if self.sendfile.is_some() {
+            return error("einval");
+        }
+        let file = match cx.host.dup_own_fd(raw) {
+            Ok(file) => file,
+            Err(e) => return errno_reply(e),
+        };
+        self.sendfile = Some(Sendfile {
+            file,
+            ioq_skip: self.output_len,
+            offset,
+            length,
+            sent: 0,
+        });
+        if self.tcp_sendfile(cx) && self.sendfile.is_some() {
+            self.sock_select(SEL_WRITE, true);
+        }
+        ok(&[])
+    }
+
     /// Acts on what SETOPTS changed: start reading, or deliver what is buffered.
     pub(super) fn after_setopts(&mut self, cx: &mut Ctx<'_>, tail: SetTail) {
         // `stype` is unset until OPEN, so a port that never had a socket takes
@@ -381,7 +432,11 @@ impl Desc {
         if self.state == STATE_CONNECTING {
             self.connect_done(cx);
         } else if self.is_connected() {
-            self.tcp_output(cx);
+            if self.sendfile.is_some() {
+                self.tcp_sendfile(cx);
+            } else {
+                self.tcp_output(cx);
+            }
         } else {
             self.sock_select(SEL_WRITE, false);
         }
@@ -804,7 +859,7 @@ impl Desc {
         self.stats.output(len + header.len());
         let mut bytes = header;
         bytes.extend_from_slice(payload);
-        if self.output_len > 0 {
+        if self.output_len > 0 || self.sendfile.is_some() {
             self.enqueue(bytes);
             if self.output_len >= self.opts.high {
                 if self.opts.send_timeout == Some(0) {
@@ -877,13 +932,7 @@ impl Desc {
             );
             match sent {
                 Ok(n) => {
-                    self.output_len -= n;
-                    if n == chunk_len {
-                        self.output.pop_front();
-                        self.output_offset = 0;
-                    } else {
-                        self.output_offset += n;
-                    }
+                    self.dequeue(n);
                     if self.busy && self.output_len <= self.opts.low {
                         self.unbusy(cx);
                         if let Some(caller) = self.caller.take() {
@@ -902,18 +951,118 @@ impl Desc {
             }
         }
         if self.output_len == 0 {
-            self.sock_select(SEL_WRITE, false);
-            for pid in std::mem::take(&mut self.subscribers) {
-                let msg = Term::Tuple(vec![Term::Atom(cx.atoms().empty_out_q), cx.port_term()]);
-                cx.send_pid(pid, msg);
-            }
-            if let Some(how) = self.close.pending_shutdown.take()
-                && let Err(e) = rustix::net::shutdown(fd.as_ref(), how)
-            {
-                self.close.shutdown_wr_done = true;
-                self.send_error(cx, e);
+            self.output_drained(cx, &fd);
+        }
+    }
+
+    /// `driver_deq`: drops `n` written bytes, at most the rest of the front chunk.
+    fn dequeue(&mut self, n: usize) {
+        self.output_len -= n;
+        if let Some(front) = self.output.front() {
+            if self.output_offset + n == front.len() {
+                self.output.pop_front();
+                self.output_offset = 0;
+            } else {
+                self.output_offset += n;
             }
         }
+    }
+
+    /// The queue is empty: writing is no longer selected, `{empty_out_q, S}`
+    /// subscribers hear of it, and a shutdown waiting for it runs.
+    fn output_drained(&mut self, cx: &mut Ctx<'_>, fd: &OwnedFd) {
+        self.sock_select(SEL_WRITE, false);
+        for pid in std::mem::take(&mut self.subscribers) {
+            let msg = Term::Tuple(vec![Term::Atom(cx.atoms().empty_out_q), cx.port_term()]);
+            cx.send_pid(pid, msg);
+        }
+        if let Some(how) = self.close.pending_shutdown.take()
+            && let Err(e) = rustix::net::shutdown(fd, how)
+        {
+            self.close.shutdown_wr_done = true;
+            self.send_error(cx, e);
+        }
+    }
+
+    /// `tcp_inet_sendfile`: writes the bytes queued before the transfer, then the
+    /// file. `false` when the socket failed (OTP's `-1`).
+    fn tcp_sendfile(&mut self, cx: &mut Ctx<'_>) -> bool {
+        let (Some(fd), Some(mut transfer)) = (self.socket.clone(), self.sendfile.take()) else {
+            return true;
+        };
+        match self.write_sendfile(&fd, &mut transfer) {
+            Ok(()) if transfer.length == 0 => {
+                self.sendfile_completed(cx, &fd, transfer.sent);
+                true
+            }
+            Ok(()) => {
+                self.sendfile = Some(transfer);
+                true
+            }
+            Err(e) => {
+                self.sendfile = Some(transfer);
+                sendfile_aborted(cx, e);
+                self.send_error(cx, e);
+                false
+            }
+        }
+    }
+
+    /// Writes until the socket would block or the transfer is done.
+    fn write_sendfile(&mut self, fd: &OwnedFd, transfer: &mut Sendfile) -> rustix::io::Result<()> {
+        // A queue cleared since the transfer began has nothing left to skip.
+        transfer.ioq_skip = transfer.ioq_skip.min(self.output_len);
+        while transfer.ioq_skip > 0
+            && let Some(front) = self.output.front()
+        {
+            let chunk = &front[self.output_offset..];
+            let len = transfer.ioq_skip.min(chunk.len());
+            match rustix::net::send(fd, &chunk[..len], SendFlags::NOSIGNAL) {
+                Ok(n) => {
+                    transfer.ioq_skip -= n;
+                    self.dequeue(n);
+                }
+                Err(Errno::INTR) => {}
+                Err(Errno::AGAIN) => return Ok(()),
+                Err(e) => return Err(e),
+            }
+        }
+        while transfer.length > 0 {
+            let count = transfer.length.min(SENDFILE_CHUNK) as usize;
+            let mut offset = transfer.offset;
+            match rustix::fs::sendfile(fd, &transfer.file, Some(&mut offset), count) {
+                // The end of the file.
+                Ok(0) => transfer.length = 0,
+                Ok(n) => {
+                    let n = n as u64;
+                    transfer.sent += n;
+                    transfer.offset += n;
+                    transfer.length -= n;
+                }
+                Err(Errno::INTR) => {}
+                Err(Errno::AGAIN) => break,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    /// `tcp_sendfile_completed`: the busy state the queued bytes caused ends only
+    /// now, if what was queued meanwhile is at or below the low watermark.
+    fn sendfile_completed(&mut self, cx: &mut Ctx<'_>, fd: &OwnedFd, sent: u64) {
+        if self.output_len <= self.opts.low && self.busy {
+            self.unbusy(cx);
+            if let Some(caller) = self.caller.take() {
+                cx.inet_reply_ok(caller);
+            }
+        }
+        if self.output_len == 0 {
+            self.output_drained(cx, fd);
+        }
+        let halves = [sent as u32, (sent >> 32) as u32].map(|half| Term::Int(i64::from(half)));
+        let mut status = vec![Term::Atom(cx.atoms().ok)];
+        status.extend(halves);
+        cx.tagged(cx.atom("sendfile"), vec![Term::Tuple(status)]);
     }
 
     fn unbusy(&mut self, cx: &mut Ctx<'_>) {
@@ -960,7 +1109,10 @@ impl Desc {
                 cx.atoms().closed
             };
             self.tcp_closed_message(cx);
-            if let Some(caller) = self.caller.take() {
+            // A transfer's failure is reported by `{sendfile, S, _}` instead.
+            if let Some(caller) = self.caller.take()
+                && self.sendfile.is_none()
+            {
                 cx.inet_reply_error(caller, reason);
             }
             if self.opts.exit_on_close() {
@@ -972,12 +1124,14 @@ impl Desc {
             self.tcp_close_check(cx);
             match self.caller.take() {
                 Some(caller) if caller.pid.as_pid().is_some() => {
-                    let reason = if show {
-                        cx.errno_atom(err)
-                    } else {
-                        cx.atoms().closed
-                    };
-                    cx.inet_reply_error(caller, reason);
+                    if self.sendfile.is_none() {
+                        let reason = if show {
+                            cx.errno_atom(err)
+                        } else {
+                            cx.atoms().closed
+                        };
+                        cx.inet_reply_error(caller, reason);
+                    }
                 }
                 _ => self.close.delayed_close_send = true,
             }
@@ -1000,13 +1154,18 @@ impl Desc {
     }
 
     fn recv_failed(&mut self, cx: &mut Ctx<'_>, err: Option<Errno>) {
+        let blocked_send = self.busy || self.sendfile.is_some();
         if self.busy {
             self.clear_output();
             self.unbusy(cx);
             if let Some(caller) = self.caller.take() {
                 cx.inet_reply_error(caller, cx.atoms().closed);
             }
-        } else if err.is_none() {
+        }
+        if self.sendfile.is_some() {
+            sendfile_aborted(cx, err.unwrap_or(Errno::NOTCONN));
+        }
+        if !blocked_send && err.is_none() {
             self.close.delayed_close_send = true;
         }
         self.input.clear();
@@ -1071,6 +1230,17 @@ impl Desc {
         self.clear_output();
         self.close_socket();
     }
+}
+
+/// `tcp_sendfile_aborted`: `{sendfile, S, {error, Reason}}`. As in OTP, the
+/// transfer itself stays in place until it completes or the port stops.
+fn sendfile_aborted(cx: &mut Ctx<'_>, err: Errno) {
+    let reason = match err {
+        Errno::CONNRESET | Errno::NOTCONN | Errno::PIPE => cx.atoms().closed,
+        err => cx.errno_atom(err),
+    };
+    let status = cx.error_term(reason);
+    cx.tagged(cx.atom("sendfile"), vec![status]);
 }
 
 /// Splits the caller tag `prim_inet` puts before the data of a local caller. `None`

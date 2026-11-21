@@ -78,6 +78,7 @@ mod req {
     pub(super) const TCP_RECV: u32 = 42;
     pub(super) const TCP_UNRECV: u32 = 43;
     pub(super) const TCP_SHUTDOWN: u32 = 44;
+    pub(super) const TCP_SENDFILE: u32 = 45;
     pub(super) const PACKET_RECV: u32 = 60;
 }
 
@@ -433,6 +434,9 @@ struct Desc {
     ignored: Option<Ignored>,
     /// The port exited and is writing out its queue before it closes.
     flushing: bool,
+    /// TCP: the file being sent (`TCP_ADDF_SENDFILE`); ordinary sends only queue
+    /// meanwhile. As in OTP, an abort leaves it in place until the port stops.
+    sendfile: Option<tcp::Sendfile>,
     /// UDP: the connected peer.
     remote: Option<SocketAddrAny>,
     /// UDP: the port timer a receive arms (`driver_set_timer`).
@@ -481,6 +485,7 @@ impl Desc {
             donor_fd: None,
             ignored: None,
             flushing: false,
+            sendfile: None,
             remote: None,
             timer: None,
             deferred_exit: None,
@@ -968,6 +973,8 @@ impl Desc {
             cx.async_error(op, cx.atoms().closed);
         }
         self.input.clear();
+        // Closes the duplicated file of a transfer still under way.
+        self.sendfile = None;
         self.clear_output();
         self.close_socket();
     }
@@ -1215,14 +1222,16 @@ impl PortDriver for InetDriver {
     }
 
     /// `tcp_inet_flush`: queued output is written out before the port closes,
-    /// unless nothing selects for writing or `{linger, {true, 0}}` discards it.
+    /// unless nothing selects for writing, `{linger, {true, 0}}` discards it, or
+    /// a `sendfile` is under way.
     fn flush(&self) -> bool {
         let mut desc = self.0.lock();
         // Output nobody selects for would never drain (OTP-7615).
         desc.flushing = desc.proto == InetProto::Tcp
             && desc.output_len > 0
             && desc.event_mask & SEL_WRITE != 0
-            && !desc.opts.linger_zero;
+            && !desc.opts.linger_zero
+            && desc.sendfile.is_none();
         desc.flushing
     }
 

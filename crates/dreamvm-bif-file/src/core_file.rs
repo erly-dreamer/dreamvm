@@ -73,8 +73,6 @@ pub enum CoreDirtyIoOp {
     Pread,
     /// Positioned write (`pwrite_nif` / `pwrite`).
     Pwrite,
-    /// Zero-copy `sendfile` transfer.
-    Sendfile,
 }
 
 /// Compact descriptor stashed in TLS when a caller enables dirty-I/O offload for heavy transfers
@@ -85,7 +83,7 @@ pub struct CoreDirtyIoDescriptor {
     pub op: CoreDirtyIoOp,
     /// Optional `(slot_idx, generation)` of the [`CoreFileResource`] in [`CoreFileRegistry`].
     pub handle: Option<(u32, u32)>,
-    /// Optional offset (for `Pread`/`Pwrite`/`Sendfile`).
+    /// Optional offset (for `Pread`/`Pwrite`).
     pub offset: u64,
     /// Byte length requested (or target max bytes).
     pub byte_len: usize,
@@ -3650,27 +3648,6 @@ pub fn cbif_file_native_name_encoding_0<'ctx, 'call, 'vm>(
     BifRet::ok(env.ctx.brand_raw(RawWord::atom(env.atoms.intern(name))))
 }
 
-/// `file:sendfile/8` & `prim_file:sendfile_nif/8` (fallback copy loop on safe `File`)
-pub fn cbif_file_sendfile_8<'ctx, 'call, 'vm>(
-    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
-    args: &[BifVal<'call>],
-) -> BifRet<'call> {
-    let [
-        _in_fd_v,
-        _out_v,
-        _off_v,
-        _bytes_v,
-        _chunk_v,
-        _hdrs_v,
-        _trlrs_v,
-        _opts_v,
-    ] = args
-    else {
-        return BifRet::err(BifErr::BadArity);
-    };
-    alloc_error_atom(env.ctx, env.atoms, "enotsup")
-}
-
 // ---------------------------------------------------------------------------
 // Single-Source CoreBifEntry table, CoreFileBifRegistry & CoreBifRegistration
 // ---------------------------------------------------------------------------
@@ -4160,14 +4137,6 @@ declare_core_file_bifs!(
         true,
         cbif_prim_file_make_symlink_2
     ),
-    (
-        "prim_file",
-        "sendfile_nif",
-        8,
-        5,
-        false,
-        cbif_file_sendfile_8
-    ),
     // erl_prim_loader & file
     (
         "erl_prim_loader",
@@ -4217,7 +4186,6 @@ declare_core_file_bifs!(
         true,
         cbif_file_native_name_encoding_0
     ),
-    ("file", "sendfile", 8, 5, true, cbif_file_sendfile_8),
 );
 
 /// Retains `dreamvm-bif-file`'s `CoreBifRegistration` inventory slice across static linking.

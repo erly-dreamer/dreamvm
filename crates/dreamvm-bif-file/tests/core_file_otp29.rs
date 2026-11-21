@@ -629,20 +629,5 @@ fn core_file_otp29_name2native_loader_eisdir_ipread_and_resource_reclaim() {
         let desc = take_pending_dirty_io().expect("expected ReadFile dirty-IO descriptor");
         assert_eq!(desc.op, CoreDirtyIoOp::ReadFile);
         assert_eq!(desc.byte_len, 13);
-
-        // altname_nif & sendfile_nif/8 -> {error, enotsup}
-        let sendf = call_file(
-            &mut owner,
-            &atoms,
-            &ets,
-            "prim_file",
-            "sendfile_nif",
-            8,
-            |_| vec![RawWord::small(0); 8],
-        );
-        assert_eq!(
-            owner.young[sendf.ptr_index() + 2],
-            RawWord::atom(atoms.intern("enotsup"))
-        );
     });
 }
