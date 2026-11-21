@@ -132,10 +132,10 @@ opaque reference raises `badarg` through an ordinary NIF argument decoder.
 In particular, a DREAM-native resource can be reference-shaped without being
 a `ResourceArc<T>` of the requested Rustler type.
 
-## Return resource-owned bytes without copying
+## Return resource-owned bytes
 
 Use `ResourceArc::make_binary` when bytes already live inside a resource and
-BEAM code should read them without copying the payload into another buffer:
+BEAM code should read them as a binary that belongs to that resource:
 
 ```rust
 struct Packet {
@@ -158,10 +158,16 @@ fn packet_bytes<'a>(
 
 The returned value is an ordinary BEAM binary. Binary equality, hashing,
 ordering, pattern matching, sending, and cloning all use its bytes. Behind
-that value, the binary owns the resource allocation, so its byte slice remains
-valid after the original `ResourceArc` and opaque resource term disappear. A
-matching NIF can also decode the retained binary as `ResourceArc<Packet>` or
-`&Packet`.
+that value, the binary keeps the resource alive, so the resource's destructor
+runs only after the original `ResourceArc`, the opaque resource term, and every
+term referring to the binary are gone. A matching NIF can also decode the
+binary, or a larger window onto it, as `ResourceArc<Packet>` or `&Packet`.
+
+DREAM copies the selected bytes once, when `make_binary` builds the binary, and
+shares that copy from then on. Stock Rustler points the binary into the
+resource's own memory, so DREAM's binary does not see a later change to those
+bytes made through interior mutability. Rustler requires them to stay unchanged
+anyway.
 
 The selector may return a field, an interior range, an empty range, or static
 bytes. DREAM strengthens Rustler 0.37.4's safe selector lifetime so the
@@ -178,13 +184,10 @@ bytes and releases the owner deliberately. Portable ETF encoding,
 distribution, and decoding also preserve the byte value but not the local Rust
 resource identity.
 
-`binary:referenced_byte_size/1` reports the original resource allocation size
-for every retained window, including static and empty selectors. The value
-includes the typed resource request and the runtime's resource overhead.
-Separately allocated contents, such as a `Vec` buffer, are not included.
-Rust userdata layout can differ between DREAM and stock Rustler, so the result
-is not a portable allocator-layout comparison between runtimes. Use it to
-decide whether to copy a long-lived view.
+`binary:referenced_byte_size/1` reports the selected byte length for every
+retained window. Stock Rustler reports the resource allocation size, which
+depends on Rust userdata layout, so neither value is a portable comparison
+between runtimes. Use it to decide whether to copy a long-lived view.
 
 ## Move long work to a dirty scheduler
 

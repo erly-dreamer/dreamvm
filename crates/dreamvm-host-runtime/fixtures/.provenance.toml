@@ -7,8 +7,8 @@
 
 otp_version      = "29.0.5"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-11-21T01:42:56Z"
-git_commit       = "eb6ee12ad118f59a6c22334d7b47186dce3033da"
+generated_at     = "2026-11-21T02:17:27Z"
+git_commit       = "a047f989c65b24b7309e44142b40c2bcb4ec7727"
 
 [sources]
 boot_refusing_app = "3b4cd5532f180d247981953dfb5effee65a453eacf5431832131ecf240106189"
@@ -18,3 +18,4 @@ dreamvm_info_contract = "e3a2099e6796f867d763844196732f01bd8d7a1308cb1abf75a633d
 dreamvm_native = "a15ce5520da450fe46d62c28123b98e728fa358fb30ca66f3d4f9cc007803436"
 dreamvm_native_contract = "e61829a9f4526c10642b3904a6609782bf264c6251e061df2aef882b096ba025"
 on_load_refused = "d8e0a5554cd06fdf0ac5f8a09a8cd5928ac62e02927669cc9155a766bfaf8ca9"
+undef_inside = "8dde01fdb97ddb30c94849107fa0bde8494ff760ad7d0bdcba24695978f891ac"

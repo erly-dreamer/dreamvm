@@ -66,3 +66,33 @@ fn eval_errors_follow_the_raised_exception() {
     assert!(matches!(slow, Err(EvalError::Timeout)), "{slow:?}");
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
+
+#[test]
+fn an_undef_inside_an_autoloaded_module_is_a_raise() {
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP");
+    let apps = tempfile::tempdir().expect("application directory");
+    let ebin = apps.path().join("undef_inside-0/ebin");
+    std::fs::create_dir_all(&ebin).expect("create code path");
+    std::fs::write(
+        ebin.join("undef_inside.beam"),
+        include_bytes!("../fixtures/undef_inside.beam"),
+    )
+    .expect("stage the module");
+    let vm = Vm::start_blocking(
+        VmConfig::new()
+            .library_dir(otp.root().join("lib"))
+            .library_dir(apps.path()),
+    )
+    .expect("VM boots");
+
+    // The evaluated function exists once autoloaded; its own call is what fails.
+    let raised =
+        vm.node()
+            .eval_blocking::<OwnedTerm, OwnedTerm>("undef_inside", "call", &[], TIMEOUT);
+    assert!(
+        matches!(&raised, Err(EvalError::Raised { reason, .. })
+            if reason.as_atom() == Some(atom("undef"))),
+        "{raised:?}"
+    );
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+}

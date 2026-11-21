@@ -2221,37 +2221,16 @@ fn attach_rustler_lease_to_core_vm(
     let callbacks = CoreVmRustlerCallbacks {
         atoms: Arc::clone(atoms),
         resources: shared_resources.clone(),
-        is_alive: Arc::new(move |pid| {
-            let Some((_, generation, local_id)) = pid.as_pid() else {
-                return false;
-            };
-            for sched_idx in 0..dir_alive.num_schedulers() {
-                let candidate = RawWord::local_pid(sched_idx as u16, generation, local_id);
-                if dir_alive.is_alive(candidate) {
-                    return true;
-                }
-            }
-            false
-        }),
+        // A local pid word names its exact scheduler, slot, and generation.
+        is_alive: Arc::new(move |pid| dir_alive.is_alive(pid)),
         whereis: Arc::new(move |name| {
             let atom_id = atoms_whereis.intern(name);
             dir_whereis.whereis_name(atom_id)
         }),
-        send_slab: Arc::new(move |target_raw, slab: DetachedTermSlab| {
-            let Some((_, generation, local_id)) = target_raw.as_pid() else {
+        send_slab: Arc::new(move |target_pid, slab: DetachedTermSlab| {
+            if !dir_send.is_alive(target_pid) {
                 return false;
-            };
-            let mut resolved_pid = None;
-            for sched_idx in 0..dir_send.num_schedulers() {
-                let candidate = RawWord::local_pid(sched_idx as u16, generation, local_id);
-                if dir_send.is_alive(candidate) {
-                    resolved_pid = Some(candidate);
-                    break;
-                }
             }
-            let Some(target_pid) = resolved_pid else {
-                return true;
-            };
             use dreamvm_core_bif::RegionOwnerBifExt as _;
             let mut owner = RegionOwner::with_literals(256, 64, Arc::clone(&lits_send));
             let Some((copied_opt, overflow_opt)) = owner.with_bif_ctx(|cctx| {
@@ -2272,14 +2251,13 @@ fn attach_rustler_lease_to_core_vm(
                 let _ = owner.collect_minor(core::slice::from_mut(&mut msg_w), Some(&scratch));
             }
             let payload = DetachedTerm::from_owner(&mut owner, msg_w);
-            let _ = dir_send.send_signal(
+            dir_send.send_signal(
                 target_pid,
                 dreamvm_core_actor::SignalEnvelope::Message {
                     from: RawWord::nil(),
                     payload,
                 },
-            );
-            true
+            )
         }),
         dirty_done: Arc::new(move |pid| {
             dir_dirty.send_signal(pid, dreamvm_core_actor::SignalEnvelope::DirtyNifDone)

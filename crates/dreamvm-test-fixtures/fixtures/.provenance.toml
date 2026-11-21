@@ -7,8 +7,8 @@
 
 otp_version      = "29.0.5"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-11-21T02:06:00Z"
-git_commit       = "15eddfcd9161055cb4da631cd98f35a6d62d4aa6"
+generated_at     = "2026-11-21T02:17:26Z"
+git_commit       = "a047f989c65b24b7309e44142b40c2bcb4ec7727"
 
 [sources]
 "Elixir.PortedNif.Native" = "1d813b6a87122fa084460f3cacef53e729acc262e76c5ce50aac164c48077a9e"

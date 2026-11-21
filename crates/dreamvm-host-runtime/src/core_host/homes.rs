@@ -1058,7 +1058,12 @@ impl CoreNodeInner {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .as_ref()
-                .is_some_and(|pool| pool.code_server.resolve_export(m, f, arity).is_some());
+                // The latest view: a module autoloaded after boot exports too.
+                .is_some_and(|pool| {
+                    pool.latest_code_server()
+                        .resolve_export(m, f, arity)
+                        .is_some()
+                });
         }
         false
     }
