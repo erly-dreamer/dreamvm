@@ -26,6 +26,7 @@ in [`../experiments/`](../experiments/README.md).
 
 ### 2026-11
 
+- [Cold-handle custody instruction counts, 2026-11-21](cold-handle-custody-2026-11-21.md)
 - [Per-scheduler X register file, 2026-11-20](x-register-window-2026-11-20.md)
 - [Wave 5 `dreamvm-core` runtime qualification, 2026-11-19](wave5-core-qualification-2026-11-19.md)
 - [Integrated structural recovery qualification, 2026-11-18](structural-recovery-qualification-2026-11-18.md)
