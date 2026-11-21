@@ -872,3 +872,46 @@ fn kernel_less_named_daemons_connect_to_each_other() {
         "kernel-less daemons must connect to each other; client stdout: {stdout}"
     );
 }
+
+/// `dream.toml [code] paths` reach OTP's code server, below the command line's `-pa`.
+#[test]
+fn dream_toml_code_paths_reach_the_code_server_below_pa() {
+    let beam = dreamvm_test_fixtures::fixture_bytes("process_edge_parity_probe");
+    let toml_dir = support::tempdir("toml-code-path");
+    let pa_dir = support::tempdir("pa-code-path");
+    for dir in [&toml_dir, &pa_dir] {
+        std::fs::write(dir.join("process_edge_parity_probe.beam"), beam).expect("stage beam");
+    }
+    let config = support::tempfile(
+        "code-paths",
+        ".toml",
+        format!("[code]\npaths = [{:?}]\n", toml_dir.to_str().unwrap()).as_bytes(),
+    );
+    let expression = "io:format(\"WHICH=~s~n\", [code:which(process_edge_parity_probe)]), halt(0).";
+    let which = |pa: Option<&std::path::Path>| {
+        let mut command = dreamvm_cli();
+        command.args(["daemon", "--config", config.to_str().unwrap(), "--"]);
+        if let Some(pa) = pa {
+            command.arg("-pa").arg(pa);
+        }
+        let output = command
+            .args(["-eval", expression])
+            .env("RUST_LOG", "off")
+            .timeout(std::time::Duration::from_secs(60))
+            .output()
+            .expect("run the daemon");
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        assert!(output.status.success(), "daemon failed: {stdout}");
+        stdout
+    };
+    let beam_in = |dir: &std::path::Path| {
+        format!(
+            "WHICH={}",
+            dir.join("process_edge_parity_probe.beam").display()
+        )
+    };
+    let toml_only = which(None);
+    assert!(toml_only.contains(&beam_in(&toml_dir)), "{toml_only}");
+    let with_pa = which(Some(&pa_dir));
+    assert!(with_pa.contains(&beam_in(&pa_dir)), "{with_pa}");
+}

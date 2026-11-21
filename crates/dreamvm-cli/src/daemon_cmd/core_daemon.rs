@@ -249,7 +249,10 @@ fn run_core_node_inner(
         // As OTP's `net_kernel:init/1` decides, only `erl_epmd` registers with an
         // EPMD; `-no_epmd` leaves it out of `net_sup`.
         let erl_epmd = config.dist.effective_epmd_module() == "erl_epmd"
-            && !final_init_flags.iter().any(|(key, _)| key == "no_epmd");
+            && !init_flag_groups(&boot_args)
+                .0
+                .iter()
+                .any(|(key, _)| key == "no_epmd");
         let prepared = runtime.block_on(bringup.prepare(&NodeStartOptions {
             qualified_name: qualified_name.clone(),
             hidden: is_hidden,
@@ -360,6 +363,18 @@ fn run_core_node_inner(
     {
         insert_before_start_flags(&mut boot_args, &["-setcookie".to_owned(), cookie.clone()]);
     }
+    // `dream.toml [code] paths` reach OTP's code server as a `-pa` group below the command
+    // line's own: `init` puts the last `-pa` group first (`init:path_flags/1`), so this
+    // group leads the boot arguments.
+    let toml_paths: Vec<String> = config
+        .code_paths
+        .iter()
+        .filter(|dir| dir.is_dir())
+        .map(|dir| dir.to_string_lossy().into_owned())
+        .collect();
+    if !toml_paths.is_empty() {
+        boot_args.splice(0..0, std::iter::once("-pa".to_owned()).chain(toml_paths));
+    }
 
     let health_ready = ReadyFlag::new();
     if config.health.enabled
@@ -385,165 +400,20 @@ fn run_core_node_inner(
     vm.boot_through_init(&boot_args)
         .map_err(|e| DaemonError::load(format!("boot: {e}")))?;
 
-    let boot_script_ran = args.boot.is_some();
-    let startup_flags_follow = startup_flags_follow(&args, effective_vm_args)?;
-
-    // 2. `.boot` script execution (when configured).
-    if let Some(early_exit) = run_core_boot_script(
-        &mut vm,
-        &args,
-        &config,
-        &env_tuples,
-        &bundle,
-        startup_flags_follow,
-    )? {
-        shutdown_dist(runtime, &hooks.node);
-        return Ok(early_exit);
-    }
-
-    // 3. Auto-start applications (`dream.toml [boot] start_apps` + `--start`).
-    let (deferred_distributed_apps, start_apps_exit) = run_core_start_apps(
-        &mut vm,
-        &code_path,
-        &args,
-        &config,
-        boot_script_ran,
-        &env_tuples,
-        startup_flags_follow,
-    )?;
-    if let Some(early_exit) = start_apps_exit {
-        shutdown_dist(runtime, &hooks.node);
-        return Ok(early_exit);
-    }
-
-    // Drop the boot-only `-nouser` from `init` flags now that `kernel_sup` has started.
-    vm.set_init_args(post_boot_flags, plain_args);
-
-    // 4. Start `dreamvm_net_kernel` surrogate + dial cluster seeds + deferred distributed apps.
-    let mut seed_task: Option<tokio::task::JoinHandle<()>> = None;
-    if config.node.is_some() && hooks.node.node().is_none() {
-        // A boot whose kernel started no `net_sup`, so no `net_kernel` child named
-        // the node: the bare surrogate starts the registrar and binds and
-        // registers the node itself.
-        let nk_atom = vm.atoms().intern("net_kernel");
-        if vm.dir().whereis_name(nk_atom).is_none() {
-            let _ = vm.run_scheduled_etf("dreamvm_net_kernel", "start_link", &[]);
-        }
-    }
-    if let Some(node) = hooks.node.node() {
-        let seeds: Vec<NodeName> = config
-            .cluster
-            .seed_nodes
-            .iter()
-            .map(|name| {
-                NodeName::parse(name).map_err(|e| {
-                    DaemonError::usage(format!("invalid cluster seed node {name:?}: {e}"))
-                })
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        if !seeds.is_empty() {
-            daemon_note!(
-                "dreamvm daemon: cluster seeds {seeds:?} (dial-on-boot + periodic reconnect)"
-            );
-            let node_dial = Arc::clone(&node);
-            runtime.block_on(async {
-                for seed in &seeds {
-                    if *seed != node_dial.local_name() {
-                        let _ = node_dial.connect_node(seed).await;
-                    }
-                }
-            });
-            let node_bg = Arc::clone(&node);
-            seed_task = Some(tokio_handle.spawn(async move {
-                let mut interval = tokio::time::interval(Duration::from_secs(2));
-                loop {
-                    interval.tick().await;
-                    for seed in &seeds {
-                        if *seed != node_bg.local_name() && !node_bg.is_connected(seed) {
-                            let _ = node_bg.connect_node(seed).await;
-                        }
-                    }
-                }
-            }));
-        }
-    } else if std::env::var("RELEASE_DISTRIBUTION").as_deref() == Ok("none") {
-        daemon_enote!("note: RELEASE_DISTRIBUTION=none -- running non-distributed");
-    } else {
-        daemon_enote!("note: no node name configured; running non-distributed");
-    }
-
-    if !deferred_distributed_apps.is_empty()
-        && let Some(early_exit) =
-            run_core_deferred_distributed_apps(&mut vm, &deferred_distributed_apps, &config)?
-    {
-        if let Some(t) = seed_task.take() {
-            t.abort();
-        }
-        shutdown_dist(runtime, &hooks.node);
-        return Ok(early_exit);
-    }
-
-    // 5. Custom `-user <Mod>` (such as OTP `peer` child nodes). OTP's `user_sup:init/1` applies
-    //    `Mod:start()` during kernel start, before `.erlang` and `-eval`; it runs here because the
-    //    boot withholds it until the node name and distribution are in place.
-    if let Some(user_mod) = custom_user_mod
-        && let Ok(CoreExecOutcome::Halted(code)) = vm.run_scheduled_etf(&user_mod, "start", &[])
-    {
-        if let Some(t) = seed_task.take() {
-            t.abort();
-        }
-        shutdown_dist(runtime, &hooks.node);
-        return Ok(halt_code_for_exit(&vm, code));
-    }
-
-    // 6. Ensure headless `user` / `standard_error` / `file_server_2` are registered if no boot claimed them.
-    vm.ensure_kernel_io()
-        .map_err(|e| DaemonError::load(format!("kernel I/O initialization: {e}")))?;
-
-    // 7. `.erlang` startup file (`dreamvm erl` default boot).
-    if launch_state.eval_erlangrc && vm.check_module_export("c", "erlangrc", 0).is_ok() {
-        let _ = vm.run_scheduled_etf("c", "erlangrc", &[]);
-    }
-
-    // 8. `-eval` / `-s` / `-run` / `-S` command-line boot actions.
-    let shim_entries = collect_shim_entries(&args, effective_vm_args)?;
-    let shim_mfas = shim_entries_to_mfas(&shim_entries)?;
-    if !shim_mfas.is_empty() {
-        let actions: Vec<CoreBootAction> = shim_mfas
-            .into_iter()
-            .map(|(m, f, a)| CoreBootAction::Apply {
-                module: m.as_str().to_owned(),
-                function: f.as_str().to_owned(),
-                args: a,
-            })
-            .collect();
-        match vm.run_erl_boot_actions(&actions) {
-            Ok(CoreExecOutcome::Halted(code)) => {
-                if let Some(t) = seed_task.take() {
-                    t.abort();
-                }
-                shutdown_dist(runtime, &hooks.node);
-                return Ok(halt_code_for_exit(&vm, code));
-            }
-            Ok(CoreExecOutcome::Value(_)) => {}
-            Ok(CoreExecOutcome::Exception { class, reason }) => {
-                eprintln!(
-                    "init terminating in do_boot ({{{class},{}}})",
-                    erly_dialect::Dialect::Erlang.term(&reason),
-                );
-                if let Some(t) = seed_task.take() {
-                    t.abort();
-                }
-                shutdown_dist(runtime, &hooks.node);
-                return Ok(EXIT_EXCEPTION);
-            }
-            Err(err) => {
-                if let Some(t) = seed_task.take() {
-                    t.abort();
-                }
-                shutdown_dist(runtime, &hooks.node);
-                return Err(DaemonError::load(err.to_string()));
-            }
+    let seeds: Vec<NodeName> = config
+        .cluster
+        .seed_nodes
+        .iter()
+        .map(|name| {
+            NodeName::parse(name)
+                .map_err(|e| DaemonError::usage(format!("invalid cluster seed node {name:?}: {e}")))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    if config.node.is_none() {
+        if std::env::var("RELEASE_DISTRIBUTION").as_deref() == Ok("none") {
+            daemon_enote!("note: RELEASE_DISTRIBUTION=none -- running non-distributed");
+        } else {
+            daemon_enote!("note: no node name configured; running non-distributed");
         }
     }
 
@@ -566,19 +436,12 @@ fn run_core_node_inner(
     // Boot lasts until then, kernel's `erl_signal_server` included.
     let boot_code_server = vm.code_server();
     let node_hooks = Arc::clone(&hooks.node);
-    let distributed = config.node.is_some();
     let readiness = tokio_handle.spawn(async move {
         while !boot_code_server.boot_started() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        // Kernel's `net_sup` starts the `net_kernel` that binds and registers the node. A
-        // boot whose kernel started none brings the node up natively, so it is reachable.
-        if distributed
-            && node_hooks.node().is_none()
-            && let Err(error) = node_hooks.start_unattached_boot_node().await
-        {
-            daemon_enote!("dreamvm daemon: distribution did not start: {error}");
-        }
+        // Kernel's `net_sup` starts the `net_kernel` that binds and registers the node, or,
+        // for a boot whose kernel started none, `dreamvm_boot` starts the bare one.
         let node = node_hooks.node().filter(|_| !seeds.is_empty());
         if let Some(node) = &node {
             daemon_note!(
