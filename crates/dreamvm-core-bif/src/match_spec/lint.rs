@@ -399,7 +399,11 @@ impl Linter {
             }
             "and" | "or" => {
                 if arity < 2 {
-                    wrong_count(self, name, "without arguments");
+                    self.term_error(
+                        &format!("Special form '{name}' called without arguments in "),
+                        t,
+                        ".",
+                    );
                 } else {
                     self.array(&elems[1..]);
                 }

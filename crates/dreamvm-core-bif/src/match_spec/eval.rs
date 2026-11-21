@@ -248,6 +248,10 @@ impl Run<'_> {
         self.catch = true;
         let body = clause.body.proper_items().unwrap_or(&[]);
         for (i, expr) in body.iter().enumerate() {
+            // A trace body discards each action's value, and these two only build one.
+            if self.dialect == Dialect::Trace && is_form(expr, &["process_dump", "current_stacktrace"]) {
+                continue;
+            }
             let value = self.eval(expr)?;
             if self.dialect == Dialect::Table && i + 1 == body.len() {
                 self.ret = value;
@@ -424,9 +428,18 @@ impl Run<'_> {
             "caller" | "caller_line" => Ok(Term::atom("undefined")),
             "process_dump" => Err(Stop::Unsupported("{process_dump}")),
             "current_stacktrace" => Err(Stop::Unsupported("{current_stacktrace}")),
-            "enable_trace" | "disable_trace" | "trace" => {
-                Err(Stop::Unsupported("the trace flag operations"))
+            // `matchEnableTrace` and friends: an unknown flag is `FAIL_TERM`, the
+            // atom `'EXIT'`, before any process is looked up or changed.
+            "enable_trace" | "disable_trace" => {
+                let values = self.eval_reversed(args)?;
+                let flag = values.last().and_then(Term::as_atom).unwrap_or_default();
+                if TRACE_FLAGS.contains(&flag) {
+                    Err(Stop::Unsupported("changing trace flags from a match spec"))
+                } else {
+                    Ok(Term::atom("EXIT"))
+                }
             }
+            "trace" => Err(Stop::Unsupported("changing trace flags from a match spec")),
             _ => {
                 let values = self.eval_reversed(args)?;
                 let result = self.bif(name, &values);
@@ -518,7 +531,8 @@ impl Run<'_> {
             ("size", [x]) => match x {
                 Term::Tuple(elems) => Ok(Term::small(elems.len() as i64)),
                 Term::Binary(b) => Ok(Term::small(b.len() as i64)),
-                Term::Bits(_, bits) => Ok(Term::small(bits.div_ceil(8) as i64)),
+                // Whole bytes only, unlike `byte_size/1`.
+                Term::Bits(_, bits) => Ok(Term::small((bits / 8) as i64)),
                 _ => Err(Bad::Error),
             },
             ("byte_size", [x]) => match x {
@@ -633,6 +647,37 @@ impl Run<'_> {
     }
 }
 
+/// The flags `erts_trace_flag2bit` in `erl_bif_trace.c` knows.
+const TRACE_FLAGS: &[&str] = &[
+    "timestamp",
+    "strict_monotonic_timestamp",
+    "monotonic_timestamp",
+    "all",
+    "send",
+    "receive",
+    "set_on_spawn",
+    "procs",
+    "set_on_first_spawn",
+    "set_on_link",
+    "set_on_first_link",
+    "running",
+    "exiting",
+    "garbage_collection",
+    "call",
+    "arity",
+    "return_to",
+    "silent",
+    "scheduler_id",
+    "running_ports",
+    "running_procs",
+    "ports",
+];
+
+/// Whether `t` is a `{Name, ...}` special form with one of `names`.
+fn is_form(t: &Term, names: &[&str]) -> bool {
+    matches!(t, Term::Tuple(e) if e.first().and_then(Term::as_atom).is_some_and(|n| names.contains(&n)))
+}
+
 fn is_opaque(t: &Term, kind: OpaqueKind) -> bool {
     matches!(t, Term::Opaque(o) if o.kind == kind)
 }
@@ -719,6 +764,9 @@ const MAX_SHIFT_BITS: u64 = 1 << 26;
 
 /// `bsl` and `bsr`: a negative shift goes the other way.
 fn shift_int(left: bool, a: &BigInt, shift: &BigInt) -> Call {
+    if a.is_zero() {
+        return Ok(Term::Int(BigInt::zero()));
+    }
     let Some(mut n) = shift.to_i64() else {
         // Too large for a shift: a right shift of any size leaves only the sign.
         let right = shift.is_negative() == left;
@@ -761,33 +809,25 @@ fn binary_part(bin: &Term, start: &Term, len: &Term) -> Call {
     Ok(Term::Binary(bytes[from as usize..end].to_vec()))
 }
 
-/// `seq_trace_info/1` as the fake `set_seq_token` of a test run answers: the value
-/// of one item of the calling process's token.
+/// `{set_seq_token, Item, _}` under `DCOMP_FAKE_DESTRUCTIVE`: `seq_trace_fake`
+/// returns `erl_seq_trace_info(Item)` whole. It means to unwrap the `{Item, Value}`
+/// pair, but compares the tuple's header word with 2, which never holds.
 fn seq_trace_info(token: Option<&SeqToken>, item: &Term) -> Call {
     let name = item.as_atom().ok_or(Bad::Error)?;
-    const FLAGS: [&str; 6] = [
-        "send",
-        "receive",
-        "print",
-        "timestamp",
-        "monotonic_timestamp",
-        "strict_monotonic_timestamp",
-    ];
+    let pair = |value: Term| Ok(Term::Tuple(vec![item.clone(), value]));
     let Some(token) = token else {
         return match name {
             "send" | "spawn" | "receive" | "print" | "timestamp" | "monotonic_timestamp"
-            | "strict_monotonic_timestamp" => Ok(Term::boolean(false)),
+            | "strict_monotonic_timestamp" => pair(Term::boolean(false)),
             "label" | "serial" => Ok(Term::Nil),
             _ => Err(Bad::Error),
         };
     };
-    if FLAGS.contains(&name) {
-        Ok(Term::boolean(token.flags.contains(&name)))
-    } else if name == "label" {
-        Ok(token.label.clone())
-    } else if name == "serial" {
-        Ok(Term::Tuple(vec![token.last_count.clone(), token.serial.clone()]))
-    } else {
-        Err(Bad::Error)
+    match name {
+        "send" | "receive" | "print" | "timestamp" | "monotonic_timestamp"
+        | "strict_monotonic_timestamp" => pair(Term::boolean(token.flags.contains(&name))),
+        "label" => pair(token.label.clone()),
+        "serial" => pair(Term::Tuple(vec![token.last_count.clone(), token.serial.clone()])),
+        _ => Err(Bad::Error),
     }
 }

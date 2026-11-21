@@ -65,6 +65,8 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     "dream_error_info_probe",
     // Runtime match-spec nesting and validation differential, invoked as main([]).
     "ets_match_spec_nesting_probe",
+    // erlang:match_spec_test/3 lint and run differential, invoked as main([]).
+    "match_spec_test_probe",
     // Populated ETS match-spec And/Or evaluator consumer. Source:
     // sources/f52_match_spec_and_or.erl.
     "f52_match_spec_and_or",
