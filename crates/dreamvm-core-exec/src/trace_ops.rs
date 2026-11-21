@@ -2141,20 +2141,26 @@ fn eval_trace_pattern(
     }
     let call_trace = call_trace || !call_count;
     // OTP checks the option list, then the match specification, then the MFA
-    // (`erts_internal_trace_pattern`, erl_bif_trace.c).
+    // (`erts_internal_trace_pattern`, erl_bif_trace.c). `[]` means `true`, and a
+    // match specification may come with `call_count` only beside a call trace.
     let count_op = if call_count {
         match ms_w.as_atom().and_then(|id| atoms.resolve(id)).as_deref() {
             Some("true") => Some(CallCountOp::Start),
             Some("false") => Some(CallCountOp::Stop),
             Some("restart") => Some(CallCountOp::Restart),
             Some("pause") => Some(CallCountOp::Pause),
+            _ if ms_w == RawWord::nil() || call_trace => Some(CallCountOp::Start),
             _ => {
+                let valid = env
+                    .heap
+                    .with_heap_mut(|h| CompiledTraceMatchSpec::compile_from_heap(h, atoms, ms_w))
+                    .is_some_and(|(spec, _)| spec.is_ok());
                 return Err(raise_bif_cause(
                     env,
                     pc,
                     reds,
                     RawWord::atom(ATOM_BADARG),
-                    Some("call_count"),
+                    Some(if valid { "call_count" } else { "match_spec" }),
                 ));
             }
         }
@@ -2165,7 +2171,7 @@ fn eval_trace_pattern(
     let spec_opt: Option<Arc<CompiledTraceMatchSpec>> =
         if !call_trace || ms_w == RawWord::atom(ATOM_FALSE) {
             None
-        } else if ms_w == RawWord::atom(ATOM_TRUE) {
+        } else if ms_w == RawWord::atom(ATOM_TRUE) || ms_w == RawWord::nil() {
             Some(Arc::new(CompiledTraceMatchSpec::compile_all_true()))
         } else if ms_w.as_atom().and_then(|id| atoms.resolve(id)).as_deref() == Some("restart")
             || ms_w.as_atom().and_then(|id| atoms.resolve(id)).as_deref() == Some("pause")
