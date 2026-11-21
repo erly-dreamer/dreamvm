@@ -9494,6 +9494,9 @@ impl SimCluster {
                     let staged = self.mutate_code_server(|cs| {
                         cs.stage_on_load(code_mod, RawWord::nil()).is_ok()
                     });
+                    if staged {
+                        self.code_server.set_deferred_on_load(mod_atom, true);
+                    }
                     if staged && let Some(caller) = caller {
                         self.code_server.record_code_op_outcome(
                             caller,
@@ -9555,6 +9558,7 @@ impl SimCluster {
                     caller,
                     keep,
                 } => {
+                    self.code_server.set_deferred_on_load(module, false);
                     let committed =
                         keep && self.mutate_code_server(|cs| cs.commit_on_load(module).is_ok());
                     if !committed {
@@ -11033,6 +11037,7 @@ fn pool_service_code_traps(
                     .stage_on_load(code_mod, RawWord::nil())
                     .is_ok()
                 {
+                    working_cs.set_deferred_on_load(mod_atom, true);
                     cs_mutated = true;
                     if let Some(caller) = caller {
                         working_cs.record_code_op_outcome(
@@ -11108,6 +11113,7 @@ fn pool_service_code_traps(
                 keep,
             } => {
                 let cs_mut = Arc::make_mut(&mut working_cs);
+                cs_mut.set_deferred_on_load(module, false);
                 let committed = keep && cs_mut.commit_on_load(module).is_ok();
                 if !committed {
                     cs_mut.abort_on_load(module);

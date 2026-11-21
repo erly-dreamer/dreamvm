@@ -2195,6 +2195,9 @@ pub struct CodeServerShared {
     autoload_handed_off: core::sync::atomic::AtomicBool,
     /// Set by [`CodeServer::keep_autoload`].
     autoload_kept: core::sync::atomic::AtomicBool,
+    /// Modules whose `finish_loading/1` image waits for its caller's `on_load`, across
+    /// every scheduler's code view.
+    deferred_on_loads: std::sync::RwLock<std::collections::HashSet<u32>>,
     /// Set once OTP's `code_server` has fetched init's loaded modules.
     code_server_started: core::sync::atomic::AtomicBool,
     /// Lambda tables of purged generations, by module id. They grow with each purge of a
@@ -2438,6 +2441,7 @@ impl CodeServer {
                 autoload_paths: std::sync::RwLock::new(HashMap::new()),
                 autoload_handed_off: core::sync::atomic::AtomicBool::new(false),
                 autoload_kept: core::sync::atomic::AtomicBool::new(false),
+                deferred_on_loads: std::sync::RwLock::new(std::collections::HashSet::new()),
                 code_server_started: core::sync::atomic::AtomicBool::new(false),
                 retired_lambdas: std::sync::RwLock::new(HashMap::new()),
                 failed_autoloads: std::sync::RwLock::new(std::collections::HashSet::new()),
@@ -3197,6 +3201,30 @@ impl CodeServer {
         self.slots
             .get(&name_atom)
             .and_then(|s| s.old.as_ref().map(|(_, m)| m))
+    }
+
+    /// Records (`true`) or clears (`false`) a `finish_loading/1` image of `name_atom` that
+    /// waits for its caller's `on_load`.
+    pub fn set_deferred_on_load(&self, name_atom: u32, pending: bool) {
+        let mut set = self
+            .shared
+            .deferred_on_loads
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        if pending {
+            set.insert(name_atom);
+        } else {
+            set.remove(&name_atom);
+        }
+    }
+
+    /// Whether [`Self::set_deferred_on_load`] records `name_atom`, whichever code view asks.
+    pub fn has_deferred_on_load(&self, name_atom: u32) -> bool {
+        self.shared
+            .deferred_on_loads
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&name_atom)
     }
 
     /// The generation id and `on_load` entry of `name_atom`'s pending image.

@@ -256,7 +256,11 @@ pub fn is_ext_call_native_bif(
 fn is_code_api_without_code_server(fname: &str, arity: u8) -> bool {
     matches!(
         (fname, arity),
-        ("ensure_loaded", 1) | ("priv_dir", 1) | ("lib_dir", 0 | 1) | ("root_dir", 0)
+        ("ensure_loaded", 1)
+            | ("load_binary", 3)
+            | ("priv_dir", 1)
+            | ("lib_dir", 0 | 1)
+            | ("root_dir", 0)
     )
 }
 
@@ -4642,7 +4646,24 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                         .map(Some);
                     }
                 };
-                if cs.take_code_op_outcome(env.self_pid.0).is_none() {
+                let outcome = cs.take_code_op_outcome(env.self_pid.0);
+                // This scheduler's code view can lag the commit: yield until it has it.
+                if let Some(done) = outcome
+                    && cs.has_pending_on_load(mod_a)
+                {
+                    cs.record_code_op_outcome(env.self_pid.0, done);
+                    *env.pc = pc as u32;
+                    *env.reductions_left = 0;
+                    *reds = 0;
+                    return Err(TurnOutcome::YIELD);
+                }
+                if outcome.is_none() {
+                    if cs.pending_on_load_entry(mod_a).is_none() && cs.has_deferred_on_load(mod_a) {
+                        *env.pc = pc as u32;
+                        *env.reductions_left = 0;
+                        *reds = 0;
+                        return Err(TurnOutcome::YIELD);
+                    }
                     if cs.pending_on_load_entry(mod_a).is_none() {
                         return raise_beam_error(
                             env,
@@ -4687,6 +4708,15 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                         Some((mod_id, cs.get_by_id(mod_id)?, entry_pc))
                     });
                 let Some((mod_id, module, entry_pc)) = entry else {
+                    // This scheduler's code view can lag the staging: yield until it has it.
+                    if let (Some(mod_a), Some(cs)) = (env.regs[0].as_atom(), env.code_server)
+                        && cs.has_deferred_on_load(mod_a)
+                    {
+                        *env.pc = pc as u32;
+                        *env.reductions_left = 0;
+                        *reds = 0;
+                        return Err(TurnOutcome::YIELD);
+                    }
                     return raise_beam_error(
                         env,
                         pc,
@@ -9875,6 +9905,7 @@ fn is_host_boot_bif_name(mname: &str, fname: &str, arity: u8) -> bool {
             | ("net_kernel", "dflag_unicode_io", 1)
             | ("io", "printable_range", 0)
             | ("code", "ensure_loaded", 1)
+            | ("code", "load_binary", 3)
             | ("code", "root_dir" | "lib_dir", 0)
             | ("code", "lib_dir" | "priv_dir", 1)
             | ("code", "get_debug_info", 1)
@@ -10979,6 +11010,11 @@ fn try_eval_host_boot_bif(
                 env,
                 &[RawWord::atom(ATOM_ERROR), reason],
             )))
+        }
+        // `code:load_binary(Mod, File, Bin)` as `erlang:load_module(Mod, Bin)`.
+        ("code", "load_binary", 3) => {
+            env.regs[1] = env.regs[2];
+            Some(eval_load_binary_bif(env, pc, reds))
         }
         ("code", "root_dir" | "lib_dir", 0) => {
             let root = cs
