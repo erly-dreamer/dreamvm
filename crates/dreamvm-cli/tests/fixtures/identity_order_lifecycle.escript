@@ -39,6 +39,7 @@ main(_) ->
         TDeleteP = new_ordered_set(P, E),
         TDeleteE = new_ordered_set(P, E),
         TCache = new_ordered_set(P, E),
+        TChunk = new_ordered_set(P, E),
         TCounterCache = ets:new(identity_counter_cache, [ordered_set]),
         true = ets:insert(TCounterCache, [{P, 0}, {E, 0}]),
         Mnesia = new_mnesia_tables(P, E),
@@ -58,6 +59,7 @@ main(_) ->
              ordered_set_state(T, P, E),
              ordered_set_mutations(TUpdateP, TUpdateE,
                                    TDeleteP, TDeleteE, P, E),
+             ordered_chunk_stack(TChunk, P, E),
              global_registry_state(main, Registry, P, E),
              global_registry_mutations(Registry, P, E),
              mnesia_state(maps:get(main, Mnesia), P, E),
@@ -439,6 +441,48 @@ check_ordered_update_cache(T, Counter, P, E) ->
     true = ets:delete(T),
     true = ets:delete(Counter),
     ok.
+
+%% A chunked select, match_object or select_reverse leaves the static stack on
+%% the path to the object after the one its walk stopped at, and a continuation
+%% resumes from that stack while its top holds the continuation key
+%% (traverse_forward, traverse_backwards, find_next and find_prev in
+%% erl_db_tree.c). The table was built while E ordered before P, so E is the
+%% root P's left child, and with P now ordered first next/prev of E and a
+%% continuation after E answer from the stack. OTP's reverse continuations
+%% cycle under the flipped order, so the walks take a bounded number of chunks.
+ordered_chunk_stack(T, P, E) ->
+    MS = [{'_', [], ['$_']}],
+    K = fun(Key) -> project_key(Key, P, E) end,
+    First = K(ets:first(T)),
+    {Fwd, CFwd} = chunk(ets:select(T, MS, 1), P, E),
+    FwdPrevE = K(ets:prev(T, E)),
+    FwdNextP = K(ets:next(T, P)),
+    FwdRest = continue_chunks(CFwd, 2, P, E),
+    {Again, CAgain} = chunk(ets:select(T, MS, 1), P, E),
+    AgainPrevP = K(ets:prev(T, P)),
+    AgainRest = continue_chunks(CAgain, 3, P, E),
+    Last = K(ets:last(T)),
+    {Rev, CRev} = chunk(ets:select_reverse(T, MS, 1), P, E),
+    RevNextE = K(ets:next(T, E)),
+    RevRest = continue_chunks(CRev, 3, P, E),
+    FirstAgain = K(ets:first(T)),
+    {Match, _} = chunk(ets:match_object(T, '_', 1), P, E),
+    MatchPrevE = K(ets:prev(T, E)),
+    {First, Fwd, FwdPrevE, FwdNextP, FwdRest,
+     Again, AgainPrevP, AgainRest,
+     Last, Rev, RevNextE, RevRest,
+     FirstAgain, Match, MatchPrevE}.
+
+chunk('$end_of_table', _P, _E) ->
+    {end_of_table, '$end_of_table'};
+chunk({Rows, Cont}, P, E) ->
+    {{project_rows(Rows, P, E), Cont =/= '$end_of_table'}, Cont}.
+
+continue_chunks(_Cont, 0, _P, _E) ->
+    [];
+continue_chunks(Cont, N, P, E) ->
+    {Page, Next} = chunk(ets:select(Cont), P, E),
+    [Page | continue_chunks(Next, N - 1, P, E)].
 
 ordered_set_mutations(TUpdateP, TUpdateE, TDeleteP, TDeleteE, P, E) ->
     UpdateP = ets:update_element(TUpdateP, P, {2, internal_updated}),

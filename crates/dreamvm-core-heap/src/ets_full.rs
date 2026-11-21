@@ -1565,9 +1565,9 @@ struct OrderedSetStore {
     /// Objects in key order; index `i` is the tree node of in-order rank `i`.
     entries: Vec<OrderedEntry, OriginAlloc<Ets>>,
     shape: AvlShape,
-    /// `static_stack`: the path the last `first`, `last`, `next` or `prev` left
-    /// behind, cleared by every change to the tree. A reader that finds it busy
-    /// uses a stack of its own (`get_any_stack`).
+    /// `static_stack`: the path the last `first`, `last`, `next`, `prev` or
+    /// select pass left behind, cleared by every change to the tree. A reader
+    /// that finds it busy uses a stack of its own (`get_any_stack`).
     static_stack: Mutex<Vec<StackEntry>>,
 }
 
@@ -2958,20 +2958,22 @@ impl EtsTable {
         Ok(self.select_in_heap(heap, &ms, &host))
     }
 
-    /// One pass of `erl_db_tree.c`'s select over an ordered table, from the
-    /// object after key `after` (the table's first or last object when `None`),
-    /// forward or `backward`, appending each match to `found` in visit order. A
-    /// visited key beyond `end_condition` (a partly bound key) stops the pass,
-    /// as `doit_select` does, and with a `chunk` so does `got` reaching it
-    /// (`doit_select_chunk`). The pass visits at most `budget` objects, OTP's
-    /// `max` before a select traps.
+    /// One pass of `erl_db_tree.c`'s select over an ordered table (`traverse_forward`
+    /// or, `backward`, `traverse_backwards`) from `from`, appending each match to
+    /// `found` in visit order. A visited key beyond `end_condition` (a partly
+    /// bound key) stops the pass, as `doit_select` does, and with a `chunk` so
+    /// does `got` reaching it (`doit_select_chunk`). The pass visits at most
+    /// `budget` objects, OTP's `max` before a select traps. It walks on the
+    /// table's static stack when that is free, which it leaves on the path to the
+    /// object after the last one visited, or empty past the end, as OTP's
+    /// traversal does.
     #[allow(clippy::too_many_arguments)]
     pub fn ordered_select_walk(
         &self,
         heap: &mut HeapMut<'_>,
         ms: &CompiledMatchSpec,
         host: &dyn Host,
-        after: Option<RawWord>,
+        from: WalkFrom,
         backward: bool,
         end_condition: Option<RawWord>,
         chunk: usize,
@@ -2984,25 +2986,41 @@ impl EtsTable {
         };
         let atoms = self.atoms.as_deref();
         let guard = store.read().unwrap();
-        let len = guard.entries.len() as isize;
-        let step: isize = if backward { -1 } else { 1 };
-        let mut idx = match after {
-            None if backward => len - 1,
-            None => 0,
-            Some(key) => match guard.search_key(&*heap, key, atoms) {
-                Ok(i) => i as isize + step,
-                Err(ins) if backward => ins as isize - 1,
-                Err(ins) => ins as isize,
-            },
+        let mut own_stack = Vec::new();
+        let mut static_stack = guard.static_stack.try_lock();
+        let stack = match &mut static_stack {
+            Ok(stack) => &mut **stack,
+            Err(_) => &mut own_stack,
+        };
+        let forward = !backward;
+        let mut next = match from {
+            WalkFrom::End => guard.shape.spine(forward, stack),
+            WalkFrom::After(key) => guard.with_key_cmp(&*heap, key, atoms, |cmp| {
+                guard.shape.neighbour(stack, forward, cmp)
+            }),
+            WalkFrom::PartlyBound(pb) => {
+                // `find_prev_from_pb_key` (forward) or `find_next_from_pb_key`
+                // leaves the stack on the object the pass starts after.
+                let before = atoms.and_then(|atoms| {
+                    guard.shape.partly_bound_neighbour(stack, forward, |rank| {
+                        let entry = &guard.entries[rank];
+                        cmp_partly_bound(&*heap, pb, &entry.row, entry.key_word, atoms)
+                    })
+                });
+                match before {
+                    Some(_) => guard.shape.step(stack, forward),
+                    None => guard.shape.spine(forward, stack),
+                }
+            }
         };
         let mut scan = ScanState::new();
         let mut last = None;
         let mut visits = 0;
         let mut exhausted = false;
-        while (0..len).contains(&idx) {
-            let entry = &guard.entries[idx as usize];
-            last = Some(idx as usize);
-            idx += step;
+        while let Some(rank) = next {
+            let entry = &guard.entries[rank];
+            last = Some(rank);
+            next = guard.shape.step(stack, forward);
             if let (Some(end), Some(atoms)) = (end_condition, atoms) {
                 let c = cmp_partly_bound(&*heap, end, &entry.row, entry.key_word, atoms);
                 if c == if backward {
@@ -3031,34 +3049,6 @@ impl EtsTable {
             entry.row.copy_to_heap(heap, entry.key_word)
         });
         Ok(OrderedWalk { last, exhausted })
-    }
-
-    /// The key just outside the range partly bound key `pb` can match in an
-    /// ordered table: the largest key below it (`below`, `find_prev_from_pb_key`)
-    /// or the smallest key above it (`find_next_from_pb_key`).
-    pub fn ordered_pb_neighbor(
-        &self,
-        heap: &mut HeapMut<'_>,
-        pb: RawWord,
-        below: bool,
-    ) -> Option<RawWord> {
-        let EtsStorage::OrderedSet(store) = &self.storage else {
-            return None;
-        };
-        let atoms = self.atoms.as_deref()?;
-        let guard = store.read().unwrap();
-        let entry = if below {
-            let n = guard.entries.partition_point(|e| {
-                cmp_partly_bound(&*heap, pb, &e.row, e.key_word, atoms) == Ordering::Greater
-            });
-            n.checked_sub(1).and_then(|i| guard.entries.get(i))
-        } else {
-            let n = guard.entries.partition_point(|e| {
-                cmp_partly_bound(&*heap, pb, &e.row, e.key_word, atoms) != Ordering::Less
-            });
-            guard.entries.get(n)
-        }?;
-        Some(entry.row.copy_to_heap(heap, entry.key_word))
     }
 
     /// Matches the object of an ordered table whose key is `key`, if any.
@@ -3564,6 +3554,20 @@ fn can_match_step<'a, S: TermSource<'a>>(
             (c == toward, c != Ordering::Equal)
         }
     }
+}
+
+/// Where one `EtsTable::ordered_select_walk` pass starts.
+#[derive(Clone, Copy)]
+pub enum WalkFrom {
+    /// The table's first object, or its last walking backward.
+    End,
+    /// The object after this key (`find_next` or `find_prev`), continuing from
+    /// the static stack while its top holds the key.
+    After(RawWord),
+    /// The object after the last key ordered before this partly bound key, or
+    /// walking backward the one before the first key ordered after it, from the
+    /// table's first or last object when there is no such key.
+    PartlyBound(RawWord),
 }
 
 /// The end of one `EtsTable::ordered_select_walk` pass.

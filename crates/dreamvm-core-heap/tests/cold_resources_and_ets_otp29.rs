@@ -14,7 +14,7 @@ use dreamvm_core_heap::cold_resources::{
     read_cold_handle, read_cold_handle_in_heap,
 };
 use dreamvm_core_heap::compare::{beam_cmp_with_atom_table, beam_eq_exact, beam_eq_exact_in_heap};
-use dreamvm_core_heap::ets_full::{CounterOp, EtsTable, EtsTableType, hash_term_exact};
+use dreamvm_core_heap::ets_full::{CounterOp, EtsTable, EtsTableType, WalkFrom, hash_term_exact};
 use dreamvm_core_heap::flatmap::alloc_flatmap_pairs_raw;
 use dreamvm_core_heap::hamt::map_put_raw;
 use dreamvm_core_heap::match_spec::{CompiledMatchSpec, LocalProcess};
@@ -1465,7 +1465,7 @@ fn ordered_page(
             heap,
             ms,
             &NO_PROCESS,
-            after,
+            after.map_or(WalkFrom::End, WalkFrom::After),
             false,
             None,
             2,

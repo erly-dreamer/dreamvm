@@ -403,7 +403,12 @@ implementer, and include the audit question, mechanism, mitigation, and test.
   Internal row succeeds; updating External returns `false`. Deleting Internal
   removes it. Deleting External returns `true`, as `ets:delete/2` ordinarily
   does, but leaves its row in the table because the changed comparison cannot
-  route to it. A full stop restores the preactivation behavior.
+  route to it. A chunked select of one object leaves the table's traversal
+  cursor on the object after the one it returned, so after a forward chunk
+  `prev(External)` reaches Internal, a continuation after External reaches
+  Internal only once `prev(Internal)` has moved the cursor back onto External,
+  and reverse continuations alternate between the two keys indefinitely. A
+  full stop restores the preactivation behavior.
 - **Exact `global` observations:** `global` is the relevant OTP registry here,
   because its public name type is an arbitrary Erlang term. Its `global_names`
   table is an ETS `set`, not an ordered collection, and

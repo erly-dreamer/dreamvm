@@ -350,17 +350,18 @@ impl AvlShape {
         })
     }
 
-    /// `db_first_tree` (`leftmost`) or `db_last_tree`: the path to the end,
-    /// which becomes the static stack.
-    pub(crate) fn spine(&self, leftmost: bool, stack: &mut Vec<StackEntry>) {
+    /// `db_first_tree` (`leftmost`) or `db_last_tree`: the rank at the end, with
+    /// `stack` left on the path to it.
+    pub(crate) fn spine(&self, leftmost: bool, stack: &mut Vec<StackEntry>) -> Option<usize> {
         stack.clear();
-        let Some(root) = self.root else { return };
+        let root = self.root?;
         let mut at = (root, self.size(self.node(root).left));
         stack.push(at);
         while let Some(next) = self.rank_of_child(at, leftmost) {
             at = next;
             stack.push(at);
         }
+        Some(at.1)
     }
 
     /// `find_next` (`forward`) or `find_prev`: the neighbour of `key` in tree
@@ -400,6 +401,13 @@ impl AvlShape {
                 }
             }
         }
+        self.step(stack, forward)
+    }
+
+    /// The tail of `find_next` (`forward`) or `find_prev`: the neighbour of the
+    /// node on top of `stack` in tree order, leaving `stack` on its path (empty
+    /// past the end).
+    pub(crate) fn step(&self, stack: &mut Vec<StackEntry>, forward: bool) -> Option<usize> {
         let top = *stack.last()?;
         if let Some(mut at) = self.rank_of_child(top, !forward) {
             stack.push(at);
@@ -414,6 +422,49 @@ impl AvlShape {
             let &(n, rank) = stack.last()?;
             if self.child(n, !forward) != Some(popped) {
                 return Some(rank);
+            }
+        }
+    }
+
+    /// `find_prev_from_pb_key` (`below`) or `find_next_from_pb_key`: the last
+    /// node ordered before a partly bound key, or the first after it, with
+    /// `stack` left on its path (empty when there is none). `cmp(rank)` orders
+    /// the partly bound key against the object at `rank` (`cmp_partly_bound`).
+    pub(crate) fn partly_bound_neighbour(
+        &self,
+        stack: &mut Vec<StackEntry>,
+        below: bool,
+        mut cmp: impl FnMut(usize) -> Ordering,
+    ) -> Option<usize> {
+        stack.clear();
+        // The node is on the wanted side when it orders before (`below`) or
+        // after the key; the search then looks past it, away from the key.
+        let wanted = if below {
+            Ordering::Greater
+        } else {
+            Ordering::Less
+        };
+        let mut candidate = 0;
+        let root = self.root?;
+        let mut at = (root, self.size(self.node(root).left));
+        loop {
+            stack.push(at);
+            if cmp(at.1) == wanted {
+                match self.rank_of_child(at, !below) {
+                    Some(next) => {
+                        candidate = stack.len();
+                        at = next;
+                    }
+                    None => return Some(at.1),
+                }
+            } else {
+                match self.rank_of_child(at, below) {
+                    Some(next) => at = next,
+                    None => {
+                        stack.truncate(candidate);
+                        return stack.last().map(|&(_, rank)| rank);
+                    }
+                }
             }
         }
     }
@@ -464,6 +515,20 @@ mod tests {
         for rank in 0..keys.len() {
             let prev = shape.neighbour(&mut stack, false, |r| keys[rank].cmp(&keys[r]));
             assert_eq!(prev, rank.checked_sub(1));
+        }
+        // A partly bound search for a value between keys stops beside it, and
+        // stepping from there walks on from the neighbour it found.
+        for x in (0..1000).step_by(7) {
+            let below = keys.partition_point(|&k| k < x);
+            let above = keys.partition_point(|&k| k <= x);
+            let found = shape.partly_bound_neighbour(&mut stack, true, |r| x.cmp(&keys[r]));
+            assert_eq!(found, below.checked_sub(1));
+            if found.is_some() {
+                let next = shape.step(&mut stack, true);
+                assert_eq!(next, (below < keys.len()).then_some(below));
+            }
+            let found = shape.partly_bound_neighbour(&mut stack, false, |r| x.cmp(&keys[r]));
+            assert_eq!(found, (above < keys.len()).then_some(above));
         }
     }
 

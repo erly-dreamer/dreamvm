@@ -19,8 +19,8 @@ use dreamvm_core_heap::cold_resources::{
 use dreamvm_core_heap::compare::beam_eq_exact_in_heap;
 use dreamvm_core_heap::ets::ETS_TID_REF_FLAG;
 use dreamvm_core_heap::ets_full::{
-    CounterOp, DetachedRow, EtsTable, EtsTableType, cmp_partly_bound, is_ms_wildcard, ms_has_map,
-    ms_is_fully_bound, partly_bound_can_match, term_eq_exact_cross,
+    CounterOp, DetachedRow, EtsTable, EtsTableType, WalkFrom, cmp_partly_bound, is_ms_wildcard,
+    ms_has_map, ms_is_fully_bound, partly_bound_can_match, term_eq_exact_cross,
 };
 use dreamvm_core_heap::match_spec::{CompiledMatchSpec, LocalProcess};
 use dreamvm_core_heap::origin_alloc::{AllocCategory, Ets};
@@ -2558,7 +2558,7 @@ impl CoreEtsRegistry {
         let bounds = ordered_key_bounds(heap, atoms, heads, keypos);
         let mut found = Vec::new();
         let mut got = 0usize;
-        let (after, end) = match bounds {
+        let (from, end) = match bounds {
             KeyBounds::Impossible => return Ok(eot),
             KeyBounds::Bound(key) => {
                 table
@@ -2570,21 +2570,17 @@ impl CoreEtsRegistry {
                 let list = list_from_slice(heap, &found);
                 return Ok(heap.alloc_tuple2(list, eot));
             }
-            KeyBounds::Partly { least, most } if reverse => (
-                table.table.ordered_pb_neighbor(heap, most, false),
-                Some(least),
-            ),
-            KeyBounds::Partly { least, most } => (
-                table.table.ordered_pb_neighbor(heap, least, true),
-                Some(most),
-            ),
-            KeyBounds::Unbound => (None, None),
+            KeyBounds::Partly { least, most } if reverse => {
+                (WalkFrom::PartlyBound(most), Some(least))
+            }
+            KeyBounds::Partly { least, most } => (WalkFrom::PartlyBound(least), Some(most)),
+            KeyBounds::Unbound => (WalkFrom::End, None),
         };
         let walk = table.table.ordered_select_walk(
             heap,
             &ms,
             &host,
-            after,
+            from,
             reverse,
             end,
             chunk,
@@ -2657,7 +2653,7 @@ impl CoreEtsRegistry {
                 heap,
                 ms,
                 host,
-                Some(last_key),
+                WalkFrom::After(last_key),
                 backward,
                 None,
                 chunk,
