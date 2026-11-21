@@ -1399,7 +1399,7 @@ pub struct SchedulerShardDir {
     control: Mutex<Vec<crate::trace_registry::ShardControl>>,
     /// Processes `process_flag(scheduler, N)` moves here. Posting one raises
     /// `has_spawns`, as control work does.
-    immigrants: Mutex<Vec<Box<crate::Actor>>>,
+    immigrants: Mutex<Vec<crate::Actor>>,
     pub doorbell: SchedulerDoorbell,
     /// Counters `erlang:statistics/1` reads; only this shard's scheduler writes them.
     pub stats: ShardStatistics,
@@ -1875,7 +1875,7 @@ impl SchedulerShardDir {
 
     /// Hands `immigrant`, a runnable process `process_flag(scheduler, N)` moves
     /// here between its turns, to this scheduler and wakes it.
-    pub fn post_immigrant(&self, immigrant: Box<crate::Actor>) {
+    pub fn post_immigrant(&self, immigrant: crate::Actor) {
         self.immigrants
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1885,7 +1885,7 @@ impl SchedulerShardDir {
     }
 
     /// The processes moved here since the last call, in the order they came.
-    pub fn take_immigrants(&self) -> Vec<Box<crate::Actor>> {
+    pub fn take_immigrants(&self) -> Vec<crate::Actor> {
         core::mem::take(&mut *self.immigrants.lock().unwrap_or_else(|e| e.into_inner()))
     }
 

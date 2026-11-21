@@ -7935,7 +7935,7 @@ impl SchedulerShard {
         if let Some(generation) = self.guests.remove(&slot_idx) {
             self.dir.shards[self.sched_id as usize].release_guest_slot(slot_idx, generation);
         }
-        self.dir.shards[dest as usize].post_immigrant(Box::new(actor));
+        self.dir.shards[dest as usize].post_immigrant(actor);
     }
 
     /// Takes in a process [`Self::emigrate`] moved here: at its pid's own index
@@ -7987,7 +7987,7 @@ impl SchedulerShard {
             }
         }
         for actor in shard_dir.take_immigrants() {
-            self.adopt_immigrant(*actor);
+            self.adopt_immigrant(actor);
         }
         if self.drain_spawns.is_empty() {
             return;
