@@ -9,12 +9,14 @@
 //!
 //! `dreamvm:spawn_native/2,3` is Erlang code in the [`DREAMVM_MODULE_BEAM`](crate::DREAMVM_MODULE_BEAM)
 //! support module (`sources/dreamvm.erl`). It calls the internal
-//! `'__dreamvm_host':start_native_child/4` BIF, which answers at once when no
+//! `'__dreamvm_host':start_native_child/6` BIF, which answers at once when no
 //! Rust code has to run. Otherwise the BIF hands the registration's `prepare`
 //! and the service initializer to a host thread and returns `pending`; the
 //! caller waits in `receive` for `{Ref, Result}`, so no scheduler blocks on Rust
-//! initialization. The child links to the caller, and the call returns once the
-//! child is initialized:
+//! initialization. The child links to the caller and starts as a
+//! `proc_lib:start_link/3` child does, with the caller's group leader and its
+//! `'$ancestors'` and `'$initial_call'`. The call returns once the child is
+//! initialized:
 //!
 //! - `{ok, Pid}` on success;
 //! - `{error, {already_started, Pid}}` when `Name` is registered;
@@ -43,8 +45,11 @@ use dreamvm_nif::core_codec::{
 use dreamvm_resources::native_panic::CaughtDispatch;
 use erly_symbols::Atom;
 
+use crate::core_host::homes::CoreNodeInner;
 use crate::core_host::{AttachedVm, CoreBootError, CoreVm, CoreVmConfig};
-use crate::sdk::{Node, Placement, ServiceSpec, SpawnError, panic_message};
+use crate::sdk::{
+    NATIVE_SERVICE_MODULE, Node, Parentage, Placement, ServiceSpec, SpawnError, panic_message,
+};
 
 /// Function pointer signature decoding initialization terms for [`CompiledNativeChildRegistration`].
 pub type PrepareRegisteredServiceFn = fn(
@@ -307,6 +312,7 @@ struct RegisteredStart {
     name_atom: u32,
     type_atom: u32,
     caller: RawWord,
+    parentage: Parentage,
 }
 
 impl RegisteredStart {
@@ -339,6 +345,7 @@ impl RegisteredStart {
                         name: Some(self.name),
                         link: Some(self.caller),
                         native_type: Some(self.type_atom),
+                        parentage: Some(self.parentage),
                     },
                     &mut crate::sdk::ReadyWait::Thread,
                 )
@@ -380,7 +387,50 @@ impl RegisteredStart {
     }
 }
 
-/// `'__dreamvm_host':start_native_child(Ref, Type, Arguments, Name)`.
+/// The group leader and `proc_lib` dictionary entries of a child the caller
+/// starts, from the caller's `group_leader()` and `'$ancestors'`
+/// (`sources/dreamvm.erl`), or `None` when they cannot be copied.
+fn parentage(
+    env: &CoreBifEnv<'_, '_, '_>,
+    inner: &CoreNodeInner,
+    group_leader: RawWord,
+    ancestors: RawWord,
+) -> Option<Parentage> {
+    let detach = |word| {
+        let slab = DetachedTermSlab::from_heap(&env.ctx.heap, word).ok()?;
+        let term = OwnedTerm::from_vm_slab(
+            slab,
+            Arc::clone(&inner.atoms),
+            Some(Arc::clone(&inner.resources)),
+            Some(Arc::clone(&inner.nodes)),
+            inner.node_atom.clone(),
+            inner.creation(),
+        );
+        inner.encode_detached(&term).ok()
+    };
+    // `gen` records `{Module, init, 1}`; a Rust service's module is this name.
+    let initial_call = (
+        Atom::known(NATIVE_SERVICE_MODULE),
+        Atom::known("init"),
+        1_i64,
+    );
+    Some(Parentage {
+        group_leader: detach(group_leader)?,
+        dictionary: vec![
+            (
+                RawWord::atom(inner.atoms.intern("$ancestors")),
+                detach(ancestors)?,
+            ),
+            (
+                RawWord::atom(inner.atoms.intern("$initial_call")),
+                inner.encode_detached(&initial_call).ok()?,
+            ),
+        ],
+    })
+}
+
+/// `'__dreamvm_host':start_native_child(Ref, Type, Arguments, Name,
+/// GroupLeader, Ancestors)`.
 ///
 /// Returns the final `spawn_native` result, `{raise, Reason}`, or `pending`
 /// when a host thread will send `{Ref, Result}` to the caller.
@@ -390,6 +440,8 @@ fn start_native_child<'call>(
     type_raw: RawWord,
     args_raw: RawWord,
     name_raw: RawWord,
+    group_leader_raw: RawWord,
+    ancestors_raw: RawWord,
 ) -> BifRet<'call> {
     let (Some(type_atom), Some(name_atom)) = (type_raw.as_atom(), name_raw.as_atom()) else {
         return BifRet::err(BifErr::BadArg);
@@ -409,6 +461,9 @@ fn start_native_child<'call>(
     if let Some(owner) = inner.dir.whereis_name(name_atom) {
         return already_started(env, owner);
     }
+    let Some(parentage) = parentage(env, inner, group_leader_raw, ancestors_raw) else {
+        return error_atom(env, "system_limit");
+    };
 
     if let Some(home) = host
         .vm_children
@@ -439,7 +494,8 @@ fn start_native_child<'call>(
             young_cap: 256,
             old_cap: 256,
             mem_opts: SpawnMemOpts::default(),
-            group_leader: None,
+            group_leader: Some(parentage.group_leader),
+            dictionary: parentage.dictionary,
             trace: Vec::new(),
             seq_token: None,
         });
@@ -464,6 +520,7 @@ fn start_native_child<'call>(
         name_atom,
         type_atom,
         caller,
+        parentage,
     };
     let spawned = std::thread::Builder::new()
         .name("dream-spawn-native".to_owned())
@@ -492,28 +549,36 @@ fn start_native_child<'call>(
     BifRet::ok(pending)
 }
 
-fn cbif_start_native_child_4<'call>(
+fn cbif_start_native_child_6<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let [ref_v, type_v, args_v, name_v] = args else {
+    let [ref_v, type_v, args_v, name_v, group_leader_v, ancestors_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    start_native_child(env, ref_v.raw(), type_v.raw(), args_v.raw(), name_v.raw())
+    start_native_child(
+        env,
+        ref_v.raw(),
+        type_v.raw(),
+        args_v.raw(),
+        name_v.raw(),
+        group_leader_v.raw(),
+        ancestors_v.raw(),
+    )
 }
 
 inventory::submit! {
     CoreBifRegistration {
         module: "__dreamvm_host",
         function: "start_native_child",
-        arity: 4,
+        arity: 6,
         base_cost: 5,
         capability: None,
         is_public: true,
         wants_process: true,
-        func: cbif_start_native_child_4,
+        func: cbif_start_native_child_6,
         native_impl: env!("CARGO_PKG_NAME"),
-        origin: concat!(module_path!(), "::cbif_start_native_child_4"),
+        origin: concat!(module_path!(), "::cbif_start_native_child_6"),
     }
 }
 
@@ -562,7 +627,7 @@ inventory::submit! {
 /// Keeps the `'__dreamvm_host'` registrations linked into every VM that uses this crate.
 pub(crate) fn native_child_bif_link_anchor() -> usize {
     core::hint::black_box([
-        cbif_start_native_child_4 as *const (),
+        cbif_start_native_child_6 as *const (),
         cbif_halt_vm_1 as *const (),
     ])
     .len()

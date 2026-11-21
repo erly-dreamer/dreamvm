@@ -18,8 +18,8 @@ use dreamvm_core_code::{CodeModule, CodeServer, FAULT_UNCAUGHT_EXCEPTION};
 use dreamvm_core_heap::RegionOwner;
 use dreamvm_core_heap::{OriginAlloc, Processes};
 use dreamvm_core_word::{
-    ATOM_DOWN, ATOM_ERROR, AtomTable, HDR_LOCAL_REF, HDR_SUBTAG_MASK, HDR_TUPLE, RawWord,
-    SPACE_YOUNG, TAG_BOXED, TAG_TUPLE,
+    ATOM_DOWN, ATOM_ERROR, ATOM_EXIT, AtomTable, HDR_LOCAL_REF, HDR_SUBTAG_MASK, HDR_TUPLE,
+    RawWord, SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_TUPLE,
 };
 use dreamvm_resources::native_panic::CaughtDispatch;
 
@@ -413,6 +413,15 @@ fn drive_home_turn(
                         if w == RawWord::atom(dreamvm_core_word::ATOM_NORMAL))
                     {
                         TurnOutcome::completed(RawWord::atom(dreamvm_core_word::ATOM_OK))
+                    } else if let Some(exit) = proc_lib_exit(
+                        &mut actor.exec.heap,
+                        actor.exec.cold_suspended.as_deref(),
+                        code_server,
+                        atoms,
+                        &reason,
+                    ) {
+                        apply_req = Some(exit);
+                        TurnOutcome::YIELD
                     } else {
                         *self_term_out = Some(reason);
                         TurnOutcome::fault(FAULT_UNCAUGHT_EXCEPTION)
@@ -671,6 +680,52 @@ fn push_process_effect(
             }
         }
     });
+}
+
+/// How a service that `proc_lib` started ends with `reason`: as the
+/// `proc_lib:init_p/5` frame ends a process, through `proc_lib:wake_up(erlang,
+/// raise, [exit, Reason, []])`. That frame catches the exit, logs
+/// `proc_lib:crash_report/4` for any reason but `normal`, `shutdown` and
+/// `{shutdown, _}`, and raises it again as the process's exit. `None` when the
+/// process has no `'$initial_call'` or `proc_lib` is not loaded.
+fn proc_lib_exit(
+    heap: &mut RegionOwner,
+    cold: Option<&ColdSuspendedState>,
+    code_server: &CodeServer,
+    atoms: &AtomTable,
+    reason: &DetachedTerm,
+) -> Option<SamePidApply> {
+    let initial_call = RawWord::atom(atoms.intern("$initial_call"));
+    if !cold?
+        .process_dict
+        .iter()
+        .any(|&(key, _)| key == initial_call)
+    {
+        return None;
+    }
+    code_server.get_active(atoms.intern("proc_lib"))?;
+    let reason = reason.materialize_into(heap);
+    let mut raise_args = RawWord::nil();
+    for &arg in [RawWord::atom(ATOM_EXIT), reason, RawWord::nil()]
+        .iter()
+        .rev()
+    {
+        let idx = heap.alloc_young(2);
+        heap.young[idx] = arg;
+        heap.young[idx + 1] = raise_args;
+        raise_args = RawWord::direct(TAG_CONS, SPACE_YOUNG, idx);
+    }
+    Some(SamePidApply {
+        mod_name: "proc_lib".to_owned(),
+        fun_name: "wake_up".to_owned(),
+        args: vec![
+            RawWord::atom(atoms.intern("erlang")),
+            RawWord::atom(atoms.intern("raise")),
+            raise_args,
+        ],
+        catch_exceptions: false,
+        unread: Vec::new(),
+    })
 }
 
 #[allow(clippy::too_many_arguments)]

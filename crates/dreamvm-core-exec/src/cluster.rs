@@ -3606,6 +3606,7 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
                     ..SpawnMemOpts::default()
                 },
                 group_leader: parent_group_leader(env),
+                dictionary: Vec::new(),
                 trace: spawn_trace(env, kctx.dir, false),
                 seq_token: None,
             });
@@ -4342,6 +4343,7 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
                 old_cap: kctx.default_old_cap,
                 mem_opts,
                 group_leader: parent_group_leader(env),
+                dictionary: Vec::new(),
                 trace,
                 seq_token: None,
             });
@@ -5588,6 +5590,7 @@ fn spawn_closure_with_opts(
         old_cap: kctx.default_old_cap,
         mem_opts,
         group_leader: parent_group_leader(env),
+        dictionary: Vec::new(),
         trace,
         seq_token: None,
     });
@@ -5819,6 +5822,7 @@ fn spawn_mfa_with_opts(
         old_cap: kctx.default_old_cap,
         mem_opts,
         group_leader: parent_group_leader(env),
+        dictionary: Vec::new(),
         trace,
         seq_token: None,
     });
@@ -8011,6 +8015,14 @@ impl SchedulerShard {
                 }
                 if let Some(leader) = &req.group_leader {
                     actor.set_group_leader(leader);
+                }
+                for (key, value) in &req.dictionary {
+                    dreamvm_core_actor::exchange_pdict_entry(
+                        &mut actor.exec.cold_suspended,
+                        &mut actor.exec.heap,
+                        *key,
+                        Some(value.clone()),
+                    );
                 }
                 if let Some((clock, lastcnt, token)) = &req.seq_token {
                     dreamvm_core_actor::kernel::install_seq_token(
@@ -10297,6 +10309,7 @@ impl SimCluster {
             old_cap: 0,
             mem_opts,
             group_leader: None,
+            dictionary: Vec::new(),
             trace: Vec::new(),
             seq_token: None,
         });
@@ -10317,6 +10330,7 @@ impl SimCluster {
             old_cap: 256,
             mem_opts: SpawnMemOpts::default(),
             group_leader: None,
+            dictionary: Vec::new(),
             trace: Vec::new(),
             seq_token: None,
         });
@@ -10342,6 +10356,7 @@ impl SimCluster {
             old_cap: 256,
             mem_opts: SpawnMemOpts::default(),
             group_leader: None,
+            dictionary: Vec::new(),
             trace: Vec::new(),
             seq_token: None,
         });
@@ -10363,6 +10378,7 @@ impl SimCluster {
             old_cap: 256,
             mem_opts: SpawnMemOpts::default(),
             group_leader: None,
+            dictionary: Vec::new(),
             trace: Vec::new(),
             seq_token: None,
         });
@@ -10383,6 +10399,7 @@ impl SimCluster {
             old_cap: 128,
             mem_opts: SpawnMemOpts::default(),
             group_leader: None,
+            dictionary: Vec::new(),
             trace: Vec::new(),
             seq_token: None,
         });
@@ -11595,6 +11612,7 @@ impl MultiSchedulerPool {
                             old_cap: 0,
                             mem_opts: SpawnMemOpts::default(),
                             group_leader: None,
+                            dictionary: Vec::new(),
                             trace: Vec::new(),
                             seq_token: None,
                         });
@@ -11708,6 +11726,7 @@ impl MultiSchedulerPool {
             old_cap: 0,
             mem_opts,
             group_leader: None,
+            dictionary: Vec::new(),
             trace: Vec::new(),
             seq_token: None,
         });
@@ -11728,6 +11747,7 @@ impl MultiSchedulerPool {
             old_cap: 256,
             mem_opts: SpawnMemOpts::default(),
             group_leader: None,
+            dictionary: Vec::new(),
             trace: Vec::new(),
             seq_token: None,
         });
@@ -11756,6 +11776,7 @@ impl MultiSchedulerPool {
             old_cap: 256,
             mem_opts: SpawnMemOpts::default(),
             group_leader: None,
+            dictionary: Vec::new(),
             trace: Vec::new(),
             seq_token: None,
         });
@@ -11780,6 +11801,7 @@ impl MultiSchedulerPool {
             old_cap: 256,
             mem_opts: SpawnMemOpts::default(),
             group_leader: None,
+            dictionary: Vec::new(),
             trace: Vec::new(),
             seq_token: None,
         });
@@ -11803,6 +11825,7 @@ impl MultiSchedulerPool {
             old_cap: 128,
             mem_opts: SpawnMemOpts::default(),
             group_leader: None,
+            dictionary: Vec::new(),
             trace: Vec::new(),
             seq_token: None,
         });
@@ -11847,6 +11870,7 @@ impl MultiSchedulerPool {
             old_cap: 128,
             mem_opts: SpawnMemOpts::default(),
             group_leader: None,
+            dictionary: Vec::new(),
             trace: Vec::new(),
             seq_token: None,
         });
@@ -11894,6 +11918,7 @@ impl MultiSchedulerPool {
             old_cap: 128,
             mem_opts: SpawnMemOpts::default(),
             group_leader: None,
+            dictionary: Vec::new(),
             trace: Vec::new(),
             seq_token: None,
         });
@@ -12275,6 +12300,7 @@ fn pool_service_code_traps(
             old_cap: 0,
             mem_opts: SpawnMemOpts::default(),
             group_leader: None,
+            dictionary: Vec::new(),
             trace: Vec::new(),
             seq_token: None,
         });

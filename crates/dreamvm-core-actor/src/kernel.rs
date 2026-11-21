@@ -979,6 +979,10 @@ pub struct PendingSpawn {
     /// The child's group leader: its parent's (`erl_create_process` copies
     /// `parent->group_leader`), or `None` when the spawner has none.
     pub group_leader: Option<DetachedTerm>,
+    /// Process dictionary entries the child starts with, keyed by atom: the
+    /// `'$ancestors'` and `'$initial_call'` `proc_lib` records for a Rust
+    /// service BEAM code started.
+    pub dictionary: Vec<(RawWord, DetachedTerm)>,
     /// The tracers the child starts with ([`crate::take_spawn_trace`]).
     pub trace: Vec<crate::InheritedTracer>,
     /// The `seq_trace` token the child starts holding, with its clock and

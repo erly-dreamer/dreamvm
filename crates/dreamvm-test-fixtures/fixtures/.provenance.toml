@@ -8,8 +8,8 @@
 
 otp_version      = "29.0.5"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-11-21T08:41:01Z"
-git_commit       = "f319133eb365bbd59fbfac3c4f9438d70ec17320"
+generated_at     = "2026-11-21T09:01:29Z"
+git_commit       = "f0e3f98d3876efe42b2c2512ac0757500da40a25"
 
 [sources]
 "Elixir.PortedNif.Native" = "1d813b6a87122fa084460f3cacef53e729acc262e76c5ce50aac164c48077a9e"
@@ -168,6 +168,7 @@ max_heap_size_policy_probe = "ebafd29169c7e45d5aa6990befab1475c4194117b229b7e043
 meck_apply_fun_trap_test = "ca131a3c01b4a370db20f90eec02970c002908e582fb61d33258540b98c666e3"
 memory_query_parity = "f0066f64156d61a5c60163aaf93c0bfe3321a2faae9525faf484aed5b018cdc8"
 native_boundary_mixed = "4f1715543c229845ec331c2a6bd3d5714b51100c735b069da525c2e274c56235"
+native_crash_report_app = "2d3cd0ba5ee91c08de859ad742ac3d75832d2feadcdf1afced9e3394c3e4b743"
 native_event_handler = "cf9be19c6efdc4dd72efe35abb045b87d38f874ad110fead2aab234ea078fe02"
 native_records = "fe82de751b514635ba0a41707c59e6c26f95a57d9aab66e277d3cc841d2d5c03"
 native_spawn_contract = "fa4b8fb5f28a9f6bd30cfd1959d2e9b986d7f2a4853079ee57815ec23d5eefed"

@@ -3902,6 +3902,7 @@ impl CoreNode {
                 ..SpawnMemOpts::default()
             },
             group_leader: None,
+            dictionary: Vec::new(),
             trace: Vec::new(),
             seq_token: None,
         });
@@ -4097,6 +4098,7 @@ impl CoreNode {
             old_cap: 256,
             mem_opts: dreamvm_core_actor::SpawnMemOpts::default(),
             group_leader: None,
+            dictionary: Vec::new(),
             trace: Vec::new(),
             seq_token: None,
         });
@@ -4147,6 +4149,7 @@ impl CoreNode {
             old_cap: 256,
             mem_opts: SpawnMemOpts::default(),
             group_leader: None,
+            dictionary: Vec::new(),
             trace: Vec::new(),
             seq_token: None,
         });

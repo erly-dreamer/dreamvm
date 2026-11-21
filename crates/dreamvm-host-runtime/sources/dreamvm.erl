@@ -7,10 +7,13 @@
 %%
 %% `dreamvm:spawn_native/2,3`: start a Rust child by its type atom.
 %%
-%% `'__dreamvm_host':start_native_child/4` answers at once when it can. A
+%% `'__dreamvm_host':start_native_child/6` answers at once when it can. A
 %% registered Rust service is prepared and initialized on a host thread, which
 %% replies `{Ref, Result}`; only this process waits, never its scheduler.
 %% Raising here keeps `dreamvm:spawn_native(...)` as the top stack frame.
+%%
+%% The child starts as `proc_lib:start_link/3` starts one: with this process's
+%% group leader, and with `'$ancestors'` naming this process first.
 -module(dreamvm).
 -export([spawn_native/2, spawn_native/3]).
 -export([build_info/0,
@@ -32,7 +35,8 @@ spawn_native(Type, Arguments, Name) ->
 
 start(Type, Arguments, Name) when is_atom(Type), is_atom(Name) ->
     Ref = erlang:make_ref(),
-    case '__dreamvm_host':start_native_child(Ref, Type, Arguments, Name) of
+    case '__dreamvm_host':start_native_child(Ref, Type, Arguments, Name,
+                                             group_leader(), ancestors()) of
         pending ->
             receive
                 {Ref, Result} -> Result
@@ -42,6 +46,17 @@ start(Type, Arguments, Name) when is_atom(Type), is_atom(Name) ->
     end;
 start(_, _, _) ->
     {raise, badarg}.
+
+%% proc_lib's `[get_my_name() | get_ancestors()]`.
+ancestors() ->
+    Parent = case process_info(self(), registered_name) of
+        {registered_name, Registered} -> Registered;
+        _ -> self()
+    end,
+    case get('$ancestors') of
+        Ancestors when is_list(Ancestors) -> [Parent | Ancestors];
+        _ -> [Parent]
+    end.
 
 %% The VM supplies the implementation of each function below.
 

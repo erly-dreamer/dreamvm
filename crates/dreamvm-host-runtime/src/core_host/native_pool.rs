@@ -269,6 +269,14 @@ impl NativeShardState {
         if let Some(leader) = &req.group_leader {
             actor.set_group_leader(leader);
         }
+        for (key, value) in &req.dictionary {
+            dreamvm_core_actor::exchange_pdict_entry(
+                &mut actor.exec.cold_suspended,
+                &mut actor.exec.heap,
+                *key,
+                Some(value.clone()),
+            );
+        }
         actor.hot.trap_exit = req.mem_opts.trap_exit;
         if req.mem_opts.trap_exit
             && let Some(published) = self

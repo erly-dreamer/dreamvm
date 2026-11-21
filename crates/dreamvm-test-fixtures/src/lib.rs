@@ -166,6 +166,8 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     "late_reply_contract",
     // BEAM-side tracer checking the receive and send events of Rust homes.
     "native_trace_contract",
+    // OTP application starting a Rust service; checks its proc_lib crash reports.
+    "native_crash_report_app",
     "node_eval_probe",
     // Named tables, trace patterns, and unique integers run in two VMs of one
     // OS process; each VM must see only its own.

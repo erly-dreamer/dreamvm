@@ -839,7 +839,8 @@ impl AsyncCtx {
     ///
     /// # Errors
     ///
-    /// Returns [`SendError`] if encoding fails.
+    /// Returns [`SendError`] if encoding fails. As with `gen_server:reply/2`, a
+    /// reply to a caller that has exited is dropped.
     pub fn reply<R: BeamEncode>(&self, to: ReplyTo, reply: R) -> Result<(), SendError> {
         self.inner.reply(&to, &reply)
     }
@@ -1209,7 +1210,8 @@ impl ThreadCtx<'_, '_> {
     ///
     /// # Errors
     ///
-    /// Returns [`SendError`] if encoding fails.
+    /// Returns [`SendError`] if encoding fails. As with `gen_server:reply/2`, a
+    /// reply to a caller that has exited is dropped.
     pub fn reply<R: BeamEncode>(&mut self, to: ReplyTo, reply: R) -> Result<(), SendError> {
         self.inner.reply(&to, &reply)
     }
@@ -2188,7 +2190,7 @@ pub trait TypedHibernate: TypedGenServer {
 const TYPED_HIBERNATE_TICK: &str = "$dreamvm_typed_hibernate";
 const TYPED_TIMEOUT_TICK: &str = "$dreamvm_typed_timeout";
 /// The callback module `sys:get_status/1` names for a typed Rust service.
-const NATIVE_SERVICE_MODULE: &str = "dreamvm_native_service";
+pub(crate) const NATIVE_SERVICE_MODULE: &str = "dreamvm_native_service";
 /// What `sys` shows of a typed service's Rust state.
 const OPAQUE_STATE: &str = "$opaque";
 
@@ -2645,21 +2647,6 @@ impl Drop for SharedOwnerDownGuard {
 /// `gen_server` that does not trap exits; its state just drops.
 impl<S: TypedGenServer> Drop for TypedGenServerHome<S> {
     fn drop(&mut self) {
-        if let TypedSlot::Active(st) = std::mem::replace(&mut self.state, TypedSlot::Gone) {
-            let mut ctx = ServiceContext {
-                raw_pid: self.raw_pid,
-                owner: &self.owner,
-                node: &self.node,
-                monitors: &self.monitors,
-                current_from: None,
-                sent: None,
-            };
-            // Runs during process teardown on a scheduler thread; a panic here
-            // must not unwind it.
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                st.terminate(OwnedTerm::from_atom(Atom::known("shutdown")), &mut ctx);
-            }));
-        }
         self.monitors.release(&self.node.core.inner, self.raw_pid);
     }
 }
@@ -3521,13 +3508,23 @@ pub(crate) struct ServiceSeat {
     pub(crate) owner_down: SharedOwnerDownGuard,
 }
 
-/// Where a service spawn goes: its registered name, its link parent, and the
-/// `dreamvm:spawn_native` type that started it.
+/// Where a service spawn goes: its registered name, its link parent, the
+/// `dreamvm:spawn_native` type that started it, and the BEAM parentage it
+/// starts with.
 #[derive(Default)]
 pub(crate) struct Placement {
     pub(crate) name: Option<String>,
     pub(crate) link: Option<RawWord>,
     pub(crate) native_type: Option<u32>,
+    pub(crate) parentage: Option<Parentage>,
+}
+
+/// What a child of BEAM code starts with, as `proc_lib:start_link/3` gives
+/// one: its parent's group leader and the `'$ancestors'` and `'$initial_call'`
+/// dictionary entries.
+pub(crate) struct Parentage {
+    pub(crate) group_leader: DetachedTerm,
+    pub(crate) dictionary: Vec<(RawWord, DetachedTerm)>,
 }
 
 /// Reserves a pid, registers `reg_name` before `build` runs (as OTP's
@@ -3551,7 +3548,11 @@ where
         name: reg_name,
         link: initial_link,
         native_type,
+        parentage,
     } = placement;
+    let (group_leader, dictionary) = parentage.map_or((None, Vec::new()), |parentage| {
+        (Some(parentage.group_leader), parentage.dictionary)
+    });
     let (sched_id, raw_pid, slot_idx) = inner
         .dir
         .try_reserve_pid_round_robin()
@@ -3602,7 +3603,8 @@ where
         young_cap: 256,
         old_cap: 256,
         mem_opts: dreamvm_core_actor::SpawnMemOpts::default(),
-        group_leader: None,
+        group_leader,
+        dictionary,
         trace: Vec::new(),
         seq_token: None,
     });
@@ -7199,6 +7201,11 @@ impl Vm {
             max_threads,
             shutdown_track: Arc::new(VmShutdownTrack::new(drain_timeout)),
         };
+        // The applications booted below may start Rust children through
+        // `dreamvm:spawn_native/2,3`.
+        #[cfg(feature = "beam")]
+        let native_children = runs_beam
+            .then(|| crate::native_children::NativeChildHost::register(node.clone(), None));
         #[cfg(feature = "beam")]
         let host_init = if runs_beam {
             Some(start_host_init(&node, init_arguments)?)
@@ -7227,8 +7234,7 @@ impl Vm {
             booted_applications,
             core: Some(core_vm),
             #[cfg(feature = "beam")]
-            _native_children: runs_beam
-                .then(|| crate::native_children::NativeChildHost::register(node.clone(), None)),
+            _native_children: native_children,
             node,
             _child_cleanup: child_cleanup,
         })
