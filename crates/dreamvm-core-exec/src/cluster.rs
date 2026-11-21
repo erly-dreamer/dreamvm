@@ -1326,6 +1326,13 @@ fn eval_send_exit_signal_bif(
         });
         return Ok(RawWord::atom(ATOM_TRUE));
     }
+    // A port of this node's earlier incarnation names nothing: the signal is sent
+    // and lost (`exit_2` accepts any port of a known node).
+    if external_id_kind_of(env.heap, target) == Some(dreamvm_core_heap::etf_wire::EXT_KIND_PORT)
+        && external_names_this_node(env, kctx, target)
+    {
+        return Ok(RawWord::atom(ATOM_TRUE));
+    }
     if let Some(ref_id) = read_local_ref_id(env.heap, target) {
         // Only an active alias reacts; any other local reference names no process.
         if (ref_id & ALIAS_REF_FLAG) != 0 {
@@ -5863,15 +5870,75 @@ pub(crate) const PROCESS_INFO_WAIT_TRAP: u64 = u64::from_be_bytes(*b"PINFWAIT");
 /// `trace_info(Pid, Item)` rather than `process_info/1,2`.
 pub(crate) const TRACE_INFO_ASK: u8 = 0;
 
-/// The `arity` of a [`SignalEnvelope::ProcessInfoRequest`] that asks for an
-/// `erl_debugger` inspection of a suspended process.
-pub(crate) const DEBUGGER_INSPECT_ASK: u8 = u8::MAX;
+/// The items `process_info/2` knows (`pi_arg2ix`, erl_bif_info.c).
+const PROCESS_INFO_ITEMS: &[&str] = &[
+    "registered_name",
+    "current_function",
+    "initial_call",
+    "status",
+    "messages",
+    "message_queue_len",
+    "links",
+    "monitors",
+    "monitored_by",
+    "dictionary",
+    "trap_exit",
+    "error_handler",
+    "heap_size",
+    "stack_size",
+    "memory",
+    "garbage_collection",
+    "group_leader",
+    "reductions",
+    "priority",
+    "trace",
+    "binary",
+    "sequential_trace_token",
+    "catchlevel",
+    "backtrace",
+    "last_calls",
+    "total_heap_size",
+    "suspending",
+    "min_heap_size",
+    "min_bin_vheap_size",
+    "max_heap_size",
+    "current_location",
+    "current_stacktrace",
+    "magic_ref",
+    "fullsweep_after",
+    "garbage_collection_info",
+    "message_queue_data",
+    "async_dist",
+    "parent",
+    "label",
+    "priority_messages",
+];
 
-/// Asks the BEAM process `target` to answer `items` between its turns, after every
-/// signal this process sent it earlier, and parks this process as a trap until the
-/// reply arrives. The parked call re-runs (a dynamic `apply` restoring its own
-/// registers first) and takes the reply from `process_info_reply`.
-pub(crate) fn park_on_target_answer(
+/// Whether `items` is a `process_info/2` item, `{dictionary, Key}`, or a proper list
+/// of them.
+fn process_info_items_valid(env: &InterpTurnEnv<'_, '_>, items: RawWord) -> bool {
+    let Some(atoms) = env.atoms else {
+        return false;
+    };
+    let one = |w: RawWord| {
+        if let Some(a) = w.as_atom() {
+            return atoms
+                .resolve(a)
+                .is_some_and(|n| PROCESS_INFO_ITEMS.contains(&n.as_str()));
+        }
+        tuple2_elements(env.heap, w).is_some_and(|[k, _]| {
+            k.as_atom()
+                .and_then(|a| atoms.resolve(a))
+                .is_some_and(|n| n == "dictionary")
+        })
+    };
+    if items.is_nil() || items.tag() == TAG_CONS {
+        return unpack_proper_list(env.heap, items).is_some_and(|l| l.into_iter().all(one));
+    }
+    one(items)
+}
+
+fn eval_process_info(
     env: &mut InterpTurnEnv<'_, '_>,
     kctx: &mut KernelTurnCtx<'_>,
     pc: usize,
@@ -5913,6 +5980,23 @@ fn eval_process_info(
     }
     let reds = *reds;
     let target = env.regs[0];
+    // A pid of this node's earlier incarnation is a process that is gone.
+    let stale = external_id_kind_of(env.heap, target)
+        == Some(dreamvm_core_heap::etf_wire::EXT_KIND_PID)
+        && external_names_this_node(env, kctx, target);
+    if stale {
+        return if arity == 1 || process_info_items_valid(env, env.regs[1]) {
+            Ok(RawWord::atom(ATOM_UNDEFINED))
+        } else {
+            Err(raise_beam_error(
+                env,
+                pc,
+                reds,
+                ATOM_ERROR,
+                RawWord::atom(ATOM_BADARG),
+            ))
+        };
+    }
     if target.as_pid().is_none() || env.atoms.is_none() {
         return Err(raise_beam_error(
             env,
@@ -5946,6 +6030,16 @@ fn eval_process_info(
                 }
             }
         } else if !kctx.dir.is_alive(target) {
+            // The items are checked before the process is looked up.
+            if arity == 2 && !process_info_items_valid(env, env.regs[1]) {
+                return Err(raise_beam_error(
+                    env,
+                    pc,
+                    reds,
+                    ATOM_ERROR,
+                    RawWord::atom(ATOM_BADARG),
+                ));
+            }
             return Ok(RawWord::atom(ATOM_UNDEFINED));
         } else if kctx
             .dir
@@ -6494,7 +6588,16 @@ fn eval_one_process_info_item(
             }
             "status" => RawWord::atom(atoms.intern(self_status)),
             "initial_call" => {
-                if let Some(f) = env.module.function_containing_pc(pc as u32) {
+                if let Some((m, f, a)) = env.cold_suspended.as_ref().and_then(|c| c.initial_call) {
+                    alloc_tuple_gc(
+                        env,
+                        &[
+                            RawWord::atom(m),
+                            RawWord::atom(f),
+                            RawWord::small(i64::from(a)),
+                        ],
+                    )
+                } else if let Some(f) = env.module.function_containing_pc(pc as u32) {
                     alloc_tuple_gc(
                         env,
                         &[
@@ -7492,6 +7595,21 @@ impl SchedulerShard {
         let slot_idx = req.slot_idx;
         self.ensure_slot_len(slot_idx);
 
+        let initial_call = match &req.target {
+            SpawnTarget::BeamMfa {
+                mod_atom,
+                fun_atom,
+                args,
+            } => u8::try_from(args.len())
+                .ok()
+                .map(|arity| (*mod_atom, *fun_atom, arity)),
+            SpawnTarget::BeamClosure { .. } => Some((
+                dreamvm_core_word::ATOM_ERLANG,
+                self.atoms.intern("apply"),
+                2,
+            )),
+            _ => None,
+        };
         let built = match req.target {
             SpawnTarget::BeamMfa {
                 mod_atom,
@@ -7627,6 +7745,9 @@ impl SchedulerShard {
                 if req.mem_opts.bound_scheduler > 0 {
                     ensure_cold_state(&mut actor.exec.cold_suspended).bound_scheduler =
                         req.mem_opts.bound_scheduler;
+                }
+                if initial_call.is_some() {
+                    ensure_cold_state(&mut actor.exec.cold_suspended).initial_call = initial_call;
                 }
                 if req.mem_opts.priority != dreamvm_core_actor::ProcessPriority::Normal {
                     ensure_cold_state(&mut actor.exec.cold_suspended).priority =

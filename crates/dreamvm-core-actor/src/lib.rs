@@ -1650,6 +1650,9 @@ pub struct ColdSuspendedState {
     /// The process woke from `hibernate/3` into a BIF through `erlang:apply/3`,
     /// which OTP runs directly, so that apply adds no stack frame.
     pub woke_into_bif: bool,
+    /// `{Module, Function, Arity}` the process was spawned with: a fun spawn is
+    /// `erlang:apply/2`, as OTP's child runs `erlang:apply(Fun, [])`.
+    pub initial_call: Option<(u32, u32, u8)>,
     /// Parked by a `port_command` or `Port !` on a busy port: only the port's resume
     /// signal wakes the process, as `erts_suspend` does, so the command retries then.
     pub parked_on_busy_port: bool,
@@ -1753,6 +1756,7 @@ impl ColdSuspendedState {
                 bound_scheduler: 0,
                 priority: ProcessPriority::Normal,
                 woke_into_bif: false,
+                initial_call: None,
                 parked_on_busy_port: false,
                 last_fault_pc: 0,
                 reductions_overdraft: 0,
