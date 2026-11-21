@@ -41,6 +41,30 @@ upstream with the reduced compile example and proposed higher-ranked signature.
 
 ## Erlang/OTP
 
+### `erlang:match_spec_test/3` crashes the emulator on two trace-dialect inputs
+
+- **Project / module:** `erlang/otp`, `erts/emulator/beam/erl_db_util.c`
+- **Found while:** running DREAM's `match_spec_test/3` differential.
+- **Status:** noted
+- **Reference release:** OTP 29.0.5
+
+Both inputs lint clean and then crash ERTS while the spec runs:
+
+```erlang
+erlang:match_spec_test([], [{[], [], [{message, '$_'}]}], trace).
+%% aborts: "size_object: bad tag for 0x100"
+erlang:match_spec_test([a, 1.5, <<"b">>], [{['$1', '$2', '$3'], [], [{trace, a, b}]}], trace).
+%% SIGSEGV; {trace, a, b, c} does the same
+```
+
+`match_spec_test` passes `arr = NULL, n = 0` for an empty argument list, and
+the suspected fault is `'$_'` building the argument list from that array.
+The trace dialect compiles without a trace session, and `matchTrace2` and
+`matchTrace3` call `get_proc_tracer(c_p, prog->trace_session)` without one,
+which is the suspected cause of the second crash. Both are suspected
+mechanisms from reading the source, not confirmed under a debugger. DREAM's
+differential skips these rows because they have no oracle.
+
 ### Use-after-free and NULL dereference in `trace_send_session` / `trace_receive_session` when match specification clears the last trace flag
 
 - **Project / module:** `erlang/otp`, `erts/emulator/beam/erl_trace.c`
