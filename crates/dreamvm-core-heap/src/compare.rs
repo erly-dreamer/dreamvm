@@ -13,11 +13,12 @@ use core::hint::cold_path;
 use core::ops::Range;
 
 use dreamvm_core_word::{
-    AtomTable, CLOSURE_FLAG_EXT_FUN, EMPTY_TUPLE_RAW, HDR_BIG_INT, HDR_CLOSURE, HDR_COLD_HANDLE,
-    HDR_EXTERNAL_ID, HDR_FLATMAP, HDR_FLOAT, HDR_HAMT_NODE, HDR_HEAP_BIN, HDR_LOCAL_REF,
-    HDR_NATIVE_REC, HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK, HDR_TUPLE, HeaderWord,
-    IMM_ATOM_TAG, IMM_BYTE_MASK, IMM_PID_TAG, IMM_PORT_TAG, NIL_RAW, NodeIdentityTable, NodeSlot,
-    RawWord, TAG_BOXED, TAG_CONS, TAG_MASK, TAG_OVERFLOW, TAG_TUPLE,
+    AtomTable, CLOSURE_FLAG_EXT_FUN, CLOSURE_FLAG_HAS_MOD_ID, CLOSURE_FLAG_WIRE_FUN,
+    EMPTY_TUPLE_RAW, FunIdentityTable, HDR_BIG_INT, HDR_CLOSURE, HDR_COLD_HANDLE, HDR_EXTERNAL_ID,
+    HDR_FLATMAP, HDR_FLOAT, HDR_HAMT_NODE, HDR_HEAP_BIN, HDR_LOCAL_REF, HDR_NATIVE_REC,
+    HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK, HDR_TUPLE, HeaderWord, IMM_ATOM_TAG, IMM_BYTE_MASK,
+    IMM_PID_TAG, IMM_PORT_TAG, NIL_RAW, NodeIdentityTable, NodeSlot, RawWord, TAG_BOXED, TAG_CONS,
+    TAG_MASK, TAG_OVERFLOW, TAG_TUPLE,
 };
 
 use crate::bigint::{cmp_bigint_f64, cmp_i64_f64_lossless, cmp_int_slices};
@@ -142,24 +143,6 @@ pub fn beam_cmp_probe(read: TurnRead<'_, '_>, a: RawWord, b: RawWord, exact: boo
     beam_cmp(read, a, b, exact)
 }
 
-/// Total OTP 29 term comparison resolving atom indices via `resolve_atom` to UTF-8 order.
-#[inline]
-pub fn beam_cmp_with_atoms<'s>(
-    read: TurnRead<'_, '_>,
-    a: RawWord,
-    b: RawWord,
-    exact: bool,
-    resolve_atom: &dyn Fn(u32) -> &'s str,
-) -> Ordering {
-    if ((a.0 | b.0) & TAG_MASK) == 0 {
-        return (a.0 as i64).cmp(&(b.0 as i64));
-    }
-    if a.0 == b.0 {
-        return Ordering::Equal;
-    }
-    beam_cmp_turn_slow(read, a, b, exact, Some(resolve_atom), None)
-}
-
 /// Total OTP 29 term comparison resolving atoms via an optional `AtomTable`.
 #[inline]
 pub fn beam_cmp_with_atom_table(
@@ -178,7 +161,7 @@ pub fn beam_cmp_with_atom_table(
     match atoms {
         Some(tbl) => tbl.with_read_slice(|slice| {
             let resolver = |id: u32| slice.get(id as usize).map(String::as_str).unwrap_or("");
-            beam_cmp_turn_slow(read, a, b, exact, Some(&resolver), tbl.node_table())
+            beam_cmp_turn_slow(read, a, b, exact, Some(&resolver), Some(tbl))
         }),
         None => beam_cmp_turn_slow(read, a, b, exact, None, None),
     }
@@ -233,7 +216,7 @@ pub fn beam_cmp_in_heap_with_atom_table(
     match atoms {
         Some(tbl) => tbl.with_read_slice(|slice| {
             let resolver = |id: u32| slice.get(id as usize).map(String::as_str).unwrap_or("");
-            beam_cmp_heap_slow(heap, a, b, exact, Some(&resolver), tbl.node_table())
+            beam_cmp_heap_slow(heap, a, b, exact, Some(&resolver), Some(tbl))
         }),
         None => beam_cmp_heap_slow(heap, a, b, exact, None, None),
     }
@@ -293,12 +276,12 @@ pub(crate) fn beam_cmp_cross<'a, 'b, 's, SA: CompareSource<'a>, SB: CompareSourc
     b: RawWord,
     exact: bool,
     resolve_atom: Option<&dyn Fn(u32) -> &'s str>,
-    nodes: Option<&NodeIdentityTable>,
+    tables: Option<&AtomTable>,
 ) -> Ordering {
     if ((a.0 | b.0) & TAG_MASK) == 0 {
         return (a.0 as i64).cmp(&(b.0 as i64));
     }
-    beam_cmp_cross_slow(sa, a, sb, b, exact, resolve_atom, nodes)
+    beam_cmp_cross_slow(sa, a, sb, b, exact, resolve_atom, tables)
 }
 
 #[cold]
@@ -310,10 +293,10 @@ fn beam_cmp_cross_slow<'a, 'b, 's, SA: CompareSource<'a>, SB: CompareSource<'b>>
     b: RawWord,
     exact: bool,
     resolve_atom: Option<&dyn Fn(u32) -> &'s str>,
-    nodes: Option<&NodeIdentityTable>,
+    tables: Option<&AtomTable>,
 ) -> Ordering {
     cold_path();
-    beam_cmp_generic::<false, SA, SB>(sa, a, sb, b, exact, resolve_atom, nodes)
+    beam_cmp_generic::<false, SA, SB>(sa, a, sb, b, exact, resolve_atom, tables)
 }
 
 #[cold]
@@ -338,10 +321,10 @@ fn beam_cmp_turn_slow<'s>(
     b: RawWord,
     exact: bool,
     resolve_atom: Option<&dyn Fn(u32) -> &'s str>,
-    nodes: Option<&NodeIdentityTable>,
+    tables: Option<&AtomTable>,
 ) -> Ordering {
     cold_path();
-    beam_cmp_generic::<true, _, _>(&read, a, &read, b, exact, resolve_atom, nodes)
+    beam_cmp_generic::<true, _, _>(&read, a, &read, b, exact, resolve_atom, tables)
 }
 
 #[cold]
@@ -352,10 +335,10 @@ fn beam_cmp_heap_slow<'s>(
     b: RawWord,
     exact: bool,
     resolve_atom: Option<&dyn Fn(u32) -> &'s str>,
-    nodes: Option<&NodeIdentityTable>,
+    tables: Option<&AtomTable>,
 ) -> Ordering {
     cold_path();
-    beam_cmp_generic::<true, _, _>(heap, a, heap, b, exact, resolve_atom, nodes)
+    beam_cmp_generic::<true, _, _>(heap, a, heap, b, exact, resolve_atom, tables)
 }
 
 // ============================================================================
@@ -678,7 +661,7 @@ fn beam_cmp_generic<
     b: RawWord,
     exact: bool,
     resolve_atom: Option<&dyn Fn(u32) -> &'s str>,
-    nodes: Option<&NodeIdentityTable>,
+    tables: Option<&AtomTable>,
 ) -> Ordering {
     let mut stack: Vec<(RawWord, RawWord, bool)> = Vec::new();
     let mut cur_a = a;
@@ -711,8 +694,15 @@ fn beam_cmp_generic<
                 let ib = cur_b.as_atom().unwrap_or(0);
                 cmp_atom_ids(ia, ib, resolve_atom)
             }
-            2 => cmp_references(sa, cur_a, sb, cur_b, nodes),
-            3 => match cmp_closures_head(sa, cur_a, sb, cur_b, resolve_atom) {
+            2 => cmp_references(sa, cur_a, sb, cur_b, tables.and_then(AtomTable::node_table)),
+            3 => match cmp_closures_head(
+                sa,
+                cur_a,
+                sb,
+                cur_b,
+                resolve_atom,
+                tables.and_then(AtomTable::fun_table),
+            ) {
                 ClosureCmp::Done(ord) => ord,
                 ClosureCmp::PushEnv(ea, eb) => {
                     for (&xa, &xb) in ea.iter().zip(eb.iter()).rev() {
@@ -723,7 +713,7 @@ fn beam_cmp_generic<
                     Ordering::Equal
                 }
             },
-            4 | 5 => cmp_port_or_pid(sa, cur_a, sb, cur_b, nodes),
+            4 | 5 => cmp_port_or_pid(sa, cur_a, sb, cur_b, tables.and_then(AtomTable::node_table)),
             6 => {
                 if cur_a.0 == EMPTY_TUPLE_RAW && cur_b.0 == EMPTY_TUPLE_RAW {
                     Ordering::Equal
@@ -838,7 +828,7 @@ fn beam_cmp_generic<
                                 *kb,
                                 true,
                                 resolve_atom,
-                                nodes,
+                                tables,
                             )
                         });
                         pb.sort_by(|(ka, _), (kb, _)| {
@@ -849,7 +839,7 @@ fn beam_cmp_generic<
                                 *kb,
                                 true,
                                 resolve_atom,
-                                nodes,
+                                tables,
                             )
                         });
                     }
@@ -1115,6 +1105,7 @@ fn cmp_closures_head<'a, 'b, 's, SA: CompareSource<'a>, SB: CompareSource<'b>>(
     sb: SB,
     b: RawWord,
     resolve_atom: Option<&dyn Fn(u32) -> &'s str>,
+    funs: Option<&FunIdentityTable>,
 ) -> ClosureCmp<'a, 'b> {
     let (Some(ta), Some(tb)) = (sa.object_tail(a, TAG_BOXED), sb.object_tail(b, TAG_BOXED)) else {
         return ClosureCmp::Done(a.0.cmp(&b.0));
@@ -1142,22 +1133,80 @@ fn cmp_closures_head<'a, 'b, 's, SA: CompareSource<'a>, SB: CompareSource<'b>>(
         return ClosureCmp::Done(ord);
     }
 
-    let mod_a = packed_a as u32;
-    let lam_a = (packed_a >> 32) as u32;
-    let len_a = RawWord::header_payload(ha.0);
-    let mod_b = packed_b as u32;
-    let lam_b = (packed_b >> 32) as u32;
-    let len_b = RawWord::header_payload(hb.0);
-    let ord = cmp_atom_ids(mod_a, mod_b, resolve_atom)
-        .then_with(|| lam_a.cmp(&lam_b))
-        .then_with(|| len_a.cmp(&len_b));
-    if ord != Ordering::Equal || len_a == 0 {
-        return ClosureCmp::Done(ord);
-    }
-    let (Some(ea), Some(eb)) = (ta.get(2..2 + len_a), tb.get(2..2 + len_b)) else {
+    // ERTS orders local funs by their fun entries' module, index and `old_uniq`, then
+    // by their number of free variables and the variables (`utils.c`, `FUN_DEF`).
+    let (Some(id_a), Some(id_b)) = (
+        local_fun_key(ta, (ha.0 >> 7) as u8, packed_a, funs),
+        local_fun_key(tb, (hb.0 >> 7) as u8, packed_b, funs),
+    ) else {
         return ClosureCmp::Done(a.0.cmp(&b.0));
     };
+    let ord = cmp_atom_ids(id_a.module_atom, id_b.module_atom, resolve_atom)
+        .then_with(|| id_a.index.cmp(&id_b.index))
+        .then_with(|| match (id_a.old_uniq, id_b.old_uniq) {
+            (Some(ua), Some(ub)) => ua.cmp(&ub),
+            _ => Ordering::Equal,
+        })
+        .then_with(|| id_a.env.len().cmp(&id_b.env.len()));
+    if ord != Ordering::Equal || id_a.env.is_empty() {
+        return ClosureCmp::Done(ord);
+    }
+    let (ea, eb) = (id_a.env, id_b.env);
     ClosureCmp::PushEnv(ea, eb)
+}
+
+/// What term order reads from a local fun: its fun entry's module, index and `old_uniq`,
+/// and its free variables.
+struct LocalFunKey<'w> {
+    module_atom: u32,
+    /// ERTS's `int` fields, compared as signed.
+    index: i32,
+    /// `None` for a fun with no recorded generation, which orders by its module and
+    /// lambda alone.
+    old_uniq: Option<i32>,
+    env: &'w [RawWord],
+}
+
+/// The key of the local fun whose boxed words are `words`: a decoded fun carries its
+/// entry, a generation's fun reads it from `funs`, and an atom-keyed one (or one with
+/// no recorded generation) names its module word and lambda position directly.
+fn local_fun_key<'w>(
+    words: &'w [RawWord],
+    flags: u8,
+    packed: u64,
+    funs: Option<&FunIdentityTable>,
+) -> Option<LocalFunKey<'w>> {
+    let len = RawWord::header_payload(words.first()?.0);
+    let payload = words.get(2..2 + len)?;
+    let lambda = (packed >> 32) as u32;
+    if flags & CLOSURE_FLAG_WIRE_FUN != 0 {
+        // `[(arity << 32) | old_index, old_uniq, uniq, creator | free variables]`.
+        let old_uniq = payload.get(1)?.as_small()? as i32;
+        return Some(LocalFunKey {
+            module_atom: packed as u32,
+            index: lambda as i32,
+            old_uniq: Some(old_uniq),
+            env: payload.get(4..)?,
+        });
+    }
+    // A VM without a fun table (no code server) orders a generation's funs by its id.
+    if flags & CLOSURE_FLAG_HAS_MOD_ID != 0
+        && let Some((module_atom, index, old_uniq)) =
+            funs.and_then(|table| table.lambda(packed as u32, lambda))
+    {
+        return Some(LocalFunKey {
+            module_atom,
+            index,
+            old_uniq: Some(old_uniq),
+            env: payload,
+        });
+    }
+    Some(LocalFunKey {
+        module_atom: packed as u32,
+        index: lambda as i32,
+        old_uniq: None,
+        env: payload,
+    })
 }
 
 /// Global Erlang type rank:

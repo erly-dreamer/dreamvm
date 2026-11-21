@@ -8531,7 +8531,10 @@ impl SchedulerShard {
 
         let lam_idx = (packed >> 32) as usize;
         let mod_id = if (flags & CLOSURE_FLAG_HAS_MOD_ID) != 0 {
-            packed as u32
+            let Some((id, _)) = self.code_server.fun_generation(packed as u32) else {
+                return Err(DetachedTerm::immediate(RawWord::atom(ATOM_BADFUN)));
+            };
+            id
         } else {
             let def_mod_atom = packed as u32;
             let Some(id) = self.code_server.active_id_of(def_mod_atom) else {

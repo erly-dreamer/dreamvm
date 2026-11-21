@@ -746,6 +746,14 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     // crossed a wire. Drives the two convergence_fun_gen generations above from
     // both ends of a two-node topology. Source: sources/convergence_fun_dist.erl.
     "convergence_fun_dist",
+    // Local-fun term order and entry identity: module names, indices, free
+    // variables, two loads of the same code and a purged fun's wire form. Drives
+    // the two convergence_fun_gen generations above. Sources:
+    // sources/fun_order_probe.erl, sources/fun_order_alpha.erl,
+    // sources/fun_order_zeta.erl.
+    "fun_order_probe",
+    "fun_order_alpha",
+    "fun_order_zeta",
     // The application-shaped mixed-loop target: yielding, collecting, receiving
     // and served-process entry points called both by the pure-BEAM differential
     // and by the Rust-side native loop. Source:

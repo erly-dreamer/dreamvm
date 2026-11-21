@@ -819,6 +819,7 @@ impl<'a> LowerCtx<'a> {
             record_defs: rdefs.into_boxed_slice(),
             native_record_ops: nops.into_boxed_slice(),
             md5: meta.md5,
+            fun_entry_id: u32::MAX,
             raw_sha256: meta.raw_sha256,
             attributes_lit: meta.attributes_lit,
             compile_info_lit: meta.compile_info_lit,

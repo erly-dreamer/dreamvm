@@ -14,10 +14,12 @@ use std::collections::HashMap;
 use std::sync::RwLock;
 
 pub mod float_fmt;
+pub mod fun_identity;
 pub mod local_ref;
 mod otp_atoms;
 
 pub use float_fmt::{format_float, format_float_scientific};
+pub use fun_identity::{FunIdentity, FunIdentityTable};
 pub use local_ref::{
     MAX_REFERENCE, REF_ID_LIMIT, alloc_ref_id, local_ref_from_numbers, local_ref_numbers,
 };
@@ -164,6 +166,10 @@ pub const ATOM_PORT: u32 = static_atom("port");
 pub const ATOM_INIT: u32 = static_atom("init");
 
 pub const CLOSURE_FLAG_EXT_FUN: u8 = 1 << 0;
+/// Set in `HDR_CLOSURE` `flags` when `packed as u32` stores an exact `CodeServer` `mod_id`
+/// (allowing closures created in `pending` or `old` to resolve their exact generation, and
+/// raising `{badfun, Fun}` once `old` is purged).
+pub const CLOSURE_FLAG_HAS_MOD_ID: u8 = 1 << 1;
 pub const CLOSURE_FLAG_WIRE_FUN: u8 = 1 << 2;
 pub const BIG_INT_FLAG_NEGATIVE: u8 = 1 << 0;
 pub const NATIVE_REC_FLAG_EXPORTED: u8 = 1 << 0;
@@ -898,6 +904,7 @@ pub struct AtomTable {
     /// The same VM's node table, so term order can compare the node names of pids,
     /// ports and references wherever it resolves atoms.
     nodes: std::sync::OnceLock<std::sync::Arc<NodeIdentityTable>>,
+    funs: std::sync::OnceLock<std::sync::Arc<FunIdentityTable>>,
 }
 
 struct AtomTableInner {
@@ -949,6 +956,7 @@ impl AtomTable {
             inner: RwLock::new(AtomTableInner { by_id, by_str }),
             limit,
             nodes: std::sync::OnceLock::new(),
+            funs: std::sync::OnceLock::new(),
         }
     }
 
@@ -961,6 +969,17 @@ impl AtomTable {
     #[must_use]
     pub fn node_table(&self) -> Option<&NodeIdentityTable> {
         self.nodes.get().map(std::sync::Arc::as_ref)
+    }
+
+    /// Attaches this VM's fun identity table; the first attachment wins.
+    pub fn attach_fun_table(&self, funs: std::sync::Arc<FunIdentityTable>) {
+        let _ = self.funs.set(funs);
+    }
+
+    /// This VM's fun identity table, when one is attached.
+    #[must_use]
+    pub fn fun_table(&self) -> Option<&FunIdentityTable> {
+        self.funs.get().map(std::sync::Arc::as_ref)
     }
 
     /// Interns a VM-defined name without consulting the [`AtomLimit`].

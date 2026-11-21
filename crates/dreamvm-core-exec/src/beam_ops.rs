@@ -548,8 +548,8 @@ pub fn eval_is_function2(
     .unwrap_or(false)
 }
 
-/// The code that made a local fun: its generation when the fun names one, which a purge
-/// leaves as retained lambdas, else the current code of its module.
+/// The code that made a local fun: the loaded generation its fun entry runs, else the
+/// lambdas a purge retained for the entry, else the current code of its module.
 pub(crate) fn local_fun_code<'a>(
     code_server: Option<&'a CodeServer>,
     current: &'a CodeModule,
@@ -559,7 +559,10 @@ pub(crate) fn local_fun_code<'a>(
     use dreamvm_core_code::FunCode;
     let defining = packed as u32;
     if (flags & CLOSURE_FLAG_HAS_MOD_ID) != 0 {
-        code_server?.fun_code(defining)
+        let cs = code_server?;
+        cs.fun_generation(defining)
+            .map(|(_, module)| FunCode::Loaded(module))
+            .or_else(|| cs.fun_code(defining))
     } else if defining == current.name_atom {
         Some(FunCode::Loaded(current))
     } else {
@@ -3329,7 +3332,7 @@ pub fn exec_make_fun3(env: &mut InterpTurnEnv<'_, '_>, dst: Reg16, desc_idx: usi
     let (cls_flags, packed) = if env.code_server.is_some() {
         (
             CLOSURE_FLAG_HAS_MOD_ID,
-            (*env.active_mod_id as u64) | ((desc.lambda_idx as u64) << 32),
+            u64::from(env.module.fun_entry_id) | ((desc.lambda_idx as u64) << 32),
         )
     } else {
         (
@@ -3749,17 +3752,7 @@ fn exec_call_fun_impl<'code>(
     let lam_idx = (packed >> 32) as usize;
     if (flags & CLOSURE_FLAG_HAS_MOD_ID) != 0 {
         let mod_id = packed as u32;
-        // A fun of a purged generation runs the current code when that is the same code: ERTS
-        // keys fun entries by module and `uniq`, so a reload re-binds them.
-        let generation = env.code_server.and_then(|cs| match cs.fun_code(mod_id)? {
-            dreamvm_core_code::FunCode::Loaded(module) => Some((mod_id, module)),
-            dreamvm_core_code::FunCode::Retired(retired) => {
-                let current = cs.active_id_of(retired.module)?;
-                cs.get_by_id(current)
-                    .filter(|module| module.md5 == retired.md5)
-                    .map(|module| (current, module))
-            }
-        });
+        let generation = env.code_server.and_then(|cs| cs.fun_generation(mod_id));
         let Some((mod_id, target_mod)) = generation else {
             // ERTS sends a call into purged fun code to `error_handler:undefined_lambda/3`,
             // which reloads the module or raises `undef`. A module that has current code
@@ -8096,17 +8089,18 @@ pub(crate) fn encode_trace_message(
     };
     let lambda = |flags: u8, packed: u64| -> Option<LocalFunWireMeta> {
         let lam_idx = (packed >> 32) as usize;
-        let mod_id = if (flags & CLOSURE_FLAG_HAS_MOD_ID) != 0 {
-            packed as u32
+        let code = if (flags & CLOSURE_FLAG_HAS_MOD_ID) != 0 {
+            code_server.fun_code(packed as u32)?
         } else {
-            code_server.active_id_of(packed as u32)?
+            dreamvm_core_code::FunCode::Loaded(
+                code_server.get_by_id(code_server.active_id_of(packed as u32)?)?,
+            )
         };
-        let module = code_server.get_by_id(mod_id)?;
-        let lam = module.lambdas.get(lam_idx)?;
+        let lam = code.lambdas().get(lam_idx)?;
         Some(LocalFunWireMeta {
-            mod_atom: module.name_atom,
+            mod_atom: code.module(),
             arity: lam.arity,
-            uniq: module.md5,
+            uniq: code.md5(),
             index: lam.index,
             old_index: lam.old_index as i32,
             old_uniq: lam.old_uniq as i32,

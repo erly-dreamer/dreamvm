@@ -5350,6 +5350,7 @@ impl CoreVm {
             // external pid that crosses between them keeps its node.
             let mut cs = CodeServer::with_node_table(Arc::clone(&nodes));
             atoms.attach_node_table(Arc::clone(&nodes));
+            atoms.attach_fun_table(Arc::clone(&cs.fun_identities));
             // BEAM code reads the node's identity from the code server; an
             // unnamed VM keeps OTP's `nonode@nohost` with creation 0.
             if node_atom.as_str() != "nonode@nohost" {

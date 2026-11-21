@@ -15,8 +15,8 @@ use crate::ets_tree::{AvlShape, StackEntry};
 use dreamvm_core_word::{
     AtomTable, EMPTY_TUPLE_RAW, HDR_BIG_INT, HDR_CLOSURE, HDR_COLD_HANDLE, HDR_EXTERNAL_ID,
     HDR_FLATMAP, HDR_FLOAT, HDR_HAMT_NODE, HDR_HEAP_BIN, HDR_LOCAL_REF, HDR_REFC_BIN, HDR_SUB_BIN,
-    HDR_SUBTAG_MASK, HDR_TUPLE, NodeIdentityTable, RawWord, SMALL_MAX, SMALL_MIN, SPACE_DETACHED,
-    SPACE_LITERAL, SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_MASK, TAG_OVERFLOW, TAG_TUPLE,
+    HDR_SUBTAG_MASK, HDR_TUPLE, RawWord, SMALL_MAX, SMALL_MIN, SPACE_DETACHED, SPACE_LITERAL,
+    SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_MASK, TAG_OVERFLOW, TAG_TUPLE,
 };
 
 use crate::bigint::OwnedBigInt;
@@ -1112,8 +1112,8 @@ pub fn term_eq_exact_cross<'a, 'b, SA: TermSource<'a>, SB: TermSource<'b>>(
 
 /// Cross-source OTP 29 total term comparison (`exact == true` for `=:=`/map-key order;
 /// `exact == false` for `==`, `<`, `=<`, `>`, `>=`, and `ordered_set`), delegating to
-/// `compare::beam_cmp_cross`. `nodes` names this VM's node and the remote ones, so
-/// pids, ports and references order as the general term order puts them.
+/// `compare::beam_cmp_cross`. `atoms` carries this VM's node and fun tables, so pids,
+/// ports, references and local funs order as the general term order puts them.
 #[inline]
 pub fn term_cmp_cross<'a, 'b, 's, SA: TermSource<'a>, SB: TermSource<'b>>(
     sa: SA,
@@ -1122,9 +1122,9 @@ pub fn term_cmp_cross<'a, 'b, 's, SA: TermSource<'a>, SB: TermSource<'b>>(
     b: RawWord,
     exact: bool,
     resolve_atom: Option<&dyn Fn(u32) -> &'s str>,
-    nodes: Option<&NodeIdentityTable>,
+    atoms: Option<&AtomTable>,
 ) -> Ordering {
-    beam_cmp_cross(CmpSrc(sa), a, CmpSrc(sb), b, exact, resolve_atom, nodes)
+    beam_cmp_cross(CmpSrc(sa), a, CmpSrc(sb), b, exact, resolve_atom, atoms)
 }
 
 pub(crate) fn map_lookup_exact<'a, 'b, SM: TermSource<'a>, SK: TermSource<'b>>(
@@ -1600,7 +1600,7 @@ impl OrderedSetStore {
                         entry.key_word,
                         false,
                         Some(&resolver),
-                        tbl.node_table(),
+                        Some(tbl),
                     )
                 })
             }),
@@ -3388,7 +3388,7 @@ fn term_cmp_named<'a, 'b, SA: TermSource<'a>, SB: TermSource<'b>>(
 ) -> Ordering {
     atoms.with_read_slice(|slice| {
         let resolver = |id: u32| slice.get(id as usize).map(String::as_str).unwrap_or("");
-        term_cmp_cross(sa, a, sb, b, false, Some(&resolver), atoms.node_table())
+        term_cmp_cross(sa, a, sb, b, false, Some(&resolver), Some(atoms))
     })
 }
 

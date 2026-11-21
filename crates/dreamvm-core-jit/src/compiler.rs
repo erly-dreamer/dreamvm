@@ -3735,15 +3735,11 @@ impl<'m> LowerState<'m> {
                         .iconst(types::I64, RawWord::closure_header(env_len, 0).0 as i64);
                     let hdr_val = bx.ins().select(cs_cond, hdr_id, hdr_atom);
 
-                    let mod_id32 = bx.ins().load(
-                        types::I32,
-                        MemFlags::trusted(),
-                        self.val_ctx,
-                        OFF_CTX_ACTIVE_MOD_ID,
+                    // The generation's funs name its fun entry (`CodeModule::fun_entry_id`).
+                    let packed_id = bx.ins().iconst(
+                        types::I64,
+                        (u64::from(self.module.fun_entry_id) | ((lam_idx as u64) << 32)) as i64,
                     );
-                    let mod_id64 = bx.ins().uextend(types::I64, mod_id32);
-                    let lam_hi = bx.ins().iconst(types::I64, ((lam_idx as u64) << 32) as i64);
-                    let packed_id = bx.ins().bor(mod_id64, lam_hi);
                     let packed_atom = bx.ins().iconst(
                         types::I64,
                         ((self.module.name_atom as u64) | ((lam_idx as u64) << 32)) as i64,
@@ -3814,14 +3810,13 @@ impl<'m> LowerState<'m> {
                     let exp_low15 = ((CLOSURE_FLAG_HAS_MOD_ID as i64) << 7) | (HDR_CLOSURE as i64);
                     let is_mod_cls = bx.ins().icmp_imm(IntCC::Equal, low15, exp_low15);
 
+                    // A fun of this code's entry runs this code.
                     let cls_mod32 = bx.ins().ireduce(types::I32, packed);
-                    let cur_mod32 = bx.ins().load(
-                        types::I32,
-                        MemFlags::trusted(),
-                        self.val_ctx,
-                        OFF_CTX_ACTIVE_MOD_ID,
+                    let same_mod = bx.ins().icmp_imm(
+                        IntCC::Equal,
+                        cls_mod32,
+                        i64::from(self.module.fun_entry_id),
                     );
-                    let same_mod = bx.ins().icmp(IntCC::Equal, cls_mod32, cur_mod32);
                     let ok_same = bx.ins().band(is_mod_cls, same_mod);
                     let lam_check_blk = bx.create_block();
                     bx.ins().brif(ok_same, lam_check_blk, &[], slow_blk, &[]);

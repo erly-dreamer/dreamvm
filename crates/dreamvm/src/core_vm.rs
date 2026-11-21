@@ -309,6 +309,7 @@ impl CoreVm {
         let code_path = Arc::new(RwLock::new(CodePath::new()));
         let mut cs = CodeServer::new();
         atoms.attach_node_table(Arc::clone(&cs.nodes));
+        atoms.attach_fun_table(Arc::clone(&cs.fun_identities));
         install_code_path_hooks(&mut cs, &code_path);
         seed_core_boot_persistent_terms(&cs, &atoms);
 

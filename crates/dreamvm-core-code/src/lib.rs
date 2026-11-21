@@ -1452,10 +1452,7 @@ pub const MODULE_FLAG_OLD_GEN: u8 = 1 << 1;
 /// Set once `erlang:load_nif/2` commits a NIF library to this exact module instance
 /// (`erl_nif.c` `this_mi->nif`).
 pub const MODULE_FLAG_NIF_LOADED: u8 = 1 << 2;
-/// Set in `HDR_CLOSURE` `flags` when `packed as u32` stores an exact `CodeServer` `mod_id`
-/// (allowing closures created in `pending` or `old` to resolve their exact generation, and
-/// raising `{badfun, Fun}` once `old` is purged!).
-pub const CLOSURE_FLAG_HAS_MOD_ID: u8 = 0x02;
+pub use dreamvm_core_word::CLOSURE_FLAG_HAS_MOD_ID;
 /// High-32-bit tag in `TurnOutcome::TRAP` `payload` indicating an external caller parked
 /// awaiting initial `on_load` completion for `mod_atom` (`payload as u32`).
 pub const TRAP_ON_LOAD_MAGIC: u32 = 0x4F4E_4C44;
@@ -1751,6 +1748,10 @@ pub struct CodeModule {
     pub record_defs: Box<[RecordDefDesc], OriginAlloc<Code>>,
     pub native_record_ops: Box<[NativeRecordOp], OriginAlloc<Code>>,
     pub md5: [u8; 16],
+    /// The generation whose `mod_id` this generation's funs carry: the first of its
+    /// module published with the same `md5`, as ERTS shares one fun entry between loads
+    /// of the same code. Set when the code server publishes it.
+    pub fun_entry_id: u32,
     pub raw_sha256: [u8; 32],
     pub attributes_lit: RawWord,
     pub compile_info_lit: RawWord,
@@ -1845,6 +1846,7 @@ impl CodeModule {
             record_defs: alloc_code_vec_with(0, |_| unreachable!()),
             native_record_ops: alloc_code_vec_with(0, |_| unreachable!()),
             md5: [0; 16],
+            fun_entry_id: u32::MAX,
             raw_sha256: [0; 32],
             attributes_lit: RawWord::nil(),
             compile_info_lit: RawWord::nil(),
@@ -2213,6 +2215,9 @@ pub struct CodeServerShared {
     pub persistent_terms: dreamvm_core_heap::persistent_term::CorePersistentTermTable,
     pub app_env: dreamvm_core_heap::app_env::AppEnvTable,
     pub nodes: Arc<dreamvm_core_word::NodeIdentityTable>,
+    /// Each published generation's fun identities, which term order reads
+    /// through the VM's `AtomTable`.
+    pub fun_identities: Arc<dreamvm_core_word::FunIdentityTable>,
     pub local_vm_id: std::sync::RwLock<dreamvm_core_heap::etf_wire::VmIdentity>,
     pub real_application_controller: core::sync::atomic::AtomicBool,
     /// Exports of one module answered by another, set once per VM (see
@@ -2242,6 +2247,9 @@ pub struct CodeServerShared {
     /// Lambda tables of purged generations, by module id. They grow with each purge of a
     /// module that defines funs; see the crate scope doc.
     retired_lambdas: std::sync::RwLock<HashMap<u32, Arc<RetiredLambdas>>>,
+    /// The first generation published for each `(module, md5)`: the fun entry its funs,
+    /// and every later load of the same code's funs, name (see `CodeModule::fun_entry_id`).
+    fun_entries: std::sync::RwLock<HashMap<(u32, [u8; 16]), u32>>,
     failed_autoloads: std::sync::RwLock<std::collections::HashSet<u32>>,
     /// Modules whose autoloaded image's `on_load` did not return `ok`.
     failed_on_loads: std::sync::RwLock<std::collections::HashSet<u32>>,
@@ -2499,6 +2507,7 @@ impl CodeServer {
                 literals,
                 app_env: dreamvm_core_heap::app_env::AppEnvTable::new(),
                 nodes,
+                fun_identities: Arc::default(),
                 local_vm_id: std::sync::RwLock::new(dreamvm_core_heap::etf_wire::VmIdentity {
                     node_atom_id: 0,
                     node_name: "nonode@nohost".to_owned(),
@@ -2519,6 +2528,7 @@ impl CodeServer {
                 autoload_kept: core::sync::atomic::AtomicBool::new(false),
                 code_server_started: core::sync::atomic::AtomicBool::new(false),
                 retired_lambdas: std::sync::RwLock::new(HashMap::new()),
+                fun_entries: std::sync::RwLock::new(HashMap::new()),
                 failed_autoloads: std::sync::RwLock::new(std::collections::HashSet::new()),
                 failed_on_loads: std::sync::RwLock::new(std::collections::HashSet::new()),
                 dynamic_code_paths: std::sync::RwLock::new(Vec::new()),
@@ -3329,9 +3339,9 @@ impl CodeServer {
             .and_then(|o| o.as_deref())
     }
 
-    /// The closure `(flags, packed)` of the local fun that `module`'s generation with MD5
-    /// `uniq` makes at lambda `index`, as ERTS finds a decoded fun's entry: the current
-    /// generation, the old one, or one a purge removed.
+    /// The closure `(flags, packed)` of the local fun that `module`'s code with MD5 `uniq`
+    /// makes at lambda `index`, as ERTS finds a decoded fun's entry. The entry outlives a
+    /// purge of the code that made it.
     pub fn local_fun_closure(
         &self,
         module: u32,
@@ -3340,37 +3350,39 @@ impl CodeServer {
         uniq: &[u8; 16],
         num_free: usize,
     ) -> Option<(u8, u64)> {
-        let slot = self.slots.get(&module);
-        let loaded = [
-            slot.and_then(|s| s.curr.as_ref().map(|&(id, _)| id)),
-            slot.and_then(|s| s.old.as_ref().map(|&(id, _)| id)),
-        ];
-        let retired = self
+        let entry = *self
             .shared
-            .retired_lambdas
+            .fun_entries
             .read()
             .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .filter(|(_, r)| r.module == module && &r.md5 == uniq)
-            .map(|(&id, _)| id)
-            .collect::<Vec<_>>();
-        loaded
+            .get(&(module, *uniq))?;
+        let code = self.fun_code(entry)?;
+        let at = code.lambdas().iter().position(|l| {
+            l.index == index && l.arity == arity && usize::from(l.num_free) == num_free
+        })?;
+        Some((
+            CLOSURE_FLAG_HAS_MOD_ID,
+            ((at as u64) << 32) | u64::from(entry),
+        ))
+    }
+
+    /// The generation a call of a fun of entry `mod_id` runs: the newest loaded generation
+    /// of its module with the entry's code, as ERTS re-binds a fun entry when the same code
+    /// loads again. `None` once no loaded generation has that code.
+    pub fn fun_generation(&self, mod_id: u32) -> Option<(u32, &CodeModule)> {
+        let (module, md5) = match self.fun_code(mod_id)? {
+            FunCode::Loaded(code) => (code.name_atom, code.md5),
+            FunCode::Retired(retired) => (retired.module, retired.md5),
+        };
+        [self.active_id_of(module), self.old_id_of(module)]
             .into_iter()
             .flatten()
-            .chain(retired)
-            .find_map(|mod_id| {
-                let code = self.fun_code(mod_id)?;
-                if &code.md5() != uniq {
-                    return None;
-                }
-                let at = code.lambdas().iter().position(|l| {
-                    l.index == index && l.arity == arity && usize::from(l.num_free) == num_free
-                })?;
-                Some((
-                    CLOSURE_FLAG_HAS_MOD_ID,
-                    ((at as u64) << 32) | u64::from(mod_id),
-                ))
+            .find_map(|id| {
+                self.get_by_id(id)
+                    .filter(|code| code.md5 == md5)
+                    .map(|code| (id, code))
             })
+            .or_else(|| self.get_by_id(mod_id).map(|code| (mod_id, code)))
     }
 
     /// The code a fun of generation `mod_id` was made by, loaded or purged.
@@ -3557,7 +3569,14 @@ impl CodeServer {
         }
         self.commit_export_stubs();
         let mod_id = self.modules_by_id.len() as u32;
-        self.relocate_module_literals(&mut module, mod_id);
+        module.fun_entry_id = *self
+            .shared
+            .fun_entries
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry((name_atom, module.md5))
+            .or_insert(mod_id);
+        self.relocate_module_literals(&mut module);
 
         let slot = self
             .slots
@@ -3568,6 +3587,17 @@ impl CodeServer {
             .flags
             .store(MODULE_FLAG_ON_LOAD_PENDING, Ordering::Release);
 
+        self.shared.fun_identities.record(
+            mod_id,
+            dreamvm_core_word::FunIdentity {
+                module_atom: name_atom,
+                lambdas: module
+                    .lambdas
+                    .iter()
+                    .map(|lambda| (lambda.index as i32, lambda.old_uniq as i32))
+                    .collect(),
+            },
+        );
         let arc_mod = Arc::new(module);
         self.modules_by_id.push(Some(Arc::clone(&arc_mod)));
         self.module_atoms_by_id.push(name_atom);
@@ -3845,7 +3875,7 @@ impl CodeServer {
     /// `SPACE_LITERAL` pointers onto it. The block is published when a reader first
     /// needs it: a process adopts [`Self::global_literals`] before it runs code of this
     /// version, so it never sees an unpublished module's literal pointer.
-    fn relocate_module_literals(&mut self, module: &mut CodeModule, mod_id: u32) {
+    fn relocate_module_literals(&mut self, module: &mut CodeModule) {
         if module.literal_pool.len() <= 1 {
             module.literal_pool = self.shared.literals.snapshot();
             return;
@@ -3860,7 +3890,7 @@ impl CodeServer {
                 .insert(tail.len(), otp_words, Arc::from([]), |base, dst| {
                     delta = base - 1;
                     let mut out = Vec::with_capacity(tail.len());
-                    relocate_literal_words(tail, &mut out, delta, mod_id);
+                    relocate_literal_words(tail, &mut out, delta, module.fun_entry_id);
                     dst.copy_from_slice(&out);
                 });
         module.literal_block = Some(block.base);
@@ -3901,7 +3931,8 @@ fn module_literal_area_words(module: &CodeModule) -> usize {
 }
 
 /// Appends a module's literal objects (`tail`, its pool after the reserved `[]`) to
-/// `out`, shifting each literal pointer by `delta` and stamping local funs with `mod_id`.
+/// `out`, shifting each literal pointer by `delta` and stamping local funs with their fun
+/// entry's `mod_id`.
 fn relocate_literal_words(tail: &[RawWord], out: &mut Vec<RawWord>, delta: usize, mod_id: u32) {
     let mut cursor = 0usize;
     while cursor < tail.len() {
