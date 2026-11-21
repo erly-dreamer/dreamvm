@@ -94,6 +94,16 @@ same reason. These cannot be fixed in the driver without copying `init.erl`.
 - **Arguments.** The launcher must pass OTP's `BootArgs` shape (binaries,
   `-flag` groups and `-extra`) to `init:boot/1`, after DREAM-only options are
   removed. `dreamvm_user_io`'s argument projections then disappear.
+- **`-bindir`.** As `erl` does, every boot passes `-bindir` after `-root`:
+  `CoreVm::set_init_args` adds it when a caller gives `-root` alone, and the
+  SDK's host init surrogate passes it too. `inet_db` resolves the host name as
+  it starts, and on Linux with no configured domain that runs
+  `inet_gethost_native`, which opens `<bindir>/inet_gethost`. An installed OTP
+  root supplies its `erts-<vsn>/bin`. The build packs that one executable into
+  the embedded OTP archive (mode 0755), and `dreamvm_core_code::otp_bindir`
+  writes it once to `$XDG_CACHE_HOME/dreamvm/erts-bin/<digest>` (else
+  `$HOME/.cache`, else the temporary directory) and names that directory, so
+  an embedded boot resolves hosts as an installed OTP does.
 - **Runtime profile and configuration.** The `dream.toml` logger level, ring
   buffer handler, and `--start` applications are DREAM extensions. They need a
   boot-script or `-s` form that runs after `init`'s own steps, not a splice

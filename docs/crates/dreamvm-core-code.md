@@ -29,7 +29,10 @@ and `pending` `on_load` module lifecycles inside `CodeServer`.
   `ApplicationBundle`, `EmbeddedApplication`, `EmbeddedArchive`, `.ez` archive
   caching (`ez_archive`), OTP `.boot` script parsing (`BootScript`,
   `parse_boot_script`), `.app`/`sys.config`/`vm.args` parsing (`artifacts`),
-  and `application_controller:start/1` descriptor packing (`app_descriptor`),
+  `application_controller:start/1` descriptor packing (`app_descriptor`), and
+  the boot `-bindir` (`erts_bindir::otp_bindir`: an installed root's
+  `erts-<vsn>/bin`, or the embedded OTP archive's `inet_gethost` written once
+  to a per-user cache directory),
   plus link-time NIF package interception metadata (`nif_interception`,
   `register_nif_interception!`). The atoms a static NIF library creates as it
   loads are already in core-word's boot atom table at OTP's indices, so an
