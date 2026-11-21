@@ -83,6 +83,15 @@ flagged inside a row is tracked in `backlog.md`.
 
 ### ADDRESS: parity gaps to close
 
+- **Boot does not start the dirty-process signal handlers.** `erl_init.c` starts
+  `erts_code_purger`, `erts_literal_area_collector`, three
+  `erts_dirty_process_signal_handler` processes (normal, high and max priority)
+  and then `erts_trace_cleaner`. DREAM starts the other three in that order but
+  not the handlers, so every pid allocated after the literal-area collector,
+  `erts_trace_cleaner`'s and `init`'s included, is three serials lower than on
+  OTP. Closing the gap means starting the handler processes, which also need
+  the dirty-scheduler signal requests they serve.
+
 - **`erts_debug:size_shared/1` of a large map.** OTP's `size_shared` counts a
   large map's trie above its `flat_size` (216 against 148 words for 40 integer
   keys); DREAM counts it at `flat_size`. Small maps, and maps reached through
