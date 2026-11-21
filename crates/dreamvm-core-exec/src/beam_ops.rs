@@ -4635,9 +4635,16 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                     is_tail,
                     kctx,
                 );
+                // A trap, or a send parked on a busy port or connection, re-runs this
+                // `apply/3`, which must find its own arguments again.
+                let reruns = env
+                    .cold_suspended
+                    .as_ref()
+                    .is_some_and(|c| c.parked_on_busy_port);
                 if let Err(out) = &res
-                    && out.kind == dreamvm_core_actor::TurnKind::Trap
-                    && dreamvm_core_code::unpack_halt_trap_payload(out.payload).is_none()
+                    && (reruns
+                        || out.kind == dreamvm_core_actor::TurnKind::Trap
+                            && dreamvm_core_code::unpack_halt_trap_payload(out.payload).is_none())
                 {
                     env.regs[..saved_n].copy_from_slice(prev_regs.as_slice());
                 }
@@ -9289,7 +9296,10 @@ fn eval_system_info(
             RawWord::small(if set == 0 { 2 * schedulers } else { set } as i64)
         }
         "atom_count" => RawWord::small(atoms.count() as i64),
-        "dist_buf_busy_limit" => RawWord::small(1_048_576),
+        "dist_buf_busy_limit" => RawWord::small(kctx.map_or(
+            dreamvm_core_actor::kernel::DEFAULT_DIST_BUF_BUSY_LIMIT,
+            |k| k.dir.dist_buf_busy_limit(),
+        ) as i64),
         "backtrace_depth" => RawWord::small(env.code_server.map_or(8, |cs| {
             i64::from(
                 cs.backtrace_depth
