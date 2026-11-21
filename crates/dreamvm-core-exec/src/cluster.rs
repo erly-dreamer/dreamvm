@@ -1489,8 +1489,7 @@ pub fn try_eval_kernel_bif<'code>(
         }
         ("hibernate", 3) => Some(eval_hibernate(env, pc, *reds)),
         ("list_to_port", 1) => {
-            // `make_internal_port(num)`: the number names the port, live or not.
-            let port = parse_port_text(env.heap, env.regs[0]).and_then(RawWord::port_from_number);
+            let port = parse_port_text(env.heap, env.regs[0]);
             Some(match port {
                 Some(port) => Ok(port),
                 None => Err(raise_beam_error(
@@ -5528,13 +5527,14 @@ fn read_dhandle(heap: &RegionOwner, handle: RawWord) -> Option<(u32, u64)> {
     Some((conn_id, read_local_ref_id(heap, entry)?))
 }
 
-/// The local port number named by a `#Port<0.N>` character list, as
-/// `erlang:list_to_port/1` reads it (`bif.c` `list_to_port_1`).
+/// The local port a `#Port<0.N>` character list names, as `erlang:list_to_port/1`
+/// reads it (`bif.c` `list_to_port_1`): `N` is the number `port_to_list/1` prints,
+/// a port's generation above its 32-bit slot.
 ///
-/// The `0` is the local node's channel number; no other channel is known. OTP
-/// accepts a number up to `ERTS_MAX_INTERNAL_PORT_NUMBER`; a port word holds 46
-/// bits of it, so a number above `2^46` raises `badarg` here.
-fn parse_port_text(heap: &RegionOwner, text: RawWord) -> Option<u64> {
+/// The `0` is the local node's channel number, and no other channel is known. OTP
+/// accepts numbers to `2^60 - 1`; a local port word holds 46 bits, so a larger
+/// number raises `badarg` here.
+fn parse_port_text(heap: &RegionOwner, text: RawWord) -> Option<RawWord> {
     // OTP copies at most 38 bytes into its parse buffer.
     const MAX_BYTES: usize = 38;
     let items = unpack_proper_list(heap, text)?;
@@ -5565,10 +5565,10 @@ fn parse_port_text(heap: &RegionOwner, text: RawWord) -> Option<u64> {
     let number = rest[..n].iter().fold(0_u64, |acc, &b| {
         acc.wrapping_mul(10).wrapping_add(u64::from(b - b'0'))
     });
-    if &rest[n..] != b">" || channel != 0 {
+    if &rest[n..] != b">" || channel != 0 || number >> 46 != 0 {
         return None;
     }
-    Some(number)
+    Some(RawWord::port(number as u32, (number >> 32) as u16))
 }
 
 pub(crate) fn alloc_local_ref_gc(env: &mut InterpTurnEnv<'_, '_>, ref_id: u64) -> RawWord {
