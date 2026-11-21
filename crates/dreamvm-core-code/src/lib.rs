@@ -2035,6 +2035,7 @@ pub struct CodeServerShared {
     /// Packages whose NIF surface DREAM served for a successful `load_nif/2`.
     observed_nif_interceptions: std::sync::Mutex<std::collections::BTreeSet<&'static str>>,
     breakpoints: breakpoints::BreakpointTable,
+    on_load_requests: breakpoints::OnLoadRequests,
     autoloader: std::sync::RwLock<Option<BeamAutoloadFn>>,
     failed_autoloads: std::sync::RwLock<std::collections::HashSet<u32>>,
     /// Modules whose autoloaded image's `on_load` did not return `ok`.
@@ -2203,6 +2204,7 @@ impl CodeServer {
                 nif_on_load: std::sync::RwLock::new(None),
                 observed_nif_interceptions: std::sync::Mutex::new(std::collections::BTreeSet::new()),
                 breakpoints: breakpoints::BreakpointTable::default(),
+                on_load_requests: breakpoints::OnLoadRequests::default(),
                 autoloader: std::sync::RwLock::new(None),
                 failed_autoloads: std::sync::RwLock::new(std::collections::HashSet::new()),
                 failed_on_loads: std::sync::RwLock::new(std::collections::HashSet::new()),
@@ -2726,10 +2728,30 @@ impl CodeServer {
         matched
     }
 
-    /// Drops a destroyed session's breakpoints.
+    /// Drops a destroyed session's breakpoints and on-load request.
     pub fn clear_session_breakpoints(&self, session: i64) {
         self.breakpoints.retain(|_, b| b.session != Some(session));
+        self.on_load_requests.forget(session);
         self.bump_trace_barrier_shared();
+    }
+
+    /// Merges `trace_pattern(on_load, ...)` into `session`'s on-load request,
+    /// which arms each module that becomes current from now on.
+    pub fn change_on_load_request(
+        &self,
+        session: Option<i64>,
+        op: breakpoints::BreakOp,
+        classes: breakpoints::BreakClasses,
+        spec: Option<breakpoints::TraceMatch>,
+        meta_tracer: RawWord,
+    ) {
+        self.on_load_requests
+            .change(session, op, classes, spec, meta_tracer);
+    }
+
+    /// `session`'s on-load request, off when it never made one.
+    pub fn on_load_request(&self, session: Option<i64>) -> breakpoints::OnLoadRequest {
+        self.on_load_requests.of(session)
     }
 
     /// Drops every breakpoint on `module`.
@@ -3030,6 +3052,12 @@ impl CodeServer {
         slot.epoch.bump();
         Self::sync_slot_gen_epochs(slot, &self.shared.mod_gen_epochs);
         self.epoch = self.epoch.wrapping_add(1);
+        // The module is current, so each session's on-load request arms it with
+        // module scope; an `on_load` hook ran before this, unarmed
+        // (`staging_epilogue` and `finish_after_on_load`, beam_bif_load.c).
+        for change in self.on_load_requests.changes() {
+            self.set_breakpoints(&change, Some(name_atom), None, None);
+        }
         Ok(pend_arc)
     }
 

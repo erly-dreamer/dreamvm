@@ -2812,8 +2812,10 @@ fn eval_trace_pattern(
         ));
     }
 
-    let mfa_name = atom_named(mfa_w);
-    if mfa_name.as_deref() == Some("on_load") {
+    // `on_load` stores the request for the code loaded later and matches
+    // nothing now (`change_on_load_trace_pattern`).
+    if atom_named(mfa_w).as_deref() == Some("on_load") {
+        cs.change_on_load_request(session.map(|(id, _)| id), op, classes, spec, meta_tracer);
         return Ok(RawWord::small(0));
     }
     // `{M, F, A}` names a function, or with trailing `'_'` all of a module's or
@@ -3164,6 +3166,80 @@ fn profile_term(
     list
 }
 
+/// `item` of a session's on-load request (`trace_info_on_load`,
+/// erl_bif_trace.c), or `None` for an unknown item. With the request off,
+/// every item, known or not, reads `false`; `all` lists five items, without
+/// `call_time` and `call_memory`.
+fn on_load_trace_info(
+    env: &mut InterpTurnEnv<'_, '_>,
+    atoms: &AtomTable,
+    request: &dreamvm_core_code::breakpoints::OnLoadRequest,
+    item: &str,
+) -> Option<RawWord> {
+    let false_w = RawWord::atom(ATOM_FALSE);
+    if !request.is_on {
+        return Some(false_w);
+    }
+    let classes = request.classes;
+    let breakpoint = classes.any();
+    let traced = if !breakpoint {
+        RawWord::atom(atoms.intern("global"))
+    } else if classes.local {
+        RawWord::atom(atoms.intern("local"))
+    } else {
+        false_w
+    };
+    let source = |env: &mut InterpTurnEnv<'_, '_>, spec: &Option<TraceMatch>| match spec {
+        Some(spec) => match_spec_term(env, spec),
+        None => RawWord::nil(),
+    };
+    let meta = if classes.meta && !request.meta_tracer.is_nil() {
+        request.meta_tracer
+    } else {
+        false_w
+    };
+    let flag = |on: bool| bool_word(on);
+    Some(match item {
+        "traced" => traced,
+        "match_spec" if !breakpoint || classes.local => source(env, &request.spec),
+        "match_spec" => false_w,
+        "meta" => meta,
+        "meta_match_spec" if classes.meta => source(env, &request.meta_spec),
+        "meta_match_spec" => false_w,
+        "call_count" => flag(classes.call_count),
+        "call_time" => flag(classes.call_time),
+        "call_memory" => flag(classes.call_memory),
+        "all" => {
+            let base = env.saved_words.len();
+            let match_spec = match &request.spec {
+                Some(spec) => match_spec_term(env, spec),
+                None if classes.local || !breakpoint => RawWord::nil(),
+                None => false_w,
+            };
+            env.saved_words.push(match_spec);
+            let meta_ms = match &request.meta_spec {
+                Some(spec) => match_spec_term(env, spec),
+                None if classes.meta => RawWord::nil(),
+                None => false_w,
+            };
+            let match_spec = env.saved_words[base];
+            env.saved_words.truncate(base);
+            alloc_keyed_list(
+                env,
+                atoms,
+                &[
+                    ("traced", traced),
+                    ("match_spec", match_spec),
+                    ("meta", meta),
+                    ("meta_match_spec", meta_ms),
+                    ("call_count", flag(classes.call_count)),
+                ],
+            )
+        }
+        _ => return None,
+    })
+}
+
 /// `item` of a function with `session`'s breakpoint `bp`, following
 /// `trace_info_func_epilogue` (erl_bif_trace.c): `false` for a function without
 /// the asked for kind; a `global` call trace excludes every breakpoint class
@@ -3313,10 +3389,20 @@ fn eval_trace_info(
     };
 
     let subj_name = subj.as_atom().and_then(|a| atoms.resolve(a));
-    // No `on_load` pattern is kept, so every item reads `false`
-    // (`trace_info_on_load`, erl_bif_trace.c).
-    if subj_name.as_deref() == Some("on_load") {
-        return Ok(alloc_tuple_gc(env, &[item, RawWord::atom(ATOM_FALSE)]));
+    if subj_name.as_deref() == Some("on_load")
+        && let Some(cs) = env.code_server
+    {
+        let request = cs.on_load_request(session);
+        let Some(value) = on_load_trace_info(env, atoms, &request, &item_name) else {
+            return Err(raise_beam_error(
+                env,
+                pc,
+                reds,
+                ATOM_ERROR,
+                RawWord::atom(ATOM_BADARG),
+            ));
+        };
+        return Ok(alloc_tuple_gc(env, &[item, value]));
     }
     // The tracing new processes start with (`trace_info_pid`); a default
     // tracer that has exited traces nothing (`get_new_p_tracing`).

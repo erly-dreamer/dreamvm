@@ -457,6 +457,183 @@ impl BreakpointTable {
     }
 }
 
+/// A session's `trace_pattern(on_load, ...)` request, which every module that
+/// becomes current later receives with module scope (the `on_load_*` fields of
+/// `ErtsTraceSession`, erl_bif_trace.c). A session starts with it off.
+#[derive(Clone)]
+pub struct OnLoadRequest {
+    pub session: Option<i64>,
+    pub is_on: bool,
+    /// No class means a `global` call trace.
+    pub classes: BreakClasses,
+    /// The call trace's match specification; `None` for the unconditional one.
+    pub spec: Option<TraceMatch>,
+    pub meta_spec: Option<TraceMatch>,
+    /// Nil without a meta tracer.
+    pub meta_tracer: RawWord,
+}
+
+impl OnLoadRequest {
+    fn off(session: Option<i64>) -> Self {
+        Self {
+            session,
+            is_on: false,
+            classes: BreakClasses::default(),
+            spec: None,
+            meta_spec: None,
+            meta_tracer: RawWord::nil(),
+        }
+    }
+
+    /// Merges one request into the stored one (`change_on_load_trace_pattern`,
+    /// erl_bif_trace.c): breakpoint classes add or drop one by one, `pause` and
+    /// `restart` add no profile, and moving between a `global` trace and
+    /// breakpoints replaces the classes when the request turns something on.
+    fn change(
+        &mut self,
+        op: BreakOp,
+        mut classes: BreakClasses,
+        spec: Option<TraceMatch>,
+        meta_tracer: RawWord,
+    ) {
+        let on = op != BreakOp::Clear;
+        let breakpoint = classes.any();
+        if classes.local || !breakpoint {
+            self.spec = spec.clone();
+        }
+        if classes.meta {
+            self.meta_spec = spec;
+            self.meta_tracer = meta_tracer;
+        } else if !breakpoint {
+            self.meta_spec = None;
+            self.meta_tracer = RawWord::nil();
+        }
+        let stored = &mut self.classes;
+        match (stored.any(), breakpoint) {
+            (true, true) if on => {
+                let profiles = op == BreakOp::Set;
+                stored.local |= classes.local;
+                stored.meta |= classes.meta;
+                stored.call_count |= profiles && classes.call_count;
+                stored.call_time |= profiles && classes.call_time;
+                stored.call_memory |= profiles && classes.call_memory;
+            }
+            (true, true) => {
+                stored.local &= !classes.local;
+                stored.meta &= !classes.meta;
+                stored.call_count &= !classes.call_count;
+                stored.call_time &= !classes.call_time;
+                stored.call_memory &= !classes.call_memory;
+                if !stored.any() {
+                    self.is_on = false;
+                }
+            }
+            (false, false) => self.is_on = on,
+            (true, false) => {
+                if on {
+                    *stored = classes;
+                    self.is_on = true;
+                }
+            }
+            (false, true) => {
+                if on {
+                    if op != BreakOp::Set {
+                        classes.call_count = false;
+                        classes.call_time = false;
+                        classes.call_memory = false;
+                    }
+                    *stored = classes;
+                    self.is_on = classes.any();
+                }
+            }
+        }
+    }
+
+    /// The changes that arm a newly current module (`set_on_load_trace_pattern`,
+    /// beam_bif_load.c, which sets with `on` true): the call trace and profiles
+    /// with the call trace's pattern, the meta trace with its own.
+    pub(crate) fn changes(&self) -> Vec<BreakpointChange> {
+        if !self.is_on {
+            return Vec::new();
+        }
+        let change = |classes, spec: &Option<TraceMatch>| BreakpointChange {
+            session: self.session,
+            op: BreakOp::Set,
+            classes,
+            spec: spec.clone().unwrap_or_else(TraceMatch::always),
+            meta_tracer: self.meta_tracer,
+        };
+        let others = BreakClasses {
+            meta: false,
+            ..self.classes
+        };
+        let mut out = Vec::new();
+        if others.any() || !self.classes.meta {
+            out.push(change(others, &self.spec));
+        }
+        if self.classes.meta {
+            let meta = BreakClasses {
+                meta: true,
+                ..BreakClasses::default()
+            };
+            out.push(change(meta, &self.meta_spec));
+        }
+        out
+    }
+}
+
+/// Every session's on-load request.
+#[derive(Default)]
+pub(crate) struct OnLoadRequests(Mutex<Vec<OnLoadRequest>>);
+
+impl OnLoadRequests {
+    pub(crate) fn change(
+        &self,
+        session: Option<i64>,
+        op: BreakOp,
+        classes: BreakClasses,
+        spec: Option<TraceMatch>,
+        meta_tracer: RawWord,
+    ) {
+        let mut all = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let at = match all.iter().position(|r| r.session == session) {
+            Some(i) => i,
+            None => {
+                all.push(OnLoadRequest::off(session));
+                all.len() - 1
+            }
+        };
+        all[at].change(op, classes, spec, meta_tracer);
+    }
+
+    pub(crate) fn of(&self, session: Option<i64>) -> OnLoadRequest {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .find(|r| r.session == session)
+            .cloned()
+            .unwrap_or_else(|| OnLoadRequest::off(session))
+    }
+
+    /// The changes every session's request makes to a newly current module.
+    pub(crate) fn changes(&self) -> Vec<BreakpointChange> {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .flat_map(OnLoadRequest::changes)
+            .collect()
+    }
+
+    pub(crate) fn forget(&self, session: i64) {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|r| r.session != Some(session));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -530,5 +707,25 @@ mod tests {
         apply_change(&mut bp, &change(BreakOp::Restart, COUNT), true);
         count.hit();
         assert_eq!(count.count(), 1);
+    }
+
+    #[test]
+    fn on_load_requests_merge_like_otp() {
+        let mut r = OnLoadRequest::off(None);
+        r.change(BreakOp::Set, BreakClasses::default(), None, RawWord::nil());
+        assert!(r.is_on && !r.classes.any());
+        let local = BreakClasses {
+            local: true,
+            ..BreakClasses::default()
+        };
+        r.change(BreakOp::Set, local, None, RawWord::nil());
+        assert!(r.classes.local);
+        r.change(BreakOp::Pause, COUNT, None, RawWord::nil());
+        assert!(!r.classes.call_count, "pause adds no profile");
+        r.change(BreakOp::Set, COUNT, None, RawWord::nil());
+        r.change(BreakOp::Clear, local, None, RawWord::nil());
+        assert!(r.is_on && r.classes.call_count && !r.classes.local);
+        r.change(BreakOp::Clear, COUNT, None, RawWord::nil());
+        assert!(!r.is_on);
     }
 }
