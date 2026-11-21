@@ -220,6 +220,32 @@ consumer without duplicating canonical identity types (`ADR 0004`).
 
 ### Correctness and parity work
 
+- **A heap test sees physical room, not OTP's.** Some DREAM objects are
+  smaller than OTP's (a reference 2 words to `ERTS_REF_THING_SIZE` 3, an
+  off-heap binary 2 to `ERL_REFC_BITS_SIZE` 8). The OTP-size accounting
+  (`otp_extent.rs`) charges a measured message copy's surplus, but the heap test
+  that decides when a process collects still compares the block's physical free
+  words, so a process holding such objects collects later than OTP's and keeps a
+  different split of live data and garbage. An `erl_eval` receiver of ten
+  references reports `heap_size` 196 where OTP reports 199. Closing it means the
+  interpreter and JIT heap tests (`test_heap`, `gc_test` in
+  `jit/beam_jit_common.cpp`) compare OTP-size room, a hot-path change; objects
+  code builds on the heap would then also need their surplus counted as they
+  are built (a reference counts 4 where OTP's counts 5, a sub-binary 8 to 10).
+  See the "Heap-block objects at OTP's size" row of
+  [OTP parity gaps](../reference/otp-parity-gaps.md).
+- **A remote `process_info(P, garbage_collection)` builds on the target's
+  heap.** OTP answers a process-info request from another process in a message
+  heap or a self-contained message fragment (`handle_process_info` in
+  `erl_proc_sig_queue.c` via `erts_alloc_message_heap`), so the reply never
+  touches the target's heap. DREAM builds the reply on the target's heap and
+  rewinds it, which can make the target collect.
+- **A receive costs 2 reductions where OTP's costs 8.** On the pinned OTP a
+  probe's `receive` of one message is charged 8 reductions; DREAM charges 2.
+  The charge points are OTP's `loop_rec`, `remove_message` and their signal
+  handling (`beam_jit_remove_message` in `jit/beam_jit_common.cpp`,
+  `erts_proc_sig_handle_incoming`); find which part makes up the difference
+  before matching it.
 - **A fun decoded before its code loads is not its entry's fun.** ERTS
   creates a decoded fun's entry at decode (`erts_put_fun_entry2`) and binds it
   when code with that `uniq` loads, so the decoded fun is `=:=` to, and hashes
