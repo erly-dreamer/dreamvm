@@ -4012,6 +4012,13 @@ pub(crate) fn try_eval_internal_state_bif(
         (false, Some("reds_left")) => RawWord::small(i64::from(reds)),
         // A build without `FORCE_HEAP_FRAGS` or `ETS_DBG_FORCE_TRAP`.
         (false, Some("force_heap_frags")) => RawWord::atom(ATOM_FALSE),
+        (false, Some("debugger_support")) => bool_word(cs.debugger.enabled()),
+        // A value other than `true` is answered, not raised (`erl_bif_info.c`).
+        (true, Some("debugger_support")) if value == RawWord::atom(ATOM_TRUE) => {
+            cs.debugger.enable();
+            RawWord::atom(ATOM_OK)
+        }
+        (true, Some("debugger_support")) => RawWord::atom(ATOM_BADARG),
         (true, Some("ets_force_trap")) => RawWord::atom(atoms.intern("notsup")),
         _ => return raise(env, ATOM_BADARG),
     };

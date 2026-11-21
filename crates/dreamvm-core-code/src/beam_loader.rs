@@ -615,15 +615,21 @@ impl<'a> LowerCtx<'a> {
                         dreamvm_core_bif::CoreBifRegistry::declines_to_erlang(m, &f, fd.arity)
                     })
                 });
+                let kernel_bif = module_name.as_deref().is_some_and(|m| {
+                    self.atoms
+                        .resolve(fd.fun_atom)
+                        .is_some_and(|f| crate::is_kernel_bif_stub(m, &f, fd.arity))
+                });
                 if on_load_entry_pc != Some(fd.entry_pc)
                     && !declines
-                    && dreamvm_core_bif::CoreBifRegistry::resolve_atoms(
-                        self.atoms,
-                        mod_atom,
-                        fd.fun_atom,
-                        fd.arity,
-                    )
-                    .is_some()
+                    && (kernel_bif
+                        || dreamvm_core_bif::CoreBifRegistry::resolve_atoms(
+                            self.atoms,
+                            mod_atom,
+                            fd.fun_atom,
+                            fd.arity,
+                        )
+                        .is_some())
                 {
                     let ext_idx = self.intern_ext_call(mod_atom, fd.fun_atom, fd.arity);
                     if let Some(slot) = self.insns.get_mut(fd.entry_pc as usize) {

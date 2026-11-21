@@ -180,6 +180,15 @@ fn run_core_node_inner(
     )
     .map_err(DaemonError::load)?;
     seed_vm_settings(vm.vm_context().settings(), &vm_flags);
+    // `+D` turns debugger support on; `+Dibpl` sets line-breakpoint
+    // instrumentation for modules loaded from then on (`erl_init.c`).
+    let debugger = &vm.code_server().debugger;
+    if vm_flags.debugger_enabled {
+        debugger.enable();
+    }
+    if let Some(line_breakpoints) = vm_flags.debugger_line_breakpoints {
+        debugger.set_line_breakpoints(line_breakpoints);
+    }
     vm.configure_code_path(code_path.clone());
 
     let daemon = !launch_state.erlexec_prepared;

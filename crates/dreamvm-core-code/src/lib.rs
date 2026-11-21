@@ -15,6 +15,7 @@ pub mod breakpoints;
 pub mod bundle;
 pub mod cpu_topology;
 pub mod debug_info;
+pub mod debugger;
 pub mod nif_interception;
 #[doc(hidden)]
 pub use inventory;
@@ -1426,6 +1427,25 @@ pub const fn unpack_autoload_trap_payload(payload: u64) -> Option<u32> {
     }
 }
 
+/// BIFs the scheduler kernel evaluates whose `.beam` bodies are only
+/// `nif_error` stubs. Their entries call the export, as OTP's loader makes a BIF
+/// stub's code the BIF, so a local call from the same module reaches the BIF:
+/// `erts_internal:breakpoint/4` calls `notify_breakpoint_hit/3` that way.
+#[must_use]
+pub fn is_kernel_bif_stub(module: &str, function: &str, arity: u8) -> bool {
+    matches!(
+        (module, function, arity),
+        ("erts_internal", "notify_breakpoint_hit", 3)
+            | ("erl_debugger", "supported", 0)
+            | ("erl_debugger", "instrumentations", 0)
+            | ("erl_debugger", "toggle_instrumentations", 1)
+            | ("erl_debugger", "register", 1)
+            | ("erl_debugger", "unregister", 2)
+            | ("erl_debugger", "whereis", 0)
+            | ("erl_debugger", "breakpoint", 3)
+    )
+}
+
 /// OTP's preloaded modules, in `erlang:pre_loaded/0` order: the contents of
 /// `erts/preloaded/ebin` that the emulator loads before `init` starts, which
 /// `code:is_loaded/1` reports as `{file, preloaded}`.
@@ -2042,7 +2062,8 @@ pub struct CodeServerShared {
     /// Packages whose NIF surface DREAM served for a successful `load_nif/2`.
     observed_nif_interceptions: std::sync::Mutex<std::collections::BTreeSet<&'static str>>,
     breakpoints: breakpoints::BreakpointTable,
-    on_load_requests: breakpoints::OnLoadRequests,
+    /// `erl_debugger` support flags and the registered debugger.
+    pub debugger: debugger::DebuggerSupport,
     autoloader: std::sync::RwLock<Option<BeamAutoloadFn>>,
     failed_autoloads: std::sync::RwLock<std::collections::HashSet<u32>>,
     /// Modules whose autoloaded image's `on_load` did not return `ok`.
@@ -2212,7 +2233,7 @@ impl CodeServer {
                 nif_on_load: std::sync::RwLock::new(None),
                 observed_nif_interceptions: std::sync::Mutex::new(std::collections::BTreeSet::new()),
                 breakpoints: breakpoints::BreakpointTable::default(),
-                on_load_requests: breakpoints::OnLoadRequests::default(),
+                debugger: debugger::DebuggerSupport::default(),
                 autoloader: std::sync::RwLock::new(None),
                 failed_autoloads: std::sync::RwLock::new(std::collections::HashSet::new()),
                 failed_on_loads: std::sync::RwLock::new(std::collections::HashSet::new()),

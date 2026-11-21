@@ -156,6 +156,16 @@ fn classify_host_intercept(
             "init" => Some(is_host_boot_bif_name("init", fname, arity)),
             "io" => Some(arity == 0 && fname == "printable_range"),
             "erl_tracer" => Some(matches!((fname, arity), ("enabled", 3) | ("trace", 5))),
+            "erl_debugger" => Some(matches!(
+                (fname, arity),
+                ("supported", 0)
+                    | ("instrumentations", 0)
+                    | ("toggle_instrumentations", 1)
+                    | ("register", 1)
+                    | ("unregister", 2)
+                    | ("whereis", 0)
+                    | ("breakpoint", 3)
+            )),
             "net_kernel" => Some(matches!(
                 (fname, arity),
                 ("dflag_unicode_io", 1)
@@ -4451,6 +4461,24 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
         {
             *reds = reds.saturating_sub(1);
             return match is_res {
+                Ok(val) => finish_bif_call_return(env, pc, *reds, val, is_tail, kctx),
+                Err(handler_or_out) => handler_or_out.map(Some),
+            };
+        }
+        if (mname == "erl_debugger" || mname == "erts_internal")
+            && let Some(kc) = kctx.as_deref_mut()
+            && let Some(dbg_res) = crate::erl_debugger::try_eval_erl_debugger_bif(
+                env,
+                kc,
+                pc,
+                *reds,
+                mname.as_str(),
+                fname.as_str(),
+                arity,
+            )
+        {
+            *reds = reds.saturating_sub(1);
+            return match dbg_res {
                 Ok(val) => finish_bif_call_return(env, pc, *reds, val, is_tail, kctx),
                 Err(handler_or_out) => handler_or_out.map(Some),
             };
@@ -10238,7 +10266,10 @@ fn format_loader_display_fallback(report: &str) -> Vec<u8> {
     out
 }
 
-fn alloc_flatmap_gc(env: &mut InterpTurnEnv<'_, '_>, pairs: &[(RawWord, RawWord)]) -> RawWord {
+pub(crate) fn alloc_flatmap_gc(
+    env: &mut InterpTurnEnv<'_, '_>,
+    pairs: &[(RawWord, RawWord)],
+) -> RawWord {
     let map_opt = env
         .heap
         .with_heap_mut(|h| dreamvm_core_heap::flatmap::alloc_flatmap_pairs_raw(h, pairs));

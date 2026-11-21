@@ -1305,17 +1305,6 @@ fn impl_code_coverage_unsupported<'call>(
     call.raise(CompatExceptionSpec::Badarg)
 }
 
-/// `erl_debugger:supported/0` is `ERTS_DEBUGGER_IS_ENABLED(0)`
-/// (`erts/emulator/beam/erl_debugger.c`): `true` only under `+D`. DREAM has no
-/// debugger support, so it answers `false`, and every other `erl_debugger` BIF
-/// raises `undef` through OTP's `nif_error(undef)` stub (`BIF_UNDEF_IF_NO_DEBUGGER_SUPPORT`).
-fn impl_erl_debugger_supported_0<'call>(
-    call: &mut CompatNativeCall<'call>,
-    _args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    call.return_atom_str("false")
-}
-
 // ============================================================================
 // 4. `atomics`, `counters`, & `prim_buffer` Resources
 // ============================================================================
@@ -4746,14 +4735,6 @@ register_erl_cbif!(
     1,
     true,
 );
-register_erl_cbif!(
-    cbif_erl_debugger_supported_0,
-    impl_erl_debugger_supported_0,
-    "erl_debugger",
-    "supported",
-    0,
-    true,
-);
 
 // `atomics`, `counters`, `prim_buffer`
 register_erl_cbif!(
@@ -5534,7 +5515,6 @@ pub fn core_bif_link_anchor() -> usize {
         cbif_code_get_cov_1 as *const (),
         cbif_code_get_cov_2 as *const (),
         cbif_code_reset_cov_1 as *const (),
-        cbif_erl_debugger_supported_0 as *const (),
         cbif_atomics_new_2 as *const (),
         cbif_atomics_get_2 as *const (),
         cbif_atomics_put_3 as *const (),
