@@ -248,7 +248,15 @@ and prepares same-pid imports; `Hibernate` adds dormant state.
   supervisor waits for one child are kept and handled afterwards.
 - `SupervisorHandle` sends commands to the supervisor fiber: `start_child`,
   `terminate_child`, `restart_child`, `delete_child`, `children` and
-  `count_children`, each with a blocking twin.
+  `count_children`, each with a blocking twin. They answer as
+  `supervisor.erl` does. `start_child` checks the child's `significant` rules
+  before its id (`InvalidChild`), then reports a running id as
+  `AlreadyStarted` with its process and a stopped one as `AlreadyPresent`; a
+  failed start saves no specification. `restart_child` and `delete_child`
+  reject a running child (`Running`). `terminate_child` keeps the
+  specification, except a temporary child's, and is `Ok` for a stopped child.
+  `children` lists the most recently started child first. A
+  `Shutdown::Timeout` past the clock's range waits as `Infinity` does.
 
 ### Core VM (`src/core_host/homes.rs`, `src/core_host/native_pool.rs`)
 
@@ -443,7 +451,8 @@ cargo test --manifest-path examples/process-homes/Cargo.toml
   `vm_context_isolation.rs`, `vm_limits.rs`, `distribution_seams.rs`.
 - Services and supervision: `raw_gen_server.rs`, `raw_gen_server_native.rs`,
   `typed_hibernation.rs`, `typed_init_timeout.rs`, `typed_stop.rs`,
-  `async_service_init.rs`, `late_reply.rs`, `supervisor_group_temporary.rs`,
+  `async_service_init.rs`, `late_reply.rs`, `supervisor_dynamic_children.rs`,
+  `supervisor_restart_limits.rs`, `supervisor_group_temporary.rs`,
   `supervisor_same_shard.rs`, `supervisor_spec_ui.rs`.
 - Process homes: `core_polyglot_homes_and_hosts.rs`,
   `native_home_semantics.rs`, `async_tokio_context.rs`, `with_process.rs`,

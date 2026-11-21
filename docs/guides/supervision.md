@@ -298,10 +298,14 @@ let counts = supervisor.count_children_blocking()?;
 # Ok(()) }
 ```
 
-These follow OTP's `supervisor:terminate_child/2`, `restart_child/2`,
-`delete_child/2`, `which_children/1` (`children_blocking`), and
-`count_children/1`. Each returns `SupervisorOperationError` with the same
-cases OTP reports, such as `NotFound` and `Running`.
+These follow OTP's `supervisor:start_child/2`, `terminate_child/2`,
+`restart_child/2`, `delete_child/2`, `which_children/1` (`children_blocking`),
+and `count_children/1`. Each returns `SupervisorOperationError` with the same
+cases OTP reports: `NotFound`, `Running`, `AlreadyPresent`, `AlreadyStarted`
+(which carries the running child's process, like OTP's
+`{error, {already_started, Pid}}`), and `InvalidChild` for a `significant`
+child the supervisor's `auto_shutdown` does not allow. As in OTP,
+`children_blocking` lists the most recently started child first.
 
 ## Shut down
 

@@ -3599,6 +3599,7 @@ pub enum Shutdown {
     /// Terminate immediately with untrappable `'kill'`.
     BrutalKill,
     /// Send `'shutdown'` and wait up to `Duration` before escalating to `'kill'`.
+    /// A duration past the clock's range waits as [`Shutdown::Infinity`] does.
     Timeout(Duration),
     /// Send `'shutdown'` and wait indefinitely (default for nested supervisors).
     Infinity,
@@ -3766,12 +3767,23 @@ pub enum SupervisorOperationError {
     /// Target VM or supervisor has stopped.
     #[error("supervisor is not running")]
     SupervisorStopped,
-    /// Child ID already exists in this supervisor.
+    /// The child specification breaks a rule OTP's `supervisor` checks
+    /// before looking up the id, such as a significant child under
+    /// `auto_shutdown => never`.
+    #[error("invalid child specification: {0}")]
+    InvalidChild(#[source] SpecError),
+    /// The id names a stopped child whose specification is retained (OTP's
+    /// `{error, already_present}`).
     #[error("child '{0}' is already present")]
     AlreadyPresent(Atom),
-    /// Child ID is already running in this supervisor.
-    #[error("child '{0}' is already running")]
-    AlreadyStarted(Atom),
+    /// The id names a running child (OTP's `{error, {already_started, Pid}}`).
+    #[error("child '{id}' is already running")]
+    AlreadyStarted {
+        /// Child identifier.
+        id: Atom,
+        /// The running child.
+        process: ProcessHandle,
+    },
     /// Child ID was not found in this supervisor.
     #[error("child '{0}' not found")]
     NotFound(Atom),
@@ -3924,6 +3936,25 @@ impl Child {
         self.significant = significant;
         self
     }
+
+    /// OTP's `validSignificant/3`: the child-level rules of `check_childspec/2`
+    /// that depend on the supervisor's `auto_shutdown`.
+    fn validate(&self, auto_shutdown: AutoShutdown) -> Result<(), SpecError> {
+        if !self.significant {
+            return Ok(());
+        }
+        if auto_shutdown == AutoShutdown::Never {
+            return Err(SpecError::SignificantRequiresAutoShutdown {
+                id: self.id.clone(),
+            });
+        }
+        if self.restart == RestartType::Permanent {
+            return Err(SpecError::SignificantChildCannotBePermanent {
+                id: self.id.clone(),
+            });
+        }
+        Ok(())
+    }
 }
 
 /// Rust-authored OTP supervisor specification spawned via [`Node::spawn_supervisor`].
@@ -3949,18 +3980,7 @@ impl SupervisorSpec {
             return Err(SpecError::InvalidRestartPeriod);
         }
         for (i, child) in self.children.iter().enumerate() {
-            if child.significant {
-                if self.auto_shutdown == AutoShutdown::Never {
-                    return Err(SpecError::SignificantRequiresAutoShutdown {
-                        id: child.id.clone(),
-                    });
-                }
-                if child.restart == RestartType::Permanent {
-                    return Err(SpecError::SignificantChildCannotBePermanent {
-                        id: child.id.clone(),
-                    });
-                }
-            }
+            child.validate(self.auto_shutdown)?;
             if self.children[..i].iter().any(|prev| prev.id == child.id) {
                 return Err(SpecError::DuplicateChildId(child.id.clone()));
             }
@@ -4235,7 +4255,8 @@ impl SupervisorHandle {
             .map_err(|_| SupervisorOperationError::SupervisorStopped)?
     }
 
-    /// Lists all child entries in start order synchronously.
+    /// Lists all child entries synchronously, the most recently started first,
+    /// as `supervisor:which_children/1` does.
     ///
     /// # Errors
     ///
@@ -4395,7 +4416,8 @@ fn wait_for_child_exit_in_fiber(
         stashed_exits.remove(pos);
         return true;
     }
-    let deadline = timeout.map(|d| Instant::now() + d);
+    // A timeout beyond the clock's range never expires, as `infinity`.
+    let deadline = timeout.and_then(|d| Instant::now().checked_add(d));
     loop {
         if !node.core.is_alive_raw(target_raw) {
             // Drain any already-queued EXIT message for `target_pid`.
@@ -4550,11 +4572,18 @@ fn run_supervisor_fiber(
         while let Ok(cmd) = cmd_rx.try_recv() {
             match cmd {
                 SupCommand::StartChild { child, reply } => {
+                    // supervisor.erl checks the specification before the id.
+                    if let Err(error) = child.validate(spec.auto_shutdown) {
+                        let _ = reply.send(Err(SupervisorOperationError::InvalidChild(error)));
+                        continue;
+                    }
                     if let Some(existing) = entries.iter().find(|e| e.child.id == child.id) {
-                        let err = if existing.running.is_some() {
-                            SupervisorOperationError::AlreadyStarted(child.id)
-                        } else {
-                            SupervisorOperationError::AlreadyPresent(child.id)
+                        let err = match &existing.running {
+                            Some(inst) => SupervisorOperationError::AlreadyStarted {
+                                id: child.id,
+                                process: inst.handle.clone(),
+                            },
+                            None => SupervisorOperationError::AlreadyPresent(child.id),
                         };
                         let _ = reply.send(Err(err));
                         continue;
@@ -4647,8 +4676,10 @@ fn run_supervisor_fiber(
                     let _ = reply.send(Ok(()));
                 }
                 SupCommand::WhichChildren { reply } => {
+                    // supervisor.erl lists the most recently started child first.
                     let list = entries
                         .iter()
+                        .rev()
                         .map(|e| SupervisorChild {
                             id: e.child.id.clone(),
                             status: match &e.running {
