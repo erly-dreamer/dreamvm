@@ -812,6 +812,7 @@ dependencies = [
  "dreamvm-etf",
  "dreamvm-resources",
  "rustix",
+ "tracing",
 ]
 
 [[package]]
