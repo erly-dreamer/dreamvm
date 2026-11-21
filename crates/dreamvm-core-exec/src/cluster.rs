@@ -1414,6 +1414,11 @@ fn fold_self_alias_signal(
                 .position(|&(r, _)| r == alias_ref)
             {
                 let (_, target_pid) = cold.monitor_reply_demonitor.swap_remove(mpos);
+                // The reply removes the monitor as `demonitor/1` would.
+                cold.outbound_monitors
+                    .retain(|m| m.monitor_ref != alias_ref);
+                cold.prio_monitors.retain(|&r| r != alias_ref);
+                cold.monitor_tags.retain(|(r, _)| *r != alias_ref);
                 kept.push(KernelTurnEvent::Demonitor {
                     target: target_pid,
                     monitor_ref: alias_ref,
@@ -1941,6 +1946,9 @@ pub fn try_eval_kernel_bif<'code>(
                         pack_alias_ref_id_ext(sched_id, slot_idx, alias_mode == 3, alias_prio);
                     let cold = ensure_cold_state(cold_suspended);
                     cold.active_aliases.push(ref_id);
+                    if alias_mode == 1 {
+                        cold.explicit_unalias_aliases.push(ref_id);
+                    }
                     if alias_mode == 3
                         && let Some(target) = resolved_local_target
                         && target != self_pid
@@ -2320,6 +2328,7 @@ pub fn try_eval_kernel_bif<'code>(
                     let pos = c.active_aliases.iter().position(|&r| r == alias_id)?;
                     c.active_aliases.swap_remove(pos);
                     c.monitor_reply_demonitor.retain(|&(r, _)| r != alias_id);
+                    c.explicit_unalias_aliases.retain(|&r| r != alias_id);
                     Some(true)
                 })
                 .unwrap_or(false);

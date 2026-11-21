@@ -1658,6 +1658,9 @@ pub struct ColdSuspendedState {
     pub bumped_reductions: u64,
     /// Spawned by `erts_internal:spawn_system_process/3`.
     pub system_process: bool,
+    /// Monitor aliases made with `{alias, explicit_unalias}`: they outlive the
+    /// monitor's `'DOWN'` until `unalias/1`.
+    pub explicit_unalias_aliases: Vec<u64, OriginAlloc<Processes>>,
     /// Parked by a `port_command` or `Port !` on a busy port: only the port's resume
     /// signal wakes the process, as `erts_suspend` does, so the command retries then.
     pub parked_on_busy_port: bool,
@@ -1764,6 +1767,7 @@ impl ColdSuspendedState {
                 initial_call: None,
                 bumped_reductions: 0,
                 system_process: false,
+                explicit_unalias_aliases: Vec::new_in(OriginAlloc::new()),
                 parked_on_busy_port: false,
                 last_fault_pc: 0,
                 reductions_overdraft: 0,
@@ -2492,6 +2496,15 @@ impl Actor {
         let Some(cold) = self.exec.cold_suspended.as_mut() else {
             return false;
         };
+        // An `explicit_unalias` monitor alias stays active until `unalias/1`.
+        if let Some(pos) = cold
+            .explicit_unalias_aliases
+            .iter()
+            .position(|&r| r == alias_ref)
+        {
+            cold.explicit_unalias_aliases.swap_remove(pos);
+            return false;
+        }
         let Some(pos) = cold.active_aliases.iter().position(|&r| r == alias_ref) else {
             return false;
         };
