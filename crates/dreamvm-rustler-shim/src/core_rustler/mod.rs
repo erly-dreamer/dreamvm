@@ -1136,7 +1136,9 @@ impl<'a> Term<'a> {
         let ctx = self.env.0.ctx.borrow();
         if cold.domain_id != ctx.domain_id
             || cold.type_id != TypeId::of::<T>()
-            || !ctx.domain.is_some_and(|d| d.is_current_type_instance(&cold))
+            || !ctx
+                .domain
+                .is_some_and(|d| d.is_current_type_instance(&cold))
         {
             return None;
         }
@@ -3501,7 +3503,9 @@ impl<'a, T: Resource + 'a> Decoder<'a> for ResourceArc<T> {
         let ctx = term.env.0.ctx.borrow();
         if cold.domain_id != ctx.domain_id
             || cold.type_id != TypeId::of::<T>()
-            || !ctx.domain.is_some_and(|d| d.is_current_type_instance(&cold))
+            || !ctx
+                .domain
+                .is_some_and(|d| d.is_current_type_instance(&cold))
         {
             return Err(Error::BadArg);
         }
