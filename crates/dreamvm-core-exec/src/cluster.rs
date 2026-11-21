@@ -8184,7 +8184,8 @@ impl SchedulerShard {
         }
         let mfa = current_mfa(actor, &self.code_server);
         let heap = &mut actor.exec.heap;
-        heap.reserve_young(13);
+        // `{M, F, A}` (4), a `now` timestamp (4) and the message (6).
+        ensure_proc_vec_space(&mut heap.young, heap.young_top, 14);
         let mut top = heap.young_top;
         let where_w = match mfa {
             Some((m, f, a)) => {
