@@ -47,7 +47,11 @@ resumes and `is_compiled_ms/1` stays true until the last such term is gone
   slabs to zero live bytes. Tables configured with `{heir, Pid, Data}` transfer
   ownership and emit `'ETS-TRANSFER'` via `CoreEtsHostHooks` without holding
   registry locks across liveness or delivery callbacks. Tables configured with
-  `{heir, none}` are deleted on owner exit.
+  `{heir, none}` are deleted on owner exit. The scheduler settles an exiting
+  owner's tables once it is dead and before its links and monitors fire, as
+  OTP's `erts_continue_exit_process` does, so an observer of its `'EXIT'` or
+  `'DOWN'` finds the heir owning the table and the heir's `'ETS-TRANSFER'`
+  arrives first.
 - **Safe fixation (`safe_fixtable/2`)**: Per-process nested fixation counts and
   first-fixer monotonic/offset timestamps are tracked in table metadata. Hash
   deletions while fixed preserve bucket traversal anchors until the final
