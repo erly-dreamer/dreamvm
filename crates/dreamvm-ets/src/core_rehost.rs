@@ -3385,6 +3385,32 @@ fn head_pat_matches_body_expr_exact(
     true
 }
 
+/// Whether `w` holds a map anywhere. `db_match_eq_body` refuses a body key with a
+/// map in it, since the matched map may hold other pairs.
+fn contains_map(heap: &HeapMut<'_>, w: RawWord) -> bool {
+    let mut pending = vec![w];
+    while let Some(w) = pending.pop() {
+        if let Some(cell) = heap.object_tail(w, TAG_CONS).and_then(|c| c.get(..2)) {
+            pending.extend_from_slice(cell);
+        } else if let Some(tail) = heap.object_tail(w, TAG_TUPLE) {
+            let arity = tail.first().map_or(0, |h| RawWord::header_payload(h.0));
+            pending.extend_from_slice(tail.get(1..1 + arity).unwrap_or(&[]));
+        } else if heap
+            .object_tail(w, TAG_BOXED)
+            .and_then(|t| t.first())
+            .is_some_and(|h| {
+                matches!(
+                    h.0 & HDR_SUBTAG_MASK,
+                    dreamvm_core_word::HDR_FLATMAP | dreamvm_core_word::HDR_HAMT_NODE
+                )
+            })
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn validate_select_replace_keeps_key(
     heap: &HeapMut<'_>,
     atoms: &AtomTable,
@@ -3425,7 +3451,8 @@ fn validate_select_replace_keeps_key(
             let Some(head_key) = head_key_opt else {
                 return Err(HeapErr::BadArg);
             };
-            if !pattern_has_no_match_vars(heap, atoms, head_key)
+            if contains_map(heap, body_key)
+                || !pattern_has_no_match_vars(heap, atoms, head_key)
                 || !beam_eq_exact_in_heap(heap, head_key, body_key)
             {
                 return Err(HeapErr::BadArg);
@@ -3450,7 +3477,9 @@ fn validate_select_replace_keeps_key(
         let Some(head_key) = head_key_opt else {
             return Err(HeapErr::BadArg);
         };
-        if head_pat_matches_body_expr_exact(heap, atoms, head_key, body_key_expr) {
+        if !contains_map(heap, body_key_expr)
+            && head_pat_matches_body_expr_exact(heap, atoms, head_key, body_key_expr)
+        {
             continue;
         }
         return Err(HeapErr::BadArg);

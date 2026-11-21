@@ -14,7 +14,7 @@ use std::sync::Arc;
 use dreamvm_core_actor::{Actor, DetachedTerm, SignalEnvelope, actor_trace_flags};
 use dreamvm_core_code::CodeModule;
 use dreamvm_core_exec::SimCluster;
-use dreamvm_core_heap::ets_full::CompiledTraceMatchSpec;
+use dreamvm_core_heap::ets_full::{CompiledTraceMatchSpec, Permissions};
 use dreamvm_core_jit::JitEngine;
 use dreamvm_core_word::RawWord;
 use erly_etf::Term;
@@ -205,7 +205,9 @@ fn compile_ms_term(harness: &MicroCoreHarness, ms_term: &Term) -> Arc<CompiledTr
     let (res, _) = scratch
         .exec
         .heap
-        .with_heap_mut(|h| CompiledTraceMatchSpec::compile_from_heap(h, &harness.atoms, ms_word))
+        .with_heap_mut(|h| {
+            CompiledTraceMatchSpec::compile_from_heap(h, &harness.atoms, ms_word, Permissions::CALL)
+        })
         .expect("compile_from_heap workspace");
     Arc::new(res.expect("valid oracle trace match-spec"))
 }

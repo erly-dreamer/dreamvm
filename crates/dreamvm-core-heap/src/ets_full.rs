@@ -4,6 +4,10 @@
 //! `update_counter` with `i61 <-> BigInt` promotion/demotion, key-bound `OrderedSet`
 //! continuations, and the `DirectMatchSpec` bytecode compiler & evaluator.
 
+use crate::match_spec::checked_spec;
+use crate::match_spec::codec::CodecError;
+use crate::match_spec::lint::Dialect;
+pub use crate::match_spec::lint::Permissions;
 use core::cmp::Ordering;
 use core::hint::cold_path;
 use std::collections::HashMap;
@@ -3304,6 +3308,8 @@ enum CompiledPat {
     Literal(RawWord),
     Tuple(Vec<CompiledPat>),
     Cons(Box<CompiledPat>, Box<CompiledPat>),
+    /// A map with at least these literal keys, whose values match these patterns.
+    Map(Vec<(RawWord, CompiledPat)>),
 }
 
 #[derive(Clone)]
@@ -3360,12 +3366,19 @@ impl CompiledMatchSpec {
 
     /// Compiles an OTP BEAM MatchSpec term `[ {HeadPattern, [Guard...], [Body...]} ]`
     /// directly from `HeapMut` (supporting `TAG_OVERFLOW`).
+    ///
+    /// OTP's compile-time checks run first ([`crate::match_spec::checked_spec`]): a
+    /// spec they reject is `BadArg`, one nested too deep is `SystemLimit`.
     pub fn compile_from_heap(
         heap: &mut HeapMut<'_>,
         atoms: &AtomTable,
         ms_word: RawWord,
     ) -> Result<Self, HeapErr> {
-        let mut consts = ConstPool::new();
+        let ms_word = checked_spec(heap, atoms, ms_word, Dialect::Table, Permissions::CALL)?;
+        let mut const_words: EtsWordVec = Vec::with_capacity_in(16, OriginAlloc::new());
+        const_words.push(RawWord::nil());
+        let mut const_bins: EtsBinVec = Vec::new_in(OriginAlloc::new());
+        let mut const_memo: HashMap<u64, RawWord> = HashMap::new();
 
         let mut raw_clauses = Vec::new();
         let mut cur = ms_word;
@@ -3738,6 +3751,28 @@ fn compile_pat_from_heap(
         }
         return Ok(CompiledPat::Tuple(out));
     }
+    let is_map = heap
+        .object_tail(word, TAG_BOXED)
+        .and_then(|t| t.first())
+        .is_some_and(|h| matches!(h.0 & HDR_SUBTAG_MASK, HDR_FLATMAP | HDR_HAMT_NODE));
+    if is_map {
+        let pairs = crate::hamt::map_pairs_in_heap(heap, word).ok_or(HeapErr::BadArg)?;
+        let mut out = Vec::with_capacity(pairs.len());
+        for (k, v) in pairs {
+            let key = copy_heap_to_slab_iter(
+                heap,
+                k,
+                SPACE_LITERAL,
+                const_words,
+                const_bins,
+                const_memo,
+            )?;
+            let value =
+                compile_pat_from_heap(heap, atoms, v, bound, const_words, const_bins, const_memo)?;
+            out.push((key, value));
+        }
+        return Ok(CompiledPat::Map(out));
+    }
     let lit = copy_heap_to_slab_iter(
         heap,
         word,
@@ -4088,6 +4123,18 @@ fn match_pattern(
                     stack.push((hp, pair[0]));
                     true
                 }
+            }
+            CompiledPat::Map(pairs) => {
+                is_map_src(row, cur_val)
+                    && pairs.iter().rev().all(|(key, p)| {
+                        match map_lookup_exact(row, cur_val, consts, *key) {
+                            Some(v) => {
+                                stack.push((p, v));
+                                true
+                            }
+                            None => false,
+                        }
+                    })
             }
         };
         if !matched {
@@ -4551,12 +4598,18 @@ impl CompiledTraceMatchSpec {
     /// Compiles a trace match-spec list `[ {HeadPattern, [Guard...], [ActionOrExpr...]} ]`
     /// directly from `HeapMut` (permitting empty `[]` body lists and `{return_trace}`,
     /// `{exception_trace}`, `{message, Expr}`, and `{caller}` actions).
+    /// OTP's compile-time checks for a trace event allowing `permissions` run first.
     pub fn compile_from_heap(
         heap: &mut HeapMut<'_>,
         atoms: &AtomTable,
         ms_word: RawWord,
+        permissions: Permissions,
     ) -> Result<Self, HeapErr> {
-        let mut consts = ConstPool::new();
+        let ms_word = checked_spec(heap, atoms, ms_word, Dialect::Trace, permissions)?;
+        let mut const_words: EtsWordVec = Vec::with_capacity_in(16, OriginAlloc::new());
+        const_words.push(RawWord::nil());
+        let mut const_bins: EtsBinVec = Vec::new_in(OriginAlloc::new());
+        let mut const_memo: HashMap<u64, RawWord> = HashMap::new();
 
         let mut raw_clauses = Vec::new();
         let mut cur = ms_word;
@@ -4775,4 +4828,13 @@ fn compile_trace_action_from_heap(
     }
     let expr = compile_expr_from_heap(heap, atoms, word, bound, consts)?;
     Ok(TraceBodyAction::Expr(expr))
+}
+
+impl From<CodecError> for HeapErr {
+    fn from(error: CodecError) -> Self {
+        match error {
+            CodecError::BadArg => Self::BadArg,
+            CodecError::SystemLimit => Self::SystemLimit,
+        }
+    }
 }

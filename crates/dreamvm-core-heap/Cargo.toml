@@ -19,6 +19,8 @@ missing_panics_doc = "warn"
 
 [dependencies]
 dreamvm-core-word = { workspace = true }
+num-bigint = { workspace = true }
+num-traits = { workspace = true }
 
 [dev-dependencies]
 dreamvm-test-toolchain = { path = "../dreamvm-test-toolchain" }

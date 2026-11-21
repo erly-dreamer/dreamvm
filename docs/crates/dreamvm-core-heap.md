@@ -92,6 +92,13 @@ zero-AST streaming External Term Format (`etf_wire`) wire encoding and decoding.
   `DuplicateBag`) in `SPACE_DETACHED` `DetachedRow` slabs with `update_element`,
   `update_counter`, key-bound `OrderedSet` continuations, and the
   `DirectMatchSpec` bytecode compiler and evaluator.
+- **Match-specification checks (`match_spec`).** A port of the compile-time
+  checks in OTP's `erl_db_util.c` over an owned term model, with OTP's error
+  texts, trace-event permissions, variable renumbering and nesting limit.
+  `checked_spec` runs them in front of every `ets_full` table and trace
+  compilation. The same model's reference evaluator runs
+  `erlang:match_spec_test/3`, whose process-facing host lives in
+  `dreamvm-core-bif`.
 - **Zero-AST streaming ETF and distribution wire engine (`etf_wire`).**
   Single-pass `v131` External Term Format encoder and decoder operating directly
   over `TurnRead<'_, '_>`, `&HeapMut<'_>`, and `SPACE_DETACHED`

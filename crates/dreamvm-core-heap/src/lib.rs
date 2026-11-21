@@ -83,6 +83,8 @@ pub mod flatmap;
 #[forbid(unsafe_code)]
 pub mod hamt;
 #[forbid(unsafe_code)]
+pub mod match_spec;
+#[forbid(unsafe_code)]
 pub mod persistent_term;
 #[forbid(unsafe_code)]
 pub mod region;

@@ -15,7 +15,8 @@ use dreamvm_core_actor::{
 };
 use dreamvm_core_code::CallCountOp;
 use dreamvm_core_heap::RegionOwner;
-use dreamvm_core_heap::ets_full::{CompiledTraceMatchSpec, DetachedRow};
+use dreamvm_core_heap::ets_full::{CompiledTraceMatchSpec, Permissions};
+use dreamvm_core_heap::region::HeapErr;
 use dreamvm_core_heap::region::ensure_proc_vec_space;
 use dreamvm_core_word::{
     ATOM_BADARG, ATOM_ERROR, ATOM_FALSE, ATOM_OK, ATOM_TRUE, ATOM_UNDEF, ATOM_UNDEFINED, AtomTable,
@@ -2167,9 +2168,23 @@ fn eval_event_pattern(
                 .iter()
                 .all(|&clause| trace_clause_head_ok(env.heap, atoms, clause))
         });
-        let compiled = env
-            .heap
-            .with_heap_mut(|h| CompiledTraceMatchSpec::compile_from_heap(h, atoms, pattern));
+        let permissions = if event.as_atom() == Some(atoms.intern("receive")) {
+            Permissions::RECEIVE
+        } else {
+            Permissions::SEND
+        };
+        let compiled = env.heap.with_heap_mut(|h| {
+            CompiledTraceMatchSpec::compile_from_heap(h, atoms, pattern, permissions)
+        });
+        if let Some((Err(HeapErr::SystemLimit), _)) = compiled {
+            return Err(raise_beam_error(
+                env,
+                pc,
+                reds,
+                ATOM_ERROR,
+                RawWord::atom(atoms.intern("system_limit")),
+            ));
+        }
         let (true, Some((Ok(compiled), _))) = (heads_ok, compiled) else {
             return fail(env, "match_spec");
         };
@@ -2414,8 +2429,7 @@ fn eval_trace_pattern(
             return Ok(RawWord::small(0));
         } else {
             let compiled = env.heap.with_heap_mut(|h| {
-                let spec = CompiledTraceMatchSpec::compile_from_heap(h, atoms, ms_w)?;
-                Ok::<_, dreamvm_core_heap::HeapErr>((spec, DetachedRow::from_heap_mut(h, ms_w)?))
+                CompiledTraceMatchSpec::compile_from_heap(h, atoms, ms_w, Permissions::CALL)
             });
             match compiled {
                 Some((Ok((spec, source)), ov)) => {
@@ -2423,6 +2437,15 @@ fn eval_trace_pattern(
                         gc_turn_roots(env, Some(&ov_ref), 0);
                     }
                     (Some(Arc::new(spec)), Some(source))
+                }
+                Some((Err(HeapErr::SystemLimit), _)) => {
+                    return Err(raise_beam_error(
+                        env,
+                        pc,
+                        reds,
+                        ATOM_ERROR,
+                        RawWord::atom(atoms.intern("system_limit")),
+                    ));
                 }
                 _ => {
                     return Err(raise_bif_cause(
@@ -2551,7 +2574,10 @@ fn eval_match_spec_test(
         });
     let code_server = env.code_server;
     let remote_node_of = |heap: &dreamvm_core_heap::HeapMut<'_>, w: RawWord| -> Option<u32> {
-        let hdr = heap.object_tail(w, dreamvm_core_word::TAG_BOXED)?.first()?.0;
+        let hdr = heap
+            .object_tail(w, dreamvm_core_word::TAG_BOXED)?
+            .first()?
+            .0;
         if (hdr & dreamvm_core_word::HDR_SUBTAG_MASK) != dreamvm_core_word::HDR_EXTERNAL_ID {
             return None;
         }
@@ -2563,7 +2589,9 @@ fn eval_match_spec_test(
         } else {
             payload as u32
         };
-        let (name, _) = code_server?.nodes.resolve(dreamvm_core_word::NodeSlot(slot))?;
+        let (name, _) = code_server?
+            .nodes
+            .resolve(dreamvm_core_word::NodeSlot(slot))?;
         Some(atoms.intern(&name))
     };
     let display = |text: &[u8]| {

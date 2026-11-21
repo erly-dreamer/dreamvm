@@ -441,6 +441,8 @@ pub enum BifColdOutcome {
         spec: Option<CompatExceptionSpec>,
     },
     Yield(Box<dyn CoreYieldingBif>),
+    /// [`decline_call`]: run the function's Erlang definition instead.
+    NotHandled,
     /// The call started a dirty NIF job off the scheduler. The caller parks until
     /// the job signals completion, then the same call runs again to take its result.
     AwaitDirty,
@@ -461,6 +463,7 @@ impl fmt::Debug for BifColdOutcome {
                 .field("culprit_idx", culprit_idx)
                 .field("spec", spec)
                 .finish(),
+            Self::NotHandled => f.write_str("NotHandled"),
             Self::Yield(_) => f.write_str("Yield(<CoreYieldingBif>)"),
             Self::AwaitDirty => f.write_str("AwaitDirty"),
         }
@@ -4248,62 +4251,8 @@ fn extract_unaligned_whole_bytes(
     Some(out)
 }
 
-pub(crate) fn collect_map_pairs_in_heap(
-    heap: &HeapMut<'_>,
-    map: RawWord,
-) -> Option<Vec<(RawWord, RawWord)>> {
-    let tail = heap.object_tail(map, TAG_BOXED)?;
-    let hdr = tail.first()?.0;
-    match hdr & HDR_SUBTAG_MASK {
-        HDR_FLATMAP => {
-            let arity = RawWord::header_payload(hdr);
-            if arity == 0 {
-                return Some(Vec::new());
-            }
-            if arity > MAX_FLATMAP_ARITY {
-                return None;
-            }
-            let kt_word = *tail.get(1)?;
-            let kt_tail = heap.object_tail(kt_word, TAG_BOXED)?;
-            let kt_hdr = kt_tail.first()?.0;
-            if (kt_hdr & HDR_SUBTAG_MASK) != HDR_KEY_TUPLE {
-                return None;
-            }
-            let keys = kt_tail.get(1..1 + arity)?;
-            let vals = tail.get(2..2 + arity)?;
-            let mut out = Vec::with_capacity(arity);
-            for (&k, &v) in keys.iter().zip(vals.iter()) {
-                out.push((k, v));
-            }
-            Some(out)
-        }
-        HDR_HAMT_NODE => {
-            let mut out = Vec::new();
-            let mut stack = vec![map];
-            while let Some(node) = stack.pop() {
-                let ns = heap.object_tail(node, TAG_BOXED)?;
-                let nhdr = ns.first()?.0;
-                if (nhdr & HDR_SUBTAG_MASK) != HDR_HAMT_NODE {
-                    return None;
-                }
-                let len = RawWord::hamt_child_len(nhdr);
-                let children = ns.get(1..1 + len)?;
-                for &c in children {
-                    if is_cons_word(c) {
-                        let kv = heap.object_tail(c, TAG_CONS)?.get(..2)?;
-                        let &[k, v] = kv else {
-                            return None;
-                        };
-                        out.push((k, v));
-                    } else {
-                        stack.push(c);
-                    }
-                }
-            }
-            Some(out)
-        }
-        _ => None,
-    }
+fn collect_map_pairs_in_heap(heap: &HeapMut<'_>, map: RawWord) -> Option<Vec<(RawWord, RawWord)>> {
+    dreamvm_core_heap::etf_wire::collect_map_pairs_iter(heap, map)
 }
 
 fn map_lookup_in_heap(heap: &HeapMut<'_>, map: RawWord, key: RawWord) -> Option<Option<RawWord>> {

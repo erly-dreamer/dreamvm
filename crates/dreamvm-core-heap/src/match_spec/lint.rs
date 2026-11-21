@@ -42,11 +42,59 @@ pub struct Clause {
 #[derive(Clone, Debug)]
 pub struct Program {
     pub clauses: Vec<Clause>,
+    /// After a renumbering, the original number of each variable, by its new one.
+    pub renumbered: Option<Vec<u32>>,
 }
 
-/// Lints `spec`. `Ok` holds the clauses to run; `Err` holds the error messages.
+/// The trace special forms a trace event's spec may use: the `DCOMP_CALL_TRACE`
+/// and `DCOMP_ALLOW_TRACE_OPS` compile flags.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Permissions {
+    /// `caller`, `caller_line` and `current_stacktrace`: call tracing only.
+    pub call_trace: bool,
+    /// The forms that read or change trace state: everything but `receive`.
+    pub trace_ops: bool,
+}
+
+impl Permissions {
+    /// Call tracing, and `erlang:match_spec_test/3`.
+    pub const CALL: Self = Self {
+        call_trace: true,
+        trace_ops: true,
+    };
+    /// `erlang:trace_pattern(send, ...)`.
+    pub const SEND: Self = Self {
+        call_trace: false,
+        trace_ops: true,
+    };
+    /// `erlang:trace_pattern('receive', ...)`.
+    pub const RECEIVE: Self = Self {
+        call_trace: false,
+        trace_ops: false,
+    };
+}
+
+/// Which compile flags a trace special form needs (`check_trace`'s `need_cflags`).
+#[derive(Clone, Copy)]
+enum Need {
+    Nothing,
+    TraceOps,
+    CallTrace,
+}
+
+/// Lints `spec` as `erlang:match_spec_test/3` does: a trace spec may use every
+/// form. `Ok` holds the clauses to run; `Err` holds the error messages.
 pub fn lint(spec: &Term, dialect: Dialect) -> Result<Program, Vec<Vec<u8>>> {
-    let mut linter = Linter::new(dialect);
+    lint_with(spec, dialect, Permissions::CALL)
+}
+
+/// Lints `spec` for a trace event that allows only `permissions`.
+pub fn lint_with(
+    spec: &Term,
+    dialect: Dialect,
+    permissions: Permissions,
+) -> Result<Program, Vec<Vec<u8>>> {
+    let mut linter = Linter::new(dialect, permissions);
     let Some(clauses) = linter.split(spec) else {
         return Err(linter.diagnostics);
     };
@@ -55,6 +103,7 @@ pub fn lint(spec: &Term, dialect: Dialect) -> Result<Program, Vec<Vec<u8>>> {
 
 struct Linter {
     dialect: Dialect,
+    permissions: Permissions,
     /// `heap->size`: variable numbers at or above it make the compiler renumber.
     size: u32,
     /// `var_trans`: the original number of each renumbered variable.
@@ -79,9 +128,10 @@ enum HeadWalk {
 }
 
 impl Linter {
-    fn new(dialect: Dialect) -> Self {
+    fn new(dialect: Dialect, permissions: Permissions) -> Self {
         Self {
             dialect,
+            permissions,
             size: DEFAULT_VARIABLES,
             translation: None,
             bound: Vec::new(),
@@ -159,7 +209,10 @@ impl Linter {
                 }
             }
         }
-        Ok(Program { clauses })
+        Ok(Program {
+            clauses,
+            renumbered: self.translation.take(),
+        })
     }
 
     fn clause(&mut self, clause: &Clause) -> ClauseCheck {
@@ -369,9 +422,21 @@ impl Linter {
 
     /// `check_trace`: whether a trace-only special form may be used here. `guard_ok`
     /// says whether it is allowed in a guard.
-    fn trace_form(&mut self, name: &str, guard_ok: bool) -> bool {
+    fn trace_form(&mut self, name: &str, guard_ok: bool, need: Need) -> bool {
         if self.dialect != Dialect::Trace {
             self.error(&format!("Special form '{name}' used in wrong dialect."));
+            return false;
+        }
+        let allowed = match need {
+            Need::Nothing => true,
+            Need::TraceOps => self.permissions.trace_ops,
+            Need::CallTrace => self.permissions.trace_ops && self.permissions.call_trace,
+        };
+        if !allowed {
+            // OTP's own wording.
+            self.error(&format!(
+                "Special form '{name}' not allow for this trace event."
+            ));
             return false;
         }
         if self.is_guard && !guard_ok {
@@ -435,7 +500,12 @@ impl Linter {
                 }
             }
             "message" | "display" | "silent" => {
-                if !self.trace_form(name, false) {
+                let need = if name == "silent" {
+                    Need::TraceOps
+                } else {
+                    Need::Nothing
+                };
+                if !self.trace_form(name, false, need) {
                     return;
                 }
                 if arity != 2 {
@@ -445,22 +515,27 @@ impl Linter {
                 }
             }
             "return_trace" | "exception_trace" => {
-                if self.trace_form(name, false) && arity != 1 {
+                if self.trace_form(name, false, Need::Nothing) && arity != 1 {
                     wrong_count(self, name, "arguments");
                 }
             }
             "is_seq_trace" => {
-                if self.trace_form("is_seq_trace", true) && arity != 1 {
+                if self.trace_form("is_seq_trace", true, Need::TraceOps) && arity != 1 {
                     wrong_count(self, "is_seq_trace", "arguments");
                 }
             }
             "get_seq_token" | "process_dump" | "caller" | "caller_line" => {
-                if self.trace_form(name, false) && arity != 1 {
+                let need = if name.starts_with("caller") {
+                    Need::CallTrace
+                } else {
+                    Need::TraceOps
+                };
+                if self.trace_form(name, false, need) && arity != 1 {
                     wrong_count(self, name, "arguments");
                 }
             }
             "set_seq_token" => {
-                if !self.trace_form("set_seq_trace", false) {
+                if !self.trace_form("set_seq_trace", false, Need::TraceOps) {
                     return;
                 }
                 if arity != 3 {
@@ -470,7 +545,7 @@ impl Linter {
                 }
             }
             "enable_trace" | "disable_trace" => {
-                if !self.trace_form(name, false) {
+                if !self.trace_form(name, false, Need::TraceOps) {
                     return;
                 }
                 if matches!(arity, 2 | 3) {
@@ -480,7 +555,7 @@ impl Linter {
                 }
             }
             "trace" => {
-                if !self.trace_form("trace", false) {
+                if !self.trace_form("trace", false, Need::TraceOps) {
                     return;
                 }
                 if matches!(arity, 3 | 4) {
@@ -490,7 +565,7 @@ impl Linter {
                 }
             }
             "current_stacktrace" => {
-                if !self.trace_form("current_stacktrace", false) {
+                if !self.trace_form("current_stacktrace", false, Need::CallTrace) {
                     return;
                 }
                 match arity {
@@ -555,7 +630,9 @@ fn collect_variables(t: &Term, used: &mut std::collections::BTreeSet<u32>) {
     }
 }
 
-fn rename_variables(t: &mut Term, sorted: &[u32]) {
+/// Renames each variable to its index in `sorted`, as `match_compact` does to the
+/// whole spec, constants included.
+pub fn rename_variables(t: &mut Term, sorted: &[u32]) {
     match t {
         Term::Atom(_) => {
             if let Some(n) = t.variable()
