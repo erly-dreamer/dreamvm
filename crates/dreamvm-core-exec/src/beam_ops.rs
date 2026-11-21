@@ -8863,7 +8863,9 @@ fn eval_system_info(
         // Erlang monotonic time counts native nanoseconds from the VM's clock
         // epoch, so it starts at zero and ends at the largest native value.
         "start_time" => RawWord::small(0),
-        "end_time" => alloc_i64_gc(env, i64::MAX),
+        // The last monotonic time the timer clock reaches: `start_time` plus the span
+        // from `ERTS_MONOTONIC_BEGIN` to `ERTS_MONOTONIC_END`, in nanoseconds.
+        "end_time" => alloc_i64_gc(env, crate::cluster::MONOTONIC_SPAN_MS * 1_000_000),
         "time_warp_mode" => RawWord::atom(atoms.intern("no_time_warp")),
         "time_offset" => RawWord::atom(atoms.intern("final")),
         "heap_type" => RawWord::atom(atoms.intern("private")),
@@ -11944,17 +11946,11 @@ impl dreamvm_core_heap::term_printer::TermPrinterHost for TurnPrinterHost<'_> {
         flags: u8,
         packed: u64,
     ) -> Option<dreamvm_core_heap::term_printer::LocalFunIdentity> {
-        let target = if (flags & CLOSURE_FLAG_HAS_MOD_ID) != 0 {
-            self.code_server?.get_by_id(packed as u32)?
-        } else if packed as u32 == self.module.name_atom {
-            self.module
-        } else {
-            let cs = self.code_server?;
-            cs.get_by_id(cs.active_id_of(packed as u32)?)?
-        };
-        let lambda = target.lambdas.get((packed >> 32) as usize)?;
+        // A purged generation's fun still prints its entry.
+        let target = local_fun_code(self.code_server, self.module, flags, packed)?;
+        let lambda = target.lambdas().get((packed >> 32) as usize)?;
         Some(dreamvm_core_heap::term_printer::LocalFunIdentity {
-            module_atom: target.name_atom,
+            module_atom: target.module(),
             old_index: lambda.old_index as i32,
             old_uniq: lambda.old_uniq as i32,
         })

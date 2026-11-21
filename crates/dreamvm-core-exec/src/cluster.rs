@@ -4785,6 +4785,8 @@ const MONOTONIC_END_MS: i64 = 9_223_372_036_000;
 /// The internal monotonic clock starts one time unit, one second, past zero
 /// (`ERTS_MONOTONIC_BEGIN`), so that much of its range is already spent.
 const MONOTONIC_BEGIN_MS: i64 = 1_000;
+/// The milliseconds a timer may reach past `start_time`, which `end_time` also reports.
+pub(crate) const MONOTONIC_SPAN_MS: i64 = MONOTONIC_END_MS - MONOTONIC_BEGIN_MS;
 
 fn eval_start_or_send_timer_bif<'code>(
     env: &mut InterpTurnEnv<'_, 'code>,
@@ -4831,17 +4833,17 @@ fn eval_start_or_send_timer_bif<'code>(
     let Some(raw_time) = time_w.as_small() else {
         return fail(env, Some("time"));
     };
-    // A relative timeout may reach as far as the monotonic clock's end
-    // (`end_time`, i64::MAX nanoseconds), unlike a receive's 32-bit domain.
-    if !abs {
-        let now_ms = dreamvm_core_heap::clock::core_monotonic_epoch()
-            .elapsed()
-            .as_millis();
-        let max_rel =
-            (i64::MAX / 1_000_000).saturating_sub(i64::try_from(now_ms).unwrap_or(i64::MAX));
-        if !(0..=max_rel).contains(&raw_time) {
-            return fail(env, Some("time"));
-        }
+    // `parse_timeout_pos`: a time must fall inside the monotonic clock's range,
+    // unlike a `receive ... after`, which stops at 32 bits. The timer clock and
+    // `erlang:monotonic_time/1` count from one epoch, which is where OTP's internal
+    // clock stands at `ERTS_MONOTONIC_BEGIN`, so an absolute time maps to
+    // `[BEGIN, END]` as `0 ..= END - BEGIN` and a relative one also spends the
+    // time already elapsed.
+    let span_ms = MONOTONIC_SPAN_MS;
+    let now_ms = i64::try_from(kctx.dir.current_clock_ms()).unwrap_or(i64::MAX);
+    let max_ms = if abs { span_ms } else { span_ms - now_ms };
+    if !(0..=max_ms).contains(&raw_time) {
+        return fail(env, Some("time"));
     }
     if dest_w.as_pid().is_none() && dest_w.as_atom().is_none() {
         return fail(env, None);
