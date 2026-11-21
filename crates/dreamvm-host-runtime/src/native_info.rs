@@ -24,6 +24,9 @@ use dreamvm_core_bif::registry::{CoreBifEnv, CoreBifRegistration};
 use dreamvm_core_bif::{BifRet, BifVal};
 use dreamvm_core_word::RawWord;
 
+use dreamvm_nif::imports::{BeamImportRegistration, registered_imports};
+
+use crate::core_host::lookup_atom_existing;
 use crate::native_children::NativeChildHost;
 
 /// Rows per page.
@@ -125,6 +128,46 @@ fn impl_native_info_0<'call>(
     native_page(call, None)
 }
 
+/// VM-wide code diagnostics every native process reports.
+#[derive(Default)]
+struct CodeDiagnostics {
+    /// Declared BEAM imports whose loaded target module does not export them,
+    /// in registration order.
+    dangling_imports: Vec<&'static BeamImportRegistration>,
+    /// Packages whose NIF surface DREAM served for `load_nif/2`, sorted.
+    nif_interceptions: Vec<&'static str>,
+}
+
+/// An import is dangling once its module is loaded without the function; an
+/// import of a module that is not loaded yet is still pending, not dangling.
+fn code_diagnostics(call: &CompatNativeCall<'_>) -> CodeDiagnostics {
+    let Some(code) = call
+        .with_atoms(NativeChildHost::for_vm)
+        .and_then(|host| host.node.core().current_code_server())
+    else {
+        return CodeDiagnostics::default();
+    };
+    let dangling_imports = call.with_atoms(|atoms| {
+        registered_imports()
+            .filter(|import| {
+                let Some(loaded) =
+                    lookup_atom_existing(atoms, import.module).and_then(|m| code.get_active(m))
+                else {
+                    return false;
+                };
+                let exported = lookup_atom_existing(atoms, import.function)
+                    .zip(u8::try_from(import.arity).ok())
+                    .is_some_and(|(function, arity)| loaded.find_export(function, arity).is_some());
+                !exported
+            })
+            .collect()
+    });
+    CodeDiagnostics {
+        dangling_imports,
+        nif_interceptions: code.observed_nif_interceptions(),
+    }
+}
+
 fn crate_name(kind: NativeKind) -> &'static str {
     match kind {
         NativeKind::RustFiber => "dreamvm-fiber",
@@ -136,6 +179,7 @@ fn process_fields<'call>(
     b: &mut CompatNativeBuild<'_, 'call>,
     process: &NativeProcess,
     type_name: &str,
+    diagnostics: &CodeDiagnostics,
 ) -> Result<CompatBuilt<'call>, CompatBuildErr> {
     let home = if process.kind == NativeKind::RustFiber {
         "scheduler"
@@ -152,6 +196,24 @@ fn process_fields<'call>(
         b.map_from_pairs(&pairs)?
     };
     let unknown = b.atom_str("unknown")?;
+    let mut dangling_imports = b.nil()?;
+    for import in diagnostics.dangling_imports.iter().rev() {
+        let entry = [
+            (b.atom_str("module")?, b.bytes(import.module.as_bytes())?),
+            (
+                b.atom_str("function")?,
+                b.bytes(import.function.as_bytes())?,
+            ),
+            (b.atom_str("arity")?, b.i64(i64::from(import.arity))?),
+        ];
+        let entry = b.map_from_pairs(&entry)?;
+        dangling_imports = b.cons(entry, dangling_imports)?;
+    }
+    let mut nif_interceptions = b.nil()?;
+    for package in diagnostics.nif_interceptions.iter().rev() {
+        let package = b.bytes(package.as_bytes())?;
+        nif_interceptions = b.cons(package, nif_interceptions)?;
+    }
     let fields = [
         ("type", b.atom_str(type_name)?),
         ("home", b.atom_str(home)?),
@@ -159,9 +221,8 @@ fn process_fields<'call>(
         ("rust_memory", unknown),
         ("pending", b.atom_str(pending_atom(process.pending))?),
         ("resources", unknown),
-        // The runtime does not record either list yet.
-        ("dangling_imports", unknown),
-        ("nif_interceptions", unknown),
+        ("dangling_imports", dangling_imports),
+        ("nif_interceptions", nif_interceptions),
     ];
     let mut pairs = Vec::with_capacity(fields.len());
     for (key, value) in fields {
@@ -203,7 +264,8 @@ fn impl_native_info_1<'call>(
         let Some(type_name) = type_atom(call, &process) else {
             return call.return_atom_str("undefined");
         };
-        return call.return_built(|b| process_fields(b, &process, &type_name));
+        let diagnostics = code_diagnostics(call);
+        return call.return_built(|b| process_fields(b, &process, &type_name, &diagnostics));
     }
     let after = continuation_position(arg);
     match after {

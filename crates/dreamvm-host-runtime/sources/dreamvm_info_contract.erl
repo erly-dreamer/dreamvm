@@ -9,7 +9,8 @@
 -export([build_info/0, build_info_dynamic/0, resource_info/0,
          resource_info_one/0, resource_info_badarg/0, blocking_pool_info/0,
          native_info_fiber/1, native_info_thread/1, native_info_paging/1,
-         native_info_beam/0, native_info_idle/0, native_info_badarg/0]).
+         native_info_beam/0, native_info_idle/0, native_info_badarg/0,
+         native_info_diagnostics/1, native_info_crypto_interception/1]).
 
 build_info() ->
     check_build_info(dreamvm:build_info()).
@@ -83,13 +84,42 @@ native_info_pid(Pid, Type, Home) ->
         #{type := Type, home := Home,
           crate := #{name := Name, version := Version},
           rust_memory := unknown, resources := unknown,
-          dangling_imports := unknown, nif_interceptions := unknown,
+          dangling_imports := Imports, nif_interceptions := Interceptions,
           pending := Pending} = Info
           when is_binary(Name), is_binary(Version), map_size(Info) =:= 8,
+               is_list(Imports), is_list(Interceptions),
                Pending =:= none orelse Pending =:= trap orelse Pending =:= await ->
             ok;
         Other -> render(Other)
     end.
+
+%% The VM-wide code diagnostics `Pid` reports: the declared import this module
+%% does not export is dangling, and every interception is a package name.
+native_info_diagnostics(Pid) ->
+    #{dangling_imports := Imports, nif_interceptions := Interceptions} =
+        dreamvm:native_info(Pid),
+    Missing = #{module => <<"dreamvm_info_contract">>,
+                function => <<"not_exported">>, arity => 1},
+    case {lists_member(Missing, Imports), sorted_binaries(Interceptions)} of
+        {true, true} -> <<"ok">>;
+        _ -> render({Imports, Interceptions})
+    end.
+
+%% crypto's `on_load` loads its NIF library, which DREAM serves with native
+%% kernels, so every native process then reports the crypto package.
+native_info_crypto_interception(Pid) ->
+    {module, crypto} = code:ensure_loaded(crypto),
+    #{nif_interceptions := Interceptions} = dreamvm:native_info(Pid),
+    case lists_member(<<"crypto">>, Interceptions) of
+        true -> <<"ok">>;
+        false -> render(Interceptions)
+    end.
+
+%% Strictly ascending binaries, as a sorted set of package names is.
+sorted_binaries([A, B | Rest]) when is_binary(A), A < B -> sorted_binaries([B | Rest]);
+sorted_binaries([A]) -> is_binary(A);
+sorted_binaries([]) -> true;
+sorted_binaries(_) -> false.
 
 %% The walk over `native_info/0` and its continuations lists `Pid` as `Type`.
 listed(Pid, Type) ->

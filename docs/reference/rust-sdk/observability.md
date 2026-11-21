@@ -189,8 +189,8 @@ The fields are:
 | `rust_memory` | `unknown`; DREAM does not attribute system-heap memory to individual processes yet. |
 | `pending` | `none`, `trap`, or `await`, derived from the current park state. |
 | `resources` | `unknown`; registered resources have host-process-wide label counts, not per-process attribution. |
-| `dangling_imports` | `unknown`; the runtime does not record imports whose target disappeared after a reload. |
-| `nif_interceptions` | `unknown`; the runtime does not record which NIF packages `load_nif/2` was observed loading. |
+| `dangling_imports` | Declared BEAM imports (`#[import]`) whose module is loaded but does not export the function, as `#{module := Module, function := Function, arity := Arity}` maps with binary names, in declaration order. An import of a module that is not loaded yet is not listed. The list is the same for every native process in the VM. |
+| `nif_interceptions` | The NIF packages whose `load_nif/2` DREAM served with its native kernels instead of loading the package's shared library, as sorted binaries. The list is the same for every native process in the VM. |
 
 A dead pid or an ordinary BEAM pid returns `undefined`. Any argument that is
 neither a pid nor a continuation raises `badarg`.

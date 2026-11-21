@@ -25,7 +25,7 @@ pub use homes::{
     CoreRecvTimeoutError, CoreRegisterError, CoreScopeError, CoreShutdownOutcome, CoreSpawnError,
     CoreThreadCtx, CoreVm, CoreVmBuilder, CoreVmConfig, decode_from_detached, encode_to_detached,
 };
-pub(crate) use homes::{RemoteDest, SendRoute};
+pub(crate) use homes::{RemoteDest, SendRoute, lookup_atom_existing};
 pub use native_pool::{NativeActorPool, NativeCompletedRecord};
 #[cfg(feature = "beam")]
 pub use otp_hosts::{

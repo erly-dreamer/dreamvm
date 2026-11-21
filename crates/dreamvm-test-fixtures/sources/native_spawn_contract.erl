@@ -34,10 +34,12 @@ native_info_contract(Pid) ->
       rust_memory := unknown,
       pending := Pending,
       resources := unknown,
-      dangling_imports := unknown,
-      nif_interceptions := unknown} = dreamvm:native_info(Pid),
+      dangling_imports := Imports,
+      nif_interceptions := Interceptions} = dreamvm:native_info(Pid),
     true = is_binary(Version),
-    true = lists:member(Pending, [none, trap, await]),
+    true = Pending =:= none orelse Pending =:= trap orelse Pending =:= await,
+    true = imports_shape(Imports),
+    true = sorted_binaries(Interceptions),
     {Page, _Continuation} = dreamvm:native_info(),
     true = native_page_contains(Pid, Page),
     undefined = dreamvm:native_info(self()),
@@ -50,6 +52,18 @@ native_info_contract(Pid) ->
 native_page_contains(Pid, [{Pid, async} | _]) -> true;
 native_page_contains(Pid, [_ | Rest]) -> native_page_contains(Pid, Rest);
 native_page_contains(_, []) -> false.
+
+%% Each dangling import names its target with binaries and an integer arity.
+imports_shape([#{module := M, function := F, arity := A} | Rest])
+  when is_binary(M), is_binary(F), is_integer(A) -> imports_shape(Rest);
+imports_shape([]) -> true;
+imports_shape(_) -> false.
+
+%% Strictly ascending binaries, as a sorted set of package names is.
+sorted_binaries([A, B | Rest]) when is_binary(A), A < B -> sorted_binaries([B | Rest]);
+sorted_binaries([A]) -> is_binary(A);
+sorted_binaries([]) -> true;
+sorted_binaries(_) -> false.
 
 native_info_undefined(Pid) ->
     dreamvm:native_info(Pid) =:= undefined.

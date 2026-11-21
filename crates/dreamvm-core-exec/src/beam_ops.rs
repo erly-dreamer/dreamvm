@@ -7247,9 +7247,18 @@ fn eval_load_nif(
         .as_deref()
         .is_some_and(CoreBifRegistry::has_module_nifs);
     if intercepted {
-        if let Some(interception) = dreamvm_core_code::nif_interception::by_basename(basename) {
+        let interception =
+            dreamvm_core_code::nif_interception::by_basename(basename).or_else(|| {
+                cur_mod_name
+                    .as_deref()
+                    .and_then(dreamvm_core_code::nif_interception::by_module)
+            });
+        if let Some(interception) = interception {
             for name in interception.load_atoms {
                 atoms.intern(name);
+            }
+            if let Some(cs) = env.code_server {
+                cs.observe_nif_interception(interception);
             }
         }
         this_module.mark_nif_loaded();

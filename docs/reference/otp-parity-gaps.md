@@ -179,9 +179,6 @@ of each surface matches pinned OTP:
 | `system_monitor` `long_gc`, `long_schedule`, `large_heap`, and `long_message_queue` events | The settings are stored and read back exactly, but no event is emitted. | |
 | `process_display/2` output | It prints DREAM's own frames: instruction-index addresses, `y` registers, and compound terms shown by shape. OTP leaves the format unspecified. | `dream_process_suspend_resume_diff` (return values) |
 
-`dreamvm:native_info/1` reports `unknown` for `dangling_imports` and `nif_interceptions`,
-because the runtime records neither; the observability reference lists the fields.
-
 ### VERIFY: behavior still to prove
 
 No open rows.

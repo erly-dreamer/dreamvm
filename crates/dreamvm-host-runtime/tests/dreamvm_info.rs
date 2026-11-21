@@ -31,6 +31,14 @@ inventory::submit! {
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 
+/// An import the loaded contract module does not export, so `native_info/1`
+/// reports it as dangling.
+#[dreamvm_nif::beam_module("dreamvm_info_contract")]
+mod contract_imports {
+    #[import]
+    pub fn not_exported(value: i64) -> i64;
+}
+
 fn boot() -> Vm {
     boot_with(VmConfig::new())
 }
@@ -130,6 +138,25 @@ fn blocking_pool_info_counts_the_thread_homes_that_hold_permits() {
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
 
+#[test]
+fn native_info_reports_a_served_nif_package() {
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP");
+    let vm = boot_with(VmConfig::new().library_dir(otp.root().join("lib")));
+    let thread = vm
+        .node()
+        .spawn_process_blocking(ProcessSpec::thread(move |mut ctx| {
+            ctx.ready();
+            while !matches!(ctx.recv::<String>(), Some(Delivery::Info(stop)) if stop == "stop") {}
+            Ok(())
+        }))
+        .expect("thread home starts");
+    let result = probe_with(&vm, "native_info_crypto_interception", &thread.pid());
+    let _ = thread.send_blocking("stop".to_owned());
+    let _ = thread.wait_blocking();
+    assert_eq!(result, "ok");
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+}
+
 fn probe_with<A: dreamvm_nif::core_codec::BeamEncode>(vm: &Vm, function: &str, arg: &A) -> String {
     vm.node()
         .eval_blocking(
@@ -175,6 +202,7 @@ fn native_info_describes_native_processes() {
         probe_with(&vm, "native_info_fiber", &fibers[0].pid()),
         probe_with(&vm, "native_info_fiber", &fibers[299].pid()),
         probe_with(&vm, "native_info_thread", &thread.pid()),
+        probe_with(&vm, "native_info_diagnostics", &thread.pid()),
         probe_with(&vm, "native_info_paging", &301_i64),
         probe(&vm, "native_info_beam"),
         probe(&vm, "native_info_badarg"),
@@ -192,6 +220,6 @@ fn native_info_describes_native_processes() {
         std::thread::sleep(Duration::from_millis(10));
     }
     let stopped = vm.stop_blocking();
-    assert_eq!(results, ["ok"; 6]);
+    assert_eq!(results, ["ok"; 7]);
     assert_eq!(stopped, ShutdownOutcome::Drained);
 }

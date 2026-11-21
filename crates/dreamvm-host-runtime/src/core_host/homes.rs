@@ -94,7 +94,7 @@ where
 }
 
 #[inline]
-fn lookup_atom_existing(atoms: &AtomTable, name: &str) -> Option<u32> {
+pub(crate) fn lookup_atom_existing(atoms: &AtomTable, name: &str) -> Option<u32> {
     atoms.with_read_slice(|slice| {
         slice
             .iter()
@@ -3385,6 +3385,19 @@ pub(crate) fn link_at_spawn(dir: &PidSlotDirectory, parent: RawWord, child: RawW
 }
 
 impl CoreNode {
+    /// The BEAM code server as of its latest change, or `None` without BEAM execution.
+    pub(crate) fn current_code_server(&self) -> Option<Arc<CodeServer>> {
+        let CorePoolBackend::Beam(pool) = &self.inner.backend else {
+            return None;
+        };
+        let view = pool
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()?
+            .code_server_view();
+        Some(view.current())
+    }
+
     /// Returns the node's [`NodeName`].
     #[inline(always)]
     #[must_use]
