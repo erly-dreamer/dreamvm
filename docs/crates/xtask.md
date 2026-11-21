@@ -386,7 +386,8 @@ baseline without measuring anything more.
   then runs
   `fmt --check`, `build`, `clippy -D warnings`, the nextest and doctest suites,
   the default/native-only/feature-unified external Rust consumers, the strict
-  launcher differential, the stock BEAM Rustler oracle, the scheduled sieve
+  launcher differential, the stock BEAM Rustler oracle and the same probes on
+  the ported-nif example assembled with `dreamvm build --locked`, the scheduled sieve
   stack regression check in release mode, and the full `just gate`
   integrity set. Selected native invocation runs in workspace nextest.
   Canonical heap and root tests

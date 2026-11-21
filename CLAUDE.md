@@ -425,7 +425,8 @@ Rustler surface     serde clippy, serde strict rustdoc, default-feature UI,
 tests               test (nextest), doctest, native boundary benchmark smoke
 SDK consumers       default, native-only, and feature-unified Rust
                     consumers; native SDK lints
-Rustler oracle      stock BEAM NIF differential
+Rustler oracle      stock BEAM NIF differential; ported-nif assembled
+                    with `dreamvm build --locked` and compared with it
 stack regression    scheduled sieve stack regression (release)
 integrity           corpus-status, check-corpus-classification,
                     check-ecosystem-anchors,

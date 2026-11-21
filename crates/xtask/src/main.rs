@@ -770,6 +770,34 @@ fn cmd_preflight() -> Result<(), String> {
             &["xtask", "check-rustler-oracle"],
             None,
         ),
+        // The same Rustler source linked into a `dreamvm build` executable is the
+        // only exercise of the CLI VM's Rustler runtime, so it runs against the
+        // committed lock and is compared with the stock oracle.
+        (
+            "assemble the ported-nif example",
+            &[
+                "run",
+                "--quiet",
+                "-p",
+                "dreamvm-cli",
+                "--",
+                "build",
+                "--locked",
+                "--manifest",
+                "examples/ported-nif/dream.build.toml",
+            ],
+            None,
+        ),
+        (
+            "assembled DREAM Rustler NIF oracle",
+            &[
+                "xtask",
+                "check-rustler-oracle",
+                "--dream-executable",
+                "examples/ported-nif/dreamvm",
+            ],
+            None,
+        ),
         // Criterion's test mode runs one smoke iteration for every native
         // boundary row. This verifies codec shape, service startup, concurrent
         // calls, and clean shutdown without treating debug timings as data.
