@@ -37,8 +37,12 @@ zero-AST streaming External Term Format (`etf_wire`) wire encoding and decoding.
   leaves in term order) node layouts and `[K|V]` leaves. The trie is canonical,
   so its shape, iteration order (`etf_wire::collect_map_pairs_iter`), ETF byte
   order and `erts_debug:flat_size/1` match OTP. `hamt::alloc_hamt_from_pairs`
-  builds one directly; `hamt_insert_raw` path-copies; `term_cmp::map_size`
-  reads the head's size word.
+  builds one directly; `hamt_insert_raw` path-copies an insert and
+  `hamt_remove_raw` a removal, collapsing emptied branches as OTP's
+  `hashmap_delete` does; `term_cmp::map_size` reads the head's size word. Every
+  single-key operation on a trie, lookup included, walks it by hash for any key,
+  so loops that grow or shrink a large map stay `O(N log N)` whatever the keys
+  are.
   Every flat map stores its keys in OTP's flat-map key order
   (`term_cmp::flatmap_key_cmp`, `compare::flatmap_key_cmp_in_heap`: two atoms
   by atom index, anything else by exact term order), whether it was built by a
