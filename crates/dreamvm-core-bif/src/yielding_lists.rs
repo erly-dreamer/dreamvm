@@ -101,3 +101,87 @@ pub fn reverse<'call>(ctx: &mut BifCtx<'call>, list: RawWord, tail: RawWord) -> 
     );
     yield_core_bif(Box::new(Reverse), roots)
 }
+
+/// Bytes `binary_to_list` turns into list cells per reduction
+/// (`ERTS_B2L_BYTES_PER_REDUCTION`).
+const B2L_BYTES_PER_RED: usize = 256;
+
+/// The reductions OTP bills for a chunk of `bytes` (`binary_to_list_chunk`).
+fn b2l_reductions(bytes: usize) -> u32 {
+    if bytes == 0 {
+        return 0;
+    }
+    u32::try_from((bytes - 1) / B2L_BYTES_PER_RED + 1).unwrap_or(u32::MAX)
+}
+
+/// `binary_to_list` of a large binary: OTP's chunks of `(reds + 1) * 256`
+/// bytes, built from the end. Its roots are the binary and the list so far.
+pub struct BinaryToList {
+    lo: usize,
+    hi: usize,
+}
+
+impl CoreYieldingBif for BinaryToList {
+    fn step(
+        &mut self,
+        ctx: &mut BifCtx<'_>,
+        _atoms: &AtomTable,
+        _resources: &mut ColdResourceTable,
+        roots: &mut ProcWordVec,
+        reductions_budget: u32,
+    ) -> CoreYieldStep {
+        let bytes = {
+            let r = dreamvm_core_heap::region::TurnRead::new(
+                [
+                    &ctx.heap.young[..ctx.heap.young_top],
+                    &*ctx.heap.old,
+                    ctx.heap.lit,
+                    &[],
+                ],
+                ctx.heap.bins,
+            );
+            let Some(view) = dreamvm_core_heap::binary::read_binary(&r, r.brand(roots[LIST]))
+            else {
+                return CoreYieldStep::Failed {
+                    err: BifErr::BadArg,
+                    culprit: RawWord::nil(),
+                    reductions: 1,
+                };
+            };
+            let chunk = ((reductions_budget as usize) + 1)
+                .saturating_mul(B2L_BYTES_PER_RED)
+                .min(self.hi - self.lo);
+            view.as_slice()[self.hi - chunk..self.hi].to_vec()
+        };
+        let mut acc = roots[ACC];
+        for &b in bytes.iter().rev() {
+            acc = ctx.heap.alloc_cons(RawWord::small(i64::from(b)), acc);
+        }
+        roots[ACC] = acc;
+        self.hi -= bytes.len();
+        let reductions = b2l_reductions(bytes.len());
+        if self.hi == self.lo {
+            CoreYieldStep::Complete {
+                result: acc,
+                reductions,
+            }
+        } else {
+            CoreYieldStep::BudgetExhausted { reductions }
+        }
+    }
+}
+
+/// Whether `binary_to_list` of `len` bytes runs in the call (as OTP's
+/// one-chunk path does when the reductions suffice), billing OTP's rate;
+/// `None` when it should continue in slices.
+pub fn binary_to_list_inline_reductions(len: usize) -> Option<u32> {
+    (len <= INLINE_REDUCTIONS as usize * B2L_BYTES_PER_RED).then(|| b2l_reductions(len))
+}
+
+/// Continues `binary_to_list` of `bin`'s bytes `lo..hi` in slices.
+pub fn binary_to_list_in_slices<'call>(bin: RawWord, lo: usize, hi: usize) -> BifRet<'call> {
+    let mut roots = ProcWordVec::with_capacity_in(2, OriginAlloc::new());
+    roots.push(bin);
+    roots.push(RawWord::nil());
+    yield_core_bif(Box::new(BinaryToList { lo, hi }), roots)
+}
