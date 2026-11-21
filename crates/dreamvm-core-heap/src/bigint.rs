@@ -205,7 +205,7 @@ pub fn from_sign_and_limbs(heap: &mut HeapMut<'_>, is_negative: bool, limbs: &[u
         if !is_negative && mag <= SMALL_MAX as u64 {
             return RawWord::small(mag as i64);
         }
-        if is_negative && mag <= (1u64 << 60) {
+        if is_negative && mag <= SMALL_MIN.unsigned_abs() {
             return RawWord::small((mag as i64).wrapping_neg());
         }
     }
@@ -710,7 +710,7 @@ pub fn bigint_div_rem(
         if vb == 0 {
             return Err(HeapErr::BadArg);
         }
-        // `SMALL_MIN / -1 = +(1 << 60)` overflows `SMALL_MAX`, handled by `from_i64`!
+        // `SMALL_MIN / -1` overflows `SMALL_MAX`; `from_i64` makes it a bignum.
         let q = va / vb;
         let r = va % vb;
         return Ok((from_i64(heap, q), RawWord::small(r)));
@@ -1692,7 +1692,7 @@ impl OwnedBigInt {
             if !self.neg && mag <= SMALL_MAX as u64 {
                 return Some(RawWord::small(mag as i64));
             }
-            if self.neg && mag <= (1u64 << 60) {
+            if self.neg && mag <= SMALL_MIN.unsigned_abs() {
                 return Some(RawWord::small((mag as i64).wrapping_neg()));
             }
         }

@@ -2785,9 +2785,9 @@ impl OwnedTerm {
     /// Construct an [`OwnedTerm`] holding a 60-bit immediate small integer if `value` fits.
     #[must_use]
     pub fn small(value: i64) -> Option<Self> {
-        let min = -(1_i64 << 59);
-        let max = (1_i64 << 59) - 1;
-        (min..=max).contains(&value).then(|| Self::from_i64(value))
+        (dreamvm_core_word::SMALL_MIN..=dreamvm_core_word::SMALL_MAX)
+            .contains(&value)
+            .then(|| Self::from_i64(value))
     }
 
     /// Construct an [`OwnedTerm`] holding `atom`.

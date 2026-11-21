@@ -1710,13 +1710,8 @@ fn eval_is_record3(
             .is_some_and(|(m, n, _, _)| m == atom2 && n == atom3);
         return Ok(bool_word(matched));
     }
-    // OTP 29 60-bit signed fixnum range for `Size` in `is_record(Term, Tag, Size)`!
-    const OTP_MIN_SMALL: i64 = -(1i64 << 59);
-    const OTP_MAX_SMALL: i64 = (1i64 << 59) - 1;
-    let Some(sz) = arg3
-        .as_small()
-        .filter(|&n| (OTP_MIN_SMALL..=OTP_MAX_SMALL).contains(&n))
-    else {
+    // `Size` in `is_record(Term, Tag, Size)` must be a small integer.
+    let Some(sz) = arg3.as_small() else {
         return Err(ATOM_BADARG);
     };
     if sz < 1 || term.tag() != TAG_TUPLE {
@@ -5862,7 +5857,7 @@ pub fn exec_beam_bs_get_binary(
         let sz_w = read_op16(env.regs, env.saved_words, env.module, desc.size);
         let Some(sz) = sz_w
             .as_small()
-            .filter(|&n| (0..=(1i64 << 59) - 1).contains(&n))
+            .filter(|&n| n >= 0)
         else {
             return if desc.fail_pc != NO_FAIL_PC {
                 Ok(desc.fail_pc as usize)
@@ -5926,7 +5921,7 @@ pub fn exec_beam_bs_general(
             };
             let Some(sz) = sz_w
                 .as_small()
-                .filter(|&n| (0..=(1i64 << 59) - 1).contains(&n))
+                .filter(|&n| n >= 0)
             else {
                 return if fail_pc != NO_FAIL_PC {
                     Ok(fail_pc as usize)
@@ -5958,7 +5953,7 @@ pub fn exec_beam_bs_general(
             };
             let Some(sz) = sz_w
                 .as_small()
-                .filter(|&n| (0..=(1i64 << 59) - 1).contains(&n))
+                .filter(|&n| n >= 0)
             else {
                 return if fail_pc != NO_FAIL_PC {
                     Ok(fail_pc as usize)
@@ -6096,7 +6091,7 @@ pub fn exec_beam_bs_general(
             };
             let Some(sz) = sz_w
                 .as_small()
-                .filter(|&n| (0..=(1i64 << 59) - 1).contains(&n))
+                .filter(|&n| n >= 0)
             else {
                 return Ok(fail_pc as usize);
             };

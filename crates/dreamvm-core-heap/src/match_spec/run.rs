@@ -27,7 +27,7 @@ use num_bigint::BigInt;
 use num_traits::{FromPrimitive, Signed, ToPrimitive, Zero};
 
 use super::compile::{Bif, Clause, Expr, Form, Pat, Program};
-use super::lint::{Dialect, is_otp_small};
+use super::lint::Dialect;
 use super::list_items;
 use super::{Host, SeqToken, TraceAnswer, TraceChange, TraceFlagItem};
 use crate::bigint::OwnedBigInt;
@@ -1111,10 +1111,7 @@ impl State<'_, '_> {
                 Ok(boolean(false))
             };
         }
-        let size = size
-            .as_small()
-            .filter(|&n| is_otp_small(n))
-            .ok_or(Bad::Error)?;
+        let size = size.as_small().ok_or(Bad::Error)?;
         Ok(boolean(self.tuple_elems(x).is_some_and(|elems| {
             elems.len() as i64 == size && elems.first() == Some(&tag)
         })))

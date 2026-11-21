@@ -1029,7 +1029,7 @@ impl<'a> LowerCtx<'a> {
             if !is_negative && mag <= SMALL_MAX as u64 {
                 return RawWord::small(mag as i64);
             }
-            if is_negative && mag <= (1u64 << 60) {
+            if is_negative && mag <= dreamvm_core_word::SMALL_MIN.unsigned_abs() {
                 return RawWord::small((mag as i64).wrapping_neg());
             }
         }

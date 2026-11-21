@@ -509,12 +509,8 @@ fn try_small_from_le_mag(is_neg: bool, mag_le: &[u8]) -> Option<RawWord> {
         } else {
             None
         }
-    } else if mag <= (1u64 << 60) {
-        if mag == (1u64 << 60) {
-            Some(RawWord::small(SMALL_MIN))
-        } else {
-            Some(RawWord::small(-(mag as i64)))
-        }
+    } else if mag <= SMALL_MIN.unsigned_abs() {
+        Some(RawWord::small((mag as i64).wrapping_neg()))
     } else {
         None
     }

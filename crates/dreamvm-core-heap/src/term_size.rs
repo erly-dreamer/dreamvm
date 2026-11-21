@@ -69,13 +69,6 @@ pub fn otp_terms_words(
         if shared && (w.is_direct_ptr() || (w.0 & TAG_MASK) == TAG_OVERFLOW) && !seen.insert(w.0) {
             continue;
         }
-        // OTP's smalls are 60-bit; a wider DREAM small is a one-digit bignum there.
-        if let Some(n) = w.as_small()
-            && !(-(1_i64 << 59)..(1_i64 << 59)).contains(&n)
-        {
-            words = words.saturating_add(2);
-            continue;
-        }
         if w.is_nil()
             || w.0 == EMPTY_TUPLE_RAW
             || w.as_small().is_some()

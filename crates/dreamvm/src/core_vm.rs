@@ -1597,7 +1597,7 @@ fn alloc_bigint_in_heap(heap: &mut HeapMut<'_>, is_neg: bool, digits_le: &[u8]) 
         if !is_neg && mag <= SMALL_MAX as u64 {
             return RawWord::small(mag as i64);
         }
-        if is_neg && mag <= (1u64 << 60) {
+        if is_neg && mag <= dreamvm_core_word::SMALL_MIN.unsigned_abs() {
             return RawWord::small((mag as i64).wrapping_neg());
         }
     }

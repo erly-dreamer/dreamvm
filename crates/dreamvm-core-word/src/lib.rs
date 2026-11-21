@@ -96,8 +96,11 @@ pub const EMPTY_TUPLE_RAW: u64 = IMM_EMPTY_TUPLE_TAG;
 pub const NON_VALUE_RAW: u64 = IMM_NON_VALUE_TAG;
 pub const CATCH_VAL_RAW: u64 = IMM_CATCH_VAL_TAG;
 
-pub const SMALL_MIN: i64 = -(1_i64 << 60);
-pub const SMALL_MAX: i64 = (1_i64 << 60) - 1;
+/// OTP's small-integer range on a 64-bit build (`MIN_SMALL`/`MAX_SMALL`,
+/// `SMALL_BITS` = 60 in `erl_term.h`). Every integer outside it is a bignum, so
+/// `is_small`, term size, hashing and the external format agree with OTP.
+pub const SMALL_MIN: i64 = -(1_i64 << 59);
+pub const SMALL_MAX: i64 = (1_i64 << 59) - 1;
 
 // Well-known atom ids. Every `AtomTable` starts with the atoms OTP has after preloading, in
 // OTP's order (`OTP_BOOT_ATOMS`), so these are fixed: OTP's atom index plus one, because

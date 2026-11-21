@@ -1423,18 +1423,11 @@ fn cbif_lists_member<'call>(
     }
 }
 
-/// OTP's small integers are 60 bits wide (`-2^59 ..= 2^59 - 1`); DREAM's are one bit
-/// wider. `keyfind` branches on `is_small`, so the difference is observable there.
-const OTP_SMALL_MIN: i64 = -(1 << 59);
-const OTP_SMALL_MAX: i64 = (1 << 59) - 1;
-
 /// `lists:keyfind/3` and friends take the position only as an OTP small integer of
 /// at least one; a bignum is `badarg` like zero and negative numbers
 /// (`erl_bif_lists.c`, `keyfind`).
 fn parse_key_pos(w: RawWord) -> Option<usize> {
-    w.as_small()
-        .filter(|pos| (1..=OTP_SMALL_MAX).contains(pos))
-        .map(|pos| pos as usize)
+    w.as_small().filter(|&pos| pos >= 1).map(|pos| pos as usize)
 }
 
 /// Shared by `lists:keyfind/3`, `keymember/3` and `keysearch/3`. Walks `list_w` for the first tuple whose element `pos_w` matches `key`, as OTP's
@@ -1451,10 +1444,7 @@ pub fn lists_key_search(
     let Some(pos_1based) = parse_key_pos(pos_w) else {
         return Err(BifErr::BadArg);
     };
-    let lossy_key = key
-        .as_small()
-        .filter(|small| (OTP_SMALL_MIN..=OTP_SMALL_MAX).contains(small))
-        .map(|small| small as f64);
+    let lossy_key = key.as_small().map(|small| small as f64);
     let read = env.turn_read();
     let mut cur = list_w;
     while cur.tag() == TAG_CONS {

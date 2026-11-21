@@ -161,11 +161,6 @@ pub(crate) fn variable_of(atoms: &AtomTable, w: RawWord) -> Option<u32> {
     variable_number(&name)
 }
 
-/// Whether `n` is an Erlang small integer in OTP (60-bit) terms.
-pub(crate) fn is_otp_small(n: i64) -> bool {
-    (-(1_i64 << 59)..(1_i64 << 59)).contains(&n)
-}
-
 /// What the checks see of a term.
 enum Shape {
     Nil,
@@ -187,7 +182,7 @@ fn shape(heap: &HeapMut<'_>, w: RawWord) -> Shape {
         return Shape::Atom;
     }
     if let Some(n) = w.as_small() {
-        return Shape::Int(is_otp_small(n).then_some(n));
+        return Shape::Int(Some(n));
     }
     if crate::bigint::is_integer_in_heap(heap, w) {
         return Shape::Int(None);

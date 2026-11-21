@@ -56,19 +56,11 @@ pub(crate) const fn ihash_mix64(input: u64) -> u64 {
     hash
 }
 
-/// OTP's small-integer range (`MIN_SMALL..=MAX_SMALL`, 60 bits on a 64-bit word); DREAM's
-/// smalls are one bit wider, and OTP stores the rest as one-digit bignums.
-const OTP_MAX_SMALL: i64 = (1 << 59) - 1;
-const OTP_MIN_SMALL: i64 = -(1 << 59);
-
-/// Whether OTP stores `w` as an immediate. DREAM's empty tuple is immediate, OTP's boxed,
-/// and so are integers outside OTP's small range.
+/// Whether OTP stores `w` as an immediate. DREAM's empty tuple is immediate, OTP's
+/// boxed.
 #[inline]
 fn is_otp_immediate(w: RawWord) -> bool {
-    is_immediate_word(w)
-        && w.0 != EMPTY_TUPLE_RAW
-        && w.as_small()
-            .is_none_or(|v| (OTP_MIN_SMALL..=OTP_MAX_SMALL).contains(&v))
+    is_immediate_word(w) && w.0 != EMPTY_TUPLE_RAW
 }
 
 /// The OTP `Eterm` of an immediate DREAM word.

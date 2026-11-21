@@ -553,9 +553,7 @@ impl Inspection {
 /// An index or size argument as the inspection BIFs read it: a small integer
 /// (60 bits in OTP) narrowed to a C `int`, which must not be negative.
 fn c_int(w: RawWord) -> Option<usize> {
-    let n = w
-        .as_small()
-        .filter(|n| (-(1_i64 << 59)..(1_i64 << 59)).contains(n))?;
+    let n = w.as_small()?;
     usize::try_from(n as i32).ok()
 }
 

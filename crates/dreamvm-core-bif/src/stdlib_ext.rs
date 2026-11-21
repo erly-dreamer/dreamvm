@@ -522,13 +522,10 @@ fn finalize_u64_integer(heap: &mut HeapMut<'_>, neg: bool, mag: u64) -> RawWord 
         return RawWord::small(0);
     }
     if neg {
-        if mag == (1u64 << 60) {
-            return RawWord::small(-(1i64 << 60));
+        if mag <= dreamvm_core_word::SMALL_MIN.unsigned_abs() {
+            return RawWord::small((mag as i64).wrapping_neg());
         }
-        if mag < (1u64 << 60) {
-            return RawWord::small(-(mag as i64));
-        }
-    } else if mag <= ((1u64 << 60) - 1) {
+    } else if mag <= dreamvm_core_word::SMALL_MAX as u64 {
         return RawWord::small(mag as i64);
     }
     alloc_bigint_in_heap(heap, neg, &[RawWord(mag)])
