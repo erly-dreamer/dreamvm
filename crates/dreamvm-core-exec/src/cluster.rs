@@ -3483,15 +3483,19 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
                             &[RawWord::atom(kind_a), id_now, RawWord::atom(ATOM_FALSE)],
                         );
                         let reply_false = DetachedTerm::from_owner(env.heap, reply_false);
-                        if kctx.dir.send_signal(
-                            target,
-                            SignalEnvelope::GarbageCollect {
-                                requester,
-                                major,
-                                reply_true,
-                                reply_false,
-                            },
-                        ) {
+                        // In signal order behind this process's earlier signals, such as
+                        // a trace change; a target that is gone answers `false`.
+                        if kctx.dir.is_alive(target) {
+                            kctx.events.push(KernelTurnEvent::TargetRequest {
+                                target,
+                                signal: SignalEnvelope::GarbageCollect {
+                                    requester,
+                                    major,
+                                    reply_true,
+                                    reply_false,
+                                },
+                                dead_reply: None,
+                            });
                             return Some(Ok(RawWord::atom(ATOM_OK)));
                         }
                         false
@@ -7680,9 +7684,10 @@ impl SchedulerShard {
                             let (_, killed, events) =
                                 collect_on_request(actor, major, scope).unwrap_or_default();
                             gc_request_events.extend(events);
-                            // A process `max_heap_size` kills answers as a process that is
-                            // gone (`noproc_res`).
-                            let reply = if killed { reply_false } else { reply_true };
+                            // OTP answers once the collection request ran, even when
+                            // `max_heap_size` killed the process in it.
+                            let _ = reply_false;
+                            let reply = reply_true;
                             let _ = self.dir.send_signal(
                                 requester,
                                 SignalEnvelope::Message {
@@ -8599,7 +8604,24 @@ impl SchedulerShard {
                     SignalEnvelope::Suspend(SuspendSignal::Monitor { .. })
                 );
                 let asks_process_info = matches!(signal, SignalEnvelope::ProcessInfoRequest { .. });
+                let gc_dead_reply = match &signal {
+                    SignalEnvelope::GarbageCollect {
+                        requester,
+                        reply_false,
+                        ..
+                    } => Some((*requester, reply_false.clone())),
+                    _ => None,
+                };
                 if !self.route_signal(target, signal) {
+                    if let Some((requester, reply_false)) = gc_dead_reply {
+                        let _ = self.dir.send_signal(
+                            requester,
+                            SignalEnvelope::Message {
+                                from: target,
+                                payload: reply_false,
+                            },
+                        );
+                    }
                     if asks_process_info {
                         // `process_info` on a process that is gone answers `undefined`.
                         let _ = self.dir.send_signal(
