@@ -45,6 +45,7 @@ use std::ffi::OsStr;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 mod support;
 
@@ -124,18 +125,17 @@ fn capture_listing_hex(
         bin.to_path_buf()
     };
 
-    let out = Command::new("timeout")
-        .arg("60")
-        .arg(py)
-        .arg(driver)
-        .arg(&target)
-        .env("PATH", reference_path)
-        .env("RUST_LOG", "off")
-        // Keep redraw timing and output ordering deterministic. OTP ignores
-        // DREAM_SCHEDULERS.
-        .env("DREAM_SCHEDULERS", "1")
-        .output()
-        .expect("spawn pty driver");
+    let out = support::output_bounded(
+        Command::new(py)
+            .arg(driver)
+            .arg(&target)
+            .env("PATH", reference_path)
+            .env("RUST_LOG", "off")
+            // Keep redraw timing and output ordering deterministic. OTP ignores
+            // DREAM_SCHEDULERS.
+            .env("DREAM_SCHEDULERS", "1"),
+        Duration::from_secs(60),
+    );
     let stdout = String::from_utf8_lossy(&out.stdout);
     stdout
         .lines()

@@ -13,8 +13,9 @@
 mod micro_oracle_harness;
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use erly_etf::Term;
 use micro_oracle_harness::{DualExecOutcome, MicroCoreHarness};
@@ -66,16 +67,14 @@ fn compile_erl_fixture(dir: &Path, mod_name: &str, src: &str) -> Vec<u8> {
     let erl_path = dir.join(format!("{mod_name}.erl"));
     std::fs::write(&erl_path, src).expect("write .erl");
     let erlc = otp.executable("erlc").expect("erlc executable");
-    let status = Command::new("timeout")
-        .args(["--kill-after=5s", "20s"])
-        .arg(erlc)
-        .arg("-o")
-        .arg(dir)
-        .arg(&erl_path)
-        .stdin(Stdio::null())
-        .status()
-        .expect("spawn erlc");
-    assert!(status.success(), "erlc failed for {mod_name}");
+    let mut command = Command::new(erlc);
+    command.arg("-o").arg(dir).arg(&erl_path);
+    let compiled = dreamvm_test_toolchain::output_bounded(&mut command, Duration::from_secs(20));
+    assert!(
+        compiled.status.success(),
+        "erlc failed for {mod_name}: {}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
     std::fs::read(dir.join(format!("{mod_name}.beam"))).expect("read compiled .beam")
 }
 
@@ -87,15 +86,15 @@ fn eval_on_stock_otp(beam_dir: &Path, mod_name: &str, fun_name: &str) -> Term {
         "Bin = erlang:term_to_binary({mod_name}:{fun_name}()), ok = file:write_file(\"{}\", Bin), halt(0).",
         out_bin.display()
     );
-    let out = Command::new("timeout")
-        .args(["--kill-after=5s", "20s"])
-        .arg(erl)
-        .args(["-noshell", "-pa"])
-        .arg(beam_dir)
-        .args(["-eval", &expr, "-env", "ERL_CRASH_DUMP", "/dev/null"])
-        .stdin(Stdio::null())
-        .output()
-        .expect("spawn erl");
+    let mut command = Command::new(erl);
+    command.args(["-noshell", "-pa"]).arg(beam_dir).args([
+        "-eval",
+        &expr,
+        "-env",
+        "ERL_CRASH_DUMP",
+        "/dev/null",
+    ]);
+    let out = dreamvm_test_toolchain::output_bounded(&mut command, Duration::from_secs(20));
     assert!(
         out.status.success(),
         "stock OTP {mod_name}:{fun_name}/0 failed: {}",

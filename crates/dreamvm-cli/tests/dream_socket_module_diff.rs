@@ -27,6 +27,7 @@ use support::{TempFile, executable_tempfile};
 
 use std::path::Path;
 use std::process::Command;
+use std::time::Duration;
 
 /// A loopback `socket:*` TCP round-trip with accepted-child receive-buffer
 /// inheritance. The kernel completes the handshake into the listen backlog,
@@ -3107,20 +3108,19 @@ main(_) ->
 "#,
     );
     let run = |dream: bool| {
-        let mut command = Command::new("timeout");
-        command.arg("30s");
-        if dream {
-            command.arg(support::dream_bin()).arg("escript");
+        let mut command = if dream {
+            let mut command = Command::new(support::dream_bin());
+            command.arg("escript");
+            command
         } else {
-            command.arg(support::tool_bin(&otp, "escript"));
-        }
-        let output = command
+            Command::new(support::tool_bin(&otp, "escript"))
+        };
+        command
             .arg(&*script)
             .env("DREAM_OTP_ROOT", &otp)
             .env("DREAM_LOG", "off")
-            .env("RUST_LOG", "off")
-            .output()
-            .expect("run native network capability probe");
+            .env("RUST_LOG", "off");
+        let output = support::output_bounded(&mut command, Duration::from_secs(30));
         assert!(
             output.status.success(),
             "{}: {}\n{}",

@@ -905,16 +905,15 @@ fn net_kernel_start_completes_with_supervisor_child_and_live_identity_matching_o
         (otp_root.join("bin/erl"), &[][..]),
         (support::dream_bin(), &["erl"][..]),
     ] {
-        let output = Command::new("timeout")
-            .args(["--signal=KILL", "20s"])
-            .arg(&binary)
-            .args(prefix)
-            .args(["+S", "2:2", "-noshell", "-eval", expression])
-            .env("ERL_EPMD_PORT", epmd_port.to_string())
-            .env("RUST_LOG", "off")
-            .env("DREAM_LOG", "off")
-            .output()
-            .expect("run actual start readiness");
+        let output = support::output_bounded(
+            Command::new(&binary)
+                .args(prefix)
+                .args(["+S", "2:2", "-noshell", "-eval", expression])
+                .env("ERL_EPMD_PORT", epmd_port.to_string())
+                .env("RUST_LOG", "off")
+                .env("DREAM_LOG", "off"),
+            Duration::from_secs(20),
+        );
         let text = format!(
             "{}{}",
             String::from_utf8_lossy(&output.stdout),
@@ -1340,17 +1339,16 @@ fn failed_registration_rolls_back_the_original_supervisor_and_can_restart() {
         (otp.join("bin/erl"), &[][..]),
         (support::dream_bin(), &["erl"][..]),
     ] {
-        let output = Command::new("timeout")
-            .args(["--signal=KILL", "20s"])
-            .arg(&binary)
-            .args(prefix)
-            .args(["+S", "2:2", "-noshell", "-setcookie", "rollback_cookie"])
-            .args(["-eval", expression])
-            .env("ERL_EPMD_PORT", port.to_string())
-            .env("RUST_LOG", "off")
-            .env("DREAM_LOG", "off")
-            .output()
-            .expect("run original registration refusal");
+        let output = support::output_bounded(
+            Command::new(&binary)
+                .args(prefix)
+                .args(["+S", "2:2", "-noshell", "-setcookie", "rollback_cookie"])
+                .args(["-eval", expression])
+                .env("ERL_EPMD_PORT", port.to_string())
+                .env("RUST_LOG", "off")
+                .env("DREAM_LOG", "off"),
+            Duration::from_secs(20),
+        );
         let text = format!(
             "{}{}",
             String::from_utf8_lossy(&output.stdout),

@@ -130,22 +130,21 @@ fn run_driver(
     };
 
     // Backstop only -- each driver self-caps internally via its own HARD_CAP.
-    let out = Command::new("timeout")
-        .arg(backstop.as_secs().to_string())
-        .arg(py)
-        .arg(&driver)
-        .arg(&target)
-        // `+S 1`: single scheduler so emission is timing-deterministic. OTP
-        // honours `+S`; DREAM honours `DREAM_SCHEDULERS` (set below), which
-        // outranks the flag -- pin both so neither VM's N=cores default perturbs
-        // the byte stream.
-        .arg("+S")
-        .arg("1")
-        .env("PATH", toolchain_path(otp_root))
-        .env("RUST_LOG", "off")
-        .env("DREAM_SCHEDULERS", "1")
-        .output()
-        .expect("spawn pty driver");
+    let out = support::output_bounded(
+        Command::new(py)
+            .arg(&driver)
+            .arg(&target)
+            // `+S 1`: single scheduler so emission is timing-deterministic. OTP
+            // honours `+S`; DREAM honours `DREAM_SCHEDULERS` (set below), which
+            // outranks the flag -- pin both so neither VM's N=cores default perturbs
+            // the byte stream.
+            .arg("+S")
+            .arg("1")
+            .env("PATH", toolchain_path(otp_root))
+            .env("RUST_LOG", "off")
+            .env("DREAM_SCHEDULERS", "1"),
+        backstop,
+    );
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
 

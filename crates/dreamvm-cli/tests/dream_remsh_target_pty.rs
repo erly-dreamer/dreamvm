@@ -221,23 +221,22 @@ fn otp_remsh_into_dream_target_drives_an_interactive_shell() {
         .expect("write driver body");
     drop(f);
 
-    let out = Command::new("timeout")
-        .arg("75")
-        .arg(&py)
-        .arg(&driver)
-        .arg(&erl)
-        .arg("-name")
-        .arg(&client_node)
-        .arg("-setcookie")
-        .arg(cookie)
-        .arg("-remsh")
-        .arg(&target_node)
-        .env("PATH", &reference_path)
-        .env("ERL_EPMD_PORT", epmd_port.to_string())
-        .env("REM_SH_EXPECTED_NODE", &target_node)
-        .env("RUST_LOG", "off")
-        .output()
-        .expect("spawn remsh pty driver");
+    let out = support::output_bounded(
+        Command::new(&py)
+            .arg(&driver)
+            .arg(&erl)
+            .arg("-name")
+            .arg(&client_node)
+            .arg("-setcookie")
+            .arg(cookie)
+            .arg("-remsh")
+            .arg(&target_node)
+            .env("PATH", &reference_path)
+            .env("ERL_EPMD_PORT", epmd_port.to_string())
+            .env("REM_SH_EXPECTED_NODE", &target_node)
+            .env("RUST_LOG", "off"),
+        Duration::from_secs(75),
+    );
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
 
     // The remote shell prompt was reached: remsh connected AND the DREAM target's
@@ -347,18 +346,17 @@ fn dream_remsh_client_matches_otp_against_an_otp_target() {
     drop(file);
 
     let run_client = |argv: &[&str]| {
-        let out = Command::new("timeout")
-            .arg("75")
-            .arg(&py)
-            .arg(&driver)
-            .args(argv)
-            .env("PATH", &reference_path)
-            .env("ERL_EPMD_PORT", epmd_port.to_string())
-            .env("REM_SH_EXPECTED_NODE", &target_node)
-            .env("DREAM_SCHEDULERS", "1")
-            .env("RUST_LOG", "off")
-            .output()
-            .expect("run remsh client under PTY");
+        let out = support::output_bounded(
+            Command::new(&py)
+                .arg(&driver)
+                .args(argv)
+                .env("PATH", &reference_path)
+                .env("ERL_EPMD_PORT", epmd_port.to_string())
+                .env("REM_SH_EXPECTED_NODE", &target_node)
+                .env("DREAM_SCHEDULERS", "1")
+                .env("RUST_LOG", "off"),
+            Duration::from_secs(75),
+        );
         assert!(
             out.status.success(),
             "PTY driver failed: {}{}",

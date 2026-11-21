@@ -24,7 +24,8 @@
 mod micro_oracle_harness;
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
+use std::time::Duration;
 
 use erly_etf::Term;
 use erly_symbols::Atom;
@@ -117,9 +118,7 @@ fn otp_outcomes(module: &str, code_dir: &Path, cases: &[(String, String)]) -> Ve
             R = try {{value, apply({module}, F, A)}} catch C:E -> {{exception, C, E}} end, \
             io:format(\"~0p~n\", [R]) end, [{case_list}]), halt(0)."
     );
-    let mut cmd = Command::new("timeout");
-    cmd.args(["--kill-after=5s", "60s"]);
-    cmd.arg(otp.executable("erl").expect("erl executable"));
+    let mut cmd = Command::new(otp.executable("erl").expect("erl executable"));
     // A case may let a spawned child crash; its error report must not mix with the outcomes.
     cmd.args([
         "+S",
@@ -132,10 +131,7 @@ fn otp_outcomes(module: &str, code_dir: &Path, cases: &[(String, String)]) -> Ve
     ]);
     cmd.arg(code_dir);
     cmd.args(["-eval", &eval]);
-    let out = cmd
-        .stdin(Stdio::null())
-        .output()
-        .expect("spawn pinned OTP erl");
+    let out = dreamvm_test_toolchain::output_bounded(&mut cmd, Duration::from_secs(60));
     assert!(
         out.status.success(),
         "pinned OTP probe failed: stdout={} stderr={}",

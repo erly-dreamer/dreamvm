@@ -6,6 +6,7 @@ use dreamvm_bif_crypto::decode_otp_certificate_deep_etf;
 use dreamvm_test_toolchain::OtpInstallation;
 use erly_etf::Term;
 use std::process::Command;
+use std::time::Duration;
 
 const MARKER: &str = "DEEP_RSA_CERT_ETF:";
 const CERTIFICATE: &[u8] = include_bytes!("fixtures/pubkey_sweep/cert_rsa.pem");
@@ -69,9 +70,8 @@ fn host_deep_rsa_certificate_matches_full_pinned_otp_value() {
         "end, Bad), ",
         "io:format(\"DEEP_RSA_CERT_ETF:~s~n\", [binary:encode_hex(term_to_binary(Cert))]), halt(0)."
     );
-    let output = Command::new("timeout")
-        .args(["--signal=TERM", "--kill-after=5s", "25s"])
-        .arg(otp.executable("erl").expect("absolute pinned erl"))
+    let mut command = Command::new(otp.executable("erl").expect("absolute pinned erl"));
+    command
         .args([
             "+S",
             "2:2",
@@ -81,9 +81,8 @@ fn host_deep_rsa_certificate_matches_full_pinned_otp_value() {
             "-eval",
             eval,
         ])
-        .current_dir(scratch.path())
-        .output()
-        .expect("bounded actual C BEAM certificate oracle");
+        .current_dir(scratch.path());
+    let output = dreamvm_test_toolchain::output_bounded(&mut command, Duration::from_secs(25));
     assert!(
         output.status.success(),
         "OTP status={:?}\nstdout={}\nstderr={}",

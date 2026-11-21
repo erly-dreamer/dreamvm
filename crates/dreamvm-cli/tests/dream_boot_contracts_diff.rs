@@ -6,11 +6,12 @@ mod support;
 
 use std::path::Path;
 use std::process::{Command, Output};
+use std::time::Duration;
 
 use support::{dream_bin, otp_root, tempdir};
 
 fn run(command: &mut Command) -> Output {
-    let output = command.output().expect("run bounded boot control");
+    let output = support::output_bounded(command, Duration::from_secs(30));
     assert!(
         output.status.success(),
         "boot control failed: {:?}\nstdout: {}\nstderr: {}",
@@ -22,13 +23,13 @@ fn run(command: &mut Command) -> Output {
 }
 
 fn launcher(otp: &Path, dream: bool) -> Command {
-    let mut command = Command::new("timeout");
-    command.arg("30s");
-    if dream {
-        command.arg(dream_bin()).arg("erl");
+    let mut command = if dream {
+        let mut command = Command::new(dream_bin());
+        command.arg("erl");
+        command
     } else {
-        command.arg(otp.join("bin/erl"));
-    }
+        Command::new(otp.join("bin/erl"))
+    };
     command.args(["+S", "1"]);
     command
         .env_remove("DREAM_ROOT")
@@ -449,13 +450,13 @@ fn native_cookie_read_waits_for_original_auth_initialization() {
     .unwrap();
     let name = format!("dream_auth_init_owner_{}", std::process::id());
     for dream in [false, true] {
-        let mut command = Command::new("timeout");
-        command.arg("30s");
-        if dream {
-            command.arg(dream_bin()).arg("erl");
+        let mut command = if dream {
+            let mut command = Command::new(dream_bin());
+            command.arg("erl");
+            command
         } else {
-            command.arg(otp.join("bin/erl"));
-        }
+            Command::new(otp.join("bin/erl"))
+        };
         let output = run(command
             .args([
                 "+S",
@@ -632,9 +633,7 @@ fn boot_script_starts_selected_custom_user_once() {
     let scratch = tempdir("boot-custom-user");
     let source = scratch.join("dream_boot_user_probe.erl");
     std::fs::write(&source, USER_SOURCE).unwrap();
-    run(Command::new("timeout")
-        .arg("30s")
-        .arg(otp.join("bin/erlc"))
+    run(Command::new(otp.join("bin/erlc"))
         .arg("-o")
         .arg(&*scratch)
         .arg(&source));

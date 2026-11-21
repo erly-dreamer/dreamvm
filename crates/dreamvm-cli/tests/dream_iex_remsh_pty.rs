@@ -214,18 +214,17 @@ fn dream_iex_remsh_matches_reference_iex_against_the_same_target() {
     drop(file);
 
     let run_client = |argv: &[&str]| {
-        let output = Command::new("timeout")
-            .arg("75")
-            .arg(&python)
-            .arg(&driver)
-            .args(argv)
-            .env("PATH", &reference_path)
-            .env("ERL_EPMD_PORT", epmd_port.to_string())
-            .env("REM_SH_EXPECTED_NODE", &target_node)
-            .env("DREAM_SCHEDULERS", "1")
-            .env("RUST_LOG", "off")
-            .output()
-            .expect("run IEx remsh client under PTY");
+        let output = support::output_bounded(
+            Command::new(&python)
+                .arg(&driver)
+                .args(argv)
+                .env("PATH", &reference_path)
+                .env("ERL_EPMD_PORT", epmd_port.to_string())
+                .env("REM_SH_EXPECTED_NODE", &target_node)
+                .env("DREAM_SCHEDULERS", "1")
+                .env("RUST_LOG", "off"),
+            Duration::from_secs(75),
+        );
         assert!(
             output.status.success(),
             "PTY driver failed:\nstdout:\n{}\nstderr:\n{}",

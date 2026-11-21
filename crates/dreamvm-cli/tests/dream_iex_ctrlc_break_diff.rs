@@ -37,6 +37,7 @@ use std::ffi::{OsStr, OsString};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 mod support;
 
@@ -159,18 +160,17 @@ fn capture_ctrlc(
         bin.to_path_buf()
     };
 
-    let out = Command::new("timeout")
-        .arg("130")
-        .arg(py)
-        .arg(driver)
-        .arg(&target)
-        .env("PATH", reference_path)
-        .env("RUST_LOG", "off")
-        // Keep signal delivery and output ordering deterministic. OTP ignores
-        // DREAM_SCHEDULERS.
-        .env("DREAM_SCHEDULERS", "1")
-        .output()
-        .expect("spawn pty driver");
+    let out = support::output_bounded(
+        Command::new(py)
+            .arg(driver)
+            .arg(&target)
+            .env("PATH", reference_path)
+            .env("RUST_LOG", "off")
+            // Keep signal delivery and output ordering deterministic. OTP ignores
+            // DREAM_SCHEDULERS.
+            .env("DREAM_SCHEDULERS", "1"),
+        Duration::from_secs(130),
+    );
     let stdout = String::from_utf8_lossy(&out.stdout);
     let menu_hex = stdout
         .lines()
@@ -339,16 +339,15 @@ fn capture_vkey(
         bin.to_path_buf()
     };
 
-    let out = Command::new("timeout")
-        .arg("130")
-        .arg(py)
-        .arg(driver)
-        .arg(&target)
-        .env("PATH", reference_path)
-        .env("RUST_LOG", "off")
-        .env("DREAM_SCHEDULERS", "1")
-        .output()
-        .expect("spawn v-key pty driver");
+    let out = support::output_bounded(
+        Command::new(py)
+            .arg(driver)
+            .arg(&target)
+            .env("PATH", reference_path)
+            .env("RUST_LOG", "off")
+            .env("DREAM_SCHEDULERS", "1"),
+        Duration::from_secs(130),
+    );
     let stdout = String::from_utf8_lossy(&out.stdout);
     let vhex = stdout
         .lines()
@@ -493,16 +492,15 @@ fn capture_lkey(
     #[cfg(unix)]
     std::os::unix::fs::symlink(bin, &link).expect("symlink iex");
 
-    let out = Command::new("timeout")
-        .arg("130")
-        .arg(py)
-        .arg(driver)
-        .arg(&link)
-        .env("PATH", reference_path)
-        .env("RUST_LOG", "off")
-        .env("DREAM_SCHEDULERS", "1")
-        .output()
-        .expect("spawn l-key pty driver");
+    let out = support::output_bounded(
+        Command::new(py)
+            .arg(driver)
+            .arg(&link)
+            .env("PATH", reference_path)
+            .env("RUST_LOG", "off")
+            .env("DREAM_SCHEDULERS", "1"),
+        Duration::from_secs(130),
+    );
     let stdout = String::from_utf8_lossy(&out.stdout);
     let lhex = stdout
         .lines()
@@ -632,17 +630,16 @@ fn capture_exit_probe(
     #[cfg(unix)]
     std::os::unix::fs::symlink(bin, &link).expect("symlink iex");
 
-    let out = Command::new("timeout")
-        .arg("130")
-        .arg(py)
-        .arg(driver)
-        .arg(after_hex)
-        .arg(&link)
-        .env("PATH", reference_path)
-        .env("RUST_LOG", "off")
-        .env("DREAM_SCHEDULERS", "1")
-        .output()
-        .expect("spawn exit-probe pty driver");
+    let out = support::output_bounded(
+        Command::new(py)
+            .arg(driver)
+            .arg(after_hex)
+            .arg(&link)
+            .env("PATH", reference_path)
+            .env("RUST_LOG", "off")
+            .env("DREAM_SCHEDULERS", "1"),
+        Duration::from_secs(130),
+    );
     let stdout = String::from_utf8_lossy(&out.stdout);
     let halted = stdout
         .lines()
@@ -833,18 +830,17 @@ fn capture_tty_restore(
     #[cfg(unix)]
     std::os::unix::fs::symlink(bin, &link).expect("symlink iex");
 
-    let out = Command::new("timeout")
-        .arg("130")
-        .arg(py)
-        .arg(driver)
-        .arg(raise_hex)
-        .arg(exit_hex)
-        .arg(&link)
-        .env("PATH", reference_path)
-        .env("RUST_LOG", "off")
-        .env("DREAM_SCHEDULERS", "1")
-        .output()
-        .expect("spawn tty-restore pty driver");
+    let out = support::output_bounded(
+        Command::new(py)
+            .arg(driver)
+            .arg(raise_hex)
+            .arg(exit_hex)
+            .arg(&link)
+            .env("PATH", reference_path)
+            .env("RUST_LOG", "off")
+            .env("DREAM_SCHEDULERS", "1"),
+        Duration::from_secs(130),
+    );
     let stdout = String::from_utf8_lossy(&out.stdout);
     let parse_pair = |prefix: &str| -> Option<(i32, i32)> {
         let v = stdout.lines().find_map(|l| l.strip_prefix(prefix))?;

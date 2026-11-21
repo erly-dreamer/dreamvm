@@ -8,6 +8,7 @@ license.workspace = true
 description = "Shared OTP installation discovery for DREAM tests"
 
 [dependencies]
+rustix = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]

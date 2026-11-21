@@ -18,8 +18,8 @@
 //!
 //! This is a BYTE-LEVEL differential over a real PTY: it drives `iex` to a
 //! prompt, sends `1+1\r`, and compares the exact bytes DREAM writes after the
-//! input against OTP's. A hard `timeout(1)` wraps every `iex` spawn so a hung
-//! shell cannot wedge the test.
+//! input against OTP's. Every `iex` spawn runs in its own process group under a
+//! hard wall budget, so a hung shell cannot wedge the test or outlive it.
 //!
 //! The PTY plumbing lives in an embedded Python `pty` driver. Forking with a
 //! controlling terminal needs `unsafe` in Rust, which this crate forbids
@@ -29,6 +29,7 @@ use std::ffi::OsStr;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 mod support;
 
@@ -104,19 +105,18 @@ fn capture_post_input_hex(
         bin.to_path_buf()
     };
 
-    // `timeout 60` is belt-and-suspenders on top of the driver's own caps.
-    let out = Command::new("timeout")
-        .arg("60")
-        .arg(py)
-        .arg(driver)
-        .arg(&target)
-        .env("PATH", reference_path)
-        .env("RUST_LOG", "off")
-        // Keep redraw timing and output ordering deterministic. OTP ignores
-        // DREAM_SCHEDULERS.
-        .env("DREAM_SCHEDULERS", "1")
-        .output()
-        .expect("spawn pty driver");
+    // The 60 s wall is belt-and-suspenders on top of the driver's own caps.
+    let out = support::output_bounded(
+        Command::new(py)
+            .arg(driver)
+            .arg(&target)
+            .env("PATH", reference_path)
+            .env("RUST_LOG", "off")
+            // Keep redraw timing and output ordering deterministic. OTP ignores
+            // DREAM_SCHEDULERS.
+            .env("DREAM_SCHEDULERS", "1"),
+        Duration::from_secs(60),
+    );
     let stdout = String::from_utf8_lossy(&out.stdout);
     let captured = stdout
         .lines()

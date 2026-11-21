@@ -476,16 +476,14 @@ tier (~0.5s). One known offender is waived in the check with a pointer to
 `docs/process/backlog.md`; `#[ignore]`d tests are exempt because the acceptance
 recipes run them through `cargo test -- --ignored`, under no cap at all.
 
-A `Duration` is not the only way this workspace spells a bound. Eleven
-`crates/dreamvm-cli/tests` files wrap a leg in coreutils `timeout(1)` instead,
-and that argument is a shell string rather than a `from_secs` literal, so those
-tests read as stating no budget at all until the check learned to resolve them.
-It charges the operand once per call to the function or closure that spawns it,
-because sixteen of the seventeen spawns are a helper or a closure below the test
-body. What the check still does NOT judge is how tight a bound is. A `timeout`
-that fires sends a `SIGTERM`, so the leg dies with no output and the assertion
-reads as a broken engine, and telling that apart from a real divergence needs a
-measurement rather than an ordering rule.
+A test that drives a child VM bounds it with `support::run_bounded` or
+`output_bounded`, which run the child in its own process group and kill the
+whole group when the child exits or at the bound, so no VM it started outlives
+the leg. That bound is usually written in a helper or a closure below the test
+body, so the check charges it once per call to the function or closure that
+runs it. What the check still does NOT judge is how tight a bound is: telling a
+leg killed at its bound apart from a real divergence needs a measurement rather
+than an ordering rule.
 
 An interrupted `cargo xtask` reaps its children rather than orphaning them:
 process groups for bounded children, a signal handler, a parent-death watchdog

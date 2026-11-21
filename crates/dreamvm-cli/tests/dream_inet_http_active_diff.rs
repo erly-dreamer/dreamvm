@@ -22,6 +22,7 @@ mod support;
 
 use std::path::Path;
 use std::process::Command;
+use std::time::Duration;
 
 use support::{TempFile, dream_bin, executable_tempfile, otp_root, tool_bin};
 
@@ -124,24 +125,21 @@ fn result_lines(stdout: &str) -> Vec<(&str, &str)> {
     stdout.lines().filter_map(|l| l.split_once('=')).collect()
 }
 
-/// Run `script` under both OTP `escript` and `dreamvm escript`. `timeout` guards a
-/// stalled active stream so a hang fails loudly instead of blocking the suite.
+/// Run `script` under both OTP `escript` and `dreamvm escript`. A wall budget guards
+/// a stalled active stream so a hang fails loudly instead of blocking the suite.
 fn run_both(otp_root: &Path, script: &Path) -> (String, String) {
-    let otp_out = Command::new("timeout")
-        .arg("60")
-        .arg(tool_bin(otp_root, "escript"))
-        .arg(script)
-        .output()
-        .expect("spawn OTP escript");
-    let dream_out = Command::new("timeout")
-        .arg("60")
-        .arg(dream_bin())
-        .arg("escript")
-        .arg(script)
-        .env("DREAM_OTP_ROOT", otp_root)
-        .env("RUST_LOG", "off")
-        .output()
-        .expect("spawn dreamvm escript");
+    let otp_out = support::output_bounded(
+        Command::new(tool_bin(otp_root, "escript")).arg(script),
+        Duration::from_secs(60),
+    );
+    let dream_out = support::output_bounded(
+        Command::new(dream_bin())
+            .arg("escript")
+            .arg(script)
+            .env("DREAM_OTP_ROOT", otp_root)
+            .env("RUST_LOG", "off"),
+        Duration::from_secs(60),
+    );
     (
         String::from_utf8_lossy(&otp_out.stdout).into_owned(),
         String::from_utf8_lossy(&dream_out.stdout).into_owned(),

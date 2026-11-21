@@ -67,6 +67,9 @@
 //! filesystem reads. The crate creates no async runtime. There are no Cargo
 //! feature flags.
 
+mod bounded;
+pub use bounded::{BoundedChild, Run, output_bounded, run_bounded, spawn_bounded};
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 

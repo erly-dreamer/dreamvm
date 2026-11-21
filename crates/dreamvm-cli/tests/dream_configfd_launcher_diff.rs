@@ -725,7 +725,12 @@ fn infinite_optional_sync_keeps_boot_waiting_for_its_peer() {
 #[test]
 fn sync_startup_uses_real_mandatory_and_optional_peer_readiness() {
     use std::io::{BufRead, BufReader};
+    use std::os::unix::process::CommandExt;
     use std::process::{Child, Stdio};
+    // The peer's readiness line is read while it runs, so it is spawned directly
+    // in its own process group rather than through the draining helpers. Dropping
+    // it kills that group; the peer also halts itself after 20 s, so a test killed
+    // before the drop cannot leave it running.
     struct Peer(Child);
     impl Drop for Peer {
         fn drop(&mut self) {
@@ -750,19 +755,18 @@ fn sync_startup_uses_real_mandatory_and_optional_peer_readiness() {
             let _epmd =
                 dreamvm_test_toolchain::SpawnedEpmd::start(root, port).expect("private EPMD");
             let mut peer = Peer(
-                Command::new("timeout")
-                    .args(["--signal=KILL", "20s"])
-                    .arg(&otp)
+                Command::new(&otp)
                     .args(["+S", "1:1", "-noshell", "-sname"])
                     .arg(format!("peer_{name}"))
                     .args([
                         "-setcookie",
                         "sync_policy_cookie",
                         "-eval",
-                        r#"io:format("SYNC_PEER=~p~n",[node()]),receive stop -> halt() end."#,
+                        r#"io:format("SYNC_PEER=~p~n",[node()]),receive stop -> halt() after 20000 -> halt() end."#,
                     ])
                     .env("ERL_EPMD_PORT", port.to_string())
                     .current_dir(&directory)
+                    .process_group(0)
                     .stdout(Stdio::piped())
                     .stderr(Stdio::inherit())
                     .spawn()

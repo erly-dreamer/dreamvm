@@ -21,6 +21,7 @@ mod support;
 
 use std::path::Path;
 use std::process::Command;
+use std::time::Duration;
 
 use support::{TempFile, dream_bin, executable_tempfile};
 
@@ -146,20 +147,19 @@ fn write_escript(body: &str, tag: &str) -> TempFile {
     executable_tempfile(&format!("recvleak-{tag}"), ".escript", body)
 }
 
-/// `(warmup_kb, mid_kb, end_kb)` for one `dreamvm escript` recv-loop run. Wrapped
-/// in `timeout` so a stalled stream fails the test loudly instead of hanging.
+/// `(warmup_kb, mid_kb, end_kb)` for one `dreamvm escript` recv-loop run. Bounded
+/// by a wall budget so a stalled stream fails the test loudly instead of hanging.
 fn run_recv_loop(script: &Path, mode: &str, rounds: u32, payload_kib: u32) -> (u64, u64, u64) {
-    let out = Command::new("timeout")
-        .arg("120")
-        .arg(dream_bin())
-        .arg("escript")
-        .arg(script)
-        .arg(mode)
-        .arg(rounds.to_string())
-        .arg(payload_kib.to_string())
-        .env("RUST_LOG", "off")
-        .output()
-        .expect("spawn recv-loop escript");
+    let out = support::output_bounded(
+        Command::new(dream_bin())
+            .arg("escript")
+            .arg(script)
+            .arg(mode)
+            .arg(rounds.to_string())
+            .arg(payload_kib.to_string())
+            .env("RUST_LOG", "off"),
+        Duration::from_secs(120),
+    );
     let stdout = String::from_utf8_lossy(&out.stdout);
     let line = stdout
         .lines()

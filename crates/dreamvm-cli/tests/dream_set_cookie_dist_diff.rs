@@ -98,12 +98,8 @@ fn explicit_empty_cookie_survives_inline_and_file_startup() {
                     u8::from(file)
                 );
                 let expression = EMPTY_COOKIE_VALUE_EVAL.replace("empty_cookie_probe", &name);
-                let mut command = Command::new("timeout");
-                command
-                    .args(["--signal=KILL", "15s"])
-                    .arg(&binary)
-                    .args(prefix)
-                    .args(["+S", "2:2", "-noshell"]);
+                let mut command = Command::new(&binary);
+                command.args(prefix).args(["+S", "2:2", "-noshell"]);
                 if named {
                     command.args(["-sname", &name]);
                 }
@@ -115,17 +111,18 @@ fn explicit_empty_cookie_survives_inline_and_file_startup() {
                 } else {
                     command.args(["-setcookie", ""]);
                 }
-                let output = command
-                    .args(["-eval", &expression])
-                    .env("ERL_EPMD_PORT", epmd_port.to_string())
-                    .env("DREAM_OTP_ROOT", &otp_root)
-                    .env("DREAM_LOG", "off")
-                    .env("RUST_LOG", "off")
-                    .env_remove("ERL_FLAGS")
-                    .env_remove("ERL_AFLAGS")
-                    .current_dir(&directory)
-                    .output()
-                    .expect("run original empty-cookie input");
+                let output = support::output_bounded(
+                    command
+                        .args(["-eval", &expression])
+                        .env("ERL_EPMD_PORT", epmd_port.to_string())
+                        .env("DREAM_OTP_ROOT", &otp_root)
+                        .env("DREAM_LOG", "off")
+                        .env("RUST_LOG", "off")
+                        .env_remove("ERL_FLAGS")
+                        .env_remove("ERL_AFLAGS")
+                        .current_dir(&directory),
+                    Duration::from_secs(15),
+                );
                 assert!(
                     output.status.success(),
                     "{} named={named} file={file}: {:?}\nstdout={}\nstderr={}",
@@ -156,18 +153,16 @@ fn explicit_empty_cookie_authenticates_only_matching_peers() {
         PeerGuard::start(&otp_root, epmd_port, &empty_short, "").expect("start empty-cookie peer");
     let _other = PeerGuard::start(&otp_root, epmd_port, &other_short, "other_peer_cookie")
         .expect("start mismatched peer");
-    let host_probe = Command::new("timeout")
-        .args(["--signal=KILL", "15s"])
-        .arg(otp_root.join("bin/erl"))
-        .args([
+    let host_probe = support::output_bounded(
+        Command::new(otp_root.join("bin/erl")).args([
             "+S",
             "2:2",
             "-noshell",
             "-eval",
             "io:format(\"HOST=~s~n\",[element(2,inet:gethostname())]), halt().",
-        ])
-        .output()
-        .expect("read original OTP short hostname");
+        ]),
+        Duration::from_secs(15),
+    );
     assert!(host_probe.status.success(), "OTP hostname probe failed");
     let host_output = String::from_utf8_lossy(&host_probe.stdout);
     let host = host_output
@@ -209,38 +204,35 @@ fn explicit_empty_cookie_authenticates_only_matching_peers() {
                     "''"
                 },
             );
-            let mut command = Command::new("timeout");
-            command
-                .args(["--signal=KILL", "15s"])
-                .arg(&binary)
-                .args(prefix)
-                .args([
-                    "+S",
-                    "2:2",
-                    "-noshell",
-                    "-setcookie",
-                    if matches!(arm, "default" | "per_node") {
-                        "wrong_launch_cookie"
-                    } else {
-                        ""
-                    },
-                ]);
+            let mut command = Command::new(&binary);
+            command.args(prefix).args([
+                "+S",
+                "2:2",
+                "-noshell",
+                "-setcookie",
+                if matches!(arm, "default" | "per_node") {
+                    "wrong_launch_cookie"
+                } else {
+                    ""
+                },
+            ]);
             if arm == "named" {
                 command.args(["-sname", &name]);
             }
-            let output = command
-                .args(["-eval", &expression])
-                .env("ERL_EPMD_PORT", epmd_port.to_string())
-                .env("DREAM_OTP_ROOT", &otp_root)
-                .env("DREAM_LOG", "off")
-                .env("RUST_LOG", "off")
-                .env_remove("ERL_FLAGS")
-                .env_remove("ERL_AFLAGS")
-                .env_remove("DREAM_COOKIE")
-                .env_remove("ERL_COOKIE")
-                .current_dir(&directory)
-                .output()
-                .expect("run empty-cookie wire probe");
+            let output = support::output_bounded(
+                command
+                    .args(["-eval", &expression])
+                    .env("ERL_EPMD_PORT", epmd_port.to_string())
+                    .env("DREAM_OTP_ROOT", &otp_root)
+                    .env("DREAM_LOG", "off")
+                    .env("RUST_LOG", "off")
+                    .env_remove("ERL_FLAGS")
+                    .env_remove("ERL_AFLAGS")
+                    .env_remove("DREAM_COOKIE")
+                    .env_remove("ERL_COOKIE")
+                    .current_dir(&directory),
+                Duration::from_secs(15),
+            );
             assert!(
                 output.status.success(),
                 "{} {arm}: {:?}\nstdout={}\nstderr={}",
@@ -274,28 +266,26 @@ fn explicit_empty_environment_cookie_survives_launcher_startup() {
                 u8::from(named)
             );
             let expression = EMPTY_COOKIE_VALUE_EVAL.replace("empty_cookie_probe", &name);
-            let mut command = Command::new("timeout");
-            command
-                .args(["--signal=KILL", "15s"])
-                .arg(support::dream_bin())
-                .args(["erl", "+S", "2:2", "-noshell"]);
+            let mut command = Command::new(support::dream_bin());
+            command.args(["erl", "+S", "2:2", "-noshell"]);
             if named {
                 command.args(["-sname", &name]);
             }
-            let output = command
-                .args(["-eval", &expression])
-                .env_remove("DREAM_COOKIE")
-                .env_remove("ERL_COOKIE")
-                .env(variable, "")
-                .env("ERL_EPMD_PORT", epmd_port.to_string())
-                .env("DREAM_OTP_ROOT", &otp_root)
-                .env("DREAM_LOG", "off")
-                .env("RUST_LOG", "off")
-                .env_remove("ERL_FLAGS")
-                .env_remove("ERL_AFLAGS")
-                .current_dir(&directory)
-                .output()
-                .expect("run original empty cookie environment");
+            let output = support::output_bounded(
+                command
+                    .args(["-eval", &expression])
+                    .env_remove("DREAM_COOKIE")
+                    .env_remove("ERL_COOKIE")
+                    .env(variable, "")
+                    .env("ERL_EPMD_PORT", epmd_port.to_string())
+                    .env("DREAM_OTP_ROOT", &otp_root)
+                    .env("DREAM_LOG", "off")
+                    .env("RUST_LOG", "off")
+                    .env_remove("ERL_FLAGS")
+                    .env_remove("ERL_AFLAGS")
+                    .current_dir(&directory),
+                Duration::from_secs(15),
+            );
             assert!(
                 output.status.success(),
                 "{variable} named={named}: {:?}\nstdout={}\nstderr={}",
@@ -426,18 +416,16 @@ fn suspended_auth_dial_times_out_then_recovers() {
     let peer_name = format!("auth_setup_peer_{}", std::process::id());
     let _peer = PeerGuard::start(&otp, epmd_port, &peer_name, "auth_setup_cookie")
         .expect("original OTP auth setup peer");
-    let host = Command::new("timeout")
-        .args(["10s"])
-        .arg(otp.join("bin/erl"))
-        .args([
+    let host = support::output_bounded(
+        Command::new(otp.join("bin/erl")).args([
             "+S",
             "1",
             "-noshell",
             "-eval",
             "io:format(\"HOST=~s~n\",[element(2,inet:gethostname())]),halt().",
-        ])
-        .output()
-        .expect("original host query");
+        ]),
+        Duration::from_secs(10),
+    );
     assert!(host.status.success(), "host query: {host:?}");
     let host = String::from_utf8(host.stdout).unwrap();
     let host = host
@@ -460,14 +448,14 @@ fn suspended_auth_dial_times_out_then_recovers() {
              pong=net_adm:ping('{peer}'),\
              erlang:display({{auth_setup_recovered,P=:=whereis(auth)}}),halt()."
         );
-        let mut command = Command::new("timeout");
-        command.arg("30s");
-        if dream {
-            command.arg(support::dream_bin()).arg("erl");
+        let mut command = if dream {
+            let mut command = Command::new(support::dream_bin());
+            command.arg("erl");
+            command
         } else {
-            command.arg(otp.join("bin/erl"));
-        }
-        let output = command
+            Command::new(otp.join("bin/erl"))
+        };
+        command
             .env("ERL_EPMD_PORT", epmd_port.to_string())
             .env("DREAM_OTP_ROOT", &otp)
             .args([
@@ -478,9 +466,8 @@ fn suspended_auth_dial_times_out_then_recovers() {
                 "auth_setup_cookie",
                 "-eval",
                 &expression,
-            ])
-            .output()
-            .expect("bounded auth setup control");
+            ]);
+        let output = support::output_bounded(&mut command, Duration::from_secs(30));
         assert!(output.status.success(), "dream={dream}: {output:?}");
         assert_eq!(
             String::from_utf8(output.stdout).unwrap().trim(),
@@ -521,18 +508,16 @@ fn inbound_cookie_changes_match_otp(arm: InboundCookieChange) {
     let otp_root = support::otp_root().expect("pinned OTP inbound-cookie oracle");
     let epmd_port = free_port();
     let _epmd = SpawnedEpmd::start(&otp_root, epmd_port).expect("private inbound EPMD");
-    let host = Command::new("timeout")
-        .args(["--signal=KILL", "15s"])
-        .arg(otp_root.join("bin/erl"))
-        .args([
+    let host = support::output_bounded(
+        Command::new(otp_root.join("bin/erl")).args([
             "+S",
             "2:2",
             "-noshell",
             "-eval",
             "io:format(\"HOST=~s~n\",[element(2,inet:gethostname())]), halt().",
-        ])
-        .output()
-        .expect("read pinned short hostname");
+        ]),
+        Duration::from_secs(15),
+    );
     assert!(host.status.success(), "pinned hostname probe failed");
     let host = String::from_utf8(host.stdout).expect("hostname text");
     let host = host
@@ -656,25 +641,24 @@ fn inbound_cookie_changes_match_otp(arm: InboundCookieChange) {
                  Right=net_adm:ping('{target_node}'), \
                  io:format(\"CK=~p~n\",[{{Wrong,Right,lists:member('{target_node}',nodes())}}]), halt()."
             );
-            let client = Command::new("timeout")
-                .args(["--signal=KILL", "15s"])
-                .arg(otp_root.join("bin/erl"))
-                .args([
-                    "+S",
-                    "2:2",
-                    "-noshell",
-                    "-sname",
-                    &peer_short,
-                    "-setcookie",
-                    wrong_cookie,
-                    "-eval",
-                    &expression,
-                ])
-                .env("ERL_EPMD_PORT", epmd_port.to_string())
-                .env_remove("ERL_FLAGS")
-                .env_remove("ERL_AFLAGS")
-                .output()
-                .expect("run original inbound initiator");
+            let client = support::output_bounded(
+                Command::new(otp_root.join("bin/erl"))
+                    .args([
+                        "+S",
+                        "2:2",
+                        "-noshell",
+                        "-sname",
+                        &peer_short,
+                        "-setcookie",
+                        wrong_cookie,
+                        "-eval",
+                        &expression,
+                    ])
+                    .env("ERL_EPMD_PORT", epmd_port.to_string())
+                    .env_remove("ERL_FLAGS")
+                    .env_remove("ERL_AFLAGS"),
+                Duration::from_secs(15),
+            );
             assert!(
                 client.status.success(),
                 "inbound initiator failed: {:?}; stdout={}; stderr={}",

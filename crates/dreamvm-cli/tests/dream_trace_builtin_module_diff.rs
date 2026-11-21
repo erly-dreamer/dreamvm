@@ -290,21 +290,20 @@ fn check_file_driver(driver: &str, expected: &[&str]) {
     let work = support::tempdir("trace-file");
     for dream in [false, true] {
         let path = work.join(if dream { "dream.trace" } else { "otp.trace" });
-        let mut command = std::process::Command::new("timeout");
-        command.arg("30");
-        if dream {
-            command.arg(support::dream_bin()).arg("escript");
+        let mut command = if dream {
+            let mut command = std::process::Command::new(support::dream_bin());
+            command.arg("escript");
+            command
         } else {
-            command.arg(otp_root.join("bin/escript"));
-        }
-        let output = command
+            std::process::Command::new(otp_root.join("bin/escript"))
+        };
+        command
             .arg(&script)
             .arg(&path)
             .env("DREAM_OTP_ROOT", &otp_root)
             .env("ERL_FLAGS", "+S 2:2")
-            .env("RUST_LOG", "off")
-            .output()
-            .expect("run real file tracer probe");
+            .env("RUST_LOG", "off");
+        let output = support::output_bounded(&mut command, std::time::Duration::from_secs(30));
         let text = format!(
             "{}{}",
             String::from_utf8_lossy(&output.stdout),

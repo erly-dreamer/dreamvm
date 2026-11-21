@@ -85,26 +85,26 @@ Layer + integrity gates (wired into `just gate`):
   A budget counts four ways: bare `Duration` literals, a named budget once per
   USE (a 60-second constant spent on three sequential waits is 180 seconds of
   deadline, not 60), `scaled(..)` at the debug value every ordinary sweep runs
-  it at, and the DURATION operand of a coreutils `timeout(1)` spawn. A name
+  it at, and the wall bound of a `run_bounded` / `output_bounded` call. A name
   resolves only when its declaration binds nothing but a duration, so a `let`
   holding the RESULT of a bounded call is not mistaken for a budget.
   Synchronous `advance` operands on directly bound `enable_virtual_clock()`
   handles spend virtual time and are excluded; real waits and unrecognized
   or shadowed handles keep their wall-clock charge.
 
-  The `timeout` operand is charged once per call to the function or closure that
-  spawns it, which is the one place this check resolves calls rather than
-  reading a body. It has to: of the seventeen `timeout` spawns in the workspace,
-  one sits in a test body and the rest are a helper or a closure down, so a
-  body-local scan reads eleven files as stating no budget at all. A bound
+  A bounded run's wall is charged once per call to the function or closure
+  that runs it, which is the one place this check resolves calls rather than
+  reading a body. It has to: most bounded runs sit a helper or a closure below
+  the test body, so a body-local scan reads them as stating no budget. A wall
+  this axis reads is blanked from the `Duration` axis, so it counts once. A bound
   FORWARDED as a `Duration` the caller states is not charged again, because the
   `Duration` axis has already billed that caller.
 
-  A budget computed at run time, or a `Duration` living entirely in a helper, is
-  still invisible, so the sum is a floor on the inversions present rather than a
-  bound. How TIGHT a bound is falls outside the check entirely: sizing one to
-  its work is measurement, and an ordering check has none. Wired into
-  `just gate`.
+  A budget computed at run time, or a `Duration` living entirely in a helper
+  other than as a bounded run's wall, is still invisible, so the sum is a floor
+  on the inversions present rather than a bound. How TIGHT a bound is falls
+  outside the check entirely: sizing one to its work is measurement, and an
+  ordering check has none. Wired into `just gate`.
 
 - `check-build-locks`: reject a committed `dream.build.lock` whose resolution no
   longer matches the workspace's. The committed build locks are generated

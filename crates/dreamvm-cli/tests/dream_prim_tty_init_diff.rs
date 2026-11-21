@@ -9,6 +9,7 @@ mod support;
 
 use std::path::Path;
 use std::process::Command;
+use std::time::Duration;
 
 use support::{dream_bin, otp_root, python3, tempdir, tool_bin, toolchain_path};
 
@@ -97,26 +98,20 @@ fn capture(py: &Path, driver: &Path, otp: &Path, module_dir: &Path, dream: bool)
     } else {
         tool_bin(otp, "erl")
     };
-    let mut command = Command::new("timeout");
-    command
-        .arg("75")
-        .arg(py)
-        .arg(driver)
-        .arg(&*ack_dir)
-        .arg(binary);
+    let mut command = Command::new(py);
+    command.arg(driver).arg(&*ack_dir).arg(binary);
     if dream {
         command.arg("erl");
     }
-    let output = command
+    command
         .args(["+S", "1", "-noshell", "-pa"])
         .arg(module_dir)
         .args(["-eval", "dream_prim_tty_init_probe:main()."])
         .env("PATH", toolchain_path(otp))
         .env("DREAM_OTP_ROOT", otp)
         .env("DREAM_SCHEDULERS", "1")
-        .env("RUST_LOG", "off")
-        .output()
-        .expect("run prim_tty PTY driver");
+        .env("RUST_LOG", "off");
+    let output = support::output_bounded(&mut command, Duration::from_secs(75));
     assert!(
         output.status.success(),
         "prim_tty PTY driver failed: {}\n{}",

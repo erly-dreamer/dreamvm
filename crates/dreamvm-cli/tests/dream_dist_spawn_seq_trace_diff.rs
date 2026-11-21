@@ -29,18 +29,18 @@ fn run(
     dream: bool,
     deadline: Instant,
 ) -> Output {
-    let mut command = Command::new("timeout");
     let remaining = deadline.saturating_duration_since(Instant::now());
     assert!(
         !remaining.is_zero(),
         "original spawn trace leg deadline expired"
     );
-    command.arg(format!("{:.6}s", remaining.as_secs_f64()));
-    if dream {
-        command.arg(env!("CARGO_BIN_EXE_dreamvm")).arg("erl");
+    let mut command = if dream {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_dreamvm"));
+        command.arg("erl");
+        command
     } else {
-        command.arg(tool_bin(otp, "erl"));
-    }
+        Command::new(tool_bin(otp, "erl"))
+    };
     command
         .env("ERL_EPMD_PORT", epmd.to_string())
         .env("DREAM_OTP_ROOT", otp)
@@ -62,9 +62,8 @@ fn run(
         .arg("-eval")
         .arg(format!(
             "dist_spawn_seq_probe:main(['{peer}',{direction}])."
-        ))
-        .output()
-        .expect("run bounded distributed spawn trace probe")
+        ));
+    support::output_bounded(&mut command, remaining)
 }
 
 fn rows(output: &Output, who: &str) -> Vec<String> {
@@ -102,18 +101,16 @@ fn check(direction: &str) {
     .expect("write only original trace fixture");
     let port = free_port();
     let _epmd = SpawnedEpmd::start(&otp, port).expect("start private pinned EPMD");
-    let hostname = Command::new("timeout")
-        .arg("5s")
-        .arg(tool_bin(&otp, "erl"))
-        .args([
+    let hostname = support::output_bounded(
+        Command::new(tool_bin(&otp, "erl")).args([
             "+S",
             "2",
             "-noshell",
             "-eval",
             "{ok,H}=inet:gethostname(),io:format(\"~s\",[H]),halt().",
-        ])
-        .output()
-        .expect("read original short hostname");
+        ]),
+        Duration::from_secs(5),
+    );
     assert!(hostname.status.success());
     let host = String::from_utf8(hostname.stdout).expect("hostname UTF-8");
     let peer_short = format!("seq_peer_{direction}");

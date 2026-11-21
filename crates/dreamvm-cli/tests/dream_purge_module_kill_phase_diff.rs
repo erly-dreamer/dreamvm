@@ -90,7 +90,7 @@ fn assert_purge_arm_matches_otp(
 
     let mut sys = Command::new(tool_bin(otp_root, "erl"));
     sys.arg("-noshell").arg("-eval").arg(&eval);
-    let reference = support::run_bounded(sys, Duration::from_secs(30));
+    let reference = support::run_bounded(sys, Duration::from_secs(15));
     assert!(
         !reference.timed_out,
         "{arm}: OTP erl timed out; stderr:\n{}",
@@ -121,7 +121,7 @@ fn assert_purge_arm_matches_otp(
         .env("DREAM_OTP_ROOT", otp_root)
         .env("DREAM_LOG", "off")
         .env("RUST_LOG", "off");
-    let actual = support::run_bounded(dream, Duration::from_secs(60));
+    let actual = support::run_bounded(dream, Duration::from_secs(30));
     assert!(
         !actual.timed_out,
         "{arm}: DREAM hung in the hard-purge kill phase; stdout:\n{}\nstderr:\n{}",

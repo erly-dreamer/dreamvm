@@ -3,6 +3,7 @@
 mod support;
 
 use std::process::{Command, Output};
+use std::time::Duration;
 use support::{executable_tempfile, otp_root};
 
 const OPEN_PROBE: &str = r#"#!/usr/bin/env escript
@@ -246,19 +247,19 @@ main(_) ->
 fn run_probe(source: &str, dream: bool) -> Output {
     let otp = otp_root().expect("pinned OTP is required for linked inet controls");
     let script = executable_tempfile("classic-driver", ".escript", source);
-    let mut command = Command::new("timeout");
-    command.arg("30s");
-    if dream {
-        command.arg(env!("CARGO_BIN_EXE_dreamvm")).arg("escript");
+    let mut command = if dream {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_dreamvm"));
+        command.arg("escript");
+        command
     } else {
-        command.arg(otp.join("bin/escript"));
-    }
+        Command::new(otp.join("bin/escript"))
+    };
     command
         .arg(&*script)
         .env("DREAM_OTP_ROOT", otp)
         .env("DREAM_LOG", "off")
         .env("RUST_LOG", "off");
-    command.output().expect("run original linked inet probe")
+    support::output_bounded(&mut command, Duration::from_secs(30))
 }
 
 fn verdict(output: &Output) -> String {
@@ -630,13 +631,13 @@ fn run_descriptor_fixture(function: &str, dream: bool) -> Output {
         code.path().join("classic_descriptor_lifecycle.beam"),
     )
     .expect("stage the original committed descriptor fixture");
-    let mut command = Command::new("timeout");
-    command.arg("30s");
-    if dream {
-        command.arg(env!("CARGO_BIN_EXE_dreamvm")).arg("erl");
+    let mut command = if dream {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_dreamvm"));
+        command.arg("erl");
+        command
     } else {
-        command.arg(otp.join("bin/erl"));
-    }
+        Command::new(otp.join("bin/erl"))
+    };
     command
         .args(["-noshell", "-pa"])
         .arg(code.path())
@@ -650,9 +651,8 @@ fn run_descriptor_fixture(function: &str, dream: bool) -> Output {
         ])
         .env("DREAM_OTP_ROOT", otp)
         .env("DREAM_LOG", "off")
-        .env("RUST_LOG", "off")
-        .output()
-        .expect("run original descriptor lifecycle fixture")
+        .env("RUST_LOG", "off");
+    support::output_bounded(&mut command, Duration::from_secs(30))
 }
 
 #[test]

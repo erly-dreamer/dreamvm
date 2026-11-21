@@ -37,6 +37,7 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 mod support;
 
@@ -161,21 +162,20 @@ fn run_driver(py: &Path, dir: &Path, reference_path: &std::ffi::OsStr) -> String
         .expect("write driver body");
     drop(f);
 
-    let out = Command::new("timeout")
-        .arg("90")
-        .arg(py)
-        .arg(&driver)
-        .arg(dream_bin())
-        .arg("erl")
-        // `+S 1` / `DREAM_SCHEDULERS=1`: single scheduler so emission is
-        // deterministic and the process listing is stable across the walk.
-        .arg("+S")
-        .arg("1")
-        .env("PATH", reference_path)
-        .env("RUST_LOG", "off")
-        .env("DREAM_SCHEDULERS", "1")
-        .output()
-        .expect("spawn pty driver");
+    let out = support::output_bounded(
+        Command::new(py)
+            .arg(&driver)
+            .arg(dream_bin())
+            .arg("erl")
+            // `+S 1` / `DREAM_SCHEDULERS=1`: single scheduler so emission is
+            // deterministic and the process listing is stable across the walk.
+            .arg("+S")
+            .arg("1")
+            .env("PATH", reference_path)
+            .env("RUST_LOG", "off")
+            .env("DREAM_SCHEDULERS", "1"),
+        Duration::from_secs(90),
+    );
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
 

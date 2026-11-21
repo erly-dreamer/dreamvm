@@ -51,7 +51,7 @@ const OTP_LEG: Duration = Duration::from_secs(30);
 ///
 /// The bound this replaces was a flat 25s shared by both legs, which is 1.4x
 /// the debug measurement. That is not a margin: under an ordinary parallel
-/// sweep the leg crossed it, and because the bound is an external `timeout`
+/// sweep the leg crossed it, and because the bound was an external `timeout`
 /// the leg was SIGTERMed with no output at all, so the failure read as
 /// "DREAM produced nothing" rather than as a deadline. Confirmed by
 /// measurement rather than inferred: the same test passed at 25.3s and 23.4s
@@ -285,15 +285,14 @@ fn run_driver(
     otp_root: &Path,
     limit: Duration,
 ) -> Vec<String> {
-    let out = Command::new("timeout")
-        .arg(limit.as_secs().to_string())
-        .arg(bin)
-        .args(prefix_args)
-        .arg(script)
-        .env("DREAM_OTP_ROOT", otp_root)
-        .env("RUST_LOG", "off")
-        .output()
-        .expect("spawn socket sendfile driver");
+    let out = support::output_bounded(
+        Command::new(bin)
+            .args(prefix_args)
+            .arg(script)
+            .env("DREAM_OTP_ROOT", otp_root)
+            .env("RUST_LOG", "off"),
+        limit,
+    );
     assert!(
         out.status.success(),
         "socket sendfile driver failed with {} within {:?}:\nstdout:\n{}\nstderr:\n{}",

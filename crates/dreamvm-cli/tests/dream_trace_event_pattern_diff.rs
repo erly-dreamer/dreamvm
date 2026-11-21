@@ -57,6 +57,7 @@
 mod support;
 
 use std::process::Command;
+use std::time::Duration;
 use support::{TempFile, executable_tempfile};
 
 /// The probe.
@@ -396,9 +397,7 @@ fn receive_message_event_narrowing_matches_pinned_otp() {
     let source = format!("#!/usr/bin/env escript\n%%! -noshell\n{FILTER_PROBE}");
     let script = executable_tempfile("trace-receive-narrowing", ".escript", source);
     let run_checked = |command: &mut Command| {
-        let output = command
-            .output()
-            .expect("spawn bounded receive event control");
+        let output = support::output_bounded(command, Duration::from_secs(30));
         assert!(
             output.status.success(),
             "receive control failed: {:?}\nstdout:\n{}\nstderr:\n{}",
@@ -409,18 +408,14 @@ fn receive_message_event_narrowing_matches_pinned_otp() {
         String::from_utf8(output.stdout).expect("trace event output is UTF-8")
     };
     let oracle = run_checked(
-        Command::new("timeout")
-            .arg("30")
-            .arg(otp_root.join("bin/escript"))
+        Command::new(otp_root.join("bin/escript"))
             .arg(&script)
             .arg("receive_only"),
     );
     assert_eq!(oracle, "RECV_FILTER=[{'receive',hit,tagged}]\n");
     for schedulers in ["1", "2"] {
         let dream = run_checked(
-            Command::new("timeout")
-                .arg("30")
-                .arg(support::dream_bin())
+            Command::new(support::dream_bin())
                 .arg("escript")
                 .arg(&script)
                 .arg("receive_only")
@@ -441,7 +436,7 @@ fn trace_message_event_narrowing_matches_pinned_otp() {
     let source = format!("#!/usr/bin/env escript\n%%! -noshell\n{FILTER_PROBE}");
     let script = executable_tempfile("trace-message-narrowing", ".escript", source);
     let run_checked = |command: &mut Command| {
-        let output = command.output().expect("spawn bounded trace event control");
+        let output = support::output_bounded(command, Duration::from_secs(30));
         assert!(
             output.status.success(),
             "event control failed: {:?}\nstdout:\n{}\nstderr:\n{}",
@@ -451,21 +446,14 @@ fn trace_message_event_narrowing_matches_pinned_otp() {
         );
         String::from_utf8(output.stdout).expect("trace event output is UTF-8")
     };
-    let oracle = run_checked(
-        Command::new("timeout")
-            .arg("30")
-            .arg(otp_root.join("bin/escript"))
-            .arg(&script),
-    );
+    let oracle = run_checked(Command::new(otp_root.join("bin/escript")).arg(&script));
     assert_eq!(
         oracle,
         "SESSION_SHAPE={true,false,true}\nSEND_FILTER=[{send,hit,tagged}]\nRECV_FILTER=[{'receive',hit,tagged}]\n"
     );
     for schedulers in ["1", "2"] {
         let dream = run_checked(
-            Command::new("timeout")
-                .arg("30")
-                .arg(support::dream_bin())
+            Command::new(support::dream_bin())
                 .arg("escript")
                 .arg(&script)
                 .env("DREAM_OTP_ROOT", &otp_root)
@@ -485,9 +473,7 @@ fn send_message_silent_actions_match_pinned_otp() {
     let source = format!("#!/usr/bin/env escript\n%%! -noshell\n{FILTER_PROBE}");
     let script = executable_tempfile("trace-send-silent", ".escript", source);
     let run_checked = |command: &mut Command| {
-        let output = command
-            .output()
-            .expect("spawn bounded receive event control");
+        let output = support::output_bounded(command, Duration::from_secs(30));
         assert!(
             output.status.success(),
             "receive control failed: {:?}\nstdout:\n{}\nstderr:\n{}",
@@ -498,9 +484,7 @@ fn send_message_silent_actions_match_pinned_otp() {
         String::from_utf8(output.stdout).expect("trace event output is UTF-8")
     };
     let oracle = run_checked(
-        Command::new("timeout")
-            .arg("30")
-            .arg(otp_root.join("bin/escript"))
+        Command::new(otp_root.join("bin/escript"))
             .arg(&script)
             .arg("silent_only"),
     );
@@ -510,9 +494,7 @@ fn send_message_silent_actions_match_pinned_otp() {
     );
     for schedulers in ["1", "2"] {
         let dream = run_checked(
-            Command::new("timeout")
-                .arg("30")
-                .arg(support::dream_bin())
+            Command::new(support::dream_bin())
                 .arg("escript")
                 .arg(&script)
                 .arg("silent_only")
@@ -537,9 +519,7 @@ fn committed_trace_control(entry: &str, expected: &str) {
     )
     .expect("stage committed trace event bytecode");
     let run_checked = |command: &mut Command| {
-        let output = command
-            .output()
-            .expect("spawn bounded committed trace event control");
+        let output = support::output_bounded(command, Duration::from_secs(30));
         assert!(
             output.status.success(),
             "event control failed: {:?}\nstdout:\n{}\nstderr:\n{}",
@@ -550,9 +530,7 @@ fn committed_trace_control(entry: &str, expected: &str) {
         String::from_utf8(output.stdout).expect("trace event output is UTF-8")
     };
     let oracle = run_checked(
-        Command::new("timeout")
-            .arg("30")
-            .arg(otp_root.join("bin/erl"))
+        Command::new(otp_root.join("bin/erl"))
             .args(["-noshell", "-pa"])
             .arg(&directory)
             .args(["-eval", &evaluation]),
@@ -560,9 +538,7 @@ fn committed_trace_control(entry: &str, expected: &str) {
     assert_eq!(oracle, expected);
     for schedulers in ["1", "2"] {
         let dream = run_checked(
-            Command::new("timeout")
-                .arg("30")
-                .arg(support::dream_bin())
+            Command::new(support::dream_bin())
                 .arg("erl")
                 .args(["-noshell", "-pa"])
                 .arg(&directory)
@@ -811,9 +787,7 @@ fn send_message_match_spec_association_removal_cases_a_and_b() {
     let source = format!("#!/usr/bin/env escript\n%%! -noshell\n{ASSOCIATION_REMOVAL_PROBE}");
     let script = executable_tempfile("trace-send-removal", ".escript", source);
     let run_checked = |command: &mut Command| {
-        let output = command
-            .output()
-            .expect("spawn bounded association removal control");
+        let output = support::output_bounded(command, Duration::from_secs(30));
         assert!(
             output.status.success(),
             "association removal control failed: {:?}\nstdout:\n{}\nstderr:\n{}",
@@ -823,21 +797,14 @@ fn send_message_match_spec_association_removal_cases_a_and_b() {
         );
         probe_lines(&String::from_utf8_lossy(&output.stdout))
     };
-    let oracle = run_checked(
-        Command::new("timeout")
-            .arg("30")
-            .arg(otp_root.join("bin/escript"))
-            .arg(&script),
-    );
+    let oracle = run_checked(Command::new(otp_root.join("bin/escript")).arg(&script));
     assert_eq!(
         oracle,
         "CASE_A={default,false,true,[send]}\nCASE_B={default,[],[]}\nCASE_A={named,false,true,[send]}\nCASE_B={named,[],[]}\n"
     );
     for schedulers in ["1", "2"] {
         let dream = run_checked(
-            Command::new("timeout")
-                .arg("30")
-                .arg(support::dream_bin())
+            Command::new(support::dream_bin())
                 .arg("escript")
                 .arg(&script)
                 .env("DREAM_OTP_ROOT", &otp_root)
@@ -859,13 +826,9 @@ fn send_message_match_spec_association_removal_case_c_divergence() {
 
     // Case C: When the match specification disables the last trace flag without {message, false},
     // OTP 29.0.5 crashes with SIGSEGV in erl_trace.c:3330 (use-after-free).
-    let otp_output = Command::new("timeout")
-        .arg("30")
-        .arg(otp_root.join("bin/escript"))
-        .arg(&script)
-        .arg("case_c")
-        .output()
-        .expect("spawn OTP Case C probe");
+    let mut otp_probe = Command::new(otp_root.join("bin/escript"));
+    otp_probe.arg(&script).arg("case_c");
+    let otp_output = support::run_bounded(otp_probe, Duration::from_secs(30));
     assert!(
         !otp_output.status.success(),
         "OTP 29.0.5 must crash with SIGSEGV on Case C; got success: {:?}",
@@ -875,17 +838,16 @@ fn send_message_match_spec_association_removal_case_c_divergence() {
     // DREAM drops emission cleanly and completes send operations without error.
     let expected = "CASE_C={default,[],[]}\nCASE_C={named,[],[]}\n";
     for schedulers in ["1", "2"] {
-        let output = Command::new("timeout")
-            .arg("30")
-            .arg(support::dream_bin())
-            .arg("escript")
-            .arg(&script)
-            .arg("case_c")
-            .env("DREAM_OTP_ROOT", &otp_root)
-            .env("DREAM_SCHEDULERS", schedulers)
-            .env("RUST_LOG", "off")
-            .output()
-            .expect("spawn DREAM Case C probe");
+        let output = support::output_bounded(
+            Command::new(support::dream_bin())
+                .arg("escript")
+                .arg(&script)
+                .arg("case_c")
+                .env("DREAM_OTP_ROOT", &otp_root)
+                .env("DREAM_SCHEDULERS", schedulers)
+                .env("RUST_LOG", "off"),
+            Duration::from_secs(30),
+        );
         assert!(
             output.status.success(),
             "DREAM Case C control failed: {:?}\nstdout:\n{}\nstderr:\n{}",

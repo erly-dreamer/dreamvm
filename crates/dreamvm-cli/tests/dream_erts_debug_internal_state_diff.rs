@@ -47,7 +47,7 @@ use std::time::Duration;
 /// The retry loops are infinite, so an unbounded run would trade a named
 /// failure for a stuck CI job. Generous next to the <1s each probe needs on
 /// either engine.
-const WALL: Duration = Duration::from_secs(120);
+const WALL: Duration = Duration::from_secs(60);
 
 /// The probe mirrors `ets_SUITE`'s own helpers rather than calling the BIFs in
 /// isolation: what broke was the branch the suite takes and whether it

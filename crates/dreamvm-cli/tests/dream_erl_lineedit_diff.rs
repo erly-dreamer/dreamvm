@@ -47,6 +47,7 @@ use support::{TempDir, otp_root, python3, tool_bin, toolchain_path};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 /// A controlling terminal is required: skip cleanly where the sandbox has no
 /// `/dev/ptmx` (then the PTY driver could only `pty.fork()` and fail, which is
@@ -151,29 +152,28 @@ fn capture_edits(
         bin.to_path_buf()
     };
 
-    let out = Command::new("timeout")
-        .arg("70")
-        .arg(py)
-        .arg(driver)
-        .arg(&target)
-        // `+S 1`: single scheduler so redraw emission is timing-deterministic.
-        // OTP honours `+S`; DREAM honours `DREAM_SCHEDULERS` (set below), which
-        // outranks the flag -- pin both so neither VM's N=cores default can
-        // perturb the byte stream.
-        .arg("+S")
-        .arg("1")
-        .env("PATH", toolchain_path(otp_root))
-        .env("RUST_LOG", "off")
-        .env("DREAM_SCHEDULERS", "1")
-        // Pin a generated UTF-8 locale for BOTH VMs so `setlocale(LC_CTYPE,"")`
-        // resolves identically (the inherited LANG may name an ungenerated
-        // locale that silently falls back to "C"). With UTF-8 active, libc
-        // `wcwidth` reports wide chars as 2 columns -- the path the widechar
-        // scenario exercises. ASCII scenarios are locale-invariant.
-        .env("LC_ALL", "C.utf8")
-        .env("SCENARIO", scenario)
-        .output()
-        .expect("spawn pty driver");
+    let out = support::output_bounded(
+        Command::new(py)
+            .arg(driver)
+            .arg(&target)
+            // `+S 1`: single scheduler so redraw emission is timing-deterministic.
+            // OTP honours `+S`; DREAM honours `DREAM_SCHEDULERS` (set below), which
+            // outranks the flag -- pin both so neither VM's N=cores default can
+            // perturb the byte stream.
+            .arg("+S")
+            .arg("1")
+            .env("PATH", toolchain_path(otp_root))
+            .env("RUST_LOG", "off")
+            .env("DREAM_SCHEDULERS", "1")
+            // Pin a generated UTF-8 locale for BOTH VMs so `setlocale(LC_CTYPE,"")`
+            // resolves identically (the inherited LANG may name an ungenerated
+            // locale that silently falls back to "C"). With UTF-8 active, libc
+            // `wcwidth` reports wide chars as 2 columns -- the path the widechar
+            // scenario exercises. ASCII scenarios are locale-invariant.
+            .env("LC_ALL", "C.utf8")
+            .env("SCENARIO", scenario),
+        Duration::from_secs(70),
+    );
     let stdout = String::from_utf8_lossy(&out.stdout);
     stdout
         .lines()

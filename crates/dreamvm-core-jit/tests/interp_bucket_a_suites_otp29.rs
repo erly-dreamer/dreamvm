@@ -25,8 +25,9 @@
 mod micro_oracle_harness;
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use erly_etf::Term;
 use erly_symbols::Atom;
@@ -144,9 +145,7 @@ fn run_erl_eval(eval: &str, extra_args: &[&std::path::Path]) -> Vec<u8> {
     otp.require_canonical_beam()
         .expect("canonical C BEAM required");
     let erl = otp.executable("erl").expect("erl executable");
-    let mut cmd = Command::new("timeout");
-    cmd.args(["--kill-after=5s", "20s"]);
-    cmd.arg(erl);
+    let mut cmd = Command::new(erl);
     cmd.args([
         "+S",
         "2:2",
@@ -168,10 +167,7 @@ fn run_erl_eval(eval: &str, extra_args: &[&std::path::Path]) -> Vec<u8> {
             cmd.arg(p);
         }
     }
-    let out = cmd
-        .stdin(Stdio::null())
-        .output()
-        .expect("spawn OTP 29.0.5 erl oracle");
+    let out = dreamvm_test_toolchain::output_bounded(&mut cmd, Duration::from_secs(20));
     assert!(
         out.status.success(),
         "OTP 29.0.5 erl failed: stdout={} stderr={}",
