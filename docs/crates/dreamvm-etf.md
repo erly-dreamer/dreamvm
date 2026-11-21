@@ -35,8 +35,10 @@ AST.
   port of this node above OTP's internal number limits is `badarg`, as in
   `dec_pid` and `dec_term`. A local reference travels as its OTP reference
   numbers (`dreamvm_core_word::local_ref_numbers`), and one of this node whose
-  first number is `2^18` or more is `badarg`. A cold handle travels as its
-  kind, slot, and bit-31-marked generation.
+  first number is `2^18` or more is `badarg`. A cold handle travels as the
+  low 18 bits of its slot, the rest of its slot above its kind, and its
+  bit-31-marked generation, so its first number varies per handle as an OTP
+  magic reference's does.
 - `binary_to_term_to_heap` and `binary_to_term_to_heap_with_opts`: decode
   version-131 ETF bytes directly onto a destination `HeapMut`, returning
   `CoreDecodedTerm { root, bytes_consumed }` for both plain `binary_to_term/1`

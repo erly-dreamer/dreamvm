@@ -2793,14 +2793,17 @@ fn float_ext_value(text: &[u8]) -> Option<f64> {
 /// handle with header `hdr` and body word `word1` travels and prints as.
 ///
 /// A local reference's are [`dreamvm_core_word::local_ref_numbers`]. A cold
-/// handle (a resource or magic reference) is its kind, its slot, and its
-/// generation with bit 31 set, so its first number stays below `MAX_REFERENCE`
-/// as every reference of this node's does.
+/// handle (a resource or magic reference) is the low 18 bits of its slot, then
+/// the rest of its slot above its kind, then its generation with bit 31 set. Its
+/// first number stays below `MAX_REFERENCE`, as every reference of this node's
+/// does, and varies from handle to handle as an OTP magic reference's does, which
+/// `phash2/1` hashes.
 pub fn local_ref_wire_numbers(hdr: u64, word1: u64) -> [u32; 3] {
     if hdr & HDR_SUBTAG_MASK == HDR_COLD_HANDLE {
+        let slot = word1 as u32;
         [
-            u32::from(HeaderWord(hdr).flags()),
-            word1 as u32,
+            slot & (dreamvm_core_word::MAX_REFERENCE - 1),
+            ((slot >> 18) << 8) | u32::from(HeaderWord(hdr).flags()),
             0x8000_0000 | (RawWord::header_payload(hdr) as u32 & 0x7FFF_FFFF),
         ]
     } else {
@@ -2827,18 +2830,20 @@ fn local_ref_words(
 ) -> Option<(RawWord, RawWord, Option<ColdRef>)> {
     let [n0, n1, n2] = numbers;
     let (payload, word1) = dreamvm_core_word::local_ref_from_numbers(numbers)?;
+    let slot_idx = n0 | ((n1 >> 8) << 18);
     if n2 & 0x8000_0000 != 0
-        && let Some(kind) = u8::try_from(n0).ok().and_then(ColdKind::from_u8)
+        && n1 >> 22 == 0
+        && let Some(kind) = ColdKind::from_u8(n1 as u8)
         && let Some(table) = cold_table
         && let Some(cold) = table.custody(ColdHandleId {
-            slot_idx: n1,
+            slot_idx,
             generation: n2 & 0x7FFF_FFFF,
             kind,
         })
     {
         return Some((
             cold_handle_header(kind, n2 & 0x7FFF_FFFF),
-            RawWord(u64::from(n1)),
+            RawWord(u64::from(slot_idx)),
             Some(cold),
         ));
     }
@@ -2847,6 +2852,30 @@ fn local_ref_words(
         RawWord(word1),
         None,
     ))
+}
+
+/// The local reference with OTP reference `numbers`, as `list_to_ref/1` builds it:
+/// the live resource or magic reference they name in `cold_table`, with its
+/// custody and binary charge (`erts_magic_ref_lookup_bin` in `list_to_ref_1`),
+/// or else an ordinary reference. `None` when the first number is not below
+/// `MAX_REFERENCE`.
+pub fn alloc_local_ref_from_numbers(
+    heap: &mut HeapMut<'_>,
+    numbers: [u32; 3],
+    cold_table: Option<&SharedColdResourceTable>,
+) -> Option<RawWord> {
+    if let (_, _, Some(cold)) = local_ref_words(numbers, cold_table)? {
+        return Some(crate::cold_resources::alloc_cold_handle_in_heap(
+            heap, &cold,
+        ));
+    }
+    HeapMutArena {
+        heap,
+        local_funs: None,
+        cold_table: None,
+        exports: None,
+    }
+    .alloc_local_ref(numbers)
 }
 
 fn resolve_export_entry(exports: Option<ExportEntries<'_>>, m: u32, f: u32, arity: u32) -> bool {
@@ -5184,8 +5213,8 @@ mod wire_decode_tests {
         assert_eq!(
             numbers,
             [
-                ColdKind::Resource as u32,
-                id.slot_idx,
+                id.slot_idx & 0x3FFFF,
+                ((id.slot_idx >> 18) << 8) | ColdKind::Resource as u32,
                 0x8000_0000 | id.generation
             ]
         );
@@ -5204,11 +5233,10 @@ mod wire_decode_tests {
             0,
             "the last custody drop retires the slot"
         );
-        let numbers = [
-            ColdKind::Resource as u32,
-            id.slot_idx,
-            0x8000_0000 | id.generation,
-        ];
+        let numbers = local_ref_wire_numbers(
+            cold_handle_header(ColdKind::Resource, id.generation).0,
+            u64::from(id.slot_idx),
+        );
         for cold_table in [Some(&table), None] {
             let (hdr, word1, decoded) = local_ref_words(numbers, cold_table).unwrap();
             assert!(decoded.is_none());
@@ -5220,8 +5248,17 @@ mod wire_decode_tests {
         let (hdr, word1, _) = local_ref_words([1, 2, 3], Some(&table)).unwrap();
         assert_eq!(hdr.0 & HDR_SUBTAG_MASK, HDR_LOCAL_REF);
         assert_eq!(local_ref_wire_numbers(hdr.0, word1.0), [1, 2, 3]);
+        // A slot above 18 bits keeps its high part beside the kind.
+        let wide = cold_handle_header(ColdKind::Resource, 3);
+        let wide_numbers = local_ref_wire_numbers(wide.0, (5 << 18) | 9);
+        assert_eq!(
+            wide_numbers,
+            [9, (5 << 8) | ColdKind::Resource as u32, 0x8000_0003]
+        );
+        let (hdr, word1, _) = local_ref_words(wide_numbers, None).unwrap();
+        assert_eq!(local_ref_wire_numbers(hdr.0, word1.0), wide_numbers);
         // Bit 31 with an unknown kind is not a cold handle.
-        let (hdr, _, _) = local_ref_words([7, 1, 0x8000_0003], Some(&table)).unwrap();
+        let (hdr, _, _) = local_ref_words([1, 7, 0x8000_0003], Some(&table)).unwrap();
         assert_eq!(hdr.0 & HDR_SUBTAG_MASK, HDR_LOCAL_REF);
         // OTP rejects a first number of 2^18 or more in its own node's reference.
         assert!(local_ref_words([1 << 18, 0, 0], Some(&table)).is_none());

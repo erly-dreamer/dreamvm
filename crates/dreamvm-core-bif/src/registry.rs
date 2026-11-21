@@ -3196,8 +3196,8 @@ impl<'a, 'turn> TermSource<'a> for MicroCoreHashSource<'a, 'turn> {
         if let Some((_, _, local_id)) = node.as_pid() {
             return Ok(TermView::Pid(local_id));
         }
-        if let Some((local_id, _)) = node.as_port() {
-            return Ok(TermView::Port(local_id as u64));
+        if let Some(number) = node.as_port_number() {
+            return Ok(TermView::Port(number));
         }
         if node.tag() == TAG_CONS {
             let (h, t) = self
@@ -3257,12 +3257,34 @@ impl<'a, 'turn> TermSource<'a> for MicroCoreHashSource<'a, 'turn> {
                         magnitude_le: Cow::Owned(mag_bytes),
                     }));
                 }
-                HDR_LOCAL_REF => {
-                    let id = s
+                // `make_hash2` hashes a reference by its first reference number and
+                // a pid or port by its number, on this node or another.
+                HDR_LOCAL_REF | dreamvm_core_word::HDR_COLD_HANDLE => {
+                    let word1 = s
                         .get(idx + 1)
                         .ok_or(HashError::InvalidSource { detail: "bad ref" })?
                         .0;
-                    return Ok(TermView::Reference(id as u32));
+                    let [first, _, _] =
+                        dreamvm_core_heap::etf_wire::local_ref_wire_numbers(hdr, word1);
+                    return Ok(TermView::Reference(first));
+                }
+                dreamvm_core_word::HDR_EXTERNAL_ID => {
+                    let tail = s.get(idx..).ok_or(HashError::InvalidSource {
+                        detail: "bad external identity",
+                    })?;
+                    if let Some((_, ids, _)) =
+                        dreamvm_core_word::erly_bridge::external_ref_parts(tail)
+                    {
+                        return Ok(TermView::Reference(ids[0]));
+                    }
+                    let word1 = tail.get(1).ok_or(HashError::InvalidSource {
+                        detail: "bad external identity",
+                    })?;
+                    match dreamvm_core_word::HeaderWord(hdr).flags() & 0b11 {
+                        0 => return Ok(TermView::Pid(word1.0 as u32)),
+                        1 => return Ok(TermView::Port(word1.0)),
+                        _ => {}
+                    }
                 }
                 HDR_FLATMAP | HDR_HAMT_NODE => {
                     let pairs = collect_map_pairs(self.read, node);

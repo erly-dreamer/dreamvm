@@ -89,6 +89,7 @@ defmodule PortedNif do
     resource_values:
       {10, 20, 15, 15, true, true, {true, true, true}, {:error, :badarg}, {:error, :nif_panicked},
        15, 30, 30, true},
+    resource_ref_identity: {true, true, true, true, true},
     term_roundtrip: {%{1 => [<<1, 2, 3>>, {:ok, 4}], 2 => []}, :tail},
     custom_codec: 42,
     custom_badarg: {:error, :badarg},
@@ -265,6 +266,7 @@ defmodule PortedNif do
       reference_helpers:
         {is_reference(native_ref), native_ref != ref, Native.echo_ref(native_ref) == native_ref},
       resource_values: resource_values,
+      resource_ref_identity: resource_ref_identity(),
       term_roundtrip: Native.echo_term({%{1 => [<<1, 2, 3>>, {:ok, 4}], 2 => []}, :tail}),
       custom_codec: Native.custom_codec(41),
       custom_badarg: capture_error(fn -> Native.custom_codec(:not_an_integer) end),
@@ -416,6 +418,22 @@ defmodule PortedNif do
       Native.dirty_resource_read_owned(dirty_resource),
       Native.dirty_resource_read_borrowed(dirty_resource),
       Native.dirty_resource_echo(dirty_resource) === dirty_resource
+    }
+  end
+
+  # A resource is a magic reference: ref_to_list/1 and list_to_ref/1 name it
+  # again, and phash/2 and phash2/1 hash it as any reference.
+  defp resource_ref_identity do
+    resource = Native.resource_new(40)
+    copy = :erlang.binary_to_term(:erlang.term_to_binary(resource))
+
+    {
+      :erlang.list_to_ref(:erlang.ref_to_list(resource)) === resource,
+      is_integer(:erlang.phash2(resource)),
+      :erlang.phash2(copy) == :erlang.phash2(resource),
+      # phash/2 is deprecated; apply/3 keeps the build free of warnings.
+      is_integer(apply(:erlang, :phash, [resource, 1000])),
+      Native.resource_read_owned(:erlang.list_to_ref(:erlang.ref_to_list(resource))) == 40
     }
   end
 

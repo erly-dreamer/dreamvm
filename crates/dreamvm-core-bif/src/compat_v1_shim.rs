@@ -2212,6 +2212,26 @@ impl<'call> CompatNativeBuild<'_, 'call> {
         Ok(CompatBuilt(BifVal::from_raw_unchecked_call(raw)))
     }
 
+    /// The local reference with OTP reference `numbers`, lowest first, as
+    /// `list_to_ref/1` builds it: the live resource or magic reference they name
+    /// in this VM's shared resource table, or an ordinary reference. `BadArg`
+    /// when the first number is not below OTP's `MAX_REFERENCE`.
+    pub fn local_ref_from_numbers(
+        &mut self,
+        numbers: [u32; 3],
+    ) -> Result<CompatBuilt<'call>, CompatBuildErr> {
+        let mut st = self.frame.state.borrow_mut();
+        let st = &mut *st;
+        let table = match st.resources {
+            ResourceTableRef::Shared(table) => Some(table),
+            _ => None,
+        };
+        let raw =
+            dreamvm_core_heap::etf_wire::alloc_local_ref_from_numbers(&mut st.heap, numbers, table)
+                .ok_or(CompatBuildErr::BadArg)?;
+        Ok(CompatBuilt(BifVal::from_raw_unchecked_call(raw)))
+    }
+
     #[inline]
     pub fn bytes(&mut self, data: &[u8]) -> Result<CompatBuilt<'call>, CompatBuildErr> {
         if data.len() > MAX_COMPAT_BINARY_BYTES {

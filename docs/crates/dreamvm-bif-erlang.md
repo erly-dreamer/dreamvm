@@ -55,9 +55,10 @@ all `CoreBifRegistration` slices via `dreamvm_bif_erlang::core_bif_link_anchor()
 - **`src/term_conversions.rs`**: pure `erlang` term operations that need only
   the caller's heap: `append_element/2`, `insert_element/3`,
   `delete_element/2`, `append/2`, `subtract/2` and `list_to_ref/1`.
-  `list_to_ref/1` accepts the `#Ref<0.A.B.C>` strings `ref_to_list/1` prints:
-  the reference's OTP numbers, `C` below 2^18 as in OTP, and `A` below 2^14,
-  which every reference DREAM creates satisfies. Other strings raise `badarg`.
+  `list_to_ref/1` reads `#Ref<0.A.B.C>` as `list_to_ref_1` does: each number
+  wraps in 64 bits and must then fit 32, and `C` is below 2^18. Numbers that
+  name a live resource or magic reference give that reference, with its
+  custody; others give an ordinary reference. Other strings raise `badarg`.
   OTP's further check of the scheduler id it encodes in its own numbers has no
   DREAM counterpart, so a `C` and `B` OTP would refuse can still be accepted.
 - **`canonical_bifs`** (lives in `dreamvm-core-bif` so the executor can consult it): re-exports `CANONICAL_BIFS` and `is_canonical_bif`,

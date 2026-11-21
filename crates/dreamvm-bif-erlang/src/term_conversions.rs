@@ -193,35 +193,31 @@ fn impl_erlang_subtract_2<'call>(
     })
 }
 
-/// Parses `#Ref<0.A.B.C>` into the id of the local reference that prints that
-/// way.
-///
-/// `A.B.C` are the reference's OTP numbers, highest first. As in OTP, `C` of a
-/// reference of this node is below `2^18` (`MAX_REFERENCE` in `list_to_ref_1`).
-/// Every reference this VM creates, aliases included, has an `A` below `2^14`
-/// and so reads back to itself; a larger `A` names no reference it can create.
-/// The leading `0` is the local node's channel number; any other channel names
-/// a connected node, which `ref_to_list/1` never prints.
-fn parse_local_ref(text: &str) -> Option<u64> {
-    let numbers = text.strip_prefix("#Ref<")?.strip_suffix('>')?;
-    let mut parts = numbers.split('.');
-    if parts.next()? != "0" {
-        return None;
-    }
-    let mut highest_first = [0u32; 3];
-    for number in &mut highest_first {
-        let part = parts.next()?;
-        if part.is_empty() || !part.bytes().all(|byte| byte.is_ascii_digit()) {
+/// Parses `#Ref<N.A.B.C>` into the OTP reference numbers `[C, B, A]` of the local
+/// reference that prints that way, as `list_to_ref_1` reads it: each number
+/// accumulates in a wrapping 64-bit word and must then fit 32 bits, and the
+/// channel `N` must be this node's, `0`.
+fn parse_local_ref(text: &str) -> Option<[u32; 3]> {
+    let mut rest = text.strip_prefix("#Ref<")?.as_bytes();
+    let mut parts = Vec::with_capacity(4);
+    loop {
+        let digits = rest.iter().take_while(|b| b.is_ascii_digit()).count();
+        if digits == 0 || parts.len() == 6 {
             return None;
         }
-        *number = part.parse().ok()?;
+        let value = rest[..digits].iter().fold(0_u64, |acc, &b| {
+            acc.wrapping_mul(10).wrapping_add(u64::from(b - b'0'))
+        });
+        parts.push(u32::try_from(value).ok()?);
+        rest = &rest[digits..];
+        match rest {
+            [b'>'] => break,
+            [b'.', tail @ ..] => rest = tail,
+            _ => return None,
+        }
     }
-    if parts.next().is_some() {
-        return None;
-    }
-    let [n2, n1, n0] = highest_first;
-    match dreamvm_core_word::local_ref_from_numbers([n0, n1, n2])? {
-        (0, id) => Some(id),
+    match parts[..] {
+        [0, n2, n1, n0] => Some([n0, n1, n2]),
         _ => None,
     }
 }
@@ -233,8 +229,8 @@ fn impl_erlang_list_to_ref_1<'call>(
     call: &mut CompatNativeCall<'call>,
     args: CompatBifArgs<'call>,
 ) -> CompatOutcome<'call> {
-    // `#Ref<` plus four 10-digit numbers, separators, and `>` fit in 64 bytes.
-    const MAX_BYTES: usize = 64;
+    // `list_to_ref_1`'s buffer: `#Ref<`, six 10-digit numbers with separators, `>`.
+    const MAX_BYTES: usize = 5 + 6 * 11;
     let bytes = args.get(0).and_then(|list| {
         list.try_fold_list(Vec::new(), |mut bytes, element| {
             let byte = element
@@ -249,7 +245,7 @@ fn impl_erlang_list_to_ref_1<'call>(
         .flatten()
     });
     // A C string: a NUL ends the text.
-    let id = bytes
+    let numbers = bytes
         .map(|mut bytes| {
             if let Some(nul) = bytes.iter().position(|&b| b == 0) {
                 bytes.truncate(nul);
@@ -258,8 +254,10 @@ fn impl_erlang_list_to_ref_1<'call>(
         })
         .and_then(|bytes| String::from_utf8(bytes).ok())
         .and_then(|text| parse_local_ref(&text));
-    match id {
-        Some(id) => call.return_built(|b| b.local_ref(id)),
+    // As `list_to_ref_1`: this node's first number is below `MAX_REFERENCE`, and
+    // numbers that name a live resource or magic reference give that reference.
+    match numbers {
+        Some(numbers) => call.return_built(|b| b.local_ref_from_numbers(numbers)),
         None => call.raise(CompatExceptionSpec::Badarg),
     }
 }
@@ -319,13 +317,22 @@ mod tests {
     use super::parse_local_ref;
 
     #[test]
-    fn printed_refs_parse_back_to_their_id() {
-        let id = (7u64 << 50) | (5 << 18) | 3;
-        assert_eq!(parse_local_ref("#Ref<0.7.5.3>"), Some(id));
-        assert_eq!(parse_local_ref("#Ref<0.0.0.0>"), Some(0));
+    fn printed_refs_parse_to_their_reference_numbers() {
+        assert_eq!(parse_local_ref("#Ref<0.7.5.3>"), Some([3, 5, 7]));
+        assert_eq!(parse_local_ref("#Ref<0.0.0.0>"), Some([0, 0, 0]));
+        // Each number wraps in 64 bits before the 32-bit check, as in OTP.
         assert_eq!(
-            parse_local_ref("#Ref<0.16383.4294967295.262143>"),
-            Some(u64::MAX)
+            parse_local_ref("#Ref<0.18446744073709551616.0.1>"),
+            Some([1, 0, 0])
+        );
+        assert_eq!(
+            parse_local_ref("#Ref<18446744073709551616.1.2.3>"),
+            Some([3, 2, 1])
+        );
+        // A resource reference's third number has bit 31 set.
+        assert_eq!(
+            parse_local_ref("#Ref<0.2147483651.22.1>"),
+            Some([1, 22, 2_147_483_651])
         );
     }
 
@@ -340,9 +347,9 @@ mod tests {
             "Ref<0.1.2.3>",
             "#Ref<0.+1.2.3>",
             "#Ref<0..2.3>",
-            "#Ref<0.1.2.262144>",
             "#Ref<0.1.4294967296.2>",
-            "#Ref<0.16384.0.0>",
+            "#Ref<0.4294967296.0.0>",
+            "#Ref<0.1.2.3.4.5.6>",
         ] {
             assert_eq!(parse_local_ref(text), None, "{text:?}");
         }
