@@ -7,8 +7,10 @@
 %%
 %% `start/1` first spawns a watcher that tells the runtime when `init` reports
 %% `started`, after the remaining start instructions, so the launcher's
-%% readiness follows OTP's boot. It then adds the `dream_ring_buffer` logger
-%% handler when `logger` runs, which routes every
+%% readiness follows OTP's boot. A `-sname`/`-name` boot whose kernel started
+%% no `net_sup` gets the bare `net_kernel`, which binds and registers the node
+%% through the `epmd_module` as `net_sup` would have. It then adds the
+%% `dream_ring_buffer` logger handler when `logger` runs, which routes every
 %% event into the Rust ring buffer and `tracing` bridge alongside OTP's own
 %% `default` handler, then starts the `dream.toml [boot] start_apps` and
 %% `--start` applications in order with their dependencies.
@@ -21,12 +23,19 @@ start() ->
 
 start(Applications) ->
     _ = spawn(fun announce_started/0),
+    case whereis(net_kernel) =:= undefined andalso named_boot() of
+        true -> _ = dreamvm_net_kernel:start_link();
+        false -> ok
+    end,
     %% A boot script without `kernel` (`-boot` of a custom script) has no logger.
     case whereis(logger) of
         undefined -> ok;
         _ -> ok = logger:add_handler(dream_ring_buffer, dreamvm_log_handler, #{})
     end,
     lists:foreach(fun ensure_started/1, Applications).
+
+named_boot() ->
+    init:get_argument(sname) =/= error orelse init:get_argument(name) =/= error.
 
 announce_started() ->
     await_started(),
