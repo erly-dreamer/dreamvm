@@ -151,11 +151,10 @@ arguments pass pinned OTP with minimal Mix.start and shell setup. This does
 not requalify the complete upstream ExUnit helper or change its recorded
 corpus verdict.
 
-Non-wrapping regular-file trace ports write OTP framing, acknowledge prior
-output on flush and release the descriptor on close. Real dbg readback and
-strict cross-home event ordering cover the file path. File operations are
-synchronous, and flush does not promise filesystem durability. Wrapped
-commands and special files are refused. Port trace-delivered cutoffs,
-custom callback retry chronology and complete trace-stream parity remain
-unqualified.
+Regular-file trace ports, plain and wrapping, write OTP framing through the
+driver's buffer, write it out on flush, on a move to the next file and on
+close, and are read back by real dbg. Strict cross-home event ordering covers
+the file path. Flush does not promise filesystem durability, and special files
+are refused. Port trace-delivered cutoffs, custom callback retry chronology and
+complete trace-stream parity remain unqualified.
 """
