@@ -3215,6 +3215,18 @@ pub fn build_args_list(env: &mut InterpTurnEnv<'_, '_>, arity: usize) -> RawWord
     list
 }
 
+/// The head and tail of the list cell `w`, if it is one.
+fn cons_cell(heap: &RegionOwner, w: RawWord) -> Option<(RawWord, RawWord)> {
+    if w.tag() != TAG_CONS {
+        return None;
+    }
+    heap.with_turn_read(w, |read, _| {
+        let (h, t) = read.as_cons(BrandWord::from_raw_unchecked_brand(w))?;
+        Some((h.raw(), t.raw()))
+    })
+    .flatten()
+}
+
 pub fn unpack_proper_list(heap: &RegionOwner, list: RawWord) -> Option<Vec<RawWord>> {
     if list.is_nil() {
         return Some(Vec::new());
@@ -9260,13 +9272,50 @@ fn eval_memory(
             return Ok(bytes);
         }
         None
+    } else if arg.is_nil() || arg.tag() == TAG_CONS {
+        // `memory_1/2` (erlang.erl) takes each element in turn: an unknown category
+        // is `get_memval`'s `badarg`, and a tail that is not a list fails
+        // `memory_1`'s clauses with that tail and the `#memory{}` record.
+        let mut pairs = Vec::new();
+        let mut cur = arg;
+        let mut known = true;
+        while let Some((head, tail)) = cons_cell(env.heap, cur) {
+            match head.as_atom().and_then(value) {
+                Some(v) => pairs.push((head, v)),
+                None => {
+                    known = false;
+                    break;
+                }
+            }
+            cur = tail;
+        }
+        if known && !cur.is_nil() {
+            let mut record = vec![RawWord::atom(atoms.intern("memory"))];
+            record.extend(
+                items
+                    .iter()
+                    .map(|&(_, bytes)| RawWord::small(i64::try_from(bytes).unwrap_or(i64::MAX))),
+            );
+            env.saved_words.push(cur);
+            let record = alloc_tuple_gc(env, &record);
+            let tail = env.saved_words.pop().unwrap_or(cur);
+            // The top frame is OTP's; the `memory_1/2` and `memory/1` frames
+            // below it in OTP's trace are not reproduced.
+            return Err(raise_bif_error_with_info(
+                env,
+                pc,
+                reds,
+                RawWord::atom(dreamvm_core_word::ATOM_FUNCTION_CLAUSE),
+                atoms.intern("erlang"),
+                atoms.intern("memory_1"),
+                &[tail, record],
+                None,
+                None,
+            ));
+        }
+        known.then_some(pairs)
     } else {
-        unpack_proper_list(env.heap, arg).and_then(|names| {
-            names
-                .into_iter()
-                .map(|name| Some((name, value(name.as_atom()?)?)))
-                .collect()
-        })
+        None
     };
     match pairs {
         Some(pairs) => Ok(build_kv_tuple_list(env, &pairs)),
