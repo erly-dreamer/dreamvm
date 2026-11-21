@@ -4,9 +4,8 @@ mod support;
 
 #[cfg(unix)]
 use support::cli::{
-    boot_then_sigterm, collect_ebins_from_root, command_output_with_timeout,
-    compat_path_symlink_dir, dream_path_command, path_with_prepended,
-    symlink_dispatch_then_sigterm,
+    collect_ebins_from_root, command_output_with_timeout, compat_path_symlink_dir,
+    dream_path_command, path_with_prepended, symlink_dispatch_then_sigterm,
 };
 
 #[cfg(unix)]
@@ -130,17 +129,22 @@ fn symlink_and_pinned_elixir(
 
 /// `iex` symlink routes through the same OTP-compat path as `erl`.
 ///
-/// Elixir's `iex` invokes `erl -noshell -s elixir start_iex -extra ...`.
-/// When the binary is symlinked as `iex`, it must use the same dispatch.
-/// Minimal check: `iex -noshell` starts and accepts SIGTERM cleanly.
+/// Elixir's `iex` invokes `erl -noshell -s elixir start_iex -extra ...`, so
+/// `iex -noshell` hands `-noshell` to IEx as a script name. Pinned Elixir
+/// reports `No file named -noshell` and exits 1, and the symlink must answer the same.
 #[cfg(unix)]
 #[test]
 fn iex_symlink_otp_compat_dispatch_accepts_noshell() {
-    let (status, _stdout, _stderr) = symlink_dispatch_then_sigterm("iex", &["-noshell"]);
-    assert!(
-        status.success(),
-        "iex -noshell must exit 0 on SIGTERM, got {status:?}"
+    let Some((dream, elixir)) = symlink_and_pinned_elixir("iex", &["-noshell"]) else {
+        return;
+    };
+    assert_eq!(
+        dream.status.code(),
+        elixir.status.code(),
+        "{}",
+        dream.stderr
     );
+    assert_eq!(dream.stderr, elixir.stderr);
 }
 
 /// The `mix` symlink dispatches through `mix_erl_flags`, not clap, which would
@@ -345,22 +349,29 @@ fn compat_path_elixir_basenames_skip_self_symlinks_for_root_discovery() {
         "Elixir discovery must skip DREAM's PATH symlink and find the real install"
     );
 
-    // `iex`/`mix -noshell` boot the full OTP stack, then idle until signalled.
-    // Under full-workspace parallel load the SIGTERM handler can still be
-    // installing past a fixed pre-SIGTERM window, so reuse the proven
-    // retry-on-boot-race + scaled-wait helper. A signal-kill is the boot race
-    // (retried); a non-zero exit is a real wiring failure (asserted on, never
-    // masked). The property under test -- compat-PATH discovery skipping the
-    // self-symlink -- is proven by the `elixir -e` check above.
+    // `iex`/`mix -noshell` take `-noshell` as a script or task name, so pinned
+    // Elixir exits 1 with its own message; through the compat PATH DREAM must
+    // find the real install and answer the same.
     for name in ["iex", "mix"] {
-        let (status, _stdout, _stderr) = boot_then_sigterm(name, || {
-            let mut command = dream_path_command(name, &path);
-            command.arg("-noshell");
-            command
-        });
-        assert!(
-            status.success(),
-            "{name} -noshell through compat PATH must exit 0 on SIGTERM, got {status:?}"
+        let mut dream = dream_path_command(name, &path);
+        dream.arg("-noshell");
+        let dream = command_output_with_timeout(
+            dream,
+            std::time::Duration::from_secs(60),
+            &format!("DREAM {name} -noshell through compat PATH"),
+        );
+        let Some((_, elixir)) = symlink_and_pinned_elixir(name, &["-noshell"]) else {
+            return;
+        };
+        assert_eq!(
+            dream.status.code(),
+            elixir.status.code(),
+            "{name} -noshell through compat PATH\nstderr:\n{}",
+            dream.stderr
+        );
+        assert_eq!(
+            dream.stderr, elixir.stderr,
+            "{name} -noshell through compat PATH"
         );
     }
 }

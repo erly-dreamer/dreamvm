@@ -14,7 +14,7 @@ use dreamvm_node::NodeStartOptions;
 use erly_etf::Term as EtfTerm;
 use erly_symbols::{Atom, NodeName};
 
-use super::dist_bringup::{DistBringup, DistStartError, listening_note};
+use super::dist_bringup::{DistBringup, DistStartError};
 use super::*;
 use crate::core_engine::{
     CoreDistAttachment, CoreEngineMode, CoreVmLimits, build_core_vm_configured,
@@ -249,7 +249,10 @@ fn run_core_node_inner(
         // As OTP's `net_kernel:init/1` decides, only `erl_epmd` registers with an
         // EPMD; `-no_epmd` leaves it out of `net_sup`.
         let erl_epmd = config.dist.effective_epmd_module() == "erl_epmd"
-            && !final_init_flags.iter().any(|(key, _)| key == "no_epmd");
+            && !init_flag_groups(&boot_args)
+                .0
+                .iter()
+                .any(|(key, _)| key == "no_epmd");
         let prepared = runtime
             .block_on(bringup.prepare(&NodeStartOptions {
                 qualified_name: qualified_name.clone(),
@@ -282,8 +285,40 @@ fn run_core_node_inner(
         )
     };
 
-    if let Some(port) = epmd_port_override {
-        insert_before_start_flags(&mut boot_args, &["-epmd_port".to_owned(), port.to_string()]);
+    // OTP's `erl_epmd` finds EPMD through the `-epmd_port` init flag
+    // (`erl_epmd:get_epmd_port/0`), which erlexec adds from `ERL_EPMD_PORT`
+    // (`erts/etc/common/erlexec.c`, `add_epmd_port/0`). It takes a fixed listen
+    // port without EPMD from `-erl_epmd_port` (`erl_epmd_node_listen_port/0`),
+    // which is how DREAM's `ERL_DIST_PORT` extension (no erlexec counterpart)
+    // reaches it.
+    let epmd_port = epmd_port_override.or(config.dist.epmd.map(|addr| addr.port()));
+    let derived = [
+        ("epmd_port", epmd_port),
+        ("erl_epmd_port", config.dist.erl_dist_port),
+    ];
+    for (key, port) in derived {
+        if let Some(port) = port
+            && !init_flag_groups(&boot_args).0.iter().any(|(k, _)| k == key)
+        {
+            insert_before_start_flags(&mut boot_args, &[format!("-{key}"), port.to_string()]);
+        }
+    }
+    // Kernel starts `net_sup` only from the `-name` / `-sname` init flag
+    // (`erl_distribution:start_link/0`), so a name configured another way
+    // (`--name`, `DREAM_NODE`, `dream.toml`) reaches it as that flag. Its
+    // `net_kernel` then exists while `kernel_config` waits for `sync_nodes_*`.
+    if let Some(node) = &config.node
+        && !init_flag_groups(&boot_args)
+            .0
+            .iter()
+            .any(|(key, _)| key == "name" || key == "sname")
+    {
+        let flag = if config.node_name_mode.is_long() {
+            "-name"
+        } else {
+            "-sname"
+        };
+        insert_before_start_flags(&mut boot_args, &[flag.to_owned(), node.clone()]);
     }
     // DREAM's own settings reach OTP as boot arguments. An explicit DREAM log level
     // (`--log-level`, `DREAM_LOG_LEVEL`, `dream.toml`) overrides OTP's sources the way a
@@ -319,6 +354,17 @@ fn run_core_node_inner(
         }
     }
     insert_before_start_flags(&mut boot_args, &flag);
+    // OTP's `auth` reads the cookie from `-setcookie` (`auth:init_cookie/0`), so a
+    // cookie configured another way (`DREAM_COOKIE`, `ERL_COOKIE`, `dream.toml`)
+    // reaches it as that flag.
+    if let Some(cookie) = &config.cookie
+        && !init_flag_groups(&boot_args)
+            .0
+            .iter()
+            .any(|(key, values)| key == "setcookie" && values.iter().any(|v| v.len() == 1))
+    {
+        insert_before_start_flags(&mut boot_args, &["-setcookie".to_owned(), cookie.clone()]);
+    }
 
     let health_ready = ReadyFlag::new();
     if config.health.enabled
@@ -339,73 +385,26 @@ fn run_core_node_inner(
 
     set_undelivered_sigterm(UndeliveredSigterm::CancelBoot);
 
-    // If `-master Node` was supplied, connect before booting.
-    if let Some(master) = boot_args
-        .iter()
-        .position(|arg| arg == "-master")
-        .and_then(|at| boot_args.get(at + 1))
-        .cloned()
-    {
-        let Some(node_ref) = hooks.node.node() else {
-            return Err(DaemonError::usage(format!(
-                "erl -master {master} requires -name or -sname"
-            )));
-        };
-        let master_name = NodeName::parse(&master)
-            .map_err(|e| DaemonError::usage(format!("invalid -master node {master:?}: {e}")))?;
-        runtime
-            .block_on(node_ref.connect_node(&master_name))
-            .map_err(|e| DaemonError::load(format!("cannot connect -master to {master}: {e}")))?;
-    }
-
     let (init_flags, plain_args) = init_flag_groups(&boot_args);
     vm.set_init_args(init_flags, plain_args);
     vm.boot_through_init(&boot_args)
         .map_err(|e| DaemonError::load(format!("boot: {e}")))?;
 
-    let mut seed_task: Option<tokio::task::JoinHandle<()>> = None;
-    // Kernel's `net_sup` starts the `net_kernel` child, which accepts connections for the
-    // node bound above.
-    if let Some(node) = hooks.node.node() {
-        let seeds: Vec<NodeName> = config
-            .cluster
-            .seed_nodes
-            .iter()
-            .map(|name| {
-                NodeName::parse(name).map_err(|e| {
-                    DaemonError::usage(format!("invalid cluster seed node {name:?}: {e}"))
-                })
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        if !seeds.is_empty() {
-            daemon_note!(
-                "dreamvm daemon: cluster seeds {seeds:?} (dial-on-boot + periodic reconnect)"
-            );
-            let node_dial = Arc::clone(&node);
-            runtime.block_on(async {
-                for seed in &seeds {
-                    if *seed != node_dial.local_name() {
-                        let _ = node_dial.connect_node(seed).await;
-                    }
-                }
-            });
-            let node_bg = Arc::clone(&node);
-            seed_task = Some(tokio_handle.spawn(async move {
-                let mut interval = tokio::time::interval(Duration::from_secs(2));
-                loop {
-                    interval.tick().await;
-                    for seed in &seeds {
-                        if *seed != node_bg.local_name() && !node_bg.is_connected(seed) {
-                            let _ = node_bg.connect_node(seed).await;
-                        }
-                    }
-                }
-            }));
+    let seeds: Vec<NodeName> = config
+        .cluster
+        .seed_nodes
+        .iter()
+        .map(|name| {
+            NodeName::parse(name)
+                .map_err(|e| DaemonError::usage(format!("invalid cluster seed node {name:?}: {e}")))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    if config.node.is_none() {
+        if std::env::var("RELEASE_DISTRIBUTION").as_deref() == Ok("none") {
+            daemon_enote!("note: RELEASE_DISTRIBUTION=none -- running non-distributed");
+        } else {
+            daemon_enote!("note: no node name configured; running non-distributed");
         }
-    } else if std::env::var("RELEASE_DISTRIBUTION").as_deref() == Ok("none") {
-        daemon_enote!("note: RELEASE_DISTRIBUTION=none -- running non-distributed");
-    } else {
-        daemon_enote!("note: no node name configured; running non-distributed");
     }
 
     // 9. Steady-state serve loop until `erlang:halt` / `init:stop` or `SIGTERM` / `SIGINT`.
@@ -415,22 +414,56 @@ fn run_core_node_inner(
         .os_signals()
         .filter(|_| daemon)
         .and_then(|owner| trap_interrupt(owner, &stop_flag, vm.dir()));
-    set_undelivered_sigterm(if daemon {
+    let served_sigterm = if daemon {
         UndeliveredSigterm::Stop {
             stop_flag: Arc::clone(&stop_flag),
             dir: Arc::downgrade(vm.dir()),
         }
     } else {
         UndeliveredSigterm::Drop
-    });
+    };
     // Readiness follows OTP's boot: `dreamvm_boot` records when `init` reports `started`.
+    // Boot lasts until then, kernel's `erl_signal_server` included.
     let boot_code_server = vm.code_server();
+    let node_hooks = Arc::clone(&hooks.node);
+    let distributed = config.node.is_some();
     let readiness = tokio_handle.spawn(async move {
         while !boot_code_server.boot_started() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
+        // Kernel's `net_sup` starts the `net_kernel` that binds and registers the node. A
+        // boot whose kernel started none brings the node up natively, so it is reachable.
+        if distributed
+            && node_hooks.node().is_none()
+            && let Err(error) = node_hooks.start_unattached_boot_node().await
+        {
+            daemon_enote!("dreamvm daemon: distribution did not start: {error}");
+        }
+        let node = node_hooks.node().filter(|_| !seeds.is_empty());
+        if let Some(node) = &node {
+            daemon_note!(
+                "dreamvm daemon: cluster seeds {seeds:?} (dial-on-boot + periodic reconnect)"
+            );
+            for seed in &seeds {
+                if *seed != node.local_name() {
+                    let _ = node.connect_node(seed).await;
+                }
+            }
+        }
+        set_undelivered_sigterm(served_sigterm);
         health_ready.set_ready();
         sd_notify_ready();
+        if let Some(node) = node {
+            let mut interval = tokio::time::interval(Duration::from_secs(2));
+            loop {
+                interval.tick().await;
+                for seed in &seeds {
+                    if *seed != node.local_name() && !node.is_connected(seed) {
+                        let _ = node.connect_node(seed).await;
+                    }
+                }
+            }
+        }
     });
 
     let halt_res = vm
@@ -439,9 +472,6 @@ fn run_core_node_inner(
     readiness.abort();
     sd_notify_stopping();
     drop(interrupt);
-    if let Some(t) = seed_task.take() {
-        t.abort();
-    }
 
     let exit_code = match halt_res {
         Some(code) => halt_code_for_exit(&vm, code),
@@ -767,10 +797,19 @@ fn assemble_core_init_args(
         pairs.push(("-config".to_owned(), config_files));
     }
 
-    // A daemon without `--shell` has no terminal: `user_sup` starts the headless `user`
-    // that `-noshell` selects rather than an interactive shell on standard input.
-    if headless && !has_flag(&pairs, "noshell") && !has_flag(&pairs, "noinput") {
+    // A daemon without `--shell` never reads its standard input: it boots as
+    // `erl -noinput` does (erlexec records `-noshell -noinput`), so kernel's
+    // `user_sup` starts `user_drv` without an Eshell that would halt the node
+    // on end of input. An explicit user-control flag keeps its own selection.
+    let explicit_user_mode = pairs.iter().any(|(name, _)| {
+        matches!(
+            name.trim_start_matches(['-', '+']),
+            "user" | "nouser" | "noshell" | "noinput" | "oldshell" | "master"
+        )
+    });
+    if headless && !explicit_user_mode {
         pairs.push(("-noshell".to_owned(), Vec::new()));
+        pairs.push(("-noinput".to_owned(), Vec::new()));
     }
 
     let release_vars: &[(&str, &str)] = &[
@@ -882,19 +921,11 @@ pub(crate) fn run_boot_args(bundle: &RuntimeBundle) -> Option<Vec<String>> {
 /// The `-bindir` `erl` passes: `erts-<vsn>/bin` under the OTP root, or for the embedded root
 /// the cache directory its `inet_gethost` port program is written to.
 fn boot_bindir(otp_root: &str, bundle: &RuntimeBundle) -> PathBuf {
-    #[cfg(unix)]
-    if otp_root == EMBEDDED_OTP_ROOT
-        && let Some(dir) = bundle
-            .otp_archive()
-            .and_then(super::embedded_bindir::embedded_bindir)
-    {
-        return dir;
-    }
-    #[cfg(not(unix))]
-    let _ = bundle;
-    Path::new(otp_root)
-        .join(format!("erts-{}", dreamvm_config::PINNED_ERTS_VERSION))
-        .join("bin")
+    dreamvm_core_code::otp_bindir(Path::new(otp_root), bundle.otp_archive()).unwrap_or_else(|| {
+        Path::new(otp_root)
+            .join(format!("erts-{}", dreamvm_config::PINNED_ERTS_VERSION))
+            .join("bin")
+    })
 }
 
 /// Inserts `flag` before the first `-s`, `-run`, `-eval` or `-S` start instruction (or before
