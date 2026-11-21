@@ -37,7 +37,7 @@ use rustix::net::SocketAddrAny;
 
 use addr::Family;
 use opts::Opts;
-use reactor::{Interest, Reactor, Ready};
+use reactor::{Fired, Interest, Reactor, Ready};
 use term::Term;
 
 /// `ERTS_INET_DRV_CONTROL_MAGIC_NUMBER`, added to every request code.
@@ -900,13 +900,21 @@ impl Desc {
     }
 
     /// Readiness and timeouts from the reactor.
-    fn on_event(&mut self, cx: &mut Ctx<'_>, ready: Ready, now: Instant) {
+    fn on_event(&mut self, cx: &mut Ctx<'_>, fired: &[Fired], now: Instant) {
         // The reactor polled without the descriptor: a mode deselected since
         // then reports nothing, as `driver_select` drops its pending events.
-        let selected = |mode: u8| self.selections.iter().any(|s| s.mode & mode != 0);
+        let selected = |event: i32, mode: u8| {
+            self.selections
+                .iter()
+                .any(|s| s.event == event && s.mode & mode != 0)
+        };
         let ready = Ready {
-            readable: ready.readable && selected(SEL_READ),
-            writable: ready.writable && selected(SEL_WRITE),
+            readable: fired
+                .iter()
+                .any(|f| f.readable && selected(f.event, SEL_READ)),
+            writable: fired
+                .iter()
+                .any(|f| f.writable && selected(f.event, SEL_WRITE)),
         };
         match self.proto {
             InetProto::Tcp => self.tcp_event(cx, ready, now),
@@ -1134,9 +1142,9 @@ impl InetPort {
         self.lock().interest()
     }
 
-    pub(crate) fn on_event(&self, ready: Ready, now: Instant) {
+    pub(crate) fn on_event(&self, fired: &[Fired], now: Instant) {
         self.with(RawWord::NIL, false, |desc, cx| {
-            desc.on_event(cx, ready, now)
+            desc.on_event(cx, fired, now)
         });
     }
 }

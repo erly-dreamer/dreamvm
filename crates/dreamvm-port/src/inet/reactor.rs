@@ -39,6 +39,14 @@ pub(crate) struct Ready {
     pub(crate) writable: bool,
 }
 
+/// What one polled descriptor reported.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Fired {
+    pub(crate) event: i32,
+    pub(crate) readable: bool,
+    pub(crate) writable: bool,
+}
+
 #[derive(Default)]
 pub(crate) struct Reactor {
     ports: Mutex<HashMap<u64, Weak<InetPort>>>,
@@ -126,7 +134,7 @@ fn run(reactor: &Weak<Reactor>, wake_rx: &OwnedFd) {
                 }
                 if !flags.is_empty() {
                     fds.push(PollFd::new(watch.fd.as_ref(), flags));
-                    polled.push((idx, watch.read, watch.write));
+                    polled.push((idx, watch.event, watch.read, watch.write));
                 }
             }
         }
@@ -142,19 +150,26 @@ fn run(reactor: &Weak<Reactor>, wake_rx: &OwnedFd) {
         {
             return;
         }
-        let mut ready = vec![Ready::default(); ports.len()];
+        let mut fired = vec![Vec::new(); ports.len()];
         // An error or hangup is reported as whichever mode the descriptor waits for.
-        for (fd, &(idx, read, write)) in fds.iter().skip(1).zip(&polled) {
+        for (fd, &(idx, event, read, write)) in fds.iter().skip(1).zip(&polled) {
             let rev = fd.revents();
             let failed = rev.intersects(PollFlags::ERR | PollFlags::HUP | PollFlags::NVAL);
-            ready[idx].readable |= read && (failed || rev.contains(PollFlags::IN));
-            ready[idx].writable |= write && (failed || rev.contains(PollFlags::OUT));
+            let readable = read && (failed || rev.contains(PollFlags::IN));
+            let writable = write && (failed || rev.contains(PollFlags::OUT));
+            if readable || writable {
+                fired[idx].push(Fired {
+                    event,
+                    readable,
+                    writable,
+                });
+            }
         }
         drop(fds);
         drop(interests);
         let now = Instant::now();
-        for (port, ready) in ports.iter().zip(ready) {
-            port.on_event(ready, now);
+        for (port, fired) in ports.iter().zip(fired) {
+            port.on_event(&fired, now);
         }
     }
 }
