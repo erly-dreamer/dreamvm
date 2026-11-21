@@ -1834,6 +1834,10 @@ pub struct ParkedBif {
     /// The calling instruction, and whether it was a tail call.
     pub call_pc: u32,
     pub is_tail: bool,
+    /// Whether finishing a tail call charges the calling function's return,
+    /// as a static tail call to a BIF does; a call through `apply`, a fun or
+    /// an export does not.
+    pub charges_return: bool,
 }
 
 impl ParkedBif {
@@ -1848,6 +1852,41 @@ impl ParkedBif {
         let roots = self.roots.len();
         self.args.copy_from_slice(args);
         self.roots.copy_from_slice(&rest[..roots]);
+    }
+}
+
+/// `process_flag(priority, P)`: the process's priority level. DREAM records it for
+/// `process_info/2`; its schedulers run every level alike.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ProcessPriority {
+    Low,
+    #[default]
+    Normal,
+    High,
+    Max,
+}
+
+impl ProcessPriority {
+    /// The level named `name`.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "low" => Self::Low,
+            "normal" => Self::Normal,
+            "high" => Self::High,
+            "max" => Self::Max,
+            _ => return None,
+        })
+    }
+
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Normal => "normal",
+            Self::High => "high",
+            Self::Max => "max",
+        }
     }
 }
 
@@ -3339,6 +3378,7 @@ mod tests {
             mfa: (0, 0, 1),
             call_pc: 0,
             is_tail: false,
+            charges_return: false,
         });
 
         actor.collect_minor_all(None);

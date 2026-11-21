@@ -28,6 +28,9 @@
          bta2call/2, bta2apply/2,
          bta1_loop/2, btea1_loop/2, bta2_loop/2, body_fun1_loop/3]).
 -export([literal_move_main/0, literal_move_saved_main/0, fileliteral/2]).
+-export([tail_bif_main/0, tailbif/2, lastbif/2, tailheavy/2, tailerror/2,
+         funtail/2, applytail/2, tail_mono/0, last_mono/0, tail_put/0,
+         tail_error/0, fun_loop/3, apply_loop/2]).
 
 %% Marginal reductions for N further loop bodies. The scaffolding cost is
 %% identical in both arms and cancels.
@@ -451,3 +454,37 @@ fileliteral(0, Acc) -> Acc;
 fileliteral(N, _Acc) ->
     "bad argument" = file:format_error(badarg),
     fileliteral(N - 1, 0).
+
+%% A BIF a function reaches by a tail call (call_ext_only, call_ext_last):
+%% the loader expands it into the BIF call and then the function's return
+%% (ops.tab), so it costs the BIF's entry and the return. A heavy BIF pays
+%% no entry, and an exception BIF never returns.
+tail_bif_main() ->
+    [report(P, 1000) || P <- [tailbif, lastbif, tailheavy, tailerror,
+                            funtail, applytail]],
+    halt(0).
+
+tail_mono() -> erlang:monotonic_time().
+last_mono() -> _ = erlang:monotonic_time(), erlang:monotonic_time().
+tail_put() -> put(dream_reduction_model_key, 1).
+tail_error() -> error(dream_reduction_model).
+
+tailbif(0, Acc) -> Acc;
+tailbif(N, _Acc) -> tailbif(N - 1, tail_mono()).
+
+lastbif(0, Acc) -> Acc;
+lastbif(N, _Acc) -> lastbif(N - 1, last_mono()).
+
+tailheavy(0, Acc) -> Acc;
+tailheavy(N, _Acc) -> tailheavy(N - 1, tail_put()).
+
+tailerror(0, Acc) -> Acc;
+tailerror(N, _Acc) -> tailerror(N - 1, try tail_error() catch error:R -> R end).
+
+funtail(N, _Acc) -> fun_loop(N, fun() -> erlang:monotonic_time() end, 0).
+fun_loop(0, _F, Acc) -> Acc;
+fun_loop(N, F, _Acc) -> fun_loop(N - 1, F, F()).
+
+applytail(N, _Acc) -> apply_loop(N, 0).
+apply_loop(0, Acc) -> Acc;
+apply_loop(N, _Acc) -> apply_loop(N - 1, apply(?MODULE, tail_mono, [])).

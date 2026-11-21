@@ -949,6 +949,9 @@ pub enum CoreBifFailure {
     /// The BIF continues in later slices, across turns where its caller can
     /// park it (OTP's `BIF_TRAP`).
     Yield(Box<YieldingBif>),
+    /// A dirty NIF job is running for this call: park, then re-run the call.
+    /// Only a NIF stub (`nif_start`) reaches a dirty NIF.
+    AwaitDirty,
 }
 
 impl core::fmt::Debug for CoreBifFailure {
@@ -969,6 +972,7 @@ impl core::fmt::Debug for CoreBifFailure {
                 .debug_struct("Yield")
                 .field("roots", &bif.roots.len())
                 .finish(),
+            Self::AwaitDirty => f.write_str("AwaitDirty"),
         }
     }
 }
@@ -1154,161 +1158,12 @@ fn eval_core_bif_slot(
         ),
     };
     let self_pid = env.self_pid;
-    let (res, overflow) =
-        env.heap
-            .with_bif_ctx(|ctx| -> Option<Result<RawWord, CoreBifFailure>> {
-                let n = args_raw.len().min(MAX_ARG);
-                let mut small_args = [dreamvm_core_bif::BifVal::nil(); 6];
-                let wide_args: Vec<dreamvm_core_bif::BifVal<'_>>;
-                let arg_slice: &[dreamvm_core_bif::BifVal<'_>] = if n <= 6 {
-                    for i in 0..n {
-                        small_args[i] = ctx.brand_raw(args_raw[i]);
-                    }
-                    &small_args[..n]
-                } else {
-                    wide_args = args_raw[..n].iter().map(|&w| ctx.brand_raw(w)).collect();
-                    &wide_args
-                };
-                let mut cenv = CoreBifEnv {
-                    ctx,
-                    self_pid,
-                    atoms,
-                    ets: ets_ref,
-                    resources: res_ref,
-                    persistent_terms: pt_ref,
-                    bad_culprit: RawWord::nil(),
-                };
-                let ret = CoreBifRegistry::call(slot, &mut cenv, arg_slice);
-                if ret == CompatOutcome::cold_bif_ret() {
-                    let Some(cold) = take_pending_cold_outcome() else {
-                        return Some(Err(CoreBifFailure::Fast(BifErr::BadArg, RawWord::nil())));
-                    };
-                    match *cold {
-                        BifColdOutcome::NotHandled => return None,
-                        BifColdOutcome::Exception {
-                            class,
-                            reason_detached_or_raw,
-                            culprit_idx,
-                            spec,
-                        } => {
-                            return Some(Err(materialize_cold_exception_in_heap(
-                                cenv.ctx,
-                                atoms,
-                                args_raw,
-                                class,
-                                reason_detached_or_raw,
-                                culprit_idx,
-                                spec,
-                            )));
-                        }
-                        BifColdOutcome::Yield { work, roots } => {
-                            let mut args = dreamvm_core_heap::ProcWordVec::with_capacity_in(
-                                args_raw.len(),
-                                dreamvm_core_heap::OriginAlloc::new(),
-                            );
-                            args.extend_from_slice(args_raw);
-                            return Some(Err(CoreBifFailure::Yield(Box::new(YieldingBif {
-                                work,
-                                args,
-                                roots,
-                            }))));
-                        }
-                    }
-                }
-                match ret.into_result() {
-                    Ok(v) => Some(Ok(v.raw())),
-                    Err(e) => Some(Err(CoreBifFailure::Fast(e, cenv.bad_culprit))),
-                }
-            })?;
-
-    match res? {
-        Ok(mut val) => {
-            if let Some(ov) = overflow {
-                env.saved_words.push(val);
-                gc_turn_roots(env, Some(&ov), 0);
-                val = env.saved_words.pop().unwrap_or(val);
-            }
-            Some(Ok(val))
-        }
-        Err(CoreBifFailure::Yield(mut bif)) => {
-            if let Some(ov) = overflow {
-                bif.collect_overflow(env, &ov, None);
-            }
-            Some(Err(CoreBifFailure::Yield(bif)))
-        }
-        Err(CoreBifFailure::Fast(err, mut culprit)) => {
-            if let Some(ov) = overflow {
-                env.saved_words.push(culprit);
-                gc_turn_roots(env, Some(&ov), 0);
-                culprit = env.saved_words.pop().unwrap_or(culprit);
-            }
-            Some(Err(CoreBifFailure::Fast(err, culprit)))
-        }
-        Err(CoreBifFailure::Cold {
-            class_atom,
-            mut reason,
-            is_nif_error,
-        }) => {
-            if let Some(ov) = overflow {
-                env.saved_words.push(reason);
-                gc_turn_roots(env, Some(&ov), 0);
-                reason = env.saved_words.pop().unwrap_or(reason);
-            }
-            Some(Err(CoreBifFailure::Cold {
-                class_atom,
-                reason,
-                is_nif_error,
-            }))
-        }
-    }
-}
-
-/// Reductions beyond the first the BIF call just made charges (`#[bif(cost)]`).
-#[inline(always)]
-pub fn take_bif_extra_reductions() -> u32 {
-    dreamvm_core_bif::registry::take_extra_reductions()
-}
-
-pub enum FastJitBifOutcome {
-    Ok(RawWord),
-    Overflow(RawWord, dreamvm_core_heap::OverflowScratch),
-    Failed(CoreBifFailure, Option<dreamvm_core_heap::OverflowScratch>),
-    Skip,
-}
-
-#[inline]
-pub fn try_eval_jit_core_bif_fast(
-    heap: &mut RegionOwner,
-    self_pid: RawWord,
-    atoms: &AtomTable,
-    code_server: Option<&CodeServer>,
-    slot: usize,
-    args_raw: &[RawWord],
-) -> FastJitBifOutcome {
-    use dreamvm_core_bif::compat_v1_shim::{
-        BifColdOutcome, CompatOutcome, take_pending_cold_outcome,
-    };
-    use dreamvm_core_bif::registry::{
-        fallback_ets_registry, fallback_persistent_term_table, fallback_resource_table,
-    };
-
-    if args_raw.len() > 6 {
-        return FastJitBifOutcome::Skip;
-    }
-    if args_raw.len() == 1 && read_mctx_fields(heap, args_raw[0]).is_some() {
-        return FastJitBifOutcome::Skip;
-    }
-    let (ets_ref, res_ref, pt_ref) = match code_server {
-        Some(cs) => (&cs.ets, &cs.resources, &cs.persistent_terms),
-        None => (
-            fallback_ets_registry(),
-            fallback_resource_table(),
-            fallback_persistent_term_table(),
-        ),
-    };
-    let Some((res, overflow)) =
-        heap.with_bif_ctx(|ctx| -> Option<Result<RawWord, CoreBifFailure>> {
-            let n = args_raw.len();
+    let heap_limit = env.stack_words() + dreamvm_core_heap::region::S_REDZONE;
+    let heap_start = env.heap.young_top;
+    let (res, overflow) = env.heap.with_bif_ctx_below(
+        heap_limit,
+        |ctx| -> Option<Result<RawWord, CoreBifFailure>> {
+            let n = args_raw.len().min(MAX_ARG);
             let mut small_args = [dreamvm_core_bif::BifVal::nil(); 6];
             let wide_args: Vec<dreamvm_core_bif::BifVal<'_>>;
             let arg_slice: &[dreamvm_core_bif::BifVal<'_>] = if n <= 6 {
@@ -1356,9 +1211,18 @@ pub fn try_eval_jit_core_bif_fast(
                             spec,
                         )));
                     }
-                    // The general call path reruns it and can park it; a
-                    // yielding BIF starts its work without side effects.
-                    BifColdOutcome::Yield { .. } => return None,
+                    BifColdOutcome::Yield { work, roots } => {
+                        let mut args = dreamvm_core_heap::ProcWordVec::with_capacity_in(
+                            args_raw.len(),
+                            dreamvm_core_heap::OriginAlloc::new(),
+                        );
+                        args.extend_from_slice(args_raw);
+                        return Some(Err(CoreBifFailure::Yield(Box::new(YieldingBif {
+                            work,
+                            args,
+                            roots,
+                        }))));
+                    }
                 }
             }
             match ret.into_result() {
@@ -1380,6 +1244,12 @@ pub fn try_eval_jit_core_bif_fast(
                 }
             }
             Some(Ok(val))
+        }
+        Err(CoreBifFailure::Yield(mut bif)) => {
+            if let Some(ov) = overflow {
+                bif.collect_overflow(env, &ov, None);
+            }
+            Some(Err(CoreBifFailure::Yield(bif)))
         }
         Err(CoreBifFailure::Fast(err, mut culprit)) => {
             if let Some(ov) = overflow {
@@ -1445,7 +1315,7 @@ pub fn try_eval_jit_core_bif_fast(
     args_raw: &[RawWord],
 ) -> FastJitBifOutcome {
     use dreamvm_core_bif::compat_v1_shim::{
-        BifColdOutcome, CompatOutcome, CoreYieldStep, take_pending_cold_outcome,
+        BifColdOutcome, CompatOutcome, take_pending_cold_outcome,
     };
     use dreamvm_core_bif::registry::{
         fallback_ets_registry, fallback_persistent_term_table, fallback_resource_table,
@@ -1513,33 +1383,9 @@ pub fn try_eval_jit_core_bif_fast(
                             spec,
                         )));
                     }
-                    BifColdOutcome::Yield(mut cont) => {
-                        let mut tmp_res =
-                            dreamvm_core_heap::cold_resources::ColdResourceTable::new();
-                        for _ in 0..100_000 {
-                            match cont.step(cenv.ctx, atoms, &mut tmp_res, 4_000) {
-                                CoreYieldStep::Yielded { .. }
-                                | CoreYieldStep::BudgetExhausted { .. } => continue,
-                                CoreYieldStep::Complete { result, .. } => {
-                                    return Some(Ok(result));
-                                }
-                                CoreYieldStep::Exception {
-                                    class,
-                                    reason,
-                                    spec,
-                                    ..
-                                } => {
-                                    return Some(Err(materialize_cold_exception_in_heap(
-                                        cenv.ctx, atoms, args_raw, class, reason, None, spec,
-                                    )));
-                                }
-                            }
-                        }
-                        return Some(Err(CoreBifFailure::Fast(
-                            BifErr::SystemLimit,
-                            RawWord::nil(),
-                        )));
-                    }
+                    // The general call path reruns it and can park it; a
+                    // yielding BIF starts its work without side effects.
+                    BifColdOutcome::Yield { .. } => return None,
                 }
             }
             match ret.into_result() {
@@ -1593,6 +1439,7 @@ pub fn finish_jit_core_bif_failure(
             CoreBifFailure::Yield(_) => {
                 unreachable!("the fast path leaves a yielding BIF to the general call path")
             }
+            CoreBifFailure::AwaitDirty => {}
         }
     }
     *env.reductions_left = env.reductions_left.saturating_sub(1);
@@ -1676,6 +1523,29 @@ pub fn try_eval_core_bif_ic(
                 .map_err(|(e, c)| CoreBifFailure::Fast(e, c)),
         ),
         BIF_SLOT_ERL_B2T => Some(eval_binary_to_term_core(env, atoms, arity, args_raw)),
+        BIF_SLOT_ERL_MAKE_FUN => {
+            let raw_slot = CoreBifRegistry::resolve_atoms(atoms, mod_atom, fun_atom, arity)?;
+            let made = eval_core_bif_slot(env, atoms, raw_slot, args_raw)?;
+            // `make_fun_3` finds or makes the export entry (`erts_export_get_or_make_stub`).
+            if made.is_ok()
+                && let (Some(cs), Some(m), Some(f), Some(Ok(a))) = (
+                    env.code_server,
+                    args_raw[0].as_atom(),
+                    args_raw[1].as_atom(),
+                    args_raw[2].as_small().map(u8::try_from),
+                )
+                && CoreBifRegistry::resolve_atoms(atoms, m, f, a).is_none()
+            {
+                cs.make_export_stub(m, f, a);
+            }
+            Some(made)
+        }
+        BIF_SLOT_ERL_DISPLAY => {
+            Some(eval_display(env, atoms, args_raw[0]).map_err(|(e, c)| CoreBifFailure::Fast(e, c)))
+        }
+        BIF_SLOT_TERM_TO_STRING => Some(
+            eval_term_to_string(env, atoms, args_raw).map_err(|(e, c)| CoreBifFailure::Fast(e, c)),
+        ),
         BIF_SLOT_ERL_ID_TO_LIST => {
             if let Some(text) = format_external_identity(env, atoms, fun_atom, args_raw[0]) {
                 return Some(Ok(alloc_ascii_charlist_gc(env, &text)));
@@ -3952,6 +3822,18 @@ fn run_yielding_slices(
     let Some(atoms) = env.atoms else {
         return YieldedSlices::Done(Err(CoreBifFailure::Fast(BifErr::BadArg, RawWord::nil())));
     };
+    let code_server = env.code_server;
+    // Consulted afresh each slice, against the code loaded now.
+    let active = |m: u32, f: u32, arity: u32| active_export(code_server, atoms, m, f, arity);
+    let make_stub = |m: u32, f: u32, arity: u32| make_export_stub(code_server, atoms, m, f, arity);
+    let local_funs = code_server.map(CodeServerFuns);
+    let live = dreamvm_core_bif::compat_v1_shim::LiveExports {
+        active: &active,
+        make_stub: &make_stub,
+        local_funs: local_funs
+            .as_ref()
+            .map(|funs| funs as &dyn dreamvm_core_heap::etf_wire::LocalFunDecoder),
+    };
     loop {
         if *reds == 0 {
             return YieldedSlices::Unfinished;
@@ -3960,7 +3842,7 @@ fn run_yielding_slices(
         let YieldingBif { work, args, roots } = bif;
         let slice = env.heap.with_bif_ctx(|ctx| {
             let mut resources = dreamvm_core_heap::cold_resources::ColdResourceTable::new();
-            match work.step(ctx, atoms, &mut resources, roots, budget) {
+            match work.step_with_exports(ctx, atoms, &mut resources, roots, budget, live) {
                 CoreYieldStep::Yielded { reductions }
                 | CoreYieldStep::BudgetExhausted { reductions } => (reductions, None),
                 CoreYieldStep::Complete { result, reductions } => (reductions, Some(Ok(result))),
@@ -4044,7 +3926,7 @@ fn park_or_finish_yielding_bif(
                 *env.reductions_left = *reds;
                 return Err(TurnOutcome::fault(FAULT_MAX_HEAP_KILLED));
             }
-            finish_bif_call_return(env, pc, *reds, val, is_tail, kctx)
+            finish_bif_call_return(env, pc, reds, val, is_tail, kctx)
         }
         YieldedSlices::Done(Err(failure)) => {
             let mut args = ArgRegs::copy_of(&bif.args);
@@ -4070,6 +3952,7 @@ fn park_or_finish_yielding_bif(
                     mfa,
                     call_pc: pc as u32,
                     is_tail,
+                    charges_return: is_tail,
                 });
             // Trace hook: a `running` trace reports `ParkedBif::mfa` here in
             // the process's `out` event, and in its `in` event when
@@ -4096,32 +3979,57 @@ pub(crate) fn resume_parked_bif(
         mfa,
         call_pc,
         is_tail,
+        charges_return,
     } = env.cold_suspended.as_mut()?.parked_bif.take()?;
     let work = *work
         .downcast::<Box<dyn dreamvm_core_bif::compat_v1_shim::CoreYieldingBif>>()
         .expect("only core-exec parks a BIF call");
     let bif = Box::new(YieldingBif { work, args, roots });
-    Some(park_or_finish_yielding_bif(
-        env,
-        call_pc as usize,
-        reds,
-        mfa,
-        is_tail,
-        bif,
-        kctx,
-    ))
+    let res = park_or_finish_yielding_bif(env, call_pc as usize, reds, mfa, is_tail, bif, kctx);
+    if !charges_return {
+        no_tail_return_charge(env, reds, call_pc as usize);
+    }
+    Some(res)
+}
+
+thread_local! {
+    /// Set when a BIF reached by a tail call returns to its caller's caller,
+    /// charging the calling function's `return`.
+    static TAIL_BIF_RETURNED: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+}
+
+/// For a BIF reached through `apply`, a fun or an export: OTP enters it by
+/// `i_apply_only`, `i_call_fun_last` or the export, with no `return` of the
+/// caller's after it, so the return a tail call charged is refunded, and a
+/// call that parked again keeps that.
+fn no_tail_return_charge(env: &mut InterpTurnEnv<'_, '_>, reds: &mut u32, pc: usize) {
+    if TAIL_BIF_RETURNED.replace(false) {
+        *reds = reds.saturating_add(1);
+    }
+    if let Some(parked) = env
+        .cold_suspended
+        .as_mut()
+        .and_then(|c| c.parked_bif.as_mut())
+        .filter(|p| p.call_pc as usize == pc)
+    {
+        parked.charges_return = false;
+    }
 }
 
 #[inline]
 fn finish_bif_call_return(
     env: &mut InterpTurnEnv<'_, '_>,
     pc: usize,
-    reds: u32,
+    reds: &mut u32,
     mut val: RawWord,
     is_tail: bool,
     kctx: Option<&mut KernelTurnCtx<'_>>,
 ) -> Result<Option<usize>, TurnOutcome> {
     if is_tail {
+        // OTP's loader expands a tail call to a BIF into the call, then the
+        // calling function's `return` (`ops.tab`), which charges a reduction.
+        *reds = reds.saturating_sub(1);
+        TAIL_BIF_RETURNED.set(true);
         let cur_depth = env.call_frames.len() as u32;
         if let Some(kc) = kctx
             && crate::trace_ops::has_pending_return_trace(env, cur_depth)
@@ -4143,7 +4051,7 @@ fn finish_bif_call_return(
             Ok(Some(frame.ret_pc as usize))
         } else {
             *env.pc = pc as u32;
-            *env.reductions_left = reds;
+            *env.reductions_left = *reds;
             Err(TurnOutcome::completed(val))
         }
     } else {
@@ -4189,9 +4097,14 @@ pub fn dispatch_mfa_dynamic_with_kernel<'code>(
     if !records_calls(env) && pays_no_indirect_entry(env.atoms, mod_atom, fun_atom, arity) {
         *reds = reds.saturating_add(1);
     }
-    dispatch_mfa_with_ic_kernel(
+    TAIL_BIF_RETURNED.set(false);
+    let res = dispatch_mfa_with_ic_kernel(
         env, pc, reds, mod_atom, fun_atom, arity, is_tail, None, kctx,
-    )
+    );
+    if is_tail {
+        no_tail_return_charge(env, reds, pc);
+    }
+    res
 }
 
 /// Whether the process records its calls (`process_flag(save_calls, N)` with `N > 0`).
@@ -4310,6 +4223,9 @@ fn raise_core_bif_failure(
         CoreBifFailure::Yield(_) => {
             unreachable!("a caller parks or finishes a yielding BIF before raising")
         }
+        CoreBifFailure::AwaitDirty => {
+            unreachable!("a dirty NIF is reached only through its NIF stub")
+        }
         CoreBifFailure::Fast(err, culprit) => {
             let cause = dreamvm_core_bif::registry::take_error_cause();
             let base = env.saved_words.len();
@@ -4417,13 +4333,24 @@ pub fn eval_nif_start_with_kernel(
         Err(CoreBifFailure::Yield(bif)) => {
             park_or_finish_yielding_bif(env, pc, reds, (mod_atom, fun_atom, arity), true, bif, kctx)
         }
+        // The process parks off the scheduler while its dirty job runs, so other
+        // processes, signals, and exits proceed (`erl_nif.c` `schedule_dirty_*`).
+        // The stub re-runs on completion and takes the job's result.
+        Err(CoreBifFailure::AwaitDirty) => {
+            *env.pc = pc as u32;
+            *env.reductions_left = *reds;
+            Err(TurnOutcome {
+                kind: dreamvm_core_actor::TurnKind::Trap,
+                payload: DIRTY_NIF_WAIT_TRAP,
+            })
+        }
         Ok(val) => {
             if exceeds_max_heap_kill(env) {
                 *env.pc = pc as u32;
                 *env.reductions_left = *reds;
                 return Err(TurnOutcome::fault(FAULT_MAX_HEAP_KILLED));
             }
-            finish_bif_call_return(env, pc, *reds, val, true, kctx)
+            finish_bif_call_return(env, pc, reds, val, true, kctx)
         }
         Err(CoreBifFailure::Fast(err, culprit)) => {
             let base = env.saved_words.len();
@@ -4515,7 +4442,7 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                         *env.reductions_left = *reds;
                         return Err(TurnOutcome::fault(FAULT_MAX_HEAP_KILLED));
                     }
-                    finish_bif_call_return(env, pc, *reds, val, is_tail, kctx)
+                    finish_bif_call_return(env, pc, reds, val, is_tail, kctx)
                 }
                 Err(CoreBifFailure::Yield(bif)) => {
                     let mfa = (mod_atom, fun_atom, arity);
@@ -4717,6 +4644,9 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                 return res;
             }
             ("error", 1) => {
+                // An exception BIF is a light BIF in OTP: its call charges the
+                // entry reduction, and it never returns (`is_exit_bif`).
+                *reds = reds.saturating_sub(1);
                 let reason =
                     crate::trace_ops::unwind_exception_traces(env, kctx, ATOM_ERROR, env.regs[0]);
                 return raise_beam_error(env, pc, *reds, ATOM_ERROR, reason).map(Some);
@@ -4724,6 +4654,9 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
             // `nif_error/1,2` is a BIF: its own frame tops the stacktrace, holding the
             // BIF's arguments and the `erl_erts_errors` error_info.
             ("nif_error", 1 | 2) => {
+                // An exception BIF is a light BIF in OTP: its call charges the
+                // entry reduction, and it never returns (`is_exit_bif`).
+                *reds = reds.saturating_sub(1);
                 let n = arity as usize;
                 let mark = env.saved_words.len();
                 env.saved_words.extend_from_slice(&env.regs[..n]);
@@ -4744,6 +4677,9 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                 .map(Some);
             }
             ("error", 2) => {
+                // An exception BIF is a light BIF in OTP: its call charges the
+                // entry reduction, and it never returns (`is_exit_bif`).
+                *reds = reds.saturating_sub(1);
                 let args_l = env.regs[1];
                 env.saved_words.push(args_l);
                 let reason =
@@ -4753,6 +4689,9 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                     .map(Some);
             }
             ("error", 3) => {
+                // An exception BIF is a light BIF in OTP: its call charges the
+                // entry reduction, and it never returns (`is_exit_bif`).
+                *reds = reds.saturating_sub(1);
                 let args_l = env.regs[1];
                 let opts_l = env.regs[2];
                 env.saved_words.push(args_l);
@@ -4795,22 +4734,21 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                     stack = env.saved_words.pop().unwrap_or(stack);
                     raise_or_unwind(env, pc, *reds, class_atom, reason, Some(stack)).map(Some)
                 } else {
-                    finish_bif_call_return(
-                        env,
-                        pc,
-                        *reds,
-                        RawWord::atom(ATOM_BADARG),
-                        is_tail,
-                        kctx,
-                    )
+                    finish_bif_call_return(env, pc, reds, RawWord::atom(ATOM_BADARG), is_tail, kctx)
                 };
             }
             ("throw", 1) => {
+                // An exception BIF is a light BIF in OTP: its call charges the
+                // entry reduction, and it never returns (`is_exit_bif`).
+                *reds = reds.saturating_sub(1);
                 let val =
                     crate::trace_ops::unwind_exception_traces(env, kctx, ATOM_THROW, env.regs[0]);
                 return raise_beam_error(env, pc, *reds, ATOM_THROW, val).map(Some);
             }
             ("exit", 1) => {
+                // An exception BIF is a light BIF in OTP: its call charges the
+                // entry reduction, and it never returns (`is_exit_bif`).
+                *reds = reds.saturating_sub(1);
                 let reason =
                     crate::trace_ops::unwind_exception_traces(env, kctx, ATOM_EXIT, env.regs[0]);
                 return raise_beam_error(env, pc, *reds, ATOM_EXIT, reason).map(Some);
@@ -4818,44 +4756,51 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
             ("put", 2) => {
                 // A heavy BIF (`hbif`): no entry reduction.
                 let old = pdict_put(env, env.regs[0], env.regs[1]);
-                return finish_bif_call_return(env, pc, *reds, old, is_tail, kctx);
+                return finish_bif_call_return(env, pc, reds, old, is_tail, kctx);
             }
             ("get", 0) => {
                 *reds = reds.saturating_sub(1);
                 let all = pdict_get_all(env);
-                return finish_bif_call_return(env, pc, *reds, all, is_tail, kctx);
+                return finish_bif_call_return(env, pc, reds, all, is_tail, kctx);
             }
             ("get", 1) => {
                 *reds = reds.saturating_sub(1);
                 let v = pdict_get_one(env, env.regs[0]);
-                return finish_bif_call_return(env, pc, *reds, v, is_tail, kctx);
+                return finish_bif_call_return(env, pc, reds, v, is_tail, kctx);
             }
             ("get_keys", 0) => {
                 *reds = reds.saturating_sub(1);
                 let keys = pdict_get_keys(env, None);
-                return finish_bif_call_return(env, pc, *reds, keys, is_tail, kctx);
+                return finish_bif_call_return(env, pc, reds, keys, is_tail, kctx);
             }
             ("get_keys", 1) => {
                 *reds = reds.saturating_sub(1);
                 let keys = pdict_get_keys(env, Some(env.regs[0]));
-                return finish_bif_call_return(env, pc, *reds, keys, is_tail, kctx);
+                return finish_bif_call_return(env, pc, reds, keys, is_tail, kctx);
             }
             ("erase", 0) => {
                 *reds = reds.saturating_sub(1);
                 let all = pdict_erase_all(env);
-                return finish_bif_call_return(env, pc, *reds, all, is_tail, kctx);
+                return finish_bif_call_return(env, pc, reds, all, is_tail, kctx);
             }
             ("erase", 1) => {
                 // A heavy BIF (`hbif`): no entry reduction.
                 let v = pdict_erase_one(env, env.regs[0]);
-                return finish_bif_call_return(env, pc, *reds, v, is_tail, kctx);
+                return finish_bif_call_return(env, pc, reds, v, is_tail, kctx);
             }
             ("yield", 0) => {
                 // OTP's loader turns a call to `erlang:yield/0` into `i_yield` (`ops.tab`):
                 // it returns `true` and schedules the process out. The `erlang.beam` body
                 // only calls `erlang:yield()` again, so it must never be entered.
                 *reds = 0;
-                return finish_bif_call_return(env, pc, 0, RawWord::atom(ATOM_TRUE), is_tail, kctx);
+                return finish_bif_call_return(
+                    env,
+                    pc,
+                    reds,
+                    RawWord::atom(ATOM_TRUE),
+                    is_tail,
+                    kctx,
+                );
             }
             // Another process's collection is a system task request, which
             // `erlang:garbage_collect/1` in erlang.erl sends and awaits.
@@ -4875,7 +4820,7 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                 return finish_bif_call_return(
                     env,
                     pc,
-                    *reds,
+                    reds,
                     RawWord::atom(ATOM_TRUE),
                     is_tail,
                     kctx,
@@ -4884,49 +4829,49 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
             ("load_nif", 2) => {
                 *reds = reds.saturating_sub(1);
                 return match eval_load_nif(env, pc, *reds, bif_ic.is_some()) {
-                    Ok(val) => finish_bif_call_return(env, pc, *reds, val, is_tail, kctx),
+                    Ok(val) => finish_bif_call_return(env, pc, reds, val, is_tail, kctx),
                     Err(handler_or_out) => handler_or_out.map(Some),
                 };
             }
             ("system_info", 1) => {
                 *reds = reds.saturating_sub(1);
                 return match eval_system_info(env, kctx.as_deref(), pc, *reds) {
-                    Ok(val) => finish_bif_call_return(env, pc, *reds, val, is_tail, kctx),
+                    Ok(val) => finish_bif_call_return(env, pc, reds, val, is_tail, kctx),
                     Err(handler_or_out) => handler_or_out.map(Some),
                 };
             }
             ("statistics", 1) => {
                 *reds = reds.saturating_sub(1);
                 return match eval_statistics(env, kctx.as_deref(), pc, *reds) {
-                    Ok(val) => finish_bif_call_return(env, pc, *reds, val, is_tail, kctx),
+                    Ok(val) => finish_bif_call_return(env, pc, reds, val, is_tail, kctx),
                     Err(handler_or_out) => handler_or_out.map(Some),
                 };
             }
             ("memory", 0 | 1) => {
                 *reds = reds.saturating_sub(1);
                 return match eval_memory(env, kctx.as_deref(), pc, *reds, arity) {
-                    Ok(val) => finish_bif_call_return(env, pc, *reds, val, is_tail, kctx),
+                    Ok(val) => finish_bif_call_return(env, pc, reds, val, is_tail, kctx),
                     Err(handler_or_out) => handler_or_out.map(Some),
                 };
             }
             ("fun_info", 1 | 2) | ("fun_to_list" | "fun_info_mfa", 1) => {
                 *reds = reds.saturating_sub(1);
                 return match eval_fun_info_or_to_list(env, pc, *reds, fname, arity) {
-                    Ok(val) => finish_bif_call_return(env, pc, *reds, val, is_tail, kctx),
+                    Ok(val) => finish_bif_call_return(env, pc, reds, val, is_tail, kctx),
                     Err(handler_or_out) => handler_or_out.map(Some),
                 };
             }
             ("loaded", 0) => {
                 *reds = reds.saturating_sub(1);
                 let val = eval_erlang_loaded(env);
-                return finish_bif_call_return(env, pc, *reds, val, is_tail, kctx);
+                return finish_bif_call_return(env, pc, reds, val, is_tail, kctx);
             }
             ("dt_spread_tag" | "dt_restore_tag", 1) => {
                 *reds = reds.saturating_sub(1);
                 return finish_bif_call_return(
                     env,
                     pc,
-                    *reds,
+                    reds,
                     RawWord::atom(ATOM_TRUE),
                     is_tail,
                     kctx,
@@ -4937,7 +4882,7 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                 return finish_bif_call_return(
                     env,
                     pc,
-                    *reds,
+                    reds,
                     RawWord::atom(ATOM_UNDEFINED),
                     is_tail,
                     kctx,
@@ -4945,7 +4890,7 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
             }
             ("dt_prepend_vm_tag_data" | "dt_append_vm_tag_data", 1) => {
                 *reds = reds.saturating_sub(1);
-                return finish_bif_call_return(env, pc, *reds, env.regs[0], is_tail, kctx);
+                return finish_bif_call_return(env, pc, reds, env.regs[0], is_tail, kctx);
             }
             ("bump_reductions", 1) => {
                 let Some(n) = env.regs[0].as_small().filter(|&v| v >= 0) else {
@@ -4966,7 +4911,7 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                 return finish_bif_call_return(
                     env,
                     pc,
-                    *reds,
+                    reds,
                     RawWord::atom(ATOM_TRUE),
                     is_tail,
                     kctx,
@@ -4975,7 +4920,7 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
             ("get_module_info", 1) | ("get_module_info", 2) => {
                 *reds = reds.saturating_sub(1);
                 return match eval_get_module_info(env, pc, *reds, mod_atom, fun_atom, arity) {
-                    Ok(val) => finish_bif_call_return(env, pc, *reds, val, is_tail, kctx),
+                    Ok(val) => finish_bif_call_return(env, pc, reds, val, is_tail, kctx),
                     Err(handler_or_out) => handler_or_out.map(Some),
                 };
             }
@@ -4983,7 +4928,7 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                 return match eval_load_binary_bif(env, pc, reds) {
                     Ok(val) => {
                         *reds = reds.saturating_sub(1);
-                        finish_bif_call_return(env, pc, *reds, val, is_tail, kctx)
+                        finish_bif_call_return(env, pc, reds, val, is_tail, kctx)
                     }
                     Err(handler_or_out) => handler_or_out.map(Some),
                 };
@@ -4992,7 +4937,7 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                 return match eval_has_prepared_code_on_load_bif(env, pc, *reds) {
                     Ok(val) => {
                         *reds = reds.saturating_sub(1);
-                        finish_bif_call_return(env, pc, *reds, val, is_tail, kctx)
+                        finish_bif_call_return(env, pc, reds, val, is_tail, kctx)
                     }
                     Err(handler_or_out) => handler_or_out.map(Some),
                 };
@@ -5001,7 +4946,7 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                 return match eval_finish_loading_bif(env, pc, reds) {
                     Ok(val) => {
                         *reds = reds.saturating_sub(1);
-                        finish_bif_call_return(env, pc, *reds, val, is_tail, kctx)
+                        finish_bif_call_return(env, pc, reds, val, is_tail, kctx)
                     }
                     Err(handler_or_out) => handler_or_out.map(Some),
                 };
@@ -5021,7 +4966,7 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                 let has_old = env
                     .code_server
                     .is_some_and(|cs| cs.old_id_of(mod_a).is_some());
-                return finish_bif_call_return(env, pc, *reds, bool_word(has_old), is_tail, kctx);
+                return finish_bif_call_return(env, pc, reds, bool_word(has_old), is_tail, kctx);
             }
             // OTP `beam_bif_load.c` `delete_module_1`: the code coordinator decides the
             // outcome and the caller re-executes this call to read it back.
@@ -5082,14 +5027,7 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                         .map(Some);
                     }
                 };
-                return finish_bif_call_return(
-                    env,
-                    pc,
-                    *reds,
-                    RawWord::atom(result),
-                    is_tail,
-                    kctx,
-                );
+                return finish_bif_call_return(env, pc, reds, RawWord::atom(result), is_tail, kctx);
             }
             ("pre_loaded", 0) => {
                 *reds = reds.saturating_sub(1);
@@ -5102,12 +5040,12 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                         list = alloc_cons_gc(env, a, prev);
                     }
                 }
-                return finish_bif_call_return(env, pc, *reds, list, is_tail, kctx);
+                return finish_bif_call_return(env, pc, reds, list, is_tail, kctx);
             }
             ("processes_iterator", 0) => {
                 *reds = reds.saturating_sub(1);
                 let tup = alloc_tuple_gc(env, &[RawWord::small(0), RawWord::nil()]);
-                return finish_bif_call_return(env, pc, *reds, tup, is_tail, kctx);
+                return finish_bif_call_return(env, pc, reds, tup, is_tail, kctx);
             }
             // `beam_bif_load.c` `finish_after_on_load_2`: the code coordinator makes the
             // pending image current (`true`) or discards it, and this call re-executes to
@@ -5176,7 +5114,7 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                 return finish_bif_call_return(
                     env,
                     pc,
-                    *reds,
+                    reds,
                     RawWord::atom(dreamvm_core_word::ATOM_OK),
                     is_tail,
                     kctx,
@@ -5230,8 +5168,7 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                 }
                 ensure_cold_state(env.cold_suspended).hibernated = true;
                 let ok_val = RawWord::atom(dreamvm_core_word::ATOM_OK);
-                let resume_pc = match finish_bif_call_return(env, pc, *reds, ok_val, is_tail, kctx)
-                {
+                let resume_pc = match finish_bif_call_return(env, pc, reds, ok_val, is_tail, kctx) {
                     Ok(Some(npc)) => npc as u32,
                     Ok(None) => (pc + 1) as u32,
                     Err(done) => return Err(done),
@@ -5250,7 +5187,7 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                 if let Some(kres) = kernel {
                     *reds = reds.saturating_sub(1);
                     return match kres {
-                        Ok(val) => finish_bif_call_return(env, pc, *reds, val, is_tail, kctx),
+                        Ok(val) => finish_bif_call_return(env, pc, reds, val, is_tail, kctx),
                         Err(Ok(handler_pc)) => Ok(Some(handler_pc)),
                         Err(Err(turn_out)) => Err(turn_out),
                     };
@@ -5277,14 +5214,14 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                 )
                 .map(Some);
             }
-            return finish_bif_call_return(env, pc, *reds, bool_word(false), is_tail, kctx);
+            return finish_bif_call_return(env, pc, reds, bool_word(false), is_tail, kctx);
         }
         if mname == "records"
             && let Some(rres) = eval_records_bif(env, pc, *reds, fname.as_str(), arity)
         {
             *reds = reds.saturating_sub(1);
             return match rres {
-                Ok(val) => finish_bif_call_return(env, pc, *reds, val, is_tail, kctx),
+                Ok(val) => finish_bif_call_return(env, pc, reds, val, is_tail, kctx),
                 Err(handler_or_out) => handler_or_out.map(Some),
             };
         }
@@ -5295,7 +5232,7 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
         {
             *reds = reds.saturating_sub(1);
             return match res {
-                Ok(val) => finish_bif_call_return(env, pc, *reds, val, is_tail, kctx),
+                Ok(val) => finish_bif_call_return(env, pc, reds, val, is_tail, kctx),
                 Err(handler_or_out) => handler_or_out.map(Some),
             };
         }
@@ -5304,7 +5241,7 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
         {
             *reds = reds.saturating_sub(1);
             return match res {
-                Ok(val) => finish_bif_call_return(env, pc, *reds, val, is_tail, kctx),
+                Ok(val) => finish_bif_call_return(env, pc, reds, val, is_tail, kctx),
                 Err(handler_or_out) => handler_or_out.map(Some),
             };
         }
@@ -5315,7 +5252,7 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
         {
             *reds = reds.saturating_sub(1);
             return match res {
-                Ok(val) => finish_bif_call_return(env, pc, *reds, val, is_tail, kctx),
+                Ok(val) => finish_bif_call_return(env, pc, reds, val, is_tail, kctx),
                 Err(handler_or_out) => handler_or_out.map(Some),
             };
         }
@@ -5332,7 +5269,7 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
         {
             *reds = reds.saturating_sub(1);
             return match is_res {
-                Ok(val) => finish_bif_call_return(env, pc, *reds, val, is_tail, kctx),
+                Ok(val) => finish_bif_call_return(env, pc, reds, val, is_tail, kctx),
                 Err(handler_or_out) => handler_or_out.map(Some),
             };
         }
@@ -5350,7 +5287,7 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
         {
             *reds = reds.saturating_sub(1);
             return match dbg_res {
-                Ok(val) => finish_bif_call_return(env, pc, *reds, val, is_tail, kctx),
+                Ok(val) => finish_bif_call_return(env, pc, reds, val, is_tail, kctx),
                 Err(handler_or_out) => handler_or_out.map(Some),
             };
         }
@@ -5361,7 +5298,7 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
         {
             *reds = reds.saturating_sub(1);
             return match ddll_res {
-                Ok(val) => finish_bif_call_return(env, pc, *reds, val, is_tail, kctx),
+                Ok(val) => finish_bif_call_return(env, pc, reds, val, is_tail, kctx),
                 Err(handler_or_out) => handler_or_out.map(Some),
             };
         }
@@ -5371,7 +5308,7 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                 crate::erl_tracer::try_eval_erl_tracer_bif(env, kc, fname.as_str(), arity)
         {
             *reds = reds.saturating_sub(1);
-            return finish_bif_call_return(env, pc, *reds, val, is_tail, kctx);
+            return finish_bif_call_return(env, pc, reds, val, is_tail, kctx);
         }
         if mname == "erts_literal_area_collector"
             && let Some(kc) = kctx.as_deref_mut()
@@ -5386,7 +5323,7 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
         {
             *reds = reds.saturating_sub(1);
             return match lac_res {
-                Ok(val) => finish_bif_call_return(env, pc, *reds, val, is_tail, kctx),
+                Ok(val) => finish_bif_call_return(env, pc, reds, val, is_tail, kctx),
                 Err(handler_or_out) => handler_or_out.map(Some),
             };
         }
@@ -5397,7 +5334,7 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
         {
             *reds = reds.saturating_sub(1);
             return match nk_res {
-                Ok(val) => finish_bif_call_return(env, pc, *reds, val, is_tail, kctx),
+                Ok(val) => finish_bif_call_return(env, pc, reds, val, is_tail, kctx),
                 Err(handler_or_out) => handler_or_out.map(Some),
             };
         }
@@ -5415,7 +5352,7 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
         {
             *reds = reds.saturating_sub(1);
             return match ad_res {
-                Ok(val) => finish_bif_call_return(env, pc, *reds, val, is_tail, kctx),
+                Ok(val) => finish_bif_call_return(env, pc, reds, val, is_tail, kctx),
                 Err(handler_or_out) => handler_or_out.map(Some),
             };
         }
@@ -5425,7 +5362,7 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
             return match boot_res {
                 Ok(val) => {
                     *reds = reds.saturating_sub(1);
-                    finish_bif_call_return(env, pc, *reds, val, is_tail, kctx)
+                    finish_bif_call_return(env, pc, reds, val, is_tail, kctx)
                 }
                 Err(handler_or_out) => handler_or_out.map(Some),
             };
@@ -5448,7 +5385,7 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                 Ordering::Equal => 0,
                 Ordering::Greater => 1,
             };
-            return finish_bif_call_return(env, pc, *reds, RawWord::small(v), is_tail, kctx);
+            return finish_bif_call_return(env, pc, reds, RawWord::small(v), is_tail, kctx);
         }
         if fname == "erase_persistent_terms" && arity == 0 {
             *reds = reds.saturating_sub(1);
@@ -5460,7 +5397,7 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
             return finish_bif_call_return(
                 env,
                 pc,
-                *reds,
+                reds,
                 RawWord::atom(dreamvm_core_word::ATOM_OK),
                 is_tail,
                 kctx,
@@ -5470,7 +5407,7 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
             return match eval_prepare_loading_bif(env, pc, *reds) {
                 Ok(val) => {
                     *reds = reds.saturating_sub(1);
-                    finish_bif_call_return(env, pc, *reds, val, is_tail, kctx)
+                    finish_bif_call_return(env, pc, reds, val, is_tail, kctx)
                 }
                 Err(handler_or_out) => handler_or_out.map(Some),
             };
@@ -5487,7 +5424,7 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
         {
             *reds = reds.saturating_sub(1);
             return match sres {
-                Ok(val) => finish_bif_call_return(env, pc, *reds, val, is_tail, kctx),
+                Ok(val) => finish_bif_call_return(env, pc, reds, val, is_tail, kctx),
                 Err(handler_or_out) => handler_or_out.map(Some),
             };
         }
@@ -5497,7 +5434,7 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
         {
             *reds = reds.saturating_sub(1);
             return match pres {
-                Ok(val) => finish_bif_call_return(env, pc, *reds, val, is_tail, kctx),
+                Ok(val) => finish_bif_call_return(env, pc, reds, val, is_tail, kctx),
                 Err(handler_or_out) => handler_or_out.map(Some),
             };
         }
@@ -5520,7 +5457,7 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
         if let Some(kres) = trace_res {
             *reds = reds.saturating_sub(1);
             return match kres {
-                Ok(val) => finish_bif_call_return(env, pc, *reds, val, is_tail, kctx),
+                Ok(val) => finish_bif_call_return(env, pc, reds, val, is_tail, kctx),
                 Err(Ok(handler_pc)) => Ok(Some(handler_pc)),
                 Err(Err(turn_out)) => Err(turn_out),
             };
@@ -5547,7 +5484,7 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                         *env.reductions_left = *reds;
                         return Err(TurnOutcome::fault(FAULT_MAX_HEAP_KILLED));
                     }
-                    finish_bif_call_return(env, pc, *reds, val, is_tail, kctx)
+                    finish_bif_call_return(env, pc, reds, val, is_tail, kctx)
                 }
                 Err(CoreBifFailure::Yield(bif)) => {
                     let mfa = (mod_atom, fun_atom, arity);
@@ -5592,7 +5529,7 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                     *env.reductions_left = *reds;
                     return Err(TurnOutcome::fault(FAULT_MAX_HEAP_KILLED));
                 }
-                return finish_bif_call_return(env, pc, *reds, val, is_tail, kctx);
+                return finish_bif_call_return(env, pc, reds, val, is_tail, kctx);
             }
             Err(reason_word) if reason_word != RawWord::atom(ATOM_UNDEF) => {
                 *reds = reds.saturating_sub(1);
@@ -8240,6 +8177,57 @@ fn eval_term_to_binary_with_funs(
     Ok(val)
 }
 
+/// Decodes a fun of a known module generation as that generation's local fun, so
+/// `binary_to_term(term_to_binary(F)) =:= F`, as ERTS resolves the term to the same fun entry.
+struct CodeServerFuns<'a>(&'a CodeServer);
+
+impl dreamvm_core_heap::etf_wire::LocalFunDecoder for CodeServerFuns<'_> {
+    fn local_fun(
+        &self,
+        module: u32,
+        index: u32,
+        arity: u8,
+        uniq: &[u8; 16],
+        _old_uniq: u32,
+        num_free: usize,
+    ) -> Option<(u8, u64)> {
+        self.0
+            .local_fun_closure(module, index, arity, uniq, num_free)
+    }
+}
+
+/// Whether `M:F/A` is an active export entry (loaded code's export, a BIF or
+/// an activated stub), which `safe` decoding requires of an `EXPORT_EXT`
+/// (`erts_active_export_entry`).
+fn active_export(
+    code_server: Option<&dreamvm_core_code::CodeServer>,
+    atoms: &AtomTable,
+    m: u32,
+    f: u32,
+    arity: u32,
+) -> bool {
+    u8::try_from(arity).is_ok_and(|arity| {
+        code_server.is_some_and(|cs| cs.export_entry_active(m, f, arity))
+            || CoreBifRegistry::resolve_atoms(atoms, m, f, arity).is_some()
+    })
+}
+
+/// Finds or makes the export entry a trusted decode of `M:F/A` needs
+/// (`erts_export_get_or_make_stub`); a BIF already has one.
+fn make_export_stub(
+    code_server: Option<&dreamvm_core_code::CodeServer>,
+    atoms: &AtomTable,
+    m: u32,
+    f: u32,
+    arity: u32,
+) {
+    if let (Some(cs), Ok(arity)) = (code_server, u8::try_from(arity))
+        && CoreBifRegistry::resolve_atoms(atoms, m, f, arity).is_none()
+    {
+        cs.make_export_stub(m, f, arity);
+    }
+}
+
 /// `erlang:binary_to_term/1,2`. A binary whose decode could cost more than
 /// [`yielding_b2t::INLINE_DECODE_UNITS`] decodes in slices across the
 /// caller's turns, as OTP's trapping `binary_to_term` does.
@@ -8303,13 +8291,16 @@ fn eval_binary_to_term_core(
             work: Box::new(yielding_b2t::BinaryToTerm::new(
                 prepared,
                 opts.used,
+                opts.safe,
                 nodes,
                 local_vm_id,
+                env.code_server.map(|cs| cs.resources.clone()),
             )),
             args,
             roots: yielding_b2t::BinaryToTerm::roots(),
         })));
     }
+    let local_funs = env.code_server.map(CodeServerFuns);
     let (decoded_res, overflow) = env
         .heap
         .with_heap_mut(|h| {
@@ -8319,7 +8310,25 @@ fn eval_binary_to_term_core(
                 local_id: &local_vm_id,
                 cold_table: env.code_server.map(|cs| &cs.resources),
             };
-            dreamvm_etf::core_wire::decode_prepared_to_heap(&prepared, h, etf_ctx, opts.used)
+            let active_export =
+                |m: u32, f: u32, arity: u32| active_export(env.code_server, atoms, m, f, arity);
+            let make_stub =
+                |m: u32, f: u32, arity: u32| make_export_stub(env.code_server, atoms, m, f, arity);
+            let exports = if opts.safe {
+                dreamvm_core_heap::etf_wire::ExportEntries::Active(&active_export)
+            } else {
+                dreamvm_core_heap::etf_wire::ExportEntries::MakeStub(&make_stub)
+            };
+            dreamvm_etf::core_wire::decode_prepared_to_heap(
+                &prepared,
+                h,
+                etf_ctx,
+                opts.used,
+                Some(exports),
+                local_funs
+                    .as_ref()
+                    .map(|funs| funs as &dyn dreamvm_core_heap::etf_wire::LocalFunDecoder),
+            )
         })
         .ok_or_else(bad_arg)?;
     if let Ok((_, units)) = &decoded_res {
@@ -10967,9 +10976,6 @@ struct PreparedBeamCold {
     /// The image, decoded again only if `finish_loading/1` runs a second time after
     /// the module was handed over.
     bytes: Vec<u8>,
-    /// The module `prepare_loading/2` lowered and the options it was lowered with, until
-    /// `finish_loading/1` installs it.
-    module: std::sync::Mutex<Option<(CodeModule, dreamvm_core_code::beam_loader::LoadOptions)>>,
 }
 
 fn eval_prepare_loading_bif(
@@ -11004,9 +11010,11 @@ fn eval_prepare_loading_bif(
             RawWord::atom(ATOM_BADARG),
         ));
     };
-    let options = cs.load_options();
-    let loaded = match dreamvm_core_code::beam_loader::load_beam_module_with(&bytes, atoms, options)
-    {
+    let loaded = match dreamvm_core_code::beam_loader::load_beam_module_with(
+        &bytes,
+        atoms,
+        cs.load_options(),
+    ) {
         Ok(loaded) => loaded,
         // DREAM keeps the VM up where OTP's loader would `erts_exit`; the code server
         // sees an ordinary load error.
@@ -11035,7 +11043,6 @@ fn eval_prepare_loading_bif(
         consumed: core::sync::atomic::AtomicBool::new(false),
         module: std::sync::Mutex::new(Some(Box::new(loaded))),
         bytes,
-        module: std::sync::Mutex::new(Some((loaded, options))),
     });
     if env.heap.young_top + 2 > env.heap.young.len() {
         gc_turn_roots(env, None, 2);
@@ -11286,42 +11293,21 @@ fn eval_finish_loading_bif(
         return Ok(alloc_tuple_gc(env, &[tag, list_restored]));
     }
 
-    let to_install: Vec<(
-        dreamvm_core_heap::cold_resources::ColdHandleId,
-        u32,
-        &Vec<u8>,
-    )> = entries
-        .iter()
-        .filter_map(|(id, mod_a, _, already_active, bytes)| {
-            bytes
-                .as_ref()
+    let to_install: Vec<(u32, dreamvm_core_code::StagedImage)> = entries
+        .into_iter()
+        .filter_map(|(_, mod_a, _, already_active, image)| {
+            image
                 .filter(|_| !already_active)
-                .map(|b| (*id, *mod_a, b))
+                .map(|image| (mod_a, image))
         })
         .collect();
     let wait_mod = to_install.last().map(|&(mod_a, _)| mod_a);
     let last = to_install.len().checked_sub(1);
-    for (i, &(id, mod_a, bytes)) in to_install.iter().enumerate() {
+    for (i, (mod_a, image)) in to_install.into_iter().enumerate() {
         let caller = (Some(i) == last).then_some(env.self_pid.0);
-        // The module `prepare_loading/2` lowered installs as is; only an image already
-        // handed over (a repeated call) is lowered again from its bytes.
-        let lowered = cs
-            .resources
-            .with_resource::<PreparedBeamCold, _>(id.slot_idx, id.generation, |p| {
-                p.module.lock().unwrap_or_else(|e| e.into_inner()).take()
-            })
-            .flatten();
-        let image = match lowered {
-            Some((module, options)) => dreamvm_core_code::StagedImage::Lowered {
-                module: Box::new(module),
-                options,
-                bytes: bytes.clone(),
-            },
-            None => dreamvm_core_code::StagedImage::Bytes(bytes.clone()),
-        };
         cs.enqueue_finish_loading(mod_a, image, caller);
     }
-    if let Some(&(_, wait_mod, _)) = to_install.last() {
+    if let Some(wait_mod) = wait_mod {
         *env.pc = pc as u32;
         *env.reductions_left = 0;
         *reds = 0;
@@ -12362,11 +12348,11 @@ impl dreamvm_core_heap::term_printer::TermPrinterHost for TurnPrinterHost<'_> {
         flags: u8,
         packed: u64,
     ) -> Option<dreamvm_core_heap::term_printer::LocalFunIdentity> {
-        // A purged generation's lambdas stay readable, so its funs still print.
-        let code = local_fun_code(self.code_server, self.module, flags, packed)?;
-        let lambda = code.lambdas().get((packed >> 32) as usize)?;
+        // A purged generation's fun still prints its entry.
+        let target = local_fun_code(self.code_server, self.module, flags, packed)?;
+        let lambda = target.lambdas().get((packed >> 32) as usize)?;
         Some(dreamvm_core_heap::term_printer::LocalFunIdentity {
-            module_atom: code.module(),
+            module_atom: target.module(),
             old_index: lambda.old_index as i32,
             old_uniq: lambda.old_uniq as i32,
         })

@@ -797,3 +797,60 @@ fn audited_bif_body_costs_match_otp() {
         "audited BIF body cost differences: {wrong:#?}\nDREAM:\n{dream}\nOTP:\n{oracle}"
     );
 }
+
+#[test]
+fn tail_called_bifs_charge_entry_and_return_like_otp() {
+    let Some(otp_root) = otp_root() else {
+        return;
+    };
+    let dir = tempdir("reduction-tail-bif");
+    std::fs::write(
+        dir.join("dream_reduction_model_probe.beam"),
+        dreamvm_test_fixtures::fixture_bytes("dream_reduction_model_probe"),
+    )
+    .expect("write the pinned tail BIF probe");
+    let oracle = run_entry(
+        otp_root.join("bin/erl"),
+        false,
+        &otp_root,
+        &dir,
+        "tail_bif_main",
+    );
+    // `call_ext_only`/`call_ext_last` to a light BIF expand into
+    // `call_light_bif`, then `deallocate` and `return` (jit/x86/ops.tab): the
+    // loop, the callee's ingress, the BIF's entry and the return. A heavy BIF
+    // (`i_call_ext`) pays no entry, an exception BIF never returns, and a
+    // BIF reached through a fun or `apply` is entered with no ingress of its
+    // own but still returns.
+    let expected_rows = [
+        ("tailbif", 4 * N),
+        ("lastbif", 5 * N),
+        ("tailheavy", 3 * N),
+        ("tailerror", 3 * N),
+        ("funtail", 4 * N),
+        ("applytail", 4 * N),
+    ];
+    let tolerance = i64::from(N / 50);
+    let oracle_rows = support::verdicts(&oracle, "->");
+    for (label, expected) in expected_rows {
+        let stock = read_slope(&oracle_rows, label);
+        assert!(
+            (stock - i64::from(expected)).abs() <= tolerance,
+            "pinned OTP tail BIF cost moved for {label}: expected {expected}, got {stock}\n{oracle}"
+        );
+    }
+    let dream = run_entry(support::dream_bin(), true, &otp_root, &dir, "tail_bif_main");
+    let dream_rows = support::verdicts(&dream, "->");
+    let mut wrong = Vec::new();
+    for (label, _) in expected_rows {
+        let stock = read_slope(&oracle_rows, label);
+        let actual = read_slope(&dream_rows, label);
+        if (actual - stock).abs() > tolerance {
+            wrong.push(format!("{label}: OTP {stock}, DREAM {actual}"));
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "tail BIF differences: {wrong:#?}\nDREAM:\n{dream}\nOTP:\n{oracle}"
+    );
+}
