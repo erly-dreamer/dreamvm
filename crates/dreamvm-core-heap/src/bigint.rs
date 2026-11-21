@@ -1472,6 +1472,29 @@ impl OwnedBigInt {
         Self { neg, limbs }
     }
 
+    pub(crate) fn from_i64(v: i64) -> Self {
+        Self::normalized(v < 0, vec![v.unsigned_abs()])
+    }
+
+    pub(crate) fn to_num(&self) -> num_bigint::BigInt {
+        let digits: Vec<u32> = self
+            .limbs
+            .iter()
+            .flat_map(|&l| [l as u32, (l >> 32) as u32])
+            .collect();
+        let sign = if self.neg {
+            num_bigint::Sign::Minus
+        } else {
+            num_bigint::Sign::Plus
+        };
+        num_bigint::BigInt::from_biguint(sign, num_bigint::BigUint::new(digits))
+    }
+
+    pub(crate) fn from_num(n: &num_bigint::BigInt) -> Self {
+        let (sign, limbs) = n.to_u64_digits();
+        Self::normalized(sign == num_bigint::Sign::Minus, limbs)
+    }
+
     pub(crate) fn from_compare_source<'a, S: crate::compare::CompareSource<'a>>(
         src: S,
         w: RawWord,
@@ -1652,47 +1675,6 @@ impl OwnedBigInt {
             return Err(HeapErr::SystemLimit);
         }
         Ok(norm)
-    }
-
-    pub(crate) fn bsl_signed(&self, shift: &Self) -> Result<Self, HeapErr> {
-        if shift.is_zero() || self.is_zero() {
-            return Ok(self.clone());
-        }
-        let out = if shift.neg {
-            shift_right_mag_limbs(self.as_source(), shift.as_source())?
-        } else {
-            shift_left_mag_limbs(self.as_source(), shift.as_source())?
-        };
-        Ok(Self::from_shift_out(out))
-    }
-
-    pub(crate) fn bsr_signed(&self, shift: &Self) -> Result<Self, HeapErr> {
-        if shift.is_zero() || self.is_zero() {
-            return Ok(self.clone());
-        }
-        let out = if shift.neg {
-            shift_left_mag_limbs(self.as_source(), shift.as_source())?
-        } else {
-            shift_right_mag_limbs(self.as_source(), shift.as_source())?
-        };
-        Ok(Self::from_shift_out(out))
-    }
-
-    fn from_shift_out(out: ShiftOut) -> Self {
-        match out {
-            ShiftOut::Immediate(w) => {
-                let v = w.as_small().unwrap_or(0);
-                if v == 0 {
-                    Self::zero()
-                } else {
-                    Self {
-                        neg: v < 0,
-                        limbs: vec![v.unsigned_abs()],
-                    }
-                }
-            }
-            ShiftOut::Limbs(neg, limbs) => Self::normalized(neg, limbs),
-        }
     }
 
     pub(crate) fn to_f64(&self) -> Option<f64> {

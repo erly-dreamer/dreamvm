@@ -1,20 +1,38 @@
 //! The match-specification compiler's checks, as `db_match_set_lint` and
 //! `db_match_compile` in OTP's `erl_db_util.c` run them with an error list.
 //!
-//! The diagnostics are OTP's strings, in OTP's order. The order follows the C
-//! control flow: the checks over the whole spec come first, then each clause is
-//! compiled in turn (head, guards, body) and the first clause with an error stops
-//! the compilation, so only that clause reports. OTP 29 has no call site that
-//! raises a warning; every diagnostic is an error.
+//! The checks read the spec where it sits in the process heap. The diagnostics
+//! are OTP's strings, in OTP's order. The order follows the C control flow: the
+//! checks over the whole spec come first, then each clause is compiled in turn
+//! (head, guards, body) and the first clause with an error stops the
+//! compilation, so only that clause reports. OTP 29 has no call site that raises
+//! a warning; every diagnostic is an error.
 
-use super::term::{Term, is_otp_small, print_limited};
-use num_traits::Signed;
+use std::collections::BTreeSet;
+
+use dreamvm_core_word::{
+    AtomTable, HDR_FLATMAP, HDR_HAMT_NODE, HDR_SUBTAG_MASK, RawWord, TAG_BOXED, TAG_CONS,
+    TAG_TUPLE,
+};
+
+use super::print::{list_items, print_term, tuple_elems};
+use crate::ets_full::TermSource;
+use crate::flatmap::alloc_flatmap_pairs_raw;
+use crate::hamt::map_put_raw;
+use crate::region::HeapMut;
 
 /// `DMC_ERR_STR_LEN - 1`: the longest message the formatter keeps.
 const MAX_MESSAGE: usize = 99;
 
 /// Initial size of the variable table (`DMC_DEFAULT_SIZE`).
 const DEFAULT_VARIABLES: u32 = 25;
+
+/// Deepest nesting the compiler accepts. OTP's limit is the C stack `dmc_expr`
+/// may use; past this one the spec is refused with `system_limit`.
+const MAX_DEPTH: usize = 4096;
+
+/// Largest map OTP keeps as a flatmap (`MAP_SMALL_MAP_LIMIT`).
+const FLATMAP_LIMIT: usize = 32;
 
 /// Which match-spec dialect a spec is compiled for. `erlang:match_spec_test/3`
 /// compiles a trace spec as a call-trace spec with trace operations allowed.
@@ -24,26 +42,6 @@ pub enum Dialect {
     Table,
     /// Call tracing: the head is matched against an argument list.
     Trace,
-}
-
-/// One clause of a spec that passed the checks.
-#[derive(Clone, Debug)]
-pub struct Clause {
-    /// For [`Dialect::Trace`] the argument list as a tuple (or a lone variable or `_`).
-    pub head: Term,
-    pub guard: Term,
-    pub body: Term,
-    /// The argument list ended in `'_'`: it matches any arity from the tuple's up.
-    pub prefix: bool,
-}
-
-/// A spec that lints clean, ready to run. Variables are renumbered as OTP does when
-/// a head uses a number the initial variable table cannot hold.
-#[derive(Clone, Debug)]
-pub struct Program {
-    pub clauses: Vec<Clause>,
-    /// After a renumbering, the original number of each variable, by its new one.
-    pub renumbered: Option<Vec<u32>>,
 }
 
 /// The trace special forms a trace event's spec may use: the `DCOMP_CALL_TRACE`
@@ -74,6 +72,248 @@ impl Permissions {
     };
 }
 
+/// Why a spec does not compile.
+#[derive(Debug, PartialEq, Eq)]
+pub enum LintError {
+    /// OTP's error messages, in OTP's order.
+    Diagnostics(Vec<Vec<u8>>),
+    /// The spec nests deeper than the compiler goes.
+    SystemLimit,
+}
+
+/// `db_match_set_lint`: runs OTP's compile-time checks on the spec at `spec`.
+/// Returns the spec to compile: `spec` itself or, when OTP's compiler renumbers
+/// the variables, the renumbered copy, which is allocated in `heap`.
+///
+/// # Errors
+/// [`LintError::Diagnostics`] when a check fails, [`LintError::SystemLimit`] when
+/// the spec nests too deep.
+pub fn lint(
+    heap: &mut HeapMut<'_>,
+    atoms: &AtomTable,
+    spec: RawWord,
+    dialect: Dialect,
+    permissions: Permissions,
+) -> Result<RawWord, LintError> {
+    if nests_deeper_than(&*heap, spec, MAX_DEPTH) {
+        return Err(LintError::SystemLimit);
+    }
+    let mut spec = spec;
+    let mut translation: Option<Vec<u32>> = None;
+    loop {
+        let mut linter = Linter {
+            heap: &*heap,
+            atoms,
+            dialect,
+            permissions,
+            size: translation
+                .as_ref()
+                .map_or(DEFAULT_VARIABLES, |t| u32::try_from(t.len()).unwrap_or(u32::MAX)),
+            translation: translation.as_deref(),
+            bound: Vec::new(),
+            is_guard: false,
+            diagnostics: Vec::new(),
+        };
+        match linter.run(spec) {
+            Run::Clean => return Ok(spec),
+            Run::Failed => return Err(LintError::Diagnostics(linter.diagnostics)),
+            Run::Renumber => {
+                // `match_compact`: number the variables used anywhere in the spec
+                // 0, 1, 2, ... in increasing order of their numbers, and compile
+                // the renamed spec from the start.
+                let mut used = BTreeSet::new();
+                collect_variables(&*heap, atoms, spec, &mut used);
+                let sorted: Vec<u32> = used.into_iter().collect();
+                spec = rename_variables(heap, atoms, spec, &sorted)
+                    .map_err(|()| LintError::SystemLimit)?;
+                translation = Some(sorted);
+            }
+        }
+    }
+}
+
+/// `db_is_variable`: `$` followed by `0`, or by a number with no leading zero.
+/// The value is accumulated in a C `int`, so it wraps and can come out negative,
+/// which is "not a variable".
+#[must_use]
+pub fn variable_number(name: &str) -> Option<u32> {
+    let digits = name.strip_prefix('$')?;
+    let bytes = digits.as_bytes();
+    let first = *bytes.first()?;
+    if first == b'0' {
+        return (bytes.len() == 1).then_some(0);
+    }
+    if !first.is_ascii_digit() {
+        return None;
+    }
+    let mut n: i32 = 0;
+    for &b in bytes {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        n = n.wrapping_mul(10).wrapping_add(i32::from(b - b'0'));
+    }
+    u32::try_from(n).ok()
+}
+
+/// The variable number of the atom `w`, if it is a variable.
+pub(crate) fn variable_of(atoms: &AtomTable, w: RawWord) -> Option<u32> {
+    let name = atoms.resolve(w.as_atom()?)?;
+    variable_number(&name)
+}
+
+/// Whether `n` is an Erlang small integer in OTP (60-bit) terms.
+pub(crate) fn is_otp_small(n: i64) -> bool {
+    (-(1_i64 << 59)..(1_i64 << 59)).contains(&n)
+}
+
+/// What the checks see of a term.
+enum Shape {
+    Nil,
+    Atom,
+    /// An integer; the value when OTP holds it as a small.
+    Int(Option<i64>),
+    Tuple(Vec<RawWord>),
+    /// A non-empty list: its elements and whatever ends it.
+    List(Vec<RawWord>, RawWord),
+    Map(Vec<(RawWord, RawWord)>),
+    Other,
+}
+
+fn shape(heap: &HeapMut<'_>, w: RawWord) -> Shape {
+    if w.is_nil() {
+        return Shape::Nil;
+    }
+    if w.as_atom().is_some() {
+        return Shape::Atom;
+    }
+    if let Some(n) = w.as_small() {
+        return Shape::Int(is_otp_small(n).then_some(n));
+    }
+    if crate::bigint::is_integer_in_heap(heap, w) {
+        return Shape::Int(None);
+    }
+    match heap.ptr_tag(w) {
+        Some(TAG_CONS) => {
+            let (items, tail) = list_items(heap, w);
+            Shape::List(items, tail)
+        }
+        _ if w.0 == RawWord::EMPTY_TUPLE.0 => Shape::Tuple(Vec::new()),
+        Some(TAG_TUPLE) => Shape::Tuple(tuple_elems(heap, w).unwrap_or_default()),
+        Some(TAG_BOXED) if is_map(heap, w) => {
+            Shape::Map(crate::etf_wire::collect_map_pairs_iter(heap, w).unwrap_or_default())
+        }
+        _ => Shape::Other,
+    }
+}
+
+fn is_map(heap: &HeapMut<'_>, w: RawWord) -> bool {
+    heap.object_tail(w, TAG_BOXED)
+        .and_then(|t| t.first())
+        .is_some_and(|h| matches!(h.0 & HDR_SUBTAG_MASK, HDR_FLATMAP | HDR_HAMT_NODE))
+}
+
+/// Whether `w` nests deeper than `limit`: each element of a tuple, list or map
+/// sits one level below its container.
+fn nests_deeper_than(heap: &HeapMut<'_>, w: RawWord, limit: usize) -> bool {
+    let mut pending = vec![(w, 0_usize)];
+    while let Some((w, depth)) = pending.pop() {
+        if depth > limit {
+            return true;
+        }
+        match shape(heap, w) {
+            Shape::List(items, tail) => {
+                pending.extend(items.into_iter().map(|e| (e, depth + 1)));
+                pending.push((tail, depth + 1));
+            }
+            Shape::Tuple(elems) => pending.extend(elems.into_iter().map(|e| (e, depth + 1))),
+            Shape::Map(pairs) => {
+                for (k, v) in pairs {
+                    pending.push((k, depth + 1));
+                    pending.push((v, depth + 1));
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn collect_variables(heap: &HeapMut<'_>, atoms: &AtomTable, w: RawWord, used: &mut BTreeSet<u32>) {
+    let mut pending = vec![w];
+    while let Some(w) = pending.pop() {
+        match shape(heap, w) {
+            Shape::Atom => used.extend(variable_of(atoms, w)),
+            Shape::List(items, tail) => {
+                pending.extend(items);
+                pending.push(tail);
+            }
+            Shape::Tuple(elems) => pending.extend(elems),
+            Shape::Map(pairs) => pairs.into_iter().for_each(|(k, v)| pending.extend([k, v])),
+            _ => {}
+        }
+    }
+}
+
+/// A copy of `w` with each variable renamed to its index in `sorted`, as
+/// `match_compact` renames the whole spec, constants included. A part with no
+/// variable in it is shared, not copied.
+fn rename_variables(
+    heap: &mut HeapMut<'_>,
+    atoms: &AtomTable,
+    w: RawWord,
+    sorted: &[u32],
+) -> Result<RawWord, ()> {
+    Ok(match shape(heap, w) {
+        Shape::Atom => match variable_of(atoms, w).and_then(|n| sorted.binary_search(&n).ok()) {
+            Some(index) => RawWord::atom(atoms.intern(&format!("${index}"))),
+            None => w,
+        },
+        Shape::Tuple(elems) if !elems.is_empty() => {
+            let renamed = elems
+                .iter()
+                .map(|&e| rename_variables(heap, atoms, e, sorted))
+                .collect::<Result<Vec<_>, _>>()?;
+            if renamed == elems { w } else { heap.alloc_tuple(&renamed) }
+        }
+        Shape::List(items, tail) => {
+            let mut list = rename_variables(heap, atoms, tail, sorted)?;
+            let mut changed = list != tail;
+            let mut renamed = Vec::with_capacity(items.len());
+            for &item in &items {
+                let r = rename_variables(heap, atoms, item, sorted)?;
+                changed |= r != item;
+                renamed.push(r);
+            }
+            if !changed {
+                return Ok(w);
+            }
+            for &item in renamed.iter().rev() {
+                list = heap.alloc_cons(item, list);
+            }
+            list
+        }
+        Shape::Map(pairs) => {
+            let mut renamed = Vec::with_capacity(pairs.len());
+            for &(k, v) in &pairs {
+                renamed.push((
+                    rename_variables(heap, atoms, k, sorted)?,
+                    rename_variables(heap, atoms, v, sorted)?,
+                ));
+            }
+            if renamed == pairs {
+                return Ok(w);
+            }
+            let mut map = alloc_flatmap_pairs_raw(heap, &[]).map_err(|_| ())?;
+            for (k, v) in renamed {
+                map = map_put_raw(heap, map, k, v).map_err(|_| ())?;
+            }
+            map
+        }
+        _ => w,
+    })
+}
+
 /// Which compile flags a trace special form needs (`check_trace`'s `need_cflags`).
 #[derive(Clone, Copy)]
 enum Need {
@@ -82,38 +322,20 @@ enum Need {
     CallTrace,
 }
 
-/// Lints `spec` as `erlang:match_spec_test/3` does: a trace spec may use every
-/// form. `Ok` holds the clauses to run; `Err` holds the error messages.
-pub fn lint(spec: &Term, dialect: Dialect) -> Result<Program, Vec<Vec<u8>>> {
-    lint_with(spec, dialect, Permissions::CALL)
+/// A clause's head as the compiler walks it.
+enum Head {
+    /// A trace clause's argument list, as the elements of a tuple.
+    Arguments(Vec<RawWord>),
+    Term(RawWord),
 }
 
-/// Lints `spec` for a trace event that allows only `permissions`.
-pub fn lint_with(
-    spec: &Term,
-    dialect: Dialect,
-    permissions: Permissions,
-) -> Result<Program, Vec<Vec<u8>>> {
-    let mut linter = Linter::new(dialect, permissions);
-    let Some(clauses) = linter.split(spec) else {
-        return Err(linter.diagnostics);
-    };
-    linter.compile(clauses)
+struct Clause {
+    head: Head,
+    guard: RawWord,
+    body: RawWord,
 }
 
-struct Linter {
-    dialect: Dialect,
-    permissions: Permissions,
-    /// `heap->size`: variable numbers at or above it make the compiler renumber.
-    size: u32,
-    /// `var_trans`: the original number of each renumbered variable.
-    translation: Option<Vec<u32>>,
-    bound: Vec<bool>,
-    is_guard: bool,
-    diagnostics: Vec<Vec<u8>>,
-}
-
-enum ClauseCheck {
+enum Run {
     Clean,
     /// A variable number the table cannot hold: renumber and start over.
     Renumber,
@@ -127,17 +349,35 @@ enum HeadWalk {
     Abort,
 }
 
-impl Linter {
-    fn new(dialect: Dialect, permissions: Permissions) -> Self {
-        Self {
-            dialect,
-            permissions,
-            size: DEFAULT_VARIABLES,
-            translation: None,
-            bound: Vec::new(),
-            is_guard: false,
-            diagnostics: Vec::new(),
-        }
+struct Linter<'h, 'b, 'a> {
+    heap: &'h HeapMut<'b>,
+    atoms: &'a AtomTable,
+    dialect: Dialect,
+    permissions: Permissions,
+    /// `heap->size`: variable numbers at or above it make the compiler renumber.
+    size: u32,
+    /// `var_trans`: the original number of each renumbered variable.
+    translation: Option<&'a [u32]>,
+    bound: Vec<bool>,
+    is_guard: bool,
+    diagnostics: Vec<Vec<u8>>,
+}
+
+impl Linter<'_, '_, '_> {
+    fn shape(&self, w: RawWord) -> Shape {
+        shape(self.heap, w)
+    }
+
+    fn atom_name(&self, w: RawWord) -> Option<String> {
+        self.atoms.resolve(w.as_atom()?)
+    }
+
+    fn is_atom(&self, w: RawWord, name: &str) -> bool {
+        self.atom_name(w).is_some_and(|n| n == name)
+    }
+
+    fn variable(&self, w: RawWord) -> Option<u32> {
+        variable_of(self.atoms, w)
     }
 
     fn error(&mut self, text: &str) {
@@ -145,139 +385,111 @@ impl Linter {
     }
 
     /// An error whose text holds a printed term: `before`, `term`, `after`.
-    fn term_error(&mut self, before: &str, term: &Term, after: &str) {
+    fn term_error(&mut self, before: &str, term: RawWord, after: &str) {
         let mut text = before.as_bytes().to_vec();
-        text.extend(print_limited(term, MAX_MESSAGE));
+        text.extend(print_term(self.heap, self.atoms, term, MAX_MESSAGE));
         text.extend_from_slice(after.as_bytes());
         text.truncate(MAX_MESSAGE);
         self.diagnostics.push(text);
     }
 
+    fn run(&mut self, spec: RawWord) -> Run {
+        let Some(clauses) = self.split(spec) else {
+            return Run::Failed;
+        };
+        for clause in &clauses {
+            match self.clause(clause) {
+                Run::Clean => {}
+                other => return other,
+            }
+        }
+        Run::Clean
+    }
+
     /// `db_match_set_lint` up to the compiler: the checks on the spec's shape.
-    fn split(&mut self, spec: &Term) -> Option<Vec<Clause>> {
-        let Term::List(items, tail) = spec else {
+    fn split(&mut self, spec: RawWord) -> Option<Vec<Clause>> {
+        let Shape::List(items, tail) = self.shape(spec) else {
             self.error("Match programs are not in a list.");
             return None;
         };
-        if !matches!(**tail, Term::Nil) {
+        if !tail.is_nil() {
             self.error("Match programs are not in a proper list.");
             return None;
         }
         let mut clauses = Vec::with_capacity(items.len());
         for item in items {
-            let Some([head, guard, body]) =
-                item.as_tuple().and_then(|t| <&[Term; 3]>::try_from(t).ok())
-            else {
+            let Shape::Tuple(parts) = self.shape(item) else {
                 self.error("Match program part is not a tuple of arity 3.");
                 return None;
             };
-            let (head, prefix) =
-                if self.dialect == Dialect::Trace && matches!(head, Term::List(..) | Term::Nil) {
-                    let (items, tail) = match head {
-                        Term::List(items, tail) => (items.clone(), &**tail),
-                        _ => (Vec::new(), head),
-                    };
-                    let prefix = tail.is_atom("_");
-                    if !prefix && !matches!(tail, Term::Nil) {
+            let [head, guard, body] = parts[..] else {
+                self.error("Match program part is not a tuple of arity 3.");
+                return None;
+            };
+            let head = match (self.dialect, self.shape(head)) {
+                (Dialect::Trace, Shape::Nil) => Head::Arguments(Vec::new()),
+                (Dialect::Trace, Shape::List(args, tail)) => {
+                    if !tail.is_nil() && !self.is_atom(tail, "_") {
                         self.term_error("Match expression part ", head, " is not a proper list.");
                         return None;
                     }
-                    (Term::Tuple(items), prefix)
-                } else {
-                    (head.clone(), false)
-                };
-            clauses.push(Clause {
-                head,
-                guard: guard.clone(),
-                body: body.clone(),
-                prefix,
-            });
+                    Head::Arguments(args)
+                }
+                _ => Head::Term(head),
+            };
+            clauses.push(Clause { head, guard, body });
         }
         Some(clauses)
     }
 
-    /// `db_match_compile`.
-    fn compile(&mut self, mut clauses: Vec<Clause>) -> Result<Program, Vec<Vec<u8>>> {
-        let mut index = 0;
-        while index < clauses.len() {
-            match self.clause(&clauses[index]) {
-                ClauseCheck::Clean => index += 1,
-                ClauseCheck::Failed => return Err(std::mem::take(&mut self.diagnostics)),
-                ClauseCheck::Renumber => {
-                    self.renumber(&mut clauses);
-                    index = 0;
-                }
-            }
-        }
-        Ok(Program {
-            clauses,
-            renumbered: self.translation.take(),
-        })
-    }
-
-    fn clause(&mut self, clause: &Clause) -> ClauseCheck {
+    /// One clause of `db_match_compile`.
+    fn clause(&mut self, clause: &Clause) -> Run {
         self.bound = vec![false; self.size as usize];
-        match self.head(&clause.head) {
+        let walk = match &clause.head {
+            Head::Arguments(args) => self.head_elements(args),
+            Head::Term(head) => self.head(*head),
+        };
+        match walk {
             HeadWalk::Done => {}
-            HeadWalk::Abort => return ClauseCheck::Failed,
-            HeadWalk::Renumber => return ClauseCheck::Renumber,
+            HeadWalk::Abort => return Run::Failed,
+            HeadWalk::Renumber => return Run::Renumber,
         }
         if self.dialect == Dialect::Trace
-            && !matches!(clause.head, Term::Tuple(_))
-            && clause.head.variable().is_none()
-            && !clause.head.is_atom("_")
+            && let Head::Term(head) = clause.head
+            && self.variable(head).is_none()
+            && !self.is_atom(head, "_")
         {
             self.error("Match head is invalid in this context.");
-            return ClauseCheck::Failed;
+            return Run::Failed;
         }
         self.is_guard = true;
-        self.guard_list(&clause.guard);
+        self.guard_list(clause.guard);
         self.is_guard = false;
-        if self.dialect == Dialect::Table && !clause.body.is_cons() {
+        if self.dialect == Dialect::Table && !matches!(self.shape(clause.body), Shape::List(..)) {
             self.error("Body clause does not return anything.");
-            return ClauseCheck::Failed;
+            return Run::Failed;
         }
-        self.guard_list(&clause.body);
+        self.guard_list(clause.body);
         if self.diagnostics.is_empty() {
-            ClauseCheck::Clean
+            Run::Clean
         } else {
-            ClauseCheck::Failed
+            Run::Failed
         }
-    }
-
-    /// `match_compact`: numbers the variables used anywhere in the spec 0, 1, 2, ...
-    /// in increasing order of their original numbers, and remembers the originals.
-    fn renumber(&mut self, clauses: &mut [Clause]) {
-        let mut used = std::collections::BTreeSet::new();
-        for c in clauses.iter() {
-            for t in [&c.head, &c.guard, &c.body] {
-                collect_variables(t, &mut used);
-            }
-        }
-        let translation: Vec<u32> = used.into_iter().collect();
-        for c in clauses.iter_mut() {
-            for t in [&mut c.head, &mut c.guard, &mut c.body] {
-                rename_variables(t, &translation);
-            }
-        }
-        self.size = u32::try_from(translation.len()).unwrap_or(u32::MAX);
-        self.translation = Some(translation);
     }
 
     /// Visits a head the way `db_match_compile` does: a term's own elements first,
     /// its nested structures afterwards.
-    fn head(&mut self, head: &Term) -> HeadWalk {
-        let mut pending: Vec<&Term> = Vec::new();
-        let mut t = head;
-        loop {
-            match t {
-                Term::Map(pairs) => {
+    fn head(&mut self, head: RawWord) -> HeadWalk {
+        let mut pending = vec![head];
+        while let Some(t) = pending.pop() {
+            match self.shape(t) {
+                Shape::Map(pairs) => {
                     for (key, value) in pairs {
-                        if key.variable().is_some() {
+                        if self.variable(key).is_some() {
                             self.error("Variable found in map key.");
                             return HeadWalk::Abort;
                         }
-                        if key.is_atom("_") {
+                        if self.is_atom(key, "_") {
                             self.error("Underscore found in map key.");
                             return HeadWalk::Abort;
                         }
@@ -286,40 +498,55 @@ impl Linter {
                         }
                     }
                 }
-                Term::Tuple(elems) => {
+                Shape::Tuple(elems) => {
                     for e in elems {
                         if let Some(stop) = self.one_term(e, &mut pending) {
                             return stop;
                         }
                     }
                 }
-                Term::List(items, tail) => {
+                Shape::List(items, tail) => {
                     for item in items {
                         if let Some(stop) = self.one_term(item, &mut pending) {
                             return stop;
                         }
                     }
-                    t = &**tail;
-                    continue;
+                    if let Some(stop) = self.one_term(tail, &mut pending) {
+                        return stop;
+                    }
                 }
-                other => {
-                    if let Some(stop) = self.one_term(other, &mut pending) {
+                _ => {
+                    if let Some(stop) = self.one_term(t, &mut pending) {
                         return stop;
                     }
                 }
             }
-            match pending.pop() {
-                Some(next) => t = next,
-                None => return HeadWalk::Done,
+        }
+        HeadWalk::Done
+    }
+
+    /// A trace head: the argument patterns, as the elements of one tuple.
+    fn head_elements(&mut self, args: &[RawWord]) -> HeadWalk {
+        let mut pending = Vec::new();
+        for &e in args {
+            if let Some(stop) = self.one_term(e, &mut pending) {
+                return stop;
             }
         }
+        while let Some(next) = pending.pop() {
+            match self.head(next) {
+                HeadWalk::Done => {}
+                stop => return stop,
+            }
+        }
+        HeadWalk::Done
     }
 
     /// `dmc_one_term`.
-    fn one_term<'t>(&mut self, term: &'t Term, pending: &mut Vec<&'t Term>) -> Option<HeadWalk> {
-        match term {
-            Term::Atom(_) => {
-                if let Some(n) = term.variable() {
+    fn one_term(&mut self, term: RawWord, pending: &mut Vec<RawWord>) -> Option<HeadWalk> {
+        match self.shape(term) {
+            Shape::Atom => {
+                if let Some(n) = self.variable(term) {
                     if n >= self.size {
                         return Some(HeadWalk::Renumber);
                     }
@@ -330,51 +557,57 @@ impl Linter {
                     self.bound[n] = true;
                 }
             }
-            Term::List(..) | Term::Tuple(_) | Term::Map(_) => pending.push(term),
+            Shape::List(..) | Shape::Tuple(_) | Shape::Map(_) => pending.push(term),
             _ => {}
         }
         None
     }
 
     /// `compile_guard_expr`: a guard or body list.
-    fn guard_list(&mut self, list: &Term) {
-        if matches!(list, Term::Nil) {
-            return;
-        }
-        let Term::List(items, tail) = list else {
-            self.error("Match expression is not a list.");
-            return;
-        };
-        for item in items {
-            self.expr(item);
-        }
-        if !matches!(**tail, Term::Nil) {
-            self.error("Match expression is not a proper list.");
+    fn guard_list(&mut self, list: RawWord) {
+        match self.shape(list) {
+            Shape::Nil => {}
+            Shape::List(items, tail) => {
+                for item in items {
+                    self.expr(item);
+                }
+                if !tail.is_nil() {
+                    self.error("Match expression is not a proper list.");
+                }
+            }
+            _ => self.error("Match expression is not a list."),
         }
     }
 
     /// `dmc_expr`.
-    fn expr(&mut self, t: &Term) {
-        match t {
-            Term::List(items, tail) => {
+    fn expr(&mut self, t: RawWord) {
+        match self.shape(t) {
+            Shape::List(items, tail) => {
                 for item in items {
                     self.expr(item);
                 }
                 self.expr(tail);
             }
-            Term::Map(pairs) => self.map(pairs),
-            Term::Tuple(elems) => match elems.as_slice() {
-                [Term::Tuple(inner)] => self.array(inner),
-                [Term::Atom(_), ..] if elems[0].variable().is_none() => self.function(t, elems),
+            Shape::Map(pairs) => self.map(&pairs),
+            Shape::Tuple(elems) => match elems.as_slice() {
+                [inner] if matches!(self.shape(*inner), Shape::Tuple(_)) => {
+                    let Shape::Tuple(inner) = self.shape(*inner) else {
+                        unreachable!()
+                    };
+                    self.array(&inner);
+                }
+                [first, ..] if first.as_atom().is_some() && self.variable(*first).is_none() => {
+                    self.function(t, &elems);
+                }
                 _ => self.term_error(
                     "",
                     t,
                     " is neither a function call, nor a tuple (tuples are written {{ ... }}).",
                 ),
             },
-            Term::Atom(_) => {
-                if let Some(n) = t.variable() {
-                    self.variable(n);
+            Shape::Atom => {
+                if let Some(n) = self.variable(t) {
+                    self.check_bound(n);
                 }
             }
             _ => {}
@@ -382,24 +615,24 @@ impl Linter {
     }
 
     /// `dmc_array`: elements are compiled last to first.
-    fn array(&mut self, elems: &[Term]) {
-        for e in elems.iter().rev() {
+    fn array(&mut self, elems: &[RawWord]) {
+        for &e in elems.iter().rev() {
             self.expr(e);
         }
     }
 
     /// `dmc_map`: a flatmap compiles its values and then its keys, each last to
     /// first; a hash map compiles its pairs last to first, each key before its value.
-    fn map(&mut self, pairs: &[(Term, Term)]) {
-        if pairs.len() <= super::term::FLATMAP_LIMIT {
-            for (_, value) in pairs.iter().rev() {
+    fn map(&mut self, pairs: &[(RawWord, RawWord)]) {
+        if pairs.len() <= FLATMAP_LIMIT {
+            for &(_, value) in pairs.iter().rev() {
                 self.expr(value);
             }
-            for (key, _) in pairs.iter().rev() {
+            for &(key, _) in pairs.iter().rev() {
                 self.expr(key);
             }
         } else {
-            for (key, value) in pairs.iter().rev() {
+            for &(key, value) in pairs.iter().rev() {
                 self.expr(key);
                 self.expr(value);
             }
@@ -407,12 +640,11 @@ impl Linter {
     }
 
     /// `dmc_variable`.
-    fn variable(&mut self, n: u32) {
+    fn check_bound(&mut self, n: u32) {
         let bound = self.bound.get(n as usize).copied().unwrap_or(false);
         if !bound {
             let shown = self
                 .translation
-                .as_ref()
                 .and_then(|t| t.get(n as usize))
                 .copied()
                 .unwrap_or(n);
@@ -420,7 +652,7 @@ impl Linter {
         }
     }
 
-    /// `check_trace`: whether a trace-only special form may be used here. `guard_ok`
+/// `check_trace`: whether a trace-only special form may be used here. `guard_ok`
     /// says whether it is allowed in a guard.
     fn trace_form(&mut self, name: &str, guard_ok: bool, need: Need) -> bool {
         if self.dialect != Dialect::Trace {
@@ -447,9 +679,9 @@ impl Linter {
     }
 
     /// `dmc_fun`: a special form or a call of a guard BIF.
-    fn function(&mut self, t: &Term, elems: &[Term]) {
+    fn function(&mut self, t: RawWord, elems: &[RawWord]) {
         let arity = elems.len();
-        let Some(name) = elems[0].as_atom() else {
+        let Some(name) = self.atom_name(elems[0]) else {
             return;
         };
         let wrong_count = |this: &mut Self, what: &str, qualifier: &str| {
@@ -459,7 +691,7 @@ impl Linter {
                 ".",
             );
         };
-        match name {
+        match name.as_str() {
             "const" => {
                 if arity != 2 {
                     wrong_count(self, "const", "more than one argument");
@@ -489,7 +721,7 @@ impl Linter {
                         ".",
                     );
                 } else {
-                    for e in &elems[1..] {
+                    for &e in &elems[1..] {
                         self.expr(e);
                     }
                 }
@@ -505,18 +737,18 @@ impl Linter {
                 } else {
                     Need::Nothing
                 };
-                if !self.trace_form(name, false, need) {
+                if !self.trace_form(&name, false, need) {
                     return;
                 }
                 if arity != 2 {
-                    wrong_count(self, name, "wrong number of arguments");
+                    wrong_count(self, &name, "wrong number of arguments");
                 } else {
-                    self.expr(&elems[1]);
+                    self.expr(elems[1]);
                 }
             }
             "return_trace" | "exception_trace" => {
-                if self.trace_form(name, false, Need::Nothing) && arity != 1 {
-                    wrong_count(self, name, "arguments");
+                if self.trace_form(&name, false, Need::Nothing) && arity != 1 {
+                    wrong_count(self, &name, "arguments");
                 }
             }
             "is_seq_trace" => {
@@ -530,8 +762,8 @@ impl Linter {
                 } else {
                     Need::TraceOps
                 };
-                if self.trace_form(name, false, need) && arity != 1 {
-                    wrong_count(self, name, "arguments");
+                if self.trace_form(&name, false, need) && arity != 1 {
+                    wrong_count(self, &name, "arguments");
                 }
             }
             "set_seq_token" => {
@@ -545,13 +777,13 @@ impl Linter {
                 }
             }
             "enable_trace" | "disable_trace" => {
-                if !self.trace_form(name, false, Need::TraceOps) {
+                if !self.trace_form(&name, false, Need::TraceOps) {
                     return;
                 }
                 if matches!(arity, 2 | 3) {
                     self.array(&elems[1..]);
                 } else {
-                    wrong_count(self, name, "wrong number of arguments");
+                    wrong_count(self, &name, "wrong number of arguments");
                 }
             }
             "trace" => {
@@ -570,9 +802,9 @@ impl Linter {
                 }
                 match arity {
                     1 => {}
-                    2 => match &elems[1] {
-                        Term::Int(n) if is_otp_small(n) => {
-                            if n.is_negative() {
+                    2 => match self.shape(elems[1]) {
+                        Shape::Int(Some(n)) => {
+                            if n < 0 {
                                 self.error(
                                     "Special form 'current_stacktrace' called with negative integer argument.",
                                 );
@@ -585,12 +817,12 @@ impl Linter {
                     _ => wrong_count(self, "current_stacktrace", "wrong number of arguments"),
                 }
             }
-            _ => self.guard_bif(name, elems),
+            _ => self.guard_bif(&name, elems),
         }
     }
 
     /// The tail of `dmc_fun`: look the function up in the guard BIF table.
-    fn guard_bif(&mut self, name: &str, elems: &[Term]) {
+    fn guard_bif(&mut self, name: &str, elems: &[RawWord]) {
         let arity = elems.len() - 1;
         // With a fake-destructive compile `set_tcw` is the table's `set_tcw_fake`.
         let lookup = if name == "set_tcw" {
@@ -599,13 +831,13 @@ impl Linter {
             name
         };
         let Some(bif) = super::bif::lookup(lookup, arity) else {
-            self.term_error("Function ", &elems[0], &format!("/{arity} does_not_exist."));
+            self.term_error("Function ", elems[0], &format!("/{arity} does_not_exist."));
             return;
         };
         if !bif.allowed(self.dialect, self.is_guard) {
             self.term_error(
                 "Function ",
-                &elems[0],
+                elems[0],
                 &format!("/{arity} cannot be called in this context."),
             );
             return;
@@ -614,42 +846,3 @@ impl Linter {
     }
 }
 
-fn collect_variables(t: &Term, used: &mut std::collections::BTreeSet<u32>) {
-    match t {
-        Term::Atom(_) => used.extend(t.variable()),
-        Term::Tuple(es) => es.iter().for_each(|e| collect_variables(e, used)),
-        Term::List(items, tail) => {
-            items.iter().for_each(|e| collect_variables(e, used));
-            collect_variables(tail, used);
-        }
-        Term::Map(pairs) => pairs.iter().for_each(|(k, v)| {
-            collect_variables(k, used);
-            collect_variables(v, used);
-        }),
-        _ => {}
-    }
-}
-
-/// Renames each variable to its index in `sorted`, as `match_compact` does to the
-/// whole spec, constants included.
-pub fn rename_variables(t: &mut Term, sorted: &[u32]) {
-    match t {
-        Term::Atom(_) => {
-            if let Some(n) = t.variable()
-                && let Ok(index) = sorted.binary_search(&n)
-            {
-                *t = Term::atom(&format!("${index}"));
-            }
-        }
-        Term::Tuple(es) => es.iter_mut().for_each(|e| rename_variables(e, sorted)),
-        Term::List(items, tail) => {
-            items.iter_mut().for_each(|e| rename_variables(e, sorted));
-            rename_variables(tail, sorted);
-        }
-        Term::Map(pairs) => pairs.iter_mut().for_each(|(k, v)| {
-            rename_variables(k, sorted);
-            rename_variables(v, sorted);
-        }),
-        _ => {}
-    }
-}

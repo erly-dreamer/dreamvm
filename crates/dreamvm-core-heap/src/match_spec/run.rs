@@ -1,0 +1,1178 @@
+//! Running a compiled spec: the semantics of `db_prog_match` in OTP's
+//! `erl_db_util.c`.
+//!
+//! A clause runs in three steps. The head is matched against the subject (an
+//! ETS object, or a trace event's argument list) without copying it. Guards run
+//! next: a guard that is not `true`, or whose function call fails, makes the
+//! clause fail. The body runs last, where a failing function call yields the
+//! atom `'EXIT'` for that call and evaluation goes on.
+//!
+//! Values the code builds live in a scratch area addressed as `SPACE_YOUNG`;
+//! the subject and the program's constants keep their own spaces, so a value
+//! can point into any of the three. The rare map and `binary_part/2,3` values
+//! are built with the heap's own builders in a private heap and copied into the
+//! scratch area.
+
+use std::cmp::Ordering;
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use dreamvm_core_word::{
+    ATOM_FALSE, ATOM_TRUE, ATOM_UNDEFINED, AtomTable, HDR_CLOSURE, HDR_COLD_HANDLE,
+    HDR_EXTERNAL_ID, HDR_FLATMAP, HDR_FLOAT, HDR_HAMT_NODE, HDR_HEAP_BIN, HDR_LOCAL_REF,
+    HDR_NATIVE_REC, HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK, HDR_TUPLE, HeaderWord, RawWord,
+    SPACE_DETACHED, SPACE_LITERAL, SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_MASK, TAG_TUPLE,
+};
+use num_bigint::BigInt;
+use num_traits::{FromPrimitive, Signed, ToPrimitive, Zero};
+
+use super::compile::{Bif, Clause, Expr, Form, Pat, Program};
+use super::lint::{Dialect, is_otp_small};
+use super::print::{list_items, print_term, tuple_elems};
+use super::{Host, SeqToken};
+use crate::bigint::OwnedBigInt;
+use crate::compare::{collect_map_pairs, extract_bitstring};
+use crate::ets_full::{
+    CmpSrc, DetachedRow, EtsBinVec, EtsWordVec, TermSource, copy_heap_to_slab_iter,
+    copy_term_source_to_heap, map_lookup_exact, term_cmp_cross, term_eq_exact_cross,
+};
+use crate::origin_alloc::OriginAlloc;
+use crate::region::{HeapErr, HeapMut, RegionOwner, TrackedBinBox, alloc_tracked_bin_box};
+
+/// How much a spec may change the process it runs in.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Mode {
+    /// `erlang:match_spec_test/3`: OTP's `DCOMP_FAKE_DESTRUCTIVE` compile.
+    Test,
+    /// A spec run for ETS or a real trace event.
+    Live,
+}
+
+/// Why a run stopped before a clause finished.
+#[derive(Debug)]
+pub(crate) enum Stop {
+    /// A guard failed.
+    Fail,
+    /// The spec does something DREAM cannot do here.
+    Unsupported(&'static str),
+}
+
+/// Why a function call did not produce a value.
+enum Bad {
+    Error,
+    Unsupported(&'static str),
+}
+
+type Eval = Result<RawWord, Stop>;
+type Call = Result<RawWord, Bad>;
+
+/// Where a run's built values live.
+pub(crate) struct Scratch {
+    words: EtsWordVec,
+    bins: EtsBinVec,
+    memo: HashMap<u64, RawWord>,
+}
+
+impl Scratch {
+    pub(crate) fn new() -> Self {
+        Self {
+            words: Vec::new_in(OriginAlloc::new()),
+            bins: Vec::new_in(OriginAlloc::new()),
+            memo: HashMap::new(),
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.words.clear();
+        self.bins.clear();
+        self.memo.clear();
+    }
+
+    fn cons(&mut self, h: RawWord, t: RawWord) -> RawWord {
+        let idx = self.words.len();
+        self.words.push(h);
+        self.words.push(t);
+        RawWord::direct(TAG_CONS, SPACE_YOUNG, idx)
+    }
+
+    fn tuple(&mut self, elems: &[RawWord]) -> RawWord {
+        if elems.is_empty() {
+            return RawWord::EMPTY_TUPLE;
+        }
+        let idx = self.words.len();
+        self.words.push(RawWord::tuple_header(elems.len()));
+        self.words.extend_from_slice(elems);
+        RawWord::direct(TAG_TUPLE, SPACE_YOUNG, idx)
+    }
+
+    fn float(&mut self, f: f64) -> RawWord {
+        let idx = self.words.len();
+        self.words.push(RawWord::float_header());
+        self.words.push(RawWord(f.to_bits()));
+        RawWord::direct(TAG_BOXED, SPACE_YOUNG, idx)
+    }
+
+    fn int(&mut self, n: &OwnedBigInt) -> RawWord {
+        n.alloc_in_words(&mut self.words, SPACE_YOUNG)
+    }
+}
+
+/// The three spaces a run reads: the subject, the constants and the scratch area.
+#[derive(Clone, Copy)]
+pub(crate) struct EvalSource<'a> {
+    pub(crate) row: &'a DetachedRow,
+    pub(crate) consts: &'a DetachedRow,
+    pub(crate) scratch: &'a Scratch,
+}
+
+impl<'a> EvalSource<'a> {
+    fn bins(self, word: RawWord) -> Option<&'a EtsBinVec> {
+        match word.ptr_space() {
+            SPACE_DETACHED => Some(&self.row.shared_bins),
+            SPACE_LITERAL => Some(&self.consts.shared_bins),
+            SPACE_YOUNG => Some(&self.scratch.bins),
+            _ => None,
+        }
+    }
+}
+
+impl<'a> TermSource<'a> for EvalSource<'a> {
+    #[inline(always)]
+    fn ptr_tag(self, w: RawWord) -> Option<u64> {
+        let t = w.0 & TAG_MASK;
+        matches!(t, TAG_CONS | TAG_TUPLE | TAG_BOXED).then_some(t)
+    }
+
+    #[inline(always)]
+    fn object_tail(self, raw: RawWord, expected_ptr_tag: u64) -> Option<&'a [RawWord]> {
+        if (raw.0 & TAG_MASK) != expected_ptr_tag {
+            return None;
+        }
+        let idx = raw.ptr_index();
+        match raw.ptr_space() {
+            SPACE_DETACHED => self.row.words.get(idx..),
+            SPACE_LITERAL => self.consts.words.get(idx..),
+            SPACE_YOUNG => self.scratch.words.get(idx..),
+            _ => None,
+        }
+    }
+
+    #[inline(always)]
+    fn refc_slice(self, word: RawWord, bin_id: u32, byte_len: usize) -> Option<&'a [u8]> {
+        self.bins(word)?.get(bin_id as usize)?.get(..byte_len)
+    }
+
+    fn refc_arc_or_copy(
+        self,
+        word: RawWord,
+        bin_id: u32,
+        byte_len: usize,
+    ) -> Option<Arc<TrackedBinBox>> {
+        let arc = self.bins(word)?.get(bin_id as usize)?;
+        if byte_len == arc.len() {
+            Some(Arc::clone(arc))
+        } else {
+            Some(Arc::new(alloc_tracked_bin_box(arc.get(..byte_len)?)))
+        }
+    }
+}
+
+/// What a clause that matched produced.
+pub(crate) struct Matched {
+    /// The table body's last value; for a trace spec, `true` or the last
+    /// `{message, X}` value.
+    pub value: RawWord,
+    pub return_trace: bool,
+    pub exception_trace: bool,
+    /// The last `{silent, Bool}` of a live run.
+    pub silent: Option<bool>,
+}
+
+/// One run of `program` over `subject`, the root of `row`.
+pub(crate) struct Run<'r> {
+    pub program: &'r Program,
+    pub dialect: Dialect,
+    pub mode: Mode,
+    pub row: &'r DetachedRow,
+    pub atoms: Option<&'r AtomTable>,
+    pub host: &'r dyn Host,
+    /// The calling process's sequential trace token, its label in `scratch`.
+    pub seq_token: Option<SeqToken>,
+}
+
+impl Run<'_> {
+    /// Runs the clauses in order; `None` when none matched. Values the run
+    /// builds are added to `scratch`, which the caller clears between runs.
+    pub(crate) fn first_match(
+        &self,
+        bindings: &mut Vec<RawWord>,
+        scratch: &mut Scratch,
+    ) -> Result<Option<Matched>, Stop> {
+        bindings.resize(self.program.slots, RawWord::NON_VALUE);
+        for clause in &self.program.clauses {
+            bindings.fill(RawWord::NON_VALUE);
+            if !match_pattern(
+                &clause.head,
+                self.row.root,
+                self.row,
+                &self.program.consts,
+                bindings,
+            ) {
+                continue;
+            }
+            let mut state = State {
+                run: self,
+                bindings,
+                scratch,
+                catch: false,
+                ret: RawWord::atom(ATOM_TRUE),
+                return_trace: false,
+                exception_trace: false,
+                silent: None,
+            };
+            if state.clause(clause)? {
+                return Ok(Some(Matched {
+                    value: state.ret,
+                    return_trace: state.return_trace,
+                    exception_trace: state.exception_trace,
+                    silent: state.silent,
+                }));
+            }
+        }
+        Ok(None)
+    }
+}
+
+struct State<'s, 'r> {
+    run: &'s Run<'r>,
+    bindings: &'s [RawWord],
+    scratch: &'s mut Scratch,
+    /// In a body, a failing call yields `'EXIT'` instead of failing the clause.
+    catch: bool,
+    /// What `matchReturn` last stored: the body's value, or a `message` term.
+    ret: RawWord,
+    return_trace: bool,
+    exception_trace: bool,
+    silent: Option<bool>,
+}
+
+fn boolean(b: bool) -> RawWord {
+    RawWord::atom(if b { ATOM_TRUE } else { ATOM_FALSE })
+}
+
+fn as_bool(w: RawWord) -> Option<bool> {
+    if w == RawWord::atom(ATOM_TRUE) {
+        Some(true)
+    } else if w == RawWord::atom(ATOM_FALSE) {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// `'EXIT'`, OTP's `FAIL_TERM`.
+fn exit_atom() -> RawWord {
+    RawWord::atom(dreamvm_core_word::ATOM_EXIT_UPPER)
+}
+
+impl State<'_, '_> {
+    fn src(&self) -> EvalSource<'_> {
+        EvalSource {
+            row: self.run.row,
+            consts: &self.run.program.consts,
+            scratch: self.scratch,
+        }
+    }
+
+    /// Guards and body of a clause whose head matched. `Ok(false)`: a guard failed.
+    fn clause(&mut self, clause: &Clause) -> Result<bool, Stop> {
+        for guard in &clause.guards {
+            match self.eval(guard) {
+                Ok(v) if v == RawWord::atom(ATOM_TRUE) => {}
+                Ok(_) | Err(Stop::Fail) => return Ok(false),
+                Err(unsupported) => return Err(unsupported),
+            }
+        }
+        self.catch = true;
+        for (i, expr) in clause.body.iter().enumerate() {
+            let value = self.eval(expr)?;
+            if self.run.dialect == Dialect::Table && i + 1 == clause.body.len() {
+                self.ret = value;
+            }
+        }
+        Ok(true)
+    }
+
+    /// What a failing function call stands for here.
+    fn failed(&self) -> Eval {
+        if self.catch {
+            Ok(exit_atom())
+        } else {
+            Err(Stop::Fail)
+        }
+    }
+
+    fn settle(&self, call: Call) -> Eval {
+        match call {
+            Ok(v) => Ok(v),
+            Err(Bad::Error) => self.failed(),
+            Err(Bad::Unsupported(what)) => Err(Stop::Unsupported(what)),
+        }
+    }
+
+    /// Evaluates `exprs` last to first, as the compiled code does, and returns
+    /// the values in their own order.
+    fn eval_reversed(&mut self, exprs: &[Expr]) -> Result<Vec<RawWord>, Stop> {
+        let mut values = vec![RawWord::nil(); exprs.len()];
+        for (slot, e) in values.iter_mut().zip(exprs).rev() {
+            *slot = self.eval(e)?;
+        }
+        Ok(values)
+    }
+
+    fn eval(&mut self, expr: &Expr) -> Eval {
+        match expr {
+            Expr::Var(slot) => match self.bindings.get(*slot as usize) {
+                Some(&w) if !w.is_non_value() => Ok(w),
+                _ => self.failed(),
+            },
+            Expr::WholeRow => Ok(self.run.row.root),
+            Expr::AllBindings => {
+                let mut list = RawWord::nil();
+                for &w in self.bindings.iter().rev() {
+                    if !w.is_non_value() {
+                        list = self.scratch.cons(w, list);
+                    }
+                }
+                Ok(list)
+            }
+            Expr::Const(w) => Ok(*w),
+            Expr::Tuple(elems) => {
+                let values = self.eval_reversed(elems)?;
+                Ok(self.scratch.tuple(&values))
+            }
+            Expr::Cons(h, t) => {
+                let head = self.eval(h)?;
+                let tail = self.eval(t)?;
+                Ok(self.scratch.cons(head, tail))
+            }
+            Expr::Map { flat, pairs } => self.map(*flat, pairs),
+            Expr::And(args) | Expr::Or(args) => {
+                let is_and = matches!(expr, Expr::And(_));
+                let values = self.eval_reversed(args)?;
+                let mut result = is_and;
+                for v in values {
+                    match as_bool(v) {
+                        Some(true) if !is_and => result = true,
+                        Some(false) if is_and => result = false,
+                        Some(_) => {}
+                        None => return self.failed(),
+                    }
+                }
+                Ok(boolean(result))
+            }
+            Expr::AndAlso(args) | Expr::OrElse(args) => {
+                let short_circuit = matches!(expr, Expr::OrElse(_));
+                let Some((last, init)) = args.split_last() else {
+                    return self.failed();
+                };
+                for e in init {
+                    let v = self.eval(e)?;
+                    match as_bool(v) {
+                        Some(b) if b == short_circuit => return Ok(v),
+                        Some(_) => {}
+                        None => return self.failed(),
+                    }
+                }
+                self.eval(last)
+            }
+            Expr::Call(bif, args) => {
+                let values = self.eval_reversed(args)?;
+                let result = self.bif(*bif, &values);
+                self.settle(result)
+            }
+            Expr::Form(form, args) => self.form(*form, args),
+        }
+    }
+
+    /// A map from evaluated keys and values; a later pair replaces an earlier one
+    /// with the same key.
+    fn map(&mut self, flat: bool, pairs: &[(Expr, Expr)]) -> Eval {
+        let mut keys = vec![RawWord::nil(); pairs.len()];
+        let mut values = vec![RawWord::nil(); pairs.len()];
+        if flat {
+            for (slot, (_, v)) in values.iter_mut().zip(pairs).rev() {
+                *slot = self.eval(v)?;
+            }
+            for (slot, (k, _)) in keys.iter_mut().zip(pairs).rev() {
+                *slot = self.eval(k)?;
+            }
+        } else {
+            for (i, (k, v)) in pairs.iter().enumerate().rev() {
+                keys[i] = self.eval(k)?;
+                values[i] = self.eval(v)?;
+            }
+        }
+        let operands: Vec<RawWord> = keys.into_iter().chain(values).collect();
+        let n = pairs.len();
+        self.build(&operands, |heap, ops| {
+            let mut map = crate::flatmap::alloc_flatmap_pairs_raw(heap, &[])?;
+            for i in 0..n {
+                map = crate::hamt::map_put_raw(heap, map, ops[i], ops[n + i])?;
+            }
+            Ok(map)
+        })
+        .map_err(|_| Stop::Unsupported("a map too large to build"))
+    }
+
+    /// Builds a value from `operands` with the heap's builders, in a private heap,
+    /// and copies it into the scratch area.
+    fn build(
+        &mut self,
+        operands: &[RawWord],
+        f: impl FnOnce(&mut HeapMut<'_>, &[RawWord]) -> Result<RawWord, HeapErr>,
+    ) -> Result<RawWord, HeapErr> {
+        let mut heap = RegionOwner::with_capacity(1024, 0);
+        let row = self.run.row;
+        let consts = &self.run.program.consts;
+        let scratch = &mut *self.scratch;
+        let (result, _) = heap
+            .with_heap_mut(|h| {
+                let copied: Vec<RawWord> = {
+                    let src = EvalSource {
+                        row,
+                        consts,
+                        scratch: &*scratch,
+                    };
+                    operands
+                        .iter()
+                        .map(|&w| copy_term_source_to_heap(src, w, h))
+                        .collect()
+                };
+                let built = f(h, &copied)?;
+                copy_heap_to_slab_iter(
+                    h,
+                    built,
+                    SPACE_YOUNG,
+                    &mut scratch.words,
+                    &mut scratch.bins,
+                    &mut scratch.memo,
+                )
+            })
+            .ok_or(HeapErr::SystemLimit)?;
+        result
+    }
+
+    fn order(&self, a: RawWord, b: RawWord) -> Ordering {
+        let src = self.src();
+        match self.run.atoms {
+            Some(tbl) => tbl.with_read_slice(|slice| {
+                let res = |id: u32| slice.get(id as usize).map(String::as_str).unwrap_or("");
+                term_cmp_cross(src, a, src, b, false, Some(&res))
+            }),
+            None => term_cmp_cross(src, a, src, b, false, None),
+        }
+    }
+
+    fn exact_eq(&self, a: RawWord, b: RawWord) -> bool {
+        let src = self.src();
+        term_eq_exact_cross(src, a, src, b)
+    }
+
+    // --- Special forms -------------------------------------------------------
+
+    fn form(&mut self, form: Form, args: &[Expr]) -> Eval {
+        let live = self.run.mode == Mode::Live;
+        match form {
+            Form::SelfPid => Ok(self.run.host.self_pid()),
+            Form::Message => {
+                let v = self.eval(&args[0])?;
+                self.ret = v;
+                Ok(boolean(true))
+            }
+            Form::ReturnTrace => {
+                self.return_trace = true;
+                Ok(boolean(true))
+            }
+            Form::ExceptionTrace => {
+                self.exception_trace = true;
+                Ok(boolean(true))
+            }
+            Form::IsSeqTrace => Ok(boolean(self.run.seq_token.is_some())),
+            Form::GetSeqToken => match self.run.seq_token {
+                None => Ok(RawWord::nil()),
+                Some(_) => Err(Stop::Unsupported("{get_seq_token} with an active token")),
+            },
+            Form::SetSeqToken => {
+                let values = self.eval_reversed(args)?;
+                if live {
+                    return Err(Stop::Unsupported("{set_seq_token, _, _} in a trace event"));
+                }
+                let info = self.seq_trace_fake(values[0]);
+                self.settle(info)
+            }
+            Form::Display => {
+                let v = self.eval(&args[0])?;
+                if let Some(atoms) = self.run.atoms {
+                    let mut text = print_term(self.src(), atoms, v, 100_000);
+                    text.push(b'\n');
+                    self.run.host.display(&text);
+                }
+                Ok(boolean(true))
+            }
+            Form::Silent => {
+                let v = self.eval(&args[0])?;
+                if live && let Some(on) = as_bool(v) {
+                    self.silent = Some(on);
+                }
+                Ok(boolean(true))
+            }
+            Form::Caller => Ok(match self.run.host.caller() {
+                Some((module, function, arity)) => self.scratch.tuple(&[
+                    RawWord::atom(module),
+                    RawWord::atom(function),
+                    RawWord::small(i64::from(arity)),
+                ]),
+                None => RawWord::atom(ATOM_UNDEFINED),
+            }),
+            Form::CallerLine => match self.run.host.caller() {
+                None => Ok(RawWord::atom(ATOM_UNDEFINED)),
+                Some(_) => Err(Stop::Unsupported("{caller_line}")),
+            },
+            Form::ProcessDump => Err(Stop::Unsupported("{process_dump}")),
+            Form::CurrentStacktrace => Err(Stop::Unsupported("{current_stacktrace}")),
+            // `matchEnableTrace` and friends: an unknown flag is `FAIL_TERM`, the
+            // atom `'EXIT'`, before any process is looked up or changed.
+            Form::EnableTrace | Form::DisableTrace => {
+                let values = self.eval_reversed(args)?;
+                let flag = values
+                    .last()
+                    .and_then(|w| w.as_atom())
+                    .and_then(|id| self.run.atoms?.resolve(id));
+                if flag.is_some_and(|f| TRACE_FLAGS.contains(&f.as_str())) {
+                    Err(Stop::Unsupported("changing trace flags from a match spec"))
+                } else {
+                    Ok(exit_atom())
+                }
+            }
+            Form::Trace => Err(Stop::Unsupported("changing trace flags from a match spec")),
+        }
+    }
+
+    /// `{set_seq_token, Item, _}` under `DCOMP_FAKE_DESTRUCTIVE`: `seq_trace_fake`
+    /// returns `erl_seq_trace_info(Item)` whole. It means to unwrap the `{Item, Value}`
+    /// pair, but compares the tuple's header word with 2, which never holds.
+    fn seq_trace_fake(&mut self, item: RawWord) -> Call {
+        let name = item
+            .as_atom()
+            .and_then(|id| self.run.atoms?.resolve(id))
+            .ok_or(Bad::Error)?;
+        const FLAGS: [&str; 6] = [
+            "send",
+            "receive",
+            "print",
+            "timestamp",
+            "monotonic_timestamp",
+            "strict_monotonic_timestamp",
+        ];
+        let value = match &self.run.seq_token {
+            None => match name.as_str() {
+                "spawn" => boolean(false),
+                n if FLAGS.contains(&n) => boolean(false),
+                "label" | "serial" => return Ok(RawWord::nil()),
+                _ => return Err(Bad::Error),
+            },
+            Some(token) => match name.as_str() {
+                n if FLAGS.contains(&n) => boolean(token.flags.contains(&n)),
+                "label" => token.label,
+                "serial" => {
+                    let (last, serial) = (token.last_count, token.serial);
+                    let last = self.scratch.int(&OwnedBigInt::from_i64(last));
+                    let serial = self.scratch.int(&OwnedBigInt::from_i64(serial));
+                    self.scratch.tuple(&[last, serial])
+                }
+                _ => return Err(Bad::Error),
+            },
+        };
+        Ok(self.scratch.tuple(&[item, value]))
+    }
+
+    // --- Guard BIFs ----------------------------------------------------------
+
+    fn int(&self, w: RawWord) -> Option<OwnedBigInt> {
+        OwnedBigInt::from_compare_source(CmpSrc(self.src()), w)
+    }
+
+    fn float_of(&self, w: RawWord) -> Option<f64> {
+        let tail = self.src().object_tail(w, TAG_BOXED)?;
+        ((tail.first()?.0 & HDR_SUBTAG_MASK) == HDR_FLOAT).then(|| f64::from_bits(tail[1].0))
+    }
+
+    /// A number as a float, for the float arithmetic.
+    fn as_float(&self, w: RawWord) -> Result<f64, Bad> {
+        if let Some(f) = self.float_of(w) {
+            return Ok(f);
+        }
+        self.int(w)
+            .and_then(|n| n.to_f64())
+            .filter(|f| f.is_finite())
+            .ok_or(Bad::Error)
+    }
+
+    fn finite(&mut self, f: f64) -> Call {
+        if f.is_finite() {
+            Ok(self.scratch.float(f))
+        } else {
+            Err(Bad::Error)
+        }
+    }
+
+    fn header(&self, w: RawWord) -> Option<u64> {
+        Some(self.src().object_tail(w, TAG_BOXED)?.first()?.0)
+    }
+
+    /// The kind of an identifier: a pid, port or reference, local or not.
+    fn id_kind(&self, w: RawWord) -> Option<IdKind> {
+        if w.as_pid().is_some() {
+            return Some(IdKind::Pid);
+        }
+        if w.as_port().is_some() {
+            return Some(IdKind::Port);
+        }
+        let hdr = self.header(w)?;
+        match hdr & HDR_SUBTAG_MASK {
+            HDR_LOCAL_REF | HDR_COLD_HANDLE => Some(IdKind::Ref),
+            HDR_EXTERNAL_ID => match HeaderWord(hdr).flags() & 0b11 {
+                crate::etf_wire::EXT_KIND_PID => Some(IdKind::Pid),
+                crate::etf_wire::EXT_KIND_PORT => Some(IdKind::Port),
+                _ => Some(IdKind::Ref),
+            },
+            _ => None,
+        }
+    }
+
+    /// `node/1`: this node, or the node of an identifier that is not local.
+    fn node_of(&self, w: RawWord) -> Call {
+        self.id_kind(w).ok_or(Bad::Error)?;
+        let node = self
+            .header(w)
+            .filter(|hdr| hdr & HDR_SUBTAG_MASK == HDR_EXTERNAL_ID)
+            .and_then(|hdr| {
+                let payload = RawWord::header_payload(hdr) as u64;
+                let slot = if HeaderWord(hdr).flags() & 0b11 == crate::etf_wire::EXT_KIND_REF {
+                    payload & crate::etf_wire::EXT_REF_NODE_SLOT_MASK
+                } else {
+                    payload
+                };
+                self.run.host.remote_node(slot as u32)
+            })
+            .unwrap_or_else(|| self.run.host.node());
+        Ok(RawWord::atom(node))
+    }
+
+    fn tuple_elems(&self, w: RawWord) -> Option<Vec<RawWord>> {
+        if w.0 == RawWord::EMPTY_TUPLE.0 {
+            return Some(Vec::new());
+        }
+        let tail = self.src().object_tail(w, TAG_TUPLE)?;
+        ((tail.first()?.0 & HDR_SUBTAG_MASK) == HDR_TUPLE).then(|| tuple_elems(self.src(), w))?
+    }
+
+    fn is_map(&self, w: RawWord) -> bool {
+        self.header(w)
+            .is_some_and(|h| matches!(h & HDR_SUBTAG_MASK, HDR_FLATMAP | HDR_HAMT_NODE))
+    }
+
+    /// The length of a bitstring, in bits.
+    fn bit_len(&self, w: RawWord) -> Option<usize> {
+        let hdr = self.header(w)?;
+        if !matches!(hdr & HDR_SUBTAG_MASK, HDR_HEAP_BIN | HDR_REFC_BIN | HDR_SUB_BIN) {
+            return None;
+        }
+        Some(extract_bitstring(CmpSrc(self.src()), w)?.bit_len)
+    }
+
+    fn bif(&mut self, bif: Bif, args: &[RawWord]) -> Call {
+        let x = args.first().copied().unwrap_or(RawWord::nil());
+        let y = args.get(1).copied().unwrap_or(RawWord::nil());
+        match bif {
+            Bif::IsAtom => Ok(boolean(x.as_atom().is_some())),
+            Bif::IsFloat => Ok(boolean(self.float_of(x).is_some())),
+            Bif::IsInteger => Ok(boolean(self.int(x).is_some())),
+            Bif::IsIntegerRange => {
+                let (Some(lo), Some(hi)) = (self.int(y), self.int(args[2])) else {
+                    return Err(Bad::Error);
+                };
+                Ok(boolean(self.int(x).is_some_and(|n| {
+                    lo.cmp_val(&n) != Ordering::Greater && n.cmp_val(&hi) != Ordering::Greater
+                })))
+            }
+            Bif::IsList => Ok(boolean(x.is_nil() || self.src().ptr_tag(x) == Some(TAG_CONS))),
+            Bif::IsNumber => Ok(boolean(self.int(x).is_some() || self.float_of(x).is_some())),
+            Bif::IsPid => Ok(boolean(self.id_kind(x) == Some(IdKind::Pid))),
+            Bif::IsPort => Ok(boolean(self.id_kind(x) == Some(IdKind::Port))),
+            Bif::IsReference => Ok(boolean(self.id_kind(x) == Some(IdKind::Ref))),
+            Bif::IsTuple => Ok(boolean(self.tuple_elems(x).is_some())),
+            Bif::IsMap => Ok(boolean(self.is_map(x))),
+            Bif::IsBinary => Ok(boolean(self.bit_len(x).is_some_and(|b| b % 8 == 0))),
+            Bif::IsBitstring => Ok(boolean(self.bit_len(x).is_some())),
+            Bif::IsBoolean => Ok(boolean(as_bool(x).is_some())),
+            Bif::IsFunction => Ok(boolean(self.is_fun(x))),
+            Bif::IsFunctionArity => {
+                if !self.int(y).is_some_and(|n| !n.neg) {
+                    return Err(Bad::Error);
+                }
+                // A fun's arity is not readable here; only a test that cannot succeed is exact.
+                if self.is_fun(x) {
+                    Err(Bad::Unsupported("is_function/2 on a fun"))
+                } else {
+                    Ok(boolean(false))
+                }
+            }
+            Bif::IsRecord => self.is_record(x, y, args[2]),
+            Bif::Abs => {
+                if let Some(n) = self.int(x) {
+                    let abs = OwnedBigInt::normalized(false, n.limbs);
+                    return Ok(self.scratch.int(&abs));
+                }
+                let f = self.float_of(x).ok_or(Bad::Error)?;
+                Ok(self.scratch.float(if f <= 0.0 { f.abs() } else { f }))
+            }
+            Bif::Element => {
+                let elems = self.tuple_elems(y).ok_or(Bad::Error)?;
+                let index = x.as_small().ok_or(Bad::Error)?;
+                usize::try_from(index)
+                    .ok()
+                    .filter(|i| (1..=elems.len()).contains(i))
+                    .map(|i| elems[i - 1])
+                    .ok_or(Bad::Error)
+            }
+            Bif::Hd | Bif::Tl => {
+                let cell = self
+                    .src()
+                    .object_tail(x, TAG_CONS)
+                    .and_then(|c| c.get(..2))
+                    .ok_or(Bad::Error)?;
+                Ok(if bif == Bif::Hd { cell[0] } else { cell[1] })
+            }
+            Bif::Length => {
+                let (items, tail) = list_items(self.src(), x);
+                if tail.is_nil() {
+                    Ok(RawWord::small(items.len() as i64))
+                } else {
+                    Err(Bad::Error)
+                }
+            }
+            Bif::Max => Ok(if self.order(x, y) == Ordering::Less { y } else { x }),
+            Bif::Min => Ok(if self.order(x, y) == Ordering::Greater { y } else { x }),
+            Bif::Node => Ok(RawWord::atom(self.run.host.node())),
+            Bif::NodeOf => self.node_of(x),
+            Bif::Round | Bif::Trunc | Bif::Floor | Bif::Ceil => {
+                if self.int(x).is_some() {
+                    return Ok(x);
+                }
+                let f = self.float_of(x).ok_or(Bad::Error)?;
+                let rounded = match bif {
+                    Bif::Round => f.round(),
+                    Bif::Trunc => f.trunc(),
+                    Bif::Floor => f.floor(),
+                    _ => f.ceil(),
+                };
+                let n = BigInt::from_f64(rounded).ok_or(Bad::Error)?;
+                Ok(self.scratch.int(&OwnedBigInt::from_num(&n)))
+            }
+            Bif::Float => {
+                if self.float_of(x).is_some() {
+                    return Ok(x);
+                }
+                let n = self.int(x).ok_or(Bad::Error)?;
+                let f = n.to_f64().filter(|f| f.is_finite()).ok_or(Bad::Error)?;
+                Ok(self.scratch.float(f))
+            }
+            Bif::Size | Bif::TupleSize => {
+                if let Some(elems) = self.tuple_elems(x) {
+                    return Ok(RawWord::small(elems.len() as i64));
+                }
+                // Whole bytes only, unlike `byte_size/1`.
+                match self.bit_len(x) {
+                    Some(bits) if bif == Bif::Size => Ok(RawWord::small((bits / 8) as i64)),
+                    _ => Err(Bad::Error),
+                }
+            }
+            Bif::ByteSize => self
+                .bit_len(x)
+                .map(|bits| RawWord::small(bits.div_ceil(8) as i64))
+                .ok_or(Bad::Error),
+            Bif::BitSize => self
+                .bit_len(x)
+                .map(|bits| RawWord::small(bits as i64))
+                .ok_or(Bad::Error),
+            Bif::MapSize => {
+                if !self.is_map(x) {
+                    return Err(Bad::Error);
+                }
+                Ok(RawWord::small(collect_map_pairs(CmpSrc(self.src()), x).len() as i64))
+            }
+            Bif::MapGet => {
+                if !self.is_map(y) {
+                    return Err(Bad::Error);
+                }
+                let src = self.src();
+                map_lookup_exact(src, y, src, x).ok_or(Bad::Error)
+            }
+            Bif::IsMapKey => {
+                if !self.is_map(y) {
+                    return Err(Bad::Error);
+                }
+                let src = self.src();
+                Ok(boolean(map_lookup_exact(src, y, src, x).is_some()))
+            }
+            Bif::BinaryPart => {
+                let (start, len) = if args.len() == 2 {
+                    match self.tuple_elems(y).as_deref() {
+                        Some(&[start, len]) => (start, len),
+                        _ => return Err(Bad::Error),
+                    }
+                } else {
+                    (y, args[2])
+                };
+                self.binary_part(x, start, len)
+            }
+            Bif::Plus => {
+                if self.int(x).is_some() || self.float_of(x).is_some() {
+                    Ok(x)
+                } else {
+                    Err(Bad::Error)
+                }
+            }
+            Bif::Negate => {
+                if let Some(n) = self.int(x) {
+                    return Ok(self.scratch.int(&n.neg_val()));
+                }
+                let f = self.float_of(x).ok_or(Bad::Error)?;
+                Ok(self.scratch.float(-f))
+            }
+            Bif::Add | Bif::Sub | Bif::Mul => {
+                if let (Some(a), Some(b)) = (self.int(x), self.int(y)) {
+                    let n = match bif {
+                        Bif::Add => a.add_signed(&b),
+                        Bif::Sub => a.sub_signed(&b),
+                        _ => a.mul_signed(&b),
+                    }
+                    .map_err(|_| Bad::Error)?;
+                    return Ok(self.scratch.int(&n));
+                }
+                let (a, b) = (self.as_float(x)?, self.as_float(y)?);
+                self.finite(match bif {
+                    Bif::Add => a + b,
+                    Bif::Sub => a - b,
+                    _ => a * b,
+                })
+            }
+            Bif::FloatDiv => {
+                let (a, b) = (self.as_float(x)?, self.as_float(y)?);
+                self.finite(if b == 0.0 { f64::NAN } else { a / b })
+            }
+            Bif::Div | Bif::Rem => {
+                let (a, b) = (self.int(x).ok_or(Bad::Error)?, self.int(y).ok_or(Bad::Error)?);
+                let (q, r) = a.div_rem_signed(&b).ok_or(Bad::Error)?;
+                Ok(self.scratch.int(if bif == Bif::Div { &q } else { &r }))
+            }
+            Bif::Band | Bif::Bor | Bif::Bxor => {
+                let (a, b) = (self.int(x).ok_or(Bad::Error)?, self.int(y).ok_or(Bad::Error)?);
+                let op = match bif {
+                    Bif::Band => crate::bigint::BitOp::And,
+                    Bif::Bor => crate::bigint::BitOp::Or,
+                    _ => crate::bigint::BitOp::Xor,
+                };
+                let n = a.bitwise_op(&b, op).map_err(|_| Bad::Error)?;
+                Ok(self.scratch.int(&n))
+            }
+            Bif::Bnot => {
+                let n = self.int(x).ok_or(Bad::Error)?;
+                let n = n.bnot_val().map_err(|_| Bad::Error)?;
+                Ok(self.scratch.int(&n))
+            }
+            Bif::Bsl | Bif::Bsr => {
+                let (a, b) = (self.int(x).ok_or(Bad::Error)?, self.int(y).ok_or(Bad::Error)?);
+                let n = shift_int(bif == Bif::Bsl, &a.to_num(), &b.to_num())?;
+                Ok(self.scratch.int(&OwnedBigInt::from_num(&n)))
+            }
+            Bif::Gt => Ok(boolean(self.order(x, y) == Ordering::Greater)),
+            Bif::Ge => Ok(boolean(self.order(x, y) != Ordering::Less)),
+            Bif::Lt => Ok(boolean(self.order(x, y) == Ordering::Less)),
+            Bif::Le => Ok(boolean(self.order(x, y) != Ordering::Greater)),
+            Bif::Eq => Ok(boolean(self.order(x, y) == Ordering::Equal)),
+            Bif::Ne => Ok(boolean(self.order(x, y) != Ordering::Equal)),
+            Bif::ExactEq => Ok(boolean(self.exact_eq(x, y))),
+            Bif::ExactNe => Ok(boolean(!self.exact_eq(x, y))),
+            Bif::Not => as_bool(x).map(|b| boolean(!b)).ok_or(Bad::Error),
+            Bif::Xor => match (as_bool(x), as_bool(y)) {
+                (Some(a), Some(b)) => Ok(boolean(a != b)),
+                _ => Err(Bad::Error),
+            },
+            // DREAM keeps no trace control word, so it reads as OTP's initial `0`,
+            // and `set_tcw` only validates its argument.
+            Bif::GetTcw => Ok(RawWord::small(0)),
+            Bif::SetTcw => match self.int(x).map(|n| n.to_num().to_u32()) {
+                Some(Some(_)) => Ok(RawWord::small(0)),
+                _ => Err(Bad::Error),
+            },
+        }
+    }
+
+    fn is_fun(&self, w: RawWord) -> bool {
+        self.header(w)
+            .is_some_and(|h| h & HDR_SUBTAG_MASK == HDR_CLOSURE)
+    }
+
+    fn is_record(&self, x: RawWord, tag: RawWord, size: RawWord) -> Call {
+        if tag.as_atom().is_none() {
+            return Err(Bad::Error);
+        }
+        if size.as_atom().is_some() {
+            return if self
+                .header(x)
+                .is_some_and(|h| h & HDR_SUBTAG_MASK == HDR_NATIVE_REC)
+            {
+                Err(Bad::Unsupported("is_record/3 on a native record"))
+            } else {
+                Ok(boolean(false))
+            };
+        }
+        let size = size
+            .as_small()
+            .filter(|&n| is_otp_small(n))
+            .ok_or(Bad::Error)?;
+        Ok(boolean(self.tuple_elems(x).is_some_and(|elems| {
+            elems.len() as i64 == size && elems.first() == Some(&tag)
+        })))
+    }
+
+    /// `erts_binary_part`: `Start` is a non-negative position, `Len` may be negative
+    /// to count backwards from `Start`.
+    fn binary_part(&mut self, bin: RawWord, start: RawWord, len: RawWord) -> Call {
+        let bits = self.bit_len(bin).filter(|b| b % 8 == 0).ok_or(Bad::Error)?;
+        let start = self.int(start).and_then(|n| n.to_num().to_u64()).ok_or(Bad::Error)?;
+        let len = self.int(len).and_then(|n| n.to_num().to_i64()).ok_or(Bad::Error)?;
+        let (from, count) = if len < 0 {
+            let back = len.unsigned_abs();
+            (start.checked_sub(back).ok_or(Bad::Error)?, back)
+        } else {
+            (start, len.unsigned_abs())
+        };
+        let end = from.checked_add(count).ok_or(Bad::Error)?;
+        if end > (bits / 8) as u64 {
+            return Err(Bad::Error);
+        }
+        let bytes: Vec<u8> = {
+            let slice = extract_bitstring(CmpSrc(self.src()), bin).ok_or(Bad::Error)?;
+            (from as usize..end as usize)
+                .map(|i| (slice.read_bits_msb(i * 8, 8) >> 56) as u8)
+                .collect()
+        };
+        self.build(&[], |heap, _| {
+            Ok(crate::binary::alloc_binary_raw(heap, &bytes))
+        })
+        .map_err(|_| Bad::Error)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IdKind {
+    Pid,
+    Port,
+    Ref,
+}
+
+/// The flags `erts_trace_flag2bit` in `erl_bif_trace.c` knows.
+const TRACE_FLAGS: &[&str] = &[
+    "timestamp",
+    "strict_monotonic_timestamp",
+    "monotonic_timestamp",
+    "all",
+    "send",
+    "receive",
+    "set_on_spawn",
+    "procs",
+    "set_on_first_spawn",
+    "set_on_link",
+    "set_on_first_link",
+    "running",
+    "exiting",
+    "garbage_collection",
+    "call",
+    "arity",
+    "return_to",
+    "silent",
+    "scheduler_id",
+    "running_ports",
+    "running_procs",
+    "ports",
+];
+
+/// Most bits `bsl` will produce before the call is refused as a system limit.
+const MAX_SHIFT_BITS: u64 = 1 << 26;
+
+/// `bsl` and `bsr`: a negative shift goes the other way, and zero shifted any
+/// distance is zero.
+fn shift_int(left: bool, a: &BigInt, shift: &BigInt) -> Result<BigInt, Bad> {
+    if a.is_zero() {
+        return Ok(BigInt::zero());
+    }
+    let Some(mut n) = shift.to_i64() else {
+        // Too large for a shift: a right shift of any size leaves only the sign.
+        let right = shift.is_negative() == left;
+        return if right {
+            Ok(if a.is_negative() {
+                BigInt::from(-1)
+            } else {
+                BigInt::zero()
+            })
+        } else {
+            Err(Bad::Error)
+        };
+    };
+    if !left {
+        n = n.checked_neg().ok_or(Bad::Error)?;
+    }
+    if n >= 0 {
+        let bits = a.bits().saturating_add(n.unsigned_abs());
+        if bits > MAX_SHIFT_BITS {
+            return Err(Bad::Error);
+        }
+        Ok(a << n.unsigned_abs())
+    } else {
+        Ok(a >> n.unsigned_abs())
+    }
+}
+
+/// Matches `pat` against `val` in `row`, binding variables into `bindings`.
+pub(crate) fn match_pattern(
+    pat: &Pat,
+    val: RawWord,
+    row: &DetachedRow,
+    consts: &DetachedRow,
+    bindings: &mut [RawWord],
+) -> bool {
+    let mut stack: Vec<(&Pat, RawWord)> = Vec::new();
+    let mut cur_pat = pat;
+    let mut cur_val = val;
+    loop {
+        let matched = match cur_pat {
+            Pat::Wildcard => true,
+            Pat::Nil => cur_val.is_nil(),
+            Pat::Var(v) => {
+                let slot = &mut bindings[*v as usize];
+                if slot.is_non_value() {
+                    *slot = cur_val;
+                    true
+                } else {
+                    term_eq_exact_cross(row, *slot, row, cur_val)
+                }
+            }
+            Pat::Literal(lit) => term_eq_exact_cross(consts, *lit, row, cur_val),
+            Pat::Tuple(pats) => {
+                if pats.is_empty() {
+                    cur_val.0 == RawWord::EMPTY_TUPLE.0
+                } else if (cur_val.0 & TAG_MASK) != TAG_TUPLE {
+                    false
+                } else {
+                    let Some(tail) = row.words.get(cur_val.ptr_index()..) else {
+                        return false;
+                    };
+                    let Some(&hdr) = tail.first() else {
+                        return false;
+                    };
+                    if (hdr.0 & HDR_SUBTAG_MASK) != HDR_TUPLE
+                        || RawWord::header_payload(hdr.0) != pats.len()
+                    {
+                        return false;
+                    }
+                    let Some(elems) = tail.get(1..1 + pats.len()) else {
+                        return false;
+                    };
+                    for (p, &v) in pats.iter().zip(elems.iter()).rev() {
+                        stack.push((p, v));
+                    }
+                    true
+                }
+            }
+            Pat::Cons(hp, tp) => {
+                if (cur_val.0 & TAG_MASK) != TAG_CONS {
+                    false
+                } else {
+                    let idx = cur_val.ptr_index();
+                    let Some(pair) = row.words.get(idx..idx + 2) else {
+                        return false;
+                    };
+                    stack.push((tp, pair[1]));
+                    stack.push((hp, pair[0]));
+                    true
+                }
+            }
+            Pat::Map(pairs) => {
+                let is_map = row
+                    .object_tail(cur_val, TAG_BOXED)
+                    .and_then(|t| t.first())
+                    .is_some_and(|h| matches!(h.0 & HDR_SUBTAG_MASK, HDR_FLATMAP | HDR_HAMT_NODE));
+                is_map
+                    && pairs.iter().rev().all(|(key, p)| {
+                        match map_lookup_exact(row, cur_val, consts, *key) {
+                            Some(v) => {
+                                stack.push((p, v));
+                                true
+                            }
+                            None => false,
+                        }
+                    })
+            }
+        };
+        if !matched {
+            return false;
+        }
+        match stack.pop() {
+            Some((np, nv)) => {
+                cur_pat = np;
+                cur_val = nv;
+            }
+            None => return true,
+        }
+    }
+}
+
+/// Copies `value` out of a run into `heap`.
+pub(crate) fn copy_out(
+    row: &DetachedRow,
+    program: &Program,
+    scratch: &Scratch,
+    value: RawWord,
+    heap: &mut HeapMut<'_>,
+) -> RawWord {
+    let src = EvalSource {
+        row,
+        consts: &program.consts,
+        scratch,
+    };
+    copy_term_source_to_heap(src, value, heap)
+}
+
+/// Copies a heap word into the scratch area, for a value the host hands a run.
+pub(crate) fn copy_in(
+    heap: &mut HeapMut<'_>,
+    scratch: &mut Scratch,
+    w: RawWord,
+) -> Result<RawWord, HeapErr> {
+    if !w.is_direct_ptr() && w.as_overflow_ref().is_none() {
+        return Ok(w);
+    }
+    copy_heap_to_slab_iter(
+        heap,
+        w,
+        SPACE_YOUNG,
+        &mut scratch.words,
+        &mut scratch.bins,
+        &mut scratch.memo,
+    )
+}
+

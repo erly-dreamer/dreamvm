@@ -2,27 +2,23 @@
 //! `DuplicateBag`) backed by `OriginAlloc<Ets>`, supporting `TAG_OVERFLOW` mid-BIF inputs,
 //! iterative `O(1)`-stack structural value hashing (`=:=` vs `==`), atomic `update_element` &
 //! `update_counter` with `i61 <-> BigInt` promotion/demotion, key-bound `OrderedSet`
-//! continuations, and the `DirectMatchSpec` bytecode compiler & evaluator.
+//! continuations, and select scans with [`crate::match_spec`]'s compiled specs.
 
-use crate::match_spec::checked_spec;
-use crate::match_spec::codec::CodecError;
-use crate::match_spec::lint::Dialect;
-pub use crate::match_spec::lint::Permissions;
+use crate::match_spec::{CompiledMatchSpec, Host, ScanState};
 use core::cmp::Ordering;
 use core::hint::cold_path;
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
 use dreamvm_core_word::{
-    ATOM_EXIT_UPPER, ATOM_FALSE, ATOM_TRUE, AtomTable, EMPTY_TUPLE_RAW, HDR_BIG_INT, HDR_CLOSURE,
+    AtomTable, HDR_BIG_INT, HDR_CLOSURE,
     HDR_COLD_HANDLE, HDR_EXTERNAL_ID, HDR_FLATMAP, HDR_FLOAT, HDR_HAMT_NODE, HDR_HEAP_BIN,
-    HDR_LOCAL_REF, HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK, HDR_TUPLE, NIL_RAW, RawWord,
-    SMALL_MAX, SMALL_MIN, SPACE_DETACHED, SPACE_LITERAL, SPACE_YOUNG, TAG_BOXED, TAG_CONS,
+    HDR_LOCAL_REF, HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK, HDR_TUPLE, RawWord,
+    SMALL_MAX, SMALL_MIN, SPACE_DETACHED, SPACE_YOUNG, TAG_BOXED, TAG_CONS,
     TAG_MASK, TAG_OVERFLOW, TAG_TUPLE,
 };
 
-use crate::bigint::{BitOp, OwnedBigInt};
-use crate::cold_resources::{ColdRef, cold_handle_key};
+use crate::bigint::OwnedBigInt;
 use crate::compare::{beam_cmp_cross, beam_eq_exact_cross, collect_map_pairs, extract_bitstring};
 use crate::origin_alloc::{Ets, OriginAlloc};
 use crate::region::{
@@ -211,7 +207,7 @@ fn build_detached_from_source(
     })
 }
 
-fn copy_heap_to_slab_iter(
+pub(crate) fn copy_heap_to_slab_iter(
     heap: &mut HeapMut<'_>,
     root: RawWord,
     target_space: usize,
@@ -317,7 +313,7 @@ fn spill_staged_raw_obj(heap: &mut HeapMut<'_>, ptr_tag: u64, staged: &[RawWord]
     RawWord::overflow_ref(ptr_tag, idx)
 }
 
-fn copy_term_source_to_heap<'a, S: TermSource<'a>>(
+pub(crate) fn copy_term_source_to_heap<'a, S: TermSource<'a>>(
     src: S,
     root: RawWord,
     heap: &mut HeapMut<'_>,
@@ -661,7 +657,7 @@ impl<'a> TermSource<'a> for &'a DetachedRow {
 
 #[derive(Clone, Copy)]
 #[repr(transparent)]
-struct CmpSrc<S>(S);
+pub(crate) struct CmpSrc<S>(pub(crate) S);
 
 impl<'a, S: TermSource<'a>> crate::compare::CompareSource<'a> for CmpSrc<S> {
     #[inline(always)]
@@ -943,7 +939,7 @@ pub fn term_cmp_cross<'a, 'b, 's, SA: TermSource<'a>, SB: TermSource<'b>>(
     beam_cmp_cross(CmpSrc(sa), a, CmpSrc(sb), b, exact, resolve_atom)
 }
 
-fn map_lookup_exact<'a, 'b, SM: TermSource<'a>, SK: TermSource<'b>>(
+pub(crate) fn map_lookup_exact<'a, 'b, SM: TermSource<'a>, SK: TermSource<'b>>(
     sm: SM,
     map: RawWord,
     sk: SK,
@@ -2514,25 +2510,20 @@ impl EtsTable {
         acc
     }
 
-    // --- DirectMatchSpec Select / Count / Delete / MatchObject ---
+    // --- Select / Count / Delete / MatchObject ---
 
-    pub fn select_in_heap(&self, heap: &mut HeapMut<'_>, ms: &CompiledMatchSpec) -> RawWord {
-        let mut scratch = EvalScratch::default();
+    pub fn select_in_heap(
+        &self,
+        heap: &mut HeapMut<'_>,
+        ms: &CompiledMatchSpec,
+        host: &dyn Host,
+    ) -> RawWord {
+        let mut scan = ScanState::new();
         let mut out_words: Vec<RawWord> = Vec::new();
 
         self.for_each_row_with_key_hint(ms, |row| {
-            scratch.clear();
-            if let Some((clause_idx, bindings)) =
-                ms.match_row(row, &mut scratch, self.atoms.as_deref())
-            {
-                let val = ms.eval_body_to_heap(
-                    clause_idx,
-                    row,
-                    &bindings,
-                    &mut scratch,
-                    heap,
-                    self.atoms.as_deref(),
-                );
+            if let Some(m) = ms.run_row(row, &mut scan, self.atoms.as_deref(), host) {
+                let val = ms.value_to_heap(row, &scan, &m, heap);
                 out_words.push(val);
             }
         });
@@ -2544,29 +2535,21 @@ impl EtsTable {
         acc
     }
 
-    pub fn select_count(&self, ms: &CompiledMatchSpec) -> usize {
-        let mut scratch = EvalScratch::default();
+    pub fn select_count(&self, ms: &CompiledMatchSpec, host: &dyn Host) -> usize {
+        let mut scan = ScanState::new();
         let mut count = 0usize;
         self.for_each_row_with_key_hint(ms, |row| {
-            scratch.clear();
-            if let Some((clause_idx, bindings)) =
-                ms.match_row(row, &mut scratch, self.atoms.as_deref())
-                && ms.eval_body_is_true(
-                    clause_idx,
-                    row,
-                    &bindings,
-                    &mut scratch,
-                    self.atoms.as_deref(),
-                )
-            {
+            if let Some(m) = ms.run_row(row, &mut scan, self.atoms.as_deref(), host)
+ && CompiledMatchSpec::is_true(&m)
+ {
                 count += 1;
             }
         });
         count
     }
 
-    pub fn select_delete(&self, ms: &CompiledMatchSpec) -> usize {
-        let mut scratch = EvalScratch::default();
+    pub fn select_delete(&self, ms: &CompiledMatchSpec, host: &dyn Host) -> usize {
+        let mut scan = ScanState::new();
         let mut deleted = 0usize;
         let atoms = self.atoms.as_deref();
 
@@ -2577,11 +2560,7 @@ impl EtsTable {
                     for idx in 0..guard.slots.len() {
                         let should_del = match &guard.slots[idx] {
                             SetSlot::Occupied(e) => {
-                                scratch.clear();
-                                matches!(
-                                    ms.match_row(&e.row, &mut scratch, atoms),
-                                    Some((ci, b)) if ms.eval_body_is_true(ci, &e.row, &b, &mut scratch, atoms)
-                                )
+                                ms.run_row(&e.row, &mut scan, atoms, host).is_some_and(|m| CompiledMatchSpec::is_true(&m))
                             }
                             _ => false,
                         };
@@ -2596,11 +2575,7 @@ impl EtsTable {
                 let mut guard = store.write().unwrap();
                 let before = guard.entries.len();
                 guard.entries.retain(|e| {
-                    scratch.clear();
-                    !matches!(
-                        ms.match_row(&e.row, &mut scratch, atoms),
-                        Some((ci, b)) if ms.eval_body_is_true(ci, &e.row, &b, &mut scratch, atoms)
-                    )
+                    !ms.run_row(&e.row, &mut scan, atoms, host).is_some_and(|m| CompiledMatchSpec::is_true(&m))
                 });
                 deleted = before - guard.entries.len();
             }
@@ -2612,11 +2587,7 @@ impl EtsTable {
                         {
                             let before = entry.rows.len();
                             entry.rows.retain(|r| {
-                                scratch.clear();
-                                !matches!(
-                                    ms.match_row(r, &mut scratch, atoms),
-                                    Some((ci, b)) if ms.eval_body_is_true(ci, r, &b, &mut scratch, atoms)
-                                )
+                                !ms.run_row(r, &mut scan, atoms, host).is_some_and(|m| CompiledMatchSpec::is_true(&m))
                             });
                             let d = before - entry.rows.len();
                             (d, entry.rows.is_empty())
@@ -2644,7 +2615,12 @@ impl EtsTable {
         pat_word: RawWord,
     ) -> Result<RawWord, HeapErr> {
         let ms = CompiledMatchSpec::compile_match_object_from_heap(heap, atoms, pat_word)?;
-        Ok(self.select_in_heap(heap, &ms))
+        // A pattern has no special forms, so no process is consulted.
+        let host = crate::match_spec::LocalProcess {
+            self_pid: RawWord::nil(),
+            node: 0,
+        };
+        Ok(self.select_in_heap(heap, &ms, &host))
     }
 
     /// Bounded `ets:select(Tab, MS, Limit)` returning `SelectStep::Batch(list, Continuation)`
@@ -2654,6 +2630,7 @@ impl EtsTable {
         heap: &mut HeapMut<'_>,
         ms: Arc<CompiledMatchSpec>,
         limit: usize,
+        host: &dyn Host,
     ) -> Result<SelectStep, HeapErr> {
         if limit == 0 {
             return Err(HeapErr::BadArg);
@@ -2672,18 +2649,19 @@ impl EtsTable {
             },
             exhausted: false,
         };
-        self.select_continue_in_heap(heap, &mut cont)
+        self.select_continue_in_heap(heap, &mut cont, host)
     }
 
     pub fn select_continue_in_heap(
         &self,
         heap: &mut HeapMut<'_>,
         cont: &mut SelectContinuation,
+        host: &dyn Host,
     ) -> Result<SelectStep, HeapErr> {
         if cont.exhausted {
             return Ok(SelectStep::EndOfTable);
         }
-        let mut scratch = EvalScratch::default();
+        let mut scan = ScanState::new();
         let mut collected: Vec<RawWord> = Vec::new();
         let atoms = self.atoms.as_deref();
         let limit = cont.limit;
@@ -2703,17 +2681,8 @@ impl EtsTable {
                     let entry = &guard.entries[idx];
                     idx += 1;
                     last_visited = Some((&entry.row, entry.key_word));
-                    scratch.clear();
-                    if let Some((ci, bindings)) = cont.ms.match_row(&entry.row, &mut scratch, atoms)
-                    {
-                        let val = cont.ms.eval_body_to_heap(
-                            ci,
-                            &entry.row,
-                            &bindings,
-                            &mut scratch,
-                            heap,
-                            atoms,
-                        );
+                    if let Some(m) = cont.ms.run_row(&entry.row, &mut scan, atoms, host) {
+ let val = cont.ms.value_to_heap(&entry.row, &scan, &m, heap);
                         collected.push(val);
                     }
                 }
@@ -2731,18 +2700,8 @@ impl EtsTable {
                         let idx = *slot;
                         *slot += 1;
                         if let SetSlot::Occupied(e) = &guard.slots[idx] {
-                            scratch.clear();
-                            if let Some((ci, bindings)) =
-                                cont.ms.match_row(&e.row, &mut scratch, atoms)
-                            {
-                                let val = cont.ms.eval_body_to_heap(
-                                    ci,
-                                    &e.row,
-                                    &bindings,
-                                    &mut scratch,
-                                    heap,
-                                    atoms,
-                                );
+                            if let Some(m) = cont.ms.run_row(&e.row, &mut scan, atoms, host) {
+ let val = cont.ms.value_to_heap(&e.row, &scan, &m, heap);
                                 collected.push(val);
                             }
                         }
@@ -2764,18 +2723,8 @@ impl EtsTable {
                             while *row < e.rows.len() && collected.len() < limit {
                                 let r = &e.rows[*row];
                                 *row += 1;
-                                scratch.clear();
-                                if let Some((ci, bindings)) =
-                                    cont.ms.match_row(r, &mut scratch, atoms)
-                                {
-                                    let val = cont.ms.eval_body_to_heap(
-                                        ci,
-                                        r,
-                                        &bindings,
-                                        &mut scratch,
-                                        heap,
-                                        atoms,
-                                    );
+                                if let Some(m) = cont.ms.run_row(r, &mut scan, atoms, host) {
+ let val = cont.ms.value_to_heap(r, &scan, &m, heap);
                                     collected.push(val);
                                 }
                             }
@@ -2815,7 +2764,7 @@ impl EtsTable {
     fn for_each_row_with_key_hint(&self, ms: &CompiledMatchSpec, mut f: impl FnMut(&DetachedRow)) {
         // Fast single-key probe when a single-clause MatchSpec pins `keypos_1based` to a literal.
         if let Some(key_word) = ms.single_literal_key_at(self.keypos_1based) {
-            let consts = &ms.consts;
+            let consts = ms.consts();
             match &self.storage {
                 EtsStorage::Set(shards) => {
                     let hash = hash_term_exact(consts, key_word);
@@ -3205,1636 +3154,4 @@ fn apply_counter_ops_on_row(
         .into_iter()
         .map(|v| v.alloc_in_heap(heap))
         .collect())
-}
-
-// ============================================================================
-// `DirectMatchSpec` AST, Compiler, & Zero-Copy-Nonmatch Bytecode Evaluator
-// ============================================================================
-
-pub const MAX_MATCH_VAR: usize = 99;
-
-/// Constant value embedded inside a `CompiledMatchSpec` (stored in `SPACE_LITERAL`).
-#[derive(Clone, Debug)]
-pub enum ConstSpec {
-    Raw(RawWord),
-    HeapCopied(usize),
-}
-
-#[derive(Clone, Debug)]
-pub enum MatchPattern {
-    Wildcard,
-    Var(u8),
-    Nil,
-    Tuple(Vec<MatchPattern>),
-    Cons(Box<MatchPattern>, Box<MatchPattern>),
-    Literal(ConstSpec),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum UnaryOp {
-    IsInteger,
-    IsAtom,
-    IsBinary,
-    IsBitstring,
-    IsTuple,
-    IsList,
-    IsMap,
-    IsFloat,
-    IsNumber,
-    IsBoolean,
-    Not,
-    Neg,
-    Plus,
-    Size,
-    TupleSize,
-    ByteSize,
-    Bnot,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum BinaryOp {
-    EqArith,
-    EqExact,
-    NeqExact,
-    NeqArith,
-    Lt,
-    Le,
-    Gt,
-    Ge,
-    AndAlso,
-    OrElse,
-    And,
-    Or,
-    Xor,
-    Add,
-    Sub,
-    Mul,
-    IntDiv,
-    Rem,
-    Band,
-    Bor,
-    Bxor,
-    Bsl,
-    Bsr,
-    Element,
-    MapGet,
-}
-
-#[derive(Clone, Debug)]
-pub enum MatchExpr {
-    Var(u8),
-    WholeRow,
-    AllBindings,
-    Const(ConstSpec),
-    Nil,
-    MakeTuple(Vec<MatchExpr>),
-    MakeCons(Box<MatchExpr>, Box<MatchExpr>),
-    Unary(UnaryOp, Box<MatchExpr>),
-    Binary(BinaryOp, Box<MatchExpr>, Box<MatchExpr>),
-}
-
-#[derive(Clone, Debug)]
-pub struct MatchClause {
-    pub head: MatchPattern,
-    pub guards: Vec<MatchExpr>,
-    pub body: Vec<MatchExpr>,
-}
-
-#[derive(Clone)]
-enum CompiledPat {
-    Wildcard,
-    Var(u8),
-    Nil,
-    Literal(RawWord),
-    Tuple(Vec<CompiledPat>),
-    Cons(Box<CompiledPat>, Box<CompiledPat>),
-    /// A map with at least these literal keys, whose values match these patterns.
-    Map(Vec<(RawWord, CompiledPat)>),
-}
-
-#[derive(Clone)]
-enum CompiledExpr {
-    Var(u8),
-    WholeRow,
-    AllBindings,
-    Const(RawWord),
-    Nil,
-    MakeTuple(Vec<CompiledExpr>),
-    MakeCons(Box<CompiledExpr>, Box<CompiledExpr>),
-    Unary(UnaryOp, Box<CompiledExpr>),
-    Binary(BinaryOp, Box<CompiledExpr>, Box<CompiledExpr>),
-}
-
-#[derive(Clone)]
-struct CompiledClause {
-    head: CompiledPat,
-    guards: Vec<CompiledExpr>,
-    body: Vec<CompiledExpr>,
-}
-
-/// Compiled ETS MatchSpec ready to evaluate directly against `SPACE_DETACHED` `DetachedRow`s.
-pub struct CompiledMatchSpec {
-    clauses: Vec<CompiledClause>,
-    consts: DetachedRow,
-}
-
-impl CompiledMatchSpec {
-    /// Compiles a Rust-constructed slice of `MatchClause`s using immediate `ConstSpec::Raw` literals.
-    pub fn compile(clauses: &[MatchClause]) -> Result<Self, HeapErr> {
-        if clauses.is_empty() {
-            return Err(HeapErr::BadArg);
-        }
-        let consts = DetachedRow {
-            words: {
-                let mut v = Vec::with_capacity_in(1, OriginAlloc::new());
-                v.push(RawWord::nil());
-                v
-            },
-            shared_bins: Vec::new_in(OriginAlloc::new()),
-            cold_refs: Vec::new_in(OriginAlloc::new()),
-            root: RawWord::nil(),
-        };
-        let mut compiled = Vec::with_capacity(clauses.len());
-        for c in clauses {
-            compiled.push(compile_clause_ast(c)?);
-        }
-        Ok(Self {
-            clauses: compiled,
-            consts,
-        })
-    }
-
-    /// Compiles an OTP BEAM MatchSpec term `[ {HeadPattern, [Guard...], [Body...]} ]`
-    /// directly from `HeapMut` (supporting `TAG_OVERFLOW`).
-    ///
-    /// OTP's compile-time checks run first ([`crate::match_spec::checked_spec`]): a
-    /// spec they reject is `BadArg`, one nested too deep is `SystemLimit`.
-    pub fn compile_from_heap(
-        heap: &mut HeapMut<'_>,
-        atoms: &AtomTable,
-        ms_word: RawWord,
-    ) -> Result<Self, HeapErr> {
-        let ms_word = checked_spec(heap, atoms, ms_word, Dialect::Table, Permissions::CALL)?;
-        let mut const_words: EtsWordVec = Vec::with_capacity_in(16, OriginAlloc::new());
-        const_words.push(RawWord::nil());
-        let mut const_bins: EtsBinVec = Vec::new_in(OriginAlloc::new());
-        let mut const_memo: HashMap<u64, RawWord> = HashMap::new();
-
-        let mut raw_clauses = Vec::new();
-        let mut cur = ms_word;
-        while cur.0 != NIL_RAW {
-            let Some(pair) = heap.object_tail(cur, TAG_CONS).and_then(|s| s.get(..2)) else {
-                return Err(HeapErr::BadArg);
-            };
-            let (head_w, tail_w) = (pair[0], pair[1]);
-            raw_clauses.push(head_w);
-            cur = tail_w;
-        }
-        if raw_clauses.is_empty() {
-            return Err(HeapErr::BadArg);
-        }
-
-        let mut compiled = Vec::with_capacity(raw_clauses.len());
-        for clause_w in raw_clauses {
-            let (h_w, g_w, b_w) = {
-                let tail = heap
-                    .object_tail(clause_w, TAG_TUPLE)
-                    .ok_or(HeapErr::BadArg)?;
-                let hdr = tail.first().ok_or(HeapErr::BadArg)?.0;
-                if (hdr & HDR_SUBTAG_MASK) != HDR_TUPLE || RawWord::header_payload(hdr) != 3 {
-                    return Err(HeapErr::BadArg);
-                }
-                (tail[1], tail[2], tail[3])
-            };
-            let mut bound_mask = [false; MAX_MATCH_VAR + 1];
-            let head = compile_pat_from_heap(heap, atoms, h_w, &mut bound_mask, &mut consts)?;
-            let bound_vars_sorted = bound_mask
-                .iter()
-                .enumerate()
-                .filter_map(|(i, &b)| b.then_some(i as u8))
-                .collect::<Vec<u8>>();
-            let _ = bound_vars_sorted;
-
-            let mut guards = Vec::new();
-            let mut g_cur = g_w;
-            while g_cur.0 != NIL_RAW {
-                let pair = heap
-                    .object_tail(g_cur, TAG_CONS)
-                    .and_then(|s| s.get(..2))
-                    .ok_or(HeapErr::BadArg)?;
-                let (gw, gt) = (pair[0], pair[1]);
-                guards.push(compile_expr_from_heap(
-                    heap,
-                    atoms,
-                    gw,
-                    &bound_mask,
-                    &mut consts,
-                )?);
-                g_cur = gt;
-            }
-
-            let mut body = Vec::new();
-            let mut b_cur = b_w;
-            while b_cur.0 != NIL_RAW {
-                let pair = heap
-                    .object_tail(b_cur, TAG_CONS)
-                    .and_then(|s| s.get(..2))
-                    .ok_or(HeapErr::BadArg)?;
-                let (bw, bt) = (pair[0], pair[1]);
-                body.push(compile_expr_from_heap(
-                    heap,
-                    atoms,
-                    bw,
-                    &bound_mask,
-                    &mut consts,
-                )?);
-                b_cur = bt;
-            }
-            if body.is_empty() {
-                return Err(HeapErr::BadArg);
-            }
-            compiled.push(CompiledClause { head, guards, body });
-        }
-        Ok(Self {
-            clauses: compiled,
-            consts: consts.into_row(),
-        })
-    }
-
-    /// Compiles `ets:match_object(Tab, Pattern)` directly as `[{Pattern, [], ['$_']}]`.
-    pub fn compile_match_object_from_heap(
-        heap: &mut HeapMut<'_>,
-        atoms: &AtomTable,
-        pat_word: RawWord,
-    ) -> Result<Self, HeapErr> {
-        let mut consts = ConstPool::new();
-        let mut bound_mask = [false; MAX_MATCH_VAR + 1];
-        let head = compile_pat_from_heap(heap, atoms, pat_word, &mut bound_mask, &mut consts)?;
-        Ok(Self {
-            clauses: vec![CompiledClause {
-                head,
-                guards: Vec::new(),
-                body: vec![CompiledExpr::WholeRow],
-            }],
-            consts: consts.into_row(),
-        })
-    }
-
-    fn single_literal_key_at(&self, keypos_1based: usize) -> Option<RawWord> {
-        if self.clauses.len() != 1 {
-            return None;
-        }
-        match &self.clauses[0].head {
-            CompiledPat::Tuple(elems) => match elems.get(keypos_1based - 1)? {
-                CompiledPat::Literal(w) => Some(*w),
-                CompiledPat::Nil => Some(RawWord::nil()),
-                _ => None,
-            },
-            _ => None,
-        }
-    }
-
-    fn match_row(
-        &self,
-        row: &DetachedRow,
-        scratch: &mut EvalScratch,
-        atoms: Option<&AtomTable>,
-    ) -> Option<(usize, [RawWord; MAX_MATCH_VAR + 1])> {
-        for (ci, clause) in self.clauses.iter().enumerate() {
-            let mut bindings = [RawWord::NON_VALUE; MAX_MATCH_VAR + 1];
-            if !match_pattern(&clause.head, row.root, row, &self.consts, &mut bindings) {
-                continue;
-            }
-            let mut guards_ok = true;
-            for g in &clause.guards {
-                match eval_expr_to_eval_word(g, row, &self.consts, &bindings, scratch, atoms, false)
-                {
-                    Some(w) if !w.is_direct_ptr() && w == RawWord::atom(ATOM_TRUE) => {}
-                    _ => {
-                        guards_ok = false;
-                        break;
-                    }
-                }
-            }
-            if guards_ok {
-                return Some((ci, bindings));
-            }
-        }
-        None
-    }
-
-    fn eval_body_is_true(
-        &self,
-        clause_idx: usize,
-        row: &DetachedRow,
-        bindings: &[RawWord; MAX_MATCH_VAR + 1],
-        scratch: &mut EvalScratch,
-        atoms: Option<&AtomTable>,
-    ) -> bool {
-        let clause = &self.clauses[clause_idx];
-        let mut last = None;
-        for expr in &clause.body {
-            last = eval_expr_to_eval_word(expr, row, &self.consts, bindings, scratch, atoms, true);
-            if last.is_none() {
-                return false;
-            }
-        }
-        last == Some(RawWord::atom(ATOM_TRUE))
-    }
-
-    fn eval_body_to_heap(
-        &self,
-        clause_idx: usize,
-        row: &DetachedRow,
-        bindings: &[RawWord; MAX_MATCH_VAR + 1],
-        scratch: &mut EvalScratch,
-        heap: &mut HeapMut<'_>,
-        atoms: Option<&AtomTable>,
-    ) -> RawWord {
-        let clause = &self.clauses[clause_idx];
-        let mut last = RawWord::NON_VALUE;
-        for expr in &clause.body {
-            last = eval_expr_to_eval_word(expr, row, &self.consts, bindings, scratch, atoms, true)
-                .unwrap_or(RawWord::atom(ATOM_EXIT_UPPER));
-        }
-        let esrc = EvalSource {
-            row,
-            consts: &self.consts,
-            scratch_words: &scratch.words,
-        };
-        copy_term_source_to_heap(esrc, last, heap)
-    }
-}
-
-fn compile_clause_ast(c: &MatchClause) -> Result<CompiledClause, HeapErr> {
-    if c.body.is_empty() {
-        return Err(HeapErr::BadArg);
-    }
-    let mut bound_mask = [false; MAX_MATCH_VAR + 1];
-    let head = compile_pat_ast(&c.head, &mut bound_mask)?;
-    let mut guards = Vec::with_capacity(c.guards.len());
-    for g in &c.guards {
-        guards.push(compile_expr_ast(g, &bound_mask)?);
-    }
-    let mut body = Vec::with_capacity(c.body.len());
-    for b in &c.body {
-        body.push(compile_expr_ast(b, &bound_mask)?);
-    }
-    Ok(CompiledClause { head, guards, body })
-}
-
-fn compile_pat_ast(
-    p: &MatchPattern,
-    bound: &mut [bool; MAX_MATCH_VAR + 1],
-) -> Result<CompiledPat, HeapErr> {
-    match p {
-        MatchPattern::Wildcard => Ok(CompiledPat::Wildcard),
-        MatchPattern::Var(v) => {
-            if (*v as usize) > MAX_MATCH_VAR {
-                return Err(HeapErr::BadArg);
-            }
-            bound[*v as usize] = true;
-            Ok(CompiledPat::Var(*v))
-        }
-        MatchPattern::Nil => Ok(CompiledPat::Nil),
-        MatchPattern::Literal(ConstSpec::Raw(w)) => Ok(CompiledPat::Literal(*w)),
-        MatchPattern::Literal(ConstSpec::HeapCopied(_)) => Err(HeapErr::BadArg),
-        MatchPattern::Tuple(elems) => {
-            let mut out = Vec::with_capacity(elems.len());
-            for e in elems {
-                out.push(compile_pat_ast(e, bound)?);
-            }
-            Ok(CompiledPat::Tuple(out))
-        }
-        MatchPattern::Cons(h, t) => Ok(CompiledPat::Cons(
-            Box::new(compile_pat_ast(h, bound)?),
-            Box::new(compile_pat_ast(t, bound)?),
-        )),
-    }
-}
-
-fn compile_expr_ast(
-    e: &MatchExpr,
-    bound: &[bool; MAX_MATCH_VAR + 1],
-) -> Result<CompiledExpr, HeapErr> {
-    match e {
-        MatchExpr::Var(v) => {
-            if (*v as usize) > MAX_MATCH_VAR || !bound[*v as usize] {
-                return Err(HeapErr::BadArg);
-            }
-            Ok(CompiledExpr::Var(*v))
-        }
-        MatchExpr::WholeRow => Ok(CompiledExpr::WholeRow),
-        MatchExpr::AllBindings => Ok(CompiledExpr::AllBindings),
-        MatchExpr::Const(ConstSpec::Raw(w)) => Ok(CompiledExpr::Const(*w)),
-        MatchExpr::Const(ConstSpec::HeapCopied(_)) => Err(HeapErr::BadArg),
-        MatchExpr::Nil => Ok(CompiledExpr::Nil),
-        MatchExpr::MakeTuple(elems) => {
-            let mut out = Vec::with_capacity(elems.len());
-            for el in elems {
-                out.push(compile_expr_ast(el, bound)?);
-            }
-            Ok(CompiledExpr::MakeTuple(out))
-        }
-        MatchExpr::MakeCons(h, t) => Ok(CompiledExpr::MakeCons(
-            Box::new(compile_expr_ast(h, bound)?),
-            Box::new(compile_expr_ast(t, bound)?),
-        )),
-        MatchExpr::Unary(op, a) => Ok(CompiledExpr::Unary(
-            *op,
-            Box::new(compile_expr_ast(a, bound)?),
-        )),
-        MatchExpr::Binary(op, a, b) => Ok(CompiledExpr::Binary(
-            *op,
-            Box::new(compile_expr_ast(a, bound)?),
-            Box::new(compile_expr_ast(b, bound)?),
-        )),
-    }
-}
-
-fn parse_match_var_atom(name: &str) -> Option<u8> {
-    let rest = name.strip_prefix('$')?;
-    if rest.is_empty()
-        || (rest.len() > 1 && rest.starts_with('0'))
-        || !rest.bytes().all(|b| b.is_ascii_digit())
-    {
-        return None;
-    }
-    let val: usize = rest.parse().ok()?;
-    if val <= MAX_MATCH_VAR {
-        Some(val as u8)
-    } else {
-        None
-    }
-}
-
-/// The literal pool a match spec compiles into: the detached words, binaries, and cold-handle
-/// custody of its constants, with a memo so a shared subterm is copied once.
-struct ConstPool {
-    words: EtsWordVec,
-    bins: EtsBinVec,
-    cold: EtsColdVec,
-    memo: HashMap<u64, RawWord>,
-}
-
-impl ConstPool {
-    fn new() -> Self {
-        let mut words: EtsWordVec = Vec::with_capacity_in(16, OriginAlloc::new());
-        words.push(RawWord::nil());
-        Self {
-            words,
-            bins: Vec::new_in(OriginAlloc::new()),
-            cold: Vec::new_in(OriginAlloc::new()),
-            memo: HashMap::new(),
-        }
-    }
-
-    fn into_row(mut self) -> DetachedRow {
-        self.words.shrink_to_fit();
-        self.bins.shrink_to_fit();
-        DetachedRow {
-            words: self.words,
-            shared_bins: self.bins,
-            cold_refs: self.cold,
-            root: RawWord::nil(),
-        }
-    }
-}
-
-fn compile_pat_from_heap(
-    heap: &mut HeapMut<'_>,
-    atoms: &AtomTable,
-    word: RawWord,
-    bound: &mut [bool; MAX_MATCH_VAR + 1],
-    consts: &mut ConstPool,
-) -> Result<CompiledPat, HeapErr> {
-    if word.0 == NIL_RAW {
-        return Ok(CompiledPat::Nil);
-    }
-    if word.0 == EMPTY_TUPLE_RAW {
-        return Ok(CompiledPat::Tuple(Vec::new()));
-    }
-    if let Some(atom_id) = word.as_atom()
-        && let Some(name) = atoms.resolve(atom_id)
-    {
-        if name == "_" {
-            return Ok(CompiledPat::Wildcard);
-        }
-        if let Some(var_idx) = parse_match_var_atom(&name) {
-            bound[var_idx as usize] = true;
-            return Ok(CompiledPat::Var(var_idx));
-        }
-    }
-    if heap.ptr_tag(word) == Some(TAG_CONS) {
-        let pair = heap
-            .object_tail(word, TAG_CONS)
-            .and_then(|s| s.get(..2))
-            .map(|p| (p[0], p[1]))
-            .ok_or(HeapErr::BadArg)?;
-        let h = compile_pat_from_heap(heap, atoms, pair.0, bound, consts)?;
-        let t = compile_pat_from_heap(heap, atoms, pair.1, bound, consts)?;
-        return Ok(CompiledPat::Cons(Box::new(h), Box::new(t)));
-    }
-    if heap.ptr_tag(word) == Some(TAG_TUPLE) {
-        let elems = {
-            let tail = heap.object_tail(word, TAG_TUPLE).ok_or(HeapErr::BadArg)?;
-            let hdr = tail.first().ok_or(HeapErr::BadArg)?.0;
-            if (hdr & HDR_SUBTAG_MASK) != HDR_TUPLE {
-                return Err(HeapErr::BadArg);
-            }
-            let arity = RawWord::header_payload(hdr);
-            tail.get(1..1 + arity).ok_or(HeapErr::BadArg)?.to_vec()
-        };
-        let mut out = Vec::with_capacity(elems.len());
-        for e in elems {
-            out.push(compile_pat_from_heap(heap, atoms, e, bound, consts)?);
-        }
-        return Ok(CompiledPat::Tuple(out));
-    }
-    let is_map = heap
-        .object_tail(word, TAG_BOXED)
-        .and_then(|t| t.first())
-        .is_some_and(|h| matches!(h.0 & HDR_SUBTAG_MASK, HDR_FLATMAP | HDR_HAMT_NODE));
-    if is_map {
-        let pairs = crate::hamt::map_pairs_in_heap(heap, word).ok_or(HeapErr::BadArg)?;
-        let mut out = Vec::with_capacity(pairs.len());
-        for (k, v) in pairs {
-            let key = copy_heap_to_slab_iter(
-                heap,
-                k,
-                SPACE_LITERAL,
-                const_words,
-                const_bins,
-                const_memo,
-            )?;
-            let value =
-                compile_pat_from_heap(heap, atoms, v, bound, const_words, const_bins, const_memo)?;
-            out.push((key, value));
-        }
-        return Ok(CompiledPat::Map(out));
-    }
-    let lit = copy_heap_to_slab_iter(
-        heap,
-        word,
-        SPACE_LITERAL,
-        &mut consts.words,
-        &mut consts.bins,
-        &mut consts.cold,
-        &mut consts.memo,
-    )?;
-    Ok(CompiledPat::Literal(lit))
-}
-
-fn compile_expr_from_heap(
-    heap: &mut HeapMut<'_>,
-    atoms: &AtomTable,
-    word: RawWord,
-    bound: &[bool; MAX_MATCH_VAR + 1],
-    consts: &mut ConstPool,
-) -> Result<CompiledExpr, HeapErr> {
-    if word.0 == NIL_RAW {
-        return Ok(CompiledExpr::Nil);
-    }
-    if word.0 == EMPTY_TUPLE_RAW {
-        return Err(HeapErr::BadArg);
-    }
-    if let Some(atom_id) = word.as_atom()
-        && let Some(name) = atoms.resolve(atom_id)
-    {
-        if name == "$_" {
-            return Ok(CompiledExpr::WholeRow);
-        }
-        if name == "$$" {
-            return Ok(CompiledExpr::AllBindings);
-        }
-        if let Some(var_idx) = parse_match_var_atom(&name) {
-            if !bound[var_idx as usize] {
-                return Err(HeapErr::BadArg);
-            }
-            return Ok(CompiledExpr::Var(var_idx));
-        }
-        return Ok(CompiledExpr::Const(word));
-    }
-    if heap.ptr_tag(word) == Some(TAG_CONS) {
-        let pair = heap
-            .object_tail(word, TAG_CONS)
-            .and_then(|s| s.get(..2))
-            .map(|p| (p[0], p[1]))
-            .ok_or(HeapErr::BadArg)?;
-        let h = compile_expr_from_heap(heap, atoms, pair.0, bound, consts)?;
-        let t = compile_expr_from_heap(heap, atoms, pair.1, bound, consts)?;
-        return Ok(CompiledExpr::MakeCons(Box::new(h), Box::new(t)));
-    }
-    if heap.ptr_tag(word) == Some(TAG_TUPLE) {
-        let elems = {
-            let tail = heap.object_tail(word, TAG_TUPLE).ok_or(HeapErr::BadArg)?;
-            let hdr = tail.first().ok_or(HeapErr::BadArg)?.0;
-            if (hdr & HDR_SUBTAG_MASK) != HDR_TUPLE {
-                return Err(HeapErr::BadArg);
-            }
-            let arity = RawWord::header_payload(hdr);
-            tail.get(1..1 + arity).ok_or(HeapErr::BadArg)?.to_vec()
-        };
-        if elems.len() == 1 {
-            // Escaped tuple `{{E1, E2, ...}}` or `{{}}` (valid in both guards and bodies)
-            let inner = elems[0];
-            if inner.0 == EMPTY_TUPLE_RAW {
-                return Ok(CompiledExpr::MakeTuple(Vec::new()));
-            }
-            let inner_elems = {
-                let tail = heap.object_tail(inner, TAG_TUPLE).ok_or(HeapErr::BadArg)?;
-                let hdr = tail.first().ok_or(HeapErr::BadArg)?.0;
-                if (hdr & HDR_SUBTAG_MASK) != HDR_TUPLE {
-                    return Err(HeapErr::BadArg);
-                }
-                let arity = RawWord::header_payload(hdr);
-                tail.get(1..1 + arity).ok_or(HeapErr::BadArg)?.to_vec()
-            };
-            let mut out = Vec::with_capacity(inner_elems.len());
-            for e in inner_elems {
-                out.push(compile_expr_from_heap(heap, atoms, e, bound, consts)?);
-            }
-            return Ok(CompiledExpr::MakeTuple(out));
-        }
-        let op_name = elems
-            .first()
-            .and_then(|w| w.as_atom())
-            .and_then(|id| atoms.resolve(id))
-            .ok_or(HeapErr::BadArg)?;
-        if elems.len() == 2 && op_name == "const" {
-            let lit = copy_heap_to_slab_iter(
-                heap,
-                elems[1],
-                SPACE_LITERAL,
-                &mut consts.words,
-                &mut consts.bins,
-                &mut consts.cold,
-                &mut consts.memo,
-            )?;
-            return Ok(CompiledExpr::Const(lit));
-        }
-        if elems.len() == 2 {
-            let op = match op_name.as_str() {
-                "is_integer" => UnaryOp::IsInteger,
-                "is_atom" => UnaryOp::IsAtom,
-                "is_binary" => UnaryOp::IsBinary,
-                "is_bitstring" => UnaryOp::IsBitstring,
-                "is_tuple" => UnaryOp::IsTuple,
-                "is_list" => UnaryOp::IsList,
-                "is_map" => UnaryOp::IsMap,
-                "is_float" => UnaryOp::IsFloat,
-                "is_number" => UnaryOp::IsNumber,
-                "is_boolean" => UnaryOp::IsBoolean,
-                "not" => UnaryOp::Not,
-                "-" => UnaryOp::Neg,
-                "+" => UnaryOp::Plus,
-                "size" => UnaryOp::Size,
-                "tuple_size" => UnaryOp::TupleSize,
-                "byte_size" => UnaryOp::ByteSize,
-                "bnot" => UnaryOp::Bnot,
-                _ => return Err(HeapErr::BadArg),
-            };
-            let a = compile_expr_from_heap(heap, atoms, elems[1], bound, consts)?;
-            return Ok(CompiledExpr::Unary(op, Box::new(a)));
-        }
-        if elems.len() == 3 {
-            let op = match op_name.as_str() {
-                "==" => BinaryOp::EqArith,
-                "=:=" => BinaryOp::EqExact,
-                "=/=" => BinaryOp::NeqExact,
-                "/=" => BinaryOp::NeqArith,
-                "<" => BinaryOp::Lt,
-                "=<" => BinaryOp::Le,
-                ">" => BinaryOp::Gt,
-                ">=" => BinaryOp::Ge,
-                "andalso" => BinaryOp::AndAlso,
-                "orelse" => BinaryOp::OrElse,
-                "and" => BinaryOp::And,
-                "or" => BinaryOp::Or,
-                "xor" => BinaryOp::Xor,
-                "+" => BinaryOp::Add,
-                "-" => BinaryOp::Sub,
-                "*" => BinaryOp::Mul,
-                "div" => BinaryOp::IntDiv,
-                "rem" => BinaryOp::Rem,
-                "band" => BinaryOp::Band,
-                "bor" => BinaryOp::Bor,
-                "bxor" => BinaryOp::Bxor,
-                "bsl" => BinaryOp::Bsl,
-                "bsr" => BinaryOp::Bsr,
-                "element" => BinaryOp::Element,
-                "map_get" => BinaryOp::MapGet,
-                _ => return Err(HeapErr::BadArg),
-            };
-            let a = compile_expr_from_heap(heap, atoms, elems[1], bound, consts)?;
-            let b = compile_expr_from_heap(heap, atoms, elems[2], bound, consts)?;
-            return Ok(CompiledExpr::Binary(op, Box::new(a), Box::new(b)));
-        }
-        return Err(HeapErr::BadArg);
-    }
-    let lit = copy_heap_to_slab_iter(
-        heap,
-        word,
-        SPACE_LITERAL,
-        &mut consts.words,
-        &mut consts.bins,
-        &mut consts.cold,
-        &mut consts.memo,
-    )?;
-    Ok(CompiledExpr::Const(lit))
-}
-
-#[derive(Default)]
-struct EvalScratch {
-    words: Vec<RawWord>,
-}
-
-impl EvalScratch {
-    #[inline(always)]
-    fn clear(&mut self) {
-        self.words.clear();
-    }
-
-    fn alloc_cons(&mut self, h: RawWord, t: RawWord) -> RawWord {
-        let idx = self.words.len();
-        self.words.push(h);
-        self.words.push(t);
-        RawWord::direct(TAG_CONS, SPACE_YOUNG, idx)
-    }
-
-    fn alloc_tuple(&mut self, elems: &[RawWord]) -> RawWord {
-        if elems.is_empty() {
-            return RawWord::EMPTY_TUPLE;
-        }
-        let idx = self.words.len();
-        self.words.push(RawWord::tuple_header(elems.len()));
-        self.words.extend_from_slice(elems);
-        RawWord::direct(TAG_TUPLE, SPACE_YOUNG, idx)
-    }
-
-    fn alloc_float(&mut self, f: f64) -> RawWord {
-        let idx = self.words.len();
-        self.words.push(RawWord::float_header());
-        self.words.push(RawWord(f.to_bits()));
-        RawWord::direct(TAG_BOXED, SPACE_YOUNG, idx)
-    }
-}
-
-#[derive(Clone, Copy)]
-struct EvalSource<'a> {
-    row: &'a DetachedRow,
-    consts: &'a DetachedRow,
-    scratch_words: &'a [RawWord],
-}
-
-impl<'a> TermSource<'a> for EvalSource<'a> {
-    #[inline(always)]
-    fn ptr_tag(self, w: RawWord) -> Option<u64> {
-        let t = w.0 & TAG_MASK;
-        if matches!(t, TAG_CONS | TAG_TUPLE | TAG_BOXED) {
-            Some(t)
-        } else {
-            None
-        }
-    }
-
-    #[inline(always)]
-    fn object_tail(self, raw: RawWord, expected_ptr_tag: u64) -> Option<&'a [RawWord]> {
-        if (raw.0 & TAG_MASK) != expected_ptr_tag {
-            return None;
-        }
-        let idx = raw.ptr_index();
-        match raw.ptr_space() {
-            SPACE_DETACHED => self.row.words.get(idx..),
-            SPACE_LITERAL => self.consts.words.get(idx..),
-            SPACE_YOUNG => self.scratch_words.get(idx..),
-            _ => None,
-        }
-    }
-
-    #[inline(always)]
-    fn refc_slice(self, word: RawWord, bin_id: u32, byte_len: usize) -> Option<&'a [u8]> {
-        match word.ptr_space() {
-            SPACE_DETACHED => self.row.shared_bins.get(bin_id as usize)?.get(..byte_len),
-            SPACE_LITERAL => self
-                .consts
-                .shared_bins
-                .get(bin_id as usize)?
-                .get(..byte_len),
-            _ => None,
-        }
-    }
-
-    fn refc_arc_or_copy(
-        self,
-        word: RawWord,
-        bin_id: u32,
-        byte_len: usize,
-    ) -> Option<Arc<TrackedBinBox>> {
-        let arc = match word.ptr_space() {
-            SPACE_DETACHED => self.row.shared_bins.get(bin_id as usize)?,
-            SPACE_LITERAL => self.consts.shared_bins.get(bin_id as usize)?,
-            _ => return None,
-        };
-        if byte_len == arc.len() {
-            Some(Arc::clone(arc))
-        } else {
-            Some(Arc::new(alloc_tracked_bin_box(arc.get(..byte_len)?)))
-        }
-    }
-
-    fn each_cold_carrier(
-        self,
-        word: RawWord,
-        slot_idx: u32,
-        generation: u32,
-        f: &mut dyn FnMut(&ColdRef),
-    ) {
-        let row = match word.ptr_space() {
-            SPACE_DETACHED => self.row,
-            SPACE_LITERAL => self.consts,
-            _ => return,
-        };
-        row_cold_carriers(row, slot_idx, generation).for_each(f);
-    }
-}
-
-fn match_pattern(
-    pat: &CompiledPat,
-    val: RawWord,
-    row: &DetachedRow,
-    consts: &DetachedRow,
-    bindings: &mut [RawWord; MAX_MATCH_VAR + 1],
-) -> bool {
-    let mut stack: Vec<(&CompiledPat, RawWord)> = Vec::new();
-    let mut cur_pat = pat;
-    let mut cur_val = val;
-
-    loop {
-        let matched = match cur_pat {
-            CompiledPat::Wildcard => true,
-            CompiledPat::Nil => cur_val.0 == NIL_RAW,
-            CompiledPat::Var(v) => {
-                let slot = &mut bindings[*v as usize];
-                if slot.is_non_value() {
-                    *slot = cur_val;
-                    true
-                } else {
-                    term_eq_exact_cross(row, *slot, row, cur_val)
-                }
-            }
-            CompiledPat::Literal(lit) => term_eq_exact_cross(consts, *lit, row, cur_val),
-            CompiledPat::Tuple(pats) => {
-                if pats.is_empty() {
-                    cur_val.0 == EMPTY_TUPLE_RAW
-                } else if (cur_val.0 & TAG_MASK) != TAG_TUPLE {
-                    false
-                } else {
-                    let idx = cur_val.ptr_index();
-                    let Some(tail) = row.words.get(idx..) else {
-                        return false;
-                    };
-                    let Some(&hdr) = tail.first() else {
-                        return false;
-                    };
-                    if (hdr.0 & HDR_SUBTAG_MASK) != HDR_TUPLE
-                        || RawWord::header_payload(hdr.0) != pats.len()
-                    {
-                        return false;
-                    }
-                    let Some(elems) = tail.get(1..1 + pats.len()) else {
-                        return false;
-                    };
-                    for (p, &v) in pats.iter().zip(elems.iter()).rev() {
-                        stack.push((p, v));
-                    }
-                    true
-                }
-            }
-            CompiledPat::Cons(hp, tp) => {
-                if (cur_val.0 & TAG_MASK) != TAG_CONS {
-                    false
-                } else {
-                    let idx = cur_val.ptr_index();
-                    let Some(pair) = row.words.get(idx..idx + 2) else {
-                        return false;
-                    };
-                    stack.push((tp, pair[1]));
-                    stack.push((hp, pair[0]));
-                    true
-                }
-            }
-            CompiledPat::Map(pairs) => {
-                is_map_src(row, cur_val)
-                    && pairs.iter().rev().all(|(key, p)| {
-                        match map_lookup_exact(row, cur_val, consts, *key) {
-                            Some(v) => {
-                                stack.push((p, v));
-                                true
-                            }
-                            None => false,
-                        }
-                    })
-            }
-        };
-        if !matched {
-            return false;
-        }
-        match stack.pop() {
-            Some((np, nv)) => {
-                cur_pat = np;
-                cur_val = nv;
-            }
-            None => return true,
-        }
-    }
-}
-
-#[inline(always)]
-fn eval_bool_atom(b: bool) -> RawWord {
-    if b {
-        RawWord::atom(ATOM_TRUE)
-    } else {
-        RawWord::atom(ATOM_FALSE)
-    }
-}
-
-#[derive(Clone)]
-enum EvalNum {
-    Int(OwnedBigInt),
-    Float(f64),
-}
-
-fn eval_as_num(src: EvalSource<'_>, w: RawWord) -> Option<EvalNum> {
-    if let Some(bv) = OwnedBigInt::from_compare_source(CmpSrc(src), w) {
-        return Some(EvalNum::Int(bv));
-    }
-    let tail = src.object_tail(w, TAG_BOXED)?;
-    let hdr = tail.first()?.0;
-    if (hdr & HDR_SUBTAG_MASK) == HDR_FLOAT {
-        Some(EvalNum::Float(f64::from_bits(tail.get(1)?.0)))
-    } else {
-        None
-    }
-}
-
-#[inline(always)]
-fn map_op_result(is_body: bool, res: Option<RawWord>) -> Option<RawWord> {
-    if res.is_none() && is_body {
-        Some(RawWord::atom(ATOM_EXIT_UPPER))
-    } else {
-        res
-    }
-}
-
-fn eval_expr_to_eval_word(
-    expr: &CompiledExpr,
-    row: &DetachedRow,
-    consts: &DetachedRow,
-    bindings: &[RawWord; MAX_MATCH_VAR + 1],
-    scratch: &mut EvalScratch,
-    atoms: Option<&AtomTable>,
-    is_body: bool,
-) -> Option<RawWord> {
-    match expr {
-        CompiledExpr::Var(v) => {
-            let w = bindings[*v as usize];
-            if w.is_non_value() { None } else { Some(w) }
-        }
-        CompiledExpr::WholeRow => Some(row.root),
-        CompiledExpr::AllBindings => {
-            let mut list = RawWord::nil();
-            for &w in bindings.iter().rev() {
-                if !w.is_non_value() {
-                    list = scratch.alloc_cons(w, list);
-                }
-            }
-            Some(list)
-        }
-        CompiledExpr::Const(w) => Some(*w),
-        CompiledExpr::Nil => Some(RawWord::nil()),
-        CompiledExpr::MakeTuple(elems) => {
-            let mut vals = Vec::with_capacity(elems.len());
-            for e in elems {
-                vals.push(eval_expr_to_eval_word(
-                    e, row, consts, bindings, scratch, atoms, is_body,
-                )?);
-            }
-            Some(scratch.alloc_tuple(&vals))
-        }
-        CompiledExpr::MakeCons(h, t) => {
-            let hv = eval_expr_to_eval_word(h, row, consts, bindings, scratch, atoms, is_body)?;
-            let tv = eval_expr_to_eval_word(t, row, consts, bindings, scratch, atoms, is_body)?;
-            Some(scratch.alloc_cons(hv, tv))
-        }
-        CompiledExpr::Unary(op, a) => {
-            let av = eval_expr_to_eval_word(a, row, consts, bindings, scratch, atoms, is_body)?;
-            let res = eval_unary_op(*op, row, consts, scratch, av);
-            map_op_result(is_body, res)
-        }
-        CompiledExpr::Binary(op, a, b) => {
-            if *op == BinaryOp::AndAlso {
-                let av = eval_expr_to_eval_word(a, row, consts, bindings, scratch, atoms, is_body)?;
-                if av == RawWord::atom(ATOM_FALSE) {
-                    return Some(av);
-                }
-                if av != RawWord::atom(ATOM_TRUE) {
-                    return map_op_result(is_body, None);
-                }
-                return eval_expr_to_eval_word(b, row, consts, bindings, scratch, atoms, is_body);
-            }
-            if *op == BinaryOp::OrElse {
-                let av = eval_expr_to_eval_word(a, row, consts, bindings, scratch, atoms, is_body)?;
-                if av == RawWord::atom(ATOM_TRUE) {
-                    return Some(av);
-                }
-                if av != RawWord::atom(ATOM_FALSE) {
-                    return map_op_result(is_body, None);
-                }
-                return eval_expr_to_eval_word(b, row, consts, bindings, scratch, atoms, is_body);
-            }
-            let av = eval_expr_to_eval_word(a, row, consts, bindings, scratch, atoms, is_body)?;
-            let bv = eval_expr_to_eval_word(b, row, consts, bindings, scratch, atoms, is_body)?;
-            let res = eval_binary_op(*op, row, consts, scratch, atoms, av, bv);
-            map_op_result(is_body, res)
-        }
-    }
-}
-
-fn eval_unary_op(
-    op: UnaryOp,
-    row: &DetachedRow,
-    consts: &DetachedRow,
-    scratch: &mut EvalScratch,
-    av: RawWord,
-) -> Option<RawWord> {
-    let src = EvalSource {
-        row,
-        consts,
-        scratch_words: &scratch.words,
-    };
-    match op {
-        UnaryOp::IsInteger => Some(eval_bool_atom(is_integer_src(src, av))),
-        UnaryOp::IsAtom => Some(eval_bool_atom(av.is_atom())),
-        UnaryOp::IsBinary => Some(eval_bool_atom(is_binary_src(src, av, true))),
-        UnaryOp::IsBitstring => Some(eval_bool_atom(is_binary_src(src, av, false))),
-        UnaryOp::IsTuple => Some(eval_bool_atom(
-            av.0 == EMPTY_TUPLE_RAW || src.ptr_tag(av) == Some(TAG_TUPLE),
-        )),
-        UnaryOp::IsList => Some(eval_bool_atom(
-            av.0 == NIL_RAW || src.ptr_tag(av) == Some(TAG_CONS),
-        )),
-        UnaryOp::IsMap => Some(eval_bool_atom(is_map_src(src, av))),
-        UnaryOp::IsFloat => Some(eval_bool_atom(is_boxed_subtag(src, av, HDR_FLOAT))),
-        UnaryOp::IsNumber => Some(eval_bool_atom(
-            is_integer_src(src, av) || is_boxed_subtag(src, av, HDR_FLOAT),
-        )),
-        UnaryOp::IsBoolean => Some(eval_bool_atom(
-            av == RawWord::atom(ATOM_TRUE) || av == RawWord::atom(ATOM_FALSE),
-        )),
-        UnaryOp::Not => {
-            if av == RawWord::atom(ATOM_TRUE) {
-                Some(RawWord::atom(ATOM_FALSE))
-            } else if av == RawWord::atom(ATOM_FALSE) {
-                Some(RawWord::atom(ATOM_TRUE))
-            } else {
-                None
-            }
-        }
-        UnaryOp::Plus => match eval_as_num(src, av)? {
-            EvalNum::Int(_) | EvalNum::Float(_) => Some(av),
-        },
-        UnaryOp::Neg => match eval_as_num(src, av)? {
-            EvalNum::Int(bv) => Some(bv.neg_val().alloc_in_words(&mut scratch.words, SPACE_YOUNG)),
-            EvalNum::Float(f) => Some(scratch.alloc_float(-f)),
-        },
-        UnaryOp::Size => {
-            if av.0 == EMPTY_TUPLE_RAW {
-                Some(RawWord::small(0))
-            } else if src.ptr_tag(av) == Some(TAG_TUPLE) {
-                let tail = src.object_tail(av, TAG_TUPLE)?;
-                let arity = RawWord::header_payload(tail.first()?.0);
-                Some(RawWord::small(arity as i64))
-            } else {
-                binary_byte_size_src(src, av).map(|bytes| RawWord::small(bytes as i64))
-            }
-        }
-        UnaryOp::TupleSize => {
-            if av.0 == EMPTY_TUPLE_RAW {
-                Some(RawWord::small(0))
-            } else if src.ptr_tag(av) == Some(TAG_TUPLE) {
-                let tail = src.object_tail(av, TAG_TUPLE)?;
-                let arity = RawWord::header_payload(tail.first()?.0);
-                Some(RawWord::small(arity as i64))
-            } else {
-                None
-            }
-        }
-        UnaryOp::ByteSize => binary_byte_size_src(src, av).map(|b| RawWord::small(b as i64)),
-        UnaryOp::Bnot => {
-            let bv = OwnedBigInt::from_compare_source(CmpSrc(src), av)?;
-            let res = bv.bnot_val().ok()?;
-            Some(res.alloc_in_words(&mut scratch.words, SPACE_YOUNG))
-        }
-    }
-}
-
-fn eval_binary_op(
-    op: BinaryOp,
-    row: &DetachedRow,
-    consts: &DetachedRow,
-    scratch: &mut EvalScratch,
-    atoms: Option<&AtomTable>,
-    av: RawWord,
-    bv: RawWord,
-) -> Option<RawWord> {
-    let src = EvalSource {
-        row,
-        consts,
-        scratch_words: &scratch.words,
-    };
-    match op {
-        BinaryOp::EqExact => Some(eval_bool_atom(term_eq_exact_cross(src, av, src, bv))),
-        BinaryOp::NeqExact => Some(eval_bool_atom(!term_eq_exact_cross(src, av, src, bv))),
-        BinaryOp::EqArith
-        | BinaryOp::NeqArith
-        | BinaryOp::Lt
-        | BinaryOp::Le
-        | BinaryOp::Gt
-        | BinaryOp::Ge => {
-            let ord = match atoms {
-                Some(tbl) => tbl.with_read_slice(|slice| {
-                    let res = |id: u32| slice.get(id as usize).map(String::as_str).unwrap_or("");
-                    term_cmp_cross(src, av, src, bv, false, Some(&res))
-                }),
-                None => term_cmp_cross(src, av, src, bv, false, None),
-            };
-            let ok = match op {
-                BinaryOp::EqArith => ord == Ordering::Equal,
-                BinaryOp::NeqArith => ord != Ordering::Equal,
-                BinaryOp::Lt => ord == Ordering::Less,
-                BinaryOp::Le => ord != Ordering::Greater,
-                BinaryOp::Gt => ord == Ordering::Greater,
-                BinaryOp::Ge => ord != Ordering::Less,
-                _ => unreachable!(),
-            };
-            Some(eval_bool_atom(ok))
-        }
-        BinaryOp::And | BinaryOp::Or | BinaryOp::Xor => {
-            let ba = match av {
-                w if w == RawWord::atom(ATOM_TRUE) => true,
-                w if w == RawWord::atom(ATOM_FALSE) => false,
-                _ => return None,
-            };
-            let bb = match bv {
-                w if w == RawWord::atom(ATOM_TRUE) => true,
-                w if w == RawWord::atom(ATOM_FALSE) => false,
-                _ => return None,
-            };
-            let out = match op {
-                BinaryOp::And => ba && bb,
-                BinaryOp::Or => ba || bb,
-                BinaryOp::Xor => ba ^ bb,
-                _ => unreachable!(),
-            };
-            Some(eval_bool_atom(out))
-        }
-        BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul => {
-            match (eval_as_num(src, av)?, eval_as_num(src, bv)?) {
-                (EvalNum::Int(ia), EvalNum::Int(ib)) => {
-                    let res = match op {
-                        BinaryOp::Add => ia.add_signed(&ib).ok()?,
-                        BinaryOp::Sub => ia.sub_signed(&ib).ok()?,
-                        BinaryOp::Mul => ia.mul_signed(&ib).ok()?,
-                        _ => unreachable!(),
-                    };
-                    Some(res.alloc_in_words(&mut scratch.words, SPACE_YOUNG))
-                }
-                (na, nb) => {
-                    let fa = match na {
-                        EvalNum::Float(f) => f,
-                        EvalNum::Int(i) => i.to_f64()?,
-                    };
-                    let fb = match nb {
-                        EvalNum::Float(f) => f,
-                        EvalNum::Int(i) => i.to_f64()?,
-                    };
-                    let out = match op {
-                        BinaryOp::Add => fa + fb,
-                        BinaryOp::Sub => fa - fb,
-                        BinaryOp::Mul => fa * fb,
-                        _ => unreachable!(),
-                    };
-                    if !out.is_finite() {
-                        return None;
-                    }
-                    Some(scratch.alloc_float(out))
-                }
-            }
-        }
-        BinaryOp::IntDiv | BinaryOp::Rem => {
-            let ia = OwnedBigInt::from_compare_source(CmpSrc(src), av)?;
-            let ib = OwnedBigInt::from_compare_source(CmpSrc(src), bv)?;
-            let (q, r) = ia.div_rem_signed(&ib)?;
-            let res = if op == BinaryOp::IntDiv { q } else { r };
-            Some(res.alloc_in_words(&mut scratch.words, SPACE_YOUNG))
-        }
-        BinaryOp::Band | BinaryOp::Bor | BinaryOp::Bxor => {
-            let ia = OwnedBigInt::from_compare_source(CmpSrc(src), av)?;
-            let ib = OwnedBigInt::from_compare_source(CmpSrc(src), bv)?;
-            let bop = match op {
-                BinaryOp::Band => BitOp::And,
-                BinaryOp::Bor => BitOp::Or,
-                BinaryOp::Bxor => BitOp::Xor,
-                _ => unreachable!(),
-            };
-            let res = ia.bitwise_op(&ib, bop).ok()?;
-            Some(res.alloc_in_words(&mut scratch.words, SPACE_YOUNG))
-        }
-        BinaryOp::Bsl | BinaryOp::Bsr => {
-            let ia = OwnedBigInt::from_compare_source(CmpSrc(src), av)?;
-            let sh = OwnedBigInt::from_compare_source(CmpSrc(src), bv)?;
-            let res = if op == BinaryOp::Bsl {
-                ia.bsl_signed(&sh).ok()?
-            } else {
-                ia.bsr_signed(&sh).ok()?
-            };
-            Some(res.alloc_in_words(&mut scratch.words, SPACE_YOUNG))
-        }
-        BinaryOp::Element => {
-            let pos = av.as_small()?;
-            if pos <= 0 || src.ptr_tag(bv) != Some(TAG_TUPLE) {
-                return None;
-            }
-            let tail = src.object_tail(bv, TAG_TUPLE)?;
-            let arity = RawWord::header_payload(tail.first()?.0);
-            let pos_u = pos as usize;
-            if pos_u > arity {
-                return None;
-            }
-            tail.get(pos_u).copied()
-        }
-        BinaryOp::MapGet => map_lookup_exact(src, bv, src, av),
-        BinaryOp::AndAlso | BinaryOp::OrElse => unreachable!(),
-    }
-}
-
-#[inline(always)]
-fn is_boxed_subtag<'a, S: TermSource<'a>>(src: S, w: RawWord, subtag: u64) -> bool {
-    let Some(tail) = src.object_tail(w, TAG_BOXED) else {
-        return false;
-    };
-    tail.first()
-        .is_some_and(|h| (h.0 & HDR_SUBTAG_MASK) == subtag)
-}
-
-#[inline(always)]
-fn is_integer_src<'a, S: TermSource<'a>>(src: S, w: RawWord) -> bool {
-    w.as_small().is_some() || is_boxed_subtag(src, w, HDR_BIG_INT)
-}
-
-#[inline(always)]
-fn is_map_src<'a, S: TermSource<'a>>(src: S, w: RawWord) -> bool {
-    let Some(tail) = src.object_tail(w, TAG_BOXED) else {
-        return false;
-    };
-    tail.first()
-        .is_some_and(|h| matches!(h.0 & HDR_SUBTAG_MASK, HDR_FLATMAP | HDR_HAMT_NODE))
-}
-
-#[inline(always)]
-fn is_binary_src<'a, S: TermSource<'a>>(src: S, w: RawWord, require_byte_aligned: bool) -> bool {
-    let Some(tail) = src.object_tail(w, TAG_BOXED) else {
-        return false;
-    };
-    let Some(&hdr) = tail.first() else {
-        return false;
-    };
-    match hdr.0 & HDR_SUBTAG_MASK {
-        HDR_HEAP_BIN | HDR_REFC_BIN => true,
-        HDR_SUB_BIN => {
-            if !require_byte_aligned {
-                return true;
-            }
-            let (bit_len_rem, _) = RawWord::sub_bin_rem_bits(hdr.0);
-            bit_len_rem == 0
-        }
-        _ => false,
-    }
-}
-
-#[inline(always)]
-fn binary_byte_size_src<'a, S: TermSource<'a>>(src: S, w: RawWord) -> Option<usize> {
-    let tail = src.object_tail(w, TAG_BOXED)?;
-    let hdr = tail.first()?.0;
-    match hdr & HDR_SUBTAG_MASK {
-        HDR_HEAP_BIN | HDR_REFC_BIN => Some(RawWord::header_payload(hdr)),
-        HDR_SUB_BIN => {
-            let len_word = tail.get(3)?.0 as usize;
-            let (bit_len_rem, _) = RawWord::sub_bin_rem_bits(hdr);
-            Some(len_word + usize::from(bit_len_rem != 0))
-        }
-        _ => None,
-    }
-}
-
-// ============================================================================
-// Call-Trace `CompiledTraceMatchSpec` (`erlang:trace_pattern/2,3`)
-// ============================================================================
-
-#[derive(Clone)]
-enum TraceBodyAction {
-    ReturnTrace,
-    ExceptionTrace,
-    Message(CompiledExpr),
-    Caller,
-    Expr(CompiledExpr),
-}
-
-#[derive(Clone)]
-struct CompiledTraceClause {
-    head: CompiledPat,
-    guards: Vec<CompiledExpr>,
-    body: Vec<TraceBodyAction>,
-}
-
-/// Evaluation outcome of a `CompiledTraceMatchSpec` on a traced call's `[Arg0, ...]` list.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct TraceMatchOutcome {
-    pub matched: bool,
-    pub suppress_call: bool,
-    pub return_trace: bool,
-    pub exception_trace: bool,
-    pub message: Option<RawWord>,
-}
-
-/// Compiled `erlang:trace_pattern/2,3` match specification reusing `DirectMatchSpec`'s
-/// pattern matcher, guard evaluator, and `SPACE_LITERAL` constant slab.
-pub struct CompiledTraceMatchSpec {
-    clauses: Vec<CompiledTraceClause>,
-    consts: DetachedRow,
-}
-
-impl CompiledTraceMatchSpec {
-    /// Unconditional `[{'_', [], []}]` trace pattern (`MatchSpec = true`).
-    pub fn compile_all_true() -> Self {
-        let mut words: EtsWordVec = Vec::with_capacity_in(1, OriginAlloc::new());
-        words.push(RawWord::nil());
-        Self {
-            clauses: vec![CompiledTraceClause {
-                head: CompiledPat::Wildcard,
-                guards: Vec::new(),
-                body: Vec::new(),
-            }],
-            consts: DetachedRow {
-                words,
-                shared_bins: Vec::new_in(OriginAlloc::new()),
-                cold_refs: Vec::new_in(OriginAlloc::new()),
-                root: RawWord::nil(),
-            },
-        }
-    }
-
-    /// Compiles a trace match-spec list `[ {HeadPattern, [Guard...], [ActionOrExpr...]} ]`
-    /// directly from `HeapMut` (permitting empty `[]` body lists and `{return_trace}`,
-    /// `{exception_trace}`, `{message, Expr}`, and `{caller}` actions).
-    /// OTP's compile-time checks for a trace event allowing `permissions` run first.
-    pub fn compile_from_heap(
-        heap: &mut HeapMut<'_>,
-        atoms: &AtomTable,
-        ms_word: RawWord,
-        permissions: Permissions,
-    ) -> Result<Self, HeapErr> {
-        let ms_word = checked_spec(heap, atoms, ms_word, Dialect::Trace, permissions)?;
-        let mut const_words: EtsWordVec = Vec::with_capacity_in(16, OriginAlloc::new());
-        const_words.push(RawWord::nil());
-        let mut const_bins: EtsBinVec = Vec::new_in(OriginAlloc::new());
-        let mut const_memo: HashMap<u64, RawWord> = HashMap::new();
-
-        let mut raw_clauses = Vec::new();
-        let mut cur = ms_word;
-        while cur.0 != NIL_RAW {
-            let (hw, tw) = {
-                let Some(pair) = heap.object_tail(cur, TAG_CONS).and_then(|s| s.get(..2)) else {
-                    return Err(HeapErr::BadArg);
-                };
-                (pair[0], pair[1])
-            };
-            raw_clauses.push(hw);
-            cur = tw;
-        }
-        if raw_clauses.is_empty() {
-            return Err(HeapErr::BadArg);
-        }
-
-        let mut compiled = Vec::with_capacity(raw_clauses.len());
-        for clause_w in raw_clauses {
-            let (h_w, g_w, b_w) = {
-                let tail = heap
-                    .object_tail(clause_w, TAG_TUPLE)
-                    .ok_or(HeapErr::BadArg)?;
-                let hdr = tail.first().ok_or(HeapErr::BadArg)?.0;
-                if (hdr & HDR_SUBTAG_MASK) != HDR_TUPLE || RawWord::header_payload(hdr) != 3 {
-                    return Err(HeapErr::BadArg);
-                }
-                (tail[1], tail[2], tail[3])
-            };
-            let mut bound_mask = [false; MAX_MATCH_VAR + 1];
-            let head = compile_pat_from_heap(heap, atoms, h_w, &mut bound_mask, &mut consts)?;
-
-            let mut guards = Vec::new();
-            let mut g_cur = g_w;
-            while g_cur.0 != NIL_RAW {
-                let (gw, gt) = {
-                    let pair = heap
-                        .object_tail(g_cur, TAG_CONS)
-                        .and_then(|s| s.get(..2))
-                        .ok_or(HeapErr::BadArg)?;
-                    (pair[0], pair[1])
-                };
-                guards.push(compile_expr_from_heap(
-                    heap,
-                    atoms,
-                    gw,
-                    &bound_mask,
-                    &mut consts,
-                )?);
-                g_cur = gt;
-            }
-
-            let mut body = Vec::new();
-            let mut b_cur = b_w;
-            while b_cur.0 != NIL_RAW {
-                let (bw, bt) = {
-                    let pair = heap
-                        .object_tail(b_cur, TAG_CONS)
-                        .and_then(|s| s.get(..2))
-                        .ok_or(HeapErr::BadArg)?;
-                    (pair[0], pair[1])
-                };
-                b_cur = bt;
-                let action =
-                    compile_trace_action_from_heap(heap, atoms, bw, &bound_mask, &mut consts)?;
-                body.push(action);
-            }
-            compiled.push(CompiledTraceClause { head, guards, body });
-        }
-        Ok(Self {
-            clauses: compiled,
-            consts: consts.into_row(),
-        })
-    }
-
-    /// Evaluates `self` against `args_list_word` (`[Arg0, ..., Arg_{arity-1}]`) on `heap`.
-    pub fn evaluate(
-        &self,
-        args_list_word: RawWord,
-        heap: &mut HeapMut<'_>,
-        atoms: Option<&AtomTable>,
-        caller_word: RawWord,
-    ) -> TraceMatchOutcome {
-        let Ok(row) = DetachedRow::from_heap_mut(heap, args_list_word) else {
-            return TraceMatchOutcome::default();
-        };
-        let mut scratch = EvalScratch::default();
-        for clause in &self.clauses {
-            let mut bindings = [RawWord::NON_VALUE; MAX_MATCH_VAR + 1];
-            if !match_pattern(&clause.head, row.root, &row, &self.consts, &mut bindings) {
-                continue;
-            }
-            scratch.clear();
-            let mut guards_ok = true;
-            for g in &clause.guards {
-                match eval_expr_to_eval_word(
-                    g,
-                    &row,
-                    &self.consts,
-                    &bindings,
-                    &mut scratch,
-                    atoms,
-                    false,
-                ) {
-                    Some(w) if !w.is_direct_ptr() && w == RawWord::atom(ATOM_TRUE) => {}
-                    _ => {
-                        guards_ok = false;
-                        break;
-                    }
-                }
-            }
-            if !guards_ok {
-                continue;
-            }
-
-            let mut out = TraceMatchOutcome {
-                matched: true,
-                suppress_call: false,
-                return_trace: false,
-                exception_trace: false,
-                message: None,
-            };
-            for act in &clause.body {
-                match act {
-                    TraceBodyAction::ReturnTrace => {
-                        out.return_trace = true;
-                    }
-                    TraceBodyAction::ExceptionTrace => {
-                        out.return_trace = true;
-                        out.exception_trace = true;
-                    }
-                    TraceBodyAction::Caller => {
-                        let _ = caller_word;
-                    }
-                    TraceBodyAction::Message(expr) => {
-                        if let Some(ev_w) = eval_expr_to_eval_word(
-                            expr,
-                            &row,
-                            &self.consts,
-                            &bindings,
-                            &mut scratch,
-                            atoms,
-                            true,
-                        ) {
-                            let esrc = EvalSource {
-                                row: &row,
-                                consts: &self.consts,
-                                scratch_words: &scratch.words,
-                            };
-                            let msg_w = copy_term_source_to_heap(esrc, ev_w, heap);
-                            if msg_w == RawWord::atom(ATOM_FALSE) {
-                                out.suppress_call = true;
-                                out.message = None;
-                            } else if msg_w == RawWord::atom(ATOM_TRUE) {
-                                out.suppress_call = false;
-                                out.message = None;
-                            } else {
-                                out.suppress_call = false;
-                                out.message = Some(msg_w);
-                            }
-                        }
-                    }
-                    TraceBodyAction::Expr(expr) => {
-                        let _ = eval_expr_to_eval_word(
-                            expr,
-                            &row,
-                            &self.consts,
-                            &bindings,
-                            &mut scratch,
-                            atoms,
-                            true,
-                        );
-                    }
-                }
-            }
-            return out;
-        }
-        TraceMatchOutcome::default()
-    }
-}
-
-fn compile_trace_action_from_heap(
-    heap: &mut HeapMut<'_>,
-    atoms: &AtomTable,
-    word: RawWord,
-    bound: &[bool; MAX_MATCH_VAR + 1],
-    consts: &mut ConstPool,
-) -> Result<TraceBodyAction, HeapErr> {
-    if heap.ptr_tag(word) == Some(TAG_TUPLE) {
-        let tup_elems = {
-            let tail = heap.object_tail(word, TAG_TUPLE).ok_or(HeapErr::BadArg)?;
-            let hdr = tail.first().ok_or(HeapErr::BadArg)?.0;
-            if (hdr & HDR_SUBTAG_MASK) != HDR_TUPLE {
-                return Err(HeapErr::BadArg);
-            }
-            let arity = RawWord::header_payload(hdr);
-            tail.get(1..1 + arity).ok_or(HeapErr::BadArg)?.to_vec()
-        };
-        if let Some(tag_name) = tup_elems
-            .first()
-            .and_then(|w| w.as_atom())
-            .and_then(|id| atoms.resolve(id))
-        {
-            match (tag_name.as_str(), tup_elems.len()) {
-                ("return_trace" | "return", 1) => return Ok(TraceBodyAction::ReturnTrace),
-                ("exception_trace", 1) => return Ok(TraceBodyAction::ExceptionTrace),
-                ("caller", 1) => return Ok(TraceBodyAction::Caller),
-                ("silent", 2) => return Ok(TraceBodyAction::Caller),
-                ("message", 2) => {
-                    let expr = compile_expr_from_heap(heap, atoms, tup_elems[1], bound, consts)?;
-                    return Ok(TraceBodyAction::Message(expr));
-                }
-                _ => {}
-            }
-        }
-    }
-    let expr = compile_expr_from_heap(heap, atoms, word, bound, consts)?;
-    Ok(TraceBodyAction::Expr(expr))
-}
-
-impl From<CodecError> for HeapErr {
-    fn from(error: CodecError) -> Self {
-        match error {
-            CodecError::BadArg => Self::BadArg,
-            CodecError::SystemLimit => Self::SystemLimit,
-        }
-    }
 }
