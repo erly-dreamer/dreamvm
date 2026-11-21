@@ -11139,14 +11139,19 @@ fn try_eval_host_boot_bif(
             }
         }
         // OTP `beam_bif_load.c` `code_get_debug_info_1`: `badarg` for a non-atom or
-        // an unloaded module, `none` without a debug table, and `[]` for a debug
-        // table when debugger support (`+D`) is off, which is the only mode here.
+        // an unloaded module, `none` without a debug table, and otherwise the items
+        // an instrumented `debug_line` located, `[]` for a module loaded without
+        // line-breakpoint instrumentation.
         ("code", "get_debug_info", 1) => {
+            // `Some(Some(list))` for a debug table, `Some(None)` for none.
             let loaded_debug = env.regs[0].as_atom().and_then(|m_atom| {
+                let listing = |m: &dreamvm_core_code::CodeModule| {
+                    m.has_debug_table.then_some(m.debug_info_lit)
+                };
                 if let Some(module) = cs.get_active(m_atom) {
-                    Some(module.has_debug_table)
+                    Some(listing(module))
                 } else if m_atom == env.module.name_atom {
-                    Some(env.module.has_debug_table)
+                    Some(listing(env.module))
                 } else {
                     atoms
                         .resolve(m_atom)
@@ -11154,7 +11159,7 @@ fn try_eval_host_boot_bif(
                             is_preloaded_module_name(&s)
                                 || is_pure_native_bif_module(Some(cs), m_atom, &s)
                         })
-                        .then_some(false)
+                        .then_some(None)
                 }
             });
             match loaded_debug {
@@ -11165,8 +11170,8 @@ fn try_eval_host_boot_bif(
                     ATOM_ERROR,
                     RawWord::atom(ATOM_BADARG),
                 ))),
-                Some(true) => Some(Ok(RawWord::nil())),
-                Some(false) => Some(Ok(RawWord::atom(atoms.intern("none")))),
+                Some(Some(listing)) => Some(Ok(listing)),
+                Some(None) => Some(Ok(RawWord::atom(atoms.intern("none")))),
             }
         }
         ("code", "which", 1) => {

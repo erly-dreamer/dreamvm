@@ -1655,6 +1655,9 @@ pub struct CodeModule {
     pub line_breakpoints_instrumented: bool,
     /// Each instrumented `debug_line`'s [`Opcode::BDebugLine`] pc and line, in pc order.
     pub debug_line_sites: Box<[DebugLineSite], OriginAlloc<Code>>,
+    /// `code:get_debug_info/1`'s literal list for a module with a debug table:
+    /// its located items when loaded instrumented, else `[]`.
+    pub debug_info_lit: RawWord,
     pub lit_table_roots: Box<[RawWord], OriginAlloc<Code>>,
     pub imports_table: Box<[ImportDesc], OriginAlloc<Code>>,
     pub exports_table: Box<[FunLabelDesc], OriginAlloc<Code>>,
@@ -1744,6 +1747,7 @@ impl CodeModule {
             has_debug_table: false,
             line_breakpoints_instrumented: false,
             debug_line_sites: alloc_code_slice(&[]),
+            debug_info_lit: RawWord::nil(),
             lit_table_roots: alloc_code_slice(&[]),
             imports_table: alloc_code_slice(&[]),
             exports_table: alloc_code_slice(&[]),
@@ -3500,6 +3504,7 @@ impl CodeServer {
         }
         module.attributes_lit = shift_lit_ptr(module.attributes_lit, delta);
         module.compile_info_lit = shift_lit_ptr(module.compile_info_lit, delta);
+        module.debug_info_lit = shift_lit_ptr(module.debug_info_lit, delta);
         for lit_root in module.lit_table_roots.iter_mut() {
             *lit_root = shift_lit_ptr(*lit_root, delta);
         }

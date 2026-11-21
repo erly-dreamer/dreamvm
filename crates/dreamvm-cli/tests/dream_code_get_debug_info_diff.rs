@@ -14,9 +14,8 @@
 //! (`BIF_UNDEF_IF_NO_DEBUGGER_SUPPORT` in `erts/emulator/beam/erl_debugger.c`),
 //! and answers `code:get_debug_info/1` with `none` (no debug table) or `[]` (a
 //! debug table whose items are only recorded with debugger support). DREAM
-//! supports exactly that configuration and the first test compares it live.
-//! The `+D` cases (listing the debug info, toggling instrumentation, enabling
-//! support at run time) are a planned capability and stay known-red.
+//! The first test compares that; the others compare the `+D` run and enabling
+//! support at run time.
 
 mod support;
 
@@ -67,7 +66,7 @@ unsupported() ->
     line("peek_xreg", guarded(fun() -> erl_debugger:peek_xreg(self(), 0, 0) end)),
     halt(0).
 
-%% Planned capability: started with `+D`.
+%% Started with `+D`.
 enabled() ->
     _ = erts_debug:set_internal_state(available_internal_state, true),
     common(),
@@ -88,7 +87,7 @@ enabled() ->
     line("toggle_not_map", guarded(fun() -> erl_debugger:toggle_instrumentations(not_a_map) end)),
     halt(0).
 
-%% Planned capability: enabling debugger support at run time.
+%% Enabling debugger support at run time.
 late_enable() ->
     _ = erts_debug:set_internal_state(available_internal_state, true),
     common(),
@@ -139,13 +138,11 @@ fn debug_info_without_debugger_support_matches_pinned_otp() {
 }
 
 #[test]
-#[ignore = "PLANNED CAPABILITY: debugger support (+D): code:get_debug_info/1 listing and erl_debugger instrumentation toggles"]
-fn planned_debugger_support_debug_info_matches_pinned_otp() {
+fn debugger_support_debug_info_matches_pinned_otp() {
     compare("debug info with +D", &["+D"], "enabled");
 }
 
 #[test]
-#[ignore = "PLANNED CAPABILITY: enabling debugger support at run time through erts_debug:set_internal_state(debugger_support, true)"]
-fn planned_late_debugger_enable_matches_pinned_otp() {
+fn late_debugger_enable_matches_pinned_otp() {
     compare("late debugger enable", &[], "late_enable");
 }

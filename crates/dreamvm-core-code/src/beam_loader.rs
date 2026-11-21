@@ -347,13 +347,15 @@ pub fn load_beam_module_with(
     if let Some(recs_chunk) = parsed.chunk(b"Recs") {
         ctx.decode_and_intern_recs_chunk(recs_chunk.data, parsed.atoms(), &lit_terms)?;
     }
-    let has_debug_table = if let Some(dbgb_chunk) = parsed.chunk(b"DbgB") {
-        crate::debug_info::decode_dbgb_chunk(dbgb_chunk.data, parsed.atoms(), &lit_terms)
-            .map_err(BeamLoadError::DebugInfoChunk)?;
-        true
-    } else {
-        false
+    // A chunk of another version is ignored, as OTP ignores it.
+    let debug_info = match parsed.chunk(b"DbgB") {
+        Some(dbgb_chunk) => {
+            crate::debug_info::decode_dbgb_chunk(dbgb_chunk.data, parsed.atoms(), &lit_terms)
+                .map_err(BeamLoadError::DebugInfoChunk)?
+        }
+        None => None,
     };
+    let has_debug_table = debug_info.is_some();
     let default_source = format!("{}.erl", disasm.module.as_str());
     let named_files: std::collections::HashSet<&str> = line_table
         .as_ref()
@@ -481,6 +483,22 @@ pub fn load_beam_module_with(
         }
     }
 
+    // `code:get_debug_info/1` lists only the items an instrumented `debug_line`
+    // located (`asm_load.c` sets `location_index` on `i_debug_line`).
+    let debug_info_lit = match &debug_info {
+        Some(info) if options.line_breakpoints => {
+            let mut item_lines = vec![None; info.items.len()];
+            for &(item, line) in &ctx.debug_item_lines {
+                if let Some(slot) = item_lines.get_mut(item) {
+                    *slot = Some(line);
+                }
+            }
+            let entries = crate::debug_info::debug_info_entries(info, &item_lines);
+            ctx.materialize_debug_info(&entries)?
+        }
+        _ => RawWord::nil(),
+    };
+
     Ok(ctx.finish(
         functions,
         exports,
@@ -492,6 +510,7 @@ pub fn load_beam_module_with(
             attributes_lit,
             compile_info_lit,
             has_debug_table,
+            debug_info_lit,
             imports_table,
             exports_table,
             locals_table,
@@ -550,6 +569,7 @@ struct BeamLoadedMeta {
     attributes_lit: RawWord,
     compile_info_lit: RawWord,
     has_debug_table: bool,
+    debug_info_lit: RawWord,
     imports_table: Vec<ImportDesc>,
     exports_table: Vec<FunLabelDesc>,
     locals_table: Vec<FunLabelDesc>,
@@ -593,6 +613,8 @@ struct LowerCtx<'a> {
     /// The line of the `debug_line` being lowered.
     debug_line: u32,
     debug_line_sites: Vec<DebugLineSite>,
+    /// `(DbgB item index, line)` of each instrumented `debug_line`.
+    debug_item_lines: Vec<(usize, u32)>,
 }
 
 impl<'a> LowerCtx<'a> {
@@ -629,6 +651,7 @@ impl<'a> LowerCtx<'a> {
             line_breakpoints: false,
             debug_line: 0,
             debug_line_sites: Vec::new(),
+            debug_item_lines: Vec::new(),
         }
     }
 
@@ -756,6 +779,7 @@ impl<'a> LowerCtx<'a> {
             has_debug_table: meta.has_debug_table,
             line_breakpoints_instrumented: self.line_breakpoints,
             debug_line_sites: alloc_code_slice(&self.debug_line_sites),
+            debug_info_lit: meta.debug_info_lit,
             lit_table_roots: alloc_code_slice(&self.lit_table_roots),
             imports_table: alloc_code_slice(&meta.imports_table),
             exports_table: alloc_code_slice(&meta.exports_table),
@@ -1132,6 +1156,44 @@ impl<'a> LowerCtx<'a> {
         }
     }
 
+    /// `code:get_debug_info/1`'s literal list. Each entry's map keeps OTP's key
+    /// order, `frame_size, vars, calls`, which `MAP3` in `code_get_debug_info_1`
+    /// stores as given rather than in map-key order, so it prints and compares
+    /// as OTP's does.
+    fn materialize_debug_info(
+        &mut self,
+        entries: &[crate::debug_info::DebugInfoEntry],
+    ) -> Result<RawWord, BeamLoadError> {
+        let keys = [
+            RawWord::atom(self.atoms.intern("frame_size")),
+            RawWord::atom(self.atoms.intern("vars")),
+            RawWord::atom(self.atoms.intern("calls")),
+        ];
+        let mut list = RawWord::nil();
+        for entry in entries.iter().rev() {
+            let vals = [
+                self.materialize_etf_term(&entry.frame_size)?,
+                self.materialize_etf_term(&entry.vars)?,
+                self.materialize_etf_term(&entry.calls)?,
+            ];
+            let line = self.materialize_etf_term(&entry.line)?;
+            let flags = compute_flatmap_flags(&keys);
+            let kt_word = self.push_lit_tuple(&keys);
+            let map_idx = self.lit_words.len();
+            self.lit_words
+                .push(RawWord::flatmap_header(vals.len(), flags));
+            self.lit_words.push(kt_word);
+            self.lit_words.extend_from_slice(&vals);
+            let map = RawWord::direct(TAG_BOXED, SPACE_LITERAL, map_idx);
+            let pair = self.push_lit_tuple(&[line, map]);
+            let cons_idx = self.lit_words.len();
+            self.lit_words.push(pair);
+            self.lit_words.push(list);
+            list = RawWord::direct(TAG_CONS, SPACE_LITERAL, cons_idx);
+        }
+        Ok(list)
+    }
+
     /// Sorts literal map pairs into map-key order; `false` when two keys are equal.
     /// Appends an ordinary tuple to the literal area; `{}` is the immediate empty tuple.
     fn push_lit_tuple(&mut self, elems: &[RawWord]) -> RawWord {
@@ -1312,6 +1374,11 @@ impl<'a> LowerCtx<'a> {
                     detail: "live register count out of range",
                 })?;
                 self.x_regs_needed = self.x_regs_needed.max(live.max(4)).min(MAX_X_REGS as u32);
+                if let Some(Operand::U(index)) = args.get(2)
+                    && let Some(item) = usize::try_from(*index).ok().and_then(|i| i.checked_sub(1))
+                {
+                    self.debug_item_lines.push((item, self.debug_line));
+                }
                 let pc = self.insns.len() as u32;
                 self.debug_line_sites.push(DebugLineSite {
                     pc,

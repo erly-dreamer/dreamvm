@@ -724,3 +724,108 @@ impl<'a> Cursor<'a> {
         }
     }
 }
+
+/// One element of `code:get_debug_info/1`'s answer,
+/// `{Line, #{frame_size => FrameSize, vars => Vars, calls => Calls}}`.
+pub struct DebugInfoEntry {
+    pub line: Term,
+    pub frame_size: Term,
+    pub vars: Term,
+    pub calls: Term,
+}
+
+/// `code:get_debug_info/1`'s entries for a module loaded with line-breakpoint
+/// instrumentation (`code_get_debug_info_1` in `beam_bif_load.c`), in item
+/// order, over the items an instrumented `debug_line` located. `item_lines[i]`
+/// is item `i`'s line; an item no `debug_line` names is left out.
+pub fn debug_info_entries(info: &RawDebugInfo, item_lines: &[Option<u32>]) -> Vec<DebugInfoEntry> {
+    info.items
+        .iter()
+        .zip(item_lines)
+        .filter_map(|(item, line)| Some((item, (*line)?)))
+        .map(|(item, line)| {
+            let frame_size = match item.frame_size {
+                RawFrameSize::Entry => Term::Atom(Atom::known("entry")),
+                RawFrameSize::None => Term::Atom(Atom::known("none")),
+                RawFrameSize::Size(n) => int_term(i64::from(n)),
+            };
+            let vars = item
+                .vars
+                .iter()
+                .map(|var| {
+                    let name = match &var.name {
+                        RawVarName::Integer(n) => int_term(*n),
+                        RawVarName::Binary(t) => t.clone(),
+                    };
+                    let (tag, value) = match &var.value {
+                        RawVarValue::X(n) => ("x", int_term(i64::from(*n))),
+                        RawVarValue::Y(n) => ("y", int_term(i64::from(*n))),
+                        RawVarValue::Value(t) => ("value", t.clone()),
+                    };
+                    Term::Tuple(vec![
+                        name,
+                        Term::Tuple(vec![Term::Atom(Atom::known(tag)), value]),
+                    ])
+                })
+                .collect();
+            let calls = item
+                .calls
+                .iter()
+                .map(|call| match call {
+                    RawCall::Local { fun, arity } => {
+                        Term::Tuple(vec![atom_or_binary(fun), int_term(i64::from(*arity))])
+                    }
+                    RawCall::Remote { module, fun, arity } => Term::Tuple(vec![
+                        atom_or_binary(module),
+                        atom_or_binary(fun),
+                        int_term(i64::from(*arity)),
+                    ]),
+                    RawCall::Variable(t) => t.clone(),
+                })
+                .collect();
+            DebugInfoEntry {
+                line: int_term(i64::from(line)),
+                frame_size,
+                vars: proper_list(vars),
+                calls: proper_list(calls),
+            }
+        })
+        .collect()
+}
+
+fn atom_or_binary(value: &RawAtomOrBinary) -> Term {
+    match value {
+        RawAtomOrBinary::Atom(a) => Term::Atom(a.clone()),
+        RawAtomOrBinary::Binary(t) => t.clone(),
+    }
+}
+
+fn proper_list(elements: Vec<Term>) -> Term {
+    if elements.is_empty() {
+        Term::Nil
+    } else {
+        Term::List {
+            elements,
+            tail: Box::new(Term::Nil),
+        }
+    }
+}
+
+fn int_term(n: i64) -> Term {
+    if let Ok(small) = u8::try_from(n) {
+        Term::SmallInteger(small)
+    } else if let Ok(int) = i32::try_from(n) {
+        Term::Integer(int)
+    } else {
+        let digits = n.unsigned_abs().to_le_bytes();
+        let len = digits.iter().rposition(|&d| d != 0).map_or(1, |i| i + 1);
+        Term::BigInt(erly_etf::BigInt {
+            sign: if n < 0 {
+                erly_etf::Sign::Negative
+            } else {
+                erly_etf::Sign::Positive
+            },
+            digits: digits[..len].to_vec(),
+        })
+    }
+}
