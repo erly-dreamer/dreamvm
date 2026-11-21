@@ -7,7 +7,8 @@ use std::sync::{Arc, LazyLock, Mutex, Weak};
 
 use dreamvm_core_bif::compat_v1_shim::{ExcClass, await_dirty_bif_ret, raise_cold_raw};
 use dreamvm_core_bif::nif_rustler_bridge::{
-    CoreRustlerRuntimeAdapter, CoreVmRustlerCallbacks, CoreVmRustlerLease, DetachedTermSlab,
+    ActiveExportFn, CoreRustlerRuntimeAdapter, CoreVmRustlerCallbacks, CoreVmRustlerLease,
+    DetachedTermSlab,
 };
 use dreamvm_core_bif::{BifErr, BifRet, BifVal, CoreBifEnv, RegionOwnerBifExt as _};
 use dreamvm_core_heap::RegionOwner;
@@ -203,9 +204,7 @@ fn lookup_attached_vm_state(resources_key: usize) -> Option<Arc<AttachedCoreVmSt
 }
 
 /// The active-export check of the VM `domain` serves, when it serves one.
-pub(crate) fn vm_active_export(
-    domain: &CoreResourceDomain,
-) -> Option<Arc<dyn Fn(u32, u32, u32) -> bool + Send + Sync>> {
+pub(crate) fn vm_active_export(domain: &CoreResourceDomain) -> Option<ActiveExportFn> {
     lookup_attached_vm_state(domain.table.table_id())
         .map(|state| Arc::clone(&state.callbacks.active_export))
 }

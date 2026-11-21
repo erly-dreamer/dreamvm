@@ -4100,6 +4100,9 @@ impl<'a, 'h> TermSource<'a> for NifHashSource<'a, 'h> {
 #[doc(hidden)]
 pub type WhereisLookupFn = Arc<dyn Fn(&str) -> Option<RawWord> + Send + Sync>;
 
+/// Whether `m:f/arity` (atom indices) names an active export entry of a VM.
+pub type ActiveExportFn = Arc<dyn Fn(u32, u32, u32) -> bool + Send + Sync>;
+
 /// Process-liveness, name-resolution, and detached-slab delivery callbacks supplied
 /// by `CoreVm` to a linked `rustler` compatibility runtime.
 #[doc(hidden)]
@@ -4113,7 +4116,7 @@ pub struct CoreVmRustlerCallbacks {
     pub dirty_done: Arc<dyn Fn(RawWord) -> bool + Send + Sync>,
     /// Whether `m:f/arity` (atom indices) is an active export of loaded code or a
     /// BIF, as safe term decoding requires (`erts_active_export_entry`).
-    pub active_export: Arc<dyn Fn(u32, u32, u32) -> bool + Send + Sync>,
+    pub active_export: ActiveExportFn,
     pub local_node: Arc<dyn Fn() -> String + Send + Sync>,
 }
 
