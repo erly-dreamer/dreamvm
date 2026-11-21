@@ -116,7 +116,6 @@ const ORACLE_GENERATORS: &[&str] = &[
     "gen-logger-oracle",
     "gen-maps-oracle",
     "gen-persistent-term-oracle",
-    "gen-pg-oracle",
     "gen-process-oracle",
     "gen-trace-oracle",
     "gen-zlib-oracle",

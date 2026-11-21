@@ -17,7 +17,6 @@ dreamvm-core-actor = { path = "../dreamvm-core-actor", default-features = false,
 dreamvm-distribution = { path = "../dreamvm-distribution" }
 # The embedded VM a `NamedVm` runs as a node.
 dreamvm-host-runtime = { path = "../dreamvm-host-runtime" }
-dreamvm-bif-pg = { path = "../dreamvm-bif-pg", default-features = false }
 erly-erldist = { workspace = true }
 erly-epmd-host-tokio = { workspace = true }
 erly-epmd-tokio = { workspace = true }

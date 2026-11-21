@@ -62,8 +62,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use dreamvm_bif_pg::core_pg::{CorePgService, set_current_core_pg_service};
-use dreamvm_core_actor::kernel::{CoreCookieReply, CoreDistStartRequest};
+use dreamvm_core_actor::kernel::CoreDistStartRequest;
 use dreamvm_core_actor::{
     CoreSubsystemHooks, DetachedTerm, PidSlotDirectory, SignalEnvelope, alloc_kernel_ref_id,
 };
@@ -236,7 +235,6 @@ pub struct BootNode {
 /// The subsystem hooks of a VM that runs, or can start, a distribution node.
 pub struct NodeVmHooks {
     dir: Arc<PidSlotDirectory>,
-    pg_service: Arc<CorePgService>,
     dist: Arc<DistSlot>,
     tokio_handle: Option<tokio::runtime::Handle>,
     nodes_table: Arc<NodeIdentityTable>,
@@ -252,9 +250,6 @@ impl NodeVmHooks {
     /// qualifies the name `kernel`'s `net_sup` gives a boot node; without one, a
     /// VM that is not distributed answers `not_supported`. Every network
     /// operation runs on `tokio`; without it the VM cannot connect or start a node.
-    ///
-    /// Also starts this VM's `pg` service for the calling thread; each scheduler
-    /// thread picks it up when it starts.
     #[must_use]
     pub fn new(
         parts: NodeVmParts,
@@ -271,30 +266,8 @@ impl NodeVmHooks {
             },
             None => DistState::default(),
         };
-        let (node_name, creation) = match &state.node {
-            Some(n) => (n.local_name().as_str().to_owned(), n.creation()),
-            None => ("nonode@nohost".to_owned(), 0),
-        };
-        let pg_service = Arc::new(CorePgService::new(
-            &node_name,
-            creation,
-            Arc::clone(&parts.dir),
-            Arc::clone(&parts.atoms),
-            Arc::clone(&parts.nodes),
-        ));
-        let _ = set_current_core_pg_service(Some(Arc::clone(&pg_service)));
-        let auth_cookies = Arc::new(AuthCookies {
-            pending: Mutex::new(HashMap::new()),
-            next_request: AtomicU64::new(1),
-            dir: Arc::clone(&parts.dir),
-            atoms: Arc::clone(&parts.atoms),
-        });
-        if let Some(node) = &state.node {
-            node.set_cookie_resolver(Arc::clone(&auth_cookies) as Arc<dyn CoreCookieResolver>);
-        }
         Self {
             dir: Arc::clone(&parts.dir),
-            pg_service,
             dist: Arc::new(DistSlot {
                 state: Mutex::new(state),
                 bringup,
@@ -775,12 +748,7 @@ fn alloc_cons_on_owner(owner: &mut RegionOwner, head: RawWord, tail: RawWord) ->
 }
 
 impl CoreSubsystemHooks for NodeVmHooks {
-    fn on_scheduler_thread_start(&self, _sched_id: u16) {
-        let _ = set_current_core_pg_service(Some(Arc::clone(&self.pg_service)));
-    }
-
     fn on_actor_exit(&self, dead_pid: RawWord, _reason_atom: u32, reason: &DetachedTerm) {
-        self.pg_service.on_process_exit(dead_pid);
         lock_dist(&self.dist.state)
             .node_monitors
             .retain(|&(pid, _)| pid != dead_pid);

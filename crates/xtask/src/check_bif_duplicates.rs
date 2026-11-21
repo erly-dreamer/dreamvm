@@ -40,7 +40,6 @@ pub(crate) fn retain_linked_core_bifs() -> usize {
         + dreamvm_ets::core_bif_link_anchor()
         + dreamvm_bif_file::core_bif_link_anchor()
         + dreamvm_bif_inet::core_bif_link_anchor()
-        + dreamvm_bif_pg::core_bif_link_anchor()
 }
 
 /// Entry point for `cargo xtask check-bif-duplicates`.

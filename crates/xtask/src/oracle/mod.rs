@@ -198,11 +198,11 @@
 //! Spot-check generators (drive OTP over a representative subset to confirm the
 //! pinned toolchain still produces the committed shapes, but do NOT rewrite the
 //! file -- the per-entry values remain hand-captured with OTP citations):
-//!   pg, logger.
+//!   logger.
 //!
 //!   Genuine entanglement reasons (not "we haven't gotten to it"):
-//!   - `pg`, `logger`: require live OTP application state (gen_server / pg
-//!     scopes / kernel) that is not reconstructable from a per-entry headless
+//!   - `logger`: requires live OTP application state (gen_server /
+//!     kernel) that is not reconstructable from a per-entry headless
 //!     expression. Remain spot-check by design.
 //!
 //! Hand-curated (no spot-check generator; conformance via integration tests):
@@ -231,7 +231,6 @@ mod loader;
 mod logger;
 mod maps;
 mod persistent_term;
-mod pg;
 mod process;
 mod trace;
 mod zlib;
@@ -268,7 +267,6 @@ pub use maps::gen_maps_oracle;
 pub(crate) use maps::verify_maps_oracle;
 pub use persistent_term::gen_persistent_term_oracle;
 pub(crate) use persistent_term::verify_persistent_term_oracle;
-pub use pg::gen_pg_oracle;
 pub use process::gen_process_oracle;
 pub(crate) use process::verify_process_oracle;
 pub use trace::{check_trace_oracle, gen_trace_oracle};

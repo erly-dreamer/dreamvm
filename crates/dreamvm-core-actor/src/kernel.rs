@@ -3476,10 +3476,9 @@ pub fn flush_monitor_down_from_mailbox(actor: &mut Actor, mon_ref_id: u64) -> bo
                 let s = read.space_slice(msg.0);
                 let idx = msg.ptr_index();
                 let hdr = s.get(idx)?.0;
+                // `{_, Ref, _, _, _}`, as `erts_internal:flush_monitor_messages/3`
+                // matches, so a `{tag, UserTag}` monitor's message goes too.
                 if (hdr & HDR_SUBTAG_MASK) != HDR_TUPLE || RawWord::header_payload(hdr) != 5 {
-                    return Some(false);
-                }
-                if s.get(idx + 1)?.as_atom() != Some(ATOM_DOWN) {
                     return Some(false);
                 }
                 let ref_w = *s.get(idx + 2)?;

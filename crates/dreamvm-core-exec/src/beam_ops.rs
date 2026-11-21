@@ -993,7 +993,6 @@ fn eval_core_bif_slot(
                         return Some(Err(CoreBifFailure::Fast(BifErr::BadArg, RawWord::nil())));
                     };
                     match *cold {
-                        BifColdOutcome::NotHandled => return None,
                         BifColdOutcome::Exception {
                             class,
                             reason_detached_or_raw,
@@ -1146,7 +1145,6 @@ pub fn try_eval_jit_core_bif_fast(
                     return Some(Err(CoreBifFailure::Fast(BifErr::BadArg, RawWord::nil())));
                 };
                 match *cold {
-                    BifColdOutcome::NotHandled => return None,
                     BifColdOutcome::Exception {
                         class,
                         reason_detached_or_raw,

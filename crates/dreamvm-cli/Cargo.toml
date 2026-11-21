@@ -24,7 +24,6 @@ inventory = { workspace = true }
 dreamvm = { path = "../dreamvm", default-features = false }
 dreamvm-alloc = { path = "../dreamvm-alloc" }
 dreamvm-bif-inet = { path = "../dreamvm-bif-inet" }
-dreamvm-bif-pg = { path = "../dreamvm-bif-pg", default-features = false }
 dreamvm-build = { path = "../dreamvm-build" }
 dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang" }
 dreamvm-config = { path = "../dreamvm-config" }

@@ -12,6 +12,15 @@ owner is unclear. Measure the candidate on relevant controls before expanding
 implementation or validation. The [performance plan](../plans/otp-performance-gap-closure.md)
 owns retention and integrated acceptance.
 
+## `pg` throughput
+
+OTP's own `pg.beam` serves every `pg` scope, including the kernel's default one
+and distributed groups. An earlier native `pg` service may have existed for
+speed, so measure `pg:join/3`, `pg:get_members/2` and membership notification
+throughput in the performance phase against the pinned OTP. A real gap would
+have to justify a native `pg` under ADR 0051 as the selected authority, not as
+a second implementation beside `pg.beam`.
+
 ## Atom-table UTF-8 length checks
 
 `dreamvm-atom-table/src/lib.rs::AtomTable::intern` and `existing` count every

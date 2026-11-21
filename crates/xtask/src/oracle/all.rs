@@ -108,7 +108,6 @@
 //!                             aggregate sweep here runs it in verify-only mode
 //!                             -- regenerate-in-memory + compare, no write --
 //!                             so it never dirties the worktree)
-//!   dreamvm-bif-pg         -- gen-pg-oracle       (pg_oracle.toml)
 //!   dreamvm                -- gen-application-oracle (application_oracle.toml;
 //!                             PARTIAL regenerator: app-not-loaded / set_env
 //!                             round-trip subset authored from OTP, state-
@@ -137,11 +136,11 @@
 //! See ADR 0008 for the oracle curation policy.
 
 use super::{
-    gen_logger_oracle, gen_pg_oracle, verify_application_oracle, verify_asn1_oracle,
-    verify_bif_oracle, verify_code_server_oracle, verify_counters_oracle, verify_crypto_oracle,
-    verify_ets_oracle, verify_gc_oracle, verify_interp_oracle, verify_jiffy_oracle,
-    verify_lists_oracle, verify_loader_oracle, verify_maps_oracle, verify_persistent_term_oracle,
-    verify_process_oracle, verify_zlib_oracle, verify_zstd_oracle,
+    gen_logger_oracle, verify_application_oracle, verify_asn1_oracle, verify_bif_oracle,
+    verify_code_server_oracle, verify_counters_oracle, verify_crypto_oracle, verify_ets_oracle,
+    verify_gc_oracle, verify_interp_oracle, verify_jiffy_oracle, verify_lists_oracle,
+    verify_loader_oracle, verify_maps_oracle, verify_persistent_term_oracle, verify_process_oracle,
+    verify_zlib_oracle, verify_zstd_oracle,
 };
 
 /// Type alias for a single generator row: (subcommand-label, crate-name, generator-fn).
@@ -289,7 +288,6 @@ pub fn gen_all_oracles() -> Result<(), String> {
         // generators are already read-only spot-checks). `gen-asn1-oracle`
         // remains the real regenerator.
         ("gen-asn1-oracle", "dreamvm-bif-asn1", verify_asn1_oracle),
-        ("gen-pg-oracle", "dreamvm-bif-pg", gen_pg_oracle),
         // verify-only: PARTIAL regenerator. The deterministic, environment-
         // independent subset (app-not-loaded / not-started paths + self-contained
         // set_env round-trips) is regenerated in memory by driving each entry's

@@ -136,27 +136,9 @@ fn cold_outcome_variants_exception_yield_trap_mailbox_exit_apply() {
     let atoms = AtomTable::with_bootstrap();
     let mut owner = RegionOwner::with_capacity(128, 128);
 
-    // 1. NotHandled, badarg_culprit, badarith, function_clause, raise, raise_badmap, raise_badfield, raise_user
+    // 1. badarg_culprit, badarith, function_clause, raise, raise_badmap, raise_badfield, raise_user
     owner
         .with_bif_ctx(|ctx| {
-            fn bif_not_handled<'c>(
-                call: &mut CompatNativeCall<'c>,
-                _args: CompatBifArgs<'c>,
-            ) -> CompatOutcome<'c> {
-                call.not_handled()
-            }
-            let mut cold = None;
-            let ret = dispatch_stateless_v1(
-                ctx,
-                &atoms,
-                ResourceTableRef::None,
-                &[],
-                Some(&mut cold),
-                bif_not_handled,
-            );
-            assert_eq!(ret, CompatOutcome::cold_bif_ret());
-            assert!(matches!(cold.as_deref(), Some(BifColdOutcome::NotHandled)));
-
             fn bif_culprit<'c>(
                 call: &mut CompatNativeCall<'c>,
                 _args: CompatBifArgs<'c>,
@@ -339,24 +321,24 @@ fn cold_outcome_variants_exception_yield_trap_mailbox_exit_apply() {
     // 3. A bare CoreBifFn returns its cold outcome through the thread-local side slot.
     owner
         .with_bif_ctx(|ctx| {
-            fn bif_not_handled<'c>(
+            fn bif_badarith<'c>(
                 call: &mut CompatNativeCall<'c>,
                 _args: CompatBifArgs<'c>,
             ) -> CompatOutcome<'c> {
-                call.not_handled()
+                call.badarith()
             }
             let ets = EtsRegistry::new();
             let mut env = CoreBifEnv::with_defaults(ctx, RawWord::local_pid(0, 1, 1), &atoms, &ets);
             let ret = dispatch_v1_as_core_bif(
                 &mut env,
                 &[],
-                CompatV1BifKind::Stateless(bif_not_handled),
+                CompatV1BifKind::Stateless(bif_badarith),
                 None,
             );
             assert_eq!(ret, CompatOutcome::cold_bif_ret());
             assert!(matches!(
                 take_pending_cold_outcome().as_deref(),
-                Some(BifColdOutcome::NotHandled)
+                Some(BifColdOutcome::Exception { .. })
             ));
         })
         .unwrap();

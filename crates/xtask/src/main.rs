@@ -76,11 +76,6 @@
 //!   dreamvm-bif-asn1 oracle by driving OTP's asn1rt_nif NIF
 //!   (encode_per_complete/1, decode_ber_tlv/1, encode_ber_tlv/1). The
 //!   provenance carries the command.
-//! - `gen-pg-oracle`     : spot-check the committed pg oracle against a live
-//!   single-node pg scope on the pinned OTP. Verifies get_members,
-//!   get_local_members, which_groups, and the non-atom/unknown-scope error
-//!   shapes (badarg vs function_clause), plus the join/3 arg-validation reasons
-//!   (function_clause / {nolocal, _}) that expose two H1-routed divergences.
 //! - `gen-application-oracle`: PARTIAL regenerator for the committed
 //!   application oracle (in dreamvm/tests/oracles): authors the deterministic
 //!   app-not-loaded / set_env round-trip subset from the pinned OTP; curates the
@@ -298,7 +293,6 @@ pub(crate) fn main() {
         Some("gen-ets-oracle") => exit_on_err(oracle::gen_ets_oracle()),
         Some("gen-crypto-oracle") => exit_on_err(oracle::gen_crypto_oracle()),
         Some("gen-asn1-oracle") => exit_on_err(oracle::gen_asn1_oracle()),
-        Some("gen-pg-oracle") => exit_on_err(oracle::gen_pg_oracle()),
         Some("gen-application-oracle") => exit_on_err(oracle::gen_application_oracle()),
         Some("gen-logger-oracle") => exit_on_err(oracle::gen_logger_oracle()),
         Some("gen-distribution-oracle") => exit_on_err(oracle::gen_distribution_oracle()),
@@ -471,9 +465,6 @@ pub(crate) fn usage() {
     );
     eprintln!("  gen-crypto-oracle  regenerate the crypto:hash oracle from pinned OTP (full)");
     eprintln!("  gen-asn1-oracle    regenerate the dreamvm-bif-asn1 oracle from pinned OTP");
-    eprintln!(
-        "  gen-pg-oracle      spot-check the pg oracle against a live pg scope on pinned OTP"
-    );
     eprintln!(
         "  gen-application-oracle  regenerate the application oracle's deterministic subset (verify in gen-all)"
     );

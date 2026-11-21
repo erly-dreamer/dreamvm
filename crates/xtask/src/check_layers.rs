@@ -26,8 +26,7 @@ use cargo_metadata::{DependencyKind, MetadataCommand};
 ///          (`dreamvm-config`), logging (`dreamvm-logging`), and VM facade
 ///          (`dreamvm`).
 /// Layer 8: Cranelift JIT and W^X loader (`dreamvm-core-jit`), distribution
-///          wire engine (`dreamvm-distribution`), `pg` BIFs (`dreamvm-bif-pg`),
-///          application builder (`dreamvm-build`), and polyglot host runtime
+///          wire engine (`dreamvm-distribution`), application builder (`dreamvm-build`), and polyglot host runtime
 ///          (`dreamvm-host-runtime`).
 /// Layer 9: distributed node coordinator (`dreamvm-node`), cluster reload
 ///          coordinator (`dreamvm-code-server-cluster`), and CLI binary
@@ -73,7 +72,6 @@ pub(crate) fn layer_map() -> HashMap<&'static str, u32> {
         // Layer 8: JIT, distribution wire protocol, pg, build, and host runtime.
         ("dreamvm-core-jit", 8),
         ("dreamvm-distribution", 8),
-        ("dreamvm-bif-pg", 8),
         ("dreamvm-build", 8),
         ("dreamvm-host-runtime", 8),
         // Layer 9: node coordinator, cluster reload state machine, and CLI binary.

@@ -32,7 +32,6 @@ dreamvm-bif-crypto = { path = "../dreamvm-bif-crypto" }
 dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang" }
 dreamvm-bif-file = { path = "../dreamvm-bif-file" }
 dreamvm-bif-inet = { path = "../dreamvm-bif-inet" }
-dreamvm-bif-pg = { path = "../dreamvm-bif-pg" }
 dreamvm-test-toolchain = { path = "../dreamvm-test-toolchain" }
 
 # `surface-inventory` and `check-bif-duplicates` parse `#[bif]` attributes,

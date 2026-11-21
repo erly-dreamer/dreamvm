@@ -70,7 +70,7 @@ codes change.
 | Configuration schema, `vm.args`/`sys.config` ingestion, and precedence | [`dreamvm-config`](dreamvm-config.md) |
 | Deterministic application archive packing | [`dreamvm-build`](dreamvm-build.md) |
 | Erlang distribution, EPMD leases, and peer connections | [`dreamvm-distribution`](dreamvm-distribution.md) and [`dreamvm-node`](dreamvm-node.md) |
-| Native OTP hosts (`file_server_2`, `code_server`, `global_name_server`, `pg`, `erpc`) | [`dreamvm-host-runtime`](dreamvm-host-runtime.md) and `dreamvm-bif-pg` |
+| Native OTP hosts (`file_server_2`, `code_server`, `global_name_server`, `erpc`) | [`dreamvm-host-runtime`](dreamvm-host-runtime.md) |
 | Log records, rotating files, and crashdump encoding | [`dreamvm-logging`](dreamvm-logging.md) |
 | Native Rust authoring SDK | [`dreamvm-native`](dreamvm-native.md) |
 | Versioned OTP-style installation tree | `cargo xtask install`; see [Installing DREAM](../guides/install.md#otp-style-release-tree) |

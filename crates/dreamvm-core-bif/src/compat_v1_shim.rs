@@ -433,7 +433,6 @@ pub enum BifColdOutcome {
         culprit_idx: Option<u16>,
         spec: Option<CompatExceptionSpec>,
     },
-    NotHandled,
     Yield(Box<dyn CoreYieldingBif>),
 }
 
@@ -452,7 +451,6 @@ impl fmt::Debug for BifColdOutcome {
                 .field("culprit_idx", culprit_idx)
                 .field("spec", spec)
                 .finish(),
-            Self::NotHandled => f.write_str("NotHandled"),
             Self::Yield(_) => f.write_str("Yield(<CoreYieldingBif>)"),
         }
     }
@@ -3079,12 +3077,6 @@ impl<'call> CompatNativeCall<'call> {
             culprit_idx: None,
             spec: Some(CompatExceptionSpec::UserRaise),
         })
-    }
-
-    #[cold]
-    #[inline(never)]
-    pub fn not_handled(&mut self) -> CompatOutcome<'call> {
-        self.frame.set_cold_outcome(BifColdOutcome::NotHandled)
     }
 
     #[cold]

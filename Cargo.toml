@@ -43,7 +43,6 @@ members = [
     "crates/dreamvm-node",
     "crates/dreamvm-bif-asn1",
     "crates/dreamvm-bif-inet",
-    "crates/dreamvm-bif-pg",
     # ADR 0012: dreamvm-application removed from main; preserved on rust-ac branch.
     "crates/dreamvm-config",
     "crates/dreamvm-logging",

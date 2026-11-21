@@ -104,8 +104,7 @@ delivers a BEAM send to a name registered on the other VM.
 ## Layering and Verification
 
 `dreamvm-node` (Layer 9) depends downward on `dreamvm-host-runtime` (for
-`embedded`), `dreamvm-distribution` and
-`dreamvm-bif-pg` (Layer 8),
+`embedded`), `dreamvm-distribution` (Layer 8),
 `dreamvm-core-actor` (Layer 7), `dreamvm-core-heap` (Layer 5),
 `dreamvm-core-word` (Layer 4), `erly-erldist`, `erly-epmd-tokio`,
 `erly-epmd-host-tokio`, `erly-symbols`, `tokio`, and `rustls`.

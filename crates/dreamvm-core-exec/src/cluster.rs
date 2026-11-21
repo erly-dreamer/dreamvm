@@ -5841,11 +5841,15 @@ fn flush_down_in_turn_env(env: &mut InterpTurnEnv<'_, '_>, mon_ref_id: u64) -> b
         let matches = env
             .heap
             .with_turn_read(msg, |read, bw| {
-                if read.tuple_element_1based(bw, 1)?.as_atom() != Some(dreamvm_core_word::ATOM_DOWN)
-                {
+                // `{_, Ref, _, _, _}`, as `erts_internal:flush_monitor_messages/3`
+                // matches, so a `{tag, UserTag}` monitor's message goes too.
+                if read.tuple_arity(bw)? != 5 {
                     return Some(false);
                 }
                 let ref_w = read.tuple_element_1based(bw, 2)?.raw();
+                if ref_w.tag() != TAG_BOXED {
+                    return Some(false);
+                }
                 let rs = read.space_slice(ref_w.0);
                 let r_idx = ref_w.ptr_index();
                 if (rs.get(r_idx)?.0 & HDR_SUBTAG_MASK) != dreamvm_core_word::HDR_LOCAL_REF {
