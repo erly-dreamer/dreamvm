@@ -184,10 +184,14 @@ bytes and releases the owner deliberately. Portable ETF encoding,
 distribution, and decoding also preserve the byte value but not the local Rust
 resource identity.
 
-`binary:referenced_byte_size/1` reports the selected byte length for every
-retained window. Stock Rustler reports the resource allocation size, which
-depends on Rust userdata layout, so neither value is a portable comparison
-between runtimes. Use it to decide whether to copy a long-lived view.
+`binary:referenced_byte_size/1` reports the resource's allocation size for
+every retained window, as stock Rustler does: 40 bytes of OTP resource header
+plus `size_of::<T>() + align_of::<T>()`, and an aligned monitor trailer for a
+type with a `down` callback. Each resource binary and each term reference to a
+resource also charges that size to its process's virtual binary heap, so
+`max_heap_size` with `include_shared_binaries` counts it. The size depends on
+the Rust layout of `T`, so it is not a portable value to compare between
+builds. Use it to decide whether to copy a long-lived view.
 
 ## Move long work to a dirty scheduler
 

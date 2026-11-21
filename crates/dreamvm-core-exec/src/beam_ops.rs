@@ -63,6 +63,7 @@ const BIF_SLOT_ERL_BIN2ATOM: usize = 0x7FFF_0003;
 const BIF_SLOT_ERL_EXTSIZE: usize = 0x7FFF_0004;
 const BIF_SLOT_ERL_T2IOV: usize = 0x7FFF_0005;
 const BIF_SLOT_ERL_ID_TO_LIST: usize = 0x7FFF_0006;
+const BIF_SLOT_TERM_TO_STRING: usize = 0x7FFF_0007;
 
 #[inline(always)]
 fn is_erlang_atom(atoms: &AtomTable, atom_id: u32) -> bool {
@@ -114,6 +115,17 @@ fn resolve_special_bif_slot(
         .unwrap_or(false)
     {
         return None;
+    }
+    // `term_to_string/1` is `term_to_string(Term, undefined)` in `erts_internal.erl`. Its
+    // local call cannot reach a native stub, so both arities run here.
+    if (arity == 1 || arity == 2)
+        && atoms
+            .with_pair_str(mod_atom, fun_atom, |mname, fname| {
+                (mname, fname) == ("erts_internal", "term_to_string")
+            })
+            .unwrap_or(false)
+    {
+        return Some(BIF_SLOT_TERM_TO_STRING);
     }
     CoreBifRegistry::resolve_atoms(atoms, mod_atom, fun_atom, arity)
 }
@@ -1330,6 +1342,9 @@ pub fn try_eval_core_bif_ic(
         BIF_SLOT_ERL_B2T => Some(
             eval_binary_to_term_core(env, atoms, arity, args_raw)
                 .map_err(|(e, c)| CoreBifFailure::Fast(e, c)),
+        ),
+        BIF_SLOT_TERM_TO_STRING => Some(
+            eval_term_to_string(env, atoms, args_raw).map_err(|(e, c)| CoreBifFailure::Fast(e, c)),
         ),
         BIF_SLOT_ERL_ID_TO_LIST => {
             if let Some(text) = format_external_identity(env, atoms, fun_atom, args_raw[0]) {
@@ -6820,24 +6835,31 @@ fn format_external_identity(
     if external_id_kind(env.heap, arg)? != want {
         return None;
     }
-    let (hdr, w1, ref_parts) = env
-        .heap
+    env.heap
         .with_turn_read(arg, |read, _| {
-            let tail = read.space_slice(arg.0).get(arg.ptr_index()..)?;
-            Some((
-                dreamvm_core_word::HeaderWord(tail.first()?.0),
-                tail.get(1)?.0,
-                dreamvm_core_word::erly_bridge::external_ref_parts(tail),
-            ))
+            let words = read.space_slice(arg.0).get(arg.ptr_index()..)?;
+            external_identity_text(env.code_server?, atoms, words)
         })
-        .flatten()?;
+        .flatten()
+}
+
+/// The `%T` and `*_to_list/1` spelling of the remote pid, port, or reference whose boxed
+/// words are `words`. Its channel is the node name's atom index (`dist_entry_channel_no`).
+fn external_identity_text(cs: &CodeServer, atoms: &AtomTable, words: &[RawWord]) -> Option<String> {
+    let hdr = dreamvm_core_word::HeaderWord(words.first()?.0);
+    if hdr.subtag_raw() != dreamvm_core_word::HDR_EXTERNAL_ID {
+        return None;
+    }
+    let kind = hdr.flags() & 0b11;
+    let w1 = words.get(1)?.0;
+    let ref_parts = dreamvm_core_word::erly_bridge::external_ref_parts(words);
     let slot = match ref_parts {
         Some((slot, _, _)) => slot,
         None => dreamvm_core_word::NodeSlot(hdr.payload() as u32),
     };
-    let (node_name, _creation) = env.code_server?.nodes.resolve(slot)?;
+    let (node_name, _creation) = cs.nodes.resolve(slot)?;
     let channel = atoms.intern(&node_name);
-    Some(match (want, ref_parts) {
+    Some(match (kind, ref_parts) {
         (dreamvm_core_word::erly_bridge::EXT_ID_KIND_PID, _) => {
             format!("<{channel}.{}.{}>", w1 as u32, w1 >> 32)
         }
@@ -7213,8 +7235,12 @@ fn eval_binary_to_term_core(
 }
 
 fn alloc_ascii_charlist_gc(env: &mut InterpTurnEnv<'_, '_>, s: &str) -> RawWord {
+    alloc_byte_list_gc(env, s.as_bytes())
+}
+
+fn alloc_byte_list_gc(env: &mut InterpTurnEnv<'_, '_>, bytes: &[u8]) -> RawWord {
     let mut list = RawWord::nil();
-    for b in s.bytes().rev() {
+    for &b in bytes.iter().rev() {
         list = alloc_cons_gc(env, RawWord::small(i64::from(b)), list);
     }
     list
@@ -9542,6 +9568,7 @@ pub fn is_native_bif_mfa_with_cs(
             && matches!(
                 (f.as_str(), arity),
                 ("cmp_term", 2)
+                    | ("term_to_string", 1 | 2)
                     | ("suspend_process", 2)
                     | ("process_display", 2)
                     | ("system_monitor", 1 | 3)
@@ -11719,15 +11746,70 @@ fn try_eval_host_boot_bif(
     }
 }
 
-/// Whether signals sent to `pid` wait in its signal queue. `loop_rec` at the end of
-/// the message queue yields so the scheduler takes them in first, as OTP's receive
-/// does before it gives up on an empty queue (`erts_proc_sig_receive_helper`). A
-/// message a port delivered during the caller's own `port_control/3` is then seen by
-/// an `after 0` that follows.
-pub fn has_unreceived_signals(
-    kctx: Option<&crate::cluster::KernelTurnCtx<'_>>,
-    pid: RawWord,
-) -> bool {
-    kctx.and_then(|k| k.dir.slot_for_pid(pid))
-        .is_some_and(|slot| slot.has_pending_signals())
+/// `erts_internal:term_to_string/1,2`: the `%.*T` rendering of `args_raw[0]` as a byte
+/// list. The limit is `undefined` (`/1`) or a small integer above 1 and below `INT_MAX`
+/// (`bif.c`).
+fn eval_term_to_string(
+    env: &mut InterpTurnEnv<'_, '_>,
+    atoms: &AtomTable,
+    args_raw: &[RawWord],
+) -> Result<RawWord, (BifErr, RawWord)> {
+    let badarg = (BifErr::BadArg, RawWord::nil());
+    let limit = args_raw
+        .get(1)
+        .copied()
+        .unwrap_or(RawWord::atom(ATOM_UNDEFINED));
+    let precision = match limit.as_small() {
+        Some(limit) if limit > 1 && limit < i64::from(i32::MAX) => limit,
+        None if limit.as_atom() == Some(ATOM_UNDEFINED) => i64::from(i32::MAX),
+        _ => return Err(badarg),
+    };
+    let host = TurnPrinterHost {
+        code_server: env.code_server,
+        module: env.module,
+        atoms,
+    };
+    let term = args_raw[0];
+    let bytes = env
+        .heap
+        .with_turn_read(term, |read, _| {
+            dreamvm_core_bif::term_printer::render_term(read, atoms, &host, term, precision)
+        })
+        .ok_or(badarg)?
+        .map_err(|_| badarg)?;
+    Ok(alloc_byte_list_gc(env, &bytes))
+}
+
+/// What `%T` needs from the running VM: remote-node channels and local fun entries.
+struct TurnPrinterHost<'e> {
+    code_server: Option<&'e CodeServer>,
+    module: &'e CodeModule,
+    atoms: &'e AtomTable,
+}
+
+impl dreamvm_core_bif::term_printer::TermPrinterHost for TurnPrinterHost<'_> {
+    fn external_identity(&self, words: &[RawWord]) -> Option<String> {
+        external_identity_text(self.code_server?, self.atoms, words)
+    }
+
+    fn local_fun(
+        &self,
+        flags: u8,
+        packed: u64,
+    ) -> Option<dreamvm_core_bif::term_printer::LocalFunIdentity> {
+        let target = if (flags & CLOSURE_FLAG_HAS_MOD_ID) != 0 {
+            self.code_server?.get_by_id(packed as u32)?
+        } else if packed as u32 == self.module.name_atom {
+            self.module
+        } else {
+            let cs = self.code_server?;
+            cs.get_by_id(cs.active_id_of(packed as u32)?)?
+        };
+        let lambda = target.lambdas.get((packed >> 32) as usize)?;
+        Some(dreamvm_core_bif::term_printer::LocalFunIdentity {
+            module_atom: target.name_atom,
+            old_index: lambda.old_index as i32,
+            old_uniq: lambda.old_uniq as i32,
+        })
+    }
 }

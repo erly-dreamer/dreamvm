@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::sync::{Arc, LazyLock, OnceLock};
 
-use dreamvm_core_heap::bigint::{from_u64, read_bigint_view};
+use dreamvm_core_heap::bigint::from_u64;
 use dreamvm_core_heap::binary::{
     alloc_binary_raw, binary_byte_size_raw, binary_part_signed_raw, read_binary,
     read_binary_bytes_any_offset, read_bits_be_u64,
@@ -1260,26 +1260,18 @@ fn flatten_iolist(read: &TurnRead<'_, '_>, root: RawWord) -> Option<Vec<u8>> {
             } else if h.tag() == TAG_CONS {
                 cur = h;
             } else {
-                extend_binary_bytes(read, h, &mut out)?;
+                // A byte-sized binary may sit at any bit offset.
+                let bytes = read_binary_bytes_any_offset(read, read.brand(h))?;
+                out.extend_from_slice(&bytes);
                 cur = RawWord::nil();
             }
         }
         if !cur.is_nil() {
-            extend_binary_bytes(read, cur, &mut out)?;
+            let bytes = read_binary_bytes_any_offset(read, read.brand(cur))?;
+            out.extend_from_slice(&bytes);
         }
     }
     Some(out)
-}
-
-/// Appends a binary's bytes, including a binary that starts at a bit offset.
-fn extend_binary_bytes(read: &TurnRead<'_, '_>, raw: RawWord, out: &mut Vec<u8>) -> Option<()> {
-    let word = read.brand(raw);
-    if let Some(bv) = read_binary(read, word) {
-        out.extend_from_slice(bv.as_slice());
-    } else {
-        out.extend_from_slice(&read_binary_bytes_any_offset(read, word)?);
-    }
-    Some(())
 }
 
 // ============================================================================
@@ -1881,16 +1873,9 @@ fn cbif_binary_copy_2<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let count = {
-        let read = env.turn_read();
-        let word = read.brand(args[1].raw());
-        match args[1].as_small() {
-            Some(n) => u64::try_from(n).ok(),
-            None => read_bigint_view(&read, word)
-                .filter(|big| !big.is_negative && big.limb_count() == 1)
-                .map(|big| big.limb(0)),
-        }
-    };
+    // `term_to_Uint`: any count that is not a word-sized unsigned integer is `badarg`.
+    let count = dreamvm_core_heap::bigint::to_i128_in_heap(&env.ctx.heap, args[1].raw())
+        .and_then(|n| u64::try_from(n).ok());
     let Some(count) = count else {
         return BifRet::err(BifErr::BadArg);
     };
@@ -3445,11 +3430,9 @@ fn cbif_erlang_pid_to_list_1<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let Some((sched, serial, slot)) = args[0].raw().as_pid() else {
+    let Some(formatted) = crate::term_printer::local_pid_text(args[0].raw()) else {
         return BifRet::err(BifErr::BadArg);
     };
-    let id = (u32::from(sched) << 16) | (slot & 0xFFFF);
-    let formatted = format!("<0.{id}.{serial}>");
     let list = alloc_ascii_charlist(&mut env.ctx.heap, &formatted);
     BifRet::ok(BifVal::from_raw_unchecked_call(list))
 }
@@ -3521,24 +3504,12 @@ fn cbif_erlang_ref_to_list_1<'call>(
     }
     let sub = tail[0].0 & HDR_SUBTAG_MASK;
     let formatted = if sub == HDR_LOCAL_REF || sub == dreamvm_core_word::HDR_COLD_HANDLE {
-        let ref_id = tail[1].0;
-        format!(
-            "#Ref<0.{}.{}.{}>",
-            ref_id >> 36,
-            (ref_id >> 18) & 0x3FFFF,
-            ref_id & 0x3FFFF
-        )
+        crate::term_printer::local_ref_text(tail[1].0)
     } else if sub == dreamvm_core_word::HDR_EXTERNAL_ID
         && dreamvm_core_word::HeaderWord(tail[0].0).flags()
             == dreamvm_core_word::erly_bridge::EXT_ID_KIND_REF
     {
-        let ref_id = tail.get(2).map_or(tail[1].0, |x| x.0);
-        format!(
-            "#Ref<0.{}.{}.{}>",
-            ref_id >> 36,
-            (ref_id >> 18) & 0x3FFFF,
-            ref_id & 0x3FFFF
-        )
+        crate::term_printer::local_ref_text(tail.get(2).map_or(tail[1].0, |x| x.0))
     } else {
         return BifRet::err(BifErr::BadArg);
     };
@@ -3550,10 +3521,9 @@ fn cbif_erlang_port_to_list_1<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let Some((id, _)) = args[0].raw().as_port() else {
+    let Some(formatted) = crate::term_printer::local_port_text(args[0].raw()) else {
         return BifRet::err(BifErr::BadArg);
     };
-    let formatted = format!("#Port<0.{id}>");
     let list = alloc_ascii_charlist(&mut env.ctx.heap, &formatted);
     BifRet::ok(BifVal::from_raw_unchecked_call(list))
 }

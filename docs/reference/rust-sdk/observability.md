@@ -69,10 +69,10 @@ A sizing error retains preparation and prior logical traps but adds no charge
 for its unfinished sizing invocation. Call entry and any collection remain
 visible separately.
 
-`erts_internal:term_to_string/2` and `erlang:display/1` each pay their
-ordinary call entry. Their bounded diagnostic rendering, map-key ordering,
-and output construction do not add reductions. They can still yield while
-working on a large term.
+`erts_internal:term_to_string/1,2` and `erlang:display/1` each pay their
+ordinary call entry. Their bounded diagnostic rendering and output
+construction do not add reductions, and each renders the whole term within
+that one call, as OTP does.
 
 The bounded option scan in `prim_tty:tty_init/2` spends scheduling work
 without adding reductions. A large options map can therefore require more

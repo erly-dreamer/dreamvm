@@ -93,8 +93,18 @@ flagged inside a row is tracked in `backlog.md`.
 - **Rustler resource binaries copy their bytes once.** `ResourceArc::make_binary`
   copies the selected bytes when it builds the binary, which keeps the resource
   alive and decodes back to it. OTP's `enif_make_resource_binary` points the
-  binary into the resource's memory, so `binary:referenced_byte_size/1` reports
-  the resource allocation there and the selected length on DREAM.
+  binary into the resource's memory, so a resource that changes those bytes
+  through interior mutability shows the change in an existing binary on OTP but
+  not on DREAM. `binary:referenced_byte_size/1` and the virtual binary heap
+  already use the resource's OTP allocation size on both.
+
+- **References decoded with a third id print DREAM's own parts.** A reference
+  that arrives through `binary_to_term/1` or distribution keeps its three wire
+  ids, but `ref_to_list/1` and `erts_internal:term_to_string/1,2` print the
+  28-, 18- and 18-bit parts of DREAM's local reference word and ignore the third
+  id. OTP prints the wire ids, so `#Ref<0.3.2.1>` on OTP reads
+  `#Ref<0.0.32768.1>` on DREAM. References DREAM creates round-trip through
+  `list_to_ref/1` either way.
 
 - **Retrying an autoloaded module whose `on_load` failed.** When a module that a
   call or `code:ensure_loaded/1` needed fails its `on_load`, every waiting call
