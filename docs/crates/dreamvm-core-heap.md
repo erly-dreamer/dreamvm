@@ -195,13 +195,15 @@ zero-AST streaming External Term Format (`etf_wire`) wire encoding and decoding.
   header decides it, and `otp_terms_words` reads those sizes from it: a float,
   bignum, heap or off-heap binary, map node, native record, local fun,
   reference or magic reference (OTP's three-word `ErtsMRefThing`), or external
-  identity (four words for a pid or port, five for a reference, six for one of
-  four or five ids). `otp_extra_words` gives one object's words beyond DREAM's
-  layout, for the collector.
+  identity (four words for a pid or port, and for a reference four with one id,
+  five with two or three, six with four or five). `otp_extra_words` gives one
+  object's words beyond DREAM's layout, for the collector: `otp_object_words`
+  less the layout's words, and one for a sub-binary.
 - **OTP-size heap accounting (`otp_extent`).** Some DREAM objects are smaller
   than OTP's: a flatmap or heap binary has no size word, an off-heap binary
   reference is two words to OTP's eight, a reference or magic reference two to
-  three, and an external identity two to four or more. `RegionOwner` is the one
+  three, and an external pid, port or reference two to four to OTP's four to
+  six. `RegionOwner` is the one
   authority on OTP's heap sizes and writes no padding to the heap. Beside the
   physical words it keeps, in `OtpExtent`, OTP's surplus for each region, each
   object counted once in the region that holds it:
@@ -212,14 +214,15 @@ zero-AST streaming External Term Format (`etf_wire`) wire encoding and decoding.
   - the heap block's, charged by `charge_heap_surplus` for message copies placed
     on it;
   - the old heap's, which a copy-literals collection sets and a minor
-    collection's promotions add to.
+    collection's promotions add to;
+  - the mature data's, the survivors below `young_mature_limit`.
 
-  A collection clears the young surpluses and measures what it copies again; a
-  full sweep also clears the old heap's. A rewind to a `YoungMark` restores the
-  young surpluses with the words (`rewind_young`). OTP's mature size is
-  measured on demand below `young_mature_limit`, which leaves out what only an
-  off-heap queue's unread messages reach, since OTP keeps those messages in
-  fragments. The readers (`fragment_otp_words`, `queued_otp_words`,
+  A collection clears the young surpluses and counts what it copies again, object
+  by object as it scans: the survivors it keeps young set the mature surplus, and
+  those it promotes add to the old heap's. A full sweep also clears the old
+  heap's. A rewind to a `YoungMark` restores the young surpluses with the words
+  (`rewind_young`). `young_mature_limit` leaves out what only an off-heap queue's
+  unread messages reach, since OTP keeps those messages in fragments. The readers (`fragment_otp_words`, `queued_otp_words`,
   `young_otp_words`, `heap_top_otp_words`, `old_heap_words`,
   `mature_otp_words`, `mature_fits_otp`, `total_heap_otp_words`) feed every
   OTP-visible size:
@@ -379,9 +382,9 @@ Synchronous and sans-I/O.
   OTP 29 total/arithmetic term ordering differentials against `erl`.
 - `tests/cold_resources_and_ets_otp29.rs`: `ColdResourceTable`, 4-mode ETS,
   `update_counter`, and match-spec differential parity against OTP 29.
-- Unit tests in `otp_extent`: surpluses counted once per region, on-demand
-  mature sizes, `otp_object_words` against `otp_copy_words`, and message
-  placement on a roomy heap and in a fragment.
+- Unit tests in `otp_extent`: surpluses counted once per region, survivors and
+  promoted external identities at OTP's size, `otp_object_words` against
+  `otp_copy_words`, and message placement on a roomy heap and in a fragment.
 - Unit tests in `literal_pool`, `literal_release` and `persistent_term`: lazy
   publication and snapshot versions, the release queue, reclaim, best-fit reuse,
   merging and tail shrinking, the hazards a stale snapshot sees, area copies that

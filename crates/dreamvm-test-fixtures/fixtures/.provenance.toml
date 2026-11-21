@@ -7,8 +7,8 @@
 
 otp_version      = "29.0.5"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-11-21T17:32:54Z"
-git_commit       = "c98bfa3c0f26e34d84507807d1f296aafe804b84"
+generated_at     = "2026-11-21T18:13:12Z"
+git_commit       = "703239e51c1fe88289b5b283849bc866dd6612ee"
 
 [sources]
 "Elixir.PortedNif.Native" = "1d813b6a87122fa084460f3cacef53e729acc262e76c5ce50aac164c48077a9e"
@@ -120,6 +120,7 @@ fun_order_zeta = "edf4e9c8c1b56d6b666f17d58cd8c64802a9dd72842ae60a545a5c0b9dc686
 fun_roundtrip_apply_test = "5185e245e5c65fe3c4189f75fb67a11c005b2272b94cffba3523ebf08dd716de"
 function_clause_test = "220d6a77d9152fa669794801c64667166b3ddb796c78bd556111bc894c4bb5c5"
 g1_counter = "76def5b0af72c5d64d71be519dfe8edce007247acbaa1c38d1c99d6588791b38"
+gc_heap_object_sizes = "e3d2d5a71dc78f99d99df148f1227dd268af6731681f2145bfaad163818c3ff2"
 gc_stress = "0093ca377626ebe2ef4ff94fe17470a321b5640797939ac991f0aaaccac5d360"
 global = "c33f0b3ec47b56315aa5183d578a8b1d1378fa16d6cc3623aebf4c7af5e5ec6e"
 groups_SUITE = "0f99e4e19bbcc545ab913f469300fe79eb5ca72ac484078979a35abafbc6f286"

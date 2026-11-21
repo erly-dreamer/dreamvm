@@ -239,7 +239,19 @@ consumer without duplicating canonical identity types (`ADR 0004`).
   heap or a self-contained message fragment (`handle_process_info` in
   `erl_proc_sig_queue.c` via `erts_alloc_message_heap`), so the reply never
   touches the target's heap. DREAM builds the reply on the target's heap and
-  rewinds it, which can make the target collect.
+  rewinds it, which can make the target collect. The reply's earlier items are
+  already on that heap when a later one is read: asking for `heap_size`,
+  `total_heap_size` and `garbage_collection_info` together reports the
+  collection's `heap_size` 12 words above OTP's.
+- **A map built with literal keys allocates its keys tuple.** OTP's
+  `i_new_small_map_lit` shares the literal keys tuple; DREAM builds one per map
+  (see [OTP parity gaps](../reference/otp-parity-gaps.md)). Construction would
+  point the map at the literal tuple, as the flatmap merge already adopts one.
+- **An off-heap binary only a sub-binary holds counts as a whole binary.** A
+  collection counts every off-heap binary object at OTP's eight words, where
+  one only sub-binaries reach is OTP's three-word `BinRef`. The collector would
+  need to know whether a term refers to the binary directly, which per-object
+  counting does not see (see [OTP parity gaps](../reference/otp-parity-gaps.md)).
 - **A receive costs 2 reductions where OTP's costs 8.** On the pinned OTP a
   probe's `receive` of one message is charged 8 reductions; DREAM charges 2.
   The charge points are OTP's `loop_rec`, `remove_message` and their signal

@@ -454,6 +454,9 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     // Refc-binary messages charge the receiver's binary virtual heap as OTP does.
     // Source: sources/send_binary_vheap.erl.
     "send_binary_vheap",
+    // Heap objects a collection keeps and promotes count at OTP's size.
+    // Source: sources/gc_heap_object_sizes.erl.
+    "gc_heap_object_sizes",
     // Process-owned live data and discarded lists:seq/2 allocation cadence.
     "max_heap_size_policy_probe",
     // Reload cycles of a module with large literals, each purge releasing the old

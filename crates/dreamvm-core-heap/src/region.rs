@@ -22,6 +22,7 @@ use crate::cold_resources::{ColdCustodyTable, ColdRef, cold_handle_key};
 use crate::literal_pool::{LiteralPool, LiteralSnapshot};
 use crate::origin_alloc::{Binary, OriginAlloc, Processes};
 use crate::otp_extent::OtpExtent;
+use crate::term_size::otp_extra_words;
 
 const NO_FREE_BIN: u32 = u32::MAX;
 /// A process's initial binary virtual heap, in bytes: `BIN_VH_MIN_SIZE`, the 46422
@@ -2066,6 +2067,8 @@ impl RegionOwner {
         // they alone hold charge nothing until a collection after their receive.
         let mut young_scan: usize = 0;
         let mut kept_top: usize = 0;
+        // What OTP's layout of the young survivors takes beyond theirs.
+        let mut kept_otp_extra: usize = 0;
         for uncharged_pass in [false, true] {
             // Phase 1: Relocate root set.
             for (index, root) in roots.iter_mut().enumerate() {
@@ -2121,6 +2124,9 @@ impl RegionOwner {
                     } else {
                         let layout = decode_header_layout(w0.0)
                             .expect("valid heap header at object boundary in to_space");
+                        if !uncharged_pass {
+                            kept_otp_extra += otp_extra_words(w0.0) as usize;
+                        }
                         if layout.marks_refc_bin {
                             let byte_len = RawWord::header_payload(w0.0);
                             let bin_id = to_space[young_scan + 1].0 as u32;
@@ -2252,7 +2258,7 @@ impl RegionOwner {
         // What only an off-heap queue's unread messages reach is OTP's message
         // fragments, not heap data, so the next minor collection keeps it young.
         self.young_mature_limit = kept_top;
-        self.otp.collected(false);
+        self.otp.collected(false, kept_otp_extra);
         self.minor_gc_count = self.minor_gc_count.saturating_add(1);
         self.gc_count = self.gc_count.wrapping_add(1);
 
@@ -2344,6 +2350,8 @@ impl RegionOwner {
         // the magic references only they hold.
         let mut scan: usize = 0;
         let mut kept_top: usize = 0;
+        // What OTP's layout of the survivors takes beyond theirs.
+        let mut kept_otp_extra: usize = 0;
         for uncharged_pass in [false, true] {
             for (index, root) in roots.iter_mut().enumerate() {
                 if uncharged.contains(&index) != uncharged_pass {
@@ -2390,6 +2398,9 @@ impl RegionOwner {
                 } else {
                     let layout = decode_header_layout(w0.0)
                         .expect("valid heap header at object boundary in full GC to_space");
+                    if !uncharged_pass {
+                        kept_otp_extra += otp_extra_words(w0.0) as usize;
+                    }
                     if layout.marks_refc_bin {
                         let byte_len = RawWord::header_payload(w0.0);
                         let bin_id = to_space[scan + 1].0 as u32;
@@ -2451,7 +2462,7 @@ impl RegionOwner {
         // promotes it (`p->high_water = HEAP_TOP(p)` in erl_gc.c `major_collection`).
         // An off-heap queue's unread messages are OTP's fragments, not heap data.
         self.young_mature_limit = kept_top;
-        self.otp.collected(true);
+        self.otp.collected(true, kept_otp_extra);
         self.old_top = 0;
         self.bin_vheap_young = surviving_vheap_young;
         self.bin_vheap_old = 0;

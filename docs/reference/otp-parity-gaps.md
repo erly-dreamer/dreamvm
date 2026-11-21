@@ -145,6 +145,23 @@ flagged inside a row is tracked in `backlog.md`.
   that runs the call through BEAM code records the binding but stays on the
   scheduler its native side is attached to.
 
+- **A map built with literal keys holds its own keys tuple.** OTP's loader
+  turns a small map built from literal keys into `i_new_small_map_lit`, which
+  shares the module's literal keys tuple (`new_small_map_lit` in
+  `beam/jit/x86/ops.tab`). DREAM builds a keys tuple on the heap for each such
+  map, so the map takes `1 + Keys` more heap words: 40 `#{a => I, b => I}` maps
+  report `recent_size` 400 after a full sweep where OTP reports 280. Pinned by
+  `dream_gc_heap_object_sizes_diff`.
+
+- **An off-heap binary reached only through a sub-binary counts eight words.**
+  OTP's off-heap binary data is a three-word `BinRef` on the heap, and each
+  bitstring term over it is a five-word `ErlSubBits` (`erl_bits.h`), so a
+  sub-binary of a binary no other term holds takes eight words. DREAM's
+  off-heap binary object is both the `BinRef` and its own term, and a collection
+  counts it at `ERL_REFC_BITS_SIZE` 8 even when only a sub-binary refers to it:
+  40 150-byte parts of 200-byte binaries report `recent_size` 600 after a full
+  sweep where OTP reports 400. Pinned by `dream_gc_heap_object_sizes_diff`.
+
 - **Small bitstrings take three more heap words.** OTP keeps a bitstring of
   at most 64 bytes on the heap as one heap-bits object, a header and a size
   word before its data (`heap_bits_size`, `erl_bits.h`). DREAM's heap binary
@@ -200,7 +217,7 @@ flagged inside a row is tracked in `backlog.md`.
 
   | Rows | Exact cause |
   | --- | --- |
-  | Heap-block objects at OTP's size | Some DREAM objects are smaller than OTP's: a reference is 2 words to `ERTS_REF_THING_SIZE` 3, an external pid or port 2 to 4, an off-heap binary 2 to `ERL_REFC_BITS_SIZE` 8. `heap_size` counts survivors and measured message copies at OTP's size. An object a process builds on its heap block after a collection, and a message copy that left more than three times its words free, which placement does not measure, count at DREAM's size until the next collection. The heap test that decides when a process collects sees the block's physical room, which such objects and a measured on-heap message copy's surplus leave larger than OTP's, so the process collects later than OTP and keeps a different split of live data and garbage: an `erl_eval` receiver of ten references reports `heap_size` 196 where OTP reports 199. |
+  | Heap-block objects at OTP's size | Some DREAM objects are smaller than OTP's: a reference is 2 words to `ERTS_REF_THING_SIZE` 3, an external pid or port 2 to 4, an external reference 2 to 4 where OTP's takes 4 to 6, an off-heap binary 2 to `ERL_REFC_BITS_SIZE` 8. A collection counts what it keeps and what it promotes at OTP's size, and every delivered message copy charges OTP's surplus, so `heap_size`, `recent_size`, `old_heap_size` and the young usage that sizes the next heap block and a first old heap count them as OTP does (`dream_gc_heap_object_sizes_diff`). An object a process builds on its heap block after a collection counts at DREAM's size until the next collection. The heap test that decides when a process collects sees the block's physical room, which such objects and an on-heap message copy's surplus leave larger than OTP's, so the process collects later than OTP and keeps a different split of live data and garbage: an `erl_eval` receiver of ten references reports `heap_size` 196 where OTP reports 199. A full sweep sizes its block from the usage it saw, so it can pick a different size than OTP's. |
   | `rebuilt_integer_boxing_identity_matches_otp`, `sequence_boxing_boundaries_match_otp` (`otp_edge`) | DREAM's small integers are 61-bit; OTP's are 60-bit (`MAX_SMALL` is 2^59 - 1). 2^59 through 2^60 - 1 stay immediate, so a rebuilt one is identical and a sequence of them allocates no bignums and is not killed. |
   | Off-heap queue messages a collection kept | OTP keeps an off-heap queue's unread messages in their own heap fragments, outside `heap_size` and `mbuf_size` (`erts_process_gc_info`). DREAM does until a collection, which moves them into the heap block, where `heap_size` counts them. |
   | `shared_map_siblings_keep_magic_backing_across_literal_release`, `shared_map_versions_and_unread_literal_obey_gc_and_heap_limits` | When a `persistent_term` binding is replaced or erased, OTP queues its literal area for release (`erts_queue_release_literals`) and the literal area collector makes each holder copy the area's terms onto its heap (`erts_copy_literals_gc`, beam_bif_load.c); these rows' shared map copies do not yet match OTP's. |
