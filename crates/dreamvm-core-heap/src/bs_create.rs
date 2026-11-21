@@ -17,7 +17,7 @@ use crate::binary::{
     ON_HEAP_BIN_LIMIT, alloc_binary_raw, alloc_shared_refc_bin_raw, alloc_sub_bin_raw,
 };
 use crate::origin_alloc::OriginAlloc;
-use crate::region::{BinBacking, HeapErr, HeapMut, TrackedBinVec};
+use crate::region::{BinBacking, HeapErr, HeapMut, TrackedBinBox, TrackedBinVec};
 
 /// Bit-syntax field flags (`erl_bits.h` / BEAM `bs_field_flags`).
 pub const BSF_ALIGNED: u8 = 1 << 0;
@@ -805,7 +805,7 @@ fn materialize_offheap_plans_ret<'a>(
     for &plan in plans {
         write_plan(heap, &mut vec, &mut bit_pos, plan);
     }
-    let shared = Arc::new(vec.into_boxed_slice());
+    let shared = Arc::new(TrackedBinBox::from(vec));
     let base_bin = alloc_shared_refc_bin_raw(heap, shared);
     if total_bits.is_multiple_of(8) {
         BsCreateRet::ok(base_bin)

@@ -20,7 +20,10 @@ use dreamvm_core_bif::nif_rustler_bridge::{
     NewBinary as BridgeNewBinary, NifAtom, NifBinary, NifBitstring, NifError as BridgeError,
     NifTerm, OwnedNifBinary, TermType as BridgeTermType, is_immediate_word,
 };
-use dreamvm_core_heap::cold_resources::{ColdHandleId, ColdKind, ResourceArc as ColdResourceArc};
+use dreamvm_core_heap::TrackedBinBox;
+use dreamvm_core_heap::cold_resources::{
+    ColdHandleId, ColdKind, ColdRef, ResourceArc as ColdResourceArc,
+};
 use dreamvm_core_heap::etf_wire::{
     EtfDecodeOpts, EtfEncodeOpts, VmIdentity, decode_etf_v131_to_detached, encode_etf_v131,
 };
@@ -185,6 +188,7 @@ pub(crate) trait ErasedBridge {
     fn bitstring_read_u64(&self, raw: RawWord, rel_bit: usize, count: usize) -> Option<u64>;
     fn release_owned_binary(&self, owned: OwnedNifBinary) -> (&[u8], RawWord);
     fn alloc_bytes_raw(&self, bytes: &[u8]) -> RawWord;
+    fn alloc_resource_bytes_raw(&self, bytes: &[u8], resource: ColdRef) -> RawWord;
     fn encode_i64_slow(&self, v: i64) -> RawWord;
     fn decode_i64_slow(&self, raw: RawWord) -> Result<i64, Error>;
     fn encode_u64_slow(&self, v: u64) -> RawWord;
@@ -472,6 +476,11 @@ impl<'env> ErasedBridge for BridgeHolder<'env> {
             .expect("NewBinary size within MAX_NIF_BINARY_BYTES");
         nb.as_mut_slice().copy_from_slice(bytes);
         NifTerm::from(nb).raw()
+    }
+
+    fn alloc_resource_bytes_raw(&self, bytes: &[u8], resource: ColdRef) -> RawWord {
+        let shared = Arc::new(TrackedBinBox::with_resource(bytes, resource));
+        self.bridge.shared_binary(shared).raw()
     }
 
     fn encode_i64_slow(&self, v: i64) -> RawWord {
@@ -2506,6 +2515,9 @@ impl<T: Resource> ResourceArc<T> {
 
     /// Build a binary in `env` over bytes borrowed from this resource (`selector(&self)`).
     ///
+    /// The binary keeps the resource alive while any term refers to it, and
+    /// decodes back to this resource, as a BEAM resource binary does.
+    ///
     /// # Panics
     ///
     /// Panics if `env` belongs to another VM domain.
@@ -2519,7 +2531,14 @@ impl<T: Resource> ResourceArc<T> {
             "ResourceArc::make_binary cannot expose a resource from another VM"
         );
         let slice = selector(self);
-        let raw = env.0.bridge.alloc_bytes_raw(slice);
+        let raw = match self.cold.cold_ref() {
+            Some(resource) => env
+                .0
+                .bridge
+                .alloc_resource_bytes_raw(slice, resource.clone()),
+            // A resource not yet in the VM's table has no custody to share.
+            None => env.0.bridge.alloc_bytes_raw(slice),
+        };
         Binary::from_term(Term { env, raw })
             .expect("ResourceArc::make_binary allocated valid binary")
     }

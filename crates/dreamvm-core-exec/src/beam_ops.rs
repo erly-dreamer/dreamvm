@@ -9693,6 +9693,15 @@ fn eval_load_binary_bif(
     // The coordinator installs a new instance even for identical bytes, as ERTS does, and
     // records the outcome this re-executed call reads, after any `on_load` function.
     match cs.take_code_op_outcome(env.self_pid.0) {
+        // This scheduler's code view can lag the commit, and the caller's next call
+        // must reach the new generation: yield until the view has it.
+        Some(dreamvm_core_code::CodeOpOutcome::Loaded) if cs.has_pending_on_load(mod_atom) => {
+            cs.record_code_op_outcome(env.self_pid.0, dreamvm_core_code::CodeOpOutcome::Loaded);
+            *env.pc = pc as u32;
+            *env.reductions_left = 0;
+            *reds = 0;
+            return Err(Err(TurnOutcome::YIELD));
+        }
         Some(dreamvm_core_code::CodeOpOutcome::Loaded) => {
             let module_tag = RawWord::atom(atoms.intern("module"));
             return Ok(alloc_tuple_gc(env, &[module_tag, RawWord::atom(mod_atom)]));
@@ -9902,10 +9911,6 @@ fn eval_finish_loading_bif(
         }
     };
     let outcome = cs.take_code_op_outcome(env.self_pid.0);
-    if outcome == Some(dreamvm_core_code::CodeOpOutcome::Loaded) {
-        consume_all(&ids);
-        return Ok(RawWord::atom(dreamvm_core_word::ATOM_OK));
-    }
 
     type PreparedEntry = (
         dreamvm_core_heap::cold_resources::ColdHandleId,
@@ -9977,6 +9982,23 @@ fn eval_finish_loading_bif(
         let dup_tag = RawWord::atom(atoms.intern("duplicated"));
         let list_restored = env.saved_words.pop().unwrap_or(RawWord::nil());
         return Ok(alloc_tuple_gc(env, &[dup_tag, list_restored]));
+    }
+
+    if outcome == Some(dreamvm_core_code::CodeOpOutcome::Loaded) {
+        // This scheduler's code view can lag the commit, and the caller's next call
+        // must reach the new generation: yield until the view has it.
+        if entries
+            .iter()
+            .any(|&(_, mod_a, _, _, _)| cs.has_pending_on_load(mod_a))
+        {
+            cs.record_code_op_outcome(env.self_pid.0, dreamvm_core_code::CodeOpOutcome::Loaded);
+            *env.pc = pc as u32;
+            *env.reductions_left = 0;
+            *reds = 0;
+            return Err(Err(TurnOutcome::YIELD));
+        }
+        consume_all(&ids);
+        return Ok(RawWord::atom(dreamvm_core_word::ATOM_OK));
     }
 
     // The last image this call waited for ran an `on_load` function that did not

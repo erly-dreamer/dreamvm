@@ -21,7 +21,8 @@ use dreamvm_core_heap::bigint::{
     from_i64, from_i128, from_u64, from_u128, to_i64_in_heap, to_i128_in_heap,
 };
 use dreamvm_core_heap::binary::{
-    ON_HEAP_BIN_LIMIT, alloc_binary_raw, sub_binary_slice_raw, sub_bitstring_slice_raw,
+    ON_HEAP_BIN_LIMIT, alloc_binary_raw, binary_resource_in_heap, sub_binary_slice_raw,
+    sub_bitstring_slice_raw,
 };
 use dreamvm_core_heap::cold_resources::{
     ColdCustodyTable, ColdHandleId, ColdKind, ColdRef, ColdResourceTable, ResourceArc,
@@ -39,7 +40,8 @@ use dreamvm_core_heap::hamt::map_put_raw;
 use dreamvm_core_heap::origin_alloc::{Binary, OriginAlloc};
 use dreamvm_core_heap::region::{
     BinBacking, DEFAULT_BIN_VHEAP_LIMIT, HeaderLayout, HeapErr, HeapMut, OffHeapBinTable,
-    OverflowScratch, ProcWordVec, RegionOwner, TrackedBinBox, TurnRead, decode_header_layout,
+    OverflowScratch, ProcWordVec, RegionOwner, TrackedBinBox, TurnRead, alloc_tracked_bin_box,
+    decode_header_layout,
 };
 use dreamvm_core_word::{
     ATOM_BADARG, ATOM_ERROR, ATOM_FALSE, ATOM_OK, ATOM_TRUE, ATOM_UNDEFINED, AtomTable, BrandWord,
@@ -416,6 +418,17 @@ pub struct Env<'a>(&'a NifEnvFrame<'a>);
 const _: () = assert!(core::mem::size_of::<Env<'static>>() == 8);
 
 impl<'a> Env<'a> {
+    /// A binary term sharing `shared`'s bytes zero-copy, whatever their size, as a
+    /// resource binary must (`enif_make_resource_binary`).
+    pub fn shared_binary(&self, shared: Arc<TrackedBinBox>) -> NifTerm<'a> {
+        let len = shared.len();
+        let mut st = self.0.state.borrow_mut();
+        let bin_id = st.heap.bins.alloc_shared_arc(shared);
+        st.heap.note_refc_bin_young(len);
+        let raw = st.heap.heap_alloc_refc_header(len, bin_id);
+        NifTerm { env: *self, raw }
+    }
+
     #[inline(always)]
     pub fn pid(&self) -> Option<NifTerm<'a>> {
         let raw = self.0.state.borrow().self_pid?;
@@ -2120,7 +2133,7 @@ impl OwnedNifBinary {
             let raw = alloc_binary_raw(&mut st.heap, &self.0);
             return NifTerm { env, raw };
         }
-        let boxed: TrackedBinBox = self.0.into_boxed_slice();
+        let boxed = TrackedBinBox::from(self.0);
         let shared = Arc::new(boxed);
         let bin_id = st.heap.bins.alloc_shared_arc(shared);
         st.heap.note_refc_bin_young(len);
@@ -2611,19 +2624,11 @@ impl CopySrc<'_, '_> {
                 if byte_len == arc.len() {
                     Some(Arc::clone(arc))
                 } else {
-                    let prefix = arc.get(..byte_len)?;
-                    let mut v: Vec<u8, OriginAlloc<Binary>> =
-                        Vec::with_capacity_in(prefix.len(), OriginAlloc::new());
-                    v.extend_from_slice(prefix);
-                    Some(Arc::new(v.into_boxed_slice()))
+                    Some(Arc::new(arc.prefix(byte_len)?))
                 }
             }
             BinBacking::Writable(vec) => {
-                let prefix = vec.get(..byte_len)?;
-                let mut v: Vec<u8, OriginAlloc<Binary>> =
-                    Vec::with_capacity_in(prefix.len(), OriginAlloc::new());
-                v.extend_from_slice(prefix);
-                Some(Arc::new(v.into_boxed_slice()))
+                Some(Arc::new(alloc_tracked_bin_box(vec.get(..byte_len)?)))
             }
         }
     }
@@ -3602,7 +3607,10 @@ impl<T: Any + Send + Sync + 'static> Encoder for ResourceArc<T> {
 impl<'a, T: Any + Send + Sync + 'static> Decoder<'a> for ResourceArc<T> {
     fn decode(term: NifTerm<'a>) -> NifResult<Self> {
         let mut st = term.env.0.state.borrow_mut();
-        let id = read_cold_handle_in_heap(&st.heap, term.raw).ok_or(NifError::BadArg)?;
+        // A resource binary decodes to the resource its bytes belong to.
+        let id = read_cold_handle_in_heap(&st.heap, term.raw)
+            .or_else(|| binary_resource_in_heap(&st.heap, term.raw))
+            .ok_or(NifError::BadArg)?;
         if id.kind != ColdKind::Resource {
             return Err(NifError::BadArg);
         }

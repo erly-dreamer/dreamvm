@@ -17,7 +17,7 @@ use dreamvm_core_word::{
     TAG_CONS, TAG_HEADER, TAG_MASK, TAG_TUPLE,
 };
 
-use crate::cold_resources::{ColdCustodyTable, cold_handle_key};
+use crate::cold_resources::{ColdCustodyTable, ColdRef, cold_handle_key};
 use crate::origin_alloc::{Binary, OriginAlloc, Processes};
 
 const NO_FREE_BIN: u32 = u32::MAX;
@@ -25,13 +25,74 @@ pub const DEFAULT_BIN_VHEAP_LIMIT: usize = 64 * 1024;
 
 pub type ProcWordVec = Vec<RawWord, OriginAlloc<Processes>>;
 pub type TrackedBinVec = Vec<u8, OriginAlloc<Binary>>;
-pub type TrackedBinBox = Box<[u8], OriginAlloc<Binary>>;
 
-/// Allocates a `Box<[u8], OriginAlloc<Binary>>` tracked under the `Binary` category.
+/// Immutable off-heap binary bytes tracked under the `Binary` category.
+///
+/// A resource binary (`enif_make_resource_binary`) also holds custody of its
+/// native resource, so the resource lives while any term refers to the bytes,
+/// and the binary decodes back to that resource.
+pub struct TrackedBinBox {
+    bytes: Box<[u8], OriginAlloc<Binary>>,
+    resource: Option<ColdRef>,
+}
+
+impl TrackedBinBox {
+    /// Bytes that belong to `resource`.
+    #[must_use]
+    pub fn with_resource(bytes: &[u8], resource: ColdRef) -> Self {
+        Self {
+            resource: Some(resource),
+            ..alloc_tracked_bin_box(bytes)
+        }
+    }
+
+    /// The native resource these bytes belong to, if any.
+    #[inline]
+    #[must_use]
+    pub fn resource(&self) -> Option<&ColdRef> {
+        self.resource.as_ref()
+    }
+
+    /// A copy of the first `len` bytes, belonging to the same resource.
+    #[must_use]
+    pub fn prefix(&self, len: usize) -> Option<Self> {
+        Some(Self {
+            resource: self.resource.clone(),
+            ..alloc_tracked_bin_box(self.bytes.get(..len)?)
+        })
+    }
+}
+
+impl From<TrackedBinVec> for TrackedBinBox {
+    fn from(bytes: TrackedBinVec) -> Self {
+        Self {
+            bytes: bytes.into_boxed_slice(),
+            resource: None,
+        }
+    }
+}
+
+impl core::ops::Deref for TrackedBinBox {
+    type Target = [u8];
+
+    #[inline(always)]
+    fn deref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+impl AsRef<[u8]> for TrackedBinBox {
+    #[inline(always)]
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+/// Allocates a [`TrackedBinBox`] copy of `bytes`.
 pub fn alloc_tracked_bin_box(bytes: &[u8]) -> TrackedBinBox {
     let mut vec: TrackedBinVec = Vec::with_capacity_in(bytes.len(), OriginAlloc::new());
     vec.extend_from_slice(bytes);
-    vec.into_boxed_slice()
+    vec.into()
 }
 
 /// Allocates a `Vec<u8, OriginAlloc<Binary>>` tracked under the `Binary` category.
@@ -137,8 +198,7 @@ impl OffHeapBinTable {
                 if byte_len == arc.len() {
                     Some(Arc::clone(arc))
                 } else {
-                    let sub = arc.get(..byte_len)?;
-                    Some(Arc::new(alloc_tracked_bin_box(sub)))
+                    Some(Arc::new(arc.prefix(byte_len)?))
                 }
             }
             BinBacking::Writable(vec) => {

@@ -14,6 +14,7 @@ use dreamvm_core_word::{
     SPACE_LITERAL, SPACE_OLD, SPACE_YOUNG, TAG_BOXED, TAG_MASK, TAG_OVERFLOW,
 };
 
+use crate::cold_resources::ColdHandleId;
 use crate::origin_alloc::OriginAlloc;
 use crate::region::{
     BinBacking, HeapErr, HeapMut, OffHeapBinTable, TrackedBinBox, TrackedBinVec, TurnRead,
@@ -214,6 +215,23 @@ pub fn offheap_buffer_ptr(read: &TurnRead<'_, '_>, word: BrandWord<'_>) -> Optio
             let orig = BrandWord::from_raw_unchecked_brand(*tail.get(1)?);
             offheap_buffer_ptr(read, orig)
         }
+        _ => None,
+    }
+}
+
+/// The native resource whose bytes `raw` (a binary or a window onto one) refers
+/// to, as `enif_get_resource` finds it through the binary's reference.
+pub fn binary_resource_in_heap(heap: &HeapMut<'_>, raw: RawWord) -> Option<ColdHandleId> {
+    let tail = heap.object_tail(raw, TAG_BOXED)?;
+    match tail.first()?.0 & HDR_SUBTAG_MASK {
+        HDR_REFC_BIN => {
+            let bin_id = tail.get(1)?.0 as u32;
+            match heap.bins.slots.get(bin_id as usize)?.backing.as_ref()? {
+                BinBacking::Shared(shared) => shared.resource().map(|resource| resource.id()),
+                BinBacking::Writable(_) => None,
+            }
+        }
+        HDR_SUB_BIN => binary_resource_in_heap(heap, *tail.get(1)?),
         _ => None,
     }
 }
