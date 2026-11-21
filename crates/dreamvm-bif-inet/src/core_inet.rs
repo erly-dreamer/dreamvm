@@ -64,6 +64,9 @@ use crate::socket_nif::option_tables::{
 
 mod ancillary;
 mod ioctl;
+mod requests;
+
+use requests::{CoreRequestCancel, CoreRequestKind, CoreRequestQueues, queued_request};
 
 pub use ioctl::{
     cbif_prim_socket_nif_ioctl_2, cbif_prim_socket_nif_ioctl_3, cbif_prim_socket_nif_ioctl_4,
@@ -449,6 +452,8 @@ pub struct CoreSocketResource {
     read_state: AtomicU16,
     write_state: AtomicU16,
     selects: Mutex<Vec<CorePendingSelect>>,
+    /// The current and waiting readers, writers, and acceptors.
+    requests: Mutex<CoreRequestQueues>,
     monitors: Mutex<Vec<(RawWord, u64)>>,
     otp_opts: Mutex<CoreSocketOtpOpts>,
     /// Set for `socket:open(FD, Opts)`: OTP's `origFD` and `closeOnClose`.
@@ -482,6 +487,7 @@ impl CoreSocketResource {
             read_state: AtomicU16::new(0),
             write_state: AtomicU16::new(0),
             selects: Mutex::new(Vec::new()),
+            requests: Mutex::new(CoreRequestQueues::default()),
             monitors: Mutex::new(Vec::new()),
             otp_opts: Mutex::new(CoreSocketOtpOpts {
                 debug: false,
@@ -554,7 +560,14 @@ impl CoreSocketResource {
         self.write_state.fetch_and(!bits, Ordering::AcqRel);
     }
 
+    fn requests(&self) -> std::sync::MutexGuard<'_, CoreRequestQueues> {
+        self.requests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     fn register_select(&self, waiter: CorePendingSelect) {
+        self.requests().mark_armed(waiter.select_ref);
         // OTP keeps SELECTED in the descriptor state once a select was issued.
         match waiter.interest {
             CoreIoInterest::Read => self.set_read_state(ESOCK_STATE_SELECTED),
@@ -580,13 +593,24 @@ impl CoreSocketResource {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             guard.take()
         };
-        let pending_selects = {
+        let mut pending_selects = {
             let mut s_guard = self
                 .selects
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             core::mem::take(&mut *s_guard)
         };
+        // Requestors whose select already fired, or that wait their turn, are
+        // aborted too.
+        let requestors = self.requests().take_all();
+        for requestor in requestors {
+            if !pending_selects
+                .iter()
+                .any(|s| s.select_ref == requestor.select_ref)
+            {
+                pending_selects.push(requestor);
+            }
+        }
         let pending_monitors = {
             let mut m_guard = self
                 .monitors
@@ -1054,10 +1078,19 @@ impl CoreSocketRegistry {
         s_guard.retain(|w| w.select_ref != select_ref);
         let changed = s_guard.len() != before;
         drop(s_guard);
-        if changed {
-            self.wake_reactor();
-        }
-        changed
+        let outcome = arc.requests().cancel(select_ref);
+        let cancelled = match outcome {
+            CoreRequestCancel::NotFound => changed,
+            CoreRequestCancel::Unqueued => true,
+            CoreRequestCancel::Current(next) => {
+                if let Some(next) = next {
+                    arc.register_select(next);
+                }
+                changed
+            }
+        };
+        self.wake_reactor();
+        cancelled
     }
 
     /// Closes all sockets owned by `dead_pid` and scrubs dead select/monitor registrations,
@@ -1094,6 +1127,10 @@ impl CoreSocketRegistry {
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     s_guard.retain(|w| w.caller_pid != dead_pid);
+                }
+                let activations = arc.requests().drop_pid(dead_pid);
+                for next in activations {
+                    arc.register_select(next);
                 }
                 {
                     let mut m_guard = arc
@@ -2382,6 +2419,19 @@ pub fn cbif_prim_socket_nif_accept_2<'ctx, 'call, 'vm>(
     env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
+    let (Some(sock_v), Some(ref_v)) = (args.first(), args.get(1)) else {
+        return cbif_prim_socket_nif_accept_2_now(env, args);
+    };
+    queued_request(env, CoreRequestKind::Acceptor, *sock_v, *ref_v, |env| {
+        cbif_prim_socket_nif_accept_2_now(env, args)
+    })
+}
+
+/// [`cbif_prim_socket_nif_accept_2`] once the caller holds the acceptor turn.
+fn cbif_prim_socket_nif_accept_2_now<'ctx, 'call, 'vm>(
+    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
     let [sock_v, ref_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
@@ -2566,6 +2616,20 @@ fn cbif_socket_send_common<'ctx, 'call, 'vm>(
     args: &[BifVal<'call>],
     public_wrapper: bool,
 ) -> BifRet<'call> {
+    let (Some(sock_v), Some(ref_v)) = (args.first(), args.get(3)) else {
+        return cbif_socket_send_common_now(env, args, public_wrapper);
+    };
+    queued_request(env, CoreRequestKind::Writer, *sock_v, *ref_v, |env| {
+        cbif_socket_send_common_now(env, args, public_wrapper)
+    })
+}
+
+/// [`cbif_socket_send_common`] once the caller holds the writer turn.
+fn cbif_socket_send_common_now<'ctx, 'call, 'vm>(
+    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
+    args: &[BifVal<'call>],
+    public_wrapper: bool,
+) -> BifRet<'call> {
     let [sock_v, data_v, flags_v, ref_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
@@ -2710,11 +2774,25 @@ pub fn cbif_prim_socket_nif_sendv_3<'ctx, 'call, 'vm>(
     if cur != RawWord::NIL {
         return alloc_invalid_setopt(env.ctx, env.atoms, true, "iov");
     }
-    let flags_w = env.ctx.brand_raw(RawWord::NIL);
+    let flags_w = env.ctx.brand_raw(RawWord::small(0));
     cbif_prim_socket_nif_send_4(env, &[*sock_v, *iov_v, flags_w, *ref_v])
 }
 
 fn cbif_socket_sendto_common<'ctx, 'call, 'vm>(
+    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
+    args: &[BifVal<'call>],
+    public_wrapper: bool,
+) -> BifRet<'call> {
+    let (Some(sock_v), Some(ref_v)) = (args.first(), args.get(4)) else {
+        return cbif_socket_sendto_common_now(env, args, public_wrapper);
+    };
+    queued_request(env, CoreRequestKind::Writer, *sock_v, *ref_v, |env| {
+        cbif_socket_sendto_common_now(env, args, public_wrapper)
+    })
+}
+
+/// [`cbif_socket_sendto_common`] once the caller holds the writer turn.
+fn cbif_socket_sendto_common_now<'ctx, 'call, 'vm>(
     env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
     args: &[BifVal<'call>],
     public_wrapper: bool,
@@ -2874,6 +2952,21 @@ fn send_message_with_control<'call>(
     flags_v: BifVal<'call>,
     ref_v: BifVal<'call>,
 ) -> BifRet<'call> {
+    queued_request(env, CoreRequestKind::Writer, sock_v, ref_v, |env| {
+        send_message_with_control_now(env, sock_v, iov_w, addr_w, ctrl_w, flags_v, ref_v)
+    })
+}
+
+/// [`send_message_with_control`] once the caller holds the writer turn.
+fn send_message_with_control_now<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    sock_v: BifVal<'call>,
+    iov_w: RawWord,
+    addr_w: Option<RawWord>,
+    ctrl_w: RawWord,
+    flags_v: BifVal<'call>,
+    ref_v: BifVal<'call>,
+) -> BifRet<'call> {
     let (id, res) = match resolve_socket_resource(env.ctx, env.atoms, sock_v.raw()) {
         Ok(p) => p,
         Err(ret) => return ret,
@@ -2952,6 +3045,19 @@ fn send_message_with_control<'call>(
 
 /// `prim_socket:nif_sendmmsg/4`
 pub fn cbif_prim_socket_nif_sendmmsg_4<'ctx, 'call, 'vm>(
+    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let (Some(sock_v), Some(ref_v)) = (args.first(), args.get(3)) else {
+        return cbif_prim_socket_nif_sendmmsg_4_now(env, args);
+    };
+    queued_request(env, CoreRequestKind::Writer, *sock_v, *ref_v, |env| {
+        cbif_prim_socket_nif_sendmmsg_4_now(env, args)
+    })
+}
+
+/// [`cbif_prim_socket_nif_sendmmsg_4`] once the caller holds the writer turn.
+fn cbif_prim_socket_nif_sendmmsg_4_now<'ctx, 'call, 'vm>(
     env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
@@ -3075,6 +3181,19 @@ pub fn cbif_prim_socket_nif_sendmmsg_4<'ctx, 'call, 'vm>(
 
 /// `prim_socket:nif_recv/4` (`(SRef, Length, Flags, Ref) -> {ok, Bin} | TrapIo(0x67D) | {error, Reason}`)
 pub fn cbif_prim_socket_nif_recv_4<'ctx, 'call, 'vm>(
+    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let (Some(sock_v), Some(ref_v)) = (args.first(), args.get(3)) else {
+        return cbif_prim_socket_nif_recv_4_now(env, args);
+    };
+    queued_request(env, CoreRequestKind::Reader, *sock_v, *ref_v, |env| {
+        cbif_prim_socket_nif_recv_4_now(env, args)
+    })
+}
+
+/// [`cbif_prim_socket_nif_recv_4`] once the caller holds the reader turn.
+fn cbif_prim_socket_nif_recv_4_now<'ctx, 'call, 'vm>(
     env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
@@ -3300,6 +3419,19 @@ pub fn cbif_prim_socket_nif_recvfrom_safe_4<'ctx, 'call, 'vm>(
     env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
+    let (Some(sock_v), Some(ref_v)) = (args.first(), args.get(3)) else {
+        return cbif_prim_socket_nif_recvfrom_safe_4_now(env, args);
+    };
+    queued_request(env, CoreRequestKind::Reader, *sock_v, *ref_v, |env| {
+        cbif_prim_socket_nif_recvfrom_safe_4_now(env, args)
+    })
+}
+
+/// [`cbif_prim_socket_nif_recvfrom_safe_4`] once the caller holds the reader turn.
+fn cbif_prim_socket_nif_recvfrom_safe_4_now<'ctx, 'call, 'vm>(
+    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
     let [sock_v, len_v, flags_v, ref_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
@@ -3415,6 +3547,21 @@ pub fn cbif_prim_socket_nif_recvmmsg_6<'ctx, 'call, 'vm>(
 
 /// One `recvmsg(2)`, or one `recvmmsg(2)` of up to `batch` messages.
 fn receive_messages<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    sock_v: BifVal<'call>,
+    batch: Option<usize>,
+    buf_sz_v: BifVal<'call>,
+    ctrl_sz_v: BifVal<'call>,
+    flags_v: BifVal<'call>,
+    ref_v: BifVal<'call>,
+) -> BifRet<'call> {
+    queued_request(env, CoreRequestKind::Reader, sock_v, ref_v, |env| {
+        receive_messages_now(env, sock_v, batch, buf_sz_v, ctrl_sz_v, flags_v, ref_v)
+    })
+}
+
+/// [`receive_messages`] once the caller holds the reader turn.
+fn receive_messages_now<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     sock_v: BifVal<'call>,
     batch: Option<usize>,
@@ -5071,29 +5218,7 @@ fn cbif_socket_info_common<'ctx, 'call, 'vm>(
     let (domain, socktype, protocol, owner_p, snap, readers, writers, acceptors, states, from_fd) =
         if let Some(res) = reg.get_socket(id) {
             let snap = res.snapshot_counters();
-            let (readers, writers, acceptors) = {
-                let s_guard = res
-                    .selects
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let is_listening =
-                    res.read_state.load(Ordering::Acquire) & ESOCK_STATE_LISTENING != 0;
-                let mut r = 0_u64;
-                let mut w = 0_u64;
-                let mut a = 0_u64;
-                for sel in s_guard.iter() {
-                    match sel.interest {
-                        CoreIoInterest::Read if is_listening => a += 1,
-                        CoreIoInterest::Read => r += 1,
-                        CoreIoInterest::Write => w += 1,
-                        CoreIoInterest::ReadWrite => {
-                            r += 1;
-                            w += 1;
-                        }
-                    }
-                }
-                (r, w, a)
-            };
+            let (readers, writers, acceptors) = res.requests().counts();
             let closed = res.is_closed();
             let owner = if closed {
                 RawWord::NIL
@@ -5646,6 +5771,19 @@ pub fn cbif_prim_socket_nif_sendfile_5<'ctx, 'call, 'vm>(
     env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
+    let (Some(sock_v), Some(ref_v)) = (args.first(), args.get(1)) else {
+        return cbif_prim_socket_nif_sendfile_5_now(env, args);
+    };
+    queued_request(env, CoreRequestKind::Writer, *sock_v, *ref_v, |env| {
+        cbif_prim_socket_nif_sendfile_5_now(env, args)
+    })
+}
+
+/// [`cbif_prim_socket_nif_sendfile_5`] once the caller holds the writer turn.
+fn cbif_prim_socket_nif_sendfile_5_now<'ctx, 'call, 'vm>(
+    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
     let [sock_v, ref_v, offset_v, count_v, file_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
@@ -5682,6 +5820,19 @@ pub fn cbif_prim_socket_nif_sendfile_5<'ctx, 'call, 'vm>(
 /// `prim_socket:nif_sendfile/4` (`(SRef, SendRef, Offset, Count)`): continue
 /// after a select. OTP: `essio_sendfile_cont`.
 pub fn cbif_prim_socket_nif_sendfile_4<'ctx, 'call, 'vm>(
+    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let (Some(sock_v), Some(ref_v)) = (args.first(), args.get(1)) else {
+        return cbif_prim_socket_nif_sendfile_4_now(env, args);
+    };
+    queued_request(env, CoreRequestKind::Writer, *sock_v, *ref_v, |env| {
+        cbif_prim_socket_nif_sendfile_4_now(env, args)
+    })
+}
+
+/// [`cbif_prim_socket_nif_sendfile_4`] once the caller holds the writer turn.
+fn cbif_prim_socket_nif_sendfile_4_now<'ctx, 'call, 'vm>(
     env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
@@ -6319,7 +6470,7 @@ pub fn cbif_gen_tcp_send_2<'ctx, 'call, 'vm>(
     let [sock_v, data_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let fl = env.ctx.brand_raw(RawWord::NIL);
+    let fl = env.ctx.brand_raw(RawWord::small(0));
     let nowait = env.ctx.brand_raw(RawWord::atom(env.atoms.intern("nowait")));
     cbif_prim_socket_nif_send_4(env, &[*sock_v, *data_v, fl, nowait])
 }
@@ -6333,7 +6484,7 @@ pub fn cbif_gen_tcp_recv<'ctx, 'call, 'vm>(
         [s, l] | [s, l, _] => (*s, *l),
         _ => return BifRet::err(BifErr::BadArity),
     };
-    let fl = env.ctx.brand_raw(RawWord::NIL);
+    let fl = env.ctx.brand_raw(RawWord::small(0));
     let nowait = env.ctx.brand_raw(RawWord::atom(env.atoms.intern("nowait")));
     cbif_prim_socket_nif_recv_4(env, &[sock_v, len_v, fl, nowait])
 }

@@ -158,6 +158,17 @@ pub(crate) fn errno_name(_code: i32) -> Option<&'static str> {
     None
 }
 
+/// The static name of an error reason a socket reply carries: `closed`, or
+/// a POSIX errno name.
+pub(crate) fn static_reason(name: &str) -> Option<&'static str> {
+    if name == "closed" {
+        return Some("closed");
+    }
+    (1..4096)
+        .filter_map(errno_name)
+        .find(|known| *known == name)
+}
+
 /// Map an OS error onto the POSIX atom name OTP reports (`erl_errno_id`).
 ///
 /// Shared with the classic `gen_sctp` host, whose error surface is the same
