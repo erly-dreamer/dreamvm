@@ -5,11 +5,11 @@ Layer: 7
 ## Purpose
 
 `dreamvm-port` implements Erlang ports for DREAM: OS child processes, inherited
-file descriptors, stream/packet/line framing, and the built-in `ram_file_drv`
-and `trace_ip_drv` drivers.
+file descriptors, stream/packet/line framing, and the built-in `ram_file_drv`,
+`trace_ip_drv`, `tcp_inet` and `udp_inet` drivers.
 
-Classic and modern network sockets live in
-[`dreamvm-bif-inet`](dreamvm-bif-inet.md). `dreamvm-port` owns generic OS port
+The `socket` module's NIF lives in [`dreamvm-bif-inet`](dreamvm-bif-inet.md).
+`dreamvm-port` owns generic OS port
 execution and in-VM linked-in drivers over
 [`dreamvm-core-actor`](dreamvm-core-actor.md) (`io_port_driver::PortTable`,
 `PortId`, `PortCell`, `PortDelivery`, and `PidSlotDirectory`),
@@ -26,9 +26,10 @@ execution and in-VM linked-in drivers over
     descriptors cannot be taken without `unsafe`, and they raise `badarg` where OTP
     opens them), and the linked-in drivers
     `ram_file_drv` and `trace_ip_drv` by `{spawn, Command}` or
-    `{spawn_driver, Name}`. A `{spawn, Command}` whose first word names a
+    `{spawn_driver, Name}`, and `tcp_inet` / `udp_inet` by `{spawn_driver, Name}`.
+    A `{spawn, Command}` whose first word names a
     linked-in driver opens that driver; the port's `name` is the whole command.
-    No classic driver (`tcp_inet`, `udp_inet`, ...) is loaded, so `{spawn_driver, Name}`
+    `{spawn_driver, Name}`
     for any other name raises `badarg` as `erts_open_driver` does for an unloaded name
     (`erts/emulator/beam/io.c`), and `{spawn, Name}` falls back to running `Name` as a
     command, as OTP does when no loaded driver matches. The in-memory port drivers in
@@ -52,7 +53,24 @@ execution and in-VM linked-in drivers over
     (`nosuspend` vs caller suspension/resumption), `port_command/2,3`,
     `port_control/3`, `port_close/1`, `port_connect/2`, `port_info/1,2`,
     `port_set_data/2` / `port_get_data/1`, port links/monitors, and the
-    `Port ! Message` protocol.
+    `Port ! Message` protocol. A command the driver fails while taking it (an
+    `[in]`-only port's `ebadf`, `{packet, 1 | 2}` data its header cannot count,
+    which fails with `einval` once a busy port admits it) still answers `true`.
+- **`InetHost` (`inet`)**:
+  - The classic `tcp_inet` and `udp_inet` drivers, written fresh from the pinned
+    OTP's `inet_drv.c` and `prim_inet.erl`: `port_control` requests, options
+    applied before OPEN, `FDOPEN` / `IGNOREFD`, connect, listen and accept
+    (single and multi), passive and active receive with every packet type and
+    `{deliver, term | port}`, the output queue with its watermarks, busy-send
+    timeouts, and `inet_reply` / `inet_async` replies. SCTP (`sctp_inet`) is not
+    provided.
+  - Readiness comes from one `poll(2)` thread. Each driver selects explicitly, as
+    `sock_select` does: it keeps the event mask and a registration per
+    descriptor number, so a registration outlives an `FDOPEN` that replaces the
+    socket and its readiness is served by whichever socket is then current.
+  - Processes waiting in accept are monitored (`driver_monitor_process`): the
+    VM's actor-exit hook calls `CorePortHost::on_process_exit`, which drops their
+    waits.
 - **`RamFilePort` (`ram_file`)**:
   - Implements OTP's in-memory `ram_file_drv` binary command protocol (`open`,
     `read`, `write`, `pread`, `pwrite`, `lseek`, `truncate`, `size`, `get`,
