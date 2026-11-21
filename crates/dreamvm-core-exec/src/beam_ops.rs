@@ -1683,13 +1683,22 @@ pub fn eval_bif_site(
 
 pub use dreamvm_core_bif::turn_signals;
 
-/// Places the signals a BIF sent for the process ([`dreamvm_core_bif::turn_signals`])
-/// among the turn's events, in order with the process's other signals, or delivers
-/// them now when no turn collects events.
-pub fn queue_turn_signals(
-    events: Option<&mut Vec<crate::cluster::KernelTurnEvent>>,
-    signals: Vec<dreamvm_core_bif::turn_signals::DeferredSignal>,
-) {
+/// Takes the native sends a BIF just made for the process
+/// ([`dreamvm_core_bif::turn_signals`]) into the turn's events at their place, in
+/// order with the process's other signals, or delivers them now when no turn
+/// collects events. Every BIF return site calls it; it costs one flag read when the
+/// BIF sent nothing.
+#[inline(always)]
+pub fn take_turn_signals(events: Option<&mut Vec<crate::cluster::KernelTurnEvent>>) {
+    if turn_signals::has_pending() {
+        queue_turn_signals(events);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn queue_turn_signals(events: Option<&mut Vec<crate::cluster::KernelTurnEvent>>) {
+    let signals = turn_signals::take();
     match events {
         Some(events) => events.extend(
             signals
@@ -1711,17 +1720,15 @@ pub fn eval_bif_site_with_kernel(
         *slot = read_op16(env.regs, env.saved_words, env.module, site.args[i]);
     }
     let bif_ic = env.module.bif_ics.get(site.bif_ic_idx as usize);
-    let (core_res, signals) = dreamvm_core_bif::turn_signals::collect(|| {
-        try_eval_core_bif_ic(
-            env,
-            site.mod_atom,
-            site.fun_atom,
-            site.arity,
-            &args_buf[..arity_u],
-            bif_ic,
-        )
-    });
-    queue_turn_signals(kctx.as_deref_mut().map(|k| &mut *k.events), signals);
+    let core_res = try_eval_core_bif_ic(
+        env,
+        site.mod_atom,
+        site.fun_atom,
+        site.arity,
+        &args_buf[..arity_u],
+        bif_ic,
+    );
+    take_turn_signals(kctx.as_deref_mut().map(|k| &mut *k.events));
     if let Some(core_res) = core_res {
         // A guard BIF cannot give up the turn; it finishes any yielding work here.
         let core_res = finish_yielding_inline(env, core_res);
@@ -4467,9 +4474,8 @@ pub fn eval_nif_start_with_kernel(
     let args_copy = ArgRegs::copy_of(&env.regs[..arity_u]);
     let args_copy = args_copy.as_slice();
 
-    let (core_res, signals) =
-        dreamvm_core_bif::turn_signals::collect(|| eval_core_bif_slot(env, atoms, slot, args_copy));
-    queue_turn_signals(kctx.as_deref_mut().map(|k| &mut *k.events), signals);
+    let core_res = eval_core_bif_slot(env, atoms, slot, args_copy);
+    take_turn_signals(kctx.as_deref_mut().map(|k| &mut *k.events));
     let Some(core_res) = core_res else {
         return Ok(Some(pc + 1));
     };
@@ -4597,10 +4603,8 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
     if bif_ic.and_then(|ic| ic.probe_slot()).flatten().is_some() {
         let mut args_copy = ArgRegs::copy_of(&env.regs[..arity_u]);
         let args_slice = args_copy.as_mut_slice();
-        let (core_res, signals) = dreamvm_core_bif::turn_signals::collect(|| {
-            try_eval_core_bif_ic(env, mod_atom, fun_atom, arity, args_slice, bif_ic)
-        });
-        queue_turn_signals(kctx.as_deref_mut().map(|k| &mut *k.events), signals);
+        let core_res = try_eval_core_bif_ic(env, mod_atom, fun_atom, arity, args_slice, bif_ic);
+        take_turn_signals(kctx.as_deref_mut().map(|k| &mut *k.events));
         if let Some(core_res) = core_res {
             charge_bif_call(reds, env.cold_suspended);
             return match core_res {
@@ -5006,7 +5010,10 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
             }
             ("load_nif", 2) => {
                 *reds = reds.saturating_sub(1);
-                return match eval_load_nif(env, pc, *reds, bif_ic.is_some()) {
+                // The library's load callback runs here and may send as the caller.
+                let loaded = eval_load_nif(env, pc, *reds, bif_ic.is_some());
+                take_turn_signals(kctx.as_deref_mut().map(|k| &mut *k.events));
+                return match loaded {
                     Ok(val) => finish_bif_call_return(env, pc, reds, val, is_tail, kctx),
                     Err(handler_or_out) => handler_or_out.map(Some),
                 };
@@ -5646,17 +5653,15 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
     {
         let mut args_copy = ArgRegs::copy_of(&env.regs[..arity_u]);
         let effective_ic = bif_ic.filter(|ic| ic.raw_state() != BIF_IC_HOST_INTERCEPT);
-        let (core_res, signals) = dreamvm_core_bif::turn_signals::collect(|| {
-            try_eval_core_bif_ic(
-                env,
-                mod_atom,
-                fun_atom,
-                arity,
-                args_copy.as_slice(),
-                effective_ic,
-            )
-        });
-        queue_turn_signals(kctx.as_deref_mut().map(|k| &mut *k.events), signals);
+        let core_res = try_eval_core_bif_ic(
+            env,
+            mod_atom,
+            fun_atom,
+            arity,
+            args_copy.as_slice(),
+            effective_ic,
+        );
+        take_turn_signals(kctx.as_deref_mut().map(|k| &mut *k.events));
         if let Some(core_res) = core_res {
             charge_bif_call(reds, env.cold_suspended);
             return match core_res {

@@ -9083,6 +9083,9 @@ impl SchedulerShard {
             }
             self.outbox.clear();
             self.turn_events.clear();
+            // Native sends the turn makes join its events in order (`turn_signals`);
+            // the turn closes, before its events are dispatched, when this block ends.
+            let _turn_scope = dreamvm_core_bif::turn_signals::TurnScope::open();
             let mut self_term: Option<DetachedTerm> = None;
             let prev_gc_count = actor.exec.heap.gc_count;
             // One relaxed load decides whether a system monitor watches this turn.
@@ -9357,11 +9360,6 @@ impl SchedulerShard {
         // turn's results, as OTP queues the notice inside the retiring BIF.
         self.notify_literal_area_collector(pid);
         // Flush ordered `KernelTurnEvent`s BEFORE actor exit signals so causal FIFO holds!
-        // Every BIF closed the scope it ran in, so no native send is left behind.
-        debug_assert!(
-            dreamvm_core_bif::turn_signals::is_idle(),
-            "a turn ended inside a turn-signal scope"
-        );
         for ev in events.drain(..) {
             self.dispatch_turn_event(slot_idx, pid, ev);
         }

@@ -112,7 +112,7 @@ fn call(
 ) -> Option<RawWord> {
     let mut scratch = RegionOwner::with_capacity(256, 0);
     let argv = args(&mut scratch);
-    match crate::beam_ops::try_eval_jit_core_bif_fast(
+    let outcome = crate::beam_ops::try_eval_jit_core_bif_fast(
         &mut scratch,
         0,
         tracee,
@@ -120,7 +120,10 @@ fn call(
         Some(cs),
         slot,
         &argv,
-    ) {
+    );
+    // A tracer module's sends are not the tracee's signals; they leave at once.
+    crate::beam_ops::take_turn_signals(None);
+    match outcome {
         crate::beam_ops::FastJitBifOutcome::Ok(word)
         | crate::beam_ops::FastJitBifOutcome::Collect(word) => Some(word),
         _ => None,

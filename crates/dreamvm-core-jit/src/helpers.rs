@@ -787,23 +787,20 @@ pub extern "C" fn rt_call_ext(
             let arity_u = ext.arity as usize;
             // The stack in OTP's layout, as compiled heap checks count it.
             let stack_words = actor.y_top as usize + ctx.call_depth as usize + 1;
-            let (outcome, signals) = dreamvm_core_exec::beam_ops::turn_signals::collect(|| {
-                dreamvm_core_exec::beam_ops::try_eval_jit_core_bif_fast(
-                    &mut ctx.rust_env.exec.heap,
-                    stack_words,
-                    actor.pid,
-                    atoms,
-                    ctx.rust_env.code_server,
-                    raw_ic as usize,
-                    &actor.x[..arity_u],
-                )
-            });
-            dreamvm_core_exec::beam_ops::queue_turn_signals(
+            let outcome = dreamvm_core_exec::beam_ops::try_eval_jit_core_bif_fast(
+                &mut ctx.rust_env.exec.heap,
+                stack_words,
+                actor.pid,
+                atoms,
+                ctx.rust_env.code_server,
+                raw_ic as usize,
+                &actor.x[..arity_u],
+            );
+            dreamvm_core_exec::beam_ops::take_turn_signals(
                 ctx.rust_env
                     .kernel
                     .as_mut()
                     .map(|kernel| &mut *kernel.events),
-                signals,
             );
             match outcome {
                 dreamvm_core_exec::beam_ops::FastJitBifOutcome::Ok(val) => {
