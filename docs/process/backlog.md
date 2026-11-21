@@ -80,46 +80,17 @@ instrumentation in the executors. The ignored `planned_*` tests in
 `process_info(Pid, monitored_by)` and `monitors` for another process are
 still empty lists.
 
-### Restore `tcp_inet` and `udp_inet` as core port drivers
+### Finish the `tcp_inet` and `udp_inet` drivers
 
-Decision: a lean rewrite of the classic inet driver on the core port host, not
-a port of the pruned v1 code (about 4-5k lines against about 38k deleted).
-`inet_drv.c` and `prim_inet.erl` of the pinned OTP are the authority; the pruned
-`dreamvm-bif-inet` classic files are only a checklist of quirks. SCTP stays out
-of scope. The `socket` module host in `core_inet.rs` stays.
-
-Shape: one `InetPortDriver` on `PortDriver`, resolved for `spawn_driver`
-`"tcp_inet"` / `"udp_inet"` in `resolve_linked_in_driver` (today `tcp_inet`
-opens the `TcpSocketSimDriver`), socket readiness from a `poll(2)` reactor
-thread like `core_inet.rs` (no tokio), and delivery through `IoTrapHost`.
-
-What the work needs, found while reading `prim_inet.erl`:
-- Commands arrive as `port_control(Port, Cmd + 16#03f1a300, Data)` and answer
-  `[1 | Reply]`, `[0 | ErrnoName]` or `[2]` (reply comes as a message).
-  `PortDriver::control` has no caller pid and no port word: it needs the caller
-  (async replies go to it) and a bound-port context (owner via
-  `connected_owner`, `IoTrapHost`).
-- `prim_inet:open` sets options before `INET_REQ_OPEN`, so the driver keeps
-  options until the socket exists.
-- `connect`, `accept` and passive `recv` answer `[1, Ref:16]` and later send
-  `{inet_async, S, Ref, Status}`; active data is `{tcp|udp, S, Data}`,
-  `{tcp_closed, S}`, `{tcp_error, S, Reason}`, `{tcp_passive, S}`; `deliver`
-  `port` uses `{S, {data, Data}}`.
-- `prim_inet:send` prefixes each command with `<<Size:16, term_to_binary(Mref,
-  [local])>>` and waits for `{inet_reply, S, Status, Mref}`; the driver must
-  decode that reference and echo it. The table's `{inet_reply, S, ok}` is the
-  old shape.
-- Packet framing (`raw`, 1/2/4, `line`, `asn1`, `sunrm`, `cdr`, `fcgi`,
-  `tpkt`, `http`/`http_bin`), `{active, once | N}`, `binary`/`list`, `header`,
-  `deliver`, getopts/setopts value codecs and `{raw, P, O, V}` all live in the
-  driver.
-- Checkpoints: (1) `tcp_inet` listen/connect/accept/send/recv/active and
-  deliver modes; (2) `udp_inet`, get/setopts, raw, reuseport,
-  `controlling_process`; (3) delete the `inet_backend = socket` seed in
-  `core_vm.rs` and make `dream_classic_driver_diff`,
-  `dream_inet_deliver_port_diff`, `dream_inet_reuseport_diff`,
-  `dream_inet_controlling_process_flush_diff` and the `gen_tcp`/`gen_udp`
-  corpus pass against OTP.
+The classic drivers live in `dreamvm-port/src/inet` (see its scope doc), written
+fresh from the pinned `inet_drv.c` and `prim_inet.erl`; `inet_backend = socket`
+is no longer seeded. Open items:
+- `dream_classic_driver_diff`'s two `wrapper_backend` cases expect `gen_tcp`
+  and `gen_udp` to become undefined after `code:delete/1` and `code:purge/1`
+  with an empty path; DREAM keeps them preloaded. That is code-authority work.
+- `dream_inet_info_diff` waits on the embedded runtime shipping
+  `inet_gethost` under a bindir (`inet_gethost_native` reads
+  `init:get_argument(bindir)`); the boot lane owns it.
 
 <a id="1-the-interop-buildout"></a>
 
