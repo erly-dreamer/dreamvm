@@ -19,7 +19,7 @@ pub mod local_ref;
 mod otp_atoms;
 
 pub use float_fmt::{format_float, format_float_scientific};
-pub use fun_identity::{FunIdentity, FunIdentityTable};
+pub use fun_identity::{FunIdentity, FunIdentityTable, LocalFunEntry, local_fun_entry};
 pub use local_ref::{
     MAX_REFERENCE, REF_ID_LIMIT, alloc_ref_id, local_ref_from_numbers, local_ref_numbers,
 };

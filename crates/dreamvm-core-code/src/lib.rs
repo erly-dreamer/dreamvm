@@ -3367,22 +3367,26 @@ impl CodeServer {
     }
 
     /// The generation a call of a fun of entry `mod_id` runs: the newest loaded generation
-    /// of its module with the entry's code, as ERTS re-binds a fun entry when the same code
-    /// loads again. `None` once no loaded generation has that code.
+    /// of its module with the entry's code, including one whose `on_load` is running, as
+    /// ERTS re-binds a fun entry when the same code loads again. `None` once no loaded
+    /// generation has that code.
     pub fn fun_generation(&self, mod_id: u32) -> Option<(u32, &CodeModule)> {
-        let (module, md5) = match self.fun_code(mod_id)? {
-            FunCode::Loaded(code) => (code.name_atom, code.md5),
-            FunCode::Retired(retired) => (retired.module, retired.md5),
-        };
-        [self.active_id_of(module), self.old_id_of(module)]
-            .into_iter()
-            .flatten()
-            .find_map(|id| {
-                self.get_by_id(id)
-                    .filter(|code| code.md5 == md5)
-                    .map(|code| (id, code))
-            })
-            .or_else(|| self.get_by_id(mod_id).map(|code| (mod_id, code)))
+        let code = self.fun_code(mod_id)?;
+        let (module, md5) = (code.module(), code.md5());
+        let slot = self.slots.get(&module)?;
+        [
+            slot.pending.as_ref().map(|&(id, _)| id),
+            slot.curr.as_ref().map(|&(id, _)| id),
+            slot.old.as_ref().map(|&(id, _)| id),
+        ]
+        .into_iter()
+        .flatten()
+        .filter_map(|id| {
+            self.get_by_id(id)
+                .filter(|code| code.md5 == md5)
+                .map(|code| (id, code))
+        })
+        .max_by_key(|&(id, _)| id)
     }
 
     /// The code a fun of generation `mod_id` was made by, loaded or purged.

@@ -7,8 +7,8 @@
 
 otp_version      = "29.0.5"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-11-21T14:14:03Z"
-git_commit       = "dc66f2c5fd749d5b1053b1f20f4f6c7ead8c8065"
+generated_at     = "2026-11-21T14:55:15Z"
+git_commit       = "2d1f0cd16363ced04cc56c48beb45c9a31ec8686"
 
 [sources]
 "Elixir.PortedNif.Native" = "1d813b6a87122fa084460f3cacef53e729acc262e76c5ce50aac164c48077a9e"
@@ -113,7 +113,9 @@ float_arith = "0e5412de889568708ccd592fe01e06fce3f1b48afe428cc94eb995df75debada"
 foldl_closure_env_test = "2d69e5fc541ab00622ce9499ed1b71a67190716afeca7408feace1f734abbc75"
 fun_call_test = "a908df9e5700f38aae6111c17ed5a7cd2f108888249ccb9a73f96589ba42321b"
 fun_order_alpha = "a4fba1c1afa08f021d446c0ddbae14be064ce5977bf5cb65f89937064875eb87"
-fun_order_probe = "e78356fd45d0f6f5d104fa6f1121f643df946ee0a0f40753134ea0612dcf20da"
+fun_order_onload_v1 = "21442aee73bc4bfab9245848b3bdf9d39c8552259a61c182eee5f8585244d335"
+fun_order_onload_v2 = "69920e0cafd3dc4723db87e7a548fef1f7ad1c2177f5a841e819e35d35895a30"
+fun_order_probe = "6862a9fb49fe0c3f9f7f3591790afd177602a52ef84550cc743b851fea7ab4dc"
 fun_order_zeta = "edf4e9c8c1b56d6b666f17d58cd8c64802a9dd72842ae60a545a5c0b9dc6861b"
 fun_roundtrip_apply_test = "5185e245e5c65fe3c4189f75fb67a11c005b2272b94cffba3523ebf08dd716de"
 function_clause_test = "220d6a77d9152fa669794801c64667166b3ddb796c78bd556111bc894c4bb5c5"

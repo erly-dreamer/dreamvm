@@ -124,6 +124,7 @@ const SIZE_EXPORT_IC: i64 = core::mem::size_of::<ExportIC>() as i64;
 const OFF_MV_ROOT_LITS: i32 = offset_of!(JitModView, root_lits_ptr) as i32;
 const OFF_MV_EXPORT_ICS: i32 = offset_of!(JitModView, export_ics_ptr) as i32;
 const OFF_MV_X_REGS_NEEDED: i32 = offset_of!(JitModView, x_regs_needed) as i32;
+const OFF_MV_FUN_GENERATION: i32 = offset_of!(JitModView, fun_generation) as i32;
 
 const SIZE_CALL_FRAME: i64 = core::mem::size_of::<CallFrame>() as i64;
 const OFF_CF_CALLER_MOD_ID: i32 = offset_of!(CallFrame, caller_mod_id) as i32;
@@ -3810,16 +3811,51 @@ impl<'m> LowerState<'m> {
                     let exp_low15 = ((CLOSURE_FLAG_HAS_MOD_ID as i64) << 7) | (HDR_CLOSURE as i64);
                     let is_mod_cls = bx.ins().icmp_imm(IntCC::Equal, low15, exp_low15);
 
-                    // A fun of this code's entry runs this code.
+                    // A fun of this code's entry runs this code when this generation is
+                    // the one its entry runs (`JitModView::fun_generation`).
+                    let entry = i64::from(self.module.fun_entry_id);
                     let cls_mod32 = bx.ins().ireduce(types::I32, packed);
-                    let same_mod = bx.ins().icmp_imm(
-                        IntCC::Equal,
-                        cls_mod32,
-                        i64::from(self.module.fun_entry_id),
+                    let same_entry = bx.ins().icmp_imm(IntCC::Equal, cls_mod32, entry);
+                    let views_len = bx.ins().load(
+                        types::I64,
+                        MemFlags::trusted(),
+                        self.val_ctx,
+                        OFF_CTX_MOD_VIEWS_LEN,
                     );
-                    let ok_same = bx.ins().band(is_mod_cls, same_mod);
+                    let in_views = bx
+                        .ins()
+                        .icmp_imm(IntCC::UnsignedGreaterThan, views_len, entry);
+                    let ok_entry = bx.ins().band(is_mod_cls, same_entry);
+                    let ok_entry = bx.ins().band(ok_entry, in_views);
+                    let generation_blk = bx.create_block();
                     let lam_check_blk = bx.create_block();
-                    bx.ins().brif(ok_same, lam_check_blk, &[], slow_blk, &[]);
+                    bx.ins().brif(ok_entry, generation_blk, &[], slow_blk, &[]);
+
+                    bx.switch_to_block(generation_blk);
+                    let views_base = bx.ins().load(
+                        types::I64,
+                        MemFlags::trusted(),
+                        self.val_ctx,
+                        OFF_CTX_MOD_VIEWS_PTR,
+                    );
+                    let view_ptr = bx
+                        .ins()
+                        .iadd_imm(views_base, entry * SIZE_JIT_MOD_VIEW as i64);
+                    let generation = bx.ins().load(
+                        types::I64,
+                        MemFlags::trusted(),
+                        view_ptr,
+                        OFF_MV_FUN_GENERATION,
+                    );
+                    let cur_mod32 = bx.ins().load(
+                        types::I32,
+                        MemFlags::trusted(),
+                        self.val_ctx,
+                        OFF_CTX_ACTIVE_MOD_ID,
+                    );
+                    let cur_mod64 = bx.ins().uextend(types::I64, cur_mod32);
+                    let runs_here = bx.ins().icmp(IntCC::Equal, generation, cur_mod64);
+                    bx.ins().brif(runs_here, lam_check_blk, &[], slow_blk, &[]);
 
                     bx.switch_to_block(lam_check_blk);
                     let env_len64 = bx.ins().ushr_imm(hdr, 15);

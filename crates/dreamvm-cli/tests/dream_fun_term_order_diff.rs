@@ -60,7 +60,7 @@ fn local_fun_order_and_entry_identity_match_pinned_otp() {
     let dream_rows = result_lines(&String::from_utf8_lossy(&dream.stdout));
     assert_eq!(
         otp_rows.len(),
-        17,
+        19,
         "pinned OTP ran the whole probe: {otp_rows:#?}\nstderr: {}",
         String::from_utf8_lossy(&otp.stderr)
     );

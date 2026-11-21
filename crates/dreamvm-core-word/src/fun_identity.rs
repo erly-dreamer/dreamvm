@@ -82,6 +82,69 @@ impl FunIdentityTable {
     }
 }
 
+/// A local fun's entry, as term order and the hashes read it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LocalFunEntry {
+    /// The module's name.
+    pub module_atom: u32,
+    /// ERTS's `int` fields, compared as signed.
+    pub index: i32,
+    /// `None` for a fun with no recorded generation (a VM without a code server),
+    /// which orders by its module and lambda alone.
+    pub old_uniq: Option<i32>,
+    /// The free variables' offset in the fun's words, counted from its header.
+    pub env_start: usize,
+    pub env_len: usize,
+}
+
+/// The entry of the local fun whose boxed words, from its header, are `words`: a decoded
+/// fun carries its entry, a generation's fun reads it from `funs`, and an atom-keyed one
+/// names its module directly. `None` for an external fun, malformed words, or a
+/// generation `funs` does not record.
+#[must_use]
+pub fn local_fun_entry(
+    words: &[crate::RawWord],
+    funs: Option<&FunIdentityTable>,
+) -> Option<LocalFunEntry> {
+    let header = words.first()?.0;
+    let flags = (header >> 7) as u8;
+    if flags & crate::CLOSURE_FLAG_EXT_FUN != 0 {
+        return None;
+    }
+    let len = crate::RawWord::header_payload(header);
+    let packed = words.get(1)?.0;
+    let lambda = (packed >> 32) as u32;
+    let entry = if flags & crate::CLOSURE_FLAG_WIRE_FUN != 0 {
+        // `[(arity << 32) | old_index, old_uniq, uniq, creator | free variables]`.
+        let old_uniq = words.get(3)?.as_small()? as i32;
+        LocalFunEntry {
+            module_atom: packed as u32,
+            index: lambda as i32,
+            old_uniq: Some(old_uniq),
+            env_start: 6,
+            env_len: len.checked_sub(4)?,
+        }
+    } else if flags & crate::CLOSURE_FLAG_HAS_MOD_ID != 0 {
+        let (module_atom, index, old_uniq) = funs?.lambda(packed as u32, lambda)?;
+        LocalFunEntry {
+            module_atom,
+            index,
+            old_uniq: Some(old_uniq),
+            env_start: 2,
+            env_len: len,
+        }
+    } else {
+        LocalFunEntry {
+            module_atom: packed as u32,
+            index: lambda as i32,
+            old_uniq: None,
+            env_start: 2,
+            env_len: len,
+        }
+    };
+    (words.len() >= entry.env_start + entry.env_len).then_some(entry)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

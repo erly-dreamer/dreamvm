@@ -1268,6 +1268,7 @@ impl<'a> NifTerm<'a> {
             let src = NifHashSource {
                 heap: &st.heap,
                 atoms: atom_slice,
+                funs: st.atoms.fun_table(),
                 root: self.raw,
             };
             make_hash2(&src)
@@ -3823,6 +3824,8 @@ pub fn nif_add_i64_probe<'call>(ctx: &mut BifCtx<'call>, args: &[BifVal<'call>])
 struct NifHashSource<'a, 'h> {
     heap: &'a HeapMut<'h>,
     atoms: &'a [String],
+    /// Each generation's fun entries, which a local fun's hash reads.
+    funs: Option<&'a dreamvm_core_word::FunIdentityTable>,
     root: RawWord,
 }
 
@@ -4038,14 +4041,24 @@ impl<'a, 'h> TermSource<'a> for NifHashSource<'a, 'h> {
                         arity,
                     })
                 } else {
-                    let m_id = (packed as u32) as usize;
-                    let lam_idx = (packed >> 32) as u32;
-                    let m = self.atoms.get(m_id).map(|s| s.as_bytes()).unwrap_or(b"");
+                    // `make_hash2` hashes a local fun's entry (`erl_term_hashing.c`).
+                    let entry = dreamvm_core_word::local_fun_entry(s, self.funs).ok_or(
+                        HashError::InvalidSource {
+                            detail: "unknown fun entry",
+                        },
+                    )?;
+                    let module = self
+                        .atoms
+                        .get(entry.module_atom as usize)
+                        .map(|name| name.as_bytes())
+                        .ok_or(HashError::InvalidSource {
+                            detail: "unknown atom id",
+                        })?;
                     Ok(TermView::LocalFun {
-                        module: m,
-                        index: lam_idx,
-                        old_uniq: 0,
-                        env_len: RawWord::header_payload(hdr),
+                        module,
+                        index: entry.index as u32,
+                        old_uniq: entry.old_uniq.unwrap_or(0) as u32,
+                        env_len: entry.env_len,
                     })
                 }
             }
@@ -4084,7 +4097,8 @@ impl<'a, 'h> TermSource<'a> for NifHashSource<'a, 'h> {
 
     fn fun_environment(&'a self, node: Self::Node, index: usize) -> Option<Self::Node> {
         let tail = self.heap.object_tail(node, TAG_BOXED)?;
-        tail.get(2 + index).copied()
+        let entry = dreamvm_core_word::local_fun_entry(tail, self.funs)?;
+        tail.get(entry.env_start + index).copied()
     }
 }
 

@@ -13,12 +13,11 @@ use core::hint::cold_path;
 use core::ops::Range;
 
 use dreamvm_core_word::{
-    AtomTable, CLOSURE_FLAG_EXT_FUN, CLOSURE_FLAG_HAS_MOD_ID, CLOSURE_FLAG_WIRE_FUN,
-    EMPTY_TUPLE_RAW, FunIdentityTable, HDR_BIG_INT, HDR_CLOSURE, HDR_COLD_HANDLE, HDR_EXTERNAL_ID,
-    HDR_FLATMAP, HDR_FLOAT, HDR_HAMT_NODE, HDR_HEAP_BIN, HDR_LOCAL_REF, HDR_NATIVE_REC,
-    HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK, HDR_TUPLE, HeaderWord, IMM_ATOM_TAG, IMM_BYTE_MASK,
-    IMM_PID_TAG, IMM_PORT_TAG, NIL_RAW, NodeIdentityTable, NodeSlot, RawWord, TAG_BOXED, TAG_CONS,
-    TAG_MASK, TAG_OVERFLOW, TAG_TUPLE,
+    AtomTable, CLOSURE_FLAG_EXT_FUN, EMPTY_TUPLE_RAW, FunIdentityTable, HDR_BIG_INT, HDR_CLOSURE,
+    HDR_COLD_HANDLE, HDR_EXTERNAL_ID, HDR_FLATMAP, HDR_FLOAT, HDR_HAMT_NODE, HDR_HEAP_BIN,
+    HDR_LOCAL_REF, HDR_NATIVE_REC, HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK, HDR_TUPLE,
+    HeaderWord, IMM_ATOM_TAG, IMM_BYTE_MASK, IMM_PID_TAG, IMM_PORT_TAG, NIL_RAW, NodeIdentityTable,
+    NodeSlot, RawWord, TAG_BOXED, TAG_CONS, TAG_MASK, TAG_OVERFLOW, TAG_TUPLE, local_fun_entry,
 };
 
 use crate::bigint::{cmp_bigint_f64, cmp_i64_f64_lossless, cmp_int_slices};
@@ -805,7 +804,7 @@ fn beam_cmp_generic<
                                 *kb,
                                 true,
                                 resolve_atom,
-                                nodes,
+                                tables,
                             )
                         });
                         pb[atoms].sort_by(|(ka, _), (kb, _)| {
@@ -816,7 +815,7 @@ fn beam_cmp_generic<
                                 *kb,
                                 true,
                                 resolve_atom,
-                                nodes,
+                                tables,
                             )
                         });
                     } else if pa.len() > 1 {
@@ -1135,11 +1134,18 @@ fn cmp_closures_head<'a, 'b, 's, SA: CompareSource<'a>, SB: CompareSource<'b>>(
 
     // ERTS orders local funs by their fun entries' module, index and `old_uniq`, then
     // by their number of free variables and the variables (`utils.c`, `FUN_DEF`).
-    let (Some(id_a), Some(id_b)) = (
-        local_fun_key(ta, (ha.0 >> 7) as u8, packed_a, funs),
-        local_fun_key(tb, (hb.0 >> 7) as u8, packed_b, funs),
-    ) else {
-        return ClosureCmp::Done(a.0.cmp(&b.0));
+    let (Some(id_a), Some(id_b)) = (local_fun_entry(ta, funs), local_fun_entry(tb, funs)) else {
+        // A comparison without the VM's tables (an internal one, which orders atoms by
+        // id too) orders a generation's funs by their entry's id and lambda.
+        let ord = (ha.0 >> 7 & 0xFF, packed_a).cmp(&(hb.0 >> 7 & 0xFF, packed_b));
+        let (len_a, len_b) = (RawWord::header_payload(ha.0), RawWord::header_payload(hb.0));
+        let ord = ord.then(len_a.cmp(&len_b));
+        return match (ta.get(2..2 + len_a), tb.get(2..2 + len_b)) {
+            (Some(ea), Some(eb)) if ord == Ordering::Equal && len_a > 0 => {
+                ClosureCmp::PushEnv(ea, eb)
+            }
+            _ => ClosureCmp::Done(ord),
+        };
     };
     let ord = cmp_atom_ids(id_a.module_atom, id_b.module_atom, resolve_atom)
         .then_with(|| id_a.index.cmp(&id_b.index))
@@ -1147,66 +1153,13 @@ fn cmp_closures_head<'a, 'b, 's, SA: CompareSource<'a>, SB: CompareSource<'b>>(
             (Some(ua), Some(ub)) => ua.cmp(&ub),
             _ => Ordering::Equal,
         })
-        .then_with(|| id_a.env.len().cmp(&id_b.env.len()));
-    if ord != Ordering::Equal || id_a.env.is_empty() {
+        .then_with(|| id_a.env_len.cmp(&id_b.env_len));
+    if ord != Ordering::Equal || id_a.env_len == 0 {
         return ClosureCmp::Done(ord);
     }
-    let (ea, eb) = (id_a.env, id_b.env);
+    let ea = &ta[id_a.env_start..id_a.env_start + id_a.env_len];
+    let eb = &tb[id_b.env_start..id_b.env_start + id_b.env_len];
     ClosureCmp::PushEnv(ea, eb)
-}
-
-/// What term order reads from a local fun: its fun entry's module, index and `old_uniq`,
-/// and its free variables.
-struct LocalFunKey<'w> {
-    module_atom: u32,
-    /// ERTS's `int` fields, compared as signed.
-    index: i32,
-    /// `None` for a fun with no recorded generation, which orders by its module and
-    /// lambda alone.
-    old_uniq: Option<i32>,
-    env: &'w [RawWord],
-}
-
-/// The key of the local fun whose boxed words are `words`: a decoded fun carries its
-/// entry, a generation's fun reads it from `funs`, and an atom-keyed one (or one with
-/// no recorded generation) names its module word and lambda position directly.
-fn local_fun_key<'w>(
-    words: &'w [RawWord],
-    flags: u8,
-    packed: u64,
-    funs: Option<&FunIdentityTable>,
-) -> Option<LocalFunKey<'w>> {
-    let len = RawWord::header_payload(words.first()?.0);
-    let payload = words.get(2..2 + len)?;
-    let lambda = (packed >> 32) as u32;
-    if flags & CLOSURE_FLAG_WIRE_FUN != 0 {
-        // `[(arity << 32) | old_index, old_uniq, uniq, creator | free variables]`.
-        let old_uniq = payload.get(1)?.as_small()? as i32;
-        return Some(LocalFunKey {
-            module_atom: packed as u32,
-            index: lambda as i32,
-            old_uniq: Some(old_uniq),
-            env: payload.get(4..)?,
-        });
-    }
-    // A VM without a fun table (no code server) orders a generation's funs by its id.
-    if flags & CLOSURE_FLAG_HAS_MOD_ID != 0
-        && let Some((module_atom, index, old_uniq)) =
-            funs.and_then(|table| table.lambda(packed as u32, lambda))
-    {
-        return Some(LocalFunKey {
-            module_atom,
-            index,
-            old_uniq: Some(old_uniq),
-            env: payload,
-        });
-    }
-    Some(LocalFunKey {
-        module_atom: packed as u32,
-        index: lambda as i32,
-        old_uniq: None,
-        env: payload,
-    })
 }
 
 /// Global Erlang type rank:

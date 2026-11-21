@@ -1150,6 +1150,7 @@ fn cbif_erlang_phash_2<'call>(
         let src = MicroCoreHashSource {
             read: &read,
             atoms: atom_slice,
+            funs: env.atoms.fun_table(),
             root: args[0].raw(),
         };
         phash_range(&src, range as u64)
@@ -1190,6 +1191,7 @@ fn eval_phash2<'call>(
         let src = MicroCoreHashSource {
             read: &read,
             atoms: atom_slice,
+            funs: env.atoms.fun_table(),
             root: term,
         };
         make_hash2(&src)
@@ -3136,6 +3138,8 @@ fn cbif_ets_info_2<'call>(
 struct MicroCoreHashSource<'a, 'turn> {
     read: &'a TurnRead<'a, 'turn>,
     atoms: &'a [String],
+    /// Each generation's fun entries, which a local fun's hash reads.
+    funs: Option<&'a dreamvm_core_word::FunIdentityTable>,
     root: RawWord,
 }
 
@@ -3316,14 +3320,18 @@ impl<'a, 'turn> TermSource<'a> for MicroCoreHashSource<'a, 'turn> {
                             arity,
                         });
                     }
-                    let m_id = (packed as u32) as usize;
-                    let lam_idx = (packed >> 32) as u32;
-                    let m = self.atoms.get(m_id).map(|s| s.as_bytes()).unwrap_or(b"");
+                    // `make_hash2` hashes a local fun's entry: its module, index and
+                    // `old_uniq` (`erl_term_hashing.c`).
+                    let entry = dreamvm_core_word::local_fun_entry(&s[idx..], self.funs).ok_or(
+                        HashError::InvalidSource {
+                            detail: "unknown fun entry",
+                        },
+                    )?;
                     return Ok(TermView::LocalFun {
-                        module: m,
-                        index: lam_idx,
-                        old_uniq: 0,
-                        env_len: RawWord::header_payload(hdr),
+                        module: self.atom_bytes(entry.module_atom)?,
+                        index: entry.index as u32,
+                        old_uniq: entry.old_uniq.unwrap_or(0) as u32,
+                        env_len: entry.env_len,
                     });
                 }
                 HDR_NATIVE_REC => {
@@ -3392,8 +3400,9 @@ impl<'a, 'turn> TermSource<'a> for MicroCoreHashSource<'a, 'turn> {
     }
 
     fn fun_environment(&'a self, node: Self::Node, index: usize) -> Option<Self::Node> {
-        let s = self.read.space_slice(node.0);
-        s.get(node.ptr_index() + 2 + index).copied()
+        let words = self.read.space_slice(node.0).get(node.ptr_index()..)?;
+        let entry = dreamvm_core_word::local_fun_entry(words, self.funs)?;
+        words.get(entry.env_start + index).copied()
     }
 }
 

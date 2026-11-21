@@ -52,11 +52,32 @@ run(V1, V2) ->
     W = binary_to_term(Wire),
     row(purged_wire_fun_by_module_name, lists:sort([Z, W, A]) =:= [W, A, Z]),
     row(purged_wire_fun_is_its_entry, {W =:= G1, W =:= G1again, order(W, G2)}),
+    %% phash2 hashes a local fun's entry and free variables, as make_hash2 does.
+    row(phash2_by_entry, [erlang:phash2(F) || F <- [A, C1, Z, G1, G2, W]]),
     T = ets:new(fun_order, [ordered_set]),
     true = ets:insert(T, [{Z, z}, {C2, c2}, {A, a}, {C1, c1}, {W, w}, {G2, g2}]),
     row(ordered_set_keys, [Tag || {_, Tag} <- ets:tab2list(T)]),
     row(ordered_set_lookup, [ets:lookup_element(T, K, 2) || K <- [A, Z, C1, G1again]]),
     row(ordered_set_next, ets:lookup_element(T, ets:next(T, C2), 2)),
+    on_load_funs(filename:dirname(V1)),
+    ok.
+
+%% An on_load that makes funs of code whose first load was purged: its funs
+%% share that load's fun entry and run the code being loaded.
+on_load_funs(Dir) ->
+    {ok, O1} = file:read_file(filename:join(Dir, "fun_order_onload_v1.beam")),
+    {ok, O2} = file:read_file(filename:join(Dir, "fun_order_onload_v2.beam")),
+    Load = fun(B) -> code:load_binary(fun_order_onload, "fun_order_onload.beam", B) end,
+    {module, _} = Load(O1),
+    {module, _} = Load(O2),
+    true = code:soft_purge(fun_order_onload),
+    Reloaded = Load(O1),
+    row(on_load_funs_of_a_purged_entry,
+        {Reloaded, persistent_term:get(fun_order_onload, none),
+         fun_order_onload:generation()}),
+    _ = code:purge(fun_order_onload),
+    _ = code:delete(fun_order_onload),
+    _ = code:purge(fun_order_onload),
     ok.
 
 order(X, Y) when X < Y -> lt;

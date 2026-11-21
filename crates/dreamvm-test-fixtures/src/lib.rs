@@ -747,13 +747,19 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     // both ends of a two-node topology. Source: sources/convergence_fun_dist.erl.
     "convergence_fun_dist",
     // Local-fun term order and entry identity: module names, indices, free
-    // variables, two loads of the same code and a purged fun's wire form. Drives
-    // the two convergence_fun_gen generations above. Sources:
+    // variables, two loads of the same code, a purged fun's wire form and an
+    // on_load's funs. Drives the two convergence_fun_gen generations above and
+    // the fun_order_onload generations below. Sources:
     // sources/fun_order_probe.erl, sources/fun_order_alpha.erl,
     // sources/fun_order_zeta.erl.
     "fun_order_probe",
     "fun_order_alpha",
     "fun_order_zeta",
+    // Generations 1 and 2 of the on_load target, both declaring
+    // -module(fun_order_onload). Sources: sources/fun_order_onload_v1.erl,
+    // sources/fun_order_onload_v2.erl.
+    "fun_order_onload_v1",
+    "fun_order_onload_v2",
     // The application-shaped mixed-loop target: yielding, collecting, receiving
     // and served-process entry points called both by the pure-BEAM differential
     // and by the Rust-side native loop. Source:

@@ -145,10 +145,13 @@ pub struct JitModView {
     pub export_ics_ptr: *const ExportIC,
     /// The module's `CodeModule::x_regs_needed`: entering it widens `JitTurnCtx::x_window`.
     pub x_regs_needed: u64,
+    /// The generation a call of a fun of this fun entry runs
+    /// (`CodeServer::fun_generation`), or `u64::MAX` when none is loaded.
+    pub fun_generation: u64,
 }
 
 pub const SIZE_JIT_MOD_VIEW: usize = core::mem::size_of::<JitModView>();
-const _: () = assert!(SIZE_JIT_MOD_VIEW == 24);
+const _: () = assert!(SIZE_JIT_MOD_VIEW == 32);
 
 const CALL_FRAME_SLACK: usize = 32;
 const CATCH_FRAME_SLACK: usize = 16;
@@ -295,18 +298,23 @@ impl<'turn, 'code> JitTurnCtx<'turn, 'code> {
                 mod_views_storage.reserve(count);
                 let mut scanned_max = 1usize;
                 for id in 0..count {
+                    let fun_generation = cs
+                        .fun_generation(id as u32)
+                        .map_or(u64::MAX, |(generation, _)| u64::from(generation));
                     if let Some(m) = cs.get_by_id(id as u32) {
                         scanned_max = scanned_max.max(m.ic_count);
                         mod_views_storage.push(JitModView {
                             root_lits_ptr: m.root_literals.as_ptr(),
                             export_ics_ptr: m.export_ics.as_ptr(),
                             x_regs_needed: u64::from(m.x_regs_needed),
+                            fun_generation,
                         });
                     } else {
                         mod_views_storage.push(JitModView {
                             root_lits_ptr: core::ptr::null(),
                             export_ics_ptr: core::ptr::null(),
                             x_regs_needed: 0,
+                            fun_generation,
                         });
                     }
                 }
