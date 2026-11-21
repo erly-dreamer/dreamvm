@@ -15,7 +15,8 @@ use dreamvm_core_actor::{
 };
 use dreamvm_core_code::CallCountOp;
 use dreamvm_core_heap::RegionOwner;
-use dreamvm_core_heap::match_spec::{CompiledTraceMatchSpec, LocalProcess, Permissions};
+use dreamvm_core_heap::ets_full::DetachedRow;
+use dreamvm_core_heap::match_spec::{CompiledTraceMatchSpec, Host, LocalProcess, Permissions};
 use dreamvm_core_heap::region::HeapErr;
 use dreamvm_core_heap::region::ensure_proc_vec_space;
 use dreamvm_core_word::{
@@ -511,7 +512,16 @@ fn trace_call_for_session(
     }
     env.saved_words.push(args_list);
 
-    let process = trace_process(env.self_pid, kctx.dir.local_node_atom(), atoms);
+    // `{caller}`: the function holding the traced call's return address.
+    let caller = env.call_frames.last().and_then(|frame| {
+        let module = env.code_server?.get_by_id(frame.caller_mod_id)?;
+        let f = module.function_containing_pc(frame.ret_pc)?;
+        Some((module.name_atom, f.fun_atom, u32::from(f.arity)))
+    });
+    let process = CallTraceProcess {
+        process: trace_process(env.self_pid, kctx.dir.local_node_atom(), atoms),
+        caller,
+    };
     let outcome = env
         .heap
         .with_heap_mut(|h| spec.evaluate(args_list, h, Some(atoms), &process));
@@ -962,6 +972,26 @@ fn trace_process(self_pid: RawWord, node_atom: u32, atoms: &AtomTable) -> LocalP
     }
 }
 
+/// A process in a traced call, for `{caller}`.
+struct CallTraceProcess {
+    process: LocalProcess,
+    caller: Option<(u32, u32, u32)>,
+}
+
+impl Host for CallTraceProcess {
+    fn self_pid(&self) -> RawWord {
+        self.process.self_pid
+    }
+
+    fn node(&self) -> u32 {
+        self.process.node
+    }
+
+    fn caller(&self) -> Option<(u32, u32, u32)> {
+        self.caller
+    }
+}
+
 /// Runs a message-event match spec over `args`: `None` when it does not match,
 /// otherwise the `{message, X}` term to append, if any.
 fn eval_event_ms_in_turn(
@@ -1006,8 +1036,7 @@ pub fn eval_event_ms_on_heap(
         heap.young_top = idx + 2;
         list = RawWord::direct(dreamvm_core_word::TAG_CONS, SPACE_YOUNG, idx);
     }
-    let (outcome, ov) =
-        heap.with_heap_mut(|h| spec.evaluate(list, h, Some(atoms), process))?;
+    let (outcome, ov) = heap.with_heap_mut(|h| spec.evaluate(list, h, Some(atoms), process))?;
     let message = if ov.is_some() { None } else { outcome.message };
     outcome.matched.then_some(message)
 }
@@ -1053,7 +1082,13 @@ pub fn build_receive_trace(
                     RawWord::atom(ATOM_UNDEFINED)
                 };
                 let process = trace_process(pid, dir.local_node_atom(), atoms);
-                match eval_event_ms_on_heap(heap, atoms, &ms.compiled, &[node, sender, msg_word], &process) {
+                match eval_event_ms_on_heap(
+                    heap,
+                    atoms,
+                    &ms.compiled,
+                    &[node, sender, msg_word],
+                    &process,
+                ) {
                     None => continue,
                     Some(extra) => extra,
                 }
@@ -1591,7 +1626,6 @@ pub fn try_eval_trace_or_reg_bif<'code>(
             let (subj, item) = (env.regs[1], env.regs[2]);
             Some(eval_trace_info(env, kctx, pc, *reds, session, subj, item))
         }
-        ("erlang", "trace_info", 2) => Some(eval_trace_info(env, kctx, pc, *reds)),
         ("erlang", "match_spec_test", 3) => Some(eval_match_spec_test(env, kctx, pc, *reds)),
         ("erlang", "seq_trace", 2) => Some(eval_seq_trace(env, kctx, pc, *reds)),
         ("erlang", "seq_trace_info", 1) => Some(eval_seq_trace_info(env, kctx, pc, *reds)),
@@ -2415,7 +2449,9 @@ fn eval_trace_pattern(
             _ => {
                 let valid = env
                     .heap
-                    .with_heap_mut(|h| CompiledTraceMatchSpec::compile_from_heap(h, atoms, ms_w))
+                    .with_heap_mut(|h| {
+                        CompiledTraceMatchSpec::compile_from_heap(h, atoms, ms_w, Permissions::CALL)
+                    })
                     .is_some_and(|(spec, _)| spec.is_ok());
                 return Err(raise_bif_cause(
                     env,
@@ -2446,7 +2482,9 @@ fn eval_trace_pattern(
             return Ok(RawWord::small(0));
         } else {
             let compiled = env.heap.with_heap_mut(|h| {
-                CompiledTraceMatchSpec::compile_from_heap(h, atoms, ms_w, Permissions::CALL)
+                let spec =
+                    CompiledTraceMatchSpec::compile_from_heap(h, atoms, ms_w, Permissions::CALL)?;
+                Ok::<_, HeapErr>((spec, DetachedRow::from_heap_mut(h, ms_w)?))
             });
             match compiled {
                 Some((Ok((spec, source)), ov)) => {
@@ -2549,9 +2587,7 @@ fn eval_match_spec_test(
     pc: usize,
     reds: u32,
 ) -> Result<RawWord, Result<usize, TurnOutcome>> {
-    use dreamvm_core_bif::match_spec::{
-        MatchSpecTestError, ProcessView, match_spec_test,
-    };
+    use dreamvm_core_bif::match_spec::{MatchSpecTestError, ProcessView, match_spec_test};
     use std::io::Write as _;
 
     let (against, spec, kind) = (env.regs[0], env.regs[1], env.regs[2]);
@@ -2644,6 +2680,127 @@ fn eval_match_spec_test(
     }
 }
 
+/// The running process's own `flags` or `tracer` for `session`, as
+/// `trace_info_pid` reports them: no flags and `[]` for an untraced process.
+pub(crate) fn own_trace_info(
+    env: &mut InterpTurnEnv<'_, '_>,
+    atoms: &AtomTable,
+    session: Option<i64>,
+    item: &str,
+) -> RawWord {
+    let (tflags, tracer) = env
+        .cold_suspended
+        .as_ref()
+        .and_then(|c| session_entry(c, session))
+        .unwrap_or((0, RawWord::nil()));
+    if item == "tracer" {
+        return tracer;
+    }
+    trace_flag_list(env, atoms, tflags)
+}
+
+/// `tflags` as the list `trace_info(_, flags)` returns.
+fn trace_flag_list(env: &mut InterpTurnEnv<'_, '_>, atoms: &AtomTable, tflags: u32) -> RawWord {
+    // `trace_info_pid` conses `ERTS_TFLAG__` in `erl_bif_trace.c` order, so the
+    // list reads back in the reverse of that order.
+    let pairs = [
+        (actor_trace_flags::TF_RUNNING_PROCS, "running_procs"),
+        (actor_trace_flags::TF_RETURN_TO, "return_to"),
+        (actor_trace_flags::TF_ARITY, "arity"),
+        (
+            actor_trace_flags::TF_GARBAGE_COLLECTION,
+            "garbage_collection",
+        ),
+        (actor_trace_flags::TF_EXITING, "exiting"),
+        (actor_trace_flags::TF_RUNNING, "running"),
+        (actor_trace_flags::TF_SET_ON_FIRST_LINK, "set_on_first_link"),
+        (actor_trace_flags::TF_SET_ON_LINK, "set_on_link"),
+        (
+            actor_trace_flags::TF_SET_ON_FIRST_SPAWN,
+            "set_on_first_spawn",
+        ),
+        (actor_trace_flags::TF_PROCS, "procs"),
+        (actor_trace_flags::TF_CALL, "call"),
+        (actor_trace_flags::TF_SET_ON_SPAWN, "set_on_spawn"),
+        (actor_trace_flags::TF_RECEIVE, "receive"),
+        (actor_trace_flags::TF_SEND, "send"),
+        (actor_trace_flags::TF_TS_MONO, "monotonic_timestamp"),
+        (
+            actor_trace_flags::TF_TS_STRICT,
+            "strict_monotonic_timestamp",
+        ),
+        (actor_trace_flags::TF_TS_NOW, "timestamp"),
+    ];
+    let mut list = RawWord::nil();
+    for &(bit, fname) in pairs.iter().rev() {
+        if (tflags & bit) != 0 {
+            let fa = RawWord::atom(atoms.intern(fname));
+            list = alloc_cons_gc(env, fa, list);
+        }
+    }
+    list
+}
+
+/// A process's answer to another's `trace_info(Pid, Item)`: the request is
+/// `{Item, Session | undefined}`.
+pub(crate) fn answer_trace_info(env: &mut InterpTurnEnv<'_, '_>, ask: RawWord) -> Option<RawWord> {
+    let atoms = env.atoms?;
+    let [item, session_w] = crate::cluster::tuple2_elements(env.heap, ask)?;
+    let item_name = atoms.resolve(item.as_atom()?)?;
+    let session = session_w.as_small();
+    Some(own_trace_info(env, atoms, session, &item_name))
+}
+
+/// The list `[{Key, Value}, ...]` of `rows` in order, keeping every value
+/// rooted while it is built.
+fn alloc_keyed_list(
+    env: &mut InterpTurnEnv<'_, '_>,
+    atoms: &AtomTable,
+    rows: &[(&str, RawWord)],
+) -> RawWord {
+    let base = env.saved_words.len();
+    env.saved_words.extend(rows.iter().map(|&(_, value)| value));
+    let mut list = RawWord::nil();
+    for (i, &(key, _)) in rows.iter().enumerate().rev() {
+        env.saved_words.push(list);
+        let value = env.saved_words[base + i];
+        let row = alloc_tuple_gc(env, &[RawWord::atom(atoms.intern(key)), value]);
+        let tail = env.saved_words.pop().unwrap_or(RawWord::nil());
+        list = alloc_cons_gc(env, row, tail);
+    }
+    env.saved_words.truncate(base);
+    list
+}
+
+/// `trace_info(MFA, match_spec)` of a call-trace pattern: `false` without one,
+/// else the source match specification, or `[]` for `true`
+/// (`trace_info_func_epilogue`, erl_bif_trace.c:2203-2209).
+fn pattern_match_spec(
+    env: &mut InterpTurnEnv<'_, '_>,
+    pattern: Option<&dreamvm_core_code::TracePatternEntry>,
+) -> RawWord {
+    let Some(pattern) = pattern else {
+        return RawWord::atom(ATOM_FALSE);
+    };
+    let Some(source) = pattern.source.as_deref() else {
+        return RawWord::nil();
+    };
+    let Some((word, ov)) = env
+        .heap
+        .with_heap_mut(|h| source.copy_to_heap(h, source.root))
+    else {
+        return RawWord::nil();
+    };
+    let Some(ov_ref) = ov else {
+        return word;
+    };
+    env.saved_words.push(word);
+    gc_turn_roots(env, Some(&ov_ref), 8);
+    env.saved_words.pop().unwrap_or(RawWord::nil())
+}
+
+/// `erts_internal:trace_info/3` for `session` (the legacy session for `None`):
+/// `Item` of a process, a port, `new_ports` or a function.
 fn eval_trace_info(
     env: &mut InterpTurnEnv<'_, '_>,
     kctx: &mut KernelTurnCtx<'_>,

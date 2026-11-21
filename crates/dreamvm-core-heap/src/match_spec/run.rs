@@ -70,7 +70,6 @@ type Call = Result<RawWord, Bad>;
 pub(crate) struct Scratch {
     words: EtsWordVec,
     bins: EtsBinVec,
-    memo: HashMap<u64, RawWord>,
 }
 
 impl Scratch {
@@ -78,14 +77,12 @@ impl Scratch {
         Self {
             words: Vec::new_in(OriginAlloc::new()),
             bins: Vec::new_in(OriginAlloc::new()),
-            memo: HashMap::new(),
         }
     }
 
     pub(crate) fn clear(&mut self) {
         self.words.clear();
         self.bins.clear();
-        self.memo.clear();
     }
 
     fn cons(&mut self, h: RawWord, t: RawWord) -> RawWord {
@@ -184,8 +181,6 @@ pub(crate) struct Matched {
     pub value: RawWord,
     pub return_trace: bool,
     pub exception_trace: bool,
-    /// The last `{silent, Bool}` of a live run.
-    pub silent: Option<bool>,
 }
 
 /// One run of `program` over `subject`, the root of `row`.
@@ -228,14 +223,12 @@ impl Run<'_> {
                 ret: RawWord::atom(ATOM_TRUE),
                 return_trace: false,
                 exception_trace: false,
-                silent: None,
             };
             if state.clause(clause)? {
                 return Ok(Some(Matched {
                     value: state.ret,
                     return_trace: state.return_trace,
                     exception_trace: state.exception_trace,
-                    silent: state.silent,
                 }));
             }
         }
@@ -253,7 +246,6 @@ struct State<'s, 'r> {
     ret: RawWord,
     return_trace: bool,
     exception_trace: bool,
-    silent: Option<bool>,
 }
 
 fn boolean(b: bool) -> RawWord {
@@ -450,13 +442,14 @@ impl State<'_, '_> {
                         .collect()
                 };
                 let built = f(h, &copied)?;
+                // The memo is keyed by source word, so it belongs to this heap alone.
                 copy_heap_to_slab_iter(
                     h,
                     built,
                     SPACE_YOUNG,
                     &mut scratch.words,
                     &mut scratch.bins,
-                    &mut scratch.memo,
+                    &mut HashMap::new(),
                 )
             })
             .ok_or(HeapErr::SystemLimit)?;
@@ -520,11 +513,9 @@ impl State<'_, '_> {
                 }
                 Ok(boolean(true))
             }
+            // DREAM's trace runtime has no silent flag for this to change yet.
             Form::Silent => {
-                let v = self.eval(&args[0])?;
-                if live && let Some(on) = as_bool(v) {
-                    self.silent = Some(on);
-                }
+                self.eval(&args[0])?;
                 Ok(boolean(true))
             }
             Form::Caller => Ok(match self.run.host.caller() {
@@ -686,7 +677,10 @@ impl State<'_, '_> {
     /// The length of a bitstring, in bits.
     fn bit_len(&self, w: RawWord) -> Option<usize> {
         let hdr = self.header(w)?;
-        if !matches!(hdr & HDR_SUBTAG_MASK, HDR_HEAP_BIN | HDR_REFC_BIN | HDR_SUB_BIN) {
+        if !matches!(
+            hdr & HDR_SUBTAG_MASK,
+            HDR_HEAP_BIN | HDR_REFC_BIN | HDR_SUB_BIN
+        ) {
             return None;
         }
         Some(extract_bitstring(CmpSrc(self.src()), w)?.bit_len)
@@ -707,7 +701,9 @@ impl State<'_, '_> {
                     lo.cmp_val(&n) != Ordering::Greater && n.cmp_val(&hi) != Ordering::Greater
                 })))
             }
-            Bif::IsList => Ok(boolean(x.is_nil() || self.src().ptr_tag(x) == Some(TAG_CONS))),
+            Bif::IsList => Ok(boolean(
+                x.is_nil() || self.src().ptr_tag(x) == Some(TAG_CONS),
+            )),
             Bif::IsNumber => Ok(boolean(self.int(x).is_some() || self.float_of(x).is_some())),
             Bif::IsPid => Ok(boolean(self.id_kind(x) == Some(IdKind::Pid))),
             Bif::IsPort => Ok(boolean(self.id_kind(x) == Some(IdKind::Port))),
@@ -763,8 +759,16 @@ impl State<'_, '_> {
                     Err(Bad::Error)
                 }
             }
-            Bif::Max => Ok(if self.order(x, y) == Ordering::Less { y } else { x }),
-            Bif::Min => Ok(if self.order(x, y) == Ordering::Greater { y } else { x }),
+            Bif::Max => Ok(if self.order(x, y) == Ordering::Less {
+                y
+            } else {
+                x
+            }),
+            Bif::Min => Ok(if self.order(x, y) == Ordering::Greater {
+                y
+            } else {
+                x
+            }),
             Bif::Node => Ok(RawWord::atom(self.run.host.node())),
             Bif::NodeOf => self.node_of(x),
             Bif::Round | Bif::Trunc | Bif::Floor | Bif::Ceil => {
@@ -811,7 +815,9 @@ impl State<'_, '_> {
                 if !self.is_map(x) {
                     return Err(Bad::Error);
                 }
-                Ok(RawWord::small(collect_map_pairs(CmpSrc(self.src()), x).len() as i64))
+                Ok(RawWord::small(
+                    collect_map_pairs(CmpSrc(self.src()), x).len() as i64,
+                ))
             }
             Bif::MapGet => {
                 if !self.is_map(y) {
@@ -874,12 +880,18 @@ impl State<'_, '_> {
                 self.finite(if b == 0.0 { f64::NAN } else { a / b })
             }
             Bif::Div | Bif::Rem => {
-                let (a, b) = (self.int(x).ok_or(Bad::Error)?, self.int(y).ok_or(Bad::Error)?);
+                let (a, b) = (
+                    self.int(x).ok_or(Bad::Error)?,
+                    self.int(y).ok_or(Bad::Error)?,
+                );
                 let (q, r) = a.div_rem_signed(&b).ok_or(Bad::Error)?;
                 Ok(self.scratch.int(if bif == Bif::Div { &q } else { &r }))
             }
             Bif::Band | Bif::Bor | Bif::Bxor => {
-                let (a, b) = (self.int(x).ok_or(Bad::Error)?, self.int(y).ok_or(Bad::Error)?);
+                let (a, b) = (
+                    self.int(x).ok_or(Bad::Error)?,
+                    self.int(y).ok_or(Bad::Error)?,
+                );
                 let op = match bif {
                     Bif::Band => crate::bigint::BitOp::And,
                     Bif::Bor => crate::bigint::BitOp::Or,
@@ -894,7 +906,10 @@ impl State<'_, '_> {
                 Ok(self.scratch.int(&n))
             }
             Bif::Bsl | Bif::Bsr => {
-                let (a, b) = (self.int(x).ok_or(Bad::Error)?, self.int(y).ok_or(Bad::Error)?);
+                let (a, b) = (
+                    self.int(x).ok_or(Bad::Error)?,
+                    self.int(y).ok_or(Bad::Error)?,
+                );
                 let n = shift_int(bif == Bif::Bsl, &a.to_num(), &b.to_num())?;
                 Ok(self.scratch.int(&OwnedBigInt::from_num(&n)))
             }
@@ -953,8 +968,14 @@ impl State<'_, '_> {
     /// to count backwards from `Start`.
     fn binary_part(&mut self, bin: RawWord, start: RawWord, len: RawWord) -> Call {
         let bits = self.bit_len(bin).filter(|b| b % 8 == 0).ok_or(Bad::Error)?;
-        let start = self.int(start).and_then(|n| n.to_num().to_u64()).ok_or(Bad::Error)?;
-        let len = self.int(len).and_then(|n| n.to_num().to_i64()).ok_or(Bad::Error)?;
+        let start = self
+            .int(start)
+            .and_then(|n| n.to_num().to_u64())
+            .ok_or(Bad::Error)?;
+        let len = self
+            .int(len)
+            .and_then(|n| n.to_num().to_i64())
+            .ok_or(Bad::Error)?;
         let (from, count) = if len < 0 {
             let back = len.unsigned_abs();
             (start.checked_sub(back).ok_or(Bad::Error)?, back)
@@ -1172,7 +1193,6 @@ pub(crate) fn copy_in(
         SPACE_YOUNG,
         &mut scratch.words,
         &mut scratch.bins,
-        &mut scratch.memo,
+        &mut HashMap::new(),
     )
 }
-

@@ -118,8 +118,8 @@ impl CompiledMatchSpec {
         atoms: &AtomTable,
         spec: RawWord,
     ) -> Result<Self, HeapErr> {
-        let spec = lint::lint(heap, atoms, spec, Dialect::Table, Permissions::CALL)
-            .map_err(lint_error)?;
+        let spec =
+            lint::lint(heap, atoms, spec, Dialect::Table, Permissions::CALL).map_err(lint_error)?;
         Ok(Self {
             program: compile::compile(heap, atoms, spec, Dialect::Table)?,
         })
@@ -146,7 +146,13 @@ impl CompiledMatchSpec {
 
     /// The key a single-clause spec's tuple head fixes at `keypos_1based`.
     pub(crate) fn single_literal_key_at(&self, keypos_1based: usize) -> Option<RawWord> {
-        let [Clause { head: Pat::Tuple(elems), .. }] = &self.program.clauses[..] else {
+        let [
+            Clause {
+                head: Pat::Tuple(elems),
+                ..
+            },
+        ] = &self.program.clauses[..]
+        else {
             return None;
         };
         match elems.get(keypos_1based.checked_sub(1)?)? {
@@ -211,8 +217,6 @@ pub struct TraceMatchOutcome {
     pub exception_trace: bool,
     /// The last `{message, X}` other than `true` and `false`, in the event's heap.
     pub message: Option<RawWord>,
-    /// The last `{silent, Bool}`.
-    pub silent: Option<bool>,
 }
 
 /// A compiled `erlang:trace_pattern/2,3` match specification.
@@ -268,7 +272,15 @@ impl CompiledTraceMatchSpec {
             return TraceMatchOutcome::default();
         };
         let mut scratch = Scratch::new();
-        let matched = match run_trace(&self.program, Mode::Live, &row, heap, atoms, host, &mut scratch) {
+        let matched = match run_trace(
+            &self.program,
+            Mode::Live,
+            &row,
+            heap,
+            atoms,
+            host,
+            &mut scratch,
+        ) {
             Ok(Some(m)) => m,
             Ok(None) => return TraceMatchOutcome::default(),
             Err(_) => {
@@ -282,7 +294,6 @@ impl CompiledTraceMatchSpec {
             matched: true,
             return_trace: matched.return_trace || matched.exception_trace,
             exception_trace: matched.exception_trace,
-            silent: matched.silent,
             ..TraceMatchOutcome::default()
         };
         if matched.value == RawWord::atom(ATOM_FALSE) {
@@ -393,7 +404,15 @@ pub fn test(
     let row = DetachedRow::from_heap_mut(heap, subject).map_err(|_| TestError::BadArg)?;
     let mut scratch = Scratch::new();
     let matched = match dialect {
-        Dialect::Trace => run_trace(&program, Mode::Test, &row, heap, Some(atoms), host, &mut scratch),
+        Dialect::Trace => run_trace(
+            &program,
+            Mode::Test,
+            &row,
+            heap,
+            Some(atoms),
+            host,
+            &mut scratch,
+        ),
         Dialect::Table => Run {
             program: &program,
             dialect,
@@ -451,4 +470,3 @@ fn error_tuple(heap: &mut HeapMut<'_>, atoms: &AtomTable, messages: &[Vec<u8>]) 
     }
     heap.alloc_tuple(&[error, list])
 }
-

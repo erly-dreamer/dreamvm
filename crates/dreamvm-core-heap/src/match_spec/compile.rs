@@ -50,7 +50,10 @@ pub(crate) enum Expr {
     /// `#{K => V, ...}` in the source map's order. A flatmap evaluates its values
     /// and then its keys, each last to first; a larger map evaluates its pairs
     /// last to first, each key before its value.
-    Map { flat: bool, pairs: Vec<(Expr, Expr)> },
+    Map {
+        flat: bool,
+        pairs: Vec<(Expr, Expr)>,
+    },
     /// `{'and', ...}` and `{'or', ...}`: every argument, last to first.
     And(Vec<Expr>),
     Or(Vec<Expr>),
@@ -317,7 +320,19 @@ pub(crate) fn compile(
     compiler.words.push(RawWord::nil());
     let mut clauses = Vec::with_capacity(parts.len());
     for (head, guards, body) in parts {
-        let head = compiler.pattern(heap, head)?;
+        let head = match tuple_elems(&*heap, head) {
+            // A trace head written as a tuple matches the arguments one by one.
+            Some(args) if dialect == Dialect::Trace => {
+                let pats = args
+                    .into_iter()
+                    .map(|a| compiler.pattern(heap, a))
+                    .collect::<Result<Vec<_>, _>>()?;
+                pats.into_iter()
+                    .rev()
+                    .fold(Pat::Nil, |tail, p| Pat::Cons(Box::new(p), Box::new(tail)))
+            }
+            _ => compiler.pattern(heap, head)?,
+        };
         let guards = compiler.expr_list(heap, guards)?;
         let body = compiler.expr_list(heap, body)?;
         clauses.push(Clause { head, guards, body });
@@ -502,7 +517,9 @@ impl Compiler<'_> {
     fn is_discarded_action(&self, heap: &HeapMut<'_>, w: RawWord) -> bool {
         tuple_elems(heap, w)
             .and_then(|e| e.first().copied())
-            .is_some_and(|f| self.atom_is(f, "process_dump") || self.atom_is(f, "current_stacktrace"))
+            .is_some_and(|f| {
+                self.atom_is(f, "process_dump") || self.atom_is(f, "current_stacktrace")
+            })
     }
 
     fn exprs(&mut self, heap: &mut HeapMut<'_>, ws: &[RawWord]) -> Result<Vec<Expr>, HeapErr> {

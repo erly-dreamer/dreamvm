@@ -11,8 +11,7 @@
 use std::collections::BTreeSet;
 
 use dreamvm_core_word::{
-    AtomTable, HDR_FLATMAP, HDR_HAMT_NODE, HDR_SUBTAG_MASK, RawWord, TAG_BOXED, TAG_CONS,
-    TAG_TUPLE,
+    AtomTable, HDR_FLATMAP, HDR_HAMT_NODE, HDR_SUBTAG_MASK, RawWord, TAG_BOXED, TAG_CONS, TAG_TUPLE,
 };
 
 use super::print::{list_items, print_term, tuple_elems};
@@ -106,9 +105,9 @@ pub fn lint(
             atoms,
             dialect,
             permissions,
-            size: translation
-                .as_ref()
-                .map_or(DEFAULT_VARIABLES, |t| u32::try_from(t.len()).unwrap_or(u32::MAX)),
+            size: translation.as_ref().map_or(DEFAULT_VARIABLES, |t| {
+                u32::try_from(t.len()).unwrap_or(u32::MAX)
+            }),
             translation: translation.as_deref(),
             bound: Vec::new(),
             is_guard: false,
@@ -274,7 +273,11 @@ fn rename_variables(
                 .iter()
                 .map(|&e| rename_variables(heap, atoms, e, sorted))
                 .collect::<Result<Vec<_>, _>>()?;
-            if renamed == elems { w } else { heap.alloc_tuple(&renamed) }
+            if renamed == elems {
+                w
+            } else {
+                heap.alloc_tuple(&renamed)
+            }
         }
         Shape::List(items, tail) => {
             let mut list = rename_variables(heap, atoms, tail, sorted)?;
@@ -456,6 +459,7 @@ impl Linter<'_, '_, '_> {
         }
         if self.dialect == Dialect::Trace
             && let Head::Term(head) = clause.head
+            && !matches!(self.shape(head), Shape::Tuple(_))
             && self.variable(head).is_none()
             && !self.is_atom(head, "_")
         {
@@ -652,7 +656,7 @@ impl Linter<'_, '_, '_> {
         }
     }
 
-/// `check_trace`: whether a trace-only special form may be used here. `guard_ok`
+    /// `check_trace`: whether a trace-only special form may be used here. `guard_ok`
     /// says whether it is allowed in a guard.
     fn trace_form(&mut self, name: &str, guard_ok: bool, need: Need) -> bool {
         if self.dialect != Dialect::Trace {
@@ -845,4 +849,3 @@ impl Linter<'_, '_, '_> {
         self.array(&elems[1..]);
     }
 }
-

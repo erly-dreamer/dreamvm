@@ -992,7 +992,9 @@ impl CoreEtsTable {
 
         let pair_ms_word = build_select_replace_pair_ms(heap, atoms, ms_word)?;
         let pair_ms = CompiledMatchSpec::compile_from_heap(heap, atoms, pair_ms_word)?;
-        let matched_pairs_list = self.table.select_in_heap(heap, &pair_ms, &self.process(caller));
+        let matched_pairs_list = self
+            .table
+            .select_in_heap(heap, &pair_ms, &self.process(caller));
         let pairs = collect_proper_list(heap, matched_pairs_list)?;
         if pairs.is_empty() {
             return Ok(0);
@@ -2491,7 +2493,10 @@ impl CoreEtsRegistry {
         }
         self.sync_atoms(atoms);
 
-        match table.table.select_limit_in_heap(heap, ms, limit, &table.process(caller))? {
+        match table
+            .table
+            .select_limit_in_heap(heap, ms, limit, &table.process(caller))?
+        {
             SelectStep::EndOfTable => Ok(end_of_table_word(atoms)),
             SelectStep::Batch(list_w, cont) => {
                 self.finish_forward_select_step(heap, atoms, &table, list_w, cont, limit)
@@ -2526,7 +2531,10 @@ impl CoreEtsRegistry {
             return self.step_ordered_reverse_in_heap(heap, atoms, &table, caller, ms, None, limit);
         }
 
-        match table.table.select_limit_in_heap(heap, ms, limit, &table.process(caller))? {
+        match table
+            .table
+            .select_limit_in_heap(heap, ms, limit, &table.process(caller))?
+        {
             SelectStep::EndOfTable => Ok(end_of_table_word(atoms)),
             SelectStep::Batch(list_w, cont) => {
                 self.finish_forward_select_step(heap, atoms, &table, list_w, cont, limit)
@@ -2565,7 +2573,11 @@ impl CoreEtsRegistry {
                     return Ok(end_of_table_word(atoms));
                 }
                 let limit = *limit;
-                match table.table.select_continue_in_heap(heap, &mut next_cont, &table.process(caller))? {
+                match table.table.select_continue_in_heap(
+                    heap,
+                    &mut next_cont,
+                    &table.process(caller),
+                )? {
                     SelectStep::EndOfTable => Ok(end_of_table_word(atoms)),
                     SelectStep::Batch(list_w, updated) => {
                         let page_len = cons_list_len(heap, list_w);
@@ -2627,6 +2639,7 @@ impl CoreEtsRegistry {
         Ok(heap.alloc_tuple2(list_w, cont_out))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn step_ordered_reverse_in_heap(
         &self,
         heap: &mut HeapMut<'_>,

@@ -125,7 +125,9 @@ impl<'a, S: TermSource<'a>> Printer<'_, S> {
             HDR_HEAP_BIN | HDR_REFC_BIN | HDR_SUB_BIN => self.bitstring(w, out),
             HDR_FLATMAP | HDR_HAMT_NODE => {
                 out.extend_from_slice(b"#{");
-                for (i, (k, v)) in collect_map_pairs(CmpSrc(self.src), w).into_iter().enumerate()
+                for (i, (k, v)) in collect_map_pairs(CmpSrc(self.src), w)
+                    .into_iter()
+                    .enumerate()
                 {
                     if i > 0 {
                         out.push(b',');

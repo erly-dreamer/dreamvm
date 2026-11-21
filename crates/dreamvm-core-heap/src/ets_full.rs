@@ -11,14 +11,14 @@ use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
 use dreamvm_core_word::{
-    AtomTable, HDR_BIG_INT, HDR_CLOSURE,
-    HDR_COLD_HANDLE, HDR_EXTERNAL_ID, HDR_FLATMAP, HDR_FLOAT, HDR_HAMT_NODE, HDR_HEAP_BIN,
-    HDR_LOCAL_REF, HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK, HDR_TUPLE, RawWord,
-    SMALL_MAX, SMALL_MIN, SPACE_DETACHED, SPACE_YOUNG, TAG_BOXED, TAG_CONS,
+    AtomTable, HDR_BIG_INT, HDR_CLOSURE, HDR_COLD_HANDLE, HDR_EXTERNAL_ID, HDR_FLATMAP, HDR_FLOAT,
+    HDR_HAMT_NODE, HDR_HEAP_BIN, HDR_LOCAL_REF, HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK,
+    HDR_TUPLE, RawWord, SMALL_MAX, SMALL_MIN, SPACE_DETACHED, SPACE_YOUNG, TAG_BOXED, TAG_CONS,
     TAG_MASK, TAG_OVERFLOW, TAG_TUPLE,
 };
 
 use crate::bigint::OwnedBigInt;
+use crate::cold_resources::{ColdRef, cold_handle_key};
 use crate::compare::{beam_cmp_cross, beam_eq_exact_cross, collect_map_pairs, extract_bitstring};
 use crate::origin_alloc::{Ets, OriginAlloc};
 use crate::region::{
@@ -93,7 +93,7 @@ fn push_cold_carrier(carriers: &mut EtsColdVec, cold: &ColdRef) {
     }
 }
 
-fn row_cold_carriers(
+pub(crate) fn row_cold_carriers(
     row: &DetachedRow,
     slot_idx: u32,
     generation: u32,
@@ -2540,8 +2540,8 @@ impl EtsTable {
         let mut count = 0usize;
         self.for_each_row_with_key_hint(ms, |row| {
             if let Some(m) = ms.run_row(row, &mut scan, self.atoms.as_deref(), host)
- && CompiledMatchSpec::is_true(&m)
- {
+                && CompiledMatchSpec::is_true(&m)
+            {
                 count += 1;
             }
         });
@@ -2559,9 +2559,9 @@ impl EtsTable {
                     let mut guard = s.write().unwrap();
                     for idx in 0..guard.slots.len() {
                         let should_del = match &guard.slots[idx] {
-                            SetSlot::Occupied(e) => {
-                                ms.run_row(&e.row, &mut scan, atoms, host).is_some_and(|m| CompiledMatchSpec::is_true(&m))
-                            }
+                            SetSlot::Occupied(e) => ms
+                                .run_row(&e.row, &mut scan, atoms, host)
+                                .is_some_and(|m| CompiledMatchSpec::is_true(&m)),
                             _ => false,
                         };
                         if should_del {
@@ -2575,7 +2575,8 @@ impl EtsTable {
                 let mut guard = store.write().unwrap();
                 let before = guard.entries.len();
                 guard.entries.retain(|e| {
-                    !ms.run_row(&e.row, &mut scan, atoms, host).is_some_and(|m| CompiledMatchSpec::is_true(&m))
+                    !ms.run_row(&e.row, &mut scan, atoms, host)
+                        .is_some_and(|m| CompiledMatchSpec::is_true(&m))
                 });
                 deleted = before - guard.entries.len();
             }
@@ -2587,7 +2588,8 @@ impl EtsTable {
                         {
                             let before = entry.rows.len();
                             entry.rows.retain(|r| {
-                                !ms.run_row(r, &mut scan, atoms, host).is_some_and(|m| CompiledMatchSpec::is_true(&m))
+                                !ms.run_row(r, &mut scan, atoms, host)
+                                    .is_some_and(|m| CompiledMatchSpec::is_true(&m))
                             });
                             let d = before - entry.rows.len();
                             (d, entry.rows.is_empty())
@@ -2682,7 +2684,7 @@ impl EtsTable {
                     idx += 1;
                     last_visited = Some((&entry.row, entry.key_word));
                     if let Some(m) = cont.ms.run_row(&entry.row, &mut scan, atoms, host) {
- let val = cont.ms.value_to_heap(&entry.row, &scan, &m, heap);
+                        let val = cont.ms.value_to_heap(&entry.row, &scan, &m, heap);
                         collected.push(val);
                     }
                 }
@@ -2699,11 +2701,11 @@ impl EtsTable {
                     while *slot < guard.slots.len() && collected.len() < limit {
                         let idx = *slot;
                         *slot += 1;
-                        if let SetSlot::Occupied(e) = &guard.slots[idx] {
-                            if let Some(m) = cont.ms.run_row(&e.row, &mut scan, atoms, host) {
- let val = cont.ms.value_to_heap(&e.row, &scan, &m, heap);
-                                collected.push(val);
-                            }
+                        if let SetSlot::Occupied(e) = &guard.slots[idx]
+                            && let Some(m) = cont.ms.run_row(&e.row, &mut scan, atoms, host)
+                        {
+                            let val = cont.ms.value_to_heap(&e.row, &scan, &m, heap);
+                            collected.push(val);
                         }
                     }
                     if *slot >= guard.slots.len() {
@@ -2724,7 +2726,7 @@ impl EtsTable {
                                 let r = &e.rows[*row];
                                 *row += 1;
                                 if let Some(m) = cont.ms.run_row(r, &mut scan, atoms, host) {
- let val = cont.ms.value_to_heap(r, &scan, &m, heap);
+                                    let val = cont.ms.value_to_heap(r, &scan, &m, heap);
                                     collected.push(val);
                                 }
                             }

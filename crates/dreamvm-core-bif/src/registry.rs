@@ -19,9 +19,12 @@ use dreamvm_core_heap::etf_wire::{
 };
 use dreamvm_core_heap::ets::{ETS_TID_REF_FLAG, EtsRegistry};
 use dreamvm_core_heap::ets_full::{CounterOp, EtsTableType};
-use dreamvm_core_heap::match_spec::{CompiledMatchSpec, LocalProcess};
-use dreamvm_core_heap::flatmap::alloc_flatmap_with_descriptor_raw;
+use dreamvm_core_heap::flatmap::{
+    alloc_flatmap_keys, alloc_flatmap_sharing_keys, alloc_flatmap_with_descriptor_raw,
+    flatmap_keys_word, share_literal_keys,
+};
 use dreamvm_core_heap::hamt::{alloc_hamt_from_pairs, hamt_head_size, map_put_raw};
+use dreamvm_core_heap::match_spec::{CompiledMatchSpec, LocalProcess};
 use dreamvm_core_heap::persistent_term::CorePersistentTermTable;
 use dreamvm_core_heap::region::{HeapErr, TurnRead, compute_flatmap_flags};
 use dreamvm_core_heap::term_cmp::{
