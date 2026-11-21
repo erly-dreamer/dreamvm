@@ -4086,9 +4086,26 @@ impl<'m> LowerState<'m> {
                 let set_e3_blk = bx.create_block();
                 bx.ins().brif(ok_tr, set_e3_blk, &[], nil_blk, &[]);
 
+                // Built frames are the list; raw ones are built by the helper.
                 bx.switch_to_block(set_e3_blk);
                 let e3 = bx.ins().load(types::I64, MemFlags::trusted(), ptr, 24);
+                let e3_nil = bx.ins().icmp_imm(IntCC::Equal, e3, NIL_RAW as i64);
+                let e3_tag = bx.ins().band_imm(e3, TAG_MASK as i64);
+                let e3_cons = bx.ins().icmp_imm(IntCC::Equal, e3_tag, TAG_CONS as i64);
+                let e3_list = bx.ins().bor(e3_nil, e3_cons);
+                let list_blk = bx.create_block();
+                let build_blk = bx.create_block();
+                bx.ins().brif(e3_list, list_blk, &[], build_blk, &[]);
+
+                bx.switch_to_block(list_blk);
                 self.write_x(bx, 0, e3);
+                bx.ins().jump(done_blk, &[]);
+
+                bx.switch_to_block(build_blk);
+                let a = bx.ins().iconst(types::I64, pc as i64);
+                let b = bx.ins().iconst(types::I64, insn.0 as i64);
+                let r = self.emit_callout(bx, OFF_H_EXEC_COMPLEX, a, b);
+                self.emit_check_sentinel(bx, r, None);
                 bx.ins().jump(done_blk, &[]);
 
                 bx.switch_to_block(nil_blk);

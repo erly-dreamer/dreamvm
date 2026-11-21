@@ -2444,7 +2444,9 @@ pub fn raise_or_unwind(
         env.regs[3] = RawWord::atom(class_atom);
         Ok(cf.handler_pc as usize)
     } else {
-        let frames_list = extract_symbolic_trace(env.heap, raw_trace);
+        env.saved_words.push(reason);
+        let frames_list = build_stacktrace(env, raw_trace);
+        let reason = env.saved_words.pop().unwrap_or(reason);
         *env.pc = pc as u32;
         *env.reductions_left = reds;
         env.regs[0] = RawWord::atom(class_atom);
@@ -2636,23 +2638,18 @@ fn raise_bif_error_frames(
     cause: Option<&str>,
     from_continuation: bool,
 ) -> Result<usize, TurnOutcome> {
-    let backtrace_depth = env.code_server.map_or(8, |cs| {
-        cs.backtrace_depth
-            .load(core::sync::atomic::Ordering::Acquire)
-    }) as usize;
+    let backtrace_depth = backtrace_depth(env);
     let base = env.saved_words.len();
     env.saved_words.push(reason);
     env.saved_words.extend_from_slice(args_slice);
     let caller_frames = if backtrace_depth <= 1 {
         RawWord::nil()
     } else {
-        let caller_raw = build_raw_trace_tuple_capped(
+        build_symbolic_trace(
             env,
             (!from_continuation).then_some(pc),
-            ATOM_ERROR,
             backtrace_depth.saturating_sub(1),
-        );
-        extract_symbolic_trace(env.heap, caller_raw)
+        )
     };
     env.saved_words.push(caller_frames);
 
@@ -2816,8 +2813,8 @@ pub fn raise_arith_op_error(
 }
 
 pub fn build_current_stacktrace(env: &mut InterpTurnEnv<'_, '_>, pc: usize) -> RawWord {
-    let raw = build_raw_trace_tuple(env, pc, ATOM_ERROR);
-    extract_symbolic_trace(env.heap, raw)
+    let depth = backtrace_depth(env).max(1);
+    build_symbolic_trace(env, Some(pc), depth)
 }
 
 fn raise_caller_error_with_args(
@@ -2844,8 +2841,8 @@ fn raise_caller_error_with_args(
     env.saved_words.push(reason);
     env.saved_words.push(args_list);
     env.saved_words.push(extra_opts.unwrap_or(RawWord::nil()));
-    let caller_raw = build_raw_trace_tuple(env, pc, ATOM_ERROR);
-    let caller_frames = extract_symbolic_trace(env.heap, caller_raw);
+    let depth = backtrace_depth(env).max(1);
+    let caller_frames = build_symbolic_trace(env, Some(pc), depth);
     let opts_reloc = env.saved_words.pop().unwrap_or(RawWord::nil());
     let args_reloc = env.saved_words.pop().unwrap_or(RawWord::nil());
 
@@ -3119,15 +3116,179 @@ pub(crate) fn alloc_utf8_charlist_gc(env: &mut InterpTurnEnv<'_, '_>, s: &str) -
     list
 }
 
+/// The process's `backtrace_depth` flag: how many frames a stacktrace keeps.
+fn backtrace_depth(env: &InterpTurnEnv<'_, '_>) -> usize {
+    env.code_server.map_or(8, |cs| {
+        cs.backtrace_depth
+            .load(core::sync::atomic::Ordering::Acquire)
+    }) as usize
+}
+
+/// The trace a raise at `pc` keeps: `{CATCH_VAL, Class, Frames}`, where
+/// `Frames` holds only where each frame's code is, as OTP's `save_stacktrace`
+/// (beam_common.c) keeps a raw `StackTrace` of code pointers. The symbolic
+/// `[{M, F, A, Location}]` list is built only when something asks for it
+/// ([`build_stacktrace`]).
 fn build_raw_trace_tuple(env: &mut InterpTurnEnv<'_, '_>, pc: usize, class_atom: u32) -> RawWord {
-    let max_frames = env
+    let depth = backtrace_depth(env);
+    let frames = gather_trace_frames(env, Some(pc), depth.max(1));
+    // Code the code server does not hold cannot be found again later, and a
+    // frame packs its module version into the bits above its instruction.
+    if !frames
+        .iter()
+        .all(|&(mod_id, _)| mod_id.is_some_and(|id| id < RAW_TRACE_MOD_LIMIT))
+    {
+        let symbolic = resolve_trace_frames(env, &frames);
+        let list = alloc_symbolic_frames(env, symbolic);
+        return alloc_tuple_gc(env, &[RawWord::CATCH_VAL, RawWord::atom(class_atom), list]);
+    }
+    // The fragments earlier traces left are collected first, as OTP collects
+    // after the exception BIF when they outgrow the free heap
+    // (`ERTS_IS_GC_AFTER_BIF_DESIRED` in `call_light_bif`, before
+    // `handle_error` saves the trace).
+    if env.gc_desired() {
+        gc_turn_roots(env, None, 0);
+    }
+    let raw = halloc_tuple(env, &raw_trace_elements(&frames, depth));
+    halloc_tuple(env, &[RawWord::CATCH_VAL, RawWord::atom(class_atom), raw])
+}
+
+/// Allocates a tuple of `elems` as OTP's `HAlloc` (erl_vm.h) does: on the heap
+/// when it fits below the stack and redzone (`HEAP_LIMIT`), otherwise in a heap
+/// fragment, never collecting. The next collection counts the fragment as
+/// young usage.
+fn halloc_tuple(env: &mut InterpTurnEnv<'_, '_>, elems: &[RawWord]) -> RawWord {
+    let words = 1 + elems.len();
+    let limit = env.stack_words() + dreamvm_core_heap::region::S_REDZONE;
+    if env.heap.heap_free_words(limit) < words {
+        env.heap.reserve_fragment(words);
+    }
+    let top = env.heap.young_top;
+    env.heap.young[top] = RawWord::tuple_header(elems.len());
+    env.heap.young[top + 1..top + words].copy_from_slice(elems);
+    env.heap.young_top = top + words;
+    RawWord::direct(TAG_TUPLE, SPACE_YOUNG, top)
+}
+
+/// The symbolic frames of a raise at `pc` (the continuation alone when `pc` is
+/// `None`), at most `max_frames`, built at once, for a trace whose frames are
+/// rewritten before it is raised.
+fn build_symbolic_trace(
+    env: &mut InterpTurnEnv<'_, '_>,
+    pc: Option<usize>,
+    max_frames: usize,
+) -> RawWord {
+    let frames = gather_trace_frames(env, pc, max_frames);
+    let symbolic = resolve_trace_frames(env, &frames);
+    alloc_symbolic_frames(env, symbolic)
+}
+
+/// A recorded stack frame: the module version its code is in (`None` for the
+/// running code when the code server does not hold it) and the instruction it
+/// reports, the raise site or the call a continuation returns past.
+type TraceFrame = (Option<u32>, u32);
+
+/// The frames a raise at `pc` reports, innermost first, at most `max_frames`:
+/// the running function, then each BEAM continuation's caller.
+fn gather_trace_frames(
+    env: &InterpTurnEnv<'_, '_>,
+    pc: Option<usize>,
+    max_frames: usize,
+) -> Vec<TraceFrame> {
+    let running_id = env
         .code_server
-        .map_or(8, |cs| {
-            cs.backtrace_depth
-                .load(core::sync::atomic::Ordering::Acquire)
+        .and_then(|cs| cs.get_by_id(*env.active_mod_id))
+        .filter(|m| core::ptr::eq(*m, env.module))
+        .map(|_| *env.active_mod_id);
+    let mut frames = Vec::with_capacity(max_frames.min(16));
+    if max_frames > 0
+        && let Some(pc) = pc
+        && let Some(f) = env.module.function_containing_pc(pc as u32)
+        && !is_apply_entry(env, f.fun_atom)
+    {
+        frames.push((running_id, pc as u32));
+    }
+    for frame in env.call_frames.iter().rev() {
+        if frames.len() >= max_frames {
+            break;
+        }
+        if frame.ret_dst == CALL_FRAME_BEAM_MARKER {
+            let call_pc = frame.ret_pc.saturating_sub(1);
+            let (id, caller_mod) = match env
+                .code_server
+                .and_then(|cs| cs.get_by_id(frame.caller_mod_id))
+            {
+                Some(m) => (Some(frame.caller_mod_id), m),
+                None => (running_id, env.module),
+            };
+            if caller_mod.function_containing_pc(call_pc).is_some() {
+                frames.push((id, call_pc));
+            }
+        }
+    }
+    frames
+}
+
+/// The module versions a raw trace frame can name: the version and the
+/// instruction share one small integer.
+const RAW_TRACE_MOD_LIMIT: u32 = 1 << 26;
+
+/// The words of a raw trace kept for `backtrace_depth` frames: OTP's
+/// `StackTrace` bignum, its header, `freason`, `pc`, `current`, the depth
+/// counts and a code pointer for each frame below the current one
+/// (`save_stacktrace`).
+fn raw_trace_words(backtrace_depth: usize) -> usize {
+    5 + backtrace_depth.saturating_sub(1)
+}
+
+/// The elements of a raw trace tuple of OTP's raw trace size: the frame count,
+/// then each frame's module version and instruction as one small integer.
+fn raw_trace_elements(frames: &[TraceFrame], backtrace_depth: usize) -> Vec<RawWord> {
+    let arity = raw_trace_words(backtrace_depth) - 1;
+    let mut elems = vec![RawWord::small(0); arity.max(frames.len() + 1)];
+    elems[0] = RawWord::small(frames.len() as i64);
+    for (slot, &(mod_id, pc)) in elems[1..].iter_mut().zip(frames) {
+        let mod_id = mod_id.expect("a raw trace holds registered code only");
+        *slot = RawWord::small((i64::from(mod_id) << 32) | i64::from(pc));
+    }
+    elems
+}
+
+/// The frames a raw trace tuple holds, or `None` when `raw` is not one.
+fn raw_trace_frames(heap: &RegionOwner, raw: RawWord) -> Option<Vec<TraceFrame>> {
+    if raw.tag() != TAG_TUPLE {
+        return None;
+    }
+    heap.with_turn_read(raw, |read, bw| {
+        let count = read.tuple_element_1based(bw, 1)?.as_small()?;
+        (0..count as usize)
+            .map(|k| {
+                let packed = read.tuple_element_1based(bw, k + 2)?.as_small()?;
+                Some((Some((packed >> 32) as u32), packed as u32))
+            })
+            .collect()
+    })
+    .flatten()
+}
+
+/// A frame's `{Module, Function, Arity}` atoms and arity, and its source location.
+type FrameDesc = (u32, u32, u8, Option<(String, u32)>);
+
+/// Each recorded frame's function and location; a frame whose code was purged
+/// since is left out.
+fn resolve_trace_frames(env: &InterpTurnEnv<'_, '_>, frames: &[TraceFrame]) -> Vec<FrameDesc> {
+    frames
+        .iter()
+        .filter_map(|&(mod_id, pc)| {
+            let module = match mod_id {
+                Some(id) => env.code_server?.get_by_id(id)?,
+                None => env.module,
+            };
+            let f = module.function_containing_pc(pc)?;
+            let loc = frame_location(env.atoms, module, pc, f.func_info_pc);
+            Some((module.name_atom, f.fun_atom, f.arity, loc))
         })
-        .max(1) as usize;
-    build_raw_trace_tuple_capped(env, Some(pc), class_atom, max_frames)
+        .collect()
 }
 
 /// The `{file, ...}, {line, ...}` source of a stack frame. OTP embeds its preloaded
@@ -3160,41 +3321,9 @@ fn is_apply_entry(env: &InterpTurnEnv<'_, '_>, fun_atom: u32) -> bool {
         && env.atoms.is_some_and(|a| a.eq_str(fun_atom, "apply"))
 }
 
-/// The frames at `pc`, or from the continuation alone when `pc` is `None`.
-fn build_raw_trace_tuple_capped(
-    env: &mut InterpTurnEnv<'_, '_>,
-    pc: Option<usize>,
-    class_atom: u32,
-    max_frames: usize,
-) -> RawWord {
-    type FrameDesc = (u32, u32, u8, Option<(String, u32)>);
-    let mut mfas: Vec<FrameDesc> = Vec::with_capacity(max_frames.min(16));
-    if max_frames > 0
-        && let Some(pc) = pc
-        && let Some(f) = env.module.function_containing_pc(pc as u32)
-        && !is_apply_entry(env, f.fun_atom)
-    {
-        let loc = frame_location(env.atoms, env.module, pc as u32, f.func_info_pc);
-        mfas.push((env.module.name_atom, f.fun_atom, f.arity, loc));
-    }
-    for frame in env.call_frames.iter().rev() {
-        if mfas.len() >= max_frames {
-            break;
-        }
-        if frame.ret_dst == CALL_FRAME_BEAM_MARKER {
-            let caller_mod = env
-                .code_server
-                .and_then(|cs| cs.get_by_id(frame.caller_mod_id))
-                .unwrap_or(env.module);
-            let call_pc = frame.ret_pc.saturating_sub(1);
-            if let Some(f) = caller_mod.function_containing_pc(call_pc) {
-                let loc = frame_location(env.atoms, caller_mod, call_pc, f.func_info_pc);
-                mfas.push((caller_mod.name_atom, f.fun_atom, f.arity, loc));
-            }
-        }
-    }
-
-    // Save `reason` callers may hold in regs/saved_words across any GC triggered here.
+/// The symbolic `[{M, F, A, Location}]` list of `frames`, innermost first
+/// (`erts_build_mfa_item`, beam_common.c).
+fn alloc_symbolic_frames(env: &mut InterpTurnEnv<'_, '_>, mfas: Vec<FrameDesc>) -> RawWord {
     let mut list = RawWord::nil();
     for (m, f, a, loc) in mfas.into_iter().rev() {
         let base = env.saved_words.len();
@@ -3232,7 +3361,7 @@ fn build_raw_trace_tuple_capped(
         debug_assert_eq!(env.saved_words.len(), base);
         list = alloc_cons_gc(env, entry, prev_list);
     }
-    alloc_tuple_gc(env, &[RawWord::CATCH_VAL, RawWord::atom(class_atom), list])
+    list
 }
 
 fn wrap_raw_trace_if_needed(
@@ -3240,37 +3369,51 @@ fn wrap_raw_trace_if_needed(
     class_atom: u32,
     trace: RawWord,
 ) -> RawWord {
-    let is_wrapped = env
+    // A trace a catch handed over keeps its frames, raw or built; a list
+    // `erlang:raise/3` was given becomes them.
+    let frames = env
         .heap
         .with_turn_read(trace, |read, bw| {
-            read.tuple_element_1based(bw, 1)
-                .is_some_and(|w| w.raw() == RawWord::CATCH_VAL)
+            if read.tuple_element_1based(bw, 1)?.raw() == RawWord::CATCH_VAL {
+                Some(read.tuple_element_1based(bw, 3)?.raw())
+            } else {
+                None
+            }
         })
-        .unwrap_or(false);
-    if is_wrapped {
-        let frames = extract_symbolic_trace(env.heap, trace);
-        alloc_tuple_gc(
-            env,
-            &[RawWord::CATCH_VAL, RawWord::atom(class_atom), frames],
-        )
-    } else {
-        alloc_tuple_gc(env, &[RawWord::CATCH_VAL, RawWord::atom(class_atom), trace])
-    }
+        .flatten()
+        .unwrap_or(trace);
+    alloc_tuple_gc(
+        env,
+        &[RawWord::CATCH_VAL, RawWord::atom(class_atom), frames],
+    )
 }
 
-pub fn extract_symbolic_trace(heap: &RegionOwner, raw_trace: RawWord) -> RawWord {
+/// The symbolic stacktrace of `raw_trace`: the list a catch's trace holds, or
+/// the one its raw frames build now, as OTP's `build_stacktrace`
+/// (beam_common.c) builds the list each time a catch asks for it. A list
+/// passes through, and anything else is `[]`.
+pub fn build_stacktrace(env: &mut InterpTurnEnv<'_, '_>, raw_trace: RawWord) -> RawWord {
     if raw_trace.is_nil() || raw_trace.tag() == TAG_CONS {
         return raw_trace;
     }
-    heap.with_turn_read(raw_trace, |read, bw| {
-        if read.tuple_element_1based(bw, 1)?.raw() == RawWord::CATCH_VAL {
-            Some(read.tuple_element_1based(bw, 3)?.raw())
-        } else {
-            None
+    let frames = env
+        .heap
+        .with_turn_read(raw_trace, |read, bw| {
+            if read.tuple_element_1based(bw, 1)?.raw() == RawWord::CATCH_VAL {
+                Some(read.tuple_element_1based(bw, 3)?.raw())
+            } else {
+                None
+            }
+        })
+        .flatten()
+        .unwrap_or(RawWord::nil());
+    match raw_trace_frames(env.heap, frames) {
+        Some(raw) => {
+            let symbolic = resolve_trace_frames(env, &raw);
+            alloc_symbolic_frames(env, symbolic)
         }
-    })
-    .flatten()
-    .unwrap_or(RawWord::nil())
+        None => frames,
+    }
 }
 
 pub fn extract_trace_class(heap: &RegionOwner, raw_trace: RawWord) -> Option<u32> {
@@ -3311,7 +3454,9 @@ pub fn exec_catch_end(env: &mut InterpTurnEnv<'_, '_>, y_idx: u16) {
             ATOM_THROW => reason,
             ATOM_EXIT => alloc_tuple_gc(env, &[RawWord::atom(ATOM_EXIT_UPPER), reason]),
             _ => {
-                let frames = extract_symbolic_trace(env.heap, raw_trace);
+                env.saved_words.push(reason);
+                let frames = build_stacktrace(env, raw_trace);
+                let reason = env.saved_words.pop().unwrap_or(reason);
                 let inner = alloc_tuple_gc(env, &[reason, frames]);
                 alloc_tuple_gc(env, &[RawWord::atom(ATOM_EXIT_UPPER), inner])
             }
@@ -7273,12 +7418,15 @@ fn build_bs_create_eep54_trace(
     cause: RawWord,
 ) -> RawWord {
     env.saved_words.push(cause);
-    let base_trace = build_raw_trace_tuple(env, pc, ATOM_ERROR);
+    let depth = backtrace_depth(env).max(1);
+    let frames = build_symbolic_trace(env, Some(pc), depth);
     let cause = env.saved_words.pop().unwrap_or(cause);
     let Some(atoms) = env.atoms else {
-        return base_trace;
+        return alloc_tuple_gc(
+            env,
+            &[RawWord::CATCH_VAL, RawWord::atom(ATOM_ERROR), frames],
+        );
     };
-    let frames = extract_symbolic_trace(env.heap, base_trace);
     let head_tail = env
         .heap
         .with_turn_read(frames, |read, bw| {
@@ -7290,7 +7438,10 @@ fn build_bs_create_eep54_trace(
         })
         .flatten();
     let Some(frame_words) = head_tail else {
-        return base_trace;
+        return alloc_tuple_gc(
+            env,
+            &[RawWord::CATCH_VAL, RawWord::atom(ATOM_ERROR), frames],
+        );
     };
 
     let keys = [

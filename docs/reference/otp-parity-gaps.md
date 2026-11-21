@@ -154,7 +154,7 @@ flagged inside a row is tracked in `backlog.md`.
   reductions and handles the rest in later slices, and it charges nothing for
   the `check_process_code` system task that OTP runs in the same scheduling.
 
-- **Collections at schedule-in, and the cost of exceptions.** As in OTP, a
+- **Collections at schedule-in and after BIF calls.** As in OTP, a
   collection bills its process `gc_cost` (`erl_gc.c`) out of the running
   slice, at most what is left of it; a collection another process requests
   bills the next slice the same way, and the copy of a released literal area
@@ -168,14 +168,11 @@ flagged inside a row is tracked in `backlog.md`.
   slice. A requested collection or literal copy runs at once while a call
   that OTP runs with collection off (`erts_set_gc_state`) is parked, where
   OTP defers it until the call returns. A hibernated process that copies
-  literals is not compacted again or billed for it. An exception builds its
-  whole symbolic stacktrace, file names included, as it is raised, where OTP
-  keeps a raw `StackTrace` of a few words and builds the list only when the
-  catch asks for it (`save_stacktrace`, `beam_common.c`). A loop that raises
-  and catches exceptions therefore collects about eight times as often as
-  OTP's, each collection with a stacktrace live, and spends about three times
-  OTP's reductions: `dream_reduction_model_diff`'s `tailerror` row (OTP 3013
-  per 1000 calls, DREAM about 9000).
+  literals is not compacted again or billed for it. Before saving a raise's
+  trace, DREAM collects when heap fragments outgrow the free heap; OTP checks
+  that after every BIF call (`ERTS_IS_GC_AFTER_BIF_DESIRED`), where DREAM
+  checks only after one whose result spilled, and not before a raise by an
+  instruction.
 
 - **`max_heap_size` accounting and kill points.** The settings, the `killed`
   exit, the logged report's shape, and the collection-time checks follow

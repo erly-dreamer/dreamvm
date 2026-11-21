@@ -15,16 +15,16 @@ use dreamvm_core_code::{
     Insn, NO_FAIL_PC, NUM_F_REGS, Opcode, Reg16, TypeTestKind, pack_on_load_trap_payload,
 };
 use dreamvm_core_exec::beam_ops::{
-    alloc_float_gc, alloc_tuple_gc, cmp_terms, dispatch_mfa_dynamic_with_kernel,
+    alloc_float_gc, alloc_tuple_gc, build_stacktrace, cmp_terms, dispatch_mfa_dynamic_with_kernel,
     dispatch_mfa_with_ic_kernel, eq_arith, eq_exact, eval_bif_site_with_kernel, eval_body_binop,
     eval_body_unop, eval_is_function2, eval_type_test, exec_beam_bs_create_bin,
     exec_beam_bs_general, exec_beam_bs_get_binary, exec_beam_bs_get_fast_int, exec_beam_bs_get_pos,
     exec_beam_bs_init_writable, exec_beam_bs_set_pos, exec_beam_bs_start_match,
     exec_beam_bs_test_tail, exec_call_fun_tail_aware, exec_catch_end, exec_get_map_elements,
     exec_has_map_fields, exec_make_fun3, exec_native_record, exec_put_map, exec_recv_marker,
-    extract_symbolic_trace, extract_trace_class, raise_arith_op_error, raise_beam_error,
-    raise_bif_site_error, raise_func_info_clause, raise_or_unwind, read_exact_f64, read_num_as_f64,
-    read_op16, tail_dealloc_after_call_fun, tuple_arity_of, write_reg16,
+    extract_trace_class, raise_arith_op_error, raise_beam_error, raise_bif_site_error,
+    raise_func_info_clause, raise_or_unwind, read_exact_f64, read_num_as_f64, read_op16,
+    tail_dealloc_after_call_fun, tuple_arity_of, write_reg16,
 };
 use dreamvm_core_exec::cluster::{
     ERR_PORT_BUSY_PARK, KernelTurnCtx, KernelTurnEvent, emit_beam_send, flush_self_turn_signals,
@@ -1482,7 +1482,7 @@ pub extern "C" fn rt_exec_complex(
                 }
             }
             x if x == Opcode::BBuildStacktrace as u8 => {
-                env.regs[0] = extract_symbolic_trace(env.heap, env.regs[0]);
+                env.regs[0] = build_stacktrace(env, env.regs[0]);
                 Ok(pc + 1)
             }
             x if x == Opcode::BFconv as u8 => {

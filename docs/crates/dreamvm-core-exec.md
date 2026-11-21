@@ -77,6 +77,17 @@ execution across all five polyglot Rust process homes (`polyglot`) with
   loader expands it (`call_light_bif | deallocate | return`). A BIF reached
   through `apply`, a fun or an export pays neither, and a heavy BIF pays no
   entry (`finish_bif_call_return`, `dispatch_mfa_dynamic_with_kernel`).
+- **Raw stacktraces (`beam_ops::build_raw_trace_tuple`, `build_stacktrace`).**
+  A raise keeps `{CATCH_VAL, Class, Frames}`, where `Frames` is a tuple of
+  the size of OTP's raw `StackTrace` (`save_stacktrace`, beam_common.c) that
+  holds each frame's module version and instruction. Both tuples are allocated
+  as OTP's `HAlloc` places them, in a heap fragment when the heap is full,
+  after a collection when earlier fragments outgrew the free heap. The
+  `[{M, F, A, Location}]` list is built only when a catch, `catch`, an uncaught
+  exit or `erlang:raise/3` asks for it (`build_stacktrace`). A frame whose code
+  version was purged since is left out; frames in code the code server does not
+  hold are built at once. A BIF error, `error/2,3` and a failed binary
+  construction rewrite their top frame and build theirs at once.
 - **Collection reductions (`interp::gc_turn_roots`, `bill_collections`).**
   A collection costs its process OTP's `gc_cost` (`erl_gc.c`): a tenth of the
   live words it left, the mature words a minor collection moved included, plus

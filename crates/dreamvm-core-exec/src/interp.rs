@@ -35,17 +35,17 @@ use dreamvm_core_word::{
 };
 
 use crate::beam_ops::{
-    alloc_float_gc, alloc_tuple_gc, check_tagged_tuple, cmp_terms,
+    alloc_float_gc, alloc_tuple_gc, build_stacktrace, check_tagged_tuple, cmp_terms,
     dispatch_mfa_dynamic_with_kernel, dispatch_mfa_with_ic_kernel, eq_arith, eq_exact,
     eval_bif_site_with_kernel, eval_body_binop, eval_body_unop, eval_is_function2, eval_type_test,
     exec_beam_bs_create_bin, exec_beam_bs_general, exec_beam_bs_get_binary,
     exec_beam_bs_get_fast_int, exec_beam_bs_get_pos, exec_beam_bs_init_writable,
     exec_beam_bs_set_pos, exec_beam_bs_start_match, exec_beam_bs_test_tail,
     exec_call_fun_tail_aware, exec_catch_end, exec_get_map_elements, exec_has_map_fields,
-    exec_make_fun3, exec_native_record, exec_put_map, exec_recv_marker, extract_symbolic_trace,
-    extract_trace_class, raise_arith_op_error, raise_beam_error, raise_bif_site_error,
-    raise_func_info_clause, raise_or_unwind, read_exact_f64, read_num_as_f64, read_op16,
-    read_reg16, tail_dealloc_after_call_fun, tuple_arity_of, write_reg16,
+    exec_make_fun3, exec_native_record, exec_put_map, exec_recv_marker, extract_trace_class,
+    raise_arith_op_error, raise_beam_error, raise_bif_site_error, raise_func_info_clause,
+    raise_or_unwind, read_exact_f64, read_num_as_f64, read_op16, read_reg16,
+    tail_dealloc_after_call_fun, tuple_arity_of, write_reg16,
 };
 use crate::cluster::{
     ERR_PORT_BUSY_PARK, KernelTurnCtx, emit_beam_send, flush_self_turn_signals, park_on_busy_port,
@@ -1622,7 +1622,7 @@ pub fn run_turn_with_kernel(
                 }
             }
             x if x == Opcode::BBuildStacktrace as u8 => {
-                env.regs[0] = extract_symbolic_trace(env.heap, env.regs[0]);
+                env.regs[0] = build_stacktrace(env, env.regs[0]);
                 pc += 1;
             }
             x if x == Opcode::BFconv as u8 => {
