@@ -392,25 +392,19 @@ impl RegionOwner {
             }
             at += total;
         }
-        self.pad_old_to_otp_size(memo.values().copied().collect());
+        self.count_old_copies_at_otp_size(memo.values().copied().collect());
     }
 
-    /// Pads the old heap past the copies in `copies` (made from `old_top == 0`) to the
-    /// words OTP's copies of the same objects take. The old heap's free room decides
-    /// whether a later minor collection can promote into it or falls back to a full
-    /// sweep (`minor_collection`, erl_gc.c), and DREAM's objects can be smaller than
-    /// OTP's (an off-heap binary reference is two words, OTP's eight). The padding is
-    /// one dead tuple, which nothing names and the next full sweep drops.
-    fn pad_old_to_otp_size(&mut self, copies: Vec<RawWord>) {
+    /// Accounts the copies in `copies`, made from `old_top == 0`, at the words OTP's
+    /// copies of the same objects take (`old_otp_extra`). OTP's old heap then reports
+    /// those words, and its free room, which decides whether a later minor
+    /// collection promotes into it or falls back to a full sweep
+    /// (`minor_collection`, erl_gc.c), follows OTP's.
+    fn count_old_copies_at_otp_size(&mut self, copies: Vec<RawWord>) {
         let otp_words = self
             .with_heap_mut(|heap| otp_terms_words(heap, &copies, TermWords::Shared, usize::MAX))
             .map_or(0, |(words, _)| words);
-        let Some(pad) = otp_words.checked_sub(self.old_top).filter(|&pad| pad > 0) else {
-            return;
-        };
-        let mut filler = vec![RawWord::nil(); pad];
-        filler[0] = RawWord::tuple_header(pad - 1);
-        alloc_words(self, CopyTarget::Old, &filler);
+        self.old_otp_extra = otp_words.saturating_sub(self.old_top);
     }
 }
 

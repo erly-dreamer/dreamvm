@@ -2174,7 +2174,7 @@ fn gc_turn_roots_impl(
     let stack_words = env.stack_words() + usize::from(return_address);
     let min_heap = process_min_heap_size(env);
     let gc_tracers = crate::trace_ops::gc_tracers(env);
-    let words_before = env.heap.young_top + env.heap.old_top;
+    let words_before = env.heap.young_top + env.heap.old_heap_words();
     let bin_vheap_before = env.heap.bin_vheap_young;
     let max_heap = env
         .cold_suspended
@@ -2238,8 +2238,8 @@ fn gc_turn_roots_impl(
             // The live data, the unused old heap, the stack and unused young heap,
             // and the new block (`major_collection`).
             let total = max_heap_usage
-                + heap.old_top
-                + (heap.old.len() - heap.old_top)
+                + heap.old_heap_words()
+                + heap.old.len().saturating_sub(heap.old_heap_words())
                 + (heap.heap_block_words() - heap.heap_top_words())
                 + new_sz;
             let reached = MaxHeapReached {
@@ -2341,7 +2341,7 @@ fn gc_turn_roots_impl(
     if let Some(since) = msacc_since {
         dreamvm_core_actor::kernel::msacc_turn::record_gc(since.elapsed());
     }
-    let reclaimed = words_before.saturating_sub(env.heap.young_top + env.heap.old_top);
+    let reclaimed = words_before.saturating_sub(env.heap.young_top + env.heap.old_heap_words());
     if let Some(cs) = env.code_server {
         cs.record_garbage_collection(reclaimed as u64);
     }
@@ -2674,7 +2674,7 @@ fn old_generation_takes_mature(heap: &mut RegionOwner, young_usage: usize) -> bo
             .resize(heap_size_step_after(young_usage), RawWord(0));
     }
     !heap.old.is_empty()
-        && mature <= heap.old.len() - heap.old_top
+        && mature <= heap.old.len().saturating_sub(heap.old_heap_words())
         && heap.bin_old_vheap_limit > heap.bin_vheap_old
 }
 
@@ -2688,7 +2688,7 @@ fn full_sweep_young_words(
     min_heap: usize,
 ) -> usize {
     let words = heap_size_at_least(
-        stack_words + young_usage + heap.old_top + S_RESERVED,
+        stack_words + young_usage + heap.old_heap_words() + S_RESERVED,
         min_heap,
     );
     let grow = core::mem::take(&mut heap.grow_at_next_full);

@@ -7104,7 +7104,7 @@ fn eval_one_process_info_item(
                     .young
                     .len()
                     .max(next_otp_heap_size(env.heap.young_top + stack_w));
-                RawWord::small(((comb + env.heap.old_top) * 8) as i64)
+                RawWord::small(((comb + env.heap.old_heap_words()) * 8) as i64)
             }
             "min_heap_size" => RawWord::small(
                 env.cold_suspended
@@ -13731,11 +13731,11 @@ fn collect_on_request(
 ) -> Option<(usize, bool, Vec<KernelTurnEvent>)> {
     let ((reclaimed, killed), events) = with_signal_env(actor, &mut scope, |env, kctx| {
         clear_x_regs_at_wait(env);
-        let before = env.heap.young_top + env.heap.old_top;
+        let before = env.heap.young_top + env.heap.old_heap_words();
         crate::trace_ops::run_gc_with_trace(env, Some(kctx), |e| {
             crate::interp::gc_on_request(e, major);
         });
-        let after = env.heap.young_top + env.heap.old_top;
+        let after = env.heap.young_top + env.heap.old_heap_words();
         (before.saturating_sub(after), exceeds_max_heap_kill(env))
     })?;
     Some((reclaimed, killed, events))

@@ -1354,6 +1354,11 @@ pub struct RegionOwner {
     pub spare_young: ProcWordVec,
     pub old: ProcWordVec,
     pub old_top: usize,
+    /// Old-heap words OTP's layout takes beyond `old_top` for the literals a
+    /// copy-literals collection copied there: OTP's copies can be larger (an off-heap
+    /// binary reference is eight words, DREAM's two). Only accounting, read through
+    /// [`Self::old_heap_words`]; the full sweep that drops the copies clears it.
+    pub old_otp_extra: usize,
     pub lit: LiteralSnapshot,
     pub bins: OffHeapBinTable,
     pub cold: ColdCustodyTable,
@@ -1401,6 +1406,7 @@ impl RegionOwner {
             spare_young: alloc_zeroed_proc_vec(young_cap),
             old: alloc_zeroed_proc_vec(old_cap),
             old_top: 0,
+            old_otp_extra: 0,
             lit,
             bins: OffHeapBinTable::new(),
             cold: ColdCustodyTable::new(),
@@ -1644,6 +1650,14 @@ impl RegionOwner {
     #[inline(always)]
     pub fn old_used(&self) -> usize {
         self.old_top
+    }
+
+    /// The old heap's used words as OTP counts them (`OLD_HTOP - OLD_HEAP`): what
+    /// `process_info` reports and what bounds the room a minor collection promotes
+    /// into.
+    #[inline(always)]
+    pub fn old_heap_words(&self) -> usize {
+        self.old_top + self.old_otp_extra
     }
 
     #[inline(always)]
@@ -2303,6 +2317,7 @@ impl RegionOwner {
         // promotes it (`p->high_water = HEAP_TOP(p)` in erl_gc.c `major_collection`).
         self.young_mature_limit = to_top;
         self.old_top = 0;
+        self.old_otp_extra = 0;
         self.bin_vheap_young = surviving_vheap_young;
         self.bin_vheap_old = 0;
         self.needs_gc = false;
