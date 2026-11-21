@@ -20,7 +20,7 @@ cases are all counted as Unknown for the same reason: with no completed referenc
 run there is nothing to compare against, so a truncated run cannot report
 agreement. Those suites are listed under **Suites that did not finish** below.
 
-268 suites, 6836 cases. **5872 actually compared**, of which 4377 agree with C BEAM. 74 suites are fully compared and fully agreeing.
+268 suites, 6836 cases. **5872 actually compared**, of which 4378 agree with C BEAM. 74 suites are fully compared and fully agreeing.
 
 **964 case(s) are Unknown: the upstream engine skipped them, or the run they belong to did not finish, so nothing was measured.** Not a divergence and not a defect on its own — but not coverage either. A skip is only free when it is genuinely environmental, and when it comes from setup this harness does not perform it turns real coverage into silence. The `Unknown` column says which suites carry it.
 
@@ -163,7 +163,7 @@ agreement. Those suites are listed under **Suites that did not finish** below.
 | `gen_tcp_echo_SUITE.erl` | `lib/kernel/test/gen_tcp_echo_SUITE.erl` | 40 | 40 | 40 | 0 | 0 |
 | `gen_tcp_misc_SUITE.erl` (did not finish) | `lib/kernel/test/gen_tcp_misc_SUITE.erl` | 5 | 0 | 0 | 0 | 5 |
 | `gen_tcp_socket_SUITE.erl` | `lib/kernel/test/gen_tcp_socket_SUITE.erl` | 40 | 40 | 4 | 36 | 0 |
-| `gen_udp_SUITE.erl` | `lib/kernel/test/gen_udp_SUITE.erl` | 51 | 49 | 48 | 1 | 2 |
+| `gen_udp_SUITE.erl` | `lib/kernel/test/gen_udp_SUITE.erl` | 51 | 49 | 49 | 0 | 2 |
 | `global_SUITE.erl` (did not finish) | `lib/kernel/test/global_SUITE.erl` | 15 | 0 | 0 | 0 | 15 |
 | `global_group_SUITE.erl` | `lib/kernel/test/global_group_SUITE.erl` | 12 | 12 | 6 | 6 | 0 |
 | `group_SUITE.erl` | `lib/kernel/test/group_SUITE.erl` | 3 | 3 | 3 | 0 | 0 |
@@ -7846,21 +7846,6 @@ read as an `active` mode divergence: nothing here has tested `{active, N}`
 semantics in either direction. `gen_tcp_socket` is the `socket`-backed
 `gen_tcp` implementation, so this is the same module family as the
 `socket_api_SUITE` rows already recorded.
-
-### `gen_udp_SUITE.erl`
-
-`lib/kernel/test/gen_udp_SUITE.erl`
-
-- **`read_packets`** — ADDRESS. The case starts a peer node, sends 30000 datagrams from it and counts how many
-the receiving port delivers per execution with `{read_packets, N}`, tracing the
-port's sends and `running_ports` scheduling. The sender is a local fun spawned on
-the peer with `spawn_opt(Node, Fun, ..)`; on a DREAM peer it exits `{undef,[]}` at
-once, because calling a fun whose module the node has not loaded yet does not
-autoload it (OTP goes through `error_handler:undefined_lambda/3`). The reader then
-waits until the timetrap. With a C BEAM sender the case body passes.
-
-ADDRESS. Fun calls must autoload an unloaded module as OTP's error handler does;
-udp_inet's read_packets batching itself matches OTP.
 
 ### `global_group_SUITE.erl`
 

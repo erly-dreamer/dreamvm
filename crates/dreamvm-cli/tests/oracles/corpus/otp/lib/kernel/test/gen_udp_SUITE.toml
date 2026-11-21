@@ -29,7 +29,7 @@ corpus_repo = "https://github.com/erlang/otp"
 corpus_tag = "OTP-29.0.5"
 corpus_commit = "5cf5f9725452f4e1b6a4890e8ff0305d76924b98"
 otp_version = "29.0.5"
-budget_secs = 718
+budget_secs = 312
 
 [[suite]]
 name = "gen_udp_SUITE.erl"
@@ -112,7 +112,7 @@ name = "gen_udp_SUITE.erl"
 "otp_19332" = "skipped"
 "otp_19357_open_with_ipv6_option" = "ok"
 "otp_20102" = "ok"
-"read_packets" = "failed"
+"read_packets" = "ok"
 "reconnect" = "ok"
 "recv_close" = "ok"
 "recv_poll_after_active_once" = "ok"
@@ -165,50 +165,6 @@ name = "gen_udp_SUITE.erl"
 "otp_19332" = """
 skipped: "Is not running in a Docker"
 """
-"read_packets" = """
-failed: testcase_aborted_or_killed,unknown_location
-"""
 "t_simple_link_local_sockaddr_in_send_recv" = """
 skipped: "No link local address"
-"""
-
-# Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
-# `absent` means that engine never ran the case at all.
-#
-# A row whose `otp` and `dream` verdicts READ THE SAME is a case both
-# engines failed, or both skipped, for two different reasons --
-# `otp_reason` and `dream_reason` are the two answers. Same verdict is
-# not agreement: `{undef,...}` where the reference says
-# `{badmatch,{error,timeout}}` is a DREAM gap wearing a matching
-# verdict.
-#
-# Reasons are normalised before they are compared and recorded: pids,
-# refs, ports, funs, filesystem paths and node names are replaced by
-# their class, because the harness varies those between the two runs by
-# construction. Everything else is the engine speaking and is kept. A
-# reason ending in ` ...` is cut for length; the comparison used the
-# whole text.
-
-[[suite.divergence]]
-case = "read_packets"
-otp = "ok"
-dream = "failed"
-otp_reason = """
-ok
-"""
-dream_reason = """
-failed: testcase_aborted_or_killed,unknown_location
-"""
-classification = "ADDRESS"
-note = """
-The case starts a peer node, sends 30000 datagrams from it and counts how many
-the receiving port delivers per execution with `{read_packets, N}`, tracing the
-port's sends and `running_ports` scheduling. The sender is a local fun spawned on
-the peer with `spawn_opt(Node, Fun, ..)`; on a DREAM peer it exits `{undef,[]}` at
-once, because calling a fun whose module the node has not loaded yet does not
-autoload it (OTP goes through `error_handler:undefined_lambda/3`). The reader then
-waits until the timetrap. With a C BEAM sender the case body passes.
-
-ADDRESS. Fun calls must autoload an unloaded module as OTP's error handler does;
-udp_inet's read_packets batching itself matches OTP.
 """
