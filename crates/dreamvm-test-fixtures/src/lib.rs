@@ -436,6 +436,11 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     "send_binary_vheap",
     // Process-owned live data and discarded lists:seq/2 allocation cadence.
     "max_heap_size_policy_probe",
+    // Reload cycles of a module with large literals, each purge releasing the old
+    // instance's literals through the literal-area collector. Sources:
+    // sources/literal_reload_probe.erl and sources/literal_reload_target.erl.
+    "literal_reload_probe",
+    "literal_reload_target",
     // Parked-receive suspension differential: nested holds cover a process
     // already in `Waiting`, retain messages without running it, and release only
     // after the last matching resume.

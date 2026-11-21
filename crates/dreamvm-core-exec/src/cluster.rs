@@ -8971,12 +8971,14 @@ impl SchedulerShard {
             );
         }
 
+        // The collector hears of areas this turn retired before anyone hears of the
+        // turn's results, as OTP queues the notice inside the retiring BIF.
+        self.notify_literal_area_collector(pid);
         // Flush ordered `KernelTurnEvent`s BEFORE actor exit signals so causal FIFO holds!
         for ev in events.drain(..) {
             self.dispatch_turn_event(slot_idx, pid, ev);
         }
         self.turn_events = events;
-        self.notify_literal_area_collector(pid);
 
         if !matches!(
             outcome.view(),
