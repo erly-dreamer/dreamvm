@@ -43,6 +43,74 @@ pub enum EtsTableType {
     DuplicateBag,
 }
 
+/// Appends `{Id, Size, Refc}` for each reference `row` makes to a
+/// reference-counted binary, counted as OTP stores an object: unshared, so a
+/// binary the term names twice counts twice, and a sub-binary of more than
+/// `ERL_ONHEAP_BIN_LIMIT` (64) bytes over one counts as its own reference while a
+/// smaller one was copied out and counts none.
+fn row_binary_refs(row: &DetachedRow, out: &mut Vec<(u64, usize, usize)>) {
+    const ONHEAP_BIN_LIMIT: u64 = 64;
+    // Bounds the walk of a term whose sharing makes its unshared form large.
+    const MAX_VISITS: usize = 1 << 20;
+    let words = &row.words[..];
+    let detached = |w: RawWord| {
+        matches!(w.0 & TAG_MASK, TAG_CONS | TAG_TUPLE | TAG_BOXED)
+            && w.ptr_space() == SPACE_DETACHED
+    };
+    let refc_entry = |at: usize| {
+        let hdr = words.get(at)?;
+        if (hdr.0 & HDR_SUBTAG_MASK) != HDR_REFC_BIN {
+            return None;
+        }
+        let bin = row.shared_bins.get(words.get(at + 1)?.0 as usize)?;
+        let id = (Arc::as_ptr(bin) as *const u8 as usize) as u64;
+        Some((id, bin.len(), Arc::strong_count(bin)))
+    };
+    let mut stack = vec![row.root];
+    let mut visits = 0usize;
+    while let Some(w) = stack.pop() {
+        visits += 1;
+        if visits > MAX_VISITS {
+            break;
+        }
+        if !detached(w) {
+            continue;
+        }
+        let at = w.ptr_index();
+        if (w.0 & TAG_MASK) == TAG_CONS {
+            if let Some(cell) = words.get(at..at + 2) {
+                stack.push(cell[1]);
+                stack.push(cell[0]);
+            }
+            continue;
+        }
+        let Some(&hdr) = words.get(at) else {
+            continue;
+        };
+        match hdr.0 & HDR_SUBTAG_MASK {
+            HDR_REFC_BIN => out.extend(refc_entry(at)),
+            // `[Header, Original, ByteOffset, ByteSize]`.
+            HDR_SUB_BIN => {
+                if let (Some(&orig), Some(len)) = (words.get(at + 1), words.get(at + 3))
+                    && len.0 > ONHEAP_BIN_LIMIT
+                    && detached(orig)
+                {
+                    out.extend(refc_entry(orig.ptr_index()));
+                }
+            }
+            _ => {
+                if let Some(layout) = decode_layout_ext(hdr.0) {
+                    for off in (layout.traced_start..layout.traced_end).rev() {
+                        if let Some(&child) = words.get(at + off) {
+                            stack.push(child);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Self-contained compact `SPACE_DETACHED` (`0b11`) row slab accounted under `OriginAlloc<Ets>`.
 pub struct DetachedRow {
     pub words: EtsWordVec,
@@ -1459,6 +1527,9 @@ pub struct EtsTable {
     keypos_1based: usize,
     atoms: Option<Arc<AtomTable>>,
     fix_count: core::sync::atomic::AtomicUsize,
+    /// Objects deleted while the table was fixed: OTP keeps them as pseudo-deleted
+    /// until the last fixation ends, and `ets:info(T, stats)` reports them.
+    kept: core::sync::atomic::AtomicUsize,
     storage: EtsStorage,
 }
 
@@ -1510,6 +1581,7 @@ impl EtsTable {
             keypos_1based,
             atoms,
             fix_count: core::sync::atomic::AtomicUsize::new(0),
+            kept: core::sync::atomic::AtomicUsize::new(0),
             storage,
         })
     }
@@ -1522,6 +1594,9 @@ impl EtsTable {
             let _ = self
                 .fix_count
                 .try_update(AOrd::Relaxed, AOrd::Relaxed, |n| Some(n.saturating_sub(1)));
+            if self.fix_count.load(AOrd::Relaxed) == 0 {
+                self.kept.store(0, AOrd::Relaxed);
+            }
         }
     }
 
@@ -1530,14 +1605,24 @@ impl EtsTable {
         self.fix_count.load(core::sync::atomic::Ordering::Relaxed) > 0
     }
 
+    /// Records `n` objects deleted while the table is fixed.
+    #[inline]
+    pub fn note_kept(&self, n: usize) {
+        self.kept
+            .fetch_add(n, core::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Objects deleted under the current fixation.
+    #[inline]
+    pub fn kept(&self) -> usize {
+        self.kept.load(core::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// `ets:info(T, binary)`: `{Id, Size, Refc}` for every reference-counted
+    /// binary the stored objects refer to, one per reference.
     pub fn binary_infos(&self) -> Vec<(u64, usize, usize)> {
         let mut out = Vec::new();
-        let mut record_row = |row: &DetachedRow| {
-            for b in &row.shared_bins {
-                let addr = (Arc::as_ptr(b) as *const u8 as usize) as u64;
-                out.push((addr, b.len(), Arc::strong_count(b)));
-            }
-        };
+        let mut record_row = |row: &DetachedRow| row_binary_refs(row, &mut out);
         match &self.storage {
             EtsStorage::OrderedSet(store) => {
                 let guard = store.read().unwrap();

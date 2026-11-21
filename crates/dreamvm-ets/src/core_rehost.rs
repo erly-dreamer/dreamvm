@@ -221,7 +221,12 @@ impl CoreEtsTable {
     #[inline(always)]
     fn record_ets_delta<R>(&self, f: impl FnOnce() -> R) -> R {
         let before = Ets::live_bytes();
+        let fixed_len = self.table.is_fixed().then(|| self.table.len());
         let out = f();
+        if let Some(len_before) = fixed_len {
+            self.table
+                .note_kept(len_before.saturating_sub(self.table.len()));
+        }
         let after = Ets::live_bytes();
         let delta = (after as isize).wrapping_sub(before as isize);
         let _ = self.tracked_ets_bytes.try_update(
@@ -1470,14 +1475,16 @@ impl CoreEtsTable {
                 if self.table_type == TableType::OrderedSet {
                     Some(RawWord::atom(ATOM_FALSE))
                 } else {
-                    let count = self.table.len();
+                    // Chains hold the objects kept by a fixation as well.
+                    let kept = self.table.kept();
+                    let count = self.table.len() + kept;
                     let active_slots = from_u64(heap, 256);
                     let avg = heap.alloc_float(count as f64 / 256.0);
                     let real_dev = heap.alloc_float(0.0);
                     let exp_dev = heap.alloc_float(0.0);
                     let min_w = from_u64(heap, if count == 0 { 0 } else { 1 });
                     let max_w = from_u64(heap, if count == 0 { 0 } else { 1 });
-                    let kept_w = from_u64(heap, 0);
+                    let kept_w = from_u64(heap, kept as u64);
                     let locks_w = from_u64(heap, 16);
                     Some(heap.alloc_tuple(&[
                         active_slots,

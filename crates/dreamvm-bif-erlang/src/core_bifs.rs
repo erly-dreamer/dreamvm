@@ -3657,9 +3657,21 @@ fn impl_zlib_deflate_end_nif_1<'call>(
             if !matches!(&*st, CoreZlibMode::Deflate { .. }) {
                 return Err(CompatExceptionSpec::ErrorName("not_initialized"));
             }
-            *st = CoreZlibMode::Uninit;
+            let CoreZlibMode::Deflate { enc, .. } =
+                std::mem::replace(&mut *st, CoreZlibMode::Uninit)
+            else {
+                unreachable!("checked above");
+            };
             r.queue.lock().unwrap_or_else(|e| e.into_inner()).clear();
-            Ok(())
+            // zlib's `deflateEnd` reports a stream freed before it finished as
+            // `Z_DATA_ERROR`, which `zlib_nif.c` raises as `data_error`.
+            match enc.end() {
+                DeflateStepStatus::DataError => Err(CompatExceptionSpec::ErrorName("data_error")),
+                DeflateStepStatus::StreamError => {
+                    Err(CompatExceptionSpec::ErrorName("stream_error"))
+                }
+                _ => Ok(()),
+            }
         })
     }) else {
         return call.raise(CompatExceptionSpec::Badarg);
