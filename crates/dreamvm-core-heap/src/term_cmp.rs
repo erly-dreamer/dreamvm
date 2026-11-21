@@ -140,23 +140,12 @@ pub fn map_get_general<'a, 'turn>(
             }
             Ok(None)
         }
-        HDR_HAMT_NODE => {
-            if !key.is_direct_ptr() {
-                return Ok(hamt_get(
-                    read,
-                    BrandWord::from_raw_unchecked_brand(map),
-                    BrandWord::from_raw_unchecked_brand(key),
-                )
-                .map(|bw| bw.raw()));
-            }
-            let pairs = collect_map_pairs(read, map);
-            for (k, v) in pairs {
-                if term_eq_exact(read, k, key) {
-                    return Ok(Some(v));
-                }
-            }
-            Ok(None)
-        }
+        HDR_HAMT_NODE => Ok(hamt_get(
+            read,
+            BrandWord::from_raw_unchecked_brand(map),
+            BrandWord::from_raw_unchecked_brand(key),
+        )
+        .map(|bw| bw.raw())),
         _ => Err(HeapErr::BadMap),
     }
 }

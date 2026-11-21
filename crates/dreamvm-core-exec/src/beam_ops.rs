@@ -4787,8 +4787,9 @@ pub fn exec_put_map(
         .unwrap_or(false);
     let updates_all_imm = updates.iter().all(|(k, _)| !k.is_direct_ptr());
 
-    // Fast path 1: `HAMT` with immediate keys -> `O(log_32 N)` persistent path-copying!
-    if is_hamt && updates_all_imm {
+    // Fast path 1: a `HAMT` places any key by its hash -> `O(log_16 N)` persistent
+    // path-copying, compound keys included.
+    if is_hamt {
         if is_exact {
             let missing = env
                 .heap

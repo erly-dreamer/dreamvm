@@ -51,13 +51,19 @@ pub fn hamt_get<'a, 'turn>(
             .space_slice(entry.0)
             .get((entry.0 >> 5) as usize..)?
             .get(..2)?;
-        return if pair[0] == key.raw() {
+        return if hamt_keys_eq(read, pair[0], key.raw()) {
             Some(BrandWord::from_raw_unchecked_brand(pair[1]))
         } else {
             None
         };
     }
     hamt_get_deeper(read, entry, key.raw(), hash, 4).map(BrandWord::from_raw_unchecked_brand)
+}
+
+/// Exact key equality: identity for two immediates, `=:=` once either is boxed.
+#[inline(always)]
+fn hamt_keys_eq(read: &TurnRead<'_, '_>, a: RawWord, b: RawWord) -> bool {
+    a == b || (((a.0 | b.0) & 0b110) != 0 && crate::term_cmp::term_eq_exact(read, a, b))
 }
 
 #[inline(never)]
@@ -88,7 +94,7 @@ fn hamt_get_deeper(
                     .space_slice(leaf.0)
                     .get((leaf.0 >> 5) as usize..)?
                     .get(..2)?;
-                if kv[0] == target_key {
+                if hamt_keys_eq(read, kv[0], target_key) {
                     return Some(kv[1]);
                 }
             }
@@ -106,7 +112,7 @@ fn hamt_get_deeper(
                 .space_slice(entry.0)
                 .get((entry.0 >> 5) as usize..)?
                 .get(..2)?;
-            return if kv[0] == target_key {
+            return if hamt_keys_eq(read, kv[0], target_key) {
                 Some(kv[1])
             } else {
                 None
