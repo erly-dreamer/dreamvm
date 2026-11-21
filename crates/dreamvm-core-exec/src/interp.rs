@@ -23,6 +23,7 @@ use dreamvm_core_code::{
 };
 use dreamvm_core_heap::flatmap::map_get_atom;
 use dreamvm_core_heap::region::{S_RESERVED, next_vheap_size};
+use dreamvm_core_heap::term_size::{TermWords, otp_term_words};
 use dreamvm_core_actor::MaxHeapReached;
 use dreamvm_core_heap::{MaxHeapSize, OriginAlloc, OverflowScratch, Processes, RegionOwner};
 use dreamvm_core_word::{
@@ -2041,6 +2042,13 @@ fn gc_turn_roots_impl(
         .as_ref()
         .map_or(MaxHeapSize::DEFAULT, |cold| cold.max_heap);
     let check_max_heap = max_heap.size != 0 && !shrink_to_live;
+    // An off-heap queue's messages stay outside the young usage OTP charges
+    // (`young_gen_usage`, erl_gc.c), though DREAM keeps them in fragments.
+    let max_heap_usage = if check_max_heap {
+        usage.saturating_sub(off_heap_queue_words(env))
+    } else {
+        usage
+    };
 
     let mut minor_fallback = false;
     if !full_requested {
@@ -2048,7 +2056,7 @@ fn gc_turn_roots_impl(
             crate::trace_ops::record_gc_trace(env, &gc_tracers, "gc_minor_start", min_free_after);
         }
         if check_max_heap {
-            let reached = minor_max_heap_reach(env.heap, usage, min_free_after, min_heap);
+            let reached = minor_max_heap_reach(env.heap, max_heap_usage, min_free_after, min_heap);
             if refuse_at_max_heap(env, &gc_tracers, max_heap, reached, min_free_after) {
                 return;
             }
@@ -2071,7 +2079,7 @@ fn gc_turn_roots_impl(
             let heap = &*env.heap;
             // The live data, the unused old heap, the stack and unused young heap,
             // and the new block (`major_collection`).
-            let total = usage
+            let total = max_heap_usage
                 + heap.old_top
                 + (heap.old.len() - heap.old_top)
                 + (heap.heap_block_words() - heap.heap_top_words())
@@ -2228,6 +2236,27 @@ fn minor_max_heap_reach(
         new_heap_words,
         new_old_heap_words,
     }
+}
+
+/// The words of the messages waiting in an off-heap message queue, none otherwise.
+fn off_heap_queue_words(env: &mut InterpTurnEnv<'_, '_>) -> usize {
+    let off_heap = env
+        .cold_suspended
+        .as_ref()
+        .is_some_and(|cold| cold.off_heap_message_queue);
+    if !off_heap {
+        return 0;
+    }
+    let mut queued = Vec::new();
+    env.mailbox.push_live_roots(*env.msg_head, &mut queued);
+    env.heap
+        .with_heap_mut(|h| {
+            queued
+                .iter()
+                .map(|&m| otp_term_words(h, m, TermWords::Flat, usize::MAX))
+                .sum()
+        })
+        .map_or(0, |(words, _)| words)
 }
 
 /// Applies `max_heap_size` to a collection about to reach `reached`
