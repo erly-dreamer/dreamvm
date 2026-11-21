@@ -649,7 +649,7 @@ fn session_destroy(
     }))
 }
 
-/// `trace_session_destroy` clears the session's settings on every process.
+/// `trace_session_destroy` clears the session's settings on every process and port.
 fn clear_session_on_all_processes(
     env: &mut InterpTurnEnv<'_, '_>,
     kctx: &mut KernelTurnCtx<'_>,
@@ -678,6 +678,9 @@ fn clear_session_on_all_processes(
                 explicit_tracer: None,
             });
         }
+    }
+    if let Some(subs) = kctx.dir.subsystems() {
+        subs.clear_port_session_tracing(weak_id);
     }
 }
 

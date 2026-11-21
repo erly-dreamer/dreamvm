@@ -186,6 +186,19 @@ pub fn emit_proc_trace_event(
     }
 }
 
+/// Queues the trace messages a port reported during the running process's call
+/// into it, after the trace events the call itself queued.
+pub fn push_port_traces(
+    kctx: &mut KernelTurnCtx<'_>,
+    traces: Vec<dreamvm_core_actor::port_trace::PortTrace>,
+) {
+    kctx.events
+        .extend(traces.into_iter().map(|t| KernelTurnEvent::TraceDeliver {
+            tracer: t.tracer,
+            payload: t.payload,
+        }));
+}
+
 /// Runs `gc_fn(env)`, an explicit collection, and queues the GC trace events it
 /// recorded with this turn's other events.
 pub fn run_gc_with_trace(
@@ -1507,7 +1520,9 @@ fn eval_erlang_trace(
         ));
     };
 
+    // `mask` holds a process's flags; `otp_mask` OTP's own bits, which ports keep.
     let mut mask: u32 = 0;
+    let mut otp_mask: u32 = 0;
     let mut explicit_tracer: Option<RawWord> = None;
     for item in flag_items {
         if let Some(a_id) = item.as_atom() {
@@ -1520,7 +1535,7 @@ fn eval_erlang_trace(
                     RawWord::atom(ATOM_BADARG),
                 ));
             };
-            if flags::flag_from_atom(name.as_str()).is_none() {
+            let Some(bit) = flags::flag_from_atom(name.as_str()) else {
                 return Err(raise_beam_error(
                     env,
                     pc,
@@ -1528,7 +1543,8 @@ fn eval_erlang_trace(
                     ATOM_ERROR,
                     RawWord::atom(ATOM_BADARG),
                 ));
-            }
+            };
+            otp_mask |= bit;
             match name.as_str() {
                 "call" => mask |= actor_trace_flags::TF_CALL,
                 "arity" => mask |= actor_trace_flags::TF_ARITY,
@@ -1654,6 +1670,36 @@ fn eval_erlang_trace(
         }
     };
 
+    // `start_trace` on a port; `trace()` turned on defaults to the caller as tracer.
+    let port_tracer = explicit_tracer.unwrap_or(env.self_pid);
+    let set_port_trace = |kctx: &mut KernelTurnCtx<'_>, port| {
+        kctx.dir
+            .subsystems()
+            .and_then(|s| s.set_port_tracing(port, session, how, otp_mask, port_tracer))
+    };
+
+    if target_w.as_port().is_some() {
+        return match set_port_trace(kctx, target_w) {
+            Some(Ok(())) => Ok(RawWord::small(1)),
+            Some(Err(dreamvm_core_actor::port_trace::AlreadyTraced)) => {
+                crate::beam_ops::report_emulator_log(
+                    env,
+                    kctx,
+                    crate::beam_ops::EmulatorLogLevel::Error,
+                    "** can only have one tracer per process\n",
+                );
+                Err(raise_beam_error(env, pc, reds, ATOM_ERROR, RawWord::atom(ATOM_BADARG)))
+            }
+            None => Err(raise_beam_error(
+                env,
+                pc,
+                reds,
+                ATOM_ERROR,
+                RawWord::atom(ATOM_BADARG),
+            )),
+        };
+    }
+
     if target_w.as_pid().is_some() {
         if target_w != env.self_pid && !kctx.dir.is_alive(target_w) {
             return Ok(RawWord::small(0));
@@ -1663,17 +1709,69 @@ fn eval_erlang_trace(
     }
 
     if let Some(spec_name) = target_w.as_atom().and_then(|id| atoms.resolve(id)) {
-        match spec_name.as_str() {
-            "new" | "new_processes" | "new_ports" | "ports" => return Ok(RawWord::small(0)),
-            "processes" | "existing" | "existing_processes" | "all" => {
-                let pids = kctx.dir.all_live_pids();
-                for &pid in &pids {
-                    set_trace(env, kctx, pid);
-                }
-                return Ok(RawWord::small(pids.len() as i64));
-            }
-            _ => {}
+        let spec = spec_name.as_str();
+        // Which tracees a spec reaches (`trace()` in erl_bif_trace.c): processes for
+        // process flags, ports for port flags, and both for modifier flags alone
+        // unless the spec names one kind.
+        let names_ports = matches!(spec, "ports" | "existing_ports" | "new_ports");
+        let names_procs = matches!(spec, "processes" | "existing_processes" | "new_processes");
+        let has_modifiers = otp_mask & flags::TRACEE_MODIFIER_FLAGS != 0;
+        let mut procs =
+            otp_mask & (flags::PROCESS_TRACEE_FLAGS & !flags::TRACEE_MODIFIER_FLAGS) != 0
+                && !names_ports;
+        let mut ports =
+            otp_mask & (flags::PORT_TRACEE_FLAGS & !flags::TRACEE_MODIFIER_FLAGS) != 0
+                && !names_procs;
+        if has_modifiers {
+            procs |= !names_ports;
+            ports |= !names_procs;
         }
+        let existing = matches!(
+            spec,
+            "all" | "existing" | "processes" | "existing_processes" | "ports" | "existing_ports"
+        );
+        let new = matches!(
+            spec,
+            "all" | "new" | "processes" | "new_processes" | "ports" | "new_ports"
+        );
+        if !existing && !new {
+            return Err(raise_beam_error(
+                env,
+                pc,
+                reds,
+                ATOM_ERROR,
+                RawWord::atom(ATOM_BADARG),
+            ));
+        }
+        let mut matches = 0i64;
+        if existing && procs {
+            let pids = kctx.dir.all_live_pids();
+            for &pid in &pids {
+                set_trace(env, kctx, pid);
+            }
+            matches += pids.len() as i64;
+        }
+        if existing && ports {
+            let live = kctx.dir.subsystems().map_or_else(Vec::new, |s| s.live_ports());
+            for port in live {
+                if let Some(Ok(())) = set_port_trace(kctx, port) {
+                    matches += 1;
+                }
+            }
+        }
+        if new && otp_mask & flags::PORT_TRACEE_FLAGS != 0 && !names_procs {
+            kctx.dir
+                .trace_registry
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .change_new_ports(
+                session,
+                how,
+                otp_mask & flags::PORT_TRACEE_FLAGS,
+                port_tracer,
+            );
+        }
+        return Ok(RawWord::small(matches));
     }
 
     Err(raise_beam_error(
@@ -2149,6 +2247,49 @@ fn eval_trace_info(
             RawWord::atom(ATOM_BADARG),
         ));
     };
+
+    // A port, or the tracing new ports start with (`trace_info_pid`).
+    let port_entry = if subj.as_port().is_some() {
+        let Some(tracers) = kctx.dir.subsystems().and_then(|s| s.port_tracing(subj)) else {
+            return Ok(RawWord::atom(ATOM_UNDEFINED));
+        };
+        Some(tracers.into_iter().find(|t| t.session.is_none()))
+    } else if subj.as_atom().and_then(|a| atoms.resolve(a)).as_deref() == Some("new_ports") {
+        Some(
+            kctx.dir
+                .trace_registry
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .new_ports_of(None),
+        )
+    } else {
+        None
+    };
+    if let Some(entry) = port_entry {
+        // A tracer that has exited traces nothing (`erts_is_tracer_ref_proc_enabled`).
+        let entry = entry.filter(|t| kctx.dir.is_alive(t.tracer));
+        let value = match item_name.as_str() {
+            "flags" => {
+                // `build_trace_flags_term` conses the flags in its own order.
+                let mut list = RawWord::nil();
+                for name in flags::flag_atoms(entry.map_or(0, |t| t.flags)) {
+                    list = alloc_cons_gc(env, RawWord::atom(atoms.intern(name)), list);
+                }
+                list
+            }
+            "tracer" => entry.map_or(RawWord::nil(), |t| t.tracer),
+            _ => {
+                return Err(raise_beam_error(
+                    env,
+                    pc,
+                    reds,
+                    ATOM_ERROR,
+                    RawWord::atom(ATOM_BADARG),
+                ));
+            }
+        };
+        return Ok(alloc_tuple_gc(env, &[item, value]));
+    }
 
     if subj.as_pid().is_some() {
         if subj != env.self_pid && !kctx.dir.is_alive(subj) {

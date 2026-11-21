@@ -30,6 +30,7 @@ use dreamvm_core_word::{
 };
 
 use crate::Actor;
+use crate::port_trace::{self, PortTraceEvent, PortTracer};
 use crate::kernel::{
     DetachedTerm, PidSlotDirectory, ProcBinVec, ProcessSlab, SignalEnvelope,
     flush_monitor_down_from_mailbox, read_local_ref_id,
@@ -56,7 +57,7 @@ const GEN_MASK: u16 = 0x3FFF;
 const SCHED_MASK: u16 = 0x3FF;
 
 #[inline(always)]
-fn lock_mutex<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock_mutex<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     match m.lock() {
         Ok(g) => g,
         Err(poisoned) => poisoned.into_inner(),
@@ -183,7 +184,8 @@ pub enum PortCmdResult {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
 pub struct PortProbeResult {
-    /// `0` when absent/stale, otherwise `(1 << 63) | ((busy as u64) << 62) | ((sched_home as u64) << 48) | (pending_bytes as u64 & 0xFFFF_FFFF)`.
+    /// `0` when absent/stale, otherwise `(1 << 63) | ((busy as u64) << 62) | ((sched_home as u64) << 52)
+    /// | (generation << 38) | ((traced as u64) << 32) | (pending_bytes as u64 & 0xFFFF_FFFF)`.
     pub packed_meta: u64,
     pub connected_owner: u64,
 }
@@ -209,6 +211,12 @@ impl PortProbeResult {
     #[inline(always)]
     pub const fn pending_bytes(self) -> usize {
         (self.packed_meta & 0xFFFF_FFFF) as usize
+    }
+
+    /// Whether some trace session traces the port.
+    #[inline(always)]
+    pub const fn is_traced(self) -> bool {
+        ((self.packed_meta >> 32) & 1) != 0
     }
 }
 
@@ -587,10 +595,16 @@ pub trait IoTrapHost: Send + Sync {
     fn deliver_port_unlink(&self, linked_pid: RawWord, port_word: RawWord);
     fn deliver_port_status(&self, target_pid: RawWord, port_word: RawWord, status_atom: u32);
     fn resume_busy_waiter(&self, waiter_pid: RawWord, port_word: RawWord);
+    /// Sends a traced port's event to its tracers.
+    fn deliver_port_trace(&self, event: PortTraceEvent);
+    /// The tracing a new port starts with (`trace(new_ports, ...)`).
+    fn new_port_tracers(&self) -> Vec<PortTracer> {
+        Vec::new()
+    }
 }
 
 #[inline]
-fn build_bytes_into_slab(
+pub(crate) fn build_bytes_into_slab(
     bytes: &[u8],
     words: &mut Vec<RawWord, OriginAlloc<Processes>>,
     shared_bins: &mut ProcBinVec,
@@ -631,6 +645,7 @@ pub struct PortAtomIds {
     pub normal: u32,
     pub closed: u32,
     pub connected: u32,
+    pub trace_ts: u32,
 }
 
 /// Production [`IoTrapHost`] wired directly onto [`PidSlotDirectory`] (`SchedulerDoorbell`).
@@ -891,6 +906,28 @@ impl IoTrapHost for DirectoryIoTrapHost {
             self.wake_home(sched_home);
         }
     }
+
+    fn new_port_tracers(&self) -> Vec<PortTracer> {
+        let registry = lock_mutex(&self.dir.trace_registry);
+        registry
+            .new_ports
+            .iter()
+            .filter(|t| self.dir.is_alive(t.tracer))
+            .copied()
+            .collect()
+    }
+
+    fn deliver_port_trace(&self, event: PortTraceEvent) {
+        for trace in event.messages(&self.dir, self.atoms.trace_ts) {
+            let _ = self.dir.send_signal(
+                trace.tracer,
+                SignalEnvelope::Message {
+                    from: event.port,
+                    payload: trace.payload,
+                },
+            );
+        }
+    }
 }
 
 /// One notification a closing port owes a process.
@@ -911,6 +948,7 @@ pub enum PortNotice {
         waiter_pid: RawWord,
         port_word: RawWord,
     },
+    Trace(PortTraceEvent),
 }
 
 /// An [`IoTrapHost`] that holds back the notices a closing port sends its links, monitors
@@ -958,6 +996,7 @@ pub fn deliver_port_notices(host: &dyn IoTrapHost, notices: Vec<PortNotice>) {
                 waiter_pid,
                 port_word,
             } => host.resume_busy_waiter(waiter_pid, port_word),
+            PortNotice::Trace(event) => host.deliver_port_trace(event),
         }
     }
 }
@@ -1050,6 +1089,12 @@ impl IoTrapHost for DeferredIoTrapHost<'_> {
             port_word,
         });
     }
+    fn deliver_port_trace(&self, event: PortTraceEvent) {
+        lock_mutex(&self.notices).push(PortNotice::Trace(event));
+    }
+    fn new_port_tracers(&self) -> Vec<PortTracer> {
+        self.inner.new_port_tracers()
+    }
 }
 
 /// Recorded event emitted onto a [`LocalIoTrapHost`] for deterministic unit & probe testing.
@@ -1091,6 +1136,10 @@ pub enum LocalPortEvent {
         target_pid: RawWord,
         port_word: RawWord,
         status_atom: u32,
+    },
+    PortTrace {
+        port_word: RawWord,
+        what: u32,
     },
     BusyResume {
         waiter_pid: RawWord,
@@ -1272,6 +1321,74 @@ impl IoTrapHost for LocalIoTrapHost {
             self.wake_home(sched_home);
         }
     }
+
+    fn deliver_port_trace(&self, event: PortTraceEvent) {
+        lock_mutex(&self.events).push(LocalPortEvent::PortTrace {
+            port_word: event.port,
+            what: event.what,
+        });
+    }
+}
+
+/// Reports `{trace, Port, What, Args...}` to the sessions among `tracers` that trace `flag`.
+fn trace(
+    host: &dyn IoTrapHost,
+    port: RawWord,
+    tracers: &[PortTracer],
+    flag: u32,
+    what: u32,
+    args: impl FnOnce() -> Vec<DetachedTerm>,
+) {
+    if let Some(event) = PortTraceEvent::new(port, tracers, flag, what, args) {
+        host.deliver_port_trace(event);
+    }
+}
+
+/// `trace_port_receive`: `{trace, Port, 'receive', {Caller, Request}}`.
+fn trace_receive(
+    host: &dyn IoTrapHost,
+    port: RawWord,
+    tracers: &[PortTracer],
+    caller: RawWord,
+    request: impl FnOnce() -> DetachedTerm,
+) {
+    trace(host, port, tracers, port_trace::flags::RECEIVE, port_trace::ATOM_RECEIVE, || {
+        vec![port_trace::tuple_term(&[port_trace::word(caller), request()])]
+    });
+}
+
+/// `trace_port_send`: `{trace, Port, send, Msg, To}`.
+fn trace_send(
+    host: &dyn IoTrapHost,
+    port: RawWord,
+    tracers: &[PortTracer],
+    to: RawWord,
+    msg: impl FnOnce() -> DetachedTerm,
+) {
+    trace(host, port, tracers, port_trace::flags::SEND, port_trace::ATOM_SEND, || {
+        vec![msg(), port_trace::word(to)]
+    });
+}
+
+/// `{connect, NewOwner}`, the request `port_sig_connect` reports.
+fn connect_request(new_owner: RawWord) -> DetachedTerm {
+    port_trace::tuple_term(&[
+        port_trace::word(RawWord::atom(port_trace::ATOM_CONNECT)),
+        port_trace::word(new_owner),
+    ])
+}
+
+/// Delivers inbound data to `owner` and reports the message to a `send` tracer.
+fn deliver_data(
+    host: &dyn IoTrapHost,
+    port: RawWord,
+    tracers: &[PortTracer],
+    owner: RawWord,
+    format: PortPacketFormat,
+    data: &[u8],
+) {
+    trace_send(host, port, tracers, owner, || port_trace::data_message(port, format, data));
+    host.deliver_port_data(owner, port, format, data);
 }
 
 // ============================================================================
@@ -1326,6 +1443,8 @@ struct PortSlotInner {
     emit_inet_reply: bool,
     active_write_ticket: Option<u64>,
     driver: Option<Arc<PortDriverKind>>,
+    /// The sessions tracing the port; empty while it is untraced.
+    tracers: Vec<PortTracer>,
 }
 
 struct PortSlot {
@@ -1366,6 +1485,7 @@ impl PortSlot {
                 emit_inet_reply: false,
                 active_write_ticket: None,
                 driver: None,
+                tracers: Vec::new(),
             }),
         }
     }
@@ -1377,6 +1497,7 @@ impl PortSlot {
                 | ((inner.busy as u64) << 62)
                 | (((inner.sched_home as u64) & 0x3FF) << 52)
                 | (((inner.generation as u64) & 0x3FFF) << 38)
+                | ((!inner.tracers.is_empty() as u64) << 32)
                 | ((inner.pending_output_bytes as u64) & 0xFFFF_FFFF)
         } else {
             0
@@ -1652,6 +1773,7 @@ impl PortTable {
             inner.emit_inet_reply = config.emit_inet_reply;
             inner.active_write_ticket = None;
             inner.driver = Some(Arc::new(driver));
+            inner.tracers = host.new_port_tracers();
             slot_arc.sync_probe(&inner);
         }
 
@@ -1689,13 +1811,14 @@ impl PortTable {
             return Err(PortError::BadArg);
         };
 
-        let (next_gen, links, monitors, waiters, driver, ticket, owner_pid, sched_home) = {
+        let (next_gen, links, monitors, waiters, driver, ticket, owner_pid, sched_home, tracers) = {
             let mut inner = lock_mutex(&slot.inner);
             let sched_home = inner.sched_home;
             if !inner.alive || inner.generation != generation {
                 return Err(PortError::BadArg);
             }
             inner.alive = false;
+            let tracers = core::mem::take(&mut inner.tracers);
             let next_gen = next_non_zero_gen(inner.generation);
             inner.generation = next_gen;
             inner.busy = false;
@@ -1711,7 +1834,7 @@ impl PortTable {
             let owner_pid = RawWord(inner.connected_owner);
             slot.sync_probe(&inner);
             (
-                next_gen, links, monitors, waiters, driver, ticket, owner_pid, sched_home,
+                next_gen, links, monitors, waiters, driver, ticket, owner_pid, sched_home, tracers,
             )
         };
 
@@ -1724,6 +1847,9 @@ impl PortTable {
             let owner_home = owner_pid.as_pid().map(|(h, _, _)| h).unwrap_or(sched_home);
             host.complete_io_trap(tid, port, owner_pid, owner_home);
         }
+        trace(host, port, &tracers, port_trace::flags::PORTS, port_trace::ATOM_CLOSED, || {
+            vec![reason.clone()]
+        });
         for linked_raw in links {
             host.deliver_port_exit_term(RawWord(linked_raw), port, reason);
         }
@@ -1753,7 +1879,7 @@ impl PortTable {
             return Err(PortError::BadArg);
         };
 
-        let (next_gen, links, monitors, waiters, driver, ticket, owner_pid, sched_home) = {
+        let (next_gen, links, monitors, waiters, driver, ticket, owner_pid, sched_home, tracers) = {
             let mut inner = lock_mutex(&slot.inner);
             let sched_home = inner.sched_home;
             if !inner.alive || inner.generation != generation {
@@ -1763,6 +1889,7 @@ impl PortTable {
                 return Err(PortError::NotOwner);
             }
             inner.alive = false;
+            let tracers = core::mem::take(&mut inner.tracers);
             let next_gen = next_non_zero_gen(inner.generation);
             inner.generation = next_gen;
             inner.busy = false;
@@ -1778,12 +1905,17 @@ impl PortTable {
             let owner_pid = RawWord(inner.connected_owner);
             slot.sync_probe(&inner);
             (
-                next_gen, links, monitors, waiters, driver, ticket, owner_pid, sched_home,
+                next_gen, links, monitors, waiters, driver, ticket, owner_pid, sched_home, tracers,
             )
         };
 
         write_rw(&self.dir).free_slots.push((local_id, next_gen));
 
+        // `Port ! {Owner, close}`: `call_deliver_port_exit` reports the request,
+        // then the port reports its close and the `closed` reply (the bare atom).
+        trace_receive(host, port, &tracers, caller_pid, || {
+            port_trace::word(RawWord::atom(port_trace::ATOM_CLOSE))
+        });
         if let Some(drv) = driver {
             drv.close();
         }
@@ -1791,6 +1923,12 @@ impl PortTable {
             let owner_home = owner_pid.as_pid().map(|(h, _, _)| h).unwrap_or(sched_home);
             host.complete_io_trap(tid, port, owner_pid, owner_home);
         }
+        trace(host, port, &tracers, port_trace::flags::PORTS, port_trace::ATOM_CLOSED, || {
+            vec![port_trace::word(RawWord::atom(atom_normal))]
+        });
+        trace_send(host, port, &tracers, caller_pid, || {
+            port_trace::word(RawWord::atom(atom_closed))
+        });
         for linked_raw in links {
             host.deliver_port_exit(RawWord(linked_raw), port, atom_normal);
         }
@@ -1822,7 +1960,7 @@ impl PortTable {
         let reason_is_normal = reason.as_atom() == Some(ATOM_NORMAL);
         let mut closed_count = 0usize;
         for slot in slots {
-            let port = {
+            let (port, closes, tracers) = {
                 let mut inner = lock_mutex(&slot.inner);
                 if !inner.alive {
                     continue;
@@ -1832,12 +1970,16 @@ impl PortTable {
                 if inner.links.len() == before_len {
                     continue;
                 }
-                if inner.connected_owner != dead_pid.0 && reason_is_normal {
-                    continue;
-                }
-                pack_local_port(inner.generation, inner.local_id)
+                let closes = inner.connected_owner == dead_pid.0 || !reason_is_normal;
+                let port = pack_local_port(inner.generation, inner.local_id);
+                (port, closes, inner.tracers.clone())
             };
-            if self.close_port_with_reason(port, reason, host).is_ok() {
+            // `call_deliver_port_exit` reports the broken link's exit as a close request,
+            // whether or not it closes the port.
+            trace_receive(host, port, &tracers, dead_pid, || {
+                port_trace::word(RawWord::atom(port_trace::ATOM_CLOSE))
+            });
+            if closes && self.close_port_with_reason(port, reason, host).is_ok() {
                 closed_count = closed_count.saturating_add(1);
             }
         }
@@ -2217,7 +2359,7 @@ impl PortTable {
             return Err(PortError::BadArg);
         };
 
-        let (newly_linked, staged_packets, format, had_active) = {
+        let (newly_linked, staged_packets, format, had_active, tracers) = {
             let mut inner = lock_mutex(&slot.inner);
             if !inner.alive || inner.generation != generation {
                 return Err(PortError::BadArg);
@@ -2235,15 +2377,27 @@ impl PortTable {
             let (staged_packets, format, had_active) =
                 Self::collect_active_inbound_locked(&mut inner);
             slot.sync_probe(&inner);
-            (newly_linked, staged_packets, format, had_active)
+            (newly_linked, staged_packets, format, had_active, inner.tracers.clone())
         };
 
         if newly_linked {
             host.deliver_port_link(new_owner_pid, port);
+            trace(host, port, &tracers, port_trace::flags::PORTS, port_trace::ATOM_GETTING_LINKED, || {
+                vec![port_trace::word(new_owner_pid)]
+            });
         }
+        // `port_sig_connect` reports the request and, for the BIF, the
+        // `{Port, connected}` reply it does not send.
+        trace_receive(host, port, &tracers, caller_pid, || connect_request(new_owner_pid));
+        trace_send(host, port, &tracers, caller_pid, || {
+            port_trace::tuple_term(&[
+                port_trace::word(port),
+                port_trace::word(RawWord::atom(port_trace::ATOM_CONNECTED)),
+            ])
+        });
         let delivered = staged_packets.len();
         for pkt in staged_packets {
-            host.deliver_port_data(new_owner_pid, port, format, &pkt);
+            deliver_data(host, port, &tracers, new_owner_pid, format, &pkt);
         }
         if delivered == 0 && !newly_linked && had_active {
             host.wake_home(new_owner_home);
@@ -2272,7 +2426,7 @@ impl PortTable {
             return Err(PortError::BadArg);
         };
 
-        let (staged_packets, format, had_active) = {
+        let (staged_packets, format, had_active, tracers) = {
             let mut inner = lock_mutex(&slot.inner);
             if !inner.alive || inner.generation != generation {
                 return Err(PortError::BadArg);
@@ -2281,15 +2435,22 @@ impl PortTable {
                 return Err(PortError::NotOwner);
             }
             inner.connected_owner = new_owner_pid.0;
-            let res = Self::collect_active_inbound_locked(&mut inner);
+            let (staged, format, had_active) = Self::collect_active_inbound_locked(&mut inner);
             slot.sync_probe(&inner);
-            res
+            (staged, format, had_active, inner.tracers.clone())
         };
 
+        trace_receive(host, port, &tracers, caller_pid, || connect_request(new_owner_pid));
+        trace_send(host, port, &tracers, caller_pid, || {
+            port_trace::tuple_term(&[
+                port_trace::word(port),
+                port_trace::word(RawWord::atom(atom_connected)),
+            ])
+        });
         host.deliver_port_status(caller_pid, port, atom_connected);
         let delivered = staged_packets.len();
         for pkt in staged_packets {
-            host.deliver_port_data(new_owner_pid, port, format, &pkt);
+            deliver_data(host, port, &tracers, new_owner_pid, format, &pkt);
         }
         if delivered == 0 && had_active {
             host.wake_home(new_owner_home);
@@ -2313,7 +2474,7 @@ impl PortTable {
             return Err(PortError::BadArg);
         };
 
-        let (owner_pid, owner_home, had_buffered, staged_packets, format) = {
+        let (owner_pid, owner_home, had_buffered, staged_packets, format, tracers) = {
             let mut inner = lock_mutex(&slot.inner);
             let sched_home = inner.sched_home;
             if !inner.alive || inner.generation != generation {
@@ -2328,12 +2489,13 @@ impl PortTable {
             let owner_home = owner_pid.as_pid().map(|(h, _, _)| h).unwrap_or(sched_home);
             let (staged_packets, format, _) = Self::collect_active_inbound_locked(&mut inner);
             slot.sync_probe(&inner);
-            (owner_pid, owner_home, had_buffered, staged_packets, format)
+            let tracers = inner.tracers.clone();
+            (owner_pid, owner_home, had_buffered, staged_packets, format, tracers)
         };
 
         let delivered = staged_packets.len();
         for pkt in staged_packets {
-            host.deliver_port_data(owner_pid, port, format, &pkt);
+            deliver_data(host, port, &tracers, owner_pid, format, &pkt);
         }
         if delivered == 0 && had_buffered && mode != ActiveMode::Passive {
             host.wake_home(owner_home);
@@ -2357,7 +2519,7 @@ impl PortTable {
             return Err(PortError::BadArg);
         };
 
-        let (owner_pid, format, prior_packets, send_direct) = {
+        let (owner_pid, format, prior_packets, send_direct, tracers) = {
             let mut inner = lock_mutex(&slot.inner);
             if !inner.alive || inner.generation != generation {
                 return Err(PortError::BadArg);
@@ -2381,23 +2543,23 @@ impl PortTable {
                 ActiveMode::True => {
                     let (staged, _, _) = Self::collect_active_inbound_locked(&mut inner);
                     slot.sync_probe(&inner);
-                    (owner_pid, format, staged, true)
+                    (owner_pid, format, staged, true, inner.tracers.clone())
                 }
                 ActiveMode::Once | ActiveMode::Count(_) => {
                     inner.inbound_bytes = inner.inbound_bytes.saturating_add(data.len());
                     inner.inbound_queue.push_back(data.to_vec());
                     let (staged, _, _) = Self::collect_active_inbound_locked(&mut inner);
                     slot.sync_probe(&inner);
-                    (owner_pid, format, staged, false)
+                    (owner_pid, format, staged, false, inner.tracers.clone())
                 }
             }
         };
 
         for pkt in prior_packets {
-            host.deliver_port_data(owner_pid, port, format, &pkt);
+            deliver_data(host, port, &tracers, owner_pid, format, &pkt);
         }
         if send_direct {
-            host.deliver_port_data(owner_pid, port, format, data);
+            deliver_data(host, port, &tracers, owner_pid, format, data);
         }
         Ok(())
     }
@@ -2494,16 +2656,23 @@ impl PortTable {
         let Some(slot) = self.slot_arc(local_id) else {
             return Err(PortError::NoProc);
         };
-        {
+        let tracers = {
             let mut inner = lock_mutex(&slot.inner);
             if !inner.alive || inner.generation != generation {
                 return Err(PortError::NoProc);
             }
-            if !inner.links.contains(&pid.0) {
+            if inner.links.contains(&pid.0) {
+                Vec::new()
+            } else {
                 inner.links.push(pid.0);
+                inner.tracers.clone()
             }
-        }
+        };
         host.deliver_port_link(pid, port);
+        // `port_link`: only a new link is reported.
+        trace(host, port, &tracers, port_trace::flags::PORTS, port_trace::ATOM_GETTING_LINKED, || {
+            vec![port_trace::word(pid)]
+        });
         Ok(())
     }
 
@@ -2520,13 +2689,22 @@ impl PortTable {
         if pid.as_pid().is_none() {
             return Err(PortError::BadArg);
         }
+        let mut tracers = Vec::new();
         if let Some(slot) = self.slot_arc(local_id) {
             let mut inner = lock_mutex(&slot.inner);
             if inner.alive && inner.generation == generation {
+                let before = inner.links.len();
                 inner.links.retain(|&p| p != pid.0);
+                if inner.links.len() != before {
+                    tracers = inner.tracers.clone();
+                }
             }
         }
         host.deliver_port_unlink(pid, port);
+        // `port_unlink`: only a removed link is reported.
+        trace(host, port, &tracers, port_trace::flags::PORTS, port_trace::ATOM_GETTING_UNLINKED, || {
+            vec![port_trace::word(pid)]
+        });
         Ok(())
     }
 
@@ -2612,6 +2790,114 @@ impl PortTable {
             false
         };
         Ok(removed || flushed)
+    }
+
+    /// `erlang:trace(Port, How, Flags)` for one session; `None` for a closed port.
+    pub fn set_tracing(
+        &self,
+        port: RawWord,
+        session: Option<i64>,
+        on: bool,
+        mask: u32,
+        tracer: RawWord,
+        tracer_alive: impl Fn(RawWord) -> bool,
+    ) -> Option<Result<(), port_trace::AlreadyTraced>> {
+        let (generation, local_id) = unpack_local_port(port)?;
+        let slot = self.slot_arc(local_id)?;
+        let mut inner = lock_mutex(&slot.inner);
+        if !inner.alive || inner.generation != generation {
+            return None;
+        }
+        let res = port_trace::set_tracing(&mut inner.tracers, session, on, mask, tracer, tracer_alive);
+        slot.sync_probe(&inner);
+        Some(res)
+    }
+
+    /// The sessions tracing a live port.
+    pub fn tracing(&self, port: RawWord) -> Option<Vec<PortTracer>> {
+        let (generation, local_id) = unpack_local_port(port)?;
+        let slot = self.slot_arc(local_id)?;
+        let inner = lock_mutex(&slot.inner);
+        (inner.alive && inner.generation == generation).then(|| inner.tracers.clone())
+    }
+
+    /// Stops a destroyed session's tracing of every port.
+    pub fn clear_session_tracing(&self, session: i64) {
+        let slots = read_rw(&self.dir).slots.clone();
+        for slot in slots {
+            let mut inner = lock_mutex(&slot.inner);
+            if inner.tracers.iter().any(|t| t.session == Some(session)) {
+                inner.tracers.retain(|t| t.session != Some(session));
+                slot.sync_probe(&inner);
+            }
+        }
+    }
+
+    /// An exit signal from `from` (`erlang:exit(Port, Reason)`), which
+    /// `call_deliver_port_exit` reports to a `'receive'` tracer as a close request.
+    pub fn exit_port(
+        &self,
+        port: RawWord,
+        from: RawWord,
+        reason: &DetachedTerm,
+        host: &dyn IoTrapHost,
+    ) -> Result<(), PortError> {
+        self.trace_receive(
+            port,
+            from,
+            || port_trace::word(RawWord::atom(port_trace::ATOM_CLOSE)),
+            host,
+        );
+        self.close_port_with_reason(port, reason, host)
+    }
+
+    /// `trace_port_receive` for a request the port host handles before the table sees it.
+    pub fn trace_receive(
+        &self,
+        port: RawWord,
+        caller: RawWord,
+        request: impl FnOnce() -> DetachedTerm,
+        host: &dyn IoTrapHost,
+    ) {
+        if !self.lookup_probe(port).is_traced() {
+            return;
+        }
+        if let Some(tracers) = self.tracing(port) {
+            trace_receive(host, port, &tracers, caller, request);
+        }
+    }
+
+    /// `trace_port_send` for a message the port host sends.
+    pub fn trace_send(
+        &self,
+        port: RawWord,
+        to: RawWord,
+        msg: impl FnOnce() -> DetachedTerm,
+        host: &dyn IoTrapHost,
+    ) {
+        if !self.lookup_probe(port).is_traced() {
+            return;
+        }
+        if let Some(tracers) = self.tracing(port) {
+            trace_send(host, port, &tracers, to, msg);
+        }
+    }
+
+    /// Reports an event of a traced port that the port host, not the table, emits.
+    pub fn trace_event(
+        &self,
+        port: RawWord,
+        flag: u32,
+        what: u32,
+        args: impl FnOnce() -> Vec<DetachedTerm>,
+        host: &dyn IoTrapHost,
+    ) {
+        if !self.lookup_probe(port).is_traced() {
+            return;
+        }
+        if let Some(tracers) = self.tracing(port) {
+            trace(host, port, &tracers, flag, what, args);
+        }
     }
 
     pub fn port_info(&self, port: RawWord) -> Option<PortInfo> {

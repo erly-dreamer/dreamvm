@@ -182,6 +182,7 @@ fn send_to_port(
         )
     });
     if let Some(Ok(bytes)) = encoded {
-        let _ = subs.port_command(port, env.self_pid, &bytes, 0);
+        // A tracer port's own trace events would trace the tracing itself.
+        let _ = subs.port_command(port, env.self_pid, &bytes, 0, &mut Vec::new());
     }
 }

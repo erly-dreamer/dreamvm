@@ -18,6 +18,12 @@
 //!   delivered. Owner: the trace operations in `dreamvm-core-exec`.
 //!
 //! Remove the `ignore` when both are fixed.
+//!
+//! `port_trace_events_match_pinned_otp` traces a `/bin/cat` port instead, so it
+//! runs without `tcp_inet`: every `ports`, `send` and `'receive'` event of a
+//! traced port (link, unlink, command, data, connect, close, exit), `new_ports`
+//! inheritance, `trace_info/2` on a port and `new_ports`, a dead port, and a
+//! second tracer, in OTP's order (`erl_trace.c` `trace_port*`, `io.c`).
 
 mod support;
 
@@ -97,6 +103,141 @@ fn port_tracer_lifecycle_matches_pinned_otp() {
         &code_dir,
         &[],
         "dream_port_trace_probe:main().",
+        &[],
+        12,
+    );
+}
+
+const EVENTS_SRC: &str = r#"-module(dream_port_trace_events).
+-export([main/0]).
+
+line(Label, Value) -> io:format("~s -> ~0p~n", [Label, Value]).
+
+shape(Me, Port, T) when is_tuple(T) ->
+    list_to_tuple([shape(Me, Port, E) || E <- tuple_to_list(T)]);
+shape(Me, _Port, Me) -> me;
+shape(_Me, Port, Port) -> port;
+shape(_Me, _Port, X) when is_pid(X) -> pid;
+shape(_Me, _Port, X) when is_port(X) -> other_port;
+shape(_Me, _Port, X) -> X.
+
+%% Every trace message of `Port`, in arrival order, once the trace is delivered.
+events(Me, Port) ->
+    Ref = erlang:trace_delivered(all),
+    receive {trace_delivered, all, Ref} -> ok end,
+    drain(Me, Port, []).
+drain(Me, Port, Acc) ->
+    receive
+        T when element(1, T) =:= trace, element(2, T) =:= Port ->
+            drain(Me, Port, [shape(Me, Port, T) | Acc])
+    after 0 -> lists:reverse(Acc)
+    end.
+
+open() -> open_port({spawn_executable, "/bin/cat"}, [binary, use_stdio]).
+
+main() ->
+    Me = self(),
+    P = open(),
+    line("trace_one", erlang:trace(P, true, [ports, send, 'receive', {tracer, Me}])),
+    line("flags_one", erlang:trace_info(P, flags)),
+    line("tracer_one", shape(Me, P, erlang:trace_info(P, tracer))),
+    line("bad_item", try erlang:trace_info(P, session) catch C0:R0 -> {C0, R0} end),
+    true = unlink(P),
+    true = link(P),
+    true = link(P),
+    true = port_command(P, <<"abc">>),
+    receive {P, {data, <<"abc">>}} -> ok end,
+    P ! {Me, {command, <<"de">>}},
+    receive {P, {data, <<"de">>}} -> ok end,
+    true = erlang:port_connect(P, Me),
+    P ! {Me, close},
+    receive {P, closed} -> ok end,
+    line("events_one", events(Me, P)),
+    line("dead_trace", try erlang:trace(P, true, [ports]) catch C1:R1 -> {C1, R1} end),
+    line("dead_info", erlang:trace_info(P, flags)),
+
+    %% `exit(Port, Reason)` and `port_close/1`.
+    Q = open(),
+    true = unlink(Q),
+    1 = erlang:trace(Q, true, [ports, 'receive']),
+    true = exit(Q, kaboom),
+    line("events_exit", events(Me, Q)),
+    Q2 = open(),
+    1 = erlang:trace(Q2, true, [ports, 'receive', send]),
+    true = erlang:port_close(Q2),
+    line("events_close", events(Me, Q2)),
+
+    %% Linked processes exiting: a normal non-owner only reports the request;
+    %% the owner's exit closes the port.
+    Owner = spawn(fun() ->
+        O0 = open(),
+        1 = erlang:trace(O0, true, [ports, 'receive', {tracer, Me}]),
+        Me ! {port, O0},
+        receive go -> exit(owner_done) end
+    end),
+    O = receive {port, Port0} -> Port0 end,
+    Linker = spawn(fun() -> true = link(O), Me ! linked, receive go -> ok end end),
+    receive linked -> ok end,
+    LRef = monitor(process, Linker),
+    Linker ! go,
+    receive {'DOWN', LRef, _, _, _} -> ok end,
+    ORef = monitor(process, Owner),
+    Owner ! go,
+    receive {'DOWN', ORef, _, _, _} -> ok end,
+    line("events_linked_exit", events(Me, O)),
+
+    %% Switching flags off, and a second tracer while the first is alive.
+    S = open(),
+    1 = erlang:trace(S, true, [ports, send, timestamp]),
+    line("flags_ts", erlang:trace_info(S, flags)),
+    1 = erlang:trace(S, false, [send, timestamp]),
+    line("flags_off", erlang:trace_info(S, flags)),
+    Other = spawn(fun() -> receive stop -> ok end end),
+    line("second_tracer", try erlang:trace(S, true, [ports, {tracer, Other}]) catch C2:R2 -> {C2, R2} end),
+    line("tracer_kept", shape(Me, S, erlang:trace_info(S, tracer))),
+    1 = erlang:trace(S, false, [all]),
+    line("flags_cleared", erlang:trace_info(S, flags)),
+    Other ! stop,
+    true = erlang:port_close(S),
+    line("events_off", events(Me, S)),
+
+    %% `new_ports` inheritance and the `ports` spec.
+    line("new_ports", erlang:trace(new_ports, true, [ports, {tracer, Me}])),
+    line("new_ports_flags", erlang:trace_info(new_ports, flags)),
+    line("new_ports_tracer", shape(Me, none, erlang:trace_info(new_ports, tracer))),
+    N = open(),
+    line("inherited_flags", erlang:trace_info(N, flags)),
+    true = erlang:port_close(N),
+    line("events_new", events(Me, N)),
+    line("new_ports_off", erlang:trace(new_ports, false, [ports])),
+    line("new_ports_flags_off", erlang:trace_info(new_ports, flags)),
+    N2 = open(),
+    line("flags_after_off", erlang:trace_info(N2, flags)),
+    line("existing_ports", erlang:trace(existing_ports, true, [ports]) >= 1),
+    line("existing_flags", erlang:trace_info(N2, flags)),
+    line("existing_ports_off", erlang:trace(existing_ports, false, [ports]) >= 1),
+    true = erlang:port_close(N2),
+    line("events_after_off", events(Me, N2)),
+    halt(0).
+"#;
+
+#[test]
+fn port_trace_events_match_pinned_otp() {
+    let Some(otp_root) = otp_root() else {
+        return;
+    };
+    let code_dir = tempdir("port-trace-events");
+    erlc(
+        &otp_root.join("bin").join("erlc"),
+        &code_dir,
+        &[("dream_port_trace_events", EVENTS_SRC)],
+    );
+    support::assert_erl_eval_matches_otp(
+        "port trace events",
+        &otp_root,
+        &code_dir,
+        &[],
+        "dream_port_trace_events:main().",
         &[],
         12,
     );

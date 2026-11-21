@@ -122,6 +122,7 @@ pub mod homes;
 pub mod io_port_driver;
 pub mod kernel;
 pub mod observability;
+pub mod port_trace;
 pub mod substrate;
 pub mod trace_registry;
 
@@ -1212,6 +1213,38 @@ pub fn tracers_with(
             .filter(move |t| (t.flags & bit) != 0)
             .map(|t| (Some(t.session), t.flags, t.tracer)),
     )
+}
+
+/// The timestamp a `trace_ts` message carries (`timestamp`, `monotonic_timestamp`,
+/// `strict_monotonic_timestamp`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TraceTs {
+    Now,
+    Monotonic,
+    StrictMonotonic,
+}
+
+/// Builds a trace timestamp of `kind` on `owner`'s young heap. Every trace message
+/// takes the next value of the VM's one trace clock, so timestamps order the events.
+pub fn alloc_trace_ts(owner: &mut RegionOwner, dir: &PidSlotDirectory, kind: TraceTs) -> RawWord {
+    use dreamvm_core_heap::region::ensure_proc_vec_space;
+    use dreamvm_core_word::{SPACE_YOUNG, TAG_TUPLE};
+    let seq = dir.next_trace_ts_seq();
+    let elems = match kind {
+        TraceTs::Monotonic => return RawWord::small((seq * 10) as i64),
+        TraceTs::Now => vec![
+            RawWord::small(1_700),
+            RawWord::small((seq / 1_000_000) as i64),
+            RawWord::small((seq % 1_000_000) as i64),
+        ],
+        TraceTs::StrictMonotonic => vec![RawWord::small((seq * 10) as i64), RawWord::small(seq as i64)],
+    };
+    ensure_proc_vec_space(&mut owner.young, owner.young_top, 1 + elems.len());
+    let idx = owner.young_top;
+    owner.young[idx] = RawWord::tuple_header(elems.len());
+    owner.young[idx + 1..=idx + elems.len()].copy_from_slice(&elems);
+    owner.young_top = idx + 1 + elems.len();
+    RawWord::direct(TAG_TUPLE, SPACE_YOUNG, idx)
 }
 
 const FLUSHED_SMALL_CAP: usize = 16;

@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use dreamvm_core_word::RawWord;
 
 use crate::kernel::DetachedTerm;
+use crate::port_trace::PortTracer;
 
 /// `erlang:system_monitor/2` / `trace:system/3` options of one session
 /// (`struct system_monitor_session`). A limit of `0` is off.
@@ -117,6 +118,8 @@ pub struct TraceRegistry {
     pub legacy_events: EventPatterns,
     pub profile: Option<SystemProfileSpec>,
     pub sessions: Vec<TraceSession>,
+    /// The tracing each session gives a new port (`trace(new_ports, ...)`).
+    pub new_ports: Vec<PortTracer>,
     next_weak_id: i64,
 }
 
@@ -172,7 +175,36 @@ impl TraceRegistry {
         let before = self.sessions.len();
         self.sessions
             .retain(|s| !(s.name_atom == name_atom && s.weak_id == weak_id));
+        self.new_ports.retain(|t| t.session != Some(weak_id));
         self.sessions.len() != before
+    }
+
+    /// `trace(new_ports, How, Flags)` for one session (`erts_change_new_ports_tracing`).
+    /// Turning flags off also clears the default tracer, and with it every default flag.
+    pub fn change_new_ports(&mut self, session: Option<i64>, on: bool, mask: u32, tracer: RawWord) {
+        let pos = self.new_ports.iter().position(|t| t.session == session);
+        match (on, pos) {
+            (true, Some(i)) => {
+                let entry = &mut self.new_ports[i];
+                entry.flags |= mask;
+                entry.tracer = tracer;
+            }
+            (true, None) => self.new_ports.push(PortTracer {
+                session,
+                flags: mask,
+                tracer,
+            }),
+            (false, Some(i)) => {
+                self.new_ports.remove(i);
+            }
+            (false, None) => {}
+        }
+        self.new_ports.retain(|t| t.flags != 0);
+    }
+
+    /// The tracing a session gives a new port, if any.
+    pub fn new_ports_of(&self, session: Option<i64>) -> Option<PortTracer> {
+        self.new_ports.iter().find(|t| t.session == session).copied()
     }
 
     /// Every receiver of `busy_port` (or `busy_dist_port`) monitor events.

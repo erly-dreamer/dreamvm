@@ -26,6 +26,7 @@ use dreamvm_core_word::{
 };
 
 use crate::io_port_driver::{PortCmdResult, PortNotice};
+use crate::port_trace::{AlreadyTraced, PortTrace, PortTracer};
 use crate::{
     Actor, ActorSeqToken, ActorStatus, AsyncActorBody, DetachedSeqTraceToken, LocalTimerWheel,
     MonitorEntry, apply_trace_flags, gate_bits,
@@ -547,6 +548,18 @@ pub enum SignalEnvelope {
     DisplayBacktrace {
         requester: RawWord,
         tag: DetachedTerm,
+    },
+    /// `process_info/1,2` from another process (`erts_proc_sig_send_process_info_request`):
+    /// the target answers between its turns, in order after the requester's earlier
+    /// signals. `items` is the second argument (unused for arity 1).
+    ProcessInfoRequest {
+        requester: RawWord,
+        items: DetachedTerm,
+        arity: u8,
+    },
+    /// The answer to a [`Self::ProcessInfoRequest`], or `undefined` if the target exited.
+    ProcessInfoReply {
+        result: DetachedTerm,
     },
     PollHome,
 }
@@ -1500,24 +1513,35 @@ pub trait CoreSubsystemHooks: Send + Sync {
         atoms: &AtomTable,
         name_w: RawWord,
         opts_w: RawWord,
+        traces: &mut Vec<PortTrace>,
     ) -> Result<RawWord, u32> {
         Err(ATOM_BADARG)
     }
 
     /// `erlang:port_command/2,3` / `erts_internal:port_command/2,3`.
+    ///
+    /// The port operations a process calls leave the trace messages the port
+    /// reports in `traces`, which the caller delivers after its own.
     fn port_command(
         &self,
         port: RawWord,
         caller_pid: RawWord,
         data: &[u8],
         flags: u32,
+        traces: &mut Vec<PortTrace>,
     ) -> Result<PortCmdResult, u32> {
         Err(ATOM_BADARG)
     }
 
     /// `erlang:exit(Port, Reason)`: terminates `port` with `reason`, which its links and
     /// monitors observe. A closed or unknown port is ignored.
-    fn port_exit(&self, port: RawWord, reason: &DetachedTerm) -> Result<(), u32> {
+    fn port_exit(
+        &self,
+        port: RawWord,
+        caller_pid: RawWord,
+        reason: &DetachedTerm,
+        traces: &mut Vec<PortTrace>,
+    ) -> Result<(), u32> {
         Err(ATOM_BADARG)
     }
 
@@ -1528,7 +1552,13 @@ pub trait CoreSubsystemHooks: Send + Sync {
     }
 
     /// `erlang:port_close/1` (`via_msg = false`) or `Port ! {Owner, close}` (`via_msg = true`).
-    fn port_close(&self, port: RawWord, caller_pid: RawWord, via_msg: bool) -> Result<(), u32> {
+    fn port_close(
+        &self,
+        port: RawWord,
+        caller_pid: RawWord,
+        via_msg: bool,
+        traces: &mut Vec<PortTrace>,
+    ) -> Result<(), u32> {
         Err(ATOM_BADARG)
     }
 
@@ -1539,6 +1569,7 @@ pub trait CoreSubsystemHooks: Send + Sync {
         caller_pid: RawWord,
         new_owner: RawWord,
         via_msg: bool,
+        traces: &mut Vec<PortTrace>,
     ) -> Result<(), u32> {
         Err(ATOM_BADARG)
     }
@@ -1597,14 +1628,45 @@ pub trait CoreSubsystemHooks: Send + Sync {
     }
 
     /// `erlang:link(Port)`.
-    fn link_port(&self, port: RawWord, pid: RawWord) -> Result<(), u32> {
+    fn link_port(
+        &self,
+        port: RawWord,
+        pid: RawWord,
+        traces: &mut Vec<PortTrace>,
+    ) -> Result<(), u32> {
         Err(ATOM_BADARG)
     }
 
     /// `erlang:unlink(Port)`.
-    fn unlink_port(&self, port: RawWord, pid: RawWord) -> Result<(), u32> {
+    fn unlink_port(
+        &self,
+        port: RawWord,
+        pid: RawWord,
+        traces: &mut Vec<PortTrace>,
+    ) -> Result<(), u32> {
         Err(ATOM_BADARG)
     }
+
+    /// `erlang:trace(Port, How, Flags)` for one session (`None` is the legacy
+    /// one); `None` for a closed port.
+    fn set_port_tracing(
+        &self,
+        port: RawWord,
+        session: Option<i64>,
+        on: bool,
+        mask: u32,
+        tracer: RawWord,
+    ) -> Option<Result<(), AlreadyTraced>> {
+        None
+    }
+
+    /// The sessions tracing a live port.
+    fn port_tracing(&self, port: RawWord) -> Option<Vec<PortTracer>> {
+        None
+    }
+
+    /// Stops a destroyed trace session's tracing of every port.
+    fn clear_port_session_tracing(&self, session: i64) {}
 
     /// `erlang:monitor(port, Port)`; `name` is the registered name monitored by, or `0`.
     fn monitor_port(
@@ -2794,6 +2856,17 @@ impl PidSlotDirectory {
                 // `process_display` on an exiting process answers `badarg` (`handle_rpc`).
                 SignalEnvelope::DisplayBacktrace { requester, tag } => {
                     self.send_detached_tagged_reply(pid, requester, tag, ATOM_BADARG);
+                }
+                // `process_info` on a process that is gone answers `undefined`.
+                SignalEnvelope::ProcessInfoRequest { requester, .. } => {
+                    let _ = self.send_signal(
+                        requester,
+                        SignalEnvelope::ProcessInfoReply {
+                            result: DetachedTerm::immediate(RawWord::atom(
+                                dreamvm_core_word::ATOM_UNDEFINED,
+                            )),
+                        },
+                    );
                 }
                 // OTP discards messages and data signals sent to an exiting process;
                 // exit, down, unlink and the remaining control signals have no

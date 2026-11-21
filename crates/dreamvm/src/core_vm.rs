@@ -12,6 +12,7 @@ use std::path::Path;
 use std::sync::{Arc, RwLock};
 
 use dreamvm_core_actor::DetachedTerm;
+use dreamvm_core_actor::port_trace::{AlreadyTraced, PortTrace, PortTracer};
 use dreamvm_core_code::beam_loader::load_beam_module;
 use dreamvm_core_code::{CodePath, CodeServer, EmbeddedFileType, HostWriteFn};
 use dreamvm_core_exec::{MultiSchedulerPool, SimCluster};
@@ -2441,11 +2442,12 @@ impl dreamvm_core_actor::CoreSubsystemHooks for CoreVmSubsystems {
         atoms: &AtomTable,
         name_w: RawWord,
         opts_w: RawWord,
+        traces: &mut Vec<PortTrace>,
     ) -> Result<RawWord, u32> {
         let res = heap
             .with_turn_read(name_w, |read, _| {
                 self.port_host
-                    .open_port_raw(sched_home, caller_pid, read, name_w, opts_w, atoms)
+                    .open_port_raw(sched_home, caller_pid, read, name_w, opts_w, atoms, traces)
             })
             .ok_or(dreamvm_core_word::ATOM_BADARG)?;
         res.map_err(|e| self.map_port_err(e))
@@ -2457,20 +2459,27 @@ impl dreamvm_core_actor::CoreSubsystemHooks for CoreVmSubsystems {
         caller_pid: RawWord,
         data: &[u8],
         flags: u32,
+        traces: &mut Vec<PortTrace>,
     ) -> Result<dreamvm_core_actor::io_port_driver::PortCmdResult, u32> {
         self.port_host
-            .port_command(port, caller_pid, data, flags)
+            .port_command(port, caller_pid, data, flags, traces)
             .map_err(|e| self.map_port_err(e))
     }
 
-    fn port_close(&self, port: RawWord, caller_pid: RawWord, via_msg: bool) -> Result<(), u32> {
+    fn port_close(
+        &self,
+        port: RawWord,
+        caller_pid: RawWord,
+        via_msg: bool,
+        traces: &mut Vec<PortTrace>,
+    ) -> Result<(), u32> {
         let res = if via_msg {
             self.port_host
-                .port_close_msg(port, caller_pid)
+                .port_close_msg(port, caller_pid, traces)
                 .map_err(|e| self.map_port_err(e))
         } else {
             self.port_host
-                .close_port(port, dreamvm_core_word::ATOM_NORMAL)
+                .port_close(port, caller_pid, traces)
                 .map_err(|e| self.map_port_err(e))
         };
         if res.is_ok()
@@ -2481,9 +2490,15 @@ impl dreamvm_core_actor::CoreSubsystemHooks for CoreVmSubsystems {
         res
     }
 
-    fn port_exit(&self, port: RawWord, reason: &DetachedTerm) -> Result<(), u32> {
+    fn port_exit(
+        &self,
+        port: RawWord,
+        caller_pid: RawWord,
+        reason: &DetachedTerm,
+        traces: &mut Vec<PortTrace>,
+    ) -> Result<(), u32> {
         self.port_host
-            .exit_port(port, reason)
+            .exit_port(port, caller_pid, reason, traces)
             .map_err(|e| self.map_port_err(e))
     }
 
@@ -2493,9 +2508,10 @@ impl dreamvm_core_actor::CoreSubsystemHooks for CoreVmSubsystems {
         caller_pid: RawWord,
         new_owner: RawWord,
         _via_msg: bool,
+        traces: &mut Vec<PortTrace>,
     ) -> Result<(), u32> {
         self.port_host
-            .connect_owner(port, caller_pid, new_owner)
+            .connect_owner(port, caller_pid, new_owner, traces)
             .map_err(|e| self.map_port_err(e))
     }
 
@@ -2679,16 +2695,45 @@ impl dreamvm_core_actor::CoreSubsystemHooks for CoreVmSubsystems {
         self.port_host.port_info(port).map(|i| i.connected_owner)
     }
 
-    fn link_port(&self, port: RawWord, pid: RawWord) -> Result<(), u32> {
+    fn link_port(
+        &self,
+        port: RawWord,
+        pid: RawWord,
+        traces: &mut Vec<PortTrace>,
+    ) -> Result<(), u32> {
         self.port_host
-            .link_port(port, pid)
+            .link_port(port, pid, traces)
             .map_err(|e| self.map_port_err(e))
     }
 
-    fn unlink_port(&self, port: RawWord, pid: RawWord) -> Result<(), u32> {
+    fn unlink_port(
+        &self,
+        port: RawWord,
+        pid: RawWord,
+        traces: &mut Vec<PortTrace>,
+    ) -> Result<(), u32> {
         self.port_host
-            .unlink_port(port, pid)
+            .unlink_port(port, pid, traces)
             .map_err(|e| self.map_port_err(e))
+    }
+
+    fn set_port_tracing(
+        &self,
+        port: RawWord,
+        session: Option<i64>,
+        on: bool,
+        mask: u32,
+        tracer: RawWord,
+    ) -> Option<Result<(), AlreadyTraced>> {
+        self.port_host.set_tracing(port, session, on, mask, tracer)
+    }
+
+    fn port_tracing(&self, port: RawWord) -> Option<Vec<PortTracer>> {
+        self.port_host.tracing(port)
+    }
+
+    fn clear_port_session_tracing(&self, session: i64) {
+        self.port_host.clear_session_tracing(session);
     }
 
     fn monitor_port(

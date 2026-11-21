@@ -258,7 +258,9 @@ fn send_to_port_or_badsig(
         && owner == port_owner
     {
         if cmd_w.as_atom().and_then(|a| atoms.resolve(a)).as_deref() == Some("close") {
-            let _ = subs.port_close(port, owner, true);
+            let mut traces = Vec::new();
+            let _ = subs.port_close(port, owner, true, &mut traces);
+            crate::trace_ops::push_port_traces(kctx, traces);
             handled_valid = true;
         } else if let Some((tag_a, arg_w)) = env
             .heap
@@ -281,7 +283,10 @@ fn send_to_port_or_badsig(
                         } else {
                             0
                         };
-                        match subs.port_command(port, env.self_pid, &bytes, flags) {
+                        let mut traces = Vec::new();
+                        let res = subs.port_command(port, env.self_pid, &bytes, flags, &mut traces);
+                        crate::trace_ops::push_port_traces(kctx, traces);
+                        match res {
                             Ok(PortCmdResult::BusySuspend) => return PortSend::Suspend,
                             Ok(PortCmdResult::BusyFalse) => return PortSend::NoSuspend,
                             Ok(_) => {
@@ -292,8 +297,12 @@ fn send_to_port_or_badsig(
                         }
                     }
                 }
-                Some("connect") if subs.port_connect(port, owner, arg_w, true).is_ok() => {
-                    handled_valid = true;
+                Some("connect") => {
+                    let mut traces = Vec::new();
+                    handled_valid = subs
+                        .port_connect(port, owner, arg_w, true, &mut traces)
+                        .is_ok();
+                    crate::trace_ops::push_port_traces(kctx, traces);
                 }
                 _ => {}
             }
@@ -803,10 +812,12 @@ fn eval_link_bif(
         }
     };
     if target.as_port().is_some() {
+        let mut traces = Vec::new();
         let res = kctx
             .dir
             .subsystems()
-            .map_or(Err(ATOM_BADARG), |s| s.link_port(target, env.self_pid));
+            .map_or(Err(ATOM_BADARG), |s| s.link_port(target, env.self_pid, &mut traces));
+        crate::trace_ops::push_port_traces(kctx, traces);
         return match res {
             Ok(()) => {
                 // The caller's side of the link is recorded at once; the `Link` signal the
@@ -979,7 +990,9 @@ fn eval_send_exit_signal_bif(
             } else {
                 DetachedTerm::from_owner(env.heap, reason)
             };
-            let _ = subs.port_exit(target, &reason);
+            let mut traces = Vec::new();
+            let _ = subs.port_exit(target, env.self_pid, &reason, &mut traces);
+            crate::trace_ops::push_port_traces(kctx, traces);
         }
         return Ok(RawWord::atom(ATOM_TRUE));
     }
@@ -1202,12 +1215,16 @@ pub fn try_eval_kernel_bif<'code>(
         ("resume_process", 1) => Some(eval_resume_process_bif(env, kctx, pc, *reds)),
         ("unlink", 1) => {
             let target = env.regs[0];
+            // `unlink_1` reports the call to a `procs` tracer before looking at its argument.
+            crate::trace_ops::emit_proc_trace_event(env, kctx, "unlink", target);
             if let Some(cold) = env.cold_suspended.as_mut() {
                 cold.prio_links.retain(|&p| p != target);
             }
             if target.as_port().is_some() {
                 if let Some(subs) = kctx.dir.subsystems() {
-                    let _ = subs.unlink_port(target, env.self_pid);
+                    let mut traces = Vec::new();
+                    let _ = subs.unlink_port(target, env.self_pid, &mut traces);
+                    crate::trace_ops::push_port_traces(kctx, traces);
                 }
                 kctx.links.retain(|&w| w != target);
                 return Some(Ok(RawWord::atom(ATOM_TRUE)));
@@ -1232,7 +1249,6 @@ pub fn try_eval_kernel_bif<'code>(
             if target != env.self_pid {
                 kctx.links.retain(|&p| p != target);
                 take_turn_prio_link(env, target);
-                crate::trace_ops::emit_proc_trace_event(env, kctx, "unlink", target);
                 kctx.events.push(KernelTurnEvent::Unlink { target });
             }
             Some(Ok(RawWord::atom(ATOM_TRUE)))
@@ -3756,7 +3772,18 @@ pub fn try_eval_port_bif<'code>(
             let sched_home = env.self_pid.as_pid().map_or(0, |(s, _, _)| s);
             let name_w = env.regs[0];
             let opts_w = env.regs[1];
-            match subs.open_port(sched_home, env.self_pid, env.heap, atoms, name_w, opts_w) {
+            let mut traces = Vec::new();
+            let res = subs.open_port(
+                sched_home,
+                env.self_pid,
+                env.heap,
+                atoms,
+                name_w,
+                opts_w,
+                &mut traces,
+            );
+            crate::trace_ops::push_port_traces(kctx, traces);
+            match res {
                 Ok(port_w) => {
                     if !kctx.links.contains(&port_w) {
                         kctx.links.push(port_w);
@@ -3808,7 +3835,10 @@ pub fn try_eval_port_bif<'code>(
             let Some(bytes) = crate::beam_ops::collect_iodata_turn(env.heap, env.regs[1]) else {
                 return Some(port_err(env, ATOM_BADARG));
             };
-            match subs.port_command(port_w, env.self_pid, &bytes, flags) {
+            let mut traces = Vec::new();
+            let res = subs.port_command(port_w, env.self_pid, &bytes, flags, &mut traces);
+            crate::trace_ops::push_port_traces(kctx, traces);
+            match res {
                 // Nothing was written: the caller waits on the port and runs the command
                 // again when the port resumes it (`erts_internal_port_command_3`).
                 Ok(PortCmdResult::BusySuspend) => Some(Err(Err(park_on_busy_port(env, pc, reds)))),
@@ -3832,7 +3862,10 @@ pub fn try_eval_port_bif<'code>(
                 None => env.regs[0],
             };
             kctx.links.retain(|&w| w != port_w);
-            match subs.port_close(port_w, env.self_pid, false) {
+            let mut traces = Vec::new();
+            let res = subs.port_close(port_w, env.self_pid, false, &mut traces);
+            crate::trace_ops::push_port_traces(kctx, traces);
+            match res {
                 Ok(()) => Some(Ok(RawWord::atom(ATOM_TRUE))),
                 Err(err_a) => Some(port_err(env, err_a)),
             }
@@ -3848,7 +3881,10 @@ pub fn try_eval_port_bif<'code>(
                 },
                 None => env.regs[0],
             };
-            match subs.port_connect(port_w, env.self_pid, env.regs[1], false) {
+            let mut traces = Vec::new();
+            let res = subs.port_connect(port_w, env.self_pid, env.regs[1], false, &mut traces);
+            crate::trace_ops::push_port_traces(kctx, traces);
+            match res {
                 Ok(()) => Some(Ok(RawWord::atom(ATOM_TRUE))),
                 Err(err_a) => Some(port_err(env, err_a)),
             }
@@ -7732,7 +7768,8 @@ impl SchedulerShard {
             )
         });
         if let Some(Ok(bytes)) = encoded {
-            let _ = subs.port_command(port, tracee, &bytes, 0);
+            // A tracer port's own trace events would trace the tracing itself.
+            let _ = subs.port_command(port, tracee, &bytes, 0, &mut Vec::new());
         }
     }
 

@@ -126,11 +126,11 @@ fn os_spawn_executable_packet2_exit_status_and_port_lifecycle() {
 
     // Send two packets synchronously via `port_command` (`packet: 2` frames outbound!).
     let res1 = host
-        .port_command(port, owner_pid, b"hello_packet2", 0)
+        .port_command(port, owner_pid, b"hello_packet2", 0, &mut Vec::new())
         .expect("port_command 1");
     assert_eq!(res1, PortCmdResult::SyncOk);
     let res2 = host
-        .port_command(port, owner_pid, b"second_frame!", 0)
+        .port_command(port, owner_pid, b"second_frame!", 0, &mut Vec::new())
         .expect("port_command 2");
     assert_eq!(res2, PortCmdResult::SyncOk);
 
@@ -296,7 +296,7 @@ fn os_spawn_line_stderr_to_stdout_eof_nouse_stdio_and_closed_msg() {
     assert!(host.lookup_probe(port).is_alive());
 
     // Explicit `port_close_msg` closes port and delivers `{Port, closed}`!
-    host.port_close_msg(port, owner_pid)
+    host.port_close_msg(port, owner_pid, &mut Vec::new())
         .expect("port_close_msg");
     let closed_msgs = wait_for_msgs(&mut owner, &dir, &mut wheel, 1, Duration::from_secs(1));
     assert_eq!(closed_msgs.len(), 1);
@@ -332,7 +332,7 @@ fn os_spawn_line_stderr_to_stdout_eof_nouse_stdio_and_closed_msg() {
             )
             .expect("spawn nouse_stdio");
         assert_eq!(
-            host.port_command(port_34, owner_pid, b"fd34", 0).unwrap(),
+            host.port_command(port_34, owner_pid, b"fd34", 0, &mut Vec::new()).unwrap(),
             PortCmdResult::SyncOk
         );
         let fd34_msgs = wait_for_msgs(&mut owner, &dir, &mut wheel, 1, Duration::from_secs(2));
@@ -409,6 +409,7 @@ fn parse_open_port_raw_terms_and_otp_differential() {
             name_tup,
             opts_list,
             &atoms,
+            &mut Vec::new(),
         )
         .expect("open_port_raw");
     let msgs = wait_for_msgs(&mut owner, &dir, &mut wheel, 2, Duration::from_secs(2));
@@ -678,7 +679,7 @@ fn in_only_ebadf_out_only_stay_open_and_closed_children_reaped() {
         )
         .expect("open [in]-only port");
     assert!(matches!(
-        host.port_command(in_port, owner_pid, b"disallowed", 0),
+        host.port_command(in_port, owner_pid, b"disallowed", 0, &mut Vec::new()),
         Err(CorePortErr::Closed)
     ));
     let in_msgs = wait_for_msgs(&mut owner, &dir, &mut wheel, 1, Duration::from_secs(2));
@@ -716,7 +717,7 @@ fn in_only_ebadf_out_only_stay_open_and_closed_children_reaped() {
         "[out]-only port must stay open while child runs"
     );
     assert_eq!(
-        host.port_command(out_port, owner_pid, b"sink_payload", 0)
+        host.port_command(out_port, owner_pid, b"sink_payload", 0, &mut Vec::new())
             .unwrap(),
         PortCmdResult::SyncOk
     );
