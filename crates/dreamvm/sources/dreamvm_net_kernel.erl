@@ -83,12 +83,13 @@ init(#{name := Name,
                 _ -> {ok, static}
             end;
         {error, Reason} ->
-            %% A boot's `net_sup` halts the node when no protocol starts
-            %% (`net_kernel:start_protos/4`, `net_kernel.erl:2589`).
+            %% A boot's `net_sup` halts the node when no protocol starts, and
+            %% otherwise the start fails with `badarg` once the failure is
+            %% reported (`net_kernel:start_protos/4`, `net_kernel.erl:2589`).
             report_start_error(CleanHalt, Reason),
             case CleanHalt of
                 true -> halt(1);
-                false -> {stop, Reason}
+                false -> {stop, {error, badarg}}
             end
     end;
 init(bare) ->
