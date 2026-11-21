@@ -88,23 +88,13 @@ is no longer seeded. Open items:
 - `dream_classic_driver_diff`'s two `wrapper_backend` cases expect `gen_tcp`
   and `gen_udp` to become undefined after `code:delete/1` and `code:purge/1`
   with an empty path; DREAM keeps them preloaded. That is code-authority work.
-- The embedded runtime does not ship `inet_gethost` under a bindir
-  (`inet_gethost_native` reads `init:get_argument(bindir)`); the boot lane
-  owns it. Until then every VM on the embedded root logs two
-  `inet_gethost_native` error reports at boot, because `inet_config:init/0`
-  looks the hostname up natively, and every string host lookup through OTP's
-  `inet.erl` (`inet:getaddr/2`, `gen_tcp:connect("127.0.0.1", ...)`) exits
-  `{could_not_start_server, inet_gethost_native}`. That blocks
-  `dream_inet_info_diff`, the `dream_socket_module_diff` backend round-trips,
-  and `gen_tcp_api_SUITE:t_connect_bad` and `t_implicit_inet6` in the corpus,
-  which runs on the embedded root. With a root that has a bindir
-  (`DREAM_OTP_ROOT`), `t_implicit_inet6` passes.
 - A caller tag holding a float, bignum, map, fun, bit string, port or remote
   identifier gets no `inet_reply`, where OTP echoes it; the driver's term
   builder lacks those shapes.
 - `gen_udp_SUITE:read_packets` and `t_kernel_options` abort;
   `gen_tcp_socket_SUITE` overruns its budget on a loaded host, its `socket`
-  group (the NIF backend) being the slow part.
+  group (the NIF backend) being the slow part; that is host load, not the
+  driver.
 
 <a id="1-the-interop-buildout"></a>
 
