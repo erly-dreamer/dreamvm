@@ -1,5 +1,5 @@
-error[E0599]: no associated function or constant named `from_runtime_parts` found for struct `Node` in the current scope
+error[E0599]: no associated function or constant named `from_runtime_parts` found for struct `dreamvm_native::process::Node` in the current scope
  --> tests/ui/facade_boundary/node_from_runtime_parts.rs:4:19
   |
 4 |     let _ = Node::from_runtime_parts;
-  |                   ^^^^^^^^^^^^^^^^^^ associated function or constant not found in `Node`
+  |                   ^^^^^^^^^^^^^^^^^^ associated function or constant not found in `dreamvm_native::process::Node`
