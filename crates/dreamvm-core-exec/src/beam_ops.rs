@@ -4134,6 +4134,19 @@ pub(crate) fn records_calls(env: &InterpTurnEnv<'_, '_>) -> bool {
         .is_some_and(|cold| cold.save_calls > 0)
 }
 
+/// Records `call` in the process's `save_calls` buffer, dropping the oldest entry
+/// once it holds `N` (`save_calls` in `erl_trace.c`).
+pub fn save_call(env: &mut InterpTurnEnv<'_, '_>, call: dreamvm_core_actor::SavedCall) {
+    if let Some(cold) = env.cold_suspended.as_mut()
+        && cold.save_calls > 0
+    {
+        if cold.last_calls.len() >= usize::from(cold.save_calls) {
+            cold.last_calls.pop_front();
+        }
+        cold.last_calls.push_back(call);
+    }
+}
+
 /// Whether a call reaching `M:F/A` indirectly owes a refund of the entry reduction the
 /// BIF dispatch charges: true for an ordinary OTP BIF (`bif.tab`). Heavy BIFs (`hbif`)
 /// charge no entry anywhere, and `apply/2,3` is OTP's dispatch, not a BIF body.
@@ -4459,8 +4472,27 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
     // A process recording its calls (`process_flag(save_calls, N)`) enters every
     // ordinary BIF through its export, which charges no entry reduction, even from a
     // direct `call_ext`.
-    if records_calls(env) && pays_no_indirect_entry(env.atoms, mod_atom, fun_atom, arity) {
-        *reds = reds.saturating_add(1);
+    if records_calls(env) {
+        if pays_no_indirect_entry(env.atoms, mod_atom, fun_atom, arity) {
+            *reds = reds.saturating_add(1);
+        }
+        // Every call through an export is recorded, except `apply/2,3`, which the
+        // loader turns into `apply` instructions that record only their target.
+        let is_apply = (arity == 2 || arity == 3)
+            && env.atoms.is_some_and(|atoms| {
+                is_erlang_atom(atoms, mod_atom)
+                    && atoms.with_str(fun_atom, |f| f == "apply") == Some(true)
+            });
+        if !is_apply {
+            save_call(
+                env,
+                dreamvm_core_actor::SavedCall::Export {
+                    module: mod_atom,
+                    function: fun_atom,
+                    arity,
+                },
+            );
+        }
     }
 
     // A traced BIF reports its call at its export entry, before its body runs, as

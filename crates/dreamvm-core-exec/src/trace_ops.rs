@@ -2248,6 +2248,7 @@ pub fn exec_remove_message_traced(
     kctx: Option<&mut KernelTurnCtx<'_>>,
 ) {
     remove_message(env, kctx);
+    crate::beam_ops::save_call(env, dreamvm_core_actor::SavedCall::Receive);
     // A received message joins the heap fragments; when they outgrow the free heap OTP
     // collects at the process's next schedule-in (`beam_jit_remove_message` and
     // `ERTS_IS_GC_DESIRED_INTERNAL`). DREAM collects here.

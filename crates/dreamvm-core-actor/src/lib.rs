@@ -1935,6 +1935,21 @@ impl ProcessPriority {
     }
 }
 
+/// One entry of the `process_flag(save_calls, N)` buffer: a call through an
+/// export, a send, a received message, or a receive timeout (`save_calls` in
+/// `erl_trace.c`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SavedCall {
+    Export {
+        module: u32,
+        function: u32,
+        arity: u8,
+    },
+    Send,
+    Receive,
+    Timeout,
+}
+
 pub struct ColdSuspendedState {
     /// `process_flag(scheduler, N)` / `{scheduler, N}` binding, `0` when unbound.
     pub bound_scheduler: u16,
@@ -1995,6 +2010,8 @@ pub struct ColdSuspendedState {
     pub error_handler: Option<u32>,
     /// `process_flag(save_calls, N)`: how many recent calls the process records (`0..=10000`).
     pub save_calls: u16,
+    /// The recorded calls, oldest first, at most `save_calls` of them (`struct saved_calls`).
+    pub last_calls: VecDeque<SavedCall>,
     /// Links created with `link/2`'s `priority` option (`ERTS_ML_FLG_PRIO_ML`): a
     /// trapped exit arriving over one of them becomes a priority message.
     pub prio_links: Vec<RawWord, OriginAlloc<Processes>>,
@@ -2099,6 +2116,7 @@ impl ColdSuspendedState {
                 group_leader: None,
                 error_handler: None,
                 save_calls: 0,
+                last_calls: VecDeque::new(),
                 prio_links: Vec::new_in(OriginAlloc::new()),
                 prio_monitors: Vec::new_in(OriginAlloc::new()),
                 session_tracers: Vec::new_in(OriginAlloc::new()),

@@ -1731,7 +1731,9 @@ pub fn run_turn_with_kernel(
                         reds = reds.saturating_sub(copy_reductions);
                         // A process recording its calls (`save_calls`) enters `send`
                         // like any saved call, with no entry reduction (as OTP does).
-                        if !crate::beam_ops::records_calls(env) {
+                        if crate::beam_ops::records_calls(env) {
+                            crate::beam_ops::save_call(env, dreamvm_core_actor::SavedCall::Send);
+                        } else {
                             reds = reds.saturating_sub(1);
                         }
                         pc += 1;
@@ -1837,6 +1839,7 @@ pub fn run_turn_with_kernel(
             }
             x if x == Opcode::BTimeout as u8 => {
                 *env.save_cursor = 0;
+                crate::beam_ops::save_call(env, dreamvm_core_actor::SavedCall::Timeout);
                 pc += 1;
             }
             x if x == Opcode::BDebugLine as u8 => {

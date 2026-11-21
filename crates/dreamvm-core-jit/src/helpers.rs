@@ -1549,6 +1549,12 @@ pub extern "C" fn rt_exec_complex(
                             .cold_suspended
                             .as_ref()
                             .is_some_and(|cold| cold.save_calls > 0);
+                        if recording {
+                            dreamvm_core_exec::beam_ops::save_call(
+                                env,
+                                dreamvm_core_actor::SavedCall::Send,
+                            );
+                        }
                         let entry = u32::from(!recording);
                         *env.reductions_left =
                             reds.saturating_sub(copy_reductions).saturating_sub(entry);
@@ -1636,6 +1642,7 @@ pub extern "C" fn rt_exec_complex(
             }
             x if x == Opcode::BTimeout as u8 => {
                 *env.save_cursor = 0;
+                dreamvm_core_exec::beam_ops::save_call(env, dreamvm_core_actor::SavedCall::Timeout);
                 Ok(pc + 1)
             }
             x if x == Opcode::BNop as u8 => {

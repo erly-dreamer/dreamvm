@@ -6113,6 +6113,8 @@ fn eval_process_flag(
             };
             let cold = ensure_cold_state(env.cold_suspended);
             let prev = core::mem::replace(&mut cold.save_calls, depth);
+            // Each call starts an empty buffer (`process_flag_aux` allocates a new one).
+            cold.last_calls.clear();
             Ok(RawWord::small(i64::from(prev)))
         }
         "min_bin_vheap_size" => {
@@ -6866,17 +6868,49 @@ fn eval_one_process_info_item(
             },
             // The number of active catches (`p->catches`).
             "catchlevel" => RawWord::small(env.catch_frames.len() as i64),
-            // `false` until `process_flag(save_calls, N)` gives the process a buffer.
-            // DREAM records no calls in it, so the buffer reads back empty.
+            // `false` until `process_flag(save_calls, N)` gives the process a buffer;
+            // then its calls, oldest first: `{M, F, A}`, `send`, `'receive'` or `timeout`.
             "last_calls" => {
-                if env
+                let calls: Option<Vec<dreamvm_core_actor::SavedCall>> = env
                     .cold_suspended
                     .as_ref()
-                    .is_some_and(|c| c.save_calls > 0)
-                {
-                    RawWord::nil()
-                } else {
-                    RawWord::atom(ATOM_FALSE)
+                    .filter(|c| c.save_calls > 0)
+                    .map(|c| c.last_calls.iter().copied().collect());
+                match calls {
+                    None => RawWord::atom(ATOM_FALSE),
+                    Some(calls) => {
+                        let mut list = RawWord::nil();
+                        for call in calls.into_iter().rev() {
+                            // The list so far stays rooted while the entry allocates.
+                            env.saved_words.push(list);
+                            let entry = match call {
+                                dreamvm_core_actor::SavedCall::Export {
+                                    module,
+                                    function,
+                                    arity,
+                                } => alloc_tuple_gc(
+                                    env,
+                                    &[
+                                        RawWord::atom(module),
+                                        RawWord::atom(function),
+                                        RawWord::small(i64::from(arity)),
+                                    ],
+                                ),
+                                dreamvm_core_actor::SavedCall::Send => {
+                                    RawWord::atom(atoms.intern("send"))
+                                }
+                                dreamvm_core_actor::SavedCall::Receive => {
+                                    RawWord::atom(atoms.intern("receive"))
+                                }
+                                dreamvm_core_actor::SavedCall::Timeout => {
+                                    RawWord::atom(atoms.intern("timeout"))
+                                }
+                            };
+                            list = env.saved_words.pop().unwrap_or(list);
+                            list = alloc_cons_gc(env, entry, list);
+                        }
+                        list
+                    }
                 }
             }
             // The magic references the process heap holds; DREAM lists none.
