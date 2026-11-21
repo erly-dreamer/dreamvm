@@ -10539,9 +10539,11 @@ fn eval_load_binary_bif(
         _ => {}
     }
 
-    let options = cs.load_options();
-    let loaded = match dreamvm_core_code::beam_loader::load_beam_module_with(&bytes, atoms, options)
-    {
+    let loaded = match dreamvm_core_code::beam_loader::load_beam_module_with(
+        &bytes,
+        atoms,
+        cs.load_options(),
+    ) {
         Ok(loaded) => loaded,
         // DREAM keeps the VM up where OTP's loader would `erts_exit`; the code server
         // sees an ordinary load error.
@@ -10561,13 +10563,12 @@ fn eval_load_binary_bif(
         let badfile = RawWord::atom(atoms.intern("badfile"));
         return Ok(alloc_tuple_gc(env, &[RawWord::atom(ATOM_ERROR), badfile]));
     }
-    // The coordinator installs the module lowered here, as `prepare_loading/2` images.
-    let image = dreamvm_core_code::StagedImage::Lowered {
-        module: Box::new(loaded),
-        options,
-        bytes,
-    };
-    cs.enqueue_binary_load_for(mod_atom, image, Some(env.self_pid.0));
+    // The coordinator installs the module decoded here rather than decoding the bytes again.
+    cs.enqueue_binary_load_for(
+        mod_atom,
+        dreamvm_core_code::StagedImage::Decoded(Box::new(loaded)),
+        Some(env.self_pid.0),
+    );
     *env.pc = pc as u32;
     *env.reductions_left = 0;
     *reds = 0;
