@@ -135,14 +135,6 @@ pub trait NodeBringup: Send + Sync + 'static {
         options: NodeStartOptions,
     ) -> Pin<Box<dyn Future<Output = Result<PreparedNode, NodeStartError>> + Send + '_>>;
 
-    /// Binds and registers `prepared` natively, and starts accepting on it, for a
-    /// boot whose `net_kernel` never ran. Runs on the Tokio runtime the hooks
-    /// were given.
-    fn register(
-        &self,
-        prepared: PreparedNode,
-    ) -> Pin<Box<dyn Future<Output = Result<StartedNode, NodeStartError>> + Send + '_>>;
-
     /// Reports that `node` now accepts connections on `listen_addr`.
     fn listening(&self, node: &CoreDreamNode, listen_addr: SocketAddr);
 }
@@ -172,6 +164,7 @@ struct PendingNode {
     prepared: PreparedNode,
     listener: Option<std::net::TcpListener>,
     longnames: bool,
+    resolution: PeerResolution,
 }
 
 /// The completed `net_kernel:start/1,2` options a node starts with.
@@ -284,8 +277,8 @@ pub enum BootNode {
     },
     /// A node `kernel`'s `net_kernel` binds and registers through its
     /// `epmd_module`, as an OTP boot does; until then the VM is `nonode@nohost`.
-    /// A boot that starts no `net_kernel` brings it up natively through
-    /// [`NodeVmHooks::start_unattached_boot_node`].
+    /// A boot that starts no `net_sup` hands it to the bare `net_kernel`, which
+    /// starts the registrar itself and runs the same sequence.
     Prepared {
         /// The configured node.
         prepared: PreparedNode,
@@ -670,6 +663,7 @@ impl DistSlot {
                     prepared,
                     listener: None,
                     longnames,
+                    resolution: PeerResolution::NetKernel,
                 });
                 DistReply::Listen(node_atom)
             }
@@ -738,34 +732,6 @@ impl NodeVmHooks {
             state.boot_runtime = Some(bound.accept()?.runtime);
         }
         Ok(())
-    }
-
-    /// Brings up a boot node that no `net_kernel` bound (a boot without OTP's
-    /// `net_sup`): binds and registers it natively through the bring-up, and
-    /// starts accepting. Does nothing for any other boot.
-    ///
-    /// # Errors
-    ///
-    /// Returns the reason the node could not be brought up.
-    pub async fn start_unattached_boot_node(&self) -> Result<(), String> {
-        let Some((prepared, longnames)) = lock_dist(&self.dist.state).boot_prepared.take() else {
-            return Ok(());
-        };
-        let Some(bringup) = &self.dist.bringup else {
-            return Err("no distribution bring-up is configured".to_owned());
-        };
-        let NodeStartError(text) = match bringup.register(prepared).await {
-            Ok(started) => {
-                let mut state = lock_dist(&self.dist.state);
-                // No kernel runs `net_kernel`'s setup processes here, so the
-                // node resolves its peers natively, as it registered.
-                self.dist
-                    .install(&mut state, started, longnames, PeerResolution::Native);
-                return Ok(());
-            }
-            Err(error) => error,
-        };
-        Err(text)
     }
 
     /// Ends every distribution runtime still running when the VM exits. Returns
@@ -1772,6 +1738,7 @@ impl CoreSubsystemHooks for NodeVmHooks {
                     prepared,
                     listener: None,
                     longnames,
+                    resolution: PeerResolution::NetKernel,
                 });
                 drop(state);
                 self.dist
@@ -1840,6 +1807,25 @@ impl CoreSubsystemHooks for NodeVmHooks {
         Ok(())
     }
 
+    fn dist_take_boot_node(&self, caller_pid: RawWord, atoms: &AtomTable) -> Option<u32> {
+        let mut state = lock_dist(&self.dist.state);
+        if state.starting.is_some() {
+            return None;
+        }
+        let (prepared, longnames) = state.boot_prepared.take()?;
+        let node_atom = atoms.intern(prepared.node.local_name().as_str());
+        state.starting = Some(caller_pid);
+        state.pending = Some(PendingNode {
+            prepared,
+            listener: None,
+            longnames,
+            // No kernel runs `net_kernel`'s setup processes, whose resolution
+            // needs `inet_db`, so the node resolves its peers natively.
+            resolution: PeerResolution::Native,
+        });
+        Some(node_atom)
+    }
+
     fn dist_listen(&self, first: u16, last: u16, atoms: &AtomTable) -> Result<u16, u32> {
         let mut state = lock_dist(&self.dist.state);
         let Some(pending) = state.pending.as_mut().filter(|p| p.listener.is_none()) else {
@@ -1873,6 +1859,7 @@ impl CoreSubsystemHooks for NodeVmHooks {
             prepared,
             listener: Some(listener),
             longnames,
+            resolution,
         }) = state.pending.take()
         else {
             return Err(ATOM_BADARG);
@@ -1896,8 +1883,7 @@ impl CoreSubsystemHooks for NodeVmHooks {
                     node: prepared.node,
                     runtime,
                 };
-                self.dist
-                    .install(&mut state, started, longnames, PeerResolution::NetKernel);
+                self.dist.install(&mut state, started, longnames, resolution);
                 Ok(())
             }
             Err(error) => {

@@ -124,8 +124,9 @@ drive all CLI execution paths over `CoreVm`:
   `epmd_module` during kernel start, as the on-demand path below does. Until
   then the VM is `nonode@nohost`, and no peer reaches it before `net_kernel`
   exists. `-master` relays connect then, from `file_server` and `user_sup`. A
-  boot whose kernel starts no `net_sup` binds and registers the node natively
-  after boot (`NodeBringup::register`), beside the bare surrogate.
+  boot whose kernel starts no `net_sup` starts the bare surrogate after boot,
+  which starts the registrar `net_sup` would have started and runs the same
+  `epmd_module` listen sequence.
 - Without a node name, `net_kernel:start/1,2` runs OTP's own
   `erl_distribution:start/1` and `net_kernel:start_link/1`; the server's
   `gen_server` callbacks are `dreamvm_net_kernel`'s (see

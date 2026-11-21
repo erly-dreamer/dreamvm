@@ -36,7 +36,8 @@
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2,
          code_change/3]).
 
-%% start_link/0 -- register as `net_kernel` for a boot without `net_sup`.
+%% start_link/0 -- register as `net_kernel` for a named boot without `net_sup`;
+%% `ignore` when the boot names no node.
 %%
 %% OTP `net_kernel.erl` uses `{local, net_kernel}` for its own registration.
 %% We use the same name so `whereis(net_kernel)` resolves to this process and
@@ -91,7 +92,31 @@ init(#{name := Name,
             end
     end;
 init(bare) ->
-    {ok, bare}.
+    %% Not trapping exits: this server's starter returns at once, and a trapping
+    %% `gen_server` stops when its parent exits.
+    %%
+    %% A `-sname`/`-name` boot whose kernel started no `net_sup`: this process
+    %% binds and registers the node itself, starting the registrar `net_sup`
+    %% would have started (`erl_distribution.erl`), so registration is the same
+    %% `epmd_module` sequence as a kernel boot's.
+    %% A boot with no node name runs no `net_kernel`, as under OTP.
+    case dreamvm_internal:boot_node() of
+        none ->
+            ignore;
+        Node ->
+            EpmdMod = net_kernel:epmd_module(),
+            _ = case init:get_argument(no_epmd) of
+                    error -> EpmdMod:start_link();
+                    _ -> ignore
+                end,
+            case listen({listen, Node}) of
+                ok ->
+                    {ok, bare};
+                {error, Reason} ->
+                    report_start_error(true, Reason),
+                    halt(1)
+            end
+    end.
 
 %% A node that is already running or only dials out needs nothing more. A node
 %% that listens is bound and registered as `inet_tcp_dist:fam_listen/4` does

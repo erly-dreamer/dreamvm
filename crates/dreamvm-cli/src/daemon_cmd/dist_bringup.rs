@@ -5,7 +5,7 @@
 //! and its EPMD ([`DistBringup::prepare`]); `net_kernel`'s own listen sequence
 //! binds it and registers it through the `epmd_module`, so as in OTP no peer
 //! reaches the node before `net_kernel` exists. A boot whose kernel starts no
-//! `net_kernel` brings its node up natively instead (`NodeBringup::register`).
+//! `net_sup` runs the same sequence from the bare `dreamvm_net_kernel`.
 
 use std::future::Future;
 use std::net::SocketAddr;
@@ -17,9 +17,7 @@ use dreamvm_core_actor::PidSlotDirectory;
 use dreamvm_core_exec::CodeServerView;
 use dreamvm_core_heap::etf_wire::SharedLocalFunResolver;
 use dreamvm_core_word::{AtomTable, NodeIdentityTable};
-use dreamvm_node::core_node::{
-    CoreDistributionRuntime, CoreDreamNode, CoreNodeError, CoreTlsConfig,
-};
+use dreamvm_node::core_node::{CoreDistributionRuntime, CoreDreamNode, CoreTlsConfig};
 use dreamvm_node::{
     EpmdLease, NodeBringup, NodeStartError, NodeStartOptions, PreparedNode, StartedNode,
 };
@@ -38,33 +36,6 @@ pub(crate) struct DistBringup {
     nodes: Arc<NodeIdentityTable>,
     dir: Arc<PidSlotDirectory>,
     code_server: CodeServerView,
-}
-
-/// Why [`DistBringup::bind`] produced no node.
-#[allow(private_interfaces)]
-pub(crate) enum DistStartError {
-    /// The cookie, EPMD, or node configuration was unusable.
-    Config(DaemonError),
-    /// The listener could not be bound, or EPMD refused the registration.
-    Listen(CoreNodeError),
-}
-
-impl DistStartError {
-    /// The operator-facing description, also the reason `net_kernel:start` reports.
-    pub(crate) fn message(self) -> String {
-        self.into_daemon_error().to_string()
-    }
-
-    /// The boot-time rendering, which ends the daemon before any BEAM code runs.
-    pub(super) fn into_daemon_error(self) -> DaemonError {
-        match self {
-            Self::Config(error) => error,
-            Self::Listen(CoreNodeError::Epmd(msg)) => DaemonError::load(format!(
-                "dist listen failed: EPMD registration failed: {msg}"
-            )),
-            Self::Listen(other) => DaemonError::load(format!("dist listen failed: {other}")),
-        }
-    }
 }
 
 impl DistBringup {
@@ -125,7 +96,7 @@ impl DistBringup {
     /// Starts a node that only dials out (`dist_listen false`): no listener and no
     /// EPMD registration. A node named `undefined@Host` takes its name from the
     /// first peer it connects to.
-    fn start_outbound(&self, opts: &NodeStartOptions) -> Result<StartedNode, DistStartError> {
+    fn start_outbound(&self, opts: &NodeStartOptions) -> Result<StartedNode, DaemonError> {
         let epmd_addr = self
             .config
             .dist
@@ -145,10 +116,10 @@ impl DistBringup {
     /// Configures a node that listens, and provides the EPMD `erl_epmd` registers
     /// with (a custom `epmd_module` needs none). `net_kernel` binds and registers
     /// it, for a `-sname`/`-name` boot as for `net_kernel:start/1,2`.
-    pub(crate) async fn prepare(
+    pub(super) async fn prepare(
         &self,
         opts: &NodeStartOptions,
-    ) -> Result<PreparedNode, DistStartError> {
+    ) -> Result<PreparedNode, DaemonError> {
         let (epmd_lease, epmd_addr) = self.acquire_epmd(opts.erl_epmd).await?;
         let node = Arc::new(self.configure(opts, epmd_addr)?);
         let dist = &self.config.dist;
@@ -168,7 +139,7 @@ impl DistBringup {
     async fn acquire_epmd(
         &self,
         needed: bool,
-    ) -> Result<(Option<EpmdLease>, SocketAddr), DistStartError> {
+    ) -> Result<(Option<EpmdLease>, SocketAddr), DaemonError> {
         let config = &self.config;
         let configured_epmd_addr = config
             .dist
@@ -177,11 +148,7 @@ impl DistBringup {
         let epmd_lease = if !needed || config.dist.erl_dist_port.is_some() {
             None
         } else {
-            Some(
-                acquire_epmd(config.dist.epmd_mode, configured_epmd_addr)
-                    .await
-                    .map_err(DistStartError::Config)?,
-            )
+            Some(acquire_epmd(config.dist.epmd_mode, configured_epmd_addr).await?)
         };
         let epmd_addr = epmd_lease
             .as_ref()
@@ -195,13 +162,11 @@ impl DistBringup {
         &self,
         opts: &NodeStartOptions,
         epmd_addr: SocketAddr,
-    ) -> Result<CoreDreamNode, DistStartError> {
+    ) -> Result<CoreDreamNode, DaemonError> {
         let config = &self.config;
-        let cookie = resolve_configured_cookie(config).map_err(DistStartError::Config)?;
+        let cookie = resolve_configured_cookie(config)?;
         let invalid = |e: &dyn std::fmt::Display| {
-            DistStartError::Config(DaemonError::usage(format!(
-                "invalid node configuration: {e}"
-            )))
+            DaemonError::usage(format!("invalid node configuration: {e}"))
         };
         let local_name = NodeName::parse(&opts.qualified_name).map_err(|e| invalid(&e))?;
         let mut node = CoreDreamNode::start(
@@ -253,34 +218,6 @@ impl DistBringup {
     fn local_fun_resolver(&self) -> SharedLocalFunResolver {
         dreamvm_host_runtime::distribution::local_fun_resolver(self.code_server.clone())
     }
-
-    async fn listen(&self, node: &CoreDreamNode) -> Result<SocketAddr, DistStartError> {
-        let dist = &self.config.dist;
-        if let Some(port) = dist.erl_dist_port.or(self.listen_port) {
-            return node
-                .listen(SocketAddr::from(([0, 0, 0, 0], port)))
-                .await
-                .map_err(DistStartError::Listen);
-        }
-        if let Some((lo, hi)) = dist.port_range {
-            let mut last_err = None;
-            for p in lo..=hi {
-                match node.listen(SocketAddr::from(([0, 0, 0, 0], p))).await {
-                    Ok(addr) => return Ok(addr),
-                    Err(e) => last_err = Some(e),
-                }
-            }
-            return Err(DistStartError::Config(DaemonError::load(format!(
-                "dist listen failed across port range {lo}..={hi}: {}",
-                last_err
-                    .map(|e| e.to_string())
-                    .unwrap_or_else(|| "empty range".to_owned())
-            ))));
-        }
-        node.listen(SocketAddr::from(([0, 0, 0, 0], 0)))
-            .await
-            .map_err(DistStartError::Listen)
-    }
 }
 
 /// The operator note printed once a node accepts connections.
@@ -295,11 +232,6 @@ fn listening_note(node: &CoreDreamNode, addr: SocketAddr, config: &VmConfig) -> 
     format!("dreamvm daemon: {name} listening on dist port {addr}")
 }
 
-/// The reason a node reports when its accept loop cannot start.
-fn accept_failure(error: CoreNodeError) -> String {
-    format!("dist runtime startup failed: {error}")
-}
-
 impl NodeBringup for DistBringup {
     fn qualify(&self, name: &str, longnames: bool) -> Result<String, &'static str> {
         Self::qualify(name, longnames)
@@ -311,7 +243,7 @@ impl NodeBringup for DistBringup {
     ) -> Pin<Box<dyn Future<Output = Result<StartedNode, NodeStartError>> + Send + '_>> {
         Box::pin(async move {
             self.start_outbound(&options)
-                .map_err(|error| NodeStartError(error.message()))
+                .map_err(|error| NodeStartError(error.to_string()))
         })
     }
 
@@ -322,27 +254,7 @@ impl NodeBringup for DistBringup {
         Box::pin(async move {
             self.prepare(&options)
                 .await
-                .map_err(|error| NodeStartError(error.message()))
-        })
-    }
-
-    fn register(
-        &self,
-        prepared: PreparedNode,
-    ) -> Pin<Box<dyn Future<Output = Result<StartedNode, NodeStartError>> + Send + '_>> {
-        Box::pin(async move {
-            let addr = self
-                .listen(&prepared.node)
-                .await
-                .map_err(|error| NodeStartError(error.message()))?;
-            let runtime =
-                CoreDistributionRuntime::start_arc(Arc::clone(&prepared.node), prepared.epmd_lease)
-                    .map_err(|error| NodeStartError(accept_failure(error)))?;
-            self.listening(&prepared.node, addr);
-            Ok(StartedNode {
-                node: prepared.node,
-                runtime,
-            })
+                .map_err(|error| NodeStartError(error.to_string()))
         })
     }
 

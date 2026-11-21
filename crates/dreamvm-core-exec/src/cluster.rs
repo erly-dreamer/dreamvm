@@ -3410,6 +3410,15 @@ pub fn try_eval_dreamvm_internal_bif<'code>(
             }
             Some(Ok(RawWord::atom(ATOM_OK)))
         }
+        // The bare `dreamvm_net_kernel`'s `init/1`: the boot node it binds and
+        // registers itself, or `none`.
+        ("dreamvm_internal", "boot_node", 0) => {
+            let node = kctx
+                .dir
+                .subsystems()
+                .and_then(|subs| subs.dist_take_boot_node(env.self_pid, atoms));
+            Some(Ok(RawWord::atom(node.unwrap_or(atoms.intern("none")))))
+        }
         ("dreamvm_internal", "stop_distribution", 0) => {
             let stopped = kctx.dir.subsystems().is_some_and(|s| s.dist_stop());
             Some(Ok(RawWord::atom(if stopped {

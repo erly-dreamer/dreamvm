@@ -63,10 +63,16 @@ table, and a `NodeVmIdentity` for the name and creation it runs under), so the
 `dreamvm` CLI and an embedded host-runtime VM share one implementation:
 
 - **Boot node**: a `BootNode::Prepared` node is bound and registered by kernel's
-  `net_kernel` through the `epmd_module`, exactly as an on-demand node below, or
-  natively by `start_unattached_boot_node` for a boot without `net_sup`. A
-  `BootNode::Bound` node (an embedded `NamedVm`) is bound and registered natively
-  and starts accepting when `net_kernel` starts or on `ensure_boot_accepting`.
+  `net_kernel` through the `epmd_module`, exactly as an on-demand node below. A
+  boot without `net_sup` hands it to the bare `net_kernel`
+  (`dist_take_boot_node`), which starts the registrar itself, as `net_sup` would,
+  and runs the same sequence; that node resolves its peers natively, because a
+  VM without kernel has no `inet_db` for `net_kernel`'s setup processes. A
+  `BootNode::Bound` node (an embedded `NamedVm`) is bound and registered
+  natively (`CoreDreamNode::listen`) and starts accepting when `net_kernel`
+  starts or on `ensure_boot_accepting`. That is the one native EPMD registrar
+  left: an embedded VM runs no OTP distribution code at all, so no BEAM
+  registrar process exists to own the registration.
 - **On-demand node**: a `NodeBringup` qualifies `net_kernel:start` names and
   prepares a `PreparedNode` on Tokio from the host's cookie, EPMD, and TLS
   configuration. `net_kernel` then runs OTP's `inet_tcp_dist` listen sequence:

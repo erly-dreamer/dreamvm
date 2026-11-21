@@ -18,7 +18,6 @@ use std::time::{Duration, Instant};
 use dreamvm_core_heap::cold_resources::{ColdRef, SharedColdResourceTable, cold_handle_key};
 use dreamvm_core_heap::literal_pool::{ActiveLiteralArea, LiteralSnapshot};
 use dreamvm_core_heap::literal_release::{CopyTarget, LiteralSource, copy_literal_term};
-use dreamvm_core_heap::region::ensure_proc_vec_space;
 use dreamvm_core_heap::{
     OriginAlloc, ProcWordVec, Processes, RegionOwner, TrackedBinBox, decode_header_layout,
 };
@@ -682,7 +681,7 @@ fn copy_slab_to_owner_rec(
             cur = slab.words[c_idx + 1];
         }
         let mut acc = copy_slab_to_owner_rec(dst, slab, cur, cx);
-        ensure_proc_vec_space(&mut dst.young, dst.young_top, spine.len().saturating_mul(2));
+        dst.reserve_young(spine.len().saturating_mul(2));
         for (orig_w, h) in spine.into_iter().rev() {
             let base = dst.alloc_young(2);
             dst.young[base] = h;
@@ -856,16 +855,6 @@ pub enum SignalEnvelope {
         requester: RawWord,
         phase: CopyLiteralsPhase,
         request: Box<CopyLiteralsRequest>,
-    },
-    /// `erts_internal:request_system_task(_, _, {garbage_collect, ReqId, Type})` from
-    /// another process (`ERTS_PSTT_GC_MAJOR` / `ERTS_PSTT_GC_MINOR`): the target collects
-    /// between its turns and sends `requester` `reply_true`; an exited target sends
-    /// `reply_false`. Both are the prebuilt `{garbage_collect, ReqId, Bool}` replies.
-    GarbageCollect {
-        requester: RawWord,
-        minor: bool,
-        reply_true: DetachedTerm,
-        reply_false: DetachedTerm,
     },
     /// `erlang:suspend_process/2` / `resume_process/1` traffic (`ERTS_MON_TYPE_SUSPEND`
     /// monitors and `ERTS_SIG_Q_OP_SYNC_SUSPEND`, `erl_process.c` / `erl_proc_sig_queue.c`).
@@ -2498,6 +2487,15 @@ pub trait CoreSubsystemHooks: Send + Sync {
         Err(atoms.intern("not_supported"))
     }
 
+    /// Hands the boot node no kernel `net_kernel` bound to `caller_pid`, the bare
+    /// `net_kernel` of a boot without `net_sup`, which then binds and registers it
+    /// as [`Self::dist_start`]'s `{listen, Node}` does. Returns the node's name
+    /// atom, or `None` when no boot node is waiting.
+    fn dist_take_boot_node(&self, caller_pid: RawWord, atoms: &AtomTable) -> Option<u32> {
+        self.dist_delegate()
+            .and_then(|delegate| delegate.dist_take_boot_node(caller_pid, atoms))
+    }
+
     /// Binds the listener of the node [`Self::dist_start`] answered `{listen, Node}`
     /// for, on the first free port of `first..=last` (port `0` picks any), as
     /// `inet_tcp_dist:listen_loop/4` does. Returns the bound port, or the reason atom.
@@ -3420,20 +3418,6 @@ impl PidSlotDirectory {
                     SuspendSignal::Demonitor { .. } | SuspendSignal::SuspendeeGone { .. },
                 )
                 | SignalEnvelope::PollHome => {}
-                // A process that is gone collects nothing (`notify_sys_task_executed`).
-                SignalEnvelope::GarbageCollect {
-                    requester,
-                    reply_false,
-                    ..
-                } => {
-                    let _ = self.send_signal(
-                        requester,
-                        SignalEnvelope::Message {
-                            from: pid,
-                            payload: reply_false,
-                        },
-                    );
-                }
                 // An exiting process copies nothing; ERTS answers `ok` (`handle_cla`).
                 SignalEnvelope::CopyLiterals {
                     requester, request, ..
@@ -3446,7 +3430,8 @@ impl PidSlotDirectory {
                         },
                     );
                 }
-                // An exited process holds no code; ERTS answers `false` for it.
+                // An exited process holds no code and runs no collection; ERTS
+                // answers `false` for either request.
                 SignalEnvelope::CheckProcessCode {
                     requester,
                     reply_false,
@@ -4476,22 +4461,6 @@ pub fn fold_signal_into_actor(
             );
             SignalFoldResult::KeepRunning { woke: false }
         }
-        // A BEAM process collects between its turns, where its scheduler can reach every
-        // root; any other home's heap is collected by its own driver.
-        SignalEnvelope::GarbageCollect {
-            requester,
-            reply_true,
-            ..
-        } => {
-            let _ = dir.send_signal(
-                requester,
-                SignalEnvelope::Message {
-                    from: actor.hot.pid,
-                    payload: reply_true,
-                },
-            );
-            SignalFoldResult::KeepRunning { woke: false }
-        }
         // A BEAM process answers between its turns, where its scheduler follows OTP's
         // request phases; any other home copies what it holds at once and answers `ok`.
         SignalEnvelope::CopyLiterals {
@@ -4515,6 +4484,34 @@ pub fn fold_signal_into_actor(
             SignalFoldResult::KeepRunning { woke: false }
         }
     }
+}
+
+/// Runs the collection another process requested on `actor`, between its turns,
+/// answers `requester` with `reply`, and returns the words it reclaimed.
+pub fn collect_for_request(
+    actor: &mut Actor,
+    major: bool,
+    requester: RawWord,
+    reply: DetachedTerm,
+    dir: &PidSlotDirectory,
+) -> usize {
+    let heap = &actor.exec.heap;
+    let before = heap.young_top + heap.old_top;
+    if major {
+        let _ = actor.collect_full_all(None, false);
+    } else {
+        let _ = actor.collect_minor_all(None);
+    }
+    let heap = &actor.exec.heap;
+    let reclaimed = before.saturating_sub(heap.young_top + heap.old_top);
+    let _ = dir.send_signal(
+        requester,
+        SignalEnvelope::Message {
+            from: actor.hot.pid,
+            payload: reply,
+        },
+    );
+    reclaimed
 }
 
 /// Which step of a copy-literals request a process runs (`How` of
